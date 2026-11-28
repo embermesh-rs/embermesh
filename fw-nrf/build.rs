@@ -193,6 +193,9 @@ fn civil_from_days(days: i64) -> (i64, usize, i64) {
     (y, usize::try_from(m - 1).expect("month in range"), d)
 }
 
+/// Earliest plausible build time (Unix seconds, 2026-03-01), the same floor the retained clock uses.
+const MIN_BUILD_EPOCH: u32 = 1_772_323_200;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
@@ -223,6 +226,12 @@ fn main() {
             .as_secs(),
     };
     let epoch = u32::try_from(epoch).expect("build epoch fits in u32");
+    // A build date before the firmware existed is a stale or placeholder SOURCE_DATE_EPOCH. It
+    // would stamp a wrong date in the version string and skew the retained-clock upper bound, so refuse it.
+    assert!(
+        epoch >= MIN_BUILD_EPOCH,
+        "SOURCE_DATE_EPOCH={epoch} is before 2026-03-01; unset it or use the commit time (git log -1 --format=%ct)"
+    );
     let (y, m, d) = civil_from_days(i64::from(epoch / 86_400));
     println!("cargo:rustc-env=EM_BUILD_EPOCH={epoch}");
     println!("cargo:rustc-env=EM_BUILD_DATE={d} {} {y}", MONTHS[m]);
