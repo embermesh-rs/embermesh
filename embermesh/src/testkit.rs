@@ -1,4 +1,4 @@
-//! Test doubles for roles (P3-ROLES-DESIGN, testkit.rs): heapless, no alloc, deterministic.
+//! Test doubles for roles: heapless, no alloc, deterministic.
 //!
 //! Available under `cfg(test)` and the `testkit` feature. Fields are public so a test can set
 //! up inputs and inspect outputs directly.

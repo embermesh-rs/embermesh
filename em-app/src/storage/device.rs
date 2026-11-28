@@ -1,4 +1,4 @@
-//! The raw flash seen by the littlefs volumes and the bond store (P4-DESIGN section 5).
+//! The raw flash seen by the littlefs volumes and the bond store.
 
 /// Why a raw flash call failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

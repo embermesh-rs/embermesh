@@ -1527,7 +1527,7 @@ fn sleep_with_chip_down_does_not_touch_it() {
     assert_eq!(fake.count("sleep"), 0);
 }
 
-// --- P5c U4a: RX duty cycle --------------------------------------------------
+// --- RX duty cycle --------------------------------------------------
 
 /// A rig with duty cycle wanted from the start.
 fn dc_rig(f: impl FnOnce(&mut State)) -> Rig {
@@ -2030,7 +2030,7 @@ fn dc_agc_reset_rearms() {
     });
 }
 
-// --- P5c U4b: adaptive CAD -----------------------------------------------------
+// --- adaptive CAD -----------------------------------------------------
 
 fn probe_cfg(interval_s: u8) -> CadConfig {
     CadConfig {

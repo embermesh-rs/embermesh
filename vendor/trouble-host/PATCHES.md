@@ -67,7 +67,7 @@ has neither `p256` nor `crypto-bigint`. `security` alone, with no backend, is a 
 (`src/lib.rs`). The embermesh workspace does not use this vendored copy (crates.io trouble-host, RustCrypto);
 host/test lockfiles that still contain `p256` ignore the advisory in `.cargo/audit.toml`.
 
-## 5. `aes` 0.9 and `cmac` 0.8 (D155)
+## 5. `aes` 0.9 and `cmac` 0.8
 
 `Cargo.toml` asks for `aes` 0.9.4 and `cmac` 0.8.0 (upstream: 0.8.2 and 0.7.2), so that the
 firmware has one RustCrypto generation (cipher 0.5, digest 0.11, hybrid-array) shared with
@@ -83,13 +83,13 @@ and the GAP database hash keep their vectors (`cargo test` in this crate and the
 One `SecretKey::new` plus `public_key` and nothing else, so the on-target stack measurement can
 tell the keygen from the DH.
 
-## 7. Packet pool flag inverted (`src/packet_pool.rs`, P7b item 1)
+## 7. Packet pool flag inverted (`src/packet_pool.rs`)
 
 `PacketBuf::free: bool` (default `true`) is now `used: bool` (default `false`), with `alloc`,
 `free` and `available` adjusted. The pool is then all zero, so `DEFAULT_POOL` (4 KB) lives in
 `.bss` instead of the flash initialiser image. Behaviour is the same.
 
-## 8. LESC central pairing only with the `central` feature (P7b, D172)
+## 8. LESC central pairing only with the `central` feature
 
 The firmware links the peripheral-only SoftDevice Controller and builds trouble-host without
 `central`, but the pairing code chose its role at run time, so the central state machine

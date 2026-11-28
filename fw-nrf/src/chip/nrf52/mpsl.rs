@@ -1,4 +1,4 @@
-//! MPSL and SoftDevice Controller bring-up (P4-DESIGN section 1, decision 81).
+//! MPSL and SoftDevice Controller bring-up.
 //!
 //! MPSL runs in every build: it owns RADIO, TIMER0 and RTC0 at priority P0 and manages the clocks
 //! and flash timeslots. The SoftDevice Controller is built only in companion builds. Init order,

@@ -81,8 +81,8 @@ impl ContentionTracker {
         t
     }
 
-    /// An all-zero tracker (backoff multiplier 0) for a blank role in `.bss` (P4-DESIGN
-    /// section 3); [`init_defaults`](Self::init_defaults) makes it equal to [`new`](Self::new).
+    /// An all-zero tracker (backoff multiplier 0) for a blank role in `.bss`;
+    /// [`init_defaults`](Self::init_defaults) makes it equal to [`new`](Self::new).
     pub const fn blank() -> Self {
         Self {
             ring: [Entry {

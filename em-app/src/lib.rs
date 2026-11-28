@@ -1,11 +1,10 @@
 //! EmberMesh application composition: the mesh loop around [`embermesh::role::Driver`], wake
 //! signals, USB and BLE companion links, the littlefs2 storage router, the bond store, RNG and
-//! clock adapters and the logger (P4-DESIGN section 1).
+//! clock adapters and the logger.
 //!
 //! Chip-agnostic and host-testable. The firmware crate (`fw-nrf`) supplies the drivers.
 //!
-//! Skeleton (unit U0): every public item of the design exists with its final signature; the
-//! bodies arrive with units A1 (core), A2 (USB), A3 (BLE) and A4 (storage).
+//! Platform-independent firmware layer: core, USB, BLE and storage.
 //!
 //! # Features
 //!
@@ -20,7 +19,7 @@
 #[cfg(test)]
 extern crate std;
 
-// Dependencies the skeleton does not call yet (units A1 and A4 use them).
+// Dependencies the skeleton does not call yet (later modules use them).
 use rand_core as _;
 
 pub mod ble;

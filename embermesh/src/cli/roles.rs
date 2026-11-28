@@ -102,7 +102,7 @@ pub(crate) fn server(cx: &mut Cx<'_>, command: &[u8], role: Role) {
 }
 
 /// The sensor's `io`: replies the board's GPIO word in hex. Upstream also writes it
-/// (`io <hex>`, `io r|s|t <hex>`); writes are not supported here (decision 100), so the argument
+/// (`io <hex>`, `io r|s|t <hex>`); writes are not supported here, so the argument
 /// is ignored and only the read is answered. Like upstream, any command starting with `io` is
 /// taken (it compares two bytes).
 fn sensor_io(cx: &mut Cx<'_>, _command: &[u8]) {

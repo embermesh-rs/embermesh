@@ -16,7 +16,7 @@ Roles: **companion** (phone app over BLE or USB), **repeater**, **room server**,
 | LilyGo T-Echo | nRF52840 | SX1262 | all five | UF2 |
 | RAK3401 + RAK13302 1 W | nRF52840 | SX1262 | companion, repeater | UF2 |
 | Seeed XIAO nRF54L15 + Wio-SX1262 | nRF54L15 | SX1262 | all five | SWD (`probe-rs` and the scripts in `fw-nrf/tools/`) |
-| RAK3312 | ESP32-S3 | SX1262 | none yet | not ready (phase P6) |
+| RAK3312 | ESP32-S3 | SX1262 | none yet | not ready (no firmware yet) |
 
 The nRF54L15 port is the newest. Back up the node before you flash it, and read the status note in
 [docs/flashing.md](docs/flashing.md#xiao-nrf54l15-swd).
@@ -37,7 +37,7 @@ The nRF54L15 port is the newest. Back up the node before you flash it, and read 
    appears. Do not erase the whole chip. The XIAO nRF54L15 is flashed over SWD. Per-board steps:
    [docs/flashing.md](docs/flashing.md).
 3. **Set your radio preset.** A new node listens but does not transmit until you choose a preset,
-   because the build default may be illegal where you are (D121):
+   because the build default may be illegal where you are:
 
    ```text
    set radio <freq>,<bw>,<sf>,<cr>

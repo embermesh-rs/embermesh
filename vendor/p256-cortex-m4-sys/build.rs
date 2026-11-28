@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .file("P256-Cortex-M4/p256-cortex-m4-asm-gcc.S")
             .flag("-march=armv7e-m");
 
-        // Size trim (D155): LESC needs key generation, ECDH, decoding an uncompressed point and
+        // Size trim: LESC needs key generation, ECDH, decoding an uncompressed point and
         // encoding one uncompressed. The assembly is one `.text` section, so these `#if` guards
         // are the only way to drop routines.
         for (name, value) in [

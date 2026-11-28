@@ -1,5 +1,5 @@
-//! ZephCore's dispatcher and mesh policy as a wrapper around a role's own handler
-//! (P3-ROLES-DESIGN, policy.rs). The production version of the conformance scenario's `Node`.
+//! ZephCore's dispatcher and mesh policy as a wrapper around a role's own handler.
+//! The production version of the conformance scenario's `Node`.
 //!
 //! [`ZcPolicy`] owns the dispatcher policy and the adaptive delays, composes the contention hooks
 //! with the inner handler, and forwards the rest.
@@ -74,7 +74,7 @@ impl<H: MeshHandler + ZcConfigSource> ZcPolicy<H> {
         }
     }
 
-    /// Wraps `inner` with an all-zero tracker, for a blank role in `.bss` (P4-DESIGN section 3).
+    /// Wraps `inner` with an all-zero tracker, for a blank role in `.bss`.
     /// Call [`ContentionTracker::init_defaults`] on [`contention_mut`](Self::contention_mut)
     /// before use.
     pub const fn blank(inner: H) -> Self {

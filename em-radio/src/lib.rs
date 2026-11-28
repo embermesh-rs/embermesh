@@ -1,6 +1,6 @@
 //! ZephCore radio drivers and the radio service.
 //!
-//! - [`LoRaChip`]: the async chip interface (DESIGN §3.4), driven by the
+//! - [`LoRaChip`]: the async chip interface, driven by the
 //!   radio service on the radio `InterruptExecutor`.
 //! - [`sx126x::Sx126x`]: SX1261/SX1262/SX1268 driver on `embedded-hal-async`
 //!   (`SpiDevice`, `Wait` inputs for DIO1 and BUSY, `OutputPin` reset).

@@ -1,6 +1,6 @@
 //! Runs the scenario files in `scenarios/p5/`: `<name>.topo`, `<name>.script` and `<name>.expect`
 //! (lines `msg ~ <text>` for the host messages, `console <node> ~ <text>` for a node's console).
-//! These cover the topology and script formats, including the P5 verbs `console_bytes`,
+//! These cover the topology and script formats, including the verbs `console_bytes`,
 //! `kiss_send`, `kiss_recv` and `set_battery_mv`; the asserting scenarios R1-R8, S1-S6 and K1-K5
 //! are in `p5_room.rs`, `p5_sensor.rs` and `p5_kiss.rs`.
 

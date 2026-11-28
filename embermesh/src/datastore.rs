@@ -1,4 +1,4 @@
-//! Data store over [`Storage`] (W7; DESIGN 3.6; ZephCore `ZephyrDataStore.cpp`,
+//! Data store over [`Storage`] (ZephCore `ZephyrDataStore.cpp`,
 //! `RepeaterDataStore.cpp`, `IdentityFile.cpp`, `PrefsFile.cpp`).
 //!
 //! [`CompanionStore`] holds identity, prefs, contacts and channels; [`ServerStore`] (repeater,
@@ -61,7 +61,7 @@ pub mod paths {
     pub const COMPANION_RADIO_UNSET: &str = "/radio_unset";
     /// The same marker for the server roles.
     pub const SERVER_RADIO_UNSET: &str = "/repeater/radio_unset";
-    /// KISS modem identity: its own key, never the server identity (P5 user decision (a)).
+    /// KISS modem identity: its own key, never the server identity, so a reflashed repeater or room server does not hand its key to the USB host.
     pub const KISS_IDENTITY: &str = "/kiss/_main.id";
     /// Where a damaged KISS identity is parked.
     pub const KISS_IDENTITY_BAD: &str = "/kiss/_main.id.bad";

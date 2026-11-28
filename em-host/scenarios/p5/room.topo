@@ -1,4 +1,4 @@
-# P5 room server: a room, a repeater next to it. The R1-R8 assertions are in tests/p5_room.rs;
+# Room server: a room, a repeater next to it. The R1-R8 assertions are in tests/p5_room.rs;
 # this scenario drives the same node through the topology and script formats.
 node room room seed=1
 node rep repeater seed=2

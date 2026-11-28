@@ -1,8 +1,8 @@
 //! The wired link of the nRF54L15: UARTE20 (SERIAL20) through the XIAO's SAMD11 USB-serial
-//! bridge, 115200 8N1, no flow control, into `em_app::link::serial_run` (P7-DESIGN C5, I6).
+//! bridge, 115200 8N1, no flow control, into `em_app::link::serial_run`.
 //!
 //! The servers' console and the KISS modem run on it from boot. The companion runs it only with
-//! feature `uart-companion` (D165: on in dev/HIL images, off in release, ZephCore parity); without
+//! feature `uart-companion` (on in dev/HIL images, off in release: ZephCore parity); without
 //! it the companion leaves UARTE20 unconfigured and its pins disconnected. The fault console
 //! always gets it. There is no DTR, so a session lasts until reboot, and the line cannot NAK:
 //! while the app's queues and the 1024-byte RX ring are full, further bytes are dropped and
@@ -10,7 +10,7 @@
 //! upstream panics on both).
 //!
 //! embassy-nrf's nRF54L `BufferedUarte` (its v2 driver) counts RX bytes in the UARTE itself, so,
-//! unlike the nRF52 driver P7-DESIGN C5 was written against, it takes no TIMER or PPI channels.
+//! unlike the nRF52 driver, it takes no TIMER or PPI channels.
 
 use em_app::link::{UsbMode, serial_run};
 use embassy_executor::Spawner;
@@ -78,8 +78,8 @@ fn spawn_uart(spawner: Spawner, p: WiredParts, mode: UsbMode) {
 }
 
 /// Starts the UART link in the mode of `kind` (the companion only with `uart-companion`). MPSL is
-/// running; nothing here needs it (the HFINT clock is used: the HFXO lease of P7-DESIGN R7 is the
-/// fallback if HIL shows UART errors).
+/// running; nothing here needs it (the HFINT clock is used: holding the HFXO is the
+/// fallback if hardware tests show UART errors).
 pub fn start(
     spawner: Spawner,
     p: WiredParts,

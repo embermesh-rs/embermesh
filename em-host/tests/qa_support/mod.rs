@@ -1,4 +1,4 @@
-//! Shared helpers for the P3 QA scenario tests (`tests/qa_*.rs`).
+//! Shared helpers for the QA scenario tests (`tests/qa_*.rs`).
 //!
 //! `Net` wraps a [`Sim`] with an attentive app on every companion: whatever a companion sends
 //! to its app is drained into a per-node inbox after every simulated instant, so the in-memory
@@ -15,7 +15,7 @@ use meshcore::companion::{
 use meshcore::consts::{MAX_TRANS_UNIT, PH_TYPE_SHIFT};
 use meshcore::packet::Packet;
 
-/// Runs `f` on a thread with a big stack: a booted role is large (decision 50).
+/// Runs `f` on a thread with a big stack: a booted role is large.
 pub fn big_stack(f: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(256 << 20)

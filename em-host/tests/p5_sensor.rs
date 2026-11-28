@@ -1,4 +1,4 @@
-//! P5 sensor scenarios S1 to S6 in the simulator: raw clients talk to a booted `SensorRole`
+//! Sensor scenarios S1 to S6 in the simulator: raw clients talk to a booted `SensorRole`
 //! over the simulated radio while the test moves the battery reading and the clock.
 
 mod p5_support;

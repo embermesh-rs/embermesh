@@ -1,4 +1,4 @@
-//! The ZephCore USB serial state machine, pure and host-tested (P4-DESIGN section 6).
+//! The ZephCore USB serial state machine, pure and host-tested.
 //!
 //! Companion mode: binary frames `'<' lenLo lenHi payload`; length 0 or above 176 is refused and
 //! resynchronised; a frame or text line unfinished for more than 2000 ms is reset (checked on
@@ -17,13 +17,13 @@
 use embermesh::link::LinkEvent;
 use meshcore::consts::MAX_FRAME_SIZE;
 
-/// The text-CLI banner, once per session, as ZephCore's (decision 79).
+/// The text-CLI banner, once per session, as ZephCore's.
 pub const BANNER: &[u8] = b"\r\n=== ZephCore Companion ===\r\n";
 /// A frame or text line unfinished this long is dropped (ZephCore `USB_FRAME_TIMEOUT_MS`).
 pub const FRAME_TIMEOUT_MS: u32 = 2000;
 /// Longest text line in bytes, including ZephCore's terminator slot (`USB_TEXT_LINE_MAX`).
 pub const TEXT_LINE_MAX: usize = 128;
-/// Console mode: input is discarded this long after DTR rises (decision 9).
+/// Console mode: input is discarded this long after DTR rises, so a host tty's echo of the first bytes is not read as input.
 pub const CONSOLE_QUIET_MS: u32 = 50;
 
 /// The companion frame sync byte, host to device.
@@ -172,7 +172,7 @@ impl UsbDemux {
     }
 
     fn push_companion(&mut self, now_ms: u32, bytes: &[u8], sink: &mut dyn DemuxSink) {
-        // Checked only when bytes arrive, never by a timer (decision 37).
+        // Checked only when bytes arrive, never by a timer (ZephCore resets its decoder on an inter-byte timeout; this decoder has no clock).
         if self.rx != Rx::Idle
             && !bytes.is_empty()
             && now_ms.wrapping_sub(self.start_ms) > FRAME_TIMEOUT_MS

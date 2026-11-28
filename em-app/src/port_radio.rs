@@ -1,5 +1,5 @@
 //! `PortRadio`: a zero-sized `meshcore::radio::Radio` that forwards to a static
-//! [`RadioPort`], so the role's blank can be const-constructed (P4-DESIGN section 3).
+//! [`RadioPort`], so the role's blank can be const-constructed.
 
 use core::cell::RefCell;
 

@@ -15,7 +15,7 @@ rust-version = "1.97"
 # version 2.0 and cannot mount a Zephyr (2.1) volume. Shared with the s4-lfs spike and fw-nrf.
 [patch.crates-io]
 littlefs2 = { path = "vendor/littlefs2" }
-# Vendored curve25519-dalek 5.0.0: scalar mul/reduce share `montgomery_mul` (P7b, D172). See its PATCHES.md.
+# Vendored curve25519-dalek 5.0.0: scalar mul/reduce share `montgomery_mul`. See its PATCHES.md.
 curve25519-dalek = { path = "../ember-meshcore/vendor/curve25519-dalek" }
 
 [workspace.lints.rust]

@@ -1,6 +1,6 @@
-//! Board information a role reads synchronously (P3-ROLES-DESIGN, board.rs).
+//! Board information a role reads synchronously.
 //!
-//! DESIGN 3.9's `Board` is split: this is the sync info part. Reboot, power-off and bootloader
+//! The `Board` is split: this is the sync info part. Reboot, power-off and bootloader
 //! entry stay with the platform and are reached only through [`crate::role::Halt`].
 
 use meshcore::lpp::CayenneLpp;
@@ -48,7 +48,7 @@ pub trait Board {
     }
     /// Sensor `io` command (upstream `MainBoard::setGpio`).
     fn set_gpio(&mut self, _v: u32) {}
-    /// The GPS receiver, on a board that has one (D64). `None` makes every GPS command answer as
+    /// The GPS receiver, on a board that has one. `None` makes every GPS command answer as
     /// ZephCore does without one.
     fn gps(&self) -> Option<&dyn crate::gps::GpsLink> {
         None

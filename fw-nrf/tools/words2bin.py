@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert `probe-rs read --format simple-hex b32 ...` output to a binary image (P7 I10).
+"""Convert `probe-rs read --format simple-hex b32 ...` output to a binary image.
 
 Usage (run as `python3 -I words2bin.py`):
 

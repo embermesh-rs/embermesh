@@ -1,4 +1,4 @@
-//! QA (P3): repeater administration from a companion over the air — login (admin, guest,
+//! QA: repeater administration from a companion over the air — login (admin, guest,
 //! wrong), remote CLI, ACL persistence across reboot, failed-login limiting, replay.
 
 pub mod qa_support;
@@ -98,7 +98,7 @@ fn admin_login_two_hops_then_remote_ver_set_get_neighbors() {
         let local = local_cli(&mut net, r2, "get name");
         assert!(local.contains("> QA-R2"), "{local:?}");
 
-        // r2's neighbour table lists r1 (repeaters list repeaters only, decision 50).
+        // r2's neighbour table lists r1 (repeaters list repeaters only).
         let k1 = net.key(r1);
         let nb = remote_cli(&mut net, c, &k2, "neighbors").expect("neighbors reply");
         let p1: String = k1[..4].iter().map(|b| format!("{b:02X}")).collect();
@@ -175,7 +175,7 @@ fn many_wrong_logins_do_not_lock_out_the_admin() {
             let r = login(&mut net, c, &k2, &format!("bad{i}"));
             assert!(r.is_none_or(|f| f[0] == PUSH_CODE_LOGIN_FAIL));
         }
-        // ZephCore's limiter only counts (decision 49): the right password still works.
+        // ZephCore's limiter only counts: the right password still works.
         let ok = login(&mut net, c, &k2, "password").expect("login after failures");
         assert_eq!(ok[0], PUSH_CODE_LOGIN_SUCCESS);
     });

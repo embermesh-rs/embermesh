@@ -165,7 +165,7 @@ impl Radio for ScriptRadio {
     }
 }
 
-/// The oracle's callbacks: they log. `rssi` is the radio service's last sample (D105); the
+/// The oracle's callbacks: they log. `rssi` is the radio service's last sample; the
 /// oracle's callback reads -97.5, so `Some(-97)` is what the truncating cast gives.
 struct ScriptCtl {
     now: Rc<Cell<u32>>,

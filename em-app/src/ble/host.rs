@@ -2,7 +2,7 @@
 //! and bond persistence. Spike S1's logic, moved here (it is verified on hardware, not on the
 //! host; the rules it applies are in [`super::bonds`] and tested there).
 //!
-//! Security rules (DESIGN section 3.7, ZephCore ADR 0004):
+//! Security rules:
 //!
 //! - every NUS attribute (RX value, TX CCCD) requires an authenticated link; an unpaired phone
 //!   gets ATT "insufficient authentication" and pairs;
@@ -172,7 +172,7 @@ impl<C: Controller> BondTable for StackTable<'_, '_, C> {
     }
 }
 
-/// Factory reset hook (decision 77): removes every bond from the stack and erases the store.
+/// Factory reset hook (unlike ZephCore, bonds are erased too): removes every bond from the stack and erases the store.
 /// [`ble_run`] does this itself when [`BleShared::request_factory_reset`] is called; this is
 /// for a caller that holds the stack and the store while `ble_run` is not running.
 ///
@@ -310,7 +310,7 @@ pub async fn ble_run<C: ConnUpdateController>(
             continue;
         }
         if let Some(ms) = backoff.take_pause() {
-            // No connectable advertising after a failed pairing (H1/L2). A factory reset still
+            // No connectable advertising after a failed pairing. A factory reset still
             // gets through.
             log::warn!("pairing backoff: not advertising for {} s", ms / 1000);
             if let Either::Second(()) = select(
@@ -353,7 +353,7 @@ pub async fn ble_run<C: ConnUpdateController>(
                 "no stored bond for this address"
             }
         );
-        // Never evict on connect (M2): eviction waits for a completed authenticated pairing.
+        // Never evict on connect: eviction waits for a completed authenticated pairing.
         if let Err(e) = conn.set_bondable(true) {
             log::warn!("set_bondable failed: {e:?}");
         }
@@ -448,12 +448,12 @@ async fn serve<C: ConnUpdateController>(
                     break End::Link;
                 }
                 GattConnectionEvent::PassKeyDisplay(key) => {
-                    // The value is never logged (L5).
+                    // The value is never logged.
                     log::info!("pairing: passkey entry, this device displays the static passkey");
                     if key.value() != params.passkey {
                         log::error!("pairing: displayed passkey differs from the configured one");
                     }
-                    // Give the person time to type it (D88); a stalled pairing still ends here.
+                    // Give the person time to type it; a stalled pairing still ends here.
                     // Only the first display moves the deadline: a second one on the same link
                     // must not re-arm the long window.
                     if !pairing_started && deadline.is_some() {
@@ -462,7 +462,7 @@ async fn serve<C: ConnUpdateController>(
                         );
                     }
                     pairing_started = true;
-                    // The UI shows the PIN while this lasts (D89).
+                    // The UI shows the PIN while this lasts.
                     shared.pairing_started(
                         u32::try_from(backoff.passkey_window_ms()).unwrap_or(u32::MAX),
                     );

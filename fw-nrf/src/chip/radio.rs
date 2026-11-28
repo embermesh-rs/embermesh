@@ -1,5 +1,5 @@
 //! The LoRa radio: SPI and pins to an `Sx126x`, the `RadioService` on the radio executor and the
-//! `RadioPort` the mesh task uses (P4-DESIGN section 2 and Data flow step 10 and 12).
+//! `RadioPort` the mesh task uses.
 //!
 //! Embassy tasks cannot be generic, so the chip is one concrete [`BoardChip`] for both boards
 //! (`rx_en: Option<Output>`). The radio service never touches storage or the RNG.

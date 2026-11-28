@@ -42,7 +42,7 @@ pub(crate) enum PwMatch {
 
 /// ZephCore server password check. `rx` is the received password (cut to 15 bytes), `admin` and
 /// `guest` the stored ones zero-padded to 16 bytes. All comparisons are constant-time over the
-/// full 16 bytes. An empty admin password never matches (D52: it would match an empty request).
+/// full 16 bytes. An empty admin password never matches (it would match an empty request).
 /// Admin wins over guest.
 ///
 /// The guest comparison is exactly the repeater's: an empty stored guest password matches an empty

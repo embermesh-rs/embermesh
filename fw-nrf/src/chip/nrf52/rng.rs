@@ -1,5 +1,4 @@
-//! The hardware TRNG as an entropy source, and the SDC's RNG over the shared cell
-//! (P4-DESIGN section 7).
+//! The hardware TRNG as an entropy source, and the SDC's RNG over the shared cell.
 //!
 //! The SoftDevice Controller calls its RNG only from `mpsl_low_priority_process` (thread mode:
 //! `mpsl_task` or the flash bridge), so sharing the one TRNG through the thread-mode mutex of

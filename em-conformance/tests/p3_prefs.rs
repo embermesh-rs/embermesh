@@ -1,4 +1,4 @@
-//! P3: `embermesh::prefs::json` against `vectors/prefs.json` (ZephCore `helpers/PrefsJson.cpp` on the
+//! `embermesh::prefs::json` against `vectors/prefs.json` (ZephCore `helpers/PrefsJson.cpp` on the
 //! host, nRF52 build defaults = `BuildDefaults::default()`). Byte-for-byte comparison of the saved
 //! text; for loads also the load result.
 //!
@@ -16,11 +16,11 @@ use serde_json::Value;
 const ALLOW: &[(&str, &str)] = &[
     (
         "prefs/load/repeater/srv-backoff",
-        "DECISIONS 17: integer loads use 32-bit `long` atol (ARM); the host oracle's 64-bit atol loads u32 4294967295",
+        "integer loads use 32-bit `long` atol (ARM); the host oracle's 64-bit atol loads u32 4294967295",
     ),
     (
         "prefs/load/room/srv-backoff",
-        "DECISIONS 17: integer loads use 32-bit `long` atol (ARM); the host oracle's 64-bit atol loads u32 4294967295",
+        "integer loads use 32-bit `long` atol (ARM); the host oracle's 64-bit atol loads u32 4294967295",
     ),
 ];
 

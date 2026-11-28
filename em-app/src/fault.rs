@@ -1,5 +1,4 @@
-//! The fault console: what runs instead of the mesh after repeated panics (P4-DESIGN, Data flow
-//! step 6). The firmware reads USB console bytes, feeds them to a [`FaultConsole`] and acts on
+//! The fault console: what runs instead of the mesh after repeated panics. The firmware reads USB console bytes, feeds them to a [`FaultConsole`] and acts on
 //! the [`FaultCmd`] it returns.
 
 use heapless::Vec;

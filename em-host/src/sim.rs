@@ -741,7 +741,7 @@ impl Sim {
             );
             if generated {
                 // A volume that holds a deterministic sim identity must never reach a radio.
-                // The P4 firmware will refuse a volume carrying this marker.
+                // The firmware refuses a volume carrying this marker.
                 if let NodeStorage::Dir(d) = &n.storage
                     && let Err(e) = fs::write(d.root().join(SIM_ONLY_MARKER), SIM_ONLY_TEXT)
                 {

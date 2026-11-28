@@ -1,5 +1,5 @@
 //! The littlefs2 storage router: `/lfs` on the internal flash and, on the XIAO companion,
-//! `/ext` on QSPI (P4-DESIGN section 5).
+//! `/ext` on QSPI.
 //!
 //! File placement: `contacts3`, `channels2` and `adv_blobs` live on `/ext` when it is usable and
 //! otherwise on `/lfs` (ZephCore's fallback); everything else lives on `/lfs`. Each operation
@@ -295,7 +295,7 @@ impl<D: BlockDevice> Slot<D> {
                 // Truncate on open: littlefs commits the new contents only at `sync`, so a power
                 // cut keeps the old file, and the old blocks are not copied forward. Writing over
                 // the old file without truncating made littlefs carry the unread tail into new
-                // blocks, needing a second full copy of the file in free space (HIL-4, D87).
+                // blocks, needing a second full copy of the file in free space.
                 // A write error (NoSpace, device) marks the file errored in littlefs, so the
                 // close that follows commits nothing and the old file survives (tested). A source
                 // Every error `drain` can return comes from `put`: a littlefs write error, which

@@ -1,6 +1,6 @@
 //! TEST ONLY (feature `hang-test`, never in a shipped image): a repeater console that wedges the
 //! mesh loop on `hang` (the 30 s watchdog then resets the chip) or panics on `panic`, to prove
-//! the boot-loop detection on hardware (D93).
+//! the boot-loop detection on hardware.
 
 use embermesh::link::Console;
 

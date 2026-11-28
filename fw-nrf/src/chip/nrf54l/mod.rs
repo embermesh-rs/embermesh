@@ -1,4 +1,4 @@
-//! The nRF54L15 half of the chip layer (P7-DESIGN C1, I2): the interrupt table and radio executor
+//! The nRF54L15 half of the chip layer: the interrupt table and radio executor
 //! on `SWI01`, the MPSL and SDC peripherals, CRACEN, SAADC, the `MSPLIM` stack guard, the UARTE20
 //! wired link, and the on-chip register code in [`soc`]. The shared modules of [`crate::chip`]
 //! reach it only through the facade names, which match the nRF52 half's.

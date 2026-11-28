@@ -25,7 +25,7 @@ impl RegionLoad {
         l
     }
 
-    /// All zero, for a blank role in `.bss` (P4-DESIGN section 3); [`init`](Self::init) makes it
+    /// All zero, for a blank role in `.bss`; [`init`](Self::init) makes it
     /// equal to [`new`](Self::new).
     pub const fn blank() -> Self {
         Self {
@@ -75,7 +75,7 @@ impl RegionState {
         Self::default()
     }
 
-    /// All zero, for a blank role in `.bss` (P4-DESIGN section 3).
+    /// All zero, for a blank role in `.bss`.
     pub const fn blank() -> Self {
         Self {
             map: RegionMap::blank(),

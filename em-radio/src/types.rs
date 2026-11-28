@@ -1,4 +1,4 @@
-//! Chip-independent radio types shared by every driver (DESIGN §3.4, §3.9).
+//! Chip-independent radio types shared by every driver.
 
 use bitflags::bitflags;
 
@@ -149,7 +149,7 @@ pub struct Tcxo {
     pub startup_us: u32,
 }
 
-/// Board wiring of the LoRa radio (DESIGN §3.9).
+/// Board wiring of the LoRa radio.
 ///
 /// Lives in `em-radio` because [`LoRaChip::init`](crate::LoRaChip::init)
 /// consumes it; `embermesh::board::BoardCaps` is expected to embed it.

@@ -1,4 +1,4 @@
-//! CRACEN's TRNG as the entropy source, and the SDC's RNG over the shared cell (P7-DESIGN C2, C9).
+//! CRACEN's TRNG as the entropy source, and the SDC's RNG over the shared cell.
 //!
 //! CRACEN runs with its ring oscillators, its NIST start-up and online health tests and its
 //! conditioning function (the reset values of `RNGCONTROL.CONTROL`, written explicitly by the
@@ -6,7 +6,7 @@
 //! fresh CRACEN bytes, so a weaker-than-specified source still yields full-entropy output for
 //! key generation. There is no counter or state in the hash input: a stuck source gives
 //! repeating output, which the cell's continuous test catches. A CRACEN timeout or Error state
-//! is an entropy fault (`em_app::entropy_fault`: the D154 Rng marker, then the reset).
+//! is an entropy fault (`em_app::entropy_fault`: the Rng panic-source marker, then the reset).
 //!
 //! The SoftDevice Controller calls its RNG only from `mpsl_low_priority_process` (thread mode:
 //! `mpsl_task` or the flash bridge), so sharing the one source through the thread-mode mutex of

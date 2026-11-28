@@ -785,7 +785,7 @@ fn stored_blob(store: &Store, key: &[u8; 32]) -> Option<super::blobs::BlobRec> {
         .find(|r| r.key == key[..7] && r.len != 0)
 }
 
-/// Decision 57: the advert of a contact heard before a reboot is still there afterwards, so
+/// The advert of a contact heard before a reboot is still there afterwards, so
 /// share and export keep working (the all-RAM version answered `ERR_BAD_STATE` and
 /// `ERR_NOT_FOUND`).
 #[test]
@@ -1578,7 +1578,7 @@ fn send_cli_raw(a: &mut Node, to: &[u8; 32], ts: u32, text: &[u8]) {
         .expect("sent");
 }
 
-/// H1: an allow-listed contact cannot reach local-only commands with timestamp 0.
+/// An allow-listed contact cannot reach local-only commands with timestamp 0.
 #[test]
 fn remote_cli_with_timestamp_zero_is_dropped() {
     let (mut a, mut b) = pair();
@@ -1599,7 +1599,7 @@ fn remote_cli_with_timestamp_zero_is_dropped() {
     );
 }
 
-/// M2: a replayed remote command (same timestamp, packet no longer in the seen table) is
+/// A replayed remote command (same timestamp, packet no longer in the seen table) is
 /// not run again.
 #[test]
 fn remote_cli_replay_is_dropped() {
@@ -1660,7 +1660,7 @@ fn remote_cli_replay_is_dropped() {
     assert_eq!(cli_replies, 1);
 }
 
-/// M1: the key switches gate the app link's CLI but not the USB console.
+/// The key switches gate the app link's CLI but not the USB console.
 #[test]
 fn key_switches_gate_app_cli_not_console() {
     let mut n = Node::new(40);
@@ -1709,7 +1709,7 @@ fn key_switches_gate_app_cli_not_console() {
     assert!(r.len() > 64, "{:?}", &r[1..]);
 }
 
-/// L5: a full queue never evicts the message the app was handed and has not confirmed.
+/// A full queue never evicts the message the app was handed and has not confirmed.
 #[test]
 fn offline_queue_keeps_the_delivered_head() {
     let mut q = Box::new(OfflineQueue::new());
@@ -2067,7 +2067,7 @@ fn ui_switch_bits_persist_prefs_and_off_grid_retunes() {
     assert!(!fx.save.contains(SaveMask::PREFS));
 }
 
-// ---- GPS (D64) ------------------------------------------------------------------------------
+// ---- GPS ------------------------------------------------------------------------------
 
 fn fake_gps(n: &mut Node) -> &crate::testkit::FakeGps {
     n.rig.board.gps.get_or_insert_with(Default::default)

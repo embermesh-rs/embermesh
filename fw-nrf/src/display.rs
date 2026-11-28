@@ -1,4 +1,4 @@
-//! The TFT UI (feature `display`, P5b): boot splash and chime, then the pages of
+//! The TFT UI (feature `display`): boot splash and chime, then the pages of
 //! [`crate::pure::ui`], the user button's gestures, the buzzer, and the backlight timeout.
 //!
 //! It follows ZephCore's button UI (`helpers/ui-button/ui_task.c`): one tap on the user button is
@@ -334,7 +334,7 @@ pub async fn button_task(
         let (next_low, prev_low) = (next.is_low(), prev.is_low());
         if next_low != raw.0 || prev_low != raw.1 {
             crate::btrace!(
-                "RAW P3 top={} bot={} by={} late={}",
+                "RAW buttons top={} bot={} by={} late={}",
                 u8::from(next_low),
                 u8::from(prev_low),
                 woke,

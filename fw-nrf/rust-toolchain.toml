@@ -1,4 +1,4 @@
-# The nRF firmware builds on a pinned nightly (D153): -Zlocation-detail, -Zfmt-debug,
+# The nRF firmware builds on a pinned nightly: -Zlocation-detail, -Zfmt-debug,
 # -Cpanic=immediate-abort and build-std (core, alloc, optimize_for_size) are nightly-only. The host
 # crates in ../ stay on stable (../rust-toolchain.toml); the host tests of src/pure run on stable
 # too (see README.md).

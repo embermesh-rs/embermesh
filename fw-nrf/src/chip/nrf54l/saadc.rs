@@ -1,4 +1,4 @@
-//! Battery sampling on the nRF54L SAADC (P7-DESIGN I2): gain 2/8 (1/4) on the internal 0.9 V
+//! Battery sampling on the nRF54L SAADC: gain 2/8 (1/4) on the internal 0.9 V
 //! reference, so the full scale is 3.6 V as on the nRF52's 1/6 of 0.6 V and the boards' `mult`
 //! keeps its meaning; 12 bit, hardware oversampling x8 (burst), 10 us acquisition. As ZephCore's
 //! `ZephyrBoard::getBattMilliVolts`: enable the divider if it is switched, let it settle, average

@@ -1,4 +1,4 @@
-# P5 KISS modem next to a repeater. K1-K5 are in tests/p5_kiss.rs. Add kiss=5100 to the node
+# KISS modem next to a repeater. K1-K5 are in tests/p5_kiss.rs. Add kiss=5100 to the node
 # line to also open the raw TCP console on 127.0.0.1:5100.
 node k kiss seed=5
 node rep repeater seed=6

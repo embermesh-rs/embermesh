@@ -1,5 +1,5 @@
 //! Helpers shared by the server roles (repeater, room server, sensor; KISS uses only the
-//! identity half of [`boot`]). P5-DESIGN "Components": a pure move out of
+//! identity half of [`boot`]). A pure move out of
 //! `repeater/{handler,host,mod}.rs`, with no change of behaviour.
 
 pub(crate) mod boot;

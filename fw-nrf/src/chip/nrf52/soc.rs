@@ -1,5 +1,5 @@
 //! The register-level boot code of the nRF52840, called by the shared `chip::boot` and `lib.rs`
-//! (the facade's `soc`, P7-DESIGN I2).
+//! (the facade's `soc`).
 //!
 //! `GPREGRET2` holds the unclean-boot marker; `GPREGRET` belongs to the Adafruit bootloader and is
 //! written only to request the UF2 drive (0x57) or BLE OTA (0xA8).
@@ -22,14 +22,17 @@ const DFU_MAGIC_OTA: u32 = 0xA8;
 pub const DFU: DfuSupport = DfuSupport::Nrf52;
 /// Whether `start ota` reboots into the bootloader's BLE OTA. The nRF52 images answer `start ota`
 /// with "no OTA in this build" (the CLI host's default), which stays: the BLE OTA reboot is wired
-/// in `Halt` but no command reaches it. Flipping this is a behaviour change, not part of U1.
+/// in `Halt` but no command reaches it. Flipping this is a behaviour change, not part of this change.
 pub const OTA_REBOOT: bool = false;
 /// Whether `get pwrmgt.*` is supported (ZephCore: nRF52 only).
 pub const PWRMGT: bool = true;
 /// The RESETREAS bit table of this chip, for `pure::reset::reset_reason_text`.
 pub const RESET_LABELS: &[(&str, u32)] = crate::pure::reset::NRF52_LABELS;
 /// The reset reason text for this chip's RESETREAS.
-pub fn reset_text(reason: u32, panic: Option<crate::pure::panic_mark::PanicMark>) -> heapless::String<{ crate::pure::reset::REASON_LEN }> {
+pub fn reset_text(
+    reason: u32,
+    panic: Option<crate::pure::panic_mark::PanicMark>,
+) -> heapless::String<{ crate::pure::reset::REASON_LEN }> {
     crate::pure::reset::reset_reason_text(RESET_LABELS, reason, panic)
 }
 /// The RESETREAS classes of this chip, for `PanicMark::carried_for`.

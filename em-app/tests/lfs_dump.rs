@@ -1,4 +1,4 @@
-//! Host mount test for a real ZephCore `/lfs` dump (P7 U6, test H0).
+//! Host mount test for a real ZephCore `/lfs` dump.
 //!
 //! The dump holds the node's private key (`_main.id`) and BLE keys, so it is never committed and
 //! this test never prints file contents. Without `EM_LFS_DUMP` it does nothing and passes.

@@ -1,7 +1,7 @@
 //! BLE bond records and the raw A/B bond store at 0xD0000..0xD4000 (S1BD format v1, two 4 KB
-//! slots; P4-DESIGN section 6), and the rules that decide which bonds live where.
+//! slots), and the rules that decide which bonds live where.
 //!
-//! The rules (decisions 3, 30, 77):
+//! The rules:
 //!
 //! - never evict on connect; after an authenticated pairing completes: sanitize the stack's
 //!   table (drop stubs and duplicates, never persist a stub), evict the oldest bonds other than
@@ -149,8 +149,8 @@ impl<D: BlockDevice> BondStore<D> {
         Slot::decode(&self.buf)
     }
 
-    /// Reads the newest valid slot into `out` (empty if none), without stubs and duplicates
-    /// (decision 3), and remembers which slot to write next.
+    /// Reads the newest valid slot into `out` (empty if none), without stubs and duplicates,
+    /// and remembers which slot to write next.
     pub fn load(&mut self, out: &mut heapless::Vec<BondRecord, MAX_BONDS>) {
         out.clear();
         let slots: [Result<Slot, DecodeError>; SLOT_COUNT] =
@@ -206,7 +206,7 @@ impl<D: BlockDevice> BondStore<D> {
     }
 
     /// Erases every slot other than `keep`, so a replaced or unbonded peer's keys do not linger
-    /// in the old page (L3). `keep` is already written and verified, and boot picks the only
+    /// in the old page. `keep` is already written and verified, and boot picks the only
     /// valid slot, so a power cut anywhere in here loses nothing; a failed erase only leaves
     /// the old page as it was (the next save erases it first).
     fn scrub_stale(&mut self, keep: usize) {
@@ -363,7 +363,7 @@ pub enum Commit {
         /// What sanitizing removed.
         dropped: Dropped,
     },
-    /// Rebuilding the stack's table failed; nothing was persisted (L1).
+    /// Rebuilding the stack's table failed; nothing was persisted.
     RebuildFailed,
     /// The save failed.
     SaveFailed(BondStoreError),
@@ -427,7 +427,7 @@ pub fn restore_table<T: BondTable, D: BlockDevice>(
     added
 }
 
-/// Factory reset (decision 77): clears the stack's bonds and erases the store.
+/// Factory reset (unlike ZephCore, which leaves its bonds in place): clears the stack's bonds and erases the store.
 ///
 /// # Errors
 ///
@@ -641,7 +641,7 @@ mod tests {
 
     #[test]
     fn corrupt_newest_slot_falls_back_to_the_older_one_when_it_is_still_there() {
-        // After a completed save the stale slot is scrubbed (L3), so the fallback exists only
+        // After a completed save the stale slot is scrubbed, so the fallback exists only
         // while a save is in flight; build that state from two images.
         let mut s = store();
         s.save(&[peer(1)]).unwrap();

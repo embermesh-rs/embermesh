@@ -1,5 +1,5 @@
 //! One littlefs2 volume over a [`BlockDevice`]: read-only probe, blank check, format (disk
-//! version 2.1) and a mount per operation (P4-DESIGN section 5).
+//! version 2.1) and a mount per operation.
 
 use embermesh::storage::StoreError;
 use littlefs2::consts::{U4, U64};

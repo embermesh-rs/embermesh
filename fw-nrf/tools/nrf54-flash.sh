@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Flash an nRF54L15 ELF over SWD (P7-DESIGN I10, test rows H2-H8).
+# Flash an nRF54L15 ELF over SWD.
 #
 #   nrf54-flash.sh <elf>
 #
@@ -38,5 +38,5 @@ probe write b32 0x20039FEC 0
 probe reset
 sleep "$wait_s"
 probe read b32 0x0 1 >/dev/null ||
-    die "flashed, but the target cannot be attached after ${wait_s}s (D139: SWD unreachable in idle)"
+    die "flashed, but the target cannot be attached after ${wait_s}s (SWD unreachable in idle)"
 echo "flash ok, attach ok after ${wait_s}s" >&2

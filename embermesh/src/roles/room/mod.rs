@@ -1,5 +1,5 @@
 //! The room server role: `Mesh<R>` plus `ZcPolicy<RoomMesh>` (ZephCore `app/RoomServerMesh.cpp`
-//! and `src/main_room_server.cpp`; P5-DESIGN "Room server").
+//! and `src/main_room_server.cpp`).
 //!
 //! One [`Role::on_event`] pass services, in ZephCore's order: console lines, the mesh poll, the
 //! post push engine, the advert, radio and lazy ACL timers, the maintenance pass and the queued
@@ -7,11 +7,11 @@
 //! telemetry) and remote CLI commands are queued by the mesh hooks (depth 4) and run after the
 //! poll.
 //!
-//! Posts live in RAM only (P5-DESIGN user decision (b)): they are lost on reboot, as in both
+//! Posts live in RAM only: they are lost on reboot, as in both
 //! references. Files are the repeater's (`/lfs/repeater/`): a repeater and a room server on one
 //! board share identity, prefs and ACL.
 //!
-//! Not in P5: GPS, the packet log file and the uplink.
+//! Not in this role: GPS, the packet log file and the uplink.
 
 mod handler;
 mod host;
@@ -141,7 +141,7 @@ fn without_acl(save: SaveMask) -> SaveMask {
 }
 
 impl<R: Radio> RoomServerRole<R> {
-    /// A role of which every byte is zero (P4-DESIGN section 3), `const` so a platform can place
+    /// A role of which every byte is zero, `const` so a platform can place
     /// it in `.bss` and fill it with [`BootInPlace::boot_in_place`]. Does not touch `radio`.
     pub const fn blank(radio: R) -> Self {
         Self {
@@ -283,7 +283,7 @@ impl<R: Radio> RoomServerRole<R> {
         }
     }
 
-    /// A validated GPS fix and the device's own GPS switch (D64): the fix sets the wall clock (a
+    /// A validated GPS fix and the device's own GPS switch: the fix sets the wall clock (a
     /// trusted source: it re-anchors the admin replay floor and arms the mesh time sync's
     /// suppression, like a manual set) and becomes the live position; the switch goes to the prefs.
     fn gps_step(&mut self, sys: &mut Sys<'_>) {

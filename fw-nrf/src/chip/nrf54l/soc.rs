@@ -1,8 +1,8 @@
 //! The register-level boot code of the nRF54L15, called by the shared `chip::boot` and `lib.rs`
-//! (the facade's `soc`, P7-DESIGN I2, C6, C8; the settings U0 verified on hardware, D173).
+//! (the facade's `soc`; the settings were verified on hardware).
 //!
-//! - [`pre_init`] runs before `embassy_nrf::init`: GRTC quieted (D135), the one-time re-reset
-//!   after a debugger or software reset (the SWD lock of D139), and the nrfx `SystemInit` and
+//! - [`pre_init`] runs before `embassy_nrf::init`: GRTC quieted, the one-time re-reset
+//!   after a debugger or software reset (which otherwise leaves SWD locked), and the nrfx `SystemInit` and
 //!   Zephyr `soc.c` steps embassy-nrf 0.11 lacks: erratum 37, the ES-PDK word, the RESETREAS pin
 //!   rule, RRAMC low-power mode, the instruction cache, and the crystal load capacitors from FICR.
 //! - [`post_init`] runs after it: the nrfx TAMPC sequence that opens the debug signals.
@@ -36,7 +36,10 @@ pub const PWRMGT: bool = false;
 /// The RESETREAS bit table of this chip, for `pure::reset::reset_reason_text`.
 pub const RESET_LABELS: &[(&str, u32)] = crate::pure::reset::NRF54L_LABELS;
 /// The reset reason text for this chip's RESETREAS.
-pub fn reset_text(reason: u32, panic: Option<crate::pure::panic_mark::PanicMark>) -> heapless::String<{ crate::pure::reset::REASON_LEN }> {
+pub fn reset_text(
+    reason: u32,
+    panic: Option<crate::pure::panic_mark::PanicMark>,
+) -> heapless::String<{ crate::pure::reset::REASON_LEN }> {
     crate::pure::reset::reset_reason_text_por::<false>(RESET_LABELS, reason, panic)
 }
 /// The RESETREAS classes of this chip, for `PanicMark::carried_for`.
@@ -45,10 +48,10 @@ pub const RESET_CLASSES: crate::pure::panic_mark::ResetClasses = crate::pure::re
 /// RESETREAS as [`pre_init`] found it (before any write), for [`take_resetreas`].
 static BOOT_REASON: AtomicU32 = AtomicU32::new(0);
 
-// --- the re-reset (D173) ------------------------------------------------------------------------
+// --- the re-reset ------------------------------------------------------------------------
 
 /// About 3 s at the 64 MHz the chip boots with (before `embassy_nrf::init` sets the PLL): long
-/// enough for the probe-rs session that reset the chip to be gone (U0: 1.5 to 3 s).
+/// enough for the probe-rs session that reset the chip to be gone (measured: 1.5 to 3 s).
 const REREST_DELAY_CYCLES: u32 = 200_000_000;
 /// `GPREGRET[0]` while the re-reset is in flight.
 const REREST_GPREGRET: u8 = 0x5E;
@@ -57,7 +60,7 @@ const REREST_MAGIC: u32 = 0x5E5E_7001;
 
 /// The re-reset record: `[magic, RESETREAS of the boot that re-reset, !RESETREAS]`. In the
 /// retained block below the stack (`build.rs`: `.em_retained.*`), which the startup code never
-/// writes; U0 proved RAM survives the `SYSRESETREQ` that ends the first boot. `GPREGRET[0]` is a
+/// writes; the nRF54 spike showed RAM survives the `SYSRESETREQ` that ends the first boot. `GPREGRET[0]` is a
 /// second copy of the "in flight" flag, so a lost RAM record cannot cause a reset loop.
 #[unsafe(link_section = ".em_retained.rereset")]
 static mut REREST: MaybeUninit<[u32; 3]> = MaybeUninit::uninit();
@@ -143,7 +146,7 @@ fn es_pdk() {
 
 // --- boot ----------------------------------------------------------------------------------------
 
-/// Clears every GRTC domain's interrupt enables and compare events (D135): a GRTC left armed by
+/// Clears every GRTC domain's interrupt enables and compare events: a GRTC left armed by
 /// the previous run (it survives a soft reset) must not fire into a handler nobody installed, and
 /// none may be armed as a wake source in System OFF.
 fn quiet_grtc() {
@@ -156,7 +159,7 @@ fn quiet_grtc() {
     }
 }
 
-/// Before `embassy_nrf::init` (U0 settings, D173). After a debugger or software reset it first
+/// Before `embassy_nrf::init` (the settings verified on hardware). After a debugger or software reset it first
 /// resets once more, about 3 s later, unless this boot is already that re-reset: booting right
 /// after the debugger's reset leaves SWD unreachable in idle until a power cycle. The reason of
 /// the original boot is carried across, so the reset reason reads as before.
@@ -174,7 +177,7 @@ pub fn pre_init(spec: &BoardSpec) {
         arm_rereset(now);
         cortex_m::peripheral::SCB::sys_reset();
     }
-    // The reason for the log, taken before the pin rule below clears bits (U0).
+    // The reason for the log, taken before the pin rule below clears bits.
     BOOT_REASON.store(saved.unwrap_or(now), Ordering::Relaxed);
 
     erratum_37();

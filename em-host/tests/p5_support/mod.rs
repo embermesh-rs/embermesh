@@ -1,4 +1,4 @@
-//! Helpers for the P5 scenarios (`tests/p5_*.rs`): raw clients (probe nodes with their own keys)
+//! Helpers for the KISS, room and sensor scenarios (`tests/p5_*.rs`): raw clients (probe nodes with their own keys)
 //! that speak to a room server or sensor, and readers of the air log.
 //!
 //! Keys, frames and post text are test data only; nothing here logs them.

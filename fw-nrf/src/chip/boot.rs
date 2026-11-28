@@ -1,5 +1,4 @@
-//! Reset reasons, the panic marker, the panic and fault handlers, and the halts
-//! (P4-DESIGN section 1 and Data flow).
+//! Reset reasons, the panic marker, the panic and fault handlers, and the halts.
 //!
 //! Shared by every chip: the registers sit behind `chip::soc`.
 //!
@@ -159,7 +158,7 @@ impl Write for Prefix {
 }
 
 /// Records the marker and the clock, then resets. Shared by the panic and fault handlers and by
-/// the fault sites that must keep their label under `panic=immediate-abort` (D154: the MPSL
+/// the fault sites that must keep their label under `panic=immediate-abort` (the MPSL
 /// assert, the SDC fault, a failed bond erase, a failed entropy source); takes no locks and
 /// allocates nothing. Wipes nothing itself: the live stack at the abort is overwritten by the
 /// next boot's `paint-stack` fill of the whole stack, which the cortex-m-rt reset handler runs
@@ -167,7 +166,7 @@ impl Write for Prefix {
 ///
 /// If this image's runtime is not live (`mpu_guard::runtime_live`: the probe-rs flash loader's
 /// final breakpoint escalates to a HardFault that enters the freshly written image before its
-/// startup zeroed `.bss`, U7 bug 1) the statics read below are leftovers: it writes neither the
+/// startup zeroed `.bss`) the statics read below are leftovers: it writes neither the
 /// marker nor the clock and just resets.
 pub fn record_and_reset(source: PanicSource) -> ! {
     cortex_m::interrupt::disable();

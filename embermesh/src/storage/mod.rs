@@ -1,4 +1,4 @@
-//! Async storage abstraction (W7; DESIGN 3.6). Used by roles and the data store, never by
+//! Async storage abstraction. Used by roles and the data store, never by
 //! `meshcore`.
 //!
 //! Paths are rooted at the volume (`/prefs.json`, `/repeater/acl`): ZephCore's paths without the

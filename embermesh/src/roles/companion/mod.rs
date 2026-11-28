@@ -2,12 +2,12 @@
 //! [`CompanionLink`](crate::link::CompanionLink) (ZephCore `app/CompanionMesh.cpp`,
 //! `src/main_companion.cpp`; upstream `examples/companion_radio/MyMesh.cpp`).
 //!
-//! Composition (P3-ROLES-DESIGN): `Mesh<R>` plus `ZcPolicy<ChatMesh<CompanionHandler, C, CH>>`.
+//! Composition: `Mesh<R>` plus `ZcPolicy<ChatMesh<CompanionHandler, C, CH>>`.
 //! [`CompanionHandler`] holds what the mesh hooks need (prefs, the frame outbox, the offline
 //! queue, the ACK table); the protocol dispatch (`protocol.rs`) and the CLI host adapter
 //! (`cli_host.rs`) run on the role between mesh polls.
 //!
-//! # Not ported (cut for P3)
+//! # Not ported
 //!
 //! The v-contact, UI tags, device-UI queued messages, BLE (PIN changes are stored only), GPS
 //! and sensors (telemetry is battery and MCU temperature), adaptive CAD, the low-battery
@@ -15,7 +15,7 @@
 //!
 //! # Logging
 //!
-//! Nothing here logs. Frames carry keys, PINs and private messages (decision 30); a future
+//! Nothing here logs. Frames carry keys, PINs and private messages; a future
 //! log line must show the opcode and the length only.
 
 mod blobs;
@@ -184,7 +184,7 @@ pub struct CompanionRole<
     /// The CAD offset and base last seen (the shadow `Dispatcher::maintenance` keeps).
     cad: CadSync,
     /// Low-battery auto-shutdown (`app/PowerPolicy.cpp`); the battery alert is off until the
-    /// v-contact exists (D71).
+    /// v-contact exists.
     power: PowerPolicy,
 }
 
@@ -278,7 +278,7 @@ fn apply_radio(p: &NodePrefs, sys: &mut Sys<'_>) {
 }
 
 impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
-    /// A role of which every byte is zero (P4-DESIGN section 3), `const` so a platform can place
+    /// A role of which every byte is zero, `const` so a platform can place
     /// it in `.bss` and fill it with [`BootInPlace::boot_in_place`]. Does not touch `radio`.
     pub const fn blank(radio: R) -> Self {
         Self {
@@ -311,7 +311,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
     ///
     /// # Errors
     ///
-    /// A [`StoreError`] only on a device error (decision 39), or [`StoreError::Io`] when
+    /// A [`StoreError`] only on a device error, or [`StoreError::Io`] when
     /// `id_rng` cannot produce a usable key in 100 attempts.
     pub async fn boot<S: Storage>(
         radio: R,
@@ -394,7 +394,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         h.clear_out();
     }
 
-    /// A validated GPS fix and the device's own GPS switch (D64). The fix sets the wall clock (it
+    /// A validated GPS fix and the device's own GPS switch. The fix sets the wall clock (it
     /// arms the mesh time sync's suppression, like a manual set) and the node position in RAM only,
     /// as ZephCore: GPS jitter would otherwise rewrite the prefs on nearly every fix. The switch goes
     /// to the prefs. Also keeps what telemetry reports of the receiver.
@@ -757,7 +757,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
     /// flushes its lazy writes in the same step (see `on_event`).
     ///
     /// Unknown external power counts as external power, so a board that cannot tell is never cut
-    /// off. The battery alert is not delivered (it needs the v-contact, D71).
+    /// off. The battery alert is not delivered (it needs the v-contact).
     fn power_step(&mut self, now: u32, sys: &mut Sys<'_>, fx: &mut Effects) {
         if self.halt_pending {
             return;
@@ -942,7 +942,7 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> BootInPlace<S>
         self.halt_pending = false;
         self.power = PowerPolicy::new();
         self.retry_at = None;
-        // Forward-only (decision 82); wall times before the build time count as a dead clock.
+        // Forward-only, as ZephCore's companion; wall times before the build time count as a dead clock.
         self.h().timesync = MeshTimeSync::new(true).with_build_epoch(cfg.build_epoch);
         self.h().known_contacts = self.zc.inner_mut().tables().num_contacts();
         Ok(BootReport {

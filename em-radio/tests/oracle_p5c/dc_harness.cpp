@@ -1,4 +1,4 @@
-// P5c oracle: the duty-cycle window arithmetic of ZephCore LoRaRadio::startReceive, extracted verbatim by the
+// Oracle: the duty-cycle window arithmetic of ZephCore LoRaRadio::startReceive, extracted verbatim by the
 // Rust test into `dc_extract.inc`. stdin: "sf bw_hz preamble wake_us" per line; stdout: "none" or "rx sleep".
 #include <stdio.h>
 #include <stdint.h>

@@ -1,4 +1,4 @@
-//! Mesh time sync in the companion (ZephCore `CompanionMesh::timeSyncTick`, decisions 73, 82).
+//! Mesh time sync in the companion (ZephCore `CompanionMesh::timeSyncTick`).
 //!
 //! The sync itself lives in the handler, which feeds it from the advert hook (every verified
 //! advert except share rebroadcasts, as `CompanionMesh::onAdvertTimeSample`). This file holds the

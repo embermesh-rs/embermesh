@@ -13,7 +13,7 @@
 # vendored MeshCore uf2conv.py (vendor/meshcore/, see its UPSTREAM; override with
 # UF2CONV=/path/to/uf2conv.py). Set SOURCE_DATE_EPOCH for a reproducible build date.
 #
-# nRF54L15 (P7): xiao_nrf54l15_{repeater,companion,room_server,sensor,kiss} link at RRAM 0 and
+# nRF54L15: xiao_nrf54l15_{repeater,companion,room_server,sensor,kiss} link at RRAM 0 and
 # end below the bond store at 0x14A000 (1320 KiB). They are flashed over SWD (tools/nrf54-flash.sh),
 # so the output is fw-nrf/out/<bin>.{elf,hex} and no UF2. Each also gets a `-dev` variant
 # (<bin>-dev.{elf,hex}) with the features `uart-companion,debug-awake` for HIL; never ship those.
@@ -58,7 +58,7 @@ fail_bytes=$((640 * kb))
 warned=0
 
 # Warn targets that replace the role default, per image (KiB). The T1 companion links the display
-# driver, UI and GPS task on top of the companion, so it gets 600 KiB (user decision 2026-11-25);
+# driver, UI and GPS task on top of the companion, so it gets 600 KiB;
 # an image not listed uses its role's target in `report`. The 640 KiB fail gate is the same for all.
 declare -A image_target_kib=(
     [heltec_t1_companion]=600

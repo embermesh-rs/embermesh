@@ -1567,7 +1567,7 @@ fn a_blank_role_starts_empty() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Replay protection (P5 security review)
+// Replay protection
 // ---------------------------------------------------------------------------------------------
 
 /// A trusted clock: the build is a day older than the RTC.
@@ -1685,7 +1685,7 @@ fn requests_and_keep_alives_need_a_strictly_newer_timestamp() {
     r.send(&keep(101, 777), 300);
     let e = r.handler().acl().get_client(&a.pubk()).unwrap();
     assert_eq!((e.extra.room.sync_since, e.last_timestamp), (777, 101));
-    // Back-to-back requests with increasing timestamps keep working (D54: the window advances
+    // Back-to-back requests with increasing timestamps keep working (the window advances
     // on arrival).
     assert!(answered(&mut r, &a, 102));
     assert!(answered(&mut r, &a, 103));

@@ -1,4 +1,4 @@
-//! The sensor role: `Mesh<R>` plus `ZcPolicy<SensorMesh>` (P5-DESIGN; upstream
+//! The sensor role: `Mesh<R>` plus `ZcPolicy<SensorMesh>` (upstream
 //! `examples/simple_sensor/{SensorMesh,main,TimeSeriesData}.cpp`, with ZephCore's CLI, prefs
 //! and server data store).
 //!
@@ -10,8 +10,8 @@
 //! and run after the poll.
 //!
 //! The sensor never forwards and its time sync only steps forward. Voltage and the MCU
-//! temperature are the P5 telemetry; I2C sensors and GPS arrive through
-//! [`Board::query_sensors`](crate::board::Board::query_sensors) in P5b without a change here.
+//! temperature are the telemetry; I2C sensors and GPS arrive through
+//! [`Board::query_sensors`](crate::board::Board::query_sensors) without a change here.
 
 mod alerts;
 mod handler;
@@ -120,7 +120,7 @@ pub(crate) fn build_telemetry(board: &mut dyn Board, perm_mask: u8, out: &mut Te
 }
 
 impl<R: Radio> SensorRole<R> {
-    /// A role of which every byte is zero (P4-DESIGN section 3), `const` so a platform can place
+    /// A role of which every byte is zero, `const` so a platform can place
     /// it in `.bss` and fill it with [`BootInPlace::boot_in_place`]. Does not touch `radio`.
     pub const fn blank(radio: R) -> Self {
         Self {
@@ -253,7 +253,7 @@ impl<R: Radio> SensorRole<R> {
         }
     }
 
-    /// A validated GPS fix and the device's own GPS switch (D64): the fix sets the wall clock (a
+    /// A validated GPS fix and the device's own GPS switch: the fix sets the wall clock (a
     /// trusted source: it re-anchors the admin replay floor and arms the mesh time sync's
     /// suppression, like a manual set) and becomes the live position; the switch goes to the prefs.
     fn gps_step(&mut self, sys: &mut Sys<'_>) {

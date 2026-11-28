@@ -12,12 +12,12 @@ workspace `Cargo.toml` for littlefs2). Each patched crate documents its changes 
 | Directory | Crate and version | Source | Registry checksum (SHA-256 of the .crate, from `Cargo.lock`) | License | Patched |
 | --- | --- | --- | --- | --- | --- |
 | `p256-cortex-m4` | p256-cortex-m4 0.1.0-alpha.6 | crates.io, https://github.com/ycrypto/p256-cortex-m4 | `647353e42d97cbbc7018cb27c0258a7f5ec1db69a0ac336bd954f468a66af38a` | MIT | yes, see its PATCHES.md |
-| `p256-cortex-m4-sys` | p256-cortex-m4-sys 0.1.0 | crates.io, https://github.com/ycrypto/p256-cortex-m4-sys (wraps Emil Lenngren's P256-Cortex-M4) | `54a73da4b90c4bb139ff5cca5526f796451cfeea58f5915bc739df36803977de` | MIT (`P256-Cortex-M4/LICENSE.txt`: Emil Lenngren, Shortcut Labs AB) | `build.rs` only: check-cfg line, config defines (D155); see its PATCHES.md |
+| `p256-cortex-m4-sys` | p256-cortex-m4-sys 0.1.0 | crates.io, https://github.com/ycrypto/p256-cortex-m4-sys (wraps Emil Lenngren's P256-Cortex-M4) | `54a73da4b90c4bb139ff5cca5526f796451cfeea58f5915bc739df36803977de` | MIT (`P256-Cortex-M4/LICENSE.txt`: Emil Lenngren, Shortcut Labs AB) | `build.rs` only: check-cfg line, config defines; see its PATCHES.md |
 | `trouble-host` | trouble-host 0.8.0 | crates.io, https://github.com/embassy-rs/trouble | `19a566cc37ceaff5cc2a6ff8cc02debd1ee6b95d59ced8830d005da8b080cbe9` | Apache-2.0 OR MIT | yes, see its PATCHES.md |
 | `nrf-mpsl` | nrf-mpsl 0.4.0 | crates.io (embassy-rs/nrf-sdc) | see its PATCHES.md | MIT OR Apache-2.0 | yes |
-| `nrf-sdc` | nrf-sdc 0.4.0 | crates.io (embassy-rs/nrf-sdc) | `Cargo.lock` of the registry copy (not recorded for a path dependency); see its PATCHES.md | MIT OR Apache-2.0 | yes: `fault-hook` feature (D154) |
+| `nrf-sdc` | nrf-sdc 0.4.0 | crates.io (embassy-rs/nrf-sdc) | `Cargo.lock` of the registry copy (not recorded for a path dependency); see its PATCHES.md | MIT OR Apache-2.0 | yes: `fault-hook` feature |
 | `littlefs2` | littlefs2 0.8.1 | crates.io | see the workspace `Cargo.toml` | MIT OR Apache-2.0 | yes |
-| `embassy-nrf` | embassy-nrf 0.11.0 | crates.io, https://github.com/embassy-rs/embassy | `82051f67e8a06a8faebd183f62cfade184c96be68126c5f064abb8223a591ff1` | MIT OR Apache-2.0 | yes: `time_driver.rs` GRTC compare channel 0 (not 11, shared with MPSL); nRF54L `buffered_uarte/v2.rs` drops and counts instead of panicking; `cracen.rs` bounded waits, error state, ENABLE read-modify-write (D175); see its PATCHES.md; wired in fw-nrf only |
+| `embassy-nrf` | embassy-nrf 0.11.0 | crates.io, https://github.com/embassy-rs/embassy | `82051f67e8a06a8faebd183f62cfade184c96be68126c5f064abb8223a591ff1` | MIT OR Apache-2.0 | yes: `time_driver.rs` GRTC compare channel 0 (not 11, shared with MPSL); nRF54L `buffered_uarte/v2.rs` drops and counts instead of panicking; `cracen.rs` bounded waits, error state, ENABLE read-modify-write; see its PATCHES.md; wired in fw-nrf only |
 
 To verify an unpatched crate: `cargo download`/`cargo vendor` the same version and diff the tree.
 Only the files named in the PATCHES.md of each directory differ from the registry copy

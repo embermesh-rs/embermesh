@@ -1,10 +1,10 @@
-//! The nRF54L15 flash (RRAM) and RAM layout shared by the chip layer (P7-DESIGN C4, I3).
+//! The nRF54L15 flash (RRAM) and RAM layout shared by the chip layer.
 //!
 //! There is no bootloader: the image links at RRAM 0x0 and is flashed over SWD only. The bond
 //! store takes the top 16 KiB of ZephCore's (unused) slot0; ZephCore's `/lfs` (23 blocks of 4 KiB)
 //! follows it unchanged, and 0x165000..0x17D000 (FLPR, reserved) and UICR are never written. RAM
 //! is the full 256 KiB: the FLPR, whose RAM ZephCore reserves, is never started (embassy-nrf's
-//! `FlprReset::Reset`), and U0 found the top 68 KiB clean under a pattern test. `build.rs` keeps
+//! `FlprReset::Reset`), and the nRF54 spike found the top 68 KiB clean under a pattern test. `build.rs` keeps
 //! its own copy of these numbers and exports them as `EM_NRF54L_*`; the assertions below fail the
 //! build if the two ever differ.
 

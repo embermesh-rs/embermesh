@@ -1,4 +1,4 @@
-//! Node preferences (W7; DESIGN 3.6; ZephCore `helpers/NodePrefs.h`, `PrefsJson.cpp`).
+//! Node preferences (ZephCore `helpers/NodePrefs.h`, `PrefsJson.cpp`).
 //!
 //! [`NodePrefs`] is ZephCore's one unified preferences struct. [`json`] holds the `prefs.json`
 //! schemas for the companion and the server roles (repeater, room server), and [`legacy`] reads
@@ -270,7 +270,7 @@ pub fn radio_out_of_range(freq: f32, sf: u8, bw: f32, build: &BuildDefaults) -> 
 }
 
 impl NodePrefs {
-    /// Every field zero, as a blank role holds before boot (P4-DESIGN section 3). Not a valid
+    /// Every field zero, as a blank role holds before boot. Not a valid
     /// configuration (the radio preset is 0 MHz): the role's boot loads the real prefs.
     pub const BLANK: Self = Self {
         airtime_factor: 0.0,
@@ -469,7 +469,7 @@ impl NodePrefs {
         p
     }
 
-    /// Sensor defaults (P5-DESIGN assumption 5): [`new`](Self::new) with the name `Sensor`, no
+    /// Sensor defaults: [`new`](Self::new) with the name `Sensor`, no
     /// forwarding, advert location from the prefs, no periodic flood advert (upstream) and GPS
     /// off.
     pub fn sensor(build: &BuildDefaults) -> Self {

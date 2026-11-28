@@ -1,4 +1,4 @@
-//! BLE companion link: Nordic UART Service over TrouBLE (P4-DESIGN section 6).
+//! BLE companion link: Nordic UART Service over TrouBLE.
 //!
 //! The pure parts (the shared state, the link, the name and passkey rules, the bond rules) are
 //! host-tested. The TrouBLE part (`ble_host_run`, `ble_run`, behind the `ble` feature) is the
@@ -46,10 +46,10 @@ const PASSKEY_MAX: u32 = 999_999;
 /// An unpaired connection is dropped after this long (ZephCore `BLE_SECURITY_TIMEOUT_MS`).
 pub const SECURITY_TIMEOUT_MS: u64 = 15_000;
 /// Once pairing reaches passkey entry, the unpaired deadline moves to this long after that point,
-/// so a person has time to type the PIN (ZephCore keeps 15 s from connect, which HIL-4 showed is
-/// too short when the Android prompt sits in a notification; D88).
+/// so a person has time to type the PIN (ZephCore keeps 15 s from connect, which is
+/// too short when the Android prompt sits in a notification).
 pub const PASSKEY_ENTRY_TIMEOUT_MS: u64 = 60_000;
-/// First pause of connectable advertising after a failed pairing or a security timeout (H1/L2).
+/// First pause of connectable advertising after a failed pairing or a security timeout.
 pub const BACKOFF_FIRST_MS: u32 = 30_000;
 /// The longest such pause; the second consecutive failure doubles the first pause to it. Kept
 /// short so an attacker cannot lock the bonded phone out for long.
@@ -124,7 +124,7 @@ impl fmt::Display for DeviceName {
 /// Pairing-failure backoff: after a failed pairing (or a security timeout once pairing had
 /// started; an idle or bonded link never counts) advertising pauses
 /// for [`BACKOFF_FIRST_MS`], doubling once to [`BACKOFF_MAX_MS`], and the
-/// long passkey window (D88) shrinks back to [`SECURITY_TIMEOUT_MS`]; an authenticated pairing
+/// long passkey window shrinks back to [`SECURITY_TIMEOUT_MS`]; an authenticated pairing
 /// resets all of it. One state for the whole device, no per-address table.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PairBackoff {
@@ -242,7 +242,7 @@ pub struct BleShared {
     pub name_changed: Signal<Cs, ()>,
     /// Ask the connection task to disconnect.
     pub disconnect: Signal<Cs, ()>,
-    /// Ask the BLE task to forget every bond (factory reset, decision 77).
+    /// Ask the BLE task to forget every bond (factory reset).
     pub factory_reset: Signal<Cs, ()>,
     /// While a pairing is displaying the passkey: when it times out, on the `embassy_time`
     /// millisecond clock truncated to 32 bits, with bit 0 forced set so 0 means none. The UI
@@ -478,7 +478,7 @@ impl CompanionLink for BleLink {
 /// Pairing passkey and advertised name, from the prefs.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct BleParams {
-    /// The static passkey. Never logged (L5), so `Debug` leaves it out.
+    /// The static passkey. Never logged, so `Debug` leaves it out.
     pub passkey: u32,
     /// The advertised name.
     pub name: DeviceName,

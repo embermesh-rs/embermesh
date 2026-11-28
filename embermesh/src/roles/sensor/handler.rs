@@ -5,7 +5,7 @@
 //! dispatcher policy and the adaptive delays. Anything that needs the board (telemetry
 //! requests) or the CLI is queued as a [`Job`] and run by the role after `mesh.poll`.
 //!
-//! Logging: nothing here logs frame bytes, keys or passwords (decision 30).
+//! Logging: nothing here logs frame bytes, keys or passwords.
 
 use heapless::{Deque, Vec};
 use meshcore::acl::{
@@ -164,7 +164,7 @@ pub struct SensorMesh {
     pub(crate) set_radio_at: Option<u32>,
     pub(crate) revert_radio_at: Option<u32>,
     pub(crate) pending_radio: Option<ModemConfig>,
-    /// Mesh time sync (decision 73), fed by [`on_advert_recv`](MeshHandler::on_advert_recv) and
+    /// Mesh time sync, fed by [`on_advert_recv`](MeshHandler::on_advert_recv) and
     /// ticked by the role. Forward-only: the time series cannot survive a backward step.
     pub(crate) timesync: MeshTimeSync,
     /// The telemetry built by the last reading.
@@ -184,8 +184,8 @@ impl ZcConfigSource for SensorMesh {
 }
 
 impl SensorMesh {
-    /// A handler of which every byte is zero, so a role holding it can live in `.bss`
-    /// (P4-DESIGN section 3). Not usable until [`init`](Self::init) has run.
+    /// A handler of which every byte is zero, so a role holding it can live in `.bss`.
+    /// Not usable until [`init`](Self::init) has run.
     pub(crate) const fn blank() -> Self {
         Self {
             prefs: NodePrefs::BLANK,
@@ -1208,7 +1208,7 @@ pub(crate) fn telem_has_changed(s: &mut SensorExtra, lpp: &[u8]) -> bool {
 }
 
 impl MeshHandler for SensorMesh {
-    /// The sensor never forwards, whatever `disable_fwd` holds (decision 99).
+    /// The sensor never forwards, whatever `disable_fwd` holds.
     fn allow_packet_forward(&mut self, _ctx: &mut MeshCtx<'_>, _p: &Packet) -> bool {
         false
     }

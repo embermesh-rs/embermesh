@@ -1,4 +1,4 @@
-//! QA (P3): the companion's offline queue (messages while the app is away, MSG_WAITING, sync
+//! QA: the companion's offline queue (messages while the app is away, MSG_WAITING, sync
 //! order, overflow with channel messages evicted first) and the contact table limits.
 
 pub mod qa_support;

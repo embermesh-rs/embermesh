@@ -1,4 +1,4 @@
-//! The hardware watchdog (30 s; D78) with a heartbeat gate.
+//! The hardware watchdog (30 s) with a heartbeat gate.
 //!
 //! The mesh loop bumps [`HEARTBEAT`] on every iteration (it wakes at least every 10 s), and the
 //! board task feeds the watchdog only if the heartbeat moved since the last feed, so a wedged
@@ -6,7 +6,7 @@
 //! pauses while a debugger halts the core. A WDT that is already running (it survives a soft
 //! reset) is reused.
 //!
-//! D78: if HIL-1(e) shows the UF2 bootloader does not survive a running WDT, set [`WATCHDOG`] to
+//! If hardware testing shows the UF2 bootloader does not survive a running WDT, set [`WATCHDOG`] to
 //! `None`.
 
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -20,7 +20,7 @@ use super::{WDT_REGS, WdtPeri};
 /// Watchdog timeout in seconds.
 pub const TIMEOUT_SECS: u32 = 30;
 
-/// The configured watchdog timeout, or `None` for no watchdog (D78).
+/// The configured watchdog timeout, or `None` for no watchdog.
 pub const WATCHDOG: Option<u32> = Some(TIMEOUT_SECS);
 
 /// Bumped by the mesh loop on every iteration.

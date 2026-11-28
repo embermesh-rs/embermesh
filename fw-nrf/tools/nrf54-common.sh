@@ -1,4 +1,4 @@
-# Shared by the nrf54-*.sh tools (sourced, never run). P7-DESIGN I10 contracts:
+# Shared by the nrf54-*.sh tools (sourced, never run). Contracts:
 #   - every probe-rs command is pinned to one probe, never chosen interactively;
 #   - nothing here writes UICR (0x00FFD000) or anything outside the windows each tool names;
 #   - run the tools as: bash --noprofile --norc <tool> ...

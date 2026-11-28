@@ -1,4 +1,4 @@
-//! The chip layer (P4-DESIGN section 1, P7-DESIGN C1): the modules shared by every chip, and a
+//! The chip layer: the modules shared by every chip, and a
 //! facade that selects the chip's own half by Cargo feature and re-exports the same names.
 //!
 //! Shared here: the BLE host glue (`ble`), reset reasons and the panic and fault handlers

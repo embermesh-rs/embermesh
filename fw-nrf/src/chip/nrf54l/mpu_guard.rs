@@ -1,5 +1,5 @@
 //! The main stack limit (ARMv8-M `MSPLIM`) with a guard band for the fault handler, and the
-//! stack high-water mark from `cortex-m-rt`'s `paint-stack` (P7-DESIGN I8; the v7-M MPU guard of
+//! stack high-water mark from `cortex-m-rt`'s `paint-stack` (the v7-M MPU guard of
 //! the nRF52 has the same role).
 //!
 //! `build.rs` makes the stack a fixed block at the top of RAM (`_stack_end`..`_stack_start`), with
@@ -64,7 +64,7 @@ pub fn install() {
 /// Whether this image has set up its runtime: `install` has run since the last reset (`MSPLIM`
 /// is zero out of reset, and `install` sets it first thing in `early_init`) and the stack pointer
 /// lies in this image's stack. False in the probe-rs flash loader's breakpoint HardFault, which
-/// enters the new image's handler before its startup has zeroed `.bss` (U7 bug 1).
+/// enters the new image's handler before its startup has zeroed `.bss`.
 pub fn runtime_live() -> bool {
     let (end, start) = bounds();
     fault_guard::runtime_live(

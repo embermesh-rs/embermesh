@@ -1,4 +1,4 @@
-//! Helpers shared by the P5 conformance tests.
+//! Helpers shared by the KISS, room and sensor conformance tests.
 #![allow(dead_code)]
 
 pub mod kiss;

@@ -1,4 +1,4 @@
-//! Seeed XIAO nRF54L15 with the Wio-SX1262 (P7-DESIGN C6, C7, I4).
+//! Seeed XIAO nRF54L15 with the Wio-SX1262.
 //!
 //! Every value is checked against ZephCore's `boards/nrf54l/xiao_nrf54l15/board.overlay` and the
 //! XIAO core-board facts in its devicetree:
@@ -73,7 +73,7 @@ pub static SPEC: BoardSpec = BoardSpec {
     // `&lfclk { k32src = "xtal"; k32src-accuracy-ppm = <20>; }`: the XIAO's own 32.768 kHz crystal.
     lfxo_ppm: 20,
     // Upstream `xiao_nrf54l15` DTS: `&lfxo` and `&hfxo` `load-capacitors = "internal"`,
-    // `load-capacitance-femtofarad = <16000>`; ZephCore overrides neither (U0, R3).
+    // `load-capacitance-femtofarad = <16000>`; ZephCore overrides neither (checked on hardware).
     xtal: Some(XtalCaps {
         hfxo_ff: Some(16_000),
         lfxo_ff: Some(16_000),

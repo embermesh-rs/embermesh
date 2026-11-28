@@ -9,7 +9,7 @@ Silences the `unexpected_cfgs` warning for the `cortex_m4` cfg the build script 
 assembly sources (`P256-Cortex-M4/`, MIT, Emil Lenngren / Shortcut Labs AB) are untouched; the
 `fw-nrf` build compiles them with the C wrapper `vendor/cshim/clang-thumb` (clang, `-march=armv7e-m`; see item 2 for the float ABI).
 
-## 3. `build.rs`: only what LESC needs is compiled (D155)
+## 3. `build.rs`: only what LESC needs is compiled
 
 The assembly is one `.text` section, so the linker cannot drop routines; the `#if include_*`
 guards in `P256-Cortex-M4/p256-cortex-m4-config.h` are the only way. `build.rs` now defines, for
@@ -28,5 +28,5 @@ stays 1, because the SEC1 vectors of `--p256-selftest` accept a compressed point
 with it off) and uncompressed encode of a point. The Rust wrappers for the
 dropped routines (`sign`, `verify`, compressed encoding) stay in `p256-cortex-m4` and are never
 called by trouble-host, so fat LTO drops them; calling one from fw-nrf would fail at link time.
-Checked by the 766-check `--p256-selftest` image and the host tests. Boot-time cost of the speed
-trades: see D155 in DECISIONS.md.
+Checked by the 766-check `--p256-selftest` image and the host tests. The two speed-for-size trades
+(`use_mul_for_sqr`, `use_fast_p256_basemult=0`) make key generation and DH slower than the upstream defaults.

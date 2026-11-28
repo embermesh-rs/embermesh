@@ -1,6 +1,6 @@
 //! Companion links for the host: an in-memory one for tests and the TCP one.
 //!
-//! Frame contents are never logged: only the opcode and the length (decision 30, M1).
+//! Frame contents are never logged: only the opcode and the length.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};

@@ -1,4 +1,4 @@
-//! The blocking MPSL flash bridge and the two regions on it (P4-DESIGN section 5), from spike S4.
+//! The blocking MPSL flash bridge and the two regions on it, from spike S4.
 //!
 //! littlefs2 and the bond store are synchronous, `nrf_mpsl::Flash` is async. The bridge spins on
 //! the calling thread and polls the flash future each time its waker fires. Two things make that

@@ -1,4 +1,4 @@
-//! P5c conformance against ZephCore's real C++: `get cad.stats` formatter (differential, random and
+//! Conformance against ZephCore's real C++: `get cad.stats` formatter (differential, random and
 //! directed scripts through the real `CadController.cpp` + the extracted `formatCadStatus` text) and the
 //! RX duty-cycle window math (extracted `startReceive` arithmetic, swept). Host g++ only; nothing is
 //! installed and the ZephCore tree is read-only. Source of the expected bytes: ZephCore C++ (independent).

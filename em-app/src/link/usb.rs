@@ -1,5 +1,4 @@
-//! USB CDC ACM link: shared state, the companion link and console handles, and the USB task
-//! (P4-DESIGN section 6).
+//! USB CDC ACM link: shared state, the companion link and console handles, and the USB task.
 
 use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
@@ -307,7 +306,7 @@ impl DemuxSink for UsbSink<'_> {
 }
 
 /// Whether the log ring drains to USB now. Console mode (servers): always, once the port is
-/// open. Companion mode: never, unless `usb_log` and a text session is open (decision 80).
+/// open. Companion mode: never, unless `usb_log` and a text session is open.
 pub const fn log_routed(mode: UsbMode, usb_log: bool, link_up: bool, text: bool) -> bool {
     match mode {
         UsbMode::Console => true,
@@ -519,7 +518,7 @@ mod task {
             dtr.wait_on().await;
             if mode == UsbMode::Console {
                 // A host tty echoes what it first reads before it can switch echo off; the
-                // reader discards input in this window (decision 9). Flush after it.
+                // reader discards input in this window. Flush after it.
                 Timer::after_millis(u64::from(CONSOLE_QUIET_MS)).await;
             }
             while dtr.is_on() {

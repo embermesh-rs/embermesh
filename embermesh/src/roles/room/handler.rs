@@ -5,7 +5,7 @@
 //! needs the mesh, the board or the radio (status, telemetry, the CLI) is queued as a [`Job`]
 //! and run by the role after `mesh.poll`.
 //!
-//! Logging: nothing here logs frame bytes, keys, passwords or post text (decision 30).
+//! Logging: nothing here logs frame bytes, keys, passwords or post text.
 
 use heapless::{Deque, Vec};
 use meshcore::acl::{
@@ -149,7 +149,7 @@ pub struct RoomMesh {
     pub(crate) set_radio_at: Option<u32>,
     pub(crate) revert_radio_at: Option<u32>,
     pub(crate) pending_radio: Option<ModemConfig>,
-    /// Mesh time sync (decision 73), forward-only: post timestamps order the clients' sync.
+    /// Mesh time sync, forward-only: post timestamps order the clients' sync.
     pub(crate) timesync: MeshTimeSync,
 }
 
@@ -160,8 +160,8 @@ impl ZcConfigSource for RoomMesh {
 }
 
 impl RoomMesh {
-    /// A handler of which every byte is zero, so a role holding it can live in `.bss`
-    /// (P4-DESIGN section 3). Not usable until [`init`](Self::init) has run.
+    /// A handler of which every byte is zero, so a role holding it can live in `.bss`.
+    /// Not usable until [`init`](Self::init) has run.
     pub(crate) const fn blank() -> Self {
         Self {
             prefs: NodePrefs::BLANK,
@@ -686,7 +686,7 @@ impl RoomMesh {
             admin_pw[..a.len().min(15)].copy_from_slice(&a[..a.len().min(15)]);
             let g = cstr_bytes(&self.prefs.guest_password);
             guest_pw[..g.len().min(15)].copy_from_slice(&g[..g.len().min(15)]);
-            // An empty admin password disables admin login (D52, in `match_password`). An empty
+            // An empty admin password disables admin login (in `match_password`). An empty
             // guest password disables guest access instead of matching an empty request
             // (`guest_password[0] == 0`); `allow_read_only` is the way to run an open room.
             let guest_set = guest_pw[0] != 0;

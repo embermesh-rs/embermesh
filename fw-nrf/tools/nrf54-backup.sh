@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Back up the nRF54L15 RRAM windows over SWD, read-only (P7-DESIGN I10, test H0).
+# Back up the nRF54L15 RRAM windows over SWD, read-only.
 #
 #   nrf54-backup.sh <outdir>
 #

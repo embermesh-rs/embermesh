@@ -1,5 +1,4 @@
-//! The companion link (BLE, USB serial or TCP frames) and the console byte stream
-//! (P3-ROLES-DESIGN, link.rs).
+//! The companion link (BLE, USB serial or TCP frames) and the console byte stream.
 
 use meshcore::consts::MAX_FRAME_SIZE;
 

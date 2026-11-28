@@ -1,4 +1,4 @@
-//! ZephCore-only extensions (W6; DESIGN 2).
+//! ZephCore-only extensions.
 //!
 //! Pure, host-testable logic. Times are wrapping `u32` milliseconds compared with `wrapping_sub`.
 

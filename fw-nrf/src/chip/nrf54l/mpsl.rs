@@ -1,9 +1,9 @@
-//! MPSL and SoftDevice Controller bring-up on the nRF54L15 (P7-DESIGN C2, C3; peripherals as
+//! MPSL and SoftDevice Controller bring-up on the nRF54L15 (peripherals as in
 //! spike S10).
 //!
 //! MPSL runs in every build: it owns RADIO_0, TIMER10 and GRTC_3 at P0, GRTC compare channels
 //! 7..11, TIMER20, TEMP and the PPI channels below, and manages the clocks and the RRAM timeslots.
-//! The embassy time driver uses GRTC CC\[0\] (vendored embassy-nrf, D171); nothing in this
+//! The embassy time driver uses GRTC CC\[0\] (vendored embassy-nrf); nothing in this
 //! firmware routes a PPI event or task through CC\[0\]. The SoftDevice Controller is built only in
 //! companion builds, with the same options as on the nRF52.
 
@@ -77,7 +77,7 @@ pub async fn mpsl_task(mpsl: &'static MultiprotocolServiceLayer<'static>) -> ! {
 
 /// Requests the HFXO through MPSL and waits until it runs. Only one request may exist at a time:
 /// [`crate::chip::hfxo::hfxo_task`] makes it (on this chip nothing claims it yet: MPSL starts the
-/// HFXO for the radio itself; the UART fallback of P7-DESIGN R7 would); the guard releases the
+/// HFXO for the radio itself; a UART fallback would); the guard releases the
 /// oscillator when dropped.
 ///
 /// # Errors

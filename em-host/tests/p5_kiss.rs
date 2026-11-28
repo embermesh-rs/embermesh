@@ -1,4 +1,4 @@
-//! P5 KISS modem scenarios K1 to K5 in the simulator, plus the raw TCP console: a host feeds KISS
+//! KISS modem scenarios K1 to K5 in the simulator, plus the raw TCP console: a host feeds KISS
 //! frames to a booted `KissRole`, and a repeater and a companion on the same simulated air hear
 //! what it sends and feed it what they send.
 

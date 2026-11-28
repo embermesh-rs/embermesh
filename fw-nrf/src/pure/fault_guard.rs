@@ -1,4 +1,4 @@
-//! Whether this image's runtime is live, for the fault and panic paths (U7 bug 1).
+//! Whether this image's runtime is live, for the fault and panic paths.
 //!
 //! probe-rs's flash loader ends on a breakpoint that escalates to a HardFault, and the CPU then
 //! vectors into the *newly written* image's handler before that image's startup has zeroed

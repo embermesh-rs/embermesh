@@ -3,14 +3,14 @@
 EmberMesh is built to behave like ZephCore: the same on-air protocol, companion (phone app)
 protocol, files and CLI replies. This page is the short list of what you can observe that is
 different. The full table, with a row for every difference and every hardening change, is
-the maintainers' DIFFERENCES.md; "D<n>" numbers below are numbered design decisions of the project.
+kept by the maintainers.
 
 Many differences only reject malformed or hostile input that honest nodes never send. They are not
 listed here.
 
 ## The ones that matter most
 
-1. **No transmit until you set a radio preset** (D121). See [Transmit guard](#transmit-guard).
+1. **No transmit until you set a radio preset**. See [Transmit guard](#transmit-guard).
 2. **Empty admin passwords are refused.** ZephCore and MeshCore accept them, which gives admin to
    anyone. Set a real password on every repeater, room server and sensor.
 3. **Remote CLI with timestamp 0 is remote.** In ZephCore and MeshCore it counts as local and can
@@ -27,7 +27,7 @@ identity key. Change the PIN.
 ## Transmit guard
 
 A node transmits only when two things hold: a radio preset was set on purpose, and the radio runs
-that preset (D121). A freshly flashed node runs the build default (869.618 MHz), which can be
+that preset. A freshly flashed node runs the build default (869.618 MHz), which can be
 illegal where you are, so it listens but does not transmit.
 
 - Set the preset with `set radio <freq>,<bw>,<sf>,<cr>`, the app's radio settings, or the KISS
@@ -59,11 +59,11 @@ illegal where you are, so it listens but does not transmit.
 
 ## Storage and files
 
-- **Never formats a volume that has data** (D74, D75). ZephCore formats after any failed mount.
+- **Never formats a volume that has data**. ZephCore formats after any failed mount.
   EmberMesh formats only a completely blank region, or on `erase`. If it cannot read the old
   volume, it runs with a temporary identity and discards saves until you `erase`.
 - **Bonds are erased by a factory reset**, and a retry marker (`/lfs/bonderase`) makes sure an
-  interrupted erase finishes at the next boot (D157).
+  interrupted erase finishes at the next boot.
 - **Failed saves are retried** (60 s, or 10 min on a full volume). ZephCore loses them at reboot.
 - **A full volume refuses new contacts** with `ERR_CODE_TABLE_FULL` and sends `PUSH_CODE_CONTACTS_FULL`
   to the app, instead of losing them silently.
@@ -97,24 +97,23 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
 - **RAK3401 + RAK13302 1 W**: the SX126x RX register patch for the SKY66122 front end is not
   applied yet, so receive sensitivity may be slightly lower. GPS, WisBlock sensors and a display
   are not wired. System OFF draws about 249 uA, where ZephCore leaves the PA rails on (about
-  9.7 mA) (D119, D158).
+  9.7 mA).
 - **Heltec T1**: wake from power-off with the bottom button (ZephCore's top button is read by the
   bootloader as "enter DFU"). The UI has 13 pages (no WiFi page), shows the BLE PIN full-screen
-  only while pairing, wakes the screen on a new message, shows UTC, and has no vibrate mode
-  (D120, D122, D123, D129). A first long press on the Advert page sends zero-hop, and a second
+  only while pairing, wakes the screen on a new message, shows UTC, and has no vibrate mode. A first long press on the Advert page sends zero-hop, and a second
   within 3 s also floods.
 - **LilyGo T-Echo**: e-paper redraws on an event or at most once a minute. Wake from power-off by
   touching the pad, pressing reset or plugging in USB. No buzzer page. GPS standby is a full
-  power-off (D140, D142).
+  power-off.
 - **XIAO nRF54L15**: flashed over SWD, no UF2. Uses all 256 KiB of RAM. The bond store is a raw
   area at `0x14A000`; ZephCore's `/lfs/settings` is left alone. Boot after `reboot`, a panic or a
   probe reset is about 3 s slower. Release companions use BLE only; the cable companion is in
-  `-dev` images (D165, D173, D174).
+  `-dev` images.
 - **XIAO nRF52840**: contacts and channels on the QSPI `/ext` volume, as in ZephCore.
 
 ## Power and reliability
 
-- A 30-second hardware watchdog restarts a hung node (D78).
+- A 30-second hardware watchdog restarts a hung node.
 - After two failed boots in a row, the node stays in a fault console (`reboot`, `dfu`, `erase`)
   instead of boot-looping. On the nRF54L15, `dfu` replies that it needs SWD.
 - Radio sleep holds the radio in reset until the next probe. System OFF powers the board's own
@@ -129,12 +128,12 @@ you move a node.
 
 | Feature | Status |
 |---|---|
-| ESP32-S3 boards (including the RAK3312) | Phase P6. No firmware yet |
-| Observer role, WiFi, MQTT (`uplink.*`) | Planned (P9), ESP32-S3 only |
-| Over-the-air updates | Planned (P10). `start ota` replies `Err: no OTA in this build - flash over USB` |
-| Bridges (ESP-NOW, RS232) | Planned, low priority (P11) |
+| ESP32-S3 boards (including the RAK3312) | No firmware yet |
+| Observer role, WiFi, MQTT (`uplink.*`) | Planned, ESP32-S3 only |
+| Over-the-air updates | Planned. `start ota` replies `Err: no OTA in this build - flash over USB` |
+| Bridges (ESP-NOW, RS232) | Planned, low priority |
 | Companion WiFi | Not on any current board |
-| Packet log file | Planned (P12): `log` commands reply but write nothing |
+| Packet log file | Planned: `log` commands reply but write nothing |
 | LR2021 radios and other chip families (LR1110, SX127x, STM32WL) | Not supported. LR2021 awaits board sources and hardware |
 | Boards beyond XIAO nRF52840, Heltec T1, RAK3401 1 W, LilyGo T-Echo and XIAO nRF54L15 | Not supported |
 | Native Linux target | Out of scope |

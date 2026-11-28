@@ -1,4 +1,4 @@
-//! EmberMesh firmware for the nRF52840 boards (P4-DESIGN section 1).
+//! EmberMesh firmware for the nRF52840 boards.
 //!
 //! The chip layer lives in [`chip`], the board descriptions in [`board`] and [`boards`]; one
 //! binary per board and role calls [`firmware!`]. The feature `nrf52840` is the only `cfg`:
@@ -100,7 +100,7 @@ pub use embermesh::roles::repeater::RepeaterRole;
 pub use embermesh::roles::room::RoomServerRole;
 pub use embermesh::roles::sensor::SensorRole;
 
-/// Firmware version string reported by `ver` (decision 84).
+/// Firmware version string reported by `ver`.
 pub const FIRMWARE_VERSION: &str = embermesh::version::FIRMWARE_VERSION;
 
 /// Build date in the `ver` format, for example `25 Nov 2026` (from `build.rs`).
@@ -126,7 +126,7 @@ pub(crate) const fn parse_u32(s: &str) -> u32 {
 #[cfg(feature = "nrf52840")]
 pub type CompanionRoleT = CompanionRole<PortRadio>;
 /// The companion role of the nRF54L15 binaries: ZephCore's `CONFIG_ZEPHCORE_MAX_CONTACTS=450` for
-/// this board (P7-DESIGN assumption 5, I5), so a ZephCore `contacts3` imports untruncated.
+/// this board, so a ZephCore `contacts3` imports untruncated.
 #[cfg(feature = "nrf54l15")]
 pub type CompanionRoleT = CompanionRole<
     PortRadio,
@@ -141,7 +141,7 @@ pub type RoomServerRoleT = RoomServerRole<PortRadio>;
 pub type SensorRoleT = SensorRole<PortRadio>;
 /// The KISS modem role of the shipped binaries.
 pub type KissRoleT = KissRole<PortRadio>;
-/// The stores: internal `/lfs` and the external `/ext` (XIAO companion; unit F3).
+/// The stores: internal `/lfs` and the external `/ext` (XIAO companion).
 pub type Store = LfsStore<LfsRegion, chip::ExtStore>;
 
 /// A board with external flash needs the `qspi` feature: an image without it would boot with no
@@ -567,7 +567,7 @@ impl MeshHooks for Hooks {
     }
 
     fn on_factory_reset(&mut self) {
-        // The bonds go before the halt/reboot, with or without a BLE task (M1). The BLE task is
+        // The bonds go before the halt/reboot, with or without a BLE task. The BLE task is
         // still told, to drop a live link and clear the stack's copy.
         match chip::flash::erase_bond_region() {
             Ok(()) => info!("factory reset: bond region erased"),
@@ -623,7 +623,7 @@ impl Hooks {
         if let Some(w) = self.spec.wake_button {
             boot::wait_released(w, 5000);
         }
-        // `debug-awake` (D139): stay on instead of System OFF, so a probe can attach after a
+        // `debug-awake`: stay on instead of System OFF, so a probe can attach after a
         // power-off test (SWD works in System ON idle on the nRF52). The mesh loop is gone and the
         // watchdog cannot be stopped, so it is reloaded here; the wait is a busy one, since
         // nothing is armed to wake a WFI before the watchdog would fire.
@@ -632,7 +632,7 @@ impl Hooks {
             wdt::kick();
             embassy_time::block_for(Duration::from_millis(500));
         }
-        // `off-after-unplug` (bench only, P5c U9 current measurement): with USB attached, wait for
+        // `off-after-unplug` (bench only, for System OFF current measurement): with USB attached, wait for
         // the cable to be pulled, then 2 s more, so System OFF current can be read on battery.
         #[cfg(all(feature = "off-after-unplug", feature = "nrf52840"))]
         {
@@ -749,7 +749,7 @@ where
     );
 
     // (8) Entropy: keys only after the source is confirmed.
-    // A missing or stuck entropy source records its own cause before the abort (D154).
+    // A missing or stuck entropy source records its own cause before the abort.
     em_app::set_fault_hook(|| chip::boot::record_and_reset(pure::panic_mark::PanicSource::Rng));
     RNG.install(NrfEntropy::new(rng));
     let mut id_rng = match RNG.confirm() {
@@ -820,10 +820,7 @@ where
     let mut radio_ctl = RadioCtlAdapter::new(ctl, spec.lora);
 
     // The battery: first reading before the role boots (`get pwrmgt.bootmv`).
-    let mut nrf_board = NrfBoard::new(
-        spec,
-        chip::soc::reset_text(reset.reason, reset.panic),
-    );
+    let mut nrf_board = NrfBoard::new(spec, chip::soc::reset_text(reset.reason, reset.panic));
     #[cfg(feature = "gps")]
     if gps.is_some() && Ro::KIND != RoleKind::KissModem {
         nrf_board.set_gps();
@@ -1036,7 +1033,7 @@ fn start_ble(
 /// Declares the firmware entry point of a binary: `firmware!(BoardType, Companion)`, `Repeater`,
 /// `RoomServer`, `Sensor` or `Kiss`.
 ///
-/// Emits the zero-initialised role static in `.bss.em_role` (P4-DESIGN section 3: the linker
+/// Emits the zero-initialised role static in `.bss.em_role` (the linker
 /// rejects a non-zero initializer in a `.bss` section, so a role whose blank is not all zero
 /// fails the build), the executor and the main task.
 #[macro_export]

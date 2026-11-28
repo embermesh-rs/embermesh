@@ -5,7 +5,7 @@
 //! policy and the adaptive delays. Anything that needs the mesh, the board or the radio (stats
 //! replies, the CLI) is queued as a [`Job`] and run by the role after `mesh.poll`.
 //!
-//! Logging: nothing here logs frame bytes, keys or passwords (decision 30).
+//! Logging: nothing here logs frame bytes, keys or passwords.
 
 use heapless::{Deque, Vec};
 use meshcore::acl::{
@@ -154,8 +154,8 @@ pub struct RepeaterMesh {
     pub(crate) set_radio_at: Option<u32>,
     pub(crate) revert_radio_at: Option<u32>,
     pub(crate) pending_radio: Option<ModemConfig>,
-    /// Mesh time sync (decision 73), fed by [`on_advert_recv`](MeshHandler::on_advert_recv) and
-    /// ticked by the role. Not forward-only (decision 82).
+    /// Mesh time sync, fed by [`on_advert_recv`](MeshHandler::on_advert_recv) and
+    /// ticked by the role. Not forward-only.
     pub(crate) timesync: MeshTimeSync,
 }
 
@@ -166,8 +166,8 @@ impl ZcConfigSource for RepeaterMesh {
 }
 
 impl RepeaterMesh {
-    /// A handler of which every byte is zero, so a role holding it can live in `.bss`
-    /// (P4-DESIGN section 3). Not usable until [`init`](Self::init) has run.
+    /// A handler of which every byte is zero, so a role holding it can live in `.bss`.
+    /// Not usable until [`init`](Self::init) has run.
     pub(crate) const fn blank() -> Self {
         Self {
             prefs: NodePrefs::BLANK,

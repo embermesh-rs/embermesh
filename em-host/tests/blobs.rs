@@ -1,4 +1,4 @@
-//! `adv_blobs` through the driver (decision 57): a contact's last advert is kept in flash, so
+//! `adv_blobs` through the driver: a contact's last advert is kept in flash, so
 //! share and export keep working after a reboot, on a RAM volume and on a directory volume.
 
 pub mod qa_support;

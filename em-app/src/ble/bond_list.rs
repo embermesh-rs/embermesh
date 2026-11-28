@@ -1,4 +1,4 @@
-//! Bond list hygiene: which bonds may be kept in the stack and in flash (decision 3).
+//! Bond list hygiene: which bonds may be kept in the stack and in flash.
 //!
 //! TrouBLE 0.8 stores a bond twice during one pairing. When the LTK is ready it adds a stub keyed
 //! on the connection address (the phone's resolvable private address, no IRK); after key

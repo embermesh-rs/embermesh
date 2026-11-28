@@ -1,4 +1,4 @@
-//! QA (P3): direct messages, ACKs, path learning, channels, flood dedup and trace across
+//! QA: direct messages, ACKs, path learning, channels, flood dedup and trace across
 //! repeaters, in multi-node topologies.
 
 pub mod qa_support;

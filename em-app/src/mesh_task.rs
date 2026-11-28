@@ -1,4 +1,4 @@
-//! The mesh loop: boot a role in place, then step it forever (P4-DESIGN, Data flow).
+//! The mesh loop: boot a role in place, then step it forever.
 
 use embassy_futures::select::{Either, select};
 use embassy_futures::yield_now;

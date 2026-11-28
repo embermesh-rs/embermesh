@@ -1,4 +1,4 @@
-//! The retained wall clock in `.em_retained` (P4-DESIGN section 7, D58).
+//! The retained wall clock in `.em_retained`.
 //!
 //! Three words, `em_app::clock::encode(t)`, and a fourth with the boot marker (a copy of
 //! `GPREGRET2`, which a watchdog reset clears), in a NOLOAD section that `build.rs`'s `memory.x`

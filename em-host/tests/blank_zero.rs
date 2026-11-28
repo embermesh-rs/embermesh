@@ -1,5 +1,4 @@
-//! Every `blank()` role must be all-zero bytes so firmware can place it in `.bss` (P4-DESIGN
-//! section 3, the zero rules), and its size is reported.
+//! Every `blank()` role must be all-zero bytes so firmware can place it in `.bss`, and its size is reported.
 //!
 //! The check reads the bytes of a `static` initialised by the `const fn blank`. Reading bytes of
 //! a value needs `unsafe`, which the libraries forbid; it is confined to this test file.

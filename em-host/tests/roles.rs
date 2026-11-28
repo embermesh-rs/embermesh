@@ -1,5 +1,5 @@
 //! Real roles in the simulator. These need `RepeaterRole::boot` and `CompanionRole::boot`
-//! (units U2 and U3); until then they are ignored because the stubs `todo!()`.
+//! (until they exist these tests are ignored because the stubs are `todo!()`).
 
 use em_host::sim::DEFAULT_EPOCH;
 use em_host::{LinkParams, NodeSpec, RoleKind, Sim, SimConfig};

@@ -238,7 +238,7 @@ pub(crate) fn handle_command(cx: &mut Cx<'_>, command: &[u8]) {
     } else if command.starts_with(b"tempradio ") {
         tempradio(cx, &command[10..]);
     } else if command.starts_with(b"password ") && skip_space(&command[9..]).is_empty() {
-        // ZephCore stores an empty admin password; refused here (security review M4).
+        // ZephCore stores an empty admin password; refused here.
         say!(cx, "Err - password cannot be empty");
     } else if command.starts_with(b"password ") {
         strzcpy(&mut cx.host.prefs_mut().password, &command[9..]);

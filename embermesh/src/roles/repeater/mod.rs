@@ -1,4 +1,4 @@
-//! The repeater role: `Mesh<R>` plus `ZcPolicy<RepeaterMesh>` (P3-ROLES-DESIGN; ZephCore
+//! The repeater role: `Mesh<R>` plus `ZcPolicy<RepeaterMesh>` (ZephCore
 //! `app/RepeaterMesh.cpp`, `app/RepeaterDataStore.cpp`, `src/main_repeater.cpp` and
 //! `src/server_main_common.cpp`).
 //!
@@ -7,7 +7,7 @@
 //! commands. Remote requests that need the mesh, board or radio (stats, the CLI) are queued by
 //! the mesh hooks (depth 4) and run after the poll.
 //!
-//! Not in P3 (design "Cut for P3"): mesh time sync, adaptive CAD, auto-shutdown and battery
+//! Not in this role: mesh time sync, adaptive CAD, auto-shutdown and battery
 //! alert, GPS, the packet log file and the uplink.
 
 mod handler;
@@ -99,7 +99,7 @@ fn modem_of(p: &NodePrefs) -> ModemConfig {
 }
 
 impl<R: Radio> RepeaterRole<R> {
-    /// A role of which every byte is zero (P4-DESIGN section 3), `const` so a platform can place
+    /// A role of which every byte is zero, `const` so a platform can place
     /// it in `.bss` and fill it with [`BootInPlace::boot_in_place`]. Does not touch `radio`.
     pub const fn blank(radio: R) -> Self {
         Self {
@@ -132,7 +132,7 @@ impl<R: Radio> RepeaterRole<R> {
     ///
     /// # Errors
     ///
-    /// A [`StoreError`] only on a device error (decision 39), or [`StoreError::Io`] if the
+    /// A [`StoreError`] only on a device error, or [`StoreError::Io`] if the
     /// random source cannot produce a usable key in 100 tries.
     pub async fn boot<S: Storage>(
         radio: R,
@@ -228,7 +228,7 @@ impl<R: Radio> RepeaterRole<R> {
             None => {}
         }
         self.publish_tx_gate(sys);
-        // `rearm_battery_alert` and `reset_shutdown_count`: auto-shutdown is cut for P3.
+        // `rearm_battery_alert` and `reset_shutdown_count`: auto-shutdown is not ported here.
     }
 
     /// `timeSyncTick`: evaluates the sync when it is due, steps the clock and moves the
@@ -250,7 +250,7 @@ impl<R: Radio> RepeaterRole<R> {
         }
     }
 
-    /// A validated GPS fix and the device's own GPS switch (D64): the fix sets the wall clock (a
+    /// A validated GPS fix and the device's own GPS switch: the fix sets the wall clock (a
     /// trusted source: it re-anchors the admin replay floor and arms the mesh time sync's
     /// suppression, like a manual set) and becomes the live position; the switch goes to the prefs.
     fn gps_step(&mut self, sys: &mut Sys<'_>) {
@@ -416,7 +416,7 @@ impl<R: Radio, S: Storage> BootInPlace<S> for RepeaterRole<R> {
         caps.role = CliRole::Repeater;
         let handler = self.zc.inner_mut();
         handler.init(caps, cfg.firmware_version, cfg.build_date, cfg.manufacturer);
-        // Not forward-only (decision 82); a wall clock before the build time counts as dead.
+        // Not forward-only, as ZephCore's repeater; a wall clock before the build time counts as dead.
         handler.timesync = MeshTimeSync::new(false).with_build_epoch(cfg.build_epoch);
 
         handler.prefs = NodePrefs::repeater(&cfg.build);

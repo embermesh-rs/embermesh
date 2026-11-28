@@ -18,13 +18,13 @@ usb = ["dep:embassy-usb", "dep:static_cell"]
 ble = ["dep:trouble-host", "dep:static_cell", "dep:bt-hci"]
 # (The P-256 backend comes from the final binary: fw-nrf patches in the vendored trouble-host and
 # enables `security-p256-cortex-m4`; the workspace uses crates.io trouble-host with RustCrypto.)
-# Transport-agnostic wired link over embedded-io-async (UART behind a USB bridge, P7 I6).
+# Transport-agnostic wired link over embedded-io-async (UART behind a USB bridge).
 serial = ["dep:embedded-io-async"]
 # Also route logs to USB in a companion text session.
 usb-log = ["usb"]
 # Debug only: a second CDC ACM interface streaming the text trace of the trace module.
 usb-trace = ["usb"]
-# Adds an RTT log sink (dev builds only). The dependency arrives with unit A1.
+# Adds an RTT log sink (dev builds only).
 rtt-log = []
 # Dump frames to the log, redacting key/secret-bearing opcodes. Off in shipped builds.
 frame-hexdump = []

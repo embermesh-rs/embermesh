@@ -19,7 +19,7 @@ plain compare channel for it. The constant's comment says so.
 
 **Cost.** CC[0] is no longer kept free for application PPI-driven periodic events (the
 upstream reason for 11). fw-nrf's nRF54 chip layer must not route any PPI event through
-GRTC CC[0]. This is checked in the P7 nRF54 work (U4), not by this patch.
+GRTC CC[0]. This is checked in the nRF54 chip layer, not by this patch.
 
 **Scope.** Only the value of `TIME_DRIVER_CC_N` and its comment changed. Nothing else in
 the file, and no other file.
@@ -41,7 +41,7 @@ is not touched.
 
 **Scope.** `State` gains four fields; the two `panic!` sites are replaced; two accessors are
 added. No API is removed. Not host-testable (the driver only builds for a chip); covered by the
-P7-H2 UART tests on hardware.
+UART tests on hardware.
 
 ## 3. `cracen.rs`: bounded waits, error state, read-modify-write of `ENABLE`
 

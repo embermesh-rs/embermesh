@@ -1,4 +1,4 @@
-//! Wake signals for the mesh loop (P4-DESIGN section 2).
+//! Wake signals for the mesh loop.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 

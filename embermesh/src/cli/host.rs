@@ -519,7 +519,7 @@ pub trait CliHost {
         (0.0, 0.0)
     }
     /// The board's GPIO word (`io` on a sensor, `MainBoard::getGpio`); 0 where there is none.
-    /// Writes are not supported (decision 100).
+    /// Writes are not supported.
     fn gpio(&mut self) -> u32 {
         0
     }

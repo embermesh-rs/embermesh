@@ -1,4 +1,4 @@
-//! Transport-agnostic wired link over a byte stream with no line control (P7-DESIGN I6): a UART
+//! Transport-agnostic wired link over a byte stream with no line control: a UART
 //! behind a USB bridge. It drives the same [`UsbDemux`] and [`UsbSink`] as the USB task and drains
 //! [`UsbShared::tx`] and the log ring to the stream.
 //!

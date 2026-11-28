@@ -13,7 +13,7 @@ rustflags = [
     "--cfg", "aes_backend_soft=\"compact\"",
 ]
 
-# nRF54L15 (P7): the same flags as the nRF52 target. No `runner`: `cargo run` must never flash a
+# nRF54L15: the same flags as the nRF52 target. No `runner`: `cargo run` must never flash a
 # board by accident (use tools/nrf54-flash.sh). Build with
 # `--target thumbv8m.main-none-eabihf --no-default-features --features nrf54l15,...`.
 [target."thumbv8m.main-none-eabihf"]
@@ -24,7 +24,7 @@ rustflags = [
     "--cfg", "aes_backend_soft=\"compact\"",
 ]
 
-# Release builds only (pinned nightly, D153): no panic locations, no Debug output, panics abort at
+# Release builds only (pinned nightly): no panic locations, no Debug output, panics abort at
 # once. Debug builds keep panic messages and Debug.
 [profile.release]
 rustflags = [

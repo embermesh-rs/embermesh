@@ -1,5 +1,5 @@
 //! The BLE side of a companion build: the TrouBLE host over the SoftDevice Controller, the NUS
-//! GATT server and the two tasks (P4-DESIGN section 6, Data flow step 13).
+//! GATT server and the two tasks.
 //!
 //! The pairing, bond and link logic is `em_app::ble`; this module only owns what has to be
 //! concrete and `'static`: the host resources, the stack, the server and the tasks (embassy tasks

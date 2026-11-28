@@ -1,11 +1,11 @@
-//! P3: repeater CLI goldens. Drives `embermesh::cli::handle` with a `CliHost` fixture that mirrors
+//! Repeater CLI goldens. Drives `embermesh::cli::handle` with a `CliHost` fixture that mirrors
 //! the oracle's board model (`oracle/src/cli_harness.cpp`) and compares, after every command of
 //! every session in `vectors/cli.json`: the reply, the console output and the server `prefs.json`,
 //! byte for byte. The oracle's recorded side effects (`effects`) are printed on a mismatch but not
 //! compared (the Rust reports them as `Effects` flags, not callback calls).
 //!
 //! Fixture choices that match the oracle shell (not ZephCore behaviour under test): adaptive CAD
-//! is out of P3 scope, so `apply_cad_prefs` is a no-op on both sides; MeshTimeSync, GPS module,
+//! is out of scope here, so `apply_cad_prefs` is a no-op on both sides; MeshTimeSync, GPS module,
 //! display, Wi-Fi and OTA are absent.
 //!
 //! Run: `cargo test -p em-conformance --test p3_cli -- --nocapture`
@@ -40,7 +40,7 @@ struct Host {
     acl: ClientAcl<32>,
     console: String,
     input_flipped: bool,
-    /// `input.ext` (P5c sessions): duty-cycle restarts, shutdown-reason text, the cad.stats text.
+    /// `input.ext` (duty-cycle and shutdown sessions): duty-cycle restarts, shutdown-reason text, the cad.stats text.
     dc_restarts: u32,
     shutdown: &'static str,
     cad_text: Option<String>,
@@ -355,7 +355,7 @@ fn cli_vectors() {
     assert!(fails.is_empty(), "{} CLI divergences", fails.len());
 }
 
-// ---- P5c: companion `autoshutdown` and the shutdown-reason strings against real C++ ----------------
+// ---- companion `autoshutdown` and the shutdown-reason strings against real C++ ----------------
 
 /// Text of the item starting at the line holding `marker`, through its matching closing brace.
 fn extract_item(src: &str, marker: &str) -> String {

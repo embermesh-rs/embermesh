@@ -1,4 +1,4 @@
-//! What a role tells the on-screen UI (P5b): a small, plain snapshot the platform pulls after a
+//! What a role tells the on-screen UI: a small, plain snapshot the platform pulls after a
 //! step, and the wake bits the UI uses to ask the companion for an advert.
 //!
 //! The UI never reaches into a role. [`crate::role::Role::ui_snapshot`] fills a [`UiSnap`] (the

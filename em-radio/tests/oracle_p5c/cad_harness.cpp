@@ -1,4 +1,4 @@
-// P5c oracle: ZephCore's real CadController.cpp plus the LoRaRadio::formatCadStatus text, which the
+// Oracle: ZephCore's real CadController.cpp plus the LoRaRadio::formatCadStatus text, which the
 // Rust test extracts from adapters/radio/LoRaRadio.cpp into `fmt_extract.inc` (never edited).
 // Reads a script on stdin, writes one result line per query. Not shipped.
 #include <stdio.h>

@@ -685,7 +685,7 @@ class Shell(unittest.TestCase):
         self.assertIn("--verify", self.calls()[1])
         self.assertTrue(self.calls()[1].endswith("image.elf"), "a private copy is flashed")
         self.assertNotIn("app.elf", self.calls()[1])
-        # The D175 leftover: GPREGRET[1] and the marker word of the retained block (not the clock
+        # The leftover: GPREGRET[1] and the marker word of the retained block (not the clock
         # words, not UICR), cleared after the download and before the reset.
         self.assertTrue(self.calls()[2].endswith("b32 0x5010E504 0"), self.calls()[2])
         self.assertTrue(self.calls()[3].endswith("b32 0x20039FEC 0"), self.calls()[3])

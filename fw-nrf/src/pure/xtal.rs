@@ -70,10 +70,10 @@ pub fn hfxo_intcap(trim: u32, ff: u32) -> Option<u8> {
 /// and SREQ (bit 6, `SYSRESETREQ`, which `probe-rs reset` uses; our own reboots too).
 pub const DEBUGGER_RESETS: u32 = 0x78;
 
-/// Whether `soc::pre_init` must reset once more before running (D173): the boot follows a
+/// Whether `soc::pre_init` must reset once more before running: the boot follows a
 /// debugger or software reset (`reason` has a [`DEBUGGER_RESETS`] bit) and the previous boot was
 /// not already that extra reset (`marked`). A boot after the debugger's reset would leave SWD
-/// unreachable in idle until a power cycle (U0); the second boot runs without a probe session.
+/// unreachable in idle until a power cycle; the second boot runs without a probe session.
 pub fn needs_rereset(reason: u32, marked: bool) -> bool {
     !marked && reason & DEBUGGER_RESETS != 0
 }
@@ -82,13 +82,13 @@ pub fn needs_rereset(reason: u32, marked: bool) -> bool {
 mod tests {
     use super::*;
 
-    /// The XIAO nRF54L15 of U0 (FICR INFO var1 0x1C, var2 0x02).
+    /// The XIAO nRF54L15 of the spike (FICR INFO var1 0x1C, var2 0x02).
     const KTRIM: u32 = 0x0129_0001;
     const MTRIM: u32 = 0x01F0_003F;
 
     #[test]
     fn u0_board_values_at_16000_ff() {
-        // U0-FINDINGS R3: Zephyr's formulas and a hand calculation give 20 and 43.
+        // Zephyr's formulas and a hand calculation give 20 and 43.
         assert_eq!(lfxo_intcap(KTRIM, 16_000), Some(20));
         assert_eq!(hfxo_intcap(MTRIM, 16_000), Some(43));
     }

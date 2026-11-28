@@ -449,7 +449,7 @@ fn kiss_boot_closes_the_gate_without_console_text() {
     assert_eq!(rig.console.output_str(), "");
 }
 
-/// Adaptive CAD and RX duty cycle in every role (P5c U5).
+/// Adaptive CAD and RX duty cycle in every role.
 mod cad_duty {
     use super::*;
     use crate::radio_ctl::{CadPrefs, CadVisit};

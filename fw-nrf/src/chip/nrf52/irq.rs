@@ -1,4 +1,4 @@
-//! Interrupt bindings, priorities and the radio executor (P4-DESIGN section 2).
+//! Interrupt bindings, priorities and the radio executor.
 //!
 //! | Priority | Owner |
 //! |---|---|

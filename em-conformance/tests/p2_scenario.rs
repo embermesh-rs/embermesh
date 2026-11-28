@@ -1,4 +1,4 @@
-//! P2 scenario differential: replays every trace in `vectors/scenario.json` into the Rust
+//! Scenario differential: replays every trace in `vectors/scenario.json` into the Rust
 //! `meshcore::mesh::Mesh` and compares its event log and final counters with the C++ oracle's.
 //!
 //! Replay model: `vectors/README.md`, "Replay model". Per millisecond `t` from `t_start` to `t_end`:
@@ -20,8 +20,8 @@
 //! counterpart (the Rust mesh returns a `Wake` instead): they are dropped from the expected log.
 //! `maintenance` events are compared on their own (`maintenance` field).
 //!
-//! A mismatch fails unless `(case id, field)` is in [`ALLOW`] with a reason tied to an accepted
-//! decision; stale entries fail too. Run:
+//! A mismatch fails unless `(case id, field)` is in [`ALLOW`] with an accepted reason;
+//! stale entries fail too. Run:
 //! `cargo test -p em-conformance --test p2_scenario -- --nocapture`
 //! One scenario with a full event diff: `SCENARIO=scenario/25-tx-timeout@upstream cargo test
 //! -p em-conformance --test p2_scenario one_scenario -- --nocapture`.
@@ -55,13 +55,13 @@ struct Allow {
     entries: &'static [(&'static str, &'static str)],
 }
 
-/// Named, deliberate divergences (filled from the decision log only).
+/// Named, deliberate divergences (accepted differences only).
 const ZC_NON_PRODUCTION: &str = "ZC_NON_PRODUCTION_TRACE";
 
-/// Named, deliberate divergences (filled from the decision log only).
+/// Named, deliberate divergences (accepted differences only).
 const ALLOW: &[Allow] = &[Allow {
     name: ZC_NON_PRODUCTION,
-    reason: "PM decision (P3): trace uses ZephCore settings no production role uses \
+    reason: "Accepted difference: trace uses ZephCore settings no production role uses \
              (non-adaptive delays or a non-default duty window); every production-reachable \
              trace matches (zephcore_production_policy_split, zephcore_reference_handler)",
     entries: &[
@@ -155,8 +155,7 @@ struct RxFrame {
 
 /// The README radio model (`oracle/src/script_radio.hpp`) behind the Rust `Radio` trait.
 ///
-/// A `refuse_tx` refusal (C++ `startSendRaw` returning false) is expressed as DECISIONS.md item 24
-/// prescribes: `start_send_raw` succeeds and the outcome is `TxOutcome::LbtRefused`. A `fail_tx`
+/// A `refuse_tx` refusal (C++ `startSendRaw` returning false) is expressed as follows: `start_send_raw` succeeds and the outcome is `TxOutcome::LbtRefused`. A `fail_tx`
 /// transmit ends without a completion latch, so no outcome is ever reported (as in C++).
 struct ScriptRadio {
     now: Now,
@@ -649,7 +648,7 @@ enum Mode {
     /// upstream mode supplies only lookups, `allow_packet_forward`, `extra_ack_transmit_count`
     /// and the event log).
     ZcProduction,
-    /// `@zephcore` through the harness's own reference `Node` (P2 handler), for comparison.
+    /// `@zephcore` through the harness's own reference `Node` (the scenario handler), for comparison.
     ZcReference,
 }
 
@@ -1153,7 +1152,7 @@ fn allow_list_has_no_stale_entries() {
 }
 
 /// Informational (never fails): which upstream-policy scenarios change if the radio hands the
-/// Rust dispatcher every queued frame per poll, as real radios do (DECISIONS.md 27: the Rust
+/// Rust dispatcher every queued frame per poll, as real radios do (the Rust
 /// drains the whole RX ring per poll; upstream reads one frame per `loop()`).
 #[test]
 fn upstream_drain_all_effect() {
@@ -1174,7 +1173,7 @@ fn upstream_drain_all_effect() {
     }
 }
 
-/// The P2 reference ZephCore handler (`Node` in ZephCore mode) on every `@zephcore` trace. It
+/// The reference ZephCore handler (`Node` in ZephCore mode) on every `@zephcore` trace. It
 /// separates a divergence in the production `ZcPolicy` from one in meshcore itself.
 #[test]
 fn zephcore_reference_handler() {

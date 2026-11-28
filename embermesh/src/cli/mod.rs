@@ -1,4 +1,4 @@
-//! The ZephCore CLI: upstream command names and ZephCore's reply texts (W8; DESIGN 3.8).
+//! The ZephCore CLI: upstream command names and ZephCore's reply texts.
 //!
 //! One entry point, [`handle`], runs a command line for a role and returns the
 //! [`Effects`](crate::effects::Effects) the firmware must perform after the reply is out. It
@@ -157,7 +157,7 @@ pub fn handle_bytes<const N: usize>(
     let mut cx = Cx::new(host, sender_ts);
     match role {
         Role::Companion => roles::companion(&mut cx, cmd),
-        // The sensor front end (unit S) branches inside `server`; until then it is the repeater's.
+        // The sensor front end branches inside `server`.
         Role::Repeater | Role::RoomServer | Role::Sensor => roles::server(&mut cx, cmd, role),
     }
     let text = cx.r.as_str();

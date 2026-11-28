@@ -1,4 +1,4 @@
-//! Mesh time sync across nodes (decisions 73, 82): nodes with wrong clocks listen to the signed
+//! Mesh time sync across nodes: nodes with wrong clocks listen to the signed
 //! adverts of six repeaters over an hour and converge on the real time.
 
 mod common;

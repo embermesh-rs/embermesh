@@ -41,7 +41,7 @@ which measures the whole LESC DH stack (callers included) at about 2.1 KiB; the 
 of that, and the range was already touched by the C call, so it stays within the stack and its
 MPU guard. Re-measure if the C code changes.
 
-Re-measured with the wipe disabled (D157, after keygen moved to the generic base-point
+Re-measured with the wipe disabled (after keygen moved to the generic base-point
 multiplication, `use_fast_p256_basemult=0`): below `run()` of the `p256_selftest` image, one
 keygen (`SecretKey::new` + `public_key`) reaches 1584 bytes, one DH 2048 bytes, the keygen x2 +
 DH x2 sequence 1784 bytes (each includes the frames of the callers above the wipe site, so

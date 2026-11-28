@@ -1,7 +1,7 @@
 //! The room's post ring (`PostInfo` and `posts[MAX_UNSYNCED_POSTS]` of `RoomServerMesh`).
 //!
-//! RAM only, by decision (P5-DESIGN user decision (b)): posts are lost on reboot, as in both
-//! references. Post text is untrusted and is never logged (decision 30), so `Debug` hides it.
+//! RAM only: posts are lost on reboot, as in both
+//! references. Post text is untrusted and is never logged, so `Debug` hides it.
 
 use core::fmt;
 

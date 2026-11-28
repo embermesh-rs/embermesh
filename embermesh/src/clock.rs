@@ -1,8 +1,8 @@
-//! Forward-only wall clock (W6; DESIGN 3.3, `adapters/clock/ZephyrRTCClock.cpp`).
+//! Forward-only wall clock (`adapters/clock/ZephyrRTCClock.cpp`).
 //!
 //! UNIX seconds derived from a monotonic [`MillisClock`] plus an offset. [`TimeSource::Gps`],
-//! [`TimeSource::ClockReboot`] and [`TimeSource::MeshConsensus`] (the role's mesh time sync,
-//! decision 82) may step the time backwards; every other source gets
+//! [`TimeSource::ClockReboot`] and [`TimeSource::MeshConsensus`] (the role's mesh time sync)
+//! may step the time backwards; every other source gets
 //! [`ClockError::BackwardStep`]. Every successful [`RtcClock::set`] also writes the hardware RTC
 //! if a sink is present.
 
@@ -174,7 +174,7 @@ mod tests {
         assert_eq!(c.now(), 4_000);
         c.set(100, TimeSource::ClockReboot).unwrap();
         assert_eq!(c.now(), 100);
-        // Mesh consensus steps back too (decision 82); the role's forward-only policy is the
+        // Mesh consensus steps back too (as in ZephCore); the role's forward-only policy is the
         // sync's own.
         c.set(50, TimeSource::MeshConsensus).unwrap();
         assert_eq!(c.now(), 50);

@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.97"
 license = "MIT"
 publish = false
-description = "EmberMesh firmware for the nRF52840 boards (XIAO nRF52840, Heltec Mesh Node T1, RAK3401 1 W, LilyGo T-Echo); nRF54L15 in progress (P7)"
+description = "EmberMesh firmware for the nRF52840 boards (XIAO nRF52840, Heltec Mesh Node T1, RAK3401 1 W, LilyGo T-Echo); nRF54L15 in progress"
 autobins = false
 
 # Separate firmware workspace: not a member of the embermesh workspace.
@@ -59,7 +59,7 @@ test = false
 bench = false
 required-features = ["nrf52840"]
 
-# P5 roles (skeletons until units R, S and K land); built in CI, not yet shipped by build-uf2.sh.
+# Room server, sensor and KISS roles for the XIAO nRF52840.
 [[bin]]
 name = "xiao_nrf52840_room_server"
 path = "src/bin/xiao_nrf52840_room_server.rs"
@@ -137,7 +137,7 @@ test = false
 bench = false
 required-features = ["nrf52840"]
 
-# Dev only, not shipped: hardware bring-up (HIL-0).
+# Dev only, not shipped: hardware bring-up.
 [[bin]]
 name = "bringup"
 path = "src/bin/bringup.rs"
@@ -200,7 +200,7 @@ required-features = ["nrf54l15"]
 [features]
 # The on-target P-256 self-test image (exposes the vendored trouble-host `selftest` hooks).
 p256-selftest = ["trouble-host/selftest"]
-# Fallback: hold the HFXO for the whole run (pre-P5c behaviour, D152).
+# Fallback: hold the HFXO for the whole run (the default holds it only while VBUS is present or the GPS UART runs).
 hfxo-always-held = []
 # The chip is the only cfg; the board is picked by the binary.
 default = ["nrf52840", "stack-logs", "qspi"]
@@ -218,14 +218,14 @@ stack-logs = ["trouble-host/log", "nrf-mpsl/log", "nrf-sdc/log"]
 qspi = []
 # Dev builds: log the stack high-water mark and free RAM periodically.
 dev-stats = []
-# Debug only, never in a shipped image (D139): a power-off ends in an awake loop with the rails
+# Debug only, never in a shipped image: a power-off ends in an awake loop with the rails
 # off instead of System OFF, so a probe can attach to a node that was just powered off (the
 # debug domain stays up). build-uf2.sh never enables it. On the nRF52 SWD already works in System
-# ON idle; the nRF54L meaning (keep the debug domain up) comes with P7.
+# ON idle; on the nRF54L it keeps the debug domain up.
 debug-awake = []
 # Bench only: power-off waits for the USB cable to be pulled, then enters System OFF (current measurement).
 off-after-unplug = []
-# Compiles out EVERY log record in release builds (the `log` crate's `release_max_level_off`; D133).
+# Compiles out EVERY log record in release builds (the `log` crate's `release_max_level_off`).
 # Companion images only: the companion already filters below WARN at runtime, while the repeater's
 # USB console keeps its INFO lines. `log` features are global per build, so build-uf2.sh builds
 # the companion bins with this and the repeater bins without, in separate cargo invocations.
@@ -266,7 +266,7 @@ nrf52840 = [
     "dep:embassy-usb",
     "em-app/usb",
 ]
-# nrf54l15 (P7: the XIAO nRF54L15; no bootloader, SWD only; UARTE20 wired link; GRTC time driver
+# nrf54l15 (the XIAO nRF54L15; no bootloader, SWD only; UARTE20 wired link; GRTC time driver
 # at 1 MHz, on CC[0] in the vendored embassy-nrf). Build with `--no-default-features` and
 # `--target thumbv8m.main-none-eabihf`. The nRF52-only features (display, epd, gps, button-debug,
 # off-after-unplug, qspi) and dev-stats (not ported yet) are compile errors with it.
@@ -278,7 +278,7 @@ nrf54l15 = [
     "em-app/serial",
     "dep:sha2",
 ]
-# nrf54l15 only (D165): the companion also runs its protocol on the UART bridge. On in dev/HIL
+# nrf54l15 only: the companion also runs its protocol on the UART bridge. On in dev/HIL
 # images, off in release images (ZephCore parity: BLE only).
 uart-companion = []
 
@@ -292,7 +292,7 @@ cortex-m = "0.7.7"
 # MBR/SoftDevice forwarding (see spikes/s1-ble TESTING.md, "Why VTOR").
 # paint-stack: the stack high-water mark is measured. It is also the
 # boot-time wipe of dead stack: the reset handler paints all of `_stack_end.._stack_start`
-# (D157), so secrets left there by an abort or a soft reset are gone before `main`. Keep it.
+# so secrets left there by an abort or a soft reset are gone before `main`. Keep it.
 cortex-m-rt = { version = "0.7.5", features = ["set-vtor", "set-sp", "paint-stack"] }
 embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread", "executor-interrupt"] }
 embassy-futures = "0.1.2"
@@ -310,7 +310,7 @@ embassy-usb = { version = "0.6", default-features = false, optional = true }
 heapless = "0.9"
 log = "0.4.16"
 # `fault-hook` (vendored patch): the MPSL assert and SDC fault handlers call `embermesh_fault_hook`
-# (chip/boot.rs) to record their cause before the abort (D154 option B).
+# (chip/boot.rs) to record their cause before the abort.
 nrf-mpsl = { version = "0.4", default-features = false, features = ["critical-section-impl", "fault-hook"] }
 nrf-sdc = { version = "0.4", default-features = false, features = ["peripheral", "fault-hook"] }
 rand_core = { version = "0.9", default-features = false }
@@ -332,14 +332,14 @@ trouble-host = { version = "0.8", default-features = false, features = [
 [patch.crates-io]
 # Vendored littlefs2 0.8.1 with `Config::disk_version` (cannot mount a Zephyr 2.1 volume otherwise).
 littlefs2 = { path = "../vendor/littlefs2" }
-# Vendored curve25519-dalek 5.0.0: scalar mul/reduce share `montgomery_mul` (P7b, D172). See its PATCHES.md.
+# Vendored curve25519-dalek 5.0.0: scalar mul/reduce share `montgomery_mul`. See its PATCHES.md.
 curve25519-dalek = { path = "../../ember-meshcore/vendor/curve25519-dalek" }
 # Vendored embassy-nrf 0.11.0: the GRTC time driver uses CC[0], not CC[11] shared with MPSL (nRF54L). See its PATCHES.md.
 embassy-nrf = { path = "../vendor/embassy-nrf" }
 # Vendored nrf-mpsl 0.4.0: its flash mutex masks every MPSL high-priority IRQ, not only TIMER0
 # (upstream panics with "RefCell already borrowed"). See its PATCHES.md.
 nrf-mpsl = { path = "../vendor/nrf-mpsl" }
-# Vendored nrf-sdc 0.4.0: the fault handler calls an application hook before it panics (D154).
+# Vendored nrf-sdc 0.4.0: the fault handler calls an application hook before it panics.
 nrf-sdc = { path = "../vendor/nrf-sdc" }
 # Vendored trouble-host 0.8.0 (LESC secrets wiped) and the P256-Cortex-M4 crates it uses with the
 # `security-p256-cortex-m4` feature (wipe on drop, `agree` checks the C result). See each PATCHES.md.

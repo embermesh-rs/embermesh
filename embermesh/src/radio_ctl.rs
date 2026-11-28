@@ -1,4 +1,4 @@
-//! Radio control as the roles see it (P3-ROLES-DESIGN, radio_ctl.rs).
+//! Radio control as the roles see it.
 //!
 //! embermesh stays free of the radio driver crate: the application adapts its radio control to
 //! this trait, and the host simulation implements it on the simulated radio.

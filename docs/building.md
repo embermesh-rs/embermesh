@@ -33,7 +33,7 @@ upstream checkout is needed. To use another copy set `UF2CONV=/path/to/uf2conv.p
 | Where you run `cargo` | Toolchain | Why |
 |---|---|---|
 | `embermesh/` (the workspace: `embermesh`, `em-radio`, `em-app`, `em-host`) | stable | Host code, simulator and tests need no nightly features. |
-| `embermesh/fw-nrf/` | pinned nightly | Size flags that only nightly has (D153, D156). |
+| `embermesh/fw-nrf/` | pinned nightly | Size flags that only nightly has. |
 
 rustup chooses the toolchain from the directory you are in, so run firmware commands from `fw-nrf/`
 and host commands from the repo root. `fw-nrf` is its own workspace and is excluded from the root

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Recover an nRF54L15 from a verified backup (P7-DESIGN I10, tests H1 and H9).
+# Recover an nRF54L15 from a verified backup.
 #
 #   nrf54-recover.sh --backup <dir> [--restore-full | --stock-hex]
 #

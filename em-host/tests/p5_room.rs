@@ -1,4 +1,4 @@
-//! P5 room server scenarios R1 to R8 in the simulator: raw clients (probe nodes with their own
+//! Room server scenarios R1 to R8 in the simulator: raw clients (probe nodes with their own
 //! keys) and a real companion pair talk to a booted `RoomServerRole` over the simulated radio.
 //! Every scenario asserts on-air frames and on the room's own tables, never on logged content.
 

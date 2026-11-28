@@ -87,7 +87,7 @@ pub static SPEC: BoardSpec = BoardSpec {
     // No board battery curve: ZephCore's default, `battery_curve_default.ocv_mv[0]`.
     battery_full_mv: OCV_GENERIC[0],
     // The touch pad, P0.11 (pull-up, active low), not sw0 (P1.10): the Adafruit bootloader reads
-    // P1.10 held at reset as a DFU request, as on the T1 (D123).
+    // P1.10 held at reset as a DFU request, as on the T1.
     wake_button: Some(WakePin { port: 0, pin: 11 }),
     // SSD1681 1.54", 200x200, `rotation = <180>`. The ST7735 `panel` is unused by the e-paper
     // driver (no window offsets or MADCTL). ZephCore's display auto-off is its UI
@@ -119,7 +119,7 @@ pub static SPEC: BoardSpec = BoardSpec {
     // P1.05, `tcxo_enable` P0.21) as they are and holds the LoRa NRESET low, and the e-paper
     // keeps its picture; the UI only switches the front light (`disp_pwr_enable`, P1.11, active
     // high) off. The GPS enable (P1.02) goes with `gps::shutdown`. Whether cutting the three
-    // rails as well saves current is a System OFF measurement (P5c risk 8), not a ZephCore fact.
+    // rails as well saves current is a System OFF measurement, not a ZephCore fact.
     off_pins: &[(1, 11, Level::Low)],
 };
 

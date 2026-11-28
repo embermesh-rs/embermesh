@@ -1,4 +1,4 @@
-//! The one source of truth for the firmware version (decision 185).
+//! The one source of truth for the firmware version.
 //!
 //! The displayed version is `<upstream MeshCore version>.<EmberMesh revision>`, so a user sees
 //! which MeshCore release EmberMesh is based on. Cargo package versions stay at three-part semver

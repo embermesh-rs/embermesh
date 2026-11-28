@@ -1,4 +1,4 @@
-//! The XIAO's external QSPI flash as littlefs `/ext` (P4-DESIGN section 5, unit F3).
+//! The XIAO's external QSPI flash as littlefs `/ext`.
 //!
 //! The part is a Puya P25Q16H: 2 MB, 4096-byte sectors, 256-byte pages, JEDEC id `85 60 15`
 //! (ZephCore's `qspi-ext.dtsi` and the XIAO devicetree: `readoc = "fastread"`, `writeoc = "pp"`,

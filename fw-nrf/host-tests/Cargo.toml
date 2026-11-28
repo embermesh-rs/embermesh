@@ -28,5 +28,5 @@ all = "warn"
 [patch.crates-io]
 # em-app's littlefs2 needs the vendored `Config::disk_version`.
 littlefs2 = { path = "../../vendor/littlefs2" }
-# Same curve25519-dalek as the firmware (P7b, D172).
+# Same curve25519-dalek as the firmware.
 curve25519-dalek = { path = "../../../ember-meshcore/vendor/curve25519-dalek" }

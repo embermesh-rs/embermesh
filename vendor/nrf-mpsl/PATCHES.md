@@ -32,7 +32,7 @@ The hardware test (S4 write test: 4 erases, 136 writes, 0 failures, no panic) us
 version of this change. It masked the same nRF52 set but unconditionally re-enabled all three
 IRQs on unlock. The save/restore form here has been built but not yet run on hardware.
 
-## 2. `critical_section_impl.rs`: nRF54L `RESERVED_IRQS` lost RADIO_0 (D38)
+## 2. `critical_section_impl.rs`: nRF54L `RESERVED_IRQS` lost RADIO_0
 
 **Bug.** The nRF54L branch built `RESERVED_IRQS` with `irqs[w] = bit` per IRQ instead of `|=`.
 TIMER10 (133) and RADIO_0 (138) both fall in NVIC word 4, so the TIMER10 store overwrote
@@ -59,7 +59,7 @@ without clearing it, and no guard exists to clear it on drop. After one failed r
 
 **Fix.** The flag is cleared when the request fails. fw-nrf's `hfxo_task` retries after an error.
 
-## 4. `fault-hook` feature: the assert handler records its cause (D154)
+## 4. `fault-hook` feature: the assert handler records its cause
 
 **Why.** fw-nrf builds release images with `-Cpanic=immediate-abort`, which removes the panic
 message the old handler classified (`MultiprotocolServiceLayer: file:line`). With the new feature

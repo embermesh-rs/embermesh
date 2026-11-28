@@ -804,7 +804,7 @@ fn telemetry_rounds_to_the_nearest_step() {
     let (mut w, c) = world_with_client();
     let rep = w.nodes[0].pub_key();
     admin_login(&mut w, 0, &c, 100);
-    // 3.846 V: nearest step is 3.85 (385), not 3.84 (decision 14).
+    // 3.846 V: nearest step is 3.85 (385), not 3.84 (upstream truncates).
     w.nodes[0].board.battery_mv = Some(3846);
     w.nodes[0].board.temp = Some(-1.25); // -12.5 tenths: -13 rounds away from zero
     let t = w.t;
@@ -1829,7 +1829,7 @@ fn the_ids_of_a_peer_without_a_secret_are_not_senders() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Replay protection (P5 security review) and the PATH save
+// Replay protection and the PATH save
 // ---------------------------------------------------------------------------------------------
 
 /// A trusted clock: the build is a day older than the RTC.

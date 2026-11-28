@@ -1,4 +1,4 @@
-//! The async LoRa chip interface every driver implements (DESIGN §3.4).
+//! The async LoRa chip interface every driver implements.
 
 use crate::types::{
     CadParams, CadProbe, ChipCaps, ChipInfo, DcWindow, Irq, LoraHwCaps, ModemConfig, RxMeta,

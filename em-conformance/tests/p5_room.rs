@@ -1,10 +1,10 @@
-//! P5 C1: room-server conformance against ZephCore `RoomServerMesh`. Replays every session of
+//! Room-server conformance against ZephCore `RoomServerMesh`. Replays every session of
 //! `vectors/room.json` (recorded from the real `app/RoomServerMesh.cpp` + `helpers/CommonCLI.cpp` by
 //! `oracle/src/room_harness.cpp`: login guest/admin/replay/limiter, posts and ACKs, the push engine,
 //! requests, KEEP_ALIVE, remote CLI, the ACL file, local CLI) into `embermesh::roles::room::RoomServerRole`
 //! and compares every radio TX (canonical frames: replies decrypted with the client's key, the random
 //! bytes both sides draw differently masked, matched by content within `WINDOW_MS`), every CLI reply, and
-//! the ACL file bytes. A difference is accepted only through `ALLOW` (logged decisions D52, D110, D113, D114;
+//! the ACL file bytes. A difference is accepted only through `ALLOW` (accepted differences;
 //! each check re-proves the reason from the recorded data); everything else fails.
 //!
 //! Oracle: ZephCore only (upstream `simple_room_server` is not harnessed; the logged room differences are
@@ -314,15 +314,16 @@ struct Allow {
     kind: &'static str,
     /// For `cli`: the command; otherwise empty (any).
     what: &'static str,
-    /// Decision / DIFFERENCES row.
+    /// The accepted reason.
     why: &'static str,
     check: Check,
 }
 
-const D49: &str = "D49 default name Room-XXXXXXXX from the public key (no device id on the host)";
+const DEFAULT_ROOM_NAME: &str =
+    "default name Room-XXXXXXXX from the public key (no device id on the host)";
 const D114_FLOOR: &str =
-    "D114 clock floor: admin logins and requests more than 1 h behind trusted time are refused";
-const D114_EQ: &str = "D114 REQ / KEEP_ALIVE need a timestamp newer than the last";
+    "clock floor: admin logins and requests more than 1 h behind trusted time are refused";
+const D114_EQ: &str = "REQ / KEEP_ALIVE need a timestamp newer than the last";
 const DOUBLE: &str =
     "test double: QueueRadio records no RSSI/SNR; ZephCore's uptime lags one loop pass";
 
@@ -331,7 +332,7 @@ const ALLOW: &[Allow] = &[
         case: "room/",
         kind: "advert",
         what: "",
-        why: D49,
+        why: DEFAULT_ROOM_NAME,
         check: advert_match,
     },
     Allow {
@@ -345,7 +346,7 @@ const ALLOW: &[Allow] = &[
         case: "room/",
         kind: "near",
         what: "",
-        why: D49,
+        why: DEFAULT_ROOM_NAME,
         check: owner_info_name,
     },
     Allow {
@@ -373,19 +374,19 @@ const ALLOW: &[Allow] = &[
         case: "room/",
         kind: "cli",
         what: "get name",
-        why: D49,
+        why: DEFAULT_ROOM_NAME,
         check: default_name,
     },
     Allow {
         case: "room/r5",
         kind: "cli",
         what: "password  ",
-        why: "D52 an empty admin password is refused",
+        why: "an empty admin password is refused",
         check: empty_password,
     },
 ];
 
-/// Differences this test found that no decision logs. Pinned: logging or fixing one changes this list.
+/// Differences this test found that are not accepted differences. Pinned: logging or fixing one changes this list.
 const UNLOGGED: &[Allow] = &[];
 
 type Pair<'a> = (&'a Frame, &'a Frame, &'a [u8], &'a [u8]);
@@ -753,8 +754,8 @@ fn room_transcripts_against_zephcore() {
         .unwrap_or_else(|e| std::panic::resume_unwind(e));
 }
 
-/// D114 / D110 artifacts the oracle has no counterpart for: the `/repeater/acl_ts` sidecar and the
-/// default-password boot warning exist only in the Rust role, and posts are RAM-only on both sides (D110).
+/// Artifacts the oracle has no counterpart for: the `/repeater/acl_ts` sidecar and the
+/// default-password boot warning exist only in the Rust role, and posts are RAM-only on both sides.
 #[test]
 fn rust_only_artifacts_and_ram_only_posts() {
     std::thread::Builder::new()
@@ -772,13 +773,13 @@ fn rust_only_artifacts_and_ram_only_posts() {
             };
             let c = find("room/r2-posts-push");
             let run = replay(&c["input"], Opts { trust_clock: true });
-            // D114: boot warning on the console while the admin password is the default.
+            // Boot warning on the console while the admin password is the default.
             assert!(
                 run.boot_console.contains("admin password is the default"),
                 "{:?}",
                 run.boot_console
             );
-            // D114: per-client last timestamps persisted beside the ACL; the oracle has no such file.
+            // Per-client last timestamps persisted beside the ACL; the oracle has no such file.
             let ts = run
                 .files
                 .iter()
@@ -800,7 +801,7 @@ fn rust_only_artifacts_and_ram_only_posts() {
                     .iter()
                     .all(|f| f["path"] != "/repeater/acl_ts")
             );
-            // D110: posts are in RAM only on both sides: the only files are the ACL (and prefs / identity / sidecar).
+            // Posts are in RAM only on both sides: the only files are the ACL (and prefs / identity / sidecar).
             let oracle: Vec<&str> = c["expect"]["files"]
                 .as_array()
                 .unwrap()
@@ -819,7 +820,7 @@ fn rust_only_artifacts_and_ram_only_posts() {
                 .contains(p)),
                 "{rust:?}"
             );
-            // D52: the empty admin password is refused: `password` with no argument is not accepted.
+            // The empty admin password is refused: `password` with no argument is not accepted.
             let c = find("room/r5-cli-local");
             let run = replay(&c["input"], Opts { trust_clock: false });
             let cmds: Vec<&str> = c["input"]["events"]
@@ -843,10 +844,7 @@ fn rust_only_artifacts_and_ram_only_posts() {
                 .filter(|e| e["ev"] == "cli")
                 .map(|e| String::from_utf8_lossy(&unhex(&e["reply"])).to_string())
                 .collect();
-            println!(
-                "D52 `password` (empty): oracle {:?}, Rust {:?}",
-                oc[k], rc[k]
-            );
+            println!("`password` (empty): oracle {:?}, Rust {:?}", oc[k], rc[k]);
             assert!(
                 oc[k].starts_with("password now:"),
                 "ZephCore sets the empty password"

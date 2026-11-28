@@ -1,4 +1,4 @@
-//! The GPS receiver: its duty cycle, fix validation and the state everyone else reads (D64, P5b).
+//! The GPS receiver: its duty cycle, fix validation and the state everyone else reads.
 //!
 //! A port of ZephCore's `ZephyrGPSManager`: `OFF -> ACQUIRING -> STANDBY -> ACQUIRING ...`, a fix
 //! is five consecutive solutions with at least four satellites, one validated fix per acquire

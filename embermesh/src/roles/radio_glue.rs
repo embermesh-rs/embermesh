@@ -1,4 +1,4 @@
-//! What every role does with the radio's adaptive CAD and RX duty cycle (P5c-DESIGN I6).
+//! What every role does with the radio's adaptive CAD and RX duty cycle.
 //!
 //! - Boot and `CliHost::apply_cad_prefs`: push the CAD prefs, read the operating offset and base
 //!   back (`applyCadPrefs`).

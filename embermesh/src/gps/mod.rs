@@ -1,4 +1,4 @@
-//! GPS: what the roles and the on-screen UI see of a receiver (D64, P5b).
+//! GPS: what the roles and the on-screen UI see of a receiver.
 //!
 //! The receiver itself (UART, power rail, duty cycle) lives in the platform crates; this module is
 //! the sync, `no_std` contract between it and the roles:

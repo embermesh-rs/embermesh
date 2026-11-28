@@ -5,13 +5,13 @@
 //! error. The role calls it twice per wake, as `main_kiss_modem.cpp` does.
 //!
 //! The command set is exactly ZephCore's: nothing is added. The crypto commands use the modem's
-//! own identity and are a signing/ECDH oracle for whoever holds the serial port (security
-//! review item of P5-DESIGN). What is wiped: the output queue slots once flushed, the receive
+//! own identity and are a signing/ECDH oracle for whoever holds the serial port (a
+//! deliberate exposure, kept as in ZephCore). What is wiped: the output queue slots once flushed, the receive
 //! decoder's buffer after each SETHARDWARE frame, the host read chunk, and the scratch buffers of the crypto
 //! commands. Not wiped: the radio's and the console driver's own buffers, and the frame bytes in
 //! the USB endpoint FIFO.
 //!
-//! Differences from ZephCore (P5-DESIGN assumptions 7 to 10): REBOOT only raises a flag (the
+//! Differences from ZephCore: REBOOT only raises a flag (the
 //! `Driver` reboots after its delay, the OK reply goes out first); GET_CURRENT_RSSI is the radio
 //! service's last sample or NO_CALLBACK; GET_RANDOM draws from the platform RNG (the firmware passes a health-tested one); KEY_EXCHANGE
 //! with a key that is not a curve point answers INVALID_PARAM (orlp returns a value no one can

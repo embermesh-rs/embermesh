@@ -72,7 +72,7 @@ pub const NRF54L_LABELS: &[(&str, u32)] = &[
 /// `DIF` (a debugger's), the System OFF wake sources (`OFF`, `LPCOMP`, `GRTC`, `NFC`). Unclean:
 /// both watchdogs and `LOCKUP`. `SREQ` carries a panic marker, as on the nRF52 (our own reboots
 /// clear the marker first, so a panic source seen after `SREQ` is a panic's), but over the plain
-/// Unclean boot marker it is deliberate: a probe's reset (D174).
+/// Unclean boot marker it is deliberate: a probe's reset.
 pub const NRF54L_CLASSES: ResetClasses = ResetClasses {
     deliberate: nrf54l::RESETPIN
         | nrf54l::CTRLAPSOFT

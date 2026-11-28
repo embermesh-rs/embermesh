@@ -1,15 +1,15 @@
 //! The KISS modem role: a bare radio plus the KISS state machine (ZephCore `app/KissModem`,
 //! `src/main_kiss_modem.cpp`). No mesh, no CLI.
 //!
-//! **Identity (user decision (a), 2026-11-25).** The modem has its own identity in
+//! **Identity.** The modem has its own identity in
 //! `/kiss/_main.id`, not the server identity in `/repeater/`: a repeater or room server
 //! reflashed as a KISS modem must not hand its key to the USB host. [`BootInPlace`] loads it,
 //! generating and saving one on the first KISS boot. On a storage failure it falls back to an
-//! in-RAM identity (D75 degraded mode): when only the save failed, one retry is requested
+//! in-RAM identity (degraded mode): when only the save failed, one retry is requested
 //! through [`Effects::save`] (`IDENTITY`), which [`Persist::save`] performs; when the load
 //! itself failed the stored file is left alone (it may still be good). Prefs are RAM-only
 //! defaults ([`NodePrefs::new`]) until the host sends SET_RADIO. There is no "format a volume
-//! without role data" step (D74).
+//! without role data" step: a volume that holds data is never formatted.
 
 pub mod modem;
 
@@ -49,7 +49,7 @@ pub struct KissRole<R: Radio> {
 }
 
 impl<R: Radio> KissRole<R> {
-    /// A role of which every byte is zero (P4-DESIGN section 3), `const` so a platform can place
+    /// A role of which every byte is zero, `const` so a platform can place
     /// it in `.bss`. Does not touch `radio`.
     pub const fn blank(radio: R) -> Self {
         Self {

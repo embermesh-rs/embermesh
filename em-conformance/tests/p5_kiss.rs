@@ -1,9 +1,9 @@
-//! P5 C2: KISS modem conformance. Replays every `kiss_session` vector (`framing.json`, 28 sessions,
-//! and `kiss.json`, the P5 sessions) into `embermesh::roles::kiss::KissModem` and compares the
+//! KISS modem conformance. Replays every `kiss_session` vector (`framing.json`, 28 sessions,
+//! and `kiss.json`, the added sessions) into `embermesh::roles::kiss::KissModem` and compares the
 //! events (serial bytes, radio TX log, `set_radio` / `set_tx_power` callbacks, reboot, per
 //! millisecond) with BOTH recorded oracles: ZephCore `app/KissModem` (the reference) and upstream
 //! `examples/kiss_modem`. A difference is accepted only through `ALLOW`, whose check re-proves
-//! the reason from the data; the logged differences D104, D105, D110 and D111 have their own tests
+//! the reason from the data; the accepted differences (REBOOT delay, GET_CURRENT_RSSI, the modem's own identity, KEY_EXCHANGE and SET_TX_POWER) have their own tests
 //! below. Run: `cargo test -p em-conformance --test p5_kiss -- --nocapture`
 //!
 //! Provenance: every expected event comes from the C++ oracles (`vectorgen/framing.rs`,
@@ -40,7 +40,7 @@ struct Allow {
     check: Check,
 }
 
-const KX: &str = "D111 KEY_EXCHANGE with an invalid peer point answers INVALID_PARAM";
+const KX: &str = "KEY_EXCHANGE with an invalid peer point answers INVALID_PARAM";
 const RANGE: &str = "upstream has no SET_RADIO range check; Rust follows ZephCore";
 const LBT: &str =
     "upstream reports TX_DONE 0 on the first LBT refusal; Rust follows ZephCore (CSMA retry)";
@@ -298,7 +298,7 @@ fn session(id: &str) -> Session {
 }
 
 /// KEY_EXCHANGE: a valid peer point gives the oracle's secret byte for byte (both oracles agree);
-/// invalid ones are the D111 difference, and some of the random peers are valid points.
+/// invalid ones are an accepted difference, and some of the random peers are valid points.
 #[test]
 fn key_exchange_valid_points_match_both_oracles() {
     let s = session("kiss/00-key-exchange-valid");
@@ -311,7 +311,7 @@ fn key_exchange_valid_points_match_both_oracles() {
     assert!(bad_t.contains(&8), "all-zero peer (low-order) is refused");
 }
 
-/// D105: GET_CURRENT_RSSI is the radio service's last sample, `NO_CALLBACK` before the first.
+/// GET_CURRENT_RSSI is the radio service's last sample, `NO_CALLBACK` before the first.
 #[test]
 fn rssi_is_the_last_sample_d105() {
     let s = session("kiss/08-rssi");
@@ -336,7 +336,7 @@ fn rssi_is_the_last_sample_d105() {
     assert_eq!(serial_bytes(&by_ms(&r)[&0]), err_frame(3));
 }
 
-/// D111: SET_TX_POWER reaches the radio control at the same millisecond as the oracle's callback
+/// SET_TX_POWER reaches the radio control at the same millisecond as the oracle's callback
 /// (the allow-list entry proves the clamp), including 0.
 #[test]
 fn tx_power_is_applied_immediately_d111() {
@@ -393,9 +393,9 @@ fn hw_get_identity() -> Vec<u8> {
     vec![0xc0, 0x06, 0x01, 0xc0]
 }
 
-/// D110: GET_IDENTITY answers the modem's own `/kiss/_main.id`, never the server identity in
+/// GET_IDENTITY answers the modem's own `/kiss/_main.id`, never the server identity in
 /// `/repeater/` (which ZephCore's KISS modem hands to the host: vector `framing/kiss/01` shows the
-/// oracle answering whatever identity it is given). Also D104: REBOOT is acknowledged first and
+/// oracle answering whatever identity it is given). Also: REBOOT is acknowledged first and
 /// becomes an effect; the reboot happens `REBOOT_DELAY_MS` (2 s) later, ZephCore's `delay(50)`.
 #[test]
 fn own_identity_d110_and_reboot_delay_d104() {

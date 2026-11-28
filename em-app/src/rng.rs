@@ -1,5 +1,4 @@
-//! RNG adapters: a blocking entropy source, a thread-mode cell and the health-checked handles
-//! (P4-DESIGN section 7).
+//! RNG adapters: a blocking entropy source, a thread-mode cell and the health-checked handles.
 //!
 //! Keys come only from [`CryptoHwRng`], which exists only after [`RngCell::confirm`] has run the
 //! startup test on the installed source, and which runs the continuous test on every fill.
@@ -25,7 +24,7 @@ static FAULT_HOOK: Mutex<Cs, Cell<Option<Hook>>> = Mutex::new(Cell::new(None));
 /// Installs `hook`, which runs once when the entropy source is missing or fails its continuous
 /// test, just before the panic. The firmware records the cause in its reset marker there: with
 /// `panic=immediate-abort` the panic message is gone, so nothing else can tell this fault from
-/// any other (D154). The hook may reset the chip and never return.
+/// any other. The hook may reset the chip and never return.
 pub fn set_fault_hook(hook: fn()) {
     FAULT_HOOK.lock(|h| h.set(Some(hook)));
 }

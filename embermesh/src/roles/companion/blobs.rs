@@ -1,6 +1,5 @@
 //! `adv_blobs`: the last raw signed advert of each contact, kept for `CMD_SHARE_CONTACT` and
-//! `CMD_EXPORT_CONTACT` (ZephCore `ZephyrDataStore` `BlobRec`, `getBlobByKey`, `putBlobByKey`;
-//! decisions 57 and 83; P4-DESIGN section 5).
+//! `CMD_EXPORT_CONTACT` (ZephCore `ZephyrDataStore` `BlobRec`, `getBlobByKey`, `putBlobByKey`).
 //!
 //! The file is an array of 180-byte records (little-endian) and is written in place, one record
 //! per advert:

@@ -1,4 +1,4 @@
-//! P3: companion protocol transcripts. Replays every session of `vectors/companion.json` (recorded
+//! Companion protocol transcripts. Replays every session of `vectors/companion.json` (recorded
 //! from ZephCore's real `CompanionMesh` through `oracle/src/companion_harness.cpp`) into
 //! `embermesh::roles::companion::CompanionRole<_, 358, 40>` and compares, for every step, the
 //! frames written to the app byte for byte, the reboot / factory-reset effects, and the frames
@@ -581,7 +581,7 @@ fn vectors() -> Value {
     serde_json::from_str(&std::fs::read_to_string(p).expect("vectors/companion.json")).unwrap()
 }
 
-/// Booting a companion needs a large stack (decision 50): run on a 256 MB thread.
+/// Booting a companion needs a large stack (roles are built by value): run on a 256 MB thread.
 fn big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new()
         .stack_size(256 << 20)
@@ -593,7 +593,7 @@ fn big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
 
 // ---- accepted divergences, each re-proved from the data ---------------------------------------
 
-/// `(case id, merged steps, what, decision, check)`: a difference is accepted only when its case,
+/// `(case id, merged steps, what, reason, check)`: a difference is accepted only when its case,
 /// steps and kind match an entry *and* the entry's check passes on the recorded frames.
 type Check = fn(&Value, &Diff) -> Result<(), String>;
 const ALLOW: &[(&str, &[usize], &str, &str, Check)] = &[
@@ -601,63 +601,63 @@ const ALLOW: &[(&str, &[usize], &str, &str, Check)] = &[
         "companion/session/info",
         &[10],
         "app",
-        "D51 storage figures 0",
+        "storage figures 0",
         storage_zero,
     ),
     (
         "companion/session/short",
         &[21],
         "app",
-        "D51 storage figures 0",
+        "storage figures 0",
         storage_zero,
     ),
     (
         "companion/session/short",
         &[88],
         "app",
-        "D51 storage figures 0",
+        "storage figures 0",
         storage_zero,
     ),
     (
         "companion/session/messages",
         &[25],
         "app",
-        "D56 176-byte offline-queue entries",
+        "176-byte offline-queue entries (upstream; ZephCore uses 172)",
         full_v3_message,
     ),
     (
         "companion/session/messages",
         &[48],
         "tx",
-        "D52 remote CLI replay refused",
+        "remote CLI replay refused",
         cli_reply_refused,
     ),
     (
         "companion/session/messages",
         &[49],
         "tx",
-        "D52 remote CLI ts=0 dropped",
+        "remote CLI ts=0 dropped",
         cli_reply_refused,
     ),
     (
         "companion/session/vcontact_default",
         &[2],
         "app",
-        "D71 v-contact not ported",
+        "v-contact not ported",
         vcontact_only,
     ),
     (
         "companion/session/boot_store",
         &[6],
         "app",
-        "D83 adv_blobs rewrite cap: older copy of the same advert",
+        "adv_blobs rewrite cap: older copy of the same advert",
         older_same_advert,
     ),
     (
         "companion/session/boot_store",
         &[7],
         "tx",
-        "D83 adv_blobs rewrite cap: older copy of the same advert",
+        "adv_blobs rewrite cap: older copy of the same advert",
         older_same_advert,
     ),
 ];
@@ -847,7 +847,7 @@ fn companion_transcripts() {
     });
 }
 
-/// D83: within an hour, a second advert from the same contact with unchanged app data is not
+/// Within an hour, a second advert from the same contact with unchanged app data is not
 /// rewritten to `adv_blobs`, so export/share hand out the earlier stored copy. Accepted only when
 /// both frames carry an advert for the same public key, the Rust one is older, and the app data
 /// (name, flags, location) after timestamp and signature is byte-identical.

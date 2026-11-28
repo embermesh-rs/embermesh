@@ -1,5 +1,5 @@
 //! A 32-byte no-access MPU guard at the bottom of the main stack, and the stack high-water mark
-//! from `cortex-m-rt`'s `paint-stack` (P4-DESIGN section 4).
+//! from `cortex-m-rt`'s `paint-stack`.
 //!
 //! `build.rs` makes the stack a fixed block at the top of RAM (`_stack_end`..`_stack_start`).
 //! The lowest 32 bytes become a no-access MPU region: a stack overflow touches them, takes a
@@ -66,7 +66,7 @@ pub fn install() {
 /// Whether this image has set up its runtime: `install` has enabled the MPU since the last reset
 /// (`MPU_CTRL` is zero out of reset) and the stack pointer lies in this image's stack. False in
 /// the probe-rs flash loader's breakpoint HardFault, which enters the new image's handler before
-/// its startup has zeroed `.bss` (U7 bug 1). No RAM flag is used: RAM keeps its value across the
+/// its startup has zeroed `.bss`. No RAM flag is used: RAM keeps its value across the
 /// reset that precedes a download, while the MPU does not.
 pub fn runtime_live() -> bool {
     let (end, start) = bounds();

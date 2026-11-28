@@ -93,7 +93,7 @@ pub static SPEC: BoardSpec = BoardSpec {
     // NRESET P0.04.
     lora_nreset: (0, 4),
     // ZephCore's power-off leaves `3V3_S` (P1.02, which also feeds the PA's 5 V boost) and the
-    // FEM enable (P0.21) on. EmberMesh drives both low for System OFF (D158): measured on battery,
+    // FEM enable (P0.21) on. EmberMesh drives both low for System OFF: measured on battery,
     // 9.73 mA with them on and about 249 uA with them off (2026-11-26). Boot sets both high again.
     off_pins: &[(0, 21, Level::Low), (1, 2, Level::Low)],
 };

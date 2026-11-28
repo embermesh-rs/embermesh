@@ -1,4 +1,4 @@
-//! Interrupt bindings, priorities and the radio executor of the nRF54L15 (P7-DESIGN C2, I2).
+//! Interrupt bindings, priorities and the radio executor of the nRF54L15.
 //!
 //! | Priority | Owner |
 //! |---|---|

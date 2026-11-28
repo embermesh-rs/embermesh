@@ -4,7 +4,7 @@ crates.io `nrf-sdc` 0.4.0, copied unchanged except for the change below (the `.c
 `.cargo_vcs_info.json` registry markers were dropped). fw-nrf uses it through `[patch.crates-io]`
 with the `fault-hook` feature; it is not used by the spikes.
 
-## 1. `fault-hook` feature: the fault handler records its cause (D154)
+## 1. `fault-hook` feature: the fault handler records its cause
 
 **Why.** fw-nrf builds release images with `-Cpanic=immediate-abort`, which removes the panic
 message the old handler classified (`SoftdeviceController: file:line`). With the new feature

@@ -1,6 +1,5 @@
 //! The role interface: wake events, the per-step system handle, the `Role` and `Persist`
-//! traits, and the `Driver` that turns role `Effects` into a `Step` for the platform
-//! (P3-ROLES-DESIGN, role.rs).
+//! traits, and the `Driver` that turns role `Effects` into a `Step` for the platform.
 
 use core::ops::{BitOr, BitOrAssign};
 
@@ -116,7 +115,7 @@ pub trait Role {
 
 /// An optional value whose "none" is the all-zero byte pattern.
 ///
-/// `Option<T>` is not allowed in a blank role (P4-DESIGN section 3) when `T` has a niche: the
+/// `Option<T>` is not allowed in a blank role when `T` has a niche: the
 /// compiler may encode `None` as a non-zero niche value (an `Option<enum>`, `Option<bool>` or an
 /// `Option` of a struct holding a `&'static str` or a fieldless enum). `#[repr(u8)]` turns niche
 /// layout off, and the explicit `Empty = 0` makes the zero tag mean "none", so a zeroed `Slot`
@@ -200,7 +199,7 @@ pub trait RoleInfo {
 }
 
 /// Boots a role in place: fills an all-zero "blank" role (const-constructed in `.bss`) instead of
-/// returning a large value (P4-DESIGN section 3).
+/// returning a large value.
 #[allow(async_fn_in_trait)] // Single-core executors; no `Send` bound wanted (see `Storage`).
 pub trait BootInPlace<S: Storage> {
     /// Fills a blank role in place. No local larger than 1 KB; tables are loaded directly into

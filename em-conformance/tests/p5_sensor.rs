@@ -1,4 +1,4 @@
-//! P5 C3: sensor conformance against upstream `examples/simple_sensor`. Replays every session of
+//! Sensor conformance against upstream `examples/simple_sensor`. Replays every session of
 //! `vectors/sensor.json` (recorded from the real `SensorMesh` + `MyMesh` by
 //! `oracle/src/sensor_harness.cpp`: telemetry, AVG_MIN_MAX, alerts with ACK and retries,
 //! subscriptions, login/ACL, local CLI) into `embermesh::roles::sensor::SensorRole`, and compares:
@@ -10,8 +10,8 @@
 //! * every CLI reply;
 //! * the ACL file bytes.
 //!
-//! A difference is accepted only through `ALLOW` (logged decisions, each check re-proves the
-//! reason from the recorded data) or `UNLOGGED` (found by this test, in no decision: printed and
+//! A difference is accepted only through `ALLOW` (accepted differences, each check re-proves the
+//! reason from the recorded data) or `UNLOGGED` (found by this test, not accepted: printed and
 //! pinned so that logging or fixing it is noticed). Everything else fails.
 //!
 //! The oracle is upstream only (the harness compiles `examples/simple_sensor`). The CayenneLPP
@@ -318,82 +318,82 @@ struct Allow {
     kind: &'static str,
     /// For `cli`: the command; otherwise empty (any).
     what: &'static str,
-    /// Decision / DIFFERENCES row.
+    /// The accepted reason.
     why: &'static str,
     check: Check,
 }
 
-const PREFS: &str = "DIFFERENCES 'Sensor role basis' (D98-D109): ZephCore prefs and CLI front end";
+const PREFS: &str = "sensor role basis: ZephCore prefs and CLI front end";
 
 const ALLOW: &[Allow] = &[
     Allow {
         case: "sensor/",
         kind: "advert",
         what: "",
-        why: "D114 boot advert at 10.5 s after boot (upstream 16 s); periodic 2 min local adverts as upstream (adv_int 1)",
+        why: "boot advert at 10.5 s after boot (upstream 16 s); periodic 2 min local adverts as upstream (adv_int 1)",
         check: advert_match,
     },
     Allow {
         case: "sensor/cli-local",
         kind: "cli",
         what: "setperm zz 3",
-        why: "D114 non-hex or short setperm key: `Err - bad pubkey` (Rust) against `Err - invalid params` (upstream accepts non-hex digits as 0)",
+        why: "non-hex or short setperm key: `Err - bad pubkey` (Rust) against `Err - invalid params` (upstream accepts non-hex digits as 0)",
         check: setperm_text,
     },
     Allow {
         case: "sensor/cli-local",
         kind: "cli",
         what: "setperm 00 3",
-        why: "D114 non-hex or short setperm key: `Err - bad pubkey` (Rust) against `Err - invalid params` (upstream accepts non-hex digits as 0)",
+        why: "non-hex or short setperm key: `Err - bad pubkey` (Rust) against `Err - invalid params` (upstream accepts non-hex digits as 0)",
         check: setperm_text,
     },
     Allow {
         case: "sensor/",
         kind: "near",
         what: "",
-        why: "D14 LPP rounding (voltage rounds to nearest, upstream truncates)",
+        why: "LPP rounding (voltage rounds to nearest, upstream truncates)",
         check: lpp_rounding,
     },
     Allow {
         case: "sensor/",
         kind: "near",
         what: "",
-        why: "D112 AVG_MIN_MAX values rounded (upstream truncates)",
+        why: "AVG_MIN_MAX values rounded (upstream truncates)",
         check: avg_rounding,
     },
     Allow {
         case: "sensor/",
         kind: "near",
         what: "",
-        why: "ZephCore default path_hash_mode 1 (2-byte hashes) in prefs (D98-D109 basis)",
+        why: "ZephCore default path_hash_mode 1 (2-byte hashes) in prefs (sensor role basis)",
         check: hash_mode,
     },
     Allow {
         case: "sensor/s5",
         kind: "near",
         what: "",
-        why: "D101/D112 no battery reading: the voltage field is omitted",
+        why: "no battery reading: the voltage field is omitted",
         check: no_voltage_field,
     },
     Allow {
         case: "sensor/s5",
         kind: "o_only",
         what: "",
-        why: "D101/D112 no battery reading: no voltage, series or alerts",
+        why: "no battery reading: no voltage, series or alerts",
         check: no_battery_alerts,
     },
     Allow {
         case: "sensor/s6",
         kind: "o_only",
         what: "",
-        why: "D99 the sensor never forwards, even with `repeat on`",
+        why: "the sensor never forwards, even with `repeat on`",
         check: never_forwards,
     },
     Allow {
         case: "sensor/cli-local",
         kind: "cli",
         what: "get name",
-        why: "D102 default name Sensor-XXXXXXXX",
+        why: "default name Sensor-XXXXXXXX",
         check: default_name,
     },
     Allow {
@@ -442,28 +442,28 @@ const ALLOW: &[Allow] = &[
         case: "sensor/cli-local",
         kind: "cli",
         what: "io 5",
-        why: "D100 `io` reads Board::gpio, writes ignored",
+        why: "`io` reads Board::gpio, writes ignored",
         check: io_ignored,
     },
     Allow {
         case: "sensor/cli-local",
         kind: "cli",
         what: "io s 2",
-        why: "D100 `io` reads Board::gpio, writes ignored",
+        why: "`io` reads Board::gpio, writes ignored",
         check: io_ignored,
     },
     Allow {
         case: "sensor/cli-local",
         kind: "cli",
         what: "io",
-        why: "D100 `io` reads Board::gpio, writes ignored",
+        why: "`io` reads Board::gpio, writes ignored",
         check: io_ignored,
     },
     Allow {
         case: "sensor/cli-local",
         kind: "cli",
         what: "magic",
-        why: "D100 no `magic` custom command",
+        why: "no `magic` custom command",
         check: no_magic,
     },
     Allow {
@@ -475,7 +475,7 @@ const ALLOW: &[Allow] = &[
     },
 ];
 
-/// Differences this test found that no decision logs. Pinned: logging or fixing one changes this list.
+/// Differences this test found that are not accepted differences. Pinned: logging or fixing one changes this list.
 const UNLOGGED: &[Allow] = &[];
 
 type Pair<'a> = (&'a Frame, &'a Frame, &'a [u8], &'a [u8]);

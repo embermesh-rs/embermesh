@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refuse an nRF54L15 image that could write outside the app window (P7 I10, risk R14).
+"""Refuse an nRF54L15 image that could write outside the app window.
 
 Usage (run as `python3 -I elf-guard.py`):
 

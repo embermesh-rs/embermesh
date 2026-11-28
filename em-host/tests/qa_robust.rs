@@ -1,4 +1,4 @@
-//! QA (P3): robustness — clock wrap, reboots mid-conversation, factory reset, duty-cycle
+//! QA: robustness — clock wrap, reboots mid-conversation, factory reset, duty-cycle
 //! exhaustion, LBT refusals under a jammer, collisions, heavy loss, hostile companion frames and
 //! hostile over-the-air frames, determinism.
 

@@ -1,5 +1,4 @@
-//! Logging: a RAM ring sink for the `log` facade, level policy and the frame log line
-//! (P4-DESIGN section 8, decision 30).
+//! Logging: a RAM ring sink for the `log` facade, level policy and the frame log line.
 //!
 //! Lines read `[sss.mmm] LEVEL target: msg` and end in CR LF (the ring is drained to a serial
 //! terminal). A line that does not fit the ring is dropped whole and counted (drop-newest), so
@@ -8,7 +7,7 @@
 //!
 //! Frames carry keys and private messages: [`frame_log`] states only the opcode and length, and
 //! the optional hex dump ([`frame_hexdump`], feature `frame-hexdump`) redacts what carries a
-//! secret ([`is_redacted`]). The BLE passkey never reaches a log (L5).
+//! secret ([`is_redacted`]). The BLE passkey never reaches a log.
 
 use core::cell::{Cell, RefCell};
 use core::fmt::{self, Write};
@@ -220,7 +219,7 @@ pub const fn default_level(kind: RoleKind) -> LevelFilter {
 }
 
 /// Logs a frame as `op=0x.. len=..` at DEBUG. Frames carry keys and private messages, so
-/// nothing else about them is ever logged (decision 30).
+/// nothing else about them is ever logged.
 pub fn frame_log(op: u8, len: usize) {
     ::log::debug!("op=0x{op:02x} len={len}");
 }

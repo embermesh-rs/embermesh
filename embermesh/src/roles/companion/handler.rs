@@ -45,7 +45,7 @@ use crate::prefs::NodePrefs;
 /// Offline message queue depth (`CONFIG_ZEPHCORE_OFFLINE_QUEUE_SIZE`, Kconfig default 256).
 pub const OFFLINE_QUEUE_SIZE: usize = 256;
 /// Bytes one queued message keeps: a whole frame, as upstream (ZephCore cuts at 172, which
-/// truncates a maximum-length v3 message; DECISIONS 56).
+/// truncates a maximum-length v3 message).
 pub const QUEUED_FRAME_MAX: usize = MAX_FRAME_SIZE;
 /// Pending-ACK table size (`ACK_TABLE_SIZE`).
 pub const ACK_TABLE_SIZE: usize = 16;
@@ -53,7 +53,7 @@ pub const ACK_TABLE_SIZE: usize = 16;
 pub const ADVERT_PATH_TABLE_SIZE: usize = 16;
 /// Frames waiting for the link (replies held while it is busy, and pushes).
 pub const OUT_QUEUE_SIZE: usize = 8;
-/// Remote CLI commands queued for the role (P3-ROLES-DESIGN).
+/// Remote CLI commands queued for the role.
 pub const REMOTE_CLI_QUEUE: usize = 4;
 /// Contacts whose last remote CLI timestamp is remembered (replay protection, RAM only).
 pub const CLI_REPLAY_SLOTS: usize = 16;
@@ -318,13 +318,13 @@ pub struct CompanionHandler {
     pub(crate) sync_pending: bool,
     acks: [AckEntry; ACK_TABLE_SIZE],
     pub(crate) advert_paths: [AdvertPathEntry; ADVERT_PATH_TABLE_SIZE],
-    /// `adv_blobs` puts waiting for [`SaveMask::BLOBS`](crate::effects::SaveMask::BLOBS) (decision 57).
+    /// `adv_blobs` puts waiting for [`SaveMask::BLOBS`](crate::effects::SaveMask::BLOBS) .
     pub(crate) blob_puts: PutQueue,
     /// The pending share/export and the advert read for it.
     pub(crate) blob_io: BlobIo,
     /// Wall-clock seconds at the start of the current step (the timestamp of a blob put).
     pub(crate) now_secs: u32,
-    /// Mesh time sync, fed by the advert hook (decision 73).
+    /// Mesh time sync, fed by the advert hook.
     pub(crate) timesync: MeshTimeSync,
     /// Uptime milliseconds at the start of the current step, for the sync's samples.
     pub(crate) now_ms: u32,
@@ -397,8 +397,8 @@ impl fmt::Debug for CompanionHandler {
 }
 
 impl CompanionHandler {
-    /// A handler with all-zero prefs and empty tables: every byte zero, so it can sit in `.bss`
-    /// (P4-DESIGN section 3). The role's boot loads the real prefs.
+    /// A handler with all-zero prefs and empty tables: every byte zero, so it can sit in `.bss`.
+    /// The role's boot loads the real prefs.
     pub(crate) const fn blank() -> Self {
         Self::new(NodePrefs::BLANK)
     }

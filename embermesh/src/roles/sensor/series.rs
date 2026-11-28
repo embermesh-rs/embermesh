@@ -125,7 +125,7 @@ impl<const N: usize> TimeSeries<N> {
 }
 
 /// Writes `value` as the LPP field of `lpp_type` (size, scale and sign from [`LppData`]),
-/// rounded to the nearest step as ZephCore's encoder does (decision 14). Returns the bytes
+/// rounded to the nearest step as ZephCore's encoder does (upstream truncates). Returns the bytes
 /// written, or 0 if `dest` is too short. NaN is written as 0.
 pub fn put_rounded(dest: &mut [u8], value: f32, lpp_type: u8) -> usize {
     let size = LppData::data_size(lpp_type);

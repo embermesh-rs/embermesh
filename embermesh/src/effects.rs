@@ -1,6 +1,6 @@
 //! What a role or the CLI asks the firmware to do once the current event is handled.
 //!
-//! DESIGN 3.8: sync code never touches storage or resets the chip. It records the request here
+//! Sync code never touches storage or resets the chip. It records the request here
 //! and the async task that called it performs the request after the reply has been queued, so
 //! the reply (and a delivery ack) leaves before a reboot or a flash write.
 

@@ -974,7 +974,7 @@ fn setperm_remote_and_local_checks_the_key() {
         .unwrap();
     assert_eq!(e.permissions, 2);
 
-    // A key that is not a curve point is refused (decision 33).
+    // A key that is not a curve point is refused.
     let bad = (0u8..=255)
         .map(|b| {
             let mut k = [0u8; 32];
@@ -1368,7 +1368,7 @@ fn unit_policy_003_code_zero_is_unscoped() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Replay protection across a reboot (P5 security review): the timestamp sidecar and the clock floor
+// Replay protection across a reboot: the timestamp sidecar and the clock floor
 // ---------------------------------------------------------------------------------------------
 
 /// A trusted clock: the build is a day older than the RTC.
@@ -1616,7 +1616,7 @@ fn an_admin_cli_command_flushes_the_timestamps_at_once() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// GPS (D64)
+// GPS
 // ---------------------------------------------------------------------------------------------
 
 fn fake_gps(n: &mut Node) -> &crate::testkit::FakeGps {

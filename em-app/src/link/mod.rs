@@ -1,4 +1,4 @@
-//! Companion links: USB serial, BLE, and their fan-out (P4-DESIGN section 6).
+//! Companion links: USB serial, BLE, and their fan-out.
 
 #[cfg(feature = "serial")]
 pub mod serial;

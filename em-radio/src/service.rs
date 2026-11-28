@@ -1,4 +1,4 @@
-//! The radio task (DESIGN §1, §3.4): owns the [`LoRaChip`] and runs on the
+//! The radio task: owns the [`LoRaChip`] and runs on the
 //! high-priority `InterruptExecutor`, so DIO1 is serviced while the mesh task
 //! computes.
 //!
@@ -29,13 +29,13 @@
 //! - **Maintenance:** the SX126x jammed-AGC reset after ten minutes without
 //!   any reception and eight identical floor samples.
 //!
-//! - **RX duty cycle** (P5c): with `dc_wanted` and a viable
+//! - **RX duty cycle**: with `dc_wanted` and a viable
 //!   [`dc_window`], RX is entered duty-cycled; the chip leaves duty cycle
 //!   after every RX_DONE or TIMEOUT, so those re-enter it. A watchdog (two
 //!   strikes of [`LoRaChip::dc_parked`]) restarts a chip parked on a noise
 //!   preamble. A transmit, a floor sample and the CAD probe wake the chip
 //!   by their own commands and re-arm duty cycle afterwards.
-//! - **Adaptive CAD** (P5c): the floor sample of a quiet channel carries a
+//! - **Adaptive CAD**: the floor sample of a quiet channel carries a
 //!   calibration probe ([`LoRaChip::cad_probe`]); its ground truth is the
 //!   next RX_DONE (`Packet`) or TIMEOUT (`Timeout`), else `Unresolved`.
 //!   Probes never transmit. LBT uses `base + effective offset`.

@@ -1,4 +1,4 @@
-//! The wired link of the nRF52840: the USB CDC ACM device (P7-DESIGN I2 `wired`).
+//! The wired link of the nRF52840: the USB CDC ACM device.
 //!
 //! With MPSL running the VBUS state comes from the POWER events ([`super::usbpower`]); in the
 //! fault console (no MPSL) the HFXO is started directly and VBUS is assumed present.
@@ -18,8 +18,8 @@ use super::irq::Irqs;
 use crate::chip::boot;
 use crate::{LOG, RoleKind, USB, usb_mode};
 
-/// USB identity (decision 79): ZephCore's VID, and PID 0x0004 for the repeater, 0x0006 for the
-/// companion and (P5-DESIGN assumption 6, ZephCore's `#if` fall-through) the room server, sensor
+/// USB identity: ZephCore's VID (so existing host tools and udev rules keep working), and PID 0x0004 for the repeater, 0x0006 for the
+/// companion and the room server, sensor
 /// and KISS modem.
 pub const USB_VID: u16 = 0x2FE3;
 
@@ -48,7 +48,7 @@ fn usb_serial() -> &'static str {
     SERIAL.init(s).as_str()
 }
 
-/// The USB identity of a role (decision 79), with the device id as the serial number. Call once.
+/// The USB identity of a role, with the device id as the serial number. Call once.
 fn usb_cfg(kind: RoleKind) -> UsbCfg {
     UsbCfg {
         vid: USB_VID,

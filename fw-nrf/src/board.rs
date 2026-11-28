@@ -1,5 +1,5 @@
 //! Board descriptions, the board-owned hardware, the [`NrfBoard`] facts for the roles and the LED
-//! task (P4-DESIGN section 7).
+//! task.
 //!
 //! A board module (`boards/*`) describes one board: a [`BoardSpec`] of capability values and a
 //! [`BoardDef::take`] that parks every rail and LED first and returns the pins it assigns in

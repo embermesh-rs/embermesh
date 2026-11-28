@@ -1,4 +1,4 @@
-//! `MeshTimeSync`: mesh clock consensus from signed advert timestamps (D73, D82). A port of
+//! `MeshTimeSync`: mesh clock consensus from signed advert timestamps. A port of
 //! ZephCore `helpers/MeshTimeSync.{h,cpp}`.
 //!
 //! A role feeds it signature-verified adverts ([`MeshTimeSync::note_advert`]; hops at most 3,
@@ -15,7 +15,7 @@
 //! roles call it every step).
 //!
 //! All state is zero in [`MeshTimeSync::new(false)`](MeshTimeSync::new), so a role holding one
-//! can live in `.bss` (P4-DESIGN section 3).
+//! can live in `.bss`.
 
 use core::fmt::{self, Write as _};
 

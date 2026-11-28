@@ -1,4 +1,4 @@
-//! The firmware roles (P3-ROLES-DESIGN). Skeleton: the bodies arrive with units U2 and U3.
+//! The firmware roles.
 
 pub mod companion;
 pub mod kiss;

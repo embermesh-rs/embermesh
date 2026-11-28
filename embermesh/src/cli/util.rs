@@ -3,7 +3,7 @@
 //!
 //! ZephCore's CLI is written against these, and its replies and its handling of odd input
 //! (`set tx 5abc`, `set lat foo`) follow from them, so they are reproduced rather than replaced
-//! by Rust's stricter parsers. `long` is 32 bits on the ARM target (decision 17).
+//! by Rust's stricter parsers. `long` is 32 bits on the ARM target, as in ZephCore's firmware.
 
 use core::fmt::{self, Write};
 

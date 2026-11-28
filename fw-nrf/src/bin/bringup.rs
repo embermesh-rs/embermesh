@@ -1,4 +1,4 @@
-//! Hardware bring-up image (HIL-0), XIAO nRF52840 layout. Dev only, never shipped.
+//! Hardware bring-up image, XIAO nRF52840 layout. Dev only, never shipped.
 //!
 //! Checks, over the USB console log: the reset reason and the previous panic marker (none after
 //! a clean boot), MPSL up, the flash bridge and the stores (`StoreReport` from a mount that
@@ -39,7 +39,7 @@ async fn bringup_task(spawner: Spawner, early: Early) -> ! {
         board, chip, reset, ..
     } = early;
     let spec = board.spec;
-    info!("==== HIL-0 bring-up on {} ====", spec.manufacturer);
+    info!("==== bring-up on {} ====", spec.manufacturer);
     info!(
         "reset: {}",
         fw_nrf::chip::soc::reset_text(reset.reason, reset.panic).as_str()

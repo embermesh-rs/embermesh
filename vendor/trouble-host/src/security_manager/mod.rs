@@ -608,7 +608,7 @@ impl Inner {
                 user_initiated,
             )?);
         } else {
-            // The central role is compiled out without the `central` feature (P7b, PATCHES.md section 8).
+            // The central role is compiled out without the `central` feature (see PATCHES.md section 8).
             #[cfg(feature = "central")]
             {
                 self.pairing_sm = Some(Pairing::initiate_central(

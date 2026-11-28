@@ -1,4 +1,4 @@
-//! Retained wall-clock codec and sink (D58, P4-DESIGN section 7). Pure; the retained RAM itself
+//! Retained wall-clock codec and sink. Pure; the retained RAM itself
 //! lives in `fw-nrf`.
 
 use embermesh::clock::{RtcSink, WallClock};
@@ -11,7 +11,7 @@ const MAGIC: u32 = 0xAA55_CC33;
 pub const MIN_VALID_TIME: u32 = 1_772_323_200;
 
 /// How far past the build epoch a retained time may lie and still be believed: 20 years of
-/// 365 days. A block encoded from uninitialised RAM (U7 bug 2: 16 Jan 2091) is well formed, so
+/// 365 days. A block encoded from uninitialised RAM (seen once as 16 Jan 2091) is well formed, so
 /// only a bound on the value can reject it.
 pub const MAX_AHEAD_SECS: u32 = 20 * 365 * 86_400;
 

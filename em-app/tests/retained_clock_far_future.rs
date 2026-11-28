@@ -1,4 +1,4 @@
-//! P7 U7 bug 2: the retained clock restored as 16 Jan 2091 (3819800313) on the first boot after
+//! Regression: the retained clock restored as 16 Jan 2091 (3819800313) on the first boot after
 //! an SWD flash of the nRF54L15.
 //!
 //! The block was not RAM noise: it was a well-formed `encode(t)` written by the firmware's own
@@ -14,10 +14,10 @@
 
 use em_app::clock::{MIN_VALID_TIME, clamp_restored, decode, encode};
 
-/// The U7 images' build time (27 Nov 2026), the `BUILD_EPOCH` floor of `retained::load_words`.
+/// The affected images' build time (27 Nov 2026), the `BUILD_EPOCH` floor of `retained::load_words`.
 const BUILD_EPOCH: u32 = 1_795_700_000;
 
-/// The value the U7 repeater restored ("clock restored from retained RAM: 3819800313").
+/// The value the affected repeater restored ("clock restored from retained RAM: 3819800313").
 const U7_RESTORED: u32 = 3_819_800_313;
 
 /// The fw-nrf boot path: `em_app::clock::restore(wall, retained::load_words())`, where

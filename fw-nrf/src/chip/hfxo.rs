@@ -9,7 +9,7 @@
 //! [`hfxo_task`] owns the one request: held while any bit is set, released when none is.
 //!
 //! [`ALWAYS_HELD`] is the fallback switch: `true` makes the task hold the request for the whole
-//! run (the firmware's behaviour before P5c) whatever the users say. Use it if USB enumeration
+//! run (the firmware's earlier behaviour) whatever the users say. Use it if USB enumeration
 //! turns out to depend on a clock that is released too early.
 
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -20,9 +20,9 @@ use embassy_time::{Duration, Timer, with_timeout};
 use log::warn;
 use nrf_sdc::mpsl::{Hfclk, MultiprotocolServiceLayer};
 
-/// Hold the HFXO for the whole run, as before P5c, instead of only for USB and the GPS UART.
+/// Hold the HFXO for the whole run, as the firmware used to, instead of only while VBUS is present or the GPS UART runs.
 /// `false` is the power-saving behaviour; flip it to fall back without touching anything else.
-pub const ALWAYS_HELD: bool = cfg!(feature = "hfxo-always-held"); // D152: on-demand by default since the USB insert/remove HIL passed (2026-11-26)
+pub const ALWAYS_HELD: bool = cfg!(feature = "hfxo-always-held"); // On demand by default: the HFXO is held only for USB and the GPS UART; USB insert/remove was tested on hardware.
 
 /// How long [`acquire`] waits for the oscillator before giving up and returning anyway (the HFXO
 /// starts within a millisecond or so; a longer wait means MPSL refused the request).

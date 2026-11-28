@@ -1,4 +1,4 @@
-//! The mesh task's side of the radio (DESIGN §3.4).
+//! The mesh task's side of the radio.
 //!
 //! [`RadioPort`] implements the synchronous [`meshcore::radio::Radio`] over
 //! [`RadioShared`]: an RX channel, a TX hand-off buffer, a request word and
