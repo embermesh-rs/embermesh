@@ -1,0 +1,56 @@
+//! Board information a role reads synchronously (P3-ROLES-DESIGN, board.rs).
+//!
+//! DESIGN 3.9's `Board` is split: this is the sync info part. Reboot, power-off and bootloader
+//! entry stay with the platform and are reached only through [`crate::role::Halt`].
+
+use meshcore::lpp::CayenneLpp;
+
+use crate::storage::StorageUsage;
+
+/// The telemetry buffer: a CayenneLPP payload that fits one packet with its response header.
+pub type TelemetryLpp = CayenneLpp<{ meshcore::consts::MAX_PACKET_PAYLOAD - 4 }>;
+
+/// Sync, non-blocking board facts for the CLI and the stats replies.
+pub trait Board {
+    /// The manufacturer string (`CONFIG_ZEPHCORE_BOARD_MANUFACTURER`).
+    fn manufacturer(&self) -> &str;
+    /// Battery voltage in mV, if the board can measure it.
+    fn battery_mv(&mut self) -> Option<u16>;
+    /// MCU die temperature in degrees Celsius, if available.
+    fn mcu_temperature_c(&mut self) -> Option<f32>;
+    /// Whether external power (VBUS) is present, if the board can tell.
+    fn external_powered(&mut self) -> Option<bool>;
+    /// Why the MCU last reset, as text.
+    fn reset_reason(&self) -> &str {
+        "?"
+    }
+    /// Why the previous run powered off, as text (`None`, `Low Voltage`, `User Request`,
+    /// `Unknown`): read from the shutdown marker at boot.
+    fn shutdown_reason(&self) -> &str {
+        "None"
+    }
+    /// The battery voltage measured at boot, in mV (0 if unknown).
+    fn boot_voltage_mv(&self) -> u16 {
+        0
+    }
+    /// Storage usage cached by the platform after its last storage operation, if known.
+    fn storage_kb(&self) -> Option<StorageUsage> {
+        None
+    }
+    /// Appends environment/GPS readings allowed by `perm_mask` (`TELEM_PERM_*` bits); false =
+    /// none.
+    fn query_sensors(&mut self, _perm_mask: u8, _out: &mut TelemetryLpp) -> bool {
+        false
+    }
+    /// Sensor `io` command (upstream `MainBoard::getGpio`).
+    fn gpio(&mut self) -> u32 {
+        0
+    }
+    /// Sensor `io` command (upstream `MainBoard::setGpio`).
+    fn set_gpio(&mut self, _v: u32) {}
+    /// The GPS receiver, on a board that has one (D64). `None` makes every GPS command answer as
+    /// ZephCore does without one.
+    fn gps(&self) -> Option<&dyn crate::gps::GpsLink> {
+        None
+    }
+}

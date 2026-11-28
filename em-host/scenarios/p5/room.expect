@@ -1,0 +1,4 @@
+console room ~ > room_server
+console room ~ -> OK
+console room ~ ERR - repeat now deprecated
+msg ~ room: booted

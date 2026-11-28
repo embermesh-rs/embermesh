@@ -1,0 +1,16 @@
+[package]
+name = "em-host"
+description = "ZephCore host binary: multi-node simulation and TCP companion link"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+embermesh = { path = "../embermesh", features = ["ram", "testkit"] }
+meshcore = { package = "ember-meshcore", path = "../../ember-meshcore/meshcore" }
+em-radio = { path = "../em-radio" }
+

@@ -1,0 +1,3 @@
+# P5 sensor: one sensor, battery driven by the script. The S1-S6 assertions are in
+# tests/p5_sensor.rs.
+node s sensor seed=7

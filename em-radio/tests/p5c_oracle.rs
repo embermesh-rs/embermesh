@@ -1,0 +1,398 @@
+//! P5c conformance against ZephCore's real C++: `get cad.stats` formatter (differential, random and
+//! directed scripts through the real `CadController.cpp` + the extracted `formatCadStatus` text) and the
+//! RX duty-cycle window math (extracted `startReceive` arithmetic, swept). Host g++ only; nothing is
+//! installed and the ZephCore tree is read-only. Source of the expected bytes: ZephCore C++ (independent).
+#![allow(missing_docs)]
+
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use em_radio::ModemConfig;
+use em_radio::cad::{CadState, PendingOutcome, format_cad_status};
+use em_radio::timing::dc_window;
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+fn zc() -> PathBuf {
+    let p = std::env::var("ZEPHCORE_UPSTREAM")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| root().join("../../zephcore"));
+    p.join("zephcore")
+}
+
+/// Text of the item starting at the line holding `marker`, through its matching closing brace.
+fn extract(src: &str, marker: &str) -> String {
+    let start = src
+        .find(marker)
+        .unwrap_or_else(|| panic!("ZephCore no longer contains `{marker}`"));
+    let ls = src[..start].rfind('\n').map_or(0, |i| i + 1);
+    let (mut depth, mut seen) = (0i32, false);
+    for (i, ch) in src[ls..].char_indices() {
+        match ch {
+            '{' => {
+                depth += 1;
+                seen = true;
+            }
+            '}' => {
+                depth -= 1;
+                if seen && depth == 0 {
+                    return src[ls..ls + i + 1].to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unbalanced braces after `{marker}`");
+}
+
+fn build(name: &str, extra: &[(&str, String)]) -> PathBuf {
+    let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("p5c_oracle")
+        .join(name);
+    std::fs::create_dir_all(&tmp).unwrap();
+    for (f, t) in extra {
+        std::fs::write(tmp.join(f), t).unwrap();
+    }
+    let h = root().join("tests/oracle_p5c");
+    let src =
+        std::fs::read_to_string(zc().join("adapters/radio/LoRaRadio.cpp")).expect("ZephCore tree");
+    let _ = &src;
+    let exe = tmp.join("harness");
+    let st = Command::new("g++")
+        .args(["-std=c++17", "-O1", "-w", "-DINT8_MIN_=0"])
+        .arg(format!("-I{}", tmp.display()))
+        .arg(format!("-I{}", h.join("stub").display()))
+        .arg(format!("-I{}", zc().join("adapters/radio").display()))
+        .arg(h.join(format!("{name}.cpp")))
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .expect("g++ not available");
+    assert!(st.success(), "g++ failed for {name}");
+    exe
+}
+
+fn run(exe: &Path, input: &str) -> String {
+    let mut ch = Command::new(exe)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut si = ch.stdin.take().unwrap();
+    let inp = input.to_string();
+    let t = std::thread::spawn(move || {
+        si.write_all(inp.as_bytes()).unwrap();
+    });
+    let out = ch.wait_with_output().unwrap();
+    t.join().unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout).unwrap()
+}
+
+struct Lcg(u64);
+impl Lcg {
+    fn n(&mut self, m: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) % m
+    }
+}
+
+fn cad_exe() -> PathBuf {
+    static ONCE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ONCE.get_or_init(cad_exe_build).clone()
+}
+
+fn cad_exe_build() -> PathBuf {
+    let src =
+        std::fs::read_to_string(zc().join("adapters/radio/LoRaRadio.cpp")).expect("ZephCore tree");
+    let f = extract(&src, "int LoRaRadio::formatCadStatus").replace("LoRaRadio::", "R::");
+    build("cad_harness", &[("fmt_extract.inc", f)])
+}
+
+/// Apply one script line to the Rust side; returns the expected oracle output line, if the op prints.
+fn apply(s: &mut CadState, line: &str) -> Option<String> {
+    let mut it = line.split_whitespace();
+    let op = it.next().unwrap();
+    let a: Vec<i64> = it.map(|x| x.parse().unwrap()).collect();
+    match op {
+        "hw" => {
+            let h = s.ctl.hw_mut();
+            h.base = a[0] as u8;
+            h.pmin = a[1] as u8;
+            h.pmax = a[2] as u8;
+        }
+        "cadrx" => s.probe_supported = a[0] != 0,
+        "cfg" => s
+            .ctl
+            .configure(a[0] != 0, a[1] as i8, a[2] as u8, a[3] as u8),
+        "probe" => s.ctl.record_probe(a[0] as i8, a[1] != 0),
+        "pend" => s.ctl.set_pending(a[0] as i8, a[1]),
+        "res" => s.ctl.resolve_pending(match a[0] {
+            1 => PendingOutcome::Packet,
+            2 => PendingOutcome::Timeout,
+            _ => PendingOutcome::Unresolved,
+        }),
+        "adapt" => s.ctl.adapt(),
+        "relax" => {
+            return Some(format!(
+                "relax {}",
+                i32::from(s.ctl.relax_on_tx_starvation())
+            ));
+        }
+        "decay" => s.ctl.decay_stats(),
+        "reset" => s.ctl.reset_stats(),
+        "visit" => s.ctl.begin_visit(a[0] != 0),
+        "endvisit" => s.ctl.end_visit(),
+        "pick" => return Some(format!("pick {}", s.ctl.pick_probe_level())),
+        "burst" => {
+            let b = &mut s.bursts;
+            b.bursts = a[0] as u32;
+            b.spread_sum = a[1] as u32;
+            b.degenerate = a[2] as u32;
+            b.reads_ok = a[3] as u32;
+            b.reads_busy = a[4] as u32;
+            b.abandoned = a[5] as u32;
+            b.dc_blocked = a[6] as u32;
+        }
+        "fmt" => {
+            let cap = a[0] as usize;
+            let mut o = String::new();
+            assert!(format_cad_status(s, &mut o, cap));
+            return Some(format!("FMT|{}", o.replace('\n', "\\n")));
+        }
+        _ => panic!("op {op}"),
+    }
+    None
+}
+
+fn check(script: &str, exe: &Path) {
+    let out = run(exe, script);
+    let mut s = CadState::new();
+    let mut got = out.lines();
+    for (i, line) in script.lines().enumerate() {
+        if let Some(exp) = apply(&mut s, line) {
+            let g = got
+                .next()
+                .unwrap_or_else(|| panic!("oracle ended early at line {i}"));
+            if let Some(rest) = exp.strip_prefix("FMT|") {
+                let (_, c) = g.split_once(" |").unwrap();
+                assert_eq!(
+                    rest,
+                    c,
+                    "line {i} `{line}`\nscript so far:\n{}",
+                    script.lines().take(i + 1).collect::<Vec<_>>().join("\n")
+                );
+            } else {
+                assert_eq!(exp, g, "line {i} `{line}`");
+            }
+        }
+    }
+    assert!(got.next().is_none());
+}
+
+#[test]
+fn cad_status_directed_states_match_cpp() {
+    let exe = cad_exe();
+    let caps = [1, 2, 5, 8, 20, 40, 60, 100, 160, 199, 200, 201, 256, 1000];
+    let mut sc = String::new();
+    for c in caps {
+        let _ = writeln!(sc, "fmt {c}"); // n/a: base 0
+    }
+    // auto on/off, edge rungs, visit, bursts cap >= 200, probe:n/a vs supported.
+    for (base, pmin, pmax) in [
+        (20, 0, 0),
+        (24, 12, 30),
+        (22, 18, 25),
+        (2, 0, 0),
+        (255, 0, 0),
+    ] {
+        for cadrx in [0, 1] {
+            for auto in [0, 1] {
+                for off in [-8, -7, -4, 0, 3, 11, 12] {
+                    let _ = writeln!(
+                        sc,
+                        "hw {base} {pmin} {pmax}\ncadrx {}\ncfg {auto} {off} 15 {base}",
+                        cadrx * 500
+                    );
+                    let _ = writeln!(sc, "burst 7 23 3 100 4 1 2");
+                    for c in caps {
+                        let _ = writeln!(sc, "fmt {c}");
+                    }
+                    let _ = writeln!(sc, "visit 1");
+                    for c in [160, 256] {
+                        let _ = writeln!(sc, "fmt {c}");
+                    }
+                    let _ = writeln!(sc, "endvisit");
+                    let _ = writeln!(sc, "visit 0\nrelax\nfmt 160\nendvisit");
+                }
+            }
+        }
+    }
+    let _ = writeln!(
+        sc,
+        "burst 0 0 0 0 0 0 0\nfmt 256\nburst 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295\nfmt 256\nfmt 160"
+    );
+    check(&sc, &exe);
+}
+
+#[test]
+fn cad_status_random_scripts_match_cpp() {
+    let exe = cad_exe();
+    let mut r = Lcg(0xCAD5_7A75);
+    for _ in 0..60 {
+        let mut sc = String::new();
+        let base = [0u64, 2, 20, 22, 24, 30, 255][r.n(7) as usize];
+        let _ = writeln!(
+            sc,
+            "hw {base} {} {}",
+            [0, 10, 18][r.n(3) as usize],
+            [0, 26, 40][r.n(3) as usize]
+        );
+        let _ = writeln!(sc, "cadrx {}", r.n(2) * 700);
+        let _ = writeln!(
+            sc,
+            "cfg {} {} {} {}",
+            r.n(2),
+            r.n(26) as i64 - 12,
+            [0, 5, 15, 50, 100][r.n(5) as usize],
+            [0, base][r.n(2) as usize]
+        );
+        for _ in 0..400 {
+            let lvl = r.n(21) as i64 - 8;
+            match r.n(16) {
+                0..=6 => {
+                    let _ = writeln!(sc, "probe {lvl} {}", r.n(2));
+                }
+                7 => {
+                    let _ = writeln!(sc, "pend {lvl} {}", r.n(1000));
+                }
+                8 => {
+                    let _ = writeln!(sc, "res {}", r.n(3));
+                }
+                9 => sc.push_str("adapt\n"),
+                10 => sc.push_str("pick\n"),
+                11 => {
+                    let _ = writeln!(
+                        sc,
+                        "{}",
+                        ["relax", "decay", "reset", "visit 1", "visit 0", "endvisit"]
+                            [r.n(6) as usize]
+                    );
+                }
+                12 => {
+                    let _ = writeln!(
+                        sc,
+                        "burst {} {} {} {} {} {} {}",
+                        r.n(500),
+                        r.n(5000),
+                        r.n(300),
+                        r.n(9000),
+                        r.n(99),
+                        r.n(9),
+                        r.n(30)
+                    );
+                }
+                13 => {
+                    let _ = writeln!(
+                        sc,
+                        "cfg {} {} {} {}",
+                        r.n(2),
+                        r.n(26) as i64 - 12,
+                        r.n(100),
+                        [0, 20, 22, 24][r.n(4) as usize]
+                    );
+                }
+                _ => {
+                    // heavy probing then adapt, so the staircase and safety rungs move
+                    for _ in 0..130 {
+                        let _ = writeln!(sc, "probe {lvl} {}", u64::from(r.n(100) < 30));
+                    }
+                    sc.push_str("adapt\n");
+                }
+            }
+            if r.n(6) == 0 {
+                let _ = writeln!(
+                    sc,
+                    "fmt {}",
+                    [1, 5, 20, 60, 160, 199, 200, 256][r.n(8) as usize]
+                );
+            }
+        }
+        sc.push_str("fmt 160\nfmt 256\n");
+        check(&sc, &exe);
+    }
+}
+
+#[test]
+fn dc_window_matches_cpp_start_receive_sweep() {
+    let src =
+        std::fs::read_to_string(zc().join("adapters/radio/LoRaRadio.cpp")).expect("ZephCore tree");
+    let fnsrc = extract(&src, "static uint16_t rxDutyDetectSymbols");
+    let a = src
+        .find("const uint8_t sf = (uint8_t)cfg.datarate;")
+        .expect("startReceive math moved");
+    let b = src[a..]
+        .find("if (rx_us != _dc_last_rx_us")
+        .expect("startReceive math moved")
+        + a;
+    let body = format!(
+        "{}\n\tres->ok = 1; res->rx = rx_us; res->sleep = sleep_us; return;\n\t}}\n\t}}\n",
+        &src[a..b]
+    );
+    let exe = build(
+        "dc_harness",
+        &[("dc_fn.inc", fnsrc), ("dc_extract.inc", body)],
+    );
+    let bws = [
+        7812u32, 10417, 15625, 20833, 31250, 41667, 62500, 125000, 250000, 500000,
+    ];
+    let mut input = String::new();
+    let mut cases = Vec::new();
+    for sf in 5u8..=12 {
+        for &bw in &bws {
+            for p in 8u16..=64 {
+                for tcxo_ms in [0u32, 1, 5] {
+                    let wake = 1500 + tcxo_ms * 1000;
+                    let _ = writeln!(input, "{sf} {bw} {p} {wake}");
+                    cases.push((sf, bw, p, wake));
+                }
+            }
+        }
+    }
+    // extra wake extremes around the `trans + 2000` boundary
+    for wake in [0u32, 27_183, 27_184, 100_000, 4_000_000_000]
+    // (wake > u32::MAX-2000 wraps `trans_us + 2000` in C and is not a real chip value; Rust says None, C a bogus window.)
+    {
+        let _ = writeln!(input, "7 62500 32 {wake}");
+        cases.push((7, 62500, 32, wake));
+    }
+    let out = run(&exe, &input);
+    let mut some = 0;
+    for (l, (sf, bw, p, wake)) in out.lines().zip(&cases) {
+        let cfg = ModemConfig {
+            freq_hz: 910_525_000,
+            bw_hz: *bw,
+            sf: *sf,
+            cr: 5,
+            tx_power_dbm: 0,
+            sync_word: 0x12,
+            preamble_len: *p,
+        };
+        let exp = match dc_window(&cfg, *wake) {
+            Some(w) => {
+                some += 1;
+                format!("{} {}", w.rx_us, w.sleep_us)
+            }
+            None => "none".to_string(),
+        };
+        assert_eq!(exp, l, "sf{sf} bw{bw} P{p} wake{wake}");
+    }
+    assert_eq!(out.lines().count(), cases.len());
+    assert!(some > 1000);
+}

@@ -1,0 +1,9 @@
+# The nRF firmware builds on a pinned nightly (D153): -Zlocation-detail, -Zfmt-debug,
+# -Cpanic=immediate-abort and build-std (core, alloc, optimize_for_size) are nightly-only. The host
+# crates in ../ stay on stable (../rust-toolchain.toml); the host tests of src/pure run on stable
+# too (see README.md).
+[toolchain]
+channel = "nightly-2026-10-15"
+components = ["rustfmt", "clippy", "rust-src", "llvm-tools"]
+targets = ["thumbv7em-none-eabihf"]
+profile = "minimal"

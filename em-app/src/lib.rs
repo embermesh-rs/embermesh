@@ -1,0 +1,64 @@
+//! EmberMesh application composition: the mesh loop around [`embermesh::role::Driver`], wake
+//! signals, USB and BLE companion links, the littlefs2 storage router, the bond store, RNG and
+//! clock adapters and the logger (P4-DESIGN section 1).
+//!
+//! Chip-agnostic and host-testable. The firmware crate (`fw-nrf`) supplies the drivers.
+//!
+//! Skeleton (unit U0): every public item of the design exists with its final signature; the
+//! bodies arrive with units A1 (core), A2 (USB), A3 (BLE) and A4 (storage).
+//!
+//! # Features
+//!
+//! - `usb`: CDC ACM link (`embassy-usb`); `usb-log` also routes logs to a companion text session.
+//! - `ble`: NUS GATT peripheral (`trouble-host`).
+//! - `rtt-log`: RTT log sink (dev only).
+//! - `frame-hexdump`: dump frames to the log, redacting secret-bearing opcodes (off).
+
+#![no_std]
+#![deny(unsafe_code)]
+
+#[cfg(test)]
+extern crate std;
+
+// Dependencies the skeleton does not call yet (units A1 and A4 use them).
+use rand_core as _;
+
+pub mod ble;
+pub mod clock;
+pub mod fault;
+pub mod gps;
+pub mod link;
+pub mod log;
+pub mod mesh_task;
+pub mod port_radio;
+pub mod radio_ctl;
+pub mod rng;
+pub mod signals;
+pub mod storage;
+#[cfg(feature = "usb-trace")]
+pub mod trace;
+
+pub use clock::RetainedSink;
+pub use link::MultiLink;
+pub use log::LogRing;
+pub use mesh_task::{MeshHooks, MeshIo, boot_role, run_mesh};
+pub use port_radio::{PortRadio, install_port};
+pub use radio_ctl::RadioCtlAdapter;
+pub use rng::{
+    CryptoHwRng, EntropyFault, EntropySource, HwRng, RngCell, TestedRng, entropy_fault,
+    set_fault_hook,
+};
+pub use signals::{EmbassyMillis, MESH, MeshSignals, TX_LED, TX_LED_CHANGED};
+pub use storage::{LfsStore, StoreReport};
+
+/// The raw mutex for state that only thread-mode code touches: the flash bridge, the RNG cell and
+/// the radio port. On the device it is `ThreadModeRawMutex`, which asserts thread mode. Host
+/// builds have no thread mode, so there it is a critical-section mutex.
+#[cfg(target_os = "none")]
+pub type ThreadMode = embassy_sync::blocking_mutex::raw::ThreadModeRawMutex;
+/// See the bare-metal definition.
+#[cfg(not(target_os = "none"))]
+pub type ThreadMode = embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+
+/// The raw mutex of state shared with interrupts and other executors.
+pub type Cs = embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;

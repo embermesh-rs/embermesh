@@ -1,0 +1,2352 @@
+//! Companion tests: the role driven through the testkit `QueueLink`/`QueueRadio`, with a second
+//! companion hand-wired over the radio, and `RamStorage` for persistence.
+//!
+//! ZephCore's catalog has no companion-role cases (its companion logic is untested on the host);
+//! the chat-layer cases UNIT-CHAT-001/002 live in `meshcore::chat`. Expected frames here are
+//! derived from `app/CompanionMesh.cpp` byte for byte.
+
+use std::boxed::Box;
+use std::vec;
+use std::vec::Vec;
+
+use meshcore::companion::*;
+use meshcore::identity::LocalIdentity;
+use meshcore::rng::{CryptoRng, Rng};
+use meshcore::txt::TXT_TYPE_PLAIN;
+
+use super::handler::{OfflineQueue, QUEUED_FRAME_MAX};
+use super::*;
+use crate::cli::CliCaps;
+use crate::prefs::BuildDefaults;
+use crate::role::{Driver, Halt, perform};
+use crate::storage::ram::{RamStorage, block_on};
+use crate::testkit::{ManualRtc, QueueRadio, Rig, XorShiftRng};
+
+type Rd = QueueRadio<32>;
+type Store = RamStorage<12, 6144>;
+type Comp = CompanionRole<Rd, 24, 4>;
+
+const T0_RTC: u32 = 1_700_000_000;
+
+struct TestCrypto(XorShiftRng);
+impl Rng for TestCrypto {
+    fn fill_bytes(&mut self, d: &mut [u8]) {
+        self.0.fill_bytes(d);
+    }
+}
+impl CryptoRng for TestCrypto {}
+
+fn cfg() -> BootCfg {
+    BootCfg {
+        firmware_version: "v1.18.2-zephcore",
+        build_date: "24 Nov 2026",
+        manufacturer: "Seeed Xiao nRF52840",
+        build: BuildDefaults::default(),
+        cli_caps: CliCaps::repeater(),
+        build_epoch: 0,
+        adv_blob_slots: 20,
+    }
+}
+
+/// A volume that already holds a prefs file (a node upgraded in place), so the radio counts as
+/// configured and the transmit guard (see `guard_tests.rs`) is open.
+fn configured_store() -> Store {
+    let b = BuildDefaults::default();
+    let mut s = Store::new();
+    block_on(
+        crate::datastore::CompanionStore::new(&mut s, b).save_prefs(&NodePrefs::companion(&b)),
+    )
+    .expect("seed prefs");
+    s
+}
+
+struct Node {
+    role: Comp,
+    rig: Rig,
+    store: Store,
+    t: u32,
+}
+
+impl Node {
+    fn boot_on(seed: u64, mut store: Store, t: u32) -> (Box<Self>, BootReport) {
+        let mut rig = Rig::new();
+        rig.clock.set(t);
+        rig.rtc = ManualRtc(T0_RTC);
+        rig.rng = XorShiftRng(seed);
+        let (role, rep) = {
+            let mut sys = rig.sys();
+            block_on(Comp::boot(
+                QueueRadio::new(),
+                &mut store,
+                &cfg(),
+                &mut sys,
+                &mut TestCrypto(XorShiftRng(seed ^ 0x5555)),
+            ))
+            .expect("boot")
+        };
+        (
+            Box::new(Self {
+                role,
+                rig,
+                store,
+                t,
+            }),
+            rep,
+        )
+    }
+
+    fn new(seed: u64) -> Box<Self> {
+        let mut n = Self::boot_on(seed, configured_store(), 0).0;
+        n.rig.link.connect();
+        n.step();
+        n
+    }
+
+    fn step(&mut self) -> Effects {
+        self.rig.clock.set(self.t);
+        let mut total = Effects::NONE;
+        let mut read = self.event(MeshEvent::LINK_RX, &mut total);
+        read |= self.event(MeshEvent::TIMER, &mut total);
+        // A share or export completes on the step after the driver read its advert.
+        if read {
+            self.event(MeshEvent::TIMER, &mut total);
+        }
+        total
+    }
+
+    /// One `on_event`, then what the driver does with a blob write or read. Returns whether a
+    /// blob was read.
+    fn event(&mut self, ev: MeshEvent, total: &mut Effects) -> bool {
+        let mut sys = self.rig.sys();
+        let fx = self.role.on_event(ev, &mut sys);
+        if fx.save.contains(SaveMask::BLOBS) {
+            block_on(self.role.save(SaveMask::BLOBS, &mut self.store)).expect("blob save");
+        }
+        let read = fx.blob_read;
+        if let Some(k) = read {
+            block_on(self.role.load_blob(k, &mut self.store)).expect("blob read");
+        }
+        total.save |= fx.save;
+        total.reboot = total.reboot.or(fx.reboot);
+        total.power_off |= fx.power_off;
+        total.low_battery |= fx.low_battery;
+        total.factory_reset |= fx.factory_reset;
+        read.is_some()
+    }
+
+    fn drain(&mut self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        while let Some(f) = self.rig.link.pop_tx() {
+            out.push(f.to_vec());
+        }
+        out
+    }
+
+    /// Sends one command and returns every frame that came back.
+    fn cmd(&mut self, frame: &[u8]) -> Vec<Vec<u8>> {
+        self.drain();
+        assert!(self.rig.link.push_rx(frame));
+        self.step();
+        self.drain()
+    }
+
+    /// The single reply to a command.
+    fn one(&mut self, frame: &[u8]) -> Vec<u8> {
+        let r = self.cmd(frame);
+        assert_eq!(r.len(), 1, "replies to {:02x?}: {:02x?}", frame.first(), r);
+        r.into_iter().next().unwrap_or_default()
+    }
+
+    fn pub_key(&self) -> [u8; 32] {
+        self.role.identity().pub_key
+    }
+
+    fn radio(&mut self) -> &mut Rd {
+        self.role.mesh.radio()
+    }
+}
+
+/// Runs both nodes for `ms`, delivering every transmitted frame to the other.
+fn run(a: &mut Node, b: &mut Node, ms: u32) {
+    for _ in 0..ms / 10 {
+        a.t += 10;
+        b.t += 10;
+        a.step();
+        b.step();
+        while let Some(f) = a.radio().tx_log.pop_front() {
+            b.radio().push_rx(&f, 32, -60);
+        }
+        while let Some(f) = b.radio().tx_log.pop_front() {
+            a.radio().push_rx(&f, 32, -60);
+        }
+    }
+}
+
+/// Two nodes that have heard each other's flood advert and are app-connected (v3).
+fn pair() -> (Box<Node>, Box<Node>) {
+    let mut a = Node::new(1);
+    let mut b = Node::new(2);
+    for n in [&mut a, &mut b] {
+        n.one(&[CMD_DEVICE_QUERY, 3]);
+        n.cmd(&[CMD_APP_START, 0, 0, 0, 0, 0, 0, 0, b'a']);
+    }
+    assert_eq!(a.one(&[CMD_SEND_SELF_ADVERT, 1]), [RESP_CODE_OK]);
+    run(&mut a, &mut b, 2000);
+    assert_eq!(b.one(&[CMD_SEND_SELF_ADVERT, 1]), [RESP_CODE_OK]);
+    run(&mut a, &mut b, 2000);
+    a.drain();
+    b.drain();
+    (a, b)
+}
+
+fn send_txt(to: &[u8; 32], txt_type: u8, ts: u32, text: &[u8]) -> Vec<u8> {
+    let mut f = vec![CMD_SEND_TXT_MSG, txt_type, 0];
+    f.extend_from_slice(&ts.to_le_bytes());
+    f.extend_from_slice(&to[..6]);
+    f.extend_from_slice(text);
+    f
+}
+
+fn key_cmd(op: u8, key: &[u8; 32]) -> Vec<u8> {
+    let mut f = vec![op];
+    f.extend_from_slice(key);
+    f
+}
+
+// ---- handshake -------------------------------------------------------------------------------
+
+#[test]
+fn device_query_reports_device_info() {
+    let mut n = Node::new(7);
+    let r = n.one(&[CMD_DEVICE_QUERY, 3]);
+    assert_eq!(r.len(), DeviceInfo::LEN);
+    let d = DeviceInfo::decode(&r).expect("device info");
+    assert_eq!(d.firmware_ver_code, 14);
+    assert_eq!(d.max_contacts_div2, (24 - 8) / 2);
+    assert_eq!(d.max_group_channels, 4);
+    assert_eq!(d.ble_pin, 123_456);
+    assert_eq!(&d.build_date[..11], b"24 Nov 2026");
+    assert_eq!(d.build_date[11], 0);
+    assert_eq!(&d.manufacturer[..19], b"Seeed Xiao nRF52840");
+    assert_eq!(&d.version[..16], b"v1.18.2-zephcore");
+    assert_eq!((d.repeat_enabled, d.path_hash_mode), (0, 1));
+    assert_eq!(
+        n.one(&[CMD_DEVICE_QUERY]),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+}
+
+#[test]
+fn default_role_reports_zephcore_contact_count() {
+    let real = DEFAULT_MAX_CONTACTS - meshcore::chat::MAX_ANON_CONTACTS;
+    assert_eq!(real, 350);
+    assert_eq!(real / 2, 175);
+}
+
+#[test]
+fn app_start_reports_self_info() {
+    let mut n = Node::new(7);
+    let r = n.one(&[CMD_APP_START, 1, 0, 0, 0, 0, 0, 0, b'm', b'c']);
+    let s = SelfInfo::decode(&r).expect("self info");
+    let p = n.role.prefs().clone();
+    assert_eq!(s.adv_type, 1);
+    assert_eq!((s.tx_power_dbm, s.max_tx_power), (22, 22));
+    assert_eq!(s.pub_key, n.pub_key());
+    assert_eq!(s.freq_khz, (p.freq * 1000.0) as u32);
+    assert_eq!(s.bw_hz, 62_500);
+    assert_eq!((s.sf, s.cr), (7, 5));
+    // Default name: the first four key bytes in hex.
+    let k = n.pub_key();
+    let want = std::format!("{:02X}{:02X}{:02X}{:02X}", k[0], k[1], k[2], k[3]);
+    assert_eq!(s.name, want.as_bytes());
+    assert_eq!(r.len(), SelfInfo::FIXED_LEN + 8);
+    assert_eq!(
+        n.one(&[CMD_APP_START, 0, 0]),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+}
+
+#[test]
+fn nothing_is_sent_without_a_client() {
+    let (mut n, _) = Node::boot_on(3, Store::new(), 0);
+    assert!(n.rig.link.push_rx(&[CMD_DEVICE_QUERY, 3]));
+    n.step();
+    assert!(n.drain().is_empty());
+}
+
+// ---- contacts --------------------------------------------------------------------------------
+
+fn contact_bytes(key: [u8; 32], name: &[u8], lastmod: Option<u32>) -> Vec<u8> {
+    let mut f = vec![CMD_ADD_UPDATE_CONTACT];
+    f.extend_from_slice(&key);
+    f.extend_from_slice(&[1, 0, 0xFF]);
+    f.extend_from_slice(&[0; 64]);
+    let mut nm = [0u8; 32];
+    nm[..name.len()].copy_from_slice(name);
+    f.extend_from_slice(&nm);
+    f.extend_from_slice(&5u32.to_le_bytes());
+    if let Some(lm) = lastmod {
+        f.extend_from_slice(&10i32.to_le_bytes());
+        f.extend_from_slice(&20i32.to_le_bytes());
+        f.extend_from_slice(&lm.to_le_bytes());
+    }
+    f
+}
+
+fn some_key(seed: u64) -> [u8; 32] {
+    LocalIdentity::generate(&mut TestCrypto(XorShiftRng(seed)))
+        .identity()
+        .pub_key
+}
+
+#[test]
+fn add_get_list_and_remove_contacts() {
+    let mut n = Node::new(9);
+    let (k1, k2) = (some_key(100), some_key(101));
+    assert_eq!(
+        n.one(&contact_bytes(k1, b"alice", Some(1000))),
+        [RESP_CODE_OK]
+    );
+    assert_eq!(n.one(&contact_bytes(k2, b"bob", None)), [RESP_CODE_OK]);
+
+    let r = n.one(&key_cmd(CMD_GET_CONTACT_BY_KEY, &k1));
+    let c = ContactFrame::decode_update(&r, 0, 0, 0).expect("contact");
+    assert_eq!(
+        (c.code, c.pub_key, c.lastmod),
+        (RESP_CODE_CONTACT, k1, 1000)
+    );
+    assert_eq!((c.gps_lat, c.gps_lon, c.last_advert_timestamp), (10, 20, 5));
+    assert_eq!(&c.name[..6], b"alice\0");
+
+    // Full dump: start, two contacts, end with the newest lastmod (bob's is the RTC time).
+    let r = n.cmd(&[CMD_GET_CONTACTS]);
+    assert_eq!(r[0], [RESP_CODE_CONTACTS_START, 2, 0, 0, 0]);
+    assert_eq!(r.len(), 4);
+    assert_eq!(r[1][0], RESP_CODE_CONTACT);
+    assert_eq!(r[3][0], RESP_CODE_END_OF_CONTACTS);
+    assert_eq!(&r[3][1..], &T0_RTC.to_le_bytes());
+
+    // Since filter: only bob is newer than 1000.
+    let mut f = vec![CMD_GET_CONTACTS];
+    f.extend_from_slice(&1000u32.to_le_bytes());
+    let r = n.cmd(&f);
+    assert_eq!(r.len(), 3);
+    assert_eq!(&r[1][1..33], &k2);
+
+    assert_eq!(n.one(&key_cmd(CMD_REMOVE_CONTACT, &k1)), [RESP_CODE_OK]);
+    assert_eq!(
+        n.one(&key_cmd(CMD_REMOVE_CONTACT, &k1)),
+        [RESP_CODE_ERR, ERR_CODE_NOT_FOUND]
+    );
+    assert_eq!(
+        n.one(&key_cmd(CMD_GET_CONTACT_BY_KEY, &k1)),
+        [RESP_CODE_ERR, ERR_CODE_NOT_FOUND]
+    );
+    assert_eq!(n.one(&key_cmd(CMD_RESET_PATH, &k2)), [RESP_CODE_OK]);
+    assert_eq!(
+        n.one(&contact_bytes(k1, b"x", None)[..100]),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+}
+
+#[test]
+fn contact_table_full_is_reported() {
+    let mut n = Node::new(9);
+    for i in 0..16 {
+        assert_eq!(
+            n.one(&contact_bytes(some_key(200 + i), b"c", None)),
+            [RESP_CODE_OK]
+        );
+    }
+    assert_eq!(
+        n.one(&contact_bytes(some_key(300), b"c", None)),
+        [RESP_CODE_ERR, ERR_CODE_TABLE_FULL]
+    );
+}
+
+#[test]
+fn contact_dump_streams_past_a_busy_link() {
+    let mut n = Node::new(9);
+    for i in 0..14 {
+        n.one(&contact_bytes(some_key(400 + i), b"c", None));
+    }
+    assert!(n.rig.link.push_rx(&[CMD_GET_CONTACTS]));
+    n.step();
+    // The link holds 8 frames; the rest follow as the app reads.
+    let mut got = n.drain();
+    assert_eq!(got.len(), 8);
+    for _ in 0..4 {
+        n.t += LINK_RETRY_MS;
+        n.step();
+        got.extend(n.drain());
+    }
+    assert_eq!(got.len(), 1 + 14 + 1);
+    assert_eq!(got[15][0], RESP_CODE_END_OF_CONTACTS);
+    assert_eq!(&got[15][1..], &T0_RTC.to_le_bytes());
+}
+
+#[test]
+fn second_dump_while_active_is_bad_state_and_disconnect_cancels() {
+    let mut n = Node::new(9);
+    for i in 0..16 {
+        n.one(&contact_bytes(some_key(500 + i), b"c", None));
+    }
+    assert!(n.rig.link.push_rx(&[CMD_GET_CONTACTS]));
+    n.step(); // 8 frames sit in the link
+    assert!(n.role.iter.active);
+    // A second dump while one runs is refused.
+    assert_eq!(n.drain().len(), 8);
+    assert!(n.rig.link.push_rx(&[CMD_GET_CONTACTS]));
+    n.step();
+    let got = n.drain();
+    assert_eq!(got[0], [RESP_CODE_ERR, ERR_CODE_BAD_STATE]);
+    assert!(n.role.iter.active);
+    n.rig.link.disconnect();
+    n.step();
+    assert!(!n.role.iter.active);
+    n.rig.link.tx.clear();
+    n.rig.link.connect();
+    n.step();
+    assert_eq!(n.cmd(&[CMD_GET_CONTACTS])[0][0], RESP_CODE_CONTACTS_START);
+}
+
+// ---- messaging between two nodes ---------------------------------------------------------------
+
+#[test]
+fn adverts_add_contacts_and_push_new_contact() {
+    let (mut a, mut b) = pair();
+    let r = a.one(&key_cmd(CMD_GET_CONTACT_BY_KEY, &b.pub_key()));
+    assert_eq!(r[0], RESP_CODE_CONTACT);
+    let r = b.one(&key_cmd(CMD_GET_CONTACT_BY_KEY, &a.pub_key()));
+    assert_eq!(r[0], RESP_CODE_CONTACT);
+}
+
+#[test]
+fn dm_is_acked_and_confirmed() {
+    let (mut a, mut b) = pair();
+    let bk = b.pub_key();
+    let r = a.one(&send_txt(&bk, TXT_TYPE_PLAIN, T0_RTC, b"hello bob"));
+    let s = SentFrame::decode(&r).expect("sent");
+    assert_eq!(s.is_flood, 1);
+    assert_ne!(s.tag, 0);
+    run(&mut a, &mut b, 3000);
+
+    // B: MSG_WAITING, then the message on sync.
+    let pushes = b.drain();
+    assert!(
+        pushes.iter().any(|f| f == &[PUSH_CODE_MSG_WAITING]),
+        "{pushes:02x?}"
+    );
+    let m = b.one(&[CMD_SYNC_NEXT_MESSAGE]);
+    let cm = ContactMsg::decode(&m).expect("message");
+    assert!(cm.v3);
+    assert_eq!(cm.sender_prefix, a.pub_key()[..6]);
+    assert_eq!((cm.txt_type, cm.timestamp), (TXT_TYPE_PLAIN, T0_RTC));
+    assert_eq!(cm.data, b"hello bob");
+    assert_eq!(
+        b.one(&[CMD_SYNC_NEXT_MESSAGE]),
+        [RESP_CODE_NO_MORE_MESSAGES]
+    );
+
+    // A: the ACK came back as SEND_CONFIRMED with the expected tag.
+    let got = a.drain();
+    let conf = got
+        .iter()
+        .find(|f| f[0] == PUSH_CODE_SEND_CONFIRMED)
+        .unwrap_or_else(|| panic!("no confirm in {got:02x?}"));
+    let c = SendConfirmed::decode(conf).expect("confirm");
+    assert_eq!(c.ack, s.tag);
+
+    // The reply now goes direct: B learned A's path from the flood.
+    let r = b.one(&send_txt(&a.pub_key(), TXT_TYPE_PLAIN, T0_RTC + 1, b"hi"));
+    assert_eq!(SentFrame::decode(&r).expect("sent").is_flood, 0);
+}
+
+#[test]
+fn ui_snapshot_counts_messages_and_lists_recent_contacts() {
+    use crate::role::Role;
+    use crate::ui::{MsgKind, UiSnap};
+    let (mut a, mut b) = pair();
+    let mut snap = UiSnap::default();
+    b.role.ui_snapshot(&mut snap, T0_RTC + 100);
+    assert_eq!(
+        (snap.unread, snap.queued_total, snap.newest),
+        (0, 0, MsgKind::None)
+    );
+    assert!(snap.app_connected);
+
+    b.rig.link.disconnect();
+    b.step();
+    a.one(&send_txt(&b.pub_key(), TXT_TYPE_PLAIN, T0_RTC, b"offline"));
+    run(&mut a, &mut b, 3000);
+    b.role.ui_snapshot(&mut snap, T0_RTC + 100);
+    assert_eq!(
+        (snap.unread, snap.queued_total, snap.newest),
+        (1, 1, MsgKind::Contact)
+    );
+    assert!(!snap.app_connected);
+    // The sender was heard: it is in the recent list with a plausible age.
+    assert!(snap.recent_count >= 1);
+    assert!(snap.recent[0].age_s <= 100 + 5);
+
+    // A snapshot changes nothing: asking twice gives the same answer.
+    let mut again = UiSnap::default();
+    b.role.ui_snapshot(&mut again, T0_RTC + 100);
+    assert_eq!(snap, again);
+}
+
+#[test]
+fn ui_advert_wake_bits_send_adverts_and_plain_wakes_do_not() {
+    use crate::role::MeshEvent;
+    let (mut a, _b) = pair();
+    a.radio().tx_log.clear();
+    let mut total = Effects::NONE;
+    for _ in 0..30 {
+        a.t += 10;
+        a.rig.clock.set(a.t);
+        a.event(MeshEvent::TIMER, &mut total);
+    }
+    assert!(a.radio().tx_log.is_empty(), "a plain wake sends nothing");
+    for (bit, flood) in [
+        (crate::ui::EV_ADVERT_ZERO_HOP, false),
+        (crate::ui::EV_ADVERT_FLOOD, true),
+    ] {
+        a.radio().tx_log.clear();
+        // A new second each time: an advert is stamped with the clock, and an identical one is
+        // a duplicate of the last.
+        a.rig.rtc = ManualRtc(a.rig.rtc.0 + 10);
+        a.event(bit, &mut total);
+        // The mesh clock must move for a flood's random retransmit delay to elapse.
+        for _ in 0..600 {
+            a.t += 10;
+            a.rig.clock.set(a.t);
+            a.event(MeshEvent::TIMER, &mut total);
+        }
+        let sent: Vec<Vec<u8>> = a.radio().tx_log.iter().map(|f| f.to_vec()).collect();
+        assert!(
+            !sent.is_empty(),
+            "the UI bit sends an advert (flood: {flood})"
+        );
+        // Route type is the low two bits of the header: 1 flood, 2 direct (zero-hop is a
+        // direct packet with an empty path); the advert payload type is 4.
+        let adv = sent
+            .iter()
+            .find(|f| f[0] >> 2 & 0x0F == 4)
+            .expect("an advert packet");
+        let route = adv[0] & 3;
+        if flood {
+            assert!(route == 1 || route == 0, "flood route {route}");
+        } else {
+            assert!(route == 2, "zero-hop route {route}");
+        }
+    }
+}
+
+#[test]
+fn dm_while_disconnected_waits_and_reprompts() {
+    let (mut a, mut b) = pair();
+    b.rig.link.disconnect();
+    b.step();
+    a.one(&send_txt(&b.pub_key(), TXT_TYPE_PLAIN, T0_RTC, b"offline"));
+    run(&mut a, &mut b, 3000);
+    assert!(b.rig.link.tx.is_empty());
+    assert_eq!(b.role.handler().offline_queue_len(), 1);
+
+    b.rig.link.connect();
+    b.step();
+    // The housekeeping watchdog prompts within one tick once the app has been quiet.
+    let mut prompted = false;
+    for _ in 0..12 {
+        b.t += 500;
+        b.step();
+        prompted |= b.drain().iter().any(|f| f == &[PUSH_CODE_MSG_WAITING]);
+    }
+    assert!(prompted);
+    let m = b.one(&[CMD_SYNC_NEXT_MESSAGE]);
+    assert_eq!(ContactMsg::decode(&m).expect("message").data, b"offline");
+    // Not confirmed yet: a disconnect keeps it queued for the next session.
+    b.rig.link.disconnect();
+    b.step();
+    b.rig.link.connect();
+    b.step();
+    let m = b.one(&[CMD_SYNC_NEXT_MESSAGE]);
+    assert_eq!(ContactMsg::decode(&m).expect("message").data, b"offline");
+    assert_eq!(
+        b.one(&[CMD_SYNC_NEXT_MESSAGE]),
+        [RESP_CODE_NO_MORE_MESSAGES]
+    );
+}
+
+#[test]
+fn sync_finished_only_on_no_more_messages() {
+    let mut n = Node::new(7);
+    assert_eq!(n.rig.link.sync_finished, 0);
+    assert_eq!(
+        n.one(&[CMD_SYNC_NEXT_MESSAGE]),
+        [RESP_CODE_NO_MORE_MESSAGES]
+    );
+    assert_eq!(n.rig.link.sync_finished, 1);
+    // Other commands do not signal it.
+    n.cmd(&[CMD_DEVICE_QUERY, 3]);
+    assert_eq!(n.rig.link.sync_finished, 1);
+}
+
+#[test]
+fn v2_app_gets_legacy_message_layout() {
+    let (mut a, mut b) = pair();
+    b.one(&[CMD_DEVICE_QUERY, 2]);
+    a.one(&send_txt(&b.pub_key(), TXT_TYPE_PLAIN, T0_RTC, b"v2"));
+    run(&mut a, &mut b, 3000);
+    b.drain();
+    let m = b.one(&[CMD_SYNC_NEXT_MESSAGE]);
+    assert_eq!(m[0], RESP_CODE_CONTACT_MSG_RECV);
+    assert!(!ContactMsg::decode(&m).expect("message").v3);
+}
+
+#[test]
+fn channel_message_reaches_the_other_node() {
+    let (mut a, mut b) = pair();
+    let mut f = vec![CMD_SEND_CHANNEL_TXT_MSG, 0, 0];
+    f.extend_from_slice(&(T0_RTC + 5).to_le_bytes());
+    f.extend_from_slice(b"to all");
+    assert_eq!(a.one(&f), [RESP_CODE_OK]);
+    run(&mut a, &mut b, 3000);
+    b.drain();
+    let m = b.one(&[CMD_SYNC_NEXT_MESSAGE]);
+    let cm = ChannelMsg::decode(&m).expect("channel message");
+    assert_eq!((cm.channel_idx, cm.timestamp), (0, T0_RTC + 5));
+    let name = a.role.prefs().node_name;
+    let mut want = meshcore::txt::c_str(&name).to_vec();
+    want.extend_from_slice(b": to all");
+    assert_eq!(cm.text, &want[..]);
+
+    // Unsupported type, missing channel, short frame.
+    f[1] = 1;
+    assert_eq!(a.one(&f), [RESP_CODE_ERR, ERR_CODE_UNSUPPORTED_CMD]);
+    f[1] = 0;
+    f[2] = 9;
+    assert_eq!(a.one(&f), [RESP_CODE_ERR, ERR_CODE_NOT_FOUND]);
+    assert_eq!(a.one(&f[..7]), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
+}
+
+#[test]
+fn remote_cli_from_permitted_contact_runs_and_replies() {
+    let (mut a, mut b) = pair();
+    // B lets A run CLI commands (flag 0x10).
+    let r = b.one(&key_cmd(CMD_GET_CONTACT_BY_KEY, &a.pub_key()));
+    let mut upd = r.clone();
+    upd[0] = CMD_ADD_UPDATE_CONTACT;
+    upd[34] = 0x10;
+    assert_eq!(b.one(&upd), [RESP_CODE_OK]);
+
+    let r = a.one(&send_txt(&b.pub_key(), 3, 0, b"ver"));
+    assert_eq!(SentFrame::decode(&r).expect("sent").tag, 0);
+    run(&mut a, &mut b, 4000);
+    a.drain();
+    let m = a.one(&[CMD_SYNC_NEXT_MESSAGE]);
+    let cm = ContactMsg::decode(&m).expect("cli reply");
+    assert_eq!(cm.txt_type, 1);
+    assert!(cm.data.starts_with(b"v1.18.2-zephcore"), "{:?}", cm.data);
+
+    // A command outside upstream's companion set is refused remotely.
+    a.one(&send_txt(&b.pub_key(), 3, 0, b"erase"));
+    run(&mut a, &mut b, 4000);
+    a.drain();
+    let m = a.one(&[CMD_SYNC_NEXT_MESSAGE]);
+    assert_eq!(
+        ContactMsg::decode(&m).expect("cli reply").data,
+        b"Unknown command"
+    );
+}
+
+#[test]
+fn remote_cli_without_permission_is_queued_for_the_app() {
+    let (mut a, mut b) = pair();
+    a.one(&send_txt(&b.pub_key(), 3, 0, b"reboot"));
+    run(&mut a, &mut b, 3000);
+    b.drain();
+    let m = b.one(&[CMD_SYNC_NEXT_MESSAGE]);
+    let cm = ContactMsg::decode(&m).expect("queued");
+    assert_eq!((cm.txt_type, cm.data), (3, &b"reboot"[..]));
+}
+
+#[test]
+fn status_request_round_trip_gives_binary_push_for_unknown_response() {
+    // A companion does not answer status requests: no reply, but the SENT frame is right.
+    let (mut a, b) = pair();
+    let r = a.one(&key_cmd(CMD_SEND_STATUS_REQ, &b.pub_key()));
+    assert_eq!(r[0], RESP_CODE_SENT);
+    assert_eq!(
+        a.one(&key_cmd(CMD_SEND_STATUS_REQ, &some_key(9))),
+        [RESP_CODE_ERR, ERR_CODE_NOT_FOUND]
+    );
+}
+
+#[test]
+fn telemetry_request_is_answered_per_permissions() {
+    let (mut a, mut b) = pair();
+    b.role.h().prefs.telemetry_mode_base = 2;
+    let mut f = vec![CMD_SEND_TELEMETRY_REQ, 0, 0, 0];
+    f.extend_from_slice(&b.pub_key());
+    let r = a.one(&f);
+    let tag = SentFrame::decode(&r).expect("sent").tag;
+    run(&mut a, &mut b, 4000);
+    let got = a.drain();
+    let t = got
+        .iter()
+        .find(|f| f[0] == PUSH_CODE_TELEMETRY_RESPONSE)
+        .unwrap_or_else(|| panic!("no telemetry in {got:02x?} (tag {tag:08x})"));
+    assert_eq!(&t[2..8], &b.pub_key()[..6]);
+    // Battery 4000 mV on channel 1 (LPP voltage), then 25 °C.
+    assert_eq!(&t[8..12], &[1, 116, 0x01, 0x90]);
+
+    // Self telemetry.
+    let r = a.one(&[CMD_SEND_TELEMETRY_REQ, 0, 0, 0]);
+    assert_eq!(r[0], PUSH_CODE_TELEMETRY_RESPONSE);
+    assert_eq!(&r[2..8], &a.pub_key()[..6]);
+}
+
+#[test]
+fn path_discovery_returns_both_paths() {
+    let (mut a, mut b) = pair();
+    let mut f = vec![CMD_SEND_PATH_DISCOVERY_REQ, 0];
+    f.extend_from_slice(&b.pub_key());
+    // Discovery answers only with the base telemetry permission.
+    b.role.h().prefs.telemetry_mode_base = 2;
+    let s = SentFrame::decode(&a.one(&f)).expect("sent");
+    assert_eq!(s.is_flood, 1);
+    run(&mut a, &mut b, 4000);
+    let got = a.drain();
+    let p = got
+        .iter()
+        .find(|f| f[0] == PUSH_CODE_PATH_DISCOVERY_RESPONSE)
+        .unwrap_or_else(|| panic!("no discovery in {got:02x?}"));
+    let d = PathDiscoveryResponse::decode(p).expect("decode");
+    assert_eq!(d.pub_key_prefix, b.pub_key()[..6]);
+}
+
+// ---- export / import ---------------------------------------------------------------------------
+
+#[test]
+fn export_self_and_import_on_another_node() {
+    let mut a = Node::new(11);
+    let mut b = Node::new(12);
+    let r = a.one(&[CMD_EXPORT_CONTACT]);
+    assert_eq!(r[0], RESP_CODE_EXPORT_CONTACT);
+    let mut f = vec![CMD_IMPORT_CONTACT];
+    f.extend_from_slice(&r[1..]);
+    // Processed at once (as if received): the app hears of the new contact.
+    let mut adv = vec![PUSH_CODE_ADVERT];
+    adv.extend_from_slice(&a.pub_key());
+    assert_eq!(b.cmd(&f), [vec![RESP_CODE_OK], adv]);
+    let c = b.one(&key_cmd(CMD_GET_CONTACT_BY_KEY, &a.pub_key()));
+    assert_eq!(c[0], RESP_CODE_CONTACT);
+    // A second import of the same advert is a replay: no change, but the command is OK.
+    assert_eq!(b.one(&f), [RESP_CODE_OK]);
+    // Short and non-advert blobs.
+    assert_eq!(b.one(&f[..98]), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
+    let mut bad = f.clone();
+    bad[1] = 0x00; // REQ, not ADVERT
+    assert_eq!(b.one(&bad), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
+}
+
+#[test]
+fn export_and_share_heard_contact() {
+    let (mut a, b) = pair();
+    let r = a.one(&key_cmd(CMD_EXPORT_CONTACT, &b.pub_key()));
+    assert_eq!(r[0], RESP_CODE_EXPORT_CONTACT);
+    let mut p = meshcore::packet::Packet::new();
+    p.read_from(&r[1..]).expect("advert packet");
+    assert_eq!(&p.payload[..32], &b.pub_key());
+    assert_eq!(
+        a.one(&key_cmd(CMD_SHARE_CONTACT, &b.pub_key())),
+        [RESP_CODE_OK]
+    );
+    assert_eq!(
+        a.one(&key_cmd(CMD_EXPORT_CONTACT, &some_key(5))),
+        [RESP_CODE_ERR, ERR_CODE_NOT_FOUND]
+    );
+    // Known but never heard: no stored advert.
+    a.one(&contact_bytes(some_key(6), b"z", None));
+    assert_eq!(
+        a.one(&key_cmd(CMD_EXPORT_CONTACT, &some_key(6))),
+        [RESP_CODE_ERR, ERR_CODE_BAD_STATE]
+    );
+}
+
+/// The stored record of `key` in the node's `adv_blobs` file, if any.
+fn stored_blob(store: &Store, key: &[u8; 32]) -> Option<super::blobs::BlobRec> {
+    use super::blobs::{BLOB_REC_SIZE, BlobRec};
+    let file = store.get("/adv_blobs")?;
+    file.as_chunks::<BLOB_REC_SIZE>()
+        .0
+        .iter()
+        .map(BlobRec::from_bytes)
+        .find(|r| r.key == key[..7] && r.len != 0)
+}
+
+/// Decision 57: the advert of a contact heard before a reboot is still there afterwards, so
+/// share and export keep working (the all-RAM version answered `ERR_BAD_STATE` and
+/// `ERR_NOT_FOUND`).
+#[test]
+fn share_and_export_work_after_a_reboot() {
+    let (mut a, b) = pair();
+    let before = a.one(&key_cmd(CMD_EXPORT_CONTACT, &b.pub_key()));
+    assert_eq!(before[0], RESP_CODE_EXPORT_CONTACT);
+    // The file is ZephCore's: 20 slots of 180 bytes, the heard advert stamped at its arrival.
+    assert_eq!(a.store.get("/adv_blobs").map(<[u8]>::len), Some(20 * 180));
+    let rec = stored_blob(&a.store, &b.pub_key()).expect("stored");
+    assert_eq!(rec.timestamp, T0_RTC);
+    assert_eq!(&rec.data[..usize::from(rec.len)], &before[1..]);
+    block_on(a.role.save(SaveMask::CONTACTS, &mut a.store)).expect("save contacts");
+
+    let Node { store, .. } = *a;
+    let (mut a, rep) = Node::boot_on(77, store, 0);
+    assert_eq!(rep.identity, IdentitySource::Loaded);
+    a.rig.link.connect();
+    a.step();
+    a.one(&[CMD_DEVICE_QUERY, 3]);
+    a.cmd(&[CMD_APP_START, 0, 0, 0, 0, 0, 0, 0, b'a']);
+    assert_eq!(a.one(&key_cmd(CMD_EXPORT_CONTACT, &b.pub_key())), before);
+    assert_eq!(
+        a.one(&key_cmd(CMD_SHARE_CONTACT, &b.pub_key())),
+        [RESP_CODE_OK]
+    );
+    a.t += 10;
+    a.step();
+    let sent = a.radio().tx_log.pop_front().expect("shared advert on air");
+    let mut p = meshcore::packet::Packet::new();
+    p.read_from(&sent).expect("packet");
+    assert_eq!(p.payload_type(), meshcore::consts::PAYLOAD_TYPE_ADVERT);
+    assert_eq!(&p.payload[..32], &b.pub_key());
+    // A contact never heard (no stored advert) is still the old answers.
+    a.one(&contact_bytes(some_key(6), b"z", None));
+    assert_eq!(
+        a.one(&key_cmd(CMD_EXPORT_CONTACT, &some_key(6))),
+        [RESP_CODE_ERR, ERR_CODE_BAD_STATE]
+    );
+    assert_eq!(
+        a.one(&key_cmd(CMD_SHARE_CONTACT, &some_key(6))),
+        [RESP_CODE_ERR, ERR_CODE_NOT_FOUND]
+    );
+}
+
+/// The command waits for the driver's read, holds back later commands, and gives up after 3 s
+/// when no read comes.
+#[test]
+fn export_waits_for_the_blob_read_and_times_out_without_one() {
+    use crate::effects::BlobKey;
+    let (mut a, b) = pair();
+    a.drain();
+    let k = BlobKey(b.pub_key()[..7].try_into().expect("7 bytes"));
+    let event = |a: &mut Node, f: Option<&[u8]>| {
+        if let Some(f) = f {
+            assert!(a.rig.link.push_rx(f));
+        }
+        a.rig.clock.set(a.t);
+        let mut sys = a.rig.sys();
+        let fx = a.role.on_event(MeshEvent::LINK_RX, &mut sys);
+        (fx, a.drain())
+    };
+
+    let (fx, got) = event(&mut a, Some(&key_cmd(CMD_EXPORT_CONTACT, &b.pub_key())));
+    assert_eq!(fx.blob_read, Some(k));
+    assert!(got.is_empty(), "no reply before the read");
+    // A command behind it waits (replies stay in order).
+    let (fx, got) = event(&mut a, Some(&[CMD_GET_BATT_AND_STORAGE]));
+    assert_eq!(fx.blob_read, None);
+    assert!(got.is_empty());
+    assert!(
+        a.role
+            .next_deadline(a.t)
+            .is_some_and(|d| d.wrapping_sub(a.t) <= 3000)
+    );
+
+    block_on(a.role.load_blob(k, &mut a.store)).expect("read");
+    assert_eq!(a.role.next_deadline(a.t), Some(a.t), "due at once");
+    let (_, got) = event(&mut a, None);
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0][0], RESP_CODE_EXPORT_CONTACT);
+    assert_eq!(got[1][0], RESP_CODE_BATT_AND_STORAGE);
+
+    // No read (the driver dropped the request): ERR_BAD_STATE after 3 s, not before.
+    let (_, got) = event(&mut a, Some(&key_cmd(CMD_EXPORT_CONTACT, &b.pub_key())));
+    assert!(got.is_empty());
+    a.t += 2999;
+    assert!(event(&mut a, None).1.is_empty());
+    a.t += 1;
+    assert_eq!(event(&mut a, None).1, [[RESP_CODE_ERR, ERR_CODE_BAD_STATE]]);
+    // A read that arrives late is ignored and the next command works.
+    block_on(a.role.load_blob(k, &mut a.store)).expect("read");
+    assert_eq!(
+        a.one(&key_cmd(CMD_EXPORT_CONTACT, &b.pub_key()))[0],
+        RESP_CODE_EXPORT_CONTACT
+    );
+}
+
+/// A failed slot write is reported on `SaveMask::BLOBS` and the put is dropped.
+#[test]
+fn blob_write_failure_is_reported_and_the_put_dropped() {
+    let mut n = Node::new(81);
+    let key = some_key(9);
+    assert!(n.role.h().blob_puts.push(&key, &[7; 120], 5));
+    n.store.fail_writes = 1;
+    let e = block_on(n.role.save(SaveMask::BLOBS, &mut n.store)).expect_err("fails");
+    assert_eq!((e.failed, e.error), (SaveMask::BLOBS, StoreError::Io));
+    assert!(n.role.h().blob_puts.is_empty());
+    assert_eq!(block_on(n.role.save(SaveMask::BLOBS, &mut n.store)), Ok(()));
+    assert!(stored_blob(&n.store, &key).is_none());
+}
+
+#[test]
+fn private_key_export_import() {
+    let mut a = Node::new(13);
+    let r = a.one(&[CMD_EXPORT_PRIVATE_KEY]);
+    assert_eq!((r[0], r.len()), (RESP_CODE_PRIVATE_KEY, 65));
+    let id = LocalIdentity::import(&r[1..]).expect("key");
+    assert_eq!(id.identity().pub_key, a.pub_key());
+
+    let other = LocalIdentity::generate(&mut TestCrypto(XorShiftRng(77)));
+    let mut f = vec![CMD_IMPORT_PRIVATE_KEY];
+    f.extend_from_slice(&other.export()[..64]);
+    assert_eq!(a.cmd(&f), [vec![RESP_CODE_OK]]);
+    assert_eq!(a.pub_key(), other.identity().pub_key);
+    // The new key is staged for the identity file.
+    let mut sys = a.rig.sys();
+    let fx = a.role.on_event(MeshEvent::NONE, &mut sys);
+    assert!(fx.save.is_empty());
+    block_on(a.role.save(SaveMask::IDENTITY, &mut a.store)).expect("save");
+    assert_eq!(
+        &a.store.get("/_main.id").expect("identity")[..32],
+        &other.identity().pub_key
+    );
+
+    // A key that fails validation, and a short frame.
+    let mut bad = vec![CMD_IMPORT_PRIVATE_KEY];
+    bad.extend_from_slice(&[0u8; 64]);
+    assert_eq!(a.one(&bad), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
+    assert_eq!(a.one(&bad[..40]), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
+    assert_eq!(a.pub_key(), other.identity().pub_key);
+}
+
+// ---- sign --------------------------------------------------------------------------------------
+
+#[test]
+fn sign_flow() {
+    let mut n = Node::new(14);
+    assert_eq!(
+        n.one(&[CMD_SIGN_FINISH]),
+        [RESP_CODE_ERR, ERR_CODE_BAD_STATE]
+    );
+    assert_eq!(
+        n.one(&[CMD_SIGN_DATA, 1]),
+        [RESP_CODE_ERR, ERR_CODE_BAD_STATE]
+    );
+    let r = n.one(&[CMD_SIGN_START]);
+    assert_eq!(r, [RESP_CODE_SIGN_START, 0, 0x00, 0x20, 0, 0]);
+    assert_eq!(
+        n.one(&[CMD_SIGN_FINISH]),
+        [RESP_CODE_ERR, ERR_CODE_BAD_STATE]
+    );
+    assert_eq!(n.one(&[CMD_SIGN_DATA, b'a', b'b']), [RESP_CODE_OK]);
+    assert_eq!(n.one(&[CMD_SIGN_DATA, b'c']), [RESP_CODE_OK]);
+    let r = n.one(&[CMD_SIGN_FINISH]);
+    assert_eq!((r[0], r.len()), (RESP_CODE_SIGNATURE, 65));
+    let mut sig = [0u8; 64];
+    sig.copy_from_slice(&r[1..]);
+    assert!(n.role.identity().verify(&sig, b"abc"));
+    // Finished: the state is gone.
+    assert_eq!(
+        n.one(&[CMD_SIGN_FINISH]),
+        [RESP_CODE_ERR, ERR_CODE_BAD_STATE]
+    );
+
+    // Overflow.
+    n.one(&[CMD_SIGN_START]);
+    let chunk = [CMD_SIGN_DATA; 170];
+    for _ in 0..(MAX_SIGN_DATA_LEN / 169) {
+        assert_eq!(n.one(&chunk), [RESP_CODE_OK]);
+    }
+    assert_eq!(n.one(&chunk), [RESP_CODE_ERR, ERR_CODE_TABLE_FULL]);
+
+    // A disconnect drops the session.
+    n.rig.link.disconnect();
+    n.step();
+    n.rig.link.connect();
+    n.step();
+    assert_eq!(
+        n.one(&[CMD_SIGN_FINISH]),
+        [RESP_CODE_ERR, ERR_CODE_BAD_STATE]
+    );
+}
+
+// ---- settings ----------------------------------------------------------------------------------
+
+#[test]
+fn radio_and_tuning_settings() {
+    let mut n = Node::new(15);
+    let mut f = vec![CMD_SET_RADIO_PARAMS];
+    f.extend_from_slice(&869_525u32.to_le_bytes());
+    f.extend_from_slice(&250_000u32.to_le_bytes());
+    f.extend_from_slice(&[11, 5]);
+    assert_eq!(n.one(&f), [RESP_CODE_OK]);
+    let m = n.rig.radio.modem_cfg.expect("applied");
+    assert_eq!((m.freq_mhz, m.bw_khz, m.sf, m.cr), (869.525, 250.0, 11, 5));
+    // Repeat on a non-off-grid frequency, bad SF, short.
+    f.push(1);
+    assert_eq!(n.one(&f), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
+    f.pop();
+    f[9] = 13;
+    assert_eq!(n.one(&f), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
+    assert_eq!(n.one(&f[..10]), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
+
+    assert_eq!(n.one(&[CMD_SET_RADIO_TX_POWER, 10]), [RESP_CODE_OK]);
+    assert_eq!(n.rig.radio.tx_dbm, Some(10));
+    assert_eq!(
+        n.one(&[CMD_SET_RADIO_TX_POWER, 23]),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+    assert_eq!(
+        n.one(&[CMD_SET_RADIO_TX_POWER, (-10i8) as u8]),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+
+    let mut t = vec![CMD_SET_TUNING_PARAMS];
+    t.extend_from_slice(&1500u32.to_le_bytes());
+    t.extend_from_slice(&2000u32.to_le_bytes());
+    assert_eq!(n.one(&t), [RESP_CODE_OK]);
+    assert_eq!(
+        n.one(&[CMD_GET_TUNING_PARAMS]),
+        [RESP_CODE_TUNING_PARAMS, 0xDC, 0x05, 0, 0, 0xD0, 0x07, 0, 0]
+    );
+
+    assert_eq!(
+        n.one(&[CMD_SET_OTHER_PARAMS, 1, 0x26, 2, 1]),
+        [RESP_CODE_OK]
+    );
+    let p = n.role.prefs();
+    assert_eq!(
+        (
+            p.manual_add_contacts,
+            p.telemetry_mode_base,
+            p.telemetry_mode_loc,
+            p.telemetry_mode_env,
+            p.advert_loc_policy,
+            p.multi_acks
+        ),
+        (1, 2, 1, 2, 2, 1)
+    );
+
+    assert_eq!(n.one(&[CMD_SET_AUTOADD_CONFIG, 0x1F, 99]), [RESP_CODE_OK]);
+    assert_eq!(
+        n.one(&[CMD_GET_AUTOADD_CONFIG]),
+        [RESP_CODE_AUTOADD_CONFIG, 0x1F, 64]
+    );
+    assert_eq!(n.one(&[CMD_SET_PATH_HASH_MODE, 0, 2]), [RESP_CODE_OK]);
+    assert_eq!(
+        n.one(&[CMD_SET_PATH_HASH_MODE, 0, 3]),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+
+    let mut pin = vec![CMD_SET_DEVICE_PIN];
+    pin.extend_from_slice(&654_321u32.to_le_bytes());
+    assert_eq!(n.one(&pin), [RESP_CODE_OK]);
+    pin[1..5].copy_from_slice(&99_999u32.to_le_bytes());
+    assert_eq!(n.one(&pin), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
+    let d = DeviceInfo::decode(&n.one(&[CMD_DEVICE_QUERY, 3])).expect("info");
+    assert_eq!((d.ble_pin, d.path_hash_mode), (654_321, 2));
+
+    let mut ll = vec![CMD_SET_ADVERT_LATLON];
+    ll.extend_from_slice(&45_000_000i32.to_le_bytes());
+    ll.extend_from_slice(&(-120_000_000i32).to_le_bytes());
+    assert_eq!(n.one(&ll), [RESP_CODE_OK]);
+    ll[1..5].copy_from_slice(&91_000_000i32.to_le_bytes());
+    assert_eq!(n.one(&ll), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
+
+    assert_eq!(
+        n.one(&[CMD_SET_ADVERT_NAME, b'Z', b'e', b'd']),
+        [RESP_CODE_OK]
+    );
+    assert_eq!(meshcore::txt::c_str(&n.role.prefs().node_name), b"Zed");
+}
+
+#[test]
+fn time_and_scope_and_custom_vars() {
+    let mut n = Node::new(16);
+    assert_eq!(
+        n.one(&[CMD_GET_DEVICE_TIME]),
+        [&[RESP_CODE_CURR_TIME][..], &T0_RTC.to_le_bytes()].concat()
+    );
+    let mut st = vec![CMD_SET_DEVICE_TIME];
+    st.extend_from_slice(&(T0_RTC + 100).to_le_bytes());
+    assert_eq!(n.one(&st), [RESP_CODE_OK]);
+    assert_eq!(n.rig.rtc.0, T0_RTC + 100);
+    st[1..5].copy_from_slice(&(T0_RTC).to_le_bytes());
+    assert_eq!(n.one(&st), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
+
+    assert_eq!(
+        n.one(&[CMD_GET_DEFAULT_FLOOD_SCOPE]),
+        [RESP_CODE_DEFAULT_FLOOD_SCOPE]
+    );
+    let mut sc = vec![CMD_SET_DEFAULT_FLOOD_SCOPE];
+    let mut name = [0u8; 31];
+    name[..4].copy_from_slice(b"#nyc");
+    sc.extend_from_slice(&name);
+    sc.extend_from_slice(&[7u8; 16]);
+    assert_eq!(n.one(&sc), [RESP_CODE_OK]);
+    let r = n.one(&[CMD_GET_DEFAULT_FLOOD_SCOPE]);
+    assert_eq!(r.len(), 48);
+    assert_eq!(&r[1..5], b"#nyc");
+    sc[1] = 0;
+    assert_eq!(n.one(&sc), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
+    assert_eq!(n.one(&[CMD_SET_DEFAULT_FLOOD_SCOPE]), [RESP_CODE_OK]);
+    assert_eq!(
+        n.one(&[CMD_GET_DEFAULT_FLOOD_SCOPE]),
+        [RESP_CODE_DEFAULT_FLOOD_SCOPE]
+    );
+
+    assert_eq!(n.one(&[CMD_SET_FLOOD_SCOPE_KEY, 1]), [RESP_CODE_OK]);
+    assert_eq!(n.one(&[CMD_SET_FLOOD_SCOPE_KEY, 0]), [RESP_CODE_OK]);
+    assert_eq!(
+        n.one(&[CMD_SET_FLOOD_SCOPE_KEY, 1, 0]),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+
+    assert_eq!(
+        n.one(&[CMD_GET_CUSTOM_VARS]),
+        b"\x15gps_interval:300,meshtimesync:0".to_vec()
+    );
+    assert_eq!(n.one(b"\x29meshtimesync:1"), [RESP_CODE_OK]);
+    assert_eq!(
+        n.one(b"\x29gps_interval:0"),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+    assert_eq!(n.one(b"\x29nothing"), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
+    assert_eq!(n.one(b"\x29foo:1"), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
+
+    let r = n.one(&[CMD_GET_ALLOWED_REPEAT_FREQ]);
+    assert_eq!(r.len(), 1 + 3 * 8);
+}
+
+#[test]
+fn channels_get_and_set() {
+    let mut n = Node::new(17);
+    let r = n.one(&[CMD_GET_CHANNEL, 0]);
+    let c = ChannelInfo::decode(&r).expect("channel");
+    assert_eq!(&c.name[..7], b"Public\0");
+    assert_eq!(c.secret, super::PUBLIC_PSK);
+    let r = n.one(&[CMD_GET_CHANNEL, 3]);
+    assert_eq!(ChannelInfo::decode(&r).expect("empty slot").name, [0; 32]);
+    assert_eq!(
+        n.one(&[CMD_GET_CHANNEL, 4]),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+
+    let mut f = vec![CMD_SET_CHANNEL, 2];
+    let mut name = [0u8; 32];
+    name[..4].copy_from_slice(b"team");
+    f.extend_from_slice(&name);
+    f.extend_from_slice(&[9u8; 16]);
+    assert_eq!(n.one(&f), [RESP_CODE_OK]);
+    let c = ChannelInfo::decode(&n.one(&[CMD_GET_CHANNEL, 2])).expect("channel");
+    assert_eq!((&c.name[..5], c.secret), (&b"team\0"[..], [9u8; 16]));
+    let mut long = f.clone();
+    long.extend_from_slice(&[0u8; 16]);
+    assert_eq!(n.one(&long), [RESP_CODE_ERR, ERR_CODE_UNSUPPORTED_CMD]);
+    assert_eq!(n.one(&f[..49]), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
+}
+
+#[test]
+fn stats_frames() {
+    let mut n = Node::new(18);
+    assert_eq!(n.one(&[CMD_GET_STATS, 0]).len(), 11);
+    assert_eq!(n.one(&[CMD_GET_STATS, 1]).len(), 14);
+    assert_eq!(n.one(&[CMD_GET_STATS, 2]).len(), 30);
+    assert_eq!(
+        n.one(&[CMD_GET_STATS, 3]),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+    assert_eq!(
+        n.one(&[CMD_GET_STATS]),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+    assert_eq!(
+        n.one(&[CMD_GET_BATT_AND_STORAGE]),
+        [
+            RESP_CODE_BATT_AND_STORAGE,
+            0xA0,
+            0x0F,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        ]
+    );
+}
+
+#[test]
+fn run_cli_command_replies_locally() {
+    let mut n = Node::new(19);
+    let r = n.one(b"\x42ver");
+    assert_eq!(r[0], RESP_CODE_CLI_REPLY);
+    assert!(r[1..].starts_with(b"v1.18.2-zephcore"), "{:?}", &r[1..]);
+    let r = n.one(b"\x42get role");
+    assert_eq!(&r[1..], b"> companion");
+    let r = n.one(b"\x42ab|get role");
+    assert_eq!(&r[1..], b"ab|> companion");
+    let r = n.one(b"\x42xyzzy");
+    assert_eq!(r[0], RESP_CODE_CLI_REPLY);
+    assert!(r.len() > 1);
+    assert_eq!(
+        n.one(&[CMD_RUN_CLI_COMMAND]),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+    // `set name` saves the prefs.
+    n.drain();
+    assert!(n.rig.link.push_rx(b"\x42set name Remy"));
+    let fx = n.step();
+    assert!(fx.save.contains(SaveMask::PREFS));
+    assert_eq!(meshcore::txt::c_str(&n.role.prefs().node_name), b"Remy");
+}
+
+#[test]
+fn console_line_runs_the_cli() {
+    let mut n = Node::new(20);
+    n.rig.console.push_input(b"get role\r");
+    n.step();
+    assert_eq!(
+        n.rig.console.output_str(),
+        "get role\r\n  -> > companion\r\n"
+    );
+}
+
+#[test]
+fn bootreason_reports_the_board_shutdown_reason() {
+    let mut n = Node::new(23);
+    n.rig.board.shutdown_reason = "Low Voltage";
+    n.rig.console.push_input(b"get pwrmgt.bootreason\r");
+    n.step();
+    assert_eq!(
+        n.rig.console.output_str(),
+        "get pwrmgt.bootreason\r\n  -> > Reset: power-on; Shutdown: Low Voltage\r\n"
+    );
+}
+
+/// ZephCore's companion USB text line is 128 bytes (`USB_TEXT_LINE_MAX`): 127 characters are
+/// kept, the rest dropped without echo.
+#[test]
+fn console_line_is_127_characters() {
+    let mut n = Node::new(22);
+    let mut line = std::vec![b'x'; 200];
+    line.push(b'\r');
+    n.rig.console.push_input(&line);
+    n.step();
+    // Only the first 127 characters were echoed (the reply itself starts after them).
+    assert!(n.rig.console.output_str().starts_with(&"x".repeat(127)));
+    assert!(!n.rig.console.output_str().contains(&"x".repeat(128)));
+}
+
+// ---- malformed input ---------------------------------------------------------------------------
+
+#[test]
+fn malformed_frames_never_panic() {
+    let mut n = Node::new(21);
+    let mut rng = XorShiftRng(99);
+    for op in 0..=0x50u8 {
+        for len in 1..=12usize {
+            let mut f = vec![0u8; len];
+            f[0] = op;
+            rng.fill_bytes(&mut f[1..]);
+            // Never reboot or reset from fuzz: those need their magic words.
+            n.drain();
+            assert!(n.rig.link.push_rx(&f));
+            let fx = n.step();
+            assert!(fx.reboot.is_none() && !fx.factory_reset);
+        }
+        let mut big = vec![0xA5u8; MAX_FRAME_SIZE];
+        big[0] = op;
+        n.drain();
+        assert!(n.rig.link.push_rx(&big));
+        n.step();
+    }
+}
+
+#[test]
+fn unknown_and_short_commands_give_upstream_errors() {
+    let mut n = Node::new(22);
+    assert_eq!(n.one(&[0x2C]), [RESP_CODE_ERR, ERR_CODE_UNSUPPORTED_CMD]);
+    assert_eq!(
+        n.one(&[0x7F, 1, 2]),
+        [RESP_CODE_ERR, ERR_CODE_UNSUPPORTED_CMD]
+    );
+    assert_eq!(
+        n.one(&send_txt(&[0; 32], 0, 0, b"")),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+    assert_eq!(
+        n.one(&send_txt(&some_key(3), 0, 0, b"x")),
+        [RESP_CODE_ERR, ERR_CODE_NOT_FOUND]
+    );
+    assert_eq!(
+        n.one(&[CMD_REBOOT, b'r']),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+    assert_eq!(
+        n.one(&[CMD_FACTORY_RESET, b'r']),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+    assert_eq!(
+        n.one(&[CMD_SEND_RAW_DATA, 0xFF, 1, 2, 3, 4]),
+        [RESP_CODE_ERR, ERR_CODE_UNSUPPORTED_CMD]
+    );
+    assert_eq!(
+        n.one(&[CMD_SEND_RAW_DATA, 2, 1, 2, 3, 4]),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+    assert_eq!(n.one(&[CMD_SEND_RAW_DATA, 0, 1, 2, 3, 4]), [RESP_CODE_OK]);
+    assert_eq!(
+        n.one(&[CMD_SEND_CONTROL_DATA, 0x10]),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+    assert_eq!(n.one(&[CMD_SEND_CONTROL_DATA, 0x80, 1]), [RESP_CODE_OK]);
+    assert_eq!(n.one(&[CMD_SEND_TRACE_PATH]), [RESP_CODE_OK]);
+    assert_eq!(
+        n.one(&[CMD_SEND_TRACE_PATH, 1, 0, 0, 0, 2, 0, 0, 0]),
+        [RESP_CODE_OK]
+    );
+    let r = n.one(&[CMD_SEND_TRACE_PATH, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0xAB, 0xCD]);
+    assert_eq!(&r[..6], &[RESP_CODE_SENT, 0, 1, 0, 0, 0]);
+    assert_eq!(
+        n.one(&[
+            CMD_SEND_TRACE_PATH,
+            1,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            1,
+            0xAB,
+            0xCD,
+            0xEF
+        ]),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+    assert_eq!(
+        n.one(&[CMD_SEND_RAW_PACKET, 0, 0]),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+    assert_eq!(
+        n.one(&[CMD_SEND_RAW_PACKET, 0, 0xF0, 0]),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+    assert_eq!(
+        n.one(&key_cmd(CMD_HAS_CONNECTION, &some_key(3))),
+        [RESP_CODE_ERR, ERR_CODE_NOT_FOUND]
+    );
+    assert_eq!(n.one(&[CMD_LOGOUT]), [RESP_CODE_OK]);
+    assert_eq!(
+        n.one(&[CMD_GET_ADVERT_PATH, 0]),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+    assert_eq!(
+        n.one(&[CMD_GET_ADVERT_PATH, 0, 1, 2, 3, 4, 5, 6, 7]),
+        [RESP_CODE_ERR, ERR_CODE_NOT_FOUND]
+    );
+    // Login to an unknown key; anon request to an unknown key creates a transient contact.
+    assert_eq!(
+        n.one(&key_cmd(CMD_SEND_LOGIN, &some_key(3))),
+        [RESP_CODE_ERR, ERR_CODE_NOT_FOUND]
+    );
+    let mut anon = key_cmd(CMD_SEND_ANON_REQ, &some_key(3));
+    anon.push(1);
+    assert_eq!(n.one(&anon)[0], RESP_CODE_SENT);
+    // The transient contact is not listed.
+    assert_eq!(
+        n.cmd(&[CMD_GET_CONTACTS])[0],
+        [RESP_CODE_CONTACTS_START, 0, 0, 0, 0]
+    );
+}
+
+// ---- persistence -------------------------------------------------------------------------------
+
+#[test]
+fn contacts_are_written_lazily() {
+    let mut n = Node::new(23);
+    n.t = 1000;
+    assert!(
+        n.rig
+            .link
+            .push_rx(&contact_bytes(some_key(1), b"lazy", None))
+    );
+    let fx = n.step();
+    assert!(!fx.save.contains(SaveMask::CONTACTS));
+    assert_eq!(
+        n.role
+            .next_deadline(n.t)
+            .map(|t| t.wrapping_sub(1000) <= LAZY_WRITE_DELAY_MS),
+        Some(true)
+    );
+    n.t = 1000 + LAZY_WRITE_DELAY_MS - 1;
+    assert!(!n.step().save.contains(SaveMask::CONTACTS));
+    n.t = 1000 + LAZY_WRITE_DELAY_MS;
+    assert!(n.step().save.contains(SaveMask::CONTACTS));
+    n.t += LAZY_WRITE_DELAY_MS;
+    assert!(n.step().save.is_empty());
+}
+
+/// Runs `f` on a thread with room for roles moved by value (debug builds copy them).
+fn big_stack(f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(f)
+        .expect("spawn")
+        .join()
+        .expect("test thread");
+}
+
+#[test]
+fn state_survives_a_driver_reboot() {
+    big_stack(reboot_scenario);
+}
+
+fn reboot_scenario() {
+    let mut n = Node::new(24);
+    let key = n.pub_key();
+    let k1 = some_key(31);
+    let mut ch = vec![CMD_SET_CHANNEL, 1];
+    let mut name = [0u8; 32];
+    name[..4].copy_from_slice(b"crew");
+    ch.extend_from_slice(&name);
+    ch.extend_from_slice(&[3u8; 16]);
+    for f in [
+        &contact_bytes(k1, b"keeper", Some(77))[..],
+        &ch,
+        &[CMD_SET_ADVERT_NAME, b'K', b'e', b'e', b'p'],
+        b"\x13reboot",
+    ] {
+        assert!(n.rig.link.push_rx(f));
+    }
+
+    let Node {
+        role,
+        mut rig,
+        mut store,
+        mut t,
+    } = *n;
+    let mut drv = Box::new(Driver::new(role));
+    let mut saved = SaveMask::NONE;
+    let mut halted = false;
+    for _ in 0..30 {
+        t += 100;
+        rig.clock.set(t);
+        let step = drv.step(MeshEvent::LINK_RX, &mut rig.sys());
+        saved |= step.save;
+        let rep = block_on(perform(drv.role_mut(), &step, &mut store));
+        assert_eq!(rep.save, Ok(()));
+        if step.halt == Some(Halt::Reboot(crate::effects::RebootKind::Normal)) {
+            halted = true;
+            break;
+        }
+    }
+    assert!(halted);
+    assert!(saved.contains(SaveMask::PREFS | SaveMask::CONTACTS | SaveMask::CHANNELS));
+    assert_eq!(rig.link.tx.len(), 4);
+    assert!(rig.link.tx.iter().all(|f| f[..] == [RESP_CODE_OK]));
+    drop(drv);
+
+    let (mut m, rep) = Node::boot_on(999, store, 0);
+    assert_eq!(rep.identity, IdentitySource::Loaded);
+    assert_eq!(m.pub_key(), key);
+    assert_eq!(meshcore::txt::c_str(&m.role.prefs().node_name), b"Keep");
+    m.rig.link.connect();
+    m.step();
+    let c = m.one(&key_cmd(CMD_GET_CONTACT_BY_KEY, &k1));
+    assert_eq!(
+        ContactFrame::decode_update(&c, 0, 0, 0)
+            .expect("contact")
+            .lastmod,
+        77
+    );
+    let c = ChannelInfo::decode(&m.one(&[CMD_GET_CHANNEL, 1])).expect("channel");
+    assert_eq!(c.secret, [3u8; 16]);
+    let c = ChannelInfo::decode(&m.one(&[CMD_GET_CHANNEL, 0])).expect("channel");
+    assert_eq!(&c.name[..6], b"Public");
+}
+
+#[test]
+fn first_boot_generates_and_saves_identity_and_public_channel() {
+    let (n, rep) = Node::boot_on(25, Store::new(), 0);
+    assert_eq!(rep.identity, IdentitySource::Generated);
+    assert!(n.store.get("/_main.id").is_some());
+    assert_eq!(n.store.get("/channels2").map(<[u8]>::len), Some(4 * 68));
+    assert!(n.store.get("/prefs.json").is_some());
+    let k = n.role.mesh.self_id().export();
+    let mut prv = [0u8; 64];
+    prv.copy_from_slice(&k[..64]);
+    assert!(LocalIdentity::validate_private_key(&prv));
+    assert_eq!(n.rig.radio.modem_sets, 1);
+}
+
+#[test]
+fn factory_reset_formats_and_reboots() {
+    let mut n = Node::new(26);
+    assert!(n.rig.link.push_rx(b"\x33reset"));
+    let fx = n.step();
+    assert!(fx.factory_reset);
+    assert_eq!(fx.reboot, Some(crate::effects::RebootKind::Normal));
+    assert_eq!(n.drain(), [vec![RESP_CODE_OK]]);
+}
+
+// ---- units -------------------------------------------------------------------------------------
+
+#[test]
+fn offline_queue_drops_channel_messages_first() {
+    let mut q = Box::new(OfflineQueue::new());
+    q.push(&[RESP_CODE_CONTACT_MSG_RECV_V3, 0], false);
+    q.push(&[RESP_CODE_CHANNEL_MSG_RECV_V3, 1], false);
+    for i in 2..OFFLINE_QUEUE_SIZE {
+        q.push(&[RESP_CODE_CONTACT_MSG_RECV_V3, i as u8], false);
+    }
+    assert_eq!(q.len(), OFFLINE_QUEUE_SIZE);
+    q.push(&[RESP_CODE_CONTACT_MSG_RECV_V3, 0xEE], false);
+    assert_eq!(q.len(), OFFLINE_QUEUE_SIZE);
+    assert_eq!(q.peek(), Some(&[RESP_CODE_CONTACT_MSG_RECV_V3, 0][..]));
+    q.confirm();
+    assert_eq!(q.peek(), Some(&[RESP_CODE_CONTACT_MSG_RECV_V3, 2][..]));
+    // No channel message left: the oldest goes.
+    q.push(&[RESP_CODE_CONTACT_MSG_RECV_V3, 0xEF], false);
+    q.push(&[RESP_CODE_CONTACT_MSG_RECV_V3, 0xF0], false);
+    assert_eq!(q.peek(), Some(&[RESP_CODE_CONTACT_MSG_RECV_V3, 3][..]));
+    // Long frames are cut to the slot size.
+    let mut q = Box::new(OfflineQueue::new());
+    q.push(&[7u8; MAX_FRAME_SIZE], false);
+    assert_eq!(q.peek().map(<[u8]>::len), Some(QUEUED_FRAME_MAX));
+    q.confirm();
+    q.confirm();
+    assert!(q.is_empty());
+}
+
+#[test]
+fn timeouts_follow_zephcore() {
+    use meshcore::chat::ChatHandler;
+    let h = super::handler::CompanionHandler::new(NodePrefs::default());
+    assert_eq!(h.calc_flood_timeout_millis_for(100), 500 + 1600);
+    assert_eq!(h.calc_direct_timeout_millis_for(100, 2), 500 + 850 * 3);
+    // The path-hash size bits are masked off.
+    assert_eq!(h.calc_direct_timeout_millis_for(100, 0x42), 500 + 850 * 3);
+}
+
+/// Static RAM of the production role (default `C`, `CH`) on the host; the target figure is
+/// within a few bytes (pointer width only changes `usize` fields).
+#[test]
+fn static_size_of_default_role() {
+    let full = core::mem::size_of::<CompanionRole<QueueRadio<1>>>();
+    let handler = core::mem::size_of::<super::handler::CompanionHandler>();
+    let contact = core::mem::size_of::<meshcore::chat::ContactInfo>();
+    std::println!(
+        "CompanionRole<_, {DEFAULT_MAX_CONTACTS}, {DEFAULT_MAX_CHANNELS}> = {full} B \
+         (handler {handler} B, ContactInfo {contact} B)"
+    );
+    assert!(full < 200 * 1024);
+}
+
+// ---- security review fixes ---------------------------------------------------------------------
+
+/// Gives `who`'s contact on `n` the remote-CLI flag.
+fn allow_cli(n: &mut Node, who: &[u8; 32]) {
+    let mut upd = n.one(&key_cmd(CMD_GET_CONTACT_BY_KEY, who));
+    upd[0] = CMD_ADD_UPDATE_CONTACT;
+    upd[34] = 0x10;
+    assert_eq!(n.one(&upd), [RESP_CODE_OK]);
+}
+
+/// Sends a CLI command from `a` to `b` with an explicit timestamp, bypassing the app path
+/// (which always stamps with the node clock).
+fn send_cli_raw(a: &mut Node, to: &[u8; 32], ts: u32, text: &[u8]) {
+    let mut sys = a.rig.sys();
+    a.role
+        .chat(&mut sys, |h, c| {
+            c.send_command_data(h, to, ts, 0, meshcore::txt::TXT_TYPE_CLI_COMMAND, text)
+        })
+        .expect("sent");
+}
+
+/// H1: an allow-listed contact cannot reach local-only commands with timestamp 0.
+#[test]
+fn remote_cli_with_timestamp_zero_is_dropped() {
+    let (mut a, mut b) = pair();
+    allow_cli(&mut b, &a.pub_key());
+    send_cli_raw(&mut a, &b.pub_key(), 0, b"get prv.key");
+    run(&mut a, &mut b, 4000);
+    a.drain();
+    assert_eq!(a.role.handler().offline_queue_len(), 0, "no reply at all");
+
+    // With a real timestamp the command is refused as non-upstream.
+    send_cli_raw(&mut a, &b.pub_key(), T0_RTC + 50, b"get prv.key");
+    run(&mut a, &mut b, 4000);
+    a.drain();
+    let m = a.one(&[CMD_SYNC_NEXT_MESSAGE]);
+    assert_eq!(
+        ContactMsg::decode(&m).expect("reply").data,
+        b"Unknown command"
+    );
+}
+
+/// M2: a replayed remote command (same timestamp, packet no longer in the seen table) is
+/// not run again.
+#[test]
+fn remote_cli_replay_is_dropped() {
+    let (mut a, mut b) = pair();
+    allow_cli(&mut b, &a.pub_key());
+    send_cli_raw(&mut a, &b.pub_key(), T0_RTC + 10, b"reboot");
+    let mut captured = None;
+    let mut reboots = 0;
+    for _ in 0..300 {
+        a.t += 10;
+        b.t += 10;
+        a.step();
+        reboots += usize::from(b.step().reboot.is_some());
+        while let Some(f) = a.radio().tx_log.pop_front() {
+            if captured.is_none() {
+                captured = Some(f.clone());
+            }
+            b.radio().push_rx(&f, 32, -60);
+        }
+        b.radio().tx_log.clear();
+    }
+    assert_eq!(reboots, 1);
+    let raw = captured.expect("command sent");
+    // Forget it was seen, then replay it.
+    let mut p = meshcore::packet::Packet::new();
+    p.read_from(&raw).expect("packet");
+    b.role.mesh.tables_mut().clear(&p);
+    b.radio().push_rx(&raw, 32, -60);
+    for _ in 0..300 {
+        b.t += 10;
+        assert!(b.step().reboot.is_none(), "replay ran");
+    }
+    // An older timestamp is refused too; a newer one runs.
+    send_cli_raw(&mut a, &b.pub_key(), T0_RTC + 5, b"reboot");
+    send_cli_raw(&mut a, &b.pub_key(), T0_RTC + 11, b"ver");
+    let mut cli_replies = 0;
+    for _ in 0..400 {
+        a.t += 10;
+        b.t += 10;
+        a.step();
+        assert!(b.step().reboot.is_none());
+        while let Some(f) = a.radio().tx_log.pop_front() {
+            b.radio().push_rx(&f, 32, -60);
+        }
+        while let Some(f) = b.radio().tx_log.pop_front() {
+            a.radio().push_rx(&f, 32, -60);
+        }
+    }
+    a.drain();
+    while let Some(m) = Some(a.one(&[CMD_SYNC_NEXT_MESSAGE])) {
+        if m == [RESP_CODE_NO_MORE_MESSAGES] {
+            break;
+        }
+        let cm = ContactMsg::decode(&m).expect("reply");
+        assert!(cm.data.starts_with(b"v1.18.2-zephcore"));
+        cli_replies += 1;
+    }
+    assert_eq!(cli_replies, 1);
+}
+
+/// M1: the key switches gate the app link's CLI but not the USB console.
+#[test]
+fn key_switches_gate_app_cli_not_console() {
+    let mut n = Node::new(40);
+    n.role.key_export = false;
+    n.role.key_import = false;
+    assert_eq!(n.one(&[CMD_EXPORT_PRIVATE_KEY]), [RESP_CODE_DISABLED]);
+    let r = n.one(b"\x42get prv.key");
+    assert_eq!(&r[1..], b"??: prv.key");
+
+    let other = LocalIdentity::generate(&mut TestCrypto(XorShiftRng(41)));
+    let mut hex = std::string::String::new();
+    for b in &other.export()[..64] {
+        hex.push_str(&std::format!("{b:02x}"));
+    }
+    let mut f = b"\x42set prv.key ".to_vec();
+    f.extend_from_slice(hex.as_bytes());
+    let before = n.pub_key();
+    let r = n.one(&f);
+    assert!(
+        r[1..].starts_with(b"unknown config: prv.key"),
+        "{:?}",
+        &r[1..]
+    );
+    assert_eq!(n.pub_key(), before);
+    let mut imp = vec![CMD_IMPORT_PRIVATE_KEY];
+    imp.extend_from_slice(&other.export()[..64]);
+    assert_eq!(n.one(&imp), [RESP_CODE_DISABLED]);
+
+    // The USB console is physical access: not gated.
+    n.rig.console.push_input(b"get prv.key\r");
+    n.step();
+    let own = n.role.mesh.self_id().export();
+    let mut want = std::string::String::new();
+    for b in &own[..32] {
+        want.push_str(&std::format!("{b:02X}"));
+    }
+    assert!(
+        n.rig.console.output_str().contains(&want),
+        "{}",
+        n.rig.console.output_str()
+    );
+
+    // On by default: the app may read the key.
+    let mut m = Node::new(42);
+    let r = m.one(b"\x42get prv.key");
+    assert!(r.len() > 64, "{:?}", &r[1..]);
+}
+
+/// L5: a full queue never evicts the message the app was handed and has not confirmed.
+#[test]
+fn offline_queue_keeps_the_delivered_head() {
+    let mut q = Box::new(OfflineQueue::new());
+    for i in 0..OFFLINE_QUEUE_SIZE {
+        q.push(&[RESP_CODE_CONTACT_MSG_RECV_V3, i as u8], false);
+    }
+    let delivered = q.peek().map(<[u8]>::to_vec);
+    // The app holds the head (sync pending); a new message arrives with the queue full.
+    q.push(&[RESP_CODE_CONTACT_MSG_RECV_V3, 0xEE], true);
+    assert_eq!(q.peek().map(<[u8]>::to_vec), delivered);
+    q.confirm(); // the app confirms what it got
+    // The next one is the oldest survivor; message 1 was evicted instead of the head.
+    assert_eq!(q.peek(), Some(&[RESP_CODE_CONTACT_MSG_RECV_V3, 2][..]));
+    // A channel message still goes first, but never the head.
+    let mut q = Box::new(OfflineQueue::new());
+    q.push(&[RESP_CODE_CHANNEL_MSG_RECV_V3, 0], false);
+    for i in 1..OFFLINE_QUEUE_SIZE {
+        q.push(&[RESP_CODE_CHANNEL_MSG_RECV_V3, i as u8], false);
+    }
+    q.push(&[RESP_CODE_CONTACT_MSG_RECV_V3, 0xEE], true);
+    assert_eq!(q.peek(), Some(&[RESP_CODE_CHANNEL_MSG_RECV_V3, 0][..]));
+    q.confirm();
+    assert_eq!(q.peek(), Some(&[RESP_CODE_CHANNEL_MSG_RECV_V3, 2][..]));
+}
+
+// ---- code review fixes -------------------------------------------------------------------------
+
+/// A client replaced in the same step (Disconnected then Connected queued) starts clean: the old
+/// session's frames, sign state and dump do not carry over.
+#[test]
+fn replacing_client_gets_a_clean_session() {
+    let mut n = Node::new(50);
+    n.one(&[CMD_SIGN_START]);
+    n.one(&[CMD_SIGN_DATA, 1, 2, 3]);
+    // Fill the link so the next reply waits in the role's outbox.
+    for _ in 0..8 {
+        assert!(n.rig.link.tx.push_back(crate::link::Frame::new()).is_ok());
+    }
+    assert!(n.rig.link.push_rx(&[CMD_EXPORT_PRIVATE_KEY]));
+    n.step();
+    assert!(!n.role.handler().out.is_empty());
+    n.rig.link.disconnect();
+    n.rig.link.tx.clear();
+    n.rig.link.connect();
+    n.step();
+    assert!(
+        n.drain().is_empty(),
+        "old session's frames leaked to the new client"
+    );
+    assert_eq!(
+        n.one(&[CMD_SIGN_FINISH]),
+        [RESP_CODE_ERR, ERR_CODE_BAD_STATE]
+    );
+}
+
+/// A contact learned during the reboot delay is still written before the halt.
+#[test]
+fn contacts_dirtied_after_a_reboot_request_are_saved() {
+    let mut a = Node::new(51);
+    let mut b = Node::new(52);
+    assert!(b.rig.link.push_rx(b"\x13reboot"));
+    let mut saves = SaveMask::NONE;
+    let fx = b.step();
+    assert!(fx.reboot.is_some());
+    assert_eq!(a.one(&[CMD_SEND_SELF_ADVERT, 1]), [RESP_CODE_OK]);
+    for _ in 0..150 {
+        a.t += 10;
+        b.t += 10;
+        a.step();
+        saves |= b.step().save;
+        while let Some(f) = a.radio().tx_log.pop_front() {
+            b.radio().push_rx(&f, 32, -60);
+        }
+    }
+    assert!(saves.contains(SaveMask::CONTACTS));
+    block_on(b.role.save(saves, &mut b.store)).expect("save");
+    let file = b.store.get("/contacts3").expect("contacts file");
+    assert_eq!(&file[..32], &a.pub_key());
+}
+
+/// channels2 is written at boot only when the default channel was just created.
+#[test]
+fn channels_file_is_not_rewritten_on_every_boot() {
+    let (n, _) = Node::boot_on(53, Store::new(), 0);
+    let mut store = n.store;
+    let one = store.get("/channels2").expect("channels")[..68].to_vec();
+    store.put("/channels2", &one).expect("put");
+    let (n, _) = Node::boot_on(53, store, 0);
+    assert_eq!(n.store.get("/channels2").map(<[u8]>::len), Some(68));
+}
+
+/// An ACK for a message to a contact deleted meanwhile is still confirmed to the app.
+#[test]
+fn ack_for_deleted_contact_is_still_confirmed() {
+    let (mut a, mut b) = pair();
+    // Learn the paths first, so the next message goes direct and its ACK is a plain ACK
+    // packet. (A flooded message is acked inside a PATH that only a known contact can
+    // decrypt, as upstream.)
+    a.one(&send_txt(&b.pub_key(), TXT_TYPE_PLAIN, T0_RTC, b"x"));
+    run(&mut a, &mut b, 3000);
+    b.one(&send_txt(&a.pub_key(), TXT_TYPE_PLAIN, T0_RTC, b"y"));
+    run(&mut a, &mut b, 3000);
+    a.drain();
+    let s = SentFrame::decode(&a.one(&send_txt(&b.pub_key(), TXT_TYPE_PLAIN, T0_RTC + 1, b"z")))
+        .expect("sent");
+    assert_eq!(s.is_flood, 0);
+    assert_eq!(
+        a.one(&key_cmd(CMD_REMOVE_CONTACT, &b.pub_key())),
+        [RESP_CODE_OK]
+    );
+    run(&mut a, &mut b, 3000);
+    let got = a.drain();
+    let c = got
+        .iter()
+        .find(|f| f[0] == PUSH_CODE_SEND_CONFIRMED)
+        .unwrap_or_else(|| panic!("no confirm in {got:02x?}"));
+    assert_eq!(SendConfirmed::decode(c).expect("confirm").ack, s.tag);
+}
+
+/// The link-retry deadline is absolute: asked later, it is already due (QA: a stalled dump
+/// waited for an unrelated wake).
+#[test]
+fn link_retry_deadline_is_absolute() {
+    let mut n = Node::new(60);
+    for i in 0..14 {
+        n.one(&contact_bytes(some_key(600 + i), b"c", None));
+    }
+    assert!(n.rig.link.push_rx(&[CMD_GET_CONTACTS]));
+    n.step();
+    assert!(n.role.iter.active);
+    let at = n.role.next_deadline(n.t).expect("retry armed");
+    assert!(at.wrapping_sub(n.t) <= LINK_RETRY_MS);
+    // Queried much later, the same deadline is in the past (due), not pushed forward.
+    let later = n.t + 10_000;
+    let d = n.role.next_deadline(later).expect("still armed");
+    assert!((later.wrapping_sub(d) as i32) >= 0);
+    // Once drained, the dump finishes and the retry is cleared.
+    n.drain();
+    n.t += LINK_RETRY_MS;
+    n.step();
+    n.drain();
+    n.t += LINK_RETRY_MS;
+    n.step();
+    assert!(!n.role.iter.active);
+    assert!(n.role.retry_at.is_none());
+}
+
+/// Console output from the CLI reaches the USB console only for console commands.
+#[test]
+fn cli_console_output_goes_to_the_console_only() {
+    use crate::cli::CliHost;
+    let mut n = Node::new(70);
+    for to_console in [false, true] {
+        let mut sys = n.rig.sys();
+        let mut host = cli_host::Host {
+            mesh: &mut n.role.mesh,
+            zc: &mut n.role.zc,
+            sys: &mut sys,
+            cfg: n.role.cfg.get(),
+            caps: n.role.caps.get(),
+            staged: &mut n.role.staged_identity,
+            save: SaveMask::NONE,
+            key_export: true,
+            key_import: true,
+            to_console,
+        };
+        host.console_write(b"ACL:\r\n");
+    }
+    assert_eq!(n.rig.console.output_str(), "ACL:\r\n");
+}
+
+// ---- contacts file room and failed saves -----------------------------------------------------
+
+#[test]
+fn adds_are_refused_when_the_file_could_no_longer_be_saved() {
+    let mut n = Node::new(31);
+    n.role.h().contacts_max = Some(2);
+    let (k1, k2, k3) = (some_key(500), some_key(501), some_key(502));
+    assert_eq!(n.one(&contact_bytes(k1, b"a", None)), [RESP_CODE_OK]);
+    assert_eq!(n.one(&contact_bytes(k2, b"b", None)), [RESP_CODE_OK]);
+    // A new key is refused, an update of a known one is not, and removing makes room again.
+    assert_eq!(
+        n.one(&contact_bytes(k3, b"c", None)),
+        [RESP_CODE_ERR, ERR_CODE_TABLE_FULL]
+    );
+    assert_eq!(n.one(&contact_bytes(k1, b"a2", None)), [RESP_CODE_OK]);
+    assert_eq!(n.one(&key_cmd(CMD_REMOVE_CONTACT, &k2)), [RESP_CODE_OK]);
+    assert_eq!(n.one(&contact_bytes(k3, b"c", None)), [RESP_CODE_OK]);
+
+    // Import is refused the same way.
+    let mut a = Node::new(32);
+    let exp = a.one(&[CMD_EXPORT_CONTACT]);
+    let mut f = vec![CMD_IMPORT_CONTACT];
+    f.extend_from_slice(&exp[1..]);
+    assert_eq!(n.one(&f), [RESP_CODE_ERR, ERR_CODE_TABLE_FULL]);
+    n.role.h().contacts_max = None;
+    assert_eq!(n.cmd(&f)[0], [RESP_CODE_OK]);
+}
+
+#[test]
+fn import_checks_length_first_then_room_only_for_a_new_key() {
+    let (mut a, mut b) = (Node::new(35), Node::new(36));
+    let exp = a.one(&[CMD_EXPORT_CONTACT]);
+    let mut f = vec![CMD_IMPORT_CONTACT];
+    f.extend_from_slice(&exp[1..]);
+    b.role.h().contacts_max = Some(0);
+    // A bad length is an illegal argument even when there is no room.
+    assert_eq!(b.one(&f[..98]), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
+    // A new key with no room is refused.
+    assert_eq!(b.one(&f), [RESP_CODE_ERR, ERR_CODE_TABLE_FULL]);
+    // A key already known needs no room.
+    b.role.h().contacts_max = None;
+    assert_eq!(b.cmd(&f)[0], [RESP_CODE_OK]);
+    b.role.h().contacts_max = Some(0);
+    assert_eq!(b.one(&f), [RESP_CODE_OK]);
+}
+
+#[test]
+fn auto_add_from_an_advert_is_refused_with_contacts_full() {
+    let (mut a, mut b) = (Node::new(33), Node::new(34));
+    for n in [&mut a, &mut b] {
+        n.one(&[CMD_DEVICE_QUERY, 3]);
+        n.cmd(&[CMD_APP_START, 0, 0, 0, 0, 0, 0, 0, b'a']);
+    }
+    b.role.h().contacts_max = Some(0);
+    assert_eq!(a.one(&[CMD_SEND_SELF_ADVERT, 1]), [RESP_CODE_OK]);
+    let mut seen = Vec::new();
+    for _ in 0..200 {
+        run(&mut a, &mut b, 10);
+        seen.extend(b.drain());
+    }
+    assert_eq!(
+        seen.iter()
+            .filter(|f| f[..] == [PUSH_CODE_CONTACTS_FULL])
+            .count(),
+        1
+    );
+    assert_eq!(
+        b.one(&key_cmd(CMD_GET_CONTACT_BY_KEY, &a.pub_key())),
+        [RESP_CODE_ERR, ERR_CODE_NOT_FOUND]
+    );
+}
+
+#[test]
+fn a_failed_contacts_save_rearms_the_write_and_notifies_once() {
+    let mut n = Node::new(35);
+    n.t = 1000;
+    n.step();
+    n.drain();
+    // No lazy write is pending: the only near deadline is the 30 s battery check.
+    assert!(
+        n.role
+            .next_deadline(n.t)
+            .is_none_or(|t| t.wrapping_sub(n.t) > 600_000 || t.wrapping_sub(n.t) <= 30_000)
+    );
+
+    // The save failed with no space: the lazy write is armed again, the app told once.
+    n.role.after_contacts_save(Err(StoreError::NoSpace));
+    assert!(n.role.next_deadline(n.t) == Some(n.t));
+    n.step();
+    assert_eq!(n.drain(), [vec![PUSH_CODE_CONTACTS_FULL]]);
+    assert_eq!(
+        n.role.h().dirty_contacts,
+        Some(n.t + CONTACTS_RETRY_FULL_MS)
+    );
+    // The same episode does not notify again; the retry fires and fails again.
+    n.t += CONTACTS_RETRY_FULL_MS;
+    assert!(n.step().save.contains(SaveMask::CONTACTS));
+    n.role.after_contacts_save(Err(StoreError::NoSpace));
+    n.step();
+    assert!(n.drain().is_empty());
+    assert!(n.role.h().dirty_contacts.is_some());
+
+    // A device error retries sooner and says nothing; a success ends the episode.
+    n.role.h().dirty_contacts = None;
+    n.role.after_contacts_save(Err(StoreError::Io));
+    n.step();
+    assert_eq!(n.role.h().dirty_contacts, Some(n.t + CONTACTS_RETRY_MS));
+    n.role.after_contacts_save(Ok(()));
+    assert!(!n.role.h().full_notified && n.role.h().contacts_retry.is_none());
+}
+
+#[test]
+fn failed_channels_and_prefs_saves_are_rearmed() {
+    let mut n = Node::new(37);
+    n.t = 1000;
+    n.step();
+    n.drain();
+    n.role.h().channels_retry = Some(CONTACTS_RETRY_MS);
+    n.role.h().prefs_retry = Some(CONTACTS_RETRY_FULL_MS);
+    assert_eq!(n.role.next_deadline(n.t), Some(n.t));
+    assert!(n.step().save.is_empty());
+    assert_eq!(n.role.h().dirty_channels, Some(n.t + CONTACTS_RETRY_MS));
+    assert_eq!(n.role.h().dirty_prefs, Some(n.t + CONTACTS_RETRY_FULL_MS));
+    n.t += CONTACTS_RETRY_MS;
+    let s = n.step().save;
+    assert!(s.contains(SaveMask::CHANNELS) && !s.contains(SaveMask::PREFS));
+    n.t += CONTACTS_RETRY_FULL_MS;
+    assert!(n.step().save.contains(SaveMask::PREFS));
+}
+
+#[test]
+fn ui_snapshot_carries_radio_counters_and_the_clock_tag() {
+    use crate::role::Role;
+    use crate::ui::{TIME_TAG_FRESH_S, TimeTag, UiSnap};
+    let mut n = Node::new(41);
+    let mut snap = UiSnap::default();
+    n.role.ui_snapshot(&mut snap, T0_RTC);
+    assert!(snap.has_radio_stats);
+    assert_eq!(snap.time_tag, TimeTag::Local, "never set from outside");
+
+    // The app sets the clock: tag A while fresh, back to L after the freshness window.
+    let mut st = vec![CMD_SET_DEVICE_TIME];
+    st.extend_from_slice(&(T0_RTC + 100).to_le_bytes());
+    assert_eq!(n.one(&st), [RESP_CODE_OK]);
+    n.role.ui_snapshot(&mut snap, T0_RTC + 100);
+    assert_eq!(snap.time_tag, TimeTag::App);
+    n.role
+        .ui_snapshot(&mut snap, T0_RTC + 100 + TIME_TAG_FRESH_S);
+    assert_eq!(snap.time_tag, TimeTag::App, "the window is inclusive");
+    n.role
+        .ui_snapshot(&mut snap, T0_RTC + 101 + TIME_TAG_FRESH_S);
+    assert_eq!(snap.time_tag, TimeTag::Local);
+}
+
+#[test]
+fn ui_switch_bits_persist_prefs_and_off_grid_retunes() {
+    use crate::ui::{EV_BLE_OFF, EV_BUZZER_OFF, EV_LEDS_OFF, EV_OFFGRID_OFF, EV_OFFGRID_ON};
+    let mut n = Node::new(42);
+    let mut total = Effects::NONE;
+    n.event(MeshEvent::TIMER, &mut total);
+    assert!(!total.save.contains(SaveMask::PREFS));
+
+    n.event(EV_LEDS_OFF | EV_BUZZER_OFF | EV_BLE_OFF, &mut total);
+    assert!(total.save.contains(SaveMask::PREFS));
+    let p = n.role.prefs();
+    assert_eq!((p.leds_disabled, p.buzzer_quiet, p.ble_disabled), (1, 1, 1));
+
+    // Off-grid: on retunes to the nearest off-grid frequency (the default frequency is not an
+    // off-grid one), off returns.
+    let home = n.role.prefs().freq;
+    let mut fx = Effects::NONE;
+    n.event(EV_OFFGRID_ON, &mut fx);
+    assert!(fx.save.contains(SaveMask::PREFS));
+    assert!(crate::cli::offgrid::offgrid_active(n.role.prefs()));
+    assert_ne!(n.role.prefs().freq, home);
+    let mut fx = Effects::NONE;
+    n.event(EV_OFFGRID_OFF, &mut fx);
+    assert!(fx.save.contains(SaveMask::PREFS));
+    assert!(!crate::cli::offgrid::offgrid_active(n.role.prefs()));
+    assert_eq!(n.role.prefs().freq, home);
+    // Already off: nothing to save.
+    let mut fx = Effects::NONE;
+    n.event(EV_OFFGRID_OFF, &mut fx);
+    assert!(!fx.save.contains(SaveMask::PREFS));
+}
+
+// ---- GPS (D64) ------------------------------------------------------------------------------
+
+fn fake_gps(n: &mut Node) -> &crate::testkit::FakeGps {
+    n.rig.board.gps.get_or_insert_with(Default::default)
+}
+
+#[test]
+fn gps_custom_vars_follow_the_receiver() {
+    let mut n = Node::new(40);
+    fake_gps(&mut n).interval.set(300);
+    // A receiver that is not available (no module found) is not listed.
+    assert_eq!(
+        n.one(&[CMD_GET_CUSTOM_VARS]),
+        b"\x15gps_interval:300,meshtimesync:0".to_vec()
+    );
+    fake_gps(&mut n).available.set(true);
+    assert_eq!(
+        n.one(&[CMD_GET_CUSTOM_VARS]),
+        b"\x15gps:0,gps_interval:300,meshtimesync:0".to_vec()
+    );
+    // `gps:1` switches the receiver and the prefs; the interval goes to the receiver clamped.
+    assert_eq!(n.one(b"\x29gps:1"), [RESP_CODE_OK]);
+    assert!(fake_gps(&mut n).enabled.get() && n.role.h().prefs.gps_enabled == 1);
+    assert_eq!(n.one(b"\x29gps_interval:5"), [RESP_CODE_OK]);
+    assert_eq!(fake_gps(&mut n).interval.get(), 10);
+    assert_eq!(n.role.h().prefs.gps_interval, 10);
+    assert_eq!(
+        n.one(&[CMD_GET_CUSTOM_VARS]),
+        b"\x15gps:1,gps_interval:10,meshtimesync:0".to_vec()
+    );
+    assert_eq!(n.one(b"\x29gps:0"), [RESP_CODE_OK]);
+    assert!(!fake_gps(&mut n).enabled.get() && n.role.h().prefs.gps_enabled == 0);
+    // Out of range intervals are refused and change nothing.
+    assert_eq!(
+        n.one(b"\x29gps_interval:86401"),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+    assert_eq!(fake_gps(&mut n).interval.get(), 10);
+}
+
+#[test]
+fn gps_fix_sets_clock_position_and_blocks_phone_time() {
+    use crate::gps::GpsFix;
+    let mut n = Node::new(41);
+    let gps_time = 1_795_000_000u32;
+    fake_gps(&mut n).available.set(true);
+    fake_gps(&mut n).enabled.set(true);
+    n.t = 4_000;
+    // The fix was validated 3 s before the role looks at it: the clock gets the aged time.
+    fake_gps(&mut n).fix.set(Some(GpsFix {
+        lat_ndeg: 48_117_300_000,
+        lon_ndeg: -11_516_666_667,
+        alt_cm: 54_540,
+        sats: 8,
+        utc: Some(gps_time),
+        at_ms: 1_000,
+    }));
+    n.step();
+    assert_eq!(n.rig.rtc.0, gps_time + 3);
+    let p = &n.role.h().prefs;
+    assert!((p.node_lat - 48.1173).abs() < 1e-9 && (p.node_lon + 11.516_666_667).abs() < 1e-9);
+    assert!(fake_gps(&mut n).fix.take().is_none());
+    // While the GPS has set the clock a phone's time is answered OK and ignored.
+    fake_gps(&mut n).synced.set(true);
+    let mut st = vec![CMD_SET_DEVICE_TIME];
+    st.extend_from_slice(&(gps_time + 5_000).to_le_bytes());
+    assert_eq!(n.one(&st), [RESP_CODE_OK]);
+    assert_eq!(n.rig.rtc.0, gps_time + 3);
+    fake_gps(&mut n).synced.set(false);
+    assert_eq!(n.one(&st), [RESP_CODE_OK]);
+    assert_eq!(n.rig.rtc.0, gps_time + 5_000);
+
+    // A fix without a date, or with one before 2025, moves the position but not the clock.
+    for utc in [None, Some(1_700_000_000)] {
+        let before = n.rig.rtc.0;
+        let at_ms = n.t;
+        fake_gps(&mut n).fix.set(Some(GpsFix {
+            lat_ndeg: 1_000_000_000,
+            lon_ndeg: 2_000_000_000,
+            utc,
+            at_ms,
+            ..GpsFix::default()
+        }));
+        n.step();
+        assert_eq!(n.rig.rtc.0, before, "{utc:?}");
+        assert!((n.role.h().prefs.node_lat - 1.0).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn gps_device_switch_is_saved_in_the_prefs() {
+    let mut n = Node::new(42);
+    fake_gps(&mut n).toggle.set(Some(false));
+    n.role.h().prefs.gps_enabled = 1;
+    let fx = n.step();
+    assert!(fx.save.contains(SaveMask::PREFS));
+    assert_eq!(n.role.h().prefs.gps_enabled, 0);
+    // Reported once.
+    assert!(!n.step().save.contains(SaveMask::PREFS));
+}
+
+#[test]
+fn gps_position_in_self_telemetry_only_with_a_fix_and_permission() {
+    use crate::cli::{GpsInfo, GpsState};
+    let mut n = Node::new(43);
+    let g = fake_gps(&mut n);
+    g.available.set(true);
+    g.enabled.set(true);
+    // On but no fix yet: battery and temperature only, never a 0, 0 position.
+    let r = n.one(&[CMD_SEND_TELEMETRY_REQ, 0, 0, 0]);
+    assert!(!r[8..].windows(2).any(|w| w == [1, 136]), "{r:02x?}");
+    let g = fake_gps(&mut n);
+    g.info.set(Some(GpsInfo {
+        state: GpsState::Standby,
+        satellites: 8,
+        last_fix_age_s: 5,
+        next_search_s: 100,
+        position_ndeg: Some((48_117_300_000, 11_516_666_667)),
+    }));
+    g.state.set(crate::gps::GpsState {
+        alt_cm: 54_540,
+        ..Default::default()
+    });
+    n.step();
+    let fresh = fake_gps(&mut n).fresh.get();
+    let r = n.one(&[CMD_SEND_TELEMETRY_REQ, 0, 0, 0]);
+    // Voltage (4 bytes), then the GPS record: 0.0001 deg and 0.01 m in 3 bytes each.
+    assert_eq!(&r[12..14], &[1, 136], "{r:02x?}");
+    assert_eq!(&r[14..17], &[0x07, 0x57, 0x95]); // 481173
+    assert_eq!(&r[17..20], &[0x01, 0xC1, 0xDF]); // 115167
+    assert_eq!(&r[20..23], &[0x00, 0xD5, 0x0C]); // 54540
+    // The request asked the receiver for a fresher fix (at the next step).
+    n.step();
+    assert!(fake_gps(&mut n).fresh.get() > fresh);
+    // Switched off: no position.
+    fake_gps(&mut n).enabled.set(false);
+    n.step();
+    let r = n.one(&[CMD_SEND_TELEMETRY_REQ, 0, 0, 0]);
+    assert!(!r[8..].windows(2).any(|w| w == [1, 136]));
+}
+
+// ---- low battery (app/PowerPolicy.cpp) ---------------------------------------------------------
+
+/// Steps a node at 30 s intervals from `from`, `n` times; the effects of each step.
+fn low_battery_steps(node: &mut Node, from: u32, n: u32) -> Vec<Effects> {
+    (0..n)
+        .map(|i| {
+            node.t = from + i * 30_000;
+            node.step()
+        })
+        .collect()
+}
+
+#[test]
+fn low_battery_powers_off_on_the_third_low_reading() {
+    let mut n = Node::new(40);
+    // The first sample was taken at boot with a full cell; the next ones are 30 s apart.
+    assert_eq!(n.role.prefs().auto_shutdown_mv, 3200);
+    n.rig.board.battery_mv = Some(3100);
+    n.rig.board.external_powered = Some(false);
+    let fx = low_battery_steps(&mut n, 30_000, 3);
+    assert_eq!(
+        fx.iter().map(|f| f.low_battery).collect::<Vec<_>>(),
+        [false, false, true]
+    );
+    // The role flushes its lazy writes with the halt, and goes quiet afterwards.
+    assert!(n.role.halt_pending);
+    let more = low_battery_steps(&mut n, 120_000, 2);
+    assert!(more.iter().all(|f| !f.low_battery));
+}
+
+#[test]
+fn low_battery_is_a_driver_halt_with_the_low_voltage_reason() {
+    big_stack(|| {
+        let mut n = Node::new(41);
+        n.rig.board.battery_mv = Some(3000);
+        let Node { role, mut rig, .. } = *n;
+        let mut drv = Box::new(Driver::new(role));
+        // Sampled at boot (t = 0); readings at 30, 60 and 90 s are the three low ones.
+        for t in [30_000, 60_000, 90_000] {
+            rig.clock.set(t);
+            assert_eq!(drv.step(MeshEvent::TIMER, &mut rig.sys()).halt, None);
+        }
+        // The driver armed the halt REBOOT_DELAY_MS later and the loop wakes for it.
+        let at = 90_000 + crate::role::REBOOT_DELAY_MS;
+        assert_eq!(drv.next_wake(90_000), Some(at));
+        rig.clock.set(at - 1);
+        assert_eq!(drv.step(MeshEvent::TIMER, &mut rig.sys()).halt, None);
+        rig.clock.set(at);
+        assert_eq!(
+            drv.step(MeshEvent::TIMER, &mut rig.sys()).halt,
+            Some(Halt::LowBattery)
+        );
+    });
+}
+
+#[test]
+fn low_battery_never_cuts_external_or_unknown_power_or_a_missing_cell() {
+    // External power, unknown external power (treated as external), no battery reading and a
+    // dead-cell reading under 2 V ("no battery") all stay up.
+    for (mv, ext) in [
+        (Some(3000), Some(true)),
+        (Some(3000), None),
+        (None, Some(false)),
+        (Some(1500), Some(false)),
+    ] {
+        let mut n = Node::new(42);
+        n.rig.board.battery_mv = mv;
+        n.rig.board.external_powered = ext;
+        let fx = low_battery_steps(&mut n, 30_000, 6);
+        assert!(fx.iter().all(|f| !f.low_battery), "{mv:?} {ext:?}");
+        assert!(!n.role.halt_pending);
+    }
+}
+
+#[test]
+fn low_battery_is_off_without_auto_shutdown() {
+    let mut n = Node::new(43);
+    n.rig.board.battery_mv = Some(3000);
+    n.role.caps.as_mut().expect("booted").auto_shutdown = false;
+    assert!(
+        low_battery_steps(&mut n, 30_000, 6)
+            .iter()
+            .all(|f| !f.low_battery)
+    );
+    // A cutoff of 0 is off as well.
+    let mut n = Node::new(44);
+    n.rig.board.battery_mv = Some(3000);
+    n.role.h().prefs.auto_shutdown_mv = 0;
+    assert!(
+        low_battery_steps(&mut n, 30_000, 6)
+            .iter()
+            .all(|f| !f.low_battery)
+    );
+}
+
+#[test]
+fn low_battery_tick_is_a_deadline() {
+    let n = Node::new(45);
+    // Sampled at boot (t = 0): the next sample is due 30 s later.
+    let d = n.role.next_deadline(1_000);
+    assert!(d.is_some_and(|t| t <= 30_000));
+}
+
+#[test]
+fn ui_snapshot_lists_heard_adverts_newest_first_with_clean_names() {
+    use crate::role::Role;
+    use crate::ui::UiSnap;
+    let (_a, mut b) = pair();
+    let h = b.role.zc.inner_mut().handler_mut();
+    h.advert_paths =
+        [super::handler::AdvertPathEntry::EMPTY; super::handler::ADVERT_PATH_TABLE_SIZE];
+    let heard = [
+        (T0_RTC + 10, "\u{1F98A} AS Contrab".as_bytes()),
+        (T0_RTC + 90, b"Newest"),
+        (T0_RTC + 50, "Caf\u{E9} Node With Long Name".as_bytes()),
+        (T0_RTC + 30, b""),
+        (T0_RTC + 70, b"Fourth"),
+        (T0_RTC + 5, b"Oldest"),
+    ];
+    for (e, (t, name)) in h.advert_paths.iter_mut().zip(heard) {
+        e.recv_timestamp = t;
+        e.name[..name.len()].copy_from_slice(name);
+    }
+    let mut snap = UiSnap::default();
+    b.role.ui_snapshot(&mut snap, T0_RTC + 100);
+    let rows: std::vec::Vec<(&str, u32)> = (0..usize::from(snap.recent_count))
+        .map(|i| (snap.recent_name(i), snap.recent[i].age_s))
+        .collect();
+    // The nameless entry is skipped, the fifth-newest does not fit; ages are against the
+    // receive time; names are plain ASCII cut at 15 characters.
+    assert_eq!(
+        rows,
+        [("Newest", 10), ("Fourth", 30), ("Cafe Node With ", 50)]
+    );
+    // A clock that went back clamps the age to 0.
+    b.role.ui_snapshot(&mut snap, T0_RTC);
+    assert!(
+        snap.recent[..usize::from(snap.recent_count)]
+            .iter()
+            .all(|r| r.age_s == 0)
+    );
+}

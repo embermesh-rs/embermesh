@@ -1,0 +1,22 @@
+[package]
+name = "p256-vectors"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+publish = false
+description = "Host-side generator and cross-check of the on-target P-256 self-test vectors (fw-nrf p256_selftest)"
+
+# Standalone: neither a member of the fw-nrf nor of the embermesh workspace.
+[workspace]
+
+[dependencies]
+p256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdh"] }
+serde_json = "1"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"

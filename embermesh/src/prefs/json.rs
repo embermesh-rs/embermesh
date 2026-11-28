@@ -1,0 +1,696 @@
+//! `prefs.json` schemas for the companion and the server roles (ZephCore `PrefsJson.cpp`).
+//!
+//! Keys, nesting and field order are ZephCore's, so [`companion_to_json`] and
+//! [`server_to_json`] write the same bytes for the same values. Fields whose meaning matches
+//! upstream MeshCore use its keys; ZephCore's own fields live under `zc`. Unknown keys are
+//! ignored on load and absent keys keep the value already in the struct.
+
+use meshcore::config::{self, ConfigError, ConfigSchema, ConfigVisitor, ConfigWrite};
+
+use super::{BuildDefaults, NodePrefs};
+
+/// Upper bound for a serialised `prefs.json` (the worst case with every string at full length
+/// and every character escaped is below this; a test pins it).
+pub const PREFS_JSON_MAX: usize = 3072;
+
+/// `radio{}`: the same keys in both of upstream's trees.
+struct Radio<'a>(&'a mut NodePrefs);
+
+impl ConfigSchema for Radio<'_> {
+    fn structure(&mut self, v: &mut dyn ConfigVisitor) {
+        let p = &mut *self.0;
+        v.def_f32("freq", &mut p.freq);
+        v.def_f32("bw", &mut p.bw);
+        v.def_u8("sf", &mut p.sf);
+        v.def_u8("cr", &mut p.cr);
+        v.def_u8("int_thr", &mut p.interference_threshold);
+        v.def_u8("rxgain", &mut p.rx_boost);
+        v.def_u8("fem_rxgain", &mut p.fem_rxgain);
+        v.def_i8("tx", &mut p.tx_power_dbm);
+        v.def_f32("af", &mut p.airtime_factor);
+        v.def_f32("rxdelay", &mut p.rx_delay_base);
+        v.def_f32("f_txdelay", &mut p.tx_delay_factor);
+        v.def_f32("d_txdelay", &mut p.direct_tx_delay_factor);
+        v.def_u8("hash_mode", &mut p.path_hash_mode);
+        v.def_u8("multi_ack", &mut p.multi_acks);
+    }
+}
+
+/// `gps{}`.
+struct Gps<'a>(&'a mut NodePrefs);
+
+impl ConfigSchema for Gps<'_> {
+    fn structure(&mut self, v: &mut dyn ConfigVisitor) {
+        let p = &mut *self.0;
+        v.def_u8("en", &mut p.gps_enabled);
+        v.def_u32("int", &mut p.gps_interval);
+        v.def_u8("adv_loc", &mut p.advert_loc_policy);
+    }
+}
+
+/// Which role's `zc{}` object to describe.
+#[derive(Clone, Copy)]
+enum ZcKind {
+    Companion,
+    Server,
+}
+
+/// `zc{}`: ZephCore's own settings; a common head, then the role's tail.
+struct Zc<'a>(&'a mut NodePrefs, ZcKind);
+
+impl ConfigSchema for Zc<'_> {
+    fn structure(&mut self, v: &mut dyn ConfigVisitor) {
+        let kind = self.1;
+        let p = &mut *self.0;
+        v.def_u8("leds_off", &mut p.leds_disabled);
+        v.def_u8("leds_radio", &mut p.leds_radio_mode);
+        v.def_u8("leds_hb", &mut p.leds_hb_mode);
+        v.def_u8("leds_brightness", &mut p.led_brightness);
+        v.def_u8("rx_dc", &mut p.rx_duty_cycle);
+        v.def_u8("mts", &mut p.meshtimesync);
+        v.def_u8("cad_auto", &mut p.cad_auto);
+        v.def_i8("cad_off", &mut p.cad_offset);
+        v.def_u8("cad_base", &mut p.cad_base);
+        v.def_u8("probe_int", &mut p.probe_interval);
+        v.def_u8("busycap", &mut p.cad_busycap);
+        v.def_blob("xsf", &mut p.extra_sf);
+        v.def_u8("disp_rot", &mut p.display_rotate);
+        v.def_u8("in_rot", &mut p.input_rotate);
+        v.def_u8("pwr_sav_set", &mut p.powersaving_set);
+        v.def_u32("gps_stby", &mut p.gps_standby_max);
+        match kind {
+            ZcKind::Companion => {
+                v.def_u8("ble_off", &mut p.ble_disabled);
+                v.def_u8("bright", &mut p.display_brightness);
+                v.def_u8("wake", &mut p.wake_on_msg);
+                v.def_u16("scr_off", &mut p.screen_off_secs);
+                v.def_u16("auto_off_mv", &mut p.auto_shutdown_mv);
+                v.def_u8("aoff_set", &mut p.auto_shutdown_set);
+                v.def_u8("vc_en", &mut p.v_contact_enabled);
+                v.def_u8("vc_flags", &mut p.v_contact_flags);
+                v.def_u16("vbat_mv", &mut p.v_battery_alert_mv);
+                v.def_f32("adc_mult", &mut p.adc_multiplier);
+                v.def_u8("pwr_sav_en", &mut p.powersaving_enabled);
+                v.def_f32("og_home", &mut p.offgrid_home_freq);
+            }
+            ZcKind::Server => {
+                v.def_f32("tz_offset", &mut p.tz_offset);
+                v.def_f32("backoff", &mut p.backoff_multiplier);
+                v.def_u32("disc_ts", &mut p.discovery_mod_timestamp);
+                v.def_u8("gps_set", &mut p.gps_enabled_set);
+            }
+        }
+    }
+}
+
+/// Upstream's `repeat{disable}` as the companion uses it (1 = not forwarding).
+struct RepeatDisable<'a>(&'a mut u8);
+
+impl ConfigSchema for RepeatDisable<'_> {
+    fn structure(&mut self, v: &mut dyn ConfigVisitor) {
+        v.def_u8("disable", self.0);
+    }
+}
+
+/// Companion `comp{}`.
+struct Comp<'a>(&'a mut NodePrefs);
+
+impl ConfigSchema for Comp<'_> {
+    fn structure(&mut self, v: &mut dyn ConfigVisitor) {
+        let p = &mut *self.0;
+        v.def_u8("auto_max", &mut p.autoadd_max_hops);
+        v.def_str("defs_nm", &mut p.default_scope_name);
+        v.def_blob("defs_key", &mut p.default_scope_key);
+        v.def_u32("pin", &mut p.ble_pin);
+        v.def_u8("buzz_q", &mut p.buzzer_quiet);
+        v.def_u8("auto_add", &mut p.autoadd_config);
+        v.def_u8("man_add", &mut p.manual_add_contacts);
+        v.def_u8("tel_base", &mut p.telemetry_mode_base);
+        v.def_u8("tel_loc", &mut p.telemetry_mode_loc);
+        v.def_u8("tel_env", &mut p.telemetry_mode_env);
+        v.def_f32("tz_offset", &mut p.tz_offset);
+    }
+}
+
+/// Companion `wifi{}`.
+struct Wifi<'a>(&'a mut NodePrefs);
+
+impl ConfigSchema for Wifi<'_> {
+    fn structure(&mut self, v: &mut dyn ConfigVisitor) {
+        let p = &mut *self.0;
+        v.def_str("ssid", &mut p.wifi_ssid);
+        v.def_str("pwd", &mut p.wifi_pwd);
+        v.def_u8("enabled", &mut p.wifi_enabled);
+    }
+}
+
+/// The companion root object. `repeat_disable` mirrors `client_repeat` (inverted).
+struct Companion<'a> {
+    p: &'a mut NodePrefs,
+    repeat_disable: u8,
+}
+
+impl ConfigSchema for Companion<'_> {
+    fn structure(&mut self, v: &mut dyn ConfigVisitor) {
+        let p = &mut *self.p;
+        v.def_str("name", &mut p.node_name);
+        v.def_f64("lat", &mut p.node_lat);
+        v.def_f64("lon", &mut p.node_lon);
+        v.def_object("radio", &mut Radio(&mut *p));
+        v.def_object("gps", &mut Gps(&mut *p));
+        v.def_object("repeat", &mut RepeatDisable(&mut self.repeat_disable));
+        v.def_object("comp", &mut Comp(&mut *p));
+        v.def_object("wifi", &mut Wifi(&mut *p));
+        v.def_object("zc", &mut Zc(&mut *p, ZcKind::Companion));
+    }
+}
+
+/// Server `repeat{}`.
+struct Repeat<'a>(&'a mut NodePrefs);
+
+impl ConfigSchema for Repeat<'_> {
+    fn structure(&mut self, v: &mut dyn ConfigVisitor) {
+        let p = &mut *self.0;
+        v.def_u8("disable", &mut p.disable_fwd);
+        v.def_u8("f_max", &mut p.flood_max);
+        v.def_u8("f_max_uns", &mut p.flood_max_unscoped);
+        v.def_u8("f_max_adv", &mut p.flood_max_advert);
+        v.def_u8("loop", &mut p.loop_detect);
+    }
+}
+
+/// Server `room{}`.
+struct Room<'a>(&'a mut NodePrefs);
+
+impl ConfigSchema for Room<'_> {
+    fn structure(&mut self, v: &mut dyn ConfigVisitor) {
+        v.def_u8("rd_only", &mut self.0.allow_read_only);
+    }
+}
+
+/// Server `power{}`.
+struct Power<'a>(&'a mut NodePrefs);
+
+impl ConfigSchema for Power<'_> {
+    fn structure(&mut self, v: &mut dyn ConfigVisitor) {
+        let p = &mut *self.0;
+        v.def_f32("adc_mult", &mut p.adc_multiplier);
+        v.def_u8("pwr_sav_en", &mut p.powersaving_enabled);
+    }
+}
+
+/// The server root object (repeater, room server).
+struct Server<'a>(&'a mut NodePrefs);
+
+impl ConfigSchema for Server<'_> {
+    fn structure(&mut self, v: &mut dyn ConfigVisitor) {
+        let p = &mut *self.0;
+        v.def_str("name", &mut p.node_name);
+        v.def_str("pass", &mut p.password);
+        v.def_str("guest", &mut p.guest_password);
+        v.def_str("owner", &mut p.owner_info);
+        v.def_u8("adv_int", &mut p.advert_interval);
+        v.def_u8("f_adv_int", &mut p.flood_advert_interval);
+        v.def_f64("lat", &mut p.node_lat);
+        v.def_f64("lon", &mut p.node_lon);
+        v.def_object("radio", &mut Radio(&mut *p));
+        v.def_object("gps", &mut Gps(&mut *p));
+        v.def_object("repeat", &mut Repeat(&mut *p));
+        v.def_object("room", &mut Room(&mut *p));
+        v.def_object("power", &mut Power(&mut *p));
+        v.def_object("zc", &mut Zc(&mut *p, ZcKind::Server));
+    }
+}
+
+/// Writes the companion `prefs.json` for `p` (`companionPrefsToJson`).
+///
+/// # Errors
+///
+/// [`ConfigError::Write`] if the sink refuses a write.
+pub fn companion_to_json<W: ConfigWrite + ?Sized>(
+    p: &NodePrefs,
+    w: &mut W,
+) -> Result<(), ConfigError> {
+    let mut copy = p.clone();
+    let repeat_disable = u8::from(copy.client_repeat == 0);
+    config::save(
+        &mut Companion {
+            p: &mut copy,
+            repeat_disable,
+        },
+        w,
+    )
+}
+
+/// Writes the server (repeater / room server) `prefs.json` for `p` (`serverPrefsToJson`).
+///
+/// # Errors
+///
+/// [`ConfigError::Write`] if the sink refuses a write.
+pub fn server_to_json<W: ConfigWrite + ?Sized>(
+    p: &NodePrefs,
+    w: &mut W,
+) -> Result<(), ConfigError> {
+    let mut copy = p.clone();
+    config::save(&mut Server(&mut copy), w)
+}
+
+/// Loads a companion `prefs.json` over `p` (`companionPrefsFromJson`).
+///
+/// Absent keys keep `p`'s value. On success the result is upgraded, radio-checked and sanitised;
+/// on error `p` is untouched.
+///
+/// # Errors
+///
+/// The [`ConfigError`] from the parser for malformed input.
+pub fn companion_from_json(
+    p: &mut NodePrefs,
+    mut data: &[u8],
+    build: &BuildDefaults,
+) -> Result<(), ConfigError> {
+    let mut t = p.clone();
+    // Clear the markers first so a file from before they existed is recognised.
+    t.auto_shutdown_set = 0;
+    t.powersaving_set = 0;
+    let mut schema = Companion {
+        repeat_disable: u8::from(t.client_repeat == 0),
+        p: &mut t,
+    };
+    config::load(&mut schema, &mut data)?;
+    let repeat_disable = schema.repeat_disable;
+    t.client_repeat = u8::from(repeat_disable == 0);
+    t.auto_shutdown_upgrade(build);
+    t.powersaving_upgrade(build);
+    t.fix_radio(build);
+    t.sanitize(build);
+    *p = t;
+    Ok(())
+}
+
+/// Loads a server `prefs.json` over `p` (`serverPrefsFromJson`).
+///
+/// A file without `zc.gps_set` was written when servers ran the GPS regardless of `gps.en`, so
+/// it is upgraded to GPS on once. On error `p` is untouched.
+///
+/// # Errors
+///
+/// The [`ConfigError`] from the parser for malformed input.
+pub fn server_from_json(
+    p: &mut NodePrefs,
+    mut data: &[u8],
+    build: &BuildDefaults,
+) -> Result<(), ConfigError> {
+    let mut t = p.clone();
+    t.gps_enabled_set = 0;
+    t.powersaving_set = 0;
+    config::load(&mut Server(&mut t), &mut data)?;
+    if t.gps_enabled_set == 0 {
+        t.gps_enabled = 1;
+        t.gps_enabled_set = 1;
+    }
+    t.powersaving_upgrade(build);
+    t.fix_radio(build);
+    t.sanitize(build);
+    *p = t;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::string::String;
+
+    use super::*;
+    use crate::prefs::golden::{self, build, companion_text, sample, server_text};
+    use crate::prefs::{cstr_bytes, set_cstr};
+
+    fn companion_defaults() -> NodePrefs {
+        NodePrefs::companion(&build())
+    }
+
+    fn load_companion(p: &mut NodePrefs, text: &str) -> Result<(), ConfigError> {
+        companion_from_json(p, text.as_bytes(), &build())
+    }
+
+    fn load_server(p: &mut NodePrefs, text: &str) -> Result<(), ConfigError> {
+        server_from_json(p, text.as_bytes(), &build())
+    }
+
+    // Goldens: ZephCore's own PrefsJson.cpp compiled on the host (see golden.rs).
+
+    #[test]
+    fn golden_defaults_companion_repeater_room() {
+        let b = build();
+        assert_eq!(
+            companion_text(&NodePrefs::companion(&b)),
+            golden::COMPANION_DEFAULT
+        );
+        assert_eq!(
+            server_text(&NodePrefs::repeater(&b)),
+            golden::REPEATER_DEFAULT
+        );
+        assert_eq!(server_text(&NodePrefs::room(&b)), golden::ROOM_DEFAULT);
+    }
+
+    #[test]
+    fn golden_every_field_off_default() {
+        assert_eq!(companion_text(&sample()), golden::COMPANION_SAMPLE);
+        assert_eq!(server_text(&sample()), golden::SERVER_SAMPLE);
+    }
+
+    #[test]
+    fn golden_escapes_utf8_and_odd_floats() {
+        let mut p = sample();
+        set_cstr(&mut p.node_name, "A \"q\" \\b \u{1F4E1}");
+        set_cstr(&mut p.owner_info, "line1\nline2\r\"x\"");
+        set_cstr(&mut p.wifi_pwd, "p\"w\\d");
+        p.tz_offset = 5.75;
+        p.freq = 2450.12;
+        p.bw = 7.8;
+        p.node_lat = -33.8688;
+        p.node_lon = 151.2093;
+        assert_eq!(companion_text(&p), golden::COMPANION_ODD);
+        assert_eq!(server_text(&p), golden::SERVER_ODD);
+    }
+
+    /// UNIT-PJSON-001
+    #[test]
+    fn pjson_001_companion_roundtrip() {
+        let p = sample();
+        let text = companion_text(&p);
+        let mut q = companion_defaults();
+        load_companion(&mut q, &text).unwrap();
+        assert_eq!(companion_text(&q), text);
+        assert_eq!(q.led_brightness, 42);
+        assert_eq!(q.offgrid_home_freq, 869.618);
+        assert_eq!(q.client_repeat, 1);
+        assert_eq!(cstr_bytes(&q.default_scope_name), b"#hu");
+        assert_eq!(q.default_scope_key[15], 16);
+        assert_eq!(q.auto_shutdown_mv, 3300);
+    }
+
+    /// UNIT-PJSON-002
+    #[test]
+    fn pjson_002_server_roundtrip() {
+        let mut p = sample();
+        p.gps_enabled_set = 1; // the loader upgrades a file without the marker once
+        let text = server_text(&p);
+        let mut q = NodePrefs::repeater(&build());
+        load_server(&mut q, &text).unwrap();
+        assert_eq!(server_text(&q), text);
+        assert_eq!(q.led_brightness, 42);
+        assert_eq!(cstr_bytes(&q.owner_info), b"owner info");
+        assert_eq!(q.tz_offset, -5.0);
+    }
+
+    /// UNIT-PJSON-003
+    #[test]
+    fn pjson_003_upstream_v117_file() {
+        let file = "{name:\"Up\",lat:1.5,lon:2.5,radio:{freq:869.6180,bw:62.5000,sf:8,cr:5,cad:1,\
+            int_thr:0,rxgain:1,fem_rxgain:0,fem_txgain:0,tx:20,af:9.0000,rxdelay:0,\
+            f_txdelay:0.5000,d_txdelay:0.3000,agc_int:0,hash_mode:1,multi_ack:0},\
+            gps:{en:0,int:300,adv_loc:0},repeat:{disable:0},comp:{auto_max:3,defs_nm:\"\",\
+            defs_key:\"000102030405060708090A0B0C0D0E0F\",pin:0,buzz_q:1,vibe_q:0,auto_add:0,\
+            man_add:0,tel_base:0,tel_loc:0,tel_env:0,tz_offset:2},custom:{},\
+            wifi:{ssid:\"x\",pwd:\"y\",enabled:1}}";
+        let d = companion_defaults();
+        let mut q = companion_defaults();
+        load_companion(&mut q, file).unwrap();
+        assert_eq!(cstr_bytes(&q.node_name), b"Up");
+        assert!(q.sf == 8 && q.tx_power_dbm == 20 && q.freq == 869.618 && q.bw == 62.5);
+        assert_eq!(q.client_repeat, 1);
+        assert!(q.autoadd_max_hops == 3 && q.buzzer_quiet == 1 && q.tz_offset == 2.0);
+        assert_eq!(q.default_scope_key[15], 0x0F);
+        assert_eq!(cstr_bytes(&q.wifi_ssid), b"x");
+        assert_eq!(cstr_bytes(&q.wifi_pwd), b"y");
+        // No "zc" object: ZephCore's own fields keep their defaults.
+        assert!(q.cad_auto == d.cad_auto && q.probe_interval == d.probe_interval);
+        assert_eq!(q.wake_on_msg, d.wake_on_msg);
+    }
+
+    /// UNIT-PJSON-004
+    #[test]
+    fn pjson_004_broken_file_leaves_prefs_untouched() {
+        for text in ["{name:\"x\"", "{radio:{sf:9}", "name:\"x\"}", "{na-me:1}"] {
+            let mut q = sample();
+            let before = q.clone();
+            assert!(load_companion(&mut q, text).is_err(), "accepted: {text}");
+            assert_eq!(q, before, "{text}");
+            assert!(load_server(&mut q, text).is_err(), "accepted: {text}");
+            assert_eq!(q, before, "{text}");
+        }
+        let mut q = sample();
+        q.gps_enabled_set = 1;
+        let before = server_text(&q);
+        load_server(&mut q, "{}").unwrap();
+        assert_eq!(server_text(&q), before);
+    }
+
+    /// UNIT-PJSON-005
+    #[test]
+    fn pjson_005_strings_roundtrip() {
+        let mut p = sample();
+        set_cstr(&mut p.node_name, "A \"q\" \\b \u{1F4E1}");
+        set_cstr(&mut p.owner_info, "line1\nline2\r\"x\"");
+        set_cstr(&mut p.wifi_pwd, "p\"w\\d");
+        let mut q = NodePrefs::repeater(&build());
+        load_server(&mut q, &server_text(&p)).unwrap();
+        assert_eq!(cstr_bytes(&q.node_name), cstr_bytes(&p.node_name));
+        assert_eq!(cstr_bytes(&q.owner_info), cstr_bytes(&p.owner_info));
+        let mut r = companion_defaults();
+        load_companion(&mut r, &companion_text(&p)).unwrap();
+        assert_eq!(cstr_bytes(&r.wifi_pwd), cstr_bytes(&p.wifi_pwd));
+    }
+
+    /// UNIT-PJSON-006
+    #[test]
+    fn pjson_006_radio_floats_survive_four_decimals() {
+        let freqs = [
+            433.175_f32,
+            433.875,
+            868.1,
+            869.4125,
+            869.525,
+            869.618,
+            902.125,
+            915.0,
+            916.575,
+            918.25,
+            923.2,
+            2400.0,
+            2450.12,
+        ];
+        let bws = [
+            7.8_f32, 10.4, 15.6, 20.8, 31.25, 41.7, 62.5, 125.0, 250.0, 500.0,
+        ];
+        for f in freqs {
+            for bw in bws {
+                let mut p = sample();
+                p.freq = f;
+                p.bw = bw;
+                let mut q = companion_defaults();
+                load_companion(&mut q, &companion_text(&p)).unwrap();
+                assert!(
+                    q.freq == f && q.bw == bw,
+                    "freq {f} bw {bw} -> {} {}",
+                    q.freq,
+                    q.bw
+                );
+            }
+        }
+    }
+
+    /// UNIT-PJSON-007
+    #[test]
+    fn pjson_007_implausible_radio_falls_back() {
+        let mut q = NodePrefs::repeater(&build());
+        load_server(
+            &mut q,
+            "{name:\"Z\",radio:{freq:5000,sf:9,tx:14},gps:{int:900}}",
+        )
+        .unwrap();
+        assert_eq!(q.freq, crate::prefs::DEFAULT_FREQ_MHZ);
+        assert_eq!(q.sf, crate::prefs::DEFAULT_SPREADING_FACTOR);
+        assert_eq!(q.tx_power_dbm, build().tx_power_dbm);
+        assert_eq!(cstr_bytes(&q.node_name), b"Z");
+        assert_eq!(q.gps_interval, 900);
+    }
+
+    /// UNIT-PJSON-008
+    #[test]
+    fn pjson_008_server_gps_upgrade_once() {
+        let mut q = companion_defaults();
+        load_server(&mut q, "{name:\"R\",gps:{en:0,int:172800}}").unwrap();
+        assert!(q.gps_enabled == 1 && q.gps_enabled_set == 1);
+
+        // `gps off` after the upgrade is saved with the marker, so it holds.
+        q.gps_enabled = 0;
+        let text = server_text(&q);
+        let mut r = companion_defaults();
+        r.gps_enabled = 1;
+        load_server(&mut r, &text).unwrap();
+        assert!(r.gps_enabled == 0 && r.gps_enabled_set == 1);
+
+        // The companion has no such history: its gps.en is taken as written.
+        let mut c = companion_defaults();
+        c.gps_enabled = 1;
+        load_companion(&mut c, "{name:\"C\",gps:{en:0}}").unwrap();
+        assert_eq!(c.gps_enabled, 0);
+    }
+
+    /// UNIT-PJSON-009
+    #[test]
+    fn pjson_009_quarter_hour_timezone() {
+        let mut p = sample();
+        p.tz_offset = 5.75;
+        let mut q = companion_defaults();
+        load_companion(&mut q, &companion_text(&p)).unwrap();
+        assert_eq!(q.tz_offset, 5.75);
+        p.tz_offset = -9.5;
+        let mut q = companion_defaults();
+        load_server(&mut q, &server_text(&p)).unwrap();
+        assert_eq!(q.tz_offset, -9.5);
+        // Upstream v1.18+ writes the float with four decimals.
+        let mut q = companion_defaults();
+        load_companion(&mut q, "{comp:{tz_offset:5.5000}}").unwrap();
+        assert_eq!(q.tz_offset, 5.5);
+        // Out of range and non-quarter values are sanitised.
+        load_companion(&mut q, "{comp:{tz_offset:20}}").unwrap();
+        assert_eq!(q.tz_offset, 0.0);
+        load_companion(&mut q, "{comp:{tz_offset:1.1}}").unwrap();
+        assert_eq!(q.tz_offset, 1.0);
+    }
+
+    #[test]
+    fn load_sanitises_values_off_flash() {
+        let mut q = companion_defaults();
+        load_companion(
+            &mut q,
+            "{lat:123,radio:{cr:99,tx:100,af:50},gps:{adv_loc:9,int:3},comp:{pin:1234567,\
+             tel_base:7},zc:{leds_brightness:200,cad_off:50,probe_int:3,wake:7,auto_off_mv:100}}",
+        )
+        .unwrap();
+        assert_eq!(q.node_lat, 0.0);
+        assert_eq!(q.cr, 8);
+        assert_eq!(q.tx_power_dbm, 30);
+        assert_eq!(q.airtime_factor, 9.0);
+        assert_eq!(q.advert_loc_policy, 0);
+        assert_eq!(q.gps_interval, 10);
+        assert_eq!(q.ble_pin, 0);
+        assert_eq!(q.telemetry_mode_base, 0);
+        assert_eq!(q.led_brightness, 100);
+        assert_eq!(q.cad_offset, 0);
+        assert_eq!(q.probe_interval, 10);
+        assert_eq!(q.wake_on_msg, 1);
+        assert_eq!(q.auto_shutdown_mv, 3200);
+    }
+
+    #[test]
+    fn old_default_auto_shutdown_migrates_once() {
+        // 3300 mV without the marker is the pre-2026-09-25 default.
+        let mut q = companion_defaults();
+        load_companion(&mut q, "{zc:{auto_off_mv:3300}}").unwrap();
+        assert_eq!((q.auto_shutdown_mv, q.auto_shutdown_set), (3200, 1));
+        // With the marker it was a choice.
+        let mut q = companion_defaults();
+        load_companion(&mut q, "{zc:{auto_off_mv:3300,aoff_set:1}}").unwrap();
+        assert_eq!(q.auto_shutdown_mv, 3300);
+    }
+
+    #[test]
+    fn repeat_disable_maps_to_client_repeat() {
+        let mut q = companion_defaults();
+        load_companion(&mut q, "{repeat:{disable:0}}").unwrap();
+        assert_eq!(q.client_repeat, 1);
+        load_companion(&mut q, "{repeat:{disable:1}}").unwrap();
+        assert_eq!(q.client_repeat, 0);
+        // Absent key keeps the current value.
+        q.client_repeat = 1;
+        load_companion(&mut q, "{name:\"x\"}").unwrap();
+        assert_eq!(q.client_repeat, 1);
+    }
+
+    #[test]
+    fn worst_case_file_fits_the_buffer() {
+        let mut p = sample();
+        for f in [
+            &mut p.node_name[..],
+            &mut p.password,
+            &mut p.guest_password,
+            &mut p.owner_info,
+            &mut p.default_scope_name,
+            &mut p.wifi_ssid,
+            &mut p.wifi_pwd,
+        ] {
+            let n = f.len() - 1;
+            f[..n].fill(b'"');
+            f[n] = 0;
+        }
+        p.node_lat = -89.123456;
+        p.node_lon = -179.123456;
+        for f in [
+            &mut p.airtime_factor,
+            &mut p.rx_delay_base,
+            &mut p.tx_delay_factor,
+            &mut p.direct_tx_delay_factor,
+            &mut p.backoff_multiplier,
+            &mut p.freq,
+            &mut p.bw,
+            &mut p.adc_multiplier,
+            &mut p.tz_offset,
+            &mut p.offgrid_home_freq,
+        ] {
+            *f = -4_294_967_000.0;
+        }
+        p.ble_pin = u32::MAX;
+        p.gps_interval = u32::MAX;
+        p.gps_standby_max = u32::MAX;
+        p.discovery_mod_timestamp = u32::MAX;
+        p.screen_off_secs = u16::MAX;
+        p.auto_shutdown_mv = u16::MAX;
+        p.v_battery_alert_mv = u16::MAX;
+        for text in [companion_text(&p), server_text(&p)] {
+            assert!(text.len() + 256 < PREFS_JSON_MAX, "{} bytes", text.len());
+        }
+    }
+
+    #[test]
+    fn corrupt_input_never_panics() {
+        // Deterministic xorshift garbage and byte-flipped real files.
+        let mut x = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let seeds = [
+            golden::COMPANION_SAMPLE,
+            golden::SERVER_SAMPLE,
+            golden::COMPANION_ODD,
+        ];
+        for round in 0..400 {
+            let mut data: std::vec::Vec<u8> = if round % 2 == 0 {
+                seeds[round % 3].as_bytes().to_vec()
+            } else {
+                (0..(next() % 300))
+                    .map(|_| next().to_le_bytes()[0])
+                    .collect()
+            };
+            if round % 2 == 0 && !data.is_empty() {
+                for _ in 0..(next() % 6) {
+                    let i = usize::try_from(next()).unwrap() % data.len();
+                    data[i] = next().to_le_bytes()[1];
+                }
+                let cut = usize::try_from(next()).unwrap() % (data.len() + 1);
+                data.truncate(cut);
+            }
+            let mut c = companion_defaults();
+            let mut s = NodePrefs::repeater(&build());
+            let _ = companion_from_json(&mut c, &data, &build());
+            let _ = server_from_json(&mut s, &data, &build());
+            // Whatever loaded must still serialise.
+            let _: String = companion_text(&c);
+            let _: String = server_text(&s);
+        }
+    }
+}

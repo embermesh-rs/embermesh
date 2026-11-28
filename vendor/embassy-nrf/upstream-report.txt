@@ -1,0 +1,40 @@
+Title: embassy-nrf 0.11.0 (nRF54L): GRTC time driver uses CC[11], which is shared with the MPSL GRTC channels
+
+Summary
+-------
+On nRF54L (`_grtc`), src/time_driver.rs sets
+
+    const TIME_DRIVER_CC_N: usize = if cfg!(feature = "_grtc") { 11 } else { 0 };
+
+so the time driver arms its alarm on GRTC compare channel 11. Nordic's MPSL library
+(nrf-mpsl, nrf-sdc) owns GRTC_CH7..CH11 and takes those channels through
+`nrf_mpsl::Peripherals` (grtc_ch7 .. grtc_ch11). An application that runs BLE through
+MPSL and the embassy time driver therefore has two owners for CC[11]. Whichever writes
+last wins, and the other side's alarm is lost or fires at the wrong time.
+
+Reproduction
+------------
+Not yet reproduced on hardware. The collision is read from the MPSL peripheral set: any
+nRF54L firmware that starts the MPSL controller and uses embassy-time (`Timer::after`,
+executor alarms) should show it on CC[11].
+
+Proposed fix (what EmberMesh carries, see PATCHES.md)
+-----------------------------------------------------
+    const TIME_DRIVER_CC_N: usize = 0;
+
+The nRF52 path (RTC1, no `_grtc`) already used 0 and is unchanged. The time driver never
+writes INTERVAL, so CC[0]'s periodic mode is never armed.
+
+Trade-off to decide upstream
+----------------------------
+The comment in time_driver.rs picks CC[11] so that CC[0] stays free for PPI-driven
+periodic events. Moving the driver to CC[0] takes that channel away from such users.
+A better upstream fix may be to make the time-driver compare channel a configuration
+option (for example a feature or a `Config` field) with a default that does not collide
+with the MPSL set, or to document the reserved GRTC channels. We would accept either.
+
+Environment
+-----------
+embassy-nrf 0.11.0 (crates.io), nRF54L15 (XIAO nRF54L15), nrf-mpsl 0.4.0, nrf-sdc 0.4.0.
+The fix is a one-line constant change. The nRF54L build and runtime check are pending
+(P7 U4 bring-up).

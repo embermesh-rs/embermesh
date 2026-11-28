@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["embermesh", "em-radio", "em-app", "em-host", "em-conformance"]
+# fw-nrf and fw-esp are separate firmware workspaces (different targets and,
+# for fw-esp, a different toolchain), so they are not members here.
+exclude = ["fw-nrf", "fw-esp"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.97"
+
+# Vendored littlefs2 0.8.1 with one change: `Config::disk_version`, because upstream pins disk
+# version 2.0 and cannot mount a Zephyr (2.1) volume. Shared with the s4-lfs spike and fw-nrf.
+[patch.crates-io]
+littlefs2 = { path = "vendor/littlefs2" }
+# Vendored curve25519-dalek 5.0.0: scalar mul/reduce share `montgomery_mul` (P7b, D172). See its PATCHES.md.
+curve25519-dalek = { path = "../ember-meshcore/vendor/curve25519-dalek" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = "warn"

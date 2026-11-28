@@ -1,0 +1,1726 @@
+//! Driver tests against a register-level fake SX126x.
+
+extern crate std;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::vec::Vec;
+
+use core::convert::Infallible;
+use embassy_futures::block_on;
+use embedded_hal::digital::{ErrorType, OutputPin};
+use embedded_hal_async::delay::DelayNs;
+use embedded_hal_async::digital::Wait;
+use embedded_hal_async::spi::{self, Operation, SpiDevice};
+
+use super::regs::*;
+use super::*;
+use crate::timing::preamble_len_for_sf;
+use crate::types::Tcxo;
+
+#[derive(Default)]
+struct Fake {
+    log: Vec<Vec<u8>>,
+    regs: HashMap<u16, u8>,
+    status: u8,
+    irq: u16,
+    rx_len: u8,
+    rx_offset: u8,
+    pkt: [u8; 3],
+    /// Status bytes for the next packet/buffer-status reads, then `GOOD_STATUS`.
+    status_q: Vec<u8>,
+    /// Packet status for the next reads of GetPacketStatus, then `pkt`.
+    pkt_q: Vec<[u8; 3]>,
+    buffer: Vec<u8>,
+    device_errors: u16,
+    device_errors_after_cal: u16,
+    rssi_raw: u8,
+    busy_stuck: bool,
+    /// BUSY level: high while the chip sleeps. Cleared by a bare NSS edge or by waiting.
+    busy_high: bool,
+    /// The next SPI transaction finds the chip asleep: its NSS edge aborts duty cycle (status
+    /// STBY_RC) and BUSY rises for the wake.
+    sleep_race: bool,
+    /// The chip is cycling on its own (SetRxDutyCycle issued, nothing stopped it since): it may
+    /// sleep at any moment, so a BUSY wait while this is set would stall to the next RX window.
+    dc_running: bool,
+    /// BUSY waits made while `dc_running`.
+    stalls: u32,
+    /// The next 3-byte GetIrqStatus answers this status byte with raw IRQ 0xFFFF (a waking chip).
+    garbage_status: Option<u8>,
+    /// The last SetRxTxFallbackMode argument: where the chip lands after an RX ends by itself.
+    fallback: u8,
+    cad_result: Option<bool>,
+    /// Raised on SetCad in place of CAD_DONE (a DIO1 edge with no result).
+    cad_stray_irq: u16,
+    reset_log: Vec<bool>,
+    rx_en_log: Vec<bool>,
+}
+
+/// Opcodes that only read: the set allowed before identification.
+const READ_ONLY_OPCODES: [u8; 8] = [
+    READ_REGISTER,
+    READ_BUFFER,
+    GET_STATUS,
+    GET_IRQ_STATUS,
+    GET_RSSI_INST,
+    GET_RX_BUFFER_STATUS,
+    GET_PACKET_STATUS,
+    GET_DEVICE_ERRORS,
+];
+
+/// STBY_RC (2) with "data available" (2).
+const GOOD_STATUS: u8 = 0x24;
+
+type Shared = Rc<RefCell<Fake>>;
+
+impl Fake {
+    fn sx1262() -> Shared {
+        let mut f = Fake {
+            status: 0x22, // STBY_RC
+            buffer: std::vec![0u8; 256],
+            ..Default::default()
+        };
+        for (i, b) in b"SX1261 V2D 2D02\0".iter().enumerate() {
+            f.regs.insert(REG_VERSION_STRING + i as u16, *b);
+        }
+        f.regs.insert(REG_LORA_RX_HEADER_CRC, LORA_RX_HEADER_CRC_ON);
+        Rc::new(RefCell::new(f))
+    }
+
+    fn next_status(&mut self) -> u8 {
+        if self.status_q.is_empty() {
+            GOOD_STATUS
+        } else {
+            self.status_q.remove(0)
+        }
+    }
+
+    fn respond(&mut self, w: &[u8], buf: &mut [u8]) {
+        match w[0] {
+            GET_STATUS => buf[0] = self.status,
+            READ_REGISTER => {
+                let addr = u16::from_be_bytes([w[1], w[2]]);
+                for (i, b) in buf.iter_mut().enumerate() {
+                    *b = *self.regs.get(&(addr + i as u16)).unwrap_or(&0);
+                }
+            }
+            GET_IRQ_STATUS if buf.len() == 3 => {
+                if let Some(g) = self.garbage_status.take() {
+                    buf.copy_from_slice(&[g, 0xFF, 0xFF]);
+                    return;
+                }
+                buf[0] = self.status;
+                buf[1..].copy_from_slice(&self.irq.to_be_bytes());
+            }
+            GET_IRQ_STATUS => buf.copy_from_slice(&self.irq.to_be_bytes()),
+            GET_RX_BUFFER_STATUS => {
+                buf[0] = self.next_status();
+                buf[1..].copy_from_slice(&[self.rx_len, self.rx_offset]);
+            }
+            GET_PACKET_STATUS => {
+                buf[0] = self.next_status();
+                let pkt = if self.pkt_q.is_empty() {
+                    self.pkt
+                } else {
+                    self.pkt_q.remove(0)
+                };
+                buf[1..].copy_from_slice(&pkt);
+            }
+            GET_DEVICE_ERRORS => buf.copy_from_slice(&self.device_errors.to_be_bytes()),
+            GET_RSSI_INST => buf[0] = self.rssi_raw,
+            READ_BUFFER => {
+                let off = usize::from(w[1]);
+                buf.copy_from_slice(&self.buffer[off..off + buf.len()]);
+            }
+            op => panic!("read for unexpected opcode {op:#04x}"),
+        }
+    }
+
+    fn apply(&mut self, w: &[u8]) {
+        if w == [GET_STATUS, 0x00] || w[0] == SET_STANDBY || w[0] == SET_SLEEP || w[0] == SET_RX {
+            self.dc_running = false;
+        }
+        if w == [SET_STANDBY, STANDBY_RC] {
+            self.busy_high = false;
+        }
+        if w == [GET_STATUS, 0x00] {
+            // Bare NSS edge: wakes a sleeping chip into STBY_RC.
+            self.busy_high = false;
+            self.status = 0x22;
+        }
+        match w[0] {
+            SET_STANDBY => self.status = 0x22,
+            SET_RX_TX_FALLBACK_MODE => self.fallback = w[1],
+            SET_RX_DUTY_CYCLE => {
+                self.status = 0x52;
+                self.dc_running = true;
+            }
+            WRITE_REGISTER => {
+                let addr = u16::from_be_bytes([w[1], w[2]]);
+                for (i, b) in w[3..].iter().enumerate() {
+                    self.regs.insert(addr + i as u16, *b);
+                }
+            }
+            CLEAR_IRQ_STATUS => self.irq &= !u16::from_be_bytes([w[1], w[2]]),
+            CLEAR_DEVICE_ERRORS => self.device_errors = 0,
+            CALIBRATE => self.device_errors |= self.device_errors_after_cal,
+            WRITE_BUFFER => {
+                let off = usize::from(w[1]);
+                self.buffer[off..off + w.len() - 2].copy_from_slice(&w[2..]);
+            }
+            SET_CAD => {
+                self.irq |= self.cad_stray_irq;
+                if let Some(det) = self.cad_result {
+                    self.irq |= IRQ_CAD_DONE | if det { IRQ_CAD_DETECTED } else { 0 };
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The status byte of a chip whose RX just ended by itself (RX_DONE, CRC_ERR or TIMEOUT): the
+    /// configured fallback mode (bits 6:4) with command status 2, data available.
+    fn status_after_rx_ends(&self) -> u8 {
+        self.fallback | 0x04
+    }
+
+    fn opcodes(&self) -> Vec<u8> {
+        self.log.iter().map(|w| w[0]).collect()
+    }
+
+    fn find(&self, op: u8) -> Option<Vec<u8>> {
+        self.log.iter().rev().find(|w| w[0] == op).cloned()
+    }
+
+    fn reg(&self, addr: u16) -> u8 {
+        *self.regs.get(&addr).unwrap_or(&0)
+    }
+}
+
+struct Spi(Shared);
+
+impl spi::ErrorType for Spi {
+    type Error = Infallible;
+}
+
+impl SpiDevice for Spi {
+    async fn transaction(&mut self, ops: &mut [Operation<'_, u8>]) -> Result<(), Infallible> {
+        let mut f = self.0.borrow_mut();
+        if core::mem::take(&mut f.sleep_race) {
+            f.status = 0x22;
+            f.busy_high = true;
+        }
+        let mut w = Vec::new();
+        for op in ops.iter_mut() {
+            match op {
+                Operation::Write(b) => w.extend_from_slice(b),
+                Operation::Read(buf) => f.respond(&w, buf),
+                Operation::DelayNs(_) => {}
+                _ => panic!("unexpected SPI operation"),
+            }
+        }
+        f.apply(&w);
+        f.log.push(w);
+        Ok(())
+    }
+}
+
+struct Busy(Shared);
+struct Dio1(Shared);
+struct Out(Shared, bool);
+struct NoDelay;
+
+impl ErrorType for Busy {
+    type Error = Infallible;
+}
+impl ErrorType for Dio1 {
+    type Error = Infallible;
+}
+impl ErrorType for Out {
+    type Error = Infallible;
+}
+
+async fn pending() -> Result<(), Infallible> {
+    core::future::pending().await
+}
+
+impl Wait for Busy {
+    async fn wait_for_high(&mut self) -> Result<(), Infallible> {
+        pending().await
+    }
+    async fn wait_for_low(&mut self) -> Result<(), Infallible> {
+        if self.0.borrow().busy_stuck {
+            pending().await
+        } else {
+            // The chip finishes waking while we wait.
+            let mut f = self.0.borrow_mut();
+            f.busy_high = false;
+            if f.dc_running {
+                f.stalls += 1;
+            }
+            drop(f);
+            Ok(())
+        }
+    }
+    async fn wait_for_rising_edge(&mut self) -> Result<(), Infallible> {
+        pending().await
+    }
+    async fn wait_for_falling_edge(&mut self) -> Result<(), Infallible> {
+        pending().await
+    }
+    async fn wait_for_any_edge(&mut self) -> Result<(), Infallible> {
+        pending().await
+    }
+}
+
+impl embedded_hal::digital::InputPin for Busy {
+    fn is_high(&mut self) -> Result<bool, Infallible> {
+        let f = self.0.borrow();
+        Ok(f.busy_high || f.busy_stuck)
+    }
+    fn is_low(&mut self) -> Result<bool, Infallible> {
+        self.is_high().map(|h| !h)
+    }
+}
+
+impl Wait for Dio1 {
+    async fn wait_for_high(&mut self) -> Result<(), Infallible> {
+        if self.0.borrow().irq & DIO1_MASK != 0 {
+            Ok(())
+        } else {
+            pending().await
+        }
+    }
+    async fn wait_for_low(&mut self) -> Result<(), Infallible> {
+        pending().await
+    }
+    async fn wait_for_rising_edge(&mut self) -> Result<(), Infallible> {
+        pending().await
+    }
+    async fn wait_for_falling_edge(&mut self) -> Result<(), Infallible> {
+        pending().await
+    }
+    async fn wait_for_any_edge(&mut self) -> Result<(), Infallible> {
+        pending().await
+    }
+}
+
+impl OutputPin for Out {
+    fn set_low(&mut self) -> Result<(), Infallible> {
+        self.log(false);
+        Ok(())
+    }
+    fn set_high(&mut self) -> Result<(), Infallible> {
+        self.log(true);
+        Ok(())
+    }
+}
+
+impl Out {
+    fn log(&self, v: bool) {
+        let mut f = self.0.borrow_mut();
+        if self.1 {
+            f.reset_log.push(v);
+        } else {
+            f.rx_en_log.push(v);
+        }
+    }
+}
+
+impl DelayNs for NoDelay {
+    async fn delay_ns(&mut self, _ns: u32) {}
+}
+
+type Dut = Sx126x<Spi, Busy, Dio1, Out, Out, NoPin, NoDelay>;
+
+fn dut(f: &Shared) -> Dut {
+    Sx126x::new(
+        Spi(f.clone()),
+        Sx126xPins {
+            busy: Busy(f.clone()),
+            dio1: Dio1(f.clone()),
+            reset: Out(f.clone(), true),
+            rx_en: Some(Out(f.clone(), false)),
+            tx_en: None,
+        },
+        NoDelay,
+        LoraChipKind::Sx1262,
+    )
+}
+
+const HW: LoraHwCaps = LoraHwCaps {
+    chip: LoraChipKind::Sx1262,
+    tcxo: Some(Tcxo {
+        mv: 1800,
+        startup_us: 5000,
+    }),
+    dio2_rf_switch: true,
+    rx_tx_enable_pins: true,
+    max_power_dbm: 22,
+    regulator_dcdc: true,
+};
+
+fn modem() -> ModemConfig {
+    ModemConfig {
+        freq_hz: 869_618_000,
+        bw_hz: 62_500,
+        sf: 8,
+        cr: 5,
+        tx_power_dbm: 22,
+        sync_word: 0x12,
+        preamble_len: preamble_len_for_sf(8),
+    }
+}
+
+fn ready(f: &Shared) -> Dut {
+    let mut d = dut(f);
+    block_on(d.probe()).unwrap();
+    block_on(d.init(&HW)).unwrap();
+    block_on(d.configure(&modem())).unwrap();
+    f.borrow_mut().log.clear();
+    d
+}
+
+#[test]
+fn probe_identifies_without_writing() {
+    let f = Fake::sx1262();
+    let mut d = dut(&f);
+    let info = block_on(d.probe()).unwrap();
+    assert_eq!(
+        info,
+        ChipInfo {
+            kind: LoraChipKind::Sx1262,
+            version: 0x2D02
+        }
+    );
+    assert_eq!(f.borrow().reset_log, [false, true]);
+    for op in f.borrow().opcodes() {
+        assert!(
+            READ_ONLY_OPCODES.contains(&op),
+            "write opcode {op:#04x} during probe"
+        );
+    }
+    assert_eq!(d.mode(), Mode::Standby);
+    assert_eq!(d.info(), Some(info));
+}
+
+#[test]
+fn probe_rejects_absent_chip_without_writing() {
+    for (status, fill) in [(0x00u8, 0x00u8), (0xFF, 0xFF), (0x22, 0x00)] {
+        let f = Fake::sx1262();
+        f.borrow_mut().status = status;
+        for i in 0..16 {
+            f.borrow_mut().regs.insert(REG_VERSION_STRING + i, fill);
+        }
+        let mut d = dut(&f);
+        let err = block_on(d.probe()).unwrap_err();
+        assert!(matches!(err, Error::NotFound { .. }), "{err:?}");
+        for op in f.borrow().opcodes() {
+            assert!(READ_ONLY_OPCODES.contains(&op));
+        }
+        // Nothing else is allowed to talk to it afterwards.
+        f.borrow_mut().log.clear();
+        assert_eq!(block_on(d.init(&HW)), Err(Error::NotProbed));
+        assert_eq!(block_on(d.standby()), Err(Error::NotProbed));
+        assert_eq!(block_on(d.take_irq()), Err(Error::NotProbed));
+        assert!(f.borrow().log.is_empty());
+    }
+}
+
+#[test]
+fn probe_rejects_bad_mode_with_good_string() {
+    let f = Fake::sx1262();
+    f.borrow_mut().status = 0x70;
+    let mut d = dut(&f);
+    assert!(matches!(
+        block_on(d.probe()),
+        Err(Error::NotFound { status: 0x70, .. })
+    ));
+}
+
+#[test]
+fn probe_unsupported_kind() {
+    let f = Fake::sx1262();
+    let mut d = Sx126x::new(
+        Spi(f.clone()),
+        Sx126xPins::<_, _, _, NoPin, NoPin> {
+            busy: Busy(f.clone()),
+            dio1: Dio1(f.clone()),
+            reset: Out(f.clone(), true),
+            rx_en: None,
+            tx_en: None,
+        },
+        NoDelay,
+        LoraChipKind::Lr2021,
+    );
+    assert_eq!(
+        block_on(d.probe()),
+        Err(Error::Unsupported(LoraChipKind::Lr2021))
+    );
+    assert!(f.borrow().log.is_empty());
+    assert!(f.borrow().reset_log.is_empty());
+}
+
+#[test]
+fn busy_stuck_times_out() {
+    let f = Fake::sx1262();
+    f.borrow_mut().busy_stuck = true;
+    let mut d = dut(&f);
+    assert_eq!(block_on(d.probe()), Err(Error::BusyTimeout));
+    assert!(f.borrow().log.is_empty());
+}
+
+#[test]
+fn init_sequence() {
+    let f = Fake::sx1262();
+    let mut d = dut(&f);
+    block_on(d.probe()).unwrap();
+    f.borrow_mut().device_errors = ERR_XOSC_START; // set at POR on TCXO boards
+    block_on(d.init(&HW)).unwrap();
+    let fk = f.borrow();
+    let ops = fk.opcodes();
+    let pos = |op| ops.iter().position(|&o| o == op).unwrap();
+    assert!(pos(SET_STANDBY) < pos(SET_REGULATOR_MODE));
+    assert!(pos(CLEAR_DEVICE_ERRORS) < pos(SET_DIO3_AS_TCXO_CTRL));
+    assert!(pos(SET_DIO3_AS_TCXO_CTRL) < pos(CALIBRATE));
+    assert_eq!(
+        fk.find(SET_REGULATOR_MODE).unwrap(),
+        [SET_REGULATOR_MODE, REGULATOR_DCDC]
+    );
+    // 1.8 V, 5000 µs = 320 steps.
+    assert_eq!(
+        fk.find(SET_DIO3_AS_TCXO_CTRL).unwrap(),
+        [SET_DIO3_AS_TCXO_CTRL, 0x02, 0x00, 0x01, 0x40]
+    );
+    assert_eq!(
+        fk.find(SET_DIO2_AS_RF_SWITCH_CTRL).unwrap(),
+        [SET_DIO2_AS_RF_SWITCH_CTRL, 1]
+    );
+    assert_eq!(
+        fk.find(SET_RX_TX_FALLBACK_MODE).unwrap(),
+        [SET_RX_TX_FALLBACK_MODE, FALLBACK_FS]
+    );
+    let irq = fk.find(SET_DIO_IRQ_PARAMS).unwrap();
+    assert_eq!(u16::from_be_bytes([irq[1], irq[2]]), IRQ_MASK);
+    assert_eq!(u16::from_be_bytes([irq[3], irq[4]]), DIO1_MASK);
+    assert_eq!(DIO1_MASK & (IRQ_PREAMBLE_DETECTED | IRQ_HEADER_ERR), 0);
+    assert_eq!(fk.reg(REG_OCP), OCP_SX1262);
+    // Retention list: two entries, 0x08AC then 0x0889.
+    assert_eq!(fk.reg(REG_RETENTION_LIST), 2);
+    assert_eq!(
+        [
+            fk.reg(REG_RETENTION_LIST + 1),
+            fk.reg(REG_RETENTION_LIST + 2),
+            fk.reg(REG_RETENTION_LIST + 3),
+            fk.reg(REG_RETENTION_LIST + 4)
+        ],
+        [0x08, 0xAC, 0x08, 0x89]
+    );
+}
+
+#[test]
+fn init_is_idempotent_on_retention_list() {
+    let f = Fake::sx1262();
+    let mut d = dut(&f);
+    block_on(d.probe()).unwrap();
+    block_on(d.init(&HW)).unwrap();
+    block_on(d.init(&HW)).unwrap();
+    assert_eq!(f.borrow().reg(REG_RETENTION_LIST), 2);
+}
+
+#[test]
+fn retention_list_corrupt_count_is_reset() {
+    let f = Fake::sx1262();
+    f.borrow_mut().regs.insert(REG_RETENTION_LIST, 0xFF);
+    let mut d = dut(&f);
+    block_on(d.probe()).unwrap();
+    block_on(d.init(&HW)).unwrap();
+    assert_eq!(f.borrow().reg(REG_RETENTION_LIST), 2);
+}
+
+#[test]
+fn init_errors() {
+    let f = Fake::sx1262();
+    let mut d = dut(&f);
+    assert_eq!(block_on(d.init(&HW)), Err(Error::NotProbed));
+    block_on(d.probe()).unwrap();
+    let wrong = LoraHwCaps {
+        chip: LoraChipKind::Sx1268,
+        ..HW
+    };
+    assert_eq!(
+        block_on(d.init(&wrong)),
+        Err(Error::WrongChip {
+            expected: LoraChipKind::Sx1262,
+            board: LoraChipKind::Sx1268
+        })
+    );
+    let bad_tcxo = LoraHwCaps {
+        tcxo: Some(Tcxo {
+            mv: 1900,
+            startup_us: 5000,
+        }),
+        ..HW
+    };
+    assert_eq!(
+        block_on(d.init(&bad_tcxo)),
+        Err(Error::InvalidConfig(ConfigError::TcxoVoltage))
+    );
+    f.borrow_mut().device_errors_after_cal = ERR_XOSC_START;
+    assert_eq!(
+        block_on(d.init(&HW)),
+        Err(Error::OscillatorFailed(ERR_XOSC_START))
+    );
+    // A failed init leaves the driver uninitialised.
+    assert_eq!(block_on(d.configure(&modem())), Err(Error::NotInitialized));
+}
+
+#[test]
+fn init_without_tcxo_or_dio2() {
+    let f = Fake::sx1262();
+    let mut d = dut(&f);
+    block_on(d.probe()).unwrap();
+    let hw = LoraHwCaps {
+        tcxo: None,
+        dio2_rf_switch: false,
+        regulator_dcdc: false,
+        ..HW
+    };
+    block_on(d.init(&hw)).unwrap();
+    let fk = f.borrow();
+    assert!(fk.find(SET_DIO3_AS_TCXO_CTRL).is_none());
+    assert!(fk.find(SET_DIO2_AS_RF_SWITCH_CTRL).is_none());
+    assert_eq!(
+        fk.find(SET_REGULATOR_MODE).unwrap(),
+        [SET_REGULATOR_MODE, REGULATOR_LDO]
+    );
+}
+
+#[test]
+fn configure_programs_modem() {
+    let f2 = Fake::sx1262();
+    let mut d = dut(&f2);
+    block_on(d.probe()).unwrap();
+    block_on(d.init(&HW)).unwrap();
+    f2.borrow_mut().log.clear();
+    block_on(d.configure(&modem())).unwrap();
+    let fk = f2.borrow();
+    assert_eq!(
+        fk.find(CALIBRATE_IMAGE).unwrap(),
+        [CALIBRATE_IMAGE, 0xD7, 0xDB]
+    );
+    let mut freq = std::vec![SET_RF_FREQUENCY];
+    freq.extend_from_slice(&911_860_563u32.to_be_bytes());
+    assert_eq!(fk.find(SET_RF_FREQUENCY).unwrap(), freq);
+    assert_eq!(
+        fk.find(SET_MODULATION_PARAMS).unwrap(),
+        [SET_MODULATION_PARAMS, 8, 0x03, 1, 0]
+    );
+    assert_eq!(
+        fk.find(SET_PACKET_PARAMS).unwrap(),
+        [SET_PACKET_PARAMS, 0, 32, 0x00, 0xFF, 0x01, 0x00]
+    );
+    assert_eq!(fk.reg(REG_LORA_SYNC_WORD_MSB), 0x14);
+    assert_eq!(fk.reg(REG_LORA_SYNC_WORD_MSB + 1), 0x24);
+    assert_eq!(fk.reg(REG_IQ_POLARITY) & 0x04, 0x04);
+    assert_eq!(fk.reg(REG_TX_MODULATION) & 0x04, 0x04);
+    assert_eq!(fk.reg(REG_RX_GAIN), 0x96);
+    assert_eq!(fk.find(SET_PA_CONFIG).unwrap(), [SET_PA_CONFIG, 4, 7, 0, 1]);
+    assert_eq!(
+        fk.find(SET_TX_PARAMS).unwrap(),
+        [SET_TX_PARAMS, 22, RAMP_800_US]
+    );
+    assert_eq!(d.config(), Some(&modem()));
+    assert_eq!(d.caps().cad_base_peak, 22);
+    assert!(d.caps().needs_agc_reset);
+}
+
+#[test]
+fn configure_ldro_and_bw500_workaround() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    let c = ModemConfig {
+        sf: 12,
+        bw_hz: 125_000,
+        preamble_len: 16,
+        ..modem()
+    };
+    block_on(d.configure(&c)).unwrap();
+    assert_eq!(
+        f.borrow().find(SET_MODULATION_PARAMS).unwrap(),
+        [SET_MODULATION_PARAMS, 12, 0x04, 1, 1]
+    );
+    let c = ModemConfig {
+        bw_hz: 500_000,
+        ..modem()
+    };
+    block_on(d.configure(&c)).unwrap();
+    assert_eq!(f.borrow().reg(REG_TX_MODULATION) & 0x04, 0);
+}
+
+#[test]
+fn configure_low_band_uses_low_band_gain() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    let c = ModemConfig {
+        freq_hz: 433_175_000,
+        ..modem()
+    };
+    block_on(d.configure(&c)).unwrap();
+    assert_eq!(f.borrow().reg(REG_RX_GAIN), (0x22 << 2) | 0x02);
+    assert_eq!(f.borrow().reg(REG_AGC_GFORST_POWTHR), 0x04);
+}
+
+#[test]
+fn configure_rejects_each_bad_parameter() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    let cases = [
+        (
+            ModemConfig {
+                freq_hz: 100_000_000,
+                ..modem()
+            },
+            ConfigError::Frequency,
+        ),
+        (
+            ModemConfig {
+                freq_hz: 1_000_000_000,
+                ..modem()
+            },
+            ConfigError::Frequency,
+        ),
+        (
+            ModemConfig {
+                bw_hz: 62_000,
+                ..modem()
+            },
+            ConfigError::Bandwidth,
+        ),
+        (
+            ModemConfig { sf: 4, ..modem() },
+            ConfigError::SpreadingFactor,
+        ),
+        (
+            ModemConfig { sf: 13, ..modem() },
+            ConfigError::SpreadingFactor,
+        ),
+        (ModemConfig { cr: 4, ..modem() }, ConfigError::CodingRate),
+        (ModemConfig { cr: 9, ..modem() }, ConfigError::CodingRate),
+        (
+            ModemConfig {
+                tx_power_dbm: 23,
+                ..modem()
+            },
+            ConfigError::TxPower,
+        ),
+        (
+            ModemConfig {
+                tx_power_dbm: -10,
+                ..modem()
+            },
+            ConfigError::TxPower,
+        ),
+        (
+            ModemConfig {
+                preamble_len: 0,
+                ..modem()
+            },
+            ConfigError::Preamble,
+        ),
+        (
+            ModemConfig {
+                sf: 6,
+                preamble_len: 8,
+                ..modem()
+            },
+            ConfigError::Preamble,
+        ),
+    ];
+    for (c, e) in cases {
+        assert_eq!(
+            block_on(d.configure(&c)),
+            Err(Error::InvalidConfig(e)),
+            "{c:?}"
+        );
+    }
+    // Validation happens before any bus traffic.
+    assert!(f.borrow().log.is_empty());
+    // The previous configuration is still in force.
+    assert_eq!(d.config(), Some(&modem()));
+}
+
+#[test]
+fn configure_respects_board_power_cap() {
+    let f = Fake::sx1262();
+    let mut d = dut(&f);
+    block_on(d.probe()).unwrap();
+    block_on(d.init(&LoraHwCaps {
+        max_power_dbm: 14,
+        ..HW
+    }))
+    .unwrap();
+    assert_eq!(
+        block_on(d.configure(&modem())),
+        Err(Error::InvalidConfig(ConfigError::TxPower))
+    );
+    block_on(d.configure(&ModemConfig {
+        tx_power_dbm: 14,
+        ..modem()
+    }))
+    .unwrap();
+}
+
+#[test]
+fn operations_need_configuration() {
+    let f = Fake::sx1262();
+    let mut d = dut(&f);
+    block_on(d.probe()).unwrap();
+    block_on(d.init(&HW)).unwrap();
+    assert_eq!(block_on(d.start_rx_continuous()), Err(Error::NotConfigured));
+    assert_eq!(block_on(d.start_tx(&[1])), Err(Error::NotConfigured));
+    assert_eq!(
+        block_on(d.cad(&cad_params_for(&modem()))),
+        Err(Error::NotConfigured)
+    );
+    let mut buf = [0u8; 255];
+    assert_eq!(block_on(d.read_rx(&mut buf)), Err(Error::NotConfigured));
+    assert_eq!(d.caps().cad_base_peak, 0);
+}
+
+#[test]
+fn continuous_rx() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    f.borrow_mut().irq = IRQ_PREAMBLE_DETECTED;
+    block_on(d.start_rx_continuous()).unwrap();
+    let fk = f.borrow();
+    assert_eq!(fk.find(SET_RX).unwrap(), [SET_RX, 0xFF, 0xFF, 0xFF]);
+    assert_eq!(fk.irq, 0, "stale IRQs cleared on RX start");
+    assert_eq!(fk.rx_en_log.last(), Some(&true));
+    // RX gain written after SetRx.
+    let ops = fk.opcodes();
+    let set_rx = ops.iter().position(|&o| o == SET_RX).unwrap();
+    assert_eq!(fk.log.last().unwrap()[..3], [WRITE_REGISTER, 0x08, 0xAC]);
+    assert!(set_rx < ops.len() - 1);
+    assert_eq!(d.mode(), Mode::Rx);
+}
+
+#[test]
+fn irq_take_status_and_clear() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    block_on(d.start_rx_continuous()).unwrap();
+    f.borrow_mut().irq = IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID;
+    // Non-destructive status.
+    assert_eq!(
+        block_on(d.irq_status()).unwrap(),
+        Irq::PREAMBLE_DETECTED | Irq::HEADER_VALID
+    );
+    assert_ne!(f.borrow().irq, 0);
+    // Targeted clear.
+    block_on(d.clear_irq(Irq::PREAMBLE_DETECTED)).unwrap();
+    assert_eq!(f.borrow().irq, IRQ_HEADER_VALID);
+    block_on(d.clear_irq(Irq::empty())).unwrap();
+    // wait_irq: DIO1 high (HEADER_VALID routed), read + clear.
+    assert_eq!(block_on(d.wait_irq()).unwrap(), Irq::HEADER_VALID);
+    assert_eq!(f.borrow().irq, 0);
+    // take_irq with nothing pending sends no clear.
+    f.borrow_mut().log.clear();
+    assert_eq!(block_on(d.take_irq()).unwrap(), Irq::empty());
+    assert!(f.borrow().find(CLEAR_IRQ_STATUS).is_none());
+}
+
+fn arm_frame(f: &Shared, irq: u16, len: u8) {
+    let mut fk = f.borrow_mut();
+    fk.irq = irq;
+    fk.rx_len = len;
+    fk.rx_offset = 0x10;
+    fk.pkt = [0xB4, 0xF6, 0xB0]; // -90 dBm, SNR -2.5 dB
+    for i in 0..usize::from(len) {
+        fk.buffer[0x10 + i] = i as u8;
+    }
+}
+
+#[test]
+fn read_rx_good_frame() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    block_on(d.start_rx_continuous()).unwrap();
+    arm_frame(&f, IRQ_RX_DONE, 20);
+    assert_eq!(block_on(d.wait_irq()).unwrap(), Irq::RX_DONE);
+    let mut buf = [0u8; 255];
+    let meta = block_on(d.read_rx(&mut buf)).unwrap();
+    assert_eq!(
+        meta,
+        RxMeta {
+            len: 20,
+            snr_q4: -10,
+            rssi_dbm: -90
+        }
+    );
+    assert_eq!(f32::from(meta.snr_q4) / 4.0, -2.5);
+    assert_eq!(&buf[..20], &(0..20).collect::<Vec<u8>>()[..]);
+    // Consumed: a second read has no frame.
+    assert_eq!(block_on(d.read_rx(&mut buf)), Err(Error::NoFrame));
+    // Continuous RX stays in RX.
+    assert_eq!(d.mode(), Mode::Rx);
+}
+
+fn rx_one(f: &Shared) -> (RxMeta, (u32, u32), usize) {
+    let mut d = ready(f);
+    block_on(d.start_rx_continuous()).unwrap();
+    arm_frame(f, IRQ_RX_DONE, 20);
+    block_on(d.take_irq()).unwrap();
+    let mut buf = [0u8; 255];
+    let meta = block_on(d.read_rx(&mut buf)).unwrap();
+    let reads = f
+        .borrow()
+        .opcodes()
+        .iter()
+        .filter(|&&o| o == GET_PACKET_STATUS)
+        .count();
+    (meta, d.rx_diag(), reads)
+}
+
+#[test]
+fn normal_read_is_not_retried() {
+    let f = Fake::sx1262();
+    let (meta, diag, reads) = rx_one(&f);
+    assert_eq!(meta.rssi_dbm, -90);
+    assert_eq!((diag, reads), ((0, 0), 1));
+}
+
+#[test]
+fn bad_status_is_retried_once() {
+    // Each bad class: timeout, processing error, exec failure, and a wrong chip mode.
+    for bad in [0x26u8, 0x28, 0x2A, 0x00, 0xFF] {
+        let f = Fake::sx1262();
+        f.borrow_mut().status_q = std::vec![bad];
+        let (meta, diag, reads) = rx_one(&f);
+        assert_eq!(meta.rssi_dbm, -90, "{bad:#x}");
+        // The buffer-status read took the bad byte; packet status was read once, clean.
+        assert_eq!((diag, reads), ((1, 0), 1), "{bad:#x}");
+    }
+    // Bad on packet status itself.
+    let f = Fake::sx1262();
+    f.borrow_mut().status_q = std::vec![GOOD_STATUS, 0x28];
+    let (meta, diag, reads) = rx_one(&f);
+    assert_eq!(meta.rssi_dbm, -90);
+    assert_eq!((diag, reads), ((1, 0), 2));
+    // Persistently bad: one retry only, then the answer is used.
+    let f = Fake::sx1262();
+    f.borrow_mut().status_q = std::vec![GOOD_STATUS, 0x28, 0x28];
+    let (_, diag, reads) = rx_one(&f);
+    assert_eq!((diag, reads), ((1, 0), 2));
+}
+
+#[test]
+fn zero_rssi_is_retried_then_counted() {
+    // Zero first, good on retry: not counted as zero.
+    let f = Fake::sx1262();
+    f.borrow_mut().pkt_q = std::vec![[0, 0xF6, 0xB0]];
+    let (meta, diag, reads) = rx_one(&f);
+    assert_eq!((meta.rssi_dbm, diag, reads), (-90, (1, 0), 2));
+    // Zero persists: delivered and counted.
+    let f = Fake::sx1262();
+    f.borrow_mut().pkt_q = std::vec![[0, 0xF6, 0xB0], [0, 0xF6, 0xB0]];
+    let (meta, diag, reads) = rx_one(&f);
+    assert_eq!(
+        (meta.rssi_dbm, meta.snr_q4, diag, reads),
+        (0, -10, (1, 1), 2)
+    );
+}
+
+#[test]
+fn read_rx_rejections() {
+    let cases: [(u16, u8, u8, Error<Infallible>); 4] = [
+        (
+            IRQ_RX_DONE | IRQ_CRC_ERR,
+            20,
+            LORA_RX_HEADER_CRC_ON,
+            Error::Crc,
+        ),
+        (
+            IRQ_RX_DONE | IRQ_HEADER_ERR,
+            20,
+            LORA_RX_HEADER_CRC_ON,
+            Error::Header,
+        ),
+        (IRQ_RX_DONE, 0, LORA_RX_HEADER_CRC_ON, Error::EmptyFrame),
+        (IRQ_RX_DONE, 20, 0, Error::HeaderWithoutCrc),
+    ];
+    for (irq, len, crc_reg, want) in cases {
+        let f = Fake::sx1262();
+        let mut d = ready(&f);
+        block_on(d.start_rx_continuous()).unwrap();
+        arm_frame(&f, irq, len);
+        f.borrow_mut().regs.insert(REG_LORA_RX_HEADER_CRC, crc_reg);
+        block_on(d.take_irq()).unwrap();
+        let mut buf = [0u8; 255];
+        assert_eq!(block_on(d.read_rx(&mut buf)), Err(want));
+        assert!(f.borrow().find(READ_BUFFER).is_none());
+    }
+    // Without any RX_DONE.
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    let mut buf = [0u8; 255];
+    assert_eq!(block_on(d.read_rx(&mut buf)), Err(Error::NoFrame));
+}
+
+#[test]
+fn header_error_with_valid_header_is_a_crc_path_not_zombie() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    block_on(d.start_rx_continuous()).unwrap();
+    arm_frame(&f, IRQ_RX_DONE | IRQ_HEADER_ERR | IRQ_HEADER_VALID, 5);
+    block_on(d.take_irq()).unwrap();
+    let mut buf = [0u8; 255];
+    assert_eq!(block_on(d.read_rx(&mut buf)).unwrap().len, 5);
+}
+
+#[test]
+fn cad_free_busy_and_timeout() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    let p = cad_params_for(&modem());
+    assert_eq!(
+        p,
+        CadParams {
+            det_peak: 22,
+            det_min: 10,
+            symbols: 4
+        }
+    );
+    f.borrow_mut().cad_result = Some(false);
+    assert_eq!(block_on(d.cad(&p)), Ok(false));
+    assert_eq!(
+        f.borrow().find(SET_CAD_PARAMS).unwrap(),
+        [SET_CAD_PARAMS, 0x02, 22, 10, CAD_ONLY, 0, 0, 0]
+    );
+    assert_eq!(d.mode(), Mode::Standby);
+    f.borrow_mut().cad_result = Some(true);
+    assert_eq!(block_on(d.cad(&p)), Ok(true));
+    f.borrow_mut().cad_result = None;
+    assert_eq!(block_on(d.cad(&p)), Err(Error::CadTimeout));
+    assert_eq!(d.mode(), Mode::Standby);
+    // DIO1 without CAD_DONE: one wait, then an error, no re-wait.
+    f.borrow_mut().cad_stray_irq = IRQ_TX_DONE;
+    assert_eq!(block_on(d.cad(&p)), Err(Error::CadNotDone(Irq::TX_DONE)));
+    assert_eq!(d.mode(), Mode::Standby);
+    assert_eq!(
+        f.borrow()
+            .opcodes()
+            .iter()
+            .rev()
+            .take_while(|&&op| op != SET_CAD)
+            .filter(|&&op| op == GET_IRQ_STATUS)
+            .count(),
+        1
+    );
+    f.borrow_mut().cad_stray_irq = 0;
+    assert_eq!(
+        block_on(d.cad(&CadParams { symbols: 3, ..p })),
+        Err(Error::InvalidConfig(ConfigError::CadSymbols))
+    );
+}
+
+#[test]
+fn tx_sequence() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    let frame = [0x11u8, 0x00, 1, 2, 3];
+    block_on(d.start_tx(&frame)).unwrap();
+    {
+        let fk = f.borrow();
+        assert_eq!(&fk.buffer[..5], &frame);
+        assert_eq!(
+            fk.find(SET_PACKET_PARAMS).unwrap(),
+            [SET_PACKET_PARAMS, 0, 32, 0x00, 5, 0x01, 0x00]
+        );
+        assert_eq!(fk.reg(REG_TX_CLAMP_CFG) & 0x1E, 0x1E);
+        // 10 s floor = 640_000 steps = 0x09C400.
+        assert_eq!(fk.find(SET_TX).unwrap(), [SET_TX, 0x09, 0xC4, 0x00]);
+        // PA re-asserted between the buffer write and SetTx.
+        let ops = fk.opcodes();
+        let pa = ops.iter().rposition(|&o| o == SET_PA_CONFIG).unwrap();
+        let wb = ops.iter().position(|&o| o == WRITE_BUFFER).unwrap();
+        let tx = ops.iter().position(|&o| o == SET_TX).unwrap();
+        assert!(wb < pa && pa < tx);
+        assert_eq!(fk.rx_en_log.last(), Some(&false));
+    }
+    assert_eq!(d.mode(), Mode::Tx);
+    f.borrow_mut().irq = IRQ_TX_DONE;
+    assert_eq!(block_on(d.wait_irq()).unwrap(), Irq::TX_DONE);
+    assert_eq!(d.mode(), Mode::Standby);
+    // After TX the next RX start rewrites the packet length.
+    f.borrow_mut().log.clear();
+    block_on(d.start_rx_continuous()).unwrap();
+    assert_eq!(
+        f.borrow().find(SET_PACKET_PARAMS).unwrap(),
+        [SET_PACKET_PARAMS, 0, 32, 0x00, 0xFF, 0x01, 0x00]
+    );
+}
+
+#[test]
+fn tx_rejects_bad_lengths() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    assert_eq!(block_on(d.start_tx(&[])), Err(Error::InvalidLength(0)));
+    assert_eq!(
+        block_on(d.start_tx(&[0; 256])),
+        Err(Error::InvalidLength(256))
+    );
+    assert!(f.borrow().log.is_empty());
+    block_on(d.start_tx(&[0; 255])).unwrap();
+}
+
+#[test]
+fn standby_rssi_and_status() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    block_on(d.start_rx_continuous()).unwrap();
+    f.borrow_mut().rssi_raw = 0xF0;
+    assert_eq!(block_on(d.rssi_inst()), Ok(-120));
+    assert_eq!(block_on(d.status()), Ok(0x22));
+    block_on(d.standby()).unwrap();
+    assert_eq!(d.mode(), Mode::Standby);
+    assert_eq!(f.borrow().rx_en_log.last(), Some(&false));
+    f.borrow_mut().device_errors = 0x0040;
+    assert_eq!(block_on(d.device_errors()), Ok(0x0040));
+}
+
+#[test]
+fn agc_reset_sequence() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    block_on(d.agc_reset()).unwrap();
+    let fk = f.borrow();
+    let ops = fk.opcodes();
+    let pos = |op| ops.iter().position(|&o| o == op).unwrap();
+    assert_eq!(fk.find(SET_SLEEP).unwrap(), [SET_SLEEP, SLEEP_WARM_START]);
+    assert!(pos(SET_SLEEP) < pos(CALIBRATE));
+    assert!(pos(CALIBRATE) < pos(CALIBRATE_IMAGE));
+    assert!(fk.find(SET_DIO2_AS_RF_SWITCH_CTRL).is_some());
+    assert_eq!(fk.log.last().unwrap()[..3], [WRITE_REGISTER, 0x08, 0xAC]);
+    assert_eq!(d.mode(), Mode::Standby);
+}
+
+#[test]
+fn rx_gain_toggle() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    assert!(d.rx_boosted_gain());
+    block_on(d.set_rx_boosted_gain(false)).unwrap();
+    assert_eq!(f.borrow().reg(REG_RX_GAIN), 0x94);
+    // Before init nothing is written.
+    let f2 = Fake::sx1262();
+    let mut d2 = dut(&f2);
+    block_on(d2.set_rx_boosted_gain(false)).unwrap();
+    assert!(f2.borrow().log.is_empty());
+}
+
+#[test]
+fn trait_boost_matches_inherent() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    block_on(LoRaChip::set_rx_boosted(&mut d, false)).unwrap();
+    assert!(!d.rx_boosted_gain());
+    assert_eq!(f.borrow().reg(REG_RX_GAIN), 0x94);
+    block_on(LoRaChip::set_rx_boosted(&mut d, true)).unwrap();
+    assert_eq!(f.borrow().reg(REG_RX_GAIN), 0x96);
+}
+
+#[test]
+fn sleep_is_cold_and_forgets_init() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    f.borrow_mut().log.clear();
+    block_on(LoRaChip::sleep(&mut d)).unwrap();
+    assert_eq!(f.borrow().find(SET_SLEEP).unwrap(), [SET_SLEEP, 0x00]);
+    assert_eq!(d.mode(), Mode::Unknown);
+    assert_eq!(f.borrow().log.len(), 1);
+    // NRESET is held low and the chip must be probed again.
+    assert_eq!(f.borrow().reset_log.last(), Some(&false));
+    assert!(d.info().is_none());
+    assert!(matches!(
+        block_on(d.start_rx_continuous()),
+        Err(Error::NotProbed)
+    ));
+    let n = f.borrow().reset_log.len();
+    block_on(d.probe()).unwrap();
+    assert_eq!(
+        f.borrow().reset_log[n..],
+        [false, true],
+        "probe pulses NRESET"
+    );
+    // The chip must be initialised again.
+    assert!(matches!(
+        block_on(d.start_rx_continuous()),
+        Err(Error::NotInitialized)
+    ));
+    // Not probed: refused without touching the bus.
+    let f2 = Fake::sx1262();
+    let mut d2 = dut(&f2);
+    assert!(matches!(
+        block_on(LoRaChip::sleep(&mut d2)),
+        Err(Error::NotProbed)
+    ));
+}
+
+#[test]
+fn release_returns_parts() {
+    let f = Fake::sx1262();
+    let d = dut(&f);
+    let (_spi, pins, _delay) = d.release();
+    assert!(pins.rx_en.is_some());
+    assert!(pins.tx_en.is_none());
+}
+
+// --- RX duty cycle, wake, heal, probe ---------------------------------------------------------
+
+const WIN: DcWindow = DcWindow {
+    rx_us: 10_000,
+    sleep_us: 90_000,
+};
+/// 10 ms and 90 ms in 15.625 us steps.
+const WIN_ARGS: [u8; 6] = [0x00, 0x02, 0x80, 0x00, 0x16, 0x80];
+
+/// A driver cycling in duty-cycle RX, log cleared.
+fn cycling(f: &Shared) -> Dut {
+    let mut d = ready(f);
+    assert_eq!(block_on(d.start_rx_duty_cycle(&WIN)), Ok(true));
+    f.borrow_mut().log.clear();
+    d
+}
+
+fn sleeping(f: &Shared) -> Dut {
+    let d = cycling(f);
+    f.borrow_mut().busy_high = true;
+    d
+}
+
+#[test]
+fn dc_steps_conversion() {
+    assert_eq!(dc_steps(10_000), 640);
+    assert_eq!(dc_steps(0), 64);
+    assert_eq!(dc_steps(999), 64);
+    assert_eq!(dc_steps(u32::MAX), 0xFF_FFFF);
+}
+
+#[test]
+fn dc_start_sequence() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    f.borrow_mut().irq = IRQ_PREAMBLE_DETECTED;
+    assert_eq!(block_on(d.start_rx_duty_cycle(&WIN)), Ok(true));
+    let fk = f.borrow();
+    assert_eq!(fk.irq, 0, "stale IRQs cleared");
+    assert_eq!(fk.rx_en_log.last(), Some(&true));
+    let ops = fk.opcodes();
+    let gain = ops.iter().position(|&o| o == WRITE_REGISTER).unwrap();
+    let stop = ops
+        .iter()
+        .position(|&o| o == SET_STOP_RX_TIMER_ON_PREAMBLE)
+        .unwrap();
+    assert!(gain < stop && stop + 1 == ops.len() - 1, "{ops:x?}");
+    assert_eq!(fk.log[gain][..3], [WRITE_REGISTER, 0x08, 0xAC]);
+    assert_eq!(fk.log[stop], [SET_STOP_RX_TIMER_ON_PREAMBLE, 0x01]);
+    let mut want = std::vec![SET_RX_DUTY_CYCLE];
+    want.extend_from_slice(&WIN_ARGS);
+    assert_eq!(fk.log.last().unwrap(), &want);
+    assert!(!ops.contains(&SET_RX), "no continuous SetRx");
+    assert_eq!(d.mode(), Mode::Rx);
+    // The retention list installed by init keeps the RX gain across the cycle's sleeps.
+    assert_eq!(fk.reg(REG_RETENTION_LIST), 2);
+    assert_eq!(
+        [
+            fk.reg(REG_RETENTION_LIST + 1),
+            fk.reg(REG_RETENTION_LIST + 2)
+        ],
+        REG_RX_GAIN.to_be_bytes()
+    );
+}
+
+#[test]
+fn dc_start_needs_configuration() {
+    let f = Fake::sx1262();
+    let mut d = dut(&f);
+    block_on(d.probe()).unwrap();
+    assert_eq!(
+        block_on(d.start_rx_duty_cycle(&WIN)),
+        Err(Error::NotInitialized)
+    );
+    block_on(d.init(&HW)).unwrap();
+    assert_eq!(
+        block_on(d.start_rx_duty_cycle(&WIN)),
+        Err(Error::NotConfigured)
+    );
+}
+
+#[test]
+fn dc_start_from_a_sleeping_cycle_wakes_first() {
+    let f = Fake::sx1262();
+    let mut d = sleeping(&f);
+    assert_eq!(block_on(d.start_rx_duty_cycle(&WIN)), Ok(true));
+    assert_eq!(f.borrow().log[0], [SET_STANDBY, STANDBY_RC]);
+}
+
+/// Every entry point that talks to the chip wakes a sleeping one first with a bare NSS edge.
+#[test]
+fn every_entry_point_wakes_first() {
+    macro_rules! check {
+        ($name:expr, $first:expr, |$d:ident| $call:expr) => {{
+            let f = Fake::sx1262();
+            let mut $d = sleeping(&f);
+            let _ = block_on(async { $call });
+            let fk = f.borrow();
+            assert_eq!(fk.log[0], $first, "{}", $name);
+            assert!(!fk.busy_high, "{}", $name);
+            if $first[0] == SET_STANDBY {
+                assert_eq!(fk.stalls, 0, "{}", $name);
+            }
+        }};
+    }
+    const STBY: [u8; 2] = [SET_STANDBY, STANDBY_RC];
+    const WAKE: [u8; 2] = [GET_STATUS, 0x00];
+    let p = cad_params_for(&modem());
+    let mut buf = [0u8; 255];
+    check!("standby", STBY, |d| d.standby().await);
+    check!("start_rx_continuous", STBY, |d| d
+        .start_rx_continuous()
+        .await);
+    check!("start_tx", STBY, |d| d.start_tx(&[1, 2, 3]).await);
+    check!("cad", STBY, |d| d.cad(&p).await);
+    check!("cad_probe", STBY, |d| d.cad_probe(&p, 100).await);
+    check!("agc_reset", STBY, |d| d.agc_reset().await);
+    check!("sleep", STBY, |d| d.sleep().await);
+    check!("rssi_inst", WAKE, |d| d.rssi_inst().await);
+    check!("clear_irq", WAKE, |d| d.clear_irq(Irq::all()).await);
+    check!("read_rx", WAKE, |d| d.read_rx(&mut buf).await);
+    check!("status", WAKE, |d| d.status().await);
+    check!("device_errors", WAKE, |d| d.device_errors().await);
+    check!("read_registers", WAKE, |d| d
+        .read_registers(REG_VERSION_STRING, &mut [0; 4])
+        .await);
+    check!("set_rx_boosted", WAKE, |d| LoRaChip::set_rx_boosted(
+        &mut d, false
+    )
+    .await);
+    check!("configure", STBY, |d| d.configure(&modem()).await);
+    check!("init", STBY, |d| d.init(&HW).await);
+}
+
+#[test]
+fn read_wake_resumes_the_cycle_right_after_the_read() {
+    let f = Fake::sx1262();
+    let mut d = sleeping(&f);
+    block_on(d.rssi_inst()).unwrap();
+    let fk = f.borrow();
+    assert_eq!(fk.opcodes()[0], GET_STATUS);
+    assert_eq!(
+        fk.opcodes()[fk.log.len() - 3..],
+        [
+            CLEAR_IRQ_STATUS,
+            SET_STOP_RX_TIMER_ON_PREAMBLE,
+            SET_RX_DUTY_CYCLE
+        ]
+    );
+    assert!(fk.dc_running);
+    drop(fk);
+    assert_eq!(d.mode(), Mode::Rx);
+    assert_eq!(d.dc_heals(), 0);
+    // An awake read does not restart anything.
+    f.borrow_mut().log.clear();
+    block_on(d.status()).unwrap();
+    assert_eq!(f.borrow().opcodes(), [GET_STATUS]);
+}
+
+#[test]
+fn take_irq_while_sleeping_is_empty_without_spi() {
+    let f = Fake::sx1262();
+    let mut d = sleeping(&f);
+    assert_eq!(block_on(d.take_irq()), Ok(Irq::empty()));
+    assert!(f.borrow().log.is_empty());
+    assert!(f.borrow().busy_high);
+}
+
+#[test]
+fn leaving_an_awake_cycle_stops_it_without_a_stall() {
+    let f = Fake::sx1262();
+    let mut d = cycling(&f);
+    block_on(d.standby()).unwrap();
+    let fk = f.borrow();
+    assert_eq!(fk.log[0], [SET_STANDBY, STANDBY_RC]);
+    assert_eq!(
+        fk.log[1],
+        [SET_STANDBY, STANDBY_RC],
+        "repeated after the BUSY wait"
+    );
+    assert_eq!(fk.stalls, 0);
+}
+
+#[test]
+fn header_error_without_header_clears_only_the_flag() {
+    let f = Fake::sx1262();
+    let mut d = cycling(&f);
+    f.borrow_mut().irq = IRQ_HEADER_ERR | IRQ_PREAMBLE_DETECTED;
+    // Reported as read; only HEADER_ERR is cleared, the cycle is not restarted (a real packet
+    // may have begun since the noise).
+    assert_eq!(
+        block_on(d.irq_status()),
+        Ok(Irq::HEADER_ERR | Irq::PREAMBLE_DETECTED)
+    );
+    let fk = f.borrow();
+    assert_eq!(fk.irq, IRQ_PREAMBLE_DETECTED);
+    assert_eq!(fk.opcodes(), [GET_IRQ_STATUS, CLEAR_IRQ_STATUS]);
+    assert_eq!(
+        fk.find(CLEAR_IRQ_STATUS).unwrap(),
+        [CLEAR_IRQ_STATUS, 0x00, 0x20]
+    );
+    drop(fk);
+    assert_eq!(d.dc_heals(), 0);
+    // With a valid header it is a real packet: left alone.
+    f.borrow_mut().log.clear();
+    f.borrow_mut().irq = IRQ_HEADER_ERR | IRQ_HEADER_VALID;
+    assert_eq!(
+        block_on(d.irq_status()),
+        Ok(Irq::HEADER_ERR | Irq::HEADER_VALID)
+    );
+    assert_eq!(f.borrow().opcodes(), [GET_IRQ_STATUS]);
+}
+
+#[test]
+fn garbage_status_is_reread_not_trusted() {
+    for g in [0xFFu8, 0x00] {
+        // Chip really healthy: second read decides, nothing terminal, no heal.
+        let f = Fake::sx1262();
+        let mut d = cycling(&f);
+        f.borrow_mut().garbage_status = Some(g);
+        assert_eq!(block_on(d.irq_status()), Ok(Irq::empty()), "{g:#x}");
+        assert_eq!(d.dc_heals(), 0, "{g:#x}");
+        assert_eq!(f.borrow().opcodes(), [GET_IRQ_STATUS, GET_IRQ_STATUS]);
+        // Still tracked: a later parked check works.
+        f.borrow_mut().irq = IRQ_PREAMBLE_DETECTED;
+        assert_eq!(block_on(d.dc_parked()), Ok(true), "{g:#x}");
+
+        // Chip really in STBY_RC after waking: the re-read heals.
+        let f = Fake::sx1262();
+        let mut d = cycling(&f);
+        {
+            let mut fk = f.borrow_mut();
+            fk.garbage_status = Some(g);
+            fk.status = 0x22;
+        }
+        assert_eq!(block_on(d.irq_status()), Ok(Irq::empty()), "{g:#x}");
+        assert_eq!(d.dc_heals(), 1, "{g:#x}");
+        assert!(f.borrow().opcodes().contains(&SET_RX_DUTY_CYCLE));
+    }
+}
+
+#[test]
+fn cad_probe_from_a_cycle_disarms_stop_timer_and_clamps_timeout() {
+    let f = Fake::sx1262();
+    let mut d = cycling(&f);
+    f.borrow_mut().cad_result = Some(true);
+    let p = cad_params_for(&modem());
+    assert_eq!(block_on(d.cad_probe(&p, 0)), Ok(CadProbe::Busy));
+    let fk = f.borrow();
+    assert_eq!(fk.stalls, 0);
+    assert_eq!(fk.find(SET_RX).unwrap(), [SET_RX, 0x00, 0x00, 0x01]);
+    let ops = fk.opcodes();
+    let stop = ops
+        .iter()
+        .rposition(|&o| o == SET_STOP_RX_TIMER_ON_PREAMBLE)
+        .unwrap();
+    assert_eq!(fk.log[stop], [SET_STOP_RX_TIMER_ON_PREAMBLE, 0x00]);
+    assert_eq!(stop + 1, ops.iter().position(|&o| o == SET_RX).unwrap());
+    drop(fk);
+    // A later cycle entry re-arms the stop timer.
+    block_on(d.start_rx_duty_cycle(&WIN)).unwrap();
+    assert_eq!(
+        f.borrow().find(SET_STOP_RX_TIMER_ON_PREAMBLE).unwrap(),
+        [SET_STOP_RX_TIMER_ON_PREAMBLE, 0x01]
+    );
+}
+
+#[test]
+fn awake_window_leaves_cycle_only_when_the_call_reconfigures() {
+    let f = Fake::sx1262();
+    let mut d = cycling(&f);
+    block_on(d.rssi_inst()).unwrap();
+    assert_eq!(d.mode(), Mode::Rx);
+    assert!(!f.borrow().opcodes().contains(&GET_STATUS), "no wake edge");
+    block_on(d.standby()).unwrap();
+    assert_eq!(d.mode(), Mode::Standby);
+    assert_eq!(
+        block_on(d.dc_parked()),
+        Ok(false),
+        "cycle no longer tracked"
+    );
+}
+
+#[test]
+fn irq_status_while_sleeping_is_empty_without_spi() {
+    let f = Fake::sx1262();
+    let mut d = sleeping(&f);
+    f.borrow_mut().irq = IRQ_PREAMBLE_DETECTED;
+    assert_eq!(block_on(d.irq_status()), Ok(Irq::empty()));
+    assert!(f.borrow().log.is_empty());
+    assert!(f.borrow().busy_high, "chip not disturbed");
+    assert_eq!(d.dc_heals(), 0);
+}
+
+#[test]
+fn irq_status_while_awake_reads_irqs() {
+    let f = Fake::sx1262();
+    let mut d = cycling(&f);
+    f.borrow_mut().irq = IRQ_PREAMBLE_DETECTED;
+    assert_eq!(block_on(d.irq_status()), Ok(Irq::PREAMBLE_DETECTED));
+    assert_eq!(f.borrow().opcodes(), [GET_IRQ_STATUS]);
+    assert_eq!(d.dc_heals(), 0);
+}
+
+#[test]
+fn stby_rc_status_heals_by_reissuing_the_cycle() {
+    let f = Fake::sx1262();
+    let mut d = cycling(&f);
+    {
+        let mut fk = f.borrow_mut();
+        fk.status = 0x22;
+        fk.irq = IRQ_PREAMBLE_DETECTED;
+    }
+    assert_eq!(block_on(d.irq_status()), Ok(Irq::empty()));
+    assert_eq!(d.dc_heals(), 1);
+    let fk = f.borrow();
+    let mut want = std::vec![SET_RX_DUTY_CYCLE];
+    want.extend_from_slice(&WIN_ARGS);
+    assert_eq!(fk.log.last().unwrap(), &want);
+    assert_eq!(fk.status, 0x52);
+    drop(fk);
+    // Healthy now, IRQs were cleared by the restart: no further heal.
+    assert_eq!(f.borrow().irq, 0);
+    f.borrow_mut().irq = IRQ_PREAMBLE_DETECTED;
+    assert_eq!(block_on(d.irq_status()), Ok(Irq::PREAMBLE_DETECTED));
+    assert_eq!(d.dc_heals(), 1);
+}
+
+#[test]
+fn take_irq_heals_too() {
+    let f = Fake::sx1262();
+    let mut d = cycling(&f);
+    f.borrow_mut().status = 0x22;
+    assert_eq!(block_on(d.take_irq()), Ok(Irq::empty()));
+    assert_eq!(d.dc_heals(), 1);
+    assert!(f.borrow().opcodes().contains(&SET_RX_DUTY_CYCLE));
+}
+
+#[test]
+fn terminal_irq_ends_the_cycle_without_a_heal() {
+    let f = Fake::sx1262();
+    let mut d = cycling(&f);
+    {
+        let mut fk = f.borrow_mut();
+        fk.status = 0x22; // the chip returned to standby after the packet
+        fk.irq = IRQ_RX_DONE;
+        fk.rx_len = 5;
+    }
+    assert_eq!(block_on(d.take_irq()), Ok(Irq::RX_DONE));
+    assert_eq!(d.dc_heals(), 0);
+    assert!(!f.borrow().opcodes().contains(&SET_RX_DUTY_CYCLE));
+    assert_eq!(d.mode(), Mode::Standby);
+    let mut buf = [0u8; 255];
+    assert_eq!(block_on(d.read_rx(&mut buf)).unwrap().len, 5);
+}
+
+/// BUSY read low, then the chip fell asleep before the SPI transaction: the NSS edge wakes it
+/// out of the cycle (STBY_RC, BUSY high). The driver waits for BUSY and restarts the cycle.
+#[test]
+fn busy_race_is_healed() {
+    let f = Fake::sx1262();
+    let mut d = cycling(&f);
+    f.borrow_mut().sleep_race = true;
+    assert_eq!(block_on(d.irq_status()), Ok(Irq::empty()));
+    assert_eq!(d.dc_heals(), 1);
+    let fk = f.borrow();
+    assert_eq!(
+        fk.opcodes(),
+        [
+            GET_IRQ_STATUS,
+            CLEAR_IRQ_STATUS,
+            SET_STOP_RX_TIMER_ON_PREAMBLE,
+            SET_RX_DUTY_CYCLE
+        ]
+    );
+    assert!(!fk.busy_high, "heal waited for the wake");
+    assert_eq!(fk.status, 0x52);
+}
+
+#[test]
+fn busy_race_in_parked_check_is_healed() {
+    let f = Fake::sx1262();
+    let mut d = cycling(&f);
+    f.borrow_mut().sleep_race = true;
+    assert_eq!(block_on(d.dc_parked()), Ok(false));
+    assert_eq!(d.dc_heals(), 1);
+}
+
+#[test]
+fn dc_parked_conditions() {
+    let f = Fake::sx1262();
+    let mut d = cycling(&f);
+    // Awake, in RX, preamble seen, no header: parked.
+    f.borrow_mut().irq = IRQ_PREAMBLE_DETECTED;
+    assert_eq!(block_on(d.dc_parked()), Ok(true));
+    // Header valid: a real packet.
+    f.borrow_mut().irq = IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID;
+    assert_eq!(block_on(d.dc_parked()), Ok(false));
+    // No preamble.
+    f.borrow_mut().irq = 0;
+    assert_eq!(block_on(d.dc_parked()), Ok(false));
+    assert_eq!(d.dc_heals(), 0);
+    // Sleeping: never touched.
+    f.borrow_mut().irq = IRQ_PREAMBLE_DETECTED;
+    f.borrow_mut().busy_high = true;
+    f.borrow_mut().log.clear();
+    assert_eq!(block_on(d.dc_parked()), Ok(false));
+    assert!(f.borrow().log.is_empty());
+    assert!(f.borrow().busy_high);
+    // Not cycling at all.
+    let f2 = Fake::sx1262();
+    let mut d2 = ready(&f2);
+    f2.borrow_mut().irq = IRQ_PREAMBLE_DETECTED;
+    f2.borrow_mut().log.clear();
+    assert_eq!(block_on(d2.dc_parked()), Ok(false));
+    assert!(f2.borrow().log.is_empty());
+}
+
+#[test]
+fn cad_probe_free_leaves_standby() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    let p = cad_params_for(&modem());
+    f.borrow_mut().cad_result = Some(false);
+    assert_eq!(block_on(d.cad_probe(&p, 2000)), Ok(CadProbe::Free));
+    let fk = f.borrow();
+    assert_eq!(
+        fk.find(SET_CAD_PARAMS).unwrap(),
+        [SET_CAD_PARAMS, 0x02, 22, 10, CAD_ONLY, 0, 0, 0]
+    );
+    assert!(!fk.opcodes().contains(&SET_RX));
+    assert_eq!(fk.rx_en_log.last(), Some(&false));
+    assert_eq!(d.mode(), Mode::Standby);
+}
+
+#[test]
+fn cad_probe_busy_enters_timed_rx() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    let p = cad_params_for(&modem());
+    f.borrow_mut().cad_result = Some(true);
+    assert_eq!(block_on(d.cad_probe(&p, 2000)), Ok(CadProbe::Busy));
+    let fk = f.borrow();
+    // 2000 ms = 128000 steps = 0x01F400, single RX (not continuous).
+    assert_eq!(fk.find(SET_RX).unwrap(), [SET_RX, 0x01, 0xF4, 0x00]);
+    let ops = fk.opcodes();
+    assert!(ops.iter().position(|&o| o == SET_CAD) < ops.iter().position(|&o| o == SET_RX));
+    assert_eq!(fk.rx_en_log.last(), Some(&true));
+    assert_eq!(fk.irq, 0);
+    assert_eq!(d.mode(), Mode::Rx);
+}
+
+#[test]
+fn cad_probe_errors() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    let p = cad_params_for(&modem());
+    f.borrow_mut().cad_result = None;
+    assert_eq!(block_on(d.cad_probe(&p, 100)), Err(Error::CadTimeout));
+    assert_eq!(d.mode(), Mode::Standby);
+    assert_eq!(
+        block_on(d.cad_probe(&CadParams { symbols: 3, ..p }, 100)),
+        Err(Error::InvalidConfig(ConfigError::CadSymbols))
+    );
+    let mut d2 = dut(&Fake::sx1262());
+    assert_eq!(block_on(d2.cad_probe(&p, 100)), Err(Error::NotProbed));
+}
+
+#[test]
+fn cad_probe_after_tx_restores_rx_packet_params() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    block_on(d.start_tx(&[1, 2, 3])).unwrap();
+    f.borrow_mut().log.clear();
+    f.borrow_mut().cad_result = Some(false);
+    let p = cad_params_for(&modem());
+    block_on(d.cad_probe(&p, 100)).unwrap();
+    assert_eq!(f.borrow().find(SET_PACKET_PARAMS).unwrap()[4], 0xFF);
+}
+
+#[test]
+fn sleep_from_a_sleeping_cycle_wakes_then_holds_reset() {
+    let f = Fake::sx1262();
+    let mut d = sleeping(&f);
+    block_on(d.sleep()).unwrap();
+    let fk = f.borrow();
+    assert_eq!(fk.log[0], [SET_STANDBY, STANDBY_RC]);
+    assert_eq!(fk.find(SET_SLEEP).unwrap(), [SET_SLEEP, 0x00]);
+    assert_eq!(fk.reset_log.last(), Some(&false));
+}
+
+/// A duty-cycled chip leaves RX after a packet into the configured fallback mode
+/// (`SetRxTxFallbackMode(FS)` from `init`), not STBY_RC. 0xC4 is the status byte the T1
+/// answered with RX_DONE pending at 913.8/62.5/SF8 (mode 4 = FS, command status 2 = data
+/// available). The frame must be taken and read, not dropped as an unreadable status.
+#[test]
+fn dc_rx_done_in_fallback_fs_is_taken_and_read() {
+    let f = Fake::sx1262();
+    let mut d = cycling(&f);
+    arm_frame(
+        &f,
+        IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID | IRQ_RX_DONE,
+        20,
+    );
+    let status = f.borrow().status_after_rx_ends();
+    assert_eq!(
+        status >> 4,
+        MODE_FS,
+        "init must leave the fake in the FS fallback"
+    );
+    f.borrow_mut().status = status;
+    let irq = block_on(d.take_irq()).unwrap();
+    assert!(irq.contains(Irq::RX_DONE), "RX_DONE lost: {irq:?}");
+    // The chip stopped cycling by itself: the driver must not keep treating it as cycling.
+    assert_eq!(d.mode(), Mode::Standby);
+    let mut buf = [0u8; 255];
+    assert_eq!(block_on(d.read_rx(&mut buf)).map(|m| m.len), Ok(20));
+    assert_eq!(&buf[..20], &(0..20).collect::<Vec<u8>>()[..]);
+}
+
+/// The status byte seen on hardware (0xC4: mode FS, bit 7 set) is accepted as it is.
+#[test]
+fn dc_hardware_fs_status_byte_is_accepted_with_a_terminal_irq() {
+    for irq_bits in [IRQ_RX_DONE, IRQ_CRC_ERR, IRQ_TIMEOUT] {
+        let f = Fake::sx1262();
+        let mut d = cycling(&f);
+        arm_frame(&f, irq_bits, 20);
+        f.borrow_mut().status = 0xC4;
+        let irq = block_on(d.take_irq()).unwrap();
+        assert!(!irq.is_empty(), "{irq_bits:#x} lost");
+        assert_eq!(d.mode(), Mode::Standby);
+    }
+}
+
+/// FS with nothing terminal pending is not a state a duty cycle leaves the chip in: it is not
+/// trusted, and nothing is read from it.
+#[test]
+fn dc_fs_status_without_a_terminal_irq_is_not_trusted() {
+    let f = Fake::sx1262();
+    let mut d = cycling(&f);
+    f.borrow_mut().irq = IRQ_PREAMBLE_DETECTED;
+    f.borrow_mut().status = 0xC4;
+    assert!(block_on(d.take_irq()).unwrap().is_empty());
+    assert_eq!(d.mode(), Mode::Rx);
+}

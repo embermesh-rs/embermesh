@@ -1,0 +1,18 @@
+[package]
+name = "em-conformance"
+description = "Test-only: replays the ember-meshcore golden vectors (C++ oracle output) into the embermesh roles, CLI and prefs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+meshcore = { package = "ember-meshcore", path = "../../ember-meshcore/meshcore" }
+embermesh = { path = "../embermesh", features = ["ram", "testkit"] }
+serde_json = "1"
+# Names the `heapless::Vec` in `MeshHandler` lookup signatures (same version meshcore uses).
+heapless = { version = "0.9.4", default-features = false }

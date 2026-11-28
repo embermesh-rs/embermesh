@@ -1,0 +1,256 @@
+//! The repeater's [`CliHost`]: the CLI's view of the handler, the mesh and the board.
+
+use core::fmt;
+
+use meshcore::identity::LocalIdentity;
+use meshcore::mesh::Mesh;
+use meshcore::radio::Radio;
+use meshcore::time::{ClockError, TimeSource};
+
+use super::handler::RepeaterMesh;
+use crate::cli::{
+    CliCaps, CliHost, CoreStats, Neighbor, PacketStats, RadioActive, RadioStats, RegionState,
+};
+use crate::policy::ZcPolicy;
+use crate::prefs::NodePrefs;
+use crate::role::RoleKind;
+use crate::role::Sys;
+use crate::roles::radio_glue::{apply_cad_prefs, dc_state};
+use crate::roles::server::gather_stats;
+use crate::tx_guard::TxGate;
+
+/// Borrows what one CLI command may touch.
+pub(super) struct Host<'a, 'e, R: Radio> {
+    pub(super) mesh: &'a mut Mesh<R>,
+    pub(super) zc: &'a mut ZcPolicy<RepeaterMesh>,
+    pub(super) sys: &'a mut Sys<'e>,
+    pub(super) uptime_secs: u32,
+    usb_power: Option<bool>,
+}
+
+impl<'a, 'e, R: Radio> Host<'a, 'e, R> {
+    pub(super) fn new(
+        mesh: &'a mut Mesh<R>,
+        zc: &'a mut ZcPolicy<RepeaterMesh>,
+        sys: &'a mut Sys<'e>,
+        uptime_secs: u32,
+    ) -> Self {
+        let usb_power = sys.board.external_powered();
+        Self {
+            mesh,
+            zc,
+            sys,
+            uptime_secs,
+            usb_power,
+        }
+    }
+
+    fn inner(&self) -> &RepeaterMesh {
+        self.zc.inner()
+    }
+}
+
+impl<R: Radio> CliHost for Host<'_, '_, R> {
+    crate::gps::gps_cli_host!();
+    fn caps(&self) -> &CliCaps {
+        self.inner().caps()
+    }
+    fn prefs(&self) -> &NodePrefs {
+        &self.inner().prefs
+    }
+    fn prefs_mut(&mut self) -> &mut NodePrefs {
+        &mut self.zc.inner_mut().prefs
+    }
+    fn firmware_version(&self) -> &str {
+        self.inner().fw_version()
+    }
+    fn build_date(&self) -> &str {
+        self.inner().build_date()
+    }
+    fn manufacturer_name(&self) -> &str {
+        self.inner().manufacturer()
+    }
+    fn identity(&self) -> &LocalIdentity {
+        self.mesh.self_id()
+    }
+    fn stage_identity(&mut self, id: LocalIdentity) {
+        self.zc.inner_mut().staged_identity = Some(id);
+    }
+
+    fn clock_now(&self) -> u32 {
+        self.sys.env.rtc.now()
+    }
+    /// A manual set arms the sync's 7-day suppression (`MeshTimeSync::noteManualSync`).
+    fn clock_set(&mut self, secs: u32, src: TimeSource) -> Result<(), ClockError> {
+        self.sys.env.rtc.set(secs, src)?;
+        // A manual or admin set, a companion sync, GPS or a retained clock are trusted; the mesh
+        // time sync never goes through here.
+        if matches!(
+            src,
+            TimeSource::Manual | TimeSource::Gps | TimeSource::ClockReboot
+        ) {
+            let now_ms = self.sys.env.ms.millis();
+            self.zc.inner_mut().anchor.set(secs, now_ms);
+        }
+        if src == TimeSource::Manual {
+            let now = self.sys.env.ms.millis();
+            self.zc.inner_mut().timesync.note_manual_sync(now);
+        }
+        Ok(())
+    }
+
+    fn mesh_time_sync_available(&self) -> bool {
+        true
+    }
+    fn format_mesh_time_sync(
+        &mut self,
+        out: &mut dyn fmt::Write,
+        cap: usize,
+        now: u32,
+        enabled: bool,
+    ) {
+        let mut buf = [0u8; crate::cli::LOCAL_REPLY_MAX + 1];
+        let cap = cap.min(buf.len());
+        let ms = self.sys.env.ms.millis();
+        let n = self
+            .inner()
+            .timesync
+            .format_status(ms, now, enabled, &mut buf[..cap]);
+        // The text is ASCII.
+        if let Ok(text) = core::str::from_utf8(&buf[..n]) {
+            let _ = out.write_str(text);
+        }
+    }
+
+    fn battery_mv(&mut self) -> u16 {
+        self.sys.board.battery_mv().unwrap_or(0)
+    }
+    fn usb_powered(&self) -> Option<bool> {
+        self.usb_power
+    }
+    fn external_powered(&mut self) -> bool {
+        self.usb_power.unwrap_or(false)
+    }
+    fn reset_reason(&self) -> &str {
+        self.sys.board.reset_reason()
+    }
+    fn shutdown_reason(&self) -> &str {
+        self.sys.board.shutdown_reason()
+    }
+    fn boot_voltage_mv(&self) -> u16 {
+        self.sys.board.boot_voltage_mv()
+    }
+
+    fn set_rx_boosted_gain(&mut self, on: bool) -> bool {
+        self.sys.radio.set_rx_boosted_gain(on)
+    }
+    fn contention_estimate(&self) -> f32 {
+        self.zc.contention().contention_estimate()
+    }
+    fn flood_delay_factor(&self) -> f32 {
+        self.zc.contention().flood_delay_factor()
+    }
+    fn set_backoff_multiplier(&mut self, m: f32) {
+        self.zc.contention_mut().set_backoff_multiplier(m);
+    }
+    fn format_cad_status(&mut self, out: &mut dyn fmt::Write, cap: usize) -> bool {
+        self.sys.radio.format_cad_status(out, cap)
+    }
+    fn apply_cad_prefs(&mut self) {
+        apply_cad_prefs(&mut self.zc.inner_mut().prefs, &mut *self.sys.radio);
+    }
+    fn reset_cad_stats(&mut self) {
+        self.sys.radio.cad_reset_stats();
+    }
+    fn duty_cycle_restarts(&self) -> u32 {
+        self.sys.radio.dc_restarts()
+    }
+
+    fn clear_stats(&mut self) {
+        self.mesh.reset_stats();
+        self.mesh.tables_mut().reset_stats();
+    }
+    fn core_stats(&mut self) -> Option<CoreStats> {
+        let s = gather_stats(self.mesh, self.sys, self.uptime_secs);
+        Some(CoreStats {
+            battery_mv: s.battery_mv,
+            uptime_secs: s.uptime_secs,
+            errors: s.err_flags,
+            queue_len: u32::from(s.queue_len),
+        })
+    }
+    fn tx_gate(&self) -> TxGate {
+        self.sys.radio.tx_gate()
+    }
+    fn radio_active(&mut self) -> Option<RadioActive> {
+        Some(RadioActive {
+            modem: self.sys.radio.modem(),
+            gate: self.sys.radio.tx_gate(),
+            blocked: self.sys.radio.tx_blocked(),
+            diag: self.sys.radio.rx_diag(),
+            dc: dc_state(&self.inner().prefs, RoleKind::Repeater, &*self.sys.radio),
+        })
+    }
+    fn radio_stats(&mut self) -> Option<RadioStats> {
+        let s = gather_stats(self.mesh, self.sys, self.uptime_secs);
+        Some(RadioStats {
+            noise_floor: s.noise_floor,
+            last_rssi: s.last_rssi,
+            last_snr: f32::from(s.last_snr_q4) / 4.0,
+            tx_air_secs: s.air_secs,
+            rx_air_secs: s.rx_air_secs,
+        })
+    }
+    fn packet_stats(&mut self) -> Option<PacketStats> {
+        let s = gather_stats(self.mesh, self.sys, self.uptime_secs);
+        Some(PacketStats {
+            recv: s.recv,
+            sent: s.sent,
+            flood_tx: s.sent_flood,
+            direct_tx: s.sent_direct,
+            flood_rx: s.recv_flood,
+            direct_rx: s.recv_direct,
+            recv_errors: s.recv_errors,
+        })
+    }
+
+    fn neighbors(&self) -> Option<&[Neighbor]> {
+        Some(&self.inner().neighbours)
+    }
+    fn remove_neighbor(&mut self, key: &[u8]) {
+        self.zc.inner_mut().remove_neighbor(key);
+    }
+
+    fn regions(&mut self) -> Option<&mut RegionState> {
+        Some(&mut self.zc.inner_mut().regions)
+    }
+    fn default_region_changed(&mut self) {
+        self.zc.inner_mut().refresh_default_scope();
+    }
+
+    /// Refuses a key that is not a curve point (`ClientAcl::apply_permissions`). The CLI adds
+    /// [`SaveMask::ACL`](crate::effects::SaveMask::ACL) to its effects.
+    fn apply_permissions(&mut self, pubkey: &[u8], perms: u8) -> bool {
+        self.zc
+            .inner_mut()
+            .acl
+            .apply_permissions(self.mesh.self_id(), pubkey, perms)
+    }
+    fn for_each_acl(&self, f: &mut dyn FnMut(u8, &[u8; 32])) {
+        for c in self.inner().acl.iter() {
+            f(c.permissions, &c.id.pub_key);
+        }
+    }
+    fn console_write(&mut self, bytes: &[u8]) {
+        self.sys.console.write(bytes);
+    }
+
+    fn update_advert_timer(&mut self) {
+        let now = self.sys.env.ms.millis();
+        self.zc.inner_mut().update_advert_timer(now);
+    }
+    fn update_flood_advert_timer(&mut self) {
+        let now = self.sys.env.ms.millis();
+        self.zc.inner_mut().update_flood_advert_timer(now);
+    }
+}

@@ -1,0 +1,370 @@
+[package]
+name = "fw-nrf"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+publish = false
+description = "EmberMesh firmware for the nRF52840 boards (XIAO nRF52840, Heltec Mesh Node T1, RAK3401 1 W, LilyGo T-Echo); nRF54L15 in progress (P7)"
+autobins = false
+
+# Separate firmware workspace: not a member of the embermesh workspace.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+# Only builds for the chip. The pure logic in `src/pure` is tested on the host by `host-tests`.
+test = false
+doctest = false
+
+[[bin]]
+name = "xiao_nrf52840_repeater"
+path = "src/bin/xiao_nrf52840_repeater.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "xiao_nrf52840_companion"
+path = "src/bin/xiao_nrf52840_companion.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "heltec_t1_repeater"
+path = "src/bin/heltec_t1_repeater.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "heltec_t1_companion"
+path = "src/bin/heltec_t1_companion.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "rak3401_1w_repeater"
+path = "src/bin/rak3401_1w_repeater.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "rak3401_1w_companion"
+path = "src/bin/rak3401_1w_companion.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+# P5 roles (skeletons until units R, S and K land); built in CI, not yet shipped by build-uf2.sh.
+[[bin]]
+name = "xiao_nrf52840_room_server"
+path = "src/bin/xiao_nrf52840_room_server.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "xiao_nrf52840_sensor"
+path = "src/bin/xiao_nrf52840_sensor.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "xiao_nrf52840_kiss"
+path = "src/bin/xiao_nrf52840_kiss.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "heltec_t1_room_server"
+path = "src/bin/heltec_t1_room_server.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "heltec_t1_sensor"
+path = "src/bin/heltec_t1_sensor.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "heltec_t1_kiss"
+path = "src/bin/heltec_t1_kiss.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "lilygo_techo_repeater"
+path = "src/bin/lilygo_techo_repeater.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "lilygo_techo_companion"
+path = "src/bin/lilygo_techo_companion.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "lilygo_techo_room_server"
+path = "src/bin/lilygo_techo_room_server.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "lilygo_techo_sensor"
+path = "src/bin/lilygo_techo_sensor.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "lilygo_techo_kiss"
+path = "src/bin/lilygo_techo_kiss.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+# Dev only, not shipped: hardware bring-up (HIL-0).
+[[bin]]
+name = "bringup"
+path = "src/bin/bringup.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+# Dev only, not shipped: on-target P-256 (LESC) known-answer test (heltec_t1 layout on the nRF52840,
+# the XIAO nRF54L15 on the nRF54L15).
+[[bin]]
+name = "p256_selftest"
+path = "src/bin/p256_selftest.rs"
+test = false
+bench = false
+required-features = ["p256-selftest"]
+
+[[bin]]
+name = "xiao_nrf54l15_companion"
+path = "src/bin/xiao_nrf54l15_companion.rs"
+test = false
+bench = false
+required-features = ["nrf54l15"]
+
+[[bin]]
+name = "xiao_nrf54l15_repeater"
+path = "src/bin/xiao_nrf54l15_repeater.rs"
+test = false
+bench = false
+required-features = ["nrf54l15"]
+
+[[bin]]
+name = "xiao_nrf54l15_room_server"
+path = "src/bin/xiao_nrf54l15_room_server.rs"
+test = false
+bench = false
+required-features = ["nrf54l15"]
+
+[[bin]]
+name = "xiao_nrf54l15_sensor"
+path = "src/bin/xiao_nrf54l15_sensor.rs"
+test = false
+bench = false
+required-features = ["nrf54l15"]
+
+[[bin]]
+name = "xiao_nrf54l15_kiss"
+path = "src/bin/xiao_nrf54l15_kiss.rs"
+test = false
+bench = false
+required-features = ["nrf54l15"]
+
+# Dev only, not shipped: hardware bring-up of the nRF54L15 (UARTE20 console).
+[[bin]]
+name = "bringup_nrf54"
+path = "src/bin/bringup_nrf54.rs"
+test = false
+bench = false
+required-features = ["nrf54l15"]
+
+[features]
+# The on-target P-256 self-test image (exposes the vendored trouble-host `selftest` hooks).
+p256-selftest = ["trouble-host/selftest"]
+# Fallback: hold the HFXO for the whole run (pre-P5c behaviour, D152).
+hfxo-always-held = []
+# The chip is the only cfg; the board is picked by the binary.
+default = ["nrf52840", "stack-logs", "qspi"]
+# The BLE stack crates (trouble-host, nrf-sdc, nrf-mpsl) log through `log`. Their records pull Debug
+# impls and format strings (AttReq, bt_hci::Error, u128 Display ...: several KB). Companion release
+# images drop it: the companion filters below WARN and its logs are not routed to USB (no
+# `usb-log`), so nothing a user can read is lost. build-uf2.sh builds the companions with
+# `--no-default-features --features nrf52840,...`; repeaters and plain `cargo build` keep it.
+stack-logs = ["trouble-host/log", "nrf-mpsl/log", "nrf-sdc/log"]
+# The external QSPI flash (/ext): the QSPI driver, `QspiExt` and the second littlefs volume
+# instantiation. Boards with the flash (XIAO nRF52840, T-Echo) need it, and the build refuses an image
+# without it (`ext_flash_needs_qspi` in lib.rs). The Heltec T1 and RAK3401 have no
+# external flash: build-uf2.sh builds them without it, and `Store` then has no `/ext` type at all.
+# On by default so a plain `cargo build` of any board is complete.
+qspi = []
+# Dev builds: log the stack high-water mark and free RAM periodically.
+dev-stats = []
+# Debug only, never in a shipped image (D139): a power-off ends in an awake loop with the rails
+# off instead of System OFF, so a probe can attach to a node that was just powered off (the
+# debug domain stays up). build-uf2.sh never enables it. On the nRF52 SWD already works in System
+# ON idle; the nRF54L meaning (keep the debug domain up) comes with P7.
+debug-awake = []
+# Bench only: power-off waits for the USB cable to be pulled, then enters System OFF (current measurement).
+off-after-unplug = []
+# Compiles out EVERY log record in release builds (the `log` crate's `release_max_level_off`; D133).
+# Companion images only: the companion already filters below WARN at runtime, while the repeater's
+# USB console keeps its INFO lines. `log` features are global per build, so build-uf2.sh builds
+# the companion bins with this and the repeater bins without, in separate cargo invocations.
+quiet-logs = ["log/release_max_level_off"]
+# Compiles out DEBUG and TRACE records in release builds (`log/release_max_level_info`). For the
+# repeater, room server, sensor and KISS images, which filter at INFO or WARN at runtime anyway
+# (`level_policy`), so their INFO console is unchanged. Not for companions (`quiet-logs`).
+info-logs = ["log/release_max_level_info"]
+# Full logs (DEBUG, with the Debug output) in a release image, for a companion that must fit the
+# slot (a plain debug build does not). Cargo features only add, so this cannot undo `quiet-logs`:
+# `VERBOSE=1 ./build-uf2.sh` builds with this instead of `quiet-logs`. Do not combine the two.
+verbose-logs = []
+# TEST ONLY, never in a shipped image: repeater console commands `hang` (wedges the mesh loop) and
+# `panic`, to prove boot-loop detection on hardware. build-uf2.sh never enables it.
+hang-test = []
+# The TFT driver and boot splash (Heltec T1 companion). Without it the T1 holds the panel supply and
+# backlight off and the image carries no display code. build-uf2.sh enables it for heltec_t1_companion.
+display = []
+# Debug only: a text trace of the buttons, the UI and what can stall them (flash, radio TX, LED,
+# display flushes, melodies), streamed on a second USB CDC ACM interface; the first keeps the
+# companion protocol.
+button-debug = ["display", "em-app/usb-trace"]
+# The GPS receiver (UARTE0 + a rail and reset pin, NMEA) and its duty cycle, on a board that has one
+# (Heltec T1). Without it the T1 holds the GNSS rail off and the image carries no GPS code.
+# build-uf2.sh enables it for the heltec_t1 images that run a role (all but KISS).
+gps = []
+# The T-Echo's SSD1681 e-paper (200x200, 1 bpp) in place of the T1's TFT: the UI draws into a 200x200
+# frame buffer, refreshes are partial with a periodic full one. Implies `display`.
+epd = ["display"]
+# The chip: exactly one of `nrf52840` and `nrf54l15` (chip/mod.rs refuses anything else).
+# nrf52840 (the shipped boards: nRF52 UF2 bootloader, USB CDC ACM wired link, RTC1 time driver).
+nrf52840 = [
+    "embassy-nrf/nrf52840",
+    "embassy-nrf/time-driver-rtc1",
+    "embassy-time/tick-hz-32_768",
+    "nrf-mpsl/nrf52840",
+    "nrf-sdc/nrf52840",
+    "dep:embassy-usb",
+    "em-app/usb",
+]
+# nrf54l15 (P7: the XIAO nRF54L15; no bootloader, SWD only; UARTE20 wired link; GRTC time driver
+# at 1 MHz, on CC[0] in the vendored embassy-nrf). Build with `--no-default-features` and
+# `--target thumbv8m.main-none-eabihf`. The nRF52-only features (display, epd, gps, button-debug,
+# off-after-unplug, qspi) and dev-stats (not ported yet) are compile errors with it.
+nrf54l15 = [
+    "embassy-nrf/nrf54l15-app-s",
+    "embassy-nrf/time-driver-grtc",
+    "nrf-mpsl/nrf54l15-app-s",
+    "nrf-sdc/nrf54l15-app-s",
+    "em-app/serial",
+    "dep:sha2",
+]
+# nrf54l15 only (D165): the companion also runs its protocol on the UART bridge. On in dev/HIL
+# images, off in release images (ZephCore parity: BLE only).
+uart-companion = []
+
+[dependencies]
+em-app = { path = "../em-app", features = ["ble"] }
+em-radio = { path = "../em-radio" }
+embermesh = { path = "../embermesh" }
+meshcore = { package = "ember-meshcore", path = "../../ember-meshcore/meshcore", default-features = false }
+cortex-m = "0.7.7"
+# set-vtor: point VTOR at our own vector table so interrupts do not go through the resident
+# MBR/SoftDevice forwarding (see spikes/s1-ble TESTING.md, "Why VTOR").
+# paint-stack: the stack high-water mark is measured. It is also the
+# boot-time wipe of dead stack: the reset handler paints all of `_stack_end.._stack_start`
+# (D157), so secrets left there by an abort or a soft reset are gone before `main`. Keep it.
+cortex-m-rt = { version = "0.7.5", features = ["set-vtor", "set-sp", "paint-stack"] }
+embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread", "executor-interrupt"] }
+embassy-futures = "0.1.2"
+embassy-nrf = { version = "0.11", default-features = false, features = [
+    "rt",
+    "gpiote",
+    "unstable-pac",
+] }
+embassy-sync = "0.8"
+embassy-time = "0.5.1"
+embedded-hal = "1.0"
+embedded-hal-async = "1.0"
+embedded-storage = "0.3"
+embassy-usb = { version = "0.6", default-features = false, optional = true }
+heapless = "0.9"
+log = "0.4.16"
+# `fault-hook` (vendored patch): the MPSL assert and SDC fault handlers call `embermesh_fault_hook`
+# (chip/boot.rs) to record their cause before the abort (D154 option B).
+nrf-mpsl = { version = "0.4", default-features = false, features = ["critical-section-impl", "fault-hook"] }
+nrf-sdc = { version = "0.4", default-features = false, features = ["peripheral", "fault-hook"] }
+rand_core = { version = "0.9", default-features = false }
+# nrf54l15 only: SHA-512 conditioning of the CRACEN output (already in the tree through meshcore).
+sha2 = { version = "0.11.1", default-features = false, optional = true }
+static_cell = "2.1"
+zeroize = { version = "1.9", default-features = false }
+trouble-host = { version = "0.8", default-features = false, features = [
+    "peripheral",
+    "gatt",
+    "derive",
+    "security",
+    # LESC P-256 on the P256-Cortex-M4 assembly instead of RustCrypto p256 (see vendor/trouble-host/PATCHES.md).
+    "security-p256-cortex-m4",
+    "default-packet-pool",
+    "default-packet-pool-mtu-251",
+] }
+
+[patch.crates-io]
+# Vendored littlefs2 0.8.1 with `Config::disk_version` (cannot mount a Zephyr 2.1 volume otherwise).
+littlefs2 = { path = "../vendor/littlefs2" }
+# Vendored curve25519-dalek 5.0.0: scalar mul/reduce share `montgomery_mul` (P7b, D172). See its PATCHES.md.
+curve25519-dalek = { path = "../../ember-meshcore/vendor/curve25519-dalek" }
+# Vendored embassy-nrf 0.11.0: the GRTC time driver uses CC[0], not CC[11] shared with MPSL (nRF54L). See its PATCHES.md.
+embassy-nrf = { path = "../vendor/embassy-nrf" }
+# Vendored nrf-mpsl 0.4.0: its flash mutex masks every MPSL high-priority IRQ, not only TIMER0
+# (upstream panics with "RefCell already borrowed"). See its PATCHES.md.
+nrf-mpsl = { path = "../vendor/nrf-mpsl" }
+# Vendored nrf-sdc 0.4.0: the fault handler calls an application hook before it panics (D154).
+nrf-sdc = { path = "../vendor/nrf-sdc" }
+# Vendored trouble-host 0.8.0 (LESC secrets wiped) and the P256-Cortex-M4 crates it uses with the
+# `security-p256-cortex-m4` feature (wipe on drop, `agree` checks the C result). See each PATCHES.md.
+trouble-host = { path = "../vendor/trouble-host" }
+p256-cortex-m4 = { path = "../vendor/p256-cortex-m4" }
+p256-cortex-m4-sys = { path = "../vendor/p256-cortex-m4-sys" }
+
+[profile.release]
+# "z" measured 32 KiB smaller than "s" with the compact sha2 backend (per-crate "z" was worse).
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+# No debug info in release images (it is not flashed, but it makes the ELF and the builds large);
+# `cargo build` (dev) keeps it.
+debug = 0
+panic = "abort"
+incremental = false
+
+[profile.dev]
+opt-level = "s"
+panic = "abort"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"

@@ -1,0 +1,1284 @@
+//! `RepeaterMesh`: the repeater's mesh handler (`app/RepeaterMesh.cpp`).
+//!
+//! It holds the prefs, ACL, neighbours, regions, rate limiters and timers, answers logins and
+//! requests, and decides what to forward. It runs inside `ZcPolicy`, which owns the dispatcher
+//! policy and the adaptive delays. Anything that needs the mesh, the board or the radio (stats
+//! replies, the CLI) is queued as a [`Job`] and run by the role after `mesh.poll`.
+//!
+//! Logging: nothing here logs frame bytes, keys or passwords (decision 30).
+
+use heapless::{Deque, Vec};
+use meshcore::acl::{
+    ClientAcl, OUT_PATH_UNKNOWN, PERM_ACL_ADMIN, PERM_ACL_GUEST, PERM_ACL_ROLE_MASK,
+};
+use meshcore::advert::{ADV_TYPE_REPEATER, AdvertDataBuilder, AdvertDataParser};
+use meshcore::consts::{
+    MAX_ADVERT_DATA_SIZE, MAX_PACKET_PAYLOAD, MAX_PATH_SIZE, PAYLOAD_TYPE_ANON_REQ,
+    PAYLOAD_TYPE_REQ, PAYLOAD_TYPE_RESPONSE, PAYLOAD_TYPE_TXT_MSG, PUB_KEY_SIZE,
+    ROUTE_TYPE_TRANSPORT_FLOOD,
+};
+use meshcore::crypto::sha256_into;
+use meshcore::identity::{Identity, LocalIdentity};
+use meshcore::lpp::CayenneLpp;
+use meshcore::mesh::{MAX_SEARCH_RESULTS, MeshCtx, MeshHandler};
+use meshcore::packet::Packet;
+use meshcore::pool::PacketHandle;
+use meshcore::region::{MAX_REGION_ENTRIES, REGION_DENY_FLOOD, RegionEntry, RegionMap};
+use meshcore::time::UniqueTime;
+use meshcore::transport_key::TransportKeyStore;
+use meshcore::transport_key::{TRANSPORT_KEY_SIZE, TransportKey};
+use meshcore::txt::{TXT_TYPE_CLI_COMMAND, TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, c_str};
+use zeroize::Zeroize;
+
+use crate::cli::{CliCaps, Neighbor, RegionState};
+use crate::effects::{ModemConfig, SaveMask};
+use crate::ext::contention::flood_jitter_max_ms;
+use crate::ext::rate_limiter::RateLimiter;
+use crate::ext::timesync::MeshTimeSync;
+use crate::policy::{ZcConfigSource, ZcPolicyConfig};
+use crate::prefs::{LOOP_DETECT_MINIMAL, LOOP_DETECT_MODERATE, NodePrefs, cstr_bytes};
+use crate::role::Slot;
+use crate::roles::server::{
+    ClockAnchor, PwMatch, ReplyRoute, ReplyScope, ScopeChoice, Secret, StatsInput, TsFlush,
+    admin_last, choose_reply_route, choose_reply_scope, copy_path, hop_limit_exceeded, is_due,
+    is_unscoped_flood, match_password, read_u32,
+};
+
+/// Neighbour table size (`CONFIG_ZEPHCORE_MAX_NEIGHBOURS` default).
+pub const MAX_NEIGHBOURS: usize = 50;
+/// Remote requests and commands queued between two polls.
+pub const JOB_QUEUE_DEPTH: usize = 4;
+/// Delay of a reply to a request (`SERVER_RESPONSE_DELAY`).
+pub const SERVER_RESPONSE_DELAY_MS: u32 = 300;
+/// Delay of the ACK of a legacy plain-text command (`TXT_ACK_DELAY`).
+pub const TXT_ACK_DELAY_MS: u32 = 200;
+/// Delay of a CLI reply (`CLI_REPLY_DELAY_MILLIS`).
+pub const CLI_REPLY_DELAY_MS: u32 = 600;
+/// `FIRMWARE_VER_LEVEL` in the login reply.
+const FIRMWARE_VER_LEVEL: u8 = 2;
+
+const REQ_TYPE_GET_STATUS: u8 = 0x01;
+const REQ_TYPE_GET_TELEMETRY_DATA: u8 = 0x03;
+const REQ_TYPE_GET_ACCESS_LIST: u8 = 0x05;
+const REQ_TYPE_GET_NEIGHBOURS: u8 = 0x06;
+const REQ_TYPE_GET_OWNER_INFO: u8 = 0x07;
+
+const ANON_REQ_TYPE_REGIONS: u8 = 0x01;
+const ANON_REQ_TYPE_OWNER: u8 = 0x02;
+const ANON_REQ_TYPE_BASIC: u8 = 0x03;
+
+const CTL_TYPE_NODE_DISCOVER_REQ: u8 = 0x80;
+const CTL_TYPE_NODE_DISCOVER_RESP: u8 = 0x90;
+
+const TELEM_CHANNEL_SELF: u8 = 1;
+/// `sizeof(RepeaterStats)`.
+const STATS_LEN: usize = 56;
+
+/// `max_loop_minimal`, `_moderate` and `_strict`, indexed by hash size.
+const MAX_LOOP_MINIMAL: [u8; 4] = [0, 4, 2, 1];
+const MAX_LOOP_MODERATE: [u8; 4] = [0, 2, 1, 1];
+const MAX_LOOP_STRICT: [u8; 4] = [0, 1, 1, 1];
+
+/// What a queued job is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JobKind {
+    /// A `REQ` (status, telemetry, ACL, neighbours, owner info).
+    Req,
+    /// A remote CLI command (text message from an admin).
+    Cli,
+}
+
+/// A remote request or command, run after `mesh.poll` (design: remote CLI queued, depth 4).
+#[derive(Debug)]
+pub(crate) struct Job {
+    pub(crate) kind: JobKind,
+    pub(crate) client: Identity,
+    /// The sender's timestamp.
+    pub(crate) ts: u32,
+    pub(crate) is_flood: bool,
+    pub(crate) hash_size: u8,
+    pub(crate) path: [u8; MAX_PATH_SIZE],
+    pub(crate) path_len: u8,
+    pub(crate) scope: ReplyScope,
+    /// REQ: the payload after the timestamp. CLI: the command text.
+    pub(crate) data: Vec<u8, MAX_PACKET_PAYLOAD>,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // A command can carry a password.
+        self.data.as_mut_slice().zeroize();
+    }
+}
+
+/// The repeater's mesh handler.
+#[derive(Debug)]
+pub struct RepeaterMesh {
+    pub(crate) prefs: NodePrefs,
+    /// Set by [`init`](Self::init); a [`Slot`] because `CliCaps` has niches.
+    caps: Slot<CliCaps>,
+    fw_version: Option<&'static str>,
+    build_date: Option<&'static str>,
+    manufacturer: Option<&'static str>,
+    pub(crate) acl: ClientAcl,
+    /// The clock as trusted sources set it; the admin replay floor follows it.
+    pub(crate) anchor: ClockAnchor,
+    /// The live GPS position in degrees (ZephCore `sensors.node_lat/lon`): what `gps advert share`
+    /// advertises and `gps setloc` copies; 0, 0 until the first fix. Never saved.
+    pub(crate) live_lat: f64,
+    /// See `live_lat`.
+    pub(crate) live_lon: f64,
+    /// Client timestamps not yet in the sidecar file.
+    pub(crate) ts_flush: TsFlush,
+    pub(crate) regions: RegionState,
+    key_store: TransportKeyStore,
+    default_scope: TransportKey,
+    pub(crate) neighbours: [Neighbor; MAX_NEIGHBOURS],
+    discover_limiter: RateLimiter,
+    anon_limiter: RateLimiter,
+    login_fail_limiter: RateLimiter,
+    /// Wrong-password attempts over the limit (ZephCore only logs them).
+    pub(crate) login_rate_limited: u32,
+    pending_discover_tag: u32,
+    pending_discover_until: u32,
+    unique: UniqueTime,
+    pub(crate) jobs: Deque<Job, JOB_QUEUE_DEPTH>,
+    /// Stores the mesh hooks asked to write, drained by the role.
+    pub(crate) pending_save: SaveMask,
+    pub(crate) staged_identity: Option<LocalIdentity>,
+    /// The contention tracker's flood-delay factor, refreshed by the role before each poll.
+    pub(crate) flood_factor: f32,
+    pub(crate) next_local_advert: Option<u32>,
+    pub(crate) next_flood_advert: Option<u32>,
+    pub(crate) initial_advert_at: Option<u32>,
+    pub(crate) set_radio_at: Option<u32>,
+    pub(crate) revert_radio_at: Option<u32>,
+    pub(crate) pending_radio: Option<ModemConfig>,
+    /// Mesh time sync (decision 73), fed by [`on_advert_recv`](MeshHandler::on_advert_recv) and
+    /// ticked by the role. Not forward-only (decision 82).
+    pub(crate) timesync: MeshTimeSync,
+}
+
+impl ZcConfigSource for RepeaterMesh {
+    fn zc_config(&self) -> ZcPolicyConfig {
+        ZcPolicyConfig::from_prefs(&self.prefs, None)
+    }
+}
+
+impl RepeaterMesh {
+    /// A handler of which every byte is zero, so a role holding it can live in `.bss`
+    /// (P4-DESIGN section 3). Not usable until [`init`](Self::init) has run.
+    pub(crate) const fn blank() -> Self {
+        Self {
+            prefs: NodePrefs::BLANK,
+            caps: Slot::Empty,
+            fw_version: None,
+            build_date: None,
+            manufacturer: None,
+            acl: ClientAcl::new(),
+            anchor: ClockAnchor::new(),
+            live_lat: 0.0,
+            live_lon: 0.0,
+            ts_flush: TsFlush::new(),
+            regions: RegionState::blank(),
+            key_store: TransportKeyStore::new(),
+            default_scope: TransportKey {
+                key: [0; TRANSPORT_KEY_SIZE],
+            },
+            neighbours: [Neighbor {
+                pub_key: [0; 32],
+                heard_timestamp: 0,
+                snr: 0,
+            }; MAX_NEIGHBOURS],
+            discover_limiter: RateLimiter::new(0, 0),
+            anon_limiter: RateLimiter::new(0, 0),
+            login_fail_limiter: RateLimiter::new(0, 0),
+            login_rate_limited: 0,
+            pending_discover_tag: 0,
+            pending_discover_until: 0,
+            unique: UniqueTime::new(),
+            jobs: Deque::new(),
+            pending_save: SaveMask::NONE,
+            staged_identity: None,
+            flood_factor: 0.0,
+            next_local_advert: None,
+            next_flood_advert: None,
+            initial_advert_at: None,
+            set_radio_at: None,
+            revert_radio_at: None,
+            pending_radio: None,
+            timesync: MeshTimeSync::new(false),
+        }
+    }
+
+    /// Sets the non-zero state of a [`blank`](Self::blank) handler (build facts, region
+    /// wildcard, rate limits, flood factor), in place. Prefs, ACL and regions are loaded by the
+    /// caller.
+    pub(crate) fn init(
+        &mut self,
+        caps: CliCaps,
+        fw_version: &'static str,
+        build_date: &'static str,
+        manufacturer: &'static str,
+    ) {
+        self.caps = Slot::Full(caps);
+        self.fw_version = Some(fw_version);
+        self.build_date = Some(build_date);
+        self.manufacturer = Some(manufacturer);
+        self.regions.init();
+        self.discover_limiter = RateLimiter::new(4, 120);
+        self.anon_limiter = RateLimiter::new(4, 180);
+        self.login_fail_limiter = RateLimiter::new(4, 180);
+        self.flood_factor = 0.5;
+    }
+
+    /// Moves the wall-clock-anchored bookkeeping by a clock step of `delta` seconds
+    /// (`RepeaterMesh::timeSyncTick`), or a backward step would underflow the unsigned "seconds
+    /// ago" arithmetic. 0 is the unset sentinel and stays; a result at or below 0 becomes 1.
+    pub(crate) fn shift_clock_bookkeeping(&mut self, delta: i64) {
+        let shift = |t: u32| -> u32 {
+            let shifted = i64::from(t) + delta;
+            if shifted > 0 {
+                u32::try_from(shifted).unwrap_or(u32::MAX)
+            } else {
+                1
+            }
+        };
+        for n in &mut self.neighbours {
+            if n.heard_timestamp != 0 {
+                n.heard_timestamp = shift(n.heard_timestamp);
+            }
+        }
+        let mut i = 0;
+        while let Some(c) = self.acl.get_by_idx_mut(i) {
+            if c.last_activity != 0 {
+                c.last_activity = shift(c.last_activity);
+            }
+            i += 1;
+        }
+        // A backward step would otherwise wedge these shut until the wall clock catches up.
+        self.discover_limiter.reset();
+        self.anon_limiter.reset();
+        self.login_fail_limiter.reset();
+    }
+
+    /// The CLI caps.
+    ///
+    /// # Panics
+    ///
+    /// Before [`init`](Self::init).
+    pub(crate) fn caps(&self) -> &CliCaps {
+        self.caps.get()
+    }
+
+    /// The firmware version string (empty before [`init`](Self::init)).
+    pub(crate) fn fw_version(&self) -> &'static str {
+        self.fw_version.unwrap_or_default()
+    }
+
+    /// The build date string (empty before [`init`](Self::init)).
+    pub(crate) fn build_date(&self) -> &'static str {
+        self.build_date.unwrap_or_default()
+    }
+
+    /// The manufacturer string (empty before [`init`](Self::init)).
+    pub(crate) fn manufacturer(&self) -> &'static str {
+        self.manufacturer.unwrap_or_default()
+    }
+
+    /// The node's prefs.
+    pub fn prefs(&self) -> &NodePrefs {
+        &self.prefs
+    }
+
+    /// The client access list.
+    pub fn acl(&self) -> &ClientAcl {
+        &self.acl
+    }
+
+    /// The neighbour table (empty entries have `heard_timestamp` 0).
+    pub fn neighbours(&self) -> &[Neighbor] {
+        &self.neighbours
+    }
+
+    /// The default flood scope's transport key (null when there is no default region).
+    pub fn default_scope(&self) -> &TransportKey {
+        &self.default_scope
+    }
+
+    /// Wrong-password attempts beyond the failed-login limit so far.
+    pub fn login_rate_limited(&self) -> u32 {
+        self.login_rate_limited
+    }
+
+    // ---- timers --------------------------------------------------------------------------
+
+    /// `updateAdvertTimer`.
+    pub(crate) fn update_advert_timer(&mut self, now: u32) {
+        let iv = u32::from(self.prefs.advert_interval);
+        self.next_local_advert = (iv > 0).then(|| now.wrapping_add(iv * 2 * 60 * 1000));
+    }
+
+    /// `updateFloodAdvertTimer`.
+    pub(crate) fn update_flood_advert_timer(&mut self, now: u32) {
+        let iv = u32::from(self.prefs.flood_advert_interval);
+        self.next_flood_advert = (iv > 0).then(|| now.wrapping_add(iv * 60 * 60 * 1000));
+    }
+
+    /// Re-derives the default flood scope from the map's default region (`onDefaultRegionChanged`).
+    pub(crate) fn refresh_default_scope(&mut self) {
+        match self.regions.map.default_region().copied() {
+            Some(r) => {
+                let mut k = [TransportKey::default(); 1];
+                if RegionMap::<MAX_REGION_ENTRIES>::transport_keys_for(
+                    &mut self.key_store,
+                    &r,
+                    &mut k,
+                ) > 0
+                {
+                    self.default_scope = k[0];
+                }
+            }
+            None => self.default_scope = TransportKey::default(),
+        }
+    }
+
+    fn hidden(&self) -> bool {
+        self.prefs.advert_interval == 0 && self.prefs.flood_advert_interval == 0
+    }
+
+    // ---- neighbours ----------------------------------------------------------------------
+
+    /// `putNeighbour`: update the known entry, else replace the least recently heard one.
+    fn put_neighbour(&mut self, id: &Identity, snr_q4: i8, now_rtc: u32) {
+        let mut idx = 0;
+        let mut oldest = u32::MAX;
+        for (i, n) in self.neighbours.iter().enumerate() {
+            if n.pub_key == id.pub_key {
+                idx = i;
+                break;
+            }
+            if n.heard_timestamp < oldest {
+                idx = i;
+                oldest = n.heard_timestamp;
+            }
+        }
+        self.neighbours[idx] = Neighbor {
+            pub_key: id.pub_key,
+            heard_timestamp: now_rtc,
+            snr: snr_q4,
+        };
+    }
+
+    /// `removeNeighbor`: clears every entry whose key starts with `key`.
+    pub(crate) fn remove_neighbor(&mut self, key: &[u8]) {
+        let n = key.len().min(PUB_KEY_SIZE);
+        for e in &mut self.neighbours {
+            if e.pub_key[..n] == key[..n] {
+                *e = Neighbor::default();
+            }
+        }
+    }
+
+    // ---- regions and reply scope ---------------------------------------------------------
+
+    /// The region a packet arrived in (`recv_pkt_region`).
+    fn recv_region(&mut self, p: &Packet) -> Option<RegionEntry> {
+        if is_unscoped_flood(p) {
+            let w = self.regions.map.wildcard();
+            if w.flags & REGION_DENY_FLOOD != 0 {
+                None
+            } else {
+                Some(*w)
+            }
+        } else if p.route_type() == ROUTE_TYPE_TRANSPORT_FLOOD {
+            self.regions
+                .map
+                .find_match(&mut self.key_store, p, REGION_DENY_FLOOD)
+                .copied()
+        } else {
+            None
+        }
+    }
+
+    fn reply_scope(&mut self, p: &Packet) -> ReplyScope {
+        let key = self
+            .recv_region(p)
+            .filter(|r| !r.is_wildcard())
+            .and_then(|r| {
+                let mut k = [TransportKey::default(); 1];
+                (RegionMap::<MAX_REGION_ENTRIES>::transport_keys_for(
+                    &mut self.key_store,
+                    &r,
+                    &mut k,
+                ) > 0)
+                    .then_some(k[0])
+            });
+        ReplyScope {
+            key,
+            unscoped_flood: is_unscoped_flood(p),
+        }
+    }
+
+    /// `sendFloodScoped`.
+    fn send_flood_scoped(
+        ctx: &mut MeshCtx<'_>,
+        scope: &TransportKey,
+        h: PacketHandle,
+        delay: u32,
+        hash_size: u8,
+    ) {
+        if scope.is_null() {
+            ctx.send_flood(h, None, delay, hash_size);
+        } else {
+            let code = scope.calc_packet_code(ctx.packet(&h));
+            ctx.send_flood(h, Some([code, 0]), delay, hash_size);
+        }
+    }
+
+    /// `sendFloodReply`, with `chooseReplyScope`.
+    fn send_flood_reply(
+        &self,
+        ctx: &mut MeshCtx<'_>,
+        h: PacketHandle,
+        delay: u32,
+        hash_size: u8,
+        scope: &ReplyScope,
+    ) {
+        let key = match choose_reply_scope(
+            scope.key.is_some(),
+            scope.unscoped_flood,
+            !self.default_scope.is_null(),
+        ) {
+            ScopeChoice::Request => scope.key.unwrap_or_default(),
+            ScopeChoice::Default => self.default_scope,
+            ScopeChoice::None => TransportKey::default(),
+        };
+        Self::send_flood_scoped(ctx, &key, h, delay, hash_size);
+    }
+
+    /// Sends `h` along the stored path, else as a scoped flood.
+    fn send_to_client(
+        &self,
+        ctx: &mut MeshCtx<'_>,
+        h: PacketHandle,
+        out: Option<([u8; MAX_PATH_SIZE], u8)>,
+        delay: u32,
+        hash_size: u8,
+        scope: &ReplyScope,
+    ) {
+        match out {
+            Some((path, len)) => ctx.send_direct(h, &path, len, delay),
+            None => self.send_flood_reply(ctx, h, delay, hash_size, scope),
+        }
+    }
+
+    // ---- adverts and discovery -------------------------------------------------------------
+
+    fn advert_data(&self, out: &mut [u8; MAX_ADVERT_DATA_SIZE]) -> usize {
+        let b = AdvertDataBuilder::new(ADV_TYPE_REPEATER).name(cstr_bytes(&self.prefs.node_name));
+        let b = if self.prefs.advert_loc_policy == crate::prefs::ADVERT_LOC_NONE {
+            b
+        } else if self.prefs.advert_loc_policy == 1 {
+            // ADVERT_LOC_SHARE: the live GPS position (0, 0 until a fix, as ZephCore).
+            b.lat_lon_degrees(self.live_lat, self.live_lon)
+        } else {
+            b.lat_lon_degrees(self.prefs.node_lat, self.prefs.node_lon)
+        };
+        b.encode_to(out)
+    }
+
+    /// `sendSelfAdvertisement(delay, flood)`.
+    pub(crate) fn send_self_advert(&mut self, ctx: &mut MeshCtx<'_>, delay_ms: u32, flood: bool) {
+        let mut app = [0u8; MAX_ADVERT_DATA_SIZE];
+        let n = self.advert_data(&mut app);
+        let Some(h) = ctx.create_advert(&app[..n]) else {
+            return;
+        };
+        if flood {
+            let scope = self.default_scope;
+            Self::send_flood_scoped(
+                ctx,
+                &scope,
+                h,
+                delay_ms,
+                self.prefs.path_hash_mode.wrapping_add(1),
+            );
+        } else {
+            ctx.send_zero_hop(h, None, delay_ms);
+        }
+    }
+
+    /// The loop's periodic adverts (flood first, else local), re-arming both timers after a
+    /// flood and the local one after a local advert.
+    pub(crate) fn run_advert_timers(&mut self, ctx: &mut MeshCtx<'_>) {
+        let now = ctx.millis();
+        if self.next_flood_advert.is_some_and(|t| is_due(now, t)) {
+            self.send_self_advert(ctx, 0, true);
+            self.update_flood_advert_timer(now);
+            self.update_advert_timer(now);
+        } else if self.next_local_advert.is_some_and(|t| is_due(now, t)) {
+            self.send_self_advert(ctx, 0, false);
+            self.update_advert_timer(now);
+        }
+    }
+
+    /// `sendNodeDiscoverReq`.
+    pub(crate) fn send_node_discover_req(&mut self, ctx: &mut MeshCtx<'_>) {
+        let mut data = [0u8; 10];
+        data[0] = CTL_TYPE_NODE_DISCOVER_REQ;
+        data[1] = 1 << ADV_TYPE_REPEATER;
+        ctx.rng().fill_bytes(&mut data[2..6]);
+        self.pending_discover_tag = read_u32(&data[2..6]);
+        self.pending_discover_until = ctx.millis().wrapping_add(60_000);
+        if let Some(h) = ctx.create_control_data(&data) {
+            ctx.send_zero_hop(h, None, 0);
+        }
+    }
+
+    // ---- login and requests ------------------------------------------------------------------
+
+    fn handle_login(
+        &mut self,
+        ctx: &mut MeshCtx<'_>,
+        p: &Packet,
+        sender: &Identity,
+        secret: &[u8; 32],
+        data: &[u8],
+        reply: &mut [u8; MAX_PACKET_PAYLOAD],
+    ) -> usize {
+        let (sender_ts, text, is_flood) = (read_u32(data), &data[4..], p.is_route_flood());
+        let now_rtc = ctx.rtc().now();
+        let known = text.first() == Some(&0) && self.acl.get_client(&sender.pub_key).is_some();
+        if !known {
+            // Zero-padded, full-width constant-time compare (strnlen caps at 15).
+            let mut admin_pw = [0u8; 16];
+            let mut guest_pw = [0u8; 16];
+            let a = cstr_bytes(&self.prefs.password);
+            admin_pw[..a.len().min(15)].copy_from_slice(&a[..a.len().min(15)]);
+            let g = cstr_bytes(&self.prefs.guest_password);
+            guest_pw[..g.len().min(15)].copy_from_slice(&g[..g.len().min(15)]);
+            // An empty admin password disables admin login (it would match an empty request).
+            let matched = match_password(c_str(text), &admin_pw, &guest_pw);
+            admin_pw.zeroize();
+            guest_pw.zeroize();
+            let perms = if matched == PwMatch::Admin {
+                PERM_ACL_ADMIN
+            } else if matched == PwMatch::Guest {
+                PERM_ACL_GUEST
+            } else {
+                // ZephCore only counts and logs over-limit attempts; it never blocks on them.
+                if !self.login_fail_limiter.allow(now_rtc) {
+                    self.login_rate_limited = self.login_rate_limited.saturating_add(1);
+                }
+                return 0;
+            };
+
+            // The replay check comes before the entry is added, so a refused login evicts
+            // nobody. An admin login (the admin password, or an entry that is already admin)
+            // must also beat the trusted clock floor; members and guests are held to their own
+            // last timestamp only, so a skewed clock does not lock them out.
+            let existing = self
+                .acl
+                .get_client(&sender.pub_key)
+                .map(|c| (c.last_timestamp, c.is_admin()));
+            let last = existing.map_or(0, |e| e.0);
+            let newest = if perms == PERM_ACL_ADMIN || existing.is_some_and(|e| e.1) {
+                admin_last(last, self.anchor.floor(now_rtc, ctx.millis()))
+            } else {
+                last
+            };
+            if sender_ts <= newest {
+                return 0; // possible replay
+            }
+            // A guest login may only evict another guest.
+            let entry = if perms == PERM_ACL_GUEST {
+                self.acl.put_guest_client(sender)
+            } else {
+                self.acl.put_client(sender, 0)
+            };
+            let Some(client) = entry else {
+                return 0;
+            };
+            let prev_perms = client.permissions;
+            let secret_changed = client.shared_secret != *secret;
+            client.last_timestamp = sender_ts;
+            self.ts_flush.note(ctx.millis());
+            client.last_activity = now_rtc;
+            // The role only ever escalates; revoking admin is for the CLI.
+            if !client.is_admin() {
+                client.permissions &= !PERM_ACL_ROLE_MASK;
+                client.permissions |= perms;
+            }
+            client.shared_secret = *secret;
+            if client.is_admin() && (client.permissions != prev_perms || secret_changed) {
+                // Flush admin sessions now: the entry carries the session's secret.
+                self.pending_save |= SaveMask::ACL;
+            }
+        }
+        let Some(client) = self.acl.get_client_mut(&sender.pub_key) else {
+            return 0;
+        };
+        if is_flood {
+            client.out_path_len = OUT_PATH_UNKNOWN;
+        }
+        let now = self.unique.next(&*ctx.rtc());
+        reply[..4].copy_from_slice(&now.to_le_bytes());
+        reply[4] = 0; // RESP_SERVER_LOGIN_OK
+        reply[5] = 0;
+        reply[6] = u8::from(client.is_admin());
+        reply[7] = client.permissions;
+        ctx.rng().fill_bytes(&mut reply[8..12]);
+        reply[12] = FIRMWARE_VER_LEVEL;
+        13
+    }
+
+    /// The reply header shared by the three anonymous requests: the reply path, the echoed
+    /// timestamp and the clock. Returns the path, or `None` if the request is too short.
+    fn anon_header(
+        ctx: &mut MeshCtx<'_>,
+        sender_ts: u32,
+        args: &[u8],
+        reply: &mut [u8; MAX_PACKET_PAYLOAD],
+    ) -> Option<([u8; MAX_PATH_SIZE], u8)> {
+        let (&len, rest) = args.split_first()?;
+        let mut path = [0u8; MAX_PATH_SIZE];
+        let mut path_len = len;
+        if path_len != 0 && copy_path(&mut path, rest, path_len) == 0 {
+            path_len = OUT_PATH_UNKNOWN;
+        }
+        reply[..4].copy_from_slice(&sender_ts.to_le_bytes());
+        reply[4..8].copy_from_slice(&ctx.rtc().now().to_le_bytes());
+        Some((path, path_len))
+    }
+
+    fn handle_anon(
+        &mut self,
+        ctx: &mut MeshCtx<'_>,
+        p: &Packet,
+        secret: &[u8; 32],
+        sender: &Identity,
+        data: &[u8],
+    ) {
+        if data.len() < 5 {
+            return;
+        }
+        let ts = read_u32(data);
+        let kind = data[4];
+        let mut reply = [0u8; MAX_PACKET_PAYLOAD];
+        let mut reply_path = [0u8; MAX_PATH_SIZE];
+        let mut reply_path_len = OUT_PATH_UNKNOWN;
+        let direct = p.is_route_direct();
+        let len = if kind == 0 || kind >= b' ' {
+            self.handle_login(ctx, p, sender, secret, data, &mut reply)
+        } else if direct
+            && matches!(
+                kind,
+                ANON_REQ_TYPE_REGIONS | ANON_REQ_TYPE_OWNER | ANON_REQ_TYPE_BASIC
+            )
+        {
+            if !self.anon_limiter.allow(ctx.rtc().now()) {
+                0
+            } else if let Some((path, pl)) = Self::anon_header(ctx, ts, &data[5..], &mut reply) {
+                reply_path = path;
+                reply_path_len = pl;
+                match kind {
+                    ANON_REQ_TYPE_REGIONS => {
+                        let room = MAX_PACKET_PAYLOAD - 12;
+                        8 + self.regions.map.export_names_to(
+                            &mut reply[8..8 + room],
+                            REGION_DENY_FLOOD,
+                            false,
+                        )
+                    }
+                    ANON_REQ_TYPE_OWNER => {
+                        let mut n = 8;
+                        for part in [
+                            cstr_bytes(&self.prefs.node_name),
+                            b"\n",
+                            cstr_bytes(&self.prefs.owner_info),
+                        ] {
+                            reply[n..n + part.len()].copy_from_slice(part);
+                            n += part.len();
+                        }
+                        n
+                    }
+                    _ => {
+                        reply[8] = if self.prefs.disable_fwd != 0 { 0x80 } else { 0 };
+                        9
+                    }
+                }
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if len == 0 {
+            reply.zeroize();
+            return;
+        }
+
+        let scope = self.reply_scope(p);
+        let hash_size = p.path_hash_size();
+        let out_path = self.acl.get_client(&sender.pub_key).and_then(|c| {
+            (c.out_path_len != OUT_PATH_UNKNOWN).then_some((c.out_path, c.out_path_len))
+        });
+        match choose_reply_route(
+            p.is_route_flood(),
+            reply_path_len != OUT_PATH_UNKNOWN,
+            out_path.is_some(),
+        ) {
+            ReplyRoute::PathReturn => {
+                // Tell the sender the path to here, answering in the same packet.
+                if let Some(h) = ctx.create_path_return(
+                    &sender.pub_key,
+                    secret,
+                    &p.path,
+                    p.path_len,
+                    PAYLOAD_TYPE_RESPONSE,
+                    &reply[..len],
+                ) {
+                    self.send_flood_reply(ctx, h, SERVER_RESPONSE_DELAY_MS, hash_size, &scope);
+                }
+            }
+            route => {
+                let path = match route {
+                    ReplyRoute::DirectSupplied => Some((reply_path, reply_path_len)),
+                    ReplyRoute::DirectOutPath => out_path,
+                    _ => None,
+                };
+                if let Some(h) =
+                    ctx.create_datagram(PAYLOAD_TYPE_RESPONSE, sender, secret, &reply[..len])
+                {
+                    self.send_to_client(ctx, h, path, SERVER_RESPONSE_DELAY_MS, hash_size, &scope);
+                }
+            }
+        }
+        reply.zeroize();
+    }
+
+    /// Runs a REQ job's checks and builds the reply body into `reply[4..]`; returns the reply
+    /// length (0 = nothing to send).
+    pub(crate) fn handle_req_job(
+        &mut self,
+        job: &Job,
+        rtc_now: u32,
+        stats: &StatsInput,
+        reply: &mut [u8; MAX_PACKET_PAYLOAD],
+    ) -> usize {
+        let Some(client) = self.acl.get_client(&job.client.pub_key) else {
+            return 0;
+        };
+        // The replay window was checked and advanced when the request arrived.
+        let admin = client.is_admin();
+        self.handle_request(admin, job.ts, &job.data, rtc_now, stats, reply)
+    }
+
+    /// `handleRequest`; `payload` is the request after the timestamp.
+    fn handle_request(
+        &mut self,
+        admin: bool,
+        ts: u32,
+        payload: &[u8],
+        rtc_now: u32,
+        st: &StatsInput,
+        reply: &mut [u8; MAX_PACKET_PAYLOAD],
+    ) -> usize {
+        reply[..4].copy_from_slice(&ts.to_le_bytes());
+        let Some(&kind) = payload.first() else {
+            return 0;
+        };
+        match kind {
+            REQ_TYPE_GET_STATUS => {
+                let b = &mut reply[4..4 + STATS_LEN];
+                b[0..2].copy_from_slice(&st.battery_mv.to_le_bytes());
+                b[2..4].copy_from_slice(&st.queue_len.to_le_bytes());
+                b[4..6].copy_from_slice(&st.noise_floor.to_le_bytes());
+                b[6..8].copy_from_slice(&st.last_rssi.to_le_bytes());
+                b[8..12].copy_from_slice(&st.recv.to_le_bytes());
+                b[12..16].copy_from_slice(&st.sent.to_le_bytes());
+                b[16..20].copy_from_slice(&st.air_secs.to_le_bytes());
+                b[20..24].copy_from_slice(&st.uptime_secs.to_le_bytes());
+                b[24..28].copy_from_slice(&st.sent_flood.to_le_bytes());
+                b[28..32].copy_from_slice(&st.sent_direct.to_le_bytes());
+                b[32..36].copy_from_slice(&st.recv_flood.to_le_bytes());
+                b[36..40].copy_from_slice(&st.recv_direct.to_le_bytes());
+                b[40..42].copy_from_slice(&st.err_flags.to_le_bytes());
+                b[42..44].copy_from_slice(&st.last_snr_q4.to_le_bytes());
+                let dd = st.direct_dups.min(0xFFFF) as u16;
+                let fd = st.flood_dups.min(0xFFFF) as u16;
+                b[44..46].copy_from_slice(&dd.to_le_bytes());
+                b[46..48].copy_from_slice(&fd.to_le_bytes());
+                b[48..52].copy_from_slice(&st.rx_air_secs.to_le_bytes());
+                b[52..56].copy_from_slice(&st.recv_errors.to_le_bytes());
+                4 + STATS_LEN
+            }
+            REQ_TYPE_GET_TELEMETRY_DATA => {
+                let mut lpp =
+                    CayenneLpp::<{ MAX_PACKET_PAYLOAD - 4 }>::with_max(MAX_PACKET_PAYLOAD - 4);
+                let _ = lpp.add_voltage(TELEM_CHANNEL_SELF, f32::from(st.battery_mv) / 1000.0);
+                if let Some(t) = st.temperature_c.filter(|t| !t.is_nan()) {
+                    let _ = lpp.add_temperature(TELEM_CHANNEL_SELF, t);
+                }
+                let b = lpp.as_bytes();
+                reply[4..4 + b.len()].copy_from_slice(b);
+                4 + b.len()
+            }
+            REQ_TYPE_GET_ACCESS_LIST if admin => {
+                if payload.get(1) != Some(&0) || payload.get(2) != Some(&0) {
+                    return 0;
+                }
+                let mut ofs = 4;
+                for c in self.acl.iter() {
+                    if ofs + 7 > MAX_PACKET_PAYLOAD - 4 {
+                        break;
+                    }
+                    if c.permissions == 0 {
+                        continue;
+                    }
+                    reply[ofs..ofs + 6].copy_from_slice(&c.id.pub_key[..6]);
+                    ofs += 6;
+                    reply[ofs] = c.permissions;
+                    ofs += 1;
+                }
+                ofs
+            }
+            REQ_TYPE_GET_NEIGHBOURS => self.neighbours_reply(payload, rtc_now, reply),
+            REQ_TYPE_GET_OWNER_INFO => {
+                let mut n = 4;
+                for part in [
+                    self.fw_version().as_bytes(),
+                    b"\n",
+                    cstr_bytes(&self.prefs.node_name),
+                    b"\n",
+                    cstr_bytes(&self.prefs.owner_info),
+                ] {
+                    let room = MAX_PACKET_PAYLOAD - n;
+                    let k = part.len().min(room);
+                    reply[n..n + k].copy_from_slice(&part[..k]);
+                    n += k;
+                }
+                n
+            }
+            _ => 0,
+        }
+    }
+
+    fn neighbours_reply(
+        &self,
+        payload: &[u8],
+        rtc_now: u32,
+        reply: &mut [u8; MAX_PACKET_PAYLOAD],
+    ) -> usize {
+        if payload.get(1) != Some(&0) || payload.len() < 7 {
+            return 0;
+        }
+        let count = usize::from(payload[2]);
+        let offset = usize::from(u16::from_le_bytes([payload[3], payload[4]]));
+        let order_by = payload[5];
+        let prefix = usize::from(payload[6]).min(PUB_KEY_SIZE);
+
+        let mut sorted: Vec<usize, MAX_NEIGHBOURS> = Vec::new();
+        for (i, n) in self.neighbours.iter().enumerate() {
+            if n.heard_timestamp > 0 {
+                let _ = sorted.push(i);
+            }
+        }
+        let nb = &self.neighbours;
+        let less = |a: usize, b: usize| -> bool {
+            let (a, b) = (&nb[a], &nb[b]);
+            match order_by {
+                0 => a.heard_timestamp > b.heard_timestamp,
+                1 => a.heard_timestamp < b.heard_timestamp,
+                2 => a.snr > b.snr,
+                3 => a.snr < b.snr,
+                _ => false,
+            }
+        };
+        // `simple_sort`: not stable, so the same algorithm is kept for the same order.
+        let total = sorted.len();
+        for i in 0..total.saturating_sub(1) {
+            for j in i + 1..total {
+                if less(sorted[j], sorted[i]) {
+                    sorted.swap(i, j);
+                }
+            }
+        }
+
+        let mut results = [0u8; 130];
+        let mut results_len = 0;
+        let mut results_count = 0u16;
+        let mut index = 0;
+        while index < count && index + offset < total {
+            let entry = prefix + 5;
+            if results_len + entry > results.len() {
+                break;
+            }
+            let n = &nb[sorted[index + offset]];
+            results[results_len..results_len + prefix].copy_from_slice(&n.pub_key[..prefix]);
+            results_len += prefix;
+            let ago = rtc_now.wrapping_sub(n.heard_timestamp);
+            results[results_len..results_len + 4].copy_from_slice(&ago.to_le_bytes());
+            results_len += 4;
+            results[results_len] = n.snr as u8;
+            results_len += 1;
+            results_count += 1;
+            index += 1;
+        }
+        reply[4..6].copy_from_slice(&(total as i16).to_le_bytes());
+        reply[6..8].copy_from_slice(&results_count.to_le_bytes());
+        reply[8..8 + results_len].copy_from_slice(&results[..results_len]);
+        8 + results_len
+    }
+
+    /// Sends the reply of a REQ job.
+    pub(crate) fn send_req_reply(&mut self, ctx: &mut MeshCtx<'_>, job: &Job, body: &[u8]) {
+        let Some(c) = self.acl.get_client(&job.client.pub_key) else {
+            return;
+        };
+        let secret = Secret(c.shared_secret);
+        let out = (c.out_path_len != OUT_PATH_UNKNOWN).then_some((c.out_path, c.out_path_len));
+        if job.is_flood {
+            // Let the sender know the path to here and answer in the same packet.
+            if let Some(h) = ctx.create_path_return(
+                &job.client.pub_key,
+                &secret.0,
+                &job.path,
+                job.path_len,
+                PAYLOAD_TYPE_RESPONSE,
+                body,
+            ) {
+                self.send_flood_reply(ctx, h, SERVER_RESPONSE_DELAY_MS, job.hash_size, &job.scope);
+            }
+        } else if let Some(h) =
+            ctx.create_datagram(PAYLOAD_TYPE_RESPONSE, &job.client, &secret.0, body)
+        {
+            self.send_to_client(
+                ctx,
+                h,
+                out,
+                SERVER_RESPONSE_DELAY_MS,
+                job.hash_size,
+                &job.scope,
+            );
+        }
+    }
+
+    /// Sends the reply text of a CLI job (`TXT_TYPE_CLI_DATA`), after `CLI_REPLY_DELAY_MS`.
+    pub(crate) fn send_cli_reply(&mut self, ctx: &mut MeshCtx<'_>, job: &Job, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let Some(c) = self.acl.get_client(&job.client.pub_key) else {
+            return;
+        };
+        let secret = Secret(c.shared_secret);
+        let out = (c.out_path_len != OUT_PATH_UNKNOWN).then_some((c.out_path, c.out_path_len));
+        let mut ts = self.unique.next(&*ctx.rtc());
+        if ts == job.ts {
+            ts = ts.wrapping_add(1); // the CLI view needs two different timestamps
+        }
+        let mut temp = [0u8; 5 + 160];
+        temp[..4].copy_from_slice(&ts.to_le_bytes());
+        temp[4] = TXT_TYPE_CLI_DATA << 2;
+        let n = text.len().min(160);
+        temp[5..5 + n].copy_from_slice(&text.as_bytes()[..n]);
+        if let Some(h) =
+            ctx.create_datagram(PAYLOAD_TYPE_TXT_MSG, &job.client, &secret.0, &temp[..5 + n])
+        {
+            self.send_to_client(ctx, h, out, CLI_REPLY_DELAY_MS, job.hash_size, &job.scope);
+        }
+    }
+
+    /// A REQ or CLI text from a known client; queues it for the role.
+    fn on_peer_data(
+        &mut self,
+        ctx: &mut MeshCtx<'_>,
+        p: &Packet,
+        ty: u8,
+        sender: u16,
+        _secret: &[u8; 32],
+        data: &[u8],
+    ) {
+        let Some(client) = self.acl.get_by_idx(usize::from(sender)) else {
+            return;
+        };
+        let id = client.id;
+        let admin = client.is_admin();
+        let now_rtc = ctx.rtc().now();
+        // Admin messages must also beat the clock floor; a client of another role is held to its
+        // own last timestamp only.
+        let last_ts = if admin {
+            admin_last(
+                client.last_timestamp,
+                self.anchor.floor(now_rtc, ctx.millis()),
+            )
+        } else {
+            client.last_timestamp
+        };
+        let raw_last = client.last_timestamp;
+        let out = (client.out_path_len != OUT_PATH_UNKNOWN)
+            .then_some((client.out_path, client.out_path_len));
+        if data.len() < 5 || self.jobs.is_full() {
+            return; // full queue: the sender retries with the same timestamp
+        }
+        let ts = read_u32(data);
+        let mut job = Job {
+            kind: JobKind::Req,
+            client: id,
+            ts,
+            is_flood: p.is_route_flood(),
+            hash_size: p.path_hash_size(),
+            path: [0; MAX_PATH_SIZE],
+            path_len: p.path_len,
+            scope: self.reply_scope(p),
+            data: Vec::new(),
+        };
+        let pl = p.path_byte_len().min(MAX_PATH_SIZE);
+        job.path[..pl].copy_from_slice(&p.path[..pl]);
+
+        if ty == PAYLOAD_TYPE_REQ {
+            // Replay check and window update happen here, in arrival order, so a CLI text
+            // arriving in the same poll cannot make this request look like a replay. (ZephCore
+            // advances the window only for a request it can answer; here any request from a
+            // known client does.)
+            if ts <= last_ts {
+                return;
+            }
+            if let Some(c) = self.acl.get_by_idx_mut(usize::from(sender)) {
+                c.last_timestamp = ts;
+                c.last_activity = now_rtc;
+                self.ts_flush.note(ctx.millis());
+            }
+            let _ = job.data.extend_from_slice(&data[4..]);
+            let _ = self.jobs.push_back(job);
+        } else if ty == PAYLOAD_TYPE_TXT_MSG && data.len() > 5 && admin {
+            let flags = data[4] >> 2;
+            if !matches!(
+                flags,
+                TXT_TYPE_PLAIN | TXT_TYPE_CLI_DATA | TXT_TYPE_CLI_COMMAND
+            ) {
+                return;
+            }
+            if ts < last_ts {
+                return; // possible replay
+            }
+            let is_retry = ts == raw_last;
+            if let Some(c) = self.acl.get_by_idx_mut(usize::from(sender)) {
+                c.last_timestamp = ts;
+                c.last_activity = now_rtc;
+                self.ts_flush.note(ctx.millis());
+            }
+            let text = c_str(&data[5..]);
+            if flags == TXT_TYPE_PLAIN {
+                // A legacy CLI sender wants an ACK proving we got the message.
+                let mut hash = [0u8; 4];
+                sha256_into(&mut hash, &[&data[..5 + text.len()], &id.pub_key]);
+                if let Some(h) = ctx.create_ack(u32::from_le_bytes(hash)) {
+                    self.send_to_client(ctx, h, out, TXT_ACK_DELAY_MS, job.hash_size, &job.scope);
+                }
+            }
+            if !is_retry {
+                job.kind = JobKind::Cli;
+                let _ = job.data.extend_from_slice(text);
+                let _ = self.jobs.push_back(job);
+            }
+        }
+    }
+}
+
+impl MeshHandler for RepeaterMesh {
+    fn allow_packet_forward(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) -> bool {
+        if self.prefs.disable_fwd != 0 {
+            return false;
+        }
+        let flood = p.is_route_flood();
+        if flood
+            && hop_limit_exceeded(
+                p,
+                self.prefs.flood_max,
+                self.prefs.flood_max_unscoped,
+                self.prefs.flood_max_advert,
+            )
+        {
+            return false;
+        }
+        if flood && self.recv_region(p).is_none() {
+            return false; // unknown transport code, or wildcard not allowed for a flood
+        }
+        if flood && self.prefs.loop_detect != 0 {
+            let max = match self.prefs.loop_detect {
+                LOOP_DETECT_MINIMAL => &MAX_LOOP_MINIMAL,
+                LOOP_DETECT_MODERATE => &MAX_LOOP_MODERATE,
+                _ => &MAX_LOOP_STRICT,
+            };
+            let hs = usize::from(p.path_hash_size());
+            if let Some(&limit) = max.get(hs) {
+                let me = ctx.self_id().identity();
+                let n = p.path[..p.path_byte_len().min(MAX_PATH_SIZE)]
+                    .chunks_exact(hs)
+                    .filter(|h| me.is_hash_match(h))
+                    .count();
+                if n >= usize::from(limit) {
+                    return false; // loop detected
+                }
+            }
+        }
+        true
+    }
+
+    fn extra_ack_transmit_count(&self) -> u8 {
+        self.prefs.multi_acks
+    }
+
+    fn search_peers_by_hash(
+        &mut self,
+        _self_id: &LocalIdentity,
+        hash: u8,
+        out: &mut Vec<u16, MAX_SEARCH_RESULTS>,
+    ) {
+        for (i, c) in self.acl.iter().enumerate() {
+            // An entry without a secret (a refused login) cannot be a sender.
+            if c.id.is_hash_match(&[hash])
+                && c.shared_secret != [0u8; 32]
+                && out.push(i as u16).is_err()
+            {
+                break;
+            }
+        }
+    }
+
+    fn peer_shared_secret(&mut self, _self_id: &LocalIdentity, idx: u16, out: &mut [u8; 32]) {
+        if let Some(c) = self.acl.get_by_idx(usize::from(idx)) {
+            out.copy_from_slice(&c.shared_secret);
+        }
+    }
+
+    fn on_peer_data_recv(
+        &mut self,
+        ctx: &mut MeshCtx<'_>,
+        p: &Packet,
+        ty: u8,
+        sender: u16,
+        secret: &[u8; 32],
+        data: &[u8],
+    ) {
+        self.on_peer_data(ctx, p, ty, sender, secret, data);
+    }
+
+    fn on_peer_path_recv(
+        &mut self,
+        ctx: &mut MeshCtx<'_>,
+        _p: &Packet,
+        sender: u16,
+        _secret: &[u8; 32],
+        path: &[u8],
+        path_len: u8,
+        _extra_type: u8,
+        _extra: &[u8],
+    ) -> bool {
+        let now = ctx.rtc().now();
+        if let Some(c) = self.acl.get_by_idx_mut(usize::from(sender)) {
+            c.out_path_len = copy_path(&mut c.out_path, path, path_len);
+            c.last_activity = now;
+        }
+        false // no reciprocal path
+    }
+
+    fn on_advert_recv(
+        &mut self,
+        ctx: &mut MeshCtx<'_>,
+        p: &Packet,
+        id: &Identity,
+        ts: u32,
+        app_data: &[u8],
+    ) {
+        let share = p.has_transport_codes() && p.transport_codes == [0, 0];
+        // The signature was verified before this hook. Share rebroadcasts replay stale stored
+        // adverts and would churn the sender's tenure.
+        if !share {
+            let now = ctx.millis();
+            self.timesync
+                .note_advert(&id.pub_key, ts, p.path_hash_count(), now);
+        }
+        if p.path_hash_count() == 0
+            && !share
+            && AdvertDataParser::parse(app_data).is_some_and(|a| a.adv_type() == ADV_TYPE_REPEATER)
+        {
+            let now = ctx.rtc().now();
+            self.put_neighbour(id, p.snr_q4, now);
+        }
+    }
+
+    fn on_anon_data_recv(
+        &mut self,
+        ctx: &mut MeshCtx<'_>,
+        p: &Packet,
+        secret: &[u8; 32],
+        sender: &Identity,
+        data: &[u8],
+    ) {
+        if p.payload_type() == PAYLOAD_TYPE_ANON_REQ {
+            self.handle_anon(ctx, p, secret, sender, data);
+        }
+    }
+
+    fn on_control_data_recv(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) {
+        let len = usize::from(p.payload_len);
+        if len == 0 {
+            return;
+        }
+        let kind = p.payload[0] & 0xF0;
+        if kind == CTL_TYPE_NODE_DISCOVER_REQ
+            && len >= 6
+            && self.prefs.disable_fwd == 0
+            && self.discover_limiter.allow(ctx.rtc().now())
+            && !self.hidden()
+        {
+            let filter = p.payload[1];
+            let tag = read_u32(&p.payload[2..6]);
+            let since = if len >= 10 {
+                read_u32(&p.payload[6..10])
+            } else {
+                0
+            };
+            if filter & (1 << ADV_TYPE_REPEATER) != 0 && self.prefs.discovery_mod_timestamp >= since
+            {
+                let prefix_only = p.payload[0] & 1 != 0;
+                let mut data = [0u8; 6 + PUB_KEY_SIZE];
+                data[0] = CTL_TYPE_NODE_DISCOVER_RESP | ADV_TYPE_REPEATER;
+                data[1] = p.snr_q4 as u8;
+                data[2..6].copy_from_slice(&tag.to_le_bytes());
+                data[6..].copy_from_slice(&ctx.self_id().identity().pub_key);
+                let n = if prefix_only { 6 + 8 } else { 6 + PUB_KEY_SIZE };
+                if let Some(h) = ctx.create_control_data(&data[..n]) {
+                    // Widened x4: several nodes answer the same request.
+                    let airtime = ctx.airtime_ms(2 + n);
+                    let max = flood_jitter_max_ms(airtime, self.flood_factor);
+                    let delay = (20 + ctx.rng().next_int(0, max + 1)) * 4;
+                    ctx.send_zero_hop(h, None, delay);
+                }
+            }
+        } else if kind == CTL_TYPE_NODE_DISCOVER_RESP && len >= 6 {
+            if p.payload[0] & 0x0F != ADV_TYPE_REPEATER || len < 6 + PUB_KEY_SIZE {
+                return;
+            }
+            if self.pending_discover_tag == 0 || is_due(ctx.millis(), self.pending_discover_until) {
+                self.pending_discover_tag = 0;
+                return;
+            }
+            if read_u32(&p.payload[2..6]) != self.pending_discover_tag {
+                return;
+            }
+            let mut key = [0u8; PUB_KEY_SIZE];
+            key.copy_from_slice(&p.payload[6..6 + PUB_KEY_SIZE]);
+            let id = Identity::new(key);
+            if id == *ctx.self_id().identity() {
+                return;
+            }
+            let now = ctx.rtc().now();
+            self.put_neighbour(&id, p.snr_q4, now);
+        }
+    }
+}

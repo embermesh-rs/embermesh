@@ -1,0 +1,1119 @@
+//! EmberMesh firmware for the nRF52840 boards (P4-DESIGN section 1).
+//!
+//! The chip layer lives in [`chip`], the board descriptions in [`board`] and [`boards`]; one
+//! binary per board and role calls [`firmware!`]. The feature `nrf52840` is the only `cfg`:
+//! shared code branches on [`board::BoardSpec`] capabilities and on [`RoleKind`].
+//!
+//! # Boot order (Data flow)
+//!
+//! [`early_init`] runs before the executor starts: (1) the MPU stack guard, the HAL (HFCLK
+//! internal, LFXO, time driver and GPIOTE at P2, UICR untouched), (2) the reset reason and the
+//! unclean-boot marker, (3) [`board::BoardDef::take`] parks rails and LEDs, (4) the logger. Then
+//! [`run`] on the thread executor, numbered as in the code (the numbers follow the design's
+//! data flow, so (5) comes late): (6) the fault console after repeated unclean boots, (7) MPSL,
+//! its task, the HFXO and USB, (8) the entropy source and its confirmation, (9) the flash bridge
+//! and the stores, (10) the radio and the first battery reading, (5) the retained wall clock,
+//! (11) the role boot, (12) the radio service on the radio executor, (13) BLE (companion),
+//! (14) the board task (battery, watchdog, healthy-run mark) and the LED task, (15) the mesh
+//! loop.
+
+#![no_std]
+#![deny(unsafe_code)]
+
+// Dependencies only some binaries (or only `cargo doc`) reach.
+use embassy_futures as _;
+use meshcore as _;
+
+/// One debug trace line (feature `button-debug`: streamed on the second USB interface); compiled
+/// out otherwise (the arguments are still type-checked, never evaluated).
+macro_rules! btrace {
+    ($($a:tt)*) => {{
+        #[cfg(feature = "button-debug")]
+        em_app::trace::line(format_args!($($a)*));
+        #[cfg(not(feature = "button-debug"))]
+        if false {
+            $crate::trace_noop(format_args!($($a)*));
+        }
+    }};
+}
+pub(crate) use btrace;
+
+/// The sink of [`btrace`] without the trace.
+#[cfg(not(feature = "button-debug"))]
+#[doc(hidden)]
+pub fn trace_noop(_: core::fmt::Arguments<'_>) {}
+
+pub mod board;
+pub mod boards;
+pub mod chip;
+#[cfg(feature = "display")]
+pub mod display;
+#[cfg(feature = "hang-test")]
+pub mod hang_test;
+#[cfg(feature = "dev-stats")]
+mod power_stats;
+pub mod pure;
+
+use em_app::ble::{BleParams, BleShared, ble_params};
+use em_app::clock::MIN_VALID_TIME;
+use em_app::fault::{BANNER, FaultCmd, FaultConsole};
+use em_app::link::UsbMode;
+use em_app::log::{LogRing, default_level, init_logger, level_policy};
+use em_app::storage::LfsStore;
+use em_app::{
+    EmbassyMillis, MeshHooks, MeshIo, RadioCtlAdapter, RetainedSink, RngCell, boot_role,
+    install_port, run_mesh,
+};
+use embassy_executor::Spawner;
+use embassy_futures::select::{Either, select};
+use embassy_nrf::Peri;
+use embassy_nrf::gpio::Level;
+use embassy_time::{Duration, Instant, Timer};
+use embedded_storage::nor_flash::NorFlash;
+use embermesh::cli::{CliCaps, DfuSupport, Role as CliRole};
+use embermesh::clock::WallClock;
+use embermesh::effects::RebootKind;
+use embermesh::link::CompanionLink;
+use embermesh::prefs::{BuildDefaults, NodePrefs};
+use embermesh::role::{BootCfg, BootInPlace, Halt, Persist, Role, RoleInfo};
+use log::{error, info, warn};
+use static_cell::StaticCell;
+
+use board::{BATTERY_PERIOD, BATTERY_REQUEST, BoardDef, BoardParts, BoardSpec, NrfBoard};
+use chip::boot::ResetInfo;
+use chip::flash::{FlashBridge, LfsRegion};
+use chip::layout::{BOND_START, LFS_LEN, LFS_START};
+use chip::radio::radio_task;
+use chip::rng::{NrfEntropy, SdcRng};
+use chip::saadc::BatterySampler;
+use chip::wdt::Dog;
+use chip::{ChipParts, FlashPeri, WdtPeri, boot, mpsl, mpu_guard, radio, retained, wdt};
+
+pub use em_app::PortRadio;
+pub use em_app::ble::BleLink;
+pub use em_app::link::{MultiLink, UsbConsole, UsbLink};
+pub use embermesh::link::NullLink;
+pub use embermesh::role::{Driver, RoleKind};
+pub use embermesh::roles::companion::CompanionRole;
+pub use embermesh::roles::kiss::KissRole;
+pub use embermesh::roles::repeater::RepeaterRole;
+pub use embermesh::roles::room::RoomServerRole;
+pub use embermesh::roles::sensor::SensorRole;
+
+/// Firmware version string reported by `ver` (decision 84).
+pub const FIRMWARE_VERSION: &str = embermesh::version::FIRMWARE_VERSION;
+
+/// Build date in the `ver` format, for example `25 Nov 2026` (from `build.rs`).
+pub const BUILD_DATE: &str = env!("EM_BUILD_DATE");
+
+/// Build time in Unix seconds (`SOURCE_DATE_EPOCH`, else the build time; from `build.rs`).
+pub const BUILD_EPOCH: u32 = parse_u32(env!("EM_BUILD_EPOCH"));
+
+/// Parses a decimal `u32` at compile time.
+pub(crate) const fn parse_u32(s: &str) -> u32 {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut v: u32 = 0;
+    while i < b.len() {
+        assert!(b[i].is_ascii_digit(), "EM_BUILD_EPOCH is not a number");
+        v = v * 10 + (b[i] - b'0') as u32;
+        i += 1;
+    }
+    v
+}
+
+/// The companion role of the shipped binaries.
+#[cfg(feature = "nrf52840")]
+pub type CompanionRoleT = CompanionRole<PortRadio>;
+/// The companion role of the nRF54L15 binaries: ZephCore's `CONFIG_ZEPHCORE_MAX_CONTACTS=450` for
+/// this board (P7-DESIGN assumption 5, I5), so a ZephCore `contacts3` imports untruncated.
+#[cfg(feature = "nrf54l15")]
+pub type CompanionRoleT = CompanionRole<
+    PortRadio,
+    { 450 + meshcore::chat::MAX_ANON_CONTACTS },
+    { embermesh::roles::companion::DEFAULT_MAX_CHANNELS },
+>;
+/// The repeater role of the shipped binaries.
+pub type RepeaterRoleT = RepeaterRole<PortRadio>;
+/// The room server role of the shipped binaries.
+pub type RoomServerRoleT = RoomServerRole<PortRadio>;
+/// The sensor role of the shipped binaries.
+pub type SensorRoleT = SensorRole<PortRadio>;
+/// The KISS modem role of the shipped binaries.
+pub type KissRoleT = KissRole<PortRadio>;
+/// The stores: internal `/lfs` and the external `/ext` (XIAO companion; unit F3).
+pub type Store = LfsStore<LfsRegion, chip::ExtStore>;
+
+/// A board with external flash needs the `qspi` feature: an image without it would boot with no
+/// `/ext`, and the contacts there would look lost.
+const fn ext_flash_needs_qspi<B: BoardDef>() {
+    if !cfg!(feature = "qspi") && B::SPEC.ext_flash.is_some() {
+        panic!("this board has external flash: build with the qspi feature");
+    }
+}
+
+/// The USB port's shared state is `em_app::link::USB`.
+pub use em_app::link::USB;
+
+/// The log sink (a RAM ring, drained to USB where the role routes logs there).
+pub static LOG: LogRing = LogRing::new();
+/// BLE state shared with the mesh task (companion).
+pub static BLE: BleShared = BleShared::new();
+/// The hardware entropy source in its thread-mode cell.
+static RNG: RngCell<NrfEntropy> = RngCell::new();
+
+/// Re-exports the generated `main` of [`firmware!`] needs.
+#[doc(hidden)]
+pub mod reexport {
+    pub use static_cell::{ConstStaticCell, StaticCell};
+}
+
+/// What [`early_init`] hands to [`run`].
+pub struct Early {
+    /// The board's pins and parked rails.
+    pub board: BoardParts,
+    /// What is left of the chip.
+    pub chip: ChipParts,
+    /// Why the chip last reset.
+    pub reset: ResetInfo,
+    /// The role this binary runs.
+    pub kind: RoleKind,
+}
+
+impl core::fmt::Debug for Early {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Early")
+            .field("reset", &self.reset)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Steps 1 to 4 of the boot: the MPU guard, the HAL, the reset reason, the board (rails and LEDs
+/// parked), the logger. Call from `main` before the executor starts.
+pub fn early_init<B: BoardDef>(kind: RoleKind) -> Early {
+    mpu_guard::install();
+    chip::soc::pre_init(&B::SPEC);
+    let p = embassy_nrf::init(chip::irq::hal_config(&B::SPEC));
+    chip::soc::post_init(&B::SPEC);
+    chip::irq::init_priorities();
+    let reset = boot::take_reset_info();
+    let (board, chip) = B::take(p);
+    // `verbose-logs`: a release image with the dev (DEBUG) level; build-uf2.sh then leaves out
+    // `quiet-logs`, so the records are still compiled in.
+    let level = if cfg!(feature = "verbose-logs") {
+        level_policy(kind, false)
+    } else {
+        default_level(kind)
+    };
+    init_logger(&LOG, level);
+    info!(
+        "{FIRMWARE_VERSION} ({BUILD_DATE}) {} on {}",
+        role_label(kind),
+        B::SPEC.manufacturer
+    );
+    chip::boot_banner();
+    if let Some(m) = reset.panic.filter(|m| m.is_panic()) {
+        error!(
+            "previous run ended in a panic: {}, {} in a row",
+            m.source.label(),
+            m.consecutive
+        );
+    }
+    if reset.carried > 0 {
+        warn!(
+            "boot: {} unclean boot(s) in a row carried in (fault console at {})",
+            reset.carried,
+            boot::FAULT_CONSOLE_AFTER_PANICS
+        );
+    }
+    Early {
+        board,
+        chip,
+        reset,
+        kind,
+    }
+}
+
+/// The role's display name (also the version line of the boot log).
+fn role_label(kind: RoleKind) -> &'static str {
+    match kind {
+        RoleKind::Companion => "Companion",
+        RoleKind::Repeater => "Repeater",
+        RoleKind::RoomServer => "Room server",
+        RoleKind::Sensor => "Sensor",
+        RoleKind::KissModem => "KISS modem",
+    }
+}
+
+// --- helpers ----------------------------------------------------------------------------------
+
+/// Spawns `$task` on `$spawner`, logging a failure to create it.
+macro_rules! spawn {
+    ($spawner:expr, $what:literal, $task:expr) => {
+        match $task {
+            Ok(token) => $spawner.spawn(token),
+            Err(e) => error!("cannot spawn {}: {:?}", $what, e),
+        }
+    };
+}
+
+/// The USB mode of a role: servers take every byte as console input; the companion demultiplexes
+/// frames and text.
+pub fn usb_mode(kind: RoleKind) -> UsbMode {
+    match kind {
+        RoleKind::KissModem => UsbMode::Raw,
+        RoleKind::Repeater | RoleKind::RoomServer | RoleKind::Sensor => UsbMode::Console,
+        RoleKind::Companion => UsbMode::Companion,
+    }
+}
+
+/// The raw flash controller as the fault console's flash.
+fn raw_flash(flash: Peri<'static, FlashPeri>) -> FaultFlash {
+    FaultFlash::Raw(chip::raw_flash(flash))
+}
+
+/// Writes to the USB console, best effort.
+fn out_write(out: &mut UsbConsole, data: &[u8]) {
+    use embermesh::link::Console as _;
+    out.write(data);
+}
+
+/// Lets the USB task drain what was just written before a reset.
+async fn settle() {
+    Timer::after_millis(100).await;
+}
+
+/// The flash the fault console erases with.
+enum FaultFlash {
+    /// The raw flash controller: MPSL is not running, so nothing else uses the radio or the flash.
+    Raw(chip::RawFlash),
+    /// The MPSL timeslot bridge ([`FlashBridge`] is installed): MPSL is running, and raw NVMC
+    /// writes would stall the radio timing and trip its asserts.
+    Bridge,
+}
+
+impl FaultFlash {
+    /// Erases the page at `addr`.
+    fn erase_page(&mut self, addr: u32) -> bool {
+        match self {
+            Self::Raw(n) => n.erase(addr, addr + pure::window::PAGE).is_ok(),
+            Self::Bridge => FlashBridge::erase(addr, addr + pure::window::PAGE).is_ok(),
+        }
+    }
+}
+
+/// Erases the bond store and `/lfs` one page at a time, feeding the watchdog and yielding to the
+/// USB task between pages (the whole range takes seconds; a blocking erase would starve both).
+async fn erase_all(flash: &mut FaultFlash, dog: &mut Option<Dog>) -> bool {
+    for addr in (BOND_START..LFS_START + LFS_LEN).step_by(pure::window::PAGE as usize) {
+        if !flash.erase_page(addr) {
+            return false;
+        }
+        if let Some(d) = dog.as_mut() {
+            d.feed();
+        }
+        embassy_futures::yield_now().await;
+    }
+    true
+}
+
+/// The fault console (Data flow step 6): after repeated panics the mesh does not start; a USB
+/// console offers `reboot`, `dfu` and `erase`. The watchdog, if it runs (it survives a soft
+/// reset), is fed here. `erase` clears the bond store and `/lfs` page by page, through the NVMC
+/// when MPSL is not running and through the flash bridge when it is. `companion_usb` says the USB
+/// task runs in companion mode, where input counts only after a text byte: the user is told.
+async fn fault_console(flash: FaultFlash, wdt: Peri<'static, WdtPeri>, companion_usb: bool) -> ! {
+    let mut flash = flash;
+    let mut dog = wdt::start(wdt);
+    let mut console = FaultConsole::new();
+    let mut out = UsbConsole(&USB);
+    let mut buf = [0u8; 32];
+    warn!("fault console: the mesh is not running");
+    out_write(&mut out, BANNER.as_bytes());
+    if companion_usb {
+        out_write(
+            &mut out,
+            b"(USB is in companion mode: type text, not frames, to reach this console)\r\n> ",
+        );
+    }
+    loop {
+        if let Either::First(n) = select(USB.console_rx.read(&mut buf), Timer::after_secs(2)).await
+        {
+            for &b in &buf[..n] {
+                match console.feed(b) {
+                    Some(FaultCmd::Reboot) => {
+                        out_write(&mut out, b"rebooting\r\n");
+                        settle().await;
+                        boot::reboot();
+                    }
+                    // ZephCore's nRF54 wording: there is no bootloader to enter.
+                    Some(FaultCmd::Dfu) if matches!(chip::soc::DFU, DfuSupport::None) => {
+                        out_write(
+                            &mut out,
+                            b"Err: no DFU bootloader on this chip - flash over SWD\r\n> ",
+                        );
+                    }
+                    Some(FaultCmd::Dfu) => {
+                        out_write(&mut out, b"entering the UF2 bootloader\r\n");
+                        settle().await;
+                        boot::reboot_to_bootloader();
+                    }
+                    Some(FaultCmd::Erase) => {
+                        let done = erase_all(&mut flash, &mut dog).await;
+                        // `/ext` (QSPI) is not formatted here: the console runs without the
+                        // QSPI driver, and a 2 MB wipe is a long, watchdog-bound job.
+                        out_write(
+                            &mut out,
+                            if done {
+                                b"erased bonds and /lfs; /ext was kept\r\n> "
+                            } else {
+                                b"erase failed\r\n> "
+                            },
+                        );
+                    }
+                    None => {}
+                }
+            }
+        }
+        if let Some(d) = dog.as_mut() {
+            d.feed();
+        }
+    }
+}
+
+// --- board task ----------------------------------------------------------------------------
+
+/// How often the board task looks at the watchdog.
+const FEED_PERIOD: Duration = Duration::from_secs(5);
+/// An idle mesh loop wakes only every `MAX_SLEEP_MS`, and a check runs only every
+/// `FEED_PERIOD`, so a check that finds no beat is normal; warn only once the loop has been
+/// silent for longer than both plus a 5 s margin (the watchdog still resets at 30 s).
+const SILENT_WARN: Duration =
+    Duration::from_millis(em_app::mesh_task::MAX_SLEEP_MS as u64 + FEED_PERIOD.as_millis() + 5_000);
+/// The mesh heartbeat must move without a gap longer than [`SILENT_WARN`] for this long before the
+/// run counts as healthy and the unclean-boot marker is cleared.
+const HEALTHY_AFTER: Duration = Duration::from_secs(60);
+/// A requested battery reading is skipped if the last one is younger than this.
+const BATTERY_MIN_AGE: Duration = Duration::from_secs(2);
+/// How often a dev build logs the stack high-water mark.
+#[cfg(feature = "dev-stats")]
+const STATS_PERIOD: Duration = Duration::from_secs(60);
+
+/// Battery readings (at boot, every 30 s, and on request) and the watchdog feed, which is gated
+/// on the mesh heartbeat.
+#[embassy_executor::task]
+pub async fn board_task(
+    mut sampler: Option<BatterySampler>,
+    mut dog: Option<Dog>,
+    radio: em_radio::RadioControl,
+) -> ! {
+    let mut last_sample = Instant::now();
+    let mut last_fed = Instant::now();
+    // The current silence episode was already reported; cleared by the next feed.
+    let mut warned = false;
+    let mut health = pure::health::HealthyRun::new(
+        Instant::now().as_millis(),
+        wdt::heartbeat(),
+        SILENT_WARN.as_millis(),
+        HEALTHY_AFTER.as_millis(),
+    );
+    #[cfg(feature = "dev-stats")]
+    let mut last_stats = Instant::now();
+    #[cfg(feature = "dev-stats")]
+    let mut power = power_stats::PowerWindow::start();
+    #[cfg(not(feature = "dev-stats"))]
+    let _ = radio;
+    loop {
+        let requested = matches!(
+            select(Timer::after(FEED_PERIOD), BATTERY_REQUEST.wait()).await,
+            Either::Second(())
+        );
+        if health.observe(Instant::now().as_millis(), wdt::heartbeat()) {
+            boot::mark_healthy();
+            info!("boot: healthy, unclean-boot count cleared");
+        }
+        if let Some(d) = dog.as_mut() {
+            if d.feed_if_alive() {
+                last_fed = Instant::now();
+                warned = false;
+            } else if last_fed.elapsed() > SILENT_WARN && !warned {
+                warned = true;
+                warn!(
+                    "watchdog: the mesh loop has not run for {} s",
+                    last_fed.elapsed().as_secs()
+                );
+            }
+        }
+        let age = last_sample.elapsed();
+        if let Some(s) = sampler.as_mut()
+            && ((requested && age >= BATTERY_MIN_AGE) || age >= BATTERY_PERIOD)
+        {
+            last_sample = Instant::now();
+            if let Some(mv) = s.sample_mv().await {
+                board::publish_battery_mv(mv);
+            }
+        }
+        #[cfg(feature = "dev-stats")]
+        if last_stats.elapsed() >= STATS_PERIOD {
+            last_stats = Instant::now();
+            info!(
+                "stack: {} of {} bytes used (high-water); log lines dropped: {}",
+                mpu_guard::high_water_bytes(),
+                mpu_guard::stack_bytes(),
+                LOG.dropped()
+            );
+            info!("{}", power.line(&radio).as_str());
+        }
+    }
+}
+
+/// How long a halt waits for the radio to confirm its sleep.
+const SLEEP_WAIT_MS: u32 = 500;
+
+// --- the mesh hooks ---------------------------------------------------------------------------
+
+/// Platform actions around the mesh loop.
+struct Hooks {
+    spec: &'static BoardSpec,
+    radio: em_radio::RadioControl,
+    ble: Option<&'static BleShared>,
+    /// The UI's snapshot clock and state (`display` feature).
+    #[cfg(feature = "display")]
+    ui: HooksUi,
+}
+
+/// What the hooks keep for the UI: when the next snapshot is due, the prefs view copied at that
+/// time and the running message total the new-message edge is derived from.
+#[cfg(feature = "display")]
+struct HooksUi {
+    next: Instant,
+    ready: bool,
+    view: display::PrefsView,
+    last_total: u32,
+}
+
+impl MeshHooks for Hooks {
+    fn after_step(&mut self, prefs: &NodePrefs, now_secs: u32) {
+        wdt::beat();
+        // Only a plausible time: an unset clock must not overwrite a valid retained one.
+        if now_secs > MIN_VALID_TIME {
+            retained::store(now_secs);
+        }
+        if let Some(ble) = self.ble {
+            ble.set_name(ble_params(prefs).name);
+        }
+        #[cfg(feature = "display")]
+        {
+            // Once a second, copy what the pages show from the prefs.
+            let now = Instant::now();
+            // A UI request (a toggle) publishes the result at once instead of at the next second.
+            if display::take_refresh() || now >= self.ui.next {
+                self.ui.next = now + Duration::from_secs(1);
+                self.ui.view = display::PrefsView {
+                    freq_khz: (prefs.freq * 1000.0 + 0.5) as u32,
+                    bw_x10: (prefs.bw * 10.0 + 0.5) as u32,
+                    sf: prefs.sf,
+                    cr: prefs.cr,
+                    tx_dbm: prefs.tx_power_dbm,
+                    offgrid: embermesh::cli::offgrid::offgrid_active(prefs),
+                    offgrid_avail: embermesh::cli::offgrid::nearest_offgrid_freq_khz(prefs.freq)
+                        != 0,
+                    pin: ble_params(prefs).passkey,
+                    sync_word: em_app::radio_ctl::SYNC_WORD,
+                    preamble: em_radio::timing::preamble_len_for_sf(prefs.sf),
+                    tz_min: embermesh::prefs::tz_offset_minutes(prefs.tz_offset),
+                    leds_hb: prefs.leds_hb_mode,
+                };
+                self.ui.ready = true;
+            }
+        }
+    }
+
+    /// A halt the UI asked for (BLE DFU, power off): handed to the mesh loop, which records the
+    /// shutdown reason and halts after the step's saves.
+    #[cfg(feature = "display")]
+    fn take_halt(&mut self) -> Option<Halt> {
+        match display::take_halt() {
+            Some(true) => Some(Halt::Reboot(RebootKind::BleOta)),
+            Some(false) => Some(Halt::PowerOff),
+            None => None,
+        }
+    }
+
+    /// The low-battery screen is drawn by the display task, which cannot run once `halt` blocks
+    /// the executor: ask for it here and let the loop wait it out.
+    fn announce_halt(&mut self, h: Halt) -> u32 {
+        #[cfg(feature = "display")]
+        if h == Halt::LowBattery {
+            return display::show_low_battery();
+        }
+        let _ = h;
+        0
+    }
+
+    #[cfg(feature = "display")]
+    fn ui_due(&mut self) -> bool {
+        core::mem::take(&mut self.ui.ready)
+    }
+
+    #[cfg(feature = "display")]
+    fn on_ui(&mut self, snap: &embermesh::ui::UiSnap, rtc_now: u32) {
+        display::publish(snap, rtc_now, self.ui.view, &mut self.ui.last_total);
+    }
+
+    fn on_storage_usage(&mut self, usage: embermesh::storage::StorageUsage) {
+        board::cache_storage_usage(usage);
+    }
+
+    fn on_factory_reset(&mut self) {
+        // The bonds go before the halt/reboot, with or without a BLE task (M1). The BLE task is
+        // still told, to drop a live link and clear the stack's copy.
+        match chip::flash::erase_bond_region() {
+            Ok(()) => info!("factory reset: bond region erased"),
+            Err(e) => {
+                // Rebooting with the old LTKs in flash would defeat the reset. Abort instead:
+                // the handler marks the reset `bond erase` and the next boot retries the erase.
+                error!("factory reset: bond region erase failed: {e:?}");
+                chip::boot::record_and_reset(pure::panic_mark::PanicSource::BondErase);
+            }
+        }
+        if let Some(ble) = self.ble {
+            ble.request_factory_reset();
+        }
+    }
+
+    fn halt(&mut self, h: Halt) -> ! {
+        // The thread executor stops here; the USB task cannot drain, but the radio executor
+        // (interrupt driven) can put the chip to sleep: wait for its acknowledgement.
+        self.radio.sleep();
+        let mut waited = 0;
+        while !self.radio.is_slept() && waited < SLEEP_WAIT_MS {
+            embassy_time::block_for(Duration::from_millis(5));
+            waited += 5;
+        }
+        if !self.radio.is_slept() {
+            warn!("halt: the radio did not confirm its sleep in {SLEEP_WAIT_MS} ms");
+        }
+        match h {
+            Halt::Reboot(RebootKind::Normal) => boot::reboot(),
+            Halt::Reboot(RebootKind::Bootloader) => boot::reboot_to_bootloader(),
+            Halt::Reboot(RebootKind::BleOta) => boot::reboot_to_ota(),
+            Halt::PowerOff | Halt::LowBattery => self.power_off(),
+        }
+    }
+}
+
+impl Hooks {
+    /// System OFF, in ZephCore's order (`zephcore_power_off`): the radio is already asleep and
+    /// its NRESET held low (`halt` sent `radio.sleep()` first, so its duty cycle cannot keep
+    /// cycling), then the GPS off, the board's rails off, the wait for the wake button to be
+    /// released (the confirming press may still be down: DETECT would wake the chip at once),
+    /// and System OFF with the button armed. GPIO levels persist in System OFF, so every rail
+    /// still on would keep drawing.
+    fn power_off(&mut self) -> ! {
+        // Whatever the radio's sleep did, hold NRESET low: its duty cycle would otherwise keep
+        // cycling in System OFF (ZephCore step 3).
+        board::park_raw(self.spec.lora_nreset.0, self.spec.lora_nreset.1, Level::Low);
+        #[cfg(feature = "gps")]
+        chip::gps::shutdown();
+        for &(port, pin, level) in self.spec.off_pins {
+            board::park_raw(port, pin, level);
+        }
+        if let Some(w) = self.spec.wake_button {
+            boot::wait_released(w, 5000);
+        }
+        // `debug-awake` (D139): stay on instead of System OFF, so a probe can attach after a
+        // power-off test (SWD works in System ON idle on the nRF52). The mesh loop is gone and the
+        // watchdog cannot be stopped, so it is reloaded here; the wait is a busy one, since
+        // nothing is armed to wake a WFI before the watchdog would fire.
+        #[cfg(feature = "debug-awake")]
+        loop {
+            wdt::kick();
+            embassy_time::block_for(Duration::from_millis(500));
+        }
+        // `off-after-unplug` (bench only, P5c U9 current measurement): with USB attached, wait for
+        // the cable to be pulled, then 2 s more, so System OFF current can be read on battery.
+        #[cfg(all(feature = "off-after-unplug", feature = "nrf52840"))]
+        {
+            while chip::soc::external_power() == Some(true) {
+                wdt::kick();
+                embassy_time::block_for(Duration::from_millis(200));
+            }
+            wdt::kick();
+            embassy_time::block_for(Duration::from_millis(2000));
+        }
+        #[cfg(not(feature = "debug-awake"))]
+        boot::system_off(self.spec.wake_button)
+    }
+}
+
+// --- the run ----------------------------------------------------------------------------------
+
+/// The CLI facts of this build.
+/// The build-time values of `spec`'s board. The board's power ceiling bounds the prefs and
+/// `set tx` (RAK3401 1 W: 22 dBm, the most ZephCore commands into its PA); the radio adapter
+/// clamps to it again.
+fn build_defaults(spec: &BoardSpec) -> BuildDefaults {
+    BuildDefaults {
+        max_tx_power_dbm: Some(spec.lora.max_power_dbm),
+        ..BuildDefaults::default()
+    }
+}
+
+fn cli_caps(kind: RoleKind, spec: &BoardSpec) -> CliCaps {
+    CliCaps {
+        role: match kind {
+            RoleKind::Repeater => CliRole::Repeater,
+            RoleKind::Companion => CliRole::Companion,
+            RoleKind::RoomServer => CliRole::RoomServer,
+            RoleKind::Sensor => CliRole::Sensor,
+            // The KISS modem has no CLI; the caps are unused.
+            RoleKind::KissModem => CliRole::Repeater,
+        },
+        dfu: chip::soc::DFU,
+        pwrmgt: chip::soc::PWRMGT,
+        radio_led: spec.radio_led,
+        hb_led: spec.hb_led,
+        battery_full_mv: spec.battery_full_mv,
+        build: build_defaults(spec),
+        ..CliCaps::repeater()
+    }
+}
+
+/// Runs the firmware from step 5 of the boot on: never returns. `link` is the companion link
+/// ([`NullLink`] for a repeater); `driver` is the role's blank in `.bss.em_role` (see
+/// [`firmware!`]).
+pub async fn run<B, Ro, L>(
+    spawner: Spawner,
+    early: Early,
+    driver: &'static mut Driver<Ro>,
+    mut link: L,
+) -> !
+where
+    B: BoardDef,
+    Ro: Role + RoleInfo + BootInPlace<Store> + Persist<Store>,
+    L: CompanionLink,
+{
+    let Early {
+        board,
+        chip,
+        reset,
+        kind,
+    } = early;
+    let BoardParts {
+        spec,
+        lora,
+        leds,
+        battery,
+        parked: _parked,
+        #[cfg(feature = "display")]
+        display,
+        #[cfg(feature = "gps")]
+        gps,
+    } = board;
+    const { ext_flash_needs_qspi::<B>() };
+    let ChipParts {
+        mpsl: mpsl_parts,
+        sdc: sdc_parts,
+        flash,
+        rng,
+        wdt: wdt_p,
+        saadc,
+        wired,
+        ext,
+    } = chip;
+
+    // (6) Repeated panics: the fault console instead of the mesh.
+    if em_app::fault::should_enter_fault_console(reset.consecutive_panics()) {
+        chip::wired::start_degraded(spawner, wired, kind);
+        fault_console(raw_flash(flash), wdt_p, false).await;
+    }
+
+    // (7) MPSL, its task, the USB power task (and with it the HFXO), USB.
+    let mpsl = match mpsl::init(mpsl_parts, spec.lfxo_ppm) {
+        Ok(m) => m,
+        Err(e) => {
+            error!("MPSL init failed: {e:?}");
+            chip::wired::start_degraded(spawner, wired, kind);
+            fault_console(raw_flash(flash), wdt_p, false).await;
+        }
+    };
+    spawn!(spawner, "mpsl", mpsl::mpsl_task(mpsl));
+    // The HFXO is requested only while VBUS is present (and for the GPS UART windows): the
+    // USB power task owns that, see `chip::usbpower` and `chip::hfxo`.
+    chip::wired::start(spawner, wired, mpsl, kind);
+    info!(
+        "{}",
+        chip::soc::reset_text(reset.reason, reset.panic).as_str()
+    );
+
+    // (8) Entropy: keys only after the source is confirmed.
+    // A missing or stuck entropy source records its own cause before the abort (D154).
+    em_app::set_fault_hook(|| chip::boot::record_and_reset(pure::panic_mark::PanicSource::Rng));
+    RNG.install(NrfEntropy::new(rng));
+    let mut id_rng = match RNG.confirm() {
+        Ok(r) => r,
+        Err(e) => {
+            error!("entropy source rejected: {e:?}");
+            // An nRF54L release companion (no `uart-companion`) never started its UART, so this
+            // console cannot be reached there: only the reboot by hand or the watchdog get out.
+            // A source that fails while filling (not at this check) aborts with the Rng marker
+            // instead, and two of those reach the fault console of step 6, which always has
+            // the UART.
+            // MPSL is running: erase through the bridge, not the raw NVMC. The USB task already
+            // runs in the role's mode (a companion's takes text only after a first text byte).
+            FlashBridge::install(mpsl, flash);
+            fault_console(
+                FaultFlash::Bridge,
+                wdt_p,
+                usb_mode(kind) == UsbMode::Companion,
+            )
+            .await;
+        }
+    };
+    let mut jitter = RNG.rng();
+    // The KISS modem hands its RNG output to the host (GET_RANDOM): health-tested fills only.
+    let mut tested = RNG.tested_rng();
+
+    // (9) The flash bridge and the stores.
+    FlashBridge::install(mpsl, flash);
+    // `/ext` only for the companion (XIAO); a repeater puts the flash into deep power-down.
+    let ext = chip::ext::open(ext, kind);
+    let (mut store, report) = Store::open(LfsRegion::new(), ext);
+    info!("storage: {report}");
+
+    // A factory reset whose bond erase did not finish: the abort marker of the last run (volatile,
+    // lost on a power cut) or the erase-pending file in /lfs (written before the erase). Retry
+    // now, before BLE starts. Failing again aborts again, and two aborts in a row reach the fault
+    // console and its `erase`, which clears the bonds and /lfs (the file with it).
+    let abort_marker =
+        reset.panic.map(|m| m.source) == Some(pure::panic_mark::PanicSource::BondErase);
+    let pending = match embermesh::datastore::bond_erase_pending(&mut store).await {
+        Ok(p) => Some(p),
+        Err(e) => {
+            warn!("bond-erase marker unreadable: {e}");
+            None
+        }
+    };
+    if pure::bond_erase::retry_needed(abort_marker, pending) {
+        match chip::flash::erase_bond_region() {
+            Ok(()) => {
+                info!("boot: unfinished bond erase redone");
+                if let Err(e) = embermesh::datastore::clear_bond_erase_pending(&mut store).await {
+                    warn!("bond-erase marker not cleared: {e}");
+                }
+            }
+            Err(e) => {
+                error!("bond region still cannot be erased: {e:?}");
+                chip::boot::record_and_reset(pure::panic_mark::PanicSource::BondErase);
+            }
+        }
+    }
+
+    // (10) The radio: pins to chip, service and port; the role talks to the port.
+    let (service, port) = radio::build(lora, spec.lora);
+    let ctl = port.control();
+    let hooks_ctl = port.control();
+    let stats_ctl = port.control();
+    install_port(port);
+    let mut radio_ctl = RadioCtlAdapter::new(ctl, spec.lora);
+
+    // The battery: first reading before the role boots (`get pwrmgt.bootmv`).
+    let mut nrf_board = NrfBoard::new(
+        spec,
+        chip::soc::reset_text(reset.reason, reset.panic),
+    );
+    #[cfg(feature = "gps")]
+    if gps.is_some() && Ro::KIND != RoleKind::KissModem {
+        nrf_board.set_gps();
+    }
+    // Why the last run powered off: read once (the marker is removed), shown by `get
+    // pwrmgt.bootreason`.
+    let shutdown = match embermesh::datastore::take_shutdown_reason(&mut store).await {
+        Ok(code) => embermesh::datastore::shutdown_reason_str(code),
+        Err(e) => {
+            warn!("shutdown reason unreadable: {e}");
+            embermesh::datastore::shutdown_reason_str(embermesh::datastore::SHUTDOWN_NONE)
+        }
+    };
+    info!("last shutdown: {shutdown}");
+    nrf_board.set_shutdown_reason(shutdown);
+    let sampler = match battery {
+        Some(hw) => {
+            let mut s = BatterySampler::new(saadc, hw).await;
+            if let Some(mv) = s.sample_mv().await {
+                board::publish_battery_mv(mv);
+                nrf_board.set_boot_voltage(mv);
+                info!("battery: {mv} mV at boot");
+            }
+            Some(s)
+        }
+        None => None,
+    };
+
+    // (5) The wall clock, restored from the retained block if it is intact.
+    let ms = EmbassyMillis;
+    let mut wall = WallClock::with_sink(
+        EmbassyMillis,
+        RetainedSink {
+            store: retained::store,
+        },
+        0,
+    );
+    // A clock that survived a warm reset is a trusted anchor for the servers' replay floor.
+    let mut clock_restored = false;
+    if let Some(t) = em_app::clock::restore(&mut wall, retained::load_words()) {
+        info!("clock restored from retained RAM: {t}");
+        clock_restored = true;
+    }
+
+    // (11) The role boots in place.
+    #[cfg(feature = "hang-test")]
+    let mut console = hang_test::HangConsole::new(UsbConsole(&USB));
+    #[cfg(not(feature = "hang-test"))]
+    let mut console = UsbConsole(&USB);
+    let cfg = BootCfg {
+        firmware_version: FIRMWARE_VERSION,
+        build_date: BUILD_DATE,
+        manufacturer: spec.manufacturer,
+        build: build_defaults(spec),
+        cli_caps: cli_caps(kind, spec),
+        build_epoch: BUILD_EPOCH,
+        adv_blob_slots: store.adv_blob_slots(),
+    };
+    let mut io = MeshIo {
+        ms: &ms,
+        wall: &mut wall,
+        rng: if kind == RoleKind::KissModem {
+            &mut tested
+        } else {
+            &mut jitter
+        },
+        link: &mut link,
+        console: &mut console,
+        board: &mut nrf_board,
+        radio: &mut radio_ctl,
+    };
+    if let Err(e) = boot_role(driver, &mut store, &cfg, &mut io, &mut id_rng).await {
+        // A reset with a panic marker: after a second failure in a row the fault console runs
+        // (step 6) and `erase` becomes available.
+        panic!("role boot failed: {e}");
+    }
+    if clock_restored {
+        use meshcore::time::{MillisClock, RtcClock};
+        driver.role_mut().trust_clock(io.wall.now(), ms.millis());
+    }
+
+    // (12) The radio service on the radio executor.
+    let radio_spawner = chip::irq::start_radio_executor();
+    match radio_task(service) {
+        Ok(token) => radio_spawner.spawn(token),
+        Err(e) => error!("cannot spawn the radio task: {e:?}"),
+    }
+
+    // The GPS (feature `gps`, a board with a receiver): its settings come from the prefs the role
+    // just loaded, then its task runs. A server wants the fixed 5-minute time-sync window.
+    #[cfg(feature = "gps")]
+    if let Some(hw) = gps {
+        if Ro::KIND == RoleKind::KissModem {
+            // The modem has no GPS: the rail and reset pins keep their off levels.
+            core::mem::forget(hw);
+        } else {
+            use embermesh::gps::GpsLink;
+            let p = driver.role().prefs();
+            em_app::gps::GpsHandle.configure(
+                p.gps_interval,
+                p.gps_standby_max,
+                Ro::KIND != RoleKind::Companion,
+                p.gps_enabled != 0,
+            );
+            spawn!(spawner, "gps", chip::gps::gps_task(hw));
+        }
+    }
+
+    // (13) BLE, companion only. Failure leaves the companion on USB.
+    let ble = if Ro::KIND == RoleKind::Companion {
+        start_ble(spawner, sdc_parts, mpsl, driver.role().prefs())
+    } else {
+        None
+    };
+
+    // (14) The board task and the LED task. `leds_disabled` keeps the LEDs dark from boot.
+    board::LEDS_OFF.store(
+        driver.role().prefs().leds_disabled != 0,
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    let dog = wdt::start(wdt_p);
+    spawn!(spawner, "board", board_task(sampler, dog, stats_ctl));
+    // The KISS modem keeps every LED dark (they were parked off by `BoardDef::take`).
+    if Ro::KIND != RoleKind::KissModem {
+        spawn!(spawner, "led", board::led_task(leds));
+    }
+
+    // The TFT splash (`display` feature; the T1).
+    #[cfg(feature = "display")]
+    if let (Some(mut hw), Some(ds)) = (display, spec.display) {
+        // The buttons are sampled on the interrupt-driven radio executor, so a long job on this
+        // executor cannot delay a press.
+        if let Some(b) = hw.buttons.take() {
+            match display::button_task(b.next, b.prev, ds.prev_wakes_only) {
+                Ok(token) => radio_spawner.spawn(token),
+                Err(e) => error!("cannot spawn the button task: {e:?}"),
+            }
+        }
+        // The GPS page and the 4-tap/long-press switch talk to the GPS task (`em_app::gps`).
+        display::connect_gps();
+        let prefs = driver.role().prefs();
+        let name: heapless::String<32> = heapless::String::try_from(
+            core::str::from_utf8(embermesh::prefs::cstr_bytes(&prefs.node_name)).unwrap_or("?"),
+        )
+        .unwrap_or_default();
+        let info = pure::ui::Info {
+            name,
+            role: role_label(kind),
+            board: spec.manufacturer,
+            version: embermesh::version::VERSION_SHORT,
+        };
+        // ZephCore: `buzzer_quiet` 0 is audible.
+        let buzzer_on = prefs.buzzer_quiet == 0;
+        let leds_off = prefs.leds_disabled != 0;
+        let companion = kind == RoleKind::Companion;
+        spawn!(
+            spawner,
+            "display",
+            display::display_task(hw, ds, info, companion, buzzer_on, leds_off)
+        );
+        spawn!(spawner, "buzzer", display::buzzer_task());
+        #[cfg(feature = "button-debug")]
+        spawn!(spawner, "stall", display::stall_task());
+    }
+
+    // (15) The mesh loop.
+    let mut hooks = Hooks {
+        spec,
+        radio: hooks_ctl,
+        ble,
+        #[cfg(feature = "display")]
+        ui: HooksUi {
+            next: Instant::now(),
+            ready: false,
+            view: display::PrefsView::default(),
+            last_total: 0,
+        },
+    };
+    run_mesh(driver, &mut store, &mut io, &mut hooks).await
+}
+
+/// Builds the controller and starts BLE; the shared BLE state on success.
+fn start_ble(
+    spawner: Spawner,
+    sdc: chip::SdcParts,
+    mpsl: &'static nrf_sdc::mpsl::MultiprotocolServiceLayer<'static>,
+    prefs: &NodePrefs,
+) -> Option<&'static BleShared> {
+    static SDC_RNG: StaticCell<SdcRng> = StaticCell::new();
+    let rng = SDC_RNG.init(SdcRng(&RNG));
+    let controller = match mpsl::build_sdc(sdc, rng, mpsl) {
+        Ok(c) => c,
+        Err(e) => {
+            error!("SoftDevice Controller init failed: {e:?}; BLE is off");
+            return None;
+        }
+    };
+    let params: BleParams = ble_params(prefs);
+    // `ble_off` (the Bluetooth page's switch) keeps BLE silent from boot.
+    BLE.set_enabled(prefs.ble_disabled == 0);
+    match chip::ble::start(spawner, controller, &BLE, params) {
+        Ok(()) => Some(&BLE),
+        Err(e) => {
+            error!("BLE start failed: {e:?}; BLE is off");
+            None
+        }
+    }
+}
+
+/// Declares the firmware entry point of a binary: `firmware!(BoardType, Companion)`, `Repeater`,
+/// `RoomServer`, `Sensor` or `Kiss`.
+///
+/// Emits the zero-initialised role static in `.bss.em_role` (P4-DESIGN section 3: the linker
+/// rejects a non-zero initializer in a `.bss` section, so a role whose blank is not all zero
+/// fails the build), the executor and the main task.
+#[macro_export]
+macro_rules! firmware {
+    ($board:ty, Companion) => {
+        $crate::__firmware!(
+            $board,
+            $crate::CompanionRoleT,
+            $crate::RoleKind::Companion,
+            $crate::MultiLink::new($crate::UsbLink(&$crate::USB), $crate::BleLink(&$crate::BLE))
+        );
+    };
+    ($board:ty, Repeater) => {
+        $crate::__firmware!(
+            $board,
+            $crate::RepeaterRoleT,
+            $crate::RoleKind::Repeater,
+            $crate::NullLink
+        );
+    };
+    ($board:ty, RoomServer) => {
+        $crate::__firmware!(
+            $board,
+            $crate::RoomServerRoleT,
+            $crate::RoleKind::RoomServer,
+            $crate::NullLink
+        );
+    };
+    ($board:ty, Sensor) => {
+        $crate::__firmware!(
+            $board,
+            $crate::SensorRoleT,
+            $crate::RoleKind::Sensor,
+            $crate::NullLink
+        );
+    };
+    ($board:ty, Kiss) => {
+        $crate::__firmware!(
+            $board,
+            $crate::KissRoleT,
+            $crate::RoleKind::KissModem,
+            $crate::NullLink
+        );
+    };
+}
+
+/// The shared body of [`firmware!`].
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __firmware {
+    ($board:ty, $role:ty, $kind:expr, $link:expr) => {
+        #[unsafe(link_section = ".bss.em_role")]
+        static ROLE: $crate::reexport::ConstStaticCell<$crate::Driver<$role>> =
+            $crate::reexport::ConstStaticCell::new($crate::Driver::new(<$role>::blank(
+                $crate::PortRadio,
+            )));
+
+        #[::embassy_executor::task]
+        async fn main_task(
+            spawner: ::embassy_executor::Spawner,
+            early: $crate::Early,
+            role: &'static mut $crate::Driver<$role>,
+        ) -> ! {
+            $crate::run::<$board, $role, _>(spawner, early, role, $link).await
+        }
+
+        #[::cortex_m_rt::entry]
+        fn main() -> ! {
+            static EXECUTOR: $crate::reexport::StaticCell<::embassy_executor::Executor> =
+                $crate::reexport::StaticCell::new();
+            let early = $crate::early_init::<$board>($kind);
+            EXECUTOR
+                .init(::embassy_executor::Executor::new())
+                .run(|spawner| match main_task(spawner, early, ROLE.take()) {
+                    Ok(token) => spawner.spawn(token),
+                    Err(_) => $crate::chip::boot::reboot(),
+                })
+        }
+    };
+}

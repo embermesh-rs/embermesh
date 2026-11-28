@@ -1,0 +1,120 @@
+//! Radio control as the roles see it (P3-ROLES-DESIGN, radio_ctl.rs).
+//!
+//! embermesh stays free of the radio driver crate: the application adapts its radio control to
+//! this trait, and the host simulation implements it on the simulated radio.
+
+use crate::effects::ModemConfig;
+use crate::prefs::NodePrefs;
+use crate::tx_guard::TxGate;
+
+/// The CAD prefs as the radio takes them (`setCadParams`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CadPrefs {
+    /// Adaptive optimiser on (`cad.auto`).
+    pub auto: bool,
+    /// The persisted offset (`cad.offset`).
+    pub offset: i8,
+    /// Probe interval in seconds; 0 = probing off (`probe.interval`).
+    pub probe_interval_s: u8,
+    /// Airtime cap in percent (`cad.busycap`).
+    pub busycap_pct: u8,
+    /// The base peak the offset was learned against; 0 = unknown (`cad_base`).
+    pub stored_base: u8,
+}
+
+impl From<&NodePrefs> for CadPrefs {
+    fn from(p: &NodePrefs) -> Self {
+        Self {
+            auto: p.cad_auto != 0,
+            offset: p.cad_offset,
+            probe_interval_s: p.probe_interval,
+            busycap_pct: p.cad_busycap,
+            stored_base: p.cad_base,
+        }
+    }
+}
+
+/// A `tempradio` visit, as the adaptive CAD sees it (`setRadioOverride`, `clearRadioOverride`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CadVisit {
+    /// A temporary preset is up.
+    Begin {
+        /// It differs from the running preset, so CAD starts at that preset's base; false holds
+        /// the running preset's offset.
+        new_preset: bool,
+    },
+    /// The temporary preset ended.
+    End,
+}
+
+/// Non-blocking radio settings. A change is applied by the implementation after any accepted
+/// frame, never in the middle of one.
+pub trait RadioCtl {
+    /// Sets the modem parameters.
+    fn set_modem(&mut self, cfg: ModemConfig);
+    /// Sets the TX power in dBm.
+    fn set_tx_power(&mut self, dbm: i8);
+    /// The parameters in force, if known.
+    fn modem(&self) -> Option<(ModemConfig, i8)>;
+    /// Turns RX boosted gain on or off; returns whether the radio supports it.
+    fn set_rx_boosted_gain(&mut self, _on: bool) -> bool {
+        false
+    }
+    /// Writes the CAD status text (at most `cap` bytes) for the CLI; returns whether the radio
+    /// has one.
+    fn format_cad_status(&mut self, _out: &mut dyn core::fmt::Write, _cap: usize) -> bool {
+        false
+    }
+    /// Last instantaneous RSSI sample (dBm), at most a few seconds old; `None` if none yet.
+    fn current_rssi(&mut self) -> Option<i16> {
+        None
+    }
+    /// Publishes the transmit gate (see [`crate::tx_guard`]): while it is not
+    /// [`TxGate::Open`] the radio refuses and counts every frame it is asked to send. Receive is
+    /// unaffected. The default ignores it (a control without a gate never blocks).
+    fn set_tx_gate(&mut self, _gate: TxGate) {}
+    /// The gate in force. The default is open.
+    fn tx_gate(&self) -> TxGate {
+        TxGate::Open
+    }
+    /// Frames refused because the gate was closed, since boot.
+    fn tx_blocked(&self) -> u32 {
+        0
+    }
+    /// Chip diagnostics `(packet-status retries, frames with RSSI raw 0)`, since boot.
+    fn rx_diag(&self) -> (u32, u32) {
+        (0, 0)
+    }
+    /// Pushes the CAD prefs to the radio; returns the offset and base peak now in force, which
+    /// the caller stores back into its prefs (`applyCadPrefs`). The default echoes the prefs.
+    fn apply_cad(&mut self, c: CadPrefs) -> (i8, u8) {
+        (c.offset, c.stored_base)
+    }
+    /// The radio's CAD offset and base peak; `None` when it has no adaptive CAD.
+    fn cad_offset_base(&self) -> Option<(i8, u8)> {
+        None
+    }
+    /// Relaxes CAD one step after TX starvation; true if a step was taken.
+    fn cad_relax_on_tx_starvation(&mut self) -> bool {
+        false
+    }
+    /// Clears the CAD probe statistics.
+    fn cad_reset_stats(&mut self) {}
+    /// A `tempradio` visit begins or ends.
+    fn cad_visit(&mut self, _v: CadVisit) {}
+    /// Wants RX duty cycling on or off, applied at the next RX entry.
+    fn set_rx_duty_cycle(&mut self, _on: bool) {}
+    /// Whether the chip is actually duty-cycling its RX.
+    fn rx_duty_cycle_active(&self) -> bool {
+        false
+    }
+    /// Whether RX duty cycle is wanted but continuous RX is in use (the preamble is too short
+    /// or the wake time over budget). EmberMesh-only: ZephCore only logs it.
+    fn rx_duty_cycle_fallback(&self) -> bool {
+        false
+    }
+    /// Duty-cycle RX restarts since boot.
+    fn dc_restarts(&self) -> u32 {
+        0
+    }
+}

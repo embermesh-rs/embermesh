@@ -1,0 +1,245 @@
+//! LilyGo T-Echo (nRF52840, SX1262 with a TCXO, SSD1681 e-paper, L76K GPS, 2 MB QSPI flash).
+//!
+//! Every value is checked against ZephCore's `boards/nrf52840/lilygo_techo` devicetree
+//! (`lilygo_techo.dts`, `-pinctrl.dtsi`, `board.conf`):
+//!
+//! | function | pin |
+//! |---|---|
+//! | LoRa SPIM2 | SCK P0.19, MOSI P0.22, MISO P0.23 |
+//! | NSS / NRESET / BUSY / DIO1 | P0.24 / P0.25 / P0.17 / P0.20 (DIO1 pulled down) |
+//! | RF switch | none: DIO2 drives it; TCXO on DIO3, 1.8 V, 10 ms |
+//! | rails (active high, all on at boot) | board power P0.12, LoRa power P1.05 (also releases the GPS reset), TCXO enable P0.21 |
+//! | battery | AIN2 = P0.04, 150K + 150K divider, `mV = raw * 7236 / 4096`, no switch |
+//! | LEDs (active low) | green P0.15 = `lora-tx-led`, blue P0.14 = `led0`, red P0.13 (off) |
+//! | e-paper SSD1681 (feature `display`) | SPIM3: SCK P0.31, MOSI P0.29; CS P0.30, D/C P0.28, RES P0.02, BUSY P0.03 |
+//! | front light (the backlight) | P1.11, active high |
+//! | GPS L76K (feature `gps`) | UART0 RX P1.09 (TX P1.08 unused), 9600, enable P1.02 active high |
+//! | QSPI MX25R1635F, 2 MB | SCK P1.14, CSN P1.15, IO0 P1.12, IO1 P1.13, IO2 P0.07, IO3 P0.05 |
+//! | user button (next page) | P1.10 (held at reset it enters the bootloader's DFU) |
+//! | touch pad (front light) | P0.11, active low; wakes from System OFF |
+//!
+//! Not driven: the BME280 (I2C0 P0.26/P0.27, 0x77) and PCF8563 RTC, and the L76K's command
+//! input (P1.08).
+
+#[cfg(feature = "gps")]
+use em_app::gps::GpsCaps;
+use em_radio::{LoraChipKind, LoraHwCaps, Tcxo};
+#[cfg(feature = "display")]
+use embassy_nrf::gpio::{Input as GpioInput, Pull};
+use embassy_nrf::gpio::{Level, Output, OutputDrive};
+use embassy_nrf::saadc::Input;
+use embermesh::ext::battery_curve::OCV_GENERIC;
+use heapless::Vec;
+
+use crate::board::{
+    BatteryHw, BatterySpec, BoardDef, BoardParts, BoardSpec, DisplaySpec, ExtFlashSpec, Leds,
+    LoraPins, WakePin, park,
+};
+#[cfg(feature = "display")]
+use crate::board::{DisplayButtons, DisplayHw};
+#[cfg(feature = "gps")]
+use crate::chip::gps::GpsHw;
+use crate::chip::st7735::Panel;
+use crate::chip::{ChipParts, QspiParts, WiredParts, chip_parts};
+
+/// The LilyGo T-Echo board.
+#[derive(Debug)]
+pub struct LilygoTecho;
+
+/// The T-Echo's description.
+pub static SPEC: BoardSpec = BoardSpec {
+    name: "lilygo_techo",
+    // CONFIG_ZEPHCORE_BOARD_NAME.
+    manufacturer: "LilyGo T-Echo",
+    lora: LoraHwCaps {
+        chip: LoraChipKind::Sx1262,
+        // dio3-tcxo-voltage = SX126X_DIO3_TCXO_1V8, tcxo-power-startup-delay-ms = 10.
+        tcxo: Some(Tcxo {
+            mv: 1800,
+            startup_us: 10_000,
+        }),
+        // dio2-tx-enable.
+        dio2_rf_switch: true,
+        rx_tx_enable_pins: false,
+        max_power_dbm: 22,
+        // No `regulator-ldo` property: Zephyr's sx126x driver uses the DC-DC.
+        regulator_dcdc: true,
+    },
+    // AIN2 = P0.04, 150K + 150K divider, vbat-mv-multiplier = 7236; no enable switch.
+    battery: Some(BatterySpec {
+        mult: 7236,
+        enable: None,
+    }),
+    // MX25R1635F: jedec-id c2 28 15, 2 MB, one partition over all of it (`qspi_storage`), has-dpd;
+    // the release wait is the design's 50 us (`qspi-ext.dtsi`).
+    ext_flash: Some(ExtFlashSpec {
+        // The devicetree's MX25R1635F, and the Zbit part (ZD25WQ16B-class, same command set) that
+        // the unit on the bench carries: its JEDEC id reads `ba 60 15`.
+        jedec_id: &[[0xC2, 0x28, 0x15], [0xBA, 0x60, 0x15]],
+        size: 0x20_0000,
+        part_offset: 0,
+        part_len: 0x20_0000,
+        dpd_exit_us: 50,
+    }),
+    // lora-tx-led = green, led0 = blue.
+    radio_led: true,
+    hb_led: true,
+    // No board battery curve: ZephCore's default, `battery_curve_default.ocv_mv[0]`.
+    battery_full_mv: OCV_GENERIC[0],
+    // The touch pad, P0.11 (pull-up, active low), not sw0 (P1.10): the Adafruit bootloader reads
+    // P1.10 held at reset as a DFU request, as on the T1 (D123).
+    wake_button: Some(WakePin { port: 0, pin: 11 }),
+    // SSD1681 1.54", 200x200, `rotation = <180>`. The ST7735 `panel` is unused by the e-paper
+    // driver (no window offsets or MADCTL). ZephCore's display auto-off is its UI
+    // default; the front light follows it.
+    display: Some(DisplaySpec {
+        panel: Panel {
+            x_offset: 0,
+            y_offset: 0,
+            madctl: 0,
+            invert: false,
+        },
+        power_active_low: false,
+        backlight_active_low: false,
+        power_settle_ms: 0,
+        backlight_timeout_s: 10,
+        quarter_turn: true,
+        // backlight_btn: KEY_BRIGHTNESSUP, a display wake and nothing else.
+        prev_wakes_only: true,
+        // No buzzer on the T-Echo (ZephCore board.conf: "no buzzer, e-ink device").
+        buzzer: false,
+    }),
+    // `&reg1 { regulator-initial-mode = <NRF5X_REG_MODE_DCDC>; }` (lilygo_techo.dts).
+    nrf_dcdc_reg1: true,
+    lfxo_ppm: 50,
+    xtal: None,
+    // NRESET P0.25.
+    lora_nreset: (0, 25),
+    // ZephCore's power-off leaves the three boot-on rails (`pwr_enable` P0.12, `lora_pwr_enable`
+    // P1.05, `tcxo_enable` P0.21) as they are and holds the LoRa NRESET low, and the e-paper
+    // keeps its picture; the UI only switches the front light (`disp_pwr_enable`, P1.11, active
+    // high) off. The GPS enable (P1.02) goes with `gps::shutdown`. Whether cutting the three
+    // rails as well saves current is a System OFF measurement (P5c risk 8), not a ZephCore fact.
+    off_pins: &[(1, 11, Level::Low)],
+};
+
+impl BoardDef for LilygoTecho {
+    const SPEC: BoardSpec = SPEC;
+
+    fn take(p: embassy_nrf::Peripherals) -> (BoardParts, ChipParts) {
+        // LEDs off first (active low).
+        let heartbeat = Output::new(p.P0_14, Level::High, OutputDrive::Standard); // blue
+        let radio = Output::new(p.P0_15, Level::High, OutputDrive::Standard); // green
+        let mut parked = Vec::new();
+        park(&mut parked, p.P0_13.into(), Level::High); // red off
+
+        // Rails, ZephCore's order: board power, LoRa power (also the GPS reset gate), TCXO.
+        park(&mut parked, p.P0_12.into(), Level::High);
+        park(&mut parked, p.P1_05.into(), Level::High);
+        park(&mut parked, p.P0_21.into(), Level::High);
+        // 10 ms at 64 MHz: the rails' settle floor (`startup-delay-us = 10000`); the radio
+        // reset adds more.
+        cortex_m::asm::delay(640_000);
+
+        // The GPS enable (P1.02): with the `gps` feature the GPS task owns it.
+        #[cfg(feature = "gps")]
+        let gps = Some(GpsHw {
+            uarte: p.UARTE0,
+            timer: p.TIMER1,
+            ppi_a: p.PPI_CH0,
+            ppi_b: p.PPI_CH1,
+            ppi_group: p.PPI_GROUP0,
+            // GPS TX -> nRF P1.09. The MCU's TX (P1.08) is left undriven: no command is sent.
+            rx: p.P1_09.into(),
+            rail: Output::new(p.P1_02, Level::Low, OutputDrive::Standard),
+            rail_active_low: false,
+            rail_raw: (1, 2),
+            // The reset is the LoRa power rail (P1.05), released above and never asserted.
+            reset: None,
+            reset_active_low: false,
+            reset_raw: None,
+            // No standby command is sent: every standby is a full power-off.
+            caps: GpsCaps {
+                standby_keeps_state: false,
+            },
+            baud: embassy_nrf::uarte::Baudrate::Baud9600,
+        });
+        #[cfg(not(feature = "gps"))]
+        park(&mut parked, p.P1_02.into(), Level::Low);
+
+        // E-paper: with `display` the display task owns the bus, the control lines and the
+        // front light; without it the controller's select is parked high and the light off.
+        #[cfg(feature = "display")]
+        let display = Some(DisplayHw {
+            spi: p.SPI3,
+            sck: p.P0_31.into(),
+            mosi: p.P0_29.into(),
+            cs: Output::new(p.P0_30, Level::High, OutputDrive::Standard),
+            dc: Output::new(p.P0_28, Level::Low, OutputDrive::Standard),
+            rst: Output::new(p.P0_02, Level::High, OutputDrive::Standard),
+            // The panel has no supply switch of its own (the board power rail feeds it).
+            power: None,
+            busy: Some(GpioInput::new(p.P0_03, Pull::None)),
+            backlight: Output::new(p.P1_11, Level::Low, OutputDrive::Standard),
+            // sw0 = user_button (P1.10: next page, taps and holds) and the touch pad (P0.11).
+            buttons: Some(DisplayButtons {
+                next: GpioInput::new(p.P1_10, Pull::Up),
+                prev: GpioInput::new(p.P0_11, Pull::Up),
+            }),
+        });
+        #[cfg(not(feature = "display"))]
+        {
+            park(&mut parked, p.P0_30.into(), Level::High);
+            park(&mut parked, p.P1_11.into(), Level::Low);
+        }
+
+        let lora = LoraPins {
+            spi: p.SPI2,
+            sck: p.P0_19.into(),
+            miso: p.P0_23.into(),
+            mosi: p.P0_22.into(),
+            nss: p.P0_24.into(),
+            reset: p.P0_25.into(),
+            busy: p.P0_17.into(),
+            dio1: p.P0_20.into(),
+            rx_en: None,
+        };
+        let battery = BatteryHw {
+            spec: SPEC.battery.expect("the T-Echo measures its battery"),
+            ain: p.P0_04.degrade_saadc(),
+            enable: None,
+        };
+        let qspi = QspiParts {
+            qspi: p.QSPI,
+            sck: p.P1_14.into(),
+            csn: p.P1_15.into(),
+            io0: p.P1_12.into(),
+            io1: p.P1_13.into(),
+            io2: p.P0_07.into(),
+            io3: p.P0_05.into(),
+            jedec: SPEC
+                .ext_flash
+                .expect("the T-Echo has an external flash")
+                .jedec_id,
+        };
+        let board = BoardParts {
+            spec: &SPEC,
+            lora,
+            leds: Leds {
+                heartbeat: Some(heartbeat),
+                radio: Some(radio),
+                shared: false,
+            },
+            battery: Some(battery),
+            parked,
+            #[cfg(feature = "display")]
+            display,
+            #[cfg(feature = "gps")]
+            gps,
+        };
+        (
+            board,
+            chip_parts!(p, Some(qspi), WiredParts { usbd: p.USBD }),
+        )
+    }
+}

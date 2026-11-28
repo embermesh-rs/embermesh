@@ -1,0 +1,292 @@
+//! Async storage abstraction (W7; DESIGN 3.6). Used by roles and the data store, never by
+//! `meshcore`.
+//!
+//! Paths are rooted at the volume (`/prefs.json`, `/repeater/acl`): ZephCore's paths without the
+//! `/lfs` mount point. A backend that is a real file system creates missing parent directories
+//! in [`Storage::write_atomic`] (the `repeater/` directory), and must never format anything on
+//! its own: [`Storage::format`] runs only when a caller asks for it.
+
+#[cfg(any(test, feature = "ram"))]
+pub mod ram;
+
+use core::fmt;
+
+use zeroize::Zeroize;
+
+/// Why a storage operation failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreError {
+    /// The file does not exist.
+    NotFound,
+    /// The volume (or the backend's buffer) cannot hold the data.
+    NoSpace,
+    /// The stored data is damaged or unreadable as the expected format.
+    Corrupt,
+    /// The device failed or refused the operation.
+    Io,
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotFound => "file not found",
+            Self::NoSpace => "no space left",
+            Self::Corrupt => "stored data is corrupt",
+            Self::Io => "storage I/O error",
+        })
+    }
+}
+
+impl core::error::Error for StoreError {}
+
+/// Pull-style producer of the bytes of a file, so a large file is written without ever being
+/// held whole in RAM.
+pub trait WriteSource {
+    /// Fills the front of `buf` with the next bytes and returns how many; 0 means finished.
+    ///
+    /// A source must return at least 1 whenever it has data left and `buf` is non-empty.
+    fn next_chunk(&mut self, buf: &mut [u8]) -> usize;
+}
+
+/// A [`WriteSource`] over a byte slice.
+#[derive(Debug, Clone)]
+pub struct SliceSource<'a> {
+    data: &'a [u8],
+}
+
+impl<'a> SliceSource<'a> {
+    /// Source that yields all of `data`.
+    pub const fn new(data: &'a [u8]) -> Self {
+        Self { data }
+    }
+}
+
+impl WriteSource for SliceSource<'_> {
+    fn next_chunk(&mut self, buf: &mut [u8]) -> usize {
+        let n = self.data.len().min(buf.len());
+        let (head, rest) = self.data.split_at(n);
+        buf[..n].copy_from_slice(head);
+        self.data = rest;
+        n
+    }
+}
+
+/// A [`WriteSource`] that yields fixed-size records produced one at a time by a closure.
+///
+/// A record that does not fit the caller's buffer is carried over to the next chunk.
+pub(crate) struct RecordSource<const N: usize, F: FnMut() -> Option<[u8; N]>> {
+    next: F,
+    cur: [u8; N],
+    pos: usize,
+    len: usize,
+}
+
+impl<const N: usize, F: FnMut() -> Option<[u8; N]>> RecordSource<N, F> {
+    pub(crate) fn new(next: F) -> Self {
+        Self {
+            next,
+            cur: [0; N],
+            pos: 0,
+            len: 0,
+        }
+    }
+}
+
+impl<const N: usize, F: FnMut() -> Option<[u8; N]>> WriteSource for RecordSource<N, F> {
+    fn next_chunk(&mut self, buf: &mut [u8]) -> usize {
+        let mut out = 0;
+        while out < buf.len() {
+            if self.pos == self.len {
+                match (self.next)() {
+                    Some(rec) => {
+                        self.cur = rec;
+                        self.pos = 0;
+                        self.len = N;
+                    }
+                    None => break,
+                }
+            }
+            let n = (self.len - self.pos).min(buf.len() - out);
+            buf[out..out + n].copy_from_slice(&self.cur[self.pos..self.pos + n]);
+            self.pos += n;
+            out += n;
+        }
+        out
+    }
+}
+
+impl<const N: usize, F: FnMut() -> Option<[u8; N]>> Drop for RecordSource<N, F> {
+    fn drop(&mut self) {
+        // Records can carry channel secrets; do not leave the last one on the stack.
+        self.cur.zeroize();
+    }
+}
+
+/// How full the volume is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StorageUsage {
+    /// Used space, KiB.
+    pub used_kb: u32,
+    /// Total space, KiB.
+    pub total_kb: u32,
+}
+
+/// Free space of the volume holding a file, in whole blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreeBlocks {
+    /// Blocks not in use.
+    pub free: u32,
+    /// Bytes per block.
+    pub block_size: u32,
+}
+
+/// A file store with ZephCore's `/lfs` semantics.
+///
+/// The futures are not required to be `Send`: embedded executors run them on one core.
+#[allow(async_fn_in_trait)] // No `Send` bound is wanted; see above.
+pub trait Storage {
+    /// Reads up to `buf.len()` bytes at `offset`; returns the count, 0 at end of file.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] if the file does not exist, [`StoreError::Io`] on device errors.
+    async fn read(&mut self, path: &str, offset: u32, buf: &mut [u8]) -> Result<usize, StoreError>;
+
+    /// File length in bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] if the file does not exist, [`StoreError::Io`] on device errors.
+    async fn len(&mut self, path: &str) -> Result<u32, StoreError>;
+
+    /// Replaces the file with everything `src` yields, power-safely: write a temporary file,
+    /// sync, rename. On any error the old file is kept. Missing parent directories are created.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NoSpace`] if the data does not fit, [`StoreError::Io`] on device errors.
+    async fn write_atomic<S: WriteSource>(
+        &mut self,
+        path: &str,
+        src: &mut S,
+    ) -> Result<(), StoreError>;
+
+    /// Overwrites the file from offset 0 with everything `src` yields, then truncates it to the
+    /// new length and syncs. **Not crash-safe**: no temporary copy is made, so a power cut or
+    /// error part-way leaves the new prefix followed by the old tail (ZephCore's contacts3 write
+    /// on the internal volume, which cannot hold two copies, and its ACL/regions files after an
+    /// unlink). On an error the file may be damaged. Creates the file (and parent directories)
+    /// if missing. Never unlinks first, so a power cut cannot lose a file that already existed.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NoSpace`] if the data does not fit, [`StoreError::Io`] on device errors.
+    async fn write_in_place<S: WriteSource>(
+        &mut self,
+        path: &str,
+        src: &mut S,
+    ) -> Result<(), StoreError>;
+
+    /// In-place write of `data` at `offset` of an existing file, with no truncation
+    /// (`fs_seek` + `fs_write`). **Not crash-safe.**
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] if the file does not exist, [`StoreError::NoSpace`] if the write
+    /// would not fit, [`StoreError::Io`] on device errors.
+    async fn write_at(&mut self, path: &str, offset: u32, data: &[u8]) -> Result<(), StoreError>;
+
+    /// Whether the volume holding `path` can hold two copies of it, so an atomic replace is
+    /// preferred over [`Storage::write_in_place`] (ZephCore: atomic contacts3 only on `/ext`).
+    fn atomic_replace_preferred(&self, _path: &str) -> bool {
+        false
+    }
+
+    /// Used and total space of the volume.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Io`] by default (not supported) or on device errors.
+    async fn usage(&mut self) -> Result<StorageUsage, StoreError> {
+        Err(StoreError::Io)
+    }
+
+    /// Free blocks of the volume holding `path`, or `None` when the backend has no block limit
+    /// worth checking (the default). A copy-on-write file system needs the new file's blocks
+    /// plus a spare free while the old file is still held.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Io`] on device errors.
+    async fn free_blocks(&mut self, path: &str) -> Result<Option<FreeBlocks>, StoreError> {
+        let _ = path;
+        Ok(None)
+    }
+
+    /// Deletes the file.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] if the file does not exist, [`StoreError::Io`] on device errors.
+    async fn remove(&mut self, path: &str) -> Result<(), StoreError>;
+
+    /// Erases the whole volume and leaves it empty and mounted. Destructive: only on explicit
+    /// user action (factory reset), never as recovery from a failed read.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Io`] if the volume cannot be erased or remounted.
+    async fn format(&mut self) -> Result<(), StoreError>;
+}
+
+/// A mutable borrow of a store is a store, so a role can be handed `&mut storage` without
+/// giving the storage away.
+impl<T: Storage> Storage for &mut T {
+    async fn read(&mut self, path: &str, offset: u32, buf: &mut [u8]) -> Result<usize, StoreError> {
+        (**self).read(path, offset, buf).await
+    }
+
+    async fn len(&mut self, path: &str) -> Result<u32, StoreError> {
+        (**self).len(path).await
+    }
+
+    async fn write_atomic<S: WriteSource>(
+        &mut self,
+        path: &str,
+        src: &mut S,
+    ) -> Result<(), StoreError> {
+        (**self).write_atomic(path, src).await
+    }
+
+    async fn write_in_place<S: WriteSource>(
+        &mut self,
+        path: &str,
+        src: &mut S,
+    ) -> Result<(), StoreError> {
+        (**self).write_in_place(path, src).await
+    }
+
+    async fn write_at(&mut self, path: &str, offset: u32, data: &[u8]) -> Result<(), StoreError> {
+        (**self).write_at(path, offset, data).await
+    }
+
+    fn atomic_replace_preferred(&self, path: &str) -> bool {
+        (**self).atomic_replace_preferred(path)
+    }
+
+    async fn usage(&mut self) -> Result<StorageUsage, StoreError> {
+        (**self).usage().await
+    }
+
+    async fn free_blocks(&mut self, path: &str) -> Result<Option<FreeBlocks>, StoreError> {
+        (**self).free_blocks(path).await
+    }
+
+    async fn remove(&mut self, path: &str) -> Result<(), StoreError> {
+        (**self).remove(path).await
+    }
+
+    async fn format(&mut self) -> Result<(), StoreError> {
+        (**self).format().await
+    }
+}

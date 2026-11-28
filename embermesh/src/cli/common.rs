@@ -1,0 +1,2033 @@
+//! `helpers/CommonCLI.cpp`: the commands every role shares.
+//!
+//! The branches keep ZephCore's order and its prefix matching (`memcmp(cmd, "ver", 3)` also
+//! takes `version`), because both decide what a given line does.
+
+use core::fmt::Write;
+
+use meshcore::identity::LocalIdentity;
+use meshcore::time::TimeSource;
+
+use super::host::{
+    DfuSupport, GpsInfo, GpsState, OtaStart, OtaStop, PowerSaving, Role, RotateError,
+};
+use super::offgrid::{OffgridResult, offgrid_freq_edited};
+use super::util::{
+    Buf, Capped, atof, atoi, atoi_u32, c_str, cli_float, cli_num, cli_on_off, from_hex, is_default,
+    parse_text_parts, skip_space, strtof, strtol, utf8_prefix, write_fixed, write_hex, write_utc,
+};
+use super::{Cx, region, reply, say};
+use crate::effects::{AdvertRequest, ModemConfig, RadioChange, RebootKind, SaveMask};
+use crate::prefs::{
+    ADVERT_LOC_NONE, ADVERT_LOC_PREFS, CAD_OFFSET_MAX, CAD_OFFSET_MIN, EXTRA_SF_MAX,
+    GPS_INTERVAL_MAX_SEC, GPS_STANDBY_MAX_DEFAULT_SEC, LOOP_DETECT_MINIMAL, LOOP_DETECT_MODERATE,
+    LOOP_DETECT_STRICT, NodePrefs, RADIO_BW_MIN_KHZ, RADIO_FREQ_MAX_MHZ, RADIO_FREQ_MIN_MHZ,
+    clamp_gps_interval, tz_offset_minutes, tz_offset_sanitize,
+};
+use meshcore::txt::{strip_trailing_zeros, strncpy, strzcpy};
+
+/// `tmp[PRV_KEY_SIZE * 2 + 4]` less the terminator: how much argument text `set radio`,
+/// `tempradio` and `sensor set` look at.
+const TMP_TEXT: usize = 131;
+/// `MIN_LOCAL_ADVERT_INTERVAL`.
+const MIN_LOCAL_ADVERT_INTERVAL: i64 = 60;
+/// `TZ_OFFSET_MIN` / `TZ_OFFSET_MAX`.
+const TZ_MIN: i32 = -12;
+const TZ_MAX: i32 = 14;
+/// 15 May 2024, the `clkreboot` reference time.
+const CLKREBOOT_TIME: u32 = 1_715_770_351;
+/// `LEDS_RADIO_*` and `LEDS_HB_*` names, indexed by value.
+const LEDS_RADIO_NAMES: [&str; 4] = ["tx", "rx", "all", "off"];
+const LEDS_HB_NAMES: [&str; 4] = ["all", "hb", "unread", "off"];
+
+/// `cliDefaults()`: the prefs of a factory-fresh node.
+fn defaults(cx: &Cx<'_>) -> NodePrefs {
+    NodePrefs::new(&cx.host.caps().build)
+}
+
+fn bw_max(cx: &Cx<'_>) -> f32 {
+    cx.host.caps().build.bw_max_khz
+}
+
+fn bw_range_str(cx: &Cx<'_>) -> &'static str {
+    if bw_max(cx) > 500.0 {
+        "7-1000"
+    } else {
+        "7-500"
+    }
+}
+
+/// `tz_offset_valid`: in range and a whole number of quarter hours.
+fn tz_offset_valid(hours: f32) -> bool {
+    if hours.is_nan() || hours < TZ_MIN as f32 || hours > TZ_MAX as f32 {
+        return false;
+    }
+    let d = hours - tz_offset_sanitize(hours);
+    d > -0.0001 && d < 0.0001
+}
+
+/// `tz_offset_format_hours`: `0.0`, `2.0`, `-3.5`, `5.75`.
+pub(crate) fn tz_offset_format_hours(minutes: i16, w: &mut dyn Write) {
+    const FRAC: [&str; 4] = ["0", "25", "5", "75"];
+    let a = u32::from(minutes.unsigned_abs());
+    let _ = write!(
+        w,
+        "{}{}.{}",
+        if minutes < 0 { "-" } else { "" },
+        a / 60,
+        FRAC[((a % 60) / 15) as usize]
+    );
+}
+
+/// `tz_offset_format_label`: a zone label of at most 8 characters.
+#[cfg(test)]
+pub(crate) fn tz_offset_format_label(minutes: i16, w: &mut dyn Write) {
+    let a = u32::from(minutes.unsigned_abs());
+    let sign = if minutes < 0 { '-' } else { '+' };
+    let _ = if a == 0 {
+        write!(w, "UTC")
+    } else if a % 60 == 0 {
+        write!(w, "UTC{sign}{}", a / 60)
+    } else if a / 60 < 10 {
+        write!(w, "UTC{sign}{}:{:02}", a / 60, a % 60)
+    } else {
+        write!(w, "UTC{sign}{:02}{:02}", a / 60, a % 60)
+    };
+}
+
+fn is_valid_name(n: &[u8]) -> bool {
+    !n.iter()
+        .any(|b| matches!(b, b'[' | b']' | b'\\' | b':' | b',' | b'?' | b'*'))
+}
+
+/// `resetCadState`: drop everything the adaptive CAD learned.
+pub(crate) fn reset_cad_state(cx: &mut Cx<'_>, preset_pending: bool) {
+    let d = defaults(cx);
+    let p = cx.host.prefs_mut();
+    p.cad_offset = d.cad_offset;
+    p.cad_base = 0;
+    cx.host.reset_cad_stats();
+    cx.host.apply_cad_prefs();
+    if preset_pending {
+        cx.host.prefs_mut().cad_base = 0;
+    }
+    cx.save_prefs();
+}
+
+fn say_time(cx: &mut Cx<'_>, prefix: &str, t: u32) {
+    cx.r.truncate(cx.base);
+    cx.r.push_str(prefix);
+    write_utc(&mut cx.r, t);
+}
+
+/// Formats text into the reply as `snprintf(dst, room, ...)` would: at most `room - 1` bytes.
+fn append_room(cx: &mut Cx<'_>, room: usize, args: core::fmt::Arguments<'_>) {
+    if room == 0 {
+        return;
+    }
+    let mut tmp = Buf::<200>::new(room.saturating_sub(1).min(200));
+    let _ = tmp.write_fmt(args);
+    cx.r.push_str(tmp.as_str());
+}
+
+/// `CommonCLI::handleCommand`.
+pub(crate) fn handle_command(cx: &mut Cx<'_>, command: &[u8]) {
+    if handle_radio_cmd(cx, command) {
+        return;
+    }
+    let ts = cx.sender_ts;
+    if command == b"start dfu" {
+        match cx.host.caps().dfu {
+            DfuSupport::Esp32S3 => {
+                say!(cx, "OK - rebooting to ESP32 download mode");
+                cx.fx.reboot = Some(RebootKind::Bootloader);
+            }
+            DfuSupport::Nrf52 => {
+                say!(cx, "OK - rebooting to UF2 DFU");
+                cx.fx.reboot = Some(RebootKind::Bootloader);
+            }
+            DfuSupport::EspOther => {
+                say!(
+                    cx,
+                    "Err: no DFU mode here - esptool resets this chip itself"
+                )
+            }
+            DfuSupport::None => say!(cx, "Err: no DFU bootloader on this chip - flash over SWD"),
+        }
+    } else if command.starts_with(b"start ota") {
+        match cx.host.ota_start() {
+            OtaStart::RebootToDfu => {
+                say!(cx, "OK - rebooting to BLE OTA DFU");
+                cx.fx.reboot = Some(RebootKind::BleOta);
+            }
+            OtaStart::WifiStarted(ip) => reply!(cx, "Started: http://{ip}/update"),
+            OtaStart::WifiAlready => say!(cx, "OTA already active"),
+            OtaStart::WifiError(e) => reply!(cx, "Error starting OTA: {e}"),
+            OtaStart::BleOpened(s) => reply!(cx, "BLE OTA open for {s} s"),
+            OtaStart::BleAlready(s) => reply!(cx, "BLE OTA already open ({s} s left)"),
+            OtaStart::BleError(e) => reply!(cx, "Error starting BLE OTA: {e}"),
+            OtaStart::Unavailable => say!(cx, "Err: no OTA in this build - flash over USB"),
+        }
+    } else if command.starts_with(b"stop ota") {
+        match cx.host.ota_stop() {
+            OtaStop::WifiStopped => say!(cx, "OTA stopped"),
+            OtaStop::BleClosed => say!(cx, "BLE OTA closed"),
+            OtaStop::NotActive => say!(cx, "OTA not active"),
+            OtaStop::NotSupported => say!(cx, "Not supported"),
+        }
+    } else if command.starts_with(b"poweroff") || command.starts_with(b"shutdown") {
+        say!(cx, "OK - powering off");
+        cx.fx.power_off = true;
+    } else if command.starts_with(b"reboot") {
+        say!(cx, "OK - rebooting");
+        cx.fx.reboot = Some(RebootKind::Normal);
+    } else if command.starts_with(b"clkreboot") {
+        let _ = cx.host.clock_set(CLKREBOOT_TIME, TimeSource::ClockReboot);
+        say!(cx, "OK - clock reset, rebooting");
+        cx.fx.reboot = Some(RebootKind::Normal);
+    } else if command.starts_with(b"advert") && refuse_tx(cx) {
+        // refused: the reply is set
+    } else if command.starts_with(b"advert.zerohop") {
+        cx.fx.advert = Some(AdvertRequest {
+            flood: false,
+            delay_ms: 1500,
+        });
+        say!(cx, "OK - zerohop advert sent");
+    } else if command.starts_with(b"advert") {
+        cx.fx.advert = Some(AdvertRequest {
+            flood: true,
+            delay_ms: 1500,
+        });
+        say!(cx, "OK - Advert sent");
+    } else if command.starts_with(b"clock sync") {
+        let curr = cx.host.clock_now();
+        if ts > curr {
+            let _ = cx.host.clock_set(ts.wrapping_add(1), TimeSource::Manual);
+            let now = cx.host.clock_now();
+            say_time(cx, "OK - clock set: ", now);
+        } else {
+            say!(cx, "ERR: clock cannot go backwards");
+        }
+    } else if command.starts_with(b"clock") {
+        let now = cx.host.clock_now();
+        say_time(cx, "", now);
+    } else if command.starts_with(b"time ") {
+        let secs = atoi_u32(&command[5..]);
+        let curr = cx.host.clock_now();
+        if secs > curr {
+            let _ = cx.host.clock_set(secs, TimeSource::Manual);
+            say_time(cx, "OK - clock set: ", secs);
+        } else {
+            say!(cx, "(ERR: clock cannot go backwards)");
+        }
+    } else if command.starts_with(b"region") && cx.host.regions().is_some() {
+        region::handle_region_cmd(cx, command);
+    } else if command.starts_with(b"neighbors") {
+        neighbors(cx);
+    } else if command.starts_with(b"neighbor.remove ") {
+        let hex = &command[16..];
+        let hex_len = hex.len().min(64);
+        let key_len = hex_len / 2;
+        let mut key = [0u8; 32];
+        if from_hex(&mut key[..key_len], hex) {
+            cx.host.remove_neighbor(&key[..key_len]);
+            say!(cx, "OK");
+        } else {
+            say!(cx, "ERR: bad pubkey");
+        }
+    } else if command.starts_with(b"tempradio ") {
+        tempradio(cx, &command[10..]);
+    } else if command.starts_with(b"password ") && skip_space(&command[9..]).is_empty() {
+        // ZephCore stores an empty admin password; refused here (security review M4).
+        say!(cx, "Err - password cannot be empty");
+    } else if command.starts_with(b"password ") {
+        strzcpy(&mut cx.host.prefs_mut().password, &command[9..]);
+        cx.save_prefs();
+        cx.r.truncate(cx.base);
+        cx.r.push_str("password now: ");
+        let pw = cx.host.prefs().password;
+        cx.r.push_bytes(&pw);
+    } else if command.starts_with(b"clear stats") {
+        cx.host.clear_stats();
+        say!(cx, "(OK - stats reset)");
+    } else if command.starts_with(b"get ") {
+        handle_get_cmd(cx, &command[4..]);
+    } else if command.starts_with(b"set ") {
+        handle_set_cmd(cx, &command[4..]);
+    } else if ts == 0 && command == b"erase" {
+        cx.fx.factory_reset = true;
+        cx.fx.reboot = Some(RebootKind::Normal);
+        say!(cx, "File system erase: OK - rebooting");
+    } else if command.starts_with(b"ver") {
+        let (v, d) = (cx.host.firmware_version(), cx.host.build_date());
+        cx.r.set(cx.base, format_args!("{v} (Build: {d})"));
+    } else if command.starts_with(b"board") {
+        let m = cx.host.manufacturer_name();
+        cx.r.set(cx.base, format_args!("{m}"));
+    } else if command == b"power" {
+        power(cx);
+    } else if command.starts_with(b"sensor get ") {
+        let key = utf8_prefix(&command[11..]);
+        match cx.host.sensor_setting_by_key(key) {
+            Some(v) => reply!(cx, "> {}", v.as_str()),
+            None => say!(cx, "null"),
+        }
+    } else if command.starts_with(b"sensor set ") {
+        let end = command[11..].len().min(TMP_TEXT);
+        let (parts, num) = parse_text_parts::<2>(&command[11..11 + end], b' ');
+        let key = if num > 0 { utf8_prefix(parts[0]) } else { "" };
+        let value = if num > 1 {
+            utf8_prefix(parts[1])
+        } else {
+            "null"
+        };
+        if cx.host.sensor_set_setting(key, value) {
+            say!(cx, "ok");
+        } else {
+            say!(cx, "can't find custom var");
+        }
+    } else if command.starts_with(b"sensor list") {
+        sensor_list(cx, command);
+    } else if command.starts_with(b"gps on") {
+        gps_toggle(cx, true);
+    } else if command.starts_with(b"gps off") {
+        gps_toggle(cx, false);
+    } else if command.starts_with(b"gps sync") {
+        if !cx.host.gps_detected() {
+            say!(cx, "gps provider not found");
+        } else if !cx.host.gps_enabled() {
+            say!(cx, "gps is off");
+        } else {
+            cx.host.gps_request_fresh_fix();
+            say!(cx, "ok");
+        }
+    } else if command == b"gps diag" {
+        if cx.host.gps_detected() {
+            let requested = cx
+                .host
+                .sensor_setting_by_key("gps")
+                .is_some_and(|v| v.as_str() == "1");
+            reply!(cx, "req:{} ", u32::from(requested));
+            let used = cx.r.len() - cx.base;
+            let cap = 160usize.saturating_sub(used);
+            let limit = cx.base + 159;
+            let mut w = Capped {
+                inner: &mut cx.r,
+                end: limit,
+            };
+            cx.host.gps_format_diagnostics(&mut w, cap);
+        } else {
+            say!(cx, "gps provider not found");
+        }
+    } else if command.starts_with(b"gps setloc") {
+        let (lat, lon) = cx.host.sensor_position();
+        let p = cx.host.prefs_mut();
+        p.node_lat = lat;
+        p.node_lon = lon;
+        cx.save_prefs();
+        say!(cx, "ok");
+    } else if command.starts_with(b"gps advert") {
+        gps_advert(cx, command);
+    } else if command.starts_with(b"gps") {
+        gps_status(cx);
+    } else if command.starts_with(b"powersaving on") {
+        match cx.host.caps().power_saving {
+            PowerSaving::LightSleep => {
+                cx.host.prefs_mut().powersaving_enabled = 1;
+                cx.save_prefs();
+                cx.host.pm_set_powersaving(true);
+                let win = cx.host.pm_console_window_remaining_s();
+                if win > 0 {
+                    reply!(cx, "on - After {win} s (console window)");
+                } else {
+                    say!(cx, "on - Immediate effect");
+                }
+            }
+            PowerSaving::Stored => {
+                cx.host.prefs_mut().powersaving_enabled = 1;
+                cx.save_prefs();
+                say!(cx, "on - Immediate effect");
+            }
+            PowerSaving::Unsupported => say!(cx, "Board not supported"),
+        }
+    } else if command.starts_with(b"powersaving off") {
+        cx.host.prefs_mut().powersaving_enabled = 0;
+        cx.save_prefs();
+        cx.host.pm_set_powersaving(false);
+        say!(cx, "off");
+    } else if command.starts_with(b"powersaving") {
+        let on = cx.host.prefs().powersaving_enabled != 0;
+        say!(cx, if on { "on" } else { "off" });
+    } else if command.starts_with(b"log start") {
+        cx.host.set_logging(true);
+        say!(cx, "   logging on");
+    } else if command.starts_with(b"log stop") {
+        cx.host.set_logging(false);
+        say!(cx, "   logging off");
+    } else if command.starts_with(b"log erase") {
+        cx.host.erase_log();
+        say!(cx, "   log erased");
+    } else if ts == 0 && command.starts_with(b"log") {
+        cx.host.dump_log();
+        say!(cx, "   EOF");
+    } else if ts == 0 && stats_cmd(command, b"stats-packets") {
+        match cx.host.packet_stats() {
+            Some(s) => reply!(
+                cx,
+                "{{\"recv\":{},\"sent\":{},\"flood_tx\":{},\"direct_tx\":{},\"flood_rx\":{},\"direct_rx\":{},\"recv_errors\":{}}}",
+                s.recv,
+                s.sent,
+                s.flood_tx,
+                s.direct_tx,
+                s.flood_rx,
+                s.direct_rx,
+                s.recv_errors
+            ),
+            None => say!(cx, "not available"),
+        }
+    } else if ts == 0 && stats_cmd(command, b"stats-radio") {
+        match cx.host.radio_stats() {
+            Some(s) => {
+                cx.r.truncate(cx.base);
+                let _ = write!(
+                    cx.r,
+                    "{{\"noise_floor\":{},\"last_rssi\":{},\"last_snr\":",
+                    s.noise_floor, s.last_rssi
+                );
+                let _ = write_fixed(&mut cx.r, f64::from(s.last_snr), 2);
+                let _ = write!(
+                    cx.r,
+                    ",\"tx_air_secs\":{},\"rx_air_secs\":{}}}",
+                    s.tx_air_secs, s.rx_air_secs
+                );
+            }
+            None => say!(cx, "not available"),
+        }
+    } else if ts == 0 && stats_cmd(command, b"stats-core") {
+        match cx.host.core_stats() {
+            Some(s) => reply!(
+                cx,
+                "{{\"battery_mv\":{},\"uptime_secs\":{},\"errors\":{},\"queue_len\":{}}}",
+                s.battery_mv,
+                s.uptime_secs,
+                s.errors,
+                s.queue_len
+            ),
+            None => say!(cx, "not available"),
+        }
+    } else {
+        say!(cx, "Unknown command");
+    }
+}
+
+/// `memcmp(cmd, name, n) == 0 && (cmd[n] == 0 || cmd[n] == ' ')`.
+fn stats_cmd(command: &[u8], name: &[u8]) -> bool {
+    command.starts_with(name) && matches!(command.get(name.len()), None | Some(b' '))
+}
+
+fn neighbors(cx: &mut Cx<'_>) {
+    let now = cx.host.clock_now();
+    let Some(list) = cx.host.neighbors() else {
+        say!(cx, "not available");
+        return;
+    };
+    // Heard entries, newest first, ordered by `simple_sort`'s exchange sort (not stable).
+    let mut order = heapless::Vec::<u8, 64>::new();
+    for (i, e) in list.iter().enumerate().take(64) {
+        if e.heard_timestamp > 0 {
+            let _ = order.push(i as u8);
+        }
+    }
+    for i in 0..order.len().saturating_sub(1) {
+        for j in i + 1..order.len() {
+            let (a, b) = (order[j], order[i]);
+            if list[usize::from(a)].heard_timestamp > list[usize::from(b)].heard_timestamp {
+                order.swap(i, j);
+            }
+        }
+    }
+    cx.r.truncate(cx.base);
+    for (n, &idx) in order.iter().enumerate() {
+        if cx.r.len() - cx.base >= 134 {
+            break;
+        }
+        if n > 0 {
+            cx.r.push_str("\n");
+        }
+        let e = &list[usize::from(idx)];
+        write_hex(&mut cx.r, &e.pub_key[..4]);
+        let _ = write!(cx.r, ":{}:{}", now.wrapping_sub(e.heard_timestamp), e.snr);
+    }
+    if cx.r.len() == cx.base {
+        say!(cx, "-none-");
+    }
+}
+
+fn tempradio(cx: &mut Cx<'_>, args: &[u8]) {
+    let args = &args[..args.len().min(TMP_TEXT)];
+    let (parts, num) = parse_text_parts::<5>(args, b',');
+    let freq = if num > 0 { strtof(parts[0]).0 } else { 0.0 };
+    let bw = if num > 1 { strtof(parts[1]).0 } else { 0.0 };
+    let sf = if num > 2 { atoi(parts[2]) as u8 } else { 0 };
+    let cr = if num > 3 { atoi(parts[3]) as u8 } else { 0 };
+    let mins = if num > 4 { atoi(parts[4]) } else { 0 };
+    if (RADIO_FREQ_MIN_MHZ..=RADIO_FREQ_MAX_MHZ).contains(&freq)
+        && (5..=12).contains(&sf)
+        && (5..=8).contains(&cr)
+        && (RADIO_BW_MIN_KHZ..=bw_max(cx)).contains(&bw)
+        && mins > 0
+    {
+        cx.fx.radio_reconfigure = Some(RadioChange::Temporary {
+            config: ModemConfig {
+                freq_mhz: freq,
+                bw_khz: bw,
+                sf,
+                cr,
+            },
+            timeout_mins: mins.unsigned_abs(),
+        });
+        reply!(cx, "OK - temp params for {mins} mins");
+    } else {
+        let r = bw_range_str(cx);
+        reply!(
+            cx,
+            "Error: freq 150-2500, bw {r}, sf 5-12, cr 5-8, timeout>0"
+        );
+    }
+}
+
+fn power(cx: &mut Cx<'_>) {
+    let yn = |v: bool| if v { "yes" } else { "no" };
+    let usb = cx.host.usb_powered().map_or("n/a", yn);
+    let solar = cx.host.solar_charger_active().map_or("n/a", yn);
+    let batt = cx.host.battery_mv();
+    let ext = yn(cx.host.external_powered());
+    let charger = yn(cx.host.charger_active());
+    reply!(
+        cx,
+        "batt:{batt} mV usb:{usb} solar_chg:{solar} ext:{ext} charger:{charger}"
+    );
+}
+
+fn sensor_list(cx: &mut Cx<'_>, command: &[u8]) {
+    let end = cx.host.sensor_num_settings();
+    let mut start: i64 = 0;
+    if command.len() > 11 {
+        start = i64::from(atoi_u32(command.get(12..).unwrap_or_default()) as i32);
+    }
+    if start < 0 || start >= end as i64 {
+        say!(cx, "no custom var");
+        return;
+    }
+    let reply_max = cx.reply_cap();
+    let next_reserve = 16usize;
+    cx.r.truncate(cx.base);
+    append_room(cx, reply_max, format_args!("{end} vars\n"));
+    let mut i = start as usize;
+    while i < end {
+        let name = cx.host.sensor_setting_name(i).unwrap_or("?");
+        let value = cx.host.sensor_setting_value(i);
+        let value = value.as_ref().map_or("", |v| v.as_str());
+        let used = cx.r.len() - cx.base;
+        let room = (reply_max as i64) - next_reserve as i64 - used as i64;
+        let need = name.len() + 1 + value.len() + 1;
+        if need as i64 >= room && i > start as usize {
+            break;
+        }
+        let room_u = room.max(0) as usize;
+        let text = {
+            let mut t = Buf::<200>::new(200);
+            let _ = writeln!(t, "{name}={value}");
+            t
+        };
+        if room_u > 0 {
+            let keep = room_u - 1;
+            let mut n = text.as_str().len().min(keep);
+            while !text.as_str().is_char_boundary(n) {
+                n -= 1;
+            }
+            cx.r.push_str(&text.as_str()[..n]);
+        }
+        if need as i64 >= room {
+            i += 1;
+            break;
+        }
+        i += 1;
+    }
+    if i < end {
+        let used = cx.r.len() - cx.base;
+        append_room(
+            cx,
+            reply_max.saturating_sub(used),
+            format_args!("... next:{i}"),
+        );
+    } else if cx.r.len() > cx.base && cx.r.as_str().ends_with('\n') {
+        let l = cx.r.len() - 1;
+        cx.r.truncate(l);
+    }
+}
+
+fn gps_toggle(cx: &mut Cx<'_>, on: bool) {
+    if cx
+        .host
+        .sensor_set_setting("gps", if on { "1" } else { "0" })
+    {
+        cx.host.prefs_mut().gps_enabled = u8::from(on);
+        cx.save_prefs();
+        say!(cx, "ok");
+    } else {
+        say!(cx, "gps toggle not found");
+    }
+}
+
+fn gps_advert(cx: &mut Cx<'_>, command: &[u8]) {
+    if command.len() == 10 {
+        match cx.host.prefs().advert_loc_policy {
+            0 => say!(cx, "> none"),
+            2 => say!(cx, "> prefs"),
+            1 => say!(cx, "> share"),
+            _ => say!(cx, "error"),
+        }
+        return;
+    }
+    let arg = command.get(11..).unwrap_or_default();
+    let policy = if arg.starts_with(b"none") {
+        Some(ADVERT_LOC_NONE)
+    } else if arg.starts_with(b"share") {
+        Some(1)
+    } else if arg.starts_with(b"prefs") {
+        Some(ADVERT_LOC_PREFS)
+    } else {
+        None
+    };
+    match policy {
+        Some(p) => {
+            cx.host.prefs_mut().advert_loc_policy = p;
+            cx.save_prefs();
+            say!(cx, "ok");
+        }
+        None => say!(cx, "error"),
+    }
+}
+
+fn gps_status(cx: &mut Cx<'_>) {
+    if !cx.host.gps_detected() {
+        say!(cx, "Can't find GPS");
+    } else if !cx.host.gps_enabled() {
+        say!(cx, "off");
+    } else {
+        let g = gps_info(cx);
+        let state = if g.state == GpsState::Acquiring {
+            "active"
+        } else {
+            "standby"
+        };
+        let fix = if g.position_ndeg.is_some() {
+            "fix"
+        } else {
+            "no fix"
+        };
+        reply!(cx, "on, {state}, {fix}, {} sats", g.satellites as i32);
+    }
+}
+
+fn gps_info(cx: &Cx<'_>) -> GpsInfo {
+    cx.host.gps_info().unwrap_or(GpsInfo {
+        state: GpsState::Standby,
+        satellites: 0,
+        last_fix_age_s: 0,
+        next_search_s: 0,
+        position_ndeg: None,
+    })
+}
+
+/// `> %.<prec>f`-style reply of a float.
+fn say_fixed(cx: &mut Cx<'_>, prefix: &str, v: f64, prec: u32) {
+    cx.r.truncate(cx.base);
+    cx.r.push_str(prefix);
+    let _ = write_fixed(&mut cx.r, v, prec);
+}
+
+/// `x.y%` as ZephCore prints a duty cycle: integer part, then one digit rounded in `float`.
+fn duty_text(dc: f32) -> (i32, i32) {
+    let int = dc as i32;
+    let frac = ((dc - int as f32) * 10.0 + 0.5) as i32;
+    (int, frac)
+}
+
+/// `handleRadioCmd`: the radio keys, first, as upstream. True if `command` was one.
+fn handle_radio_cmd(cx: &mut Cx<'_>, command: &[u8]) -> bool {
+    if let Some(config) = command.strip_prefix(b"get ") {
+        radio_get(cx, config)
+    } else if let Some(config) = command.strip_prefix(b"set ") {
+        radio_set(cx, config)
+    } else {
+        false
+    }
+}
+
+fn radio_get(cx: &mut Cx<'_>, config: &[u8]) -> bool {
+    if config.starts_with(b"dutycycle") {
+        let dc = 100.0 / (cx.host.prefs().airtime_factor + 1.0);
+        let (i, f) = duty_text(dc);
+        reply!(cx, "> {i}.{f}%");
+    } else if config.starts_with(b"af") {
+        say_fixed(cx, "> ", f64::from(cx.host.prefs().airtime_factor), 2);
+    } else if config.starts_with(b"int.thresh") {
+        reply!(cx, "> {}", cx.host.prefs().interference_threshold);
+    } else if config.starts_with(b"agc.reset.interval") {
+        say!(cx, "Removed - Automatic AGC reset is on");
+    } else if config.starts_with(b"multi.acks") {
+        reply!(cx, "> {}", cx.host.prefs().multi_acks);
+    } else if config.starts_with(b"radio.fem.rxgain") {
+        let on = cx.host.prefs().fem_rxgain != 0;
+        say!(cx, if on { "> on" } else { "> off" });
+    } else if config.starts_with(b"radio.rxgain") {
+        let on = cx.host.prefs().rx_boost != 0;
+        say!(cx, if on { "> on" } else { "> off" });
+    } else if config.starts_with(b"radio.active") {
+        radio_active(cx);
+    } else if config.starts_with(b"radio") {
+        let p = cx.host.prefs();
+        let (freq, bw, sf, cr) = (p.freq, p.bw, p.sf, p.cr);
+        let mut b = Buf::<16>::new(15);
+        let _ = write_fixed(&mut b, f64::from(bw), 3);
+        let mut raw = [0u8; 16];
+        raw[..b.as_str().len()].copy_from_slice(b.as_str().as_bytes());
+        strip_trailing_zeros(&mut raw);
+        let bw_text = utf8_prefix(c_str(&raw));
+        say_fixed(cx, "> ", f64::from(freq), 3);
+        let _ = write!(cx.r, ",{bw_text},{sf},{cr}");
+    } else if config.starts_with(b"rxdelay") {
+        say!(cx, "> adaptive (rxdelay deprecated)");
+    } else if config.starts_with(b"txdelay") {
+        let est = cx.host.contention_estimate();
+        let ff = cx.host.flood_delay_factor();
+        cx.r.truncate(cx.base);
+        cx.r.push_str("> adaptive (est=");
+        let _ = write_fixed(&mut cx.r, f64::from(est), 1);
+        cx.r.push_str(" flood=");
+        let _ = write_fixed(&mut cx.r, f64::from(ff), 2);
+        cx.r.push_str(")");
+    } else if config.starts_with(b"direct.txdelay") {
+        say!(cx, "> adaptive (direct.txdelay deprecated)");
+    } else if config.starts_with(b"path.hash.mode") {
+        reply!(cx, "> {}", cx.host.prefs().path_hash_mode);
+    } else if config == b"tx" {
+        reply!(cx, "> {}", cx.host.prefs().tx_power_dbm);
+    } else if config.starts_with(b"freqerr") {
+        let cap = 256 - 2;
+        cx.r.set_str(cx.base, "> ");
+        let end = cx.base + 255;
+        let mut w = Capped {
+            inner: &mut cx.r,
+            end,
+        };
+        if !cx.host.format_freq_error(&mut w, cap) {
+            say!(cx, "not available");
+        }
+    } else if config.starts_with(b"freq") {
+        say_fixed(cx, "> ", f64::from(cx.host.prefs().freq), 3);
+    } else {
+        return false;
+    }
+    true
+}
+
+fn radio_set(cx: &mut Cx<'_>, config: &[u8]) -> bool {
+    let ts = cx.sender_ts;
+    if let Some(arg) = config.strip_prefix(b"dutycycle ") {
+        // The floor is 10 %, not Arduino's 1 %: the stored airtime factor is bounded to 0..9.
+        let d = defaults(cx);
+        match cli_float(arg, 100.0 / (d.airtime_factor + 1.0)) {
+            None => say!(cx, "ERROR: dutycycle must be 10-100, or default"),
+            Some(dc) if !(10.0..=100.0).contains(&dc) => {
+                say!(cx, "ERROR: dutycycle must be 10-100")
+            }
+            Some(dc) => {
+                let af = (100.0 / dc) - 1.0;
+                cx.host.prefs_mut().airtime_factor = af;
+                cx.save_prefs();
+                let actual = 100.0 / (af + 1.0);
+                let (i, f) = duty_text(actual);
+                reply!(cx, "OK - {i}.{f}%");
+            }
+        }
+    } else if let Some(arg) = config.strip_prefix(b"af ") {
+        let d = defaults(cx);
+        match cli_float(arg, d.airtime_factor) {
+            None => say!(cx, "Error: expected a number or default"),
+            Some(af) if !(0.0..=9.0).contains(&af) => say!(cx, "Error: af must be 0-9"),
+            Some(af) => {
+                cx.host.prefs_mut().airtime_factor = af;
+                cx.save_prefs();
+                say!(cx, "OK");
+            }
+        }
+    } else if let Some(arg) = config.strip_prefix(b"int.thresh ") {
+        if cx.host.caps().role == Role::Companion {
+            say!(cx, "Error: not supported on companion");
+        } else {
+            let d = defaults(cx);
+            match cli_num(arg, i64::from(d.interference_threshold)) {
+                None => say!(cx, "Error: expected a number or default"),
+                Some(v) => {
+                    cx.host.prefs_mut().interference_threshold = v as u8;
+                    cx.save_prefs();
+                    say!(cx, "OK");
+                }
+            }
+        }
+    } else if config.starts_with(b"agc.reset.interval ") {
+        say!(cx, "Removed - Automatic AGC reset is on");
+    } else if let Some(arg) = config.strip_prefix(b"multi.acks ") {
+        let d = defaults(cx);
+        match cli_num(arg, i64::from(d.multi_acks)) {
+            Some(v @ (0 | 1)) => {
+                cx.host.prefs_mut().multi_acks = v as u8;
+                cx.save_prefs();
+                say!(cx, "OK");
+            }
+            _ => say!(cx, "Error: must be 0, 1 or default"),
+        }
+    } else if let Some(arg) = config.strip_prefix(b"radio ") {
+        set_radio(cx, arg);
+    } else if let Some(arg) = config.strip_prefix(b"rxdelay ") {
+        let d = defaults(cx);
+        cx.host.prefs_mut().rx_delay_base = if is_default(arg) {
+            d.rx_delay_base
+        } else {
+            atof(arg) as f32
+        };
+        cx.save_prefs();
+        say!(cx, "OK (ignored: rxdelay is now adaptive)");
+    } else if let Some(arg) = config.strip_prefix(b"txdelay ") {
+        let d = defaults(cx);
+        cx.host.prefs_mut().tx_delay_factor = if is_default(arg) {
+            d.tx_delay_factor
+        } else {
+            atof(arg) as f32
+        };
+        cx.save_prefs();
+        say!(cx, "OK (ignored: txdelay is now adaptive)");
+    } else if let Some(arg) = config.strip_prefix(b"direct.txdelay ") {
+        let d = defaults(cx);
+        cx.host.prefs_mut().direct_tx_delay_factor = if is_default(arg) {
+            d.direct_tx_delay_factor
+        } else {
+            atof(arg) as f32
+        };
+        cx.save_prefs();
+        say!(cx, "OK (ignored: direct.txdelay is now adaptive)");
+    } else if let Some(arg) = config.strip_prefix(b"path.hash.mode ") {
+        let d = defaults(cx);
+        match cli_num(arg, i64::from(d.path_hash_mode)) {
+            Some(m @ 0..3) => {
+                cx.host.prefs_mut().path_hash_mode = m as u8;
+                cx.save_prefs();
+                say!(cx, "OK");
+            }
+            _ => say!(cx, "Error, must be 0, 1, 2 or default"),
+        }
+    } else if let Some(arg) = config.strip_prefix(b"tx ") {
+        let d = defaults(cx);
+        let max_tx = i64::from(cx.host.caps().build.max_tx_power_dbm.unwrap_or(30));
+        match cli_num(arg, i64::from(d.tx_power_dbm)) {
+            Some(v) if (-9..=max_tx).contains(&v) => {
+                cx.host.prefs_mut().tx_power_dbm = v as i8;
+                cx.save_prefs();
+                cx.fx.radio_reconfigure = Some(RadioChange::TxPower(v as i8));
+                reply!(cx, "OK - tx power={v} dBm");
+            }
+            _ => reply!(cx, "Error: range -9 to {max_tx} dBm, or default"),
+        }
+    } else if ts == 0 && config.starts_with(b"freq ") {
+        set_freq(cx, &config[5..]);
+    } else if let Some(arg) = config.strip_prefix(b"radio.fem.rxgain ") {
+        let d = defaults(cx);
+        let v = cli_on_off(arg, i32::from(d.fem_rxgain));
+        if v == 0 || v == 1 {
+            // Always saved, then applied live; the reply says when the radio cannot.
+            cx.host.prefs_mut().fem_rxgain = v as u8;
+            cx.save_prefs();
+            if cx.host.set_fem_rx_gain(v == 1) {
+                reply!(cx, "OK - radio.fem.rxgain={v}");
+            } else {
+                say!(cx, "Error: unsupported");
+            }
+        } else {
+            say!(cx, "Error: must be 0, 1, on, or off");
+        }
+    } else if let Some(arg) = config.strip_prefix(b"radio.rxgain ") {
+        let d = defaults(cx);
+        let v = cli_on_off(arg, i32::from(d.rx_boost));
+        if v == 0 || v == 1 {
+            cx.host.prefs_mut().rx_boost = v as u8;
+            cx.save_prefs();
+            if cx.host.set_rx_boosted_gain(v == 1) {
+                reply!(cx, "OK - radio.rxgain={v}");
+            } else {
+                say!(cx, "Error: unsupported");
+            }
+        } else {
+            say!(cx, "Error: must be 0, 1, on, or off");
+        }
+    } else {
+        return false;
+    }
+    true
+}
+
+/// Replies `Err - ...` and returns true when the transmit gate is closed (a command that would
+/// transmit must not claim success).
+pub(crate) fn refuse_tx(cx: &mut Cx<'_>) -> bool {
+    match cx.host.tx_gate().cli_error() {
+        Some(e) => {
+            say!(cx, e);
+            true
+        }
+        None => false,
+    }
+}
+
+/// `get radio.active`: the preset the radio runs now (which `get radio`, the saved preset, may
+/// differ from until a reboot), whether transmit is on, and how many frames were refused.
+fn radio_active(cx: &mut Cx<'_>) {
+    let Some(a) = cx.host.radio_active() else {
+        say!(cx, "not available");
+        return;
+    };
+    let Some((m, dbm)) = a.modem else {
+        reply!(
+            cx,
+            "> unknown tx_enabled={} ({}) tx_blocked={} pkt_status_retries={} rssi_zero={} dc:{}",
+            u8::from(a.gate.is_open()),
+            a.gate.label(),
+            a.blocked,
+            a.diag.0,
+            a.diag.1,
+            a.dc.label()
+        );
+        return;
+    };
+    let mut b = Buf::<16>::new(15);
+    let _ = write_fixed(&mut b, f64::from(m.bw_khz), 3);
+    let mut raw = [0u8; 16];
+    raw[..b.as_str().len()].copy_from_slice(b.as_str().as_bytes());
+    strip_trailing_zeros(&mut raw);
+    let bw_text = utf8_prefix(c_str(&raw));
+    say_fixed(cx, "> ", f64::from(m.freq_mhz), 3);
+    let _ = write!(
+        cx.r,
+        ",{bw_text},{},{} tx={dbm} tx_enabled={} ({}) tx_blocked={} pkt_status_retries={} rssi_zero={} dc:{}",
+        m.sf,
+        m.cr,
+        u8::from(a.gate.is_open()),
+        a.gate.label(),
+        a.blocked,
+        a.diag.0,
+        a.diag.1,
+        a.dc.label()
+    );
+}
+
+fn set_radio(cx: &mut Cx<'_>, arg: &[u8]) {
+    let arg = &arg[..arg.len().min(TMP_TEXT)];
+    let (parts, num) = parse_text_parts::<4>(arg, b',');
+    let d = defaults(cx);
+    // `set radio default` restores all four together: they are one interop-critical set.
+    let want_def = num == 1 && is_default(parts[0]);
+    let freq = if want_def {
+        d.freq
+    } else if num > 0 {
+        strtof(parts[0]).0
+    } else {
+        0.0
+    };
+    let bw = if want_def {
+        d.bw
+    } else if num > 1 {
+        strtof(parts[1]).0
+    } else {
+        0.0
+    };
+    let sf = if want_def {
+        d.sf
+    } else if num > 2 {
+        atoi(parts[2]) as u8
+    } else {
+        0
+    };
+    let cr = if want_def {
+        d.cr
+    } else if num > 3 {
+        atoi(parts[3]) as u8
+    } else {
+        0
+    };
+    if (RADIO_FREQ_MIN_MHZ..=RADIO_FREQ_MAX_MHZ).contains(&freq)
+        && (5..=12).contains(&sf)
+        && (5..=8).contains(&cr)
+        && (RADIO_BW_MIN_KHZ..=bw_max(cx)).contains(&bw)
+    {
+        let p = cx.host.prefs_mut();
+        let old = ModemConfig {
+            freq_mhz: p.freq,
+            bw_khz: p.bw,
+            sf: p.sf,
+            cr: p.cr,
+        };
+        p.freq = freq;
+        p.bw = bw;
+        p.sf = sf;
+        p.cr = cr;
+        offgrid_freq_edited(p);
+        // The prefs take the new preset for the next boot; the radio stays on the old one.
+        cx.fx.save |= SaveMask::PREFS;
+        cx.fx.radio_reconfigure = Some(RadioChange::KeepRunning(old));
+        // A new channel or detPeak table invalidates what the CAD learned; a coding-rate
+        // change alone does neither.
+        if freq != old.freq_mhz || bw != old.bw_khz || sf != old.sf {
+            reset_cad_state(cx, true);
+            say!(cx, "OK - reboot to apply (CAD reset)");
+        } else {
+            say!(cx, "OK - reboot to apply");
+        }
+    } else {
+        say!(
+            cx,
+            "Error: freq 150-2500, bw 7-500, sf 5-12, cr 5-8, or default"
+        );
+    }
+}
+
+fn set_freq(cx: &mut Cx<'_>, arg: &[u8]) {
+    let d = defaults(cx);
+    match cli_float(arg, d.freq) {
+        Some(f) if (150.0..=2500.0).contains(&f) => {
+            let p = cx.host.prefs_mut();
+            let old = ModemConfig {
+                freq_mhz: p.freq,
+                bw_khz: p.bw,
+                sf: p.sf,
+                cr: p.cr,
+            };
+            p.freq = f;
+            offgrid_freq_edited(p);
+            cx.save_prefs();
+            cx.fx.radio_reconfigure = Some(RadioChange::KeepRunning(old));
+            if f != old.freq_mhz {
+                reset_cad_state(cx, true);
+                say!(cx, "OK - reboot to apply (CAD reset)");
+            } else {
+                say!(cx, "OK - reboot to apply");
+            }
+        }
+        _ => say!(cx, "Error: range 150-2500 MHz, or default"),
+    }
+}
+
+/// `snprintf("> %s%s")`-style helper for the LED mode names.
+fn mode_name(names: &[&'static str; 4], v: u8) -> &'static str {
+    names.get(usize::from(v)).copied().unwrap_or("?")
+}
+
+fn mode_value(names: &[&str; 4], arg: &[u8], def: u8) -> Option<u8> {
+    let s = skip_space(arg);
+    if is_default(s) {
+        return Some(def);
+    }
+    names
+        .iter()
+        .position(|n| n.as_bytes() == s)
+        .map(|i| i as u8)
+}
+
+/// `handleGetCmd`; `config` is what follows `get `.
+pub(crate) fn handle_get_cmd(cx: &mut Cx<'_>, config: &[u8]) {
+    let ts = cx.sender_ts;
+    let caps = *cx.host.caps();
+    if config == b"pm" {
+        let cap = 256;
+        cx.r.truncate(cx.base);
+        let end = cx.base + 255;
+        let mut w = Capped {
+            inner: &mut cx.r,
+            end,
+        };
+        if !cx.host.format_pm_stats(&mut w, cap) {
+            say!(cx, "Error: no light sleep on this build");
+        }
+        return;
+    }
+    // "leds.radio", "leds.hb" and "leds.brightness" must stay above "leds": that one compares
+    // only four characters.
+    if config.starts_with(b"leds.radio") {
+        let n = mode_name(&LEDS_RADIO_NAMES, cx.host.prefs().leds_radio_mode);
+        let tail = if caps.radio_led {
+            ""
+        } else {
+            " (no radio LED on this board)"
+        };
+        reply!(cx, "> {n}{tail}");
+    } else if config.starts_with(b"leds.hb") {
+        let n = mode_name(&LEDS_HB_NAMES, cx.host.prefs().leds_hb_mode);
+        let tail = if caps.hb_led {
+            ""
+        } else {
+            " (no heartbeat LED on this board)"
+        };
+        reply!(cx, "> {n}{tail}");
+    } else if config.starts_with(b"leds.brightness") {
+        reply!(cx, "> {}%", cx.host.prefs().led_brightness);
+    } else if config.starts_with(b"leds") {
+        let off = cx.host.prefs().leds_disabled != 0;
+        say!(cx, if off { "> off" } else { "> on" });
+    } else if caps.buzzer && config.starts_with(b"buzzer") {
+        let mode = buzzer_mode_from_prefs(cx.host.prefs().buzzer_quiet);
+        reply!(cx, "> {mode} ({})", buzzer_mode_name(mode));
+    } else if caps.role == Role::RoomServer && config.starts_with(b"allow.read.only") {
+        let on = cx.host.prefs().allow_read_only != 0;
+        say!(cx, if on { "> on" } else { "> off" });
+    } else if config.starts_with(b"flood.advert.interval") {
+        reply!(cx, "> {}", cx.host.prefs().flood_advert_interval);
+    } else if config.starts_with(b"advert.interval") {
+        reply!(cx, "> {}", u32::from(cx.host.prefs().advert_interval) * 2);
+    } else if config.starts_with(b"guest.password") {
+        cx.r.set_str(cx.base, "> ");
+        let pw = cx.host.prefs().guest_password;
+        cx.r.push_bytes(&pw);
+    } else if ts == 0 && config.starts_with(b"prv.key") && cx.host.private_key_export_allowed() {
+        cx.r.set_str(cx.base, "> ");
+        let key = cx.host.identity().export();
+        write_hex(&mut cx.r, &key[..64]);
+    } else if config.starts_with(b"name") {
+        cx.r.set_str(cx.base, "> ");
+        let n = cx.host.prefs().node_name;
+        cx.r.push_bytes(&n);
+    } else if config.starts_with(b"repeat") {
+        let on = if cx.host.has_offgrid_mode() {
+            cx.host.is_offgrid_active()
+        } else {
+            cx.host.prefs().disable_fwd == 0
+        };
+        say!(cx, if on { "> on" } else { "> off" });
+    } else if config.starts_with(b"lat") {
+        say_fixed(cx, "> ", cx.host.prefs().node_lat, 6);
+    } else if config.starts_with(b"lon") {
+        say_fixed(cx, "> ", cx.host.prefs().node_lon, 6);
+    } else if config.starts_with(b"flood.max.advert") {
+        reply!(cx, "> {}", cx.host.prefs().flood_max_advert);
+    } else if config.starts_with(b"flood.max.unscoped") {
+        reply!(cx, "> {}", cx.host.prefs().flood_max_unscoped);
+    } else if config.starts_with(b"flood.max") {
+        reply!(cx, "> {}", cx.host.prefs().flood_max);
+    } else if config.starts_with(b"backoff.multiplier") {
+        say_fixed(cx, "> ", f64::from(cx.host.prefs().backoff_multiplier), 2);
+    } else if config.starts_with(b"owner.info") {
+        cx.r.set_str(cx.base, "> ");
+        let mut info = cx.host.prefs().owner_info;
+        for b in info.iter_mut().filter(|b| **b == b'\n') {
+            *b = b'|';
+        }
+        cx.r.push_bytes(&info);
+    } else if config.starts_with(b"loop.detect") {
+        let t = match cx.host.prefs().loop_detect {
+            0 => "> off",
+            LOOP_DETECT_MINIMAL => "> minimal",
+            LOOP_DETECT_MODERATE => "> moderate",
+            _ => "> strict",
+        };
+        say!(cx, t);
+    } else if config.starts_with(b"public.key") {
+        cx.r.set_str(cx.base, "> ");
+        let key = cx.host.identity().identity().pub_key;
+        write_hex(&mut cx.r, &key);
+    } else if config.starts_with(b"role") {
+        reply!(cx, "> {}", caps.role.name());
+    } else if config.starts_with(b"pwrmgt.support") {
+        say!(
+            cx,
+            if caps.pwrmgt {
+                "> supported"
+            } else {
+                "> unsupported"
+            }
+        );
+    } else if config.starts_with(b"pwrmgt.source") {
+        if caps.pwrmgt {
+            let ext = cx.host.external_powered();
+            say!(cx, if ext { "> external" } else { "> battery" });
+        } else {
+            say!(cx, "ERROR: Power management not supported");
+        }
+    } else if config.starts_with(b"pwrmgt.bootreason") {
+        let (r, s) = (cx.host.reset_reason(), cx.host.shutdown_reason());
+        cx.r.set(cx.base, format_args!("> Reset: {r}; Shutdown: {s}"));
+    } else if config.starts_with(b"pwrmgt.bootmv") {
+        if caps.pwrmgt {
+            reply!(cx, "> {} mV", cx.host.boot_voltage_mv());
+        } else {
+            say!(cx, "ERROR: Power management not supported");
+        }
+    } else if config.starts_with(b"bootloader.ver") {
+        match cx.host.bootloader_version() {
+            Some(v) => {
+                let mut t = Buf::<32>::new(31);
+                let _ = t.write_str(v);
+                reply!(cx, "> {}", t.as_str());
+            }
+            None => say!(cx, "> unknown"),
+        }
+    } else if config.starts_with(b"adc.multiplier") {
+        let mult = cx.host.adc_multiplier();
+        if mult == 0.0 {
+            say!(cx, "Error: unsupported by this board");
+        } else {
+            let mv = cx.host.battery_mv();
+            say_fixed(cx, "> ", f64::from(mult), 3);
+            if mv > 0 {
+                let target = caps.battery_full_mv;
+                let _ = write!(cx.r, "  ({mv} mV, target >= {target} mV for 100%)");
+            } else {
+                let _ = write!(cx.r, "  (no ADC reading)");
+            }
+        }
+    } else if config.starts_with(b"rxduty") {
+        reply!(cx, "> {}", cx.host.prefs().rx_duty_cycle);
+    } else if config.starts_with(b"display.rotate") {
+        if caps.display && caps.display_rotate {
+            // The live panel state, not the stored byte: they differ only when a rotation was
+            // refused, which is the case worth seeing.
+            reply!(cx, "> {}", u8::from(cx.host.display_is_rotated()));
+        } else {
+            say!(cx, "> unsupported (panel cannot rotate)");
+        }
+    } else if config.starts_with(b"input.rotate") {
+        reply!(cx, "> {}", u8::from(cx.host.input_is_flipped()));
+    } else if config.starts_with(b"tz.offset") {
+        let m = tz_offset_minutes(cx.host.prefs().tz_offset);
+        cx.r.set_str(cx.base, "> ");
+        tz_offset_format_hours(m, &mut cx.r);
+    } else if config.starts_with(b"gps diag") {
+        // Self-limiting on the remote path: the report is bounded by what is left of the reply.
+        let cap = cx.reply_cap();
+        cx.r.set_str(cx.base, "> ");
+        let end = cx.base + cap - 1;
+        let mut w = Capped {
+            inner: &mut cx.r,
+            end,
+        };
+        cx.host.gps_diag_report(&mut w, cap.saturating_sub(2));
+    } else if config.starts_with(b"gps standby") {
+        reply!(cx, "> {}", cx.host.prefs().gps_standby_max);
+    } else if config.starts_with(b"gps duty") {
+        let s = cx.host.gps_poll_interval_sec();
+        if s == 0 {
+            say!(cx, "> always on (0)");
+        } else {
+            reply!(cx, "> {s}");
+        }
+    } else if config.starts_with(b"gps") {
+        get_gps(cx);
+    } else if config.starts_with(b"dc.restarts") {
+        reply!(cx, "> {}", cx.host.duty_cycle_restarts());
+    } else if config.starts_with(b"probe.interval") {
+        reply!(cx, "> {}", cx.host.prefs().probe_interval);
+    } else if config.starts_with(b"cad.stats") {
+        // ZephCore-only; must stay ahead of the "cad" prefix matches below.
+        let cap = cx.reply_cap();
+        cx.r.set_str(cx.base, "> ");
+        let end = cx.base + cap - 1;
+        let mut w = Capped {
+            inner: &mut cx.r,
+            end,
+        };
+        if !cx.host.format_cad_status(&mut w, cap.saturating_sub(2)) {
+            say!(cx, "not available");
+        }
+    } else if config.starts_with(b"cad.auto") {
+        let on = cx.host.prefs().cad_auto != 0;
+        say!(cx, if on { "> on" } else { "> off" });
+    } else if config.starts_with(b"cad.offset") {
+        reply!(cx, "> {}", cx.host.prefs().cad_offset);
+    } else if config.starts_with(b"cad.busycap") {
+        let v = cx.host.prefs().cad_busycap;
+        if v == 0 {
+            say!(cx, "> 0 (off)");
+        } else {
+            reply!(cx, "> {v}");
+        }
+    } else if config == b"cad" {
+        // ZephCore always does CAD: a constant, kept for the apps that parse the word.
+        say!(cx, "> on");
+    } else if config.starts_with(b"extra.sf") {
+        // No "> " prefix and a sentence for the empty case, as Arduino MeshCore.
+        let sfs = cx.host.prefs().extra_sf;
+        cx.r.truncate(cx.base);
+        let mut shown = 0;
+        for &sf in sfs.iter().take(EXTRA_SF_MAX).take_while(|&&s| s != 0) {
+            if shown > 0 {
+                cx.r.push_str(",");
+            }
+            let _ = write!(cx.r, "{sf}");
+            shown += 1;
+        }
+        if shown == 0 {
+            say!(cx, "No extra SF configured");
+        }
+    } else if config.starts_with(b"meshtimesync") {
+        if !cx.host.mesh_time_sync_available() {
+            say!(cx, "not available");
+        } else {
+            // Only the local console gets the full evidence table.
+            let cap = cx.reply_cap();
+            let now = cx.host.clock_now();
+            let enabled = cx.host.prefs().meshtimesync != 0;
+            cx.r.truncate(cx.base);
+            let end = cx.base + cap - 1;
+            let mut w = Capped {
+                inner: &mut cx.r,
+                end,
+            };
+            cx.host.format_mesh_time_sync(&mut w, cap, now, enabled);
+        }
+    } else {
+        cx.r.truncate(cx.base);
+        cx.r.push_str("??: ");
+        cx.r.push_str(utf8_prefix(config));
+    }
+}
+
+fn get_gps(cx: &mut Cx<'_>) {
+    if !cx.host.gps_detected() {
+        say!(cx, "> not found");
+    } else if !cx.host.gps_enabled() {
+        say!(cx, "> off");
+    } else {
+        let g = gps_info(cx);
+        let state = match g.state {
+            GpsState::Off => "off",
+            GpsState::Standby => "standby",
+            GpsState::Acquiring => "acquiring",
+            GpsState::Unknown => "unknown",
+        };
+        if let Some((lat, lon)) = g.position_ndeg {
+            cx.r.truncate(cx.base);
+            let _ = write!(
+                cx.r,
+                "> on state={state} sats={} fix={}s ago lat=",
+                g.satellites, g.last_fix_age_s
+            );
+            let _ = write_fixed(&mut cx.r, lat as f64 / 1e9, 6);
+            cx.r.push_str(" lon=");
+            let _ = write_fixed(&mut cx.r, lon as f64 / 1e9, 6);
+        } else if g.next_search_s > 0 {
+            reply!(
+                cx,
+                "> on state={state} sats={} no fix next={}s",
+                g.satellites,
+                g.next_search_s
+            );
+        } else {
+            reply!(cx, "> on state={state} sats={} no fix", g.satellites);
+        }
+    }
+}
+
+fn buzzer_mode_from_prefs(b: u8) -> u8 {
+    match b {
+        0 => 1,
+        2 => 2,
+        3 => 3,
+        _ => 0,
+    }
+}
+
+fn buzzer_prefs_from_mode(mode: u8) -> u8 {
+    match mode {
+        1 => 0,
+        2 => 2,
+        3 => 3,
+        _ => 1,
+    }
+}
+
+fn buzzer_mode_name(mode: u8) -> &'static str {
+    match mode {
+        1 => "sound+vib",
+        2 => "vibrate",
+        3 => "sound",
+        _ => "silent",
+    }
+}
+
+fn strtoul_u32(s: &[u8]) -> (u32, usize) {
+    let mut i = s
+        .iter()
+        .take_while(|b| matches!(**b, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r'))
+        .count();
+    let mut neg = false;
+    match s.get(i) {
+        Some(b'-') => {
+            neg = true;
+            i += 1;
+        }
+        Some(b'+') => i += 1,
+        _ => {}
+    }
+    let start = i;
+    let mut v: u64 = 0;
+    while let Some(&d) = s.get(i).filter(|d| d.is_ascii_digit()) {
+        v = (v * 10 + u64::from(d - b'0')).min(u64::from(u32::MAX));
+        i += 1;
+    }
+    if i == start {
+        return (0, 0);
+    }
+    let v = v as u32;
+    (if neg { v.wrapping_neg() } else { v }, i)
+}
+
+/// `handleSetCmd`; `config` is what follows `set `.
+pub(crate) fn handle_set_cmd(cx: &mut Cx<'_>, config: &[u8]) {
+    let ts = cx.sender_ts;
+    let caps = *cx.host.caps();
+    let companion = caps.role == Role::Companion;
+    if let Some(arg) = config.strip_prefix(b"leds.radio ") {
+        let d = defaults(cx);
+        match mode_value(&LEDS_RADIO_NAMES, arg, d.leds_radio_mode) {
+            None => say!(cx, "Error: must be tx, rx, all, off or default"),
+            Some(m) => {
+                cx.host.prefs_mut().leds_radio_mode = m;
+                cx.host.set_leds_radio_mode(m);
+                cx.save_prefs();
+                let tail = if caps.radio_led {
+                    ""
+                } else {
+                    " (no radio LED on this board)"
+                };
+                reply!(cx, "OK{tail}");
+            }
+        }
+    } else if let Some(arg) = config.strip_prefix(b"leds.hb ") {
+        let d = defaults(cx);
+        match mode_value(&LEDS_HB_NAMES, arg, d.leds_hb_mode) {
+            None => say!(cx, "Error: must be hb, unread, all, off or default"),
+            Some(m) => {
+                cx.host.prefs_mut().leds_hb_mode = m;
+                cx.host.set_leds_hb_mode(m);
+                cx.save_prefs();
+                let tail = if caps.hb_led {
+                    ""
+                } else {
+                    " (no heartbeat LED on this board)"
+                };
+                reply!(cx, "OK{tail}");
+            }
+        }
+    } else if let Some(arg) = config.strip_prefix(b"leds.brightness ") {
+        let (pct, used) = strtol(arg);
+        let rest = &arg[used..];
+        let trailing_pct = rest == b"%";
+        if used == 0 || (!rest.is_empty() && !trailing_pct) || !(0..=100).contains(&pct) {
+            say!(cx, "Error: must be 0-100");
+        } else {
+            cx.host.prefs_mut().led_brightness = pct as u8;
+            cx.host.set_led_brightness_pct(pct as u8);
+            cx.save_prefs();
+            reply!(cx, "OK - leds.brightness={pct}%");
+        }
+    } else if let Some(arg) = config.strip_prefix(b"leds ") {
+        let d = defaults(cx);
+        let on = cli_on_off(arg, if d.leds_disabled != 0 { 0 } else { 1 });
+        if on < 0 {
+            say!(cx, "Error: must be on, off or default");
+        } else {
+            let disabled = on == 0;
+            cx.host.prefs_mut().leds_disabled = u8::from(disabled);
+            cx.host.set_leds_disabled(disabled);
+            cx.save_prefs();
+            say!(cx, "OK");
+        }
+    } else if caps.buzzer && config.starts_with(b"buzzer ") {
+        set_buzzer(cx, &config[7..]);
+    } else if let Some(arg) = config.strip_prefix(b"cad.auto ") {
+        let d = defaults(cx);
+        let on = cli_on_off(arg, i32::from(d.cad_auto));
+        if on >= 0 {
+            cx.host.prefs_mut().cad_auto = on as u8;
+            cx.host.apply_cad_prefs();
+            cx.save_prefs();
+            say!(cx, "OK");
+        } else {
+            say!(cx, "Error: must be on, off or default");
+        }
+    } else if let Some(arg) = config.strip_prefix(b"cad.offset ") {
+        let d = defaults(cx);
+        match cli_num(arg, i64::from(d.cad_offset)) {
+            None => reply!(
+                cx,
+                "Error: expected {CAD_OFFSET_MIN}..{CAD_OFFSET_MAX} or default"
+            ),
+            Some(v) if v < i64::from(CAD_OFFSET_MIN) || v > i64::from(CAD_OFFSET_MAX) => {
+                reply!(
+                    cx,
+                    "Error: offset range is {CAD_OFFSET_MIN}..{CAD_OFFSET_MAX}"
+                )
+            }
+            Some(v) => {
+                cx.host.prefs_mut().cad_offset = v as i8;
+                cx.host.apply_cad_prefs();
+                cx.save_prefs();
+                say!(cx, "OK");
+            }
+        }
+    } else if let Some(arg) = config.strip_prefix(b"probe.interval ") {
+        let d = defaults(cx);
+        match cli_num(arg, i64::from(d.probe_interval)) {
+            None => say!(
+                cx,
+                "Error: interval is 0 (probing off), 10-255 seconds, or default"
+            ),
+            Some(v) if v != 0 && !(10..=255).contains(&v) => {
+                say!(cx, "Error: interval is 0 (probing off) or 10-255 seconds")
+            }
+            Some(v) => {
+                cx.host.prefs_mut().probe_interval = v as u8;
+                cx.host.apply_cad_prefs();
+                cx.save_prefs();
+                say!(cx, "OK");
+            }
+        }
+    } else if let Some(arg) = config.strip_prefix(b"cad.busycap ") {
+        let d = defaults(cx);
+        match cli_num(arg, i64::from(d.cad_busycap)) {
+            None => say!(cx, "Error: busycap is 0 (off), 10-90 percent, or default"),
+            Some(v) if v != 0 && !(10..=90).contains(&v) => {
+                say!(cx, "Error: busycap is 0 (off) or 10-90 percent")
+            }
+            Some(v) => {
+                cx.host.prefs_mut().cad_busycap = v as u8;
+                cx.host.apply_cad_prefs();
+                cx.save_prefs();
+                say!(cx, "OK");
+            }
+        }
+    } else if config.starts_with(b"cad.reset") {
+        // The offset and the base anchor go too, not only the statistics.
+        reset_cad_state(cx, false);
+        let off = cx.host.prefs().cad_offset;
+        reply!(
+            cx,
+            "OK - CAD probe stats cleared, detPeak offset reset to {off}"
+        );
+    } else if let Some(arg) = config.strip_prefix(b"extra.sf ") {
+        set_extra_sf(cx, arg);
+    } else if caps.role == Role::RoomServer && config.starts_with(b"allow.read.only ") {
+        let d = defaults(cx);
+        let on = cli_on_off(&config[16..], i32::from(d.allow_read_only));
+        if on >= 0 {
+            cx.host.prefs_mut().allow_read_only = on as u8;
+            cx.save_prefs();
+            say!(cx, "OK");
+        } else {
+            say!(cx, "Error: must be on, off or default");
+        }
+    } else if let Some(arg) = config.strip_prefix(b"flood.advert.interval ") {
+        let d = defaults(cx);
+        match cli_num(arg, i64::from(d.flood_advert_interval)) {
+            None => say!(cx, "Error: expected 0, 3-168 hours, or default"),
+            Some(h) if (h > 0 && h < 3) || h > 168 => {
+                say!(cx, "Error: interval range is 3-168 hours")
+            }
+            Some(h) => {
+                cx.host.prefs_mut().flood_advert_interval = h as u8;
+                cx.host.update_flood_advert_timer();
+                cx.save_prefs();
+                say!(cx, "OK");
+            }
+        }
+    } else if let Some(arg) = config.strip_prefix(b"advert.interval ") {
+        let d = defaults(cx);
+        match cli_num(arg, i64::from(d.advert_interval) * 2) {
+            None => reply!(
+                cx,
+                "Error: expected 0, {MIN_LOCAL_ADVERT_INTERVAL}-240 minutes, or default"
+            ),
+            Some(m) if (m > 0 && m < MIN_LOCAL_ADVERT_INTERVAL) || m > 240 => {
+                reply!(
+                    cx,
+                    "Error: interval range is {MIN_LOCAL_ADVERT_INTERVAL}-240 minutes"
+                )
+            }
+            Some(m) => {
+                cx.host.prefs_mut().advert_interval = (m / 2) as u8;
+                cx.host.update_advert_timer();
+                cx.save_prefs();
+                say!(cx, "OK");
+            }
+        }
+    } else if let Some(arg) = config.strip_prefix(b"guest.password ") {
+        strzcpy(&mut cx.host.prefs_mut().guest_password, arg);
+        cx.save_prefs();
+        say!(cx, "OK");
+    } else if let (true, Some(arg)) = (
+        cx.host.private_key_import_allowed(),
+        config.strip_prefix(b"prv.key "),
+    ) {
+        let mut prv = zeroize::Zeroizing::new([0u8; 64]);
+        if from_hex(&mut prv[..], arg) && LocalIdentity::validate_private_key(&prv) {
+            match LocalIdentity::import(&prv[..]) {
+                Ok(id) => {
+                    let pubk = id.identity().pub_key;
+                    cx.host.stage_identity(id);
+                    cx.fx.save |= SaveMask::IDENTITY;
+                    cx.r.set_str(cx.base, "OK, reboot to apply! New pubkey: ");
+                    write_hex(&mut cx.r, &pubk);
+                }
+                Err(_) => say!(cx, "Error, bad key"),
+            }
+        } else {
+            say!(cx, "Error, bad key");
+        }
+    } else if let Some(arg) = config.strip_prefix(b"name ") {
+        if is_valid_name(c_str(arg)) {
+            strncpy(&mut cx.host.prefs_mut().node_name, arg);
+            cx.save_prefs();
+            say!(cx, "OK");
+        } else {
+            say!(cx, "Error: name cannot contain [ ] \\ : , ? *");
+        }
+    } else if let Some(arg) = config.strip_prefix(b"repeat ") {
+        set_repeat(cx, arg, ts);
+    } else if let Some(arg) = config.strip_prefix(b"lat ") {
+        let d = defaults(cx);
+        cx.host.prefs_mut().node_lat = if is_default(arg) {
+            d.node_lat
+        } else {
+            atof(arg)
+        };
+        cx.save_prefs();
+        say!(cx, "OK");
+    } else if let Some(arg) = config.strip_prefix(b"lon ") {
+        let d = defaults(cx);
+        cx.host.prefs_mut().node_lon = if is_default(arg) {
+            d.node_lon
+        } else {
+            atof(arg)
+        };
+        cx.save_prefs();
+        say!(cx, "OK");
+    } else if let Some(arg) = config.strip_prefix(b"flood.max.advert ") {
+        set_flood_max(cx, arg, 0);
+    } else if let Some(arg) = config.strip_prefix(b"flood.max.unscoped ") {
+        set_flood_max(cx, arg, 1);
+    } else if let Some(arg) = config.strip_prefix(b"flood.max ") {
+        set_flood_max(cx, arg, 2);
+    } else if let Some(arg) = config.strip_prefix(b"backoff.multiplier ") {
+        if companion {
+            say!(cx, "Error: not supported on companion");
+        } else {
+            // `initNodePrefs` leaves this at 0.0 while the live default is 0.2.
+            match cli_float(arg, 0.2) {
+                None => say!(cx, "Error, range 0.0-2.0, or default"),
+                Some(f) if (0.0..=2.0).contains(&f) => {
+                    cx.host.prefs_mut().backoff_multiplier = f;
+                    cx.host.set_backoff_multiplier(f);
+                    cx.save_prefs();
+                    say!(cx, "OK");
+                }
+                Some(_) => say!(cx, "Error, range 0.0-2.0"),
+            }
+        }
+    } else if let Some(arg) = config.strip_prefix(b"owner.info ") {
+        let p = cx.host.prefs_mut();
+        let n = c_str(arg).len().min(p.owner_info.len() - 1);
+        p.owner_info.fill(0);
+        for (d, &s) in p.owner_info.iter_mut().zip(&arg[..n]) {
+            *d = if s == b'|' { b'\n' } else { s };
+        }
+        cx.save_prefs();
+        say!(cx, "OK");
+    } else if let Some(arg) = config.strip_prefix(b"loop.detect ") {
+        // Loop detection runs only in the forward path of the server roles.
+        if companion {
+            say!(cx, "Error: not supported on companion");
+            return;
+        }
+        let d = defaults(cx);
+        let mode = if arg.starts_with(b"off") {
+            Some(0)
+        } else if arg.starts_with(b"minimal") {
+            Some(LOOP_DETECT_MINIMAL)
+        } else if arg.starts_with(b"moderate") {
+            Some(LOOP_DETECT_MODERATE)
+        } else if arg.starts_with(b"strict") {
+            Some(LOOP_DETECT_STRICT)
+        } else if is_default(arg) {
+            Some(d.loop_detect)
+        } else {
+            None
+        };
+        match mode {
+            Some(m) => {
+                cx.host.prefs_mut().loop_detect = m;
+                cx.save_prefs();
+                say!(cx, "OK");
+            }
+            None => say!(
+                cx,
+                "Error, must be: off, minimal, moderate, strict, or default"
+            ),
+        }
+    } else if config == b"adc.multiplier target" {
+        say!(
+            cx,
+            "Error: need mV target  (e.g. set adc.multiplier target 4173)"
+        );
+    } else if let Some(arg) = config.strip_prefix(b"adc.multiplier target ") {
+        // Calibrate against a voltage measured with a multimeter.
+        let target = atoi(arg) as u16;
+        let cur = cx.host.battery_mv();
+        if cur == 0 {
+            say!(cx, "Error: no ADC reading on this board");
+        } else if !(3000..=4400).contains(&target) {
+            say!(cx, "Error: target out of range (3000-4400 mV)");
+        } else {
+            calibrate(cx, cur, target);
+        }
+    } else if config.starts_with(b"adc.multiplier full") {
+        // Against the battery curve's 100 % point; the board must be on a full charge.
+        let cur = cx.host.battery_mv();
+        if cur == 0 {
+            say!(cx, "Error: no ADC reading on this board");
+        } else {
+            calibrate(cx, cur, caps.battery_full_mv);
+        }
+    } else if let Some(arg) = config.strip_prefix(b"adc.multiplier ") {
+        let d = defaults(cx);
+        let val = cli_float(arg, d.adc_multiplier);
+        let bad = match val {
+            None => true,
+            Some(v) => (v != 0.0 && v < 100.0) || v > 30000.0 || v < 0.0,
+        };
+        if let (false, Some(v)) = (bad, val) {
+            if cx.host.set_adc_multiplier(v) {
+                cx.host.prefs_mut().adc_multiplier = v;
+                cx.save_prefs();
+                if v == 0.0 {
+                    say!(cx, "OK - using default board multiplier");
+                } else {
+                    say_fixed(cx, "OK - multiplier set to ", f64::from(v), 3);
+                }
+            } else {
+                say!(cx, "Error: unsupported by this board");
+            }
+        } else {
+            say!(
+                cx,
+                "Error: invalid multiplier (0 to reset, 100-30000, or default)"
+            );
+        }
+    } else if let Some(arg) = config.strip_prefix(b"rxduty ") {
+        let d = defaults(cx);
+        let v = cli_on_off(arg, i32::from(d.rx_duty_cycle));
+        if v == 0 || v == 1 {
+            cx.host.prefs_mut().rx_duty_cycle = v as u8;
+            cx.save_prefs();
+            reply!(cx, "OK - rxduty={v} (reboot to apply)");
+        } else {
+            say!(cx, "Error: must be 0, 1, on, or off");
+        }
+    } else if let Some(arg) = config.strip_prefix(b"display.rotate ") {
+        // Rotates the panel 180 degrees, applied live.
+        let d = defaults(cx);
+        let v = cli_on_off(arg, i32::from(d.display_rotate));
+        if v != 0 && v != 1 {
+            say!(cx, "Error: must be 0, 1, on, or off");
+        } else if caps.display {
+            match cx.host.set_display_rotated(v == 1) {
+                Ok(()) => {
+                    // Persist only what the panel did, so a stored value never disagrees with
+                    // the screen.
+                    cx.host.prefs_mut().display_rotate = v as u8;
+                    cx.save_prefs();
+                    reply!(cx, "OK - display.rotate={v}");
+                }
+                Err(RotateError::NotSupported) => say!(cx, "Error: this panel cannot rotate"),
+                Err(RotateError::Failed(e)) => reply!(cx, "Error: rotate failed ({e})"),
+            }
+        } else {
+            say!(cx, "Error: no display");
+        }
+    } else if let Some(arg) = config.strip_prefix(b"input.rotate ") {
+        let d = defaults(cx);
+        let v = cli_on_off(arg, i32::from(d.input_rotate));
+        if v == 0 || v == 1 {
+            cx.host.set_input_flipped(v == 1);
+            cx.host.prefs_mut().input_rotate = v as u8;
+            cx.save_prefs();
+            reply!(cx, "OK - input.rotate={v}");
+        } else {
+            say!(cx, "Error: must be 0, 1, on, or off");
+        }
+    } else if let Some(arg) = config.strip_prefix(b"tz.offset ") {
+        let d = defaults(cx);
+        match cli_float(arg, d.tz_offset) {
+            None => reply!(cx, "Error: expected {TZ_MIN}..{TZ_MAX} or default"),
+            Some(v) if v < TZ_MIN as f32 || v > TZ_MAX as f32 => {
+                reply!(cx, "Error: offset range is {TZ_MIN}..{TZ_MAX}")
+            }
+            Some(v) if !tz_offset_valid(v) => {
+                say!(
+                    cx,
+                    "Error: offset must be whole quarter hours (e.g. 5.5, 5.75)"
+                )
+            }
+            Some(v) => {
+                let s = tz_offset_sanitize(v);
+                cx.host.prefs_mut().tz_offset = s;
+                cx.save_prefs();
+                cx.r.set_str(cx.base, "OK - tz.offset=");
+                tz_offset_format_hours(tz_offset_minutes(s), &mut cx.r);
+            }
+        }
+    } else if config.starts_with(b"gps diag") {
+        // Not persisted, so `default` means the boot state: off.
+        let v = cli_on_off(&config[8..], 0);
+        if v == 0 || v == 1 {
+            cx.host.gps_set_diag(v == 1);
+            if v == 1 {
+                say!(
+                    cx,
+                    "OK - gps diag on; run 'gps off' then 'gps on', then 'get gps diag'"
+                );
+            } else {
+                say!(cx, "OK - gps diag off");
+            }
+        } else {
+            say!(cx, "usage: set gps diag <0|1|on|off>");
+        }
+    } else if config.starts_with(b"gps standby") {
+        let arg = skip_space(&config[11..]);
+        let (parsed, used) = strtoul_u32(arg);
+        let is_def = arg == b"default";
+        if !is_def
+            && (arg.is_empty() || used == 0 || used != arg.len() || parsed > GPS_INTERVAL_MAX_SEC)
+        {
+            say!(
+                cx,
+                "usage: set gps standby <seconds> | default  (0 = always power off)"
+            );
+        } else {
+            let val = if is_def {
+                GPS_STANDBY_MAX_DEFAULT_SEC
+            } else {
+                parsed
+            };
+            cx.host.prefs_mut().gps_standby_max = val;
+            cx.host.gps_set_standby_max_sec(val);
+            cx.save_prefs();
+            reply!(cx, "OK - gps standby={val} s");
+        }
+    } else if config.starts_with(b"gps duty") {
+        let arg = skip_space(&config[8..]);
+        let mut val = 0u32;
+        let mut ok = true;
+        if arg.is_empty() {
+            ok = false;
+        } else if arg == b"default" {
+            val = cx.host.default_gps_interval_sec();
+        } else {
+            let (parsed, used) = strtoul_u32(arg);
+            if used == 0 || used != arg.len() {
+                ok = false;
+            } else {
+                val = parsed;
+            }
+        }
+        if !ok {
+            say!(
+                cx,
+                "usage: set gps duty <seconds> | default  (0 = always on)"
+            );
+        } else {
+            let val = clamp_gps_interval(val);
+            cx.host.prefs_mut().gps_interval = val;
+            cx.host.gps_set_poll_interval_sec(val);
+            cx.save_prefs();
+            if val == 0 {
+                say!(cx, "OK - gps duty=0 (always on)");
+            } else {
+                reply!(cx, "OK - gps duty={val} s");
+            }
+        }
+    } else if let Some(arg) = config.strip_prefix(b"meshtimesync ") {
+        let d = defaults(cx);
+        let on = cli_on_off(arg, i32::from(d.meshtimesync));
+        if !cx.host.mesh_time_sync_available() {
+            say!(cx, "not available");
+        } else if on < 0 {
+            say!(cx, "Error: must be on, off or default");
+        } else {
+            cx.host.prefs_mut().meshtimesync = on as u8;
+            cx.save_prefs();
+            reply!(
+                cx,
+                "OK - meshtimesync {}",
+                if on != 0 { "on" } else { "off" }
+            );
+        }
+    } else {
+        cx.r.truncate(cx.base);
+        cx.r.push_str("unknown config: ");
+        let mut n = config.len().min(230);
+        while core::str::from_utf8(&config[..n]).is_err() && n > 0 {
+            n -= 1;
+        }
+        cx.r.push_bytes(&config[..n]);
+    }
+}
+
+fn calibrate(cx: &mut Cx<'_>, cur_mv: u16, target_mv: u16) {
+    let cur_mult = cx.host.adc_multiplier();
+    let new_mult = cur_mult * f32::from(target_mv) / f32::from(cur_mv);
+    cx.host.prefs_mut().adc_multiplier = new_mult;
+    if cx.host.set_adc_multiplier(new_mult) {
+        cx.save_prefs();
+        cx.r.truncate(cx.base);
+        cx.r.push_str("OK - multiplier ");
+        let _ = write_fixed(&mut cx.r, f64::from(cur_mult), 3);
+        cx.r.push_str(" -> ");
+        let _ = write_fixed(&mut cx.r, f64::from(new_mult), 3);
+        let _ = write!(cx.r, "  ({cur_mv} -> {target_mv} mV)");
+    } else {
+        cx.host.prefs_mut().adc_multiplier = 0.0;
+        say!(cx, "Error: unsupported by this board");
+    }
+}
+
+fn set_flood_max(cx: &mut Cx<'_>, arg: &[u8], which: u8) {
+    let d = defaults(cx);
+    let def = match which {
+        0 => d.flood_max_advert,
+        1 => d.flood_max_unscoped,
+        _ => d.flood_max,
+    };
+    match cli_num(arg, i64::from(def)) {
+        Some(m) if (0..=64).contains(&m) => {
+            let p = cx.host.prefs_mut();
+            match which {
+                0 => p.flood_max_advert = m as u8,
+                1 => p.flood_max_unscoped = m as u8,
+                _ => p.flood_max = m as u8,
+            }
+            cx.save_prefs();
+            say!(cx, "OK");
+        }
+        _ => say!(cx, "Error: range 0-64, or default"),
+    }
+}
+
+fn set_repeat(cx: &mut Cx<'_>, arg: &[u8], ts: u32) {
+    let on = arg.starts_with(b"on");
+    let off = arg.starts_with(b"off");
+    if cx.host.has_offgrid_mode() && (on || off) {
+        // Local only: it moves the node to another frequency.
+        if ts == 0 {
+            if cx.host.set_offgrid_mode(on) == OffgridResult::NoBand {
+                say!(cx, "Error: no off-grid frequency for this band");
+            } else {
+                let active = cx.host.is_offgrid_active();
+                let freq = cx.host.prefs().freq;
+                cx.r.truncate(cx.base);
+                let _ = write!(
+                    cx.r,
+                    "OK - repeat is now {} (",
+                    if active { "ON" } else { "OFF" }
+                );
+                let _ = write_fixed(&mut cx.r, f64::from(freq), 3);
+                cx.r.push_str(" MHz)");
+            }
+        } else {
+            say!(cx, "Error: local only");
+        }
+    } else if on {
+        cx.host.prefs_mut().disable_fwd = 0;
+        cx.save_prefs();
+        say!(cx, "OK - repeat is now ON");
+    } else if off {
+        cx.host.prefs_mut().disable_fwd = 1;
+        cx.save_prefs();
+        say!(cx, "OK - repeat is now OFF");
+    } else {
+        say!(cx, "Error: must be on or off");
+    }
+}
+
+fn set_buzzer(cx: &mut Cx<'_>, val: &[u8]) {
+    // 0 silent, 1 sound + vibration, 2 vibration only, 3 sound only; 2 and 3 need a motor.
+    let first = val.first().copied();
+    let d = defaults(cx);
+    let mode: Option<u8> = if val.starts_with(b"vibrate") || first == Some(b'2') {
+        Some(2)
+    } else if val.starts_with(b"sound") || first == Some(b'3') {
+        Some(3)
+    } else if val.starts_with(b"on") || first == Some(b'1') {
+        Some(1)
+    } else if val.starts_with(b"off") || first == Some(b'0') {
+        Some(0)
+    } else if is_default(val) {
+        Some(buzzer_mode_from_prefs(d.buzzer_quiet))
+    } else {
+        None
+    };
+    match mode {
+        None => say!(
+            cx,
+            "Error: 0 (silent), 1 (sound+vib), 2 (vibrate), 3 (sound) or default"
+        ),
+        Some(m @ (2 | 3)) if !cx.host.buzzer_has_vibrate() => {
+            let _ = m;
+            say!(cx, "Error: no vibration motor on this board - use 0 or 1")
+        }
+        Some(m) => {
+            cx.host.prefs_mut().buzzer_quiet = buzzer_prefs_from_mode(m);
+            cx.host.set_buzzer_mode(m);
+            cx.save_prefs();
+            say!(cx, "OK");
+        }
+    }
+}
+
+fn set_extra_sf(cx: &mut Cx<'_>, arg: &[u8]) {
+    // LR2021 side detectors: up to three extra SFs; `0` or `off` clears the set.
+    let arg = &arg[..arg.len().min(31)];
+    let (parts, mut num) = parse_text_parts::<{ EXTRA_SF_MAX + 1 }>(arg, b' ');
+    if num == 1 && (parts[0] == b"0" || parts[0] == b"off") {
+        num = 0;
+    }
+    if num > EXTRA_SF_MAX {
+        reply!(cx, "Error: at most {EXTRA_SF_MAX} extra SFs");
+        return;
+    }
+    let mut sfs = [0u8; EXTRA_SF_MAX];
+    for (s, p) in sfs.iter_mut().zip(parts.iter()).take(num) {
+        *s = atoi(p) as u8;
+    }
+    if cx.host.config_side_detectors(&sfs[..num]) {
+        cx.host.prefs_mut().extra_sf = sfs;
+        cx.save_prefs();
+        say!(
+            cx,
+            if num > 0 {
+                "OK - extra SFs set"
+            } else {
+                "OK - extra SFs cleared"
+            }
+        );
+    } else {
+        say!(cx, "Error: unsupported or invalid extra SF config");
+    }
+}

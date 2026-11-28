@@ -1,0 +1,861 @@
+//! BLE companion link: Nordic UART Service over TrouBLE (P4-DESIGN section 6).
+//!
+//! The pure parts (the shared state, the link, the name and passkey rules, the bond rules) are
+//! host-tested. The TrouBLE part (`ble_host_run`, `ble_run`, behind the `ble` feature) is the
+//! proven spike S1 logic moved here; it needs a controller and is verified on hardware.
+
+pub mod bond_format;
+pub mod bond_list;
+pub mod bonds;
+#[cfg(feature = "ble")]
+mod host;
+
+use core::cell::RefCell;
+use core::fmt;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use embassy_sync::blocking_mutex::Mutex;
+use embassy_sync::channel::Channel;
+use embassy_sync::signal::Signal;
+use embermesh::link::{CompanionLink, Frame, LinkBusy, LinkEvent};
+use embermesh::prefs::NodePrefs;
+use embermesh::role::MeshEvent;
+
+pub use bonds::{
+    BondRecord, BondStore, BondStoreError, BondTable, MAX_BONDS, STACK_BOND_CAPACITY,
+    commit_pairing, factory_reset,
+};
+#[cfg(feature = "ble")]
+pub use host::{NusServer, NusService, ble_host_run, ble_run, clear_stack_bonds};
+
+use crate::Cs;
+use crate::signals::MESH;
+
+/// Longest advertised name in bytes (ZephCore `DEVICE_NAME_MAX` 29 minus the NUL).
+pub const DEVICE_NAME_MAX: usize = 28;
+/// Prefix the MeshCore apps filter on.
+pub const NAME_PREFIX: &str = "MeshCore-";
+/// The name when the node name is empty.
+const FALLBACK_NAME: &str = "MeshCore";
+/// The static passkey when the prefs hold none (upstream `BLE_PIN_CODE`, ZephCore's default).
+pub const DEFAULT_PASSKEY: u32 = 123_456;
+/// The smallest six-digit passkey.
+const PASSKEY_MIN: u32 = 100_000;
+/// The largest six-digit passkey.
+const PASSKEY_MAX: u32 = 999_999;
+/// An unpaired connection is dropped after this long (ZephCore `BLE_SECURITY_TIMEOUT_MS`).
+pub const SECURITY_TIMEOUT_MS: u64 = 15_000;
+/// Once pairing reaches passkey entry, the unpaired deadline moves to this long after that point,
+/// so a person has time to type the PIN (ZephCore keeps 15 s from connect, which HIL-4 showed is
+/// too short when the Android prompt sits in a notification; D88).
+pub const PASSKEY_ENTRY_TIMEOUT_MS: u64 = 60_000;
+/// First pause of connectable advertising after a failed pairing or a security timeout (H1/L2).
+pub const BACKOFF_FIRST_MS: u32 = 30_000;
+/// The longest such pause; the second consecutive failure doubles the first pause to it. Kept
+/// short so an attacker cannot lock the bonded phone out for long.
+pub const BACKOFF_MAX_MS: u32 = 60_000;
+/// After an unpaired link is told to close, this long to see the disconnect before the link is
+/// abandoned anyway.
+pub const DISCONNECT_GRACE_MS: u64 = 3_000;
+/// Bytes of ATT overhead in a notification: opcode and handle.
+pub const NOTIFY_OVERHEAD: usize = 3;
+
+/// The advertised name: `"MeshCore-"` + node name, `:` and `;` replaced by `-`, non-ASCII dropped,
+/// at most [`DEVICE_NAME_MAX`] bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceName {
+    buf: [u8; DEVICE_NAME_MAX],
+    len: u8,
+}
+
+impl DeviceName {
+    /// The empty name (placeholder until [`ble_params`] runs).
+    pub const EMPTY: Self = Self {
+        buf: [0; DEVICE_NAME_MAX],
+        len: 0,
+    };
+
+    /// The advertised name for a node name given as bytes (as the prefs hold it, without the
+    /// terminating NUL). The prefix and name are cut at [`DEVICE_NAME_MAX`] bytes first, then
+    /// sanitised, as ZephCore does; an empty node name gives plain `"MeshCore"`.
+    pub fn new(node_name: &[u8]) -> Self {
+        let mut raw = [0u8; DEVICE_NAME_MAX];
+        let parts: [&[u8]; 2] = if node_name.is_empty() {
+            [FALLBACK_NAME.as_bytes(), &[]]
+        } else {
+            [NAME_PREFIX.as_bytes(), node_name]
+        };
+        let mut raw_len = 0;
+        for (slot, &b) in raw.iter_mut().zip(parts.iter().flat_map(|p| p.iter())) {
+            *slot = b;
+            raw_len += 1;
+        }
+        let mut name = Self::EMPTY;
+        for &c in &raw[..raw_len] {
+            let out = match c {
+                b':' | b';' => b'-',
+                0x20..=0x7E => c,
+                _ => continue,
+            };
+            name.buf[usize::from(name.len)] = out;
+            name.len += 1;
+        }
+        name
+    }
+
+    /// The name as bytes (no terminator).
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf[..usize::from(self.len)]
+    }
+
+    /// The name as text.
+    pub fn as_str(&self) -> &str {
+        // The bytes are printable ASCII by construction.
+        core::str::from_utf8(self.as_bytes()).unwrap_or("")
+    }
+}
+
+impl fmt::Display for DeviceName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Pairing-failure backoff: after a failed pairing (or a security timeout once pairing had
+/// started; an idle or bonded link never counts) advertising pauses
+/// for [`BACKOFF_FIRST_MS`], doubling once to [`BACKOFF_MAX_MS`], and the
+/// long passkey window (D88) shrinks back to [`SECURITY_TIMEOUT_MS`]; an authenticated pairing
+/// resets all of it. One state for the whole device, no per-address table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PairBackoff {
+    /// Consecutive failures in this episode.
+    failures: u8,
+    /// The pause not yet served, milliseconds.
+    pending_ms: u32,
+}
+
+impl PairBackoff {
+    /// No failures.
+    pub const fn new() -> Self {
+        Self {
+            failures: 0,
+            pending_ms: 0,
+        }
+    }
+
+    /// Records a failed pairing or a security timeout; returns the pause now owed, in
+    /// milliseconds.
+    pub fn on_failure(&mut self) -> u32 {
+        self.failures = self.failures.saturating_add(1);
+        let shift = u32::from(self.failures - 1).min(16);
+        let pause = BACKOFF_FIRST_MS
+            .saturating_mul(1 << shift)
+            .min(BACKOFF_MAX_MS);
+        self.pending_ms = pause;
+        pause
+    }
+
+    /// Records an authenticated link: the episode is over.
+    pub fn on_success(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Takes the pause to serve before advertising again, if any.
+    pub fn take_pause(&mut self) -> Option<u32> {
+        let p = core::mem::take(&mut self.pending_ms);
+        (p > 0).then_some(p)
+    }
+
+    /// How long a person has to type the passkey: the long window only while no failure has
+    /// happened in this episode.
+    pub const fn passkey_window_ms(&self) -> u64 {
+        if self.failures == 0 {
+            PASSKEY_ENTRY_TIMEOUT_MS
+        } else {
+            SECURITY_TIMEOUT_MS
+        }
+    }
+}
+
+/// Whether `pin` may be set as the BLE PIN: 0 (the default, 123456) or six digits
+/// (100000..=999999).
+pub const fn pin_is_valid(pin: u32) -> bool {
+    pin == 0 || (pin >= PASSKEY_MIN && pin <= PASSKEY_MAX)
+}
+
+/// How [`BleShared::accept_write`] judged one write to the RX characteristic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteVerdict {
+    /// Queued as one frame.
+    Accepted,
+    /// Empty, at an offset, or longer than a frame.
+    InvalidLength,
+    /// The receive queue is full.
+    QueueFull,
+}
+
+/// Whether a frame may go out as one notification now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyVerdict {
+    /// Send it.
+    Send,
+    /// The link is not encrypted and authenticated.
+    NotAuthenticated,
+    /// The phone has not enabled notifications.
+    NotSubscribed,
+    /// The frame plus 3 bytes of ATT header exceeds the MTU.
+    TooBig,
+}
+
+/// Decides whether a frame of `len` bytes may be notified: only when the link is encrypted and
+/// authenticated, the CCCD is on, and `len + 3 <= mtu` (one notification per frame).
+pub const fn notify_verdict(
+    authenticated: bool,
+    subscribed: bool,
+    mtu: u16,
+    len: usize,
+) -> NotifyVerdict {
+    if !authenticated {
+        NotifyVerdict::NotAuthenticated
+    } else if !subscribed {
+        NotifyVerdict::NotSubscribed
+    } else if len + NOTIFY_OVERHEAD > mtu as usize {
+        NotifyVerdict::TooBig
+    } else {
+        NotifyVerdict::Send
+    }
+}
+
+/// State shared between the BLE tasks and the mesh task.
+pub struct BleShared {
+    /// Frames received from the phone (one write is one frame).
+    pub rx: Channel<Cs, Frame, 4>,
+    /// Frames to notify.
+    pub tx: Channel<Cs, Frame, 8>,
+    /// Connected, encrypted and authenticated, with notifications on.
+    pub link_up: AtomicBool,
+    /// Connection events.
+    pub events: Channel<Cs, LinkEvent, 4>,
+    /// The advertised name.
+    pub name: Mutex<Cs, RefCell<DeviceName>>,
+    /// The name changed.
+    pub name_changed: Signal<Cs, ()>,
+    /// Ask the connection task to disconnect.
+    pub disconnect: Signal<Cs, ()>,
+    /// Ask the BLE task to forget every bond (factory reset, decision 77).
+    pub factory_reset: Signal<Cs, ()>,
+    /// While a pairing is displaying the passkey: when it times out, on the `embassy_time`
+    /// millisecond clock truncated to 32 bits, with bit 0 forced set so 0 means none. The UI
+    /// shows the PIN until then. Never holds the passkey itself.
+    pairing_until_ms: AtomicU32,
+    /// BLE is switched off (the Bluetooth page / `ble_off` pref). Off: no advertising, any link
+    /// is dropped. Stored inverted (`false` = on, the default) so the whole struct is all zero
+    /// and its `static` goes to `.bss`, not the flash initialiser image.
+    disabled: AtomicBool,
+    /// `disabled` changed (re-read it: a stale signal is harmless).
+    enabled_changed: Signal<Cs, ()>,
+    /// This connection has not yet had its post-sync connection parameters requested: set when
+    /// the link comes up, cleared by the request (ZephCore `conn_params_pending`).
+    params_armed: AtomicBool,
+    /// Wakes the connection task to call [`take_conn_params_request`](Self::take_conn_params_request).
+    #[cfg(any(feature = "ble", test))]
+    conn_params: Signal<Cs, ()>,
+}
+
+/// Post-sync connection interval, minimum, in 1.25 ms units (15 ms; ZephCore `BLE_DEFAULT_MIN_INTERVAL`).
+pub const CONN_INTERVAL_MIN_UNITS: u16 = 12;
+/// Post-sync connection interval, maximum, in 1.25 ms units (45 ms).
+pub const CONN_INTERVAL_MAX_UNITS: u16 = 36;
+/// Post-sync peripheral latency, in connection events.
+pub const CONN_LATENCY: u16 = 4;
+/// Post-sync supervision timeout, in milliseconds.
+pub const CONN_SUPERVISION_MS: u32 = 5_000;
+
+impl BleShared {
+    /// Empty shared state.
+    pub const fn new() -> Self {
+        Self {
+            rx: Channel::new(),
+            tx: Channel::new(),
+            link_up: AtomicBool::new(false),
+            events: Channel::new(),
+            name: Mutex::new(RefCell::new(DeviceName::EMPTY)),
+            name_changed: Signal::new(),
+            disconnect: Signal::new(),
+            factory_reset: Signal::new(),
+            pairing_until_ms: AtomicU32::new(0),
+            disabled: AtomicBool::new(false),
+            enabled_changed: Signal::new(),
+            params_armed: AtomicBool::new(false),
+            #[cfg(any(feature = "ble", test))]
+            conn_params: Signal::new(),
+        }
+    }
+
+    /// The app's initial sync finished: asks the connection task to request the post-sync
+    /// connection parameters, once per connection. Ignored with no link up, and after the
+    /// request was made.
+    pub fn sync_finished(&self) {
+        if self.link_up.load(Ordering::Acquire) && self.params_armed.load(Ordering::Acquire) {
+            #[cfg(any(feature = "ble", test))]
+            self.conn_params.signal(());
+        }
+    }
+
+    /// Consumes the request: true exactly once per connection, after
+    /// [`sync_finished`](Self::sync_finished) on a live link.
+    #[cfg(any(feature = "ble", test))]
+    pub(crate) fn take_conn_params_request(&self) -> bool {
+        self.link_up.load(Ordering::Acquire) && self.params_armed.swap(false, Ordering::AcqRel)
+    }
+
+    /// Whether BLE is switched on.
+    pub fn is_enabled(&self) -> bool {
+        !self.disabled.load(Ordering::Acquire)
+    }
+
+    /// Switches BLE on or off. Off drops a live link and stops advertising; on starts advertising
+    /// again. A bonded phone stays bonded.
+    pub fn set_enabled(&self, on: bool) {
+        if self.disabled.swap(!on, Ordering::AcqRel) == !on {
+            return;
+        }
+        if !on {
+            self.disconnect.signal(());
+        }
+        self.enabled_changed.signal(());
+    }
+
+    /// Returns once BLE is off (at once if it is).
+    #[cfg(any(feature = "ble", test))]
+    pub(crate) async fn wait_disabled(&self) {
+        while self.is_enabled() {
+            self.enabled_changed.wait().await;
+        }
+    }
+
+    /// Returns once BLE is on (at once if it is).
+    #[cfg(any(feature = "ble", test))]
+    pub(crate) async fn wait_enabled(&self) {
+        while !self.is_enabled() {
+            self.enabled_changed.wait().await;
+        }
+    }
+
+    /// The passkey is being displayed for `window_ms` (the BLE task calls this).
+    pub fn pairing_started(&self, window_ms: u32) {
+        let now = embassy_time::Instant::now().as_millis() as u32;
+        self.pairing_started_at(now, window_ms);
+    }
+
+    /// [`pairing_started`](Self::pairing_started) with an explicit clock reading.
+    pub fn pairing_started_at(&self, now_ms: u32, window_ms: u32) {
+        self.pairing_until_ms
+            .store(now_ms.wrapping_add(window_ms) | 1, Ordering::Release);
+    }
+
+    /// The pairing ended (completed, failed or the link dropped).
+    pub fn pairing_ended(&self) {
+        self.pairing_until_ms.store(0, Ordering::Release);
+    }
+
+    /// Whether a pairing is displaying the passkey now (`now_ms` as in `pairing_started`).
+    pub fn pairing_active(&self, now_ms: u32) -> bool {
+        let until = self.pairing_until_ms.load(Ordering::Acquire);
+        until != 0 && (until.wrapping_sub(now_ms) as i32) > 0
+    }
+
+    /// Publishes a new advertised name; advertising restarts with it when idle.
+    pub fn set_name(&self, name: DeviceName) {
+        let changed = self.name.lock(|n| {
+            let mut n = n.borrow_mut();
+            let changed = *n != name;
+            *n = name;
+            changed
+        });
+        if changed {
+            self.name_changed.signal(());
+        }
+    }
+
+    /// The advertised name.
+    pub fn name(&self) -> DeviceName {
+        self.name.lock(|n| *n.borrow())
+    }
+
+    /// Asks the BLE task to disconnect, clear the stack's bonds and erase the store.
+    pub fn request_factory_reset(&self) {
+        self.factory_reset.signal(());
+    }
+
+    /// Records a change of the link state: edges raise one [`LinkEvent`] and wake the mesh task.
+    /// Going down also drops queued frames, so a new phone never sees the old one's traffic.
+    pub fn publish_link(&self, up: bool) {
+        if self.link_up.swap(up, Ordering::AcqRel) == up {
+            return;
+        }
+        // A new link wants its parameters requested once; a dropped one wants nothing.
+        self.params_armed.store(up, Ordering::Release);
+        #[cfg(any(feature = "ble", test))]
+        self.conn_params.reset();
+        if !up {
+            self.tx.clear();
+            self.rx.clear();
+        }
+        // A full queue loses the event; the aggregate link derives its edges from the state.
+        let _ = self.events.try_send(if up {
+            LinkEvent::Connected
+        } else {
+            LinkEvent::Disconnected
+        });
+        MESH.raise(MeshEvent::LINK_RX);
+    }
+
+    /// One write to the RX characteristic is one frame: queues it for the mesh task.
+    pub fn accept_write(&self, offset: usize, data: &[u8]) -> WriteVerdict {
+        if offset != 0 || data.is_empty() {
+            return WriteVerdict::InvalidLength;
+        }
+        let Ok(frame) = Frame::from_slice(data) else {
+            return WriteVerdict::InvalidLength;
+        };
+        crate::log::frame_log(data[0], data.len());
+        if self.rx.try_send(frame).is_ok() {
+            MESH.raise(MeshEvent::LINK_RX);
+            WriteVerdict::Accepted
+        } else {
+            WriteVerdict::QueueFull
+        }
+    }
+}
+
+impl Default for BleShared {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The companion link over BLE. Connected means encrypted and authenticated with the TX CCCD on.
+#[derive(Clone, Copy)]
+pub struct BleLink(pub &'static BleShared);
+
+impl CompanionLink for BleLink {
+    fn is_connected(&self) -> bool {
+        self.0.link_up.load(Ordering::Acquire)
+    }
+
+    fn is_write_busy(&self) -> bool {
+        self.is_connected() && self.0.tx.is_full()
+    }
+
+    /// Without a phone the frame is discarded (nobody to wait for, and a stale frame must not
+    /// reach the next phone). An empty frame writes nothing.
+    fn try_send(&mut self, frame: &[u8]) -> Result<(), LinkBusy> {
+        if frame.is_empty() || !self.is_connected() {
+            return Ok(());
+        }
+        let Ok(f) = Frame::from_slice(frame) else {
+            log::warn!("ble tx: frame of {} bytes dropped", frame.len());
+            return Ok(());
+        };
+        crate::log::frame_log(frame[0], frame.len());
+        self.0.tx.try_send(f).map_err(|_| LinkBusy)
+    }
+
+    fn try_recv(&mut self) -> Option<Frame> {
+        self.0.rx.try_receive().ok()
+    }
+
+    fn take_event(&mut self) -> Option<LinkEvent> {
+        self.0.events.try_receive().ok()
+    }
+
+    fn sync_finished(&mut self) {
+        self.0.sync_finished();
+    }
+}
+
+/// Pairing passkey and advertised name, from the prefs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct BleParams {
+    /// The static passkey. Never logged (L5), so `Debug` leaves it out.
+    pub passkey: u32,
+    /// The advertised name.
+    pub name: DeviceName,
+}
+
+impl fmt::Debug for BleParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BleParams")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Derives [`BleParams`] from the prefs: PIN 0 means 123456; name `"MeshCore-"` + node name with
+/// `:` and `;` replaced by `-` and non-ASCII dropped.
+///
+/// A PIN that is not six digits (see [`pin_is_valid`]) cannot be a passkey (a short one would be
+/// trivially guessable); it also gives 123456, as ZephCore's default.
+pub fn ble_params(prefs: &NodePrefs) -> BleParams {
+    let passkey = match prefs.ble_pin {
+        p if p == 0 || !pin_is_valid(p) => DEFAULT_PASSKEY,
+        p => p,
+    };
+    let node = &prefs.node_name;
+    let end = node.iter().position(|&b| b == 0).unwrap_or(node.len());
+    BleParams {
+        passkey,
+        name: DeviceName::new(&node[..end]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::boxed::Box;
+
+    use meshcore::consts::MAX_FRAME_SIZE;
+
+    use super::*;
+
+    fn shared() -> &'static BleShared {
+        Box::leak(Box::new(BleShared::new()))
+    }
+
+    fn prefs(name: &[u8], pin: u32) -> NodePrefs {
+        let mut node_name = [0; 32];
+        node_name[..name.len()].copy_from_slice(name);
+        NodePrefs {
+            node_name,
+            ble_pin: pin,
+            ..NodePrefs::default()
+        }
+    }
+
+    #[test]
+    fn conn_params_requested_once_per_connection() {
+        let s = shared();
+        // No link: nothing to request.
+        s.sync_finished();
+        assert!(!s.conn_params.signaled());
+        assert!(!s.take_conn_params_request());
+        s.publish_link(true);
+        s.sync_finished();
+        assert!(s.conn_params.signaled());
+        assert!(s.take_conn_params_request());
+        // Further syncs on the same connection request nothing.
+        s.conn_params.reset();
+        s.sync_finished();
+        assert!(!s.conn_params.signaled());
+        assert!(!s.take_conn_params_request());
+        // A new connection arms again; a stale signal does not survive the drop.
+        s.publish_link(false);
+        s.publish_link(true);
+        assert!(!s.conn_params.signaled());
+        s.sync_finished();
+        assert!(s.take_conn_params_request());
+        // A drop between the signal and the take cancels it.
+        s.publish_link(false);
+        assert!(!s.take_conn_params_request());
+    }
+
+    #[test]
+    fn ble_link_forwards_sync_finished() {
+        let s = shared();
+        let mut l = BleLink(s);
+        s.publish_link(true);
+        l.sync_finished();
+        assert!(s.conn_params.signaled());
+    }
+
+    #[test]
+    fn enable_switch_defaults_on_and_wakes_waiters() {
+        use embassy_futures::block_on;
+        use embassy_futures::select::{Either, select};
+        let s = BleShared::new();
+        assert!(s.is_enabled());
+        block_on(s.wait_enabled());
+        s.set_enabled(true); // no change, no signal
+        s.set_enabled(false);
+        assert!(!s.is_enabled());
+        assert!(s.disconnect.signaled(), "turning off drops the link");
+        block_on(s.wait_disabled());
+        // Waiting for on blocks until it is switched on.
+        assert!(matches!(
+            block_on(select(s.wait_enabled(), core::future::ready(()))),
+            Either::Second(())
+        ));
+        s.set_enabled(true);
+        block_on(s.wait_enabled());
+        assert!(s.is_enabled());
+        // Turning on does not raise a disconnect.
+        s.disconnect.reset();
+        s.set_enabled(false);
+        s.disconnect.reset();
+        s.set_enabled(true);
+        assert!(!s.disconnect.signaled());
+    }
+
+    #[test]
+    fn pairing_window_opens_expires_and_closes() {
+        let s = BleShared::new();
+        assert!(!s.pairing_active(0));
+        s.pairing_started_at(1000, 30_000);
+        assert!(s.pairing_active(1000) && s.pairing_active(30_900));
+        assert!(!s.pairing_active(31_100), "expired");
+        s.pairing_started_at(1000, 30_000);
+        s.pairing_ended();
+        assert!(!s.pairing_active(1001));
+        // The 32-bit clock wraps without losing the window.
+        s.pairing_started_at(u32::MAX - 10, 100);
+        assert!(s.pairing_active(5) && !s.pairing_active(200));
+    }
+
+    #[test]
+    fn name_prefixes_node_name() {
+        assert_eq!(DeviceName::new(b"A1B2C3D4").as_str(), "MeshCore-A1B2C3D4");
+    }
+
+    #[test]
+    fn empty_node_name_falls_back() {
+        assert_eq!(DeviceName::new(b"").as_str(), "MeshCore");
+    }
+
+    #[test]
+    fn name_replaces_colon_and_semicolon() {
+        assert_eq!(DeviceName::new(b"a:b;c").as_str(), "MeshCore-a-b-c");
+    }
+
+    #[test]
+    fn name_drops_control_and_non_ascii_bytes() {
+        assert_eq!(
+            DeviceName::new("caf\u{e9}\tX\u{7f}".as_bytes()).as_str(),
+            "MeshCore-cafX"
+        );
+        assert_eq!(DeviceName::new(&[0xFF, 0xFE]).as_str(), "MeshCore-");
+    }
+
+    #[test]
+    fn name_is_cut_at_28_bytes_before_sanitising() {
+        let name = DeviceName::new(b"0123456789012345678901234567890");
+        assert_eq!(name.as_str(), "MeshCore-0123456789012345678");
+        assert_eq!(name.as_bytes().len(), DEVICE_NAME_MAX);
+        // Exactly 28 stays.
+        assert_eq!(DeviceName::new(b"0123456789012345678").as_bytes().len(), 28);
+        // A multi-byte character split by the cut is dropped.
+        assert_eq!(
+            DeviceName::new("012345678901234567\u{e9}".as_bytes()).as_str(),
+            "MeshCore-012345678901234567"
+        );
+    }
+
+    #[test]
+    fn empty_name_placeholder_is_empty() {
+        assert_eq!(DeviceName::EMPTY.as_str(), "");
+        assert_eq!(std::format!("{}", DeviceName::new(b"x")), "MeshCore-x");
+    }
+
+    #[test]
+    fn params_default_passkey_and_name() {
+        let p = ble_params(&prefs(b"Node", 0));
+        assert_eq!(p.passkey, 123_456);
+        assert_eq!(p.name.as_str(), "MeshCore-Node");
+        assert_eq!(ble_params(&prefs(b"", 0)).name.as_str(), "MeshCore");
+    }
+
+    #[test]
+    fn params_keep_a_valid_pin_and_replace_an_invalid_one() {
+        assert_eq!(ble_params(&prefs(b"n", 654_321)).passkey, 654_321);
+        assert_eq!(ble_params(&prefs(b"n", 100_000)).passkey, 100_000);
+        assert_eq!(ble_params(&prefs(b"n", 1)).passkey, 123_456);
+        assert_eq!(ble_params(&prefs(b"n", 99_999)).passkey, 123_456);
+        assert_eq!(ble_params(&prefs(b"n", 999_999)).passkey, 999_999);
+        assert_eq!(ble_params(&prefs(b"n", 1_000_000)).passkey, 123_456);
+        assert_eq!(ble_params(&prefs(b"n", u32::MAX)).passkey, 123_456);
+    }
+
+    #[test]
+    fn pin_validation_bounds() {
+        for ok in [0, 100_000, 123_456, 999_999] {
+            assert!(pin_is_valid(ok), "{ok}");
+        }
+        for bad in [1, 99_999, 1_000_000, u32::MAX] {
+            assert!(!pin_is_valid(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn backoff_schedule_doubles_to_the_cap_and_resets() {
+        let mut b = PairBackoff::new();
+        assert_eq!(b.take_pause(), None);
+        assert_eq!(b.passkey_window_ms(), PASSKEY_ENTRY_TIMEOUT_MS);
+        let mut seen = std::vec::Vec::new();
+        for _ in 0..8 {
+            seen.push(b.on_failure());
+        }
+        assert_eq!(
+            seen,
+            [
+                30_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000
+            ]
+        );
+        // A pause is served once.
+        assert_eq!(b.take_pause(), Some(60_000));
+        assert_eq!(b.take_pause(), None);
+        // The passkey window shrinks for the rest of the episode.
+        assert_eq!(b.passkey_window_ms(), SECURITY_TIMEOUT_MS);
+        b.on_success();
+        assert_eq!(b, PairBackoff::new());
+        assert_eq!(b.passkey_window_ms(), PASSKEY_ENTRY_TIMEOUT_MS);
+        assert_eq!(b.on_failure(), BACKOFF_FIRST_MS);
+    }
+
+    #[test]
+    fn backoff_survives_a_huge_failure_count() {
+        let mut b = PairBackoff::new();
+        for _ in 0..1000 {
+            assert!(b.on_failure() <= BACKOFF_MAX_MS);
+        }
+    }
+
+    #[test]
+    fn params_use_a_full_32_byte_unterminated_name() {
+        let p = ble_params(&prefs(&[b'x'; 32], 0));
+        assert_eq!(p.name.as_bytes().len(), DEVICE_NAME_MAX);
+    }
+
+    #[test]
+    fn params_debug_never_shows_the_passkey() {
+        let text = std::format!("{:?}", ble_params(&prefs(b"n", 424_242)));
+        assert!(!text.contains("424242") && !text.contains("passkey"));
+    }
+
+    #[test]
+    fn disconnected_by_default() {
+        let mut l = BleLink(shared());
+        assert!(!l.is_connected() && !l.is_write_busy());
+        assert_eq!(l.try_recv(), None);
+        assert_eq!(l.take_event(), None);
+    }
+
+    #[test]
+    fn send_without_a_phone_is_discarded_and_with_a_phone_queued() {
+        let s = shared();
+        let mut l = BleLink(s);
+        assert_eq!(l.try_send(&[1, 2]), Ok(()));
+        assert!(s.tx.is_empty());
+        s.publish_link(true);
+        assert_eq!(l.try_send(&[]), Ok(()));
+        assert!(s.tx.is_empty());
+        assert_eq!(l.try_send(&[1, 2]), Ok(()));
+        assert_eq!(s.tx.try_receive().unwrap().as_slice(), [1, 2]);
+    }
+
+    #[test]
+    fn busy_when_the_notify_queue_is_full_and_refuses_whole_frames() {
+        let s = shared();
+        let mut l = BleLink(s);
+        s.publish_link(true);
+        for i in 0..8 {
+            assert!(!l.is_write_busy());
+            assert_eq!(l.try_send(&[i]), Ok(()));
+        }
+        assert!(l.is_write_busy());
+        assert_eq!(l.try_send(&[9]), Err(LinkBusy));
+        // Oversize frames are dropped, not retried.
+        s.tx.clear();
+        assert_eq!(l.try_send(&[0; MAX_FRAME_SIZE + 1]), Ok(()));
+        assert!(s.tx.is_empty());
+        assert_eq!(l.try_send(&[7; MAX_FRAME_SIZE]), Ok(()));
+        assert_eq!(s.tx.try_receive().unwrap().len(), MAX_FRAME_SIZE);
+    }
+
+    #[test]
+    fn link_edges_raise_one_event_each_and_purge_on_down() {
+        let s = shared();
+        let mut l = BleLink(s);
+        s.publish_link(true);
+        s.publish_link(true);
+        assert_eq!(l.take_event(), Some(LinkEvent::Connected));
+        assert_eq!(l.take_event(), None);
+        assert!(l.is_connected());
+        s.accept_write(0, &[1]);
+        l.try_send(&[2]).unwrap();
+        s.publish_link(false);
+        s.publish_link(false);
+        assert_eq!(l.take_event(), Some(LinkEvent::Disconnected));
+        assert_eq!(l.take_event(), None);
+        assert!(!l.is_connected());
+        assert!(s.rx.is_empty() && s.tx.is_empty());
+    }
+
+    #[test]
+    fn one_write_is_one_frame() {
+        let s = shared();
+        let mut l = BleLink(s);
+        assert_eq!(s.accept_write(0, &[0x16, 3]), WriteVerdict::Accepted);
+        assert_eq!(s.accept_write(0, &[0x01]), WriteVerdict::Accepted);
+        assert_eq!(l.try_recv().unwrap().as_slice(), [0x16, 3]);
+        assert_eq!(l.try_recv().unwrap().as_slice(), [0x01]);
+        assert_eq!(l.try_recv(), None);
+    }
+
+    #[test]
+    fn write_length_and_offset_rules() {
+        let s = shared();
+        assert_eq!(s.accept_write(0, &[]), WriteVerdict::InvalidLength);
+        assert_eq!(s.accept_write(1, &[1]), WriteVerdict::InvalidLength);
+        assert_eq!(
+            s.accept_write(0, &[0; MAX_FRAME_SIZE + 1]),
+            WriteVerdict::InvalidLength
+        );
+        assert_eq!(
+            s.accept_write(0, &[0; MAX_FRAME_SIZE]),
+            WriteVerdict::Accepted
+        );
+        assert_eq!(s.rx.len(), 1);
+    }
+
+    #[test]
+    fn full_receive_queue_refuses_the_fifth_write() {
+        let s = shared();
+        for _ in 0..4 {
+            assert_eq!(s.accept_write(0, &[1]), WriteVerdict::Accepted);
+        }
+        assert_eq!(s.accept_write(0, &[1]), WriteVerdict::QueueFull);
+    }
+
+    #[test]
+    fn notify_rules() {
+        use NotifyVerdict::*;
+        assert_eq!(notify_verdict(false, true, 247, 10), NotAuthenticated);
+        assert_eq!(notify_verdict(true, false, 247, 10), NotSubscribed);
+        assert_eq!(notify_verdict(true, true, 247, 10), Send);
+        // len + 3 <= mtu
+        assert_eq!(notify_verdict(true, true, 23, 20), Send);
+        assert_eq!(notify_verdict(true, true, 23, 21), TooBig);
+        assert_eq!(notify_verdict(true, true, 179, 176), Send);
+        assert_eq!(notify_verdict(true, true, 178, 176), TooBig);
+        assert_eq!(notify_verdict(true, true, 0, 0), TooBig);
+    }
+
+    #[test]
+    fn name_updates_signal_only_on_change() {
+        let s = shared();
+        s.set_name(DeviceName::new(b"a"));
+        assert!(s.name_changed.signaled());
+        assert_eq!(s.name().as_str(), "MeshCore-a");
+        s.name_changed.reset();
+        s.set_name(DeviceName::new(b"a"));
+        assert!(!s.name_changed.signaled());
+        s.set_name(DeviceName::new(b"b"));
+        assert!(s.name_changed.signaled());
+    }
+
+    #[test]
+    fn factory_reset_request_is_latched() {
+        let s = shared();
+        s.request_factory_reset();
+        assert!(s.factory_reset.signaled());
+    }
+}

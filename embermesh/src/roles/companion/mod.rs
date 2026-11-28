@@ -1,0 +1,1292 @@
+//! The companion role: the node the MeshCore app (and meshcore-cli) talks to over a
+//! [`CompanionLink`](crate::link::CompanionLink) (ZephCore `app/CompanionMesh.cpp`,
+//! `src/main_companion.cpp`; upstream `examples/companion_radio/MyMesh.cpp`).
+//!
+//! Composition (P3-ROLES-DESIGN): `Mesh<R>` plus `ZcPolicy<ChatMesh<CompanionHandler, C, CH>>`.
+//! [`CompanionHandler`] holds what the mesh hooks need (prefs, the frame outbox, the offline
+//! queue, the ACK table); the protocol dispatch (`protocol.rs`) and the CLI host adapter
+//! (`cli_host.rs`) run on the role between mesh polls.
+//!
+//! # Not ported (cut for P3)
+//!
+//! The v-contact, UI tags, device-UI queued messages, BLE (PIN changes are stored only), GPS
+//! and sensors (telemetry is battery and MCU temperature), adaptive CAD, the low-battery
+//! policy, the packet log.
+//!
+//! # Logging
+//!
+//! Nothing here logs. Frames carry keys, PINs and private messages (decision 30); a future
+//! log line must show the opcode and the length only.
+
+mod blobs;
+mod cli_host;
+mod handler;
+mod protocol;
+#[cfg(test)]
+mod tests;
+mod timesync;
+
+use core::fmt;
+
+use heapless::String;
+use zeroize::{Zeroize, Zeroizing};
+
+use meshcore::chat::{ChannelDetails, ChatCtx, ChatMesh, ContactInfo, MAX_ANON_CONTACTS};
+use meshcore::companion::PUSH_CODE_CONTACTS_FULL;
+use meshcore::consts::PRV_KEY_SIZE;
+use meshcore::dispatcher::Wake;
+use meshcore::identity::{GroupChannel, Identity, LocalIdentity};
+use meshcore::mesh::Mesh;
+use meshcore::radio::Radio;
+use meshcore::rng::CryptoRng;
+
+use crate::cli::offgrid::offgrid_normalize;
+use crate::cli::{self, CliCaps, LOCAL_REPLY_MAX, Role as CliRole};
+use crate::cli_console::{COMPANION_LINE_BUF_SIZE, CliConsole};
+use crate::datastore::{
+    ChannelRecord, CompanionStore, ContactRecord, IdentityLoad, max_saveable_contacts,
+};
+use crate::effects::{BlobKey, Effects, ModemConfig, RadioChange, SaveMask};
+use crate::ext::power_policy::{BatterySample, PowerConfig, PowerPolicy};
+use crate::ext::timesync::MeshTimeSync;
+use crate::link::CompanionLink;
+use crate::policy::ZcPolicy;
+use crate::prefs::NodePrefs;
+use crate::role::{
+    BootCfg, BootInPlace, BootReport, IdentitySource, MeshEvent, Persist, Role, RoleInfo, RoleKind,
+    SaveFailed, Slot, Sys,
+};
+use crate::roles::radio_glue::{CadSync, boot_radio_policy};
+use crate::storage::{Storage, StoreError};
+use crate::tx_guard::{TxGate, TxGuard};
+
+use blobs::BlobOp;
+use handler::is_due;
+pub use handler::{
+    ACK_TABLE_SIZE, ADVERT_PATH_TABLE_SIZE, CONTACTS_RETRY_FULL_MS, CONTACTS_RETRY_MS,
+    CompanionHandler, LAZY_WRITE_DELAY_MS, LAZY_WRITE_LIVENESS_MS, OFFLINE_QUEUE_SIZE,
+    OUT_QUEUE_SIZE, REMOTE_CLI_QUEUE,
+};
+
+/// Contact slots of the default build: ZephCore's `CONFIG_ZEPHCORE_MAX_CONTACTS` (350) plus
+/// the [`MAX_ANON_CONTACTS`] transient slots ZephCore keeps beside them. `C` counts every slot
+/// (as [`ChatMesh`] does), so a companion holds `C - MAX_ANON_CONTACTS` real contacts.
+pub const DEFAULT_MAX_CONTACTS: usize = 350 + MAX_ANON_CONTACTS;
+
+/// ZephCore's `CONFIG_ZEPHCORE_MAX_CHANNELS` default (`MAX_GROUP_CHANNELS`, `Kconfig`).
+pub const DEFAULT_MAX_CHANNELS: usize = 40;
+
+/// `FIRMWARE_VER_CODE` in `RESP_CODE_DEVICE_INFO` (v14: `CMD_RUN_CLI_COMMAND`).
+pub const FIRMWARE_VER_CODE: u8 = 14;
+/// `MAX_LORA_TX_POWER`: the TX power ceiling in `SELF_INFO` and `CMD_SET_RADIO_TX_POWER`.
+pub const MAX_LORA_TX_POWER: i8 = 22;
+/// `MAX_SIGN_DATA_LEN`: bytes `CMD_SIGN_DATA` may collect.
+pub const MAX_SIGN_DATA_LEN: usize = 8 * 1024;
+/// BLE PIN reported when none is set.
+pub const DEFAULT_BLE_PIN: u32 = 123_456;
+/// `CONFIG_ZEPHCORE_HOUSEKEEPING_INTERVAL_MS`.
+pub const HOUSEKEEPING_INTERVAL_MS: u32 = 5000;
+/// `MSGWAIT_REPROMPT_MS`: the app has been quiet this long with messages queued.
+pub const MSGWAIT_REPROMPT_MS: u32 = 4000;
+/// `VCONTACT_HOLD_MAX_MS`: how long `CMD_APP_START` holds MSG_WAITING re-prompts.
+pub const MSGWAIT_HOLD_MAX_MS: u32 = 3000;
+/// Retry interval while frames wait for a busy link (the link has no TX-idle event).
+pub const LINK_RETRY_MS: u32 = 20;
+/// ZephCore exports the private key (`CMD_EXPORT_PRIVATE_KEY`) unconditionally; upstream gates
+/// it behind `ENABLE_PRIVATE_KEY_EXPORT`. Off answers `RESP_CODE_DISABLED`.
+pub const ENABLE_PRIVATE_KEY_EXPORT: bool = true;
+/// As [`ENABLE_PRIVATE_KEY_EXPORT`] for `CMD_IMPORT_PRIVATE_KEY`.
+pub const ENABLE_PRIVATE_KEY_IMPORT: bool = true;
+
+/// The first-boot channel: "Public", PSK `izOH6cXN6mrJ5e26oRXNcg==`.
+const PUBLIC_PSK: [u8; 16] = [
+    0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a, 0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd, 0x72,
+];
+
+type Chat<const C: usize, const CH: usize> = ChatMesh<CompanionHandler, C, CH>;
+
+/// The contact dump in progress (`_contact_iter_*`).
+#[derive(Debug, Clone, Copy, Default)]
+struct ContactIter {
+    active: bool,
+    idx: usize,
+    num: usize,
+    lastmod: u32,
+    since: u32,
+}
+
+impl ContactIter {
+    const NONE: Self = Self {
+        active: false,
+        idx: 0,
+        num: 0,
+        lastmod: 0,
+        since: 0,
+    };
+}
+
+/// `CMD_SIGN_*` state. ZephCore allocates the buffer per session; here it is static.
+struct SignState {
+    active: bool,
+    len: usize,
+    buf: [u8; MAX_SIGN_DATA_LEN],
+}
+
+impl SignState {
+    const fn new() -> Self {
+        Self {
+            active: false,
+            len: 0,
+            buf: [0; MAX_SIGN_DATA_LEN],
+        }
+    }
+
+    /// `cleanupSignState`.
+    fn clear(&mut self) {
+        self.buf[..self.len].zeroize();
+        self.len = 0;
+        self.active = false;
+    }
+}
+
+/// A companion: `Mesh<R>` plus `ZcPolicy<ChatMesh<CompanionHandler, C, CH>>`. `C` is the
+/// number of contact slots (real plus [`MAX_ANON_CONTACTS`] transient) and `CH` the number of
+/// group channels.
+pub struct CompanionRole<
+    R: Radio,
+    const C: usize = DEFAULT_MAX_CONTACTS,
+    const CH: usize = DEFAULT_MAX_CHANNELS,
+> {
+    mesh: Mesh<R>,
+    zc: ZcPolicy<Chat<C, CH>>,
+    /// Set by `boot_in_place`; a [`Slot`] because `BootCfg` holds `&'static str`s and niches.
+    cfg: Slot<BootCfg>,
+    caps: Slot<CliCaps>,
+    iter: ContactIter,
+    sign: SignState,
+    /// Private-key export/import over the app link and remote CLI
+    /// ([`ENABLE_PRIVATE_KEY_EXPORT`], [`ENABLE_PRIVATE_KEY_IMPORT`]); the USB console is not
+    /// gated.
+    key_export: bool,
+    key_import: bool,
+    /// A new identity (key import, `set prv.key`) waiting for [`SaveMask::IDENTITY`].
+    staged_identity: Option<LocalIdentity>,
+    console: CliConsole<COMPANION_LINE_BUF_SIZE>,
+    /// The mesh's next wake, absolute ms.
+    wake: Option<u32>,
+    housekeeping_at: u32,
+    /// A reboot or power-off was requested; the Driver halts 2 s later.
+    halt_pending: bool,
+    /// Absolute time to retry frames (or a contact dump) waiting for a busy link.
+    retry_at: Option<u32>,
+    /// The transmit guard ("no preset = no transmit").
+    tx: TxGuard,
+    /// The CAD offset and base last seen (the shadow `Dispatcher::maintenance` keeps).
+    cad: CadSync,
+    /// Low-battery auto-shutdown (`app/PowerPolicy.cpp`); the battery alert is off until the
+    /// v-contact exists (D71).
+    power: PowerPolicy,
+}
+
+impl<R: Radio, const C: usize, const CH: usize> fmt::Debug for CompanionRole<R, C, CH> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompanionRole")
+            .field("handler", self.zc.inner().handler())
+            .field("contacts_iter", &self.iter)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A CLI reply. It can hold a private key or a password as text, so its bytes are overwritten
+/// when it drops.
+pub(crate) struct CliReply(pub(crate) String<{ LOCAL_REPLY_MAX + 3 }>);
+
+impl CliReply {
+    fn new() -> Self {
+        Self(String::new())
+    }
+}
+
+impl Drop for CliReply {
+    fn drop(&mut self) {
+        // Wipes the whole backing buffer, not only the used bytes.
+        self.0.zeroize();
+    }
+}
+
+impl core::ops::Deref for CliReply {
+    type Target = String<{ LOCAL_REPLY_MAX + 3 }>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Where a CLI line came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CliSource {
+    /// The USB text console (physical access): never gated.
+    Console,
+    /// `CMD_RUN_CLI_COMMAND` from the app link.
+    App,
+    /// `TXT_TYPE_CLI_COMMAND` from an allow-listed contact.
+    Remote,
+}
+
+/// Copies `s` into a zero-padded field, cut to `N` (a C `static const uint8_t x[N] = "..."`).
+fn fixed<const N: usize>(s: &str) -> [u8; N] {
+    let mut out = [0u8; N];
+    let n = s.len().min(N);
+    out[..n].copy_from_slice(&s.as_bytes()[..n]);
+    out
+}
+
+/// A second handle on the same key pair.
+fn duplicate_identity(id: &LocalIdentity) -> LocalIdentity {
+    let blob = id.export();
+    // A blob exported from a valid identity always imports.
+    LocalIdentity::import(&blob[..PRV_KEY_SIZE]).expect("exported key re-imports")
+}
+
+/// A fresh identity whose key passes `validate_private_key` (ZephCore regenerates otherwise).
+fn generate_identity(rng: &mut dyn CryptoRng) -> Option<LocalIdentity> {
+    (0..IDENTITY_ATTEMPTS).find_map(|_| {
+        let id = LocalIdentity::generate(rng);
+        let prv = id.export();
+        let mut k = Zeroizing::new([0u8; PRV_KEY_SIZE]);
+        k.copy_from_slice(&prv[..PRV_KEY_SIZE]);
+        LocalIdentity::validate_private_key(&k).then_some(id)
+    })
+}
+
+/// Attempts at a usable key before giving up (ZephCore gives up after 100).
+const IDENTITY_ATTEMPTS: u32 = 100;
+
+/// The radio preset in the prefs.
+fn modem_of(p: &NodePrefs) -> ModemConfig {
+    ModemConfig {
+        freq_mhz: p.freq,
+        bw_khz: p.bw,
+        sf: p.sf,
+        cr: p.cr,
+    }
+}
+
+/// Applies the prefs' radio preset and TX power (`radio_reconfigure`).
+fn apply_radio(p: &NodePrefs, sys: &mut Sys<'_>) {
+    sys.radio.set_modem(modem_of(p));
+    sys.radio.set_tx_power(p.tx_power_dbm);
+}
+
+impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
+    /// A role of which every byte is zero (P4-DESIGN section 3), `const` so a platform can place
+    /// it in `.bss` and fill it with [`BootInPlace::boot_in_place`]. Does not touch `radio`.
+    pub const fn blank(radio: R) -> Self {
+        Self {
+            mesh: Mesh::blank(radio),
+            zc: ZcPolicy::blank(ChatMesh::new(CompanionHandler::blank())),
+            cfg: Slot::Empty,
+            caps: Slot::Empty,
+            iter: ContactIter::NONE,
+            sign: SignState::new(),
+            key_export: false,
+            key_import: false,
+            staged_identity: None,
+            console: CliConsole::new(),
+            wake: None,
+            housekeeping_at: 0,
+            halt_pending: false,
+            retry_at: None,
+            tx: TxGuard::new(),
+            cad: CadSync::new(),
+            power: PowerPolicy::new(),
+        }
+    }
+
+    /// Loads (or generates and saves) the identity, loads prefs, contacts and channels, applies
+    /// the radio settings via `sys.radio`, sets the CLI caps from `cfg` and arms the timers.
+    /// A new identity is drawn from `id_rng` (a CSPRNG; `sys.env.rng` is for jitter only).
+    ///
+    /// This builds the role on the stack; firmware uses [`blank`](Self::blank) and
+    /// [`BootInPlace::boot_in_place`] instead.
+    ///
+    /// # Errors
+    ///
+    /// A [`StoreError`] only on a device error (decision 39), or [`StoreError::Io`] when
+    /// `id_rng` cannot produce a usable key in 100 attempts.
+    pub async fn boot<S: Storage>(
+        radio: R,
+        storage: &mut S,
+        cfg: &BootCfg,
+        sys: &mut Sys<'_>,
+        id_rng: &mut dyn CryptoRng,
+    ) -> Result<(Self, BootReport), StoreError> {
+        let mut role = Self::blank(radio);
+        let report = role.boot_in_place(storage, cfg, sys, id_rng).await?;
+        Ok((role, report))
+    }
+
+    /// This node's identity.
+    pub fn identity(&self) -> &Identity {
+        self.mesh.self_id().identity()
+    }
+
+    /// The node prefs.
+    pub fn prefs(&self) -> &NodePrefs {
+        &self.zc.inner().handler().prefs
+    }
+
+    /// The chat handler (offline queue, prefs, tables state).
+    pub fn handler(&self) -> &CompanionHandler {
+        self.zc.inner().handler()
+    }
+
+    /// The mesh, for inspection.
+    pub fn mesh(&self) -> &Mesh<R> {
+        &self.mesh
+    }
+
+    /// Contacts in the table, transient slots included.
+    pub fn num_contacts(&mut self) -> usize {
+        self.zc.inner_mut().tables().num_contacts()
+    }
+
+    fn h(&mut self) -> &mut CompanionHandler {
+        self.zc.inner_mut().handler_mut()
+    }
+
+    /// Runs `f` with the handler and a chat context (role-initiated sends).
+    fn chat<T>(
+        &mut self,
+        sys: &mut Sys<'_>,
+        f: impl FnOnce(&mut CompanionHandler, &mut ChatCtx<'_, '_>) -> T,
+    ) -> T {
+        self.mesh.with_ctx(&mut self.zc, &mut sys.env, |zc, m| {
+            zc.inner_mut().with_chat(m, f)
+        })
+    }
+
+    /// Hands queued frames to the link in order; stops at the first refusal. With nobody
+    /// connected they are dropped.
+    fn flush(&mut self, link: &mut dyn CompanionLink) {
+        let h = self.h();
+        if !link.is_connected() {
+            h.clear_out();
+            return;
+        }
+        while let Some(f) = h.out.front() {
+            if link.try_send(f).is_err() {
+                break;
+            }
+            if let Some(mut f) = h.out.pop_front() {
+                f.zeroize();
+            }
+        }
+    }
+
+    /// The last client went away (`companion_session_cleanup`): no contact dump, the un-ACKed
+    /// message stays queued, the sign buffer and unsent frames are dropped.
+    fn session_cleanup(&mut self) {
+        self.iter.active = false;
+        self.sign.clear();
+        let h = self.h();
+        h.iter_active = false;
+        h.sync_pending = false;
+        h.clear_out();
+    }
+
+    /// A validated GPS fix and the device's own GPS switch (D64). The fix sets the wall clock (it
+    /// arms the mesh time sync's suppression, like a manual set) and the node position in RAM only,
+    /// as ZephCore: GPS jitter would otherwise rewrite the prefs on nearly every fix. The switch goes
+    /// to the prefs. Also keeps what telemetry reports of the receiver.
+    fn gps_step(&mut self, sys: &mut Sys<'_>, fx: &mut Effects) {
+        let p = crate::gps::poll(sys);
+        let now_ms = sys.env.ms.millis();
+        let h = self.h();
+        if let Some(f) = p.fix {
+            h.prefs.node_lat = f.lat;
+            h.prefs.node_lon = f.lon;
+            if f.clock.is_some() {
+                h.timesync.note_manual_sync(now_ms);
+            }
+        }
+        if let Some(on) = p.toggled {
+            h.prefs.gps_enabled = u8::from(on);
+            fx.save |= SaveMask::PREFS;
+        }
+        let g = sys.board.gps().filter(|g| g.enabled());
+        let pos = g.and_then(|g| g.info(now_ms).position_ndeg);
+        h.gps_have = pos.is_some();
+        if let (Some(g), Some((la, lo))) = (g, pos) {
+            h.gps_lat = crate::gps::ndeg_to_deg_f32(la);
+            h.gps_lon = crate::gps::ndeg_to_deg_f32(lo);
+            h.gps_alt_m = g.state().alt_cm as f32 / 100.0;
+        }
+        if core::mem::take(&mut h.gps_fresh)
+            && let Some(g) = g
+        {
+            g.request_fresh_fix();
+        }
+    }
+
+    /// `sendSelfAdvert`: honours the location policy, the path-hash mode and the default scope.
+    fn send_self_advert(&mut self, flood: bool, sys: &mut Sys<'_>) -> bool {
+        self.chat(sys, |h, c| {
+            let name = h.prefs.node_name;
+            let loc =
+                (h.prefs.advert_loc_policy != 0).then_some((h.prefs.node_lat, h.prefs.node_lon));
+            let Some(pkt) = c.create_self_advert(&name, loc) else {
+                return false;
+            };
+            if flood {
+                let scope = h.default_scope();
+                h.send_flood_with_scope(c.mesh(), &scope, pkt, 0);
+            } else {
+                c.mesh().send_zero_hop(pkt, None, 0);
+            }
+            true
+        })
+    }
+
+    /// The on-screen UI's switches: LEDs, buzzer, BLE and GPS are prefs only (the platform acts on
+    /// them itself); off-grid retunes the radio like the CLI's `set repeat`. Saves on a change.
+    fn ui_requests(&mut self, ev: MeshEvent, sys: &mut Sys<'_>, fx: &mut Effects) {
+        use crate::ui::{EV_OFFGRID_OFF, EV_OFFGRID_ON, apply_prefs_events};
+        if apply_prefs_events(ev, &mut self.h().prefs) {
+            fx.save |= SaveMask::PREFS;
+        }
+        // Off wins when both arrive in one step, as for the other switches.
+        let og = if ev.contains(EV_OFFGRID_OFF) {
+            Some(false)
+        } else if ev.contains(EV_OFFGRID_ON) {
+            Some(true)
+        } else {
+            None
+        };
+        if let Some(on) = og {
+            let p = &mut self.h().prefs;
+            let r = crate::cli::offgrid::offgrid_set(p, on);
+            if matches!(
+                r,
+                crate::cli::offgrid::OffgridResult::Set
+                    | crate::cli::offgrid::OffgridResult::Retuned
+            ) {
+                fx.save |= SaveMask::PREFS;
+            }
+            if r == crate::cli::offgrid::OffgridResult::Retuned {
+                let p = self.h().prefs.clone();
+                apply_radio(&p, sys);
+            }
+        }
+    }
+
+    /// Publishes the transmit gate to the radio (see [`crate::tx_guard`]): the companion applies
+    /// app presets live, so only a CLI `set radio` leaves a change pending a reboot.
+    fn publish_tx_gate(&self, sys: &mut Sys<'_>) {
+        let p = &self.zc.inner().handler().prefs;
+        let saved = modem_of(p);
+        let active = sys.radio.modem().map(|(c, _)| c);
+        let gate = self.tx.gate(&saved, active, false);
+        sys.radio.set_tx_gate(gate);
+    }
+
+    /// Runs one CLI line (`CompanionMesh::handleCommand` and `companion_cli_exec`); the
+    /// role-side effects are carried out here.
+    fn run_cli(
+        &mut self,
+        line: &[u8],
+        sender_ts: u32,
+        source: CliSource,
+        sys: &mut Sys<'_>,
+        fx: &mut Effects,
+    ) -> CliReply {
+        let mut reply = CliReply::new();
+        let gated = source != CliSource::Console;
+        let (cfx, host_save) = {
+            let mut host = cli_host::Host {
+                mesh: &mut self.mesh,
+                zc: &mut self.zc,
+                sys: &mut *sys,
+                cfg: self.cfg.get(),
+                caps: self.caps.get(),
+                staged: &mut self.staged_identity,
+                save: SaveMask::NONE,
+                key_export: !gated || self.key_export,
+                key_import: !gated || self.key_import,
+                to_console: !gated,
+            };
+            let cfx = cli::handle_bytes(line, sender_ts, &mut reply.0, &mut host);
+            (cfx, host.save)
+        };
+        fx.save |= cfx.save | host_save;
+        fx.reboot = fx.reboot.or(cfx.reboot);
+        fx.power_off |= cfx.power_off;
+        fx.factory_reset |= cfx.factory_reset;
+        // `set autoshutdown` restarts the confirmation count; the alert threshold re-arms.
+        if cfx.reset_shutdown_count {
+            self.power.reset_shutdown_count();
+        }
+        if cfx.rearm_battery_alert {
+            self.power.rearm_alert();
+        }
+        if let Some(a) = cfx.advert {
+            self.send_self_advert(a.flood, sys);
+        }
+        // `set radio` / `set freq` is a deliberate preset, waiting for the reboot.
+        if matches!(cfx.radio_reconfigure, Some(RadioChange::KeepRunning(_))) {
+            self.tx.mark_configured();
+        }
+        self.publish_tx_gate(sys);
+        // ZephCore's companion applies none of these live: `set tx` and `set radio` take
+        // effect at the next boot, `tempradio` is a stub, and the companion has no discovery,
+        // battery alert or auto-shutdown here.
+        reply
+    }
+
+    /// Remote CLI commands queued by the mesh hooks; each reply goes back as CLI data after
+    /// `CLI_REPLY_DELAY_MS`.
+    fn run_remote_cli(&mut self, sys: &mut Sys<'_>, fx: &mut Effects) -> bool {
+        let mut ran = false;
+        while let Some(job) = self.h().cli_queue.pop_front() {
+            // Checked again here: two copies of one command can be queued in the same poll.
+            if !self.h().cli_ts_fresh(&job.pub_key, job.sender_ts) {
+                continue;
+            }
+            self.h().note_cli_ts(&job.pub_key, job.sender_ts);
+            ran = true;
+            // A remote command never runs as local, whatever its timestamp.
+            let ts = job.sender_ts.max(1);
+            let reply = self.run_cli(&job.text, ts, CliSource::Remote, sys, fx);
+            let n = reply.len().min(cli::REMOTE_REPLY_MAX);
+            self.send_cli_reply(&job.pub_key, job.sender_ts, &reply.as_bytes()[..n], sys);
+        }
+        ran
+    }
+
+    fn send_cli_reply(&mut self, key: &[u8; 32], sender_ts: u32, reply: &[u8], sys: &mut Sys<'_>) {
+        use meshcore::chat::{CLI_REPLY_DELAY_MS, MAX_TEXT_LEN, OUT_PATH_UNKNOWN};
+        use meshcore::consts::PAYLOAD_TYPE_TXT_MSG;
+        use meshcore::txt::TXT_TYPE_CLI_DATA;
+        if reply.is_empty() {
+            return;
+        }
+        self.chat(sys, |h, c| {
+            let Some(idx) = c.tables().contact_index(key, 32) else {
+                return;
+            };
+            let contact = c.contacts()[idx].clone();
+            let Some(secret) = c.mesh().self_id().shared_secret(key) else {
+                return;
+            };
+            let mut ts = c.unique_time();
+            if ts == sender_ts {
+                ts = ts.wrapping_add(1); // the two timestamps must differ in the CLI view
+            }
+            let n = reply.len().min(MAX_TEXT_LEN);
+            let mut temp = Zeroizing::new([0u8; 5 + MAX_TEXT_LEN]);
+            temp[..4].copy_from_slice(&ts.to_le_bytes());
+            temp[4] = TXT_TYPE_CLI_DATA << 2;
+            temp[5..5 + n].copy_from_slice(&reply[..n]);
+            let Some(pkt) = c.mesh().create_datagram(
+                PAYLOAD_TYPE_TXT_MSG,
+                &contact.id,
+                secret.as_bytes(),
+                &temp[..5 + n],
+            ) else {
+                return;
+            };
+            if contact.out_path_len == OUT_PATH_UNKNOWN {
+                use meshcore::chat::ChatHandler;
+                h.send_flood_scoped_contact(c.mesh(), &contact, pkt, CLI_REPLY_DELAY_MS);
+            } else {
+                c.mesh().send_direct(
+                    pkt,
+                    &contact.out_path,
+                    contact.out_path_len,
+                    CLI_REPLY_DELAY_MS,
+                );
+            }
+        });
+    }
+
+    /// The USB text console: one line per run, replied as `"\r\n  -> <reply>"` then `"\r\n"`.
+    fn run_console(&mut self, sys: &mut Sys<'_>, fx: &mut Effects) {
+        while let Some(line) = self.console.poll_line(&mut *sys.console) {
+            let reply = self.run_cli(&line, 0, CliSource::Console, sys, fx);
+            if !reply.is_empty() {
+                sys.console.write(b"\r\n  -> ");
+                sys.console.write(reply.as_bytes());
+            }
+            sys.console.write(b"\r\n");
+        }
+    }
+
+    /// Streams the contact dump while the link has room (`continueContactIteration`).
+    fn continue_iteration(&mut self, link: &mut dyn CompanionLink) {
+        use handler::contact_frame;
+        use meshcore::advert::ADV_TYPE_NONE;
+        use meshcore::companion::{ContactFrame, EndOfContacts, RESP_CODE_CONTACT};
+        while self.iter.active && link.is_connected() && !link.is_write_busy() {
+            if !self.h().out.is_empty() {
+                self.flush(link);
+                if !self.h().out.is_empty() {
+                    return;
+                }
+            }
+            let it = self.iter;
+            if it.idx < it.num {
+                let frame = self
+                    .zc
+                    .inner_mut()
+                    .tables()
+                    .contacts()
+                    .get(it.idx)
+                    .filter(|c| c.adv_type != ADV_TYPE_NONE && c.lastmod > it.since)
+                    .map(|c| (c.lastmod, contact_frame(RESP_CODE_CONTACT, c)));
+                if let Some((lastmod, f)) = frame {
+                    if lastmod > self.iter.lastmod {
+                        self.iter.lastmod = lastmod;
+                    }
+                    let mut buf = [0u8; ContactFrame::LEN];
+                    let n = f.encode(&mut buf).unwrap_or(0);
+                    if !self.h().reply(&buf[..n]) {
+                        return;
+                    }
+                }
+                self.iter.idx += 1;
+            } else {
+                let mut buf = [0u8; EndOfContacts::LEN];
+                let n = EndOfContacts {
+                    most_recent_lastmod: it.lastmod,
+                }
+                .encode(&mut buf)
+                .unwrap_or(0);
+                if !self.h().reply(&buf[..n]) {
+                    return;
+                }
+                self.iter.active = false;
+                self.h().iter_active = false;
+            }
+            self.flush(link);
+        }
+    }
+
+    /// `mesh.poll`, maintenance when due, and the wake to come back at.
+    fn poll_mesh(&mut self, sys: &mut Sys<'_>) {
+        let n = self.zc.inner_mut().tables().num_contacts();
+        self.h().known_contacts = n;
+        self.h().clear_full_pending();
+        let mut w = self.mesh.poll(&mut self.zc, &mut sys.env);
+        let now = sys.env.ms.millis();
+        if self.mesh.ms_until_maintenance(&self.zc, now) == Some(0) {
+            self.mesh.maintenance(&mut self.zc, &mut sys.env);
+            w = self.mesh.poll(&mut self.zc, &mut sys.env);
+        }
+        let now = sys.env.ms.millis();
+        self.wake = match w {
+            Wake::Now => Some(now),
+            Wake::At(t) => Some(t),
+            Wake::Idle => None,
+        };
+    }
+
+    /// The housekeeping tick: lazy writes and the MSG_WAITING watchdog.
+    /// After the dispatch: relaxes CAD once TX starvation was reported, and saves the prefs when
+    /// the radio's CAD offset or base changed (`onCadOffsetChanged`).
+    fn cad_step(&mut self, sys: &mut Sys<'_>, fx: &mut Effects) {
+        let relax = self.zc.take_cad_relax();
+        let prefs = &mut self.zc.inner_mut().handler_mut().prefs;
+        if self.cad.step(relax, prefs, &mut *sys.radio) {
+            fx.save |= SaveMask::PREFS;
+        }
+    }
+
+    fn timers(&mut self, now: u32, link_up: bool, fx: &mut Effects) {
+        let h = self.h();
+        if let Some(t) = h.dirty_contacts
+            && is_due(now, t)
+        {
+            h.dirty_contacts = None;
+            fx.save |= SaveMask::CONTACTS;
+        }
+        // A failed contacts save re-arms the lazy write (unless a nearer one is pending).
+        if let Some(delay) = h.contacts_retry.take() {
+            let at = now.wrapping_add(delay);
+            if h.dirty_contacts
+                .is_none_or(|t| t.wrapping_sub(at) as i32 > 0)
+            {
+                h.dirty_contacts = Some(at);
+            }
+        }
+        // A failed channels or prefs save is retried the same way.
+        if let Some(delay) = h.channels_retry.take() {
+            let at = now.wrapping_add(delay);
+            if h.dirty_channels
+                .is_none_or(|t| t.wrapping_sub(at) as i32 > 0)
+            {
+                h.dirty_channels = Some(at);
+            }
+        }
+        if let Some(delay) = h.prefs_retry.take() {
+            h.dirty_prefs = Some(now.wrapping_add(delay));
+        }
+        if let Some(t) = h.dirty_prefs
+            && is_due(now, t)
+        {
+            h.dirty_prefs = None;
+            fx.save |= SaveMask::PREFS;
+        }
+        if core::mem::take(&mut h.full_notify) {
+            h.push(&[PUSH_CODE_CONTACTS_FULL]);
+        }
+        if let Some(t) = h.dirty_channels
+            && is_due(now, t)
+        {
+            h.dirty_channels = None;
+            fx.save |= SaveMask::CHANNELS;
+        }
+        if is_due(now, self.housekeeping_at) {
+            self.housekeeping_at = now.wrapping_add(HOUSEKEEPING_INTERVAL_MS);
+            if link_up {
+                self.msg_waiting_watchdog(now);
+            }
+        }
+    }
+
+    /// The low-battery policy: samples the battery every 30 s and, after three low readings
+    /// with no external power, asks for a power-off with the `Low Voltage` reason. The role
+    /// flushes its lazy writes in the same step (see `on_event`).
+    ///
+    /// Unknown external power counts as external power, so a board that cannot tell is never cut
+    /// off. The battery alert is not delivered (it needs the v-contact, D71).
+    fn power_step(&mut self, now: u32, sys: &mut Sys<'_>, fx: &mut Effects) {
+        if self.halt_pending {
+            return;
+        }
+        let p = &self.zc.inner().handler().prefs;
+        let cfg = PowerConfig {
+            auto_shutdown_mv: if self.caps.get().auto_shutdown {
+                p.auto_shutdown_mv
+            } else {
+                0
+            },
+            v_battery_alert_mv: p.v_battery_alert_mv,
+            alert_enabled: false,
+        };
+        let board = &mut *sys.board;
+        let acts = self.power.tick(now, &cfg, || BatterySample {
+            mv: board.battery_mv().unwrap_or(0),
+            external_power: board.external_powered().unwrap_or(true),
+        });
+        if acts.shutdown {
+            fx.low_battery = true;
+        }
+    }
+
+    /// `msgWaitingWatchdog`: re-prompt once the app has been quiet with messages queued.
+    fn msg_waiting_watchdog(&mut self, now: u32) {
+        let h = self.h();
+        if h.offline.is_empty() || h.msg_wait_held(now) {
+            return;
+        }
+        if now.wrapping_sub(h.last_sync_req_ms) < MSGWAIT_REPROMPT_MS
+            || now.wrapping_sub(h.last_msgwait_ms) < MSGWAIT_REPROMPT_MS
+        {
+            return;
+        }
+        h.push_msg_waiting(now);
+    }
+
+    /// The pending lazy writes, cleared (`flushPendingWrites`, before a reboot or power-off).
+    fn take_dirty(&mut self) -> SaveMask {
+        let h = self.h();
+        let mut m = SaveMask::NONE;
+        if h.dirty_contacts.take().is_some() {
+            m |= SaveMask::CONTACTS;
+        }
+        if h.dirty_channels.take().is_some() {
+            m |= SaveMask::CHANNELS;
+        }
+        if h.dirty_prefs.take().is_some() {
+            m |= SaveMask::PREFS;
+        }
+        m
+    }
+}
+
+impl<R: Radio, const C: usize, const CH: usize, S: Storage> BootInPlace<S>
+    for CompanionRole<R, C, CH>
+{
+    /// See [`CompanionRole::boot`]. On an error the role is left half-filled and must not be run.
+    async fn boot_in_place(
+        &mut self,
+        storage: &mut S,
+        cfg: &BootCfg,
+        sys: &mut Sys<'_>,
+        id_rng: &mut dyn CryptoRng,
+    ) -> Result<BootReport, StoreError> {
+        let mut store = CompanionStore::new(&mut *storage, cfg.build);
+
+        // The prefs are loaded straight into the handler.
+        let prefs = &mut self.zc.inner_mut().handler_mut().prefs;
+        *prefs = NodePrefs::companion(&cfg.build);
+        let prefs_load = store.load_prefs(prefs).await?;
+        let configured = store.radio_configured(&prefs_load).await;
+        self.tx.boot(configured);
+        if !configured {
+            sys.console.write(TxGate::BOOT_WARNING.as_bytes());
+        }
+        // A repeat flag stored on a non-off-grid frequency is dropped.
+        if offgrid_normalize(prefs) {
+            store.save_prefs(prefs).await?;
+        }
+
+        let (id, source) = match store.load_identity().await? {
+            IdentityLoad::Loaded(id) => (id, IdentitySource::Loaded),
+            IdentityLoad::Recovered(id) => (id, IdentitySource::Recovered),
+            IdentityLoad::Missing => {
+                let id = generate_identity(id_rng).ok_or(StoreError::Io)?;
+                store.save_identity(&id).await?;
+                (id, IdentitySource::Generated)
+            }
+            IdentityLoad::Incoherent { parked } => {
+                let id = generate_identity(id_rng).ok_or(StoreError::Io)?;
+                store.save_identity(&id).await?;
+                (id, IdentitySource::ReplacedIncoherent { parked })
+            }
+        };
+
+        // Default node name: the first 4 bytes of the public key.
+        if prefs.node_name[0] == 0 {
+            let k = id.identity().pub_key;
+            let mut name: String<9> = String::new();
+            let _ = fmt::Write::write_fmt(
+                &mut name,
+                format_args!("{:02X}{:02X}{:02X}{:02X}", k[0], k[1], k[2], k[3]),
+            );
+            prefs.node_name[..8].copy_from_slice(name.as_bytes());
+        }
+
+        let mut added_public = false;
+        {
+            let mut t = self.zc.inner_mut().tables();
+            let max_real = C - MAX_ANON_CONTACTS;
+            store
+                .load_contacts(|rec| {
+                    t.num_contacts() < max_real
+                        && t.load_contact(ContactInfo::from_record(&rec.to_bytes()))
+                })
+                .await?;
+            store
+                .load_channels(|idx, rec| {
+                    let i = usize::from(idx);
+                    if i >= CH {
+                        return false;
+                    }
+                    let d = ChannelDetails {
+                        channel: GroupChannel {
+                            hash: [0],
+                            secret: rec.secret,
+                        },
+                        name: rec.name,
+                    };
+                    t.set_channel(i, &d)
+                })
+                .await?;
+            if t.num_channels() == 0 {
+                t.add_channel_psk(b"Public", &PUBLIC_PSK);
+                added_public = true;
+            }
+        }
+        if added_public {
+            // First boot: persist the default channel now, as ZephCore does.
+            let t = self.zc.inner_mut().tables();
+            let channels = t.channels();
+            let n = channels.len();
+            store
+                .save_channels(|i| {
+                    let i = usize::from(i);
+                    (i < n).then(|| ChannelRecord {
+                        name: channels[i].name,
+                        secret: channels[i].channel.secret,
+                    })
+                })
+                .await
+                .ok();
+        }
+
+        let prefs = &self.zc.inner().handler().prefs;
+        apply_radio(prefs, sys);
+        sys.radio.set_rx_boosted_gain(prefs.rx_boost != 0);
+        // Duty-cycled RX honours `rx_dc` here (A1); the CAD read-back is not saved at boot.
+        boot_radio_policy(
+            &mut self.zc.inner_mut().handler_mut().prefs,
+            RoleKind::Companion,
+            &mut *sys.radio,
+        );
+        self.publish_tx_gate(sys);
+
+        let mut caps = cfg.cli_caps;
+        caps.role = CliRole::Companion;
+        let now = sys.env.ms.millis();
+        self.cfg = Slot::Full(*cfg);
+        self.caps = Slot::Full(caps);
+        self.zc.contention_mut().init_defaults();
+        self.mesh.start(id, now);
+        self.iter = ContactIter::NONE;
+        self.sign.clear();
+        self.key_export = ENABLE_PRIVATE_KEY_EXPORT;
+        self.key_import = ENABLE_PRIVATE_KEY_IMPORT;
+        self.staged_identity = None;
+        self.wake = Some(now);
+        self.housekeeping_at = now.wrapping_add(HOUSEKEEPING_INTERVAL_MS);
+        self.halt_pending = false;
+        self.power = PowerPolicy::new();
+        self.retry_at = None;
+        // Forward-only (decision 82); wall times before the build time count as a dead clock.
+        self.h().timesync = MeshTimeSync::new(true).with_build_epoch(cfg.build_epoch);
+        self.h().known_contacts = self.zc.inner_mut().tables().num_contacts();
+        Ok(BootReport {
+            identity: source,
+            prefs: prefs_load,
+        })
+    }
+}
+
+impl<R: Radio, const C: usize, const CH: usize> RoleInfo for CompanionRole<R, C, CH> {
+    const KIND: RoleKind = RoleKind::Companion;
+    fn identity(&self) -> &Identity {
+        self.mesh.self_id().identity()
+    }
+    fn prefs(&self) -> &NodePrefs {
+        &self.zc.inner().handler().prefs
+    }
+}
+
+impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH> {
+    fn on_event(&mut self, ev: MeshEvent, sys: &mut Sys<'_>) -> Effects {
+        let mut fx = Effects::NONE;
+
+        while let Some(e) = sys.link.take_event() {
+            // Every disconnect ends the session, even when a new client already replaced the
+            // old one: nothing of the old session (queued frames, dump, sync, sign) carries over.
+            if e == crate::link::LinkEvent::Disconnected {
+                self.session_cleanup();
+            }
+        }
+        self.note_step_time(sys);
+        self.gps_step(sys, &mut fx);
+        // After the step time is noted: an advert is stamped with it, and one stamped with a
+        // stale time can be a duplicate of the last.
+        // The on-screen UI's advert actions (the advert page and the five-tap shortcut).
+        if ev.contains(crate::ui::EV_ADVERT_FLOOD) {
+            self.send_self_advert(true, sys);
+        } else if ev.contains(crate::ui::EV_ADVERT_ZERO_HOP) {
+            self.send_self_advert(false, sys);
+        }
+        self.ui_requests(ev, sys, &mut fx);
+        let link_up = sys.link.is_connected();
+        let battery = sys.board.battery_mv().unwrap_or(0);
+        let temp = sys.board.mcu_temperature_c();
+        {
+            let h = self.h();
+            h.link_up = link_up;
+            h.battery_mv = battery;
+            h.temperature_c = temp;
+        }
+        self.flush(&mut *sys.link);
+
+        // A share or export whose advert the driver has read (or whose wait ran out).
+        if self.h().blob_io.ready(sys.env.ms.millis()) {
+            self.finish_blob_op(sys);
+            self.flush(&mut *sys.link);
+        }
+
+        // Commands; none is read while an earlier reply still waits for the link or a share
+        // or export still waits for its advert (replies stay in command order).
+        while self.h().out.is_empty() && self.h().blob_io.op() == BlobOp::None {
+            let Some(mut f) = sys.link.try_recv() else {
+                break;
+            };
+            if !f.is_empty() && !self.handle_frame(&f, sys, &mut fx) {
+                self.h().err(meshcore::companion::ERR_CODE_UNSUPPORTED_CMD);
+            }
+            f.zeroize();
+            self.flush(&mut *sys.link);
+        }
+
+        self.run_console(sys, &mut fx);
+        self.continue_iteration(&mut *sys.link);
+        self.poll_mesh(sys);
+        if self.run_remote_cli(sys, &mut fx) {
+            self.poll_mesh(sys);
+        }
+        let now = sys.env.ms.millis();
+        self.time_sync_tick(sys);
+        self.cad_step(sys, &mut fx);
+        self.power_step(now, sys, &mut fx);
+        self.timers(now, link_up, &mut fx);
+        self.flush(&mut *sys.link);
+        // Frames still waiting (or a dump in progress) with a client connected: come back once
+        // the link has had time to drain. The link has no TX-idle event.
+        let stalled = sys.link.is_connected() && (!self.h().out.is_empty() || self.iter.active);
+        self.retry_at = stalled.then(|| now.wrapping_add(LINK_RETRY_MS));
+
+        if !self.h().blob_puts.is_empty() {
+            fx.save |= SaveMask::BLOBS;
+        }
+
+        // From the halt request until the halt, every step flushes what became dirty.
+        if fx.reboot.is_some() || fx.power_off || fx.low_battery {
+            self.halt_pending = true;
+        }
+        if self.halt_pending {
+            fx.save |= self.take_dirty();
+        }
+        fx
+    }
+
+    fn ui_snapshot(&mut self, out: &mut crate::ui::UiSnap, rtc_now: u32) {
+        use crate::ui::{RECENT_N, RECENT_NAME, Recent};
+        self.zc.inner().handler().ui_fill(out, rtc_now);
+        let r = self.mesh.radio();
+        let st = r.stats();
+        out.has_radio_stats = true;
+        out.rx = st.recv;
+        out.tx = st.sent;
+        out.rx_err = st.recv_errors;
+        out.noise_floor = r.noise_floor();
+        // The RECENT_N most recently heard adverts, newest first (ZephCore `getRecentlyHeard`:
+        // the advert path table, by the time we heard them; an insertion into a fixed array).
+        let mut best: [(u32, usize); RECENT_N] = [(0, usize::MAX); RECENT_N];
+        let paths = self.zc.inner().handler().advert_paths();
+        for (i, a) in paths.iter().enumerate() {
+            if a.recv_timestamp == 0 {
+                continue;
+            }
+            let Some(slot) = best
+                .iter()
+                .position(|&(t, idx)| idx == usize::MAX || a.recv_timestamp > t)
+            else {
+                continue;
+            };
+            best.copy_within(slot..RECENT_N - 1, slot + 1);
+            best[slot] = (a.recv_timestamp, i);
+        }
+        out.recent_count = 0;
+        for &(t, idx) in &best {
+            let Some(a) = paths.get(idx) else {
+                break;
+            };
+            // ZephCore skips an empty name; the age is clamped to 0 if the clock went back.
+            if a.name[0] == 0 {
+                continue;
+            }
+            let mut r = Recent::default();
+            crate::ui::display_name(&a.name, &mut r.name[..RECENT_NAME - 1]);
+            r.age_s = rtc_now.saturating_sub(t);
+            out.recent[usize::from(out.recent_count)] = r;
+            out.recent_count += 1;
+        }
+    }
+
+    fn next_deadline(&self, now_ms: u32) -> Option<u32> {
+        let mut best: Option<u32> = None;
+        let mut note = |t: u32| {
+            let d = t.wrapping_sub(now_ms) as i32;
+            if best.is_none_or(|b| d < b.wrapping_sub(now_ms) as i32) {
+                best = Some(t);
+            }
+        };
+        if let Some(w) = self.wake {
+            note(w);
+        }
+        if let Some(ms) = self.mesh.ms_until_maintenance(&self.zc, now_ms) {
+            note(now_ms.wrapping_add(ms));
+        }
+        let h = self.zc.inner().handler();
+        if let Some(t) = h.dirty_contacts {
+            note(t);
+        }
+        if let Some(t) = h.dirty_channels {
+            note(t);
+        }
+        if let Some(t) = h.dirty_prefs {
+            note(t);
+        }
+        if !h.cli_queue.is_empty() {
+            note(now_ms);
+        }
+        if let Some(t) = self.retry_at {
+            note(t);
+        }
+        if h.contacts_retry.is_some()
+            || h.channels_retry.is_some()
+            || h.prefs_retry.is_some()
+            || h.full_notify
+        {
+            note(now_ms);
+        }
+        if let Some(t) = h.blob_io.deadline(now_ms) {
+            note(t);
+        }
+        if let Some(t) = self.time_sync_deadline(now_ms) {
+            note(t);
+        }
+        if h.link_up && !h.offline.is_empty() {
+            note(self.housekeeping_at);
+        }
+        if let Some(ms) = self.power.ms_until_next_check(now_ms) {
+            note(now_ms.wrapping_add(ms));
+        }
+        best
+    }
+}
+
+/// Backoff before a failed save is retried: long when the volume is full.
+fn retry_delay(e: StoreError) -> u32 {
+    if e == StoreError::NoSpace {
+        CONTACTS_RETRY_FULL_MS
+    } else {
+        CONTACTS_RETRY_MS
+    }
+}
+
+impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
+    /// Re-measures how many contacts the file can still be saved with. When the volume cannot
+    /// be measured, no contact is added beyond the ones held now (a stale larger limit could
+    /// accept contacts the file can no longer hold) until the next successful measurement.
+    async fn refresh_contacts_room<S: Storage>(&mut self, storage: &mut S) {
+        let r = storage.free_blocks(crate::datastore::paths::CONTACTS).await;
+        let h = self.h();
+        h.contacts_max = match r {
+            Ok(f) => f.map(|f| max_saveable_contacts(f.free, f.block_size)),
+            Err(_) => Some(h.known_contacts),
+        };
+    }
+
+    /// After a `contacts3` save: on a failure re-arm the lazy write (with a backoff) and, once
+    /// per failure episode, tell the app when the volume is full.
+    fn after_contacts_save(&mut self, r: Result<(), StoreError>) {
+        let h = self.h();
+        match r {
+            Ok(()) => {
+                h.contacts_retry = None;
+                h.full_notified = false;
+            }
+            Err(e) => {
+                let full = e == StoreError::NoSpace;
+                h.contacts_retry = Some(retry_delay(e));
+                if full && !h.full_notified {
+                    h.full_notified = true;
+                    h.full_notify = true;
+                }
+            }
+        }
+    }
+}
+
+impl<R: Radio, const C: usize, const CH: usize, S: Storage> Persist<S> for CompanionRole<R, C, CH> {
+    async fn save(&mut self, mask: SaveMask, storage: &mut S) -> Result<(), SaveFailed> {
+        let mut store = CompanionStore::new(&mut *storage, self.cfg.get().build);
+        let mut failed = SaveMask::NONE;
+        let mut first: Option<StoreError> = None;
+        let mut note = |bit: SaveMask, r: Result<(), StoreError>| {
+            if let Err(e) = r {
+                failed |= bit;
+                first.get_or_insert(e);
+            }
+        };
+
+        if mask.contains(SaveMask::PREFS) {
+            let r = store.save_prefs(&self.zc.inner().handler().prefs).await;
+            let r = r.map(|_| ());
+            self.h().prefs_retry = match r {
+                Ok(()) => None,
+                Err(e) => Some(retry_delay(e)),
+            };
+            let saved = r.is_ok();
+            note(SaveMask::PREFS, r);
+            // The preset is on flash: the volume no longer reads as never configured.
+            if saved && self.tx.marker_stale() && store.clear_radio_unset().await.is_ok() {
+                self.tx.marker_removed();
+            }
+        }
+        if mask.contains(SaveMask::CONTACTS) {
+            let t = self.zc.inner_mut().tables();
+            let contacts = t.contacts();
+            let r = store
+                .save_contacts(|i| {
+                    let c = contacts.get(usize::try_from(i).ok()?)?;
+                    Some(ContactRecord::from_bytes(&c.to_record()))
+                })
+                .await;
+            let outcome = r.map(|_| ());
+            self.after_contacts_save(outcome);
+            note(SaveMask::CONTACTS, outcome);
+        }
+        if mask.contains(SaveMask::CHANNELS) {
+            let t = self.zc.inner_mut().tables();
+            let channels = t.channels();
+            let r = store
+                .save_channels(|i| {
+                    let c = channels.get(usize::from(i))?;
+                    Some(ChannelRecord {
+                        name: c.name,
+                        secret: c.channel.secret,
+                    })
+                })
+                .await;
+            let r = r.map(|_| ());
+            self.h().channels_retry = match r {
+                Ok(()) => None,
+                Err(e) => Some(retry_delay(e)),
+            };
+            note(SaveMask::CHANNELS, r);
+        }
+        if mask.contains(SaveMask::BLOBS) {
+            let slots = self.cfg.get().adv_blob_slots;
+            let r = self
+                .zc
+                .inner_mut()
+                .handler_mut()
+                .blob_puts
+                .flush(store.storage(), slots)
+                .await;
+            note(SaveMask::BLOBS, r);
+        }
+        if mask.contains(SaveMask::IDENTITY)
+            && let Some(id) = &self.staged_identity
+        {
+            let r = store.save_identity(id).await;
+            if r.is_ok() {
+                self.staged_identity = None;
+            }
+            note(SaveMask::IDENTITY, r);
+        }
+        // Every file shares the volume: re-measure the room after any write.
+        if !mask.is_empty() {
+            self.refresh_contacts_room(storage).await;
+        }
+        match first {
+            None => Ok(()),
+            Some(error) => Err(SaveFailed { failed, error }),
+        }
+    }
+
+    async fn prime_storage(&mut self, storage: &mut S) {
+        self.refresh_contacts_room(storage).await;
+    }
+
+    /// Reads the stored advert the pending share/export needs and hands it to the handler; the
+    /// command completes on the next step. A missing file is "no advert", not an error.
+    async fn load_blob(&mut self, key: BlobKey, storage: &mut S) -> Result<(), StoreError> {
+        let found = blobs::get(storage, &key).await;
+        let io = &mut self.h().blob_io;
+        match &found {
+            Ok(rec) => io.finish_read(&key, rec.as_ref()),
+            // The command still has to be answered: as for an absent advert.
+            Err(_) => io.finish_read(&key, None),
+        }
+        found.map(|_| ())
+    }
+}

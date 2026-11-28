@@ -1,0 +1,5 @@
+[env]
+# em-app links littlefs's C code (littlefs2-sys) on bare-metal targets. No ARM libc is
+# installed: the wrapper adds shim headers (string.h, inttypes.h) and uses clang.
+CC_thumbv7em_none_eabihf = { value = "vendor/cshim/clang-thumb", relative = true }
+CC_thumbv8m_main_none_eabihf = { value = "vendor/cshim/clang-thumb", relative = true }

@@ -1,0 +1,4 @@
+@100 room: get role
+@200 room: room.post hello from the console
+@300 room: set repeat on
+@5000 room: get name

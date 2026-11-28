@@ -1,0 +1,5 @@
+#!/bin/sh
+# C compiler wrapper for the thumbv7em-none-eabihf firmware build: clang with
+# the shim headers in this directory (the machine has no ARM libc headers).
+here="$(cd "$(dirname "$0")" && pwd)"
+exec clang -isystem "$here" "$@"

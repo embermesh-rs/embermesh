@@ -1,0 +1,95 @@
+# fw-nrf
+
+EmberMesh firmware for the nRF52840 boards (Seeed XIAO nRF52840 + Wio-SX1262, Heltec Mesh Node T1, RAK3401 + RAK13302 1 W booster, LilyGo T-Echo) and the Seeed XIAO nRF54L15.
+A separate firmware workspace (targets `thumbv7em-none-eabihf` for the nRF52840, `thumbv8m.main-none-eabihf` for the nRF54L15), excluded from the embermesh
+workspace.
+
+| Path | What |
+|---|---|
+| `src/lib.rs` | `early_init`, `run` (the boot order), the `firmware!` macro, board and fault-console tasks |
+| `src/chip/` | The chip facade (`mod.rs`) and the code shared by every chip: flash bridge and regions, retained RAM, panic and halts, WDT, radio and BLE bring-up. `src/chip/nrf52/` is the nRF52840 half (interrupts, `soc` registers, MPSL/SDC parts, RNG, SAADC, MPU guard, USB `wired`, QSPI `ext`, GPS, displays, `layout`); `src/chip/nrf54l/` is the nRF54L15 half; exactly one chip feature (`nrf52840` or `nrf54l15`) must be on |
+| `src/pure/` | hardware-free logic (panic marker, reset text, battery math, flash windows, blink phase) |
+| `src/board.rs`, `src/boards/` | `BoardSpec`, `BoardDef`, `NrfBoard`, LED task; one module per board (`xiao_nrf52840`, `heltec_t1`, `rak3401_1w`, `lilygo_techo`, `xiao_nrf54l15`; pins checked against the ZephCore devicetrees) |
+| `src/bin/` | one binary per board and role, plus `bringup` (HIL-0, dev only) |
+| `build.rs` | per-binary `memory.x` (app start 0x27000 XIAO, 0x26000 T1 and RAK3401 1 W, end 0xD0000; 24 KB stack at the top of RAM), version, build date and epoch |
+| `build-uf2.sh` | builds `out/<bin>.{elf,bin,uf2}` for the nRF52840 images and `out/<bin>.{elf,hex}` for the nRF54L15 images, checks the load range, prints the size report |
+| `tools/` | nRF54L15 SWD tools (`nrf54-{backup,flash,recover}.sh`, `elf-guard.py`, `words2bin.py`) and their tests; see `docs/flashing.md` |
+| `host-tests/` | host-side unit tests of `src/pure` |
+
+```sh
+./build-uf2.sh [--bringup] [--p256-selftest] [--bringup-nrf54] [--p256-selftest-nrf54]   # images and the size report (17 nRF52840 UF2 images plus 5 nRF54L15 ELF/hex images)
+ONLY="xiao_nrf52840_companion" ./build-uf2.sh   # build only the named images
+cargo build --release          # all binaries
+# Lints. `--all-targets` and `--all-features` do not work here: the lib and the bins have no test
+# targets (they only build for the chip), and `nrf52840` and `nrf54l15` cannot be on together
+# (chip/mod.rs refuses it). Use one feature set per chip:
+cargo clippy --lib --bins -- -D warnings                                   # nRF52840 (default features)
+cargo clippy --lib --bins --features p256-selftest -- -D warnings
+cargo clippy --lib --bins --features display,gps,button-debug,dev-stats -- -D warnings   # T1 extras
+cargo clippy --lib --bins --features epd,dev-stats -- -D warnings                          # T-Echo extras
+cargo clippy --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
+    --features nrf54l15,uart-companion,debug-awake -- -D warnings        # nRF54L15
+# from the embermesh root, not fw-nrf (fw-nrf/.cargo is the nightly thumb config):
+#   cargo test --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu
+```
+
+Toolchain (D153-D155): the firmware builds on the pinned nightly of `rust-toolchain.toml` (rust-src,
+llvm-tools, thumbv7em-none-eabihf). `.cargo/config.toml` adds, for release builds only,
+`-Zlocation-detail=none`, `-Zfmt-debug=none` (`{:?}` prints nothing), `panic = "immediate-abort"` and
+build-std (`core`, `alloc`, `optimize_for_size`); the release profile has no debug info. A release panic is
+a `udf` trap, which the HardFault handler records as `fault`; the MPSL assert, the SDC fault, a failed bond
+erase and a failed entropy source record their own label first (`embermesh_fault_hook`, D154). Debug
+builds keep the panic message. The host crates stay on stable.
+
+Cargo features: `nrf52840` (default, the only chip) and `dev-stats` (periodic stack high-water log
+line). `display` (T1 companion only, enabled by `build-uf2.sh`) adds the ST7735S driver and UI (D120).
+`button-debug` (implies `display`; never in shipped images) logs raw button edges and gestures and
+streams a trace on a second USB CDC port (D125, D126). `p256-selftest` is built only by
+`./build-uf2.sh --p256-selftest` (D95). `hang-test` is TEST ONLY and never in a shipped image (`build-uf2.sh` does not enable it): the
+console gets `hang` (wedges the mesh loop; the 30 s watchdog resets) and `panic`, to exercise the
+boot-loop detection (D93) on hardware.
+
+## Log levels and flash size
+
+- Release companion images are built with the `quiet-logs` feature (`log/release_max_level_off`, D133:
+  every record, WARN and ERROR included, is compiled out; nothing user-visible reads companion logs, and
+  fault/boot-reason reporting does not go through `log`; about 36 KB saved):
+  records below WARN are compiled out (about 15 KiB). Repeaters keep INFO for the USB console.
+  `release_max_level_*` only applies when `debug_assertions` are off, so `cargo build` (dev) keeps
+  every log.
+- `VERBOSE=1 ./build-uf2.sh` builds release images with the `verbose-logs` feature instead: all
+  records compiled in and the DEBUG level at run time. Use it for a companion with full logs, since
+  a plain debug companion does not fit the slot. Do not enable both features.
+
+- Companion release images are also built `--no-default-features --features nrf52840,quiet-logs`:
+  the default feature `stack-logs` (the `log` features of trouble-host, nrf-sdc and nrf-mpsl) is off
+  there, about 0.6 KB per image. Companion logs are not routed to USB, so nothing readable is lost;
+  repeaters and plain `cargo build` keep `stack-logs`. (Compiling out WARN and ERROR too would save
+  about 36 KB per companion; not done: it removes every companion diagnostic from release builds.)
+
+## Size targets
+
+`build-uf2.sh` prints each image's flash use (its ELF load range) and warns above the image's target;
+CI fails the job on any `WARN` line. Targets: companion 560 KiB, repeater 450 KiB, room server and
+sensor 360 KiB, KISS 240 KiB. The table `image_target_kib` at the top of `build-uf2.sh` overrides
+the role target for one image: `heltec_t1_companion` (display driver, UI and GPS task) has 600 KiB
+(D131). Above 640 KiB the script fails for every image. RAM: companions need 16 KiB, servers 64 KiB
+free below the stack.
+
+## GPS page (Heltec T1, features `display` and `gps`)
+
+`display::connect_gps()` (called when the display task is spawned) registers `em_app::gps` with the
+UI. The GPS page shows on/off, state (searching, fix, standby), satellites, last fix age, next search,
+position (4 decimals) and UTC (to the minute). A long press on the page or four taps switch the
+receiver through `em_app::gps::set_on`, and the choice is saved in the prefs. The UI redraws when the
+published state changes; position and time are cut to what the page shows, so a jittering fix does
+not redraw every second.
+
+## RAK3401 + RAK13302 1 W (`rak3401_1w_{repeater,companion}`)
+
+Pins, rails and the TX power rule are in `src/boards/rak3401_1w.rs`. The SX1262 drives a ~1 W PA, so
+the board's `max_power_dbm` is 22 (ZephCore's value) and `set tx` refuses more. P0.09/P0.10 (BUSY,
+DIO1) need `UICR.NFCPINS` = 0; the firmware programs it once if needed (no erase). The factory
+firmware may leave the board running its Arduino app: send a 1200-baud touch, then flash over the
+bootloader's serial DFU (`adafruit-nrfutil dfu serial`, `--sd-req 0xB6`), since the bootloader
+shows no UF2 drive in that mode.

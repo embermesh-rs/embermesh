@@ -1,0 +1,8 @@
+# PING (SETHARDWARE 0x17), GET_IDENTITY (0x01), a DATA frame, a stray FEND.
+@100 :kiss_send k 06 17
+@200 :kiss_recv k
+@300 :kiss_send k 06 01
+@400 :kiss_recv k
+@500 :kiss_send k 00 0102030405060708090a0b0c0d0e0f10
+@600 :console_bytes k c0
+@9000 :kiss_recv k

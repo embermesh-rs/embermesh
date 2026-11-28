@@ -1,0 +1,1399 @@
+//! The companion's chat handler (`CompanionMesh`'s `BaseChatMesh` overrides): what the mesh
+//! hooks do, and the state they share with the protocol dispatch (prefs, the frame outbox, the
+//! offline message queue, the ACK and advert-path tables, pending requests).
+
+use core::fmt;
+
+use heapless::{Deque, Vec};
+use zeroize::Zeroize;
+
+use meshcore::advert::{ADV_TYPE_CHAT, ADV_TYPE_REPEATER, ADV_TYPE_ROOM, ADV_TYPE_SENSOR};
+use meshcore::chat::{
+    ChatCtx, ChatHandler, ContactInfo, MAX_TEXT_LEN, OUT_PATH_UNKNOWN, RESP_SERVER_LOGIN_OK,
+    default_on_contact_path_recv,
+};
+use meshcore::companion::{
+    AUTO_ADD_CHAT, AUTO_ADD_OVERWRITE_OLDEST, AUTO_ADD_REPEATER, AUTO_ADD_ROOM_SERVER,
+    AUTO_ADD_SENSOR, ChannelDataRecv, ChannelMsg, ContactFrame, ContactMsg,
+    MAX_CHANNEL_DATA_LENGTH, PUSH_CODE_ADVERT, PUSH_CODE_BINARY_RESPONSE,
+    PUSH_CODE_CONTACT_DELETED, PUSH_CODE_CONTACTS_FULL, PUSH_CODE_CONTROL_DATA,
+    PUSH_CODE_LOG_RX_DATA, PUSH_CODE_LOGIN_FAIL, PUSH_CODE_LOGIN_SUCCESS, PUSH_CODE_MSG_WAITING,
+    PUSH_CODE_NEW_ADVERT, PUSH_CODE_PATH_DISCOVERY_RESPONSE, PUSH_CODE_PATH_UPDATED,
+    PUSH_CODE_RAW_DATA, PUSH_CODE_SEND_CONFIRMED, PUSH_CODE_STATUS_RESPONSE,
+    PUSH_CODE_TELEMETRY_RESPONSE, PUSH_CODE_TRACE_DATA, path_byte_len, strzcpy,
+};
+use meshcore::consts::{
+    MAX_FRAME_SIZE, MAX_PACKET_PAYLOAD, MAX_PATH_SIZE, PAYLOAD_TYPE_RESPONSE, PUB_KEY_SIZE,
+};
+use meshcore::identity::{GroupChannel, Identity};
+use meshcore::lpp::CayenneLpp;
+use meshcore::mesh::{MeshCtx, MeshHandler};
+use meshcore::packet::Packet;
+use meshcore::pool::PacketHandle;
+use meshcore::transport_key::{TRANSPORT_KEY_SIZE, TransportKey};
+use meshcore::txt::{
+    TXT_TYPE_CLI_COMMAND, TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, TXT_TYPE_SIGNED_PLAIN,
+};
+
+use super::blobs::{BlobIo, PutQueue};
+use crate::cli::offgrid::offgrid_active;
+use crate::ext::timesync::MeshTimeSync;
+use crate::link::Frame;
+use crate::policy::{ZcConfigSource, ZcPolicyConfig};
+use crate::prefs::NodePrefs;
+
+/// Offline message queue depth (`CONFIG_ZEPHCORE_OFFLINE_QUEUE_SIZE`, Kconfig default 256).
+pub const OFFLINE_QUEUE_SIZE: usize = 256;
+/// Bytes one queued message keeps: a whole frame, as upstream (ZephCore cuts at 172, which
+/// truncates a maximum-length v3 message; DECISIONS 56).
+pub const QUEUED_FRAME_MAX: usize = MAX_FRAME_SIZE;
+/// Pending-ACK table size (`ACK_TABLE_SIZE`).
+pub const ACK_TABLE_SIZE: usize = 16;
+/// Recently heard advert paths (`ADVERT_PATH_TABLE_SIZE`).
+pub const ADVERT_PATH_TABLE_SIZE: usize = 16;
+/// Frames waiting for the link (replies held while it is busy, and pushes).
+pub const OUT_QUEUE_SIZE: usize = 8;
+/// Remote CLI commands queued for the role (P3-ROLES-DESIGN).
+pub const REMOTE_CLI_QUEUE: usize = 4;
+/// Contacts whose last remote CLI timestamp is remembered (replay protection, RAM only).
+pub const CLI_REPLAY_SLOTS: usize = 16;
+/// `LAZY_WRITE_DELAY_MS`: a substantive contact or channel change is written this long after
+/// the last one.
+pub const LAZY_WRITE_DELAY_MS: u32 = 5000;
+/// `LAZY_WRITE_LIVENESS_MS`: a re-advert of a known contact is written within this.
+pub const LAZY_WRITE_LIVENESS_MS: u32 = 3_600_000;
+/// Retry of a failed `contacts3` save: after a device error.
+pub const CONTACTS_RETRY_MS: u32 = 60_000;
+/// Retry of a `contacts3` save that failed with no space: nothing changes until the table does
+/// (any change re-arms sooner), so only a slow probe, to spare the flash.
+pub const CONTACTS_RETRY_FULL_MS: u32 = 600_000;
+
+/// `REQ_TYPE_GET_TELEMETRY_DATA`.
+pub const REQ_TYPE_GET_TELEMETRY_DATA: u8 = 0x03;
+/// `TELEM_PERM_BASE`: battery.
+pub const TELEM_PERM_BASE: u8 = 0x01;
+/// `TELEM_PERM_LOCATION`.
+pub const TELEM_PERM_LOCATION: u8 = crate::gps::TELEM_PERM_LOCATION;
+/// `TELEM_PERM_ENVIRONMENT`.
+pub const TELEM_PERM_ENVIRONMENT: u8 = 0x04;
+/// `TELEM_MODE_ALLOW_FLAGS`.
+const TELEM_MODE_ALLOW_FLAGS: u8 = 1;
+/// `TELEM_MODE_ALLOW_ALL`.
+const TELEM_MODE_ALLOW_ALL: u8 = 2;
+/// `TELEM_CHANNEL_SELF`: LPP channel of this device.
+const TELEM_CHANNEL_SELF: u8 = 1;
+
+/// Converts an SNR in dB to the protocol's `int8` quarter-dB (`(int8_t)(snr * 4)`).
+pub(crate) fn snr_x4(snr: f32) -> u8 {
+    (snr * 4.0) as i8 as u8
+}
+
+/// True once `now` is at or past `t` on the wrapping clock.
+pub(crate) fn is_due(now: u32, t: u32) -> bool {
+    (now.wrapping_sub(t) as i32) >= 0
+}
+
+// ---- offline message queue --------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct QueuedFrame {
+    len: u8,
+    buf: [u8; QUEUED_FRAME_MAX],
+}
+
+impl QueuedFrame {
+    const EMPTY: Self = Self {
+        len: 0,
+        buf: [0; QUEUED_FRAME_MAX],
+    };
+
+    fn bytes(&self) -> &[u8] {
+        &self.buf[..usize::from(self.len)]
+    }
+}
+
+/// Messages waiting for the app (`_offline_queue`): a ring; when full the oldest channel
+/// message goes first, else the oldest message.
+pub struct OfflineQueue {
+    q: [QueuedFrame; OFFLINE_QUEUE_SIZE],
+    head: usize,
+    count: usize,
+    /// Messages ever pushed since boot (the UI notices new ones by this).
+    total: u32,
+}
+
+impl fmt::Debug for OfflineQueue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OfflineQueue")
+            .field("count", &self.count)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `isChannelMessage`.
+fn is_channel_message(b: &[u8]) -> bool {
+    use meshcore::companion::{
+        RESP_CODE_CHANNEL_DATA_RECV, RESP_CODE_CHANNEL_MSG_RECV, RESP_CODE_CHANNEL_MSG_RECV_V3,
+    };
+    matches!(
+        b.first(),
+        Some(
+            &(RESP_CODE_CHANNEL_MSG_RECV_V3
+                | RESP_CODE_CHANNEL_MSG_RECV
+                | RESP_CODE_CHANNEL_DATA_RECV)
+        )
+    )
+}
+
+impl OfflineQueue {
+    pub(crate) const fn new() -> Self {
+        Self {
+            q: [QueuedFrame::EMPTY; OFFLINE_QUEUE_SIZE],
+            head: 0,
+            count: 0,
+            total: 0,
+        }
+    }
+
+    /// Queued messages.
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Messages ever pushed since boot.
+    pub(crate) fn total(&self) -> u32 {
+        self.total
+    }
+
+    /// Whether the newest waiting message is a channel message (`None` if the queue is empty).
+    pub(crate) fn newest_is_channel(&self) -> Option<bool> {
+        (self.count > 0).then(|| is_channel_message(self.q[self.slot(self.count - 1)].bytes()))
+    }
+
+    /// Whether nothing is queued.
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn slot(&self, i: usize) -> usize {
+        (self.head + i) % OFFLINE_QUEUE_SIZE
+    }
+
+    /// `addToOfflineQueue`. When full, the oldest channel message goes, else the oldest
+    /// message. With `keep_head` (the app was handed the head and has not confirmed it) the head
+    /// is never the one evicted, so the next confirm drops the message actually delivered.
+    pub(crate) fn push(&mut self, data: &[u8], keep_head: bool) {
+        if self.count >= OFFLINE_QUEUE_SIZE {
+            let first = usize::from(keep_head);
+            let victim = (first..self.count)
+                .find(|&i| is_channel_message(self.q[self.slot(i)].bytes()))
+                .unwrap_or(first);
+            self.remove_at(victim);
+        }
+        let n = data.len().min(QUEUED_FRAME_MAX);
+        let t = self.slot(self.count);
+        self.q[t].buf[..n].copy_from_slice(&data[..n]);
+        self.q[t].len = n as u8; // at most QUEUED_FRAME_MAX
+        self.count += 1;
+        self.total = self.total.wrapping_add(1);
+    }
+
+    /// Removes the `i`th message (0 = oldest), keeping the order of the rest.
+    fn remove_at(&mut self, i: usize) {
+        if i >= self.count {
+            return;
+        }
+        if i == 0 {
+            self.q[self.head].buf.zeroize();
+            self.head = (self.head + 1) % OFFLINE_QUEUE_SIZE;
+        } else {
+            for j in i..self.count - 1 {
+                let (to, from) = (self.slot(j), self.slot(j + 1));
+                self.q[to] = self.q[from];
+            }
+            let last = self.slot(self.count - 1);
+            self.q[last].buf.zeroize();
+        }
+        self.count -= 1;
+    }
+
+    /// `peekOfflineMessage`: the oldest message, left in the queue.
+    pub(crate) fn peek(&self) -> Option<&[u8]> {
+        (self.count > 0).then(|| self.q[self.head].bytes())
+    }
+
+    /// `confirmOfflineMessage`: drops the oldest message.
+    pub(crate) fn confirm(&mut self) {
+        if self.count == 0 {
+            return;
+        }
+        self.q[self.head].buf.zeroize();
+        self.head = (self.head + 1) % OFFLINE_QUEUE_SIZE;
+        self.count -= 1;
+    }
+}
+
+// ---- small tables -----------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default)]
+struct AckEntry {
+    expected: u32,
+    sent_time: u32,
+    pub_key: [u8; PUB_KEY_SIZE],
+    active: bool,
+}
+
+impl AckEntry {
+    const EMPTY: Self = Self {
+        expected: 0,
+        sent_time: 0,
+        pub_key: [0; PUB_KEY_SIZE],
+        active: false,
+    };
+}
+
+/// A recently heard advert's path (`AdvertPath`).
+#[derive(Clone, Copy, Debug)]
+pub struct AdvertPathEntry {
+    /// First 7 bytes of the public key.
+    pub pubkey_prefix: [u8; 7],
+    /// Encoded path length.
+    pub path_len: u8,
+    /// Name, NUL padded.
+    pub name: [u8; 32],
+    /// When it was heard (RTC seconds); 0 = empty slot.
+    pub recv_timestamp: u32,
+    /// Path bytes.
+    pub path: [u8; MAX_PATH_SIZE],
+}
+
+impl AdvertPathEntry {
+    pub(crate) const EMPTY: Self = Self {
+        pubkey_prefix: [0; 7],
+        path_len: 0,
+        name: [0; 32],
+        recv_timestamp: 0,
+        path: [0; MAX_PATH_SIZE],
+    };
+}
+
+/// A remote CLI command waiting to run after the mesh poll.
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteCli {
+    pub(crate) pub_key: [u8; PUB_KEY_SIZE],
+    pub(crate) sender_ts: u32,
+    pub(crate) text: Vec<u8, MAX_TEXT_LEN>,
+}
+
+/// Requests whose answers are matched in `onContactResponse` (`_pending_*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PendingReqs {
+    pub(crate) login: u32,
+    pub(crate) status: u32,
+    pub(crate) telemetry: u32,
+    pub(crate) discovery: u32,
+    pub(crate) req: u32,
+}
+
+impl PendingReqs {
+    const NONE: Self = Self {
+        login: 0,
+        status: 0,
+        telemetry: 0,
+        discovery: 0,
+        req: 0,
+    };
+}
+
+/// The companion's `BaseChatMesh` side.
+pub struct CompanionHandler {
+    /// The live prefs.
+    pub(crate) prefs: NodePrefs,
+    /// A client is connected; pushes are dropped otherwise.
+    pub(crate) link_up: bool,
+    /// Frames for the link, oldest first.
+    pub(crate) out: Deque<Frame, OUT_QUEUE_SIZE>,
+    pub(crate) offline: OfflineQueue,
+    /// The last peeked offline message is not yet acknowledged by the app.
+    pub(crate) sync_pending: bool,
+    acks: [AckEntry; ACK_TABLE_SIZE],
+    pub(crate) advert_paths: [AdvertPathEntry; ADVERT_PATH_TABLE_SIZE],
+    /// `adv_blobs` puts waiting for [`SaveMask::BLOBS`](crate::effects::SaveMask::BLOBS) (decision 57).
+    pub(crate) blob_puts: PutQueue,
+    /// The pending share/export and the advert read for it.
+    pub(crate) blob_io: BlobIo,
+    /// Wall-clock seconds at the start of the current step (the timestamp of a blob put).
+    pub(crate) now_secs: u32,
+    /// Mesh time sync, fed by the advert hook (decision 73).
+    pub(crate) timesync: MeshTimeSync,
+    /// Uptime milliseconds at the start of the current step, for the sync's samples.
+    pub(crate) now_ms: u32,
+    pub(crate) pending: PendingReqs,
+    /// Protocol version the app announced in `CMD_DEVICE_QUERY`.
+    pub(crate) app_target_ver: u8,
+    /// `_send_scope`: an all-zero key means the default scope.
+    pub(crate) send_scope: TransportKey,
+    pub(crate) send_scope_force_unscoped: bool,
+    /// RSSI of the last frame received (`getLastRSSI`), from `log_rx_raw`.
+    pub(crate) last_rssi: f32,
+    /// Board readings taken at the start of each step, for telemetry.
+    pub(crate) battery_mv: u16,
+    pub(crate) temperature_c: Option<f32>,
+    /// The GPS's last known position (`gps_get_last_known_position`) while the GPS is on, for
+    /// telemetry: latitude and longitude in degrees, altitude in metres.
+    pub(crate) gps_have: bool,
+    pub(crate) gps_lat: f32,
+    pub(crate) gps_lon: f32,
+    pub(crate) gps_alt_m: f32,
+    /// A telemetry request that asked for the location wants a fresher fix next time.
+    pub(crate) gps_fresh: bool,
+    pub(crate) cli_queue: Deque<RemoteCli, REMOTE_CLI_QUEUE>,
+    /// Last remote CLI timestamp run per contact: `(key prefix, sender_ts, use stamp)`.
+    cli_last_ts: [([u8; 8], u32, u32); CLI_REPLAY_SLOTS],
+    cli_clock: u32,
+    /// Lazy-write deadlines (`_dirty_*_expiry`), wrapping ms.
+    pub(crate) dirty_contacts: Option<u32>,
+    pub(crate) dirty_channels: Option<u32>,
+    /// A `prefs.json` save failed: retry at this deadline (prefs have no lazy write of their own).
+    pub(crate) dirty_prefs: Option<u32>,
+    /// What last set the clock, for the on-screen clock tag, and the clock then (UNIX seconds).
+    time_tag: crate::ui::TimeTag,
+    time_tag_at: u32,
+    /// A channels or prefs save failed: re-arm the write after this many ms.
+    pub(crate) channels_retry: Option<u32>,
+    pub(crate) prefs_retry: Option<u32>,
+    /// Most contacts the contacts file can still be rewritten with (`None`: no limit known).
+    pub(crate) contacts_max: Option<usize>,
+    /// A `contacts3` save failed: re-arm the lazy write after this many ms.
+    pub(crate) contacts_retry: Option<u32>,
+    /// Send `PUSH_CODE_CONTACTS_FULL` on the next step (a save failed with no space).
+    pub(crate) full_notify: bool,
+    /// The current failure episode was already notified.
+    pub(crate) full_notified: bool,
+    /// An advert was refused for lack of room; the discovery hook adds the push.
+    full_pending: core::cell::Cell<bool>,
+    /// Contact count before the current poll, to tell an added contact from a re-advert.
+    pub(crate) known_contacts: usize,
+    overwrote: bool,
+    pub(crate) last_msgwait_ms: u32,
+    pub(crate) last_sync_req_ms: u32,
+    /// `_vcontact_hold_msgwait`: no MSG_WAITING re-prompt from `CMD_APP_START` until the first
+    /// sync completes or the deadline passes.
+    pub(crate) hold_msgwait: bool,
+    pub(crate) hold_expiry: Option<u32>,
+    /// A contact dump is streaming (re-prompts would interleave with it).
+    pub(crate) iter_active: bool,
+}
+
+impl fmt::Debug for CompanionHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompanionHandler")
+            .field("link_up", &self.link_up)
+            .field("out", &self.out.len())
+            .field("offline", &self.offline)
+            .field("app_target_ver", &self.app_target_ver)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CompanionHandler {
+    /// A handler with all-zero prefs and empty tables: every byte zero, so it can sit in `.bss`
+    /// (P4-DESIGN section 3). The role's boot loads the real prefs.
+    pub(crate) const fn blank() -> Self {
+        Self::new(NodePrefs::BLANK)
+    }
+
+    /// A handler over `prefs` with empty tables.
+    pub(crate) const fn new(prefs: NodePrefs) -> Self {
+        Self {
+            prefs,
+            link_up: false,
+            out: Deque::new(),
+            offline: OfflineQueue::new(),
+            sync_pending: false,
+            acks: [AckEntry::EMPTY; ACK_TABLE_SIZE],
+            advert_paths: [AdvertPathEntry::EMPTY; ADVERT_PATH_TABLE_SIZE],
+            blob_puts: PutQueue::new(),
+            blob_io: BlobIo::new(),
+            now_secs: 0,
+            // All zero; the role's boot makes it forward-only (companion) and sets the epoch.
+            timesync: MeshTimeSync::new(false),
+            now_ms: 0,
+            pending: PendingReqs::NONE,
+            app_target_ver: 0,
+            send_scope: TransportKey {
+                key: [0; TRANSPORT_KEY_SIZE],
+            },
+            send_scope_force_unscoped: false,
+            last_rssi: 0.0,
+            battery_mv: 0,
+            temperature_c: None,
+            gps_have: false,
+            gps_lat: 0.0,
+            gps_lon: 0.0,
+            gps_alt_m: 0.0,
+            gps_fresh: false,
+            cli_queue: Deque::new(),
+            cli_last_ts: [([0; 8], 0, 0); CLI_REPLAY_SLOTS],
+            cli_clock: 0,
+            dirty_contacts: None,
+            contacts_max: None,
+            contacts_retry: None,
+            full_notify: false,
+            full_notified: false,
+            full_pending: core::cell::Cell::new(false),
+            dirty_channels: None,
+            dirty_prefs: None,
+            time_tag: crate::ui::TimeTag::Local,
+            time_tag_at: 0,
+            channels_retry: None,
+            prefs_retry: None,
+            known_contacts: 0,
+            overwrote: false,
+            last_msgwait_ms: 0,
+            last_sync_req_ms: 0,
+            hold_msgwait: false,
+            hold_expiry: None,
+            iter_active: false,
+        }
+    }
+
+    /// The live prefs.
+    pub fn prefs(&self) -> &NodePrefs {
+        &self.prefs
+    }
+
+    /// Records what set the clock (`rtc_now`: the clock after the set).
+    pub(crate) fn note_time_source(&mut self, tag: crate::ui::TimeTag, rtc_now: u32) {
+        self.time_tag = tag;
+        self.time_tag_at = rtc_now;
+    }
+
+    /// Fills the message fields, the link flag and the clock tag of a UI snapshot.
+    pub(crate) fn ui_fill(&self, out: &mut crate::ui::UiSnap, rtc_now: u32) {
+        use crate::ui::{MsgKind, TIME_TAG_FRESH_S};
+        // An outside sync shows only while it is fresh; after that the clock is local.
+        out.time_tag = if rtc_now.wrapping_sub(self.time_tag_at) <= TIME_TAG_FRESH_S {
+            self.time_tag
+        } else {
+            crate::ui::TimeTag::Local
+        };
+        out.unread = u16::try_from(self.offline.len()).unwrap_or(u16::MAX);
+        out.queued_total = self.offline.total();
+        out.newest = match self.offline.newest_is_channel() {
+            None => MsgKind::None,
+            Some(true) => MsgKind::Channel,
+            Some(false) => MsgKind::Contact,
+        };
+        out.app_connected = self.link_up;
+    }
+
+    /// Messages waiting for the app.
+    pub fn offline_queue_len(&self) -> usize {
+        self.offline.len()
+    }
+
+    // ---- frames to the app --------------------------------------------------------------
+
+    /// Queues a reply (`writeFrame`). False when nobody is connected or the outbox is full; the
+    /// caller then retries or gives up as ZephCore does.
+    pub(crate) fn reply(&mut self, frame: &[u8]) -> bool {
+        if !self.link_up || frame.is_empty() || frame.len() > MAX_FRAME_SIZE {
+            return false;
+        }
+        match Frame::from_slice(frame) {
+            Ok(f) => self.out.push_back(f).is_ok(),
+            Err(_) => false,
+        }
+    }
+
+    /// Queues a push (`sendPush`): lossy, only while an app is listening; data past one frame
+    /// is cut.
+    pub(crate) fn push(&mut self, frame: &[u8]) {
+        let n = frame.len().min(MAX_FRAME_SIZE);
+        self.reply(&frame[..n]);
+    }
+
+    pub(crate) fn ok(&mut self) {
+        self.reply(&[meshcore::companion::RESP_CODE_OK]);
+    }
+
+    pub(crate) fn err(&mut self, code: u8) {
+        self.reply(&[meshcore::companion::RESP_CODE_ERR, code]);
+    }
+
+    /// Drops every frame not yet handed to the link, wiping them.
+    pub(crate) fn clear_out(&mut self) {
+        while let Some(mut f) = self.out.pop_front() {
+            f.zeroize();
+        }
+    }
+
+    /// `pushMsgWaiting`.
+    pub(crate) fn push_msg_waiting(&mut self, now: u32) {
+        self.last_msgwait_ms = now;
+        self.push(&[PUSH_CODE_MSG_WAITING]);
+    }
+
+    /// `vcontactMsgWaitHeld` without the v-contact: a live dump or the post-APP_START latch.
+    pub(crate) fn msg_wait_held(&mut self, now: u32) -> bool {
+        if self.iter_active {
+            return true;
+        }
+        if !self.hold_msgwait {
+            return false;
+        }
+        if let Some(t) = self.hold_expiry
+            && is_due(now, t)
+        {
+            self.hold_msgwait = false;
+            self.hold_expiry = None;
+            return false;
+        }
+        true
+    }
+
+    // ---- lazy writes --------------------------------------------------------------------
+
+    /// `markContactsDirty`.
+    pub(crate) fn mark_contacts_dirty(&mut self, now: u32, substantive: bool) {
+        if substantive {
+            self.dirty_contacts = Some(now.wrapping_add(LAZY_WRITE_DELAY_MS));
+        } else if self.dirty_contacts.is_none() {
+            self.dirty_contacts = Some(now.wrapping_add(LAZY_WRITE_LIVENESS_MS));
+        }
+    }
+
+    /// Drops a room refusal no discovery hook consumed (start of each poll).
+    pub(crate) fn clear_full_pending(&self) {
+        self.full_pending.set(false);
+    }
+
+    /// Whether the contacts file could still be saved with `count + 1` contacts.
+    pub(crate) fn contacts_room(&self, count: usize) -> bool {
+        self.contacts_max.is_none_or(|m| count < m)
+    }
+
+    /// `markChannelsDirty`.
+    pub(crate) fn mark_channels_dirty(&mut self, now: u32) {
+        self.dirty_channels = Some(now.wrapping_add(LAZY_WRITE_DELAY_MS));
+    }
+
+    // ---- ACKs ---------------------------------------------------------------------------
+
+    /// `addPendingAck`: a free slot, else the one waiting longest.
+    pub(crate) fn add_pending_ack(&mut self, expected: u32, pub_key: [u8; PUB_KEY_SIZE], now: u32) {
+        let idx = match self.acks.iter().position(|a| !a.active) {
+            Some(i) => i,
+            None => {
+                let mut idx = 0;
+                for i in 1..ACK_TABLE_SIZE {
+                    if (self.acks[i]
+                        .sent_time
+                        .wrapping_sub(self.acks[idx].sent_time) as i32)
+                        < 0
+                    {
+                        idx = i;
+                    }
+                }
+                idx
+            }
+        };
+        self.acks[idx] = AckEntry {
+            expected,
+            sent_time: now,
+            pub_key,
+            active: true,
+        };
+    }
+
+    fn find_and_remove_ack(&mut self, ack: u32) -> Option<AckEntry> {
+        let e = self
+            .acks
+            .iter_mut()
+            .find(|a| a.active && a.expected == ack)?;
+        e.active = false;
+        Some(*e)
+    }
+
+    // ---- remote CLI replay ----------------------------------------------------------------
+
+    /// Whether a remote CLI command from `key` stamped `ts` is new: later than the last one run
+    /// from that contact. Timestamp 0 is never accepted (the CLI reads it as local).
+    pub(crate) fn cli_ts_fresh(&self, key: &[u8; PUB_KEY_SIZE], ts: u32) -> bool {
+        ts != 0
+            && self
+                .cli_last_ts
+                .iter()
+                .find(|e| e.2 != 0 && e.0 == key[..8])
+                .is_none_or(|e| ts > e.1)
+    }
+
+    /// Records that a command stamped `ts` from `key` ran. When the table is full the least
+    /// recently used contact is forgotten.
+    pub(crate) fn note_cli_ts(&mut self, key: &[u8; PUB_KEY_SIZE], ts: u32) {
+        self.cli_clock = self.cli_clock.wrapping_add(1).max(1);
+        let clock = self.cli_clock;
+        let i = self
+            .cli_last_ts
+            .iter()
+            .position(|e| e.2 != 0 && e.0 == key[..8])
+            .or_else(|| self.cli_last_ts.iter().position(|e| e.2 == 0))
+            .or_else(|| {
+                (0..CLI_REPLAY_SLOTS).max_by_key(|&i| clock.wrapping_sub(self.cli_last_ts[i].2))
+            })
+            .unwrap_or(0);
+        let mut prefix = [0u8; 8];
+        prefix.copy_from_slice(&key[..8]);
+        self.cli_last_ts[i] = (prefix, ts, clock);
+    }
+
+    // ---- advert paths -------------------------------------------------------------------
+
+    /// The advert path table (what `getRecentlyHeard` scans).
+    pub(crate) fn advert_paths(&self) -> &[AdvertPathEntry] {
+        &self.advert_paths
+    }
+
+    /// `findAdvertPath`.
+    pub(crate) fn find_advert_path(&self, prefix: &[u8]) -> Option<&AdvertPathEntry> {
+        let n = prefix.len().min(7);
+        self.advert_paths
+            .iter()
+            .find(|a| a.recv_timestamp != 0 && a.pubkey_prefix[..n] == prefix[..n])
+    }
+
+    // ---- sending ------------------------------------------------------------------------
+
+    /// `sendFloodScoped(TransportKey)`: unscoped for a null key, else with its transport code.
+    pub(crate) fn send_flood_with_scope(
+        &self,
+        ctx: &mut MeshCtx<'_>,
+        scope: &TransportKey,
+        pkt: PacketHandle,
+        delay_ms: u32,
+    ) {
+        let hash_size = self.prefs.path_hash_mode.wrapping_add(1);
+        if scope.is_null() {
+            ctx.send_flood(pkt, None, delay_ms, hash_size);
+        } else {
+            let code = scope.calc_packet_code(ctx.packet(&pkt));
+            ctx.send_flood(pkt, Some([code, 0]), delay_ms, hash_size);
+        }
+    }
+
+    /// The default-scope key from the prefs.
+    pub(crate) fn default_scope(&self) -> TransportKey {
+        TransportKey {
+            key: self.prefs.default_scope_key,
+        }
+    }
+
+    /// `sendFloodScopedDefault`.
+    fn send_flood_scoped_default(&self, ctx: &mut MeshCtx<'_>, pkt: PacketHandle, delay_ms: u32) {
+        let scope = if self.send_scope_force_unscoped {
+            TransportKey::default()
+        } else if self.send_scope.is_null() {
+            self.default_scope()
+        } else {
+            self.send_scope
+        };
+        self.send_flood_with_scope(ctx, &scope, pkt, delay_ms);
+    }
+
+    // ---- messages -----------------------------------------------------------------------
+
+    /// `queueMessage`.
+    fn queue_message(
+        &mut self,
+        contact: &ContactInfo,
+        txt_type: u8,
+        pkt: &Packet,
+        sender_timestamp: u32,
+        extra: &[u8],
+        text: &[u8],
+    ) {
+        let mut data = [0u8; MAX_FRAME_SIZE];
+        let ne = extra.len().min(data.len());
+        data[..ne].copy_from_slice(&extra[..ne]);
+        let nt = text.len().min(data.len() - ne);
+        data[ne..ne + nt].copy_from_slice(&text[..nt]);
+        let mut prefix = [0u8; 6];
+        prefix.copy_from_slice(&contact.id.pub_key[..6]);
+        let msg = ContactMsg {
+            v3: self.app_target_ver >= 3,
+            snr_x4: snr_x4(pkt.snr()) as i8,
+            sender_prefix: prefix,
+            path_len: if pkt.is_route_flood() {
+                pkt.path_len
+            } else {
+                OUT_PATH_UNKNOWN
+            },
+            txt_type,
+            timestamp: sender_timestamp,
+            data: &data[..ne + nt],
+        };
+        let mut frame = [0u8; MAX_FRAME_SIZE];
+        if let Some(n) = msg.encode(&mut frame) {
+            self.offline.push(&frame[..n], self.sync_pending);
+        }
+    }
+
+    /// `appendSelfTelemetry`: battery, the GPS position (a real fix only, with
+    /// `TELEM_PERM_LOCATION`), then the MCU temperature. A location request also asks for a
+    /// fresher fix, so the next one is current.
+    pub(crate) fn self_telemetry(&mut self, permissions: u8, out: &mut [u8]) -> usize {
+        let mut lpp = CayenneLpp::<{ MAX_PACKET_PAYLOAD - 4 }>::new();
+        let _ = lpp.add_voltage(TELEM_CHANNEL_SELF, f32::from(self.battery_mv) / 1000.0);
+        if permissions & TELEM_PERM_LOCATION != 0 {
+            if self.gps_have {
+                let _ = lpp.add_gps(
+                    TELEM_CHANNEL_SELF,
+                    self.gps_lat,
+                    self.gps_lon,
+                    self.gps_alt_m,
+                );
+            }
+            self.gps_fresh = true;
+        }
+        if let Some(t) = self.temperature_c
+            && !t.is_nan()
+        {
+            let _ = lpp.add_temperature(TELEM_CHANNEL_SELF, t);
+        }
+        let b = lpp.as_bytes();
+        let n = b.len().min(out.len());
+        out[..n].copy_from_slice(&b[..n]);
+        n
+    }
+
+    /// Pushes `code, 0, data` truncated to `cap` bytes in all (`rsp[128]` / `MAX_FRAME_SIZE`).
+    fn push_prefixed(&mut self, code: u8, head: &[u8], data: &[u8], cap: usize) {
+        let mut rsp = [0u8; MAX_FRAME_SIZE];
+        rsp[0] = code;
+        rsp[1] = 0;
+        let mut i = 2;
+        rsp[i..i + head.len()].copy_from_slice(head);
+        i += head.len();
+        let n = data.len().min(cap.min(MAX_FRAME_SIZE) - i);
+        rsp[i..i + n].copy_from_slice(&data[..n]);
+        i += n;
+        self.push(&rsp[..i]);
+    }
+}
+
+impl ZcConfigSource for CompanionHandler {
+    fn zc_config(&self) -> ZcPolicyConfig {
+        ZcPolicyConfig::from_prefs(&self.prefs, Some((20, 150)))
+    }
+}
+
+impl MeshHandler for CompanionHandler {
+    fn allow_packet_forward(&mut self, _ctx: &mut MeshCtx<'_>, _p: &Packet) -> bool {
+        offgrid_active(&self.prefs)
+    }
+
+    fn extra_ack_transmit_count(&self) -> u8 {
+        self.prefs.multi_acks
+    }
+
+    fn log_rx_raw(&mut self, snr: f32, rssi: f32, raw: &[u8]) {
+        self.last_rssi = rssi;
+        if raw.len() + 3 > MAX_FRAME_SIZE {
+            return;
+        }
+        let mut buf = [0u8; MAX_FRAME_SIZE];
+        buf[0] = PUSH_CODE_LOG_RX_DATA;
+        buf[1] = snr_x4(snr);
+        buf[2] = rssi as i8 as u8;
+        buf[3..3 + raw.len()].copy_from_slice(raw);
+        self.push(&buf[..3 + raw.len()]);
+    }
+
+    fn on_trace_recv(
+        &mut self,
+        _ctx: &mut MeshCtx<'_>,
+        p: &Packet,
+        tag: u32,
+        auth: u32,
+        flags: u8,
+        snrs: &[u8],
+        hashes: &[u8],
+    ) {
+        let path_len = hashes.len().min(usize::from(u8::MAX));
+        let path_sz = flags & 0x03;
+        let n_snr = path_len >> path_sz;
+        if 12 + path_len + n_snr + 1 > MAX_FRAME_SIZE {
+            return;
+        }
+        let mut buf = [0u8; MAX_FRAME_SIZE];
+        buf[0] = PUSH_CODE_TRACE_DATA;
+        buf[2] = path_len as u8;
+        buf[3] = flags;
+        buf[4..8].copy_from_slice(&tag.to_le_bytes());
+        buf[8..12].copy_from_slice(&auth.to_le_bytes());
+        let mut i = 12;
+        buf[i..i + path_len].copy_from_slice(&hashes[..path_len]);
+        i += path_len;
+        for k in 0..n_snr {
+            buf[i] = snrs.get(k).copied().unwrap_or(0);
+            i += 1;
+        }
+        buf[i] = snr_x4(p.snr());
+        i += 1;
+        self.push(&buf[..i]);
+    }
+
+    fn on_control_data_recv(&mut self, _ctx: &mut MeshCtx<'_>, p: &Packet) {
+        let pl = usize::from(p.payload_len).min(p.payload.len());
+        if pl + 4 > MAX_FRAME_SIZE {
+            return;
+        }
+        let mut buf = [0u8; MAX_FRAME_SIZE];
+        buf[0] = PUSH_CODE_CONTROL_DATA;
+        buf[1] = snr_x4(p.snr());
+        buf[2] = self.last_rssi as i8 as u8;
+        buf[3] = p.path_len;
+        buf[4..4 + pl].copy_from_slice(&p.payload[..pl]);
+        self.push(&buf[..4 + pl]);
+    }
+
+    fn on_raw_data_recv(&mut self, _ctx: &mut MeshCtx<'_>, p: &Packet) {
+        let pl = usize::from(p.payload_len).min(p.payload.len());
+        if pl + 4 > MAX_FRAME_SIZE {
+            return;
+        }
+        let mut buf = [0u8; MAX_FRAME_SIZE];
+        buf[0] = PUSH_CODE_RAW_DATA;
+        buf[1] = snr_x4(p.snr());
+        buf[2] = self.last_rssi as i8 as u8;
+        buf[3] = 0xFF;
+        buf[4..4 + pl].copy_from_slice(&p.payload[..pl]);
+        self.push(&buf[..4 + pl]);
+    }
+}
+
+impl ChatHandler for CompanionHandler {
+    fn is_auto_add_enabled(&self) -> bool {
+        self.prefs.manual_add_contacts & 1 == 0
+    }
+
+    fn should_auto_add_contact_type(&self, adv_type: u8) -> bool {
+        let wanted = if self.prefs.manual_add_contacts & 1 == 0 {
+            true
+        } else {
+            let bit = match adv_type {
+                ADV_TYPE_CHAT => AUTO_ADD_CHAT,
+                ADV_TYPE_REPEATER => AUTO_ADD_REPEATER,
+                ADV_TYPE_ROOM => AUTO_ADD_ROOM_SERVER,
+                ADV_TYPE_SENSOR => AUTO_ADD_SENSOR,
+                _ => return false,
+            };
+            self.prefs.autoadd_config & bit != 0
+        };
+        if wanted && !self.contacts_room(self.known_contacts) {
+            // Not added: the file could no longer be saved. The discovery hook that follows
+            // tells the app, as for a full table.
+            self.full_pending.set(true);
+            return false;
+        }
+        wanted
+    }
+
+    fn on_contacts_full(&mut self, _ctx: &mut ChatCtx<'_, '_>) {
+        self.push(&[PUSH_CODE_CONTACTS_FULL]);
+    }
+
+    fn should_overwrite_when_full(&self) -> bool {
+        self.prefs.autoadd_config & AUTO_ADD_OVERWRITE_OLDEST != 0
+    }
+
+    fn auto_add_max_hops(&self) -> u8 {
+        self.prefs.autoadd_max_hops
+    }
+
+    fn on_contact_overwrite(&mut self, _ctx: &mut ChatCtx<'_, '_>, pub_key: &[u8; PUB_KEY_SIZE]) {
+        // `deleteBlobByKey` is a stub in ZephCore: the slot is reused by a later advert.
+        self.overwrote = true;
+        let mut buf = [0u8; 1 + PUB_KEY_SIZE];
+        buf[0] = PUSH_CODE_CONTACT_DELETED;
+        buf[1..].copy_from_slice(pub_key);
+        self.push(&buf);
+    }
+
+    /// `not_added` is the trait's `is_new` argument: true when the advert was heard but the
+    /// contact was not added (filtered, too many hops, no room), false for an added or updated one.
+    fn on_discovered_contact(
+        &mut self,
+        ctx: &mut ChatCtx<'_, '_>,
+        contact: &ContactInfo,
+        not_added: bool,
+        path_len: u8,
+        path: &[u8],
+    ) {
+        // The refusal flag belongs to this one advert: taken here whatever the outcome, so it
+        // cannot fire for a later one.
+        let refused_for_room = self.full_pending.take();
+        let now = ctx.mesh().millis();
+        if not_added && refused_for_room {
+            self.push(&[PUSH_CODE_CONTACTS_FULL]);
+        }
+        if !not_added {
+            // An added contact (the table grew, or a slot was overwritten) is written on the
+            // short deadline; a re-advert of a known one on the long one.
+            let count = ctx.contacts().len();
+            let substantive = count > self.known_contacts || self.overwrote;
+            self.known_contacts = count;
+            self.overwrote = false;
+            self.mark_contacts_dirty(now, substantive);
+        }
+
+        if let Some(bl) = path_byte_len(path_len)
+            && let Some(src) = path.get(..bl)
+        {
+            let mut pick = 0;
+            let mut oldest = u32::MAX;
+            for (i, a) in self.advert_paths.iter().enumerate() {
+                if a.pubkey_prefix == contact.id.pub_key[..7] {
+                    pick = i;
+                    break;
+                }
+                if a.recv_timestamp < oldest {
+                    oldest = a.recv_timestamp;
+                    pick = i;
+                }
+            }
+            let ts = ctx.mesh().rtc().now();
+            let ap = &mut self.advert_paths[pick];
+            ap.pubkey_prefix.copy_from_slice(&contact.id.pub_key[..7]);
+            ap.name = contact.name;
+            ap.recv_timestamp = ts;
+            ap.path[..bl].copy_from_slice(src);
+            ap.path_len = path_len;
+        }
+
+        if not_added {
+            let f = contact_frame(PUSH_CODE_NEW_ADVERT, contact);
+            let mut buf = [0u8; ContactFrame::LEN];
+            if let Some(n) = f.encode(&mut buf) {
+                self.push(&buf[..n]);
+            }
+        } else {
+            let mut buf = [0u8; 1 + PUB_KEY_SIZE];
+            buf[0] = PUSH_CODE_ADVERT;
+            buf[1..].copy_from_slice(&contact.id.pub_key);
+            self.push(&buf);
+        }
+    }
+
+    fn process_ack(&mut self, ctx: &mut ChatCtx<'_, '_>, data: &[u8; 4]) -> Option<usize> {
+        let ack = u32::from_le_bytes(*data);
+        if let Some(e) = self.find_and_remove_ack(ack) {
+            // Confirmed to the app even if the contact was deleted meanwhile (upstream).
+            let now = ctx.mesh().millis();
+            let mut buf = [0u8; 9];
+            buf[0] = PUSH_CODE_SEND_CONFIRMED;
+            buf[1..5].copy_from_slice(data);
+            buf[5..9].copy_from_slice(&now.wrapping_sub(e.sent_time).to_le_bytes());
+            self.push(&buf);
+            return ctx.tables().contact_index(&e.pub_key, PUB_KEY_SIZE);
+        }
+        ctx.check_connections_ack(data)
+    }
+
+    fn on_contact_path_updated(&mut self, ctx: &mut ChatCtx<'_, '_>, contact: &ContactInfo) {
+        let now = ctx.mesh().millis();
+        self.mark_contacts_dirty(now, true);
+        let mut buf = [0u8; 1 + PUB_KEY_SIZE];
+        buf[0] = PUSH_CODE_PATH_UPDATED;
+        buf[1..].copy_from_slice(&contact.id.pub_key);
+        self.push(&buf);
+    }
+
+    fn on_contact_path_recv(
+        &mut self,
+        ctx: &mut ChatCtx<'_, '_>,
+        from: &ContactInfo,
+        in_path: &[u8],
+        in_path_len: u8,
+        out_path: &[u8],
+        out_path_len: u8,
+        extra_type: u8,
+        extra: &[u8],
+    ) -> bool {
+        if extra_type == PAYLOAD_TYPE_RESPONSE
+            && extra.len() > 4
+            && u32::from_le_bytes([extra[0], extra[1], extra[2], extra[3]])
+                == self.pending.discovery
+        {
+            self.pending.discovery = 0;
+            if let (Some(ob), Some(ib)) = (path_byte_len(out_path_len), path_byte_len(in_path_len))
+                && let (Some(op), Some(ip)) = (out_path.get(..ob), in_path.get(..ib))
+            {
+                let mut rsp = [0u8; MAX_FRAME_SIZE];
+                rsp[0] = PUSH_CODE_PATH_DISCOVERY_RESPONSE;
+                rsp[2..8].copy_from_slice(&from.id.pub_key[..6]);
+                let mut i = 8;
+                rsp[i] = out_path_len;
+                i += 1;
+                rsp[i..i + ob].copy_from_slice(op);
+                i += ob;
+                rsp[i] = in_path_len;
+                i += 1;
+                rsp[i..i + ib].copy_from_slice(ip);
+                i += ib;
+                self.push(&rsp[..i.min(MAX_FRAME_SIZE)]);
+            }
+            return false; // no reciprocal path
+        }
+        default_on_contact_path_recv(
+            self,
+            ctx,
+            from,
+            in_path,
+            in_path_len,
+            out_path,
+            out_path_len,
+            extra_type,
+            extra,
+        )
+    }
+
+    fn on_message_recv(
+        &mut self,
+        ctx: &mut ChatCtx<'_, '_>,
+        contact: &ContactInfo,
+        pkt: &Packet,
+        sender_timestamp: u32,
+        text: &[u8],
+    ) {
+        ctx.mark_connection_active(contact);
+        self.queue_message(contact, TXT_TYPE_PLAIN, pkt, sender_timestamp, &[], text);
+        let now = ctx.mesh().millis();
+        self.push_msg_waiting(now);
+    }
+
+    fn on_command_data_recv(
+        &mut self,
+        ctx: &mut ChatCtx<'_, '_>,
+        contact: &ContactInfo,
+        pkt: &Packet,
+        sender_timestamp: u32,
+        text: &[u8],
+    ) {
+        ctx.mark_connection_active(contact);
+        self.queue_message(contact, TXT_TYPE_CLI_DATA, pkt, sender_timestamp, &[], text);
+        let now = ctx.mesh().millis();
+        self.push_msg_waiting(now);
+    }
+
+    fn on_cli_command_recv(
+        &mut self,
+        ctx: &mut ChatCtx<'_, '_>,
+        contact: &ContactInfo,
+        pkt: &Packet,
+        sender_timestamp: u32,
+        text: &[u8],
+        _reply: &mut Vec<u8, MAX_TEXT_LEN>,
+    ) {
+        ctx.mark_connection_active(contact);
+        if contact.is_remote_cli_allowed() {
+            // Timestamp 0 would run as a local command; an old one is a replay. Both are dropped.
+            if !self.cli_ts_fresh(&contact.id.pub_key, sender_timestamp) {
+                return;
+            }
+            // Run after the poll, where the CLI can reach the board and the radio; the reply is
+            // sent from there.
+            let mut t: Vec<u8, MAX_TEXT_LEN> = Vec::new();
+            let n = text.len().min(MAX_TEXT_LEN);
+            let _ = t.extend_from_slice(&text[..n]);
+            let _ = self.cli_queue.push_back(RemoteCli {
+                pub_key: contact.id.pub_key,
+                sender_ts: sender_timestamp,
+                text: t,
+            });
+        } else {
+            self.queue_message(
+                contact,
+                TXT_TYPE_CLI_COMMAND,
+                pkt,
+                sender_timestamp,
+                &[],
+                text,
+            );
+            let now = ctx.mesh().millis();
+            self.push_msg_waiting(now);
+        }
+    }
+
+    fn on_signed_message_recv(
+        &mut self,
+        ctx: &mut ChatCtx<'_, '_>,
+        contact: &ContactInfo,
+        pkt: &Packet,
+        sender_timestamp: u32,
+        sender_prefix: &[u8; 4],
+        text: &[u8],
+    ) {
+        ctx.mark_connection_active(contact);
+        let now = ctx.mesh().millis();
+        self.mark_contacts_dirty(now, true);
+        self.queue_message(
+            contact,
+            TXT_TYPE_SIGNED_PLAIN,
+            pkt,
+            sender_timestamp,
+            sender_prefix,
+            text,
+        );
+        self.push_msg_waiting(now);
+    }
+
+    fn calc_flood_timeout_millis_for(&self, pkt_airtime_millis: u32) -> u32 {
+        500 + (16.0f32 * pkt_airtime_millis as f32) as u32
+    }
+
+    fn calc_direct_timeout_millis_for(&self, pkt_airtime_millis: u32, path_len: u8) -> u32 {
+        let hops = f32::from((path_len & 63) + 1);
+        500 + ((pkt_airtime_millis as f32 * 6.0 + 250.0) * hops) as u32
+    }
+
+    fn on_send_timeout(&mut self, _ctx: &mut ChatCtx<'_, '_>) {}
+
+    fn on_channel_message_recv(
+        &mut self,
+        ctx: &mut ChatCtx<'_, '_>,
+        channel: &GroupChannel,
+        pkt: &Packet,
+        timestamp: u32,
+        text: &[u8],
+    ) {
+        let idx = ctx
+            .tables()
+            .find_channel_idx(channel)
+            .map_or(0xFF, |i| i as u8);
+        let msg = ChannelMsg {
+            v3: self.app_target_ver >= 3,
+            snr_x4: snr_x4(pkt.snr()) as i8,
+            channel_idx: idx,
+            path_len: if pkt.is_route_flood() {
+                pkt.path_len
+            } else {
+                OUT_PATH_UNKNOWN
+            },
+            txt_type: TXT_TYPE_PLAIN,
+            timestamp,
+            text,
+        };
+        let mut frame = [0u8; MAX_FRAME_SIZE];
+        if let Some(n) = msg.encode(&mut frame) {
+            self.offline.push(&frame[..n], self.sync_pending);
+        }
+        let now = ctx.mesh().millis();
+        self.push_msg_waiting(now);
+    }
+
+    fn on_channel_data_recv(
+        &mut self,
+        ctx: &mut ChatCtx<'_, '_>,
+        channel: &GroupChannel,
+        pkt: &Packet,
+        data_type: u16,
+        data: &[u8],
+    ) {
+        if data.len() > MAX_CHANNEL_DATA_LENGTH {
+            return;
+        }
+        let idx = ctx
+            .tables()
+            .find_channel_idx(channel)
+            .map_or(0xFF, |i| i as u8);
+        let msg = ChannelDataRecv {
+            snr_x4: snr_x4(pkt.snr()) as i8,
+            channel_idx: idx,
+            path_len: if pkt.is_route_flood() {
+                pkt.path_len
+            } else {
+                OUT_PATH_UNKNOWN
+            },
+            data_type,
+            data,
+        };
+        let mut frame = [0u8; MAX_FRAME_SIZE];
+        if let Some(n) = msg.encode(&mut frame) {
+            self.offline.push(&frame[..n], self.sync_pending);
+        }
+        let now = ctx.mesh().millis();
+        self.push_msg_waiting(now);
+    }
+
+    fn on_contact_request(
+        &mut self,
+        _ctx: &mut ChatCtx<'_, '_>,
+        contact: &ContactInfo,
+        sender_timestamp: u32,
+        data: &[u8],
+        reply: &mut [u8],
+    ) -> usize {
+        if data.first() != Some(&REQ_TYPE_GET_TELEMETRY_DATA) || reply.len() < 4 {
+            return 0;
+        }
+        let cp = contact.flags >> 1; // LSB is the favourite bit
+        let p = &self.prefs;
+        let mut perms = match p.telemetry_mode_base {
+            TELEM_MODE_ALLOW_ALL => TELEM_PERM_BASE,
+            TELEM_MODE_ALLOW_FLAGS => cp & TELEM_PERM_BASE,
+            _ => 0,
+        };
+        perms |= match p.telemetry_mode_loc {
+            TELEM_MODE_ALLOW_ALL => TELEM_PERM_LOCATION,
+            TELEM_MODE_ALLOW_FLAGS => cp & TELEM_PERM_LOCATION,
+            _ => 0,
+        };
+        perms |= match p.telemetry_mode_env {
+            TELEM_MODE_ALLOW_ALL => TELEM_PERM_ENVIRONMENT,
+            TELEM_MODE_ALLOW_FLAGS => cp & TELEM_PERM_ENVIRONMENT,
+            _ => 0,
+        };
+        if let Some(&mask) = data.get(1) {
+            perms &= !mask; // the first reserved byte is an inverse mask
+        }
+        if perms & TELEM_PERM_BASE == 0 {
+            return 0;
+        }
+        reply[..4].copy_from_slice(&sender_timestamp.to_le_bytes());
+        4 + self.self_telemetry(perms, &mut reply[4..])
+    }
+
+    fn on_contact_response(
+        &mut self,
+        ctx: &mut ChatCtx<'_, '_>,
+        contact: &ContactInfo,
+        data: &[u8],
+    ) {
+        let len = data.len().min(usize::from(u8::MAX)); // upstream's length is a uint8_t
+        let data = &data[..len];
+        if len < 4 {
+            return;
+        }
+        let tag = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        let key_prefix = u32::from_le_bytes([
+            contact.id.pub_key[0],
+            contact.id.pub_key[1],
+            contact.id.pub_key[2],
+            contact.id.pub_key[3],
+        ]);
+        let prefix6 = &contact.id.pub_key[..6];
+
+        if self.pending.login != 0 && self.pending.login == key_prefix {
+            self.pending.login = 0;
+            let mut rsp = [0u8; 16];
+            let n = if len > 4 && data[4..].starts_with(b"OK") {
+                rsp[0] = PUSH_CODE_LOGIN_SUCCESS;
+                rsp[1] = 0; // legacy: not admin
+                rsp[2..8].copy_from_slice(prefix6);
+                8
+            } else if len > 4 && data[4] == RESP_SERVER_LOGIN_OK {
+                if len > 5 {
+                    let keep_alive_secs = u16::from(data[5]) * 16;
+                    if keep_alive_secs > 0 {
+                        ctx.start_connection(contact, keep_alive_secs);
+                    }
+                }
+                rsp[0] = PUSH_CODE_LOGIN_SUCCESS;
+                rsp[1] = if len > 6 { data[6] } else { 0 };
+                rsp[2..8].copy_from_slice(prefix6);
+                rsp[8..12].copy_from_slice(&tag.to_le_bytes());
+                rsp[12] = if len > 7 { data[7] } else { 0 };
+                rsp[13] = if len > 12 { data[12] } else { 0 };
+                14
+            } else {
+                rsp[0] = PUSH_CODE_LOGIN_FAIL;
+                rsp[2..8].copy_from_slice(prefix6);
+                8
+            };
+            self.push(&rsp[..n]);
+            return;
+        }
+
+        if self.pending.status != 0 && len > 4 && self.pending.status == key_prefix {
+            self.pending.status = 0;
+            self.push_prefixed(PUSH_CODE_STATUS_RESPONSE, prefix6, &data[4..], 128);
+            return;
+        }
+
+        if len > 4 && tag == self.pending.telemetry {
+            self.pending.telemetry = 0;
+            self.push_prefixed(PUSH_CODE_TELEMETRY_RESPONSE, prefix6, &data[4..], 128);
+            return;
+        }
+
+        if len > 4 && tag == self.pending.req {
+            self.pending.req = 0;
+            self.push_prefixed(
+                PUSH_CODE_BINARY_RESPONSE,
+                &tag.to_le_bytes(),
+                &data[4..],
+                MAX_FRAME_SIZE,
+            );
+            return;
+        }
+
+        // An unmatched response (e.g. pushed telemetry): tag and payload as they are.
+        self.push_prefixed(PUSH_CODE_BINARY_RESPONSE, &[], data, MAX_FRAME_SIZE);
+    }
+
+    fn send_flood_scoped_contact(
+        &mut self,
+        ctx: &mut MeshCtx<'_>,
+        _recipient: &ContactInfo,
+        pkt: PacketHandle,
+        delay_ms: u32,
+    ) {
+        self.send_flood_scoped_default(ctx, pkt, delay_ms);
+    }
+
+    fn send_flood_scoped_channel(
+        &mut self,
+        ctx: &mut MeshCtx<'_>,
+        _channel: &GroupChannel,
+        pkt: PacketHandle,
+        delay_ms: u32,
+    ) {
+        self.send_flood_scoped_default(ctx, pkt, delay_ms);
+    }
+
+    /// Serves the advert the driver read for the pending share/export (`getBlobByKey`); the
+    /// flash is never read from a mesh hook.
+    fn get_blob_by_key(&mut self, key: &[u8], dest: &mut [u8]) -> usize {
+        self.blob_io.serve(key, dest)
+    }
+
+    /// Queues the advert for the next [`SaveMask::BLOBS`](crate::effects::SaveMask::BLOBS) write (`putBlobByKey`), stamped now.
+    fn put_blob_by_key(&mut self, key: &[u8], src: &[u8]) -> bool {
+        let now = self.now_secs;
+        self.blob_puts.push(key, src, now)
+    }
+
+    fn on_advert_time_sample(&mut self, id: &Identity, timestamp: u32, hops: u8) {
+        let now = self.now_ms;
+        self.timesync.note_advert(&id.pub_key, timestamp, hops, now);
+    }
+}
+
+/// `serializeContact` as a frame with `code`.
+pub(crate) fn contact_frame(code: u8, c: &ContactInfo) -> ContactFrame {
+    ContactFrame {
+        code,
+        pub_key: c.id.pub_key,
+        adv_type: c.adv_type,
+        flags: c.flags,
+        out_path_len: c.out_path_len,
+        out_path: c.out_path,
+        name: strzcpy::<32>(&c.name),
+        last_advert_timestamp: c.last_advert_timestamp,
+        gps_lat: c.gps_lat,
+        gps_lon: c.gps_lon,
+        lastmod: c.lastmod,
+    }
+}

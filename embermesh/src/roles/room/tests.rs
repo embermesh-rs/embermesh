@@ -1,0 +1,1803 @@
+//! Room server tests: one node over `QueueRadio`, scripted clients, the testkit doubles and
+//! `RamStorage`. Every wire expectation comes from ZephCore `app/RoomServerMesh.cpp`.
+
+use std::boxed::Box;
+use std::vec;
+use std::vec::Vec;
+
+use meshcore::acl::{OUT_PATH_UNKNOWN, PERM_ACL_ADMIN, PERM_ACL_GUEST, PERM_ACL_READ_WRITE};
+use meshcore::advert::{ADV_TYPE_REPEATER, ADV_TYPE_ROOM, AdvertDataBuilder};
+use meshcore::consts::*;
+use meshcore::crypto::{encrypt_then_mac, mac_then_decrypt, sha256_into};
+use meshcore::dispatcher::Env;
+use meshcore::identity::{Identity, LocalIdentity};
+use meshcore::packet::Packet;
+use meshcore::rng::{CryptoRng, Rng};
+use meshcore::txt::{TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, TXT_TYPE_SIGNED_PLAIN};
+
+use super::*;
+use crate::board::{Board, TelemetryLpp};
+use crate::cli::CliCaps;
+use crate::prefs::{BuildDefaults, set_cstr};
+use crate::roles::server::ct_eq;
+use crate::storage::ram::{RamStorage, block_on};
+use crate::testkit::{FakeBoard, ManualRtc, QueueRadio, Rig, XorShiftRng};
+
+type Rd = QueueRadio<32>;
+type Store = RamStorage<12, 6144>;
+
+const T0_RTC: u32 = 1_700_000_000;
+
+struct TestCrypto(XorShiftRng);
+impl Rng for TestCrypto {
+    fn fill_bytes(&mut self, d: &mut [u8]) {
+        self.0.fill_bytes(d);
+    }
+}
+impl CryptoRng for TestCrypto {}
+
+fn cfg() -> BootCfg {
+    BootCfg {
+        firmware_version: "1.18.2-zephcore",
+        build_date: "2026 Nov 24",
+        manufacturer: "Seeed Xiao nRF52840",
+        build: BuildDefaults::default(),
+        cli_caps: CliCaps::repeater(),
+        build_epoch: 0,
+        adv_blob_slots: 20,
+    }
+}
+
+/// A board that records the permission mask it was asked for and adds a channel-2 reading.
+#[derive(Default)]
+struct SensorBoard {
+    inner: FakeBoard,
+    masks: Vec<u8>,
+}
+
+impl Board for SensorBoard {
+    fn manufacturer(&self) -> &str {
+        self.inner.manufacturer()
+    }
+    fn battery_mv(&mut self) -> Option<u16> {
+        self.inner.battery_mv()
+    }
+    fn mcu_temperature_c(&mut self) -> Option<f32> {
+        self.inner.mcu_temperature_c()
+    }
+    fn external_powered(&mut self) -> Option<bool> {
+        self.inner.external_powered()
+    }
+    fn gps(&self) -> Option<&dyn crate::gps::GpsLink> {
+        self.inner.gps()
+    }
+    fn query_sensors(&mut self, perm_mask: u8, out: &mut TelemetryLpp) -> bool {
+        self.masks.push(perm_mask);
+        out.add_temperature(2, 20.0).is_ok()
+    }
+}
+
+/// One room server with its doubles; `t` is the millisecond clock.
+struct Room {
+    role: RoomServerRole<Rd>,
+    rig: Rig,
+    board: SensorBoard,
+    store: Store,
+    t: u32,
+    /// `(time, frame)` of every transmission.
+    air: Vec<(u32, Vec<u8>)>,
+    /// Every non-empty effect the role returned, with its time.
+    fx: Vec<(u32, Effects)>,
+}
+
+impl Room {
+    fn boot_on(seed: u64, store: Store) -> (Box<Self>, BootReport) {
+        Self::boot_epoch(seed, store, 0)
+    }
+
+    /// Boots with a nonzero `trusted` as a platform whose retained clock survived a warm reset would:
+    /// the replay floor is anchored to `T0_RTC` (zero: no anchor, no floor).
+    fn boot_epoch(seed: u64, mut store: Store, trusted: u32) -> (Box<Self>, BootReport) {
+        let mut rig = Rig::new();
+        rig.rtc = ManualRtc(T0_RTC);
+        rig.rng = XorShiftRng(seed);
+        let (mut role, rep) = {
+            let mut sys = rig.sys();
+            block_on(RoomServerRole::boot(
+                QueueRadio::new(),
+                &mut store,
+                &cfg(),
+                &mut sys,
+                &mut TestCrypto(XorShiftRng(seed)),
+            ))
+            .expect("boot")
+        };
+        if trusted != 0 {
+            role.trust_clock(T0_RTC, 0);
+        }
+        let room = Box::new(Self {
+            role,
+            rig,
+            board: SensorBoard::default(),
+            store,
+            t: 0,
+            air: Vec::new(),
+            fx: Vec::new(),
+        });
+        (room, rep)
+    }
+
+    fn new(seed: u64) -> Box<Self> {
+        Self::boot_on(seed, Store::new()).0
+    }
+
+    fn rep(&self) -> Identity {
+        *self.role.identity()
+    }
+
+    fn handler(&mut self) -> &mut RoomMesh {
+        self.role.zc.inner_mut()
+    }
+
+    fn tick(&mut self) {
+        self.t += 1;
+        self.rig.clock.set(self.t);
+        let fx = {
+            let mut sys = crate::role::Sys {
+                env: Env {
+                    ms: &self.rig.clock,
+                    rtc: &mut self.rig.rtc,
+                    rng: &mut self.rig.rng,
+                },
+                link: &mut self.rig.link,
+                console: &mut self.rig.console,
+                board: &mut self.board,
+                radio: &mut self.rig.radio,
+            };
+            self.role.on_event(MeshEvent::TIMER, &mut sys)
+        };
+        if !fx.is_none() {
+            self.fx.push((self.t, fx));
+        }
+        while let Some(f) = self.role.mesh_mut().radio().tx_log.pop_front() {
+            self.air.push((self.t, f.to_vec()));
+        }
+    }
+
+    fn run(&mut self, ms: u32) {
+        for _ in 0..ms {
+            self.tick();
+        }
+    }
+
+    fn inject(&mut self, frame: &[u8]) {
+        assert!(self.role.mesh_mut().radio().push_rx(frame, 32, -70));
+    }
+
+    /// Runs `ms` after injecting `frame`.
+    fn send(&mut self, frame: &[u8], ms: u32) {
+        self.inject(frame);
+        self.run(ms);
+    }
+
+    /// Saved-store bits requested since `from_t`.
+    fn saves_since(&self, from_t: u32) -> SaveMask {
+        self.fx
+            .iter()
+            .filter(|f| f.0 >= from_t)
+            .fold(SaveMask::NONE, |m, f| m | f.1.save)
+    }
+
+    fn console(&mut self, line: &str) -> std::string::String {
+        let before = self.rig.console.output.len();
+        self.rig.console.push_input(line.as_bytes());
+        self.rig.console.push_input(b"\r");
+        self.run(2);
+        std::string::ToString::to_string(&self.rig.console.output_str()[before..])
+    }
+
+    /// What the room sent `c` since `from_t`: decrypted RESPONSE, TXT_MSG and PATH payloads.
+    fn replies_to(&self, c: &Client, from_t: u32) -> Vec<(u32, Vec<u8>)> {
+        let rep = self.rep();
+        self.air
+            .iter()
+            .filter(|a| a.0 >= from_t)
+            .filter_map(|a| c.open(&rep, &a.1).map(|d| (a.0, d)))
+            .collect()
+    }
+
+    /// ACK frames (plain and multipart) the room sent since `from_t`: `(time, type, payload)`.
+    fn acks_since(&self, from_t: u32) -> Vec<(u32, u8, Vec<u8>)> {
+        self.air
+            .iter()
+            .filter(|a| a.0 >= from_t)
+            .filter_map(|a| {
+                let p = parse(&a.1);
+                let ty = p.payload_type();
+                matches!(ty, PAYLOAD_TYPE_ACK | PAYLOAD_TYPE_MULTIPART)
+                    .then(|| (a.0, ty, p.payload[..usize::from(p.payload_len)].to_vec()))
+            })
+            .collect()
+    }
+
+    /// Runs until the room pushes a post to `c` (a SIGNED_PLAIN text), at most `max_ms`;
+    /// returns its decrypted plain text (padding included).
+    fn next_push_to(&mut self, c: &Client, max_ms: u32) -> Option<Vec<u8>> {
+        let mut seen = self.air.len();
+        for _ in 0..max_ms {
+            self.tick();
+            let rep = self.rep();
+            for a in &self.air[seen..] {
+                if parse(&a.1).payload_type() != PAYLOAD_TYPE_TXT_MSG {
+                    continue;
+                }
+                if let Some(d) = c.open(&rep, &a.1)
+                    && d[4] >> 2 == TXT_TYPE_SIGNED_PLAIN
+                {
+                    return Some(d);
+                }
+            }
+            seen = self.air.len();
+        }
+        None
+    }
+}
+
+fn parse(frame: &[u8]) -> Packet {
+    let mut p = Packet::new();
+    p.read_from(frame).expect("valid frame");
+    p
+}
+
+fn build(route: u8, ty: u8, path: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut p = Packet::new();
+    p.header = route | (ty << PH_TYPE_SHIFT);
+    p.path_len = path.len() as u8;
+    p.path[..path.len()].copy_from_slice(path);
+    p.payload[..payload.len()].copy_from_slice(payload);
+    p.payload_len = payload.len() as u8;
+    let mut buf = [0u8; MAX_TRANS_UNIT];
+    let n = p.write_to(&mut buf);
+    buf[..n].to_vec()
+}
+
+fn signed_advert(id: &LocalIdentity, route: u8, name: &[u8]) -> Vec<u8> {
+    let mut app = [0u8; MAX_ADVERT_DATA_SIZE];
+    let n = AdvertDataBuilder::new(ADV_TYPE_REPEATER)
+        .name(name)
+        .encode_to(&mut app);
+    let ts = T0_RTC.to_le_bytes();
+    let mut msg = Vec::new();
+    msg.extend_from_slice(&id.identity().pub_key);
+    msg.extend_from_slice(&ts);
+    msg.extend_from_slice(&app[..n]);
+    let sig = id.sign(&msg);
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&id.identity().pub_key);
+    payload.extend_from_slice(&ts);
+    payload.extend_from_slice(&sig);
+    payload.extend_from_slice(&app[..n]);
+    build(route, PAYLOAD_TYPE_ADVERT, &[], &payload)
+}
+
+/// `sha256(parts)[..4]` as the u32 an ACK carries.
+fn ack_of(parts: &[&[u8]]) -> u32 {
+    let mut h = [0u8; 4];
+    sha256_into(&mut h, parts);
+    u32::from_le_bytes(h)
+}
+
+/// A client with its own keys.
+struct Client {
+    id: LocalIdentity,
+}
+
+impl Client {
+    fn new(seed: u8) -> Self {
+        Self {
+            id: LocalIdentity::from_seed(&[seed; 32]),
+        }
+    }
+    fn pubk(&self) -> [u8; 32] {
+        self.id.identity().pub_key
+    }
+    fn secret(&self, rep: &Identity) -> [u8; 32] {
+        *self
+            .id
+            .shared_secret(&rep.pub_key)
+            .expect("curve key")
+            .as_bytes()
+    }
+    /// `[ts][sync_since][password NUL]`.
+    fn login(&self, rep: &Identity, ts: u32, sync_since: u32, pw: &[u8], route: u8) -> Vec<u8> {
+        let mut data = ts.to_le_bytes().to_vec();
+        data.extend_from_slice(&sync_since.to_le_bytes());
+        data.extend_from_slice(pw);
+        data.push(0);
+        let mut payload = vec![rep.pub_key[0]];
+        payload.extend_from_slice(&self.pubk());
+        let mut ct = [0u8; 200];
+        let n = encrypt_then_mac(&self.secret(rep), &mut ct, &data);
+        payload.extend_from_slice(&ct[..n]);
+        build(route, PAYLOAD_TYPE_ANON_REQ, &[], &payload)
+    }
+    fn datagram(&self, rep: &Identity, ty: u8, plain: &[u8], route: u8) -> Vec<u8> {
+        let mut payload = vec![rep.pub_key[0], self.pubk()[0]];
+        let mut ct = [0u8; 200];
+        let n = encrypt_then_mac(&self.secret(rep), &mut ct, plain);
+        payload.extend_from_slice(&ct[..n]);
+        build(route, ty, &[], &payload)
+    }
+    fn req_via(&self, rep: &Identity, ts: u32, body: &[u8], route: u8) -> Vec<u8> {
+        let mut plain = ts.to_le_bytes().to_vec();
+        plain.extend_from_slice(body);
+        self.datagram(rep, PAYLOAD_TYPE_REQ, &plain, route)
+    }
+    fn req(&self, rep: &Identity, ts: u32, body: &[u8]) -> Vec<u8> {
+        self.req_via(rep, ts, body, ROUTE_TYPE_DIRECT)
+    }
+    fn txt(&self, rep: &Identity, ts: u32, flags: u8, text: &str) -> Vec<u8> {
+        self.plain_txt(ts, flags, text, rep)
+    }
+    fn plain_txt(&self, ts: u32, flags: u8, text: &str, rep: &Identity) -> Vec<u8> {
+        self.datagram(
+            rep,
+            PAYLOAD_TYPE_TXT_MSG,
+            &self.txt_plain(ts, flags, text),
+            ROUTE_TYPE_DIRECT,
+        )
+    }
+    /// The plain text of a TXT_MSG, before encryption.
+    fn txt_plain(&self, ts: u32, flags: u8, text: &str) -> Vec<u8> {
+        let mut plain = ts.to_le_bytes().to_vec();
+        plain.push(flags << 2);
+        plain.extend_from_slice(text.as_bytes());
+        plain
+    }
+    /// Decrypts a reply (RESPONSE, TXT_MSG or the PATH return around one) from `rep`.
+    fn open(&self, rep: &Identity, frame: &[u8]) -> Option<Vec<u8>> {
+        let p = parse(frame);
+        let ty = p.payload_type();
+        if !matches!(
+            ty,
+            PAYLOAD_TYPE_RESPONSE | PAYLOAD_TYPE_TXT_MSG | PAYLOAD_TYPE_PATH
+        ) || p.payload[0] != self.pubk()[0]
+            || p.payload[1] != rep.pub_key[0]
+        {
+            return None;
+        }
+        let mut out = [0u8; MAX_PACKET_PAYLOAD];
+        let n = mac_then_decrypt(
+            &self.secret(rep),
+            &mut out,
+            &p.payload[2..usize::from(p.payload_len)],
+        )?;
+        let d = &out[..n];
+        if ty == PAYLOAD_TYPE_PATH {
+            let bl = usize::from(d[0] & 63) * (usize::from(d[0] >> 6) + 1);
+            Some(d[2 + bl..].to_vec())
+        } else {
+            Some(d.to_vec())
+        }
+    }
+    fn ack_frame(ack: u32) -> Vec<u8> {
+        build(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_ACK, &[], &ack.to_le_bytes())
+    }
+}
+
+const PW: &[u8] = b"password";
+
+/// Logs `c` in over a direct route with `pw` and runs 400 ms.
+fn login(r: &mut Room, c: &Client, ts: u32, sync: u32, pw: &[u8]) {
+    let rep = r.rep();
+    r.send(&c.login(&rep, ts, sync, pw, ROUTE_TYPE_DIRECT), 400);
+}
+
+fn set_guest_password(r: &mut Room, pw: &str) {
+    set_cstr(&mut r.handler().prefs.guest_password, pw);
+}
+
+/// A room with an admin (seed 10) logged in at ts 100.
+fn room_with_admin() -> (Box<Room>, Client) {
+    let mut r = Room::new(1);
+    r.run(2);
+    let admin = Client::new(10);
+    login(&mut r, &admin, 100, 0, PW);
+    (r, admin)
+}
+
+/// A room with an admin and a read-write member (seed 20, guest password "club") logged in.
+fn room_with_two() -> (Box<Room>, Client, Client) {
+    let (mut r, admin) = room_with_admin();
+    set_guest_password(&mut r, "club");
+    let b = Client::new(20);
+    login(&mut r, &b, 100, 0, b"club");
+    (r, admin, b)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn boot_names_the_node_sets_room_defaults_and_applies_the_radio() {
+    let mut r = Room::new(5);
+    let k = r.rep().pub_key;
+    let want = std::format!("Room-{:02X}{:02X}{:02X}{:02X}", k[0], k[1], k[2], k[3]);
+    let p = r.role.prefs();
+    assert_eq!(
+        core::str::from_utf8(crate::prefs::cstr_bytes(&p.node_name)).unwrap(),
+        want
+    );
+    assert_eq!(p.disable_fwd, 1, "a room server never forwards");
+    assert_eq!(<RoomServerRole<Rd> as RoleInfo>::KIND, RoleKind::RoomServer);
+    assert_eq!(r.rig.radio.tx_dbm, Some(22));
+    assert_eq!(r.handler().initial_advert_at, Some(10_000));
+    assert!(r.role.next_deadline(0).is_some());
+}
+
+#[test]
+fn boot_keeps_a_stored_name_and_renames_the_repeater_default() {
+    let mut r = Room::new(5);
+    set_cstr(&mut r.handler().prefs.node_name, "Lobby");
+    block_on(Persist::save(&mut r.role, SaveMask::PREFS, &mut r.store)).expect("save");
+    let store = core::mem::take(&mut r.store);
+    let (mut r2, rep) = Room::boot_on(9, store);
+    assert_eq!(rep.identity, crate::role::IdentitySource::Loaded);
+    assert_eq!(
+        crate::prefs::cstr_bytes(&r2.handler().prefs.node_name),
+        b"Lobby"
+    );
+    // A prefs file shared with a repeater says "Repeater": that is the default, not a choice.
+    set_cstr(&mut r2.handler().prefs.node_name, "Repeater");
+    block_on(Persist::save(&mut r2.role, SaveMask::PREFS, &mut r2.store)).expect("save");
+    let store = core::mem::take(&mut r2.store);
+    let (mut r3, _) = Room::boot_on(9, store);
+    let name = crate::prefs::cstr_bytes(&r3.handler().prefs.node_name);
+    assert!(name.starts_with(b"Room-"), "{name:?}");
+}
+
+#[test]
+fn initial_advert_is_a_room_advert_after_ten_seconds() {
+    let mut r = Room::new(3);
+    r.run(10_400);
+    assert!(r.air.is_empty(), "nothing before the 10 s timer + 500 ms");
+    r.run(1_200);
+    let adverts: Vec<_> = r
+        .air
+        .iter()
+        .filter(|a| parse(&a.1).payload_type() == PAYLOAD_TYPE_ADVERT)
+        .collect();
+    assert_eq!(adverts.len(), 1);
+    assert!(adverts[0].0 >= 10_500);
+    let p = parse(&adverts[0].1);
+    // pub(32) ts(4) sig(64) then the app data, whose first byte carries the type.
+    assert_eq!(p.payload[100] & 0x0F, ADV_TYPE_ROOM);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Login and ACL
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn admin_login_replies_with_the_13_byte_login_ok_and_arms_the_lazy_acl_write() {
+    let mut r = Room::new(1);
+    r.run(2);
+    let a = Client::new(10);
+    let t0 = r.t;
+    login(&mut r, &a, 100, 77, PW);
+    let rep = r.replies_to(&a, t0);
+    assert_eq!(rep.len(), 1);
+    let (at, d) = (&rep[0].0, &rep[0].1);
+    assert!(*at >= t0 + 300, "SERVER_RESPONSE_DELAY, got {}", at - t0);
+    // [now u32][0 = LOGIN_OK][0][is_admin][perms][rand 4][VER_LEVEL 2]
+    assert_eq!(
+        (d[4], d[5], d[6], d[7], d[12]),
+        (0, 0, 1, PERM_ACL_ADMIN, 2)
+    );
+    let e = r.handler().acl().get_client(&a.pubk()).unwrap().clone();
+    assert!(e.is_admin());
+    assert_eq!(e.extra.room.sync_since, 77);
+    assert_eq!(e.last_timestamp, 100);
+    assert_ne!(e.last_activity, 0);
+    // Not saved at once: the write is lazy, 5 s after the login.
+    assert!(!r.saves_since(t0).contains(SaveMask::ACL));
+    r.run(4_400);
+    assert!(!r.saves_since(t0).contains(SaveMask::ACL));
+    r.run(900);
+    assert!(r.saves_since(t0).contains(SaveMask::ACL));
+}
+
+#[test]
+fn guest_password_gives_read_write_and_wrong_password_gets_no_reply() {
+    let mut r = Room::new(1);
+    r.run(2);
+    set_guest_password(&mut r, "club");
+    let b = Client::new(20);
+    let t0 = r.t;
+    login(&mut r, &b, 5, 0, b"club");
+    let rep = r.replies_to(&b, t0);
+    assert_eq!(rep.len(), 1);
+    // Not admin (0), READ_WRITE.
+    assert_eq!((rep[0].1[6], rep[0].1[7]), (0, PERM_ACL_READ_WRITE));
+
+    let bad = Client::new(21);
+    let t1 = r.t;
+    login(&mut r, &bad, 5, 0, b"clubx");
+    assert!(r.replies_to(&bad, t1).is_empty());
+    assert!(r.handler().acl().get_client(&bad.pubk()).is_none());
+}
+
+#[test]
+fn password_prefix_and_extension_do_not_match() {
+    let mut r = Room::new(1);
+    r.run(2);
+    for (seed, pw) in [
+        (30u8, &b"passwor"[..]),
+        (31, b"password1"),
+        (32, b"PASSWORD"),
+    ] {
+        let c = Client::new(seed);
+        let t = r.t;
+        login(&mut r, &c, 5, 0, pw);
+        assert!(r.replies_to(&c, t).is_empty(), "{pw:?}");
+    }
+    assert!(r.handler().acl().is_empty());
+}
+
+#[test]
+fn empty_guest_password_never_grants_read_write() {
+    let mut r = Room::new(1);
+    r.run(2);
+    // The default guest password is empty: an empty request must not match it.
+    assert_eq!(
+        crate::prefs::cstr_bytes(&r.handler().prefs.guest_password),
+        b""
+    );
+    let c = Client::new(40);
+    let t = r.t;
+    login(&mut r, &c, 5, 0, b"");
+    assert!(r.replies_to(&c, t).is_empty());
+    assert!(r.handler().acl().is_empty());
+    // With allow_read_only the same request is a read-only guest, still not read-write.
+    r.handler().prefs.allow_read_only = 1;
+    let t = r.t;
+    login(&mut r, &c, 6, 0, b"");
+    let rep = r.replies_to(&c, t);
+    assert_eq!(rep.len(), 1);
+    assert_eq!(rep[0].1[7], PERM_ACL_GUEST);
+}
+
+#[test]
+fn empty_admin_password_is_refused() {
+    let mut r = Room::new(1);
+    r.run(2);
+    r.handler().prefs.password = [0; 16];
+    let c = Client::new(41);
+    let t = r.t;
+    login(&mut r, &c, 5, 0, b"");
+    assert!(
+        r.replies_to(&c, t).is_empty(),
+        "an empty password is no admin login"
+    );
+    assert!(r.handler().acl().is_empty());
+}
+
+#[test]
+fn allow_read_only_makes_a_guest_who_is_never_saved() {
+    let mut r = Room::new(1);
+    r.run(2);
+    r.handler().prefs.allow_read_only = 1;
+    let g = Client::new(42);
+    let t = r.t;
+    login(&mut r, &g, 5, 0, b"anything");
+    let rep = r.replies_to(&g, t);
+    assert_eq!(rep.len(), 1);
+    // is_admin byte 2 = guest with no permissions, perms 0.
+    assert_eq!((rep[0].1[6], rep[0].1[7]), (2, 0));
+    r.run(6_000);
+    assert!(
+        !r.saves_since(0).contains(SaveMask::ACL),
+        "a guest login never arms the ACL write"
+    );
+}
+
+#[test]
+fn blank_password_needs_a_known_client() {
+    let (mut r, a) = room_with_admin();
+    let rep = r.rep();
+    // Known: reuses the entry, no replay check, no new permissions.
+    let t = r.t;
+    r.send(&a.login(&rep, 100, 0, b"", ROUTE_TYPE_DIRECT), 400);
+    let got = r.replies_to(&a, t);
+    assert_eq!(got.len(), 1);
+    assert_eq!((got[0].1[6], got[0].1[7]), (1, PERM_ACL_ADMIN));
+    // Unknown: no reply, no entry.
+    let u = Client::new(50);
+    let t = r.t;
+    r.send(&u.login(&rep, 1, 0, b"", ROUTE_TYPE_DIRECT), 400);
+    assert!(r.replies_to(&u, t).is_empty());
+    assert!(r.handler().acl().get_client(&u.pubk()).is_none());
+}
+
+#[test]
+fn login_replay_is_refused() {
+    let (mut r, a) = room_with_admin();
+    let rep = r.rep();
+    for ts in [100, 99] {
+        let t = r.t;
+        r.send(&a.login(&rep, ts, 0, PW, ROUTE_TYPE_DIRECT), 400);
+        assert!(r.replies_to(&a, t).is_empty(), "ts {ts} <= last 100");
+    }
+    let t = r.t;
+    r.send(&a.login(&rep, 101, 0, PW, ROUTE_TYPE_DIRECT), 400);
+    assert_eq!(r.replies_to(&a, t).len(), 1);
+}
+
+#[test]
+fn flood_login_forgets_the_path_and_answers_with_a_path_return() {
+    let (mut r, a) = room_with_admin();
+    {
+        let h = r.handler();
+        let e = h.acl.get_client_mut(&a.pubk()).unwrap();
+        e.out_path_len = 1;
+        e.out_path[0] = 0xAB;
+    }
+    let rep = r.rep();
+    let t = r.t;
+    r.send(&a.login(&rep, 101, 0, PW, ROUTE_TYPE_FLOOD), 700);
+    let e = r.handler().acl().get_client(&a.pubk()).unwrap().clone();
+    assert_eq!(e.out_path_len, OUT_PATH_UNKNOWN);
+    let frames: Vec<_> = r.air.iter().filter(|f| f.0 >= t).collect();
+    assert_eq!(frames.len(), 1);
+    let p = parse(&frames[0].1);
+    assert_eq!(p.payload_type(), PAYLOAD_TYPE_PATH);
+    assert!(p.is_route_flood());
+    assert!(frames[0].0 >= t + 300);
+    assert_eq!(
+        r.replies_to(&a, t).len(),
+        1,
+        "the RESPONSE rides in the PATH"
+    );
+}
+
+#[test]
+fn failed_logins_count_over_the_limit_without_blocking() {
+    let mut r = Room::new(1);
+    r.run(2);
+    let rep = r.rep();
+    for i in 0..6u32 {
+        let c = Client::new(60 + i as u8);
+        r.send(&c.login(&rep, 5, 0, b"nope", ROUTE_TYPE_DIRECT), 20);
+    }
+    // 4 per 180 s are allowed; the fifth and sixth are over.
+    assert_eq!(r.handler().login_rate_limited(), 2);
+    // ZephCore only logs them: the right password still works.
+    let a = Client::new(10);
+    let t = r.t;
+    login(&mut r, &a, 100, 0, PW);
+    assert_eq!(r.replies_to(&a, t).len(), 1);
+    // The window rolls over after 180 s of wall clock.
+    r.rig.rtc.0 += 181;
+    let c = Client::new(70);
+    r.send(&c.login(&rep, 5, 0, b"nope", ROUTE_TYPE_DIRECT), 20);
+    assert_eq!(r.handler().login_rate_limited(), 2);
+}
+
+#[test]
+fn a_clock_step_forgets_the_failed_login_window_and_moves_last_activity() {
+    let (mut r, a) = room_with_admin();
+    let rep = r.rep();
+    for i in 0..5u32 {
+        let c = Client::new(80 + i as u8);
+        r.send(&c.login(&rep, 5, 0, b"nope", ROUTE_TYPE_DIRECT), 20);
+    }
+    assert_eq!(r.handler().login_rate_limited(), 1);
+    let before = r
+        .handler()
+        .acl()
+        .get_client(&a.pubk())
+        .unwrap()
+        .last_activity;
+    r.handler().shift_clock_bookkeeping(3600);
+    let after = r
+        .handler()
+        .acl()
+        .get_client(&a.pubk())
+        .unwrap()
+        .last_activity;
+    assert_eq!(after, before + 3600);
+    for i in 0..4u32 {
+        let c = Client::new(90 + i as u8);
+        r.send(&c.login(&rep, 5, 0, b"nope", ROUTE_TYPE_DIRECT), 20);
+    }
+    assert_eq!(r.handler().login_rate_limited(), 1, "window was reset");
+    // A step below zero clamps to 1; an unset activity stays unset.
+    r.handler().shift_clock_bookkeeping(-4_000_000_000);
+    assert_eq!(
+        r.handler()
+            .acl()
+            .get_client(&a.pubk())
+            .unwrap()
+            .last_activity,
+        1
+    );
+}
+
+#[test]
+fn constant_time_compare_semantics() {
+    assert!(ct_eq(b"abcd", b"abcd"));
+    assert!(ct_eq(b"", b""));
+    assert!(!ct_eq(b"abcd", b"abce"));
+    assert!(!ct_eq(b"abcd", b"Abcd"));
+    assert!(!ct_eq(b"abcd", b"abc"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Posts
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_post_is_stored_and_acked_with_the_text_hash() {
+    let (mut r, _a, b) = room_with_two();
+    let rep = r.rep();
+    let t = r.t;
+    let plain = b.txt_plain(200, TXT_TYPE_PLAIN, "hello room");
+    r.send(&b.txt(&rep, 200, TXT_TYPE_PLAIN, "hello room"), 800);
+    assert_eq!(r.handler().num_posted(), 1);
+    let acks = r.acks_since(t);
+    assert_eq!(acks.len(), 1, "no path known: one flood ACK");
+    assert!(acks[0].0 >= t + 200, "TXT_ACK_DELAY");
+    assert_eq!(
+        acks[0].2,
+        ack_of(&[&plain, &b.pubk()]).to_le_bytes().to_vec()
+    );
+    assert!(parse(&r.air.iter().find(|f| f.0 == acks[0].0).unwrap().1).is_route_flood());
+    let post = r
+        .handler()
+        .posts
+        .iter()
+        .find(|p| p.post_timestamp != 0)
+        .copied()
+        .unwrap();
+    assert_eq!(post.text_bytes(), b"hello room");
+    assert_eq!(post.author, b.pubk());
+    // A post, not a reply: nothing else is sent to the author.
+    assert!(r.replies_to(&b, t).is_empty());
+}
+
+#[test]
+fn a_retried_post_is_acked_again_but_stored_once() {
+    let (mut r, _a, b) = room_with_two();
+    let rep = r.rep();
+    let t = r.t;
+    r.send(&b.txt(&rep, 200, TXT_TYPE_PLAIN, "once"), 600);
+    // A retry has the same timestamp and text; the attempt number sits in the low two bits of
+    // the flags byte, so its ciphertext (and packet hash) differs.
+    let mut plain = b.txt_plain(200, TXT_TYPE_PLAIN, "once");
+    plain[4] |= 1;
+    r.send(
+        &b.datagram(&rep, PAYLOAD_TYPE_TXT_MSG, &plain, ROUTE_TYPE_DIRECT),
+        600,
+    );
+    assert_eq!(r.handler().num_posted(), 1);
+    let acks = r.acks_since(t);
+    assert_eq!(acks.len(), 2);
+    assert_ne!(acks[0].2, acks[1].2, "the ACK covers the attempt bits");
+}
+
+#[test]
+fn a_guest_cannot_post_and_gets_no_ack() {
+    let mut r = Room::new(1);
+    r.run(2);
+    r.handler().prefs.allow_read_only = 1;
+    let g = Client::new(42);
+    login(&mut r, &g, 5, 0, b"x");
+    let rep = r.rep();
+    let t = r.t;
+    r.send(&g.txt(&rep, 6, TXT_TYPE_PLAIN, "let me in"), 800);
+    assert_eq!(r.handler().num_posted(), 0);
+    assert!(r.acks_since(t).is_empty());
+}
+
+#[test]
+fn a_text_older_than_the_last_timestamp_is_ignored() {
+    let (mut r, _a, b) = room_with_two();
+    let rep = r.rep();
+    let t = r.t;
+    r.send(&b.txt(&rep, 99, TXT_TYPE_PLAIN, "old"), 600);
+    assert_eq!(r.handler().num_posted(), 0);
+    assert!(r.acks_since(t).is_empty());
+    // An unsupported text type is ignored too.
+    r.send(&b.txt(&rep, 300, TXT_TYPE_SIGNED_PLAIN, "typed"), 600);
+    assert_eq!(r.handler().num_posted(), 0);
+}
+
+#[test]
+fn a_post_with_a_known_path_is_acked_direct_and_multi_acked_when_enabled() {
+    let (mut r, _a, b) = room_with_two();
+    {
+        let e = r.handler().acl.get_client_mut(&b.pubk()).unwrap();
+        e.out_path_len = 1;
+        e.out_path[0] = 0xCD;
+    }
+    let rep = r.rep();
+    let t = r.t;
+    r.send(&b.txt(&rep, 200, TXT_TYPE_PLAIN, "direct"), 800);
+    let acks = r.acks_since(t);
+    assert_eq!(acks.len(), 1);
+    assert_eq!(acks[0].1, PAYLOAD_TYPE_ACK);
+    assert!(parse(&r.air.iter().find(|f| f.0 == acks[0].0).unwrap().1).is_route_direct());
+
+    r.handler().prefs.multi_acks = 1;
+    let t = r.t;
+    r.send(&b.txt(&rep, 300, TXT_TYPE_PLAIN, "direct 2"), 1000);
+    let acks = r.acks_since(t);
+    assert_eq!(acks.len(), 2, "multi-ack then ACK");
+    assert_eq!(acks[0].1, PAYLOAD_TYPE_MULTIPART);
+    assert_eq!(acks[1].1, PAYLOAD_TYPE_ACK);
+    assert!(
+        acks[0].0 >= t + 200 && acks[1].0 >= t + 500,
+        "200 ms, then 500 ms"
+    );
+    assert!(acks[1].0 > acks[0].0);
+}
+
+#[test]
+fn add_system_post_ignores_empty_text_and_signs_as_the_room() {
+    let mut r = Room::new(2);
+    let me = r.rep();
+    r.handler().add_system_post(&me, "", T0_RTC, 0);
+    assert_eq!(r.handler().num_posted(), 0);
+    r.handler().add_system_post(&me, "news", T0_RTC, 50);
+    assert_eq!(r.handler().num_posted(), 1);
+    let p = *r
+        .handler()
+        .posts
+        .iter()
+        .find(|p| p.post_timestamp != 0)
+        .unwrap();
+    assert_eq!((p.author, p.text_bytes()), (me.pub_key, &b"news"[..]));
+    assert_eq!(r.handler().next_push, 1050, "push 1 s after the post");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Push engine
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_post_is_pushed_to_the_other_client_after_two_seconds_and_acked() {
+    let (mut r, a, b) = room_with_two();
+    let rep = r.rep();
+    r.send(&b.txt(&rep, 200, TXT_TYPE_PLAIN, "hello"), 100);
+    let post_ts = r
+        .handler()
+        .posts
+        .iter()
+        .map(|p| p.post_timestamp)
+        .max()
+        .unwrap();
+    // The wall-clock gate: not before `rtc >= ts + 2`.
+    let t = r.t;
+    r.run(3_000);
+    assert!(
+        r.replies_to(&a, t)
+            .iter()
+            .all(|d| d.1[4] >> 2 != TXT_TYPE_SIGNED_PLAIN),
+        "gate closed while the RTC has not moved"
+    );
+    r.rig.rtc.0 = T0_RTC + 10;
+    let d = r.next_push_to(&a, 3_000).expect("pushed to the admin");
+    assert_eq!(&d[..4], &post_ts.to_le_bytes());
+    assert_eq!(d[4] >> 2, TXT_TYPE_SIGNED_PLAIN);
+    assert_eq!(&d[5..9], &b.pubk()[..4], "author prefix");
+    assert_eq!(&d[9..14], b"hello");
+    assert_eq!(r.handler().num_post_pushes(), 1);
+
+    // The author never gets its own post back.
+    assert!(r.next_push_to(&b, 4_000).is_none());
+
+    // The client's ACK advances sync_since and clears the pending ACK.
+    let pending = r.handler().acl().get_client(&a.pubk()).unwrap().extra.room;
+    assert_ne!(pending.pending_ack, 0);
+    let end = d.iter().rposition(|&x| x != 0).unwrap() + 1;
+    let ack = ack_of(&[&d[..end], &a.pubk()]);
+    assert_eq!(ack, pending.pending_ack);
+    r.send(&Client::ack_frame(ack), 50);
+    let e = r.handler().acl().get_client(&a.pubk()).unwrap().extra.room;
+    assert_eq!(
+        (e.pending_ack, e.push_failures, e.sync_since),
+        (0, 0, post_ts)
+    );
+    // Delivered: nothing more is pushed.
+    assert!(r.next_push_to(&a, 4_000).is_none());
+    assert_eq!(r.handler().num_post_pushes(), 1);
+}
+
+#[test]
+fn an_ack_inside_a_path_return_also_confirms_the_push() {
+    let (mut r, a, _b) = room_with_two();
+    let me = r.rep();
+    let now = r.t;
+    r.handler().add_system_post(&me, "ping", T0_RTC, now);
+    r.rig.rtc.0 = T0_RTC + 10;
+    let d = r.next_push_to(&a, 4_000).expect("pushed");
+    let end = d.iter().rposition(|&x| x != 0).unwrap() + 1;
+    let ack = ack_of(&[&d[..end], &a.pubk()]);
+    // PATH from the client carrying the ACK as its extra: [path_len 0][ACK type][ack 4].
+    let mut plain = vec![0u8, PAYLOAD_TYPE_ACK];
+    plain.extend_from_slice(&ack.to_le_bytes());
+    let frame = a.datagram(&me, PAYLOAD_TYPE_PATH, &plain, ROUTE_TYPE_FLOOD);
+    r.send(&frame, 100);
+    let e = r.handler().acl().get_client(&a.pubk()).unwrap().extra.room;
+    assert_eq!(e.pending_ack, 0);
+    assert_ne!(e.sync_since, 0);
+}
+
+#[test]
+fn pushes_keep_post_order_one_per_interval() {
+    let (mut r, a) = room_with_admin();
+    let me = r.rep();
+    for i in 0..3u32 {
+        let t = r.t;
+        let u = r.handler().next_unique(&ManualRtc(T0_RTC));
+        r.handler()
+            .add_system_post(&me, &std::format!("m{i}"), u, t);
+    }
+    r.rig.rtc.0 = T0_RTC + 10;
+    let mut got = Vec::new();
+    let mut times = Vec::new();
+    for _ in 0..3 {
+        let d = r.next_push_to(&a, 5_000).expect("push");
+        times.push(r.t);
+        let end = d.iter().rposition(|&x| x != 0).unwrap() + 1;
+        got.push(d[9..end].to_vec());
+        r.send(&Client::ack_frame(ack_of(&[&d[..end], &a.pubk()])), 1);
+    }
+    assert_eq!(got, [b"m0".to_vec(), b"m1".to_vec(), b"m2".to_vec()]);
+    // After a push the engine waits SYNC_PUSH_INTERVAL (1200 ms).
+    assert!(times[1] - times[0] >= 1_100, "{times:?}");
+}
+
+#[test]
+fn a_full_ring_loses_the_oldest_posts_and_delivers_the_rest_in_order() {
+    let (mut r, a) = room_with_admin();
+    let me = r.rep();
+    let total = MAX_UNSYNCED_POSTS as u32 + 3;
+    for i in 0..total {
+        let t = r.t;
+        let u = r.handler().next_unique(&ManualRtc(T0_RTC));
+        r.handler()
+            .add_system_post(&me, &std::format!("p{i}"), u, t);
+    }
+    assert_eq!(r.handler().num_posted(), total as u16);
+    r.rig.rtc.0 = T0_RTC + 100;
+    let mut texts = Vec::new();
+    while let Some(d) = r.next_push_to(&a, 3_000) {
+        let end = d.iter().rposition(|&x| x != 0).unwrap() + 1;
+        texts.push(std::string::String::from_utf8(d[9..end].to_vec()).unwrap());
+        r.send(&Client::ack_frame(ack_of(&[&d[..end], &a.pubk()])), 1);
+    }
+    let want: Vec<_> = (3..total).map(|i| std::format!("p{i}")).collect();
+    assert_eq!(
+        texts, want,
+        "posts 0..3 were overwritten, the rest arrive in order"
+    );
+}
+
+#[test]
+fn an_unacked_flood_push_times_out_after_12_s_and_stops_after_three_failures() {
+    let (mut r, a, _b) = room_with_two();
+    let me = r.rep();
+    let now = r.t;
+    r.handler().add_system_post(&me, "lost", T0_RTC, now);
+    r.rig.rtc.0 = T0_RTC + 10;
+    // First push: the flood timeout is 12 s.
+    let mut pushes = 0;
+    let first = loop {
+        let before = r
+            .handler()
+            .acl()
+            .get_client(&a.pubk())
+            .unwrap()
+            .extra
+            .room
+            .pending_ack;
+        r.tick();
+        let room = r.handler().acl().get_client(&a.pubk()).unwrap().extra.room;
+        if before == 0 && room.pending_ack != 0 {
+            break room;
+        }
+        assert!(r.t < 20_000, "no push");
+    };
+    assert_eq!(
+        first.ack_timeout.wrapping_sub(r.t),
+        PUSH_ACK_TIMEOUT_FLOOD_MS
+    );
+    pushes += 1;
+    // Never acked: retries after each timeout, then gives up at 3 failures.
+    let t0 = r.t;
+    let mut times = vec![t0];
+    let mut seen = r.air.len();
+    for _ in 0..80_000 {
+        r.tick();
+        for f in &r.air[seen..] {
+            if parse(&f.1).payload_type() == PAYLOAD_TYPE_TXT_MSG
+                && let Some(d) = a.open(&me, &f.1)
+                && d[4] >> 2 == TXT_TYPE_SIGNED_PLAIN
+            {
+                pushes += 1;
+                times.push(f.0);
+            }
+        }
+        seen = r.air.len();
+    }
+    let _ = t0;
+    assert_eq!(
+        pushes, 3,
+        "three attempts, then the client is skipped: {times:?}"
+    );
+    let e = r.handler().acl().get_client(&a.pubk()).unwrap().extra.room;
+    assert_eq!((e.push_failures, e.pending_ack), (3, 0));
+    // Both clients were pushed to, three times each.
+    assert_eq!(r.handler().num_post_pushes(), 6);
+
+    // Activity from the client resumes pushes (a REQ resets the failure count).
+    let rep = r.rep();
+    let before = r.handler().num_post_pushes();
+    r.send(&a.req(&rep, 500, &[0x07]), 100);
+    assert_eq!(
+        r.handler()
+            .acl()
+            .get_client(&a.pubk())
+            .unwrap()
+            .extra
+            .room
+            .push_failures,
+        0
+    );
+    r.run(3_000);
+    assert_eq!(
+        r.handler().num_post_pushes(),
+        before + 1,
+        "pushes resumed for the active client only"
+    );
+}
+
+#[test]
+fn a_direct_push_timeout_scales_with_the_path_length() {
+    let (mut r, a, _b) = room_with_two();
+    {
+        let e = r.handler().acl.get_client_mut(&a.pubk()).unwrap();
+        e.out_path_len = 2;
+        e.out_path[..2].copy_from_slice(&[0x11, 0x22]);
+    }
+    let me = r.rep();
+    let now = r.t;
+    r.handler().add_system_post(&me, "scaled", T0_RTC, now);
+    r.rig.rtc.0 = T0_RTC + 10;
+    let room = loop {
+        r.tick();
+        let room = r.handler().acl().get_client(&a.pubk()).unwrap().extra.room;
+        if room.pending_ack != 0 {
+            break room;
+        }
+        assert!(r.t < 20_000, "no push");
+    };
+    // 4000 + 2000 * (2 hops + 1)
+    assert_eq!(room.ack_timeout.wrapping_sub(r.t), 10_000);
+    let sent = r
+        .air
+        .iter()
+        .rev()
+        .find(|f| parse(&f.1).payload_type() == PAYLOAD_TYPE_TXT_MSG)
+        .expect("pushed");
+    assert!(parse(&sent.1).is_route_direct());
+}
+
+#[test]
+fn a_new_client_gets_the_backlog_after_sync_since() {
+    let (mut r, _a) = room_with_admin();
+    let me = r.rep();
+    for i in 0..3u32 {
+        let t = r.t;
+        let u = r.handler().next_unique(&ManualRtc(T0_RTC));
+        r.handler()
+            .add_system_post(&me, &std::format!("b{i}"), u, t);
+    }
+    r.rig.rtc.0 = T0_RTC + 10;
+    // The client says it already has everything up to the second post.
+    set_guest_password(&mut r, "club");
+    let c = Client::new(33);
+    let mut stamps: Vec<u32> = r
+        .handler()
+        .posts
+        .iter()
+        .map(|p| p.post_timestamp)
+        .filter(|&t| t != 0)
+        .collect();
+    stamps.sort_unstable();
+    let second = stamps[1];
+    login(&mut r, &c, 100, second, b"club");
+    let d = r.next_push_to(&c, 5_000).expect("push");
+    let end = d.iter().rposition(|&x| x != 0).unwrap() + 1;
+    assert_eq!(&d[9..end], b"b2");
+}
+
+#[test]
+fn the_push_deadline_follows_the_gates() {
+    let (mut r, a) = room_with_admin();
+    let me = r.rep();
+    let now = r.t;
+    assert_eq!(
+        r.handler().ms_until_next_push(now, T0_RTC),
+        None,
+        "nothing to push"
+    );
+    r.handler().add_system_post(&me, "x", T0_RTC, now);
+    // The post is 0 s old: 2 s gate (2000 ms) beats the 1 s push gate.
+    assert_eq!(r.handler().ms_until_next_push(now, T0_RTC), Some(2000));
+    assert_eq!(r.handler().ms_until_next_push(now, T0_RTC + 1), Some(1000));
+    // Ready by the clock: the push gate (1000 ms after the post) still holds.
+    assert_eq!(r.handler().ms_until_next_push(now, T0_RTC + 5), Some(1000));
+    assert_eq!(
+        r.handler().ms_until_next_push(now + 1000, T0_RTC + 5),
+        Some(0)
+    );
+    // An in-flight push is waiting for its ACK timeout.
+    {
+        let e = r.handler().acl.get_client_mut(&a.pubk()).unwrap();
+        e.extra.room.pending_ack = 7;
+        e.extra.room.ack_timeout = now + 5000;
+    }
+    r.handler().next_push = now;
+    assert_eq!(r.handler().ms_until_next_push(now, T0_RTC + 5), Some(5000));
+    // A client skipped for failures has nothing due.
+    {
+        let e = r.handler().acl.get_client_mut(&a.pubk()).unwrap();
+        e.extra.room.pending_ack = 0;
+        e.extra.room.push_failures = 3;
+    }
+    assert_eq!(r.handler().ms_until_next_push(now, T0_RTC + 5), None);
+    // The role folds it into its deadline.
+    r.handler()
+        .acl
+        .get_client_mut(&a.pubk())
+        .unwrap()
+        .extra
+        .room
+        .push_failures = 0;
+    r.handler().next_push = now;
+    r.rig.rtc.0 = T0_RTC;
+    r.run(1);
+    assert!(r.role.next_deadline(r.t).is_some());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn keep_alive_resyncs_and_acks_with_the_unsynced_count() {
+    let (mut r, a, b) = room_with_two();
+    let rep = r.rep();
+    // A post by `b`: unsynced for `a` only.
+    r.send(&b.txt(&rep, 200, TXT_TYPE_PLAIN, "news"), 700);
+    {
+        let e = r.handler().acl.get_client_mut(&a.pubk()).unwrap();
+        e.out_path_len = 1;
+        e.out_path[0] = 0x55;
+    }
+    let force = 1_234u32;
+    let mut body = vec![0x02];
+    body.extend_from_slice(&force.to_le_bytes());
+    let t = r.t;
+    r.send(&a.req(&rep, 300, &body), 800);
+    let e = r.handler().acl().get_client(&a.pubk()).unwrap().extra.room;
+    assert_eq!((e.sync_since, e.pending_ack), (force, 0));
+    let acks = r.acks_since(t);
+    assert_eq!(acks.len(), 1);
+    assert!(acks[0].0 >= t + 300);
+    // sha256(ts(4) 0x02 forceSince(4), client pub) then the unsynced count (1 post > 1234).
+    let mut plain = 300u32.to_le_bytes().to_vec();
+    plain.extend_from_slice(&body);
+    assert_eq!(acks[0].2.len(), 5);
+    assert_eq!(&acks[0].2[..4], &ack_of(&[&plain, &a.pubk()]).to_le_bytes());
+    assert_eq!(acks[0].2[4], 1);
+
+    // Without forceSince the sync point stays and the hash covers 4 zero bytes.
+    let t = r.t;
+    r.send(&a.req(&rep, 301, &[0x02]), 800);
+    assert_eq!(
+        r.handler()
+            .acl()
+            .get_client(&a.pubk())
+            .unwrap()
+            .extra
+            .room
+            .sync_since,
+        force
+    );
+    let acks = r.acks_since(t);
+    let mut plain = 301u32.to_le_bytes().to_vec();
+    plain.extend_from_slice(&[0x02, 0, 0, 0, 0]);
+    assert_eq!(&acks[0].2[..4], &ack_of(&[&plain, &a.pubk()]).to_le_bytes());
+}
+
+#[test]
+fn keep_alive_without_a_path_or_over_a_flood_gets_no_reply() {
+    let (mut r, a) = room_with_admin();
+    let rep = r.rep();
+    let t = r.t;
+    r.send(&a.req(&rep, 300, &[0x02]), 800);
+    assert!(r.acks_since(t).is_empty(), "no path known");
+    {
+        let e = r.handler().acl.get_client_mut(&a.pubk()).unwrap();
+        e.out_path_len = 1;
+        e.out_path[0] = 0x55;
+    }
+    let t = r.t;
+    r.send(&a.req_via(&rep, 301, &[0x02], ROUTE_TYPE_FLOOD), 800);
+    assert!(
+        r.acks_since(t).is_empty(),
+        "keep-alive is only answered direct"
+    );
+    assert!(r.replies_to(&a, t).is_empty());
+}
+
+#[test]
+fn status_reports_the_post_counters() {
+    let (mut r, a, b) = room_with_two();
+    let rep = r.rep();
+    r.send(&b.txt(&rep, 200, TXT_TYPE_PLAIN, "count me"), 100);
+    let t = r.t;
+    r.send(&a.req(&rep, 300, &[0x01]), 800);
+    let got = r.replies_to(&a, t);
+    assert_eq!(got.len(), 1);
+    let d = &got[0].1;
+    assert_eq!(
+        &d[..4],
+        &300u32.to_le_bytes(),
+        "the request timestamp is echoed"
+    );
+    let s = &d[4..4 + 52];
+    assert_eq!(u16::from_le_bytes([s[0], s[1]]), 4000, "battery");
+    assert_eq!(u16::from_le_bytes([s[48], s[49]]), 1, "n_posted");
+    assert_eq!(u16::from_le_bytes([s[50], s[51]]), 0, "n_post_push");
+    // A non-admin member may ask for the status as well.
+    let t = r.t;
+    r.send(&b.req(&rep, 301, &[0x01]), 800);
+    assert_eq!(r.replies_to(&b, t).len(), 1);
+}
+
+#[test]
+fn telemetry_masks_the_sensor_query_by_role_and_request() {
+    let (mut r, a, b) = room_with_two();
+    r.handler().prefs.allow_read_only = 1;
+    let g = Client::new(43);
+    login(&mut r, &g, 5, 0, b"whatever");
+    let rep = r.rep();
+    // Admin and member: ~payload[1].
+    let t = r.t;
+    r.send(&a.req(&rep, 300, &[0x03, 0x00]), 800);
+    let got = r.replies_to(&a, t);
+    assert_eq!(got.len(), 1);
+    let d = &got[0].1[4..];
+    // voltage ch1, the board's ch2 reading, MCU temperature ch1.
+    assert_eq!(&d[..4], &[1, 0x74, 0x01, 0x90], "4.000 V on channel 1");
+    assert!(
+        d.windows(2).any(|w| w == [2, 0x67]),
+        "sensor channel present"
+    );
+    assert!(
+        d.windows(2).any(|w| w == [1, 0x67]),
+        "MCU temperature present"
+    );
+    r.send(&b.req(&rep, 301, &[0x03, 0x0F]), 800);
+    // A read-only guest gets only the base telemetry.
+    r.send(&g.req(&rep, 6, &[0x03, 0x00]), 800);
+    assert_eq!(r.board.masks, [0xFF, 0xF0, 0x00]);
+}
+
+#[test]
+fn access_list_is_for_admins_and_lists_members() {
+    let (mut r, a, b) = room_with_two();
+    let rep = r.rep();
+    let t = r.t;
+    r.send(&a.req(&rep, 300, &[0x05, 0, 0]), 800);
+    let got = r.replies_to(&a, t);
+    assert_eq!(got.len(), 1);
+    let d = &got[0].1;
+    assert_eq!(&d[4..10], &a.pubk()[..6]);
+    assert_eq!(d[10], PERM_ACL_ADMIN);
+    assert_eq!(&d[11..17], &b.pubk()[..6]);
+    assert_eq!(d[17], PERM_ACL_READ_WRITE);
+    // Reserved bytes must be zero; a member gets nothing.
+    let t = r.t;
+    r.send(&a.req(&rep, 301, &[0x05, 1, 0]), 800);
+    assert!(r.replies_to(&a, t).is_empty());
+    r.send(&b.req(&rep, 302, &[0x05, 0, 0]), 800);
+    assert!(r.replies_to(&b, t).is_empty());
+}
+
+#[test]
+fn owner_info_and_replay_window_for_requests() {
+    let (mut r, a) = room_with_admin();
+    let rep = r.rep();
+    let t = r.t;
+    r.send(&a.req(&rep, 300, &[0x07]), 800);
+    let got = r.replies_to(&a, t);
+    let d = &got[0].1;
+    let end = d.iter().rposition(|&x| x != 0).unwrap() + 1;
+    let text = core::str::from_utf8(&d[4..end]).unwrap();
+    assert!(text.starts_with("1.18.2-zephcore\nRoom-"), "{text:?}");
+    assert!(text.ends_with('\n'), "empty owner info: {text:?}");
+    // The same timestamp is a replay now (`ts > last`, as the sensor), and so is an older one.
+    let t = r.t;
+    r.send(&a.req_via(&rep, 300, &[0x07, 1], ROUTE_TYPE_FLOOD), 800);
+    assert!(r.replies_to(&a, t).is_empty());
+    let t = r.t;
+    r.send(&a.req(&rep, 299, &[0x07, 1]), 800);
+    assert!(r.replies_to(&a, t).is_empty());
+    // A newer one is answered.
+    let t = r.t;
+    r.send(&a.req(&rep, 301, &[0x07, 1]), 800);
+    assert!(!r.replies_to(&a, t).is_empty());
+}
+
+#[test]
+fn a_flood_request_is_answered_with_a_path_return() {
+    let (mut r, a) = room_with_admin();
+    let rep = r.rep();
+    let t = r.t;
+    r.send(&a.req_via(&rep, 300, &[0x07], ROUTE_TYPE_FLOOD), 800);
+    let frames: Vec<_> = r.air.iter().filter(|f| f.0 >= t).collect();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(parse(&frames[0].1).payload_type(), PAYLOAD_TYPE_PATH);
+    assert_eq!(r.replies_to(&a, t).len(), 1);
+}
+
+#[test]
+fn requests_from_strangers_are_dropped() {
+    let (mut r, _a) = room_with_admin();
+    let rep = r.rep();
+    let s = Client::new(99);
+    let t = r.t;
+    r.send(&s.req(&rep, 1, &[0x01]), 800);
+    r.send(&s.txt(&rep, 1, TXT_TYPE_PLAIN, "hi"), 800);
+    assert!(
+        r.air
+            .iter()
+            .all(|f| f.0 < t || s.open(&rep, &f.1).is_none())
+    );
+    assert_eq!(r.handler().num_posted(), 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Remote CLI
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn an_admin_runs_a_cli_command_and_the_reply_is_text_without_an_ack() {
+    let (mut r, a) = room_with_admin();
+    let rep = r.rep();
+    let t = r.t;
+    r.send(&a.txt(&rep, 101, TXT_TYPE_CLI_DATA, "get role"), 900);
+    assert!(r.acks_since(t).is_empty(), "CLI replies are not ACKed");
+    let got = r.replies_to(&a, t);
+    assert_eq!(got.len(), 1);
+    assert!(got[0].0 >= t + 300);
+    let d = &got[0].1;
+    assert_eq!(d[4] >> 2, TXT_TYPE_CLI_DATA);
+    assert_ne!(
+        &d[..4],
+        &101u32.to_le_bytes(),
+        "the reply timestamp differs from the request"
+    );
+    let end = d.iter().rposition(|&x| x != 0).unwrap() + 1;
+    assert_eq!(&d[5..end], b"> room_server");
+    assert_eq!(r.handler().num_posted(), 0, "a CLI text is not a post");
+}
+
+#[test]
+fn a_retried_cli_command_and_a_member_get_no_reply() {
+    let (mut r, a, b) = room_with_two();
+    let rep = r.rep();
+    // The login timestamp is the window: the same one again is a retry.
+    let t = r.t;
+    r.send(&a.txt(&rep, 100, TXT_TYPE_CLI_DATA, "get role"), 900);
+    assert!(r.replies_to(&a, t).is_empty());
+    // A member is not an admin.
+    r.send(&b.txt(&rep, 150, TXT_TYPE_CLI_DATA, "get role"), 900);
+    assert!(r.replies_to(&b, t).is_empty());
+    assert!(r.handler().jobs.is_empty());
+}
+
+#[test]
+fn an_admins_plain_text_is_a_post_not_a_command() {
+    let (mut r, a) = room_with_admin();
+    let rep = r.rep();
+    let t = r.t;
+    r.send(&a.txt(&rep, 101, TXT_TYPE_PLAIN, "reboot"), 900);
+    assert_eq!(r.handler().num_posted(), 1);
+    assert_eq!(r.acks_since(t).len(), 1);
+    assert!(r.fx.iter().all(|f| f.1.reboot.is_none()));
+}
+
+#[test]
+fn remote_setperm_defers_the_acl_write_by_five_seconds() {
+    let (mut r, a) = room_with_admin();
+    r.run(5_500); // let the login's own write go
+    let rep = r.rep();
+    let newbie = Client::new(55);
+    let hex: std::string::String = newbie
+        .pubk()
+        .iter()
+        .map(|b| std::format!("{b:02x}"))
+        .collect();
+    let t = r.t;
+    r.send(
+        &a.txt(
+            &rep,
+            101,
+            TXT_TYPE_CLI_DATA,
+            &std::format!("setperm 03 {hex}"),
+        ),
+        900,
+    );
+    let got = r.replies_to(&a, t);
+    let d = &got[0].1;
+    let end = d.iter().rposition(|&x| x != 0).unwrap() + 1;
+    assert_eq!(&d[5..end], b"OK");
+    assert!(
+        r.handler()
+            .acl()
+            .get_client(&newbie.pubk())
+            .unwrap()
+            .is_admin()
+    );
+    assert!(!r.saves_since(t).contains(SaveMask::ACL), "not immediately");
+    r.run(4_300);
+    assert!(r.saves_since(t).contains(SaveMask::ACL), "after the 5 s");
+}
+
+#[test]
+fn console_room_post_and_repeat_and_neighbors() {
+    let (mut r, a) = room_with_admin();
+    let out = r.console("room.post hello everyone");
+    assert!(out.contains("-> OK"), "{out:?}");
+    assert_eq!(r.handler().num_posted(), 1);
+    let me = r.rep();
+    let p = *r
+        .handler()
+        .posts
+        .iter()
+        .find(|p| p.post_timestamp != 0)
+        .unwrap();
+    assert_eq!(
+        (p.author, p.text_bytes()),
+        (me.pub_key, &b"hello everyone"[..])
+    );
+    // The admin gets it pushed.
+    r.rig.rtc.0 = T0_RTC + 10;
+    assert!(r.next_push_to(&a, 4_000).is_some());
+    let out = r.console("room.post");
+    assert!(out.contains("Err - empty message"), "{out:?}");
+    let out = r.console("set repeat on");
+    assert!(out.contains("ERR - repeat now deprecated"), "{out:?}");
+    assert_eq!(r.handler().prefs.disable_fwd, 1);
+    let out = r.console("get neighbors");
+    assert!(out.ends_with("  -> ??: neighbors\r\n"), "{out:?}");
+    let out = r.console("neighbors");
+    assert!(out.ends_with("  -> not supported\r\n"), "{out:?}");
+    let out = r.console("get role");
+    assert!(out.contains("room_server"), "{out:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Forwarding, persistence
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_room_server_never_forwards_even_with_forwarding_enabled() {
+    let mut r = Room::new(4);
+    r.handler().prefs.disable_fwd = 0;
+    let ext = LocalIdentity::from_seed(&[40; 32]);
+    r.run(5);
+    let t = r.t;
+    r.send(&signed_advert(&ext, ROUTE_TYPE_FLOOD, b"ext"), 1500);
+    assert!(
+        r.air
+            .iter()
+            .all(|f| f.0 < t || parse(&f.1).payload_type() != PAYLOAD_TYPE_ADVERT),
+        "nothing forwarded"
+    );
+}
+
+#[test]
+fn only_admins_survive_a_reboot_and_posts_are_gone() {
+    let (mut r, admin, b) = room_with_two();
+    let rep = r.rep();
+    r.send(&b.txt(&rep, 200, TXT_TYPE_PLAIN, "ephemeral"), 100);
+    assert_eq!(r.handler().acl().len(), 2);
+    // Saved as the platform does for the role's ACL bit.
+    block_on(Persist::save(&mut r.role, SaveMask::ACL, &mut r.store)).expect("save acl");
+    let store = core::mem::take(&mut r.store);
+    let (mut r2, boot) = Room::boot_on(777, store);
+    assert_eq!(boot.identity, crate::role::IdentitySource::Loaded);
+    assert_eq!(r2.rep(), rep);
+    let acl = r2.handler().acl();
+    assert_eq!(acl.len(), 1, "the read-write member is not saved");
+    let e = acl.get_client(&admin.pubk()).unwrap();
+    assert!(e.is_admin());
+    assert_ne!(e.shared_secret, [0; 32]);
+    assert_eq!(r2.handler().num_posted(), 0);
+    assert!(r2.handler().posts.iter().all(|p| p.post_timestamp == 0));
+}
+
+#[test]
+fn the_acl_file_keeps_sync_since() {
+    let mut r = Room::new(1);
+    r.run(2);
+    let a = Client::new(10);
+    login(&mut r, &a, 100, 4242, PW);
+    block_on(Persist::save(&mut r.role, SaveMask::ACL, &mut r.store)).expect("save acl");
+    let store = core::mem::take(&mut r.store);
+    let (mut r2, _) = Room::boot_on(5, store);
+    let e = r2.handler().acl().get_client(&a.pubk()).unwrap().clone();
+    assert_eq!(e.extra.room.sync_since, 4242);
+    assert_eq!(
+        (e.last_timestamp, e.last_activity),
+        (100, 0),
+        "the replay window is restored from the sidecar; the activity time is RAM-only"
+    );
+    // And a freshly loaded admin has no pending push state.
+    assert_eq!(e.extra.room.pending_ack, 0);
+}
+
+#[test]
+fn a_blank_role_starts_empty() {
+    let r = RoomServerRole::<Rd>::blank(QueueRadio::new());
+    assert_eq!(r.out_reboot, Slot::Empty);
+    assert!(!r.out_power_off && !r.out_factory_reset);
+    assert_eq!(r.zc.inner().posts.len(), 0);
+    assert_eq!(r.zc.inner().next_push, 0);
+    // Raw-guest perms constant sanity: guest is role 0.
+    assert_eq!(PERM_ACL_GUEST, 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Replay protection (P5 security review)
+// ---------------------------------------------------------------------------------------------
+
+/// A trusted clock: the build is a day older than the RTC.
+const EPOCH_OK: u32 = T0_RTC - 86_400;
+
+fn room_epoch(epoch: u32) -> (Box<Room>, Client) {
+    let mut r = Room::boot_epoch(1, Store::new(), epoch).0;
+    r.run(2);
+    (r, Client::new(10))
+}
+
+fn answered(r: &mut Room, c: &Client, ts: u32) -> bool {
+    let rep = r.rep();
+    let t = r.t;
+    r.send(&c.req(&rep, ts, &[0x07]), 800);
+    !r.replies_to(c, t).is_empty()
+}
+
+/// Persists the ACL as the platform does and boots a fresh room on the same storage.
+fn reboot(mut r: Box<Room>, epoch: u32) -> Box<Room> {
+    block_on(Persist::save(&mut r.role, SaveMask::ACL, &mut r.store)).expect("save acl");
+    let store = core::mem::take(&mut r.store);
+    let mut r2 = Room::boot_epoch(777, store, epoch).0;
+    r2.run(2);
+    r2
+}
+
+#[test]
+fn a_recorded_admin_request_is_refused_after_a_reboot() {
+    let (mut r, a) = room_epoch(EPOCH_OK);
+    login(&mut r, &a, T0_RTC - 100, 0, PW);
+    assert!(answered(&mut r, &a, T0_RTC - 50));
+    let mut r2 = reboot(r, EPOCH_OK);
+    assert!(!answered(&mut r2, &a, T0_RTC - 50), "replayed request");
+    assert!(!answered(&mut r2, &a, T0_RTC - 90));
+    assert!(answered(&mut r2, &a, T0_RTC - 49), "a newer command works");
+}
+
+#[test]
+fn room_sidecar_missing_or_corrupt_falls_back_to_the_clock_floor() {
+    for damage in 0..3 {
+        let (mut r, a) = room_epoch(EPOCH_OK);
+        login(&mut r, &a, T0_RTC - 100, 0, PW);
+        block_on(Persist::save(&mut r.role, SaveMask::ACL, &mut r.store)).expect("save acl");
+        let mut store = core::mem::take(&mut r.store);
+        match damage {
+            0 => block_on(crate::storage::Storage::remove(
+                &mut store,
+                "/repeater/acl_ts",
+            ))
+            .unwrap(),
+            1 => {
+                let mut f = store.get("/repeater/acl_ts").unwrap().to_vec();
+                f[6] ^= 1;
+                store.put("/repeater/acl_ts", &f).unwrap();
+            }
+            _ => store.put("/repeater/acl_ts", &[1, 2, 3]).unwrap(),
+        }
+        let mut r2 = Room::boot_epoch(777, store, EPOCH_OK).0;
+        r2.run(2);
+        assert_eq!(r2.handler().acl().len(), 1, "damage {damage}");
+        assert!(!answered(&mut r2, &a, T0_RTC - 3_700), "damage {damage}");
+        assert!(answered(&mut r2, &a, T0_RTC - 60), "damage {damage}");
+    }
+}
+
+#[test]
+fn room_clock_floor_needs_a_trusted_rtc() {
+    let (mut r, a) = room_epoch(EPOCH_OK);
+    login(&mut r, &a, T0_RTC - 4_000, 0, PW);
+    assert!(r.handler().acl().is_empty(), "stale admin login refused");
+    login(&mut r, &a, T0_RTC - 3_000, 0, PW);
+    assert!(!answered(&mut r, &a, T0_RTC - 3_700));
+    assert!(answered(&mut r, &a, T0_RTC - 2_000));
+    {
+        let epoch = 0;
+        let (mut r, a) = room_epoch(epoch);
+        login(&mut r, &a, 5, 0, PW);
+        assert!(answered(&mut r, &a, 6), "epoch {epoch}");
+    }
+}
+
+#[test]
+fn requests_and_keep_alives_need_a_strictly_newer_timestamp() {
+    let (mut r, a) = room_with_admin(); // last timestamp 100
+    let rep = r.rep();
+    // A keep-alive (type 2) with `forceSince`: the replay moves nothing, a newer one does.
+    let keep = |ts: u32, since: u32| {
+        let mut body = vec![0x02];
+        body.extend_from_slice(&since.to_le_bytes());
+        a.req(&rep, ts, &body)
+    };
+    r.send(&keep(100, 777), 300);
+    assert_eq!(
+        r.handler()
+            .acl()
+            .get_client(&a.pubk())
+            .unwrap()
+            .extra
+            .room
+            .sync_since,
+        0
+    );
+    r.send(&keep(99, 777), 300);
+    assert_eq!(
+        r.handler()
+            .acl()
+            .get_client(&a.pubk())
+            .unwrap()
+            .extra
+            .room
+            .sync_since,
+        0
+    );
+    r.send(&keep(101, 777), 300);
+    let e = r.handler().acl().get_client(&a.pubk()).unwrap();
+    assert_eq!((e.extra.room.sync_since, e.last_timestamp), (777, 101));
+    // Back-to-back requests with increasing timestamps keep working (D54: the window advances
+    // on arrival).
+    assert!(answered(&mut r, &a, 102));
+    assert!(answered(&mut r, &a, 103));
+    assert!(!answered(&mut r, &a, 103));
+}
+
+/// An open room whose table is full of the given roles, 32 entries (none logged in).
+fn full_room(roles: &[u8]) -> Box<Room> {
+    let mut r = Room::new(1);
+    r.run(2);
+    r.handler().prefs.allow_read_only = 1;
+    for (i, &perm) in roles.iter().enumerate() {
+        let id = *LocalIdentity::from_seed(&[100 + i as u8; 32]).identity();
+        let c = r.handler().acl.put_client(&id, perm).expect("room");
+        c.last_activity = 1_000 + i as u32;
+    }
+    assert_eq!(r.handler().acl().len(), roles.len());
+    r
+}
+
+#[test]
+fn a_guest_login_evicts_only_a_guest_and_is_refused_when_there_is_none() {
+    use meshcore::acl::{PERM_ACL_ADMIN, PERM_ACL_GUEST, PERM_ACL_READ_WRITE};
+    let guest = Client::new(11);
+    let n = meshcore::acl::MAX_CLIENTS;
+    // One guest among admins and members: it is the one evicted, however recent.
+    let mut roles = vec![PERM_ACL_ADMIN; n];
+    roles[5] = PERM_ACL_READ_WRITE;
+    roles[n - 1] = PERM_ACL_GUEST;
+    let mut r = full_room(&roles);
+    let victim = *LocalIdentity::from_seed(&[100 + (n as u8 - 1); 32]).identity();
+    let rep = r.rep();
+    r.send(&guest.login(&rep, 100, 0, b"", ROUTE_TYPE_DIRECT), 400);
+    let acl = r.handler().acl();
+    assert!(acl.get_client(&guest.pubk()).is_some(), "the guest got in");
+    assert!(
+        acl.get_client(&victim.pub_key).is_none(),
+        "the old guest went"
+    );
+    assert_eq!(acl.iter().filter(|c| c.is_admin()).count(), n - 2);
+    // No guest left: a second guest is refused and nobody is evicted.
+    let other = Client::new(12);
+    let mut roles = vec![PERM_ACL_ADMIN; n];
+    roles[0] = PERM_ACL_READ_WRITE;
+    let mut r = full_room(&roles);
+    let rep = r.rep();
+    let t = r.t;
+    r.send(&other.login(&rep, 100, 0, b"", ROUTE_TYPE_DIRECT), 400);
+    assert!(r.replies_to(&other, t).is_empty(), "refused: no reply");
+    assert_eq!(r.handler().acl().len(), n);
+    assert!(r.handler().acl().get_client(&other.pubk()).is_none());
+    assert_eq!(
+        r.handler().acl().iter().filter(|c| c.is_admin()).count(),
+        n - 1
+    );
+}
+
+#[test]
+fn a_replayed_admin_login_evicts_nobody_and_guests_are_not_floored() {
+    use meshcore::acl::PERM_ACL_GUEST;
+    // A trusted clock; the table is full of guests. An admin login older than the floor is
+    // refused before any entry is made, so no guest is thrown out for it.
+    let mut r = Room::boot_epoch(1, Store::new(), EPOCH_OK).0;
+    r.run(2);
+    r.handler().prefs.allow_read_only = 1;
+    let n = meshcore::acl::MAX_CLIENTS;
+    for i in 0..n {
+        let id = *LocalIdentity::from_seed(&[100 + i as u8; 32]).identity();
+        r.handler()
+            .acl
+            .put_client(&id, PERM_ACL_GUEST)
+            .expect("room");
+    }
+    let c = Client::new(12);
+    let rep = r.rep();
+    r.send(
+        &c.login(&rep, T0_RTC - 5_000, 0, PW, ROUTE_TYPE_DIRECT),
+        400,
+    );
+    assert_eq!(r.handler().acl().len(), n);
+    assert!(r.handler().acl().get_client(&c.pubk()).is_none());
+    // A fresh one gets in, evicting a guest.
+    r.send(&c.login(&rep, T0_RTC - 5, 0, PW, ROUTE_TYPE_DIRECT), 400);
+    assert!(r.handler().acl().get_client(&c.pubk()).unwrap().is_admin());
+    assert_eq!(r.handler().acl().len(), n);
+    // A guest whose clock is hours behind still logs in: the floor is for admins only.
+    let g = Client::new(13);
+    r.send(
+        &g.login(&rep, T0_RTC - 50_000, 0, b"", ROUTE_TYPE_DIRECT),
+        400,
+    );
+    assert!(r.handler().acl().get_client(&g.pubk()).is_some());
+}
+
+#[test]
+fn gps_fix_sets_the_clock_anchor_and_live_position() {
+    let mut r = Room::new(31);
+    let g = crate::testkit::FakeGps::default();
+    g.available.set(true);
+    g.fix.set(Some(crate::gps::GpsFix {
+        lat_ndeg: 10_500_000_000,
+        lon_ndeg: -20_250_000_000,
+        utc: Some(1_795_000_000),
+        at_ms: 0,
+        sats: 7,
+        alt_cm: 0,
+    }));
+    r.board.inner.gps = Some(g);
+    r.tick();
+    assert_eq!(r.rig.rtc.0, 1_795_000_000);
+    assert_eq!((r.handler().live_lat, r.handler().live_lon), (10.5, -20.25));
+    let t = r.t;
+    let floor = r.handler().anchor.floor(1_795_000_000, t);
+    assert_eq!(floor, 1_795_000_000 - meshcore::acl::REPLAY_WINDOW_SECS);
+}

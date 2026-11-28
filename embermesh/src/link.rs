@@ -1,0 +1,112 @@
+//! The companion link (BLE, USB serial or TCP frames) and the console byte stream
+//! (P3-ROLES-DESIGN, link.rs).
+
+use meshcore::consts::MAX_FRAME_SIZE;
+
+/// One companion protocol frame.
+pub type Frame = heapless::Vec<u8, { MAX_FRAME_SIZE }>;
+
+/// The link cannot take a frame now; the sender keeps it and retries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkBusy;
+
+/// A change of the link's connection state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkEvent {
+    /// A client connected.
+    Connected,
+    /// The client went away.
+    Disconnected,
+}
+
+/// A framed, non-blocking link to the companion app (`MultiSerialInterface` semantics).
+pub trait CompanionLink {
+    /// Whether a client is connected.
+    fn is_connected(&self) -> bool;
+    /// Whether the next [`try_send`](Self::try_send) would be refused.
+    fn is_write_busy(&self) -> bool;
+    /// Queues a whole frame or nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`LinkBusy`] when the frame cannot be taken now.
+    fn try_send(&mut self, frame: &[u8]) -> Result<(), LinkBusy>;
+    /// The next received frame, if any.
+    fn try_recv(&mut self) -> Option<Frame>;
+    /// The next connection event. On [`LinkEvent::Disconnected`] the companion cancels
+    /// sync-pending, the contact iterator and sign state.
+    fn take_event(&mut self) -> Option<LinkEvent>;
+    /// The app's initial sync is complete (the companion has answered "no more messages"). BLE
+    /// uses it to request its relaxed connection parameters once per connection (ZephCore
+    /// `zephcore_ble_conn_params_ready`). Default: nothing.
+    fn sync_finished(&mut self) {}
+}
+
+/// A byte console (USB CDC or stdin).
+pub trait Console {
+    /// Reads waiting bytes into `buf` without blocking; 0 means nothing is waiting.
+    fn read(&mut self, buf: &mut [u8]) -> usize;
+    /// Writes best effort; drops what does not fit.
+    fn write(&mut self, data: &[u8]);
+    /// Bytes [`write`](Self::write) accepts now without dropping. Raw-stream roles (KISS) write
+    /// only whole frames that fit.
+    fn write_room(&self) -> usize {
+        usize::MAX
+    }
+}
+
+/// The link of a server role: never connected, no traffic.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NullLink;
+
+impl CompanionLink for NullLink {
+    fn is_connected(&self) -> bool {
+        false
+    }
+    fn is_write_busy(&self) -> bool {
+        false
+    }
+    /// Accepts and discards the frame.
+    fn try_send(&mut self, _frame: &[u8]) -> Result<(), LinkBusy> {
+        Ok(())
+    }
+    fn try_recv(&mut self) -> Option<Frame> {
+        None
+    }
+    fn take_event(&mut self) -> Option<LinkEvent> {
+        None
+    }
+}
+
+/// A console with no input that discards output.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NullConsole;
+
+impl Console for NullConsole {
+    fn read(&mut self, _buf: &mut [u8]) -> usize {
+        0
+    }
+    fn write(&mut self, _data: &[u8]) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn null_link_is_inert() {
+        let mut l = NullLink;
+        assert!(!l.is_connected() && !l.is_write_busy());
+        assert_eq!(l.try_send(&[1, 2]), Ok(()));
+        assert_eq!(l.try_recv(), None);
+        assert_eq!(l.take_event(), None);
+    }
+
+    #[test]
+    fn null_console_is_inert() {
+        let mut c = NullConsole;
+        let mut b = [0u8; 4];
+        assert_eq!(c.read(&mut b), 0);
+        c.write(b"x");
+    }
+}

@@ -1,0 +1,26 @@
+[package]
+name = "embermesh"
+description = "ZephCore roles, extensions, CLI and prefs schema (no_std)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+meshcore = { package = "ember-meshcore", path = "../../ember-meshcore/meshcore" }
+heapless = { version = "0.9.4", default-features = false, features = ["zeroize"] }
+zeroize = { version = "1.9", default-features = false }
+
+
+[features]
+# In-memory `RamStorage` for host builds (always available under `cfg(test)`).
+ram = []
+# Test doubles (`testkit` module), always available under `cfg(test)`.
+testkit = []
+
+[dev-dependencies]
+# The kiss_session vector replay (roles/kiss/tests.rs) reads ember-meshcore/vectors/framing.json.
+serde_json = "1"

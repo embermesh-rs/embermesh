@@ -1,0 +1,30 @@
+//! ZephCore roles, extensions, CLI and prefs schema.
+//!
+//! The roles, CLI and prefs are in the modules below.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+#[cfg(test)]
+extern crate std;
+
+pub mod board;
+pub mod cli;
+pub mod cli_console;
+pub mod clock;
+pub mod datastore;
+pub mod effects;
+pub mod ext;
+pub mod gps;
+pub mod link;
+pub mod policy;
+pub mod prefs;
+pub mod radio_ctl;
+pub mod role;
+pub mod roles;
+pub mod storage;
+#[cfg(any(test, feature = "testkit"))]
+pub mod testkit;
+pub mod tx_guard;
+pub mod ui;
+pub mod version;

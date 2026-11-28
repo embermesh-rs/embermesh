@@ -1,0 +1,2367 @@
+//! Golden replies for every command in `docs/CLI_commands.md`.
+//!
+//! Each expected string is read off ZephCore's source, not produced by this implementation:
+//! the `snprintf`/`strcpy` text in `helpers/CommonCLI.cpp` (`CC`), `app/RepeaterMesh.cpp` (`RM`),
+//! `app/RoomServerMesh.cpp` (`RS`), `src/main_companion.cpp` (`MC`), `app/PowerPolicy.cpp` (`PP`),
+//! `app/CompanionWifi.cpp` (`CW`), `app/CompanionMesh.cpp` (`CM`). Numbers (dates, `%.3f` text)
+//! were evaluated with Python's `time.gmtime` and `'%.3f' %` (the same exact conversion as
+//! glibc). A comment names the C++ site for the less obvious ones. The catalog has no CLI case;
+//! UNIT-OFFGRID-001..003 (in `offgrid.rs`) and UNIT-PREFS-012 (here) are the catalog tests that
+//! touch the CLI.
+
+use std::cell::Cell;
+use std::string::{String as Str, ToString};
+use std::vec::Vec;
+
+use meshcore::identity::LocalIdentity;
+use meshcore::time::{ClockError, TimeSource};
+
+use super::host::*;
+use super::offgrid::OffgridResult;
+use super::region::RegionState;
+use super::*;
+use crate::effects::{AdvertRequest, ModemConfig, RadioChange, RebootKind, SaveMask};
+use crate::prefs::{NodePrefs, set_cstr};
+
+struct Mock {
+    caps: CliCaps,
+    prefs: NodePrefs,
+    id: LocalIdentity,
+    staged: Option<LocalIdentity>,
+    now: Cell<u32>,
+    clock_sets: Vec<(u32, TimeSource)>,
+    console: Vec<Str>,
+    neighbors: Option<Vec<Neighbor>>,
+    removed: Vec<Vec<u8>>,
+    regions: Option<RegionState>,
+    acl: Vec<(u8, [u8; 32])>,
+    sensors: Vec<(Str, Str)>,
+    gps_detected: bool,
+    gps_on: bool,
+    gps: Option<GpsInfo>,
+    battery: u16,
+    adc: f32,
+    adc_ok: bool,
+    ota: Option<OtaStart>,
+    calls: Vec<Str>,
+    side_ok: bool,
+    offgrid: bool,
+    offgrid_active: bool,
+    rotate: Result<(), RotateError>,
+    vibrate: bool,
+    time_sync: bool,
+    wifi_ip: Option<&'static str>,
+    pm_text: Option<&'static str>,
+    cad_text: Option<&'static str>,
+    freq_text: Option<&'static str>,
+    ota_stop: OtaStop,
+    key_export: bool,
+    key_import: bool,
+}
+
+fn seed_id() -> LocalIdentity {
+    LocalIdentity::from_seed(&[7u8; 32])
+}
+
+impl Mock {
+    fn new(role: Role) -> Self {
+        let mut caps = CliCaps::repeater();
+        caps.role = role;
+        let mut prefs = match role {
+            Role::Repeater => NodePrefs::repeater(&caps.build),
+            Role::RoomServer => NodePrefs::room(&caps.build),
+            Role::Companion => NodePrefs::companion(&caps.build),
+            Role::Sensor => NodePrefs::sensor(&caps.build),
+        };
+        prefs.tx_power_dbm = 22;
+        Self {
+            caps,
+            prefs,
+            id: seed_id(),
+            staged: None,
+            now: Cell::new(1_715_770_351),
+            clock_sets: Vec::new(),
+            console: Vec::new(),
+            neighbors: None,
+            removed: Vec::new(),
+            regions: None,
+            acl: Vec::new(),
+            sensors: Vec::new(),
+            gps_detected: false,
+            gps_on: false,
+            gps: None,
+            battery: 3900,
+            adc: 0.0,
+            adc_ok: false,
+            ota: None,
+            calls: Vec::new(),
+            side_ok: false,
+            offgrid: false,
+            offgrid_active: false,
+            rotate: Err(RotateError::NotSupported),
+            vibrate: false,
+            time_sync: false,
+            wifi_ip: None,
+            pm_text: None,
+            cad_text: None,
+            freq_text: None,
+            ota_stop: OtaStop::NotSupported,
+            key_export: true,
+            key_import: true,
+        }
+    }
+    fn repeater() -> Self {
+        let mut m = Self::new(Role::Repeater);
+        m.regions = Some(RegionState::new());
+        m.neighbors = Some(Vec::new());
+        m
+    }
+    fn room() -> Self {
+        let mut m = Self::new(Role::RoomServer);
+        m.regions = Some(RegionState::new());
+        m
+    }
+    fn companion() -> Self {
+        Self::new(Role::Companion)
+    }
+}
+
+impl CliHost for Mock {
+    fn caps(&self) -> &CliCaps {
+        &self.caps
+    }
+    fn prefs(&self) -> &NodePrefs {
+        &self.prefs
+    }
+    fn prefs_mut(&mut self) -> &mut NodePrefs {
+        &mut self.prefs
+    }
+    fn firmware_version(&self) -> &str {
+        "v1.17.4"
+    }
+    fn build_date(&self) -> &str {
+        "24 Nov 2026"
+    }
+    fn manufacturer_name(&self) -> &str {
+        "XIAO nRF52840"
+    }
+    fn identity(&self) -> &LocalIdentity {
+        &self.id
+    }
+    fn private_key_export_allowed(&self) -> bool {
+        self.key_export
+    }
+    fn private_key_import_allowed(&self) -> bool {
+        self.key_import
+    }
+    fn stage_identity(&mut self, id: LocalIdentity) {
+        self.staged = Some(id);
+    }
+    fn clock_now(&self) -> u32 {
+        self.now.get()
+    }
+    fn clock_set(&mut self, secs: u32, src: TimeSource) -> Result<(), ClockError> {
+        self.clock_sets.push((secs, src));
+        if secs < self.now.get() && !matches!(src, TimeSource::ClockReboot) {
+            return Err(ClockError::BackwardStep);
+        }
+        self.now.set(secs);
+        Ok(())
+    }
+    fn battery_mv(&mut self) -> u16 {
+        self.battery
+    }
+    fn usb_powered(&self) -> Option<bool> {
+        Some(false)
+    }
+    fn adc_multiplier(&self) -> f32 {
+        self.adc
+    }
+    fn set_adc_multiplier(&mut self, m: f32) -> bool {
+        if !self.adc_ok {
+            return false;
+        }
+        self.adc = m;
+        true
+    }
+    fn set_rx_boosted_gain(&mut self, _on: bool) -> bool {
+        self.side_ok
+    }
+    fn config_side_detectors(&mut self, sfs: &[u8]) -> bool {
+        self.calls.push(std::format!("side {sfs:?}"));
+        self.side_ok
+    }
+    fn set_backoff_multiplier(&mut self, m: f32) {
+        self.calls.push(std::format!("backoff {m}"));
+    }
+    fn apply_cad_prefs(&mut self) {
+        self.calls.push("apply_cad".to_string());
+    }
+    fn reset_cad_stats(&mut self) {
+        self.calls.push("reset_cad_stats".to_string());
+    }
+    fn clear_stats(&mut self) {
+        self.calls.push("clear_stats".to_string());
+    }
+    fn core_stats(&mut self) -> Option<CoreStats> {
+        Some(CoreStats {
+            battery_mv: 3900,
+            uptime_secs: 125,
+            errors: 0,
+            queue_len: 2,
+        })
+    }
+    fn radio_stats(&mut self) -> Option<RadioStats> {
+        Some(RadioStats {
+            noise_floor: -110,
+            last_rssi: -90,
+            last_snr: 5.25,
+            tx_air_secs: 12,
+            rx_air_secs: 34,
+        })
+    }
+    fn packet_stats(&mut self) -> Option<PacketStats> {
+        Some(PacketStats {
+            recv: 10,
+            sent: 9,
+            flood_tx: 4,
+            direct_tx: 5,
+            flood_rx: 6,
+            direct_rx: 7,
+            recv_errors: 1,
+        })
+    }
+    fn neighbors(&self) -> Option<&[Neighbor]> {
+        self.neighbors.as_deref()
+    }
+    fn remove_neighbor(&mut self, key: &[u8]) {
+        self.removed.push(key.to_vec());
+    }
+    fn regions(&mut self) -> Option<&mut RegionState> {
+        self.regions.as_mut()
+    }
+    fn default_region_changed(&mut self) {
+        self.calls.push("default_region_changed".to_string());
+    }
+    fn apply_permissions(&mut self, pubkey: &[u8], perms: u8) -> bool {
+        self.calls
+            .push(std::format!("perm {} {perms}", pubkey.len()));
+        perms != 0xEE
+    }
+    fn for_each_acl(&self, f: &mut dyn FnMut(u8, &[u8; 32])) {
+        for (p, k) in &self.acl {
+            f(*p, k);
+        }
+    }
+    fn console_write(&mut self, bytes: &[u8]) {
+        self.console.push(Str::from_utf8_lossy(bytes).into_owned());
+    }
+    fn room_post(&mut self, msg: &str) {
+        self.calls.push(std::format!("post {msg}"));
+    }
+    fn sensor_num_settings(&self) -> usize {
+        self.sensors.len()
+    }
+    fn sensor_setting_name(&self, i: usize) -> Option<&str> {
+        self.sensors.get(i).map(|s| s.0.as_str())
+    }
+    fn sensor_setting_value(&self, i: usize) -> Option<SettingValue> {
+        self.sensors
+            .get(i)
+            .and_then(|s| SettingValue::try_from(s.1.as_str()).ok())
+    }
+    fn sensor_setting_by_key(&self, key: &str) -> Option<SettingValue> {
+        self.sensors
+            .iter()
+            .find(|s| s.0 == key)
+            .and_then(|s| SettingValue::try_from(s.1.as_str()).ok())
+    }
+    fn sensor_set_setting(&mut self, key: &str, value: &str) -> bool {
+        match self.sensors.iter_mut().find(|s| s.0 == key) {
+            Some(s) => {
+                s.1 = value.to_string();
+                true
+            }
+            None => false,
+        }
+    }
+    fn gps_detected(&self) -> bool {
+        self.gps_detected
+    }
+    fn gps_enabled(&self) -> bool {
+        self.gps_on
+    }
+    fn gps_info(&self) -> Option<GpsInfo> {
+        self.gps
+    }
+    fn sensor_position(&self) -> (f64, f64) {
+        (47.5, -122.25)
+    }
+    fn gps_format_diagnostics(&mut self, out: &mut dyn core::fmt::Write, _cap: usize) {
+        let _ = out.write_str("en:1 ok:5");
+    }
+    fn gps_diag_report(&mut self, out: &mut dyn core::fmt::Write, _cap: usize) {
+        let _ = out.write_str("diag=on cfg=uart");
+    }
+    fn gps_poll_interval_sec(&self) -> u32 {
+        self.prefs.gps_interval
+    }
+    fn ota_start(&mut self) -> OtaStart {
+        self.ota.unwrap_or(OtaStart::Unavailable)
+    }
+    fn buzzer_has_vibrate(&self) -> bool {
+        self.vibrate
+    }
+    fn set_display_rotated(&mut self, _on: bool) -> Result<(), RotateError> {
+        self.rotate
+    }
+    fn mesh_time_sync_available(&self) -> bool {
+        self.time_sync
+    }
+    fn format_mesh_time_sync(
+        &mut self,
+        out: &mut dyn core::fmt::Write,
+        _cap: usize,
+        now: u32,
+        enabled: bool,
+    ) {
+        let _ = write!(out, "sync {now} {enabled}");
+    }
+    fn has_offgrid_mode(&self) -> bool {
+        self.offgrid
+    }
+    fn is_offgrid_active(&self) -> bool {
+        self.offgrid_active
+    }
+    fn set_offgrid_mode(&mut self, on: bool) -> OffgridResult {
+        if self.prefs.freq > 2000.0 {
+            return OffgridResult::NoBand;
+        }
+        self.offgrid_active = on;
+        if on {
+            self.prefs.freq = 869.495;
+        }
+        OffgridResult::Retuned
+    }
+    fn format_pm_stats(&mut self, out: &mut dyn core::fmt::Write, _cap: usize) -> bool {
+        self.pm_text.is_some_and(|t| out.write_str(t).is_ok())
+    }
+    fn format_cad_status(&mut self, out: &mut dyn core::fmt::Write, _cap: usize) -> bool {
+        self.cad_text.is_some_and(|t| out.write_str(t).is_ok())
+    }
+    fn format_freq_error(&mut self, out: &mut dyn core::fmt::Write, _cap: usize) -> bool {
+        self.freq_text.is_some_and(|t| out.write_str(t).is_ok())
+    }
+    fn ota_stop(&mut self) -> OtaStop {
+        self.ota_stop
+    }
+    fn pm_console_window_remaining_s(&self) -> u32 {
+        90
+    }
+    fn vcontact_changed(&mut self, en: bool) {
+        self.calls.push(std::format!("vcontact {en}"));
+    }
+    fn wifi_ip(&self, out: &mut dyn core::fmt::Write) -> bool {
+        match self.wifi_ip {
+            Some(ip) => out.write_str(ip).is_ok(),
+            None => false,
+        }
+    }
+}
+
+use core::fmt::Write as _;
+
+fn run(m: &mut Mock, cmd: &str, ts: u32) -> (Str, Effects) {
+    let mut r = heapless::String::<160>::new();
+    let fx = handle(cmd, ts, &mut r, m);
+    (r.as_str().to_string(), fx)
+}
+
+/// Reply only.
+fn say(m: &mut Mock, cmd: &str) -> Str {
+    run(m, cmd, 0).0
+}
+
+fn remote(m: &mut Mock, cmd: &str) -> Str {
+    run(m, cmd, 1_715_770_400).0
+}
+
+#[track_caller]
+fn eq(m: &mut Mock, cmd: &str, want: &str) {
+    assert_eq!(say(m, cmd), want, "local `{cmd}`");
+}
+
+#[track_caller]
+fn eq_remote(m: &mut Mock, cmd: &str, want: &str) {
+    assert_eq!(remote(m, cmd), want, "remote `{cmd}`");
+}
+
+fn saved(fx: &Effects) -> bool {
+    fx.save.contains(SaveMask::PREFS)
+}
+
+fn hex(b: &[u8]) -> Str {
+    let mut s = Str::new();
+    for x in b {
+        let _ = write!(s, "{x:02X}");
+    }
+    s
+}
+
+// ---- System ----------------------------------------------------------------------------
+
+#[test]
+fn system_commands() {
+    let mut m = Mock::repeater();
+    eq(&mut m, "ver", "v1.17.4 (Build: 24 Nov 2026)"); // CC:522
+    eq(&mut m, "version", "v1.17.4 (Build: 24 Nov 2026)"); // memcmp(command, "ver", 3)
+    eq(&mut m, "board", "XIAO nRF52840");
+    eq(
+        &mut m,
+        "power",
+        "batt:3900 mV usb:no solar_chg:n/a ext:no charger:no",
+    ); // CC:533
+    eq(&mut m, "powerx", "Unknown command"); // strcmp(command, "power")
+
+    let (r, fx) = run(&mut m, "reboot", 0);
+    assert_eq!(r, "OK - rebooting");
+    assert_eq!(fx.reboot, Some(RebootKind::Normal));
+    let (r, fx) = run(&mut m, "reboot soon", 0);
+    assert_eq!(
+        (r.as_str(), fx.reboot),
+        ("OK - rebooting", Some(RebootKind::Normal))
+    );
+    for c in ["poweroff", "shutdown"] {
+        let (r, fx) = run(&mut m, c, 0);
+        assert_eq!(r, "OK - powering off");
+        assert!(fx.power_off && fx.reboot.is_none());
+    }
+    let (r, fx) = run(&mut m, "clkreboot", 0);
+    assert_eq!(r, "OK - clock reset, rebooting");
+    assert_eq!(fx.reboot, Some(RebootKind::Normal));
+    assert_eq!(m.clock_sets, [(1_715_770_351, TimeSource::ClockReboot)]);
+    let (r, fx) = run(&mut m, "erase", 0);
+    assert_eq!(r, "File system erase: OK - rebooting");
+    assert!(fx.factory_reset && fx.reboot == Some(RebootKind::Normal));
+    // `erase` needs sender_timestamp == 0.
+    let (r, fx) = run(&mut m, "erase", 5);
+    assert_eq!((r.as_str(), fx.factory_reset), ("Unknown command", false));
+}
+
+#[test]
+fn dfu_and_ota() {
+    let mut m = Mock::repeater();
+    for (dfu, want, reboots) in [
+        (DfuSupport::Nrf52, "OK - rebooting to UF2 DFU", true),
+        (
+            DfuSupport::Esp32S3,
+            "OK - rebooting to ESP32 download mode",
+            true,
+        ),
+        (
+            DfuSupport::EspOther,
+            "Err: no DFU mode here - esptool resets this chip itself",
+            false,
+        ),
+        (
+            DfuSupport::None,
+            "Err: no DFU bootloader on this chip - flash over SWD",
+            false,
+        ),
+    ] {
+        m.caps.dfu = dfu;
+        let (r, fx) = run(&mut m, "start dfu", 0);
+        assert_eq!(r, want);
+        assert_eq!(fx.reboot.is_some(), reboots);
+    }
+    for (ota, want, kind) in [
+        (None, "Err: no OTA in this build - flash over USB", None),
+        (
+            Some(OtaStart::RebootToDfu),
+            "OK - rebooting to BLE OTA DFU",
+            Some(RebootKind::BleOta),
+        ),
+        (
+            Some(OtaStart::WifiStarted("192.168.100.1")),
+            "Started: http://192.168.100.1/update",
+            None,
+        ),
+        (Some(OtaStart::WifiAlready), "OTA already active", None),
+        (
+            Some(OtaStart::WifiError(-5)),
+            "Error starting OTA: -5",
+            None,
+        ),
+        (
+            Some(OtaStart::BleOpened(600)),
+            "BLE OTA open for 600 s",
+            None,
+        ),
+        (
+            Some(OtaStart::BleAlready(42)),
+            "BLE OTA already open (42 s left)",
+            None,
+        ),
+        (
+            Some(OtaStart::BleError(-1)),
+            "Error starting BLE OTA: -1",
+            None,
+        ),
+    ] {
+        m.ota = ota;
+        let (r, fx) = run(&mut m, "start ota", 0);
+        assert_eq!(r, want);
+        assert_eq!(fx.reboot, kind);
+    }
+    eq(&mut m, "stop ota", "Not supported");
+    for (stop, want) in [
+        (OtaStop::WifiStopped, "OTA stopped"),
+        (OtaStop::BleClosed, "BLE OTA closed"),
+        (OtaStop::NotActive, "OTA not active"),
+    ] {
+        m.ota_stop = stop;
+        eq(&mut m, "stop ota", want);
+    }
+}
+
+#[test]
+fn host_formatted_replies() {
+    let mut m = Mock::repeater();
+    m.pm_text = Some("> on asleep 12%");
+    eq(&mut m, "get pm", "> on asleep 12%");
+    m.cad_text = Some("a:on o:0");
+    eq(&mut m, "get cad.stats", "> a:on o:0");
+    m.freq_text = Some("mean 12 Hz, min -3, max 20, 9 pkts");
+    eq(
+        &mut m,
+        "get freqerr",
+        "> mean 12 Hz, min -3, max 20, 9 pkts",
+    );
+    // The text is cut to the reply limit.
+    m.cad_text = Some(&"c".repeat(200).leak()[..]);
+    assert_eq!(remote(&mut m, "get cad.stats").len(), 160);
+}
+
+#[test]
+fn powersaving() {
+    let mut m = Mock::repeater();
+    m.caps.power_saving = PowerSaving::Stored;
+    eq(&mut m, "powersaving", "off");
+    let (r, fx) = run(&mut m, "powersaving on", 0);
+    assert_eq!(r, "on - Immediate effect");
+    assert!(saved(&fx) && m.prefs.powersaving_enabled == 1);
+    eq(&mut m, "powersaving", "on");
+    eq(&mut m, "powersaving off", "off");
+    assert_eq!(m.prefs.powersaving_enabled, 0);
+    m.caps.power_saving = PowerSaving::LightSleep;
+    eq(&mut m, "powersaving on", "on - After 90 s (console window)"); // CC:691
+    m.prefs.powersaving_enabled = 0;
+    m.caps.power_saving = PowerSaving::Unsupported;
+    eq(&mut m, "powersaving on", "Board not supported");
+    assert_eq!(m.prefs.powersaving_enabled, 0);
+}
+
+// ---- Clock -----------------------------------------------------------------------------
+
+#[test]
+fn clock_commands() {
+    let mut m = Mock::repeater();
+    eq(&mut m, "clock", "10:52 - 15/5/2024 UTC"); // CC:443
+    eq(&mut m, "clock sync", "ERR: clock cannot go backwards"); // local: sender_timestamp 0
+    // Remote: a newer sender time sets sender + 1 (CC:427).
+    let (r, _) = run(&mut m, "clock sync", 1_800_000_000);
+    assert_eq!(r, "OK - clock set: 08:00 - 15/1/2027 UTC");
+    assert_eq!(
+        m.clock_sets.last(),
+        Some(&(1_800_000_001, TimeSource::Manual))
+    );
+    let (r, _) = run(&mut m, "clock sync", 1_700_000_000);
+    assert_eq!(r, "ERR: clock cannot go backwards");
+    eq(
+        &mut m,
+        "time 1700000000",
+        "(ERR: clock cannot go backwards)",
+    ); // CC:458
+    eq(
+        &mut m,
+        "time 2000000000",
+        "OK - clock set: 03:33 - 18/5/2033 UTC",
+    );
+    // `time` takes digits only and wraps like `_atoi`.
+    eq(
+        &mut m,
+        "time 4294967297",
+        "(ERR: clock cannot go backwards)",
+    );
+    eq(&mut m, "time abc", "(ERR: clock cannot go backwards)");
+    eq(&mut m, "clockwork", "03:33 - 18/5/2033 UTC"); // prefix match, as ZephCore
+}
+
+// ---- Advertisement, neighbours ------------------------------------------------------------
+
+#[test]
+fn advert_and_neighbors() {
+    let mut m = Mock::repeater();
+    let (r, fx) = run(&mut m, "advert", 0);
+    assert_eq!(r, "OK - Advert sent");
+    assert_eq!(
+        fx.advert,
+        Some(AdvertRequest {
+            flood: true,
+            delay_ms: 1500
+        })
+    );
+    let (r, fx) = run(&mut m, "advert.zerohop", 0);
+    assert_eq!(r, "OK - zerohop advert sent");
+    assert_eq!(
+        fx.advert,
+        Some(AdvertRequest {
+            flood: false,
+            delay_ms: 1500
+        })
+    );
+
+    eq(&mut m, "neighbors", "-none-"); // RM:1245
+    let n = |k: u8, heard: u32, snr: i8| Neighbor {
+        pub_key: [k; 32],
+        heard_timestamp: heard,
+        snr,
+    };
+    m.neighbors = Some(std::vec![
+        n(0xAA, 1_715_770_341, -12),
+        n(0xBB, 1_715_770_350, 20),
+        n(0xCC, 0, 3),
+        n(0xDD, 1_715_770_341, 8),
+    ]);
+    // Newest first; the tie keeps table order; heard_timestamp 0 is an empty slot.
+    eq(
+        &mut m,
+        "neighbors",
+        "BBBBBBBB:1:20\nAAAAAAAA:10:-12\nDDDDDDDD:10:8",
+    ); // RM:1236-1241
+    m.neighbors = None;
+    eq(&mut m, "neighbors", "not available"); // CommonCLICallbacks default
+
+    eq(&mut m, "neighbor.remove AABBCCDD", "OK");
+    assert_eq!(m.removed, [std::vec![0xAA, 0xBB, 0xCC, 0xDD]]);
+    eq(&mut m, "neighbor.remove AABBC", "ERR: bad pubkey"); // fromHex: odd length
+    eq(&mut m, "neighbor.remove ", "OK"); // an empty key matches every neighbour
+    assert_eq!(m.removed.last(), Some(&Vec::new()));
+    let long = std::format!("neighbor.remove {}", "AB".repeat(33));
+    eq(&mut m, &long, "ERR: bad pubkey"); // clamped to 64 hex digits, but fromHex checks strlen
+    // A companion has no neighbour table (but still routes the command).
+    let mut c = Mock::companion();
+    eq(&mut c, "neighbors", "not available");
+    // A room server and a sensor keep none: ZephCore RoomServerMesh.cpp:1123 / SensorMesh.
+    let mut room = Mock::room();
+    eq(&mut room, "neighbors", "not supported");
+    let mut sensor = Mock::new(Role::Sensor);
+    eq(&mut sensor, "neighbors", "not supported");
+    // No such key anywhere: CommonCLI.cpp:1275 "??: %s".
+    for m in [&mut room, &mut sensor, &mut c, &mut Mock::repeater()] {
+        eq(m, "get neighbors", "??: neighbors");
+    }
+}
+
+#[test]
+fn discover_neighbors() {
+    let mut m = Mock::repeater();
+    let (r, fx) = run(&mut m, "discover.neighbors", 0);
+    assert_eq!(
+        (r.as_str(), fx.discover_neighbors),
+        ("OK - Discover sent", true)
+    );
+    eq(&mut m, "discover.neighbors   ", "OK - Discover sent");
+    let (r, fx) = run(&mut m, "discover.neighbors now", 0);
+    assert_eq!(r, "Err - discover.neighbors has no options"); // RM:1406
+    assert!(!fx.discover_neighbors);
+    // Not implemented on room servers.
+    let mut room = Mock::room();
+    eq(&mut room, "discover.neighbors", "Unknown command");
+}
+
+// ---- Security --------------------------------------------------------------------------
+
+#[test]
+fn password_and_setperm() {
+    let mut m = Mock::repeater();
+    let (r, fx) = run(&mut m, "password hunter2", 0);
+    assert_eq!(r, "password now: hunter2"); // CC:497
+    assert!(saved(&fx));
+    // An empty or blank admin password is refused and the old one kept.
+    for c in ["password ", "password    "] {
+        let (r, fx) = run(&mut m, c, 0);
+        assert_eq!(r, "Err - password cannot be empty");
+        assert!(fx.save.is_empty());
+    }
+    eq(&mut m, "password  x", "password now:  x");
+    eq(&mut m, "password hunter2", "password now: hunter2");
+    // An empty guest password stays legal: it means open guest (repeater) or no guest (room).
+    eq(&mut m, "set guest.password ", "OK");
+    // 16-byte storage: 15 characters at most.
+    eq(
+        &mut m,
+        "password 0123456789ABCDEFGHI",
+        "password now: 0123456789ABCDE",
+    );
+
+    let key = hex(&[0x11; 32]);
+    // App format: permissions (hex) first.
+    let (r, fx) = run(&mut m, &std::format!("setperm 03 {key}"), 0);
+    assert_eq!(r, "OK");
+    assert!(fx.save.contains(SaveMask::ACL));
+    // Arduino format: key first, decimal permissions.
+    eq(&mut m, &std::format!("setperm {key} 2"), "OK");
+    assert_eq!(&m.calls[..2], ["perm 32 3", "perm 32 2"]);
+    eq(&mut m, "setperm 03", "Err - bad params"); // RM:1356
+    eq(&mut m, "setperm 03 zz", "OK"); // fromHex reads a non-hex digit as 0
+    eq(&mut m, "setperm 03 AAB", "Err - bad pubkey");
+    eq(&mut m, "setperm 03 AABB", "OK");
+    eq(
+        &mut m,
+        &std::format!("setperm {key} 238"),
+        "Err - invalid params",
+    ); // host refuses
+    eq(
+        &mut m,
+        &std::format!("setperm {key}0 2"),
+        "Err - bad pubkey",
+    ); // odd length
+    // Remote admins may run both; room servers share them.
+    let mut room = Mock::room();
+    assert_eq!(remote(&mut room, &std::format!("setperm 02 {key}")), "OK");
+}
+
+#[test]
+fn get_acl_local_only() {
+    let mut m = Mock::repeater();
+    m.acl = std::vec![(3, [0x01; 32]), (0, [0x02; 32]), (2, [0x03; 32])];
+    let (r, _) = run(&mut m, "get acl", 0);
+    assert_eq!(r, ""); // the reply line is empty; the list goes to the console
+    assert_eq!(
+        m.console,
+        [
+            "ACL:\r\n".to_string(), // println; entries are printf lines ending in \n only
+            std::format!("03 {}\n", hex(&[1; 32])),
+            std::format!("02 {}\n", hex(&[3; 32]))
+        ]
+    );
+    // Remote: falls through to the common `get` and is unknown.
+    eq_remote(&mut m, "get acl", "??: acl");
+}
+
+// ---- Room server ----------------------------------------------------------------------
+
+#[test]
+fn room_server() {
+    let mut m = Mock::room();
+    eq(&mut m, "room.post hello room", "OK");
+    assert_eq!(m.calls, ["post hello room"]);
+    eq(&mut m, "room.post   ", "Err - empty message");
+    eq(&mut m, "room.post", "Err - empty message");
+    eq(&mut m, "set repeat on", "ERR - repeat now deprecated"); // RS:1007
+    eq(&mut m, "set repeat online", "ERR - repeat now deprecated"); // memcmp 13
+    let (r, fx) = run(&mut m, "set repeat off", 0);
+    assert_eq!(r, "OK - repeat is now OFF");
+    assert!(saved(&fx) && m.prefs.disable_fwd == 1);
+    eq(&mut m, "get repeat", "> off");
+    eq(&mut m, "get role", "> room_server");
+    eq(&mut m, "get allow.read.only", "> off");
+    eq(&mut m, "set allow.read.only on", "OK");
+    eq(&mut m, "get allow.read.only", "> on");
+    eq(
+        &mut m,
+        "set allow.read.only maybe",
+        "Error: must be on, off or default",
+    );
+    // `room.post` is not a repeater command.
+    let mut r = Mock::repeater();
+    eq(&mut r, "room.post hi", "Unknown command");
+    // allow.read.only is room-server only.
+    eq(&mut r, "get allow.read.only", "??: allow.read.only");
+    eq(
+        &mut r,
+        "set allow.read.only on",
+        "unknown config: allow.read.only on",
+    );
+}
+
+// ---- Region -----------------------------------------------------------------------------
+
+#[test]
+fn region_commands() {
+    let mut m = Mock::repeater();
+    eq(&mut m, "region", "*^ F\n"); // exportTo: a lone wildcard; `^` because home_id 0 is the wildcard
+    let (r, fx) = run(&mut m, "region put west", 0);
+    assert_eq!(r, "OK - (flood allowed)");
+    assert!(fx.save.is_empty());
+    eq(&mut m, "region put pnw west", "OK - (flood allowed)");
+    eq(&mut m, "region put oops nowhere", "Err - unknown parent");
+    eq(&mut m, "region", "*^ F\n west F\n  pnw F\n");
+    eq(&mut m, "region get pnw", " pnw (west) F");
+    eq(&mut m, "region get west", " west F");
+    eq(&mut m, "region get nope", "Err - unknown region");
+    eq(&mut m, "region denyf pnw", "OK");
+    eq(&mut m, "region get pnw", " pnw (west) ");
+    eq(&mut m, "region allowf pnw", "OK");
+    eq(&mut m, "region allowf nope", "Err - unknown region");
+    eq(&mut m, "region list allowed", "*,west,pnw");
+    eq(&mut m, "region list denied", "-none-");
+    eq(
+        &mut m,
+        "region list bogus",
+        "Err - use 'allowed' or 'denied'",
+    );
+    eq(&mut m, "region home", " home is *");
+    eq(&mut m, "region home pnw", " home is now pnw");
+    eq(&mut m, "region home", " home is pnw");
+    eq(&mut m, "region default", " default scope is <null>");
+    let (r, fx) = run(&mut m, "region default pnw", 0);
+    assert_eq!(r, " default scope is now pnw");
+    assert!(fx.save.contains(SaveMask::REGIONS));
+    eq(&mut m, "region default", " default scope is pnw");
+    eq(
+        &mut m,
+        "region default <null>",
+        " default scope is now <null>",
+    );
+    eq(
+        &mut m,
+        "region default brandnew",
+        " default scope is now brandnew",
+    ); // auto-created
+    assert_eq!(
+        m.calls
+            .iter()
+            .filter(|c| *c == "default_region_changed")
+            .count(),
+        3
+    );
+    eq(&mut m, "region remove west", "Err - not empty");
+    eq(&mut m, "region remove pnw", "OK");
+    eq(&mut m, "region remove pnw", "Err - not found");
+    let (r, fx) = run(&mut m, "region save", 0);
+    assert_eq!(r, "OK");
+    assert!(fx.save.contains(SaveMask::REGIONS) && fx.save.contains(SaveMask::PREFS));
+    assert_eq!(m.prefs.discovery_mod_timestamp, 1_715_770_351);
+    eq(&mut m, "region zzz", "Err - ??");
+    eq(&mut m, "region put", "Err - ??");
+    // A companion has no region map: `region` is an unknown command there.
+    let mut c = Mock::companion();
+    eq(&mut c, "region", "Unknown command");
+}
+
+#[test]
+fn region_def_and_load() {
+    let mut m = Mock::repeater();
+    eq(&mut m, "region def", "Err - empty def");
+    eq(
+        &mut m,
+        "region def west pnw or pdx|pnw wa sw-wa",
+        "*^ F\n west F\n  pnw F\n   or F\n    pdx F\n   wa F\n    sw-wa F\n",
+    );
+    eq(&mut m, "region def a|", "Err - empty jump");
+    eq(&mut m, "region def |x", "Err - empty name");
+    eq(
+        &mut m,
+        "region def b|nothere",
+        "Err - unknown jump: nothere",
+    );
+    eq(&mut m, "region def bad!name", "Err - put failed: bad!name"); // `[` would pass: is_name_char takes every byte >= 'A'
+
+    // region load: rows until a blank line commits; an unindented command aborts.
+    let mut m = Mock::repeater();
+    eq(&mut m, "region load", "");
+    eq(&mut m, " alpha F", "");
+    eq(&mut m, "  beta", "");
+    eq(&mut m, "", "OK - loaded 2 regions");
+    eq(&mut m, "region", "*^ F\n alpha F\n  beta\n");
+    eq(&mut m, "region load", "");
+    eq(&mut m, " gamma F", "");
+    eq(&mut m, "ver", "v1.17.4 (Build: 24 Nov 2026)"); // abort: the command runs
+    eq(&mut m, "region", "*^ F\n alpha F\n  beta\n"); // nothing committed
+    // A blank line outside a load does nothing.
+    eq(&mut m, "   ", "");
+}
+
+// ---- Stats and logging ----------------------------------------------------------------------
+
+#[test]
+fn stats_and_log() {
+    let mut m = Mock::repeater();
+    eq(&mut m, "clear stats", "(OK - stats reset)");
+    assert_eq!(m.calls, ["clear_stats"]);
+    eq(
+        &mut m,
+        "stats-core",
+        r#"{"battery_mv":3900,"uptime_secs":125,"errors":0,"queue_len":2}"#,
+    );
+    eq(
+        &mut m,
+        "stats-radio",
+        r#"{"noise_floor":-110,"last_rssi":-90,"last_snr":5.25,"tx_air_secs":12,"rx_air_secs":34}"#,
+    );
+    eq(
+        &mut m,
+        "stats-packets",
+        r#"{"recv":10,"sent":9,"flood_tx":4,"direct_tx":5,"flood_rx":6,"direct_rx":7,"recv_errors":1}"#,
+    );
+    eq(
+        &mut m,
+        "stats-core extra",
+        r#"{"battery_mv":3900,"uptime_secs":125,"errors":0,"queue_len":2}"#,
+    );
+    eq(&mut m, "stats-corex", "Unknown command"); // needs end or space after the name
+    for c in ["stats-core", "stats-radio", "stats-packets"] {
+        eq_remote(&mut m, c, "Unknown command"); // USB only
+    }
+    eq(&mut m, "log start", "   logging on");
+    eq(&mut m, "log stop", "   logging off");
+    eq(&mut m, "log erase", "   log erased");
+    eq(&mut m, "log", "   EOF");
+    eq_remote(&mut m, "log", "Unknown command");
+    eq_remote(&mut m, "log start", "   logging on");
+}
+
+// ---- GPS and sensors -------------------------------------------------------------------------
+
+#[test]
+fn gps_commands() {
+    let mut m = Mock::repeater();
+    eq(&mut m, "gps", "Can't find GPS");
+    eq(&mut m, "gps on", "gps toggle not found");
+    eq(&mut m, "gps sync", "gps provider not found");
+    eq(&mut m, "gps diag", "gps provider not found");
+    eq(&mut m, "get gps", "> not found");
+    m.gps_detected = true;
+    m.sensors = std::vec![("gps".to_string(), "0".to_string())];
+    eq(&mut m, "gps", "off");
+    eq(&mut m, "gps sync", "gps is off");
+    eq(&mut m, "get gps", "> off");
+    let (r, fx) = run(&mut m, "gps on", 0);
+    assert_eq!(r, "ok");
+    assert!(saved(&fx) && m.prefs.gps_enabled == 1);
+    assert_eq!(m.sensors[0].1, "1");
+    m.gps_on = true;
+    m.gps = Some(GpsInfo {
+        state: GpsState::Acquiring,
+        satellites: 7,
+        last_fix_age_s: 30,
+        next_search_s: 0,
+        position_ndeg: Some((47_500_000_000, -122_250_000_000)),
+    });
+    eq(&mut m, "gps", "on, active, fix, 7 sats"); // CC:675
+    eq(
+        &mut m,
+        "get gps",
+        "> on state=acquiring sats=7 fix=30s ago lat=47.500000 lon=-122.250000",
+    );
+    m.gps = Some(GpsInfo {
+        state: GpsState::Standby,
+        satellites: 0,
+        last_fix_age_s: 0,
+        next_search_s: 3600,
+        position_ndeg: None,
+    });
+    eq(&mut m, "gps", "on, standby, no fix, 0 sats");
+    eq(
+        &mut m,
+        "get gps",
+        "> on state=standby sats=0 no fix next=3600s",
+    );
+    m.gps.as_mut().unwrap().next_search_s = 0;
+    eq(&mut m, "get gps", "> on state=standby sats=0 no fix");
+    eq(&mut m, "gps diag", "req:1 en:1 ok:5");
+    eq(&mut m, "get gps diag", "> diag=on cfg=uart");
+    eq(&mut m, "gps sync", "ok");
+    eq(&mut m, "gps off", "ok");
+    assert_eq!(m.prefs.gps_enabled, 0);
+    eq(&mut m, "gps setloc", "ok");
+    assert_eq!((m.prefs.node_lat, m.prefs.node_lon), (47.5, -122.25));
+    eq(&mut m, "gps advert", "> prefs"); // the repeater default is ADVERT_LOC_PREFS
+    eq(&mut m, "gps advert none", "ok");
+    eq(&mut m, "gps advert", "> none");
+    eq(&mut m, "gps advert share", "ok");
+    eq(&mut m, "gps advert", "> share");
+    eq(&mut m, "gps advert prefs", "ok");
+    eq(&mut m, "gps advert bogus", "error");
+    eq(&mut m, "gps advert ", "error");
+    // set gps ...
+    eq(
+        &mut m,
+        "set gps diag 1",
+        "OK - gps diag on; run 'gps off' then 'gps on', then 'get gps diag'",
+    );
+    eq(&mut m, "set gps diag off", "OK - gps diag off");
+    eq(
+        &mut m,
+        "set gps diag maybe",
+        "usage: set gps diag <0|1|on|off>",
+    );
+    eq(&mut m, "set gps standby 600", "OK - gps standby=600 s");
+    assert_eq!(m.prefs.gps_standby_max, 600);
+    eq(&mut m, "get gps standby", "> 600");
+    eq(&mut m, "set gps standby default", "OK - gps standby=3600 s");
+    eq(&mut m, "set gps standby 0", "OK - gps standby=0 s");
+    for bad in [
+        "set gps standby",
+        "set gps standby abc",
+        "set gps standby 604801",
+        "set gps standby 5 ",
+        "set gps standby -1",
+    ] {
+        eq(
+            &mut m,
+            bad,
+            "usage: set gps standby <seconds> | default  (0 = always power off)",
+        );
+    }
+    eq(&mut m, "set gps duty 600", "OK - gps duty=600 s");
+    eq(&mut m, "get gps duty", "> 600");
+    eq(&mut m, "set gps duty 5", "OK - gps duty=10 s"); // clamped to the floor
+    eq(&mut m, "set gps duty 9999999", "OK - gps duty=604800 s");
+    eq(&mut m, "set gps duty 0", "OK - gps duty=0 (always on)");
+    eq(&mut m, "get gps duty", "> always on (0)");
+    eq(&mut m, "set gps duty default", "OK - gps duty=300 s");
+    for bad in ["set gps duty", "set gps duty x", "set gps duty 1.5"] {
+        eq(
+            &mut m,
+            bad,
+            "usage: set gps duty <seconds> | default  (0 = always on)",
+        );
+    }
+}
+
+#[test]
+fn sensor_commands() {
+    let mut m = Mock::repeater();
+    eq(&mut m, "sensor list", "no custom var");
+    eq(&mut m, "sensor get gps", "null");
+    eq(&mut m, "sensor set gps 1", "can't find custom var");
+    m.sensors = std::vec![
+        ("gps".to_string(), "0".to_string()),
+        ("gps_interval".to_string(), "300".to_string())
+    ];
+    eq(&mut m, "sensor list", "2 vars\ngps=0\ngps_interval=300");
+    eq(&mut m, "sensor list 1", "2 vars\ngps_interval=300");
+    eq(&mut m, "sensor list 5", "no custom var");
+    eq(&mut m, "sensor get gps", "> 0");
+    eq(&mut m, "sensor set gps 1", "ok");
+    eq(&mut m, "sensor get gps", "> 1");
+    eq(&mut m, "sensor set nothing 1", "can't find custom var");
+    eq(&mut m, "sensor set gps", "ok"); // the value is "null"
+    // A reply that fills up pages with `... next:N`.
+    m.sensors = (0..40)
+        .map(|i| (std::format!("var{i}"), "1".to_string()))
+        .collect();
+    let r = remote(&mut m, "sensor list");
+    assert!(
+        r.starts_with("40 vars\nvar0=1\n") && r.contains("... next:"),
+        "{r}"
+    );
+    assert!(r.len() <= 160, "{}", r.len());
+    let next: usize = r.rsplit("next:").next().unwrap().parse().unwrap();
+    let r2 = remote(&mut m, &std::format!("sensor list {next}"));
+    assert!(
+        r2.starts_with(&std::format!("40 vars\nvar{next}=1")),
+        "{r2}"
+    );
+}
+
+// ---- Radio ----------------------------------------------------------------------------------
+
+#[test]
+fn get_radio_values() {
+    let mut m = Mock::repeater();
+    m.prefs.freq = 869.618;
+    m.prefs.bw = 62.5;
+    eq(&mut m, "get radio", "> 869.618,62.5,7,5"); // CC:766, trailing zeros stripped
+    m.prefs.bw = 250.0;
+    m.prefs.freq = 915.0;
+    eq(&mut m, "get radio", "> 915.000,250,7,5");
+    eq(&mut m, "get freq", "> 915.000");
+    // A host without a radio view has no active preset to show; `get radio` is unaffected.
+    eq(&mut m, "get radio.active", "not available");
+    eq(&mut m, "get radio", "> 915.000,250,7,5");
+    eq(&mut m, "get tx", "> 22");
+    eq(&mut m, "get af", "> 9.00");
+    eq(&mut m, "get dutycycle", "> 10.0%");
+    m.prefs.airtime_factor = 3.0;
+    eq(&mut m, "get dutycycle", "> 25.0%");
+    eq(&mut m, "get int.thresh", "> 0");
+    eq(&mut m, "get multi.acks", "> 0");
+    eq(&mut m, "get path.hash.mode", "> 1");
+    eq(&mut m, "get radio.rxgain", "> on");
+    eq(&mut m, "get radio.fem.rxgain", "> on");
+    eq(&mut m, "get rxdelay", "> adaptive (rxdelay deprecated)");
+    eq(
+        &mut m,
+        "get direct.txdelay",
+        "> adaptive (direct.txdelay deprecated)",
+    );
+    eq(&mut m, "get txdelay", "> adaptive (est=-1.0 flood=0.50)");
+    eq(
+        &mut m,
+        "get agc.reset.interval",
+        "Removed - Automatic AGC reset is on",
+    );
+    eq(&mut m, "get freqerr", "not available");
+    eq(&mut m, "get cad", "> on");
+    eq(&mut m, "get cad.auto", "> on");
+    eq(&mut m, "get cad.offset", "> 0");
+    eq(&mut m, "get cad.busycap", "> 15");
+    eq(&mut m, "get cad.stats", "not available");
+    eq(&mut m, "get probe.interval", "> 15");
+    eq(&mut m, "get dc.restarts", "> 0");
+    eq(&mut m, "get extra.sf", "No extra SF configured");
+    m.prefs.extra_sf = [8, 9, 0];
+    eq(&mut m, "get extra.sf", "8,9");
+    eq(&mut m, "get rxduty", "> 0");
+}
+
+#[test]
+fn set_radio_commands() {
+    let mut m = Mock::repeater();
+    // set radio: new preset saved for the next boot, the radio keeps the old one.
+    let (r, fx) = run(&mut m, "set radio 915.0,250,9,6", 0);
+    assert_eq!(r, "OK - reboot to apply (CAD reset)"); // CC:900
+    assert!(saved(&fx));
+    assert_eq!(
+        (m.prefs.freq, m.prefs.bw, m.prefs.sf, m.prefs.cr),
+        (915.0, 250.0, 9, 6)
+    );
+    assert_eq!(
+        fx.radio_reconfigure,
+        Some(RadioChange::KeepRunning(ModemConfig {
+            freq_mhz: 869.618,
+            bw_khz: 62.5,
+            sf: 7,
+            cr: 5
+        }))
+    );
+    assert_eq!(m.calls, ["reset_cad_stats", "apply_cad"]);
+    // A coding-rate change alone keeps the CAD state.
+    m.calls.clear();
+    let (r, _) = run(&mut m, "set radio 915.0,250,9,7", 0);
+    assert_eq!(r, "OK - reboot to apply");
+    assert!(m.calls.is_empty());
+    // Out of range, wrong separator.
+    for bad in [
+        "set radio 915.0 250 9 6",
+        "set radio 100,250,9,6",
+        "set radio 915,250,13,6",
+        "set radio 915,600,9,6",
+        "set radio 915,250,9,9",
+        "set radio 915,250,9",
+    ] {
+        eq(
+            &mut m,
+            bad,
+            "Error: freq 150-2500, bw 7-500, sf 5-12, cr 5-8, or default",
+        );
+    }
+    eq(&mut m, "set radio", "unknown config: radio"); // no argument: the `radio ` prefix needs its space
+    eq(
+        &mut m,
+        "set radio default",
+        "OK - reboot to apply (CAD reset)",
+    );
+    assert_eq!(
+        (m.prefs.freq, m.prefs.bw, m.prefs.sf, m.prefs.cr),
+        (869.618, 62.5, 7, 5)
+    );
+    // set freq: local only.
+    let (r, fx) = run(&mut m, "set freq 868.1", 0);
+    assert_eq!(r, "OK - reboot to apply (CAD reset)");
+    assert!(fx.radio_reconfigure.is_some());
+    eq(&mut m, "set freq 868.1", "OK - reboot to apply");
+    eq(
+        &mut m,
+        "set freq 3000",
+        "Error: range 150-2500 MHz, or default",
+    );
+    eq(
+        &mut m,
+        "set freq abc",
+        "Error: range 150-2500 MHz, or default",
+    );
+    eq_remote(&mut m, "set freq 868.1", "unknown config: freq 868.1");
+    // set tx
+    let (r, fx) = run(&mut m, "set tx 14", 0);
+    assert_eq!(r, "OK - tx power=14 dBm");
+    assert_eq!(fx.radio_reconfigure, Some(RadioChange::TxPower(14)));
+    eq(&mut m, "set tx -9", "OK - tx power=-9 dBm");
+    eq(&mut m, "set tx 31", "Error: range -9 to 30 dBm, or default");
+    eq(
+        &mut m,
+        "set tx -10",
+        "Error: range -9 to 30 dBm, or default",
+    );
+    eq(
+        &mut m,
+        "set tx 5abc",
+        "Error: range -9 to 30 dBm, or default",
+    );
+    eq(&mut m, "set tx default", "OK - tx power=22 dBm");
+    m.caps.build.max_tx_power_dbm = Some(20);
+    eq(&mut m, "set tx 21", "Error: range -9 to 20 dBm, or default");
+    // dutycycle, af
+    eq(&mut m, "set dutycycle 50", "OK - 50.0%");
+    assert_eq!(m.prefs.airtime_factor, 1.0);
+    eq(&mut m, "set dutycycle 33.3", "OK - 33.3%");
+    eq(&mut m, "set dutycycle 5", "ERROR: dutycycle must be 10-100");
+    eq(
+        &mut m,
+        "set dutycycle 101",
+        "ERROR: dutycycle must be 10-100",
+    );
+    eq(
+        &mut m,
+        "set dutycycle x",
+        "ERROR: dutycycle must be 10-100, or default",
+    );
+    eq(&mut m, "set dutycycle default", "OK - 10.0%");
+    eq(&mut m, "set af 2.5", "OK");
+    assert_eq!(m.prefs.airtime_factor, 2.5);
+    eq(&mut m, "set af -1", "Error: af must be 0-9");
+    eq(&mut m, "set af 9.5", "Error: af must be 0-9");
+    eq(&mut m, "set af nan", "Error: expected a number or default");
+    eq(&mut m, "set af default", "OK");
+    assert_eq!(m.prefs.airtime_factor, 9.0);
+    // ignored delays
+    eq(
+        &mut m,
+        "set rxdelay 1",
+        "OK (ignored: rxdelay is now adaptive)",
+    );
+    eq(
+        &mut m,
+        "set txdelay 1",
+        "OK (ignored: txdelay is now adaptive)",
+    );
+    eq(
+        &mut m,
+        "set direct.txdelay 1",
+        "OK (ignored: direct.txdelay is now adaptive)",
+    );
+    eq(
+        &mut m,
+        "set agc.reset.interval 5",
+        "Removed - Automatic AGC reset is on",
+    );
+    // knobs
+    eq(&mut m, "set multi.acks 1", "OK");
+    eq(&mut m, "set multi.acks 2", "Error: must be 0, 1 or default");
+    eq(&mut m, "set path.hash.mode 2", "OK");
+    eq(
+        &mut m,
+        "set path.hash.mode 3",
+        "Error, must be 0, 1, 2 or default",
+    );
+    eq(&mut m, "set int.thresh 12", "OK");
+    assert_eq!(m.prefs.interference_threshold, 12);
+    eq(&mut m, "set int.thresh 300", "OK"); // (uint8_t)300, as ZephCore
+    assert_eq!(m.prefs.interference_threshold, 44);
+    eq(
+        &mut m,
+        "set int.thresh x",
+        "Error: expected a number or default",
+    );
+    eq(&mut m, "set rxduty on", "OK - rxduty=1 (reboot to apply)");
+    eq(
+        &mut m,
+        "set rxduty maybe",
+        "Error: must be 0, 1, on, or off",
+    );
+    // radio.rxgain without radio support still saves
+    let (r, fx) = run(&mut m, "set radio.rxgain off", 0);
+    assert_eq!(r, "Error: unsupported");
+    assert!(saved(&fx) && m.prefs.rx_boost == 0);
+    m.side_ok = true;
+    eq(&mut m, "set radio.rxgain on", "OK - radio.rxgain=1");
+}
+
+#[test]
+fn fem_unsupported_reply() {
+    let mut m = Mock::repeater();
+    eq(&mut m, "set radio.fem.rxgain 0", "Error: unsupported");
+    eq(
+        &mut m,
+        "set radio.fem.rxgain x",
+        "Error: must be 0, 1, on, or off",
+    );
+    assert_eq!(m.prefs.fem_rxgain, 0);
+}
+
+#[test]
+fn tempradio() {
+    let mut m = Mock::repeater();
+    let (r, fx) = run(&mut m, "tempradio 869.525,125,8,5,30", 0);
+    assert_eq!(r, "OK - temp params for 30 mins"); // CC:490
+    assert_eq!(
+        fx.radio_reconfigure,
+        Some(RadioChange::Temporary {
+            config: ModemConfig {
+                freq_mhz: 869.525,
+                bw_khz: 125.0,
+                sf: 8,
+                cr: 5
+            },
+            timeout_mins: 30
+        })
+    );
+    let err = "Error: freq 150-2500, bw 7-500, sf 5-12, cr 5-8, timeout>0";
+    for bad in [
+        "tempradio 869.525,125,8,5,0",
+        "tempradio 869.525,125,8,5",
+        "tempradio 100,125,8,5,5",
+        "tempradio 869,600,8,5,5",
+        "tempradio 869,125,4,5,5",
+    ] {
+        eq(&mut m, bad, err);
+    }
+    m.caps.build.bw_max_khz = 1000.0;
+    eq(
+        &mut m,
+        "tempradio 2445,812,8,5,5",
+        "OK - temp params for 5 mins",
+    );
+    eq(
+        &mut m,
+        "tempradio 2445,1200,8,5,5",
+        "Error: freq 150-2500, bw 7-1000, sf 5-12, cr 5-8, timeout>0",
+    );
+    assert!(
+        m.prefs.freq < 1000.0,
+        "tempradio never touches the saved prefs"
+    );
+}
+
+// ---- Identity and naming ----------------------------------------------------------------------------
+
+#[test]
+fn name_keys_and_owner() {
+    let mut m = Mock::repeater();
+    eq(&mut m, "get name", "> Repeater");
+    let (r, fx) = run(&mut m, "set name Hill Top", 0);
+    assert_eq!(r, "OK");
+    assert!(saved(&fx));
+    eq(&mut m, "get name", "> Hill Top");
+    for c in [
+        "set name a[b",
+        "set name a]b",
+        "set name a\\b",
+        "set name a:b",
+        "set name a,b",
+        "set name a?b",
+        "set name a*b",
+    ] {
+        eq(&mut m, c, "Error: name cannot contain [ ] \\ : , ? *");
+    }
+    let long = std::format!("set name {}", "n".repeat(60));
+    eq(&mut m, &long, "OK");
+    eq(&mut m, "get name", &std::format!("> {}", "n".repeat(31)));
+
+    let pub_hex = hex(&m.id.identity().pub_key);
+    eq(&mut m, "get public.key", &std::format!("> {pub_hex}"));
+    eq_remote(&mut m, "get public.key", &std::format!("> {pub_hex}")); // not USB-only
+    let prv = hex(&m.id.export()[..64]);
+    eq(&mut m, "get prv.key", &std::format!("> {prv}"));
+    eq_remote(&mut m, "get prv.key", "??: prv.key"); // USB only
+    m.key_export = false;
+    eq(&mut m, "get prv.key", "??: prv.key"); // switched off: as if compiled out
+    m.key_export = true;
+
+    // set prv.key replaces the identity; not USB-gated.
+    let other = LocalIdentity::from_seed(&[9u8; 32]);
+    let new_prv = hex(&other.export()[..64]);
+    let want_pub = hex(&other.identity().pub_key);
+    let (r, fx) = run(&mut m, &std::format!("set prv.key {new_prv}"), 0);
+    assert_eq!(
+        r,
+        std::format!("OK, reboot to apply! New pubkey: {want_pub}")
+    );
+    assert!(fx.save.contains(SaveMask::IDENTITY));
+    assert_eq!(
+        m.staged.as_ref().unwrap().identity().pub_key,
+        other.identity().pub_key
+    );
+    m.staged = None;
+    m.key_import = false;
+    eq(
+        &mut m,
+        &std::format!("set prv.key {new_prv}"),
+        &std::format!("unknown config: prv.key {new_prv}"),
+    );
+    assert!(m.staged.is_none());
+    m.key_import = true;
+    eq(&mut m, "set prv.key 00", "Error, bad key");
+    eq(
+        &mut m,
+        &std::format!("set prv.key {}", "00".repeat(64)),
+        "Error, bad key",
+    );
+    assert!(m.staged.is_none());
+    let (r, _) = run(&mut m, &std::format!("set prv.key {new_prv}"), 77);
+    assert!(r.starts_with("OK, reboot to apply!"), "{r}");
+
+    eq(&mut m, "get owner.info", "> ");
+    eq(&mut m, "set owner.info Line one|Line two", "OK");
+    eq(&mut m, "get owner.info", "> Line one|Line two");
+    assert_eq!(&m.prefs.owner_info[..8], b"Line one");
+    assert_eq!(m.prefs.owner_info[8], b'\n');
+    eq(&mut m, "set guest.password open", "OK");
+    eq(&mut m, "get guest.password", "> open");
+    eq(&mut m, "set lat 47.123456789", "OK");
+    eq(&mut m, "get lat", "> 47.123457");
+    eq(&mut m, "set lon -122.5", "OK");
+    eq(&mut m, "get lon", "> -122.500000");
+    eq(&mut m, "set lat bogus", "OK"); // atof("bogus") is 0, as ZephCore
+    eq(&mut m, "get lat", "> 0.000000");
+}
+
+// ---- Advert and flood limits ---------------------------------------------------------------------
+
+#[test]
+fn advert_and_flood_settings() {
+    let mut m = Mock::repeater();
+    eq(&mut m, "get flood.advert.interval", "> 47");
+    eq(&mut m, "get advert.interval", "> 0");
+    eq(&mut m, "set advert.interval 120", "OK");
+    eq(&mut m, "get advert.interval", "> 120");
+    eq(
+        &mut m,
+        "set advert.interval 59",
+        "Error: interval range is 60-240 minutes",
+    );
+    eq(
+        &mut m,
+        "set advert.interval 241",
+        "Error: interval range is 60-240 minutes",
+    );
+    eq(
+        &mut m,
+        "set advert.interval x",
+        "Error: expected 0, 60-240 minutes, or default",
+    );
+    eq(&mut m, "set advert.interval 61", "OK"); // stored halved: 30
+    eq(&mut m, "get advert.interval", "> 60");
+    eq(&mut m, "set advert.interval 0", "OK");
+    eq(&mut m, "set flood.advert.interval 12", "OK");
+    eq(
+        &mut m,
+        "set flood.advert.interval 2",
+        "Error: interval range is 3-168 hours",
+    );
+    eq(
+        &mut m,
+        "set flood.advert.interval 169",
+        "Error: interval range is 3-168 hours",
+    );
+    eq(
+        &mut m,
+        "set flood.advert.interval x",
+        "Error: expected 0, 3-168 hours, or default",
+    );
+    eq(&mut m, "set flood.advert.interval 0", "OK");
+    eq(&mut m, "set flood.advert.interval default", "OK");
+    eq(&mut m, "get flood.advert.interval", "> 47");
+    eq(&mut m, "get flood.max", "> 64");
+    eq(&mut m, "get flood.max.unscoped", "> 64");
+    eq(&mut m, "get flood.max.advert", "> 8");
+    eq(&mut m, "set flood.max 10", "OK");
+    eq(&mut m, "set flood.max.unscoped 11", "OK");
+    eq(&mut m, "set flood.max.advert 12", "OK");
+    assert_eq!(
+        (
+            m.prefs.flood_max,
+            m.prefs.flood_max_unscoped,
+            m.prefs.flood_max_advert
+        ),
+        (10, 11, 12)
+    );
+    eq(&mut m, "set flood.max 65", "Error: range 0-64, or default");
+    eq(&mut m, "set flood.max -1", "Error: range 0-64, or default");
+    eq(&mut m, "set flood.max default", "OK");
+    assert_eq!(m.prefs.flood_max, 64);
+    eq(&mut m, "get loop.detect", "> moderate");
+    for (arg, want) in [
+        ("off", "> off"),
+        ("minimal", "> minimal"),
+        ("strict", "> strict"),
+        ("moderate", "> moderate"),
+    ] {
+        eq(&mut m, &std::format!("set loop.detect {arg}"), "OK");
+        eq(&mut m, "get loop.detect", want);
+    }
+    eq(
+        &mut m,
+        "set loop.detect none",
+        "Error, must be: off, minimal, moderate, strict, or default",
+    );
+    eq(&mut m, "set backoff.multiplier 0.5", "OK");
+    eq(&mut m, "get backoff.multiplier", "> 0.50");
+    eq(&mut m, "set backoff.multiplier 3", "Error, range 0.0-2.0");
+    eq(
+        &mut m,
+        "set backoff.multiplier x",
+        "Error, range 0.0-2.0, or default",
+    );
+    eq(&mut m, "set backoff.multiplier default", "OK");
+    assert_eq!(m.prefs.backoff_multiplier, 0.2);
+    eq(&mut m, "get repeat", "> on");
+    eq(&mut m, "set repeat off", "OK - repeat is now OFF");
+    eq(&mut m, "set repeat on", "OK - repeat is now ON");
+    eq(&mut m, "set repeat maybe", "Error: must be on or off");
+    eq(&mut m, "get role", "> repeater");
+}
+
+// ---- LEDs, buzzer, display, tz ---------------------------------------------------------------------
+
+#[test]
+fn leds_and_display() {
+    let mut m = Mock::repeater();
+    eq(&mut m, "get leds", "> on");
+    eq(&mut m, "set leds off", "OK");
+    eq(&mut m, "get leds", "> off");
+    eq(&mut m, "set leds default", "OK");
+    eq(
+        &mut m,
+        "set leds maybe",
+        "Error: must be on, off or default",
+    );
+    eq(&mut m, "get leds.radio", "> tx");
+    eq(&mut m, "set leds.radio rx", "OK");
+    eq(&mut m, "get leds.radio", "> rx");
+    eq(
+        &mut m,
+        "set leds.radio loud",
+        "Error: must be tx, rx, all, off or default",
+    );
+    eq(&mut m, "get leds.hb", "> all");
+    eq(&mut m, "set leds.hb unread", "OK");
+    eq(&mut m, "get leds.hb", "> unread");
+    eq(
+        &mut m,
+        "set leds.hb x",
+        "Error: must be hb, unread, all, off or default",
+    );
+    m.caps.radio_led = false;
+    m.caps.hb_led = false;
+    eq(
+        &mut m,
+        "get leds.radio",
+        "> rx (no radio LED on this board)",
+    );
+    eq(
+        &mut m,
+        "get leds.hb",
+        "> unread (no heartbeat LED on this board)",
+    );
+    eq(
+        &mut m,
+        "set leds.radio all",
+        "OK (no radio LED on this board)",
+    );
+    eq(
+        &mut m,
+        "set leds.hb off",
+        "OK (no heartbeat LED on this board)",
+    );
+    eq(&mut m, "get leds.brightness", "> 100%");
+    eq(
+        &mut m,
+        "set leds.brightness 40%",
+        "OK - leds.brightness=40%",
+    );
+    eq(&mut m, "set leds.brightness 0", "OK - leds.brightness=0%");
+    eq(&mut m, "set leds.brightness 101", "Error: must be 0-100");
+    eq(&mut m, "set leds.brightness x", "Error: must be 0-100");
+    eq(&mut m, "set leds.brightness 5%x", "Error: must be 0-100");
+    // The buzzer is compiled out on a repeater and exists on the other roles.
+    eq(&mut m, "get buzzer", "??: buzzer");
+    eq(&mut m, "set buzzer 1", "unknown config: buzzer 1");
+    let mut r = Mock::room();
+    r.caps.buzzer = true;
+    eq(&mut r, "get buzzer", "> 1 (sound+vib)");
+    eq(&mut r, "set buzzer off", "OK");
+    eq(&mut r, "get buzzer", "> 0 (silent)");
+    eq(
+        &mut r,
+        "set buzzer 2",
+        "Error: no vibration motor on this board - use 0 or 1",
+    );
+    r.vibrate = true;
+    eq(&mut r, "set buzzer vibrate", "OK");
+    eq(&mut r, "get buzzer", "> 2 (vibrate)");
+    eq(&mut r, "set buzzer sound", "OK");
+    eq(&mut r, "get buzzer", "> 3 (sound)");
+    eq(
+        &mut r,
+        "set buzzer loud",
+        "Error: 0 (silent), 1 (sound+vib), 2 (vibrate), 3 (sound) or default",
+    );
+    // display.rotate
+    eq(
+        &mut m,
+        "get display.rotate",
+        "> unsupported (panel cannot rotate)",
+    );
+    eq(&mut m, "set display.rotate 1", "Error: no display");
+    m.caps.display = true;
+    eq(
+        &mut m,
+        "set display.rotate 1",
+        "Error: this panel cannot rotate",
+    );
+    m.rotate = Err(RotateError::Failed(-5));
+    eq(&mut m, "set display.rotate 1", "Error: rotate failed (-5)");
+    m.rotate = Ok(());
+    eq(&mut m, "set display.rotate on", "OK - display.rotate=1");
+    assert_eq!(m.prefs.display_rotate, 1);
+    eq(
+        &mut m,
+        "set display.rotate x",
+        "Error: must be 0, 1, on, or off",
+    );
+    eq(&mut m, "set input.rotate 1", "OK - input.rotate=1");
+    eq(&mut m, "get input.rotate", "> 0");
+    eq(
+        &mut m,
+        "set input.rotate x",
+        "Error: must be 0, 1, on, or off",
+    );
+}
+
+/// UNIT-PREFS-012 (the CLI half: `tz_offset_format_hours` and the 8-character label).
+#[test]
+fn unit_prefs_012_tz_text() {
+    let cases: [(i16, &str, &str); 12] = [
+        (0, "0.0", "UTC"),
+        (120, "2.0", "UTC+2"),
+        (-300, "-5.0", "UTC-5"),
+        (330, "5.5", "UTC+5:30"),
+        (345, "5.75", "UTC+5:45"),
+        (-210, "-3.5", "UTC-3:30"),
+        (-30, "-0.5", "UTC-0:30"),
+        (765, "12.75", "UTC+1245"),
+        (630, "10.5", "UTC+1030"),
+        (840, "14.0", "UTC+14"),
+        (-720, "-12.0", "UTC-12"),
+        (525, "8.75", "UTC+8:45"),
+    ];
+    for (min, hours, label) in cases {
+        let mut h = Str::new();
+        let mut l = Str::new();
+        super::common::tz_offset_format_hours(min, &mut h);
+        super::common::tz_offset_format_label(min, &mut l);
+        assert_eq!((h.as_str(), l.as_str()), (hours, label), "{min}");
+        assert!(l.len() <= 8);
+    }
+}
+
+#[test]
+fn tz_offset_commands() {
+    let mut m = Mock::repeater();
+    eq(&mut m, "get tz.offset", "> 0.0");
+    eq(&mut m, "set tz.offset 5.75", "OK - tz.offset=5.75");
+    eq(&mut m, "get tz.offset", "> 5.75");
+    eq(&mut m, "set tz.offset -3.5", "OK - tz.offset=-3.5");
+    eq(&mut m, "set tz.offset 2", "OK - tz.offset=2.0");
+    eq(
+        &mut m,
+        "set tz.offset 5.8",
+        "Error: offset must be whole quarter hours (e.g. 5.5, 5.75)",
+    );
+    eq(&mut m, "set tz.offset 15", "Error: offset range is -12..14");
+    eq(
+        &mut m,
+        "set tz.offset -13",
+        "Error: offset range is -12..14",
+    );
+    eq(
+        &mut m,
+        "set tz.offset x",
+        "Error: expected -12..14 or default",
+    );
+    eq(&mut m, "set tz.offset default", "OK - tz.offset=0.0");
+}
+
+// ---- Power, adc, bootloader ------------------------------------------------------------------------
+
+#[test]
+fn power_and_adc() {
+    let mut m = Mock::repeater();
+    eq(&mut m, "get pwrmgt.support", "> supported");
+    eq(&mut m, "get pwrmgt.source", "> battery");
+    eq(&mut m, "get pwrmgt.bootmv", "> 0 mV");
+    eq(
+        &mut m,
+        "get pwrmgt.bootreason",
+        "> Reset: ?; Shutdown: None",
+    );
+    m.caps.pwrmgt = false;
+    eq(&mut m, "get pwrmgt.support", "> unsupported");
+    eq(
+        &mut m,
+        "get pwrmgt.source",
+        "ERROR: Power management not supported",
+    );
+    eq(
+        &mut m,
+        "get pwrmgt.bootmv",
+        "ERROR: Power management not supported",
+    );
+    eq(&mut m, "get bootloader.ver", "> unknown");
+    // No battery ADC.
+    eq(
+        &mut m,
+        "get adc.multiplier",
+        "Error: unsupported by this board",
+    );
+    eq(
+        &mut m,
+        "set adc.multiplier 1500",
+        "Error: unsupported by this board",
+    );
+    eq(
+        &mut m,
+        "set adc.multiplier target 4000",
+        "Error: unsupported by this board",
+    );
+    m.adc = 2000.0;
+    m.adc_ok = true;
+    eq(
+        &mut m,
+        "get adc.multiplier",
+        "> 2000.000  (3900 mV, target >= 4190 mV for 100%)",
+    );
+    m.battery = 0;
+    eq(&mut m, "get adc.multiplier", "> 2000.000  (no ADC reading)");
+    eq(
+        &mut m,
+        "set adc.multiplier target 4000",
+        "Error: no ADC reading on this board",
+    );
+    eq(
+        &mut m,
+        "set adc.multiplier full",
+        "Error: no ADC reading on this board",
+    );
+    m.battery = 3900;
+    eq(
+        &mut m,
+        "set adc.multiplier target",
+        "Error: need mV target  (e.g. set adc.multiplier target 4173)",
+    );
+    eq(
+        &mut m,
+        "set adc.multiplier target 2000",
+        "Error: target out of range (3000-4400 mV)",
+    );
+    eq(
+        &mut m,
+        "set adc.multiplier target 4000",
+        "OK - multiplier 2000.000 -> 2051.282  (3900 -> 4000 mV)",
+    );
+    eq(
+        &mut m,
+        "set adc.multiplier full",
+        "OK - multiplier 2051.282 -> 2203.813  (3900 -> 4190 mV)",
+    );
+    eq(
+        &mut m,
+        "set adc.multiplier 1500",
+        "OK - multiplier set to 1500.000",
+    );
+    eq(
+        &mut m,
+        "set adc.multiplier 0",
+        "OK - using default board multiplier",
+    );
+    eq(
+        &mut m,
+        "set adc.multiplier 50",
+        "Error: invalid multiplier (0 to reset, 100-30000, or default)",
+    );
+    eq(
+        &mut m,
+        "set adc.multiplier x",
+        "Error: invalid multiplier (0 to reset, 100-30000, or default)",
+    );
+    eq(
+        &mut m,
+        "set adc.multiplier -5",
+        "Error: invalid multiplier (0 to reset, 100-30000, or default)",
+    );
+}
+
+// ---- CAD, extra SF, time sync ---------------------------------------------------------------------
+
+#[test]
+fn cad_commands() {
+    let mut m = Mock::repeater();
+    eq(&mut m, "set cad.auto off", "OK");
+    eq(&mut m, "get cad.auto", "> off");
+    eq(
+        &mut m,
+        "set cad.auto x",
+        "Error: must be on, off or default",
+    );
+    eq(&mut m, "set cad.offset 5", "OK");
+    eq(&mut m, "get cad.offset", "> 5");
+    eq(&mut m, "set cad.offset 13", "Error: offset range is -8..12");
+    eq(&mut m, "set cad.offset -9", "Error: offset range is -8..12");
+    eq(
+        &mut m,
+        "set cad.offset x",
+        "Error: expected -8..12 or default",
+    );
+    eq(&mut m, "set probe.interval 0", "OK");
+    eq(
+        &mut m,
+        "set probe.interval 9",
+        "Error: interval is 0 (probing off) or 10-255 seconds",
+    );
+    eq(
+        &mut m,
+        "set probe.interval x",
+        "Error: interval is 0 (probing off), 10-255 seconds, or default",
+    );
+    eq(
+        &mut m,
+        "set probe.interval 256",
+        "Error: interval is 0 (probing off) or 10-255 seconds",
+    );
+    eq(&mut m, "set cad.busycap 0", "OK");
+    eq(&mut m, "get cad.busycap", "> 0 (off)");
+    eq(
+        &mut m,
+        "set cad.busycap 5",
+        "Error: busycap is 0 (off) or 10-90 percent",
+    );
+    eq(
+        &mut m,
+        "set cad.busycap x",
+        "Error: busycap is 0 (off), 10-90 percent, or default",
+    );
+    m.calls.clear();
+    eq(
+        &mut m,
+        "set cad.reset",
+        "OK - CAD probe stats cleared, detPeak offset reset to 0",
+    );
+    assert_eq!(m.prefs.cad_offset, 0);
+    assert_eq!(m.calls, ["reset_cad_stats", "apply_cad"]);
+}
+
+#[test]
+fn extra_sf_and_timesync() {
+    let mut m = Mock::repeater();
+    eq(
+        &mut m,
+        "set extra.sf 8 9",
+        "Error: unsupported or invalid extra SF config",
+    );
+    m.side_ok = true;
+    eq(&mut m, "set extra.sf 8 9", "OK - extra SFs set");
+    assert_eq!(m.prefs.extra_sf, [8, 9, 0]);
+    eq(&mut m, "set extra.sf off", "OK - extra SFs cleared");
+    assert_eq!(m.prefs.extra_sf, [0, 0, 0]);
+    eq(
+        &mut m,
+        "set extra.sf 8 9 10 11",
+        "Error: at most 3 extra SFs",
+    );
+    eq(&mut m, "get meshtimesync", "not available");
+    eq(&mut m, "set meshtimesync on", "not available");
+    m.time_sync = true;
+    eq(&mut m, "get meshtimesync", "sync 1715770351 false");
+    eq(&mut m, "set meshtimesync on", "OK - meshtimesync on");
+    eq(&mut m, "get meshtimesync", "sync 1715770351 true");
+    eq(
+        &mut m,
+        "set meshtimesync x",
+        "Error: must be on, off or default",
+    );
+}
+
+// ---- Fall-through texts ---------------------------------------------------------------------------
+
+#[test]
+fn unknown_commands() {
+    let mut m = Mock::repeater();
+    eq(&mut m, "frobnicate", "Unknown command");
+    eq(&mut m, "get frobnicate", "??: frobnicate");
+    eq(&mut m, "set frobnicate 1", "unknown config: frobnicate 1");
+    eq(&mut m, "get", "Unknown command");
+    eq(&mut m, "get ", "??: ");
+    // Features compiled out answer with the generic texts: uplink/mem/wifi on a repeater.
+    eq(&mut m, "get uplink.status", "??: uplink.status");
+    eq(
+        &mut m,
+        "set uplink.enable on",
+        "unknown config: uplink.enable on",
+    );
+    eq(&mut m, "get mem", "??: mem");
+    eq(&mut m, "get loop.wakes", "??: loop.wakes");
+    eq(&mut m, "get wifi.ssid", "??: wifi.ssid");
+    eq(&mut m, "help", "Unknown command");
+    eq(&mut m, "get pm", "Error: no light sleep on this build");
+    // Commands are case sensitive.
+    eq(&mut m, "VER", "Unknown command");
+    eq(&mut m, "Reboot", "Unknown command");
+    // Leading spaces are skipped; a request tag is reflected.
+    eq(&mut m, "   ver", "v1.17.4 (Build: 24 Nov 2026)");
+    eq(&mut m, "a7|ver", "a7|v1.17.4 (Build: 24 Nov 2026)");
+    eq(&mut m, "a7|reboot", "a7|OK - rebooting");
+    eq(&mut m, "ab|c", "Unknown command"); // too short for a tag: length must exceed 4
+    eq(&mut m, "a|bcdef", "Unknown command");
+    eq(&mut m, "", "");
+}
+
+// ---- Reply limits ---------------------------------------------------------------------------------
+
+#[test]
+fn replies_are_bounded() {
+    let mut m = Mock::repeater();
+    // An unknown config echoes up to 230 characters; a remote reply holds at most 160.
+    let long = std::format!("set {}", "x".repeat(200));
+    let (r, _) = run(&mut m, &long, 5);
+    assert_eq!(r.len(), 160);
+    assert!(r.starts_with("unknown config: xxx"));
+    // A local caller with a bigger buffer gets all of it (255 at most).
+    let mut big = heapless::String::<255>::new();
+    handle(&long, 0, &mut big, &mut m);
+    assert_eq!(big.len(), 16 + 200);
+    // The tag counts against the 160 bytes.
+    let tagged = std::format!("ab|{long}");
+    let (r, _) = run(&mut m, &tagged, 5);
+    assert_eq!(r.len(), 160);
+    assert!(r.starts_with("ab|unknown config: "));
+    // Multi-byte text is cut on a character boundary.
+    let wide = std::format!("set {}", "é".repeat(100));
+    let (r, _) = run(&mut m, &wide, 5);
+    assert!(r.len() <= 160 && r.is_char_boundary(r.len()));
+    // A NUL ends the command.
+    eq(&mut m, "ver\0junk", "v1.17.4 (Build: 24 Nov 2026)");
+}
+
+#[test]
+fn hostile_input_never_panics() {
+    let mut m = Mock::repeater();
+    m.neighbors = Some(Vec::new());
+    m.gps_detected = true;
+    let seeds = [
+        "set radio ,,,",
+        "set radio 1e999,1e999,99999999999,-1",
+        "set tx 99999999999999999999",
+        "setperm ",
+        "setperm  ",
+        "setperm ff ",
+        "neighbor.remove \u{0}",
+        "region def |||",
+        "region def ,",
+        "region put \u{ff}\u{ff} x",
+        "region load",
+        " ",
+        "region",
+        "sensor list 99999999999",
+        "sensor list -1",
+        "sensor set",
+        "time ",
+        "get dutycycle",
+        "set dutycycle 1e-45",
+        "set af 1e-45",
+        "tempradio ,,,,",
+        "set lat 1e308",
+        "set tz.offset 1e30",
+        "set owner.info |||||",
+        "set gps duty 99999999999999",
+        "set prv.key zz",
+        "set name ",
+        "password ",
+        "set extra.sf 1 2 3 4 5 6",
+        "x|",
+        "\u{7f}|\u{7f}|\u{7f}",
+    ];
+    for s in seeds {
+        for ts in [0u32, 1, u32::MAX] {
+            let mut r = heapless::String::<160>::new();
+            handle(s, ts, &mut r, &mut m);
+            assert!(r.len() <= 160);
+        }
+    }
+    // A pseudo-random sweep over short strings of CLI-ish bytes.
+    let alphabet = b"gets radiouf0123456789.,-| \x00\xc3\xa9%";
+    let mut x = 0x1234_5678u32;
+    for _ in 0..3000 {
+        let mut buf = [0u8; 24];
+        let n = (x % 24) as usize;
+        for b in buf.iter_mut().take(n) {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *b = alphabet[(x >> 16) as usize % alphabet.len()];
+        }
+        let mut r = heapless::String::<160>::new();
+        handle_bytes(&buf[..n], x & 1, &mut r, &mut m);
+    }
+}
+
+// ---- Companion ------------------------------------------------------------------------------------
+
+#[test]
+fn companion_local() {
+    let mut m = Mock::companion();
+    m.caps.companion_wifi = true;
+    eq(&mut m, "get role", "> companion");
+    eq(&mut m, "ver", "v1.17.4 (Build: 24 Nov 2026)");
+    eq(
+        &mut m,
+        "help",
+        "Companion extras (get|set):\r\n autoshutdown <mV>, 0 = off\r\n v.contact on|off\r\n v.batteryalert <mV>|0|default",
+    );
+    eq(
+        &mut m,
+        "?",
+        "Companion extras (get|set):\r\n autoshutdown <mV>, 0 = off\r\n v.contact on|off\r\n v.batteryalert <mV>|0|default",
+    );
+    m.caps.auto_shutdown = false;
+    eq(
+        &mut m,
+        "help",
+        "Companion extras (get|set):\r\n v.contact on|off\r\n v.batteryalert <mV>|0|default",
+    );
+    eq(&mut m, "get autoshutdown", "??: autoshutdown");
+    m.caps.auto_shutdown = true;
+    // v.contact
+    eq(&mut m, "get v.contact", "v.contact: on");
+    eq(&mut m, "set v.contact off", "OK - v.contact off");
+    assert_eq!(m.calls, ["vcontact false"]);
+    eq(&mut m, "get v.contact", "v.contact: off");
+    eq(&mut m, "set v.contact off", "OK - v.contact off");
+    assert_eq!(m.calls.len(), 1, "no change, no notification");
+    eq(&mut m, "set v.contact 1", "OK - v.contact on");
+    eq(&mut m, "set v.contact maybe", "ERROR: use on|off|1|0");
+    // v.batteryalert
+    eq(
+        &mut m,
+        "get v.batteryalert",
+        "v.batteryalert: default (3400 mV)",
+    );
+    let (r, fx) = run(&mut m, "set v.batteryalert 3600", 0);
+    assert_eq!(r, "OK - v.batteryalert 3600 mV");
+    assert!(fx.rearm_battery_alert && saved(&fx));
+    eq(&mut m, "get v.batteryalert", "v.batteryalert: 3600 mV");
+    eq(&mut m, "set v.batteryalert 0", "OK - v.batteryalert off");
+    eq(&mut m, "get v.batteryalert", "v.batteryalert: off");
+    eq(
+        &mut m,
+        "set v.batteryalert default",
+        "OK - v.batteryalert default (3400 mV)",
+    );
+    eq(
+        &mut m,
+        "set v.batteryalert 5001",
+        "ERROR: use 0 (off), 1-5000 mV, or default",
+    );
+    eq(
+        &mut m,
+        "set v.batteryalert -5",
+        "ERROR: use 0 (off), 1-5000 mV, or default",
+    );
+    eq(
+        &mut m,
+        "set v.batteryalert 12x",
+        "ERROR: use 0 (off), 1-5000 mV, or default",
+    );
+    // autoshutdown
+    eq(&mut m, "get autoshutdown", "autoshutdown: 3200 mV");
+    let (r, fx) = run(&mut m, "set autoshutdown 3300", 0);
+    assert_eq!(r, "OK - autoshutdown 3300 mV");
+    assert!(fx.reset_shutdown_count && saved(&fx) && m.prefs.auto_shutdown_set == 1);
+    eq(&mut m, "set autoshutdown 0", "OK - autoshutdown off");
+    eq(&mut m, "get autoshutdown", "autoshutdown: off");
+    eq(
+        &mut m,
+        "set autoshutdown abc",
+        "ERROR: numbers only (0 = off, 1-5000 mV)",
+    );
+    eq(
+        &mut m,
+        "set autoshutdown 9999",
+        "ERROR: must be 0 (off) or 1-5000 mV",
+    );
+    // the repeater-only commands are absent
+    eq(&mut m, "setperm 03 AABB", "Unknown command");
+    eq(&mut m, "get acl", "??: acl");
+    eq(&mut m, "room.post hi", "Unknown command");
+    // companion-only rejections
+    eq(
+        &mut m,
+        "set int.thresh 1",
+        "Error: not supported on companion",
+    );
+    eq(
+        &mut m,
+        "set backoff.multiplier 1",
+        "Error: not supported on companion",
+    );
+    eq(
+        &mut m,
+        "set loop.detect off",
+        "Error: not supported on companion",
+    );
+    // wifi
+    eq(&mut m, "get wifi.ssid", "> (not set)");
+    eq(
+        &mut m,
+        "set wifi.ssid Home Net",
+        "> wifi.ssid is now Home Net (set wifi.pwd too, then reboot)",
+    );
+    eq(&mut m, "get wifi.ssid", "> Home Net");
+    eq(
+        &mut m,
+        "set wifi.pwd s3cret",
+        "> wifi.pwd updated (reboot to apply)",
+    );
+    eq(&mut m, "get wifi.pwd", "> s3cret");
+    eq(&mut m, "get wifi.enabled", "> 1");
+    eq(
+        &mut m,
+        "set wifi.enabled 0",
+        "> wifi.enabled is now 0 (reboot to apply)",
+    );
+    eq(&mut m, "get wifi.status", "> disconnected");
+    eq(&mut m, "get wifi.ip", "> (not connected)");
+    m.wifi_ip = Some("192.168.1.9");
+    eq(&mut m, "get wifi.ip", "> 192.168.1.9");
+    eq(
+        &mut m,
+        "set wifi.clear",
+        "> wifi config cleared (reboot to apply)",
+    );
+    eq(&mut m, "get wifi.ssid", "> (not set)");
+    // off-grid repeat
+    m.offgrid = true;
+    eq(&mut m, "get repeat", "> off");
+    eq(
+        &mut m,
+        "set repeat on",
+        "OK - repeat is now ON (869.495 MHz)",
+    );
+    eq(&mut m, "get repeat", "> on");
+    eq(&mut m, "set repeat maybe", "Error: must be on or off");
+    m.prefs.freq = 2445.0;
+    eq(
+        &mut m,
+        "set repeat on",
+        "Error: no off-grid frequency for this band",
+    );
+    eq_remote(&mut m, "set repeat on", "Unknown command"); // not in the upstream set
+}
+
+#[test]
+fn companion_wifi_compiled_out() {
+    let mut m = Mock::companion();
+    eq(&mut m, "get wifi.ssid", "??: wifi.ssid");
+    eq(&mut m, "set wifi.ssid x", "unknown config: wifi.ssid x");
+}
+
+#[test]
+fn companion_remote_filter() {
+    let mut m = Mock::companion();
+    // Upstream's companion commands pass...
+    for (c, want) in [
+        ("get radio", "> 869.618,62.5,7,5"),
+        ("get freq", "> 869.618"),
+        ("get name", "> "),
+        ("board", "XIAO nRF52840"),
+        ("ver", "v1.17.4 (Build: 24 Nov 2026)"),
+        ("get tz.offset", "> 0.0"),
+        ("reboot", "OK - rebooting"),
+        ("set name Boat", "OK"),
+        ("get tx", "> 22"),
+    ] {
+        eq_remote(&mut m, c, want);
+    }
+    // ...and ZephCore's own stay local, answered `Unknown command` (with the tag reflected).
+    for c in [
+        "start ota",
+        "erase",
+        "get prv.key",
+        "set prv.key 00",
+        "clkreboot",
+        "help",
+        "get v.contact",
+        "set v.contact off",
+        "get autoshutdown",
+        "get public.key",
+        "get role",
+        "advert",
+        "set freq 868",
+        "clock",
+        "get leds",
+        "set cad.auto on",
+        "get cad.stats",
+    ] {
+        eq_remote(&mut m, c, "Unknown command");
+    }
+    assert_eq!(run(&mut m, "ab|advert", 9).0, "ab|Unknown command");
+    assert_eq!(
+        run(&mut m, "ab|ver", 9).0,
+        "ab|v1.17.4 (Build: 24 Nov 2026)"
+    );
+    // Exact entries do not take arguments; prefix entries need the trailing space.
+    eq_remote(&mut m, "get radio x", "Unknown command");
+    eq_remote(&mut m, "set cad.auto on", "Unknown command");
+    assert_eq!(m.prefs.cad_auto, 1);
+    // A blank line is `Unknown command` on a companion (the reply is otherwise empty).
+    eq_remote(&mut m, "", "Unknown command");
+    eq(&mut m, "", "Unknown command"); // ZephCore: the common CLI answers an empty line
+}
+
+#[test]
+fn companion_tag_is_stripped_locally_too() {
+    let mut m = Mock::companion();
+    assert_eq!(run(&mut m, "x1|get role", 0).0, "x1|> companion");
+}
+
+// ---- Misc units -----------------------------------------------------------------------------------
+
+#[test]
+fn effects_are_empty_for_reads() {
+    let mut m = Mock::repeater();
+    for c in [
+        "get name",
+        "get radio",
+        "ver",
+        "clock",
+        "neighbors",
+        "region",
+        "get tz.offset",
+        "stats-core",
+    ] {
+        let (_, fx) = run(&mut m, c, 0);
+        assert!(fx.is_none(), "{c}: {fx:?}");
+    }
+}
+
+#[test]
+fn save_prefs_clears_stray_advert_interval() {
+    // CommonCLI::savePrefs: an advert interval under 60 minutes means off.
+    let mut m = Mock::repeater();
+    m.prefs.advert_interval = 20; // 40 minutes
+    run(&mut m, "set name x", 0);
+    assert_eq!(m.prefs.advert_interval, 0);
+    m.prefs.advert_interval = 45; // 90 minutes
+    run(&mut m, "set name y", 0);
+    assert_eq!(m.prefs.advert_interval, 45);
+}
+
+#[test]
+fn uptime_free_of_host_state() {
+    // `ModemConfig` and `Effects` are plain data.
+    let a = ModemConfig {
+        freq_mhz: 1.0,
+        bw_khz: 2.0,
+        sf: 7,
+        cr: 5,
+    };
+    assert_eq!(a, a);
+    let _ = (
+        RebootKind::Normal,
+        AdvertRequest {
+            flood: true,
+            delay_ms: 0,
+        },
+    );
+    let _ = set_cstr;
+}
+
+// ---- nRF54L15 board facts (XIAO nRF54L15 build) ----------------------------------------------------
+//
+// Conformance against ZephCore 1.18.2 (zephcore/zephcore), the reference for the board-specific CLI
+// strings. The XIAO build has no BLE or WiFi OTA (nRF54 targets do not use sysbuild, so
+// CONFIG_ZEPHCORE_BLE_OTA and CONFIG_ZEPHCORE_WIFI_OTA stay off; CMakeLists.txt puts both OTA
+// blocks inside `if(ZEPHCORE_PLATFORM STREQUAL "esp32")`). The mock below stands for the nRF54L
+// build: `DfuSupport::None` and the caps of fw-nrf's `cli_caps` (fw-nrf/src/lib.rs).
+//
+// Tests marked #[ignore] are divergences: they state ZephCore's reply and fail on the current code.
+// Run them with: cargo test --offline -p embermesh nrf54 -- --ignored
+
+mod nrf54_board {
+    use super::*;
+
+    fn nrf54_mock() -> Mock {
+        // fw-nrf/src/lib.rs `cli_caps` for the nRF54L15 build: dfu and pwrmgt from chip::soc, the
+        // rest from the repeater base.
+        let mut m = Mock::repeater();
+        m.caps = CliCaps {
+            dfu: DfuSupport::None,
+            pwrmgt: false,
+            radio_led: false,
+            hb_led: true,
+            ..CliCaps::repeater()
+        };
+        m
+    }
+
+    #[test]
+    fn dfu_ota_and_stop_ota_match_zephcore_nrf54() {
+        // ZephCore helpers/CommonCLI.cpp:343-356 (start dfu, no bootloader: no reboot scheduled),
+        // :358-388 (start ota: no OTA in this build, never reboots), :390-399 (stop ota).
+        let mut m = nrf54_mock();
+        let (r, fx) = run(&mut m, "start dfu", 0);
+        assert_eq!(r, "Err: no DFU bootloader on this chip - flash over SWD");
+        assert!(fx.reboot.is_none());
+        let (r, fx) = run(&mut m, "start ota", 0);
+        assert_eq!(r, "Err: no OTA in this build - flash over USB");
+        assert!(fx.reboot.is_none());
+        eq(&mut m, "stop ota", "Not supported");
+        eq(&mut m, "dfu", "Unknown command");
+    }
+
+    #[test]
+    fn board_and_power_source_text_nrf54() {
+        // The shared CLI is the reference's shape; the nRF54L facts come from its source files.
+        let spec = include_str!("../../../fw-nrf/src/boards/xiao_nrf54l15.rs");
+        // ZephCore boards/nrf54l/xiao_nrf54l15/board.conf:5 CONFIG_ZEPHCORE_BOARD_NAME.
+        assert!(spec.contains("manufacturer: \"XIAO nRF54L15\","));
+        let soc = include_str!("../../../fw-nrf/src/chip/nrf54l/soc.rs");
+        // ZephCore adapters/board/ZephyrBoard.cpp:628-637 isExternalPowered: false off the nRF52.
+        assert!(soc.contains("pub fn external_power() -> Option<bool> {\n    Some(false)"));
+        // ZephCore adapters/board/ZephyrBoard.cpp:479-520 rebootToBootloader: no GPREGRET off the
+        // nRF52, so a plain reboot. The DFU and OTA constants say the same.
+        assert!(soc.contains("pub const DFU: DfuSupport = DfuSupport::None;"));
+        assert!(soc.contains("pub const OTA_REBOOT: bool = false;"));
+        // `power` shows usb:n/a (ZephCore hasUsbPowerDetect() is false off the nRF52). The board
+        // does not override usb_powered, so the trait default (None, printed n/a) applies.
+        let board = include_str!("../../../fw-nrf/src/board.rs");
+        assert!(!board.contains("fn usb_powered"));
+    }
+
+    #[test]
+    fn fault_console_dfu_text_nrf54() {
+        // ZephCore helpers/CommonCLI.cpp:356 (same text as the CLI reply, no reboot).
+        let lib = include_str!("../../../fw-nrf/src/lib.rs");
+        assert!(lib.contains("b\"Err: no DFU bootloader on this chip - flash over SWD\\r\\n> \""));
+    }
+
+    #[test]
+    fn pwrmgt_is_unsupported_nrf54() {
+        // ZephCore helpers/CommonCLI.cpp:1099-1123: on a non-nRF52 build pwrmgt.support is
+        // unsupported, pwrmgt.source and pwrmgt.bootmv are the ERROR line. bootreason still answers.
+        let mut m = nrf54_mock();
+        eq(&mut m, "get pwrmgt.support", "> unsupported");
+        eq(
+            &mut m,
+            "get pwrmgt.source",
+            "ERROR: Power management not supported",
+        );
+        eq(
+            &mut m,
+            "get pwrmgt.bootmv",
+            "ERROR: Power management not supported",
+        );
+    }
+}

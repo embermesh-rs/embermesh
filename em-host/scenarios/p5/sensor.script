@@ -1,0 +1,5 @@
+@100 s: get role
+@200 :set_battery_mv s 3300
+@70000 :set_battery_mv s none
+@140000 s: get role
+@150000 :nodes

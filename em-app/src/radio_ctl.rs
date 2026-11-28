@@ -1,0 +1,448 @@
+//! `RadioCtlAdapter`: `embermesh::radio_ctl::RadioCtl` over `em_radio::RadioControl`.
+
+use em_radio::cad::CadConfig;
+use em_radio::timing::preamble_len_for_sf;
+use em_radio::{LoraChipKind, LoraHwCaps, RadioControl};
+use embermesh::effects::ModemConfig;
+use embermesh::radio_ctl::{CadPrefs, CadVisit, RadioCtl};
+use embermesh::tx_guard::TxGate;
+
+/// The LoRa sync word of the MeshCore private network (`cfg.public_network = false`).
+pub const SYNC_WORD: u8 = 0x12;
+
+/// Lowest TX power the adapter asks for, dBm (ZephCore clamps at -9; SX1261 goes lower but
+/// MeshCore never asks).
+const MIN_POWER_DBM: i8 = -9;
+
+/// Converts the roles' radio requests to the driver's units: `freq_hz = round(MHz * 1e6)`,
+/// `bw_hz = round(kHz * 1e3)`, power clamped to the board's maximum, sync word 0x12, preamble
+/// from the spreading factor.
+#[derive(Debug)]
+pub struct RadioCtlAdapter {
+    ctl: RadioControl,
+    hw: LoraHwCaps,
+    cur: Option<(ModemConfig, i8)>,
+    /// The last power asked for (kept apart from `cur` so a power set before any modem still
+    /// applies to the first `set_modem`, even if the radio has not yet applied it).
+    power: Option<i8>,
+    /// The transmit gate the role last published (closed until it publishes one).
+    gate: TxGate,
+}
+
+impl RadioCtlAdapter {
+    /// An adapter over `ctl` for a board with `hw`.
+    pub fn new(ctl: RadioControl, hw: LoraHwCaps) -> Self {
+        Self {
+            ctl,
+            hw,
+            cur: None,
+            power: None,
+            gate: TxGate::Unconfigured,
+        }
+    }
+
+    /// `dbm` limited to what this board's chip and front end allow.
+    fn clamp_power(&self, dbm: i8) -> i8 {
+        let lo = if self.hw.chip == LoraChipKind::Sx1261 {
+            -17
+        } else {
+            MIN_POWER_DBM
+        };
+        // A board maximum below the floor still wins: never exceed the front end's limit.
+        dbm.max(lo).min(self.hw.max_power_dbm)
+    }
+
+    /// The driver's parameters for `cfg` at `dbm`.
+    fn driver_config(cfg: &ModemConfig, dbm: i8) -> em_radio::ModemConfig {
+        em_radio::ModemConfig {
+            freq_hz: to_hz(cfg.freq_mhz, 1e6),
+            bw_hz: to_hz(cfg.bw_khz, 1e3),
+            sf: cfg.sf,
+            cr: cfg.cr,
+            tx_power_dbm: dbm,
+            sync_word: SYNC_WORD,
+            preamble_len: preamble_len_for_sf(cfg.sf),
+        }
+    }
+
+    /// The power in force: the last one asked for, else the one the radio runs now.
+    fn power(&self) -> i8 {
+        self.power
+            .or_else(|| self.ctl.modem_config().map(|m| m.tx_power_dbm))
+            .unwrap_or(self.hw.max_power_dbm)
+    }
+}
+
+/// `value * scale` rounded to the nearest integer, saturating at the `u32` range (and 0 for NaN
+/// or negative input, which the chip then rejects as out of range).
+fn to_hz(value: f32, scale: f64) -> u32 {
+    let v = f64::from(value) * scale;
+    if v > 0.0 {
+        // Round half up (core has no `round`); `as` saturates for floats.
+        (v + 0.5) as u32
+    } else {
+        0
+    }
+}
+
+impl RadioCtl for RadioCtlAdapter {
+    fn set_modem(&mut self, cfg: ModemConfig) {
+        let dbm = self.clamp_power(self.power());
+        self.ctl.set_modem_config(Self::driver_config(&cfg, dbm));
+        self.power = Some(dbm);
+        self.cur = Some((cfg, dbm));
+    }
+
+    /// Sets the power; if no modem was set yet the radio is reconfigured with its current
+    /// parameters at the new power.
+    fn set_tx_power(&mut self, dbm: i8) {
+        let dbm = self.clamp_power(dbm);
+        self.power = Some(dbm);
+        match self.cur.as_mut() {
+            Some((cfg, p)) => {
+                *p = dbm;
+                let cfg = *cfg;
+                self.ctl.set_modem_config(Self::driver_config(&cfg, dbm));
+            }
+            None => {
+                if let Some(mut running) = self.ctl.modem_config() {
+                    running.tx_power_dbm = dbm;
+                    self.ctl.set_modem_config(running);
+                }
+            }
+        }
+    }
+
+    fn modem(&self) -> Option<(ModemConfig, i8)> {
+        self.cur
+    }
+
+    /// Opens or closes the radio's transmit gate; logs each change.
+    fn set_tx_gate(&mut self, gate: TxGate) {
+        if gate != self.gate {
+            match gate {
+                TxGate::Open => ::log::info!("tx gate: open"),
+                g => ::log::warn!("tx gate: closed ({}), transmit disabled", g.label()),
+            }
+            self.gate = gate;
+        }
+        // Idempotent, so a role that never publishes after a gate change cannot leave the
+        // radio out of step.
+        self.ctl.set_tx_open(gate.is_open());
+    }
+
+    fn tx_gate(&self) -> TxGate {
+        self.gate
+    }
+
+    fn tx_blocked(&self) -> u32 {
+        self.ctl.tx_blocked()
+    }
+
+    fn rx_diag(&self) -> (u32, u32) {
+        self.ctl.rx_diag()
+    }
+
+    /// Both chip drivers support boosted gain.
+    fn set_rx_boosted_gain(&mut self, on: bool) -> bool {
+        self.ctl.set_rx_boosted_gain(on);
+        true
+    }
+
+    /// The radio service's latest instantaneous RSSI sample (taken for the noise floor).
+    fn current_rssi(&mut self) -> Option<i16> {
+        self.ctl.last_rssi_inst()
+    }
+
+    /// ZephCore `formatCadStatus`, produced by the radio service's CAD state.
+    fn format_cad_status(&mut self, out: &mut dyn core::fmt::Write, cap: usize) -> bool {
+        self.ctl.format_cad_status(out, cap)
+    }
+
+    fn apply_cad(&mut self, c: CadPrefs) -> (i8, u8) {
+        self.ctl.set_cad_config(CadConfig {
+            auto: c.auto,
+            offset: c.offset,
+            probe_interval_s: c.probe_interval_s,
+            busycap_pct: c.busycap_pct,
+            stored_base: c.stored_base,
+        })
+    }
+
+    /// `None` until the radio has a base peak (it is not configured yet).
+    fn cad_offset_base(&self) -> Option<(i8, u8)> {
+        let (off, base) = self.ctl.cad_offset_base();
+        (base != 0).then_some((off, base))
+    }
+
+    fn cad_relax_on_tx_starvation(&mut self) -> bool {
+        self.ctl.cad_relax_on_tx_starvation()
+    }
+
+    fn cad_reset_stats(&mut self) {
+        self.ctl.cad_reset_stats();
+    }
+
+    fn cad_visit(&mut self, v: CadVisit) {
+        match v {
+            CadVisit::Begin { new_preset } => self.ctl.cad_begin_visit(new_preset),
+            CadVisit::End => self.ctl.cad_end_visit(),
+        }
+    }
+
+    fn set_rx_duty_cycle(&mut self, on: bool) {
+        self.ctl.set_rx_duty_cycle(on);
+    }
+
+    fn rx_duty_cycle_active(&self) -> bool {
+        self.ctl.rx_duty_cycle_active()
+    }
+
+    fn rx_duty_cycle_fallback(&self) -> bool {
+        self.ctl.rx_duty_cycle_fallback() != em_radio::DcFallback::None
+    }
+
+    fn dc_restarts(&self) -> u32 {
+        self.ctl.dc_restarts()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use crate::port_radio::testchip::{Rig, hw, rig};
+
+    fn mc(freq_mhz: f32, bw_khz: f32, sf: u8, cr: u8) -> ModemConfig {
+        ModemConfig {
+            freq_mhz,
+            bw_khz,
+            sf,
+            cr,
+        }
+    }
+
+    #[test]
+    fn unit_conversion() {
+        assert_eq!(to_hz(869.5, 1e6), 869_500_000);
+        assert_eq!(to_hz(62.5, 1e3), 62_500);
+        assert_eq!(to_hz(7.8, 1e3), 7_800);
+        assert_eq!(to_hz(915.0, 1e6), 915_000_000);
+        // f32 cannot hold 869.618 exactly; the nearest Hz of what it holds.
+        assert_eq!(to_hz(869.618, 1e6), 869_617_981);
+        assert_eq!(to_hz(-1.0, 1e6), 0);
+        assert_eq!(to_hz(f32::NAN, 1e6), 0);
+        assert_eq!(to_hz(1e30, 1e6), u32::MAX);
+    }
+
+    #[test]
+    fn driver_config_fields() {
+        let c = RadioCtlAdapter::driver_config(&mc(869.5, 62.5, 8, 5), 14);
+        assert_eq!(
+            c,
+            em_radio::ModemConfig {
+                freq_hz: 869_500_000,
+                bw_hz: 62_500,
+                sf: 8,
+                cr: 5,
+                tx_power_dbm: 14,
+                sync_word: 0x12,
+                preamble_len: 32,
+            }
+        );
+        assert_eq!(
+            RadioCtlAdapter::driver_config(&mc(869.5, 125.0, 11, 8), 0).preamble_len,
+            16
+        );
+    }
+
+    #[test]
+    fn clamping() {
+        let Rig { port, .. } = rig();
+        let mut a = RadioCtlAdapter::new(port.control(), hw()); // max 22
+        assert_eq!(a.clamp_power(30), 22);
+        assert_eq!(a.clamp_power(22), 22);
+        assert_eq!(a.clamp_power(-9), -9);
+        assert_eq!(a.clamp_power(-30), -9);
+        a.hw.max_power_dbm = 10;
+        assert_eq!(a.clamp_power(22), 10);
+        a.hw.chip = LoraChipKind::Sx1261;
+        assert_eq!(a.clamp_power(-30), -17);
+    }
+
+    #[test]
+    fn set_modem_and_power_reach_the_chip() {
+        let Rig {
+            fake,
+            service,
+            port,
+            ..
+        } = rig();
+        let mut a = RadioCtlAdapter::new(port.control(), hw());
+        assert_eq!(a.modem(), None);
+        crate::port_radio::testchip::drive(service, async {
+            // The running config starts at the rig's default power 22 dBm.
+            a.set_modem(mc(869.5, 62.5, 9, 6));
+            fake.until("modem", |s| s.configs.len() == 2).await;
+            assert_eq!(
+                fake.st().configs[1],
+                em_radio::ModemConfig {
+                    freq_hz: 869_500_000,
+                    bw_hz: 62_500,
+                    sf: 9,
+                    cr: 6,
+                    tx_power_dbm: 22,
+                    sync_word: 0x12,
+                    preamble_len: 16,
+                }
+            );
+            assert_eq!(a.modem(), Some((mc(869.5, 62.5, 9, 6), 22)));
+
+            // Power changes re-send the modem at the new power, clamped.
+            a.set_tx_power(100);
+            fake.until("power", |s| s.configs.len() == 3).await;
+            assert_eq!(fake.st().configs[2].tx_power_dbm, 22);
+            a.set_tx_power(10);
+            fake.until("power", |s| s.configs.len() == 4).await;
+            assert_eq!(fake.st().configs[3].tx_power_dbm, 10);
+            assert_eq!(a.modem().unwrap().1, 10);
+
+            // A later set_modem keeps the power.
+            a.set_modem(mc(915.0, 250.0, 7, 5));
+            fake.until("modem2", |s| s.configs.len() == 5).await;
+            assert_eq!(fake.st().configs[4].tx_power_dbm, 10);
+            assert_eq!(fake.st().configs[4].freq_hz, 915_000_000);
+            assert_eq!(fake.st().configs[4].preamble_len, 32);
+        });
+    }
+
+    #[test]
+    fn power_before_any_modem_reconfigures_the_running_modem() {
+        let Rig {
+            fake,
+            service,
+            port,
+            ..
+        } = rig();
+        let mut a = RadioCtlAdapter::new(port.control(), hw());
+        crate::port_radio::testchip::drive(service, async {
+            a.set_tx_power(5);
+            fake.until("power", |s| s.configs.len() == 2).await;
+            let c = fake.st().configs[1];
+            assert_eq!(
+                (c.tx_power_dbm, c.freq_hz),
+                (5, fake.st().configs[0].freq_hz)
+            );
+            // `modem()` stays unknown until a modem is set.
+            assert_eq!(a.modem(), None);
+            // The power asked for earlier applies to the first set_modem.
+            a.set_modem(mc(869.5, 62.5, 8, 5));
+            fake.until("modem", |s| s.configs.len() == 3).await;
+            assert_eq!(fake.st().configs[2].tx_power_dbm, 5);
+        });
+    }
+
+    #[test]
+    fn rx_boost_is_forwarded_and_supported() {
+        let Rig {
+            fake,
+            service,
+            port,
+            ..
+        } = rig();
+        let mut a = RadioCtlAdapter::new(port.control(), hw());
+        crate::port_radio::testchip::drive(service, async {
+            assert!(a.set_rx_boosted_gain(false));
+            fake.until("boost", |s| s.boosts == [false]).await;
+            assert!(a.set_rx_boosted_gain(true));
+            fake.until("boost", |s| s.boosts == [false, true]).await;
+        });
+    }
+
+    #[test]
+    fn tx_gate_closes_and_opens_the_port_and_counts_refusals() {
+        use meshcore::radio::{Radio, TxStartError};
+        let Rig { port, .. } = rig();
+        let mut port = port;
+        let mut a = RadioCtlAdapter::new(port.control(), hw());
+        // The rig opens its port; an adapter starts closed and says so once a gate is published.
+        assert_eq!(a.tx_gate(), TxGate::Unconfigured);
+        a.set_tx_gate(TxGate::Unconfigured);
+        assert_eq!(port.start_send_raw(&[1]), Err(TxStartError::Blocked));
+        a.set_tx_gate(TxGate::PendingReboot);
+        assert_eq!(a.tx_gate(), TxGate::PendingReboot);
+        assert_eq!(port.start_send_raw(&[1]), Err(TxStartError::Blocked));
+        assert_eq!(a.tx_blocked(), 2);
+        a.set_tx_gate(TxGate::Open);
+        assert_eq!(a.tx_gate(), TxGate::Open);
+        // Open, but the rig's radio service never ran: not ready, which is not "blocked".
+        assert_eq!(port.start_send_raw(&[1]), Err(TxStartError::NotReady));
+        assert_eq!(a.tx_blocked(), 2);
+    }
+
+    #[test]
+    fn current_rssi_is_none_before_the_first_sample() {
+        let Rig { port, .. } = rig();
+        let mut a = RadioCtlAdapter::new(port.control(), hw());
+        assert_eq!(a.current_rssi(), None);
+    }
+
+    #[test]
+    fn cad_status_is_zephcores_formatter() {
+        let Rig { port, .. } = rig();
+        let mut a = RadioCtlAdapter::new(port.control(), hw());
+        let mut s = std::string::String::new();
+        // Base 0 (radio not configured yet).
+        assert!(a.format_cad_status(&mut s, 160));
+        assert_eq!(s, "cad n/a");
+        let mut direct = std::string::String::new();
+        assert!(port.control().format_cad_status(&mut direct, 160));
+        assert_eq!(s, direct);
+        // Cut at the capacity, like snprintf.
+        let mut s = std::string::String::new();
+        assert!(a.format_cad_status(&mut s, 4));
+        assert_eq!(s, "cad");
+    }
+
+    #[test]
+    fn cad_calls_map_one_to_one() {
+        let Rig { port, .. } = rig();
+        let mut a = RadioCtlAdapter::new(port.control(), hw());
+        // Unconfigured: no base yet, so no offset to observe.
+        assert_eq!(a.cad_offset_base(), None);
+        let c = CadPrefs {
+            auto: true,
+            offset: 2,
+            probe_interval_s: 15,
+            busycap_pct: 15,
+            stored_base: 0,
+        };
+        assert_eq!(
+            a.apply_cad(c),
+            port.control().set_cad_config(CadConfig {
+                auto: true,
+                offset: 2,
+                probe_interval_s: 15,
+                busycap_pct: 15,
+                stored_base: 0,
+            })
+        );
+        a.cad_visit(CadVisit::Begin { new_preset: true });
+        a.cad_visit(CadVisit::End);
+        a.cad_reset_stats();
+        // Nothing to relax at an unconfigured base.
+        let _ = a.cad_relax_on_tx_starvation();
+    }
+
+    #[test]
+    fn duty_cycle_request_reaches_the_shared_state() {
+        let Rig { port, .. } = rig();
+        let mut a = RadioCtlAdapter::new(port.control(), hw());
+        assert!(!a.rx_duty_cycle_active());
+        a.set_rx_duty_cycle(true);
+        // Wanted, not active: the service enters duty cycle at its next RX entry.
+        assert!(!a.rx_duty_cycle_active());
+        assert_eq!(a.dc_restarts(), 0);
+    }
+}

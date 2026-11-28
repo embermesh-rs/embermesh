@@ -1,0 +1,26 @@
+[package]
+name = "em-radio"
+description = "ZephCore radio drivers and RadioService (no_std)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bitflags = { version = "2.13", default-features = false }
+embassy-futures = { version = "0.1.2", default-features = false }
+embassy-sync = { version = "0.8", default-features = false }
+embassy-time = { version = "0.5.1", default-features = false }
+embedded-hal = "1.0"
+embedded-hal-async = "1.0"
+log = { version = "0.4.16", default-features = false }
+meshcore = { package = "ember-meshcore", path = "../../ember-meshcore/meshcore", default-features = false }
+
+[dev-dependencies]
+# Host tests: a std critical section for embassy-sync, and a manually
+# advanced clock with its own timer queue for the RadioService tests.
+critical-section = { version = "1.2", features = ["std"] }
+embassy-time = { version = "0.5.1", features = ["mock-driver", "generic-queue-8"] }
+
+[lints]
+workspace = true

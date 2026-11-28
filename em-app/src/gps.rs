@@ -1,0 +1,996 @@
+//! The GPS receiver: its duty cycle, fix validation and the state everyone else reads (D64, P5b).
+//!
+//! A port of ZephCore's `ZephyrGPSManager`: `OFF -> ACQUIRING -> STANDBY -> ACQUIRING ...`, a fix
+//! is five consecutive solutions with at least four satellites, one validated fix per acquire
+//! window, then the receiver is powered down until the next wake. The platform supplies a
+//! [`GpsPort`] (UART, rail and reset pin); everything else is here and testable on the host.
+//!
+//! # Interface for the UI and other tasks
+//!
+//! * [`state`] is a [`GpsState`] snapshot: `on`, `fix`, `sats`, `lat_e6`, `lon_e6`, `alt_cm`, `utc`.
+//! * [`set_on`] switches the receiver from the device (UI, button). The running role stores it in
+//!   `prefs.gps_enabled` at its next step, so it survives a reboot.
+//! * [`GpsHandle`] is the [`GpsLink`] a board hands to the roles ([`embermesh::board::Board::gps`]).
+
+use core::cell::RefCell;
+use core::fmt;
+
+use embassy_futures::select::{Either3, select3};
+use embassy_sync::blocking_mutex::Mutex;
+use embassy_sync::signal::Signal;
+use embassy_time::{Duration, Instant, Timer};
+use embermesh::cli::{GpsInfo, GpsState as Duty};
+use embermesh::gps::nmea::{Nmea, Solution, Solver};
+pub use embermesh::gps::{GpsFix, GpsLink, GpsState, MIN_GPS_UTC};
+use embermesh::role::MeshEvent;
+
+use crate::Cs;
+use crate::signals::MESH;
+
+/// Consecutive good solutions that make a validated fix (`GPS_GOOD_FIX_COUNT`).
+const GOOD_FIXES: u8 = 5;
+/// Satellites a solution needs to count as good (`GPS_MIN_SATELLITES`).
+const MIN_SATS: u8 = 4;
+/// The acquire window of a wake that keeps the module's state (`CONFIG_ZEPHCORE_GPS_FIX_TIMEOUT_SEC`).
+const ACQUIRE_MS: u32 = 120_000;
+/// The acquire window after a full power-off, the first since enabling, and a server's fixed
+/// time-sync window (`CONFIG_ZEPHCORE_GPS_FIRST_FIX_TIMEOUT_SEC`, `GPS_REPEATER_SYNC_TIMEOUT_MS`).
+const COLD_MS: u32 = 300_000;
+/// The first window since boot must see a sentence within this long, or there is no module
+/// (`GPS_PROBE_MS`).
+const PROBE_MS: u32 = 10_000;
+/// An always-on receiver hands a fix to the roles this often (the acquire window).
+const PROMOTE_MS: u32 = ACQUIRE_MS;
+/// A GPS-set clock keeps a phone's time sync out this long (`gps_has_time_sync`).
+const SYNCED_MS: u32 = 2 * 60 * 60 * 1000;
+
+/// What the board's receiver can do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpsCaps {
+    /// Standby keeps the module's state (backup supply, a standby pin) so the next wake is a hot
+    /// start. Without it every standby is a full power-off and the wake gets the long window.
+    pub standby_keeps_state: bool,
+}
+
+/// The receiver's UART, supply rail and reset pin.
+///
+/// The UART is open exactly while a [`GpsRx`] exists (it borrows the port), so a board can build
+/// its buffered UART from the port's own pins and buffer without self-references.
+#[allow(async_fn_in_trait)] // only implemented by a board, used in one spawned task
+pub trait GpsPort {
+    /// The open UART.
+    type Rx<'a>: GpsRx
+    where
+        Self: 'a;
+    /// Powers the module (rail on, reset pulsed and released) and opens the UART.
+    async fn power_on(&mut self) -> Self::Rx<'_>;
+    /// Cuts the rail and holds the module in reset. Called with no [`GpsRx`] alive; harmless when
+    /// the module is already off.
+    fn power_off(&mut self);
+}
+
+/// The open receiver UART.
+#[allow(async_fn_in_trait)] // see GpsPort
+pub trait GpsRx {
+    /// Waits for bytes and reads up to `buf.len()` of them; 0 on an error. Cancel safe: bytes that
+    /// arrive while it is not polled are kept in the UART's ring buffer.
+    async fn read(&mut self, buf: &mut [u8]) -> usize;
+}
+
+/// What the core wants done to the hardware.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Hw {
+    On,
+    Off,
+}
+
+/// Everything the task, the roles and the UI share. Under [`SHARED`]'s lock.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Shared {
+    // Requests, written by handles.
+    want_on: bool,
+    interval_s: u32,
+    standby_max_s: u32,
+    server: bool,
+    fresh: bool,
+    ui_toggle: Option<bool>,
+    // Published by the core.
+    available: bool,
+    duty: Duty,
+    sats: u8,
+    fix: bool,
+    have_pos: bool,
+    lat_ndeg: i64,
+    lon_ndeg: i64,
+    alt_cm: i32,
+    utc: u32,
+    last_fix_ms: Option<u32>,
+    next_wake_ms: u32,
+    synced_at: Option<u32>,
+    pending: Option<GpsFix>,
+    ok: u32,
+    bad: u32,
+    power_on: u32,
+    power_off: u32,
+}
+
+impl Shared {
+    pub(crate) const fn new() -> Self {
+        Self {
+            want_on: false,
+            interval_s: 0,
+            standby_max_s: 0,
+            server: false,
+            fresh: false,
+            ui_toggle: None,
+            available: false,
+            duty: Duty::Off,
+            sats: 0,
+            fix: false,
+            have_pos: false,
+            lat_ndeg: 0,
+            lon_ndeg: 0,
+            alt_cm: 0,
+            utc: 0,
+            last_fix_ms: None,
+            next_wake_ms: 0,
+            synced_at: None,
+            pending: None,
+            ok: 0,
+            bad: 0,
+            power_on: 0,
+            power_off: 0,
+        }
+    }
+}
+
+fn is_due(now: u32, t: u32) -> bool {
+    now.wrapping_sub(t) as i32 >= 0
+}
+
+/// The duty-cycle state machine and the NMEA path. Owned by the task; every method works on the
+/// shared state it is handed (locked by the caller), so the host tests need no executor.
+#[derive(Clone, Debug)]
+pub(crate) struct Core {
+    caps: GpsCaps,
+    nmea: Nmea,
+    solver: Solver,
+    /// The receiver is switched on (powered or in standby).
+    on: bool,
+    /// The interval the machine runs with (follows `Shared::interval_s` at the next service).
+    interval_s: u32,
+    good: u8,
+    first_fix: bool,
+    first_used: bool,
+    standby_off: bool,
+    /// Window timeout while acquiring, wake while in standby.
+    deadline: Option<u32>,
+    probe_pending: bool,
+    probe_at: Option<u32>,
+    probe_base: u32,
+    last_promote: Option<u32>,
+}
+
+impl Core {
+    pub(crate) const fn new(caps: GpsCaps) -> Self {
+        Self {
+            caps,
+            nmea: Nmea::new(),
+            solver: Solver::new(),
+            on: false,
+            interval_s: 0,
+            good: 0,
+            first_fix: false,
+            first_used: false,
+            standby_off: false,
+            deadline: None,
+            probe_pending: true,
+            probe_at: None,
+            probe_base: 0,
+            last_promote: None,
+        }
+    }
+
+    /// The soonest time something is due, if anything is.
+    pub(crate) fn next_deadline(&self, now: u32) -> Option<u32> {
+        match (self.deadline, self.probe_at) {
+            (Some(a), Some(b)) => Some(
+                if (a.wrapping_sub(now) as i32) <= (b.wrapping_sub(now) as i32) {
+                    a
+                } else {
+                    b
+                },
+            ),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn window_ms(&self, sh: &Shared) -> u32 {
+        if sh.server || self.standby_off || (!self.first_fix && !self.first_used) {
+            COLD_MS
+        } else {
+            ACQUIRE_MS
+        }
+    }
+
+    fn start_acquiring(&mut self, sh: &mut Shared, now: u32) -> Hw {
+        sh.duty = Duty::Acquiring;
+        self.good = 0;
+        self.nmea.reset_line();
+        self.solver.clear();
+        if self.probe_pending {
+            self.probe_pending = false;
+            self.probe_base = self.nmea.accepted();
+            self.probe_at = Some(now.wrapping_add(PROBE_MS));
+        }
+        self.deadline = (self.interval_s != 0).then(|| now.wrapping_add(self.window_ms(sh)));
+        sh.power_on += 1;
+        Hw::On
+    }
+
+    fn go_standby(&mut self, sh: &mut Shared, now: u32) -> Hw {
+        sh.duty = Duty::Standby;
+        self.good = 0;
+        self.first_used = true;
+        self.probe_at = None;
+        self.standby_off = !self.caps.standby_keeps_state || self.interval_s > sh.standby_max_s;
+        let ms = self.interval_s.saturating_mul(1000);
+        self.deadline = Some(now.wrapping_add(ms));
+        sh.next_wake_ms = now.wrapping_add(ms);
+        sh.power_off += 1;
+        Hw::Off
+    }
+
+    fn disable(&mut self, sh: &mut Shared) -> Hw {
+        // A switch-off before the probe ran must not use up the boot probe.
+        if self.probe_at.take().is_some() {
+            self.probe_pending = true;
+        }
+        self.on = false;
+        self.deadline = None;
+        self.good = 0;
+        self.first_fix = false;
+        self.first_used = false;
+        self.standby_off = false;
+        self.last_promote = None;
+        sh.duty = Duty::Off;
+        sh.sats = 0;
+        sh.fix = false;
+        sh.synced_at = None;
+        sh.power_off += 1;
+        Hw::Off
+    }
+
+    /// Applies what handles asked for and what came due. At most one hardware action per call;
+    /// the task calls again until it returns `None`.
+    pub(crate) fn service(&mut self, sh: &mut Shared, now: u32) -> Option<Hw> {
+        sh.ok = self.nmea.accepted();
+        sh.bad = self.nmea.bad_checksums();
+        let want = sh.want_on && sh.available;
+        if want != self.on {
+            if want {
+                self.on = true;
+                self.interval_s = sh.interval_s;
+                return Some(self.start_acquiring(sh, now));
+            }
+            return Some(self.disable(sh));
+        }
+        if !self.on {
+            return None;
+        }
+        if sh.interval_s != self.interval_s {
+            self.interval_s = sh.interval_s;
+            match sh.duty {
+                Duty::Acquiring if self.interval_s == 0 => self.deadline = None,
+                Duty::Acquiring => {
+                    if self.deadline.is_none() {
+                        self.deadline = Some(now.wrapping_add(self.window_ms(sh)));
+                    }
+                }
+                Duty::Standby if self.interval_s == 0 => {
+                    return Some(self.start_acquiring(sh, now));
+                }
+                Duty::Standby => {
+                    let ms = self.interval_s.saturating_mul(1000);
+                    self.deadline = Some(now.wrapping_add(ms));
+                    sh.next_wake_ms = now.wrapping_add(ms);
+                }
+                _ => {}
+            }
+        }
+        if core::mem::take(&mut sh.fresh) {
+            match sh.duty {
+                Duty::Standby => return Some(self.start_acquiring(sh, now)),
+                Duty::Acquiring if self.interval_s != 0 => {
+                    self.deadline = Some(now.wrapping_add(self.window_ms(sh)));
+                }
+                _ => {}
+            }
+        }
+        if self.probe_at.is_some_and(|t| is_due(now, t)) {
+            self.probe_at = None;
+            if self.nmea.accepted() == self.probe_base {
+                // No sentence: there is no module. Off, and not available until the next boot.
+                sh.available = false;
+                return Some(self.disable(sh));
+            }
+        }
+        if self.deadline.is_some_and(|t| is_due(now, t)) {
+            self.deadline = None;
+            return match sh.duty {
+                Duty::Standby => Some(self.start_acquiring(sh, now)),
+                Duty::Acquiring => Some(self.go_standby(sh, now)),
+                _ => None,
+            };
+        }
+        None
+    }
+
+    /// Feeds received bytes; the hardware action if a validated fix ended the window, and whether
+    /// a fix was posted for the roles.
+    pub(crate) fn on_bytes(
+        &mut self,
+        sh: &mut Shared,
+        now: u32,
+        bytes: &[u8],
+    ) -> (Option<Hw>, bool) {
+        let mut out = (None, false);
+        for &b in bytes {
+            if sh.duty != Duty::Acquiring {
+                break;
+            }
+            let Some(sol) = self.nmea.feed(b).and_then(|s| self.solver.push(s)) else {
+                continue;
+            };
+            let (hw, posted) = self.on_solution(sh, now, &sol);
+            out.1 |= posted;
+            if hw.is_some() {
+                out.0 = hw;
+                break;
+            }
+        }
+        sh.ok = self.nmea.accepted();
+        sh.bad = self.nmea.bad_checksums();
+        out
+    }
+
+    fn on_solution(&mut self, sh: &mut Shared, now: u32, s: &Solution) -> (Option<Hw>, bool) {
+        sh.sats = s.sats;
+        // A real fix; (0, 0) is a GGA/RMC mix-up, never a position.
+        if !s.fix || (s.lat_ndeg == 0 && s.lon_ndeg == 0) {
+            sh.fix = false;
+            self.good = 0;
+            return (None, false);
+        }
+        sh.fix = true;
+        sh.have_pos = true;
+        sh.lat_ndeg = s.lat_ndeg;
+        sh.lon_ndeg = s.lon_ndeg;
+        sh.alt_cm = s.alt_cm;
+        if let Some(u) = s.utc {
+            sh.utc = u;
+        }
+        if s.sats < MIN_SATS {
+            self.good = 0;
+            return (None, false);
+        }
+        self.good += 1;
+        if self.good < GOOD_FIXES {
+            return (None, false);
+        }
+        // Validated.
+        let first_ever = !self.first_fix;
+        self.first_fix = true;
+        self.good = 0;
+        sh.last_fix_ms = Some(now);
+        if s.utc.is_some_and(|u| u >= MIN_GPS_UTC) {
+            sh.synced_at = Some(now);
+        }
+        let post = |sh: &mut Shared| {
+            sh.pending = Some(GpsFix {
+                lat_ndeg: s.lat_ndeg,
+                lon_ndeg: s.lon_ndeg,
+                alt_cm: s.alt_cm,
+                sats: s.sats,
+                utc: s.utc,
+                at_ms: now,
+            });
+        };
+        if self.interval_s != 0 {
+            // One fix per window, then standby.
+            self.deadline = None;
+            post(sh);
+            return (Some(self.go_standby(sh, now)), true);
+        }
+        // Always on: keep streaming; hand a fix over at most once per window, the first at once.
+        let promote = first_ever
+            || self
+                .last_promote
+                .is_none_or(|t| now.wrapping_sub(t) >= PROMOTE_MS);
+        if promote {
+            self.last_promote = Some(now);
+            post(sh);
+        }
+        (None, promote)
+    }
+}
+
+/// The shared state.
+pub(crate) static SHARED: Mutex<Cs, RefCell<Shared>> = Mutex::new(RefCell::new(Shared::new()));
+/// Wakes the task when a handle changed a request.
+static WAKE: Signal<Cs, ()> = Signal::new();
+
+fn with<T>(f: impl FnOnce(&mut Shared) -> T) -> T {
+    SHARED.lock(|c| f(&mut c.borrow_mut()))
+}
+
+fn ms() -> u32 {
+    // The wrapping millisecond clock the mesh uses.
+    Instant::now().as_millis() as u32
+}
+
+/// The snapshot for the UI. Cheap; call it as often as needed.
+pub fn state() -> GpsState {
+    with(|s| GpsState {
+        on: s.want_on && s.available,
+        fix: s.fix,
+        sats: s.sats,
+        lat_e6: embermesh::gps::ndeg_to_e6(s.lat_ndeg),
+        lon_e6: embermesh::gps::ndeg_to_e6(s.lon_ndeg),
+        alt_cm: s.alt_cm,
+        utc: s.utc,
+    })
+}
+
+/// Switches the receiver on or off from the device (a page, a button). The role stores the
+/// switch in `prefs.gps_enabled` at its next step.
+pub fn set_on(on: bool) {
+    ui_switch(on);
+    MESH.raise(MeshEvent::GPS);
+}
+
+fn ui_switch(on: bool) {
+    with(|s| {
+        if s.available {
+            s.want_on = on;
+            s.ui_toggle = Some(on);
+        }
+    });
+    WAKE.signal(());
+}
+
+/// [`set_on`] with the opposite of the current switch.
+pub fn toggle() {
+    set_on(!state().on);
+}
+
+/// The receiver as the roles see it ([`GpsLink`] over the shared state).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpsHandle;
+
+impl GpsLink for GpsHandle {
+    fn available(&self) -> bool {
+        with(|s| s.available)
+    }
+    fn enabled(&self) -> bool {
+        with(|s| s.want_on)
+    }
+    fn set_enabled(&self, on: bool) {
+        with(|s| s.want_on = on);
+        WAKE.signal(());
+    }
+    fn state(&self) -> GpsState {
+        state()
+    }
+    fn info(&self, now_ms: u32) -> GpsInfo {
+        with(|s| GpsInfo {
+            state: s.duty,
+            satellites: u32::from(s.sats),
+            last_fix_age_s: s
+                .last_fix_ms
+                .map_or(u32::MAX, |t| now_ms.wrapping_sub(t) / 1000),
+            next_search_s: if s.duty == Duty::Standby {
+                let left = s.next_wake_ms.wrapping_sub(now_ms) as i32;
+                u32::try_from(left / 1000).unwrap_or(0)
+            } else {
+                0
+            },
+            position_ndeg: s.have_pos.then_some((s.lat_ndeg, s.lon_ndeg)),
+        })
+    }
+    fn request_fresh_fix(&self) {
+        with(|s| s.fresh = true);
+        WAKE.signal(());
+    }
+    fn poll_interval_s(&self) -> u32 {
+        with(|s| s.interval_s)
+    }
+    fn set_poll_interval_s(&self, sec: u32) {
+        with(|s| s.interval_s = sec);
+        WAKE.signal(());
+    }
+    fn set_standby_max_s(&self, sec: u32) {
+        with(|s| s.standby_max_s = sec);
+    }
+    fn configure(&self, interval_s: u32, standby_max_s: u32, server: bool, enabled: bool) {
+        with(|s| {
+            s.interval_s = interval_s;
+            s.standby_max_s = standby_max_s;
+            s.server = server;
+            s.want_on = enabled;
+        });
+        WAKE.signal(());
+    }
+    fn format_diag(&self, out: &mut dyn fmt::Write, now_ms: u32) {
+        let s = with(|s| *s);
+        let _ = write!(
+            out,
+            "en:{} ok:{} sat:{} fix:{} fa:",
+            u8::from(s.duty == Duty::Acquiring),
+            s.ok,
+            s.sats,
+            u8::from(s.fix)
+        );
+        match s.last_fix_ms {
+            Some(t) => {
+                let _ = write!(out, "{}", now_ms.wrapping_sub(t));
+            }
+            None => {
+                let _ = out.write_str("never");
+            }
+        }
+        let _ = write!(out, " bc:{} sc:{} bad:{}", s.power_on, s.power_off, s.bad);
+    }
+    fn time_synced(&self, now_ms: u32) -> bool {
+        with(|s| {
+            s.synced_at
+                .is_some_and(|t| now_ms.wrapping_sub(t) < SYNCED_MS)
+        })
+    }
+    fn take_fix(&self) -> Option<GpsFix> {
+        with(|s| s.pending.take())
+    }
+    fn take_ui_toggle(&self) -> Option<bool> {
+        with(|s| s.ui_toggle.take())
+    }
+}
+
+/// Marks the receiver present. Call before [`run`] (or on its start): a board without one never
+/// does, and every GPS command then answers "not found".
+pub fn mark_present() {
+    with(|s| s.available = true);
+}
+
+/// The longest the task sleeps with nothing due.
+const IDLE: Duration = Duration::from_secs(3600);
+
+/// How long until the core's next deadline.
+fn wait_for(core: &Core) -> Duration {
+    let now = ms();
+    core.next_deadline(now).map_or(IDLE, |t| {
+        Duration::from_millis(u64::from(t.wrapping_sub(now).min(i32::MAX as u32)))
+    })
+}
+
+/// The GPS task: drives `port` by the duty cycle and publishes fixes. Never returns.
+pub async fn run<P: GpsPort>(mut port: P, caps: GpsCaps) -> ! {
+    mark_present();
+    let mut core = Core::new(caps);
+    loop {
+        // Unpowered (off or in standby): wait for a reason to power on.
+        let hw = loop {
+            let now = ms();
+            if let Some(hw) = with(|s| core.service(s, now)) {
+                break hw;
+            }
+            let _ =
+                embassy_futures::select::select(Timer::after(wait_for(&core)), WAKE.wait()).await;
+        };
+        match hw {
+            Hw::Off => port.power_off(),
+            Hw::On => powered(&mut port, &mut core).await,
+        }
+    }
+}
+
+/// One powered stretch: from power-on until the core says off.
+async fn powered<P: GpsPort>(port: &mut P, core: &mut Core) {
+    {
+        let mut rx = port.power_on().await;
+        let mut buf = [0u8; 64];
+        loop {
+            let now = ms();
+            match with(|s| core.service(s, now)) {
+                Some(Hw::Off) => break,
+                // Already powered: nothing to do for a second power-on.
+                Some(Hw::On) => continue,
+                None => {}
+            }
+            match select3(rx.read(&mut buf), Timer::after(wait_for(core)), WAKE.wait()).await {
+                Either3::First(n) => {
+                    let (hw, posted) = with(|s| core.on_bytes(s, ms(), &buf[..n]));
+                    if posted {
+                        MESH.raise(MeshEvent::GPS);
+                    }
+                    if hw == Some(Hw::Off) {
+                        break;
+                    }
+                    if n == 0 {
+                        // A UART error: do not spin on it.
+                        Timer::after(Duration::from_millis(50)).await;
+                    }
+                }
+                Either3::Second(()) | Either3::Third(()) => {}
+            }
+        }
+    }
+    port.power_off();
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use std::string::String;
+    use std::vec::Vec;
+
+    use super::*;
+
+    const T1: GpsCaps = GpsCaps {
+        standby_keeps_state: false,
+    };
+    const HOT: GpsCaps = GpsCaps {
+        standby_keeps_state: true,
+    };
+
+    fn sentence(body: &str) -> Vec<u8> {
+        let cs = body.bytes().fold(0u8, |a, c| a ^ c);
+        std::format!("${body}*{cs:02X}\r\n").into_bytes()
+    }
+
+    /// One second of receiver output: RMC then GGA. `date` is ddmmyy.
+    fn epoch(sec: u32, q: u8, sats: u8, date: &str) -> Vec<u8> {
+        let t = std::format!("1200{:02}.00", sec % 60);
+        let mut v = sentence(&std::format!(
+            "GNRMC,{t},{},4807.038,N,01131.000,E,0,0,{date},,,A",
+            if q == 0 { 'V' } else { 'A' }
+        ));
+        v.extend(sentence(&std::format!(
+            "GNGGA,{t},4807.038,N,01131.000,E,{q},{sats:02},0.9,545.4,M,46.9,M,,"
+        )));
+        v
+    }
+
+    struct Rig {
+        core: Core,
+        sh: Shared,
+        now: u32,
+        sec: u32,
+    }
+
+    impl Rig {
+        fn new(caps: GpsCaps) -> Self {
+            let mut sh = Shared::new();
+            sh.available = true;
+            sh.interval_s = 300;
+            sh.standby_max_s = 3600;
+            let mut core = Core::new(caps);
+            // Most tests are about the duty cycle: no boot probe unless a test asks for it.
+            core.probe_pending = false;
+            Self {
+                core,
+                sh,
+                now: 1000,
+                sec: 0,
+            }
+        }
+        fn service(&mut self) -> Vec<Hw> {
+            let mut v = Vec::new();
+            while let Some(h) = self.core.service(&mut self.sh, self.now) {
+                v.push(h);
+            }
+            v
+        }
+        fn advance(&mut self, ms: u32) -> Vec<Hw> {
+            self.now = self.now.wrapping_add(ms);
+            self.service()
+        }
+        /// `n` seconds of epochs; returns the hardware actions and whether a fix was posted.
+        fn feed(&mut self, n: u32, q: u8, sats: u8, date: &str) -> (Vec<Hw>, bool) {
+            let (mut hw, mut posted) = (Vec::new(), false);
+            for _ in 0..n {
+                self.now = self.now.wrapping_add(1000);
+                self.sec += 1;
+                let (h, p) =
+                    self.core
+                        .on_bytes(&mut self.sh, self.now, &epoch(self.sec, q, sats, date));
+                hw.extend(h);
+                posted |= p;
+            }
+            (hw, posted)
+        }
+        fn on(&mut self) -> Vec<Hw> {
+            self.sh.want_on = true;
+            self.service()
+        }
+    }
+
+    #[test]
+    fn enabling_powers_on_and_a_fix_ends_the_window() {
+        let mut r = Rig::new(T1);
+        assert_eq!(r.service(), []);
+        assert_eq!(r.on(), [Hw::On]);
+        assert_eq!(r.sh.duty, Duty::Acquiring);
+        // Four good solutions are not enough; the fifth validates the fix.
+        let (hw, posted) = r.feed(4, 1, 8, "251126");
+        assert!(hw.is_empty() && !posted, "{hw:?}");
+        let (hw, posted) = r.feed(1, 1, 8, "251126");
+        assert_eq!(hw, [Hw::Off]);
+        assert!(posted);
+        assert_eq!(r.sh.duty, Duty::Standby);
+        let f = r.sh.pending.expect("fix");
+        assert_eq!(
+            (f.lat_ndeg, f.lon_ndeg, f.sats),
+            (48_117_300_000, 11_516_666_667, 8)
+        );
+        assert_eq!(f.utc, Some(1_795_564_800 + 12 * 3600 + 5));
+        assert!(r.sh.fix && r.sh.have_pos && r.sh.last_fix_ms.is_some());
+        assert!(r.sh.synced_at.is_some());
+        // Standby lasts the interval, then it acquires again; the position stays known.
+        assert_eq!(r.advance(299_000), []);
+        assert_eq!(r.advance(1_000), [Hw::On]);
+        assert!(r.sh.have_pos);
+    }
+
+    #[test]
+    fn needs_satellites_and_consecutive_good_solutions() {
+        let mut r = Rig::new(T1);
+        r.on();
+        // Three satellites never validate, however long.
+        let (hw, posted) = r.feed(20, 1, 3, "251126");
+        assert!(hw.is_empty() && !posted);
+        assert!(r.sh.fix && r.sh.sats == 3);
+        // A gap resets the count: four good, one without a fix, four good.
+        r.feed(4, 1, 8, "251126");
+        r.feed(2, 0, 0, "251126");
+        let (hw, posted) = r.feed(4, 1, 8, "251126");
+        assert!(hw.is_empty() && !posted);
+        assert!(r.sh.fix);
+        // No fix at all: not a fix, no position is invented.
+        let mut r = Rig::new(T1);
+        r.on();
+        r.feed(30, 0, 0, "251126");
+        assert!(!r.sh.fix && !r.sh.have_pos && r.sh.pending.is_none());
+    }
+
+    #[test]
+    fn a_window_without_a_fix_times_out_into_standby() {
+        // T1: no state-keeping standby, so the cold window every time.
+        let mut r = Rig::new(T1);
+        r.on();
+        assert_eq!(r.advance(299_999), []);
+        assert_eq!(r.advance(1), [Hw::Off]);
+        assert_eq!(r.sh.duty, Duty::Standby);
+        assert_eq!(r.advance(300_000), [Hw::On]);
+        assert_eq!(r.advance(299_999), []);
+        assert_eq!(r.advance(1), [Hw::Off]);
+
+        // A hot-start board: the first window is long, the next ones the normal 120 s.
+        let mut r = Rig::new(HOT);
+        r.on();
+        assert_eq!(r.advance(300_000), [Hw::Off]);
+        assert_eq!(r.advance(300_000), [Hw::On]);
+        assert_eq!(r.advance(119_999), []);
+        assert_eq!(r.advance(1), [Hw::Off]);
+        // An interval over the standby limit is a full power-off: the long window again.
+        let mut r = Rig::new(HOT);
+        r.sh.interval_s = 7200;
+        r.on();
+        assert_eq!(r.advance(300_000), [Hw::Off]);
+        assert_eq!(r.advance(7_200_000), [Hw::On]);
+        assert_eq!(r.advance(299_999), []);
+        assert_eq!(r.advance(1), [Hw::Off]);
+    }
+
+    #[test]
+    fn a_server_uses_the_five_minute_window() {
+        let mut r = Rig::new(HOT);
+        r.sh.server = true;
+        r.on();
+        assert_eq!(r.advance(300_000), [Hw::Off]);
+        assert_eq!(r.advance(300_000), [Hw::On]);
+        assert_eq!(r.advance(299_999), []);
+        assert_eq!(r.advance(1), [Hw::Off]);
+    }
+
+    #[test]
+    fn always_on_never_sleeps_and_promotes_once_per_window() {
+        let mut r = Rig::new(T1);
+        r.sh.interval_s = 0;
+        r.on();
+        let (hw, posted) = r.feed(7, 1, 8, "251126");
+        assert!(
+            hw.is_empty() && posted,
+            "the first fix is handed over at once"
+        );
+        assert_eq!(r.advance(3_600_000), []);
+        assert!(r.sh.pending.take().is_some());
+        r.core.last_promote = Some(r.now);
+        let (hw, posted) = r.feed(60, 1, 8, "251126");
+        assert!(hw.is_empty() && !posted, "not again within the window");
+        let (_, posted) = r.feed(70, 1, 8, "251126");
+        assert!(posted, "again after it");
+        assert_eq!(r.sh.duty, Duty::Acquiring);
+        // Back to a duty cycle: the open window gets its timeout.
+        r.sh.interval_s = 300;
+        r.service();
+        assert_eq!(r.advance(300_000), [Hw::Off]);
+    }
+
+    #[test]
+    fn no_sentences_means_no_module() {
+        let mut r = Rig::new(T1);
+        r.core.probe_pending = true;
+        r.on();
+        assert_eq!(r.advance(9_999), []);
+        assert_eq!(r.advance(1), [Hw::Off]);
+        assert!(!r.sh.available);
+        assert_eq!(r.sh.duty, Duty::Off);
+        // Asking again does nothing: not available until the next boot.
+        r.sh.want_on = false;
+        r.service();
+        r.sh.want_on = true;
+        assert_eq!(r.service(), []);
+    }
+
+    #[test]
+    fn a_module_that_talks_passes_the_probe() {
+        let mut r = Rig::new(T1);
+        r.core.probe_pending = true;
+        r.on();
+        r.feed(3, 0, 0, "251126");
+        assert_eq!(r.advance(10_000), []);
+        assert!(r.sh.available);
+        assert_eq!(r.core.probe_at, None);
+        // Switched off before the probe could run: the next window probes again.
+        let mut r = Rig::new(T1);
+        r.core.probe_pending = true;
+        r.on();
+        r.advance(5_000);
+        r.sh.want_on = false;
+        assert_eq!(r.service(), [Hw::Off]);
+        r.sh.want_on = true;
+        assert_eq!(r.service(), [Hw::On]);
+        assert!(r.core.probe_at.is_some());
+    }
+
+    #[test]
+    fn switching_off_clears_the_search_but_keeps_the_position() {
+        let mut r = Rig::new(HOT);
+        r.on();
+        r.feed(7, 1, 8, "251126");
+        assert!(r.sh.have_pos);
+        r.sh.want_on = false;
+        assert_eq!(r.service(), [Hw::Off]);
+        assert_eq!((r.sh.duty, r.sh.sats, r.sh.fix), (Duty::Off, 0, false));
+        assert!(r.sh.have_pos, "the last known position stays for telemetry");
+        assert_eq!(r.sh.synced_at, None);
+        // On again: the first-fix window applies again.
+        r.sh.want_on = true;
+        assert_eq!(r.service(), [Hw::On]);
+        assert_eq!(r.advance(299_999), []);
+        assert_eq!(r.advance(1), [Hw::Off]);
+    }
+
+    #[test]
+    fn a_fresh_fix_request_wakes_standby_or_extends_the_window() {
+        let mut r = Rig::new(HOT);
+        r.on();
+        r.advance(300_000);
+        assert_eq!(r.sh.duty, Duty::Standby);
+        r.sh.fresh = true;
+        assert_eq!(r.service(), [Hw::On]);
+        // In an open window it restarts the timeout.
+        r.advance(100_000);
+        r.sh.fresh = true;
+        assert_eq!(r.service(), []);
+        assert_eq!(r.advance(119_999), []);
+        assert_eq!(r.advance(1), [Hw::Off]);
+        // Not while off.
+        let mut r = Rig::new(HOT);
+        r.sh.fresh = true;
+        assert_eq!(r.service(), []);
+    }
+
+    #[test]
+    fn interval_changes_apply_live() {
+        let mut r = Rig::new(HOT);
+        r.on();
+        r.advance(300_000); // standby
+        r.sh.interval_s = 60;
+        assert_eq!(r.service(), []);
+        assert_eq!(r.advance(60_000), [Hw::On]);
+        // 0 in standby wakes at once.
+        r.advance(120_000);
+        assert_eq!(r.sh.duty, Duty::Standby);
+        r.sh.interval_s = 0;
+        assert_eq!(r.service(), [Hw::On]);
+        assert_eq!(r.core.deadline, None);
+    }
+
+    #[test]
+    fn the_clock_is_synced_only_by_a_plausible_date() {
+        let mut r = Rig::new(T1);
+        r.on();
+        // 2000 + 23 = 2023: before MIN_GPS_UTC, so no time sync, but the position still counts.
+        r.feed(8, 1, 8, "010123");
+        assert!(r.sh.pending.is_some() && r.sh.synced_at.is_none());
+        let mut r = Rig::new(T1);
+        r.on();
+        r.feed(8, 1, 8, "251126");
+        assert!(r.sh.synced_at.is_some());
+    }
+
+    #[test]
+    fn the_handle_reports_what_the_core_published() {
+        // The statics are shared: this is the only test that touches them.
+        let h = GpsHandle;
+        with(|s| *s = Shared::new());
+        assert!(!h.available());
+        assert_eq!(state(), GpsState::default());
+        mark_present();
+        h.configure(300, 3600, false, true);
+        assert!(h.available() && h.enabled() && state().on);
+        assert_eq!(h.poll_interval_s(), 300);
+        with(|s| {
+            s.duty = Duty::Standby;
+            s.next_wake_ms = 10_000;
+            s.have_pos = true;
+            s.lat_ndeg = -33_854_666_667;
+            s.lon_ndeg = 151_209_300_000;
+            s.alt_cm = 1234;
+            s.utc = 7;
+            s.fix = true;
+            s.sats = 9;
+            s.last_fix_ms = Some(4_000);
+        });
+        let i = h.info(6_000);
+        assert_eq!(
+            (i.state, i.satellites, i.last_fix_age_s, i.next_search_s),
+            (Duty::Standby, 9, 2, 4)
+        );
+        assert_eq!(i.position_ndeg, Some((-33_854_666_667, 151_209_300_000)));
+        let st = state();
+        assert_eq!(
+            (st.lat_e6, st.lon_e6, st.alt_cm, st.utc, st.sats),
+            (-33_854_667, 151_209_300, 1234, 7, 9)
+        );
+        // Past its wake time the standby countdown is 0, not wrapped.
+        assert_eq!(h.info(20_000).next_search_s, 0);
+        // Time sync lasts two hours.
+        with(|s| s.synced_at = Some(1_000));
+        assert!(h.time_synced(1_000 + SYNCED_MS - 1));
+        assert!(!h.time_synced(1_000 + SYNCED_MS));
+        // The UI's switch is reported once.
+        ui_switch(false);
+        assert!(!h.enabled());
+        assert_eq!(h.take_ui_toggle(), Some(false));
+        assert_eq!(h.take_ui_toggle(), None);
+        // The UI glue (`set_on`, `toggle`) switches the receiver and queues the prefs update.
+        toggle();
+        assert!(state().on && h.enabled());
+        assert_eq!(h.take_ui_toggle(), Some(true));
+        set_on(false);
+        assert!(!state().on);
+        assert_eq!(h.take_ui_toggle(), Some(false));
+        // A fix is handed over once.
+        with(|s| s.pending = Some(GpsFix::default()));
+        assert!(h.take_fix().is_some() && h.take_fix().is_none());
+        let mut d = String::new();
+        h.format_diag(&mut d, 6_000);
+        assert!(d.starts_with("en:0 ok:") && d.contains("fa:2000 "), "{d}");
+        with(|s| s.last_fix_ms = None);
+        let mut d = String::new();
+        h.format_diag(&mut d, 6_000);
+        assert!(d.contains("fa:never"), "{d}");
+    }
+}

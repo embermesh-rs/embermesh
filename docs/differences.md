@@ -1,0 +1,146 @@
+# How EmberMesh differs from ZephCore and MeshCore
+
+EmberMesh is built to behave like ZephCore: the same on-air protocol, companion (phone app)
+protocol, files and CLI replies. This page is the short list of what you can observe that is
+different. The full table, with a row for every difference and every hardening change, is
+the maintainers' DIFFERENCES.md; "D<n>" numbers below are numbered design decisions of the project.
+
+Many differences only reject malformed or hostile input that honest nodes never send. They are not
+listed here.
+
+## The ones that matter most
+
+1. **No transmit until you set a radio preset** (D121). See [Transmit guard](#transmit-guard).
+2. **Empty admin passwords are refused.** ZephCore and MeshCore accept them, which gives admin to
+   anyone. Set a real password on every repeater, room server and sensor.
+3. **Remote CLI with timestamp 0 is remote.** In ZephCore and MeshCore it counts as local and can
+   run `get prv.key` and `get acl`.
+4. **BLE bonds are not carried over from ZephCore.** Re-pair your phone after the upgrade. A
+   factory reset erases bonds too.
+5. **BLE pairing is LESC only.** Hosts that cannot do LESC will not pair.
+6. **Release firmware prints nothing on a panic.** Read the cause with `get pwrmgt.bootreason`.
+
+Defaults that are the same as in ZephCore and MeshCore, and worth knowing: the BLE PIN is `123456`;
+private-key export and import are on, so with the default PIN anyone who can pair can export the
+identity key. Change the PIN.
+
+## Transmit guard
+
+A node transmits only when two things hold: a radio preset was set on purpose, and the radio runs
+that preset (D121). A freshly flashed node runs the build default (869.618 MHz), which can be
+illegal where you are, so it listens but does not transmit.
+
+- Set the preset with `set radio <freq>,<bw>,<sf>,<cr>`, the app's radio settings, or the KISS
+  host's `SET_RADIO`. Then reboot.
+- While the guard is closed, frames are dropped and counted, `advert` returns
+  `Err - radio not configured` or `Err - radio change pending, reboot to apply`, the boot console
+  warns, and the T1 screen shows "TX off". Receiving stays on.
+- `get radio.active` shows what the radio runs, `tx_enabled` and `tx_blocked`. `get radio` shows
+  the saved preset, which can differ until you reboot.
+- A node upgraded in place from ZephCore already has a preset, so it keeps transmitting.
+- A KISS modem has no stored preset. The host must send `SET_RADIO` after every boot, or `DATA`
+  frames get `TX_DONE 0`.
+
+## Security and access
+
+| Behaviour | ZephCore | EmberMesh |
+|---|---|---|
+| Empty admin password | Accepted | Refused (`Err - password cannot be empty`); the default password prints a boot warning |
+| Remote CLI with timestamp 0 | Runs as local | Runs as remote |
+| Remote CLI replay (same or older timestamp, per contact) | Not checked | Refused |
+| Admin traffic when the client's clock is over 1 h behind the node | Accepted | Refused until the clock syncs (repeater, room server, sensor) |
+| Replay after a reboot | Counter resets | Last-seen times persist in `repeater/acl_ts` |
+| Failed BLE pairings | No limit | Connectable advertising pauses 30 s after a failure, doubling to 8 min |
+| BLE pairing method | LESC, plus legacy for some hosts | LESC only |
+| Time to type the BLE PIN | 15 s from connect | 15 s to start pairing, then 60 s from passkey entry |
+| Bonded link below authenticated level | Kept | Disconnected |
+| `setperm` | Saved later | Saved at once |
+| Room guest login when the access list is full | Evicts the least-active user | Evicts guests only; refused if none; admins are never evicted |
+
+## Storage and files
+
+- **Never formats a volume that has data** (D74, D75). ZephCore formats after any failed mount.
+  EmberMesh formats only a completely blank region, or on `erase`. If it cannot read the old
+  volume, it runs with a temporary identity and discards saves until you `erase`.
+- **Bonds are erased by a factory reset**, and a retry marker (`/lfs/bonderase`) makes sure an
+  interrupted erase finishes at the next boot (D157).
+- **Failed saves are retried** (60 s, or 10 min on a full volume). ZephCore loses them at reboot.
+- **A full volume refuses new contacts** with `ERR_CODE_TABLE_FULL` and sends `PUSH_CODE_CONTACTS_FULL`
+  to the app, instead of losing them silently.
+- **KISS has its own identity** (`/kiss/_main.id`) instead of sharing the server one.
+- **Old prefs files** (`new_prefs`, `repeater/prefs`) are read only if `prefs.json` is unusable.
+
+## CLI
+
+Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md).
+
+- `ver` prints `EmberMesh v<MeshCore base>.<revision> (Build: <date>)`.
+- `get radio.active` is new. It also shows the RX duty-cycle state (`dc:on`, `dc:off`,
+  `dc:fallback` or `dc:forced-off`).
+- `advert`, `advert.zerohop` and `discover.neighbors` refuse while transmit is off.
+- `set tx` refuses a value above the board's ceiling (22 dBm on the boards today).
+- `erase` and `region save` always reply `OK`, even if the write fails.
+- `rxduty` is honoured only by the companion and the sensor.
+- `io` on the sensor reads only.
+- Packet logging (`log start`, `log stop`, `log erase`, `log`) does nothing yet.
+
+## Roles
+
+| Role | Difference |
+|---|---|
+| KISS modem | Own identity. `KEY_EXCHANGE` with an invalid peer key answers `INVALID_PARAM`. `SET_TX_POWER` also applies to the radio at once. `ENCRYPT_DATA` works up to 478 bytes. |
+| Sensor | Never forwards. Compares passwords in constant time and limits failed logins. Refuses an empty admin password. No voltage field if the board has no battery reading. Boot advert about 10.5 s after boot. |
+| Room server | Request dropped before the replay window advances when the job queue is busy, so a client retry works. Equal timestamps are refused. |
+
+## Boards
+
+- **RAK3401 + RAK13302 1 W**: the SX126x RX register patch for the SKY66122 front end is not
+  applied yet, so receive sensitivity may be slightly lower. GPS, WisBlock sensors and a display
+  are not wired. System OFF draws about 249 uA, where ZephCore leaves the PA rails on (about
+  9.7 mA) (D119, D158).
+- **Heltec T1**: wake from power-off with the bottom button (ZephCore's top button is read by the
+  bootloader as "enter DFU"). The UI has 13 pages (no WiFi page), shows the BLE PIN full-screen
+  only while pairing, wakes the screen on a new message, shows UTC, and has no vibrate mode
+  (D120, D122, D123, D129). A first long press on the Advert page sends zero-hop, and a second
+  within 3 s also floods.
+- **LilyGo T-Echo**: e-paper redraws on an event or at most once a minute. Wake from power-off by
+  touching the pad, pressing reset or plugging in USB. No buzzer page. GPS standby is a full
+  power-off (D140, D142).
+- **XIAO nRF54L15**: flashed over SWD, no UF2. Uses all 256 KiB of RAM. The bond store is a raw
+  area at `0x14A000`; ZephCore's `/lfs/settings` is left alone. Boot after `reboot`, a panic or a
+  probe reset is about 3 s slower. Release companions use BLE only; the cable companion is in
+  `-dev` images (D165, D173, D174).
+- **XIAO nRF52840**: contacts and channels on the QSPI `/ext` volume, as in ZephCore.
+
+## Power and reliability
+
+- A 30-second hardware watchdog restarts a hung node (D78).
+- After two failed boots in a row, the node stays in a fault console (`reboot`, `dfu`, `erase`)
+  instead of boot-looping. On the nRF54L15, `dfu` replies that it needs SWD.
+- Radio sleep holds the radio in reset until the next probe. System OFF powers the board's own
+  rails down (GPS, display, buzzer, PA rails).
+- The adaptive CAD, RX duty-cycle and low-battery power-off policies are ZephCore's. Where
+  EmberMesh differs, it is in how the radio chip is driven, not what you see.
+
+## Not available
+
+These exist in ZephCore or MeshCore but not in EmberMesh yet. Plan for the missing feature before
+you move a node.
+
+| Feature | Status |
+|---|---|
+| ESP32-S3 boards (including the RAK3312) | Phase P6. No firmware yet |
+| Observer role, WiFi, MQTT (`uplink.*`) | Planned (P9), ESP32-S3 only |
+| Over-the-air updates | Planned (P10). `start ota` replies `Err: no OTA in this build - flash over USB` |
+| Bridges (ESP-NOW, RS232) | Planned, low priority (P11) |
+| Companion WiFi | Not on any current board |
+| Packet log file | Planned (P12): `log` commands reply but write nothing |
+| LR2021 radios and other chip families (LR1110, SX127x, STM32WL) | Not supported. LR2021 awaits board sources and hardware |
+| Boards beyond XIAO nRF52840, Heltec T1, RAK3401 1 W, LilyGo T-Echo and XIAO nRF54L15 | Not supported |
+| Native Linux target | Out of scope |
+
+## Status
+
+EmberMesh has run on hardware on the boards listed in the [README](../README.md). The XIAO
+nRF54L15 is the newest: a long soak and the downgrade check were still open when this was
+written.

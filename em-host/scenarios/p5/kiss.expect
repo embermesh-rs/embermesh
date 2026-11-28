@@ -1,0 +1,3 @@
+msg ~ k: kiss -> type=0x06 len=1
+msg ~ k: kiss -> type=0x06 len=33
+msg ~ k: kiss -> type=0x06 len=2

@@ -1,0 +1,2916 @@
+//! RadioService + RadioPort against a fake chip, on a busy-loop executor
+//! with the embassy-time mock clock.
+
+extern crate std;
+
+use std::boxed::Box;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::vec::Vec;
+
+use core::future::{Future, poll_fn};
+use core::sync::atomic::{AtomicU8, Ordering};
+use core::task::Poll;
+
+use embassy_futures::select::{Either, select};
+use embassy_futures::{block_on, yield_now};
+use embassy_time::{Duration, MockDriver};
+use meshcore::radio::{Radio, RadioStats, TxStartError};
+
+use super::*;
+use crate::cad::CadConfig;
+use crate::port::{NOISE_FLOOR_INTERVAL_MS, RadioWake};
+use crate::timing::preamble_len_for_sf;
+use crate::timing::{dc_window, max_payload_ms};
+use crate::types::{CadProbe, ChipCaps, ChipInfo, DcWindow, LoraChipKind};
+
+/// The mock clock is global: tests that run the service take this lock.
+static CLOCK: Mutex<()> = Mutex::new(());
+
+fn clock() -> MutexGuard<'static, ()> {
+    let g = CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+    MockDriver::get().reset();
+    g
+}
+
+fn advance_ms(ms: u64) {
+    MockDriver::get().advance(Duration::from_millis(ms));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Off,
+    Standby,
+    Rx,
+    Tx,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FakeErr;
+
+#[derive(Debug)]
+struct State {
+    mode: Mode,
+    /// IRQ bits routed to DIO1.
+    irq: Irq,
+    /// Next N `take_irq` calls answer empty (DIO1 was high but nothing could be read).
+    empty_reads: u32,
+    /// Bits only visible to a status read (PREAMBLE_DETECTED).
+    polled: Irq,
+    dio1_broken: bool,
+    probe_ok: bool,
+    configure_ok: bool,
+    start_rx_ok: bool,
+    start_tx_ok: bool,
+    frames: VecDeque<Result<(Vec<u8>, RxMeta), FakeErr>>,
+    cad: VecDeque<Result<bool, FakeErr>>,
+    rssi: i16,
+    configured: Option<ModemConfig>,
+    calls: Vec<&'static str>,
+    tx_log: Vec<Vec<u8>>,
+    cad_log: Vec<CadParams>,
+    cleared: Irq,
+    boosts: Vec<bool>,
+    /// Chip caps: CAD base peak, driver clamps, duty-cycle wake time.
+    base: u8,
+    pmin: u8,
+    pmax: u8,
+    dc_wake_us: u32,
+    /// `start_rx_duty_cycle` cycles (true) or only enters continuous RX (false).
+    dc_ok: bool,
+    /// The chip is in duty-cycled RX.
+    dc: bool,
+    dc_windows: Vec<DcWindow>,
+    /// What `dc_parked` answers.
+    parked: bool,
+    probe: VecDeque<Result<CadProbe, FakeErr>>,
+    probe_log: Vec<(CadParams, u32)>,
+    /// Raised into `polled` by `start_rx_continuous` (a signal after the switch).
+    polled_after_rx: Irq,
+    /// Raised into `polled` once this many RSSI reads were made (a preamble).
+    preamble_after: Option<usize>,
+    rssi_reads: usize,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Off,
+            irq: Irq::empty(),
+            empty_reads: 0,
+            polled: Irq::empty(),
+            dio1_broken: false,
+            probe_ok: true,
+            configure_ok: true,
+            start_rx_ok: true,
+            start_tx_ok: true,
+            frames: VecDeque::new(),
+            cad: VecDeque::new(),
+            rssi: -110,
+            configured: None,
+            calls: Vec::new(),
+            tx_log: Vec::new(),
+            cad_log: Vec::new(),
+            cleared: Irq::empty(),
+            boosts: Vec::new(),
+            base: 22,
+            pmin: 12,
+            pmax: 48,
+            dc_wake_us: 1500,
+            dc_ok: true,
+            dc: false,
+            dc_windows: Vec::new(),
+            parked: false,
+            probe: VecDeque::new(),
+            probe_log: Vec::new(),
+            polled_after_rx: Irq::empty(),
+            preamble_after: None,
+            rssi_reads: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct Fake(Arc<Mutex<State>>);
+
+impl Fake {
+    fn st(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn raise(&self, irq: Irq) {
+        self.st().irq |= irq;
+    }
+    fn mode(&self) -> Mode {
+        self.st().mode
+    }
+    fn count(&self, call: &str) -> usize {
+        self.st().calls.iter().filter(|c| **c == call).count()
+    }
+    /// Queue a good frame and raise RX_DONE.
+    fn deliver(&self, data: &[u8], rssi_dbm: i16, snr_q4: i8) {
+        let meta = RxMeta {
+            len: u8::try_from(data.len()).unwrap(),
+            snr_q4,
+            rssi_dbm,
+        };
+        let mut st = self.st();
+        st.frames.push_back(Ok((data.to_vec(), meta)));
+        st.irq |= Irq::RX_DONE;
+    }
+}
+
+impl LoRaChip for Fake {
+    type Error = FakeErr;
+
+    async fn probe(&mut self) -> Result<ChipInfo, FakeErr> {
+        let mut st = self.st();
+        st.calls.push("probe");
+        if !st.probe_ok {
+            return Err(FakeErr);
+        }
+        st.mode = Mode::Standby;
+        Ok(ChipInfo {
+            kind: LoraChipKind::Sx1262,
+            version: 0x0001,
+        })
+    }
+    async fn init(&mut self, _hw: &LoraHwCaps) -> Result<(), FakeErr> {
+        self.st().calls.push("init");
+        Ok(())
+    }
+    async fn configure(&mut self, cfg: &ModemConfig) -> Result<(), FakeErr> {
+        let mut st = self.st();
+        st.calls.push("configure");
+        st.mode = Mode::Standby;
+        if !st.configure_ok {
+            return Err(FakeErr);
+        }
+        st.configured = Some(*cfg);
+        Ok(())
+    }
+    async fn start_rx_continuous(&mut self) -> Result<(), FakeErr> {
+        let mut st = self.st();
+        st.calls.push("start_rx");
+        if !st.start_rx_ok || st.configured.is_none() {
+            return Err(FakeErr);
+        }
+        st.irq = Irq::empty();
+        st.polled = st.polled_after_rx;
+        st.mode = Mode::Rx;
+        st.dc = false;
+        Ok(())
+    }
+    async fn start_rx_duty_cycle(&mut self, w: &DcWindow) -> Result<bool, FakeErr> {
+        if !self.st().dc_ok {
+            return self.start_rx_continuous().await.map(|()| false);
+        }
+        let mut st = self.st();
+        st.calls.push("start_dc");
+        if !st.start_rx_ok || st.configured.is_none() {
+            return Err(FakeErr);
+        }
+        st.dc_windows.push(*w);
+        st.irq = Irq::empty();
+        st.polled = Irq::empty();
+        st.mode = Mode::Rx;
+        st.dc = true;
+        Ok(true)
+    }
+    async fn dc_parked(&mut self) -> Result<bool, FakeErr> {
+        let mut st = self.st();
+        st.calls.push("dc_parked");
+        Ok(st.parked)
+    }
+    async fn cad_probe(&mut self, p: &CadParams, rx_timeout_ms: u32) -> Result<CadProbe, FakeErr> {
+        let mut st = self.st();
+        st.calls.push("cad_probe");
+        st.probe_log.push((*p, rx_timeout_ms));
+        st.dc = false;
+        let r = st.probe.pop_front().unwrap_or(Ok(CadProbe::Free));
+        st.mode = if matches!(r, Ok(CadProbe::Busy)) {
+            st.irq = Irq::empty();
+            Mode::Rx
+        } else {
+            Mode::Standby
+        };
+        r
+    }
+    async fn wait_dio1(&mut self) -> Result<(), FakeErr> {
+        poll_fn(|_| {
+            let st = self.st();
+            if st.dio1_broken {
+                Poll::Ready(Err(FakeErr))
+            } else if st.irq.is_empty() {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        })
+        .await
+    }
+    async fn take_irq(&mut self) -> Result<Irq, FakeErr> {
+        let mut st = self.st();
+        let irq = st.irq | st.polled;
+        st.irq = Irq::empty();
+        if st.empty_reads > 0 {
+            // A chip whose answer the driver could not trust: DIO1 was high, the read is empty.
+            st.empty_reads -= 1;
+            st.polled = Irq::empty();
+            return Ok(Irq::empty());
+        }
+        st.polled = Irq::empty();
+        if st.mode == Mode::Tx && irq.intersects(Irq::TX_DONE | Irq::TIMEOUT) {
+            st.mode = Mode::Standby;
+        }
+        Ok(irq)
+    }
+    async fn irq_status(&mut self) -> Result<Irq, FakeErr> {
+        let st = self.st();
+        // BUSY is high while the duty-cycled chip sleeps: the driver answers
+        // empty without SPI.
+        if st.dc {
+            return Ok(Irq::empty());
+        }
+        Ok(st.irq | st.polled)
+    }
+    async fn clear_irq(&mut self, irq: Irq) -> Result<(), FakeErr> {
+        let mut st = self.st();
+        st.irq.remove(irq);
+        st.polled.remove(irq);
+        st.cleared |= irq;
+        Ok(())
+    }
+    async fn read_rx(&mut self, buf: &mut [u8; 255]) -> Result<RxMeta, FakeErr> {
+        let (data, meta) = self.st().frames.pop_front().ok_or(FakeErr)??;
+        buf[..data.len()].copy_from_slice(&data);
+        Ok(meta)
+    }
+    async fn cad(&mut self, p: &CadParams) -> Result<bool, FakeErr> {
+        let mut st = self.st();
+        st.calls.push("cad");
+        st.cad_log.push(*p);
+        st.mode = Mode::Standby;
+        st.cad.pop_front().unwrap_or(Ok(false))
+    }
+    async fn start_tx(&mut self, data: &[u8]) -> Result<(), FakeErr> {
+        let mut st = self.st();
+        st.calls.push("start_tx");
+        if !st.start_tx_ok {
+            return Err(FakeErr);
+        }
+        st.tx_log.push(data.to_vec());
+        st.irq = Irq::empty();
+        st.mode = Mode::Tx;
+        Ok(())
+    }
+    async fn standby(&mut self) -> Result<(), FakeErr> {
+        let mut st = self.st();
+        st.calls.push("standby");
+        st.mode = Mode::Standby;
+        Ok(())
+    }
+    async fn rssi_inst(&mut self) -> Result<i16, FakeErr> {
+        let mut st = self.st();
+        st.calls.push("rssi");
+        st.rssi_reads += 1;
+        if st.preamble_after == Some(st.rssi_reads) {
+            st.polled |= Irq::PREAMBLE_DETECTED;
+        }
+        Ok(st.rssi)
+    }
+    async fn agc_reset(&mut self) -> Result<(), FakeErr> {
+        let mut st = self.st();
+        st.calls.push("agc_reset");
+        st.mode = Mode::Standby;
+        Ok(())
+    }
+    async fn set_rx_boosted(&mut self, on: bool) -> Result<(), FakeErr> {
+        let mut st = self.st();
+        st.calls.push("set_rx_boosted");
+        st.boosts.push(on);
+        Ok(())
+    }
+    async fn sleep(&mut self) -> Result<(), FakeErr> {
+        let mut st = self.st();
+        st.calls.push("sleep");
+        st.mode = Mode::Off;
+        Ok(())
+    }
+    fn caps(&self) -> ChipCaps {
+        let st = self.st();
+        ChipCaps {
+            needs_agc_reset: true,
+            image_cal_on_temp: false,
+            cad_base_peak: st.base,
+            cad_peak_min: st.pmin,
+            cad_peak_max: st.pmax,
+            dc_wake_us: st.dc_wake_us,
+        }
+    }
+}
+
+#[derive(Default)]
+struct TestWake(AtomicU8);
+
+impl RadioWake for TestWake {
+    fn wake(&self, ev: RadioEvent) {
+        self.0.fetch_or(ev.bits(), Ordering::AcqRel);
+    }
+}
+
+impl TestWake {
+    fn take(&self) -> RadioEvent {
+        RadioEvent::from_bits_truncate(self.0.swap(0, Ordering::AcqRel))
+    }
+}
+
+const HW: LoraHwCaps = LoraHwCaps {
+    chip: LoraChipKind::Sx1262,
+    tcxo: None,
+    dio2_rf_switch: true,
+    rx_tx_enable_pins: false,
+    max_power_dbm: 22,
+    regulator_dcdc: true,
+};
+
+fn modem(sf: u8) -> ModemConfig {
+    ModemConfig {
+        freq_hz: 869_618_000,
+        bw_hz: 62_500,
+        sf,
+        cr: 5,
+        tx_power_dbm: 22,
+        sync_word: 0x12,
+        preamble_len: preamble_len_for_sf(sf),
+    }
+}
+
+struct Rig {
+    shared: &'static RadioShared,
+    fake: Fake,
+    wake: &'static TestWake,
+    service: RadioService<Fake>,
+    port: RadioPort,
+}
+
+fn rig_with(f: impl FnOnce(&mut State)) -> Rig {
+    let fake = Fake::default();
+    f(&mut fake.st());
+    let wake: &'static TestWake = Box::leak(Box::default());
+    let shared: &'static RadioShared =
+        Box::leak(Box::new(RadioShared::new(wake, Box::leak(Box::default()))));
+    let (service, port) = radio_split(fake.clone(), HW, modem(8), shared);
+    // The tests transmit; the gate itself is tested in port.rs.
+    port.control().set_tx_open(true);
+    Rig {
+        shared,
+        fake,
+        wake,
+        service,
+        port,
+    }
+}
+
+fn rig() -> Rig {
+    rig_with(|_| {})
+}
+
+/// Run the service alongside `script` until the script ends.
+fn drive<F: Future>(service: RadioService<Fake>, script: F) -> F::Output {
+    block_on(async move {
+        match select(service.run(), script).await {
+            Either::First(never) => match never {},
+            Either::Second(out) => out,
+        }
+    })
+}
+
+/// Yield to the service until `cond` holds.
+async fn until(what: &str, mut cond: impl FnMut() -> bool) {
+    for _ in 0..10_000 {
+        if cond() {
+            return;
+        }
+        yield_now().await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// Let the service run a while with nothing to do.
+async fn settle() {
+    for _ in 0..50 {
+        yield_now().await;
+    }
+}
+
+/// As `until`, advancing the clock 1 ms per pass (RSSI burst spacing).
+async fn until_advancing(what: &str, mut cond: impl FnMut() -> bool) {
+    for _ in 0..10_000 {
+        if cond() {
+            return;
+        }
+        advance_ms(1);
+        yield_now().await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[test]
+fn run_future_is_send() {
+    fn assert_send<T: Send>(_: &T) {}
+    let r = rig();
+    let fut = r.service.run();
+    assert_send(&fut);
+}
+
+#[test]
+fn bring_up_enters_rx() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = rig();
+    assert!(!port.is_radio_ready());
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        assert!(port.is_in_recv_mode());
+    });
+    assert_eq!(fake.mode(), Mode::Rx);
+    assert_eq!(fake.st().configured, Some(modem(8)));
+    assert_eq!(
+        fake.st().calls[..4],
+        ["probe", "init", "configure", "start_rx"]
+    );
+    assert_eq!(port.control().modem_config(), Some(modem(8)));
+}
+
+#[test]
+fn probe_failure_leaves_radio_down_and_untouched() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig_with(|s| s.probe_ok = false);
+    drive(service, async {
+        settle().await;
+        assert!(!port.is_radio_ready());
+        assert_eq!(port.start_send_raw(&[1]), Err(TxStartError::NotReady));
+        // Neither recovery nor reconfiguration may touch the chip.
+        port.recover_rx_state();
+        port.control().set_modem_config(modem(9));
+        settle().await;
+        assert!(!port.is_radio_ready());
+    });
+    assert_eq!(fake.st().calls, ["probe"]);
+}
+
+#[test]
+fn configure_failure_then_reconfigure_brings_it_up() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = rig_with(|s| s.configure_ok = false);
+    drive(service, async {
+        settle().await;
+        assert!(!port.is_radio_ready());
+        assert!(!port.is_in_recv_mode());
+        fake.st().configure_ok = true;
+        port.control().set_modem_config(modem(9));
+        until("ready", || port.is_radio_ready()).await;
+        assert!(port.is_in_recv_mode());
+    });
+    assert_eq!(fake.st().configured, Some(modem(9)));
+}
+
+#[test]
+fn tx_success() {
+    let _c = clock();
+    let Rig {
+        fake,
+        wake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        assert_eq!(port.start_send_raw(&[1, 2, 3]), Ok(()));
+        assert!(port.is_tx_active());
+        assert_eq!(port.start_send_raw(&[4]), Err(TxStartError::Busy));
+        until("tx", || fake.mode() == Mode::Tx).await;
+        // TX_START is raised once the chip is on air, before TX_DONE.
+        assert_eq!(wake.take(), RadioEvent::TX_START);
+        assert!(!port.is_in_recv_mode());
+        assert_eq!(port.take_send_outcome(), None);
+        advance_ms(150);
+        fake.raise(Irq::TX_DONE);
+        until("tx end", || !port.is_tx_active()).await;
+        // Published before tx_active dropped.
+        assert_eq!(
+            port.take_send_outcome(),
+            Some(TxOutcome::Sent { airtime_ms: 150 })
+        );
+        assert_eq!(port.take_send_outcome(), None);
+        assert!(port.is_in_recv_mode());
+        port.on_send_finished();
+    });
+    assert_eq!(fake.mode(), Mode::Rx);
+    assert_eq!(fake.st().tx_log, [std::vec![1, 2, 3]]);
+    assert_eq!(fake.count("cad"), 1);
+    assert_eq!(wake.take(), RadioEvent::TX_DONE);
+    assert_eq!(port.stats().sent, 1);
+    let cad = port.control().cad_status();
+    assert_eq!((cad.runs, cad.busy, cad.errors), (1, 0, 0));
+    assert_eq!(
+        cad.last_params,
+        Some(CadParams {
+            det_peak: 22,
+            det_min: CAD_DET_MIN,
+            symbols: CAD_SYMBOLS
+        })
+    );
+}
+
+#[test]
+fn tx_too_long_is_refused_synchronously() {
+    let _c = clock();
+    let Rig {
+        service, mut port, ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        assert_eq!(
+            port.start_send_raw(&[0; MAX_TRANS_UNIT + 1]),
+            Err(TxStartError::TooLong)
+        );
+        assert!(!port.is_tx_active());
+        assert_eq!(port.start_send_raw(&[0; MAX_TRANS_UNIT]), Ok(()));
+    });
+}
+
+#[test]
+fn empty_frame_fails_without_touching_the_chip() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        port.start_send_raw(&[]).unwrap();
+        until("tx end", || !port.is_tx_active()).await;
+        assert_eq!(port.take_send_outcome(), Some(TxOutcome::Failed));
+    });
+    assert_eq!(fake.count("cad"), 0);
+    assert_eq!(fake.mode(), Mode::Rx);
+}
+
+fn lbt_refused(setup: impl FnOnce(&mut State)) -> (Fake, RadioPort) {
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig_with(setup);
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        port.start_send_raw(&[9; 20]).unwrap();
+        until("tx end", || !port.is_tx_active()).await;
+        assert_eq!(port.take_send_outcome(), Some(TxOutcome::LbtRefused));
+        assert!(port.is_in_recv_mode());
+    });
+    assert!(fake.st().tx_log.is_empty());
+    assert_eq!(fake.mode(), Mode::Rx);
+    assert_eq!(port.stats().sent, 0);
+    (fake, port)
+}
+
+#[test]
+fn lbt_cad_busy_refuses() {
+    let _c = clock();
+    let (_, port) = lbt_refused(|s| s.cad.push_back(Ok(true)));
+    let cad = port.control().cad_status();
+    assert_eq!((cad.runs, cad.busy, cad.errors), (1, 1, 0));
+}
+
+#[test]
+fn lbt_cad_error_refuses() {
+    let _c = clock();
+    let (_, port) = lbt_refused(|s| s.cad.push_back(Err(FakeErr)));
+    let cad = port.control().cad_status();
+    assert_eq!((cad.runs, cad.busy, cad.errors), (1, 0, 1));
+}
+
+#[test]
+fn start_tx_error_refuses() {
+    let _c = clock();
+    let (fake, _) = lbt_refused(|s| s.start_tx_ok = false);
+    assert_eq!(fake.count("start_tx"), 1);
+}
+
+#[test]
+fn cad_override_is_used() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    let p = CadParams {
+        det_peak: 30,
+        det_min: 12,
+        symbols: 8,
+    };
+    port.control().set_cad_params(Some(p));
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        port.start_send_raw(&[1]).unwrap();
+        until("tx", || fake.mode() == Mode::Tx).await;
+        fake.raise(Irq::TX_DONE);
+        until("tx end", || !port.is_tx_active()).await;
+    });
+    assert_eq!(fake.st().cad_log, [p]);
+}
+
+#[test]
+fn header_valid_gate_refuses_tx_before_cad() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        fake.raise(Irq::HEADER_VALID);
+        until("latched", || port.is_receiving()).await;
+        // The dispatcher skipped its check: the service still refuses.
+        port.start_send_raw(&[1; 10]).unwrap();
+        until("tx end", || !port.is_tx_active()).await;
+        assert_eq!(port.take_send_outcome(), Some(TxOutcome::LbtRefused));
+        // The frame completes: drained, gate released.
+        fake.deliver(&[7; 12], -80, 20);
+        until("rx", || !port.is_receiving()).await;
+        let mut buf = [0u8; MAX_TRANS_UNIT];
+        assert_eq!(port.recv_raw(&mut buf).map(|m| m.len), Some(12));
+    });
+    assert_eq!(fake.count("cad"), 0);
+    assert_eq!(fake.mode(), Mode::Rx);
+}
+
+#[test]
+fn header_latch_expires_after_payload_bound() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        fake.raise(Irq::HEADER_VALID);
+        until("latched", || port.is_receiving()).await;
+        // SF8/BW62.5 payload bound: 3663 ms; no terminal IRQ ever comes.
+        advance_ms(3663);
+        until("released", || !port.is_receiving()).await;
+    });
+    assert!(fake.st().cleared.contains(Irq::RX_PROGRESS));
+}
+
+#[test]
+fn preamble_grace_then_release() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        // PREAMBLE_DETECTED is not on DIO1: seen only by a status read.
+        fake.st().polled = Irq::PREAMBLE_DETECTED;
+        until("busy", || port.is_receiving()).await;
+        // Inside the 164 ms SF8 grace, still busy.
+        advance_ms(100);
+        port.is_receiving();
+        settle().await;
+        assert!(port.is_receiving());
+        advance_ms(64);
+        until("released", || !port.is_receiving()).await;
+    });
+    assert!(fake.st().cleared.contains(Irq::PREAMBLE_DETECTED));
+    assert!(fake.st().polled.is_empty());
+}
+
+#[test]
+fn pending_rx_done_blocks_tx_and_frame_survives() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        // A frame has finished on the chip but DIO1 has not been serviced
+        // yet (status only): the CAD would destroy it, so TX is refused.
+        {
+            let mut st = fake.st();
+            st.frames.push_back(Ok((
+                std::vec![5; 8],
+                RxMeta {
+                    len: 8,
+                    snr_q4: -4,
+                    rssi_dbm: -90,
+                },
+            )));
+            st.polled |= Irq::RX_DONE;
+        }
+        port.start_send_raw(&[1]).unwrap();
+        until("tx end", || !port.is_tx_active()).await;
+        assert_eq!(port.take_send_outcome(), Some(TxOutcome::LbtRefused));
+        // DIO1 then reaches the service and the frame is read.
+        fake.raise(Irq::RX_DONE);
+        until("rx", || port.stats().recv == 1).await;
+        let mut buf = [0u8; MAX_TRANS_UNIT];
+        assert_eq!(port.recv_raw(&mut buf).map(|m| m.len), Some(8));
+    });
+    assert_eq!(fake.count("cad"), 0);
+}
+
+#[test]
+fn dio1_serviced_before_a_concurrent_request() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        // Both arrive before the service runs again: DIO1 is taken first,
+        // then the transmit proceeds.
+        fake.deliver(&[5; 8], -90, -4);
+        port.start_send_raw(&[1]).unwrap();
+        until("tx", || fake.mode() == Mode::Tx).await;
+        fake.raise(Irq::TX_DONE);
+        until("tx end", || !port.is_tx_active()).await;
+        let mut buf = [0u8; MAX_TRANS_UNIT];
+        assert_eq!(port.recv_raw(&mut buf).map(|m| m.len), Some(8));
+    });
+}
+
+#[test]
+fn interference_threshold_marks_channel_busy() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig_with(|s| s.rssi = -60);
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        // Unseeded floor (0): -60 > 0 + 14 is false.
+        port.trigger_noise_floor_calibrate(14);
+        port.is_receiving();
+        settle().await;
+        assert!(!port.is_receiving());
+        // Seed the floor at -110: now -60 > -96.
+        fake.st().rssi = -110;
+        advance_ms(1);
+        port.maintenance(0);
+        until_advancing("floor", || port.noise_floor() == -110).await;
+        fake.st().rssi = -60;
+        port.is_receiving();
+        until("busy", || port.is_receiving()).await;
+        port.trigger_noise_floor_calibrate(0);
+        until("free", || !port.is_receiving()).await;
+    });
+}
+
+#[test]
+fn rssi_inst_is_published_with_its_age() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig_with(|s| s.rssi = -107);
+    let ctl = port.control();
+    assert_eq!(ctl.last_rssi_inst(), None);
+    assert_eq!(ctl.last_rssi_inst_age(), None);
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        port.trigger_noise_floor_calibrate(14);
+        port.is_receiving();
+        settle().await;
+        advance_ms(1);
+        port.maintenance(0);
+        until_advancing("sample", || ctl.last_rssi_inst().is_some()).await;
+        assert_eq!(ctl.last_rssi_inst(), Some(-107));
+        let age = ctl.last_rssi_inst_age().expect("sampled");
+        advance_ms(3000);
+        let older = ctl.last_rssi_inst_age().expect("sampled");
+        assert_eq!((older - age).as_millis(), 3000);
+        // A later sample replaces it.
+        fake.st().rssi = -100;
+        port.maintenance(NOISE_FLOOR_INTERVAL_MS * 2);
+        until_advancing("resample", || ctl.last_rssi_inst() == Some(-100)).await;
+        assert!(ctl.last_rssi_inst_age().unwrap() < older);
+    });
+}
+
+#[test]
+fn rx_drain_order_meta_and_stats() {
+    let _c = clock();
+    let Rig {
+        fake,
+        wake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        fake.deliver(&[1; 10], -70, 22);
+        until("rx 1", || port.stats().recv == 1).await;
+        fake.deliver(&[2; 255], -100, -30);
+        until("rx 2", || port.stats().recv == 2).await;
+    });
+    assert_eq!(wake.take(), RadioEvent::RX);
+    let mut buf = [0u8; MAX_TRANS_UNIT];
+    let m = port.recv_raw(&mut buf).unwrap();
+    assert_eq!(
+        m,
+        RxMeta {
+            len: 10,
+            snr_q4: 22,
+            rssi_dbm: -70
+        }
+    );
+    assert_eq!(buf[..10], [1; 10]);
+    assert_eq!((port.last_rssi(), port.last_snr()), (-70.0, 5.5));
+    let m = port.recv_raw(&mut buf).unwrap();
+    assert_eq!(m.len, 255);
+    assert_eq!(buf, [2; 255]);
+    assert_eq!((port.last_rssi(), port.last_snr()), (-100.0, -7.5));
+    assert_eq!(port.recv_raw(&mut buf), None);
+    assert_eq!(
+        port.stats(),
+        RadioStats {
+            recv: 2,
+            sent: 0,
+            recv_errors: 0
+        }
+    );
+}
+
+#[test]
+fn rx_queue_overflow_drops_newest() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        for i in 0..=crate::port::RX_QUEUE_LEN {
+            fake.deliver(&[u8::try_from(i).unwrap(); 4], -80, 0);
+            until("rx", || fake.st().irq.is_empty()).await;
+        }
+    });
+    assert_eq!(port.stats().recv, 8);
+    assert_eq!(port.stats().recv_errors, 1);
+    let mut buf = [0u8; MAX_TRANS_UNIT];
+    for i in 0..8u8 {
+        port.recv_raw(&mut buf).unwrap();
+        assert_eq!(buf[0], i);
+    }
+    assert_eq!(port.recv_raw(&mut buf), None);
+}
+
+#[test]
+fn rx_bad_frame_counts_error() {
+    let _c = clock();
+    let Rig {
+        fake,
+        wake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        {
+            let mut st = fake.st();
+            st.frames.push_back(Err(FakeErr));
+            st.irq |= Irq::RX_DONE | Irq::CRC_ERR;
+        }
+        until("error", || port.stats().recv_errors == 1).await;
+    });
+    let mut buf = [0u8; MAX_TRANS_UNIT];
+    assert_eq!(port.recv_raw(&mut buf), None);
+    assert_eq!(port.stats().recv, 0);
+    assert_eq!(wake.take(), RadioEvent::empty());
+    assert_eq!(fake.mode(), Mode::Rx);
+}
+
+#[test]
+fn rx_timeout_irq_rearms() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        fake.raise(Irq::TIMEOUT);
+        until("re-armed", || fake.count("start_rx") == 2).await;
+    });
+    assert!(port.is_in_recv_mode());
+}
+
+#[test]
+fn tx_wait_times_out() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    let budget = tx_wait_budget_ms(&modem(8), 3);
+    assert_eq!(budget, TX_WAIT_MIN_MS);
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        port.start_send_raw(&[1, 2, 3]).unwrap();
+        until("tx", || fake.mode() == Mode::Tx).await;
+        advance_ms(u64::from(budget) - 1);
+        settle().await;
+        assert!(port.is_tx_active());
+        advance_ms(1);
+        until("tx end", || !port.is_tx_active()).await;
+        assert_eq!(port.take_send_outcome(), Some(TxOutcome::Failed));
+    });
+    assert_eq!(fake.count("standby"), 1);
+    assert_eq!(fake.mode(), Mode::Rx);
+    assert_eq!(port.stats().sent, 0);
+}
+
+#[test]
+fn tx_chip_timeout_fails() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        port.start_send_raw(&[1]).unwrap();
+        until("tx", || fake.mode() == Mode::Tx).await;
+        fake.raise(Irq::TIMEOUT);
+        until("tx end", || !port.is_tx_active()).await;
+        assert_eq!(port.take_send_outcome(), Some(TxOutcome::Failed));
+    });
+    assert_eq!(fake.mode(), Mode::Rx);
+}
+
+#[test]
+fn tx_ignores_unrelated_irq() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        port.start_send_raw(&[1]).unwrap();
+        until("tx", || fake.mode() == Mode::Tx).await;
+        fake.raise(Irq::PREAMBLE_DETECTED);
+        until("taken", || fake.st().irq.is_empty()).await;
+        assert!(port.is_tx_active());
+        fake.raise(Irq::TX_DONE);
+        until("tx end", || !port.is_tx_active()).await;
+        assert!(matches!(
+            port.take_send_outcome(),
+            Some(TxOutcome::Sent { .. })
+        ));
+    });
+}
+
+#[test]
+fn tx_wait_budget() {
+    // Short frames: the 5 s floor. Long, slow: 2 x airtime + 1 s.
+    assert_eq!(tx_wait_budget_ms(&modem(8), 10), 5000);
+    let slow = ModemConfig {
+        sf: 12,
+        preamble_len: 16,
+        ..modem(12)
+    };
+    let air = time_on_air_ms(&slow, 255);
+    assert_eq!(tx_wait_budget_ms(&slow, 255), 2 * air + 1000);
+    let zero = ModemConfig { bw_hz: 0, ..slow };
+    assert_eq!(tx_wait_budget_ms(&zero, 255), TX_WAIT_MIN_MS);
+}
+
+#[test]
+fn recover_rx_state_reconfigures_and_rearms() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        // DIO1 goes bad: the service leaves RX rather than spin.
+        fake.st().dio1_broken = true;
+        until("rx lost", || !port.is_in_recv_mode()).await;
+        fake.st().dio1_broken = false;
+        port.recover_rx_state();
+        assert!(!port.is_receiving());
+        until("rx back", || port.is_in_recv_mode()).await;
+        // And it receives again.
+        fake.deliver(&[3; 3], -80, 0);
+        until("rx", || port.stats().recv == 1).await;
+    });
+    assert_eq!(fake.count("configure"), 2);
+    assert_eq!(fake.count("start_rx"), 2);
+}
+
+#[test]
+fn recover_clears_a_held_gate_for_the_forced_send() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        fake.raise(Irq::HEADER_VALID);
+        until("latched", || port.is_receiving()).await;
+        // Dispatcher CAD-timeout path: recover, then send at once.
+        port.recover_rx_state();
+        assert!(!port.is_receiving());
+        port.start_send_raw(&[1]).unwrap();
+        until("tx", || fake.mode() == Mode::Tx).await;
+        fake.raise(Irq::TX_DONE);
+        until("tx end", || !port.is_tx_active()).await;
+        assert!(matches!(
+            port.take_send_outcome(),
+            Some(TxOutcome::Sent { .. })
+        ));
+    });
+}
+
+#[test]
+fn reconfigure_applies_and_rejection_keeps_old() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = rig();
+    let ctl = port.control();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        let before = port.est_airtime_ms(20);
+        ctl.set_modem_config(modem(10));
+        until("applied", || ctl.modem_config() == Some(modem(10))).await;
+        until("rx", || port.is_in_recv_mode()).await;
+        assert!(port.est_airtime_ms(20) > before);
+
+        // A configuration the chip rejects: the old one is restored.
+        fake.st().configure_ok = false;
+        ctl.set_modem_config(modem(11));
+        until("attempted", || fake.count("configure") == 4).await;
+        fake.st().configure_ok = true;
+        // Restoring failed too (the fake rejects everything): not ready.
+        settle().await;
+        assert!(!port.is_radio_ready());
+        ctl.set_modem_config(modem(10));
+        until("ready", || port.is_radio_ready()).await;
+        assert!(port.is_in_recv_mode());
+    });
+    assert_eq!(ctl.modem_config(), Some(modem(10)));
+}
+
+#[test]
+fn reconfigure_waits_for_tx_in_flight() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    let ctl = port.control();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        port.start_send_raw(&[1]).unwrap();
+        until("tx", || fake.mode() == Mode::Tx).await;
+        ctl.set_modem_config(modem(9));
+        settle().await;
+        assert_eq!(fake.count("configure"), 1);
+        fake.raise(Irq::TX_DONE);
+        until("applied", || ctl.modem_config() == Some(modem(9))).await;
+        assert!(matches!(
+            port.take_send_outcome(),
+            Some(TxOutcome::Sent { .. })
+        ));
+    });
+}
+
+#[test]
+fn accepted_frame_goes_out_before_a_pending_reconfigure() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    let ctl = port.control();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        // Both requests land before the service runs.
+        port.start_send_raw(&[1, 2]).unwrap();
+        ctl.set_modem_config(modem(9));
+        assert_eq!(
+            port.shared_requests_for_test(),
+            Request::TX | Request::RECONFIGURE
+        );
+        until("tx", || fake.mode() == Mode::Tx).await;
+        // Sent on the configuration it was accepted under.
+        assert_eq!(fake.st().configured, Some(modem(8)));
+        assert_eq!(fake.count("configure"), 1);
+        fake.raise(Irq::TX_DONE);
+        until("applied", || ctl.modem_config() == Some(modem(9))).await;
+        until("rx", || port.is_in_recv_mode()).await;
+        assert!(matches!(
+            port.take_send_outcome(),
+            Some(TxOutcome::Sent { .. })
+        ));
+    });
+    assert_eq!(fake.st().configured, Some(modem(9)));
+}
+
+#[test]
+fn rx_lost_is_rearmed_by_an_empty_drain() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    let mut buf = [0u8; MAX_TRANS_UNIT];
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        fake.st().dio1_broken = true;
+        until("rx lost", || !port.is_in_recv_mode()).await;
+        fake.st().dio1_broken = false;
+        settle().await;
+        // Deaf until the mesh task drains: no polling of its own.
+        assert!(!port.is_in_recv_mode());
+        assert_eq!(fake.count("start_rx"), 1);
+        assert_eq!(port.recv_raw(&mut buf), None);
+        until("rx back", || port.is_in_recv_mode()).await;
+        fake.deliver(&[4; 6], -80, 0);
+        until("rx", || port.stats().recv == 1).await;
+    });
+    // Re-armed without a reconfigure.
+    assert_eq!(fake.count("start_rx"), 2);
+    assert_eq!(fake.count("configure"), 1);
+    assert_eq!(port.recv_raw(&mut buf).map(|m| m.len), Some(6));
+}
+
+#[test]
+fn rx_start_failure_is_retried_by_an_empty_drain() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig_with(|s| s.start_rx_ok = false);
+    let mut buf = [0u8; MAX_TRANS_UNIT];
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        settle().await;
+        assert!(!port.is_in_recv_mode());
+        // Still failing: one attempt per drain, then quiet.
+        assert_eq!(port.recv_raw(&mut buf), None);
+        until("attempt", || fake.count("start_rx") == 2).await;
+        settle().await;
+        assert_eq!(fake.count("start_rx"), 2);
+        fake.st().start_rx_ok = true;
+        assert_eq!(port.recv_raw(&mut buf), None);
+        until("rx", || port.is_in_recv_mode()).await;
+    });
+}
+
+#[test]
+fn noise_floor_sample_lands() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig_with(|s| s.rssi = -112);
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        advance_ms(1);
+        assert_eq!(port.ms_until_maintenance(1000), Some(0));
+        port.maintenance(1000);
+        until_advancing("floor", || port.noise_floor() == -112).await;
+        assert_eq!(
+            port.ms_until_maintenance(1000),
+            Some(NOISE_FLOOR_INTERVAL_MS)
+        );
+    });
+    assert_eq!(fake.count("rssi"), 8);
+}
+
+#[test]
+fn noise_floor_sample_blocked_while_unsettled_or_busy() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        // Right after RX entry: RSSI not settled.
+        port.maintenance(0);
+        settle().await;
+        assert_eq!(port.noise_floor(), 0);
+        assert_eq!(port.ms_until_maintenance(0), Some(5000));
+        // A preamble on air: blocked too.
+        advance_ms(1);
+        fake.st().polled = Irq::PREAMBLE_DETECTED;
+        port.maintenance(5000);
+        settle().await;
+        assert_eq!(port.noise_floor(), 0);
+        assert_eq!(fake.count("rssi"), 0);
+    });
+}
+
+/// Nine identical floor samples, one per interval from `now` = 0; returns
+/// the mesh clock after them.
+async fn frozen_floor(fake: &Fake, port: &mut RadioPort) -> u32 {
+    let mut now = 0u32;
+    for i in 1..=9 {
+        advance_ms(1);
+        port.maintenance(now);
+        until_advancing("sample", || fake.count("rssi") == 8 * i).await;
+        now = now.wrapping_add(NOISE_FLOOR_INTERVAL_MS);
+    }
+    now
+}
+
+/// One maintenance pass (floor sample, then hygiene), run to the end.
+async fn maintenance_pass(fake: &Fake, port: &mut RadioPort, now: u32) {
+    let reads = fake.count("rssi");
+    port.maintenance(now);
+    until_advancing("pass", || fake.count("rssi") == reads + 8).await;
+    settle().await;
+}
+
+#[test]
+fn agc_reset_after_silence_and_frozen_floor() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        // The first pass stamps activity.
+        let now = frozen_floor(&fake, &mut port).await;
+        assert_eq!(fake.count("agc_reset"), 0);
+        // Ten minutes of silence: the next pass resets the AGC.
+        advance_ms(AGC_IDLE_RESET_MS);
+        maintenance_pass(&fake, &mut port, now).await;
+        assert_eq!(fake.count("agc_reset"), 1);
+        until("rx", || port.is_in_recv_mode()).await;
+        // Activity restamped: no second reset on the next pass.
+        let now = now.wrapping_add(NOISE_FLOOR_INTERVAL_MS);
+        maintenance_pass(&fake, &mut port, now).await;
+        assert_eq!(fake.count("agc_reset"), 1);
+    });
+    assert_eq!(fake.mode(), Mode::Rx);
+}
+
+#[test]
+fn agc_reset_deferred_by_traffic() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        let now = frozen_floor(&fake, &mut port).await;
+        // A frame inside the silence window restamps activity on the pass
+        // that would otherwise have reset.
+        advance_ms(AGC_IDLE_RESET_MS - 1);
+        fake.deliver(&[1], -80, 0);
+        until("rx", || port.stats().recv == 1).await;
+        advance_ms(2);
+        maintenance_pass(&fake, &mut port, now).await;
+        assert_eq!(fake.count("agc_reset"), 0);
+        // Ten silent minutes from that stamp: reset.
+        advance_ms(AGC_IDLE_RESET_MS);
+        let now = now.wrapping_add(NOISE_FLOOR_INTERVAL_MS);
+        maintenance_pass(&fake, &mut port, now).await;
+        assert_eq!(fake.count("agc_reset"), 1);
+    });
+}
+
+#[test]
+fn agc_reset_needs_a_frozen_floor() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        // Dithering readings: silence alone is not proof.
+        let mut now = 0u32;
+        for i in 0..10i16 {
+            fake.st().rssi = -110 - (i % 2);
+            advance_ms(1);
+            maintenance_pass(&fake, &mut port, now).await;
+            now = now.wrapping_add(NOISE_FLOOR_INTERVAL_MS);
+        }
+        advance_ms(AGC_IDLE_RESET_MS);
+        maintenance_pass(&fake, &mut port, now).await;
+    });
+    assert_eq!(fake.count("agc_reset"), 0);
+}
+
+#[test]
+fn tx_start_not_raised_when_lbt_refuses() {
+    let _c = clock();
+    let Rig {
+        wake,
+        service,
+        mut port,
+        ..
+    } = rig_with(|st| st.cad.push_back(Ok(true)));
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        assert_eq!(port.start_send_raw(&[1]), Ok(()));
+        until("done", || !port.is_tx_active()).await;
+    });
+    assert_eq!(wake.take(), RadioEvent::TX_DONE);
+}
+
+#[test]
+fn rx_gain_request_reaches_the_chip() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        let ctl = port.control();
+        ctl.set_rx_boosted_gain(false);
+        until("off", || fake.st().boosts == [false]).await;
+        ctl.set_rx_boosted_gain(true);
+        until("on", || fake.st().boosts == [false, true]).await;
+    });
+}
+
+#[test]
+fn rx_gain_request_ignored_when_chip_is_down() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = rig_with(|st| st.probe_ok = false);
+    drive(service, async {
+        port.control().set_rx_boosted_gain(true);
+        settle().await;
+    });
+    assert_eq!(fake.count("set_rx_boosted"), 0);
+}
+
+#[test]
+fn sleep_powers_the_chip_down_for_good() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        port.control().sleep();
+        until("asleep", || fake.count("sleep") == 1).await;
+        settle().await;
+        assert!(!port.is_radio_ready());
+        assert!(!port.is_in_recv_mode());
+        // Nothing reaches the chip afterwards: a send fails without a CAD or TX.
+        let _ = port.start_send_raw(&[1]);
+        settle().await;
+        port.control().set_rx_boosted_gain(true);
+        port.control().set_modem_config(modem(9));
+        settle().await;
+    });
+    assert_eq!(fake.count("sleep"), 1);
+    assert_eq!(fake.count("cad"), 0);
+    assert_eq!(fake.count("start_tx"), 0);
+    assert_eq!(fake.count("set_rx_boosted"), 0);
+    assert_eq!(fake.mode(), Mode::Off);
+}
+
+#[test]
+fn sleep_with_chip_down_does_not_touch_it() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = rig_with(|st| st.probe_ok = false);
+    drive(service, async {
+        port.control().sleep();
+        settle().await;
+    });
+    assert_eq!(fake.count("sleep"), 0);
+}
+
+// --- P5c U4a: RX duty cycle --------------------------------------------------
+
+/// A rig with duty cycle wanted from the start.
+fn dc_rig(f: impl FnOnce(&mut State)) -> Rig {
+    let r = rig_with(f);
+    r.port.control().set_rx_duty_cycle(true);
+    r
+}
+
+/// The watchdog period of `modem(8)` (SF8, BW 62.5 kHz, P 32): 328 ms.
+const WD_MS: u64 = 328;
+
+#[test]
+fn dc_entry_uses_the_window_and_publishes_state() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = dc_rig(|_| {});
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        until("dc", || port.control().rx_duty_cycle_active()).await;
+        assert!(port.is_in_recv_mode());
+        // The diagnostics: the window's sleep share, and no heal yet.
+        let w = dc_window(&modem(8), 1500).unwrap();
+        assert_eq!(
+            u32::from(port.control().dc_off_pct()),
+            crate::timing::dc_off_pct(&w, 1500)
+        );
+        assert_eq!(port.control().dc_heals(), 0);
+    });
+    assert_eq!(
+        fake.st().calls[..4],
+        ["probe", "init", "configure", "start_dc"]
+    );
+    assert_eq!(fake.count("start_rx"), 0);
+    assert_eq!(fake.st().dc_windows, [dc_window(&modem(8), 1500).unwrap()]);
+    assert_eq!(
+        port.control().rx_duty_cycle_fallback(),
+        crate::DcFallback::None
+    );
+}
+
+#[test]
+fn dc_not_wanted_stays_continuous() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        settle().await;
+        assert!(!port.control().rx_duty_cycle_active());
+        assert_eq!(port.control().dc_off_pct(), 0);
+    });
+    assert_eq!(fake.count("start_dc"), 0);
+    assert_eq!(
+        port.control().rx_duty_cycle_fallback(),
+        crate::DcFallback::None
+    );
+}
+
+#[test]
+fn dc_falls_back_with_a_reason() {
+    use crate::DcFallback::*;
+    type Case = (fn(&mut State), crate::DcFallback);
+    let cases: [Case; 3] = [
+        (|s| s.dc_wake_us = 0, ChipUnsupported),
+        (|s| s.dc_wake_us = 200_000, WakeOverBudget),
+        (|s| s.dc_ok = false, ChipUnsupported),
+    ];
+    for (tweak, why) in cases {
+        let _c = clock();
+        let Rig {
+            fake,
+            service,
+            port,
+            ..
+        } = dc_rig(tweak);
+        drive(service, async {
+            until("ready", || port.is_radio_ready()).await;
+            until("rx", || fake.mode() == Mode::Rx).await;
+            settle().await;
+            assert!(!port.control().rx_duty_cycle_active());
+            assert!(port.is_in_recv_mode());
+        });
+        assert_eq!(port.control().rx_duty_cycle_fallback(), why);
+        assert_eq!(fake.count("start_rx"), 1);
+        assert_eq!(fake.count("start_dc"), 0);
+    }
+}
+
+#[test]
+fn dc_falls_back_on_a_short_preamble() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = dc_rig(|_| {});
+    drive(service, async {
+        until("dc", || port.control().rx_duty_cycle_active()).await;
+        // SF9 has a 16-symbol preamble: no guaranteed catch.
+        port.control().set_modem_config(modem(9));
+        until("continuous", || fake.count("start_rx") == 1).await;
+        settle().await;
+        assert!(!port.control().rx_duty_cycle_active());
+        assert_eq!(
+            port.control().rx_duty_cycle_fallback(),
+            crate::DcFallback::PreambleTooShort
+        );
+        // Back to SF8: duty cycle again, the reason cleared.
+        port.control().set_modem_config(modem(8));
+        until("dc again", || port.control().rx_duty_cycle_active()).await;
+        assert_eq!(
+            port.control().rx_duty_cycle_fallback(),
+            crate::DcFallback::None
+        );
+    });
+}
+
+#[test]
+fn dc_toggle_rearms_without_other_traffic() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("rx", || fake.count("start_rx") == 1).await;
+        port.control().set_rx_duty_cycle(true);
+        until("dc", || port.control().rx_duty_cycle_active()).await;
+        port.control().set_rx_duty_cycle(false);
+        until("off", || !port.control().rx_duty_cycle_active()).await;
+        assert_eq!(fake.count("start_rx"), 2);
+        assert_eq!(fake.mode(), Mode::Rx);
+    });
+}
+
+#[test]
+fn dc_watchdog_restarts_after_two_parked_ticks() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = dc_rig(|s| s.parked = true);
+    drive(service, async {
+        until("dc", || port.control().rx_duty_cycle_active()).await;
+        settle().await;
+        // Strike one: nothing happens yet.
+        advance_ms(WD_MS);
+        until("tick 1", || fake.count("dc_parked") == 1).await;
+        settle().await;
+        assert_eq!(port.control().dc_restarts(), 0);
+        assert_eq!(fake.count("start_dc"), 1);
+        // Strike two restarts the cycle.
+        advance_ms(WD_MS);
+        until("tick 2", || fake.count("start_dc") == 2).await;
+        assert_eq!(port.control().dc_restarts(), 1);
+        assert!(port.control().rx_duty_cycle_active());
+    });
+}
+
+#[test]
+fn dc_watchdog_strikes_reset_when_not_parked() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = dc_rig(|s| s.parked = true);
+    drive(service, async {
+        until("dc", || port.control().rx_duty_cycle_active()).await;
+        settle().await;
+        advance_ms(WD_MS);
+        until("tick 1", || fake.count("dc_parked") == 1).await;
+        settle().await;
+        // One clean tick resets the strike.
+        fake.st().parked = false;
+        advance_ms(WD_MS);
+        until("tick 2", || fake.count("dc_parked") == 2).await;
+        settle().await;
+        fake.st().parked = true;
+        advance_ms(WD_MS);
+        until("tick 3", || fake.count("dc_parked") == 3).await;
+        settle().await;
+        assert_eq!(port.control().dc_restarts(), 0);
+        assert_eq!(fake.count("start_dc"), 1);
+    });
+}
+
+#[test]
+fn dc_watchdog_ignores_a_latched_header() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = dc_rig(|s| s.parked = true);
+    drive(service, async {
+        until("dc", || port.control().rx_duty_cycle_active()).await;
+        settle().await;
+        // HEADER_VALID on DIO1 latches the gate; the chip is mid-packet.
+        fake.raise(Irq::HEADER_VALID);
+        settle().await;
+        for _ in 0..3 {
+            advance_ms(WD_MS);
+            settle().await;
+        }
+        assert_eq!(fake.count("dc_parked"), 0);
+        assert_eq!(port.control().dc_restarts(), 0);
+    });
+}
+
+#[test]
+fn dc_rx_done_delivers_and_rearms() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = dc_rig(|_| {});
+    drive(service, async {
+        until("dc", || port.control().rx_duty_cycle_active()).await;
+        fake.deliver(&[7, 8], -90, 20);
+        until("re-armed", || fake.count("start_dc") == 2).await;
+        assert!(port.control().rx_duty_cycle_active());
+        let mut buf = [0u8; 255];
+        assert!(port.recv_raw(&mut buf).is_some());
+        // RX_DONE is not a duty-cycle restart.
+        assert_eq!(port.control().dc_restarts(), 0);
+    });
+}
+
+#[test]
+fn dc_timeout_counts_a_restart_and_rearms() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = dc_rig(|_| {});
+    drive(service, async {
+        until("dc", || port.control().rx_duty_cycle_active()).await;
+        fake.raise(Irq::TIMEOUT);
+        until("re-armed", || fake.count("start_dc") == 2).await;
+        assert_eq!(port.control().dc_restarts(), 1);
+        assert!(port.control().rx_duty_cycle_active());
+    });
+}
+
+/// An empty read with duty cycle running (a status the driver could not trust) must re-enter RX
+/// and be counted, not leave the receiver off.
+#[test]
+fn dc_empty_read_reenters_rx_and_is_counted() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = dc_rig(|_| {});
+    drive(service, async {
+        until("dc", || port.control().rx_duty_cycle_active()).await;
+        fake.st().empty_reads = 1;
+        fake.raise(Irq::RX_DONE);
+        until("re-armed", || fake.count("start_dc") == 2).await;
+        assert_eq!(port.control().dc_empty_reads(), 1);
+        assert!(port.control().rx_duty_cycle_active());
+        assert!(port.is_in_recv_mode());
+    });
+}
+
+/// Continuous RX keeps the old behaviour: an empty read stops servicing DIO1.
+#[test]
+fn continuous_empty_read_leaves_rx() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("rx", || fake.mode() == Mode::Rx).await;
+        fake.st().empty_reads = 1;
+        fake.raise(Irq::RX_DONE);
+        settle().await;
+        assert_eq!(port.control().dc_empty_reads(), 0);
+        assert!(!port.is_in_recv_mode());
+    });
+}
+
+#[test]
+fn continuous_timeout_is_not_a_dc_restart() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        fake.raise(Irq::TIMEOUT);
+        until("re-armed", || fake.count("start_rx") == 2).await;
+    });
+    assert_eq!(port.control().dc_restarts(), 0);
+}
+
+#[test]
+fn dc_skips_the_rssi_interference_check() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = dc_rig(|s| s.rssi = -60);
+    drive(service, async {
+        until("dc", || port.control().rx_duty_cycle_active()).await;
+        port.trigger_noise_floor_calibrate(14);
+        port.is_receiving();
+        settle().await;
+        assert!(!port.is_receiving());
+    });
+    // The chip sleeps between windows: no RSSI read at all.
+    assert_eq!(fake.count("rssi"), 0);
+}
+
+#[test]
+fn dc_tx_checks_listens_sends_and_rearms() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = dc_rig(|_| {});
+    drive(service, async {
+        until("dc", || port.control().rx_duty_cycle_active()).await;
+        assert_eq!(port.start_send_raw(&[1, 2, 3]), Ok(()));
+        until("tx", || fake.mode() == Mode::Tx).await;
+        assert!(!port.control().rx_duty_cycle_active());
+        advance_ms(150);
+        fake.raise(Irq::TX_DONE);
+        until("tx end", || !port.is_tx_active()).await;
+        assert!(port.control().rx_duty_cycle_active());
+        assert_eq!(
+            port.take_send_outcome(),
+            Some(TxOutcome::Sent { airtime_ms: 150 })
+        );
+    });
+    let calls = fake.st().calls.clone();
+    assert_eq!(calls[calls.len() - 3..], ["cad", "start_tx", "start_dc"]);
+}
+
+#[test]
+fn dc_tx_refused_while_a_header_is_latched() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = dc_rig(|_| {});
+    drive(service, async {
+        until("dc", || port.control().rx_duty_cycle_active()).await;
+        fake.raise(Irq::HEADER_VALID);
+        settle().await;
+        assert_eq!(port.start_send_raw(&[1]), Ok(()));
+        until("done", || !port.is_tx_active()).await;
+        assert_eq!(port.take_send_outcome(), Some(TxOutcome::LbtRefused));
+    });
+    assert_eq!(fake.count("cad"), 0);
+}
+
+#[test]
+fn dc_floor_sample_wakes_the_chip_and_rearms() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = dc_rig(|s| s.rssi = -112);
+    drive(service, async {
+        until("dc", || port.control().rx_duty_cycle_active()).await;
+        advance_ms(1);
+        port.maintenance(1000);
+        until_advancing("floor", || port.noise_floor() == -112).await;
+        until("dc again", || fake.count("start_dc") == 2).await;
+        assert!(port.control().rx_duty_cycle_active());
+        assert_eq!(port.control().dc_restarts(), 0);
+    });
+    let calls = fake.st().calls.clone();
+    let tail: Vec<_> = calls[calls.iter().position(|c| *c == "start_dc").unwrap()..].to_vec();
+    let mut want = std::vec!["start_dc", "start_rx"];
+    want.extend([&"rssi"; 8]);
+    want.push("start_dc");
+    assert_eq!(tail[..want.len()], want[..]);
+}
+
+#[test]
+fn dc_floor_sample_meeting_a_signal_stays_continuous_then_resumes() {
+    let _c = clock();
+    let Rig {
+        shared,
+        fake,
+        service,
+        mut port,
+        ..
+    } = dc_rig(|s| s.polled_after_rx = Irq::PREAMBLE_DETECTED);
+    drive(service, async {
+        until("dc", || port.control().rx_duty_cycle_active()).await;
+        advance_ms(1);
+        port.maintenance(1000);
+        until_advancing("abandoned", || {
+            shared.cad.lock(|c| c.borrow().bursts.abandoned) == 1
+        })
+        .await;
+        settle().await;
+        // Abandoned at once; nothing folded into the floor, chip left receiving.
+        assert_eq!(fake.count("rssi"), 0);
+        assert_eq!(port.noise_floor(), 0);
+        assert!(!port.control().rx_duty_cycle_active());
+        assert_eq!(fake.mode(), Mode::Rx);
+        // The signal ends: the watchdog resumes duty cycle.
+        {
+            let mut st = fake.st();
+            st.polled_after_rx = Irq::empty();
+            st.polled = Irq::empty();
+        }
+        advance_ms(WD_MS);
+        settle().await;
+        until("resumed", || fake.count("start_dc") == 2).await;
+        assert!(port.control().rx_duty_cycle_active());
+    });
+}
+
+#[test]
+fn dc_recover_and_agc_reset_rearm_duty_cycle() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = dc_rig(|_| {});
+    drive(service, async {
+        until("dc", || port.control().rx_duty_cycle_active()).await;
+        let mut port = port;
+        port.recover_rx_state();
+        until("recovered", || fake.count("start_dc") == 2).await;
+        assert!(port.control().rx_duty_cycle_active());
+        port.control().set_modem_config(modem(7));
+        until("reconfigured", || fake.count("start_dc") == 3).await;
+        assert!(port.control().rx_duty_cycle_active());
+    });
+}
+
+#[test]
+fn dc_agc_reset_rearms() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = dc_rig(|s| s.rssi = -112);
+    drive(service, async {
+        until("dc", || port.control().rx_duty_cycle_active()).await;
+        let mut now = 0u32;
+        // Nine identical samples, each woken from and returned to duty cycle.
+        for i in 1..=9 {
+            advance_ms(1);
+            port.maintenance(now);
+            until_advancing("sample", || fake.count("rssi") == 8 * i).await;
+            until("dc", || port.control().rx_duty_cycle_active()).await;
+            now = now.wrapping_add(NOISE_FLOOR_INTERVAL_MS);
+        }
+        advance_ms(AGC_IDLE_RESET_MS);
+        port.maintenance(now);
+        until_advancing("agc", || fake.count("agc_reset") == 1).await;
+        until("dc", || fake.count("start_dc") >= 11).await;
+        assert!(port.control().rx_duty_cycle_active());
+    });
+}
+
+// --- P5c U4b: adaptive CAD -----------------------------------------------------
+
+fn probe_cfg(interval_s: u8) -> CadConfig {
+    CadConfig {
+        auto: false,
+        offset: 0,
+        probe_interval_s: interval_s,
+        busycap_pct: 0,
+        stored_base: 0,
+    }
+}
+
+/// A rig that probes every 10 s.
+fn probe_rig(f: impl FnOnce(&mut State)) -> Rig {
+    let r = rig_with(f);
+    r.port.control().set_cad_config(probe_cfg(10));
+    r
+}
+
+/// Run one floor sample from `now` and wait for it to land.
+async fn floor_sample(fake: &Fake, port: &mut RadioPort, now: u32) {
+    let reads = fake.count("rssi");
+    advance_ms(1);
+    port.maintenance(now);
+    until_advancing("sample", || fake.count("rssi") == reads + 8).await;
+}
+
+fn level_stats(shared: &RadioShared, level: i8) -> crate::cad::LevelStats {
+    shared.cad.lock(|c| c.borrow().ctl.stats(level))
+}
+
+fn pending(shared: &RadioShared) -> Option<i8> {
+    shared.cad.lock(|c| c.borrow().ctl.pending_level())
+}
+
+#[test]
+fn probe_free_records_adapts_and_rearms() {
+    let _c = clock();
+    let Rig {
+        shared,
+        fake,
+        service,
+        mut port,
+        ..
+    } = probe_rig(|s| s.rssi = -112);
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        floor_sample(&fake, &mut port, 0).await;
+        until("probe", || fake.count("start_rx") == 2).await;
+        let (p, timeout) = fake.st().probe_log[0];
+        // base 22 + the first sweep level, under the driver clamp.
+        assert_eq!(p.det_min, CAD_DET_MIN);
+        assert_eq!(p.symbols, CAD_SYMBOLS);
+        assert_eq!(timeout, max_payload_ms(8, 62_500));
+        let level = p.det_peak as i8 - 22;
+        let st = level_stats(shared, level);
+        assert_eq!((st.probes, st.busy), (1, 0));
+        assert_eq!(pending(shared), None);
+        assert_eq!(fake.mode(), Mode::Rx);
+    });
+    // A probe is not a transmission.
+    assert_eq!(fake.count("start_tx"), 0);
+}
+
+#[test]
+fn probe_busy_then_packet_is_a_true_positive() {
+    let _c = clock();
+    let Rig {
+        shared,
+        fake,
+        service,
+        mut port,
+        ..
+    } = probe_rig(|s| {
+        s.rssi = -112;
+        s.probe.push_back(Ok(CadProbe::Busy));
+    });
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        floor_sample(&fake, &mut port, 0).await;
+        until("pending", || pending(shared).is_some()).await;
+        let level = pending(shared).unwrap();
+        // The probe's RX is running: not re-entered, not duty-cycled.
+        assert_eq!(fake.count("start_rx"), 1);
+        assert!(port.is_in_recv_mode());
+        fake.deliver(&[9], -80, 8);
+        until("resolved", || pending(shared).is_none()).await;
+        let st = level_stats(shared, level);
+        assert_eq!((st.probes, st.busy, st.tp, st.fp), (1, 1, 1, 0));
+        // The frame is delivered and RX re-entered.
+        until("re-entered", || fake.count("start_rx") == 2).await;
+        let mut buf = [0u8; 255];
+        assert_eq!(port.recv_raw(&mut buf).map(|m| m.len), Some(1));
+    });
+}
+
+#[test]
+fn probe_busy_then_crc_error_is_still_a_packet() {
+    let _c = clock();
+    let Rig {
+        shared,
+        fake,
+        service,
+        mut port,
+        ..
+    } = probe_rig(|s| {
+        s.rssi = -112;
+        s.probe.push_back(Ok(CadProbe::Busy));
+    });
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        floor_sample(&fake, &mut port, 0).await;
+        until("pending", || pending(shared).is_some()).await;
+        let level = pending(shared).unwrap();
+        fake.raise(Irq::CRC_ERR);
+        until("resolved", || pending(shared).is_none()).await;
+        assert_eq!(level_stats(shared, level).tp, 1);
+        until("re-entered", || fake.count("start_rx") == 2).await;
+    });
+}
+
+#[test]
+fn probe_busy_then_timeout_is_a_false_positive() {
+    let _c = clock();
+    let Rig {
+        shared,
+        fake,
+        service,
+        mut port,
+        ..
+    } = probe_rig(|s| {
+        s.rssi = -112;
+        s.probe.push_back(Ok(CadProbe::Busy));
+    });
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        floor_sample(&fake, &mut port, 0).await;
+        until("pending", || pending(shared).is_some()).await;
+        let level = pending(shared).unwrap();
+        fake.raise(Irq::TIMEOUT);
+        until("resolved", || pending(shared).is_none()).await;
+        let st = level_stats(shared, level);
+        assert_eq!((st.probes, st.busy, st.tp, st.fp), (1, 1, 0, 1));
+        until("re-entered", || fake.count("start_rx") == 2).await;
+    });
+}
+
+#[test]
+fn probe_deadline_withdraws_the_sample() {
+    let _c = clock();
+    let Rig {
+        shared,
+        fake,
+        service,
+        mut port,
+        ..
+    } = probe_rig(|s| {
+        s.rssi = -112;
+        s.probe.push_back(Ok(CadProbe::Busy));
+    });
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        floor_sample(&fake, &mut port, 0).await;
+        until("pending", || pending(shared).is_some()).await;
+        let level = pending(shared).unwrap();
+        settle().await;
+        // Just short of the chip's timeout plus slack: still waiting.
+        advance_ms(u64::from(max_payload_ms(8, 62_500)) + 90);
+        settle().await;
+        assert!(pending(shared).is_some());
+        advance_ms(20);
+        until("withdrawn", || pending(shared).is_none()).await;
+        let st = level_stats(shared, level);
+        assert_eq!((st.probes, st.busy, st.tp, st.fp), (0, 0, 0, 0));
+        until("re-entered", || fake.count("start_rx") == 2).await;
+    });
+}
+
+#[test]
+fn probe_unresolved_by_tx() {
+    let _c = clock();
+    let Rig {
+        shared,
+        fake,
+        service,
+        mut port,
+        ..
+    } = probe_rig(|s| {
+        s.rssi = -112;
+        s.probe.push_back(Ok(CadProbe::Busy));
+    });
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        floor_sample(&fake, &mut port, 0).await;
+        until("pending", || pending(shared).is_some()).await;
+        let level = pending(shared).unwrap();
+        // The gate is closed: probing is not gated, a transmit would be.
+        assert_eq!(port.start_send_raw(&[1]), Ok(()));
+        until("tx", || fake.mode() == Mode::Tx).await;
+        assert_eq!(pending(shared), None);
+        assert_eq!(
+            level_stats(shared, level),
+            crate::cad::LevelStats::default()
+        );
+        fake.raise(Irq::TX_DONE);
+        until("tx end", || !port.is_tx_active()).await;
+    });
+}
+
+#[test]
+fn probe_unresolved_by_reconfigure_and_recover() {
+    for how in 0..2 {
+        let _c = clock();
+        let Rig {
+            shared,
+            fake,
+            service,
+            mut port,
+            ..
+        } = probe_rig(|s| {
+            s.rssi = -112;
+            s.probe.push_back(Ok(CadProbe::Busy));
+        });
+        drive(service, async {
+            until("ready", || port.is_radio_ready()).await;
+            floor_sample(&fake, &mut port, 0).await;
+            until("pending", || pending(shared).is_some()).await;
+            let level = pending(shared).unwrap();
+            if how == 0 {
+                port.control().set_modem_config(modem(7));
+            } else {
+                port.recover_rx_state();
+            }
+            until("withdrawn", || pending(shared).is_none()).await;
+            assert_eq!(
+                level_stats(shared, level),
+                crate::cad::LevelStats::default()
+            );
+            until("re-entered", || fake.count("start_rx") == 2).await;
+        });
+    }
+}
+
+#[test]
+fn probe_is_skipped_when_off_visiting_unsupported_or_not_quiet() {
+    // Interval 0: no probing.
+    {
+        let _c = clock();
+        let Rig {
+            fake,
+            service,
+            mut port,
+            ..
+        } = rig_with(|s| s.rssi = -112);
+        drive(service, async {
+            until("ready", || port.is_radio_ready()).await;
+            floor_sample(&fake, &mut port, 0).await;
+            settle().await;
+        });
+        assert_eq!(fake.count("cad_probe"), 0);
+    }
+    // Visiting.
+    {
+        let _c = clock();
+        let Rig {
+            fake,
+            service,
+            mut port,
+            ..
+        } = probe_rig(|s| s.rssi = -112);
+        port.control().cad_begin_visit(true);
+        drive(service, async {
+            until("ready", || port.is_radio_ready()).await;
+            floor_sample(&fake, &mut port, 0).await;
+            settle().await;
+        });
+        assert_eq!(fake.count("cad_probe"), 0);
+    }
+    // The chip has no driver clamps: no probe support.
+    {
+        let _c = clock();
+        let Rig {
+            shared,
+            fake,
+            service,
+            mut port,
+            ..
+        } = probe_rig(|s| {
+            s.rssi = -112;
+            s.pmin = 0;
+            s.pmax = 0;
+        });
+        drive(service, async {
+            until("ready", || port.is_radio_ready()).await;
+            floor_sample(&fake, &mut port, 0).await;
+            settle().await;
+        });
+        assert_eq!(fake.count("cad_probe"), 0);
+        assert!(!shared.cad.lock(|c| c.borrow().probe_supported));
+    }
+    // A loud sample is not a quiet channel (judged against the seeded floor).
+    {
+        let _c = clock();
+        let Rig {
+            fake,
+            service,
+            mut port,
+            ..
+        } = probe_rig(|s| s.rssi = -112);
+        drive(service, async {
+            until("ready", || port.is_radio_ready()).await;
+            floor_sample(&fake, &mut port, 0).await;
+            until("probed", || fake.count("cad_probe") == 1).await;
+            fake.st().rssi = -100;
+            floor_sample(&fake, &mut port, 10_000).await;
+            settle().await;
+        });
+        assert_eq!(fake.count("cad_probe"), 1);
+    }
+}
+
+#[test]
+fn probe_is_skipped_while_one_is_pending() {
+    let _c = clock();
+    let Rig {
+        shared,
+        fake,
+        service,
+        mut port,
+        ..
+    } = probe_rig(|s| {
+        s.rssi = -112;
+        s.probe.push_back(Ok(CadProbe::Busy));
+    });
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        floor_sample(&fake, &mut port, 0).await;
+        until("pending", || pending(shared).is_some()).await;
+        // The next sample is held off while the probe RX runs.
+        advance_ms(1);
+        port.maintenance(10_000);
+        settle().await;
+        assert_eq!(fake.count("rssi"), 8);
+        assert_eq!(fake.count("cad_probe"), 1);
+    });
+}
+
+#[test]
+fn probe_is_skipped_when_a_signal_appears_after_the_burst() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = probe_rig(|s| {
+        s.rssi = -112;
+        s.preamble_after = Some(8);
+    });
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        floor_sample(&fake, &mut port, 0).await;
+        settle().await;
+    });
+    assert_eq!(fake.count("cad_probe"), 0);
+}
+
+#[test]
+fn probe_unsupported_is_remembered() {
+    let _c = clock();
+    let Rig {
+        shared,
+        fake,
+        service,
+        mut port,
+        ..
+    } = probe_rig(|s| {
+        s.rssi = -112;
+        s.probe.push_back(Ok(CadProbe::Unsupported));
+    });
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        floor_sample(&fake, &mut port, 0).await;
+        until("re-armed", || fake.count("start_rx") == 2).await;
+        assert!(!shared.cad.lock(|c| c.borrow().probe_supported));
+        assert_eq!(level_stats(shared, -3), crate::cad::LevelStats::default());
+    });
+}
+
+#[test]
+fn probe_error_rearms_without_booking() {
+    let _c = clock();
+    let Rig {
+        shared,
+        fake,
+        service,
+        mut port,
+        ..
+    } = probe_rig(|s| {
+        s.rssi = -112;
+        s.probe.push_back(Err(FakeErr));
+    });
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        floor_sample(&fake, &mut port, 0).await;
+        until("re-armed", || fake.count("start_rx") == 2).await;
+        let total: u16 = (-8..=12).map(|l| level_stats(shared, l).probes).sum();
+        assert_eq!(total, 0);
+    });
+}
+
+#[test]
+fn probe_runs_while_the_tx_gate_is_closed() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = probe_rig(|s| s.rssi = -112);
+    port.control().set_tx_open(false);
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        floor_sample(&fake, &mut port, 0).await;
+        until("probed", || fake.count("cad_probe") == 1).await;
+    });
+    assert_eq!(fake.count("start_tx"), 0);
+}
+
+#[test]
+fn probe_from_duty_cycle_rearms_duty_cycle() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = probe_rig(|s| s.rssi = -112);
+    port.control().set_rx_duty_cycle(true);
+    drive(service, async {
+        until("dc", || port.control().rx_duty_cycle_active()).await;
+        floor_sample(&fake, &mut port, 0).await;
+        until("probed", || fake.count("cad_probe") == 1).await;
+        until("dc again", || fake.count("start_dc") == 2).await;
+        assert!(port.control().rx_duty_cycle_active());
+    });
+}
+
+#[test]
+fn burst_counters_follow_the_samples() {
+    let _c = clock();
+    let Rig {
+        shared,
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig_with(|s| s.rssi = -112);
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        floor_sample(&fake, &mut port, 0).await;
+        settle().await;
+        let b = shared.cad.lock(|c| c.borrow().bursts);
+        assert_eq!(
+            (
+                b.bursts,
+                b.reads_ok,
+                b.degenerate,
+                b.spread_sum,
+                b.abandoned
+            ),
+            (1, 8, 1, 0, 0)
+        );
+        // A preamble mid-burst abandons it.
+        fake.st().preamble_after = Some(11);
+        advance_ms(1);
+        port.maintenance(NOISE_FLOOR_INTERVAL_MS);
+        until_advancing("abandoned", || {
+            shared.cad.lock(|c| c.borrow().bursts.abandoned) == 1
+        })
+        .await;
+        let b = shared.cad.lock(|c| c.borrow().bursts);
+        assert_eq!((b.bursts, b.reads_ok, b.abandoned), (1, 11, 1));
+    });
+}
+
+#[test]
+fn decay_halves_every_six_hours_while_probing() {
+    let _c = clock();
+    let Rig {
+        shared,
+        fake,
+        service,
+        mut port,
+        ..
+    } = probe_rig(|s| s.rssi = -112);
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        // The first sample latches the decay clock.
+        floor_sample(&fake, &mut port, 0).await;
+        until("probed", || fake.count("cad_probe") == 1).await;
+        settle().await;
+        shared.cad.lock(|c| {
+            let mut c = c.borrow_mut();
+            for _ in 0..8 {
+                c.ctl.record_probe(0, true);
+            }
+        });
+        // Not yet.
+        advance_ms(u64::from(CAD_STATS_DECAY_MS) - 1000);
+        port.maintenance(5);
+        settle().await;
+        assert_eq!(level_stats(shared, 0).probes, 8);
+        advance_ms(2000);
+        port.maintenance(6);
+        until("decayed", || level_stats(shared, 0).probes == 4).await;
+        assert_eq!(level_stats(shared, 0).busy, 4);
+        // And not again at once.
+        port.maintenance(7);
+        settle().await;
+        assert_eq!(level_stats(shared, 0).probes, 4);
+    });
+}
+
+#[test]
+fn decay_is_off_without_probing() {
+    let _c = clock();
+    let Rig {
+        shared,
+        service,
+        port,
+        ..
+    } = rig();
+    let mut port = port;
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        shared
+            .cad
+            .lock(|c| c.borrow_mut().ctl.record_probe(0, true));
+        port.maintenance(5);
+        settle().await;
+        advance_ms(u64::from(CAD_STATS_DECAY_MS) + 1);
+        port.maintenance(6);
+        settle().await;
+        assert_eq!(level_stats(shared, 0).probes, 1);
+    });
+}
+
+#[test]
+fn lbt_uses_the_adaptive_peak() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    let mut cfg = probe_cfg(0);
+    cfg.offset = 3;
+    assert_eq!(port.control().set_cad_config(cfg), (3, 0));
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        assert_eq!(port.control().cad_offset_base(), (3, 22));
+        for _ in 0..3 {
+            port.start_send_raw(&[1]).unwrap();
+            until("tx", || fake.mode() == Mode::Tx).await;
+            fake.raise(Irq::TX_DONE);
+            until("tx end", || !port.is_tx_active()).await;
+            if fake.st().cad_log.len() == 1 {
+                // A visit uses its own offset: 0 on a new preset.
+                port.control().cad_begin_visit(true);
+            } else {
+                port.control().cad_end_visit();
+                let st = port
+                    .control()
+                    .set_cad_config(CadConfig { offset: 12, ..cfg });
+                assert_eq!(st, (12, 22));
+            }
+        }
+    });
+    let peaks: Vec<u8> = fake.st().cad_log.iter().map(|p| p.det_peak).collect();
+    // 22+3, visiting 22+0, then 22+12 = 34.
+    assert_eq!(peaks, [25, 22, 34]);
+}
+
+#[test]
+fn lbt_peak_is_clamped_and_override_wins() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig_with(|s| s.pmax = 30);
+    let mut cfg = probe_cfg(0);
+    cfg.offset = 12;
+    port.control().set_cad_config(cfg);
+    let over = CadParams {
+        det_peak: 40,
+        det_min: 9,
+        symbols: 2,
+    };
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        port.start_send_raw(&[1]).unwrap();
+        until("tx", || fake.mode() == Mode::Tx).await;
+        fake.raise(Irq::TX_DONE);
+        until("tx end", || !port.is_tx_active()).await;
+        port.control().set_cad_params(Some(over));
+        port.on_send_finished();
+        port.start_send_raw(&[1]).unwrap();
+        until("tx 2", || fake.mode() == Mode::Tx).await;
+        fake.raise(Irq::TX_DONE);
+        until("tx end 2", || !port.is_tx_active()).await;
+    });
+    let log = fake.st().cad_log.clone();
+    // 22+12 under pmax 30, then the override untouched.
+    assert_eq!(log[0].det_peak, 30);
+    assert_eq!(log[1], over);
+}
+
+#[test]
+fn modem_base_change_reanchors_the_offset_and_writes_the_shadow() {
+    let _c = clock();
+    let Rig {
+        shared,
+        fake,
+        service,
+        port,
+        ..
+    } = rig();
+    let mut cfg = probe_cfg(0);
+    cfg.offset = 3;
+    port.control().set_cad_config(cfg);
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        // First configuration: base 22 is taken over, nothing to shift.
+        assert_eq!(port.control().cad_offset_base(), (3, 22));
+        assert_eq!(
+            shared.cad.lock(|c| {
+                let h = *c.borrow().ctl.hw();
+                (h.base, h.pmin, h.pmax)
+            }),
+            (22, 12, 48)
+        );
+        // A new modem config with base 26: the peak (25) is kept.
+        {
+            let mut st = fake.st();
+            st.base = 26;
+            st.pmin = 14;
+            st.pmax = 40;
+        }
+        port.control().set_modem_config(modem(9));
+        until("re-anchored", || {
+            port.control().cad_offset_base() == (-1, 26)
+        })
+        .await;
+        assert_eq!(
+            shared.cad.lock(|c| {
+                let c = c.borrow();
+                let h = *c.ctl.hw();
+                (h.base, h.pmin, h.pmax, h.programmed)
+            }),
+            (26, 14, 40, -1)
+        );
+        // The same base again changes nothing.
+        port.control().set_modem_config(modem(10));
+        until("applied", || fake.st().configured == Some(modem(10))).await;
+        settle().await;
+        assert_eq!(port.control().cad_offset_base(), (-1, 26));
+    });
+}
+
+#[test]
+fn first_configuration_reanchors_from_the_stored_base() {
+    let _c = clock();
+    let Rig { service, port, .. } = rig();
+    // The offset 2 was learned against base 20; the chip says 22.
+    let mut cfg = probe_cfg(0);
+    cfg.offset = 2;
+    cfg.stored_base = 20;
+    port.control().set_cad_config(cfg);
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        assert_eq!(port.control().cad_offset_base(), (0, 22));
+    });
+}
+
+// --- review fixes ----------------------------------------------------------------
+
+#[test]
+fn dc_floor_sample_does_not_rearm_over_a_late_frame() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = dc_rig(|s| {
+        s.rssi = -112;
+        // A preamble right after the burst's last read: no status read in between.
+        s.preamble_after = Some(8);
+    });
+    drive(service, async {
+        until("dc", || port.control().rx_duty_cycle_active()).await;
+        advance_ms(1);
+        port.maintenance(1000);
+        until_advancing("floor", || port.noise_floor() == -112).await;
+        settle().await;
+        // The frame is not aborted: continuous RX, duty cycle not re-entered.
+        assert_eq!(fake.count("start_dc"), 1);
+        assert!(!port.control().rx_duty_cycle_active());
+        assert_eq!(fake.mode(), Mode::Rx);
+        // Once it is over, the watchdog resumes duty cycle.
+        fake.st().polled = Irq::empty();
+        advance_ms(WD_MS + 300);
+        until("resumed", || fake.count("start_dc") == 2).await;
+    });
+}
+
+#[test]
+fn probe_deadline_waits_for_a_frame_in_flight() {
+    let _c = clock();
+    let Rig {
+        shared,
+        fake,
+        service,
+        mut port,
+        ..
+    } = probe_rig(|s| {
+        s.rssi = -112;
+        s.probe.push_back(Ok(CadProbe::Busy));
+    });
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        floor_sample(&fake, &mut port, 0).await;
+        until("pending", || pending(shared).is_some()).await;
+        let level = pending(shared).unwrap();
+        settle().await;
+        // A frame starts just before the deadline. HEADER_VALID stops the
+        // chip's own timer: no TIMEOUT will come.
+        advance_ms(u64::from(max_payload_ms(8, 62_500)) + 50);
+        settle().await;
+        assert!(pending(shared).is_some());
+        fake.raise(Irq::HEADER_VALID);
+        settle().await;
+        advance_ms(100);
+        settle().await;
+        assert!(pending(shared).is_some());
+        assert_eq!(fake.count("start_rx"), 1);
+        fake.deliver(&[1, 2], -90, 8);
+        until("resolved", || pending(shared).is_none()).await;
+        assert_eq!(level_stats(shared, level).tp, 1);
+        until("re-entered", || fake.count("start_rx") == 2).await;
+    });
+}
+
+#[test]
+fn probe_deadline_gives_up_after_the_latch_bound() {
+    let _c = clock();
+    let Rig {
+        shared,
+        fake,
+        service,
+        mut port,
+        ..
+    } = probe_rig(|s| {
+        s.rssi = -112;
+        s.probe.push_back(Ok(CadProbe::Busy));
+    });
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        floor_sample(&fake, &mut port, 0).await;
+        until("pending", || pending(shared).is_some()).await;
+        settle().await;
+        let bound = u64::from(max_payload_ms(8, 62_500));
+        advance_ms(bound + 50);
+        settle().await;
+        fake.raise(Irq::HEADER_VALID);
+        settle().await;
+        advance_ms(100);
+        settle().await;
+        assert!(pending(shared).is_some());
+        // The frame never ended: the extension is bounded.
+        advance_ms(bound + 150);
+        until("withdrawn", || pending(shared).is_none()).await;
+        until("re-entered", || fake.count("start_rx") == 2).await;
+    });
+}
+
+#[test]
+fn pending_probe_is_not_cut_short_by_the_dc_watchdog() {
+    let _c = clock();
+    let Rig {
+        shared,
+        fake,
+        service,
+        mut port,
+        ..
+    } = dc_rig(|s| {
+        s.rssi = -112;
+        s.polled_after_rx = Irq::PREAMBLE_DETECTED;
+        s.probe.push_back(Ok(CadProbe::Busy));
+    });
+    port.control().set_cad_config(probe_cfg(10));
+    drive(service, async {
+        until("dc", || port.control().rx_duty_cycle_active()).await;
+        advance_ms(1);
+        port.maintenance(0);
+        // The first sample meets a signal: continuous RX, resume pending.
+        until_advancing("abandoned", || {
+            shared.cad.lock(|c| c.borrow().bursts.abandoned) == 1
+        })
+        .await;
+        {
+            let mut st = fake.st();
+            st.polled_after_rx = Irq::empty();
+            st.polled = Irq::empty();
+        }
+        // The retry sample (still before the watchdog) starts a Busy probe.
+        advance_ms(1);
+        port.maintenance(5000);
+        until_advancing("pending", || pending(shared).is_some()).await;
+        settle().await;
+        advance_ms(WD_MS * 3);
+        settle().await;
+        assert!(pending(shared).is_some());
+        assert_eq!(fake.count("start_dc"), 1);
+        fake.raise(Irq::TIMEOUT);
+        until("timeout", || pending(shared).is_none()).await;
+        let total_fp: u16 = (-8..=12).map(|l| level_stats(shared, l).fp).sum();
+        assert_eq!(total_fp, 1);
+    });
+}
+
+#[test]
+fn header_error_alone_does_not_resolve_a_probe() {
+    let _c = clock();
+    let Rig {
+        shared,
+        fake,
+        service,
+        mut port,
+        ..
+    } = probe_rig(|s| {
+        s.rssi = -112;
+        s.probe.push_back(Ok(CadProbe::Busy));
+    });
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        floor_sample(&fake, &mut port, 0).await;
+        until("pending", || pending(shared).is_some()).await;
+        settle().await;
+        fake.raise(Irq::HEADER_ERR);
+        settle().await;
+        assert!(pending(shared).is_some());
+        assert_eq!(fake.count("start_rx"), 1);
+    });
+}
+
+#[test]
+fn unsupported_probe_survives_a_reconfigure() {
+    let _c = clock();
+    let Rig {
+        shared,
+        fake,
+        service,
+        mut port,
+        ..
+    } = probe_rig(|s| {
+        s.rssi = -112;
+        s.probe.push_back(Ok(CadProbe::Unsupported));
+    });
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        floor_sample(&fake, &mut port, 0).await;
+        until("re-armed", || fake.count("start_rx") == 2).await;
+        assert!(!shared.cad.lock(|c| c.borrow().probe_supported));
+        port.control().set_modem_config(modem(9));
+        until("applied", || fake.st().configured == Some(modem(9))).await;
+        settle().await;
+        assert!(!shared.cad.lock(|c| c.borrow().probe_supported));
+    });
+}

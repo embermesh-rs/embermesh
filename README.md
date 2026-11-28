@@ -1,0 +1,100 @@
+# EmberMesh
+
+Rust firmware for MeshCore mesh radio nodes, built on Embassy. It is a port of ZephCore (the Zephyr build of MeshCore) and stays compatible with
+ZephCore's on-air protocol, phone-app protocol, files and CLI. A node running ZephCore can be
+upgraded in place and keeps its identity, contacts and settings, and can be put back.
+
+Roles: **companion** (phone app over BLE or USB), **repeater**, **room server**, **sensor**, and
+**KISS modem**.
+
+## Supported boards
+
+| Board | Chip | Radio | Roles | Flash with |
+|---|---|---|---|---|
+| Seeed XIAO nRF52840 + Wio-SX1262 | nRF52840 | SX1262 | all five | UF2 |
+| Heltec Mesh Node T1 | nRF52840 | SX1262 | all five | UF2 |
+| LilyGo T-Echo | nRF52840 | SX1262 | all five | UF2 |
+| RAK3401 + RAK13302 1 W | nRF52840 | SX1262 | companion, repeater | UF2 |
+| Seeed XIAO nRF54L15 + Wio-SX1262 | nRF54L15 | SX1262 | all five | SWD (`probe-rs` and the scripts in `fw-nrf/tools/`) |
+| RAK3312 | ESP32-S3 | SX1262 | none yet | not ready (phase P6) |
+
+The nRF54L15 port is the newest. Back up the node before you flash it, and read the status note in
+[docs/flashing.md](docs/flashing.md#xiao-nrf54l15-swd).
+
+## Quick start
+
+1. **Build** the images (needs a Rust toolchain, `clang` and `python3`; the MeshCore `uf2conv.py` is
+   vendored in `vendor/meshcore/`; details in [docs/building.md](docs/building.md)):
+
+   ```sh
+   cd fw-nrf
+   ./build-uf2.sh
+   ```
+
+   Images are written to `fw-nrf/out/`.
+2. **Flash.** For an nRF52840 board, put it in the UF2 bootloader (a 1200-baud touch on its USB
+   serial port, or double-tap reset) and copy `fw-nrf/out/<board>_<role>.uf2` to the drive that
+   appears. Do not erase the whole chip. The XIAO nRF54L15 is flashed over SWD. Per-board steps:
+   [docs/flashing.md](docs/flashing.md).
+3. **Set your radio preset.** A new node listens but does not transmit until you choose a preset,
+   because the build default may be illegal where you are (D121):
+
+   ```text
+   set radio <freq>,<bw>,<sf>,<cr>
+   reboot
+   get radio.active
+   ```
+
+   `get radio.active` should show `tx_enabled=1 (open)`. The companion app's radio settings do the
+   same. A node upgraded in place from ZephCore keeps its saved preset and transmits at once. The
+   KISS modem stores no preset: the host sends `SET_RADIO` after every boot.
+4. **Secure it.** Set an admin password on repeaters, room servers and sensors
+   (`password <new>`). Pair the phone with the BLE PIN `123456`, and change it from the app.
+
+## Documentation
+
+| Page | For |
+|---|---|
+| [docs/building.md](docs/building.md) | Toolchains (stable for the host, a pinned nightly for firmware), `build-uf2.sh`, the `ONLY` filter, features |
+| [docs/flashing.md](docs/flashing.md) | Flashing each board, SWD backup and recovery for the nRF54L15 |
+| [docs/cli.md](docs/cli.md) | Every CLI command and setting, with ZephCore parity notes |
+| [docs/migrating-from-zephcore.md](docs/migrating-from-zephcore.md) | Upgrading a ZephCore node in place, and going back |
+| [docs/differences.md](docs/differences.md) | What differs from ZephCore and MeshCore |
+| [fw-nrf/README.md](fw-nrf/README.md) | The nRF firmware crate, for contributors |
+| [vendor/VENDOR.md](vendor/VENDOR.md) | Patched third-party crates |
+
+The MeshCore protocol library lives in the sibling repository
+[`ember-meshcore`](https://github.com/embermesh-rs/ember-meshcore); this repository expects it checked
+out next to it (`../ember-meshcore`), see [docs/building.md](docs/building.md).
+
+## Repository layout
+
+| Path | What |
+|---|---|
+| `embermesh/` | Roles, CLI, prefs and the transmit guard (no hardware access) |
+| `em-radio/` | Radio drivers |
+| `em-app/` | Storage, BLE, USB and companion link, clock |
+| `em-host/` | Host simulator and test scenarios |
+| `em-conformance/` | Replays the `ember-meshcore` golden vectors into the roles, CLI and prefs |
+| `fw-nrf/` | nRF52840 and nRF54L15 firmware (separate workspace, pinned nightly) |
+| `vendor/` | Vendored and patched crates, and MeshCore's `uf2conv.py` (`vendor/meshcore/`) |
+| `upstream-reports/` | Bug reports filed against upstream projects |
+| `spikes/` | Standalone hardware bring-up experiments (own workspaces) |
+| `tests/` | HIL scripts and the test catalog |
+
+## Tests
+
+From the repo root, on stable Rust:
+
+```sh
+cargo test --locked --workspace
+cargo test --locked --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+## Versioning
+
+The firmware version is `<upstream MeshCore version>.<EmberMesh revision>`, currently v1.18.0.1 (MeshCore 1.18.0, revision 1). It is defined once in `embermesh/src/version.rs`. Cargo package versions stay at semver 0.1.0.

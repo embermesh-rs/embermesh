@@ -1,0 +1,9 @@
+Upstream:  MeshCore, https://github.com/meshcore-dev/MeshCore
+Commit:    81dbae592ffad40b4212bc0b37e82b38da08f4bc (tag companion-v1.18.0)
+Source:    bin/uf2conv/uf2conv.py and bin/uf2conv/uf2families.json (copied unchanged;
+           identical at the commit the golden vectors were generated from)
+License:   MIT, see LICENSE (the upstream repository's license.txt; uf2conv.py derives
+           from Microsoft's UF2 tools, also MIT)
+Used by:   fw-nrf/build-uf2.sh to turn the nRF52 .bin images into .uf2
+Firmware release is based on this MeshCore commit: its version and wire/protocol behaviour
+are the compatibility baseline (see embermesh::version).

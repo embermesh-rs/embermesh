@@ -1,0 +1,32 @@
+[package]
+name = "fw-nrf-host-tests"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+publish = false
+description = "Host-side unit tests for the pure logic of fw-nrf (src/pure)"
+
+# Standalone: neither a member of the fw-nrf nor of the embermesh workspace.
+[workspace]
+
+[features]
+# The 200x200 e-paper layout (`cargo test --features epd`).
+epd = []
+
+[dependencies]
+em-app = { path = "../../em-app" }
+heapless = "0.9"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"
+
+[patch.crates-io]
+# em-app's littlefs2 needs the vendored `Config::disk_version`.
+littlefs2 = { path = "../../vendor/littlefs2" }
+# Same curve25519-dalek as the firmware (P7b, D172).
+curve25519-dalek = { path = "../../../ember-meshcore/vendor/curve25519-dalek" }

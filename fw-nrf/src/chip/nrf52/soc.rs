@@ -1,0 +1,122 @@
+//! The register-level boot code of the nRF52840, called by the shared `chip::boot` and `lib.rs`
+//! (the facade's `soc`, P7-DESIGN I2).
+//!
+//! `GPREGRET2` holds the unclean-boot marker; `GPREGRET` belongs to the Adafruit bootloader and is
+//! written only to request the UF2 drive (0x57) or BLE OTA (0xA8).
+
+use embassy_nrf::gpio::Level;
+use embassy_nrf::pac;
+use embassy_nrf::pac::gpio::vals::{Dir, Input, Pull, Sense};
+use embassy_nrf::pac::power::regs::{Gpregret, Gpregret2, Resetreas};
+use embermesh::cli::DfuSupport;
+
+use crate::board::{BoardSpec, WakePin};
+use crate::chip::BootRequest;
+
+/// Adafruit UF2 bootloader: `GPREGRET` value that starts the UF2 drive.
+const DFU_MAGIC_UF2: u32 = 0x57;
+/// Adafruit bootloader: `GPREGRET` value that starts the BLE OTA DFU mode.
+const DFU_MAGIC_OTA: u32 = 0xA8;
+
+/// What `start dfu` does: reboot into the UF2 bootloader.
+pub const DFU: DfuSupport = DfuSupport::Nrf52;
+/// Whether `start ota` reboots into the bootloader's BLE OTA. The nRF52 images answer `start ota`
+/// with "no OTA in this build" (the CLI host's default), which stays: the BLE OTA reboot is wired
+/// in `Halt` but no command reaches it. Flipping this is a behaviour change, not part of U1.
+pub const OTA_REBOOT: bool = false;
+/// Whether `get pwrmgt.*` is supported (ZephCore: nRF52 only).
+pub const PWRMGT: bool = true;
+/// The RESETREAS bit table of this chip, for `pure::reset::reset_reason_text`.
+pub const RESET_LABELS: &[(&str, u32)] = crate::pure::reset::NRF52_LABELS;
+/// The reset reason text for this chip's RESETREAS.
+pub fn reset_text(reason: u32, panic: Option<crate::pure::panic_mark::PanicMark>) -> heapless::String<{ crate::pure::reset::REASON_LEN }> {
+    crate::pure::reset::reset_reason_text(RESET_LABELS, reason, panic)
+}
+/// The RESETREAS classes of this chip, for `PanicMark::carried_for`.
+pub const RESET_CLASSES: crate::pure::panic_mark::ResetClasses =
+    crate::pure::panic_mark::NRF52_CLASSES;
+
+/// Before `embassy_nrf::init`: nothing on the nRF52.
+pub fn pre_init(_spec: &BoardSpec) {}
+
+/// After `embassy_nrf::init`: nothing on the nRF52.
+pub fn post_init(_spec: &BoardSpec) {}
+
+/// Reads and clears RESETREAS.
+pub fn take_resetreas() -> u32 {
+    let power = pac::POWER;
+    let reason = power.resetreas().read().0;
+    power.resetreas().write_value(Resetreas(reason));
+    reason
+}
+
+/// The unclean-boot marker byte (`GPREGRET2`).
+pub fn marker_read() -> u8 {
+    // The register is 8 bits wide; the upper bits read as zero.
+    (pac::POWER.gpregret2().read().0 & 0xFF) as u8
+}
+
+/// Writes the marker byte to `GPREGRET2`.
+pub fn marker_write(v: u8) {
+    pac::POWER.gpregret2().write_value(Gpregret2(u32::from(v)));
+}
+
+/// Clears a stale bootloader request (as ZephCore's `clearBootloaderMagic`).
+pub fn clear_boot_request() {
+    pac::POWER.gpregret().write_value(Gpregret(0));
+}
+
+/// Asks the bootloader for the UF2 drive or the BLE OTA mode on the next reset.
+pub fn arm_boot_request(r: BootRequest) {
+    let magic = match r {
+        BootRequest::Uf2 => DFU_MAGIC_UF2,
+        BootRequest::BleOta => DFU_MAGIC_OTA,
+    };
+    pac::POWER.gpregret().write_value(Gpregret(magic));
+}
+
+/// Enters System OFF; only a reset or the `wake` pin going low gets out (the chip then resets).
+pub fn system_off(wake: Option<WakePin>) -> ! {
+    if let Some(w) = wake {
+        let port = if w.port == 0 { pac::P0 } else { pac::P1 };
+        port.pin_cnf(usize::from(w.pin)).write(|c| {
+            c.set_dir(Dir::Input);
+            c.set_input(Input::Connect);
+            c.set_pull(Pull::Pullup);
+            c.set_sense(Sense::Low);
+        });
+        // A latch left by an earlier press (the PORT event used it) must not count as a wake.
+        port.latch().write(|l| l.0 = 1 << w.pin);
+    }
+    pac::POWER.systemoff().write(|w| w.set_systemoff(true));
+    loop {
+        cortex_m::asm::wfe();
+    }
+}
+
+/// Whether the pin reads low.
+pub fn pin_is_low(port: u8, pin: u8) -> bool {
+    let port = if port == 0 { pac::P0 } else { pac::P1 };
+    (port.in_().read().0 >> pin) & 1 == 0
+}
+
+/// Drives a pin that `embassy-nrf` does not expose to `level` through the registers (the NFC
+/// pins P0.09 and P0.10: exposing them as `Peri`s needs the `nfc-pins-as-gpio` feature, which
+/// also writes UICR, and the firmware leaves UICR as the bootloader set it). If UICR still has
+/// the pins as NFC antenna inputs, the write has no effect, which is harmless.
+pub fn drive_raw(port: u8, pin: u8, level: Level) {
+    let p = if port == 0 { pac::P0 } else { pac::P1 };
+    p.pin_cnf(usize::from(pin)).write(|c| {
+        c.set_dir(Dir::Output);
+        c.set_input(Input::Disconnect);
+    });
+    match level {
+        Level::High => p.outset().write(|w| w.0 = 1 << pin),
+        Level::Low => p.outclr().write(|w| w.0 = 1 << pin),
+    }
+}
+
+/// Whether USB power is present (`POWER.USBREGSTATUS.VBUSDETECT`).
+pub fn external_power() -> Option<bool> {
+    Some(pac::POWER.usbregstatus().read().vbusdetect())
+}

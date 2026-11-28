@@ -1,0 +1,631 @@
+//! Node preferences (W7; DESIGN 3.6; ZephCore `helpers/NodePrefs.h`, `PrefsJson.cpp`).
+//!
+//! [`NodePrefs`] is ZephCore's one unified preferences struct. [`json`] holds the `prefs.json`
+//! schemas for the companion and the server roles (repeater, room server), and [`legacy`] reads
+//! the frozen binary files (`new_prefs`, `repeater/prefs`) that ZephCore and Arduino MeshCore
+//! wrote before `prefs.json` existed.
+//!
+//! ZephCore reads some defaults from Kconfig; those are collected in [`BuildDefaults`], whose
+//! [`Default`] is the XIAO nRF52840 build (`SOC_SERIES_NRF52`, no external PA, no light sleep).
+
+pub mod json;
+pub mod legacy;
+
+#[cfg(test)]
+pub(crate) mod golden;
+
+/// Default LoRa frequency, MHz (`LoRaConfig::FREQ_MHZ`).
+pub const DEFAULT_FREQ_MHZ: f32 = 869.618;
+/// Default LoRa bandwidth, kHz (`LoRaConfig::BANDWIDTH_KHZ`).
+pub const DEFAULT_BANDWIDTH_KHZ: f32 = 62.5;
+/// Default spreading factor (`LoRaConfig::SPREADING_FACTOR`).
+pub const DEFAULT_SPREADING_FACTOR: u8 = 7;
+/// Default coding rate, 5..=8 (`LoRaConfig::CODING_RATE`).
+pub const DEFAULT_CODING_RATE: u8 = 5;
+
+/// Lowest accepted frequency, MHz (`ZC_RADIO_FREQ_MIN_MHZ`).
+pub const RADIO_FREQ_MIN_MHZ: f32 = 150.0;
+/// Highest accepted frequency, MHz (`ZC_RADIO_FREQ_MAX_MHZ`).
+pub const RADIO_FREQ_MAX_MHZ: f32 = 2500.0;
+/// Lowest accepted bandwidth, kHz (`ZC_RADIO_BW_MIN_KHZ`).
+pub const RADIO_BW_MIN_KHZ: f32 = 7.0;
+
+/// `TELEM_MODE_ALLOW_ALL`: highest telemetry mode.
+pub const TELEM_MODE_ALLOW_ALL: u8 = 2;
+/// `ADVERT_LOC_NONE`.
+pub const ADVERT_LOC_NONE: u8 = 0;
+/// `ADVERT_LOC_PREFS`.
+pub const ADVERT_LOC_PREFS: u8 = 2;
+/// `LOOP_DETECT_MINIMAL`.
+pub const LOOP_DETECT_MINIMAL: u8 = 1;
+/// `LOOP_DETECT_MODERATE`.
+pub const LOOP_DETECT_MODERATE: u8 = 2;
+/// `LOOP_DETECT_STRICT`.
+pub const LOOP_DETECT_STRICT: u8 = 3;
+/// `CAD_OFFSET_MIN`.
+pub const CAD_OFFSET_MIN: i8 = -8;
+/// `CAD_OFFSET_MAX`.
+pub const CAD_OFFSET_MAX: i8 = 12;
+/// `LEDS_RADIO_MAX`.
+pub const LEDS_RADIO_MAX: u8 = 3;
+/// `LEDS_HB_MAX`.
+pub const LEDS_HB_MAX: u8 = 3;
+/// `EXTRA_SF_MAX`: LR2021 side-detector slots.
+pub const EXTRA_SF_MAX: usize = 3;
+/// `GPS_INTERVAL_MIN_SEC`.
+pub const GPS_INTERVAL_MIN_SEC: u32 = 10;
+/// `GPS_INTERVAL_MAX_SEC` (one week).
+pub const GPS_INTERVAL_MAX_SEC: u32 = 604_800;
+/// `GPS_STANDBY_MAX_DEFAULT_SEC`.
+pub const GPS_STANDBY_MAX_DEFAULT_SEC: u32 = 3600;
+/// The auto-shutdown default before 2026-09-25 (`AUTO_SHUTDOWN_OLD_DEFAULT_MV`).
+pub const AUTO_SHUTDOWN_OLD_DEFAULT_MV: u16 = 3300;
+/// `v_battery_alert_mv` sentinel: derive from the board's auto-shutdown threshold.
+pub const BATTERY_ALERT_BOARD_DEFAULT: u16 = 0xFFFF;
+
+/// Values ZephCore takes from Kconfig and the board; they seed defaults and sanitising.
+///
+/// [`Default`] is the XIAO nRF52840 build.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BuildDefaults {
+    /// `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` (22, SX1262 max, when unset).
+    pub tx_power_dbm: i8,
+    /// `CONFIG_ZEPHCORE_MAX_TX_POWER_DBM`: ceiling applied when sanitising.
+    pub max_tx_power_dbm: Option<i8>,
+    /// `CONFIG_ZEPHCORE_ADMIN_PASSWORD`.
+    pub admin_password: &'static str,
+    /// `CONFIG_ZEPHCORE_GUEST_PASSWORD`.
+    pub guest_password: &'static str,
+    /// `CONFIG_ZEPHCORE_AUTO_SHUTDOWN_MILLIVOLTS` (3200 on nRF52, else 0 = off).
+    pub auto_shutdown_mv: u16,
+    /// `POWERSAVING_DEFAULT`: 1 only for a light-sleep ESP32 repeater or room server.
+    pub powersaving_default: u8,
+    /// `CONFIG_ZEPHCORE_GPS_POLL_INTERVAL_SEC`, the companion GPS duty.
+    pub gps_poll_interval_sec: u32,
+    /// `CONFIG_ZEPHCORE_REPEATER_GPS_INTERVAL_SEC`, the server GPS duty.
+    pub repeater_gps_interval_sec: u32,
+    /// `ZC_RADIO_BW_MAX_KHZ`: 500, or 1000 on LR2021 builds.
+    pub bw_max_khz: f32,
+}
+
+impl Default for BuildDefaults {
+    fn default() -> Self {
+        Self {
+            tx_power_dbm: 22,
+            max_tx_power_dbm: None,
+            admin_password: "password",
+            guest_password: "",
+            auto_shutdown_mv: 3200,
+            powersaving_default: 0,
+            gps_poll_interval_sec: 300,
+            repeater_gps_interval_sec: 172_800,
+            bw_max_khz: 500.0,
+        }
+    }
+}
+
+/// Persisted node configuration, unified for all roles (`struct NodePrefs`).
+///
+/// Strings are fixed NUL-terminated buffers exactly as in ZephCore. Boolean-like fields stay
+/// `u8` because a file can hold any byte and [`NodePrefs::sanitize`] decides what it means.
+/// The reserved APC bytes and `guard` of the C struct are never written to `prefs.json` and are
+/// not carried.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(missing_docs)] // Field names and meaning are those of ZephCore's `NodePrefs.h`.
+pub struct NodePrefs {
+    pub airtime_factor: f32,
+    pub node_name: [u8; 32],
+    pub node_lat: f64,
+    pub node_lon: f64,
+    pub password: [u8; 16],
+    pub freq: f32,
+    pub tx_power_dbm: i8,
+    pub disable_fwd: u8,
+    pub advert_interval: u8,
+    pub flood_advert_interval: u8,
+    pub rx_delay_base: f32,
+    pub tx_delay_factor: f32,
+    pub guest_password: [u8; 16],
+    pub direct_tx_delay_factor: f32,
+    pub backoff_multiplier: f32,
+    pub sf: u8,
+    pub cr: u8,
+    pub allow_read_only: u8,
+    pub multi_acks: u8,
+    pub bw: f32,
+    pub flood_max: u8,
+    pub flood_max_unscoped: u8,
+    pub flood_max_advert: u8,
+    pub interference_threshold: u8,
+    pub leds_disabled: u8,
+    pub leds_radio_mode: u8,
+    pub leds_hb_mode: u8,
+    pub led_brightness: u8,
+    pub powersaving_enabled: u8,
+    pub powersaving_set: u8,
+    pub gps_enabled: u8,
+    pub gps_enabled_set: u8,
+    pub gps_interval: u32,
+    pub gps_standby_max: u32,
+    pub advert_loc_policy: u8,
+    pub discovery_mod_timestamp: u32,
+    pub adc_multiplier: f32,
+    pub owner_info: [u8; 120],
+    pub rx_boost: u8,
+    pub fem_rxgain: u8,
+    pub rx_duty_cycle: u8,
+    pub meshtimesync: u8,
+    pub cad_auto: u8,
+    pub cad_offset: i8,
+    pub probe_interval: u8,
+    pub cad_busycap: u8,
+    pub extra_sf: [u8; EXTRA_SF_MAX],
+    pub display_rotate: u8,
+    pub input_rotate: u8,
+    pub tz_offset: f32,
+    pub cad_base: u8,
+    pub manual_add_contacts: u8,
+    pub telemetry_mode_base: u8,
+    pub telemetry_mode_loc: u8,
+    pub telemetry_mode_env: u8,
+    pub ble_pin: u32,
+    pub buzzer_quiet: u8,
+    pub autoadd_config: u8,
+    pub client_repeat: u8,
+    pub offgrid_home_freq: f32,
+    pub path_hash_mode: u8,
+    pub autoadd_max_hops: u8,
+    pub loop_detect: u8,
+    pub default_scope_name: [u8; 31],
+    pub default_scope_key: [u8; 16],
+    pub ble_disabled: u8,
+    pub display_brightness: u8,
+    pub wake_on_msg: u8,
+    pub screen_off_secs: u16,
+    pub auto_shutdown_mv: u16,
+    pub auto_shutdown_set: u8,
+    pub v_contact_enabled: u8,
+    pub v_battery_alert_mv: u16,
+    pub v_contact_flags: u8,
+    pub wifi_ssid: [u8; 33],
+    pub wifi_pwd: [u8; 64],
+    pub wifi_enabled: u8,
+}
+
+/// `strcpy` into a zeroed fixed buffer, truncating so the terminator always fits.
+pub fn set_cstr(dst: &mut [u8], s: &str) {
+    dst.fill(0);
+    let n = s.len().min(dst.len().saturating_sub(1));
+    dst[..n].copy_from_slice(&s.as_bytes()[..n]);
+}
+
+/// The text of a NUL-terminated buffer, up to the first NUL (or the whole buffer).
+pub fn cstr_bytes(buf: &[u8]) -> &[u8] {
+    buf.split(|&b| b == 0).next().unwrap_or_default()
+}
+
+impl Default for NodePrefs {
+    fn default() -> Self {
+        Self::new(&BuildDefaults::default())
+    }
+}
+
+/// Nearest quarter hour; 0 (UTC) for NaN or a value outside -12..=14 (`tz_offset_sanitize`).
+pub fn tz_offset_sanitize(hours: f32) -> f32 {
+    if hours.is_nan() || !(-12.0..=14.0).contains(&hours) {
+        return 0.0;
+    }
+    let q = hours * 4.0;
+    // |q| <= 56, so the truncating cast is exact; C does the same.
+    (if q < 0.0 { q - 0.5 } else { q + 0.5 }) as i32 as f32 * 0.25
+}
+
+/// `tz_offset_minutes`: whole minutes from a sanitised value.
+pub fn tz_offset_minutes(hours: f32) -> i16 {
+    let m = tz_offset_sanitize(hours) * 60.0;
+    (if m < 0.0 { m - 0.5 } else { m + 0.5 }) as i16
+}
+
+fn sane_float32(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if v.is_nan() || v < lo || v > hi {
+        fallback
+    } else {
+        v
+    }
+}
+
+fn sane_float64(v: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
+    if v.is_nan() || v < lo || v > hi {
+        fallback
+    } else {
+        v
+    }
+}
+
+fn sane_bool(v: u8, fallback: u8) -> u8 {
+    if v <= 1 { v } else { fallback }
+}
+
+fn sane_enum(v: u8, max: u8) -> u8 {
+    if v <= max { v } else { 0 }
+}
+
+/// `clampGpsInterval`: 0 = always on, else 10 s to one week.
+pub fn clamp_gps_interval(sec: u32) -> u32 {
+    if sec == 0 {
+        0
+    } else {
+        sec.clamp(GPS_INTERVAL_MIN_SEC, GPS_INTERVAL_MAX_SEC)
+    }
+}
+
+/// The radio plausibility test, written with the same comparisons as ZephCore so a NaN passes
+/// (every comparison against NaN is false) exactly as it does there.
+pub fn radio_out_of_range(freq: f32, sf: u8, bw: f32, build: &BuildDefaults) -> bool {
+    freq < RADIO_FREQ_MIN_MHZ
+        || freq > RADIO_FREQ_MAX_MHZ
+        || !(5..=12).contains(&sf)
+        || bw < RADIO_BW_MIN_KHZ
+        || bw > build.bw_max_khz
+}
+
+impl NodePrefs {
+    /// Every field zero, as a blank role holds before boot (P4-DESIGN section 3). Not a valid
+    /// configuration (the radio preset is 0 MHz): the role's boot loads the real prefs.
+    pub const BLANK: Self = Self {
+        airtime_factor: 0.0,
+        node_name: [0; 32],
+        node_lat: 0.0,
+        node_lon: 0.0,
+        password: [0; 16],
+        freq: 0.0,
+        tx_power_dbm: 0,
+        disable_fwd: 0,
+        advert_interval: 0,
+        flood_advert_interval: 0,
+        rx_delay_base: 0.0,
+        tx_delay_factor: 0.0,
+        guest_password: [0; 16],
+        direct_tx_delay_factor: 0.0,
+        backoff_multiplier: 0.0,
+        sf: 0,
+        cr: 0,
+        allow_read_only: 0,
+        multi_acks: 0,
+        bw: 0.0,
+        flood_max: 0,
+        flood_max_unscoped: 0,
+        flood_max_advert: 0,
+        interference_threshold: 0,
+        leds_disabled: 0,
+        leds_radio_mode: 0,
+        leds_hb_mode: 0,
+        led_brightness: 0,
+        powersaving_enabled: 0,
+        powersaving_set: 0,
+        gps_enabled: 0,
+        gps_enabled_set: 0,
+        gps_interval: 0,
+        gps_standby_max: 0,
+        advert_loc_policy: 0,
+        discovery_mod_timestamp: 0,
+        adc_multiplier: 0.0,
+        owner_info: [0; 120],
+        rx_boost: 0,
+        fem_rxgain: 0,
+        rx_duty_cycle: 0,
+        meshtimesync: 0,
+        cad_auto: 0,
+        cad_offset: 0,
+        probe_interval: 0,
+        cad_busycap: 0,
+        extra_sf: [0; EXTRA_SF_MAX],
+        display_rotate: 0,
+        input_rotate: 0,
+        tz_offset: 0.0,
+        cad_base: 0,
+        manual_add_contacts: 0,
+        telemetry_mode_base: 0,
+        telemetry_mode_loc: 0,
+        telemetry_mode_env: 0,
+        ble_pin: 0,
+        buzzer_quiet: 0,
+        autoadd_config: 0,
+        client_repeat: 0,
+        offgrid_home_freq: 0.0,
+        path_hash_mode: 0,
+        autoadd_max_hops: 0,
+        loop_detect: 0,
+        default_scope_name: [0; 31],
+        default_scope_key: [0; 16],
+        ble_disabled: 0,
+        display_brightness: 0,
+        wake_on_msg: 0,
+        screen_off_secs: 0,
+        auto_shutdown_mv: 0,
+        auto_shutdown_set: 0,
+        v_contact_enabled: 0,
+        v_battery_alert_mv: 0,
+        v_contact_flags: 0,
+        wifi_ssid: [0; 33],
+        wifi_pwd: [0; 64],
+        wifi_enabled: 0,
+    };
+
+    /// `initNodePrefs()`: every field at ZephCore's default for `build`.
+    pub fn new(build: &BuildDefaults) -> Self {
+        let mut p = Self {
+            airtime_factor: 9.0,
+            node_name: [0; 32],
+            node_lat: 0.0,
+            node_lon: 0.0,
+            password: [0; 16],
+            freq: DEFAULT_FREQ_MHZ,
+            tx_power_dbm: build.tx_power_dbm,
+            disable_fwd: 0,
+            advert_interval: 0,
+            flood_advert_interval: 47,
+            rx_delay_base: 0.0,
+            tx_delay_factor: 0.5,
+            guest_password: [0; 16],
+            direct_tx_delay_factor: 0.3,
+            backoff_multiplier: 0.2,
+            sf: DEFAULT_SPREADING_FACTOR,
+            cr: DEFAULT_CODING_RATE,
+            allow_read_only: 0,
+            multi_acks: 0,
+            bw: DEFAULT_BANDWIDTH_KHZ,
+            flood_max: 64,
+            flood_max_unscoped: 64,
+            flood_max_advert: 8,
+            interference_threshold: 0,
+            leds_disabled: 0,
+            leds_radio_mode: 0,
+            leds_hb_mode: 0,
+            led_brightness: 100,
+            powersaving_enabled: build.powersaving_default,
+            powersaving_set: 1,
+            gps_enabled: 0,
+            gps_enabled_set: 0,
+            gps_interval: 300,
+            gps_standby_max: GPS_STANDBY_MAX_DEFAULT_SEC,
+            advert_loc_policy: ADVERT_LOC_NONE,
+            discovery_mod_timestamp: 0,
+            adc_multiplier: 0.0,
+            owner_info: [0; 120],
+            rx_boost: 1,
+            fem_rxgain: 1,
+            rx_duty_cycle: 0,
+            meshtimesync: 0,
+            cad_auto: 1,
+            cad_offset: 0,
+            probe_interval: 15,
+            cad_busycap: 15,
+            extra_sf: [0; EXTRA_SF_MAX],
+            display_rotate: 0,
+            input_rotate: 0,
+            tz_offset: 0.0,
+            cad_base: 0,
+            manual_add_contacts: 0,
+            telemetry_mode_base: 0,
+            telemetry_mode_loc: 0,
+            telemetry_mode_env: 0,
+            ble_pin: 0,
+            buzzer_quiet: 0,
+            autoadd_config: 0,
+            client_repeat: 0,
+            offgrid_home_freq: 0.0,
+            path_hash_mode: 1,
+            autoadd_max_hops: 0,
+            loop_detect: 0,
+            default_scope_name: [0; 31],
+            default_scope_key: [0; 16],
+            ble_disabled: 0,
+            display_brightness: 0,
+            wake_on_msg: 1,
+            screen_off_secs: 0,
+            auto_shutdown_mv: build.auto_shutdown_mv,
+            auto_shutdown_set: u8::from(build.auto_shutdown_mv > 0),
+            v_contact_enabled: 1,
+            v_battery_alert_mv: BATTERY_ALERT_BOARD_DEFAULT,
+            v_contact_flags: 0,
+            wifi_ssid: [0; 33],
+            wifi_pwd: [0; 64],
+            wifi_enabled: 1,
+        };
+        set_cstr(&mut p.password, build.admin_password);
+        set_cstr(&mut p.guest_password, build.guest_password);
+        p
+    }
+
+    /// Companion defaults (`main_companion.cpp`: `initNodePrefs` plus the Kconfig GPS duty).
+    pub fn companion(build: &BuildDefaults) -> Self {
+        let mut p = Self::new(build);
+        p.gps_interval = build.gps_poll_interval_sec;
+        p
+    }
+
+    /// Repeater defaults (`RepeaterMesh` constructor).
+    pub fn repeater(build: &BuildDefaults) -> Self {
+        let mut p = Self::new(build);
+        set_cstr(&mut p.node_name, "Repeater");
+        p.advert_loc_policy = ADVERT_LOC_PREFS;
+        p.loop_detect = LOOP_DETECT_MODERATE;
+        p.gps_interval = build.repeater_gps_interval_sec;
+        p.gps_enabled = 1;
+        p.gps_enabled_set = 1;
+        p
+    }
+
+    /// Room server defaults (`RoomServerMesh` constructor).
+    pub fn room(build: &BuildDefaults) -> Self {
+        let mut p = Self::new(build);
+        set_cstr(&mut p.node_name, "Room");
+        p.advert_loc_policy = ADVERT_LOC_PREFS;
+        p.disable_fwd = 1;
+        p.gps_interval = build.repeater_gps_interval_sec;
+        p.gps_enabled = 1;
+        p.gps_enabled_set = 1;
+        p
+    }
+
+    /// Sensor defaults (P5-DESIGN assumption 5): [`new`](Self::new) with the name `Sensor`, no
+    /// forwarding, advert location from the prefs, no periodic flood advert (upstream) and GPS
+    /// off.
+    pub fn sensor(build: &BuildDefaults) -> Self {
+        let mut p = Self::new(build);
+        set_cstr(&mut p.node_name, "Sensor");
+        p.disable_fwd = 1;
+        p.advert_loc_policy = ADVERT_LOC_PREFS;
+        // Upstream simple_sensor: a zero-hop advert every 2 minutes (`advert_interval = 1`), so
+        // nearby nodes keep discovering the sensor; no flood adverts.
+        p.advert_interval = 1;
+        p.flood_advert_interval = 0;
+        p.gps_enabled = 0;
+        p
+    }
+
+    /// True when freq, sf or bw is outside the accepted radio ranges (`saneRadio`).
+    pub fn radio_implausible(&self, build: &BuildDefaults) -> bool {
+        radio_out_of_range(self.freq, self.sf, self.bw, build)
+    }
+
+    /// Replaces an implausible radio preset by the defaults (`saneRadio`).
+    pub fn fix_radio(&mut self, build: &BuildDefaults) {
+        if self.radio_implausible(build) {
+            self.freq = DEFAULT_FREQ_MHZ;
+            self.bw = DEFAULT_BANDWIDTH_KHZ;
+            self.sf = DEFAULT_SPREADING_FACTOR;
+            self.cr = DEFAULT_CODING_RATE;
+            self.tx_power_dbm = build.tx_power_dbm;
+        }
+    }
+
+    /// `auto_shutdown_upgrade`: a stored 3300 mV without the marker is the old default.
+    pub fn auto_shutdown_upgrade(&mut self, build: &BuildDefaults) {
+        if build.auto_shutdown_mv > 0
+            && self.auto_shutdown_set == 0
+            && self.auto_shutdown_mv == AUTO_SHUTDOWN_OLD_DEFAULT_MV
+        {
+            self.auto_shutdown_mv = build.auto_shutdown_mv;
+        }
+        self.auto_shutdown_set = 1;
+    }
+
+    /// `powersaving_upgrade`: a stored 0 without the marker takes the build default once.
+    pub fn powersaving_upgrade(&mut self, build: &BuildDefaults) {
+        if self.powersaving_set == 0 && self.powersaving_enabled == 0 {
+            self.powersaving_enabled = build.powersaving_default;
+        }
+        self.powersaving_set = 1;
+    }
+
+    /// `sanitizeNodePrefs`: range guards for prefs that came off flash.
+    pub fn sanitize(&mut self, build: &BuildDefaults) {
+        for s in [
+            &mut self.node_name[..],
+            &mut self.password,
+            &mut self.guest_password,
+            &mut self.owner_info,
+            &mut self.default_scope_name,
+            &mut self.wifi_ssid,
+            &mut self.wifi_pwd,
+        ] {
+            if let Some(last) = s.last_mut() {
+                *last = 0;
+            }
+        }
+        self.wifi_enabled = sane_bool(self.wifi_enabled, 1);
+
+        self.airtime_factor = sane_float32(self.airtime_factor, 0.0, 9.0, 9.0);
+        self.rx_delay_base = sane_float32(self.rx_delay_base, 0.0, 3600.0, 0.0);
+        self.adc_multiplier = sane_float32(self.adc_multiplier, 0.0, 30000.0, 0.0);
+        self.offgrid_home_freq = sane_float32(
+            self.offgrid_home_freq,
+            RADIO_FREQ_MIN_MHZ,
+            RADIO_FREQ_MAX_MHZ,
+            0.0,
+        );
+        self.backoff_multiplier = sane_float32(self.backoff_multiplier, 0.0, 2.0, 0.2);
+        self.node_lat = sane_float64(self.node_lat, -90.0, 90.0, 0.0);
+        self.node_lon = sane_float64(self.node_lon, -180.0, 180.0, 0.0);
+
+        self.cr = self.cr.clamp(5, 8);
+        self.tx_power_dbm = self.tx_power_dbm.clamp(-9, 30);
+        if let Some(max) = build.max_tx_power_dbm {
+            self.tx_power_dbm = self.tx_power_dbm.min(max);
+        }
+
+        self.client_repeat = sane_bool(self.client_repeat, 0);
+        self.manual_add_contacts = sane_bool(self.manual_add_contacts, 0);
+        self.multi_acks = sane_bool(self.multi_acks, 0);
+        self.buzzer_quiet = sane_bool(self.buzzer_quiet, 0);
+        self.gps_enabled = sane_bool(self.gps_enabled, 0);
+        self.gps_enabled_set = sane_bool(self.gps_enabled_set, 0);
+        self.auto_shutdown_set = sane_bool(self.auto_shutdown_set, 0);
+        self.rx_duty_cycle = sane_bool(self.rx_duty_cycle, 0);
+        self.leds_disabled = sane_bool(self.leds_disabled, 0);
+        self.leds_radio_mode = sane_enum(self.leds_radio_mode, LEDS_RADIO_MAX);
+        self.leds_hb_mode = sane_enum(self.leds_hb_mode, LEDS_HB_MAX);
+        self.led_brightness = self.led_brightness.min(100);
+        self.meshtimesync = sane_bool(self.meshtimesync, 0);
+        self.cad_auto = sane_bool(self.cad_auto, 1);
+        self.allow_read_only = sane_bool(self.allow_read_only, 0);
+        self.powersaving_enabled = sane_bool(self.powersaving_enabled, build.powersaving_default);
+        self.powersaving_set = sane_bool(self.powersaving_set, 0);
+        self.display_rotate = sane_bool(self.display_rotate, 0);
+        self.input_rotate = sane_bool(self.input_rotate, 0);
+        self.rx_boost = sane_bool(self.rx_boost, 1);
+        self.fem_rxgain = sane_bool(self.fem_rxgain, 1);
+        self.wake_on_msg = sane_bool(self.wake_on_msg, 1);
+        self.v_contact_enabled = sane_bool(self.v_contact_enabled, 1);
+        self.ble_disabled = sane_bool(self.ble_disabled, 0);
+
+        if self.telemetry_mode_base > TELEM_MODE_ALLOW_ALL {
+            self.telemetry_mode_base = 0;
+        }
+        if self.telemetry_mode_loc > TELEM_MODE_ALLOW_ALL {
+            self.telemetry_mode_loc = 0;
+        }
+        if self.telemetry_mode_env > TELEM_MODE_ALLOW_ALL {
+            self.telemetry_mode_env = 0;
+        }
+        if self.advert_loc_policy > ADVERT_LOC_PREFS {
+            self.advert_loc_policy = ADVERT_LOC_NONE;
+        }
+
+        if self.loop_detect > LOOP_DETECT_STRICT {
+            self.loop_detect = LOOP_DETECT_MINIMAL;
+        }
+        if self.path_hash_mode > 2 {
+            self.path_hash_mode = 1;
+        }
+        self.autoadd_max_hops = self.autoadd_max_hops.min(64);
+        self.flood_max = self.flood_max.min(64);
+        self.flood_max_unscoped = self.flood_max_unscoped.min(64);
+        self.flood_max_advert = self.flood_max_advert.min(64);
+        self.cad_busycap = self.cad_busycap.min(90);
+        if !(CAD_OFFSET_MIN..=CAD_OFFSET_MAX).contains(&self.cad_offset) {
+            self.cad_offset = 0;
+        }
+        self.tz_offset = tz_offset_sanitize(self.tz_offset);
+        if self.probe_interval != 0 && self.probe_interval < 10 {
+            self.probe_interval = 10;
+        }
+
+        if self.ble_pin > 999_999 {
+            self.ble_pin = 0;
+        }
+        self.gps_interval = clamp_gps_interval(self.gps_interval);
+        self.gps_standby_max = self.gps_standby_max.min(GPS_INTERVAL_MAX_SEC);
+        if self.display_brightness != 0 {
+            self.display_brightness = self.display_brightness.clamp(10, 100);
+        }
+        if self.screen_off_secs != 0 {
+            self.screen_off_secs = self.screen_off_secs.clamp(5, 300);
+        }
+        if self.auto_shutdown_mv != 0 && !(2900..=4200).contains(&self.auto_shutdown_mv) {
+            self.auto_shutdown_mv = build.auto_shutdown_mv;
+        }
+    }
+}

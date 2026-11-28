@@ -1,0 +1,283 @@
+# CLI reference
+
+The text commands of every EmberMesh role. EmberMesh ports ZephCore's CLI, so command names,
+arguments and reply texts match ZephCore's `CLI_commands.md`, except where this page marks a
+difference.
+
+Markers used on this page:
+
+- **ZC** (no mark): same command and reply as ZephCore. Most rows.
+- **EM**: EmberMesh only, or different from ZephCore. Each one is also in
+  [differences.md](differences.md).
+- **ZC-only**: a ZephCore command EmberMesh does not have. See [Not in EmberMesh](#not-in-embermesh).
+
+## How to send commands
+
+| Path | Roles | Notes |
+|---|---|---|
+| USB serial console | repeater, room server, sensor | Open the port and press Enter. Printable text before a companion session starts goes to the CLI. nRF54L15: UART console on the board's USB-serial bridge, 115200 8N1. |
+| Companion app, "CLI" | companion | Also over USB or the nRF54L15 UART in `-dev` images. |
+| Remote, over the mesh | repeater, room server, sensor: admins only. Companion: contacts with the remote-CLI permission, and only the commands upstream MeshCore's companion has. | See [Local and remote](#local-and-remote). |
+| KISS | KISS | No text CLI. The port carries raw KISS frames. |
+
+Commands are case-sensitive. Nothing is lower-cased before matching.
+
+A command longer than 4 characters whose third character is `|` (for example `a7|reboot`) has its
+first three characters taken off before it runs, and echoed at the start of the reply. The app
+uses this to match replies to requests.
+
+Most commands match on a prefix, as in ZephCore. `ver` also answers to `version`.
+
+Replies are cut to 160 bytes for remote commands and 255 for local ones **(EM: ZephCore can overflow here)**.
+
+An unknown command replies `Unknown command`. An unknown `get` replies `??: <key>`. An unknown
+`set` replies `unknown config: <text>`.
+
+### The word `default`
+
+Every `set` that takes a number or an on/off value also accepts `default`. It restores what a
+factory-fresh node boots with. `set radio default` restores all four radio values together.
+
+## Local and remote
+
+A command sent locally has timestamp 0. A command sent over the mesh has the sender's timestamp.
+EmberMesh treats a mesh command with timestamp 0 as **remote** **(EM)**. ZephCore treats it as
+local, which exposes the local-only commands to any admin.
+
+These commands work locally only. Sent remotely they fall through to the error replies above:
+
+`get acl`, `get prv.key`, `set freq`, `log` (dump), `stats-core`, `stats-radio`, `stats-packets`,
+`erase`.
+
+`get public.key` and `set prv.key` are not local-only. `set prv.key` and `get prv.key` follow the
+node's key export and import switches (on by default, as in ZephCore and MeshCore). Remote CLI
+commands are checked for replay: a repeated or older timestamp from the same contact is refused
+**(EM)**.
+
+On a repeater, room server or sensor, only a client whose access-list entry is admin may send CLI
+commands. Guests get login and telemetry only.
+
+On a companion, a contact with the remote-CLI permission reaches only these commands (the set
+upstream's companion has): `get`/`set radio`, `freq`, `af`, `dutycycle`, `int.thresh`, `cad`,
+`radio.rxgain`, `tx`, `rxdelay`, `txdelay`, `direct.txdelay`, `agc.reset.interval`,
+`path.hash.mode`, `multi.acks`, `name`, `tz.offset`; `reboot`, `poweroff`, `shutdown`, `board`,
+`ver`. Anything else replies `Unknown command`. (Upstream's list also names `set pin` and the
+`wifi.*` commands. EmberMesh passes them through, but it does not implement them, so they reply
+`unknown config: ...`. Change the BLE PIN from the app.)
+
+## System
+
+| Command | Reply or effect |
+|---|---|
+| `ver` | `EmberMesh v<MeshCore base>.<revision> (Build: <date>)` **(EM: ZephCore prints `1.18.2-zephcore` style)** |
+| `board` | Board name |
+| `power` | `batt:<mV> mV usb:<yes\|no\|n/a> solar_chg:<..> ext:<yes\|no> charger:<yes\|no>` |
+| `reboot` | `OK - rebooting` |
+| `poweroff`, `shutdown` | `OK - powering off`. Wake with the board's wake button; see [flashing.md](flashing.md#heltec-t1-and-t-echo-notes) |
+| `clkreboot` | Set the clock to 15 May 2024 and reboot: `OK - clock reset, rebooting` |
+| `start dfu` | nRF52840: `OK - rebooting to UF2 DFU`. nRF54L15: `Err: no DFU bootloader on this chip - flash over SWD`, no reboot |
+| `start ota` | `Err: no OTA in this build - flash over USB`. OTA is not built yet |
+| `stop ota` | `Not supported` |
+| `powersaving`, `powersaving on`, `powersaving off` | `on` / `off`. On nRF boards the setting is stored and replies `on - Immediate effect`; nothing changes (they always idle in System ON) |
+| `get pm` | `Error: no light sleep on this build` |
+| `erase` | **Local only.** Factory reset: formats `/lfs` and erases the BLE bonds, then reboots. Replies `File system erase: OK - rebooting` **(EM: always replies OK, even if the erase fails)** |
+| `clear stats` | `(OK - stats reset)` |
+
+## Clock
+
+| Command | Reply or effect |
+|---|---|
+| `clock` | Current UTC time |
+| `clock sync` | Set the clock from the sender's timestamp. Only moves forward: `OK - clock set: <time>` or `ERR: clock cannot go backwards` |
+| `time <unix>` | Set the clock. Only forward: `OK - clock set: <time>` or `(ERR: clock cannot go backwards)` |
+
+## Advertising, neighbours and access
+
+| Command | Reply or effect |
+|---|---|
+| `advert` | Flood advert. `OK - Advert sent` **(EM: `Err - radio not configured` or `Err - radio change pending, reboot to apply` while transmit is off)** |
+| `advert.zerohop` | Zero-hop advert. `OK - zerohop advert sent`, with the same EM refusals |
+| `neighbors` | One `<4-byte key hex>:<age s>:<SNR>` line per neighbour, newest first, or `-none-`. Sensor and room server reply `not supported` |
+| `neighbor.remove <pubkey hex>` | `OK`, or `ERR: bad pubkey`. A key prefix matches |
+| `discover.neighbors` | Repeater only. `OK - Discover sent`; anything after the command gives `Err - discover.neighbors has no options`. EM refusals as for `advert` |
+| `password <new>` | Set the admin password (up to 15 characters). `password now: <new>` **(EM: an empty password replies `Err - password cannot be empty`)** |
+| `setperm <perms hex> <pubkey hex>` | Repeater, room server, sensor. App format. `OK`, `Err - bad params`, `Err - bad pubkey`, `Err - invalid params`. Saved at once **(EM)** |
+| `setperm <pubkey hex> <perms dec>` | Same, Arduino format |
+| `get acl` | **Local only.** Repeater, room server, sensor. `ACL:` then one `<perms hex> <pubkey hex>` line per entry. Guest entries (permissions 0) are skipped |
+| `room.post <message>` | Room server. Post as the server: `OK`, or `Err - empty message` |
+| `io` | Sensor. Replies the board's GPIO word in hex. **(EM: read only; ZephCore and upstream also write)** |
+
+## Radio
+
+Radio changes made with `set radio` and `set freq` are saved at once but run after a reboot. Until
+then, `get radio` shows the saved preset and `get radio.active` shows the one the radio runs.
+
+| Command | Reply or effect |
+|---|---|
+| `get radio` | `> <freq>,<bw>,<sf>,<cr>` (the saved preset, in the form `set radio` takes) |
+| `get radio.active` | **(EM)** `> <freq>,<bw>,<sf>,<cr> tx=<dBm> tx_enabled=<0\|1> (<open\|not configured\|pending reboot>) tx_blocked=<n> pkt_status_retries=<n> rssi_zero=<n> dc:<on\|off\|fallback\|forced-off>`. `tx_blocked` counts frames refused by the transmit guard. `dc:` is the RX duty-cycle state |
+| `set radio <freq>,<bw>,<sf>,<cr>` | Comma-separated, no spaces. freq 150-2500 MHz, bw 7-500 kHz, sf 5-12, cr 5-8, or `default`. `OK - reboot to apply`, or `OK - reboot to apply (CAD reset)` when freq, bw or sf changed. On error: `Error: freq 150-2500, bw 7-500, sf 5-12, cr 5-8, or default`. **(EM: the first set of a preset on a fresh node also opens transmit, after the reboot)** |
+| `tempradio <freq>,<bw>,<sf>,<cr>,<mins>` | Run a preset for `<mins>` minutes, then go back. Does not change saved prefs. `OK - temp params for <mins> mins`, or `Error: freq 150-2500, bw 7-500, sf 5-12, cr 5-8, timeout>0` |
+| `get freq`, `set freq <mhz>` | Frequency alone. `set freq` is local only, 150-2500, reboot to apply |
+| `get tx`, `set tx <dbm>` | TX power. Range -9 to the board's ceiling **(EM: the ceiling is per board, 22 dBm today; `set tx 30` on a 22 dBm board replies `Error: range -9 to 22 dBm, or default`)**. Replies `OK - tx power=<n> dBm` |
+| `get dutycycle`, `set dutycycle <pct>` | `> 10.0%`. 10-100. `OK - <pct>%` |
+| `get af`, `set af <0-9>` | Raw airtime factor. Default 9 (10% duty cycle) |
+| `get int.thresh`, `set int.thresh <n>` | Interference threshold. `Error: not supported on companion` there |
+| `get multi.acks`, `set multi.acks <0\|1>` | Extra ACK sends |
+| `get path.hash.mode`, `set path.hash.mode <0\|1\|2>` | Path hash size mode. Default 1 |
+| `get radio.rxgain`, `set radio.rxgain <on\|off\|0\|1>` | RX gain boost, applied live. `Error: unsupported` where the radio has none |
+| `get radio.fem.rxgain`, `set radio.fem.rxgain <..>` | External front-end LNA in the RX path. `Error: unsupported` on boards without a switchable LNA |
+| `get rxduty`, `set rxduty <0\|1\|on\|off>` | RX duty cycle. `OK - rxduty=<n> (reboot to apply)`. **(EM: only the companion and sensor honour it; a repeater, room server or KISS modem always listens continuously, and `get radio.active` shows `dc:forced-off`)** |
+| `get txdelay`, `get rxdelay`, `get direct.txdelay` | `> adaptive (...)`. The delays are adaptive; `get txdelay` shows `> adaptive (est=<n> flood=<n>)` |
+| `set txdelay`, `set rxdelay`, `set direct.txdelay` | Accepted and ignored: `OK (ignored: ... is now adaptive)` |
+| `get agc.reset.interval`, `set agc.reset.interval` | `Removed - Automatic AGC reset is on` |
+| `get freqerr` | `not available` (LR2021 only in ZephCore) |
+| `get dc.restarts` | Count of RX duty-cycle re-arms. Read it as a rate |
+| `get cad` | Always `> on` |
+| `get cad.stats` | Adaptive CAD status, or `not available` |
+| `get cad.auto`, `set cad.auto <on\|off>` | Adaptive CAD staircase. Default on |
+| `get cad.offset`, `set cad.offset <-8..12>` | Operating detection-peak offset. Default 0 |
+| `get cad.busycap`, `set cad.busycap <0\|10-90>` | Faint-tolerance cap in percent. Default 15; 0 is off |
+| `get probe.interval`, `set probe.interval <0\|10-255>` | Seconds between radio probes. Default 15; 0 stops CAD probing |
+| `set cad.reset` | Clear CAD statistics and return the offset to 0: `OK - CAD probe stats cleared, detPeak offset reset to <n>` |
+| `get extra.sf`, `set extra.sf ...` | Side detectors for LR2021 radios only. On SX126x boards `set` replies `Error: unsupported or invalid extra SF config` |
+
+## Forwarding and adverts
+
+| Command | Reply or effect |
+|---|---|
+| `get repeat`, `set repeat <on\|off>` | Forwarding. A room server and a sensor never forward: `set repeat on` on a room server replies `ERR - repeat now deprecated`. On a companion it is off-grid mode: local only, moves the radio to the nearest of 433.000, 869.495 or 918.000 MHz |
+| `get flood.max`, `set flood.max <0-64>` | Max flood hops. Default 64 |
+| `get flood.max.unscoped`, `set flood.max.unscoped <0-64>` | For floods with no region. Default 64 |
+| `get flood.max.advert`, `set flood.max.advert <0-64>` | For advert floods. Default 8 |
+| `get flood.advert.interval`, `set flood.advert.interval <0\|3-168>` | Hours between flood adverts. Default 47. 0 is off |
+| `get advert.interval`, `set advert.interval <0\|60-240>` | Minutes between zero-hop adverts. Default 0 (off). Stored in steps of 2 minutes |
+| `get loop.detect`, `set loop.detect <off\|minimal\|moderate\|strict>` | Not on a companion. Default off; a repeater starts on `moderate` |
+| `get backoff.multiplier`, `set backoff.multiplier <0.0-2.0>` | Not on a companion. Default 0.2 |
+| `gps advert`, `gps advert <none\|share\|prefs>` | Whether adverts carry a location |
+
+## Regions
+
+Repeater, room server and sensor roles with a region table.
+
+| Command | Reply or effect |
+|---|---|
+| `region` | The region tree, as indented text |
+| `region load` | Then send indented region lines, one per line; a blank line commits. An unindented line that starts like a name cancels the load and runs as a command |
+| `region save` | `OK` **(EM: always `OK`; a failed write is only logged)** |
+| `region def <token> ...` | Build a tree in one line. Does not save |
+| `region put <name> [<parent>]` | `OK - (flood allowed)`, `Err - unknown parent`, `Err - unable to put` |
+| `region remove <name>` | `OK`, `Err - not empty`, `Err - not found` |
+| `region get <name>` | The region, its parent and flood flag |
+| `region home [<name>]` | Read or set the home region |
+| `region default [<name>\|<null>]` | Read, set or clear the default flood scope |
+| `region allowf <name>`, `region denyf <name>` | Allow or deny floods in a region |
+| `region list <allowed\|denied>` | Names, or `-none-` |
+
+## Identity and node settings
+
+| Command | Reply or effect |
+|---|---|
+| `get name`, `set name <name>` | Name, with none of `[ ] \ : , ? *`. Error: `Error: name cannot contain [ ] \ : , ? *` |
+| `get role` | `> companion`, `> repeater`, `> room_server` or `> sensor` |
+| `get public.key` | `> <hex>`. Allowed remotely |
+| `get prv.key` | **Local only.** The private key, 128 hex characters. Treat the output as a secret |
+| `set prv.key <128 hex>` | Replace the identity. `OK, reboot to apply! New pubkey: <hex>` or `Error, bad key`. EmberMesh checks that the public half matches **(EM)** |
+| `get lat`, `get lon`, `set lat <deg>`, `set lon <deg>` | Stored position |
+| `get guest.password`, `set guest.password <pw>` | Guest password |
+| `get owner.info`, `set owner.info <text>` | Use `\|` for a newline |
+| `get allow.read.only`, `set allow.read.only <on\|off>` | Room server only |
+| `get tz.offset`, `set tz.offset <-12..14>` | Display time zone in hours, in quarter hours (`5.75`). Display only; the clock stays UTC |
+| `get bootloader.ver` | The bootloader's version, or `> unknown` |
+
+## Power and battery
+
+| Command | Reply or effect |
+|---|---|
+| `get pwrmgt.support` | `> supported` or `> unsupported` |
+| `get pwrmgt.source` | `> external` or `> battery` |
+| `get pwrmgt.bootmv` | `> <mV> mV` |
+| `get pwrmgt.bootreason` | `> Reset: <cause>; Shutdown: <reason>`. A release panic shows as `SOFTWARE (panic: fault)`; the MPSL assert, SDC fault, bond erase and entropy failure have their own labels **(EM)** |
+| `get adc.multiplier`, `set adc.multiplier <0\|100-30000>` | Battery ADC multiplier. `0` uses the board default |
+| `set adc.multiplier target <mV>` | Calibrate against a voltage you measured, 3000-4400 mV |
+| `set adc.multiplier full` | Calibrate against the 100% point on a full charge |
+
+## Statistics and logging
+
+| Command | Reply or effect |
+|---|---|
+| `stats-core` | **Local only.** `{"battery_mv":..,"uptime_secs":..,"errors":..,"queue_len":..}` |
+| `stats-radio` | **Local only.** `{"noise_floor":..,"last_rssi":..,"last_snr":..,"tx_air_secs":..,"rx_air_secs":..}` |
+| `stats-packets` | **Local only.** `{"recv":..,"sent":..,"flood_tx":..,"direct_tx":..,"flood_rx":..,"direct_rx":..,"recv_errors":..}` |
+| `log start`, `log stop`, `log erase`, `log` | Reply as ZephCore (`   logging on`, ...). **(EM: there is no packet log file yet, so nothing is logged and `log` dumps nothing)** |
+| `get meshtimesync`, `set meshtimesync <on\|off>` | Correct the clock from signed adverts heard on the mesh. Default off. `get` prints the full evidence table on the local console only |
+
+## GPS
+
+On boards with a GPS (Heltec T1, LilyGo T-Echo). Without one: `Can't find GPS` and similar.
+
+| Command | Reply or effect |
+|---|---|
+| `gps` | `on, active\|standby, fix\|no fix, <n> sats`, `off`, or `Can't find GPS` |
+| `get gps` | `> on state=<..> sats=<n> fix=<n>s ago lat=<..> lon=<..>`, `> off`, `> not found` |
+| `gps on`, `gps off` | Switch the receiver. Saved |
+| `gps sync` | Take a fresh fix now |
+| `gps setloc` | Store the last fix as the node position |
+| `gps diag`, `get gps diag`, `set gps diag <0\|1\|on\|off>` | Receiver diagnostics. `set` is not saved |
+| `get gps duty`, `set gps duty <sec\|default>` | Seconds between fixes. 0 is always on; 10 to 604800 otherwise |
+| `get gps standby`, `set gps standby <sec\|default>` | Duty intervals up to this keep the module's state; longer ones power it off. Default 3600 **(EM: standby is always a full rail power-off on the T1 and T-Echo)** |
+| `sensor list [<n>]`, `sensor get <key>`, `sensor set <key> <value>` | Custom sensor settings. The one setting is `gps` |
+
+## LEDs, buzzer and display
+
+| Command | Reply or effect |
+|---|---|
+| `get leds`, `set leds <on\|off>` | Master LED switch |
+| `get leds.radio`, `set leds.radio <tx\|rx\|all\|off>` | Radio activity LED. Adds `(no radio LED on this board)` where it does not exist |
+| `get leds.hb`, `set leds.hb <all\|hb\|unread\|off>` | Heartbeat LED. Adds `(no heartbeat LED on this board)` |
+| `get leds.brightness`, `set leds.brightness <0-100>` | Percent; `%` accepted |
+| `get buzzer`, `set buzzer <0\|1\|2\|3\|off\|on\|vibrate\|sound>` | On boards with a buzzer. Modes 2 and 3 need a vibration motor; the T1 has none: `Error: no vibration motor on this board - use 0 or 1` |
+| `get display.rotate`, `set display.rotate <0\|1>` | Panel rotation, applied live. `Error: no display` and `Error: this panel cannot rotate` where it does not apply |
+| `get input.rotate`, `set input.rotate <0\|1>` | Swap button/joystick axes |
+
+## Companion-only extras
+
+Local only, from USB or the app's CLI. Each `set` is saved.
+
+| Command | Reply or effect |
+|---|---|
+| `help`, `?` | Lists these commands |
+| `get v.contact`, `set v.contact <on\|off>` | Show the virtual contact that delivers device notices. Default on |
+| `get v.batteryalert`, `set v.batteryalert <mV\|0\|default>` | Low-battery alert threshold. 1-5000 mV, 0 off |
+| `get autoshutdown`, `set autoshutdown <mV>` | Low-battery power-off threshold. 0 is off. Default 3200 mV on nRF52 boards. Absent on a build without auto-shutdown |
+| `get wifi.*`, `set wifi.*` | Not on any current board. Replies as an unknown config |
+
+## Not in EmberMesh
+
+**ZC-only**: these ZephCore commands do not exist in EmberMesh, and reply as unknown commands
+(`??: <key>`, `unknown config: ...`, or `Unknown command`):
+
+- The observer role and its CLI (WiFi, MQTT), and `uplink.*`.
+- `get loop.wakes` and `get mem` (debug builds of ZephCore).
+- `get`/`set wifi.*` (companion WiFi), because no EmberMesh board has it.
+- `get freqerr`, `set extra.sf` and the 2.4 GHz and wide-bandwidth settings do exist as commands,
+  but only an LR2021 radio acts on them. No shipped board has one.
+
+**EM-only**: `get radio.active` and its `dc:` field; the `Err - radio ...` refusals on `advert`,
+`advert.zerohop` and `discover.neighbors`; `Err - password cannot be empty`.
+
+## Defaults of a fresh node
+
+| Setting | Value |
+|---|---|
+| Radio preset (not applied until you set one) | 869.618 MHz, 62.5 kHz, SF 7, CR 5 |
+| TX power | 22 dBm |
+| Admin password | a known default; the console warns while it is set. Change it |
+| Guest password | empty. On a repeater, empty means open guest access; on a room server, empty disables guests |
+| BLE PIN | 123456 |
+| Node name | `Repeater`, `Room` or `Sensor` for those roles |
+| Room server forwarding | off |
+| Sensor forwarding | never |
+| Repeater `loop.detect` | `moderate` |
+| `cad.auto`, `cad.offset`, `cad.busycap`, `probe.interval` | on, 0, 15, 15 |
+| `rxduty`, `meshtimesync` | 0, off |

@@ -1,0 +1,1104 @@
+//! The radio task (DESIGN §1, §3.4): owns the [`LoRaChip`] and runs on the
+//! high-priority `InterruptExecutor`, so DIO1 is serviced while the mesh task
+//! computes.
+//!
+//! Behaviour follows ZephCore `LoRaRadio` with its SX126x driver:
+//!
+//! - **RX:** continuous receive; each RX_DONE frame goes to the RX queue,
+//!   or is counted as a receive error when the queue is full or the frame is
+//!   bad. HEADER_VALID latches the RX-busy gate ([`RxBusyGate`], ADR 0006).
+//! - **TX:** RX-busy gate, then LBT (one CAD), then SetTx and a wait for
+//!   TX_DONE bounded by [`tx_wait_budget_ms`]. Nothing on air for any reason
+//!   before SetTx (gate busy, CAD busy, CAD or SetTx error) is
+//!   [`TxOutcome::LbtRefused`]: ZephCore's `startSendRaw` returns false on
+//!   all of these and the dispatcher re-queues. A lost transmit after SetTx
+//!   (chip TIMEOUT, no TX_DONE in time, bus error) is [`TxOutcome::Failed`].
+//!   The outcome is published before RX is re-entered, and `tx_active` is
+//!   cleared after.
+//!   The service's TX_DONE wait decides the outcome; the chip's own TX
+//!   timeout ([`tx_timeout_ms`](crate::timing::tx_timeout_ms), at least
+//!   10 s) is only a hardware backstop that returns the chip to standby if
+//!   the host never stops it, and for short frames never fires first.
+//! - **recover_rx_state:** standby, full reconfigure, fresh RX.
+//! - **RX lost** (an RX start, DIO1 or IRQ-read error): the service stops
+//!   servicing DIO1 rather than spin on it. RX is re-entered by the next
+//!   transmit, reconfigure or recovery, or when the mesh task drains an empty
+//!   queue (`recv_raw`, as upstream's `recvRaw` retries `startReceive`).
+//! - **Noise floor:** median of 8 RSSI reads spaced one averaging window,
+//!   taken only in settled idle RX, folded into a [`NoiseFloorEstimator`].
+//! - **Maintenance:** the SX126x jammed-AGC reset after ten minutes without
+//!   any reception and eight identical floor samples.
+//!
+//! - **RX duty cycle** (P5c): with `dc_wanted` and a viable
+//!   [`dc_window`], RX is entered duty-cycled; the chip leaves duty cycle
+//!   after every RX_DONE or TIMEOUT, so those re-enter it. A watchdog (two
+//!   strikes of [`LoRaChip::dc_parked`]) restarts a chip parked on a noise
+//!   preamble. A transmit, a floor sample and the CAD probe wake the chip
+//!   by their own commands and re-arm duty cycle afterwards.
+//! - **Adaptive CAD** (P5c): the floor sample of a quiet channel carries a
+//!   calibration probe ([`LoRaChip::cad_probe`]); its ground truth is the
+//!   next RX_DONE (`Packet`) or TIMEOUT (`Timeout`), else `Unresolved`.
+//!   Probes never transmit. LBT uses `base + effective offset`.
+//!
+//! Not ported: temperature image recalibration (needs a board temperature
+//! source).
+
+use core::cell::Cell;
+use core::sync::atomic::Ordering;
+
+use core::future::pending;
+
+use embassy_futures::select::{Either, Either3, select, select3};
+use embassy_time::{Duration, Instant, Timer};
+use meshcore::consts::MAX_TRANS_UNIT;
+use meshcore::radio::{RxMeta, TxOutcome};
+
+use crate::busy::RxBusyGate;
+use crate::cad::{CAD_STATS_DECAY_MS, PendingOutcome};
+use crate::chip::LoRaChip;
+use crate::noise_floor::{self, NoiseFloorEstimator, SAMPLES_PER_TICK};
+use crate::port::{CadStatus, DcFallback, RadioEvent, RadioPort, RadioShared, Request, RxFrame};
+use crate::timing::{
+    dc_detect_symbols, dc_off_pct, dc_watchdog_ms, dc_window, max_payload_ms, time_on_air_ms,
+};
+use crate::types::{CadParams, CadProbe, DcWindow, Irq, LoraHwCaps, ModemConfig};
+
+/// Halve the burst counters together at this many bursts (`RSSI_BURST_STATS_CAP`).
+const RSSI_BURST_STATS_CAP: u32 = 8192;
+
+/// Slack on a probe's own RX timeout before the service gives up on its
+/// terminal IRQ, ms (ZephCore: interrupt-to-work-queue latency).
+const PROBE_DEADLINE_SLACK_MS: u64 = 100;
+
+/// Consecutive parked watchdog ticks that restart duty cycle.
+const DC_PARKED_STRIKES: u8 = 2;
+
+/// Floor of the TX_DONE wait, ms (ZephCore `TX_TIMEOUT_MS`).
+pub const TX_WAIT_MIN_MS: u32 = 5_000;
+
+/// CAD symbols for LBT on every SF (ZephCore `LORA_CAD_SYMB_4`).
+pub const CAD_SYMBOLS: u8 = 4;
+
+/// CAD detMin used with the chip's base detPeak.
+pub const CAD_DET_MIN: u8 = 10;
+
+/// Silence before a jammed AGC is suspected, ms (`AGC_IDLE_RESET_MS`).
+pub const AGC_IDLE_RESET_MS: u64 = 600_000;
+
+/// Identical floor samples in a row that corroborate a jammed AGC
+/// (`AGC_STUCK_RSSI_SAMPLES`).
+pub const AGC_STUCK_RSSI_SAMPLES: u8 = 8;
+
+/// How long to wait for TX_DONE: twice the airtime plus 1 s, at least
+/// [`TX_WAIT_MIN_MS`] (ZephCore `txWaitBudgetMs`).
+pub fn tx_wait_budget_ms(cfg: &ModemConfig, len: usize) -> u32 {
+    let air = time_on_air_ms(cfg, len);
+    air.saturating_mul(2)
+        .saturating_add(1000)
+        .max(TX_WAIT_MIN_MS)
+}
+
+/// Split a chip into the radio task and the mesh task's port.
+///
+/// `hw` is the board wiring for [`LoRaChip::init`]; `cfg` the initial modem
+/// configuration, which [`RadioPort`] reports at once (airtime estimates)
+/// and the service applies on start. `shared` must not be used by another
+/// radio.
+pub fn radio_split<C: LoRaChip>(
+    chip: C,
+    hw: LoraHwCaps,
+    cfg: ModemConfig,
+    shared: &'static RadioShared,
+) -> (RadioService<C>, RadioPort) {
+    shared.modem.lock(|m| m.set(Some(cfg)));
+    let service = RadioService {
+        chip,
+        hw,
+        cfg,
+        shared,
+        stage: Stage::Down,
+        gate: RxBusyGate::new(),
+        rx_armed: false,
+        rx_entry: Instant::from_ticks(0),
+        floor: NoiseFloorEstimator::new(),
+        agc: AgcWatch::default(),
+        dc_strikes: 0,
+        dc_wd_at: Instant::from_ticks(0),
+        dc_resume: false,
+        dc_seen_wanted: false,
+        probe_deadline: None,
+    };
+    (service, RadioPort::new(shared))
+}
+
+/// How far bring-up got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// Probe or init failed: the chip is never touched again.
+    Down,
+    /// Initialised, no modem configuration applied.
+    Initialised,
+    /// Configured: operations are possible.
+    Configured,
+}
+
+/// Evidence for the jammed-AGC reset.
+#[derive(Debug, Clone, Copy, Default)]
+struct AgcWatch {
+    rx_shadow: u32,
+    last_activity: Option<Instant>,
+    rssi_last: i32,
+    frozen: u8,
+}
+
+/// The radio task. Created by [`radio_split`]; spawn [`run`](Self::run) on
+/// the radio executor.
+#[derive(Debug)]
+pub struct RadioService<C: LoRaChip> {
+    chip: C,
+    hw: LoraHwCaps,
+    cfg: ModemConfig,
+    shared: &'static RadioShared,
+    stage: Stage,
+    gate: RxBusyGate,
+    rx_armed: bool,
+    rx_entry: Instant,
+    floor: NoiseFloorEstimator,
+    agc: AgcWatch,
+    /// Consecutive watchdog ticks that found the chip parked.
+    dc_strikes: u8,
+    /// Next watchdog tick.
+    dc_wd_at: Instant,
+    /// A floor sample left duty cycle and met a signal: continuous RX until
+    /// the signal ends, then duty cycle again.
+    dc_resume: bool,
+    /// `dc_wanted` as of the last RX entry; a change forces a re-entry.
+    dc_seen_wanted: bool,
+    /// Terminal-IRQ deadline of the CAD probe whose RX is running.
+    probe_deadline: Option<Instant>,
+}
+
+/// What a service timer fired for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tick {
+    Watchdog,
+    ProbeDeadline,
+}
+
+/// Wait for the earlier of the optional watchdog and probe deadlines.
+async fn tick(watchdog: Option<Instant>, probe: Option<Instant>) -> Tick {
+    let wd = async {
+        match watchdog {
+            Some(t) => Timer::at(t).await,
+            None => pending().await,
+        }
+    };
+    let dl = async {
+        match probe {
+            Some(t) => Timer::at(t).await,
+            None => pending().await,
+        }
+    };
+    match select(wd, dl).await {
+        Either::First(()) => Tick::Watchdog,
+        Either::Second(()) => Tick::ProbeDeadline,
+    }
+}
+
+/// `base + level` under the driver's clamp (0 = none); `base` 0 stays 0.
+fn clamp_peak(base: u8, level: i8, pmin: u8, pmax: u8) -> u8 {
+    if base == 0 {
+        return 0;
+    }
+    let mut p = i32::from(base) + i32::from(level);
+    if pmin != 0 {
+        p = p.max(i32::from(pmin));
+    }
+    if pmax != 0 {
+        p = p.min(i32::from(pmax));
+    }
+    u8::try_from(p.clamp(0, 255)).unwrap_or(u8::MAX)
+}
+
+/// How a floor burst ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Burst {
+    /// Not taken (not settled).
+    Skipped,
+    /// A read failed (`active` false) or a signal appeared (`active`); the
+    /// reads measure no floor.
+    Abandoned { active: bool },
+    /// Median and last raw reading.
+    Sample { median: i32, latest: i16 },
+}
+
+fn now_ms() -> u32 {
+    // Wrapping millisecond clock; the gate uses wrapping arithmetic.
+    Instant::now().as_millis() as u32
+}
+
+impl<C: LoRaChip> RadioService<C> {
+    /// Probe, init, configure and enter RX, then serve DIO1 and the port's
+    /// requests forever.
+    ///
+    /// If probe or init fails, nothing more is sent to the chip and the
+    /// port stays not ready. If only the configuration fails, a
+    /// [`RadioControl::set_modem_config`](crate::RadioControl::set_modem_config)
+    /// can still bring the radio up.
+    pub async fn run(mut self) -> ! {
+        self.bring_up().await;
+        loop {
+            self.step().await;
+        }
+    }
+
+    async fn bring_up(&mut self) {
+        if self.chip.probe().await.is_err() {
+            return;
+        }
+        if self.chip.init(&self.hw).await.is_err() {
+            return;
+        }
+        self.stage = Stage::Initialised;
+        let cfg = self.cfg;
+        if self.apply(&cfg).await {
+            self.enter_rx().await;
+        }
+    }
+
+    /// One wait for DIO1 or a request, and its handling.
+    async fn step(&mut self) {
+        let shared = self.shared;
+        if self.rx_armed {
+            let watchdog = (shared.dc_active.load(Ordering::Acquire) || self.dc_resume)
+                .then_some(self.dc_wd_at);
+            // All arms are cancel-safe: the IRQ stays pending on the chip,
+            // the request bits stay set and the deadlines are absolute.
+            match select3(
+                self.chip.wait_dio1(),
+                shared.wake.wait(),
+                tick(watchdog, self.probe_deadline),
+            )
+            .await
+            {
+                Either3::First(Ok(())) => self.service_irq().await,
+                Either3::First(Err(_)) => self.leave_rx(),
+                Either3::Second(()) => {}
+                Either3::Third(Tick::Watchdog) => self.watchdog().await,
+                Either3::Third(Tick::ProbeDeadline) => self.probe_deadline_hit().await,
+            }
+        } else {
+            shared.wake.wait().await;
+        }
+        self.handle(shared.take_requests()).await;
+    }
+
+    /// Recovery first (the dispatcher forces a send right after it), then a
+    /// frame already accepted, which goes out on the configuration it was
+    /// accepted under, then a new configuration.
+    async fn handle(&mut self, req: Request) {
+        if req.contains(Request::RECOVER) {
+            self.recover().await;
+        }
+        if req.contains(Request::TX) {
+            self.transmit().await;
+        }
+        if req.contains(Request::RECONFIGURE) {
+            self.reconfigure().await;
+        }
+        if req.contains(Request::RX_GAIN) {
+            self.apply_rx_gain().await;
+        }
+        // A changed duty-cycle wish forces a re-entry (`set_rx_duty_cycle`).
+        let dc_changed = self.shared.dc_wanted.load(Ordering::Acquire) != self.dc_seen_wanted;
+        if req.contains(Request::REARM) && (!self.rx_armed || dc_changed) {
+            self.enter_rx().await;
+        }
+        if req.contains(Request::GATE_POLL) {
+            self.receiving_now().await;
+        }
+        if req.contains(Request::NOISE_SAMPLE) {
+            self.sample_noise_floor().await;
+        }
+        if req.contains(Request::MAINTENANCE) {
+            self.cad_decay();
+            self.maintenance().await;
+        }
+        if req.contains(Request::SLEEP) {
+            self.power_down().await;
+        }
+    }
+
+    /// Apply the pending RX gain selection. A chip that fails keeps its
+    /// previous setting; nothing else depends on it.
+    async fn apply_rx_gain(&mut self) {
+        let Some(on) = self.shared.pending_boost.lock(Cell::take) else {
+            return;
+        };
+        if self.stage != Stage::Down {
+            let _ = self.chip.set_rx_boosted(on).await;
+        }
+    }
+
+    /// Sleep the chip for good: not ready, out of RX, never touched again.
+    async fn power_down(&mut self) {
+        let was_up = self.stage != Stage::Down;
+        self.leave_rx();
+        self.stage = Stage::Down;
+        self.shared.ready.store(false, Ordering::Release);
+        if was_up {
+            let _ = self.chip.sleep().await;
+        }
+        self.shared.slept.store(true, Ordering::Release);
+    }
+
+    // --- RX ---------------------------------------------------------------
+
+    /// Whether duty-cycle RX is running (or was, until a read ended it).
+    fn dc_active_now(&self) -> bool {
+        self.shared.dc_active.load(Ordering::Acquire) || self.dc_resume
+    }
+
+    async fn service_irq(&mut self) {
+        let irq = match self.chip.take_irq().await {
+            // DIO1 high with nothing to read is a broken bus: stop servicing
+            // DIO1 rather than spin on it, until recover_rx_state.
+            // With duty cycle running, an empty read is a chip caught between states (asleep,
+            // or answering with a status the driver could not trust): the frame, if any, is
+            // gone, but the receiver must not be: re-enter RX and count it.
+            Ok(irq) if irq.is_empty() && self.dc_active_now() => {
+                self.shared.dc_empty_reads.fetch_add(1, Ordering::Relaxed);
+                self.enter_rx().await;
+                return;
+            }
+            Ok(irq) if irq.is_empty() => return self.leave_rx(),
+            Ok(irq) => irq,
+            Err(_) => return self.leave_rx(),
+        };
+        self.gate.on_irq(irq, now_ms());
+        // The SX126x leaves duty cycle after a packet or a timeout.
+        let was_dc = self.shared.dc_active.load(Ordering::Acquire) || self.dc_resume;
+        let timed_out = irq.contains(Irq::TIMEOUT);
+        let probing = self.probe_deadline.is_some();
+        // Ground truth for a probe: anything that proves a transmitter was
+        // there, a CRC or header error as much as a clean frame (ZephCore's
+        // `cad_rx_state` on the SX126x resolves PACKET on RX_DONE or CRC_ERR; a
+        // header error alone does not count there).
+        if irq.intersects(Irq::RX_DONE | Irq::CRC_ERR) {
+            self.resolve_probe(PendingOutcome::Packet);
+        } else if timed_out {
+            self.resolve_probe(PendingOutcome::Timeout);
+        }
+        if irq.contains(Irq::RX_DONE) {
+            self.receive().await;
+        }
+        if timed_out && was_dc && !probing {
+            self.shared.dc_restarts.fetch_add(1, Ordering::Relaxed);
+        }
+        // Continuous RX has no timeout of its own; re-arm. A resolved probe
+        // ends its single RX: back to the normal mode.
+        let probe_over = probing && self.probe_deadline.is_none();
+        if timed_out || probe_over || (was_dc && irq.intersects(Irq::RX_TERMINAL)) {
+            self.enter_rx().await;
+        }
+        self.shared
+            .rx_busy
+            .store(self.gate.is_latched(), Ordering::Release);
+    }
+
+    async fn receive(&mut self) {
+        let s = self.shared;
+        let mut frame = RxFrame {
+            data: [0; MAX_TRANS_UNIT],
+            meta: RxMeta::default(),
+        };
+        let read = self.chip.read_rx(&mut frame.data).await;
+        let (retries, zero) = self.chip.rx_diag();
+        s.pkt_status_retries.store(retries, Ordering::Relaxed);
+        s.rssi_zero.store(zero, Ordering::Relaxed);
+        match read {
+            Ok(meta) => {
+                frame.meta = meta;
+                // Full queue: the new frame is dropped (ZephCore's ring keeps
+                // the producer off the consumer's index).
+                let counter = if s.bufs.rx.try_send(frame).is_ok() {
+                    &s.recv
+                } else {
+                    &s.recv_errors
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
+                s.mesh.wake(RadioEvent::RX);
+            }
+            Err(_) => {
+                s.recv_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The duty-cycle window for this RX entry, or `None` for continuous RX;
+    /// publishes why when duty cycle was wanted but is not viable.
+    fn dc_plan(&mut self) -> Option<DcWindow> {
+        let s = self.shared;
+        let wanted = s.dc_wanted.load(Ordering::Acquire);
+        self.dc_seen_wanted = wanted;
+        let mut why = DcFallback::None;
+        let mut plan = None;
+        if wanted {
+            let wake = self.chip.caps().dc_wake_us;
+            if wake == 0 {
+                why = DcFallback::ChipUnsupported;
+            } else {
+                plan = dc_window(&self.cfg, wake);
+                if plan.is_none() {
+                    let d = u32::from(dc_detect_symbols(self.cfg.sf));
+                    why = if self.cfg.bw_hz == 0 || u32::from(self.cfg.preamble_len) <= 2 * d + 1 {
+                        DcFallback::PreambleTooShort
+                    } else {
+                        DcFallback::WakeOverBudget
+                    };
+                }
+            }
+        }
+        // Log a change of reason once (ZephCore logs on change too), not at every RX entry.
+        if s.dc_fallback.swap(why.to_u8(), Ordering::Relaxed) != why.to_u8()
+            && why != DcFallback::None
+        {
+            log::info!(
+                "rxduty: wanted but continuous RX is in use ({})",
+                why.label()
+            );
+        }
+        plan
+    }
+
+    /// Enter RX with a fresh gate: duty-cycled when wanted and viable, else
+    /// continuous. False (and out of RX) on error.
+    async fn enter_rx(&mut self) -> bool {
+        // Whatever probe RX was running ends here.
+        self.resolve_probe(PendingOutcome::Unresolved);
+        self.gate.reset();
+        self.shared.rx_busy.store(false, Ordering::Release);
+        self.shared.dc_active.store(false, Ordering::Release);
+        self.dc_resume = false;
+        self.dc_strikes = 0;
+        if self.stage != Stage::Configured {
+            self.leave_rx();
+            return false;
+        }
+        let planned = self.dc_plan();
+        let wake_us = self.chip.caps().dc_wake_us;
+        self.shared
+            .dc_heals
+            .store(self.chip.dc_heals(), Ordering::Relaxed);
+        let off_pct = planned.as_ref().map_or(0, |w| dc_off_pct(w, wake_us));
+        self.shared
+            .dc_off_pct
+            .store(u8::try_from(off_pct).unwrap_or(100), Ordering::Relaxed);
+        let entered = match &planned {
+            Some(w) => self.chip.start_rx_duty_cycle(w).await,
+            None => self.chip.start_rx_continuous().await.map(|()| false),
+        };
+        match entered {
+            Ok(cycling) => {
+                if cycling {
+                    self.shared.dc_active.store(true, Ordering::Release);
+                    self.arm_watchdog();
+                } else if planned.is_some() {
+                    // The chip took the window request but runs continuous RX.
+                    self.shared
+                        .dc_fallback
+                        .store(DcFallback::ChipUnsupported.to_u8(), Ordering::Relaxed);
+                }
+                self.rx_armed = true;
+                self.rx_entry = Instant::now();
+                self.shared.in_recv.store(true, Ordering::Release);
+                true
+            }
+            Err(_) => {
+                self.leave_rx();
+                false
+            }
+        }
+    }
+
+    fn arm_watchdog(&mut self) {
+        let ms = u64::from(dc_watchdog_ms(&self.cfg));
+        self.dc_wd_at = Instant::now() + Duration::from_millis(ms);
+    }
+
+    /// The probe's terminal IRQ did not come by its deadline. A frame in
+    /// flight (the HEADER_VALID latch; the probe RX has no preamble timer, so
+    /// the chip timeout stops at the header) is waited for up to the payload
+    /// bound; otherwise the sample is withdrawn.
+    async fn probe_deadline_hit(&mut self) {
+        if self.gate.latched_busy(now_ms()) == Some(true) {
+            let deadline =
+                Instant::now() + Duration::from_millis(u64::from(self.gate.payload_ms()));
+            self.probe_deadline = Some(deadline);
+            let ms = i64::try_from(deadline.as_millis()).unwrap_or(i64::MAX);
+            self.shared.cad.lock(|c| {
+                let mut c = c.borrow_mut();
+                if let Some(level) = c.ctl.pending_level() {
+                    c.ctl.set_pending(level, ms);
+                }
+            });
+            return;
+        }
+        self.resolve_probe(PendingOutcome::Unresolved);
+        self.enter_rx().await;
+    }
+
+    /// The watchdog period elapsed (duty cycle, or waiting to resume it).
+    async fn watchdog(&mut self) {
+        self.arm_watchdog();
+        if !self.shared.dc_active.load(Ordering::Acquire) {
+            // A floor sample met a signal: resume duty cycle once it is gone.
+            if self.dc_resume && !self.receiving_now().await {
+                self.enter_rx().await;
+            }
+            return;
+        }
+        if self.gate.is_latched() {
+            self.dc_strikes = 0;
+            return;
+        }
+        match self.chip.dc_parked().await {
+            Ok(true) => {
+                self.dc_strikes += 1;
+                if self.dc_strikes >= DC_PARKED_STRIKES {
+                    self.shared.dc_restarts.fetch_add(1, Ordering::Relaxed);
+                    self.enter_rx().await;
+                }
+            }
+            _ => self.dc_strikes = 0,
+        }
+    }
+
+    /// Book the pending probe's ground truth and adapt. A no-op without a probe.
+    fn resolve_probe(&mut self, outcome: PendingOutcome) {
+        if self.probe_deadline.take().is_none() {
+            return;
+        }
+        self.shared.cad.lock(|c| {
+            let mut c = c.borrow_mut();
+            c.ctl.resolve_pending(outcome);
+            c.ctl.adapt();
+        });
+    }
+
+    fn leave_rx(&mut self) {
+        self.resolve_probe(PendingOutcome::Unresolved);
+        self.shared.dc_active.store(false, Ordering::Release);
+        self.dc_resume = false;
+        self.rx_armed = false;
+        self.shared.in_recv.store(false, Ordering::Release);
+        self.shared.rx_busy.store(false, Ordering::Release);
+    }
+
+    /// ZephCore `isReceiving` with a fresh chip read: the RX-busy gate, a
+    /// finished frame not yet taken, and the RSSI interference check.
+    /// Publishes the verdict for the port.
+    async fn receiving_now(&mut self) -> bool {
+        if !self.rx_armed {
+            self.shared.rx_busy.store(false, Ordering::Release);
+            return false;
+        }
+        let now = now_ms();
+        let gate_busy = match self.gate.latched_busy(now) {
+            Some(busy) => busy,
+            None => match self.chip.irq_status().await {
+                Ok(status) => {
+                    let v = self.gate.evaluate(status, now);
+                    if !v.clear.is_empty() {
+                        // A failed clear leaves the bit; the next evaluation
+                        // releases it again.
+                        let _ = self.chip.clear_irq(v.clear).await;
+                    }
+                    v.busy || status.contains(Irq::RX_DONE)
+                }
+                // Conservative: an unreadable status may hide a frame.
+                Err(_) => true,
+            },
+        };
+        let busy = gate_busy || self.channel_active().await;
+        self.shared.rx_busy.store(busy, Ordering::Release);
+        busy
+    }
+
+    /// RSSI above floor + threshold (ZephCore `isChannelActive`); off while
+    /// the threshold is 0.
+    async fn channel_active(&mut self) -> bool {
+        let threshold = self.shared.threshold.load(Ordering::Relaxed);
+        // A sleeping duty-cycled chip cannot be read; it is not mid-packet either.
+        if threshold == 0 || self.shared.dc_active.load(Ordering::Acquire) {
+            return false;
+        }
+        match self.chip.rssi_inst().await {
+            Ok(rssi) => i32::from(rssi) > self.floor.floor() + threshold,
+            Err(_) => false,
+        }
+    }
+
+    // --- TX ---------------------------------------------------------------
+
+    async fn transmit(&mut self) {
+        let mut data = [0u8; MAX_TRANS_UNIT];
+        let len = self.shared.bufs.tx.lock(|t| {
+            let t = t.borrow();
+            data[..t.len].copy_from_slice(&t.data[..t.len]);
+            t.len
+        });
+        if self.stage != Stage::Configured || len == 0 {
+            return self.finish(TxOutcome::Failed, false).await;
+        }
+
+        // Final gate before leaving RX (startSendRaw's isReceiving()).
+        if self.rx_armed && self.receiving_now().await {
+            return self.finish(TxOutcome::LbtRefused, false).await;
+        }
+
+        // LBT: one CAD, which leaves the chip in standby.
+        let params = self.cad_params();
+        let cad = self.chip.cad(&params).await;
+        self.leave_rx();
+        self.record_cad(params, &cad);
+        if !matches!(cad, Ok(false)) {
+            return self.finish(TxOutcome::LbtRefused, true).await;
+        }
+
+        self.gate.reset();
+        if self.chip.start_tx(&data[..len]).await.is_err() {
+            let _ = self.chip.standby().await;
+            return self.finish(TxOutcome::LbtRefused, true).await;
+        }
+        self.shared.mesh.wake(RadioEvent::TX_START);
+        let started = Instant::now();
+        let budget = u64::from(tx_wait_budget_ms(&self.cfg, len));
+        let deadline = started + Duration::from_millis(budget);
+        let sent = loop {
+            match select(self.chip.wait_dio1(), Timer::at(deadline)).await {
+                Either::First(Ok(())) => match self.chip.take_irq().await {
+                    Ok(irq) if irq.contains(Irq::TX_DONE) => break true,
+                    Ok(irq) if irq.is_empty() || irq.contains(Irq::TIMEOUT) => break false,
+                    // Anything else is not this transmit's end.
+                    Ok(_) => {}
+                    Err(_) => break false,
+                },
+                Either::First(Err(_)) | Either::Second(()) => break false,
+            }
+        };
+        let outcome = if sent {
+            let ms = Instant::now()
+                .saturating_duration_since(started)
+                .as_millis();
+            TxOutcome::Sent {
+                airtime_ms: u32::try_from(ms).unwrap_or(u32::MAX),
+            }
+        } else {
+            let _ = self.chip.standby().await;
+            TxOutcome::Failed
+        };
+        self.finish(outcome, true).await
+    }
+
+    /// Publish the outcome, optionally re-enter RX, then end the transmit.
+    async fn finish(&mut self, outcome: TxOutcome, rearm: bool) {
+        let s = self.shared;
+        s.outcome.lock(|o| o.set(Some(outcome)));
+        if rearm {
+            self.enter_rx().await;
+        }
+        s.tx_active.store(false, Ordering::Release);
+        s.mesh.wake(RadioEvent::TX_DONE);
+    }
+
+    /// LBT parameters: the override, else the adaptive peak.
+    fn cad_params(&self) -> CadParams {
+        if let Some(p) = self.shared.cad_override.lock(Cell::get) {
+            return p;
+        }
+        let (base, pmin, pmax, offset) = self.shared.cad.lock(|c| {
+            let c = c.borrow();
+            let h = c.ctl.hw();
+            (h.base, h.pmin, h.pmax, c.ctl.effective_offset())
+        });
+        let det_peak = if base == 0 {
+            self.chip.caps().cad_base_peak
+        } else {
+            clamp_peak(base, offset, pmin, pmax)
+        };
+        CadParams {
+            det_peak,
+            det_min: CAD_DET_MIN,
+            symbols: CAD_SYMBOLS,
+        }
+    }
+
+    fn record_cad<E>(&self, params: CadParams, result: &Result<bool, E>) {
+        self.shared.cad_status.lock(|c| {
+            let mut st: CadStatus = c.get();
+            st.last_params = Some(params);
+            st.runs = st.runs.wrapping_add(1);
+            match result {
+                Ok(true) => st.busy = st.busy.wrapping_add(1),
+                Ok(false) => {}
+                Err(_) => st.errors = st.errors.wrapping_add(1),
+            }
+            c.set(st);
+        });
+    }
+
+    // --- configuration ------------------------------------------------------
+
+    /// Configure the chip; on success the configuration is published and the
+    /// radio is ready. Leaves the chip in standby, out of RX.
+    async fn apply(&mut self, cfg: &ModemConfig) -> bool {
+        let s = self.shared;
+        let ok = self.chip.configure(cfg).await.is_ok();
+        if ok {
+            self.cfg = *cfg;
+            self.gate.set_modem(cfg);
+            s.modem.lock(|m| m.set(Some(*cfg)));
+            self.stage = Stage::Configured;
+            self.anchor_cad();
+        } else {
+            self.stage = Stage::Initialised;
+        }
+        s.ready.store(ok, Ordering::Release);
+        ok
+    }
+
+    /// Copy the chip's CAD base and clamps into the shadow; on a base change
+    /// keep the peak, not the offset (ZephCore's base-table change).
+    fn anchor_cad(&mut self) {
+        let caps = self.chip.caps();
+        self.shared.cad.lock(|c| {
+            let mut c = c.borrow_mut();
+            let old = c.ctl.hw().base;
+            let hw = c.ctl.hw_mut();
+            // Only a change of the clamps re-derives support, so an
+            // Unsupported answer from the chip is remembered.
+            let clamps_changed = (hw.pmin, hw.pmax) != (caps.cad_peak_min, caps.cad_peak_max);
+            hw.base = caps.cad_base_peak;
+            hw.pmin = caps.cad_peak_min;
+            hw.pmax = caps.cad_peak_max;
+            if clamps_changed {
+                c.probe_supported = caps.cad_peak_min != 0 || caps.cad_peak_max != 0;
+            }
+            if old != caps.cad_base_peak {
+                let p = c.prefs;
+                // First configuration: the prefs were applied against base 0,
+                // so the persisted base is still the one to re-anchor from.
+                let from = if old == 0 { p.stored_base } else { old };
+                let offset = c.ctl.offset();
+                c.ctl.configure(p.auto, offset, p.busycap_pct, from);
+            }
+        });
+    }
+
+    async fn reconfigure(&mut self) {
+        let Some(new) = self.shared.pending_modem.lock(Cell::take) else {
+            return;
+        };
+        if self.stage == Stage::Down {
+            return;
+        }
+        self.shared.ready.store(false, Ordering::Release);
+        self.leave_rx();
+        let old = self.cfg;
+        // A rejected or half-applied configuration falls back to the old.
+        if self.apply(&new).await || self.apply(&old).await {
+            self.enter_rx().await;
+        }
+    }
+
+    /// ZephCore `recoverRxState`: out of RX, full reconfigure, fresh RX.
+    async fn recover(&mut self) {
+        if self.stage == Stage::Down {
+            return;
+        }
+        self.leave_rx();
+        let _ = self.chip.standby().await;
+        let cfg = self.cfg;
+        if self.apply(&cfg).await {
+            self.enter_rx().await;
+        }
+    }
+
+    // --- noise floor and maintenance ---------------------------------------
+
+    async fn sample_noise_floor(&mut self) {
+        let seq = self.shared.floor_requested.load(Ordering::Acquire);
+        // A probe RX is running on a signal: no floor from it.
+        if self.stage != Stage::Configured || !self.rx_armed || self.probe_deadline.is_some() {
+            return;
+        }
+        // No signal energy in the floor.
+        if self.receiving_now().await {
+            return;
+        }
+        let from_dc = self.shared.dc_active.load(Ordering::Acquire);
+        let burst = self.floor_burst(from_dc).await;
+        let mut probed = false;
+        match burst {
+            Burst::Sample {
+                median: rssi,
+                latest,
+            } => {
+                // The last raw reading (before the sort) is the freshest instantaneous sample.
+                self.shared.publish_rssi_inst(latest, Instant::now());
+                self.shared.floor_landed.store(seq, Ordering::Release);
+
+                // A live front end dithers; a desensitised one reads the same value.
+                if rssi == self.agc.rssi_last {
+                    self.agc.frozen = self.agc.frozen.saturating_add(1);
+                } else {
+                    self.agc.rssi_last = rssi;
+                    self.agc.frozen = 0;
+                }
+                // Judged against the floor before this sample is folded in.
+                let quiet = self.floor.is_quiet(rssi);
+                self.floor
+                    .update(rssi, noise_floor::floor_min_dbm(self.cfg.bw_hz));
+                self.shared
+                    .noise_floor
+                    .store(self.floor.floor(), Ordering::Relaxed);
+                probed = self.maybe_probe(quiet).await;
+            }
+            Burst::Abandoned { active: true } if from_dc => {
+                // A signal on air: stay in continuous RX until it is over.
+                self.dc_resume = true;
+                self.arm_watchdog();
+                return;
+            }
+            Burst::Skipped | Burst::Abandoned { .. } => {}
+        }
+        // The floor sample woke the chip: restore duty cycle.
+        if from_dc && !probed {
+            // A frame may have started since the burst: do not abort it.
+            if self.receiving_now().await {
+                self.dc_resume = true;
+                self.arm_watchdog();
+                return;
+            }
+            self.enter_rx().await;
+        }
+    }
+
+    /// Eight RSSI reads one averaging window apart, from settled continuous
+    /// RX. From duty cycle the chip is first switched to continuous RX and
+    /// given the settle time. Stops at a signal. Books the burst counters.
+    async fn floor_burst(&mut self, from_dc: bool) -> Burst {
+        let bw = self.cfg.bw_hz;
+        let settle = Duration::from_micros(u64::from(noise_floor::rssi_settle_delay_us(bw)));
+        if from_dc {
+            self.shared.dc_active.store(false, Ordering::Release);
+            if self.chip.start_rx_continuous().await.is_err() {
+                self.leave_rx();
+                return Burst::Abandoned { active: false };
+            }
+            self.rx_entry = Instant::now();
+            Timer::after(settle).await;
+        } else if Instant::now().saturating_duration_since(self.rx_entry) < settle {
+            return Burst::Skipped;
+        }
+        let window = Duration::from_micros(u64::from(noise_floor::rssi_avg_window_us(bw)));
+        let mut samples = [0i16; SAMPLES_PER_TICK];
+        let mut got = 0u32;
+        let mut active = false;
+        let mut failed = false;
+        for (i, s) in samples.iter_mut().enumerate() {
+            if i > 0 {
+                Timer::after(window).await;
+            }
+            // A preamble or header mid-burst: the reads measure a signal.
+            match self.chip.irq_status().await {
+                Ok(st) if !st.intersects(Irq::RX_PROGRESS | Irq::RX_DONE) => {}
+                _ => {
+                    active = true;
+                    break;
+                }
+            }
+            match self.chip.rssi_inst().await {
+                Ok(rssi) => *s = rssi,
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            }
+            got += 1;
+        }
+        let done = !active && !failed;
+        let latest = samples[SAMPLES_PER_TICK - 1];
+        let median = if done {
+            noise_floor::sort_and_median(&mut samples)
+        } else {
+            0
+        };
+        // Sorted when done, so the ends are the extremes.
+        let spread = u32::from(samples[SAMPLES_PER_TICK - 1].abs_diff(samples[0]));
+        self.shared.cad.lock(|c| {
+            let b = &mut c.borrow_mut().bursts;
+            b.reads_ok = b.reads_ok.wrapping_add(got);
+            if done {
+                b.bursts += 1;
+                b.spread_sum = b.spread_sum.wrapping_add(spread);
+                if spread == 0 {
+                    b.degenerate += 1;
+                }
+                if b.bursts >= RSSI_BURST_STATS_CAP {
+                    b.bursts >>= 1;
+                    b.spread_sum >>= 1;
+                    b.degenerate >>= 1;
+                    b.reads_ok >>= 1;
+                    b.reads_busy >>= 1;
+                    b.abandoned >>= 1;
+                    b.dc_blocked >>= 1;
+                }
+            } else {
+                if failed {
+                    b.reads_busy = b.reads_busy.wrapping_add(1);
+                }
+                b.abandoned = b.abandoned.wrapping_add(1);
+            }
+        });
+        if done {
+            Burst::Sample { median, latest }
+        } else {
+            Burst::Abandoned { active }
+        }
+    }
+
+    /// ZephCore `cadMaintenance` probe step, riding on a fresh quiet floor
+    /// sample. True when the chip is left in a mode that needs no re-arm
+    /// (the probe RX, or an RX already re-entered).
+    async fn maybe_probe(&mut self, quiet: bool) -> bool {
+        if !quiet || self.stage != Stage::Configured {
+            return false;
+        }
+        let eligible = self.shared.cad.lock(|c| {
+            let c = c.borrow();
+            c.probe_interval_s != 0
+                && c.probe_supported
+                && !c.ctl.visiting()
+                && !c.ctl.has_pending()
+                && c.ctl.hw().base != 0
+        });
+        // The burst is old; a probe must never cost a reception.
+        if !eligible || self.receiving_now().await {
+            return false;
+        }
+        let (level, params) = self.shared.cad.lock(|c| {
+            let mut c = c.borrow_mut();
+            let level = c.ctl.pick_probe_level();
+            let h = *c.ctl.hw();
+            let p = CadParams {
+                det_peak: clamp_peak(h.base, level, h.pmin, h.pmax),
+                det_min: CAD_DET_MIN,
+                symbols: CAD_SYMBOLS,
+            };
+            (level, p)
+        });
+        let timeout_ms = max_payload_ms(self.cfg.sf, self.cfg.bw_hz);
+        match self.chip.cad_probe(&params, timeout_ms).await {
+            Ok(CadProbe::Free) => {
+                self.shared.cad.lock(|c| {
+                    let mut c = c.borrow_mut();
+                    c.ctl.record_probe(level, false);
+                    c.ctl.adapt();
+                });
+                self.enter_rx().await;
+            }
+            Ok(CadProbe::Busy) => {
+                // The chip's own RX timeout starts now; the service waits for
+                // its terminal IRQ a little longer than that.
+                let deadline = Instant::now()
+                    + Duration::from_millis(u64::from(timeout_ms) + PROBE_DEADLINE_SLACK_MS);
+                self.shared.cad.lock(|c| {
+                    let mut c = c.borrow_mut();
+                    c.ctl.record_probe(level, true);
+                    c.ctl.set_pending(
+                        level,
+                        i64::try_from(deadline.as_millis()).unwrap_or(i64::MAX),
+                    );
+                });
+                self.probe_deadline = Some(deadline);
+                // The probe RX must run to its terminal IRQ: no duty-cycle
+                // watchdog resume while it does.
+                self.dc_resume = false;
+                // The chip is already in RX on the signal it found; re-entering
+                // would destroy the reception being measured.
+                self.gate.reset();
+            }
+            Ok(CadProbe::Unsupported) => {
+                self.shared
+                    .cad
+                    .lock(|c| c.borrow_mut().probe_supported = false);
+                self.enter_rx().await;
+            }
+            Err(_) => {
+                self.enter_rx().await;
+            }
+        }
+        true
+    }
+
+    /// Halve the CAD statistics every [`CAD_STATS_DECAY_MS`] (ZephCore
+    /// `cadMaintenance`, so only while probing and not visiting).
+    fn cad_decay(&self) {
+        let now = now_ms();
+        self.shared.cad.lock(|c| {
+            let mut c = c.borrow_mut();
+            if c.probe_interval_s == 0 || c.ctl.visiting() {
+                return;
+            }
+            match c.last_decay_ms {
+                None => c.last_decay_ms = Some(now),
+                Some(t) if now.wrapping_sub(t) > CAD_STATS_DECAY_MS => {
+                    c.ctl.decay_stats();
+                    c.last_decay_ms = Some(now);
+                }
+                Some(_) => {}
+            }
+        });
+    }
+
+    /// ZephCore `radioMaintenance` / `agcIdleMaintenance`.
+    async fn maintenance(&mut self) {
+        if self.stage != Stage::Configured || self.receiving_now().await {
+            return;
+        }
+        if !self.chip.caps().needs_agc_reset {
+            return;
+        }
+        let s = self.shared;
+        // Errored frames are proof of life too: RF reached the demodulator.
+        let total = s
+            .recv
+            .load(Ordering::Relaxed)
+            .wrapping_add(s.recv_errors.load(Ordering::Relaxed));
+        let now = Instant::now();
+        match self.agc.last_activity {
+            Some(since) if total == self.agc.rx_shadow => {
+                let silent = now.saturating_duration_since(since);
+                if silent >= Duration::from_millis(AGC_IDLE_RESET_MS)
+                    && self.agc.frozen >= AGC_STUCK_RSSI_SAMPLES
+                {
+                    self.leave_rx();
+                    // Leaves the chip out of RX by contract; re-entered below
+                    // whatever the result.
+                    let _ = self.chip.agc_reset().await;
+                    self.enter_rx().await;
+                    self.agc.last_activity = Some(now);
+                }
+            }
+            _ => {
+                self.agc.rx_shadow = total;
+                self.agc.last_activity = Some(now);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,48 @@
+[build]
+target = "thumbv7em-none-eabihf"
+
+[target.thumbv7em-none-eabihf]
+rustflags = [
+    "-C", "link-arg=--nmagic",
+    "-C", "link-arg=-Tlink.x",
+    # sha2 software backend: the compact (loop) compression function is ~30 KiB smaller than
+    # the unrolled default.
+    "--cfg", "sha2_backend_soft=\"compact\"",
+    # aes 0.9 compact software backend (smaller than the unrolled default). aes 0.9 reads
+    # `aes_backend_soft = "compact"`; its docs still name the 0.8 flag `aes_compact`.
+    "--cfg", "aes_backend_soft=\"compact\"",
+]
+
+# nRF54L15 (P7): the same flags as the nRF52 target. No `runner`: `cargo run` must never flash a
+# board by accident (use tools/nrf54-flash.sh). Build with
+# `--target thumbv8m.main-none-eabihf --no-default-features --features nrf54l15,...`.
+[target."thumbv8m.main-none-eabihf"]
+rustflags = [
+    "-C", "link-arg=--nmagic",
+    "-C", "link-arg=-Tlink.x",
+    "--cfg", "sha2_backend_soft=\"compact\"",
+    "--cfg", "aes_backend_soft=\"compact\"",
+]
+
+# Release builds only (pinned nightly, D153): no panic locations, no Debug output, panics abort at
+# once. Debug builds keep panic messages and Debug.
+[profile.release]
+rustflags = [
+    "-Zlocation-detail=none",
+    "-Zfmt-debug=none",
+]
+# Cargo passes `-Cpanic=immediate-abort` to the firmware crates and the rebuilt core only (a
+# rustflags entry would also reach the build scripts, which link the prebuilt host std).
+panic = "immediate-abort"
+
+[unstable]
+profile-rustflags = true
+panic-immediate-abort = true
+build-std = ["core", "alloc"]
+build-std-features = ["optimize_for_size"]
+
+[env]
+# The firmware links littlefs2-sys C code. No ARM libc is installed: the wrapper adds shim headers
+# (string.h, inttypes.h) and uses clang.
+CC_thumbv7em_none_eabihf = { value = "../vendor/cshim/clang-thumb", relative = true }
+CC_thumbv8m_main_none_eabihf = { value = "../vendor/cshim/clang-thumb", relative = true }

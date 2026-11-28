@@ -1,0 +1,605 @@
+//! The repeater role: `Mesh<R>` plus `ZcPolicy<RepeaterMesh>` (P3-ROLES-DESIGN; ZephCore
+//! `app/RepeaterMesh.cpp`, `app/RepeaterDataStore.cpp`, `src/main_repeater.cpp` and
+//! `src/server_main_common.cpp`).
+//!
+//! One [`Role::on_event`] pass services, in ZephCore's order: console lines, the mesh poll,
+//! the advert and radio timers, the maintenance pass and the queued remote requests and
+//! commands. Remote requests that need the mesh, board or radio (stats, the CLI) are queued by
+//! the mesh hooks (depth 4) and run after the poll.
+//!
+//! Not in P3 (design "Cut for P3"): mesh time sync, adaptive CAD, auto-shutdown and battery
+//! alert, GPS, the packet log file and the uplink.
+
+mod handler;
+mod host;
+#[cfg(test)]
+mod tests;
+
+use heapless::String;
+use meshcore::dispatcher::Wake;
+use meshcore::identity::Identity;
+use meshcore::mesh::Mesh;
+use meshcore::radio::Radio;
+use meshcore::rng::CryptoRng;
+use meshcore::time::TimeSource;
+use zeroize::{Zeroize, Zeroizing};
+
+pub use handler::{
+    CLI_REPLY_DELAY_MS, JOB_QUEUE_DEPTH, MAX_NEIGHBOURS, RepeaterMesh, SERVER_RESPONSE_DELAY_MS,
+    TXT_ACK_DELAY_MS,
+};
+
+use self::handler::JobKind;
+use self::host::Host;
+use crate::cli::{self, Role as CliRole};
+use crate::cli_console::{CliConsole, begin_reply, finish_reply};
+use crate::datastore::ServerStore;
+use crate::effects::{Effects, ModemConfig, RadioChange, RebootKind, SaveMask};
+use crate::ext::timesync::MeshTimeSync;
+use crate::policy::ZcPolicy;
+use crate::prefs::NodePrefs;
+use crate::radio_ctl::CadVisit;
+use crate::role::{
+    BootCfg, BootInPlace, BootReport, MeshEvent, Persist, Role, RoleInfo, RoleKind, SaveFailed,
+    Slot, Sys,
+};
+use crate::roles::radio_glue::{CadSync, boot_radio_policy};
+#[cfg(test)]
+use crate::roles::server::boot::generate_with;
+use crate::roles::server::{
+    boot_server_identity, boot_server_prefs, boot_tx_guard, clear_stale_marker, gather_stats,
+    is_due, publish_tx_gate, warn_default_password,
+};
+use crate::storage::{Storage, StoreError};
+use crate::tx_guard::TxGuard;
+
+/// The first advert after boot is sent this long after it (ZephCore waits for a GPS fix).
+const INITIAL_ADVERT_DELAY_MS: u32 = 10_000;
+/// Its own delay (`sendSelfAdvertisement(500, false)`).
+const INITIAL_ADVERT_SEND_DELAY_MS: u32 = 500;
+/// `tempradio` is applied after this, so the CLI reply can leave first.
+const TEMP_RADIO_DELAY_MS: u32 = 2000;
+/// Longest `tempradio` timeout the wrapping ms clock can hold, in minutes.
+const MAX_TEMP_RADIO_MINS: u32 = 30_000;
+
+/// A repeater.
+#[derive(Debug)]
+pub struct RepeaterRole<R: Radio> {
+    mesh: Mesh<R>,
+    zc: ZcPolicy<RepeaterMesh>,
+    console: CliConsole,
+    wake: Wake,
+    last_ms: u32,
+    uptime_ms: u64,
+    /// The role-side effects collected since the last step, kept as separate fields because
+    /// `Effects` holds niche-encoded options and so is not all-zero when empty. Taken (and reset)
+    /// at the end of [`Role::on_event`].
+    out_save: SaveMask,
+    out_reboot: Slot<RebootKind>,
+    out_power_off: bool,
+    out_factory_reset: bool,
+    /// The transmit guard (\"no preset = no transmit\").
+    tx: TxGuard,
+    /// The CAD offset and base last seen (the shadow `Dispatcher::maintenance` keeps).
+    cad: CadSync,
+}
+
+/// Overwrites the text of a CLI reply (it can echo a password or key) before it is dropped.
+fn wipe<const N: usize>(reply: String<N>) {
+    reply.into_bytes().as_mut_slice().zeroize();
+}
+
+fn modem_of(p: &NodePrefs) -> ModemConfig {
+    ModemConfig {
+        freq_mhz: p.freq,
+        bw_khz: p.bw,
+        sf: p.sf,
+        cr: p.cr,
+    }
+}
+
+impl<R: Radio> RepeaterRole<R> {
+    /// A role of which every byte is zero (P4-DESIGN section 3), `const` so a platform can place
+    /// it in `.bss` and fill it with [`BootInPlace::boot_in_place`]. Does not touch `radio`.
+    pub const fn blank(radio: R) -> Self {
+        Self {
+            mesh: Mesh::blank(radio),
+            zc: ZcPolicy::blank(RepeaterMesh::blank()),
+            console: CliConsole::new(),
+            wake: Wake::Now,
+            last_ms: 0,
+            uptime_ms: 0,
+            out_save: SaveMask::NONE,
+            out_reboot: Slot::Empty,
+            out_power_off: false,
+            out_factory_reset: false,
+            tx: TxGuard::new(),
+            cad: CadSync::new(),
+        }
+    }
+
+    /// Loads (or generates and saves) the identity, loads prefs, ACL and regions, applies the
+    /// radio settings via `sys.radio`, sets the CLI caps from `cfg` and arms the advert timers.
+    ///
+    /// A node still named `Repeater` (or unnamed) gets `Repeater-XXXXXXXX` from the first four
+    /// bytes of its public key (ZephCore uses the hardware device id). A damaged regions file
+    /// keeps the records read before the damage.
+    ///
+    /// `id_rng` is used only to generate a new identity.
+    ///
+    /// This builds the role on the stack; firmware uses [`blank`](Self::blank) and
+    /// [`BootInPlace::boot_in_place`] instead.
+    ///
+    /// # Errors
+    ///
+    /// A [`StoreError`] only on a device error (decision 39), or [`StoreError::Io`] if the
+    /// random source cannot produce a usable key in 100 tries.
+    pub async fn boot<S: Storage>(
+        radio: R,
+        storage: &mut S,
+        cfg: &BootCfg,
+        sys: &mut Sys<'_>,
+        id_rng: &mut dyn CryptoRng,
+    ) -> Result<(Self, BootReport), StoreError> {
+        let mut role = Self::blank(radio);
+        let report = role.boot_in_place(storage, cfg, sys, id_rng).await?;
+        Ok((role, report))
+    }
+
+    /// This node's identity.
+    pub fn identity(&self) -> &Identity {
+        self.mesh.self_id().identity()
+    }
+
+    /// The node prefs.
+    pub fn prefs(&self) -> &NodePrefs {
+        &self.zc.inner().prefs
+    }
+
+    /// The mesh handler (ACL, neighbours, regions, timers).
+    pub fn handler(&self) -> &RepeaterMesh {
+        self.zc.inner()
+    }
+
+    /// The mesh.
+    pub fn mesh(&self) -> &Mesh<R> {
+        &self.mesh
+    }
+
+    /// The mesh, mutably.
+    pub fn mesh_mut(&mut self) -> &mut Mesh<R> {
+        &mut self.mesh
+    }
+
+    /// The policy wrapper (contention tracker and handler).
+    pub fn policy(&self) -> &ZcPolicy<RepeaterMesh> {
+        &self.zc
+    }
+
+    fn tick_uptime(&mut self, now: u32) {
+        self.uptime_ms += u64::from(now.wrapping_sub(self.last_ms));
+        self.last_ms = now;
+    }
+
+    fn uptime_secs(&self) -> u32 {
+        (self.uptime_ms / 1000) as u32
+    }
+
+    fn poll(&mut self, sys: &mut Sys<'_>) {
+        self.zc.inner_mut().flood_factor = self.zc.contention().flood_delay_factor();
+        self.wake = self.mesh.poll(&mut self.zc, &mut sys.env);
+    }
+
+    /// Takes the role-side fields of `fx` and keeps the rest for the driver.
+    fn apply_fx(&mut self, fx: Effects, sys: &mut Sys<'_>) {
+        self.out_save |= fx.save;
+        if let Some(r) = fx.reboot.or(self.out_reboot.as_ref().copied()) {
+            self.out_reboot = Slot::Full(r);
+        }
+        self.out_power_off |= fx.power_off;
+        self.out_factory_reset |= fx.factory_reset;
+
+        if let Some(a) = fx.advert {
+            self.mesh.with_ctx(&mut self.zc, &mut sys.env, |zc, ctx| {
+                zc.inner_mut().send_self_advert(ctx, a.delay_ms, a.flood);
+            });
+        }
+        if fx.discover_neighbors {
+            self.mesh.with_ctx(&mut self.zc, &mut sys.env, |zc, ctx| {
+                zc.inner_mut().send_node_discover_req(ctx);
+            });
+        }
+        let now = sys.env.ms.millis();
+        match fx.radio_reconfigure {
+            Some(RadioChange::TxPower(dbm)) => sys.radio.set_tx_power(dbm),
+            Some(RadioChange::Temporary {
+                config,
+                timeout_mins,
+            }) => {
+                let h = self.zc.inner_mut();
+                let at = now.wrapping_add(TEMP_RADIO_DELAY_MS);
+                h.set_radio_at = Some(at);
+                h.pending_radio = Some(config);
+                h.revert_radio_at =
+                    Some(at.wrapping_add(timeout_mins.min(MAX_TEMP_RADIO_MINS) * 60 * 1000));
+            }
+            // The prefs hold the new preset for the next boot; the radio keeps running.
+            Some(RadioChange::KeepRunning(_)) => self.tx.mark_configured(),
+            None => {}
+        }
+        self.publish_tx_gate(sys);
+        // `rearm_battery_alert` and `reset_shutdown_count`: auto-shutdown is cut for P3.
+    }
+
+    /// `timeSyncTick`: evaluates the sync when it is due, steps the clock and moves the
+    /// wall-clock-anchored bookkeeping with it.
+    fn time_sync_tick(&mut self, sys: &mut Sys<'_>) {
+        let now_ms = sys.env.ms.millis();
+        let h = self.zc.inner_mut();
+        // Keeps the uptime counted while the sync is off or quiet.
+        h.timesync.touch(now_ms);
+        if h.prefs.meshtimesync == 0 {
+            return;
+        }
+        let Some(t) = h.timesync.run_tick(now_ms, sys.env.rtc.now()).new_time else {
+            return;
+        };
+        let delta = h.timesync.last_step_delta();
+        if sys.env.rtc.set(t, TimeSource::MeshConsensus).is_ok() {
+            h.shift_clock_bookkeeping(delta);
+        }
+    }
+
+    /// A validated GPS fix and the device's own GPS switch (D64): the fix sets the wall clock (a
+    /// trusted source: it re-anchors the admin replay floor and arms the mesh time sync's
+    /// suppression, like a manual set) and becomes the live position; the switch goes to the prefs.
+    fn gps_step(&mut self, sys: &mut Sys<'_>) {
+        let p = crate::gps::poll(sys);
+        let now_ms = sys.env.ms.millis();
+        let h = self.zc.inner_mut();
+        if let Some(f) = p.fix {
+            h.live_lat = f.lat;
+            h.live_lon = f.lon;
+            if let Some(t) = f.clock {
+                h.anchor.set(t, now_ms);
+                h.timesync.note_manual_sync(now_ms);
+                // As the mesh time sync does: a real step moves the clock-anchored bookkeeping
+                // with it. A second of drift does not (it would reset the login limiters).
+                if f.step_secs.unsigned_abs() > 2 {
+                    h.shift_clock_bookkeeping(f.step_secs);
+                }
+            }
+        }
+        if let Some(on) = p.toggled {
+            h.prefs.gps_enabled = u8::from(on);
+            self.out_save |= SaveMask::PREFS;
+        }
+    }
+
+    fn service_console(&mut self, sys: &mut Sys<'_>) {
+        while let Some(mut line) = self.console.poll_line(&mut *sys.console) {
+            begin_reply(&mut *sys.console);
+            let mut reply = String::<{ cli::LOCAL_REPLY_MAX }>::new();
+            let uptime = self.uptime_secs();
+            let fx = {
+                let mut host = Host::new(&mut self.mesh, &mut self.zc, sys, uptime);
+                cli::handle_bytes(&line, 0, &mut reply, &mut host)
+            };
+            line.as_mut_slice().zeroize();
+            self.apply_fx(fx, sys);
+            finish_reply(&mut *sys.console, &reply);
+            wipe(reply);
+        }
+    }
+
+    /// Publishes the transmit gate to the radio (see [`crate::tx_guard`]).
+    fn publish_tx_gate(&self, sys: &mut Sys<'_>) {
+        let h = self.zc.inner();
+        let temp_running = h.revert_radio_at.is_some() && h.set_radio_at.is_none();
+        publish_tx_gate(&self.tx, &h.prefs, temp_running, &mut *sys.radio);
+    }
+
+    /// After the dispatch: relaxes CAD once TX starvation was reported, and saves the prefs when
+    /// the radio's CAD offset or base changed (`onCadOffsetChanged`).
+    fn cad_step(&mut self, sys: &mut Sys<'_>) {
+        let relax = self.zc.take_cad_relax();
+        let h = self.zc.inner_mut();
+        if self.cad.step(relax, &mut h.prefs, &mut *sys.radio) {
+            h.pending_save |= SaveMask::PREFS;
+        }
+    }
+
+    fn run_timers(&mut self, sys: &mut Sys<'_>) {
+        let now = sys.env.ms.millis();
+        let h = self.zc.inner_mut();
+        if h.set_radio_at.is_some_and(|t| is_due(now, t)) {
+            h.set_radio_at = None;
+            if let Some(cfg) = h.pending_radio.take() {
+                // The base peak is per preset: a different one starts at its own base, the same
+                // one keeps the learned offset (`setRadioOverride`).
+                let new_preset = sys.radio.modem().is_some_and(|(c, _)| c != cfg);
+                sys.radio.set_modem(cfg);
+                sys.radio.cad_visit(CadVisit::Begin { new_preset });
+            }
+        }
+        if h.revert_radio_at.is_some_and(|t| is_due(now, t)) {
+            h.revert_radio_at = None;
+            sys.radio.set_modem(modem_of(&h.prefs));
+            sys.radio.cad_visit(CadVisit::End);
+        }
+        let initial = h.initial_advert_at.is_some_and(|t| is_due(now, t));
+        if initial {
+            h.initial_advert_at = None;
+        }
+        let periodic = h.next_flood_advert.is_some_and(|t| is_due(now, t))
+            || h.next_local_advert.is_some_and(|t| is_due(now, t));
+        if initial || periodic {
+            self.mesh.with_ctx(&mut self.zc, &mut sys.env, |zc, ctx| {
+                if initial {
+                    zc.inner_mut()
+                        .send_self_advert(ctx, INITIAL_ADVERT_SEND_DELAY_MS, false);
+                }
+                zc.inner_mut().run_advert_timers(ctx);
+            });
+        }
+    }
+
+    fn run_jobs(&mut self, sys: &mut Sys<'_>) {
+        while let Some(job) = self.zc.inner_mut().jobs.pop_front() {
+            match job.kind {
+                JobKind::Req => {
+                    let uptime = self.uptime_secs();
+                    let st = gather_stats(&mut self.mesh, sys, uptime);
+                    let rtc = sys.env.rtc.now();
+                    let mut reply = Zeroizing::new([0u8; meshcore::consts::MAX_PACKET_PAYLOAD]);
+                    let n = self
+                        .zc
+                        .inner_mut()
+                        .handle_req_job(&job, rtc, &st, &mut reply);
+                    if n > 0 {
+                        self.mesh.with_ctx(&mut self.zc, &mut sys.env, |zc, ctx| {
+                            zc.inner_mut().send_req_reply(ctx, &job, &reply[..n]);
+                        });
+                    }
+                }
+                JobKind::Cli => {
+                    // An earlier command in the queue may have revoked this admin.
+                    let admin = self
+                        .zc
+                        .inner()
+                        .acl
+                        .get_client(&job.client.pub_key)
+                        .is_some_and(|c| c.is_admin());
+                    // Admin commands also need a timestamp inside the clock floor.
+                    let (rtc_now, now_ms) = (sys.env.rtc.now(), sys.env.ms.millis());
+                    let floor = self.zc.inner_mut().anchor.floor(rtc_now, now_ms);
+                    if !admin || job.ts < floor {
+                        continue;
+                    }
+                    let mut reply = String::<{ cli::REMOTE_REPLY_MAX }>::new();
+                    let uptime = self.uptime_secs();
+                    // Timestamp 0 would run as a local command; a remote one never is.
+                    let ts = job.ts.max(1);
+                    let fx = {
+                        let mut host = Host::new(&mut self.mesh, &mut self.zc, sys, uptime);
+                        cli::handle_bytes(&job.data, ts, &mut reply, &mut host)
+                    };
+                    self.apply_fx(fx, sys);
+                    self.mesh.with_ctx(&mut self.zc, &mut sys.env, |zc, ctx| {
+                        zc.inner_mut().send_cli_reply(ctx, &job, &reply);
+                    });
+                    // An admin command is rare: write the timestamps now, so a recorded command
+                    // cannot be replayed after a reboot.
+                    if self.zc.inner().ts_flush.is_dirty() {
+                        self.out_save |= SaveMask::ACL;
+                    }
+                    wipe(reply);
+                }
+            }
+        }
+    }
+}
+
+impl<R: Radio, S: Storage> BootInPlace<S> for RepeaterRole<R> {
+    /// See [`RepeaterRole::boot`]. On an error the role is left half-filled and must not be run.
+    async fn boot_in_place(
+        &mut self,
+        storage: &mut S,
+        cfg: &BootCfg,
+        sys: &mut Sys<'_>,
+        id_rng: &mut dyn CryptoRng,
+    ) -> Result<BootReport, StoreError> {
+        let mut store = ServerStore::new(&mut *storage, cfg.build);
+        let (id, source) = boot_server_identity(&mut store, &mut *id_rng).await?;
+
+        let mut caps = cfg.cli_caps;
+        caps.role = CliRole::Repeater;
+        let handler = self.zc.inner_mut();
+        handler.init(caps, cfg.firmware_version, cfg.build_date, cfg.manufacturer);
+        // Not forward-only (decision 82); a wall clock before the build time counts as dead.
+        handler.timesync = MeshTimeSync::new(false).with_build_epoch(cfg.build_epoch);
+
+        handler.prefs = NodePrefs::repeater(&cfg.build);
+        let load =
+            boot_server_prefs(&mut store, &mut handler.prefs, "Repeater", id.identity()).await?;
+        boot_tx_guard(&mut store, &load, &mut self.tx, &mut *sys.console).await;
+
+        warn_default_password(&handler.prefs, &mut *sys.console);
+        store.load_acl(&mut handler.acl, &id).await?;
+        match store.load_regions(&mut handler.regions.map).await {
+            Ok(_) | Err(StoreError::Corrupt) => {}
+            Err(e) => return Err(e),
+        }
+        handler.refresh_default_scope();
+
+        let now = sys.env.ms.millis();
+        handler.update_advert_timer(now);
+        handler.update_flood_advert_timer(now);
+        handler.initial_advert_at = Some(now.wrapping_add(INITIAL_ADVERT_DELAY_MS));
+
+        sys.radio.set_modem(modem_of(&handler.prefs));
+        sys.radio.set_tx_power(handler.prefs.tx_power_dbm);
+        sys.radio.set_rx_boosted_gain(handler.prefs.rx_boost != 0);
+        boot_radio_policy(&mut handler.prefs, RoleKind::Repeater, &mut *sys.radio);
+
+        let bm = handler.prefs.backoff_multiplier;
+        self.zc.contention_mut().init_defaults();
+        self.zc.contention_mut().set_backoff_multiplier(bm);
+        self.publish_tx_gate(sys);
+        self.mesh.start(id, now);
+        self.wake = Wake::Now;
+        self.last_ms = now;
+        self.uptime_ms = 0;
+        Ok(BootReport {
+            identity: source,
+            prefs: load,
+        })
+    }
+}
+
+impl<R: Radio> RoleInfo for RepeaterRole<R> {
+    const KIND: RoleKind = RoleKind::Repeater;
+    fn identity(&self) -> &Identity {
+        self.mesh.self_id().identity()
+    }
+    fn prefs(&self) -> &NodePrefs {
+        &self.zc.inner().prefs
+    }
+}
+
+impl<R: Radio> Role for RepeaterRole<R> {
+    fn on_event(&mut self, _ev: MeshEvent, sys: &mut Sys<'_>) -> Effects {
+        let now = sys.env.ms.millis();
+        self.tick_uptime(now);
+        self.gps_step(sys);
+        self.service_console(sys);
+        self.poll(sys);
+        self.run_timers(sys);
+        self.publish_tx_gate(sys);
+        let now = sys.env.ms.millis();
+        if self.mesh.ms_until_maintenance(&self.zc, now) == Some(0) {
+            self.mesh.maintenance(&mut self.zc, &mut sys.env);
+        }
+        self.run_jobs(sys);
+        self.time_sync_tick(sys);
+        // Start what the timers and replies queued.
+        self.poll(sys);
+        self.cad_step(sys);
+
+        let mut pending = core::mem::replace(&mut self.zc.inner_mut().pending_save, SaveMask::NONE);
+        let h = self.zc.inner_mut();
+        // The client timestamps go to flash lazily, and before a deliberate reboot or halt.
+        if h.ts_flush.take_due(now)
+            || (h.ts_flush.is_dirty() && (self.out_reboot.as_ref().is_some() || self.out_power_off))
+        {
+            pending |= SaveMask::ACL;
+        }
+        self.apply_fx(
+            Effects {
+                save: pending,
+                ..Effects::NONE
+            },
+            sys,
+        );
+        Effects {
+            save: core::mem::replace(&mut self.out_save, SaveMask::NONE),
+            reboot: self.out_reboot.take(),
+            power_off: core::mem::take(&mut self.out_power_off),
+            factory_reset: core::mem::take(&mut self.out_factory_reset),
+            ..Effects::NONE
+        }
+    }
+
+    fn trust_clock(&mut self, rtc_now: u32, now_ms: u32) {
+        self.zc.inner_mut().anchor.set(rtc_now, now_ms);
+    }
+
+    fn next_deadline(&self, now_ms: u32) -> Option<u32> {
+        let mut best: Option<u32> = None;
+        let mut consider = |t: u32| {
+            best = Some(match best {
+                Some(b) if (b.wrapping_sub(now_ms) as i32) <= (t.wrapping_sub(now_ms) as i32) => b,
+                _ => t,
+            });
+        };
+        match self.wake {
+            Wake::Now => consider(now_ms),
+            Wake::At(t) => consider(t),
+            Wake::Idle => {}
+        }
+        if let Some(ms) = self.mesh.ms_until_maintenance(&self.zc, now_ms) {
+            consider(now_ms.wrapping_add(ms));
+        }
+        let h = self.zc.inner();
+        for t in [
+            h.next_local_advert,
+            h.next_flood_advert,
+            h.initial_advert_at,
+            h.set_radio_at,
+            h.revert_radio_at,
+            h.ts_flush.deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            consider(t);
+        }
+        if !h.jobs.is_empty() {
+            consider(now_ms);
+        }
+        // The mesh time sync evaluates at most every 15 minutes, and only when enabled.
+        if h.prefs.meshtimesync != 0 {
+            consider(now_ms.wrapping_add(h.timesync.ms_until_next_eval(now_ms)));
+        }
+        best
+    }
+}
+
+impl<R: Radio, S: Storage> Persist<S> for RepeaterRole<R> {
+    async fn save(&mut self, mask: SaveMask, storage: &mut S) -> Result<(), SaveFailed> {
+        let mut store = ServerStore::new(&mut *storage, self.zc.inner().caps().build);
+        let mut failed = SaveMask::NONE;
+        let mut first: Option<StoreError> = None;
+        let h = self.zc.inner();
+        let mut note = |bit: SaveMask, r: Result<(), StoreError>| {
+            if let Err(e) = r {
+                failed |= bit;
+                first.get_or_insert(e);
+            }
+        };
+        if mask.contains(SaveMask::PREFS) {
+            let r = store.save_prefs(&h.prefs).await.map(|_| ());
+            let saved = r.is_ok();
+            note(SaveMask::PREFS, r);
+            if saved {
+                clear_stale_marker(&mut store, &mut self.tx).await;
+            }
+        }
+        if mask.contains(SaveMask::ACL) {
+            note(SaveMask::ACL, store.save_acl(&h.acl, |_| true).await);
+        }
+        if mask.contains(SaveMask::REGIONS) {
+            note(SaveMask::REGIONS, store.save_regions(&h.regions.map).await);
+        }
+        let mut identity_saved = false;
+        if mask.contains(SaveMask::IDENTITY)
+            && let Some(id) = h.staged_identity.as_ref()
+        {
+            let r = store.save_identity(id).await;
+            identity_saved = r.is_ok();
+            note(SaveMask::IDENTITY, r);
+        }
+        if mask.contains(SaveMask::ACL) && !failed.contains(SaveMask::ACL) {
+            self.zc.inner_mut().ts_flush.clear();
+        }
+        if identity_saved {
+            // The private key does not stay in RAM once it is stored.
+            self.zc.inner_mut().staged_identity = None;
+        }
+        // CONTACTS and CHANNELS belong to the companion, BONDS to the application.
+        match first {
+            None => Ok(()),
+            Some(error) => Err(SaveFailed { failed, error }),
+        }
+    }
+}

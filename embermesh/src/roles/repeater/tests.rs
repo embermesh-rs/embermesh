@@ -1,0 +1,1748 @@
+//! Repeater tests: hand-wired meshes over `QueueRadio`, the testkit doubles and `RamStorage`.
+//!
+//! Catalog IDs ported: UNIT-POLICY-001 (reply route and scope truth tables), UNIT-POLICY-002
+//! (hop-limit boundaries), UNIT-POLICY-003 (transport flood with code 0 is un-scoped).
+
+use std::boxed::Box;
+use std::vec;
+use std::vec::Vec;
+
+use meshcore::acl::{PERM_ACL_ADMIN, PERM_ACL_GUEST};
+use meshcore::advert::{ADV_TYPE_REPEATER, AdvertDataBuilder};
+use meshcore::consts::*;
+use meshcore::crypto::{encrypt_then_mac, mac_then_decrypt};
+use meshcore::identity::{Identity, LocalIdentity};
+use meshcore::packet::Packet;
+use meshcore::rng::{CryptoRng, Rng};
+use meshcore::transport_key::TransportKey;
+use meshcore::txt::{TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, c_str};
+
+use super::*;
+use crate::cli::CliCaps;
+use crate::ext::contention::flood_jitter_max_ms;
+use crate::prefs::BuildDefaults;
+use crate::role::{Driver, IdentitySource, Step, perform};
+use crate::roles::server::{
+    ReplyRoute, ScopeChoice, choose_reply_route, choose_reply_scope, hop_limit_exceeded,
+    is_unscoped_flood,
+};
+use crate::storage::ram::{RamStorage, block_on};
+use crate::testkit::{ManualRtc, QueueRadio, Rig, XorShiftRng};
+
+type Rd = QueueRadio<32>;
+type Store = RamStorage<12, 6144>;
+
+const T0_RTC: u32 = 1_700_000_000;
+
+struct TestCrypto(XorShiftRng);
+impl Rng for TestCrypto {
+    fn fill_bytes(&mut self, d: &mut [u8]) {
+        self.0.fill_bytes(d);
+    }
+}
+impl CryptoRng for TestCrypto {}
+
+fn cfg() -> BootCfg {
+    BootCfg {
+        firmware_version: "1.18.2-zephcore",
+        build_date: "2026 Nov 24",
+        manufacturer: "Seeed Xiao nRF52840",
+        build: BuildDefaults::default(),
+        cli_caps: CliCaps::repeater(),
+        build_epoch: 0,
+        adv_blob_slots: 20,
+    }
+}
+
+/// A volume that already holds a prefs file (a node upgraded in place), so the radio counts as
+/// configured and the transmit guard (see `guard_tests.rs`) is open.
+fn configured_store() -> Store {
+    let b = BuildDefaults::default();
+    let mut s = Store::new();
+    block_on(crate::datastore::ServerStore::new(&mut s, b).save_prefs(&NodePrefs::repeater(&b)))
+        .expect("seed prefs");
+    s
+}
+
+struct Node {
+    role: RepeaterRole<Rd>,
+    rig: Rig,
+    store: Store,
+}
+
+impl Node {
+    fn boot_on(seed: u64, store: Store, now: u32) -> (Box<Self>, BootReport) {
+        Self::boot_epoch(seed, store, now, 0)
+    }
+
+    /// Boots with a nonzero `trusted` as a platform whose retained clock survived a warm reset would:
+    /// the replay floor is anchored to `T0_RTC` (zero: no anchor, no floor).
+    fn boot_epoch(seed: u64, mut store: Store, now: u32, trusted: u32) -> (Box<Self>, BootReport) {
+        let mut rig = Rig::new();
+        rig.clock.set(now);
+        rig.rtc = ManualRtc(T0_RTC);
+        rig.rng = XorShiftRng(seed);
+        let (mut role, rep) = {
+            let mut sys = rig.sys();
+            block_on(RepeaterRole::boot(
+                QueueRadio::new(),
+                &mut store,
+                &cfg(),
+                &mut sys,
+                &mut TestCrypto(XorShiftRng(seed)),
+            ))
+            .expect("boot")
+        };
+        if trusted != 0 {
+            role.trust_clock(T0_RTC, 0);
+        }
+        (Box::new(Self { role, rig, store }), rep)
+    }
+
+    fn new(seed: u64) -> Box<Self> {
+        Self::boot_on(seed, configured_store(), 0).0
+    }
+
+    fn step(&mut self, t: u32) -> Effects {
+        self.rig.clock.set(t);
+        let mut sys = self.rig.sys();
+        self.role.on_event(MeshEvent::TIMER, &mut sys)
+    }
+
+    fn pub_key(&self) -> Identity {
+        *self.role.identity()
+    }
+
+    fn radio(&mut self) -> &mut Rd {
+        self.role.mesh_mut().radio()
+    }
+}
+
+/// Nodes in a sim with directed links; every TX goes to the linked nodes at once.
+struct World {
+    nodes: Vec<Box<Node>>,
+    links: Vec<(usize, usize)>,
+    t: u32,
+    /// `(time, node, frame)` of every transmission.
+    air: Vec<(u32, usize, Vec<u8>)>,
+    /// Effects the nodes returned (`node`, effects) that were not empty.
+    fx: Vec<(usize, Effects)>,
+}
+
+impl World {
+    fn new(nodes: Vec<Box<Node>>) -> Self {
+        Self {
+            nodes,
+            links: Vec::new(),
+            t: 0,
+            air: Vec::new(),
+            fx: Vec::new(),
+        }
+    }
+
+    fn link_both(&mut self, a: usize, b: usize) {
+        self.links.push((a, b));
+        self.links.push((b, a));
+    }
+
+    fn inject(&mut self, node: usize, frame: &[u8]) {
+        assert!(self.nodes[node].radio().push_rx(frame, 32, -70));
+    }
+
+    fn tick(&mut self) {
+        self.t += 1;
+        for i in 0..self.nodes.len() {
+            let fx = self.nodes[i].step(self.t);
+            if !fx.is_none() {
+                self.fx.push((i, fx));
+            }
+            while let Some(f) = self.nodes[i].radio().tx_log.pop_front() {
+                let f: Vec<u8> = f.to_vec();
+                let to: Vec<usize> = self
+                    .links
+                    .iter()
+                    .filter(|l| l.0 == i)
+                    .map(|l| l.1)
+                    .collect();
+                for j in to {
+                    self.nodes[j].radio().push_rx(&f, 32, -70);
+                }
+                self.air.push((self.t, i, f));
+            }
+        }
+    }
+
+    fn run(&mut self, ms: u32) {
+        for _ in 0..ms {
+            self.tick();
+        }
+    }
+
+    fn frames_from(&self, node: usize, from_t: u32) -> Vec<&(u32, usize, Vec<u8>)> {
+        self.air
+            .iter()
+            .filter(|a| a.1 == node && a.0 >= from_t)
+            .collect()
+    }
+
+    fn type_of(f: &[u8]) -> u8 {
+        (f[0] >> 2) & 0x0F
+    }
+}
+
+fn parse(frame: &[u8]) -> Packet {
+    let mut p = Packet::new();
+    p.read_from(frame).expect("valid frame");
+    p
+}
+
+fn build(route: u8, ty: u8, codes: Option<[u16; 2]>, path: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut p = Packet::new();
+    p.header = route | (ty << PH_TYPE_SHIFT);
+    if let Some(c) = codes {
+        p.transport_codes = c;
+    }
+    p.path_len = path.len() as u8;
+    p.path[..path.len()].copy_from_slice(path);
+    p.payload[..payload.len()].copy_from_slice(payload);
+    p.payload_len = payload.len() as u8;
+    let mut buf = [0u8; MAX_TRANS_UNIT];
+    let n = p.write_to(&mut buf);
+    buf[..n].to_vec()
+}
+
+fn signed_advert(id: &LocalIdentity, route: u8, path: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut app = [0u8; MAX_ADVERT_DATA_SIZE];
+    let n = AdvertDataBuilder::new(ADV_TYPE_REPEATER)
+        .name(name)
+        .encode_to(&mut app);
+    let ts = T0_RTC.to_le_bytes();
+    let mut msg = Vec::new();
+    msg.extend_from_slice(&id.identity().pub_key);
+    msg.extend_from_slice(&ts);
+    msg.extend_from_slice(&app[..n]);
+    let sig = id.sign(&msg);
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&id.identity().pub_key);
+    payload.extend_from_slice(&ts);
+    payload.extend_from_slice(&sig);
+    payload.extend_from_slice(&app[..n]);
+    build(route, PAYLOAD_TYPE_ADVERT, None, path, &payload)
+}
+
+/// A client with its own keys.
+struct Client {
+    id: LocalIdentity,
+}
+
+impl Client {
+    fn new(seed: u8) -> Self {
+        Self {
+            id: LocalIdentity::from_seed(&[seed; 32]),
+        }
+    }
+    fn pubk(&self) -> [u8; 32] {
+        self.id.identity().pub_key
+    }
+    fn secret(&self, rep: &Identity) -> [u8; 32] {
+        *self
+            .id
+            .shared_secret(&rep.pub_key)
+            .expect("curve key")
+            .as_bytes()
+    }
+    fn login(&self, rep: &Identity, ts: u32, pw: &[u8], route: u8) -> Vec<u8> {
+        let mut data = ts.to_le_bytes().to_vec();
+        data.extend_from_slice(pw);
+        data.push(0);
+        let mut payload = vec![rep.pub_key[0]];
+        payload.extend_from_slice(&self.pubk());
+        let mut ct = [0u8; 200];
+        let n = encrypt_then_mac(&self.secret(rep), &mut ct, &data);
+        payload.extend_from_slice(&ct[..n]);
+        build(route, PAYLOAD_TYPE_ANON_REQ, None, &[], &payload)
+    }
+    fn datagram(&self, rep: &Identity, ty: u8, plain: &[u8], route: u8) -> Vec<u8> {
+        let mut payload = vec![rep.pub_key[0], self.pubk()[0]];
+        let mut ct = [0u8; 200];
+        let n = encrypt_then_mac(&self.secret(rep), &mut ct, plain);
+        payload.extend_from_slice(&ct[..n]);
+        build(route, ty, None, &[], &payload)
+    }
+    fn req(&self, rep: &Identity, ts: u32, body: &[u8]) -> Vec<u8> {
+        let mut plain = ts.to_le_bytes().to_vec();
+        plain.extend_from_slice(body);
+        self.datagram(rep, PAYLOAD_TYPE_REQ, &plain, ROUTE_TYPE_DIRECT)
+    }
+    fn txt(&self, rep: &Identity, ts: u32, flags: u8, text: &str) -> Vec<u8> {
+        let mut plain = ts.to_le_bytes().to_vec();
+        plain.push(flags << 2);
+        plain.extend_from_slice(text.as_bytes());
+        self.datagram(rep, PAYLOAD_TYPE_TXT_MSG, &plain, ROUTE_TYPE_DIRECT)
+    }
+    /// Decrypts a reply (RESPONSE, TXT_MSG or the PATH return around one) from `rep`.
+    fn open(&self, rep: &Identity, frame: &[u8]) -> Option<Vec<u8>> {
+        let p = parse(frame);
+        let ty = p.payload_type();
+        if !matches!(
+            ty,
+            PAYLOAD_TYPE_RESPONSE | PAYLOAD_TYPE_TXT_MSG | PAYLOAD_TYPE_PATH
+        ) || p.payload[0] != self.pubk()[0]
+            || p.payload[1] != rep.pub_key[0]
+        {
+            return None;
+        }
+        let mut out = [0u8; MAX_PACKET_PAYLOAD];
+        let n = mac_then_decrypt(
+            &self.secret(rep),
+            &mut out,
+            &p.payload[2..usize::from(p.payload_len)],
+        )?;
+        let d = &out[..n];
+        if ty == PAYLOAD_TYPE_PATH {
+            let bl = usize::from(d[0] & 63) * (usize::from(d[0] >> 6) + 1);
+            Some(d[2 + bl..].to_vec())
+        } else {
+            Some(d.to_vec())
+        }
+    }
+}
+
+fn replies_to(w: &World, node: usize, c: &Client, from_t: u32) -> Vec<(u32, Vec<u8>)> {
+    let rep = w.nodes[node].pub_key();
+    w.frames_from(node, from_t)
+        .into_iter()
+        .filter_map(|a| c.open(&rep, &a.2).map(|d| (a.0, d)))
+        .collect()
+}
+
+fn admin_login(w: &mut World, node: usize, c: &Client, ts: u32) {
+    let rep = w.nodes[node].pub_key();
+    w.inject(node, &c.login(&rep, ts, b"password", ROUTE_TYPE_DIRECT));
+    w.run(400);
+}
+
+fn console(w: &mut World, node: usize, line: &str) -> std::string::String {
+    let before = w.nodes[node].rig.console.output.len();
+    w.nodes[node].rig.console.push_input(line.as_bytes());
+    w.nodes[node].rig.console.push_input(b"\r");
+    w.run(2);
+    let out = w.nodes[node].rig.console.output_str();
+    std::string::ToString::to_string(&out[before..])
+}
+
+// ---------------------------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn boot_generates_identity_saves_it_and_reloads_the_same_one() {
+    let (mut n, rep) = Node::boot_on(11, Store::new(), 0);
+    assert_eq!(rep.identity, IdentitySource::Generated);
+    let key = n.pub_key();
+    assert!(key.pub_key[0] != 0x00 && key.pub_key[0] != 0xFF);
+    // Reboot on the same storage.
+    let store = core::mem::take(&mut n.store);
+    let (n2, rep2) = Node::boot_on(99, store, 0);
+    assert_eq!(rep2.identity, IdentitySource::Loaded);
+    assert_eq!(n2.pub_key(), key);
+}
+
+#[test]
+fn boot_names_the_node_applies_radio_and_arms_timers() {
+    let n = Node::new(5);
+    let name = crate::prefs::cstr_bytes(&n.role.prefs().node_name);
+    let k = n.pub_key().pub_key;
+    let want = std::format!("Repeater-{:02X}{:02X}{:02X}{:02X}", k[0], k[1], k[2], k[3]);
+    assert_eq!(core::str::from_utf8(name).unwrap(), want);
+    let cfg = n.rig.radio.modem_cfg.expect("modem set at boot");
+    assert_eq!((cfg.sf, cfg.cr), (7, 5));
+    assert_eq!(n.rig.radio.tx_dbm, Some(22));
+    let h = n.role.handler();
+    assert_eq!(h.next_flood_advert, Some(47 * 3600 * 1000));
+    assert_eq!(h.next_local_advert, None); // advert_interval 0
+    assert_eq!(h.initial_advert_at, Some(10_000));
+    // The earliest deadline is the poll or the first timer, never idle.
+    assert!(n.role.next_deadline(0).is_some());
+}
+
+#[test]
+fn boot_reports_prefs_and_surfaces_device_errors_only() {
+    let (n, rep) = Node::boot_on(3, Store::new(), 0);
+    assert_eq!(rep.prefs.source, crate::datastore::PrefsSource::Defaults);
+    drop(n);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Adverts and forwarding
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn initial_zero_hop_advert_is_heard_as_a_neighbour() {
+    let mut w = World::new(vec![Node::new(1), Node::new(2)]);
+    w.link_both(0, 1);
+    w.run(10_400);
+    assert!(
+        w.frames_from(0, 0).is_empty(),
+        "nothing before the 10 s timer + 500 ms"
+    );
+    w.run(1_200);
+    let f = w.frames_from(0, 0);
+    assert!(!f.is_empty());
+    let p = parse(&f[0].2);
+    assert_eq!(p.payload_type(), PAYLOAD_TYPE_ADVERT);
+    assert!(p.is_route_direct() && p.path_hash_count() == 0, "zero hop");
+    assert!(f[0].0 >= 10_500, "10 s + the 500 ms send delay");
+    let a = w.nodes[0].pub_key();
+    let b = &w.nodes[1];
+    assert!(
+        b.role
+            .handler()
+            .neighbours()
+            .iter()
+            .any(|n| n.pub_key == a.pub_key && n.heard_timestamp == T0_RTC),
+    );
+    let out = console(&mut w, 1, "neighbors");
+    let hex = std::format!(
+        "{:02X}{:02X}{:02X}{:02X}:",
+        a.pub_key[0],
+        a.pub_key[1],
+        a.pub_key[2],
+        a.pub_key[3]
+    );
+    assert!(out.contains(&hex), "{out:?}");
+}
+
+#[test]
+fn flood_is_forwarded_once_after_the_adaptive_delay() {
+    let ext = LocalIdentity::from_seed(&[40; 32]);
+    let mut w = World::new(vec![Node::new(1), Node::new(2)]);
+    w.link_both(0, 1);
+    let factor = w.nodes[0].role.policy().contention().flood_delay_factor();
+    let max = flood_jitter_max_ms(QueueRadio::<32>::AIRTIME_MS, factor);
+    let advert = signed_advert(&ext, ROUTE_TYPE_FLOOD, &[], b"ext");
+    w.run(5);
+    let t_in = w.t;
+    w.inject(0, &advert);
+    w.run(1_000);
+    let fw = w.frames_from(0, t_in);
+    assert_eq!(fw.len(), 1, "forwarded exactly once");
+    let dt = fw[0].0 - t_in;
+    assert!(
+        (20..=22 + max).contains(&dt),
+        "delay {dt} not in 20..={}",
+        20 + max
+    );
+    let p = parse(&fw[0].2);
+    assert!(p.is_route_flood());
+    assert_eq!(
+        &p.path[..p.path_byte_len()],
+        &[w.nodes[0].pub_key().pub_key[0]]
+    );
+    // B heard it and (as a repeater) forwards it too.
+    // A hearing the duplicate from B does not forward again.
+    w.run(2_000);
+    assert_eq!(w.frames_from(0, t_in).len(), 1);
+    // Heard with no hops, so the sender is a neighbour (a repeater advert).
+    assert!(
+        w.nodes[0]
+            .role
+            .handler()
+            .neighbours()
+            .iter()
+            .any(|n| n.pub_key == ext.identity().pub_key)
+    );
+}
+
+fn forwards(n: Box<Node>, frame: &[u8]) -> bool {
+    let mut w = World::new(vec![n]);
+    w.run(2);
+    w.inject(0, frame);
+    w.run(800);
+    !w.frames_from(0, 2).is_empty()
+}
+
+#[test]
+fn forwarding_rules() {
+    let ext = LocalIdentity::from_seed(&[41; 32]);
+    let flood = signed_advert(&ext, ROUTE_TYPE_FLOOD, &[], b"x");
+    assert!(forwards(Node::new(1), &flood));
+
+    // set repeat off
+    let mut n = Node::new(1);
+    n.role.zc.inner_mut().prefs.disable_fwd = 1;
+    assert!(!forwards(n, &flood));
+
+    // advert hop limit (default flood_max_advert 8): 8 hops are refused, 7 pass.
+    let eight = signed_advert(&ext, ROUTE_TYPE_FLOOD, &[1, 2, 3, 4, 5, 6, 7, 8], b"x");
+    let seven = signed_advert(&ext, ROUTE_TYPE_FLOOD, &[1, 2, 3, 4, 5, 6, 7], b"x");
+    assert!(!forwards(Node::new(1), &eight));
+    assert!(forwards(Node::new(1), &seven));
+
+    // loop detect (moderate): a 1-byte hash may appear once, not twice.
+    let me = Node::new(1).pub_key().pub_key[0];
+    let once = signed_advert(&ext, ROUTE_TYPE_FLOOD, &[9, me], b"x");
+    let twice = signed_advert(&ext, ROUTE_TYPE_FLOOD, &[me, 9, me], b"x");
+    assert!(forwards(Node::new(1), &once));
+    assert!(!forwards(Node::new(1), &twice));
+    let mut off = Node::new(1);
+    off.role.zc.inner_mut().prefs.loop_detect = 0;
+    assert!(forwards(off, &twice));
+
+    // wildcard denies un-scoped floods: not forwarded.
+    let mut deny = Node::new(1);
+    deny.role.zc.inner_mut().regions.map.wildcard_mut().flags |= REGION_DENY;
+    assert!(!forwards(deny, &flood));
+}
+
+const REGION_DENY: u8 = meshcore::region::REGION_DENY_FLOOD;
+
+#[test]
+fn transport_floods_follow_the_region_map() {
+    let ext = LocalIdentity::from_seed(&[42; 32]);
+    let mut w = World::new(vec![Node::new(1)]);
+    w.run(2);
+    // `region default #team` creates the region and makes it the default scope.
+    let out = console(&mut w, 0, "region default #team");
+    assert!(out.contains("default scope is now #team"), "{out:?}");
+    assert!(!w.nodes[0].role.handler().default_scope().is_null());
+    assert!(w.fx.iter().any(|f| f.1.save.contains(SaveMask::REGIONS)));
+
+    let key = TransportKey::from_name(b"#team");
+    let plain = parse(&signed_advert(&ext, ROUTE_TYPE_FLOOD, &[], b"x"));
+    let plain2 = parse(&signed_advert(&ext, ROUTE_TYPE_FLOOD, &[], b"y"));
+    let ok = build(
+        ROUTE_TYPE_TRANSPORT_FLOOD,
+        PAYLOAD_TYPE_ADVERT,
+        Some([key.calc_packet_code(&plain2), 0]),
+        &[],
+        &plain2.payload[..usize::from(plain2.payload_len)],
+    );
+    let bad = build(
+        ROUTE_TYPE_TRANSPORT_FLOOD,
+        PAYLOAD_TYPE_ADVERT,
+        Some([0x1234, 0]),
+        &[],
+        &plain.payload[..usize::from(plain.payload_len)],
+    );
+    let t = w.t;
+    w.inject(0, &bad);
+    w.run(800);
+    assert!(
+        w.frames_from(0, t).is_empty(),
+        "unknown transport code is not forwarded"
+    );
+    w.inject(0, &ok);
+    w.run(800);
+    assert_eq!(w.frames_from(0, t).len(), 1, "a known region is forwarded");
+
+    // The node's own flood advert carries the default scope's code.
+    let t = w.t;
+    let _ = console(&mut w, 0, "advert");
+    w.run(2_500);
+    let f = w.frames_from(0, t);
+    assert_eq!(f.len(), 1, "{:?}", w.air.len());
+    let p = parse(&f[0].2);
+    assert_eq!(p.route_type(), ROUTE_TYPE_TRANSPORT_FLOOD);
+    assert_eq!(p.transport_codes[0], key.calc_packet_code(&p));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Login, requests, remote CLI
+// ---------------------------------------------------------------------------------------------
+
+fn world_with_client() -> (World, Client) {
+    (World::new(vec![Node::new(7)]), Client::new(50))
+}
+
+#[test]
+fn login_admin_and_guest_and_wrong_password() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    w.run(2);
+
+    // Wrong password: no reply, nothing in the ACL.
+    let t = w.t;
+    w.inject(0, &c.login(&rep, 100, b"nope", ROUTE_TYPE_DIRECT));
+    w.run(500);
+    assert!(replies_to(&w, 0, &c, t).is_empty());
+    assert_eq!(w.nodes[0].role.handler().acl().len(), 0);
+
+    // Admin.
+    let t = w.t;
+    w.inject(0, &c.login(&rep, 101, b"password", ROUTE_TYPE_DIRECT));
+    w.run(500);
+    let r = replies_to(&w, 0, &c, t);
+    assert_eq!(r.len(), 1);
+    let (at, body) = &r[0];
+    assert!(
+        *at - t >= SERVER_RESPONSE_DELAY_MS,
+        "reply delay {}",
+        *at - t
+    );
+    assert_eq!(
+        (body[4], body[5], body[6], body[7], body[12]),
+        (0, 0, 1, PERM_ACL_ADMIN, 2)
+    );
+    assert!(
+        w.fx.iter().any(|f| f.1.save.contains(SaveMask::ACL)),
+        "an admin login flushes the ACL"
+    );
+    let acl = w.nodes[0].role.handler().acl();
+    assert_eq!(acl.len(), 1);
+    assert!(acl.get_client(&c.pubk()).unwrap().is_admin());
+
+    // Replay of the same timestamp: no reply.
+    let t = w.t;
+    w.inject(0, &c.login(&rep, 101, b"password", ROUTE_TYPE_DIRECT));
+    w.run(500);
+    assert!(replies_to(&w, 0, &c, t).is_empty());
+
+    // Guest: the default guest password is empty, which means open guest access.
+    let g = Client::new(51);
+    let t = w.t;
+    w.inject(0, &g.login(&rep, 5, b"", ROUTE_TYPE_DIRECT));
+    w.run(500);
+    let r = replies_to(&w, 0, &g, t);
+    assert_eq!(r.len(), 1);
+    assert_eq!((r[0].1[6], r[0].1[7]), (0, PERM_ACL_GUEST));
+}
+
+#[test]
+fn empty_admin_password_never_grants_admin() {
+    let (mut w, c) = world_with_client();
+    w.nodes[0].role.zc.inner_mut().prefs.password = [0; 16];
+    let rep = w.nodes[0].pub_key();
+    w.run(2);
+    let t = w.t;
+    w.inject(0, &c.login(&rep, 1, b"", ROUTE_TYPE_DIRECT));
+    w.run(500);
+    // The open guest password (empty) still lets a guest in, but never as admin.
+    let r = replies_to(&w, 0, &c, t);
+    assert_eq!(r.len(), 1);
+    assert_eq!((r[0].1[6], r[0].1[7]), (0, PERM_ACL_GUEST));
+    assert!(
+        !w.nodes[0]
+            .role
+            .handler()
+            .acl()
+            .get_client(&c.pubk())
+            .unwrap()
+            .is_admin()
+    );
+    // With both passwords empty, no password at all is an admin password either.
+    let c2 = Client::new(61);
+    w.nodes[0].role.zc.inner_mut().prefs.guest_password =
+        [b'g', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let t = w.t;
+    w.inject(0, &c2.login(&rep, 1, b"", ROUTE_TYPE_DIRECT));
+    w.run(500);
+    assert!(replies_to(&w, 0, &c2, t).is_empty());
+}
+
+#[test]
+fn login_over_a_flood_gets_a_path_return() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    w.run(2);
+    let t = w.t;
+    // A flood that already crossed one repeater (hash 0x77).
+    let mut f = c.login(&rep, 7, b"password", ROUTE_TYPE_FLOOD);
+    f = {
+        let p = parse(&f);
+        build(
+            ROUTE_TYPE_FLOOD,
+            PAYLOAD_TYPE_ANON_REQ,
+            None,
+            &[0x77],
+            &p.payload[..usize::from(p.payload_len)],
+        )
+    };
+    w.inject(0, &f);
+    w.run(600);
+    let out: Vec<_> = w
+        .frames_from(0, t)
+        .into_iter()
+        .filter(|a| World::type_of(&a.2) == PAYLOAD_TYPE_PATH)
+        .collect();
+    assert_eq!(out.len(), 1);
+    let body = c.open(&rep, &out[0].2).expect("decrypts");
+    assert_eq!(body[6], 1);
+}
+
+#[test]
+fn failed_logins_are_counted_over_the_limit_but_never_block_a_good_one() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    w.run(2);
+    for i in 0..6u32 {
+        w.inject(0, &c.login(&rep, 10 + i, b"bad", ROUTE_TYPE_DIRECT));
+        w.run(5);
+    }
+    // 4 per 180 s are allowed; the 5th and 6th are over the limit.
+    assert_eq!(w.nodes[0].role.handler().login_rate_limited(), 2);
+    let t = w.t;
+    admin_login(&mut w, 0, &c, 100);
+    assert_eq!(replies_to(&w, 0, &c, t).len(), 1);
+}
+
+#[test]
+fn request_status_acl_and_replay() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    w.run(2);
+    admin_login(&mut w, 0, &c, 100);
+
+    let t = w.t;
+    w.inject(0, &c.req(&rep, 200, &[0x01]));
+    w.run(500);
+    let r = replies_to(&w, 0, &c, t);
+    assert_eq!(r.len(), 1);
+    let b = &r[0].1;
+    assert_eq!(&b[..4], &200u32.to_le_bytes());
+    assert_eq!(
+        u16::from_le_bytes([b[4], b[5]]),
+        4000,
+        "battery from the board"
+    );
+    assert!(u32::from_le_bytes([b[24], b[25], b[26], b[27]]) <= 5); // sent_flood
+
+    // Same timestamp again: replay, no reply.
+    let t = w.t;
+    w.inject(0, &c.req(&rep, 200, &[0x01]));
+    w.run(500);
+    assert!(replies_to(&w, 0, &c, t).is_empty());
+
+    // Access list (admin only): one admin entry: 6 key bytes and the permissions.
+    let t = w.t;
+    w.inject(0, &c.req(&rep, 201, &[0x05, 0, 0]));
+    w.run(500);
+    let b = &replies_to(&w, 0, &c, t)[0].1;
+    assert_eq!(&b[4..10], &c.pubk()[..6]);
+    assert_eq!(b[10], PERM_ACL_ADMIN);
+
+    // Telemetry: voltage 4.00 V on channel 1 (LPP 116, 400 in 0.01 V).
+    let t = w.t;
+    w.inject(0, &c.req(&rep, 202, &[0x03, 0, 0, 0, 0]));
+    w.run(500);
+    let b = &replies_to(&w, 0, &c, t)[0].1;
+    assert_eq!(&b[4..8], &[1, LPP_VOLTAGE, 0x01, 0x90]);
+
+    // Owner info: version, name, owner info.
+    let t = w.t;
+    w.inject(0, &c.req(&rep, 203, &[0x07]));
+    w.run(500);
+    let b = &replies_to(&w, 0, &c, t)[0].1;
+    assert!(c_str(&b[4..]).starts_with(b"1.18.2-zephcore\nRepeater-"));
+}
+
+const LPP_VOLTAGE: u8 = meshcore::lpp::LPP_VOLTAGE;
+
+#[test]
+fn req_then_cli_in_one_poll_is_not_a_replay() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    w.run(2);
+    admin_login(&mut w, 0, &c, 100);
+    let t = w.t;
+    w.inject(0, &c.req(&rep, 600, &[0x01]));
+    w.inject(0, &c.txt(&rep, 601, TXT_TYPE_CLI_DATA, "board"));
+    w.run(3_000);
+    let r = replies_to(&w, 0, &c, t);
+    assert_eq!(r.len(), 2, "both the status reply and the CLI reply");
+    // The window still blocks an older request.
+    let t = w.t;
+    w.inject(0, &c.req(&rep, 600, &[0x03, 0, 0, 0, 0]));
+    w.run(1_000);
+    assert!(replies_to(&w, 0, &c, t).is_empty());
+}
+
+/// A random source that returns the same bytes every time (`lo`, `hi`, then zeros).
+struct Stuck(u16);
+impl Rng for Stuck {
+    fn fill_bytes(&mut self, d: &mut [u8]) {
+        d.fill(0);
+        d[..2].copy_from_slice(&self.0.to_le_bytes());
+    }
+}
+impl CryptoRng for Stuck {}
+
+/// A stuck source whose one key starts with a reserved hash byte.
+fn stuck_source() -> Stuck {
+    let v = (0..=u16::MAX)
+        .find(|&v| {
+            let mut s = [0u8; 32];
+            s[..2].copy_from_slice(&v.to_le_bytes());
+            matches!(LocalIdentity::from_seed(&s).identity().pub_key[0], 0 | 0xFF)
+        })
+        .expect("some 16-bit seed gives a reserved first byte");
+    Stuck(v)
+}
+
+#[test]
+fn identity_generation_gives_up_after_100_attempts() {
+    let mut tries = 0;
+    let r = generate_with(
+        &mut stuck_source(),
+        &mut LocalIdentity::generate,
+        &mut tries,
+    );
+    assert!(r.is_none());
+    assert_eq!(tries, 100);
+    // A working source stops at the first usable key.
+    let mut tries = 0;
+    assert!(
+        generate_with(
+            &mut TestCrypto(XorShiftRng(1)),
+            &mut LocalIdentity::generate,
+            &mut tries
+        )
+        .is_some()
+    );
+    assert!((1..100).contains(&tries));
+}
+
+#[test]
+fn boot_fails_when_the_random_source_is_stuck() {
+    let mut rig = Rig::new();
+    let mut store = Store::new();
+    let mut sys = rig.sys();
+    let r = block_on(RepeaterRole::<Rd>::boot(
+        QueueRadio::new(),
+        &mut store,
+        &cfg(),
+        &mut sys,
+        &mut stuck_source(),
+    ));
+    assert_eq!(r.err(), Some(crate::storage::StoreError::Io));
+}
+
+#[test]
+fn guest_may_query_status_but_not_the_acl_or_the_cli() {
+    let (mut w, _c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    let g = Client::new(60);
+    w.run(2);
+    w.inject(0, &g.login(&rep, 1, b"", ROUTE_TYPE_DIRECT));
+    w.run(400);
+    let t = w.t;
+    w.inject(0, &g.req(&rep, 2, &[0x01]));
+    w.run(500);
+    assert_eq!(
+        replies_to(&w, 0, &g, t).len(),
+        1,
+        "status is open to a guest"
+    );
+    let t = w.t;
+    w.inject(0, &g.req(&rep, 3, &[0x05, 0, 0]));
+    w.run(500);
+    assert!(
+        replies_to(&w, 0, &g, t).is_empty(),
+        "no ACL listing for a guest"
+    );
+    let t = w.t;
+    w.inject(0, &g.txt(&rep, 4, 1, "ver"));
+    w.run(1_000);
+    assert!(replies_to(&w, 0, &g, t).is_empty(), "no CLI for a guest");
+}
+
+#[test]
+fn remote_cli_round_trip_after_the_poll_with_the_reply_delay() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    w.run(2);
+    admin_login(&mut w, 0, &c, 100);
+    let t = w.t;
+    w.inject(0, &c.txt(&rep, 300, TXT_TYPE_CLI_DATA, "ver"));
+    w.run(1_000);
+    let r = replies_to(&w, 0, &c, t);
+    assert_eq!(r.len(), 1);
+    let (at, d) = &r[0];
+    assert!(*at - t >= CLI_REPLY_DELAY_MS, "reply after {} ms", *at - t);
+    assert_eq!(d[4], TXT_TYPE_CLI_DATA << 2);
+    assert_eq!(c_str(&d[5..]), b"1.18.2-zephcore (Build: 2026 Nov 24)");
+    assert_ne!(
+        &d[..4],
+        &300u32.to_le_bytes(),
+        "reply timestamp differs from the request's"
+    );
+
+    // A retry (same timestamp) is not run again.
+    let t = w.t;
+    w.inject(0, &c.txt(&rep, 300, TXT_TYPE_CLI_DATA, "ver"));
+    w.run(1_000);
+    assert!(replies_to(&w, 0, &c, t).is_empty());
+
+    // An older timestamp is a replay.
+    let t = w.t;
+    w.inject(0, &c.txt(&rep, 299, TXT_TYPE_CLI_DATA, "ver"));
+    w.run(1_000);
+    assert!(replies_to(&w, 0, &c, t).is_empty());
+
+    // Legacy plain text also gets an ACK 200 ms after, then the reply.
+    let t = w.t;
+    w.inject(0, &c.txt(&rep, 301, TXT_TYPE_PLAIN, "board"));
+    w.run(1_000);
+    let ack = w
+        .frames_from(0, t)
+        .into_iter()
+        .filter(|a| World::type_of(&a.2) == PAYLOAD_TYPE_ACK)
+        .count();
+    assert_eq!(ack, 1);
+    assert_eq!(
+        c_str(&replies_to(&w, 0, &c, t)[0].1[5..]),
+        b"Seeed Xiao nRF52840"
+    );
+}
+
+#[test]
+fn remote_cli_never_runs_local_only_commands_even_with_timestamp_zero() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    w.run(2);
+    admin_login(&mut w, 0, &c, 100);
+    for (ts, cmd) in [
+        (0u32, "get prv.key"),
+        (5, "get prv.key"),
+        (6, "get acl"),
+        (7, "erase"),
+    ] {
+        let t = w.t;
+        w.inject(0, &c.txt(&rep, ts, TXT_TYPE_CLI_DATA, cmd));
+        w.run(1_000);
+        for (_, d) in replies_to(&w, 0, &c, t) {
+            let text = c_str(&d[5..]);
+            assert!(text.len() < 64, "{cmd}: {:?}", core::str::from_utf8(text));
+        }
+    }
+    assert!(w.fx.iter().all(|f| !f.1.factory_reset), "no remote erase");
+}
+
+#[test]
+fn remote_cli_queue_holds_four() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    w.run(2);
+    admin_login(&mut w, 0, &c, 100);
+    let t = w.t;
+    for i in 0..6u32 {
+        let f = c.txt(&rep, 400 + i, TXT_TYPE_CLI_DATA, "board");
+        w.inject(0, &f);
+    }
+    w.run(2_000);
+    assert_eq!(replies_to(&w, 0, &c, t).len(), JOB_QUEUE_DEPTH);
+    // The two dropped ones did not advance the replay window: a resend with other text works
+    // (the identical packet is in the seen table).
+    let t = w.t;
+    w.inject(0, &c.txt(&rep, 404, TXT_TYPE_CLI_DATA, "ver"));
+    w.run(8_000);
+    assert_eq!(replies_to(&w, 0, &c, t).len(), 1);
+}
+
+#[test]
+fn setperm_remote_and_local_checks_the_key() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    w.run(2);
+    admin_login(&mut w, 0, &c, 100);
+    let other = Client::new(70);
+    let hex: std::string::String = other
+        .pubk()
+        .iter()
+        .map(|b| std::format!("{b:02x}"))
+        .collect();
+
+    let t = w.t;
+    w.inject(
+        0,
+        &c.txt(
+            &rep,
+            500,
+            TXT_TYPE_CLI_DATA,
+            &std::format!("setperm {hex} 2"),
+        ),
+    );
+    w.run(1_200);
+    let d = &replies_to(&w, 0, &c, t)[0].1;
+    assert_eq!(c_str(&d[5..]), b"OK");
+    assert!(w.fx.iter().any(|f| f.1.save.contains(SaveMask::ACL)));
+    let e = w.nodes[0]
+        .role
+        .handler()
+        .acl()
+        .get_client(&other.pubk())
+        .unwrap();
+    assert_eq!(e.permissions, 2);
+
+    // A key that is not a curve point is refused (decision 33).
+    let bad = (0u8..=255)
+        .map(|b| {
+            let mut k = [0u8; 32];
+            k[0] = b;
+            k[31] = 0x02;
+            k
+        })
+        .find(|k| {
+            LocalIdentity::from_seed(&[1; 32])
+                .shared_secret(k)
+                .is_none()
+        })
+        .expect("an off-curve key");
+    let hex: std::string::String = bad.iter().map(|b| std::format!("{b:02x}")).collect();
+    let out = console(&mut w, 0, &std::format!("setperm {hex} 2"));
+    assert!(out.contains("Err - invalid params"), "{out:?}");
+    assert!(w.nodes[0].role.handler().acl().get_client(&bad).is_none());
+
+    // Local app format: perms first; guest permissions delete the entry.
+    let hex: std::string::String = other
+        .pubk()
+        .iter()
+        .map(|b| std::format!("{b:02x}"))
+        .collect();
+    let out = console(&mut w, 0, &std::format!("setperm 0 {hex}"));
+    assert!(out.contains("-> OK"), "{out:?}");
+    assert!(
+        w.nodes[0]
+            .role
+            .handler()
+            .acl()
+            .get_client(&other.pubk())
+            .is_none()
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Persistence
+// ---------------------------------------------------------------------------------------------
+
+fn drive(node: Box<Node>, ev: u32) -> (Box<Driver<RepeaterRole<Rd>>>, Box<Rig>, Store, Step) {
+    let Node {
+        role,
+        rig,
+        mut store,
+    } = *node;
+    let mut rig = Box::new(rig);
+    let mut d = Box::new(Driver::new(role));
+    rig.clock.set(ev);
+    let step = {
+        let mut sys = rig.sys();
+        d.step(MeshEvent::TIMER, &mut sys)
+    };
+    let _ = &mut store;
+    (d, rig, store, step)
+}
+
+#[test]
+fn acl_and_regions_survive_a_reboot_from_storage() {
+    let (mut w, c) = world_with_client();
+    w.run(2);
+    admin_login(&mut w, 0, &c, 100);
+    let _ = console(&mut w, 0, "region default #team");
+    let key = w.nodes[0].pub_key();
+
+    // Save what the role asked for, as the platform does.
+    let mut node = w.nodes.pop().unwrap();
+    let fx_save = w.fx.iter().fold(SaveMask::NONE, |m, f| m | f.1.save);
+    assert!(fx_save.contains(SaveMask::ACL | SaveMask::REGIONS));
+    let step = Step {
+        save: fx_save,
+        ..Step::default()
+    };
+    let rep = block_on(perform(&mut node.role, &step, &mut node.store));
+    assert_eq!(rep.save, Ok(()));
+
+    // "Halt": rebuild from the storage alone.
+    let store = core::mem::take(&mut node.store);
+    let (n2, boot) = Node::boot_on(1234, store, 0);
+    assert_eq!(boot.identity, IdentitySource::Loaded);
+    assert_eq!(n2.pub_key(), key);
+    let acl = n2.role.handler().acl();
+    assert_eq!(acl.len(), 1);
+    let e = acl.get_client(&c.pubk()).unwrap();
+    assert!(e.is_admin());
+    assert_ne!(e.shared_secret, [0; 32], "secret recomputed on load");
+    assert_eq!(
+        e.last_timestamp, 100,
+        "the replay window comes back from the sidecar"
+    );
+    assert!(!n2.role.handler().default_scope().is_null());
+
+    // The restored admin can run a request without logging in again.
+    let mut w2 = World::new(vec![n2]);
+    w2.run(2);
+    let t = w2.t;
+    w2.inject(0, &c.req(&key, 101, &[0x01]));
+    w2.run(500);
+    assert_eq!(replies_to(&w2, 0, &c, t).len(), 1);
+}
+
+#[test]
+fn driver_halt_and_set_prv_key_persists_on_identity_mask() {
+    let mut w = World::new(vec![Node::new(9)]);
+    w.run(2);
+    let old = w.nodes[0].pub_key();
+    // A valid new key: `set prv.key <128 hex>` takes the 64-byte private key.
+    let new_id = LocalIdentity::from_seed(&[77; 32]);
+    let exp = new_id.export();
+    let hex: std::string::String = exp[..64].iter().map(|b| std::format!("{b:02x}")).collect();
+    let out = console(&mut w, 0, &std::format!("set prv.key {hex}"));
+    assert!(out.contains("-> OK"), "{out:?}");
+    assert!(w.fx.iter().any(|f| f.1.save.contains(SaveMask::IDENTITY)));
+    // The running identity does not change until the reboot.
+    assert_eq!(w.nodes[0].pub_key(), old);
+
+    let mut node = w.nodes.pop().unwrap();
+    let step = Step {
+        save: SaveMask::IDENTITY,
+        ..Step::default()
+    };
+    assert_eq!(
+        block_on(perform(&mut node.role, &step, &mut node.store)).save,
+        Ok(())
+    );
+    let store = core::mem::take(&mut node.store);
+    assert!(
+        node.role.handler().staged_identity.is_none(),
+        "staged key wiped once saved"
+    );
+    let (n2, _) = Node::boot_on(5, store, 0);
+    assert_eq!(n2.pub_key(), *new_id.identity());
+}
+
+#[test]
+fn reboot_request_goes_to_the_driver_with_the_delay() {
+    let mut n = Node::new(3);
+    n.rig.console.push_input(b"reboot\r");
+    let (mut d, mut rig, _store, step) = drive(n, 5);
+    assert_eq!(step.halt, None);
+    assert!(d.next_wake(5).is_some());
+    rig.clock.set(5 + crate::role::REBOOT_DELAY_MS);
+    let step = {
+        let mut sys = rig.sys();
+        d.step(MeshEvent::TIMER, &mut sys)
+    };
+    assert!(matches!(step.halt, Some(crate::role::Halt::Reboot(_))));
+}
+
+#[test]
+fn persist_reports_failed_stores_and_keeps_going() {
+    use crate::storage::StoreError;
+    let mut n = Node::new(3);
+    // Full storage: 1 file slot only.
+    let mut tiny = RamStorage::<1, 64>::new();
+    let r = block_on(Persist::save(
+        &mut n.role,
+        SaveMask::PREFS | SaveMask::ACL | SaveMask::BONDS,
+        &mut tiny,
+    ));
+    let e = r.expect_err("prefs do not fit in 64 bytes");
+    assert!(e.failed.contains(SaveMask::PREFS));
+    assert!(!e.failed.contains(SaveMask::BONDS));
+    assert_eq!(e.error, StoreError::NoSpace);
+}
+
+// ---------------------------------------------------------------------------------------------
+// CLI host and console
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn console_echoes_and_prints_the_arrow_reply() {
+    let mut w = World::new(vec![Node::new(3)]);
+    w.run(2);
+    // Boot warned that the admin password is still the default (and did not print it).
+    assert_eq!(
+        w.nodes[0].rig.console.output_str(),
+        "WARNING: the admin password is the default; change it with: password <new>\r\n"
+    );
+    w.nodes[0].rig.console.output.clear();
+    w.nodes[0].rig.console.push_input(b"ver\r");
+    w.run(2);
+    assert_eq!(
+        w.nodes[0].rig.console.output_str(),
+        "ver\r\n  -> 1.18.2-zephcore (Build: 2026 Nov 24)\r\n"
+    );
+}
+
+#[test]
+fn clock_set_moves_the_rtc_and_prefs_changes_ask_for_a_save() {
+    let mut w = World::new(vec![Node::new(3)]);
+    w.run(2);
+    let out = console(&mut w, 0, "time 1800000000");
+    assert!(out.contains("-> OK"), "{out:?}");
+    assert_eq!(w.nodes[0].rig.rtc.0, 1_800_000_000);
+    let _ = console(&mut w, 0, "set name Hill");
+    assert!(w.fx.iter().any(|f| f.1.save.contains(SaveMask::PREFS)));
+    assert_eq!(
+        crate::prefs::cstr_bytes(&w.nodes[0].role.prefs().node_name),
+        b"Hill"
+    );
+}
+
+#[test]
+fn advert_command_sends_a_flood_advert_and_get_acl_prints_to_the_console() {
+    let mut w = World::new(vec![Node::new(3)]);
+    w.run(2);
+    let t = w.t;
+    let _ = console(&mut w, 0, "advert.zerohop");
+    w.run(2_500);
+    let f = w.frames_from(0, t);
+    assert_eq!(f.len(), 1);
+    assert!(parse(&f[0].2).is_route_direct());
+    let c = Client::new(80);
+    admin_login(&mut w, 0, &c, 100);
+    let out = console(&mut w, 0, "get acl");
+    assert!(out.contains("ACL:\r\n03 "), "{out:?}");
+}
+
+#[test]
+fn discover_neighbors_sends_a_control_request_and_collects_answers() {
+    let mut w = World::new(vec![Node::new(1), Node::new(2)]);
+    w.link_both(0, 1);
+    w.run(2);
+    // A neighbour table entry is only made from the answer, so the table starts empty.
+    assert!(
+        w.nodes[0]
+            .role
+            .handler()
+            .neighbours()
+            .iter()
+            .all(|n| n.heard_timestamp == 0)
+    );
+    let out = console(&mut w, 0, "discover.neighbors");
+    assert!(out.contains("OK - Discover sent"), "{out:?}");
+    w.run(2_000);
+    let b = w.nodes[1].pub_key();
+    assert!(
+        w.nodes[0]
+            .role
+            .handler()
+            .neighbours()
+            .iter()
+            .any(|n| n.pub_key == b.pub_key),
+        "answered with the widened random delay"
+    );
+}
+
+#[test]
+fn tempradio_applies_after_two_seconds_and_reverts() {
+    let mut w = World::new(vec![Node::new(1)]);
+    w.run(2);
+    let before = w.nodes[0].rig.radio.modem_sets;
+    let out = console(&mut w, 0, "tempradio 869.525,250,11,5,1");
+    assert!(out.contains("-> OK"), "{out:?}");
+    w.run(1_900);
+    assert_eq!(w.nodes[0].rig.radio.modem_sets, before);
+    w.run(200);
+    assert_eq!(w.nodes[0].rig.radio.modem_sets, before + 1);
+    assert_eq!(w.nodes[0].rig.radio.modem_cfg.unwrap().sf, 11);
+    w.run(60_000);
+    assert_eq!(w.nodes[0].rig.radio.modem_sets, before + 2);
+    assert_eq!(w.nodes[0].rig.radio.modem_cfg.unwrap().sf, 7);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Policy: duty cycle and LBT
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn duty_cycle_follows_prefs_immediately() {
+    use meshcore::dispatcher::DutyCycle;
+    use meshcore::mesh::MeshHandler;
+    let mut w = World::new(vec![Node::new(1)]);
+    w.run(2);
+    let pct = |w: &World| match w.nodes[0].role.policy().duty_cycle() {
+        DutyCycle::Percent { pct, admin_exempt } => {
+            assert!(admin_exempt);
+            pct
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(pct(&w), 10); // airtime factor 9
+    let _ = console(&mut w, 0, "set af 1");
+    assert_eq!(pct(&w), 50);
+    assert_eq!(w.nodes[0].role.policy().duty_cycle_window_ms(), 3_600_000);
+}
+
+#[test]
+fn lbt_refusal_requeues_and_the_frame_goes_out() {
+    let ext = LocalIdentity::from_seed(&[43; 32]);
+    let mut w = World::new(vec![Node::new(1)]);
+    w.run(2);
+    w.nodes[0].radio().lbt_refuse = 2;
+    let t = w.t;
+    w.inject(0, &signed_advert(&ext, ROUTE_TYPE_FLOOD, &[], b"x"));
+    w.run(5_000);
+    assert_eq!(
+        w.frames_from(0, t).len(),
+        1,
+        "requeued after each refusal, then sent"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Catalog ports
+// ---------------------------------------------------------------------------------------------
+
+/// UNIT-POLICY-001.
+#[test]
+fn unit_policy_001_reply_routes_and_scopes() {
+    use ReplyRoute::*;
+    use ScopeChoice as S;
+    let routes = [
+        Flood,
+        DirectOutPath,
+        DirectSupplied,
+        DirectSupplied,
+        PathReturn,
+        PathReturn,
+        PathReturn,
+        PathReturn,
+    ];
+    let scopes = [
+        S::None,
+        S::Default,
+        S::None,
+        S::None,
+        S::Request,
+        S::Request,
+        S::Request,
+        S::Request,
+    ];
+    for bits in 0..8u8 {
+        let (a, b, c) = (bits & 4 != 0, bits & 2 != 0, bits & 1 != 0);
+        assert_eq!(choose_reply_route(a, b, c), routes[usize::from(bits)]);
+        assert_eq!(choose_reply_scope(a, b, c), scopes[usize::from(bits)]);
+    }
+}
+
+/// UNIT-POLICY-002.
+#[test]
+fn unit_policy_002_hop_limit_boundaries() {
+    let mut p = Packet::new();
+    p.transport_codes = [0x1234, 0];
+    for route in [ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD] {
+        for ty in [PAYLOAD_TYPE_ADVERT, PAYLOAD_TYPE_TXT_MSG] {
+            p.header = route | (ty << PH_TYPE_SHIFT);
+            let limit = if ty == PAYLOAD_TYPE_ADVERT {
+                2
+            } else if route == ROUTE_TYPE_FLOOD {
+                3
+            } else {
+                5
+            };
+            for hops in 0..=6u8 {
+                p.path_len = (2 << 6) | hops; // 3-byte hashes
+                assert_eq!(
+                    hop_limit_exceeded(&p, 5, 3, 2),
+                    hops >= limit,
+                    "{route} {ty} {hops}"
+                );
+            }
+        }
+    }
+    p.header = ROUTE_TYPE_FLOOD;
+    p.path_len = 0;
+    assert!(hop_limit_exceeded(&p, 5, 0, 2));
+}
+
+/// UNIT-POLICY-003.
+#[test]
+fn unit_policy_003_code_zero_is_unscoped() {
+    let mut p = Packet::new();
+    p.transport_codes[1] = 0x5678;
+    for code in [0x0000u16, 0x0001, 0xFFFE] {
+        p.transport_codes[0] = code;
+        p.header = ROUTE_TYPE_TRANSPORT_FLOOD | (PAYLOAD_TYPE_TXT_MSG << PH_TYPE_SHIFT);
+        assert_eq!(is_unscoped_flood(&p), code == 0);
+        p.path_len = 3; // one-byte hashes, 3 hops
+        assert_eq!(hop_limit_exceeded(&p, 5, 3, 2), code == 0);
+        p.path_len = 0;
+        assert_eq!(hop_limit_exceeded(&p, 5, 0, 2), code == 0);
+        p.header = ROUTE_TYPE_TRANSPORT_DIRECT | (PAYLOAD_TYPE_TXT_MSG << PH_TYPE_SHIFT);
+        assert!(!is_unscoped_flood(&p));
+        p.header = ROUTE_TYPE_FLOOD | (PAYLOAD_TYPE_TXT_MSG << PH_TYPE_SHIFT);
+        assert!(is_unscoped_flood(&p));
+        p.header = ROUTE_TYPE_DIRECT | (PAYLOAD_TYPE_TXT_MSG << PH_TYPE_SHIFT);
+        assert!(!is_unscoped_flood(&p));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Replay protection across a reboot (P5 security review): the timestamp sidecar and the clock floor
+// ---------------------------------------------------------------------------------------------
+
+/// A trusted clock: the build is a day older than the RTC.
+const EPOCH_OK: u32 = T0_RTC - 86_400;
+
+/// Persists what a halt would, as the platform does, and boots a fresh node on the same storage.
+fn reboot(mut w: World, epoch: u32) -> World {
+    let mut node = w.nodes.pop().unwrap();
+    let step = Step {
+        save: SaveMask::ACL,
+        ..Step::default()
+    };
+    let rep = block_on(perform(&mut node.role, &step, &mut node.store));
+    assert_eq!(rep.save, Ok(()));
+    let store = core::mem::take(&mut node.store);
+    let mut w2 = World::new(vec![Node::boot_epoch(1234, store, 0, epoch).0]);
+    w2.run(2);
+    w2
+}
+
+fn answered(w: &mut World, c: &Client, ts: u32) -> bool {
+    let rep = w.nodes[0].pub_key();
+    let t = w.t;
+    w.inject(0, &c.req(&rep, ts, &[0x01]));
+    w.run(500);
+    !replies_to(w, 0, c, t).is_empty()
+}
+
+fn world_epoch(epoch: u32) -> (World, Client) {
+    let mut w = World::new(vec![Node::boot_epoch(1, Store::new(), 0, epoch).0]);
+    w.run(2);
+    (w, Client::new(50))
+}
+
+#[test]
+fn a_recorded_request_is_refused_after_a_reboot() {
+    let (mut w, c) = world_epoch(EPOCH_OK);
+    admin_login(&mut w, 0, &c, T0_RTC - 100);
+    assert!(answered(&mut w, &c, T0_RTC - 50));
+    let mut w2 = reboot(w, EPOCH_OK);
+    // The attacker replays the request recorded before the reboot: it is inside the clock floor,
+    // so only the sidecar stops it.
+    assert!(!answered(&mut w2, &c, T0_RTC - 50));
+    assert!(!answered(&mut w2, &c, T0_RTC - 80));
+    // A newer command from the legitimate admin is accepted.
+    assert!(answered(&mut w2, &c, T0_RTC - 49));
+}
+
+#[test]
+fn a_recorded_login_cannot_come_back_after_a_reboot() {
+    let (mut w, c) = world_epoch(EPOCH_OK);
+    let rep = w.nodes[0].pub_key();
+    let login = c.login(&rep, T0_RTC - 100, b"password", ROUTE_TYPE_DIRECT);
+    w.inject(0, &login);
+    w.run(400);
+    let mut w2 = reboot(w, EPOCH_OK);
+    let t = w2.t;
+    w2.inject(0, &login);
+    w2.run(400);
+    assert!(replies_to(&w2, 0, &c, t).is_empty(), "replayed login");
+}
+
+#[test]
+fn without_a_sidecar_the_clock_floor_still_refuses_old_commands() {
+    let (mut w, c) = world_epoch(EPOCH_OK);
+    admin_login(&mut w, 0, &c, T0_RTC - 100);
+    assert!(answered(&mut w, &c, T0_RTC - 50));
+    for damage in 0..3 {
+        let mut node = w.nodes.pop().unwrap();
+        let step = Step {
+            save: SaveMask::ACL,
+            ..Step::default()
+        };
+        assert_eq!(
+            block_on(perform(&mut node.role, &step, &mut node.store)).save,
+            Ok(())
+        );
+        let mut store = core::mem::take(&mut node.store);
+        match damage {
+            0 => block_on(crate::storage::Storage::remove(
+                &mut store,
+                "/repeater/acl_ts",
+            ))
+            .unwrap(),
+            1 => {
+                let mut f = store.get("/repeater/acl_ts").unwrap().to_vec();
+                f[8] ^= 0xFF; // damaged key bytes: the checksum fails
+                store.put("/repeater/acl_ts", &f).unwrap();
+            }
+            _ => store.put("/repeater/acl_ts", b"junk").unwrap(),
+        }
+        w = World::new(vec![Node::boot_epoch(1234, store, 0, EPOCH_OK).0]);
+        w.run(2);
+        // The ACL itself loaded, the timestamps start at 0: a command inside the window is
+        // accepted (the documented limit of a lost sidecar), one older than an hour is not.
+        assert_eq!(w.nodes[0].role.handler().acl().len(), 1, "damage {damage}");
+        assert!(!answered(&mut w, &c, T0_RTC - 3_700), "damage {damage}");
+        assert!(answered(&mut w, &c, T0_RTC - 60), "damage {damage}");
+    }
+}
+
+#[test]
+fn the_clock_floor_applies_only_when_the_rtc_is_trusted() {
+    // Trusted: a login and a command older than rtc - 3600 are refused.
+    let (mut w, c) = world_epoch(EPOCH_OK);
+    admin_login(&mut w, 0, &c, T0_RTC - 4_000);
+    let is_admin = |w: &World| {
+        let acl = w.nodes[0].role.handler().acl();
+        acl.get_client(&c.pubk()).is_some_and(|e| e.is_admin())
+    };
+    assert!(!is_admin(&w), "stale login");
+    assert!(!answered(&mut w, &c, T0_RTC - 3_900));
+    admin_login(&mut w, 0, &c, T0_RTC - 3_000);
+    assert!(is_admin(&w));
+    assert!(!answered(&mut w, &c, T0_RTC - 3_700));
+    assert!(answered(&mut w, &c, T0_RTC - 2_000));
+    // The remote CLI honours it too.
+    let rep = w.nodes[0].pub_key();
+    let t = w.t;
+    w.inject(0, &c.txt(&rep, T0_RTC - 1_500, TXT_TYPE_CLI_DATA, "ver"));
+    w.run(1_600);
+    assert_eq!(replies_to(&w, 0, &c, t).len(), 1);
+
+    // No build time known, or an RTC before the build: no floor (the old behaviour).
+    {
+        let epoch = 0;
+        let (mut w, c) = world_epoch(epoch);
+        admin_login(&mut w, 0, &c, 5);
+        assert_eq!(w.nodes[0].role.handler().acl().len(), 1, "epoch {epoch}");
+        assert!(answered(&mut w, &c, 6), "epoch {epoch}");
+    }
+}
+
+#[test]
+fn timestamps_are_flushed_after_ten_minutes_and_before_a_reboot() {
+    let (mut w, c) = world_epoch(EPOCH_OK);
+    admin_login(&mut w, 0, &c, T0_RTC - 100);
+    let asked = |w: &World| {
+        w.fx.iter()
+            .filter(|f| f.1.save.contains(SaveMask::ACL))
+            .count()
+    };
+    let after_login = asked(&w);
+    assert!(answered(&mut w, &c, T0_RTC - 50));
+    assert_eq!(asked(&w), after_login, "a request alone writes nothing yet");
+    // Just before 10 minutes after the first change nothing is asked, then the flush is.
+    w.t += 590_000;
+    w.run(5);
+    assert_eq!(asked(&w), after_login);
+    w.t += 10_000;
+    w.run(5);
+    assert_eq!(asked(&w), after_login + 1, "the lazy flush");
+    // Once written, more of the same does not repeat it until a timestamp moves again.
+    w.run(5);
+    assert_eq!(asked(&w), after_login + 1);
+    // Performing it clears the dirt; a reboot command then flushes again only if dirty.
+    let mut node = w.nodes.pop().unwrap();
+    let step = Step {
+        save: SaveMask::ACL,
+        ..Step::default()
+    };
+    assert_eq!(
+        block_on(perform(&mut node.role, &step, &mut node.store)).save,
+        Ok(())
+    );
+    w.nodes.push(node);
+    let before = asked(&w);
+    let t = w.t;
+    w.inject(
+        0,
+        &c.txt(
+            &w.nodes[0].pub_key(),
+            T0_RTC - 40,
+            TXT_TYPE_CLI_DATA,
+            "reboot",
+        ),
+    );
+    w.run(1_600);
+    let _ = t;
+    assert!(
+        asked(&w) > before,
+        "a deliberate reboot writes the timestamps first"
+    );
+    assert!(w.fx.iter().any(|f| f.1.reboot.is_some()));
+}
+
+#[test]
+fn a_mesh_time_step_a_year_ahead_does_not_lock_an_admin_out() {
+    let (mut w, c) = world_epoch(EPOCH_OK);
+    admin_login(&mut w, 0, &c, T0_RTC - 100);
+    assert!(answered(&mut w, &c, T0_RTC - 50));
+    // The mesh time sync (a neighbour's vote) steps the clock a year ahead: the floor stays on
+    // the trusted anchor, so the admin, whose own clock is right, still gets through.
+    w.nodes[0].rig.rtc.0 = T0_RTC + 365 * 86_400;
+    assert!(answered(&mut w, &c, T0_RTC - 40));
+    admin_login(&mut w, 0, &c, T0_RTC - 30);
+    assert!(answered(&mut w, &c, T0_RTC - 20));
+    // But a command from the far past is still refused.
+    assert!(!answered(&mut w, &c, T0_RTC - 4_000));
+}
+
+#[test]
+fn a_manual_time_set_anchors_the_floor_and_no_anchor_means_no_floor() {
+    let (mut w, c) = world_epoch(0);
+    // No anchor: an old login is accepted (only the sidecar protects).
+    admin_login(&mut w, 0, &c, 5);
+    assert!(answered(&mut w, &c, 6));
+    // An admin sets the time: from now on the floor follows it.
+    let out = console(&mut w, 0, &std::format!("time {}", T0_RTC + 1));
+    assert!(out.contains("-> OK"), "{out:?}");
+    assert!(!answered(&mut w, &c, T0_RTC - 4_000));
+    assert!(answered(&mut w, &c, T0_RTC - 100));
+}
+
+#[test]
+fn members_and_guests_with_skewed_clocks_still_log_in() {
+    let (mut w, c) = world_epoch(EPOCH_OK);
+    let rep = w.nodes[0].pub_key();
+    // The guest password is empty: an empty request is a guest login.
+    let t = w.t;
+    w.inject(0, &c.login(&rep, T0_RTC - 50_000, b"", ROUTE_TYPE_DIRECT));
+    w.run(400);
+    assert!(!replies_to(&w, 0, &c, t).is_empty(), "guest login");
+    // The same clock as an admin is refused.
+    let a = Client::new(51);
+    admin_login(&mut w, 0, &a, T0_RTC - 50_000);
+    let acl = w.nodes[0].role.handler().acl();
+    assert!(!acl.get_client(&a.pubk()).is_some_and(|e| e.is_admin()));
+}
+
+#[test]
+fn an_admin_cli_command_flushes_the_timestamps_at_once() {
+    let (mut w, c) = world_epoch(EPOCH_OK);
+    admin_login(&mut w, 0, &c, T0_RTC - 100);
+    let asked = |w: &World| {
+        w.fx.iter()
+            .filter(|f| f.1.save.contains(SaveMask::ACL))
+            .count()
+    };
+    let n = asked(&w);
+    let rep = w.nodes[0].pub_key();
+    w.inject(0, &c.txt(&rep, T0_RTC - 50, TXT_TYPE_CLI_DATA, "ver"));
+    w.run(1_000);
+    assert_eq!(asked(&w), n + 1, "written right after the command");
+}
+
+// ---------------------------------------------------------------------------------------------
+// GPS (D64)
+// ---------------------------------------------------------------------------------------------
+
+fn fake_gps(n: &mut Node) -> &crate::testkit::FakeGps {
+    n.rig.board.gps.get_or_insert_with(Default::default)
+}
+
+/// Runs one console line and returns its reply.
+fn cli(n: &mut Node, t: u32, line: &str) -> std::string::String {
+    let before = n.rig.console.output.len();
+    n.rig.console.push_input(line.as_bytes());
+    n.rig.console.push_input(b"\r");
+    n.step(t);
+    std::string::ToString::to_string(&n.rig.console.output_str()[before..])
+}
+
+#[test]
+fn gps_fix_sets_the_clock_and_reanchors_the_replay_floor() {
+    use crate::gps::GpsFix;
+    let gps_time = 1_795_000_000u32;
+    let mut n = Node::new(21);
+    fake_gps(&mut n).available.set(true);
+    // No trusted time yet: no floor.
+    assert_eq!(n.role.zc.inner_mut().anchor.floor(T0_RTC, 0), 0);
+    fake_gps(&mut n).fix.set(Some(GpsFix {
+        lat_ndeg: -33_854_666_667,
+        lon_ndeg: 151_209_300_000,
+        utc: Some(gps_time),
+        at_ms: 0,
+        sats: 9,
+        alt_cm: 0,
+    }));
+    n.step(2_000);
+    // The fix waited 2 s: the clock is `gps_time + 2`, and the floor is an hour behind it.
+    assert_eq!(n.rig.rtc.0, gps_time + 2);
+    assert_eq!(
+        n.role.zc.inner_mut().anchor.floor(gps_time + 2, 2_000),
+        gps_time + 2 - meshcore::acl::REPLAY_WINDOW_SECS
+    );
+    assert_eq!(n.role.zc.inner().live_lat, -33.854_666_667);
+    assert_eq!(n.role.zc.inner().live_lon, 151.209_300_000);
+
+    // GPS may step the clock back (existing clock rules): the floor follows it, not the old time.
+    n.rig.rtc = ManualRtc(gps_time + 50_000);
+    fake_gps(&mut n).fix.set(Some(GpsFix {
+        utc: Some(gps_time + 10),
+        at_ms: 3_000,
+        lat_ndeg: 1_000_000_000,
+        lon_ndeg: 1_000_000_000,
+        ..GpsFix::default()
+    }));
+    n.step(3_000);
+    assert_eq!(n.rig.rtc.0, gps_time + 10);
+    assert_eq!(
+        n.role.zc.inner_mut().anchor.floor(gps_time + 10, 3_000),
+        gps_time + 10 - meshcore::acl::REPLAY_WINDOW_SECS
+    );
+
+    // A fix with an implausible date (a receiver's power-on default) moves nothing but the
+    // position, and leaves the anchor alone.
+    let live = n.rig.rtc.0;
+    fake_gps(&mut n).fix.set(Some(GpsFix {
+        utc: Some(1_000_000_000),
+        at_ms: 4_000,
+        lat_ndeg: 2_000_000_000,
+        lon_ndeg: 2_000_000_000,
+        ..GpsFix::default()
+    }));
+    n.step(4_000);
+    assert_eq!(n.rig.rtc.0, live);
+    assert_eq!(n.role.zc.inner().live_lat, 2.0);
+}
+
+#[test]
+fn gps_commands_reach_the_receiver() {
+    use crate::cli::{GpsInfo, GpsState};
+    let mut n = Node::new(22);
+    // No receiver at all: the commands answer as without one.
+    assert!(cli(&mut n, 100, "gps").contains("Can't find GPS"));
+    assert!(cli(&mut n, 200, "gps on").contains("gps toggle not found"));
+
+    let g = fake_gps(&mut n);
+    g.available.set(true);
+    g.info.set(Some(GpsInfo {
+        state: GpsState::Acquiring,
+        satellites: 8,
+        last_fix_age_s: 3,
+        next_search_s: 0,
+        position_ndeg: Some((48_117_300_000, 11_516_666_667)),
+    }));
+    assert!(cli(&mut n, 300, "gps").contains("off"));
+    assert!(cli(&mut n, 400, "gps on").contains("ok"));
+    assert!(fake_gps(&mut n).enabled.get());
+    assert_eq!(n.role.zc.inner().prefs.gps_enabled, 1);
+    assert!(cli(&mut n, 500, "gps").contains("on, active, fix, 8 sats"));
+    assert!(cli(&mut n, 600, "gps sync").contains("ok"));
+    assert_eq!(fake_gps(&mut n).fresh.get(), 1);
+    // `gps setloc` copies the live position into the prefs.
+    assert!(cli(&mut n, 700, "gps setloc").contains("ok"));
+    let p = &n.role.zc.inner().prefs;
+    assert!((p.node_lat - 48.1173).abs() < 1e-9 && (p.node_lon - 11.516_666_667).abs() < 1e-9);
+    // `set gps duty` and `gps standby` reach it, `get gps duty` reads it back.
+    assert!(cli(&mut n, 800, "set gps duty 900").contains("900"));
+    assert_eq!(fake_gps(&mut n).interval.get(), 900);
+    assert!(cli(&mut n, 900, "get gps duty").contains("900"));
+    assert!(cli(&mut n, 1000, "set gps standby 120").contains("120"));
+    assert_eq!(fake_gps(&mut n).standby_max.get(), 120);
+    // `sensor get/set gps` is the same switch.
+    assert!(cli(&mut n, 1100, "sensor get gps").contains("1"));
+    assert!(cli(&mut n, 1200, "gps off").contains("ok"));
+    assert!(!fake_gps(&mut n).enabled.get());
+    assert_eq!(n.role.zc.inner().prefs.gps_enabled, 0);
+    assert!(cli(&mut n, 1300, "sensor get gps").contains("0"));
+    assert!(cli(&mut n, 1400, "gps diag").contains("req:0 en:1"));
+    // A receiver that was not found takes no commands.
+    fake_gps(&mut n).available.set(false);
+    assert!(cli(&mut n, 1500, "gps sync").contains("gps provider not found"));
+}
+
+#[test]
+fn gps_device_switch_is_saved_and_the_receiver_is_not_told_twice() {
+    let mut n = Node::new(23);
+    fake_gps(&mut n).available.set(true);
+    fake_gps(&mut n).toggle.set(Some(false));
+    n.role.zc.inner_mut().prefs.gps_enabled = 1;
+    let fx = n.step(100);
+    assert!(fx.save.contains(SaveMask::PREFS));
+    assert_eq!(n.role.zc.inner().prefs.gps_enabled, 0);
+    assert!(!n.step(200).save.contains(SaveMask::PREFS));
+}

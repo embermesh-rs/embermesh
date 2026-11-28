@@ -1,0 +1,15 @@
+//! Board modules: pin maps, `park()` and `SPEC`. The only code that names a board.
+
+// The nRF52840 boards.
+#[cfg(feature = "nrf52840")]
+pub mod heltec_t1;
+#[cfg(feature = "nrf52840")]
+pub mod lilygo_techo;
+#[cfg(feature = "nrf52840")]
+pub mod rak3401_1w;
+#[cfg(feature = "nrf52840")]
+pub mod xiao_nrf52840;
+
+// The nRF54L15 boards.
+#[cfg(feature = "nrf54l15")]
+pub mod xiao_nrf54l15;
