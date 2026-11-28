@@ -56,11 +56,11 @@ enum ZcKind {
 }
 
 /// `zc{}`: ZephCore's own settings; a common head, then the role's tail.
-struct Zc<'a>(&'a mut NodePrefs, ZcKind);
+struct Zc<'a>(&'a mut NodePrefs, ZcKind, bool);
 
 impl ConfigSchema for Zc<'_> {
     fn structure(&mut self, v: &mut dyn ConfigVisitor) {
-        let kind = self.1;
+        let (kind, saving) = (self.1, self.2);
         let p = &mut *self.0;
         v.def_u8("leds_off", &mut p.leds_disabled);
         v.def_u8("leds_radio", &mut p.leds_radio_mode);
@@ -92,6 +92,11 @@ impl ConfigSchema for Zc<'_> {
                 v.def_f32("adc_mult", &mut p.adc_multiplier);
                 v.def_u8("pwr_sav_en", &mut p.powersaving_enabled);
                 v.def_f32("og_home", &mut p.offgrid_home_freq);
+                // This port's own key, written only while the option is on so that a file with
+                // it off is byte-identical to ZephCore's; always read.
+                if !saving || p.msg_light != 0 {
+                    v.def_u8("msg_lt", &mut p.msg_light);
+                }
             }
             ZcKind::Server => {
                 v.def_f32("tz_offset", &mut p.tz_offset);
@@ -148,6 +153,8 @@ impl ConfigSchema for Wifi<'_> {
 struct Companion<'a> {
     p: &'a mut NodePrefs,
     repeat_disable: u8,
+    /// The schema writes the file (it reads it otherwise).
+    saving: bool,
 }
 
 impl ConfigSchema for Companion<'_> {
@@ -161,7 +168,7 @@ impl ConfigSchema for Companion<'_> {
         v.def_object("repeat", &mut RepeatDisable(&mut self.repeat_disable));
         v.def_object("comp", &mut Comp(&mut *p));
         v.def_object("wifi", &mut Wifi(&mut *p));
-        v.def_object("zc", &mut Zc(&mut *p, ZcKind::Companion));
+        v.def_object("zc", &mut Zc(&mut *p, ZcKind::Companion, self.saving));
     }
 }
 
@@ -218,7 +225,7 @@ impl ConfigSchema for Server<'_> {
         v.def_object("repeat", &mut Repeat(&mut *p));
         v.def_object("room", &mut Room(&mut *p));
         v.def_object("power", &mut Power(&mut *p));
-        v.def_object("zc", &mut Zc(&mut *p, ZcKind::Server));
+        v.def_object("zc", &mut Zc(&mut *p, ZcKind::Server, true));
     }
 }
 
@@ -237,6 +244,7 @@ pub fn companion_to_json<W: ConfigWrite + ?Sized>(
         &mut Companion {
             p: &mut copy,
             repeat_disable,
+            saving: true,
         },
         w,
     )
@@ -275,6 +283,7 @@ pub fn companion_from_json(
     let mut schema = Companion {
         repeat_disable: u8::from(t.client_repeat == 0),
         p: &mut t,
+        saving: false,
     };
     config::load(&mut schema, &mut data)?;
     let repeat_disable = schema.repeat_disable;
@@ -386,6 +395,38 @@ mod tests {
         assert_eq!(cstr_bytes(&q.default_scope_name), b"#hu");
         assert_eq!(q.default_scope_key[15], 16);
         assert_eq!(q.auto_shutdown_mv, 3300);
+    }
+
+    #[test]
+    fn msg_light_is_written_only_while_on_and_always_read() {
+        let mut p = sample();
+        assert_eq!(p.msg_light, 0);
+        assert!(
+            !companion_text(&p).contains("msg_lt"),
+            "off: ZephCore's bytes"
+        );
+        p.msg_light = 1;
+        let text = companion_text(&p);
+        assert!(text.ends_with(",msg_lt:1}}"), "{text}");
+        let mut q = companion_defaults();
+        load_companion(&mut q, &text).unwrap();
+        assert_eq!(q.msg_light, 1);
+        assert_eq!(companion_text(&q), text);
+        // Back off: the key leaves the file, and a file without it reads as off.
+        q.msg_light = 0;
+        let off = companion_text(&q);
+        assert!(!off.contains("msg_lt"));
+        load_companion(&mut q, &off).unwrap();
+        assert_eq!(q.msg_light, 0, "absent keeps the value in the struct (off)");
+        // Servers never carry it.
+        assert!(!server_text(&p).contains("msg_lt"));
+    }
+
+    #[test]
+    fn msg_light_off_sanitises_junk() {
+        let mut q = companion_defaults();
+        load_companion(&mut q, "{zc:{msg_lt:7}}").unwrap();
+        assert_eq!(q.msg_light, 0, "not a boolean: the default");
     }
 
     /// UNIT-PJSON-002

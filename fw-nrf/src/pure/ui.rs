@@ -280,6 +280,8 @@ pub struct Live {
     pub leds_off: bool,
     /// An advert was just sent (`true` = flood), shown for two seconds.
     pub advert_sent: Option<bool>,
+    /// "Light on message" was just switched (the new state), shown briefly.
+    pub msg_light: Option<bool>,
     /// A confirmation is pending.
     pub confirm: Confirm,
     /// The radio's transmit gate is closed (no preset configured, or a change awaits a reboot).
@@ -453,6 +455,20 @@ pub fn render(fb: &mut FrameBuf, info: &Info, live: &Live, pages: &[Page], idx: 
         let _ = write!(s, "PIN: {:06}", pin % 1_000_000);
         rowc(fb, 1, 3, &s, INFO);
         rowc(fb, 2, 3, "Enter it on the phone", DIM);
+        return;
+    }
+    if let Some(on) = live.msg_light {
+        rowc(
+            fb,
+            0,
+            1,
+            if on {
+                "Msg light: on"
+            } else {
+                "Msg light: off"
+            },
+            if on { OK } else { DIM },
+        );
         return;
     }
     match pages.get(idx).copied().unwrap_or(Page::Messages) {
@@ -993,6 +1009,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_msg_light_notice_replaces_the_page_and_differs_by_state() {
+        let (i, l) = (info(), live());
+        let draw = |l: &Live| {
+            let mut fb = FrameBuf::new();
+            render(&mut fb, &i, l, pages(true, true), 0);
+            fb
+        };
+        let on = Live {
+            msg_light: Some(true),
+            ..l.clone()
+        };
+        let off = Live {
+            msg_light: Some(false),
+            ..l.clone()
+        };
+        assert_ne!(draw(&l), draw(&on));
+        assert_ne!(draw(&on), draw(&off));
+        let f = |live: &Live| Frame {
+            idx: 0,
+            live: live.clone(),
+        };
+        assert!(needs_redraw(Some(&f(&l)), &f(&on)), "showing it redraws");
+        assert!(needs_redraw(Some(&f(&on)), &f(&l)), "hiding it redraws");
     }
 
     #[test]

@@ -90,8 +90,8 @@ pub static SPEC: BoardSpec = BoardSpec {
     // P1.10 held at reset as a DFU request, as on the T1.
     wake_button: Some(WakePin { port: 0, pin: 11 }),
     // SSD1681 1.54", 200x200, `rotation = <180>`. The ST7735 `panel` is unused by the e-paper
-    // driver (no window offsets or MADCTL). ZephCore's display auto-off is its UI
-    // default; the front light follows it.
+    // driver (no window offsets or MADCTL). The front light goes off after the display
+    // auto-off time (ZephCore's UI default).
     display: Some(DisplaySpec {
         panel: Panel {
             x_offset: 0,
@@ -108,6 +108,8 @@ pub static SPEC: BoardSpec = BoardSpec {
         prev_wakes_only: true,
         // No buzzer on the T-Echo (ZephCore board.conf: "no buzzer, e-ink device").
         buzzer: false,
+        // Messages redraw the e-paper without lighting it; the touch pad lights it.
+        manual_light: true,
     }),
     // `&reg1 { regulator-initial-mode = <NRF5X_REG_MODE_DCDC>; }` (lilygo_techo.dts).
     nrf_dcdc_reg1: true,

@@ -29,7 +29,8 @@ use embermesh::ext::battery_curve::BATTERY_CURVE_DEFAULT;
 use embermesh::role::MeshEvent;
 use embermesh::ui::{
     EV_ADVERT_FLOOD, EV_ADVERT_ZERO_HOP, EV_BLE_OFF, EV_BLE_ON, EV_BUZZER_OFF, EV_BUZZER_ON,
-    EV_GPS_OFF, EV_GPS_ON, EV_LEDS_OFF, EV_LEDS_ON, EV_OFFGRID_OFF, EV_OFFGRID_ON, MsgKind, UiSnap,
+    EV_GPS_OFF, EV_GPS_ON, EV_LEDS_OFF, EV_LEDS_ON, EV_MSG_LIGHT_OFF, EV_MSG_LIGHT_ON,
+    EV_OFFGRID_OFF, EV_OFFGRID_ON, MsgKind, UiSnap,
 };
 use heapless::{String, Vec};
 
@@ -39,8 +40,10 @@ use crate::chip::ssd1681::Ssd1681;
 use crate::chip::st7735::{Error, St7735};
 use crate::pure::blink::msg_flash_allowed;
 use crate::pure::epd_sched::FullSchedule;
+use crate::pure::light::{Cause, Light};
 use crate::pure::melody::{self, Note};
 use crate::pure::mono::{FrameBuf, HEIGHT, WIDTH};
+use crate::pure::redraw::Watch;
 use crate::pure::taps::{Btn, Gesture, Pad, Swallow};
 use crate::pure::theme;
 use crate::pure::ui::{self, Confirm, GpsControl, Info, Link, Live, NoGps, Page, RecentRow};
@@ -62,6 +65,8 @@ const CONFIRM_MS: u64 = 3000;
 const ADVERT_FLOOD_MS: u64 = CONFIRM_MS;
 /// How long "Sent!" stays on the advert page.
 const ADVERT_FEEDBACK_MS: u64 = 2000;
+/// How long "Msg light: on/off" stays up after the toggle.
+const MSG_LIGHT_NOTICE_MS: u64 = 2000;
 
 // --- the panel ------------------------------------------------------------------------------
 
@@ -152,10 +157,6 @@ type Lcd = St7735<Spim<'static>, Output<'static>>;
 /// The panel this build drives.
 #[cfg(feature = "epd")]
 type Lcd = Ssd1681<Spim<'static>, Output<'static>, Input<'static>>;
-
-/// A redraw with nothing else to show waits this long since the last one on a bistable panel
-/// (the clock and uptime change every minute; a refresh each time would only wear the panel).
-const QUIET_REDRAW: Duration = Duration::from_secs(60);
 
 // --- what the mesh loop publishes ----------------------------------------------------------
 
@@ -299,6 +300,8 @@ enum BtnEvent {
     Prev,
     /// The next-page button finished a gesture.
     Gesture(Gesture),
+    /// The previous-page button (the touch pad) was held for a long press.
+    PrevLong,
 }
 
 static BUTTON_EVENTS: Channel<CriticalSectionRawMutex, BtnEvent, 16> = Channel::new();
@@ -367,6 +370,10 @@ pub async fn button_task(
         }
         if s.prev && !prev_wakes_only {
             send(BtnEvent::Prev);
+        }
+        // Only where the second button has no other action (the T-Echo's touch pad).
+        if s.prev_long && prev_wakes_only {
+            send(BtnEvent::PrevLong);
         }
         let wait = pad.wait_ms(now);
         due = now.wrapping_add(wait);
@@ -544,8 +551,8 @@ fn set(pin: &mut Output<'static>, active_low: bool, on: bool) {
 /// Everything the task tracks between events.
 struct Ui {
     idx: usize,
-    on: bool,
-    off_at: Instant,
+    /// The front light (and, on a TFT, the screen).
+    light: Light,
     /// The action of the press that woke the screen or ended the splash, consumed.
     swallow: Swallow,
     confirm: (Confirm, Instant),
@@ -554,6 +561,8 @@ struct Ui {
     advert_sent: Option<(bool, Instant)>,
     buzzer_on: bool,
     leds_off: bool,
+    /// "Msg light: on/off" is shown until then.
+    msg_light_notice: Option<(bool, Instant)>,
 }
 
 /// The mesh loop's last publication (defaults before the first).
@@ -653,6 +662,7 @@ impl Ui {
             buzzer_on: self.buzzer_on,
             leds_off: self.leds_off,
             advert_sent: self.advert_sent.map(|(flood, _)| flood),
+            msg_light: self.msg_light_notice.map(|(on, _)| on),
             confirm: if self.confirm.0 != Confirm::None {
                 self.confirm.0
             } else {
@@ -676,7 +686,7 @@ impl Ui {
 }
 
 /// Runs the UI: splash and chime, then pages and buttons until power off. A bus failure leaves the
-/// panel unpowered. `buzzer_on` and `leds_off` are the prefs' state at boot.
+/// panel unpowered. `buzzer_on`, `leds_off` and `msg_light` are the prefs' state at boot.
 #[embassy_executor::task]
 pub async fn display_task(
     hw: DisplayHw,
@@ -685,6 +695,7 @@ pub async fn display_task(
     companion: bool,
     buzzer_on: bool,
     leds_off: bool,
+    msg_light: bool,
 ) {
     let DisplayHw {
         spi,
@@ -705,7 +716,7 @@ pub async fn display_task(
     } else {
         spim::Frequency::M8
     };
-    let bus = Spim::new_txonly(spi, DisplayIrqs, sck, mosi, cfg);
+    let mut bus = Spim::new_txonly(spi, DisplayIrqs, sck, mosi, cfg);
     #[cfg(not(feature = "epd"))]
     let mut lcd: Lcd = {
         let _ = (busy, spec.quarter_turn);
@@ -721,7 +732,7 @@ pub async fn display_task(
     };
     // No buzzer on the board: no startup chime or message melodies (the pin is not connected).
     let buzzer_on = buzzer_on && spec.buzzer;
-    let timeout = Duration::from_secs(u64::from(spec.backlight_timeout_s));
+    let timeout_ms = spec.backlight_timeout_s.saturating_mul(1000);
 
     if let Some(p) = power.as_mut() {
         set(p, spec.power_active_low, true);
@@ -739,7 +750,15 @@ pub async fn display_task(
         }
         return;
     }
-    set(&mut backlight, spec.backlight_active_low, true);
+    let ms = || Instant::now().as_millis() as u32;
+    let light = Light::boot(
+        spec.manual_light,
+        msg_light,
+        ms(),
+        SPLASH.as_millis() as u32 + timeout_ms,
+    );
+    // A manual light stays off at boot.
+    set(&mut backlight, spec.backlight_active_low, light.lit());
     if buzzer_on {
         play(&melody::STARTUP).await;
     }
@@ -748,23 +767,24 @@ pub async fn display_task(
     let pages = ui::pages(companion, spec.buzzer);
     let mut u = Ui {
         idx: 0,
-        on: true,
-        off_at: Instant::now() + SPLASH + timeout,
+        light,
         swallow: Swallow::new(),
         confirm: (Confirm::None, Instant::now()),
         advert_flood_until: None,
         advert_sent: None,
         buzzer_on,
         leds_off,
+        msg_light_notice: None,
     };
     // The splash stays up for its time unless a button is pressed.
     let mut splash_until = Some(Instant::now() + SPLASH);
     let mut drawn: Option<ui::Frame> = None;
-    // Something other than the clock tick asked for a redraw (bistable panels only redraw on that
-    // or once a minute).
+    // Something asked for a redraw. A bistable panel redraws only for a reason (a message, a
+    // button, a page change, a GPS fix, a pairing PIN, a battery move of 10 points), never on a
+    // timer: the clock and uptime catch up when it redraws for another reason.
     let mut forced = true;
-    let mut last_draw = Instant::now();
-    // When the e-paper's periodic full refresh may run (not while the user is paging).
+    let mut watch = Watch::new();
+    // When the e-paper's full refresh may run (not while the user is paging).
     let mut sched = FullSchedule::new();
     loop {
         let now = Instant::now();
@@ -772,26 +792,45 @@ pub async fn display_task(
         if splash_until.is_some_and(|t| now >= t) {
             splash_until = None;
         }
+        // A notice that runs out changes the picture, so it is a reason to redraw.
         if u.confirm.0 != Confirm::None && now >= u.confirm.1 {
             u.confirm.0 = Confirm::None;
+            forced = true;
         }
         if u.advert_sent.is_some_and(|(_, t)| now >= t) {
             u.advert_sent = None;
+            forced = true;
+        }
+        if u.msg_light_notice.is_some_and(|(_, t)| now >= t) {
+            u.msg_light_notice = None;
+            forced = true;
         }
         if u.advert_flood_until.is_some_and(|t| now >= t) {
             u.advert_flood_until = None;
         }
+        if Lcd::BISTABLE {
+            let (mv, pairing) = (
+                crate::board::battery_mv_cached(),
+                crate::BLE.pairing_active(now.as_millis() as u32),
+            );
+            let pct = (mv != 0).then(|| BATTERY_CURVE_DEFAULT.percent(mv));
+            forced |= watch.observe(pct, gps_status().fix, pairing);
+        }
         // A bistable panel keeps its picture, so it is redrawn with the light off too; but only
-        // for a reason, or once in `QUIET_REDRAW`.
-        // The periodic full refresh of a bistable panel: only once the buttons have been quiet
-        // (or the screen sleeps), so it never blinds the UI while somebody is paging.
+        // for a reason. Its full refresh (which clears the ghosts of the partial ones) is part of
+        // such a redraw, and only once the buttons have been quiet (a lit TFT-style screen that
+        // sleeps counts as quiet; a manual light does not mean idle), so it never blinds the UI
+        // while somebody is paging.
         let full_due = Lcd::BISTABLE
             && splash_until.is_none()
-            && sched.full_due(lcd.partials_since_full(), now.as_millis() as u32, !u.on);
-        let mut full_done = false;
-        let may_draw = (u.on || Lcd::BISTABLE)
+            && sched.full_due(
+                lcd.partials_since_full(),
+                now.as_millis() as u32,
+                !u.light.lit() && !u.light.manual(),
+            );
+        let may_draw = (u.light.lit() || Lcd::BISTABLE)
             && splash_until.is_none()
-            && (!Lcd::BISTABLE || forced || drawn.is_none() || now - last_draw >= QUIET_REDRAW);
+            && (!Lcd::BISTABLE || forced || drawn.is_none());
         if may_draw {
             let frame = ui::Frame {
                 idx: u.idx,
@@ -802,7 +841,6 @@ pub async fn display_task(
                 let t0 = Instant::now();
                 ui::render(&mut fb, &info, &frame.live, pages, u.idx);
                 let shown = if full_due {
-                    full_done = true;
                     lcd.show_all(&mut fb).await
                 } else {
                     lcd.present(&mut fb).await
@@ -811,25 +849,16 @@ pub async fn display_task(
                     log::warn!("display: bus error");
                 }
                 crate::btrace!("FLUSH end {} ms", t0.elapsed().as_millis());
+                watch.drawn((frame.live.battery_mv != 0).then_some(frame.live.battery_pct));
                 drawn = Some(frame);
-                last_draw = Instant::now();
             }
             forced = false;
         }
-        if full_due && !full_done {
-            // Nothing new to show: clear the ghosts of the last picture.
-            crate::btrace!("FLUSH idle full refresh");
-            if lcd.show_all(&mut fb).await.is_err() {
-                log::warn!("display: bus error");
-            }
-            last_draw = Instant::now();
-        }
-        if u.on && now >= u.off_at {
+        if u.light.tick(now.as_millis() as u32) {
             set(&mut backlight, spec.backlight_active_low, false);
             if lcd.idle().await.is_err() {
                 log::warn!("display: bus error going to sleep");
             }
-            u.on = false;
         }
 
         // Everything the buttons queued, in order: presses that arrived during a refresh are
@@ -861,8 +890,10 @@ pub async fn display_task(
                 .await
             }
             Either4::Third(kind) => {
+                // An incoming message redraws a bistable panel; it lights the front light only
+                // where the light follows the UI or "light on message" is on.
                 forced = true;
-                crate::btrace!("UI notify {:?} on={}", kind, u8::from(u.on));
+                crate::btrace!("UI notify {:?} on={}", kind, u8::from(u.light.lit()));
                 // A new message: buzz unless an app is there to receive it, and wake the screen
                 // (ZephCore only buzzes; the wake is this port's addition).
                 let connected = u.live(Instant::now()).link != Link::None;
@@ -877,10 +908,9 @@ pub async fn display_task(
                     })
                     .await;
                 }
-                if !u.on {
-                    wake(&mut lcd, &mut backlight, &spec, &mut u).await;
+                if u.light.event(Cause::Message, ms(), timeout_ms) {
+                    wake(&mut lcd, &mut backlight, &spec).await;
                 }
-                u.off_at = Instant::now() + timeout;
             }
         }
 
@@ -889,9 +919,13 @@ pub async fn display_task(
                 break;
             }
         }
-        if !batch.is_empty() {
+        // A bare touch of the light key only lights: nothing for the e-paper to redraw.
+        if batch
+            .iter()
+            .any(|e| !(spec.manual_light && matches!(e, BtnEvent::Press(Btn::Prev))))
+        {
             forced = true;
-            sched.activity(Instant::now().as_millis() as u32);
+            sched.activity(ms());
         }
 
         for ev in batch {
@@ -899,7 +933,7 @@ pub async fn display_task(
                 "UI deq {:?} q={} on={}",
                 ev,
                 BUTTON_EVENTS.len(),
-                u8::from(u.on)
+                u8::from(u.light.lit())
             );
             let mut gesture = None;
             let mut prev_pressed = false;
@@ -908,20 +942,36 @@ pub async fn display_task(
                 BtnEvent::Press(b) => woke_by_press = Some(b),
                 BtnEvent::Prev => prev_pressed = true,
                 BtnEvent::Gesture(g) => gesture = Some(g),
+                BtnEvent::PrevLong => {
+                    toggle_msg_light(&mut u);
+                    u.light.event(Cause::Button, ms(), timeout_ms);
+                    forced = true;
+                }
             }
-            let ms = || Instant::now().as_millis() as u32;
             if let Some(b) = woke_by_press {
-                u.off_at = Instant::now() + timeout;
+                // The light key lights; any other press only keeps a lit light on, unless the
+                // light follows the UI (then it lights too).
+                let cause = if spec.manual_light && b == Btn::Prev {
+                    Cause::Key
+                } else {
+                    Cause::Button
+                };
+                let lit_now = u.light.event(cause, ms(), timeout_ms);
+                if lit_now {
+                    wake(&mut lcd, &mut backlight, &spec).await;
+                }
                 if splash_until.take().is_some() {
                     // Any press ends the splash and is consumed (ZephCore: it opens the first page).
                     crate::btrace!("ACT end-splash, arm swallow {:?}", b);
                     u.swallow.arm(b, ms());
-                } else if !u.on {
+                } else if lit_now && !spec.manual_light {
+                    // The press that woke the screen only wakes it.
                     crate::btrace!("ACT wake, arm swallow {:?}", b);
-                    wake(&mut lcd, &mut backlight, &spec, &mut u).await;
                     u.swallow.arm(b, ms());
                 }
-                drawn = None;
+                if !(spec.manual_light && b == Btn::Prev) {
+                    drawn = None;
+                }
             }
             // The action of the press that woke the screen is consumed: only that button's, so a
             // quick press of the other button still acts; the mark expires, so a press that never
@@ -937,7 +987,7 @@ pub async fn display_task(
                 }
             }
             if let Some(g) = gesture {
-                u.off_at = Instant::now() + timeout;
+                u.light.event(Cause::Button, ms(), timeout_ms);
                 if u.swallow.take(Btn::Next, ms()) {
                     crate::btrace!("ACT {:?} SWALLOWED", g);
                 } else {
@@ -963,13 +1013,26 @@ pub async fn display_task(
     }
 }
 
-/// Wakes the panel: sleep out, display on, backlight on.
-async fn wake(lcd: &mut Lcd, backlight: &mut Output<'static>, spec: &DisplaySpec, u: &mut Ui) {
+/// Wakes the panel: sleep out, display on, backlight on. The light's state was set by the caller.
+async fn wake(lcd: &mut Lcd, backlight: &mut Output<'static>, spec: &DisplaySpec) {
     if lcd.resume().await.is_err() {
         log::warn!("display: bus error waking");
     }
     set(backlight, spec.backlight_active_low, true);
-    u.on = true;
+}
+
+/// Flips "light on message", saves it and shows the new state for a moment.
+fn toggle_msg_light(u: &mut Ui) {
+    let on = u.light.toggle_msg_light();
+    request(if on {
+        EV_MSG_LIGHT_ON
+    } else {
+        EV_MSG_LIGHT_OFF
+    });
+    u.msg_light_notice = Some((
+        on,
+        Instant::now() + Duration::from_millis(MSG_LIGHT_NOTICE_MS),
+    ));
 }
 
 async fn send_advert(u: &mut Ui, flood: bool, now: Instant) {
@@ -1106,8 +1169,10 @@ fn offgrid_press(u: &mut Ui, now: Instant) {
 /// the panel is put to sleep and its rail and backlight switched off, as for a user power-off. The
 /// e-paper keeps the picture. The mesh loop halts the chip once its own wait is over.
 async fn low_battery(u: &mut Ui, scr: &mut Screen<'_>) -> ! {
-    if !u.on {
-        wake(scr.lcd, scr.backlight, scr.spec, u).await;
+    // A bistable panel shows the notice on its own; a manual light stays off.
+    if !u.light.lit() && !scr.spec.manual_light {
+        u.light.force_on(Instant::now().as_millis() as u32, 0);
+        wake(scr.lcd, scr.backlight, scr.spec).await;
     }
     low_battery_notice(scr.fb);
     if scr.lcd.show_all(scr.fb).await.is_err() {

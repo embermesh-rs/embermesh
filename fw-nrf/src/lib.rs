@@ -975,11 +975,12 @@ where
         // ZephCore: `buzzer_quiet` 0 is audible.
         let buzzer_on = prefs.buzzer_quiet == 0;
         let leds_off = prefs.leds_disabled != 0;
+        let msg_light = prefs.msg_light != 0;
         let companion = kind == RoleKind::Companion;
         spawn!(
             spawner,
             "display",
-            display::display_task(hw, ds, info, companion, buzzer_on, leds_off)
+            display::display_task(hw, ds, info, companion, buzzer_on, leds_off, msg_light)
         );
         spawn!(spawner, "buzzer", display::buzzer_task());
         #[cfg(feature = "button-debug")]

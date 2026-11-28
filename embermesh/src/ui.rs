@@ -38,6 +38,10 @@ pub const EV_GPS_ON: MeshEvent = MeshEvent::role(13);
 pub const EV_OFFGRID_OFF: MeshEvent = MeshEvent::role(14);
 /// Enter off-grid mode (client repeat).
 pub const EV_OFFGRID_ON: MeshEvent = MeshEvent::role(15);
+/// Light the front light for an incoming message too (an e-paper board; persisted as `msg_lt`).
+pub const EV_MSG_LIGHT_ON: MeshEvent = MeshEvent::role(16);
+/// Leave the front light to the touch pad alone.
+pub const EV_MSG_LIGHT_OFF: MeshEvent = MeshEvent::role(17);
 
 /// How long a time source tag stays shown after the sync (ZephCore
 /// `CONFIG_ZEPHCORE_UI_TIME_SOURCE_FRESH_HOURS`, 12).
@@ -113,6 +117,12 @@ pub fn apply_prefs_events(ev: MeshEvent, p: &mut NodePrefs) -> bool {
     put(
         &mut p.gps_enabled,
         pick(ev, EV_GPS_ON, EV_GPS_OFF),
+        &mut changed,
+    );
+    // `msg_light` is "on": the opposite polarity, so the sides swap.
+    put(
+        &mut p.msg_light,
+        pick(ev, EV_MSG_LIGHT_ON, EV_MSG_LIGHT_OFF),
         &mut changed,
     );
     changed
@@ -347,6 +357,13 @@ mod tests {
         assert_eq!(p.gps_enabled, 1);
         assert!(apply_prefs_events(EV_GPS_OFF, &mut p));
         assert_eq!(p.gps_enabled, 0);
+
+        assert_eq!(p.msg_light, 0, "off by default");
+        assert!(apply_prefs_events(EV_MSG_LIGHT_ON, &mut p));
+        assert_eq!(p.msg_light, 1);
+        assert!(!apply_prefs_events(EV_MSG_LIGHT_ON, &mut p), "already on");
+        assert!(apply_prefs_events(EV_MSG_LIGHT_OFF, &mut p));
+        assert_eq!(p.msg_light, 0);
     }
 
     #[test]

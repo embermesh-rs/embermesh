@@ -97,6 +97,7 @@ pub static SPEC: BoardSpec = BoardSpec {
         quarter_turn: false,
         prev_wakes_only: false,
         buzzer: true,
+        manual_light: false,
     }),
     // `&reg1 { regulator-initial-mode = <NRF5X_REG_MODE_DCDC>; }` (heltec_t1_nrf52840.dts).
     nrf_dcdc_reg1: true,

@@ -102,9 +102,15 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
   bootloader as "enter DFU"). The UI has 13 pages (no WiFi page), shows the BLE PIN full-screen
   only while pairing, wakes the screen on a new message, shows UTC, and has no vibrate mode. A first long press on the Advert page sends zero-hop, and a second
   within 3 s also floods.
-- **LilyGo T-Echo**: e-paper redraws on an event or at most once a minute. Wake from power-off by
-  touching the pad, pressing reset or plugging in USB. No buzzer page. GPS standby is a full
-  power-off.
+- **LilyGo T-Echo**: the e-paper redraws only for a reason, never on a timer: an incoming message,
+  a button press, a page change, a GPS fix, a BLE pairing PIN, or a battery change of 10
+  percentage points or more since the last redraw. The clock and uptime show the time of the last
+  redraw and catch up at the next one. The full refresh that clears ghosts runs with a redraw once
+  16 partial refreshes have piled up and the buttons have been quiet for 5 s. The front light is
+  manual: touching the pad lights it for 10 s; boot and incoming messages do not. A long press
+  (1 s) on the pad toggles "light on incoming message" (off by default, shown as "Msg light:
+  on/off", kept across reboots; while on, `prefs.json` has `zc.msg_lt:1`, which stock ZephCore ignores (it keeps your other settings, and the toggle is off after a downgrade). Messages still redraw the screen either way. Wake from power-off by touching the pad,
+  pressing reset or plugging in USB. No buzzer page. GPS standby is a full power-off.
 - **XIAO nRF54L15**: flashed over SWD, no UF2. Uses all 256 KiB of RAM. The bond store is a raw
   area at `0x14A000`; ZephCore's `/lfs/settings` is left alone. Boot after `reboot`, a panic or a
   probe reset is about 3 s slower. Release companions use BLE only; the cable companion is in

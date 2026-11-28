@@ -181,6 +181,7 @@ pub struct NodePrefs {
     pub ble_disabled: u8,
     pub display_brightness: u8,
     pub wake_on_msg: u8,
+    pub msg_light: u8,
     pub screen_off_secs: u16,
     pub auto_shutdown_mv: u16,
     pub auto_shutdown_set: u8,
@@ -341,6 +342,7 @@ impl NodePrefs {
         ble_disabled: 0,
         display_brightness: 0,
         wake_on_msg: 0,
+        msg_light: 0,
         screen_off_secs: 0,
         auto_shutdown_mv: 0,
         auto_shutdown_set: 0,
@@ -423,6 +425,7 @@ impl NodePrefs {
             ble_disabled: 0,
             display_brightness: 0,
             wake_on_msg: 1,
+            msg_light: 0,
             screen_off_secs: 0,
             auto_shutdown_mv: build.auto_shutdown_mv,
             auto_shutdown_set: u8::from(build.auto_shutdown_mv > 0),
@@ -578,6 +581,7 @@ impl NodePrefs {
         self.rx_boost = sane_bool(self.rx_boost, 1);
         self.fem_rxgain = sane_bool(self.fem_rxgain, 1);
         self.wake_on_msg = sane_bool(self.wake_on_msg, 1);
+        self.msg_light = sane_bool(self.msg_light, 0);
         self.v_contact_enabled = sane_bool(self.v_contact_enabled, 1);
         self.ble_disabled = sane_bool(self.ble_disabled, 0);
 

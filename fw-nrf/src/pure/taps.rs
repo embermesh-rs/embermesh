@@ -246,6 +246,9 @@ pub struct Sample {
     pub prev: bool,
     /// A finished gesture of the next-page button.
     pub gesture: Option<Gesture>,
+    /// The previous-page button has been held for [`LONG_MS`] (once per hold, fired while still
+    /// held). The T-Echo's touch pad uses it; the T1 ignores it.
+    pub prev_long: bool,
 }
 
 /// Both buttons, each with its own debouncer; only the next-page button feeds the tap decoder.
@@ -257,6 +260,12 @@ pub struct Pad {
     next: Debounce,
     prev: Debounce,
     prev_last: Option<u32>,
+    /// When the current hold of the previous-page button began.
+    prev_hold: Option<u32>,
+    /// The hold has fired its long press.
+    prev_long_sent: bool,
+    /// When the previous-page button was last released (settled).
+    prev_released: Option<u32>,
 }
 
 impl Pad {
@@ -267,6 +276,9 @@ impl Pad {
             next: Debounce::new(),
             prev: Debounce::new(),
             prev_last: None,
+            prev_hold: None,
+            prev_long_sent: false,
+            prev_released: None,
         }
     }
 
@@ -281,21 +293,49 @@ impl Pad {
             Some((false, at)) => self.taps.release(at),
             None => {}
         }
-        if let Some((true, at)) = self.prev.feed(now, prev_low) {
-            let clear = self
-                .prev_last
-                .is_none_or(|t| at.wrapping_sub(t) >= PREV_LOCKOUT_MS);
-            if clear {
-                out.prev = true;
-                // The taps before this press are final now, so they act before it.
-                out.gesture = self.taps.flush();
+        match self.prev.feed(now, prev_low) {
+            Some((true, at)) => {
+                self.prev_down(at);
+                let clear = self
+                    .prev_last
+                    .is_none_or(|t| at.wrapping_sub(t) >= PREV_LOCKOUT_MS);
+                if clear {
+                    out.prev = true;
+                    // The taps before this press are final now, so they act before it.
+                    out.gesture = self.taps.flush();
+                }
+                self.prev_last = Some(at);
             }
-            self.prev_last = Some(at);
+            Some((false, at)) => self.prev_released = Some(at),
+            None => {}
+        }
+        let held_long = self.prev_hold.is_some_and(|t| {
+            let held = now.wrapping_sub(t);
+            held >= LONG_MS && (held as i32) >= 0
+        });
+        if self.prev.down() && held_long && !self.prev_long_sent {
+            self.prev_long_sent = true;
+            out.prev_long = true;
         }
         if out.gesture.is_none() {
             out.gesture = self.taps.poll(now);
         }
         out
+    }
+
+    /// The previous-page button settled down at `at`. A contact that opens mid-hold and closes
+    /// again within [`LONG_RELEASE_MS`] after a long press is the same hold: it must not fire a
+    /// second one.
+    fn prev_down(&mut self, at: u32) {
+        let same_hold = self.prev_long_sent
+            && self
+                .prev_released
+                .is_some_and(|r| at.wrapping_sub(r) < LONG_RELEASE_MS);
+        if !same_hold {
+            self.prev_hold = Some(at);
+            self.prev_long_sent = false;
+        }
+        self.prev_released = None;
     }
 
     /// The debounced states (next, prev).
@@ -833,5 +873,66 @@ mod tests {
         // A mark that is never used expires.
         s.arm(Btn::Next, 5000);
         assert!(!s.take(Btn::Next, 5000 + Swallow::MS));
+    }
+
+    /// Samples the pad every `SAMPLE_MS` over `[from, to]` with the pad held (`down`); the times at
+    /// which a previous-page long press fired.
+    fn prev_long_times(pad: &mut Pad, from: u32, to: u32, down: bool) -> std::vec::Vec<u32> {
+        (from..=to)
+            .step_by(SAMPLE_MS as usize)
+            .filter(|&t| pad.sample(t, false, down).prev_long)
+            .collect()
+    }
+
+    #[test]
+    fn a_held_prev_button_fires_one_long_press() {
+        let mut pad = Pad::new();
+        let fired = prev_long_times(&mut pad, 0, 3 * LONG_MS, true);
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert!(fired[0] >= LONG_MS && fired[0] <= LONG_MS + DEBOUNCE_MS + SAMPLE_MS);
+        // The release and the next hold fire again.
+        assert!(prev_long_times(&mut pad, 4000, 4400, false).is_empty());
+        assert_eq!(
+            prev_long_times(&mut pad, 4500, 4500 + 2 * LONG_MS, true).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_short_prev_press_is_not_a_long_press() {
+        let mut pad = Pad::new();
+        assert!(prev_long_times(&mut pad, 0, LONG_MS - 300, true).is_empty());
+        assert!(prev_long_times(&mut pad, LONG_MS - 296, 3000, false).is_empty());
+        // And it still counts as an ordinary press.
+        let mut pad = Pad::new();
+        assert!(pad.sample(0, false, true).prev || pad.sample(DEBOUNCE_MS, false, true).prev);
+    }
+
+    #[test]
+    fn a_dropout_after_the_long_press_is_the_same_hold() {
+        let mut pad = Pad::new();
+        let mut fired = prev_long_times(&mut pad, 0, LONG_MS + 100, true);
+        // The contact opens for 100 ms (under the long-release time) and closes again.
+        let t0 = LONG_MS + 104;
+        fired.extend(prev_long_times(&mut pad, t0, t0 + 100, false));
+        fired.extend(prev_long_times(&mut pad, t0 + 104, t0 + 3 * LONG_MS, true));
+        assert_eq!(fired.len(), 1, "{fired:?}");
+    }
+
+    #[test]
+    fn a_dropout_before_the_long_press_restarts_the_count() {
+        let mut pad = Pad::new();
+        let mut fired = prev_long_times(&mut pad, 0, 600, true);
+        fired.extend(prev_long_times(&mut pad, 604, 800, false));
+        fired.extend(prev_long_times(&mut pad, 804, 804 + LONG_MS - 100, true));
+        assert!(fired.is_empty(), "{fired:?}");
+    }
+
+    #[test]
+    fn the_next_button_never_fires_a_prev_long_press() {
+        let mut pad = Pad::new();
+        for t in (0..3000).step_by(SAMPLE_MS as usize) {
+            assert!(!pad.sample(t, true, false).prev_long);
+        }
     }
 }

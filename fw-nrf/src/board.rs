@@ -116,6 +116,11 @@ pub struct DisplaySpec {
     /// The board has a buzzer: without one the Buzzer page, the three-tap shortcut and the
     /// melodies are left out.
     pub buzzer: bool,
+    /// The front light is manual (a bistable panel): only the second button (the touch pad)
+    /// lights it, a message does so only if the user enabled "light on message" (a long press of
+    /// the second button toggles that), and boot does not. Otherwise the light follows every
+    /// wake of the UI.
+    pub manual_light: bool,
 }
 
 /// What a board is: names and capability values. Shared code branches on these only.
