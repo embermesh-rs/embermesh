@@ -717,6 +717,14 @@ pub async fn display_task(
         spim::Frequency::M8
     };
     let mut bus = Spim::new_txonly(spi, DisplayIrqs, sck, mosi, cfg);
+    // SPIM3 loses its ENABLE (it reads back 0, nothing writes it) the first time the CPU sleeps
+    // after the peripheral was enabled and before it has finished a transfer, unless USB is
+    // active. Measured on the Heltec T1 on battery: the rail settle and the reset pulse are awaits,
+    // so the panel's whole init then ran on a disabled SPIM and the screen stayed blank behind a
+    // lit backlight. Once one transfer has completed the enable holds for the run. So one byte goes
+    // out now, blocking (no sleep) and before any await; the chip select is still high (the board
+    // drives it high), so the panel ignores it.
+    let _ = bus.blocking_write(&[0]);
     #[cfg(not(feature = "epd"))]
     let mut lcd: Lcd = {
         let _ = (busy, spec.quarter_turn);
