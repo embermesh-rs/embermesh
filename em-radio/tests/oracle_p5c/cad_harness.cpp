@@ -5,7 +5,12 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
-#include "../../../../../zephcore/zephcore/adapters/radio/CadController.cpp"
+// The test passes -DCAD_CONTROLLER_CPP="<ZephCore tree>/zephcore/adapters/radio/CadController.cpp"
+// (ZEPHCORE_UPSTREAM, as for the other oracle tests); the default is the sibling checkout layout.
+#ifndef CAD_CONTROLLER_CPP
+#define CAD_CONTROLLER_CPP "../../../../../zephcore/zephcore/adapters/radio/CadController.cpp"
+#endif
+#include CAD_CONTROLLER_CPP
 
 using namespace mesh;
 

@@ -66,6 +66,10 @@ fn build(name: &str, extra: &[(&str, String)]) -> PathBuf {
         .arg(format!("-I{}", tmp.display()))
         .arg(format!("-I{}", h.join("stub").display()))
         .arg(format!("-I{}", zc().join("adapters/radio").display()))
+        .arg(format!(
+            "-DCAD_CONTROLLER_CPP=\"{}\"",
+            zc().join("adapters/radio/CadController.cpp").display()
+        ))
         .arg(h.join(format!("{name}.cpp")))
         .arg("-o")
         .arg(&exe)

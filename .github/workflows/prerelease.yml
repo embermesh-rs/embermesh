@@ -1,0 +1,79 @@
+name: Prerelease
+
+# A pre-release on command: Actions > Prerelease > Run workflow, on the branch named in
+# PRERELEASE_BRANCH below. It tags the branch's newest commit as v<version>-rc.<n> (see
+# .github/scripts/prepare-prerelease.sh), where <version> is the firmware version in
+# embermesh/src/version.rs, then starts the Release workflow on that tag, which builds and
+# publishes it as a GitHub pre-release. The branch itself isn't changed: the tag holds a commit of
+# its own.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Firmware version, like 1.18.0.1 (empty for the one in embermesh/src/version.rs; anything else is refused)
+        type: string
+        default: ""
+      ember_meshcore_ref:
+        description: ember-meshcore branch, tag or commit to build against (empty keeps .github/ember-meshcore-ref)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+# One at a time, so two don't take the same number.
+concurrency:
+  group: prerelease
+
+env:
+  # The branch pre-releases are made from: main until 1.18.0.1 is released, then dev.
+  PRERELEASE_BRANCH: main
+
+jobs:
+  tag:
+    name: Tag and release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Only from the pre-release branch
+        if: github.ref != format('refs/heads/{0}', env.PRERELEASE_BRANCH)
+        run: |
+          echo "::error::Run this on $PRERELEASE_BRANCH (Use workflow from: $PRERELEASE_BRANCH), not $GITHUB_REF_NAME"
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The tags, to number it and to find the previous one.
+          fetch-depth: 0
+
+      - name: Version and tag name
+        id: prepare
+        env:
+          VERSION: ${{ inputs.version }}
+          EMBER_MESHCORE_REF: ${{ inputs.ember_meshcore_ref }}
+        run: echo "tag=$(.github/scripts/prepare-prerelease.sh "$VERSION" "$EMBER_MESHCORE_REF")" >> "$GITHUB_OUTPUT"
+
+      - name: Tag
+        env:
+          TAG: ${{ steps.prepare.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Its own commit, even when nothing changed (no ember-meshcore ref given).
+          git commit -q --allow-empty -am "chore(release): $TAG"
+          git tag -a "$TAG" -m "EmberMesh $TAG"
+          git push origin "refs/tags/$TAG"
+
+      # A tag pushed with this workflow's token starts no workflow, so the Release workflow is
+      # started on it by hand.
+      - name: Start the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.prepare.outputs.tag }}
+        run: |
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"
+          echo "### $TAG" >> "$GITHUB_STEP_SUMMARY"
+          echo "Tagged; the Release workflow is building it: https://github.com/$GITHUB_REPOSITORY/actions/workflows/release.yml" >> "$GITHUB_STEP_SUMMARY"

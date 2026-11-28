@@ -1,0 +1,106 @@
+name: Build images
+
+# Builds every shipped firmware image with fw-nrf/build-uf2.sh (nRF52840 UF2 and nRF54L15 ELF and
+# hex), which fails on a size-gate overrun, and uploads fw-nrf/out as the "firmware-images"
+# artifact. Called by Firmware (every push) and by Release (a tag).
+on:
+  workflow_call:
+    inputs:
+      selftest:
+        description: Also build the dev-only p256-selftest image (checked, never published)
+        type: boolean
+        default: false
+      retention-days:
+        description: How long the artifact is kept
+        type: number
+        default: 14
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  images:
+    name: build-uf2.sh (nRF52840 and nRF54L15)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: embermesh/fw-nrf
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: embermesh
+          persist-credentials: false
+      - uses: ./embermesh/.github/actions/ember-meshcore
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-fw-nrf-${{ hashFiles('embermesh/fw-nrf/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-fw-nrf-
+      # The pinned nightly of fw-nrf/rust-toolchain.toml with rust-src (build-std) and llvm-tools
+      # (llvm-objcopy, llvm-readobj and llvm-nm, which build-uf2.sh needs). thumbv8m (nRF54) has
+      # no installed target: build-std compiles core and alloc for it.
+      - name: Install toolchain from fw-nrf/rust-toolchain.toml
+        run: rustup toolchain install
+      # littlefs2-sys and p256-cortex-m4-sys compile C through vendor/cshim/clang-thumb.
+      - name: Install clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang
+      # build-uf2.sh exits 0 on a size-gate warning (an image over its target, low free RAM) and
+      # only prints WARN; fail on that, keeping the script's own exit status. It builds the nRF52840
+      # images, then every nRF54L15 image (release and -dev) and runs elf-guard on each.
+      - name: Build all images and check size gates
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git -C .. log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          ./build-uf2.sh 2>&1 | tee "$RUNNER_TEMP/build-uf2.log"
+          if grep -q 'WARN' "$RUNNER_TEMP/build-uf2.log"; then
+            echo "::error::build-uf2.sh reported size-gate warnings"
+            exit 1
+          fi
+      - name: Check the shipped images exist
+        run: |
+          set -euo pipefail
+          # Fifteen nRF52840 images (3 boards x 5 roles), the RAK3401 1 W pair, five nRF54L15 images.
+          for board in xiao_nrf52840 heltec_t1 lilygo_techo; do
+            for role in repeater companion room_server sensor kiss; do
+              test -s "out/${board}_${role}.uf2" || { echo "::error::missing ${board}_${role}.uf2"; exit 1; }
+            done
+          done
+          for role in repeater companion; do
+            test -s "out/rak3401_1w_${role}.uf2" || { echo "::error::missing rak3401_1w_${role}.uf2"; exit 1; }
+          done
+          for role in repeater companion room_server sensor kiss; do
+            for ext in elf hex; do
+              test -s "out/xiao_nrf54l15_${role}.${ext}" || { echo "::error::missing xiao_nrf54l15_${role}.${ext}"; exit 1; }
+            done
+          done
+      - name: Build the p256-selftest image
+        if: ${{ inputs.selftest }}
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git -C .. log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          ./build-uf2.sh --p256-selftest 2>&1 | tee "$RUNNER_TEMP/build-uf2-selftest.log"
+          if grep -q 'WARN' "$RUNNER_TEMP/build-uf2-selftest.log"; then
+            echo "::error::build-uf2.sh --p256-selftest reported size-gate warnings"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: firmware-images
+          path: |
+            embermesh/fw-nrf/out/*.uf2
+            embermesh/fw-nrf/out/xiao_nrf54l15_*.elf
+            embermesh/fw-nrf/out/xiao_nrf54l15_*.hex
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days }}

@@ -1,5 +1,8 @@
 name: CI
 
+# Format, lint and the host tests, on every push and pull request. The firmware images are built
+# by Firmware (firmware.yml), the weekly advisory check is Advisories (advisories.yml).
+# The firmware needs the sibling repository ember-meshcore (.github/ember-meshcore-ref).
 on:
   push:
   pull_request:
@@ -14,14 +17,14 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  CARGO_AUDIT_VERSION: "0.23.0"
+  # The ZephCore tree the host oracle tests compile C++ from (the same pin as ember-meshcore's
+  # conformance workflow; the repository is public).
+  ZEPHCORE_URL: https://github.com/liquidraver/zephcore
+  ZEPHCORE_SHA: da3513aa6d088b7b9fbe5e42e35cffdb289d0d50
 
-# Layout: both repos are checked out side by side under the workspace, because
-# embermesh/Cargo.toml depends on `../../ember-meshcore/meshcore`:
-#   $GITHUB_WORKSPACE/embermesh        (this repo)
-#   $GITHUB_WORKSPACE/ember-meshcore   (<owner>/ember-meshcore, default branch)
-# The sibling repo must be readable with the default token (public, or same
-# owner with Actions access enabled); see the notes handed over with this file.
+# Layout: both repositories side by side, because the crates depend on ../../ember-meshcore:
+#   $GITHUB_WORKSPACE/embermesh        (this repository)
+#   $GITHUB_WORKSPACE/ember-meshcore   (the ref in .github/ember-meshcore-ref)
 
 jobs:
   lint:
@@ -36,19 +39,15 @@ jobs:
         with:
           path: embermesh
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ github.repository_owner }}/ember-meshcore
-          path: ember-meshcore
-          persist-credentials: false
+      - uses: ./embermesh/.github/actions/ember-meshcore
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: cargo-${{ runner.os }}-${{ hashFiles('embermesh/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-${{ runner.os }}-root-${{ hashFiles('embermesh/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-root-
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - name: cargo fmt
@@ -57,7 +56,7 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
   test:
-    name: Host tests
+    name: Host tests (includes the conformance vectors)
     needs: lint
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -69,21 +68,20 @@ jobs:
         with:
           path: embermesh
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ github.repository_owner }}/ember-meshcore
-          path: ember-meshcore
-          persist-credentials: false
+      - uses: ./embermesh/.github/actions/ember-meshcore
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: cargo-${{ runner.os }}-${{ hashFiles('embermesh/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-${{ runner.os }}-root-${{ hashFiles('embermesh/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-root-
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
+      # em-radio p5c_oracle and em-conformance p3_cli compile pieces of ZephCore's C++ with g++.
+      - name: Fetch the pinned ZephCore tree
+        run: .github/scripts/fetch-zephcore.sh "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: cargo test
         run: cargo test --locked --workspace
 
@@ -100,168 +98,25 @@ jobs:
         with:
           path: embermesh
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ github.repository_owner }}/ember-meshcore
-          path: ember-meshcore
-          persist-credentials: false
+      - uses: ./embermesh/.github/actions/ember-meshcore
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: cargo-${{ runner.os }}-${{ hashFiles('embermesh/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-${{ runner.os }}-root-${{ hashFiles('embermesh/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-root-
       - name: Install toolchain (with thumb targets) from rust-toolchain.toml
         run: rustup toolchain install
       - name: cargo build for thumb
         run: cargo build --locked -p embermesh -p em-radio -p em-app --target thumbv8m.main-none-eabihf
 
-  spikes:
-    name: Spikes (separate projects, thumbv7em-none-eabihf)
-    needs: lint
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: embermesh/spikes
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: embermesh
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ github.repository_owner }}/ember-meshcore
-          path: ember-meshcore
-          persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-${{ runner.os }}-spikes-${{ hashFiles('embermesh/spikes/*/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-spikes-
-      # The spikes sit below the workspace root, so rustup picks up its rust-toolchain.toml.
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup toolchain install
-      # nrf-sdc's bindgen needs libclang; the runner image ships clang, this makes it explicit.
-      - name: Install libclang for bindgen
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libclang-dev
-      - name: s1-ble host tests
-        working-directory: embermesh/spikes/s1-ble
-        run: cargo test-host --locked
-      - name: s1-ble build (board-xiao)
-        working-directory: embermesh/spikes/s1-ble
-        run: cargo build --locked --release --features board-xiao
-      - name: s1-ble build (board-t1)
-        working-directory: embermesh/spikes/s1-ble
-        run: cargo build --locked --release --features board-t1
-      - name: s3-sx126x build
-        working-directory: embermesh/spikes/s3-sx126x
-        run: cargo build --locked --release
-
-  fw-nrf:
-    name: fw-nrf firmware (clippy, UF2 images, size gates)
-    needs: lint
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    defaults:
-      run:
-        working-directory: embermesh/fw-nrf
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: embermesh
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ github.repository_owner }}/ember-meshcore
-          path: ember-meshcore
-          persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-${{ runner.os }}-fw-nrf-${{ hashFiles('embermesh/fw-nrf/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-fw-nrf-
-      # fw-nrf has its own rust-toolchain.toml: the pinned nightly with rust-src (build-std),
-      # llvm-tools (llvm-objcopy, llvm-readobj, llvm-nm for build-uf2.sh) and the thumb target.
-      - name: Install toolchain from fw-nrf/rust-toolchain.toml
-        run: rustup toolchain install
-      # littlefs2-sys and p256-cortex-m4-sys compile C through vendor/cshim/clang-thumb.
-      - name: Install clang
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang
-      - name: clippy (lib and bins)
-        run: cargo clippy --locked --lib --bins -- -D warnings
-      - name: clippy (lib and bins, p256-selftest)
-        run: cargo clippy --locked --lib --bins --features p256-selftest -- -D warnings
-      # nRF54L15: a different chip feature and target (the chips cannot be built together, so there is
-      # no --all-features here).
-      - name: clippy (nRF54L15, lib and bins)
-        run: >
-          cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf
-          --no-default-features --features nrf54l15,uart-companion,debug-awake -- -D warnings
-      - name: clippy (nRF54L15, p256-selftest)
-        run: >
-          cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf
-          --no-default-features --features nrf54l15,p256-selftest -- -D warnings
-      # build-uf2.sh exits 0 on a size-gate warning (an image over its target, low free RAM) and
-      # only prints WARN; fail the job on that, keeping the script's own exit status.
-      - name: Build UF2 images and check size gates
-        env:
-          SOURCE_DATE_EPOCH: "0"
-        run: |
-          set -euo pipefail
-          ./build-uf2.sh 2>&1 | tee "$RUNNER_TEMP/build-uf2.log"
-          if grep -q 'WARN' "$RUNNER_TEMP/build-uf2.log"; then
-            echo "::error::build-uf2.sh reported size-gate warnings"
-            exit 1
-          fi
-          # All fifteen shipped images (3 boards x repeater, companion, room_server, sensor, kiss).
-          for board in xiao_nrf52840 heltec_t1 lilygo_techo; do
-            for role in repeater companion room_server sensor kiss; do
-              test -s "out/${board}_${role}.uf2" || { echo "::error::missing ${board}_${role}.uf2"; exit 1; }
-            done
-          done
-          # The RAK3401 1 W board ships a repeater and a companion.
-          for role in repeater companion; do
-            test -s "out/rak3401_1w_${role}.uf2" || { echo "::error::missing rak3401_1w_${role}.uf2"; exit 1; }
-          done
-      - name: Build p256-selftest image
-        env:
-          SOURCE_DATE_EPOCH: "0"
-        run: |
-          set -euo pipefail
-          ./build-uf2.sh --p256-selftest 2>&1 | tee "$RUNNER_TEMP/build-uf2-selftest.log"
-          if grep -q 'WARN' "$RUNNER_TEMP/build-uf2-selftest.log"; then
-            echo "::error::build-uf2.sh --p256-selftest reported size-gate warnings"
-            exit 1
-          fi
-      - name: Upload UF2 images
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: fw-nrf-uf2
-          path: embermesh/fw-nrf/out/*.uf2
-          if-no-files-found: error
-          retention-days: 14
-
   fw-nrf-host:
-    name: fw-nrf host tests and P-256 vectors
+    name: fw-nrf host tests, P-256 vectors and flashing-tool tests
     needs: lint
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    # Run from the repository root, not fw-nrf: cargo reads .cargo/config.toml from the working
-    # directory upwards, and fw-nrf's is the nightly-only thumb config (build-std, profile
-    # rustflags). The host tests use the stable toolchain of rust-toolchain.toml here.
     defaults:
       run:
         working-directory: embermesh
@@ -270,19 +125,18 @@ jobs:
         with:
           path: embermesh
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ github.repository_owner }}/ember-meshcore
-          path: ember-meshcore
-          persist-credentials: false
+      - uses: ./embermesh/.github/actions/ember-meshcore
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: cargo-${{ runner.os }}-fw-nrf-host-${{ hashFiles('embermesh/fw-nrf/host-tests/Cargo.lock', 'embermesh/fw-nrf/tools/p256-vectors/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-fw-nrf-host-
+          key: cargo-${{ runner.os }}-host-${{ hashFiles('embermesh/fw-nrf/host-tests/Cargo.lock', 'embermesh/fw-nrf/tools/p256-vectors/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-host-
+      # Run from the repository root, not fw-nrf: cargo reads .cargo/config.toml from the working
+      # directory upwards, and fw-nrf's is the nightly-only thumb config (build-std, profile
+      # rustflags). The host tests use the stable toolchain of rust-toolchain.toml here.
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - name: host-tests
@@ -290,39 +144,6 @@ jobs:
       # Includes the check that the checked-in vectors.rs is not stale.
       - name: p256-vectors tests
         run: cargo test --locked --manifest-path fw-nrf/tools/p256-vectors/Cargo.toml --target x86_64-unknown-linux-gnu
-
-  audit:
-    name: cargo audit
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cargo/bin/cargo-audit
-          key: cargo-audit-${{ runner.os }}-${{ env.CARGO_AUDIT_VERSION }}
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup toolchain install
-      - name: Install cargo-audit
-        run: command -v cargo-audit >/dev/null || cargo install cargo-audit --locked --version "$CARGO_AUDIT_VERSION"
-      # Every lockfile of this repo that ships or builds code; all are checked even if one fails.
-      # Accepted advisories, if any, belong in .cargo/audit.toml with a reason.
-      - name: Audit lockfiles
-        run: |
-          status=0
-          for lock in Cargo.lock fw-nrf/Cargo.lock fw-nrf/host-tests/Cargo.lock fw-nrf/tools/p256-vectors/Cargo.lock; do
-            echo "::group::cargo audit $lock"
-            cargo audit --file "$lock" || status=1
-            echo "::endgroup::"
-          done
-          # The root .cargo/audit.toml ignore (RUSTSEC-2026-0387, host/test builds only) also applies
-          # above, so prove separately that the shipped firmware never links the affected crates.
-          for crate in crypto-bigint p256; do
-            if (cd fw-nrf && cargo tree -i "$crate" >/dev/null 2>&1); then
-              echo "::error::fw-nrf depends on $crate (RUSTSEC-2026-0387 must not reach the firmware)"
-              status=1
-            fi
-          done
-          exit $status
+      # The nRF54 flash tools run against a stub probe-rs: no probe, no probe-rs needed.
+      - name: nRF54 flashing tools
+        run: python3 -I fw-nrf/tools/tests/test_tools.py

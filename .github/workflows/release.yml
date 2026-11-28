@@ -1,0 +1,97 @@
+name: Release
+
+# Pushing a pre-release tag (v1.18.0.1-rc.1) builds every image and makes a GitHub pre-release with
+# the nRF52840 UF2 images, the nRF54L15 hex and ELF images, the nRF54 flashing tools and
+# SHA256SUMS, with notes generated from the commits since the previous tag. The Prerelease
+# workflow starts it by hand on the tag it makes (Run workflow, on a tag, does the same as pushing
+# that tag). Only -rc.<n> tags are accepted: a final release is a decision for a later change here.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A tag is released once at a time; never cancel a release half-made.
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  check:
+    name: Check the tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: A pre-release tag
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if ! [[ "$REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]; then
+            echo "::error::Run this on a pre-release tag like v1.18.0.1-rc.1 (Use workflow from: Tags), not $REF"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tag matches embermesh/src/version.rs
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(.github/scripts/version.sh)"
+          if [ "${TAG%%-*}" != "v$version" ]; then
+            echo "::error::Tag $TAG does not match the version in embermesh/src/version.rs ($version)"
+            exit 1
+          fi
+          .github/scripts/ember-meshcore-ref.sh > /dev/null
+
+  build:
+    needs: check
+    uses: ./.github/workflows/build.yml
+    with:
+      selftest: false
+      retention-days: 7
+
+  release:
+    name: GitHub pre-release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The tags and history, for the notes.
+          fetch-depth: 0
+          persist-credentials: false
+
+      # With gh, not an action: it takes this run's artifact by run id.
+      - name: Download the images
+        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name firmware-images --dir images
+
+      - name: Collect the files to publish
+        run: .github/scripts/collect-assets.sh images fw-nrf/tools "$TAG" dist
+
+      - name: Release notes
+        run: .github/scripts/release-notes.sh "$TAG" > notes.md
+
+      - name: Publish
+        run: |
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --prerelease \
+            --title "EmberMesh $TAG" \
+            --notes-file notes.md
+          {
+            echo "### $TAG"
+            echo "Published as a pre-release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

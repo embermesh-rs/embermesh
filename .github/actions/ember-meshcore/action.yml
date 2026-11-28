@@ -1,0 +1,25 @@
+name: Check out ember-meshcore
+description: >
+  Check out the sibling repository ember-meshcore next to this one, at the ref named in
+  .github/ember-meshcore-ref. The firmware depends on it by path (../ember-meshcore), so the layout is
+  $GITHUB_WORKSPACE/embermesh and $GITHUB_WORKSPACE/ember-meshcore. This repository must be checked
+  out at $GITHUB_WORKSPACE/embermesh first. The repository is public: no token is needed.
+
+# When ember-meshcore becomes a submodule at deps/ember-meshcore, delete this action, check this
+# repository out with `submodules: true`, and change the path dependencies.
+
+runs:
+  using: composite
+  steps:
+    - name: Read the ember-meshcore ref
+      id: ref
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      run: echo "ref=$(embermesh/.github/scripts/ember-meshcore-ref.sh)" >> "$GITHUB_OUTPUT"
+    - name: Check out ember-meshcore
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: ${{ github.repository_owner }}/ember-meshcore
+        ref: ${{ steps.ref.outputs.ref }}
+        path: ember-meshcore
+        persist-credentials: false

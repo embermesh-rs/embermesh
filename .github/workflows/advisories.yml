@@ -1,0 +1,78 @@
+name: Advisories
+
+# cargo audit of every lockfile that ships or builds code: weekly, when a lockfile changes on a
+# pull request, and on demand. A scheduled failure is how GitHub tells the watchers of a new
+# RustSec advisory.
+on:
+  schedule:
+    - cron: "0 13 * * 0"
+  pull_request:
+    paths:
+      - "**/Cargo.lock"
+      - ".cargo/audit.toml"
+      - ".github/workflows/advisories.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: advisories-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_AUDIT_VERSION: "0.23.0"
+
+jobs:
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: embermesh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: embermesh
+          persist-credentials: false
+      # The firmware check below resolves the path dependencies, so ember-meshcore is needed.
+      - uses: ./embermesh/.github/actions/ember-meshcore
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-${{ runner.os }}-${{ env.CARGO_AUDIT_VERSION }}
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Install cargo-audit
+        run: command -v cargo-audit >/dev/null || cargo install cargo-audit --locked --version "$CARGO_AUDIT_VERSION"
+      # Accepted advisories belong in .cargo/audit.toml with a reason.
+      - name: Audit lockfiles
+        run: |
+          status=0
+          for lock in Cargo.lock fw-nrf/Cargo.lock fw-nrf/host-tests/Cargo.lock fw-nrf/tools/p256-vectors/Cargo.lock; do
+            echo "::group::cargo audit $lock"
+            cargo audit --file "$lock" || status=1
+            echo "::endgroup::"
+          done
+          exit $status
+      # The root .cargo/audit.toml ignore (RUSTSEC-2026-0387, host and test builds only) also
+      # applies above, so prove separately that the shipped firmware never links the affected
+      # crates. `cargo tree -i` fails both when the crate is absent (what we want) and when the
+      # tree cannot be resolved (which must not pass silently).
+      - name: Firmware does not link crypto-bigint or p256
+        working-directory: embermesh/fw-nrf
+        run: |
+          rustup toolchain install
+          status=0
+          for crate in crypto-bigint p256; do
+            if out="$(cargo tree --locked -i "$crate" 2>&1)"; then
+              echo "::error::fw-nrf depends on $crate (RUSTSEC-2026-0387 must not reach the firmware)"
+              status=1
+            elif ! grep -q 'did not match any packages' <<< "$out"; then
+              echo "::error::cargo tree failed: $out"
+              status=1
+            fi
+          done
+          exit $status
