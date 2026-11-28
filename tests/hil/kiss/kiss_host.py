@@ -14,6 +14,9 @@ CMD_DATA, CMD_HW = 0x00, 0x06
 HW = dict(IDENTITY=1, RANDOM=2, VERIFY=3, SIGN=4, ENCRYPT=5, DECRYPT=6, KEYEX=7, HASH=8, SET_RADIO=9,
           SET_TXP=10, GET_RADIO=11, GET_TXP=12, RSSI=13, BUSY=14, AIRTIME=15, NOISE=16, VERSION=17,
           STATS=18, BATT=19, TEMP=20, SENSORS=21, NAME=22, PING=23, REBOOT=24)
+# The only radio preset the harness ever sets: the test channel (never the live mesh preset).
+TEST_FREQ, TEST_BW, TEST_SF, TEST_CR = 913_800_000, 500_000, 11, 5
+TEST_PRESET = (TEST_FREQ, TEST_BW, TEST_SF, TEST_CR)
 RESP_OK, RESP_ERR, RESP_TXDONE, RESP_RXMETA = 0xF0, 0xF1, 0xF8, 0xF9
 ERR = dict(INVALID_LENGTH=1, INVALID_PARAM=2, NO_CALLBACK=3, MAC_FAILED=4, UNKNOWN_CMD=5,
            ENCRYPT_FAILED=6, TX_BUSY=7)
@@ -141,21 +144,21 @@ def t_identity(m, expect_not=None):
 
 
 def t_radio(m):
-    r = m.hw(HW["SET_RADIO"], struct.pack("<IIBB", 910_525_000, 62_500, 7, 5))
+    r = m.hw(HW["SET_RADIO"], struct.pack("<IIBB", *TEST_PRESET))
     check("SET_RADIO mesh preset", r == (RESP_OK, b""), str(r))
     r = m.hw(HW["GET_RADIO"])
-    check("GET_RADIO round trip", r is not None and struct.unpack("<IIBB", r[1]) == (910_525_000, 62_500, 7, 5),
+    check("GET_RADIO round trip", r is not None and struct.unpack("<IIBB", r[1]) == TEST_PRESET,
           str(r and struct.unpack("<IIBB", r[1])))
-    for label, a in [("sf 4", (910_525_000, 62_500, 4, 5)), ("sf 13", (910_525_000, 62_500, 13, 5)),
-                     ("cr 4", (910_525_000, 62_500, 7, 4)), ("cr 9", (910_525_000, 62_500, 7, 9)),
-                     ("freq 0", (0, 62_500, 7, 5)), ("bw 0", (910_525_000, 0, 7, 5)),
-                     ("freq max", (0xFFFFFFFF, 62_500, 7, 5))]:
+    for label, a in [("sf 4", (TEST_FREQ, TEST_BW, 4, TEST_CR)), ("sf 13", (TEST_FREQ, TEST_BW, 13, TEST_CR)),
+                     ("cr 4", (TEST_FREQ, TEST_BW, TEST_SF, 4)), ("cr 9", (TEST_FREQ, TEST_BW, TEST_SF, 9)),
+                     ("freq 0", (0, TEST_BW, TEST_SF, TEST_CR)), ("bw 0", (TEST_FREQ, 0, TEST_SF, TEST_CR)),
+                     ("freq max", (0xFFFFFFFF, TEST_BW, TEST_SF, TEST_CR))]:
         r = m.hw(HW["SET_RADIO"], struct.pack("<IIBB", *a))
         check(f"SET_RADIO {label} -> INVALID_PARAM", r == (RESP_ERR, bytes([ERR["INVALID_PARAM"]])), str(r))
     r = m.hw(HW["SET_RADIO"], b"\x01\x02")
     check("SET_RADIO short -> INVALID_LENGTH", r == (RESP_ERR, bytes([ERR["INVALID_LENGTH"]])), str(r))
     r = m.hw(HW["GET_RADIO"])
-    check("GET_RADIO unchanged after bad sets", r is not None and struct.unpack("<IIBB", r[1]) == (910_525_000, 62_500, 7, 5))
+    check("GET_RADIO unchanged after bad sets", r is not None and struct.unpack("<IIBB", r[1]) == TEST_PRESET)
 
 
 def t_rx(m, seconds):
@@ -264,17 +267,19 @@ def t_recover(m):
     r = m.next(lambda f: f[0] == CMD_HW and f[1][:1] == bytes([HW["PING"] | 0x80]), 3.0)
     check("recovers after bad escape", r is not None)
     m.drain()
-    # garbage without FEND, truncated frame, FEND flood
-    m.send_raw(b"\x00\x01\x02" * 50 + bytes([FEND] * 20))
+    # garbage without a leading FEND, truncated frame, FEND flood. The junk starts with an unknown
+    # hardware sub-command so the modem rejects it; a DATA type byte would queue it as a real TX.
+    m.send_raw(bytes([CMD_HW, 0xEE]) + b"\x01\x02\x03" * 50 + bytes([FEND] * 20))
     m.send_raw(hwframe(HW["PING"]))
     r = m.next(lambda f: f[0] == CMD_HW and f[1][:1] == bytes([HW["PING"] | 0x80]), 3.0)
     check("recovers after garbage + FEND flood", r is not None)
-    # oversize DATA (> 255 packet bytes, <= 512)
     m.drain()
+    # oversize DATA (> 255 packet bytes, <= 512), rejected before it reaches the radio
     m.send_raw(frame(CMD_DATA, b"\x11" * 300))
     m.send_raw(hwframe(HW["PING"]))
     r = m.next(lambda f: f[0] == CMD_HW and f[1][:1] == bytes([HW["PING"] | 0x80]), 3.0)
     check("alive after oversize DATA (300 B)", r is not None)
+    m.drain()  # the oversize-DATA rejection must not linger as a stale ERR for the next command
 
 
 def t_touch(path):
