@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="256" height="256" role="img" aria-label="EmberMesh icon, single colour">
+  <!-- Flame body -->
+  <path d="M32 3C39 14 52 23 52 40C52 52.2 43.1 61 32 61C20.9 61 12 52.2 12 40C12 30.5 17.2 23.6 21.6 18.4C22.4 25.6 25.6 29.6 29.2 31C27.6 21.8 28.6 11.6 32 3Z" fill="#6D28D9"/>
+  <!-- Mesh: four nodes, five links -->
+  <g stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" fill="none" opacity="0.95">
+    <path d="M32 50L22 40L32 33L42 40Z"/>
+    <path d="M32 33L32 50"/>
+  </g>
+  <g fill="#FFFFFF">
+    <circle cx="32" cy="50" r="3.6"/>
+    <circle cx="22" cy="40" r="3.2"/>
+    <circle cx="42" cy="40" r="3.2"/>
+    <circle cx="32" cy="33" r="3.2"/>
+  </g>
+</svg>

@@ -1,3 +1,13 @@
+<p align="center">
+  <img src="assets/logo/embermesh-icon.svg" alt="" width="96" height="96">
+</p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/embermesh-wordmark-dark.svg">
+    <img src="assets/logo/embermesh-wordmark-light.svg" alt="EmberMesh" width="360">
+  </picture>
+</p>
+
 # EmberMesh
 
 Rust firmware for MeshCore mesh radio nodes, built on Embassy. It is a port of ZephCore (the Zephyr build of MeshCore) and stays compatible with
