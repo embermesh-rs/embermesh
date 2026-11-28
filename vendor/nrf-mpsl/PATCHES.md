@@ -1,7 +1,7 @@
 # Local patches to nrf-mpsl 0.4.0
 
 This is crates.io `nrf-mpsl` 0.4.0, copied unchanged except for the four changes below.
-The S1, S4 and S10 spikes and fw-nrf use it through `[patch.crates-io]`. Drop it once a fixed release is out.
+fw-nrf uses it through `[patch.crates-io]`. Drop it once a fixed release is out.
 
 ## 1. `flash.rs`: `TimeslotRawMutex` masks all MPSL high-priority IRQs
 
@@ -65,7 +65,7 @@ without clearing it, and no guard exists to clear it on drop. After one failed r
 message the old handler classified (`MultiprotocolServiceLayer: file:line`). With the new feature
 `fault-hook`, `assert_handler` calls the application's `embermesh_fault_hook(0) -> !` (an
 `extern "Rust"` symbol) instead of `panic!`, so the firmware writes the `mpsl assert` marker
-itself and resets. Without the feature (the spikes) the handler is unchanged. Files: `Cargo.toml`
+itself and resets. Without the feature the handler is unchanged. Files: `Cargo.toml`
 (feature), `src/mpsl.rs`.
 
 ## Upstream report (for <https://github.com/alexmoon/nrf-sdc/issues>)
@@ -88,4 +88,4 @@ itself and resets. Without the feature (the spikes) the handler is unchanged. Fi
 >
 > Related (fixed in our copy, patch 2): in critical_section_impl.rs, the nRF54L
 > `RESERVED_IRQS` initialiser uses `=` rather than `|=`. TIMER10 and RADIO_0 share NVIC word 4,
-> so RADIO_0 is lost from the reserved set. Report: upstream-reports/02-*.md.
+> so RADIO_0 is lost from the reserved set. Reported upstream.

@@ -289,7 +289,7 @@ embermesh = { path = "../embermesh" }
 meshcore = { package = "ember-meshcore", path = "../../ember-meshcore/meshcore", default-features = false }
 cortex-m = "0.7.7"
 # set-vtor: point VTOR at our own vector table so interrupts do not go through the resident
-# MBR/SoftDevice forwarding (see spikes/s1-ble TESTING.md, "Why VTOR").
+# MBR/SoftDevice forwarding (a bring-up experiment showed why: every interrupt otherwise takes an extra hop).
 # paint-stack: the stack high-water mark is measured. It is also the
 # boot-time wipe of dead stack: the reset handler paints all of `_stack_end.._stack_start`
 # so secrets left there by an abort or a soft reset are gone before `main`. Keep it.

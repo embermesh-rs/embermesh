@@ -45,7 +45,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$here"  # the pinned nightly (rust-toolchain.toml) applies from here
 out="$here/out"
 uf2conv="${UF2CONV:-$here/../vendor/meshcore/uf2conv.py}"
-check_uf2="$here/../spikes/s1-ble/tools/check_uf2.py"
+check_uf2="$here/tools/check_uf2.py"
 host="$(rustc -vV | sed -n 's/^host: //p')"
 tools="$(rustc --print sysroot)/lib/rustlib/$host/bin"
 objcopy="$tools/llvm-objcopy"

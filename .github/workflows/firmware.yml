@@ -1,6 +1,6 @@
 name: Firmware
 
-# The nRF firmware: clippy on the pinned nightly (nRF52840 and nRF54L15), the spikes, and every
+# The nRF firmware: clippy on the pinned nightly (nRF52840 and nRF54L15), and every
 # image built by build.yml (build-uf2.sh: all UF2 and nRF54 images, with the size gates).
 on:
   push:
@@ -63,48 +63,6 @@ jobs:
         run: >
           cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf
           --no-default-features --features nrf54l15,p256-selftest -- -D warnings
-
-  spikes:
-    name: Spikes (separate projects, thumbv7em-none-eabihf)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: embermesh/spikes
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: embermesh
-          persist-credentials: false
-      - uses: ./embermesh/.github/actions/ember-meshcore
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-${{ runner.os }}-spikes-${{ hashFiles('embermesh/spikes/*/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-spikes-
-      # The spikes sit below the workspace root, so rustup picks up its rust-toolchain.toml.
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup toolchain install
-      # nrf-sdc's bindgen needs libclang; the runner image ships clang, this makes it explicit.
-      - name: Install libclang for bindgen
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libclang-dev
-      - name: s1-ble host tests
-        working-directory: embermesh/spikes/s1-ble
-        run: cargo test-host --locked
-      - name: s1-ble build (board-xiao)
-        working-directory: embermesh/spikes/s1-ble
-        run: cargo build --locked --release --features board-xiao
-      - name: s1-ble build (board-t1)
-        working-directory: embermesh/spikes/s1-ble
-        run: cargo build --locked --release --features board-t1
-      - name: s3-sx126x build
-        working-directory: embermesh/spikes/s3-sx126x
-        run: cargo build --locked --release
 
   images:
     name: UF2 and nRF54 images, size gates

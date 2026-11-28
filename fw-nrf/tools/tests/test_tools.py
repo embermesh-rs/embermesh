@@ -27,6 +27,7 @@ def load(name, file):
 
 guard = load("elf_guard", "elf-guard.py")
 w2b = load("words2bin", "words2bin.py")
+chk = load("check_uf2", "check_uf2.py")
 
 
 def run(script, *args, env=None, cwd=None):
@@ -404,6 +405,40 @@ elif sub == "read":
 elif os.environ.get("STUB_FAIL") == sub:
     sys.exit(3)
 '''
+
+
+class CheckUf2(unittest.TestCase):
+    def image(self, blocks, family=0xADA52840):
+        out = b""
+        for i, (addr, size) in enumerate(blocks):
+            hdr = struct.pack("<8I", 0x0A324655, 0x9E5D5157, 0x2000, addr, size, i, len(blocks), family)
+            out += hdr + bytes(476) + struct.pack("<I", 0x0AB16F30)
+        return out
+
+    def check(self, data, base=0x27000):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "x.uf2"
+            f.write_bytes(data)
+            try:
+                chk.main(str(f), base)
+            except SystemExit as e:
+                return e.code
+        return None
+
+    def test_good(self):
+        self.assertIsNone(self.check(self.image([(0x27000, 256), (0x27100, 256)])))
+
+    def test_wrong_base(self):
+        self.assertIn("lowest address", self.check(self.image([(0x28000, 256)])))
+
+    def test_reaches_limit(self):
+        self.assertIn("must stay below", self.check(self.image([(0xCFF80, 256)]), 0xCFF80))
+
+    def test_wrong_family(self):
+        self.assertIn("family", self.check(self.image([(0x27000, 256)], family=1)))
+
+    def test_bad_size(self):
+        self.assertIn("multiple of 512", self.check(b"x" * 100))
 
 
 class Shell(unittest.TestCase):

@@ -2,7 +2,7 @@
 //!
 //! littlefs2 0.8.1 pins disk version 2.0; the vendored copy takes the version in its `Config`.
 //! Mounting with the version found keeps a ZephCore (2.1) volume at 2.1 and a 2.0 volume at 2.0,
-//! so a downgrade to ZephCore keeps working. Layout as in the s4-lfs spike's `superblock.rs`.
+//! so a downgrade to ZephCore keeps working. Layout as proven on hardware before the move.
 
 const TYPE_SUPERBLOCK: u32 = 0x0FF;
 const TYPE_INLINESTRUCT: u32 = 0x201;

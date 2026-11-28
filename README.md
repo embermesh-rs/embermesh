@@ -88,8 +88,6 @@ out next to it (`../ember-meshcore`), see [docs/building.md](docs/building.md).
 | `em-conformance/` | Replays the `ember-meshcore` golden vectors into the roles, CLI and prefs |
 | `fw-nrf/` | nRF52840 and nRF54L15 firmware (separate workspace, pinned nightly) |
 | `vendor/` | Vendored and patched crates, and MeshCore's `uf2conv.py` (`vendor/meshcore/`) |
-| `upstream-reports/` | Bug reports filed against upstream projects |
-| `spikes/` | Standalone hardware bring-up experiments (own workspaces) |
 | `tests/` | HIL scripts and the test catalog |
 
 ## Tests

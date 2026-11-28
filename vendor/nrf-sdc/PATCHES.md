@@ -2,7 +2,7 @@
 
 crates.io `nrf-sdc` 0.4.0, copied unchanged except for the change below (the `.cargo-ok` and
 `.cargo_vcs_info.json` registry markers were dropped). fw-nrf uses it through `[patch.crates-io]`
-with the `fault-hook` feature; it is not used by the spikes.
+with the `fault-hook` feature.
 
 ## 1. `fault-hook` feature: the fault handler records its cause
 

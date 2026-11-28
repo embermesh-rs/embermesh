@@ -227,7 +227,7 @@ A locked SWD port needs a power cycle before an erase-all works.
 
 ## ESP32-S3 (RAK3312)
 
-Not available yet. Hardware spikes passed on the RAK3312, but the firmware and its build are not
+Not available yet. Hardware bring-up passed on the RAK3312, but the firmware and its build are not
 done. There are no images and no flashing steps to follow.
 
 ## After flashing

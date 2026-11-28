@@ -66,7 +66,6 @@ This library is `no_std` compatible, but there are two gotchas.
 
 ---
 
-**S4 spike patch**: vendored copy of littlefs2 0.8.1. The only change is in
+**Patch**: vendored copy of littlefs2 0.8.1. The only change is in
 `src/fs.rs`: `Config` gains a `disk_version` field (default unchanged, 2.0) so
-a volume written with disk version 2.1 can be mounted. See the comment there
-and `spikes/s4-lfs/TESTING.md`.
+a volume written with disk version 2.1 can be mounted. See the comment there.
