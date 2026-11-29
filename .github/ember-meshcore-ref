@@ -1,1 +1,5 @@
+# The ember-meshcore ref (branch, tag or commit) every workflow builds against: the first line
+# that is not a comment. It is checked out next to this repository (see
+# .github/actions/ember-meshcore). Switch to a tag, for example v0.1.0, to pin a release;
+# the Prerelease workflow can also write it into the tag it makes.
 dev
