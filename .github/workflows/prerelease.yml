@@ -27,7 +27,7 @@ concurrency:
 
 env:
   # The branch pre-releases are made from: main until 1.18.0.1 is released, then dev.
-  PRERELEASE_BRANCH: main
+  PRERELEASE_BRANCH: dev
 
 jobs:
   tag:
