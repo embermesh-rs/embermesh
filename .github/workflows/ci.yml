@@ -84,6 +84,9 @@ jobs:
         run: .github/scripts/fetch-zephcore.sh "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: cargo test
         run: cargo test --locked --workspace
+      # The xtask unit tests ran above (it is a workspace member); this checks the image table loads.
+      - name: cargo xtask list
+        run: cargo --locked xtask list
 
   thumb:
     name: no_std build (thumbv8m.main-none-eabihf)

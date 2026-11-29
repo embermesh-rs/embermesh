@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pick the files a release publishes from build-uf2.sh's output directory, and put them (and the
+# Pick the files a release publishes from the xtask output (fw-nrf/out), and put them (and the
 # nRF54 tools) in a directory. An explicit list, no globs: a missing image is an error, and a
 # debug-only image (bring-up, p256_selftest, -dev) can never be published by accident.
 #

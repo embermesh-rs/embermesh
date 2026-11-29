@@ -1,7 +1,7 @@
 name: Firmware
 
 # The nRF firmware: clippy on the pinned nightly (nRF52840 and nRF54L15), and every
-# image built by build.yml (build-uf2.sh: all UF2 and nRF54 images, with the size gates).
+# image built by build.yml (cargo xtask build all: all UF2 and nRF54 images, with the size gates).
 on:
   push:
   pull_request:
