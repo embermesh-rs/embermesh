@@ -111,6 +111,7 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
   (1 s) on the pad toggles "light on incoming message" (off by default, shown as "Msg light:
   on/off", kept across reboots; while on, `prefs.json` has `zc.msg_lt:1`, which stock ZephCore ignores (it keeps your other settings, and the toggle is off after a downgrade). Messages still redraw the screen either way. Wake from power-off by touching the pad,
   pressing reset or plugging in USB. No buzzer page. GPS standby is a full power-off.
+- **Battery readout on USB (T1 and T-Echo)**: while USB power is present the screen shows "USB" in place of the battery percentage and voltage, because the battery sense then reads the charger rail. The CLI and the companion protocol report the measured value as before. No board exposes a charge-status pin, so there is no "Charging".
 - **XIAO nRF54L15**: flashed over SWD, no UF2. Uses all 256 KiB of RAM. The bond store is a raw
   area at `0x14A000`; ZephCore's `/lfs/settings` is left alone. Boot after `reboot`, a panic or a
   probe reset is about 3 s slower. Release companions use BLE only; the cable companion is in

@@ -248,6 +248,9 @@ pub struct Live {
     pub battery_mv: u16,
     /// Battery, percent.
     pub battery_pct: u8,
+    /// USB power is present. The battery sense then reads the charger rail, so the readouts say
+    /// "USB" in place of a voltage or percentage.
+    pub usb: bool,
     /// Uptime, seconds.
     pub uptime_s: u32,
     /// Wall clock, UNIX seconds (below [`CLOCK_MIN`] = not set).
@@ -611,10 +614,10 @@ pub fn render(fb: &mut FrameBuf, info: &Info, live: &Live, pages: &[Page], idx: 
         }
         Page::Sensors => {
             // No environment sensor is driven yet; ZephCore lists the readings, then the battery.
-            if live.battery_mv > 0 {
+            if live.battery_mv > 0 || live.usb {
                 rowc(fb, 0, 2, "(no sensors)", DIM);
-                let _ = write!(s, "Batt: {}% ({}mV)", live.battery_pct, live.battery_mv);
-                rowc(fb, 1, 2, &s, theme::battery(live.battery_pct));
+                let _ = write!(s, "Batt: {}", battery_detail(live));
+                rowc(fb, 1, 2, &s, battery_colour(live));
             } else {
                 rowc(fb, 0, 1, "(no sensors)", DIM);
             }
@@ -666,10 +669,10 @@ pub fn render(fb: &mut FrameBuf, info: &Info, live: &Live, pages: &[Page], idx: 
             }
             rowc(fb, 2, 4, &s, if synced.is_some() { OK } else { WARN });
             s.clear();
-            if live.battery_mv > 0 {
-                let _ = write!(s, "Batt: {}% ({}mV)", live.battery_pct, live.battery_mv);
+            if live.battery_mv > 0 || live.usb {
+                let _ = write!(s, "Batt: {}", battery_detail(live));
             }
-            rowc(fb, 3, 4, &s, theme::battery(live.battery_pct));
+            rowc(fb, 3, 4, &s, battery_colour(live));
         }
     }
 }
@@ -782,6 +785,38 @@ fn utc_text(s: &mut String<32>, utc: u32) {
     );
 }
 
+/// The battery text of the top bar: "USB" while USB power is present (the sense then reads the
+/// charger rail), else the percentage, or nothing when the battery is not measured.
+fn battery_short(live: &Live) -> String<8> {
+    let mut s: String<8> = String::new();
+    if live.usb {
+        let _ = s.push_str("USB");
+    } else if live.battery_mv > 0 {
+        let _ = write!(s, "{}%", live.battery_pct.min(100));
+    }
+    s
+}
+
+/// The battery text of the pages: "USB" while USB power is present, else percentage and voltage.
+fn battery_detail(live: &Live) -> String<16> {
+    let mut s: String<16> = String::new();
+    if live.usb {
+        let _ = s.push_str("USB");
+    } else {
+        let _ = write!(s, "{}% ({}mV)", live.battery_pct, live.battery_mv);
+    }
+    s
+}
+
+/// The colour of the battery readout: the level's, or plain green for "USB".
+fn battery_colour(live: &Live) -> Color {
+    if live.usb {
+        OK
+    } else {
+        theme::battery(live.battery_pct)
+    }
+}
+
 /// Node name left (clipped so it never touches the right block); clock and battery right.
 fn top_bar(fb: &mut FrameBuf, info: &Info, live: &Live) {
     // The clock (with its trailing space, the blank cell between the colours) and the battery.
@@ -793,14 +828,11 @@ fn top_bar(fb: &mut FrameBuf, info: &Info, live: &Live) {
         }
         let _ = time.push(' ');
     }
-    let mut batt: String<8> = String::new();
-    if live.battery_mv > 0 {
-        let _ = write!(batt, "{}%", live.battery_pct.min(100));
-    }
+    let batt = battery_short(live);
     let right_w = (time.len() + batt.len()) * CELL_W;
     fb.pen(WHITE);
     fb.text(WIDTH - right_w, 0, &time, 1);
-    fb.pen(theme::battery(live.battery_pct));
+    fb.pen(battery_colour(live));
     fb.text(WIDTH - batt.len() * CELL_W, 0, &batt, 1);
     fb.pen(DIM);
     let max = (WIDTH - right_w).saturating_sub(CELL_W) / CELL_W;
@@ -1861,6 +1893,38 @@ mod tests {
 
         fn content(fb: &FrameBuf) -> std::vec::Vec<Color> {
             colours(fb, CONTENT_Y, HEIGHT, 0, WIDTH)
+        }
+
+        #[test]
+        fn usb_power_replaces_the_battery_readout() {
+            let mut l = live();
+            assert_eq!(battery_short(&l).as_str(), "87%");
+            assert_eq!(battery_detail(&l).as_str(), "87% (4120mV)");
+            l.usb = true;
+            assert_eq!(battery_short(&l).as_str(), "USB");
+            assert_eq!(battery_detail(&l).as_str(), "USB");
+            // Even a low level or an unmeasured battery shows "USB", in green.
+            l.battery_pct = 5;
+            assert_eq!(battery_colour(&l), OK);
+            l.battery_mv = 0;
+            assert_eq!(battery_short(&l).as_str(), "USB");
+            l.usb = false;
+            assert_eq!(battery_short(&l).as_str(), "");
+        }
+
+        #[test]
+        fn usb_power_changes_the_picture() {
+            let l = live();
+            let usb = Live { usb: true, ..live() };
+            for page in [Page::Messages, Page::Sensors] {
+                assert_ne!(draw(&l, page), draw(&usb, page), "{page:?}");
+            }
+            let unmeasured = Live {
+                battery_mv: 0,
+                usb: true,
+                ..live()
+            };
+            assert!(lit(&draw(&unmeasured, Page::Sensors)) > 100);
         }
 
         #[test]

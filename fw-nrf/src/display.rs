@@ -620,6 +620,11 @@ fn gps_status() -> ui::GpsStatus {
     g
 }
 
+/// USB power is present. The battery sense reads the charger rail then, so the UI shows "USB".
+fn usb_present() -> bool {
+    crate::chip::soc::external_power() == Some(true)
+}
+
 impl Ui {
     fn live(&self, now: Instant) -> Live {
         let (snap, rtc, prefs) = shared();
@@ -640,6 +645,7 @@ impl Ui {
             } else {
                 BATTERY_CURVE_DEFAULT.percent(mv)
             },
+            usb: usb_present(),
             uptime_s: (now.as_secs() / 60 * 60) as u32,
             rtc: rtc / 60 * 60,
             unread: snap.unread,
@@ -792,6 +798,7 @@ pub async fn display_task(
     // timer: the clock and uptime catch up when it redraws for another reason.
     let mut forced = true;
     let mut watch = Watch::new();
+    let mut usb_seen = usb_present();
     // When the e-paper's full refresh may run (not while the user is paging).
     let mut sched = FullSchedule::new();
     loop {
@@ -815,6 +822,12 @@ pub async fn display_task(
         }
         if u.advert_flood_until.is_some_and(|t| now >= t) {
             u.advert_flood_until = None;
+        }
+        // The cable going in or out changes the battery readout, which is a reason to redraw.
+        let usb = usb_present();
+        if usb != usb_seen {
+            usb_seen = usb;
+            forced = true;
         }
         if Lcd::BISTABLE {
             let (mv, pairing) = (
