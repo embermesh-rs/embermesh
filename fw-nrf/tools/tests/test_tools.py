@@ -15,7 +15,7 @@ import zlib
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent.parent
-PROBE = "2886:0066:69C403A1"
+PROBE = "2886:0066:0123ABCD"
 
 
 def load(name, file):
@@ -382,7 +382,7 @@ with open(log, "a") as f:
 sub = sys.argv[1]
 if sub == "list":
     print(os.environ.get("STUB_LIST", "The following debug probes were found:\n"
-          "[0]: Seeed Studio XIAO nrf54 CMSIS-DAP -- 2886:0066-1:69C403A1 (CMSIS-DAP)\n"
+          "[0]: Seeed Studio XIAO nrf54 CMSIS-DAP -- 2886:0066-1:0123ABCD (CMSIS-DAP)\n"
           "[1]: ESP JTAG -- 303a:1001:AA:BB:CC:DD:EE:FF (EspJtag)"))
 elif sub == "read":
     if "--help" in sys.argv:
@@ -451,7 +451,12 @@ class Shell(unittest.TestCase):
         stub.chmod(0o755)
         self.log = self.tmp / "log"
         self.log.write_text("")
-        self.env = {"PROBE_RS": str(stub), "STUB_LOG": str(self.log), "NRF54_TEST": "1"}
+        self.env = {
+            "PROBE_RS": str(stub),
+            "STUB_LOG": str(self.log),
+            "NRF54_TEST": "1",
+            "NRF54_PROBE": PROBE,
+        }
 
     def calls(self):
         return [ln for ln in self.log.read_text().splitlines() if ln]
@@ -493,7 +498,7 @@ class Shell(unittest.TestCase):
     def test_backup_refuses_a_missing_or_wrong_probe_before_any_read(self):
         for listing in [
             "The following debug probes were found:\n[0]: ESP JTAG -- 303a:1001:AA (EspJtag)",
-            "[0]: X -- 2886:0066-1:69C403A1 (CMSIS-DAP)\n[1]: X -- 2886:0066-1:69C403A1 (CMSIS-DAP)",
+            "[0]: X -- 2886:0066-1:0123ABCD (CMSIS-DAP)\n[1]: X -- 2886:0066-1:0123ABCD (CMSIS-DAP)",
             "[0]: X -- 2886:0066-1:OTHERSERIAL (CMSIS-DAP)",
         ]:
             out = self.tmp / "bk"
@@ -790,7 +795,7 @@ class Shell(unittest.TestCase):
         # the default probe is also attached: only the override may be used
         listing = (
             "[0]: X -- 0D28:0204-0:ABC123def (CMSIS-DAP)\n"
-            "[1]: Y -- 2886:0066-1:69C403A1 (CMSIS-DAP)"
+            "[1]: Y -- 2886:0066-1:0123ABCD (CMSIS-DAP)"
         )
         r = self.backup(self.tmp / "bk", NRF54_PROBE=self.ALT, STUB_LIST=listing)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -802,7 +807,7 @@ class Shell(unittest.TestCase):
 
     def test_probe_override_needs_exactly_one_matching_probe(self):
         for listing in [
-            "[0]: X -- 2886:0066-1:69C403A1 (CMSIS-DAP)",
+            "[0]: X -- 2886:0066-1:0123ABCD (CMSIS-DAP)",
             "[0]: X -- 0D28:0204-0:ABC123def (CMSIS-DAP)\n[1]: X -- 0D28:0204-1:ABC123def (CMSIS-DAP)",
             "[0]: X -- 0D28:0204-0:ABC123defX (CMSIS-DAP)",
         ]:
@@ -850,8 +855,19 @@ class Shell(unittest.TestCase):
             if f.name != "nrf54-common.sh":
                 self.assertIn("set -euo pipefail", text)
         common = (TOOLS / "nrf54-common.sh").read_text()
-        self.assertIn(PROBE, common)
         self.assertIn("--probe", common)
+
+    def test_built_in_probe_default_is_a_valid_selector(self):
+        # Source the library with NRF54_PROBE unset and read the default back, so the
+        # test checks its shape without spelling out the serial.
+        env = {k: v for k, v in os.environ.items() if k != "NRF54_PROBE"}
+        r = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-c", 'source "$1"; printf %s "$NRF54_PROBE"', "_",
+             str(TOOLS / "nrf54-common.sh")],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stdout, r"^[0-9A-Fa-f]{4}:[0-9A-Fa-f]{4}:[0-9A-Za-z]+$")
 
     def test_every_python_tool_runs_isolated(self):
         for f in TOOLS.glob("nrf54-*.sh"):
