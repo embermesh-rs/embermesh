@@ -124,6 +124,9 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
   instead of boot-looping. On the nRF54L15, `dfu` replies that it needs SWD.
 - Radio sleep holds the radio in reset until the next probe. System OFF powers the board's own
   rails down (GPS, display, buzzer, PA rails).
+- On the XIAO nRF54L15, System OFF also turns the LED off (it is active low), cuts the antenna
+  switch power (P2.03), the battery divider enable (P1.15) and the LoRa RXEN (P1.11), and parks
+  the unused IMU rail enable (P0.01) low. ZephCore leaves them as they ran. Boot restores them.
 - The adaptive CAD, RX duty-cycle and low-battery power-off policies are ZephCore's. Where
   EmberMesh differs, it is in how the radio chip is driven, not what you see.
 

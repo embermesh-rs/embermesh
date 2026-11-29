@@ -10,7 +10,7 @@
 //! | RF switch RXEN | P1.11 (TX side: DIO2) |
 //! | antenna switch (2.4 GHz) | RF_SW_PWR P2.03 high, RF_SW_CTL P2.05 low |
 //! | battery | AIN7 = P1.14, divider enable VBAT_EN P1.15 held high, `mV = raw * 7200 / 4096` |
-//! | LED (active high) | `led0` P2.00 |
+//! | LED (active low) | `led0` P2.00 |
 //! | user button | P0.00 (wakes from System OFF) |
 //! | wired link | UARTE20: TX P1.09, RX P1.08 (the SAMD11 CDC bridge) |
 //!
@@ -25,7 +25,7 @@ use heapless::Vec;
 
 use crate::board::{
     BatteryHw, BatterySpec, BoardDef, BoardParts, BoardSpec, EnableMode, Leds, LoraPins, WakePin,
-    XtalCaps, park, park_raw, set_leds_active_high,
+    XtalCaps, park, park_raw,
 };
 use crate::chip::{ChipParts, WiredParts, chip_parts};
 
@@ -80,8 +80,22 @@ pub static SPEC: BoardSpec = BoardSpec {
     }),
     // NRESET P1.06.
     lora_nreset: (1, 6),
-    // No switched rail: ZephCore's power-off only holds the LoRa NRESET low.
-    off_pins: &[],
+    // Pins keep their level in System OFF, and only the wake button (P0.00) is needed there.
+    // ZephCore leaves all of these as they ran; EmberMesh drives them, and boot drives each back:
+    // - LED P2.00 high: the LED is active low, a low pin would stay lit.
+    // - RF_SW_PWR P2.03 low: the 2.4 GHz antenna switch is unused while the chip is off.
+    //   RF_SW_CTL P2.05 stays low, so no pin drives the unpowered switch.
+    // - VBAT_EN P1.15 low: opens the battery divider, which would drain the cell through its
+    //   resistors; only the battery sampler needs it.
+    // - RXEN P1.11 low: the LoRa RF switch input; the radio is held in reset.
+    // - P0.01 low: the PDM/IMU rail enable, which nothing on this board uses.
+    off_pins: &[
+        (2, 0, Level::High),
+        (2, 3, Level::Low),
+        (1, 15, Level::Low),
+        (1, 11, Level::Low),
+        (0, 1, Level::Low),
+    ],
 };
 
 impl BoardDef for XiaoNrf54l15 {
@@ -96,9 +110,8 @@ impl BoardDef for XiaoNrf54l15 {
         park_raw(1, 11, Level::Low);
         // VBAT_EN high: the divider is on for the whole run (the battery sampler keeps the pin).
         let vbat_enable = Output::new(p.P1_15, Level::High, OutputDrive::Standard);
-        // led0 P2.00, active high: off is low.
-        set_leds_active_high();
-        let heartbeat = Output::new(p.P2_00, Level::Low, OutputDrive::Standard);
+        // led0 P2.00 is active low: off is high.
+        let heartbeat = Output::new(p.P2_00, Level::High, OutputDrive::Standard);
 
         let lora = LoraPins {
             spi: p.SERIAL00,
