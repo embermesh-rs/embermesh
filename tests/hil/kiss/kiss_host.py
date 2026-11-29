@@ -2,7 +2,10 @@
 """Minimal KISS-modem host for the EmberMesh / ZephCore KISS firmware (termios, no pyserial).
 
 Usage:  python3 -I kiss_host.py [--port /dev/ttyACM0 | --serial-substr <SERIAL>] [--advert-name NAME]
-                                [--rx-seconds N] [tests...]
+                                [--rx-seconds N] [--test-radio FREQ_MHZ,BW_KHZ,SF,CR] [tests...]
+Test channel: required (except for `touch`), from --test-radio or the environment variable
+EMBERMESH_TEST_RADIO, e.g. EMBERMESH_TEST_RADIO="<freq MHz>,<bw kHz>,<sf>,<cr>". There is no
+default: choose a channel that is legal in your region and not the live mesh.
 Tests (default: all but touch): ping identity radio rx tx crypto recover touch
 Never prints private data: only public key prefixes, lengths and pass/fail.
 The `touch` test performs a 1200-baud touch (device drops into the UF2 bootloader).
@@ -14,9 +17,31 @@ CMD_DATA, CMD_HW = 0x00, 0x06
 HW = dict(IDENTITY=1, RANDOM=2, VERIFY=3, SIGN=4, ENCRYPT=5, DECRYPT=6, KEYEX=7, HASH=8, SET_RADIO=9,
           SET_TXP=10, GET_RADIO=11, GET_TXP=12, RSSI=13, BUSY=14, AIRTIME=15, NOISE=16, VERSION=17,
           STATS=18, BATT=19, TEMP=20, SENSORS=21, NAME=22, PING=23, REBOOT=24)
-# The only radio preset the harness ever sets: the test channel (never the live mesh preset).
-TEST_FREQ, TEST_BW, TEST_SF, TEST_CR = 913_800_000, 500_000, 11, 5
-TEST_PRESET = (TEST_FREQ, TEST_BW, TEST_SF, TEST_CR)
+# The only radio preset the harness ever sets: the user-chosen test channel (never the live mesh
+# preset). No default: set by set_test_radio() from --test-radio or EMBERMESH_TEST_RADIO.
+TEST_FREQ = TEST_BW = TEST_SF = TEST_CR = TEST_PRESET = None
+
+
+def parse_test_radio(spec):
+    """Parses "freq_mhz,bw_khz,sf,cr" into (freq_hz, bw_hz, sf, cr); exits on a bad spec."""
+    try:
+        f, b, sf, cr = spec.split(",")
+        out = (round(float(f) * 1e6), round(float(b) * 1e3), int(sf), int(cr))
+    except ValueError:
+        sys.exit(f"bad test radio {spec!r}: expected FREQ_MHZ,BW_KHZ,SF,CR")
+    if out[0] <= 0 or out[1] <= 0 or not 5 <= out[2] <= 12 or not 5 <= out[3] <= 8:
+        sys.exit(f"bad test radio {spec!r}: out of range")
+    return out
+
+
+def set_test_radio(spec):
+    global TEST_FREQ, TEST_BW, TEST_SF, TEST_CR, TEST_PRESET
+    if not spec:
+        sys.exit("no test radio channel given. Choose a test channel that is legal in your region "
+                 "(not the live mesh) and pass --test-radio FREQ_MHZ,BW_KHZ,SF,CR or set "
+                 "EMBERMESH_TEST_RADIO to the same.")
+    TEST_PRESET = parse_test_radio(spec)
+    TEST_FREQ, TEST_BW, TEST_SF, TEST_CR = TEST_PRESET
 RESP_OK, RESP_ERR, RESP_TXDONE, RESP_RXMETA = 0xF0, 0xF1, 0xF8, 0xF9
 ERR = dict(INVALID_LENGTH=1, INVALID_PARAM=2, NO_CALLBACK=3, MAC_FAILED=4, UNKNOWN_CMD=5,
            ENCRYPT_FAILED=6, TX_BUSY=7)
@@ -295,13 +320,14 @@ def t_touch(path):
 
 def main():
     args = sys.argv[1:]
-    port = None; substr = None; name = "hil-kiss"; rx_s = 60; server_key = None; tests = []
+    port = None; substr = None; radio = os.environ.get("EMBERMESH_TEST_RADIO"); name = "hil-kiss"; rx_s = 60; server_key = None; tests = []
     while args:
         a = args.pop(0)
         if a == "--port": port = args.pop(0)
         elif a == "--serial-substr": substr = args.pop(0)
         elif a == "--advert-name": name = args.pop(0)
         elif a == "--rx-seconds": rx_s = int(args.pop(0))
+        elif a == "--test-radio": radio = args.pop(0)
         elif a == "--server-key": server_key = args.pop(0)
         else: tests.append(a)
     tests = tests or ["ping", "identity", "radio", "crypto", "recover", "rx", "tx"]
@@ -310,6 +336,7 @@ def main():
     port = port or find_port(substr)
     if "touch" in tests:
         return t_touch(port)
+    set_test_radio(radio)
     m = Modem(port); m.drain()
     pub = None
     for t in tests:

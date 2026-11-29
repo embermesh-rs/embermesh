@@ -267,7 +267,7 @@ much of the world, so you must choose your region's preset. Receiving stays on.
    rate, separated by commas:
 
    ```text
-   set radio 910.525,62.5,7,5
+   set radio <freq>,<bw>,<sf>,<cr>
    OK - reboot to apply (CAD reset)
    ```
 

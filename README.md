@@ -103,6 +103,14 @@ cargo test --locked --workspace
 cargo test --locked --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu
 ```
 
+The hardware-in-the-loop scripts in `tests/hil/` transmit, so they need a test channel that is legal
+in your region and is not your live mesh. They have no default: pass `--test-radio
+FREQ_MHZ,BW_KHZ,SF,CR` or set `EMBERMESH_TEST_RADIO` to the same, or they exit with an error.
+
+```sh
+EMBERMESH_TEST_RADIO="<freq>,<bw>,<sf>,<cr>" python3 -I tests/hil/kiss/kiss_host.py --serial-substr <SERIAL>
+```
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
