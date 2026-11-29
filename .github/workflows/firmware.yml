@@ -59,6 +59,10 @@ jobs:
         run: >
           cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf
           --no-default-features --features nrf54l15,uart-companion,debug-awake -- -D warnings
+      - name: clippy (nRF54L15, RTT log)
+        run: >
+          cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf
+          --no-default-features --features nrf54l15,uart-companion,debug-awake,rtt -- -D warnings
       - name: clippy (nRF54L15, p256-selftest)
         run: >
           cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf

@@ -34,6 +34,8 @@ cargo clippy --lib --bins --features display,gps,button-debug,dev-stats -- -D wa
 cargo clippy --lib --bins --features epd,dev-stats -- -D warnings                          # T-Echo extras
 cargo clippy --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
     --features nrf54l15,uart-companion,debug-awake -- -D warnings        # nRF54L15
+cargo clippy --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
+    --features nrf54l15,uart-companion,debug-awake,rtt -- -D warnings    # nRF54L15, RTT log
 # from the embermesh root, not fw-nrf (fw-nrf/.cargo is the nightly thumb config):
 #   cargo test --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu
 ```

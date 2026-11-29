@@ -82,7 +82,7 @@ nRF52840 images (17):
 
 nRF54L15 images (5, plus a `-dev` copy of each): `xiao_nrf54l15_{repeater,companion,room_server,sensor,kiss}`.
 The app starts at address 0. Do not flash the `-dev` copies on a node you use: they turn on
-`uart-companion` and `debug-awake` for hardware testing.
+`uart-companion`, `debug-awake` and `rtt` for hardware testing (log over RTT: [`rtt.md`](rtt.md)).
 
 The app base is the first address the bootloader hands to the app. It depends on the board's
 SoftDevice layout (S140 v7 on the XIAO, v6.1.1 on the others), so an image only fits the boards of
@@ -178,6 +178,7 @@ other shipped roles); nothing else adds features. To change what an image carrie
 | `gps` | GPS receiver driver and duty cycle. | T1 and T-Echo images except KISS |
 | `uart-companion` | nRF54L15 only: the companion also answers on the UART. | `-dev` images only |
 | `debug-awake` | A power-off ends in an awake loop so a probe can attach. | `-dev` images only |
+| `rtt` | nRF54L15 only: mirrors the log and the panic cause to RTT. | `-dev` images only |
 | `p256-selftest` | On-target P-256 known-answer test image. | never |
 | `dev-stats` | Log stack high-water and free RAM periodically. | never |
 | `hfxo-always-held` | Hold the high-frequency crystal for the whole run (fallback). | never |
@@ -221,7 +222,7 @@ and, in `fw-nrf`, `cargo clippy --locked --lib --bins -- -D warnings` once per c
 `--all-targets` or `--all-features` run: its lib and bins have no test targets (they only build for
 the chip), and the chip features `nrf52840` and `nrf54l15` cannot be on together. The nRF54L15 run
 is `cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-default-features
---features nrf54l15,uart-companion,debug-awake -- -D warnings` (more feature sets:
+--features nrf54l15,uart-companion,debug-awake -- -D warnings` (and once more with `,rtt` added; more feature sets:
 [`fw-nrf/README.md`](../fw-nrf/README.md)).
 
 ## Patched crates

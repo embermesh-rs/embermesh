@@ -17,7 +17,7 @@ boards: xiao-nrf52840 (xiao), heltec-t1 (t1), rak3401-1w (rak), lilygo-techo (te
 roles:  companion repeater room-server sensor kiss bringup p256-selftest
 
 build writes fw-nrf/out/<bin>.{elf,bin,uf2} (nRF52840) or <bin>.{elf,hex} (nRF54L15).
---dev builds the nRF54L15 `-dev` variant (uart-companion, debug-awake).
+--dev builds the nRF54L15 `-dev` variant (uart-companion, debug-awake, rtt).
 --target-kib and --fail-kib replace the warn and fail size gates of every image built.
 Environment: ONLY=\"bin ...\" (build all), VERBOSE=1, UF2CONV=<path>, SOURCE_DATE_EPOCH.
 flash: nRF52840 boards need --serial; for the nRF54L15 --serial is an optional probe selector

@@ -151,7 +151,7 @@ pub fn features(img: &Image, dev: bool, verbose: bool) -> Vec<&'static str> {
         f.extend(["stack-logs", "info-logs"]);
     }
     if dev || img.dev_only() {
-        f.extend(["uart-companion", "debug-awake"]);
+        f.extend(["uart-companion", "debug-awake", "rtt"]);
     }
     f
 }
@@ -425,11 +425,11 @@ mod tests {
         );
         assert_eq!(
             feats(Board::Xiao54, Role::Companion, true, false),
-            "nrf54l15,quiet-logs,uart-companion,debug-awake"
+            "nrf54l15,quiet-logs,uart-companion,debug-awake,rtt"
         );
         assert_eq!(
             feats(Board::Xiao54, Role::Bringup, false, false),
-            "nrf54l15,stack-logs,uart-companion,debug-awake"
+            "nrf54l15,stack-logs,uart-companion,debug-awake,rtt"
         );
     }
 }
