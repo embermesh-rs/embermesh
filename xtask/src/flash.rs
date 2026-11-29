@@ -103,11 +103,48 @@ fn attached() -> BTreeMap<String, String> {
     found
 }
 
-fn cdc_path(serial: &str) -> Option<PathBuf> {
-    names(SERIAL_DIR)
+/// The by-id name to touch for `serial`: the companion interface `-if00`, never the trace port
+/// (`-if02`, `usb-trace` builds). Without an `-if00`, the lowest name, so the choice is stable
+/// whatever order the directory lists in.
+pub fn touch_name<I: IntoIterator<Item = String>>(names: I, serial: &str) -> Option<String> {
+    let mut same: Vec<String> = names
         .into_iter()
-        .find(|n| cdc_serial(n) == Some(serial))
-        .map(|n| Path::new(SERIAL_DIR).join(n))
+        .filter(|n| cdc_serial(n) == Some(serial))
+        .collect();
+    same.sort();
+    let i = same.iter().position(|n| n.ends_with("-if00")).unwrap_or(0);
+    (i < same.len()).then(|| same.swap_remove(i))
+}
+
+fn cdc_path(serial: &str) -> Option<PathBuf> {
+    touch_name(names(SERIAL_DIR), serial).map(|n| Path::new(SERIAL_DIR).join(n))
+}
+
+/// Runs `cmd`, killing it if it has not exited within `secs`.
+fn run_bounded(cmd: &mut Command, secs: u64) -> Result<()> {
+    let mut child = cmd.spawn()?;
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(Error::from(format!(
+                    "{:?} failed: {status}",
+                    cmd.get_program()
+                )))
+            };
+        }
+        if Instant::now() >= end {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::from(format!(
+                "{:?} did not finish within {secs} s",
+                cmd.get_program()
+            )));
+        }
+        sleep(Duration::from_millis(50));
+    }
 }
 
 fn drive_path(serial: &str) -> PathBuf {
@@ -254,8 +291,10 @@ fn flash_uf2(root: &Path, uf2: &Path, base: u32, args: &FlashArgs) -> Result<()>
             ))
         })?;
         println!("1200-baud touch on {}", port.display());
-        run(Command::new("stty").arg("-F").arg(&port).arg("1200"))?;
-        wait_for("the UF2 drive", 20, || drive.exists())?;
+        run_bounded(Command::new("stty").arg("-F").arg(&port).arg("1200"), 5)?;
+        wait_for("the UF2 drive after the 1200-baud touch", 30, || {
+            drive.exists()
+        })?;
     }
     let dev = fs::canonicalize(&drive)?;
     let drive_serial = output(Command::new("lsblk").args(["-rno", "SERIAL"]).arg(&dev))?;
@@ -343,6 +382,29 @@ mod tests {
         );
         assert_eq!(drive_serial("usb-Other_X-0:0"), None);
         assert_eq!(drive_serial("usb-Adafruit_nRF_UF2_-0:0"), None);
+    }
+
+    #[test]
+    fn touch_prefers_if00_in_any_order() {
+        let a = "usb-EmberMesh_EmberMesh_Companion_0123456789ABCDEF-if00";
+        let b = "usb-EmberMesh_EmberMesh_Companion_0123456789ABCDEF-if02";
+        let other = "usb-EmberMesh_EmberMesh_Companion_FEDCBA9876543210-if00";
+        for order in [[a, b, other], [b, a, other], [other, b, a]] {
+            let got = touch_name(order.iter().map(|s| s.to_string()), "0123456789ABCDEF");
+            assert_eq!(got.as_deref(), Some(a));
+        }
+        let only = touch_name([b.to_string()], "0123456789ABCDEF");
+        assert_eq!(only.as_deref(), Some(b));
+        assert_eq!(touch_name([a.to_string()], "FEDCBA9876543210"), None);
+        assert_eq!(touch_name(Vec::new(), "0123456789ABCDEF"), None);
+    }
+
+    #[test]
+    fn wait_times_out_with_a_clear_error() {
+        let err = wait_for("the UF2 drive", 0, || false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("timed out waiting for the UF2 drive"), "{err}");
     }
 
     #[test]
