@@ -1,0 +1,318 @@
+//! Flashing one image to a board.
+//!
+//! nRF52840 boards take a UF2 file on the bootloader's mass-storage drive; the drive is found by
+//! the board serial under `/dev/disk/by-id`, never by a `/dev/sdX` or `/dev/ttyACMn` name. The
+//! nRF54L15 goes through `fw-nrf/tools/nrf54-flash.sh`. Nothing but the UF2 is written.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use crate::cli::FlashArgs;
+use crate::table::Chip;
+use crate::{Error, Result, run};
+
+const SERIAL_DIR: &str = "/dev/serial/by-id";
+const DISK_DIR: &str = "/dev/disk/by-id";
+/// Prefix of the USB CDC port names of EmberMesh firmware.
+const CDC_PREFIX: &str = "usb-EmberMesh_";
+/// Prefix of the Adafruit UF2 bootloader drive names.
+const DRIVE_PREFIX: &str = "usb-Adafruit_nRF_UF2_";
+
+/// The serial in a `/dev/serial/by-id` name such as `usb-EmberMesh_EmberMesh_Companion_<S>-if00`.
+pub fn cdc_serial(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix(CDC_PREFIX)?;
+    let (head, _interface) = rest.rsplit_once("-if")?;
+    let (_, serial) = head.rsplit_once('_')?;
+    valid_serial(serial).then_some(serial)
+}
+
+/// The serial in a `/dev/disk/by-id` name such as `usb-Adafruit_nRF_UF2_<S>-0:0`.
+pub fn drive_serial(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix(DRIVE_PREFIX)?;
+    let (serial, lun) = rest.rsplit_once('-')?;
+    (lun == "0:0" && valid_serial(serial)).then_some(serial)
+}
+
+/// A serial is plain alphanumerics, so it is safe inside a path.
+pub fn valid_serial(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// Picks the board to flash among the attached ones.
+pub fn choose(attached: &BTreeSet<String>, wanted: Option<&str>) -> Result<String> {
+    if let Some(w) = wanted {
+        if !valid_serial(w) {
+            return Err(Error::from(format!("`{w}` is not a board serial")));
+        }
+        let hit = attached.iter().find(|s| s.eq_ignore_ascii_case(w));
+        return hit.cloned().ok_or_else(|| {
+            Error::from(format!(
+                "no board with serial {w} is attached (found: {})",
+                list(attached)
+            ))
+        });
+    }
+    let mut it = attached.iter();
+    match (it.next(), it.next()) {
+        (Some(only), None) => Ok(only.clone()),
+        (None, _) => Err(Error::from("no EmberMesh board is attached")),
+        _ => Err(Error::from(format!(
+            "more than one board is attached ({}); pick one with --serial",
+            list(attached)
+        ))),
+    }
+}
+
+fn list(set: &BTreeSet<String>) -> String {
+    if set.is_empty() {
+        "none".into()
+    } else {
+        set.iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn names(dir: &str) -> Vec<String> {
+    fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn attached() -> BTreeSet<String> {
+    let cdc = names(SERIAL_DIR);
+    let drives = names(DISK_DIR);
+    cdc.iter()
+        .filter_map(|n| cdc_serial(n))
+        .chain(drives.iter().filter_map(|n| drive_serial(n)))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn cdc_path(serial: &str) -> Option<PathBuf> {
+    names(SERIAL_DIR)
+        .into_iter()
+        .find(|n| cdc_serial(n) == Some(serial))
+        .map(|n| Path::new(SERIAL_DIR).join(n))
+}
+
+fn drive_path(serial: &str) -> PathBuf {
+    Path::new(DISK_DIR).join(format!("{DRIVE_PREFIX}{serial}-0:0"))
+}
+
+fn wait_for(what: &str, secs: u64, mut ready: impl FnMut() -> bool) -> Result<()> {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while !ready() {
+        if Instant::now() >= end {
+            return Err(Error::from(format!("timed out waiting for {what}")));
+        }
+        sleep(Duration::from_millis(200));
+    }
+    Ok(())
+}
+
+fn output(cmd: &mut Command) -> Result<String> {
+    let out = cmd.output()?;
+    if !out.status.success() {
+        return Err(Error::from(format!(
+            "{:?} failed: {}",
+            cmd.get_program(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The mount point in `udisksctl mount` output ("Mounted /dev/sda at /run/media/u/UF2BOOT.").
+pub fn parse_mount(out: &str) -> Option<String> {
+    let (_, at) = out.trim().split_once(" at ")?;
+    let p = at.trim().trim_end_matches('.');
+    p.starts_with('/').then(|| p.to_string())
+}
+
+fn mount_point(dev: &Path) -> Result<Option<String>> {
+    let out = output(Command::new("lsblk").args(["-rno", "MOUNTPOINT"]).arg(dev))?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.replace("\\x20", " ")))
+}
+
+/// Flashes `args.image` from `out_dir`.
+pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
+    let out_dir = root.join("fw-nrf/out");
+    let img = args.image;
+    let stem = img.stem(args.dev);
+    match img.chip {
+        Chip::Nrf54l15 => {
+            let elf = out_dir.join(format!("{stem}.elf"));
+            if !elf.is_file() {
+                return Err(Error::from(format!(
+                    "{} not found; run `cargo xtask build {} {}{}` first",
+                    elf.display(),
+                    img.board,
+                    img.role,
+                    if args.dev { " --dev" } else { "" }
+                )));
+            }
+            let mut c = Command::new("bash");
+            c.args(["--noprofile", "--norc"])
+                .arg(root.join("fw-nrf/tools/nrf54-flash.sh"))
+                .arg(&elf);
+            if let Some(probe) = &args.serial {
+                c.env("NRF54_PROBE", probe);
+            }
+            run(&mut c)
+        }
+        Chip::Nrf52840 => flash_uf2(root, &out_dir.join(format!("{stem}.uf2")), img.base, args),
+    }
+}
+
+fn flash_uf2(root: &Path, uf2: &Path, base: u32, args: &FlashArgs) -> Result<()> {
+    if !uf2.is_file() {
+        return Err(Error::from(format!(
+            "{} not found; run `cargo xtask build {} {}` first",
+            uf2.display(),
+            args.image.board,
+            args.image.role
+        )));
+    }
+    // The same check the build ran: right family, right base, nothing at or above the bond store.
+    run(Command::new("python3")
+        .arg("-I")
+        .arg(root.join("fw-nrf/tools/check_uf2.py"))
+        .arg(uf2)
+        .arg(format!("{base:#x}")))?;
+
+    let serial = choose(&attached(), args.serial.as_deref())?;
+    let drive = drive_path(&serial);
+    if !drive.exists() {
+        let port = cdc_path(&serial).ok_or_else(|| {
+            Error::from(format!(
+                "board {serial} has neither a CDC port nor a UF2 drive"
+            ))
+        })?;
+        println!("1200-baud touch on {}", port.display());
+        run(Command::new("stty").arg("-F").arg(&port).arg("1200"))?;
+        wait_for("the UF2 drive", 20, || drive.exists())?;
+    }
+    let dev = fs::canonicalize(&drive)?;
+    let drive_serial = output(Command::new("lsblk").args(["-rno", "SERIAL"]).arg(&dev))?;
+    if !drive_serial
+        .lines()
+        .any(|l| l.trim().eq_ignore_ascii_case(&serial))
+    {
+        return Err(Error::from(format!(
+            "the drive {} reports serial `{}`, not {serial}; nothing was written",
+            drive.display(),
+            drive_serial.trim()
+        )));
+    }
+    let mount = match mount_point(&dev)? {
+        Some(m) => m,
+        None => {
+            let out = output(
+                Command::new("udisksctl")
+                    .args(["mount", "--no-user-interaction", "-b"])
+                    .arg(&dev),
+            )?;
+            parse_mount(&out).ok_or_else(|| {
+                Error::from(format!("cannot read the mount point from `{}`", out.trim()))
+            })?
+        }
+    };
+    let name = uf2.file_name().ok_or("the UF2 path has no file name")?;
+    let dest = Path::new(&mount).join(name);
+    println!("copying {} to {}", uf2.display(), dest.display());
+    if let Err(e) = fs::copy(uf2, &dest) {
+        // The bootloader resets when the last block lands, so the drive can vanish under the copy.
+        if drive.exists() {
+            return Err(e.into());
+        }
+        eprintln!("note: the drive went away during the copy ({e}); checking the board restarts");
+    }
+    wait_for("the UF2 drive to leave", 30, || !drive.exists())?;
+    wait_for("the board to reappear", 30, || cdc_path(&serial).is_some())?;
+    println!("flashed {serial}: the board restarted");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn cdc_names() {
+        assert_eq!(
+            cdc_serial("usb-EmberMesh_EmberMesh_Companion_0123456789ABCDEF-if00"),
+            Some("0123456789ABCDEF")
+        );
+        assert_eq!(
+            cdc_serial("usb-EmberMesh_EmberMesh_Room_Server_FEDCBA9876543210-if00"),
+            Some("FEDCBA9876543210")
+        );
+        assert_eq!(
+            cdc_serial("usb-Seeed_Studio_XIAO_nrf54_CMSIS-DAP_69C403A1-if02"),
+            None
+        );
+        assert_eq!(cdc_serial("usb-EmberMesh_NoInterface_ABC"), None);
+        assert_eq!(cdc_serial("usb-EmberMesh_Bad_../x-if00"), None);
+    }
+
+    #[test]
+    fn drive_names() {
+        assert_eq!(
+            drive_serial("usb-Adafruit_nRF_UF2_0123456789ABCDEF-0:0"),
+            Some("0123456789ABCDEF")
+        );
+        assert_eq!(
+            drive_serial("usb-Adafruit_nRF_UF2_0123456789ABCDEF-0:0-part1"),
+            None
+        );
+        assert_eq!(drive_serial("usb-Other_X-0:0"), None);
+        assert_eq!(drive_serial("usb-Adafruit_nRF_UF2_-0:0"), None);
+    }
+
+    #[test]
+    fn serials() {
+        assert!(valid_serial("0123456789ABCDEF"));
+        assert!(!valid_serial(""));
+        assert!(!valid_serial("a/b"));
+        assert!(!valid_serial(".."));
+    }
+
+    #[test]
+    fn choose_refuses_ambiguity() {
+        let two = set(&["AAA", "BBB"]);
+        let err = choose(&two, None).unwrap_err().to_string();
+        assert!(err.contains("--serial") && err.contains("AAA") && err.contains("BBB"));
+        assert_eq!(choose(&two, Some("bbb")).unwrap(), "BBB");
+        assert!(choose(&two, Some("CCC")).is_err());
+        assert!(choose(&two, Some("../x")).is_err());
+        assert_eq!(choose(&set(&["AAA"]), None).unwrap(), "AAA");
+        assert!(choose(&set(&[]), None).is_err());
+    }
+
+    #[test]
+    fn mount_output() {
+        assert_eq!(
+            parse_mount("Mounted /dev/sda at /run/media/me/UF2BOOT.\n").as_deref(),
+            Some("/run/media/me/UF2BOOT")
+        );
+        assert_eq!(parse_mount("nonsense"), None);
+        assert_eq!(parse_mount("Mounted x at relative"), None);
+    }
+}

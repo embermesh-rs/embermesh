@@ -1,0 +1,548 @@
+//! The board and role table: the one place that says which images exist, how each is built and
+//! where it links.
+
+use std::fmt;
+
+/// A chip the firmware builds for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Chip {
+    /// nRF52840 behind the Adafruit UF2 bootloader.
+    Nrf52840,
+    /// nRF54L15, flashed over SWD.
+    Nrf54l15,
+}
+
+impl Chip {
+    /// The Cargo feature that selects the chip in `fw-nrf`.
+    pub const fn feature(self) -> &'static str {
+        match self {
+            Chip::Nrf52840 => "nrf52840",
+            Chip::Nrf54l15 => "nrf54l15",
+        }
+    }
+
+    /// Explicit `--target` for cargo. The nRF52840 target is the default of `fw-nrf/.cargo`.
+    pub const fn cargo_target(self) -> Option<&'static str> {
+        match self {
+            Chip::Nrf52840 => None,
+            Chip::Nrf54l15 => Some("thumbv8m.main-none-eabihf"),
+        }
+    }
+
+    /// Directory below `fw-nrf/target` that holds the release ELFs.
+    pub const fn target_dir(self) -> &'static str {
+        match self {
+            Chip::Nrf52840 => "thumbv7em-none-eabihf",
+            Chip::Nrf54l15 => "thumbv8m.main-none-eabihf",
+        }
+    }
+
+    /// End of the application window (exclusive).
+    pub const fn limit(self) -> u32 {
+        match self {
+            Chip::Nrf52840 => 0xD_0000,
+            Chip::Nrf54l15 => 0x14_A000,
+        }
+    }
+
+    /// Start of RAM as the linker sees it.
+    pub const fn ram_start(self) -> u32 {
+        match self {
+            Chip::Nrf52840 => 0x2000_0008,
+            Chip::Nrf54l15 => 0x2000_0000,
+        }
+    }
+
+    /// Image size in bytes above which the build fails.
+    pub const fn fail_bytes(self) -> u32 {
+        match self {
+            Chip::Nrf52840 => 640 * 1024,
+            Chip::Nrf54l15 => self.limit(),
+        }
+    }
+}
+
+/// A supported board.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Board {
+    /// Seeed XIAO nRF52840.
+    Xiao,
+    /// Heltec Mesh Node T1.
+    HeltecT1,
+    /// RAK3401 with the RAK13302 1 W front end.
+    Rak3401,
+    /// LilyGo T-Echo.
+    Techo,
+    /// Seeed XIAO nRF54L15.
+    Xiao54,
+}
+
+impl Board {
+    /// Every board, in table order.
+    pub const ALL: [Board; 5] = [
+        Board::Xiao,
+        Board::HeltecT1,
+        Board::Rak3401,
+        Board::Techo,
+        Board::Xiao54,
+    ];
+
+    /// Canonical command-line name.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Board::Xiao => "xiao-nrf52840",
+            Board::HeltecT1 => "heltec-t1",
+            Board::Rak3401 => "rak3401-1w",
+            Board::Techo => "lilygo-techo",
+            Board::Xiao54 => "xiao-nrf54l15",
+        }
+    }
+
+    const fn alias(self) -> &'static str {
+        match self {
+            Board::Xiao => "xiao",
+            Board::HeltecT1 => "t1",
+            Board::Rak3401 => "rak",
+            Board::Techo => "techo",
+            Board::Xiao54 => "xiao54",
+        }
+    }
+
+    /// Looks a board up by its canonical name or short alias.
+    pub fn parse(s: &str) -> Option<Board> {
+        Board::ALL
+            .into_iter()
+            .find(|b| s == b.name() || s == b.alias())
+    }
+}
+
+impl fmt::Display for Board {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// What an image does. The first five are shipped roles; the last two are bring-up tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Role {
+    /// Companion radio.
+    Companion,
+    /// Repeater.
+    Repeater,
+    /// Room server.
+    RoomServer,
+    /// Sensor node.
+    Sensor,
+    /// KISS modem.
+    Kiss,
+    /// Hardware bring-up image.
+    Bringup,
+    /// On-target P-256 known-answer test.
+    P256Selftest,
+}
+
+impl Role {
+    const ALL: [Role; 7] = [
+        Role::Companion,
+        Role::Repeater,
+        Role::RoomServer,
+        Role::Sensor,
+        Role::Kiss,
+        Role::Bringup,
+        Role::P256Selftest,
+    ];
+
+    /// Canonical command-line name.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Role::Companion => "companion",
+            Role::Repeater => "repeater",
+            Role::RoomServer => "room-server",
+            Role::Sensor => "sensor",
+            Role::Kiss => "kiss",
+            Role::Bringup => "bringup",
+            Role::P256Selftest => "p256-selftest",
+        }
+    }
+
+    /// Looks a role up by name; `_` and `-` are interchangeable.
+    pub fn parse(s: &str) -> Option<Role> {
+        let s = s.replace('_', "-");
+        Role::ALL.into_iter().find(|r| r.name() == s)
+    }
+
+    /// Bring-up and self-test roles are never shipped and keep their own log set.
+    pub const fn is_dev(self) -> bool {
+        matches!(self, Role::Bringup | Role::P256Selftest)
+    }
+
+    /// Free RAM (KiB) wanted between the statics and the stack; 0 for none.
+    pub const fn min_free_kib(self) -> u32 {
+        match self {
+            Role::Companion => 16,
+            Role::Bringup | Role::P256Selftest => 0,
+            _ => 64,
+        }
+    }
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// One buildable image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Image {
+    /// Board it runs on.
+    pub board: Board,
+    /// Role it plays.
+    pub role: Role,
+    /// Cargo binary name; also the output file stem.
+    pub bin: &'static str,
+    /// Chip it is built for.
+    pub chip: Chip,
+    /// Cargo features on top of the chip and log features.
+    pub features: &'static [&'static str],
+    /// Flash address the image links at.
+    pub base: u32,
+    /// Flash size (KiB) above which the build warns; 0 for no target.
+    pub target_kib: u32,
+    /// Whether the image is shipped; debug-only images are never published.
+    pub shipped: bool,
+}
+
+const fn img(
+    board: Board,
+    role: Role,
+    bin: &'static str,
+    features: &'static [&'static str],
+    base: u32,
+    target_kib: u32,
+) -> Image {
+    let chip = match board {
+        Board::Xiao54 => Chip::Nrf54l15,
+        _ => Chip::Nrf52840,
+    };
+    Image {
+        board,
+        role,
+        bin,
+        chip,
+        features,
+        base,
+        target_kib,
+        shipped: !role.is_dev(),
+    }
+}
+
+const XIAO_BASE: u32 = 0x27000;
+const S140V6_BASE: u32 = 0x26000;
+
+use Board::{HeltecT1, Rak3401, Techo, Xiao, Xiao54};
+use Role::{Bringup, Companion, Kiss, P256Selftest, Repeater, RoomServer, Sensor};
+
+const DISPLAY_EPD_GPS: &[&str] = &["qspi", "display", "epd", "gps"];
+
+/// Every image, in build order. Each image is its own cargo invocation.
+pub const IMAGES: [Image; 26] = [
+    img(
+        Xiao,
+        Repeater,
+        "xiao_nrf52840_repeater",
+        &["qspi"],
+        XIAO_BASE,
+        450,
+    ),
+    img(
+        Xiao,
+        Companion,
+        "xiao_nrf52840_companion",
+        &["qspi"],
+        XIAO_BASE,
+        560,
+    ),
+    img(
+        HeltecT1,
+        Repeater,
+        "heltec_t1_repeater",
+        &["gps"],
+        S140V6_BASE,
+        450,
+    ),
+    img(
+        HeltecT1,
+        Companion,
+        "heltec_t1_companion",
+        &["display", "gps"],
+        S140V6_BASE,
+        600,
+    ),
+    img(
+        Rak3401,
+        Repeater,
+        "rak3401_1w_repeater",
+        &[],
+        S140V6_BASE,
+        450,
+    ),
+    img(
+        Rak3401,
+        Companion,
+        "rak3401_1w_companion",
+        &[],
+        S140V6_BASE,
+        560,
+    ),
+    img(
+        Xiao,
+        RoomServer,
+        "xiao_nrf52840_room_server",
+        &["qspi"],
+        XIAO_BASE,
+        360,
+    ),
+    img(
+        Xiao,
+        Sensor,
+        "xiao_nrf52840_sensor",
+        &["qspi"],
+        XIAO_BASE,
+        360,
+    ),
+    img(Xiao, Kiss, "xiao_nrf52840_kiss", &["qspi"], XIAO_BASE, 240),
+    img(
+        HeltecT1,
+        RoomServer,
+        "heltec_t1_room_server",
+        &["gps"],
+        S140V6_BASE,
+        360,
+    ),
+    img(
+        HeltecT1,
+        Sensor,
+        "heltec_t1_sensor",
+        &["gps"],
+        S140V6_BASE,
+        360,
+    ),
+    img(HeltecT1, Kiss, "heltec_t1_kiss", &[], S140V6_BASE, 240),
+    img(
+        Techo,
+        Repeater,
+        "lilygo_techo_repeater",
+        DISPLAY_EPD_GPS,
+        S140V6_BASE,
+        450,
+    ),
+    img(
+        Techo,
+        Companion,
+        "lilygo_techo_companion",
+        DISPLAY_EPD_GPS,
+        S140V6_BASE,
+        600,
+    ),
+    img(
+        Techo,
+        RoomServer,
+        "lilygo_techo_room_server",
+        &["qspi", "gps"],
+        S140V6_BASE,
+        360,
+    ),
+    img(
+        Techo,
+        Sensor,
+        "lilygo_techo_sensor",
+        &["qspi", "gps"],
+        S140V6_BASE,
+        360,
+    ),
+    img(
+        Techo,
+        Kiss,
+        "lilygo_techo_kiss",
+        &["qspi"],
+        S140V6_BASE,
+        240,
+    ),
+    img(Xiao, Bringup, "bringup", &["qspi"], XIAO_BASE, 0),
+    img(
+        HeltecT1,
+        P256Selftest,
+        "p256_selftest",
+        &["p256-selftest"],
+        S140V6_BASE,
+        0,
+    ),
+    img(Xiao54, Companion, "xiao_nrf54l15_companion", &[], 0, 560),
+    img(Xiao54, Repeater, "xiao_nrf54l15_repeater", &[], 0, 450),
+    img(Xiao54, RoomServer, "xiao_nrf54l15_room_server", &[], 0, 360),
+    img(Xiao54, Sensor, "xiao_nrf54l15_sensor", &[], 0, 360),
+    img(Xiao54, Kiss, "xiao_nrf54l15_kiss", &[], 0, 240),
+    img(Xiao54, Bringup, "bringup_nrf54", &[], 0, 0),
+    img(
+        Xiao54,
+        P256Selftest,
+        "p256_selftest",
+        &["p256-selftest"],
+        0,
+        0,
+    ),
+];
+
+/// Finds the image for a board and role.
+pub fn find(board: Board, role: Role) -> Option<&'static Image> {
+    IMAGES.iter().find(|i| i.board == board && i.role == role)
+}
+
+impl Image {
+    /// True for nRF54 debug-only images: they exist only as the `-dev` variant.
+    pub fn dev_only(&self) -> bool {
+        self.chip == Chip::Nrf54l15 && !self.shipped
+    }
+
+    /// Output file stem for the release or the `-dev` variant.
+    pub fn stem(&self, dev: bool) -> String {
+        if dev || self.dev_only() {
+            format!("{}-dev", self.bin)
+        } else {
+            self.bin.to_string()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn counts_match_the_shipped_set() {
+        let count = |chip| {
+            IMAGES
+                .iter()
+                .filter(|i| i.chip == chip && i.shipped)
+                .count()
+        };
+        assert_eq!((count(Chip::Nrf52840), count(Chip::Nrf54l15)), (17, 5));
+    }
+
+    #[test]
+    fn rows_are_unique_per_board_and_role() {
+        let mut seen = HashSet::new();
+        for i in &IMAGES {
+            assert!(seen.insert((i.board, i.role)), "{} {}", i.board, i.role);
+        }
+    }
+
+    #[test]
+    fn bin_names_are_unique_per_chip() {
+        let mut seen = HashSet::new();
+        for i in &IMAGES {
+            assert!(seen.insert((i.chip, i.bin)), "{}", i.bin);
+        }
+    }
+
+    #[test]
+    fn bases_follow_the_softdevice_layout() {
+        for i in &IMAGES {
+            let want = match i.board {
+                Board::Xiao => 0x27000,
+                Board::Xiao54 => 0,
+                _ => 0x26000,
+            };
+            assert_eq!(i.base, want, "{}", i.bin);
+            assert!(i.base < i.chip.limit());
+        }
+    }
+
+    #[test]
+    fn shipped_bin_names_are_board_prefix_plus_role() {
+        for i in IMAGES.iter().filter(|i| i.shipped) {
+            let prefix = match i.board {
+                Board::Xiao => "xiao_nrf52840",
+                Board::HeltecT1 => "heltec_t1",
+                Board::Rak3401 => "rak3401_1w",
+                Board::Techo => "lilygo_techo",
+                Board::Xiao54 => "xiao_nrf54l15",
+            };
+            let want = format!("{prefix}_{}", i.role.name().replace('-', "_"));
+            assert_eq!(i.bin, want);
+        }
+    }
+
+    #[test]
+    fn qspi_only_on_xiao_and_techo_nrf52() {
+        for i in &IMAGES {
+            let has = i.features.contains(&"qspi");
+            let want = i.chip == Chip::Nrf52840 && matches!(i.board, Board::Xiao | Board::Techo);
+            assert_eq!(has, want, "{}", i.bin);
+        }
+    }
+
+    #[test]
+    fn debug_only_rows_are_not_shipped() {
+        for i in &IMAGES {
+            assert_eq!(i.shipped, !i.role.is_dev(), "{}", i.bin);
+        }
+    }
+
+    #[test]
+    fn size_targets_follow_the_role() {
+        for i in &IMAGES {
+            let display = matches!(i.board, Board::HeltecT1 | Board::Techo);
+            let want = match i.role {
+                Role::Companion if display => 600,
+                Role::Companion => 560,
+                Role::Repeater => 450,
+                Role::RoomServer | Role::Sensor => 360,
+                Role::Kiss => 240,
+                Role::Bringup | Role::P256Selftest => 0,
+            };
+            assert_eq!(i.target_kib, want, "{}", i.bin);
+        }
+    }
+
+    #[test]
+    fn board_names_and_aliases_parse() {
+        for (s, b) in [
+            ("xiao-nrf52840", Board::Xiao),
+            ("xiao", Board::Xiao),
+            ("heltec-t1", Board::HeltecT1),
+            ("t1", Board::HeltecT1),
+            ("rak3401-1w", Board::Rak3401),
+            ("rak", Board::Rak3401),
+            ("lilygo-techo", Board::Techo),
+            ("techo", Board::Techo),
+            ("xiao-nrf54l15", Board::Xiao54),
+            ("xiao54", Board::Xiao54),
+        ] {
+            assert_eq!(Board::parse(s), Some(b), "{s}");
+        }
+        assert_eq!(Board::parse("XIAO"), None);
+        assert_eq!(Board::parse(""), None);
+    }
+
+    #[test]
+    fn role_names_parse_with_either_separator() {
+        assert_eq!(Role::parse("room_server"), Some(Role::RoomServer));
+        assert_eq!(Role::parse("room-server"), Some(Role::RoomServer));
+        assert_eq!(Role::parse("p256_selftest"), Some(Role::P256Selftest));
+        assert_eq!(Role::parse("nope"), None);
+    }
+
+    #[test]
+    fn nrf54_debug_images_are_dev_variants() {
+        let bring = find(Board::Xiao54, Role::Bringup).unwrap();
+        assert_eq!(bring.stem(false), "bringup_nrf54-dev");
+        let comp = find(Board::Xiao54, Role::Companion).unwrap();
+        assert_eq!(comp.stem(false), "xiao_nrf54l15_companion");
+        assert_eq!(comp.stem(true), "xiao_nrf54l15_companion-dev");
+        let rak = find(Board::Rak3401, Role::Companion).unwrap();
+        assert_eq!(rak.stem(false), "rak3401_1w_companion");
+    }
+}

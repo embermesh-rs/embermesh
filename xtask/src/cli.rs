@@ -1,0 +1,291 @@
+//! Command-line parsing.
+
+use crate::table::{self, Board, Image, Role};
+
+/// Usage text.
+pub const USAGE: &str = "\
+usage: cargo xtask <command>
+
+  build <board> <role> [--dev] [--target-kib N] [--fail-kib N]
+  build all [--bringup] [--p256-selftest] [--bringup-nrf54] [--p256-selftest-nrf54]
+            [--target-kib N] [--fail-kib N]
+  list
+  flash <board> <role> [--dev] [--serial <SERIAL>]
+
+boards: xiao-nrf52840 (xiao), heltec-t1 (t1), rak3401-1w (rak), lilygo-techo (techo),
+        xiao-nrf54l15 (xiao54)
+roles:  companion repeater room-server sensor kiss bringup p256-selftest
+
+build writes fw-nrf/out/<bin>.{elf,bin,uf2} (nRF52840) or <bin>.{elf,hex} (nRF54L15).
+--dev builds the nRF54L15 `-dev` variant (uart-companion, debug-awake).
+--target-kib and --fail-kib replace the warn and fail size gates of every image built.
+Environment: ONLY=\"bin ...\" (build all), VERBOSE=1, UF2CONV=<path>, SOURCE_DATE_EPOCH.
+flash: nRF52840 boards need --serial when more than one board is attached; for the nRF54L15
+--serial is a probe selector VID:PID:SERIAL.";
+
+/// A parsed command line.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Build images.
+    Build(BuildArgs),
+    /// Print the table.
+    List,
+    /// Flash one image.
+    Flash(FlashArgs),
+    /// Print usage.
+    Help,
+}
+
+/// What `build` was asked to build.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Selection {
+    /// Every shipped image, plus the debug-only images named in [`BuildArgs::extras`].
+    All,
+    /// One image.
+    One(&'static Image, bool),
+}
+
+/// Arguments of `build`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BuildArgs {
+    /// What to build.
+    pub selection: Selection,
+    /// Debug-only images to add to `all`.
+    pub extras: Vec<&'static Image>,
+    /// Replaces every image's warn target (KiB).
+    pub target_kib: Option<u32>,
+    /// Replaces the fail gate (KiB).
+    pub fail_kib: Option<u32>,
+}
+
+/// Arguments of `flash`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FlashArgs {
+    /// The image to flash.
+    pub image: &'static Image,
+    /// Flash the `-dev` variant (nRF54L15).
+    pub dev: bool,
+    /// Board serial (nRF52840) or probe selector (nRF54L15).
+    pub serial: Option<String>,
+}
+
+fn image_for(board: &str, role: &str) -> Result<&'static Image, String> {
+    let b = Board::parse(board).ok_or_else(|| format!("unknown board `{board}`"))?;
+    let r = Role::parse(role).ok_or_else(|| format!("unknown role `{role}`"))?;
+    table::find(b, r).ok_or_else(|| format!("{b} has no {r} image (see `cargo xtask list`)"))
+}
+
+fn kib(flag: &str, value: Option<String>) -> Result<u32, String> {
+    let v = value.ok_or_else(|| format!("{flag} needs a value"))?;
+    v.parse()
+        .map_err(|_| format!("{flag} wants a number of KiB, got `{v}`"))
+}
+
+fn extra(board: Board, role: Role) -> &'static Image {
+    table::find(board, role).expect("the table holds every debug-only image")
+}
+
+fn push_once(v: &mut Vec<&'static Image>, i: &'static Image) {
+    if !v.contains(&i) {
+        v.push(i);
+    }
+}
+
+/// Parses the arguments after the program name.
+pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String> {
+    let mut it = args.into_iter();
+    let Some(cmd) = it.next() else {
+        return Ok(Command::Help);
+    };
+    match cmd.as_str() {
+        "help" | "--help" | "-h" => Ok(Command::Help),
+        "list" => match it.next() {
+            None => Ok(Command::List),
+            Some(a) => Err(format!("list takes no arguments, got `{a}`")),
+        },
+        "build" => parse_build(it),
+        "flash" => parse_flash(it),
+        other => Err(format!("unknown command `{other}`")),
+    }
+}
+
+fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
+    let first = it.next().ok_or("build needs `all` or <board> <role>")?;
+    let all = first == "all";
+    let mut positional = Vec::new();
+    if !all {
+        positional.push(first);
+    }
+    let (mut dev, mut target_kib, mut fail_kib) = (false, None, None);
+    let mut extras = Vec::new();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--dev" => dev = true,
+            "--target-kib" => target_kib = Some(kib("--target-kib", it.next())?),
+            "--fail-kib" => fail_kib = Some(kib("--fail-kib", it.next())?),
+            "--bringup" => push_once(&mut extras, extra(Board::Xiao, Role::Bringup)),
+            "--p256-selftest" => push_once(&mut extras, extra(Board::HeltecT1, Role::P256Selftest)),
+            "--bringup-nrf54" => push_once(&mut extras, extra(Board::Xiao54, Role::Bringup)),
+            "--p256-selftest-nrf54" => {
+                push_once(&mut extras, extra(Board::Xiao54, Role::P256Selftest))
+            }
+            s if s.starts_with("--") => return Err(format!("unknown option `{s}`")),
+            _ => positional.push(a),
+        }
+    }
+    let selection = if all {
+        if let Some(p) = positional.first() {
+            return Err(format!("`build all` takes no board or role, got `{p}`"));
+        }
+        if dev {
+            return Err("`build all` already builds the nRF54L15 -dev variants".into());
+        }
+        Selection::All
+    } else {
+        if !extras.is_empty() {
+            return Err(
+                "--bringup, --p256-selftest and their -nrf54 forms belong to `build all`; \
+                        name the image instead"
+                    .into(),
+            );
+        }
+        let [board, role] = positional.as_slice() else {
+            return Err("build needs `all` or <board> <role>".into());
+        };
+        let image = image_for(board, role)?;
+        if dev && image.chip != crate::table::Chip::Nrf54l15 {
+            return Err(format!(
+                "--dev only exists for nRF54L15 images, not {}",
+                image.bin
+            ));
+        }
+        Selection::One(image, dev)
+    };
+    Ok(Command::Build(BuildArgs {
+        selection,
+        extras,
+        target_kib,
+        fail_kib,
+    }))
+}
+
+fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
+    let (mut dev, mut serial, mut positional) = (false, None, Vec::new());
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--dev" => dev = true,
+            "--serial" => serial = Some(it.next().ok_or("--serial needs a value")?),
+            s if s.starts_with("--") => return Err(format!("unknown option `{s}`")),
+            _ => positional.push(a),
+        }
+    }
+    let [board, role] = positional.as_slice() else {
+        return Err("flash needs <board> <role>".into());
+    };
+    let image = image_for(board, role)?;
+    if dev && image.chip != crate::table::Chip::Nrf54l15 {
+        return Err(format!(
+            "--dev only exists for nRF54L15 images, not {}",
+            image.bin
+        ));
+    }
+    Ok(Command::Flash(FlashArgs { image, dev, serial }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(s: &str) -> Result<Command, String> {
+        parse(s.split_whitespace().map(String::from))
+    }
+
+    #[test]
+    fn empty_and_help() {
+        assert_eq!(p(""), Ok(Command::Help));
+        assert_eq!(p("--help"), Ok(Command::Help));
+    }
+
+    #[test]
+    fn list_takes_nothing() {
+        assert_eq!(p("list"), Ok(Command::List));
+        assert!(p("list x").is_err());
+    }
+
+    #[test]
+    fn build_one_by_alias_and_name() {
+        let Ok(Command::Build(a)) = p("build rak companion") else {
+            panic!("parse failed")
+        };
+        let Selection::One(img, false) = a.selection else {
+            panic!("wrong selection")
+        };
+        assert_eq!(img.bin, "rak3401_1w_companion");
+        assert_eq!(p("build rak companion"), p("build rak3401-1w companion"));
+        assert_eq!(p("build xiao room_server"), p("build xiao room-server"));
+    }
+
+    #[test]
+    fn build_dev_only_for_nrf54() {
+        assert!(p("build xiao54 kiss --dev").is_ok());
+        assert!(p("build xiao kiss --dev").unwrap_err().contains("nRF54L15"));
+    }
+
+    #[test]
+    fn build_errors() {
+        assert!(p("build").is_err());
+        assert!(p("build rak").is_err());
+        assert!(p("build rak companion extra").is_err());
+        assert!(p("build bogus companion").unwrap_err().contains("bogus"));
+        assert!(p("build rak bogus").unwrap_err().contains("bogus"));
+        assert!(p("build rak kiss").unwrap_err().contains("no kiss"));
+        assert!(p("build rak companion --bringup").is_err());
+        assert!(
+            p("build rak companion --nope")
+                .unwrap_err()
+                .contains("--nope")
+        );
+        assert!(p("build all rak").is_err());
+        assert!(p("build all --dev").is_err());
+    }
+
+    #[test]
+    fn build_all_collects_extras_in_order() {
+        let Ok(Command::Build(a)) = p("build all --p256-selftest --bringup --bringup-nrf54") else {
+            panic!("parse failed")
+        };
+        assert_eq!(a.selection, Selection::All);
+        let bins: Vec<_> = a.extras.iter().map(|i| i.bin).collect();
+        assert_eq!(bins, ["p256_selftest", "bringup", "bringup_nrf54"]);
+    }
+
+    #[test]
+    fn size_overrides() {
+        let Ok(Command::Build(a)) = p("build all --target-kib 1 --fail-kib 700") else {
+            panic!("parse failed")
+        };
+        assert_eq!((a.target_kib, a.fail_kib), (Some(1), Some(700)));
+        assert!(p("build all --target-kib").is_err());
+        assert!(p("build all --target-kib x").is_err());
+        assert!(p("build all --fail-kib -1").is_err());
+    }
+
+    #[test]
+    fn flash_arguments() {
+        let Ok(Command::Flash(f)) = p("flash rak companion --serial 0123456789ABCDEF") else {
+            panic!("parse failed")
+        };
+        assert_eq!(f.image.bin, "rak3401_1w_companion");
+        assert_eq!(f.serial.as_deref(), Some("0123456789ABCDEF"));
+        assert!(!f.dev);
+        assert!(p("flash rak").is_err());
+        assert!(p("flash rak companion --serial").is_err());
+        assert!(p("flash xiao kiss --dev").is_err());
+        assert!(p("flash all").is_err());
+    }
+
+    #[test]
+    fn unknown_command() {
+        assert!(p("deploy").unwrap_err().contains("deploy"));
+    }
+}

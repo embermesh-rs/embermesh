@@ -1,3 +1,6 @@
+[alias]
+xtask = "run --package xtask --"
+
 [env]
 # em-app links littlefs's C code (littlefs2-sys) on bare-metal targets. No ARM libc is
 # installed: the wrapper adds shim headers (string.h, inttypes.h) and uses clang.
