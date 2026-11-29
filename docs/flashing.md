@@ -116,7 +116,7 @@ before you flash.
 ### What you need
 
 - `probe-rs` with the `read` subcommand (the backup tool checks for it).
-- The `.elf` and `.hex` from `fw-nrf/out/` (build with `./build-uf2.sh`; see
+- The `.elf` and `.hex` from `fw-nrf/out/` (build with `cargo xtask build all`; see
   [building.md](building.md)).
 - `git` (the backup tool uses it to refuse to write into a tracked directory), and `python3`.
 - A directory for the backup that is outside any git work tree, or ignored by git.

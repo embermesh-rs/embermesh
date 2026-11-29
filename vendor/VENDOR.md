@@ -6,7 +6,7 @@ workspace `Cargo.toml` for littlefs2). Each patched crate documents its changes 
 
 `curve25519-dalek` is patched too, but lives in the `ember-meshcore` repository
 (`vendor/curve25519-dalek`, see its `vendor/VENDOR.md`) and is reached through that path.
-`vendor/meshcore/` is not a crate: it holds MeshCore's `uf2conv.py` for `fw-nrf/build-uf2.sh`
+`vendor/meshcore/` is not a crate: it holds MeshCore's `uf2conv.py` for `cargo xtask`
 (see its `UPSTREAM` file).
 
 | Directory | Crate and version | Source | Registry checksum (SHA-256 of the .crate, from `Cargo.lock`) | License | Patched |

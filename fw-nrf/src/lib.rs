@@ -199,7 +199,7 @@ pub fn early_init<B: BoardDef>(kind: RoleKind) -> Early {
     chip::irq::init_priorities();
     let reset = boot::take_reset_info();
     let (board, chip) = B::take(p);
-    // `verbose-logs`: a release image with the dev (DEBUG) level; build-uf2.sh then leaves out
+    // `verbose-logs`: a release image with the dev (DEBUG) level; cargo xtask then leaves out
     // `quiet-logs`, so the records are still compiled in.
     let level = if cfg!(feature = "verbose-logs") {
         level_policy(kind, false)

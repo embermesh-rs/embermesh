@@ -72,7 +72,7 @@ impl Chip {
     }
 }
 
-/// Main stack (MSP): the top of RAM down. `build-uf2.sh` reports the free
+/// Main stack (MSP): the top of RAM down. `cargo xtask` reports the free
 /// RAM between the statics and the stack.
 const STACK_BYTES: u32 = 24 * 1024;
 /// The retained-clock block, a fixed 32 bytes just below the stack. The linker asserts it lies

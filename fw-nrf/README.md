@@ -12,13 +12,16 @@ workspace.
 | `src/board.rs`, `src/boards/` | `BoardSpec`, `BoardDef`, `NrfBoard`, LED task; one module per board (`xiao_nrf52840`, `heltec_t1`, `rak3401_1w`, `lilygo_techo`, `xiao_nrf54l15`; pins checked against the ZephCore devicetrees) |
 | `src/bin/` | one binary per board and role, plus `bringup` (dev only) |
 | `build.rs` | per-binary `memory.x` (app start 0x27000 XIAO, 0x26000 T1 and RAK3401 1 W, end 0xD0000; 24 KB stack at the top of RAM), version, build date and epoch |
-| `build-uf2.sh` | builds `out/<bin>.{elf,bin,uf2}` for the nRF52840 images and `out/<bin>.{elf,hex}` for the nRF54L15 images, checks the load range, prints the size report |
+| `../xtask/` | `cargo xtask` (run from the repo root): the board and role table, builds `out/<bin>.{elf,bin,uf2}` for the nRF52840 images and `out/<bin>.{elf,hex}` for the nRF54L15 images, checks the load range, prints the size report, flashes |
 | `tools/` | nRF54L15 SWD tools (`nrf54-{backup,flash,recover}.sh`, `elf-guard.py`, `words2bin.py`) and their tests; see `docs/flashing.md` |
 | `host-tests/` | host-side unit tests of `src/pure` |
 
 ```sh
-./build-uf2.sh [--bringup] [--p256-selftest] [--bringup-nrf54] [--p256-selftest-nrf54]   # images and the size report (17 nRF52840 UF2 images plus 5 nRF54L15 ELF/hex images)
-ONLY="xiao_nrf52840_companion" ./build-uf2.sh   # build only the named images
+# from the repo root:
+cargo xtask build all [--bringup] [--p256-selftest] [--bringup-nrf54] [--p256-selftest-nrf54]   # images and the size report (17 nRF52840 UF2 images plus 5 nRF54L15 ELF/hex images)
+ONLY="xiao_nrf52840_companion" cargo xtask build all   # build only the named images
+cargo xtask build rak companion   # one image; `cargo xtask list` shows the table
+cargo xtask flash rak companion --serial <SERIAL>   # nRF52840: UF2 drive; nRF54L15: tools/nrf54-flash.sh
 cargo build --release          # all binaries
 # Lints. `--all-targets` and `--all-features` do not work here: the lib and the bins have no test
 # targets (they only build for the chip), and `nrf52840` and `nrf54l15` cannot be on together
@@ -42,10 +45,10 @@ erase and a failed entropy source record their own label first (`embermesh_fault
 builds keep the panic message. The host crates stay on stable.
 
 Cargo features: `nrf52840` (default, the only chip) and `dev-stats` (periodic stack high-water log
-line). `display` (T1 companion only, enabled by `build-uf2.sh`) adds the ST7735S driver and UI.
+line). `display` (T1 companion only, enabled by `cargo xtask`) adds the ST7735S driver and UI.
 `button-debug` (implies `display`; never in shipped images) logs raw button edges and gestures and
 streams a trace on a second USB CDC port. `p256-selftest` is built only by
-`./build-uf2.sh --p256-selftest`. `hang-test` is TEST ONLY and never in a shipped image (`build-uf2.sh` does not enable it): the
+`cargo xtask build all --p256-selftest`. `hang-test` is TEST ONLY and never in a shipped image (`cargo xtask` does not enable it): the
 console gets `hang` (wedges the mesh loop; the 30 s watchdog resets) and `panic`, to exercise the
 boot-loop detection on hardware.
 
@@ -57,7 +60,7 @@ boot-loop detection on hardware.
   records below WARN are compiled out (about 15 KiB). Repeaters keep INFO for the USB console.
   `release_max_level_*` only applies when `debug_assertions` are off, so `cargo build` (dev) keeps
   every log.
-- `VERBOSE=1 ./build-uf2.sh` builds release images with the `verbose-logs` feature instead: all
+- `VERBOSE=1 cargo xtask build all` builds release images with the `verbose-logs` feature instead: all
   records compiled in and the DEBUG level at run time. Use it for a companion with full logs, since
   a plain debug companion does not fit the slot. Do not enable both features.
 
@@ -69,10 +72,10 @@ boot-loop detection on hardware.
 
 ## Size targets
 
-`build-uf2.sh` prints each image's flash use (its ELF load range) and warns above the image's target;
+`cargo xtask build` prints each image's flash use (its ELF load range) and warns above the image's target;
 CI fails the job on any `WARN` line. Targets: companion 560 KiB, repeater 450 KiB, room server and
-sensor 360 KiB, KISS 240 KiB. The table `image_target_kib` at the top of `build-uf2.sh` overrides
-the role target for one image: `heltec_t1_companion` (display driver, UI and GPS task) has 600 KiB. Above 640 KiB the script fails for every image. RAM: companions need 16 KiB, servers 64 KiB
+sensor 360 KiB, KISS 240 KiB. The table `IMAGES` in `xtask/src/table.rs` holds each image's target;
+an image can differ from its role: `heltec_t1_companion` (display driver, UI and GPS task) has 600 KiB. Above 640 KiB the build fails for every image (`--target-kib` and `--fail-kib` replace the gates, for testing them). RAM: companions need 16 KiB, servers 64 KiB
 free below the stack.
 
 ## GPS page (Heltec T1, features `display` and `gps`)

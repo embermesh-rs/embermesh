@@ -37,14 +37,13 @@ The nRF54L15 port is the newest. Back up the node before you flash it, and read 
    vendored in `vendor/meshcore/`; details in [docs/building.md](docs/building.md)):
 
    ```sh
-   cd fw-nrf
-   ./build-uf2.sh
+   cargo xtask build all
    ```
 
    Images are written to `fw-nrf/out/`.
 2. **Flash.** For an nRF52840 board, put it in the UF2 bootloader (a 1200-baud touch on its USB
    serial port, or double-tap reset) and copy `fw-nrf/out/<board>_<role>.uf2` to the drive that
-   appears. Do not erase the whole chip. The XIAO nRF54L15 is flashed over SWD. Per-board steps:
+   appears (or let `cargo xtask flash <board> <role> --serial <SERIAL>` do it). Do not erase the whole chip. The XIAO nRF54L15 is flashed over SWD. Per-board steps:
    [docs/flashing.md](docs/flashing.md).
 3. **Set your radio preset.** A new node listens but does not transmit until you choose a preset,
    because the build default may be illegal where you are:
@@ -65,7 +64,7 @@ The nRF54L15 port is the newest. Back up the node before you flash it, and read 
 
 | Page | For |
 |---|---|
-| [docs/building.md](docs/building.md) | Toolchains (stable for the host, a pinned nightly for firmware), `build-uf2.sh`, the `ONLY` filter, features |
+| [docs/building.md](docs/building.md) | Toolchains (stable for the host, a pinned nightly for firmware), `cargo xtask`, the `ONLY` filter, features |
 | [docs/flashing.md](docs/flashing.md) | Flashing each board, SWD backup and recovery for the nRF54L15 |
 | [docs/cli.md](docs/cli.md) | Every CLI command and setting, with ZephCore parity notes |
 | [docs/migrating-from-zephcore.md](docs/migrating-from-zephcore.md) | Upgrading a ZephCore node in place, and going back |

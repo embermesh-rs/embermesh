@@ -207,27 +207,27 @@ default = ["nrf52840", "stack-logs", "qspi"]
 # The BLE stack crates (trouble-host, nrf-sdc, nrf-mpsl) log through `log`. Their records pull Debug
 # impls and format strings (AttReq, bt_hci::Error, u128 Display ...: several KB). Companion release
 # images drop it: the companion filters below WARN and its logs are not routed to USB (no
-# `usb-log`), so nothing a user can read is lost. build-uf2.sh builds the companions with
+# `usb-log`), so nothing a user can read is lost. cargo xtask builds the companions with
 # `--no-default-features --features nrf52840,...`; repeaters and plain `cargo build` keep it.
 stack-logs = ["trouble-host/log", "nrf-mpsl/log", "nrf-sdc/log"]
 # The external QSPI flash (/ext): the QSPI driver, `QspiExt` and the second littlefs volume
 # instantiation. Boards with the flash (XIAO nRF52840, T-Echo) need it, and the build refuses an image
 # without it (`ext_flash_needs_qspi` in lib.rs). The Heltec T1 and RAK3401 have no
-# external flash: build-uf2.sh builds them without it, and `Store` then has no `/ext` type at all.
+# external flash: cargo xtask builds them without it, and `Store` then has no `/ext` type at all.
 # On by default so a plain `cargo build` of any board is complete.
 qspi = []
 # Dev builds: log the stack high-water mark and free RAM periodically.
 dev-stats = []
 # Debug only, never in a shipped image: a power-off ends in an awake loop with the rails
 # off instead of System OFF, so a probe can attach to a node that was just powered off (the
-# debug domain stays up). build-uf2.sh never enables it. On the nRF52 SWD already works in System
+# debug domain stays up). cargo xtask never enables it. On the nRF52 SWD already works in System
 # ON idle; on the nRF54L it keeps the debug domain up.
 debug-awake = []
 # Bench only: power-off waits for the USB cable to be pulled, then enters System OFF (current measurement).
 off-after-unplug = []
 # Compiles out EVERY log record in release builds (the `log` crate's `release_max_level_off`).
 # Companion images only: the companion already filters below WARN at runtime, while the repeater's
-# USB console keeps its INFO lines. `log` features are global per build, so build-uf2.sh builds
+# USB console keeps its INFO lines. `log` features are global per build, so cargo xtask builds
 # the companion bins with this and the repeater bins without, in separate cargo invocations.
 quiet-logs = ["log/release_max_level_off"]
 # Compiles out DEBUG and TRACE records in release builds (`log/release_max_level_info`). For the
@@ -236,13 +236,13 @@ quiet-logs = ["log/release_max_level_off"]
 info-logs = ["log/release_max_level_info"]
 # Full logs (DEBUG, with the Debug output) in a release image, for a companion that must fit the
 # slot (a plain debug build does not). Cargo features only add, so this cannot undo `quiet-logs`:
-# `VERBOSE=1 ./build-uf2.sh` builds with this instead of `quiet-logs`. Do not combine the two.
+# `VERBOSE=1 cargo xtask build all` builds with this instead of `quiet-logs`. Do not combine the two.
 verbose-logs = []
 # TEST ONLY, never in a shipped image: repeater console commands `hang` (wedges the mesh loop) and
-# `panic`, to prove boot-loop detection on hardware. build-uf2.sh never enables it.
+# `panic`, to prove boot-loop detection on hardware. cargo xtask never enables it.
 hang-test = []
 # The TFT driver and boot splash (Heltec T1 companion). Without it the T1 holds the panel supply and
-# backlight off and the image carries no display code. build-uf2.sh enables it for heltec_t1_companion.
+# backlight off and the image carries no display code. cargo xtask enables it for heltec_t1_companion.
 display = []
 # Debug only: a text trace of the buttons, the UI and what can stall them (flash, radio TX, LED,
 # display flushes, melodies), streamed on a second USB CDC ACM interface; the first keeps the
@@ -250,7 +250,7 @@ display = []
 button-debug = ["display", "em-app/usb-trace"]
 # The GPS receiver (UARTE0 + a rail and reset pin, NMEA) and its duty cycle, on a board that has one
 # (Heltec T1). Without it the T1 holds the GNSS rail off and the image carries no GPS code.
-# build-uf2.sh enables it for the heltec_t1 images that run a role (all but KISS).
+# cargo xtask enables it for the heltec_t1 images that run a role (all but KISS).
 gps = []
 # The T-Echo's SSD1681 e-paper (200x200, 1 bpp) in place of the T1's TFT: the UI draws into a 200x200
 # frame buffer, refreshes are partial with a periodic full one. Implies `display`.

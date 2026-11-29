@@ -11,8 +11,8 @@ prebuilt image, go to [flashing.md](flashing.md).
 | Stable Rust (from `rust-toolchain.toml` at the repo root) | host crates, host tests, CI lints | MSRV is 1.97. The root file also lists the two thumb targets. |
 | Pinned nightly `nightly-2026-10-15` (from `fw-nrf/rust-toolchain.toml`) | firmware images | Components: `rust-src`, `llvm-tools`, `rustfmt`, `clippy`; target `thumbv7em-none-eabihf`. |
 | `clang` | firmware images | The firmware links littlefs (C code). `vendor/cshim/clang-thumb` wraps clang with shim headers because no ARM libc is installed. |
-| `python3` | `build-uf2.sh` | Runs `uf2conv.py`, `check_uf2.py` and, for nRF54L15, `elf-guard.py`. |
-| `bash` | `build-uf2.sh` | |
+| `python3` | `cargo xtask` | Runs `uf2conv.py`, `check_uf2.py` and, for nRF54L15, `elf-guard.py`. |
+| `bash` | `cargo xtask flash` (nRF54L15) | Runs `tools/nrf54-flash.sh`. |
 
 ### Directory layout
 
@@ -55,9 +55,13 @@ entropy source record their own label first (`mpsl assert`, `sdc fault`, `bond e
 ## Build the images
 
 ```sh
-cd fw-nrf
-./build-uf2.sh
+cargo xtask build all
 ```
+
+`cargo xtask` is a host (stable) program in `xtask/`; run it from anywhere in the repo root workspace.
+It starts cargo inside `fw-nrf`, where the pinned nightly applies. Its table (`xtask/src/table.rs`,
+shown by `cargo xtask list`) is the only list of boards, roles, binaries, features, flash bases and
+size targets.
 
 This builds every shipped image, one `cargo build --release` per image, and writes to
 `fw-nrf/out/`:
@@ -82,8 +86,27 @@ The app starts at address 0. Do not flash the `-dev` copies on a node you use: t
 
 The app base is the first address the bootloader hands to the app. It depends on the board's
 SoftDevice layout (S140 v7 on the XIAO, v6.1.1 on the others), so an image only fits the boards of
-its own row. The script checks every image: it must start at its base and end below `0xD0000` on
+its own row. `cargo xtask` checks every image: it must start at its base and end below `0xD0000` on
 nRF52840 (below `0x14A000` on nRF54L15).
+
+### Commands
+
+| Command | Effect |
+|---|---|
+| `cargo xtask build all [options]` | Every shipped image, as above. |
+| `cargo xtask build <board> <role> [--dev]` | One image. `--dev` is the nRF54L15 `-dev` variant. |
+| `cargo xtask list` | The table: board, role, binary, chip, base, size target, shipped or debug-only, features. |
+| `cargo xtask flash <board> <role> [--dev] [--serial <SERIAL>]` | Flash one built image (see below). |
+
+Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `rak3401-1w` (`rak`), `lilygo-techo` (`techo`),
+`xiao-nrf54l15` (`xiao54`). Roles: `companion`, `repeater`, `room-server`, `sensor`, `kiss`, and the
+debug-only `bringup` and `p256-selftest`.
+
+`flash` on an nRF52840 board finds the board by its USB serial (under `/dev/serial/by-id`), does the
+1200-baud touch, waits for its UF2 drive (`/dev/disk/by-id/usb-Adafruit_nRF_UF2_<SERIAL>-0:0`), checks
+the drive reports the same serial, mounts it with `udisksctl` if needed and copies the UF2. It writes
+nothing else. With more than one board attached it refuses unless you pass `--serial`. On the nRF54L15
+it runs `fw-nrf/tools/nrf54-flash.sh` on the ELF (`--serial` is then the probe, `VID:PID:SERIAL`).
 
 ### Options
 
@@ -91,30 +114,30 @@ Set these as environment variables or arguments:
 
 | Option | Effect |
 |---|---|
-| `ONLY="name1 name2" ./build-uf2.sh` | Build only the named images. Names are the bin names above, without `-dev`; an nRF54 name builds its release and `-dev` images. |
-| `VERBOSE=1 ./build-uf2.sh` | Release images with every log record compiled in and the DEBUG level at run time (feature `verbose-logs`). For a companion with full logs. |
+| `ONLY="name1 name2" cargo xtask build all` | Build only the named images. Names are the bin names above, without `-dev`; an nRF54 name builds its release and `-dev` images. |
+| `VERBOSE=1 cargo xtask build all` | Release images with every log record compiled in and the DEBUG level at run time (feature `verbose-logs`). For a companion with full logs. |
 | `UF2CONV=/path/to/uf2conv.py` | Where `uf2conv.py` is. Default: `vendor/meshcore/uf2conv.py`. |
 | `SOURCE_DATE_EPOCH=<unix seconds>` | Fix the build date, for a reproducible build. |
-| `--bringup` | Also build the dev-only `bringup` image (XIAO layout). Never shipped. |
+| `--bringup` | With `build all`, also build the dev-only `bringup` image (XIAO layout). Never shipped. |
 | `--p256-selftest` | Also build `p256_selftest`, which runs the P-256 known-answer test on a Heltec T1. Never shipped. |
 | `--bringup-nrf54`, `--p256-selftest-nrf54` | The same two dev images for the nRF54L15 (`bringup_nrf54-dev`, `p256_selftest-dev`). |
+| `--target-kib N`, `--fail-kib N` | Replace the warn target and the fail gate of every image built (to test the gates). |
 
-Any other argument stops the script with `unknown option`.
+Any other argument stops the command with `unknown option`.
 
 Example: build only the XIAO repeater, with an explicit `uf2conv.py`:
 
 ```sh
-cd fw-nrf
 UF2CONV=$HOME/src/uf2conv/uf2conv.py \
-ONLY="xiao_nrf52840_repeater" ./build-uf2.sh
+ONLY="xiao_nrf52840_repeater" cargo xtask build all
 ```
 
-The script always runs the nRF54L15 step after the nRF52840 one. `ONLY` filters both, so a name
+`build all` always builds the nRF54L15 images after the nRF52840 ones. `ONLY` filters both, so a name
 from one chip builds nothing for the other.
 
 ### Size gates
 
-The script prints each image's flash use and the RAM left between the statics and the 24 KB stack.
+`cargo xtask build` prints each image's flash use and the RAM left between the statics and the 24 KB stack.
 It warns when an image goes over its target, and CI fails on any `WARN` line.
 
 | Role | Flash target | Free RAM before the stack |
@@ -127,13 +150,13 @@ It warns when an image goes over its target, and CI fails on any `WARN` line.
 An image over 640 KiB (nRF52840) or over the 1320 KiB app region (nRF54L15) fails the build. A
 RAM shortfall only warns.
 
-For nRF54L15 the script also runs `tools/elf-guard.py` on every ELF and every hex. The guard
+For nRF54L15 it also runs `tools/elf-guard.py` on every ELF and every hex. The guard
 refuses an image that has anything outside the app window or anything in UICR. If it refuses, the
 build fails and the files stay in `out/` for inspection. Do not flash them.
 
 ## Features
 
-Everything below is a feature of the `fw-nrf` crate. `build-uf2.sh` picks the right set per image,
+Everything below is a feature of the `fw-nrf` crate. `cargo xtask` picks the right set per image,
 so you rarely set these by hand. Exactly one chip feature must be on.
 
 | Feature | What it does | In shipped images |
@@ -162,7 +185,7 @@ The nRF52-only features (`display`, `epd`, `gps`, `button-debug`, `off-after-unp
 
 ### Building one image by hand
 
-`build-uf2.sh` runs this for each image. For the XIAO repeater:
+`cargo xtask build` runs this for each image. For the XIAO repeater:
 
 ```sh
 cd fw-nrf
@@ -172,7 +195,7 @@ cargo build --release --bin xiao_nrf52840_repeater \
 
 That gives an ELF in `target/thumbv7em-none-eabihf/release/`. Turning it into a UF2 needs
 `llvm-objcopy` and `uf2conv.py` (family `0xADA52840`, the app base from the table above), which is
-what the script does. Use the script unless you are changing the build.
+what `cargo xtask` does. Use it unless you are changing the build.
 
 ## Host tests
 
