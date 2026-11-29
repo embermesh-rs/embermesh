@@ -281,6 +281,10 @@ nrf54l15 = [
 # nrf54l15 only: the companion also runs its protocol on the UART bridge. On in dev/HIL
 # images, off in release images (ZephCore parity: BLE only).
 uart-companion = []
+# nrf54l15 only, dev images: mirror every log line and the panic or fault cause to an RTT up
+# channel ("log"), read with `probe-rs attach` (docs/rtt.md). Non-blocking: lines are skipped when
+# no probe is reading. Never in a shipped image; cargo xtask adds it with `--dev` only.
+rtt = ["dep:rtt-target"]
 
 [dependencies]
 em-app = { path = "../em-app", features = ["ble"] }
@@ -317,6 +321,8 @@ rand_core = { version = "0.9", default-features = false }
 # nrf54l15 only: SHA-512 conditioning of the CRACEN output (already in the tree through meshcore).
 sha2 = { version = "0.11.1", default-features = false, optional = true }
 static_cell = "2.1"
+# `rtt` only (dev images): the RTT control block and up channel.
+rtt-target = { version = "0.6.2", optional = true }
 zeroize = { version = "1.9", default-features = false }
 trouble-host = { version = "0.8", default-features = false, features = [
     "peripheral",

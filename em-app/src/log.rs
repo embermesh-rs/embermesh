@@ -192,7 +192,7 @@ pub fn init_logger(ring: &'static LogRing, max: LevelFilter) {
 }
 
 /// As [`init_logger`], and also hands every formatted line (CR LF included) to `tee`, for a
-/// dev-only sink such as RTT (feature `rtt-log` in the firmware). `tee` runs in the logging
+/// dev-only sink such as RTT (feature `rtt` of fw-nrf). `tee` runs in the logging
 /// context, which may be an interrupt: it must not block.
 pub fn init_logger_tee(ring: &'static LogRing, max: LevelFilter, tee: Option<fn(&[u8])>) {
     SINKS.lock(|s| s.set(Some(Sinks { ring, tee })));

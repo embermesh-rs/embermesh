@@ -173,6 +173,8 @@ pub fn record_and_reset(source: PanicSource) -> ! {
     if !mpu_guard::runtime_live() {
         cortex_m::peripheral::SCB::sys_reset()
     }
+    #[cfg(feature = "rtt")]
+    super::rtt::panic_cause(source.label());
     let mark = PanicMark::next(source, CONSECUTIVE_PANICS.load(Ordering::Relaxed));
     write_marker(mark.encode());
     retained::store_estimate();
@@ -192,6 +194,11 @@ pub extern "Rust" fn embermesh_fault_hook(kind: u8) -> ! {
 // `Fault`. This handler then only serves the debug profile, which keeps the panic message.
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
+    // The message and location, for the RTT reader (the next boot logs only the source).
+    #[cfg(feature = "rtt")]
+    if mpu_guard::runtime_live() {
+        rtt_panic_message(info);
+    }
     let mut prefix = Prefix {
         buf: [0; 32],
         len: 0,
@@ -200,10 +207,27 @@ fn panic(info: &PanicInfo<'_>) -> ! {
     record_and_reset(PanicSource::classify(&prefix.buf[..prefix.len]))
 }
 
+/// Writes a panic's message and location to RTT.
+#[cfg(feature = "rtt")]
+fn rtt_panic_message(info: &PanicInfo<'_>) {
+    use rtt_target::rprint;
+    rprint!("\r\npanic: {}", info.message());
+    if let Some(l) = info.location() {
+        rprint!(" at {}:{}", l.file(), l.line());
+    }
+    rprint!("\r\n");
+}
+
 // Faults, including the stack guard's MPU violation (it escalates to HardFault; a fault while
 // stacking an overflowed stack locks the core up instead, which the next boot reads as the
 // LOCKUP reset reason).
 #[exception]
-unsafe fn HardFault(_frame: &ExceptionFrame) -> ! {
+unsafe fn HardFault(frame: &ExceptionFrame) -> ! {
+    #[cfg(feature = "rtt")]
+    if mpu_guard::runtime_live() {
+        super::rtt::fault_frame(frame.pc(), frame.lr());
+    }
+    #[cfg(not(feature = "rtt"))]
+    let _ = frame;
     record_and_reset(PanicSource::Fault)
 }

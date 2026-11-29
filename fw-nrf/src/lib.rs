@@ -58,7 +58,7 @@ use em_app::ble::{BleParams, BleShared, ble_params};
 use em_app::clock::MIN_VALID_TIME;
 use em_app::fault::{BANNER, FaultCmd, FaultConsole};
 use em_app::link::UsbMode;
-use em_app::log::{LogRing, default_level, init_logger, level_policy};
+use em_app::log::{LogRing, default_level, level_policy};
 use em_app::storage::LfsStore;
 use em_app::{
     EmbassyMillis, MeshHooks, MeshIo, RadioCtlAdapter, RetainedSink, RngCell, boot_role,
@@ -206,7 +206,7 @@ pub fn early_init<B: BoardDef>(kind: RoleKind) -> Early {
     } else {
         default_level(kind)
     };
-    init_logger(&LOG, level);
+    start_logger(level);
     info!(
         "{FIRMWARE_VERSION} ({BUILD_DATE}) {} on {}",
         role_label(kind),
@@ -1114,4 +1114,16 @@ macro_rules! __firmware {
                 })
         }
     };
+}
+
+/// Starts the global logger on [`LOG`]. With `rtt` (dev images) every line also goes to RTT.
+/// (Kept at the end of the file so the line numbers the log macros embed stay as they were.)
+fn start_logger(level: log::LevelFilter) {
+    #[cfg(feature = "rtt")]
+    {
+        chip::rtt::init();
+        em_app::log::init_logger_tee(&LOG, level, Some(chip::rtt::tee));
+    }
+    #[cfg(not(feature = "rtt"))]
+    em_app::log::init_logger(&LOG, level);
 }

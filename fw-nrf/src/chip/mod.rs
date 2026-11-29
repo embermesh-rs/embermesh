@@ -37,6 +37,8 @@ compile_error!(
 );
 #[cfg(all(feature = "nrf52840", feature = "uart-companion"))]
 compile_error!("feature `uart-companion` needs the nRF54L15 (the nRF52 companion is on USB)");
+#[cfg(all(feature = "nrf52840", feature = "rtt"))]
+compile_error!("feature `rtt` needs the nRF54L15 (the nRF52 images log over USB)");
 
 #[allow(unsafe_code)] // One `Send` assertion for the BLE statics.
 pub mod ble;
@@ -48,6 +50,9 @@ pub mod hfxo;
 pub mod radio;
 #[allow(unsafe_code)] // The one reviewed unsafe block: volatile access to `.uninit.em_retained`.
 pub mod retained;
+#[cfg(feature = "rtt")]
+#[allow(unsafe_code)] // `rtt_init!` writes the RTT control block, a `static mut`.
+pub mod rtt;
 pub mod spi;
 pub mod temp;
 pub mod wdt;
