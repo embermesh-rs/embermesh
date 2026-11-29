@@ -450,27 +450,37 @@ mod tests {
             TEE_HITS.fetch_add(1, Ordering::Relaxed);
         }
         init_logger_tee(&RING, LevelFilter::Info, Some(tee));
-        // Other tests do not log through the facade, so the ring is ours.
-        log::info!("link up");
-        log::debug!("hidden");
-        frame_log(0x17, 5);
+        // The facade is process-global: other tests that log (usb_demux, usb) run in parallel
+        // and may land lines in this ring. Assert only on markers unique to this test.
+        const OP: u8 = 0xE7;
+        log::info!("link-up-marker");
+        log::debug!("hidden-marker");
+        frame_log(OP, 5);
         let text = std::string::String::from_utf8(drain_all(&RING)).unwrap();
         assert!(text.contains(" INFO "), "{text}");
-        assert!(text.contains("link up"));
-        assert!(!text.contains("hidden"));
+        assert!(text.contains("link-up-marker"));
+        assert!(!text.contains("hidden-marker"));
         // frame_log is DEBUG: filtered at INFO.
-        assert!(!text.contains("op=0x17"));
+        assert!(
+            !text.contains("op=0xe7") && !text.contains("op=0xE7"),
+            "{text}"
+        );
         assert!(TEE_HITS.load(Ordering::Relaxed) >= 1);
 
         log::set_max_level(LevelFilter::Debug);
-        frame_log(0x17, 5);
-        frame_hexdump(FrameDir::FromApp, &[0x17, 1, 2]);
+        frame_log(OP, 5);
+        frame_hexdump(FrameDir::FromApp, &[OP, 0xA1, 0xB2]);
         let text = std::string::String::from_utf8(drain_all(&RING)).unwrap();
-        assert!(text.contains("op=0x17 len=5"), "{text}");
+        assert!(text.contains("len=5"), "{text}");
+        assert!(text.to_lowercase().contains("op=0xe7 len=5"), "{text}");
         // The hex dump is off in this build: no frame bytes anywhere.
-        assert!(!text.contains("0102"));
+        assert!(!text.to_lowercase().contains("e7a1b2"), "{text}");
         log::set_max_level(LevelFilter::Off);
-        log::error!("off");
-        assert!(drain_all(&RING).is_empty());
+        log::error!("off-marker");
+        assert!(
+            !std::string::String::from_utf8(drain_all(&RING))
+                .unwrap()
+                .contains("off-marker")
+        );
     }
 }
