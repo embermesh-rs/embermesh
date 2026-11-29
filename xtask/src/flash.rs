@@ -137,7 +137,9 @@ fn run_bounded(cmd: &mut Command, secs: u64) -> Result<()> {
         }
         if Instant::now() >= end {
             let _ = child.kill();
-            let _ = child.wait();
+            // One non-blocking reap: a wedged tty can keep the process unreapable, and the
+            // tool must not hang on it.
+            let _ = child.try_wait();
             return Err(Error::from(format!(
                 "{:?} did not finish within {secs} s",
                 cmd.get_program()
@@ -291,9 +293,20 @@ fn flash_uf2(root: &Path, uf2: &Path, base: u32, args: &FlashArgs) -> Result<()>
             ))
         })?;
         println!("1200-baud touch on {}", port.display());
-        run_bounded(Command::new("stty").arg("-F").arg(&port).arg("1200"), 5)?;
+        run_bounded(Command::new("stty").arg("-F").arg(&port).arg("1200"), 5).map_err(|e| {
+            Error::from(format!(
+                "1200-baud touch of board {serial} on {} failed: {e}",
+                port.display()
+            ))
+        })?;
         wait_for("the UF2 drive after the 1200-baud touch", 30, || {
             drive.exists()
+        })
+        .map_err(|e| {
+            Error::from(format!(
+                "board {serial}: {e} (touched {}); is it a debug image whose first port is not the companion?",
+                port.display()
+            ))
         })?;
     }
     let dev = fs::canonicalize(&drive)?;
@@ -363,7 +376,7 @@ mod tests {
             Some("FEDCBA9876543210")
         );
         assert_eq!(
-            cdc_serial("usb-Seeed_Studio_XIAO_nrf54_CMSIS-DAP_69C403A1-if02"),
+            cdc_serial("usb-Seeed_Studio_XIAO_nrf54_CMSIS-DAP_0123ABCD-if02"),
             None
         );
         assert_eq!(cdc_serial("usb-EmberMesh_NoInterface_ABC"), None);
@@ -397,6 +410,28 @@ mod tests {
         assert_eq!(only.as_deref(), Some(b));
         assert_eq!(touch_name([a.to_string()], "FEDCBA9876543210"), None);
         assert_eq!(touch_name(Vec::new(), "0123456789ABCDEF"), None);
+    }
+
+    #[test]
+    fn touch_fallback_without_if00_is_stable() {
+        let p = "usb-EmberMesh_EmberMesh_Companion_0123456789ABCDEF-if04";
+        let q = "usb-EmberMesh_EmberMesh_Companion_0123456789ABCDEF-if02";
+        for order in [[p, q], [q, p]] {
+            let got = touch_name(order.iter().map(|s| s.to_string()), "0123456789ABCDEF");
+            assert_eq!(got.as_deref(), Some(q));
+        }
+    }
+
+    #[test]
+    fn run_bounded_kills_a_stuck_command() {
+        let t = Instant::now();
+        let err = run_bounded(Command::new("sleep").arg("5"), 1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("did not finish within 1 s"), "{err}");
+        assert!(t.elapsed() < Duration::from_secs(4));
+        assert!(run_bounded(&mut Command::new("true"), 5).is_ok());
+        assert!(run_bounded(&mut Command::new("false"), 5).is_err());
     }
 
     #[test]
@@ -452,8 +487,8 @@ mod tests {
 
     #[test]
     fn probe_selectors() {
-        assert!(valid_probe("2886:0066:69C403A1"));
-        assert!(!valid_probe("69C403A1"));
+        assert!(valid_probe("2886:0066:0123ABCD"));
+        assert!(!valid_probe("0123ABCD"));
         assert!(!valid_probe("2886:0066:"));
         assert!(!valid_probe("2886:0066:69C4 03A1"));
         assert!(!valid_probe("2886:0066:ab:cd"));
