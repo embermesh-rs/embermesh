@@ -159,6 +159,11 @@ build fails and the files stay in `out/` for inspection. Do not flash them.
 Everything below is a feature of the `fw-nrf` crate. `cargo xtask` picks the right set per image,
 so you rarely set these by hand. Exactly one chip feature must be on.
 
+The hardware features (`qspi`, `display`, `epd`, `gps`) are chosen per board and role in one place,
+the `features` column of the table in `xtask/src/table.rs`. `cargo xtask build` passes the chip, that
+row, and a log feature set by the role (`quiet-logs` for companions, `stack-logs,info-logs` for the
+other shipped roles); nothing else adds features. To change what an image carries, edit its row.
+
 | Feature | What it does | In shipped images |
 |---|---|---|
 | `nrf52840` | Chip: nRF52840 (UF2 bootloader, USB CDC link, RTC1 time driver). Default. | all nRF52840 images |

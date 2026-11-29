@@ -195,7 +195,11 @@ fn list_text() -> String {
             i.base,
             target,
             if i.shipped { "shipped" } else { "debug" },
-            i.features.join(",")
+            i.features
+                .iter()
+                .map(|f| f.name())
+                .collect::<Vec<_>>()
+                .join(",")
         );
     }
     s

@@ -192,6 +192,42 @@ impl fmt::Display for Role {
     }
 }
 
+/// A per-board `fw-nrf` Cargo feature. This table is the only place that chooses them; `xtask` adds
+/// the chip and log features (see `image::features`) and nothing else. `off-after-unplug` is a
+/// bench feature that no row uses; add a variant here if a row ever needs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Feature {
+    /// Driver for the external QSPI flash (`/ext`).
+    Qspi,
+    /// Screen and UI.
+    Display,
+    /// SSD1681 e-paper in place of the TFT; implies `display` in `fw-nrf`.
+    Epd,
+    /// GPS receiver.
+    Gps,
+    /// On-target P-256 known-answer test.
+    P256Selftest,
+}
+
+impl Feature {
+    /// The `fw-nrf` Cargo feature name.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Feature::Qspi => "qspi",
+            Feature::Display => "display",
+            Feature::Epd => "epd",
+            Feature::Gps => "gps",
+            Feature::P256Selftest => "p256-selftest",
+        }
+    }
+}
+
+impl fmt::Display for Feature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// One buildable image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Image {
@@ -204,7 +240,7 @@ pub struct Image {
     /// Chip it is built for.
     pub chip: Chip,
     /// Cargo features on top of the chip and log features.
-    pub features: &'static [&'static str],
+    pub features: &'static [Feature],
     /// Flash address the image links at.
     pub base: u32,
     /// Flash size (KiB) above which the build warns; 0 for no target.
@@ -217,7 +253,7 @@ const fn img(
     board: Board,
     role: Role,
     bin: &'static str,
-    features: &'static [&'static str],
+    features: &'static [Feature],
     base: u32,
     target_kib: u32,
 ) -> Image {
@@ -243,7 +279,7 @@ const S140V6_BASE: u32 = 0x26000;
 use Board::{HeltecT1, Rak3401, Techo, Xiao, Xiao54};
 use Role::{Bringup, Companion, Kiss, P256Selftest, Repeater, RoomServer, Sensor};
 
-const DISPLAY_EPD_GPS: &[&str] = &["qspi", "display", "epd", "gps"];
+const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::Epd, Feature::Gps];
 
 /// Every image, in build order. Each image is its own cargo invocation.
 pub const IMAGES: [Image; 26] = [
@@ -251,7 +287,7 @@ pub const IMAGES: [Image; 26] = [
         Xiao,
         Repeater,
         "xiao_nrf52840_repeater",
-        &["qspi"],
+        &[Feature::Qspi],
         XIAO_BASE,
         450,
     ),
@@ -259,7 +295,7 @@ pub const IMAGES: [Image; 26] = [
         Xiao,
         Companion,
         "xiao_nrf52840_companion",
-        &["qspi"],
+        &[Feature::Qspi],
         XIAO_BASE,
         560,
     ),
@@ -267,7 +303,7 @@ pub const IMAGES: [Image; 26] = [
         HeltecT1,
         Repeater,
         "heltec_t1_repeater",
-        &["gps"],
+        &[Feature::Gps],
         S140V6_BASE,
         450,
     ),
@@ -275,7 +311,7 @@ pub const IMAGES: [Image; 26] = [
         HeltecT1,
         Companion,
         "heltec_t1_companion",
-        &["display", "gps"],
+        &[Feature::Display, Feature::Gps],
         S140V6_BASE,
         600,
     ),
@@ -299,7 +335,7 @@ pub const IMAGES: [Image; 26] = [
         Xiao,
         RoomServer,
         "xiao_nrf52840_room_server",
-        &["qspi"],
+        &[Feature::Qspi],
         XIAO_BASE,
         360,
     ),
@@ -307,16 +343,23 @@ pub const IMAGES: [Image; 26] = [
         Xiao,
         Sensor,
         "xiao_nrf52840_sensor",
-        &["qspi"],
+        &[Feature::Qspi],
         XIAO_BASE,
         360,
     ),
-    img(Xiao, Kiss, "xiao_nrf52840_kiss", &["qspi"], XIAO_BASE, 240),
+    img(
+        Xiao,
+        Kiss,
+        "xiao_nrf52840_kiss",
+        &[Feature::Qspi],
+        XIAO_BASE,
+        240,
+    ),
     img(
         HeltecT1,
         RoomServer,
         "heltec_t1_room_server",
-        &["gps"],
+        &[Feature::Gps],
         S140V6_BASE,
         360,
     ),
@@ -324,7 +367,7 @@ pub const IMAGES: [Image; 26] = [
         HeltecT1,
         Sensor,
         "heltec_t1_sensor",
-        &["gps"],
+        &[Feature::Gps],
         S140V6_BASE,
         360,
     ),
@@ -349,7 +392,7 @@ pub const IMAGES: [Image; 26] = [
         Techo,
         RoomServer,
         "lilygo_techo_room_server",
-        &["qspi", "gps"],
+        &[Feature::Qspi, Feature::Gps],
         S140V6_BASE,
         360,
     ),
@@ -357,7 +400,7 @@ pub const IMAGES: [Image; 26] = [
         Techo,
         Sensor,
         "lilygo_techo_sensor",
-        &["qspi", "gps"],
+        &[Feature::Qspi, Feature::Gps],
         S140V6_BASE,
         360,
     ),
@@ -365,16 +408,16 @@ pub const IMAGES: [Image; 26] = [
         Techo,
         Kiss,
         "lilygo_techo_kiss",
-        &["qspi"],
+        &[Feature::Qspi],
         S140V6_BASE,
         240,
     ),
-    img(Xiao, Bringup, "bringup", &["qspi"], XIAO_BASE, 0),
+    img(Xiao, Bringup, "bringup", &[Feature::Qspi], XIAO_BASE, 0),
     img(
         HeltecT1,
         P256Selftest,
         "p256_selftest",
-        &["p256-selftest"],
+        &[Feature::P256Selftest],
         S140V6_BASE,
         0,
     ),
@@ -388,7 +431,7 @@ pub const IMAGES: [Image; 26] = [
         Xiao54,
         P256Selftest,
         "p256_selftest",
-        &["p256-selftest"],
+        &[Feature::P256Selftest],
         0,
         0,
     ),
@@ -478,9 +521,41 @@ mod tests {
     #[test]
     fn qspi_only_on_xiao_and_techo_nrf52() {
         for i in &IMAGES {
-            let has = i.features.contains(&"qspi");
+            let has = i.features.contains(&Feature::Qspi);
             let want = i.chip == Chip::Nrf52840 && matches!(i.board, Board::Xiao | Board::Techo);
             assert_eq!(has, want, "{}", i.bin);
+        }
+    }
+
+    #[test]
+    fn features_suit_the_chip_and_the_shipped_set() {
+        for i in &IMAGES {
+            let mut seen = HashSet::new();
+            for f in i.features {
+                assert!(seen.insert(f), "{} repeats {f}", i.bin);
+                if i.chip == Chip::Nrf54l15 {
+                    assert_eq!(*f, Feature::P256Selftest, "{} has {f}", i.bin);
+                }
+                if i.shipped {
+                    assert_ne!(*f, Feature::P256Selftest, "{}", i.bin);
+                }
+            }
+            assert_eq!(
+                i.features.contains(&Feature::P256Selftest),
+                i.role == Role::P256Selftest,
+                "{}",
+                i.bin
+            );
+        }
+    }
+
+    #[test]
+    fn epd_rows_also_list_display() {
+        let has = |b, r, f| find(b, r).unwrap().features.contains(&f);
+        assert!(has(Board::HeltecT1, Role::Companion, Feature::Display));
+        assert!(has(Board::Techo, Role::Companion, Feature::Epd));
+        for i in IMAGES.iter().filter(|i| i.features.contains(&Feature::Epd)) {
+            assert!(i.features.contains(&Feature::Display), "{}", i.bin);
         }
     }
 

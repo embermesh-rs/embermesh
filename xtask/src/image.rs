@@ -139,7 +139,7 @@ pub fn ram_short(free: u32, min_free: u32) -> bool {
 /// Cargo features of one build, in the order they are passed.
 pub fn features(img: &Image, dev: bool, verbose: bool) -> Vec<&'static str> {
     let mut f = vec![img.chip.feature()];
-    f.extend_from_slice(img.features);
+    f.extend(img.features.iter().map(|f| f.name()));
     // Companions compile out the records below WARN; the other roles keep INFO for the console.
     if verbose {
         f.extend(["verbose-logs", "stack-logs"]);
