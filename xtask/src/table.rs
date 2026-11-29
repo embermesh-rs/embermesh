@@ -507,6 +507,34 @@ mod tests {
         }
     }
 
+    /// The limits and targets the retired `build-uf2.sh` used: `report()` (role targets and free-RAM
+    /// minimums), its `image_target_kib` overrides, `limit`, `fail_bytes` and `ram_start`.
+    #[test]
+    fn gates_match_the_retired_script() {
+        const KB: u32 = 1024;
+        assert_eq!(Chip::Nrf52840.limit(), 0xD0000);
+        assert_eq!(Chip::Nrf52840.ram_start(), 0x2000_0008);
+        assert_eq!(Chip::Nrf52840.fail_bytes(), 640 * KB);
+        assert_eq!(Chip::Nrf54l15.limit(), 0x14A000);
+        assert_eq!(Chip::Nrf54l15.ram_start(), 0x2000_0000);
+        assert_eq!(Chip::Nrf54l15.fail_bytes(), 0x14A000);
+        for i in &IMAGES {
+            let (target, min_free) = match i.role {
+                Role::Companion => (560, 16),
+                Role::Repeater => (450, 64),
+                Role::RoomServer | Role::Sensor => (360, 64),
+                Role::Kiss => (240, 64),
+                Role::Bringup | Role::P256Selftest => (0, 0),
+            };
+            let target = match i.bin {
+                "heltec_t1_companion" | "lilygo_techo_companion" => 600,
+                _ => target,
+            };
+            assert_eq!(i.target_kib, target, "{} target", i.bin);
+            assert_eq!(i.role.min_free_kib(), min_free, "{} free RAM", i.bin);
+        }
+    }
+
     #[test]
     fn board_names_and_aliases_parse() {
         for (s, b) in [

@@ -20,8 +20,8 @@ build writes fw-nrf/out/<bin>.{elf,bin,uf2} (nRF52840) or <bin>.{elf,hex} (nRF54
 --dev builds the nRF54L15 `-dev` variant (uart-companion, debug-awake).
 --target-kib and --fail-kib replace the warn and fail size gates of every image built.
 Environment: ONLY=\"bin ...\" (build all), VERBOSE=1, UF2CONV=<path>, SOURCE_DATE_EPOCH.
-flash: nRF52840 boards need --serial when more than one board is attached; for the nRF54L15
---serial is a probe selector VID:PID:SERIAL.";
+flash: nRF52840 boards need --serial; for the nRF54L15 --serial is an optional probe selector
+VID:PID:SERIAL.";
 
 /// A parsed command line.
 #[derive(Debug, PartialEq, Eq)]
@@ -77,8 +77,11 @@ fn image_for(board: &str, role: &str) -> Result<&'static Image, String> {
 
 fn kib(flag: &str, value: Option<String>) -> Result<u32, String> {
     let v = value.ok_or_else(|| format!("{flag} needs a value"))?;
-    v.parse()
-        .map_err(|_| format!("{flag} wants a number of KiB, got `{v}`"))
+    let n: u32 = v
+        .parse()
+        .map_err(|_| format!("{flag} wants a number of KiB, got `{v}`"))?;
+    crate::image::kib_bytes(flag, n).map_err(|e| e.to_string())?;
+    Ok(n)
 }
 
 fn extra(board: Board, role: Role) -> &'static Image {
@@ -268,6 +271,10 @@ mod tests {
         assert!(p("build all --target-kib").is_err());
         assert!(p("build all --target-kib x").is_err());
         assert!(p("build all --fail-kib -1").is_err());
+        assert!(p("build all --fail-kib 4194303").is_ok());
+        let err = p("build all --fail-kib 4194304").unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        assert!(p("build rak companion --target-kib 99999999999").is_err());
     }
 
     #[test]
@@ -282,6 +289,14 @@ mod tests {
         assert!(p("flash rak companion --serial").is_err());
         assert!(p("flash xiao kiss --dev").is_err());
         assert!(p("flash all").is_err());
+        assert!(
+            p("flash bogus companion")
+                .unwrap_err()
+                .contains("unknown board")
+        );
+        assert!(p("flash rak kiss").unwrap_err().contains("no kiss"));
+        assert!(p("flash rak bogus").unwrap_err().contains("unknown role"));
+        assert!(p("flash rak companion --nope").is_err());
     }
 
     #[test]

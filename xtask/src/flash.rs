@@ -4,7 +4,7 @@
 //! the board serial under `/dev/disk/by-id`, never by a `/dev/sdX` or `/dev/ttyACMn` name. The
 //! nRF54L15 goes through `fw-nrf/tools/nrf54-flash.sh`. Nothing but the UF2 is written.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -42,37 +42,38 @@ pub fn valid_serial(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
-/// Picks the board to flash among the attached ones.
-pub fn choose(attached: &BTreeSet<String>, wanted: Option<&str>) -> Result<String> {
-    if let Some(w) = wanted {
-        if !valid_serial(w) {
-            return Err(Error::from(format!("`{w}` is not a board serial")));
-        }
-        let hit = attached.iter().find(|s| s.eq_ignore_ascii_case(w));
-        return hit.cloned().ok_or_else(|| {
+/// Picks the board to flash among the attached ones (`serial` -> where it is attached).
+///
+/// A serial is always required: the attached boards cannot be told apart by type, and several
+/// board types share one flash base, so an image for the wrong board would pass every check.
+pub fn choose(attached: &BTreeMap<String, String>, wanted: Option<&str>) -> Result<String> {
+    let Some(w) = wanted else {
+        return Err(Error::from(format!(
+            "--serial is required; attached boards: {}",
+            list(attached)
+        )));
+    };
+    if !valid_serial(w) {
+        return Err(Error::from(format!("`{w}` is not a board serial")));
+    }
+    attached
+        .keys()
+        .find(|s| s.eq_ignore_ascii_case(w))
+        .cloned()
+        .ok_or_else(|| {
             Error::from(format!(
                 "no board with serial {w} is attached (found: {})",
                 list(attached)
             ))
-        });
-    }
-    let mut it = attached.iter();
-    match (it.next(), it.next()) {
-        (Some(only), None) => Ok(only.clone()),
-        (None, _) => Err(Error::from("no EmberMesh board is attached")),
-        _ => Err(Error::from(format!(
-            "more than one board is attached ({}); pick one with --serial",
-            list(attached)
-        ))),
-    }
+        })
 }
 
-fn list(set: &BTreeSet<String>) -> String {
+fn list(set: &BTreeMap<String, String>) -> String {
     if set.is_empty() {
         "none".into()
     } else {
         set.iter()
-            .map(String::as_str)
+            .map(|(serial, port)| format!("{serial} ({port})"))
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -87,14 +88,19 @@ fn names(dir: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn attached() -> BTreeSet<String> {
-    let cdc = names(SERIAL_DIR);
-    let drives = names(DISK_DIR);
-    cdc.iter()
-        .filter_map(|n| cdc_serial(n))
-        .chain(drives.iter().filter_map(|n| drive_serial(n)))
-        .map(str::to_owned)
-        .collect()
+fn attached() -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    for n in names(DISK_DIR) {
+        if let Some(serial) = drive_serial(&n) {
+            found.insert(serial.to_owned(), format!("UF2 drive {DISK_DIR}/{n}"));
+        }
+    }
+    for n in names(SERIAL_DIR) {
+        if let Some(serial) = cdc_serial(&n) {
+            found.insert(serial.to_owned(), format!("{SERIAL_DIR}/{n}"));
+        }
+    }
+    found
 }
 
 fn cdc_path(serial: &str) -> Option<PathBuf> {
@@ -131,11 +137,33 @@ fn output(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The mount point in `udisksctl mount` output ("Mounted /dev/sda at /run/media/u/UF2BOOT.").
-pub fn parse_mount(out: &str) -> Option<String> {
-    let (_, at) = out.trim().split_once(" at ")?;
-    let p = at.trim().trim_end_matches('.');
-    p.starts_with('/').then(|| p.to_string())
+/// Undoes the escapes of `lsblk -r`: `\xHH` (a space is `\x20`); `\NNN` octal is accepted too.
+pub fn unescape(s: &str) -> String {
+    let b = s.as_bytes();
+    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
+    while i < b.len() {
+        let decoded = if b[i] == b'\\' {
+            let hex = (b.get(i + 1) == Some(&b'x'))
+                .then(|| s.get(i + 2..i + 4))
+                .flatten()
+                .and_then(|h| u8::from_str_radix(h, 16).ok());
+            let oct = s
+                .get(i + 1..i + 4)
+                .filter(|o| o.bytes().all(|c| (b'0'..=b'7').contains(&c)))
+                .and_then(|o| u8::from_str_radix(o, 8).ok());
+            hex.map(|v| (v, 4)).or(oct.map(|v| (v, 4)))
+        } else {
+            None
+        };
+        if let Some((v, len)) = decoded {
+            out.push(v);
+            i += len;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn mount_point(dev: &Path) -> Result<Option<String>> {
@@ -144,7 +172,19 @@ fn mount_point(dev: &Path) -> Result<Option<String>> {
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
-        .map(|l| l.replace("\\x20", " ")))
+        .map(unescape))
+}
+
+/// A probe selector as `nrf54-common.sh` accepts it: `VID:PID:SERIAL` (4 hex, 4 hex, alphanumeric).
+pub fn valid_probe(s: &str) -> bool {
+    let mut p = s.split(':');
+    match (p.next(), p.next(), p.next(), p.next()) {
+        (Some(v), Some(d), Some(n), None) => {
+            let hex4 = |x: &str| x.len() == 4 && x.bytes().all(|c| c.is_ascii_hexdigit());
+            hex4(v) && hex4(d) && !n.is_empty() && n.bytes().all(|c| c.is_ascii_alphanumeric())
+        }
+        _ => false,
+    }
 }
 
 /// Flashes `args.image` from `out_dir`.
@@ -164,6 +204,18 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
                     if args.dev { " --dev" } else { "" }
                 )));
             }
+            if let Some(probe) = &args.serial
+                && !valid_probe(probe)
+            {
+                return Err(Error::from(format!(
+                    "`{probe}` is not a probe selector; want VID:PID:SERIAL (hex:hex:alphanumeric)"
+                )));
+            }
+            run(Command::new("python3")
+                .arg("-I")
+                .arg(root.join("fw-nrf/tools/elf-guard.py"))
+                .arg(&elf))
+            .map_err(|e| Error::from(format!("elf-guard refused {}: {e}", elf.display())))?;
             let mut c = Command::new("bash");
             c.args(["--noprofile", "--norc"])
                 .arg(root.join("fw-nrf/tools/nrf54-flash.sh"))
@@ -220,14 +272,12 @@ fn flash_uf2(root: &Path, uf2: &Path, base: u32, args: &FlashArgs) -> Result<()>
     let mount = match mount_point(&dev)? {
         Some(m) => m,
         None => {
-            let out = output(
+            output(
                 Command::new("udisksctl")
                     .args(["mount", "--no-user-interaction", "-b"])
                     .arg(&dev),
             )?;
-            parse_mount(&out).ok_or_else(|| {
-                Error::from(format!("cannot read the mount point from `{}`", out.trim()))
-            })?
+            mount_point(&dev)?.ok_or("the drive is not mounted after udisksctl mount")?
         }
     };
     let name = uf2.file_name().ok_or("the UF2 path has no file name")?;
@@ -241,8 +291,14 @@ fn flash_uf2(root: &Path, uf2: &Path, base: u32, args: &FlashArgs) -> Result<()>
         eprintln!("note: the drive went away during the copy ({e}); checking the board restarts");
     }
     wait_for("the UF2 drive to leave", 30, || !drive.exists())?;
-    wait_for("the board to reappear", 30, || cdc_path(&serial).is_some())?;
-    println!("flashed {serial}: the board restarted");
+    // The new image may enumerate under another name or not at all (bring-up and test images),
+    // so a missing port is a warning: the bootloader already took the image.
+    match wait_for("the board to reappear", 30, || cdc_path(&serial).is_some()) {
+        Ok(()) => println!("flashed {serial}: the board restarted"),
+        Err(_) => {
+            eprintln!("warning: flashed {serial}, but no EmberMesh USB port reappeared within 30 s")
+        }
+    }
     Ok(())
 }
 
@@ -250,8 +306,11 @@ fn flash_uf2(root: &Path, uf2: &Path, base: u32, args: &FlashArgs) -> Result<()>
 mod tests {
     use super::*;
 
-    fn set(items: &[&str]) -> BTreeSet<String> {
-        items.iter().map(|s| s.to_string()).collect()
+    fn set(items: &[&str]) -> BTreeMap<String, String> {
+        items
+            .iter()
+            .map(|s| (s.to_string(), format!("/dev/serial/by-id/x_{s}-if00")))
+            .collect()
     }
 
     #[test]
@@ -295,24 +354,49 @@ mod tests {
     }
 
     #[test]
-    fn choose_refuses_ambiguity() {
-        let two = set(&["AAA", "BBB"]);
-        let err = choose(&two, None).unwrap_err().to_string();
-        assert!(err.contains("--serial") && err.contains("AAA") && err.contains("BBB"));
-        assert_eq!(choose(&two, Some("bbb")).unwrap(), "BBB");
-        assert!(choose(&two, Some("CCC")).is_err());
-        assert!(choose(&two, Some("../x")).is_err());
-        assert_eq!(choose(&set(&["AAA"]), None).unwrap(), "AAA");
-        assert!(choose(&set(&[]), None).is_err());
+    fn choose_requires_a_serial() {
+        for attached in [set(&["AAA", "BBB"]), set(&["AAA"]), set(&[])] {
+            let err = choose(&attached, None).unwrap_err().to_string();
+            assert!(err.contains("--serial is required"), "{err}");
+            for serial in attached.keys() {
+                assert!(
+                    err.contains(serial) && err.contains("/dev/serial/by-id"),
+                    "{err}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn mount_output() {
-        assert_eq!(
-            parse_mount("Mounted /dev/sda at /run/media/me/UF2BOOT.\n").as_deref(),
-            Some("/run/media/me/UF2BOOT")
-        );
-        assert_eq!(parse_mount("nonsense"), None);
-        assert_eq!(parse_mount("Mounted x at relative"), None);
+    fn choose_matches_the_serial() {
+        let two = set(&["AAA", "BBB"]);
+        assert_eq!(choose(&two, Some("bbb")).unwrap(), "BBB");
+        let err = choose(&two, Some("CCC")).unwrap_err().to_string();
+        assert!(err.contains("AAA"), "{err}");
+        assert!(choose(&two, Some("../x")).is_err());
+        assert!(choose(&set(&[]), Some("AAA")).is_err());
+    }
+
+    #[test]
+    fn mount_escapes() {
+        assert_eq!(unescape("/run/media/me/UF2BOOT"), "/run/media/me/UF2BOOT");
+        assert_eq!(unescape(r"/run/media/a\x20b"), "/run/media/a b");
+        assert_eq!(unescape(r"/m/a\040b"), "/m/a b");
+        assert_eq!(unescape(r"/m/caf\xc3\xa9"), "/m/caf\u{e9}");
+        assert_eq!(unescape(r"trail\"), r"trail\");
+        assert_eq!(unescape(r"\xZZ\x2"), r"\xZZ\x2");
+        assert_eq!(unescape(r"\089"), r"\089");
+    }
+
+    #[test]
+    fn probe_selectors() {
+        assert!(valid_probe("2886:0066:69C403A1"));
+        assert!(!valid_probe("69C403A1"));
+        assert!(!valid_probe("2886:0066:"));
+        assert!(!valid_probe("2886:0066:69C4 03A1"));
+        assert!(!valid_probe("2886:0066:ab:cd"));
+        assert!(!valid_probe("zz86:0066:AB"));
+        assert!(!valid_probe("-r:0066:AB"));
+        assert!(!valid_probe("288:00660:AB"));
     }
 }

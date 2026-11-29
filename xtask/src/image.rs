@@ -178,6 +178,16 @@ pub struct Built {
     pub row: Option<Row54>,
 }
 
+/// KiB to bytes; an error when the size does not fit in 32 bits.
+pub fn kib_bytes(flag: &str, k: u32) -> Result<u32> {
+    k.checked_mul(KIB).ok_or_else(|| {
+        Error::from(format!(
+            "{flag} {k} is too large (at most {} KiB)",
+            u32::MAX / KIB
+        ))
+    })
+}
+
 fn kib(n: u32) -> u32 {
     n / KIB
 }
@@ -227,8 +237,11 @@ pub fn build(tools: &Tools, img: &Image, dev: bool, opts: &Options) -> Result<Bu
 
     let used = hi - lo;
     let region = limit - img.base;
-    let target = opts.target_kib.unwrap_or(img.target_kib) * KIB;
-    let fail = opts.fail_kib.map_or(chip.fail_bytes(), |k| k * KIB);
+    let target = kib_bytes("--target-kib", opts.target_kib.unwrap_or(img.target_kib))?;
+    let fail = match opts.fail_kib {
+        Some(k) => kib_bytes("--fail-kib", k)?,
+        None => chip.fail_bytes(),
+    };
     let mut warned = false;
     print!(
         "    flash: {used} bytes ({} KiB) of {region} ({} KiB free)",
@@ -347,6 +360,22 @@ mod tests {
         assert_eq!(flash_gate(201, 0, 200), Gate::Fail);
         assert_eq!(flash_gate(150, 0, 200), Gate::Ok);
         assert_eq!(flash_gate(1, 0, 0), Gate::Fail);
+    }
+
+    #[test]
+    fn size_flags_must_fit_in_32_bits() {
+        assert_eq!(kib_bytes("--fail-kib", 640).unwrap(), 640 * 1024);
+        assert_eq!(
+            kib_bytes("--fail-kib", u32::MAX / KIB).unwrap(),
+            u32::MAX - 1023
+        );
+        let err = kib_bytes("--target-kib", u32::MAX / KIB + 1)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("--target-kib") && err.contains("too large"),
+            "{err}"
+        );
     }
 
     #[test]

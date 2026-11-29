@@ -105,8 +105,8 @@ debug-only `bringup` and `p256-selftest`.
 `flash` on an nRF52840 board finds the board by its USB serial (under `/dev/serial/by-id`), does the
 1200-baud touch, waits for its UF2 drive (`/dev/disk/by-id/usb-Adafruit_nRF_UF2_<SERIAL>-0:0`), checks
 the drive reports the same serial, mounts it with `udisksctl` if needed and copies the UF2. It writes
-nothing else. With more than one board attached it refuses unless you pass `--serial`. On the nRF54L15
-it runs `fw-nrf/tools/nrf54-flash.sh` on the ELF (`--serial` is then the probe, `VID:PID:SERIAL`).
+nothing else. `--serial` is required (without it the command lists the attached serials and ports and stops), because the board type cannot be read from USB and several boards share one flash base. A port that does not reappear after the flash is only a warning. On the nRF54L15
+it runs `elf-guard.py` and then `fw-nrf/tools/nrf54-flash.sh` on the ELF (`--serial` is then the probe, `VID:PID:SERIAL`).
 
 ### Options
 

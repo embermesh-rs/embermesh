@@ -10,6 +10,7 @@ mod image;
 mod table;
 
 use std::fmt;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -82,7 +83,15 @@ fn check_epoch(value: Option<&str>) -> Result<()> {
 }
 
 /// Images `build all` builds, in order, with whether each is the `-dev` variant.
-fn plan(extras: &[&'static Image], only: &[String]) -> Vec<(&'static Image, bool)> {
+fn plan(extras: &[&'static Image], only: &[String]) -> Result<Vec<(&'static Image, bool)>> {
+    if let Some(unknown) = only
+        .iter()
+        .find(|o| !IMAGES.iter().any(|i| i.bin == o.as_str()))
+    {
+        return Err(Error(format!(
+            "ONLY names `{unknown}`, which is not an image (see `cargo xtask list`)"
+        )));
+    }
     let wanted = |i: &Image| only.is_empty() || only.iter().any(|o| o == i.bin);
     let mut steps = Vec::new();
     let shipped = |chip| IMAGES.iter().filter(move |i| i.shipped && i.chip == chip);
@@ -103,7 +112,13 @@ fn plan(extras: &[&'static Image], only: &[String]) -> Vec<(&'static Image, bool
             .map(|i| (i, true)),
     );
     steps.retain(|(i, _)| wanted(i));
-    steps
+    if steps.is_empty() {
+        return Err(Error(format!(
+            "ONLY={} matches nothing in this build (debug-only images need their --bringup or --p256-selftest flag)",
+            only.join(" ")
+        )));
+    }
+    Ok(steps)
 }
 
 fn build(args: &BuildArgs) -> Result<()> {
@@ -122,7 +137,7 @@ fn build(args: &BuildArgs) -> Result<()> {
                 .split_whitespace()
                 .map(str::to_owned)
                 .collect();
-            plan(&args.extras, &only)
+            plan(&args.extras, &only)?
         }
         Selection::One(img, dev) => vec![(*img, *dev)],
     };
@@ -152,9 +167,17 @@ fn build(args: &BuildArgs) -> Result<()> {
     Ok(())
 }
 
-fn list() {
-    println!(
-        "{:<14} {:<14} {:<28} {:<9} {:>8} {:>7}  {:<7} features",
+/// Writes `text` to `out`; a closed pipe (`xtask list | head`) is not an error.
+fn write_text(mut out: impl Write, text: &str) -> Result<()> {
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+fn list_text() -> String {
+    let mut s = format!(
+        "{:<14} {:<14} {:<28} {:<9} {:>8} {:>7}  {:<7} features\n",
         "board", "role", "binary", "chip", "base", "target", "ship"
     );
     for i in &IMAGES {
@@ -163,8 +186,8 @@ fn list() {
         } else {
             format!("{} KiB", i.target_kib)
         };
-        println!(
-            "{:<14} {:<14} {:<28} {:<9} {:>#8x} {:>7}  {:<7} {}",
+        s += &format!(
+            "{:<14} {:<14} {:<28} {:<9} {:>#8x} {:>7}  {:<7} {}\n",
             i.board.name(),
             i.role.name(),
             i.bin,
@@ -175,12 +198,13 @@ fn list() {
             i.features.join(",")
         );
     }
+    s
 }
 
 fn dispatch() -> Result<()> {
     match cli::parse(std::env::args().skip(1))? {
-        cli::Command::Help => println!("{}", cli::USAGE),
-        cli::Command::List => list(),
+        cli::Command::Help => write_text(std::io::stdout().lock(), &format!("{}\n", cli::USAGE))?,
+        cli::Command::List => write_text(std::io::stdout().lock(), &list_text())?,
         cli::Command::Build(args) => build(&args)?,
         cli::Command::Flash(args) => flash::flash(&root(), &args)?,
     }
@@ -204,7 +228,7 @@ mod tests {
 
     #[test]
     fn plan_all_is_the_shipped_set_in_order() {
-        let steps = plan(&[], &[]);
+        let steps = plan(&[], &[]).unwrap();
         assert_eq!(steps.len(), 17 + 5 + 5);
         assert_eq!(steps[0].0.bin, "xiao_nrf52840_repeater");
         assert!(
@@ -227,7 +251,7 @@ mod tests {
             table::find(Board::HeltecT1, Role::P256Selftest).unwrap(),
             table::find(Board::Xiao54, Role::Bringup).unwrap(),
         ];
-        let steps = plan(&extras, &[]);
+        let steps = plan(&extras, &[]).unwrap();
         assert_eq!(steps.len(), 17 + 1 + 5 + 5 + 2);
         assert_eq!(steps[17].0.bin, "p256_selftest");
         assert_eq!(steps[17].0.chip, Chip::Nrf52840);
@@ -241,7 +265,7 @@ mod tests {
             "rak3401_1w_companion".to_string(),
             "xiao_nrf54l15_kiss".to_string(),
         ];
-        let steps = plan(&[], &only);
+        let steps = plan(&[], &only).unwrap();
         let got: Vec<_> = steps.iter().map(|(i, d)| (i.bin, *d)).collect();
         assert_eq!(
             got,
@@ -251,7 +275,53 @@ mod tests {
                 ("xiao_nrf54l15_kiss", true)
             ]
         );
-        assert!(plan(&[], &["nothing".to_string()]).is_empty());
+        let err = plan(&[], &["nothing".to_string()]).unwrap_err().to_string();
+        assert!(
+            err.contains("nothing") && err.contains("not an image"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn only_with_no_match_is_an_error() {
+        // A known debug-only image without its flag leaves nothing to build.
+        let only = vec!["bringup".to_string()];
+        let err = plan(&[], &only).unwrap_err().to_string();
+        assert!(err.contains("matches nothing"), "{err}");
+        let bring = table::find(Board::Xiao, Role::Bringup).unwrap();
+        assert_eq!(plan(&[bring], &only).unwrap().len(), 1);
+    }
+
+    struct Closed;
+
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Full;
+
+    impl Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(ErrorKind::StorageFull.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_closed_pipe_is_success() {
+        assert!(write_text(Closed, &list_text()).is_ok());
+        assert!(write_text(Full, "x").is_err());
+        let mut buf = Vec::new();
+        write_text(&mut buf, "abc").unwrap();
+        assert_eq!(buf, b"abc");
+        assert_eq!(list_text().lines().count(), IMAGES.len() + 1);
     }
 
     #[test]
