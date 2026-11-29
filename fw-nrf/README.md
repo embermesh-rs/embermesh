@@ -13,15 +13,17 @@ workspace.
 | `src/bin/` | one binary per board and role, plus `bringup` (dev only) |
 | `build.rs` | per-binary `memory.x` (app start 0x27000 XIAO, 0x26000 T1 and RAK3401 1 W, end 0xD0000; 24 KB stack at the top of RAM), version, build date and epoch |
 | `../xtask/` | `cargo xtask` (run from the repo root): the board and role table, builds `out/<bin>.{elf,bin,uf2}` for the nRF52840 images and `out/<bin>.{elf,hex}` for the nRF54L15 images, checks the load range, prints the size report, flashes |
-| `tools/` | nRF54L15 SWD tools (`nrf54-{backup,flash,recover}.sh`, `elf-guard.py`, `words2bin.py`) and their tests; see `docs/flashing.md` |
+| `tools/` | nRF54L15 SWD tools (`nrf54-{backup,flash,recover}.sh`, `elf-guard.py`, `words2bin.py`) and their tests; see `docs/flashing.md`. Also `check_uf2.py` (UF2 family, base and limit; run by `cargo xtask`), `size_report.py <elf>` (largest flash and RAM contributors) and `profile_variants.sh` |
 | `host-tests/` | host-side unit tests of `src/pure` |
 
 ```sh
 # from the repo root:
 cargo xtask build all [--bringup] [--p256-selftest] [--bringup-nrf54] [--p256-selftest-nrf54]   # images and the size report (17 nRF52840 UF2 images plus 5 nRF54L15 ELF/hex images)
 ONLY="xiao_nrf52840_companion" cargo xtask build all   # build only the named images
-cargo xtask build rak companion   # one image; `cargo xtask list` shows the table
-cargo xtask flash rak companion --serial <SERIAL>   # nRF52840: UF2 drive; nRF54L15: tools/nrf54-flash.sh
+cargo xtask list                  # the board and role table
+cargo xtask build rak companion   # one image; add --dev for an nRF54L15 `-dev` image
+cargo xtask flash rak companion --serial <SERIAL>   # nRF52840: UF2 drive, --serial required;
+                                  # nRF54L15: tools/nrf54-flash.sh, --serial is an optional probe selector
 cargo build --release          # all binaries
 # Lints. `--all-targets` and `--all-features` do not work here: the lib and the bins have no test
 # targets (they only build for the chip), and `nrf52840` and `nrf54l15` cannot be on together
@@ -44,8 +46,9 @@ a `udf` trap, which the HardFault handler records as `fault`; the MPSL assert, t
 erase and a failed entropy source record their own label first (`embermesh_fault_hook`). Debug
 builds keep the panic message. The host crates stay on stable.
 
-Cargo features: `nrf52840` (default, the only chip) and `dev-stats` (periodic stack high-water log
-line). `display` (T1 companion only, enabled by `cargo xtask`) adds the ST7735S driver and UI.
+Cargo features: exactly one chip feature, `nrf52840` (default) or `nrf54l15`, and `dev-stats`
+(periodic stack high-water log line). `display` (enabled by `cargo xtask` for the T1 companion and the
+T-Echo) adds the display driver and UI. The full list is in `docs/building.md`.
 `button-debug` (implies `display`; never in shipped images) logs raw button edges and gestures and
 streams a trace on a second USB CDC port. `p256-selftest` is built only by
 `cargo xtask build all --p256-selftest`. `hang-test` is TEST ONLY and never in a shipped image (`cargo xtask` does not enable it): the

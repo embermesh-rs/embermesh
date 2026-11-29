@@ -40,10 +40,14 @@ The nRF54L15 port is the newest. Back up the node before you flash it, and read 
    cargo xtask build all
    ```
 
-   Images are written to `fw-nrf/out/`.
-2. **Flash.** For an nRF52840 board, put it in the UF2 bootloader (a 1200-baud touch on its USB
-   serial port, or double-tap reset) and copy `fw-nrf/out/<board>_<role>.uf2` to the drive that
-   appears (or let `cargo xtask flash <board> <role> --serial <SERIAL>` do it). Do not erase the whole chip. The XIAO nRF54L15 is flashed over SWD. Per-board steps:
+   Images are written to `fw-nrf/out/`. `cargo xtask list` shows every board, role and image;
+   `cargo xtask build <board> <role>` builds one, for example `cargo xtask build xiao repeater`.
+2. **Flash.** For an nRF52840 board, run
+   `cargo xtask flash <board> <role> --serial <SERIAL>`. `--serial` is required: it is the board's
+   USB serial from `/dev/serial/by-id/`, and the command never guesses a board. Or put the board in
+   the UF2 bootloader (a 1200-baud touch on its USB serial port, or double-tap reset) and copy
+   `fw-nrf/out/<board>_<role>.uf2` to the drive that appears. Do not erase the whole chip. The XIAO
+   nRF54L15 is flashed over SWD (`cargo xtask flash xiao54 <role>`, after a backup). Per-board steps:
    [docs/flashing.md](docs/flashing.md).
 3. **Set your radio preset.** A new node listens but does not transmit until you choose a preset,
    because the build default may be illegal where you are:
@@ -69,6 +73,7 @@ The nRF54L15 port is the newest. Back up the node before you flash it, and read 
 | [docs/cli.md](docs/cli.md) | Every CLI command and setting, with ZephCore parity notes |
 | [docs/migrating-from-zephcore.md](docs/migrating-from-zephcore.md) | Upgrading a ZephCore node in place, and going back |
 | [docs/differences.md](docs/differences.md) | What differs from ZephCore and MeshCore |
+| [AGENTS.md](AGENTS.md) | Contributor rules: commits, gates, hardware safety |
 | [fw-nrf/README.md](fw-nrf/README.md) | The nRF firmware crate, for contributors |
 | [vendor/VENDOR.md](vendor/VENDOR.md) | Patched third-party crates |
 

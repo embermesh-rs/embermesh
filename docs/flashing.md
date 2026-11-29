@@ -32,6 +32,31 @@ Each image is built for one bootloader layout: the XIAO uses base `0x27000`, the
 `0x26000`. Only flash the image named for your board. Image names are in
 [building.md](building.md#build-the-images).
 
+### The quick way: `cargo xtask flash`
+
+On Linux, `cargo xtask flash` does steps 1 and 2 below for you:
+
+```sh
+cargo xtask build xiao repeater
+ls /dev/serial/by-id/                      # the board's serial is in the name, after the last "_"
+cargo xtask flash xiao repeater --serial <SERIAL>
+```
+
+`--serial` is required, and the command never picks a board for you: the board type cannot be read
+from USB, and several boards share one flash base, so an image for the wrong board would pass every
+check. Without `--serial` it lists the attached serials and stops. The serial is the one in the
+board's `/dev/serial/by-id/usb-EmberMesh_*_<SERIAL>-if00` name (or in its UF2 drive name,
+`/dev/disk/by-id/usb-Adafruit_nRF_UF2_<SERIAL>-0:0`, if it is already in the bootloader).
+
+It checks the UF2 file, does the 1200-baud touch if needed, waits for the drive, confirms the drive
+reports the same serial, mounts it with `udisksctl` if needed (it needs `lsblk`, `stty` and
+`udisksctl`), copies the file and waits for the board to restart. If no EmberMesh USB port comes
+back within 30 seconds it only warns, since bring-up images may not enumerate. It needs the `.uf2`
+in `fw-nrf/out/` first. For the nRF54L15 the same command runs `elf-guard.py` and
+`tools/nrf54-flash.sh` (see [XIAO nRF54L15](#xiao-nrf54l15-swd)); back up first.
+
+To do it by hand, follow the steps below.
+
 ### 1. Enter the bootloader
 
 Use either method.
@@ -182,6 +207,9 @@ The script:
 3. downloads with read-back verify, erasing only the sectors it writes (`/lfs` is untouched);
 4. clears the leftover boot marker, and resets;
 5. waits 60 seconds (`NRF54_ATTACH_WAIT_S=<seconds>` to change it), then tries to attach.
+
+`cargo xtask flash xiao54 repeater` does the same (`--serial` is then the optional probe selector
+`VID:PID:SERIAL`, passed as `NRF54_PROBE`; it does not back up for you).
 
 It ends with `flash ok, attach ok after 60s`. If the attach fails it says so; see
 [Recovery](#recovery).
