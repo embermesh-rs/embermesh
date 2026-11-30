@@ -245,6 +245,7 @@ fn role_label(kind: RoleKind) -> &'static str {
         RoleKind::RoomServer => "Room server",
         RoleKind::Sensor => "Sensor",
         RoleKind::KissModem => "KISS modem",
+        RoleKind::Observer => "Observer",
     }
 }
 
@@ -265,7 +266,9 @@ macro_rules! spawn {
 pub fn usb_mode(kind: RoleKind) -> UsbMode {
     match kind {
         RoleKind::KissModem => UsbMode::Raw,
-        RoleKind::Repeater | RoleKind::RoomServer | RoleKind::Sensor => UsbMode::Console,
+        RoleKind::Repeater | RoleKind::RoomServer | RoleKind::Sensor | RoleKind::Observer => {
+            UsbMode::Console
+        }
         RoleKind::Companion => UsbMode::Companion,
     }
 }
@@ -670,6 +673,8 @@ fn cli_caps(kind: RoleKind, spec: &BoardSpec) -> CliCaps {
             RoleKind::Companion => CliRole::Companion,
             RoleKind::RoomServer => CliRole::RoomServer,
             RoleKind::Sensor => CliRole::Sensor,
+            // The observer has its own CLI; the caps are unused.
+            RoleKind::Observer => CliRole::Repeater,
             // The KISS modem has no CLI; the caps are unused.
             RoleKind::KissModem => CliRole::Repeater,
         },

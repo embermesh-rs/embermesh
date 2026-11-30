@@ -54,9 +54,11 @@ fn usb_cfg(kind: RoleKind) -> UsbCfg {
         vid: USB_VID,
         pid: match kind {
             RoleKind::Repeater => 0x0004,
-            RoleKind::Companion | RoleKind::RoomServer | RoleKind::Sensor | RoleKind::KissModem => {
-                0x0006
-            }
+            RoleKind::Companion
+            | RoleKind::RoomServer
+            | RoleKind::Sensor
+            | RoleKind::KissModem
+            | RoleKind::Observer => 0x0006,
         },
         manufacturer: "EmberMesh",
         product: match kind {
@@ -65,6 +67,7 @@ fn usb_cfg(kind: RoleKind) -> UsbCfg {
             RoleKind::RoomServer => "EmberMesh Room Server",
             RoleKind::Sensor => "EmberMesh Sensor",
             RoleKind::KissModem => "EmberMesh KISS Modem",
+            RoleKind::Observer => "EmberMesh Observer",
         },
         serial: usb_serial(),
     }

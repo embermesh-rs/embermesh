@@ -2,6 +2,7 @@
 
 pub mod companion;
 pub mod kiss;
+pub mod observer;
 pub(crate) mod radio_glue;
 pub mod repeater;
 pub mod room;

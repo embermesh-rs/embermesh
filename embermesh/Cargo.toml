@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 meshcore = { package = "ember-meshcore", path = "../../ember-meshcore/meshcore" }
 heapless = { version = "0.9.4", default-features = false, features = ["zeroize"] }
-zeroize = { version = "1.9", default-features = false }
+zeroize = { version = "1.9", default-features = false, features = ["derive"] }
 
 
 [features]

@@ -45,7 +45,7 @@ pub mod host;
 pub mod offgrid;
 mod region;
 mod roles;
-mod util;
+pub(crate) mod util;
 
 pub use host::{
     CliCaps, CliHost, CoreStats, DcState, DfuSupport, GpsInfo, GpsState, Neighbor, OtaStart,

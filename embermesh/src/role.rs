@@ -178,6 +178,8 @@ pub enum RoleKind {
     Sensor,
     /// The KISS modem.
     KissModem,
+    /// The WiFi + MQTT observer: reports every received packet and never transmits.
+    Observer,
 }
 
 impl RoleKind {
@@ -771,7 +773,7 @@ mod tests {
 
     /// Persists by writing one file per store bit; records the mask it was given.
     struct Writer {
-        masks: std::vec::Vec<u8>,
+        masks: std::vec::Vec<u16>,
         fail: bool,
     }
 

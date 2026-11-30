@@ -1,0 +1,265 @@
+//! The meshcoretomqtt JSON the observer publishes (ZephCore `helpers/MeshcoreJson.h`).
+//!
+//! Byte for byte what `meshcore_build_packet_json` and `meshcore_build_status_json` print, with
+//! one difference: the node name (`origin`) is escaped as a JSON string (`"`, `\`, control
+//! bytes, and bytes that are not UTF-8 as `\u00XX`), where ZephCore copies it raw and so emits
+//! invalid JSON for such names. Every other text field is copied as it is, as ZephCore does.
+//!
+//! The writers follow `snprintf`'s capacity rule: the text must fit in `out.len() - 1` bytes
+//! (room for the terminator ZephCore writes), otherwise the result is [`Truncated`] and the
+//! caller drops the message rather than publishing a cut one.
+
+use core::fmt::{self, Write};
+
+use crate::cli::util::{gmtime, write_fixed};
+
+/// The JSON did not fit the output buffer. `needed` is its full length (what `snprintf`
+/// returns), without the terminator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Truncated {
+    /// Length of the whole text.
+    pub needed: usize,
+}
+
+impl fmt::Display for Truncated {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "JSON of {} bytes does not fit", self.needed)
+    }
+}
+
+impl core::error::Error for Truncated {}
+
+/// One received (or self-made) packet (`struct MeshcorePacketJson`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PacketJson<'a> {
+    /// The node name (escaped on output).
+    pub origin: &'a [u8],
+    /// The public key as upper-case hex (copied as it is).
+    pub origin_id: &'a [u8],
+    /// UNIX seconds for `timestamp`, `time` and `date`.
+    pub epoch: u32,
+    /// The raw frame; `len` and `raw` (upper-case hex) come from it.
+    pub raw: &'a [u8],
+    /// Payload type (`packet_type`).
+    pub packet_type: u8,
+    /// `route` is `D` when true, `F` otherwise.
+    pub route_direct: bool,
+    /// Payload length (`payload_len`).
+    pub payload_len: usize,
+    /// SNR in dB, already truncated to an integer (`(int)getSNR()`).
+    pub snr: i32,
+    /// RSSI in dBm, truncated.
+    pub rssi: i32,
+    /// Score times 1000, truncated.
+    pub score_x1000: i32,
+    /// The packet hash; `None` prints sixteen zeros (the self-advert).
+    pub hash: Option<[u8; 8]>,
+}
+
+/// The status message (`struct MeshcoreStatusJson` as `ObserverMesh::buildStatusJson` fills
+/// it). Battery, debug flags, queue length and the airtime counters are always 0 and
+/// `repeat` is `off`: the observer has none of them and never forwards.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StatusJson<'a> {
+    /// `online` (the only value the role sends; the network side builds `offline`).
+    pub status: &'a str,
+    /// UNIX seconds for `timestamp`.
+    pub epoch: u32,
+    /// The node name (escaped on output).
+    pub origin: &'a [u8],
+    /// The public key as upper-case hex.
+    pub origin_id: &'a [u8],
+    /// Frequency, MHz (`%.3f`).
+    pub freq: f32,
+    /// Bandwidth, kHz (`%.1f`).
+    pub bw: f32,
+    /// Spreading factor.
+    pub sf: u8,
+    /// Coding rate.
+    pub cr: u8,
+    /// The board name.
+    pub model: &'a str,
+    /// The firmware version.
+    pub firmware_version: &'a str,
+    /// Seconds since the role started.
+    pub uptime_secs: u32,
+    /// Radio noise floor, dBm.
+    pub noise_floor: i16,
+    /// Radio receive errors.
+    pub recv_errors: u32,
+}
+
+/// `gmtime` of a UNIX time: `(year, month, day, hour, minute, second)`.
+pub fn utc_parts(epoch: u32) -> (u16, u8, u8, u8, u8, u8) {
+    let u = gmtime(epoch);
+    // A u32 time ends in 2106 and the other parts are calendar fields, so every cast fits.
+    (
+        u.year as u16,
+        u.month as u8,
+        u.day as u8,
+        u.hour as u8,
+        u.min as u8,
+        (epoch % 60) as u8,
+    )
+}
+
+/// A bounded writer that keeps counting past the end, as `snprintf` does.
+struct Out<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl<'a> Out<'a> {
+    fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, len: 0 }
+    }
+
+    fn bytes(&mut self, b: &[u8]) {
+        if let Some(dst) = self.buf.get_mut(self.len..self.len + b.len()) {
+            dst.copy_from_slice(b);
+        }
+        self.len += b.len();
+    }
+
+    fn hex(&mut self, b: &[u8]) {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        for &x in b {
+            self.bytes(&[HEX[usize::from(x >> 4)], HEX[usize::from(x & 15)]]);
+        }
+    }
+
+    /// `\u00XX` for byte `c`.
+    fn u_escape(&mut self, c: u8) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        self.bytes(&[
+            b'\\',
+            b'u',
+            b'0',
+            b'0',
+            HEX[usize::from(c >> 4)],
+            HEX[usize::from(c & 15)],
+        ]);
+    }
+
+    /// A JSON string body: `"` and `\` get a backslash, control bytes the usual short
+    /// escapes or `\u00XX`. Valid UTF-8 is copied; a byte that is not valid UTF-8 is written
+    /// as `\u00XX`, so the result is always valid JSON.
+    fn escaped(&mut self, s: &[u8]) {
+        for chunk in s.utf8_chunks() {
+            self.escaped_str(chunk.valid().as_bytes());
+            for &b in chunk.invalid() {
+                self.u_escape(b);
+            }
+        }
+    }
+
+    fn escaped_str(&mut self, s: &[u8]) {
+        for &c in s {
+            match c {
+                b'"' => self.bytes(b"\\\""),
+                b'\\' => self.bytes(b"\\\\"),
+                b'\n' => self.bytes(b"\\n"),
+                b'\r' => self.bytes(b"\\r"),
+                b'\t' => self.bytes(b"\\t"),
+                0x08 => self.bytes(b"\\b"),
+                0x0C => self.bytes(b"\\f"),
+                0..=0x1F => self.u_escape(c),
+                _ => self.bytes(&[c]),
+            }
+        }
+    }
+
+    fn finish(self) -> Result<usize, Truncated> {
+        if self.len < self.buf.len() {
+            Ok(self.len)
+        } else {
+            Err(Truncated { needed: self.len })
+        }
+    }
+}
+
+impl Write for Out<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.bytes(s.as_bytes());
+        Ok(())
+    }
+}
+
+/// `"%04d-%02d-%02dT%02d:%02d:%02d.000000"`.
+fn write_timestamp(o: &mut Out<'_>, epoch: u32) {
+    let (y, mo, d, h, mi, s) = utc_parts(epoch);
+    let _ = write!(o, "{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.000000");
+}
+
+/// Writes the packet JSON into `out`; byte-identical to `meshcore_build_packet_json` apart
+/// from the escaped name.
+///
+/// # Errors
+///
+/// [`Truncated`] when the text needs `out.len()` bytes or more.
+pub fn write_packet_json(out: &mut [u8], p: &PacketJson<'_>) -> Result<usize, Truncated> {
+    let mut o = Out::new(out);
+    let (y, mo, d, h, mi, s) = utc_parts(p.epoch);
+    o.bytes(b"{\"type\":\"PACKET\",\"origin\":\"");
+    o.escaped(p.origin);
+    o.bytes(b"\",\"origin_id\":\"");
+    o.bytes(p.origin_id);
+    o.bytes(b"\",\"timestamp\":\"");
+    write_timestamp(&mut o, p.epoch);
+    let _ = write!(
+        o,
+        "\",\"direction\":\"rx\",\"time\":\"{h:02}:{mi:02}:{s:02}\",\"date\":\"{d}/{mo}/{y:04}\",\
+         \"len\":\"{}\",\"packet_type\":\"{}\",\"route\":\"{}\",\"payload_len\":\"{}\",\"raw\":\"",
+        p.raw.len(),
+        p.packet_type,
+        if p.route_direct { "D" } else { "F" },
+        p.payload_len,
+    );
+    o.hex(p.raw);
+    let _ = write!(
+        o,
+        "\",\"SNR\":\"{}\",\"RSSI\":\"{}\",\"score\":\"{}\",\"hash\":\"",
+        p.snr, p.rssi, p.score_x1000
+    );
+    match &p.hash {
+        Some(hash) => o.hex(hash),
+        None => o.bytes(b"0000000000000000"),
+    }
+    o.bytes(b"\"}");
+    o.finish()
+}
+
+/// Writes the status JSON into `out`; byte-identical to `meshcore_build_status_json` (as the
+/// observer fills it) apart from the escaped name.
+///
+/// # Errors
+///
+/// [`Truncated`] when the text needs `out.len()` bytes or more.
+pub fn write_status_json(out: &mut [u8], s: &StatusJson<'_>) -> Result<usize, Truncated> {
+    let mut o = Out::new(out);
+    o.bytes(b"{\"status\":\"");
+    o.bytes(s.status.as_bytes());
+    o.bytes(b"\",\"timestamp\":\"");
+    write_timestamp(&mut o, s.epoch);
+    o.bytes(b"\",\"origin\":\"");
+    o.escaped(s.origin);
+    o.bytes(b"\",\"origin_id\":\"");
+    o.bytes(s.origin_id);
+    o.bytes(b"\",\"radio\":\"");
+    let _ = write_fixed(&mut o, f64::from(s.freq), 3);
+    o.bytes(b",");
+    let _ = write_fixed(&mut o, f64::from(s.bw), 1);
+    let _ = write!(o, ",{},{}", s.sf, s.cr);
+    o.bytes(b"\",\"model\":\"");
+    o.bytes(s.model.as_bytes());
+    o.bytes(b"\",\"firmware_version\":\"");
+    o.bytes(s.firmware_version.as_bytes());
+    let _ = write!(
+        o,
+        "\",\"client_version\":\"zephcoretomqtt/1.1\",\"repeat\":\"off\",\"stats\":{{\
+         \"battery_mv\":0,\"uptime_secs\":{},\"debug_flags\":0,\"queue_len\":0,\
+         \"noise_floor\":{},\"tx_air_secs\":0,\"rx_air_secs\":0,\"recv_errors\":{}}}}}",
+        s.uptime_secs, s.noise_floor, s.recv_errors
+    );
+    o.finish()
+}

@@ -27,4 +27,5 @@ pub mod storage;
 pub mod testkit;
 pub mod tx_guard;
 pub mod ui;
+pub mod uplink;
 pub mod version;

@@ -8,7 +8,7 @@ use core::ops::{BitOr, BitOrAssign};
 
 /// Which stores the performer must write back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SaveMask(u8);
+pub struct SaveMask(u16);
 
 impl SaveMask {
     /// Nothing to write.
@@ -29,6 +29,8 @@ impl SaveMask {
     pub const REGIONS: Self = Self(1 << 6);
     /// Queued `adv_blobs` slot writes (companion).
     pub const BLOBS: Self = Self(1 << 7);
+    /// The uplink credentials and CA (observer).
+    pub const UPLINK: Self = Self(1 << 8);
 
     /// Whether every bit of `other` is set.
     pub const fn contains(self, other: Self) -> bool {
@@ -46,7 +48,7 @@ impl SaveMask {
     }
 
     /// The raw bits.
-    pub const fn bits(self) -> u8 {
+    pub const fn bits(self) -> u16 {
         self.0
     }
 }
@@ -185,6 +187,7 @@ mod tests {
         assert!(m.contains(SaveMask::PREFS | SaveMask::ACL));
         assert_eq!(m.bits(), 0b1001);
         assert_eq!(SaveMask::BLOBS.bits(), 0x80);
+        assert_eq!(SaveMask::UPLINK.bits(), 0x100);
         assert!(Effects::default().is_none());
     }
 }
