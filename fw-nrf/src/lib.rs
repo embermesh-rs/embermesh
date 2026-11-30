@@ -943,7 +943,13 @@ where
 
     // (13) BLE, companion only. Failure leaves the companion on USB.
     let ble = if Ro::KIND == RoleKind::Companion {
-        start_ble(spawner, sdc_parts, mpsl, driver.role().prefs())
+        start_ble(
+            spawner,
+            sdc_parts,
+            mpsl,
+            driver.role().prefs(),
+            B::SPEC.manufacturer,
+        )
     } else {
         None
     };
@@ -1021,6 +1027,7 @@ fn start_ble(
     sdc: chip::SdcParts,
     mpsl: &'static nrf_sdc::mpsl::MultiprotocolServiceLayer<'static>,
     prefs: &NodePrefs,
+    model: &'static str,
 ) -> Option<&'static BleShared> {
     static SDC_RNG: StaticCell<SdcRng> = StaticCell::new();
     let rng = SDC_RNG.init(SdcRng(&RNG));
@@ -1034,7 +1041,7 @@ fn start_ble(
     let params: BleParams = ble_params(prefs);
     // `ble_off` (the Bluetooth page's switch) keeps BLE silent from boot.
     BLE.set_enabled(prefs.ble_disabled == 0);
-    match chip::ble::start(spawner, controller, &BLE, params) {
+    match chip::ble::start(spawner, controller, &BLE, params, model) {
         Ok(()) => Some(&BLE),
         Err(e) => {
             error!("BLE start failed: {e:?}; BLE is off");

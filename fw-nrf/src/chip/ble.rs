@@ -5,16 +5,16 @@
 //! concrete and `'static`: the host resources, the stack, the server and the tasks (embassy tasks
 //! cannot be generic).
 
-use em_app::ble::{BleParams, BleShared, BondStore, DeviceName, NusServer, STACK_BOND_CAPACITY};
+use em_app::ble::{
+    BleParams, BleShared, BondStore, DeviceInformation, DeviceName, NusServer, STACK_BOND_CAPACITY,
+    new_server,
+};
 use em_app::ble::{ble_host_run, ble_run};
 use embassy_executor::Spawner;
 use embassy_nrf::pac;
 use nrf_sdc::SoftdeviceController;
 use static_cell::{ConstStaticCell, StaticCell};
-use trouble_host::prelude::{
-    Address, DefaultPacketPool, GapConfig, HostResources, PeripheralConfig, Runner, Stack,
-    appearance,
-};
+use trouble_host::prelude::{Address, DefaultPacketPool, HostResources, Runner, Stack};
 
 use super::flash::BondRegion;
 
@@ -71,8 +71,9 @@ async fn ble_task(
     ble_run(stack, server, shared, &mut bonds, &params).await
 }
 
-/// Builds the TrouBLE stack over `controller`, the NUS server and the bond store, and spawns the
-/// host and connection tasks. The stored bonds are loaded by `ble_run` itself.
+/// Builds the TrouBLE stack over `controller`, the GATT server (`model`: the board name for the
+/// Device Information Service) and the bond store, and spawns the host and connection tasks. The
+/// stored bonds are loaded by `ble_run` itself.
 ///
 /// # Errors
 ///
@@ -83,6 +84,7 @@ pub fn start(
     controller: Controller,
     shared: &'static BleShared,
     params: BleParams,
+    model: &'static str,
 ) -> Result<(), BleError> {
     static RESOURCES: ConstStaticCell<ThreadOnly<Resources>> =
         ConstStaticCell::new(ThreadOnly(Resources::new()));
@@ -98,11 +100,10 @@ pub fn start(
     // The GAP name is fixed for this boot; later name changes reach the advertising data only
     // (`BleShared::set_name`).
     let name: &'static DeviceName = NAME.init(params.name);
-    let server = NusServer::new_with_config(GapConfig::Peripheral(PeripheralConfig {
-        name: name.as_str(),
-        appearance: &appearance::UNKNOWN,
-    }))
-    .map_err(|_| BleError::Gatt)?;
+    // ZephCore's attribute table; the Device Information model is the board name.
+    static INFO: StaticCell<DeviceInformation<'static>> = StaticCell::new();
+    let info: &'static DeviceInformation<'static> = INFO.init(DeviceInformation::new(model));
+    let server = new_server(name.as_str(), info).map_err(|_| BleError::Gatt)?;
     let server: &'static NusServer<'static> = &SERVER.init(ThreadOnly(server)).0;
 
     spawner.spawn(ble_host_task(stack.runner()).map_err(|_| BleError::Spawn)?);

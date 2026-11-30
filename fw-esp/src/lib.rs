@@ -814,7 +814,7 @@ where
     #[cfg(feature = "dev-stats")]
     chip::entropy_probe::log("before BLE");
     let ble = if Ro::KIND == RoleKind::Companion && !ota_mode {
-        start_ble(spawner, bt, driver.role().prefs())
+        start_ble(spawner, bt, driver.role().prefs(), spec.manufacturer)
     } else {
         None
     };
@@ -870,11 +870,17 @@ where
 }
 
 /// Starts BLE; the shared BLE state on success.
-fn start_ble(spawner: Spawner, bt: BT<'static>, prefs: &NodePrefs) -> Option<&'static BleShared> {
+/// `model` is the board name the Device Information Service reports.
+fn start_ble(
+    spawner: Spawner,
+    bt: BT<'static>,
+    prefs: &NodePrefs,
+    model: &'static str,
+) -> Option<&'static BleShared> {
     let params: BleParams = ble_params(prefs);
     // `ble_off` keeps BLE silent from boot.
     BLE.set_enabled(prefs.ble_disabled == 0);
-    match chip::ble::start(spawner, bt, &BLE, params) {
+    match chip::ble::start(spawner, bt, &BLE, params, model) {
         Ok(()) => Some(&BLE),
         Err(e) => {
             error!("BLE start failed: {e:?}; BLE is off");

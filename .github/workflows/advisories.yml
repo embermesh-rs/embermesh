@@ -57,18 +57,18 @@ jobs:
             cargo audit --file "$lock" || status=1
             echo "::endgroup::"
           done
-          # fw-esp is audited from its own directory, so its .cargo/audit.toml applies and the
-          # root ignore (RUSTSEC-2026-0387, host builds only) does not.
+          # fw-esp is audited from its own directory, so its .cargo/audit.toml applies, not the
+          # root one.
           echo "::group::cargo audit fw-esp/Cargo.lock"
           # `cargo-audit audit`, not `cargo audit`: fw-esp/rust-toolchain.toml selects the esp
           # toolchain, which this runner does not install, and the rustup `cargo` proxy would need it.
           (cd fw-esp && cargo-audit audit) || status=1
           echo "::endgroup::"
           exit $status
-      # The root .cargo/audit.toml ignore (RUSTSEC-2026-0387, host and test builds only) also
-      # applies above, so prove separately that the shipped firmware never links the affected
-      # crates. `cargo tree -i` fails both when the crate is absent (what we want) and when the
-      # tree cannot be resolved (which must not pass silently).
+      # Prove separately that the shipped firmware never links the crates of RUSTSEC-2026-0387
+      # (the fw-nrf P-256 backend is the Cortex-M4 assembly, not RustCrypto). `cargo tree -i`
+      # fails both when the crate is absent (what we want) and when the tree cannot be resolved
+      # (which must not pass silently).
       - name: Firmware does not link crypto-bigint or p256
         working-directory: embermesh/fw-nrf
         run: |

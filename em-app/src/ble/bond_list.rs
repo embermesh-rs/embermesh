@@ -96,6 +96,7 @@ mod tests {
 
     pub(crate) fn identity(addr_kind: u8, addr: [u8; 6], irk: u8, ltk: u8) -> BondRecord {
         BondRecord {
+            gatt: Default::default(),
             addr_kind,
             addr,
             irk: Some([irk; 16]),
@@ -107,6 +108,7 @@ mod tests {
 
     pub(crate) fn stub(addr: [u8; 6], ltk: u8) -> BondRecord {
         BondRecord {
+            gatt: Default::default(),
             addr_kind: 1,
             addr,
             irk: None,

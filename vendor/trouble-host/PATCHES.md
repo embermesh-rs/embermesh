@@ -3,8 +3,11 @@
 crates.io `trouble-host` 0.8.0 (SHA-256 `19a566cc...cbe9`), copied unchanged except for the
 changes below. fw-nrf uses it through `[patch.crates-io]` with the `security-p256-cortex-m4`
 feature (LESC P-256 on the P256-Cortex-M4 assembly instead of RustCrypto `p256`); fw-esp uses it
-with `security-rustcrypto` and `host-rng-seed`. Sections 1 to 3 and 6 are under the cortex-m4
-feature (or `selftest`); sections 4, 9, 10 and 12 change the RustCrypto path.
+with `security-rustcrypto` and `host-rng-seed`; the embermesh workspace (host builds and tests)
+uses it with `security-rustcrypto`, from em-app's dev-dependencies. Sections 1 to 3 and 6 are under the cortex-m4
+feature (or `selftest`); sections 4, 9, 10 and 12 change the RustCrypto path; section 13 (the GAP
+builder's Zephyr layout, the CCCD read permission and `indicate_raw_unencrypted`) applies to all
+backends.
 
 ## 1. LESC secrets are wiped (`src/security_manager/crypto.rs`)
 
@@ -84,9 +87,8 @@ does not cover. The API moves in `src/security_manager/crypto.rs`, all on the Ru
   `from_encoded_point`). The point is still checked to be on the curve and not the identity.
 - The unit tests take `OsRng` from the `rand_core` 0.6 dev-dependency (0.14's `rand_core` has none).
 
-The embermesh workspace does not use this vendored copy (crates.io trouble-host, RustCrypto
-`p256` 0.13): its lockfile still has `crypto-bigint` 0.5.5 and `.cargo/audit.toml` ignores the
-advisory there (host builds only). fw-esp uses this copy with `security-rustcrypto`.
+The embermesh workspace uses this copy too (with `security-rustcrypto`), so its lockfile has
+`p256` 0.14 and no `crypto-bigint` 0.5.5 either. fw-esp uses this copy with `security-rustcrypto`.
 
 ## 5. `aes` 0.9 and `cmac` 0.8
 
@@ -195,3 +197,47 @@ Remaining gaps on the RustCrypto path (not fixed):
 - The ChaCha12 state (equivalent to the seed) lives for the whole run, as does the per-boot key
   pair; `ChaCha12Rng::from_seed` takes the seed by value (one unwiped temporary).
 - In `host.rs`, the 8-byte `LE_Rand` chunks are copied through a local before they reach `seed`.
+
+## 13. GAP builder: Zephyr's GATT and GAP services (`src/gap.rs`, `src/attribute.rs`)
+
+So that EmberMesh's attribute table can match ZephCore's handle for handle, `PeripheralConfig`
+has three new fields (all off reproduces upstream's table):
+
+- `service_changed: bool`: the GATT service gets the Service Changed characteristic (indicate
+  only, value permissions none, 4-byte value) with a CCCD open to any link, and comes first, as
+  Zephyr's `_1_gatt_svc`: handles 1 (service), 2 (declaration), 3 (value), 4 (CCCD), then GAP.
+  Upstream puts GAP first and an empty GATT service after it.
+- `device_name_write: Option<PermissionLevel>`: the Device Name gets the read and write
+  properties and that write permission (Zephyr `CONFIG_BT_DEVICE_NAME_GATT_WRITABLE`). The value
+  stays a read-only reference, so the application must answer the write event itself
+  (`accept_unprocessed` or `reject`); a plain `accept` answers "write not permitted". This needs
+  `ServiceBuilder::add_characteristic_ro_props` (`pub(crate)`, `attribute.rs`): an
+  `add_characteristic_ro` with the properties given.
+- `preferred_connection_parameters: Option<PreferredConnectionParameters>`: the Peripheral
+  Preferred Connection Parameters characteristic (0x2A04, read only, 8 bytes) after Appearance
+  (and after Central Address Resolution when that exists). `PreferredConnectionParameters` is new
+  (`min_interval`, `max_interval`, `latency`, `timeout` in the characteristic's units).
+
+`GAP_SERVICE_ATTRIBUTE_COUNT` (which the `gatt_server` macro uses to size the table) is now the
+most these services can add: 11, or 13 with `security` and `central` (upstream 6 and 8).
+
+The Device Name limit is 248 bytes (the Core spec maximum), not 22: upstream's limit is what
+fits an advertising packet, but the GATT value is not advertised, and a 23-byte or longer name
+made `new_with_config` fail (an EmberMesh name is up to 28 bytes). Error messages say 248.
+
+`CharacteristicBuilder::cccd_permission` (what the macro's `permissions(...)` calls for a
+characteristic with a CCCD) now sets the CCCD's read permission as well as its write
+permission, as Zephyr's `BT_GATT_CCC(..., BT_GATT_PERM_READ_AUTHEN | BT_GATT_PERM_WRITE_AUTHEN)`.
+
+`Characteristic::indicate_raw_unencrypted` is `indicate_raw` (with `store` false) without the
+attempt to start encryption when the link does not meet the CCCD's write permission (it returns
+the permission error instead); the shared tail is the private `send_indication`. The Service
+Changed CCCD is open to any link, so it never needs that attempt, and leaving
+`Connection::try_enable_encryption` out saves about 2 KB of flash in the firmware.
+
+Not changed, noted for its users: the connection's `Encrypted` event is queued with `try_send`
+(`security_manager`); if the event queue is full it is dropped, and EmberMesh then sends no
+Service Changed on that link (the next reconnect does).
+
+Tests: `gap::tests::zephyr_layout` (every handle, declaration, permission and the PPCP bytes)
+and `gap::tests::default_layout_is_unchanged`, with and without `central`.

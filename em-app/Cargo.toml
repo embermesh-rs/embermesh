@@ -20,8 +20,9 @@ ble = ["dep:trouble-host", "dep:static_cell", "dep:bt-hci"]
 # phone writes 0x01 to its control point and the node reboots into the bootloader's BLE DFU
 # mode. Only for images whose bootloader has that mode (nRF52 with the Adafruit bootloader).
 ble-dfu = ["ble"]
-# (The P-256 backend comes from the final binary: fw-nrf patches in the vendored trouble-host and
-# enables `security-p256-cortex-m4`; the workspace uses crates.io trouble-host with RustCrypto.)
+# (The P-256 backend comes from the final binary: fw-nrf enables the vendored trouble-host's
+# `security-p256-cortex-m4`, fw-esp `security-rustcrypto`; the workspace takes RustCrypto from the
+# dev-dependencies below.)
 # Transport-agnostic wired link over embedded-io-async (UART behind a USB bridge).
 serial = []
 # Also route logs to USB in a companion text session.
@@ -73,3 +74,6 @@ critical-section = { version = "1.2", features = ["std"] }
 # Test doubles and the in-memory storage for the mesh loop tests.
 embermesh = { path = "../embermesh", features = ["testkit", "ram"] }
 embassy-time = { version = "0.5.1", features = ["mock-driver", "generic-queue-8"] }
+# The vendored trouble-host needs a P-256 backend with `security`; the firmware picks its own
+# (fw-nrf the Cortex-M4 assembly, fw-esp RustCrypto), host builds take RustCrypto.
+trouble-host = { version = "0.8", default-features = false, features = ["peripheral", "security-rustcrypto"] }

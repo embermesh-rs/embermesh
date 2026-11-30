@@ -16,23 +16,34 @@
 //!   requested once (15-45 ms, latency 4, supervision 5 s; ZephCore `zephcore_ble_conn_params_ready`);
 //! - a connection that does not get encrypted within 15 s is dropped;
 //! - the passkey and frame contents are never logged.
+//!
+//! The attribute table is ZephCore's, handle for handle (see [`new_server`]), so a phone keeps
+//! its cached handles across ZephCore and EmberMesh. A bonded phone that subscribed to Service
+//! Changed and last saw another table (another layout, or a bond from an image before this one)
+//! gets a Service Changed indication for the whole range 1 s after its link is encrypted, as
+//! ZephCore's per-peer layout version does; the subscription and the table it saw are stored
+//! with its bond.
 
 use core::future::pending;
 
 use bt_hci::cmd::le::{LeConnUpdate, LeReadLocalSupportedFeatures};
 use bt_hci::controller::{ControllerCmdAsync, ControllerCmdSync};
 use embassy_futures::select::{Either, Either3, Either4, select, select3, select4};
-use embassy_time::{Duration, Instant, Timer};
+use embassy_sync::blocking_mutex::raw::RawMutex;
+use embassy_time::{Duration, Instant, Timer, with_timeout};
 use trouble_host::prelude::*;
 
 use super::bonds::{
-    BondRecord, BondStore, BondStoreError, BondTable, Commit, STACK_BOND_CAPACITY, TableError,
-    commit_pairing, factory_reset, restore_table, tidy_table,
+    BondRecord, BondStore, BondStoreError, BondTable, Commit, GattSave, PeerGatt, PeerId, PeerLink,
+    STACK_BOND_CAPACITY, TableError, commit_pairing, factory_reset, restore_table, tidy_table,
 };
 use super::{
     BleParams, BleShared, CONN_INTERVAL_MAX_UNITS, CONN_INTERVAL_MIN_UNITS, CONN_LATENCY,
-    CONN_SUPERVISION_MS, DISCONNECT_GRACE_MS, NotifyVerdict, PairBackoff, SECURITY_TIMEOUT_MS,
-    WriteVerdict, notify_verdict,
+    CONN_SUPERVISION_MS, DISCONNECT_GRACE_MS, DeviceInformation, NameWrite, NotifyVerdict,
+    PPCP_LATENCY, PPCP_MAX_INTERVAL_UNITS, PPCP_MIN_INTERVAL_UNITS, PPCP_TIMEOUT_UNITS,
+    PairBackoff, SC_CONFIRM_TIMEOUT_MS, SC_INDICATE_DELAY_MS, SC_RANGE_ALL, SECURITY_TIMEOUT_MS,
+    ScAttempts, WriteVerdict, cccd_indicates, gap_name_write_verdict, notify_verdict,
+    reconnect_plan, service_changed_due, table_tag,
 };
 #[cfg(feature = "ble-dfu")]
 use super::{DFU_JUMP_DELAY_MS, DfuControl, dfu_control_verdict};
@@ -45,10 +56,34 @@ mod gatt {
     use embermesh::link::Frame;
     use trouble_host::prelude::*;
 
-    /// The GATT server: GAP, GATT, the authenticated NUS service and, with `ble-dfu`, the
-    /// buttonless DFU service. Services get their handles in this order, so the DFU service comes
-    /// last: a phone bonded to an image without it keeps every GAP, GATT and NUS handle.
-    #[gatt_server]
+    // ZephCore's handles assume a peripheral-only GAP service: TrouBLE with `central` and
+    // `security` adds Central Address Resolution between Appearance and PPCP, moving every
+    // handle after 9.
+    const _: () = assert!(
+        trouble_host::gap::GAP_SERVICE_ATTRIBUTE_COUNT == 11,
+        "trouble-host built with `central`: the GAP service would not match ZephCore's handles"
+    );
+
+    /// Attributes of the Device Information Service: the service and four read-only strings.
+    pub const DIS_ATTRIBUTE_COUNT: usize = 1 + 4 * 2;
+
+    /// The attribute table's size: GATT and GAP (the most the GAP builder adds), DIS, NUS and,
+    /// with `ble-dfu`, DFU.
+    pub const ATTRIBUTE_TABLE_SIZE: usize = trouble_host::gap::GAP_SERVICE_ATTRIBUTE_COUNT
+        + DIS_ATTRIBUTE_COUNT
+        + NusService::ATTRIBUTE_COUNT
+        + DFU_ATTRIBUTE_COUNT;
+
+    #[cfg(feature = "ble-dfu")]
+    const DFU_ATTRIBUTE_COUNT: usize = DfuService::ATTRIBUTE_COUNT;
+    #[cfg(not(feature = "ble-dfu"))]
+    const DFU_ATTRIBUTE_COUNT: usize = 0;
+
+    /// The GATT server: GATT (Service Changed), GAP, Device Information (added by
+    /// [`super::new_server`] before these), the authenticated NUS service and, with `ble-dfu`,
+    /// the buttonless DFU service. Services get their handles in this order, ZephCore's, so the
+    /// DFU service comes last: a phone bonded to an image without it keeps every other handle.
+    #[gatt_server(attribute_table_size = ATTRIBUTE_TABLE_SIZE)]
     pub struct NusServer {
         /// Nordic UART Service.
         pub nus: NusService,
@@ -118,6 +153,120 @@ mod gatt {
 pub use gatt::DfuService;
 pub use gatt::{NusServer, NusService};
 
+/// Service Changed value handle: the GATT service comes first (ZephCore, Zephyr `_1_gatt_svc`).
+const SC_VALUE_HANDLE: u16 = 3;
+/// GAP Device Name value handle.
+const DEVICE_NAME_VALUE_HANDLE: u16 = 7;
+
+/// Builds the GATT server with ZephCore's attribute table (Zephyr's GATT and GAP services as
+/// ZephCore configures them, then DIS, NUS and DFU):
+///
+/// | Handles | Service | Contents |
+/// |---|---|---|
+/// | 1-4 | GATT 0x1801 | Service Changed (indicate; CCCD open) |
+/// | 5-11 | GAP 0x1800 | Device Name (read; write needs encryption), Appearance, PPCP |
+/// | 12-20 | DIS 0x180A | Model Number, Manufacturer Name, Firmware Revision, Software Revision |
+/// | 21-26 | NUS | TX (notify; CCCD needs authentication), RX (write, write without response; authenticated) |
+/// | 27-34 | DFU 0x1530 (`ble-dfu`) | Control Point (write, notify), Packet (write without response), Revision (read); all authenticated |
+///
+/// # Errors
+///
+/// The GAP builder's message when `name` is longer than it accepts.
+pub fn new_server<'v>(
+    name: &'v str,
+    info: &DeviceInformation<'v>,
+) -> Result<NusServer<'v>, &'static str> {
+    let mut table = AttributeTable::new();
+    add_base_services(&mut table, name, info)?;
+    Ok(NusServer::new(table))
+}
+
+/// Adds the services before NUS: GATT, GAP and DIS.
+fn add_base_services<'v, M: RawMutex, const MAX: usize>(
+    table: &mut AttributeTable<'v, M, MAX>,
+    name: &'v str,
+    info: &DeviceInformation<'v>,
+) -> Result<(), &'static str> {
+    GapConfig::Peripheral(PeripheralConfig {
+        name,
+        appearance: &appearance::UNKNOWN,
+        service_changed: true,
+        // Zephyr `CONFIG_BT_DEVICE_NAME_GATT_WRITABLE_ENCRYPT`, which ZephCore's builds have.
+        device_name_write: Some(PermissionLevel::EncryptionRequired),
+        preferred_connection_parameters: Some(PreferredConnectionParameters {
+            min_interval: PPCP_MIN_INTERVAL_UNITS,
+            max_interval: PPCP_MAX_INTERVAL_UNITS,
+            latency: PPCP_LATENCY,
+            timeout: PPCP_TIMEOUT_UNITS,
+        }),
+    })
+    .build(table)?;
+    let mut dis = table.add_service(Service::new(service::DEVICE_INFORMATION));
+    dis.add_characteristic_ro(characteristic::MODEL_NUMBER_STRING, info.model);
+    dis.add_characteristic_ro(characteristic::MANUFACTURER_NAME_STRING, info.manufacturer);
+    dis.add_characteristic_ro(
+        characteristic::FIRMWARE_REVISION_STRING,
+        info.firmware_revision,
+    );
+    dis.add_characteristic_ro(
+        characteristic::SOFTWARE_REVISION_STRING,
+        info.software_revision,
+    );
+    dis.build();
+    Ok(())
+}
+
+/// A CCCD as an attribute handle, to read or restore a peer's value through the connection.
+struct Cccd(u16);
+
+impl AttributeHandle for Cccd {
+    type Value = [u8; 2];
+
+    fn handle(&self) -> u16 {
+        self.0
+    }
+}
+
+/// The Service Changed characteristic and the table's tag, found once per [`ble_run`].
+struct ServiceChanged {
+    /// The characteristic (its CCCD is `cccd`).
+    chr: Characteristic<[u8; 4]>,
+    /// Its CCCD handle.
+    cccd: u16,
+    /// [`table_tag`] of this server's table.
+    tag: u32,
+}
+
+impl ServiceChanged {
+    fn find(server: &NusServer<'_>) -> Option<Self> {
+        let chr = server
+            .table()
+            .find_characteristic_by_value_handle::<[u8; 4]>(SC_VALUE_HANDLE)
+            .ok()?;
+        let cccd = chr.cccd_handle?;
+        Some(Self {
+            chr,
+            cccd,
+            tag: table_tag(server.table().hash()),
+        })
+    }
+
+    /// The peer's CCCD on this link has indications on.
+    fn subscribed(&self, conn: &GattConnection<'_, '_, DefaultPacketPool>) -> bool {
+        conn.get(&Cccd(self.cccd)).is_ok_and(cccd_indicates)
+    }
+}
+
+/// A bond's identity address, to find its stored record.
+fn identity_of(bond: &BondInformation) -> PeerId {
+    let mut addr = [0; 6];
+    addr.copy_from_slice(bond.identity.addr.addr.raw());
+    PeerId {
+        addr_kind: bond.identity.addr.kind.as_raw(),
+        addr,
+    }
+}
+
 /// NUS service UUID, little-endian, for the advertising data.
 const NUS_UUID_LE: [u8; 16] = [
     0x9E, 0xCA, 0xDC, 0x24, 0x0E, 0xE5, 0xA9, 0xE0, 0x93, 0xF3, 0xA3, 0xB5, 0x01, 0x00, 0x40, 0x6E,
@@ -159,6 +308,8 @@ fn to_record(bond: &BondInformation) -> BondRecord {
         ltk: bond.ltk.to_le_bytes(),
         security_level: level_code(bond.security_level),
         bonded: bond.is_bonded,
+        // Not part of the stack's bond; filled from the store or by the caller.
+        gatt: PeerGatt::default(),
     }
 }
 
@@ -344,9 +495,15 @@ pub async fn ble_run<C: ConnUpdateController>(
     shared.set_name(params.name);
     let restored = restore_table(&mut StackTable(stack), bonds);
     log::info!("{restored} bond(s) restored");
+    let sc = ServiceChanged::find(server);
+    match &sc {
+        Some(sc) => log::info!("GATT table tag {:08x}", sc.tag),
+        None => log::error!("Service Changed characteristic not found: no table change notices"),
+    }
 
     let mut peripheral = stack.peripheral();
     let mut backoff = PairBackoff::new();
+    let mut sc_attempts = ScAttempts::new();
     loop {
         shared.publish_link(false);
         if !shared.is_enabled() {
@@ -410,7 +567,16 @@ pub async fn ble_run<C: ConnUpdateController>(
         shared.tx.clear();
         shared.rx.clear();
         let end = match conn.with_attribute_server(server) {
-            Ok(gatt) => serve(stack, server, shared, bonds, params, &mut backoff, &gatt).await,
+            Ok(gatt) => {
+                let ctx = Ctx {
+                    stack,
+                    server,
+                    shared,
+                    params,
+                    sc: sc.as_ref(),
+                };
+                serve(&ctx, bonds, &mut backoff, &mut sc_attempts, &gatt).await
+            }
             // Dropping the connection handle releases (disconnects) the link.
             Err(e) => {
                 log::error!("attaching GATT server failed: {e:?}; dropping the connection");
@@ -434,18 +600,47 @@ fn reset_bonds<C: Controller>(
     }
 }
 
+/// What a connection's handler needs besides the connection, the bond store and the backoff.
+struct Ctx<'a, 'd, 'v, C: Controller> {
+    stack: &'a Stack<'d, C, DefaultPacketPool>,
+    server: &'a NusServer<'v>,
+    shared: &'static BleShared,
+    params: &'a BleParams,
+    /// `None` if the table has no Service Changed characteristic (a bug; logged at start).
+    sc: Option<&'a ServiceChanged>,
+}
+
+/// What woke the connection loop's timer.
+enum Wake {
+    /// The grace after a disconnect request ran out.
+    Grace,
+    /// The link did not get authenticated in time.
+    Security,
+    /// Time to send a due Service Changed indication.
+    ServiceChanged,
+}
+
 /// Handles one connection until it ends.
 async fn serve<C: ConnUpdateController>(
-    stack: &Stack<'_, C, DefaultPacketPool>,
-    server: &NusServer<'_>,
-    shared: &'static BleShared,
+    ctx: &Ctx<'_, '_, '_, C>,
     bonds: &mut BondStore<impl BlockDevice>,
-    params: &BleParams,
     backoff: &mut PairBackoff,
+    sc_attempts: &mut ScAttempts,
     conn: &GattConnection<'_, '_, DefaultPacketPool>,
 ) -> End {
+    let Ctx {
+        stack,
+        server,
+        shared,
+        params,
+        sc,
+    } = *ctx;
     // A connection that is not authenticated holds the only slot: drop it after 15 s.
     let mut deadline = Some(Instant::now() + Duration::from_millis(SECURITY_TIMEOUT_MS));
+    // The bonded peer on this link, once known (a stored bond's reconnect, or a new pairing).
+    let mut peer: Option<PeerLink> = None;
+    // When a due Service Changed indication goes out.
+    let mut sc_at: Option<Instant> = None;
     // Set once the link was told to close because it is not authenticated: if no Disconnected
     // event follows by then, the link is abandoned.
     let mut grace: Option<Instant> = None;
@@ -457,16 +652,23 @@ async fn serve<C: ConnUpdateController>(
     let mut was_encrypted = false;
     let end = loop {
         let up = shared.link_up.load(core::sync::atomic::Ordering::Acquire);
-        // `true` when the grace after a disconnect request ran out.
         let timeout = async {
-            match (grace, deadline) {
-                (Some(g), _) => {
-                    Timer::at(g).await;
-                    true
+            if let Some(g) = grace {
+                Timer::at(g).await;
+                return Wake::Grace;
+            }
+            match (deadline, sc_at) {
+                (Some(d), Some(s)) if s < d => {
+                    Timer::at(s).await;
+                    Wake::ServiceChanged
                 }
-                (None, Some(d)) => {
+                (Some(d), _) => {
                     Timer::at(d).await;
-                    false
+                    Wake::Security
+                }
+                (None, Some(s)) => {
+                    Timer::at(s).await;
+                    Wake::ServiceChanged
                 }
                 (None, None) => pending().await,
             }
@@ -534,7 +736,20 @@ async fn serve<C: ConnUpdateController>(
                     bond,
                 } => {
                     shared.pairing_ended();
-                    on_pairing_complete(stack, bonds, conn, security_level, bond)
+                    // A new pairing has just discovered this table (ZephCore marks the peer
+                    // current): no Service Changed for it.
+                    let gatt = PeerGatt {
+                        service_changed: sc.is_some_and(|sc| sc.subscribed(conn)),
+                        table_tag: sc.map_or(0, |sc| sc.tag),
+                    };
+                    if security_level == SecurityLevel::EncryptedAuthenticated
+                        && let Some(b) = &bond
+                    {
+                        // `on_pairing_complete` stores `gatt` with the new bond.
+                        peer = Some(PeerLink::new(identity_of(b), gatt));
+                        sc_at = None;
+                    }
+                    on_pairing_complete(stack, bonds, conn, security_level, bond, gatt);
                 }
                 GattConnectionEvent::PairingFailed(err) => {
                     shared.pairing_ended();
@@ -561,13 +776,30 @@ async fn serve<C: ConnUpdateController>(
                     );
                     if security_level != SecurityLevel::EncryptedAuthenticated {
                         log::warn!("link is encrypted but not authenticated: NUS stays locked");
+                    } else if let (Some(b), Some(sc)) = (&bond, sc) {
+                        let (link, schedule) = bonded_reconnect(sc, bonds, conn, b);
+                        peer = link;
+                        if schedule {
+                            sc_at =
+                                Some(Instant::now() + Duration::from_millis(SC_INDICATE_DELAY_MS));
+                        }
                     }
                 }
                 GattConnectionEvent::BondLost => {
                     log::warn!("peer re-paired although we hold a bond for it");
                 }
                 GattConnectionEvent::Gatt { event } => {
-                    let enter_dfu = handle_gatt(server, shared, conn, event).await;
+                    let sc_cccd = sc.map(|sc| sc.cccd);
+                    let (enter_dfu, sc_written) =
+                        handle_gatt(server, shared, conn, event, sc_cccd).await;
+                    // Before `peer` is set (the link not yet encrypted with a stored bond), a
+                    // write is not the bonded phone's: `bonded_reconnect` replaces it.
+                    if sc_written
+                        && let (Some(sc), Some(p)) = (sc, peer.as_mut())
+                        && sc_subscription_changed(sc, conn, p)
+                    {
+                        sc_at = Some(Instant::now() + Duration::from_millis(SC_INDICATE_DELAY_MS));
+                    }
                     // Let the write response go out and the DFU app arm its disconnect and
                     // rescan, then ask the mesh task for the reboot. Connection events wait
                     // in the stack meanwhile; the request survives the phone disconnecting.
@@ -591,11 +823,17 @@ async fn serve<C: ConnUpdateController>(
                 conn.raw().disconnect();
                 break End::FactoryReset;
             }
-            Either3::Second(Either4::Third(true)) => {
+            Either3::Second(Either4::Third(Wake::Grace)) => {
                 log::warn!("no disconnect event after the request; abandoning the link");
                 break End::Link;
             }
-            Either3::Second(Either4::Third(false)) => {
+            Either3::Second(Either4::Third(Wake::ServiceChanged)) => {
+                sc_at = None;
+                if let (Some(sc), Some(p)) = (sc, peer.as_mut()) {
+                    indicate_service_changed(sc, bonds, conn, p, sc_attempts).await;
+                }
+            }
+            Either3::Second(Either4::Third(Wake::Security)) => {
                 log::warn!("security timeout: not authenticated, disconnecting");
                 // An idle link that never started pairing is just dropped, no backoff.
                 if !failed && pairing_started && !was_encrypted {
@@ -639,6 +877,10 @@ async fn serve<C: ConnUpdateController>(
         refresh_link(server, shared, conn);
     };
     shared.publish_link(false);
+    // A subscription change on this link is written once, now (a factory reset erases it all).
+    if let (End::Link, Some(p)) = (&end, peer.as_mut()) {
+        persist_peer(bonds, p, sc_attempts, "Service Changed subscription");
+    }
     end
 }
 
@@ -687,12 +929,156 @@ fn refresh_link(
     shared.publish_link(authenticated && server.nus.tx.should_notify(conn));
 }
 
+/// A stored bond reconnected and its link is encrypted: looks up its GATT state and sets the
+/// Service Changed CCCD on this link to the stored subscription (the stack keeps CCCDs in RAM
+/// only; a value written before encryption is not trusted). Returns the peer (`None` when the
+/// store holds no bond for it) and whether a Service Changed is due.
+#[inline(never)]
+fn bonded_reconnect(
+    sc: &ServiceChanged,
+    bonds: &mut BondStore<impl BlockDevice>,
+    conn: &GattConnection<'_, '_, DefaultPacketPool>,
+    bond: &BondInformation,
+) -> (Option<PeerLink>, bool) {
+    let id = identity_of(bond);
+    let stored = bonds.peer_gatt(id);
+    let Some(plan) = reconnect_plan(stored, sc.tag, sc.subscribed(conn)) else {
+        log::warn!("bonded reconnect: no stored bond for this peer");
+        return (None, false);
+    };
+    let Some(stored) = stored else {
+        return (None, false);
+    };
+    if let Some(value) = plan.cccd
+        && let Err(e) = conn.set(&Cccd(sc.cccd), &value)
+    {
+        log::warn!("Service Changed subscription not restored: {e:?}");
+    }
+    log::info!(
+        "bonded peer: Service Changed {}, table {}",
+        if stored.service_changed {
+            "subscribed"
+        } else {
+            "not subscribed"
+        },
+        if stored.table_tag == sc.tag {
+            "current"
+        } else {
+            "stale"
+        }
+    );
+    (Some(PeerLink::new(id, stored)), plan.schedule)
+}
+
+/// Takes the peer's Service Changed subscription from the CCCD it just wrote, in RAM (written to
+/// the store when the link ends). Returns true when it is now subscribed and Service Changed is
+/// due.
+fn sc_subscription_changed(
+    sc: &ServiceChanged,
+    conn: &GattConnection<'_, '_, DefaultPacketPool>,
+    p: &mut PeerLink,
+) -> bool {
+    let subscribed = sc.subscribed(conn);
+    p.live.service_changed = subscribed;
+    service_changed_due(p.live, sc.tag, subscribed)
+}
+
+/// Writes the peer's live GATT state to the store if it changed and the peer's save budget for
+/// this boot allows; `what` names it in the log.
+#[inline(never)]
+fn persist_peer(
+    bonds: &mut BondStore<impl BlockDevice>,
+    p: &mut PeerLink,
+    budget: &mut ScAttempts,
+    what: &str,
+) {
+    if !p.dirty() {
+        return;
+    }
+    if !budget.may_save(p.id) {
+        log::warn!("{what} kept in RAM only: save limit for this peer reached this boot");
+        return;
+    }
+    match p.persist(bonds) {
+        Ok(GattSave::Saved | GattSave::Unchanged) => {}
+        Ok(GattSave::NoBond) => log::warn!("{what} not stored: no stored bond for this peer"),
+        Err(e) => log::warn!("{what} not stored: {e}"),
+    }
+}
+
+/// Sends Service Changed for the whole table if it is still due, waiting at most
+/// [`SC_CONFIRM_TIMEOUT_MS`] for the confirmation (the connection is not served meanwhile). On
+/// the confirmation, or after [`SC_MAX_ATTEMPTS`](super::SC_MAX_ATTEMPTS) unconfirmed tries to
+/// this peer in this boot, stores that the peer has seen this table.
+async fn indicate_service_changed(
+    sc: &ServiceChanged,
+    bonds: &mut BondStore<impl BlockDevice>,
+    conn: &GattConnection<'_, '_, DefaultPacketPool>,
+    p: &mut PeerLink,
+    attempts: &mut ScAttempts,
+) {
+    if !service_changed_due(p.live, sc.tag, sc.subscribed(conn)) {
+        if p.live.table_tag != sc.tag {
+            log::info!("table changed, but the peer is not subscribed to Service Changed");
+        }
+        return;
+    }
+    let sent = with_timeout(
+        Duration::from_millis(SC_CONFIRM_TIMEOUT_MS),
+        sc.chr.indicate_raw_unencrypted(conn, &SC_RANGE_ALL),
+    )
+    .await;
+    match sc_outcome(&sent) {
+        ScOutcome::Confirmed => {
+            attempts.confirmed(p.id);
+            log::info!("Service Changed confirmed: peer has the current table");
+        }
+        ScOutcome::Lost => {
+            log::warn!("Service Changed not sent or not confirmed ({sent:?}); due again");
+            return;
+        }
+        ScOutcome::TimedOut => {
+            // An ATT transaction that timed out ends the link (Core Vol 3 Part F 3.3.3): no
+            // second indication may go out while this one is outstanding.
+            conn.raw().disconnect();
+            if !attempts.timed_out(p.id) {
+                log::warn!("Service Changed not confirmed in time; disconnecting, due again");
+                return;
+            }
+            log::warn!("Service Changed never confirmed; giving up on this peer for this table");
+        }
+    }
+    p.live.table_tag = sc.tag;
+    persist_peer(bonds, p, attempts, "Service Changed state");
+}
+
+/// How a Service Changed indication ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScOutcome {
+    /// The peer confirmed it.
+    Confirmed,
+    /// No confirmation in time (ours or the stack's ATT timeout): counts toward giving up.
+    TimedOut,
+    /// Not sent or the link went away: due again, not counted.
+    Lost,
+}
+
+fn sc_outcome<E>(sent: &Result<Result<(), Error>, E>) -> ScOutcome {
+    match sent {
+        Ok(Ok(())) => ScOutcome::Confirmed,
+        Err(_) | Ok(Err(Error::Timeout)) => ScOutcome::TimedOut,
+        Ok(Err(_)) => ScOutcome::Lost,
+    }
+}
+
+#[inline(never)]
 fn on_pairing_complete<C: Controller>(
     stack: &Stack<'_, C, DefaultPacketPool>,
     bonds: &mut BondStore<impl BlockDevice>,
     conn: &GattConnection<'_, '_, DefaultPacketPool>,
     level: SecurityLevel,
     bond: Option<BondInformation>,
+    gatt: PeerGatt,
 ) {
     let mut table = StackTable(stack);
     if level != SecurityLevel::EncryptedAuthenticated {
@@ -713,7 +1099,10 @@ fn on_pairing_complete<C: Controller>(
         log::warn!("pairing finished without bonding (phone did not request it): nothing stored");
         return;
     };
-    let new_peer = to_record(&bond);
+    let new_peer = BondRecord {
+        gatt,
+        ..to_record(&bond)
+    };
     if super::bond_list::is_stub(&new_peer) {
         log::warn!(
             "bonding: phone used a private address and sent no identity: the key cannot be found again, not stored"
@@ -738,17 +1127,20 @@ fn on_pairing_complete<C: Controller>(
     }
 }
 
-/// Answers one GATT request. Returns true when it was an accepted buttonless DFU command: the
-/// caller then requests the reboot after [`DFU_JUMP_DELAY_MS`].
+/// Answers one GATT request. Returns whether it was an accepted buttonless DFU command (the
+/// caller then requests the reboot after [`DFU_JUMP_DELAY_MS`]), and whether it was an answered
+/// write to the Service Changed CCCD `sc_cccd`.
 async fn handle_gatt(
     server: &NusServer<'_>,
     shared: &BleShared,
     conn: &GattConnection<'_, '_, DefaultPacketPool>,
     event: GattEvent<'_, '_, DefaultPacketPool>,
-) -> bool {
+    sc_cccd: Option<u16>,
+) -> (bool, bool) {
     let rx_handle = server.nus.rx.handle;
     let tx_cccd = server.nus.tx.cccd_handle;
     let mut enter_dfu = false;
+    let sc_written = matches!(&event, GattEvent::Write(e) if Some(e.handle()) == sc_cccd);
     let reply = match event {
         GattEvent::NotAllowed(e) => {
             log::warn!(
@@ -785,6 +1177,17 @@ async fn handle_gatt(
             });
             e.accept()
         }
+        // Encryption is checked by the attribute permission. The name is not applied.
+        GattEvent::Write(e) if e.handle() == DEVICE_NAME_VALUE_HANDLE => {
+            match e.with_data(|offset, data| gap_name_write_verdict(offset, data.len())) {
+                NameWrite::Ignore => {
+                    log::info!("GAP Device Name write answered, not applied");
+                    e.accept_unprocessed()
+                }
+                NameWrite::InvalidOffset => e.reject(AttErrorCode::INVALID_OFFSET),
+                NameWrite::InvalidLength => e.reject(AttErrorCode::INVALID_ATTRIBUTE_VALUE_LENGTH),
+            }
+        }
         // The stack already refuses an unauthenticated link (the attribute permission); the
         // level is checked again here because this write reboots the node.
         #[cfg(feature = "ble-dfu")]
@@ -814,7 +1217,7 @@ async fn handle_gatt(
             enter_dfu = false;
         }
     }
-    enter_dfu
+    (enter_dfu, sc_written)
 }
 
 /// Sends one frame as one notification, only on an authenticated, subscribed link and when it
@@ -847,21 +1250,27 @@ async fn send_frame(
 }
 
 /// The attribute table as a phone sees it. Bonded phones cache the handles, so a change here
-/// strands them until they rediscover: these tests pin every handle.
+/// strands them until they rediscover: these tests pin every handle, property and permission to
+/// ZephCore's table (read from its nRF52840 companion image's static service list).
 #[cfg(test)]
 mod tests {
     use std::format;
     use std::string::String;
     use std::vec::Vec;
 
+    use trouble_host::attribute::PermissionLevel::{
+        Allowed, AuthenticationRequired, EncryptionRequired, NotAllowed,
+    };
+
     use super::*;
 
+    const INFO: DeviceInformation<'static> = DeviceInformation::new("XIAO nRF52840");
+
+    /// The longest advertised name ([`super::super::DEVICE_NAME_MAX`] bytes).
+    const NAME: &str = "MeshCore-0123456789abcdefghi";
+
     fn server() -> NusServer<'static> {
-        NusServer::new_with_config(GapConfig::Peripheral(PeripheralConfig {
-            name: "MeshCore-test",
-            appearance: &appearance::UNKNOWN,
-        }))
-        .expect("the test name fits the GAP name limit")
+        new_server(NAME, &INFO).expect("the longest advertised name fits the GAP name")
     }
 
     /// A UUID as text: four hex digits for a 16-bit one, the usual dashed form for a 128-bit one.
@@ -880,122 +1289,221 @@ mod tests {
         )
     }
 
-    /// Every attribute: handle, type UUID and, for a service declaration, the service UUID.
+    fn read(s: &NusServer<'_>, h: u16) -> Vec<u8> {
+        let mut buf = [0u8; 64];
+        let n = s.table().read(h, 0, &mut buf).expect("readable attribute");
+        buf[..n].to_vec()
+    }
+
+    /// Every attribute: handle, type UUID and, for a service declaration its UUID, for a
+    /// characteristic declaration its properties, value handle and UUID.
     fn dump(s: &NusServer<'_>) -> Vec<(u16, String)> {
         let table = s.table();
         (1..=u16::try_from(table.len()).expect("small table"))
             .map(|h| {
                 let ty = uuid_text(table.uuid(h).expect("handle in range").as_raw());
-                let text = if ty == "2800" {
-                    let mut buf = [0u8; 16];
-                    let n = table.read(h, 0, &mut buf).expect("service value");
-                    format!("2800 {}", uuid_text(&buf[..n]))
-                } else {
-                    ty
+                let text = match ty.as_str() {
+                    "2800" => format!("2800 {}", uuid_text(&read(s, h))),
+                    "2803" => {
+                        let v = read(s, h);
+                        let value = u16::from_le_bytes([v[1], v[2]]);
+                        format!("2803 {:02x} {value} {}", v[0], uuid_text(&v[3..]))
+                    }
+                    _ => ty,
                 };
                 (h, text)
             })
             .collect()
     }
 
-    /// GAP, GATT and NUS, as every image has them: these handles must never move.
-    const BASE: [(u16, &str); 12] = [
-        (1, "2800 1800"),
-        (2, "2803"),
-        (3, "2a00"),
-        (4, "2803"),
-        (5, "2a01"),
-        (6, "2800 1801"),
-        (7, "2800 6e400001-b5a3-f393-e0a9-e50e24dcca9e"),
-        (8, "2803"),
-        (9, "6e400003-b5a3-f393-e0a9-e50e24dcca9e"),
-        (10, "2902"),
-        (11, "2803"),
-        (12, "6e400002-b5a3-f393-e0a9-e50e24dcca9e"),
+    /// ZephCore's handles 1 to 26, in every companion image (ESP32-S3 included).
+    const BASE: [(u16, &str); 26] = [
+        (1, "2800 1801"),
+        (2, "2803 20 3 2a05"),
+        (3, "2a05"),
+        (4, "2902"),
+        (5, "2800 1800"),
+        (6, "2803 0a 7 2a00"),
+        (7, "2a00"),
+        (8, "2803 02 9 2a01"),
+        (9, "2a01"),
+        (10, "2803 02 11 2a04"),
+        (11, "2a04"),
+        (12, "2800 180a"),
+        (13, "2803 02 14 2a24"),
+        (14, "2a24"),
+        (15, "2803 02 16 2a29"),
+        (16, "2a29"),
+        (17, "2803 02 18 2a26"),
+        (18, "2a26"),
+        (19, "2803 02 20 2a28"),
+        (20, "2a28"),
+        (21, "2800 6e400001-b5a3-f393-e0a9-e50e24dcca9e"),
+        (22, "2803 10 23 6e400003-b5a3-f393-e0a9-e50e24dcca9e"),
+        (23, "6e400003-b5a3-f393-e0a9-e50e24dcca9e"),
+        (24, "2902"),
+        (25, "2803 0c 26 6e400002-b5a3-f393-e0a9-e50e24dcca9e"),
+        (26, "6e400002-b5a3-f393-e0a9-e50e24dcca9e"),
     ];
 
-    /// The buttonless DFU service, after NUS.
+    /// The buttonless DFU service after NUS, handles 27 to 34 (ZephCore's nRF52 images).
     #[cfg(feature = "ble-dfu")]
     const DFU: [(u16, &str); 8] = [
-        (13, "2800 00001530-1212-efde-1523-785feabcd123"),
-        (14, "2803"),
-        (15, "00001531-1212-efde-1523-785feabcd123"),
-        (16, "2902"),
-        (17, "2803"),
-        (18, "00001532-1212-efde-1523-785feabcd123"),
-        (19, "2803"),
-        (20, "00001534-1212-efde-1523-785feabcd123"),
+        (27, "2800 00001530-1212-efde-1523-785feabcd123"),
+        (28, "2803 18 29 00001531-1212-efde-1523-785feabcd123"),
+        (29, "00001531-1212-efde-1523-785feabcd123"),
+        (30, "2902"),
+        (31, "2803 04 32 00001532-1212-efde-1523-785feabcd123"),
+        (32, "00001532-1212-efde-1523-785feabcd123"),
+        (33, "2803 02 34 00001534-1212-efde-1523-785feabcd123"),
+        (34, "00001534-1212-efde-1523-785feabcd123"),
     ];
 
     fn owned(rows: &[(u16, &str)]) -> Vec<(u16, String)> {
         rows.iter().map(|&(h, t)| (h, t.into())).collect()
     }
 
-    /// One server per test binary: crates.io TrouBLE 0.8 keeps the GAP name in a one-shot
-    /// `StaticCell` (the vendored copy the firmware uses does not), so every check runs here.
+    fn perm(s: &NusServer<'_>, h: u16) -> (PermissionLevel, PermissionLevel) {
+        let p = s.table().permissions(h).expect("handle in range");
+        (p.read, p.write)
+    }
+
+    /// One server per test binary: the NUS and DFU values live in `StaticCell`s the
+    /// `gatt_server` macro generates, which a second server would find full.
     #[test]
     fn attribute_table() {
         let s = server();
-        keeps_the_nus_handles(&s);
+        matches_zephcore(&s);
+        permissions_match_zephcore(&s);
+        values_match_zephcore(&s);
+        service_changed_is_found(&s);
+        #[cfg(feature = "ble-dfu")]
+        dfu_revision_reads_0x0001(&s);
+    }
+
+    fn matches_zephcore(s: &NusServer<'_>) {
+        #[cfg(feature = "ble-dfu")]
+        let expected = [owned(&BASE), owned(&DFU)].concat();
+        #[cfg(not(feature = "ble-dfu"))]
+        let expected = owned(&BASE);
+        assert_eq!(dump(s), expected);
+        assert_eq!(s.table().len(), gatt::ATTRIBUTE_TABLE_SIZE);
+        assert_eq!(s.nus.tx.handle, 23);
+        assert_eq!(s.nus.tx.cccd_handle, Some(24));
+        assert_eq!(s.nus.rx.handle, 26);
         #[cfg(feature = "ble-dfu")]
         {
-            dfu_service_comes_last(&s);
-            dfu_attributes_need_an_authenticated_link(&s);
-            dfu_revision_reads_0x0001(&s);
+            assert_eq!(s.dfu.control.handle, 29);
+            assert_eq!(s.dfu.packet.handle, 32);
+            assert_eq!(s.dfu.revision.handle, 34);
         }
     }
 
-    fn keeps_the_nus_handles(s: &NusServer<'_>) {
-        let table = dump(s);
-        assert_eq!(table[..BASE.len()], owned(&BASE)[..]);
-        assert_eq!(s.nus.tx.handle, 9);
-        assert_eq!(s.nus.rx.handle, 12);
-        #[cfg(not(feature = "ble-dfu"))]
-        assert_eq!(table.len(), BASE.len());
+    /// Zephyr permission bits in ZephCore's image, as TrouBLE levels: none = not allowed, READ /
+    /// WRITE = allowed, *_ENCRYPT = encryption, *_AUTHEN = authentication.
+    fn permissions_match_zephcore(s: &NusServer<'_>) {
+        // Service Changed: value 0x0000, CCCD 0x0003.
+        assert_eq!(perm(s, 3), (NotAllowed, NotAllowed));
+        assert_eq!(perm(s, 4), (Allowed, Allowed));
+        // Device Name 0x0009 (READ | WRITE_ENCRYPT); Appearance, PPCP 0x0001.
+        assert_eq!(
+            perm(s, DEVICE_NAME_VALUE_HANDLE),
+            (Allowed, EncryptionRequired)
+        );
+        assert_eq!(perm(s, 9), (Allowed, NotAllowed));
+        assert_eq!(perm(s, 11), (Allowed, NotAllowed));
+        // DIS strings 0x0001.
+        for h in [14, 16, 18, 20] {
+            assert_eq!(perm(s, h), (Allowed, NotAllowed), "handle {h}");
+        }
+        // NUS: TX value 0x0000 (notify only), its CCCD 0x0030 (READ_AUTHEN | WRITE_AUTHEN), RX
+        // 0x0020 (WRITE_AUTHEN).
+        assert_eq!(perm(s, 23), (NotAllowed, NotAllowed));
+        assert_eq!(
+            perm(s, 24),
+            (AuthenticationRequired, AuthenticationRequired)
+        );
+        assert_eq!(perm(s, 26), (NotAllowed, AuthenticationRequired));
+        // Every declaration is readable by anyone and never writable.
+        for h in [1, 2, 5, 6, 8, 10, 12, 13, 15, 17, 19, 21, 22, 25] {
+            assert_eq!(perm(s, h), (Allowed, NotAllowed), "handle {h}");
+        }
+        #[cfg(feature = "ble-dfu")]
+        {
+            // Control Point 0x0020, CCCD 0x0030, Packet 0x0020, Revision 0x0010 (READ_AUTHEN).
+            assert_eq!(perm(s, 29), (NotAllowed, AuthenticationRequired));
+            assert_eq!(perm(s, 30), perm(s, 24));
+            assert_eq!(perm(s, 32), (NotAllowed, AuthenticationRequired));
+            assert_eq!(perm(s, 34), (AuthenticationRequired, NotAllowed));
+        }
     }
 
-    #[cfg(feature = "ble-dfu")]
-    fn dfu_service_comes_last(s: &NusServer<'_>) {
-        let mut expected = owned(&BASE);
-        expected.extend(owned(&DFU));
-        assert_eq!(dump(s), expected);
-        assert_eq!(s.dfu.control.handle, 15);
-        assert_eq!(s.dfu.packet.handle, 18);
-        assert_eq!(s.dfu.revision.handle, 20);
+    fn values_match_zephcore(s: &NusServer<'_>) {
+        assert_eq!(NAME.len(), super::super::DEVICE_NAME_MAX);
+        assert_eq!(read(s, 7), NAME.as_bytes());
+        // Appearance 0 (Zephyr `CONFIG_BT_DEVICE_APPEARANCE=0`).
+        assert_eq!(read(s, 9), [0, 0]);
+        // PPCP as Zephyr's defaults in ZephCore: 24, 40, 0, 42.
+        assert_eq!(read(s, 11), [24, 0, 40, 0, 0, 0, 42, 0]);
+        assert_eq!(read(s, 14), b"XIAO nRF52840");
+        assert_eq!(read(s, 16), b"EmberMesh");
+        assert_eq!(read(s, 18), embermesh::version::FIRMWARE_VERSION.as_bytes());
+        assert_eq!(read(s, 20), b"Embassy");
     }
 
-    #[cfg(feature = "ble-dfu")]
-    fn dfu_attributes_need_an_authenticated_link(s: &NusServer<'_>) {
-        use trouble_host::attribute::PermissionLevel::{AuthenticationRequired, NotAllowed};
-        let perm = |h: u16| {
-            let p = s.table().permissions(h).expect("handle in range");
-            (p.read, p.write)
-        };
-        assert_eq!(
-            perm(s.dfu.control.handle),
-            (NotAllowed, AuthenticationRequired)
-        );
-        assert_eq!(
-            perm(s.dfu.packet.handle),
-            (NotAllowed, AuthenticationRequired)
-        );
-        assert_eq!(
-            perm(s.dfu.revision.handle),
-            (AuthenticationRequired, NotAllowed)
-        );
-        // The control point's CCCD (handle 16) as the NUS TX one (handle 10).
-        assert_eq!(perm(16), perm(10));
-        // NUS, for comparison: the same rule.
-        assert_eq!(perm(s.nus.rx.handle), (NotAllowed, AuthenticationRequired));
+    fn service_changed_is_found(s: &NusServer<'_>) {
+        let sc = ServiceChanged::find(s).expect("Service Changed in the table");
+        assert_eq!(sc.chr.handle, SC_VALUE_HANDLE);
+        assert_eq!(sc.cccd, 4);
+        assert_eq!(sc.tag, table_tag(s.table().hash()));
+        assert_ne!(sc.tag, 0);
     }
 
     #[cfg(feature = "ble-dfu")]
     fn dfu_revision_reads_0x0001(s: &NusServer<'_>) {
-        let mut buf = [0u8; 4];
-        let n = s
-            .table()
-            .read(s.dfu.revision.handle, 0, &mut buf)
-            .expect("revision value");
-        assert_eq!(buf[..n], super::super::DFU_REVISION);
+        assert_eq!(read(s, s.dfu.revision.handle), super::super::DFU_REVISION);
+    }
+
+    type Base = AttributeTable<'static, embassy_sync::blocking_mutex::raw::NoopRawMutex, 24>;
+
+    fn base(name: &'static str, info: &DeviceInformation<'static>) -> Base {
+        let mut t = Base::new();
+        add_base_services(&mut t, name, info).expect("base services fit");
+        t
+    }
+
+    /// The tag covers the structure only (names and strings do not change it), and a change of
+    /// structure changes it.
+    #[test]
+    fn table_tag_follows_the_structure_not_the_values() {
+        let a = base("MeshCore-a", &INFO);
+        let b = base(
+            "MeshCore-other",
+            &DeviceInformation::new("Heltec Mesh Node T1"),
+        );
+        assert_eq!(table_tag(a.hash()), table_tag(b.hash()));
+        let mut c = base("MeshCore-a", &INFO);
+        c.add_service(Service::new(service::BATTERY));
+        assert_ne!(table_tag(a.hash()), table_tag(c.hash()));
+    }
+
+    #[test]
+    fn only_timeouts_count_toward_giving_up() {
+        let elapsed: Result<Result<(), Error>, embassy_time::TimeoutError> =
+            Err(embassy_time::TimeoutError);
+        assert_eq!(sc_outcome(&elapsed), ScOutcome::TimedOut);
+        let att: Result<Result<(), Error>, ()> = Ok(Err(Error::Timeout));
+        assert_eq!(sc_outcome(&att), ScOutcome::TimedOut);
+        let gone: Result<Result<(), Error>, ()> = Ok(Err(Error::Disconnected));
+        assert_eq!(sc_outcome(&gone), ScOutcome::Lost);
+        let ok: Result<Result<(), Error>, ()> = Ok(Ok(()));
+        assert_eq!(sc_outcome(&ok), ScOutcome::Confirmed);
+    }
+
+    #[test]
+    fn a_name_past_the_gap_limit_is_refused() {
+        let mut t = Base::new();
+        let long: &'static str = std::boxed::Box::leak("x".repeat(249).into_boxed_str());
+        assert!(add_base_services(&mut t, long, &INFO).is_err());
     }
 }

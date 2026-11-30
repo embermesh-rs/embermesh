@@ -23,16 +23,19 @@
 //! | 0      | 1   | flags: bit 0 bonded, bit 1 IRK present        |
 //! | 1      | 1   | security level (0 none, 1 enc, 2 enc+auth)    |
 //! | 2      | 1   | peer identity address kind (HCI)              |
-//! | 3      | 1   | reserved, 0                                   |
+//! | 3      | 1   | GATT flags: bit 0 Service Changed subscribed  |
 //! | 4      | 6   | peer identity address                         |
 //! | 10     | 2   | reserved, 0                                   |
 //! | 12     | 16  | LTK                                           |
 //! | 28     | 16  | peer IRK (zero when absent)                   |
-//! | 44     | 4   | reserved, 0                                   |
+//! | 44     | 4   | GATT table tag the peer last saw (0: unknown) |
+//!
+//! Bytes 3 and 44..48 were reserved (written 0) before the GATT fields: an older image reads
+//! them as "not subscribed, table unknown", and ignores them when it reads a newer store.
 
 use core::fmt;
 
-use super::bonds::{BondRecord, MAX_BONDS};
+use super::bonds::{BondRecord, MAX_BONDS, PeerGatt};
 
 /// Slot magic, `"S1BD"` in little-endian byte order.
 pub const MAGIC: u32 = u32::from_le_bytes(*b"S1BD");
@@ -49,6 +52,8 @@ pub const SLOT_COUNT: usize = 2;
 
 const FLAG_BONDED: u8 = 0x01;
 const FLAG_HAS_IRK: u8 = 0x02;
+/// GATT flags (byte 3): the peer subscribed to Service Changed. Other bits are ignored on read.
+const GATT_SERVICE_CHANGED: u8 = 0x01;
 const SECURITY_LEVEL_MAX: u8 = 2;
 
 /// Encodes a record into exactly [`RECORD_LEN`] bytes.
@@ -64,11 +69,15 @@ pub fn encode_record(rec: &BondRecord, out: &mut [u8; RECORD_LEN]) {
     out[0] = flags;
     out[1] = rec.security_level;
     out[2] = rec.addr_kind;
+    if rec.gatt.service_changed {
+        out[3] = GATT_SERVICE_CHANGED;
+    }
     out[4..10].copy_from_slice(&rec.addr);
     out[12..28].copy_from_slice(&rec.ltk);
     if let Some(irk) = &rec.irk {
         out[28..44].copy_from_slice(irk);
     }
+    out[44..48].copy_from_slice(&rec.gatt.table_tag.to_le_bytes());
 }
 
 /// Decodes a record.
@@ -85,6 +94,10 @@ pub fn decode_record(bytes: &[u8; RECORD_LEN]) -> Result<BondRecord, DecodeError
         addr_kind: bytes[2],
         security_level: bytes[1],
         bonded: flags & FLAG_BONDED != 0,
+        gatt: PeerGatt {
+            service_changed: bytes[3] & GATT_SERVICE_CHANGED != 0,
+            table_tag: read_u32(bytes, 44),
+        },
         ..BondRecord::default()
     };
     rec.addr.copy_from_slice(&bytes[4..10]);
@@ -298,6 +311,10 @@ mod tests {
 
     fn sample(n: u8) -> BondRecord {
         BondRecord {
+            gatt: PeerGatt {
+                service_changed: n.is_multiple_of(3),
+                table_tag: u32::from(n) * 0x0101_0101,
+            },
             addr_kind: 1,
             addr: [n, 2, 3, 4, 5, 0xC0 | n],
             irk: n.is_multiple_of(2).then_some([n ^ 0x5A; 16]),
@@ -335,6 +352,43 @@ mod tests {
             encode_record(&rec, &mut buf);
             assert_eq!(decode_record(&buf), Ok(rec));
         }
+    }
+
+    #[test]
+    fn gatt_fields_use_the_formerly_reserved_bytes() {
+        let rec = BondRecord {
+            gatt: PeerGatt {
+                service_changed: true,
+                table_tag: 0x1234_5678,
+            },
+            ..sample(1)
+        };
+        let mut buf = [0; RECORD_LEN];
+        encode_record(&rec, &mut buf);
+        assert_eq!(buf[3], 0x01);
+        assert_eq!(buf[44..48], [0x78, 0x56, 0x34, 0x12]);
+        // The layout before the GATT fields wrote these bytes as 0: such a record reads as not
+        // subscribed, table unknown.
+        let mut old = buf;
+        old[3] = 0;
+        old[44..48].fill(0);
+        assert_eq!(decode_record(&old).map(|r| r.gatt), Ok(PeerGatt::default()));
+        // Unknown GATT flag bits are ignored, so a later flag does not invalidate the bond.
+        let mut later = buf;
+        later[3] = 0xFF;
+        assert_eq!(decode_record(&later), Ok(rec));
+        // Everything else decodes as before.
+        let plain = BondRecord {
+            gatt: PeerGatt::default(),
+            ..decode_record(&buf).expect("valid record")
+        };
+        assert_eq!(
+            plain,
+            BondRecord {
+                gatt: PeerGatt::default(),
+                ..sample(1)
+            }
+        );
     }
 
     #[test]

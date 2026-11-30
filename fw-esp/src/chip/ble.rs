@@ -18,17 +18,17 @@
 //! draw does not depend on the RF/PHY bring-up (which also touches the RNG's entropy source).
 
 use bt_hci::controller::ExternalController;
-use em_app::ble::{BleParams, BleShared, BondStore, DeviceName, NusServer, STACK_BOND_CAPACITY};
+use em_app::ble::{
+    BleParams, BleShared, BondStore, DeviceInformation, DeviceName, NusServer, STACK_BOND_CAPACITY,
+    new_server,
+};
 use em_app::ble::{ble_host_run, ble_run};
 use embassy_executor::Spawner;
 use esp_hal::peripherals::BT;
 use esp_radio::ble::controller::BleConnector;
 use log::error;
 use static_cell::{ConstStaticCell, StaticCell};
-use trouble_host::prelude::{
-    Address, DefaultPacketPool, GapConfig, HostResources, PeripheralConfig, Runner, Stack,
-    appearance,
-};
+use trouble_host::prelude::{Address, DefaultPacketPool, HostResources, Runner, Stack};
 use zeroize::Zeroizing;
 
 use super::flash::BondRegion;
@@ -98,8 +98,9 @@ async fn ble_task(
     ble_run(stack, server, shared, &mut bonds, &params).await
 }
 
-/// Brings up the controller, builds the TrouBLE stack, the NUS server and the bond store, and
-/// spawns the host and connection tasks. The stored bonds are loaded by `ble_run` itself.
+/// Brings up the controller, builds the TrouBLE stack, the GATT server (`model`: the board name
+/// for the Device Information Service) and the bond store, and spawns the host and connection
+/// tasks. The stored bonds are loaded by `ble_run` itself.
 ///
 /// Call it once, after the entropy source is installed and confirmed (it draws the pairing seed
 /// from it) and after the scheduler runs (the controller blob starts its own task).
@@ -118,6 +119,7 @@ pub fn start(
     bt: BT<'static>,
     shared: &'static BleShared,
     params: BleParams,
+    model: &'static str,
 ) -> Result<(), BleError> {
     static RESOURCES: ConstStaticCell<ThreadOnly<Resources>> =
         ConstStaticCell::new(ThreadOnly(Resources::new()));
@@ -149,11 +151,10 @@ pub fn start(
     // The GAP name is fixed for this boot; later name changes reach the advertising data only
     // (`BleShared::set_name`).
     let name: &'static DeviceName = NAME.init(params.name);
-    let server = NusServer::new_with_config(GapConfig::Peripheral(PeripheralConfig {
-        name: name.as_str(),
-        appearance: &appearance::UNKNOWN,
-    }))
-    .map_err(|_| BleError::Gatt)?;
+    // ZephCore's attribute table; the Device Information model is the board name.
+    static INFO: StaticCell<DeviceInformation<'static>> = StaticCell::new();
+    let info: &'static DeviceInformation<'static> = INFO.init(DeviceInformation::new(model));
+    let server = new_server(name.as_str(), info).map_err(|_| BleError::Gatt)?;
     let server: &'static NusServer<'static> = &SERVER.init(ThreadOnly(server)).0;
 
     spawner.spawn(ble_host_task(stack.runner()).map_err(|_| BleError::Spawn)?);

@@ -350,8 +350,10 @@ const ESP_BASE: u32 = 0x10000;
 /// Warn target (KiB) of the ESP32-S3 companion: 1188 KiB with WiFi OTA (the first full build
 /// without it was 793 KiB). The BLE controller and the WiFi driver blobs with the TCP/IP stack
 /// (about 380 KiB, for the OTA hotspot) dominate it. ZephCore's XIAO ESP32-S3 companion, which
-/// updates over BLE (MCUmgr), is about 778 KiB.
-const ESP_COMPANION_TARGET: u32 = 1192;
+/// updates over BLE (MCUmgr), is about 778 KiB. Raised from 1192 to 1204 KiB for ZephCore's GATT
+/// table (Service Changed with its per-bond state, PPCP, Device Information): about 11 KiB, most
+/// of it the larger BLE connection task the Xtensa build inlines.
+const ESP_COMPANION_TARGET: u32 = 1204;
 /// Warn target (KiB) of the ESP32-S3 repeater and room server: 866 to 868 KiB with WiFi OTA
 /// (the WiFi driver blobs and the TCP/IP stack add about 380 KiB, the OTA slot writer, the
 /// package and image-key checks and the hotspot's session key about 18 KiB). ZephCore's XIAO ESP32-S3 repeater with WiFi OTA is about 778 KiB.

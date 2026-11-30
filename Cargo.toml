@@ -17,6 +17,10 @@ rust-version = "1.97"
 littlefs2 = { path = "vendor/littlefs2" }
 # Vendored curve25519-dalek 5.0.0: scalar mul/reduce share `montgomery_mul`. See its PATCHES.md.
 curve25519-dalek = { path = "../ember-meshcore/vendor/curve25519-dalek" }
+# Vendored trouble-host 0.8.0, as the firmware uses it (the GAP builder patch shapes the attribute
+# table the em-app host tests pin). Host builds take the RustCrypto P-256 backend from em-app's
+# dev-dependencies. See vendor/trouble-host/PATCHES.md.
+trouble-host = { path = "vendor/trouble-host" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -22,13 +22,13 @@ use embermesh::prefs::NodePrefs;
 use embermesh::role::MeshEvent;
 
 pub use bonds::{
-    BondRecord, BondStore, BondStoreError, BondTable, MAX_BONDS, STACK_BOND_CAPACITY,
-    commit_pairing, factory_reset,
+    BondRecord, BondStore, BondStoreError, BondTable, GattSave, MAX_BONDS, PeerGatt, PeerId,
+    PeerLink, STACK_BOND_CAPACITY, commit_pairing, factory_reset,
 };
 #[cfg(feature = "ble-dfu")]
 pub use host::DfuService;
 #[cfg(feature = "ble")]
-pub use host::{NusServer, NusService, ble_host_run, ble_run, clear_stack_bonds};
+pub use host::{NusServer, NusService, ble_host_run, ble_run, clear_stack_bonds, new_server};
 
 use crate::Cs;
 use crate::signals::MESH;
@@ -71,6 +71,232 @@ pub const DFU_JUMP_DELAY_MS: u64 = 250;
 /// The DFU Revision characteristic, little-endian 0x0001 (`DFU_REV_APPMODE`): an application that
 /// supports the buttonless jump to the bootloader.
 pub const DFU_REVISION: [u8; 2] = [0x01, 0x00];
+
+/// Device Information Service manufacturer name (ZephCore: `"ZephCore"`).
+pub const DIS_MANUFACTURER: &str = "EmberMesh";
+/// Device Information Service software revision: the runtime the firmware is built on (ZephCore:
+/// `"Zephyr"`).
+pub const DIS_SOFTWARE_REVISION: &str = "Embassy";
+
+/// The Device Information Service strings, in ZephCore's order (model, manufacturer, firmware
+/// revision, software revision).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceInformation<'a> {
+    /// Model Number String: the board name (ZephCore: its board's `CONFIG_BT_DIS_MODEL_NUMBER_STR`).
+    pub model: &'a str,
+    /// Manufacturer Name String.
+    pub manufacturer: &'a str,
+    /// Firmware Revision String: the version the companion protocol's device query reports.
+    pub firmware_revision: &'a str,
+    /// Software Revision String.
+    pub software_revision: &'a str,
+}
+
+impl<'a> DeviceInformation<'a> {
+    /// EmberMesh's strings for a board called `model`.
+    pub const fn new(model: &'a str) -> Self {
+        Self {
+            model,
+            manufacturer: DIS_MANUFACTURER,
+            firmware_revision: embermesh::version::FIRMWARE_VERSION,
+            software_revision: DIS_SOFTWARE_REVISION,
+        }
+    }
+}
+
+/// Peripheral Preferred Connection Parameters as ZephCore's GAP service reports them (Zephyr's
+/// defaults `CONFIG_BT_PERIPHERAL_PREF_*`): interval 24-40 x 1.25 ms (30-50 ms), latency 0,
+/// supervision timeout 42 x 10 ms. The phone reads them; the node's own post-sync request
+/// ([`CONN_INTERVAL_MIN_UNITS`] and the others) is a separate thing, as in ZephCore.
+pub const PPCP_MIN_INTERVAL_UNITS: u16 = 24;
+/// See [`PPCP_MIN_INTERVAL_UNITS`].
+pub const PPCP_MAX_INTERVAL_UNITS: u16 = 40;
+/// See [`PPCP_MIN_INTERVAL_UNITS`].
+pub const PPCP_LATENCY: u16 = 0;
+/// See [`PPCP_MIN_INTERVAL_UNITS`].
+pub const PPCP_TIMEOUT_UNITS: u16 = 42;
+
+/// Longest GAP Device Name a phone may write (Zephyr `CONFIG_BT_DEVICE_NAME_MAX`, as ZephCore).
+pub const GAP_NAME_WRITE_MAX: usize = 29;
+
+/// How a write to the GAP Device Name is answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameWrite {
+    /// Accepted and not applied: the GAP name follows the node name.
+    Ignore,
+    /// Not at offset 0 (Zephyr: invalid offset).
+    InvalidOffset,
+    /// Longer than [`GAP_NAME_WRITE_MAX`] (Zephyr: invalid attribute length).
+    InvalidLength,
+}
+
+/// Judges a write to the GAP Device Name with Zephyr's checks. The link is already encrypted
+/// (the attribute's permission). ZephCore then sets the Bluetooth name until its next advertising
+/// rebuild; EmberMesh answers the same and keeps the name it advertises.
+pub const fn gap_name_write_verdict(offset: usize, len: usize) -> NameWrite {
+    if offset > 0 {
+        NameWrite::InvalidOffset
+    } else if len > GAP_NAME_WRITE_MAX {
+        NameWrite::InvalidLength
+    } else {
+        NameWrite::Ignore
+    }
+}
+
+/// After a bonded phone's link is encrypted, wait this long before a Service Changed indication,
+/// so it can subscribe first (ZephCore `GATT_SC_INDICATE_DELAY_MS`).
+pub const SC_INDICATE_DELAY_MS: u64 = 1_000;
+
+/// The Service Changed value sent: the affected handle range, the whole table (as ZephCore).
+pub const SC_RANGE_ALL: [u8; 4] = [0x01, 0x00, 0xFF, 0xFF];
+
+/// The attribute table's tag, stored per bond to tell whether a peer has seen this table: the low
+/// 32 bits of the GATT database hash (Core Spec Vol 3 Part G 7.3), which covers the service
+/// declarations, the characteristic declarations (properties, value handle, UUID) and the
+/// descriptors, so any change of handles, UUIDs or properties changes it. It does not cover
+/// attribute permissions or values: a change of permissions alone sends no Service Changed (a
+/// phone does not cache them). Never 0, which marks "unknown" in the bond store.
+pub fn table_tag(database_hash: u128) -> u32 {
+    let low = database_hash.to_le_bytes();
+    match u32::from_le_bytes([low[0], low[1], low[2], low[3]]) {
+        0 => 1,
+        tag => tag,
+    }
+}
+
+/// How long to wait for the phone to confirm Service Changed. The connection handler serves
+/// nothing else meanwhile, so this is much shorter than the 30 s ATT transaction timeout.
+pub const SC_CONFIRM_TIMEOUT_MS: u64 = 5_000;
+/// After this many unconfirmed Service Changed indications to one peer in one boot, the peer is
+/// marked as having seen the table, so a phone that never confirms does not stall every
+/// reconnect.
+pub const SC_MAX_ATTEMPTS: u8 = 3;
+
+/// What to do when a stored bond reconnects and its link is encrypted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReconnectPlan {
+    /// Write this to the Service Changed CCCD on the link: the stored subscription, which is
+    /// trusted over whatever the link held before encryption (an unauthenticated write).
+    pub cccd: Option<[u8; 2]>,
+    /// Arm a Service Changed indication ([`SC_INDICATE_DELAY_MS`] from now).
+    pub schedule: bool,
+}
+
+/// The plan for a bonded reconnect: `stored` is the peer's stored state (`None`: no stored bond,
+/// nothing to do), `current_tag` this table's tag, `live_subscribed` the CCCD on the link now.
+pub const fn reconnect_plan(
+    stored: Option<PeerGatt>,
+    current_tag: u32,
+    live_subscribed: bool,
+) -> Option<ReconnectPlan> {
+    let Some(stored) = stored else {
+        return None;
+    };
+    let cccd = if live_subscribed == stored.service_changed {
+        None
+    } else if stored.service_changed {
+        Some([0x02, 0x00])
+    } else {
+        Some([0x00, 0x00])
+    };
+    Some(ReconnectPlan {
+        cccd,
+        schedule: service_changed_due(stored, current_tag, stored.service_changed),
+    })
+}
+
+/// Most saves of one peer's Service Changed state per boot. Beyond it the state stays in RAM
+/// for the connection, so a phone that reconnects in a loop and flips its CCCD each time cannot
+/// wear the bond pages out.
+pub const SC_MAX_SAVES: u8 = 4;
+
+/// A small per-peer counter for this boot; a full list forgets its oldest entry.
+#[derive(Clone, Debug, Default)]
+struct PeerCounts(heapless::Vec<(PeerId, u8), MAX_BONDS>);
+
+impl PeerCounts {
+    const fn new() -> Self {
+        Self(heapless::Vec::new())
+    }
+
+    fn get(&self, id: PeerId) -> u8 {
+        self.0.iter().find(|e| e.0 == id).map_or(0, |e| e.1)
+    }
+
+    /// Adds one for `id`; the new count.
+    fn bump(&mut self, id: PeerId) -> u8 {
+        if let Some(e) = self.0.iter_mut().find(|e| e.0 == id) {
+            e.1 = e.1.saturating_add(1);
+            return e.1;
+        }
+        if self.0.is_full() {
+            self.0.remove(0);
+        }
+        // Cannot fail: a slot was freed if needed.
+        let _ = self.0.push((id, 1));
+        1
+    }
+
+    fn clear(&mut self, id: PeerId) {
+        self.0.retain(|e| e.0 != id);
+    }
+}
+
+/// Per-peer Service Changed bookkeeping for this boot: unconfirmed (timed-out) indications, and
+/// saves of the peer's state to the bond store.
+#[derive(Clone, Debug, Default)]
+pub struct ScAttempts {
+    timeouts: PeerCounts,
+    saves: PeerCounts,
+}
+
+impl ScAttempts {
+    /// Nothing counted yet.
+    pub const fn new() -> Self {
+        Self {
+            timeouts: PeerCounts::new(),
+            saves: PeerCounts::new(),
+        }
+    }
+
+    /// Records an indication to `id` that timed out; true when that reached [`SC_MAX_ATTEMPTS`]
+    /// and the peer should be marked as having seen the table (the count then restarts). Only
+    /// timeouts count: a link that went away leaves Service Changed due without counting.
+    pub fn timed_out(&mut self, id: PeerId) -> bool {
+        if self.timeouts.bump(id) >= SC_MAX_ATTEMPTS {
+            self.timeouts.clear(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The peer confirmed: forgets its timeouts.
+    pub fn confirmed(&mut self, id: PeerId) {
+        self.timeouts.clear(id);
+    }
+
+    /// Whether `id`'s state may be saved once more this boot ([`SC_MAX_SAVES`]); counts the
+    /// save when it may.
+    pub fn may_save(&mut self, id: PeerId) -> bool {
+        if self.saves.get(id) >= SC_MAX_SAVES {
+            return false;
+        }
+        self.saves.bump(id);
+        true
+    }
+}
+
+/// Whether a CCCD value has indications enabled.
+pub const fn cccd_indicates(value: [u8; 2]) -> bool {
+    value[0] & 0x02 != 0
+}
+
+/// Whether a bonded peer gets a Service Changed indication now: it subscribed, and the table it
+/// last saw is not this one.
+pub const fn service_changed_due(stored: PeerGatt, current_tag: u32, subscribed: bool) -> bool {
+    subscribed && stored.table_tag != current_tag
+}
 
 /// How a write to the DFU control point is judged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -584,6 +810,166 @@ mod tests {
             ble_pin: pin,
             ..NodePrefs::default()
         }
+    }
+
+    #[test]
+    fn device_information_matches_zephcore_meaning() {
+        let info = DeviceInformation::new("XIAO nRF52840");
+        assert_eq!(info.model, "XIAO nRF52840");
+        assert_eq!(info.manufacturer, "EmberMesh");
+        // The same string the device query reports, as ZephCore does.
+        assert_eq!(info.firmware_revision, embermesh::version::FIRMWARE_VERSION);
+        assert_eq!(info.software_revision, "Embassy");
+    }
+
+    #[test]
+    fn gap_name_writes_are_checked_as_zephyr_does() {
+        assert_eq!(gap_name_write_verdict(0, 0), NameWrite::Ignore);
+        assert_eq!(
+            gap_name_write_verdict(0, GAP_NAME_WRITE_MAX),
+            NameWrite::Ignore
+        );
+        assert_eq!(
+            gap_name_write_verdict(0, GAP_NAME_WRITE_MAX + 1),
+            NameWrite::InvalidLength
+        );
+        assert_eq!(gap_name_write_verdict(1, 1), NameWrite::InvalidOffset);
+        // The offset is checked first, as in Zephyr's `write_name`.
+        assert_eq!(
+            gap_name_write_verdict(1, GAP_NAME_WRITE_MAX + 1),
+            NameWrite::InvalidOffset
+        );
+    }
+
+    #[test]
+    fn table_tag_is_the_low_word_and_never_zero() {
+        assert_eq!(
+            table_tag(0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF01),
+            0xDDEE_FF01
+        );
+        assert_eq!(table_tag(0xFFFF_FFFF_0000_0000), 1);
+        assert_eq!(table_tag(0), 1);
+        assert_eq!(table_tag(u128::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn cccd_indicate_bit() {
+        assert!(cccd_indicates([0x02, 0x00]));
+        assert!(cccd_indicates([0x03, 0x00]));
+        assert!(!cccd_indicates([0x01, 0x00]));
+        assert!(!cccd_indicates([0x00, 0x02]));
+    }
+
+    #[test]
+    fn service_changed_only_for_a_subscribed_peer_with_another_table() {
+        let seen = |table_tag| PeerGatt {
+            service_changed: true,
+            table_tag,
+        };
+        assert!(service_changed_due(seen(7), 9, true));
+        // A bond from an older image: table unknown.
+        assert!(service_changed_due(seen(0), 9, true));
+        assert!(!service_changed_due(seen(9), 9, true));
+        // Not subscribed: nothing is sent, and the peer stays due.
+        assert!(!service_changed_due(seen(7), 9, false));
+        assert_eq!(SC_RANGE_ALL, [0x01, 0x00, 0xFF, 0xFF]);
+    }
+
+    fn gatt(service_changed: bool, table_tag: u32) -> PeerGatt {
+        PeerGatt {
+            service_changed,
+            table_tag,
+        }
+    }
+
+    #[test]
+    fn reconnect_without_a_stored_bond_does_nothing() {
+        assert_eq!(reconnect_plan(None, 9, true), None);
+    }
+
+    #[test]
+    fn reconnect_trusts_the_stored_subscription() {
+        // Stored on, link off (after a reboot): restore it, and Service Changed is due.
+        assert_eq!(
+            reconnect_plan(Some(gatt(true, 7)), 9, false),
+            Some(ReconnectPlan {
+                cccd: Some([0x02, 0x00]),
+                schedule: true
+            })
+        );
+        // Stored off, link on (written before encryption, by anyone): cleared, nothing due.
+        assert_eq!(
+            reconnect_plan(Some(gatt(false, 7)), 9, true),
+            Some(ReconnectPlan {
+                cccd: Some([0x00, 0x00]),
+                schedule: false
+            })
+        );
+        // Both on, table current: nothing to write or send.
+        assert_eq!(
+            reconnect_plan(Some(gatt(true, 9)), 9, true),
+            Some(ReconnectPlan {
+                cccd: None,
+                schedule: false
+            })
+        );
+        // Both off, table stale: nothing until the phone subscribes.
+        assert_eq!(
+            reconnect_plan(Some(gatt(false, 0)), 9, false),
+            Some(ReconnectPlan {
+                cccd: None,
+                schedule: false
+            })
+        );
+        // Both on, table stale (a bond from an older image): due.
+        assert_eq!(
+            reconnect_plan(Some(gatt(true, 0)), 9, true),
+            Some(ReconnectPlan {
+                cccd: None,
+                schedule: true
+            })
+        );
+    }
+
+    fn id(n: u8) -> PeerId {
+        PeerId {
+            addr_kind: 0,
+            addr: [n; 6],
+        }
+    }
+
+    #[test]
+    fn service_changed_timeouts_give_up_per_peer() {
+        let mut t = ScAttempts::new();
+        assert!(!t.timed_out(id(1)));
+        assert!(!t.timed_out(id(2)));
+        assert!(!t.timed_out(id(1)));
+        assert!(t.timed_out(id(1)));
+        // The count restarts after giving up, and a confirmation clears it.
+        assert!(!t.timed_out(id(1)));
+        t.confirmed(id(1));
+        assert!(!t.timed_out(id(1)));
+        assert!(!t.timed_out(id(1)));
+        assert!(t.timed_out(id(1)));
+        // Many peers: the oldest entry is forgotten, never a panic.
+        for n in 10..30u8 {
+            assert!(!t.timed_out(id(n)));
+        }
+    }
+
+    #[test]
+    fn service_changed_saves_are_capped_per_peer_per_boot() {
+        let mut t = ScAttempts::new();
+        for _ in 0..SC_MAX_SAVES {
+            assert!(t.may_save(id(1)));
+        }
+        // A peer reconnecting in a loop: no more saves this boot.
+        for _ in 0..100 {
+            assert!(!t.may_save(id(1)));
+        }
+        // Another peer has its own budget; timeouts do not use it.
+        assert!(!t.timed_out(id(2)));
+        assert!(t.may_save(id(2)));
     }
 
     #[test]

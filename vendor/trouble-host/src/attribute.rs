@@ -898,6 +898,25 @@ impl<'d, M: RawMutex, const MAX: usize> ServiceBuilder<'_, 'd, M, MAX> {
         )
     }
 
+    /// Add a characteristic over an immutable value with the given properties (a local patch, for
+    /// the GAP Device Name with the write property). Writes are not stored: the application
+    /// answers them itself.
+    pub(crate) fn add_characteristic_ro_props<T: AsGatt + ?Sized, U: Into<Uuid>, P: Into<CharacteristicProps>>(
+        &mut self,
+        uuid: U,
+        props: P,
+        value: &'d T,
+    ) -> CharacteristicBuilder<'_, 'd, T, M, MAX> {
+        let props: CharacteristicProps = props.into();
+        let permissions = props.default_permissions();
+        self.add_characteristic_internal(
+            uuid.into(),
+            props,
+            permissions,
+            AttributeData::ReadOnlyData { value: value.as_gatt() },
+        )
+    }
+
     /// Add a client-specific characteristic to this service.
     pub fn add_characteristic_client<T: AsGatt, U: Into<Uuid>, P: Into<CharacteristicProps>>(
         &mut self,
@@ -1107,7 +1126,38 @@ impl<T: AsGatt + ?Sized> Characteristic<T> {
         }
 
         self.authorize_unsolicited(connection, cccd_handle).await?;
+        self.send_indication(connection, value).await
+    }
 
+    /// Send an indication of `value` without the attempt to start encryption that
+    /// [`indicate_raw`](Self::indicate_raw) makes when the link does not meet the CCCD's write
+    /// permission: then it returns that permission error instead. For a CCCD any link may write
+    /// (Service Changed), which never needs it; this leaves the encryption-start code out of a
+    /// build that only indicates such characteristics (local patch).
+    ///
+    /// As `indicate_raw` (with `store` false) otherwise: nothing is sent to a connection that has
+    /// not subscribed, and it waits for the confirmation.
+    pub async fn indicate_raw_unencrypted<P: PacketPool>(
+        &self,
+        connection: &GattConnection<'_, '_, P>,
+        value: &[u8],
+    ) -> Result<(), Error> {
+        let cccd_handle = self.cccd_handle.ok_or(Error::NotFound)?;
+        let conn = connection.raw();
+        if !connection.server.should_indicate(conn, cccd_handle) {
+            return Ok(());
+        }
+        connection.server.can_write(conn, cccd_handle)?;
+        self.send_indication(connection, value).await
+    }
+
+    /// Sends the indication and waits for its confirmation (the tail of `indicate_raw`).
+    async fn send_indication<P: PacketPool>(
+        &self,
+        connection: &GattConnection<'_, '_, P>,
+        value: &[u8],
+    ) -> Result<(), Error> {
+        let conn = connection.raw();
         conn.acquire_indication_slot().await?;
         let _drop = crate::host::OnDrop::new(|| conn.release_indication_slot());
 
@@ -1356,7 +1406,10 @@ impl<'r, 'd, T: AsGatt + ?Sized, M: RawMutex, const MAX: usize> CharacteristicBu
         self
     }
 
-    /// Set the write permission for the Client Characteristic Configuration Descriptor for this characteristic
+    /// Set the read and write permission for the Client Characteristic Configuration Descriptor for this characteristic
+    ///
+    /// Local patch: upstream sets only the write permission; the read permission follows it, as a
+    /// Zephyr `BT_GATT_CCC` with `BT_GATT_PERM_READ_AUTHEN | BT_GATT_PERM_WRITE_AUTHEN` does.
     ///
     /// Panics if this characteristic does not have a Client Characteristic Configuration Descriptor.
     pub fn cccd_permission(self, write: PermissionLevel) -> Self {
@@ -1364,8 +1417,10 @@ impl<'r, 'd, T: AsGatt + ?Sized, M: RawMutex, const MAX: usize> CharacteristicBu
             panic!("Can't set CCCD permission on characteristics without notify or indicate properties.");
         };
 
-        self.table
-            .with_attribute_mut(handle, |att| att.permissions.write = write);
+        self.table.with_attribute_mut(handle, |att| {
+            att.permissions.read = write;
+            att.permissions.write = write;
+        });
         self
     }
 

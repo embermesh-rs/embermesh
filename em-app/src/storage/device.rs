@@ -70,6 +70,8 @@ pub struct RamBlockDevice<const N: usize> {
     /// Fail every `write`/`erase` with [`FlashFault::Failed`] once this many more have been
     /// accepted (`Some(0)` fails the next one); `None` never fails.
     pub fail_after: Option<u32>,
+    /// Fail every `read` with [`FlashFault::Failed`] while set.
+    pub fail_reads: bool,
 }
 
 impl<const N: usize> RamBlockDevice<N> {
@@ -84,6 +86,7 @@ impl<const N: usize> RamBlockDevice<N> {
             writes: 0,
             erases: 0,
             fail_after: None,
+            fail_reads: false,
         }
     }
 
@@ -131,6 +134,9 @@ impl<const N: usize> BlockDevice for RamBlockDevice<N> {
     const PROG_SIZE: usize = 16;
 
     fn read(&mut self, off: u32, buf: &mut [u8]) -> Result<(), FlashFault> {
+        if self.fail_reads {
+            return Err(FlashFault::Failed);
+        }
         let r = Self::span(off, buf.len())?;
         buf.copy_from_slice(&self.data[r]);
         Ok(())

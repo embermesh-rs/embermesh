@@ -7,7 +7,10 @@
 //!   table (drop stubs and duplicates, never persist a stub), evict the oldest bonds other than
 //!   the new peer until at most [`MAX_BONDS`] remain, skip persisting if rebuilding the stack's
 //!   table failed, save, and let every RAM copy drop (each [`BondRecord`] zeroizes itself);
-//! - factory reset clears the stack's bonds and erases the store.
+//! - factory reset clears the stack's bonds and erases the store;
+//! - each bond also keeps what the GATT server knows of that peer ([`PeerGatt`]): whether it
+//!   subscribed to Service Changed, and which attribute table it last saw. A save after a pairing
+//!   carries both over for the other peers.
 //!
 //! [`BondTable`] stands for the stack's bond table so the rules run (and are tested) without a
 //! BLE stack.
@@ -26,6 +29,95 @@ pub const MAX_BONDS: usize = 8;
 /// Bonds the BLE stack holds: room for a pairing (and a possible stub) before eviction.
 pub const STACK_BOND_CAPACITY: usize = MAX_BONDS + 2;
 
+/// What the GATT server remembers about a bonded peer, as ZephCore (Zephyr) keeps the Service
+/// Changed CCCD and a per-peer GATT layout version with each bond.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Zeroize)]
+pub struct PeerGatt {
+    /// The peer enabled Service Changed indications (its CCCD value, kept across connections
+    /// and reboots as the spec asks for a bonded client).
+    pub service_changed: bool,
+    /// The attribute table the peer is known to have discovered: the low 32 bits of the GATT
+    /// database hash (see `table_tag`). 0: unknown (a bond saved by an older image), which
+    /// never matches.
+    pub table_tag: u32,
+}
+
+/// What [`BondStore::set_peer_gatt`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GattSave {
+    /// The new state was written.
+    Saved,
+    /// The store already held this state: nothing written.
+    Unchanged,
+    /// The store holds no bond for the peer (a stub, or evicted): nothing written.
+    NoBond,
+}
+
+/// A bonded peer's identity address: what the GATT state is looked up by. No key material, so
+/// it is `Copy` and can live for a whole connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerId {
+    /// Identity address kind as an HCI address type.
+    pub addr_kind: u8,
+    /// Identity address, little-endian.
+    pub addr: [u8; 6],
+}
+
+impl PeerId {
+    /// Whether `rec` is this peer's bond.
+    fn is(self, rec: &BondRecord) -> bool {
+        rec.addr_kind == self.addr_kind && rec.addr == self.addr
+    }
+}
+
+/// A bonded peer's GATT state during one connection. Changes (the phone toggling its Service
+/// Changed subscription) stay in RAM; [`persist`](Self::persist) writes them, and only when they
+/// differ from what is stored, so a phone cannot wear the bond pages out by toggling a CCCD: the
+/// connection handler persists at most when Service Changed is confirmed and when the link ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerLink {
+    /// The peer's identity address.
+    pub id: PeerId,
+    /// The state on this link.
+    pub live: PeerGatt,
+    /// The state in the bond store.
+    stored: PeerGatt,
+}
+
+impl PeerLink {
+    /// A link to `id`, whose stored state is `stored`.
+    pub const fn new(id: PeerId, stored: PeerGatt) -> Self {
+        Self {
+            id,
+            live: stored,
+            stored,
+        }
+    }
+
+    /// Whether the live state differs from the stored one.
+    pub fn dirty(&self) -> bool {
+        self.live != self.stored
+    }
+
+    /// Writes the live state to the store if it differs from the stored one.
+    ///
+    /// # Errors
+    ///
+    /// As [`BondStore::set_peer_gatt`]; the state stays dirty and the next call tries again.
+    pub fn persist<D: BlockDevice>(
+        &mut self,
+        store: &mut BondStore<D>,
+    ) -> Result<GattSave, BondStoreError> {
+        if !self.dirty() {
+            return Ok(GattSave::Unchanged);
+        }
+        let saved = store.set_peer_gatt(self.id, self.live)?;
+        // `NoBond`: nothing to keep it with; do not try again on this link.
+        self.stored = self.live;
+        Ok(saved)
+    }
+}
+
 /// One stored bond. Key material: no `Copy`, zeroized on drop, and `Debug` shows only the
 /// address kind and address.
 #[derive(Clone, Default, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
@@ -42,6 +134,9 @@ pub struct BondRecord {
     pub security_level: u8,
     /// Whether the pairing was a bonding pairing.
     pub bonded: bool,
+    /// The GATT server's state for this peer. Not part of the BLE stack's bond: the stack's
+    /// table reports the default, and [`commit_pairing`] fills it from the store.
+    pub gatt: PeerGatt,
 }
 
 impl fmt::Debug for BondRecord {
@@ -152,10 +247,15 @@ impl<D: BlockDevice> BondStore<D> {
     /// Reads the newest valid slot into `out` (empty if none), without stubs and duplicates,
     /// and remembers which slot to write next.
     pub fn load(&mut self, out: &mut heapless::Vec<BondRecord, MAX_BONDS>) {
+        self.read_current(out, true);
+    }
+
+    /// [`load`](Self::load), logging each slot's state when `verbose`.
+    fn read_current(&mut self, out: &mut heapless::Vec<BondRecord, MAX_BONDS>, verbose: bool) {
         out.clear();
         let slots: [Result<Slot, DecodeError>; SLOT_COUNT] =
             core::array::from_fn(|i| self.read_slot(i));
-        for (i, s) in slots.iter().enumerate() {
+        for (i, s) in slots.iter().enumerate().filter(|_| verbose) {
             match s {
                 Ok(s) => log::info!(
                     "bond store: slot {i}: valid, seq {}, {} bond(s)",
@@ -180,6 +280,67 @@ impl<D: BlockDevice> BondStore<D> {
                 dropped.duplicates
             );
         }
+    }
+
+    /// Reads the bonds of the slot [`load`](Self::load) or the last save chose, without changing
+    /// which slot is current or its sequence number (a read error must not make the next save
+    /// lose to an older slot). Empty when there is no current slot.
+    ///
+    /// # Errors
+    ///
+    /// [`BondStoreError::Device`] if the current slot cannot be read or no longer decodes.
+    fn read_cached(
+        &mut self,
+        out: &mut heapless::Vec<BondRecord, MAX_BONDS>,
+    ) -> Result<(), BondStoreError> {
+        out.clear();
+        let Some(slot) = self.current else {
+            return Ok(());
+        };
+        let result = match self.read_slot(slot) {
+            Ok(s) => {
+                out.extend(s.bonds.iter().cloned());
+                Ok(())
+            }
+            Err(e) => {
+                log::warn!("bond store: current slot {slot} unreadable: {e}");
+                Err(BondStoreError::Device)
+            }
+        };
+        self.buf.zeroize();
+        result
+    }
+
+    /// The GATT state stored with `peer`'s bond; `None` when the store holds no bond for it or
+    /// cannot be read.
+    pub fn peer_gatt(&mut self, peer: PeerId) -> Option<PeerGatt> {
+        let mut list = heapless::Vec::new();
+        self.read_cached(&mut list).ok()?;
+        list.iter().find(|r| peer.is(r)).map(|r| r.gatt)
+    }
+
+    /// Stores `gatt` with `peer`'s bond. Nothing is written when the store holds no bond for
+    /// `peer` or already has this state.
+    ///
+    /// # Errors
+    ///
+    /// [`BondStoreError::Device`] if the current slot cannot be read (nothing is written), or as
+    /// [`save`](Self::save); the previous list is then still the current one.
+    pub fn set_peer_gatt(
+        &mut self,
+        peer: PeerId,
+        gatt: PeerGatt,
+    ) -> Result<GattSave, BondStoreError> {
+        let mut list = heapless::Vec::new();
+        self.read_cached(&mut list)?;
+        let Some(rec) = list.iter_mut().find(|r| peer.is(r)) else {
+            return Ok(GattSave::NoBond);
+        };
+        if rec.gatt == gatt {
+            return Ok(GattSave::Unchanged);
+        }
+        rec.gatt = gatt;
+        self.save(&list).map(|()| GattSave::Saved)
     }
 
     /// Writes `b` to the older slot, header last, and verifies it.
@@ -371,6 +532,9 @@ pub enum Commit {
 
 /// Applies the rules after `PairingComplete { EncryptedAuthenticated, Some(bond) }`: sanitize,
 /// evict, rebuild the stack's table if it changed, and persist unless the rebuild failed.
+///
+/// The saved list takes each bond's [`PeerGatt`] from the store, and `new_peer.gatt` for the new
+/// peer (the stack's table does not hold it).
 pub fn commit_pairing<T: BondTable, D: BlockDevice>(
     table: &mut T,
     store: &mut BondStore<D>,
@@ -378,11 +542,27 @@ pub fn commit_pairing<T: BondTable, D: BlockDevice>(
 ) -> Commit {
     let mut raw = heapless::Vec::new();
     table.records(&mut raw);
-    let plan = plan(&raw, Some(new_peer), true);
+    let mut plan = plan(&raw, Some(new_peer), true);
     drop(raw);
     if plan.rebuild && rebuild_table(table, &plan.kept).is_err() {
         return Commit::RebuildFailed;
     }
+    let mut stored = heapless::Vec::new();
+    if store.read_cached(&mut stored).is_err() {
+        log::warn!("bond store: GATT state of the other bonds unreadable; reset to unknown");
+    }
+    for rec in &mut plan.kept {
+        rec.gatt = if same_peer(rec, new_peer) {
+            new_peer.gatt
+        } else {
+            stored
+                .iter()
+                .find(|s| same_peer(s, rec))
+                .map(|s| s.gatt)
+                .unwrap_or_default()
+        };
+    }
+    drop(stored);
     match store.save(&plan.kept) {
         Ok(()) => Commit::Saved {
             stored: plan.kept.len(),
@@ -457,6 +637,7 @@ mod tests {
 
     fn peer(n: u8) -> BondRecord {
         BondRecord {
+            gatt: PeerGatt::default(),
             addr_kind: 1,
             addr: [n, 1, 1, 1, 1, 0xC0],
             irk: Some([n; 16]),
@@ -468,6 +649,7 @@ mod tests {
 
     fn stub(ltk: u8) -> BondRecord {
         BondRecord {
+            gatt: PeerGatt::default(),
             addr_kind: 1,
             addr: RPA,
             irk: None,
@@ -1035,6 +1217,160 @@ mod tests {
             commit_pairing(&mut t, &mut s, &peer(1)),
             Commit::SaveFailed(BondStoreError::Device)
         );
+    }
+
+    fn id(n: u8) -> PeerId {
+        let p = peer(n);
+        PeerId {
+            addr_kind: p.addr_kind,
+            addr: p.addr,
+        }
+    }
+
+    fn seen(table_tag: u32) -> PeerGatt {
+        PeerGatt {
+            service_changed: true,
+            table_tag,
+        }
+    }
+
+    #[test]
+    fn peer_gatt_is_stored_with_the_bond() {
+        let mut s = store();
+        s.save(&[peer(1), peer(2)]).unwrap();
+        assert_eq!(s.peer_gatt(id(2)), Some(PeerGatt::default()));
+        assert_eq!(s.peer_gatt(id(3)), None);
+        assert_eq!(s.set_peer_gatt(id(2), seen(7)), Ok(GattSave::Saved));
+        // The same state again writes nothing.
+        let seq = s.seq;
+        assert_eq!(s.set_peer_gatt(id(2), seen(7)), Ok(GattSave::Unchanged));
+        assert_eq!(s.seq, seq);
+        // No bond for it: nothing is written.
+        assert_eq!(s.set_peer_gatt(id(3), seen(7)), Ok(GattSave::NoBond));
+        assert_eq!(s.seq, seq);
+        // A fresh store over the same flash sees it, and the other bond is unchanged.
+        let mut s2 = BondStore::new(s.device().clone());
+        // Boot loads the store first (`ble_run`); before that there is no current slot.
+        assert_eq!(s2.peer_gatt(id(2)), None);
+        loaded(&mut s2);
+        assert_eq!(s2.peer_gatt(id(2)), Some(seen(7)));
+        assert_eq!(s2.peer_gatt(id(1)), Some(PeerGatt::default()));
+        let keys = loaded(&mut s2);
+        assert_eq!(keys[1].ltk, peer(2).ltk);
+    }
+
+    #[test]
+    fn peer_gatt_matches_the_identity_address_kind_too() {
+        let mut s = store();
+        s.save(&[peer(4)]).unwrap();
+        let other_kind = PeerId {
+            addr_kind: 0,
+            ..id(4)
+        };
+        assert_eq!(s.peer_gatt(other_kind), None);
+        assert_eq!(s.set_peer_gatt(other_kind, seen(3)), Ok(GattSave::NoBond));
+        assert_eq!(s.peer_gatt(id(4)), Some(PeerGatt::default()));
+    }
+
+    #[test]
+    fn set_peer_gatt_reports_a_failed_save() {
+        let mut s = store();
+        s.save(&[peer(1)]).unwrap();
+        s.dev.fail_after = Some(0);
+        assert_eq!(s.set_peer_gatt(id(1), seen(1)), Err(BondStoreError::Device));
+        s.dev.fail_after = None;
+        assert_eq!(s.peer_gatt(id(1)), Some(PeerGatt::default()));
+    }
+
+    #[test]
+    fn cccd_toggles_on_one_link_cost_at_most_one_save() {
+        let mut s = store();
+        s.save(&[peer(1)]).unwrap();
+        let erases = s.device().erases;
+        let writes = s.device().writes;
+        let mut link = PeerLink::new(id(1), PeerGatt::default());
+        // A phone flipping its Service Changed CCCD 100 times on one connection.
+        for i in 0..100 {
+            link.live.service_changed = i % 2 == 0;
+        }
+        // Ends subscribed? 100 toggles starting with `true` end on `false`: unchanged.
+        assert!(!link.dirty());
+        assert_eq!(link.persist(&mut s), Ok(GattSave::Unchanged));
+        assert_eq!((s.device().erases, s.device().writes), (erases, writes));
+        link.live.service_changed = true;
+        assert_eq!(link.persist(&mut s), Ok(GattSave::Saved));
+        assert_eq!(link.persist(&mut s), Ok(GattSave::Unchanged));
+        // One save: the target slot and the scrubbed stale slot.
+        assert!(s.device().erases - erases <= 2);
+        assert_eq!(s.peer_gatt(id(1)), Some(seen(0)));
+    }
+
+    #[test]
+    fn persist_without_a_stored_bond_writes_nothing_and_stops() {
+        let mut s = store();
+        s.save(&[peer(1)]).unwrap();
+        let erases = s.device().erases;
+        let mut link = PeerLink::new(id(2), PeerGatt::default());
+        link.live = seen(4);
+        assert_eq!(link.persist(&mut s), Ok(GattSave::NoBond));
+        assert!(!link.dirty());
+        assert_eq!(s.device().erases, erases);
+    }
+
+    #[test]
+    fn a_failed_gatt_read_keeps_the_current_slot_and_sequence() {
+        let mut s = store();
+        s.save(&[peer(1)]).unwrap();
+        s.save(&[peer(1), peer(2)]).unwrap();
+        let (current, seq) = (s.current, s.seq);
+        s.dev.fail_reads = true;
+        assert_eq!(s.peer_gatt(id(1)), None);
+        assert_eq!(s.set_peer_gatt(id(1), seen(3)), Err(BondStoreError::Device));
+        assert_eq!((s.current, s.seq), (current, seq));
+        // The next save still gets a higher sequence than the older slot.
+        s.dev.fail_reads = false;
+        let mut t = FakeTable {
+            list: std::vec![peer(1), peer(2), peer(3)],
+            ..Default::default()
+        };
+        assert!(matches!(
+            commit_pairing(&mut t, &mut s, &peer(3)),
+            Commit::Saved { stored: 3, .. }
+        ));
+        assert_eq!(s.seq, seq + 1);
+        let mut s2 = BondStore::new(s.device().clone());
+        assert_eq!(loaded(&mut s2), [peer(1), peer(2), peer(3)]);
+    }
+
+    #[test]
+    fn commit_keeps_the_other_peers_gatt_state_and_stores_the_new_peers() {
+        let mut s = store();
+        s.save(&[peer(1), peer(2)]).unwrap();
+        s.set_peer_gatt(id(1), seen(5)).unwrap();
+        let mut t = FakeTable {
+            list: std::vec![peer(1), peer(2), peer(3)],
+            ..Default::default()
+        };
+        let new = BondRecord {
+            gatt: seen(9),
+            ..peer(3)
+        };
+        assert!(matches!(
+            commit_pairing(&mut t, &mut s, &new),
+            Commit::Saved { stored: 3, .. }
+        ));
+        let mut s2 = BondStore::new(s.device().clone());
+        loaded(&mut s2);
+        assert_eq!(s2.peer_gatt(id(1)), Some(seen(5)));
+        assert_eq!(s2.peer_gatt(id(2)), Some(PeerGatt::default()));
+        assert_eq!(s2.peer_gatt(id(3)), Some(seen(9)));
+        // A re-pairing of a stored peer takes the new state.
+        let again = BondRecord {
+            gatt: PeerGatt::default(),
+            ..peer(1)
+        };
+        commit_pairing(&mut t, &mut s, &again);
+        assert_eq!(s.peer_gatt(id(1)), Some(PeerGatt::default()));
     }
 
     #[test]
