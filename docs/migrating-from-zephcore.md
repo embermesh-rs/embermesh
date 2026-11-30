@@ -112,7 +112,7 @@ ZephCore can read the volume again.
   erase the chip. Checked on the XIAO nRF52840 companion: ZephCore read the volume back with the
   same identity and its contacts. The other boards and roles share the same code but have not
   all been checked, so back up first.
-- **XIAO nRF54L15.** The restore that has been tested is the one that erases the chip and puts back
+- **XIAO nRF54L15.** One restore erases the chip and puts back
   your backup of stock ZephCore:
 
   ```sh
@@ -120,12 +120,13 @@ ZephCore can read the volume again.
   # fallback: cd fw-nrf && bash --noprofile --norc tools/nrf54-recover.sh --backup ~/em-backup/xiao54 --stock-hex
   ```
 
-  Without an erase, `cargo xtask nrf54 restore ~/em-backup/xiao54` puts the backup's raw `full.bin`
-  back, which is enough when the backup was taken from stock ZephCore.
-
-  It needs `stock.hex` listed in the backup (see [flashing.md](flashing.md#1-back-up)). This
+  `recover` needs `stock.hex` listed in the backup (see [flashing.md](flashing.md#1-back-up)). This
   returns the node to the state of the backup, so changes you made under EmberMesh are lost.
   Flashing ZephCore's hex over EmberMesh without erasing, to keep the changes, has not been tested.
+
+  The other way back, without an erase: `cargo xtask nrf54 restore ~/em-backup/xiao54` puts the backup's raw `full.bin`
+  back, which is enough when the backup was taken from stock ZephCore. It was checked on the XIAO
+  nRF54L15: a backup taken after the restore matched the first one byte for byte.
 
 After the downgrade:
 

@@ -244,7 +244,18 @@ cargo xtask nrf54 restore ~/em-backup/xiao54
 ```
 
 It needs `full.bin` listed in the manifest (a `backup` always lists it), reads the image back to
-verify it, clears the boot marker and resets. There is no script for it.
+verify it, clears the boot marker, resets, and then runs the same attach check as `flash` (after
+`NRF54_ATTACH_WAIT_S`, default 60 seconds). There is no script for it.
+
+What it leaves alone, compared with `recover`:
+
+- `restore` writes exactly the window `0x0` to `0x165000`: the app, the bond store at `0x14A000`
+  and `/lfs` at `0x14E000` come back as they were in the backup. Everything above `0x165000` in
+  the RRAM, and UICR, is not touched. On the XIAO nRF54L15 used for testing, `0x165000` to the
+  end of the RRAM (`0x17D000`) was erased (all `0xFFFFFFFF`), so nothing was lost, but another
+  board may keep data there.
+- `recover` erases the whole chip first, so that area is wiped too, and then restores only what
+  the backup holds. Use `restore` when the chip works, and `recover` when it does not.
 
 ### Recovery
 
