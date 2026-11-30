@@ -16,9 +16,15 @@
 //! the only flash addresses it can form are inside the three windows.
 //!
 //! Watchdog: the firmware never starts one here. If the bootloader left one running it cannot be
-//! stopped, so a task feeds it (and INFO says so, `FLAG_WDT_RUNNING`).
+//! stopped, so a task feeds it (and INFO says so, `FLAG_WDT_RUNNING`, with its timeout). Long
+//! flash operations feed it themselves: before each flash call, and inside the QSPI poll loop.
+//! The longest stretch without a feed is one NVMC page erase (85 ms at most); a running watchdog
+//! shorter than [`MIN_WDT_MS`] cannot cover it, so WRITE_SECTOR is refused (`FLAG_WRITE_DISABLED`,
+//! `Status::Flash`, before any erase) and reads still work.
+//!
+//! Before a reset into the bootloader the buffers that held sector or READ data are zeroed.
 
-use em_maint::args::{FLAG_WDT_RUNNING, Info, RegionInfo};
+use em_maint::args::{FLAG_WDT_RUNNING, FLAG_WRITE_DISABLED, Info, RegionInfo};
 use em_maint::frame::{DecodeError, Receiver as FrameReceiver};
 use em_maint::{MAX_FRAME, Region, SECTOR_LEN, Status};
 use embassy_executor::{Executor, Spawner};
@@ -32,6 +38,7 @@ use embassy_usb::class::cdc_acm::{CdcAcmClass, ControlChanged, Receiver, Sender,
 use embassy_usb::driver::EndpointError;
 use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
 use static_cell::StaticCell;
+use zeroize::Zeroize;
 
 use crate::board::BoardDef;
 use crate::chip::irq::Irqs;
@@ -46,6 +53,12 @@ const USB_PID: u16 = 0x0008;
 const PRODUCT: &str = "EmberMesh Maint";
 /// Full speed bulk packet size.
 const PACKET: usize = 64;
+/// The line counts as idle after this long without a byte: input dropped after a bad frame
+/// resumes being read.
+const GAP_MS: u64 = 50;
+/// The shortest running watchdog timeout that still allows writes: an NVMC page erase takes up to
+/// 85 ms between feeds; this leaves a margin.
+const MIN_WDT_MS: u32 = 200;
 /// A half frame held this long with no more bytes is dropped.
 const IDLE_MS: u64 = 500;
 /// The host gets this long to take the reply before TO_BOOTLOADER resets.
@@ -132,6 +145,13 @@ impl Flash for Hw {
         let addr = Self::internal(region, offset, data.len())?;
         self.nvmc.write(addr, data).map_err(|_| IoError)
     }
+
+    fn scrub(&mut self) {
+        #[cfg(feature = "qspi")]
+        if let Some(e) = self.ext.as_mut() {
+            e.scrub();
+        }
+    }
 }
 
 /// Opens the external flash if the board has one, the driver is in this image and the part
@@ -175,6 +195,28 @@ async fn wdt_task(period_ms: u64) -> ! {
     }
 }
 
+/// The running watchdog's timeout in milliseconds (`CRV` counts 32768 Hz ticks).
+fn wdt_timeout_ms() -> u32 {
+    let ticks = u64::from(WDT_REGS.crv().read());
+    u32::try_from(ticks * 1000 / 32_768).unwrap_or(u32::MAX)
+}
+
+/// Zeroes what the sessions' sector and READ data passed through, then resets into the UF2
+/// bootloader. (The USB driver's own endpoint buffers and the stack are not reachable from here;
+/// the next image paints its stack at boot.)
+fn scrub_and_reset(
+    frames: &mut FrameReceiver,
+    out: &mut [u8; MAX_FRAME],
+    pkt: &mut [u8; PACKET],
+    maint: &mut Maint<Hw>,
+) -> ! {
+    frames.wipe();
+    out.zeroize();
+    pkt.zeroize();
+    maint.flash_mut().scrub();
+    to_bootloader()
+}
+
 /// Resets into the UF2 bootloader.
 fn to_bootloader() -> ! {
     soc::arm_boot_request(BootRequest::Uf2);
@@ -207,27 +249,41 @@ async fn session<'d, D: embassy_usb::driver::Driver<'d>>(
 ) {
     let mut pkt = [0u8; PACKET];
     frames.clear();
+    // Milliseconds without a byte, for the gap and the idle clear.
+    let mut quiet_ms = 0;
     loop {
+        // Cancel safety: `read_packet` awaits only `wait_data_ready`; the DMA copy that follows
+        // is synchronous (embassy-nrf `read_dma`), so dropping the future in this select
+        // never loses a packet. `control_changed` and `Timer` hold no data either.
         let n = match select3(
             rx.read_packet(&mut pkt),
             control.control_changed(),
-            Timer::after_millis(IDLE_MS),
+            Timer::after_millis(GAP_MS),
         )
         .await
         {
-            Either3::First(Ok(n)) => n,
+            Either3::First(Ok(n)) => {
+                quiet_ms = 0;
+                n
+            }
             Either3::First(Err(_)) => return,
             Either3::Second(()) => {
                 // The host opens the port at 1200 baud and closes it to ask for the bootloader.
                 if rx.line_coding().data_rate() == TOUCH_BAUD {
                     Timer::after_millis(RESET_DELAY_MS).await;
-                    to_bootloader();
+                    scrub_and_reset(frames, out, &mut pkt, maint);
                 }
                 continue;
             }
             Either3::Third(()) => {
-                // A half frame from a host that went quiet would swallow the next request.
-                frames.clear();
+                quiet_ms += GAP_MS;
+                // Input after a bad frame is read again from here on.
+                frames.gap();
+                if quiet_ms >= IDLE_MS {
+                    // A half frame from a host that went quiet would swallow the next request.
+                    frames.clear();
+                    quiet_ms = 0;
+                }
                 continue;
             }
         };
@@ -252,7 +308,7 @@ async fn session<'d, D: embassy_usb::driver::Driver<'d>>(
                 }
                 if after == After::Bootloader {
                     Timer::after_millis(RESET_DELAY_MS).await;
-                    to_bootloader();
+                    scrub_and_reset(frames, out, &mut pkt, maint);
                 }
             }
             if !progressed {
@@ -328,9 +384,14 @@ pub fn run<B: BoardDef>() -> ! {
 
     let wdt_on = wdt_running();
     let ext = open_ext(parts.ext);
-    let flags = if wdt_on { FLAG_WDT_RUNNING } else { 0 };
+    let wdt_ms = if wdt_on { wdt_timeout_ms() } else { 0 };
+    let mut flags = if wdt_on { FLAG_WDT_RUNNING } else { 0 };
+    if wdt_on && wdt_ms < MIN_WDT_MS {
+        flags |= FLAG_WRITE_DISABLED;
+    }
     let jedec = ext.as_ref().map_or([0; 3], ext_jedec);
     let mut info = Info::new(flags, device_id(), jedec, B::SPEC.name)
+        .with_wdt_ms(wdt_ms)
         .with_region(RegionInfo {
             region: Region::Bond,
             base: BOND_START,

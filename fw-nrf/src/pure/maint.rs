@@ -5,7 +5,7 @@
 //! never derived from a request. A request can name a region and an offset inside it, nothing
 //! else, so it cannot reach the UICR, the app, the SoftDevice or the bootloader.
 
-use em_maint::args::{ArgError, Info, ReadArgs, ShaArgs, WriteArgs};
+use em_maint::args::{ArgError, FLAG_WRITE_DISABLED, Info, ReadArgs, ShaArgs, WriteArgs};
 use em_maint::frame::seal;
 use em_maint::sha256::Sha256;
 use em_maint::{
@@ -42,6 +42,9 @@ pub trait Flash {
     ///
     /// [`IoError`] if the flash fails.
     fn program(&mut self, region: Region, offset: u32, data: &[u8]) -> Result<(), IoError>;
+
+    /// Overwrites any buffer of the flash driver that held data (before a reset).
+    fn scrub(&mut self) {}
 }
 
 /// What the caller does after sending the reply.
@@ -69,6 +72,11 @@ impl<F: Flash> Maint<F> {
     /// The flash (for tests).
     pub fn flash(&self) -> &F {
         &self.flash
+    }
+
+    /// The flash, to scrub it before a reset.
+    pub fn flash_mut(&mut self) -> &mut F {
+        &mut self.flash
     }
 
     /// The reply to a frame that was valid but not a known command.
@@ -144,6 +152,10 @@ impl<F: Flash> Maint<F> {
             return Err(Status::Align);
         }
         in_range(a.offset, SECTOR_LEN, region_len)?;
+        // The running watchdog cannot cover an erase: refuse before touching the flash.
+        if self.info.flags & FLAG_WRITE_DISABLED != 0 {
+            return Err(Status::Flash);
+        }
         self.flash
             .erase_sector(a.region, a.offset)
             .map_err(|_| Status::Flash)?;
@@ -510,7 +522,8 @@ mod tests {
             );
         }
         // Not exactly one sector of data.
-        for n in [0usize, 4, SECTOR_LEN - 4, SECTOR_LEN - 1, SECTOR_LEN + 1] {
+        // (A longer payload is already refused by the frame layer.)
+        for n in [0usize, 4, SECTOR_LEN - 4, SECTOR_LEN - 1] {
             let p = write_payload(Region::Lfs, 0, &std::vec![0u8; n]);
             assert_eq!(call(&mut m, Cmd::WriteSector, &p).0, Status::BadArgs, "{n}");
         }
@@ -518,6 +531,22 @@ mod tests {
         // The last sector is fine.
         let p = write_payload(Region::Lfs, LFS - 0x1000, &data);
         assert_eq!(call(&mut m, Cmd::WriteSector, &p).0, Status::Ok);
+    }
+
+    #[test]
+    fn write_sector_is_refused_when_the_watchdog_cannot_cover_an_erase() {
+        let f = Mock::new(true);
+        let mut flagged = f.info().with_wdt_ms(100);
+        flagged.flags |= FLAG_WRITE_DISABLED;
+        let mut m = Maint::new(f, flagged);
+        let p = write_payload(Region::Bond, 0, &[0u8; SECTOR_LEN]);
+        assert_eq!(call(&mut m, Cmd::WriteSector, &p).0, Status::Flash);
+        assert_eq!((m.flash().erases, m.flash().programs), (0, 0));
+        // Reads and hashes still work.
+        assert_eq!(
+            call(&mut m, Cmd::Read, &read_payload(Region::Bond, 0, 8)).0,
+            Status::Ok
+        );
     }
 
     #[test]

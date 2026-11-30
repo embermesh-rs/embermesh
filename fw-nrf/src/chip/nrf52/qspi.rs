@@ -126,6 +126,9 @@ fn wait_ready(timeout_ms: u64) -> Result<(), FlashFault> {
     let start = Instant::now();
     let limit = Duration::from_millis(timeout_ms);
     while pac::QSPI.events_ready().read() == 0 {
+        // A sector erase takes up to 300 ms with the CPU polling here: keep a running watchdog fed
+        // (bounded by the timeout below, so a dead flash still ends in a reset).
+        crate::chip::wdt::kick();
         if start.elapsed() > limit {
             return Err(FlashFault::Timeout);
         }
@@ -264,6 +267,11 @@ impl QspiExt {
         self.id = id;
         self.asleep = false;
         Ok(())
+    }
+
+    /// Overwrites the bounce buffer, which holds the last 64 bytes transferred.
+    pub fn scrub(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.bounce.0);
     }
 
     /// The JEDEC id the part answered with (it matched one of the board's ids).
