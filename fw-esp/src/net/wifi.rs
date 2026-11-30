@@ -1,0 +1,237 @@
+//! The WiFi station task.
+//!
+//! It waits until the role has configured an SSID, joins with WPA2-PSK when a PSK is set and
+//! open otherwise, waits for the DHCP lease, and then marks the network ready. After a failed
+//! join it tries again in 10 s, after a drop in 5 s, as ZephCore's observer does. A new WiFi
+//! generation (the role changed the SSID or PSK) disconnects and joins again 200 ms later.
+//!
+//! The logs carry the SSID's length at most, never the PSK. The PSK passes through esp-radio's
+//! station configuration, a plain array without zeroize that this task cannot wipe (it sits in
+//! the task's state until the next join replaces it); the driver keeps its own copy as well.
+
+/// Wait after a failed join.
+pub const RETRY_AFTER_FAIL_MS: u64 = 10_000;
+/// Wait after the station dropped off the access point.
+pub const RETRY_AFTER_DROP_MS: u64 = 5_000;
+/// Wait after a new WiFi configuration, before joining again.
+pub const RETRY_AFTER_CHANGE_MS: u64 = 200;
+/// Longest wait for the DHCP lease after joining; then the station leaves and tries again.
+pub const DHCP_TIMEOUT_MS: u64 = 30_000;
+
+/// The part of a NUL-padded creds field before its first NUL (the whole field without one).
+pub fn field(f: &[u8]) -> &[u8] {
+    f.iter().position(|&b| b == 0).map_or(f, |n| &f[..n])
+}
+
+/// How the station authenticates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Auth {
+    /// An open network (no PSK set).
+    Open,
+    /// WPA2-PSK with the stored PSK.
+    Wpa2,
+}
+
+/// The authentication for a stored (NUL-trimmed) PSK.
+pub const fn auth_for(psk: &[u8]) -> Auth {
+    if psk.is_empty() {
+        Auth::Open
+    } else {
+        Auth::Wpa2
+    }
+}
+
+/// Why the station is about to wait before its next join.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pause {
+    /// The join failed.
+    Failed,
+    /// The link dropped, or no lease came.
+    Dropped,
+    /// The configuration changed.
+    Changed,
+}
+
+/// The wait before the next join after `p`, in milliseconds.
+pub const fn pause_ms(p: Pause) -> u64 {
+    match p {
+        Pause::Failed => RETRY_AFTER_FAIL_MS,
+        Pause::Dropped => RETRY_AFTER_DROP_MS,
+        Pause::Changed => RETRY_AFTER_CHANGE_MS,
+    }
+}
+
+#[cfg(target_os = "none")]
+pub(crate) use hw::wifi_task;
+
+#[cfg(target_os = "none")]
+mod hw {
+    use em_app::uplink::UPLINK;
+    use embassy_futures::select::{Either, select};
+    use embassy_time::{Duration, Timer, with_timeout};
+    use embermesh::uplink::{ObserverCreds, UplinkConfig};
+    use esp_radio::wifi::sta::StationConfig;
+    use esp_radio::wifi::{AuthenticationMethodConfig, Config, Password, Ssid, WifiController};
+    use heapless::String as HString;
+    use log::{info, warn};
+    use zeroize::Zeroize;
+
+    use super::{Auth, DHCP_TIMEOUT_MS, Pause, auth_for, field, pause_ms};
+    use crate::net::{NetStack, set_link};
+
+    /// Completes once the WiFi generation differs from `wgen`.
+    async fn gen_changed(wgen: u32) {
+        while UPLINK.wifi_gen() == wgen {
+            UPLINK.changed().await;
+        }
+    }
+
+    /// Waits `p`'s pause, cut short by a configuration change.
+    async fn pause(p: Pause, wgen: u32) {
+        let _ = select(
+            Timer::after(Duration::from_millis(pause_ms(p))),
+            gen_changed(wgen),
+        )
+        .await;
+    }
+
+    /// Builds the station configuration from `creds`; `None` while no SSID is set or a field
+    /// does not fit the driver.
+    fn station_config(creds: &ObserverCreds) -> Option<Config> {
+        let ssid = field(&creds.wifi_ssid);
+        if ssid.is_empty() {
+            return None;
+        }
+        let psk = field(&creds.wifi_psk);
+        let auth = match auth_for(psk) {
+            Auth::Open => AuthenticationMethodConfig::Open,
+            Auth::Wpa2 => AuthenticationMethodConfig::Wpa2Personal(Password::try_from(psk).ok()?),
+        };
+        Some(Config::Station(
+            StationConfig::default()
+                .with_ssid(Ssid::try_from(ssid).ok()?)
+                .with_authentication(auth),
+        ))
+    }
+
+    /// The station: joins, holds the link, rejoins (see the module docs).
+    #[embassy_executor::task]
+    pub(crate) async fn wifi_task(mut ctl: WifiController<'static>, stack: NetStack) -> ! {
+        let mut cfg = UplinkConfig {
+            creds: ObserverCreds::BLANK,
+            packets_topic: HString::new(),
+            status_topic: HString::new(),
+            client_id: HString::new(),
+        };
+        loop {
+            let wgen = UPLINK.wifi_gen();
+            let cfg_gen = UPLINK.snapshot(&mut cfg);
+            let station = if cfg_gen == 0 {
+                None
+            } else {
+                station_config(&cfg.creds)
+            };
+            let ssid_len = field(&cfg.creds.wifi_ssid).len();
+            cfg.zeroize();
+            let Some(station) = station else {
+                // Not configured yet (or an SSID or PSK the driver cannot take): wait for a
+                // change.
+                if cfg_gen != 0 && ssid_len != 0 {
+                    warn!("wifi: the stored SSID or PSK is not usable");
+                }
+                gen_changed(wgen).await;
+                continue;
+            };
+            if let Err(e) = ctl.set_config(&station) {
+                warn!("wifi: configuration refused: {e:?}");
+                pause(Pause::Failed, wgen).await;
+                continue;
+            }
+            info!("wifi: joining ({ssid_len}-byte SSID)");
+            let joined = match select(ctl.connect_async(), gen_changed(wgen)).await {
+                Either::First(r) => r,
+                Either::Second(()) => {
+                    let _ = ctl.disconnect_async().await;
+                    pause(Pause::Changed, wgen).await;
+                    continue;
+                }
+            };
+            if let Err(e) = joined {
+                warn!("wifi: join failed: {e:?}");
+                pause(Pause::Failed, wgen).await;
+                continue;
+            }
+            info!("wifi: joined, waiting for DHCP");
+            let leased = select(
+                with_timeout(
+                    Duration::from_millis(DHCP_TIMEOUT_MS),
+                    stack.wait_config_up(),
+                ),
+                gen_changed(wgen),
+            )
+            .await;
+            match leased {
+                Either::First(Ok(())) => {
+                    if let Some(v4) = stack.config_v4() {
+                        info!("wifi: address {}", v4.address);
+                    }
+                    set_link(true);
+                    let why = match select(ctl.wait_for_disconnect_async(), gen_changed(wgen)).await
+                    {
+                        Either::First(r) => {
+                            match r {
+                                Ok(info) => warn!("wifi: dropped ({:?})", info.reason),
+                                Err(e) => warn!("wifi: dropped ({e:?})"),
+                            }
+                            Pause::Dropped
+                        }
+                        Either::Second(()) => Pause::Changed,
+                    };
+                    set_link(false);
+                    if why == Pause::Changed {
+                        info!("wifi: new configuration, rejoining");
+                        let _ = ctl.disconnect_async().await;
+                    }
+                    pause(why, wgen).await;
+                }
+                Either::First(Err(_)) => {
+                    warn!("wifi: no DHCP lease in {} s", DHCP_TIMEOUT_MS / 1000);
+                    let _ = ctl.disconnect_async().await;
+                    pause(Pause::Dropped, wgen).await;
+                }
+                Either::Second(()) => {
+                    let _ = ctl.disconnect_async().await;
+                    pause(Pause::Changed, wgen).await;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, not(target_os = "none")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_stops_at_the_first_nul() {
+        assert_eq!(field(b"lab\0\0\0"), b"lab");
+        assert_eq!(field(b"\0abc"), b"");
+        assert_eq!(field(b""), b"");
+        // A field without NUL ends at its size.
+        assert_eq!(field(&[b'x'; 64]).len(), 64);
+    }
+
+    #[test]
+    fn open_without_psk() {
+        assert_eq!(auth_for(field(&[0u8; 64])), Auth::Open);
+        assert_eq!(auth_for(b""), Auth::Open);
+        assert_eq!(auth_for(b"12345678"), Auth::Wpa2);
+    }
+
+    #[test]
+    fn pauses_match_zephcore() {
+        assert_eq!(pause_ms(Pause::Failed), 10_000);
+        assert_eq!(pause_ms(Pause::Dropped), 5_000);
+        assert_eq!(pause_ms(Pause::Changed), 200);
+    }
+}

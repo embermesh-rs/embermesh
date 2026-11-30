@@ -28,3 +28,16 @@ mod chip {
     pub mod temp;
     pub mod wired;
 }
+
+/// The hardware-free parts of the network modules (feature `wifi` in the firmware; their
+/// hardware parts are behind `cfg(target_os = "none")`), for their unit tests.
+#[cfg(test)]
+#[path = "../../src/net"]
+// The timeouts, buffer sizes and the RNG adapter are used only by the hardware parts.
+#[allow(dead_code)]
+mod net {
+    pub mod conn;
+    pub mod sntp;
+    pub mod tls;
+    pub mod wifi;
+}

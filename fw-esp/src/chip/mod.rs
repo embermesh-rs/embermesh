@@ -27,7 +27,8 @@ pub mod wired;
 
 use esp_hal::gpio::{AnyPin, Level, Output, OutputConfig};
 use esp_hal::peripherals::{
-    ADC1, BT, FLASH, FROM_CPU_INTR0, FROM_CPU_INTR1, LPWR, RNG, TIMG0, TIMG1, USB_DEVICE,
+    ADC1, BT, FLASH, FROM_CPU_INTR0, FROM_CPU_INTR1, LPWR, RNG, RSA, SHA, TIMG0, TIMG1, USB_DEVICE,
+    WIFI,
 };
 
 /// The chip peripherals left after the board module took its pins.
@@ -40,6 +41,12 @@ pub struct ChipParts {
     pub adc1: ADC1<'static>,
     /// The Bluetooth controller (companion).
     pub bt: BT<'static>,
+    /// The WiFi radio (observer).
+    pub wifi: WIFI<'static>,
+    /// The SHA accelerator (the observer's TLS).
+    pub sha: SHA<'static>,
+    /// The RSA accelerator (the observer's TLS).
+    pub rsa: RSA<'static>,
     /// The USB-Serial-JTAG (the wired link).
     pub usb: USB_DEVICE<'static>,
     /// Timer group 0: timer 0 drives the esp-rtos scheduler and the embassy time driver.
@@ -71,6 +78,9 @@ macro_rules! chip_parts {
             rng: $p.RNG,
             adc1: $p.ADC1,
             bt: $p.BT,
+            wifi: $p.WIFI,
+            sha: $p.SHA,
+            rsa: $p.RSA,
             usb: $p.USB_DEVICE,
             timg0: Some($p.TIMG0),
             timg1: $p.TIMG1,

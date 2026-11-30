@@ -12,8 +12,9 @@
 //! repeated unclean boots, (3) the USB-Serial-JTAG link and the watchdog (fed by the boot steps
 //! from here on), (4) the entropy source and its confirmation, (5) the flash windows and the
 //! stores, (6) the radio, (7) the retained wall clock, (8) the role boot, (9) the radio service on
-//! its interrupt executor, (10) BLE (companion), (11) the board task (takes the watchdog over,
-//! gated on the mesh loop; healthy-run mark) and the LED task, (12) the mesh loop.
+//! its interrupt executor, (10) BLE (companion) or the network (observer, feature `wifi`), (11)
+//! the board task (takes the watchdog over, gated on the mesh loop; healthy-run mark) and the LED
+//! task, (12) the mesh loop.
 
 #![no_std]
 #![deny(unsafe_code)]
@@ -29,6 +30,8 @@ use trouble_host as _;
 pub mod board;
 pub mod boards;
 pub mod chip;
+#[cfg(feature = "wifi")]
+pub mod net;
 pub mod pure;
 
 use em_app::ble::{BleParams, BleShared, ble_params};
@@ -70,10 +73,12 @@ use pure::reset::{REASON_LEN, reset_reason_text_por};
 pub use em_app::PortRadio;
 pub use em_app::ble::BleLink;
 pub use em_app::link::{MultiLink, USB, UsbConsole, UsbLink};
+pub use em_app::uplink::StaticUplink;
 pub use embermesh::link::NullLink;
 pub use embermesh::role::{Driver, RoleKind};
 pub use embermesh::roles::companion::CompanionRole;
 pub use embermesh::roles::kiss::KissRole;
+pub use embermesh::roles::observer::ObserverRole;
 pub use embermesh::roles::repeater::RepeaterRole;
 pub use embermesh::roles::room::RoomServerRole;
 pub use embermesh::roles::sensor::SensorRole;
@@ -110,6 +115,8 @@ pub type RoomServerRoleT = RoomServerRole<PortRadio>;
 pub type SensorRoleT = SensorRole<PortRadio>;
 /// The KISS modem role.
 pub type KissRoleT = KissRole<PortRadio>;
+/// The observer role: receive only, every reception published over the WiFi/MQTT uplink.
+pub type ObserverRoleT = ObserverRole<PortRadio, StaticUplink>;
 /// The store: `/lfs` only (no external flash on these boards).
 pub type Store = em_app::LfsStore<chip::flash::LfsRegion, em_app::storage::device::NoExt>;
 
@@ -212,6 +219,7 @@ fn role_label(kind: RoleKind) -> &'static str {
         RoleKind::RoomServer => "Room server",
         RoleKind::Sensor => "Sensor",
         RoleKind::KissModem => "KISS modem",
+        RoleKind::Observer => "Observer",
     }
 }
 
@@ -237,7 +245,9 @@ macro_rules! spawn {
 pub fn usb_mode(kind: RoleKind) -> UsbMode {
     match kind {
         RoleKind::KissModem => UsbMode::Raw,
-        RoleKind::Repeater | RoleKind::RoomServer | RoleKind::Sensor => UsbMode::Console,
+        RoleKind::Repeater | RoleKind::RoomServer | RoleKind::Sensor | RoleKind::Observer => {
+            UsbMode::Console
+        }
         RoleKind::Companion => UsbMode::Companion,
     }
 }
@@ -532,6 +542,8 @@ fn cli_caps(kind: RoleKind, spec: &BoardSpec) -> CliCaps {
             RoleKind::Companion => CliRole::Companion,
             RoleKind::RoomServer => CliRole::RoomServer,
             RoleKind::Sensor => CliRole::Sensor,
+            // The observer has its own CLI; the caps are unused.
+            RoleKind::Observer => CliRole::Repeater,
             // The KISS modem has no CLI; the caps are unused.
             RoleKind::KissModem => CliRole::Repeater,
         },
@@ -578,6 +590,10 @@ where
         rng,
         adc1,
         bt,
+        // The observer's network side; started by the observer images only.
+        wifi,
+        sha,
+        rsa,
         usb,
         timg0: _,
         timg1,
@@ -747,6 +763,14 @@ where
     };
     #[cfg(feature = "dev-stats")]
     chip::entropy_probe::log("after the BLE controller start");
+    // (10) The network, observer only. Failure leaves the observer receiving without an uplink.
+    #[cfg(feature = "wifi")]
+    if Ro::KIND == RoleKind::Observer {
+        start_net(spawner, net::NetParts { wifi, sha, rsa });
+        feed(&mut dog);
+    }
+    #[cfg(not(feature = "wifi"))]
+    let _ = (wifi, sha, rsa);
 
     // (11) The board task and the LED task. `leds_disabled` keeps the LEDs dark from boot.
     board::LEDS_OFF.store(
@@ -784,8 +808,26 @@ fn start_ble(spawner: Spawner, bt: BT<'static>, prefs: &NodePrefs) -> Option<&'s
     }
 }
 
+/// Starts the observer's network side: the WiFi station, TCP/IP, TLS and the MQTT session. TLS
+/// takes a key-grade handle of the TRNG (its startup test runs again here); SNTP's nonces take
+/// the tested one.
+#[cfg(feature = "wifi")]
+fn start_net(spawner: Spawner, parts: net::NetParts) {
+    let tls_rng = match RNG.confirm() {
+        Ok(r) => r,
+        Err(e) => {
+            error!("net: entropy source rejected: {e:?}; no uplink");
+            return;
+        }
+    };
+    match net::start(spawner, parts, tls_rng, RNG.tested_rng()) {
+        Ok(()) => info!("net: started, heap {} bytes free", esp_alloc::HEAP.free()),
+        Err(e) => error!("net: {e}; no uplink"),
+    }
+}
+
 /// Declares the firmware entry point of a binary: `firmware!(BoardType, Companion)`, `Repeater`,
-/// `RoomServer`, `Sensor` or `Kiss`.
+/// `RoomServer`, `Sensor`, `Kiss` or `Observer` (needs feature `wifi`).
 ///
 /// Emits the ESP-IDF app descriptor (the bootloader checks it), the heap, the zero-initialised
 /// role static, the executor and the main task.
@@ -795,6 +837,7 @@ macro_rules! firmware {
         $crate::__firmware!(
             $board,
             $crate::CompanionRoleT,
+            <$crate::CompanionRoleT>::blank($crate::PortRadio),
             $crate::RoleKind::Companion,
             $crate::MultiLink::new($crate::UsbLink(&$crate::USB), $crate::BleLink(&$crate::BLE)),
             // BLE controller allocations come from the heap: 72 KiB on top of the reclaimed
@@ -808,6 +851,7 @@ macro_rules! firmware {
         $crate::__firmware!(
             $board,
             $crate::RepeaterRoleT,
+            <$crate::RepeaterRoleT>::blank($crate::PortRadio),
             $crate::RoleKind::Repeater,
             $crate::NullLink,
             {}
@@ -817,6 +861,7 @@ macro_rules! firmware {
         $crate::__firmware!(
             $board,
             $crate::RoomServerRoleT,
+            <$crate::RoomServerRoleT>::blank($crate::PortRadio),
             $crate::RoleKind::RoomServer,
             $crate::NullLink,
             {}
@@ -826,6 +871,7 @@ macro_rules! firmware {
         $crate::__firmware!(
             $board,
             $crate::SensorRoleT,
+            <$crate::SensorRoleT>::blank($crate::PortRadio),
             $crate::RoleKind::Sensor,
             $crate::NullLink,
             {}
@@ -835,25 +881,38 @@ macro_rules! firmware {
         $crate::__firmware!(
             $board,
             $crate::KissRoleT,
+            <$crate::KissRoleT>::blank($crate::PortRadio),
             $crate::RoleKind::KissModem,
             $crate::NullLink,
             {}
         );
     };
+    ($board:ty, Observer) => {
+        $crate::__firmware!(
+            $board,
+            $crate::ObserverRoleT,
+            <$crate::ObserverRoleT>::blank($crate::PortRadio, $crate::StaticUplink),
+            $crate::RoleKind::Observer,
+            $crate::NullLink,
+            // The WiFi driver and MbedTLS allocate from the heap: 112 KiB on top of the reclaimed
+            // RAM (the WiFi driver takes 50 to 80 KiB, a TLS handshake 40 to 50 KiB more).
+            {
+                $crate::reexport::esp_alloc::heap_allocator!(size: 112 * 1024);
+            }
+        );
+    };
 }
 
-/// The shared body of [`firmware!`]. `$extra_heap` adds the role's heap on top of the 64 KiB of
-/// reclaimed bootloader RAM (`{}` for none).
+/// The shared body of [`firmware!`]. `$blank` is the role's zero-initialised value; `$extra_heap`
+/// adds the role's heap on top of the 64 KiB of reclaimed bootloader RAM (`{}` for none).
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __firmware {
-    ($board:ty, $role:ty, $kind:expr, $link:expr, $extra_heap:block) => {
+    ($board:ty, $role:ty, $blank:expr, $kind:expr, $link:expr, $extra_heap:block) => {
         $crate::reexport::esp_bootloader_esp_idf::esp_app_desc!();
 
         static ROLE: $crate::reexport::ConstStaticCell<$crate::Driver<$role>> =
-            $crate::reexport::ConstStaticCell::new($crate::Driver::new(<$role>::blank(
-                $crate::PortRadio,
-            )));
+            $crate::reexport::ConstStaticCell::new($crate::Driver::new($blank));
 
         #[::embassy_executor::task]
         async fn main_task(

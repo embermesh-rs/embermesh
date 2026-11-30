@@ -80,6 +80,21 @@ test = false
 bench = false
 required-features = ["esp32s3"]
 
+# The observer images need the WiFi station and the TCP/IP stack (feature `wifi`).
+[[bin]]
+name = "xiao_esp32s3_observer"
+path = "src/bin/xiao_esp32s3_observer.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "wifi"]
+
+[[bin]]
+name = "rak3112_observer"
+path = "src/bin/rak3112_observer.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "wifi"]
+
 # Dev only, not shipped: hardware bring-up (reset reason, heap, USB-Serial-JTAG log; with feature
 # `bringup-rak3112` it also blinks the RAK3112 TX LED).
 [[bin]]
@@ -97,6 +112,15 @@ path = "src/bin/chiptest_esp.rs"
 test = false
 bench = false
 required-features = ["esp32s3"]
+
+# Dev only, not shipped: the WiFi, TCP/IP, SNTP and TLS spike (WiFi credentials and the broker
+# come from build-time environment variables; see the file).
+[[bin]]
+name = "net_spike_esp"
+path = "src/bin/net_spike_esp.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "wifi", "net-spike"]
 
 # Dev only, not shipped: RAK3112 radio bring-up on the lab channel (probe, RX, one TX).
 [[bin]]
@@ -135,6 +159,17 @@ dev-stats = []
 fault-test = []
 # `bringup_esp` only: blink the RAK3112 TX LED (GPIO46). Never in a node image.
 bringup-rak3112 = []
+# The WiFi station, the TCP/IP stack, SNTP and TLS (`net`): the observer images.
+wifi = [
+    "esp-radio/wifi",
+    "dep:embassy-net",
+    "dep:mbedtls-rs",
+    "dep:mbedtls-rs-sys-esp",
+    "dep:rand_core",
+]
+# `net_spike_esp` only (needs `wifi` and the spike's build-time environment; turns on the heap
+# peak counter and the entropy-setup probe). Never in a node image.
+net-spike = ["esp-alloc/internal-heap-stats", "dev-stats"]
 # `radio_test_esp` only (needs `EM_TEST_RADIO`): the dev radio bring-up image. Never in a node image.
 radio-test = []
 
@@ -168,6 +203,23 @@ esp-println = { version = "=0.18.0", default-features = false, features = ["log-
 esp-radio = { version = "=1.0.0-beta.1", features = ["ble", "unstable", "esp-alloc"] }
 esp-rtos = { version = "=0.4.0", features = ["embassy", "esp-radio", "esp-alloc"] }
 esp-storage = { version = "=0.10.0" }
+# Feature `wifi`: the TCP/IP stack over the WiFi station (DHCP, DNS, TCP; UDP for SNTP).
+embassy-net = { version = "=0.9.1", optional = true, default-features = false, features = [
+    "proto-ipv4",
+    "medium-ethernet",
+    "dhcpv4",
+    "dns",
+    "tcp",
+    "udp",
+] }
+# Feature `wifi`: TLS 1.2 to the MQTT broker. The default `tls` profile links the prebuilt MbedTLS
+# (no C toolchain at build time); it has TLS 1.2, ECDHE-ECDSA/RSA with AES-128-GCM, P-256/P-384
+# and SHA-384.
+mbedtls-rs = { version = "=0.4.0", optional = true }
+# Feature `wifi`: the SHA and RSA accelerators behind MbedTLS's hooks.
+mbedtls-rs-sys-esp = { version = "=0.1.0", optional = true, features = ["esp32s3", "esp-hal"] }
+# Feature `wifi`: the RNG traits MbedTLS takes (the adapter over the tested TRNG).
+rand_core = { version = "0.10.1", optional = true, default-features = false }
 # The vendored copy. ESP has no P-256 assembly backend, so LESC uses RustCrypto `p256`.
 # `host-rng-seed`: the pairing CSPRNG seed also takes a value from the tested TRNG, not only the
 # controller blob's `LE_Rand` (see its PATCHES.md).
