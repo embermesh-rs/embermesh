@@ -11,9 +11,11 @@ usage: cargo xtask <command>
             [--target-kib N] [--fail-kib N]
   list
   flash <board> <role> [--dev] [--serial <SERIAL>]
+  flash xiao54 --image <elf> [--serial <SERIAL>]
   backup <board> [--serial <SERIAL>] <dir>
   restore <board> [--serial <SERIAL>] <dir> [--app backup|none|<role> | --image <file>]
-          [--data-only] [--safety-backup <dir>]
+          [--data-only] [--safety-backup <dir>]     (--app, --image, --data-only and
+          --safety-backup are nRF52840 options: not available yet)
   recover <board> [--serial <SERIAL>] <dir> [--restore-full | --stock-hex]
 
 boards: xiao-nrf52840 (xiao), heltec-t1 (t1), rak3401-1w (rak), lilygo-techo (techo),
@@ -41,6 +43,8 @@ pub enum Command {
     List,
     /// Flash one image.
     Flash(FlashArgs),
+    /// Flash an ELF given by path.
+    FlashImage(FlashImageArgs),
     /// Back up, restore or recover a board.
     Backup(crate::backup::args::BackupCommand),
     /// Print usage.
@@ -77,6 +81,17 @@ pub struct FlashArgs {
     /// Flash the `-dev` variant (nRF54L15).
     pub dev: bool,
     /// Board serial (nRF52840) or probe selector (nRF54L15).
+    pub serial: Option<String>,
+}
+
+/// Arguments of `flash <board> --image <file>`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FlashImageArgs {
+    /// The board.
+    pub board: Board,
+    /// The ELF to flash.
+    pub elf: std::path::PathBuf,
+    /// Probe selector (nRF54L15).
     pub serial: Option<String>,
 }
 
@@ -187,14 +202,32 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
 }
 
 fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
-    let (mut dev, mut serial, mut positional) = (false, None, Vec::new());
+    let (mut dev, mut serial, mut positional, mut file) = (false, None, Vec::new(), None);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--dev" => dev = true,
+            "--image" => file = Some(it.next().ok_or("--image needs a file")?),
             "--serial" => serial = Some(it.next().ok_or("--serial needs a value")?),
             s if s.starts_with("--") => return Err(format!("unknown option `{s}`")),
             _ => positional.push(a),
         }
+    }
+    if let Some(file) = file {
+        let [board] = positional.as_slice() else {
+            return Err("usage: flash <board> --image <elf>".into());
+        };
+        if dev {
+            return Err("--dev goes with <board> <role>, not with --image".into());
+        }
+        if file.starts_with('-') {
+            return Err("file name must not start with '-'".into());
+        }
+        let board = Board::parse(board).ok_or_else(|| format!("unknown board `{board}`"))?;
+        return Ok(Command::FlashImage(FlashImageArgs {
+            board,
+            elf: file.into(),
+            serial,
+        }));
     }
     let [board, role] = positional.as_slice() else {
         return Err("flash needs <board> <role>".into());
@@ -221,6 +254,35 @@ mod tests {
     fn empty_and_help() {
         assert_eq!(p(""), Ok(Command::Help));
         assert_eq!(p("--help"), Ok(Command::Help));
+    }
+
+    #[test]
+    fn flash_image_takes_a_board_and_an_elf() {
+        assert_eq!(
+            p("flash xiao54 --image a.elf --serial 2886:0066:0123ABCD"),
+            Ok(Command::FlashImage(FlashImageArgs {
+                board: Board::Xiao54,
+                elf: "a.elf".into(),
+                serial: Some("2886:0066:0123ABCD".into()),
+            }))
+        );
+        assert!(
+            p("flash xiao54 --image")
+                .unwrap_err()
+                .contains("needs a file")
+        );
+        assert!(p("flash xiao54 companion --image a.elf").is_err());
+        assert!(
+            p("flash xiao54 --image a.elf --dev")
+                .unwrap_err()
+                .contains("--dev")
+        );
+        assert!(
+            p("flash bogus --image a.elf")
+                .unwrap_err()
+                .contains("unknown board")
+        );
+        assert!(p("flash xiao54 --image -x").unwrap_err().contains("-"));
     }
 
     #[test]

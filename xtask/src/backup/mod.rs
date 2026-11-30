@@ -34,7 +34,16 @@ pub fn run(root: &Path, cmd: &BackupCommand) -> Result<()> {
             "{verb} for {board} is not implemented yet"
         )));
     }
-    debug_assert_eq!(board, Board::Xiao54);
+    // Only a chip with a backend gets past here, whatever `implemented` says.
+    match layout(board).chip {
+        layout::NRF54L15 => run_nrf54(root, board, cmd),
+        chip => Err(Error::from(format!(
+            "{verb} for {board} ({chip}) has no backend"
+        ))),
+    }
+}
+
+fn run_nrf54(root: &Path, board: Board, cmd: &BackupCommand) -> Result<()> {
     if let BackupCommand::Restore { opts, .. } = cmd {
         check_restore_opts(board, opts)?;
     }
@@ -45,6 +54,20 @@ pub fn run(root: &Path, cmd: &BackupCommand) -> Result<()> {
         BackupCommand::Recover {
             serial, dir, image, ..
         } => nrf54::run_recover(root, serial.as_deref(), dir, *image),
+    }
+}
+
+/// Flashes the ELF `elf` to `board` through its backend (`flash <board> --image <elf>`, and the
+/// built images of the nRF54L15).
+pub fn flash_elf(root: &Path, board: Board, elf: &Path, serial: Option<&str>) -> Result<()> {
+    match layout(board).chip {
+        layout::NRF54L15 => {
+            safety::install_signal_cleanup()?;
+            nrf54::run_flash(root, serial, elf)
+        }
+        _ => Err(Error::from(format!(
+            "flash --image for {board} is not implemented yet"
+        ))),
     }
 }
 
@@ -81,6 +104,16 @@ mod tests {
                     .to_string();
                 assert!(e.contains("not implemented yet"), "{sub} {board}: {e}");
             }
+        }
+    }
+
+    #[test]
+    fn flash_image_for_an_nrf52_board_says_so() {
+        for board in [Board::Xiao, Board::HeltecT1, Board::Rak3401, Board::Techo] {
+            let e = flash_elf(Path::new("/"), board, Path::new("a.elf"), None)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("not implemented yet"), "{board}: {e}");
         }
     }
 

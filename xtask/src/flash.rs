@@ -2,7 +2,7 @@
 //!
 //! nRF52840 boards take a UF2 file on the bootloader's mass-storage drive; the drive is found by
 //! the board serial under `/dev/disk/by-id`, never by a `/dev/sdX` or `/dev/ttyACMn` name. The
-//! nRF54L15 goes through `fw-nrf/tools/nrf54-flash.sh`. Nothing but the UF2 is written.
+//! nRF54L15 is flashed over SWD by `backup::flash_elf`. Nothing but the image is written.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -250,19 +250,7 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
                     "`{probe}` is not a probe selector; want VID:PID:SERIAL (hex:hex:alphanumeric)"
                 )));
             }
-            run(Command::new("python3")
-                .arg("-I")
-                .arg(root.join("fw-nrf/tools/elf-guard.py"))
-                .arg(&elf))
-            .map_err(|e| Error::from(format!("elf-guard refused {}: {e}", elf.display())))?;
-            let mut c = Command::new("bash");
-            c.args(["--noprofile", "--norc"])
-                .arg(root.join("fw-nrf/tools/nrf54-flash.sh"))
-                .arg(&elf);
-            if let Some(probe) = &args.serial {
-                c.env("NRF54_PROBE", probe);
-            }
-            run(&mut c)
+            crate::backup::flash_elf(root, img.board, &elf, args.serial.as_deref())
         }
         Chip::Nrf52840 => flash_uf2(root, &out_dir.join(format!("{stem}.uf2")), img.base, args),
     }

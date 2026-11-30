@@ -97,6 +97,13 @@ fn plan(extras: &[&'static Image], only: &[String]) -> Result<Vec<(&'static Imag
     let mut steps = Vec::new();
     let shipped = |chip| IMAGES.iter().filter(move |i| i.shipped && i.chip == chip);
     steps.extend(shipped(Chip::Nrf52840).map(|i| (i, false)));
+    // Tool images (the backup server), always built so a backup can flash them.
+    steps.extend(
+        IMAGES
+            .iter()
+            .filter(|i| i.chip == Chip::Nrf52840 && i.role.is_tool())
+            .map(|i| (i, false)),
+    );
     // Debug-only images, nRF52 first in the order asked for, then the nRF54 ones.
     steps.extend(
         extras
@@ -195,7 +202,13 @@ fn list_text() -> String {
             i.chip.feature(),
             i.base,
             target,
-            if i.shipped { "shipped" } else { "debug" },
+            if i.shipped {
+                "shipped"
+            } else if i.role.is_tool() {
+                "tool"
+            } else {
+                "debug"
+            },
             i.features
                 .iter()
                 .map(|f| f.name())
@@ -212,6 +225,9 @@ fn dispatch() -> Result<()> {
         cli::Command::List => write_text(std::io::stdout().lock(), &list_text())?,
         cli::Command::Build(args) => build(&args)?,
         cli::Command::Flash(args) => flash::flash(&root(), &args)?,
+        cli::Command::FlashImage(a) => {
+            backup::flash_elf(&root(), a.board, &a.elf, a.serial.as_deref())?;
+        }
         cli::Command::Backup(cmd) => backup::run(&root(), &cmd)?,
     }
     Ok(())
@@ -235,19 +251,25 @@ mod tests {
     #[test]
     fn plan_all_is_the_shipped_set_in_order() {
         let steps = plan(&[], &[]).unwrap();
-        assert_eq!(steps.len(), 17 + 5 + 5);
+        assert_eq!(steps.len(), 17 + 4 + 5 + 5);
         assert_eq!(steps[0].0.bin, "xiao_nrf52840_repeater");
         assert!(
             steps[..17]
                 .iter()
-                .all(|(i, d)| i.chip == Chip::Nrf52840 && !d)
+                .all(|(i, d)| i.chip == Chip::Nrf52840 && i.shipped && !d)
+        );
+        // The four maint tool images follow the shipped nRF52840 images.
+        assert!(
+            steps[17..21]
+                .iter()
+                .all(|(i, d)| i.chip == Chip::Nrf52840 && i.role == table::Role::Maint && !d)
         );
         assert!(
-            steps[17..22]
+            steps[21..26]
                 .iter()
                 .all(|(i, d)| i.chip == Chip::Nrf54l15 && !d)
         );
-        assert!(steps[22..].iter().all(|(_, d)| *d));
+        assert!(steps[26..].iter().all(|(_, d)| *d));
     }
 
     #[test]
@@ -258,10 +280,10 @@ mod tests {
             table::find(Board::Xiao54, Role::Bringup).unwrap(),
         ];
         let steps = plan(&extras, &[]).unwrap();
-        assert_eq!(steps.len(), 17 + 1 + 5 + 5 + 2);
-        assert_eq!(steps[17].0.bin, "p256_selftest");
-        assert_eq!(steps[17].0.chip, Chip::Nrf52840);
-        let tail: Vec<_> = steps[28..].iter().map(|(i, d)| (i.bin, *d)).collect();
+        assert_eq!(steps.len(), 17 + 4 + 1 + 5 + 5 + 2);
+        assert_eq!(steps[21].0.bin, "p256_selftest");
+        assert_eq!(steps[21].0.chip, Chip::Nrf52840);
+        let tail: Vec<_> = steps[32..].iter().map(|(i, d)| (i.bin, *d)).collect();
         assert_eq!(tail, [("bringup_nrf54", true), ("p256_selftest", true)]);
     }
 

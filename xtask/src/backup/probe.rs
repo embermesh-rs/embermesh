@@ -86,6 +86,8 @@ pub fn program_from(test: Option<&str>, probe_rs: Option<&OsStr>) -> OsString {
 /// How a download reads its file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
+    /// ELF (the default).
+    Elf,
     /// Intel HEX.
     Hex,
     /// Raw binary at a base address.
@@ -197,6 +199,7 @@ impl Probe {
     pub fn download_args(&self, fmt: Format, file: &Path) -> Vec<OsString> {
         let mut extra: Vec<OsString> = Vec::new();
         match fmt {
+            Format::Elf => {}
             Format::Hex => extra.extend(["--binary-format".into(), "hex".into()]),
             Format::Bin(base) => extra.extend([
                 "--binary-format".into(),
@@ -392,6 +395,8 @@ mod tests {
         );
         let h = p.download_args(Format::Hex, Path::new("s.hex"));
         assert_eq!(&h[6..], ["--binary-format", "hex", "--verify", "s.hex"]);
+        let e = p.download_args(Format::Elf, Path::new("i.elf"));
+        assert_eq!(&e[6..], ["--verify", "i.elf"]);
         assert!(Probe::new("probe-rs", "nope", "nRF54L15").is_err());
         assert!(
             !Probe::new("/x/stub", P, "nRF54L15")

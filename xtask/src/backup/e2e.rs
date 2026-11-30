@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use super::args::RecoverImage;
 use super::layout::{Layout, layout};
 use super::manifest::{BOARD_FILE, MANIFEST, board_text, make_manifest, verify_manifest};
-use super::nrf54::{backup, recover, restore};
+use super::nrf54::{backup, flash, recover, restore};
 use super::probe::Probe;
 use super::safety::{GitState, git_state, write_private};
 use crate::Result;
@@ -434,4 +434,60 @@ fn a_backup_without_board_txt_is_a_legacy_xiao54_backup() {
     // A matching board.txt is accepted too.
     with_board_file(&bk, &board_text(xl()));
     restore(&rig.probe, &bk, 0).unwrap();
+}
+
+/// A 32-bit ARM ELF with one load segment of four bytes at `at`.
+fn elf(at: u32) -> Vec<u8> {
+    let mut e = Vec::new();
+    e.extend_from_slice(b"\x7fELF\x01\x01\x01\0\0\0\0\0\0\0\0\0");
+    for v in [2u16, 40] {
+        e.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [1u32, at | 1, 52, 0, 0] {
+        e.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [52u16, 32, 1, 40, 0, 0] {
+        e.extend_from_slice(&v.to_le_bytes());
+    }
+    // p_type LOAD, offset 84, vaddr, paddr, filesz 4, memsz 4, flags RX, align 4
+    for v in [1u32, 84, at, at, 4, 4, 5, 4] {
+        e.extend_from_slice(&v.to_le_bytes());
+    }
+    e.extend_from_slice(&[1, 2, 3, 4]);
+    e
+}
+
+#[test]
+fn flash_guards_downloads_clears_the_marker_and_checks_attach() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let rig = Rig::new("flash");
+    let img = rig.dir.join("app.elf");
+    fs::write(&img, elf(0x1000)).unwrap();
+    flash(&rig.probe, root, &img, 0).unwrap();
+    assert_eq!(
+        rig.kinds(),
+        ["list", "download", "write", "write", "reset", "read"]
+    );
+    let c = rig.calls();
+    assert!(!c[1].iter().any(|a| a == "--binary-format"));
+    assert!(c[1].contains(&"--verify".to_owned()));
+    assert_eq!(rig.downloaded("image.elf"), fs::read(&img).unwrap());
+    assert!(c.iter().all(|c| c[0] != "erase"));
+    assert_eq!(c[2][6..], ["b32", "0x5010E504", "0"]);
+    assert_eq!(c[3][6..], ["b32", "0x20039FEC", "0"]);
+}
+
+#[test]
+fn flash_refuses_an_elf_outside_the_app_window_before_any_probe_command() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let rig = Rig::new("flash-bad");
+    for at in [0x14A000, 0x00FF_D000] {
+        let img = rig.dir.join("bad.elf");
+        fs::write(&img, elf(at)).unwrap();
+        let e = err(flash(&rig.probe, root, &img, 0));
+        assert!(e.contains("elf-guard refused"), "{e}");
+    }
+    let missing = rig.dir.join("none.elf");
+    assert!(err(flash(&rig.probe, root, missing.as_path(), 0)).contains("no such file"));
+    assert!(rig.calls().is_empty());
 }

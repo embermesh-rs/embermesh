@@ -31,6 +31,9 @@ pub struct FileSpec {
     pub size: Option<u32>,
 }
 
+/// The chip name of the nRF54L15 boards, in `board.txt` and for probe-rs.
+pub const NRF54L15: &str = "nRF54L15";
+
 /// The backup layout of one board.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
@@ -84,7 +87,7 @@ const EXT_LEN: u32 = 0x20_0000;
 
 const XIAO54: Layout = Layout {
     board: Board::Xiao54,
-    chip: "nRF54L15",
+    chip: NRF54L15,
     files: &[
         spec("lfs.bin", Space::Rram, 0x14E000, 0x17000),
         spec("bond.bin", Space::Rram, 0x14A000, 0x4000),

@@ -122,7 +122,8 @@ impl fmt::Display for Board {
     }
 }
 
-/// What an image does. The first five are shipped roles; the last two are bring-up tests.
+/// What an image does. The first five are shipped roles; `Maint` is a tool image; the last two
+/// are bring-up tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
     /// Companion radio.
@@ -135,6 +136,8 @@ pub enum Role {
     Sensor,
     /// KISS modem.
     Kiss,
+    /// The backup and restore server: a tool image flashed in place of a node, never a node.
+    Maint,
     /// Hardware bring-up image.
     Bringup,
     /// On-target P-256 known-answer test.
@@ -142,12 +145,13 @@ pub enum Role {
 }
 
 impl Role {
-    const ALL: [Role; 7] = [
+    const ALL: [Role; 8] = [
         Role::Companion,
         Role::Repeater,
         Role::RoomServer,
         Role::Sensor,
         Role::Kiss,
+        Role::Maint,
         Role::Bringup,
         Role::P256Selftest,
     ];
@@ -160,6 +164,7 @@ impl Role {
             Role::RoomServer => "room-server",
             Role::Sensor => "sensor",
             Role::Kiss => "kiss",
+            Role::Maint => "maint",
             Role::Bringup => "bringup",
             Role::P256Selftest => "p256-selftest",
         }
@@ -174,6 +179,12 @@ impl Role {
     /// Bring-up and self-test roles are never shipped and keep their own log set.
     pub const fn is_dev(self) -> bool {
         matches!(self, Role::Bringup | Role::P256Selftest)
+    }
+
+    /// Tool images are built with the nRF52840 set but are not node firmware: they are never
+    /// counted as shipped nodes, and the flash tooling names them as tools.
+    pub const fn is_tool(self) -> bool {
+        matches!(self, Role::Maint)
     }
 
     /// Free RAM (KiB) wanted between the statics and the stack; 0 for none.
@@ -245,7 +256,7 @@ pub struct Image {
     pub base: u32,
     /// Flash size (KiB) above which the build warns; 0 for no target.
     pub target_kib: u32,
-    /// Whether the image is shipped; debug-only images are never published.
+    /// Whether the image is a shipped node image; debug-only and tool images are not.
     pub shipped: bool,
 }
 
@@ -269,7 +280,7 @@ const fn img(
         features,
         base,
         target_kib,
-        shipped: !role.is_dev(),
+        shipped: !role.is_dev() && !role.is_tool(),
     }
 }
 
@@ -277,12 +288,12 @@ const XIAO_BASE: u32 = 0x27000;
 const S140V6_BASE: u32 = 0x26000;
 
 use Board::{HeltecT1, Rak3401, Techo, Xiao, Xiao54};
-use Role::{Bringup, Companion, Kiss, P256Selftest, Repeater, RoomServer, Sensor};
+use Role::{Bringup, Companion, Kiss, Maint, P256Selftest, Repeater, RoomServer, Sensor};
 
 const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::Epd, Feature::Gps];
 
 /// Every image, in build order. Each image is its own cargo invocation.
-pub const IMAGES: [Image; 26] = [
+pub const IMAGES: [Image; 30] = [
     img(
         Xiao,
         Repeater,
@@ -411,6 +422,25 @@ pub const IMAGES: [Image; 26] = [
         &[Feature::Qspi],
         S140V6_BASE,
         240,
+    ),
+    // Tool images: the backup and restore server, one per nRF52840 board. Warn-only size gate.
+    img(
+        Xiao,
+        Maint,
+        "xiao_nrf52840_maint",
+        &[Feature::Qspi],
+        XIAO_BASE,
+        48,
+    ),
+    img(HeltecT1, Maint, "heltec_t1_maint", &[], S140V6_BASE, 48),
+    img(Rak3401, Maint, "rak3401_1w_maint", &[], S140V6_BASE, 48),
+    img(
+        Techo,
+        Maint,
+        "lilygo_techo_maint",
+        &[Feature::Qspi],
+        S140V6_BASE,
+        48,
     ),
     img(Xiao, Bringup, "bringup", &[Feature::Qspi], XIAO_BASE, 0),
     img(
@@ -560,10 +590,26 @@ mod tests {
     }
 
     #[test]
-    fn debug_only_rows_are_not_shipped() {
+    fn debug_only_and_tool_rows_are_not_shipped() {
         for i in &IMAGES {
-            assert_eq!(i.shipped, !i.role.is_dev(), "{}", i.bin);
+            assert_eq!(
+                i.shipped,
+                !i.role.is_dev() && !i.role.is_tool(),
+                "{}",
+                i.bin
+            );
         }
+    }
+
+    #[test]
+    fn every_nrf52_board_has_a_maint_tool_image() {
+        for b in [Board::Xiao, Board::HeltecT1, Board::Rak3401, Board::Techo] {
+            let i = find(b, Role::Maint).unwrap_or_else(|| panic!("{b} has no maint image"));
+            assert!(!i.shipped && i.chip == Chip::Nrf52840, "{}", i.bin);
+            assert!(i.bin.ends_with("_maint"), "{}", i.bin);
+        }
+        assert!(find(Board::Xiao54, Role::Maint).is_none());
+        assert_eq!(Role::parse("maint"), Some(Role::Maint));
     }
 
     #[test]
@@ -576,6 +622,7 @@ mod tests {
                 Role::Repeater => 450,
                 Role::RoomServer | Role::Sensor => 360,
                 Role::Kiss => 240,
+                Role::Maint => 48,
                 Role::Bringup | Role::P256Selftest => 0,
             };
             assert_eq!(i.target_kib, want, "{}", i.bin);
@@ -599,6 +646,7 @@ mod tests {
                 Role::Repeater => (450, 64),
                 Role::RoomServer | Role::Sensor => (360, 64),
                 Role::Kiss => (240, 64),
+                Role::Maint => (48, 64),
                 Role::Bringup | Role::P256Selftest => (0, 0),
             };
             let target = match i.bin {

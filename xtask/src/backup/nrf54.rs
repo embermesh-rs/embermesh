@@ -71,6 +71,13 @@ pub fn run_backup(serial: Option<&str>, dir: &Path) -> Result<()> {
     )
 }
 
+/// Flashes `elf` on the probe named by `serial`, then checks that the target still attaches.
+pub fn run_flash(root: &Path, serial: Option<&str>, elf: &Path) -> Result<()> {
+    let probe = probe_for(serial)?;
+    let wait = attach_wait(std::env::var("NRF54_ATTACH_WAIT_S").ok().as_deref())?;
+    flash(&probe, root, elf, wait)
+}
+
 /// Runs `restore` on the probe named by `serial`.
 pub fn run_restore(serial: Option<&str>, dir: &Path) -> Result<()> {
     let probe = probe_for(serial)?;
@@ -191,6 +198,27 @@ fn attach_wait(value: Option<&str>) -> Result<u64> {
 fn clear_boot_marker(probe: &Probe) -> Result<()> {
     probe.write_word(GPREGRET1_ADDR, 0)?;
     probe.write_word(MARKER_ADDR, 0)
+}
+
+/// Flashes an ELF: the image guard checks a private copy, and that same copy is downloaded
+/// (with read-back verify and sector erase only), so nobody can swap the file in between. Then
+/// the leftover boot marker is cleared, the target reset, and the attach check run.
+pub(super) fn flash(probe: &Probe, root: &Path, elf: &Path, wait_s: u64) -> Result<()> {
+    if !elf.is_file() {
+        return Err(Error::from(format!("{}: no such file", elf.display())));
+    }
+    let tmp = PrivateDir::create_in(&std::env::temp_dir(), "xtask-nrf54-")?;
+    let copy = tmp.path().join("image.elf");
+    write_private(&copy, &fs::read(elf)?)?;
+    guard(root, false, &copy)
+        .map_err(|e| Error::from(format!("elf-guard refused {}: {e}", elf.display())))?;
+    probe.check()?;
+    probe.download(Format::Elf, &copy)?;
+    clear_boot_marker(probe)?;
+    probe.reset()?;
+    attach_check(probe, wait_s, "flashed")?;
+    eprintln!("flash ok, attach ok after {wait_s}s");
+    Ok(())
 }
 
 /// Waits `wait_s` seconds after a reset, then reads a word: the target must still be reachable

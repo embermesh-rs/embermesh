@@ -144,7 +144,10 @@ pub fn features(img: &Image, dev: bool, verbose: bool) -> Vec<&'static str> {
     // The nRF54L15  images read their log over RTT and the UART, so a companion keeps the
     // records and the DEBUG level there, as with VERBOSE=1.
     let dev_image = dev || img.dev_only();
-    if verbose || (dev_image && img.role == Role::Companion) {
+    if img.role.is_tool() {
+        // A tool image has no logger; the records are compiled out.
+        f.push("quiet-logs");
+    } else if verbose || (dev_image && img.role == Role::Companion) {
         f.extend(["verbose-logs", "stack-logs"]);
     } else if img.role == Role::Companion {
         f.push("quiet-logs");
