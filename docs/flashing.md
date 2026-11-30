@@ -129,8 +129,9 @@ once on first boot if needed, without an erase, which costs one extra reset.
 ## XIAO nRF54L15 (SWD)
 
 The nRF54L15 has no UF2 bootloader and no USB device. You flash it over SWD with the XIAO's
-on-board debug probe, using `probe-rs` and the `cargo xtask nrf54` commands: `backup`, `flash`,
-`restore` and `recover`. They never write UICR and never use whole-chip erase, except `recover`,
+on-board debug probe, using `probe-rs` and the `cargo xtask` commands `backup`, `flash`,
+`restore` and `recover` (`cargo xtask backup xiao54 <dir>`; `--serial` is the optional probe
+selector). They never write UICR and never use whole-chip erase, except `recover`,
 which is the one command that does (it erases first, on purpose). The shell scripts in
 `fw-nrf/tools/` (`nrf54-backup.sh`, `nrf54-flash.sh`, `nrf54-recover.sh`) do the same and stay as
 the fallback; the examples below show the xtask command first and the script second.
@@ -172,7 +173,7 @@ anything but the installed `probe-rs`.
 ### 1. Back up
 
 ```sh
-cargo xtask nrf54 backup ~/em-backup/xiao54
+cargo xtask backup xiao54 ~/em-backup/xiao54
 # fallback: cd fw-nrf && bash --noprofile --norc tools/nrf54-backup.sh ~/em-backup/xiao54
 ```
 
@@ -185,6 +186,7 @@ writes:
 | `lfs.bin` | The `/lfs` volume at `0x14E000` (92 KiB): identity, prefs, contacts, channels |
 | `bond.bin` | The bond store at `0x14A000` (16 KiB) |
 | `full.bin` | The whole RRAM from `0x0` to `0x165000` |
+| `board.txt` | The board and chip the backup was made for. Restore and recover refuse a backup for another board; a backup without it is accepted as a legacy `xiao54` backup |
 | `.crc` | SHA-256 and size of each file; the recover tool refuses a backup without it |
 
 These files contain the node's private key and BLE keys. The tool makes the files mode 600 and the
@@ -194,15 +196,14 @@ If you want to be able to go back to stock ZephCore, also put ZephCore's `zephyr
 board in the backup directory as `stock.hex`, then list it in the manifest:
 
 ```sh
-python3 -I tools/words2bin.py --make-manifest ~/em-backup/xiao54 lfs.bin bond.bin full.bin stock.hex
+python3 -I tools/words2bin.py --make-manifest ~/em-backup/xiao54 lfs.bin bond.bin full.bin board.txt stock.hex
 ```
 
 ### 2. Flash
 
 ```sh
-cargo xtask nrf54 flash xiao54 repeater        # an image built in fw-nrf/out; add --dev for -dev
-cargo xtask nrf54 flash fw-nrf/out/xiao_nrf54l15_repeater.elf   # or any ELF by path
-# fallback: bash --noprofile --norc tools/nrf54-flash.sh out/xiao_nrf54l15_repeater.elf
+cargo xtask flash xiao54 repeater        # an image built in fw-nrf/out; add --dev for -dev
+# any ELF by path: bash --noprofile --norc tools/nrf54-flash.sh out/xiao_nrf54l15_repeater.elf
 ```
 
 The script:
@@ -240,7 +241,7 @@ bond store and `/lfs`) back at its base address. It checks the manifest first, n
 chip, and never reaches UICR. Use it to go back to what you backed up, for example to stock ZephCore:
 
 ```sh
-cargo xtask nrf54 restore ~/em-backup/xiao54
+cargo xtask restore xiao54 ~/em-backup/xiao54
 ```
 
 It needs `full.bin` listed in the manifest (a `backup` always lists it), reads the image back to
@@ -262,7 +263,7 @@ What it leaves alone, compared with `recover`:
 `recover` puts a node back from a verified backup (the script is `nrf54-recover.sh`):
 
 ```sh
-cargo xtask nrf54 recover --backup ~/em-backup/xiao54 --stock-hex
+cargo xtask recover xiao54 ~/em-backup/xiao54 --stock-hex
 # fallback: bash --noprofile --norc tools/nrf54-recover.sh --backup ~/em-backup/xiao54 --stock-hex
 ```
 

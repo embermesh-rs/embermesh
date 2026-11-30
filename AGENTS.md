@@ -124,9 +124,9 @@ A mistake here can brick a board or flash someone else's.
   and the wrong board has been flashed this way.
 - Only one process may read a serial port at a time. Stop any monitor before you flash or test.
 - Never write the nRF UICR. It can lock a chip permanently.
-- On nRF54L15, use only `cargo xtask nrf54 {backup,flash,restore,recover}` or the scripts
-  `fw-nrf/tools/nrf54-*.sh`. Back up with `cargo xtask nrf54 backup` (`nrf54-backup.sh`) before any
-  erase. `cargo xtask nrf54 recover` (`nrf54-recover.sh`) is the only tool that erases the whole chip;
+- On nRF54L15, use only `cargo xtask {backup,flash,restore,recover} xiao54` or the scripts
+  `fw-nrf/tools/nrf54-*.sh`. Back up with `cargo xtask backup xiao54 <dir>` (`nrf54-backup.sh`) before any
+  erase. `cargo xtask recover xiao54 <dir>` (`nrf54-recover.sh`) is the only tool that erases the whole chip;
   `restore` puts the backup's `full.bin` back without an erase.
 - The nRF54 tools default to the maintainers' probe. That is the default, overridable with
   `NRF54_PROBE`. Set `NRF54_PROBE` to your own probe; do not edit the scripts or the xtask code.
