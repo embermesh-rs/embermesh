@@ -57,6 +57,34 @@ illegal where you are, so it listens but does not transmit.
 | `setperm` | Saved later | Saved at once |
 | Room guest login when the access list is full | Evicts the least-active user | Evicts guests only; refused if none; admins are never evicted |
 
+## Bluetooth services
+
+The companion's GATT attribute table is ZephCore's, handle for handle: GATT with Service Changed
+(1 to 4), GAP with Device Name, Appearance and Peripheral Preferred Connection Parameters (5 to
+11), Device Information (12 to 20), the Nordic UART Service (21 to 26) and, on nRF52840, the
+buttonless DFU service (27 to 34). Properties, permissions and UUIDs are ZephCore's too, so a
+phone's cached handles stay valid when the node moves between ZephCore and EmberMesh. What
+differs:
+
+| Item | ZephCore | EmberMesh |
+|---|---|---|
+| Device Information, Manufacturer Name | `ZephCore` | `EmberMesh` |
+| Device Information, Software Revision | `Zephyr` | `Embassy` |
+| Device Information, Firmware Revision | ZephCore's version, e.g. `1.18.2-zephcore` | EmberMesh's version, e.g. `EmberMesh v1.18.0.1` (what the app's device query shows, in both) |
+| Device Information, Model Number | A separate model string per board | The board name `ver` reports. The same on the T1, T-Echo, XIAO nRF54L15 and XIAO ESP32-S3; ZephCore says `Seeed XIAO nRF52840` (EmberMesh `XIAO nRF52840`) and `RAK3401 1W` (EmberMesh `RAK 3401`) |
+| A phone writes the GAP Device Name (encrypted link) | Becomes the Bluetooth name until the next name change | Answered as accepted, not applied: the name follows the node name |
+| When Service Changed is sent | Bonded, subscribed phone, when ZephCore's layout version number is newer than the one the phone saw | Bonded, subscribed phone, when the table's database hash differs from the one the phone saw |
+
+Both send Service Changed for the whole table, 1 s after the bonded link is encrypted, only to a
+phone that subscribed to it, and store per bond what the phone has seen. EmberMesh keeps that, and
+the phone's Service Changed subscription, in its own bond store (formerly reserved bytes of each
+bond record, so an older EmberMesh image still reads the store). EmberMesh waits 5 s for the
+phone to confirm and disconnects if it does not; after three such timeouts in one boot it treats
+the phone as up to date (ZephCore retries on every reconnect). It saves one phone's Service
+Changed state at most four times per boot; further changes last until the link ends. A phone bonded to an EmberMesh
+image from before this table holds the old handles and never subscribed: refresh its services
+once (see [ota.md](ota.md)).
+
 ## Storage and files
 
 - **Never formats a volume that has data**. ZephCore formats after any failed mount.
@@ -108,9 +136,8 @@ Steps and limits: [ota.md](ota.md). What differs from ZephCore:
 - **`start ota` reply suffixes.** ZephCore replies `Started: http://<address>/update`. EmberMesh
   adds ` (WPA2 key <key>)` when `ota.ap` is `password`, and ` (WARNING: dev build, unsigned updates
   accepted)` on a dev build with an open hotspot.
-- **Buttonless DFU on the nRF52840 companion** uses the same service UUIDs as ZephCore (`0x1530`),
-  but the GATT attribute handles differ, and the service needs a bonded, authenticated link. DFU
-  apps find it by UUID.
+- **Buttonless DFU on the nRF52840 companion** is ZephCore's service (`0x1530`, handles 27 to 34),
+  and needs a bonded, authenticated link, as ZephCore's.
 
 ## Roles
 

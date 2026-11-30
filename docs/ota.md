@@ -70,9 +70,13 @@ Notes:
 - **Connect to AdaDFU by hand if the app hangs.** The DFU app may try to reconnect to the node's
   old address and wait for it. Cancel, scan again, and pick AdaDFU yourself.
 - **Packet receipt notifications.** Set them to a value from 8 to 10 if the app lets you.
-- **Android may need "Refresh services".** A bonded Android phone may cache the node's old service
-  list, because the node has no Service Changed characteristic. In nRF Connect, use "Refresh
-  services" on the node before you start. This may change in a later release.
+- **Stale service lists.** The node's service list (handles) is ZephCore's, and when an update
+  changes it, the node sends Service Changed to a bonded phone that subscribed to it, 1 s after the
+  phone's link is encrypted; the phone then reads the services again. Android does not subscribe
+  by itself: in nRF Connect, enable indications on Service Changed (Generic Attribute service) once
+  and the node remembers it for that bond. A phone bonded to an EmberMesh release from before this
+  service list, or one that never subscribed, may keep the old list: use "Refresh services" in
+  nRF Connect on the node once.
 - **The stock bootloader does not check signatures.** While the node is in DFU mode, anyone in
   Bluetooth range can flash it. Keep the window short: start DFU only when you are ready to send
   the package, and do not leave a node in DFU mode.

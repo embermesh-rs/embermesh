@@ -142,7 +142,7 @@ either slot. It is measured on the `.bin`. The targets:
 
 | Images | Warn target |
 |---|---|
-| companion | 1192 KiB |
+| companion | 1204 KiB |
 | repeater, room server | 872 KiB |
 | sensor, KISS | 436 KiB |
 | observer | 1240 KiB |
