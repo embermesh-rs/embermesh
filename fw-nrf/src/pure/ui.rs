@@ -1915,7 +1915,10 @@ mod tests {
         #[test]
         fn usb_power_changes_the_picture() {
             let l = live();
-            let usb = Live { usb: true, ..live() };
+            let usb = Live {
+                usb: true,
+                ..live()
+            };
             for page in [Page::Messages, Page::Sensors] {
                 assert_ne!(draw(&l, page), draw(&usb, page), "{page:?}");
             }

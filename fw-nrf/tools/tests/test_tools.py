@@ -28,6 +28,7 @@ def load(name, file):
 guard = load("elf_guard", "elf-guard.py")
 w2b = load("words2bin", "words2bin.py")
 chk = load("check_uf2", "check_uf2.py")
+logo = load("logo2rs", "logo2rs.py")
 
 
 def run(script, *args, env=None, cwd=None):
@@ -480,6 +481,57 @@ class CheckUf2(unittest.TestCase):
 
     def test_bad_size(self):
         self.assertIn("multiple of 512", self.check(b"x" * 100))
+
+
+class Logo2Rs(unittest.TestCase):
+    def test_checked_in_logo_art_is_current(self):
+        self.assertEqual(
+            logo.OUT.read_text(), logo.generate(),
+            "fw-nrf/src/pure/logo_art.rs is stale: run python3 -I fw-nrf/tools/logo2rs.py",
+        )
+
+    def test_colour_round_trips_and_keeps_black_exact(self):
+        colour, _ = logo.build()
+        self.assertLessEqual(len(colour["palette"]), 16)
+        self.assertEqual(colour["palette"][0], 0)
+        self.assertEqual(logo.decode_rle4(colour["data"]), colour["index"])
+        self.assertEqual(len(colour["index"]), colour["w"] * colour["h"])
+        # The corners are transparent in the source: exact black, so no box shows on the screen.
+        self.assertEqual(colour["index"][0], 0)
+        self.assertEqual(colour["index"][-1], 0)
+
+    def test_mono_round_trips(self):
+        _, mono = logo.build()
+        self.assertEqual(logo.decode_mono(mono["data"]), mono["bits"])
+        self.assertIn(1, mono["bits"])
+        self.assertIn(0, mono["bits"])
+
+    def test_rle4_splits_runs_longer_than_16(self):
+        idx = [3] * 16 + [5] * 17 + [0]
+        data = logo.encode_rle4(idx)
+        self.assertEqual(data, bytes([0x3F, 0x5F, 0x50, 0x00]))
+        self.assertEqual(logo.decode_rle4(data), idx)
+        self.assertEqual(logo.encode_rle4([]), b"")
+
+    def test_mono_runs_past_255_and_ink_first(self):
+        for bits in ([1, 1, 0], [0] * 255 + [1], [0] * 600, [1] * 256, []):
+            data = logo.encode_mono(bits)
+            self.assertEqual(logo.decode_mono(data), bits, bits[:4])
+        self.assertEqual(logo.encode_mono([1, 1, 0]), bytes([0, 2, 1]))
+        self.assertEqual(logo.encode_mono([0] * 255 + [1]), bytes([255, 1]))
+        self.assertEqual(logo.encode_mono([0] * 256), bytes([255, 0, 1]))
+
+    def test_png_reader_refuses_other_formats(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "x.png"
+            f.write_bytes(b"GIF89a")
+            with self.assertRaises(ValueError):
+                logo.read_png(f)
+            ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+            chunk = struct.pack(">I", len(ihdr)) + b"IHDR" + ihdr + struct.pack(">I", zlib.crc32(b"IHDR" + ihdr))
+            f.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk)
+            with self.assertRaises(ValueError):
+                logo.read_png(f)
 
 
 class Shell(unittest.TestCase):

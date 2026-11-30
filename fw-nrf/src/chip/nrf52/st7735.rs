@@ -5,7 +5,8 @@
 //! ZephCore configures it for the T1 panel (N096-1608TBBIG09-C08), one flush path and nothing
 //! else. The frame buffer is 1 bit per pixel ([`FrameBuf`]); a per tile colour
 //! attribute map gives each pixel its colours; rows are expanded to RGB565 in a 320 byte line
-//! buffer as they are sent.
+//! buffer as they are sent. [`St7735::draw_window`] sends a picture (the splash's logo) the same
+//! way, a row at a time, without the frame buffer.
 
 use embassy_time::Timer;
 use embedded_hal::digital::OutputPin;
@@ -166,33 +167,61 @@ impl<S: SpiBus, O: OutputPin> St7735<S, O> {
         if lo > hi {
             return Ok(());
         }
-        let x0 = u16::from(self.panel.x_offset);
-        let y0 = u16::from(self.panel.y_offset);
-        // Both fit a u16 (`WIDTH` 160, `HEIGHT` 80 plus a u8 offset).
-        let x1 = x0 + WIDTH as u16 - 1;
-        self.command(CASET, &window(x0, x1)).await?;
-        self.command(RASET, &window(y0 + lo as u16, y0 + hi as u16))
-            .await?;
+        let mut y = lo;
+        self.draw_window(0, lo, WIDTH, hi - lo + 1, &mut |line| {
+            if let Some(bits) = fb.row(y) {
+                let attrs = fb.attr_row(y).unwrap_or(&[]);
+                expand_row_attr(bits, attrs, &PALETTE, line);
+            }
+            y += 1;
+        })
+        .await
+    }
+
+    /// Sends a `w` by `h` picture at `(x, y)` straight to the panel, bypassing the frame buffer:
+    /// `row` fills each row's big-endian RGB565 bytes (`2 * w`), top to bottom. The next flush
+    /// of those rows paints over it. A window that does not fit the panel is an error and sends
+    /// nothing.
+    pub async fn draw_window(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        row: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<(), Error> {
+        if w == 0 || h == 0 || x + w > WIDTH || y + h > HEIGHT {
+            return Err(Error);
+        }
+        let x0 = u16::from(self.panel.x_offset) + x as u16;
+        let y0 = u16::from(self.panel.y_offset) + y as u16;
+        // All fit a u16 (checked against `WIDTH` 160 and `HEIGHT` 80 above, plus a u8 offset).
+        self.command(CASET, &window(x0, x0 + w as u16 - 1)).await?;
+        self.command(RASET, &window(y0, y0 + h as u16 - 1)).await?;
 
         self.cs.set_low().map_err(|_| Error)?;
-        let result = self.write_rows(fb, lo, hi).await;
+        let result = self.write_window(w, h, row).await;
         // Deselect even after a failed write.
         let deselect = self.cs.set_high().map_err(|_| Error);
         result.and(deselect)
     }
 
-    /// RAMWR and the pixel stream, with the chip already selected.
-    async fn write_rows(&mut self, fb: &FrameBuf, lo: usize, hi: usize) -> Result<(), Error> {
+    /// RAMWR and `h` rows of `w` pixels from `row`, with the chip already selected. (`row` is a
+    /// trait object so the frame buffer flush and the logo share one copy of this code.)
+    async fn write_window(
+        &mut self,
+        w: usize,
+        h: usize,
+        row: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<(), Error> {
         self.dc.set_low().map_err(|_| Error)?;
         self.spi.write(&[RAMWR]).await.map_err(|_| Error)?;
         self.dc.set_high().map_err(|_| Error)?;
         let mut line = [0u8; RGB_ROW_BYTES];
-        for y in lo..=hi {
-            if let Some(bits) = fb.row(y) {
-                let attrs = fb.attr_row(y).unwrap_or(&[]);
-                expand_row_attr(bits, attrs, &PALETTE, &mut line);
-                self.spi.write(&line).await.map_err(|_| Error)?;
-            }
+        let line = &mut line[..w * 2];
+        for _ in 0..h {
+            row(line);
+            self.spi.write(line).await.map_err(|_| Error)?;
         }
         self.spi.flush().await.map_err(|_| Error)
     }

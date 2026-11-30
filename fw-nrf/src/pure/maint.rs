@@ -337,7 +337,9 @@ mod tests {
         }
 
         fn program(&mut self, r: Region, off: u32, data: &[u8]) -> Result<(), IoError> {
-            assert!(data.len() <= SECTOR_LEN && data.len() % 4 == 0 && off % 4 == 0);
+            assert!(
+                data.len() <= SECTOR_LEN && data.len().is_multiple_of(4) && off.is_multiple_of(4)
+            );
             let s = self.span(r, off, data.len());
             if self.fail_program {
                 return Err(IoError);

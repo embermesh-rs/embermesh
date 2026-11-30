@@ -41,6 +41,7 @@ use crate::chip::st7735::{Error, St7735};
 use crate::pure::blink::msg_flash_allowed;
 use crate::pure::epd_sched::FullSchedule;
 use crate::pure::light::{Cause, Light};
+use crate::pure::logo_art;
 use crate::pure::melody::{self, Note};
 use crate::pure::mono::{FrameBuf, HEIGHT, WIDTH};
 use crate::pure::redraw::Watch;
@@ -78,6 +79,11 @@ trait UiPanel {
 
     /// Brings the panel up and shows `fb` (the splash).
     async fn start(&mut self, fb: &mut FrameBuf) -> Result<(), Error>;
+    /// Sends the splash's colour logo straight to the panel, over what [`start`](Self::start)
+    /// showed (a TFT; an e-paper's logo is in the frame buffer).
+    async fn draw_logo(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
     /// Shows `fb` if it changed since the last call.
     async fn present(&mut self, fb: &mut FrameBuf) -> Result<(), Error>;
     /// Shows the whole of `fb` now (a notice before a halt).
@@ -99,6 +105,22 @@ impl<S: SpiBus, O: embedded_hal::digital::OutputPin> UiPanel for St7735<S, O> {
         self.init().await?;
         self.flush_all(fb).await?;
         self.set_display(true).await
+    }
+
+    async fn draw_logo(&mut self) -> Result<(), Error> {
+        let logo = logo_art::COLOUR;
+        let mut rows = logo.rows();
+        let (x, y) = LOGO_AT;
+        self.draw_window(
+            x,
+            y,
+            usize::from(logo.width),
+            usize::from(logo.height),
+            &mut |line| {
+                rows.next_row(line);
+            },
+        )
+        .await
     }
 
     async fn present(&mut self, fb: &mut FrameBuf) -> Result<(), Error> {
@@ -471,36 +493,53 @@ async fn play_now(notes: &[Note]) {
 
 // --- drawing ---------------------------------------------------------------------------------
 
-/// Draws the boot splash: the title at large size, then the version, role, name and board.
+/// Where the splash's logo goes: the T1's 48 px colour icon at the left, beside the text (it is
+/// sent to the panel by [`UiPanel::draw_logo`], not drawn in the frame buffer), or the T-Echo's
+/// 96 px icon centred at the top.
+const LOGO_AT: (usize, usize) = if Lcd::BISTABLE {
+    ((WIDTH - logo_art::MONO.width as usize) / 2, 4)
+} else {
+    (1, 4)
+};
+
+/// Draws the boot splash: the logo (e-paper; on the TFT it is sent after the frame buffer), the
+/// title, then the version, role, name and board.
 fn splash(fb: &mut FrameBuf, s: &Info) {
     fb.clear();
     let title = "EmberMesh";
     if Lcd::BISTABLE {
-        // 200x200: the title at 3x, the rest at 2x where it fits (the name and board at 1x).
-        fb.text(WIDTH.saturating_sub(title.len() * 18) / 2, 14, title, 3);
-        fb.fill_rect(0, 46, WIDTH, 2, true);
-        fb.text(6, 60, s.version, 2);
-        fb.text(6, 84, "Role: ", 2);
-        fb.text(6 + 12 * 6, 84, s.role, 2);
-        fb.text(6, 112, "Name: ", 1);
-        fb.text(6 + 6 * 6, 112, &s.name, 1);
-        fb.text(6, 128, s.board, 1);
+        // 200x200: the icon on top, the title at 3x under it, the rest at 2x where it fits (the
+        // name and board at 1x).
+        let (lx, ly) = LOGO_AT;
+        for (x, y, len) in logo_art::MONO.ink_spans() {
+            fb.fill_rect(lx + x, ly + y, len, 1, true);
+        }
+        fb.text(WIDTH.saturating_sub(title.len() * 18) / 2, 104, title, 3);
+        fb.fill_rect(0, 130, WIDTH, 2, true);
+        fb.text(6, 136, s.version, 2);
+        fb.text(6, 156, "Role: ", 2);
+        fb.text(6 + 12 * 6, 156, s.role, 2);
+        fb.text(6, 178, "Name: ", 1);
+        fb.text(6 + 6 * 6, 178, &s.name, 1);
+        fb.text(6, 190, s.board, 1);
         return;
     }
-    // Colour (TFT only; the e-paper branch above is mono): cyan title, faint rule, white rows,
-    // the board dim.
+    // Colour (TFT only; the e-paper branch above is mono): the icon at the left (sent later), and
+    // beside it a cyan title, faint rule and white rows; under it the name and the board (dim) at
+    // full width.
+    const TX: usize = 52;
     fb.pen(theme::INFO);
-    fb.text(WIDTH.saturating_sub(title.len() * 12) / 2, 3, title, 2);
+    fb.text(TX, 3, title, 2);
     fb.pen(theme::FAINT);
-    fb.fill_rect(0, 21, WIDTH, 1, true);
+    fb.fill_rect(TX, 21, WIDTH - TX, 1, true);
     fb.pen(theme::WHITE);
-    fb.text(2, 26, s.version, 1);
-    fb.text(2, 38, "Role: ", 1);
-    fb.text(2 + 6 * 6, 38, s.role, 1);
-    fb.text(2, 50, "Name: ", 1);
-    fb.text(2 + 6 * 6, 50, &s.name, 1);
+    fb.text(TX, 26, s.version, 1);
+    fb.text(TX, 38, "Role: ", 1);
+    fb.text(TX + 6 * 6, 38, s.role, 1);
+    fb.text(2, 56, "Name: ", 1);
+    fb.text(2 + 6 * 6, 56, &s.name, 1);
     fb.pen(theme::DIM);
-    fb.text(2, 66, s.board, 1);
+    fb.text(2, 68, s.board, 1);
 }
 
 /// Draws a one-line message in the middle (the DFU and power-off notices).
@@ -757,6 +796,10 @@ pub async fn display_task(
     splash(&mut fb, &info);
     let started = lcd.start(&mut fb).await;
     crate::btrace!("display: start ok={}", started.is_ok());
+    // Before the light comes on, so the logo does not visibly paint in.
+    if started.is_ok() && lcd.draw_logo().await.is_err() {
+        log::warn!("display: logo not drawn");
+    }
     if started.is_err() {
         log::warn!("display: bus error, panel off");
         if let Some(p) = power.as_mut() {
