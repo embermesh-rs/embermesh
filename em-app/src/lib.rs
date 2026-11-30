@@ -36,6 +36,7 @@ pub mod signals;
 pub mod storage;
 #[cfg(feature = "usb-trace")]
 pub mod trace;
+pub mod uplink;
 
 pub use clock::RetainedSink;
 pub use link::MultiLink;

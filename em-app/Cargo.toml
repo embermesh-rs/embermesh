@@ -19,7 +19,7 @@ ble = ["dep:trouble-host", "dep:static_cell", "dep:bt-hci"]
 # (The P-256 backend comes from the final binary: fw-nrf patches in the vendored trouble-host and
 # enables `security-p256-cortex-m4`; the workspace uses crates.io trouble-host with RustCrypto.)
 # Transport-agnostic wired link over embedded-io-async (UART behind a USB bridge).
-serial = ["dep:embedded-io-async"]
+serial = []
 # Also route logs to USB in a companion text session.
 usb-log = ["usb"]
 # Debug only: a second CDC ACM interface streaming the text trace of the trace module.
@@ -49,7 +49,7 @@ trouble-host = { version = "0.8", default-features = false, optional = true, fea
     "default-packet-pool-mtu-251",
     "log",
 ] }
-embedded-io-async = { version = "0.7", optional = true }
+embedded-io-async = { version = "0.7" }
 static_cell = { version = "2.1", optional = true }
 # Only for the controller bounds of the post-sync connection-parameter request (already in the tree via trouble-host).
 bt-hci = { version = "0.10", default-features = false, optional = true }

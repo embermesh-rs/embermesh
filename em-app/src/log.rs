@@ -206,7 +206,10 @@ pub fn init_logger_tee(ring: &'static LogRing, max: LevelFilter, tee: Option<fn(
 pub const fn level_policy(kind: RoleKind, release: bool) -> LevelFilter {
     match (release, kind) {
         (false, _) => LevelFilter::Debug,
-        (true, RoleKind::Repeater | RoleKind::RoomServer | RoleKind::Sensor) => LevelFilter::Info,
+        (
+            true,
+            RoleKind::Repeater | RoleKind::RoomServer | RoleKind::Sensor | RoleKind::Observer,
+        ) => LevelFilter::Info,
         // The KISS modem's USB carries the raw stream; logs never go there.
         (true, RoleKind::KissModem) => LevelFilter::Warn,
         (true, RoleKind::Companion) => LevelFilter::Warn,
