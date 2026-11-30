@@ -118,6 +118,29 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
   `-dev` images.
 - **XIAO nRF52840**: contacts and channels on the QSPI `/ext` volume, as in ZephCore.
 
+## Tools
+
+ZephCore has no backup or restore tool. To change its firmware you copy a UF2 or flash over SWD,
+and nothing saves the node's identity first. EmberMesh adds `cargo xtask backup`, `restore` and
+`recover` for the XIAO nRF52840, Heltec T1, RAK3401, LilyGo T-Echo and XIAO nRF54L15. How they
+differ from a plain flash:
+
+- **They save the data, not only the app.** A backup holds the identity, settings, BLE bonds and
+  (XIAO nRF52840, T-Echo) the contacts, read twice and checked with SHA-256.
+- **They can put the data back.** On the nRF52840 boards the UF2 bootloader only accepts writes
+  below `0xEA000`, so a UF2 cannot restore data. The tools flash a small `maint` image that writes
+  it over USB, then put an app back.
+- **They are bound to one node.** A backup records the node's USB serial. Restoring it on another
+  node is refused unless you give `--clone-identity`.
+- **A restore saves the board first.** It writes a safety backup to `<dir>.before-<UTC>` before it
+  changes anything.
+- **None of them erases the whole chip,** except `recover` on the nRF54L15, which does it on
+  purpose.
+- ESP32-S3 boards are not supported by these commands yet.
+
+Steps: [flashing.md](flashing.md#nrf52840-backup-restore-and-recover) and
+[migrating-from-zephcore.md](migrating-from-zephcore.md#go-back-to-zephcore).
+
 ## Power and reliability
 
 - A 30-second hardware watchdog restarts a hung node.

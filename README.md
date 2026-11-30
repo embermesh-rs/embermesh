@@ -69,7 +69,7 @@ The nRF54L15 port is the newest. Back up the node before you flash it, and read 
 | Page | For |
 |---|---|
 | [docs/building.md](docs/building.md) | Toolchains (stable for the host, a pinned nightly for firmware), `cargo xtask`, the `ONLY` filter, features |
-| [docs/flashing.md](docs/flashing.md) | Flashing each board, SWD backup and recovery for the nRF54L15 |
+| [docs/flashing.md](docs/flashing.md) | Flashing each board, backup, restore and recovery for the nRF52840 boards and the nRF54L15 |
 | [docs/cli.md](docs/cli.md) | Every CLI command and setting, with ZephCore parity notes |
 | [docs/migrating-from-zephcore.md](docs/migrating-from-zephcore.md) | Upgrading a ZephCore node in place, and going back |
 | [docs/differences.md](docs/differences.md) | What differs from ZephCore and MeshCore |

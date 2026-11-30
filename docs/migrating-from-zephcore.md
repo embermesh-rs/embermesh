@@ -36,8 +36,21 @@ shows a new public key to its host after the upgrade.
 
 1. **Back up.** Nothing here is meant to lose data, but it is a firmware swap.
    - XIAO nRF54L15: run `cargo xtask backup xiao54 <dir>` (or `tools/nrf54-backup.sh`). See [flashing.md](flashing.md#1-back-up).
-   - nRF52840 boards: export your contacts from the app, and save the node's private key, which you
-     read with `get prv.key` on the USB console. Store the key offline and do not share it.
+   - nRF52840 boards (XIAO nRF52840, Heltec T1, RAK3401, LilyGo T-Echo): build the `maint` tool
+     image, then back up the node while it still runs ZephCore. `<board>` is `xiao`, `t1`, `rak` or
+     `techo`, and `<SERIAL>` is in the board's `/dev/serial/by-id/` name (see
+     [flashing.md](flashing.md#the-quick-way-cargo-xtask-flash)):
+
+     ```sh
+     cargo xtask build <board> maint
+     cargo xtask backup <board> --serial <SERIAL> ~/em-backup/<board>
+     ```
+
+     The backup holds the ZephCore app, the identity, settings, bonds and (XIAO, T-Echo) the
+     contacts. It is bound to this node. See
+     [flashing.md](flashing.md#nrf52840-backup-restore-and-recover) for the details.
+     It also helps to export your contacts from the app and to save the node's private key
+     (`get prv.key` on the USB console). Store the key offline and do not share it.
 2. **Set a real admin password** on every repeater, room server and sensor. ZephCore accepts an
    empty password. EmberMesh refuses it, and a node with the default password prints a warning at
    every boot.
@@ -51,8 +64,8 @@ shows a new public key to its host after the upgrade.
 
 Follow [flashing.md](flashing.md) for your board. In short:
 
-- **nRF52840 boards:** enter the UF2 bootloader and copy the EmberMesh `.uf2`. Do not erase the
-  chip.
+- **nRF52840 boards:** back up, then run `cargo xtask flash <board> <role> --serial <SERIAL>` (or
+  enter the UF2 bootloader and copy the EmberMesh `.uf2` by hand). Do not erase the chip.
 - **XIAO nRF54L15:** back up, then run `cargo xtask flash xiao54 <role>` (or `tools/nrf54-flash.sh` on the `.elf`). EmberMesh reuses
   ZephCore's `/lfs` at the same address and leaves ZephCore's BLE settings file untouched.
 
@@ -108,10 +121,30 @@ A damaged `_main.id` is copied to `<path>.bad` and reported. It is never silentl
 EmberMesh keeps ZephCore's on-disk format, including the filesystem's own version (2.1), so
 ZephCore can read the volume again.
 
-- **nRF52840 boards.** Enter the UF2 bootloader and copy ZephCore's `.uf2` for your board. Do not
-  erase the chip. Checked on the XIAO nRF52840 companion: ZephCore read the volume back with the
-  same identity and its contacts. The other boards and roles share the same code but have not
-  all been checked, so back up first.
+- **nRF52840 boards.** With a backup of stock ZephCore, one command puts back its app, identity,
+  settings, bonds and (XIAO, T-Echo) contacts:
+
+  ```sh
+  cargo xtask restore <board> --serial <SERIAL> ~/em-backup/<board>
+  ```
+
+  The app is the backup's `app.bin` (the default, the same as `--app backup`). Before it writes
+  anything, the command saves the board as it is now, with your changes made under EmberMesh, into
+  `~/em-backup/<board>.before-<UTC>`. The node returns to the state of the backup. If the board
+  does not start, double-tap reset to open the UF2 drive and use `cargo xtask recover` with the
+  same arguments instead.
+
+  To put a ZephCore UF2 you downloaded on the board, name it with `--image`:
+
+  ```sh
+  cargo xtask restore <board> --serial <SERIAL> ~/em-backup/<board> --image ~/zephcore-<board>.uf2
+  ```
+
+  `--image` with a stock ZephCore UF2 has not been tested on hardware. With no backup at all, you
+  can still copy ZephCore's `.uf2` to the UF2 drive by hand and not erase the chip. Checked this
+  way on the XIAO nRF52840 companion: ZephCore read the volume back with the same identity and its
+  contacts. The other boards and roles share the same code but have not all been checked, so back
+  up first.
 - **XIAO nRF54L15.** One restore erases the chip and puts back
   your backup of stock ZephCore:
 

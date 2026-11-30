@@ -19,6 +19,8 @@ with [building.md](building.md), or use a prebuilt set.
   RAK3401 has only `companion` and `repeater`.
 - Do not erase the whole chip. The firmware keeps its identity, settings, contacts and BLE bonds in
   flash outside the app area, and a UF2 flash leaves them alone. A whole-chip erase loses them.
+- Back up first. On nRF52840 boards see [backup, restore and recover](#nrf52840-backup-restore-and-recover);
+  on the nRF54L15 see [Back up](#1-back-up).
 - Coming from ZephCore? Read [migrating-from-zephcore.md](migrating-from-zephcore.md) first.
 - A new node does not transmit until you set a radio preset. See
   [After flashing](#after-flashing).
@@ -106,30 +108,174 @@ can be dropped.
 
 ## nRF52840 backup, restore and recover
 
-These boards have no probe. `cargo xtask backup | restore | recover <board> --serial <SERIAL> <dir>`
-use the UF2 bootloader and a small `maint` tool image (build it first: `cargo xtask build <board>
-maint`; `build all` also builds it). `--serial` is required: the board is never guessed.
+These boards have no debug probe, so the tools work through the UF2 bootloader and a small tool
+image called `maint`. The three commands are:
 
-- **backup** flashes `maint` in place of the app, reads `/lfs`, the bond store and (XIAO, T-Echo)
-  `/ext` twice and compares them with the device's SHA-256, writes the manifest last, and flashes
-  the app back from the bootloader's `CURRENT.UF2` (kept as `app.bin`). `board.txt` records the
-  board, the node (`device=`, the 16-digit USB serial) and what the bootloader said it was.
-- **restore** verifies a private copy of the backup first, takes a safety backup of the board as it
-  is into `<dir>.before-<UTC>` (or `--safety-backup`; it stops if that fails), writes only the
-  sectors that differ (`/ext`, bonds, then `/lfs`), compares SHA-256, and puts the app on:
-  `--app backup` (the default), `--app none` (stay in the bootloader), `--app <role>`,
-  `--image <file>` (a UF2 for this board), or `--data-only` (keep the app that was on the board).
-- **recover** is restore, starting from a drive you opened by double-tapping reset. Neither erases
-  the whole chip.
-- A backup holds one node's identity. Restoring it on another node is refused unless you give
-  `--clone-identity`, which leaves two nodes with the same key. A bootloader whose Board-ID this
-  tool does not know is refused unless you give `--allow-unknown-bootloader`.
-- If a run stops after `maint` was flashed, the board is left on `maint`; run the same command
-  again. After that, `--data-only` has no app of its own to put back and ends with an error: name
-  `--app backup` or `--image`.
-- **What this does not protect against:** a hostile or modified board can report any USB serial and
-  Board-ID, and the host cannot tell. The checks (serial, Board-ID, `board.txt`, INFO against the
+```text
+cargo xtask backup  <board> --serial <SERIAL> <dir>
+cargo xtask restore <board> --serial <SERIAL> <dir> [options]
+cargo xtask recover <board> --serial <SERIAL> <dir>
+```
+
+`<board>` is `xiao`, `t1`, `rak` or `techo` (the long names from `cargo xtask list` work too).
+`--serial` is required and the board is never guessed. Find the serial as described in
+[The quick way](#the-quick-way-cargo-xtask-flash). `<dir>` is the backup directory, for example
+`~/em-backup/xiao`.
+
+The commands need Linux with `lsblk`, `stty` and `udisksctl` (the same as `cargo xtask flash`), and
+`git`. Only one process may use the board's serial port at a time.
+
+**Why a `maint` image.** The UF2 bootloader only accepts writes below `0xEA000`, so you cannot put
+data back by copying a UF2 file. The identity and settings are data, and on the XIAO and T-Echo
+the contacts live in the external flash, which a UF2 cannot reach at all. `maint` is a small app
+that reads and writes these areas over USB. The tool flashes it for you, then puts an app back.
+Build it once per board before you use the commands (`cargo xtask build all` builds it too):
+
+```sh
+cargo xtask build xiao maint
+```
+
+### Back up an nRF52840 board
+
+Run this while the board runs the firmware you want to keep, for example stock ZephCore. The board
+does not need to be in the bootloader: the tool does the 1200-baud touch itself.
+
+```sh
+cargo xtask backup xiao --serial <SERIAL> ~/em-backup/xiao
+```
+
+The directory must be empty or not exist yet, and must be outside any git work tree or ignored by
+git (backups hold private keys). The tool does this:
+
+1. enters the bootloader and checks that the drive reports your serial and that the bootloader
+   (`INFO_UF2.TXT`) belongs to this board;
+2. reads the running app from the bootloader's `CURRENT.UF2`;
+3. flashes `maint` in place of the app;
+4. reads each data area twice and compares both reads with the SHA-256 the board computes;
+5. writes `board.txt` and then `.crc`, the manifest, last;
+6. flashes the app back.
+
+It ends with `backup ok: <dir>`. If the data was saved but putting the app back failed, the error
+says so and gives the `restore ... --app backup` command that finishes the job.
+
+| File | What |
+|---|---|
+| `app.bin` | The app from its base (`0x27000` on the XIAO, `0x26000` on the others) up to `0xD0000` |
+| `bond.bin` | The bond store at `0xD0000` (16 KiB) |
+| `lfs.bin` | The `/lfs` volume at `0xD4000` (128 KiB): identity, prefs, repeater files |
+| `ext.bin` | The external QSPI flash (2 MiB): contacts and channels. XIAO and T-Echo only |
+| `board.txt` | The board, the chip, `device=` (the node's 16-digit USB serial) and what the bootloader said it was |
+| `.crc` | SHA-256 and size of each file |
+
+The tool makes the files mode 600 and the directory mode 700. Keep them private and do not commit
+them.
+
+It refuses, and writes nothing to the board, when:
+
+- `--serial` is missing, or the drive reports a different serial;
+- the bootloader names a different board family (for example a RAK Board-ID with `<board>` set to
+  `xiao`);
+- the bootloader's Board-ID is one the tool does not know. If you are sure it is your board, add
+  `--allow-unknown-bootloader`; the ID is then recorded in `board.txt`;
+- the directory is not empty, or git could track it. If `git` is not installed the tool cannot
+  tell, and stops unless `NRF54_ALLOW_NO_GIT=1` is set;
+- the board has no app (a blank app area), or it is still running `maint` from an interrupted run.
+
+### Restore
+
+`restore` puts a backup back on the same board:
+
+```sh
+cargo xtask restore xiao --serial <SERIAL> ~/em-backup/xiao
+```
+
+In order, it:
+
+1. verifies a private copy of the backup (manifest, `board.txt`, no symlinks). Nothing touches the
+   board before this passes;
+2. takes a safety backup of the board as it is now into `<dir>.before-<UTC>` next to the backup
+   (for example `~/em-backup/xiao.before-20261130T002405Z`), or into the directory you give with
+   `--safety-backup <dir>`. If this fails, nothing is changed;
+3. flashes `maint` and writes only the sectors that differ, in the order `ext.bin`, `bond.bin`,
+   `lfs.bin`, then compares the SHA-256 of each area;
+4. puts an app on and restarts the board.
+
+The app step is chosen with one of these (not together):
+
+| Option | The board gets |
+|---|---|
+| none, or `--app backup` | The backup's `app.bin`. Without the option, a backup with no `app.bin` is an error that asks you to choose |
+| `--app none` | No app. The board stays in the bootloader (UF2 drive) so you can flash one |
+| `--app <role>` | The built image for this board from `fw-nrf/out/`: `companion`, `repeater`, `room-server`, `sensor` or `kiss`. Build it first |
+| `--image <file>` | The UF2 file you name. It must be an app for this board, inside the app area (from the board's base up to `0xD0000`) |
+| `--data-only` | The app that was on the board before the restore. Only the data changes |
+
+`--app` and `--image` cannot be combined, and `--data-only` cannot be combined with either.
+
+Examples:
+
+```sh
+# Go back to the app you backed up (stock ZephCore, if that is what you backed up)
+cargo xtask restore xiao --serial <SERIAL> ~/em-backup/xiao
+
+# Restore the data, keep the EmberMesh that is running now
+cargo xtask restore xiao --serial <SERIAL> ~/em-backup/xiao --data-only
+
+# Restore the data, then run a repeater image built from this tree
+cargo xtask restore xiao --serial <SERIAL> ~/em-backup/xiao --app repeater
+
+# Restore the data, then flash a ZephCore UF2 you downloaded
+cargo xtask restore xiao --serial <SERIAL> ~/em-backup/xiao --image ~/zephcore-xiao.uf2
+```
+
+Restore also stops, with nothing written, when:
+
+- the backup does not verify, or has no `board.txt`, or `board.txt` names another board;
+- the backup lacks a data area this board has (a restore needs every one);
+- the backup was read from another node. A backup holds one node's identity, so restoring it on a
+  different node would give two nodes the same key. Add `--clone-identity` only if you mean that;
+- the directory for the safety backup is not empty or is in a git work tree;
+- the board's watchdog is already running and too short to cover a flash erase (`maint` then
+  refuses writes). Unplug the board, plug it in, double-tap reset, and run the command again;
+- the bootloader checks fail, as for `backup` (`--allow-unknown-bootloader` applies here too).
+
+### Recover
+
+`recover` is `restore` for a board you cannot enter from its own app, for example one that does not
+start. Put the board in the bootloader yourself first: double-tap reset (on the Heltec T1,
+double-click the power button) so the UF2 drive shows. Then run:
+
+```sh
+cargo xtask recover xiao --serial <SERIAL> ~/em-backup/xiao
+```
+
+It takes a safety backup and writes the data like `restore`, then puts back the backup's
+`app.bin`. A backup with no `app.bin` leaves the board in the bootloader. It accepts
+`--clone-identity` and `--allow-unknown-bootloader`, and none of the app options. The
+`--restore-full` and `--stock-hex` options belong to the nRF54L15 and are refused here. Neither
+`restore` nor `recover` erases the whole chip.
+
+### If a run stops part-way
+
+If a run stops after `maint` was flashed, the board is left running `maint`, not your app. Run the
+same command again. A failed `restore` also prints where the
+safety backup is.
+
+After an interrupted run there is no app of the board's own to put back, so `--data-only` ends with
+an error once the data is restored. Name the app: `--app backup` or `--image <file>`. The earlier
+run's safety backup (`<dir>.before-*`) may hold the app too.
+
+### Limits
+
+- **Hostile boards.** A hostile or modified board can report any USB serial and Board-ID, and the
+  host cannot tell. The checks (serial, Board-ID, `board.txt`, the `maint` reply against the board's
   layout) catch mistakes, not an attacker with the board in hand.
+- **Going back with a downloaded UF2.** `--image <stock ZephCore UF2>` has not been tested on
+  hardware. The reliable way to return to stock ZephCore is a backup of it taken before you flash
+  EmberMesh.
+- **ESP32-S3.** These commands do not support ESP32-S3 boards yet.
+- **No whole-chip erase.** The firmware keeps identity, settings and bonds outside the app area,
+  and none of these commands touches UICR.
 
 ## RAK3401 with the factory app
 
@@ -273,7 +419,9 @@ cargo xtask restore xiao54 ~/em-backup/xiao54
 
 It needs `full.bin` listed in the manifest (a `backup` always lists it), reads the image back to
 verify it, clears the boot marker, resets, and then runs the same attach check as `flash` (after
-`NRF54_ATTACH_WAIT_S`, default 60 seconds). There is no script for it.
+`NRF54_ATTACH_WAIT_S`, default 60 seconds). There is no script for it. On this board `restore`
+takes no `--app`, `--image`, `--data-only` or `--safety-backup` (those are nRF52840 options), and
+`--clone-identity` and `--allow-unknown-bootloader` are refused.
 
 What it leaves alone, compared with `recover`:
 
