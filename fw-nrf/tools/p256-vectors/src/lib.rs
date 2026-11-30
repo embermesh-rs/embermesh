@@ -8,8 +8,8 @@
 //!   computed by RustCrypto `p256`), and invalid points the Wycheproof file does not have
 //!   (coordinate >= p, the identity encoding, off-curve, a valid x aliased by `+ p`).
 
-use p256::elliptic_curve::sec1::ToEncodedPoint;
-use p256::{AffinePoint, EncodedPoint, ProjectivePoint, PublicKey, Scalar};
+use p256::elliptic_curve::sec1::ToSec1Point;
+use p256::{AffinePoint, ProjectivePoint, PublicKey, Scalar, Sec1Point};
 use serde_json::Value;
 use std::fmt::Write as _;
 
@@ -117,7 +117,7 @@ pub fn reference_shared(sk: &[u8; 32], peer: &[u8]) -> Option<[u8; 32]> {
 /// `x || y` of `sk * G`.
 pub fn public_xy(sk: &[u8; 32]) -> [u8; 64] {
     let sk = p256::SecretKey::from_slice(sk).expect("valid secret");
-    let ep = sk.public_key().to_encoded_point(false);
+    let ep = sk.public_key().to_sec1_point(false);
     ep.as_bytes()[1..].try_into().expect("65-byte point")
 }
 
@@ -190,7 +190,7 @@ fn scalar_from_u64(v: u64) -> Scalar {
 }
 
 fn xy_of(p: ProjectivePoint) -> Vec<u8> {
-    let ep: EncodedPoint = AffinePoint::from(p).to_encoded_point(false);
+    let ep: Sec1Point = AffinePoint::from(p).to_sec1_point(false);
     ep.as_bytes()[1..].to_vec()
 }
 
@@ -208,7 +208,7 @@ fn extra_cases() -> Vec<Case> {
             c.extend_from_slice(&be32(&x.to_be_bytes()));
             PublicKey::from_sec1_bytes(&c)
                 .ok()
-                .map(|pk| pk.to_encoded_point(false).as_bytes()[1..].to_vec())
+                .map(|pk| pk.to_sec1_point(false).as_bytes()[1..].to_vec())
         })
         .expect("a small-x point");
 

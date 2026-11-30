@@ -1,8 +1,8 @@
 # Vendored crates
 
-Copies of crates.io releases, wired in through `[patch.crates-io]` in `fw-nrf/Cargo.toml` (or the
-workspace `Cargo.toml` for littlefs2). Each patched crate documents its changes in its own
-`PATCHES.md`. The `.cargo_vcs_info.json`/`.cargo-ok` registry markers were dropped.
+Copies of crates.io releases, wired in through `[patch.crates-io]` in `fw-nrf/Cargo.toml` and
+`fw-esp/Cargo.toml` (or the workspace `Cargo.toml` for littlefs2). Each patched crate documents
+its changes in its own `PATCHES.md`. The `.cargo_vcs_info.json`/`.cargo-ok` registry markers were dropped.
 
 `curve25519-dalek` is patched too, but lives in the `ember-meshcore` repository
 (`vendor/curve25519-dalek`, see its `vendor/VENDOR.md`) and is reached through that path.
@@ -13,7 +13,7 @@ workspace `Cargo.toml` for littlefs2). Each patched crate documents its changes 
 | --- | --- | --- | --- | --- | --- |
 | `p256-cortex-m4` | p256-cortex-m4 0.1.0-alpha.6 | crates.io, https://github.com/ycrypto/p256-cortex-m4 | `647353e42d97cbbc7018cb27c0258a7f5ec1db69a0ac336bd954f468a66af38a` | MIT | yes, see its PATCHES.md |
 | `p256-cortex-m4-sys` | p256-cortex-m4-sys 0.1.0 | crates.io, https://github.com/ycrypto/p256-cortex-m4-sys (wraps Emil Lenngren's P256-Cortex-M4) | `54a73da4b90c4bb139ff5cca5526f796451cfeea58f5915bc739df36803977de` | MIT (`P256-Cortex-M4/LICENSE.txt`: Emil Lenngren, Shortcut Labs AB) | `build.rs` only: check-cfg line, config defines; see its PATCHES.md |
-| `trouble-host` | trouble-host 0.8.0 | crates.io, https://github.com/embassy-rs/trouble | `19a566cc37ceaff5cc2a6ff8cc02debd1ee6b95d59ced8830d005da8b080cbe9` | Apache-2.0 OR MIT | yes, see its PATCHES.md |
+| `trouble-host` | trouble-host 0.8.0 | crates.io, https://github.com/embassy-rs/trouble | `19a566cc37ceaff5cc2a6ff8cc02debd1ee6b95d59ced8830d005da8b080cbe9` | Apache-2.0 OR MIT | yes, see its PATCHES.md: LESC secrets wiped (cortex-m4 backend); RustCrypto `p256` opt-in (`security-rustcrypto`) and on 0.14 (RUSTSEC-2026-0387); peer X-coordinate refusal on both backends; secrets wiped on the RustCrypto path too; `host-rng-seed` (application seed XORed into the `LE_Rand` seed, then wiped); `aes` 0.9/`cmac` 0.8; packet pool in `.bss`; central pairing only with `central`; `Cargo.lock` re-resolved; wired in fw-nrf and fw-esp |
 | `nrf-mpsl` | nrf-mpsl 0.4.0 | crates.io (embassy-rs/nrf-sdc) | see its PATCHES.md | MIT OR Apache-2.0 | yes |
 | `nrf-sdc` | nrf-sdc 0.4.0 | crates.io (embassy-rs/nrf-sdc) | `Cargo.lock` of the registry copy (not recorded for a path dependency); see its PATCHES.md | MIT OR Apache-2.0 | yes: `fault-hook` feature |
 | `littlefs2` | littlefs2 0.8.1 | crates.io | see the workspace `Cargo.toml` | MIT OR Apache-2.0 | yes |

@@ -206,6 +206,23 @@ struct Inner {
     /// When true, reject legacy pairing even if the feature is compiled in
     #[cfg(feature = "legacy-pairing")]
     secure_connections_only: bool,
+    /// Seed supplied by the application, XORed into the controller's `LE_Rand` seed
+    /// (`host-rng-seed`). All zero (no effect) until the application sets it.
+    #[cfg(feature = "host-rng-seed")]
+    host_seed: [u8; 32],
+}
+
+/// XORs the application's seed into the controller's, in place, and wipes the application's
+/// copy. The two may well come from the same hardware generator (an ESP32-S3 controller's
+/// `LE_Rand` most likely reads the same RNG register as the application), so this is not two
+/// independent sources: it guards against a controller that returns weak or fixed `LE_Rand`
+/// output (a bug in the closed controller), not against the generator itself failing.
+#[cfg(feature = "host-rng-seed")]
+fn mix_seed(controller: &mut [u8; 32], host: &mut [u8; 32]) {
+    for (c, h) in controller.iter_mut().zip(host.iter()) {
+        *c ^= h;
+    }
+    zeroize::Zeroize::zeroize(host);
 }
 
 /// Parsed SMP command data extracted from an L2CAP PDU
@@ -654,6 +671,8 @@ impl<'d> SecurityManager<'d> {
                 passkey: None,
                 #[cfg(feature = "legacy-pairing")]
                 secure_connections_only: false,
+                #[cfg(feature = "host-rng-seed")]
+                host_seed: [0u8; 32],
             }),
             bonds,
             events: Channel::new(),
@@ -680,10 +699,33 @@ impl<'d> SecurityManager<'d> {
         self.inner.borrow_mut().secure_connections_only = enabled;
     }
 
+    /// Set the application's seed, mixed into the next [`Self::set_random_generator_seed`]
+    /// (which then wipes it).
+    #[cfg(feature = "host-rng-seed")]
+    pub(crate) fn set_host_seed(&self, seed: &[u8; 32]) {
+        self.inner.borrow_mut().host_seed.copy_from_slice(seed);
+    }
+
     /// Seed the security manager's CSPRNG and regenerate the persistent LESC keypair.
+    #[cfg(not(feature = "host-rng-seed"))]
     pub(crate) fn set_random_generator_seed(&self, random_seed: [u8; 32]) {
         let mut inner = self.inner.borrow_mut();
         inner.rng = ChaCha12Rng::from_seed(random_seed);
+        inner.secret_key = crypto::SecretKey::new(&mut inner.rng);
+        inner.public_key = inner.secret_key.public_key();
+    }
+
+    /// Seed the security manager's CSPRNG and regenerate the persistent LESC keypair.
+    ///
+    /// The application's seed is XORed into `random_seed` first and then wiped, so it is used
+    /// once (the host runner seeds once per run); `random_seed` is wiped after seeding.
+    #[cfg(feature = "host-rng-seed")]
+    pub(crate) fn set_random_generator_seed(&self, random_seed: &mut [u8; 32]) {
+        let mut inner = self.inner.borrow_mut();
+        let inner = &mut *inner;
+        mix_seed(random_seed, &mut inner.host_seed);
+        inner.rng = ChaCha12Rng::from_seed(*random_seed);
+        zeroize::Zeroize::zeroize(random_seed);
         inner.secret_key = crypto::SecretKey::new(&mut inner.rng);
         inner.public_key = inner.secret_key.public_key();
     }
@@ -1363,7 +1405,41 @@ mod tests {
             io_capabilities: IoCapabilities::NoInputNoOutput,
             #[cfg(feature = "legacy-pairing")]
             secure_connections_only: false,
+            #[cfg(feature = "host-rng-seed")]
+            host_seed: [0u8; 32],
         }
+    }
+
+    /// The application's seed is XORed into the controller's; an unset (zero) one changes nothing.
+    #[cfg(feature = "host-rng-seed")]
+    #[test]
+    fn host_seed_is_mixed_into_controller_seed() {
+        let controller = [0x5a; 32];
+        let host: [u8; 32] = core::array::from_fn(|i| i as u8);
+        let mut mixed = controller;
+        let mut h = host;
+        mix_seed(&mut mixed, &mut h);
+        assert!(mixed.iter().zip(&host).all(|(m, h)| *m == 0x5a ^ h));
+        assert_eq!(h, [0u8; 32], "the application's copy is wiped");
+        let mut unchanged = controller;
+        mix_seed(&mut unchanged, &mut [0u8; 32]);
+        assert_eq!(unchanged, controller);
+
+        let bonds: &RefCell<heapless::VecView<_>> =
+            Box::leak(Box::new(RefCell::new(heapless::Vec::<BondInformation, 4>::new())));
+        let unseeded = SecurityManager::new(bonds);
+        unseeded.set_random_generator_seed(&mut mixed.clone());
+        let seeded = SecurityManager::new(bonds);
+        seeded.set_host_seed(&host);
+        let mut seed = controller;
+        seeded.set_random_generator_seed(&mut seed);
+        assert_eq!(seed, [0u8; 32], "the seed is wiped after seeding");
+        assert_eq!(seeded.inner.borrow().host_seed, [0u8; 32], "the host seed is used once");
+        let plain = SecurityManager::new(bonds);
+        plain.set_random_generator_seed(&mut controller.clone());
+        let key = |m: &SecurityManager<'_>| m.inner.borrow().public_key;
+        assert_eq!(key(&seeded), key(&unseeded));
+        assert_ne!(key(&seeded), key(&plain));
     }
 
     #[test]

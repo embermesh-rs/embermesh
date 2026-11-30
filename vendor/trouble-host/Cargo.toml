@@ -167,9 +167,16 @@ security = [
     "dep:rand_chacha",
     "dep:rand",
 ]
+host-rng-seed = [
+    "security",
+    "dep:zeroize",
+]
 security-rustcrypto = [
     "security",
     "dep:p256",
+    "dep:zeroize",
+    "aes/zeroize",
+    "cmac/zeroize",
 ]
 security-p256-cortex-m4 = [
     "security",
@@ -250,7 +257,7 @@ version = "0.4.16"
 optional = true
 
 [dependencies.p256]
-version = "0.13.2"
+version = "0.14.0"
 features = [
     "ecdh",
     "arithmetic",

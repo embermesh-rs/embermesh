@@ -1735,7 +1735,11 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
                 let bytes: [u8; 8] = LeRand::new().exec(host.controller).await?;
                 chunk.copy_from_slice(&bytes);
             }
+            #[cfg(not(feature = "host-rng-seed"))]
             host.state.connections.security_manager.set_random_generator_seed(seed);
+            // Vendored patch: mixes in the application's seed and wipes `seed` (and its own copy).
+            #[cfg(feature = "host-rng-seed")]
+            host.state.connections.security_manager.set_random_generator_seed(&mut seed);
         }
 
         {

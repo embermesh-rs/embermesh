@@ -10,6 +10,7 @@ on:
     paths:
       - "**/Cargo.lock"
       - ".cargo/audit.toml"
+      - "fw-esp/.cargo/audit.toml"
       - ".github/workflows/advisories.yml"
   workflow_dispatch:
 
@@ -56,6 +57,13 @@ jobs:
             cargo audit --file "$lock" || status=1
             echo "::endgroup::"
           done
+          # fw-esp is audited from its own directory, so its .cargo/audit.toml applies and the
+          # root ignore (RUSTSEC-2026-0387, host builds only) does not.
+          echo "::group::cargo audit fw-esp/Cargo.lock"
+          # `cargo-audit audit`, not `cargo audit`: fw-esp/rust-toolchain.toml selects the esp
+          # toolchain, which this runner does not install, and the rustup `cargo` proxy would need it.
+          (cd fw-esp && cargo-audit audit) || status=1
+          echo "::endgroup::"
           exit $status
       # The root .cargo/audit.toml ignore (RUSTSEC-2026-0387, host and test builds only) also
       # applies above, so prove separately that the shipped firmware never links the affected

@@ -11,7 +11,7 @@ description = "Host-side generator and cross-check of the on-target P-256 self-t
 [workspace]
 
 [dependencies]
-p256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdh"] }
+p256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdh"] }
 serde_json = "1"
 
 [lints.rust]

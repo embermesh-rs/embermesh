@@ -246,7 +246,7 @@ pub(super) struct Key(aes::cipher::Key<aes::Aes128>);
 
 impl Key {
     /// Overwrites the key bytes with zeros (`Key` is `Copy`, so it cannot wipe itself on drop).
-    #[cfg(feature = "security-p256-cortex-m4")]
+    #[cfg(any(feature = "security-p256-cortex-m4", feature = "security-rustcrypto"))]
     fn wipe(&mut self) {
         zeroize::Zeroize::zeroize(self.0.as_mut_slice());
     }
@@ -390,12 +390,24 @@ pub struct Confirm(pub u128);
 #[repr(transparent)]
 pub struct NumCompare(pub u32);
 
-/// P-256 elliptic curve secret key.
+/// P-256 elliptic curve secret key. The scalar is wiped when the key drops.
 #[cfg(not(feature = "security-p256-cortex-m4"))]
 #[derive(Clone)]
 #[must_use]
 #[repr(transparent)]
 pub struct SecretKey(p256::NonZeroScalar);
+
+#[cfg(not(feature = "security-p256-cortex-m4"))]
+impl Drop for SecretKey {
+    fn drop(&mut self) {
+        // `NonZeroScalar::zeroize` overwrites the scalar with volatile writes (and leaves 1, to
+        // keep the type's non-zero invariant).
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
+#[cfg(not(feature = "security-p256-cortex-m4"))]
+impl zeroize::ZeroizeOnDrop for SecretKey {}
 
 /// P-256 elliptic curve secret key.
 #[cfg(feature = "security-p256-cortex-m4")]
@@ -479,15 +491,16 @@ impl SecretKey {
     #[allow(clippy::new_without_default)]
     #[inline(never)]
     pub fn new<T: RngCore + CryptoRng>(rng: &mut T) -> Self {
-        Self(p256::NonZeroScalar::random(rng))
+        use p256::elliptic_curve::Generate;
+        Self(p256::NonZeroScalar::generate_from_rng(&mut Rng06(rng)))
     }
 
     /// Computes the associated public key.
     #[inline(never)]
     pub fn public_key(&self) -> PublicKey {
         use p256::elliptic_curve::sec1::Coordinates::Uncompressed;
-        use p256::elliptic_curve::sec1::ToEncodedPoint;
-        let p = p256::PublicKey::from_secret_scalar(&self.0).to_encoded_point(false);
+        use p256::elliptic_curve::sec1::ToSec1Point;
+        let p = p256::PublicKey::from_secret_scalar(&self.0).to_sec1_point(false);
         match p.coordinates() {
             Uncompressed { x, y } => PublicKey {
                 x: PublicKeyX(Coord(*x.as_ref())),
@@ -506,25 +519,54 @@ impl SecretKey {
     #[must_use]
     #[inline(never)]
     pub fn dh_key(&self, pk: PublicKey, local_pk: &PublicKey) -> Option<DHKey> {
-        use p256::elliptic_curve::sec1::FromEncodedPoint;
+        use p256::elliptic_curve::sec1::FromSec1Point;
         if pk.is_debug() {
             return None; // TODO: Compile-time option for debug-only mode
         }
+        // CVE-2020-26558 (Core spec errata, Vol 3 Part H 2.3.5.6.1): refuse a peer key whose X
+        // equals the local X. That covers the local key and its negation (same X, y -> p - y);
+        // the whole-key comparison missed the negation. Same rule as the cortex-m4 backend.
+        if pk.x == local_pk.x {
+            return None;
+        }
 
         let (x, y) = (&pk.x.0 .0.into(), &pk.y.0.into());
-        let rep = p256::EncodedPoint::from_affine_coordinates(x, y, false);
-        let (lx, ly) = (&local_pk.x.0 .0.into(), &local_pk.y.0.into());
-        let lrep = p256::EncodedPoint::from_affine_coordinates(lx, ly, false);
-        let lpk: Option<p256::PublicKey> = Option::from(p256::PublicKey::from_encoded_point(&lrep));
+        let rep = p256::Sec1Point::from_affine_coordinates(x, y, false);
         // Constant-time ops not required:
         // https://github.com/RustCrypto/traits/issues/1227
-        let rpk: Option<p256::PublicKey> = Option::from(p256::PublicKey::from_encoded_point(&rep));
-        match (rpk, lpk) {
-            (Some(rpk), Some(lpk)) if rpk != lpk => Some(DHKey(ecdh::diffie_hellman(&self.0, rpk.as_affine()))),
-            _ => None,
-        }
+        // `from_sec1_point` checks that the point is on the curve and not the identity.
+        let rpk: Option<p256::PublicKey> = p256::PublicKey::from_sec1_point(&rep).into_option();
+        rpk.map(|rpk| DHKey(ecdh::diffie_hellman(&self.0, rpk.as_affine())))
     }
 }
+
+/// Presents a `rand_core` 0.6 generator (the one the security manager seeds and passes around) as
+/// the `rand_core` 0.10 generator that RustCrypto `p256` 0.14 asks for. Every call forwards to the
+/// wrapped generator unchanged; nothing is buffered, so no random bytes outlive the call.
+#[cfg(not(feature = "security-p256-cortex-m4"))]
+struct Rng06<'a, T: RngCore + CryptoRng>(&'a mut T);
+
+#[cfg(not(feature = "security-p256-cortex-m4"))]
+impl<T: RngCore + CryptoRng> p256::elliptic_curve::rand_core::TryRng for Rng06<'_, T> {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(self.0.next_u32())
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(self.0.next_u64())
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        self.0.fill_bytes(dst);
+        Ok(())
+    }
+}
+
+// The wrapped generator is a `CryptoRng` (the bound on `Rng06`), so the adapter is one too.
+#[cfg(not(feature = "security-p256-cortex-m4"))]
+impl<T: RngCore + CryptoRng> p256::elliptic_curve::rand_core::TryCryptoRng for Rng06<'_, T> {}
 
 /// Entry points for the on-target P-256 self-test (vendored patch, feature `selftest`): they go
 /// through the same `SecretKey::dh_key` that the pairing code calls.
@@ -805,12 +847,6 @@ impl defmt::Format for DHKey {
 
 impl DHKey {
     /// Big-endian x-coordinate of the shared secret.
-    #[cfg(not(feature = "security-p256-cortex-m4"))]
-    fn secret_bytes(&self) -> [u8; 32] {
-        (*self.0.raw_secret_bytes()).into()
-    }
-
-    /// Big-endian x-coordinate of the shared secret.
     #[cfg(feature = "selftest")]
     fn secret_bytes(&self) -> [u8; 32] {
         self.0
@@ -836,14 +872,15 @@ impl DHKey {
         // The cortex-m4 `DHKey` is a plain array: MAC it in place, no copy.
         #[cfg(feature = "security-p256-cortex-m4")]
         m.update(&self.0);
+        // RustCrypto: MAC the shared secret where it lives, no copy either.
         #[cfg(not(feature = "security-p256-cortex-m4"))]
-        m.update(self.secret_bytes());
+        m.update(self.0.raw_secret_bytes().as_slice());
         // T is a key derived from the DHKey: wipe it once the second CMAC has taken it.
         let mut t = m.finalize_key();
         let mut m = AesCmac::new(&t);
-        #[cfg(feature = "security-p256-cortex-m4")]
+        #[cfg(any(feature = "security-p256-cortex-m4", feature = "security-rustcrypto"))]
         t.wipe();
-        #[cfg(not(feature = "security-p256-cortex-m4"))]
+        #[cfg(not(any(feature = "security-p256-cortex-m4", feature = "security-rustcrypto")))]
         let _ = &mut t;
         let keys = (MacKey(half(&mut m, 0)), LongTermKey(u128::from(&half(&mut m, 1))));
         wipe_cmac_stack();
@@ -961,11 +998,18 @@ pub(super) fn u256<T: From<[u8; 32]>>(hi: u128, lo: u128) -> T {
     T::from(b)
 }
 
+/// The P-256 ECDH table of the nRF self-test image (Wycheproof plus hand-made cases, generated and
+/// cross-checked by `fw-nrf/tools/p256-vectors`), read from the embermesh tree (vendored patch).
+#[cfg(all(test, not(feature = "security-p256-cortex-m4")))]
+#[path = "../../../../fw-nrf/src/bin/p256_selftest/vectors.rs"]
+#[allow(dead_code, clippy::all)]
+mod p256_vectors;
+
 #[allow(clippy::unreadable_literal)]
 #[allow(clippy::unusual_byte_groupings)]
 #[cfg(test)]
 mod tests {
-    use p256::elliptic_curve::rand_core::OsRng;
+    use rand_core::OsRng;
 
     use super::*;
     extern crate std;
@@ -1121,6 +1165,116 @@ mod tests {
     #[inline]
     fn shared_secret(hi: u128, lo: u128) -> DHKey {
         DHKey(ecdh::SharedSecret::from(u256::<p256::FieldBytes>(hi, lo)))
+    }
+
+    /// The local key and its negation (same X, y -> p - y) are refused as the peer key
+    /// (CVE-2020-26558); a point off the curve is refused too.
+    #[test]
+    fn dh_key_refuses_reflected_negated_and_invalid() {
+        use p256::elliptic_curve::sec1::{Coordinates, FromSec1Point, ToSec1Point};
+        let ska = secret_key(
+            0x3f49f6d4_a3c55f38_74c9b3e3_d2103f50,
+            0x4aff607b_eb40b799_5899b8a6_cd3c1abd,
+        );
+        let skb = secret_key(
+            0x55188b3d_32f6bb9a_900afcfb_eed4e72a,
+            0x59cb9ac2_f19d7cfb_6b4fdd49_f47fc5fd,
+        );
+        let (pka, pkb) = (ska.public_key(), skb.public_key());
+        assert!(ska.dh_key(pkb, &pka).is_some());
+        assert!(skb.dh_key(pkb, &pkb).is_none());
+
+        let enc = p256::Sec1Point::from_affine_coordinates(&pkb.x.0 .0.into(), &pkb.y.0.into(), false);
+        let point = p256::AffinePoint::from_sec1_point(&enc).unwrap();
+        let neg = (-point).to_sec1_point(false);
+        let Coordinates::Uncompressed { x, y } = neg.coordinates() else {
+            panic!("uncompressed point expected");
+        };
+        let negated = PublicKey {
+            x: PublicKeyX(Coord(*x.as_ref())),
+            y: Coord(*y.as_ref()),
+        };
+        assert_eq!(negated.x, pkb.x);
+        assert_ne!(negated.y, pkb.y);
+        assert!(skb.dh_key(negated, &pkb).is_none());
+        // The negated key of another party is a valid peer key.
+        assert!(ska.dh_key(negated, &pka).is_some());
+
+        let mut off_curve = pkb;
+        off_curve.y.0[31] ^= 1;
+        assert!(ska.dh_key(off_curve, &pka).is_none());
+    }
+
+    /// The `rand_core` 0.6 -> 0.10 adapter forwards the wrapped generator's output unchanged, so
+    /// a seeded key generation is reproducible and matches a scalar built from the same draw.
+    #[test]
+    fn keygen_through_adapter_is_deterministic() {
+        use p256::elliptic_curve::rand_core::Rng;
+        use rand_core::SeedableRng;
+        let seed = [7u8; 32];
+
+        let mut a = rand_chacha::ChaCha12Rng::from_seed(seed);
+        let mut b = rand_chacha::ChaCha12Rng::from_seed(seed);
+        let mut buf = [0u8; 40];
+        Rng06(&mut a).fill_bytes(&mut buf);
+        let mut expect = [0u8; 40];
+        b.fill_bytes(&mut expect);
+        assert_eq!(buf, expect);
+        assert_eq!(Rng06(&mut a).next_u32(), b.next_u32());
+        assert_eq!(Rng06(&mut a).next_u64(), b.next_u64());
+
+        let k1 = SecretKey::new(&mut rand_chacha::ChaCha12Rng::from_seed(seed));
+        let k2 = SecretKey::new(&mut rand_chacha::ChaCha12Rng::from_seed(seed));
+        assert_eq!(k1.public_key(), k2.public_key());
+        let k3 = SecretKey::new(&mut rand_chacha::ChaCha12Rng::from_seed([8u8; 32]));
+        assert_ne!(k1.public_key(), k3.public_key());
+    }
+
+    /// Every case of the self-test table through the RustCrypto `SecretKey::dh_key`, the way the
+    /// on-target self-test drives the cortex-m4 one: 65-byte peers as `04 || x || y`, anything
+    /// else refused. The LESC path must refuse `ValidButBleRejects` (peer X equal to the local X,
+    /// or the debug key) and every invalid point, and match the expected secret otherwise.
+    #[test]
+    fn p256_vectors_through_dh_key() {
+        use super::p256_vectors::{Kind, CASES};
+        let mut failed = std::vec::Vec::new();
+        let mut rejects = 0;
+        for c in CASES.iter() {
+            let sk = Option::<p256::NonZeroScalar>::from(p256::NonZeroScalar::from_repr(c.sk.into()))
+                .map(SecretKey)
+                .expect("table secrets are in 1..n-1");
+            let local = sk.public_key();
+            let out = if c.peer.len() == 65 {
+                let mut x = [0u8; 32];
+                let mut y = [0u8; 32];
+                x.copy_from_slice(&c.peer[1..33]);
+                y.copy_from_slice(&c.peer[33..65]);
+                let peer = PublicKey {
+                    x: PublicKeyX(Coord(x)),
+                    y: Coord(y),
+                };
+                sk.dh_key(peer, &local)
+                    .map(|d| <[u8; 32]>::from(*d.0.raw_secret_bytes()))
+            } else {
+                None
+            };
+            let ok = match (c.kind, out) {
+                (Kind::Valid, Some(s)) => s == c.shared,
+                (Kind::ValidButBleRejects, None) => {
+                    rejects += 1;
+                    true
+                }
+                (Kind::Invalid, None) => true,
+                (Kind::Either, None) => true,
+                (Kind::Either, Some(s)) => s == c.shared,
+                _ => false,
+            };
+            if !ok {
+                failed.push(c.name);
+            }
+        }
+        assert!(failed.is_empty(), "cases failed: {failed:?}");
+        assert!(rejects > 0, "the table has LESC-refused cases");
     }
 
     #[test]

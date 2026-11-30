@@ -1,8 +1,11 @@
 # RUSTSEC-2026-0387: crypto-bigint 0.5.5 timing side channel, reached through RustCrypto p256 0.13.
-# Accepted for HOST/TEST lockfiles only: here p256 is used by host tests (trouble-host's
-# `security-rustcrypto` backend) or as an independent reference implementation (p256-vectors), and
-# is never linked into shipped firmware. The firmware lockfile (fw-nrf/Cargo.lock) uses
-# trouble-host's `security-p256-cortex-m4` backend and was verified free of crypto-bigint
-# and p256 (`cargo tree -i crypto-bigint` finds nothing; `cargo audit` is clean).
+# Accepted for this HOST lockfile only: the workspace's em-app (`ble`, under `--all-features`)
+# uses crates.io trouble-host 0.8, whose `security` feature pulls p256 0.13. Nothing built here is
+# shipped firmware. The firmware lockfiles do not have it: fw-nrf/Cargo.lock uses the vendored
+# trouble-host's `security-p256-cortex-m4` backend and has neither crypto-bigint nor p256 (CI
+# checks with `cargo tree -i`); fw-esp/Cargo.lock uses the vendored `security-rustcrypto` backend
+# on p256 0.14 (crypto-bigint 0.7, not affected). fw-nrf/tools/p256-vectors is on p256 0.14 too.
+# Drop this ignore once the workspace uses the vendored trouble-host (or a crates.io release on
+# p256 0.14).
 [advisories]
 ignore = ["RUSTSEC-2026-0387"]

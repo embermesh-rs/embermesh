@@ -856,6 +856,19 @@ impl<'stack, C: Controller, P: PacketPool> StackBuilder<'stack, C, P> {
         self
     }
 
+    /// Set a 32-byte seed from the application's own random source. The host XORs it into the
+    /// seed it reads from the controller (`LE_Rand`) when the runner starts, before it draws the
+    /// LESC key pair, nonces and keys, and then wipes it, so pairing randomness does not rest on
+    /// the controller's `LE_Rand` output alone. Use a fresh full-entropy value each boot; the
+    /// caller wipes its own copy.
+    ///
+    /// Only with the feature `host-rng-seed` (vendored patch).
+    #[cfg(feature = "host-rng-seed")]
+    pub fn set_random_generator_seed(mut self, seed: &[u8; 32]) -> Self {
+        self.host_state().connections.security_manager.set_host_seed(seed);
+        self
+    }
+
     /// Set the IO capabilities used by the security manager.
     ///
     /// Only relevant if the feature `security` is enabled.
