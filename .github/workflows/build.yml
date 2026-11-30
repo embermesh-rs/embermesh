@@ -3,7 +3,8 @@ name: Build images
 # Builds every firmware image with `cargo xtask build all` (nRF52840 UF2, nRF54L15 ELF and hex,
 # ESP32-S3 images), which fails on a size-gate overrun, and uploads fw-nrf/out as the
 # "firmware-images" artifact and fw-esp/out as "firmware-images-esp". Only "firmware-images" is
-# released. Called by Firmware (every push) and by Release (a tag).
+# released (with the nRF52 *-ota.zip packages in it); Release builds and signs the ESP32-S3
+# images in its own job (esp: false here). Called by Firmware (every push) and by Release (a tag).
 on:
   workflow_call:
     inputs:
@@ -11,6 +12,10 @@ on:
         description: Also build the dev-only p256-selftest image (checked, never published)
         type: boolean
         default: false
+      esp:
+        description: Also build the ESP32-S3 images (Release builds, signs and checks them itself)
+        type: boolean
+        default: true
       retention-days:
         description: How long the artifact is kept
         type: number
@@ -68,11 +73,15 @@ jobs:
       - name: List the image table
         run: cargo --locked xtask list
       - name: Build all images and check size gates
+        env:
+          WITH_ESP: ${{ inputs.esp }}
         run: |
           set -euo pipefail
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           export SOURCE_DATE_EPOCH
-          cargo --locked xtask build all 2>&1 | tee "$RUNNER_TEMP/xtask-build.log"
+          args=()
+          if [ "$WITH_ESP" != "true" ]; then args+=(--no-esp); fi
+          cargo --locked xtask build all "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/xtask-build.log"
           if grep -q 'WARN' "$RUNNER_TEMP/xtask-build.log"; then
             echo "::error::cargo xtask build all reported size-gate warnings"
             exit 1
@@ -80,14 +89,21 @@ jobs:
       - name: Check the shipped images exist
         run: |
           set -euo pipefail
-          # Fifteen nRF52840 images (3 boards x 5 roles), the RAK3401 1 W pair, five nRF54L15 images.
+          # Fifteen nRF52840 images (3 boards x 5 roles), the RAK3401 1 W pair, five nRF54L15 images;
+          # each nRF52840 image has its OTA package (-ota.zip) beside it.
           for board in xiao_nrf52840 heltec_t1 lilygo_techo; do
             for role in repeater companion room_server sensor kiss; do
-              test -s "fw-nrf/out/${board}_${role}.uf2" || { echo "::error::missing ${board}_${role}.uf2"; exit 1; }
+              for ext in .uf2 -ota.zip; do
+                f="fw-nrf/out/${board}_${role}${ext}"
+                test -s "$f" || { echo "::error::missing $f"; exit 1; }
+              done
             done
           done
           for role in repeater companion; do
-            test -s "fw-nrf/out/rak3401_1w_${role}.uf2" || { echo "::error::missing rak3401_1w_${role}.uf2"; exit 1; }
+            for ext in .uf2 -ota.zip; do
+              f="fw-nrf/out/rak3401_1w_${role}${ext}"
+              test -s "$f" || { echo "::error::missing $f"; exit 1; }
+            done
           done
           for role in repeater companion room_server sensor kiss; do
             for ext in elf hex; do
@@ -97,6 +113,7 @@ jobs:
       # Per board: the app image (.bin), the merged flash image (-merged.bin) and the ELF. The
       # RAK3112 images are dev and test only.
       - name: Check the ESP32-S3 images exist
+        if: ${{ inputs.esp }}
         run: |
           set -euo pipefail
           for role in repeater companion room_server sensor kiss observer; do
@@ -129,14 +146,17 @@ jobs:
           name: firmware-images
           path: |
             embermesh/fw-nrf/out/*.uf2
+            embermesh/fw-nrf/out/*-ota.zip
             embermesh/fw-nrf/out/xiao_nrf54l15_*.elf
             embermesh/fw-nrf/out/xiao_nrf54l15_*.hex
             !embermesh/fw-nrf/out/*_maint.*
+            !embermesh/fw-nrf/out/*_maint-*
           if-no-files-found: error
           retention-days: ${{ inputs.retention-days }}
-      # The ESP32-S3 images are an artifact only; Release does not download this one, and the
-      # RAK3112 images in it must never be published.
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      # The ESP32-S3 images are an artifact only; Release does not download this one (it builds,
+      # signs and publishes its own), and the RAK3112 images in it must never be published.
+      - if: ${{ inputs.esp }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: firmware-images-esp
           path: |

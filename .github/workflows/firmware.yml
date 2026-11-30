@@ -101,6 +101,10 @@ jobs:
       # does not check them.
       - name: clippy (bins with wifi, for the observer images)
         run: cargo clippy --locked --release --bins --features wifi -- -D warnings
+      # The OTA code (`ota`: the slot writer, the package check, the HTTP upload) is behind a
+      # feature, so the default clippy above does not compile it. `wifi` implies `ota`, `net`.
+      - name: clippy (bins with ota, for the WiFi OTA images)
+        run: cargo clippy --locked --release --bins --features ota -- -D warnings
       - name: Build every binary
         run: cargo build --locked --release
 

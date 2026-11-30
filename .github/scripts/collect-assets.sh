@@ -3,19 +3,21 @@
 # nRF54 tools) in a directory. An explicit list, no globs: a missing image is an error, and a
 # debug-only image (bring-up, p256_selftest, -dev) can never be published by accident.
 #
-#   .github/scripts/collect-assets.sh <out dir> <tools dir> <tag> <dist dir>
+#   .github/scripts/collect-assets.sh <out dir> <tools dir> <tag> <dist dir> <esp dir>
+#
+# <esp dir> holds the signed XIAO ESP32-S3 files the release workflow's esp job built and checked.
 set -euo pipefail
-out="${1:?out dir}" tools="${2:?tools dir}" tag="${3:?tag}" dist="${4:?dist dir}"
+out="${1:?out dir}" tools="${2:?tools dir}" tag="${3:?tag}" dist="${4:?dist dir}" esp="${5:?esp dir}"
 mkdir -p "$dist"
 
 roles=(repeater companion room_server sensor kiss)
 for board in xiao_nrf52840 heltec_t1 lilygo_techo; do
   for role in "${roles[@]}"; do
-    install -m 644 "$out/${board}_${role}.uf2" "$dist/"
+    install -m 644 "$out/${board}_${role}.uf2" "$out/${board}_${role}-ota.zip" "$dist/"
   done
 done
 for role in repeater companion; do
-  install -m 644 "$out/rak3401_1w_${role}.uf2" "$dist/"
+  install -m 644 "$out/rak3401_1w_${role}.uf2" "$out/rak3401_1w_${role}-ota.zip" "$dist/"
 done
 for role in "${roles[@]}"; do
   for ext in hex elf; do
@@ -23,12 +25,14 @@ for role in "${roles[@]}"; do
   done
 done
 
-# TODO(ESP32-S3 release): the XIAO ESP32-S3 images (xiao_esp32s3_*: .bin, -merged.bin, .elf in
-# fw-esp/out, uploaded by build.yml as the firmware-images-esp artifact) are NOT published yet,
-# because fw-esp is still mostly stubbed. When it is done: download that artifact in release.yml,
-# add the explicit xiao_esp32s3_* list here, and add the files to the checks in build.yml and the
-# release notes. The RAK3112 images (rak3112_*) are dev and test only: never add them, and keep the
-# "No RAK3112 images in the release" step in release.yml.
+# XIAO ESP32-S3: the merged flash image of every role, and the signed OTA package of the roles that
+# have one. Not the RAK3112 (rak3112_*, dev and test only) and not the observer (unreleased).
+for role in companion repeater room_server sensor kiss; do
+  install -m 644 "$esp/xiao_esp32s3_${role}-merged.bin" "$dist/"
+done
+for role in companion repeater room_server; do
+  install -m 644 "$esp/xiao_esp32s3_${role}.ota" "$dist/"
+done
 
 # Only what flashing needs; the paths inside are tools/<file>, as docs/flashing.md runs them.
 tar --owner=0 --group=0 --numeric-owner --sort=name --mtime=@0 \

@@ -1,10 +1,20 @@
 name: Release
 
 # Pushing a pre-release tag (v1.18.0.1-rc.1) builds every image and makes a GitHub pre-release with
-# the nRF52840 UF2 images, the nRF54L15 hex and ELF images, the nRF54 flashing tools and
-# SHA256SUMS, with notes generated from the commits since the previous tag. The Prerelease
+# the nRF52840 UF2 images and OTA packages (*-ota.zip), the nRF54L15 hex and ELF images, the
+# XIAO ESP32-S3 signed OTA packages (.ota) and merged images (-merged.bin), the nRF54 flashing
+# tools and SHA256SUMS, with notes generated from the commits since the previous tag. The Prerelease
 # workflow starts it by hand on the tag it makes (Run workflow, on a tag, does the same as pushing
 # that tag). Only -rc.<n> tags are accepted: a final release is a decision for a later change here.
+#
+# ESP32-S3 OTA signing. The maintainer generates the release key once, offline, with
+# `cargo xtask ota-keygen <dir>` (the dir outside any git work tree), keeps the seed offline, and
+# stores the PUBLIC key as the repository variable EM_OTA_PUBKEY (64 hex digits) and the SIGNING
+# key as the secret EM_OTA_SIGNING_KEY of the protected environment `release` (set required
+# reviewers and a tag-only deployment rule on it). The `esp` job below builds the ESP images with
+# EM_OTA_PUBKEY (the build fails if it is empty), signs the .ota packages in the same job, with the
+# secret on that one step only, and checks that every published ESP file carries the release key.
+# Never set EM_OTA_PUBKEY to a node identity key.
 on:
   push:
     tags: ["v*"]
@@ -50,11 +60,102 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       selftest: false
+      esp: false
       retention-days: 7
+
+  # Build, sign and check the ESP32-S3 images in ONE job: only files built here are signed. Runs on
+  # a tag only, in the protected `release` environment (its approval gate and its secret). No step
+  # but "Sign the OTA packages" sees the signing key; the build steps, which run the repository's
+  # code, have only the public key.
+  esp:
+    name: ESP32-S3 images, signed
+    needs: check
+    if: ${{ github.ref_type == 'tag' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: release
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      EM_OTA_PUBKEY: ${{ vars.EM_OTA_PUBKEY }}
+    defaults:
+      run:
+        working-directory: embermesh
+    steps:
+      - name: The release public key is set
+        run: |
+          if ! [[ "$EM_OTA_PUBKEY" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::the variable EM_OTA_PUBKEY is empty or not 64 hex digits: no release without the OTA public key (see the comment at the top of release.yml)"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: embermesh
+          persist-credentials: false
+      - uses: ./embermesh/.github/actions/ember-meshcore
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-fw-esp-${{ hashFiles('embermesh/fw-esp/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-fw-esp-
+      - name: Install the stable host toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: ./embermesh/.github/actions/esp-toolchain
+      # The xtask is built here, with no secret in the environment, and run as a binary below.
+      - name: Build the xtask
+        run: cargo build --locked -p xtask --release
+      # Only the images the release publishes (the observers and RAK3112 are not). A size-gate
+      # WARN fails the build, as in build.yml.
+      - name: Build the XIAO ESP32-S3 images with the release key
+        env:
+          ONLY: xiao_esp32s3_companion xiao_esp32s3_repeater xiao_esp32s3_room_server xiao_esp32s3_sensor xiao_esp32s3_kiss
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          target/release/xtask build all 2>&1 | tee "$RUNNER_TEMP/xtask-esp.log"
+          if grep -q 'WARN' "$RUNNER_TEMP/xtask-esp.log"; then
+            echo "::error::xtask build all reported size-gate warnings"
+            exit 1
+          fi
+          for role in companion repeater room_server sensor kiss; do
+            test -s "fw-esp/out/xiao_esp32s3_${role}-merged.bin" || { echo "::error::missing xiao_esp32s3_${role}-merged.bin"; exit 1; }
+          done
+          for role in companion repeater room_server; do
+            test -s "fw-esp/out/xiao_esp32s3_${role}.ota" || { echo "::error::missing xiao_esp32s3_${role}.ota"; exit 1; }
+          done
+      # The only step with the signing key: on stdin, out of the environment of the xtask, and no
+      # core dump. xtask sign refuses dev and bench images and images built for another key.
+      - name: Sign the OTA packages
+        env:
+          EM_OTA_SIGNING_KEY: ${{ secrets.EM_OTA_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          printf '%s\n' "$EM_OTA_SIGNING_KEY" | env -u EM_OTA_SIGNING_KEY target/release/xtask sign --key-stdin fw-esp/out/xiao_esp32s3_*.ota
+      - name: Every ESP32-S3 file carries the release key
+        run: |
+          set -euo pipefail
+          python3 -I .github/scripts/verify-esp-key.py "$EM_OTA_PUBKEY" \
+            fw-esp/out/xiao_esp32s3_*.bin fw-esp/out/xiao_esp32s3_*.ota
+      # The published ones only: the OTA packages and the merged images.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: firmware-images-esp-release
+          path: |
+            embermesh/fw-esp/out/xiao_esp32s3_*.ota
+            embermesh/fw-esp/out/xiao_esp32s3_*-merged.bin
+          if-no-files-found: error
+          retention-days: 7
 
   release:
     name: GitHub pre-release
-    needs: build
+    needs: [build, esp]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -74,11 +175,12 @@ jobs:
       - name: Download the images
         run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name firmware-images --dir images
 
-      # TODO(ESP32-S3 release): the XIAO ESP32-S3 images are built by the build job (artifact
-      # firmware-images-esp) but not published yet: fw-esp is still mostly stubbed. See the TODO in
-      # .github/scripts/collect-assets.sh for what to change when it is done.
+      # The signed ESP32-S3 files, built and checked by the esp job (not firmware-images-esp).
+      - name: Download the signed ESP32-S3 images
+        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name firmware-images-esp-release --dir images-esp
+
       - name: Collect the files to publish
-        run: .github/scripts/collect-assets.sh images fw-nrf/tools "$TAG" dist
+        run: .github/scripts/collect-assets.sh images fw-nrf/tools "$TAG" dist images-esp
 
       # Tool images (*_maint.*) are built but published later as a separate tools bundle. The
       # collect script lists the release files by name; this refuses one that slips into dist or SHA256SUMS.
@@ -95,12 +197,17 @@ jobs:
           fi
 
       # RAK3112 images are for development and test until soaked (`release: false` in
-      # xtask/src/table.rs). They are not in the collect script's list; this refuses one that slips in.
+      # xtask/src/table.rs), and the observer images stay unpublished (OBSERVER_RELEASED there).
+      # They are not in the collect script's list; this refuses one that slips in.
       - name: No RAK3112 images in the release
         run: |
           set -euo pipefail
           if find dist -name 'rak3112_*' | grep -q . || grep -q 'rak3112_' dist/SHA256SUMS; then
             echo "::error::RAK3112 images are dev and test only and must not be published"
+            exit 1
+          fi
+          if find dist -name '*_observer*' | grep -q . || grep -q '_observer' dist/SHA256SUMS; then
+            echo "::error::observer images are not released yet (OBSERVER_RELEASED in xtask/src/table.rs)"
             exit 1
           fi
 
