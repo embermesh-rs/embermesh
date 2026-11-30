@@ -1,8 +1,9 @@
 name: Build images
 
-# Builds every shipped firmware image with `cargo xtask build all` (nRF52840 UF2 and nRF54L15 ELF and
-# hex), which fails on a size-gate overrun, and uploads fw-nrf/out as the "firmware-images"
-# artifact. Called by Firmware (every push) and by Release (a tag).
+# Builds every firmware image with `cargo xtask build all` (nRF52840 UF2, nRF54L15 ELF and hex,
+# ESP32-S3 images), which fails on a size-gate overrun, and uploads fw-nrf/out as the
+# "firmware-images" artifact and fw-esp/out as "firmware-images-esp". Only "firmware-images" is
+# released. Called by Firmware (every push) and by Release (a tag).
 on:
   workflow_call:
     inputs:
@@ -24,7 +25,7 @@ env:
 
 jobs:
   images:
-    name: cargo xtask build all (nRF52840 and nRF54L15)
+    name: cargo xtask build all (nRF52840, nRF54L15, ESP32-S3)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     defaults:
@@ -53,6 +54,9 @@ jobs:
       - name: Install the pinned nightly from fw-nrf/rust-toolchain.toml
         working-directory: embermesh/fw-nrf
         run: rustup toolchain install
+      # The `esp` toolchain of fw-esp/rust-toolchain.toml and espflash (the xtask runs both for the
+      # ESP32-S3 images, after the nRF ones).
+      - uses: ./embermesh/.github/actions/esp-toolchain
       # littlefs2-sys and p256-cortex-m4-sys compile C through vendor/cshim/clang-thumb.
       - name: Install clang
         run: |
@@ -90,6 +94,23 @@ jobs:
               test -s "fw-nrf/out/xiao_nrf54l15_${role}.${ext}" || { echo "::error::missing xiao_nrf54l15_${role}.${ext}"; exit 1; }
             done
           done
+      # Per board: the app image (.bin), the merged flash image (-merged.bin) and the ELF. The
+      # RAK3112 images are dev and test only.
+      - name: Check the ESP32-S3 images exist
+        run: |
+          set -euo pipefail
+          for role in repeater companion room_server sensor kiss; do
+            for ext in bin elf; do
+              test -s "fw-esp/out/xiao_esp32s3_${role}.${ext}" || { echo "::error::missing xiao_esp32s3_${role}.${ext}"; exit 1; }
+            done
+            test -s "fw-esp/out/xiao_esp32s3_${role}-merged.bin" || { echo "::error::missing xiao_esp32s3_${role}-merged.bin"; exit 1; }
+          done
+          for role in repeater room_server sensor kiss; do
+            for ext in bin elf; do
+              test -s "fw-esp/out/rak3112_${role}.${ext}" || { echo "::error::missing rak3112_${role}.${ext}"; exit 1; }
+            done
+            test -s "fw-esp/out/rak3112_${role}-merged.bin" || { echo "::error::missing rak3112_${role}-merged.bin"; exit 1; }
+          done
       - name: Build the p256-selftest image
         if: ${{ inputs.selftest }}
         run: |
@@ -111,5 +132,15 @@ jobs:
             embermesh/fw-nrf/out/xiao_nrf54l15_*.elf
             embermesh/fw-nrf/out/xiao_nrf54l15_*.hex
             !embermesh/fw-nrf/out/*_maint.*
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days }}
+      # The ESP32-S3 images are an artifact only; Release does not download this one, and the
+      # RAK3112 images in it must never be published.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: firmware-images-esp
+          path: |
+            embermesh/fw-esp/out/*.bin
+            embermesh/fw-esp/out/*.elf
           if-no-files-found: error
           retention-days: ${{ inputs.retention-days }}

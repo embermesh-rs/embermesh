@@ -150,3 +150,32 @@ jobs:
       # The nRF54 flash tools run against a stub probe-rs: no probe, no probe-rs needed.
       - name: nRF54 flashing tools
         run: python3 -I fw-nrf/tools/tests/test_tools.py
+
+  fw-esp-host:
+    name: fw-esp host tests (pure logic and partition tables)
+    needs: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: embermesh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: embermesh
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-fw-esp-host-${{ hashFiles('embermesh/fw-esp/host-tests/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-fw-esp-host-
+      # From the repository root, not fw-esp: fw-esp/.cargo/config.toml sets the Xtensa target and
+      # build-std, so a host cargo test inside fw-esp fails. These tests run on the stable
+      # toolchain of rust-toolchain.toml.
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: host-tests
+        run: cargo test --locked --manifest-path fw-esp/host-tests/Cargo.toml

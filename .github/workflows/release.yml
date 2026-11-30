@@ -74,6 +74,9 @@ jobs:
       - name: Download the images
         run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name firmware-images --dir images
 
+      # TODO(ESP32-S3 release): the XIAO ESP32-S3 images are built by the build job (artifact
+      # firmware-images-esp) but not published yet: fw-esp is still mostly stubbed. See the TODO in
+      # .github/scripts/collect-assets.sh for what to change when it is done.
       - name: Collect the files to publish
         run: .github/scripts/collect-assets.sh images fw-nrf/tools "$TAG" dist
 
@@ -88,6 +91,16 @@ jobs:
           fi
           if grep -q '_maint' dist/SHA256SUMS; then
             echo "::error::maint tool images must not be in SHA256SUMS"
+            exit 1
+          fi
+
+      # RAK3112 images are for development and test until soaked (`release: false` in
+      # xtask/src/table.rs). They are not in the collect script's list; this refuses one that slips in.
+      - name: No RAK3112 images in the release
+        run: |
+          set -euo pipefail
+          if find dist -name 'rak3112_*' | grep -q . || grep -q 'rak3112_' dist/SHA256SUMS; then
+            echo "::error::RAK3112 images are dev and test only and must not be published"
             exit 1
           fi
 

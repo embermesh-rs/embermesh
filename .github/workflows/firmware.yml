@@ -1,7 +1,8 @@
 name: Firmware
 
-# The nRF firmware: clippy on the pinned nightly (nRF52840 and nRF54L15), and every
-# image built by build.yml (cargo xtask build all: all UF2 and nRF54 images, with the size gates).
+# The firmware: fw-nrf clippy on the pinned nightly (nRF52840 and nRF54L15); fw-esp format, clippy
+# and build on the Espressif toolchain (ESP32-S3); and every image built by build.yml
+# (cargo xtask build all: all UF2, nRF54 and ESP32-S3 images, with the size gates).
 on:
   push:
   pull_request:
@@ -67,6 +68,37 @@ jobs:
         run: >
           cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf
           --no-default-features --features nrf54l15,p256-selftest -- -D warnings
+
+  fw-esp:
+    name: fw-esp format, clippy and build (ESP32-S3)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: embermesh/fw-esp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: embermesh
+          persist-credentials: false
+      - uses: ./embermesh/.github/actions/ember-meshcore
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-fw-esp-${{ hashFiles('embermesh/fw-esp/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-fw-esp-
+      # fw-esp/rust-toolchain.toml selects the `esp` toolchain, which espup installs (not a rustup
+      # channel); the action also sets LIBCLANG_PATH and puts the Xtensa GCC (littlefs2) on PATH.
+      - uses: ./embermesh/.github/actions/esp-toolchain
+      - name: cargo fmt
+        run: cargo fmt --check
+      - name: clippy (bins)
+        run: cargo clippy --locked --release --bins -- -D warnings
+      - name: Build every binary
+        run: cargo build --locked --release
 
   images:
     name: UF2 and nRF54 images, size gates

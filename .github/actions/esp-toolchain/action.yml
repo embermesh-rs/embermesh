@@ -1,0 +1,27 @@
+name: Install the ESP32-S3 toolchain
+description: >
+  Install the Espressif Rust toolchain (rustup toolchain `esp`, Xtensa GCC and clang, from espup)
+  and espflash, at the versions pinned in .github/scripts/install-esp-toolchain.sh, and put
+  LIBCLANG_PATH and the Xtensa GCC on the environment of the following steps. The toolchain and the
+  two cargo-installed tools are cached under a key of that script, so bumping a pin refreshes it.
+  This repository must be checked out at $GITHUB_WORKSPACE/embermesh first. The fw-esp crates need
+  ember-meshcore beside it as well (the ember-meshcore action).
+
+runs:
+  using: composite
+  steps:
+    - name: Cache the Espressif toolchain, espup and espflash
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.rustup/toolchains/esp
+          ~/.espup
+          ~/export-esp.sh
+          ~/.cargo/bin/espup
+          ~/.cargo/bin/espflash
+        key: esp-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('embermesh/.github/scripts/install-esp-toolchain.sh') }}
+    # Does nothing for what the cache restored; installs the rest. Only a pinned version is used.
+    - name: Install the Espressif toolchain and espflash
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      run: embermesh/.github/scripts/install-esp-toolchain.sh

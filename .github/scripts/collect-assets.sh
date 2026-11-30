@@ -23,6 +23,13 @@ for role in "${roles[@]}"; do
   done
 done
 
+# TODO(ESP32-S3 release): the XIAO ESP32-S3 images (xiao_esp32s3_*: .bin, -merged.bin, .elf in
+# fw-esp/out, uploaded by build.yml as the firmware-images-esp artifact) are NOT published yet,
+# because fw-esp is still mostly stubbed. When it is done: download that artifact in release.yml,
+# add the explicit xiao_esp32s3_* list here, and add the files to the checks in build.yml and the
+# release notes. The RAK3112 images (rak3112_*) are dev and test only: never add them, and keep the
+# "No RAK3112 images in the release" step in release.yml.
+
 # Only what flashing needs; the paths inside are tools/<file>, as docs/flashing.md runs them.
 tar --owner=0 --group=0 --numeric-owner --sort=name --mtime=@0 \
   -C "$tools/.." -czf "$dist/embermesh-nrf54-tools-$tag.tar.gz" \
