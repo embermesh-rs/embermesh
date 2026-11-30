@@ -30,7 +30,8 @@ shows a new public key to its host after the upgrade.
 
 - **BLE bonds.** Your phone must pair again. See [Re-pair the phone](#re-pair-the-phone).
 - **Features EmberMesh does not have.** See [differences.md](differences.md#not-available). Check
-  the list before you move a board that uses WiFi, MQTT or OTA. Only the XIAO ESP32-S3 is
+  the list before you move a board that uses companion WiFi or OTA. A ZephCore observer can move in
+  place to the EmberMesh [observer](observer.md#move-to-or-from-an-observer). Only the XIAO ESP32-S3 is
   supported among ZephCore's ESP32 boards.
 
 ## Before you upgrade

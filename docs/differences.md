@@ -90,7 +90,49 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
 |---|---|
 | KISS modem | Own identity. `KEY_EXCHANGE` with an invalid peer key answers `INVALID_PARAM`. `SET_TX_POWER` also applies to the radio at once. `ENCRYPT_DATA` works up to 478 bytes. |
 | Sensor | Never forwards. Compares passwords in constant time and limits failed logins. Refuses an empty admin password. No voltage field if the board has no battery reading. Boot advert about 10.5 s after boot. |
+| Observer | Listen only; never transmits. See [Observer](#observer) |
 | Room server | Request dropped before the replay window advances when the job queue is busy, so a client retry works. Equal timestamps are refused. |
+
+## Observer
+
+The observer (ESP32-S3 only; setup in [observer.md](observer.md)) is compatible with ZephCore's
+observer: the same topics, JSON and credentials file (`/repeater/obs_creds`). A node moves between
+the two in place. It is not released yet. Deliberate differences:
+
+1. **The node name is JSON-escaped** in `origin`: `"`, `\`, control bytes, and bytes that are not
+   UTF-8 (as `\u00XX`). ZephCore copies it raw and can publish invalid JSON. Other text is copied
+   raw. A message over 1023 bytes is dropped, never cut.
+2. **The banner title is `EmberMesh Observer`**, and its help lists TLS mode 2 and `mqtt.ca`.
+3. **`set mqtt.tls 2`** is TLS with the broker's certificate checked against a stored CA. Any other
+   nonzero value is 1. New: `set mqtt.ca begin|clear` and `get mqtt.ca`.
+4. **Typed secrets echo as `*`** (`set wifi.psk`, `set mqtt.password`). ZephCore echoes them.
+5. **`set lat nan` and `set lon nan` are refused** with ZephCore's range text.
+6. **Numbers saturate at 32 bits** (`atoi`), and an out-of-range value is refused.
+7. **`set mqtt.iata` takes letters and digits only.** ZephCore accepts `/`, `+` and `#`, which
+   break the topic.
+8. **The MQTT client id is `<name>-<8 key hex digits>`**, so two nodes with one name do not clash.
+9. **New topics (after `set mqtt.iata`) and a new client id (after `set name`) apply at the next
+   reconnect.**
+10. **SNTP may set the clock in either direction**, and does not start the 7-day hold-off of the
+    mesh time sync.
+11. **The self-advert is sent only from a trusted clock** (retained clock or SNTP), and its
+    timestamp is capped at the last trusted reading plus the time since.
+12. **The connect-time status and self-advert are retried every second** if the queue is full.
+    Queued packets are sent before the status.
+13. **Unreadable credentials are never overwritten with defaults.** The CA file is written only
+    when the CA changes.
+14. **`erase` replies before it formats**, and the node reboots 2 seconds later.
+15. **A first boot on a volume without role data is never formatted.**
+16. **The reconnect backoff resets only after a session proves itself** (the first PINGRESP, or 60
+    seconds up), not on CONNACK.
+17. **The SNTP request carries a random nonce** that the answer must echo, and the answer must pass
+    a plausibility window (2025 to 20 years after the build).
+
+TRACE packets are published with ZephCore's hash. It matches ZephCore and differs from upstream
+MeshCore's.
+
+The observer has no BLE. A backup of an observer node holds the WiFi PSK and the MQTT password in
+plaintext, with the private key.
 
 ## Boards
 
@@ -134,7 +176,7 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
   - *BLE address.* The identity address is derived from the chip's MAC and differs from the one
     ZephCore uses, so re-pair the phone (this adds to the bond change above).
   - *RAK3112 images* are for development and test. They are built but not released, and have no
-    companion role.
+    companion role. Both boards have an observer image (about 1.2 MB), also not released.
 
 ## Tools
 
@@ -186,7 +228,7 @@ you move a node.
 |---|---|
 | Other ESP32-S3 boards | Not supported. Only the XIAO ESP32-S3 (release) and RAK3112 (development and test) have images |
 | ESP32-S3: companion on RAK3112, light sleep, battery reading | Not yet |
-| Observer role, WiFi, MQTT (`uplink.*`) | Planned, ESP32-S3 only |
+| Observer role (WiFi, MQTT) | ESP32-S3 only; built, not released yet. See [Observer](#observer). `uplink.*` commands: not available |
 | Over-the-air updates | Planned. `start ota` replies `Err: no OTA in this build - flash over USB` |
 | Bridges (ESP-NOW, RS232) | Planned, low priority |
 | Companion WiFi | Not on any current board |

@@ -16,7 +16,8 @@ with [building.md](building.md), or use a prebuilt set.
 ## Before you start
 
 - Pick the image that matches your board and the role you want. Roles: `companion` (phone app over
-  BLE or USB), `repeater`, `room_server`, `sensor`, `kiss` (KISS modem on the USB serial port). The
+  BLE or USB), `repeater`, `room_server`, `sensor`, `kiss` (KISS modem on the USB serial port), and on the ESP32-S3 boards
+  `observer` (hears the mesh and publishes to MQTT over WiFi; see [observer.md](observer.md)). The
   RAK3401 has only `companion` and `repeater`.
 - Do not erase the whole chip. The firmware keeps its identity, settings, contacts and BLE bonds in
   flash outside the app area, and a UF2 flash leaves them alone. A whole-chip erase loses them. On
@@ -470,9 +471,9 @@ Two boards, one tool. You flash over the chip's USB-Serial-JTAG port with `espfl
 `cargo xtask`. Nothing needs a debug probe or a bootloader drive.
 
 - **Seeed XIAO ESP32-S3 + Wio-SX1262** (8 MB flash) is the release board. Roles: `companion`,
-  `repeater`, `room_server`, `sensor`, `kiss`.
+  `repeater`, `room_server`, `sensor`, `kiss`, and `observer` (built, not released yet).
 - **RAK3112** (16 MB flash; it is the module on the RAK3312 core) has `repeater`, `room_server`,
-  `sensor` and `kiss`, and no companion. Its images are for development and test. They are built but
+  `sensor`, `kiss` and `observer`, and no companion. Its images are for development and test. They are built but
   never released until they have been soaked. Do not put them on a node you rely on.
 
 Prebuilt ESP32-S3 images are not published with releases yet. Build them (see
@@ -579,6 +580,19 @@ EmberMesh v1.18.0.1 (Build: 27 Nov 2026)
 
 A new node does not transmit until you set a radio preset. See [After flashing](#after-flashing).
 
+### The observer image
+
+```sh
+cargo xtask build xiaos3 observer
+cargo xtask flash xiaos3 observer --serial AA:BB:CC:DD:EE:FF
+```
+
+The same rules apply (a node that runs other firmware needs `--backup`). The observer never
+transmits, so the radio-preset steps in [After flashing](#after-flashing) do not apply to it. It
+has no BLE and no companion port. After the flash, open the USB console and set up WiFi and the
+broker: [observer.md](observer.md#set-it-up). A node that ran a ZephCore observer keeps its WiFi
+and broker settings; a repeater keeps its identity.
+
 ### Download mode and power-off
 
 - `start dfu` on the console (and `dfu` in the fault console) reboots the chip into the ROM
@@ -623,7 +637,9 @@ The 16 MB RAK3112 reads twice as much. It writes the files, with `.crc` last, re
 | `board.txt` | The board, the chip, and `device=` (the node's MAC, 12 hex digits) |
 | `.crc` | SHA-256 and size of each file |
 
-The files are mode 600 and the directory mode 700, because they hold the node's private key. The
+The files are mode 600 and the directory mode 700, because they hold the node's private key. On a
+node that ran an observer, `full.bin` and `lfs.bin` also hold the WiFi PSK and the MQTT password,
+in plaintext. The
 directory must be new or empty, and outside a git work tree or ignored by git. If `git` is not
 installed xtask cannot tell, and stops unless `EMBERMESH_ALLOW_NO_GIT=1` is set. Do not commit the
 backup.

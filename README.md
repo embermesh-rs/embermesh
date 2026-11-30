@@ -14,8 +14,10 @@ Rust firmware for MeshCore mesh radio nodes, built on Embassy. It is a port of Z
 ZephCore's on-air protocol, phone-app protocol, files and CLI. A node running ZephCore can be
 upgraded in place and keeps its identity, contacts and settings, and can be put back.
 
-Roles: **companion** (phone app over BLE or USB), **repeater**, **room server**, **sensor**, and
-**KISS modem**.
+Roles: **companion** (phone app over BLE or USB), **repeater**, **room server**, **sensor**,
+**KISS modem**, and on the ESP32-S3 boards the **observer** (hears the mesh and publishes each
+packet as JSON to an MQTT broker over WiFi; ZephCore-compatible; built, not released yet; see
+[docs/observer.md](docs/observer.md)).
 
 ## Supported boards
 
@@ -26,8 +28,8 @@ Roles: **companion** (phone app over BLE or USB), **repeater**, **room server**,
 | LilyGo T-Echo | nRF52840 | SX1262 | all five | UF2 |
 | RAK3401 + RAK13302 1 W | nRF52840 | SX1262 | companion, repeater | UF2 |
 | Seeed XIAO nRF54L15 + Wio-SX1262 | nRF54L15 | SX1262 | all five | SWD (`probe-rs` and the scripts in `fw-nrf/tools/`) |
-| Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | SX1262 | all five | `cargo xtask flash` over USB (`espflash`) |
-| RAK3112 (ESP32-S3 module of the RAK3312 core) | ESP32-S3 | SX1262 | repeater, room server, sensor, KISS | Development and test only: built, not released |
+| Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | SX1262 | all five, and observer (not released yet) | `cargo xtask flash` over USB (`espflash`) |
+| RAK3112 (ESP32-S3 module of the RAK3312 core) | ESP32-S3 | SX1262 | repeater, room server, sensor, KISS, observer | Development and test only: built, not released |
 
 The nRF54L15 and ESP32-S3 ports are the newest. Back up the node before you flash it, and read the
 status note in [docs/flashing.md](docs/flashing.md#xiao-nrf54l15-swd) and the
@@ -77,6 +79,7 @@ Espressif toolchain; `cargo xtask build all --no-esp` skips them
 | [docs/building.md](docs/building.md) | Toolchains (stable for the host, a pinned nightly for nRF firmware, the Espressif toolchain for ESP32-S3), `cargo xtask`, the `ONLY` filter, features |
 | [docs/flashing.md](docs/flashing.md) | Flashing each board, backup, restore and recovery for the nRF52840 boards, the nRF54L15 and the ESP32-S3 boards |
 | [docs/cli.md](docs/cli.md) | Every CLI command and setting, with ZephCore parity notes |
+| [docs/observer.md](docs/observer.md) | Setting up the observer: WiFi, MQTT, TLS and the CA, what it publishes |
 | [docs/migrating-from-zephcore.md](docs/migrating-from-zephcore.md) | Upgrading a ZephCore node in place, and going back |
 | [docs/differences.md](docs/differences.md) | What differs from ZephCore and MeshCore |
 | [AGENTS.md](AGENTS.md) | Contributor rules: commits, gates, hardware safety |

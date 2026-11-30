@@ -1,0 +1,307 @@
+# Observer
+
+The observer is a listen-only node. It hears LoRa packets on the mesh and publishes each one as
+JSON to an MQTT broker over WiFi. It never transmits. Its output is compatible with ZephCore's
+observer, so the same broker, map and tools work with either.
+
+This page is for people who set up an observer and for contributors. The command list is in
+[cli.md](cli.md#observer). The differences from ZephCore's observer are in
+[differences.md](differences.md#observer).
+
+## What you need
+
+- An ESP32-S3 board with a LoRa radio: the Seeed XIAO ESP32-S3 + Wio-SX1262, or the RAK3112
+  (development and test only).
+- A WiFi network (WPA2-PSK or open) that can reach your MQTT broker. The node also asks
+  `pool.ntp.org` for the time over UDP port 123.
+- An MQTT broker. Plain MQTT or TLS 1.2 both work. For a broker with a password, use TLS.
+- The radio settings (frequency, bandwidth, spreading factor, coding rate) of the mesh you want to
+  hear. This page gives no values: use your local mesh's.
+
+The observer image is about 1.2 MB, much larger than the other ESP32-S3 roles, because it carries
+the WiFi driver, the TCP/IP stack and the TLS library. It has no BLE: there is no phone app and no
+pairing.
+
+The observer images are built but not released yet. Build one yourself:
+
+```sh
+cargo xtask build xiaos3 observer
+cargo xtask flash xiaos3 observer --serial <MAC>
+```
+
+`<MAC>` is the board's MAC address. See [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112)
+for finding it, and for the backup a node that runs other firmware needs.
+
+## Set it up
+
+All setup is over the USB console: the chip's USB-Serial-JTAG port. Open it and press Enter. The
+board prints a banner at boot and on `help`. With no program reading the port, the node drops its
+output, so run `help` to see the banner again.
+
+A reply looks like this:
+
+```text
+set wifi.ssid <ssid>
+  -> wifi.ssid=<ssid> (reconnecting)
+```
+
+Set the network, the broker, the location code and the radio, in any order. Every value is saved
+at once. Changes to `wifi.*` rejoin the network, and changes to `mqtt.*` reconnect to the broker.
+
+```text
+set wifi.ssid <ssid>
+set wifi.psk <password>
+set mqtt.host <broker host name>
+set mqtt.port 8883
+set mqtt.tls 2
+set mqtt.user <user>
+set mqtt.password <password>
+set mqtt.iata <code>
+set name <node name>
+set lat <degrees>
+set lon <degrees>
+set freq <MHz>
+set bw <index or kHz>
+set sf <7-12>
+set cr <5-8>
+```
+
+Then check:
+
+```text
+get wifi.status
+  -> connected
+get mqtt.status
+  -> connected
+```
+
+Notes:
+
+- **Secrets.** The characters of `set wifi.psk` and `set mqtt.password` echo as `*` as you type,
+  and the reply shows `***`. No command reads either back. `get mqtt.user` and `get wifi.ssid` do
+  show their values.
+- **Open WiFi.** Send `set wifi.psk ` with nothing after the space. An empty PSK joins without
+  authentication. A set PSK joins with WPA2-PSK.
+- **Broker defaults.** A fresh node has port 8883 and `mqtt.tls 1`, and no host. With no host set,
+  the node looks again every 10 seconds.
+- **`mqtt.iata`.** A location code of letters and digits, at most 7 characters (for example an
+  airport code). It goes into the topic. With none set, the topic uses `XXX`.
+- **`name`.** A new node is named `Observer-` and 8 hex digits of its key. It publishes a
+  self-advert only after you change the name (see [Self-advert](#self-advert)).
+- **Radio.** The observer has no `set radio`. Use `set freq`, `set bw`, `set sf` and `set cr`;
+  each applies at once. `get radio` shows them. There is nothing to open for transmit: the observer
+  never transmits.
+- **Console limits.** A line holds at most 255 characters; the rest are dropped. A reply is cut at
+  255 bytes.
+
+## TLS to the broker
+
+`set mqtt.tls <0|1|2>` picks the mode. Any other nonzero number means 1.
+
+| Mode | What it does | Use it when |
+|---|---|---|
+| 0 | Plain MQTT, no encryption | Never over an untrusted network. The password travels in clear |
+| 1 | TLS, certificate not checked (the default, and ZephCore's behaviour) | Only on a network you trust. The link is encrypted but the broker is not authenticated: someone who can intercept the connection can read the MQTT password |
+| 2 | TLS, certificate checked against a CA you paste | Always, when you can. Use it with a password |
+
+Mode 2 needs the CA certificate of the broker's certificate chain. The node accepts the broker only
+if its certificate chain ends at that CA and its certificate names the broker host you set with
+`set mqtt.host`. The node has no wall clock in the TLS layer, so certificate dates are not checked.
+TLS is always version 1.2.
+
+If the broker's CA is wrong or missing, mode 2 fails to connect. The node retries with the
+[backoff](#connection-and-retries) and `get mqtt.status` stays `disconnected`.
+
+### Paste the CA
+
+1. Send `set mqtt.ca begin`. This clears any stored CA at once.
+2. Paste the PEM certificate, from `-----BEGIN CERTIFICATE-----` to `-----END CERTIFICATE-----`.
+3. Send an empty line. The node checks the text, saves it and reconnects.
+
+```text
+set mqtt.ca begin
+  -> mqtt.ca: paste the PEM certificate, then an empty line (ESC aborts)
+-----BEGIN CERTIFICATE-----
+...
+-----END CERTIFICATE-----
+
+  -> mqtt.ca=<n> bytes (saved, reconnecting)
+```
+
+- ESC or Ctrl-C during the paste aborts it and leaves no CA: `mqtt.ca paste aborted, CA cleared`.
+- The CA is limited to 4096 bytes. A larger one is refused and the CA cleared.
+- A paste that contains `PRIVATE KEY` is refused, never stored, and the CA cleared. A paste with no
+  certificate is refused the same way.
+- `get mqtt.ca` shows `(not set)` or the size in bytes. `set mqtt.ca clear` removes it.
+- The CA is a certificate, not a secret. It is kept in `/repeater/obs_ca.pem`, and is written only
+  when it changes.
+
+Then `set mqtt.tls 2`.
+
+## What it publishes
+
+Topics are `meshcore/<IATA>/<PUBKEY>/packets` and `meshcore/<IATA>/<PUBKEY>/status`. `<IATA>` is
+your `mqtt.iata` or `XXX`. `<PUBKEY>` is the node's public key, 64 upper-case hex digits
+(`get public.key`).
+
+Everything is QoS 0. The session is a clean session with a keepalive of 60 seconds. The client id
+is the node name (at most 23 bytes), `-`, and the first 8 hex digits of the key, so two nodes with
+one name do not push each other off a shared broker.
+
+### Packets
+
+Every reception is published on `.../packets`, once per copy heard. A flood packet that arrives
+three times is three messages, each with its own SNR and RSSI. The observer does not filter
+duplicates. All values are strings:
+
+```json
+{"type":"PACKET","origin":"Roof Observer","origin_id":"<64 hex>","timestamp":"2026-11-30T12:00:00.000000","direction":"rx","time":"12:00:00","date":"30/11/2026","len":"45","packet_type":"4","route":"F","payload_len":"43","raw":"<hex>","SNR":"9","RSSI":"-87","score":"1000","hash":"<16 hex>"}
+```
+
+| Field | Value |
+|---|---|
+| `origin`, `origin_id` | The observer's name and public key (not the packet's sender) |
+| `timestamp`, `time`, `date` | The node's clock (UTC) when the packet arrived. `date` is `day/month/year`, not padded |
+| `len` | Bytes of the raw frame |
+| `packet_type` | The payload type number |
+| `route` | `D` for direct, `F` for flood |
+| `payload_len` | Bytes of the payload |
+| `raw` | The whole frame, upper-case hex |
+| `SNR`, `RSSI` | Whole numbers (dB, dBm), cut toward zero |
+| `score` | The link score times 1000 |
+| `hash` | The packet hash, 8 bytes in hex. TRACE packets use ZephCore's hash, which matches ZephCore and differs from upstream MeshCore's |
+
+A message of 1024 bytes or more is dropped, never cut. The role counts dropped messages. Up to 8
+messages wait in a queue for the broker. When the queue is full, new messages are dropped.
+
+### Status
+
+`.../status` carries the observer's state:
+
+```json
+{"status":"online","timestamp":"2026-11-30T12:00:00.000000","origin":"Roof Observer","origin_id":"<64 hex>","radio":"<freq>,<bw>,<sf>,<cr>","model":"<board>","firmware_version":"1.18.0.1","client_version":"zephcoretomqtt/1.1","repeat":"off","stats":{"battery_mv":0,"uptime_secs":3600,"debug_flags":0,"queue_len":0,"noise_floor":-110,"tx_air_secs":0,"rx_air_secs":0,"recv_errors":0}}
+```
+
+`battery_mv`, `debug_flags`, `queue_len`, `tx_air_secs` and `rx_air_secs` are always 0, and `repeat`
+is always `off`. They are there for tools that expect ZephCore's fields.
+
+The full message is published when the broker session comes up and every 300 seconds while it
+stays up. Queued packets go out before it.
+
+### Online and offline
+
+Two small retained messages on `.../status` tell subscribers whether the observer is there:
+
+- On connect the node publishes `{"status":"online"}`, retained.
+- The broker holds a will: `{"status":"offline"}`, retained, sent if the node vanishes. A clean end
+  of the session publishes the same offline message first.
+
+A subscriber that connects later reads the last retained state at once.
+
+### Self-advert
+
+Once per broker connection the observer publishes one advert of itself on `.../packets`, so a map
+that reads the feed can place it. It is not sent on the air. It is a signed zero-hop advert with
+`route` `D`, `SNR`, `RSSI` and `score` 0, and `hash` of sixteen zeros.
+
+It is published only when all of these hold:
+
+- a position is set (`set lat`, `set lon`; either coordinate non-zero);
+- the name does not start with `Observer-`: change it with `set name`;
+- the clock was set by a trusted source (see [Clock](#clock)).
+
+The advert's timestamp is the node's clock, but never later than the last trusted reading plus the
+time since. A far-future timestamp in a signed advert would make other nodes reject this key's
+later adverts.
+
+## Clock
+
+The observer stamps every message with its clock. The clock comes from:
+
+- the board's retained clock, kept across a reboot;
+- SNTP: one query to `pool.ntp.org` after each time the node gets a new network address. It waits
+  up to 8 seconds, ignores a failed or implausible answer (the node logs it), and tries again at
+  the next address;
+- with `set meshtimesync on`, signed adverts heard on the mesh (the same feature as on the other
+  roles).
+
+SNTP can set the clock forward or back, so a later reading corrects an earlier one. The request
+carries a random nonce that the server must echo, and the answer must fall between 2025 and 20
+years after the firmware build. SNTP does not start the 7-day hold-off that mesh time sync waits
+after a clock change.
+
+Until a trusted source has set the clock, the observer sends no self-advert.
+
+## Connection and retries
+
+- **WiFi.** After a failed join the node waits 10 seconds, after a drop 5 seconds, then joins again.
+  It waits up to 30 seconds for an address. A new SSID or PSK rejoins after 200 ms.
+- **Broker.** A failed connect, refused connection or dropped session waits 5 seconds, then 10, 20,
+  and so on up to 300 seconds. The wait restarts from 5 seconds once a session has proven itself:
+  the first PINGRESP, or 60 seconds up. A broker that accepts and then drops the connection at once
+  keeps backing off. A configuration change reconnects at once.
+- **Limits.** Connect (name lookup, TCP and TLS) 30 seconds, TLS handshake 12 seconds, CONNACK
+  5 seconds, each write 10 seconds, PINGRESP 30 seconds. A PINGREQ goes out 45 seconds after the
+  last packet sent.
+- If the queue is full when the session comes up, the connect-time status and self-advert are
+  tried again every second. Queued packets are sent before them.
+- `set name` changes the client id at the next reconnect. `set mqtt.iata` changes the topics and
+  reconnects.
+
+## Where the settings live
+
+| File | What |
+|---|---|
+| `/repeater/obs_creds` | WiFi SSID and PSK, broker host, port, TLS mode, user, password, IATA code, latitude and longitude. A 404-byte file, the same layout as ZephCore's |
+| `/repeater/obs_ca.pem` | The broker CA, if any |
+| `/repeater/prefs.json`, `/repeater/_main.id` | Name, radio settings and the node's identity, as on a repeater |
+
+If `obs_creds` cannot be read at boot (a device error, not a missing file), the node runs with
+defaults in RAM and never writes them over the file. If it is missing or short, a fresh one is
+written with port 8883 and TLS mode 1.
+
+`erase` replies before it formats the volume, and the node reboots about 2 seconds later. It
+removes the credentials too.
+
+### Secrets and backups
+
+The WiFi PSK and MQTT password are stored in `obs_creds` in plaintext, the same as ZephCore. A
+`cargo xtask backup` of the node copies the whole flash, so the backup now holds them, with the
+node's private key. Keep backup directories private and out of git, and change the passwords if a
+backup leaks.
+
+The firmware does not print the PSK or password to its logs. A hardware test checks this (see
+[For contributors](#for-contributors)).
+
+## Move to or from an observer
+
+- **From a ZephCore observer, in place.** Flash the observer image over it (with `--backup`, as
+  for any node that runs other firmware). The node keeps its identity, name and, through the same
+  `obs_creds` file, its WiFi and broker settings. If it used TLS mode 1, think about mode 2.
+- **From an EmberMesh repeater, room server or sensor.** Flash the observer image. The identity and
+  name are kept, because the observer uses the repeater's files. A node still named `Repeater`
+  becomes `Observer-<8 hex digits>`. The other roles' files stay on the volume.
+- **Back.** Flash the other role's image. The observer's files are ignored by other roles. To
+  return to ZephCore, restore your backup of it.
+
+## For contributors
+
+The role is `embermesh/src/roles/observer/` (`mod.rs`, `cli.rs`, `json.rs`, `advert.rs`). The
+credential file is `embermesh/src/uplink.rs`. The MQTT session, backoff and SNTP codec are in
+`em-app/src/uplink/`, and the WiFi, TLS and SNTP tasks in `fw-esp/src/net/`. The image table rows
+are `xiao_esp32s3_observer` and `rak3112_observer` (feature `wifi`) in `xtask/src/table.rs`. They
+are built and tested but not released until `OBSERVER_RELEASED` is true.
+
+The hardware-in-the-loop scripts are in `fw-esp/tools/hil/observer/`:
+
+| Script | What |
+|---|---|
+| `broker.sh` | `gen <dir>` writes a test CA, a second CA the board must refuse, a server certificate, a random MQTT password and a Mosquitto config. `dstart <dir>` runs Mosquitto in Docker (plain MQTT on 1883, TLS on 8883, no anonymous clients). `dstop`, `dlogs`, `sub` |
+| `hil.sh` | Drives one board over its console: `creds`, `cmd`, `ca`, `watch`, `sub`, `leaks` |
+| `obs_cli.py` | The console helper `hil.sh` calls |
+
+The WiFi SSID and PSK come from an env file (`~/.config/embermesh/hil-wifi.env`, with
+`EM_HIL_WIFI_SSID` and `EM_HIL_WIFI_PSK`; `EM_HIL_WIFI_ENV` names another path), never from the
+command line. `hil.sh leaks` greps the captured logs for the PSK and the broker password and prints
+only whether it found one. Address the board by MAC. The broker directory must be outside any git
+work tree.

@@ -120,18 +120,23 @@ The app starts at address 0. Do not flash the `-dev` copies on a node you use: t
 `uart-companion`, `debug-awake`, `rtt` and `hang-test` (the `hang` and `panic` console commands), and the
 companion keeps its log records at the DEBUG level, for hardware testing (log over RTT: [`rtt.md`](rtt.md)).
 
-ESP32-S3 images (9, built last):
+ESP32-S3 images (11, built last):
 
 | Board | Images | Status |
 |---|---|---|
-| Seeed XIAO ESP32-S3 + Wio-SX1262 (8 MB) | `xiao_esp32s3_{companion,repeater,room_server,sensor,kiss}` | The release board. |
-| RAK3112 (the ESP32-S3 module on the RAK3312 core, 16 MB) | `rak3112_{repeater,room_server,sensor,kiss}` | Development and test only. Built, never released, until it has been soaked. No companion image. |
+| Seeed XIAO ESP32-S3 + Wio-SX1262 (8 MB) | `xiao_esp32s3_{companion,repeater,room_server,sensor,kiss}`, `xiao_esp32s3_observer` | The release board. The observer is built but not released yet. |
+| RAK3112 (the ESP32-S3 module on the RAK3312 core, 16 MB) | `rak3112_{repeater,room_server,sensor,kiss}`, `rak3112_observer` | Development and test only. Built, never released, until it has been soaked. No companion image. |
+
+The observer images (see [observer.md](observer.md)) are about 1.2 MB: the WiFi driver, the TCP/IP
+stack and the TLS library dominate them. Their warn target is 1176 KiB, and they need 64 KiB of free
+RAM.
 
 `xtask` flashes the `.elf` (see [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112)).
 `<name>.bin` is the app image that the size gate measures. `<name>-merged.bin` is the bootloader,
 partition table and app in one file for a blank chip at address 0. Its use by hand is not covered
-here. The ESP32-S3 images have no size target yet: only the fail limit (1816 KiB, the app
-partition of the XIAO) applies. The build also fails if an ELF contains the text `fault test`,
+here. The ESP32-S3 images warn above their size targets in `xtask/src/table.rs` (companion
+800 KiB, observer 1176 KiB, other roles 424 KiB) and fail above 1816 KiB, the app partition of
+the XIAO. The build also fails if an ELF contains the text `fault test`,
 which marks the bench-only `fault-test` feature, and writes no files for it.
 
 The app base is the first address the bootloader hands to the app. It depends on the board's
@@ -149,7 +154,7 @@ nRF52840 (below `0x14A000` on nRF54L15).
 | `cargo xtask flash <board> <role> [--dev] [--serial <SERIAL>] [--backup <dir>] [--erase-data]` | Flash one built image (see below). `--backup` and `--erase-data` are for the ESP32-S3 boards. |
 
 Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `rak3401-1w` (`rak`), `lilygo-techo` (`techo`),
-`xiao-nrf54l15` (`xiao54`), `xiao-esp32s3` (`xiaos3`), `rak3112`. Roles: `companion`, `repeater`, `room-server`, `sensor`, `kiss`, and the
+`xiao-nrf54l15` (`xiao54`), `xiao-esp32s3` (`xiaos3`), `rak3112`. Roles: `companion`, `repeater`, `room-server`, `sensor`, `kiss`, `observer` (ESP32-S3 boards only), and the
 debug-only `bringup` and `p256-selftest`.
 
 `flash` on an nRF52840 board finds the board by its USB serial (under `/dev/serial/by-id`), does the
@@ -256,6 +261,7 @@ The nRF52-only features (`display`, `epd`, `gps`, `button-debug`, `off-after-unp
 | `fault-test` | Every boot panics until the fault console runs. | never |
 | `bringup-rak3112` | `bringup_esp` blinks the RAK3112 TX LED. | never |
 | `radio-test` | Needed by the `radio_test_esp` bin, which also needs `EM_TEST_RADIO` (the test channel, which you supply). | never |
+| `wifi` | The WiFi station, TCP/IP stack, SNTP and TLS. | observer images only |
 
 `dev-stats` and `fault-test` are bench features. `cargo xtask` never sets them, and the build
 refuses an ELF that holds the `fault-test` text. Dev-only bins `bringup_esp`, `chiptest_esp` and

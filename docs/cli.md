@@ -15,7 +15,7 @@ Markers used on this page:
 
 | Path | Roles | Notes |
 |---|---|---|
-| USB serial console | repeater, room server, sensor | Open the port and press Enter. Printable text before a companion session starts goes to the CLI. nRF54L15: UART console on the board's USB-serial bridge, 115200 8N1. ESP32-S3: the chip's USB-Serial-JTAG port; output is dropped while no program reads it. |
+| USB serial console | repeater, room server, sensor, observer (its own commands: see [Observer](#observer)) | Open the port and press Enter. Printable text before a companion session starts goes to the CLI. nRF54L15: UART console on the board's USB-serial bridge, 115200 8N1. ESP32-S3: the chip's USB-Serial-JTAG port; output is dropped while no program reads it. |
 | Companion app, "CLI" | companion | Also over USB or the nRF54L15 UART in `-dev` images. |
 | Remote, over the mesh | repeater, room server, sensor: admins only. Companion: contacts with the remote-CLI permission, and only the commands upstream MeshCore's companion has. | See [Local and remote](#local-and-remote). |
 | KISS | KISS | No text CLI. The port carries raw KISS frames. |
@@ -252,12 +252,59 @@ Local only, from USB or the app's CLI. Each `set` is saved.
 | `get autoshutdown`, `set autoshutdown <mV>` | Low-battery power-off threshold. 0 is off. Default 3200 mV on nRF52 boards. Absent on a build without auto-shutdown |
 | `get wifi.*`, `set wifi.*` | Not on any current board. Replies as an unknown config |
 
+## Observer
+
+The observer (ESP32-S3 only) has its own small console, ported from ZephCore's observer. It does
+not share the commands above: it has no `ver`, `clock`, `advert` or `set radio`. Setup steps and
+what the node publishes: [observer.md](observer.md). Differences from ZephCore's observer:
+[differences.md](differences.md#observer).
+
+Replies print as `  -> <reply>`. Commands are case-sensitive. A line holds at most 255
+characters. An unknown command replies `ERR unknown command (type 'help')`, an unknown `get` key
+`ERR unknown key: <key>`, and an unknown `set` key `ERR unknown key`. `help` (or an empty command)
+prints the banner, which lists every command.
+
+`set` commands save at once. Changes to `wifi.*` rejoin the network, and changes to `mqtt.*`
+reconnect to the broker.
+
+| Command | Reply or effect |
+|---|---|
+| `set wifi.ssid <name>` | `wifi.ssid=<name> (reconnecting)` |
+| `set wifi.psk <password>` | `wifi.psk=*** (saved, reconnecting)`. An empty value means an open network. **(EM: typed characters echo as `*`)** |
+| `set mqtt.host <hostname>` | `mqtt.host=<hostname> (reconnecting)` |
+| `set mqtt.port <1-65535>` | `mqtt.port=<n> (reconnecting)`, or `ERR port must be 1-65535` |
+| `set mqtt.tls <0\|1\|2>` | `mqtt.tls=<n> (reconnecting)`. 0 off, 1 TLS without a certificate check (default), 2 TLS checked against the CA. Any other nonzero value is stored as 1 **(EM: 2 is new)** |
+| `set mqtt.ca begin` | **(EM)** Clears the CA, then reads the PEM that follows, up to an empty line. ESC or Ctrl-C aborts. Replies `mqtt.ca=<n> bytes (saved, reconnecting)`, or `ERR mqtt.ca too large (max 4096 bytes), CA cleared`, `ERR mqtt.ca: that is a private key, refused, CA cleared`, `ERR mqtt.ca: no PEM certificate, CA cleared`, `mqtt.ca paste aborted, CA cleared` |
+| `set mqtt.ca clear` | **(EM)** `mqtt.ca cleared (reconnecting)`. Any other argument: `ERR mqtt.ca: use begin or clear` |
+| `set mqtt.user <name>` | `mqtt.user=<name> (reconnecting)` |
+| `set mqtt.password <pass>` | `mqtt.password=*** (saved, reconnecting)`. Echoes `*` while typed **(EM)** |
+| `set mqtt.iata <code>` | `mqtt.iata=<code> (topics updated, reconnecting)`. Letters and digits only, at most 7 characters, else `ERR iata must be letters and digits` **(EM)** |
+| `set name <name>` | `name=<name>` |
+| `set lat <-90..90>`, `set lon <-180..180>` | `lat=<deg>` or `lon=<deg>`, to 6 places. Out of range, or `nan`: `ERR lat must be -90..90`, `ERR lon must be -180..180` |
+| `set meshtimesync <on\|off>` | `meshtimesync=<on\|off>`, or `ERR must be on or off` |
+| `set freq <MHz or Hz>` | 300-1000: `freq=<MHz> MHz`, else `ERR freq must be 300-1000 MHz`. Applies at once |
+| `set sf <7-12>`, `set cr <5-8>` | `sf=<n>`, `cr=<n>`, or `ERR sf must be 7-12`, `ERR cr must be 5-8` |
+| `set bw <index or kHz>` | Index 0-5 means 125, 250, 500, 62.5, 41.7, 31.25 kHz. `bw=<kHz> kHz`, or `ERR bw must be 7-500 kHz (or index 0-5)` |
+| `get role` | `observer` |
+| `get name`, `get public.key`, `get board`, `get version` | The name; the key in hex; the board name; `<version> (<build date>)` |
+| `get radio` | `freq=<MHz> bw=<kHz> sf=<n> cr=<n> tx=<n>dBm` |
+| `get lat`, `get lon` | The position, or `(not set)` |
+| `get wifi.ssid`, `get mqtt.host`, `get mqtt.user`, `get mqtt.iata` | The value, or `(not set)` |
+| `get mqtt.port`, `get mqtt.tls` | The number |
+| `get wifi.status`, `get mqtt.status` | `connected` or `disconnected` |
+| `get mqtt.ca` | `(not set)` or `<n> bytes` **(EM)** |
+| `get meshtimesync` | The time-sync state |
+| `reboot` | `OK - rebooting` |
+| `erase` | `File system erase: OK - rebooting`. Factory reset, including the WiFi and broker settings. The reply goes out before the format **(EM)** |
+
+No command reads back the WiFi PSK or the MQTT password.
+
 ## Not in EmberMesh
 
 **ZC-only**: these ZephCore commands do not exist in EmberMesh, and reply as unknown commands
 (`??: <key>`, `unknown config: ...`, or `Unknown command`):
 
-- The observer role and its CLI (WiFi, MQTT), and `uplink.*`.
+- `uplink.*`. (The observer role and its WiFi and MQTT commands exist: see [Observer](#observer).)
 - `get loop.wakes` and `get mem` (debug builds of ZephCore).
 - `get`/`set wifi.*` (companion WiFi), because no EmberMesh board has it.
 - `get freqerr`, `set extra.sf` and the 2.4 GHz and wide-bandwidth settings do exist as commands,

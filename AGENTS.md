@@ -32,7 +32,8 @@ cargo xtask flash <board> <role> --serial <SERIAL>
   (`techo`), `xiao-nrf54l15` (`xiao54`), `xiao-esp32s3` (`xiaos3`), `rak3112`. The RAK3112 (the
   module on the RAK3312 core) is for development and test: its images are built, never released,
   until soaked. Roles: `companion`, `repeater`, `room-server`, `sensor`,
-  `kiss`; `bringup` and `p256-selftest` are debug-only and never shipped.
+  `kiss`, and `observer` (ESP32-S3 boards only, feature `wifi`; built and tested but not released
+  while `OBSERVER_RELEASED` in `xtask/src/table.rs` is false; about 1.2 MB); `bringup` and `p256-selftest` are debug-only and never shipped.
 - Output goes to `fw-nrf/out/` (ESP32-S3: `fw-esp/out/`). Details: `docs/building.md`,
   `docs/flashing.md`.
 - On the ESP32-S3 boards, `--serial` is required and is the board's MAC (`AA:BB:CC:DD:EE:FF`).
@@ -186,6 +187,28 @@ A mistake here can brick a board or flash someone else's.
 - After every radio change, reboot the node and check `get radio.active` shows `tx_enabled=1 (open)`.
 - Respect each board's TX power cap. The RAK3401 1 W board is capped at 22 dBm.
 - Never drive a node you were not told to use.
+
+## Observer hardware tests
+
+The observer (`docs/observer.md`) has its own scripts in `fw-esp/tools/hil/observer/`. They need a
+WiFi network and a broker, and they handle secrets.
+
+- Run the broker with `broker.sh gen <dir>` and `broker.sh dstart <dir>`: Mosquitto in Docker
+  (image pinned by digest), plain MQTT on 1883 and TLS on 8883. The directory holds a test CA, a
+  server key and a random MQTT password. Keep it outside any git work tree (`gen` refuses
+  otherwise). Stop it with `dstop`.
+- Drive the board with `hil.sh` (`creds`, `cmd`, `ca`, `watch`, `sub`, `leaks`), always by MAC.
+  Run `hil.sh` and `broker.sh` under `bash --noprofile --norc`. Test TLS modes 0, 1 and 2 and a
+  wrong CA (`wrong-ca.crt`, which the board must refuse).
+- The WiFi SSID and PSK come from an env file outside the repo
+  (`~/.config/embermesh/hil-wifi.env`: `EM_HIL_WIFI_SSID`, `EM_HIL_WIFI_PSK`; `EM_HIL_WIFI_ENV`
+  names another path). Never put them on a command line, in a log, in a doc or in a commit.
+- After every run, check each console log and broker capture with `hil.sh leaks <dir> <file>...`.
+  It must report no secret. Fix a leak before anything else.
+- The observer never transmits, so the radio-testing rules above (test channel, TX checks) do not
+  apply to it. Do not hard-code a channel for it either. Set its radio from the user's values.
+- A backup of an observer node holds the WiFi PSK and the MQTT password in plaintext: handle it
+  like a private key.
 
 ## Shell
 
