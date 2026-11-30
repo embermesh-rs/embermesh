@@ -104,6 +104,33 @@ frames, with no text and no echo.
 If the console shows nothing, send an empty line first: the first line sent after the port opens
 can be dropped.
 
+## nRF52840 backup, restore and recover
+
+These boards have no probe. `cargo xtask backup | restore | recover <board> --serial <SERIAL> <dir>`
+use the UF2 bootloader and a small `maint` tool image (build it first: `cargo xtask build <board>
+maint`; `build all` also builds it). `--serial` is required: the board is never guessed.
+
+- **backup** flashes `maint` in place of the app, reads `/lfs`, the bond store and (XIAO, T-Echo)
+  `/ext` twice and compares them with the device's SHA-256, writes the manifest last, and flashes
+  the app back from the bootloader's `CURRENT.UF2` (kept as `app.bin`). `board.txt` records the
+  board, the node (`device=`, the 16-digit USB serial) and what the bootloader said it was.
+- **restore** verifies a private copy of the backup first, takes a safety backup of the board as it
+  is into `<dir>.before-<UTC>` (or `--safety-backup`; it stops if that fails), writes only the
+  sectors that differ (`/ext`, bonds, then `/lfs`), compares SHA-256, and puts the app on:
+  `--app backup` (the default), `--app none` (stay in the bootloader), `--app <role>`,
+  `--image <file>` (a UF2 for this board), or `--data-only` (keep the app that was on the board).
+- **recover** is restore, starting from a drive you opened by double-tapping reset. Neither erases
+  the whole chip.
+- A backup holds one node's identity. Restoring it on another node is refused unless you give
+  `--clone-identity`, which leaves two nodes with the same key. A bootloader whose Board-ID this
+  tool does not know is refused unless you give `--allow-unknown-bootloader`.
+- If a run stops after `maint` was flashed, the board is left on `maint`; run the same command
+  again. After that, `--data-only` has no app of its own to put back and ends with an error: name
+  `--app backup` or `--image`.
+- **What this does not protect against:** a hostile or modified board can report any USB serial and
+  Board-ID, and the host cannot tell. The checks (serial, Board-ID, `board.txt`, INFO against the
+  layout) catch mistakes, not an attacker with the board in hand.
+
 ## RAK3401 with the factory app
 
 A RAK3401 may arrive running its factory Arduino app. After a 1200-baud touch its bootloader can

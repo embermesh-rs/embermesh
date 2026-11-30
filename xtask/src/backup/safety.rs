@@ -281,13 +281,19 @@ impl Drop for BackupCleanup {
 /// Reads a regular file; a symlink at `path` is refused, and the opened file must be the one
 /// that was checked.
 pub fn read_regular(path: &Path) -> Result<Vec<u8>> {
+    read_regular_max(path, u64::MAX - 1)
+}
+
+/// Like [`read_regular`], but a file longer than `max` bytes is refused (the read stops at
+/// `max + 1`, so a file that grows while it is read cannot fill memory).
+pub fn read_regular_max(path: &Path, max: u64) -> Result<Vec<u8>> {
     let cannot =
         |e: &dyn std::fmt::Display| Error::from(format!("cannot open {}: {e}", path.display()));
     let link = fs::symlink_metadata(path).map_err(|e| cannot(&e))?;
     if link.file_type().is_symlink() {
         return Err(cannot(&"is a symlink"));
     }
-    let mut f = File::open(path).map_err(|e| cannot(&e))?;
+    let f = File::open(path).map_err(|e| cannot(&e))?;
     let meta = f.metadata().map_err(|e| cannot(&e))?;
     if !meta.is_file() {
         return Err(Error::from(format!(
@@ -299,7 +305,12 @@ pub fn read_regular(path: &Path) -> Result<Vec<u8>> {
         return Err(cannot(&"changed while opening"));
     }
     let mut data = Vec::new();
-    f.read_to_end(&mut data).map_err(|e| cannot(&e))?;
+    f.take(max.saturating_add(1))
+        .read_to_end(&mut data)
+        .map_err(|e| cannot(&e))?;
+    if data.len() as u64 > max {
+        return Err(cannot(&format!("longer than {max} bytes")));
+    }
     Ok(data)
 }
 

@@ -23,6 +23,10 @@ use crate::backup::layout::{Layout, Space};
 use crate::flash::run_bounded;
 use crate::{Error, Result};
 
+/// Most stale bytes read before a request, and the longest time spent reading them.
+const DRAIN_BYTES: usize = 64 * 1024;
+const DRAIN_TIME: Duration = Duration::from_millis(100);
+
 /// A byte link to the device.
 pub trait Link {
     /// Sends all of `data`, or fails.
@@ -125,14 +129,25 @@ impl<L: Link> Client<L> {
         wait: Duration,
     ) -> std::result::Result<Vec<u8>, CallError> {
         let link_err = |e: Error| CallError::Link(e.to_string());
-        // Anything still in flight from an earlier call is stale.
+        // Anything still in flight from an earlier call is stale. A device that never stops
+        // sending must not hold the tool here: the drain ends after DRAIN_BYTES or DRAIN_TIME.
         let mut scratch = [0u8; 256];
-        while self
-            .link
-            .recv(&mut scratch, Duration::ZERO)
-            .map_err(link_err)?
-            > 0
-        {}
+        let (mut drained, drain_end) = (0usize, Instant::now() + DRAIN_TIME);
+        loop {
+            let n = self
+                .link
+                .recv(&mut scratch, Duration::ZERO)
+                .map_err(link_err)?;
+            if n == 0 {
+                break;
+            }
+            drained += n;
+            if drained > DRAIN_BYTES || Instant::now() >= drain_end {
+                return Err(CallError::Link(
+                    "the device keeps sending without being asked".into(),
+                ));
+            }
+        }
         self.rx.clear();
         self.seq = self.seq.wrapping_add(1);
         let seq = self.seq;
@@ -766,6 +781,28 @@ mod tests {
         );
         assert!(t.elapsed() < Duration::from_secs(2));
         assert_eq!(c.into_link().sent.len(), 2);
+    }
+
+    /// A device that never stops sending.
+    struct Flood;
+
+    impl Link for Flood {
+        fn send(&mut self, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn recv(&mut self, buf: &mut [u8], _: Duration) -> Result<usize> {
+            buf.fill(0xA5);
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    fn a_device_that_floods_the_line_cannot_hold_the_tool() {
+        let mut c = Client::new(Flood, fast());
+        let t = Instant::now();
+        let e = c.call_once(Cmd::Info, &[], Duration::from_millis(20));
+        assert!(matches!(e, Err(CallError::Link(m)) if m.contains("keeps sending")));
+        assert!(t.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

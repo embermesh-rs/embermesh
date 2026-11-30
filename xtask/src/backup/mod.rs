@@ -49,6 +49,23 @@ fn run_nrf54(root: &Path, board: Board, cmd: &BackupCommand) -> Result<()> {
     if let BackupCommand::Restore { opts, .. } = cmd {
         check_restore_opts(board, opts)?;
     }
+    let nrf52_only = match cmd {
+        BackupCommand::Backup {
+            allow_unknown_bootloader,
+            ..
+        } => *allow_unknown_bootloader,
+        BackupCommand::Restore { .. } => false,
+        BackupCommand::Recover {
+            clone_identity,
+            allow_unknown_bootloader,
+            ..
+        } => *clone_identity || *allow_unknown_bootloader,
+    };
+    if nrf52_only {
+        return Err(Error::from(format!(
+            "--clone-identity and --allow-unknown-bootloader are nRF52840 options, not for {board}"
+        )));
+    }
     safety::install_signal_cleanup()?;
     match cmd {
         BackupCommand::Backup { serial, dir, .. } => nrf54::run_backup(serial.as_deref(), dir),

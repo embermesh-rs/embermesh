@@ -27,12 +27,17 @@ const SECTOR: usize = 4096;
 struct Rig {
     root: PathBuf,
     board: Board,
+    serial: String,
     sim: Shared,
     runs: std::cell::Cell<u32>,
 }
 
 impl Rig {
     fn new(tag: &str, board: Board) -> Rig {
+        Rig::with_serial(tag, board, SERIAL)
+    }
+
+    fn with_serial(tag: &str, board: Board, serial: &str) -> Rig {
         let root = std::env::temp_dir().join(format!("xtask-n52-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("fw-nrf/out")).unwrap();
@@ -40,10 +45,11 @@ impl Rig {
         let maint = image_uf2(base, &noise(9, 0x3000));
         let bin = crate::table::find(board, Role::Maint).unwrap().bin;
         fs::write(root.join(format!("fw-nrf/out/{bin}.uf2")), &maint).unwrap();
-        let sim = super::sim::Sim::new(board, SERIAL, &maint);
+        let sim = super::sim::Sim::new(board, serial, &maint);
         Rig {
             root,
             board,
+            serial: serial.to_owned(),
             sim,
             runs: std::cell::Cell::new(0),
         }
@@ -66,11 +72,34 @@ impl Rig {
     }
 
     fn backup(&self, name: &str) -> crate::Result<PathBuf> {
+        self.backup_with(name, false)
+    }
+
+    fn backup_with(&self, name: &str, allow_unknown: bool) -> crate::Result<PathBuf> {
         let dir = self.dir(name);
-        backup(&mut self.st(), &self.root, self.board, SERIAL, &dir, true).map(|()| dir)
+        backup(
+            &mut self.st(),
+            &self.root,
+            self.board,
+            &self.serial,
+            &dir,
+            true,
+            allow_unknown,
+        )
+        .map(|()| dir)
     }
 
     fn restore_with(&self, dir: &Path, plan: AppPlan, require_drive: bool) -> crate::Result<()> {
+        self.restore_flags(dir, plan, require_drive, false)
+    }
+
+    fn restore_flags(
+        &self,
+        dir: &Path,
+        plan: AppPlan,
+        require_drive: bool,
+        clone_identity: bool,
+    ) -> crate::Result<()> {
         let n = self.runs.get() + 1;
         self.runs.set(n);
         let run = RestoreRun {
@@ -80,8 +109,10 @@ impl Rig {
             require_drive,
             allow_no_git: true,
             stamp: format!("S{n}"),
+            clone_identity,
+            allow_unknown: false,
         };
-        restore(&mut self.st(), &self.root, self.board, SERIAL, &run)
+        restore(&mut self.st(), &self.root, self.board, &self.serial, &run)
     }
 
     fn restore(&self, dir: &Path, plan: AppPlan) -> crate::Result<()> {
@@ -319,7 +350,7 @@ fn a_sector_that_never_takes_the_data_stops_the_restore_and_a_rerun_finishes_it(
     let e = err(rig.restore(&safety, AppPlan::Default));
     assert!(e.contains("has no app.bin"), "{e}");
     assert_eq!(lock(&rig.sim).flashed.len(), flashed);
-    // With the app named it restores.
+    // `--app backup` has no app.bin to flash and is refused; `--app none` restores the data.
     rig.restore(&safety, AppPlan::Backup).unwrap_err();
     rig.restore(&safety, AppPlan::None).unwrap();
     assert_eq!(lock(&rig.sim).mode, Mode::Bootloader);
@@ -600,7 +631,11 @@ fn bootloader_ids_of_other_boards_are_refused_and_unknown_ones_recorded() {
     assert!(!rig.dir("b1").exists());
 
     lock(&rig.sim).info_uf2 = info_text("Mystery Board", "Mystery_Board_v9");
-    let dir = rig.backup("b2").unwrap();
+    let e = err(rig.backup("b2"));
+    assert!(e.contains("--allow-unknown-bootloader"), "{e}");
+    assert!(!rig.dir("b2").exists());
+    assert!(lock(&rig.sim).flashed.is_empty());
+    let dir = rig.backup_with("b2", true).unwrap();
     let board = String::from_utf8(read(&dir, "board.txt")).unwrap();
     assert!(board.contains("board-id=Mystery_Board_v9"), "{board}");
 }
@@ -735,7 +770,7 @@ fn an_app_image_outside_the_app_area_is_refused_before_the_board_is_touched() {
         assert_eq!(s.flashed.len(), flashed, "{what}: nothing flashed");
         assert!(s.writes.is_empty(), "{what}");
     }
-    assert!(err(rig.restore(&dir, AppPlan::Image(rig.dir("missing.uf2")))).contains("cannot read"));
+    assert!(err(rig.restore(&dir, AppPlan::Image(rig.dir("missing.uf2")))).contains("cannot open"));
 }
 
 #[test]
@@ -761,4 +796,192 @@ fn recover_starts_from_the_drive_the_user_opened() {
     let s = lock(&rig.sim);
     assert_eq!(s.mode, Mode::App);
     assert!(s.flash == before);
+}
+
+/// A backup made by hand: the named files of the right size and a `board.txt`.
+fn hand_backup(rig: &Rig, name: &str, files: &[&'static str], device: Option<&str>) -> PathBuf {
+    let dir = rig.dir(name);
+    fs::create_dir(&dir).unwrap();
+    let mut listed: Vec<&str> = Vec::new();
+    for f in files {
+        let size = rig.l().file(f).unwrap().size.unwrap() as usize;
+        fs::write(dir.join(f), noise(size as u64, size)).unwrap();
+        listed.push(f);
+    }
+    let text = crate::backup::manifest::board_text_from(rig.l(), "by hand", device);
+    fs::write(dir.join("board.txt"), text).unwrap();
+    listed.push("board.txt");
+    crate::backup::manifest::make_manifest(&dir, rig.l(), &listed).unwrap();
+    dir
+}
+
+#[test]
+fn a_backup_belongs_to_its_node_unless_the_identity_is_cloned() {
+    let a = Rig::new("idA", Board::Rak3401);
+    let dir = a.backup("b1").unwrap();
+    let board = String::from_utf8(read(&dir, "board.txt")).unwrap();
+    assert!(board.contains(&format!("device={SERIAL}\n")), "{board}");
+    let a_lfs = a.flash()[LFS..LFS + 0x2_0000].to_vec();
+
+    let other = "FEDCBA9876543210";
+    let b = Rig::with_serial("idB", Board::Rak3401, other);
+    let before = b.flash();
+    let e = err(b.restore(&dir, AppPlan::Default));
+    assert!(e.contains(&format!("not from {other}")), "{e}");
+    assert!(
+        e.contains("--clone-identity") && e.contains("one identity"),
+        "{e}"
+    );
+    {
+        let s = lock(&b.sim);
+        assert!(
+            s.flashed.is_empty() && s.writes.is_empty(),
+            "the board was not touched"
+        );
+        assert_eq!(s.mode, Mode::App);
+        assert!(s.flash == before);
+    }
+    assert!(!b.safety(&dir, 1).exists());
+    // With the flag it goes through, and the other node holds the first node's /lfs.
+    b.restore_flags(&dir, AppPlan::Default, false, true)
+        .unwrap();
+    assert!(b.flash()[LFS..LFS + 0x2_0000] == a_lfs[..]);
+
+    // A backup that does not say where it came from is refused alike (an nRF52840 backup
+    // without the key, or one edited by hand).
+    let hand = hand_backup(&a, "hand", &["lfs.bin", "bond.bin"], None);
+    let e = err(a.restore(&hand, AppPlan::None));
+    assert!(e.contains("does not say which node"), "{e}");
+    assert!(lock(&a.sim).writes.is_empty());
+    a.restore_flags(&hand, AppPlan::None, false, true).unwrap();
+}
+
+#[test]
+fn a_restore_needs_every_region() {
+    let rig = Rig::new("regions", Board::Rak3401);
+    let before = rig.flash();
+    let hand = hand_backup(&rig, "hand", &["lfs.bin"], Some(SERIAL));
+    let e = err(rig.restore(&hand, AppPlan::None));
+    assert!(e.contains("no bond.bin"), "{e}");
+    let s = lock(&rig.sim);
+    assert!(s.flashed.is_empty() && s.flash == before);
+    drop(s);
+    let xiao = Rig::new("regions-x", Board::Xiao);
+    let hand = hand_backup(&xiao, "hand", &["lfs.bin", "bond.bin"], Some(SERIAL));
+    let e = err(xiao.restore(&hand, AppPlan::None));
+    assert!(e.contains("no ext.bin"), "{e}");
+    assert!(lock(&xiao.sim).flashed.is_empty());
+}
+
+/// Leaves the board on maint after a restore that stopped part-way; returns the backup.
+fn interrupted(rig: &Rig) -> PathBuf {
+    let dir = rig.backup("b1").unwrap();
+    {
+        let mut s = lock(&rig.sim);
+        s.flash[LFS + SECTOR] ^= 1;
+        for i in 1..=3 {
+            s.faults.insert(i, Fault::DropReplyHalfWritten);
+        }
+    }
+    let e = err(rig.restore(&dir, AppPlan::Default));
+    assert!(e.contains("stopped part-way"), "{e}");
+    lock(&rig.sim).faults.clear();
+    assert_eq!(lock(&rig.sim).mode, Mode::Maint);
+    dir
+}
+
+#[test]
+fn data_only_after_an_interrupted_restore_restores_the_data_and_then_fails() {
+    let rig = Rig::new("dataonly", Board::Rak3401);
+    let before = rig.flash();
+    let dir = interrupted(&rig);
+    let e = err(rig.restore(&dir, AppPlan::Original));
+    assert!(e.contains("no app of its own to put back"), "{e}");
+    assert!(e.contains("--app backup") && e.contains("--image"), "{e}");
+    assert!(
+        e.contains("b1.before-"),
+        "names the earlier safety backups: {e}"
+    );
+    let s = lock(&rig.sim);
+    assert_eq!(
+        s.mode,
+        Mode::Bootloader,
+        "the board waits in the bootloader"
+    );
+    assert!(
+        s.flash[LFS..LFS + 0x2_0000] == before[LFS..LFS + 0x2_0000]
+            && s.flash[BOND..BOND + 0x4000] == before[BOND..BOND + 0x4000],
+        "the data was restored and verified"
+    );
+    drop(s);
+    // Running it again with the app named finishes the job.
+    rig.restore(&dir, AppPlan::Backup).unwrap();
+    assert!(lock(&rig.sim).flash == before);
+}
+
+#[test]
+fn the_tail_of_the_old_app_is_erased_after_an_interrupted_run() {
+    let rig = Rig::new("tail", Board::Rak3401);
+    let dir = interrupted(&rig);
+    let img = rig.dir("img.uf2");
+    fs::write(&img, image_uf2(rig.base(), &noise(55, 0x1000))).unwrap();
+    rig.restore(&dir, AppPlan::Image(img)).unwrap();
+    let app = lock(&rig.sim).app();
+    assert_eq!(app[..0x1000], noise(55, 0x1000)[..]);
+    assert!(
+        app[0x1000..0x6000].iter().all(|b| *b == 0xFF),
+        "neither maint nor the old app's tail is left behind"
+    );
+}
+
+#[test]
+fn a_short_or_unstable_current_uf2_is_refused() {
+    let rig = Rig::new("short", Board::Rak3401);
+    let base = rig.base() as usize;
+    lock(&rig.sim).drop_current_block = Some(base + 0x4000);
+    let e = err(rig.backup("b1"));
+    assert!(e.contains("CURRENT.UF2 is short"), "{e}");
+    lock(&rig.sim).drop_current_block = None;
+    lock(&rig.sim).flip_second_current = true;
+    let e = err(rig.backup("b2"));
+    assert!(e.contains("reads differently"), "{e}");
+    let s = lock(&rig.sim);
+    assert!(s.flashed.is_empty(), "nothing was flashed");
+    drop(s);
+    assert!(!rig.dir("b1").exists() && !rig.dir("b2").exists());
+}
+
+#[test]
+fn a_lost_app_write_is_a_failed_app_step() {
+    let rig = Rig::new("lost-app", Board::Rak3401);
+    let dir = rig.backup("b1").unwrap();
+    lock(&rig.sim).lose_app_write = true;
+    let e = err(rig.restore(&dir, AppPlan::Default));
+    assert!(e.contains("the app step failed"), "{e}");
+    assert!(
+        e.contains("app write failed") && e.contains("no USB port came back"),
+        "{e}"
+    );
+    let e = err(rig.backup("b2"));
+    assert!(e.contains("putting the app back failed"), "{e}");
+    assert!(
+        rig.dir("b2").join(".crc").exists(),
+        "the finished backup is kept"
+    );
+}
+
+#[test]
+fn a_backup_that_does_not_verify_is_removed() {
+    use super::{OutDir, backup_names};
+    let rig = Rig::new("noverify", Board::Rak3401);
+    let out = rig.dir("o1");
+    let mut dir = OutDir::prepare(&out, backup_names(rig.l()), true).unwrap();
+    dir.stage("lfs.bin", &noise(1, 0x2_0000)).unwrap();
+    dir.stage("bond.bin", &noise(2, 0x4000)).unwrap();
+    let e = dir
+        .finish_with(rig.l(), "t", SERIAL, |_, _| Err(crate::Error::from("no")))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("does not verify"), "{e}");
+    assert!(!out.exists(), "no key file and no manifest left behind");
 }

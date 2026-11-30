@@ -75,6 +75,14 @@ pub struct Sim {
     pub on_read: Option<(usize, Box<dyn FnMut() + Send>)>,
     /// Flip a bit in the first READ of the n-th request (the two reads of a region differ).
     pub corrupt_read: Option<usize>,
+    /// Leave this block out of `CURRENT.UF2` (a short file).
+    pub drop_current_block: Option<usize>,
+    /// The second read of `CURRENT.UF2` differs.
+    pub flip_second_current: bool,
+    current_reads: usize,
+    /// The app write is lost: no reset into the app, and the write reports an error.
+    pub lose_app_write: bool,
+    pub write_error: Option<String>,
     dead: bool,
     rx: Receiver,
     out: VecDeque<u8>,
@@ -168,6 +176,11 @@ impl Sim {
             write_requests: 0,
             on_read: None,
             corrupt_read: None,
+            drop_current_block: None,
+            flip_second_current: false,
+            current_reads: 0,
+            lose_app_write: false,
+            write_error: None,
             dead: false,
             rx: Receiver::new(),
             out: VecDeque::new(),
@@ -181,12 +194,19 @@ impl Sim {
     }
 
     /// The bootloader's `CURRENT.UF2`.
-    fn current(&self) -> Vec<u8> {
+    fn current(&mut self) -> Vec<u8> {
+        self.current_reads += 1;
+        let flip = self.flip_second_current && self.current_reads.is_multiple_of(2);
+        let skip = self.drop_current_block;
         let blocks: Vec<(u32, [u8; PAYLOAD])> = FILTER
             .step_by(PAYLOAD)
+            .filter(|a| Some(*a) != skip)
             .map(|a| {
                 let mut d = [0u8; PAYLOAD];
                 d.copy_from_slice(&self.flash[a..a + PAYLOAD]);
+                if flip && a == 0x1000 {
+                    d[0] ^= 1;
+                }
                 (a as u32, d)
             })
             .collect();
@@ -431,7 +451,7 @@ impl Station for SimStation {
     }
 
     fn read_drive_file(&mut self, name: &str) -> Result<Vec<u8>> {
-        let s = lock(&self.0);
+        let mut s = lock(&self.0);
         match name {
             "INFO_UF2.TXT" => Ok(s.info_uf2.clone().into_bytes()),
             "CURRENT.UF2" => Ok(s.current()),
@@ -447,7 +467,17 @@ impl Station for SimStation {
         s.rx.clear();
         s.out.clear();
         s.dead = false;
-        s.take_uf2(uf2)
+        s.take_uf2(uf2)?;
+        if s.lose_app_write && s.mode == Mode::App {
+            // The write failed as the drive went away, and the board never restarted.
+            s.mode = Mode::Bootloader;
+            s.write_error = Some("the drive went away".into());
+        }
+        Ok(())
+    }
+
+    fn last_write_error(&mut self) -> Option<String> {
+        lock(&self.0).write_error.take()
     }
 
     fn open_maint(&mut self) -> Result<Box<dyn Link>> {

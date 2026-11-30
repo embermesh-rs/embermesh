@@ -34,10 +34,11 @@ use super::args::{BackupCommand, RecoverImage, RestoreOpts};
 use super::hash::sha256_hex;
 use super::layout::{Layout, layout};
 use super::manifest::{
-    BOARD_FILE, MANIFEST, board_text_from, check_board, lists, make_manifest, verify_manifest,
+    BOARD_FILE, MANIFEST, board_text_from, check_board, lists, make_manifest, valid_device,
+    verify_manifest,
 };
 use super::safety::{
-    BackupCleanup, PrivateDir, git_state, git_verdict, install_signal_cleanup, read_regular,
+    BackupCleanup, PrivateDir, git_state, git_verdict, install_signal_cleanup, read_regular_max,
     write_private,
 };
 use crate::flash::valid_serial;
@@ -101,6 +102,11 @@ pub trait Station {
     fn open_maint(&mut self) -> Result<Box<dyn Link>>;
     /// Waits (bounded) for the board's own port to reappear after an app was flashed.
     fn wait_app(&mut self) -> bool;
+    /// The write error the last [`Station::flash_uf2`] tolerated because the drive had gone
+    /// (the bootloader resets when the last block lands), if there was one.
+    fn last_write_error(&mut self) -> Option<String> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -159,6 +165,16 @@ fn family_words(board: Board) -> &'static [&'static str] {
     }
 }
 
+/// Whether `w` occurs in `text` at the start of a word (`rak` is in `rak4631`, not in `tracker`).
+fn has_word(text: &str, w: &str) -> bool {
+    text.match_indices(w).any(|(i, _)| {
+        text[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric())
+    })
+}
+
 /// Checks the bootloader's Model and Board-ID against the board. Vendor builds differ, so an
 /// unknown ID is accepted (the caller records it); one that clearly belongs to another nRF52840
 /// board family is refused. Returns whether the ID was recognised as this board's.
@@ -168,7 +184,7 @@ fn family_words(board: Board) -> &'static [&'static str] {
 /// The Model or Board-ID names another board.
 pub fn check_boot_info(info: &BootInfo, board: Board) -> Result<bool> {
     let text = format!("{} {}", info.model, info.board_id).to_ascii_lowercase();
-    let hits = |b: Board| family_words(b).iter().any(|w| text.contains(w));
+    let hits = |b: Board| family_words(b).iter().any(|w| has_word(&text, w));
     if hits(board) {
         return Ok(true);
     }
@@ -241,15 +257,7 @@ fn app_base(l: &Layout) -> u32 {
 
 /// Reads a UF2 file: a regular file, not a symlink, of bounded size.
 fn read_image_file(path: &Path) -> Result<Vec<u8>> {
-    let meta = fs::metadata(path)
-        .map_err(|e| Error::from(format!("cannot read {}: {e}", path.display())))?;
-    if meta.len() > MAX_UF2 {
-        return Err(Error::from(format!(
-            "{} is too large for a UF2",
-            path.display()
-        )));
-    }
-    read_regular(path)
+    read_regular_max(path, MAX_UF2)
 }
 
 /// What is in a board's app area.
@@ -259,8 +267,9 @@ enum AppState {
     Present(AppImage),
     /// Erased flash.
     Empty,
-    /// The maint image: an earlier run was interrupted.
-    Maint,
+    /// The maint image: an earlier run was interrupted. The image is what the app area held,
+    /// so the tail of the old app (past maint) is known.
+    Maint(AppImage),
 }
 
 impl MaintImage {
@@ -338,19 +347,36 @@ impl OutDir {
     }
 
     /// Moves the staged files into place, then writes `board.txt` and, last, the manifest.
-    fn finish(self, l: &Layout, source: &str) -> Result<PathBuf> {
+    fn finish(self, l: &Layout, source: &str, device: &str) -> Result<PathBuf> {
+        self.finish_with(l, source, device, verify_manifest)
+    }
+
+    /// [`OutDir::finish`] with the final check as a parameter. A backup that does not verify is
+    /// removed, manifest first, so nothing that looks finished stays behind.
+    fn finish_with(
+        self,
+        l: &Layout,
+        source: &str,
+        device: &str,
+        verify: fn(&Path, &Layout) -> Result<()>,
+    ) -> Result<PathBuf> {
         for name in &self.staged {
             fs::rename(self.tmp.join(name), self.abs.join(name))?;
         }
         write_private(
             &self.abs.join(BOARD_FILE),
-            board_text_from(l, source).as_bytes(),
+            board_text_from(l, source, Some(device)).as_bytes(),
         )?;
         let mut names: Vec<&str> = self.staged.clone();
         names.push(BOARD_FILE);
         make_manifest(&self.abs, l, &names)?;
-        verify_manifest(&self.abs, l)
-            .map_err(|_| Error::from("the manifest of the new backup does not verify"))?;
+        if verify(&self.abs, l).is_err() {
+            // Without the manifest, dropping `self` removes every file of the backup.
+            let _ = fs::remove_file(self.abs.join(MANIFEST));
+            return Err(Error::from(
+                "the manifest of the new backup does not verify; the backup was removed",
+            ));
+        }
         Ok(self.abs.clone())
     }
 }
@@ -383,15 +409,27 @@ struct Loaded {
     files: BTreeMap<&'static str, Vec<u8>>,
     /// The `source` line of `board.txt`, if there is one.
     source: Option<String>,
+    /// The `device` line of `board.txt`: the node the backup was read from.
+    device: Option<String>,
 }
+
+/// The most bytes of `.crc` and `board.txt` that are read.
+const TEXT_MAX: u64 = 64 * 1024;
 
 /// Copies the backup into a private directory, verifies the manifest and `board.txt` on the
 /// copies, and loads only the files the manifest lists, so what is verified is what is written.
+/// (The verification works on a directory, so the copy is a mode-700 directory in the temporary
+/// directory, removed on exit and on Ctrl-C; every read is capped at the size of the layout.)
 fn load_verified(dir: &Path, l: &'static Layout) -> Result<Loaded> {
     if !dir.is_dir() {
         return Err(Error::from(format!("{}: not a directory", dir.display())));
     }
     let tmp = PrivateDir::create_in(&std::env::temp_dir(), "xtask-nrf52-")?;
+    let cap = |name: &str| {
+        l.file(name)
+            .and_then(|f| f.size)
+            .map_or(TEXT_MAX, u64::from)
+    };
     let names = [MANIFEST, BOARD_FILE]
         .into_iter()
         .chain(l.files.iter().map(|f| f.name));
@@ -410,7 +448,10 @@ fn load_verified(dir: &Path, l: &'static Layout) -> Result<Loaded> {
                     src.display()
                 )));
             }
-            Ok(_) => write_private(&tmp.path().join(name), &read_regular(&src)?)?,
+            Ok(_) => write_private(
+                &tmp.path().join(name),
+                &read_regular_max(&src, cap(name).max(1))?,
+            )?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(Error::from(format!("{}: {e}", src.display()))),
         }
@@ -418,23 +459,31 @@ fn load_verified(dir: &Path, l: &'static Layout) -> Result<Loaded> {
     // The gate: nothing touches the board before this passes.
     verify_manifest(tmp.path(), l)
         .map_err(|e| Error::from(format!("backup does not verify; refusing ({e})")))?;
-    check_board(tmp.path(), l)?;
+    let device = check_board(tmp.path(), l)?;
     let mut files = BTreeMap::new();
     for f in l.files.iter().filter(|f| f.name != "stock.uf2") {
         if lists(tmp.path(), l, f.name)? {
-            files.insert(f.name, read_regular(&tmp.path().join(f.name))?);
+            files.insert(
+                f.name,
+                read_regular_max(&tmp.path().join(f.name), cap(f.name))?,
+            );
         }
     }
     let source = if lists(tmp.path(), l, BOARD_FILE)? {
         let text =
-            String::from_utf8_lossy(&read_regular(&tmp.path().join(BOARD_FILE))?).into_owned();
+            String::from_utf8_lossy(&read_regular_max(&tmp.path().join(BOARD_FILE), TEXT_MAX)?)
+                .into_owned();
         text.lines()
             .find_map(|x| x.strip_prefix("source="))
             .map(str::to_owned)
     } else {
         None
     };
-    Ok(Loaded { files, source })
+    Ok(Loaded {
+        files,
+        source,
+        device,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -513,10 +562,18 @@ struct Job<'a> {
     serial: String,
     maint: MaintImage,
     base: u32,
+    /// Accept a bootloader whose Board-ID is not known.
+    allow_unknown: bool,
 }
 
 impl<'a> Job<'a> {
-    fn new(st: &'a mut dyn Station, root: &Path, board: Board, serial: &str) -> Result<Job<'a>> {
+    fn new(
+        st: &'a mut dyn Station,
+        root: &Path,
+        board: Board,
+        serial: &str,
+        allow_unknown: bool,
+    ) -> Result<Job<'a>> {
         let layout = layout(board);
         Ok(Job {
             st,
@@ -525,6 +582,7 @@ impl<'a> Job<'a> {
             serial: serial.to_owned(),
             maint: load_maint(root, board)?,
             base: app_base(layout),
+            allow_unknown,
         })
     }
 
@@ -558,6 +616,13 @@ impl<'a> Job<'a> {
             info.version, info.model, info.board_id
         );
         if !known {
+            if !self.allow_unknown {
+                return Err(Error::from(format!(
+                    "Board-ID `{}` is not one this tool knows for a {}; nothing was written. If \
+                     this really is a {}, run again with --allow-unknown-bootloader",
+                    info.board_id, self.board, self.board
+                )));
+            }
             eprintln!(
                 "warning: Board-ID `{}` is not one this tool knows for a {}; it is recorded in \
                  board.txt",
@@ -567,14 +632,21 @@ impl<'a> Job<'a> {
         Ok(info)
     }
 
-    /// Reads `CURRENT.UF2` and cuts the app out of it.
+    /// Reads `CURRENT.UF2` twice (the two must agree) and cuts the app out of it. Every block
+    /// of the app area must be there: a short file would read as erased flash.
     fn snapshot(&mut self) -> Result<AppState> {
-        let raw = self.st.read_drive_file(CURRENT_FILE)?;
-        let app = app_from_current(&raw, self.base, APP_LIMIT)?;
+        let first = self.st.read_drive_file(CURRENT_FILE)?;
+        let second = self.st.read_drive_file(CURRENT_FILE)?;
+        if first != second {
+            return Err(Error::from(
+                "CURRENT.UF2 reads differently the second time; nothing was written",
+            ));
+        }
+        let app = app_from_current(&first, self.base, APP_LIMIT, true)?;
         Ok(if app.is_empty() {
             AppState::Empty
         } else if self.maint.is_in(&app) {
-            AppState::Maint
+            AppState::Maint(app)
         } else {
             AppState::Present(app)
         })
@@ -634,7 +706,8 @@ impl<'a> Job<'a> {
         Ok(all)
     }
 
-    /// Leaves maint for the bootloader: TO_BOOTLOADER, or a touch if that does not work.
+    /// Leaves maint for the bootloader: TO_BOOTLOADER on the working client, or a touch (only if
+    /// the drive is not already there) when that does not work.
     fn leave_maint(&mut self, dev: Option<Dev>) -> Result<()> {
         let asked = dev
             .map(|mut d| d.request_bootloader().is_ok())
@@ -642,16 +715,24 @@ impl<'a> Job<'a> {
         if asked && self.st.wait_drive().is_ok() {
             return Ok(());
         }
-        self.st.touch()?;
+        if !self.st.drive_present() {
+            self.st.touch()?;
+        }
         self.st.wait_drive()
     }
 
-    /// Flashes an app UF2 and waits for the board to come back.
+    /// Flashes an app UF2 and waits for the board to come back. A write that failed with no port
+    /// coming back is a failed app step.
     fn put_app(&mut self, uf2: &[u8]) -> Result<()> {
         eprintln!("flashing the app");
         self.st.flash_uf2(uf2)?;
+        let write_error = self.st.last_write_error();
         if self.st.wait_app() {
             eprintln!("the board restarted");
+        } else if let Some(e) = write_error {
+            return Err(Error::from(format!(
+                "the app write failed ({e}) and no USB port came back"
+            )));
         } else {
             eprintln!("warning: no USB port came back within the wait; the app may not enumerate");
         }
@@ -659,8 +740,8 @@ impl<'a> Job<'a> {
     }
 
     /// Best effort after a failure before anything was changed: the board's own app again.
-    fn return_original(&mut self, app: &AppState) -> Result<()> {
-        self.leave_maint(None)?;
+    fn return_original(&mut self, dev: Option<Dev>, app: &AppState) -> Result<()> {
+        self.leave_maint(dev)?;
         match app {
             AppState::Present(a) => {
                 let uf2 = app_to_uf2(a, self.maint.end)?;
@@ -675,7 +756,17 @@ impl<'a> Job<'a> {
 
     /// Runs `step`; if it fails, puts the original app back and reports both.
     fn or_return<T>(&mut self, app: &AppState, step: Result<T>) -> Result<T> {
-        step.map_err(|e| match self.return_original(app) {
+        self.or_return_with(None, app, step)
+    }
+
+    /// [`Job::or_return`], leaving maint through the working client `dev`.
+    fn or_return_with<T>(
+        &mut self,
+        dev: Option<Dev>,
+        app: &AppState,
+        step: Result<T>,
+    ) -> Result<T> {
+        step.map_err(|e| match self.return_original(dev, app) {
             Ok(()) => e,
             Err(e2) => Error::from(format!(
                 "{e}; also, putting the app back failed ({e2}): flash it by hand"
@@ -695,8 +786,9 @@ pub fn backup(
     serial: &str,
     out: &Path,
     allow_no_git: bool,
+    allow_unknown: bool,
 ) -> Result<()> {
-    let mut job = Job::new(st, root, board, serial)?;
+    let mut job = Job::new(st, root, board, serial, allow_unknown)?;
     let mut dir = OutDir::prepare(out, backup_names(job.layout), allow_no_git)?;
     let boot = job.enter_bootloader(false)?;
     let app = match job.snapshot()? {
@@ -706,7 +798,7 @@ pub fn backup(
                 "the board has no app (its app area is blank): flash one first, then back up",
             ));
         }
-        AppState::Maint => {
+        AppState::Maint(_) => {
             return Err(Error::from(
                 "the board is running the maint tool image (an earlier run was interrupted), so \
                  its own app is not there to back up: finish that run with `restore` or \
@@ -726,13 +818,11 @@ pub fn backup(
     })();
     let dev = job.or_return(&state, data)?;
     let source = boot.source("xtask backup");
-    let done = dir.finish(job.layout, &source);
+    let device = job.serial.to_ascii_uppercase();
+    let done = dir.finish(job.layout, &source, &device);
     let path = match done {
         Ok(p) => p,
-        Err(e) => {
-            drop(dev);
-            return job.or_return(&state, Err(e));
-        }
+        Err(e) => return job.or_return_with(Some(dev), &state, Err(e)),
     };
     // The data is safe; now the app goes back.
     let back = job
@@ -767,6 +857,10 @@ pub struct RestoreRun<'a> {
     pub allow_no_git: bool,
     /// The UTC stamp for the safety directory name.
     pub stamp: String,
+    /// Accept a backup read from another node (`--clone-identity`).
+    pub clone_identity: bool,
+    /// Accept an unknown bootloader Board-ID.
+    pub allow_unknown: bool,
 }
 
 /// Decides the app step from the plan, and builds its UF2, before the board is touched.
@@ -775,7 +869,7 @@ fn resolve_app(job: &Job<'_>, root: &Path, plan: &AppPlan, backup: &Loaded) -> R
         // Normalised through an app image: every gap is filled, every block is inside the app
         // area, and the pages the maint image used are covered.
         check_app(bytes, job.base, APP_LIMIT).map_err(|e| Error::from(format!("{what}: {e}")))?;
-        let img = app_from_current(bytes, job.base, APP_LIMIT)?;
+        let img = app_from_current(bytes, job.base, APP_LIMIT, false)?;
         if img.is_empty() {
             return Err(Error::from(format!("{what}: the app image is empty")));
         }
@@ -870,10 +964,20 @@ pub fn restore(
     serial: &str,
     run: &RestoreRun<'_>,
 ) -> Result<()> {
-    let mut job = Job::new(st, root, board, serial)?;
+    let mut job = Job::new(st, root, board, serial, run.allow_unknown)?;
     // Nothing touches the board before the backup, the app choice and the safety directory are
     // all in order.
     let backup = load_verified(run.dir, job.layout)?;
+    check_device(&backup, serial, run.clone_identity)?;
+    for f in job.layout.regions().filter(|f| region_of(f.name).is_some()) {
+        if !backup.files.contains_key(f.name) {
+            return Err(Error::from(format!(
+                "the backup has no {}: a restore needs every region of the board; nothing was \
+                 touched",
+                f.name
+            )));
+        }
+    }
     let app_source = resolve_app(&job, root, &run.plan, &backup)?;
     let safety_path = match run.safety {
         Some(p) => p.to_path_buf(),
@@ -881,12 +985,12 @@ pub fn restore(
     };
     let mut safety = OutDir::prepare(&safety_path, backup_names(job.layout), run.allow_no_git)?;
     if let Some(src) = &backup.source {
-        eprintln!("backup source: {src}");
+        eprintln!("backup source: {}", clean_name(src));
     }
 
     let boot = job.enter_bootloader(run.require_drive)?;
     let original = job.snapshot()?;
-    if matches!(original, AppState::Maint) {
+    if matches!(original, AppState::Maint(_)) {
         eprintln!("the board is running maint (an earlier run was interrupted); carrying on");
     }
     if let AppState::Present(a) = &original {
@@ -895,14 +999,18 @@ pub fn restore(
     let started = job.start_maint();
     let (mut dev, checked) = job.or_return(&original, started)?;
     if checked.write_disabled {
-        drop(dev);
         let e = write_disabled_error(&checked);
-        return job.or_return(&original, Err(e));
+        return job.or_return_with(Some(dev), &original, Err(e));
     }
     // The safety backup: the board as it is, verified, before a byte is written.
     let current = (|| -> Result<Vec<(&'static str, Vec<u8>)>> {
         let cur = job.read_board(&mut dev, &mut |n, d| safety.stage(n, d))?;
-        safety.finish(job.layout, &boot.source("xtask restore (safety backup)"))?;
+        let me = job.serial.to_ascii_uppercase();
+        safety.finish(
+            job.layout,
+            &boot.source("xtask restore (safety backup)"),
+            &me,
+        )?;
         Ok(cur)
     })();
     let current = job.or_return(&original, current).map_err(|e| {
@@ -940,8 +1048,8 @@ pub fn restore(
 
     // Every page maint used, and every page of the old app, is rewritten or erased.
     let cover = match &original {
-        AppState::Present(a) => a.end_addr().max(job.maint.end),
-        _ => job.maint.end,
+        AppState::Present(a) | AppState::Maint(a) => a.end_addr().max(job.maint.end),
+        AppState::Empty => job.maint.end,
     };
     let finish = |job: &mut Job<'_>, dev: Dev| -> Result<()> {
         job.leave_maint(Some(dev))?;
@@ -956,7 +1064,16 @@ pub fn restore(
                     let uf2 = app_to_uf2(a, cover)?;
                     job.put_app(&uf2)
                 }
-                _ => {
+                AppState::Maint(_) => Err(Error::from(format!(
+                    "the board was running maint (an earlier run was interrupted), so there is \
+                     no app of its own to put back. The data is restored and verified, and the \
+                     board waits in the bootloader. The board as it was just before this run is \
+                     in {}; the earlier run's safety backup, {}.before-*, may hold the app. Run \
+                     again with --app backup or --image <file>",
+                    safety_path.display(),
+                    run.dir.display()
+                ))),
+                AppState::Empty => {
                     eprintln!("there was no app on the board; it stays in the bootloader");
                     Ok(())
                 }
@@ -978,6 +1095,32 @@ pub fn restore(
     })?;
     eprintln!("restore ok");
     Ok(())
+}
+
+/// A backup belongs to the node it was read from: its identity is in `/lfs`. Putting it on
+/// another node gives two nodes one identity, so that needs `--clone-identity`.
+fn check_device(backup: &Loaded, serial: &str, clone: bool) -> Result<()> {
+    let me = serial.to_ascii_uppercase();
+    let problem = match backup.device.as_deref() {
+        Some(d) if d == me => return Ok(()),
+        Some(d) if valid_device(d) => {
+            format!("this backup was read from node {d}, not from {me}")
+        }
+        _ => "this backup does not say which node it was read from (board.txt has no device \
+              id)"
+        .to_owned(),
+    };
+    if clone {
+        eprintln!(
+            "warning: {problem}. --clone-identity: after this, two nodes will share one identity \
+             (the same key); the mesh will not tell them apart"
+        );
+        return Ok(());
+    }
+    Err(Error::from(format!(
+        "{problem}; restoring it would give two nodes one identity. Nothing was touched. To do it \
+         anyway, run again with --clone-identity"
+    )))
 }
 
 /// `<dir>.before-<stamp>`, next to `dir`.
@@ -1037,12 +1180,23 @@ pub fn run(root: &Path, cmd: &BackupCommand) -> Result<()> {
     );
     match cmd {
         BackupCommand::Backup {
-            board, serial, dir, ..
+            board,
+            serial,
+            dir,
+            allow_unknown_bootloader,
         } => {
             let serial = serial_of(serial)?;
             install_signal_cleanup()?;
             let mut st = drive::UsbStation::new(&serial);
-            backup(&mut st, root, *board, &serial, dir, allow_no_git)
+            backup(
+                &mut st,
+                root,
+                *board,
+                &serial,
+                dir,
+                allow_no_git,
+                *allow_unknown_bootloader,
+            )
         }
         BackupCommand::Restore {
             board,
@@ -1061,6 +1215,8 @@ pub fn run(root: &Path, cmd: &BackupCommand) -> Result<()> {
                 require_drive: false,
                 allow_no_git,
                 stamp,
+                clone_identity: opts.clone_identity,
+                allow_unknown: opts.allow_unknown_bootloader,
             };
             restore(&mut st, root, *board, &serial, &r)
         }
@@ -1069,6 +1225,8 @@ pub fn run(root: &Path, cmd: &BackupCommand) -> Result<()> {
             serial,
             dir,
             image,
+            clone_identity,
+            allow_unknown_bootloader,
         } => {
             if *image != RecoverImage::None {
                 return Err(Error::from(
@@ -1086,6 +1244,8 @@ pub fn run(root: &Path, cmd: &BackupCommand) -> Result<()> {
                 require_drive: true,
                 allow_no_git,
                 stamp,
+                clone_identity: *clone_identity,
+                allow_unknown: *allow_unknown_bootloader,
             };
             restore(&mut st, root, *board, &serial, &r)
         }
@@ -1131,6 +1291,22 @@ mod tests {
     }
 
     #[test]
+    fn family_words_match_whole_words_only() {
+        assert!(has_word("wisblock rak4631 board", "rak"));
+        assert!(has_word("seeed_xiao_nrf52840", "xiao"));
+        assert!(!has_word("gps tracker 9000", "rak"));
+        assert!(!has_word("breakout", "rak"));
+        let info = BootInfo {
+            version: "UF2 Bootloader 1".into(),
+            model: "Tracker 9000".into(),
+            board_id: "Tracker-9000".into(),
+        };
+        // Not a RAK because of "tracker": unknown, which the caller refuses by default.
+        assert!(!check_boot_info(&info, Board::Techo).unwrap());
+        assert!(!check_boot_info(&info, Board::Rak3401).unwrap());
+    }
+
+    #[test]
     fn other_families_are_refused_for_every_board() {
         let ids = [
             (Board::Xiao, "Seeed_XIAO_nRF52840_Sense"),
@@ -1162,6 +1338,7 @@ mod tests {
             image: image.map(PathBuf::from),
             data_only,
             safety_backup: None,
+            ..RestoreOpts::default()
         };
         assert_eq!(
             AppPlan::from_opts(&o(None, None, false)).unwrap(),

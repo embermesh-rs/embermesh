@@ -26,6 +26,11 @@ pub struct RestoreOpts {
     pub data_only: bool,
     /// `--safety-backup <dir>`.
     pub safety_backup: Option<PathBuf>,
+    /// `--clone-identity`: accept a backup made from another node (two nodes then share one
+    /// identity).
+    pub clone_identity: bool,
+    /// `--allow-unknown-bootloader`: accept a bootloader whose Board-ID this tool does not know.
+    pub allow_unknown_bootloader: bool,
 }
 
 impl RestoreOpts {
@@ -43,6 +48,8 @@ pub enum BackupCommand {
         board: Board,
         serial: Option<String>,
         dir: PathBuf,
+        /// `--allow-unknown-bootloader` (nRF52840).
+        allow_unknown_bootloader: bool,
     },
     /// Put a backup back.
     Restore {
@@ -57,6 +64,10 @@ pub enum BackupCommand {
         serial: Option<String>,
         dir: PathBuf,
         image: RecoverImage,
+        /// `--clone-identity` (nRF52840).
+        clone_identity: bool,
+        /// `--allow-unknown-bootloader` (nRF52840).
+        allow_unknown_bootloader: bool,
     },
 }
 
@@ -136,30 +147,37 @@ fn dir_arg(dir: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(dir))
 }
 
-const BACKUP_USAGE: &str = "usage: cargo xtask backup <board> [--serial S] <dir>";
+const BACKUP_USAGE: &str =
+    "usage: cargo xtask backup <board> [--serial S] <dir> [--allow-unknown-bootloader]";
 const RESTORE_USAGE: &str = "usage: cargo xtask restore <board> [--serial S] <dir> \
-     [--app backup|none|<role> | --image <file>] [--data-only] [--safety-backup <dir>]";
-const RECOVER_USAGE: &str =
-    "usage: cargo xtask recover <board> [--serial S] <dir> [--restore-full | --stock-hex]";
+     [--app backup|none|<role> | --image <file>] [--data-only] [--safety-backup <dir>] [--clone-identity] [--allow-unknown-bootloader]";
+const RECOVER_USAGE: &str = "usage: cargo xtask recover <board> [--serial S] <dir> [--restore-full | --stock-hex] \
+     [--clone-identity] [--allow-unknown-bootloader]";
 
 /// Parses the arguments after `backup`, `restore` or `recover`; `sub` is that word.
 pub fn parse<I: IntoIterator<Item = String>>(sub: &str, args: I) -> Result<BackupCommand, String> {
     let it = args.into_iter();
     match sub {
         "backup" => {
-            let w = split(it, BACKUP_USAGE, &[], &[])?;
+            let w = split(it, BACKUP_USAGE, &["--allow-unknown-bootloader"], &[])?;
             let (board, dir) = w.board_and_dir(BACKUP_USAGE)?;
+            let allow_unknown_bootloader = w.has("--allow-unknown-bootloader");
             Ok(BackupCommand::Backup {
                 board,
                 serial: w.serial,
                 dir,
+                allow_unknown_bootloader,
             })
         }
         "restore" => {
             let w = split(
                 it,
                 RESTORE_USAGE,
-                &["--data-only"],
+                &[
+                    "--data-only",
+                    "--clone-identity",
+                    "--allow-unknown-bootloader",
+                ],
                 &["--app", "--image", "--safety-backup"],
             )?;
             let (board, dir) = w.board_and_dir(RESTORE_USAGE)?;
@@ -168,6 +186,8 @@ pub fn parse<I: IntoIterator<Item = String>>(sub: &str, args: I) -> Result<Backu
                 image: w.value("--image").map(PathBuf::from),
                 data_only: w.has("--data-only"),
                 safety_backup: w.value("--safety-backup").map(PathBuf::from),
+                clone_identity: w.has("--clone-identity"),
+                allow_unknown_bootloader: w.has("--allow-unknown-bootloader"),
             };
             if opts.app.is_some() && opts.image.is_some() {
                 return Err("--app and --image are exclusive".into());
@@ -183,7 +203,17 @@ pub fn parse<I: IntoIterator<Item = String>>(sub: &str, args: I) -> Result<Backu
             })
         }
         "recover" => {
-            let w = split(it, RECOVER_USAGE, &["--restore-full", "--stock-hex"], &[])?;
+            let w = split(
+                it,
+                RECOVER_USAGE,
+                &[
+                    "--restore-full",
+                    "--stock-hex",
+                    "--clone-identity",
+                    "--allow-unknown-bootloader",
+                ],
+                &[],
+            )?;
             let (full, hex) = (w.has("--restore-full"), w.has("--stock-hex"));
             if full && hex {
                 return Err("--restore-full and --stock-hex are exclusive".into());
@@ -194,11 +224,17 @@ pub fn parse<I: IntoIterator<Item = String>>(sub: &str, args: I) -> Result<Backu
                 (_, true) => RecoverImage::StockHex,
                 _ => RecoverImage::None,
             };
+            let (clone_identity, allow_unknown_bootloader) = (
+                w.has("--clone-identity"),
+                w.has("--allow-unknown-bootloader"),
+            );
             Ok(BackupCommand::Recover {
                 board,
                 serial: w.serial,
                 dir,
                 image,
+                clone_identity,
+                allow_unknown_bootloader,
             })
         }
         other => Err(format!("unknown command `{other}`")),
@@ -220,7 +256,8 @@ mod tests {
             Ok(BackupCommand::Backup {
                 board: Board::Xiao54,
                 serial: None,
-                dir: "/b/x".into()
+                dir: "/b/x".into(),
+                allow_unknown_bootloader: false,
             })
         );
         assert_eq!(
@@ -228,7 +265,8 @@ mod tests {
             Ok(BackupCommand::Backup {
                 board: Board::Xiao54,
                 serial: Some("2886:0066:0123ABCD".into()),
-                dir: "/b/x".into()
+                dir: "/b/x".into(),
+                allow_unknown_bootloader: false,
             })
         );
         // The serial may also follow the directory.
@@ -344,6 +382,33 @@ mod tests {
                 .unwrap_err()
                 .contains("must not start with '-'")
         );
+    }
+
+    #[test]
+    fn identity_and_bootloader_flags() {
+        let Ok(BackupCommand::Restore { opts, .. }) = p(
+            "restore",
+            "xiao d --clone-identity --allow-unknown-bootloader",
+        ) else {
+            panic!("parse failed")
+        };
+        assert!(opts.clone_identity && opts.allow_unknown_bootloader);
+        assert!(matches!(
+            p("recover", "rak d --clone-identity"),
+            Ok(BackupCommand::Recover {
+                clone_identity: true,
+                allow_unknown_bootloader: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            p("backup", "rak d --allow-unknown-bootloader"),
+            Ok(BackupCommand::Backup {
+                allow_unknown_bootloader: true,
+                ..
+            })
+        ));
+        assert!(p("backup", "rak d --clone-identity").is_err());
     }
 
     #[test]

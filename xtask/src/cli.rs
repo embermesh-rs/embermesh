@@ -39,7 +39,9 @@ app back. restore first takes a safety backup into <dir>.before-<UTC> (or --safe
 writes only the sectors that differ, compares SHA-256, then puts the app given by --app
 (default: the backup's app.bin; `none` leaves the board in the bootloader; --data-only keeps the
 app that was on the board). recover is restore from a drive you opened by double-tapping reset;
-it never erases the whole chip.";
+it never erases the whole chip. A backup is bound to its node: --clone-identity restores
+it on another one (two nodes then share a key). --allow-unknown-bootloader accepts a Board-ID
+this tool does not know.";
 
 /// A parsed command line.
 #[derive(Debug, PartialEq, Eq)]

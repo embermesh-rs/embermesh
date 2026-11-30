@@ -199,8 +199,15 @@ impl AppImage {
 ///
 /// # Errors
 ///
-/// A malformed file, blocks of more than one family, or two blocks for one address that differ.
-pub fn app_from_current(bytes: &[u8], base: u32, limit: u32) -> Result<AppImage> {
+/// A malformed file, blocks of more than one family, or two blocks for one address that differ;
+/// with `require_all`, any block of the area missing (a short `CURRENT.UF2` would otherwise read
+/// as erased flash).
+pub fn app_from_current(
+    bytes: &[u8],
+    base: u32,
+    limit: u32,
+    require_all: bool,
+) -> Result<AppImage> {
     let blocks = parse(bytes)?;
     let family = blocks.first().map(|b| b.family);
     if blocks.iter().any(|b| Some(b.family) != family) {
@@ -222,6 +229,12 @@ pub fn app_from_current(bytes: &[u8], base: u32, limit: u32) -> Result<AppImage>
         }
         seen[at / PAYLOAD] = true;
         image[at..at + PAYLOAD].copy_from_slice(&b.data);
+    }
+    if require_all && let Some(i) = seen.iter().position(|s| !s) {
+        return Err(Error::from(format!(
+            "CURRENT.UF2 is short: no block for {:#x}",
+            base as usize + i * PAYLOAD
+        )));
     }
     Ok(AppImage { base, bytes: image })
 }
@@ -369,14 +382,14 @@ mod tests {
     fn current_uf2_becomes_the_app_image_and_back() {
         let app = sparse(10_000);
         let cur = current(&app, 0x239A_0029);
-        let got = app_from_current(&cur, BASE, APP_LIMIT).unwrap();
+        let got = app_from_current(&cur, BASE, APP_LIMIT, true).unwrap();
         assert_eq!(got, app);
         // Back to a UF2: data end 10_000 -> 0x3000 bytes; the maint image covered more.
         let uf2 = app_to_uf2(&got, BASE + 0x6000).unwrap();
         let span = check_app(&uf2, BASE, APP_LIMIT).unwrap();
         assert_eq!((span.lo, span.hi), (BASE, BASE + 0x6000));
         assert_eq!(span.blocks, 0x6000 / PAYLOAD);
-        let again = app_from_current(&uf2, BASE, APP_LIMIT).unwrap();
+        let again = app_from_current(&uf2, BASE, APP_LIMIT, false).unwrap();
         assert_eq!(again, app);
         // With nothing to cover, only the data pages.
         let short = app_to_uf2(&got, 0).unwrap();
@@ -502,13 +515,13 @@ mod tests {
         let mut cur = current(&app, 0x239A_0029);
         let mut mixed = cur.clone();
         mixed[7 * 4..7 * 4 + 4].copy_from_slice(&FAMILY.to_le_bytes());
-        assert!(app_from_current(&mixed, BASE, APP_LIMIT).is_err());
+        assert!(app_from_current(&mixed, BASE, APP_LIMIT, false).is_err());
         // Make the second app block a duplicate of the first address with other data.
         let first = ((BASE as usize - 0x1000) / PAYLOAD) * BLOCK_LEN;
         let second = first + BLOCK_LEN;
         cur[second + 12..second + 16].copy_from_slice(&BASE.to_le_bytes());
         cur[second + 32] ^= 0x55;
-        let e = app_from_current(&cur, BASE, APP_LIMIT)
+        let e = app_from_current(&cur, BASE, APP_LIMIT, true)
             .unwrap_err()
             .to_string();
         assert!(e.contains("two different blocks"), "{e}");

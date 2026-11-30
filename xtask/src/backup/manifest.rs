@@ -155,12 +155,12 @@ pub fn make_manifest(dir: &Path, layout: &Layout, names: &[&str]) -> Result<()> 
 
 /// The text of `board.txt` for a backup made for `layout`.
 pub fn board_text(layout: &Layout) -> String {
-    board_text_from(layout, "xtask backup")
+    board_text_from(layout, "xtask backup", None)
 }
 
 /// The text of `board.txt` with a given `source` line (what made the backup, and for the
 /// nRF52840 what the bootloader said it was). The source is cut to one line of printable ASCII.
-pub fn board_text_from(layout: &Layout, source: &str) -> String {
+pub fn board_text_from(layout: &Layout, source: &str, device: Option<&str>) -> String {
     let source: String = source
         .chars()
         .map(|c| {
@@ -172,18 +172,28 @@ pub fn board_text_from(layout: &Layout, source: &str) -> String {
         })
         .take(200)
         .collect();
+    // The node a backup was read from: 16 hex digits, written only by the nRF52840 backend.
+    let device = device
+        .filter(|d| valid_device(d))
+        .map_or_else(String::new, |d| format!("device={d}\n"));
     format!(
-        "format=1\nboard={}\nchip={}\nsource={source}\n",
+        "format=1\nboard={}\nchip={}\nsource={source}\n{device}",
         layout.board, layout.chip
     )
+}
+
+/// Whether `d` is a device id as `board.txt` records it: 16 uppercase hex digits.
+pub fn valid_device(d: &str) -> bool {
+    d.len() == 16 && d.bytes().all(|c| matches!(c, b'0'..=b'9' | b'A'..=b'F'))
 }
 
 /// Checks which board a verified backup in `dir` was made for. The manifest must already verify.
 ///
 /// A backup that lists `board.txt` must be for `layout`'s board and chip. A backup without it is
 /// a legacy backup, accepted for the XIAO nRF54L15 only. A `board.txt` the manifest does not
-/// list is not trusted and is refused.
-pub fn check_board(dir: &Path, layout: &Layout) -> Result<()> {
+/// list is not trusted and is refused. Returns the `device` line (the id of the node the backup
+/// was read from) if there is one.
+pub fn check_board(dir: &Path, layout: &Layout) -> Result<Option<String>> {
     let listed = lists(dir, layout, BOARD_FILE)?;
     let present = fs::symlink_metadata(dir.join(BOARD_FILE)).is_ok();
     if !listed {
@@ -193,7 +203,7 @@ pub fn check_board(dir: &Path, layout: &Layout) -> Result<()> {
             )));
         }
         return if layout.board == crate::table::Board::Xiao54 {
-            Ok(())
+            Ok(None)
         } else {
             Err(Error::from(format!(
                 "backup has no {BOARD_FILE}; only legacy xiao-nrf54l15 backups may lack it, \
@@ -206,7 +216,7 @@ pub fn check_board(dir: &Path, layout: &Layout) -> Result<()> {
         .ok()
         .filter(|t| t.is_ascii())
         .ok_or_else(|| Error::from(format!("{BOARD_FILE}: not ASCII")))?;
-    let (mut format, mut board, mut chip, mut source) = (None, None, None, None);
+    let (mut format, mut board, mut chip, mut source, mut device) = (None, None, None, None, None);
     for line in text.lines().filter(|l| !l.is_empty()) {
         let bad = || Error::from(format!("{BOARD_FILE}: bad line"));
         let (k, v) = line.split_once('=').ok_or_else(bad)?;
@@ -215,6 +225,7 @@ pub fn check_board(dir: &Path, layout: &Layout) -> Result<()> {
             "board" => &mut board,
             "chip" => &mut chip,
             "source" => &mut source,
+            "device" => &mut device,
             _ => return Err(bad()),
         };
         if slot.replace(v).is_some() {
@@ -233,7 +244,12 @@ pub fn check_board(dir: &Path, layout: &Layout) -> Result<()> {
             layout.board
         )));
     }
-    Ok(())
+    if let Some(d) = device
+        && !valid_device(d)
+    {
+        return Err(Error::from(format!("{BOARD_FILE}: bad device id")));
+    }
+    Ok(device.map(str::to_owned))
 }
 
 /// Parses exactly `expected` 32-bit hex words (`DEADBEEF` or `0xDEADBEEF`) into little-endian
