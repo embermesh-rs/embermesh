@@ -1,0 +1,12 @@
+[package]
+name = "em-maint"
+description = "Frame codec, CRC-32, SHA-256 and the command set of the maint tool image protocol (no_std, no dependencies)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
