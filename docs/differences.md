@@ -84,6 +84,34 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
 - `io` on the sensor reads only.
 - Packet logging (`log start`, `log stop`, `log erase`, `log`) does nothing yet.
 
+## Over-the-air updates
+
+Steps and limits: [ota.md](ota.md). What differs from ZephCore:
+
+- **ESP32-S3 companion: WiFi, not BLE.** ZephCore updates its ESP32-S3 companion over BLE (SMP,
+  MCUmgr). EmberMesh reboots into an OTA mode, with BLE off, and opens a hotspot
+  (`EmberMesh-OTA`, `192.168.100.1`, upload page at `/update`). The repeater and room server use the
+  same mode.
+- **OTA mode is entered by a reboot and ends by itself.** It closes after 600 seconds without
+  upload progress and in any case 1200 seconds after it opened, then the node reboots to normal
+  operation. `start ota` does not reboot when no update can be taken (no OTA partition table, the
+  running image not confirmed yet, an update already installed, OTA refused): it replies
+  `Error starting OTA: -5` or `-1`.
+- **Updates are signed.** The node refuses a package that is not signed by the release key, or
+  is for another board or role. A new image that crashes twice before it has run healthy for 60
+  seconds is reverted. Downgrades to an older signed release are allowed.
+- **Dev builds accept unsigned packages.** A build made without a key says so in the `start ota`
+  reply. Never run one in the field.
+- **New pref `ota.ap`** (ESP32-S3 repeater and room server): `open` (default) or `password`. It is
+  stored as `zc.ota_ap` in `prefs.json`, and written only when it is `password`, so a node on the
+  default keeps ZephCore's bytes.
+- **`start ota` reply suffixes.** ZephCore replies `Started: http://<address>/update`. EmberMesh
+  adds ` (WPA2 key <key>)` when `ota.ap` is `password`, and ` (WARNING: dev build, unsigned updates
+  accepted)` on a dev build with an open hotspot.
+- **Buttonless DFU on the nRF52840 companion** uses the same service UUIDs as ZephCore (`0x1530`),
+  but the GATT attribute handles differ, and the service needs a bonded, authenticated link. DFU
+  apps find it by UUID.
+
 ## Roles
 
 | Role | Difference |
@@ -127,6 +155,9 @@ the two in place. It is not released yet. Deliberate differences:
     seconds up), not on CONNACK.
 17. **The SNTP request carries a random nonce** that the answer must echo, and the answer must pass
     a plausibility window (2025 to 20 years after the build).
+18. **`start ota` and `stop ota` open and close a firmware upload page** on the observer's network
+    address, with no reboot. They are not in the `help` banner. After an installed update, and
+    after a failed boot selection, the observer reboots. See [ota.md](ota.md#observer).
 
 TRACE packets are published with ZephCore's hash. It matches ZephCore and differs from upstream
 MeshCore's.
@@ -229,7 +260,7 @@ you move a node.
 | Other ESP32-S3 boards | Not supported. Only the XIAO ESP32-S3 (release) and RAK3112 (development and test) have images |
 | ESP32-S3: companion on RAK3112, light sleep, battery reading | Not yet |
 | Observer role (WiFi, MQTT) | ESP32-S3 only; built, not released yet. See [Observer](#observer). `uplink.*` commands: not available |
-| Over-the-air updates | Planned. `start ota` replies `Err: no OTA in this build - flash over USB` |
+| Over-the-air updates | See [Over-the-air updates](#over-the-air-updates). Not on the ESP32-S3 sensor and KISS modem or the nRF54L15: `start ota` replies `Err: no OTA in this build - flash over USB` |
 | Bridges (ESP-NOW, RS232) | Planned, low priority |
 | Companion WiFi | Not on any current board |
 | Packet log file | Planned: `log` commands reply but write nothing |

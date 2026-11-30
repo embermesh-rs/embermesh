@@ -26,6 +26,8 @@ cargo xtask build <board> <role> [--dev]          # one image; --dev is nRF54L15
 cargo xtask build all                             # every shipped image, with size gates
 cargo xtask build all --no-esp                    # without the ESP32-S3 images (no Espressif tools)
 cargo xtask flash <board> <role> --serial <SERIAL>
+cargo xtask sign <file.ota>... --key-file <path>  # ESP32-S3 OTA packages; see "OTA keys and signing"
+cargo xtask ota-keygen <dir>                      # a new OTA signing key, outside any git tree
 ```
 
 - Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `rak3401-1w` (`rak`), `lilygo-techo`
@@ -108,6 +110,11 @@ cargo build --locked --release
   Release workflow then builds and publishes a GitHub pre-release. Do not create release tags by hand.
 - Firmware version: `<upstream MeshCore version>.<EmberMesh revision>`, for example `1.18.0.1`,
   defined once in `embermesh/src/version.rs`. Bump it there only. The tag must match it.
+- The Release workflow builds the XIAO ESP32-S3 images with the repository variable
+  `EM_OTA_PUBKEY`, signs the `.ota` packages in the protected `release` environment, and checks that
+  every published ESP32-S3 file carries that key (`.github/scripts/verify-esp-key.py`). The release
+  stops if the variable is empty. Keep an offline backup of the signing key: without it, deployed
+  nodes cannot be updated over the air to a build with another key. Details: `docs/ota.md`.
 - Cargo package versions stay three-part (`0.1.0`).
 
 ## Compatibility
@@ -178,6 +185,28 @@ A mistake here can brick a board or flash someone else's.
   alias when the new one is unset.
 - Never print keys, PINs or message contents in logs, test output or commit messages. Backup files
   hold private keys: keep them out of git.
+
+## OTA keys and signing
+
+Docs: `docs/ota.md`. The ESP32-S3 images take signed `.ota` updates; the key decides who can
+reflash every node in the field.
+
+- Never commit, print or log an OTA signing key or its seed: not in code, scripts, docs, test
+  output, commit messages or PRs. `cargo xtask ota-keygen <dir>` writes it (mode 600) to a directory
+  outside any git work tree; the tools refuse a path inside one.
+- Do not read a key file into the conversation. Pass it to `cargo xtask sign` by path
+  (`--key-file`) or on standard input (`--key-stdin`).
+- The OTA key is not a node identity. Never import it as a node's key (`set prv.key`), and never set
+  `EM_OTA_PUBKEY` to a node's public key. A node whose identity is the OTA key refuses OTA.
+- For hardware tests use a separate throwaway key (`ota-keygen` into a temp directory outside the
+  repo), built into the test image with `EM_OTA_PUBKEY=<its public key>`. Never test with the
+  release key, and never put the release key on a bench.
+- `cargo xtask sign` refuses dev images (no key built in), bench images (`fault-test`,
+  `dev-stats`) and images built for another key. Do not work around this. A dev image accepts
+  unsigned updates from anyone in range: never flash one to a node the user uses.
+- Release signing happens only in the Release workflow, in the protected `release` environment (the
+  variable `EM_OTA_PUBKEY`, the secret `EM_OTA_SIGNING_KEY`). Do not move the secret elsewhere, add
+  steps that can see it, or sign images built outside that job.
 
 ## Radio testing
 

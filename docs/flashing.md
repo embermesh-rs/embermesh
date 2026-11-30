@@ -1,7 +1,8 @@
 # Flashing
 
 How to put an EmberMesh image on each supported board. You need the image files first: build them
-with [building.md](building.md), or use a prebuilt set.
+with [building.md](building.md), or use a prebuilt set. To update a node that already runs
+EmberMesh without a cable, see [ota.md](ota.md).
 
 | Board | Chip | How you flash | Section |
 |---|---|---|---|
@@ -79,6 +80,8 @@ button.
 
 A third way, while EmberMesh is running: send `start dfu` to the CLI. The node replies
 `OK - rebooting to UF2 DFU` and reboots into the bootloader. Remote admin can send it too.
+
+To update a node without a cable, use BLE DFU instead: see [ota.md](ota.md#nrf52840-boards-ble-dfu).
 
 A USB drive appears.
 
@@ -476,8 +479,11 @@ Two boards, one tool. You flash over the chip's USB-Serial-JTAG port with `espfl
   `sensor`, `kiss` and `observer`, and no companion. Its images are for development and test. They are built but
   never released until they have been soaked. Do not put them on a node you rely on.
 
-Prebuilt ESP32-S3 images are not published with releases yet. Build them (see
-[building.md](building.md#esp32-s3-toolchain)); they land in `fw-esp/out/`.
+A release publishes, for the XIAO ESP32-S3, a `xiao_esp32s3_<role>-merged.bin` for every role (the
+whole flash, for a USB flash) and a signed `xiao_esp32s3_<role>.ota` for the companion, repeater and
+room server (for [OTA updates](ota.md)). The RAK3112 and observer images are not published. To flash
+with `cargo xtask`, build the images (see [building.md](building.md#esp32-s3-toolchain)); they land
+in `fw-esp/out/`.
 
 ### What you need
 
@@ -526,6 +532,12 @@ cargo xtask flash xiaos3 repeater --serial AA:BB:CC:DD:EE:FF
 - the node already runs an image of this layout, or you gave `--backup`.
 
 It ends with `flash ok`, and the node restarts into the new firmware.
+
+**The OTA partition layout.** The partition tables in `fw-esp/partitions/` have two app slots,
+`ota_0` and `ota_1`, and an `otadata` partition that says which one boots. A USB flash writes the
+image into `ota_0`. The first USB flash of a node that has the older, one-slot table installs the
+new table and blanks `otadata`; the node's `/lfs` and BLE bonds are not touched. After that the node
+can take [OTA updates](ota.md), which write into the slot that is not running.
 
 **A node that runs another image needs a backup.** If the node has no EmberMesh partition table, or
 its bond store and `/lfs` sit elsewhere, it runs a "foreign" image: stock ZephCore, Arduino

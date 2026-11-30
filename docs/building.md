@@ -102,9 +102,9 @@ This builds every shipped image, one `cargo build --release` per image, and writ
 
 | Chip | Files per image | Flash with |
 |---|---|---|
-| nRF52840 | `<name>.elf`, `<name>.bin`, `<name>.uf2` | Copy the `.uf2` to the bootloader drive |
+| nRF52840 | `<name>.elf`, `<name>.bin`, `<name>.uf2`, `<name>-ota.zip` | Copy the `.uf2` to the bootloader drive. The `-ota.zip` is for BLE DFU ([ota.md](ota.md#nrf52840-boards-ble-dfu)) |
 | nRF54L15 | `<name>.elf`, `<name>.hex` (no UF2) | `cargo xtask flash` (or `tools/nrf54-flash.sh`) over SWD |
-| ESP32-S3 | `<name>.elf`, `<name>.bin`, `<name>-merged.bin`, in `fw-esp/out/` | `cargo xtask flash` over USB |
+| ESP32-S3 | `<name>.elf`, `<name>.bin`, `<name>-merged.bin`, in `fw-esp/out/`; also `<name>.ota` for the companion, repeater, room server and observer | `cargo xtask flash` over USB. The `.ota` is for [OTA updates](ota.md#esp32-s3-boards-wifi-hotspot) |
 
 nRF52840 images (17):
 
@@ -128,16 +128,27 @@ ESP32-S3 images (11, built last):
 | RAK3112 (the ESP32-S3 module on the RAK3312 core, 16 MB) | `rak3112_{repeater,room_server,sensor,kiss}`, `rak3112_observer` | Development and test only. Built, never released, until it has been soaked. No companion image. |
 
 The observer images (see [observer.md](observer.md)) are about 1.2 MB: the WiFi driver, the TCP/IP
-stack and the TLS library dominate them. Their warn target is 1176 KiB, and they need 64 KiB of free
+stack and the TLS library dominate them. Their warn target is 1240 KiB, and they need 64 KiB of free
 RAM.
 
 `xtask` flashes the `.elf` (see [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112)).
 `<name>.bin` is the app image that the size gate measures. `<name>-merged.bin` is the bootloader,
 partition table and app in one file for a blank chip at address 0. Its use by hand is not covered
-here. The ESP32-S3 images warn above their size targets in `xtask/src/table.rs` (companion
-800 KiB, observer 1176 KiB, other roles 424 KiB) and fail above 1816 KiB, the app partition of
-the XIAO. The build also fails if an ELF contains the text `fault test`,
-which marks the bench-only `fault-test` feature, and writes no files for it.
+here.
+
+The ESP32-S3 images warn above their size targets in `xtask/src/table.rs` and fail above 1776 KiB.
+That limit is the smaller of the two OTA app slots (`ota_1` on the XIAO), so every image fits
+either slot. It is measured on the `.bin`. The targets:
+
+| Images | Warn target |
+|---|---|
+| companion | 1192 KiB |
+| repeater, room server | 872 KiB |
+| sensor, KISS | 436 KiB |
+| observer | 1240 KiB |
+
+The build also fails if an ELF contains the text `fault test`, which marks the bench-only
+`fault-test` feature, and writes no files for it.
 
 The app base is the first address the bootloader hands to the app. It depends on the board's
 SoftDevice layout (S140 v7 on the XIAO, v6.1.1 on the others), so an image only fits the boards of
@@ -152,6 +163,8 @@ nRF52840 (below `0x14A000` on nRF54L15).
 | `cargo xtask build <board> <role> [--dev]` | One image. `--dev` is the nRF54L15 `-dev` variant. |
 | `cargo xtask list` | The table: board, role, binary, chip, base, size target, shipped or debug-only, features. |
 | `cargo xtask flash <board> <role> [--dev] [--serial <SERIAL>] [--backup <dir>] [--erase-data]` | Flash one built image (see below). `--backup` and `--erase-data` are for the ESP32-S3 boards. |
+| `cargo xtask sign <file.ota>... [--key-file <path> \| --key-stdin]` | Sign ESP32-S3 OTA packages in place. See [OTA packages](#ota-packages). |
+| `cargo xtask ota-keygen <dir>` | Make an OTA signing key in `<dir>` and print its public key. |
 
 Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `rak3401-1w` (`rak`), `lilygo-techo` (`techo`),
 `xiao-nrf54l15` (`xiao54`), `xiao-esp32s3` (`xiaos3`), `rak3112`. Roles: `companion`, `repeater`, `room-server`, `sensor`, `kiss`, `observer` (ESP32-S3 boards only), and the
@@ -174,6 +187,7 @@ Set these as environment variables or arguments:
 | `ONLY="name1 name2" cargo xtask build all` | Build only the named images. Names are the bin names above, without `-dev`; an nRF54 name builds its release and `-dev` images. |
 | `VERBOSE=1 cargo xtask build all` | Release images with every log record compiled in and the DEBUG level at run time (feature `verbose-logs`). For a companion with full logs. |
 | `UF2CONV=/path/to/uf2conv.py` | Where `uf2conv.py` is. Default: `vendor/meshcore/uf2conv.py`. |
+| `EM_OTA_PUBKEY=<64 hex digits>` | The OTA public key to build into the ESP32-S3 images. Set: a release build that takes only packages signed by the matching key. Unset or empty: a dev build that accepts unsigned packages. An all-zero or invalid key stops the build. Only the ESP32-S3 build sees it. See [OTA packages](#ota-packages). |
 | `SOURCE_DATE_EPOCH=<unix seconds>` | Fix the build date, for a reproducible build. |
 | `--bringup` | With `build all`, also build the dev-only `bringup` image (XIAO layout). Never shipped. |
 | `--p256-selftest` | Also build `p256_selftest`, which runs the P-256 known-answer test on a Heltec T1. Never shipped. |
@@ -194,6 +208,34 @@ ONLY="xiao_nrf52840_repeater" cargo xtask build all
 
 `build all` always builds the nRF54L15 images after the nRF52840 ones, and the ESP32-S3 images last.
 `ONLY` filters all of them, so a name from one chip builds nothing for the others.
+
+### OTA packages
+
+Two kinds of update package come out of a build. How to use them is in [ota.md](ota.md).
+
+- **nRF52840: `<name>-ota.zip`.** A BLE DFU package for the Adafruit bootloader, made for every
+  shipped nRF52840 image. It holds the application at the board's app base and the SoftDevice ID
+  of the board's bootloader: `0x0123` (S140 7.3.0) on the XIAO, `0x00B6` (S140 6.1.1) on the Heltec T1,
+  T-Echo and RAK3401. The same input gives the same file.
+- **ESP32-S3: `<name>.ota`.** A 160-byte header plus the app image, for the companion, repeater,
+  room server and observer images. `build` writes it **unsigned**. A node built with a key refuses
+  an unsigned package; sign it with `cargo xtask sign`.
+
+The ESP32-S3 images carry the OTA public key from `EM_OTA_PUBKEY`:
+
+```sh
+cargo xtask ota-keygen ~/em-ota-test-key        # prints the public key
+EM_OTA_PUBKEY=<public key> cargo xtask build xiaos3 repeater
+cargo xtask sign fw-esp/out/xiao_esp32s3_repeater.ota \
+  --key-file ~/em-ota-test-key/em-ota-signing-key.hex
+```
+
+Without `EM_OTA_PUBKEY` the image is a **dev build**: it takes unsigned packages from anyone who
+can reach its upload page, and `sign` refuses it. Do not run a dev build on a node in the field.
+`sign` also refuses a bench image (built with `fault-test` or `dev-stats`) and an image built for
+another key. The key file must be outside any git work tree and not readable by group or others.
+Release signing runs in CI, with the key on standard input: see
+[ota.md](ota.md#signing-releases).
 
 ### Size gates
 
@@ -261,7 +303,8 @@ The nRF52-only features (`display`, `epd`, `gps`, `button-debug`, `off-after-unp
 | `fault-test` | Every boot panics until the fault console runs. | never |
 | `bringup-rak3112` | `bringup_esp` blinks the RAK3112 TX LED. | never |
 | `radio-test` | Needed by the `radio_test_esp` bin, which also needs `EM_TEST_RADIO` (the test channel, which you supply). | never |
-| `wifi` | The WiFi station, TCP/IP stack, SNTP and TLS. | observer images only |
+| `wifi` | The WiFi station, TCP/IP stack, SNTP and TLS. Implies `ota`. | observer images only |
+| `ota` | WiFi OTA updates: the hotspot, the upload page, the signed-package checks and the slot writer. | companion, repeater, room server, observer |
 
 `dev-stats` and `fault-test` are bench features. `cargo xtask` never sets them, and the build
 refuses an ELF that holds the `fault-test` text. Dev-only bins `bringup_esp`, `chiptest_esp` and

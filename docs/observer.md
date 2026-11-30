@@ -22,7 +22,8 @@ The observer image is about 1.2 MB, much larger than the other ESP32-S3 roles, b
 the WiFi driver, the TCP/IP stack and the TLS library. It has no BLE: there is no phone app and no
 pairing.
 
-The observer images are built but not released yet. Build one yourself:
+The observer images are built but not released yet. Build one yourself (to update it later without
+a cable, see [Update the firmware over the air](#update-the-firmware-over-the-air)):
 
 ```sh
 cargo xtask build xiaos3 observer
@@ -272,6 +273,31 @@ backup leaks.
 
 The firmware does not print the PSK or password to its logs. A hardware test checks this (see
 [For contributors](#for-contributors)).
+
+## Update the firmware over the air
+
+The observer takes signed `.ota` updates over your WiFi network. It has no hotspot and does not
+reboot into a special mode.
+
+```text
+start ota
+  -> Started: http://<observer address>/update
+```
+
+Open that address from a machine on the same network, choose the observer's `.ota` file, and upload
+it. Or: `curl --data-binary @xiao_esp32s3_observer.ota http://<observer address>/upload`. After a
+good upload the node reboots into the new image. `stop ota` closes the page; it also closes after
+600 seconds without upload progress, or 1200 seconds after `start ota`. `start ota` and `stop ota`
+are not listed in the `help` banner.
+
+The page has no password and the network is whatever you joined, so anyone on that network can
+reach it while it is open. They still cannot install an image that is not signed with the release
+key, except on a dev build, which accepts unsigned images and says so in the reply. Open the page
+only on a network you trust, and close it when done. Details, limits and refusals:
+[ota.md](ota.md#observer).
+
+Observer `.ota` files are not published yet, with the observer images. Build one with
+`EM_OTA_PUBKEY` set and sign it (see [building.md](building.md#ota-packages)).
 
 ## Move to or from an observer
 

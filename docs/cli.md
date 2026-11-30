@@ -76,8 +76,8 @@ upstream's companion has): `get`/`set radio`, `freq`, `af`, `dutycycle`, `int.th
 | `poweroff`, `shutdown` | `OK - powering off`. Wake with the board's wake button; see [flashing.md](flashing.md#heltec-t1-and-t-echo-notes). ESP32-S3: deep sleep. The XIAO wakes on its user button; the RAK3112 has none and needs EN/RESET or a power cycle |
 | `clkreboot` | Set the clock to 15 May 2024 and reboot: `OK - clock reset, rebooting` |
 | `start dfu` | nRF52840: `OK - rebooting to UF2 DFU`. nRF54L15: `Err: no DFU bootloader on this chip - flash over SWD`, no reboot. ESP32-S3: `OK - rebooting to ESP32 download mode`; the chip then stays in its ROM loader until EN/RESET, a power cycle, or an xtask flash or reset (see [flashing.md](flashing.md#download-mode-and-power-off)) |
-| `start ota` | `Err: no OTA in this build - flash over USB`. OTA is not built yet |
-| `stop ota` | `Not supported` |
+| `start ota` | **(EM)** Starts an over-the-air update; steps in [ota.md](ota.md). nRF52840: `OK - rebooting to BLE OTA DFU`, then the bootloader waits for a DFU package over BLE. ESP32-S3 companion, repeater, room server: `Started: http://192.168.100.1/update`, then the node reboots into OTA mode (hotspot `EmberMesh-OTA`). With `ota.ap password` the reply ends ` (WPA2 key <16 characters>)`; on a dev build with an open hotspot it ends ` (WARNING: dev build, unsigned updates accepted)`. In OTA mode: `OTA already active`. ESP32-S3 observer: `Started: http://<its network address>/update`, no reboot (its console shows `-> ` before the reply). `Error starting OTA: <n>` if the hotspot or page is not running or the observer has no address yet. ESP32-S3 sensor and KISS, and the nRF54L15: `Err: no OTA in this build - flash over USB` |
+| `stop ota` | ESP32-S3 in OTA mode: `OTA stopped`, then a reboot to normal operation. ESP32-S3 observer: `OTA stopped`, no reboot. Otherwise on those roles: `OTA not active`. Everywhere else: `Not supported` |
 | `powersaving`, `powersaving on`, `powersaving off` | `on` / `off`. On nRF boards the setting is stored and replies `on - Immediate effect`; nothing changes (they always idle in System ON). The ESP32-S3 boards behave the same: stored, no light sleep yet |
 | `get pm` | `Error: no light sleep on this build` |
 | `erase` | **Local only.** Factory reset: formats `/lfs` and erases the BLE bonds, then reboots. Replies `File system erase: OK - rebooting` **(EM: always replies OK, even if the erase fails)** |
@@ -189,6 +189,7 @@ Repeater, room server and sensor roles with a region table.
 | `get allow.read.only`, `set allow.read.only <on\|off>` | Room server only |
 | `get tz.offset`, `set tz.offset <-12..14>` | Display time zone in hours, in quarter hours (`5.75`). Display only; the clock stays UTC |
 | `get bootloader.ver` | The bootloader's version, or `> unknown` |
+| `get ota.ap`, `set ota.ap <open\|password>` | **(EM)** ESP32-S3 repeater and room server only; elsewhere `??: ota.ap` and `unknown config: ota.ap ...`. Whether the OTA hotspot is open (default) or WPA2 with a new key for each `start ota`, shown in its reply. `> open` or `> password`; `OK - ota.ap=<value>`; any other value: `Error: must be open or password`. See [ota.md](ota.md#protect-the-hotspot) |
 
 ## Power and battery
 
@@ -295,6 +296,8 @@ reconnect to the broker.
 | `get mqtt.ca` | `(not set)` or `<n> bytes` **(EM)** |
 | `get meshtimesync` | The time-sync state |
 | `reboot` | `OK - rebooting` |
+| `start ota` | **(EM)** Opens the firmware upload page on the observer's network address: `Started: http://<address>/update`, with ` (WARNING: dev build, unsigned updates accepted)` on a dev build. `OTA already active` if it is open. `Error starting OTA: <n>` if the network has given it no address yet. No reboot. Not listed in `help`. See [ota.md](ota.md#observer) |
+| `stop ota` | **(EM)** `OTA stopped`, or `OTA not active`. Not listed in `help` |
 | `erase` | `File system erase: OK - rebooting`. Factory reset, including the WiFi and broker settings. The reply goes out before the format **(EM)** |
 
 No command reads back the WiFi PSK or the MQTT password.
