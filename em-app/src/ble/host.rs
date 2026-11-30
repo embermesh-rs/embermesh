@@ -6,6 +6,9 @@
 //!
 //! - every NUS attribute (RX value, TX CCCD) requires an authenticated link; an unpaired phone
 //!   gets ATT "insufficient authentication" and pairs;
+//! - with `ble-dfu`, the buttonless DFU attributes need the same, and only a write of 0x01 to
+//!   the control point on an authenticated link asks for the reboot into the bootloader's BLE
+//!   DFU mode (the bootloader itself then accepts an image from anyone in range);
 //! - no SMP Security Request is ever sent (reactive pairing);
 //! - IO capability DisplayOnly with a fixed passkey, bonding on, LE Secure Connections only
 //!   (TrouBLE is built without `legacy-pairing`, so legacy pairing does not exist);
@@ -31,6 +34,8 @@ use super::{
     CONN_SUPERVISION_MS, DISCONNECT_GRACE_MS, NotifyVerdict, PairBackoff, SECURITY_TIMEOUT_MS,
     WriteVerdict, notify_verdict,
 };
+#[cfg(feature = "ble-dfu")]
+use super::{DFU_JUMP_DELAY_MS, DfuControl, dfu_control_verdict};
 use crate::storage::device::BlockDevice;
 
 /// The GATT server types. The `gatt_server` / `gatt_service` macros generate undocumented
@@ -40,11 +45,16 @@ mod gatt {
     use embermesh::link::Frame;
     use trouble_host::prelude::*;
 
-    /// The GATT server: GAP, GATT and the authenticated NUS service.
+    /// The GATT server: GAP, GATT, the authenticated NUS service and, with `ble-dfu`, the
+    /// buttonless DFU service. Services get their handles in this order, so the DFU service comes
+    /// last: a phone bonded to an image without it keeps every GAP, GATT and NUS handle.
     #[gatt_server]
     pub struct NusServer {
         /// Nordic UART Service.
         pub nus: NusService,
+        /// Legacy buttonless DFU service.
+        #[cfg(feature = "ble-dfu")]
+        pub dfu: DfuService,
     }
 
     /// Nordic UART Service, characteristic order as ZephCore (TX, then RX).
@@ -66,7 +76,46 @@ mod gatt {
         )]
         pub rx: Frame,
     }
+
+    /// A DFU control point or packet value: the longest write that fits the default ATT MTU.
+    #[cfg(feature = "ble-dfu")]
+    pub type DfuBytes = heapless::Vec<u8, 20>;
+
+    /// Legacy Nordic/Adafruit buttonless DFU service, as ZephCore's: a bonded phone writes 0x01
+    /// to the control point and the node reboots into the bootloader's BLE DFU mode. All three
+    /// characteristics are present because the DFU apps (iOS in particular) look for them; the
+    /// packet characteristic does nothing here, the image goes to the bootloader. Every
+    /// attribute needs an authenticated link.
+    #[cfg(feature = "ble-dfu")]
+    #[gatt_service(uuid = "00001530-1212-efde-1523-785feabcd123")]
+    pub struct DfuService {
+        /// DFU Control Point: write and notify.
+        #[characteristic(
+            uuid = "00001531-1212-efde-1523-785feabcd123",
+            write,
+            notify,
+            permissions(authenticated)
+        )]
+        pub control: DfuBytes,
+        /// DFU Packet: write without response, ignored in application mode.
+        #[characteristic(
+            uuid = "00001532-1212-efde-1523-785feabcd123",
+            write_without_response,
+            permissions(authenticated)
+        )]
+        pub packet: DfuBytes,
+        /// DFU Revision: 0x0001 (application mode, buttonless jump supported).
+        #[characteristic(
+            uuid = "00001534-1212-efde-1523-785feabcd123",
+            read,
+            value = super::super::DFU_REVISION,
+            permissions(authenticated)
+        )]
+        pub revision: [u8; 2],
+    }
 }
+#[cfg(feature = "ble-dfu")]
+pub use gatt::DfuService;
 pub use gatt::{NusServer, NusService};
 
 /// NUS service UUID, little-endian, for the advertising data.
@@ -518,7 +567,18 @@ async fn serve<C: ConnUpdateController>(
                     log::warn!("peer re-paired although we hold a bond for it");
                 }
                 GattConnectionEvent::Gatt { event } => {
-                    handle_gatt(server, shared, conn, event).await
+                    let enter_dfu = handle_gatt(server, shared, conn, event).await;
+                    // Let the write response go out and the DFU app arm its disconnect and
+                    // rescan, then ask the mesh task for the reboot. Connection events wait
+                    // in the stack meanwhile; the request survives the phone disconnecting.
+                    #[cfg(feature = "ble-dfu")]
+                    if enter_dfu {
+                        Timer::after_millis(DFU_JUMP_DELAY_MS).await;
+                        log::info!("buttonless DFU: requesting the reboot to BLE OTA DFU");
+                        shared.request_dfu();
+                    }
+                    #[cfg(not(feature = "ble-dfu"))]
+                    let _ = enter_dfu;
                 }
                 _ => {}
             },
@@ -678,14 +738,17 @@ fn on_pairing_complete<C: Controller>(
     }
 }
 
+/// Answers one GATT request. Returns true when it was an accepted buttonless DFU command: the
+/// caller then requests the reboot after [`DFU_JUMP_DELAY_MS`].
 async fn handle_gatt(
     server: &NusServer<'_>,
     shared: &BleShared,
     conn: &GattConnection<'_, '_, DefaultPacketPool>,
     event: GattEvent<'_, '_, DefaultPacketPool>,
-) {
+) -> bool {
     let rx_handle = server.nus.rx.handle;
     let tx_cccd = server.nus.tx.cccd_handle;
+    let mut enter_dfu = false;
     let reply = match event {
         GattEvent::NotAllowed(e) => {
             log::warn!(
@@ -722,12 +785,36 @@ async fn handle_gatt(
             });
             e.accept()
         }
+        // The stack already refuses an unauthenticated link (the attribute permission); the
+        // level is checked again here because this write reboots the node.
+        #[cfg(feature = "ble-dfu")]
+        GattEvent::Write(e) if e.handle() == server.dfu.control.handle => {
+            let authenticated =
+                conn.raw().security_level() == Ok(SecurityLevel::EncryptedAuthenticated);
+            match e.with_data(|offset, data| dfu_control_verdict(authenticated, offset, data)) {
+                DfuControl::Enter => {
+                    log::info!("buttonless DFU requested: rebooting to BLE OTA DFU");
+                    enter_dfu = true;
+                    e.accept()
+                }
+                DfuControl::Ignore => e.accept(),
+                DfuControl::NotAuthenticated => {
+                    log::warn!("buttonless DFU refused: link not authenticated");
+                    e.reject(AttErrorCode::INSUFFICIENT_AUTHENTICATION)
+                }
+            }
+        }
         other => other.accept(),
     };
     match reply {
         Ok(r) => r.send().await,
-        Err(e) => log::warn!("GATT response failed: {e:?}"),
+        Err(e) => {
+            log::warn!("GATT response failed: {e:?}");
+            // No reboot unless the phone got its answer.
+            enter_dfu = false;
+        }
     }
+    enter_dfu
 }
 
 /// Sends one frame as one notification, only on an authenticated, subscribed link and when it
@@ -756,5 +843,159 @@ async fn send_frame(
             frame.len(),
             conn.raw().att_mtu()
         ),
+    }
+}
+
+/// The attribute table as a phone sees it. Bonded phones cache the handles, so a change here
+/// strands them until they rediscover: these tests pin every handle.
+#[cfg(test)]
+mod tests {
+    use std::format;
+    use std::string::String;
+    use std::vec::Vec;
+
+    use super::*;
+
+    fn server() -> NusServer<'static> {
+        NusServer::new_with_config(GapConfig::Peripheral(PeripheralConfig {
+            name: "MeshCore-test",
+            appearance: &appearance::UNKNOWN,
+        }))
+        .expect("the test name fits the GAP name limit")
+    }
+
+    /// A UUID as text: four hex digits for a 16-bit one, the usual dashed form for a 128-bit one.
+    fn uuid_text(raw: &[u8]) -> String {
+        if raw.len() == 2 {
+            return format!("{:04x}", u16::from_le_bytes([raw[0], raw[1]]));
+        }
+        let hex: String = raw.iter().rev().map(|b| format!("{b:02x}")).collect();
+        format!(
+            "{}-{}-{}-{}-{}",
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..]
+        )
+    }
+
+    /// Every attribute: handle, type UUID and, for a service declaration, the service UUID.
+    fn dump(s: &NusServer<'_>) -> Vec<(u16, String)> {
+        let table = s.table();
+        (1..=u16::try_from(table.len()).expect("small table"))
+            .map(|h| {
+                let ty = uuid_text(table.uuid(h).expect("handle in range").as_raw());
+                let text = if ty == "2800" {
+                    let mut buf = [0u8; 16];
+                    let n = table.read(h, 0, &mut buf).expect("service value");
+                    format!("2800 {}", uuid_text(&buf[..n]))
+                } else {
+                    ty
+                };
+                (h, text)
+            })
+            .collect()
+    }
+
+    /// GAP, GATT and NUS, as every image has them: these handles must never move.
+    const BASE: [(u16, &str); 12] = [
+        (1, "2800 1800"),
+        (2, "2803"),
+        (3, "2a00"),
+        (4, "2803"),
+        (5, "2a01"),
+        (6, "2800 1801"),
+        (7, "2800 6e400001-b5a3-f393-e0a9-e50e24dcca9e"),
+        (8, "2803"),
+        (9, "6e400003-b5a3-f393-e0a9-e50e24dcca9e"),
+        (10, "2902"),
+        (11, "2803"),
+        (12, "6e400002-b5a3-f393-e0a9-e50e24dcca9e"),
+    ];
+
+    /// The buttonless DFU service, after NUS.
+    #[cfg(feature = "ble-dfu")]
+    const DFU: [(u16, &str); 8] = [
+        (13, "2800 00001530-1212-efde-1523-785feabcd123"),
+        (14, "2803"),
+        (15, "00001531-1212-efde-1523-785feabcd123"),
+        (16, "2902"),
+        (17, "2803"),
+        (18, "00001532-1212-efde-1523-785feabcd123"),
+        (19, "2803"),
+        (20, "00001534-1212-efde-1523-785feabcd123"),
+    ];
+
+    fn owned(rows: &[(u16, &str)]) -> Vec<(u16, String)> {
+        rows.iter().map(|&(h, t)| (h, t.into())).collect()
+    }
+
+    /// One server per test binary: crates.io TrouBLE 0.8 keeps the GAP name in a one-shot
+    /// `StaticCell` (the vendored copy the firmware uses does not), so every check runs here.
+    #[test]
+    fn attribute_table() {
+        let s = server();
+        keeps_the_nus_handles(&s);
+        #[cfg(feature = "ble-dfu")]
+        {
+            dfu_service_comes_last(&s);
+            dfu_attributes_need_an_authenticated_link(&s);
+            dfu_revision_reads_0x0001(&s);
+        }
+    }
+
+    fn keeps_the_nus_handles(s: &NusServer<'_>) {
+        let table = dump(s);
+        assert_eq!(table[..BASE.len()], owned(&BASE)[..]);
+        assert_eq!(s.nus.tx.handle, 9);
+        assert_eq!(s.nus.rx.handle, 12);
+        #[cfg(not(feature = "ble-dfu"))]
+        assert_eq!(table.len(), BASE.len());
+    }
+
+    #[cfg(feature = "ble-dfu")]
+    fn dfu_service_comes_last(s: &NusServer<'_>) {
+        let mut expected = owned(&BASE);
+        expected.extend(owned(&DFU));
+        assert_eq!(dump(s), expected);
+        assert_eq!(s.dfu.control.handle, 15);
+        assert_eq!(s.dfu.packet.handle, 18);
+        assert_eq!(s.dfu.revision.handle, 20);
+    }
+
+    #[cfg(feature = "ble-dfu")]
+    fn dfu_attributes_need_an_authenticated_link(s: &NusServer<'_>) {
+        use trouble_host::attribute::PermissionLevel::{AuthenticationRequired, NotAllowed};
+        let perm = |h: u16| {
+            let p = s.table().permissions(h).expect("handle in range");
+            (p.read, p.write)
+        };
+        assert_eq!(
+            perm(s.dfu.control.handle),
+            (NotAllowed, AuthenticationRequired)
+        );
+        assert_eq!(
+            perm(s.dfu.packet.handle),
+            (NotAllowed, AuthenticationRequired)
+        );
+        assert_eq!(
+            perm(s.dfu.revision.handle),
+            (AuthenticationRequired, NotAllowed)
+        );
+        // The control point's CCCD (handle 16) as the NUS TX one (handle 10).
+        assert_eq!(perm(16), perm(10));
+        // NUS, for comparison: the same rule.
+        assert_eq!(perm(s.nus.rx.handle), (NotAllowed, AuthenticationRequired));
+    }
+
+    #[cfg(feature = "ble-dfu")]
+    fn dfu_revision_reads_0x0001(s: &NusServer<'_>) {
+        let mut buf = [0u8; 4];
+        let n = s
+            .table()
+            .read(s.dfu.revision.handle, 0, &mut buf)
+            .expect("revision value");
+        assert_eq!(buf[..n], super::super::DFU_REVISION);
     }
 }

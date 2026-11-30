@@ -25,6 +25,8 @@ pub use bonds::{
     BondRecord, BondStore, BondStoreError, BondTable, MAX_BONDS, STACK_BOND_CAPACITY,
     commit_pairing, factory_reset,
 };
+#[cfg(feature = "ble-dfu")]
+pub use host::DfuService;
 #[cfg(feature = "ble")]
 pub use host::{NusServer, NusService, ble_host_run, ble_run, clear_stack_bonds};
 
@@ -59,6 +61,40 @@ pub const BACKOFF_MAX_MS: u32 = 60_000;
 pub const DISCONNECT_GRACE_MS: u64 = 3_000;
 /// Bytes of ATT overhead in a notification: opcode and handle.
 pub const NOTIFY_OVERHEAD: usize = 3;
+
+/// First byte of a write to the DFU control point that asks for the bootloader's BLE DFU mode
+/// (Adafruit `BLEDfu`, legacy Nordic buttonless DFU).
+pub const DFU_ENTER_BOOTLOADER: u8 = 0x01;
+/// How long after that write is answered the reboot is requested, so the ATT write response gets
+/// out and the DFU app can arm its disconnect and rescan (ZephCore: 250 ms).
+pub const DFU_JUMP_DELAY_MS: u64 = 250;
+/// The DFU Revision characteristic, little-endian 0x0001 (`DFU_REV_APPMODE`): an application that
+/// supports the buttonless jump to the bootloader.
+pub const DFU_REVISION: [u8; 2] = [0x01, 0x00];
+
+/// How a write to the DFU control point is judged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DfuControl {
+    /// Enter the bootloader's BLE DFU mode.
+    Enter,
+    /// Not the enter command (or not at offset 0): answered, nothing happens.
+    Ignore,
+    /// The link is not encrypted and authenticated: refused.
+    NotAuthenticated,
+}
+
+/// Judges one write to the DFU control point: only a write at offset 0 whose first byte is
+/// [`DFU_ENTER_BOOTLOADER`], on an encrypted and authenticated link, enters DFU mode. Other bytes
+/// after the first are ignored, as in ZephCore and Adafruit's `BLEDfu`.
+pub const fn dfu_control_verdict(authenticated: bool, offset: usize, data: &[u8]) -> DfuControl {
+    if !authenticated {
+        DfuControl::NotAuthenticated
+    } else if offset == 0 && matches!(data.first(), Some(&DFU_ENTER_BOOTLOADER)) {
+        DfuControl::Enter
+    } else {
+        DfuControl::Ignore
+    }
+}
 
 /// The advertised name: `"MeshCore-"` + node name, `:` and `;` replaced by `-`, non-ASCII dropped,
 /// at most [`DEVICE_NAME_MAX`] bytes.
@@ -260,6 +296,9 @@ pub struct BleShared {
     /// Wakes the connection task to call [`take_conn_params_request`](Self::take_conn_params_request).
     #[cfg(any(feature = "ble", test))]
     conn_params: Signal<Cs, ()>,
+    /// A bonded phone asked for the bootloader's BLE DFU mode (buttonless DFU). Survives the link
+    /// dropping: the DFU app disconnects as soon as its write is answered.
+    dfu_request: AtomicBool,
 }
 
 /// Post-sync connection interval, minimum, in 1.25 ms units (15 ms; ZephCore `BLE_DEFAULT_MIN_INTERVAL`).
@@ -289,7 +328,22 @@ impl BleShared {
             params_armed: AtomicBool::new(false),
             #[cfg(any(feature = "ble", test))]
             conn_params: Signal::new(),
+            dfu_request: AtomicBool::new(false),
         }
+    }
+
+    /// Consumes a buttonless DFU request: true once after the BLE task asked for it. The mesh
+    /// task polls this after every step and reboots into the bootloader's BLE DFU mode. Always
+    /// false in an image without the DFU service.
+    pub fn take_dfu_request(&self) -> bool {
+        self.dfu_request.swap(false, Ordering::AcqRel)
+    }
+
+    /// Asks the mesh task for the reboot into the bootloader's BLE DFU mode and wakes it.
+    #[cfg(any(feature = "ble-dfu", test))]
+    pub(crate) fn request_dfu(&self) {
+        self.dfu_request.store(true, Ordering::Release);
+        MESH.raise(MeshEvent::TIMER);
     }
 
     /// The app's initial sync finished: asks the connection task to request the post-sync
@@ -850,6 +904,48 @@ mod tests {
         assert!(!s.name_changed.signaled());
         s.set_name(DeviceName::new(b"b"));
         assert!(s.name_changed.signaled());
+    }
+
+    #[test]
+    fn dfu_control_enters_only_on_0x01_at_offset_0_when_authenticated() {
+        use DfuControl::*;
+        assert_eq!(dfu_control_verdict(true, 0, &[0x01]), Enter);
+        // Adafruit's BLEDfu sends 1 or 2 bytes; only the first counts.
+        assert_eq!(dfu_control_verdict(true, 0, &[0x01, 0x04]), Enter);
+        assert_eq!(dfu_control_verdict(true, 0, &[0x01; 20]), Enter);
+        assert_eq!(dfu_control_verdict(true, 0, &[]), Ignore);
+        assert_eq!(dfu_control_verdict(true, 0, &[0x00]), Ignore);
+        assert_eq!(dfu_control_verdict(true, 0, &[0x02, 0x01]), Ignore);
+        assert_eq!(dfu_control_verdict(true, 0, &[0xFF]), Ignore);
+        assert_eq!(dfu_control_verdict(true, 1, &[0x01]), Ignore);
+        assert_eq!(dfu_control_verdict(true, usize::MAX, &[0x01]), Ignore);
+        // An unauthenticated link never enters, whatever it writes.
+        assert_eq!(dfu_control_verdict(false, 0, &[0x01]), NotAuthenticated);
+        assert_eq!(dfu_control_verdict(false, 0, &[]), NotAuthenticated);
+    }
+
+    #[test]
+    fn dfu_constants_match_the_legacy_service() {
+        assert_eq!(DFU_ENTER_BOOTLOADER, 0x01);
+        assert_eq!(u16::from_le_bytes(DFU_REVISION), 0x0001);
+        assert_eq!(DFU_JUMP_DELAY_MS, 250);
+    }
+
+    #[test]
+    fn dfu_request_is_taken_once_and_survives_a_link_drop() {
+        let s = shared();
+        assert!(!s.take_dfu_request(), "none by default");
+        s.publish_link(true);
+        s.request_dfu();
+        // The DFU app disconnects right after its write is answered: the request stays.
+        s.publish_link(false);
+        assert!(s.take_dfu_request());
+        assert!(!s.take_dfu_request(), "taken once");
+        // Two requests before a take are one reboot.
+        s.request_dfu();
+        s.request_dfu();
+        assert!(s.take_dfu_request());
+        assert!(!s.take_dfu_request());
     }
 
     #[test]

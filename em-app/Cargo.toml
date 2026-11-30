@@ -16,6 +16,10 @@ default = []
 usb = ["dep:embassy-usb", "dep:static_cell"]
 # NUS GATT peripheral (trouble-host 0.8) and bond store.
 ble = ["dep:trouble-host", "dep:static_cell", "dep:bt-hci"]
+# The legacy Nordic/Adafruit buttonless DFU service (0x1530), registered after NUS: a bonded
+# phone writes 0x01 to its control point and the node reboots into the bootloader's BLE DFU
+# mode. Only for images whose bootloader has that mode (nRF52 with the Adafruit bootloader).
+ble-dfu = ["ble"]
 # (The P-256 backend comes from the final binary: fw-nrf patches in the vendored trouble-host and
 # enables `security-p256-cortex-m4`; the workspace uses crates.io trouble-host with RustCrypto.)
 # Transport-agnostic wired link over embedded-io-async (UART behind a USB bridge).
