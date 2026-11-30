@@ -5,6 +5,7 @@
 
 use meshcore::lpp::CayenneLpp;
 
+use crate::cli::{OtaStart, OtaStop};
 use crate::storage::StorageUsage;
 
 /// The telemetry buffer: a CayenneLPP payload that fits one packet with its response header.
@@ -52,5 +53,13 @@ pub trait Board {
     /// ZephCore does without one.
     fn gps(&self) -> Option<&dyn crate::gps::GpsLink> {
         None
+    }
+    /// `start ota`: the platform starts its over-the-air update path, or says there is none.
+    fn ota_start(&mut self) -> OtaStart {
+        OtaStart::Unavailable
+    }
+    /// `stop ota`.
+    fn ota_stop(&mut self) -> OtaStop {
+        OtaStop::NotSupported
     }
 }

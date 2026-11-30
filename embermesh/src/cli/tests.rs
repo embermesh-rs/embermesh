@@ -482,9 +482,56 @@ fn dfu_and_ota() {
             Some(RebootKind::BleOta),
         ),
         (
-            Some(OtaStart::WifiStarted("192.168.100.1")),
+            Some(OtaStart::WifiStarted {
+                addr: [192, 168, 100, 1],
+                reboot: false,
+                wpa2_key: None,
+                unsigned: false,
+            }),
             "Started: http://192.168.100.1/update",
             None,
+        ),
+        (
+            Some(OtaStart::WifiStarted {
+                addr: [192, 168, 100, 1],
+                reboot: true,
+                wpa2_key: None,
+                unsigned: false,
+            }),
+            "Started: http://192.168.100.1/update",
+            Some(RebootKind::WifiOta),
+        ),
+        // This port's additions after ZephCore's text: the hotspot key, the dev-build warning.
+        (
+            Some(OtaStart::WifiStarted {
+                addr: [192, 168, 100, 1],
+                reboot: true,
+                wpa2_key: Some(OtaApKey(*b"ABCDEFGHJKMNPQRS")),
+                unsigned: false,
+            }),
+            "Started: http://192.168.100.1/update (WPA2 key ABCDEFGHJKMNPQRS)",
+            Some(RebootKind::WifiOta),
+        ),
+        (
+            Some(OtaStart::WifiStarted {
+                addr: [192, 168, 100, 1],
+                reboot: true,
+                wpa2_key: None,
+                unsigned: true,
+            }),
+            "Started: http://192.168.100.1/update (WARNING: dev build, unsigned updates accepted)",
+            Some(RebootKind::WifiOta),
+        ),
+        (
+            Some(OtaStart::WifiStarted {
+                addr: [192, 168, 100, 1],
+                reboot: true,
+                wpa2_key: Some(OtaApKey(*b"0123456789ABCDEF")),
+                unsigned: true,
+            }),
+            "Started: http://192.168.100.1/update (WPA2 key 0123456789ABCDEF; WARNING: dev \
+             build, unsigned updates accepted)",
+            Some(RebootKind::WifiOta),
         ),
         (Some(OtaStart::WifiAlready), "OTA already active", None),
         (
@@ -514,14 +561,81 @@ fn dfu_and_ota() {
         assert_eq!(fx.reboot, kind);
     }
     eq(&mut m, "stop ota", "Not supported");
-    for (stop, want) in [
-        (OtaStop::WifiStopped, "OTA stopped"),
-        (OtaStop::BleClosed, "BLE OTA closed"),
-        (OtaStop::NotActive, "OTA not active"),
+    for (stop, want, kind) in [
+        (OtaStop::WifiStopped { reboot: false }, "OTA stopped", None),
+        (
+            OtaStop::WifiStopped { reboot: true },
+            "OTA stopped",
+            Some(RebootKind::Normal),
+        ),
+        (OtaStop::BleClosed, "BLE OTA closed", None),
+        (OtaStop::NotActive, "OTA not active", None),
+        (OtaStop::NotSupported, "Not supported", None),
     ] {
         m.ota_stop = stop;
-        eq(&mut m, "stop ota", want);
+        let (r, fx) = run(&mut m, "stop ota", 0);
+        assert_eq!(r, want);
+        assert_eq!(fx.reboot, kind);
     }
+}
+
+/// The hotspot key reaches the reply only: `Debug` (logs, panics) hides it.
+#[test]
+fn ota_key_is_hidden_from_debug() {
+    let start = OtaStart::WifiStarted {
+        addr: [192, 168, 100, 1],
+        reboot: true,
+        wpa2_key: Some(OtaApKey(*b"SECRETKEY0123456")),
+        unsigned: false,
+    };
+    let text = std::format!("{start:?}");
+    assert!(!text.contains("SECRET"), "{text}");
+    assert!(text.contains("OtaApKey(..)"), "{text}");
+}
+
+/// `ota.ap`, this port's own pref: the ESP32-S3 repeater and room server only.
+#[test]
+fn ota_ap_pref() {
+    for mk in [Mock::repeater as fn() -> Mock, Mock::room] {
+        let mut m = mk();
+        m.caps.dfu = DfuSupport::Esp32S3;
+        eq(&mut m, "get ota.ap", "> open");
+        eq(&mut m, "set ota.ap wpa", "Error: must be open or password");
+        eq(&mut m, "set ota.ap ", "Error: must be open or password");
+        eq(
+            &mut m,
+            "set ota.ap Password",
+            "Error: must be open or password",
+        );
+        assert_eq!(m.prefs.ota_ap, 0);
+        // The admin password plays no part: any admin password allows WPA2 (a fresh key per
+        // `start ota`).
+        crate::prefs::set_cstr(&mut m.prefs.password, "x");
+        let (r, fx) = run(&mut m, "set ota.ap password", 0);
+        assert_eq!(r, "OK - ota.ap=password");
+        assert!(saved(&fx));
+        assert_eq!(m.prefs.ota_ap, 1);
+        eq(&mut m, "get ota.ap", "> password");
+        let (r, fx) = run(&mut m, "set ota.ap open", 0);
+        assert_eq!(r, "OK - ota.ap=open");
+        assert!(saved(&fx));
+        assert_eq!(m.prefs.ota_ap, 0);
+    }
+    // Elsewhere the key is unknown, as in ZephCore.
+    let mut nrf = Mock::repeater();
+    eq(&mut nrf, "get ota.ap", "??: ota.ap");
+    eq(&mut nrf, "set ota.ap open", "unknown config: ota.ap open");
+    let mut comp = Mock::companion();
+    comp.caps.dfu = DfuSupport::Esp32S3;
+    eq(&mut comp, "get ota.ap", "??: ota.ap");
+    eq(&mut comp, "set ota.ap open", "unknown config: ota.ap open");
+    let mut sensor = Mock::new(Role::Sensor);
+    sensor.caps.dfu = DfuSupport::Esp32S3;
+    eq(
+        &mut sensor,
+        "set ota.ap password",
+        "unknown config: ota.ap password",
+    );
 }
 
 #[test]

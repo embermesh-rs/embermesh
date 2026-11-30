@@ -103,6 +103,11 @@ impl ConfigSchema for Zc<'_> {
                 v.def_f32("backoff", &mut p.backoff_multiplier);
                 v.def_u32("disc_ts", &mut p.discovery_mod_timestamp);
                 v.def_u8("gps_set", &mut p.gps_enabled_set);
+                // This port's own key (the OTA hotspot's security), written only while it is on
+                // so that a file with it off is byte-identical to ZephCore's; always read.
+                if !saving || p.ota_ap != 0 {
+                    v.def_u8("ota_ap", &mut p.ota_ap);
+                }
             }
         }
     }
@@ -206,8 +211,9 @@ impl ConfigSchema for Power<'_> {
     }
 }
 
-/// The server root object (repeater, room server).
-struct Server<'a>(&'a mut NodePrefs);
+/// The server root object (repeater, room server). The flag says the schema writes the file
+/// (it reads it otherwise).
+struct Server<'a>(&'a mut NodePrefs, bool);
 
 impl ConfigSchema for Server<'_> {
     fn structure(&mut self, v: &mut dyn ConfigVisitor) {
@@ -225,7 +231,7 @@ impl ConfigSchema for Server<'_> {
         v.def_object("repeat", &mut Repeat(&mut *p));
         v.def_object("room", &mut Room(&mut *p));
         v.def_object("power", &mut Power(&mut *p));
-        v.def_object("zc", &mut Zc(&mut *p, ZcKind::Server, true));
+        v.def_object("zc", &mut Zc(&mut *p, ZcKind::Server, self.1));
     }
 }
 
@@ -260,7 +266,7 @@ pub fn server_to_json<W: ConfigWrite + ?Sized>(
     w: &mut W,
 ) -> Result<(), ConfigError> {
     let mut copy = p.clone();
-    config::save(&mut Server(&mut copy), w)
+    config::save(&mut Server(&mut copy, true), w)
 }
 
 /// Loads a companion `prefs.json` over `p` (`companionPrefsFromJson`).
@@ -312,7 +318,7 @@ pub fn server_from_json(
     let mut t = p.clone();
     t.gps_enabled_set = 0;
     t.powersaving_set = 0;
-    config::load(&mut Server(&mut t), &mut data)?;
+    config::load(&mut Server(&mut t, false), &mut data)?;
     if t.gps_enabled_set == 0 {
         t.gps_enabled = 1;
         t.gps_enabled_set = 1;
@@ -420,6 +426,27 @@ mod tests {
         assert_eq!(q.msg_light, 0, "absent keeps the value in the struct (off)");
         // Servers never carry it.
         assert!(!server_text(&p).contains("msg_lt"));
+    }
+
+    #[test]
+    fn ota_ap_is_written_only_while_on_and_always_read() {
+        let mut p = sample();
+        assert_eq!(p.ota_ap, 0);
+        assert!(!server_text(&p).contains("ota_ap"), "off: ZephCore's bytes");
+        p.ota_ap = 1;
+        let text = server_text(&p);
+        assert!(text.contains(",ota_ap:1}"), "{text}");
+        let mut q = NodePrefs::new(&build());
+        load_server(&mut q, &text).unwrap();
+        assert_eq!(q.ota_ap, 1);
+        assert!(server_text(&q).contains(",ota_ap:1}"));
+        q.ota_ap = 0;
+        let off = server_text(&q);
+        assert!(!off.contains("ota_ap"));
+        // Junk reads as the default, and the companion never carries it.
+        load_server(&mut q, "{zc:{ota_ap:9}}").unwrap();
+        assert_eq!(q.ota_ap, 0);
+        assert!(!companion_text(&p).contains("ota_ap"));
     }
 
     #[test]

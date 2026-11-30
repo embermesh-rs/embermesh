@@ -14,6 +14,10 @@
 //! are the PEM text, up to an empty line (ESC or Ctrl-C aborts); while pasting, a CRLF pair
 //! counts as one line end. A pasted private key is refused.
 //! The banner's title says EmberMesh.
+//!
+//! Also beyond ZephCore: `start ota` and `stop ota` open and close the firmware upload page on
+//! the observer's WiFi address (the platform's `Board::ota_start`/`ota_stop`), with the replies
+//! of the other roles' CLI.
 
 use core::fmt::{self, Write};
 
@@ -22,6 +26,7 @@ use meshcore::radio::Radio;
 use zeroize::Zeroize;
 
 use super::{ObserverRole, modem_of};
+use crate::cli::OtaReply;
 use crate::cli::util::{atof, atoi, c_str, write_fixed};
 use crate::effects::{RebootKind, SaveMask};
 use crate::link::Console;
@@ -396,6 +401,14 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
                 self.out_reboot = Slot::Full(RebootKind::Normal);
                 false
             }
+            b"start ota" => {
+                self.ota_reply(OtaReply::Start(sys.board.ota_start()), r);
+                false
+            }
+            b"stop ota" => {
+                self.ota_reply(OtaReply::Stop(sys.board.ota_stop()), r);
+                false
+            }
             b"help" | b"" => true,
             _ => {
                 if let Some(key) = cmd.strip_prefix(b"get ") {
@@ -407,6 +420,14 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
                 }
                 false
             }
+        }
+    }
+
+    /// `start ota` / `stop ota`: the replies and reboots of the shared CLI (`cli::OtaReply`).
+    fn ota_reply(&mut self, reply: OtaReply, r: &mut Snp<REPLY_BUF>) {
+        let _ = write!(r, "{reply}");
+        if let Some(k) = reply.reboot() {
+            self.out_reboot = Slot::Full(k);
         }
     }
 

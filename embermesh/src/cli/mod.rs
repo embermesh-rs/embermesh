@@ -48,8 +48,9 @@ mod roles;
 pub(crate) mod util;
 
 pub use host::{
-    CliCaps, CliHost, CoreStats, DcState, DfuSupport, GpsInfo, GpsState, Neighbor, OtaStart,
-    OtaStop, PacketStats, PowerSaving, RadioActive, RadioStats, Role, RotateError, SettingValue,
+    CliCaps, CliHost, CoreStats, DcState, DfuSupport, GpsInfo, GpsState, Neighbor, OTA_AP_KEY_LEN,
+    OtaApKey, OtaReply, OtaStart, OtaStartedReply, OtaStop, PacketStats, PowerSaving, RadioActive,
+    RadioStats, Role, RotateError, SettingValue,
 };
 pub use region::{RegionLoad, RegionState};
 

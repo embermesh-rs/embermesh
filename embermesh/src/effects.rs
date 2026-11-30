@@ -80,6 +80,8 @@ pub enum RebootKind {
     Bootloader,
     /// Into the BLE OTA DFU bootloader (`start ota` on nRF52).
     BleOta,
+    /// Into WiFi OTA mode (`start ota` on ESP32): the reboot sets the retained OTA-mode flag.
+    WifiOta,
 }
 
 /// A self-advertisement to send (`sendSelfAdvertisement(1500, flood)`).

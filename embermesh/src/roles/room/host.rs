@@ -8,7 +8,10 @@ use meshcore::radio::Radio;
 use meshcore::time::{ClockError, TimeSource};
 
 use super::handler::RoomMesh;
-use crate::cli::{CliCaps, CliHost, CoreStats, PacketStats, RadioActive, RadioStats, RegionState};
+use crate::cli::{
+    CliCaps, CliHost, CoreStats, OtaStart, OtaStop, PacketStats, RadioActive, RadioStats,
+    RegionState,
+};
 use crate::policy::ZcPolicy;
 use crate::prefs::NodePrefs;
 use crate::role::RoleKind;
@@ -73,6 +76,13 @@ impl<R: Radio> CliHost for Host<'_, '_, R> {
     }
     fn stage_identity(&mut self, id: LocalIdentity) {
         self.zc.inner_mut().staged_identity = Some(id);
+    }
+
+    fn ota_start(&mut self) -> OtaStart {
+        self.sys.board.ota_start()
+    }
+    fn ota_stop(&mut self) -> OtaStop {
+        self.sys.board.ota_stop()
     }
 
     fn clock_now(&self) -> u32 {

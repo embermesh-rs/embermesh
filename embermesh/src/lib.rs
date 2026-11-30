@@ -17,6 +17,7 @@ pub mod effects;
 pub mod ext;
 pub mod gps;
 pub mod link;
+pub mod ota_image;
 pub mod policy;
 pub mod prefs;
 pub mod radio_ctl;

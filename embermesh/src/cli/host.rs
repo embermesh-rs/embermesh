@@ -249,13 +249,132 @@ pub struct GpsInfo {
     pub position_ndeg: Option<(i64, i64)>,
 }
 
+/// Characters of the WPA2 key of the ESP32-S3 OTA hotspot (`ota.ap password`).
+pub const OTA_AP_KEY_LEN: usize = 16;
+
+/// A one-session WPA2 key of the OTA hotspot, ASCII. Its `Debug` hides it: it may only reach the
+/// `start ota` reply.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct OtaApKey(pub [u8; OTA_AP_KEY_LEN]);
+
+impl OtaApKey {
+    /// The key as text (`?` if it is not ASCII, which a key made by the firmware never is).
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.0).unwrap_or("?")
+    }
+}
+
+impl core::fmt::Debug for OtaApKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("OtaApKey(..)")
+    }
+}
+
+/// The `start ota` reply for [`OtaStart::WifiStarted`]: ZephCore's `Started: http://a.b.c.d/update`,
+/// then, in parentheses, this port's additions: the hotspot's one-session WPA2 key, and a warning
+/// when a build without an OTA key accepts unsigned updates from an unauthenticated network.
+#[derive(Clone, Copy, Debug)]
+pub struct OtaStartedReply {
+    /// The server address.
+    pub addr: [u8; 4],
+    /// The hotspot's WPA2 key.
+    pub wpa2_key: Option<OtaApKey>,
+    /// Warn that unsigned updates are accepted.
+    pub unsigned: bool,
+}
+
+impl core::fmt::Display for OtaStartedReply {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let [a, b, c, d] = self.addr;
+        write!(f, "Started: http://{a}.{b}.{c}.{d}/update")?;
+        match (self.wpa2_key, self.unsigned) {
+            (None, false) => Ok(()),
+            (Some(k), false) => write!(f, " (WPA2 key {})", k.as_str()),
+            (None, true) => f.write_str(" (WARNING: dev build, unsigned updates accepted)"),
+            // Not produced today (a WPA2 hotspot is not unauthenticated, so the firmware does
+            // not warn then); kept so any combination reads correctly.
+            (Some(k), true) => write!(
+                f,
+                " (WPA2 key {}; WARNING: dev build, unsigned updates accepted)",
+                k.as_str()
+            ),
+        }
+    }
+}
+
+/// The reply to `start ota` or `stop ota` for an outcome, and the reboot it schedules: one
+/// mapping for every CLI (the shared one and the observer's). `Display` writes the reply text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OtaReply {
+    /// `start ota`.
+    Start(OtaStart),
+    /// `stop ota`.
+    Stop(OtaStop),
+}
+
+impl OtaReply {
+    /// The reboot the reply schedules, if any.
+    pub fn reboot(&self) -> Option<crate::effects::RebootKind> {
+        use crate::effects::RebootKind;
+        match *self {
+            Self::Start(OtaStart::RebootToDfu) => Some(RebootKind::BleOta),
+            Self::Start(OtaStart::WifiStarted { reboot: true, .. }) => Some(RebootKind::WifiOta),
+            Self::Stop(OtaStop::WifiStopped { reboot: true }) => Some(RebootKind::Normal),
+            _ => None,
+        }
+    }
+}
+
+impl core::fmt::Display for OtaReply {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Self::Start(s) => match s {
+                OtaStart::RebootToDfu => f.write_str("OK - rebooting to BLE OTA DFU"),
+                OtaStart::WifiStarted {
+                    addr,
+                    wpa2_key,
+                    unsigned,
+                    ..
+                } => OtaStartedReply {
+                    addr,
+                    wpa2_key,
+                    unsigned,
+                }
+                .fmt(f),
+                OtaStart::WifiAlready => f.write_str("OTA already active"),
+                OtaStart::WifiError(e) => write!(f, "Error starting OTA: {e}"),
+                OtaStart::BleOpened(s) => write!(f, "BLE OTA open for {s} s"),
+                OtaStart::BleAlready(s) => write!(f, "BLE OTA already open ({s} s left)"),
+                OtaStart::BleError(e) => write!(f, "Error starting BLE OTA: {e}"),
+                OtaStart::Unavailable => f.write_str("Err: no OTA in this build - flash over USB"),
+            },
+            Self::Stop(s) => f.write_str(match s {
+                OtaStop::WifiStopped { .. } => "OTA stopped",
+                OtaStop::BleClosed => "BLE OTA closed",
+                OtaStop::NotActive => "OTA not active",
+                OtaStop::NotSupported => "Not supported",
+            }),
+        }
+    }
+}
+
 /// Outcome of `start ota`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OtaStart {
     /// nRF52: reboot into BLE OTA DFU (the CLI schedules the reboot).
     RebootToDfu,
-    /// ESP32 repeater: the WiFi AP and HTTP server are up at this address.
-    WifiStarted(&'static str),
+    /// ESP32: the WiFi OTA server is up (or will be after the reboot) at this IPv4 address.
+    WifiStarted {
+        /// The server address.
+        addr: [u8; 4],
+        /// The board must reboot into OTA mode first (the CLI schedules the reboot).
+        reboot: bool,
+        /// The hotspot's one-session WPA2 key (`ota.ap password`); `None` for an open one.
+        wpa2_key: Option<OtaApKey>,
+        /// The build has no OTA key and takes unsigned updates from an unauthenticated network:
+        /// the reply warns.
+        unsigned: bool,
+    },
     /// The WiFi OTA server is already running.
     WifiAlready,
     /// ESP32 companion: the BLE OTA window is open for this many seconds.
@@ -274,7 +393,10 @@ pub enum OtaStart {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OtaStop {
     /// The WiFi OTA server was stopped.
-    WifiStopped,
+    WifiStopped {
+        /// The board must reboot to leave OTA mode (the CLI schedules the reboot).
+        reboot: bool,
+    },
     /// The BLE OTA window was closed.
     BleClosed,
     /// Nothing was open.

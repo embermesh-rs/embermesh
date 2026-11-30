@@ -10,7 +10,9 @@ use meshcore::time::{ClockError, TimeSource};
 
 use super::{Chat, apply_radio, duplicate_identity};
 use crate::cli::offgrid::{OffgridResult, offgrid_set};
-use crate::cli::{CliCaps, CliHost, CoreStats, PacketStats, RadioActive, RadioStats};
+use crate::cli::{
+    CliCaps, CliHost, CoreStats, OtaStart, OtaStop, PacketStats, RadioActive, RadioStats,
+};
 use crate::effects::SaveMask;
 use crate::policy::ZcPolicy;
 use crate::prefs::NodePrefs;
@@ -75,6 +77,13 @@ impl<R: Radio, const C: usize, const CH: usize> CliHost for Host<'_, '_, '_, R, 
         *self.staged = Some(duplicate_identity(&id));
         self.mesh.set_self_id(id);
     }
+    fn ota_start(&mut self) -> OtaStart {
+        self.sys.board.ota_start()
+    }
+    fn ota_stop(&mut self) -> OtaStop {
+        self.sys.board.ota_stop()
+    }
+
     fn clock_now(&self) -> u32 {
         self.sys.env.rtc.now()
     }

@@ -24,3 +24,5 @@ testkit = []
 [dev-dependencies]
 # The kiss_session vector replay (roles/kiss/tests.rs) reads ember-meshcore/vectors/framing.json.
 serde_json = "1"
+# Cross-check: packages signed by a standard RFC 8032 signer (as xtask signs) verify on device.
+ed25519-dalek = { version = "3.0.0", default-features = false }

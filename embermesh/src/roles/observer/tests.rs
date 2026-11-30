@@ -20,9 +20,11 @@ use meshcore::time::{ClockError, RtcClock};
 use super::advert::*;
 use super::json::*;
 use super::*;
-use crate::cli::CliCaps;
+use crate::board::Board;
+use crate::cli::{CliCaps, OtaStart, OtaStop};
 use crate::effects::Effects;
 use crate::prefs::{BuildDefaults, set_cstr};
+use crate::storage::StorageUsage;
 use crate::storage::ram::{RamStorage, block_on};
 use crate::testkit::{
     BufConsole, FakeBoard, ManualClock, QueueLink, RecordingRadioCtl, XorShiftRng,
@@ -75,6 +77,56 @@ impl UplinkPort for FakeUplink {
     }
     fn take_news(&mut self) -> UplinkNews {
         core::mem::take(&mut self.news)
+    }
+}
+
+/// The testkit board with scripted `start ota` / `stop ota` answers.
+struct OtaBoard {
+    inner: FakeBoard,
+    start: OtaStart,
+    stop: OtaStop,
+}
+
+impl Default for OtaBoard {
+    fn default() -> Self {
+        Self {
+            inner: FakeBoard::default(),
+            start: OtaStart::Unavailable,
+            stop: OtaStop::NotSupported,
+        }
+    }
+}
+
+impl Board for OtaBoard {
+    fn manufacturer(&self) -> &str {
+        self.inner.manufacturer()
+    }
+    fn battery_mv(&mut self) -> Option<u16> {
+        self.inner.battery_mv()
+    }
+    fn mcu_temperature_c(&mut self) -> Option<f32> {
+        self.inner.mcu_temperature_c()
+    }
+    fn external_powered(&mut self) -> Option<bool> {
+        self.inner.external_powered()
+    }
+    fn reset_reason(&self) -> &str {
+        self.inner.reset_reason()
+    }
+    fn boot_voltage_mv(&self) -> u16 {
+        self.inner.boot_voltage_mv()
+    }
+    fn shutdown_reason(&self) -> &str {
+        self.inner.shutdown_reason()
+    }
+    fn storage_kb(&self) -> Option<StorageUsage> {
+        self.inner.storage_kb()
+    }
+    fn ota_start(&mut self) -> OtaStart {
+        self.start
+    }
+    fn ota_stop(&mut self) -> OtaStop {
+        self.stop
     }
 }
 
@@ -181,7 +233,7 @@ struct Node {
     rng: XorShiftRng,
     link: QueueLink<2>,
     console: BufConsole<16384>,
-    board: FakeBoard,
+    board: OtaBoard,
     radio: RecordingRadioCtl,
     store: Store,
     last: Effects,
@@ -215,7 +267,7 @@ impl Node {
             rng: XorShiftRng(7),
             link: QueueLink::new(),
             console: BufConsole::new(),
-            board: FakeBoard::default(),
+            board: OtaBoard::default(),
             radio: RecordingRadioCtl::default(),
             store,
             last: Effects::NONE,
@@ -1053,6 +1105,73 @@ fn lat_lon() {
     );
 }
 
+/// `start ota` / `stop ota` (beyond ZephCore's observer): the platform's answers, worded as in
+/// the other roles' CLI.
+#[test]
+fn start_and_stop_ota() {
+    let mut n = Node::new();
+    assert_eq!(
+        n.cmd("start ota"),
+        "Err: no OTA in this build - flash over USB"
+    );
+    assert_eq!(n.cmd("stop ota"), "Not supported");
+    assert_eq!(n.last.reboot, None);
+    for (start, want, reboot) in [
+        (
+            OtaStart::WifiStarted {
+                addr: [10, 0, 0, 42],
+                reboot: false,
+                wpa2_key: None,
+                unsigned: false,
+            },
+            "Started: http://10.0.0.42/update",
+            None,
+        ),
+        (
+            OtaStart::WifiStarted {
+                addr: [10, 0, 0, 42],
+                reboot: false,
+                wpa2_key: None,
+                unsigned: true,
+            },
+            "Started: http://10.0.0.42/update (WARNING: dev build, unsigned updates accepted)",
+            None,
+        ),
+        (OtaStart::WifiError(-115), "Error starting OTA: -115", None),
+        (OtaStart::WifiAlready, "OTA already active", None),
+        (
+            OtaStart::WifiStarted {
+                addr: [192, 168, 100, 1],
+                reboot: true,
+                wpa2_key: None,
+                unsigned: false,
+            },
+            "Started: http://192.168.100.1/update",
+            Some(RebootKind::WifiOta),
+        ),
+    ] {
+        n.board.start = start;
+        assert_eq!(n.cmd("start ota"), want);
+        assert_eq!(n.last.reboot, reboot);
+    }
+    for (stop, want, reboot) in [
+        (OtaStop::WifiStopped { reboot: false }, "OTA stopped", None),
+        (OtaStop::NotActive, "OTA not active", None),
+        (
+            OtaStop::WifiStopped { reboot: true },
+            "OTA stopped",
+            Some(RebootKind::Normal),
+        ),
+    ] {
+        n.board.stop = stop;
+        assert_eq!(n.cmd("stop ota"), want);
+        assert_eq!(n.last.reboot, reboot);
+    }
+    // Exact lines only.
+    assert_eq!(n.cmd("start ota now"), "ERR unknown command (type 'help')");
+    assert_eq!(n.cmd("stop  ota"), "ERR unknown command (type 'help')");
+}
+
 #[test]
 fn reboot_and_erase() {
     let mut n = Node::new();
@@ -1848,7 +1967,7 @@ fn the_boot_banner_reaches_a_small_console_whole() {
         rng: XorShiftRng(7),
         link: QueueLink::new(),
         console: BufConsole::new(),
-        board: FakeBoard::default(),
+        board: OtaBoard::default(),
         radio: RecordingRadioCtl::default(),
         store: Store::new(),
         last: Effects::NONE,

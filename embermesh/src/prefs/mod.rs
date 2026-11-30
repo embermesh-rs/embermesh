@@ -191,6 +191,10 @@ pub struct NodePrefs {
     pub wifi_ssid: [u8; 33],
     pub wifi_pwd: [u8; 64],
     pub wifi_enabled: u8,
+    /// This port's own pref (no ZephCore field): the ESP32-S3 OTA hotspot is open (0) or WPA2
+    /// with a fresh random key per `start ota` (1). Servers only; `prefs.json` key `zc.ota_ap`,
+    /// written only while it is 1.
+    pub ota_ap: u8,
 }
 
 /// `strcpy` into a zeroed fixed buffer, truncating so the terminator always fits.
@@ -352,6 +356,7 @@ impl NodePrefs {
         wifi_ssid: [0; 33],
         wifi_pwd: [0; 64],
         wifi_enabled: 0,
+        ota_ap: 0,
     };
 
     /// `initNodePrefs()`: every field at ZephCore's default for `build`.
@@ -435,6 +440,7 @@ impl NodePrefs {
             wifi_ssid: [0; 33],
             wifi_pwd: [0; 64],
             wifi_enabled: 1,
+            ota_ap: 0,
         };
         set_cstr(&mut p.password, build.admin_password);
         set_cstr(&mut p.guest_password, build.guest_password);
@@ -582,6 +588,7 @@ impl NodePrefs {
         self.fem_rxgain = sane_bool(self.fem_rxgain, 1);
         self.wake_on_msg = sane_bool(self.wake_on_msg, 1);
         self.msg_light = sane_bool(self.msg_light, 0);
+        self.ota_ap = sane_bool(self.ota_ap, 0);
         self.v_contact_enabled = sane_bool(self.v_contact_enabled, 1);
         self.ble_disabled = sane_bool(self.ble_disabled, 0);
 

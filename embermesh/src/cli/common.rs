@@ -8,9 +8,7 @@ use core::fmt::Write;
 use meshcore::identity::LocalIdentity;
 use meshcore::time::TimeSource;
 
-use super::host::{
-    DfuSupport, GpsInfo, GpsState, OtaStart, OtaStop, PowerSaving, Role, RotateError,
-};
+use super::host::{DfuSupport, GpsInfo, GpsState, OtaReply, PowerSaving, Role, RotateError};
 use super::offgrid::{OffgridResult, offgrid_freq_edited};
 use super::util::{
     Buf, Capped, atof, atoi, atoi_u32, c_str, cli_float, cli_num, cli_on_off, from_hex, is_default,
@@ -54,6 +52,24 @@ fn bw_range_str(cx: &Cx<'_>) -> &'static str {
         "7-1000"
     } else {
         "7-500"
+    }
+}
+
+/// `ota.ap` exists (this port's own pref): on the ESP32-S3 repeater and room server, whose OTA
+/// hotspot is open or WPA2 with a fresh key per `start ota`. Elsewhere the key is unknown, as in
+/// ZephCore.
+fn ota_ap_supported(caps: &super::host::CliCaps) -> bool {
+    caps.dfu == DfuSupport::Esp32S3 && matches!(caps.role, Role::Repeater | Role::RoomServer)
+}
+
+/// The `ota.ap` values, indexed by the pref.
+const OTA_AP_NAMES: [&str; 2] = ["open", "password"];
+
+/// Sets the reply of `start ota` / `stop ota` and schedules its reboot.
+fn ota_reply(cx: &mut Cx<'_>, r: OtaReply) {
+    reply!(cx, "{r}");
+    if let Some(k) = r.reboot() {
+        cx.fx.reboot = Some(k);
     }
 }
 
@@ -155,26 +171,11 @@ pub(crate) fn handle_command(cx: &mut Cx<'_>, command: &[u8]) {
             DfuSupport::None => say!(cx, "Err: no DFU bootloader on this chip - flash over SWD"),
         }
     } else if command.starts_with(b"start ota") {
-        match cx.host.ota_start() {
-            OtaStart::RebootToDfu => {
-                say!(cx, "OK - rebooting to BLE OTA DFU");
-                cx.fx.reboot = Some(RebootKind::BleOta);
-            }
-            OtaStart::WifiStarted(ip) => reply!(cx, "Started: http://{ip}/update"),
-            OtaStart::WifiAlready => say!(cx, "OTA already active"),
-            OtaStart::WifiError(e) => reply!(cx, "Error starting OTA: {e}"),
-            OtaStart::BleOpened(s) => reply!(cx, "BLE OTA open for {s} s"),
-            OtaStart::BleAlready(s) => reply!(cx, "BLE OTA already open ({s} s left)"),
-            OtaStart::BleError(e) => reply!(cx, "Error starting BLE OTA: {e}"),
-            OtaStart::Unavailable => say!(cx, "Err: no OTA in this build - flash over USB"),
-        }
+        let r = OtaReply::Start(cx.host.ota_start());
+        ota_reply(cx, r);
     } else if command.starts_with(b"stop ota") {
-        match cx.host.ota_stop() {
-            OtaStop::WifiStopped => say!(cx, "OTA stopped"),
-            OtaStop::BleClosed => say!(cx, "BLE OTA closed"),
-            OtaStop::NotActive => say!(cx, "OTA not active"),
-            OtaStop::NotSupported => say!(cx, "Not supported"),
-        }
+        let r = OtaReply::Stop(cx.host.ota_stop());
+        ota_reply(cx, r);
     } else if command.starts_with(b"poweroff") || command.starts_with(b"shutdown") {
         say!(cx, "OK - powering off");
         cx.fx.power_off = true;
@@ -1292,6 +1293,9 @@ pub(crate) fn handle_get_cmd(cx: &mut Cx<'_>, config: &[u8]) {
             };
             cx.host.format_mesh_time_sync(&mut w, cap, now, enabled);
         }
+    } else if config == b"ota.ap" && ota_ap_supported(&caps) {
+        let v = usize::from(cx.host.prefs().ota_ap.min(1));
+        reply!(cx, "> {}", OTA_AP_NAMES[v]);
     } else {
         cx.r.truncate(cx.base);
         cx.r.push_str("??: ");
@@ -1878,6 +1882,18 @@ pub(crate) fn handle_set_cmd(cx: &mut Cx<'_>, config: &[u8]) {
                 "OK - meshtimesync {}",
                 if on != 0 { "on" } else { "off" }
             );
+        }
+    } else if let Some(arg) = config
+        .strip_prefix(b"ota.ap ")
+        .filter(|_| ota_ap_supported(&caps))
+    {
+        match OTA_AP_NAMES.iter().position(|n| n.as_bytes() == arg) {
+            None => say!(cx, "Error: must be open or password"),
+            Some(v) => {
+                cx.host.prefs_mut().ota_ap = v as u8;
+                cx.save_prefs();
+                reply!(cx, "OK - ota.ap={}", OTA_AP_NAMES[v]);
+            }
         }
     } else {
         cx.r.truncate(cx.base);
