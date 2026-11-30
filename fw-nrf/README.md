@@ -53,7 +53,7 @@ Cargo features: exactly one chip feature, `nrf52840` (default) or `nrf54l15`, an
 T-Echo) adds the display driver and UI. The full list is in `docs/building.md`.
 `button-debug` (implies `display`; never in shipped images) logs raw button edges and gestures and
 streams a trace on a second USB CDC port. `p256-selftest` is built only by
-`cargo xtask build all --p256-selftest`. `hang-test` is TEST ONLY and never in a shipped image (`cargo xtask` does not enable it): the
+`cargo xtask build all --p256-selftest`. `hang-test` is TEST ONLY and never in a shipped image (`cargo xtask` enables it only in the nRF54L15 `-dev` images): the
 console gets `hang` (wedges the mesh loop; the 30 s watchdog resets) and `panic`, to exercise the
 boot-loop detection on hardware.
 

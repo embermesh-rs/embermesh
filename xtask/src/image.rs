@@ -141,7 +141,10 @@ pub fn features(img: &Image, dev: bool, verbose: bool) -> Vec<&'static str> {
     let mut f = vec![img.chip.feature()];
     f.extend(img.features.iter().map(|f| f.name()));
     // Companions compile out the records below WARN; the other roles keep INFO for the console.
-    if verbose {
+    // The nRF54L15  images read their log over RTT and the UART, so a companion keeps the
+    // records and the DEBUG level there, as with VERBOSE=1.
+    let dev_image = dev || img.dev_only();
+    if verbose || (dev_image && img.role == Role::Companion) {
         f.extend(["verbose-logs", "stack-logs"]);
     } else if img.role == Role::Companion {
         f.push("quiet-logs");
@@ -150,8 +153,8 @@ pub fn features(img: &Image, dev: bool, verbose: bool) -> Vec<&'static str> {
     } else {
         f.extend(["stack-logs", "info-logs"]);
     }
-    if dev || img.dev_only() {
-        f.extend(["uart-companion", "debug-awake", "rtt"]);
+    if dev_image {
+        f.extend(["uart-companion", "debug-awake", "rtt", "hang-test"]);
     }
     f
 }
@@ -425,11 +428,11 @@ mod tests {
         );
         assert_eq!(
             feats(Board::Xiao54, Role::Companion, true, false),
-            "nrf54l15,quiet-logs,uart-companion,debug-awake,rtt"
+            "nrf54l15,verbose-logs,stack-logs,uart-companion,debug-awake,rtt,hang-test"
         );
         assert_eq!(
             feats(Board::Xiao54, Role::Bringup, false, false),
-            "nrf54l15,stack-logs,uart-companion,debug-awake,rtt"
+            "nrf54l15,stack-logs,uart-companion,debug-awake,rtt,hang-test"
         );
     }
 }

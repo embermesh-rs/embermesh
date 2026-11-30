@@ -239,7 +239,7 @@ info-logs = ["log/release_max_level_info"]
 # `VERBOSE=1 cargo xtask build all` builds with this instead of `quiet-logs`. Do not combine the two.
 verbose-logs = []
 # TEST ONLY, never in a shipped image: repeater console commands `hang` (wedges the mesh loop) and
-# `panic`, to prove boot-loop detection on hardware. cargo xtask never enables it.
+# `panic`, to prove boot-loop detection on hardware. cargo xtask enables it only in the nRF54L15 `-dev` images.
 hang-test = []
 # The TFT driver and boot splash (Heltec T1 companion). Without it the T1 holds the panel supply and
 # backlight off and the image carries no display code. cargo xtask enables it for heltec_t1_companion.

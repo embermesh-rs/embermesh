@@ -82,7 +82,8 @@ nRF52840 images (17):
 
 nRF54L15 images (5, plus a `-dev` copy of each): `xiao_nrf54l15_{repeater,companion,room_server,sensor,kiss}`.
 The app starts at address 0. Do not flash the `-dev` copies on a node you use: they turn on
-`uart-companion`, `debug-awake` and `rtt` for hardware testing (log over RTT: [`rtt.md`](rtt.md)).
+`uart-companion`, `debug-awake`, `rtt` and `hang-test` (the `hang` and `panic` console commands), and the
+companion keeps its log records at the DEBUG level, for hardware testing (log over RTT: [`rtt.md`](rtt.md)).
 
 The app base is the first address the bootloader hands to the app. It depends on the board's
 SoftDevice layout (S140 v7 on the XIAO, v6.1.1 on the others), so an image only fits the boards of
@@ -183,7 +184,7 @@ other shipped roles); nothing else adds features. To change what an image carrie
 | `dev-stats` | Log stack high-water and free RAM periodically. | never |
 | `hfxo-always-held` | Hold the high-frequency crystal for the whole run (fallback). | never |
 | `button-debug` | T1 button trace on a second USB serial port. Implies `display`. | never |
-| `hang-test` | Adds console commands `hang` and `panic` to test boot-loop detection. | never |
+| `hang-test` | Adds console commands `hang` and `panic` to test boot-loop detection. | nRF54L15 `-dev` images only |
 | `off-after-unplug` | Bench use: power-off waits for the USB cable to be pulled. | never |
 
 The nRF52-only features (`display`, `epd`, `gps`, `button-debug`, `off-after-unplug`, `qspi`,

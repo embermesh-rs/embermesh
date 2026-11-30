@@ -60,7 +60,7 @@ cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-defau
 cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
   --features nrf54l15,p256-selftest -- -D warnings
 cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
-  --features nrf54l15,uart-companion,debug-awake,rtt -- -D warnings
+  --features nrf54l15,uart-companion,debug-awake,rtt,hang-test -- -D warnings
 ```
 
 `xtask` exits 0 on a size warning. CI fails on any `WARN` line, so you must check for it.

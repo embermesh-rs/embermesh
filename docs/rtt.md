@@ -5,9 +5,9 @@ panic or fault, to a SEGGER RTT up channel named `Terminal`, so you can read the
 debug probe with no UART wired. Release images do not have it.
 
 The lines are the ones the USB and UART links read from the log ring: `[sss.mmm] LEVEL target: msg`.
-Reading RTT does not take lines from the UART. The log level is the role's usual one, so the
-companion `-dev` image shows WARN and above (it is built with `quiet-logs`); the repeater, room
-server, sensor and KISS `-dev` images show INFO.
+Reading RTT does not take lines from the UART. The companion `-dev` image is built with
+`verbose-logs` (all records, DEBUG level, as with `VERBOSE=1`), not `quiet-logs` as the release
+companion is; the repeater, room server, sensor and KISS `-dev` images show INFO.
 
 The channel never blocks. When no probe is reading, a line that does not fit the 2 KiB buffer is
 skipped whole, so a node on its own is not slowed. The first lines after boot are kept until the
@@ -20,8 +20,12 @@ does not reset or reflash; it needs the ELF from the build to find the RTT contr
 
 ```sh
 cargo xtask build xiao54 companion --dev
-probe-rs attach --chip nRF54L15 --probe "$NRF54_PROBE" fw-nrf/out/xiao_nrf54l15_companion-dev.elf
+probe-rs attach --chip nRF54L15 --probe "$NRF54_PROBE" --no-catch-reset \
+  fw-nrf/out/xiao_nrf54l15_companion-dev.elf
 ```
+
+`--no-catch-reset` is needed after a reset: without it probe-rs halts at the reset vector and
+stops with "Firmware exited unexpectedly: Exception".
 
 `NRF54_PROBE` is your probe, as in `flashing.md`. To also see the lines from the boot, reset the
 board from the attach session (probe-rs `reset`) or use `probe-rs run`, which flashes and resets
@@ -34,7 +38,9 @@ does not), press its button first.
 
 ## Panics and faults
 
-The image is built with immediate abort, so a panic has no message. What RTT shows instead:
+The image is built with immediate abort, so a panic has no message. The `-dev` images have the
+`hang-test` feature: send `panic` on the console (the UART, or USB) to trigger one. What RTT shows
+instead:
 
 - `*** <source> ***` at the moment of the panic or fault, with the source the next boot reports
   (`fault`, `mpsl assert`, `sdc fault`, `rng fault`, `bond erase`, `panic`);
@@ -47,5 +53,5 @@ probe attached while you reproduce.
 
 ## Not for release
 
-`rtt` is on only in the `-dev` images, with `uart-companion` and `debug-awake`. The RTT control
+`rtt` is on only in the `-dev` images, with `uart-companion`, `debug-awake` and `hang-test`. The RTT control
 block sits in RAM and costs a few KiB of flash; a shipped image has neither.
