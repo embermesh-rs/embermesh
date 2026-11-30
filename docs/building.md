@@ -12,7 +12,7 @@ prebuilt image, go to [flashing.md](flashing.md).
 | Pinned nightly `nightly-2026-10-15` (from `fw-nrf/rust-toolchain.toml`) | firmware images | Components: `rust-src`, `llvm-tools`, `rustfmt`, `clippy`; target `thumbv7em-none-eabihf`. |
 | `clang` | firmware images | The firmware links littlefs (C code). `vendor/cshim/clang-thumb` wraps clang with shim headers because no ARM libc is installed. |
 | `python3` | `cargo xtask` | Runs `uf2conv.py`, `check_uf2.py` and, for nRF54L15, `elf-guard.py`. |
-| `bash` | `cargo xtask flash` (nRF54L15) | Runs `tools/nrf54-flash.sh`. |
+| `bash` | `cargo xtask flash` (nRF54L15) | Runs `tools/nrf54-flash.sh`. (`cargo xtask nrf54 flash` does not need it.) |
 
 ### Directory layout
 
@@ -69,7 +69,7 @@ This builds every shipped image, one `cargo build --release` per image, and writ
 | Chip | Files per image | Flash with |
 |---|---|---|
 | nRF52840 | `<name>.elf`, `<name>.bin`, `<name>.uf2` | Copy the `.uf2` to the bootloader drive |
-| nRF54L15 | `<name>.elf`, `<name>.hex` (no UF2) | `tools/nrf54-flash.sh` over SWD |
+| nRF54L15 | `<name>.elf`, `<name>.hex` (no UF2) | `cargo xtask nrf54 flash` (or `tools/nrf54-flash.sh`) over SWD |
 
 nRF52840 images (17):
 

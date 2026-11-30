@@ -129,9 +129,11 @@ once on first boot if needed, without an erase, which costs one extra reset.
 ## XIAO nRF54L15 (SWD)
 
 The nRF54L15 has no UF2 bootloader and no USB device. You flash it over SWD with the XIAO's
-on-board debug probe, using `probe-rs` and the scripts in `fw-nrf/tools/`. The scripts never write
-UICR and never use whole-chip erase, except `nrf54-recover.sh`, which is the one tool that does
-(it erases first, on purpose).
+on-board debug probe, using `probe-rs` and the `cargo xtask nrf54` commands: `backup`, `flash`,
+`restore` and `recover`. They never write UICR and never use whole-chip erase, except `recover`,
+which is the one command that does (it erases first, on purpose). The shell scripts in
+`fw-nrf/tools/` (`nrf54-backup.sh`, `nrf54-flash.sh`, `nrf54-recover.sh`) do the same and stay as
+the fallback; the examples below show the xtask command first and the script second.
 
 This board is newer than the nRF52840 ones. Hardware testing so far covered the companion
 (BLE pairing, contacts, a 30-minute soak), repeater and KISS roles. A 12-hour soak, power
@@ -143,13 +145,14 @@ before you flash.
 - `probe-rs` with the `read` subcommand (the backup tool checks for it).
 - The `.elf` and `.hex` from `fw-nrf/out/` (build with `cargo xtask build all`; see
   [building.md](building.md)).
-- `git` (the backup tool uses it to refuse to write into a tracked directory), and `python3`.
+- `git` (the backup command uses it to refuse to write into a tracked directory), and `python3`
+  (the image guard `elf-guard.py` is still a Python script).
 - A directory for the backup that is outside any git work tree, or ignored by git.
 
 ### The probe
 
-All three tools accept exactly one debug probe, and every `probe-rs` command is pinned to it. By
-default it is the maintainers' test probe (the example value of `NRF54_PROBE` in `fw-nrf/tools/nrf54-common.sh`), so on your board the tools stop
+All the commands (and the scripts) accept exactly one debug probe, and every `probe-rs` command is pinned to it. By
+default it is the maintainers' test probe (the default of `NRF54_PROBE`, also set in `fw-nrf/tools/nrf54-common.sh`), so on your board the tools stop
 with `expected exactly one probe ..., found 0`. To use your probe, run `probe-rs list`, then set
 `NRF54_PROBE` to its `VID:PID:serial`:
 
@@ -163,17 +166,17 @@ The value must be four hex digits, a colon, four hex digits, a colon and an alph
 with nothing else (no spaces, no leading `-`). Anything else stops the tool before it runs
 `probe-rs`. Exactly one attached probe must match, so a second probe on the bench is fine but two
 matching ones are not. Editing the scripts is not needed. This pin is on purpose: it stops a script
-from writing to the wrong board. `PROBE_RS` cannot be changed either; `nrf54-recover.sh` refuses
+from writing to the wrong board. `PROBE_RS` cannot be changed either; `recover` (and `nrf54-recover.sh`) refuses
 anything but the installed `probe-rs`.
 
 ### 1. Back up
 
 ```sh
-cd fw-nrf
-bash --noprofile --norc tools/nrf54-backup.sh ~/em-backup/xiao54
+cargo xtask nrf54 backup ~/em-backup/xiao54
+# fallback: cd fw-nrf && bash --noprofile --norc tools/nrf54-backup.sh ~/em-backup/xiao54
 ```
 
-`--noprofile --norc` keeps your shell startup files out of the script. The tool refuses a
+(`--noprofile --norc` keeps your shell startup files out of the script.) The command refuses a
 directory that already has files. It reads each region twice and compares the checksums, then
 writes:
 
@@ -197,7 +200,9 @@ python3 -I tools/words2bin.py --make-manifest ~/em-backup/xiao54 lfs.bin bond.bi
 ### 2. Flash
 
 ```sh
-bash --noprofile --norc tools/nrf54-flash.sh out/xiao_nrf54l15_repeater.elf
+cargo xtask nrf54 flash xiao54 repeater        # an image built in fw-nrf/out; add --dev for -dev
+cargo xtask nrf54 flash fw-nrf/out/xiao_nrf54l15_repeater.elf   # or any ELF by path
+# fallback: bash --noprofile --norc tools/nrf54-flash.sh out/xiao_nrf54l15_repeater.elf
 ```
 
 The script:
@@ -208,8 +213,8 @@ The script:
 4. clears the leftover boot marker, and resets;
 5. waits 60 seconds (`NRF54_ATTACH_WAIT_S=<seconds>` to change it), then tries to attach.
 
-`cargo xtask flash xiao54 repeater` does the same (`--serial` is then the optional probe selector
-`VID:PID:SERIAL`, passed as `NRF54_PROBE`; it does not back up for you).
+`cargo xtask flash xiao54 repeater` runs the script (`--serial` is then the optional probe selector
+`VID:PID:SERIAL`, passed as `NRF54_PROBE`); neither backs up for you.
 
 It ends with `flash ok, attach ok after 60s`. If the attach fails it says so; see
 [Recovery](#recovery).
@@ -228,12 +233,26 @@ protocol on the cable.)
 On the console, `start dfu` replies `Err: no DFU bootloader on this chip - flash over SWD`, and
 `start ota` replies `Err: no OTA in this build - flash over USB`.
 
-### Recovery
+### Put the backup's app back (restore)
 
-`nrf54-recover.sh` puts a node back from a verified backup:
+`restore` writes the backup's raw `full.bin` (the whole window `0x0` to `0x165000`: the image, the
+bond store and `/lfs`) back at its base address. It checks the manifest first, never erases the whole
+chip, and never reaches UICR. Use it to go back to what you backed up, for example to stock ZephCore:
 
 ```sh
-bash --noprofile --norc tools/nrf54-recover.sh --backup ~/em-backup/xiao54 --stock-hex
+cargo xtask nrf54 restore ~/em-backup/xiao54
+```
+
+It needs `full.bin` listed in the manifest (a `backup` always lists it), reads the image back to
+verify it, clears the boot marker and resets. There is no script for it.
+
+### Recovery
+
+`recover` puts a node back from a verified backup (the script is `nrf54-recover.sh`):
+
+```sh
+cargo xtask nrf54 recover --backup ~/em-backup/xiao54 --stock-hex
+# fallback: bash --noprofile --norc tools/nrf54-recover.sh --backup ~/em-backup/xiao54 --stock-hex
 ```
 
 Options: `--stock-hex` restores `stock.hex`; `--restore-full` restores `full.bin` instead. Use at

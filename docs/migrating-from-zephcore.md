@@ -35,7 +35,7 @@ shows a new public key to its host after the upgrade.
 ## Before you upgrade
 
 1. **Back up.** Nothing here is meant to lose data, but it is a firmware swap.
-   - XIAO nRF54L15: run `tools/nrf54-backup.sh`. See [flashing.md](flashing.md#1-back-up).
+   - XIAO nRF54L15: run `cargo xtask nrf54 backup <dir>` (or `tools/nrf54-backup.sh`). See [flashing.md](flashing.md#1-back-up).
    - nRF52840 boards: export your contacts from the app, and save the node's private key, which you
      read with `get prv.key` on the USB console. Store the key offline and do not share it.
 2. **Set a real admin password** on every repeater, room server and sensor. ZephCore accepts an
@@ -53,7 +53,7 @@ Follow [flashing.md](flashing.md) for your board. In short:
 
 - **nRF52840 boards:** enter the UF2 bootloader and copy the EmberMesh `.uf2`. Do not erase the
   chip.
-- **XIAO nRF54L15:** back up, then run `tools/nrf54-flash.sh` on the `.elf`. EmberMesh reuses
+- **XIAO nRF54L15:** back up, then run `cargo xtask nrf54 flash <elf>` (or `tools/nrf54-flash.sh`) on the `.elf`. EmberMesh reuses
   ZephCore's `/lfs` at the same address and leaves ZephCore's BLE settings file untouched.
 
 Then:
@@ -116,9 +116,12 @@ ZephCore can read the volume again.
   your backup of stock ZephCore:
 
   ```sh
-  cd fw-nrf
-  bash --noprofile --norc tools/nrf54-recover.sh --backup ~/em-backup/xiao54 --stock-hex
+  cargo xtask nrf54 recover --backup ~/em-backup/xiao54 --stock-hex
+  # fallback: cd fw-nrf && bash --noprofile --norc tools/nrf54-recover.sh --backup ~/em-backup/xiao54 --stock-hex
   ```
+
+  Without an erase, `cargo xtask nrf54 restore ~/em-backup/xiao54` puts the backup's raw `full.bin`
+  back, which is enough when the backup was taken from stock ZephCore.
 
   It needs `stock.hex` listed in the backup (see [flashing.md](flashing.md#1-back-up)). This
   returns the node to the state of the backup, so changes you made under EmberMesh are lost.

@@ -29,7 +29,7 @@ stops with "Firmware exited unexpectedly: Exception".
 
 `NRF54_PROBE` is your probe, as in `flashing.md`. To also see the lines from the boot, reset the
 board from the attach session (probe-rs `reset`) or use `probe-rs run`, which flashes and resets
-first. Do not run it while `nrf54-flash.sh` or `nrf54-backup.sh` is using the probe: one tool at
+first. Do not run it while `cargo xtask nrf54` (or `nrf54-flash.sh` or `nrf54-backup.sh`) is using the probe: one tool at
 a time.
 
 If probe-rs says it cannot find the control block, the ELF does not match the image on the board.
