@@ -30,7 +30,8 @@ shows a new public key to its host after the upgrade.
 
 - **BLE bonds.** Your phone must pair again. See [Re-pair the phone](#re-pair-the-phone).
 - **Features EmberMesh does not have.** See [differences.md](differences.md#not-available). Check
-  the list before you move a board that uses WiFi, MQTT, OTA or an ESP32.
+  the list before you move a board that uses WiFi, MQTT or OTA. Only the XIAO ESP32-S3 is
+  supported among ZephCore's ESP32 boards.
 
 ## Before you upgrade
 
@@ -51,6 +52,17 @@ shows a new public key to its host after the upgrade.
      [flashing.md](flashing.md#nrf52840-backup-restore-and-recover) for the details.
      It also helps to export your contacts from the app and to save the node's private key
      (`get prv.key` on the USB console). Store the key offline and do not share it.
+   - XIAO ESP32-S3: no extra image is needed. Find the board's MAC in its
+     `/dev/serial/by-id/` name (`usb-Espressif_USB_JTAG_serial_debug_unit_<MAC>-if00`). Stock
+     ZephCore on the XIAO companion uses the native USB port, so the board may not show that
+     name: hold the BOOT button while you plug it in. Then back up while it still runs ZephCore:
+
+     ```sh
+     cargo xtask backup xiaos3 --serial <MAC> ~/em-backup/xiaos3
+     ```
+
+     The backup is the whole 8 MB flash and takes about a minute. It is bound to this node's MAC.
+     Details: [flashing.md](flashing.md#esp32-s3-backup-restore-and-recover).
 2. **Set a real admin password** on every repeater, room server and sensor. ZephCore accepts an
    empty password. EmberMesh refuses it, and a node with the default password prints a warning at
    every boot.
@@ -68,6 +80,19 @@ Follow [flashing.md](flashing.md) for your board. In short:
   enter the UF2 bootloader and copy the EmberMesh `.uf2` by hand). Do not erase the chip.
 - **XIAO nRF54L15:** back up, then run `cargo xtask flash xiao54 <role>` (or `tools/nrf54-flash.sh` on the `.elf`). EmberMesh reuses
   ZephCore's `/lfs` at the same address and leaves ZephCore's BLE settings file untouched.
+- **XIAO ESP32-S3:** back up, then build and flash in place. ZephCore's flash has no EmberMesh
+  partition table, so xtask needs the backup you just made:
+
+  ```sh
+  cargo xtask build xiaos3 companion
+  cargo xtask flash xiaos3 companion --serial <MAC> --backup ~/em-backup/xiaos3
+  ```
+
+  The backup resets the board into ZephCore, so hold BOOT while you plug it in again before the
+  flash. Do not add `--erase-data`: it would erase the identity and contacts you want to keep. After the
+  flash the board uses the USB-Serial-JTAG port, with a new name; see
+  [differences.md](differences.md#boards). The identity, settings (`prefs.json`) and contacts in
+  `/lfs` carry over. The BLE bonds do not, so pair the phone again.
 
 Then:
 
@@ -160,10 +185,27 @@ ZephCore can read the volume again.
   The other way back, without an erase: `cargo xtask restore xiao54 ~/em-backup/xiao54` puts the backup's raw `full.bin`
   back, which is enough when the backup was taken from stock ZephCore. It was checked on the XIAO
   nRF54L15: a backup taken after the restore matched the first one byte for byte.
+- **XIAO ESP32-S3.** With a backup of stock ZephCore, one command puts back the whole flash: its
+  bootloader, app, identity, settings, contacts and bond store.
+
+  ```sh
+  cargo xtask restore xiaos3 --serial <MAC> ~/em-backup/xiaos3
+  ```
+
+  Before it writes anything, the command saves the board as it is now, with your changes made
+  under EmberMesh, into `~/em-backup/xiaos3.before-<UTC>`. Then it writes `full.bin`, reads it
+  back to compare, and resets the board. The node returns to the state of the backup, and changes
+  you made under EmberMesh are lost (they stay in the safety backup). If the board does not start,
+  `cargo xtask recover xiaos3 --serial <MAC> ~/em-backup/xiaos3` erases the whole flash and writes
+  the backup again. If the board does not answer, hold BOOT while you plug it in first.
+
+  The round trip was tested on a XIAO ESP32-S3 companion: ZephCore 1.17.6, then EmberMesh, then
+  ZephCore again, with the same identity key throughout.
 
 After the downgrade:
 
-- Pair the phone again. Forget the node on the phone first.
+- Pair the phone again. Forget the node on the phone first. On the XIAO ESP32-S3 the BLE address
+  differs between the two firmwares anyway (see [differences.md](differences.md#boards)).
 - The BLE bonds ZephCore stored are untouched on the nRF54L15. On the nRF52840, EmberMesh uses its
   own bond area at `0xD0000`; whether ZephCore's old bonds still work after a round trip has not
   been checked on hardware, so expect to pair again.

@@ -117,13 +117,31 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
   probe reset is about 3 s slower. Release companions use BLE only; the cable companion is in
   `-dev` images.
 - **XIAO nRF52840**: contacts and channels on the QSPI `/ext` volume, as in ZephCore.
+- **XIAO ESP32-S3 and RAK3112 (ESP32-S3)**:
+  - *USB.* Every role uses the chip's USB-Serial-JTAG port, not a native USB CDC port as the
+    ZephCore companion does. The host sees Espressif's name, "USB JTAG/serial debug unit", with the
+    board's MAC as the serial, not an "EmberMesh ..." string. `espflash` can reset the board into
+    its bootloader by itself. With no program reading the port, output is dropped.
+  - *Power saving.* No light sleep yet: the CPU idles between events. `powersaving on` is stored
+    and replies `on - Immediate effect`, but nothing changes, and `get pm` replies `Error: no light
+    sleep on this build`. ZephCore's reply may differ, since it sleeps. `poweroff` is deep sleep.
+    The XIAO wakes on its user button. The RAK3112 has no button: wake it with EN/RESET or a power
+    cycle.
+  - *Download mode.* `start dfu` reboots into the ROM download mode and stays there until EN/RESET,
+    a power cycle, or an xtask flash or reset.
+  - *Battery.* The XIAO has no battery divider, so the battery reads 0, as in ZephCore and upstream.
+    The RAK3112 reads no battery either.
+  - *BLE address.* The identity address is derived from the chip's MAC and differs from the one
+    ZephCore uses, so re-pair the phone (this adds to the bond change above).
+  - *RAK3112 images* are for development and test. They are built but not released, and have no
+    companion role.
 
 ## Tools
 
 ZephCore has no backup or restore tool. To change its firmware you copy a UF2 or flash over SWD,
 and nothing saves the node's identity first. EmberMesh adds `cargo xtask backup`, `restore` and
-`recover` for the XIAO nRF52840, Heltec T1, RAK3401, LilyGo T-Echo and XIAO nRF54L15. How they
-differ from a plain flash:
+`recover` for the XIAO nRF52840, Heltec T1, RAK3401, LilyGo T-Echo, XIAO nRF54L15, XIAO ESP32-S3
+and RAK3112. How they differ from a plain flash:
 
 - **They save the data, not only the app.** A backup holds the identity, settings, BLE bonds and
   (XIAO nRF52840, T-Echo) the contacts, read twice and checked with SHA-256.
@@ -131,12 +149,17 @@ differ from a plain flash:
   below `0xEA000`, so a UF2 cannot restore data. The tools flash a small `maint` image that writes
   it over USB, then put an app back.
 - **They are bound to one node.** A backup records the node's USB serial. Restoring it on another
-  node is refused unless you give `--clone-identity`.
+  node is refused unless you give `--clone-identity`. On the ESP32-S3 boards the record is the
+  node's MAC.
 - **A restore saves the board first.** It writes a safety backup to `<dir>.before-<UTC>` before it
   changes anything.
-- **None of them erases the whole chip,** except `recover` on the nRF54L15, which does it on
-  purpose.
-- ESP32-S3 boards are not supported by these commands yet.
+- **None of them erases the whole chip,** except `recover` on the nRF54L15 and the ESP32-S3
+  boards, which does it on purpose.
+- **ESP32-S3: a flash over a foreign image needs a backup.** `cargo xtask flash` refuses a node
+  that does not run an EmberMesh partition layout (stock ZephCore, Arduino MeshCore, an RNode, a
+  blank chip) unless you give `--backup <dir>` with a current backup of that node.
+  `--erase-data` (also needs `--backup`) erases the bond store and `/lfs` first, for a fresh
+  identity. The nRF boards have no such gate.
 
 Steps: [flashing.md](flashing.md#nrf52840-backup-restore-and-recover) and
 [migrating-from-zephcore.md](migrating-from-zephcore.md#go-back-to-zephcore).
@@ -161,18 +184,20 @@ you move a node.
 
 | Feature | Status |
 |---|---|
-| ESP32-S3 boards (including the RAK3312) | No firmware yet |
+| Other ESP32-S3 boards | Not supported. Only the XIAO ESP32-S3 (release) and RAK3112 (development and test) have images |
+| ESP32-S3: companion on RAK3112, light sleep, battery reading | Not yet |
 | Observer role, WiFi, MQTT (`uplink.*`) | Planned, ESP32-S3 only |
 | Over-the-air updates | Planned. `start ota` replies `Err: no OTA in this build - flash over USB` |
 | Bridges (ESP-NOW, RS232) | Planned, low priority |
 | Companion WiFi | Not on any current board |
 | Packet log file | Planned: `log` commands reply but write nothing |
 | LR2021 radios and other chip families (LR1110, SX127x, STM32WL) | Not supported. LR2021 awaits board sources and hardware |
-| Boards beyond XIAO nRF52840, Heltec T1, RAK3401 1 W, LilyGo T-Echo and XIAO nRF54L15 | Not supported |
+| Boards beyond XIAO nRF52840, Heltec T1, RAK3401 1 W, LilyGo T-Echo, XIAO nRF54L15, XIAO ESP32-S3 and RAK3112 | Not supported |
 | Native Linux target | Out of scope |
 
 ## Status
 
 EmberMesh has run on hardware on the boards listed in the [README](../README.md). The XIAO
-nRF54L15 is the newest: a long soak and the downgrade check were still open when this was
-written.
+nRF54L15 and the ESP32-S3 boards are the newest. For the nRF54L15 a long soak and the downgrade
+check were still open when this was written. The XIAO ESP32-S3 round trip from ZephCore and back
+was tested; the RAK3112 has not been soaked.

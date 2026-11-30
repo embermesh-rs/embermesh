@@ -26,10 +26,14 @@ Roles: **companion** (phone app over BLE or USB), **repeater**, **room server**,
 | LilyGo T-Echo | nRF52840 | SX1262 | all five | UF2 |
 | RAK3401 + RAK13302 1 W | nRF52840 | SX1262 | companion, repeater | UF2 |
 | Seeed XIAO nRF54L15 + Wio-SX1262 | nRF54L15 | SX1262 | all five | SWD (`probe-rs` and the scripts in `fw-nrf/tools/`) |
-| RAK3312 | ESP32-S3 | SX1262 | none yet | not ready (no firmware yet) |
+| Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | SX1262 | all five | `cargo xtask flash` over USB (`espflash`) |
+| RAK3112 (ESP32-S3 module of the RAK3312 core) | ESP32-S3 | SX1262 | repeater, room server, sensor, KISS | Development and test only: built, not released |
 
-The nRF54L15 port is the newest. Back up the node before you flash it, and read the status note in
-[docs/flashing.md](docs/flashing.md#xiao-nrf54l15-swd).
+The nRF54L15 and ESP32-S3 ports are the newest. Back up the node before you flash it, and read the
+status note in [docs/flashing.md](docs/flashing.md#xiao-nrf54l15-swd) and the
+[ESP32-S3 steps](docs/flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112). ESP32-S3 images need the
+Espressif toolchain; `cargo xtask build all --no-esp` skips them
+([docs/building.md](docs/building.md#esp32-s3-toolchain)).
 
 ## Quick start
 
@@ -40,14 +44,16 @@ The nRF54L15 port is the newest. Back up the node before you flash it, and read 
    cargo xtask build all
    ```
 
-   Images are written to `fw-nrf/out/`. `cargo xtask list` shows every board, role and image;
+   Images are written to `fw-nrf/out/` (ESP32-S3: `fw-esp/out/`). `cargo xtask list` shows every board, role and image;
    `cargo xtask build <board> <role>` builds one, for example `cargo xtask build xiao repeater`.
 2. **Flash.** For an nRF52840 board, run
    `cargo xtask flash <board> <role> --serial <SERIAL>`. `--serial` is required: it is the board's
    USB serial from `/dev/serial/by-id/`, and the command never guesses a board. Or put the board in
    the UF2 bootloader (a 1200-baud touch on its USB serial port, or double-tap reset) and copy
    `fw-nrf/out/<board>_<role>.uf2` to the drive that appears. Do not erase the whole chip. The XIAO
-   nRF54L15 is flashed over SWD (`cargo xtask flash xiao54 <role>`, after a backup). Per-board steps:
+   nRF54L15 is flashed over SWD (`cargo xtask flash xiao54 <role>`, after a backup). An ESP32-S3 board
+   is flashed with `cargo xtask flash <board> <role> --serial <MAC>` (the board's MAC address); a node
+   that runs another firmware also needs `--backup <dir>`. Per-board steps:
    [docs/flashing.md](docs/flashing.md).
 3. **Set your radio preset.** A new node listens but does not transmit until you choose a preset,
    because the build default may be illegal where you are:
@@ -68,13 +74,14 @@ The nRF54L15 port is the newest. Back up the node before you flash it, and read 
 
 | Page | For |
 |---|---|
-| [docs/building.md](docs/building.md) | Toolchains (stable for the host, a pinned nightly for firmware), `cargo xtask`, the `ONLY` filter, features |
-| [docs/flashing.md](docs/flashing.md) | Flashing each board, backup, restore and recovery for the nRF52840 boards and the nRF54L15 |
+| [docs/building.md](docs/building.md) | Toolchains (stable for the host, a pinned nightly for nRF firmware, the Espressif toolchain for ESP32-S3), `cargo xtask`, the `ONLY` filter, features |
+| [docs/flashing.md](docs/flashing.md) | Flashing each board, backup, restore and recovery for the nRF52840 boards, the nRF54L15 and the ESP32-S3 boards |
 | [docs/cli.md](docs/cli.md) | Every CLI command and setting, with ZephCore parity notes |
 | [docs/migrating-from-zephcore.md](docs/migrating-from-zephcore.md) | Upgrading a ZephCore node in place, and going back |
 | [docs/differences.md](docs/differences.md) | What differs from ZephCore and MeshCore |
 | [AGENTS.md](AGENTS.md) | Contributor rules: commits, gates, hardware safety |
 | [fw-nrf/README.md](fw-nrf/README.md) | The nRF firmware crate, for contributors |
+| [fw-esp/README.md](fw-esp/README.md) | The ESP32-S3 firmware crate, for contributors |
 | [vendor/VENDOR.md](vendor/VENDOR.md) | Patched third-party crates |
 
 The MeshCore protocol library lives in the sibling repository
@@ -91,6 +98,7 @@ out next to it (`../ember-meshcore`), see [docs/building.md](docs/building.md).
 | `em-host/` | Host simulator and test scenarios |
 | `em-conformance/` | Replays the `ember-meshcore` golden vectors into the roles, CLI and prefs |
 | `fw-nrf/` | nRF52840 and nRF54L15 firmware (separate workspace, pinned nightly) |
+| `fw-esp/` | ESP32-S3 firmware (separate workspace, Espressif `esp` toolchain) |
 | `vendor/` | Vendored and patched crates, and MeshCore's `uf2conv.py` (`vendor/meshcore/`) |
 | `tests/` | HIL scripts and the test catalog |
 
@@ -101,6 +109,7 @@ From the repo root, on stable Rust:
 ```sh
 cargo test --locked --workspace
 cargo test --locked --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu
+cargo test --locked --manifest-path fw-esp/host-tests/Cargo.toml
 ```
 
 The hardware-in-the-loop scripts in `tests/hil/` transmit, so they need a test channel that is legal

@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Rules for AI coding agents and human contributors in `embermesh`, the Rust firmware for MeshCore
-nodes (nRF52840 and nRF54L15). Each rule is meant to be checkable. The reason follows where it is
+nodes (nRF52840, nRF54L15 and ESP32-S3). Each rule is meant to be checkable. The reason follows where it is
 not obvious.
 
 ## Layout
@@ -12,6 +12,8 @@ not obvious.
 - `fw-nrf/` is a separate workspace on the nightly pinned in `fw-nrf/rust-toolchain.toml`. Run
   firmware `cargo` commands from `fw-nrf/`, host commands from the repo root. Reason: `fw-nrf/.cargo`
   sets the thumb target and nightly flags, so a host `cargo test` there fails.
+- `fw-esp/` is a third workspace, on the Espressif `esp` toolchain (Rust 1.97, from `espup`). Run
+  firmware `cargo` commands from `fw-esp/`. Its host tests run from the repo root (below).
 - `vendor/` holds patched third-party crates. `docs/` holds the user documentation.
 
 ## Build and flash
@@ -22,13 +24,24 @@ Use `cargo xtask`. Do not hand-roll builds or UF2 copies.
 cargo xtask list                                  # the image table
 cargo xtask build <board> <role> [--dev]          # one image; --dev is nRF54L15 only
 cargo xtask build all                             # every shipped image, with size gates
+cargo xtask build all --no-esp                    # without the ESP32-S3 images (no Espressif tools)
 cargo xtask flash <board> <role> --serial <SERIAL>
 ```
 
 - Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `rak3401-1w` (`rak`), `lilygo-techo`
-  (`techo`), `xiao-nrf54l15` (`xiao54`). Roles: `companion`, `repeater`, `room-server`, `sensor`,
+  (`techo`), `xiao-nrf54l15` (`xiao54`), `xiao-esp32s3` (`xiaos3`), `rak3112`. The RAK3112 (the
+  module on the RAK3312 core) is for development and test: its images are built, never released,
+  until soaked. Roles: `companion`, `repeater`, `room-server`, `sensor`,
   `kiss`; `bringup` and `p256-selftest` are debug-only and never shipped.
-- Output goes to `fw-nrf/out/`. Details: `docs/building.md`, `docs/flashing.md`.
+- Output goes to `fw-nrf/out/` (ESP32-S3: `fw-esp/out/`). Details: `docs/building.md`,
+  `docs/flashing.md`.
+- On the ESP32-S3 boards, `--serial` is required and is the board's MAC (`AA:BB:CC:DD:EE:FF`).
+- ESP32-S3 toolchain: `cargo install espup --locked`, then
+  `espup install --targets esp32s3 --toolchain-version 1.97.0.0`; `cargo install espflash --locked`
+  (4 or newer); `pipx install esptool` (5 or newer). `cargo xtask` reads `~/export-esp.sh` itself:
+  the file must be a regular file you own that group and others cannot write (`chmod go-w
+  ~/export-esp.sh`). xtask removes the Espressif environment before it builds `fw-nrf`, so sourcing
+  the file does no harm to nRF builds.
 - On nRF52840, `--serial` is required. Never guess the board: several boards share one flash base,
   so an image for the wrong board passes every check. Ask which board and serial.
 - On nRF54L15, `--serial` is an optional probe selector (`VID:PID:SERIAL`).
@@ -45,6 +58,7 @@ cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace
 cargo test --locked --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu
 cargo test --locked --manifest-path fw-nrf/tools/p256-vectors/Cargo.toml --target x86_64-unknown-linux-gnu
+cargo test --locked --manifest-path fw-esp/host-tests/Cargo.toml
 python3 -I fw-nrf/tools/tests/test_tools.py
 cargo xtask build all 2>&1 | tee /tmp/xtask.log; ! grep WARN /tmp/xtask.log
 ```
@@ -61,6 +75,16 @@ cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-defau
   --features nrf54l15,p256-selftest -- -D warnings
 cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
   --features nrf54l15,uart-companion,debug-awake,rtt,hang-test -- -D warnings
+```
+
+When you touch `fw-esp/`, also run these inside `fw-esp/` (CI: `.github/workflows/firmware.yml`).
+They need the Espressif toolchain (see above; source `~/export-esp.sh` for plain `cargo`):
+
+```sh
+cd fw-esp
+cargo fmt --check
+cargo clippy --locked --release --bins -- -D warnings
+cargo build --locked --release
 ```
 
 `xtask` exits 0 on a size warning. CI fails on any `WARN` line, so you must check for it.
@@ -132,6 +156,25 @@ A mistake here can brick a board or flash someone else's.
 - The nRF54 tools default to the maintainers' probe. That is the default, overridable with
   `NRF54_PROBE`. Set `NRF54_PROBE` to your own probe; do not edit the scripts or the xtask code.
 - Do not erase the whole chip on nRF52840. The firmware keeps identity, prefs and bonds outside the app area.
+- On the ESP32-S3 boards, use only `cargo xtask {backup,flash,restore,recover} <board> --serial <MAC>`.
+  Address a board by its MAC, which is in `/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_<MAC>-if00`.
+  Never use `/dev/ttyACMn`. Never run `espflash erase-flash` (or any erase) by hand: xtask erases
+  only in `recover` (the whole flash, from a verified backup) and in `flash --erase-data` (the bond
+  store and `/lfs`).
+- Flashing an ESP32-S3 node that runs another image (ZephCore, Arduino MeshCore, an RNode, a blank
+  chip) needs `--backup <dir>`: a current `cargo xtask backup` of that very node. `--erase-data`
+  also needs `--backup`; ask the user before you use it, because it gives the node a new identity.
+  Do not work around these checks. Restore with `--clone-identity` only when the user asks for it.
+- Bench features `dev-stats` and `fault-test` of `fw-esp` never go into an image you flash to a node
+  the user uses. The `radio_test_esp` bin needs `--features radio-test` and `EM_TEST_RADIO`, which
+  the user gives (see Radio testing).
+- RAK3112 images are for development and test. Do not publish them.
+- `start dfu` and the fault console's `dfu` leave an ESP32-S3 in its ROM loader. Press EN/RESET or
+  power-cycle the board, or run an xtask flash or reset, which clears it. `poweroff` on the RAK3112
+  (no button) also needs EN/RESET or a power cycle to wake.
+- `EMBERMESH_ALLOW_NO_GIT=1` lets `backup`, `restore` and `recover` write where `git` is missing.
+  Set it only when git is really not installed. The old name `NRF54_ALLOW_NO_GIT` still works as an
+  alias when the new one is unset.
 - Never print keys, PINs or message contents in logs, test output or commit messages. Backup files
   hold private keys: keep them out of git.
 

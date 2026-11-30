@@ -15,7 +15,7 @@ Markers used on this page:
 
 | Path | Roles | Notes |
 |---|---|---|
-| USB serial console | repeater, room server, sensor | Open the port and press Enter. Printable text before a companion session starts goes to the CLI. nRF54L15: UART console on the board's USB-serial bridge, 115200 8N1. |
+| USB serial console | repeater, room server, sensor | Open the port and press Enter. Printable text before a companion session starts goes to the CLI. nRF54L15: UART console on the board's USB-serial bridge, 115200 8N1. ESP32-S3: the chip's USB-Serial-JTAG port; output is dropped while no program reads it. |
 | Companion app, "CLI" | companion | Also over USB or the nRF54L15 UART in `-dev` images. |
 | Remote, over the mesh | repeater, room server, sensor: admins only. Companion: contacts with the remote-CLI permission, and only the commands upstream MeshCore's companion has. | See [Local and remote](#local-and-remote). |
 | KISS | KISS | No text CLI. The port carries raw KISS frames. |
@@ -73,12 +73,12 @@ upstream's companion has): `get`/`set radio`, `freq`, `af`, `dutycycle`, `int.th
 | `board` | Board name |
 | `power` | `batt:<mV> mV usb:<yes\|no\|n/a> solar_chg:<..> ext:<yes\|no> charger:<yes\|no>` |
 | `reboot` | `OK - rebooting` |
-| `poweroff`, `shutdown` | `OK - powering off`. Wake with the board's wake button; see [flashing.md](flashing.md#heltec-t1-and-t-echo-notes) |
+| `poweroff`, `shutdown` | `OK - powering off`. Wake with the board's wake button; see [flashing.md](flashing.md#heltec-t1-and-t-echo-notes). ESP32-S3: deep sleep. The XIAO wakes on its user button; the RAK3112 has none and needs EN/RESET or a power cycle |
 | `clkreboot` | Set the clock to 15 May 2024 and reboot: `OK - clock reset, rebooting` |
-| `start dfu` | nRF52840: `OK - rebooting to UF2 DFU`. nRF54L15: `Err: no DFU bootloader on this chip - flash over SWD`, no reboot |
+| `start dfu` | nRF52840: `OK - rebooting to UF2 DFU`. nRF54L15: `Err: no DFU bootloader on this chip - flash over SWD`, no reboot. ESP32-S3: `OK - rebooting to ESP32 download mode`; the chip then stays in its ROM loader until EN/RESET, a power cycle, or an xtask flash or reset (see [flashing.md](flashing.md#download-mode-and-power-off)) |
 | `start ota` | `Err: no OTA in this build - flash over USB`. OTA is not built yet |
 | `stop ota` | `Not supported` |
-| `powersaving`, `powersaving on`, `powersaving off` | `on` / `off`. On nRF boards the setting is stored and replies `on - Immediate effect`; nothing changes (they always idle in System ON) |
+| `powersaving`, `powersaving on`, `powersaving off` | `on` / `off`. On nRF boards the setting is stored and replies `on - Immediate effect`; nothing changes (they always idle in System ON). The ESP32-S3 boards behave the same: stored, no light sleep yet |
 | `get pm` | `Error: no light sleep on this build` |
 | `erase` | **Local only.** Factory reset: formats `/lfs` and erases the BLE bonds, then reboots. Replies `File system erase: OK - rebooting` **(EM: always replies OK, even if the erase fails)** |
 | `clear stats` | `(OK - stats reset)` |

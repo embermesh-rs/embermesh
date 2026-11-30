@@ -10,7 +10,8 @@ with [building.md](building.md), or use a prebuilt set.
 | RAK3401 + RAK13302 1 W | nRF52840 | UF2 drive (serial DFU if the factory app is still on) | [RAK3401](#rak3401-with-the-factory-app) |
 | LilyGo T-Echo | nRF52840 | UF2 drive | [nRF52840 boards](#nrf52840-boards-uf2) |
 | Seeed XIAO nRF54L15 | nRF54L15 | SWD with the tools in `fw-nrf/tools/` | [nRF54L15](#xiao-nrf54l15-swd) |
-| RAK3312 (ESP32-S3) | ESP32-S3 | not available yet | [ESP32-S3](#esp32-s3-rak3312) |
+| Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | `cargo xtask flash` over USB (`espflash`) | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
+| RAK3112 (the ESP32-S3 module on the RAK3312 core) | ESP32-S3 | `cargo xtask flash` over USB. Development and test only; not released | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
 
 ## Before you start
 
@@ -18,9 +19,11 @@ with [building.md](building.md), or use a prebuilt set.
   BLE or USB), `repeater`, `room_server`, `sensor`, `kiss` (KISS modem on the USB serial port). The
   RAK3401 has only `companion` and `repeater`.
 - Do not erase the whole chip. The firmware keeps its identity, settings, contacts and BLE bonds in
-  flash outside the app area, and a UF2 flash leaves them alone. A whole-chip erase loses them.
+  flash outside the app area, and a UF2 flash leaves them alone. A whole-chip erase loses them. On
+  the ESP32-S3 boards only `recover` erases the whole flash.
 - Back up first. On nRF52840 boards see [backup, restore and recover](#nrf52840-backup-restore-and-recover);
-  on the nRF54L15 see [Back up](#1-back-up).
+  on the nRF54L15 see [Back up](#1-back-up); on the ESP32-S3 boards see
+  [ESP32-S3 backup](#esp32-s3-backup-restore-and-recover).
 - Coming from ZephCore? Read [migrating-from-zephcore.md](migrating-from-zephcore.md) first.
 - A new node does not transmit until you set a radio preset. See
   [After flashing](#after-flashing).
@@ -178,7 +181,8 @@ It refuses, and writes nothing to the board, when:
 - the bootloader's Board-ID is one the tool does not know. If you are sure it is your board, add
   `--allow-unknown-bootloader`; the ID is then recorded in `board.txt`;
 - the directory is not empty, or git could track it. If `git` is not installed the tool cannot
-  tell, and stops unless `NRF54_ALLOW_NO_GIT=1` is set;
+  tell, and stops unless `EMBERMESH_ALLOW_NO_GIT=1` is set (the older name `NRF54_ALLOW_NO_GIT=1`
+  still works when the new one is unset);
 - the board has no app (a blank app area), or it is still running `maint` from an interrupted run.
 
 ### Restore
@@ -273,7 +277,8 @@ run's safety backup (`<dir>.before-*`) may hold the app too.
 - **Going back with a downloaded UF2.** `--image <stock ZephCore UF2>` has not been tested on
   hardware. The reliable way to return to stock ZephCore is a backup of it taken before you flash
   EmberMesh.
-- **ESP32-S3.** These commands do not support ESP32-S3 boards yet.
+- **ESP32-S3.** These nRF52840 steps do not apply to ESP32-S3 boards. They have their own commands:
+  see [ESP32-S3 backup, restore and recover](#esp32-s3-backup-restore-and-recover).
 - **No whole-chip erase.** The firmware keeps identity, settings and bonds outside the app area,
   and none of these commands touches UICR.
 
@@ -459,10 +464,225 @@ size.
 If SWD cannot be reached at all, unplug the board's USB cable and plug it in again, then retry.
 A locked SWD port needs a power cycle before an erase-all works.
 
-## ESP32-S3 (RAK3312)
+## ESP32-S3 (XIAO ESP32-S3 and RAK3112)
 
-Not available yet. Hardware bring-up passed on the RAK3312, but the firmware and its build are not
-done. There are no images and no flashing steps to follow.
+Two boards, one tool. You flash over the chip's USB-Serial-JTAG port with `espflash`, through
+`cargo xtask`. Nothing needs a debug probe or a bootloader drive.
+
+- **Seeed XIAO ESP32-S3 + Wio-SX1262** (8 MB flash) is the release board. Roles: `companion`,
+  `repeater`, `room_server`, `sensor`, `kiss`.
+- **RAK3112** (16 MB flash; it is the module on the RAK3312 core) has `repeater`, `room_server`,
+  `sensor` and `kiss`, and no companion. Its images are for development and test. They are built but
+  never released until they have been soaked. Do not put them on a node you rely on.
+
+Prebuilt ESP32-S3 images are not published with releases yet. Build them (see
+[building.md](building.md#esp32-s3-toolchain)); they land in `fw-esp/out/`.
+
+### What you need
+
+- The toolchain from [building.md](building.md#esp32-s3-toolchain): `espflash` 4 or newer, and
+  `esptool` 5 or newer. `esptool` clears the chip's download-mode flag before every reset that xtask
+  makes, so a flashed or backed-up board starts its firmware instead of the ROM loader. The commands
+  stop early with an install hint if either tool is missing or too old.
+- Linux, with the board plugged in over USB.
+- The board's MAC address, for `--serial`.
+
+### Find the board
+
+`--serial` is required, and it is the board's MAC address, written `AA:BB:CC:DD:EE:FF` (12 hex
+digits without colons also work). xtask finds the board by that MAC in `/dev/serial/by-id`; it
+never picks a board for you, and never uses `/dev/ttyACMn`:
+
+```sh
+ls /dev/serial/by-id/
+# usb-Espressif_USB_JTAG_serial_debug_unit_AA:BB:CC:DD:EE:FF-if00
+```
+
+The MAC is the part between `unit_` and `-if00`. Before every job xtask asks the board what it is
+and stops, without writing, unless it is an ESP32-S3 with that MAC and the flash size of the board
+you named. Exactly one port may match the MAC.
+
+If no port shows up, the firmware on the board may not use the USB-Serial-JTAG port. A stock
+ZephCore XIAO companion uses the native USB port instead. **Hold the BOOT button while you plug the
+board in** (or send `start dfu` on its console). The ROM loader then shows the port, and you run the
+command again.
+
+### Flash
+
+```sh
+cargo xtask build xiaos3 repeater
+cargo xtask flash xiaos3 repeater --serial AA:BB:CC:DD:EE:FF
+```
+
+`flash` takes the ELF from `fw-esp/out/` and the partition table from `fw-esp/partitions/`, and
+`espflash` writes its own second-stage bootloader. To flash an ELF by path:
+`cargo xtask flash xiaos3 --image <elf> --serial <MAC>`. Before it writes, xtask checks that:
+
+- the file is an Xtensa ELF and its name starts with the board's prefix (`xiao_esp32s3_` or
+  `rak3112_`), so an image for the other board is refused;
+- the partition CSV puts the bond store and `/lfs` where the board's backup layout has them;
+- the board is the one `--serial` names (see above);
+- the node already runs an image of this layout, or you gave `--backup`.
+
+It ends with `flash ok`, and the node restarts into the new firmware.
+
+**A node that runs another image needs a backup.** If the node has no EmberMesh partition table, or
+its bond store and `/lfs` sit elsewhere, it runs a "foreign" image: stock ZephCore, Arduino
+MeshCore, an RNode, or a blank chip. Flashing would put a new layout over its data, so xtask
+refuses unless you pass `--backup <dir>`: a verified `cargo xtask backup` of that very node, taken
+with the firmware it runs now. xtask checks the backup against the node's MAC and against the
+partition table on the chip, so a backup of an earlier image is refused.
+
+```sh
+cargo xtask backup xiaos3 --serial AA:BB:CC:DD:EE:FF ~/em-backup/xiaos3
+cargo xtask flash xiaos3 repeater --serial AA:BB:CC:DD:EE:FF --backup ~/em-backup/xiaos3
+```
+
+Stock ZephCore keeps its identity, settings and contacts in the same `/lfs` window, so this flash
+keeps them, and you do not need `--erase-data`.
+
+**Start with fresh data: `--erase-data`.** `--erase-data` erases the bond store and `/lfs` (the
+node gets a new identity and no contacts) and then flashes. It needs `--backup`. Use it when the
+old firmware's bytes in those windows do not mount, for example the first install over Arduino
+MeshCore on the RAK3112; otherwise the node would run with read-only storage. Before it erases
+anything, xtask checks that the bond store and `/lfs` on the node are the same as in the backup. If
+they changed since, it stops and asks for a new backup. It erases only these two windows and
+nothing else, and reads them back to confirm.
+
+```sh
+cargo xtask flash rak3112 repeater --serial AA:BB:CC:DD:EE:FF --backup ~/em-backup/rak3112 --erase-data
+```
+
+If the flash fails after the erase, the error says so and names the backup. Put the data back with
+`cargo xtask restore <board> --serial <MAC> <dir> --data-only` once the node runs an image of this
+layout, or use `recover` for the whole flash.
+
+`--backup` and `--erase-data` are for ESP32-S3 boards only, and `--erase-data` without `--backup`
+is refused. Do not run `espflash erase-flash` yourself. xtask erases only in `recover` (the whole
+flash, after it has checked a backup) and in `--erase-data` (the two data windows).
+
+### Check
+
+Every role talks over the same USB-Serial-JTAG port: the console of a repeater, room server and
+sensor, the KISS frames of the modem, and the USB frames of the companion. The companion also runs
+BLE. Open the port and press Enter, then type `ver`:
+
+```text
+ver
+EmberMesh v1.18.0.1 (Build: 27 Nov 2026)
+```
+
+- With no program reading the port, the node drops its output. It never blocks.
+- A terminal that toggles DTR and RTS when it opens the port resets the chip. To avoid it with
+  pyserial, set `dtr = True` and `rts = False` before `open()`.
+- A reset by a flashing tool shows as `Unknown` in `get pwrmgt.bootreason`.
+
+A new node does not transmit until you set a radio preset. See [After flashing](#after-flashing).
+
+### Download mode and power-off
+
+- `start dfu` on the console (and `dfu` in the fault console) reboots the chip into the ROM
+  download mode. The node replies `OK - rebooting to ESP32 download mode`. It then stays there,
+  and does not run the firmware, until you press EN/RESET, power-cycle the board, or run a
+  `cargo xtask` flash or reset (xtask clears the flag first). It is the same need for a physical
+  reset as the nRF UF2 bootloader has.
+- `poweroff` is deep sleep. The XIAO wakes on its user button. The RAK3112 has no button, so it
+  needs EN/RESET or a power cycle to wake.
+
+## ESP32-S3 backup, restore and recover
+
+```text
+cargo xtask backup  <board> --serial <MAC> <dir>
+cargo xtask restore <board> --serial <MAC> <dir> [--data-only] [--safety-backup <dir>] [--clone-identity]
+cargo xtask recover <board> --serial <MAC> <dir> [--clone-identity]
+```
+
+`<board>` is `xiaos3` (or `xiao-esp32s3`) or `rak3112`. `--serial` is the MAC, as in
+[Find the board](#find-the-board). The tools reach the chip through `espflash`, so they work while
+the firmware runs, and need no `maint` image. Stop any serial monitor first. `--app`, `--image`,
+`--stock-hex` and `--allow-unknown-bootloader` are refused here: they belong to other chips.
+
+### Back up
+
+Run it while the board runs the firmware you want to keep, for example stock ZephCore:
+
+```sh
+cargo xtask backup xiaos3 --serial AA:BB:CC:DD:EE:FF ~/em-backup/xiaos3
+```
+
+xtask checks the board, reads the whole flash twice, and keeps the data only if the two reads are
+identical. A read of the 8 MB XIAO flash takes about 28 seconds, so a backup takes about a minute.
+The 16 MB RAK3112 reads twice as much. It writes the files, with `.crc` last, resets the board, and ends with
+`backup ok: <dir>`.
+
+| File | What |
+|---|---|
+| `full.bin` | The whole flash (8 MB on the XIAO, 16 MB on the RAK3112): bootloader, partition table, app and data |
+| `bond.bin` | The bond store (16 KiB), cut from `full.bin` |
+| `lfs.bin` | The `/lfs` volume (384 KiB): identity, prefs, contacts, channels. Cut from `full.bin` |
+| `board.txt` | The board, the chip, and `device=` (the node's MAC, 12 hex digits) |
+| `.crc` | SHA-256 and size of each file |
+
+The files are mode 600 and the directory mode 700, because they hold the node's private key. The
+directory must be new or empty, and outside a git work tree or ignored by git. If `git` is not
+installed xtask cannot tell, and stops unless `EMBERMESH_ALLOW_NO_GIT=1` is set. Do not commit the
+backup.
+
+### Restore
+
+`restore` puts a backup back on the same node:
+
+```sh
+cargo xtask restore xiaos3 --serial AA:BB:CC:DD:EE:FF ~/em-backup/xiaos3
+```
+
+In order, it:
+
+1. verifies a private copy of the backup (manifest, `board.txt`, and that `full.bin` agrees with
+   `bond.bin` and `lfs.bin`). Nothing touches the board before this passes;
+2. takes a safety backup of the board as it is now into `<dir>.before-<UTC>` next to the backup, or
+   into `--safety-backup <dir>`. If this fails, nothing is changed;
+3. writes `full.bin` at address 0 and reads it back, comparing SHA-256;
+4. resets the board.
+
+The board then runs the firmware that was in the backup, with its data. This is how you go back to
+stock ZephCore (see [migrating-from-zephcore.md](migrating-from-zephcore.md#go-back-to-zephcore)).
+
+`--data-only` writes only `bond.bin` and then `lfs.bin`, and keeps the app that runs now. It checks
+the partition table on the chip first and refuses if the node runs a foreign layout, because the
+backup's windows would then not be this node's bond store and `/lfs`. Use a full restore or
+`recover` in that case. The safety backup is taken first either way.
+
+If a write does not read back, `restore` stops and says so. Run the same command again to finish.
+The board as it was is in the safety backup.
+
+Restore also stops, with nothing written, when:
+
+- the backup does not verify, has no `board.txt`, names another board, or lacks `full.bin` (or, for
+  `--data-only`, `bond.bin` or `lfs.bin`);
+- the backup was read from another node. A backup holds one node's identity, so restoring it on a
+  different node would give two nodes the same key. Add `--clone-identity` only if you mean that;
+- the safety directory is not empty or is in a git work tree.
+
+### Recover
+
+`recover` is for a node that does not work:
+
+```sh
+cargo xtask recover xiaos3 --serial AA:BB:CC:DD:EE:FF ~/em-backup/xiaos3
+```
+
+It erases the whole flash, writes `full.bin`, reads all of it back and compares, then resets. It
+is the only command that erases the whole flash. For a backup of the same node it takes no safety
+backup, so run `backup` first if the board still answers. With `--clone-identity`, a backup of
+another node is accepted and the board is backed up first, as in `restore`. If the board does not answer, hold
+BOOT while you plug it in, then run the command.
+
+### If a command stops
+
+After a refusal or a failure, xtask resets the board so the firmware runs again. If the message
+says the board was left in its ROM loader, or that the reset failed, press EN/RESET or unplug it
+and plug it in again. A read, write or erase that overruns its time limit is stopped.
 
 ## After flashing
 

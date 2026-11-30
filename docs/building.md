@@ -13,6 +13,9 @@ prebuilt image, go to [flashing.md](flashing.md).
 | `clang` | firmware images | The firmware links littlefs (C code). `vendor/cshim/clang-thumb` wraps clang with shim headers because no ARM libc is installed. |
 | `python3` | `cargo xtask` | Runs `uf2conv.py`, `check_uf2.py` and, for nRF54L15, `elf-guard.py`. |
 | `bash` | the `tools/nrf54-*.sh` fallback scripts | Not needed by `cargo xtask`. |
+| `espup` and its Espressif Rust toolchain (Rust 1.97) | ESP32-S3 images | See [ESP32-S3 toolchain](#esp32-s3-toolchain). Skip it with `--no-esp`. |
+| `espflash` 4 or newer | ESP32-S3 images, flash, backup, restore, recover | `cargo install espflash --locked` |
+| `esptool` 5 or newer | ESP32-S3 flash, backup, restore, recover | `pipx install esptool`. Not needed to build. |
 
 ### Directory layout
 
@@ -28,17 +31,48 @@ paths, so keep this layout:
 MeshCore's `uf2conv.py` is vendored in `vendor/meshcore/` (see its `UPSTREAM` file), so no
 upstream checkout is needed. To use another copy set `UF2CONV=/path/to/uf2conv.py`.
 
-## Two toolchains
+## Three toolchains
 
 | Where you run `cargo` | Toolchain | Why |
 |---|---|---|
 | `embermesh/` (the workspace: `embermesh`, `em-radio`, `em-app`, `em-host`) | stable | Host code, simulator and tests need no nightly features. |
 | `embermesh/fw-nrf/` | pinned nightly | Size flags that only nightly has. |
+| `embermesh/fw-esp/` | `esp` (Espressif Rust 1.97, from `espup`) | The Xtensa target of the ESP32-S3 exists only there. |
 
 rustup chooses the toolchain from the directory you are in, so run firmware commands from `fw-nrf/`
-and host commands from the repo root. `fw-nrf` is its own workspace and is excluded from the root
-one, and `fw-nrf/.cargo/config.toml` sets the thumb target, so a host `cargo test` run from
-`fw-nrf/` does not work. Run host tests from the root (see [Host tests](#host-tests)).
+or `fw-esp/` and host commands from the repo root. `fw-nrf` and `fw-esp` are their own workspaces and
+are excluded from the root one. Their `.cargo/config.toml` files set the firmware target, so a host
+`cargo test` run from either directory does not work. Run host tests from the root (see
+[Host tests](#host-tests)).
+
+### ESP32-S3 toolchain
+
+Install once:
+
+```sh
+cargo install espup --locked
+espup install --targets esp32s3 --toolchain-version 1.97.0.0
+cargo install espflash --locked
+pipx install esptool
+```
+
+`espup` writes `~/export-esp.sh`, which sets `LIBCLANG_PATH` and puts the Xtensa compiler on
+`PATH`. You do not have to `source` it for `cargo xtask`: xtask reads the file itself (it does not
+run it). It reads the file only if it is a regular file that you own and that group and others
+cannot write. `espup` may create it group-writable, so run:
+
+```sh
+chmod go-w ~/export-esp.sh
+```
+
+If you already sourced it, xtask uses your environment. Sourcing it is harmless for the nRF
+builds too: xtask removes `LIBCLANG_PATH` and the Espressif directories from `PATH` before it runs
+cargo in `fw-nrf`, because that `libclang` breaks the nRF radio crates. Your own commands, such as
+a plain `cargo build` in `fw-nrf`, do not get this clean-up.
+
+`cargo xtask` stops with a message if the `esp` toolchain is missing or is not Rust 1.97, or if
+`espflash` is missing. `cargo xtask build all --no-esp` leaves the ESP32-S3 images out and does not
+look for these tools.
 
 Release firmware builds use these nightly-only options (debug builds do not):
 
@@ -70,6 +104,7 @@ This builds every shipped image, one `cargo build --release` per image, and writ
 |---|---|---|
 | nRF52840 | `<name>.elf`, `<name>.bin`, `<name>.uf2` | Copy the `.uf2` to the bootloader drive |
 | nRF54L15 | `<name>.elf`, `<name>.hex` (no UF2) | `cargo xtask flash` (or `tools/nrf54-flash.sh`) over SWD |
+| ESP32-S3 | `<name>.elf`, `<name>.bin`, `<name>-merged.bin`, in `fw-esp/out/` | `cargo xtask flash` over USB |
 
 nRF52840 images (17):
 
@@ -85,6 +120,20 @@ The app starts at address 0. Do not flash the `-dev` copies on a node you use: t
 `uart-companion`, `debug-awake`, `rtt` and `hang-test` (the `hang` and `panic` console commands), and the
 companion keeps its log records at the DEBUG level, for hardware testing (log over RTT: [`rtt.md`](rtt.md)).
 
+ESP32-S3 images (9, built last):
+
+| Board | Images | Status |
+|---|---|---|
+| Seeed XIAO ESP32-S3 + Wio-SX1262 (8 MB) | `xiao_esp32s3_{companion,repeater,room_server,sensor,kiss}` | The release board. |
+| RAK3112 (the ESP32-S3 module on the RAK3312 core, 16 MB) | `rak3112_{repeater,room_server,sensor,kiss}` | Development and test only. Built, never released, until it has been soaked. No companion image. |
+
+`xtask` flashes the `.elf` (see [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112)).
+`<name>.bin` is the app image that the size gate measures. `<name>-merged.bin` is the bootloader,
+partition table and app in one file for a blank chip at address 0. Its use by hand is not covered
+here. The ESP32-S3 images have no size target yet: only the fail limit (1816 KiB, the app
+partition of the XIAO) applies. The build also fails if an ELF contains the text `fault test`,
+which marks the bench-only `fault-test` feature, and writes no files for it.
+
 The app base is the first address the bootloader hands to the app. It depends on the board's
 SoftDevice layout (S140 v7 on the XIAO, v6.1.1 on the others), so an image only fits the boards of
 its own row. `cargo xtask` checks every image: it must start at its base and end below `0xD0000` on
@@ -97,17 +146,19 @@ nRF52840 (below `0x14A000` on nRF54L15).
 | `cargo xtask build all [options]` | Every shipped image, as above. |
 | `cargo xtask build <board> <role> [--dev]` | One image. `--dev` is the nRF54L15 `-dev` variant. |
 | `cargo xtask list` | The table: board, role, binary, chip, base, size target, shipped or debug-only, features. |
-| `cargo xtask flash <board> <role> [--dev] [--serial <SERIAL>]` | Flash one built image (see below). |
+| `cargo xtask flash <board> <role> [--dev] [--serial <SERIAL>] [--backup <dir>] [--erase-data]` | Flash one built image (see below). `--backup` and `--erase-data` are for the ESP32-S3 boards. |
 
 Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `rak3401-1w` (`rak`), `lilygo-techo` (`techo`),
-`xiao-nrf54l15` (`xiao54`). Roles: `companion`, `repeater`, `room-server`, `sensor`, `kiss`, and the
+`xiao-nrf54l15` (`xiao54`), `xiao-esp32s3` (`xiaos3`), `rak3112`. Roles: `companion`, `repeater`, `room-server`, `sensor`, `kiss`, and the
 debug-only `bringup` and `p256-selftest`.
 
 `flash` on an nRF52840 board finds the board by its USB serial (under `/dev/serial/by-id`), does the
 1200-baud touch, waits for its UF2 drive (`/dev/disk/by-id/usb-Adafruit_nRF_UF2_<SERIAL>-0:0`), checks
 the drive reports the same serial, mounts it with `udisksctl` if needed and copies the UF2. It writes
 nothing else. `--serial` is required (without it the command lists the attached serials and ports and stops), because the board type cannot be read from USB and several boards share one flash base. A port that does not reappear after the flash is only a warning. On the nRF54L15
-it runs `elf-guard.py` on a private copy of the ELF and flashes that copy over SWD with `probe-rs` (`--serial` is then the probe, `VID:PID:SERIAL`); `cargo xtask flash xiao54 --image <elf>` does the same for any ELF.
+it runs `elf-guard.py` on a private copy of the ELF and flashes that copy over SWD with `probe-rs` (`--serial` is then the probe, `VID:PID:SERIAL`); `cargo xtask flash xiao54 --image <elf>` does the same for any ELF. On the ESP32-S3 boards
+`--serial` is the board's MAC address and is required; see
+[flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112).
 
 ### Options
 
@@ -122,9 +173,12 @@ Set these as environment variables or arguments:
 | `--bringup` | With `build all`, also build the dev-only `bringup` image (XIAO layout). Never shipped. |
 | `--p256-selftest` | Also build `p256_selftest`, which runs the P-256 known-answer test on a Heltec T1. Never shipped. |
 | `--bringup-nrf54`, `--p256-selftest-nrf54` | The same two dev images for the nRF54L15 (`bringup_nrf54-dev`, `p256_selftest-dev`). |
+| `--no-esp` | With `build all`, leave out the ESP32-S3 images. It prints how many it skipped, and needs no Espressif tools. |
 | `--target-kib N`, `--fail-kib N` | Replace the warn target and the fail gate of every image built (to test the gates). |
+| `EMBERMESH_ALLOW_NO_GIT=1` | For `backup`, `restore` and `recover`: accept a backup directory when `git` is not installed. `NRF54_ALLOW_NO_GIT` still works when this one is unset. |
 
-Any other argument stops the command with `unknown option`.
+Any other argument stops the command with `unknown option`. `--no-esp` with a single image
+(`build <board> <role>`) is an error.
 
 Example: build only the XIAO repeater, with an explicit `uf2conv.py`:
 
@@ -133,8 +187,8 @@ UF2CONV=$HOME/src/uf2conv/uf2conv.py \
 ONLY="xiao_nrf52840_repeater" cargo xtask build all
 ```
 
-`build all` always builds the nRF54L15 images after the nRF52840 ones. `ONLY` filters both, so a name
-from one chip builds nothing for the other.
+`build all` always builds the nRF54L15 images after the nRF52840 ones, and the ESP32-S3 images last.
+`ONLY` filters all of them, so a name from one chip builds nothing for the others.
 
 ### Size gates
 
@@ -190,6 +244,23 @@ other shipped roles); nothing else adds features. To change what an image carrie
 The nRF52-only features (`display`, `epd`, `gps`, `button-debug`, `off-after-unplug`, `qspi`,
 `dev-stats`) are compile errors with `nrf54l15`.
 
+### ESP32-S3 features (`fw-esp`)
+
+`cargo xtask` also picks these. `esp32s3` is the chip feature; the board comes from the binary.
+
+| Feature | What it does | In shipped images |
+|---|---|---|
+| `esp32s3` | The chip. Default. | all |
+| `stack-logs`, `quiet-logs`, `info-logs`, `verbose-logs` | The same log sets as on nRF (companions `quiet-logs`; other roles `stack-logs,info-logs`; `VERBOSE=1` gives `verbose-logs`). | by role |
+| `dev-stats` | Logs heap use and dropped USB chunks every 60 s. A companion with it uses its USB port as a console and works over BLE only. | never |
+| `fault-test` | Every boot panics until the fault console runs. | never |
+| `bringup-rak3112` | `bringup_esp` blinks the RAK3112 TX LED. | never |
+| `radio-test` | Needed by the `radio_test_esp` bin, which also needs `EM_TEST_RADIO` (the test channel, which you supply). | never |
+
+`dev-stats` and `fault-test` are bench features. `cargo xtask` never sets them, and the build
+refuses an ELF that holds the `fault-test` text. Dev-only bins `bringup_esp`, `chiptest_esp` and
+`radio_test_esp` are never shipped.
+
 ### Building one image by hand
 
 `cargo xtask build` runs this for each image. For the XIAO repeater:
@@ -211,13 +282,18 @@ Run from the repo root, on stable:
 ```sh
 cargo test --locked --workspace
 cargo test --locked --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu
+cargo test --locked --manifest-path fw-esp/host-tests/Cargo.toml
 ```
 
 The first covers the CLI, roles and storage logic, with the host simulator (`em-host`) and
 `em-conformance`, which replays the golden vectors of `ember-meshcore` into the roles (it reads
 `../ember-meshcore/vectors`). The second
 covers the hardware-free logic in `fw-nrf/src/pure` (panic marker, reset text, battery maths, flash
-windows). CI also runs `cargo fmt --all --check` and
+windows). The third covers the hardware-free logic of `fw-esp` (`fw-esp/src/pure`) and checks the
+partition tables in `fw-esp/partitions/`. Run it from the root, not from `fw-esp`. The ESP32-S3
+firmware itself is checked inside `fw-esp`, with the Espressif toolchain ready:
+`cargo fmt --check`, `cargo clippy --locked --release --bins -- -D warnings` and
+`cargo build --locked --release`. CI also runs `cargo fmt --all --check` and
 `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` on the workspace,
 and, in `fw-nrf`, `cargo clippy --locked --lib --bins -- -D warnings` once per chip. `fw-nrf` has no
 `--all-targets` or `--all-features` run: its lib and bins have no test targets (they only build for
