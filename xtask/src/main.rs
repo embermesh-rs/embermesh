@@ -7,6 +7,7 @@ mod cli;
 mod elf;
 mod flash;
 mod image;
+mod nrf54;
 mod table;
 
 use std::fmt;
@@ -211,6 +212,7 @@ fn dispatch() -> Result<()> {
         cli::Command::List => write_text(std::io::stdout().lock(), &list_text())?,
         cli::Command::Build(args) => build(&args)?,
         cli::Command::Flash(args) => flash::flash(&root(), &args)?,
+        cli::Command::Nrf54(cmd) => nrf54::run(&root(), &cmd)?,
     }
     Ok(())
 }

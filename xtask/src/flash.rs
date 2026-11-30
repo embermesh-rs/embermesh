@@ -121,7 +121,7 @@ fn cdc_path(serial: &str) -> Option<PathBuf> {
 }
 
 /// Runs `cmd`, killing it if it has not exited within `secs`.
-fn run_bounded(cmd: &mut Command, secs: u64) -> Result<()> {
+pub(crate) fn run_bounded(cmd: &mut Command, secs: u64) -> Result<()> {
     let mut child = cmd.spawn()?;
     let end = Instant::now() + Duration::from_secs(secs);
     loop {

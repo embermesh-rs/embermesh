@@ -11,6 +11,10 @@ usage: cargo xtask <command>
             [--target-kib N] [--fail-kib N]
   list
   flash <board> <role> [--dev] [--serial <SERIAL>]
+  nrf54 backup <dir>
+  nrf54 flash <elf> | <board> <role> [--dev]
+  nrf54 restore <backup-dir>
+  nrf54 recover --backup <dir> [--restore-full | --stock-hex]
 
 boards: xiao-nrf52840 (xiao), heltec-t1 (t1), rak3401-1w (rak), lilygo-techo (techo),
         xiao-nrf54l15 (xiao54)
@@ -22,7 +26,10 @@ hang-test; a companion also keeps its logs at DEBUG, as with VERBOSE=1).
 --target-kib and --fail-kib replace the warn and fail size gates of every image built.
 Environment: ONLY=\"bin ...\" (build all), VERBOSE=1, UF2CONV=<path>, SOURCE_DATE_EPOCH.
 flash: nRF52840 boards need --serial; for the nRF54L15 --serial is an optional probe selector
-VID:PID:SERIAL.";
+VID:PID:SERIAL.
+nrf54: SWD tools for the nRF54L15 (ports of fw-nrf/tools/nrf54-*.sh). The probe is NRF54_PROBE
+(VID:PID:SERIAL). `recover` erases the whole chip, so run `backup` first; `restore` puts the
+backup's full.bin back without an erase.";
 
 /// A parsed command line.
 #[derive(Debug, PartialEq, Eq)]
@@ -33,6 +40,8 @@ pub enum Command {
     List,
     /// Flash one image.
     Flash(FlashArgs),
+    /// Back up, flash, restore or recover an nRF54L15 over SWD.
+    Nrf54(crate::nrf54::args::Nrf54Command),
     /// Print usage.
     Help,
 }
@@ -70,7 +79,7 @@ pub struct FlashArgs {
     pub serial: Option<String>,
 }
 
-fn image_for(board: &str, role: &str) -> Result<&'static Image, String> {
+pub(crate) fn image_for(board: &str, role: &str) -> Result<&'static Image, String> {
     let b = Board::parse(board).ok_or_else(|| format!("unknown board `{board}`"))?;
     let r = Role::parse(role).ok_or_else(|| format!("unknown role `{role}`"))?;
     table::find(b, r).ok_or_else(|| format!("{b} has no {r} image (see `cargo xtask list`)"))
@@ -109,6 +118,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
         },
         "build" => parse_build(it),
         "flash" => parse_flash(it),
+        "nrf54" => crate::nrf54::args::parse(it).map(Command::Nrf54),
         other => Err(format!("unknown command `{other}`")),
     }
 }
