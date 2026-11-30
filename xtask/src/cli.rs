@@ -22,7 +22,7 @@ usage: cargo xtask <command>
 
 boards: xiao-nrf52840 (xiao), heltec-t1 (t1), rak3401-1w (rak), lilygo-techo (techo),
         xiao-nrf54l15 (xiao54), xiao-esp32s3 (xiaos3), rak3112
-roles:  companion repeater room-server sensor kiss maint bringup p256-selftest
+roles:  companion repeater room-server sensor kiss observer maint bringup p256-selftest
 
 build writes fw-nrf/out/<bin>.{elf,bin,uf2} (nRF52840) or <bin>.{elf,hex} (nRF54L15), and
 fw-esp/out/<bin>.{elf,bin} and <bin>-merged.bin (ESP32-S3; needs the Espressif toolchain, see

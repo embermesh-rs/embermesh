@@ -947,6 +947,13 @@ mod tests {
             feats(Board::Rak3112, Role::Kiss, false, true),
             "esp32s3,verbose-logs,stack-logs"
         );
+        // The observer keeps the server log set and adds the network side.
+        for b in [Board::XiaoEsp32s3, Board::Rak3112] {
+            assert_eq!(
+                feats(b, Role::Observer, false, false),
+                "esp32s3,wifi,stack-logs,info-logs"
+            );
+        }
         let fw = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fw-esp");
         if fw.join("partitions").is_dir() {
             for b in [Board::XiaoEsp32s3, Board::Rak3112] {

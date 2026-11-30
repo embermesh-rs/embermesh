@@ -143,7 +143,7 @@ impl fmt::Display for Board {
     }
 }
 
-/// What an image does. The first five are shipped roles; `Maint` is a tool image; the last two
+/// What an image does. The first six are shipped roles; `Maint` is a tool image; the last two
 /// are bring-up tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
@@ -157,6 +157,9 @@ pub enum Role {
     Sensor,
     /// KISS modem.
     Kiss,
+    /// Observer: receives only and publishes every packet over WiFi to an MQTT broker
+    /// (ESP32-S3 only).
+    Observer,
     /// The backup and restore server: a tool image flashed in place of a node, never a node.
     Maint,
     /// Hardware bring-up image.
@@ -166,12 +169,13 @@ pub enum Role {
 }
 
 impl Role {
-    const ALL: [Role; 8] = [
+    const ALL: [Role; 9] = [
         Role::Companion,
         Role::Repeater,
         Role::RoomServer,
         Role::Sensor,
         Role::Kiss,
+        Role::Observer,
         Role::Maint,
         Role::Bringup,
         Role::P256Selftest,
@@ -185,6 +189,7 @@ impl Role {
             Role::RoomServer => "room-server",
             Role::Sensor => "sensor",
             Role::Kiss => "kiss",
+            Role::Observer => "observer",
             Role::Maint => "maint",
             Role::Bringup => "bringup",
             Role::P256Selftest => "p256-selftest",
@@ -224,7 +229,7 @@ impl fmt::Display for Role {
     }
 }
 
-/// A per-board `fw-nrf` Cargo feature. This table is the only place that chooses them; `xtask` adds
+/// A per-image `fw-nrf` or `fw-esp` Cargo feature. This table is the only place that chooses them; `xtask` adds
 /// the chip and log features (see `image::features`) and nothing else. `off-after-unplug` is a
 /// bench feature that no row uses; add a variant here if a row ever needs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -239,10 +244,12 @@ pub enum Feature {
     Gps,
     /// On-target P-256 known-answer test.
     P256Selftest,
+    /// The WiFi station, TCP/IP, SNTP and TLS of `fw-esp` (the observer images).
+    Wifi,
 }
 
 impl Feature {
-    /// The `fw-nrf` Cargo feature name.
+    /// The `fw-nrf` (or, for [`Feature::Wifi`], `fw-esp`) Cargo feature name.
     pub const fn name(self) -> &'static str {
         match self {
             Feature::Qspi => "qspi",
@@ -250,6 +257,7 @@ impl Feature {
             Feature::Epd => "epd",
             Feature::Gps => "gps",
             Feature::P256Selftest => "p256-selftest",
+            Feature::Wifi => "wifi",
         }
     }
 }
@@ -306,8 +314,12 @@ const fn img(
         base,
         target_kib,
         shipped: !role.is_dev() && !role.is_tool(),
-        // RAK3112 images are dev and test only until they have been soaked.
-        release: !role.is_dev() && !role.is_tool() && !matches!(board, Board::Rak3112),
+        // RAK3112 images are dev and test only until they have been soaked; so are the observer
+        // images until `OBSERVER_RELEASED`.
+        release: !role.is_dev()
+            && !role.is_tool()
+            && !matches!(board, Board::Rak3112)
+            && (OBSERVER_RELEASED || !matches!(role, Role::Observer)),
     }
 }
 
@@ -320,14 +332,21 @@ const ESP_BASE: u32 = 0x10000;
 const ESP_COMPANION_TARGET: u32 = 800;
 /// Warn target (KiB) of the other ESP32-S3 roles: the first full builds are 284 to 419 KiB.
 const ESP_TARGET: u32 = 424;
+/// Warn target (KiB) of the ESP32-S3 observers: the first full builds are 1171 KiB (XIAO and
+/// RAK3112). The WiFi driver blobs, the TCP/IP stack and MbedTLS dominate them. ZephCore ships no
+/// XIAO ESP32-S3 observer; its companion there is about 778 KiB.
+const ESP_OBSERVER_TARGET: u32 = 1176;
+/// Whether the observer images go into the release assets. They are built and tested, but not
+/// released until they have passed the hardware tests and a 24 h soak.
+const OBSERVER_RELEASED: bool = false;
 
 use Board::{HeltecT1, Rak3112, Rak3401, Techo, Xiao, Xiao54, XiaoEsp32s3};
-use Role::{Bringup, Companion, Kiss, Maint, P256Selftest, Repeater, RoomServer, Sensor};
+use Role::{Bringup, Companion, Kiss, Maint, Observer, P256Selftest, Repeater, RoomServer, Sensor};
 
 const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::Epd, Feature::Gps];
 
 /// Every image, in build order. Each image is its own cargo invocation.
-pub const IMAGES: [Image; 39] = [
+pub const IMAGES: [Image; 41] = [
     img(
         Xiao,
         Repeater,
@@ -541,6 +560,14 @@ pub const IMAGES: [Image; 39] = [
         ESP_TARGET,
     ),
     img(
+        XiaoEsp32s3,
+        Observer,
+        "xiao_esp32s3_observer",
+        &[Feature::Wifi],
+        ESP_BASE,
+        ESP_OBSERVER_TARGET,
+    ),
+    img(
         Rak3112,
         Repeater,
         "rak3112_repeater",
@@ -558,6 +585,14 @@ pub const IMAGES: [Image; 39] = [
     ),
     img(Rak3112, Sensor, "rak3112_sensor", &[], ESP_BASE, ESP_TARGET),
     img(Rak3112, Kiss, "rak3112_kiss", &[], ESP_BASE, ESP_TARGET),
+    img(
+        Rak3112,
+        Observer,
+        "rak3112_observer",
+        &[Feature::Wifi],
+        ESP_BASE,
+        ESP_OBSERVER_TARGET,
+    ),
 ];
 
 /// Finds the image for a board and role.
@@ -600,7 +635,7 @@ mod tests {
                 count(Chip::Nrf54l15),
                 count(Chip::Esp32s3)
             ),
-            (17, 5, 9)
+            (17, 5, 11)
         );
     }
 
@@ -669,7 +704,9 @@ mod tests {
                 if i.chip == Chip::Nrf54l15 {
                     assert_eq!(*f, Feature::P256Selftest, "{} has {f}", i.bin);
                 }
-                assert_ne!(i.chip, Chip::Esp32s3, "{} has {f}", i.bin);
+                if i.chip == Chip::Esp32s3 {
+                    assert_eq!(*f, Feature::Wifi, "{} has {f}", i.bin);
+                }
                 if i.shipped {
                     assert_ne!(*f, Feature::P256Selftest, "{}", i.bin);
                 }
@@ -680,6 +717,16 @@ mod tests {
                 "{}",
                 i.bin
             );
+            // WiFi exactly on the observer, which exists only on the ESP32-S3.
+            assert_eq!(
+                i.features.contains(&Feature::Wifi),
+                i.role == Role::Observer,
+                "{}",
+                i.bin
+            );
+            if i.role == Role::Observer {
+                assert_eq!(i.chip, Chip::Esp32s3, "{}", i.bin);
+            }
         }
     }
 
@@ -728,6 +775,7 @@ mod tests {
                 Role::Kiss => 240,
                 Role::Maint => 48,
                 Role::Bringup | Role::P256Selftest => 0,
+                Role::Observer => unreachable!("{} is an nRF observer", i.bin),
             };
             assert_eq!(i.target_kib, want, "{}", i.bin);
         }
@@ -752,6 +800,7 @@ mod tests {
                 Role::Kiss => (240, 64),
                 Role::Maint => (48, 64),
                 Role::Bringup | Role::P256Selftest => (0, 0),
+                Role::Observer => unreachable!("{} is an nRF observer", i.bin),
             };
             let target = match i.bin {
                 "heltec_t1_companion" | "lilygo_techo_companion" => 600,
@@ -788,24 +837,51 @@ mod tests {
     #[test]
     fn esp32s3_rows_and_the_release_set() {
         let esp: Vec<_> = IMAGES.iter().filter(|i| i.chip == Chip::Esp32s3).collect();
-        assert_eq!(esp.len(), 9);
+        assert_eq!(esp.len(), 11);
         for i in &esp {
-            assert!(
-                i.shipped && i.base == 0x10000 && i.features.is_empty(),
-                "{}",
-                i.bin
-            );
+            assert!(i.shipped && i.base == 0x10000, "{}", i.bin);
+            let want: &[Feature] = if i.role == Role::Observer {
+                &[Feature::Wifi]
+            } else {
+                &[]
+            };
+            assert_eq!(i.features, want, "{}", i.bin);
             assert_eq!(i.stem(false), i.bin);
             assert!(!i.dev_only());
         }
-        // Only the XIAO ESP32-S3 images are released; the RAK3112 has no companion.
+        // Only the XIAO ESP32-S3 images are released, the observer not before
+        // `OBSERVER_RELEASED`; the RAK3112 has no companion.
         let released: Vec<_> = esp.iter().filter(|i| i.release).map(|i| i.board).collect();
-        assert_eq!(released, [Board::XiaoEsp32s3; 5]);
+        assert_eq!(
+            released.len(),
+            if OBSERVER_RELEASED { 6 } else { 5 },
+            "{released:?}"
+        );
+        assert!(released.iter().all(|&b| b == Board::XiaoEsp32s3));
         assert!(find(Board::Rak3112, Role::Companion).is_none());
         assert_eq!(
             find(Board::Rak3112, Role::Kiss).map(|i| i.release),
             Some(false)
         );
+        // The observer: one row per ESP32-S3 board, never on the RAK3112's release list.
+        let xo = find(Board::XiaoEsp32s3, Role::Observer).unwrap();
+        assert_eq!(
+            (xo.bin, xo.release),
+            ("xiao_esp32s3_observer", OBSERVER_RELEASED)
+        );
+        let ro = find(Board::Rak3112, Role::Observer).unwrap();
+        assert_eq!((ro.bin, ro.release), ("rak3112_observer", false));
+        assert!(xo.target_kib > ESP_TARGET && xo.target_kib == ro.target_kib);
+        assert_eq!(Role::Observer.min_free_kib(), 64);
+        for b in [
+            Board::Xiao,
+            Board::HeltecT1,
+            Board::Rak3401,
+            Board::Techo,
+            Board::Xiao54,
+        ] {
+            assert!(find(b, Role::Observer).is_none(), "{b}");
+        }
         // Every nRF image is released exactly when it is shipped.
         for i in IMAGES.iter().filter(|i| i.chip != Chip::Esp32s3) {
             assert_eq!(i.release, i.shipped, "{}", i.bin);
@@ -816,10 +892,23 @@ mod tests {
     }
 
     #[test]
+    fn the_usage_lists_every_role() {
+        let line = crate::cli::USAGE
+            .lines()
+            .find(|l| l.starts_with("roles:"))
+            .unwrap();
+        let listed: Vec<_> = line["roles:".len()..].split_whitespace().collect();
+        let all: Vec<_> = Role::ALL.iter().map(|r| r.name()).collect();
+        assert_eq!(listed, all);
+    }
+
+    #[test]
     fn role_names_parse_with_either_separator() {
         assert_eq!(Role::parse("room_server"), Some(Role::RoomServer));
         assert_eq!(Role::parse("room-server"), Some(Role::RoomServer));
         assert_eq!(Role::parse("p256_selftest"), Some(Role::P256Selftest));
+        assert_eq!(Role::parse("observer"), Some(Role::Observer));
+        assert_eq!(Feature::Wifi.name(), "wifi");
         assert_eq!(Role::parse("nope"), None);
     }
 
