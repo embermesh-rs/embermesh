@@ -328,7 +328,7 @@ mod tests {
     fn listing_match_is_exact() {
         let listing = "The following debug probes were found:\n\
             [0]: Test XIAO CMSIS-DAP -- 2886:0066-1:0123ABCD (CMSIS-DAP)\n\
-            [1]: ESP JTAG -- 303a:1001:3C:DC:75:6F:93:E4 (EspJtag)\n";
+            [1]: ESP JTAG -- 303a:1001:00:11:22:33:44:55 (EspJtag)\n";
         assert_eq!(count_matching(listing, P), 1);
         assert_eq!(count_matching(listing, "2886:0066:0123ABCE"), 0);
         // A longer serial, a longer product id and a different case are different probes.
