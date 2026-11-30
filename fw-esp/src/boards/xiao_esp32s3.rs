@@ -19,7 +19,7 @@ use heapless::Vec;
 
 use crate::board::{BoardDef, BoardParts, BoardSpec, Leds, LoraPins, set_leds_active_high};
 use crate::chip::{ChipParts, chip_parts};
-use crate::pure::partition::{XIAO_ESP32S3_BONDS, XIAO_ESP32S3_LFS};
+use crate::pure::partition::{XIAO_ESP32S3_BONDS, XIAO_ESP32S3_LFS, XIAO_ESP32S3_OTA};
 
 /// The XIAO ESP32-S3 with the Wio-SX1262.
 #[derive(Debug)]
@@ -28,6 +28,7 @@ pub struct XiaoEsp32s3;
 /// The board's description.
 pub const SPEC: BoardSpec = BoardSpec {
     name: "xiao_esp32s3",
+    board_name: embermesh::ota_image::BOARD_XIAO_ESP32S3,
     // ZephCore `board.conf`: CONFIG_ZEPHCORE_BOARD_NAME.
     manufacturer: "XIAO ESP32-S3",
     lora: LoraHwCaps {
@@ -52,6 +53,7 @@ pub const SPEC: BoardSpec = BoardSpec {
     flash_size: 0x80_0000,
     bonds: XIAO_ESP32S3_BONDS,
     lfs: XIAO_ESP32S3_LFS,
+    ota: Some(XIAO_ESP32S3_OTA),
     lora_nreset: 42,
     // No switched rail: power-off only holds the LoRa NRESET low.
     off_pins: &[],

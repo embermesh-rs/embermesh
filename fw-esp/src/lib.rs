@@ -8,13 +8,24 @@
 //!
 //! The entry point of [`firmware!`] sets up the heap, then [`early_init`]: (1) the HAL, the reset
 //! reason and the unclean-boot marker, the board (rails and LEDs parked), the logger; then the
-//! esp-rtos scheduler and the thread executor, which runs [`run`]: (2) the fault console after
+//! esp-rtos scheduler and the thread executor, which runs [`run`]: (2) the flash windows and the
+//! OTA boot check (a new image that keeps crashing is reverted), then the fault console after
 //! repeated unclean boots, (3) the USB-Serial-JTAG link and the watchdog (fed by the boot steps
-//! from here on), (4) the entropy source and its confirmation, (5) the flash windows and the
-//! stores, (6) the radio, (7) the retained wall clock, (8) the role boot, (9) the radio service on
-//! its interrupt executor, (10) BLE (companion) or the network (observer, feature `wifi`), (11)
-//! the board task (takes the watchdog over, gated on the mesh loop; healthy-run mark) and the LED
-//! task, (12) the mesh loop.
+//! from here on), (4) the entropy source and its confirmation, (5) the stores, (6) the radio, (7)
+//! the retained wall clock, (8) the role boot, (9) the radio service on its interrupt executor,
+//! (10) BLE (companion), the OTA hotspot (companion, repeater, room server in their OTA mode,
+//! feature `ota`) or the network (observer, feature `wifi`), (11) the board task (takes the
+//! watchdog over, gated on the mesh loop; healthy-run mark) and the LED task, (12) the mesh loop.
+//!
+//! # OTA mode
+//!
+//! `start ota` on the companion, repeater and room server replies with the hotspot's address
+//! and reboots with the retained OTA request set. The next boot (only that one: the request is
+//! taken at boot) skips BLE and starts the access point, its DHCP server and the upload page
+//! instead (`net::softap`, `net::ota_http`); the mesh runs as usual. It ends with a reboot to
+//! normal operation: after a good upload (into the new image), on `stop ota`, or after
+//! `net::ota_http::IDLE_WINDOW_S` without activity. BLE and WiFi are linked into one image but
+//! never run together (no coexistence).
 
 #![no_std]
 #![deny(unsafe_code)]
@@ -30,7 +41,7 @@ use trouble_host as _;
 pub mod board;
 pub mod boards;
 pub mod chip;
-#[cfg(feature = "wifi")]
+#[cfg(feature = "net")]
 pub mod net;
 pub mod pure;
 
@@ -56,7 +67,7 @@ use embermesh::link::CompanionLink;
 use embermesh::prefs::{BuildDefaults, NodePrefs};
 use embermesh::role::{BootCfg, BootInPlace, Halt, Persist, Role, RoleInfo};
 use esp_hal::gpio::Level;
-use esp_hal::peripherals::{BT, FLASH};
+use esp_hal::peripherals::BT;
 use log::{error, info, warn};
 
 use board::{BoardDef, BoardParts, BoardSpec, EspBoard, Parked};
@@ -125,7 +136,7 @@ pub static LOG: LogRing = LogRing::new();
 /// BLE state shared with the mesh task (companion).
 pub static BLE: BleShared = BleShared::new();
 /// The hardware entropy source in its cell.
-static RNG: RngCell<EspEntropy> = RngCell::new();
+pub(crate) static RNG: RngCell<EspEntropy> = RngCell::new();
 
 /// Re-exports the generated `main` of [`firmware!`] needs.
 #[doc(hidden)]
@@ -147,6 +158,12 @@ pub struct Early {
     pub reset: ResetInfo,
     /// The role this binary runs.
     pub kind: RoleKind,
+    /// The previous run asked for this boot to run the OTA mode (the retained request, taken
+    /// and cleared at boot, so it holds for one boot).
+    pub ota_mode: bool,
+    /// The seed of the OTA hotspot's one-session WPA2 key, left by `start ota` in password mode
+    /// (taken and cleared at boot, like the request).
+    ota_key_seed: Option<[u32; 3]>,
 }
 
 impl core::fmt::Debug for Early {
@@ -154,6 +171,8 @@ impl core::fmt::Debug for Early {
         f.debug_struct("Early")
             .field("reset", &self.reset)
             .field("kind", &self.kind)
+            .field("ota_mode", &self.ota_mode)
+            .field("ota_key_seed", &self.ota_key_seed.map(|_| ".."))
             .finish_non_exhaustive()
     }
 }
@@ -164,6 +183,8 @@ pub fn early_init<B: BoardDef>(kind: RoleKind) -> Early {
     let p =
         esp_hal::init(esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()));
     let reset = boot::take_reset_info();
+    let ota_mode = retained::take_ota_request();
+    let ota_key_seed = retained::take_ota_key();
     let (board, chip) = B::take(p);
     let level = if cfg!(feature = "verbose-logs") {
         level_policy(kind, false)
@@ -190,11 +211,16 @@ pub fn early_init<B: BoardDef>(kind: RoleKind) -> Early {
             boot::FAULT_CONSOLE_AFTER_PANICS
         );
     }
+    if ota_mode {
+        info!("boot: OTA mode requested");
+    }
     Early {
         board,
         chip,
         reset,
         kind,
+        ota_mode,
+        ota_key_seed,
     }
 }
 
@@ -298,21 +324,13 @@ async fn erase_all(dog: &mut Option<Dog>) -> bool {
 /// The fault console: after repeated unclean boots the mesh does not start; the USB console
 /// offers `reboot`, `dfu` (the ROM download mode) and `erase` (bonds and `/lfs`).
 /// `companion_usb` says the USB task runs in companion mode, where input counts only after a text
-/// byte: the user is told. The flash is installed here (it checks the partition table on the chip):
-/// `erase` erases nothing unless the bond and `/lfs` windows are where this build expects them.
-async fn fault_console(
-    mut dog: Option<Dog>,
-    flash: FLASH<'static>,
-    spec: &'static BoardSpec,
-    companion_usb: bool,
-) -> ! {
-    let layout_ok = match chip::flash::install(flash, spec) {
-        Ok(()) => true,
-        Err(e) => {
-            error!("flash layout: {e:?}; the fault console will not erase");
-            false
-        }
-    };
+/// byte: the user is told. `layout_ok` says the flash was installed (the partition table on the
+/// chip passed the check): `erase` erases nothing unless the bond and `/lfs` windows are where
+/// this build expects them.
+async fn fault_console(mut dog: Option<Dog>, layout_ok: bool, companion_usb: bool) -> ! {
+    if !layout_ok {
+        error!("flash layout mismatch; the fault console will not erase");
+    }
     let mut console = FaultConsole::new();
     let mut out = UsbConsole(&USB);
     let mut buf = [0u8; 32];
@@ -452,6 +470,17 @@ impl MeshHooks for Hooks {
         if let Some(ble) = self.ble {
             ble.set_name(ble_params(prefs).name);
         }
+        board::note_ota_prefs(prefs);
+    }
+
+    /// The upload server's reboot: after a good upload (into the new image), or when the OTA
+    /// mode's idle window ends.
+    fn take_halt(&mut self) -> Option<Halt> {
+        #[cfg(feature = "ota")]
+        if net::ota_http::OTA.take_reboot() {
+            return Some(Halt::Reboot(RebootKind::Normal));
+        }
+        None
     }
 
     fn on_storage_usage(&mut self, usage: embermesh::storage::StorageUsage) {
@@ -493,7 +522,12 @@ impl MeshHooks for Hooks {
             warn!("halt: the radio did not confirm its sleep in {SLEEP_WAIT_MS} ms");
         }
         match h {
-            Halt::Reboot(RebootKind::Normal) | Halt::Reboot(RebootKind::BleOta) => boot::reboot(),
+            Halt::Reboot(RebootKind::Normal | RebootKind::BleOta) => boot::reboot(),
+            // The next boot runs the OTA mode (the retained request, taken at boot).
+            Halt::Reboot(RebootKind::WifiOta) => {
+                retained::set_ota_request();
+                boot::reboot()
+            }
             Halt::Reboot(RebootKind::Bootloader) => boot::reboot_to_bootloader(),
             Halt::PowerOff | Halt::LowBattery => self.power_off(),
         }
@@ -577,6 +611,8 @@ where
         chip,
         reset,
         kind,
+        ota_mode,
+        ota_key_seed,
     } = early;
     let BoardParts {
         spec,
@@ -602,10 +638,32 @@ where
         lpwr: _lpwr,
     } = chip;
 
-    // (2) Repeated unclean boots: the fault console instead of the mesh.
+    // (2) The flash windows (checked against the partition table; a mismatch leaves every
+    // region read-only: the store opens degraded and nothing is written), then the OTA boot
+    // check: a new image on its second unclean boot in a row is reverted to the old slot, before
+    // the fault console would run.
+    let layout_ok = match chip::flash::install(flash, spec) {
+        Ok(()) => true,
+        Err(e) => {
+            error!("flash layout: {e:?}; storage is read-only");
+            false
+        }
+    };
+    chip::ota::init(spec, kind);
+    if chip::ota::boot_check(reset.consecutive_panics()) == chip::ota::BootCheck::Reverted {
+        boot::reboot();
+    }
+    // The OTA mode: the hotspot instead of BLE, on the roles that have it in this image.
+    let ota_mode = if ota_mode && !(cfg!(feature = "ota") && board::ota_ap_role(kind)) {
+        warn!("boot: OTA mode requested, but this image has no OTA hotspot; booting normally");
+        false
+    } else {
+        ota_mode
+    };
+    // Repeated unclean boots: the fault console instead of the mesh.
     if em_app::fault::should_enter_fault_console(reset.consecutive_panics()) {
         wired::start(spawner, usb, UsbMode::Console);
-        fault_console(wdt::start(timg1), flash, spec, false).await;
+        fault_console(wdt::start(timg1), layout_ok, false).await;
     }
 
     // (3) The wired link in the role's mode. The watchdog runs from here on: the boot steps feed
@@ -633,7 +691,7 @@ where
         Ok(r) => r,
         Err(e) => {
             error!("entropy source rejected: {e:?}");
-            fault_console(dog, flash, spec, link_mode(kind) == UsbMode::Companion).await;
+            fault_console(dog, layout_ok, link_mode(kind) == UsbMode::Companion).await;
         }
     };
     feed(&mut dog);
@@ -641,11 +699,7 @@ where
     // The KISS modem hands its RNG output to the host (GET_RANDOM): health-tested fills only.
     let mut tested = RNG.tested_rng();
 
-    // (5) The flash windows and the store. A layout mismatch leaves every region read-only:
-    // the store opens degraded and nothing is written.
-    if let Err(e) = chip::flash::install(flash, spec) {
-        error!("flash layout: {e:?}; storage is read-only");
-    }
+    // (5) The store (on the flash windows installed in step 2).
     let (mut store, report) = Store::open(LfsRegion::new(), None::<NoExt>);
     info!("storage: {report}");
     feed(&mut dog);
@@ -688,7 +742,7 @@ where
     install_port(port);
     let mut radio_ctl = RadioCtlAdapter::new(ctl, spec.lora);
 
-    let mut esp_board = EspBoard::new(spec, reset_text(&reset));
+    let mut esp_board = EspBoard::new(spec, reset_text(&reset), kind, ota_mode);
     let shutdown = match embermesh::datastore::take_shutdown_reason(&mut store).await {
         Ok(code) => embermesh::datastore::shutdown_reason_str(code),
         Err(e) => {
@@ -744,6 +798,8 @@ where
         panic!("role boot failed: {e}");
     }
     feed(&mut dog);
+    // A node whose identity key is the OTA key must never take updates (see `chip::ota`).
+    chip::ota::check_identity(&driver.role().identity().pub_key);
     if clock_restored {
         use meshcore::time::{MillisClock, RtcClock};
         driver.role_mut().trust_clock(io.wall.now(), ms.millis());
@@ -753,20 +809,39 @@ where
     let radio_spawner = radio::start_radio_executor(sw_int1);
     spawn!(radio_spawner, "the radio task", radio_task(service));
 
-    // (10) BLE, companion only. Failure leaves the companion on USB.
+    // (10) BLE, companion only, and never in the OTA mode (BLE and WiFi do not run together).
+    // Failure leaves the companion on USB.
     #[cfg(feature = "dev-stats")]
     chip::entropy_probe::log("before BLE");
-    let ble = if Ro::KIND == RoleKind::Companion {
+    let ble = if Ro::KIND == RoleKind::Companion && !ota_mode {
         start_ble(spawner, bt, driver.role().prefs())
     } else {
         None
     };
     #[cfg(feature = "dev-stats")]
     chip::entropy_probe::log("after the BLE controller start");
+    // (10) The OTA hotspot in the OTA mode. On a failure the node reboots to normal operation.
+    #[cfg(not(feature = "ota"))]
+    let _ = ota_key_seed;
+    #[cfg(feature = "ota")]
+    let wifi = if ota_mode {
+        start_ota_ap(
+            spawner,
+            wifi,
+            spec,
+            kind,
+            driver.role().prefs(),
+            ota_key_seed,
+        );
+        feed(&mut dog);
+        None
+    } else {
+        Some(wifi)
+    };
     // (10) The network, observer only. Failure leaves the observer receiving without an uplink.
     #[cfg(feature = "wifi")]
-    if Ro::KIND == RoleKind::Observer {
-        start_net(spawner, net::NetParts { wifi, sha, rsa });
+    if let Some(wifi) = wifi.filter(|_| Ro::KIND == RoleKind::Observer) {
+        start_net(spawner, net::NetParts { wifi, sha, rsa }, spec, kind);
         feed(&mut dog);
     }
     #[cfg(not(feature = "wifi"))]
@@ -808,11 +883,67 @@ fn start_ble(spawner: Spawner, bt: BT<'static>, prefs: &NodePrefs) -> Option<&'s
     }
 }
 
-/// Starts the observer's network side: the WiFi station, TCP/IP, TLS and the MQTT session. TLS
-/// takes a key-grade handle of the TRNG (its startup test runs again here); SNTP's nonces take
-/// the tested one.
+/// The names the upload page shows for this image (the board and role a package must carry).
+#[cfg(feature = "ota")]
+fn page_names(spec: &BoardSpec, kind: RoleKind) -> net::ota_http::PageNames {
+    net::ota_http::PageNames {
+        board: spec.board_name,
+        role: chip::ota::role_name(kind),
+    }
+}
+
+/// Starts the OTA mode's network side: the access point (open, or WPA2 with the one-session key
+/// derived from `key_seed` when `start ota` left one), its DHCP server and the upload page,
+/// listening at once. When any of it fails (also when `ota.ap` is `password` and the seed was
+/// lost: it never falls back to an open hotspot), the node reboots to normal operation as soon
+/// as the mesh loop runs: without the upload page nothing else would end the OTA mode, and the
+/// companion would stay without BLE. The key is never logged.
+#[cfg(feature = "ota")]
+fn start_ota_ap(
+    spawner: Spawner,
+    wifi: esp_hal::peripherals::WIFI<'static>,
+    spec: &BoardSpec,
+    kind: RoleKind,
+    prefs: &NodePrefs,
+    key_seed: Option<[u32; 3]>,
+) {
+    use meshcore::rng::Rng as _;
+    use zeroize::Zeroize as _;
+    let mut key = key_seed.map(net::softap::passphrase);
+    let started = (|| {
+        let auth = net::softap::ap_auth(prefs.ota_ap, key.as_ref().map(|k| &k[..]))
+            .map_err(|e| error!("ota ap: not started: {e}"))?;
+        // The stack's TCP sequence numbers and ports.
+        let mut seed = [0u8; 8];
+        RNG.rng().fill_bytes(&mut seed);
+        let stack = net::softap::start_ap(spawner, wifi, u64::from_le_bytes(seed), auth)
+            .map_err(|e| error!("ota ap: {e}"))?;
+        net::ota_http::spawn_ota_http(spawner, stack, true, page_names(spec, kind))
+            .map_err(|e| error!("ota http: {e}"))
+    })();
+    if let Some(k) = key.as_mut() {
+        k.zeroize();
+    }
+    match started {
+        Ok(()) => {
+            net::ota_http::OTA.enable();
+            info!(
+                "ota: upload page at http://192.168.100.1/update, heap {} bytes free",
+                esp_alloc::HEAP.free()
+            );
+        }
+        Err(()) => {
+            warn!("ota: no OTA this boot, rebooting to normal operation");
+            net::ota_http::OTA.request_reboot();
+        }
+    }
+}
+
+/// Starts the observer's network side: the WiFi station, TCP/IP, TLS, the MQTT session and the
+/// upload page (closed until `start ota`). TLS takes a key-grade handle of the TRNG (its startup
+/// test runs again here); SNTP's nonces take the tested one.
 #[cfg(feature = "wifi")]
-fn start_net(spawner: Spawner, parts: net::NetParts) {
+fn start_net(spawner: Spawner, parts: net::NetParts, spec: &BoardSpec, kind: RoleKind) {
     let tls_rng = match RNG.confirm() {
         Ok(r) => r,
         Err(e) => {
@@ -820,7 +951,13 @@ fn start_net(spawner: Spawner, parts: net::NetParts) {
             return;
         }
     };
-    match net::start(spawner, parts, tls_rng, RNG.tested_rng()) {
+    match net::start(
+        spawner,
+        parts,
+        tls_rng,
+        RNG.tested_rng(),
+        page_names(spec, kind),
+    ) {
         Ok(()) => info!("net: started, heap {} bytes free", esp_alloc::HEAP.free()),
         Err(e) => error!("net: {e}; no uplink"),
     }
@@ -841,9 +978,15 @@ macro_rules! firmware {
             $crate::RoleKind::Companion,
             $crate::MultiLink::new($crate::UsbLink(&$crate::USB), $crate::BleLink(&$crate::BLE)),
             // BLE controller allocations come from the heap: 72 KiB on top of the reclaimed
-            // RAM (35.8 KB in use with BLE up on hardware).
+            // RAM (35.8 KB in use with BLE up on hardware). With `ota` the WiFi driver's static
+            // buffers are linked in as well and leave room for 16 KiB only: 80 KiB in all
+            // (49 KB free with BLE up, 33 KB with the hotspot up, measured; BLE and WiFi never
+            // run together).
             {
+                #[cfg(not(feature = "ota"))]
                 $crate::reexport::esp_alloc::heap_allocator!(size: 72 * 1024);
+                #[cfg(feature = "ota")]
+                $crate::reexport::esp_alloc::heap_allocator!(size: 16 * 1024);
             }
         );
     };
@@ -854,7 +997,12 @@ macro_rules! firmware {
             <$crate::RepeaterRoleT>::blank($crate::PortRadio),
             $crate::RoleKind::Repeater,
             $crate::NullLink,
-            {}
+            // With `ota`, the WiFi driver of the OTA mode allocates from the heap (about
+            // 49 KB with the hotspot up): 48 KiB on top of the reclaimed RAM.
+            {
+                #[cfg(feature = "ota")]
+                $crate::reexport::esp_alloc::heap_allocator!(size: 48 * 1024);
+            }
         );
     };
     ($board:ty, RoomServer) => {
@@ -864,7 +1012,11 @@ macro_rules! firmware {
             <$crate::RoomServerRoleT>::blank($crate::PortRadio),
             $crate::RoleKind::RoomServer,
             $crate::NullLink,
-            {}
+            // As the repeater.
+            {
+                #[cfg(feature = "ota")]
+                $crate::reexport::esp_alloc::heap_allocator!(size: 48 * 1024);
+            }
         );
     };
     ($board:ty, Sensor) => {

@@ -185,6 +185,39 @@ const fn overlaps(a: u32, a_len: u32, b: u32, b_len: u32) -> bool {
     (a as u64) < b_end && (b as u64) < a_end
 }
 
+/// Checks one window of a board against the table `entries`: it lies inside `flash_size` with
+/// its offset a multiple of `align` and its length a non-zero multiple of [`SECTOR`], every
+/// entry with its label has exactly its bounds, at least one does, and no entry of another label
+/// overlaps it.
+fn check_window<'a, I>(w: Part, align: u32, flash_size: u32, entries: I) -> Result<(), LayoutFault>
+where
+    I: Iterator<Item = Entry<'a>>,
+{
+    let fits = w.end().is_some_and(|e| e <= flash_size)
+        && align != 0
+        && w.offset.is_multiple_of(align)
+        && w.len.is_multiple_of(SECTOR)
+        && w.len != 0;
+    if !fits {
+        return Err(LayoutFault::Mismatch(w.label));
+    }
+    let mut found = false;
+    for e in entries {
+        if e.label == w.label {
+            if !w.matches(e.offset, e.len) {
+                return Err(LayoutFault::Mismatch(w.label));
+            }
+            found = true;
+        } else if overlaps(w.offset, w.len, e.offset, e.len) {
+            return Err(LayoutFault::Mismatch(w.label));
+        }
+    }
+    if !found {
+        return Err(LayoutFault::Missing(w.label));
+    }
+    Ok(())
+}
+
 /// Checks the table `entries` against the `bonds` and `lfs` windows of a board with `flash_size`
 /// bytes of flash.
 ///
@@ -206,27 +239,117 @@ where
     I: Iterator<Item = Entry<'a>> + Clone,
 {
     for w in [bonds, lfs] {
-        let fits = w.end().is_some_and(|e| e <= flash_size)
-            && w.offset.is_multiple_of(SECTOR)
-            && w.len.is_multiple_of(SECTOR)
-            && w.len != 0;
-        if !fits {
-            return Err(LayoutFault::Mismatch(w.label));
+        check_window(w, SECTOR, flash_size, entries.clone())?;
+    }
+    Ok(())
+}
+
+// --- the OTA windows ------------------------------------------------------------------------------
+
+/// Alignment of an application partition: the MMU maps flash to the code and data buses in
+/// 64 KiB pages, and the bootloader and `booted_partition` find a slot by its page.
+pub const APP_ALIGN: u32 = 0x1_0000;
+/// Length of the `otadata` partition: two sectors, one per copy of the boot selection.
+pub const OTADATA_LEN: u32 = 0x2000;
+
+/// The windows of an OTA partition table: the boot selection and the two application slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OtaParts {
+    /// The `otadata` partition (which slot boots, and its image state).
+    pub otadata: Part,
+    /// The first application slot, `ota_0`: the one a USB flash writes.
+    pub ota0: Part,
+    /// The second application slot, `ota_1`.
+    pub ota1: Part,
+}
+
+impl OtaParts {
+    /// The two application slots, `ota_0` first.
+    pub const fn slots(&self) -> [Part; 2] {
+        [self.ota0, self.ota1]
+    }
+
+    /// The smaller application slot's length: the largest image both slots can hold.
+    pub const fn max_image(&self) -> u32 {
+        if self.ota0.len < self.ota1.len {
+            self.ota0.len
+        } else {
+            self.ota1.len
         }
-        let mut found = false;
-        for e in entries.clone() {
-            if e.label == w.label {
-                if !w.matches(e.offset, e.len) {
-                    return Err(LayoutFault::Mismatch(w.label));
-                }
-                found = true;
-            } else if overlaps(w.offset, w.len, e.offset, e.len) {
-                return Err(LayoutFault::Mismatch(w.label));
+    }
+}
+
+/// The `otadata` window of both boards (between `nvs` and `phy_init`).
+const OTADATA: Part = Part {
+    label: "otadata",
+    offset: 0xD000,
+    len: OTADATA_LEN,
+};
+
+/// The XIAO ESP32-S3 OTA windows. `ota_0` is the old `factory` window (ZephCore's slot0);
+/// `ota_1` starts at the next 64 KiB page and ends at the bond window, so it is 40 KiB smaller.
+pub const XIAO_ESP32S3_OTA: OtaParts = OtaParts {
+    otadata: OTADATA,
+    ota0: Part {
+        label: "ota_0",
+        offset: 0x1_0000,
+        len: 0x1C_6000,
+    },
+    ota1: Part {
+        label: "ota_1",
+        offset: 0x1E_0000,
+        len: 0x1B_C000,
+    },
+};
+
+/// The RAK3112 OTA windows: `ota_0` is the old `factory` window, `ota_1` starts at the next
+/// 64 KiB page and ends at the bond window.
+pub const RAK3112_OTA: OtaParts = OtaParts {
+    otadata: OTADATA,
+    ota0: Part {
+        label: "ota_0",
+        offset: 0x1_0000,
+        len: 0x7C_6000,
+    },
+    ota1: Part {
+        label: "ota_1",
+        offset: 0x7E_0000,
+        len: 0x7B_C000,
+    },
+};
+
+/// Checks the table `entries` against the OTA windows `o` of a board with `flash_size` bytes of
+/// flash.
+///
+/// As [`check_layout`] for each window, and further: `otadata` is [`OTADATA_LEN`] long, each
+/// application slot starts on a 64 KiB page ([`APP_ALIGN`]), and no two of the three windows
+/// overlap. Any other entry that overlaps a window (the bond store, `/lfs`, an application row
+/// of another name) is a mismatch of that window, so a slot write can never reach them.
+///
+/// # Errors
+///
+/// [`LayoutFault`] naming the window.
+pub fn check_ota_layout<'a, I>(o: &OtaParts, flash_size: u32, entries: I) -> Result<(), LayoutFault>
+where
+    I: Iterator<Item = Entry<'a>> + Clone,
+{
+    if o.otadata.len != OTADATA_LEN {
+        return Err(LayoutFault::Mismatch(o.otadata.label));
+    }
+    let windows = [
+        (o.otadata, SECTOR),
+        (o.ota0, APP_ALIGN),
+        (o.ota1, APP_ALIGN),
+    ];
+    for (i, &(w, _)) in windows.iter().enumerate() {
+        for &(v, _) in &windows[i + 1..] {
+            if w.label == v.label || overlaps(w.offset, w.len, v.offset, v.len) {
+                return Err(LayoutFault::Mismatch(v.label));
             }
         }
-        if !found {
-            return Err(LayoutFault::Missing(w.label));
-        }
+    }
+    for (w, align) in windows {
+        check_window(w, align, flash_size, entries.clone())?;
     }
     Ok(())
 }
@@ -400,6 +523,17 @@ mod tests {
     }
 
     const XIAO_TABLE: &[(&str, u32, u32)] = &[
+        ("nvs", 0x9000, 0x4000),
+        ("otadata", 0xD000, 0x2000),
+        ("phy_init", 0xF000, 0x1000),
+        ("ota_0", 0x1_0000, 0x1C_6000),
+        ("ota_1", 0x1E_0000, 0x1B_C000),
+        ("bonds", 0x39_C000, 0x4000),
+        ("lfs", 0x3A_0000, 0x6_0000),
+    ];
+
+    /// The table before OTA: one `factory` application, no `otadata`.
+    const XIAO_FACTORY_TABLE: &[(&str, u32, u32)] = &[
         ("nvs", 0x9000, 0x6000),
         ("phy_init", 0xf000, 0x1000),
         ("factory", 0x1_0000, 0x1C_6000),
@@ -407,9 +541,25 @@ mod tests {
         ("lfs", 0x3A_0000, 0x6_0000),
     ];
 
+    const RAK_TABLE: &[(&str, u32, u32)] = &[
+        ("nvs", 0x9000, 0x4000),
+        ("otadata", 0xD000, 0x2000),
+        ("phy_init", 0xF000, 0x1000),
+        ("ota_0", 0x1_0000, 0x7C_6000),
+        ("ota_1", 0x7E_0000, 0x7B_C000),
+        ("bonds", 0xF9_C000, 0x4000),
+        ("lfs", 0xFA_0000, 0x6_0000),
+    ];
+
     #[test]
     fn layout_accepts_the_board_table() {
         assert_eq!(xiao(&table(XIAO_TABLE)), Ok(()));
+    }
+
+    #[test]
+    fn layout_accepts_the_table_before_ota() {
+        // Only the bond and /lfs windows are compared: a node still on the factory table boots.
+        assert_eq!(xiao(&table(XIAO_FACTORY_TABLE)), Ok(()));
     }
 
     #[test]
@@ -419,17 +569,17 @@ mod tests {
 
     #[test]
     fn layout_missing_lfs() {
-        let t = table(&XIAO_TABLE[..4]);
+        let t = table(&XIAO_TABLE[..6]);
         assert_eq!(xiao(&t), Err(LayoutFault::Missing("lfs")));
     }
 
     #[test]
     fn layout_moved_or_resized_window_is_a_mismatch() {
         let mut t = table(XIAO_TABLE);
-        t[4].offset = 0x3A_1000;
+        t[6].offset = 0x3A_1000;
         assert_eq!(xiao(&t), Err(LayoutFault::Mismatch("lfs")));
         let mut t = table(XIAO_TABLE);
-        t[3].len = 0x2000;
+        t[5].len = 0x2000;
         assert_eq!(xiao(&t), Err(LayoutFault::Mismatch("bonds")));
     }
 
@@ -448,7 +598,11 @@ mod tests {
     fn layout_overlapping_app_is_a_mismatch() {
         // An Arduino-style table: the app spans the windows, the labelled rows exist anyway.
         let mut t = table(XIAO_TABLE);
-        t[2].len = 0x3A_0000;
+        t[3].len = 0x3A_0000;
+        assert_eq!(xiao(&t), Err(LayoutFault::Mismatch("bonds")));
+        // An `ota_1` that runs into the bond window.
+        let mut t = table(XIAO_TABLE);
+        t[4].len = 0x1C_0000;
         assert_eq!(xiao(&t), Err(LayoutFault::Mismatch("bonds")));
     }
 
@@ -473,6 +627,210 @@ mod tests {
             check_layout(RAK3112_BONDS, RAK3112_LFS, 0x100_0000, t.iter().copied()),
             Err(LayoutFault::Mismatch("bonds"))
         );
+    }
+
+    fn ota(o: &OtaParts, flash: u32, t: &[Entry<'static>]) -> Result<(), LayoutFault> {
+        check_ota_layout(o, flash, t.iter().copied())
+    }
+
+    #[test]
+    fn ota_layout_accepts_the_board_tables() {
+        assert_eq!(
+            ota(&XIAO_ESP32S3_OTA, 0x80_0000, &table(XIAO_TABLE)),
+            Ok(())
+        );
+        assert_eq!(ota(&RAK3112_OTA, 0x100_0000, &table(RAK_TABLE)), Ok(()));
+    }
+
+    #[test]
+    fn ota_layout_refuses_the_other_board() {
+        assert_eq!(
+            ota(&RAK3112_OTA, 0x100_0000, &table(XIAO_TABLE)),
+            Err(LayoutFault::Mismatch("ota_0"))
+        );
+        assert_eq!(
+            ota(&XIAO_ESP32S3_OTA, 0x80_0000, &table(RAK_TABLE)),
+            Err(LayoutFault::Mismatch("ota_0"))
+        );
+    }
+
+    #[test]
+    fn ota_layout_factory_table_has_no_otadata() {
+        // The old 24 KiB `nvs` row spans the otadata window.
+        assert_eq!(
+            ota(&XIAO_ESP32S3_OTA, 0x80_0000, &table(XIAO_FACTORY_TABLE)),
+            Err(LayoutFault::Mismatch("otadata"))
+        );
+        let no_nvs: std::vec::Vec<_> = table(XIAO_FACTORY_TABLE)
+            .into_iter()
+            .filter(|e| e.label != "nvs")
+            .collect();
+        assert_eq!(
+            ota(&XIAO_ESP32S3_OTA, 0x80_0000, &no_nvs),
+            Err(LayoutFault::Missing("otadata"))
+        );
+        assert_eq!(
+            ota(&XIAO_ESP32S3_OTA, 0x80_0000, &[]),
+            Err(LayoutFault::Missing("otadata"))
+        );
+    }
+
+    #[test]
+    fn ota_layout_missing_or_moved_slot() {
+        let t = table(XIAO_TABLE);
+        let no_ota1: std::vec::Vec<_> = t.iter().copied().filter(|e| e.label != "ota_1").collect();
+        assert_eq!(
+            ota(&XIAO_ESP32S3_OTA, 0x80_0000, &no_ota1),
+            Err(LayoutFault::Missing("ota_1"))
+        );
+        let mut t = table(XIAO_TABLE);
+        t[4].len = 0x1B_B000;
+        assert_eq!(
+            ota(&XIAO_ESP32S3_OTA, 0x80_0000, &t),
+            Err(LayoutFault::Mismatch("ota_1"))
+        );
+        let mut t = table(XIAO_TABLE);
+        t[1].offset = 0xE000;
+        assert_eq!(
+            ota(&XIAO_ESP32S3_OTA, 0x80_0000, &t),
+            Err(LayoutFault::Mismatch("otadata"))
+        );
+    }
+
+    #[test]
+    fn ota_layout_app_slot_must_be_page_aligned() {
+        // ZephCore's slot1 window: sector aligned but not on a 64 KiB page.
+        let o = OtaParts {
+            ota1: Part {
+                label: "ota_1",
+                offset: 0x1D_6000,
+                len: 0x1C_6000,
+            },
+            ..XIAO_ESP32S3_OTA
+        };
+        let mut t = table(XIAO_TABLE);
+        t[4].offset = 0x1D_6000;
+        t[4].len = 0x1C_6000;
+        assert_eq!(ota(&o, 0x80_0000, &t), Err(LayoutFault::Mismatch("ota_1")));
+        // otadata needs only sector alignment.
+        assert!(XIAO_ESP32S3_OTA.otadata.offset % APP_ALIGN != 0);
+    }
+
+    #[test]
+    fn ota_layout_slot_over_the_bond_window_is_a_mismatch() {
+        let o = OtaParts {
+            ota1: Part {
+                label: "ota_1",
+                offset: 0x1E_0000,
+                len: 0x1C_0000,
+            },
+            ..XIAO_ESP32S3_OTA
+        };
+        let mut t = table(XIAO_TABLE);
+        t[4].len = 0x1C_0000;
+        assert_eq!(ota(&o, 0x80_0000, &t), Err(LayoutFault::Mismatch("ota_1")));
+    }
+
+    #[test]
+    fn ota_layout_foreign_app_row_over_a_slot_is_a_mismatch() {
+        let mut t = table(XIAO_TABLE);
+        t.push(Entry {
+            label: "factory",
+            offset: 0x1_0000,
+            len: 0x10_0000,
+        });
+        assert_eq!(
+            ota(&XIAO_ESP32S3_OTA, 0x80_0000, &t),
+            Err(LayoutFault::Mismatch("ota_0"))
+        );
+    }
+
+    #[test]
+    fn ota_layout_windows_must_not_overlap_each_other() {
+        let o = OtaParts {
+            ota1: Part {
+                label: "ota_1",
+                offset: 0x1C_0000,
+                len: 0x1B_C000,
+            },
+            ..XIAO_ESP32S3_OTA
+        };
+        assert_eq!(
+            ota(&o, 0x80_0000, &table(XIAO_TABLE)),
+            Err(LayoutFault::Mismatch("ota_1"))
+        );
+        // Two windows with one label would each match the same row.
+        let o = OtaParts {
+            ota1: XIAO_ESP32S3_OTA.ota0,
+            ..XIAO_ESP32S3_OTA
+        };
+        assert_eq!(
+            ota(&o, 0x80_0000, &table(XIAO_TABLE)),
+            Err(LayoutFault::Mismatch("ota_0"))
+        );
+    }
+
+    #[test]
+    fn ota_layout_otadata_length_and_flash_end() {
+        let o = OtaParts {
+            otadata: Part {
+                label: "otadata",
+                offset: 0xD000,
+                len: 0x1000,
+            },
+            ..XIAO_ESP32S3_OTA
+        };
+        let mut t = table(XIAO_TABLE);
+        t[1].len = 0x1000;
+        assert_eq!(
+            ota(&o, 0x80_0000, &t),
+            Err(LayoutFault::Mismatch("otadata"))
+        );
+        // ota_1 ends at 0x39C000: past a 3 MB flash.
+        assert_eq!(
+            ota(&XIAO_ESP32S3_OTA, 0x30_0000, &table(XIAO_TABLE)),
+            Err(LayoutFault::Mismatch("ota_1"))
+        );
+        assert_eq!(
+            ota(&XIAO_ESP32S3_OTA, 0x39_C000, &table(XIAO_TABLE)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn ota_windows_sit_below_the_data_windows() {
+        for (o, b, l) in [
+            (XIAO_ESP32S3_OTA, XIAO_ESP32S3_BONDS, XIAO_ESP32S3_LFS),
+            (RAK3112_OTA, RAK3112_BONDS, RAK3112_LFS),
+        ] {
+            for s in o.slots() {
+                assert_eq!(s.offset % APP_ALIGN, 0, "{s:?}");
+                assert_eq!(s.len % SECTOR, 0, "{s:?}");
+                for d in [b, l] {
+                    assert!(!overlaps(s.offset, s.len, d.offset, d.len), "{s:?} {d:?}");
+                }
+            }
+            // ota_0 is the old factory window; ota_1 ends right at the bond window.
+            assert_eq!(o.ota0.offset, 0x1_0000);
+            assert_eq!(o.ota1.end(), Some(b.offset));
+            assert!(o.ota0.end().is_some_and(|e| e <= o.ota1.offset));
+            assert_eq!(o.otadata.end(), Some(0xF000));
+            assert_eq!(o.max_image(), o.ota1.len);
+        }
+        // The image limit of the build is the XIAO's smaller slot.
+        assert_eq!(XIAO_ESP32S3_OTA.max_image(), 0x1B_C000);
+        assert_eq!(RAK3112_OTA.max_image(), 0x7B_C000);
+        assert_eq!(XIAO_ESP32S3_OTA.ota0.len, 0x1C_6000);
+        assert_eq!(RAK3112_OTA.ota0.len, 0x7C_6000);
+    }
+
+    #[test]
+    fn max_image_is_the_smaller_slot() {
+        let mut o = XIAO_ESP32S3_OTA;
+        assert_eq!(o.max_image(), o.ota1.len);
+        o.ota1.len = 0x20_0000;
+        assert_eq!(o.max_image(), o.ota0.len);
+        assert_eq!(o.slots(), [o.ota0, o.ota1]);
     }
 
     #[test]

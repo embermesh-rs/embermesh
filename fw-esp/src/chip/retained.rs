@@ -1,7 +1,9 @@
 //! The retained wall clock and boot marker in RTC fast memory.
 //!
-//! Four words: three of clock (`em_app::clock::encode`: magic, time, check word) and one of boot
-//! marker (magic, check byte, marker byte). The block is a `#[ram(unstable(rtc_fast, persistent))]`
+//! Nine words: three of clock (`em_app::clock::encode`: magic, time, check word), one of boot
+//! marker (magic, check byte, marker byte), one OTA-mode request (magic, check byte, 1), which
+//! the next boot takes and clears, and four of the OTA hotspot's key seed (three random words and
+//! a check word), which the next boot takes and clears as well. The block is a `#[ram(unstable(rtc_fast, persistent))]`
 //! static: esp-hal zeroes it only after a power-on reset (or when the chip reports no reset
 //! reason), so it keeps its contents across a software reset, a panic reset, a watchdog reset and
 //! deep sleep (the RTC fast memory stays powered then). After a power-on it reads all zero, which
@@ -14,12 +16,49 @@
 //! Every accessor is a plain function: callers (the mesh hooks, the panic handler, the halts)
 //! never touch the block. The one `unsafe` block of this module is the volatile access to it.
 
-/// Words of the block: three of clock (`em_app::clock::encode`), one of boot marker.
-pub(crate) const WORDS: usize = 4;
+/// Words of the block: three of clock (`em_app::clock::encode`), one of boot marker, one of OTA
+/// request, four of OTA key seed.
+pub(crate) const WORDS: usize = 9;
 /// Index of the boot-marker word.
 pub(crate) const MARK_WORD: usize = 3;
+/// Index of the OTA-mode request word.
+pub(crate) const OTA_WORD: usize = 4;
 /// High half of the marker word: a magic that random RAM almost never matches.
 pub(crate) const MARK_MAGIC: u32 = 0xB007_0000;
+/// High half of the OTA request word (a different magic, so a marker word is never a request).
+pub(crate) const OTA_MAGIC: u32 = 0x07A0_0000;
+/// The OTA request word: the magic, the check byte (complement of 1) and 1.
+pub(crate) const OTA_REQUEST: u32 = OTA_MAGIC | ((!1u8 as u32) << 8) | 1;
+
+/// Index of the first OTA key seed word (three words, then the check word).
+pub(crate) const KEY_WORD: usize = 5;
+/// Index of the OTA key seed's check word.
+pub(crate) const KEY_CHECK_WORD: usize = 8;
+/// The constant the key seed's check word mixes in (no other word of the block uses it).
+pub(crate) const KEY_MAGIC: u32 = 0x5EED_0A7A;
+
+/// The check word of an OTA key seed. It detects noise and a half-written seed, not tampering
+/// (the block is on-chip RAM).
+pub(crate) const fn key_check(seed: [u32; 3]) -> u32 {
+    KEY_MAGIC ^ seed[0].rotate_left(7) ^ seed[1].rotate_left(13) ^ seed[2].rotate_left(19)
+}
+
+/// The OTA key seed held by the four words `w` (three seed words, then the check word), if the
+/// check word matches and the seed is not all zero (power-on RAM, a cleared seed).
+pub(crate) const fn key_of(w: [u32; 4]) -> Option<[u32; 3]> {
+    let seed = [w[0], w[1], w[2]];
+    if (seed[0] | seed[1] | seed[2]) == 0 || w[3] != key_check(seed) {
+        None
+    } else {
+        Some(seed)
+    }
+}
+
+/// Whether `word` is exactly the OTA request word. Anything else (zero after a power-on, noise,
+/// a cleared request) is no request.
+pub(crate) const fn is_ota_request(word: u32) -> bool {
+    word == OTA_REQUEST
+}
 
 /// The marker word for marker byte `byte`: the magic, the byte's complement, the byte.
 pub(crate) const fn mark_word(byte: u8) -> u32 {
@@ -59,7 +98,10 @@ mod hw {
     use embassy_time::Instant;
     use esp_hal::ram;
 
-    use super::{MARK_WORD, WORDS, estimate, mark_of, mark_word};
+    use super::{
+        KEY_CHECK_WORD, KEY_WORD, MARK_WORD, OTA_REQUEST, OTA_WORD, WORDS, estimate,
+        is_ota_request, key_check, key_of, mark_of, mark_word,
+    };
 
     /// The block. `static mut` because the volatile accesses in [`word`] are its only users; it is
     /// never referenced, only addressed through a raw pointer. `persistent`: no initialiser runs
@@ -84,7 +126,7 @@ mod hw {
     fn word(i: usize, new: Option<u32>) -> u32 {
         assert!(i < WORDS, "retained word index out of range");
         let base = (&raw mut RETAINED).cast::<u32>();
-        // SAFETY: `base` points at the 16-byte, 4-byte aligned static `RETAINED` in RTC fast
+        // SAFETY: `base` points at the 36-byte, 4-byte aligned static `RETAINED` in RTC fast
         // memory (data bus address, word access), which is only ever accessed through this
         // function's volatile reads and writes (no references to it exist), and `i < WORDS`
         // (asserted above). Only core 0 runs this firmware; an interrupt or a scheduler switch
@@ -117,6 +159,37 @@ mod hw {
     /// Stores the marker byte (0 for "no marker"; that is a valid, empty marker).
     pub fn store_mark(byte: u8) {
         word(MARK_WORD, Some(mark_word(byte)));
+    }
+
+    /// Takes the OTA-mode request: whether the previous run asked for this boot to run the OTA
+    /// mode. The word is cleared, so the request holds for one boot only (a crash in OTA mode
+    /// boots normally next).
+    pub fn take_ota_request() -> bool {
+        is_ota_request(word(OTA_WORD, Some(0)))
+    }
+
+    /// Asks the next boot to run the OTA mode. Call just before a deliberate reset.
+    pub fn set_ota_request() {
+        word(OTA_WORD, Some(OTA_REQUEST));
+    }
+
+    /// Stores the seed of the OTA hotspot's one-session WPA2 key for the next boot (with
+    /// [`set_ota_request`]). The key itself is derived from it (`net::softap::passphrase`).
+    pub fn set_ota_key(seed: [u32; 3]) {
+        for (i, w) in seed.iter().enumerate() {
+            word(KEY_WORD + i, Some(*w));
+        }
+        word(KEY_CHECK_WORD, Some(key_check(seed)));
+    }
+
+    /// Takes the OTA key seed: the words are cleared, so a seed serves one boot only.
+    pub fn take_ota_key() -> Option<[u32; 3]> {
+        let mut w = [0u32; 4];
+        for (i, slot) in w.iter_mut().take(3).enumerate() {
+            *slot = word(KEY_WORD + i, Some(0));
+        }
+        w[3] = word(KEY_CHECK_WORD, Some(0));
+        key_of(w)
     }
 
     /// The time saved before the last reset, if the retained block is intact and plausible.
@@ -219,8 +292,48 @@ mod tests {
     }
 
     #[test]
-    fn layout_is_four_words_with_the_marker_last() {
-        assert_eq!(WORDS, 4);
-        assert_eq!(MARK_WORD, WORDS - 1);
+    fn layout_is_clock_marker_ota_request_then_key_seed() {
+        assert_eq!(WORDS, 9);
+        assert_eq!(MARK_WORD, 3);
+        assert_eq!(OTA_WORD, 4);
+        assert_eq!(KEY_WORD, OTA_WORD + 1);
+        assert_eq!(KEY_CHECK_WORD, KEY_WORD + 3);
+        assert_eq!(KEY_CHECK_WORD, WORDS - 1);
+    }
+
+    #[test]
+    fn key_seed_round_trips_and_rejects_noise() {
+        let seed = [0x0123_4567, 0x89AB_CDEF, 0xDEAD_BEEF];
+        let w = [seed[0], seed[1], seed[2], key_check(seed)];
+        assert_eq!(key_of(w), Some(seed));
+        // Power-on zero, a cleared seed, erased RAM.
+        assert_eq!(key_of([0; 4]), None);
+        assert_eq!(key_of([0, 0, 0, key_check([0; 3])]), None);
+        assert_eq!(key_of([u32::MAX; 4]), None);
+        // Any single bit flip in any word.
+        for i in 0..4 {
+            for bit in 0..32 {
+                let mut x = w;
+                x[i] ^= 1 << bit;
+                assert_eq!(key_of(x), None, "word {i} bit {bit}");
+            }
+        }
+    }
+
+    #[test]
+    fn ota_request_word_is_exact() {
+        assert!(is_ota_request(OTA_REQUEST));
+        assert_eq!(OTA_REQUEST, 0x07A0_FE01);
+        // Power-on zero, erased RAM, a cleared request.
+        assert!(!is_ota_request(0));
+        assert!(!is_ota_request(u32::MAX));
+        // Any single bit flip is rejected.
+        for bit in 0..32 {
+            assert!(!is_ota_request(OTA_REQUEST ^ (1 << bit)), "bit {bit}");
+        }
+        // No boot-marker word is a request.
+        for b in 0..=u8::MAX {
+            assert!(!is_ota_request(mark_word(b)), "marker {b:#x}");
+        }
     }
 }

@@ -1907,6 +1907,7 @@ name = "fw-esp"
 version = "0.1.0"
 dependencies = [
  "bt-hci 0.10.1",
+ "ed25519-dalek",
  "em-app",
  "em-radio",
  "embassy-executor",

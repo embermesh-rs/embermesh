@@ -130,6 +130,15 @@ test = false
 bench = false
 required-features = ["esp32s3", "radio-test"]
 
+# Dev only, not shipped: hardware test of the OTA slot writer, activation and boot check on the
+# RAK3112. Embeds two packages named by EM_OTA_TEST_PKG_A and EM_OTA_TEST_PKG_B (see the file).
+[[bin]]
+name = "ota_test_esp"
+path = "src/bin/ota_test_esp.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "ota-test"]
+
 [features]
 # The chip is the only cfg; the board is picked by the binary.
 default = ["esp32s3", "stack-logs"]
@@ -159,10 +168,15 @@ dev-stats = []
 fault-test = []
 # `bringup_esp` only: blink the RAK3112 TX LED (GPIO46). Never in a node image.
 bringup-rak3112 = []
-# The WiFi station, the TCP/IP stack, SNTP and TLS (`net`): the observer images.
+# The WiFi driver and the TCP/IP stack, shared by the OTA hotspot and the observer's station.
+net = ["esp-radio/wifi", "dep:embassy-net"]
+# WiFi OTA updates (`start ota`): the access point, its DHCP server and the upload page on the
+# companion, repeater and room-server images; on the observer, the upload page on its station.
+ota = ["net"]
+# The WiFi station, SNTP and TLS on top of `net`, plus `ota`: the observer images.
 wifi = [
-    "esp-radio/wifi",
-    "dep:embassy-net",
+    "net",
+    "ota",
     "dep:mbedtls-rs",
     "dep:mbedtls-rs-sys-esp",
     "dep:rand_core",
@@ -172,6 +186,8 @@ wifi = [
 net-spike = ["esp-alloc/internal-heap-stats", "dev-stats"]
 # `radio_test_esp` only (needs `EM_TEST_RADIO`): the dev radio bring-up image. Never in a node image.
 radio-test = []
+# `ota_test_esp` only (needs EM_OTA_TEST_PKG_A and EM_OTA_TEST_PKG_B). Never in a node image.
+ota-test = []
 
 [dependencies]
 em-app = { path = "../em-app", features = ["ble", "serial"] }
@@ -203,7 +219,8 @@ esp-println = { version = "=0.18.0", default-features = false, features = ["log-
 esp-radio = { version = "=1.0.0-beta.1", features = ["ble", "unstable", "esp-alloc"] }
 esp-rtos = { version = "=0.4.0", features = ["embassy", "esp-radio", "esp-alloc"] }
 esp-storage = { version = "=0.10.0" }
-# Feature `wifi`: the TCP/IP stack over the WiFi station (DHCP, DNS, TCP; UDP for SNTP).
+# Feature `net`: the TCP/IP stack (the observer's station: DHCP, DNS, TCP, UDP for SNTP; the OTA
+# hotspot: TCP for the upload page, UDP for its DHCP server).
 embassy-net = { version = "=0.9.1", optional = true, default-features = false, features = [
     "proto-ipv4",
     "medium-ethernet",
@@ -233,6 +250,10 @@ trouble-host = { version = "0.8", default-features = false, features = [
     "default-packet-pool",
     "default-packet-pool-mtu-251",
 ] }
+
+# build.rs checks EM_OTA_PUBKEY is a usable Ed25519 public key (the version the firmware links).
+[build-dependencies]
+ed25519-dalek = { version = "=3.0.0", default-features = false }
 
 [patch.crates-io]
 # Vendored littlefs2 0.8.1 with `Config::disk_version` (cannot mount a Zephyr 2.1 volume otherwise).

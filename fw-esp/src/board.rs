@@ -16,6 +16,10 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Instant, Timer};
 use embermesh::board::Board;
+#[cfg(feature = "ota")]
+use embermesh::cli::{OtaStart, OtaStop};
+use embermesh::prefs::NodePrefs;
+use embermesh::role::RoleKind;
 use embermesh::storage::StorageUsage;
 use esp_hal::gpio::{AnyPin, Level, Output, OutputConfig};
 use heapless::String;
@@ -27,13 +31,16 @@ use crate::pure::blink::{
 };
 use crate::pure::reset::REASON_LEN;
 
-pub use crate::pure::partition::Part;
+pub use crate::pure::partition::{OtaParts, Part};
 
 /// What a board is: names and capability values. Shared code branches on these only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BoardSpec {
     /// Board identifier: `"xiao_esp32s3"` or `"rak3112"` (the binary name prefix).
     pub name: &'static str,
+    /// The board as `cargo xtask` names it (`"xiao-esp32s3"`, `"rak3112"`): the board field an
+    /// OTA package for this board carries.
+    pub board_name: &'static str,
     /// Manufacturer string (`ver`, CLI), as ZephCore or upstream MeshCore names the board.
     pub manufacturer: &'static str,
     /// The LoRa front end.
@@ -54,6 +61,8 @@ pub struct BoardSpec {
     pub bonds: Part,
     /// The `/lfs` window (`0x6_0000` on both boards).
     pub lfs: Part,
+    /// The OTA windows (`otadata`, `ota_0`, `ota_1`), or `None` for a board without OTA updates.
+    pub ota: Option<OtaParts>,
     /// The LoRa chip's NRESET GPIO, driven low before deep sleep.
     pub lora_nreset: u8,
     /// GPIOs driven to a fixed level just before deep sleep, as `(gpio, level)`.
@@ -161,6 +170,85 @@ pub fn cache_storage_usage(u: StorageUsage) {
     STORAGE.lock(|c| c.set(Some(u)));
 }
 
+// --- OTA ---------------------------------------------------------------------------------------
+
+/// Whether `kind` takes WiFi OTA updates through the hotspot (a reboot into the OTA mode): the
+/// companion, the repeater and the room server. The observer uses its own station instead; the
+/// sensor and the KISS modem have no OTA.
+pub const fn ota_ap_role(kind: RoleKind) -> bool {
+    matches!(
+        kind,
+        RoleKind::Companion | RoleKind::Repeater | RoleKind::RoomServer
+    )
+}
+
+/// The `ota.ap` pref, kept current by the mesh hooks after every step ([`note_ota_prefs`]).
+#[cfg(feature = "ota")]
+static OTA_AP_MODE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Records the `ota.ap` pref of `prefs`, for `start ota`.
+#[cfg(feature = "ota")]
+pub fn note_ota_prefs(prefs: &NodePrefs) {
+    OTA_AP_MODE.store(prefs.ota_ap, Ordering::Relaxed);
+}
+
+/// Whether this build takes unsigned updates (a dev build: no OTA key built in).
+#[cfg(feature = "ota")]
+fn dev_build() -> bool {
+    matches!(
+        crate::chip::ota::key_policy(),
+        embermesh::ota_image::KeyPolicy::DevUnsigned
+    )
+}
+
+#[cfg(feature = "ota")]
+const _: () = assert!(crate::net::softap::KEY_LEN == embermesh::cli::OTA_AP_KEY_LEN);
+
+/// Whether the slot writer could take an update now (`chip::ota::update_possible`), as the
+/// `start ota` error otherwise: [`OTA_ERR_REFUSED`] for a node that refuses OTA,
+/// [`OTA_ERR_NOT_RUNNING`] for the rest (logged).
+#[cfg(feature = "ota")]
+fn ota_possible() -> Result<(), OtaStart> {
+    use crate::chip::ota::OtaError;
+    crate::chip::ota::update_possible().map_err(|e| {
+        log::warn!("ota: start refused: {e}");
+        OtaStart::WifiError(match e {
+            OtaError::Refused => OTA_ERR_REFUSED,
+            _ => OTA_ERR_NOT_RUNNING,
+        })
+    })
+}
+
+/// A fresh one-session WPA2 key: a seed from the key-grade TRNG, kept in the retained block for
+/// the OTA-mode boot, and the key derived from it. `None` if the TRNG is not usable.
+#[cfg(feature = "ota")]
+fn new_ota_key() -> Option<embermesh::cli::OtaApKey> {
+    use meshcore::rng::Rng as _;
+    use zeroize::Zeroize as _;
+    let mut rng = crate::RNG.confirm().ok()?;
+    let mut bytes = [0u8; 12];
+    rng.fill_bytes(&mut bytes);
+    let mut seed = crate::net::softap::seed_of(&bytes);
+    bytes.zeroize();
+    crate::chip::retained::set_ota_key(seed);
+    let key = crate::net::softap::passphrase(seed);
+    seed.zeroize();
+    Some(embermesh::cli::OtaApKey(key))
+}
+
+/// Without OTA there is nothing to record.
+#[cfg(not(feature = "ota"))]
+pub fn note_ota_prefs(_prefs: &NodePrefs) {}
+
+/// The observer's `start ota` without a WiFi address (`EINPROGRESS`: still joining).
+pub const OTA_ERR_NO_LEASE: i32 = -115;
+/// `start ota` refused: OTA is refused on this node (its identity key is the OTA key; `EPERM`).
+pub const OTA_ERR_REFUSED: i32 = -1;
+/// The upload page or the hotspot is not running (it failed to start), the TRNG refused a key,
+/// or no update can be taken now: no OTA layout, an update already installed in this run, the
+/// running image not confirmed yet, `otadata` unreadable (`EIO`).
+pub const OTA_ERR_NOT_RUNNING: i32 = -5;
+
 // --- the roles' view -------------------------------------------------------------------------
 
 /// The roles' view of the board (`embermesh::board::Board`).
@@ -170,17 +258,39 @@ pub struct EspBoard {
     reset_reason: String<REASON_LEN>,
     /// Why the previous run powered off (`get pwrmgt.bootreason`).
     shutdown_reason: &'static str,
+    /// The role this image runs (what `start ota` does).
+    kind: RoleKind,
+    /// This boot runs the OTA mode (the hotspot instead of BLE).
+    ota_mode: bool,
 }
 
 impl EspBoard {
     /// A board for `spec`; `reset_reason` is the text of the last reset
-    /// ([`crate::pure::reset::reset_reason_text_por`]).
-    pub fn new(spec: &'static BoardSpec, reset_reason: String<REASON_LEN>) -> Self {
+    /// ([`crate::pure::reset::reset_reason_text_por`]). `kind` is the image's role; `ota_mode`
+    /// says this boot runs the OTA mode.
+    pub fn new(
+        spec: &'static BoardSpec,
+        reset_reason: String<REASON_LEN>,
+        kind: RoleKind,
+        ota_mode: bool,
+    ) -> Self {
         Self {
             spec,
             reset_reason,
             shutdown_reason: "None",
+            kind,
+            ota_mode,
         }
+    }
+
+    /// The role this image runs.
+    pub fn role_kind(&self) -> RoleKind {
+        self.kind
+    }
+
+    /// Whether this boot runs the OTA mode.
+    pub fn ota_mode(&self) -> bool {
+        self.ota_mode
     }
 
     /// Records why the previous run powered off, from the shutdown marker read at boot.
@@ -218,6 +328,117 @@ impl Board for EspBoard {
 
     fn storage_kb(&self) -> Option<StorageUsage> {
         STORAGE.lock(Cell::get)
+    }
+
+    /// The access point roles reboot into the OTA mode (`WifiStarted` with the hotspot's
+    /// address, and its one-session WPA2 key when `ota.ap` is `password`); in that mode
+    /// `start ota` says it is already active (it does not extend the mode's time limit). The
+    /// observer opens the upload page on its station address. The sensor and the KISS modem have
+    /// none. A dev build (no OTA key) on an unauthenticated network warns in the reply and the
+    /// log. The key is never logged.
+    #[cfg(feature = "ota")]
+    fn ota_start(&mut self) -> OtaStart {
+        #[cfg(feature = "wifi")]
+        use crate::net::ota_http::OTA;
+        use crate::net::softap::{AP_ADDR, AP_MODE_PASSWORD};
+        let dev = dev_build();
+        if ota_ap_role(self.kind) {
+            if self.ota_mode {
+                // The hotspot failed to start this boot (the node reboots by itself).
+                if !crate::net::softap::ap_up() {
+                    return OtaStart::WifiError(OTA_ERR_NOT_RUNNING);
+                }
+                return OtaStart::WifiAlready;
+            }
+            // No reboot into an OTA mode that could not take an update.
+            if let Err(e) = ota_possible() {
+                return e;
+            }
+            if OTA_AP_MODE.load(Ordering::Relaxed) == AP_MODE_PASSWORD {
+                let Some(key) = new_ota_key() else {
+                    log::error!("ota: no session key (entropy source refused)");
+                    return OtaStart::WifiError(OTA_ERR_NOT_RUNNING);
+                };
+                log::info!("ota: rebooting into the OTA mode (WPA2 hotspot)");
+                return OtaStart::WifiStarted {
+                    addr: AP_ADDR,
+                    reboot: true,
+                    wpa2_key: Some(key),
+                    unsigned: false,
+                };
+            }
+            // An open hotspot: drop any seed a `start ota` left without rebooting.
+            let _ = crate::chip::retained::take_ota_key();
+            if dev {
+                log::warn!(
+                    "ota: dev build: the open hotspot accepts unsigned updates from anyone in range"
+                );
+            }
+            return OtaStart::WifiStarted {
+                addr: AP_ADDR,
+                reboot: true,
+                wpa2_key: None,
+                unsigned: dev,
+            };
+        }
+        if self.kind != RoleKind::Observer {
+            return OtaStart::Unavailable;
+        }
+        #[cfg(feature = "wifi")]
+        {
+            if !OTA.is_running() {
+                return OtaStart::WifiError(OTA_ERR_NOT_RUNNING);
+            }
+            // Already open, or an update was just installed: no new window.
+            if OTA.is_enabled() || OTA.is_done() {
+                return OtaStart::WifiAlready;
+            }
+            if let Err(e) = ota_possible() {
+                return e;
+            }
+            match crate::net::sta_addr() {
+                Some(addr) => {
+                    OTA.enable();
+                    if dev {
+                        log::warn!(
+                            "ota: dev build: the upload page accepts unsigned updates from the LAN"
+                        );
+                    }
+                    OtaStart::WifiStarted {
+                        addr,
+                        reboot: false,
+                        wpa2_key: None,
+                        unsigned: dev,
+                    }
+                }
+                None => OtaStart::WifiError(OTA_ERR_NO_LEASE),
+            }
+        }
+        #[cfg(not(feature = "wifi"))]
+        OtaStart::Unavailable
+    }
+
+    /// The access point roles leave the OTA mode by a reboot; the observer closes its page.
+    #[cfg(feature = "ota")]
+    fn ota_stop(&mut self) -> OtaStop {
+        use crate::net::ota_http::OTA;
+        if ota_ap_role(self.kind) {
+            return if self.ota_mode {
+                OTA.disable();
+                OtaStop::WifiStopped { reboot: true }
+            } else {
+                OtaStop::NotActive
+            };
+        }
+        if self.kind != RoleKind::Observer {
+            return OtaStop::NotSupported;
+        }
+        if OTA.is_enabled() {
+            OTA.disable();
+            OtaStop::WifiStopped { reboot: false }
+        } else {
+            OtaStop::NotActive
+        }
     }
 }
 

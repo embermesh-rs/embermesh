@@ -87,10 +87,17 @@ pub fn take_reset_info() -> ResetInfo {
 }
 
 /// The run has been healthy for long enough: forget the unclean boots, so a panic much later
-/// counts as the first of a new run.
+/// counts as the first of a new run, and confirm a new OTA image (`otadata` state `Valid`), so
+/// the boot check no longer reverts it.
 pub fn mark_healthy() {
     CONSECUTIVE_PANICS.store(0, Ordering::Relaxed);
     retained::store_mark(0);
+    match super::ota::confirm_running() {
+        // No OTA layout (a board or table without OTA, or the flash not installed): nothing to
+        // confirm.
+        Ok(()) | Err(super::ota::OtaError::NoOtaLayout) => {}
+        Err(e) => log::warn!("ota: running image not confirmed: {e}"),
+    }
 }
 
 /// Stores the clock estimate and clears the marker before a reset we asked for.

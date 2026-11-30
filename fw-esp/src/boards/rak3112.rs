@@ -19,7 +19,7 @@ use heapless::Vec;
 
 use crate::board::{BoardDef, BoardParts, BoardSpec, Leds, LoraPins, park, set_leds_active_high};
 use crate::chip::{ChipParts, chip_parts};
-use crate::pure::partition::{RAK3112_BONDS, RAK3112_LFS};
+use crate::pure::partition::{RAK3112_BONDS, RAK3112_LFS, RAK3112_OTA};
 
 /// The RAK3112.
 #[derive(Debug)]
@@ -28,6 +28,7 @@ pub struct Rak3112;
 /// The board's description.
 pub const SPEC: BoardSpec = BoardSpec {
     name: "rak3112",
+    board_name: embermesh::ota_image::BOARD_RAK3112,
     // Upstream MeshCore `RAK3112Board::getManufacturerName`.
     manufacturer: "RAK 3112",
     lora: LoraHwCaps {
@@ -49,6 +50,7 @@ pub const SPEC: BoardSpec = BoardSpec {
     flash_size: 0x100_0000,
     bonds: RAK3112_BONDS,
     lfs: RAK3112_LFS,
+    ota: Some(RAK3112_OTA),
     lora_nreset: 8,
     // VEXT_EN is parked low for the whole run already.
     off_pins: &[],

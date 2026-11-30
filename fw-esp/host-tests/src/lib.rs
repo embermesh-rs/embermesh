@@ -23,13 +23,14 @@ mod partitions;
 #[cfg(test)]
 #[path = "../../src/chip"]
 mod chip {
+    pub mod ota;
     pub mod retained;
     pub mod rng;
     pub mod temp;
     pub mod wired;
 }
 
-/// The hardware-free parts of the network modules (feature `wifi` in the firmware; their
+/// The hardware-free parts of the network modules (features `wifi` and `ota` in the firmware; their
 /// hardware parts are behind `cfg(target_os = "none")`), for their unit tests.
 #[cfg(test)]
 #[path = "../../src/net"]
@@ -37,7 +38,10 @@ mod chip {
 #[allow(dead_code)]
 mod net {
     pub mod conn;
+    pub mod dhcpd;
+    pub mod ota_http;
     pub mod sntp;
+    pub mod softap;
     pub mod tls;
     pub mod wifi;
 }

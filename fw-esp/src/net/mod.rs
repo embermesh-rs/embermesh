@@ -1,12 +1,19 @@
-//! The observer's network side on the ESP32-S3 (feature `wifi`): the WiFi station ([`wifi`]),
-//! the embassy-net TCP/IP stack (DHCP, DNS, TCP, and UDP for SNTP), TLS 1.2 to the broker
-//! ([`tls`]), one SNTP query per address lease ([`sntp`]), and [`conn::EspConnector`], the
-//! `em_app::uplink::Connector` the MQTT session runs over.
+//! The network side on the ESP32-S3 (feature `net`).
 //!
-//! [`start`] brings it all up and spawns four tasks on the thread executor: the WiFi task, the
-//! stack runner, and the uplink session (`em_app::uplink::uplink_run` over the connector). The
-//! heap holds only what esp-radio and MbedTLS allocate; the packet path uses the static buffers
-//! here.
+//! The observer (feature `wifi`): the WiFi station ([`wifi`]), the embassy-net TCP/IP stack
+//! (DHCP, DNS, TCP, and UDP for SNTP), TLS 1.2 to the broker ([`tls`]), one SNTP query per
+//! address lease ([`sntp`]), [`conn::EspConnector`], the `em_app::uplink::Connector` the MQTT
+//! session runs over, and the OTA upload page on the station's address ([`ota_http`], off until
+//! `start ota`).
+//!
+//! The OTA hotspot (feature `ota`, the companion, repeater and room-server images in their OTA
+//! mode): the access point ([`softap`]), its DHCP server ([`dhcpd`]) and the upload page
+//! ([`ota_http`]).
+//!
+//! [`start`] brings the observer's side up and spawns its tasks on the thread executor: the WiFi
+//! task, the stack runner, the uplink session (`em_app::uplink::uplink_run` over the
+//! connector), and the upload page's listeners. The heap holds only what esp-radio and MbedTLS
+//! allocate; the packet path uses the static buffers here.
 //!
 //! The TLS randomness comes from the firmware's health-tested TRNG ([`tls::TlsRng`] over a
 //! key-grade `em_app::CryptoHwRng`), never from MbedTLS's or the radio blob's own sources.
@@ -14,22 +21,77 @@
 //! The parts above `cfg(target_os = "none")` in the submodules are hardware-free and are tested
 //! on the host.
 
+#[cfg(feature = "wifi")]
 pub mod conn;
+#[cfg(feature = "ota")]
+pub mod dhcpd;
+#[cfg(feature = "ota")]
+pub mod ota_http;
+#[cfg(feature = "wifi")]
 pub mod sntp;
+#[cfg(feature = "ota")]
+pub mod softap;
+#[cfg(feature = "wifi")]
 pub mod tls;
+#[cfg(feature = "wifi")]
 pub mod wifi;
 
-#[cfg(target_os = "none")]
-pub use hw::{NetParts, StartError, TlsRngT, start, start_link};
+/// Why bringing the network up failed. The mesh runs on without it in every case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartError {
+    /// The radio or the WiFi driver did not initialise.
+    RadioInit,
+    /// The WiFi driver refused its settings.
+    Wifi,
+    /// MbedTLS was already set up (a second call).
+    Tls,
+    /// A task could not be spawned (a second call).
+    Spawn,
+    /// The heap could not hold the buffers (the OTA hotspot takes them at its start).
+    NoMemory,
+}
 
+impl core::fmt::Display for StartError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::RadioInit => "WiFi radio init failed",
+            Self::Wifi => "WiFi settings refused",
+            Self::Tls => "TLS already initialised",
+            Self::Spawn => "network task spawn failed",
+            Self::NoMemory => "out of memory",
+        })
+    }
+}
+
+impl core::error::Error for StartError {}
+
+/// The stack handle type the submodules share.
 #[cfg(target_os = "none")]
+pub(crate) type NetStack = embassy_net::Stack<'static>;
+
+/// Moves `v` to the heap for the rest of the run, or gives `None` when the heap cannot hold it
+/// (never a panic, unlike `Box::new`). `v` is built on the stack first.
+#[cfg(all(target_os = "none", feature = "ota"))]
+pub(crate) fn try_leak<T>(v: T) -> Option<&'static mut T> {
+    extern crate alloc;
+    let mut holder = alloc::vec::Vec::new();
+    holder.try_reserve_exact(1).ok()?;
+    // Reserved above: the push does not allocate.
+    holder.push(v);
+    holder.leak().first_mut()
+}
+
+#[cfg(all(target_os = "none", feature = "wifi"))]
+pub use hw::{NetParts, TlsRngT, sta_addr, start, start_link};
+
+#[cfg(all(target_os = "none", feature = "wifi"))]
 mod hw {
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     use em_app::uplink::{MqttBufs, UPLINK, uplink_run};
     use em_app::{CryptoHwRng, TestedRng};
     use embassy_executor::Spawner;
-    use embassy_net::{Config, DhcpConfig, Runner, Stack, StackResources};
+    use embassy_net::{Config, DhcpConfig, Runner, StackResources};
     use esp_hal::peripherals::{RSA, SHA, WIFI};
     use esp_radio::wifi::{ControllerConfig, Interface, PowerSaveMode, WifiController};
     use log::{error, info};
@@ -39,7 +101,9 @@ mod hw {
     use static_cell::{ConstStaticCell, StaticCell};
 
     use super::conn::EspConnector;
+    use super::ota_http::{PageNames, spawn_ota_http};
     use super::tls::TlsRng;
+    use super::{NetStack, StartError};
     use crate::chip::rng::EspEntropy;
 
     /// The TLS random source: the key-grade handle of the firmware's TRNG cell.
@@ -61,34 +125,9 @@ mod hw {
         }
     }
 
-    /// Why [`start`] failed. The mesh runs on without the uplink in every case.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum StartError {
-        /// The radio or the WiFi driver did not initialise.
-        RadioInit,
-        /// The WiFi driver refused its settings.
-        Wifi,
-        /// MbedTLS was already set up (a second call).
-        Tls,
-        /// A task could not be spawned (a second call).
-        Spawn,
-    }
-
-    impl core::fmt::Display for StartError {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            f.write_str(match self {
-                Self::RadioInit => "WiFi radio init failed",
-                Self::Wifi => "WiFi settings refused",
-                Self::Tls => "TLS already initialised",
-                Self::Spawn => "network task spawn failed",
-            })
-        }
-    }
-
-    impl core::error::Error for StartError {}
-
-    /// Sockets of the stack: DHCP, DNS, the broker's TCP and SNTP's UDP.
-    const SOCKETS: usize = 4;
+    /// Sockets of the stack: DHCP, DNS, the broker's TCP, SNTP's UDP and the upload page's
+    /// two listeners.
+    const SOCKETS: usize = 6;
 
     /// Whether the station is associated and the stack has an address (the WiFi task's view).
     static LINK_READY: AtomicBool = AtomicBool::new(false);
@@ -98,6 +137,32 @@ mod hw {
     /// Whether the WiFi task has the link up.
     pub(crate) fn link_ready() -> bool {
         LINK_READY.load(Ordering::Acquire)
+    }
+
+    /// The station's IPv4 address (big-endian octets in a `u32`; 0 while there is none), kept by
+    /// [`sta_addr_task`] for the upload page's `start ota` reply.
+    static STA_ADDR: AtomicU32 = AtomicU32::new(0);
+
+    /// The station's IPv4 address while the link is up with a lease.
+    pub fn sta_addr() -> Option<[u8; 4]> {
+        let a = STA_ADDR.load(Ordering::Acquire);
+        (link_ready() && a != 0).then(|| a.to_be_bytes())
+    }
+
+    /// Keeps [`STA_ADDR`] current from the stack's configuration.
+    #[embassy_executor::task]
+    async fn sta_addr_task(stack: NetStack) -> ! {
+        loop {
+            stack.wait_config_up().await;
+            if let Some(v4) = stack.config_v4() {
+                STA_ADDR.store(
+                    u32::from_be_bytes(v4.address.address().octets()),
+                    Ordering::Release,
+                );
+            }
+            stack.wait_config_down().await;
+            STA_ADDR.store(0, Ordering::Release);
+        }
     }
 
     /// The current lease count.
@@ -122,7 +187,8 @@ mod hw {
     }
 
     /// Brings the WiFi station, the TCP/IP stack and TLS up, and spawns the WiFi, stack and
-    /// uplink tasks. Call once, from the thread executor, after the scheduler started.
+    /// uplink tasks and the upload page's listeners (off until `start ota`; `names` are what the
+    /// page shows). Call once, from the thread executor, after the scheduler started.
     ///
     /// # Errors
     ///
@@ -133,11 +199,20 @@ mod hw {
         parts: NetParts,
         rng: CryptoHwRng<EspEntropy>,
         nonce_rng: TestedRng<EspEntropy>,
+        names: PageNames,
     ) -> Result<(), StartError> {
         static BUFS: ConstStaticCell<MqttBufs> = ConstStaticCell::new(MqttBufs::new());
-        let connector = start_link(spawner, parts, rng, nonce_rng)?;
+        let (connector, stack) = start_station(spawner, parts, rng, nonce_rng)?;
         let bufs = BUFS.try_take().ok_or(StartError::Spawn)?;
         spawner.spawn(uplink_task(connector, bufs).map_err(|_| StartError::Spawn)?);
+        // The observer stays up when the page cannot start; `start ota` then says so.
+        let page = sta_addr_task(stack)
+            .map(|t| spawner.spawn(t))
+            .map_err(|_| StartError::Spawn)
+            .and_then(|()| spawn_ota_http(spawner, stack, false, names));
+        if let Err(e) = page {
+            error!("net: upload page not started: {e}");
+        }
         Ok(())
     }
 
@@ -154,6 +229,16 @@ mod hw {
         rng: CryptoHwRng<EspEntropy>,
         nonce_rng: TestedRng<EspEntropy>,
     ) -> Result<EspConnector, StartError> {
+        start_station(spawner, parts, rng, nonce_rng).map(|(c, _)| c)
+    }
+
+    /// [`start_link`], also returning the station's stack.
+    fn start_station(
+        spawner: Spawner,
+        parts: NetParts,
+        rng: CryptoHwRng<EspEntropy>,
+        nonce_rng: TestedRng<EspEntropy>,
+    ) -> Result<(EspConnector, NetStack), StartError> {
         static TLS_RNG: StaticCell<TlsRngT> = StaticCell::new();
         static ACCEL: StaticCell<EspAccel<'static>> = StaticCell::new();
         static QUEUE: StaticCell<EspAccelQueue<'static, 'static>> = StaticCell::new();
@@ -199,7 +284,7 @@ mod hw {
         let connector = EspConnector::new(stack, tls, nonce_rng).ok_or(StartError::Spawn)?;
         spawner.spawn(net_runner_task(runner).map_err(|_| StartError::Spawn)?);
         spawner.spawn(super::wifi::wifi_task(controller, stack).map_err(|_| StartError::Spawn)?);
-        Ok(connector)
+        Ok((connector, stack))
     }
 
     /// Registers the MbedTLS hooks of the accelerators `queue` services, for the rest of the run.
@@ -228,10 +313,7 @@ mod hw {
     async fn uplink_task(mut conn: EspConnector, bufs: &'static mut MqttBufs) -> ! {
         uplink_run(&mut conn, &UPLINK, bufs).await
     }
-
-    /// The stack handle type the submodules share.
-    pub(crate) type NetStack = Stack<'static>;
 }
 
-#[cfg(target_os = "none")]
-pub(crate) use hw::{NetStack, bind_gen, link_ready, set_link};
+#[cfg(all(target_os = "none", feature = "wifi"))]
+pub(crate) use hw::{bind_gen, link_ready, set_link};

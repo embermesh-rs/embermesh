@@ -1,8 +1,9 @@
 //! The ESP32-S3 chip layer.
 //!
 //! `ble` (the TrouBLE host over esp-radio's controller), `boot` (reset reason, panic marker,
-//! halts), `flash` (the bond and `/lfs` windows on esp-storage), `radio` and `spi` (the SX126x on
-//! SPI2 and its interrupt executor), `retained` (RTC RAM clock and marker), `rng` (the TRNG
+//! halts), `flash` (the bond and `/lfs` windows and the inactive OTA slot on esp-storage), `ota`
+//! (the OTA slot writer, activation, boot check and confirmation), `radio` and `spi` (the SX126x on
+//! SPI2 and its interrupt executor), `retained` (RTC RAM clock, marker and OTA request), `rng` (the TRNG
 //! entropy source), `temp` (MCU temperature), `wdt` (TIMG1 watchdog) and `wired` (the
 //! USB-Serial-JTAG link).
 //!
@@ -17,6 +18,7 @@ pub mod boot;
 #[cfg(feature = "dev-stats")]
 pub mod entropy_probe;
 pub mod flash;
+pub mod ota;
 pub mod radio;
 pub mod retained;
 pub mod rng;

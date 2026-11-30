@@ -1,5 +1,5 @@
-//! The bond and `/lfs` windows of the SPI flash (esp-storage), checked against the partition
-//! table before any write.
+//! The bond and `/lfs` windows and the inactive OTA slot of the SPI flash (esp-storage), checked
+//! against the partition table before any write.
 //!
 //! [`install`] takes the flash, reads the ESP-IDF partition table and requires the `bonds` and
 //! `lfs` rows at the board's compiled-in offsets and sizes (and no other row over them); only
@@ -7,6 +7,18 @@
 //! returned a [`LayoutError`], every call of the regions returns [`FlashFault::ReadOnly`], so a
 //! node flashed with a foreign table opens a degraded store and never writes. Nothing in this
 //! module writes or erases before the check has passed.
+//!
+//! # The OTA slot
+//!
+//! On a board with OTA windows ([`BoardSpec::ota`]), [`install`] also checks `otadata`, `ota_0`
+//! and `ota_1` against the table ([`check_ota_layout`]) and finds the slot the chip booted from
+//! (the flash page the MMU maps, `booted_partition`). The other slot is the inactive one, and the
+//! only one [`slot_erase`], [`slot_program`] and [`slot_read`] reach. It comes from the booted
+//! slot's offset, never from `OtaUpdater::next_partition`, which returns the running slot when
+//! `otadata` is blank. If the OTA check fails, or the chip booted from neither slot, there is no
+//! inactive slot and OTA is off; the bond and `/lfs` windows work as before (a node still on the
+//! table without OTA rows keeps its store). `otadata` is written only through [`with_updater`]
+//! (`OtaUpdater`).
 //!
 //! # Blocking time
 //!
@@ -25,6 +37,7 @@ use core::cell::RefCell;
 use em_app::storage::{BlockDevice, FlashFault};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use esp_bootloader_esp_idf::ota_updater::OtaUpdater;
 use esp_bootloader_esp_idf::partitions::{
     PARTITION_TABLE_MAX_LEN, PartitionEntry, read_partition_table,
 };
@@ -33,9 +46,10 @@ use esp_storage::{FlashStorage, FlashStorageError};
 use log::{info, warn};
 
 use crate::board::BoardSpec;
+use crate::chip::ota::inactive_slot;
 use crate::pure::partition::{
-    BONDS_LEN, Entry, LFS_LEN, LayoutFault, Part, RangeFault, SECTOR, Window, check_erase,
-    check_layout, check_read, check_write, data_block,
+    BONDS_LEN, Entry, LFS_LEN, LayoutFault, OtaParts, Part, RangeFault, SECTOR, Window,
+    check_erase, check_layout, check_ota_layout, check_read, check_write, data_block,
 };
 
 /// Erase block of both windows, bytes.
@@ -75,18 +89,41 @@ impl From<LayoutFault> for LayoutError {
     }
 }
 
-/// The flash and the two windows, once the layout check passed.
+/// The OTA slots of the running firmware, once the OTA layout check passed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OtaSlots {
+    /// The board's OTA windows, as checked against the table.
+    pub parts: OtaParts,
+    /// The slot the chip booted from.
+    pub booted: Part,
+    /// The other slot: the only one an update writes.
+    pub inactive: Part,
+}
+
+/// The flash and the windows, once the layout check passed.
 struct Installed {
     flash: FlashStorage<'static>,
     bonds: Part,
     lfs: Part,
+    ota: Option<OtaSlots>,
+}
+
+/// A region the windowed operations reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Region {
+    /// The bond or the `/lfs` window.
+    Data(Window),
+    /// The inactive OTA slot.
+    Slot,
 }
 
 impl Installed {
-    fn part(&self, w: Window) -> Part {
-        match w {
-            Window::Bonds => self.bonds,
-            Window::Lfs => self.lfs,
+    /// The bounds of `r`; the inactive slot is read-only (absent) when OTA is off.
+    fn part(&self, r: Region) -> Result<Part, FlashFault> {
+        match r {
+            Region::Data(Window::Bonds) => Ok(self.bonds),
+            Region::Data(Window::Lfs) => Ok(self.lfs),
+            Region::Slot => self.ota.map(|o| o.inactive).ok_or(FlashFault::ReadOnly),
         }
     }
 }
@@ -159,7 +196,7 @@ pub fn install(flash: FLASH<'static>, spec: &'static BoardSpec) -> Result<(), La
         offset: e.offset(),
         len: e.len(),
     });
-    check_layout(spec.bonds, spec.lfs, spec.flash_size, entries).map_err(|f| {
+    check_layout(spec.bonds, spec.lfs, spec.flash_size, entries.clone()).map_err(|f| {
         warn!("flash: layout {f:?}; the store stays read-only");
         LayoutError::from(f)
     })?;
@@ -167,14 +204,46 @@ pub fn install(flash: FLASH<'static>, spec: &'static BoardSpec) -> Result<(), La
         "flash: bonds {:#x}+{:#x}, lfs {:#x}+{:#x}",
         spec.bonds.offset, spec.bonds.len, spec.lfs.offset, spec.lfs.len
     );
+    let ota = spec.ota.and_then(|parts| {
+        if let Err(f) = check_ota_layout(&parts, spec.flash_size, entries.clone()) {
+            warn!("ota: layout {f:?}; OTA updates are off");
+            return None;
+        }
+        let booted = match table.booted_partition() {
+            Ok(Some(e)) => e.offset(),
+            _ => {
+                warn!("ota: booted partition unknown; OTA updates are off");
+                return None;
+            }
+        };
+        let Some((booted, inactive)) = inactive_slot(&parts, booted) else {
+            warn!("ota: booted from {booted:#x}, not an OTA slot; OTA updates are off");
+            return None;
+        };
+        info!(
+            "ota: running {} at {:#x}, inactive {} at {:#x}+{:#x}",
+            booted.label, booted.offset, inactive.label, inactive.offset, inactive.len
+        );
+        Some(OtaSlots {
+            parts,
+            booted,
+            inactive,
+        })
+    });
     STATE.lock(|s| {
         *s.borrow_mut() = Some(Installed {
             flash,
             bonds: spec.bonds,
             lfs: spec.lfs,
+            ota,
         });
     });
     Ok(())
+}
+
+/// The OTA slots, if [`install`] passed and the OTA layout check found an inactive slot.
+pub fn ota_slots() -> Option<OtaSlots> {
+    STATE.lock(|s| s.borrow().as_ref().and_then(|i| i.ota))
 }
 
 /// Runs `f` on the installed flash inside one critical section, or refuses with
@@ -186,9 +255,9 @@ fn with<R>(f: impl FnOnce(&mut Installed) -> Result<R, FlashFault>) -> Result<R,
     })
 }
 
-/// Reads `buf.len()` bytes at `off` of window `w`; any alignment.
-fn read(w: Window, off: u32, buf: &mut [u8]) -> Result<(), FlashFault> {
-    let len = with(|i| Ok(i.part(w).len))?;
+/// Reads `buf.len()` bytes at `off` of region `w`; any alignment.
+fn read(w: Region, off: u32, buf: &mut [u8]) -> Result<(), FlashFault> {
+    let len = with(|i| Ok(i.part(w)?.len))?;
     check_read(len, off, buf.len()).map_err(map_range)?;
     let mut done = 0;
     while done < buf.len() {
@@ -199,7 +268,7 @@ fn read(w: Window, off: u32, buf: &mut [u8]) -> Result<(), FlashFault> {
         let span = (head + take).next_multiple_of(WORD);
         let mut bounce = Aligned([0; CHUNK + WORD]);
         with(|i| {
-            let abs = i.part(w).offset + at - head as u32;
+            let abs = i.part(w)?.offset + at - head as u32;
             i.flash
                 .read_nor(abs, &mut bounce.0[..span])
                 .map_err(map_storage)
@@ -210,16 +279,16 @@ fn read(w: Window, off: u32, buf: &mut [u8]) -> Result<(), FlashFault> {
     Ok(())
 }
 
-/// Programs `data` at `off` of window `w`, `IO` aligned, one page per critical section.
-fn write(w: Window, off: u32, data: &[u8]) -> Result<(), FlashFault> {
-    let len = with(|i| Ok(i.part(w).len))?;
+/// Programs `data` at `off` of region `w`, `IO` aligned, one page per critical section.
+fn write(w: Region, off: u32, data: &[u8]) -> Result<(), FlashFault> {
+    let len = with(|i| Ok(i.part(w)?.len))?;
     check_write(len, IO as u32, off, data.len()).map_err(map_range)?;
     for (n, piece) in data.chunks(CHUNK).enumerate() {
         let mut bounce = Aligned([0; CHUNK + WORD]);
         bounce.0[..piece.len()].copy_from_slice(piece);
         let at = off + (n * CHUNK) as u32;
         with(|i| {
-            let abs = i.part(w).offset + at;
+            let abs = i.part(w)?.offset + at;
             i.flash
                 .write_nor(abs, &bounce.0[..piece.len()])
                 .map_err(map_storage)
@@ -228,13 +297,13 @@ fn write(w: Window, off: u32, data: &[u8]) -> Result<(), FlashFault> {
     Ok(())
 }
 
-/// Erases `len` bytes at `off` of window `w`, block aligned, one sector per critical section.
-fn erase(w: Window, off: u32, len: u32) -> Result<(), FlashFault> {
-    let wlen = with(|i| Ok(i.part(w).len))?;
+/// Erases `len` bytes at `off` of region `w`, block aligned, one sector per critical section.
+fn erase(w: Region, off: u32, len: u32) -> Result<(), FlashFault> {
+    let wlen = with(|i| Ok(i.part(w)?.len))?;
     check_erase(wlen, SECTOR, off, len).map_err(map_range)?;
     for at in (off..off + len).step_by(BLOCK) {
         with(|i| {
-            let abs = i.part(w).offset + at;
+            let abs = i.part(w)?.offset + at;
             i.flash.erase(abs, abs + SECTOR).map_err(map_storage)
         })?;
     }
@@ -270,15 +339,15 @@ impl BlockDevice for LfsRegion {
     const PROG_SIZE: usize = IO;
 
     fn read(&mut self, off: u32, buf: &mut [u8]) -> Result<(), FlashFault> {
-        read(Window::Lfs, off, buf)
+        read(Region::Data(Window::Lfs), off, buf)
     }
 
     fn write(&mut self, off: u32, data: &[u8]) -> Result<(), FlashFault> {
-        write(Window::Lfs, off, data)
+        write(Region::Data(Window::Lfs), off, data)
     }
 
     fn erase(&mut self, off: u32, len: u32) -> Result<(), FlashFault> {
-        erase(Window::Lfs, off, len)
+        erase(Region::Data(Window::Lfs), off, len)
     }
 }
 
@@ -289,15 +358,15 @@ impl BlockDevice for BondRegion {
     const PROG_SIZE: usize = IO;
 
     fn read(&mut self, off: u32, buf: &mut [u8]) -> Result<(), FlashFault> {
-        read(Window::Bonds, off, buf)
+        read(Region::Data(Window::Bonds), off, buf)
     }
 
     fn write(&mut self, off: u32, data: &[u8]) -> Result<(), FlashFault> {
-        write(Window::Bonds, off, data)
+        write(Region::Data(Window::Bonds), off, data)
     }
 
     fn erase(&mut self, off: u32, len: u32) -> Result<(), FlashFault> {
-        erase(Window::Bonds, off, len)
+        erase(Region::Data(Window::Bonds), off, len)
     }
 }
 
@@ -307,7 +376,7 @@ impl BlockDevice for BondRegion {
 ///
 /// [`FlashFault`] if the window is not installed or an erase fails.
 pub fn erase_bond_region() -> Result<(), FlashFault> {
-    erase(Window::Bonds, 0, BONDS_LEN)
+    erase(Region::Data(Window::Bonds), 0, BONDS_LEN)
 }
 
 /// Blocks [`erase_data_block`] covers: 4 bond blocks, then 96 `/lfs` blocks (the fault console).
@@ -322,5 +391,62 @@ pub const DATA_BLOCKS: u32 = (BOND_BLOCKS + LFS_BLOCKS) as u32;
 pub fn erase_data_block(i: u32) -> Result<(), FlashFault> {
     let (w, off) =
         data_block(i, BOND_BLOCKS as u32, LFS_BLOCKS as u32).ok_or(FlashFault::OutOfRange)?;
-    erase(w, off, SECTOR)
+    erase(Region::Data(w), off, SECTOR)
+}
+
+// --- the inactive OTA slot ------------------------------------------------------------------------
+
+/// Erases the 4 KiB sector at `off` of the inactive OTA slot (one critical section).
+///
+/// # Errors
+///
+/// [`FlashFault::ReadOnly`] without an inactive slot; [`FlashFault::OutOfRange`] or
+/// [`FlashFault::Misaligned`] for a sector outside the slot or off a sector boundary; a driver
+/// fault.
+pub(crate) fn slot_erase(off: u32) -> Result<(), FlashFault> {
+    erase(Region::Slot, off, SECTOR)
+}
+
+/// Programs `data` at `off` of the inactive OTA slot, one 256-byte page per critical section.
+/// `off` and `data.len()` are multiples of 16.
+///
+/// # Errors
+///
+/// As [`slot_erase`].
+pub(crate) fn slot_program(off: u32, data: &[u8]) -> Result<(), FlashFault> {
+    write(Region::Slot, off, data)
+}
+
+/// Reads `buf.len()` bytes at `off` of the inactive OTA slot.
+///
+/// # Errors
+///
+/// As [`slot_erase`].
+pub(crate) fn slot_read(off: u32, buf: &mut [u8]) -> Result<(), FlashFault> {
+    read(Region::Slot, off, buf)
+}
+
+/// Runs `f` on an `OtaUpdater` over the installed flash: the only way this firmware writes
+/// `otadata`.
+///
+/// The whole call is one critical section: an `otadata` update rewrites one or two 4 KiB sectors
+/// (about 70 ms for both), and nothing else may reach the flash meanwhile. Callers use it at
+/// boot, once per run and once per update.
+///
+/// # Errors
+///
+/// [`FlashFault::ReadOnly`] if the flash is not installed or the OTA layout check did not pass;
+/// [`FlashFault::Failed`] if the updater cannot read the table.
+pub(crate) fn with_updater<R>(
+    f: impl FnOnce(&mut OtaUpdater<'_, 'static>) -> R,
+) -> Result<R, FlashFault> {
+    with(|i| {
+        if i.ota.is_none() {
+            return Err(FlashFault::ReadOnly);
+        }
+        let mut buf = [0u8; PARTITION_TABLE_MAX_LEN];
+        let mut updater =
+            OtaUpdater::new(&mut i.flash, &mut buf).map_err(|_| FlashFault::Failed)?;
+        Ok(f(&mut updater))
+    })
 }

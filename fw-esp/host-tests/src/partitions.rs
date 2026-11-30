@@ -1,8 +1,9 @@
 //! The partition tables in `fw-esp/partitions/` against the windows the firmware is built with.
 
 use crate::pure::partition::{
-    BONDS_LEN, LFS_LEN, Part, RAK3112_BONDS, RAK3112_LFS, Row, SECTOR, XIAO_ESP32S3_BONDS,
-    XIAO_ESP32S3_LFS, find, rows,
+    APP_ALIGN, BONDS_LEN, Entry, LFS_LEN, OtaParts, Part, RAK3112_BONDS, RAK3112_LFS, RAK3112_OTA,
+    Row, SECTOR, XIAO_ESP32S3_BONDS, XIAO_ESP32S3_LFS, XIAO_ESP32S3_OTA, check_layout,
+    check_ota_layout, find, rows,
 };
 
 const XIAO: &str = include_str!("../../partitions/xiao_esp32s3.csv");
@@ -51,16 +52,44 @@ fn check_table(csv: &str, flash_size: u32) {
     }
 }
 
+/// The OTA rows have the firmware's windows and the ESP-IDF types the bootloader and
+/// `OtaUpdater` look for; there is no `factory` row, so a blank `otadata` boots `ota_0`.
+fn check_ota_rows(csv: &str, o: &OtaParts) {
+    for (w, kind, subtype) in [
+        (o.otadata, "data", "ota"),
+        (o.ota0, "app", "ota_0"),
+        (o.ota1, "app", "ota_1"),
+    ] {
+        check_window(csv, w);
+        let r = row(csv, w.label);
+        assert_eq!((r.kind, r.subtype), (kind, subtype), "{r:?}");
+    }
+    for r in rows(csv).map(|r| r.expect("row parses")) {
+        assert_ne!(r.subtype, "factory", "{r:?}");
+        if r.kind == "app" {
+            assert_eq!(r.offset % APP_ALIGN, 0, "{r:?} is not on a 64 KiB page");
+        }
+    }
+    // The bootloader expects the two otadata copies right after the NVS.
+    assert_eq!(
+        row(csv, "nvs").offset + row(csv, "nvs").len,
+        o.otadata.offset
+    );
+}
+
 #[test]
 fn xiao_windows_match_the_table() {
     check_window(XIAO, XIAO_ESP32S3_BONDS);
     check_window(XIAO, XIAO_ESP32S3_LFS);
     check_table(XIAO, 0x80_0000);
-    let app = row(XIAO, "factory");
+    check_ota_rows(XIAO, &XIAO_ESP32S3_OTA);
+    let app = row(XIAO, "ota_0");
     assert_eq!(
         (app.kind, app.offset, app.len),
         ("app", 0x1_0000, 0x1C_6000)
     );
+    let app = row(XIAO, "ota_1");
+    assert_eq!((app.offset, app.len), (0x1E_0000, 0x1B_C000));
     assert_eq!(row(XIAO, "lfs").subtype, "littlefs");
 }
 
@@ -69,11 +98,23 @@ fn rak3112_windows_match_the_table() {
     check_window(RAK, RAK3112_BONDS);
     check_window(RAK, RAK3112_LFS);
     check_table(RAK, 0x100_0000);
-    let app = row(RAK, "factory");
+    check_ota_rows(RAK, &RAK3112_OTA);
+    let app = row(RAK, "ota_0");
     assert_eq!(
         (app.kind, app.offset, app.len),
         ("app", 0x1_0000, 0x7C_6000)
     );
+    let app = row(RAK, "ota_1");
+    assert_eq!((app.offset, app.len), (0x7E_0000, 0x7B_C000));
+}
+
+#[test]
+fn both_tables_share_the_image_limit() {
+    // The build's ESP32-S3 size limit (xtask) is the smallest slot of either board: the XIAO's
+    // ota_1.
+    let limit = XIAO_ESP32S3_OTA.max_image().min(RAK3112_OTA.max_image());
+    assert_eq!(limit, 0x1B_C000);
+    assert_eq!(RAK3112_OTA.max_image(), 0x7B_C000);
 }
 
 #[test]
@@ -90,21 +131,56 @@ fn a_moved_window_is_caught() {
     assert!(!XIAO_ESP32S3_LFS.matches(r.offset, r.len));
 }
 
+/// The CSV rows as the chip's table reader would list them.
+fn entries(csv: &str) -> std::vec::Vec<Entry<'_>> {
+    rows(csv)
+        .map(|r| r.expect("row parses"))
+        .map(|r| Entry {
+            label: r.label,
+            offset: r.offset,
+            len: r.len,
+        })
+        .collect()
+}
+
+/// The CSV rows pass the OTA check for their board only.
+#[test]
+fn csv_tables_pass_the_ota_check_for_their_board_only() {
+    let x = entries(XIAO);
+    let r = entries(RAK);
+    assert_eq!(
+        check_ota_layout(&XIAO_ESP32S3_OTA, 0x80_0000, x.iter().copied()),
+        Ok(())
+    );
+    assert_eq!(
+        check_ota_layout(&RAK3112_OTA, 0x100_0000, r.iter().copied()),
+        Ok(())
+    );
+    assert!(check_ota_layout(&XIAO_ESP32S3_OTA, 0x80_0000, r.iter().copied()).is_err());
+    assert!(check_ota_layout(&RAK3112_OTA, 0x100_0000, x.iter().copied()).is_err());
+}
+
+/// ZephCore's slot1 offset for `ota_1` is refused: it is not on a 64 KiB page.
+#[test]
+fn a_sector_aligned_slot_off_its_page_is_caught() {
+    let moved = XIAO.replace("0x1E0000, 0x1BC000", "0x1D6000, 0x1C6000");
+    assert_ne!(moved, XIAO);
+    let o = OtaParts {
+        ota1: Part {
+            label: "ota_1",
+            offset: 0x1D_6000,
+            len: 0x1C_6000,
+        },
+        ..XIAO_ESP32S3_OTA
+    };
+    let e = entries(&moved);
+    assert!(check_ota_layout(&o, 0x80_0000, e.iter().copied()).is_err());
+}
+
 /// The CSV rows, as the chip's table reader would list them, pass the board check; the other
 /// board's table does not.
 #[test]
 fn csv_tables_pass_the_layout_check_for_their_board_only() {
-    use crate::pure::partition::{Entry, check_layout};
-    let entries = |csv| {
-        rows(csv)
-            .map(|r| r.expect("row parses"))
-            .map(|r| Entry {
-                label: r.label,
-                offset: r.offset,
-                len: r.len,
-            })
-            .collect::<std::vec::Vec<_>>()
-    };
     let x = entries(XIAO);
     let r = entries(RAK);
     assert_eq!(
