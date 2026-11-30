@@ -1,0 +1,326 @@
+//! The bond and `/lfs` windows of the SPI flash (esp-storage), checked against the partition
+//! table before any write.
+//!
+//! [`install`] takes the flash, reads the ESP-IDF partition table and requires the `bonds` and
+//! `lfs` rows at the board's compiled-in offsets and sizes (and no other row over them); only
+//! then do [`LfsRegion`] and [`BondRegion`] reach the flash. Before [`install`], or after it
+//! returned a [`LayoutError`], every call of the regions returns [`FlashFault::ReadOnly`], so a
+//! node flashed with a foreign table opens a degraded store and never writes. Nothing in this
+//! module writes or erases before the check has passed.
+//!
+//! # Blocking time
+//!
+//! esp-storage runs each flash operation with the flash cache off and interrupts masked (its
+//! critical section, which the static here nests with), so nothing else on either core runs
+//! meanwhile, the radio and BLE interrupts included. This module therefore keeps every
+//! operation short: an erase is one 4 KiB sector per critical section, a program is at most one
+//! 256-byte flash page, a read at most 256 bytes, and the lock is released between the pieces.
+//! The worst case is one sector erase. It has not been measured on this firmware; the design
+//! figure is 30 to 50 ms, and NOR flash data sheets allow a few hundred ms for a sector erase and
+//! about 3 ms for a page program. Hardware checks (writes with BLE connected and RX running) are
+//! to confirm it.
+
+use core::cell::RefCell;
+
+use em_app::storage::{BlockDevice, FlashFault};
+use embassy_sync::blocking_mutex::Mutex;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use esp_bootloader_esp_idf::partitions::{
+    PARTITION_TABLE_MAX_LEN, PartitionEntry, read_partition_table,
+};
+use esp_hal::peripherals::FLASH;
+use esp_storage::{FlashStorage, FlashStorageError};
+use log::{info, warn};
+
+use crate::board::BoardSpec;
+use crate::pure::partition::{
+    BONDS_LEN, Entry, LFS_LEN, LayoutFault, Part, RangeFault, SECTOR, Window, check_erase,
+    check_layout, check_read, check_write, data_block,
+};
+
+/// Erase block of both windows, bytes.
+const BLOCK: usize = SECTOR as usize;
+/// Read and program granularity of both windows, bytes (littlefs 2.1 on ZephCore uses 16).
+const IO: usize = 16;
+/// Blocks of the bond window.
+const BOND_BLOCKS: usize = (BONDS_LEN / SECTOR) as usize;
+/// Blocks of the `/lfs` window.
+const LFS_BLOCKS: usize = (LFS_LEN / SECTOR) as usize;
+/// Bytes per read or program call into esp-storage: one flash page, so one critical section
+/// covers at most one page program.
+const CHUNK: usize = 256;
+/// Rows the partition table can hold (32 bytes each).
+const MAX_ROWS: usize = PARTITION_TABLE_MAX_LEN / 32;
+/// Flash word size: the alignment esp-storage needs for offsets, lengths and buffers.
+const WORD: usize = 4;
+
+/// Why the flash windows were not installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutError {
+    /// The partition table could not be read or does not parse.
+    TableUnreadable,
+    /// The table has no row with this label.
+    Missing(&'static str),
+    /// The row with this label is not at the compiled-in offset and size (or the flash is not
+    /// the size the board expects: `"flash"`).
+    Mismatch(&'static str),
+}
+
+impl From<LayoutFault> for LayoutError {
+    fn from(f: LayoutFault) -> Self {
+        match f {
+            LayoutFault::Missing(l) => Self::Missing(l),
+            LayoutFault::Mismatch(l) => Self::Mismatch(l),
+        }
+    }
+}
+
+/// The flash and the two windows, once the layout check passed.
+struct Installed {
+    flash: FlashStorage<'static>,
+    bonds: Part,
+    lfs: Part,
+}
+
+impl Installed {
+    fn part(&self, w: Window) -> Part {
+        match w {
+            Window::Bonds => self.bonds,
+            Window::Lfs => self.lfs,
+        }
+    }
+}
+
+/// The installed flash; `None` until [`install`] passed.
+static STATE: Mutex<CriticalSectionRawMutex, RefCell<Option<Installed>>> =
+    Mutex::new(RefCell::new(None));
+
+/// A buffer esp-storage can use without bouncing it through a 4 KiB stack buffer.
+#[repr(C, align(4))]
+struct Aligned([u8; CHUNK + WORD]);
+
+fn map_range(e: RangeFault) -> FlashFault {
+    match e {
+        RangeFault::OutOfRange => FlashFault::OutOfRange,
+        RangeFault::Misaligned => FlashFault::Misaligned,
+    }
+}
+
+fn map_storage(e: FlashStorageError) -> FlashFault {
+    match e {
+        FlashStorageError::IoTimeout => FlashFault::Timeout,
+        FlashStorageError::OutOfBounds => FlashFault::OutOfRange,
+        FlashStorageError::NotAligned => FlashFault::Misaligned,
+        _ => FlashFault::Failed,
+    }
+}
+
+/// Takes the flash, checks `bonds`/`lfs` against `spec`, installs it in a
+/// `CriticalSectionRawMutex` static.
+///
+/// # Errors
+///
+/// [`LayoutError`] if the table cannot be read or a window differs from `spec`; the regions then
+/// stay read-only. A second call after a success does nothing and returns `Ok`.
+pub fn install(flash: FLASH<'static>, spec: &'static BoardSpec) -> Result<(), LayoutError> {
+    if STATE.lock(|s| s.borrow().is_some()) {
+        return Ok(());
+    }
+    let mut flash = FlashStorage::new(flash);
+    // The windows are the geometry the stores were built for.
+    if spec.bonds.len != BONDS_LEN {
+        return Err(LayoutError::Mismatch(spec.bonds.label));
+    }
+    if spec.lfs.len != LFS_LEN {
+        return Err(LayoutError::Mismatch(spec.lfs.label));
+    }
+    // The flash size is read from the bootloader header that espflash wrote.
+    if flash.capacity() < spec.flash_size as usize {
+        warn!(
+            "flash: header says {} KiB, board has {} KiB",
+            flash.capacity() / 1024,
+            spec.flash_size / 1024
+        );
+        return Err(LayoutError::Mismatch("flash"));
+    }
+    let mut buf = [0u8; PARTITION_TABLE_MAX_LEN];
+    let table = read_partition_table(&mut flash, &mut buf).map_err(|_| {
+        warn!("flash: partition table unreadable");
+        LayoutError::TableUnreadable
+    })?;
+    let mut rows: heapless::Vec<PartitionEntry, MAX_ROWS> = heapless::Vec::new();
+    for e in table.iter() {
+        // The table cannot hold more rows than MAX_ROWS; a row that does not fit would be a bug,
+        // and the layout is then refused rather than checked partially.
+        rows.push(e).map_err(|_| LayoutError::TableUnreadable)?;
+    }
+    let entries = rows.iter().map(|e| Entry {
+        label: e.label_as_str(),
+        offset: e.offset(),
+        len: e.len(),
+    });
+    check_layout(spec.bonds, spec.lfs, spec.flash_size, entries).map_err(|f| {
+        warn!("flash: layout {f:?}; the store stays read-only");
+        LayoutError::from(f)
+    })?;
+    info!(
+        "flash: bonds {:#x}+{:#x}, lfs {:#x}+{:#x}",
+        spec.bonds.offset, spec.bonds.len, spec.lfs.offset, spec.lfs.len
+    );
+    STATE.lock(|s| {
+        *s.borrow_mut() = Some(Installed {
+            flash,
+            bonds: spec.bonds,
+            lfs: spec.lfs,
+        });
+    });
+    Ok(())
+}
+
+/// Runs `f` on the installed flash inside one critical section, or refuses with
+/// [`FlashFault::ReadOnly`].
+fn with<R>(f: impl FnOnce(&mut Installed) -> Result<R, FlashFault>) -> Result<R, FlashFault> {
+    STATE.lock(|s| match s.borrow_mut().as_mut() {
+        Some(i) => f(i),
+        None => Err(FlashFault::ReadOnly),
+    })
+}
+
+/// Reads `buf.len()` bytes at `off` of window `w`; any alignment.
+fn read(w: Window, off: u32, buf: &mut [u8]) -> Result<(), FlashFault> {
+    let len = with(|i| Ok(i.part(w).len))?;
+    check_read(len, off, buf.len()).map_err(map_range)?;
+    let mut done = 0;
+    while done < buf.len() {
+        // `off + done` stays below the window length, which fits u32.
+        let at = off + done as u32;
+        let head = at as usize % WORD;
+        let take = (buf.len() - done).min(CHUNK - head);
+        let span = (head + take).next_multiple_of(WORD);
+        let mut bounce = Aligned([0; CHUNK + WORD]);
+        with(|i| {
+            let abs = i.part(w).offset + at - head as u32;
+            i.flash
+                .read_nor(abs, &mut bounce.0[..span])
+                .map_err(map_storage)
+        })?;
+        buf[done..done + take].copy_from_slice(&bounce.0[head..head + take]);
+        done += take;
+    }
+    Ok(())
+}
+
+/// Programs `data` at `off` of window `w`, `IO` aligned, one page per critical section.
+fn write(w: Window, off: u32, data: &[u8]) -> Result<(), FlashFault> {
+    let len = with(|i| Ok(i.part(w).len))?;
+    check_write(len, IO as u32, off, data.len()).map_err(map_range)?;
+    for (n, piece) in data.chunks(CHUNK).enumerate() {
+        let mut bounce = Aligned([0; CHUNK + WORD]);
+        bounce.0[..piece.len()].copy_from_slice(piece);
+        let at = off + (n * CHUNK) as u32;
+        with(|i| {
+            let abs = i.part(w).offset + at;
+            i.flash
+                .write_nor(abs, &bounce.0[..piece.len()])
+                .map_err(map_storage)
+        })?;
+    }
+    Ok(())
+}
+
+/// Erases `len` bytes at `off` of window `w`, block aligned, one sector per critical section.
+fn erase(w: Window, off: u32, len: u32) -> Result<(), FlashFault> {
+    let wlen = with(|i| Ok(i.part(w).len))?;
+    check_erase(wlen, SECTOR, off, len).map_err(map_range)?;
+    for at in (off..off + len).step_by(BLOCK) {
+        with(|i| {
+            let abs = i.part(w).offset + at;
+            i.flash.erase(abs, abs + SECTOR).map_err(map_storage)
+        })?;
+    }
+    Ok(())
+}
+
+/// The `/lfs` window (96 blocks of 4 KiB).
+#[derive(Debug, Default)]
+pub struct LfsRegion;
+
+impl LfsRegion {
+    /// A handle on the window; it reaches the flash only after [`install`].
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+/// The bond store window (4 blocks of 4 KiB: the A/B slots).
+#[derive(Debug, Default)]
+pub struct BondRegion;
+
+impl BondRegion {
+    /// A handle on the window; it reaches the flash only after [`install`].
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl BlockDevice for LfsRegion {
+    const BLOCK_SIZE: usize = BLOCK;
+    const BLOCK_COUNT: usize = LFS_BLOCKS;
+    const READ_SIZE: usize = IO;
+    const PROG_SIZE: usize = IO;
+
+    fn read(&mut self, off: u32, buf: &mut [u8]) -> Result<(), FlashFault> {
+        read(Window::Lfs, off, buf)
+    }
+
+    fn write(&mut self, off: u32, data: &[u8]) -> Result<(), FlashFault> {
+        write(Window::Lfs, off, data)
+    }
+
+    fn erase(&mut self, off: u32, len: u32) -> Result<(), FlashFault> {
+        erase(Window::Lfs, off, len)
+    }
+}
+
+impl BlockDevice for BondRegion {
+    const BLOCK_SIZE: usize = BLOCK;
+    const BLOCK_COUNT: usize = BOND_BLOCKS;
+    const READ_SIZE: usize = IO;
+    const PROG_SIZE: usize = IO;
+
+    fn read(&mut self, off: u32, buf: &mut [u8]) -> Result<(), FlashFault> {
+        read(Window::Bonds, off, buf)
+    }
+
+    fn write(&mut self, off: u32, data: &[u8]) -> Result<(), FlashFault> {
+        write(Window::Bonds, off, data)
+    }
+
+    fn erase(&mut self, off: u32, len: u32) -> Result<(), FlashFault> {
+        erase(Window::Bonds, off, len)
+    }
+}
+
+/// Erases the whole bond window (factory reset), one block at a time.
+///
+/// # Errors
+///
+/// [`FlashFault`] if the window is not installed or an erase fails.
+pub fn erase_bond_region() -> Result<(), FlashFault> {
+    erase(Window::Bonds, 0, BONDS_LEN)
+}
+
+/// Blocks [`erase_data_block`] covers: 4 bond blocks, then 96 `/lfs` blocks (the fault console).
+pub const DATA_BLOCKS: u32 = (BOND_BLOCKS + LFS_BLOCKS) as u32;
+
+/// Erases data block `i` (`0..DATA_BLOCKS`). The caller feeds the watchdog and yields between
+/// blocks.
+///
+/// # Errors
+///
+/// [`FlashFault::OutOfRange`] for `i >= DATA_BLOCKS`; otherwise as [`erase_bond_region`].
+pub fn erase_data_block(i: u32) -> Result<(), FlashFault> {
+    let (w, off) =
+        data_block(i, BOND_BLOCKS as u32, LFS_BLOCKS as u32).ok_or(FlashFault::OutOfRange)?;
+    erase(w, off, SECTOR)
+}

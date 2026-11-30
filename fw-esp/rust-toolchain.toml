@@ -1,0 +1,6 @@
+# The Espressif Xtensa toolchain installed by espup (`espup install --toolchain-version 1.97.0.0`).
+# It is not a rustup channel: cargo xtask refuses to build unless `rustc -vV` here reports
+# `release: 1.97.`. The host crates in ../ stay on stable (../rust-toolchain.toml); the host
+# tests of src/pure (host-tests/) run on stable too.
+[toolchain]
+channel = "esp"

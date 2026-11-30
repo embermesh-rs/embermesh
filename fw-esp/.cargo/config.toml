@@ -1,0 +1,25 @@
+[build]
+target = "xtensa-esp32s3-none-elf"
+
+# No `runner`: `cargo run` must never flash a board by accident (use `cargo xtask flash`).
+[target.xtensa-esp32s3-none-elf]
+rustflags = [
+    # sha2 and aes compact software backends (smaller than the unrolled defaults), as on nRF.
+    "--cfg", "sha2_backend_soft=\"compact\"",
+    "--cfg", "aes_backend_soft=\"compact\"",
+]
+
+[env]
+# esp-println / esp-hal log level baked in at build time for crates that read it.
+ESP_LOG = "info"
+# littlefs2-sys compiles the C library with `cc`: it must use the ESP32-S3 core configuration
+# (the generic Xtensa compiler defaults to big endian) and -mlongcalls (flash code is out of
+# `call8` range of the Rust code). espup's esp-16 GCC is the unified `xtensa-esp-elf-gcc`;
+# `xtensa-esp32s3-elf-gcc` beside it is its wrapper with the ESP32-S3 configuration loaded.
+# `. ~/export-esp.sh` puts both on PATH.
+CC_xtensa_esp32s3_none_elf = "xtensa-esp32s3-elf-gcc"
+CFLAGS_xtensa_esp32s3_none_elf = "-mlongcalls -ffunction-sections -fdata-sections"
+AR_xtensa_esp32s3_none_elf = "xtensa-esp32s3-elf-ar"
+
+[unstable]
+build-std = ["core", "alloc"]

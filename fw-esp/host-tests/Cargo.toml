@@ -1,0 +1,26 @@
+[package]
+name = "fw-esp-host-tests"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+publish = false
+description = "Host-side unit tests for the pure logic of fw-esp (src/pure)"
+
+# Standalone: neither a member of the fw-esp nor of the embermesh workspace.
+[workspace]
+
+[dependencies]
+heapless = "0.9"
+
+[dev-dependencies]
+# The TRNG conditioning in `src/chip/rng.rs` (same versions as the firmware).
+sha2 = { version = "0.11.1", default-features = false }
+zeroize = { version = "1.9", default-features = false }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"

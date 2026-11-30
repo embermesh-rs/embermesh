@@ -51,12 +51,13 @@ pub use signals::{EmbassyMillis, MESH, MeshSignals, TX_LED, TX_LED_CHANGED};
 pub use storage::{LfsStore, StoreReport};
 
 /// The raw mutex for state that only thread-mode code touches: the flash bridge, the RNG cell and
-/// the radio port. On the device it is `ThreadModeRawMutex`, which asserts thread mode. Host
-/// builds have no thread mode, so there it is a critical-section mutex.
-#[cfg(target_os = "none")]
+/// the radio port. On the Cortex-M devices it is `ThreadModeRawMutex`, which asserts thread mode.
+/// Host builds have no thread mode, and embassy-sync offers `ThreadModeRawMutex` only on Cortex-M
+/// (not on the ESP32-S3's Xtensa core), so everywhere else it is a critical-section mutex.
+#[cfg(all(target_os = "none", target_arch = "arm"))]
 pub type ThreadMode = embassy_sync::blocking_mutex::raw::ThreadModeRawMutex;
-/// See the bare-metal definition.
-#[cfg(not(target_os = "none"))]
+/// See the Cortex-M definition.
+#[cfg(not(all(target_os = "none", target_arch = "arm")))]
 pub type ThreadMode = embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 
 /// The raw mutex of state shared with interrupts and other executors.

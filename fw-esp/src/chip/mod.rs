@@ -1,0 +1,104 @@
+//! The ESP32-S3 chip layer.
+//!
+//! `ble` (the TrouBLE host over esp-radio's controller), `boot` (reset reason, panic marker,
+//! halts), `flash` (the bond and `/lfs` windows on esp-storage), `radio` and `spi` (the SX126x on
+//! SPI2 and its interrupt executor), `retained` (RTC RAM clock and marker), `rng` (the TRNG
+//! entropy source), `temp` (MCU temperature), `wdt` (TIMG1 watchdog) and `wired` (the
+//! USB-Serial-JTAG link).
+//!
+//! `unsafe` stays confined to the places that need it, each with a `SAFETY` comment: the BLE
+//! statics (`ble`), the RTC RAM block (`retained`), the halts that take the low-power controller
+//! back (`boot`), the ROM calls of the temperature sensor (`temp`) and of the entropy checks
+//! (`rng`, and `entropy_probe` in `dev-stats` builds), and [`hold_pin`], which takes a pin back for
+//! the power-off.
+
+pub mod ble;
+pub mod boot;
+#[cfg(feature = "dev-stats")]
+pub mod entropy_probe;
+pub mod flash;
+pub mod radio;
+pub mod retained;
+pub mod rng;
+pub mod spi;
+pub mod temp;
+pub mod wdt;
+pub mod wired;
+
+use esp_hal::gpio::{AnyPin, Level, Output, OutputConfig};
+use esp_hal::peripherals::{
+    ADC1, BT, FLASH, FROM_CPU_INTR0, FROM_CPU_INTR1, LPWR, RNG, TIMG0, TIMG1, USB_DEVICE,
+};
+
+/// The chip peripherals left after the board module took its pins.
+pub struct ChipParts {
+    /// The SPI flash (esp-storage): the bond and `/lfs` windows.
+    pub flash: FLASH<'static>,
+    /// The random number generator.
+    pub rng: RNG<'static>,
+    /// ADC1: held by the TRNG entropy source for the whole run.
+    pub adc1: ADC1<'static>,
+    /// The Bluetooth controller (companion).
+    pub bt: BT<'static>,
+    /// The USB-Serial-JTAG (the wired link).
+    pub usb: USB_DEVICE<'static>,
+    /// Timer group 0: timer 0 drives the esp-rtos scheduler and the embassy time driver.
+    /// [`crate::start_scheduler`] takes it (`None` afterwards).
+    pub timg0: Option<TIMG0<'static>>,
+    /// Timer group 1: its main watchdog.
+    pub timg1: TIMG1<'static>,
+    /// Software interrupt 0: the esp-rtos scheduler's. [`crate::start_scheduler`] takes it
+    /// (`None` afterwards).
+    pub sw_int0: Option<FROM_CPU_INTR0<'static>>,
+    /// Software interrupt 1: the radio's interrupt executor.
+    pub sw_int1: FROM_CPU_INTR1<'static>,
+    /// The low-power controller (deep sleep, the download-mode request).
+    pub lpwr: LPWR<'static>,
+}
+
+impl core::fmt::Debug for ChipParts {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ChipParts").finish_non_exhaustive()
+    }
+}
+
+/// Builds a [`ChipParts`] from the HAL's `Peripherals` `$p`, after the board module has taken its
+/// pins out of it.
+macro_rules! chip_parts {
+    ($p:ident) => {
+        $crate::chip::ChipParts {
+            flash: $p.FLASH,
+            rng: $p.RNG,
+            adc1: $p.ADC1,
+            bt: $p.BT,
+            usb: $p.USB_DEVICE,
+            timg0: Some($p.TIMG0),
+            timg1: $p.TIMG1,
+            sw_int0: Some($p.FROM_CPU_INTR0),
+            sw_int1: $p.FROM_CPU_INTR1,
+            lpwr: $p.LPWR,
+        }
+    };
+}
+pub(crate) use chip_parts;
+
+/// Drives GPIO `gpio` to `level` and holds the pad there through deep sleep. The hold lasts until
+/// the next boot configures the pin (esp-hal releases a pad's hold then), so the radio comes back
+/// after the wake.
+///
+/// For the power-off path only, after the driver that owned the pin (the radio's NRESET) has
+/// stopped for good.
+///
+/// # Panics
+///
+/// If the chip has no GPIO `gpio` (a board-description bug).
+#[allow(unsafe_code)] // Takes the pin back from its stopped driver, see the SAFETY comment.
+pub fn hold_pin(gpio: u8, level: Level) {
+    // SAFETY: only the power-off calls this, after the radio confirmed its sleep (or the wait for
+    // it ran out) and with the thread executor blocked in the halt for good; the next step is
+    // deep sleep. The pin's old driver (the radio's, on the radio executor) is never used again,
+    // and if the radio executor still ran, the held pad would ignore it.
+    let pin = unsafe { AnyPin::steal(gpio) };
+    let mut out = Output::new(pin, level, OutputConfig::default());
+    out.set_pad_hold(true);
+}

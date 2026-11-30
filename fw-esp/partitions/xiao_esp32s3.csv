@@ -1,0 +1,9 @@
+# XIAO ESP32-S3 (8 MB). The app, bond and littlefs windows sit where ZephCore's 4 MB layout puts
+# slot0, the settings NVS and the littlefs partition, so an in-place upgrade keeps /lfs.
+# 0x1D6000..0x39C000 (ZephCore slot1) is reserved for OTA; 0x400000..0x800000 is unused.
+# Name,   Type, SubType,   Offset,   Size
+nvs,      data, nvs,       0x9000,   0x6000
+phy_init, data, phy,       0xf000,   0x1000
+factory,  app,  factory,   0x10000,  0x1C6000
+bonds,    data, undefined, 0x39C000, 0x4000
+lfs,      data, littlefs,  0x3A0000, 0x60000

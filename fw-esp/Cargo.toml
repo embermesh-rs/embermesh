@@ -1,0 +1,232 @@
+[package]
+name = "fw-esp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+publish = false
+description = "EmberMesh firmware for the ESP32-S3 boards (XIAO ESP32-S3 with the Wio-SX1262, RAK3112)"
+autobins = false
+
+# Separate firmware workspace: not a member of the embermesh workspace.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+# Only builds for the chip. The pure logic in `src/pure` is tested on the host by `host-tests`.
+test = false
+doctest = false
+
+[[bin]]
+name = "xiao_esp32s3_companion"
+path = "src/bin/xiao_esp32s3_companion.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "xiao_esp32s3_repeater"
+path = "src/bin/xiao_esp32s3_repeater.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "xiao_esp32s3_room_server"
+path = "src/bin/xiao_esp32s3_room_server.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "xiao_esp32s3_sensor"
+path = "src/bin/xiao_esp32s3_sensor.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "xiao_esp32s3_kiss"
+path = "src/bin/xiao_esp32s3_kiss.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "rak3112_repeater"
+path = "src/bin/rak3112_repeater.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "rak3112_room_server"
+path = "src/bin/rak3112_room_server.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "rak3112_sensor"
+path = "src/bin/rak3112_sensor.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "rak3112_kiss"
+path = "src/bin/rak3112_kiss.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+# Dev only, not shipped: hardware bring-up (reset reason, heap, USB-Serial-JTAG log; with feature
+# `bringup-rak3112` it also blinks the RAK3112 TX LED).
+[[bin]]
+name = "bringup_esp"
+path = "src/bin/bringup_esp.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+# Dev only, not shipped: hardware checks of the boot, retained RAM, entropy, watchdog,
+# temperature and deep-sleep code (no radio).
+[[bin]]
+name = "chiptest_esp"
+path = "src/bin/chiptest_esp.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+# Dev only, not shipped: RAK3112 radio bring-up on the lab channel (probe, RX, one TX).
+[[bin]]
+name = "radio_test_esp"
+path = "src/bin/radio_test_esp.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "radio-test"]
+
+[features]
+# The chip is the only cfg; the board is picked by the binary.
+default = ["esp32s3", "stack-logs"]
+esp32s3 = [
+    "esp-hal/esp32s3",
+    "esp-rtos/esp32s3",
+    "esp-radio/esp32s3",
+    "esp-alloc/esp32s3",
+    "esp-bootloader-esp-idf/esp32s3",
+    "esp-storage/esp32s3",
+    "esp-println/esp32s3",
+]
+# The BLE host logs through `log`; companion release images drop it (as on nRF).
+stack-logs = ["trouble-host/log"]
+# Compiles out every log record in release builds (companion images, as on nRF).
+quiet-logs = ["log/release_max_level_off"]
+# Compiles out DEBUG and TRACE records in release builds (server and KISS images, as on nRF).
+info-logs = ["log/release_max_level_info"]
+# Full logs in a release image (do not combine with `quiet-logs`).
+verbose-logs = []
+# Dev builds only: log the heap, the dropped USB chunks and the dropped log lines every 60 s. A
+# companion built with it runs its USB as a console (the log is readable there) and is reachable
+# over BLE only.
+dev-stats = []
+# Bench only, never in a release image: every boot panics until the fault console runs (the
+# hardware test of the fault console and its `erase`).
+fault-test = []
+# `bringup_esp` only: blink the RAK3112 TX LED (GPIO46). Never in a node image.
+bringup-rak3112 = []
+# `radio_test_esp` only (needs `EM_TEST_RADIO`): the dev radio bring-up image. Never in a node image.
+radio-test = []
+
+[dependencies]
+em-app = { path = "../em-app", features = ["ble", "serial"] }
+em-radio = { path = "../em-radio" }
+embermesh = { path = "../embermesh" }
+meshcore = { package = "ember-meshcore", path = "../../ember-meshcore/meshcore", default-features = false }
+bt-hci = { version = "0.10", default-features = false }
+embassy-executor = "0.10"
+embassy-futures = "0.1.2"
+embassy-sync = "0.8"
+embassy-time = "0.5.1"
+embedded-hal = "1.0"
+embedded-hal-async = "1.0"
+embedded-io-async = "0.7"
+heapless = "0.9"
+log = "0.4.16"
+# SHA-512 conditioning of the TRNG output (already in the tree through meshcore).
+sha2 = { version = "0.11.1", default-features = false }
+static_cell = "2.1"
+zeroize = { version = "1.9", default-features = false }
+# The esp crates are pinned exactly: esp-radio is a beta and its HAL, scheduler and allocator
+# versions move together.
+esp-alloc = { version = "=0.11.0" }
+esp-bootloader-esp-idf = { version = "=0.6.0" }
+esp-hal = { version = "=1.2.2", features = ["unstable"] }
+# `bringup_esp` only: its log goes straight to the USB-Serial-JTAG (the node images log through
+# em-app's ring and the wired link).
+esp-println = { version = "=0.18.0", default-features = false, features = ["log-04", "jtag-serial"] }
+esp-radio = { version = "=1.0.0-beta.1", features = ["ble", "unstable", "esp-alloc"] }
+esp-rtos = { version = "=0.4.0", features = ["embassy", "esp-radio", "esp-alloc"] }
+esp-storage = { version = "=0.10.0" }
+# The vendored copy. ESP has no P-256 assembly backend, so LESC uses RustCrypto `p256`.
+# `host-rng-seed`: the pairing CSPRNG seed also takes a value from the tested TRNG, not only the
+# controller blob's `LE_Rand` (see its PATCHES.md).
+trouble-host = { version = "0.8", default-features = false, features = [
+    "peripheral",
+    "gatt",
+    "derive",
+    "security",
+    "security-rustcrypto",
+    "host-rng-seed",
+    "default-packet-pool",
+    "default-packet-pool-mtu-251",
+] }
+
+[patch.crates-io]
+# Vendored littlefs2 0.8.1 with `Config::disk_version` (cannot mount a Zephyr 2.1 volume otherwise).
+littlefs2 = { path = "../vendor/littlefs2" }
+# Vendored curve25519-dalek 5.0.0: scalar mul/reduce share `montgomery_mul`. See its PATCHES.md.
+curve25519-dalek = { path = "../../ember-meshcore/vendor/curve25519-dalek" }
+# Vendored trouble-host 0.8.0 (LESC secrets wiped). See its PATCHES.md.
+trouble-host = { path = "../vendor/trouble-host" }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+debug = 0
+panic = "abort"
+incremental = false
+
+[profile.dev]
+opt-level = "s"
+panic = "abort"
+
+# The radio blobs need optimisation level 2 or 3 (esp-radio docs).
+[profile.dev.package.esp-radio]
+opt-level = 3
+[profile.release.package.esp-radio]
+opt-level = 3
+# Software P-256 (LESC) is slow at "s": the pairing must finish inside the central's supervision
+# timeout. The hashes and AES of the pairing go with it.
+[profile.release.package.p256]
+opt-level = 3
+[profile.release.package.crypto-bigint]
+opt-level = 3
+[profile.release.package.primeorder]
+opt-level = 3
+[profile.release.package.primefield]
+opt-level = 3
+[profile.release.package.elliptic-curve]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
+[profile.release.package.aes]
+opt-level = 3
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"

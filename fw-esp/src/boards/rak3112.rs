@@ -1,0 +1,89 @@
+//! RAKwireless RAK3112 (ESP32-S3 + SX1262, 16 MB flash) on a WisBlock base.
+//!
+//! Values from upstream MeshCore's `variants/rak3112` and the RAK3112 datasheet:
+//!
+//! | function | GPIO |
+//! |---|---|
+//! | LoRa SPI2 (8 MHz) | SCK 5, MISO 3, MOSI 6 |
+//! | NSS / NRESET / BUSY / DIO1 | 7 / 8 / 48 / 47 (no RXEN: DIO2 drives the RF switch) |
+//! | TX LED | 46, active high |
+//! | VEXT_EN | 14, parked low (the WisBlock sensor rail stays off) |
+//! | battery | GPIO1 / ADC1: not measured (ADC1 is held by the entropy source) |
+//!
+//! No user button, so no deep-sleep wake source: a power-off sleeps until reset.
+
+use em_radio::{LoraChipKind, LoraHwCaps, Tcxo};
+use embermesh::ext::battery_curve::OCV_GENERIC;
+use esp_hal::gpio::{Level, Output, OutputConfig};
+use heapless::Vec;
+
+use crate::board::{BoardDef, BoardParts, BoardSpec, Leds, LoraPins, park, set_leds_active_high};
+use crate::chip::{ChipParts, chip_parts};
+use crate::pure::partition::{RAK3112_BONDS, RAK3112_LFS};
+
+/// The RAK3112.
+#[derive(Debug)]
+pub struct Rak3112;
+
+/// The board's description.
+pub const SPEC: BoardSpec = BoardSpec {
+    name: "rak3112",
+    // Upstream MeshCore `RAK3112Board::getManufacturerName`.
+    manufacturer: "RAK 3112",
+    lora: LoraHwCaps {
+        chip: LoraChipKind::Sx1262,
+        tcxo: Some(Tcxo {
+            mv: 1800,
+            startup_us: 5000,
+        }),
+        dio2_rf_switch: true,
+        rx_tx_enable_pins: false,
+        max_power_dbm: 22,
+        regulator_dcdc: true,
+    },
+    radio_led: true,
+    hb_led: false,
+    leds_active_high: true,
+    battery_full_mv: OCV_GENERIC[0],
+    wake_button: None,
+    flash_size: 0x100_0000,
+    bonds: RAK3112_BONDS,
+    lfs: RAK3112_LFS,
+    lora_nreset: 8,
+    // VEXT_EN is parked low for the whole run already.
+    off_pins: &[],
+};
+
+impl BoardDef for Rak3112 {
+    const SPEC: BoardSpec = SPEC;
+
+    fn take(p: esp_hal::peripherals::Peripherals) -> (BoardParts, ChipParts) {
+        set_leds_active_high(SPEC.leds_active_high);
+        // Park first: TX LED off (active high), the sensor rail off.
+        let radio = Output::new(p.GPIO46, Level::Low, OutputConfig::default());
+        let mut parked = Vec::new();
+        park(&mut parked, p.GPIO14.into(), Level::Low);
+        let lora = LoraPins {
+            spi: p.SPI2,
+            sck: p.GPIO5.into(),
+            miso: p.GPIO3.into(),
+            mosi: p.GPIO6.into(),
+            nss: p.GPIO7.into(),
+            reset: p.GPIO8.into(),
+            busy: p.GPIO48.into(),
+            dio1: p.GPIO47.into(),
+            rx_en: None,
+        };
+        let board = BoardParts {
+            spec: &SPEC,
+            lora,
+            leds: Leds {
+                heartbeat: None,
+                radio: Some(radio),
+            },
+            wake: None,
+            parked,
+        };
+        (board, chip_parts!(p))
+    }
+}

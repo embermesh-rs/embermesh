@@ -1,0 +1,18 @@
+# RUSTSEC-2026-0574..0582: unsound code in heapless 0.8.0. fw-esp reaches heapless 0.8.0 only
+# through embassy-sync 0.6.2 and 0.7.2, which esp-sync 0.3.0 pulls in for its `RawMutex` impls
+# (esp-hal, esp-alloc, esp-radio, esp-rtos, esp-storage depend on esp-sync). No heapless 0.8 type
+# is instantiated in the firmware: everything that uses heapless (em-app, embermesh, trouble-host,
+# embassy-sync 0.8) is on heapless 0.9.4, which has the fixes. Drop this ignore when esp-sync
+# moves to an embassy-sync on heapless >= 0.9.4 (check `cargo tree -i heapless@0.8.0`).
+[advisories]
+ignore = [
+    "RUSTSEC-2026-0574",
+    "RUSTSEC-2026-0575",
+    "RUSTSEC-2026-0576",
+    "RUSTSEC-2026-0577",
+    "RUSTSEC-2026-0578",
+    "RUSTSEC-2026-0579",
+    "RUSTSEC-2026-0580",
+    "RUSTSEC-2026-0581",
+    "RUSTSEC-2026-0582",
+]
