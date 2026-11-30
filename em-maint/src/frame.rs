@@ -260,30 +260,25 @@ pub fn encode_response(
     encode(out, RESPONSE_MAGIC, status.code(), seq, payload)
 }
 
-/// Offset of the next `magic` after the first byte, or the whole length if there is none: how
-/// far to skip to resynchronise after a bad frame.
-fn resync(magic: u8, buf: &[u8]) -> usize {
-    buf.iter()
-        .skip(1)
-        .position(|&b| b == magic)
-        .map_or(buf.len(), |p| p + 1)
-}
-
 /// Collects bytes from a stream and yields the frames in them, in a fixed buffer.
 ///
-/// After a bad frame (wrong magic, oversize length, CRC mismatch) it skips to the next magic byte
-/// and carries on, so garbage or a half frame from an earlier session costs only that data. The
-/// payload a `next_*` call returns stays valid until the next call on the receiver.
+/// Recovery after a bad frame (wrong magic, oversize length, CRC mismatch) is by silence, not by
+/// scanning: a magic byte inside a corrupted payload would start a false frame. The receiver
+/// throws away what it holds and everything that arrives until the owner calls
+/// [`Receiver::gap`] (the line was idle for a short gap, for example 50 ms), then starts fresh.
+/// The payload a `next_*` call returns stays valid until the next call on the receiver.
 ///
-/// A stray header that claims a long payload holds the stream until that many bytes arrive (the
-/// CRC then fails and the skip resumes). The owner calls [`Receiver::clear`] when the stream goes
-/// quiet with bytes held, which bounds the stall.
+/// A stray header that claims a long payload holds the stream until that many bytes arrive. The
+/// owner calls [`Receiver::clear`] when the stream goes quiet with bytes held, which bounds the
+/// stall.
 #[derive(Clone, Debug)]
 pub struct Receiver {
     buf: [u8; MAX_FRAME],
     len: usize,
-    /// Bytes of the frame (or garbage) last returned, dropped on the next call.
+    /// Bytes of the frame last returned, dropped on the next call.
     consumed: usize,
+    /// After a bad frame: input is dropped until [`Receiver::gap`].
+    discarding: bool,
 }
 
 impl Default for Receiver {
@@ -299,6 +294,7 @@ impl Receiver {
             buf: [0; MAX_FRAME],
             len: 0,
             consumed: 0,
+            discarding: false,
         }
     }
 
@@ -314,6 +310,27 @@ impl Receiver {
     pub fn clear(&mut self) {
         self.len = 0;
         self.consumed = 0;
+        self.discarding = false;
+    }
+
+    /// The line has been idle for the recovery gap: ends the discarding that a bad frame began.
+    /// Bytes of a good partial frame already held are kept.
+    pub fn gap(&mut self) {
+        self.discarding = false;
+    }
+
+    /// Whether input is being dropped until [`Receiver::gap`].
+    pub fn is_discarding(&self) -> bool {
+        self.discarding
+    }
+
+    /// Overwrites the buffer with zeros (the bytes of sectors and READ data pass through it).
+    /// The compiler is told the buffer is observed, so the stores are not removed.
+    pub fn wipe(&mut self) {
+        self.buf.fill(0);
+        self.len = 0;
+        self.consumed = 0;
+        core::hint::black_box(&mut self.buf);
     }
 
     /// Whether no byte is waiting.
@@ -325,6 +342,9 @@ impl Receiver {
     /// returns `None`, then push the rest.
     pub fn push(&mut self, data: &[u8]) -> usize {
         self.drop_consumed();
+        if self.discarding {
+            return data.len();
+        }
         let n = data.len().min(MAX_FRAME - self.len);
         self.buf[self.len..self.len + n].copy_from_slice(&data[..n]);
         self.len += n;
@@ -344,7 +364,9 @@ impl Receiver {
             }
             Err(DecodeError::Truncated { .. }) => None,
             Err(e) => {
-                self.consumed = resync(magic, held);
+                self.len = 0;
+                self.consumed = 0;
+                self.discarding = true;
                 Some(Err(e))
             }
         }
@@ -610,32 +632,89 @@ mod tests {
         }
     }
 
-    #[test]
-    fn receiver_resyncs_after_garbage_and_bad_frames() {
-        let mut stream = std::vec![0x00, 0xA5, 0x02, 0x01, 0xFF, 0xFF, 0x11]; // garbage, one oversize header
-        stream.extend(req(Cmd::Info, 1, &[]));
-        // A corrupted frame; pick one whose bytes hold no magic lookalike, so the skip lands
-        // on the next real frame (a lookalike would start a spurious parse, see `Receiver`).
-        let mut bad = (2..=255u8)
-            .map(|seq| req(Cmd::Read, seq, &[1, 2, 3]))
-            .find(|f| !f[1..].contains(&REQUEST_MAGIC))
-            .unwrap();
-        bad[6] ^= 0x40;
-        stream.extend(bad);
-        stream.extend(req(Cmd::Info, 3, &[]));
-        let mut rx = Receiver::new();
-        assert_eq!(rx.push(&stream), stream.len());
-        let mut good = Vec::new();
-        let mut errs = 0;
-        while let Some(r) = rx.next_request() {
-            match r {
-                Ok(r) => good.push(r.seq),
-                Err(_) => errs += 1,
+    /// Feeds `data` and drains the receiver; returns the sequence numbers of good requests and
+    /// the number of errors.
+    fn feed(rx: &mut Receiver, data: &[u8]) -> (Vec<u8>, usize) {
+        let (mut good, mut errs) = (Vec::new(), 0);
+        let mut left = data;
+        while !left.is_empty() {
+            left = &left[rx.push(left)..];
+            while let Some(r) = rx.next_request() {
+                match r {
+                    Ok(r) => good.push(r.seq),
+                    Err(_) => errs += 1,
+                }
             }
         }
-        // The bad frame costs itself; the frames either side of it survive.
-        assert_eq!(good, [1, 3]);
-        assert!(errs >= 1);
+        (good, errs)
+    }
+
+    #[test]
+    fn a_bad_frame_discards_input_until_the_line_is_idle() {
+        let mut rx = Receiver::new();
+        // A frame with a bad CRC, then a good frame straight behind it: both are dropped.
+        let mut bad = req(Cmd::Read, 2, &[1, 2, 3]);
+        bad[6] ^= 0x40;
+        let mut stream = bad;
+        stream.extend(req(Cmd::Info, 3, &[]));
+        assert_eq!(feed(&mut rx, &stream), (Vec::new(), 1));
+        assert!(rx.is_discarding());
+        assert_eq!(feed(&mut rx, &req(Cmd::Info, 4, &[])), (Vec::new(), 0));
+        // After the gap the next frame is read.
+        rx.gap();
+        assert!(!rx.is_discarding());
+        assert_eq!(feed(&mut rx, &req(Cmd::Info, 5, &[])), (std::vec![5], 0));
+    }
+
+    #[test]
+    fn magic_bytes_inside_a_corrupted_payload_do_not_start_false_frames() {
+        // A payload full of 0xA5: after the CRC failure a scan would find a "frame" at every
+        // byte. Silence-based recovery reports exactly one error and then reads the next frame.
+        let payload = std::vec![REQUEST_MAGIC; 200];
+        let mut bad = req(Cmd::WriteSector, 9, &payload);
+        let n = bad.len();
+        bad[n - 1] ^= 0xFF;
+        let mut rx = Receiver::new();
+        let (good, errs) = feed(&mut rx, &bad);
+        assert_eq!((good.len(), errs), (0, 1));
+        // The same stream split into small pieces.
+        let mut rx = Receiver::new();
+        let mut total = (0, 0);
+        for piece in bad.chunks(7) {
+            let (g, e) = feed(&mut rx, piece);
+            total = (total.0 + g.len(), total.1 + e);
+        }
+        assert_eq!(total, (0, 1));
+        rx.gap();
+        assert_eq!(feed(&mut rx, &req(Cmd::Info, 10, &[])), (std::vec![10], 0));
+    }
+
+    #[test]
+    fn garbage_with_magic_lookalikes_costs_only_the_gap() {
+        let mut rx = Receiver::new();
+        let junk = [0x00, 0xA5, 0x02, 0x01, 0xFF, 0xFF, 0x11, 0xA5, 0xA5];
+        assert_eq!(feed(&mut rx, &junk), (Vec::new(), 1));
+        rx.gap();
+        assert_eq!(feed(&mut rx, &req(Cmd::Info, 1, &[])), (std::vec![1], 0));
+    }
+
+    #[test]
+    fn clear_ends_discarding_too() {
+        let mut rx = Receiver::new();
+        feed(&mut rx, &[0x00]);
+        assert!(rx.is_discarding());
+        rx.clear();
+        assert_eq!(feed(&mut rx, &req(Cmd::Info, 1, &[])), (std::vec![1], 0));
+    }
+
+    #[test]
+    fn wipe_zeroes_the_held_bytes() {
+        let mut rx = Receiver::new();
+        rx.push(&req(Cmd::WriteSector, 1, &[0xEE; 300]));
+        rx.wipe();
+        assert!(rx.is_empty());
+        assert!(rx.next_request().is_none());
+        assert!(rx.buf.iter().all(|&b| b == 0));
     }
 
     #[test]

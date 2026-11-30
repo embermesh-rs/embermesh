@@ -172,6 +172,37 @@ mod tests {
     }
 
     #[test]
+    fn matches_the_sha2_crate_over_random_lengths_and_splits() {
+        use sha2::Digest;
+        let mut x = 0x0123_4567_89AB_CDEFu64;
+        let mut next = move || {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        let mut data = std::vec![0u8; 5000];
+        for _ in 0..2000 {
+            let len = (next() % 5001) as usize;
+            for b in &mut data[..len] {
+                *b = (next() >> 24) as u8;
+            }
+            let want: [u8; 32] = sha2::Sha256::digest(&data[..len]).into();
+            assert_eq!(sha256(&data[..len]), want, "len {len}");
+            // A random number of random cuts.
+            let mut h = Sha256::new();
+            let mut at = 0;
+            while at < len {
+                let n = (1 + next() % 130) as usize;
+                let end = (at + n).min(len);
+                h.update(&data[at..end]);
+                at = end;
+            }
+            assert_eq!(h.finalize(), want, "split len {len}");
+        }
+    }
+
+    #[test]
     fn every_padding_length() {
         // Splitting the input never changes the digest, across the 55/56/63/64 byte boundaries.
         let data: [u8; 200] = core::array::from_fn(|i| i as u8);

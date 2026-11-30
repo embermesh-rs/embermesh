@@ -178,6 +178,9 @@ pub struct RegionInfo {
 /// INFO flag: a watchdog was already running when `maint` started (it cannot be stopped, so
 /// `maint` feeds it).
 pub const FLAG_WDT_RUNNING: u8 = 1;
+/// INFO flag: WRITE_SECTOR is refused (`Status::Flash`) because the running watchdog's timeout is
+/// too short to cover one erase between feeds. Reads still work.
+pub const FLAG_WRITE_DISABLED: u8 = 2;
 /// Longest board name in INFO.
 pub const BOARD_MAX: usize = 32;
 
@@ -192,6 +195,8 @@ pub struct Info {
     pub device_id: [u8; 8],
     /// The QSPI flash's JEDEC id, zeros if the board has none or it was not accepted.
     pub jedec: [u8; 3],
+    /// The timeout of the running watchdog in milliseconds (0 if none is running).
+    pub wdt_ms: u32,
     regions: [Option<RegionInfo>; 3],
     board: [u8; BOARD_MAX],
     board_len: u8,
@@ -211,6 +216,7 @@ impl Info {
             flags,
             device_id,
             jedec,
+            wdt_ms: 0,
             regions: [None; 3],
             board: b,
             board_len: n as u8,
@@ -239,20 +245,30 @@ impl Info {
         core::str::from_utf8(&self.board[..usize::from(self.board_len)]).unwrap_or("")
     }
 
+    /// Bytes before the region list: protocol, flags, device id, JEDEC id, watchdog ms, count.
+    const FIXED: usize = 1 + 1 + 8 + 3 + 4 + 1;
+
+    /// Sets the watchdog timeout reported.
+    pub fn with_wdt_ms(mut self, ms: u32) -> Self {
+        self.wdt_ms = ms;
+        self
+    }
+
     /// Largest encoded size.
-    pub const MAX_LEN: usize = 1 + 1 + 8 + 3 + 1 + 3 * 9 + 1 + BOARD_MAX;
+    pub const MAX_LEN: usize = 1 + 1 + 8 + 3 + 4 + 1 + 3 * 9 + 1 + BOARD_MAX;
 
     /// Writes the wire form into `out`; returns its length, or `None` if `out` is too small.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let count = self.regions.iter().flatten().count();
-        let need = 1 + 1 + 8 + 3 + 1 + count * 9 + 1 + usize::from(self.board_len);
+        let need = Self::FIXED + count * 9 + 1 + usize::from(self.board_len);
         let out = out.get_mut(..need)?;
         out[0] = self.protocol;
         out[1] = self.flags;
         out[2..10].copy_from_slice(&self.device_id);
         out[10..13].copy_from_slice(&self.jedec);
-        out[13] = count as u8;
-        let mut at = 14;
+        out[13..17].copy_from_slice(&self.wdt_ms.to_le_bytes());
+        out[17] = count as u8;
+        let mut at = Self::FIXED;
         for r in self.regions() {
             out[at] = r.region.code();
             out[at + 1..at + 5].copy_from_slice(&r.base.to_le_bytes());
@@ -272,14 +288,14 @@ impl Info {
     /// regions, a repeated region, a name over [`BOARD_MAX`] or not UTF-8);
     /// [`ArgError::BadRegion`] for an unknown region code.
     pub fn decode(p: &[u8]) -> Result<Self, ArgError> {
-        if p.len() < 15 {
+        if p.len() < Self::FIXED + 1 {
             return Err(ArgError::BadLength);
         }
-        let count = usize::from(p[13]);
+        let count = usize::from(p[17]);
         if count > 3 {
             return Err(ArgError::BadLength);
         }
-        let name_at = 14 + count * 9;
+        let name_at = Self::FIXED + count * 9;
         let name_len = usize::from(*p.get(name_at).ok_or(ArgError::BadLength)?);
         if name_len > BOARD_MAX || p.len() != name_at + 1 + name_len {
             return Err(ArgError::BadLength);
@@ -289,8 +305,9 @@ impl Info {
         device_id.copy_from_slice(&p[2..10]);
         let mut info = Info::new(p[1], device_id, [p[10], p[11], p[12]], name);
         info.protocol = p[0];
+        info.wdt_ms = u32_at(p, 13);
         for i in 0..count {
-            let at = 14 + i * 9;
+            let at = Self::FIXED + i * 9;
             let r = RegionInfo {
                 region: region(p[at])?,
                 base: u32_at(p, at + 1),
@@ -370,6 +387,7 @@ mod tests {
             [0x85, 0x60, 0x15],
             "xiao_nrf52840",
         )
+        .with_wdt_ms(30_000)
         .with_region(RegionInfo {
             region: Region::Bond,
             base: 0xD_0000,
@@ -395,6 +413,7 @@ mod tests {
         let back = Info::decode(&out[..n]).unwrap();
         assert_eq!(back, i);
         assert_eq!(back.board(), "xiao_nrf52840");
+        assert_eq!(back.wdt_ms, 30_000);
         assert_eq!(back.regions().count(), 3);
         assert_eq!(back.region(Region::Ext).unwrap().len, 0x20_0000);
         // Without the external flash.
@@ -432,16 +451,16 @@ mod tests {
         let mut out = [0u8; Info::MAX_LEN];
         let n = sample().encode(&mut out).unwrap();
         let mut p = out[..n].to_vec();
-        p[13] = 4; // four regions
+        p[17] = 4; // four regions
         assert_eq!(Info::decode(&p), Err(ArgError::BadLength));
         let mut p = out[..n].to_vec();
-        p[14] = 9; // unknown region code
+        p[18] = 9; // unknown region code
         assert_eq!(Info::decode(&p), Err(ArgError::BadRegion));
         let mut p = out[..n].to_vec();
-        p[14 + 9] = p[14]; // a region listed twice
+        p[18 + 9] = p[18]; // a region listed twice
         assert_eq!(Info::decode(&p), Err(ArgError::BadLength));
         let mut p = out[..n].to_vec();
-        let name_at = 14 + 27;
+        let name_at = 18 + 27;
         p[name_at] = 200; // name length beyond the payload and the cap
         assert_eq!(Info::decode(&p), Err(ArgError::BadLength));
         let mut p = out[..n].to_vec();

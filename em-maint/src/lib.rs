@@ -41,12 +41,9 @@ pub const TRAILER_LEN: usize = 4;
 pub const SECTOR_LEN: usize = 4096;
 /// Most data bytes one frame carries (a full sector or a READ reply).
 pub const MAX_DATA: usize = 4096;
-/// Room for the command arguments in front of the data (a region, an offset, a length).
-pub const MAX_ARGS: usize = 16;
-/// Largest payload: [`MAX_DATA`] bytes plus the arguments. The data cap is 4096 bytes; the
-/// arguments of WRITE_SECTOR (5 bytes) ride in the same frame as the sector, so the payload
-/// limit is a little above 4096.
-pub const MAX_PAYLOAD: usize = MAX_DATA + MAX_ARGS;
+/// Largest payload: the WRITE_SECTOR arguments ([`args::WriteArgs::LEN`] bytes) plus one sector
+/// of [`MAX_DATA`] bytes. The other commands' arguments are smaller.
+pub const MAX_PAYLOAD: usize = MAX_DATA + args::WriteArgs::LEN;
 /// Largest frame on the wire.
 pub const MAX_FRAME: usize = HEADER_LEN + MAX_PAYLOAD + TRAILER_LEN;
 
@@ -175,6 +172,7 @@ mod tests {
     #[test]
     fn limits_fit_a_length_field() {
         const { assert!(MAX_PAYLOAD <= u16::MAX as usize) };
-        const { assert!(MAX_ARGS > 5) };
+        assert_eq!(MAX_PAYLOAD, 4101);
+        const { assert!(args::ReadArgs::LEN <= MAX_PAYLOAD && args::ShaArgs::LEN <= MAX_PAYLOAD) };
     }
 }
