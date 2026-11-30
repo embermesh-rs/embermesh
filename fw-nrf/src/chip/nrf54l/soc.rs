@@ -29,7 +29,8 @@ use crate::pure::xtal::{hfxo_intcap, lfxo_intcap, needs_rereset};
 
 /// What `start dfu` does: nothing; there is no DFU bootloader (ZephCore: "flash over SWD").
 pub const DFU: DfuSupport = DfuSupport::None;
-/// Whether `start ota` reboots into a BLE OTA mode: there is none on this chip.
+/// Whether `start ota` reboots into a BLE OTA mode (`NrfBoard::ota_start`): there is none on
+/// this chip, so `start ota` answers "no OTA in this build".
 pub const OTA_REBOOT: bool = false;
 /// Whether `get pwrmgt.*` is supported (ZephCore: nRF52 only; the nRF54L answers unsupported).
 pub const PWRMGT: bool = false;

@@ -535,15 +535,19 @@ impl MeshHooks for Hooks {
         }
     }
 
-    /// A halt the UI asked for (BLE DFU, power off): handed to the mesh loop, which records the
-    /// shutdown reason and halts after the step's saves.
-    #[cfg(feature = "display")]
+    /// A halt the UI asked for (BLE DFU, power off) or a bonded phone's buttonless DFU request:
+    /// handed to the mesh loop, which records the shutdown reason and halts after the step's
+    /// saves. The BLE task wakes the mesh task with its request, so the reboot follows at once.
+    /// A UI power-off wins over a DFU request that arrives in the same step.
     fn take_halt(&mut self) -> Option<Halt> {
+        let dfu = self.ble.is_some_and(BleShared::take_dfu_request);
+        #[cfg(feature = "display")]
         match display::take_halt() {
-            Some(true) => Some(Halt::Reboot(RebootKind::BleOta)),
-            Some(false) => Some(Halt::PowerOff),
-            None => None,
+            Some(true) => return Some(Halt::Reboot(RebootKind::BleOta)),
+            Some(false) => return Some(Halt::PowerOff),
+            None => {}
         }
+        dfu.then_some(Halt::Reboot(RebootKind::BleOta))
     }
 
     /// The low-battery screen is drawn by the display task, which cannot run once `halt` blocks
@@ -601,7 +605,8 @@ impl MeshHooks for Hooks {
             warn!("halt: the radio did not confirm its sleep in {SLEEP_WAIT_MS} ms");
         }
         match h {
-            Halt::Reboot(RebootKind::Normal) => boot::reboot(),
+            // WifiOta is ESP32-only: no nRF board asks for it.
+            Halt::Reboot(RebootKind::Normal | RebootKind::WifiOta) => boot::reboot(),
             Halt::Reboot(RebootKind::Bootloader) => boot::reboot_to_bootloader(),
             Halt::Reboot(RebootKind::BleOta) => boot::reboot_to_ota(),
             Halt::PowerOff | Halt::LowBattery => self.power_off(),

@@ -289,6 +289,9 @@ gps = []
 epd = ["display"]
 # The chip: exactly one of `nrf52840` and `nrf54l15` (chip/mod.rs refuses anything else).
 # nrf52840 (the shipped boards: nRF52 UF2 bootloader, USB CDC ACM wired link, RTC1 time driver).
+# `em-app/ble-dfu`: the buttonless DFU GATT service, since the Adafruit bootloader has a BLE DFU
+# mode. Only the companions start BLE, so only their images carry it; the nRF54L15 has no
+# bootloader and goes without.
 nrf52840 = [
     "embassy-nrf/nrf52840",
     "embassy-nrf/time-driver-rtc1",
@@ -297,6 +300,7 @@ nrf52840 = [
     "nrf-sdc/nrf52840",
     "dep:embassy-usb",
     "em-app/usb",
+    "em-app/ble-dfu",
 ]
 # nrf54l15 (the XIAO nRF54L15; no bootloader, SWD only; UARTE20 wired link; GRTC time driver
 # at 1 MHz, on CC[0] in the vendored embassy-nrf). Build with `--no-default-features` and

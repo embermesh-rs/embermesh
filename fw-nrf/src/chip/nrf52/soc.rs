@@ -20,10 +20,9 @@ const DFU_MAGIC_OTA: u32 = 0xA8;
 
 /// What `start dfu` does: reboot into the UF2 bootloader.
 pub const DFU: DfuSupport = DfuSupport::Nrf52;
-/// Whether `start ota` reboots into the bootloader's BLE OTA. The nRF52 images answer `start ota`
-/// with "no OTA in this build" (the CLI host's default), which stays: the BLE OTA reboot is wired
-/// in `Halt` but no command reaches it. Flipping this is a behaviour change, not part of this change.
-pub const OTA_REBOOT: bool = false;
+/// Whether `start ota` reboots into the bootloader's BLE OTA DFU mode (`NrfBoard::ota_start`):
+/// yes, the Adafruit bootloader of every nRF52 board has it.
+pub const OTA_REBOOT: bool = true;
 /// Whether `get pwrmgt.*` is supported (ZephCore: nRF52 only).
 pub const PWRMGT: bool = true;
 /// The RESETREAS bit table of this chip, for `pure::reset::reset_reason_text`.

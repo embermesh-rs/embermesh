@@ -21,6 +21,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use embermesh::board::Board;
+use embermesh::cli::{OtaStart, OtaStop};
 use embermesh::storage::StorageUsage;
 use heapless::{String, Vec};
 
@@ -415,6 +416,20 @@ impl NrfBoard {
 }
 
 impl Board for NrfBoard {
+    /// `start ota` reboots into the BLE OTA DFU bootloader where the chip has one
+    /// (`soc::OTA_REBOOT`: the nRF52); the nRF54L15 has none.
+    fn ota_start(&mut self) -> OtaStart {
+        if crate::chip::soc::OTA_REBOOT {
+            OtaStart::RebootToDfu
+        } else {
+            OtaStart::Unavailable
+        }
+    }
+
+    fn ota_stop(&mut self) -> OtaStop {
+        OtaStop::NotSupported
+    }
+
     fn manufacturer(&self) -> &str {
         self.spec.manufacturer
     }
