@@ -155,8 +155,25 @@ pub fn make_manifest(dir: &Path, layout: &Layout, names: &[&str]) -> Result<()> 
 
 /// The text of `board.txt` for a backup made for `layout`.
 pub fn board_text(layout: &Layout) -> String {
+    board_text_from(layout, "xtask backup")
+}
+
+/// The text of `board.txt` with a given `source` line (what made the backup, and for the
+/// nRF52840 what the bootloader said it was). The source is cut to one line of printable ASCII.
+pub fn board_text_from(layout: &Layout, source: &str) -> String {
+    let source: String = source
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .take(200)
+        .collect();
     format!(
-        "format=1\nboard={}\nchip={}\nsource=xtask backup\n",
+        "format=1\nboard={}\nchip={}\nsource={source}\n",
         layout.board, layout.chip
     )
 }

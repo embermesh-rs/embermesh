@@ -15,7 +15,7 @@ use crate::cli::FlashArgs;
 use crate::table::Chip;
 use crate::{Error, Result, run};
 
-const SERIAL_DIR: &str = "/dev/serial/by-id";
+pub(crate) const SERIAL_DIR: &str = "/dev/serial/by-id";
 const DISK_DIR: &str = "/dev/disk/by-id";
 /// Prefix of the USB CDC port names of EmberMesh firmware.
 const CDC_PREFIX: &str = "usb-EmberMesh_";
@@ -79,7 +79,7 @@ fn list(set: &BTreeMap<String, String>) -> String {
     }
 }
 
-fn names(dir: &str) -> Vec<String> {
+pub(crate) fn names(dir: &str) -> Vec<String> {
     fs::read_dir(dir)
         .map(|rd| {
             rd.filter_map(|e| e.ok()?.file_name().into_string().ok())
@@ -116,7 +116,7 @@ pub fn touch_name<I: IntoIterator<Item = String>>(names: I, serial: &str) -> Opt
     (i < same.len()).then(|| same.swap_remove(i))
 }
 
-fn cdc_path(serial: &str) -> Option<PathBuf> {
+pub(crate) fn cdc_path(serial: &str) -> Option<PathBuf> {
     touch_name(names(SERIAL_DIR), serial).map(|n| Path::new(SERIAL_DIR).join(n))
 }
 
@@ -149,11 +149,11 @@ pub(crate) fn run_bounded(cmd: &mut Command, secs: u64) -> Result<()> {
     }
 }
 
-fn drive_path(serial: &str) -> PathBuf {
+pub(crate) fn drive_path(serial: &str) -> PathBuf {
     Path::new(DISK_DIR).join(format!("{DRIVE_PREFIX}{serial}-0:0"))
 }
 
-fn wait_for(what: &str, secs: u64, mut ready: impl FnMut() -> bool) -> Result<()> {
+pub(crate) fn wait_for(what: &str, secs: u64, mut ready: impl FnMut() -> bool) -> Result<()> {
     let end = Instant::now() + Duration::from_secs(secs);
     while !ready() {
         if Instant::now() >= end {

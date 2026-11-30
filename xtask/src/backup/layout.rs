@@ -33,6 +33,8 @@ pub struct FileSpec {
 
 /// The chip name of the nRF54L15 boards, in `board.txt` and for probe-rs.
 pub const NRF54L15: &str = "nRF54L15";
+/// The chip name of the nRF52840 boards.
+pub const NRF52840: &str = "nRF52840";
 
 /// The backup layout of one board.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,7 +101,7 @@ const XIAO54: Layout = Layout {
 
 const XIAO52: Layout = Layout {
     board: Board::Xiao,
-    chip: "nRF52840",
+    chip: NRF52840,
     files: &[
         spec("lfs.bin", Space::Flash, LFS52, LFS52_LEN),
         spec("bond.bin", Space::Flash, BOND52, BOND52_LEN),
@@ -107,36 +109,36 @@ const XIAO52: Layout = Layout {
         spec("ext.bin", Space::Qspi, 0, EXT_LEN),
         stock("stock.uf2"),
     ],
-    implemented: false,
+    implemented: true,
 };
 
 const T1: Layout = Layout {
     board: Board::HeltecT1,
-    chip: "nRF52840",
+    chip: NRF52840,
     files: &[
         spec("lfs.bin", Space::Flash, LFS52, LFS52_LEN),
         spec("bond.bin", Space::Flash, BOND52, BOND52_LEN),
         spec("app.bin", Space::Flash, 0x26000, BOND52 - 0x26000),
         stock("stock.uf2"),
     ],
-    implemented: false,
+    implemented: true,
 };
 
 const RAK: Layout = Layout {
     board: Board::Rak3401,
-    chip: "nRF52840",
+    chip: NRF52840,
     files: &[
         spec("lfs.bin", Space::Flash, LFS52, LFS52_LEN),
         spec("bond.bin", Space::Flash, BOND52, BOND52_LEN),
         spec("app.bin", Space::Flash, 0x26000, BOND52 - 0x26000),
         stock("stock.uf2"),
     ],
-    implemented: false,
+    implemented: true,
 };
 
 const TECHO: Layout = Layout {
     board: Board::Techo,
-    chip: "nRF52840",
+    chip: NRF52840,
     files: &[
         spec("lfs.bin", Space::Flash, LFS52, LFS52_LEN),
         spec("bond.bin", Space::Flash, BOND52, BOND52_LEN),
@@ -144,7 +146,7 @@ const TECHO: Layout = Layout {
         spec("ext.bin", Space::Qspi, 0, EXT_LEN),
         stock("stock.uf2"),
     ],
-    implemented: false,
+    implemented: true,
 };
 
 /// The layout of `board`.
@@ -185,7 +187,7 @@ mod tests {
     fn nrf52_apps_start_at_the_table_base_and_end_at_the_bond_store() {
         for board in [Board::Xiao, Board::HeltecT1, Board::Rak3401, Board::Techo] {
             let l = layout(board);
-            assert!(!l.implemented, "{board}");
+            assert!(l.implemented, "{board}");
             let app = l.file("app.bin").unwrap();
             let bases: Vec<u32> = IMAGES
                 .iter()

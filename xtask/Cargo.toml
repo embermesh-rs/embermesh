@@ -12,3 +12,4 @@ workspace = true
 
 [dependencies]
 ctrlc = { version = "3.5.3", features = ["termination"] }
+em-maint = { path = "../em-maint" }

@@ -10,6 +10,7 @@ mod e2e;
 mod hash;
 pub mod layout;
 mod manifest;
+mod nrf52;
 mod nrf54;
 mod probe;
 mod safety;
@@ -37,6 +38,7 @@ pub fn run(root: &Path, cmd: &BackupCommand) -> Result<()> {
     // Only a chip with a backend gets past here, whatever `implemented` says.
     match layout(board).chip {
         layout::NRF54L15 => run_nrf54(root, board, cmd),
+        layout::NRF52840 => nrf52::run(root, cmd),
         chip => Err(Error::from(format!(
             "{verb} for {board} ({chip}) has no backend"
         ))),
@@ -96,15 +98,29 @@ mod tests {
     }
 
     #[test]
-    fn boards_without_a_backend_say_so() {
+    fn the_nrf52_boards_need_a_serial_and_never_guess() {
         for board in ["xiao", "t1", "rak", "techo"] {
             for sub in ["backup", "restore", "recover"] {
                 let e = run(Path::new("/"), &cmd(sub, board))
                     .unwrap_err()
                     .to_string();
-                assert!(e.contains("not implemented yet"), "{sub} {board}: {e}");
+                assert!(e.contains("--serial is required"), "{sub} {board}: {e}");
             }
         }
+        let c = args::parse(
+            "recover",
+            ["rak", "d", "--serial", "../x"].map(String::from),
+        )
+        .unwrap();
+        let e = run(Path::new("/"), &c).unwrap_err().to_string();
+        assert!(e.contains("not a board serial"), "{e}");
+        let c = args::parse(
+            "recover",
+            ["rak", "d", "--restore-full", "--serial", "0123456789ABCDEF"].map(String::from),
+        )
+        .unwrap();
+        let e = run(Path::new("/"), &c).unwrap_err().to_string();
+        assert!(e.contains("for the nRF54L15"), "{e}");
     }
 
     #[test]

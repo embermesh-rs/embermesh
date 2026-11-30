@@ -77,6 +77,23 @@ fn cleanup_all() {
     cleanup_where(|_| true);
 }
 
+/// What the signal handler runs, limited to the cleanups of paths below `root`: the registry is
+/// process-wide, and tests running in parallel have live entries of their own in it.
+#[cfg(test)]
+pub(super) fn cleanup_under(root: &Path) {
+    let (run, keep): (Vec<_>, Vec<_>) =
+        std::mem::take(&mut *pending())
+            .into_iter()
+            .partition(|(_, c)| match c {
+                Cleanup::Dir(p) => p.starts_with(root),
+                Cleanup::Files { files, .. } => files.iter().all(|f| f.starts_with(root)),
+            });
+    pending().extend(keep);
+    for (_, c) in run {
+        c.run();
+    }
+}
+
 /// On SIGINT and SIGTERM: clean up, then exit with the shell's status for the signal.
 pub fn install_signal_cleanup() -> Result<()> {
     ctrlc::set_handler(|| {

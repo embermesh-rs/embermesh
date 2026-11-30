@@ -15,12 +15,12 @@ usage: cargo xtask <command>
   backup <board> [--serial <SERIAL>] <dir>
   restore <board> [--serial <SERIAL>] <dir> [--app backup|none|<role> | --image <file>]
           [--data-only] [--safety-backup <dir>]     (--app, --image, --data-only and
-          --safety-backup are nRF52840 options: not available yet)
+          --safety-backup are nRF52840 options)
   recover <board> [--serial <SERIAL>] <dir> [--restore-full | --stock-hex]
 
 boards: xiao-nrf52840 (xiao), heltec-t1 (t1), rak3401-1w (rak), lilygo-techo (techo),
         xiao-nrf54l15 (xiao54)
-roles:  companion repeater room-server sensor kiss bringup p256-selftest
+roles:  companion repeater room-server sensor kiss maint bringup p256-selftest
 
 build writes fw-nrf/out/<bin>.{elf,bin,uf2} (nRF52840) or <bin>.{elf,hex} (nRF54L15).
 --dev builds the nRF54L15 `-dev` variant (uart-companion, debug-awake, rtt,
@@ -29,10 +29,17 @@ hang-test; a companion also keeps its logs at DEBUG, as with VERBOSE=1).
 Environment: ONLY=\"bin ...\" (build all), VERBOSE=1, UF2CONV=<path>, SOURCE_DATE_EPOCH.
 flash: nRF52840 boards need --serial; for the nRF54L15 --serial is an optional probe selector
 VID:PID:SERIAL.
-backup, restore, recover: only the nRF54L15 (xiao54) works so far; the other boards say
-`not implemented yet`. For xiao54, --serial is the probe selector VID:PID:SERIAL (default:
-NRF54_PROBE). `recover` erases the whole chip, so run `backup` first; `restore` puts the
-backup's full.bin back without an erase and takes none of the options in [].";
+backup, restore, recover: the nRF54L15 (xiao54) and the nRF52840 boards work. For xiao54,
+--serial is the probe selector VID:PID:SERIAL (default: NRF54_PROBE). `recover` erases the
+whole chip, so run `backup` first; `restore` puts the backup's full.bin back without an erase
+and takes none of the options in [].
+nRF52840: --serial is required. The tool flashes the `maint` image (build it with `cargo xtask
+build <board> maint`), reads or writes the bond store, /lfs and /ext over USB, and flashes the
+app back. restore first takes a safety backup into <dir>.before-<UTC> (or --safety-backup),
+writes only the sectors that differ, compares SHA-256, then puts the app given by --app
+(default: the backup's app.bin; `none` leaves the board in the bootloader; --data-only keeps the
+app that was on the board). recover is restore from a drive you opened by double-tapping reset;
+it never erases the whole chip.";
 
 /// A parsed command line.
 #[derive(Debug, PartialEq, Eq)]
