@@ -34,9 +34,19 @@ pub struct RestoreOpts {
 }
 
 impl RestoreOpts {
-    /// Whether no option was given.
-    pub fn is_empty(&self) -> bool {
-        *self == RestoreOpts::default()
+    /// The options that were given, by their command-line names, in usage order.
+    pub fn given(&self) -> Vec<&'static str> {
+        [
+            (self.app.is_some(), "--app"),
+            (self.image.is_some(), "--image"),
+            (self.data_only, "--data-only"),
+            (self.safety_backup.is_some(), "--safety-backup"),
+            (self.clone_identity, "--clone-identity"),
+            (self.allow_unknown_bootloader, "--allow-unknown-bootloader"),
+        ]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect()
     }
 }
 
@@ -64,7 +74,7 @@ pub enum BackupCommand {
         serial: Option<String>,
         dir: PathBuf,
         image: RecoverImage,
-        /// `--clone-identity` (nRF52840).
+        /// `--clone-identity` (nRF52840 and ESP32-S3).
         clone_identity: bool,
         /// `--allow-unknown-bootloader` (nRF52840).
         allow_unknown_bootloader: bool,
@@ -318,7 +328,7 @@ mod tests {
         let Ok(BackupCommand::Restore { opts, dir, .. }) = p("restore", "xiao54 /b/x") else {
             panic!("parse failed")
         };
-        assert!(opts.is_empty());
+        assert!(opts.given().is_empty());
         assert_eq!(dir, PathBuf::from("/b/x"));
         let Ok(BackupCommand::Restore { opts, .. }) = p(
             "restore",
@@ -409,6 +419,29 @@ mod tests {
             })
         ));
         assert!(p("backup", "rak d --clone-identity").is_err());
+    }
+
+    #[test]
+    fn restore_names_the_options_given() {
+        let Ok(BackupCommand::Restore { opts, .. }) = p("restore", "xiao54 d") else {
+            panic!("parse failed")
+        };
+        assert!(opts.given().is_empty());
+        let Ok(BackupCommand::Restore { opts, .. }) = p(
+            "restore",
+            "xiao54 d --allow-unknown-bootloader --safety-backup s --clone-identity --app none",
+        ) else {
+            panic!("parse failed")
+        };
+        assert_eq!(
+            opts.given(),
+            [
+                "--app",
+                "--safety-backup",
+                "--clone-identity",
+                "--allow-unknown-bootloader"
+            ]
+        );
     }
 
     #[test]

@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
+use super::safety::Tracked;
 use crate::flash::valid_probe;
 use crate::{Error, Result};
 
@@ -257,45 +258,74 @@ impl Probe {
     }
 }
 
-/// Runs `cmd` and returns its stdout; stderr passes through. The command is killed if it has
-/// not exited within `secs`.
+/// The most bytes of output [`capture`] accepts.
+pub const CAPTURE_MAX: usize = 64 * 1024 * 1024;
+
+/// Runs `cmd` and returns its stdout; stderr passes through. The command is killed if it has not
+/// exited within `secs`, or writes more than [`CAPTURE_MAX`] bytes.
 pub fn capture(cmd: &mut Command, secs: u64) -> Result<Vec<u8>> {
+    capture_max(cmd, secs, CAPTURE_MAX)
+}
+
+/// [`capture`] with a limit on the output: at most `max` bytes are read, and a command that
+/// writes more is killed.
+pub fn capture_max(cmd: &mut Command, secs: u64, max: usize) -> Result<Vec<u8>> {
     let program = cmd.get_program().to_owned();
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| Error::from(format!("{program:?}: {e}")))?;
-    let mut pipe = child.stdout.take().expect("stdout was piped");
+    let child = Tracked::new(
+        cmd.stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| Error::from(format!("{program:?}: {e}")))?,
+    );
+    let pipe = child.take_stdout().expect("stdout was piped");
+    // One byte more than `max` is read, to tell a full pipe from an overlong one; the rest is
+    // never read.
     let reader = thread::spawn(move || {
         let mut buf = Vec::new();
-        pipe.read_to_end(&mut buf).map(|_| buf)
+        pipe.take(max as u64 + 1).read_to_end(&mut buf).map(|_| buf)
     });
     let end = Instant::now() + Duration::from_secs(secs);
-    let timeout = |child: &mut std::process::Child| {
-        let _ = child.kill();
-        let _ = child.try_wait();
+    let timeout = || {
+        child.kill();
         Error::from(format!("{program:?} did not finish within {secs} s"))
     };
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= end {
-            return Err(timeout(&mut child));
-        }
-        sleep(Duration::from_millis(20));
+    let too_long = || {
+        child.kill();
+        Error::from(format!("{program:?} wrote more than {max} bytes; killed"))
     };
-    // The command has exited, but a grandchild may hold the pipe open: the read has the same
-    // deadline, and a reader that does not finish is left behind (it ends with the pipe).
-    while !reader.is_finished() {
+    let mut status = None;
+    let buf = loop {
+        if status.is_none() {
+            status = child.try_wait()?;
+        }
+        // The reader ends at the end of the output or at the limit; a command that has exited
+        // but whose grandchild holds the pipe open is bounded by the same deadline.
+        if reader.is_finished() {
+            let buf = reader
+                .join()
+                .map_err(|_| Error::from("output reader panicked"))??;
+            if buf.len() > max {
+                return Err(too_long());
+            }
+            break buf;
+        }
         if Instant::now() >= end {
-            return Err(timeout(&mut child));
+            return Err(timeout());
         }
         sleep(Duration::from_millis(5));
-    }
-    let buf = reader
-        .join()
-        .map_err(|_| Error::from("output reader panicked"))??;
+    };
+    // The output is complete; the command must still exit in time.
+    let status = loop {
+        if let Some(s) = status {
+            break s;
+        }
+        status = child.try_wait()?;
+        if status.is_none() {
+            if Instant::now() >= end {
+                return Err(timeout());
+            }
+            sleep(Duration::from_millis(5));
+        }
+    };
     if status.success() {
         Ok(buf)
     } else {
@@ -422,5 +452,15 @@ mod tests {
         let err = capture(&mut c, 1).unwrap_err().to_string();
         assert!(err.contains("did not finish"), "{err}");
         assert!(t.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn capture_stops_an_overlong_output() {
+        let mut c = Command::new("yes");
+        let err = capture_max(&mut c, 10, 1000).unwrap_err().to_string();
+        assert!(err.contains("more than 1000 bytes"), "{err}");
+        let out = capture_max(Command::new("echo").arg("abc"), 10, 4).unwrap();
+        assert_eq!(out, b"abc\n");
+        assert!(capture_max(Command::new("echo").arg("abc"), 10, 3).is_err());
     }
 }

@@ -10,14 +10,17 @@ pub enum Chip {
     Nrf52840,
     /// nRF54L15, flashed over SWD.
     Nrf54l15,
+    /// ESP32-S3, built in `fw-esp` and flashed over its USB-Serial-JTAG port with `espflash`.
+    Esp32s3,
 }
 
 impl Chip {
-    /// The Cargo feature that selects the chip in `fw-nrf`.
+    /// The Cargo feature that selects the chip in `fw-nrf` (and `fw-esp`).
     pub const fn feature(self) -> &'static str {
         match self {
             Chip::Nrf52840 => "nrf52840",
             Chip::Nrf54l15 => "nrf54l15",
+            Chip::Esp32s3 => "esp32s3",
         }
     }
 
@@ -26,38 +29,46 @@ impl Chip {
         match self {
             Chip::Nrf52840 => None,
             Chip::Nrf54l15 => Some("thumbv8m.main-none-eabihf"),
+            // The target is the default of `fw-esp/.cargo`.
+            Chip::Esp32s3 => None,
         }
     }
 
-    /// Directory below `fw-nrf/target` that holds the release ELFs.
+    /// Directory below the firmware's `target` that holds the release ELFs.
     pub const fn target_dir(self) -> &'static str {
         match self {
             Chip::Nrf52840 => "thumbv7em-none-eabihf",
             Chip::Nrf54l15 => "thumbv8m.main-none-eabihf",
+            Chip::Esp32s3 => "xtensa-esp32s3-none-elf",
         }
     }
 
-    /// End of the application window (exclusive).
+    /// End of the application window (exclusive). On the ESP32-S3 it is the end of the smaller
+    /// `factory` partition (the XIAO's, 0x10000 + 0x1C6000), so a RAK3112 image is held to it too.
     pub const fn limit(self) -> u32 {
         match self {
             Chip::Nrf52840 => 0xD_0000,
             Chip::Nrf54l15 => 0x14_A000,
+            Chip::Esp32s3 => 0x1D_6000,
         }
     }
 
-    /// Start of RAM as the linker sees it.
+    /// Start of RAM as the linker sees it. Unused on the ESP32-S3, which has no RAM gate.
     pub const fn ram_start(self) -> u32 {
         match self {
             Chip::Nrf52840 => 0x2000_0008,
             Chip::Nrf54l15 => 0x2000_0000,
+            Chip::Esp32s3 => 0,
         }
     }
 
-    /// Image size in bytes above which the build fails.
+    /// Image size in bytes above which the build fails. On the ESP32-S3 it is the size of the
+    /// `.bin` (flash from the application base), the `factory` partition.
     pub const fn fail_bytes(self) -> u32 {
         match self {
             Chip::Nrf52840 => 640 * 1024,
             Chip::Nrf54l15 => self.limit(),
+            Chip::Esp32s3 => 0x1C_6000,
         }
     }
 }
@@ -75,16 +86,22 @@ pub enum Board {
     Techo,
     /// Seeed XIAO nRF54L15.
     Xiao54,
+    /// Seeed XIAO ESP32-S3 with the Wio-SX1262 (8 MB flash).
+    XiaoEsp32s3,
+    /// RAK3112 (ESP32-S3R8, 16 MB flash). Its images are for development and test until soaked.
+    Rak3112,
 }
 
 impl Board {
     /// Every board, in table order.
-    pub const ALL: [Board; 5] = [
+    pub const ALL: [Board; 7] = [
         Board::Xiao,
         Board::HeltecT1,
         Board::Rak3401,
         Board::Techo,
         Board::Xiao54,
+        Board::XiaoEsp32s3,
+        Board::Rak3112,
     ];
 
     /// Canonical command-line name.
@@ -95,6 +112,8 @@ impl Board {
             Board::Rak3401 => "rak3401-1w",
             Board::Techo => "lilygo-techo",
             Board::Xiao54 => "xiao-nrf54l15",
+            Board::XiaoEsp32s3 => "xiao-esp32s3",
+            Board::Rak3112 => "rak3112",
         }
     }
 
@@ -105,6 +124,8 @@ impl Board {
             Board::Rak3401 => "rak",
             Board::Techo => "techo",
             Board::Xiao54 => "xiao54",
+            Board::XiaoEsp32s3 => "xiaos3",
+            Board::Rak3112 => "rak3112",
         }
     }
 
@@ -258,6 +279,9 @@ pub struct Image {
     pub target_kib: u32,
     /// Whether the image is a shipped node image; debug-only and tool images are not.
     pub shipped: bool,
+    /// Whether the image goes into the release assets. A shipped image that is still for
+    /// development and test (the RAK3112) is built but not released.
+    pub release: bool,
 }
 
 const fn img(
@@ -270,6 +294,7 @@ const fn img(
 ) -> Image {
     let chip = match board {
         Board::Xiao54 => Chip::Nrf54l15,
+        Board::XiaoEsp32s3 | Board::Rak3112 => Chip::Esp32s3,
         _ => Chip::Nrf52840,
     };
     Image {
@@ -281,19 +306,28 @@ const fn img(
         base,
         target_kib,
         shipped: !role.is_dev() && !role.is_tool(),
+        // RAK3112 images are dev and test only until they have been soaked.
+        release: !role.is_dev() && !role.is_tool() && !matches!(board, Board::Rak3112),
     }
 }
 
 const XIAO_BASE: u32 = 0x27000;
 const S140V6_BASE: u32 = 0x26000;
+/// The `factory` partition of the ESP32-S3 tables.
+const ESP_BASE: u32 = 0x10000;
+/// Warn target (KiB) of the ESP32-S3 companion: the first full build is 793 KiB, against ZephCore's
+/// XIAO ESP32-S3 images of about 778 KiB; the BLE controller and its heap dominate it.
+const ESP_COMPANION_TARGET: u32 = 800;
+/// Warn target (KiB) of the other ESP32-S3 roles: the first full builds are 284 to 419 KiB.
+const ESP_TARGET: u32 = 424;
 
-use Board::{HeltecT1, Rak3401, Techo, Xiao, Xiao54};
+use Board::{HeltecT1, Rak3112, Rak3401, Techo, Xiao, Xiao54, XiaoEsp32s3};
 use Role::{Bringup, Companion, Kiss, Maint, P256Selftest, Repeater, RoomServer, Sensor};
 
 const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::Epd, Feature::Gps];
 
 /// Every image, in build order. Each image is its own cargo invocation.
-pub const IMAGES: [Image; 30] = [
+pub const IMAGES: [Image; 39] = [
     img(
         Xiao,
         Repeater,
@@ -465,6 +499,65 @@ pub const IMAGES: [Image; 30] = [
         0,
         0,
     ),
+    // ESP32-S3, built in `fw-esp` (base 0x10000, the `factory` partition).
+    img(
+        XiaoEsp32s3,
+        Companion,
+        "xiao_esp32s3_companion",
+        &[],
+        ESP_BASE,
+        ESP_COMPANION_TARGET,
+    ),
+    img(
+        XiaoEsp32s3,
+        Repeater,
+        "xiao_esp32s3_repeater",
+        &[],
+        ESP_BASE,
+        ESP_TARGET,
+    ),
+    img(
+        XiaoEsp32s3,
+        RoomServer,
+        "xiao_esp32s3_room_server",
+        &[],
+        ESP_BASE,
+        ESP_TARGET,
+    ),
+    img(
+        XiaoEsp32s3,
+        Sensor,
+        "xiao_esp32s3_sensor",
+        &[],
+        ESP_BASE,
+        ESP_TARGET,
+    ),
+    img(
+        XiaoEsp32s3,
+        Kiss,
+        "xiao_esp32s3_kiss",
+        &[],
+        ESP_BASE,
+        ESP_TARGET,
+    ),
+    img(
+        Rak3112,
+        Repeater,
+        "rak3112_repeater",
+        &[],
+        ESP_BASE,
+        ESP_TARGET,
+    ),
+    img(
+        Rak3112,
+        RoomServer,
+        "rak3112_room_server",
+        &[],
+        ESP_BASE,
+        ESP_TARGET,
+    ),
+    img(Rak3112, Sensor, "rak3112_sensor", &[], ESP_BASE, ESP_TARGET),
+    img(Rak3112, Kiss, "rak3112_kiss", &[], ESP_BASE, ESP_TARGET),
 ];
 
 /// Finds the image for a board and role.
@@ -501,7 +594,14 @@ mod tests {
                 .filter(|i| i.chip == chip && i.shipped)
                 .count()
         };
-        assert_eq!((count(Chip::Nrf52840), count(Chip::Nrf54l15)), (17, 5));
+        assert_eq!(
+            (
+                count(Chip::Nrf52840),
+                count(Chip::Nrf54l15),
+                count(Chip::Esp32s3)
+            ),
+            (17, 5, 9)
+        );
     }
 
     #[test]
@@ -526,6 +626,7 @@ mod tests {
             let want = match i.board {
                 Board::Xiao => 0x27000,
                 Board::Xiao54 => 0,
+                Board::XiaoEsp32s3 | Board::Rak3112 => 0x10000,
                 _ => 0x26000,
             };
             assert_eq!(i.base, want, "{}", i.bin);
@@ -542,6 +643,8 @@ mod tests {
                 Board::Rak3401 => "rak3401_1w",
                 Board::Techo => "lilygo_techo",
                 Board::Xiao54 => "xiao_nrf54l15",
+                Board::XiaoEsp32s3 => "xiao_esp32s3",
+                Board::Rak3112 => "rak3112",
             };
             let want = format!("{prefix}_{}", i.role.name().replace('-', "_"));
             assert_eq!(i.bin, want);
@@ -566,6 +669,7 @@ mod tests {
                 if i.chip == Chip::Nrf54l15 {
                     assert_eq!(*f, Feature::P256Selftest, "{} has {f}", i.bin);
                 }
+                assert_ne!(i.chip, Chip::Esp32s3, "{} has {f}", i.bin);
                 if i.shipped {
                     assert_ne!(*f, Feature::P256Selftest, "{}", i.bin);
                 }
@@ -614,7 +718,7 @@ mod tests {
 
     #[test]
     fn size_targets_follow_the_role() {
-        for i in &IMAGES {
+        for i in IMAGES.iter().filter(|i| i.chip != Chip::Esp32s3) {
             let display = matches!(i.board, Board::HeltecT1 | Board::Techo);
             let want = match i.role {
                 Role::Companion if display => 600,
@@ -640,7 +744,7 @@ mod tests {
         assert_eq!(Chip::Nrf54l15.limit(), 0x14A000);
         assert_eq!(Chip::Nrf54l15.ram_start(), 0x2000_0000);
         assert_eq!(Chip::Nrf54l15.fail_bytes(), 0x14A000);
-        for i in &IMAGES {
+        for i in IMAGES.iter().filter(|i| i.chip != Chip::Esp32s3) {
             let (target, min_free) = match i.role {
                 Role::Companion => (560, 16),
                 Role::Repeater => (450, 64),
@@ -671,11 +775,44 @@ mod tests {
             ("techo", Board::Techo),
             ("xiao-nrf54l15", Board::Xiao54),
             ("xiao54", Board::Xiao54),
+            ("xiao-esp32s3", Board::XiaoEsp32s3),
+            ("xiaos3", Board::XiaoEsp32s3),
+            ("rak3112", Board::Rak3112),
         ] {
             assert_eq!(Board::parse(s), Some(b), "{s}");
         }
         assert_eq!(Board::parse("XIAO"), None);
         assert_eq!(Board::parse(""), None);
+    }
+
+    #[test]
+    fn esp32s3_rows_and_the_release_set() {
+        let esp: Vec<_> = IMAGES.iter().filter(|i| i.chip == Chip::Esp32s3).collect();
+        assert_eq!(esp.len(), 9);
+        for i in &esp {
+            assert!(
+                i.shipped && i.base == 0x10000 && i.features.is_empty(),
+                "{}",
+                i.bin
+            );
+            assert_eq!(i.stem(false), i.bin);
+            assert!(!i.dev_only());
+        }
+        // Only the XIAO ESP32-S3 images are released; the RAK3112 has no companion.
+        let released: Vec<_> = esp.iter().filter(|i| i.release).map(|i| i.board).collect();
+        assert_eq!(released, [Board::XiaoEsp32s3; 5]);
+        assert!(find(Board::Rak3112, Role::Companion).is_none());
+        assert_eq!(
+            find(Board::Rak3112, Role::Kiss).map(|i| i.release),
+            Some(false)
+        );
+        // Every nRF image is released exactly when it is shipped.
+        for i in IMAGES.iter().filter(|i| i.chip != Chip::Esp32s3) {
+            assert_eq!(i.release, i.shipped, "{}", i.bin);
+        }
+        // `rak` stays the RAK3401.
+        assert_eq!(Board::parse("rak"), Some(Board::Rak3401));
+        assert_eq!(Chip::Esp32s3.limit() - 0x10000, Chip::Esp32s3.fail_bytes());
     }
 
     #[test]

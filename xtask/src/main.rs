@@ -1,7 +1,7 @@
-//! `cargo xtask`: builds and flashes the firmware images of `fw-nrf`.
+//! `cargo xtask`: builds and flashes the firmware images of `fw-nrf` and `fw-esp`.
 //!
 //! This program runs on the stable host toolchain. It starts cargo inside `fw-nrf`, where
-//! `rust-toolchain.toml` selects the pinned nightly. The board and role table is in [`table`].
+//! `rust-toolchain.toml` selects the pinned nightly, or inside `fw-esp` (the Espressif toolchain). The board and role table is in [`table`].
 
 mod backup;
 mod cli;
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use cli::{BuildArgs, Selection};
-use image::{Options, Tools};
+use image::{EspTools, Options, Tools};
 use table::{Chip, IMAGES, Image};
 
 /// An error with a message for the user.
@@ -119,6 +119,8 @@ fn plan(extras: &[&'static Image], only: &[String]) -> Result<Vec<(&'static Imag
             .filter(|i| i.chip == Chip::Nrf54l15 && !i.shipped && extras.contains(i))
             .map(|i| (i, true)),
     );
+    // The ESP32-S3 images build in `fw-esp`, last. The RAK3112 ones are for development and test.
+    steps.extend(shipped(Chip::Esp32s3).map(|i| (i, false)));
     steps.retain(|(i, _)| wanted(i));
     if steps.is_empty() {
         return Err(Error(format!(
@@ -132,7 +134,6 @@ fn plan(extras: &[&'static Image], only: &[String]) -> Result<Vec<(&'static Imag
 fn build(args: &BuildArgs) -> Result<()> {
     check_epoch(std::env::var("SOURCE_DATE_EPOCH").ok().as_deref())?;
     let root = root();
-    let tools = Tools::locate(&root, std::env::var_os("UF2CONV").map(PathBuf::from))?;
     let opts = Options {
         verbose: std::env::var_os("VERBOSE").is_some_and(|v| !v.is_empty()),
         target_kib: args.target_kib,
@@ -149,13 +150,39 @@ fn build(args: &BuildArgs) -> Result<()> {
         }
         Selection::One(img, dev) => vec![(*img, *dev)],
     };
+    let mut steps = steps;
+    if args.no_esp {
+        let n = steps.len();
+        steps.retain(|(i, _)| i.chip != Chip::Esp32s3);
+        if steps.len() < n {
+            println!("--no-esp: skipping the {} ESP32-S3 images", n - steps.len());
+        }
+    }
+    // Each toolchain is looked for only when an image needs it.
+    let has = |esp: bool| steps.iter().any(|(i, _)| (i.chip == Chip::Esp32s3) == esp);
+    let nrf = has(false)
+        .then(|| Tools::locate(&root, std::env::var_os("UF2CONV").map(PathBuf::from)))
+        .transpose()?;
+    let esp = has(true).then(|| EspTools::locate(&root)).transpose()?;
     let (mut warned, mut rows) = (false, Vec::new());
     for (img, dev) in steps {
-        let built = image::build(&tools, img, dev, &opts)?;
+        let built = match (&nrf, &esp) {
+            (_, Some(esp)) if img.chip == Chip::Esp32s3 => image::build_esp(esp, img, &opts)?,
+            (Some(nrf), _) if img.chip != Chip::Esp32s3 => image::build(nrf, img, dev, &opts)?,
+            _ => unreachable!("the toolchain of every step was located"),
+        };
         warned |= built.warned;
         rows.extend(built.row);
     }
-    println!("images in {}", tools.out.display());
+    if let Some(t) = &nrf {
+        println!("images in {}", t.out.display());
+    }
+    if let Some(t) = &esp {
+        println!(
+            "ESP32-S3 images in {} (.elf, .bin for `cargo xtask flash`, -merged.bin for a blank chip at 0x0)",
+            t.out.display()
+        );
+    }
     if !rows.is_empty() {
         println!("nRF54L15 images (.elf and .hex; flash with `cargo xtask flash <board> <role>`):");
         println!(
@@ -202,8 +229,10 @@ fn list_text() -> String {
             i.chip.feature(),
             i.base,
             target,
-            if i.shipped {
+            if i.release {
                 "shipped"
+            } else if i.shipped {
+                "test"
             } else if i.role.is_tool() {
                 "tool"
             } else {
@@ -226,7 +255,11 @@ fn dispatch() -> Result<()> {
         cli::Command::Build(args) => build(&args)?,
         cli::Command::Flash(args) => flash::flash(&root(), &args)?,
         cli::Command::FlashImage(a) => {
-            backup::flash_elf(&root(), a.board, &a.elf, a.serial.as_deref())?;
+            let esp = backup::esp32s3::FlashOpts {
+                erase_data: a.erase_data,
+                backup: a.backup.as_deref(),
+            };
+            backup::flash_elf(&root(), a.board, &a.elf, a.serial.as_deref(), &esp)?;
         }
         cli::Command::Backup(cmd) => backup::run(&root(), &cmd)?,
     }
@@ -251,7 +284,7 @@ mod tests {
     #[test]
     fn plan_all_is_the_shipped_set_in_order() {
         let steps = plan(&[], &[]).unwrap();
-        assert_eq!(steps.len(), 17 + 4 + 5 + 5);
+        assert_eq!(steps.len(), 17 + 4 + 5 + 5 + 9);
         assert_eq!(steps[0].0.bin, "xiao_nrf52840_repeater");
         assert!(
             steps[..17]
@@ -269,7 +302,15 @@ mod tests {
                 .iter()
                 .all(|(i, d)| i.chip == Chip::Nrf54l15 && !d)
         );
-        assert!(steps[26..].iter().all(|(_, d)| *d));
+        assert!(steps[26..31].iter().all(|(_, d)| *d));
+        // The ESP32-S3 images come last, XIAO first.
+        assert!(
+            steps[31..]
+                .iter()
+                .all(|(i, d)| i.chip == Chip::Esp32s3 && !d)
+        );
+        assert_eq!(steps[31].0.bin, "xiao_esp32s3_companion");
+        assert_eq!(steps[39].0.bin, "rak3112_kiss");
     }
 
     #[test]
@@ -280,10 +321,10 @@ mod tests {
             table::find(Board::Xiao54, Role::Bringup).unwrap(),
         ];
         let steps = plan(&extras, &[]).unwrap();
-        assert_eq!(steps.len(), 17 + 4 + 1 + 5 + 5 + 2);
+        assert_eq!(steps.len(), 17 + 4 + 1 + 5 + 5 + 2 + 9);
         assert_eq!(steps[21].0.bin, "p256_selftest");
         assert_eq!(steps[21].0.chip, Chip::Nrf52840);
-        let tail: Vec<_> = steps[32..].iter().map(|(i, d)| (i.bin, *d)).collect();
+        let tail: Vec<_> = steps[32..34].iter().map(|(i, d)| (i.bin, *d)).collect();
         assert_eq!(tail, [("bringup_nrf54", true), ("p256_selftest", true)]);
     }
 

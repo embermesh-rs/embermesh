@@ -1,19 +1,20 @@
 //! `cargo xtask backup | restore | recover`: one command line for every board.
 //!
 //! A backup is a directory of files named and sized by the board's [`layout`], plus `board.txt`
-//! and the manifest `.crc`, which is written last. Each chip has its own backend; so far only the
-//! nRF54L15 (over SWD) has one.
+//! and the manifest `.crc`, which is written last. Each chip has its own backend: the nRF54L15
+//! over SWD, the nRF52840 over its UF2 bootloader, and the ESP32-S3 over espflash.
 
 pub mod args;
 #[cfg(test)]
 mod e2e;
+pub mod esp32s3;
 mod hash;
 pub mod layout;
 mod manifest;
 mod nrf52;
 mod nrf54;
 mod probe;
-mod safety;
+pub(crate) mod safety;
 
 use std::path::Path;
 
@@ -39,6 +40,7 @@ pub fn run(root: &Path, cmd: &BackupCommand) -> Result<()> {
     match layout(board).chip {
         layout::NRF54L15 => run_nrf54(root, board, cmd),
         layout::NRF52840 => nrf52::run(root, cmd),
+        layout::ESP32S3 => esp32s3::run(root, layout(board), cmd),
         chip => Err(Error::from(format!(
             "{verb} for {board} ({chip}) has no backend"
         ))),
@@ -63,7 +65,8 @@ fn run_nrf54(root: &Path, board: Board, cmd: &BackupCommand) -> Result<()> {
     };
     if nrf52_only {
         return Err(Error::from(format!(
-            "--clone-identity and --allow-unknown-bootloader are nRF52840 options, not for {board}"
+            "--clone-identity (nRF52840 and ESP32-S3) and --allow-unknown-bootloader (nRF52840) \
+             are not for {board}"
         )));
     }
     safety::install_signal_cleanup()?;
@@ -77,29 +80,45 @@ fn run_nrf54(root: &Path, board: Board, cmd: &BackupCommand) -> Result<()> {
 }
 
 /// Flashes the ELF `elf` to `board` through its backend (`flash <board> --image <elf>`, and the
-/// built images of the nRF54L15).
-pub fn flash_elf(root: &Path, board: Board, elf: &Path, serial: Option<&str>) -> Result<()> {
+/// built images of the nRF54L15 and the ESP32-S3). `esp` holds the options only the ESP32-S3
+/// has; any other chip refuses them.
+pub fn flash_elf(
+    root: &Path,
+    board: Board,
+    elf: &Path,
+    serial: Option<&str>,
+    esp: &esp32s3::FlashOpts<'_>,
+) -> Result<()> {
+    esp.check_board(board)?;
     match layout(board).chip {
         layout::NRF54L15 => {
             safety::install_signal_cleanup()?;
             nrf54::run_flash(root, serial, elf)
         }
+        layout::ESP32S3 => esp32s3::flash(root, board, elf, serial, esp),
         _ => Err(Error::from(format!(
             "flash --image for {board} is not implemented yet"
         ))),
     }
 }
 
-/// The nRF54L15 restore puts `full.bin` back and has no options yet.
+/// The nRF54L15 restore puts `full.bin` back and has no options yet. The refusal names the
+/// options that were given.
 fn check_restore_opts(board: Board, opts: &RestoreOpts) -> Result<()> {
-    if opts.is_empty() {
-        Ok(())
-    } else {
-        Err(Error::from(format!(
-            "restore for {board} takes no --app, --image, --data-only or --safety-backup: \
-             it puts back the backup's full.bin"
-        )))
+    let given = opts.given();
+    if given.is_empty() {
+        return Ok(());
     }
+    let (s, them) = if given.len() == 1 {
+        ("", "it")
+    } else {
+        ("s", "them")
+    };
+    Err(Error::from(format!(
+        "restore for {board} takes no option{s} {}: it puts back the backup's full.bin. \
+         Run it again without {them}",
+        given.join(", ")
+    )))
 }
 
 #[cfg(test)]
@@ -143,17 +162,62 @@ mod tests {
     #[test]
     fn flash_image_for_an_nrf52_board_says_so() {
         for board in [Board::Xiao, Board::HeltecT1, Board::Rak3401, Board::Techo] {
-            let e = flash_elf(Path::new("/"), board, Path::new("a.elf"), None)
-                .unwrap_err()
-                .to_string();
+            let e = flash_elf(
+                Path::new("/"),
+                board,
+                Path::new("a.elf"),
+                None,
+                &Default::default(),
+            )
+            .unwrap_err()
+            .to_string();
             assert!(e.contains("not implemented yet"), "{board}: {e}");
         }
     }
 
     #[test]
-    fn xiao54_restore_takes_no_app_options() {
-        let c = args::parse("restore", ["xiao54", "d", "--data-only"].map(String::from)).unwrap();
-        let e = run(Path::new("/"), &c).unwrap_err().to_string();
-        assert!(e.contains("takes no --app"), "{e}");
+    fn esp_flash_options_are_refused_on_other_chips() {
+        let opts = esp32s3::FlashOpts {
+            erase_data: true,
+            backup: None,
+        };
+        for board in [Board::Xiao, Board::Rak3401, Board::Xiao54] {
+            let e = flash_elf(Path::new("/"), board, Path::new("a.elf"), None, &opts)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("are for the ESP32-S3 boards"), "{board}: {e}");
+        }
+    }
+
+    #[test]
+    fn xiao54_restore_names_the_refused_option() {
+        let cases: [(&[&str], &str); 4] = [
+            (&["--data-only"], "takes no option --data-only:"),
+            (&["--clone-identity"], "takes no option --clone-identity:"),
+            (
+                &["--allow-unknown-bootloader"],
+                "takes no option --allow-unknown-bootloader:",
+            ),
+            (
+                &["--clone-identity", "--app", "none"],
+                "takes no options --app, --clone-identity:",
+            ),
+        ];
+        for (extra, want) in cases {
+            let words = ["xiao54", "d"].iter().chain(extra).map(|s| s.to_string());
+            let c = args::parse("restore", words).unwrap();
+            let e = run(Path::new("/"), &c).unwrap_err().to_string();
+            assert!(e.contains(want), "{extra:?}: {e}");
+            assert!(!e.contains("--safety-backup"), "{extra:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn an_nrf52_serial_that_board_txt_cannot_record_is_refused() {
+        for sub in ["backup", "restore", "recover"] {
+            let c = args::parse(sub, ["rak", "d", "--serial", "ABC123"].map(String::from)).unwrap();
+            let e = run(Path::new("/"), &c).unwrap_err().to_string();
+            assert!(e.contains("16 hex digits"), "{sub}: {e}");
+        }
     }
 }

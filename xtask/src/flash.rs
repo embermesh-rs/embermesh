@@ -2,7 +2,7 @@
 //!
 //! nRF52840 boards take a UF2 file on the bootloader's mass-storage drive; the drive is found by
 //! the board serial under `/dev/disk/by-id`, never by a `/dev/sdX` or `/dev/ttyACMn` name. The
-//! nRF54L15 is flashed over SWD by `backup::flash_elf`. Nothing but the image is written.
+//! nRF54L15 is flashed over SWD and the ESP32-S3 with `espflash`, both by `backup::flash_elf`. Nothing but the image is written.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -11,6 +11,8 @@ use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use crate::backup::esp32s3::FlashOpts;
+use crate::backup::safety::Tracked;
 use crate::cli::FlashArgs;
 use crate::table::Chip;
 use crate::{Error, Result, run};
@@ -120,9 +122,10 @@ pub(crate) fn cdc_path(serial: &str) -> Option<PathBuf> {
     touch_name(names(SERIAL_DIR), serial).map(|n| Path::new(SERIAL_DIR).join(n))
 }
 
-/// Runs `cmd`, killing it if it has not exited within `secs`.
+/// Runs `cmd`, killing it if it has not exited within `secs` (or when this process is
+/// interrupted).
 pub(crate) fn run_bounded(cmd: &mut Command, secs: u64) -> Result<()> {
-    let mut child = cmd.spawn()?;
+    let child = Tracked::new(cmd.spawn()?);
     let end = Instant::now() + Duration::from_secs(secs);
     loop {
         if let Some(status) = child.try_wait()? {
@@ -136,10 +139,7 @@ pub(crate) fn run_bounded(cmd: &mut Command, secs: u64) -> Result<()> {
             };
         }
         if Instant::now() >= end {
-            let _ = child.kill();
-            // One non-blocking reap: a wedged tty can keep the process unreapable, and the
-            // tool must not hang on it.
-            let _ = child.try_wait();
+            child.kill();
             return Err(Error::from(format!(
                 "{:?} did not finish within {secs} s",
                 cmd.get_program()
@@ -231,7 +231,24 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
     let out_dir = root.join("fw-nrf/out");
     let img = args.image;
     let stem = img.stem(args.dev);
+    let esp = FlashOpts {
+        erase_data: args.erase_data,
+        backup: args.backup.as_deref(),
+    };
+    esp.check_board(img.board)?;
     match img.chip {
+        Chip::Esp32s3 => {
+            let elf = root.join("fw-esp/out").join(format!("{stem}.elf"));
+            if !elf.is_file() {
+                return Err(Error::from(format!(
+                    "{} not found; run `cargo xtask build {} {}` first",
+                    elf.display(),
+                    img.board,
+                    img.role
+                )));
+            }
+            crate::backup::flash_elf(root, img.board, &elf, args.serial.as_deref(), &esp)
+        }
         Chip::Nrf54l15 => {
             let elf = out_dir.join(format!("{stem}.elf"));
             if !elf.is_file() {
@@ -250,7 +267,13 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
                     "`{probe}` is not a probe selector; want VID:PID:SERIAL (hex:hex:alphanumeric)"
                 )));
             }
-            crate::backup::flash_elf(root, img.board, &elf, args.serial.as_deref())
+            crate::backup::flash_elf(
+                root,
+                img.board,
+                &elf,
+                args.serial.as_deref(),
+                &FlashOpts::default(),
+            )
         }
         Chip::Nrf52840 => flash_uf2(root, &out_dir.join(format!("{stem}.uf2")), img.base, args),
     }

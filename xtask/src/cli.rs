@@ -8,31 +8,44 @@ usage: cargo xtask <command>
 
   build <board> <role> [--dev] [--target-kib N] [--fail-kib N]
   build all [--bringup] [--p256-selftest] [--bringup-nrf54] [--p256-selftest-nrf54]
-            [--target-kib N] [--fail-kib N]
+            [--no-esp] [--target-kib N] [--fail-kib N]
   list
-  flash <board> <role> [--dev] [--serial <SERIAL>]
-  flash xiao54 --image <elf> [--serial <SERIAL>]
+  flash <board> <role> [--dev] [--serial <SERIAL>] [--erase-data --backup <dir> | --backup <dir>]
+  flash <board> --image <elf> [--serial <SERIAL>] [--erase-data] [--backup <dir>]
   backup <board> [--serial <SERIAL>] <dir>
   restore <board> [--serial <SERIAL>] <dir> [--app backup|none|<role> | --image <file>]
-          [--data-only] [--safety-backup <dir>]     (--app, --image, --data-only and
-          --safety-backup are nRF52840 options)
-  recover <board> [--serial <SERIAL>] <dir> [--restore-full | --stock-hex]
+          [--data-only] [--safety-backup <dir>] [--clone-identity]
+          (--app and --image are nRF52840 options; --data-only, --safety-backup and
+          --clone-identity are nRF52840 and ESP32-S3 options)
+  recover <board> [--serial <SERIAL>] <dir> [--restore-full | --stock-hex] [--clone-identity]
+          (--clone-identity is an nRF52840 and ESP32-S3 option; --stock-hex is for xiao54)
 
 boards: xiao-nrf52840 (xiao), heltec-t1 (t1), rak3401-1w (rak), lilygo-techo (techo),
-        xiao-nrf54l15 (xiao54)
+        xiao-nrf54l15 (xiao54), xiao-esp32s3 (xiaos3), rak3112
 roles:  companion repeater room-server sensor kiss maint bringup p256-selftest
 
-build writes fw-nrf/out/<bin>.{elf,bin,uf2} (nRF52840) or <bin>.{elf,hex} (nRF54L15).
+build writes fw-nrf/out/<bin>.{elf,bin,uf2} (nRF52840) or <bin>.{elf,hex} (nRF54L15), and
+fw-esp/out/<bin>.{elf,bin} and <bin>-merged.bin (ESP32-S3; needs the Espressif toolchain, see
+docs/building.md). The RAK3112 images are for development and test, not released.
 --dev builds the nRF54L15 `-dev` variant (uart-companion, debug-awake, rtt,
 hang-test; a companion also keeps its logs at DEBUG, as with VERBOSE=1).
 --target-kib and --fail-kib replace the warn and fail size gates of every image built.
-Environment: ONLY=\"bin ...\" (build all), VERBOSE=1, UF2CONV=<path>, SOURCE_DATE_EPOCH.
+`build all` also builds the ESP32-S3 images; --no-esp leaves them out (it says so).
+Environment: ONLY=\"bin ...\" (build all), VERBOSE=1, UF2CONV=<path>, SOURCE_DATE_EPOCH,
+EMBERMESH_ALLOW_NO_GIT=1.
 flash: nRF52840 boards need --serial; for the nRF54L15 --serial is an optional probe selector
-VID:PID:SERIAL.
-backup, restore, recover: the nRF54L15 (xiao54) and the nRF52840 boards work. For xiao54,
---serial is the probe selector VID:PID:SERIAL (default: NRF54_PROBE). `recover` erases the
-whole chip, so run `backup` first; `restore` puts the backup's full.bin back without an erase
-and takes none of the options in [].
+VID:PID:SERIAL; for the ESP32-S3 boards --serial is required, the board's MAC. An ESP32-S3
+node that runs another image (no ESP-IDF partition table, or other bond and /lfs windows) is
+flashed only with --backup <dir>, a verified backup of that very node. --erase-data erases
+the bond store and /lfs first (also needs --backup).
+backup, restore, recover: the nRF54L15 (xiao54), the nRF52840 and the ESP32-S3 boards work.
+For xiao54, --serial is the probe selector VID:PID:SERIAL (default: NRF54_PROBE); on xiao54
+`recover` erases the whole chip, so run `backup` first; `restore` puts the backup's full.bin
+back without an erase and takes none of the options in [].
+ESP32-S3: --serial is required, the board's MAC (AA:BB:CC:DD:EE:FF). backup reads the whole
+flash twice; restore takes a safety backup, writes full.bin (--data-only: bond.bin, lfs.bin)
+and reads it back; `recover` erases the whole flash and writes full.bin back. --app, --image
+and --stock-hex are not for ESP32-S3.
 nRF52840: --serial is required. The tool flashes the `maint` image (build it with `cargo xtask
 build <board> maint`), reads or writes the bond store, /lfs and /ext over USB, and flashes the
 app back. restore first takes a safety backup into <dir>.before-<UTC> (or --safety-backup),
@@ -80,6 +93,8 @@ pub struct BuildArgs {
     pub target_kib: Option<u32>,
     /// Replaces the fail gate (KiB).
     pub fail_kib: Option<u32>,
+    /// `build all` leaves out the ESP32-S3 images.
+    pub no_esp: bool,
 }
 
 /// Arguments of `flash`.
@@ -89,8 +104,12 @@ pub struct FlashArgs {
     pub image: &'static Image,
     /// Flash the `-dev` variant (nRF54L15).
     pub dev: bool,
-    /// Board serial (nRF52840) or probe selector (nRF54L15).
+    /// Board serial (nRF52840), probe selector (nRF54L15) or MAC (ESP32-S3).
     pub serial: Option<String>,
+    /// Erase the bond store and `/lfs` first (ESP32-S3; needs `backup`).
+    pub erase_data: bool,
+    /// A verified backup of the node (ESP32-S3).
+    pub backup: Option<std::path::PathBuf>,
 }
 
 /// Arguments of `flash <board> --image <file>`.
@@ -100,8 +119,12 @@ pub struct FlashImageArgs {
     pub board: Board,
     /// The ELF to flash.
     pub elf: std::path::PathBuf,
-    /// Probe selector (nRF54L15).
+    /// Probe selector (nRF54L15) or MAC (ESP32-S3).
     pub serial: Option<String>,
+    /// Erase the bond store and `/lfs` first (ESP32-S3; needs `backup`).
+    pub erase_data: bool,
+    /// A verified backup of the node (ESP32-S3).
+    pub backup: Option<std::path::PathBuf>,
 }
 
 pub(crate) fn image_for(board: &str, role: &str) -> Result<&'static Image, String> {
@@ -157,11 +180,12 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
     if !all {
         positional.push(first);
     }
-    let (mut dev, mut target_kib, mut fail_kib) = (false, None, None);
+    let (mut dev, mut target_kib, mut fail_kib, mut no_esp) = (false, None, None, false);
     let mut extras = Vec::new();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--dev" => dev = true,
+            "--no-esp" => no_esp = true,
             "--target-kib" => target_kib = Some(kib("--target-kib", it.next())?),
             "--fail-kib" => fail_kib = Some(kib("--fail-kib", it.next())?),
             "--bringup" => push_once(&mut extras, extra(Board::Xiao, Role::Bringup)),
@@ -183,6 +207,9 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         }
         Selection::All
     } else {
+        if no_esp {
+            return Err("--no-esp belongs to `build all`".into());
+        }
         if !extras.is_empty() {
             return Err(
                 "--bringup, --p256-selftest and their -nrf54 forms belong to `build all`; \
@@ -207,14 +234,18 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         extras,
         target_kib,
         fail_kib,
+        no_esp,
     }))
 }
 
 fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
     let (mut dev, mut serial, mut positional, mut file) = (false, None, Vec::new(), None);
+    let (mut erase_data, mut backup) = (false, None);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--dev" => dev = true,
+            "--erase-data" => erase_data = true,
+            "--backup" => backup = Some(it.next().ok_or("--backup needs a directory")?),
             "--image" => file = Some(it.next().ok_or("--image needs a file")?),
             "--serial" => serial = Some(it.next().ok_or("--serial needs a value")?),
             s if s.starts_with("--") => return Err(format!("unknown option `{s}`")),
@@ -232,10 +263,13 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
             return Err("file name must not start with '-'".into());
         }
         let board = Board::parse(board).ok_or_else(|| format!("unknown board `{board}`"))?;
+        check_esp_options(board, erase_data, backup.as_deref())?;
         return Ok(Command::FlashImage(FlashImageArgs {
             board,
             elf: file.into(),
             serial,
+            erase_data,
+            backup: backup.map(Into::into),
         }));
     }
     let [board, role] = positional.as_slice() else {
@@ -248,7 +282,27 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
             image.bin
         ));
     }
-    Ok(Command::Flash(FlashArgs { image, dev, serial }))
+    check_esp_options(image.board, erase_data, backup.as_deref())?;
+    Ok(Command::Flash(FlashArgs {
+        image,
+        dev,
+        serial,
+        erase_data,
+        backup: backup.map(Into::into),
+    }))
+}
+
+/// `--erase-data` and `--backup` are for the ESP32-S3 boards; `--erase-data` needs `--backup`.
+fn check_esp_options(board: Board, erase_data: bool, backup: Option<&str>) -> Result<(), String> {
+    if backup.is_some_and(|b| b.starts_with('-') || b.is_empty()) {
+        return Err("--backup needs a directory name that does not start with '-'".into());
+    }
+    crate::backup::esp32s3::FlashOpts {
+        erase_data,
+        backup: backup.map(std::path::Path::new),
+    }
+    .check_board(board)
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -273,6 +327,8 @@ mod tests {
                 board: Board::Xiao54,
                 elf: "a.elf".into(),
                 serial: Some("2886:0066:0123ABCD".into()),
+                erase_data: false,
+                backup: None,
             }))
         );
         assert!(
@@ -292,6 +348,85 @@ mod tests {
                 .contains("unknown board")
         );
         assert!(p("flash xiao54 --image -x").unwrap_err().contains("-"));
+    }
+
+    #[test]
+    fn esp_flash_options() {
+        let Ok(Command::Flash(f)) =
+            p("flash xiaos3 repeater --serial 12:34:56:78:9A:BC --erase-data --backup /b/dir")
+        else {
+            panic!("parse failed")
+        };
+        assert_eq!(f.image.bin, "xiao_esp32s3_repeater");
+        assert!(f.erase_data && f.backup.as_deref() == Some(std::path::Path::new("/b/dir")));
+        let Ok(Command::FlashImage(a)) = p("flash rak3112 --image a.elf --backup d") else {
+            panic!("parse failed")
+        };
+        assert!(!a.erase_data && a.backup.is_some());
+        let e = p("flash xiaos3 repeater --erase-data").unwrap_err();
+        assert!(e.contains("needs --backup"), "{e}");
+        assert!(
+            p("flash xiaos3 repeater --backup")
+                .unwrap_err()
+                .contains("needs a dir")
+        );
+        assert!(p("flash xiaos3 repeater --backup --dev").is_err());
+        for s in [
+            "flash xiao companion --backup d",
+            "flash rak companion --erase-data --backup d",
+            "flash xiao54 kiss --backup d",
+            "flash xiao54 --image a.elf --erase-data --backup d",
+        ] {
+            assert!(p(s).unwrap_err().contains("are for the ESP32-S3"), "{s}");
+        }
+        assert!(
+            p("flash xiaos3 repeater --dev")
+                .unwrap_err()
+                .contains("nRF54L15")
+        );
+        assert!(
+            p("flash rak3112 companion")
+                .unwrap_err()
+                .contains("no companion")
+        );
+    }
+
+    #[test]
+    fn no_esp_is_for_build_all() {
+        let Ok(Command::Build(a)) = p("build all --no-esp") else {
+            panic!("parse failed")
+        };
+        assert!(a.no_esp);
+        assert!(
+            p("build xiaos3 kiss --no-esp")
+                .unwrap_err()
+                .contains("build all")
+        );
+        let Ok(Command::Build(a)) = p("build all") else {
+            panic!("parse failed")
+        };
+        assert!(!a.no_esp);
+    }
+
+    #[test]
+    fn esp_boards_build_and_name_their_images() {
+        let Ok(Command::Build(a)) = p("build xiaos3 room_server") else {
+            panic!("parse failed")
+        };
+        let Selection::One(img, false) = a.selection else {
+            panic!("wrong selection")
+        };
+        assert_eq!(img.bin, "xiao_esp32s3_room_server");
+        assert_eq!(p("build rak3112 kiss"), p("build rak3112 kiss"));
+        assert!(
+            p("build rak3112 kiss --dev")
+                .unwrap_err()
+                .contains("nRF54L15")
+        );
+        assert!(matches!(
+            p("backup xiaos3 d --serial 12:34:56:78:9A:BC"),
+            Ok(Command::Backup(_))
+        ));
     }
 
     #[test]

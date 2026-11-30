@@ -64,11 +64,7 @@ fn probe_for(serial: Option<&str>) -> Result<Probe> {
 /// Runs `backup` on the probe named by `serial`.
 pub fn run_backup(serial: Option<&str>, dir: &Path) -> Result<()> {
     let probe = probe_for(serial)?;
-    backup(
-        &probe,
-        dir,
-        std::env::var("NRF54_ALLOW_NO_GIT").as_deref() == Ok("1"),
-    )
+    backup(&probe, dir, super::safety::allow_no_git_from_env())
 }
 
 /// Flashes `elf` on the probe named by `serial`, then checks that the target still attaches.

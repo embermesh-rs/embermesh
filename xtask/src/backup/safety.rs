@@ -1,17 +1,22 @@
 //! What keeps backup files safe: private scratch directories that are removed on exit and on
-//! Ctrl-C, the git check (backups hold private keys), and the private file helpers.
+//! Ctrl-C, the git check (backups hold private keys), the output directory of a backup (files
+//! staged privately, manifest last), and the private file helpers.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use super::manifest::MANIFEST;
+use super::layout::Layout;
+use super::manifest::{
+    BOARD_FILE, MANIFEST, board_text_from, check_board, device_fits, make_manifest, valid_device,
+    verify_manifest,
+};
 use super::probe::limit;
 use crate::{Error, Result};
 
@@ -94,9 +99,86 @@ pub(super) fn cleanup_under(root: &Path) {
     }
 }
 
-/// On SIGINT and SIGTERM: clean up, then exit with the shell's status for the signal.
+/// The child processes that are running now (`espflash`, `probe-rs`): the signal handler kills
+/// them, so a SIGTERM to this process does not leave a flash tool writing on its own.
+static RUNNING: Mutex<Vec<(u64, Arc<Mutex<Child>>)>> = Mutex::new(Vec::new());
+
+fn running() -> std::sync::MutexGuard<'static, Vec<(u64, Arc<Mutex<Child>>)>> {
+    RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A child process that the signal handler kills and reaps. It is forgotten when dropped.
+pub struct Tracked {
+    child: Arc<Mutex<Child>>,
+    id: u64,
+}
+
+impl Tracked {
+    /// Starts tracking `child`.
+    pub fn new(child: Child) -> Tracked {
+        let child = Arc::new(Mutex::new(child));
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        running().push((id, Arc::clone(&child)));
+        Tracked { child, id }
+    }
+
+    /// `Child::try_wait`.
+    pub fn try_wait(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .try_wait()
+    }
+
+    /// Takes the piped stdout of the child.
+    pub fn take_stdout(&self) -> Option<std::process::ChildStdout> {
+        self.child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .stdout
+            .take()
+    }
+
+    /// Kills the child and reaps it if it has exited (one non-blocking wait: a wedged tty can
+    /// keep a process unreapable, and the tool must not hang on it).
+    pub fn kill(&self) {
+        let mut c = self.child.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = c.kill();
+        let _ = c.try_wait();
+    }
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        running().retain(|(i, _)| *i != self.id);
+    }
+}
+
+/// Kills and reaps every tracked child.
+fn kill_running() {
+    for (_, c) in running().iter() {
+        let mut c = c.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = c.kill();
+        // Reap it, but never hang on a process that cannot be reaped.
+        for _ in 0..50 {
+            if !matches!(c.try_wait(), Ok(None)) {
+                break;
+            }
+            sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// The user id this process runs as: the owner of `/proc/self`.
+pub fn current_uid() -> Option<u32> {
+    fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+/// On SIGINT and SIGTERM: kill the running tool, clean up, then exit with the shell's status for
+/// the signal.
 pub fn install_signal_cleanup() -> Result<()> {
     ctrlc::set_handler(|| {
+        kill_running();
         cleanup_all();
         std::process::exit(130);
     })
@@ -104,6 +186,7 @@ pub fn install_signal_cleanup() -> Result<()> {
 }
 
 /// A private (mode 700) directory that is removed, with its contents, when dropped.
+#[derive(Debug)]
 pub struct PrivateDir(PathBuf, u64);
 
 impl PrivateDir {
@@ -172,10 +255,34 @@ pub fn git_verdict(state: GitState, allow_no_git: bool, dir: &Path) -> Result<()
         ))),
         GitState::Missing if allow_no_git => Ok(()),
         GitState::Missing => Err(Error::from(format!(
-            "git not found, cannot tell whether {} is tracked (NRF54_ALLOW_NO_GIT=1 to override)",
+            "git not found, cannot tell whether {} is tracked (EMBERMESH_ALLOW_NO_GIT=1 to \
+             override)",
             dir.display()
         ))),
     }
+}
+
+/// The environment variable that accepts a backup directory when git is missing.
+pub const ALLOW_NO_GIT: &str = "EMBERMESH_ALLOW_NO_GIT";
+/// Its older name, still honoured when the new one is unset.
+pub const ALLOW_NO_GIT_OLD: &str = "NRF54_ALLOW_NO_GIT";
+
+/// Whether the values of [`ALLOW_NO_GIT`] (`new`) and [`ALLOW_NO_GIT_OLD`] (`old`) accept a
+/// missing git. A set new name decides alone; the old one counts only when the new is unset.
+pub fn allow_no_git(new: Option<&str>, old: Option<&str>) -> bool {
+    match new {
+        Some(v) => v == "1",
+        None => old == Some("1"),
+    }
+}
+
+/// [`allow_no_git`] from the environment.
+pub fn allow_no_git_from_env() -> bool {
+    let var = |k: &str| std::env::var(k).ok();
+    allow_no_git(
+        var(ALLOW_NO_GIT).as_deref(),
+        var(ALLOW_NO_GIT_OLD).as_deref(),
+    )
 }
 
 /// Runs `git` in `dir`; `None` if git is not installed, else whether it exited 0.
@@ -278,6 +385,231 @@ impl Drop for BackupCleanup {
     }
 }
 
+/// The most bytes of `.crc` and `board.txt` that are read.
+pub const TEXT_MAX: u64 = 64 * 1024;
+
+/// A private scratch directory (a dot directory) inside `dir`, a backup directory the user chose
+/// and keeps private. It is not made beside it: that place may be a tracked git tree, and a
+/// directory killed by SIGKILL would be left there with key copies in it.
+pub fn private_in(dir: &Path) -> Result<PrivateDir> {
+    PrivateDir::create_in(dir, ".xtask-scratch.")
+}
+
+/// Copies the backup `dir` into a new private directory in `parent`, verifies the manifest and
+/// `board.txt` on the copies, and returns the copy and the `device` line of `board.txt`. Only the
+/// manifest, `board.txt` and the files `names` are copied, each capped at its size in the layout;
+/// a symlink or a file that is not regular is refused. What is verified is what is then used.
+///
+/// # Errors
+///
+/// `dir` is not a directory, a file cannot be read safely, or the backup does not verify or does
+/// not belong to this board.
+pub fn copy_verified(
+    dir: &Path,
+    l: &Layout,
+    names: &[&str],
+    parent: &Path,
+    prefix: &str,
+) -> Result<(PrivateDir, Option<String>)> {
+    if !dir.is_dir() {
+        return Err(Error::from(format!("{}: not a directory", dir.display())));
+    }
+    let tmp = PrivateDir::create_in(parent, prefix)?;
+    let cap = |name: &str| {
+        l.file(name)
+            .and_then(|f| f.size)
+            .map_or(TEXT_MAX, u64::from)
+            .max(1)
+    };
+    for name in [MANIFEST, BOARD_FILE]
+        .into_iter()
+        .chain(names.iter().copied())
+    {
+        let src = dir.join(name);
+        match fs::symlink_metadata(&src) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(Error::from(format!(
+                    "{} is a symlink; refusing",
+                    src.display()
+                )));
+            }
+            Ok(m) if !m.is_file() => {
+                return Err(Error::from(format!(
+                    "{} is not a regular file",
+                    src.display()
+                )));
+            }
+            Ok(_) => write_private(&tmp.path().join(name), &read_regular_max(&src, cap(name))?)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::from(format!("{}: {e}", src.display()))),
+        }
+    }
+    // The gate: nothing touches the board before this passes.
+    verify_manifest(tmp.path(), l)
+        .map_err(|e| Error::from(format!("backup does not verify; refusing ({e})")))?;
+    let device = check_board(tmp.path(), l)?;
+    Ok((tmp, device))
+}
+
+/// A backup belongs to the node it was read from: its identity is in `/lfs`. Putting it on
+/// another node gives two nodes one identity, so that needs `--clone-identity`. `me` is the id
+/// of the node in the form `board.txt` records it.
+///
+/// # Errors
+///
+/// The backup is from another node, or does not say, and `clone` is not set.
+pub fn check_device(device: Option<&str>, me: &str, clone: bool) -> Result<()> {
+    let problem = match device {
+        Some(d) if d == me => return Ok(()),
+        Some(d) if valid_device(d) => {
+            format!("this backup was read from node {d}, not from {me}")
+        }
+        _ => "this backup does not say which node it was read from (board.txt has no device \
+              id)"
+        .to_owned(),
+    };
+    if clone {
+        eprintln!(
+            "warning: {problem}. --clone-identity: after this, two nodes will share one identity \
+             (the same key); the mesh will not tell them apart"
+        );
+        return Ok(());
+    }
+    Err(Error::from(format!(
+        "{problem}; restoring it would give two nodes one identity. Nothing was touched. To do it \
+         anyway, run again with --clone-identity"
+    )))
+}
+
+/// A new backup directory: files go into a private scratch directory first and move into place
+/// when the data is verified; the manifest comes last. An unfinished one is removed, on error and
+/// on Ctrl-C.
+pub struct OutDir {
+    abs: PathBuf,
+    cleanup: Option<BackupCleanup>,
+    tmp: PathBuf,
+    staged: Vec<&'static str>,
+    created: bool,
+}
+
+impl OutDir {
+    /// Creates (or takes, if it is empty) the directory `out`, checks it with git, and makes the
+    /// scratch directory. `names` are the files a backup may hold, removed again if it does not
+    /// finish.
+    pub fn prepare(out: &Path, names: Vec<&'static str>, allow_no_git: bool) -> Result<OutDir> {
+        if out.exists() {
+            if !out.is_dir() {
+                return Err(Error::from(format!(
+                    "{} exists and is not a directory",
+                    out.display()
+                )));
+            }
+            if fs::read_dir(out)?.next().is_some() {
+                return Err(Error::from(format!(
+                    "{} is not empty; refusing to mix backups",
+                    out.display()
+                )));
+            }
+        }
+        let created = !out.exists();
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(out)?;
+        fs::set_permissions(out, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        // Absolute, so git sees the real location whatever the working directory is.
+        let abs = fs::canonicalize(out)?;
+        let mut dir = OutDir {
+            cleanup: Some(BackupCleanup::new(&abs, names)),
+            tmp: PathBuf::new(),
+            abs,
+            staged: Vec::new(),
+            created,
+        };
+        git_verdict(git_state(&dir.abs)?, allow_no_git, out)?;
+        let tmp = PrivateDir::create_in(&dir.abs, ".tmp.")?;
+        dir.tmp = tmp.path().to_path_buf();
+        if let Some(c) = dir.cleanup.as_mut() {
+            c.tmp = Some(tmp);
+        }
+        Ok(dir)
+    }
+
+    /// The private scratch directory, removed with this value (and on Ctrl-C).
+    pub fn scratch(&self) -> &Path {
+        &self.tmp
+    }
+
+    /// Writes one file into the scratch directory.
+    pub fn stage(&mut self, name: &'static str, data: &[u8]) -> Result<()> {
+        write_private(&self.tmp.join(name), data)?;
+        self.staged.push(name);
+        Ok(())
+    }
+
+    /// Moves the staged files into place, then writes `board.txt` and, last, the manifest.
+    /// `device` is the id of the node the data was read from; one `board.txt` cannot record is
+    /// refused, so a backup is never left without it.
+    pub fn finish(self, l: &Layout, source: &str, device: &str) -> Result<PathBuf> {
+        self.finish_with(l, source, device, verify_manifest)
+    }
+
+    /// [`OutDir::finish`] with the final check as a parameter. A backup that does not verify is
+    /// removed, manifest first, so nothing that looks finished stays behind.
+    pub fn finish_with(
+        self,
+        l: &Layout,
+        source: &str,
+        device: &str,
+        verify: fn(&Path, &Layout) -> Result<()>,
+    ) -> Result<PathBuf> {
+        if !device_fits(l, device) {
+            return Err(Error::from(format!(
+                "`{device}` cannot be recorded as the id of the node in {BOARD_FILE}; the backup \
+                 was removed"
+            )));
+        }
+        for name in &self.staged {
+            fs::rename(self.tmp.join(name), self.abs.join(name))?;
+        }
+        write_private(
+            &self.abs.join(BOARD_FILE),
+            board_text_from(l, source, Some(device)).as_bytes(),
+        )?;
+        let mut names: Vec<&str> = self.staged.clone();
+        names.push(BOARD_FILE);
+        make_manifest(&self.abs, l, &names)?;
+        if verify(&self.abs, l).is_err() {
+            // Without the manifest, dropping `self` removes every file of the backup.
+            let _ = fs::remove_file(self.abs.join(MANIFEST));
+            return Err(Error::from(
+                "the manifest of the new backup does not verify; the backup was removed",
+            ));
+        }
+        Ok(self.abs.clone())
+    }
+}
+
+impl Drop for OutDir {
+    fn drop(&mut self) {
+        // Removes the unfinished files, then the directory if this run made it and it is empty.
+        drop(self.cleanup.take());
+        if self.created && !self.abs.join(MANIFEST).exists() {
+            let _ = fs::remove_dir(&self.abs);
+        }
+    }
+}
+
+/// `<dir>.before-<stamp>`, next to `dir`: where a restore puts the board as it was.
+pub fn safety_dir_for(dir: &Path, stamp: &str) -> PathBuf {
+    let mut name = dir
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| "backup".into());
+    name.push(format!(".before-{stamp}"));
+    dir.with_file_name(name)
+}
+
 /// Reads a regular file; a symlink at `path` is refused, and the opened file must be the one
 /// that was checked.
 pub fn read_regular(path: &Path) -> Result<Vec<u8>> {
@@ -343,8 +675,65 @@ mod tests {
         let e = git_verdict(GitState::Missing, false, d)
             .unwrap_err()
             .to_string();
-        assert!(e.contains("NRF54_ALLOW_NO_GIT=1"), "{e}");
+        assert!(e.contains("EMBERMESH_ALLOW_NO_GIT=1"), "{e}");
         assert!(git_verdict(GitState::Missing, true, d).is_ok());
+    }
+
+    #[test]
+    fn allow_no_git_has_a_chip_neutral_name_and_keeps_the_old_one() {
+        assert!(!allow_no_git(None, None));
+        assert!(allow_no_git(Some("1"), None));
+        assert!(allow_no_git(None, Some("1")));
+        // The new name, once set, decides alone.
+        assert!(!allow_no_git(Some("0"), Some("1")));
+        assert!(!allow_no_git(Some(""), Some("1")));
+        assert!(allow_no_git(Some("1"), Some("0")));
+        for v in ["true", "yes", " 1", "01"] {
+            assert!(!allow_no_git(Some(v), None), "{v}");
+            assert!(!allow_no_git(None, Some(v)), "{v}");
+        }
+    }
+
+    #[test]
+    fn safety_dir_sits_next_to_the_backup() {
+        let p = safety_dir_for(Path::new("/b/x/"), "20261129T000000Z");
+        assert_eq!(p, Path::new("/b/x.before-20261129T000000Z"));
+        let p = safety_dir_for(Path::new("rel"), "S");
+        assert_eq!(p, Path::new("rel.before-S"));
+    }
+
+    #[test]
+    fn a_backup_whose_device_cannot_be_recorded_is_removed() {
+        use crate::backup::layout::{XIAO_S3, layout};
+        use crate::table::Board;
+        let base = std::env::temp_dir().join(format!("xtask-outdev-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cases: [(&Layout, &str); 4] = [
+            (layout(Board::Rak3401), "ABC123"),
+            (layout(Board::Rak3401), "123456789ABC"),
+            (&XIAO_S3, "0123456789ABCDEF"),
+            (&XIAO_S3, "68ee8f4b7e6c"),
+        ];
+        for (i, (l, dev)) in cases.into_iter().enumerate() {
+            let out = base.join(format!("o{i}"));
+            let mut dir = OutDir::prepare(&out, vec!["lfs.bin"], true).unwrap();
+            let size = l.file("lfs.bin").unwrap().size.unwrap() as usize;
+            dir.stage("lfs.bin", &vec![0u8; size]).unwrap();
+            let e = dir.finish(l, "t", dev).unwrap_err().to_string();
+            assert!(e.contains("cannot be recorded"), "{e}");
+            assert!(!out.exists(), "{dev}: nothing left behind");
+        }
+        // A good id: board.txt records it and the manifest comes last.
+        let out = base.join("ok");
+        let mut dir = OutDir::prepare(&out, vec!["lfs.bin"], true).unwrap();
+        let size = XIAO_S3.file("lfs.bin").unwrap().size.unwrap() as usize;
+        dir.stage("lfs.bin", &vec![0u8; size]).unwrap();
+        let p = dir.finish(&XIAO_S3, "t", "123456789ABC").unwrap();
+        let text = fs::read_to_string(p.join(BOARD_FILE)).unwrap();
+        assert!(text.contains("device=123456789ABC\n"), "{text}");
+        verify_manifest(&p, &XIAO_S3).unwrap();
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
@@ -426,5 +815,50 @@ mod tests {
             d.path().to_path_buf()
         };
         assert!(!p.exists());
+    }
+
+    #[test]
+    fn a_running_child_is_tracked_until_it_is_dropped_and_can_be_killed() {
+        let c = Command::new("sleep").arg("30").spawn().unwrap();
+        let t = Tracked::new(c);
+        let id = t.id;
+        assert!(running().iter().any(|(i, _)| *i == id));
+        assert!(t.try_wait().unwrap().is_none());
+        t.kill();
+        let mut status = None;
+        for _ in 0..200 {
+            status = t.try_wait().unwrap();
+            if status.is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(10));
+        }
+        assert!(status.is_some_and(|s| !s.success()), "killed and reaped");
+        drop(t);
+        assert!(!running().iter().any(|(i, _)| *i == id));
+    }
+
+    #[test]
+    fn the_scratch_for_a_backup_is_inside_it() {
+        let root = std::env::temp_dir().join(format!("xtask-inside-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let d = private_in(&root).unwrap();
+        assert!(d.path().starts_with(&root));
+        assert!(
+            d.path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".xtask-scratch.")
+        );
+        assert_eq!(fs::metadata(d.path()).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::metadata(d.path()).unwrap().uid(),
+            current_uid().unwrap()
+        );
+        drop(d);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&root);
     }
 }

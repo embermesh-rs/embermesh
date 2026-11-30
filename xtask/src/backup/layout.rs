@@ -4,6 +4,7 @@
 //! and sizes from here, so a restore can never reach outside them (and never UICR).
 
 use crate::table::Board;
+use crate::{Error, Result};
 
 /// Where a file's bytes live.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,6 +15,8 @@ pub enum Space {
     Flash,
     /// The external QSPI flash.
     Qspi,
+    /// The SPI flash of an ESP32-S3, from address 0.
+    EspFlash,
     /// A user-supplied image; it is not read from the board.
     Stock,
 }
@@ -35,6 +38,8 @@ pub struct FileSpec {
 pub const NRF54L15: &str = "nRF54L15";
 /// The chip name of the nRF52840 boards.
 pub const NRF52840: &str = "nRF52840";
+/// The chip name of the ESP32-S3 boards, in `board.txt`.
+pub const ESP32S3: &str = "ESP32-S3";
 
 /// The backup layout of one board.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +154,31 @@ const TECHO: Layout = Layout {
     implemented: true,
 };
 
+/// The XIAO ESP32-S3 (8 MB flash). The bond store and `/lfs` sit where ZephCore keeps its
+/// settings partition and `/lfs`, so an in-place upgrade keeps `/lfs`.
+pub const XIAO_S3: Layout = Layout {
+    board: Board::XiaoEsp32s3,
+    chip: ESP32S3,
+    files: &[
+        spec("lfs.bin", Space::EspFlash, 0x3A_0000, 0x6_0000),
+        spec("bond.bin", Space::EspFlash, 0x39_C000, 0x4000),
+        spec("full.bin", Space::EspFlash, 0x0, 0x80_0000),
+    ],
+    implemented: true,
+};
+
+/// The RAK3112 (16 MB flash).
+pub const RAK3112: Layout = Layout {
+    board: Board::Rak3112,
+    chip: ESP32S3,
+    files: &[
+        spec("lfs.bin", Space::EspFlash, 0xFA_0000, 0x6_0000),
+        spec("bond.bin", Space::EspFlash, 0xF9_C000, 0x4000),
+        spec("full.bin", Space::EspFlash, 0x0, 0x100_0000),
+    ],
+    implemented: true,
+};
+
 /// The layout of `board`.
 pub const fn layout(board: Board) -> &'static Layout {
     match board {
@@ -157,7 +187,70 @@ pub const fn layout(board: Board) -> &'static Layout {
         Board::Rak3401 => &RAK,
         Board::Techo => &TECHO,
         Board::Xiao54 => &XIAO54,
+        Board::XiaoEsp32s3 => &XIAO_S3,
+        Board::Rak3112 => &RAK3112,
     }
+}
+
+/// The `bonds` and `lfs` rows of an ESP-IDF partition CSV: `(name, offset, size)`. Comments (`#`)
+/// and rows of other partitions are skipped.
+///
+/// # Errors
+///
+/// A `bonds` or `lfs` row that does not have five columns or whose offset or size is not a
+/// number.
+pub fn csv_windows(text: &str) -> Result<Vec<(String, u32, u32)>> {
+    fn num(s: &str) -> Option<u32> {
+        let s = s.trim();
+        match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            Some(h) => u32::from_str_radix(h, 16).ok(),
+            None => s.parse().ok(),
+        }
+    }
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+        if !matches!(cols[0], "bonds" | "lfs") {
+            continue;
+        }
+        let (Some(off), Some(size)) = (
+            cols.get(3).and_then(|c| num(c)),
+            cols.get(4).and_then(|c| num(c)),
+        ) else {
+            return Err(Error::from(format!(
+                "the partition table row `{}` has no usable offset and size",
+                cols[0]
+            )));
+        };
+        rows.push((cols[0].to_owned(), off, size));
+    }
+    Ok(rows)
+}
+
+/// Checks that the `bonds` and `lfs` rows of the partition CSV `text` are the layout's
+/// `bond.bin` and `lfs.bin` windows, so that what `flash` writes is what backup and restore cut.
+///
+/// # Errors
+///
+/// A row is missing or repeated, or is not at the layout's window.
+pub fn check_csv(l: &Layout, text: &str) -> Result<()> {
+    let rows = csv_windows(text)?;
+    for (label, file) in [("bonds", "bond.bin"), ("lfs", "lfs.bin")] {
+        let want = l.file(file).and_then(|f| f.size.map(|n| (f.addr, n)));
+        let mut have = rows.iter().filter(|r| r.0 == label);
+        match (have.next(), have.next(), want) {
+            (Some(r), None, Some(w)) if (r.1, r.2) == w => {}
+            _ => {
+                return Err(Error::from(format!(
+                    "the partition table of {} does not have exactly one `{label}` row at the \
+                     {file} window of the backup layout; refusing",
+                    l.board
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -215,6 +308,80 @@ mod tests {
         for b in Board::ALL {
             assert_eq!(layout(b).board, b);
             assert!(layout(b).file("lfs.bin").is_some());
+        }
+    }
+
+    #[test]
+    fn esp32s3_layouts_have_the_partition_windows() {
+        let at = |l: &Layout, n: &str| {
+            let f = l.file(n).unwrap();
+            assert_eq!(f.space, Space::EspFlash);
+            (f.addr, f.size.unwrap())
+        };
+        assert_eq!(at(&XIAO_S3, "full.bin"), (0, 0x80_0000));
+        assert_eq!(at(&XIAO_S3, "lfs.bin"), (0x3A_0000, 0x6_0000));
+        assert_eq!(at(&XIAO_S3, "bond.bin"), (0x39_C000, 0x4000));
+        assert_eq!(at(&RAK3112, "full.bin"), (0, 0x100_0000));
+        assert_eq!(at(&RAK3112, "lfs.bin"), (0xFA_0000, 0x6_0000));
+        assert_eq!(at(&RAK3112, "bond.bin"), (0xF9_C000, 0x4000));
+        for l in [&XIAO_S3, &RAK3112] {
+            assert_eq!(l.chip, ESP32S3);
+            let (full, size) = at(l, "full.bin");
+            for n in ["lfs.bin", "bond.bin"] {
+                let (a, s) = at(l, n);
+                assert!(a.is_multiple_of(0x1000) && s.is_multiple_of(0x1000), "{n}");
+                assert!(full <= a && a + s <= full + size, "{n} inside full.bin");
+            }
+            // The bond store sits right below /lfs, as in the partition tables.
+            assert_eq!(at(l, "bond.bin").0 + 0x4000, at(l, "lfs.bin").0);
+            assert_eq!(layout(l.board), l);
+        }
+    }
+
+    fn check(l: &Layout, text: &str) {
+        check_csv(l, text).unwrap();
+    }
+
+    #[test]
+    fn the_partition_csv_parser_reads_the_design_tables() {
+        let xiao = "nvs,      data, nvs,       0x9000,   0x6000\n\
+                    phy_init, data, phy,       0xf000,   0x1000\n\
+                    factory,  app,  factory,   0x10000,  0x1C6000   # slot0\n\
+                    # 0x1D6000..0x39C000 reserved\n\
+                    bonds,    data, undefined, 0x39C000, 0x4000\n\
+                    lfs,      data, littlefs,  0x3A0000, 0x60000\n";
+        check(&XIAO_S3, xiao);
+        let rak = "factory, app, factory, 0x10000, 0x7C6000\n\
+                   bonds, data, undefined, 0xF9C000, 0x4000\n\
+                   lfs, data, littlefs, 0xFA0000, 0x60000\n";
+        check(&RAK3112, rak);
+    }
+
+    #[test]
+    fn the_layouts_match_the_firmware_partition_tables() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fw-esp/partitions");
+        assert!(dir.is_dir(), "{} is missing", dir.display());
+        for (l, file) in [(&XIAO_S3, "xiao_esp32s3.csv"), (&RAK3112, "rak3112.csv")] {
+            let text = std::fs::read_to_string(dir.join(file)).unwrap();
+            check(l, &text);
+        }
+    }
+
+    #[test]
+    fn a_csv_that_differs_from_the_layout_is_refused() {
+        let xiao =
+            "bonds, data, undefined, 0x39C000, 0x4000\nlfs, data, littlefs, 0x3A0000, 0x60000\n";
+        assert!(check_csv(&XIAO_S3, xiao).is_ok());
+        assert!(check_csv(&RAK3112, xiao).is_err());
+        for bad in [
+            "",
+            "lfs, data, littlefs, 0x3A0000, 0x60000\n",
+            "bonds, data, undefined, 0x39C000, 0x4000\nbonds, data, undefined, 0x39C000, 0x4000\nlfs, data, littlefs, 0x3A0000, 0x60000\n",
+            "bonds, data, undefined, 0x39C000, 0x4000\nlfs, data, littlefs, 0x3A0000\n",
+            "bonds, data, undefined, 0x39C000, 0x4000\nlfs, data, littlefs, 0x3A0000, big\n",
+            "bonds, data, undefined, 0x39C000, 0x4000\nlfs, data, littlefs, 0x3A1000, 0x60000\n",
+        ] {
+            assert!(check_csv(&XIAO_S3, bad).is_err(), "{bad}");
         }
     }
 }

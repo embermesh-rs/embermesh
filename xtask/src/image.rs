@@ -1,10 +1,13 @@
 //! Building one image: cargo, the load-range and size gates, and the output files.
+//!
+//! The nRF images are built in `fw-nrf` ([`build`]); the ESP32-S3 images in `fw-esp`, a separate
+//! workspace on the Espressif Xtensa toolchain ([`build_esp`]).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::elf;
-use crate::table::{Chip, Image, Role};
+use crate::table::{Board, Chip, Image, Role};
 use crate::{Error, Result, run};
 
 const KIB: u32 = 1024;
@@ -24,8 +27,20 @@ pub struct Tools {
 }
 
 /// A command that runs in `fw-nrf` under the toolchain that directory pins, whatever toolchain
-/// started this program.
+/// started this program. The Espressif environment (`LIBCLANG_PATH`, the Xtensa compilers on
+/// `PATH`, from `export-esp.sh`) is removed: its `libclang` breaks the bindgen builds of the nRF
+/// radio crates.
 pub fn fw_command(program: &str, fw: &Path) -> Command {
+    let mut c = fw_command_with_env(program, fw);
+    c.env_remove("LIBCLANG_PATH").env_remove("CLANG_PATH");
+    if let Some(path) = std::env::var_os("PATH") {
+        c.env("PATH", without_esp_path(&path));
+    }
+    c
+}
+
+/// Like [`fw_command`], but the environment is left as it is (for `fw-esp`).
+fn fw_command_with_env(program: &str, fw: &Path) -> Command {
     let mut c = Command::new(program);
     c.current_dir(fw);
     // `cargo run` (stable) exports these; they would override fw-nrf/rust-toolchain.toml.
@@ -39,6 +54,18 @@ pub fn fw_command(program: &str, fw: &Path) -> Command {
         c.env_remove(v);
     }
     c
+}
+
+/// `path` without the directories of the Espressif toolchain that `export-esp.sh` adds
+/// (`.../toolchains/esp/...`, `.../xtensa-esp-elf/...`).
+pub fn without_esp_path(path: &std::ffi::OsStr) -> std::ffi::OsString {
+    let keep: Vec<PathBuf> = std::env::split_paths(path)
+        .filter(|d| {
+            let s = d.to_string_lossy();
+            !(s.contains("xtensa-esp") || s.contains("/toolchains/esp/"))
+        })
+        .collect();
+    std::env::join_paths(keep).unwrap_or_else(|_| path.to_owned())
 }
 
 fn capture(cmd: &mut Command) -> Result<String> {
@@ -206,6 +233,7 @@ pub fn build(tools: &Tools, img: &Image, dev: bool, opts: &Options) -> Result<Bu
     match chip {
         Chip::Nrf52840 => println!("==> {} (base {:#x})", stem, img.base),
         Chip::Nrf54l15 => println!("==> {stem} (nRF54L15, RRAM 0)"),
+        Chip::Esp32s3 => unreachable!("ESP32-S3 images are built by build_esp"),
     }
     let mut cargo = fw_command("cargo", &tools.fw);
     cargo.args(["build", "--release"]);
@@ -349,7 +377,342 @@ pub fn build(tools: &Tools, img: &Image, dev: bool, opts: &Options) -> Result<Bu
                 }),
             })
         }
+        Chip::Esp32s3 => unreachable!("ESP32-S3 images are built by build_esp"),
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// ESP32-S3
+
+/// The Rust release the Espressif toolchain must report in `fw-esp`.
+const ESP_RUSTC_RELEASE: &str = "1.97.";
+/// What to do when the toolchain is missing.
+const ESP_HELP: &str = "install the Espressif toolchain with `espup install --toolchain-version 1.97.0.0`, \
+     then `source ~/export-esp.sh` (or leave it: xtask reads that file); `build all --no-esp` \
+     skips the ESP32-S3 images";
+/// The Xtensa C compiler the esp crates need on `PATH`.
+const ESP_GCC: &str = "xtensa-esp-elf-gcc";
+/// The most bytes of `export-esp.sh` that are read.
+const EXPORT_MAX: u64 = 64 * 1024;
+
+/// Paths and environment of the `fw-esp` build.
+#[derive(Debug)]
+pub struct EspTools {
+    /// `fw-esp`: its toolchain file selects the `esp` toolchain.
+    pub fw: PathBuf,
+    /// `fw-esp/out`.
+    pub out: PathBuf,
+    /// Variables to set on every command (`LIBCLANG_PATH`, `PATH`).
+    env: Vec<(String, String)>,
+}
+
+/// Whether `release` (the `release:` line of `rustc -vV`) is the pinned Xtensa Rust.
+pub fn esp_rustc_ok(vv: &str) -> bool {
+    vv.lines()
+        .find_map(|l| l.strip_prefix("release: "))
+        .is_some_and(|r| r.trim().starts_with(ESP_RUSTC_RELEASE))
+}
+
+/// Expands `$PATH`, `${PATH}`, `$HOME` and `${HOME}` in `v`, and nothing else: any other `$`,
+/// and a backtick or backslash, make the value unacceptable.
+fn expand(v: &str, path: &str, home: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = v;
+    while let Some(i) = rest.find(['$', '`', '\\']) {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        if !tail.starts_with('$') {
+            return None;
+        }
+        let (name, len) = if let Some(t) = tail.strip_prefix("${") {
+            let end = t.find('}')?;
+            (&t[..end], end + 3)
+        } else {
+            let t = &tail[1..];
+            let end = t
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(t.len());
+            (&t[..end], end + 1)
+        };
+        out.push_str(match name {
+            "PATH" => path,
+            "HOME" => home,
+            _ => return None,
+        });
+        rest = &tail[len..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// The value of one `export NAME=VALUE` line of an `export-esp.sh`. The value is one fully
+/// quoted string (`"..."`, no inner quote) or a bare word without whitespace, quotes, `#` or
+/// shell metacharacters; `$PATH` and `$HOME` are expanded, any other `$` is refused. Nothing is
+/// run. The last assignment wins, as in a shell.
+fn export_value(text: &str, name: &str, path: &str, home: &str) -> Option<String> {
+    text.lines().rev().find_map(|l| {
+        let rest = l.trim().strip_prefix("export ")?.strip_prefix(name)?;
+        let v = rest.strip_prefix('=')?;
+        let v = match v.strip_prefix('"') {
+            Some(q) => {
+                let (inner, after) = q.split_once('"')?;
+                if !after.trim().is_empty() {
+                    return None;
+                }
+                inner
+            }
+            None => {
+                let bare = v.trim_end();
+                let bad = |c: char| c.is_whitespace() || "'\"#;&|<>()*?[]!~".contains(c);
+                if bare.is_empty() || bare.contains(bad) {
+                    return None;
+                }
+                bare
+            }
+        };
+        expand(v, path, home)
+    })
+}
+
+/// A `PATH` without its empty and relative entries, which would make the current directory a
+/// place to look for tools.
+fn clean_path(path: &str) -> String {
+    let dirs: Vec<PathBuf> = std::env::split_paths(path)
+        .filter(|p| p.is_absolute())
+        .collect();
+    std::env::join_paths(dirs)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Whether some directory of `path` holds the file `name`.
+fn on_path(path: &str, name: &str) -> bool {
+    std::env::split_paths(path).any(|d| d.join(name).is_file())
+}
+
+/// The environment `fw-esp` builds with: the caller's, if it already finds the Xtensa compiler
+/// and has `LIBCLANG_PATH` (after `source ~/export-esp.sh`), else what `export-esp.sh` sets.
+///
+/// # Errors
+///
+/// Neither has the toolchain: the message says to install espup.
+pub fn esp_env(
+    path: &str,
+    libclang: Option<&str>,
+    home: &str,
+    export: Option<&str>,
+) -> Result<Vec<(String, String)>> {
+    if on_path(path, ESP_GCC) && libclang.is_some_and(|l| !l.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let path = clean_path(path);
+    let from_file = |name| export.and_then(|t| export_value(t, name, &path, home));
+    let (Some(new_path), Some(lib)) = (from_file("PATH"), from_file("LIBCLANG_PATH")) else {
+        return Err(Error::from(format!(
+            "the Espressif toolchain is not set up: {ESP_HELP}"
+        )));
+    };
+    let new_path = clean_path(&new_path);
+    if !Path::new(&lib).is_absolute() || !on_path(&new_path, ESP_GCC) {
+        return Err(Error::from(format!(
+            "{ESP_GCC} is not in the PATH that export-esp.sh sets: {ESP_HELP}"
+        )));
+    }
+    Ok(vec![
+        ("PATH".to_owned(), new_path),
+        ("LIBCLANG_PATH".to_owned(), lib),
+    ])
+}
+
+/// Reads `~/export-esp.sh`. `None` if there is none. The file must be a regular file (not a
+/// symlink) of the current user that group and others cannot write: a script that sets the
+/// `PATH` of the build is as good as running it.
+fn read_export(home: &str) -> Result<Option<String>> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let path = Path::new(home).join("export-esp.sh");
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::from(format!("{}: {e}", path.display()))),
+    };
+    if !meta.file_type().is_file()
+        || Some(meta.uid()) != crate::backup::safety::current_uid()
+        || meta.mode() & 0o022 != 0
+    {
+        return Err(Error::from(format!(
+            "{} is not a regular file of yours that only you can write; not reading it. Fix its \
+             owner and mode, or `source` it before running xtask",
+            path.display()
+        )));
+    }
+    let mut text = String::new();
+    std::fs::File::open(&path)
+        .and_then(|f| f.take(EXPORT_MAX).read_to_string(&mut text))
+        .map_err(|e| Error::from(format!("{}: {e}", path.display())))?;
+    Ok(Some(text))
+}
+
+impl EspTools {
+    /// Checks the toolchain of `fw-esp` and `espflash`, and finds the environment.
+    ///
+    /// # Errors
+    ///
+    /// The Espressif toolchain is missing or not Rust 1.97, or `espflash` is missing.
+    pub fn locate(root: &Path) -> Result<EspTools> {
+        let fw = root.join("fw-esp");
+        if !fw.is_dir() {
+            return Err(Error::from(format!("{} not found", fw.display())));
+        }
+        let home = std::env::var("HOME").unwrap_or_default();
+        let export = read_export(&home)?;
+        let env = esp_env(
+            &std::env::var("PATH").unwrap_or_default(),
+            std::env::var("LIBCLANG_PATH").ok().as_deref(),
+            &home,
+            export.as_deref(),
+        )?;
+        let tools = EspTools {
+            out: fw.join("out"),
+            fw,
+            env,
+        };
+        let vv = capture(tools.command("rustc").arg("-vV")).map_err(|e| {
+            Error::from(format!(
+                "no `esp` Rust toolchain in fw-esp ({e}): {ESP_HELP}"
+            ))
+        })?;
+        if !esp_rustc_ok(&vv) {
+            return Err(Error::from(format!(
+                "fw-esp needs the Espressif Rust {ESP_RUSTC_RELEASE}x toolchain, rustc there says:\n{}\n{ESP_HELP}",
+                vv.lines().take(3).collect::<Vec<_>>().join("\n")
+            )));
+        }
+        capture(Command::new("espflash").arg("--version"))
+            .map_err(|e| Error::from(format!("{e}; install it with `cargo install espflash`")))?;
+        Ok(tools)
+    }
+
+    /// A command that runs in `fw-esp` under its toolchain, with the Espressif environment.
+    fn command(&self, program: &str) -> Command {
+        let mut c = fw_command_with_env(program, &self.fw);
+        c.envs(self.env.iter().map(|(k, v)| (k, v)));
+        c
+    }
+}
+
+/// Whether the ELF holds the text of the `fault-test` bench feature of `fw-esp`.
+pub fn elf_has_fault_test(elf: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"fault test";
+    elf.windows(NEEDLE.len()).any(|w| w == NEEDLE)
+}
+
+/// The partition table CSV of an ESP32-S3 board in `fw-esp`.
+pub fn partition_csv(fw: &Path, board: Board) -> Result<PathBuf> {
+    let name = match board {
+        Board::XiaoEsp32s3 => "xiao_esp32s3.csv",
+        Board::Rak3112 => "rak3112.csv",
+        b => return Err(Error::from(format!("{b} is not an ESP32-S3 board"))),
+    };
+    let p = fw.join("partitions").join(name);
+    if p.is_file() {
+        Ok(p)
+    } else {
+        Err(Error::from(format!("{} not found", p.display())))
+    }
+}
+
+/// The ELF `cargo` builds for `img` in `fw-esp`.
+pub fn esp_elf_path(fw: &Path, img: &Image) -> PathBuf {
+    fw.join("target")
+        .join(img.chip.target_dir())
+        .join("release")
+        .join(img.bin)
+}
+
+/// Builds one ESP32-S3 image: cargo in `fw-esp`, then `espflash save-image` for the app image
+/// (size gate) and the merged image. The ELF load range and RAM gates of the nRF images do not
+/// apply: the heap is sized in the firmware and logged at boot.
+pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built> {
+    let chip = img.chip;
+    let stem = img.stem(false);
+    let feats = features(img, false, opts.verbose).join(",");
+    println!("==> {stem} (ESP32-S3, base {:#x})", img.base);
+    let mut cargo = tools.command("cargo");
+    cargo.args([
+        "build",
+        "--release",
+        "--bin",
+        img.bin,
+        "--no-default-features",
+        "--features",
+        &feats,
+    ]);
+    run(&mut cargo)?;
+
+    let elf_path = esp_elf_path(&tools.fw, img);
+    if !elf_path.is_file() {
+        return Err(Error::from(format!("{} was not built", elf_path.display())));
+    }
+    if elf_has_fault_test(&std::fs::read(&elf_path)?) {
+        return Err(Error::from(format!(
+            "FAIL: {} contains the string \"fault test\": a bench-only image (feature \
+             fault-test makes every boot panic); no files were produced",
+            elf_path.display()
+        )));
+    }
+    let csv = partition_csv(&tools.fw, img.board)?;
+    let size =
+        crate::backup::esp32s3::espflash::flash_size_arg(crate::backup::layout::layout(img.board))?;
+    std::fs::create_dir_all(&tools.out)?;
+    let out = |name: String| tools.out.join(name);
+    std::fs::copy(&elf_path, out(format!("{stem}.elf")))?;
+    let save = |dest: PathBuf, merge: bool| -> Result<()> {
+        let mut c = Command::new("espflash");
+        c.args(["save-image", "--chip", "esp32s3", "--flash-size", size])
+            .arg("--partition-table")
+            .arg(&csv);
+        if merge {
+            c.arg("--merge");
+        }
+        c.arg(&elf_path).arg(dest);
+        run(&mut c)
+    };
+    let bin = out(format!("{stem}.bin"));
+    save(bin.clone(), false)?;
+    let used = u32::try_from(std::fs::metadata(&bin)?.len())
+        .map_err(|_| Error::from(format!("{} is too large", bin.display())))?;
+    let target = kib_bytes("--target-kib", opts.target_kib.unwrap_or(img.target_kib))?;
+    let fail = match opts.fail_kib {
+        Some(k) => kib_bytes("--fail-kib", k)?,
+        None => chip.fail_bytes(),
+    };
+    let region = chip.limit() - img.base;
+    let mut warned = false;
+    print!(
+        "    flash: {used} bytes ({} KiB) of {region} ({} KiB free)",
+        kib(used),
+        kib(region.saturating_sub(used))
+    );
+    if target > 0 {
+        print!(", target {} KiB", kib(target));
+    }
+    println!();
+    match flash_gate(used, target, fail) {
+        Gate::Fail => {
+            return Err(Error::from(format!(
+                "FAIL: image is larger than {} KiB",
+                kib(fail)
+            )));
+        }
+        Gate::Warn => {
+            eprintln!("    WARN: image is over its {} KiB target", kib(target));
+            warned = true;
+        }
+        Gate::Ok => {}
+    }
+    save(out(format!("{stem}-merged.bin")), true)?;
+    Ok(Built { warned, row: None })
 }
 
 #[cfg(test)]
@@ -437,5 +800,256 @@ mod tests {
             feats(Board::Xiao54, Role::Bringup, false, false),
             "nrf54l15,stack-logs,uart-companion,debug-awake,rtt,hang-test"
         );
+    }
+
+    const EXPORT: &str = "# espup\n\
+        export LIBCLANG_PATH=\"/h/.rustup/toolchains/esp/clang/lib\"\n\
+        export PATH=\"/h/.rustup/toolchains/esp/xtensa-esp-elf/bin:$PATH\"\n";
+
+    fn gcc_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("xtask-esp-env-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(ESP_GCC), b"").unwrap();
+        d
+    }
+
+    #[test]
+    fn the_esp_rustc_must_be_1_97() {
+        assert!(esp_rustc_ok(
+            "rustc 1.97.0-nightly\nhost: x\nrelease: 1.97.0-nightly\n"
+        ));
+        assert!(esp_rustc_ok("release: 1.97.1\n"));
+        assert!(!esp_rustc_ok("release: 1.98.0-nightly\n"));
+        assert!(!esp_rustc_ok("release: 1.9.0\n"));
+        assert!(!esp_rustc_ok(
+            "release: 1.9.0
+"
+        ));
+        assert!(!esp_rustc_ok("host: x86_64\n"));
+        assert!(!esp_rustc_ok(""));
+    }
+
+    #[test]
+    fn export_files_are_read_without_running_anything() {
+        let v = |n| export_value(EXPORT, n, "/usr/bin", "/h");
+        assert_eq!(
+            v("LIBCLANG_PATH").as_deref(),
+            Some("/h/.rustup/toolchains/esp/clang/lib")
+        );
+        assert_eq!(
+            v("PATH").as_deref(),
+            Some("/h/.rustup/toolchains/esp/xtensa-esp-elf/bin:/usr/bin")
+        );
+        assert_eq!(v("OTHER"), None);
+        // A name that only starts like the one asked for is not it.
+        assert_eq!(export_value("export PATHS=\"x\"\n", "PATH", "", ""), None);
+        assert_eq!(
+            export_value("export PATH=\"$HOME/bin:${PATH}\"", "PATH", "/p", "/h").as_deref(),
+            Some("/h/bin:/p")
+        );
+        // No command substitution.
+        assert_eq!(
+            export_value("export PATH=\"$(rm -rf x):$PATH\"", "PATH", "", ""),
+            None
+        );
+        assert_eq!(export_value("export PATH=`id`", "PATH", "", ""), None);
+        // The last assignment wins, as in a shell.
+        assert_eq!(
+            export_value("export A=\"1\"\nexport A=\"2\"\n", "A", "", "").as_deref(),
+            Some("2")
+        );
+    }
+
+    #[test]
+    fn the_caller_environment_is_used_when_it_has_the_toolchain() {
+        let d = gcc_dir("have");
+        let path = d.to_str().unwrap();
+        assert_eq!(esp_env(path, Some("/clang"), "/h", None).unwrap(), []);
+        // Without LIBCLANG_PATH the export file is needed.
+        let e = esp_env(path, None, "/h", None).unwrap_err().to_string();
+        assert!(
+            e.contains("espup install") && e.contains("export-esp.sh"),
+            "{e}"
+        );
+        let e = esp_env(path, Some(""), "/h", None).unwrap_err().to_string();
+        assert!(e.contains("espup install"), "{e}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn the_export_file_stands_in_for_a_caller_that_did_not_source_it() {
+        let d = gcc_dir("file");
+        let text = format!(
+            "export LIBCLANG_PATH=\"/clang\"\nexport PATH=\"{}:$PATH\"\n",
+            d.display()
+        );
+        let env = esp_env("/usr/bin", None, "/h", Some(&text)).unwrap();
+        assert_eq!(env[0].0, "PATH");
+        assert!(env[0].1.starts_with(d.to_str().unwrap()) && env[0].1.ends_with(":/usr/bin"));
+        assert_eq!(env[1], ("LIBCLANG_PATH".to_owned(), "/clang".to_owned()));
+        // A file whose PATH has no Xtensa compiler, or no file at all, is a clear failure.
+        let e = esp_env("/usr/bin", None, "/h", Some(EXPORT))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("xtensa-esp-elf-gcc") && e.contains("espup"),
+            "{e}"
+        );
+        let e = esp_env("/usr/bin", None, "/h", None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("not set up") && e.contains("espup install"),
+            "{e}"
+        );
+        let e = esp_env("/usr/bin", None, "/h", Some("# nothing\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("not set up"), "{e}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn no_esp_image_gets_a_bench_only_feature() {
+        for i in table::IMAGES
+            .iter()
+            .filter(|i| i.chip == crate::table::Chip::Esp32s3)
+        {
+            for dev in [false, true] {
+                for verbose in [false, true] {
+                    let f = features(i, dev, verbose);
+                    for bad in ["fault-test", "dev-stats"] {
+                        assert!(
+                            !f.contains(&bad),
+                            "{} (dev {dev}, verbose {verbose}): {f:?}",
+                            i.bin
+                        );
+                    }
+                }
+            }
+        }
+        assert!(elf_has_fault_test(b"\x7fELF..fault test: panic..."));
+        assert!(!elf_has_fault_test(b"\x7fELF..fault-test.."));
+        assert!(!elf_has_fault_test(b""));
+    }
+
+    #[test]
+    fn esp_features_and_partition_tables() {
+        assert_eq!(
+            feats(Board::XiaoEsp32s3, Role::Companion, false, false),
+            "esp32s3,quiet-logs"
+        );
+        assert_eq!(
+            feats(Board::XiaoEsp32s3, Role::Repeater, false, false),
+            "esp32s3,stack-logs,info-logs"
+        );
+        assert_eq!(
+            feats(Board::Rak3112, Role::Kiss, false, true),
+            "esp32s3,verbose-logs,stack-logs"
+        );
+        let fw = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fw-esp");
+        if fw.join("partitions").is_dir() {
+            for b in [Board::XiaoEsp32s3, Board::Rak3112] {
+                assert!(partition_csv(&fw, b).unwrap().is_file());
+            }
+        }
+        assert!(partition_csv(&fw, Board::Xiao).is_err());
+        let i = table::find(Board::Rak3112, Role::Repeater).unwrap();
+        assert!(
+            esp_elf_path(&fw, i)
+                .ends_with("target/xtensa-esp32s3-none-elf/release/rak3112_repeater")
+        );
+    }
+
+    #[test]
+    fn the_export_parser_takes_only_simple_values() {
+        let v = |line: &str| export_value(line, "X", "/p", "/h");
+        // One fully quoted value, or one bare word.
+        assert_eq!(v("export X=\"/a/b\"").as_deref(), Some("/a/b"));
+        assert_eq!(v("export X=\"/a/b\"  ").as_deref(), Some("/a/b"));
+        assert_eq!(v("export X=/a/b").as_deref(), Some("/a/b"));
+        assert_eq!(
+            v("export X=\"${HOME}/b:${PATH}\"").as_deref(),
+            Some("/h/b:/p")
+        );
+        assert_eq!(v("export X=$HOME/b").as_deref(), Some("/h/b"));
+        for bad in [
+            "export X=\"/a\" ; rm -rf /",
+            "export X=\"/a\"\"/b\"",
+            "export X=\"/a/b",
+            "export X=/a b",
+            "export X='/a'",
+            "export X=/a#c",
+            "export X=/a;id",
+            "export X=",
+            "export X=\"\\\"",
+            "export X=\"$OTHER/b\"",
+            "export X=\"$PATHS\"",
+            "export X=\"${PATH\"",
+            "export X=\"$(id)\"",
+            "export X=\"`id`\"",
+            "export X=\"$HOMEX\"",
+            "X=/a",
+        ] {
+            assert_eq!(v(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn relative_and_empty_path_entries_are_dropped() {
+        assert_eq!(clean_path("/a::b:/c:."), "/a:/c");
+        assert_eq!(clean_path(""), "");
+        let d = gcc_dir("clean");
+        let text = format!(
+            "export LIBCLANG_PATH=\"/clang\"\nexport PATH=\":rel:{}\"\n",
+            d.display()
+        );
+        let env = esp_env("/usr/bin", None, "/h", Some(&text)).unwrap();
+        assert_eq!(env[0].1, d.to_str().unwrap());
+        let text = "export LIBCLANG_PATH=\"clang/rel\"\nexport PATH=\"/x\"\n";
+        assert!(esp_env("/usr/bin", None, "/h", Some(text)).is_err());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn the_export_file_must_be_the_users_and_not_writable_by_others() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let home = std::env::temp_dir().join(format!("xtask-esp-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let h = home.to_str().unwrap();
+        assert_eq!(read_export(h).unwrap(), None);
+        let f = home.join("export-esp.sh");
+        std::fs::write(&f, "export A=1\n").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(read_export(h).unwrap().as_deref(), Some("export A=1\n"));
+        for mode in [0o664, 0o646, 0o666] {
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
+            let e = read_export(h).unwrap_err().to_string();
+            assert!(e.contains("only you can write"), "{mode:o}: {e}");
+        }
+        std::fs::remove_file(&f).unwrap();
+        let target = home.join("real.sh");
+        std::fs::write(&target, "export A=1\n").unwrap();
+        symlink(&target, &f).unwrap();
+        assert!(read_export(h).is_err(), "a symlink is refused");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn the_nrf_build_does_not_see_the_espressif_environment() {
+        use std::ffi::OsStr;
+        let p = OsStr::new(
+            "/usr/bin:/h/.rustup/toolchains/esp/xtensa-esp-elf/esp-16/xtensa-esp-elf/bin:/bin",
+        );
+        assert_eq!(without_esp_path(p), OsStr::new("/usr/bin:/bin"));
+        assert_eq!(
+            without_esp_path(OsStr::new("/usr/bin")),
+            OsStr::new("/usr/bin")
+        );
+        let c = fw_command("cargo", Path::new("/x"));
+        let env: std::collections::HashMap<_, _> = c.get_envs().collect();
+        assert_eq!(env.get(OsStr::new("LIBCLANG_PATH")), Some(&None));
+        assert_eq!(env.get(OsStr::new("CLANG_PATH")), Some(&None));
     }
 }

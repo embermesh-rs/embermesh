@@ -25,21 +25,16 @@ mod e2e;
 mod sim;
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::args::{BackupCommand, RecoverImage, RestoreOpts};
 use super::hash::sha256_hex;
 use super::layout::{Layout, layout};
-use super::manifest::{
-    BOARD_FILE, MANIFEST, board_text_from, check_board, lists, make_manifest, valid_device,
-    verify_manifest,
-};
+use super::manifest::{BOARD_FILE, lists, valid_device};
 use super::safety::{
-    BackupCleanup, PrivateDir, git_state, git_verdict, install_signal_cleanup, read_regular_max,
-    write_private,
+    self, OutDir, TEXT_MAX, allow_no_git_from_env, copy_verified, install_signal_cleanup,
+    read_regular_max, safety_dir_for,
 };
 use crate::flash::valid_serial;
 use crate::table::{self, Board, Role};
@@ -161,7 +156,7 @@ fn family_words(board: Board) -> &'static [&'static str] {
         Board::HeltecT1 => &["heltec", "mesh-node-t1"],
         Board::Rak3401 => &["rak"],
         Board::Techo => &["techo", "t-echo", "t_echo", "lilygo"],
-        Board::Xiao54 => &[],
+        Board::Xiao54 | Board::XiaoEsp32s3 | Board::Rak3112 => &[],
     }
 }
 
@@ -288,109 +283,6 @@ impl MaintImage {
 // ---------------------------------------------------------------------------------------------
 // The output directory of a backup
 
-/// A new backup directory: files go into a private scratch directory first and move into place
-/// when the data is verified; the manifest comes last. An unfinished one is removed, on error and
-/// on Ctrl-C.
-struct OutDir {
-    abs: PathBuf,
-    cleanup: Option<BackupCleanup>,
-    tmp: PathBuf,
-    staged: Vec<&'static str>,
-    created: bool,
-}
-
-impl OutDir {
-    fn prepare(out: &Path, names: Vec<&'static str>, allow_no_git: bool) -> Result<OutDir> {
-        if out.exists() {
-            if !out.is_dir() {
-                return Err(Error::from(format!(
-                    "{} exists and is not a directory",
-                    out.display()
-                )));
-            }
-            if fs::read_dir(out)?.next().is_some() {
-                return Err(Error::from(format!(
-                    "{} is not empty; refusing to mix backups",
-                    out.display()
-                )));
-            }
-        }
-        let created = !out.exists();
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(out)?;
-        fs::set_permissions(out, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-        // Absolute, so git sees the real location whatever the working directory is.
-        let abs = fs::canonicalize(out)?;
-        let mut dir = OutDir {
-            cleanup: Some(BackupCleanup::new(&abs, names)),
-            tmp: PathBuf::new(),
-            abs,
-            staged: Vec::new(),
-            created,
-        };
-        git_verdict(git_state(&dir.abs)?, allow_no_git, out)?;
-        let tmp = PrivateDir::create_in(&dir.abs, ".tmp.")?;
-        dir.tmp = tmp.path().to_path_buf();
-        if let Some(c) = dir.cleanup.as_mut() {
-            c.tmp = Some(tmp);
-        }
-        Ok(dir)
-    }
-
-    /// Writes one file into the scratch directory.
-    fn stage(&mut self, name: &'static str, data: &[u8]) -> Result<()> {
-        write_private(&self.tmp.join(name), data)?;
-        self.staged.push(name);
-        Ok(())
-    }
-
-    /// Moves the staged files into place, then writes `board.txt` and, last, the manifest.
-    fn finish(self, l: &Layout, source: &str, device: &str) -> Result<PathBuf> {
-        self.finish_with(l, source, device, verify_manifest)
-    }
-
-    /// [`OutDir::finish`] with the final check as a parameter. A backup that does not verify is
-    /// removed, manifest first, so nothing that looks finished stays behind.
-    fn finish_with(
-        self,
-        l: &Layout,
-        source: &str,
-        device: &str,
-        verify: fn(&Path, &Layout) -> Result<()>,
-    ) -> Result<PathBuf> {
-        for name in &self.staged {
-            fs::rename(self.tmp.join(name), self.abs.join(name))?;
-        }
-        write_private(
-            &self.abs.join(BOARD_FILE),
-            board_text_from(l, source, Some(device)).as_bytes(),
-        )?;
-        let mut names: Vec<&str> = self.staged.clone();
-        names.push(BOARD_FILE);
-        make_manifest(&self.abs, l, &names)?;
-        if verify(&self.abs, l).is_err() {
-            // Without the manifest, dropping `self` removes every file of the backup.
-            let _ = fs::remove_file(self.abs.join(MANIFEST));
-            return Err(Error::from(
-                "the manifest of the new backup does not verify; the backup was removed",
-            ));
-        }
-        Ok(self.abs.clone())
-    }
-}
-
-impl Drop for OutDir {
-    fn drop(&mut self) {
-        // Removes the unfinished files, then the directory if this run made it and it is empty.
-        drop(self.cleanup.take());
-        if self.created && !self.abs.join(MANIFEST).exists() {
-            let _ = fs::remove_dir(&self.abs);
-        }
-    }
-}
-
 /// The names an nRF52840 backup may contain, which an interrupted one removes again.
 fn backup_names(l: &Layout) -> Vec<&'static str> {
     l.files
@@ -413,53 +305,19 @@ struct Loaded {
     device: Option<String>,
 }
 
-/// The most bytes of `.crc` and `board.txt` that are read.
-const TEXT_MAX: u64 = 64 * 1024;
-
 /// Copies the backup into a private directory, verifies the manifest and `board.txt` on the
 /// copies, and loads only the files the manifest lists, so what is verified is what is written.
 /// (The verification works on a directory, so the copy is a mode-700 directory in the temporary
 /// directory, removed on exit and on Ctrl-C; every read is capped at the size of the layout.)
 fn load_verified(dir: &Path, l: &'static Layout) -> Result<Loaded> {
-    if !dir.is_dir() {
-        return Err(Error::from(format!("{}: not a directory", dir.display())));
-    }
-    let tmp = PrivateDir::create_in(&std::env::temp_dir(), "xtask-nrf52-")?;
+    let names: Vec<&str> = l.files.iter().map(|f| f.name).collect();
+    let (tmp, device) = copy_verified(dir, l, &names, &std::env::temp_dir(), "xtask-nrf52-")?;
     let cap = |name: &str| {
         l.file(name)
             .and_then(|f| f.size)
             .map_or(TEXT_MAX, u64::from)
+            .max(1)
     };
-    let names = [MANIFEST, BOARD_FILE]
-        .into_iter()
-        .chain(l.files.iter().map(|f| f.name));
-    for name in names {
-        let src = dir.join(name);
-        match fs::symlink_metadata(&src) {
-            Ok(m) if m.file_type().is_symlink() => {
-                return Err(Error::from(format!(
-                    "{} is a symlink; refusing",
-                    src.display()
-                )));
-            }
-            Ok(m) if !m.is_file() => {
-                return Err(Error::from(format!(
-                    "{} is not a regular file",
-                    src.display()
-                )));
-            }
-            Ok(_) => write_private(
-                &tmp.path().join(name),
-                &read_regular_max(&src, cap(name).max(1))?,
-            )?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(Error::from(format!("{}: {e}", src.display()))),
-        }
-    }
-    // The gate: nothing touches the board before this passes.
-    verify_manifest(tmp.path(), l)
-        .map_err(|e| Error::from(format!("backup does not verify; refusing ({e})")))?;
-    let device = check_board(tmp.path(), l)?;
     let mut files = BTreeMap::new();
     for f in l.files.iter().filter(|f| f.name != "stock.uf2") {
         if lists(tmp.path(), l, f.name)? {
@@ -788,6 +646,7 @@ pub fn backup(
     allow_no_git: bool,
     allow_unknown: bool,
 ) -> Result<()> {
+    device_of(serial)?;
     let mut job = Job::new(st, root, board, serial, allow_unknown)?;
     let mut dir = OutDir::prepare(out, backup_names(job.layout), allow_no_git)?;
     let boot = job.enter_bootloader(false)?;
@@ -964,6 +823,7 @@ pub fn restore(
     serial: &str,
     run: &RestoreRun<'_>,
 ) -> Result<()> {
+    device_of(serial)?;
     let mut job = Job::new(st, root, board, serial, run.allow_unknown)?;
     // Nothing touches the board before the backup, the app choice and the safety directory are
     // all in order.
@@ -1097,40 +957,28 @@ pub fn restore(
     Ok(())
 }
 
-/// A backup belongs to the node it was read from: its identity is in `/lfs`. Putting it on
-/// another node gives two nodes one identity, so that needs `--clone-identity`.
-fn check_device(backup: &Loaded, serial: &str, clone: bool) -> Result<()> {
-    let me = serial.to_ascii_uppercase();
-    let problem = match backup.device.as_deref() {
-        Some(d) if d == me => return Ok(()),
-        Some(d) if valid_device(d) => {
-            format!("this backup was read from node {d}, not from {me}")
-        }
-        _ => "this backup does not say which node it was read from (board.txt has no device \
-              id)"
-        .to_owned(),
-    };
-    if clone {
-        eprintln!(
-            "warning: {problem}. --clone-identity: after this, two nodes will share one identity \
-             (the same key); the mesh will not tell them apart"
-        );
-        return Ok(());
+/// The device id `board.txt` records for `serial`: the 16 hex digits of the chip's device id,
+/// which is also the serial its bootloader drive and maint report. Any other serial is refused
+/// before the board is touched, so a backup is never left without its node.
+fn device_of(serial: &str) -> Result<String> {
+    let d = serial.to_ascii_uppercase();
+    if valid_device(&d) && d.len() == 16 {
+        Ok(d)
+    } else {
+        Err(Error::from(format!(
+            "`{serial}` is not an nRF52840 device serial (16 hex digits, as the board's USB \
+             serial shows it); a backup must record which node it was read from"
+        )))
     }
-    Err(Error::from(format!(
-        "{problem}; restoring it would give two nodes one identity. Nothing was touched. To do it \
-         anyway, run again with --clone-identity"
-    )))
 }
 
-/// `<dir>.before-<stamp>`, next to `dir`.
-fn safety_dir_for(dir: &Path, stamp: &str) -> PathBuf {
-    let mut name = dir
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_else(|| "backup".into());
-    name.push(format!(".before-{stamp}"));
-    dir.with_file_name(name)
+/// See [`safety::check_device`]; the nRF52840 id is the board serial in upper case.
+fn check_device(backup: &Loaded, serial: &str, clone: bool) -> Result<()> {
+    safety::check_device(
+        backup.device.as_deref(),
+        &serial.to_ascii_uppercase(),
+        clone,
+    )
 }
 
 /// `YYYYMMDDTHHMMSSZ` for a time given as Unix seconds.
@@ -1170,9 +1018,9 @@ pub fn run(root: &Path, cmd: &BackupCommand) -> Result<()> {
         if !valid_serial(s) {
             return Err(Error::from(format!("`{s}` is not a board serial")));
         }
-        Ok(s.to_ascii_uppercase())
+        device_of(s)
     };
-    let allow_no_git = std::env::var("NRF54_ALLOW_NO_GIT").as_deref() == Ok("1");
+    let allow_no_git = allow_no_git_from_env();
     let stamp = utc_stamp(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1265,11 +1113,17 @@ mod tests {
     }
 
     #[test]
-    fn safety_dir_sits_next_to_the_backup() {
-        let p = safety_dir_for(Path::new("/b/x/"), "20261129T000000Z");
-        assert_eq!(p, Path::new("/b/x.before-20261129T000000Z"));
-        let p = safety_dir_for(Path::new("rel"), "S");
-        assert_eq!(p, Path::new("rel.before-S"));
+    fn only_a_serial_board_txt_can_record_is_accepted() {
+        assert_eq!(device_of("0123456789abcdef").unwrap(), "0123456789ABCDEF");
+        for bad in [
+            "ABC123",
+            "0123456789ABCDEF0",
+            "123456789ABC",
+            "0123456789ABCDEG",
+        ] {
+            let e = device_of(bad).unwrap_err().to_string();
+            assert!(e.contains("16 hex digits"), "{bad}: {e}");
+        }
     }
 
     #[test]

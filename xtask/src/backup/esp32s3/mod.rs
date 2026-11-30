@@ -1,0 +1,2014 @@
+//! The ESP32-S3 backend of `cargo xtask backup | restore | recover`, over `espflash` on the
+//! board's USB-Serial-JTAG port.
+//!
+//! The board is found by its MAC address only (`--serial`, the by-id port), and every job starts
+//! by checking what `board-info` reports: an ESP32-S3, that MAC, and the layout's flash size.
+//!
+//! - **backup:** read the whole flash twice into a private scratch directory; the two reads must
+//!   agree. `full.bin` is that read, `bond.bin` and `lfs.bin` are cut from it. Then `board.txt`
+//!   (with `device=<MAC>`) and, last, the manifest. Then reset the board.
+//! - **restore:** verify a private copy of the backup, which must be for this board and, unless
+//!   `--clone-identity`, this node. Take a safety backup of the board as it is (stop if that
+//!   fails), write `full.bin` at 0 (with `--data-only`: `bond.bin`, then `lfs.bin`), read each
+//!   written window back and compare SHA-256, reset.
+//! - **recover:** as restore of `full.bin`, but erase the whole flash first and read all of it
+//!   back. There is no safety backup: run `backup` first.
+//!
+//! Nothing here writes outside the flash, and the only partial erase is of the bond store and
+//! `/lfs` ([`erase_data`], for `flash --erase-data`).
+
+pub mod espflash;
+#[cfg(test)]
+mod sim;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+pub use espflash::{ChipInfo, EspTool, Espflash, mac_arg, mac_colon, mac_hex, port_for};
+
+use super::args::{BackupCommand, RecoverImage};
+use super::hash::sha256_hex;
+use super::layout::{ESP32S3, Layout, check_csv};
+use super::manifest::{BOARD_FILE, lists};
+use super::nrf52::utc_stamp;
+use super::safety::check_device as safety_check_device;
+use super::safety::{
+    OutDir, PrivateDir, TEXT_MAX, allow_no_git_from_env, copy_verified, install_signal_cleanup,
+    private_in, read_regular_max, safety_dir_for,
+};
+use crate::table::Board;
+use crate::{Error, Result};
+use espflash::window;
+
+/// The files of an ESP32-S3 backup, in the order they are staged.
+const FILES: [&str; 3] = ["lfs.bin", "bond.bin", "full.bin"];
+
+/// The names an ESP32-S3 backup may contain, which an interrupted one removes again.
+fn backup_names() -> Vec<&'static str> {
+    FILES.into_iter().chain([BOARD_FILE]).collect()
+}
+
+/// What a refusal of the wrong board says. The board is not reset: that would write a register
+/// of a chip that is not the one asked for.
+const LEFT: &str = "the board was left in its ROM loader; press its reset button";
+
+/// Checks what the board says it is: an ESP32-S3, with this MAC and the layout's flash size.
+///
+/// # Errors
+///
+/// The board does not answer, or it is not the board asked for. Nothing has been written then,
+/// and the board is left as it is (no reset).
+pub fn check_target(tool: &dyn EspTool, l: &Layout, mac: &[u8; 6]) -> Result<ChipInfo> {
+    let (_, size) = window(l, "full.bin")?;
+    let info = tool.board_info()?;
+    if info.chip != ESP32S3 {
+        return Err(Error::from(format!(
+            "the board is an {}, not an {ESP32S3}; {LEFT}",
+            info.chip
+        )));
+    }
+    if info.mac != *mac {
+        return Err(Error::from(format!(
+            "the board reports MAC {}, not {}; {LEFT}",
+            mac_colon(&info.mac),
+            mac_colon(mac)
+        )));
+    }
+    if info.flash_size != size {
+        return Err(Error::from(format!(
+            "the board has {} KiB of flash, a {} has {} KiB: is this the right board? {LEFT}",
+            info.flash_size / 1024,
+            l.board,
+            size / 1024
+        )));
+    }
+    Ok(info)
+}
+
+/// Reads `len` bytes at `addr` through a new file in `dir`, which is removed again.
+fn read_window(tool: &dyn EspTool, dir: &Path, tag: &str, addr: u32, len: u32) -> Result<Vec<u8>> {
+    let path = dir.join(format!("{tag}.read"));
+    tool.read_flash(addr, len, &path)?;
+    let data = read_regular_max(&path, u64::from(len));
+    let _ = fs::remove_file(&path);
+    let data = data?;
+    if data.len() != len as usize {
+        return Err(Error::from(format!(
+            "{tag}: read {} bytes, expected {len}",
+            data.len()
+        )));
+    }
+    Ok(data)
+}
+
+/// Reads the whole flash twice; the reads must agree.
+fn read_twice(tool: &dyn EspTool, l: &Layout, dir: &Path) -> Result<Vec<u8>> {
+    let (addr, len) = window(l, "full.bin")?;
+    eprintln!("reading full.bin ({len} bytes), twice");
+    let t = Instant::now();
+    let a = read_window(tool, dir, "full-a", addr, len)?;
+    eprintln!("first read: {:.1} s", t.elapsed().as_secs_f64());
+    let b = read_window(tool, dir, "full-b", addr, len)?;
+    if a != b {
+        return Err(Error::from(
+            "full.bin: two reads of the flash differ; nothing was kept",
+        ));
+    }
+    Ok(a)
+}
+
+/// The bytes of `name`'s window within a read of the whole flash.
+fn cut<'a>(l: &Layout, full: &'a [u8], name: &str) -> Result<&'a [u8]> {
+    let (a, n) = window(l, name)?;
+    full.get(a as usize..(a + n) as usize)
+        .ok_or_else(|| Error::from(format!("{name}: outside the read")))
+}
+
+/// Reads the board into the staging area of `dir` and finishes the backup there.
+fn read_into(
+    tool: &dyn EspTool,
+    l: &Layout,
+    mac: &[u8; 6],
+    mut dir: OutDir,
+    source: &str,
+) -> Result<PathBuf> {
+    let full = read_twice(tool, l, dir.scratch())?;
+    for name in FILES {
+        let data = cut(l, &full, name)?;
+        dir.stage(name, data)?;
+    }
+    dir.finish(l, source, &mac_hex(mac))
+}
+
+/// After a failure that changed nothing: try to start the firmware again, and report the
+/// failure either way. The chip is in its ROM loader after every `espflash` step, so every
+/// refusal and failure once the board has been talked to goes through here.
+fn reset_after(tool: &dyn EspTool, e: Error) -> Error {
+    match tool.hard_reset() {
+        Ok(()) => Error::from(format!("{e}; the board was reset")),
+        Err(e2) => Error::from(format!(
+            "{e}; also, the reset failed ({e2}): press the reset button"
+        )),
+    }
+}
+
+/// Runs `f`, which talks to the board; a failure resets the board ([`reset_after`]).
+fn contacting<T>(tool: &dyn EspTool, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    f().map_err(|e| reset_after(tool, e))
+}
+
+/// `backup`: see the module docs. Returns the backup directory.
+///
+/// # Errors
+///
+/// The directory is not new and empty or git could track it, the board is not the one asked for,
+/// or a read fails or two reads differ. No file of an unfinished backup stays behind.
+pub fn backup(
+    tool: &dyn EspTool,
+    l: &Layout,
+    mac: &[u8; 6],
+    out: &Path,
+    allow_no_git: bool,
+) -> Result<PathBuf> {
+    window(l, "full.bin")?;
+    let dir = OutDir::prepare(out, backup_names(), allow_no_git)?;
+    check_target(tool, l, mac)?;
+    let path = contacting(tool, || {
+        read_into(tool, l, mac, dir, "xtask backup (espflash)")
+    })?;
+    tool.hard_reset().map_err(|e| {
+        Error::from(format!(
+            "the backup in {} is complete and verified, but the reset failed ({e}): press the \
+             reset button",
+            path.display()
+        ))
+    })?;
+    Ok(path)
+}
+
+// ---------------------------------------------------------------------------------------------
+// A verified private copy of a backup
+
+/// A backup, copied into a private directory inside it and verified there.
+pub struct Verified {
+    tmp: PrivateDir,
+    /// The `device` line of `board.txt`: the MAC of the node the backup was read from.
+    device: Option<String>,
+}
+
+impl Verified {
+    fn path(&self, name: &str) -> PathBuf {
+        self.tmp.path().join(name)
+    }
+
+    fn has(&self, l: &Layout, name: &str) -> Result<bool> {
+        lists(self.tmp.path(), l, name)
+    }
+
+    /// The verified bytes of the file `name` of the backup.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be read.
+    pub fn read(&self, l: &Layout, name: &str) -> Result<Vec<u8>> {
+        let (_, n) = window(l, name)?;
+        read_regular_max(&self.path(name), u64::from(n))
+    }
+}
+
+/// Copies the backup into a private directory in it, verifies the manifest and `board.txt` on
+/// the copies, and checks that `full.bin` agrees with `bond.bin` and `lfs.bin`. What is verified
+/// is what is written; every read is capped at the size of the layout.
+fn load_verified(dir: &Path, l: &Layout) -> Result<Verified> {
+    let (tmp, device) = copy_verified(dir, l, &FILES, dir, ".xtask-esp32s3.")?;
+    let v = Verified { tmp, device };
+    if v.has(l, "full.bin")? {
+        let full = v.read(l, "full.bin")?;
+        for name in ["bond.bin", "lfs.bin"] {
+            if v.has(l, name)? && v.read(l, name)? != cut(l, &full, name)? {
+                return Err(Error::from(format!(
+                    "the backup's {name} differs from its window in full.bin; refusing"
+                )));
+            }
+        }
+    }
+    Ok(v)
+}
+
+/// A backup belongs to the node it was read from; see [`super::safety::check_device`].
+fn check_device(v: &Verified, mac: &[u8; 6], clone: bool) -> Result<()> {
+    safety_check_device(v.device.as_deref(), &mac_hex(mac), clone)
+}
+
+/// Checks that `dir` is a verified full backup of this very node (no clone): the gate before
+/// anything replaces or erases the node's data (`flash --erase-data --backup <dir>`, and a flash
+/// over a foreign image). Returns the verified backup, so the caller can compare it with what
+/// the node holds now.
+///
+/// # Errors
+///
+/// The backup does not verify, is for another board or node, or has no `full.bin`.
+pub fn check_backup_for(l: &Layout, dir: &Path, mac: &[u8; 6]) -> Result<Verified> {
+    let v = load_verified(dir, l)
+        .map_err(|e| Error::from(format!("--backup {}: {e}", dir.display())))?;
+    if v.device.as_deref() != Some(mac_hex(mac).as_str()) {
+        return Err(Error::from(format!(
+            "--backup {}: not a backup of {}; nothing was touched",
+            dir.display(),
+            mac_colon(mac)
+        )));
+    }
+    if !v.has(l, "full.bin")? {
+        return Err(Error::from(format!(
+            "--backup {}: has no full.bin; nothing was touched",
+            dir.display()
+        )));
+    }
+    Ok(v)
+}
+
+// ---------------------------------------------------------------------------------------------
+// restore and recover
+
+/// The options of a `restore` run.
+#[derive(Debug, Clone)]
+pub struct RestoreRun<'a> {
+    /// The backup directory.
+    pub dir: &'a Path,
+    /// Write only `bond.bin` and `lfs.bin`, not `full.bin`.
+    pub data_only: bool,
+    /// Where the safety backup goes (default: `<dir>.before-<UTC>`).
+    pub safety: Option<&'a Path>,
+    /// Whether a directory git cannot be asked about is accepted.
+    pub allow_no_git: bool,
+    /// The UTC stamp for the safety directory name.
+    pub stamp: String,
+    /// Accept a backup read from another node.
+    pub clone_identity: bool,
+}
+
+/// Writes `name` of the verified backup and reads its window back. Returns an error that says
+/// which window differs. The read-back goes to `scratch`.
+fn write_and_check(
+    tool: &dyn EspTool,
+    l: &Layout,
+    v: &Verified,
+    scratch: &Path,
+    name: &str,
+) -> Result<()> {
+    let (addr, len) = window(l, name)?;
+    let want = sha256_hex(&v.read(l, name)?);
+    tool.write_bin(addr, &v.path(name))?;
+    let back = read_window(tool, scratch, name, addr, len)?;
+    if sha256_hex(&back) != want {
+        return Err(Error::from(format!(
+            "{name} reads back differently from the backup"
+        )));
+    }
+    eprintln!("{name}: written, read back, SHA-256 matches");
+    Ok(())
+}
+
+/// Takes the safety backup of the board as it is into `safety` (stop if that fails).
+fn take_safety(
+    tool: &dyn EspTool,
+    l: &Layout,
+    mac: &[u8; 6],
+    safety: OutDir,
+    path: &Path,
+) -> Result<()> {
+    check_target(tool, l, mac)?;
+    contacting(tool, || {
+        read_into(
+            tool,
+            l,
+            mac,
+            safety,
+            "xtask restore (safety backup, espflash)",
+        )
+        .map_err(|e| {
+            Error::from(format!(
+                "the safety backup failed, nothing was changed: {e}"
+            ))
+        })
+    })?;
+    eprintln!("safety backup: {}", path.display());
+    Ok(())
+}
+
+/// `restore`: see the module docs.
+///
+/// # Errors
+///
+/// The backup does not verify or does not belong here, the safety backup fails (nothing is
+/// changed then), `--data-only` finds a partition table that is not ours, or a write does not
+/// read back as the backup.
+pub fn restore(tool: &dyn EspTool, l: &Layout, mac: &[u8; 6], run: &RestoreRun<'_>) -> Result<()> {
+    // Nothing touches the board before the backup and the safety directory are in order.
+    let v = load_verified(run.dir, l)?;
+    check_device(&v, mac, run.clone_identity)?;
+    let names: &[&str] = if run.data_only {
+        &["bond.bin", "lfs.bin"]
+    } else {
+        &["full.bin"]
+    };
+    for name in names {
+        if !v.has(l, name)? {
+            return Err(Error::from(format!(
+                "the backup has no {name}; nothing was touched"
+            )));
+        }
+    }
+    let safety_path = match run.safety {
+        Some(p) => p.to_path_buf(),
+        None => safety_dir_for(run.dir, &run.stamp),
+    };
+    let safety = OutDir::prepare(&safety_path, backup_names(), run.allow_no_git)?;
+    take_safety(tool, l, mac, safety, &safety_path)?;
+
+    let scratch = private_in(run.dir)?;
+    if run.data_only {
+        // The backup's windows are where the firmware that wrote them kept the data. If the node
+        // now has another layout, they are not the bond store and /lfs of this node.
+        contacting(tool, || {
+            let table = read_window(tool, scratch.path(), "table", TABLE_ADDR, TABLE_LEN)?;
+            match check_table(l, &table) {
+                TableVerdict::Ours => Ok(()),
+                TableVerdict::Foreign(why) => Err(Error::from(format!(
+                    "restore --data-only: the node runs a foreign layout ({why}), so the \
+                     backup's windows are not its bond store and /lfs. Nothing was written; the \
+                     board as it is, is in {}. Use a full restore or recover",
+                    safety_path.display()
+                ))),
+            }
+        })?;
+    }
+    for name in names {
+        write_and_check(tool, l, &v, scratch.path(), name).map_err(|e| {
+            Error::from(format!(
+                "restore stopped: {e}. Run the same command again to finish; the board as it \
+                 was is in {}",
+                safety_path.display()
+            ))
+        })?;
+    }
+    tool.hard_reset().map_err(|e| {
+        Error::from(format!(
+            "the backup is restored and verified, but the reset failed ({e}): press the reset \
+             button"
+        ))
+    })?;
+    Ok(())
+}
+
+/// The options of a `recover` run.
+#[derive(Debug, Clone)]
+pub struct RecoverRun<'a> {
+    /// The backup directory.
+    pub dir: &'a Path,
+    /// Accept a backup read from another node (the board is then backed up first).
+    pub clone_identity: bool,
+    /// Whether a directory git cannot be asked about is accepted.
+    pub allow_no_git: bool,
+    /// The UTC stamp for the safety directory name.
+    pub stamp: String,
+}
+
+/// `recover`: see the module docs.
+///
+/// # Errors
+///
+/// The backup does not verify or does not belong here, the safety backup of a cloned recover
+/// fails (nothing is changed then), or the flash does not read back as `full.bin` after the
+/// write.
+pub fn recover(tool: &dyn EspTool, l: &Layout, mac: &[u8; 6], run: &RecoverRun<'_>) -> Result<()> {
+    let v = load_verified(run.dir, l)?;
+    check_device(&v, mac, run.clone_identity)?;
+    if !v.has(l, "full.bin")? {
+        return Err(Error::from(
+            "recover: full.bin is not in the manifest; nothing was touched",
+        ));
+    }
+    // A backup of another node replaces this node's identity: keep the board as it is first.
+    let own = v.device.as_deref() == Some(mac_hex(mac).as_str());
+    let safety_path = safety_dir_for(run.dir, &run.stamp);
+    if own {
+        check_target(tool, l, mac)?;
+    } else {
+        let safety = OutDir::prepare(&safety_path, backup_names(), run.allow_no_git)?;
+        take_safety(tool, l, mac, safety, &safety_path)?;
+    }
+    let scratch = private_in(run.dir)?;
+    eprintln!("erasing the whole flash, then writing full.bin");
+    tool.erase_flash()
+        .and_then(|()| write_and_check(tool, l, &v, scratch.path(), "full.bin"))
+        .map_err(|e| {
+            Error::from(format!(
+                "recover stopped: {e}. Run the same command again to finish"
+            ))
+        })?;
+    tool.hard_reset().map_err(|e| {
+        Error::from(format!(
+            "the flash is recovered and verified, but the reset failed ({e}): press the reset \
+             button"
+        ))
+    })?;
+    Ok(())
+}
+
+/// Erases the bond store and `/lfs` (and checks they read back erased), for `flash --erase-data`:
+/// a first install over a firmware whose data does not fit, or a fresh identity. `backup` must be
+/// a verified full backup of this node ([`check_backup_for`]), and as current as the node: the
+/// bond store and `/lfs` of the node must be what the backup holds, or nothing is erased. The
+/// chip is left in its ROM loader, for the flash that follows.
+///
+/// # Errors
+///
+/// The backup is not of this node or is older than its data, the board is not the one asked for,
+/// or an erase fails. A failure resets the board.
+#[cfg(test)]
+pub fn erase_data(tool: &dyn EspTool, l: &Layout, mac: &[u8; 6], backup: &Path) -> Result<()> {
+    let v = check_backup_for(l, backup, mac)?;
+    check_target(tool, l, mac)?;
+    contacting(tool, || erase_data_of(tool, l, &v, backup))
+}
+
+/// [`erase_data`] after the backup is verified and the board checked.
+fn erase_data_of(tool: &dyn EspTool, l: &Layout, v: &Verified, backup: &Path) -> Result<()> {
+    let full = v.read(l, "full.bin")?;
+    let scratch = private_in(backup)?;
+    // Nothing is erased unless the backup holds what is about to be erased.
+    for name in ["bond.bin", "lfs.bin"] {
+        let (addr, len) = window(l, name)?;
+        let now = read_window(tool, scratch.path(), name, addr, len)?;
+        if sha256_hex(&now) != sha256_hex(cut(l, &full, name)?) {
+            return Err(Error::from(format!(
+                "{name}: the backup is older than the node's data; run cargo xtask backup \
+                 again. Nothing was erased"
+            )));
+        }
+    }
+    for name in ["bond.bin", "lfs.bin"] {
+        let (addr, len) = window(l, name)?;
+        tool.erase_region(addr, len)?;
+        let back = read_window(tool, scratch.path(), name, addr, len)?;
+        if back.iter().any(|b| *b != 0xFF) {
+            return Err(Error::from(format!("{name}: not erased after the erase")));
+        }
+        eprintln!("{name}: erased");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// flash
+
+/// Where the ESP-IDF partition table is, and how long.
+const TABLE_ADDR: u32 = 0x8000;
+const TABLE_LEN: u32 = 0x1000;
+/// An entry of the table: 32 bytes, starting with these magic bytes.
+const ENTRY_LEN: usize = 32;
+const ENTRY_MAGIC: [u8; 2] = [0xAA, 0x50];
+
+/// The options of `flash` that only the ESP32-S3 has.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FlashOpts<'a> {
+    /// Erase the bond store and `/lfs` before flashing (needs `backup`).
+    pub erase_data: bool,
+    /// A verified full backup of this node.
+    pub backup: Option<&'a Path>,
+}
+
+impl FlashOpts<'_> {
+    /// Whether any option was given.
+    pub fn any(&self) -> bool {
+        self.erase_data || self.backup.is_some()
+    }
+
+    /// The one place that says where these options belong: they are for the ESP32-S3 boards,
+    /// and `--erase-data` needs `--backup`.
+    ///
+    /// # Errors
+    ///
+    /// An option is given for another chip, or `--erase-data` has no backup.
+    pub fn check_board(&self, board: Board) -> Result<()> {
+        if self.any() && super::layout::layout(board).chip != ESP32S3 {
+            return Err(Error::from(format!(
+                "--erase-data and --backup are for the ESP32-S3 boards, not {board}"
+            )));
+        }
+        if self.erase_data && self.backup.is_none() {
+            return Err(Error::from(
+                "--erase-data needs --backup <dir>, a verified backup of the node (cargo xtask \
+                 backup)",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// What the partition table of the flash says about the image on the board.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableVerdict {
+    /// An ESP-IDF table whose `bonds` and `lfs` rows are this layout's windows.
+    Ours,
+    /// Anything else, with the reason.
+    Foreign(String),
+}
+
+/// Reads the ESP-IDF partition table in `table` (the 0x1000 bytes at 0x8000) and compares its
+/// `bonds` and `lfs` rows with the layout's windows. The reason holds offsets and sizes only,
+/// never flash content.
+pub fn check_table(l: &Layout, table: &[u8]) -> TableVerdict {
+    let mut rows: Vec<(&[u8], u32, u32)> = Vec::new();
+    let mut found = false;
+    for e in table.as_chunks::<ENTRY_LEN>().0 {
+        if e[..2] != ENTRY_MAGIC {
+            break;
+        }
+        found = true;
+        let word = |i: usize| u32::from_le_bytes([e[i], e[i + 1], e[i + 2], e[i + 3]]);
+        let label = e[12..28].split(|b| *b == 0).next().unwrap_or(&[]);
+        rows.push((label, word(4), word(8)));
+    }
+    if !found {
+        return TableVerdict::Foreign("it has no ESP-IDF partition table".to_owned());
+    }
+    for (label, name) in [("bonds", "bond.bin"), ("lfs", "lfs.bin")] {
+        let Ok((addr, len)) = window(l, name) else {
+            return TableVerdict::Foreign(format!("{} has no {name} window", l.board));
+        };
+        match rows.iter().find(|r| r.0 == label.as_bytes()) {
+            Some(r) if (r.1, r.2) == (addr, len) => {}
+            Some(r) => {
+                return TableVerdict::Foreign(format!(
+                    "its `{label}` partition is at {:#x} (size {:#x}), ours at {addr:#x} (size \
+                     {len:#x})",
+                    r.1, r.2
+                ));
+            }
+            None => {
+                return TableVerdict::Foreign(format!("its partition table has no `{label}` row"));
+            }
+        }
+    }
+    TableVerdict::Ours
+}
+
+/// The prefix of the names of the images built for `board`.
+fn bin_prefix(board: Board) -> &'static str {
+    match board {
+        Board::XiaoEsp32s3 => "xiao_esp32s3",
+        Board::Rak3112 => "rak3112",
+        _ => "",
+    }
+}
+
+/// Checks that `elf` is an ELF for the Xtensa and that it was built for `board`: its file name
+/// starts with the board's image prefix (`xiao_esp32s3_`, `rak3112_`; `bringup_esp` is for
+/// either). An image for the other board would pass every other check, since both have an
+/// ESP32-S3.
+///
+/// # Errors
+///
+/// It is not an Xtensa ELF, or its name is not the board's.
+pub fn check_elf(board: Board, elf: &Path) -> Result<()> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    fs::File::open(elf)
+        .and_then(|f| f.take(20).read_to_end(&mut head))
+        .map_err(|e| Error::from(format!("{}: {e}", elf.display())))?;
+    // "\x7fELF", little-endian 32-bit (bytes 4 and 5), e_machine (bytes 18..20) EM_XTENSA = 94.
+    if head.len() < 20
+        || head[..4] != *b"\x7fELF"
+        || head[4] != 1
+        || head[5] != 1
+        || u16::from_le_bytes([head[18], head[19]]) != 94
+    {
+        return Err(Error::from(format!(
+            "{} is not an Xtensa ELF; refusing",
+            elf.display()
+        )));
+    }
+    let stem = elf
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let prefix = bin_prefix(board);
+    if !(stem.starts_with(&format!("{prefix}_")) || stem.starts_with("bringup_esp")) {
+        return Err(Error::from(format!(
+            "{} is not an image for {board}: its name does not start with `{prefix}_`; refusing",
+            elf.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Flashes `elf` with the partition table `csv`: the checks, the foreign-image gate, the optional
+/// erase of the data windows, then `espflash flash`. See [`flash`].
+///
+/// # Errors
+///
+/// The ELF is not for this board, or `csv` does not put the bond store and `/lfs` where the
+/// layout has them; the board is not the one asked for; the node runs a foreign image and
+/// `opts.backup` is not a verified, current backup of it; `--erase-data` without a backup; or an
+/// `espflash` step fails. A refusal after the board was talked to resets it.
+pub fn flash_with(
+    tool: &dyn EspTool,
+    l: &Layout,
+    mac: &[u8; 6],
+    elf: &Path,
+    csv: &Path,
+    opts: &FlashOpts<'_>,
+) -> Result<()> {
+    if opts.erase_data && opts.backup.is_none() {
+        return Err(Error::from(
+            "--erase-data erases the bond store and /lfs: it needs --backup <dir>, a verified \
+             backup of this node (cargo xtask backup)",
+        ));
+    }
+    check_elf(l.board, elf)?;
+    let size_arg = espflash::flash_size_arg(l)?;
+    // The table that is flashed must be the one the layout (and so backup and restore) assumes.
+    let text = read_regular_max(csv, TEXT_MAX)?;
+    check_csv(l, &String::from_utf8_lossy(&text))
+        .map_err(|e| Error::from(format!("{}: {e}", csv.display())))?;
+    check_target(tool, l, mac)?;
+    let erased = contacting(tool, || {
+        let scratch = match opts.backup {
+            Some(dir) => private_in(dir)?,
+            None => PrivateDir::create_in(&std::env::temp_dir(), "xtask-esp32s3-")?,
+        };
+        let table = read_window(tool, scratch.path(), "table", TABLE_ADDR, TABLE_LEN)?;
+        let verdict = check_table(l, &table);
+        if !opts.erase_data && verdict == TableVerdict::Ours {
+            return Ok(false);
+        }
+        let Some(dir) = opts.backup else {
+            let TableVerdict::Foreign(why) = verdict else {
+                unreachable!("--erase-data has a backup")
+            };
+            return Err(Error::from(format!(
+                "the node {} runs a foreign image ({why}): flashing would put another layout over \
+                 its data. Nothing was touched. Back it up with `cargo xtask backup {} --serial \
+                 {} <dir>`, then flash again with --backup <dir>",
+                mac_colon(mac),
+                l.board,
+                mac_colon(mac)
+            )));
+        };
+        if let TableVerdict::Foreign(why) = &verdict {
+            eprintln!(
+                "the node runs a foreign image ({why}); checking the backup {}",
+                dir.display()
+            );
+        }
+        let v = check_backup_for(l, dir, mac)?;
+        if matches!(verdict, TableVerdict::Foreign(_)) {
+            // The backup must be of the node as it is now, not of an earlier image.
+            let (a, n) = (TABLE_ADDR as usize, TABLE_LEN as usize);
+            if v.read(l, "full.bin")?.get(a..a + n) != Some(&table[..]) {
+                return Err(Error::from(
+                    "--backup: the partition table of the backup differs from the node's (the \
+                     image was changed since the backup, so it is not a backup of the node as it \
+                     is); run cargo xtask backup again. Nothing was touched",
+                ));
+            }
+        }
+        if opts.erase_data {
+            erase_data_of(tool, l, &v, dir)?;
+        }
+        Ok(opts.erase_data)
+    })?;
+    tool.flash_elf(elf, csv, size_arg).map_err(|e| {
+        let e = if erased {
+            let dir = opts.backup.map_or_else(String::new, |d| d.display().to_string());
+            Error::from(format!(
+                "{e}. The bond store and /lfs were erased first: their data is in the backup {dir}. \
+                 Put it back with `cargo xtask restore {} --serial {} {dir} --data-only` once \
+                 the node runs an image of this layout, or `recover` for the whole flash",
+                l.board,
+                mac_colon(mac)
+            ))
+        } else {
+            e
+        };
+        reset_after(tool, e)
+    })?;
+    eprintln!("flash ok");
+    Ok(())
+}
+
+/// Flashes `elf` to an ESP32-S3 board (`flash <board> <role>`, `flash <board> --image <elf>`).
+/// `serial` is the board's MAC, required. The partition table is the board's CSV in `fw-esp`.
+///
+/// # Errors
+///
+/// See [`flash_with`]; also a missing or bad `--serial`, a missing ELF or CSV, no port for the
+/// MAC, or no usable `espflash`.
+pub fn flash(
+    root: &Path,
+    board: Board,
+    elf: &Path,
+    serial: Option<&str>,
+    opts: &FlashOpts<'_>,
+) -> Result<()> {
+    let l = super::layout::layout(board);
+    if l.chip != ESP32S3 {
+        return Err(Error::from(format!("{board} is not an ESP32-S3 board")));
+    }
+    let mac = serial_mac(serial)?;
+    if !elf.is_file() {
+        return Err(Error::from(format!("{} is not a file", elf.display())));
+    }
+    check_elf(board, elf)?;
+    let csv = crate::image::partition_csv(&root.join("fw-esp"), board)?;
+    let tool = Espflash::new(port_for(&mac)?, l)?;
+    tool.check_version()?;
+    install_signal_cleanup()?;
+    flash_with(&tool, l, &mac, elf, &csv, opts)
+}
+
+// ---------------------------------------------------------------------------------------------
+// the command line
+
+/// Refuses the options that are for other chips, before anything else happens.
+fn check_opts(l: &Layout, cmd: &BackupCommand) -> Result<()> {
+    let board = l.board;
+    let refuse =
+        |opt: &str, why: &str| Err(Error::from(format!("{opt} is not for {board}: {why}")));
+    match cmd {
+        BackupCommand::Backup {
+            allow_unknown_bootloader: true,
+            ..
+        }
+        | BackupCommand::Recover {
+            allow_unknown_bootloader: true,
+            ..
+        } => refuse("--allow-unknown-bootloader", "it is an nRF52840 option"),
+        BackupCommand::Restore { opts, .. } if opts.allow_unknown_bootloader => {
+            refuse("--allow-unknown-bootloader", "it is an nRF52840 option")
+        }
+        BackupCommand::Restore { opts, .. } if opts.app.is_some() || opts.image.is_some() => {
+            let opt = if opts.app.is_some() {
+                "--app"
+            } else {
+                "--image"
+            };
+            refuse(
+                opt,
+                "restore puts back the backup's full.bin (or, with --data-only, its bond.bin and \
+                 lfs.bin); flash an app with `cargo xtask flash`",
+            )
+        }
+        BackupCommand::Recover {
+            image: RecoverImage::StockHex,
+            ..
+        } => refuse(
+            "--stock-hex",
+            "recover writes the backup's full.bin (--restore-full is the default)",
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// The MAC of `--serial`, which is required.
+fn serial_mac(serial: Option<&str>) -> Result<[u8; 6]> {
+    let s = serial.ok_or_else(|| {
+        Error::from(
+            "--serial is required for the ESP32-S3 boards: the board's MAC address \
+             (AA:BB:CC:DD:EE:FF), as in its /dev/serial/by-id name",
+        )
+    })?;
+    mac_arg(s)
+}
+
+/// Runs one `backup`, `restore` or `recover` command on the ESP32-S3 board with layout `l`.
+///
+/// # Errors
+///
+/// See [`backup`], [`restore`] and [`recover`]; also a missing or bad `--serial`, an option for
+/// another chip, no port for the MAC, or no usable `espflash`.
+pub fn run(_root: &Path, l: &'static Layout, cmd: &BackupCommand) -> Result<()> {
+    check_opts(l, cmd)?;
+    let serial = match cmd {
+        BackupCommand::Backup { serial, .. }
+        | BackupCommand::Restore { serial, .. }
+        | BackupCommand::Recover { serial, .. } => serial.as_deref(),
+    };
+    let mac = serial_mac(serial)?;
+    let tool = Espflash::new(port_for(&mac)?, l)?;
+    tool.check_version()?;
+    install_signal_cleanup()?;
+    let allow_no_git = allow_no_git_from_env();
+    match cmd {
+        BackupCommand::Backup { dir, .. } => {
+            let path = backup(&tool, l, &mac, dir, allow_no_git)?;
+            eprintln!("backup ok: {}", path.display());
+        }
+        BackupCommand::Restore { dir, opts, .. } => {
+            let stamp = utc_stamp(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs()),
+            );
+            let r = RestoreRun {
+                dir,
+                data_only: opts.data_only,
+                safety: opts.safety_backup.as_deref(),
+                allow_no_git,
+                stamp,
+                clone_identity: opts.clone_identity,
+            };
+            restore(&tool, l, &mac, &r)?;
+            eprintln!("restore ok");
+        }
+        BackupCommand::Recover {
+            dir,
+            clone_identity,
+            ..
+        } => {
+            let r = RecoverRun {
+                dir,
+                clone_identity: *clone_identity,
+                allow_no_git,
+                stamp: utc_stamp(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs()),
+                ),
+            };
+            recover(&tool, l, &mac, &r)?;
+            eprintln!("recover ok");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::MetadataExt;
+
+    use super::sim::{Call, SimEsp, noise};
+    use super::*;
+    use crate::backup::args;
+    use crate::backup::layout::{RAK3112, XIAO_S3};
+    use crate::backup::manifest::{board_text_from, make_manifest, verify_manifest};
+    use crate::backup::safety::cleanup_under;
+
+    /// Placeholder MACs (locally administered), not of any real board.
+    const MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+    const OTHER: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+
+    struct Rig {
+        root: PathBuf,
+        l: &'static Layout,
+        /// The MAC the commands name (`--serial`).
+        mac: [u8; 6],
+        sim: SimEsp,
+    }
+
+    impl Rig {
+        fn new(tag: &str, l: &'static Layout, mac: [u8; 6]) -> Rig {
+            let root = std::env::temp_dir().join(format!("xtask-esp-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            let seed = u64::from(mac[5]) * 10;
+            let rig = Rig {
+                root,
+                l,
+                mac,
+                sim: SimEsp::new(l, mac, seed),
+            };
+            // The node runs an image of this layout.
+            let t = our_table(l);
+            rig.sim.state().flash[0x8000..0x9000].copy_from_slice(&t);
+            rig
+        }
+
+        fn elf_in(&self, name: &str) -> PathBuf {
+            let p = self.dir(name);
+            fs::write(&p, ELF_HEAD).unwrap();
+            p
+        }
+
+        fn dir(&self, name: &str) -> PathBuf {
+            self.root.join(name)
+        }
+
+        fn backup(&self, name: &str) -> Result<PathBuf> {
+            let mac = self.mac;
+            backup(&self.sim, self.l, &mac, &self.dir(name), true)
+        }
+
+        fn restore(&self, dir: &Path, data_only: bool, clone: bool, stamp: &str) -> Result<()> {
+            let mac = self.mac;
+            let run = RestoreRun {
+                dir,
+                data_only,
+                safety: None,
+                allow_no_git: true,
+                stamp: stamp.to_owned(),
+                clone_identity: clone,
+            };
+            restore(&self.sim, self.l, &mac, &run)
+        }
+
+        fn recover(&self, dir: &Path, clone: bool, stamp: &str) -> Result<()> {
+            let run = RecoverRun {
+                dir,
+                clone_identity: clone,
+                allow_no_git: true,
+                stamp: stamp.to_owned(),
+            };
+            recover(&self.sim, self.l, &self.mac, &run)
+        }
+
+        fn flash(&self) -> Vec<u8> {
+            self.sim.state().flash.clone()
+        }
+
+        fn win(&self, name: &str) -> std::ops::Range<usize> {
+            let (a, n) = window(self.l, name).unwrap();
+            a as usize..(a + n) as usize
+        }
+
+        fn no_writes(&self) {
+            let calls = self.sim.calls();
+            assert!(
+                !calls.iter().any(|c| matches!(
+                    c,
+                    Call::Write(..) | Call::EraseFlash | Call::EraseRegion(..) | Call::FlashElf
+                )),
+                "{calls:?}"
+            );
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn err<T: std::fmt::Debug>(r: Result<T>) -> String {
+        r.unwrap_err().to_string()
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn backup_reads_twice_cuts_the_windows_and_writes_the_manifest_last() {
+        for (tag, l) in [("bx", &XIAO_S3), ("br", &RAK3112)] {
+            let rig = Rig::new(tag, l, MAC);
+            rig.sim.state().watch = Some(rig.dir("b"));
+            let dir = rig.backup("b").unwrap();
+            assert_eq!(
+                names(&dir),
+                [".crc", "board.txt", "bond.bin", "full.bin", "lfs.bin"]
+            );
+            verify_manifest(&dir, l).unwrap();
+            let flash = rig.flash();
+            assert!(fs::read(dir.join("full.bin")).unwrap() == flash);
+            assert!(fs::read(dir.join("lfs.bin")).unwrap() == flash[rig.win("lfs.bin")]);
+            assert!(fs::read(dir.join("bond.bin")).unwrap() == flash[rig.win("bond.bin")]);
+            let board = fs::read_to_string(dir.join(BOARD_FILE)).unwrap();
+            assert!(board.contains(&format!("board={}\n", l.board)), "{board}");
+            assert!(board.contains("chip=ESP32-S3\n"), "{board}");
+            assert!(board.ends_with("device=020000000001\n"), "{board}");
+            for n in names(&dir) {
+                let mode = fs::metadata(dir.join(&n)).unwrap().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{n}");
+            }
+            assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+            // board-info, two whole reads, then the reset; the manifest exists only at the reset.
+            let (_, size) = window(l, "full.bin").unwrap();
+            let calls = rig.sim.state().calls.clone();
+            assert_eq!(
+                calls,
+                [
+                    (Call::BoardInfo, false),
+                    (Call::Read(0, size), false),
+                    (Call::Read(0, size), false),
+                    (Call::Reset, true),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_backup_of_the_wrong_board_is_refused_before_reading() {
+        type Tamper = fn(&mut super::sim::State);
+        let cases: [(&str, Tamper, &str); 4] = [
+            (
+                "chip",
+                |s| s.info.chip = "ESP32-C3".into(),
+                "not an ESP32-S3",
+            ),
+            (
+                "mac",
+                |s| s.info.mac = OTHER,
+                "reports MAC 02:00:00:00:00:02, not 02:00:00:00:00:01",
+            ),
+            (
+                "size",
+                |s| s.info.flash_size = 0x100_0000,
+                "16384 KiB of flash",
+            ),
+            ("noinfo", |s| s.info_fails = true, "no answer"),
+        ];
+        for (tag, tamper, want) in cases {
+            let rig = Rig::new(&format!("w{tag}"), &XIAO_S3, MAC);
+            tamper(&mut rig.sim.state());
+            let e = err(rig.backup("b"));
+            assert!(e.contains(want), "{tag}: {e}");
+            // A board that is not the one asked for is not written to, not even to reset it.
+            assert_eq!(rig.sim.calls(), [Call::BoardInfo], "{tag}");
+            assert!(
+                e.contains("left in its ROM loader") || tag == "noinfo",
+                "{tag}: {e}"
+            );
+            assert!(!rig.dir("b").exists(), "{tag}: no directory left");
+        }
+    }
+
+    #[test]
+    fn two_reads_that_differ_leave_nothing_behind() {
+        let rig = Rig::new("differ", &XIAO_S3, MAC);
+        rig.sim.state().flip_read = Some(2);
+        let e = err(rig.backup("b"));
+        assert!(e.contains("two reads of the flash differ"), "{e}");
+        assert!(!rig.dir("b").exists());
+        assert_eq!(
+            rig.sim.calls().last(),
+            Some(&Call::Reset),
+            "the firmware is started again"
+        );
+        rig.no_writes();
+    }
+
+    #[test]
+    fn ctrl_c_during_a_backup_removes_the_key_files() {
+        let rig = Rig::new("ctrlc", &XIAO_S3, MAC);
+        let root = rig.root.clone();
+        rig.sim.state().on_read = Some((2, Box::new(move || cleanup_under(&root))));
+        assert!(rig.backup("b").is_err());
+        assert!(!rig.dir("b").exists() || names(&rig.dir("b")).is_empty());
+    }
+
+    #[test]
+    fn a_backup_into_a_used_directory_is_refused() {
+        let rig = Rig::new("used", &XIAO_S3, MAC);
+        fs::create_dir_all(rig.dir("b")).unwrap();
+        fs::write(rig.dir("b/x"), b"x").unwrap();
+        assert!(err(rig.backup("b")).contains("not empty"));
+        assert!(rig.sim.calls().is_empty());
+    }
+
+    #[test]
+    fn restore_takes_a_safety_backup_then_writes_and_reads_back() {
+        let rig = Rig::new("restore", &XIAO_S3, MAC);
+        let dir = rig.backup("b").unwrap();
+        let saved = rig.flash();
+        // The node changes after the backup.
+        rig.sim.state().flash[rig.win("lfs.bin")].copy_from_slice(&noise(99, 0x6_0000));
+        let changed = rig.flash();
+        rig.sim.state().calls.clear();
+        rig.restore(&dir, false, false, "S1").unwrap();
+        assert!(rig.flash() == saved);
+        let safety = rig.dir("b.before-S1");
+        verify_manifest(&safety, &XIAO_S3).unwrap();
+        assert!(fs::read(safety.join("full.bin")).unwrap() == changed);
+        let calls = rig.sim.calls();
+        assert_eq!(
+            calls,
+            [
+                Call::BoardInfo,
+                Call::Read(0, 0x80_0000),
+                Call::Read(0, 0x80_0000),
+                Call::Write(0, 0x80_0000),
+                Call::Read(0, 0x80_0000),
+                Call::Reset,
+            ]
+        );
+    }
+
+    #[test]
+    fn restore_data_only_writes_the_bond_store_then_lfs() {
+        let rig = Rig::new("dataonly", &RAK3112, MAC);
+        let dir = rig.backup("b").unwrap();
+        let saved = rig.flash();
+        {
+            let mut s = rig.sim.state();
+            let (b, f) = (rig.win("bond.bin"), rig.win("lfs.bin"));
+            s.flash[b].fill(0);
+            s.flash[f].fill(0);
+            s.flash[0x1000] ^= 0xFF; // outside the data: stays as it is
+        }
+        rig.sim.state().calls.clear();
+        rig.restore(&dir, true, false, "S1").unwrap();
+        let now = rig.flash();
+        assert!(now[rig.win("bond.bin")] == saved[rig.win("bond.bin")]);
+        assert!(now[rig.win("lfs.bin")] == saved[rig.win("lfs.bin")]);
+        assert_ne!(now[0x1000], saved[0x1000]);
+        let writes: Vec<Call> = rig
+            .sim
+            .calls()
+            .into_iter()
+            .filter(|c| matches!(c, Call::Write(..)))
+            .collect();
+        assert_eq!(
+            writes,
+            [
+                Call::Write(0xF9_C000, 0x4000),
+                Call::Write(0xFA_0000, 0x6_0000)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_write_that_reads_back_wrong_stops_the_restore() {
+        let rig = Rig::new("readback", &XIAO_S3, MAC);
+        let dir = rig.backup("b").unwrap();
+        rig.sim.state().corrupt_writes = true;
+        let e = err(rig.restore(&dir, false, false, "S1"));
+        assert!(e.contains("full.bin reads back differently"), "{e}");
+        assert!(e.contains("b.before-S1"), "{e}");
+        assert_ne!(rig.sim.calls().last(), Some(&Call::Reset));
+        let e = err(rig.restore(&dir, true, false, "S2"));
+        assert!(e.contains("bond.bin reads back differently"), "{e}");
+    }
+
+    #[test]
+    fn a_backup_of_another_node_needs_clone_identity() {
+        let a = Rig::new("idA", &XIAO_S3, MAC);
+        let dir = a.backup("b").unwrap();
+        let b = Rig::new("idB", &XIAO_S3, OTHER);
+        let before = b.flash();
+        let e = err(b.restore(&dir, false, false, "S1"));
+        assert!(
+            e.contains("read from node 020000000001, not from 020000000002"),
+            "{e}"
+        );
+        assert!(e.contains("--clone-identity"), "{e}");
+        assert!(b.sim.calls().is_empty(), "the board was not touched");
+        let e = err(b.recover(&dir, false, "S0"));
+        assert!(e.contains("--clone-identity"), "{e}");
+        assert!(b.sim.calls().is_empty());
+        assert!(b.flash() == before);
+        // With the flag it goes through.
+        b.restore(&dir, false, true, "S1").unwrap();
+        assert!(b.flash() == a.flash());
+    }
+
+    /// A backup made by hand for `board`, with only `lfs.bin`, `bond.bin` and `board.txt`.
+    fn hand_backup(rig: &Rig, name: &str, board_txt: &str) -> PathBuf {
+        let dir = rig.dir(name);
+        fs::create_dir(&dir).unwrap();
+        for f in ["lfs.bin", "bond.bin"] {
+            let n = window(rig.l, f).unwrap().1 as usize;
+            fs::write(dir.join(f), noise(n as u64, n)).unwrap();
+        }
+        fs::write(dir.join(BOARD_FILE), board_txt).unwrap();
+        make_manifest(&dir, rig.l, &["lfs.bin", "bond.bin", BOARD_FILE]).unwrap();
+        dir
+    }
+
+    #[test]
+    fn backups_for_other_boards_or_without_a_node_are_refused() {
+        let rig = Rig::new("other", &XIAO_S3, MAC);
+        // An RAK3112 backup: board.txt names the other board.
+        let rak = hand_backup(
+            &rig,
+            "rak",
+            &board_text_from(&RAK3112, "x", Some("020000000001")),
+        );
+        let e = err(rig.restore(&rak, true, false, "S1"));
+        assert!(e.contains("backup is for board \"rak3112\""), "{e}");
+        // An nRF board's backup.
+        let nrf = "format=1\nboard=xiao-nrf52840\nchip=nRF52840\nsource=x\n";
+        let e = err(rig.restore(&hand_backup(&rig, "nrf", nrf), true, true, "S1"));
+        assert!(e.contains("not xiao-esp32s3"), "{e}");
+        // No device line: refused without --clone-identity.
+        let none = hand_backup(&rig, "none", &board_text_from(&XIAO_S3, "x", None));
+        let e = err(rig.restore(&none, true, false, "S1"));
+        assert!(e.contains("does not say which node"), "{e}");
+        // A full restore needs full.bin.
+        let e = err(rig.restore(&none, false, true, "S1"));
+        assert!(e.contains("has no full.bin"), "{e}");
+        assert!(rig.sim.calls().is_empty());
+        // A bad manifest.
+        fs::write(rak.join("lfs.bin"), noise(1, 0x6_0000)).unwrap();
+        assert!(err(rig.restore(&rak, true, true, "S1")).contains("does not verify"));
+        assert!(
+            err(rig.restore(&rig.dir("missing"), true, true, "S1")).contains("not a directory")
+        );
+        assert!(rig.sim.calls().is_empty());
+    }
+
+    #[test]
+    fn a_backup_whose_files_disagree_is_refused() {
+        let rig = Rig::new("disagree", &XIAO_S3, MAC);
+        let dir = rig.backup("b").unwrap();
+        fs::write(dir.join("lfs.bin"), noise(5, 0x6_0000)).unwrap();
+        make_manifest(
+            &dir,
+            rig.l,
+            &["lfs.bin", "bond.bin", "full.bin", BOARD_FILE],
+        )
+        .unwrap();
+        let e = err(rig.restore(&dir, true, false, "S1"));
+        assert!(e.contains("differs from its window in full.bin"), "{e}");
+    }
+
+    #[test]
+    fn a_failed_safety_backup_changes_nothing() {
+        let rig = Rig::new("safetyfail", &XIAO_S3, MAC);
+        let dir = rig.backup("b").unwrap();
+        rig.sim.state().calls.clear();
+        rig.sim.state().flip_read = Some(4);
+        let e = err(rig.restore(&dir, false, false, "S1"));
+        assert!(
+            e.contains("the safety backup failed, nothing was changed"),
+            "{e}"
+        );
+        rig.no_writes();
+        assert!(!rig.dir("b.before-S1").exists());
+        // An existing, non-empty safety directory is refused before the board is touched.
+        fs::create_dir_all(rig.dir("b.before-S2/x")).unwrap();
+        rig.sim.state().calls.clear();
+        assert!(err(rig.restore(&dir, false, false, "S2")).contains("not empty"));
+        assert!(rig.sim.calls().is_empty());
+    }
+
+    #[test]
+    fn recover_erases_writes_and_reads_everything_back() {
+        let rig = Rig::new("recover", &XIAO_S3, MAC);
+        let dir = rig.backup("b").unwrap();
+        let saved = rig.flash();
+        rig.sim.state().flash.fill(0x00);
+        rig.sim.state().calls.clear();
+        rig.recover(&dir, false, "S0").unwrap();
+        assert!(rig.flash() == saved);
+        assert_eq!(
+            rig.sim.calls(),
+            [
+                Call::BoardInfo,
+                Call::EraseFlash,
+                Call::Write(0, 0x80_0000),
+                Call::Read(0, 0x80_0000),
+                Call::Reset
+            ]
+        );
+        rig.sim.state().corrupt_writes = true;
+        let e = err(rig.recover(&dir, false, "S0"));
+        assert!(
+            e.contains("recover stopped") && e.contains("reads back differently"),
+            "{e}"
+        );
+        // The wrong board is refused before the erase.
+        let other = Rig::new("recover2", &XIAO_S3, MAC);
+        other.sim.state().info.flash_size = 0x40_0000;
+        assert!(err(other.recover(&dir, false, "S0")).contains("KiB of flash"));
+        assert_eq!(other.sim.calls(), [Call::BoardInfo]);
+    }
+
+    #[test]
+    fn erase_data_needs_this_nodes_backup_and_erases_only_the_data() {
+        let rig = Rig::new("erase", &RAK3112, MAC);
+        let dir = rig.backup("b").unwrap();
+        let before = rig.flash();
+        rig.sim.state().calls.clear();
+        erase_data(&rig.sim, rig.l, &MAC, &dir).unwrap();
+        let now = rig.flash();
+        for name in ["bond.bin", "lfs.bin"] {
+            assert!(now[rig.win(name)].iter().all(|b| *b == 0xFF), "{name}");
+        }
+        let (bond, lfs) = (rig.win("bond.bin"), rig.win("lfs.bin"));
+        assert!(now[..bond.start] == before[..bond.start]);
+        assert!(now[lfs.end..] == before[lfs.end..]);
+        let erases: Vec<Call> = rig
+            .sim
+            .calls()
+            .into_iter()
+            .filter(|c| matches!(c, Call::EraseRegion(..) | Call::EraseFlash))
+            .collect();
+        assert_eq!(
+            erases,
+            [
+                Call::EraseRegion(0xF9_C000, 0x4000),
+                Call::EraseRegion(0xFA_0000, 0x6_0000)
+            ]
+        );
+
+        // Another node's backup, or none at all, is refused before the board is touched.
+        let other = Rig::new("erase2", &RAK3112, OTHER);
+        let e = err(erase_data(&other.sim, other.l, &OTHER, &dir));
+        assert!(e.contains("not a backup of 02:00:00:00:00:02"), "{e}");
+        let e = err(erase_data(&other.sim, other.l, &OTHER, &other.dir("none")));
+        assert!(e.contains("not a directory"), "{e}");
+        assert!(other.sim.calls().is_empty());
+
+        // The sim, like the real tool, refuses an erase outside the data windows.
+        assert!(err(rig.sim.erase_region(0x8000, 0x1000)).contains("refused"));
+        assert!(err(rig.sim.erase_region(0xF9_B000, 0x2000)).contains("refused"));
+    }
+
+    fn cmd(sub: &str, extra: &str) -> BackupCommand {
+        let words = format!("xiaos3 /nonexistent-backup-dir {extra}");
+        args::parse(sub, words.split_whitespace().map(String::from)).unwrap()
+    }
+
+    #[test]
+    fn options_of_other_chips_and_a_missing_serial_are_refused_first() {
+        let root = Path::new("/");
+        for (sub, extra, want) in [
+            (
+                "restore",
+                "--app backup --serial 02:00:00:00:00:01",
+                "--app is not for xiao-esp32s3",
+            ),
+            (
+                "restore",
+                "--image f.elf --serial 02:00:00:00:00:01",
+                "--image is not for",
+            ),
+            (
+                "recover",
+                "--stock-hex --serial 02:00:00:00:00:01",
+                "--stock-hex is not for",
+            ),
+            (
+                "backup",
+                "--allow-unknown-bootloader",
+                "--allow-unknown-bootloader is not for",
+            ),
+            (
+                "restore",
+                "--allow-unknown-bootloader",
+                "--allow-unknown-bootloader is not for",
+            ),
+            (
+                "recover",
+                "--allow-unknown-bootloader",
+                "--allow-unknown-bootloader is not for",
+            ),
+            ("backup", "", "--serial is required"),
+            ("restore", "--data-only", "--serial is required"),
+            (
+                "recover",
+                "--restore-full --clone-identity",
+                "--serial is required",
+            ),
+            ("backup", "--serial 0123456789ABCDEF", "not a MAC address"),
+        ] {
+            let e = err(run(root, &XIAO_S3, &cmd(sub, extra)));
+            assert!(e.contains(want), "{sub} {extra}: {e}");
+        }
+        // Accepted options get as far as looking for the port, which no test machine has for
+        // a placeholder MAC.
+        for (sub, extra) in [
+            ("backup", ""),
+            ("restore", "--data-only --clone-identity --safety-backup s"),
+            ("recover", "--restore-full --clone-identity"),
+            ("recover", ""),
+        ] {
+            let extra = format!("{extra} --serial 02:00:00:00:00:01");
+            let e = err(run(root, &XIAO_S3, &cmd(sub, &extra)));
+            assert!(e.contains("no USB-Serial-JTAG port"), "{sub} {extra}: {e}");
+        }
+    }
+
+    /// A partition table sector with the given rows `(label, offset, size)`.
+    fn table_of(rows: &[(&str, u32, u32)]) -> Vec<u8> {
+        let mut t = vec![0xFFu8; TABLE_LEN as usize];
+        for (i, (label, off, size)) in rows.iter().enumerate() {
+            let e = &mut t[i * ENTRY_LEN..(i + 1) * ENTRY_LEN];
+            e.fill(0);
+            e[..2].copy_from_slice(&ENTRY_MAGIC);
+            e[4..8].copy_from_slice(&off.to_le_bytes());
+            e[8..12].copy_from_slice(&size.to_le_bytes());
+            e[12..12 + label.len()].copy_from_slice(label.as_bytes());
+        }
+        t
+    }
+
+    fn our_table(l: &Layout) -> Vec<u8> {
+        let (ba, bl) = window(l, "bond.bin").unwrap();
+        let (la, ll) = window(l, "lfs.bin").unwrap();
+        table_of(&[
+            ("nvs", 0x9000, 0x6000),
+            ("factory", 0x10000, 0x1C_6000),
+            ("bonds", ba, bl),
+            ("lfs", la, ll),
+        ])
+    }
+
+    #[test]
+    fn the_table_check_compares_the_bond_and_lfs_rows() {
+        for l in [&XIAO_S3, &RAK3112] {
+            assert_eq!(check_table(l, &our_table(l)), TableVerdict::Ours);
+        }
+        let foreign = |t: &[u8]| match check_table(&XIAO_S3, t) {
+            TableVerdict::Foreign(why) => why,
+            TableVerdict::Ours => panic!("accepted"),
+        };
+        assert!(foreign(&[0xFF; 0x1000]).contains("no ESP-IDF partition table"));
+        assert!(foreign(&[]).contains("no ESP-IDF partition table"));
+        assert!(foreign(&noise(7, 0x1000)).contains("no ESP-IDF"));
+        // Another board's windows.
+        assert!(foreign(&our_table(&RAK3112)).contains("`bonds` partition is at 0xf9c000"));
+        assert!(foreign(&table_of(&[("lfs", 0x3A_0000, 0x6_0000)])).contains("no `bonds` row"));
+        assert!(
+            foreign(&table_of(&[
+                ("bonds", 0x39_C000, 0x4000),
+                ("lfs", 0x3A_0000, 0x5_0000)
+            ]))
+            .contains("`lfs` partition")
+        );
+        assert!(foreign(&table_of(&[("bonds", 0x39_C000, 0x4000)])).contains("no `lfs` row"));
+        // A row's name must match exactly, and a table that ends early has no later rows.
+        let mut t = our_table(&XIAO_S3);
+        t[2 * ENTRY_LEN + 12 + 5] = b'x';
+        assert!(foreign(&t).contains("no `bonds` row"));
+        let mut t = our_table(&XIAO_S3);
+        t[ENTRY_LEN] = 0xEB;
+        t[ENTRY_LEN + 1] = 0xEB;
+        assert!(foreign(&t).contains("no `bonds` row"));
+    }
+
+    struct FlashRig {
+        rig: Rig,
+        elf: PathBuf,
+        csv: PathBuf,
+    }
+
+    /// The first bytes of an ELF for the Xtensa (32-bit, little-endian, `e_machine` 94).
+    const ELF_HEAD: [u8; 20] = [
+        0x7F, b'E', b'L', b'F', 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 94, 0,
+    ];
+
+    fn flash_rig(tag: &str, with_table: bool) -> FlashRig {
+        let rig = Rig::new(tag, &XIAO_S3, MAC);
+        if !with_table {
+            rig.sim.state().flash[0x8000..0x9000].fill(0xFF);
+        }
+        let elf = rig.elf_in("xiao_esp32s3_repeater.elf");
+        let csv = rig.dir("t.csv");
+        fs::write(
+            &csv,
+            "bonds, data, undefined, 0x39C000, 0x4000\nlfs, data, littlefs, 0x3A0000, 0x60000\n",
+        )
+        .unwrap();
+        FlashRig { rig, elf, csv }
+    }
+
+    impl FlashRig {
+        fn run(&self, opts: &FlashOpts<'_>) -> Result<()> {
+            flash_with(
+                &self.rig.sim,
+                self.rig.l,
+                &self.rig.mac,
+                &self.elf,
+                &self.csv,
+                opts,
+            )
+        }
+    }
+
+    #[test]
+    fn flash_over_our_own_image_writes_nothing_but_the_image() {
+        let f = flash_rig("fown", true);
+        let before = f.rig.flash();
+        f.run(&FlashOpts::default()).unwrap();
+        let calls = f.rig.sim.calls();
+        assert_eq!(
+            calls,
+            [Call::BoardInfo, Call::Read(0x8000, 0x1000), Call::FlashElf],
+            "{calls:?}"
+        );
+        assert!(f.rig.flash() == before);
+    }
+
+    #[test]
+    fn flash_over_a_foreign_image_needs_a_backup_of_this_node() {
+        let f = flash_rig("fforeign", false);
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(e.contains("foreign image") && e.contains("--backup"), "{e}");
+        f.rig.no_writes();
+        // A backup of another node does not do.
+        let other = Rig::new("fforeign-o", &XIAO_S3, OTHER);
+        let theirs = other.backup("b").unwrap();
+        let e = err(f.run(&FlashOpts {
+            erase_data: false,
+            backup: Some(&theirs),
+        }));
+        assert!(e.contains("not a backup of"), "{e}");
+        f.rig.no_writes();
+        // Neither does a directory that is no backup.
+        let e = err(f.run(&FlashOpts {
+            erase_data: false,
+            backup: Some(&f.rig.root),
+        }));
+        assert!(e.contains("--backup"), "{e}");
+        f.rig.no_writes();
+        // This node's own backup does.
+        let mine = f.rig.backup("mine").unwrap();
+        f.run(&FlashOpts {
+            erase_data: false,
+            backup: Some(&mine),
+        })
+        .unwrap();
+        assert_eq!(f.rig.sim.calls().last(), Some(&Call::FlashElf));
+    }
+
+    #[test]
+    fn erase_data_needs_a_backup_and_erases_only_the_data_windows() {
+        let f = flash_rig("ferase", true);
+        let e = err(f.run(&FlashOpts {
+            erase_data: true,
+            backup: None,
+        }));
+        assert!(e.contains("needs --backup"), "{e}");
+        assert!(
+            f.rig.sim.calls().is_empty(),
+            "nothing is asked of the board"
+        );
+        let mine = f.rig.backup("mine").unwrap();
+        let before = f.rig.flash();
+        f.run(&FlashOpts {
+            erase_data: true,
+            backup: Some(&mine),
+        })
+        .unwrap();
+        let after = f.rig.flash();
+        for name in ["bond.bin", "lfs.bin"] {
+            let w = f.rig.win(name);
+            assert!(after[w.clone()].iter().all(|b| *b == 0xFF), "{name}");
+        }
+        let (b, l) = (f.rig.win("bond.bin"), f.rig.win("lfs.bin"));
+        assert!(after[..b.start] == before[..b.start]);
+        assert!(after[l.end..] == before[l.end..]);
+        let calls = f.rig.sim.calls();
+        assert!(
+            calls.contains(&Call::EraseRegion(0x39_C000, 0x4000)),
+            "{calls:?}"
+        );
+        assert!(
+            calls.contains(&Call::EraseRegion(0x3A_0000, 0x6_0000)),
+            "{calls:?}"
+        );
+        assert!(!calls.contains(&Call::EraseFlash));
+        assert_eq!(calls.last(), Some(&Call::FlashElf));
+    }
+
+    #[test]
+    fn flash_refuses_the_wrong_board_before_reading_anything() {
+        let f = flash_rig("fwrong", true);
+        let mut mac = f.rig.mac;
+        mac[5] ^= 1;
+        let e = err(flash_with(
+            &f.rig.sim,
+            f.rig.l,
+            &mac,
+            &f.elf,
+            &f.csv,
+            &FlashOpts::default(),
+        ));
+        assert!(
+            e.contains("reports MAC") && e.contains("left in its ROM loader"),
+            "{e}"
+        );
+        assert_eq!(f.rig.sim.calls(), [Call::BoardInfo]);
+    }
+
+    #[test]
+    fn flash_arguments_are_checked_before_the_port_is_looked_for() {
+        let root = Path::new("/");
+        let none = FlashOpts::default();
+        let e = err(flash(root, Board::Xiao54, Path::new("a.elf"), None, &none));
+        assert!(e.contains("not an ESP32-S3 board"), "{e}");
+        let e = err(flash(
+            root,
+            Board::XiaoEsp32s3,
+            Path::new("a.elf"),
+            None,
+            &none,
+        ));
+        assert!(e.contains("--serial is required"), "{e}");
+        let e = err(flash(
+            root,
+            Board::XiaoEsp32s3,
+            Path::new("a.elf"),
+            Some("zz"),
+            &none,
+        ));
+        assert!(e.contains("not a MAC address"), "{e}");
+        let e = err(flash(
+            root,
+            Board::XiaoEsp32s3,
+            Path::new("/nonexistent/a.elf"),
+            Some("02:00:00:00:00:01"),
+            &none,
+        ));
+        assert!(e.contains("is not a file"), "{e}");
+    }
+
+    #[test]
+    fn a_stale_backup_of_a_foreign_image_is_refused() {
+        let f = flash_rig("fstale", false);
+        // The node runs a foreign image with a table of its own.
+        let foreign = table_of(&[("nvs", 0x9000, 0x6000), ("lfs", 0x20_0000, 0x1_0000)]);
+        f.rig.sim.state().flash[0x8000..0x9000].copy_from_slice(&foreign);
+        let mine = f.rig.backup("mine").unwrap();
+        let opts = FlashOpts {
+            erase_data: false,
+            backup: Some(&mine),
+        };
+        f.run(&opts).unwrap();
+        // The node changes (another image goes on) after the backup: it is stale now.
+        let other = table_of(&[("nvs", 0x9000, 0x6000), ("lfs", 0x30_0000, 0x1_0000)]);
+        f.rig.sim.state().flash[0x8000..0x9000].copy_from_slice(&other);
+        f.rig.sim.state().calls.clear();
+        let e = err(f.run(&opts));
+        assert!(e.contains("differs from the node's"), "{e}");
+        f.rig.no_writes();
+        assert_eq!(f.rig.sim.calls().last(), Some(&Call::Reset));
+    }
+
+    #[test]
+    fn erase_data_refuses_a_backup_older_than_the_data() {
+        let f = flash_rig("fstale2", true);
+        let mine = f.rig.backup("mine").unwrap();
+        // The node writes to /lfs after the backup.
+        let lfs = f.rig.win("lfs.bin");
+        f.rig.sim.state().flash[lfs.start + 100] ^= 0xFF;
+        f.rig.sim.state().calls.clear();
+        let opts = FlashOpts {
+            erase_data: true,
+            backup: Some(&mine),
+        };
+        let e = err(f.run(&opts));
+        assert!(
+            e.contains("older than the node's data") && e.contains("Nothing was erased"),
+            "{e}"
+        );
+        f.rig.no_writes();
+        assert_eq!(f.rig.sim.calls().last(), Some(&Call::Reset));
+        let e = err(erase_data(&f.rig.sim, f.rig.l, &MAC, &mine));
+        assert!(e.contains("older than the node's data"), "{e}");
+        f.rig.no_writes();
+    }
+
+    #[test]
+    fn a_failed_flash_after_erase_data_names_the_backup() {
+        let f = flash_rig("fafter", true);
+        let mine = f.rig.backup("mine").unwrap();
+        f.rig.sim.state().flash_fails = true;
+        let e = err(f.run(&FlashOpts {
+            erase_data: true,
+            backup: Some(&mine),
+        }));
+        assert!(e.contains("espflash flash: failed"), "{e}");
+        assert!(e.contains("were erased first"), "{e}");
+        assert!(e.contains(mine.to_str().unwrap()), "{e}");
+        assert!(
+            e.contains("restore xiao-esp32s3 --serial 02:00:00:00:00:01"),
+            "{e}"
+        );
+        assert!(e.contains("the board was reset"), "{e}");
+        // Without --erase-data nothing was erased, and the message does not say so.
+        let g = flash_rig("fafter2", true);
+        g.rig.sim.state().flash_fails = true;
+        let e = err(g.run(&FlashOpts::default()));
+        assert!(!e.contains("were erased"), "{e}");
+    }
+
+    #[test]
+    fn a_failed_reset_is_reported_with_the_original_failure() {
+        let f = flash_rig("freset", false);
+        f.rig.sim.state().reset_fails = true;
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(e.contains("foreign image"), "{e}");
+        assert!(
+            e.contains("also, the reset failed") && e.contains("press the reset button"),
+            "{e}"
+        );
+        // A backup whose final reset fails is complete and says so.
+        let rig = Rig::new("breset", &XIAO_S3, MAC);
+        rig.sim.state().reset_fails = true;
+        let e = err(rig.backup("b"));
+        assert!(
+            e.contains("complete and verified") && e.contains("press the reset button"),
+            "{e}"
+        );
+        verify_manifest(&rig.dir("b"), &XIAO_S3).unwrap();
+    }
+
+    #[test]
+    fn restore_data_only_refuses_a_foreign_layout() {
+        let rig = Rig::new("dofor", &XIAO_S3, MAC);
+        let dir = rig.backup("b").unwrap();
+        rig.sim.state().flash[0x8000..0x9000].fill(0xFF);
+        rig.sim.state().calls.clear();
+        let e = err(rig.restore(&dir, true, false, "S1"));
+        assert!(
+            e.contains("foreign layout") && e.contains("b.before-S1"),
+            "{e}"
+        );
+        rig.no_writes();
+        assert!(
+            rig.dir("b.before-S1").join(".crc").exists(),
+            "the safety backup stays"
+        );
+        assert_eq!(rig.sim.calls().last(), Some(&Call::Reset));
+        // A full restore does not depend on the node's table.
+        rig.restore(&dir, false, false, "S2").unwrap();
+    }
+
+    #[test]
+    fn recover_with_another_nodes_backup_keeps_the_board_first() {
+        let a = Rig::new("rcA", &XIAO_S3, MAC);
+        let dir = a.backup("b").unwrap();
+        let b = Rig::new("rcB", &XIAO_S3, OTHER);
+        let before = b.flash();
+        let e = err(b.recover(&dir, false, "S1"));
+        assert!(e.contains("--clone-identity"), "{e}");
+        assert!(b.sim.calls().is_empty());
+        b.recover(&dir, true, "S1").unwrap();
+        assert!(b.flash() == a.flash());
+        let calls = b.sim.calls();
+        let erase = calls.iter().position(|c| *c == Call::EraseFlash).unwrap();
+        let safety_reads = calls[..erase]
+            .iter()
+            .filter(|c| matches!(c, Call::Read(0, 0x80_0000)))
+            .count();
+        assert_eq!(safety_reads, 2, "{calls:?}");
+        let safety = a.dir("b.before-S1");
+        verify_manifest(&safety, &XIAO_S3).unwrap();
+        assert!(fs::read(safety.join("full.bin")).unwrap() == before);
+        // A safety backup that fails stops the recover before the erase.
+        let c = Rig::new("rcC", &XIAO_S3, OTHER);
+        c.sim.state().flip_read = Some(2);
+        let e = err(c.recover(&dir, true, "S2"));
+        assert!(e.contains("the safety backup failed"), "{e}");
+        c.no_writes();
+        // An existing safety directory is refused before the board is touched.
+        let d = Rig::new("rcD", &XIAO_S3, OTHER);
+        fs::create_dir_all(a.dir("b.before-S3/x")).unwrap();
+        let e = err(d.recover(&dir, true, "S3"));
+        assert!(e.contains("not empty"), "{e}");
+        assert!(d.sim.calls().is_empty());
+    }
+
+    #[test]
+    fn the_elf_must_be_xtensa_and_for_the_board() {
+        let rig = Rig::new("elf", &XIAO_S3, MAC);
+        let ok = rig.elf_in("xiao_esp32s3_kiss.elf");
+        check_elf(Board::XiaoEsp32s3, &ok).unwrap();
+        check_elf(Board::XiaoEsp32s3, &rig.elf_in("bringup_esp.elf")).unwrap();
+        let e = err(check_elf(Board::Rak3112, &ok));
+        assert!(e.contains("not an image for rak3112"), "{e}");
+        let e = err(check_elf(
+            Board::XiaoEsp32s3,
+            &rig.elf_in("rak3112_kiss.elf"),
+        ));
+        assert!(e.contains("not an image for xiao-esp32s3"), "{e}");
+        for (name, bytes) in [
+            ("xiao_esp32s3_a.elf", ELF_HEAD[..19].to_vec()),
+            ("xiao_esp32s3_b.elf", {
+                let mut b = ELF_HEAD.to_vec();
+                b[18] = 40; // ARM
+                b
+            }),
+            ("xiao_esp32s3_c.elf", {
+                let mut b = ELF_HEAD.to_vec();
+                b[0] = 0;
+                b
+            }),
+            ("xiao_esp32s3_d.elf", {
+                let mut b = ELF_HEAD.to_vec();
+                b[4] = 2; // 64-bit
+                b
+            }),
+        ] {
+            let p = rig.dir(name);
+            fs::write(&p, bytes).unwrap();
+            assert!(
+                err(check_elf(Board::XiaoEsp32s3, &p)).contains("not an Xtensa ELF"),
+                "{name}"
+            );
+        }
+        assert!(check_elf(Board::XiaoEsp32s3, &rig.dir("missing.elf")).is_err());
+    }
+
+    #[test]
+    fn flash_refuses_a_partition_table_that_moves_the_data_before_touching_the_board() {
+        let f = flash_rig("fcsv", true);
+        fs::write(
+            &f.csv,
+            "bonds, data, undefined, 0xF9C000, 0x4000\nlfs, data, littlefs, 0xFA0000, 0x60000\n",
+        )
+        .unwrap();
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(e.contains("does not have exactly one `bonds` row"), "{e}");
+        assert!(f.rig.sim.calls().is_empty());
+        // The ELF of the other board is refused first, too.
+        let rak = f.rig.elf_in("rak3112_kiss.elf");
+        let e = err(flash_with(
+            &f.rig.sim,
+            f.rig.l,
+            &MAC,
+            &rak,
+            &f.csv,
+            &FlashOpts::default(),
+        ));
+        assert!(e.contains("not an image for xiao-esp32s3"), "{e}");
+        assert!(f.rig.sim.calls().is_empty());
+    }
+
+    /// `espflash` as a script that records its arguments and working directory.
+    fn fake_espflash(rig: &Rig, name: &str) -> (PathBuf, PathBuf) {
+        let log = rig.dir(&format!("{name}.log"));
+        let prog = rig.dir(name);
+        fs::write(
+            &prog,
+            format!(
+                "#!/bin/sh\n{{ pwd; for a in \"$@\"; do echo \"$a\"; done; echo; }} >> {}\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&prog, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        (prog, log)
+    }
+
+    #[test]
+    fn espflash_is_run_with_exactly_these_arguments_in_an_empty_private_directory() {
+        let rig = Rig::new("argv", &XIAO_S3, MAC);
+        let (prog, log) = fake_espflash(&rig, "fake-espflash");
+        let (tool, tool_log) = fake_espflash(&rig, "fake-esptool");
+        // The port must exist for the call to start.
+        let port = rig.dir("port");
+        fs::write(&port, b"").unwrap();
+        let t = Espflash::with_programs(&prog, &tool, port.clone(), &XIAO_S3).unwrap();
+        let out = rig.dir("read.out");
+        let file = rig.dir("data.bin");
+        fs::write(&file, vec![0u8; 16]).unwrap();
+        t.read_flash(0x8000, 0x1000, &out).unwrap();
+        t.write_bin(0x39_C000, &file).unwrap();
+        t.erase_region(0x3A_0000, 0x6_0000).unwrap();
+        t.flash_elf(Path::new("a.elf"), Path::new("t.csv"), "8mb")
+            .unwrap();
+        t.erase_flash().unwrap();
+        t.hard_reset().unwrap();
+        let text = fs::read_to_string(&log).unwrap();
+        let runs: Vec<Vec<&str>> = text
+            .split("\n\n")
+            .filter(|r| !r.is_empty())
+            .map(|r| r.lines().collect())
+            .collect();
+        assert_eq!(runs.len(), 6);
+        let p = port.to_str().unwrap();
+        let common = |sub: &'static str, after: &'static str| -> Vec<String> {
+            [
+                sub,
+                "--non-interactive",
+                "--skip-update-check",
+                "--chip",
+                "esp32s3",
+                "--before",
+                "default-reset",
+                "--after",
+                after,
+                "--port",
+                p,
+            ]
+            .map(String::from)
+            .to_vec()
+        };
+        let want: Vec<Vec<String>> = vec![
+            [
+                common("read-flash", "no-reset"),
+                vec!["0x8000".into(), "0x1000".into(), out.display().to_string()],
+            ]
+            .concat(),
+            [
+                common("write-bin", "no-reset"),
+                vec!["0x39c000".into(), file.display().to_string()],
+            ]
+            .concat(),
+            [
+                common("erase-region", "no-reset"),
+                vec!["0x3a0000".into(), "0x60000".into()],
+            ]
+            .concat(),
+            [
+                common("flash", "hard-reset"),
+                ["--flash-size", "8mb", "--partition-table", "t.csv", "a.elf"]
+                    .map(String::from)
+                    .to_vec(),
+            ]
+            .concat(),
+            common("erase-flash", "no-reset"),
+            common("reset", "hard-reset"),
+        ];
+        for (run, want) in runs.iter().zip(&want) {
+            // The first line is the working directory: an empty directory that is not ours.
+            let cwd = Path::new(run[0]);
+            assert!(
+                !cwd.starts_with(std::env::current_dir().unwrap())
+                    || cwd.starts_with(std::env::temp_dir())
+            );
+            assert_eq!(
+                &run[1..],
+                want.iter().map(String::as_str).collect::<Vec<_>>()
+            );
+        }
+        let cwds: Vec<&str> = runs.iter().map(|r| r[0]).collect();
+        assert!(
+            cwds.iter()
+                .all(|c| *c == cwds[0] && c.contains("xtask-espflash/cwd.")),
+            "{cwds:?}"
+        );
+        // FORCE_DOWNLOAD_BOOT (bit 0 of RTC_CNTL_OPTION1) is cleared before the flash, which ends
+        // with a reset, and before the reset: esptool write-mem, value 0 under mask 1.
+        let text = fs::read_to_string(&tool_log).unwrap();
+        let runs: Vec<Vec<&str>> = text
+            .split("\n\n")
+            .filter(|r| !r.is_empty())
+            .map(|r| r.lines().collect())
+            .collect();
+        assert_eq!(runs.len(), 2);
+        let want = [
+            "--chip",
+            "esp32s3",
+            "--port",
+            p,
+            "--no-stub",
+            "--before",
+            "no-reset",
+            "--after",
+            "no-reset",
+            "write-mem",
+            "0x6000812c",
+            "0",
+            "1",
+        ];
+        for r in &runs {
+            assert_eq!(r[0], cwds[0]);
+            assert_eq!(&r[1..], want);
+        }
+        // The directory goes away with the tool.
+        drop(t);
+        assert!(!Path::new(cwds[0]).exists());
+    }
+}

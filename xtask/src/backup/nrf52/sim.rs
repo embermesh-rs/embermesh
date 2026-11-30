@@ -135,7 +135,9 @@ impl Sim {
             Board::HeltecT1 => ("Heltec Mesh Node T1", "Heltec_T1_nRF52840"),
             Board::Rak3401 => ("RAK3401 WisBlock", "RAK3401_nRF52840"),
             Board::Techo => ("LilyGo T-Echo", "LilyGo_T-Echo_nRF52840"),
-            Board::Xiao54 => unreachable!("not an nRF52840 board"),
+            Board::Xiao54 | Board::XiaoEsp32s3 | Board::Rak3112 => {
+                unreachable!("not an nRF52840 board")
+            }
         };
         let mut id_bytes = [0u8; 8];
         for (i, b) in id_bytes.iter_mut().enumerate() {

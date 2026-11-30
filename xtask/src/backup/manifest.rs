@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use super::hash::{crc32, sha256_hex};
-use super::layout::Layout;
+use super::layout::{ESP32S3, Layout};
 use super::safety::{read_regular, write_private};
 use crate::{Error, Result};
 
@@ -172,9 +172,10 @@ pub fn board_text_from(layout: &Layout, source: &str, device: Option<&str>) -> S
         })
         .take(200)
         .collect();
-    // The node a backup was read from: 16 hex digits, written only by the nRF52840 backend.
+    // The node a backup was read from (see `device_fits`). Callers that make a backup check the
+    // id first, so a backup is never silently unbound from its node.
     let device = device
-        .filter(|d| valid_device(d))
+        .filter(|d| device_fits(layout, d))
         .map_or_else(String::new, |d| format!("device={d}\n"));
     format!(
         "format=1\nboard={}\nchip={}\nsource={source}\n{device}",
@@ -182,9 +183,17 @@ pub fn board_text_from(layout: &Layout, source: &str, device: Option<&str>) -> S
     )
 }
 
-/// Whether `d` is a device id as `board.txt` records it: 16 uppercase hex digits.
+/// Whether `d` is a device id as `board.txt` records it: uppercase hex digits, 16 for an nRF
+/// chip's device id, 12 for an ESP32-S3 MAC address.
 pub fn valid_device(d: &str) -> bool {
-    d.len() == 16 && d.bytes().all(|c| matches!(c, b'0'..=b'9' | b'A'..=b'F'))
+    matches!(d.len(), 12 | 16) && d.bytes().all(|c| matches!(c, b'0'..=b'9' | b'A'..=b'F'))
+}
+
+/// Whether `d` is a device id of the kind `layout`'s chip has: a 12-digit MAC on the ESP32-S3,
+/// a 16-digit device id elsewhere.
+pub fn device_fits(layout: &Layout, d: &str) -> bool {
+    let want = if layout.chip == ESP32S3 { 12 } else { 16 };
+    d.len() == want && valid_device(d)
 }
 
 /// Checks which board a verified backup in `dir` was made for. The manifest must already verify.
@@ -245,7 +254,7 @@ pub fn check_board(dir: &Path, layout: &Layout) -> Result<Option<String>> {
         )));
     }
     if let Some(d) = device
-        && !valid_device(d)
+        && !device_fits(layout, d)
     {
         return Err(Error::from(format!("{BOARD_FILE}: bad device id")));
     }
@@ -434,6 +443,44 @@ mod tests {
         assert!(e("DEADBEEF0", 1).contains("not a 32-bit"));
         assert!(e("GEADBEEF", 1).contains("not a 32-bit"));
         assert!(e("0x", 1).contains("not a 32-bit"));
+    }
+
+    #[test]
+    fn device_ids_are_16_hex_on_nrf_and_12_hex_on_esp32s3() {
+        use crate::backup::layout::XIAO_S3;
+        assert!(valid_device("0123456789ABCDEF"));
+        assert!(valid_device("123456789ABC"));
+        for bad in [
+            "",
+            "0123456789abcdef",
+            "12:34:56:78:9A:BC",
+            "123456789AB",
+            "0123456789ABCDEF0",
+        ] {
+            assert!(!valid_device(bad), "{bad}");
+        }
+        assert!(device_fits(xl(), "0123456789ABCDEF"));
+        assert!(!device_fits(xl(), "123456789ABC"));
+        assert!(device_fits(&XIAO_S3, "123456789ABC"));
+        assert!(!device_fits(&XIAO_S3, "0123456789ABCDEF"));
+        let t = board_text_from(&XIAO_S3, "s", Some("123456789ABC"));
+        assert!(t.contains("board=xiao-esp32s3\nchip=ESP32-S3\n"), "{t}");
+        assert!(t.ends_with("device=123456789ABC\n"), "{t}");
+    }
+
+    #[test]
+    fn check_board_refuses_a_device_id_of_the_wrong_kind() {
+        use crate::backup::layout::XIAO_S3;
+        let d = tmpdir("devkind");
+        let size = XIAO_S3.file("lfs.bin").unwrap().size.unwrap() as usize;
+        fs::write(d.join("lfs.bin"), vec![0u8; size]).unwrap();
+        let text =
+            "format=1\nboard=xiao-esp32s3\nchip=ESP32-S3\nsource=x\ndevice=0123456789ABCDEF\n";
+        fs::write(d.join(BOARD_FILE), text).unwrap();
+        make_manifest(&d, &XIAO_S3, &["lfs.bin", BOARD_FILE]).unwrap();
+        let e = check_board(&d, &XIAO_S3).unwrap_err().to_string();
+        assert!(e.contains("bad device id"), "{e}");
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
