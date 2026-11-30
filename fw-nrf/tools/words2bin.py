@@ -17,7 +17,9 @@ The second form checks `DIR/.crc` (lines `<sha256 hex> <size> <name>`) against t
 Only lfs.bin, bond.bin, full.bin, stock.hex and board.txt may be listed; lfs.bin is required; lfs.bin,
 bond.bin and full.bin must have exactly their window sizes (so a restore can never reach UICR).
 Files are opened without following symlinks and must be regular files. The third form writes the
-manifest from the named files (mode 600). Exit status: 0 ok, 1 failed check or bad input,
+manifest from the named files (mode 600). If board.txt is listed it must name the board
+xiao-nrf54l15 and the chip nrf54l15; a board.txt the manifest does not list is refused; a backup
+without one is a legacy xiao-nrf54l15 backup. Exit status: 0 ok, 1 failed check or bad input,
 2 usage.
 """
 
@@ -109,6 +111,42 @@ def parse_manifest(text):
     return entries
 
 
+BOARD_FILE = "board.txt"
+BOARD = "xiao-nrf54l15"
+CHIP = "nrf54l15"
+
+
+def check_board(directory, listed):
+    '''Refuse a backup made for another board. `listed` is the set of manifest names.
+
+    A backup without board.txt is a legacy xiao-nrf54l15 backup (the scripts write none). A
+    board.txt the manifest does not list is not trusted.
+    '''
+    path = os.path.join(directory, BOARD_FILE)
+    if BOARD_FILE not in listed:
+        if os.path.lexists(path):
+            raise ToolError(f"{BOARD_FILE} is not in the manifest; refusing")
+        return
+    try:
+        text = read_regular(path).decode("ascii")
+    except UnicodeDecodeError as e:
+        raise ToolError(f"{BOARD_FILE}: not ASCII") from e
+    keys = {}
+    for line in text.splitlines():
+        if not line:
+            continue
+        key, eq, value = line.partition("=")
+        if not eq or key not in ("format", "board", "chip", "source") or key in keys:
+            raise ToolError(f"{BOARD_FILE}: bad line")
+        keys[key] = value
+    if keys.get("format") != "1" or set(keys) != {"format", "board", "chip", "source"}:
+        raise ToolError(f"{BOARD_FILE}: unsupported format or missing key")
+    if keys["board"] != BOARD or keys["chip"].lower() != CHIP:
+        raise ToolError(
+            f"backup is for board {keys['board']!r} ({keys['chip']!r}), not {BOARD}; refusing"
+        )
+
+
 def verify_manifest(directory):
     """Raise ToolError unless `directory/.crc` exists and every listed file matches it."""
     path = os.path.join(directory, MANIFEST)
@@ -124,6 +162,7 @@ def verify_manifest(directory):
             raise ToolError(f"{name}: size {len(data)}, manifest says {size}")
         if hashlib.sha256(data).hexdigest() != sha:
             raise ToolError(f"{name}: SHA-256 mismatch")
+    check_board(directory, {name for _, _, name in entries})
 
 
 def make_manifest(directory, names):

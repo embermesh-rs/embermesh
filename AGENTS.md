@@ -127,7 +127,8 @@ A mistake here can brick a board or flash someone else's.
 - On nRF54L15, use only `cargo xtask {backup,flash,restore,recover} xiao54` or the scripts
   `fw-nrf/tools/nrf54-*.sh`. Back up with `cargo xtask backup xiao54 <dir>` (`nrf54-backup.sh`) before any
   erase. `cargo xtask recover xiao54 <dir>` (`nrf54-recover.sh`) is the only tool that erases the whole chip;
-  `restore` puts the backup's `full.bin` back without an erase.
+  `restore` puts the backup's `full.bin` back without an erase. Backups from the scripts have no
+  `board.txt` and count as legacy xiao54 backups; xtask and the scripts refuse a `board.txt` for any other board.
 - The nRF54 tools default to the maintainers' probe. That is the default, overridable with
   `NRF54_PROBE`. Set `NRF54_PROBE` to your own probe; do not edit the scripts or the xtask code.
 - Do not erase the whole chip on nRF52840. The firmware keeps identity, prefs and bonds outside the app area.

@@ -12,7 +12,7 @@ prebuilt image, go to [flashing.md](flashing.md).
 | Pinned nightly `nightly-2026-10-15` (from `fw-nrf/rust-toolchain.toml`) | firmware images | Components: `rust-src`, `llvm-tools`, `rustfmt`, `clippy`; target `thumbv7em-none-eabihf`. |
 | `clang` | firmware images | The firmware links littlefs (C code). `vendor/cshim/clang-thumb` wraps clang with shim headers because no ARM libc is installed. |
 | `python3` | `cargo xtask` | Runs `uf2conv.py`, `check_uf2.py` and, for nRF54L15, `elf-guard.py`. |
-| `bash` | `cargo xtask flash` (nRF54L15) | Runs `tools/nrf54-flash.sh`.  |
+| `bash` | the `tools/nrf54-*.sh` fallback scripts | Not needed by `cargo xtask`. |
 
 ### Directory layout
 
@@ -107,7 +107,7 @@ debug-only `bringup` and `p256-selftest`.
 1200-baud touch, waits for its UF2 drive (`/dev/disk/by-id/usb-Adafruit_nRF_UF2_<SERIAL>-0:0`), checks
 the drive reports the same serial, mounts it with `udisksctl` if needed and copies the UF2. It writes
 nothing else. `--serial` is required (without it the command lists the attached serials and ports and stops), because the board type cannot be read from USB and several boards share one flash base. A port that does not reappear after the flash is only a warning. On the nRF54L15
-it runs `elf-guard.py` and then `fw-nrf/tools/nrf54-flash.sh` on the ELF (`--serial` is then the probe, `VID:PID:SERIAL`).
+it runs `elf-guard.py` on a private copy of the ELF and flashes that copy over SWD with `probe-rs` (`--serial` is then the probe, `VID:PID:SERIAL`); `cargo xtask flash xiao54 --image <elf>` does the same for any ELF.
 
 ### Options
 

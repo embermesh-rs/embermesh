@@ -186,7 +186,7 @@ writes:
 | `lfs.bin` | The `/lfs` volume at `0x14E000` (92 KiB): identity, prefs, contacts, channels |
 | `bond.bin` | The bond store at `0x14A000` (16 KiB) |
 | `full.bin` | The whole RRAM from `0x0` to `0x165000` |
-| `board.txt` | The board and chip the backup was made for. Restore and recover refuse a backup for another board; a backup without it is accepted as a legacy `xiao54` backup |
+| `board.txt` | The board and chip the backup was made for. Restore and recover refuse a backup for another board; a backup without it is accepted as a legacy `xiao54` backup. The scripts `nrf54-backup.sh` and `nrf54-recover.sh` write none and check one if it is present |
 | `.crc` | SHA-256 and size of each file; the recover tool refuses a backup without it |
 
 These files contain the node's private key and BLE keys. The tool makes the files mode 600 and the
@@ -203,10 +203,11 @@ python3 -I tools/words2bin.py --make-manifest ~/em-backup/xiao54 lfs.bin bond.bi
 
 ```sh
 cargo xtask flash xiao54 repeater        # an image built in fw-nrf/out; add --dev for -dev
-# any ELF by path: bash --noprofile --norc tools/nrf54-flash.sh out/xiao_nrf54l15_repeater.elf
+cargo xtask flash xiao54 --image fw-nrf/out/xiao_nrf54l15_repeater.elf   # or any ELF by path
+# fallback: bash --noprofile --norc tools/nrf54-flash.sh out/xiao_nrf54l15_repeater.elf
 ```
 
-The script:
+The command (and the fallback script) does this:
 
 1. copies the ELF and checks the copy with `elf-guard.py` (app window only, nothing in UICR);
 2. checks that exactly one pinned probe is attached;
@@ -214,8 +215,7 @@ The script:
 4. clears the leftover boot marker, and resets;
 5. waits 60 seconds (`NRF54_ATTACH_WAIT_S=<seconds>` to change it), then tries to attach.
 
-`cargo xtask flash xiao54 repeater` runs the script (`--serial` is then the optional probe selector
-`VID:PID:SERIAL`, passed as `NRF54_PROBE`); neither backs up for you.
+`--serial` is the optional probe selector `VID:PID:SERIAL` (for the script, `NRF54_PROBE`); neither backs up for you.
 
 It ends with `flash ok, attach ok after 60s`. If the attach fails it says so; see
 [Recovery](#recovery).

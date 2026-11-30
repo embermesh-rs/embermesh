@@ -314,6 +314,47 @@ class Words2Bin(unittest.TestCase):
             with self.assertRaises(w2b.ToolError):
                 w2b.verify_manifest(str(d))
 
+    def board_dir(self, t, board_text, listed=True):
+        names = ["lfs.bin"] + (["board.txt"] if listed else [])
+        d = Path(t)
+        (d / "lfs.bin").write_bytes(b"a" * 0x17000)
+        if board_text is not None:
+            (d / "board.txt").write_text(board_text)
+        w2b.make_manifest(t, names)
+        return d
+
+    def test_board_txt_matching_is_accepted(self):
+        good = "format=1\nboard=xiao-nrf54l15\nchip=nRF54L15\nsource=xtask backup\n"
+        with tempfile.TemporaryDirectory() as t:
+            self.board_dir(t, good)
+            w2b.verify_manifest(t)
+
+    def test_board_txt_for_another_board_is_refused(self):
+        for text in (
+            "format=1\nboard=heltec-t1\nchip=nRF54L15\nsource=x\n",
+            "format=1\nboard=xiao-nrf54l15\nchip=nRF52840\nsource=x\n",
+            "format=2\nboard=xiao-nrf54l15\nchip=nRF54L15\nsource=x\n",
+            "format=1\nboard=xiao-nrf54l15\nchip=nRF54L15\n",
+            "format=1\nboard=xiao-nrf54l15\nboard=xiao-nrf54l15\nchip=nRF54L15\nsource=x\n",
+            "garbage\n",
+        ):
+            with tempfile.TemporaryDirectory() as t:
+                self.board_dir(t, text)
+                with self.assertRaises(w2b.ToolError, msg=text):
+                    w2b.verify_manifest(t)
+
+    def test_backup_without_board_txt_is_legacy_and_accepted(self):
+        with tempfile.TemporaryDirectory() as t:
+            self.board_dir(t, None, listed=False)
+            w2b.verify_manifest(t)
+
+    def test_board_txt_the_manifest_does_not_list_is_refused(self):
+        good = "format=1\nboard=xiao-nrf54l15\nchip=nRF54L15\nsource=x\n"
+        with tempfile.TemporaryDirectory() as t:
+            self.board_dir(t, good, listed=False)
+            with self.assertRaises(w2b.ToolError):
+                w2b.verify_manifest(t)
+
     def test_manifest_sizes_are_pinned_to_the_windows(self):
         with tempfile.TemporaryDirectory() as t:
             d = Path(t)
