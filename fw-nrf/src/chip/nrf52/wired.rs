@@ -30,8 +30,8 @@ pub struct WiredParts {
     pub usbd: Peri<'static, USBD>,
 }
 
-/// The device id as 16 hex digits, the USB serial number.
-fn usb_serial() -> &'static str {
+/// The device id as 16 hex digits, the USB serial number (also used by the `maint` image).
+pub(crate) fn usb_serial() -> &'static str {
     static SERIAL: StaticCell<String<16>> = StaticCell::new();
     let mut s = String::new();
     for word in [pac::FICR.deviceid(1).read(), pac::FICR.deviceid(0).read()] {

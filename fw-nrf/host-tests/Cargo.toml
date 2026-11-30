@@ -16,6 +16,7 @@ epd = []
 
 [dependencies]
 em-app = { path = "../../em-app" }
+em-maint = { path = "../../em-maint" }
 heapless = "0.9"
 
 [lints.rust]

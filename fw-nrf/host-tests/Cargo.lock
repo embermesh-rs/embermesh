@@ -255,6 +255,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "em-maint"
+version = "0.1.0"
+
+[[package]]
 name = "em-radio"
 version = "0.1.0"
 dependencies = [
@@ -405,6 +409,7 @@ name = "fw-nrf-host-tests"
 version = "0.1.0"
 dependencies = [
  "em-app",
+ "em-maint",
  "heapless",
 ]
 

@@ -11,6 +11,7 @@ pub mod fault_guard;
 pub mod font5x7;
 pub mod health;
 pub mod light;
+pub mod maint;
 pub mod melody;
 pub mod mono;
 pub mod panic_mark;

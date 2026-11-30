@@ -497,6 +497,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "em-maint"
+version = "0.1.0"
+
+[[package]]
 name = "em-radio"
 version = "0.1.0"
 dependencies = [
@@ -910,6 +914,7 @@ dependencies = [
  "cortex-m",
  "cortex-m-rt",
  "em-app",
+ "em-maint",
  "em-radio",
  "embassy-executor",
  "embassy-futures",

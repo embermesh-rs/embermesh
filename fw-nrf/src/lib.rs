@@ -50,6 +50,8 @@ pub mod chip;
 pub mod display;
 #[cfg(feature = "hang-test")]
 pub mod hang_test;
+#[cfg(feature = "nrf52840")]
+pub mod maint;
 #[cfg(feature = "dev-stats")]
 mod power_stats;
 pub mod pure;

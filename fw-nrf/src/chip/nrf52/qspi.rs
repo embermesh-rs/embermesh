@@ -93,6 +93,8 @@ pub struct QspiExt {
     kick: fn(),
     /// A transfer timed out: the peripheral may still be busy, so nothing more is attempted.
     broken: bool,
+    /// The JEDEC id the part answered with at the last wake (zeros before the first).
+    id: [u8; 3],
 }
 
 impl core::fmt::Debug for QspiExt {
@@ -171,6 +173,7 @@ impl QspiExt {
             asleep: true,
             kick: no_kick,
             broken: false,
+            id: [0; 3],
         };
         this.wake()?;
         Ok(this)
@@ -258,8 +261,14 @@ impl QspiExt {
         if !self.jedec.contains(&id) {
             return Err(QspiError::BadJedec(id));
         }
+        self.id = id;
         self.asleep = false;
         Ok(())
+    }
+
+    /// The JEDEC id the part answered with (it matched one of the board's ids).
+    pub fn jedec_id(&self) -> [u8; 3] {
+        self.id
     }
 
     /// Puts the flash in deep power-down (`0xB9`), as repeater builds and System OFF want. The

@@ -137,6 +137,38 @@ test = false
 bench = false
 required-features = ["nrf52840"]
 
+# Tool image, not a node: the backup and restore server for the XIAO nRF52840 (with the external flash).
+[[bin]]
+name = "xiao_nrf52840_maint"
+path = "src/bin/xiao_nrf52840_maint.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+# Tool image, not a node: the backup and restore server for the Heltec Mesh Node T1 (no external flash).
+[[bin]]
+name = "heltec_t1_maint"
+path = "src/bin/heltec_t1_maint.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+# Tool image, not a node: the backup and restore server for the RAK3401 1 W (no external flash).
+[[bin]]
+name = "rak3401_1w_maint"
+path = "src/bin/rak3401_1w_maint.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+# Tool image, not a node: the backup and restore server for the LilyGo T-Echo (with the external flash).
+[[bin]]
+name = "lilygo_techo_maint"
+path = "src/bin/lilygo_techo_maint.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
 # Dev only, not shipped: hardware bring-up.
 [[bin]]
 name = "bringup"
@@ -288,6 +320,7 @@ rtt = ["dep:rtt-target"]
 
 [dependencies]
 em-app = { path = "../em-app", features = ["ble"] }
+em-maint = { path = "../em-maint" }
 em-radio = { path = "../em-radio" }
 embermesh = { path = "../embermesh" }
 meshcore = { package = "ember-meshcore", path = "../../ember-meshcore/meshcore", default-features = false }
