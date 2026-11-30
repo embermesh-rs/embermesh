@@ -118,11 +118,20 @@ fn unregister(id: u64) {
     pending().retain(|(i, _)| *i != id);
 }
 
-/// Runs and forgets every pending cleanup.
-fn cleanup_all() {
-    for (_, c) in std::mem::take(&mut *pending()) {
+/// Runs and forgets the pending cleanups whose id `wanted` accepts.
+fn cleanup_where(wanted: impl Fn(u64) -> bool) {
+    let (run, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *pending())
+        .into_iter()
+        .partition(|(id, _)| wanted(*id));
+    pending().extend(keep);
+    for (_, c) in run {
         c.run();
     }
+}
+
+/// Runs and forgets every pending cleanup.
+fn cleanup_all() {
+    cleanup_where(|_| true);
 }
 
 /// On SIGINT and SIGTERM: clean up, then exit with the shell's status for the signal.
@@ -731,8 +740,10 @@ mod tests {
         let keep = scratch.path().to_path_buf();
         let _backup = BackupCleanup::new(&base);
         fs::write(base.join("lfs.bin"), b"key").unwrap();
-        // What the signal handler runs.
-        cleanup_all();
+        // What the signal handler runs, limited to this test's entries: the registry is
+        // process-wide, and other tests running in parallel have live scratch dirs in it.
+        let mine = [scratch.1, _backup.id];
+        cleanup_where(|id| mine.contains(&id));
         assert!(!keep.exists(), "scratch directory removed");
         assert!(
             !base.join("lfs.bin").exists(),
@@ -742,7 +753,8 @@ mod tests {
         let done = BackupCleanup::new(&base);
         fs::write(base.join("lfs.bin"), b"ok").unwrap();
         fs::write(base.join(MANIFEST), b"").unwrap();
-        cleanup_all();
+        let mine = [done.id];
+        cleanup_where(|id| mine.contains(&id));
         assert!(base.join("lfs.bin").exists());
         drop(done);
         drop(scratch);
