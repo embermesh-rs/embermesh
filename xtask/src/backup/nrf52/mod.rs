@@ -152,7 +152,7 @@ pub fn parse_boot_info(text: &str) -> Result<BootInfo> {
 fn family_words(board: Board) -> &'static [&'static str] {
     match board {
         Board::Xiao => &["xiao", "seeed"],
-        Board::HeltecT1 => &["heltec"],
+        Board::HeltecT1 => &["heltec", "mesh-node-t1"],
         Board::Rak3401 => &["rak"],
         Board::Techo => &["techo", "t-echo", "t_echo", "lilygo"],
         Board::Xiao54 => &[],
@@ -1134,7 +1134,7 @@ mod tests {
     fn other_families_are_refused_for_every_board() {
         let ids = [
             (Board::Xiao, "Seeed_XIAO_nRF52840_Sense"),
-            (Board::HeltecT1, "HT-n5262-T1"),
+            (Board::HeltecT1, "mesh-node-t1"),
             (Board::Rak3401, "RAK4631-R"),
             (Board::Techo, "LilyGo-T-Echo-v1"),
         ];
@@ -1147,9 +1147,8 @@ mod tests {
             for (target, _) in ids {
                 let r = check_boot_info(&info, target);
                 if target == own {
-                    // Heltec has no word in this ID: it is merely unknown for it.
-                    assert!(r.is_ok(), "{own} as {target}");
-                } else if own != Board::HeltecT1 {
+                    assert!(r.unwrap(), "{own} as {target}");
+                } else {
                     assert!(r.is_err(), "{own} id as {target}");
                 }
             }
