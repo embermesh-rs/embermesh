@@ -177,6 +177,8 @@ ota = ["net"]
 wifi = [
     "net",
     "ota",
+    "embassy-net/dhcpv4",
+    "embassy-net/dns",
     "dep:mbedtls-rs",
     "dep:mbedtls-rs-sys-esp",
     "dep:rand_core",
@@ -219,13 +221,12 @@ esp-println = { version = "=0.18.0", default-features = false, features = ["log-
 esp-radio = { version = "=1.0.0-beta.1", features = ["ble", "unstable", "esp-alloc"] }
 esp-rtos = { version = "=0.4.0", features = ["embassy", "esp-radio", "esp-alloc"] }
 esp-storage = { version = "=0.10.0" }
-# Feature `net`: the TCP/IP stack (the observer's station: DHCP, DNS, TCP, UDP for SNTP; the OTA
-# hotspot: TCP for the upload page, UDP for its DHCP server).
+# Feature `net`: the TCP/IP stack (the OTA hotspot: TCP for the upload page, UDP for its own DHCP
+# server). Feature `wifi` adds the DHCP client and DNS for the observer's station (TCP, UDP for
+# SNTP); left out of the companion, repeater and room-server images they save about 14 KiB.
 embassy-net = { version = "=0.9.1", optional = true, default-features = false, features = [
     "proto-ipv4",
     "medium-ethernet",
-    "dhcpv4",
-    "dns",
     "tcp",
     "udp",
 ] }

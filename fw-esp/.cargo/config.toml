@@ -7,6 +7,10 @@ rustflags = [
     # sha2 and aes compact software backends (smaller than the unrolled defaults), as on nRF.
     "--cfg", "sha2_backend_soft=\"compact\"",
     "--cfg", "aes_backend_soft=\"compact\"",
+    # No panic file/line records (about 42 KiB): the panic handler (chip/boot.rs) keeps only the
+    # message, which the fault console classifies by prefix; nothing on the device prints the
+    # location. Unstable flag, accepted by the esp toolchain (build-std already needs it).
+    "-Zlocation-detail=none",
 ]
 
 [env]
