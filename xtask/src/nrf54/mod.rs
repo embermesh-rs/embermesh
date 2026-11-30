@@ -9,6 +9,8 @@
 //! - only `recover` erases the whole chip, and only after the backup has been verified.
 
 pub mod args;
+#[cfg(test)]
+mod e2e;
 mod hash;
 mod manifest;
 mod probe;
@@ -17,6 +19,8 @@ use std::fs;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -48,10 +52,16 @@ const REGIONS: [(&str, u32, u32); 3] = [
 /// Runs one `nrf54` command.
 pub fn run(root: &Path, cmd: &Nrf54Command) -> Result<()> {
     let probe = Probe::from_env()?;
+    let wait = attach_wait(std::env::var("NRF54_ATTACH_WAIT_S").ok().as_deref())?;
+    install_signal_cleanup()?;
     match cmd {
-        Nrf54Command::Backup(dir) => backup(&probe, dir),
-        Nrf54Command::Flash(target) => flash(&probe, root, target),
-        Nrf54Command::Restore(dir) => restore(&probe, root, dir),
+        Nrf54Command::Backup(dir) => backup(
+            &probe,
+            dir,
+            std::env::var("NRF54_ALLOW_NO_GIT").as_deref() == Ok("1"),
+        ),
+        Nrf54Command::Flash(target) => flash(&probe, root, target, wait),
+        Nrf54Command::Restore(dir) => restore(&probe, dir, wait),
         Nrf54Command::Recover(dir, image) => {
             check_recover_program(
                 std::env::var("PROBE_RS").ok().as_deref(),
@@ -62,8 +72,70 @@ pub fn run(root: &Path, cmd: &Nrf54Command) -> Result<()> {
     }
 }
 
+/// What an interrupt must remove, like the scripts' `trap ... EXIT`.
+enum Cleanup {
+    /// A scratch directory, with its contents.
+    Dir(PathBuf),
+    /// The key-bearing files of an unfinished backup: removed unless `unless` exists.
+    Files {
+        files: Vec<PathBuf>,
+        unless: PathBuf,
+    },
+}
+
+impl Cleanup {
+    fn run(&self) {
+        match self {
+            Cleanup::Dir(p) => {
+                let _ = fs::remove_dir_all(p);
+            }
+            Cleanup::Files { files, unless } => {
+                if !unless.exists() {
+                    for f in files {
+                        let _ = fs::remove_file(f);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Everything to clean up if the process is interrupted (`Drop` does not run on Ctrl-C).
+static PENDING: Mutex<Vec<(u64, Cleanup)>> = Mutex::new(Vec::new());
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+fn pending() -> std::sync::MutexGuard<'static, Vec<(u64, Cleanup)>> {
+    PENDING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn register(c: Cleanup) -> u64 {
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    pending().push((id, c));
+    id
+}
+
+fn unregister(id: u64) {
+    pending().retain(|(i, _)| *i != id);
+}
+
+/// Runs and forgets every pending cleanup.
+fn cleanup_all() {
+    for (_, c) in std::mem::take(&mut *pending()) {
+        c.run();
+    }
+}
+
+/// On SIGINT and SIGTERM: clean up, then exit with the shell's status for the signal.
+fn install_signal_cleanup() -> Result<()> {
+    ctrlc::set_handler(|| {
+        cleanup_all();
+        std::process::exit(130);
+    })
+    .map_err(|e| Error::from(format!("cannot install the interrupt handler: {e}")))
+}
+
 /// A private (mode 700) directory that is removed, with its contents, when dropped.
-struct PrivateDir(PathBuf);
+struct PrivateDir(PathBuf, u64);
 
 impl PrivateDir {
     fn create_in(parent: &Path, prefix: &str) -> Result<PrivateDir> {
@@ -77,7 +149,10 @@ impl PrivateDir {
                 nanos.wrapping_add(n)
             ));
             match fs::DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => return Ok(PrivateDir(path)),
+                Ok(()) => {
+                    let id = register(Cleanup::Dir(path.clone()));
+                    return Ok(PrivateDir(path, id));
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => {
                     return Err(Error::from(format!(
@@ -97,6 +172,7 @@ impl PrivateDir {
 
 impl Drop for PrivateDir {
     fn drop(&mut self) {
+        unregister(self.1);
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -171,6 +247,11 @@ fn git_ok(dir: &Path, args: &[&std::ffi::OsStr]) -> Result<Option<bool>> {
     }
 }
 
+/// Whether `dir` or a parent holds a `.git` (a directory, or the file of a worktree).
+fn has_git_marker(dir: &Path) -> bool {
+    dir.ancestors().any(|d| d.join(".git").exists())
+}
+
 fn git_state(dir: &Path) -> Result<GitState> {
     use std::ffi::OsStr;
     let inside = git_ok(
@@ -179,6 +260,9 @@ fn git_state(dir: &Path) -> Result<GitState> {
     )?;
     match inside {
         None => Ok(GitState::Missing),
+        // rev-parse fails inside a broken repository too (exit 128 with a `.git` present, for
+        // example a corrupt or unsafe-owner repository): that is not "outside", so refuse.
+        Some(false) if has_git_marker(dir) => Ok(GitState::Tracked),
         Some(false) => Ok(GitState::Outside),
         Some(true) => {
             let probe_file = dir.join("lfs.bin");
@@ -201,13 +285,28 @@ fn git_state(dir: &Path) -> Result<GitState> {
 struct BackupCleanup {
     out: PathBuf,
     tmp: Option<PrivateDir>,
-    created: bool,
+    id: u64,
+}
+
+impl BackupCleanup {
+    fn new(out: &Path) -> BackupCleanup {
+        let id = register(Cleanup::Files {
+            files: REGIONS.iter().map(|(n, _, _)| out.join(n)).collect(),
+            unless: out.join(MANIFEST),
+        });
+        BackupCleanup {
+            out: out.to_path_buf(),
+            tmp: None,
+            id,
+        }
+    }
 }
 
 impl Drop for BackupCleanup {
     fn drop(&mut self) {
+        unregister(self.id);
         self.tmp = None;
-        if self.created && !self.out.join(MANIFEST).exists() {
+        if !self.out.join(MANIFEST).exists() {
             for (name, _, _) in REGIONS {
                 let _ = fs::remove_file(self.out.join(name));
             }
@@ -215,7 +314,7 @@ impl Drop for BackupCleanup {
     }
 }
 
-fn backup(probe: &Probe, out: &Path) -> Result<()> {
+fn backup(probe: &Probe, out: &Path, allow_no_git: bool) -> Result<()> {
     probe.check()?;
     if out.exists() {
         if !out.is_dir() {
@@ -236,18 +335,10 @@ fn backup(probe: &Probe, out: &Path) -> Result<()> {
         .mode(0o700)
         .create(out)?;
     fs::set_permissions(out, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-    let mut cleanup = BackupCleanup {
-        out: out.to_path_buf(),
-        tmp: None,
-        created: true,
-    };
     // Absolute, so git sees the real location whatever the working directory is.
     let abs = fs::canonicalize(out)?;
-    git_verdict(
-        git_state(&abs)?,
-        std::env::var("NRF54_ALLOW_NO_GIT").as_deref() == Ok("1"),
-        out,
-    )?;
+    let mut cleanup = BackupCleanup::new(&abs);
+    git_verdict(git_state(&abs)?, allow_no_git, out)?;
     if !probe.has_read() {
         return Err(Error::from("this probe-rs has no 'read' subcommand"));
     }
@@ -299,7 +390,7 @@ fn clear_boot_marker(probe: &Probe) -> Result<()> {
     probe.write_word(MARKER_ADDR, 0)
 }
 
-fn flash(probe: &Probe, root: &Path, target: &FlashTarget) -> Result<()> {
+fn flash(probe: &Probe, root: &Path, target: &FlashTarget, wait_s: u64) -> Result<()> {
     let elf = match target {
         FlashTarget::Elf(p) => p.clone(),
         FlashTarget::Image(img, dev) => {
@@ -319,7 +410,6 @@ fn flash(probe: &Probe, root: &Path, target: &FlashTarget) -> Result<()> {
     if !elf.is_file() {
         return Err(Error::from(format!("{}: no such file", elf.display())));
     }
-    let wait_s = attach_wait(std::env::var("NRF54_ATTACH_WAIT_S").ok().as_deref())?;
 
     // Guard and flash the same bytes: a copy nobody else can replace between the two.
     let tmp = PrivateDir::create_in(&std::env::temp_dir(), "xtask-nrf54-")?;
@@ -331,14 +421,20 @@ fn flash(probe: &Probe, root: &Path, target: &FlashTarget) -> Result<()> {
     probe.download(Format::Elf, &copy)?;
     clear_boot_marker(probe)?;
     probe.reset()?;
-    sleep(Duration::from_secs(wait_s));
-    probe.read_words(0, 1).map_err(|_| {
-        Error::from(format!(
-            "flashed, but the target cannot be attached after {wait_s}s (SWD unreachable in idle)"
-        ))
-    })?;
+    attach_check(probe, wait_s, "flashed")?;
     eprintln!("flash ok, attach ok after {wait_s}s");
     Ok(())
+}
+
+/// Waits `wait_s` seconds after a reset, then reads a word: the target must still be reachable
+/// over SWD while idle.
+fn attach_check(probe: &Probe, wait_s: u64, what: &str) -> Result<()> {
+    sleep(Duration::from_secs(wait_s));
+    probe.read_words(0, 1).map(drop).map_err(|_| {
+        Error::from(format!(
+            "{what}, but the target cannot be attached after {wait_s}s (SWD unreachable in idle)"
+        ))
+    })
 }
 
 /// Copies the backup files into a private directory and verifies the manifest on the copies, so
@@ -376,7 +472,7 @@ fn private_verified_copy(dir: &Path) -> Result<PrivateDir> {
 
 /// Puts the backup's raw `full.bin` window back at its base address, with sector erase only: no
 /// whole-chip erase, so nothing outside `0x0..0x165000` is touched and UICR never is.
-fn restore(probe: &Probe, _root: &Path, dir: &Path) -> Result<()> {
+fn restore(probe: &Probe, dir: &Path, wait_s: u64) -> Result<()> {
     let tmp = private_verified_copy(dir)?;
     if !lists(tmp.path(), "full.bin")? {
         return Err(Error::from("restore: full.bin is not in the manifest"));
@@ -385,7 +481,8 @@ fn restore(probe: &Probe, _root: &Path, dir: &Path) -> Result<()> {
     probe.download(Format::Bin(FULL_ADDR), &tmp.path().join("full.bin"))?;
     clear_boot_marker(probe)?;
     probe.reset()?;
-    eprintln!("restore ok: full.bin written and verified");
+    attach_check(probe, wait_s, "restored")?;
+    eprintln!("restore ok: full.bin written and verified, attach ok after {wait_s}s");
     Ok(())
 }
 
@@ -509,6 +606,12 @@ mod tests {
             return; // no git here: nothing to test
         }
         fs::write(base.join("repo/.gitignore"), "ign/\n").unwrap();
+        // A `.git` that git cannot read is not "outside": refuse.
+        fs::create_dir_all(base.join("plain/broken/.git")).unwrap();
+        assert_eq!(
+            git_state(&base.join("plain/broken")).unwrap(),
+            GitState::Tracked
+        );
         assert_eq!(git_state(&base.join("plain")).unwrap(), GitState::Outside);
         assert_eq!(
             git_state(&base.join("repo/ign")).unwrap(),
@@ -616,6 +719,34 @@ mod tests {
         fs::write(d.join("lfs.bin"), vec![2u8; LFS_SIZE as usize]).unwrap();
         assert!(err(&d).contains("SHA-256 mismatch"));
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn an_interrupt_removes_scratch_dirs_and_unfinished_backup_files() {
+        let base = std::env::temp_dir().join(format!("xtask-sig-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let scratch = PrivateDir::create_in(&base, ".tmp.").unwrap();
+        fs::write(scratch.path().join("full.bin"), b"key").unwrap();
+        let keep = scratch.path().to_path_buf();
+        let _backup = BackupCleanup::new(&base);
+        fs::write(base.join("lfs.bin"), b"key").unwrap();
+        // What the signal handler runs.
+        cleanup_all();
+        assert!(!keep.exists(), "scratch directory removed");
+        assert!(
+            !base.join("lfs.bin").exists(),
+            "unfinished backup file removed"
+        );
+        // With a manifest the backup is finished and stays.
+        let done = BackupCleanup::new(&base);
+        fs::write(base.join("lfs.bin"), b"ok").unwrap();
+        fs::write(base.join(MANIFEST), b"").unwrap();
+        cleanup_all();
+        assert!(base.join("lfs.bin").exists());
+        drop(done);
+        drop(scratch);
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

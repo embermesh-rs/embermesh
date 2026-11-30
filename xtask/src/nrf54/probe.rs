@@ -266,25 +266,35 @@ pub fn capture(cmd: &mut Command, secs: u64) -> Result<Vec<u8>> {
         pipe.read_to_end(&mut buf).map(|_| buf)
     });
     let end = Instant::now() + Duration::from_secs(secs);
-    loop {
+    let timeout = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        let _ = child.try_wait();
+        Error::from(format!("{program:?} did not finish within {secs} s"))
+    };
+    let status = loop {
         if let Some(status) = child.try_wait()? {
-            let buf = reader
-                .join()
-                .map_err(|_| Error::from("output reader panicked"))??;
-            return if status.success() {
-                Ok(buf)
-            } else {
-                Err(Error::from(format!("{program:?} failed: {status}")))
-            };
+            break status;
         }
         if Instant::now() >= end {
-            let _ = child.kill();
-            let _ = child.try_wait();
-            return Err(Error::from(format!(
-                "{program:?} did not finish within {secs} s"
-            )));
+            return Err(timeout(&mut child));
         }
         sleep(Duration::from_millis(20));
+    };
+    // The command has exited, but a grandchild may hold the pipe open: the read has the same
+    // deadline, and a reader that does not finish is left behind (it ends with the pipe).
+    while !reader.is_finished() {
+        if Instant::now() >= end {
+            return Err(timeout(&mut child));
+        }
+        sleep(Duration::from_millis(5));
+    }
+    let buf = reader
+        .join()
+        .map_err(|_| Error::from("output reader panicked"))??;
+    if status.success() {
+        Ok(buf)
+    } else {
+        Err(Error::from(format!("{program:?} failed: {status}")))
     }
 }
 
@@ -396,5 +406,12 @@ mod tests {
             .to_string();
         assert!(err.contains("did not finish"), "{err}");
         assert!(capture(&mut Command::new("/nonexistent/probe-rs"), 1).is_err());
+        // The command exits at once but a background child keeps the pipe open: bounded too.
+        let t = Instant::now();
+        let mut c = Command::new("bash");
+        c.args(["--noprofile", "--norc", "-c", "sleep 30 & echo hi"]);
+        let err = capture(&mut c, 1).unwrap_err().to_string();
+        assert!(err.contains("did not finish"), "{err}");
+        assert!(t.elapsed() < Duration::from_secs(10));
     }
 }

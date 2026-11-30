@@ -9,3 +9,6 @@ description = "Build and flash tasks for the firmware images (cargo xtask)"
 
 [lints]
 workspace = true
+
+[dependencies]
+ctrlc = { version = "3.5.3", features = ["termination"] }
