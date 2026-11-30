@@ -77,6 +77,9 @@ struct Net {
     dial_delay_ms: u64,
     /// Every write waits one poll before it goes through.
     slow_writes: bool,
+    /// Every flush waits one poll before it ends, as a TCP flush waits for the ACK (which
+    /// often carries the broker's answer, so the reader sees it first).
+    slow_flushes: bool,
     /// Reads dropped before they finished.
     cancelled_reads: u32,
 }
@@ -221,6 +224,7 @@ impl SplitStream for TestStream {
                 net: self.net.clone(),
                 id: self.id,
                 yielded: false,
+                flush_yielded: false,
             },
         )
     }
@@ -292,6 +296,7 @@ struct TestWriter {
     net: Rc<RefCell<Net>>,
     id: u32,
     yielded: bool,
+    flush_yielded: bool,
 }
 
 impl ErrorType for TestWriter {
@@ -323,6 +328,17 @@ impl Write for TestWriter {
     }
 
     async fn flush(&mut self) -> Result<(), ErrorKind> {
+        // With slow flushes, every flush waits one poll first.
+        poll_fn(|_| {
+            if self.net.borrow().slow_flushes && !self.flush_yielded {
+                self.flush_yielded = true;
+                Poll::Pending
+            } else {
+                self.flush_yielded = false;
+                Poll::Ready(())
+            }
+        })
+        .await;
         Ok(())
     }
 }
@@ -413,6 +429,7 @@ impl Rig {
             events: Vec::new(),
             dial_delay_ms: 0,
             slow_writes: false,
+            slow_flushes: false,
             cancelled_reads: 0,
         }));
         Self { net, shared, _g: g }
@@ -720,6 +737,30 @@ fn backoff_restarts_only_after_a_proven_session() {
     let dials = rig.times(is_dial);
     assert_eq!(dials.len(), 5, "{dials:?}");
     assert!(near(dials[4], closed + 5_000), "{dials:?} closed {closed}");
+}
+
+#[test]
+fn a_pingresp_read_before_the_flush_ends_answers_the_ping() {
+    // Over TCP the PINGRESP arrives with the ACK the flush of the PINGREQ waits for, so the
+    // reader takes it before the write returns. The session must count it as the answer.
+    let rig = Rig::new(Some(cfg("h", "", "")));
+    rig.net().slow_flushes = true;
+    let mut conn = rig.conn();
+    let mut bufs = Box::new(MqttBufs::new());
+    let mut f = pin!(run(&mut conn, rig.shared, &mut bufs));
+    advance(f.as_mut(), 200_000);
+    let pings = rig.times(|e| *e == Ev::PingReq);
+    assert!(pings.len() >= 4, "{pings:?}");
+    for g in gaps(&pings) {
+        assert!((45_000..=45_120).contains(&g), "{pings:?}");
+    }
+    assert!(
+        rig.times(|e| *e == Ev::Dropped).is_empty(),
+        "{:?}",
+        rig.events()
+    );
+    assert_eq!(rig.times(is_dial).len(), 1);
+    assert!(rig.shared.link().mqtt_connected);
 }
 
 #[test]

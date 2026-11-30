@@ -474,11 +474,15 @@ async fn writer<W: Write>(
                 return Err(End::Timeout);
             }
             if now.saturating_duration_since(last_send) >= PING_AFTER {
-                write_tracked(wr, &PINGREQ, &st.writing).await?;
-                last_send = now;
+                // Mark the ping outstanding before writing it. Over TCP the flush ends only
+                // when the broker's ACK arrives, and the PINGRESP usually rides in that same
+                // segment: the reader can clear the mark before the write returns, and a mark
+                // set after it would then never be cleared.
                 if st.ping_sent.get().is_none() {
                     st.ping_sent.set(Some(now));
                 }
+                write_tracked(wr, &PINGREQ, &st.writing).await?;
+                last_send = now;
             }
         }
     }
