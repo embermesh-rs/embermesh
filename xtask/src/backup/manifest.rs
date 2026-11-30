@@ -1,42 +1,28 @@
 //! The backup manifest `.crc` (lines `<sha256> <size> <name>`) and the little-endian word images
 //! `probe-rs read --format simple-hex b32` prints. Port of `words2bin.py`.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::fs;
 use std::path::Path;
 
 use super::hash::{crc32, sha256_hex};
+use super::layout::Layout;
+use super::safety::{read_regular, write_private};
 use crate::{Error, Result};
 
 /// Name of the manifest file.
 pub const MANIFEST: &str = ".crc";
 /// The file every manifest must list.
 pub const REQUIRED: &str = "lfs.bin";
-/// `/lfs` window: base and size in bytes.
-pub const LFS_ADDR: u32 = 0x14E000;
-/// Size of the `/lfs` window.
-pub const LFS_SIZE: u32 = 0x17000;
-/// Bond store base.
-pub const BOND_ADDR: u32 = 0x14A000;
-/// Size of the bond store.
-pub const BOND_SIZE: u32 = 0x4000;
-/// Start of the full dump.
-pub const FULL_ADDR: u32 = 0x0;
-/// Size of the full dump (the whole app + bond + lfs RRAM).
-pub const FULL_SIZE: u32 = 0x165000;
+/// The file that names the board a backup was made for.
+pub const BOARD_FILE: &str = "board.txt";
 
-/// The files a manifest may list, with their exact size (`None`: any). The sizes are the RRAM
-/// windows, so a restore can never reach UICR.
-pub const KNOWN: [(&str, Option<u32>); 4] = [
-    ("lfs.bin", Some(LFS_SIZE)),
-    ("bond.bin", Some(BOND_SIZE)),
-    ("full.bin", Some(FULL_SIZE)),
-    ("stock.hex", None),
-];
-
-fn known_size(name: &str) -> Option<Option<u32>> {
-    KNOWN.iter().find(|(n, _)| *n == name).map(|(_, s)| *s)
+/// The exact size of a file a manifest may list for this layout (`None`: any size), or `None` in
+/// the outer option if the name is not allowed. `board.txt` is allowed everywhere.
+fn known_size(layout: &Layout, name: &str) -> Option<Option<u32>> {
+    if name == BOARD_FILE {
+        return Some(None);
+    }
+    layout.file(name).map(|f| f.size)
 }
 
 /// One manifest line.
@@ -51,7 +37,7 @@ pub struct Entry {
 }
 
 /// Parses manifest text; only known names, each once, with their window sizes.
-pub fn parse_manifest(text: &str) -> Result<Vec<Entry>> {
+pub fn parse_manifest(text: &str, layout: &Layout) -> Result<Vec<Entry>> {
     let mut entries: Vec<Entry> = Vec::new();
     for (i, line) in text.lines().enumerate() {
         let n = i + 1;
@@ -75,7 +61,7 @@ pub fn parse_manifest(text: &str) -> Result<Vec<Entry>> {
                 "{MANIFEST} line {n}: bad digest or size"
             )));
         };
-        let known = known_size(name);
+        let known = known_size(layout, name);
         if known.is_none() || entries.iter().any(|e| e.name == *name) {
             return Err(Error::from(format!(
                 "{MANIFEST} line {n}: bad or repeated file name"
@@ -97,53 +83,15 @@ pub fn parse_manifest(text: &str) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
-/// Reads a regular file; a symlink at `path` is refused, and the opened file must be the one
-/// that was checked.
-pub fn read_regular(path: &Path) -> Result<Vec<u8>> {
-    let cannot =
-        |e: &dyn std::fmt::Display| Error::from(format!("cannot open {}: {e}", path.display()));
-    let link = fs::symlink_metadata(path).map_err(|e| cannot(&e))?;
-    if link.file_type().is_symlink() {
-        return Err(cannot(&"is a symlink"));
-    }
-    let mut f = File::open(path).map_err(|e| cannot(&e))?;
-    let meta = f.metadata().map_err(|e| cannot(&e))?;
-    if !meta.is_file() {
-        return Err(Error::from(format!(
-            "{}: not a regular file",
-            path.display()
-        )));
-    }
-    if (meta.dev(), meta.ino()) != (link.dev(), link.ino()) {
-        return Err(cannot(&"changed while opening"));
-    }
-    let mut data = Vec::new();
-    f.read_to_end(&mut data).map_err(|e| cannot(&e))?;
-    Ok(data)
-}
-
-/// Creates `path` exclusively with mode 600 and writes `data`.
-pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| Error::from(format!("cannot create {}: {e}", path.display())))?;
-    f.write_all(data)
-        .and_then(|()| f.sync_all())
-        .map_err(|e| Error::from(format!("cannot write {}: {e}", path.display())))
-}
-
 /// Checks `dir/.crc` and every file it lists.
-pub fn verify_manifest(dir: &Path) -> Result<()> {
+pub fn verify_manifest(dir: &Path, layout: &Layout) -> Result<()> {
     let path = dir.join(MANIFEST);
     let raw = read_regular(&path)?;
     let text = String::from_utf8(raw)
         .ok()
         .filter(|t| t.is_ascii())
         .ok_or_else(|| Error::from(format!("{}: not ASCII", path.display())))?;
-    let entries = parse_manifest(&text)?;
+    let entries = parse_manifest(&text, layout)?;
     if !entries.iter().any(|e| e.name == REQUIRED) {
         return Err(Error::from(format!("{MANIFEST} has no {REQUIRED} entry")));
     }
@@ -165,19 +113,21 @@ pub fn verify_manifest(dir: &Path) -> Result<()> {
 }
 
 /// Whether the manifest in `dir` lists `name` (the manifest must already verify).
-pub fn lists(dir: &Path, name: &str) -> Result<bool> {
+pub fn lists(dir: &Path, layout: &Layout, name: &str) -> Result<bool> {
     let text = String::from_utf8_lossy(&read_regular(&dir.join(MANIFEST))?).into_owned();
-    Ok(parse_manifest(&text)?.iter().any(|e| e.name == name))
+    Ok(parse_manifest(&text, layout)?
+        .iter()
+        .any(|e| e.name == name))
 }
 
 /// Writes `dir/.crc` (mode 600) for the named files.
-pub fn make_manifest(dir: &Path, names: &[&str]) -> Result<()> {
+pub fn make_manifest(dir: &Path, layout: &Layout, names: &[&str]) -> Result<()> {
     if !names.contains(&REQUIRED) {
         return Err(Error::from(format!("{REQUIRED} must be listed")));
     }
     let mut text = String::new();
     for name in names {
-        let Some(want) = known_size(name) else {
+        let Some(want) = known_size(layout, name) else {
             return Err(Error::from(format!("{name}: not a manifest file name")));
         };
         let data = read_regular(&dir.join(name))?;
@@ -201,6 +151,72 @@ pub fn make_manifest(dir: &Path, names: &[&str]) -> Result<()> {
     write_private(&tmp, text.as_bytes())?;
     fs::rename(&tmp, dir.join(MANIFEST))
         .map_err(|e| Error::from(format!("cannot write manifest: {e}")))
+}
+
+/// The text of `board.txt` for a backup made for `layout`.
+pub fn board_text(layout: &Layout) -> String {
+    format!(
+        "format=1\nboard={}\nchip={}\nsource=xtask backup\n",
+        layout.board, layout.chip
+    )
+}
+
+/// Checks which board a verified backup in `dir` was made for. The manifest must already verify.
+///
+/// A backup that lists `board.txt` must be for `layout`'s board and chip. A backup without it is
+/// a legacy backup, accepted for the XIAO nRF54L15 only. A `board.txt` the manifest does not
+/// list is not trusted and is refused.
+pub fn check_board(dir: &Path, layout: &Layout) -> Result<()> {
+    let listed = lists(dir, layout, BOARD_FILE)?;
+    let present = fs::symlink_metadata(dir.join(BOARD_FILE)).is_ok();
+    if !listed {
+        if present {
+            return Err(Error::from(format!(
+                "{BOARD_FILE} is not in the manifest; refusing"
+            )));
+        }
+        return if layout.board == crate::table::Board::Xiao54 {
+            Ok(())
+        } else {
+            Err(Error::from(format!(
+                "backup has no {BOARD_FILE}; only legacy xiao-nrf54l15 backups may lack it, \
+                 this is {}",
+                layout.board
+            )))
+        };
+    }
+    let text = String::from_utf8(read_regular(&dir.join(BOARD_FILE))?)
+        .ok()
+        .filter(|t| t.is_ascii())
+        .ok_or_else(|| Error::from(format!("{BOARD_FILE}: not ASCII")))?;
+    let (mut format, mut board, mut chip, mut source) = (None, None, None, None);
+    for line in text.lines().filter(|l| !l.is_empty()) {
+        let bad = || Error::from(format!("{BOARD_FILE}: bad line"));
+        let (k, v) = line.split_once('=').ok_or_else(bad)?;
+        let slot = match k {
+            "format" => &mut format,
+            "board" => &mut board,
+            "chip" => &mut chip,
+            "source" => &mut source,
+            _ => return Err(bad()),
+        };
+        if slot.replace(v).is_some() {
+            return Err(Error::from(format!("{BOARD_FILE}: repeated key {k}")));
+        }
+    }
+    if format != Some("1") {
+        return Err(Error::from(format!("{BOARD_FILE}: unsupported format")));
+    }
+    let (Some(board), Some(chip), Some(_)) = (board, chip, source) else {
+        return Err(Error::from(format!("{BOARD_FILE}: missing key")));
+    };
+    if board != layout.board.name() || chip != layout.chip {
+        return Err(Error::from(format!(
+            "backup is for board {board:?} ({chip:?}), not {}; refusing",
+            layout.board
+        )));
+    }
+    Ok(())
 }
 
 /// Parses exactly `expected` 32-bit hex words (`DEADBEEF` or `0xDEADBEEF`) into little-endian
@@ -236,6 +252,16 @@ pub fn crc_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backup::layout::layout;
+    use crate::table::Board;
+    use std::os::unix::fs::MetadataExt;
+
+    const LFS_SIZE: u32 = 0x17000;
+    const BOND_SIZE: u32 = 0x4000;
+
+    fn xl() -> &'static Layout {
+        layout(Board::Xiao54)
+    }
 
     const SHA_A: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
@@ -247,27 +273,16 @@ mod tests {
     }
 
     #[test]
-    fn windows_are_the_documented_ones() {
-        assert_eq!(LFS_ADDR + LFS_SIZE, FULL_SIZE);
-        assert_eq!(BOND_ADDR + BOND_SIZE, LFS_ADDR);
-        assert_eq!(LFS_SIZE / 4, 23552);
-        assert_eq!(BOND_SIZE / 4, 4096);
-        assert_eq!(FULL_SIZE / 4, 365568);
-        // Nothing reaches UICR at 0x00FFD000.
-        const { assert!(FULL_ADDR + FULL_SIZE < 0x00FF_D000) };
-    }
-
-    #[test]
     fn parse_accepts_a_good_manifest() {
         let text = format!("{SHA_A} 94208 lfs.bin\n\n{SHA_A} 123 stock.hex\n");
-        let e = parse_manifest(&text).unwrap();
+        let e = parse_manifest(&text, xl()).unwrap();
         assert_eq!(e.len(), 2);
         assert_eq!(e[1].name, "stock.hex");
     }
 
     #[test]
     fn parse_refuses_bad_lines() {
-        let bad = |t: String| parse_manifest(&t).unwrap_err().to_string();
+        let bad = |t: String| parse_manifest(&t, xl()).unwrap_err().to_string();
         assert!(bad(format!("{SHA_A} 94208")).contains("expected"));
         assert!(bad(format!("{} 94208 lfs.bin", SHA_A.to_uppercase())).contains("bad digest"));
         assert!(bad(format!("{SHA_A} -1 lfs.bin")).contains("bad digest"));
@@ -282,22 +297,22 @@ mod tests {
     fn make_then_verify_then_detect_tampering() {
         let d = tmpdir("roundtrip");
         fs::write(d.join("lfs.bin"), vec![7u8; LFS_SIZE as usize]).unwrap();
-        make_manifest(&d, &["lfs.bin"]).unwrap();
-        verify_manifest(&d).unwrap();
-        assert!(lists(&d, "lfs.bin").unwrap());
-        assert!(!lists(&d, "full.bin").unwrap());
+        make_manifest(&d, xl(), &["lfs.bin"]).unwrap();
+        verify_manifest(&d, xl()).unwrap();
+        assert!(lists(&d, xl(), "lfs.bin").unwrap());
+        assert!(!lists(&d, xl(), "full.bin").unwrap());
         let mode = fs::metadata(d.join(MANIFEST)).unwrap().mode() & 0o777;
         assert_eq!(mode, 0o600);
         // One flipped byte: same size, different digest.
         let mut data = fs::read(d.join("lfs.bin")).unwrap();
         data[100] ^= 1;
         fs::write(d.join("lfs.bin"), &data).unwrap();
-        let err = verify_manifest(&d).unwrap_err().to_string();
+        let err = verify_manifest(&d, xl()).unwrap_err().to_string();
         assert!(err.contains("SHA-256 mismatch"), "{err}");
         data.pop();
         fs::write(d.join("lfs.bin"), &data).unwrap();
         assert!(
-            verify_manifest(&d)
+            verify_manifest(&d, xl())
                 .unwrap_err()
                 .to_string()
                 .contains("size")
@@ -310,28 +325,28 @@ mod tests {
         let d = tmpdir("make");
         fs::write(d.join("lfs.bin"), [0u8; 4]).unwrap();
         assert!(
-            make_manifest(&d, &["lfs.bin"])
+            make_manifest(&d, xl(), &["lfs.bin"])
                 .unwrap_err()
                 .to_string()
                 .contains("must be")
         );
         assert!(
-            make_manifest(&d, &["bond.bin"])
+            make_manifest(&d, xl(), &["bond.bin"])
                 .unwrap_err()
                 .to_string()
                 .contains("must be listed")
         );
         fs::write(d.join("x.bin"), [0u8; 4]).unwrap();
-        assert!(make_manifest(&d, &["lfs.bin", "x.bin"]).is_err());
+        assert!(make_manifest(&d, xl(), &["lfs.bin", "x.bin"]).is_err());
         fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
     fn verify_refuses_missing_manifest_symlinks_and_no_lfs() {
         let d = tmpdir("verify");
-        assert!(verify_manifest(&d).is_err());
+        assert!(verify_manifest(&d, xl()).is_err());
         fs::write(d.join("bond.bin"), vec![0u8; BOND_SIZE as usize]).unwrap();
-        make_manifest(&d, &["lfs.bin"]).unwrap_err();
+        make_manifest(&d, xl(), &["lfs.bin"]).unwrap_err();
         fs::write(
             d.join(MANIFEST),
             format!(
@@ -341,7 +356,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            verify_manifest(&d)
+            verify_manifest(&d, xl())
                 .unwrap_err()
                 .to_string()
                 .contains("no lfs.bin")
@@ -356,7 +371,7 @@ mod tests {
         );
         fs::write(d.join(MANIFEST), line).unwrap();
         assert!(
-            verify_manifest(&d)
+            verify_manifest(&d, xl())
                 .unwrap_err()
                 .to_string()
                 .contains("symlink")

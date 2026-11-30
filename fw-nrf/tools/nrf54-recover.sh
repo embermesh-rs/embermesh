@@ -57,7 +57,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf -- "$tmp"' EXIT
 
 # Work on private copies from here on: what is verified is what is flashed.
-for f in .crc lfs.bin bond.bin full.bin stock.hex; do
+for f in .crc lfs.bin bond.bin full.bin stock.hex board.txt; do
     if [ -L "$dir/$f" ]; then die "$dir/$f is a symlink; refusing"; fi
     if [ -e "$dir/$f" ]; then
         [ -f "$dir/$f" ] || die "$dir/$f is not a regular file"

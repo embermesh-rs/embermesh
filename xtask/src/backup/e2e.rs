@@ -5,12 +5,22 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use super::args::{FlashTarget, RecoverImage};
-use super::manifest::{
-    BOND_SIZE, FULL_SIZE, LFS_SIZE, make_manifest, verify_manifest, write_private,
-};
+use super::args::RecoverImage;
+use super::layout::{Layout, layout};
+use super::manifest::{BOARD_FILE, MANIFEST, board_text, make_manifest, verify_manifest};
+use super::nrf54::{backup, recover, restore};
 use super::probe::Probe;
-use super::*;
+use super::safety::{GitState, git_state, write_private};
+use crate::Result;
+use crate::table::Board;
+
+const LFS_SIZE: u32 = 0x17000;
+const BOND_SIZE: u32 = 0x4000;
+const FULL_SIZE: u32 = 0x165000;
+
+fn xl() -> &'static Layout {
+    layout(Board::Xiao54)
+}
 
 const SELECTOR: &str = "2886:0066:0123ABCD";
 
@@ -67,7 +77,7 @@ esac
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let _ = fs::remove_file(&log);
-        let probe = Probe::new(stub.as_os_str(), SELECTOR).unwrap();
+        let probe = Probe::new(stub.as_os_str(), SELECTOR, "nRF54L15").unwrap();
         Rig { dir, probe }
     }
 
@@ -116,8 +126,8 @@ esac
             write_private(&d.join("stock.hex"), b":0400000001020304F2\n:00000001FF\n").unwrap();
             names.push("stock.hex");
         }
-        make_manifest(&d, &names).unwrap();
-        verify_manifest(&d).unwrap();
+        make_manifest(&d, xl(), &names).unwrap();
+        verify_manifest(&d, xl()).unwrap();
         d
     }
 }
@@ -142,7 +152,7 @@ fn backup_only_reads_and_writes_a_verified_manifest() {
     assert_eq!(kinds[1], "read-help");
     assert!(kinds[2..].iter().all(|k| k == "read"), "{kinds:?}");
     assert_eq!(kinds.len(), 2 + 6, "three regions, each read twice");
-    verify_manifest(&out).unwrap();
+    verify_manifest(&out, xl()).unwrap();
     assert_eq!(
         fs::read(out.join("lfs.bin")).unwrap(),
         pattern(LFS_SIZE / 4)
@@ -155,7 +165,7 @@ fn backup_only_reads_and_writes_a_verified_manifest() {
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    assert_eq!(leftovers.len(), 4, "{leftovers:?}");
+    assert_eq!(leftovers.len(), 5, "{leftovers:?}");
     assert_eq!(
         fs::metadata(&out).unwrap().permissions().mode() & 0o777,
         0o700
@@ -265,7 +275,7 @@ fn no_probe_command_runs_before_the_manifest_gate_passes() {
     let rig = Rig::new("gate");
     let bk = rig.backup_dir(true, true);
     // Without full.bin or stock.hex listed, those options are refused.
-    make_manifest(&bk, &["lfs.bin", "bond.bin"]).unwrap();
+    make_manifest(&bk, xl(), &["lfs.bin", "bond.bin"]).unwrap();
     assert!(err(restore(&rig.probe, &bk, 0)).contains("full.bin is not in the manifest"));
     assert!(
         err(recover(
@@ -286,7 +296,7 @@ fn no_probe_command_runs_before_the_manifest_gate_passes() {
         .contains("--stock-hex: stock.hex is not in the manifest")
     );
     // A changed byte, a missing manifest, a symlink: refused.
-    make_manifest(&bk, &["lfs.bin", "bond.bin", "full.bin"]).unwrap();
+    make_manifest(&bk, xl(), &["lfs.bin", "bond.bin", "full.bin"]).unwrap();
     let mut full = fs::read(bk.join("full.bin")).unwrap();
     full[1000] ^= 0xFF;
     fs::remove_file(bk.join("full.bin")).unwrap();
@@ -356,58 +366,72 @@ fn recover_stops_before_reset_when_lfs_reads_back_wrong() {
     assert!(!rig.kinds().contains(&"reset".to_owned()));
 }
 
-/// A 32-bit ARM ELF with one load segment of four bytes at `at`.
-fn elf(at: u32) -> Vec<u8> {
-    let mut e = Vec::new();
-    e.extend_from_slice(b"\x7fELF\x01\x01\x01\0\0\0\0\0\0\0\0\0");
-    for v in [2u16, 40] {
-        e.extend_from_slice(&v.to_le_bytes());
-    }
-    for v in [1u32, at | 1, 52, 0, 0] {
-        e.extend_from_slice(&v.to_le_bytes());
-    }
-    for v in [52u16, 32, 1, 40, 0, 0] {
-        e.extend_from_slice(&v.to_le_bytes());
-    }
-    // p_type LOAD, offset 84, vaddr, paddr, filesz 4, memsz 4, flags RX, align 4
-    for v in [1u32, 84, at, at, 4, 4, 5, 4] {
-        e.extend_from_slice(&v.to_le_bytes());
-    }
-    e.extend_from_slice(&[1, 2, 3, 4]);
-    e
+/// Writes `board.txt` with `text` into `bk` and lists it in a new manifest.
+fn with_board_file(bk: &Path, text: &str) {
+    let _ = fs::remove_file(bk.join(BOARD_FILE));
+    write_private(&bk.join(BOARD_FILE), text.as_bytes()).unwrap();
+    let _ = fs::remove_file(bk.join(MANIFEST));
+    make_manifest(bk, xl(), &["lfs.bin", "bond.bin", "full.bin", BOARD_FILE]).unwrap();
 }
 
 #[test]
-fn flash_guards_downloads_clears_the_marker_and_checks_attach() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let rig = Rig::new("flash");
-    let img = rig.dir.join("app.elf");
-    fs::write(&img, elf(0x1000)).unwrap();
-    flash(&rig.probe, root, &FlashTarget::Elf(img.clone()), 0).unwrap();
+fn backup_writes_board_txt_and_lists_it() {
+    let rig = Rig::new("board-written");
+    let out = rig.dir.join("out");
+    backup(&rig.probe, &out, true).unwrap();
     assert_eq!(
-        rig.kinds(),
-        ["list", "download", "write", "write", "reset", "read"]
+        fs::read_to_string(out.join(BOARD_FILE)).unwrap(),
+        "format=1\nboard=xiao-nrf54l15\nchip=nRF54L15\nsource=xtask backup\n"
     );
-    let c = rig.calls();
-    assert!(!c[1].iter().any(|a| a == "--binary-format"));
-    assert!(c[1].contains(&"--verify".to_owned()));
-    assert_eq!(rig.downloaded("image.elf"), fs::read(&img).unwrap());
-    assert!(c.iter().all(|c| c[0] != "erase"));
-    assert_eq!(c[2][6..], ["b32", "0x5010E504", "0"]);
-    assert_eq!(c[3][6..], ["b32", "0x20039FEC", "0"]);
+    let crc = fs::read_to_string(out.join(MANIFEST)).unwrap();
+    assert!(crc.lines().any(|l| l.ends_with(" board.txt")), "{crc}");
+    // The backup it wrote restores.
+    restore(&rig.probe, &out, 0).unwrap();
 }
 
 #[test]
-fn flash_refuses_an_elf_outside_the_app_window_before_any_probe_command() {
+fn restore_and_recover_refuse_a_backup_for_another_board() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let rig = Rig::new("flash-bad");
-    for at in [0x14A000, 0x00FF_D000] {
-        let img = rig.dir.join("bad.elf");
-        fs::write(&img, elf(at)).unwrap();
-        let e = err(flash(&rig.probe, root, &FlashTarget::Elf(img), 0));
-        assert!(e.contains("elf-guard refused"), "{e}");
+    let rig = Rig::new("board-mismatch");
+    let bk = rig.backup_dir(true, false);
+    for text in [
+        "format=1\nboard=heltec-t1\nchip=nRF54L15\nsource=x\n",
+        "format=1\nboard=xiao-nrf54l15\nchip=nRF52840\nsource=x\n",
+    ] {
+        with_board_file(&bk, text);
+        assert!(err(restore(&rig.probe, &bk, 0)).contains("refusing"));
+        assert!(err(recover(&rig.probe, root, &bk, RecoverImage::None)).contains("refusing"));
     }
-    let missing = rig.dir.join("none.elf");
-    assert!(err(flash(&rig.probe, root, &FlashTarget::Elf(missing), 0)).contains("no such file"));
-    assert!(rig.calls().is_empty());
+    // Malformed, repeated, unknown, and unsupported-format files are refused as well.
+    for text in [
+        "format=2\nboard=xiao-nrf54l15\nchip=nRF54L15\nsource=x\n",
+        "format=1\nboard=xiao-nrf54l15\nchip=nRF54L15\n",
+        "format=1\nformat=1\nboard=xiao-nrf54l15\nchip=nRF54L15\nsource=x\n",
+        "format=1\nboard=xiao-nrf54l15\nchip=nRF54L15\nsource=x\nextra=1\n",
+        "garbage\n",
+    ] {
+        with_board_file(&bk, text);
+        assert!(restore(&rig.probe, &bk, 0).is_err(), "{text}");
+    }
+    assert!(rig.calls().is_empty(), "the stub was never run");
+    // A board.txt the manifest does not list is not trusted.
+    let legacy = rig.dir.join("unlisted");
+    fs::create_dir_all(&legacy).unwrap();
+    write_private(&legacy.join("lfs.bin"), &pattern(LFS_SIZE / 4)).unwrap();
+    make_manifest(&legacy, xl(), &["lfs.bin"]).unwrap();
+    write_private(&legacy.join(BOARD_FILE), board_text(xl()).as_bytes()).unwrap();
+    assert!(
+        err(recover(&rig.probe, root, &legacy, RecoverImage::None)).contains("not in the manifest")
+    );
+}
+
+#[test]
+fn a_backup_without_board_txt_is_a_legacy_xiao54_backup() {
+    let rig = Rig::new("board-legacy");
+    let bk = rig.backup_dir(true, false);
+    assert!(!bk.join(BOARD_FILE).exists());
+    restore(&rig.probe, &bk, 0).unwrap();
+    // A matching board.txt is accepted too.
+    with_board_file(&bk, &board_text(xl()));
+    restore(&rig.probe, &bk, 0).unwrap();
 }

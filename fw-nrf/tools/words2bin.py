@@ -14,7 +14,7 @@ with mode 600 (it may hold private keys); the CRC32 of the image is printed on s
 lowercase hex digits.
 
 The second form checks `DIR/.crc` (lines `<sha256 hex> <size> <name>`) against the files in DIR.
-Only lfs.bin, bond.bin, full.bin and stock.hex may be listed; lfs.bin is required; lfs.bin,
+Only lfs.bin, bond.bin, full.bin, stock.hex and board.txt may be listed; lfs.bin is required; lfs.bin,
 bond.bin and full.bin must have exactly their window sizes (so a restore can never reach UICR).
 Files are opened without following symlinks and must be regular files. The third form writes the
 manifest from the named files (mode 600). Exit status: 0 ok, 1 failed check or bad input,
@@ -34,7 +34,7 @@ MANIFEST = ".crc"
 REQUIRED = "lfs.bin"
 # name -> exact size (None: any). Sizes are the RRAM windows: /lfs 0x14E000+0x17000, bond store
 # 0x14A000+0x4000, full dump 0x0..0x165000.
-KNOWN = {"lfs.bin": 0x17000, "bond.bin": 0x4000, "full.bin": 0x165000, "stock.hex": None}
+KNOWN = {"lfs.bin": 0x17000, "bond.bin": 0x4000, "full.bin": 0x165000, "stock.hex": None, "board.txt": None}
 
 
 class ToolError(Exception):

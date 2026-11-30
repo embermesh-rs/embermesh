@@ -11,10 +11,10 @@ usage: cargo xtask <command>
             [--target-kib N] [--fail-kib N]
   list
   flash <board> <role> [--dev] [--serial <SERIAL>]
-  nrf54 backup <dir>
-  nrf54 flash <elf> | <board> <role> [--dev]
-  nrf54 restore <backup-dir>
-  nrf54 recover --backup <dir> [--restore-full | --stock-hex]
+  backup <board> [--serial <SERIAL>] <dir>
+  restore <board> [--serial <SERIAL>] <dir> [--app backup|none|<role> | --image <file>]
+          [--data-only] [--safety-backup <dir>]
+  recover <board> [--serial <SERIAL>] <dir> [--restore-full | --stock-hex]
 
 boards: xiao-nrf52840 (xiao), heltec-t1 (t1), rak3401-1w (rak), lilygo-techo (techo),
         xiao-nrf54l15 (xiao54)
@@ -27,9 +27,10 @@ hang-test; a companion also keeps its logs at DEBUG, as with VERBOSE=1).
 Environment: ONLY=\"bin ...\" (build all), VERBOSE=1, UF2CONV=<path>, SOURCE_DATE_EPOCH.
 flash: nRF52840 boards need --serial; for the nRF54L15 --serial is an optional probe selector
 VID:PID:SERIAL.
-nrf54: SWD tools for the nRF54L15 (ports of fw-nrf/tools/nrf54-*.sh). The probe is NRF54_PROBE
-(VID:PID:SERIAL). `recover` erases the whole chip, so run `backup` first; `restore` puts the
-backup's full.bin back without an erase.";
+backup, restore, recover: only the nRF54L15 (xiao54) works so far; the other boards say
+`not implemented yet`. For xiao54, --serial is the probe selector VID:PID:SERIAL (default:
+NRF54_PROBE). `recover` erases the whole chip, so run `backup` first; `restore` puts the
+backup's full.bin back without an erase and takes none of the options in [].";
 
 /// A parsed command line.
 #[derive(Debug, PartialEq, Eq)]
@@ -40,8 +41,8 @@ pub enum Command {
     List,
     /// Flash one image.
     Flash(FlashArgs),
-    /// Back up, flash, restore or recover an nRF54L15 over SWD.
-    Nrf54(crate::nrf54::args::Nrf54Command),
+    /// Back up, restore or recover a board.
+    Backup(crate::backup::args::BackupCommand),
     /// Print usage.
     Help,
 }
@@ -118,7 +119,9 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
         },
         "build" => parse_build(it),
         "flash" => parse_flash(it),
-        "nrf54" => crate::nrf54::args::parse(it).map(Command::Nrf54),
+        sub @ ("backup" | "restore" | "recover") => {
+            crate::backup::args::parse(sub, it).map(Command::Backup)
+        }
         other => Err(format!("unknown command `{other}`")),
     }
 }
@@ -224,6 +227,20 @@ mod tests {
     fn list_takes_nothing() {
         assert_eq!(p("list"), Ok(Command::List));
         assert!(p("list x").is_err());
+    }
+
+    #[test]
+    fn backup_restore_recover_are_top_level_and_nrf54_is_gone() {
+        for s in [
+            "backup xiao54 d",
+            "backup xiao54 --serial 2886:0066:0123ABCD d",
+            "restore rak d --serial 0123456789ABCDEF",
+            "recover xiao54 d --stock-hex",
+        ] {
+            assert!(matches!(p(s), Ok(Command::Backup(_))), "{s}");
+        }
+        assert!(p("backup").unwrap_err().starts_with("usage:"));
+        assert!(p("nrf54 backup d").unwrap_err().contains("unknown command"));
     }
 
     #[test]

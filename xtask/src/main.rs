@@ -3,11 +3,11 @@
 //! This program runs on the stable host toolchain. It starts cargo inside `fw-nrf`, where
 //! `rust-toolchain.toml` selects the pinned nightly. The board and role table is in [`table`].
 
+mod backup;
 mod cli;
 mod elf;
 mod flash;
 mod image;
-mod nrf54;
 mod table;
 
 use std::fmt;
@@ -212,7 +212,7 @@ fn dispatch() -> Result<()> {
         cli::Command::List => write_text(std::io::stdout().lock(), &list_text())?,
         cli::Command::Build(args) => build(&args)?,
         cli::Command::Flash(args) => flash::flash(&root(), &args)?,
-        cli::Command::Nrf54(cmd) => nrf54::run(&root(), &cmd)?,
+        cli::Command::Backup(cmd) => backup::run(&root(), &cmd)?,
     }
     Ok(())
 }

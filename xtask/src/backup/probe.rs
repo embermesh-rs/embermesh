@@ -13,8 +13,6 @@ use std::time::{Duration, Instant};
 use crate::flash::valid_probe;
 use crate::{Error, Result};
 
-/// The chip name probe-rs knows.
-pub const CHIP: &str = "nRF54L15";
 /// The maintainers' test probe (as in `nrf54-common.sh`); override with `NRF54_PROBE`.
 pub const DEFAULT_PROBE: &str = "2886:0066:69C403A1";
 
@@ -88,8 +86,6 @@ pub fn program_from(test: Option<&str>, probe_rs: Option<&OsStr>) -> OsString {
 /// How a download reads its file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
-    /// ELF (the default).
-    Elf,
     /// Intel HEX.
     Hex,
     /// Raw binary at a base address.
@@ -101,15 +97,20 @@ pub enum Format {
 pub struct Probe {
     program: OsString,
     selector: String,
+    /// The chip name probe-rs knows.
+    chip: &'static str,
 }
 
 impl Probe {
-    /// A probe from the environment: `NRF54_PROBE`, `NRF54_TEST` and `PROBE_RS`.
-    pub fn from_env() -> Result<Probe> {
+    /// A probe for `chip` from the environment: `serial` (the selector from the command line)
+    /// wins over `NRF54_PROBE`, which wins over the default; `NRF54_TEST` and `PROBE_RS` choose
+    /// the program.
+    pub fn from_env(chip: &'static str, serial: Option<&str>) -> Result<Probe> {
         let var = |k| std::env::var_os(k);
-        let selector = match var("NRF54_PROBE") {
-            None => selector_from(None)?,
-            Some(v) => selector_from(Some(v.to_str().unwrap_or("")))?,
+        let selector = match (serial, var("NRF54_PROBE")) {
+            (Some(s), _) => selector_from(Some(s))?,
+            (None, None) => selector_from(None)?,
+            (None, Some(v)) => selector_from(Some(v.to_str().unwrap_or("")))?,
         };
         let test = var("NRF54_TEST");
         Ok(Probe {
@@ -118,15 +119,17 @@ impl Probe {
                 var("PROBE_RS").as_deref(),
             ),
             selector,
+            chip,
         })
     }
 
-    /// A probe with a given program and selector.
+    /// A probe with a given program, selector and chip.
     #[cfg(test)]
-    pub fn new(program: impl Into<OsString>, selector: &str) -> Result<Probe> {
+    pub fn new(program: impl Into<OsString>, selector: &str, chip: &'static str) -> Result<Probe> {
         Ok(Probe {
             program: program.into(),
             selector: selector_from(Some(selector))?,
+            chip,
         })
     }
 
@@ -141,7 +144,7 @@ impl Probe {
         let mut a: Vec<OsString> = [
             sub,
             "--chip",
-            CHIP,
+            self.chip,
             "--probe",
             &self.selector,
             "--non-interactive",
@@ -194,7 +197,6 @@ impl Probe {
     pub fn download_args(&self, fmt: Format, file: &Path) -> Vec<OsString> {
         let mut extra: Vec<OsString> = Vec::new();
         match fmt {
-            Format::Elf => {}
             Format::Hex => extra.extend(["--binary-format".into(), "hex".into()]),
             Format::Bin(base) => extra.extend([
                 "--binary-format".into(),
@@ -362,7 +364,7 @@ mod tests {
 
     #[test]
     fn commands_are_pinned() {
-        let p = Probe::new("probe-rs", P).unwrap();
+        let p = Probe::new("probe-rs", P, "nRF54L15").unwrap();
         assert!(p.is_default_program());
         let a = p.args("reset", &[]);
         assert_eq!(
@@ -390,10 +392,12 @@ mod tests {
         );
         let h = p.download_args(Format::Hex, Path::new("s.hex"));
         assert_eq!(&h[6..], ["--binary-format", "hex", "--verify", "s.hex"]);
-        let e = p.download_args(Format::Elf, Path::new("i.elf"));
-        assert_eq!(&e[6..], ["--verify", "i.elf"]);
-        assert!(Probe::new("probe-rs", "nope").is_err());
-        assert!(!Probe::new("/x/stub", P).unwrap().is_default_program());
+        assert!(Probe::new("probe-rs", "nope", "nRF54L15").is_err());
+        assert!(
+            !Probe::new("/x/stub", P, "nRF54L15")
+                .unwrap()
+                .is_default_program()
+        );
     }
 
     #[test]
