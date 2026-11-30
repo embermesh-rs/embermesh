@@ -77,6 +77,20 @@ jobs:
       - name: Collect the files to publish
         run: .github/scripts/collect-assets.sh images fw-nrf/tools "$TAG" dist
 
+      # Tool images (*_maint.*) are built but published later as a separate tools bundle. The
+      # collect script lists the release files by name; this refuses one that slips into dist or SHA256SUMS.
+      - name: No tool images in the release
+        run: |
+          set -euo pipefail
+          if find dist -name '*_maint*' | grep -q .; then
+            echo "::error::maint tool images must not be published (found in dist)"
+            exit 1
+          fi
+          if grep -q '_maint' dist/SHA256SUMS; then
+            echo "::error::maint tool images must not be in SHA256SUMS"
+            exit 1
+          fi
+
       - name: Release notes
         run: .github/scripts/release-notes.sh "$TAG" > notes.md
 

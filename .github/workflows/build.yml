@@ -101,6 +101,8 @@ jobs:
             echo "::error::cargo xtask build all --p256-selftest reported size-gate warnings"
             exit 1
           fi
+      # Tool images (*_maint.*) are built above but not uploaded: they are published later as a
+      # separate tools bundle. The exclusion must come after the includes it removes from.
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: firmware-images
@@ -108,5 +110,6 @@ jobs:
             embermesh/fw-nrf/out/*.uf2
             embermesh/fw-nrf/out/xiao_nrf54l15_*.elf
             embermesh/fw-nrf/out/xiao_nrf54l15_*.hex
+            !embermesh/fw-nrf/out/*_maint.*
           if-no-files-found: error
           retention-days: ${{ inputs.retention-days }}
