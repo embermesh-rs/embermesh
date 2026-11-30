@@ -33,6 +33,8 @@ pub struct Tools {
 pub fn fw_command(program: &str, fw: &Path) -> Command {
     let mut c = fw_command_with_env(program, fw);
     c.env_remove("LIBCLANG_PATH").env_remove("CLANG_PATH");
+    // The OTA public key is for the fw-esp build only.
+    c.env_remove(crate::ota::PUBKEY_ENV);
     if let Some(path) = std::env::var_os("PATH") {
         c.env("PATH", without_esp_path(&path));
     }
@@ -53,6 +55,8 @@ fn fw_command_with_env(program: &str, fw: &Path) -> Command {
     ] {
         c.env_remove(v);
     }
+    // No build ever needs the OTA signing key; build scripts must not see it.
+    c.env_remove(crate::ota::SIGNING_KEY_ENV);
     c
 }
 
@@ -344,6 +348,7 @@ pub fn build(tools: &Tools, img: &Image, dev: bool, opts: &Options) -> Result<Bu
                 .arg(&tools.check_uf2)
                 .arg(out("uf2"))
                 .arg(format!("{:#x}", img.base)))?;
+            crate::dfu_pkg::write_for_image(img, &stem, &tools.out)?;
             Ok(Built { warned, row: None })
         }
         Chip::Nrf54l15 => {
@@ -404,6 +409,8 @@ pub struct EspTools {
     pub out: PathBuf,
     /// Variables to set on every command (`LIBCLANG_PATH`, `PATH`).
     env: Vec<(String, String)>,
+    /// The checked `EM_OTA_PUBKEY` (lowercase hex); `None` builds dev images.
+    ota_pubkey: Option<String>,
 }
 
 /// Whether `release` (the `release:` line of `rustc -vV`) is the pinned Xtensa Rust.
@@ -576,6 +583,7 @@ impl EspTools {
             out: fw.join("out"),
             fw,
             env,
+            ota_pubkey: crate::ota::pubkey_from_env()?,
         };
         let vv = capture(tools.command("rustc").arg("-vV")).map_err(|e| {
             Error::from(format!(
@@ -593,10 +601,20 @@ impl EspTools {
         Ok(tools)
     }
 
-    /// A command that runs in `fw-esp` under its toolchain, with the Espressif environment.
+    /// The checked OTA public key the images are built with; `None` for dev images.
+    pub fn ota_pubkey(&self) -> Option<&str> {
+        self.ota_pubkey.as_deref()
+    }
+
+    /// A command that runs in `fw-esp` under its toolchain, with the Espressif environment and
+    /// the checked OTA public key (an empty `EM_OTA_PUBKEY` is removed, not passed on).
     fn command(&self, program: &str) -> Command {
         let mut c = fw_command_with_env(program, &self.fw);
         c.envs(self.env.iter().map(|(k, v)| (k, v)));
+        match &self.ota_pubkey {
+            Some(k) => c.env(crate::ota::PUBKEY_ENV, k),
+            None => c.env_remove(crate::ota::PUBKEY_ENV),
+        };
         c
     }
 }
@@ -669,6 +687,7 @@ pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built>
     std::fs::copy(&elf_path, out(format!("{stem}.elf")))?;
     let save = |dest: PathBuf, merge: bool| -> Result<()> {
         let mut c = Command::new("espflash");
+        c.env_remove(crate::ota::SIGNING_KEY_ENV);
         c.args(["save-image", "--chip", "esp32s3", "--flash-size", size])
             .arg("--partition-table")
             .arg(&csv);
@@ -712,6 +731,7 @@ pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built>
         Gate::Ok => {}
     }
     save(out(format!("{stem}-merged.bin")), true)?;
+    crate::ota::write_for_image(img, &stem, &tools.out)?;
     Ok(Built { warned, row: None })
 }
 
@@ -937,10 +957,18 @@ mod tests {
     fn esp_features_and_partition_tables() {
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::Companion, false, false),
-            "esp32s3,quiet-logs"
+            "esp32s3,ota,quiet-logs"
         );
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::Repeater, false, false),
+            "esp32s3,ota,stack-logs,info-logs"
+        );
+        assert_eq!(
+            feats(Board::Rak3112, Role::RoomServer, false, false),
+            "esp32s3,ota,stack-logs,info-logs"
+        );
+        assert_eq!(
+            feats(Board::XiaoEsp32s3, Role::Sensor, false, false),
             "esp32s3,stack-logs,info-logs"
         );
         assert_eq!(
@@ -1058,5 +1086,34 @@ mod tests {
         let env: std::collections::HashMap<_, _> = c.get_envs().collect();
         assert_eq!(env.get(OsStr::new("LIBCLANG_PATH")), Some(&None));
         assert_eq!(env.get(OsStr::new("CLANG_PATH")), Some(&None));
+        // The OTA public key goes to fw-esp only; the signing key to no build.
+        assert_eq!(env.get(OsStr::new("EM_OTA_PUBKEY")), Some(&None));
+        assert_eq!(env.get(OsStr::new("EM_OTA_SIGNING_KEY")), Some(&None));
+    }
+
+    #[test]
+    fn the_esp_build_gets_only_the_checked_public_key() {
+        use std::ffi::OsStr;
+        let env_of = |ota_pubkey: Option<&str>| {
+            let t = EspTools {
+                fw: PathBuf::from("/x"),
+                out: PathBuf::from("/x/out"),
+                env: Vec::new(),
+                ota_pubkey: ota_pubkey.map(str::to_owned),
+            };
+            let c = t.command("cargo");
+            c.get_envs()
+                .map(|(k, v)| (k.to_owned(), v.map(OsStr::to_owned)))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let key = "ab".repeat(32);
+        let env = env_of(Some(&key));
+        assert_eq!(
+            env.get(OsStr::new("EM_OTA_PUBKEY")),
+            Some(&Some(key.clone().into()))
+        );
+        assert_eq!(env.get(OsStr::new("EM_OTA_SIGNING_KEY")), Some(&None));
+        let env = env_of(None);
+        assert_eq!(env.get(OsStr::new("EM_OTA_PUBKEY")), Some(&None));
     }
 }

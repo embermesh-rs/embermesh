@@ -43,13 +43,14 @@ impl Chip {
         }
     }
 
-    /// End of the application window (exclusive). On the ESP32-S3 it is the end of the smaller
-    /// `factory` partition (the XIAO's, 0x10000 + 0x1C6000), so a RAK3112 image is held to it too.
+    /// End of the application window (exclusive). On the ESP32-S3 an image must fit the smallest
+    /// OTA slot of either board (the XIAO's `ota_1`, 0x1BC000), so it is measured from the base
+    /// as 0x10000 + 0x1BC000, and a RAK3112 image is held to it too.
     pub const fn limit(self) -> u32 {
         match self {
             Chip::Nrf52840 => 0xD_0000,
             Chip::Nrf54l15 => 0x14_A000,
-            Chip::Esp32s3 => 0x1D_6000,
+            Chip::Esp32s3 => 0x1_0000 + 0x1B_C000,
         }
     }
 
@@ -63,12 +64,13 @@ impl Chip {
     }
 
     /// Image size in bytes above which the build fails. On the ESP32-S3 it is the size of the
-    /// `.bin` (flash from the application base), the `factory` partition.
+    /// `.bin` (flash from the application base) against the smallest OTA slot (the XIAO's
+    /// `ota_1`), so every image can be installed into either slot.
     pub const fn fail_bytes(self) -> u32 {
         match self {
             Chip::Nrf52840 => 640 * 1024,
             Chip::Nrf54l15 => self.limit(),
-            Chip::Esp32s3 => 0x1C_6000,
+            Chip::Esp32s3 => 0x1B_C000,
         }
     }
 }
@@ -114,6 +116,18 @@ impl Board {
             Board::Xiao54 => "xiao-nrf54l15",
             Board::XiaoEsp32s3 => "xiao-esp32s3",
             Board::Rak3112 => "rak3112",
+        }
+    }
+
+    /// Firmware ID of the SoftDevice the board's bootloader carries (`sd_req` of the legacy DFU
+    /// package); `None` for boards without a SoftDevice DFU path (nRF54 and ESP32-S3).
+    pub const fn sd_fwid(self) -> Option<u16> {
+        match self {
+            // s140 6.1.1
+            Board::Rak3401 | Board::HeltecT1 | Board::Techo => Some(0x00B6),
+            // s140 7.3.0
+            Board::Xiao => Some(0x0123),
+            Board::Xiao54 | Board::XiaoEsp32s3 | Board::Rak3112 => None,
         }
     }
 
@@ -244,12 +258,17 @@ pub enum Feature {
     Gps,
     /// On-target P-256 known-answer test.
     P256Selftest,
-    /// The WiFi station, TCP/IP, SNTP and TLS of `fw-esp` (the observer images).
+    /// The WiFi station, TCP/IP, SNTP and TLS of `fw-esp` (the observer images; implies `ota`
+    /// there).
     Wifi,
+    /// WiFi OTA updates of `fw-esp` through its hotspot (the companion, repeater and room-server
+    /// images).
+    Ota,
 }
 
 impl Feature {
-    /// The `fw-nrf` (or, for [`Feature::Wifi`], `fw-esp`) Cargo feature name.
+    /// The `fw-nrf` (or, for [`Feature::Wifi`] and [`Feature::Ota`], `fw-esp`) Cargo feature
+    /// name.
     pub const fn name(self) -> &'static str {
         match self {
             Feature::Qspi => "qspi",
@@ -258,6 +277,7 @@ impl Feature {
             Feature::Gps => "gps",
             Feature::P256Selftest => "p256-selftest",
             Feature::Wifi => "wifi",
+            Feature::Ota => "ota",
         }
     }
 }
@@ -325,17 +345,25 @@ const fn img(
 
 const XIAO_BASE: u32 = 0x27000;
 const S140V6_BASE: u32 = 0x26000;
-/// The `factory` partition of the ESP32-S3 tables.
+/// The `ota_0` partition of the ESP32-S3 tables (where a USB flash writes the image).
 const ESP_BASE: u32 = 0x10000;
-/// Warn target (KiB) of the ESP32-S3 companion: the first full build is 793 KiB, against ZephCore's
-/// XIAO ESP32-S3 images of about 778 KiB; the BLE controller and its heap dominate it.
-const ESP_COMPANION_TARGET: u32 = 800;
-/// Warn target (KiB) of the other ESP32-S3 roles: the first full builds are 284 to 419 KiB.
-const ESP_TARGET: u32 = 424;
-/// Warn target (KiB) of the ESP32-S3 observers: the first full builds are 1171 KiB (XIAO and
-/// RAK3112). The WiFi driver blobs, the TCP/IP stack and MbedTLS dominate them. ZephCore ships no
-/// XIAO ESP32-S3 observer; its companion there is about 778 KiB.
-const ESP_OBSERVER_TARGET: u32 = 1176;
+/// Warn target (KiB) of the ESP32-S3 companion: 1188 KiB with WiFi OTA (the first full build
+/// without it was 793 KiB). The BLE controller and the WiFi driver blobs with the TCP/IP stack
+/// (about 380 KiB, for the OTA hotspot) dominate it. ZephCore's XIAO ESP32-S3 companion, which
+/// updates over BLE (MCUmgr), is about 778 KiB.
+const ESP_COMPANION_TARGET: u32 = 1192;
+/// Warn target (KiB) of the ESP32-S3 repeater and room server: 866 to 868 KiB with WiFi OTA
+/// (the WiFi driver blobs and the TCP/IP stack add about 380 KiB, the OTA slot writer, the
+/// package and image-key checks and the hotspot's session key about 18 KiB). ZephCore's XIAO ESP32-S3 repeater with WiFi OTA is about 778 KiB.
+const ESP_OTA_TARGET: u32 = 872;
+/// Warn target (KiB) of the ESP32-S3 sensor and KISS modem (no WiFi): 298 to 434 KiB, the OTA
+/// boot check and confirmation (linked into every image) included.
+const ESP_TARGET: u32 = 436;
+/// Warn target (KiB) of the ESP32-S3 observers: 1241 KiB (XIAO and RAK3112), up from 1171 KiB
+/// with the OTA slot writer, the package and image-key checks and the upload page (with its
+/// start check, body split and drain). The WiFi driver blobs, the
+/// TCP/IP stack and MbedTLS dominate them. ZephCore ships no XIAO ESP32-S3 observer.
+const ESP_OBSERVER_TARGET: u32 = 1244;
 /// Whether the observer images go into the release assets. They are built and tested, but not
 /// released until they have passed the hardware tests and a 24 h soak.
 const OBSERVER_RELEASED: bool = false;
@@ -518,12 +546,12 @@ pub const IMAGES: [Image; 41] = [
         0,
         0,
     ),
-    // ESP32-S3, built in `fw-esp` (base 0x10000, the `factory` partition).
+    // ESP32-S3, built in `fw-esp` (base 0x10000, the `ota_0` partition).
     img(
         XiaoEsp32s3,
         Companion,
         "xiao_esp32s3_companion",
-        &[],
+        &[Feature::Ota],
         ESP_BASE,
         ESP_COMPANION_TARGET,
     ),
@@ -531,17 +559,17 @@ pub const IMAGES: [Image; 41] = [
         XiaoEsp32s3,
         Repeater,
         "xiao_esp32s3_repeater",
-        &[],
+        &[Feature::Ota],
         ESP_BASE,
-        ESP_TARGET,
+        ESP_OTA_TARGET,
     ),
     img(
         XiaoEsp32s3,
         RoomServer,
         "xiao_esp32s3_room_server",
-        &[],
+        &[Feature::Ota],
         ESP_BASE,
-        ESP_TARGET,
+        ESP_OTA_TARGET,
     ),
     img(
         XiaoEsp32s3,
@@ -571,17 +599,17 @@ pub const IMAGES: [Image; 41] = [
         Rak3112,
         Repeater,
         "rak3112_repeater",
-        &[],
+        &[Feature::Ota],
         ESP_BASE,
-        ESP_TARGET,
+        ESP_OTA_TARGET,
     ),
     img(
         Rak3112,
         RoomServer,
         "rak3112_room_server",
-        &[],
+        &[Feature::Ota],
         ESP_BASE,
-        ESP_TARGET,
+        ESP_OTA_TARGET,
     ),
     img(Rak3112, Sensor, "rak3112_sensor", &[], ESP_BASE, ESP_TARGET),
     img(Rak3112, Kiss, "rak3112_kiss", &[], ESP_BASE, ESP_TARGET),
@@ -705,7 +733,11 @@ mod tests {
                     assert_eq!(*f, Feature::P256Selftest, "{} has {f}", i.bin);
                 }
                 if i.chip == Chip::Esp32s3 {
-                    assert_eq!(*f, Feature::Wifi, "{} has {f}", i.bin);
+                    assert!(
+                        matches!(f, Feature::Wifi | Feature::Ota),
+                        "{} has {f}",
+                        i.bin
+                    );
                 }
                 if i.shipped {
                     assert_ne!(*f, Feature::P256Selftest, "{}", i.bin);
@@ -727,6 +759,15 @@ mod tests {
             if i.role == Role::Observer {
                 assert_eq!(i.chip, Chip::Esp32s3, "{}", i.bin);
             }
+            // WiFi OTA on the ESP32-S3 roles with a hotspot (the observer has it through
+            // `wifi`); the sensor and the KISS modem have none.
+            assert_eq!(
+                i.features.contains(&Feature::Ota),
+                i.chip == Chip::Esp32s3
+                    && matches!(i.role, Role::Companion | Role::Repeater | Role::RoomServer),
+                "{}",
+                i.bin
+            );
         }
     }
 
@@ -840,10 +881,10 @@ mod tests {
         assert_eq!(esp.len(), 11);
         for i in &esp {
             assert!(i.shipped && i.base == 0x10000, "{}", i.bin);
-            let want: &[Feature] = if i.role == Role::Observer {
-                &[Feature::Wifi]
-            } else {
-                &[]
+            let want: &[Feature] = match i.role {
+                Role::Observer => &[Feature::Wifi],
+                Role::Companion | Role::Repeater | Role::RoomServer => &[Feature::Ota],
+                _ => &[],
             };
             assert_eq!(i.features, want, "{}", i.bin);
             assert_eq!(i.stem(false), i.bin);
@@ -889,6 +930,52 @@ mod tests {
         // `rak` stays the RAK3401.
         assert_eq!(Board::parse("rak"), Some(Board::Rak3401));
         assert_eq!(Chip::Esp32s3.limit() - 0x10000, Chip::Esp32s3.fail_bytes());
+    }
+
+    /// The ESP32-S3 size limit is the smallest OTA slot of the firmware's partition tables, and
+    /// the image base is `ota_0`, the slot a USB flash writes.
+    #[test]
+    fn the_esp_limit_is_the_smallest_ota_slot() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fw-esp/partitions");
+        let num = |s: &str| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).unwrap();
+        let mut smallest = u32::MAX;
+        for file in ["xiao_esp32s3.csv", "rak3112.csv"] {
+            let text = std::fs::read_to_string(dir.join(file)).unwrap();
+            let mut slots = 0;
+            for line in text.lines() {
+                let cols: Vec<&str> = line.split('#').next().unwrap().split(',').collect();
+                if cols.len() == 5 && cols[1].trim() == "app" {
+                    let (sub, off, len) = (cols[2].trim(), num(cols[3]), num(cols[4]));
+                    assert!(sub == "ota_0" || sub == "ota_1", "{file}: {line}");
+                    if sub == "ota_0" {
+                        assert_eq!(off, ESP_BASE, "{file}");
+                    }
+                    smallest = smallest.min(len);
+                    slots += 1;
+                }
+            }
+            assert_eq!(slots, 2, "{file}");
+        }
+        assert_eq!(Chip::Esp32s3.fail_bytes(), smallest);
+        assert_eq!(Chip::Esp32s3.fail_bytes(), 0x1B_C000);
+        assert!(
+            IMAGES
+                .iter()
+                .filter(|i| i.chip == Chip::Esp32s3)
+                .all(|i| i.base == ESP_BASE && i.target_kib * 1024 < smallest)
+        );
+    }
+
+    #[test]
+    fn only_nrf52_boards_have_a_softdevice_id() {
+        for b in Board::ALL {
+            let chip = IMAGES.iter().find(|i| i.board == b).unwrap().chip;
+            assert_eq!(b.sd_fwid().is_some(), chip == Chip::Nrf52840, "{b}");
+        }
+        assert_eq!(Board::Rak3401.sd_fwid(), Some(0x00B6));
+        assert_eq!(Board::HeltecT1.sd_fwid(), Some(0x00B6));
+        assert_eq!(Board::Techo.sd_fwid(), Some(0x00B6));
+        assert_eq!(Board::Xiao.sd_fwid(), Some(0x0123));
     }
 
     #[test]

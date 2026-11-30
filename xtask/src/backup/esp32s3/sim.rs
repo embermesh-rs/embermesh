@@ -6,7 +6,9 @@ use std::cell::{RefCell, RefMut};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::espflash::{ChipInfo, EspTool, check_erase_window, check_in_flash, flash_size_arg};
+use super::espflash::{
+    ChipInfo, EspTool, check_erase_window, check_in_flash, check_otadata_window, flash_size_arg,
+};
 use crate::backup::layout::{ESP32S3, Layout};
 use crate::backup::manifest::MANIFEST;
 use crate::{Error, Result};
@@ -19,6 +21,7 @@ pub enum Call {
     Write(u32, u32),
     EraseFlash,
     EraseRegion(u32, u32),
+    EraseOtadata(u32, u32),
     FlashElf,
     Reset,
 }
@@ -43,6 +46,10 @@ pub struct State {
     pub flash_fails: bool,
     /// The reset fails.
     pub reset_fails: bool,
+    /// The otadata erase fails (and erases nothing).
+    pub otadata_erase_fails: bool,
+    /// The otadata erase reports success and erases nothing.
+    pub otadata_erase_noop: bool,
     /// Run when the n-th read arrives; the read then fails as if the process were killed.
     pub on_read: Option<(usize, Box<dyn FnMut()>)>,
     reads: usize,
@@ -91,6 +98,8 @@ impl SimEsp {
             info_fails: false,
             flash_fails: false,
             reset_fails: false,
+            otadata_erase_fails: false,
+            otadata_erase_noop: false,
             on_read: None,
             reads: 0,
         }))
@@ -179,6 +188,19 @@ impl EspTool for SimEsp {
         let mut s = self.0.borrow_mut();
         check_erase_window(s.layout, addr, len)?;
         s.flash[addr as usize..(addr + len) as usize].fill(0xFF);
+        Ok(())
+    }
+
+    fn erase_otadata(&self, addr: u32, len: u32) -> Result<()> {
+        self.log(Call::EraseOtadata(addr, len));
+        let mut s = self.0.borrow_mut();
+        check_otadata_window(s.layout, addr, len)?;
+        if s.otadata_erase_fails {
+            return Err(Error::from("espflash erase-region: failed"));
+        }
+        if !s.otadata_erase_noop {
+            s.flash[addr as usize..(addr + len) as usize].fill(0xFF);
+        }
         Ok(())
     }
 

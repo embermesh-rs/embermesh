@@ -19,6 +19,8 @@ usage: cargo xtask <command>
           --clone-identity are nRF52840 and ESP32-S3 options)
   recover <board> [--serial <SERIAL>] <dir> [--restore-full | --stock-hex] [--clone-identity]
           (--clone-identity is an nRF52840 and ESP32-S3 option; --stock-hex is for xiao54)
+  sign <file.ota>... [--key-file <path> | --key-stdin]
+  ota-keygen <dir>
 
 boards: xiao-nrf52840 (xiao), heltec-t1 (t1), rak3401-1w (rak), lilygo-techo (techo),
         xiao-nrf54l15 (xiao54), xiao-esp32s3 (xiaos3), rak3112
@@ -27,6 +29,13 @@ roles:  companion repeater room-server sensor kiss observer maint bringup p256-s
 build writes fw-nrf/out/<bin>.{elf,bin,uf2} (nRF52840) or <bin>.{elf,hex} (nRF54L15), and
 fw-esp/out/<bin>.{elf,bin} and <bin>-merged.bin (ESP32-S3; needs the Espressif toolchain, see
 docs/building.md). The RAK3112 images are for development and test, not released.
+ESP32-S3 companion, repeater, room-server and observer builds also write fw-esp/out/<bin>.ota,
+an unsigned OTA package. EM_OTA_PUBKEY (64 hex digits) builds the OTA public key into the
+ESP32-S3 images (a release build); unset, they are dev builds that accept unsigned packages.
+sign signs .ota packages in place with --key-file <path> (mode 600, outside any git work tree)
+or --key-stdin (64 hex digits on standard input; what CI uses); EM_OTA_SIGNING_KEY, read when
+neither is given, is for CI only. It refuses dev images and images built for another key.
+ota-keygen writes a new signing key to <dir> (outside any git work tree) and prints its public key.
 --dev builds the nRF54L15 `-dev` variant (uart-companion, debug-awake, rtt,
 hang-test; a companion also keeps its logs at DEBUG, as with VERBOSE=1).
 --target-kib and --fail-kib replace the warn and fail size gates of every image built.
@@ -69,8 +78,21 @@ pub enum Command {
     FlashImage(FlashImageArgs),
     /// Back up, restore or recover a board.
     Backup(crate::backup::args::BackupCommand),
+    /// Sign ESP32-S3 OTA packages in place.
+    Sign(SignArgs),
+    /// Generate an OTA signing key in a directory.
+    OtaKeygen(std::path::PathBuf),
     /// Print usage.
     Help,
+}
+
+/// Arguments of `sign`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SignArgs {
+    /// The `.ota` packages, signed in place.
+    pub files: Vec<std::path::PathBuf>,
+    /// Where the signing key comes from.
+    pub key: crate::ota::KeySource,
 }
 
 /// What `build` was asked to build.
@@ -169,6 +191,19 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
         sub @ ("backup" | "restore" | "recover") => {
             crate::backup::args::parse(sub, it).map(Command::Backup)
         }
+        "sign" => parse_sign(it),
+        "ota-keygen" => {
+            let dir = it.next().ok_or("usage: ota-keygen <dir>")?;
+            if dir.starts_with('-') || dir.is_empty() {
+                return Err(
+                    "ota-keygen needs a directory name that does not start with '-'".into(),
+                );
+            }
+            match it.next() {
+                None => Ok(Command::OtaKeygen(dir.into())),
+                Some(a) => Err(format!("ota-keygen takes one directory, got also `{a}`")),
+            }
+        }
         other => Err(format!("unknown command `{other}`")),
     }
 }
@@ -236,6 +271,36 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         fail_kib,
         no_esp,
     }))
+}
+
+fn parse_sign(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
+    let (mut files, mut key_file, mut stdin) = (Vec::new(), None, false);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--key-stdin" => stdin = true,
+            "--key-file" => {
+                let k = it.next().ok_or("--key-file needs a path")?;
+                if k.starts_with('-') || k.is_empty() {
+                    return Err("--key-file needs a path that does not start with '-'".into());
+                }
+                if key_file.replace(k).is_some() {
+                    return Err("--key-file given twice".into());
+                }
+            }
+            s if s.starts_with('-') => return Err(format!("unknown option `{s}`")),
+            _ => files.push(std::path::PathBuf::from(a)),
+        }
+    }
+    if files.is_empty() {
+        return Err("usage: sign <file.ota>... [--key-file <path> | --key-stdin]".into());
+    }
+    let key = match (key_file, stdin) {
+        (Some(_), true) => return Err("--key-file and --key-stdin exclude each other".into()),
+        (Some(k), false) => crate::ota::KeySource::File(k.into()),
+        (None, true) => crate::ota::KeySource::Stdin,
+        (None, false) => crate::ota::KeySource::Env,
+    };
+    Ok(Command::Sign(SignArgs { files, key }))
 }
 
 fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
@@ -531,6 +596,55 @@ mod tests {
         assert!(p("flash rak kiss").unwrap_err().contains("no kiss"));
         assert!(p("flash rak bogus").unwrap_err().contains("unknown role"));
         assert!(p("flash rak companion --nope").is_err());
+    }
+
+    #[test]
+    fn sign_and_keygen() {
+        assert_eq!(
+            p("sign a.ota b.ota --key-file /k/key.hex"),
+            Ok(Command::Sign(SignArgs {
+                files: vec!["a.ota".into(), "b.ota".into()],
+                key: crate::ota::KeySource::File("/k/key.hex".into()),
+            }))
+        );
+        assert_eq!(
+            p("sign a.ota"),
+            Ok(Command::Sign(SignArgs {
+                files: vec!["a.ota".into()],
+                key: crate::ota::KeySource::Env,
+            }))
+        );
+        assert_eq!(
+            p("sign --key-stdin a.ota"),
+            Ok(Command::Sign(SignArgs {
+                files: vec!["a.ota".into()],
+                key: crate::ota::KeySource::Stdin,
+            }))
+        );
+        assert!(
+            p("sign a.ota --key-stdin --key-file k")
+                .unwrap_err()
+                .contains("exclude")
+        );
+        assert!(p("sign").unwrap_err().starts_with("usage:"));
+        assert!(p("sign --key-file k").unwrap_err().starts_with("usage:"));
+        assert!(
+            p("sign a.ota --key-file")
+                .unwrap_err()
+                .contains("needs a path")
+        );
+        assert!(p("sign a.ota --key-file -x").is_err());
+        assert!(
+            p("sign a.ota --key-file k --key-file j")
+                .unwrap_err()
+                .contains("twice")
+        );
+        assert!(p("sign a.ota --nope").unwrap_err().contains("--nope"));
+        assert!(p("sign -a.ota").is_err());
+        assert_eq!(p("ota-keygen /k"), Ok(Command::OtaKeygen("/k".into())));
+        assert!(p("ota-keygen").unwrap_err().starts_with("usage:"));
+        assert!(p("ota-keygen -d").is_err());
+        assert!(p("ota-keygen a b").is_err());
     }
 
     #[test]

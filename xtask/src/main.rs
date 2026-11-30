@@ -5,9 +5,11 @@
 
 mod backup;
 mod cli;
+mod dfu_pkg;
 mod elf;
 mod flash;
 mod image;
+mod ota;
 mod table;
 
 use std::fmt;
@@ -164,6 +166,15 @@ fn build(args: &BuildArgs) -> Result<()> {
         .then(|| Tools::locate(&root, std::env::var_os("UF2CONV").map(PathBuf::from)))
         .transpose()?;
     let esp = has(true).then(|| EspTools::locate(&root)).transpose()?;
+    if let Some(t) = &esp {
+        match t.ota_pubkey() {
+            Some(k) => println!("ESP32-S3 OTA public key ({}): {k}", ota::PUBKEY_ENV),
+            None => println!(
+                "{} is not set: the ESP32-S3 images are dev builds that accept unsigned OTA packages",
+                ota::PUBKEY_ENV
+            ),
+        }
+    }
     let (mut warned, mut rows) = (false, Vec::new());
     for (img, dev) in steps {
         let built = match (&nrf, &esp) {
@@ -262,6 +273,14 @@ fn dispatch() -> Result<()> {
             backup::flash_elf(&root(), a.board, &a.elf, a.serial.as_deref(), &esp)?;
         }
         cli::Command::Backup(cmd) => backup::run(&root(), &cmd)?,
+        cli::Command::Sign(a) => ota::sign_files(&a.files, &a.key)?,
+        cli::Command::OtaKeygen(dir) => {
+            let (path, public) = ota::keygen(&dir)?;
+            write_text(
+                std::io::stdout().lock(),
+                &format!("{}\n", ota::keygen_instructions(&path, &public)),
+            )?;
+        }
     }
     Ok(())
 }

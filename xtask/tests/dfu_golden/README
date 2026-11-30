@@ -1,0 +1,9 @@
+Reference output of adafruit-nrfutil 0.5.3.post16 (pipx install adafruit-nrfutil) for app.bin,
+1000 bytes where byte i is (i*7+3) mod 256.
+
+Run in this directory, then unzip the package; the members are app.dat and manifest.json:
+
+adafruit-nrfutil dfu genpkg --dev-type 0x0052 --sd-req 0x00B6 --application app.bin app.zip
+  -> rak.dat, rak.manifest.json
+adafruit-nrfutil dfu genpkg --dev-type 0x0052 --sd-req 0x0123 --application app.bin app.zip
+  -> xiao.dat, xiao.manifest.json

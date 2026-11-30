@@ -645,8 +645,62 @@ pub fn check_elf(board: Board, elf: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The `otadata` row of the partition CSV `text` as `(offset, size)`, or `None` for a table
+/// without OTA rows (one `factory` app). The window is the table's own, not a constant here.
+///
+/// # Errors
+///
+/// More than one `otadata` row, a row that is not `data, ota` with five columns and a numeric
+/// offset and size, or a window [`espflash::check_otadata_window`] refuses.
+fn otadata_window(l: &Layout, text: &str) -> Result<Option<(u32, u32)>> {
+    fn num(s: &str) -> Option<u32> {
+        match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            Some(h) => u32::from_str_radix(h, 16).ok(),
+            None => s.parse().ok(),
+        }
+    }
+    let mut found = None;
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+        if cols[0] != "otadata" {
+            continue;
+        }
+        let window = match cols[..] {
+            [_, "data", "ota", off, size] => num(off).zip(num(size)),
+            _ => None,
+        };
+        let (Some(window), None) = (window, found) else {
+            return Err(Error::from(
+                "the partition table has a repeated or malformed `otadata` row (want one `data, \
+                 ota, <offset>, <size>` row); refusing",
+            ));
+        };
+        found = Some(window);
+    }
+    if let Some((addr, len)) = found {
+        espflash::check_otadata_window(l, addr, len)?;
+    }
+    Ok(found)
+}
+
+/// Blanks `otadata` (every byte 0xFF) after the image was flashed, so the bootloader starts
+/// `ota_0`, where `espflash` wrote the image, whatever slot the node ran last or whatever an old
+/// image left in `otadata`; then reads it back. The chip stays in its ROM loader.
+fn blank_otadata(tool: &dyn EspTool, addr: u32, len: u32) -> Result<()> {
+    let scratch = PrivateDir::create_in(&std::env::temp_dir(), "xtask-esp32s3-")?;
+    tool.erase_otadata(addr, len)?;
+    let back = read_window(tool, scratch.path(), "otadata", addr, len)?;
+    if back.iter().any(|b| *b != 0xFF) {
+        return Err(Error::from("otadata is not blank after the erase"));
+    }
+    eprintln!("otadata: blanked ({len:#x} bytes at {addr:#x})");
+    Ok(())
+}
+
 /// Flashes `elf` with the partition table `csv`: the checks, the foreign-image gate, the optional
-/// erase of the data windows, then `espflash flash`. See [`flash`].
+/// erase of the data windows, then `espflash flash`, and, when the table has an `otadata` row,
+/// the blanking of `otadata` once the flash succeeded. See [`flash`].
 ///
 /// # Errors
 ///
@@ -672,8 +726,10 @@ pub fn flash_with(
     let size_arg = espflash::flash_size_arg(l)?;
     // The table that is flashed must be the one the layout (and so backup and restore) assumes.
     let text = read_regular_max(csv, TEXT_MAX)?;
-    check_csv(l, &String::from_utf8_lossy(&text))
-        .map_err(|e| Error::from(format!("{}: {e}", csv.display())))?;
+    let text = String::from_utf8_lossy(&text);
+    check_csv(l, &text).map_err(|e| Error::from(format!("{}: {e}", csv.display())))?;
+    let otadata =
+        otadata_window(l, &text).map_err(|e| Error::from(format!("{}: {e}", csv.display())))?;
     check_target(tool, l, mac)?;
     let erased = contacting(tool, || {
         let scratch = match opts.backup {
@@ -736,6 +792,29 @@ pub fn flash_with(
         };
         reset_after(tool, e)
     })?;
+    // Only an image that is on the node gets here; a failed flash left otadata as it was. The
+    // flash left the chip in its ROM loader, so no slot has run since: blank otadata, then reset.
+    if let Some((addr, len)) = otadata {
+        blank_otadata(tool, addr, len).map_err(|e| {
+            reset_after(
+                tool,
+                Error::from(format!(
+                    "{e}. The image was flashed but otadata was not blanked, so the node may \
+                     start another slot or an older image: run the flash again"
+                )),
+            )
+        })?;
+    }
+    tool.hard_reset().map_err(|e| {
+        let blanked = if otadata.is_some() {
+            "otadata was blanked, but "
+        } else {
+            ""
+        };
+        Error::from(format!(
+            "{blanked}the reset failed ({e}): press the reset button"
+        ))
+    })?;
     eprintln!("flash ok");
     Ok(())
 }
@@ -762,8 +841,11 @@ pub fn flash(
     if !elf.is_file() {
         return Err(Error::from(format!("{} is not a file", elf.display())));
     }
+    // The tools run in a private working directory: hand them resolved, absolute paths.
     check_elf(board, elf)?;
+    let elf = &fs::canonicalize(elf).map_err(|e| Error::from(format!("{}: {e}", elf.display())))?;
     let csv = crate::image::partition_csv(&root.join("fw-esp"), board)?;
+    let csv = fs::canonicalize(&csv).map_err(|e| Error::from(format!("{}: {e}", csv.display())))?;
     let tool = Espflash::new(port_for(&mac)?, l)?;
     tool.check_version()?;
     install_signal_cleanup()?;
@@ -979,7 +1061,11 @@ mod tests {
             assert!(
                 !calls.iter().any(|c| matches!(
                     c,
-                    Call::Write(..) | Call::EraseFlash | Call::EraseRegion(..) | Call::FlashElf
+                    Call::Write(..)
+                        | Call::EraseFlash
+                        | Call::EraseRegion(..)
+                        | Call::EraseOtadata(..)
+                        | Call::FlashElf
                 )),
                 "{calls:?}"
             );
@@ -1441,11 +1527,33 @@ mod tests {
         t
     }
 
+    /// The partition table of the OTA firmware: otadata and two slots, as `fw-esp/partitions`.
     fn our_table(l: &Layout) -> Vec<u8> {
+        let (ba, bl) = window(l, "bond.bin").unwrap();
+        let (la, ll) = window(l, "lfs.bin").unwrap();
+        let (s0, s1) = if l.board == Board::Rak3112 {
+            ((0x10000, 0x7C_6000), (0x7E_0000, 0x7B_C000))
+        } else {
+            ((0x10000, 0x1C_6000), (0x1E_0000, 0x1B_C000))
+        };
+        table_of(&[
+            ("nvs", 0x9000, 0x4000),
+            ("otadata", 0xD000, 0x2000),
+            ("phy_init", 0xF000, 0x1000),
+            ("ota_0", s0.0, s0.1),
+            ("ota_1", s1.0, s1.1),
+            ("bonds", ba, bl),
+            ("lfs", la, ll),
+        ])
+    }
+
+    /// The partition table of a node flashed before the OTA tables: one `factory` app.
+    fn table_before_ota(l: &Layout) -> Vec<u8> {
         let (ba, bl) = window(l, "bond.bin").unwrap();
         let (la, ll) = window(l, "lfs.bin").unwrap();
         table_of(&[
             ("nvs", 0x9000, 0x6000),
+            ("phy_init", 0xF000, 0x1000),
             ("factory", 0x10000, 0x1C_6000),
             ("bonds", ba, bl),
             ("lfs", la, ll),
@@ -1456,6 +1564,9 @@ mod tests {
     fn the_table_check_compares_the_bond_and_lfs_rows() {
         for l in [&XIAO_S3, &RAK3112] {
             assert_eq!(check_table(l, &our_table(l)), TableVerdict::Ours);
+            // A node that still has the table before the OTA rows is ours too: only the bond
+            // store and /lfs rows are compared.
+            assert_eq!(check_table(l, &table_before_ota(l)), TableVerdict::Ours);
         }
         let foreign = |t: &[u8]| match check_table(&XIAO_S3, t) {
             TableVerdict::Foreign(why) => why,
@@ -1477,7 +1588,7 @@ mod tests {
         assert!(foreign(&table_of(&[("bonds", 0x39_C000, 0x4000)])).contains("no `lfs` row"));
         // A row's name must match exactly, and a table that ends early has no later rows.
         let mut t = our_table(&XIAO_S3);
-        t[2 * ENTRY_LEN + 12 + 5] = b'x';
+        t[5 * ENTRY_LEN + 12 + 5] = b'x';
         assert!(foreign(&t).contains("no `bonds` row"));
         let mut t = our_table(&XIAO_S3);
         t[ENTRY_LEN] = 0xEB;
@@ -1496,6 +1607,18 @@ mod tests {
         0x7F, b'E', b'L', b'F', 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 94, 0,
     ];
 
+    /// The partition CSV of the OTA firmware (`fw-esp/partitions/xiao_esp32s3.csv`).
+    const OTA_CSV: &str = "nvs,      data, nvs,       0x9000,   0x4000\n\
+                           otadata,  data, ota,       0xD000,   0x2000\n\
+                           phy_init, data, phy,       0xF000,   0x1000\n\
+                           ota_0,    app,  ota_0,     0x10000,  0x1C6000\n\
+                           ota_1,    app,  ota_1,     0x1E0000, 0x1BC000\n\
+                           bonds,    data, undefined, 0x39C000, 0x4000\n\
+                           lfs,      data, littlefs,  0x3A0000, 0x60000\n";
+    /// The partition CSV from before the OTA rows.
+    const FACTORY_CSV: &str =
+        "bonds, data, undefined, 0x39C000, 0x4000\nlfs, data, littlefs, 0x3A0000, 0x60000\n";
+
     fn flash_rig(tag: &str, with_table: bool) -> FlashRig {
         let rig = Rig::new(tag, &XIAO_S3, MAC);
         if !with_table {
@@ -1503,11 +1626,7 @@ mod tests {
         }
         let elf = rig.elf_in("xiao_esp32s3_repeater.elf");
         let csv = rig.dir("t.csv");
-        fs::write(
-            &csv,
-            "bonds, data, undefined, 0x39C000, 0x4000\nlfs, data, littlefs, 0x3A0000, 0x60000\n",
-        )
-        .unwrap();
+        fs::write(&csv, OTA_CSV).unwrap();
         FlashRig { rig, elf, csv }
     }
 
@@ -1530,12 +1649,246 @@ mod tests {
         let before = f.rig.flash();
         f.run(&FlashOpts::default()).unwrap();
         let calls = f.rig.sim.calls();
+        // The image is flashed first; only then is otadata erased, read back, and the board reset.
         assert_eq!(
             calls,
-            [Call::BoardInfo, Call::Read(0x8000, 0x1000), Call::FlashElf],
+            [
+                Call::BoardInfo,
+                Call::Read(0x8000, 0x1000),
+                Call::FlashElf,
+                Call::EraseOtadata(0xD000, 0x2000),
+                Call::Read(0xD000, 0x2000),
+                Call::Reset
+            ],
             "{calls:?}"
         );
+        // Nothing but otadata changed (the sim's flash_elf writes no image).
+        let after = f.rig.flash();
+        assert!(after[0xD000..0xF000].iter().all(|b| *b == 0xFF));
+        assert!(after[..0xD000] == before[..0xD000]);
+        assert!(after[0xF000..] == before[0xF000..]);
+    }
+
+    #[test]
+    fn flash_with_a_table_before_the_ota_rows_leaves_otadata_alone() {
+        let f = flash_rig("ffactory", true);
+        fs::write(&f.csv, FACTORY_CSV).unwrap();
+        let before = f.rig.flash();
+        f.run(&FlashOpts::default()).unwrap();
+        assert_eq!(
+            f.rig.sim.calls(),
+            [
+                Call::BoardInfo,
+                Call::Read(0x8000, 0x1000),
+                Call::FlashElf,
+                Call::Reset
+            ]
+        );
         assert!(f.rig.flash() == before);
+    }
+
+    #[test]
+    fn a_node_with_the_table_before_the_ota_rows_is_flashed_without_a_backup() {
+        // The old table counts as ours (bond and /lfs rows match), so no backup is needed.
+        let f = flash_rig("fold", true);
+        let old = table_before_ota(f.rig.l);
+        f.rig.sim.state().flash[0x8000..0x9000].copy_from_slice(&old);
+        f.run(&FlashOpts::default()).unwrap();
+        let calls = f.rig.sim.calls();
+        assert_eq!(
+            calls[2..],
+            [
+                Call::FlashElf,
+                Call::EraseOtadata(0xD000, 0x2000),
+                Call::Read(0xD000, 0x2000),
+                Call::Reset
+            ],
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn otadata_is_untouched_when_the_flash_fails() {
+        let f = flash_rig("fnoota", true);
+        f.rig.sim.state().flash_fails = true;
+        let before = f.rig.flash();
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(e.contains("espflash flash: failed"), "{e}");
+        let calls = f.rig.sim.calls();
+        assert!(
+            !calls.iter().any(|c| matches!(c, Call::EraseOtadata(..))),
+            "{calls:?}"
+        );
+        assert_eq!(calls.last(), Some(&Call::Reset));
+        assert!(f.rig.flash() == before);
+    }
+
+    #[test]
+    fn a_failed_otadata_erase_is_reported_with_the_state_it_leaves() {
+        let f = flash_rig("fotafail", true);
+        f.rig.sim.state().otadata_erase_fails = true;
+        let before = f.rig.flash();
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(e.contains("espflash erase-region: failed"), "{e}");
+        assert!(e.contains("otadata was not blanked"), "{e}");
+        assert!(e.contains("the board was reset"), "{e}");
+        assert_eq!(f.rig.sim.calls().last(), Some(&Call::Reset));
+        assert!(f.rig.flash() == before);
+        // A reset that fails too is reported with it.
+        f.rig.sim.state().reset_fails = true;
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(e.contains("otadata was not blanked"), "{e}");
+        assert!(e.contains("the reset failed"), "{e}");
+    }
+
+    #[test]
+    fn an_otadata_that_reads_back_non_blank_is_an_error() {
+        let f = flash_rig("fnoop", true);
+        f.rig.sim.state().otadata_erase_noop = true;
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(e.contains("otadata is not blank after the erase"), "{e}");
+        assert!(e.contains("otadata was not blanked"), "{e}");
+        assert_eq!(f.rig.sim.calls().last(), Some(&Call::Reset));
+    }
+
+    #[test]
+    fn a_failed_reset_after_blanking_says_otadata_was_blanked() {
+        let f = flash_rig("fblankreset", true);
+        f.rig.sim.state().reset_fails = true;
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(
+            e.contains("otadata was blanked, but the reset failed"),
+            "{e}"
+        );
+        assert!(f.rig.flash()[0xD000..0xF000].iter().all(|b| *b == 0xFF));
+    }
+
+    #[test]
+    fn otadata_is_blanked_after_the_erase_of_the_data_windows() {
+        let f = flash_rig("forder", true);
+        let mine = f.rig.backup("mine").unwrap();
+        f.rig.sim.state().calls.clear();
+        f.run(&FlashOpts {
+            erase_data: true,
+            backup: Some(&mine),
+        })
+        .unwrap();
+        let calls = f.rig.sim.calls();
+        let at = |c: Call| calls.iter().position(|x| *x == c).unwrap();
+        assert!(at(Call::EraseRegion(0x3A_0000, 0x6_0000)) < at(Call::FlashElf));
+        assert!(at(Call::FlashElf) < at(Call::EraseOtadata(0xD000, 0x2000)));
+        assert_eq!(calls.last(), Some(&Call::Reset));
+        // Neither the bond store nor /lfs is touched by the otadata erase: they were erased once.
+        let erases = calls
+            .iter()
+            .filter(|c| matches!(c, Call::EraseRegion(..) | Call::EraseOtadata(..)))
+            .count();
+        assert_eq!(erases, 3);
+    }
+
+    #[test]
+    fn the_otadata_window_comes_from_the_table_that_is_flashed() {
+        // A table that puts otadata elsewhere (inside the data area) is blanked there.
+        let f = flash_rig("fmoved", true);
+        fs::write(
+            &f.csv,
+            OTA_CSV.replace("0xD000,   0x2000", "0xB000,   0x2000"),
+        )
+        .unwrap();
+        f.run(&FlashOpts::default()).unwrap();
+        assert!(
+            f.rig
+                .sim
+                .calls()
+                .contains(&Call::EraseOtadata(0xB000, 0x2000))
+        );
+        let after = f.rig.flash();
+        assert!(after[0xB000..0xD000].iter().all(|b| *b == 0xFF));
+        assert!(after[0xD000..0xF000].iter().any(|b| *b != 0xFF));
+    }
+
+    #[test]
+    fn a_bad_otadata_row_is_refused_before_the_board_is_touched() {
+        let f = flash_rig("fbadota", true);
+        for bad in [
+            // twice
+            OTA_CSV.replace("phy_init,", "otadata, data, ota, 0xD000, 0x2000\nphy_init,"),
+            // not a data/ota row
+            OTA_CSV.replace("data, ota,       0xD000", "app,  ota,       0xD000"),
+            OTA_CSV.replace("0xD000,   0x2000", "0xD000"),
+            OTA_CSV.replace("0xD000,   0x2000", "0xD000,   big"),
+            // outside the data area below the slots
+            OTA_CSV.replace("0xD000,   0x2000", "0x10000,  0x2000"),
+            OTA_CSV.replace("0xD000,   0x2000", "0x8000,   0x2000"),
+            OTA_CSV.replace("0xD000,   0x2000", "0xE000,   0x3000"),
+            OTA_CSV.replace("0xD000,   0x2000", "0xD000,   0x1800"),
+            OTA_CSV.replace("0xD000,   0x2000", "0x39C000, 0x4000"),
+            OTA_CSV.replace("0xD000,   0x2000", "0xD000,   0"),
+        ] {
+            fs::write(&f.csv, &bad).unwrap();
+            let e = err(f.run(&FlashOpts::default()));
+            assert!(e.contains("otadata"), "{bad}: {e}");
+            assert!(f.rig.sim.calls().is_empty(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_otadata_row_parser_reads_both_boards_tables() {
+        let rak = "otadata, data, ota, 0xD000, 0x2000 # c\nota_0, app, ota_0, 0x10000, 0x7C6000\n";
+        for l in [&XIAO_S3, &RAK3112] {
+            assert_eq!(otadata_window(l, OTA_CSV).unwrap(), Some((0xD000, 0x2000)));
+            assert_eq!(otadata_window(l, rak).unwrap(), Some((0xD000, 0x2000)));
+            assert_eq!(otadata_window(l, FACTORY_CSV).unwrap(), None);
+            assert_eq!(otadata_window(l, "").unwrap(), None);
+        }
+        // Another name is not otadata.
+        assert_eq!(
+            otadata_window(&XIAO_S3, "otadata2, data, ota, 0xD000, 0x2000\n").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_restore_puts_otadata_back_as_it_was() {
+        for l in [&XIAO_S3, &RAK3112] {
+            let rig = Rig::new(&format!("otarestore-{}", l.board), l, MAC);
+            // A node that last ran ota_1: a meaningful otadata, not noise.
+            let mut ota = vec![0xFFu8; 0x2000];
+            ota[..4].copy_from_slice(&2u32.to_le_bytes());
+            ota[0x1000..0x1004].copy_from_slice(&1u32.to_le_bytes());
+            rig.sim.state().flash[0xD000..0xF000].copy_from_slice(&ota);
+            let table = our_table(l);
+            rig.sim.state().flash[0x8000..0x9000].copy_from_slice(&table);
+            let dir = rig.backup("b").unwrap();
+            let saved = rig.flash();
+            // The backup holds otadata and both slots.
+            let full = fs::read(dir.join("full.bin")).unwrap();
+            assert!(full[0xD000..0xF000] == ota[..]);
+            // Blank otadata as flash does, and let the app slots change.
+            rig.sim.erase_otadata(0xD000, 0x2000).unwrap();
+            rig.sim.state().flash[0x1E_0000..0x1E_1000].fill(0x55);
+            rig.restore(&dir, false, false, "S1").unwrap();
+            let now = rig.flash();
+            assert!(now[0xD000..0xF000] == ota[..], "{}", l.board);
+            assert!(now[0x1E_0000..0x1E_1000] == saved[0x1E_0000..0x1E_1000]);
+            assert!(now == saved);
+        }
+    }
+
+    #[test]
+    fn a_data_only_restore_leaves_otadata_alone() {
+        let rig = Rig::new("otadataonly", &XIAO_S3, MAC);
+        let dir = rig.backup("b").unwrap();
+        rig.sim.erase_otadata(0xD000, 0x2000).unwrap();
+        rig.sim.state().calls.clear();
+        rig.restore(&dir, true, false, "S1").unwrap();
+        assert!(rig.flash()[0xD000..0xF000].iter().all(|b| *b == 0xFF));
+        let calls = rig.sim.calls();
+        for c in &calls {
+            if let Call::Write(a, n) = c {
+                assert!(*a >= 0x39_C000 && a + n <= 0x40_0000, "{calls:?}");
+            }
+        }
     }
 
     #[test]
@@ -1567,7 +1920,7 @@ mod tests {
             backup: Some(&mine),
         })
         .unwrap();
-        assert_eq!(f.rig.sim.calls().last(), Some(&Call::FlashElf));
+        assert_eq!(f.rig.sim.calls().last(), Some(&Call::Reset));
     }
 
     #[test]
@@ -1589,7 +1942,10 @@ mod tests {
             backup: Some(&mine),
         })
         .unwrap();
-        let after = f.rig.flash();
+        let mut after = f.rig.flash();
+        // Apart from the data windows, only otadata changed: it is blank.
+        assert!(after[0xD000..0xF000].iter().all(|b| *b == 0xFF));
+        after[0xD000..0xF000].copy_from_slice(&before[0xD000..0xF000]);
         for name in ["bond.bin", "lfs.bin"] {
             let w = f.rig.win(name);
             assert!(after[w.clone()].iter().all(|b| *b == 0xFF), "{name}");
@@ -1607,7 +1963,7 @@ mod tests {
             "{calls:?}"
         );
         assert!(!calls.contains(&Call::EraseFlash));
-        assert_eq!(calls.last(), Some(&Call::FlashElf));
+        assert_eq!(calls.last(), Some(&Call::Reset));
     }
 
     #[test]
@@ -1906,8 +2262,13 @@ mod tests {
         t.read_flash(0x8000, 0x1000, &out).unwrap();
         t.write_bin(0x39_C000, &file).unwrap();
         t.erase_region(0x3A_0000, 0x6_0000).unwrap();
+        // Relative paths are handed over absolute: the tool runs in a directory of its own.
         t.flash_elf(Path::new("a.elf"), Path::new("t.csv"), "8mb")
             .unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let csv_abs = cwd.join("t.csv").display().to_string();
+        let elf_abs = cwd.join("a.elf").display().to_string();
+        t.erase_otadata(0xD000, 0x2000).unwrap();
         t.erase_flash().unwrap();
         t.hard_reset().unwrap();
         let text = fs::read_to_string(&log).unwrap();
@@ -1916,7 +2277,7 @@ mod tests {
             .filter(|r| !r.is_empty())
             .map(|r| r.lines().collect())
             .collect();
-        assert_eq!(runs.len(), 6);
+        assert_eq!(runs.len(), 7);
         let p = port.to_str().unwrap();
         let common = |sub: &'static str, after: &'static str| -> Vec<String> {
             [
@@ -1952,10 +2313,17 @@ mod tests {
             ]
             .concat(),
             [
-                common("flash", "hard-reset"),
-                ["--flash-size", "8mb", "--partition-table", "t.csv", "a.elf"]
+                common("flash", "no-reset"),
+                ["--flash-size", "8mb", "--partition-table"]
                     .map(String::from)
-                    .to_vec(),
+                    .into_iter()
+                    .chain([csv_abs.clone(), elf_abs.clone()])
+                    .collect(),
+            ]
+            .concat(),
+            [
+                common("erase-region", "no-reset"),
+                vec!["0xd000".into(), "0x2000".into()],
             ]
             .concat(),
             common("erase-flash", "no-reset"),

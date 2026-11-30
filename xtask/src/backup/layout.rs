@@ -342,8 +342,33 @@ mod tests {
         check_csv(l, text).unwrap();
     }
 
+    /// The OTA tables: otadata and two application slots, the bond and `/lfs` windows unchanged.
+    const XIAO_OTA_CSV: &str = "nvs,      data, nvs,       0x9000,   0x4000\n\
+                                otadata,  data, ota,       0xD000,   0x2000\n\
+                                phy_init, data, phy,       0xF000,   0x1000\n\
+                                ota_0,    app,  ota_0,     0x10000,  0x1C6000   # slot0\n\
+                                ota_1,    app,  ota_1,     0x1E0000, 0x1BC000\n\
+                                bonds,    data, undefined, 0x39C000, 0x4000\n\
+                                lfs,      data, littlefs,  0x3A0000, 0x60000\n";
+    const RAK_OTA_CSV: &str = "otadata, data, ota, 0xD000, 0x2000\n\
+                               ota_0, app, ota_0, 0x10000, 0x7C6000\n\
+                               ota_1, app, ota_1, 0x7E0000, 0x7BC000\n\
+                               bonds, data, undefined, 0xF9C000, 0x4000\n\
+                               lfs, data, littlefs, 0xFA0000, 0x60000\n";
+
     #[test]
     fn the_partition_csv_parser_reads_the_design_tables() {
+        check(&XIAO_S3, XIAO_OTA_CSV);
+        check(&RAK3112, RAK_OTA_CSV);
+        // Only the bond and /lfs rows are compared: the other board's table is refused.
+        assert!(check_csv(&RAK3112, XIAO_OTA_CSV).is_err());
+        assert!(check_csv(&XIAO_S3, RAK_OTA_CSV).is_err());
+    }
+
+    #[test]
+    fn the_table_before_ota_still_has_our_windows() {
+        // A node flashed before the OTA tables (one `factory` app) keeps the same bond and /lfs
+        // windows, so backup, restore and flash treat it as ours.
         let xiao = "nvs,      data, nvs,       0x9000,   0x6000\n\
                     phy_init, data, phy,       0xf000,   0x1000\n\
                     factory,  app,  factory,   0x10000,  0x1C6000   # slot0\n\
@@ -358,12 +383,75 @@ mod tests {
     }
 
     #[test]
+    fn full_backups_cover_otadata_and_both_slots() {
+        // full.bin is the whole flash, so it holds otadata and both slots; bond.bin and lfs.bin
+        // never reach into a slot.
+        for (l, csv) in [(&XIAO_S3, XIAO_OTA_CSV), (&RAK3112, RAK_OTA_CSV)] {
+            let full = l.file("full.bin").unwrap();
+            let end = full.addr + full.size.unwrap();
+            for line in csv.lines() {
+                let cols: Vec<&str> = line.split('#').next().unwrap().split(',').collect();
+                if cols.len() != 5 || !matches!(cols[0].trim(), "otadata" | "ota_0" | "ota_1") {
+                    continue;
+                }
+                let num = |s: &str| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16);
+                let (off, len) = (num(cols[3]).unwrap(), num(cols[4]).unwrap());
+                assert!(full.addr <= off && off + len <= end, "{line}");
+                for n in ["bond.bin", "lfs.bin"] {
+                    let f = l.file(n).unwrap();
+                    let (a, s) = (f.addr, f.size.unwrap());
+                    assert!(off + len <= a || a + s <= off, "{line} overlaps {n}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_layouts_match_the_firmware_partition_tables() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fw-esp/partitions");
         assert!(dir.is_dir(), "{} is missing", dir.display());
         for (l, file) in [(&XIAO_S3, "xiao_esp32s3.csv"), (&RAK3112, "rak3112.csv")] {
             let text = std::fs::read_to_string(dir.join(file)).unwrap();
             check(l, &text);
+        }
+    }
+
+    #[test]
+    fn the_firmware_tables_put_otadata_where_flash_may_blank_it() {
+        // `flash` blanks the `otadata` row of the table it flashes, if the row is inside the data
+        // area below the slots and does not touch the bond store or /lfs.
+        use super::super::esp32s3::espflash::OTADATA_AREA;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fw-esp/partitions");
+        for (l, file) in [(&XIAO_S3, "xiao_esp32s3.csv"), (&RAK3112, "rak3112.csv")] {
+            let text = std::fs::read_to_string(dir.join(file)).unwrap();
+            let row = |name: &str| -> (u32, u32) {
+                let line = text
+                    .lines()
+                    .map(|l| l.split('#').next().unwrap().trim())
+                    .find(|l| l.starts_with(name) && l[name.len()..].trim_start().starts_with(','))
+                    .unwrap_or_else(|| panic!("{file}: no {name} row"));
+                let c: Vec<&str> = line.split(',').map(str::trim).collect();
+                let num = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
+                (num(c[3]), num(c[4]))
+            };
+            let (off, len) = row("otadata");
+            assert!(
+                OTADATA_AREA.0 <= off && off + len <= OTADATA_AREA.1,
+                "{file}"
+            );
+            assert!(
+                off.is_multiple_of(0x1000) && len.is_multiple_of(0x1000),
+                "{file}"
+            );
+            assert_eq!(
+                row("ota_0").0,
+                OTADATA_AREA.1,
+                "{file}: ota_0 follows the data area"
+            );
+            for n in ["bond.bin", "lfs.bin"] {
+                let f = l.file(n).unwrap();
+                assert!(off + len <= f.addr, "{file}: otadata below {n}");
+            }
         }
     }
 

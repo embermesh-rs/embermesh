@@ -97,7 +97,19 @@ pub trait EspTool {
     ///
     /// The window is refused (see [`check_erase_window`]), or the erase fails.
     fn erase_region(&self, addr: u32, len: u32) -> Result<()>;
-    /// Flashes an ELF with the partition table `table` (what `espflash flash` does).
+    /// Erases the `otadata` partition at `addr`, `len` bytes, which the caller read from the
+    /// partition table it flashed: 4 KiB aligned and inside the data area between the partition
+    /// table and the first application slot (see [`check_otadata_window`]). It is a separate
+    /// operation so that [`erase_region`](EspTool::erase_region) stays limited to the bond store
+    /// and `/lfs`.
+    ///
+    /// # Errors
+    ///
+    /// The window is refused, or the erase fails.
+    fn erase_otadata(&self, addr: u32, len: u32) -> Result<()>;
+    /// Flashes an ELF with the partition table `table` (what `espflash flash` does), leaving the
+    /// chip in its ROM loader: no stale slot boots before the caller has blanked `otadata` and
+    /// called [`hard_reset`](EspTool::hard_reset).
     ///
     /// # Errors
     ///
@@ -280,6 +292,41 @@ pub fn check_erase_window(l: &Layout, addr: u32, len: u32) -> Result<()> {
         }
     }
     refuse("only the bond store and /lfs may be erased")
+}
+
+/// The part of the flash in which an `otadata` partition may be erased: from the end of the
+/// partition table (0x8000 + 0x1000) to the first application slot (0x10000, the first 64 KiB page
+/// after the bootloader area). The data partitions before the slots (`nvs`, `otadata`,
+/// `phy_init`) live here; the bootloader, the table and the apps do not.
+pub const OTADATA_AREA: (u32, u32) = (0x9000, 0x10000);
+
+/// Refuses an `otadata` erase that is not 4 KiB aligned, is empty, or is not inside
+/// [`OTADATA_AREA`]. The caller passes the window of the `otadata` row of the partition table it
+/// flashed (whose bond and `/lfs` rows `check_csv` holds to the layout), so the window is never a
+/// constant of this tool, only bounded by one.
+///
+/// # Errors
+///
+/// As said, or `l` is not an ESP32-S3 layout.
+pub fn check_otadata_window(l: &Layout, addr: u32, len: u32) -> Result<()> {
+    const SECTOR: u32 = 0x1000;
+    full_window(l)?;
+    let refuse = |why: &str| {
+        Err(Error::from(format!(
+            "otadata erase of {addr:#x} (+{len:#x}) refused: {why}"
+        )))
+    };
+    if len == 0 || !addr.is_multiple_of(SECTOR) || !len.is_multiple_of(SECTOR) {
+        return refuse("not whole 4 KiB sectors");
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return refuse("past the end of the address space");
+    };
+    let (lo, hi) = OTADATA_AREA;
+    if addr < lo || end > hi {
+        return refuse("not between the partition table and the first application slot");
+    }
+    Ok(())
 }
 
 /// The `--flash-size` value of `espflash` for the layout's flash.
@@ -666,7 +713,7 @@ impl Espflash {
     /// ROM loader and, except a reset or a flash, leaves the chip there, so the firmware does not
     /// run (and cannot change the flash) between two steps of one job.
     pub fn args(&self, sub: &str, extra: &[OsString]) -> Vec<OsString> {
-        let after = if matches!(sub, "reset" | "flash") {
+        let after = if sub == "reset" {
             "hard-reset"
         } else {
             "no-reset"
@@ -729,6 +776,14 @@ impl Espflash {
     }
 }
 
+/// A path as the tools take it: absolute, because they run in a private working directory of
+/// their own, where a relative path would name another file (or none). Not resolved further.
+fn absolute(p: &Path) -> OsString {
+    std::path::absolute(p)
+        .unwrap_or_else(|_| p.to_path_buf())
+        .into_os_string()
+}
+
 /// A number as `espflash` takes it.
 fn hex(n: u32) -> OsString {
     format!("{n:#x}").into()
@@ -748,7 +803,7 @@ impl EspTool for Espflash {
         }
         self.run(
             "read-flash",
-            &[hex(addr), hex(len), out.as_os_str().to_owned()],
+            &[hex(addr), hex(len), absolute(out)],
             limit::READ,
         )
     }
@@ -759,11 +814,7 @@ impl EspTool for Espflash {
             .len();
         let len = u32::try_from(len).map_err(|_| Error::from("file too large"))?;
         check_in_flash(self.layout, addr, len)?;
-        self.run(
-            "write-bin",
-            &[hex(addr), file.as_os_str().to_owned()],
-            limit::WRITE,
-        )
+        self.run("write-bin", &[hex(addr), absolute(file)], limit::WRITE)
     }
 
     fn erase_flash(&self) -> Result<()> {
@@ -775,9 +826,15 @@ impl EspTool for Espflash {
         self.run("erase-region", &[hex(addr), hex(len)], limit::ERASE)
     }
 
+    fn erase_otadata(&self, addr: u32, len: u32) -> Result<()> {
+        check_otadata_window(self.layout, addr, len)?;
+        self.run("erase-region", &[hex(addr), hex(len)], limit::ERASE)
+    }
+
     fn flash_elf(&self, elf: &Path, table: &Path, flash_size: &str) -> Result<()> {
         let want = flash_size_arg(self.layout)?;
-        // The flash ends with a reset: clear the bit first, while the chip is in the ROM loader.
+        // The flash does not reset the chip (the caller blanks otadata first, then resets): clear
+        // the bit while the chip is in the ROM loader, as the reset needs it clear.
         if flash_size != want {
             return Err(Error::from(format!(
                 "flash size {flash_size} is not {}'s {want}",
@@ -791,8 +848,8 @@ impl EspTool for Espflash {
                 "--flash-size".into(),
                 want.into(),
                 "--partition-table".into(),
-                table.as_os_str().to_owned(),
-                elf.as_os_str().to_owned(),
+                absolute(table),
+                absolute(elf),
             ],
             limit::WRITE,
         )
@@ -1119,6 +1176,33 @@ mod tests {
     }
 
     #[test]
+    fn otadata_erase_is_bounded_to_the_data_area_below_the_slots() {
+        for l in [&XIAO_S3, &RAK3112] {
+            assert!(check_otadata_window(l, 0xD000, 0x2000).is_ok());
+            assert!(check_otadata_window(l, 0xD000, 0x1000).is_ok());
+            for (a, n) in [
+                (0, 0x1000),           // the bootloader
+                (0x8000, 0x1000),      // the partition table
+                (0x8000, 0x2000),      // the table and the data after it
+                (0x10000, 0x1000),     // ota_0
+                (0xF000, 0x2000),      // reaches into ota_0
+                (0xD000, 0),           // empty
+                (0xD001, 0x1000),      // misaligned start
+                (0xD000, 0x800),       // misaligned length
+                (0xFFFF_F000, 0x2000), // wraps around
+                (0x39_C000, 0x4000),   // the bond store
+                (0x3A_0000, 0x1000),   // /lfs
+            ] {
+                let e = check_otadata_window(l, a, n).unwrap_err().to_string();
+                assert!(e.contains("refused"), "{a:#x}+{n:#x}: {e}");
+            }
+        }
+        assert!(check_otadata_window(layout(Board::Xiao54), 0xD000, 0x2000).is_err());
+        // The bond and /lfs erase does not accept the otadata window.
+        assert!(check_erase_window(&XIAO_S3, 0xD000, 0x2000).is_err());
+    }
+
+    #[test]
     fn the_real_tool_refuses_bad_windows_before_running_anything() {
         // The program does not exist: a call that got past the checks would fail to spawn.
         let port = std::env::temp_dir();
@@ -1127,6 +1211,15 @@ mod tests {
         assert!(e.contains("refused"), "{e}");
         let e = t.erase_region(0x3A_0000, 0x1000).unwrap_err().to_string();
         assert!(!e.contains("refused"), "{e}");
+        // The otadata erase has its own check; the bond and /lfs windows are not otadata.
+        let e = t.erase_otadata(0x8000, 0x1000).unwrap_err().to_string();
+        assert!(e.contains("refused"), "{e}");
+        let e = t.erase_otadata(0x3A_0000, 0x1000).unwrap_err().to_string();
+        assert!(e.contains("refused"), "{e}");
+        let e = t.erase_otadata(0xD000, 0x2000).unwrap_err().to_string();
+        assert!(!e.contains("refused"), "{e}");
+        let e = t.erase_region(0xD000, 0x2000).unwrap_err().to_string();
+        assert!(e.contains("refused"), "{e}");
         let e = t
             .read_flash(0x7F_F000, 0x2000, Path::new("/x"))
             .unwrap_err()
@@ -1164,7 +1257,7 @@ mod tests {
             assert_eq!(at("--chip"), Some("esp32s3"), "{sub}");
             assert_eq!(at("--port"), Some(port.to_str().unwrap()), "{sub}");
             assert!(s.contains(&"--non-interactive".to_owned()), "{sub}");
-            let after = if matches!(sub, "reset" | "flash") {
+            let after = if sub == "reset" {
                 "hard-reset"
             } else {
                 "no-reset"
