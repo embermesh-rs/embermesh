@@ -97,6 +97,10 @@ jobs:
         run: cargo fmt --check
       - name: clippy (bins)
         run: cargo clippy --locked --release --bins -- -D warnings
+      # The observer bins need the `wifi` feature (required-features), so the default clippy above
+      # does not check them.
+      - name: clippy (bins with wifi, for the observer images)
+        run: cargo clippy --locked --release --bins --features wifi -- -D warnings
       - name: Build every binary
         run: cargo build --locked --release
 
