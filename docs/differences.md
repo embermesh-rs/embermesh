@@ -291,8 +291,9 @@ you move a node.
 | Bridges (ESP-NOW, RS232) | Planned, low priority |
 | Companion WiFi | Not on any current board |
 | Packet log file | Planned: `log` commands reply but write nothing |
-| LR2021 radios and other chip families (LR1110, SX127x, STM32WL) | Not supported. LR2021 awaits board sources and hardware |
-| Boards beyond XIAO nRF52840, Heltec T1, RAK3401 1 W, LilyGo T-Echo, XIAO nRF54L15, XIAO ESP32-S3 and RAK3112 | Not supported |
+| LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests, a 24 h soak and the PRAM licence review pass. Other LR2021 boards and other chip families (LR1110, SX127x, STM32WL): not supported |
+| AB Labs XIAO LR2021 carrier | The board reports `AB Labs LLC Xiao-nrf54 LR2021` (the BLE model string is the same, ZephCore's differs). Transmit power is capped at 17 dBm (ZephCore's PA limit; `set tx` above it is clamped). No I2C. The radio interrupt reaches the chip through a hand wire from D8 to D0. The LED stays active low, as on the XIAO nRF54L15 (ZephCore's devicetree says active high). Flashed only with `cargo xtask ... xiao54lr --serial <probe>` |
+| Boards beyond XIAO nRF52840, Heltec T1, RAK3401 1 W, LilyGo T-Echo, XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3 and RAK3112 | Not supported |
 | Native Linux target | Out of scope |
 
 ## Status
