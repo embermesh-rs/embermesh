@@ -250,6 +250,7 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
             crate::backup::flash_elf(root, img.board, &elf, args.serial.as_deref(), &esp)
         }
         Chip::Nrf54l15 => {
+            crate::backup::require_probe_serial(img.board, args.serial.as_deref())?;
             let elf = out_dir.join(format!("{stem}.elf"));
             if !elf.is_file() {
                 return Err(Error::from(format!(
@@ -368,12 +369,45 @@ fn flash_uf2(root: &Path, uf2: &Path, base: u32, args: &FlashArgs) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::table::Board;
 
     fn set(items: &[&str]) -> BTreeMap<String, String> {
         items
             .iter()
             .map(|s| (s.to_string(), format!("/dev/serial/by-id/x_{s}-if00")))
             .collect()
+    }
+
+    #[test]
+    fn the_lr2021_carrier_is_not_flashed_without_a_serial() {
+        let args = |board, serial: Option<&str>| FlashArgs {
+            image: crate::table::find(board, crate::table::Role::Repeater).unwrap(),
+            dev: false,
+            serial: serial.map(String::from),
+            erase_data: false,
+            backup: None,
+        };
+        // Refused before the (missing) image is even looked for.
+        let e = flash(
+            Path::new("/nonexistent-root"),
+            &args(Board::Xiao54Lr2021, None),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("--serial") && e.contains("is required"), "{e}");
+        // With a serial it gets as far as the image; xiao54 never needed one.
+        for (board, serial) in [
+            (Board::Xiao54Lr2021, Some("2886:0066:0123ABCD")),
+            (Board::Xiao54, None),
+        ] {
+            let e = flash(Path::new("/nonexistent-root"), &args(board, serial))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains("not found; run `cargo xtask build"),
+                "{board}: {e}"
+            );
+        }
     }
 
     #[test]

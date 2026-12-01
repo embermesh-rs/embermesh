@@ -48,6 +48,12 @@ pub fn run(root: &Path, cmd: &BackupCommand) -> Result<()> {
 }
 
 fn run_nrf54(root: &Path, board: Board, cmd: &BackupCommand) -> Result<()> {
+    let serial = match cmd {
+        BackupCommand::Backup { serial, .. }
+        | BackupCommand::Restore { serial, .. }
+        | BackupCommand::Recover { serial, .. } => serial.as_deref(),
+    };
+    nrf54::require_serial(board, serial)?;
     if let BackupCommand::Restore { opts, .. } = cmd {
         check_restore_opts(board, opts)?;
     }
@@ -71,12 +77,22 @@ fn run_nrf54(root: &Path, board: Board, cmd: &BackupCommand) -> Result<()> {
     }
     safety::install_signal_cleanup()?;
     match cmd {
-        BackupCommand::Backup { serial, dir, .. } => nrf54::run_backup(serial.as_deref(), dir),
-        BackupCommand::Restore { serial, dir, .. } => nrf54::run_restore(serial.as_deref(), dir),
+        BackupCommand::Backup { serial, dir, .. } => {
+            nrf54::run_backup(board, serial.as_deref(), dir)
+        }
+        BackupCommand::Restore { serial, dir, .. } => {
+            nrf54::run_restore(board, serial.as_deref(), dir)
+        }
         BackupCommand::Recover {
             serial, dir, image, ..
-        } => nrf54::run_recover(root, serial.as_deref(), dir, *image),
+        } => nrf54::run_recover(root, board, serial.as_deref(), dir, *image),
     }
+}
+
+/// Refuses a missing `--serial` for an nRF54L15 board that has no default probe (the AB Labs
+/// XIAO LR2021 carrier); every other board passes.
+pub fn require_probe_serial(board: Board, serial: Option<&str>) -> Result<()> {
+    nrf54::require_serial(board, serial)
 }
 
 /// Flashes the ELF `elf` to `board` through its backend (`flash <board> --image <elf>`, and the
@@ -92,8 +108,9 @@ pub fn flash_elf(
     esp.check_board(board)?;
     match layout(board).chip {
         layout::NRF54L15 => {
+            nrf54::require_serial(board, serial)?;
             safety::install_signal_cleanup()?;
-            nrf54::run_flash(root, serial, elf)
+            nrf54::run_flash(root, board, serial, elf)
         }
         layout::ESP32S3 => esp32s3::flash(root, board, elf, serial, esp),
         _ => Err(Error::from(format!(
@@ -186,6 +203,52 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(e.contains("are for the ESP32-S3 boards"), "{board}: {e}");
+        }
+    }
+
+    #[test]
+    fn the_lr2021_carrier_requires_a_serial_and_never_uses_the_default_probe() {
+        for sub in ["backup", "restore", "recover"] {
+            let e = run(Path::new("/"), &cmd(sub, "xiao54lr"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains("--serial")
+                    && e.contains("is required")
+                    && e.contains("no default probe"),
+                "{sub}: {e}"
+            );
+            assert!(e.contains("ablabs-xiao-nrf54l15-lr2021"), "{sub}: {e}");
+        }
+        let e = flash_elf(
+            Path::new("/"),
+            Board::Xiao54Lr2021,
+            Path::new("a.elf"),
+            None,
+            &Default::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("--serial") && e.contains("is required"), "{e}");
+        // The xiao54's default probe is refused for the carrier, on every command.
+        let d = probe::DEFAULT_PROBE;
+        let e = flash_elf(
+            Path::new("/"),
+            Board::Xiao54Lr2021,
+            Path::new("a.elf"),
+            Some(d),
+            &Default::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("default probe of the xiao-nrf54l15"), "{e}");
+        for sub in ["backup", "restore", "recover"] {
+            let c = args::parse(sub, ["xiao54lr", "d", "--serial", d].map(String::from)).unwrap();
+            let e = run(Path::new("/"), &c).unwrap_err().to_string();
+            assert!(
+                e.contains("default probe of the xiao-nrf54l15"),
+                "{sub}: {e}"
+            );
         }
     }
 

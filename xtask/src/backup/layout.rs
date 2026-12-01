@@ -104,6 +104,13 @@ const XIAO54: Layout = Layout {
     implemented: true,
 };
 
+/// The AB Labs XIAO LR2021 carrier: the XIAO nRF54L15's RRAM layout (ZephCore's board uses the
+/// same `/lfs` window, so an in-place upgrade from it and a restore both work).
+const XIAO54_LR2021: Layout = Layout {
+    board: Board::Xiao54Lr2021,
+    ..XIAO54
+};
+
 const XIAO52: Layout = Layout {
     board: Board::Xiao,
     chip: NRF52840,
@@ -187,6 +194,7 @@ pub const fn layout(board: Board) -> &'static Layout {
         Board::Rak3401 => &RAK,
         Board::Techo => &TECHO,
         Board::Xiao54 => &XIAO54,
+        Board::Xiao54Lr2021 => &XIAO54_LR2021,
         Board::XiaoEsp32s3 => &XIAO_S3,
         Board::Rak3112 => &RAK3112,
     }
@@ -274,6 +282,19 @@ mod tests {
         // Nothing reaches UICR at 0x00FFD000.
         assert!(l.regions().all(|f| f.addr + f.size.unwrap() < 0x00FF_D000));
         assert!(l.implemented);
+    }
+
+    #[test]
+    fn the_lr2021_carrier_has_the_xiao54_windows_under_its_own_board() {
+        let (a, b) = (layout(Board::Xiao54), layout(Board::Xiao54Lr2021));
+        assert_eq!(b.board, Board::Xiao54Lr2021);
+        assert_eq!(
+            (a.chip, a.files, a.implemented),
+            (b.chip, b.files, b.implemented)
+        );
+        assert_eq!(b.chip, NRF54L15);
+        // board.txt of a backup names the carrier, not the XIAO.
+        assert_ne!(a.board, b.board);
     }
 
     #[test]

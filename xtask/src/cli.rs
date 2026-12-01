@@ -23,12 +23,13 @@ usage: cargo xtask <command>
   ota-keygen <dir>
 
 boards: xiao-nrf52840 (xiao), heltec-t1 (t1), rak3401-1w (rak), lilygo-techo (techo),
-        xiao-nrf54l15 (xiao54), xiao-esp32s3 (xiaos3), rak3112
+        xiao-nrf54l15 (xiao54), ablabs-xiao-nrf54l15-lr2021 (xiao54lr), xiao-esp32s3 (xiaos3),
+        rak3112
 roles:  companion repeater room-server sensor kiss observer maint bringup p256-selftest
 
 build writes fw-nrf/out/<bin>.{elf,bin,uf2} (nRF52840) or <bin>.{elf,hex} (nRF54L15), and
 fw-esp/out/<bin>.{elf,bin} and <bin>-merged.bin (ESP32-S3; needs the Espressif toolchain, see
-docs/building.md). The RAK3112 images are for development and test, not released.
+docs/building.md). The RAK3112 and xiao54lr images are for development and test, not released.
 ESP32-S3 companion, repeater, room-server and observer builds also write fw-esp/out/<bin>.ota,
 an unsigned OTA package. EM_OTA_PUBKEY (64 hex digits) builds the OTA public key into the
 ESP32-S3 images (a release build); unset, they are dev builds that accept unsigned packages.
@@ -43,12 +44,14 @@ hang-test; a companion also keeps its logs at DEBUG, as with VERBOSE=1).
 Environment: ONLY=\"bin ...\" (build all), VERBOSE=1, UF2CONV=<path>, SOURCE_DATE_EPOCH,
 EMBERMESH_ALLOW_NO_GIT=1.
 flash: nRF52840 boards need --serial; for the nRF54L15 --serial is an optional probe selector
-VID:PID:SERIAL; for the ESP32-S3 boards --serial is required, the board's MAC. An ESP32-S3
+VID:PID:SERIAL (required for xiao54lr: no default probe); for the ESP32-S3 boards --serial is required, the board's MAC. An ESP32-S3
 node that runs another image (no ESP-IDF partition table, or other bond and /lfs windows) is
 flashed only with --backup <dir>, a verified backup of that very node. --erase-data erases
 the bond store and /lfs first (also needs --backup).
 backup, restore, recover: the nRF54L15 (xiao54), the nRF52840 and the ESP32-S3 boards work.
-For xiao54, --serial is the probe selector VID:PID:SERIAL (default: NRF54_PROBE); on xiao54
+For xiao54, --serial is the probe selector VID:PID:SERIAL (default: NRF54_PROBE); xiao54lr
+(its LR2021 images differ from the default probe's SX1262 board) requires --serial, with no
+default probe; on xiao54 and xiao54lr
 `recover` erases the whole chip, so run `backup` first; `restore` puts the backup's full.bin
 back without an erase and takes none of the options in [].
 ESP32-S3: --serial is required, the board's MAC (AA:BB:CC:DD:EE:FF). backup reads the whole
@@ -382,6 +385,42 @@ mod tests {
     fn empty_and_help() {
         assert_eq!(p(""), Ok(Command::Help));
         assert_eq!(p("--help"), Ok(Command::Help));
+    }
+
+    #[test]
+    fn the_lr2021_carrier_parses_by_name_and_alias() {
+        for b in ["xiao54lr", "ablabs-xiao-nrf54l15-lr2021"] {
+            for (cmd, role, bin) in [
+                (
+                    "build",
+                    "companion",
+                    "ablabs_xiao_nrf54l15_lr2021_companion",
+                ),
+                ("flash", "repeater", "ablabs_xiao_nrf54l15_lr2021_repeater"),
+                ("build", "bringup", "bringup_nrf54_lr2021"),
+            ] {
+                let got = p(&format!("{cmd} {b} {role}")).unwrap();
+                let image = match got {
+                    Command::Build(BuildArgs {
+                        selection: Selection::One(i, false),
+                        ..
+                    }) => i,
+                    Command::Flash(FlashArgs {
+                        image,
+                        serial: None,
+                        ..
+                    }) => image,
+                    other => panic!("{other:?}"),
+                };
+                assert_eq!((image.board, image.bin), (Board::Xiao54Lr2021, bin));
+            }
+        }
+        // Roles it has no image for.
+        assert!(p("build xiao54lr kiss").is_err());
+        assert!(p("build xiao54lr sensor").is_err());
+        // Parsing does not supply a serial; the flash and backup commands refuse its absence.
+        assert!(p("backup xiao54lr d").is_ok());
+        assert!(p("backup xiao54lr --serial 2886:0066:0123ABCD d").is_ok());
     }
 
     #[test]
