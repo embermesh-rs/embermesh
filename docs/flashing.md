@@ -23,6 +23,10 @@ EmberMesh without a cable, see [ota.md](ota.md).
 - Do not erase the whole chip. The firmware keeps its identity, settings, contacts and BLE bonds in
   flash outside the app area, and a UF2 flash leaves them alone. A whole-chip erase loses them. On
   the ESP32-S3 boards only `recover` erases the whole flash.
+- Coming from MeshCore on a XIAO nRF52840? MeshCore's "format" UF2 does not reset an EmberMesh
+  node's BLE bond store (the bonds live outside what that UF2 touches). Before you pair a phone
+  that has forgotten the node, use the CLI `erase` (a factory reset: it formats `/lfs` and erases
+  the bonds) and remove the node on the phone as well.
 - Back up first. On nRF52840 boards see [backup, restore and recover](#nrf52840-backup-restore-and-recover);
   on the nRF54L15 see [Back up](#1-back-up); on the ESP32-S3 boards see
   [ESP32-S3 backup](#esp32-s3-backup-restore-and-recover).
