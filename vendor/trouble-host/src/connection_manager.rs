@@ -547,6 +547,21 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 storage.acl_send_locked = false;
                 storage.att_mtu = None;
                 storage.handle = handle;
+                // The address used over the air (the peer RPA when there is one) is kept apart
+                // from the identity: SMP f5/f6 must use the former, never the bond's identity.
+                #[cfg(feature = "security")]
+                {
+                    storage.peer_air_addr = resolvable_addrs
+                        .peer
+                        .map(|a| Address::new(AddrKind::RANDOM, a))
+                        // Only the low bit (public/random) enters f5/f6, whatever 0x02/0x03 the
+                        // controller reported (resolvable-or-public/random).
+                        .unwrap_or_else(|| Address::new(AddrKind::new(peer_addr.kind.as_raw() & 1), peer_addr.addr));
+                }
+                #[cfg(not(feature = "security"))]
+                {
+                    storage.peer_air_addr = peer_addr;
+                }
                 #[cfg(feature = "security")]
                 let identity = self
                     .security_manager
@@ -824,11 +839,8 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             } else if storage.security_level != SecurityLevel::NoEncryption {
                 return Ok(());
             }
-            storage
-                .resolvable_addrs
-                .peer
-                .map(|a| Address::new(AddrKind::RANDOM, a))
-                .unwrap_or(storage.peer_identity.addr)
+            // Same key the pairing state machine is created with (the over-the-air address).
+            storage.peer_air_addr
         };
 
         if !self.security_manager.is_pairing_in_progress(address) {
@@ -1044,7 +1056,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 if let Some(peer_address) = self.security_manager.peer_address() {
                     for (index, storage) in self.connections.borrow_mut().iter_mut().enumerate() {
                         if storage.state == ConnectionState::Connected
-                            && storage.peer_identity.match_address(&peer_address)
+                            && (storage.peer_air_addr == peer_address || storage.peer_identity.match_address(&peer_address))
                         {
                             storage.smp_timeout = true;
                             break;
@@ -1061,7 +1073,8 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                     .push(crate::host::ResolvingListUpdate::Add(identity));
                 // Update the connection's stored peer identity to reflect the identity
                 // address distributed during key exchange, which may differ from the
-                // address seen at connection time (e.g. a temporary RPA).
+                // address seen at connection time (e.g. a temporary RPA). The over-the-air
+                // address (`peer_air_addr`) is deliberately left alone: it keys the pairing state.
                 if let Some(mut connection) = self.connection_by_handle_mut(handle) {
                     connection.peer_identity = identity;
                 }
@@ -1186,6 +1199,9 @@ pub struct ConnectionStorage<P> {
     pub handle: ConnHandle,
     pub role: LeConnRole,
     pub peer_identity: Identity,
+    /// The peer address used over the air for this connection (the peer RPA if any, else the
+    /// reported address). Never replaced by a bond's identity; SMP f5/f6 and pairing-state keys use it.
+    pub peer_air_addr: Address,
     pub params: ConnParams,
     #[cfg(feature = "subrating")]
     pub subrating_params: Option<SubratingParams>,
@@ -1307,6 +1323,10 @@ impl<P> ConnectionStorage<P> {
                 },
                 #[cfg(feature = "security")]
                 irk: None,
+            },
+            peer_air_addr: Address {
+                kind: AddrKind::PUBLIC,
+                addr: BdAddr([0; 6]),
             },
             params: ConnParams::new(),
             #[cfg(feature = "subrating")]

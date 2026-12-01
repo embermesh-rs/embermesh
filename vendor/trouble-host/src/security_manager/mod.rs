@@ -125,18 +125,49 @@ impl SecurityManagerData {
     }
 }
 
+/// Whether `old` and `new` are the same peer: the same identity address, or the same IRK.
+///
+/// An IRK that merely resolves the new address (as `Identity::match_identity` allows) is not
+/// enough: a bond is replaced only by a peer that holds the same identity.
+fn same_bond_peer(old: &Identity, new: &Identity) -> bool {
+    old.addr == new.addr || matches!((old.irk, new.irk), (Some(a), Some(b)) if a == b)
+}
+
 /// Add or replace a bond in the given bond storage.
 fn add_bond(bond: &mut VecView<BondInformation>, bond_information: BondInformation) -> Result<(), Error> {
     trace!("[security manager] Add bond for {:?}", bond_information.identity);
     if let Some(idx) = bond
         .iter()
-        .position(|b| bond_information.identity.match_identity(&b.identity))
+        .position(|b| same_bond_peer(&b.identity, &bond_information.identity))
     {
         bond[idx] = bond_information;
     } else {
         bond.push(bond_information).map_err(|_| Error::OutOfMemory)?;
     }
     Ok(())
+}
+
+/// Like [`add_bond`], for a bond that a pairing has just produced: it never replaces an existing
+/// bond of the same peer with a lower security level or a smaller encryption key (Zephyr's
+/// `update_keys_check`), so a weaker pairing cannot displace a stronger bond.
+fn add_bond_from_pairing(
+    bond: &mut VecView<BondInformation>,
+    bond_information: BondInformation,
+) -> Result<(), Error> {
+    if let Some(old) = bond
+        .iter()
+        .find(|b| same_bond_peer(&b.identity, &bond_information.identity))
+    {
+        #[cfg(feature = "legacy-pairing")]
+        let smaller_key = bond_information.encryption_key_len < old.encryption_key_len;
+        #[cfg(not(feature = "legacy-pairing"))]
+        let smaller_key = false;
+        if bond_information.security_level < old.security_level || smaller_key {
+            warn!("[security manager] refusing to replace a stronger bond with a weaker pairing");
+            return Err(Error::Security(Reason::AuthenticationRequirements));
+        }
+    }
+    add_bond(bond, bond_information)
 }
 
 /// Packet structure for sending security manager protocol (SMP) commands
@@ -203,6 +234,8 @@ struct Inner {
     /// Optional fixed passkey to use for PassKey Entry pairing (DisplayOnly).
     /// If Some, this value is used instead of a randomly generated one.
     passkey: Option<u32>,
+    /// When true, a pairing that would run Just Works is refused at the Pairing Request
+    require_mitm: bool,
     /// When true, reject legacy pairing even if the feature is compiled in
     #[cfg(feature = "legacy-pairing")]
     secure_connections_only: bool,
@@ -251,18 +284,11 @@ impl Inner {
         self.state.local_address.ok_or(Error::InvalidValue)
     }
 
-    /// Get the peer address to use for pairing calculations.
-    /// When privacy is enabled and a peer RPA was used for this connection, use it;
-    /// otherwise fall back to the identity address.
+    /// Get the peer address to use for pairing calculations and pairing-state keys.
+    /// This is always the address used over the air (the peer RPA when there is one), never a
+    /// bond's identity address (Core spec Vol 3 Part H 2.2.8: A and B are the connection's addresses).
     fn connection_peer_address<P>(storage: &ConnectionStorage<P>) -> Address {
-        if let Some(rpa) = storage.resolvable_addrs.peer {
-            Address {
-                kind: bt_hci::param::AddrKind::RANDOM,
-                addr: rpa,
-            }
-        } else {
-            storage.peer_identity.addr
-        }
+        storage.peer_air_addr
     }
 
     fn pairing_sm_for<'a, P>(sm: Option<&'a mut Pairing>, storage: &ConnectionStorage<P>) -> Option<&'a mut Pairing> {
@@ -353,6 +379,7 @@ impl Inner {
             secret_key: &self.secret_key,
             public_key: &self.public_key,
             passkey: self.passkey,
+            require_mitm: self.require_mitm,
             conn_handle: handle,
             connections,
             storage,
@@ -422,6 +449,7 @@ impl Inner {
             secret_key: &self.secret_key,
             public_key: &self.public_key,
             passkey: self.passkey,
+            require_mitm: self.require_mitm,
             conn_handle: handle,
             connections,
             storage,
@@ -446,6 +474,7 @@ impl Inner {
                 secret_key: &self.secret_key,
                 public_key: &self.public_key,
                 passkey: self.passkey,
+            require_mitm: self.require_mitm,
                 peer_identity: storage.peer_identity,
                 conn_handle: storage.handle,
                 connections,
@@ -479,6 +508,7 @@ impl Inner {
                 secret_key: &self.secret_key,
                 public_key: &self.public_key,
                 passkey: self.passkey,
+            require_mitm: self.require_mitm,
                 peer_identity: storage.peer_identity,
                 connections,
                 storage,
@@ -562,6 +592,7 @@ impl Inner {
                     secret_key: &self.secret_key,
                     public_key: &self.public_key,
                     passkey: self.passkey,
+            require_mitm: self.require_mitm,
                     peer_identity: storage.peer_identity,
                     connections,
                     storage,
@@ -610,6 +641,7 @@ impl Inner {
             secret_key: &self.secret_key,
             public_key: &self.public_key,
             passkey: self.passkey,
+            require_mitm: self.require_mitm,
             conn_handle: handle,
             connections,
             storage,
@@ -669,6 +701,7 @@ impl<'d> SecurityManager<'d> {
                 finished_waker: WakerRegistration::new(),
                 io_capabilities: IoCapabilities::NoInputNoOutput,
                 passkey: None,
+                require_mitm: false,
                 #[cfg(feature = "legacy-pairing")]
                 secure_connections_only: false,
                 #[cfg(feature = "host-rng-seed")]
@@ -690,6 +723,11 @@ impl<'d> SecurityManager<'d> {
     /// Set to `None` to return to random passkey generation (the default).
     pub(crate) fn set_passkey(&self, passkey: Option<u32>) {
         self.inner.borrow_mut().passkey = passkey;
+    }
+
+    /// Refuse (Pairing Failed, Authentication Requirements) any pairing that would use Just Works.
+    pub(crate) fn set_require_mitm(&self, enabled: bool) {
+        self.inner.borrow_mut().require_mitm = enabled;
     }
 
     /// Enable or disable secure connections only mode.
@@ -1233,6 +1271,7 @@ struct PairingOpsImpl<'sm, 'cm, 'cm2, 'cs, P: PacketPool> {
     secret_key: &'sm crypto::SecretKey,
     public_key: &'sm crypto::PublicKey,
     passkey: Option<u32>,
+    require_mitm: bool,
     connections: &'cm ConnectionManager<'cm2, P>,
     storage: &'cs ConnectionStorage<P::Packet>,
     conn_handle: ConnHandle,
@@ -1250,7 +1289,7 @@ impl<'sm, 'cm, 'cm2, 'cs, P: PacketPool> PairingOps<P> for PairingOpsImpl<'sm, '
     }
 
     fn try_update_bond_information(&mut self, bond: &BondInformation) -> Result<(), Error> {
-        add_bond(self.bonds, bond.clone())?;
+        add_bond_from_pairing(self.bonds, bond.clone())?;
         if bond.identity.irk.is_some() {
             let _ = self
                 .events
@@ -1311,6 +1350,10 @@ impl<'sm, 'cm, 'cm2, 'cs, P: PacketPool> PairingOps<P> for PairingOpsImpl<'sm, '
 
     fn passkey(&self) -> Option<u32> {
         self.passkey
+    }
+
+    fn require_mitm(&self) -> bool {
+        self.require_mitm
     }
 
     fn bonding_flag(&self) -> BondingFlag {
@@ -1392,6 +1435,7 @@ mod tests {
             secret_key,
             public_key,
             passkey: None,
+            require_mitm: false,
             state: SecurityManagerData {
                 local_address: Some(Address::random([1, 2, 3, 4, 5, 6])),
                 local_irk: None,
@@ -1440,6 +1484,218 @@ mod tests {
         let key = |m: &SecurityManager<'_>| m.inner.borrow().public_key;
         assert_eq!(key(&seeded), key(&unseeded));
         assert_ne!(key(&seeded), key(&plain));
+    }
+
+    /// A bonded peer connects with an RPA that the host (not the controller) resolves with the
+    /// stored IRK, and the controller reports no peer RPA (resolving list not applied). The SMP
+    /// addresses for f5/f6 must still be the address used over the air (the RPA), not the bond's
+    /// identity address (Core spec Vol 3 Part H 2.2.8: A and B are the connection's addresses).
+    #[test]
+    fn pairing_address_is_the_air_address_not_the_bond_identity() {
+        let mgr = setup_manager();
+        let handle = ConnHandle::new(3);
+        let irk = unwrap!(IdentityResolvingKey::new(0x1122_3344_5566_7788_99aa_bbcc_ddee_ff01));
+        // An RPA built by hand per Core spec Vol 6 Part B 1.3.2.2 (prand MSB first, hash = ah(IRK, prand)).
+        let rpa = {
+            use aes::cipher::{BlockCipherEncrypt, KeyInit};
+            let prand_be = [0x5a_u8, 0x31, 0x77];
+            let mut block = [0u8; 16];
+            block[13..].copy_from_slice(&prand_be);
+            let key = 0x1122_3344_5566_7788_99aa_bbcc_ddee_ff01_u128.to_be_bytes();
+            aes::Aes128::new_from_slice(&key).unwrap().encrypt_block((&mut block).into());
+            let hash_be = [block[13], block[14], block[15]];
+            Address::random([hash_be[2], hash_be[1], hash_be[0], prand_be[2], prand_be[1], prand_be[0]])
+        };
+        assert!(irk.resolve_address(&rpa.addr), "test RPA must resolve with the IRK");
+        let mut identity = Identity::from(Address::new(
+            bt_hci::param::AddrKind::PUBLIC,
+            bt_hci::param::BdAddr::new([0xcc, 2, 3, 4, 5, 6]),
+        ));
+        identity.irk = Some(irk);
+        unwrap!(mgr.security_manager.add_bond_information(BondInformation::new(
+            identity,
+            LongTermKey::new(1),
+            SecurityLevel::EncryptedAuthenticated,
+            true,
+        )));
+        // The controller reports the RPA as the peer address and no separate peer RPA.
+        unwrap!(mgr.connect(handle, rpa, LeConnRole::Peripheral, ConnParams::new()));
+        unwrap!(mgr.with_connected_handle(handle, |storage| {
+            assert_eq!(
+                Inner::connection_peer_address(storage),
+                rpa,
+                "f5/f6 would use the stored identity address instead of the over-the-air RPA"
+            );
+            Ok(())
+        }));
+    }
+
+    /// The pairing state is keyed by the over-the-air address (peer RPA) everywhere: the
+    /// `try_enable_encryption` lookups (`peer_air_addr`), `pairing_sm_for` and `disconnect`, even
+    /// after the connection's identity was replaced by the bond's identity.
+    #[test]
+    fn pairing_state_is_keyed_by_the_air_address_when_a_bond_replaces_the_identity() {
+        use crate::connection_manager::ResolvablePrivateAddrs;
+        let mgr = setup_manager();
+        let handle = ConnHandle::new(4);
+        let bonded = Identity::from(Address::new(
+            bt_hci::param::AddrKind::PUBLIC,
+            bt_hci::param::BdAddr::new([0xcd, 2, 3, 4, 5, 6]),
+        ));
+        unwrap!(mgr.security_manager.add_bond_information(BondInformation::new(
+            bonded,
+            LongTermKey::new(1),
+            SecurityLevel::EncryptedAuthenticated,
+            true,
+        )));
+        let rpa = Address::random([0x77, 2, 3, 4, 5, 0x66]);
+        // The controller reports the bond's identity as peer address and the RPA separately.
+        unwrap!(mgr.connect_with_rpas(
+            handle,
+            bonded.addr,
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+            ResolvablePrivateAddrs {
+                local: None,
+                peer: Some(rpa.addr),
+            },
+        ));
+        unwrap!(mgr.with_connected_handle(handle, |storage| {
+            assert_eq!(storage.peer_identity.addr, bonded.addr);
+            assert_eq!(storage.peer_air_addr, rpa);
+            assert_eq!(Inner::connection_peer_address(storage), rpa);
+
+            let mut inner = mgr.security_manager.inner.borrow_mut();
+            inner.pairing_sm = Some(Pairing::new_peripheral(
+                Address::random([1, 2, 3, 4, 5, 6]),
+                storage.peer_air_addr,
+                IoCapabilities::NoInputNoOutput,
+            ));
+            drop(inner);
+            // try_enable_encryption keys is_pairing_in_progress/wait_finished with peer_air_addr.
+            assert!(mgr.security_manager.is_pairing_in_progress(storage.peer_air_addr));
+            assert!(!mgr.security_manager.is_pairing_in_progress(storage.peer_identity.addr));
+
+            // Disconnect finds the state by the air address, not the identity.
+            mgr.security_manager.disconnect(storage);
+            assert!(mgr.security_manager.inner.borrow().pairing_sm.is_none());
+            Ok(())
+        }));
+    }
+
+    fn authenticated_bond(identity: Identity, ltk: u128) -> BondInformation {
+        BondInformation::new(identity, LongTermKey::new(ltk), SecurityLevel::EncryptedAuthenticated, true)
+    }
+
+    /// The attack: a Just Works pairing from a spoofed RPA (one that resolves with the victim's
+    /// IRK) must not replace, weaken or remove the victim's authenticated bond.
+    #[test]
+    fn a_weaker_pairing_never_displaces_an_authenticated_bond() {
+        let irk = unwrap!(IdentityResolvingKey::new(0x1122_3344_5566_7788_99aa_bbcc_ddee_ff01));
+        let mut victim = Identity::from(Address::new(
+            bt_hci::param::AddrKind::PUBLIC,
+            bt_hci::param::BdAddr::new([0xcc, 2, 3, 4, 5, 6]),
+        ));
+        victim.irk = Some(irk);
+        let mut bonds: heapless::Vec<BondInformation, 4> = heapless::Vec::new();
+        unwrap!(bonds.push(authenticated_bond(victim, 1)));
+
+        // The same identity, unauthenticated: refused, the old bond stays intact.
+        let weaker = BondInformation::new(victim, LongTermKey::new(2), SecurityLevel::Encrypted, true);
+        assert_eq!(
+            add_bond_from_pairing(&mut bonds, weaker),
+            Err(Error::Security(Reason::AuthenticationRequirements))
+        );
+        assert_eq!(bonds.len(), 1);
+        assert_eq!(bonds[0].ltk, LongTermKey::new(1));
+        assert_eq!(bonds[0].security_level, SecurityLevel::EncryptedAuthenticated);
+
+        // The same level (a re-pair after the phone dropped its bond) replaces by identity.
+        unwrap!(add_bond_from_pairing(&mut bonds, authenticated_bond(victim, 3)));
+        assert_eq!(bonds.len(), 1);
+        assert_eq!(bonds[0].ltk, LongTermKey::new(3));
+    }
+
+    /// An IRK that merely resolves the new peer's address no longer makes it the same bond.
+    #[test]
+    fn add_bond_replaces_only_an_equal_address_or_irk() {
+        let irk = unwrap!(IdentityResolvingKey::new(0x1122_3344_5566_7788_99aa_bbcc_ddee_ff01));
+        let mut old = Identity::from(Address::new(
+            bt_hci::param::AddrKind::PUBLIC,
+            bt_hci::param::BdAddr::new([0xcc, 2, 3, 4, 5, 6]),
+        ));
+        old.irk = Some(irk);
+        let mut bonds: heapless::Vec<BondInformation, 4> = heapless::Vec::new();
+        unwrap!(bonds.push(authenticated_bond(old, 1)));
+
+        // A new peer whose (claimed) address the old IRK resolves, with another IRK and address.
+        let rpa = {
+            use aes::cipher::{BlockCipherEncrypt, KeyInit};
+            let prand_be = [0x5a_u8, 0x31, 0x77];
+            let mut block = [0u8; 16];
+            block[13..].copy_from_slice(&prand_be);
+            let key = 0x1122_3344_5566_7788_99aa_bbcc_ddee_ff01_u128.to_be_bytes();
+            aes::Aes128::new_from_slice(&key).unwrap().encrypt_block((&mut block).into());
+            Address::random([block[15], block[14], block[13], prand_be[2], prand_be[1], prand_be[0]])
+        };
+        assert!(irk.resolve_address(&rpa.addr));
+        let mut other = Identity::from(rpa);
+        other.irk = IdentityResolvingKey::new(0x99);
+        unwrap!(add_bond(&mut bonds, authenticated_bond(other, 2)));
+        assert_eq!(bonds.len(), 2, "not a replacement");
+        assert_eq!(bonds[0].ltk, LongTermKey::new(1));
+
+        // Same IRK, another address: a replacement.
+        let mut moved = Identity::from(Address::random([0x42, 2, 3, 4, 5, 0xc6]));
+        moved.irk = Some(irk);
+        unwrap!(add_bond(&mut bonds, authenticated_bond(moved, 3)));
+        assert_eq!(bonds.len(), 2);
+        assert_eq!(bonds[0].ltk, LongTermKey::new(3));
+    }
+
+    /// After Identity Address Information the pairing is still keyed by the air address, so
+    /// `disconnect` clears it (an old identity-keyed machine would linger with its LTK).
+    #[test]
+    fn disconnect_clears_a_finished_pairing_keyed_by_the_air_address() {
+        let mgr = setup_manager();
+        let handle = ConnHandle::new(5);
+        let rpa = Address::random([0x77, 2, 3, 4, 5, 0x66]);
+        unwrap!(mgr.connect(handle, rpa, LeConnRole::Peripheral, ConnParams::new()));
+        unwrap!(mgr.with_connected_handle(handle, |storage| {
+            // The bond identity the phone distributed is another address.
+            let mut identity = storage.peer_identity;
+            identity.addr = Address::new(
+                bt_hci::param::AddrKind::PUBLIC,
+                bt_hci::param::BdAddr::new([0xcc, 2, 3, 4, 5, 6]),
+            );
+            storage.peer_identity = identity;
+            mgr.security_manager.inner.borrow_mut().pairing_sm = Some(Pairing::new_peripheral(
+                Address::random([1, 2, 3, 4, 5, 6]),
+                storage.peer_air_addr,
+                IoCapabilities::NoInputNoOutput,
+            ));
+            mgr.security_manager.disconnect(storage);
+            assert!(mgr.security_manager.inner.borrow().pairing_sm.is_none());
+            Ok(())
+        }));
+    }
+
+    /// A controller that reports address type 0x03 (resolvable or random) with no RPA still gives
+    /// f5/f6 the type bit 1.
+    #[test]
+    fn peer_air_address_kind_is_normalised_to_the_low_bit() {
+        let mgr = setup_manager();
+        let handle = ConnHandle::new(6);
+        let raw = Address::new(
+            bt_hci::param::AddrKind::RESOLVABLE_PRIVATE_OR_RANDOM,
+            bt_hci::param::BdAddr::new([9, 2, 3, 4, 5, 6]),
+        );
+        unwrap!(mgr.connect(handle, raw, LeConnRole::Peripheral, ConnParams::new()));
+        unwrap!(mgr.with_connected_handle(handle, |storage| {
+            assert_eq!(storage.peer_air_addr.kind, bt_hci::param::AddrKind::RANDOM);
+            assert_eq!(storage.peer_air_addr.to_bytes()[0], 1);
+            Ok(())
+        }));
     }
 
     #[test]
