@@ -136,6 +136,11 @@ impl Probe {
         })
     }
 
+    /// The pinned probe selector, `VID:PID:SERIAL`.
+    pub fn selector(&self) -> &str {
+        &self.selector
+    }
+
     /// Whether the program is the installed `probe-rs`.
     #[cfg(test)]
     pub fn is_default_program(&self) -> bool {

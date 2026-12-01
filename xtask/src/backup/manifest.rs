@@ -199,7 +199,8 @@ pub fn device_fits(layout: &Layout, d: &str) -> bool {
 /// Checks which board a verified backup in `dir` was made for. The manifest must already verify.
 ///
 /// A backup that lists `board.txt` must be for `layout`'s board and chip. A backup without it is
-/// a legacy backup, accepted for the XIAO nRF54L15 only. A `board.txt` the manifest does not
+/// a legacy backup, accepted for the XIAO nRF54L15 (`xiao54`) only; the LR2021 carrier requires
+/// it. A `board.txt` the manifest does not
 /// list is not trusted and is refused. Returns the `device` line (the id of the node the backup
 /// was read from) if there is one.
 pub fn check_board(dir: &Path, layout: &Layout) -> Result<Option<String>> {

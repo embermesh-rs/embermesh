@@ -333,6 +333,7 @@ class Words2Bin(unittest.TestCase):
     def test_board_txt_for_another_board_is_refused(self):
         for text in (
             "format=1\nboard=heltec-t1\nchip=nRF54L15\nsource=x\n",
+            "format=1\nboard=ablabs-xiao-nrf54l15-lr2021\nchip=nRF54L15\nsource=x\n",
             "format=1\nboard=xiao-nrf54l15\nchip=nRF52840\nsource=x\n",
             "format=2\nboard=xiao-nrf54l15\nchip=nRF54L15\nsource=x\n",
             "format=1\nboard=xiao-nrf54l15\nchip=nRF54L15\n",
@@ -572,7 +573,7 @@ class Shell(unittest.TestCase):
         r = self.backup(out)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o700)
-        names = {"lfs.bin", "bond.bin", "full.bin", ".crc"}
+        names = {"lfs.bin", "bond.bin", "full.bin", "board.txt", ".crc"}
         self.assertEqual({p.name for p in out.iterdir()}, names)
         for n in names:
             self.assertEqual(stat.S_IMODE((out / n).stat().st_mode), 0o600, n)
@@ -580,6 +581,12 @@ class Shell(unittest.TestCase):
         self.assertEqual((out / "bond.bin").stat().st_size, 16384)
         self.assertEqual((out / "full.bin").stat().st_size, 0x165000)
         w2b.verify_manifest(str(out))
+        # board.txt is listed in the manifest and is what xtask writes for the xiao54.
+        self.assertEqual(
+            (out / "board.txt").read_text(),
+            "format=1\nboard=xiao-nrf54l15\nchip=nRF54L15\nsource=nrf54-backup.sh\n",
+        )
+        self.assertIn("board.txt", (out / ".crc").read_text())
         reads = [c for c in self.calls() if c.startswith("read --chip")]
         self.assertEqual(len(reads), 6, "each region is read twice")
         self.assertTrue(any("b32 0x14E000 23552" in c for c in reads))
@@ -708,7 +715,8 @@ class Shell(unittest.TestCase):
         (out / "stock.hex").write_text("\n".join(records + [hex_record(0, 1, b"")]) + "\n")
         subprocess.run(
             [sys.executable, "-I", str(TOOLS / "words2bin.py"), "--make-manifest", str(out),
-             "lfs.bin", "bond.bin", "full.bin", "stock.hex"],
+             "lfs.bin", "bond.bin", "full.bin", "stock.hex",
+             *(["board.txt"] if (out / "board.txt").exists() else [])],
             check=True,
         )
 

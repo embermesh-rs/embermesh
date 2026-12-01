@@ -20,7 +20,7 @@ use super::layout::{FileSpec, Layout, layout};
 use super::manifest::{
     BOARD_FILE, MANIFEST, board_text, check_board, crc_hex, lists, make_manifest, verify_manifest,
 };
-use super::probe::{Format, Probe, limit};
+use super::probe::{DEFAULT_PROBE, Format, Probe, limit};
 use super::safety::{
     BackupCleanup, PrivateDir, git_state, git_verdict, read_regular, write_private,
 };
@@ -36,64 +36,99 @@ const MARKER_ADDR: u32 = 0x2003_9FEC;
 /// Default seconds to wait before the attach check after a flash.
 const ATTACH_WAIT_S: u64 = 60;
 
-/// The layout this backend serves.
-fn lay() -> &'static Layout {
-    layout(Board::Xiao54)
+/// A file of the layout; the names used here are all in it (every nRF54L15 layout has the same
+/// files).
+fn win(l: &'static Layout, name: &str) -> &'static FileSpec {
+    l.file(name)
+        .expect("an nRF54L15 layout has every file this backend names")
 }
 
-/// A file of the layout; the names used here are all in it.
-fn win(name: &str) -> &'static FileSpec {
-    lay()
-        .file(name)
-        .expect("the xiao54 layout has every file this backend names")
+fn addr(l: &'static Layout, name: &str) -> u32 {
+    win(l, name).addr
 }
 
-fn addr(name: &str) -> u32 {
-    win(name).addr
+fn size(l: &'static Layout, name: &str) -> u32 {
+    win(l, name).size.expect("a window has a size")
 }
 
-fn size(name: &str) -> u32 {
-    win(name).size.expect("a window has a size")
+/// The probe for `board`: `serial` (a `VID:PID:SERIAL` selector), else `NRF54_PROBE`, else the
+/// maintainers' default probe. A board that does not wire like the maintainers' XIAO (see
+/// [`Board::requires_probe_serial`]) has no default: an image run on the wrong board drives pins
+/// against another radio's outputs, so `--serial` is required and `NRF54_PROBE` is not used.
+fn probe_for(board: Board, serial: Option<&str>) -> Result<Probe> {
+    require_serial(board, serial)?;
+    Probe::from_env(layout(board).chip, serial)
 }
 
-/// The probe for this backend: `serial` (a `VID:PID:SERIAL` selector), else `NRF54_PROBE`.
-fn probe_for(serial: Option<&str>) -> Result<Probe> {
-    Probe::from_env(lay().chip, serial)
+/// Refuses a missing `--serial` for a board that has no default probe. The commands run this
+/// first, before they install handlers or read any file.
+///
+/// It also refuses the maintainers' default probe ([`DEFAULT_PROBE`], on the SX1262 XIAO) for such
+/// a board, so the default cannot be passed by hand either.
+pub(super) fn require_serial(board: Board, serial: Option<&str>) -> Result<()> {
+    if !board.requires_probe_serial() {
+        return Ok(());
+    }
+    match serial {
+        None => Err(Error::from(format!(
+            "--serial <VID:PID:SERIAL> is required for {board}: there is no default probe \
+             (NRF54_PROBE is not used for this board). Find it with `probe-rs list`"
+        ))),
+        Some(s) if s.eq_ignore_ascii_case(DEFAULT_PROBE) => Err(Error::from(format!(
+            "--serial {s} is the default probe of the xiao-nrf54l15 (SX1262) board, not a probe \
+             of {board}; refusing. Pass the probe of the LR2021 carrier (`probe-rs list`)"
+        ))),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Says which board and probe a command that writes to the target is about to use.
+fn announce(board: Board, probe: &Probe, what: &str) {
+    eprintln!("{what}: board {board}, probe {}", probe.selector());
 }
 
 /// Runs `backup` on the probe named by `serial`.
-pub fn run_backup(serial: Option<&str>, dir: &Path) -> Result<()> {
-    let probe = probe_for(serial)?;
-    backup(&probe, dir, super::safety::allow_no_git_from_env())
+pub fn run_backup(board: Board, serial: Option<&str>, dir: &Path) -> Result<()> {
+    let probe = probe_for(board, serial)?;
+    backup(
+        layout(board),
+        &probe,
+        dir,
+        super::safety::allow_no_git_from_env(),
+    )
 }
 
 /// Flashes `elf` on the probe named by `serial`, then checks that the target still attaches.
-pub fn run_flash(root: &Path, serial: Option<&str>, elf: &Path) -> Result<()> {
-    let probe = probe_for(serial)?;
+pub fn run_flash(root: &Path, board: Board, serial: Option<&str>, elf: &Path) -> Result<()> {
+    let probe = probe_for(board, serial)?;
+    announce(board, &probe, "flash");
     let wait = attach_wait(std::env::var("NRF54_ATTACH_WAIT_S").ok().as_deref())?;
     flash(&probe, root, elf, wait)
 }
 
 /// Runs `restore` on the probe named by `serial`.
-pub fn run_restore(serial: Option<&str>, dir: &Path) -> Result<()> {
-    let probe = probe_for(serial)?;
+pub fn run_restore(board: Board, serial: Option<&str>, dir: &Path) -> Result<()> {
+    let probe = probe_for(board, serial)?;
+    announce(board, &probe, "restore");
     let wait = attach_wait(std::env::var("NRF54_ATTACH_WAIT_S").ok().as_deref())?;
-    restore(&probe, dir, wait)
+    restore(layout(board), &probe, dir, wait)
 }
 
 /// Runs `recover` on the probe named by `serial`.
 pub fn run_recover(
     root: &Path,
+    board: Board,
     serial: Option<&str>,
     dir: &Path,
     image: RecoverImage,
 ) -> Result<()> {
-    let probe = probe_for(serial)?;
+    let probe = probe_for(board, serial)?;
+    announce(board, &probe, "recover");
     check_recover_program(
         std::env::var("PROBE_RS").ok().as_deref(),
         std::env::var("NRF54_TEST").ok().as_deref(),
     )?;
-    recover(&probe, root, dir, image)
+    recover(layout(board), &probe, root, dir, image)
 }
 
 /// Runs the image guard on an ELF (`--hex`: a HEX file): the unmodified `elf-guard.py`, so one
@@ -109,15 +144,16 @@ fn guard(root: &Path, hex: bool, file: &Path) -> Result<()> {
 }
 
 /// The files a backup writes, which an interrupted backup removes again.
-fn backup_names() -> Vec<&'static str> {
-    lay()
-        .regions()
-        .map(|f| f.name)
-        .chain([BOARD_FILE])
-        .collect()
+fn backup_names(l: &'static Layout) -> Vec<&'static str> {
+    l.regions().map(|f| f.name).chain([BOARD_FILE]).collect()
 }
 
-pub(super) fn backup(probe: &Probe, out: &Path, allow_no_git: bool) -> Result<()> {
+pub(super) fn backup(
+    l: &'static Layout,
+    probe: &Probe,
+    out: &Path,
+    allow_no_git: bool,
+) -> Result<()> {
     probe.check()?;
     if out.exists() {
         if !out.is_dir() {
@@ -140,7 +176,7 @@ pub(super) fn backup(probe: &Probe, out: &Path, allow_no_git: bool) -> Result<()
     fs::set_permissions(out, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     // Absolute, so git sees the real location whatever the working directory is.
     let abs = fs::canonicalize(out)?;
-    let mut cleanup = BackupCleanup::new(&abs, backup_names());
+    let mut cleanup = BackupCleanup::new(&abs, backup_names(l));
     git_verdict(git_state(&abs)?, allow_no_git, out)?;
     if !probe.has_read() {
         return Err(Error::from("this probe-rs has no 'read' subcommand"));
@@ -149,7 +185,7 @@ pub(super) fn backup(probe: &Probe, out: &Path, allow_no_git: bool) -> Result<()
     let tmp = PrivateDir::create_in(&abs, ".tmp.")?;
     let tmp_path = tmp.path().to_path_buf();
     cleanup.tmp = Some(tmp);
-    for f in lay().regions() {
+    for f in l.regions() {
         let (name, addr, words) = (f.name, f.addr, f.size.expect("a window has a size") / 4);
         eprintln!("reading {name} ({words} words at {addr:#X}), twice");
         let a = probe.read_words(addr, words)?;
@@ -163,15 +199,15 @@ pub(super) fn backup(probe: &Probe, out: &Path, allow_no_git: bool) -> Result<()
         }
         write_private(&tmp_path.join(name), &a)?;
     }
-    for f in lay().regions() {
+    for f in l.regions() {
         fs::rename(tmp_path.join(f.name), abs.join(f.name))?;
     }
-    write_private(&abs.join(BOARD_FILE), board_text(lay()).as_bytes())?;
+    write_private(&abs.join(BOARD_FILE), board_text(l).as_bytes())?;
     // The manifest goes in last: a partial backup has no .crc and recover refuses it.
-    let mut names: Vec<&str> = lay().regions().map(|f| f.name).collect();
+    let mut names: Vec<&str> = l.regions().map(|f| f.name).collect();
     names.push(BOARD_FILE);
-    make_manifest(&abs, lay(), &names)?;
-    verify_manifest(&abs, lay()).map_err(|_| Error::from("manifest does not verify"))?;
+    make_manifest(&abs, l, &names)?;
+    verify_manifest(&abs, l).map_err(|_| Error::from("manifest does not verify"))?;
     eprintln!("backup ok: {}", out.display());
     Ok(())
 }
@@ -230,14 +266,14 @@ fn attach_check(probe: &Probe, wait_s: u64, what: &str) -> Result<()> {
 
 /// Copies the backup files into a private directory and verifies the manifest on the copies, so
 /// what is verified is what is written.
-fn private_verified_copy(dir: &Path) -> Result<PrivateDir> {
+fn private_verified_copy(l: &'static Layout, dir: &Path) -> Result<PrivateDir> {
     if !dir.is_dir() {
         return Err(Error::from(format!("{}: not a directory", dir.display())));
     }
     let tmp = PrivateDir::create_in(&std::env::temp_dir(), "xtask-nrf54-")?;
     let names = [MANIFEST, BOARD_FILE]
         .into_iter()
-        .chain(lay().files.iter().map(|f| f.name));
+        .chain(l.files.iter().map(|f| f.name));
     for name in names {
         let src = dir.join(name);
         match fs::symlink_metadata(&src) {
@@ -259,21 +295,24 @@ fn private_verified_copy(dir: &Path) -> Result<PrivateDir> {
         }
     }
     // The gate: nothing touches the board before this passes.
-    verify_manifest(tmp.path(), lay())
+    verify_manifest(tmp.path(), l)
         .map_err(|e| Error::from(format!("backup does not verify; refusing ({e})")))?;
-    check_board(tmp.path(), lay())?;
+    check_board(tmp.path(), l)?;
     Ok(tmp)
 }
 
 /// Puts the backup's raw `full.bin` window back at its base address, with sector erase only: no
 /// whole-chip erase, so nothing outside `0x0..0x165000` is touched and UICR never is.
-pub(super) fn restore(probe: &Probe, dir: &Path, wait_s: u64) -> Result<()> {
-    let tmp = private_verified_copy(dir)?;
-    if !lists(tmp.path(), lay(), "full.bin")? {
+pub(super) fn restore(l: &'static Layout, probe: &Probe, dir: &Path, wait_s: u64) -> Result<()> {
+    let tmp = private_verified_copy(l, dir)?;
+    if !lists(tmp.path(), l, "full.bin")? {
         return Err(Error::from("restore: full.bin is not in the manifest"));
     }
     probe.check()?;
-    probe.download(Format::Bin(addr("full.bin")), &tmp.path().join("full.bin"))?;
+    probe.download(
+        Format::Bin(addr(l, "full.bin")),
+        &tmp.path().join("full.bin"),
+    )?;
     clear_boot_marker(probe)?;
     probe.reset()?;
     attach_check(probe, wait_s, "restored")?;
@@ -297,17 +336,19 @@ enum Step {
 }
 
 /// The steps of `recover`, in order. `/lfs` goes last, so nothing else can overwrite it.
-fn recover_plan(image: RecoverImage) -> Vec<Step> {
+fn recover_plan(l: &'static Layout, image: RecoverImage) -> Vec<Step> {
     let mut plan = vec![Step::EraseAll];
     match image {
         RecoverImage::StockHex => plan.push(Step::Download(Format::Hex, "stock.hex")),
-        RecoverImage::Full => plan.push(Step::Download(Format::Bin(addr("full.bin")), "full.bin")),
+        RecoverImage::Full => {
+            plan.push(Step::Download(Format::Bin(addr(l, "full.bin")), "full.bin"))
+        }
         RecoverImage::None => plan.push(Step::Note(
             "no stock image restored (no --stock-hex, no --restore-full): flash one before booting",
         )),
     }
     plan.extend([
-        Step::Download(Format::Bin(addr("lfs.bin")), "lfs.bin"),
+        Step::Download(Format::Bin(addr(l, "lfs.bin")), "lfs.bin"),
         Step::CheckLfs,
         Step::Reset,
     ]);
@@ -324,17 +365,23 @@ fn check_recover_program(probe_rs: Option<&str>, test: Option<&str>) -> Result<(
     }
 }
 
-pub(super) fn recover(probe: &Probe, root: &Path, dir: &Path, image: RecoverImage) -> Result<()> {
-    let tmp = private_verified_copy(dir)?;
+pub(super) fn recover(
+    l: &'static Layout,
+    probe: &Probe,
+    root: &Path,
+    dir: &Path,
+    image: RecoverImage,
+) -> Result<()> {
+    let tmp = private_verified_copy(l, dir)?;
     let t = tmp.path();
     match image {
-        RecoverImage::Full if !lists(t, lay(), "full.bin")? => {
+        RecoverImage::Full if !lists(t, l, "full.bin")? => {
             return Err(Error::from(
                 "--restore-full: full.bin is not in the manifest",
             ));
         }
         RecoverImage::StockHex => {
-            if !lists(t, lay(), "stock.hex")? {
+            if !lists(t, l, "stock.hex")? {
                 return Err(Error::from("--stock-hex: stock.hex is not in the manifest"));
             }
             guard(root, true, &t.join("stock.hex"))
@@ -343,12 +390,12 @@ pub(super) fn recover(probe: &Probe, root: &Path, dir: &Path, image: RecoverImag
         _ => {}
     }
     probe.check()?;
-    for step in recover_plan(image) {
+    for step in recover_plan(l, image) {
         match step {
             Step::EraseAll => probe.erase_all()?,
             Step::Download(fmt, name) => probe.download(fmt, &t.join(name))?,
             Step::CheckLfs => {
-                let back = probe.read_words(addr("lfs.bin"), size("lfs.bin") / 4)?;
+                let back = probe.read_words(addr(l, "lfs.bin"), size(l, "lfs.bin") / 4)?;
                 if back != read_regular(&t.join("lfs.bin"))? {
                     return Err(Error::from("/lfs readback differs from the backup"));
                 }
@@ -365,6 +412,40 @@ pub(super) fn recover(probe: &Probe, root: &Path, dir: &Path, image: RecoverImag
 mod tests {
     use super::*;
 
+    fn lay() -> &'static Layout {
+        layout(Board::Xiao54)
+    }
+
+    #[test]
+    fn the_lr2021_carrier_has_no_default_probe() {
+        let lr = Board::Xiao54Lr2021;
+        let e = require_serial(lr, None).unwrap_err().to_string();
+        assert!(e.contains("--serial") && e.contains("is required"), "{e}");
+        assert!(
+            e.contains("no default probe") && e.contains(lr.name()),
+            "{e}"
+        );
+        // probe_for refuses it too, whatever NRF54_PROBE says.
+        assert!(probe_for(lr, None).is_err());
+        // The xiao54 default probe is refused by hand too, in either case.
+        for s in [DEFAULT_PROBE, &DEFAULT_PROBE.to_lowercase()] {
+            let e = require_serial(lr, Some(s)).unwrap_err().to_string();
+            assert!(e.contains("default probe of the xiao-nrf54l15"), "{e}");
+            assert!(probe_for(lr, Some(s)).is_err());
+        }
+        assert!(require_serial(Board::Xiao54, Some(DEFAULT_PROBE)).is_ok());
+        // A serial is accepted, and checked for form.
+        assert!(probe_for(lr, Some("2886:0066:0123ABCD")).is_ok());
+        let e = probe_for(lr, Some("nope")).unwrap_err().to_string();
+        assert!(
+            e.contains("VID:PID:SERIAL") && !e.contains("is required"),
+            "{e}"
+        );
+        // The maintainers' xiao54 keeps its default.
+        assert!(require_serial(Board::Xiao54, None).is_ok());
+        assert!(require_serial(Board::Xiao54, Some("x")).is_ok());
+    }
+
     #[test]
     fn attach_wait_parsing() {
         assert_eq!(attach_wait(None).unwrap(), 60);
@@ -380,20 +461,20 @@ mod tests {
     fn recover_plan_orders_the_steps() {
         use Step::*;
         assert_eq!(
-            recover_plan(RecoverImage::StockHex),
+            recover_plan(lay(), RecoverImage::StockHex),
             [
                 EraseAll,
                 Download(Format::Hex, "stock.hex"),
-                Download(Format::Bin(addr("lfs.bin")), "lfs.bin"),
+                Download(Format::Bin(addr(lay(), "lfs.bin")), "lfs.bin"),
                 CheckLfs,
                 Reset
             ]
         );
         assert_eq!(
-            recover_plan(RecoverImage::Full)[1],
+            recover_plan(lay(), RecoverImage::Full)[1],
             Download(Format::Bin(0), "full.bin")
         );
-        let none = recover_plan(RecoverImage::None);
+        let none = recover_plan(lay(), RecoverImage::None);
         assert!(matches!(none[1], Note(m) if m.contains("flash one before booting")));
         // /lfs is the last write, and every plan erases first.
         for image in [
@@ -401,11 +482,11 @@ mod tests {
             RecoverImage::Full,
             RecoverImage::StockHex,
         ] {
-            let p = recover_plan(image);
+            let p = recover_plan(lay(), image);
             assert_eq!(p[0], EraseAll);
             assert_eq!(
                 p[p.len() - 3],
-                Download(Format::Bin(addr("lfs.bin")), "lfs.bin")
+                Download(Format::Bin(addr(lay(), "lfs.bin")), "lfs.bin")
             );
             assert_eq!(p.iter().filter(|s| **s == EraseAll).count(), 1);
         }
@@ -440,27 +521,35 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         let err = |d: &Path| {
-            private_verified_copy(d)
+            private_verified_copy(lay(), d)
                 .err()
                 .map(|e| e.to_string())
                 .unwrap()
         };
         assert!(err(&d.join("missing")).contains("not a directory"));
         assert!(err(&d).contains("does not verify"));
-        fs::write(d.join("lfs.bin"), vec![1u8; size("lfs.bin") as usize]).unwrap();
+        fs::write(
+            d.join("lfs.bin"),
+            vec![1u8; size(lay(), "lfs.bin") as usize],
+        )
+        .unwrap();
         make_manifest(&d, lay(), &["lfs.bin"]).unwrap();
-        assert!(private_verified_copy(&d).is_ok());
+        assert!(private_verified_copy(lay(), &d).is_ok());
         // A symlinked window and a wrong-size window are refused.
-        fs::write(d.join("real"), vec![0u8; size("bond.bin") as usize]).unwrap();
+        fs::write(d.join("real"), vec![0u8; size(lay(), "bond.bin") as usize]).unwrap();
         std::os::unix::fs::symlink(d.join("real"), d.join("bond.bin")).unwrap();
         assert!(err(&d).contains("symlink"));
         fs::remove_file(d.join("bond.bin")).unwrap();
         // A file the manifest does not list is not trusted: restore and recover check `lists`.
         fs::write(d.join("full.bin"), [0u8; 16]).unwrap();
-        let tmp = private_verified_copy(&d).unwrap();
+        let tmp = private_verified_copy(lay(), &d).unwrap();
         assert!(!lists(tmp.path(), lay(), "full.bin").unwrap());
         // A listed file that was changed after the backup is refused.
-        fs::write(d.join("lfs.bin"), vec![2u8; size("lfs.bin") as usize]).unwrap();
+        fs::write(
+            d.join("lfs.bin"),
+            vec![2u8; size(lay(), "lfs.bin") as usize],
+        )
+        .unwrap();
         assert!(err(&d).contains("SHA-256 mismatch"));
         fs::remove_dir_all(&d).unwrap();
     }

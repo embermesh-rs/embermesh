@@ -3,8 +3,9 @@
 #
 #   nrf54-backup.sh <outdir>
 #
-# Writes lfs.bin (0x14E000, 23 blocks), bond.bin (0x14A000, 16 KiB), full.bin (0x0-0x165000) and
-# a .crc manifest (SHA-256, size, name). Each region is read twice and the two CRC32s must match.
+# Writes lfs.bin (0x14E000, 23 blocks), bond.bin (0x14A000, 16 KiB), full.bin (0x0-0x165000),
+# board.txt (board xiao-nrf54l15, the format `cargo xtask backup` writes, so a backup made for
+# this board cannot later be restored onto another) and a .crc manifest (SHA-256, size, name). Each region is read twice and the two CRC32s must match.
 # The backups hold the node's private key (_main.id) and BLE LTKs: files are mode 600, the
 # directory mode 700, and the directory must not be in a git work tree unless git ignores it.
 # If git is missing the tool refuses, unless NRF54_ALLOW_NO_GIT=1. On any failure the key-bearing
@@ -31,7 +32,7 @@ created=0
 cleanup() {
     [ -z "$tmp" ] || rm -rf -- "$tmp"
     if [ "$created" -eq 1 ] && [ ! -e "$out/.crc" ]; then
-        rm -f -- "$out/lfs.bin" "$out/bond.bin" "$out/full.bin"
+        rm -f -- "$out/lfs.bin" "$out/bond.bin" "$out/full.bin" "$out/board.txt"
     fi
 }
 trap cleanup EXIT
@@ -71,7 +72,11 @@ for r in "${regions[@]}"; do
     read -r name _ _ <<<"$r"
     mv -- "$tmp/$name" "$out/$name"
 done
+# board.txt: the same four lines `cargo xtask backup` writes for this board. The default probe
+# of this script is the xiao-nrf54l15; use `cargo xtask` for any other nRF54L15 board.
+printf 'format=1\nboard=xiao-nrf54l15\nchip=nRF54L15\nsource=nrf54-backup.sh\n' >"$out/board.txt"
+chmod 600 -- "$out/board.txt"
 # The manifest goes in last: a partial backup has no .crc and the recover tool refuses it.
-py "$TOOLS_DIR/words2bin.py" --make-manifest "$out" lfs.bin bond.bin full.bin
+py "$TOOLS_DIR/words2bin.py" --make-manifest "$out" lfs.bin bond.bin full.bin board.txt
 py "$TOOLS_DIR/words2bin.py" --verify-manifest "$out" || die "manifest does not verify"
 echo "backup ok: $out" >&2
