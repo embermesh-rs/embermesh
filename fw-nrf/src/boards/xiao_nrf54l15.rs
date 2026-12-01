@@ -96,6 +96,8 @@ pub static SPEC: BoardSpec = BoardSpec {
         (1, 11, Level::Low),
         (0, 1, Level::Low),
     ],
+    // An SX1262 board.
+    lr2021: None,
 };
 
 impl BoardDef for XiaoNrf54l15 {
@@ -114,7 +116,7 @@ impl BoardDef for XiaoNrf54l15 {
         let heartbeat = Output::new(p.P2_00, Level::High, OutputDrive::Standard);
 
         let lora = LoraPins {
-            spi: p.SERIAL00,
+            spi: crate::chip::LoraSpi::Spim00(p.SERIAL00),
             sck: p.P2_01.into(),
             miso: p.P2_04.into(),
             mosi: p.P2_02.into(),

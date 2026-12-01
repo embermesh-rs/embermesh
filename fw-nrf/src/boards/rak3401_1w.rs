@@ -96,6 +96,8 @@ pub static SPEC: BoardSpec = BoardSpec {
     // FEM enable (P0.21) on. EmberMesh drives both low for System OFF: measured on battery,
     // 9.73 mA with them on and about 249 uA with them off (2026-11-26). Boot sets both high again.
     off_pins: &[(0, 21, Level::Low), (1, 2, Level::Low)],
+    // An SX1262 board.
+    lr2021: None,
 };
 
 // A board cap above ZephCore's would overdrive the PA: fail the build, not the hardware.
@@ -126,7 +128,7 @@ impl BoardDef for Rak3401OneWatt {
         #[allow(unsafe_code)]
         let (busy, dio1) = unsafe { (AnyPin::steal(9), AnyPin::steal(10)) };
         let lora = LoraPins {
-            spi: p.SPI2,
+            spi: crate::chip::LoraSpi::Spim2(p.SPI2),
             sck: p.P0_03.into(),
             miso: p.P0_29.into(),
             mosi: p.P0_30.into(),

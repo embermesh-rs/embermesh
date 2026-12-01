@@ -4,7 +4,7 @@
 //! |---|---|
 //! | P0 | MPSL only: RADIO_0, TIMER10, GRTC_3 |
 //! | P1 | unused |
-//! | P2 | GRTC_2 time driver (CC\[0\]), GPIOTE20/30 (DIO1/BUSY), SERIAL00 (SPIM00, LoRa), SERIAL20 (UARTE20, wired link) |
+//! | P2 | GRTC_2 time driver (CC\[0\]), GPIOTE20/30 (DIO1/BUSY), SERIAL00 or SERIAL22 (the board's LoRa SPIM), SERIAL20 (UARTE20, wired link) |
 //! | P3 | `SWI01`: [`RADIO_EXECUTOR`] running `RadioService::run` |
 //! | P4 | `SWI00` (MPSL low priority), `CLOCK_POWER` (MPSL clock) |
 //! | P5 | SAADC |
@@ -22,7 +22,7 @@ use embassy_nrf::pac::interrupt;
 use embassy_nrf::{bind_interrupts, buffered_uarte, peripherals, saadc, spim};
 use nrf_sdc::mpsl;
 
-/// Priority of the time driver, GPIOTE, the LoRa SPIM and the wired UARTE.
+/// Priority of the time driver, GPIOTE, the LoRa SPIM (either instance) and the wired UARTE.
 pub const PRIO_PERIPHERAL: Priority = Priority::P2;
 /// Priority of the radio executor (`SWI01`).
 pub const PRIO_RADIO_EXECUTOR: Priority = Priority::P3;
@@ -39,6 +39,7 @@ bind_interrupts!(
         TIMER10 => mpsl::HighPrioInterruptHandler;
         GRTC_3 => mpsl::HighPrioInterruptHandler;
         SERIAL00 => spim::InterruptHandler<peripherals::SERIAL00>;
+        SERIAL22 => spim::InterruptHandler<peripherals::SERIAL22>;
         SERIAL20 => buffered_uarte::InterruptHandler<peripherals::SERIAL20>;
         SAADC => saadc::InterruptHandler;
     }
@@ -78,6 +79,7 @@ pub fn hal_config(_spec: &BoardSpec) -> Config {
 /// Sets the priorities of the interrupts this firmware owns (MPSL sets its own).
 pub fn init_priorities() {
     hal_irq::SERIAL00.set_priority(PRIO_PERIPHERAL);
+    hal_irq::SERIAL22.set_priority(PRIO_PERIPHERAL);
     hal_irq::SERIAL20.set_priority(PRIO_PERIPHERAL);
     hal_irq::SAADC.set_priority(PRIO_SAADC);
 }

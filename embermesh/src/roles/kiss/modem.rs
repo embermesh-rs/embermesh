@@ -55,7 +55,8 @@ pub(super) const READ_CHUNK: usize = 64;
 /// fast the host writes (the role runs `service` twice per wake and polls again if input may
 /// remain, see [`KissModem::input_may_remain`]).
 pub(super) const MAX_READS_PER_PASS: usize = 16;
-/// Longest TX power the host can set (`MIN(power, 30)`).
+/// Highest TX power the host can set (`MIN(power, 30)`), as ZephCore: not the board's cap. The
+/// radio adapter clamps what it applies to the cap (`BuildDefaults::max_tx_power_dbm`).
 const MAX_TX_POWER_DBM: u8 = 30;
 
 /// The TX state machine states (`KissModem::TxState`); all-zero is `Idle`.

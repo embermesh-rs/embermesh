@@ -37,11 +37,16 @@ impl Rng for TestCrypto {
 impl CryptoRng for TestCrypto {}
 
 fn cfg() -> BootCfg {
+    cfg_with(BuildDefaults::default())
+}
+
+/// [`cfg`] with another board's build values.
+fn cfg_with(build: BuildDefaults) -> BootCfg {
     BootCfg {
         firmware_version: "v1.18.2-zephcore",
         build_date: "24 Nov 2026",
         manufacturer: "Seeed Xiao nRF52840",
-        build: BuildDefaults::default(),
+        build,
         cli_caps: CliCaps::repeater(),
         build_epoch: 0,
         adv_blob_slots: 20,
@@ -68,7 +73,11 @@ struct Node {
 }
 
 impl Node {
-    fn boot_on(seed: u64, mut store: Store, t: u32) -> (Box<Self>, BootReport) {
+    fn boot_on(seed: u64, store: Store, t: u32) -> (Box<Self>, BootReport) {
+        Self::boot_with(seed, store, t, &cfg())
+    }
+
+    fn boot_with(seed: u64, mut store: Store, t: u32, cfg: &BootCfg) -> (Box<Self>, BootReport) {
         let mut rig = Rig::new();
         rig.clock.set(t);
         rig.rtc = ManualRtc(T0_RTC);
@@ -78,7 +87,7 @@ impl Node {
             block_on(Comp::boot(
                 QueueRadio::new(),
                 &mut store,
-                &cfg(),
+                cfg,
                 &mut sys,
                 &mut TestCrypto(XorShiftRng(seed ^ 0x5555)),
             ))
@@ -262,6 +271,33 @@ fn app_start_reports_self_info() {
     assert_eq!(r.len(), SelfInfo::FIXED_LEN + 8);
     assert_eq!(
         n.one(&[CMD_APP_START, 0, 0]),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+}
+
+/// A board with a lower power cap (the AB Labs LR2021 carrier: 17 dBm). As ZephCore, whose
+/// companion uses the fixed `MAX_LORA_TX_POWER` (22): SELF_INFO reports 22 and
+/// `CMD_SET_RADIO_TX_POWER` accepts up to 22; the radio clamps to the board's cap, and the prefs
+/// sanitiser does at the next boot.
+#[test]
+fn capped_board_keeps_zephcore_companion_power_limits() {
+    let build = BuildDefaults {
+        tx_power_dbm: 17,
+        max_tx_power_dbm: Some(17),
+        ..BuildDefaults::default()
+    };
+    let (mut n, _) = Node::boot_with(11, configured_store(), 0, &cfg_with(build));
+    n.rig.link.connect();
+    n.step();
+    let r = n.one(&[CMD_APP_START, 1, 0, 0, 0, 0, 0, 0, b'm', b'c']);
+    let s = SelfInfo::decode(&r).expect("self info");
+    // The stored 22 dBm is sanitised to the cap at boot; the reported maximum stays 22.
+    assert_eq!((s.tx_power_dbm, s.max_tx_power), (17, 22));
+    assert_eq!(n.one(&[CMD_SET_RADIO_TX_POWER, 20]), [RESP_CODE_OK]);
+    assert_eq!(n.role.prefs().tx_power_dbm, 20);
+    assert_eq!(n.rig.radio.tx_dbm, Some(20));
+    assert_eq!(
+        n.one(&[CMD_SET_RADIO_TX_POWER, 23]),
         [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
     );
 }

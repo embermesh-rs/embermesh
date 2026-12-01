@@ -37,6 +37,8 @@ compile_error!(
 );
 #[cfg(all(feature = "nrf52840", feature = "uart-companion"))]
 compile_error!("feature `uart-companion` needs the nRF54L15 (the nRF52 companion is on USB)");
+#[cfg(all(feature = "nrf52840", feature = "lr2021"))]
+compile_error!("feature `lr2021` needs the nRF54L15 (no nRF52840 board carries an LR2021 yet)");
 #[cfg(all(feature = "nrf52840", feature = "rtt"))]
 compile_error!("feature `rtt` needs the nRF54L15 (the nRF52 images log over USB)");
 

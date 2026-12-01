@@ -7,11 +7,13 @@
 //! registers are secure-only.
 
 use embassy_nrf::Peri;
+use embassy_nrf::gpio::AnyPin;
 use embassy_nrf::peripherals::{
     CRACEN, GRTC_CH7, GRTC_CH8, GRTC_CH9, GRTC_CH10, GRTC_CH11, PPI00_CH1, PPI00_CH3, PPI10_CH0,
     PPI10_CH1, PPI10_CH2, PPI10_CH3, PPI10_CH4, PPI10_CH5, PPI10_CH6, PPI10_CH7, PPI10_CH8,
     PPI10_CH9, PPI10_CH10, PPI10_CH11, PPI20_CH1, PPIB00_CH1, PPIB00_CH2, PPIB00_CH3, PPIB10_CH1,
-    PPIB10_CH2, PPIB10_CH3, PPIB11_CH0, PPIB21_CH0, RRAMC, SAADC, TEMP, TIMER10, TIMER20, WDT1,
+    PPIB10_CH2, PPIB10_CH3, PPIB11_CH0, PPIB21_CH0, RRAMC, SAADC, SERIAL00, SERIAL22, TEMP,
+    TIMER10, TIMER20, WDT1,
 };
 
 pub use ext::{ExtParts, ExtStore};
@@ -34,8 +36,31 @@ pub mod soc;
 pub mod st7735;
 pub mod wired;
 
-/// The peripheral the LoRa radio's SPI bus runs on (SPIM00).
-pub type LoraSpi = embassy_nrf::peripherals::SERIAL00;
+/// The SPIM the LoRa radio's bus runs on, as the board chose it.
+#[derive(Debug)]
+pub enum LoraSpi {
+    /// SPIM00 (`SERIAL00`), on the XIAO's own SPI pins (port P2).
+    Spim00(Peri<'static, SERIAL00>),
+    /// SPIM22 (`SERIAL22`), for a radio wired to port P1. Its core clock is 16 MHz, so 8 MHz is
+    /// its fastest bus clock.
+    Spim22(Peri<'static, SERIAL22>),
+}
+
+impl LoraSpi {
+    /// Starts the SPIM on `sck`, `miso` and `mosi` with `cfg`.
+    pub fn into_spim(
+        self,
+        sck: Peri<'static, AnyPin>,
+        miso: Peri<'static, AnyPin>,
+        mosi: Peri<'static, AnyPin>,
+        cfg: embassy_nrf::spim::Config,
+    ) -> embassy_nrf::spim::Spim<'static> {
+        match self {
+            Self::Spim00(p) => embassy_nrf::spim::Spim::new(p, irq::Irqs, sck, miso, mosi, cfg),
+            Self::Spim22(p) => embassy_nrf::spim::Spim::new(p, irq::Irqs, sck, miso, mosi, cfg),
+        }
+    }
+}
 /// The RRAM controller (for the MPSL timeslot flash).
 pub type FlashPeri = RRAMC;
 /// The watchdog (WDT30; embassy-nrf names it `WDT1` in secure builds).
