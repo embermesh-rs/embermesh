@@ -166,13 +166,18 @@ pub struct BoardSpec {
     /// levels persist in System OFF, so a rail left on keeps drawing). The GPS rail has its own
     /// path ([`crate::chip::gps::shutdown`]) and the LoRa NRESET is held by the radio's sleep.
     pub off_pins: &'static [(u8, u8, Level)],
+    /// The LR2021 wiring beyond [`LoraHwCaps`] (the chip DIO that is the IRQ, the RF-switch DIOs,
+    /// RX boost), on a board whose radio is an LR2021; `None` on an SX126x board. An image built
+    /// with feature `lr2021` needs it.
+    pub lr2021: Option<em_radio::lr2021::Lr2021Config>,
 }
 
 /// The LoRa radio's SPI bus and pins, type-erased so the radio task is one concrete type for
-/// both boards.
+/// every board.
 pub struct LoraPins {
-    /// The SPIM (`chip::LoraSpi`: SPIM2 on the nRF52840).
-    pub spi: Peri<'static, crate::chip::LoraSpi>,
+    /// The SPIM the board wires the radio to (SPIM2 on the nRF52840; SPIM00 or SPIM22 on the
+    /// nRF54L15).
+    pub spi: crate::chip::LoraSpi,
     /// SPI clock.
     pub sck: Peri<'static, AnyPin>,
     /// SPI MISO.
@@ -185,7 +190,8 @@ pub struct LoraPins {
     pub reset: Peri<'static, AnyPin>,
     /// BUSY.
     pub busy: Peri<'static, AnyPin>,
-    /// DIO1 (IRQ), pulled down.
+    /// The radio's IRQ line, pulled down: DIO1 on an SX126x, the DIO named by
+    /// [`BoardSpec::lr2021`] (`irq_dio`) on an LR2021.
     pub dio1: Peri<'static, AnyPin>,
     /// RF switch RX enable, if the board has one.
     pub rx_en: Option<Peri<'static, AnyPin>>,

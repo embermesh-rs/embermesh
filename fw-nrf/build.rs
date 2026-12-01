@@ -81,7 +81,7 @@ const RETAINED_BYTES: u32 = 32;
 
 /// Binary name, chip and application start address. Only the bins of the chip feature that is on
 /// get a `memory.x`.
-const BINS: [(&str, Chip, u32); 30] = [
+const BINS: [(&str, Chip, u32); 33] = [
     ("xiao_nrf52840_repeater", Chip::Nrf52, 0x0002_7000),
     ("xiao_nrf52840_companion", Chip::Nrf52, 0x0002_7000),
     ("heltec_t1_repeater", Chip::Nrf52, 0x0002_6000),
@@ -115,6 +115,10 @@ const BINS: [(&str, Chip, u32); 30] = [
     ("xiao_nrf54l15_sensor", Chip::Nrf54l, 0),
     ("xiao_nrf54l15_kiss", Chip::Nrf54l, 0),
     ("bringup_nrf54", Chip::Nrf54l, 0),
+    // The AB Labs XIAO LR2021 carrier: the XIAO nRF54L15 layout.
+    ("ablabs_xiao_nrf54l15_lr2021_repeater", Chip::Nrf54l, 0),
+    ("ablabs_xiao_nrf54l15_lr2021_companion", Chip::Nrf54l, 0),
+    ("bringup_nrf54_lr2021", Chip::Nrf54l, 0),
     ("p256_selftest", Chip::Nrf54l, 0),
 ];
 

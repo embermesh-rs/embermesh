@@ -229,6 +229,30 @@ test = false
 bench = false
 required-features = ["nrf54l15"]
 
+# AB Labs XIAO LR2021 carrier (XIAO nRF54L15 + Wio-LR2021).
+[[bin]]
+name = "ablabs_xiao_nrf54l15_lr2021_companion"
+path = "src/bin/ablabs_xiao_nrf54l15_lr2021_companion.rs"
+test = false
+bench = false
+required-features = ["nrf54l15", "lr2021"]
+
+[[bin]]
+name = "ablabs_xiao_nrf54l15_lr2021_repeater"
+path = "src/bin/ablabs_xiao_nrf54l15_lr2021_repeater.rs"
+test = false
+bench = false
+required-features = ["nrf54l15", "lr2021"]
+
+# Dev only, not shipped: LR2021 bring-up on the AB Labs carrier (chip ID, PRAM, TCXO, IRQ wire).
+# Never transmits.
+[[bin]]
+name = "bringup_nrf54_lr2021"
+path = "src/bin/bringup_nrf54_lr2021.rs"
+test = false
+bench = false
+required-features = ["nrf54l15", "lr2021"]
+
 [features]
 # The on-target P-256 self-test image (exposes the vendored trouble-host `selftest` hooks).
 p256-selftest = ["trouble-host/selftest"]
@@ -314,6 +338,10 @@ nrf54l15 = [
     "em-app/serial",
     "dep:sha2",
 ]
+# The radio is a Semtech LR2021 instead of an SX126x (the AB Labs XIAO LR2021 carrier). Embassy
+# tasks cannot be generic, so the radio driver type (`chip::radio::BoardChip`) is chosen here, as
+# `epd` chooses the display. The board must declare `BoardSpec::lr2021`. nRF54L15 only for now.
+lr2021 = []
 # nrf54l15 only: the companion also runs its protocol on the UART bridge. On in dev/HIL
 # images, off in release images (ZephCore parity: BLE only).
 uart-companion = []

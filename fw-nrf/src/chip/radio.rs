@@ -1,26 +1,31 @@
-//! The LoRa radio: SPI and pins to an `Sx126x`, the `RadioService` on the radio executor and the
-//! `RadioPort` the mesh task uses.
+//! The LoRa radio: SPI and pins to the board's chip driver, the `RadioService` on the radio
+//! executor and the `RadioPort` the mesh task uses.
 //!
-//! Embassy tasks cannot be generic, so the chip is one concrete [`BoardChip`] for both boards
-//! (`rx_en: Option<Output>`). The radio service never touches storage or the RNG.
+//! Embassy tasks cannot be generic, so the chip is one concrete [`BoardChip`] per image: an
+//! `Sx126x` (`rx_en: Option<Output>`), or an `Lr2021` with feature `lr2021`. The radio service
+//! never touches storage or the RNG.
 
 use em_app::MESH;
+#[cfg(feature = "lr2021")]
+use em_radio::lr2021::{Lr2021, Lr2021Pins};
+#[cfg(not(feature = "lr2021"))]
 use em_radio::sx126x::{NoPin, Sx126x, Sx126xPins};
 use em_radio::timing::preamble_len_for_sf;
 use em_radio::{
-    LoraChipKind, LoraHwCaps, ModemConfig, RadioBufs, RadioPort, RadioService, RadioShared,
-    radio_split,
+    LoraHwCaps, ModemConfig, RadioBufs, RadioPort, RadioService, RadioShared, radio_split,
 };
-use embassy_nrf::gpio::{Input, Level, Output, OutputDrive, Pull};
-use embassy_nrf::spim::{self, Spim};
+use embassy_nrf::Peri;
+use embassy_nrf::gpio::{AnyPin, Input, Level, Output, OutputDrive, Pull};
+use embassy_nrf::spim;
 use embassy_time::Delay;
 
-use super::irq::Irqs;
 use super::spi::ExclusiveSpi;
-use crate::board::LoraPins;
+use crate::board::{BoardSpec, LoraPins};
+use crate::pure::radio_limits::default_tx_power_dbm;
 
-/// The SX126x as wired on both boards: NSS through the SPI device, RXEN optional, no TXEN (the TX
-/// side of the RF switch follows DIO2).
+/// The SX126x as wired on every SX126x board: NSS through the SPI device, RXEN optional, no TXEN
+/// (the TX side of the RF switch follows DIO2).
+#[cfg(not(feature = "lr2021"))]
 pub type BoardChip = Sx126x<
     ExclusiveSpi,
     Input<'static>,
@@ -31,6 +36,11 @@ pub type BoardChip = Sx126x<
     Delay,
 >;
 
+/// The LR2021: NSS through the SPI device, BUSY and the IRQ line as inputs, NRESET. The RF
+/// switch, if any, is on the chip's own DIOs.
+#[cfg(feature = "lr2021")]
+pub type BoardChip = Lr2021<ExclusiveSpi, Input<'static>, Input<'static>, Output<'static>, Delay>;
+
 /// State shared between the radio service, the port and the control handle. The mesh task's
 /// signals are woken by the radio events.
 pub static RADIO_SHARED: RadioShared = RadioShared::new(&MESH, &RADIO_BUFS);
@@ -39,16 +49,16 @@ pub static RADIO_SHARED: RadioShared = RadioShared::new(&MESH, &RADIO_BUFS);
 static RADIO_BUFS: RadioBufs = RadioBufs::new();
 
 /// The configuration the radio comes up with before the role applies its prefs: upstream
-/// MeshCore's defaults (869.618 MHz, BW 62.5 kHz, SF8, CR 4/5, 22 dBm, private sync word 0x12).
-/// The role boots before the radio service starts, so this is only ever applied if the role's
-/// own settings are refused.
-pub fn default_modem() -> ModemConfig {
+/// MeshCore's defaults (869.618 MHz, BW 62.5 kHz, SF8, CR 4/5, private sync word 0x12) at 22 dBm,
+/// or the board's power cap if that is lower. The role boots before the radio service starts,
+/// so this is only ever applied if the role's own settings are refused.
+pub fn default_modem(hw: &LoraHwCaps) -> ModemConfig {
     ModemConfig {
         freq_hz: 869_618_000,
         bw_hz: 62_500,
         sf: 8,
         cr: 5,
-        tx_power_dbm: 22,
+        tx_power_dbm: default_tx_power_dbm(hw.max_power_dbm),
         sync_word: 0x12,
         preamble_len: preamble_len_for_sf(8),
     }
@@ -56,11 +66,36 @@ pub fn default_modem() -> ModemConfig {
 
 /// Builds the chip from the board's pins and splits it into the service (for the radio executor)
 /// and the port (for the mesh task). Touches nothing on the chip: the service probes it.
-pub fn build(pins: LoraPins, hw: LoraHwCaps) -> (RadioService<BoardChip>, RadioPort) {
+pub fn build(pins: LoraPins, spec: &'static BoardSpec) -> (RadioService<BoardChip>, RadioPort) {
+    radio_split(
+        build_chip(pins, spec),
+        spec.lora,
+        default_modem(&spec.lora),
+        &RADIO_SHARED,
+    )
+}
+
+/// The SPI bus and its chip select: 8 MHz (the LR2021's maximum and SPIM22's), mode 0, and 0x00
+/// clocked out on over-read (the LR2021's NOP; the SX126x ignores it).
+fn spi_bus(
+    spi: crate::chip::LoraSpi,
+    sck: Peri<'static, AnyPin>,
+    miso: Peri<'static, AnyPin>,
+    mosi: Peri<'static, AnyPin>,
+    nss: Peri<'static, AnyPin>,
+) -> ExclusiveSpi {
     let mut cfg = spim::Config::default();
     cfg.frequency = spim::Frequency::M8;
-    let bus = Spim::new(pins.spi, Irqs, pins.sck, pins.miso, pins.mosi, cfg);
-    let nss = Output::new(pins.nss, Level::High, OutputDrive::Standard);
+    cfg.orc = 0x00;
+    let bus = spi.into_spim(sck, miso, mosi, cfg);
+    let nss = Output::new(nss, Level::High, OutputDrive::Standard);
+    ExclusiveSpi::new(bus, nss)
+}
+
+/// Builds the SX126x driver from the board's pins without touching the chip. [`build`] wraps
+/// it; a bring-up image can use it to drive the chip without the service.
+#[cfg(not(feature = "lr2021"))]
+pub fn build_chip(pins: LoraPins, spec: &'static BoardSpec) -> BoardChip {
     let chip_pins = Sx126xPins {
         busy: Input::new(pins.busy, Pull::None),
         dio1: Input::new(pins.dio1, Pull::Down),
@@ -70,17 +105,40 @@ pub fn build(pins: LoraPins, hw: LoraHwCaps) -> (RadioService<BoardChip>, RadioP
             .map(|p| Output::new(p, Level::Low, OutputDrive::Standard)),
         tx_en: None::<NoPin>,
     };
-    let chip: BoardChip = Sx126x::new(
-        ExclusiveSpi::new(bus, nss),
+    Sx126x::new(
+        spi_bus(pins.spi, pins.sck, pins.miso, pins.mosi, pins.nss),
         chip_pins,
         Delay,
-        LoraChipKind::Sx1262,
-    );
-    radio_split(chip, hw, default_modem(), &RADIO_SHARED)
+        spec.lora.chip,
+    )
 }
 
-/// Runs the radio service on the radio executor: probe, init, configure, then serve DIO1 and the
-/// port's requests forever.
+/// Builds the LR2021 driver from the board's pins without touching the chip. [`build`] wraps
+/// it; the LR2021 bring-up image drives the chip with it directly.
+///
+/// # Panics
+///
+/// If the board declares no LR2021 wiring (`BoardSpec::lr2021` is `None`): an SX126x board built
+/// with feature `lr2021`, which is a build mistake.
+#[cfg(feature = "lr2021")]
+pub fn build_chip(pins: LoraPins, spec: &'static BoardSpec) -> BoardChip {
+    let board = spec.lr2021.expect("board declares no LR2021 wiring");
+    // The LR2021 switches RF from its own DIOs: a board's `rx_en` is `None` and is not used.
+    let chip_pins = Lr2021Pins {
+        busy: Input::new(pins.busy, Pull::None),
+        irq: Input::new(pins.dio1, Pull::Down),
+        reset: Output::new(pins.reset, Level::High, OutputDrive::Standard),
+    };
+    Lr2021::new(
+        spi_bus(pins.spi, pins.sck, pins.miso, pins.mosi, pins.nss),
+        chip_pins,
+        Delay,
+        board,
+    )
+}
+
+/// Runs the radio service on the radio executor: probe, init, configure, then serve the IRQ line
+/// and the port's requests forever.
 #[embassy_executor::task]
 pub async fn radio_task(service: RadioService<BoardChip>) -> ! {
     service.run().await

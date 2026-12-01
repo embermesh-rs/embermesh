@@ -194,6 +194,17 @@ impl core::fmt::Debug for Early {
 /// Steps 1 to 4 of the boot: the MPU guard, the HAL, the reset reason, the board (rails and LEDs
 /// parked), the logger. Call from `main` before the executor starts.
 pub fn early_init<B: BoardDef>(kind: RoleKind) -> Early {
+    // The radio driver is chosen by feature `lr2021`, the wiring by the board: an image must have
+    // both or neither, or it would panic in `radio::build_chip` at boot (or drive an LR2021 with
+    // the SX126x driver). Checked when this function is instantiated for a board, so `cargo
+    // build` of a mismatched image fails; `cargo check` and clippy do not instantiate it, so a
+    // clippy run with `lr2021` still covers the SX126x bins.
+    const {
+        assert!(
+            B::SPEC.lr2021.is_some() == cfg!(feature = "lr2021"),
+            "the board's LR2021 wiring (`BoardSpec::lr2021`) and feature `lr2021` must match"
+        );
+    }
     mpu_guard::install();
     chip::soc::pre_init(&B::SPEC);
     let p = embassy_nrf::init(chip::irq::hal_config(&B::SPEC));
@@ -660,17 +671,24 @@ impl Hooks {
 
 // --- the run ----------------------------------------------------------------------------------
 
-/// The CLI facts of this build.
 /// The build-time values of `spec`'s board. The board's power ceiling bounds the prefs and
-/// `set tx` (RAK3401 1 W: 22 dBm, the most ZephCore commands into its PA); the radio adapter
-/// clamps to it again.
+/// `set tx` (RAK3401 1 W: 22 dBm, the most ZephCore commands into its PA; the AB Labs LR2021
+/// carrier: 17 dBm), and the default power never exceeds it; the radio adapter clamps to it
+/// again. An LR2021 board accepts bandwidths up to 1000 kHz, as ZephCore's LR2021 builds.
 fn build_defaults(spec: &BoardSpec) -> BuildDefaults {
+    let lr2021 = spec.lora.chip == em_radio::LoraChipKind::Lr2021;
     BuildDefaults {
+        tx_power_dbm: pure::radio_limits::default_tx_power_dbm(spec.lora.max_power_dbm),
         max_tx_power_dbm: Some(spec.lora.max_power_dbm),
+        bw_max_khz: pure::radio_limits::bw_max_khz(
+            lr2021,
+            em_radio::lr2021::BANDWIDTHS.iter().map(|&(hz, _)| hz),
+        ),
         ..BuildDefaults::default()
     }
 }
 
+/// The CLI facts of this build.
 fn cli_caps(kind: RoleKind, spec: &BoardSpec) -> CliCaps {
     CliCaps {
         role: match kind {
@@ -824,7 +842,7 @@ where
     }
 
     // (10) The radio: pins to chip, service and port; the role talks to the port.
-    let (service, port) = radio::build(lora, spec.lora);
+    let (service, port) = radio::build(lora, spec);
     let ctl = port.control();
     let hooks_ctl = port.control();
     let stats_ctl = port.control();

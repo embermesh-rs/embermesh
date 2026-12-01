@@ -36,8 +36,28 @@ pub mod uicr;
 pub mod usbpower;
 pub mod wired;
 
-/// The peripheral the LoRa radio's SPI bus runs on.
-pub type LoraSpi = embassy_nrf::peripherals::SPI2;
+/// The SPIM the LoRa radio's bus runs on, as the board chose it. Every nRF52840 board uses SPIM2
+/// (SPIM3 is the display's).
+#[derive(Debug)]
+pub enum LoraSpi {
+    /// SPIM2.
+    Spim2(Peri<'static, embassy_nrf::peripherals::SPI2>),
+}
+
+impl LoraSpi {
+    /// Starts the SPIM on `sck`, `miso` and `mosi` with `cfg`.
+    pub fn into_spim(
+        self,
+        sck: Peri<'static, AnyPin>,
+        miso: Peri<'static, AnyPin>,
+        mosi: Peri<'static, AnyPin>,
+        cfg: embassy_nrf::spim::Config,
+    ) -> embassy_nrf::spim::Spim<'static> {
+        match self {
+            Self::Spim2(p) => embassy_nrf::spim::Spim::new(p, irq::Irqs, sck, miso, mosi, cfg),
+        }
+    }
+}
 /// The flash controller (for the MPSL timeslot flash).
 pub type FlashPeri = NVMC;
 /// The watchdog.

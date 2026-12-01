@@ -86,7 +86,7 @@ async fn bringup_task(spawner: Spawner, early: Early) -> ! {
 
     // The radio service probes, initialises and configures the chip; the port is ready once it
     // has. Nothing is transmitted.
-    let (service, port) = radio::build(board.lora, spec.lora);
+    let (service, port) = radio::build(board.lora, spec);
     em_app::install_port(port);
     let radio_spawner = fw_nrf::chip::irq::start_radio_executor();
     match radio::radio_task(service) {
