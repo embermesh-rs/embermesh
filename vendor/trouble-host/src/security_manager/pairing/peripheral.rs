@@ -237,6 +237,14 @@ impl Pairing {
                     let pairing_bond = if pairing_data.want_bonding() {
                         if let Err(e) = ops.try_update_bond_information(bond) {
                             error!("[smp] Failed to update bond information: {:?}", e);
+                            if e == Error::Security(Reason::AuthenticationRequirements) {
+                                // A weaker pairing over a stronger bond: a failure, not a completion.
+                                if let Err(e) = ops.try_send_connection_event(ConnectionEvent::PairingFailed(e)) {
+                                    error!("[smp] Failed to send PairingFailed event: {:?}", e);
+                                }
+                                *self = next;
+                                return;
+                            }
                         }
                         Some(bond.clone())
                     } else {
@@ -519,6 +527,9 @@ impl Pairing {
         }
         pairing_data.pairing_method = choose_pairing_method(pairing_data.peer_features, pairing_data.local_features);
         debug!("[smp] Pairing method {:?}", pairing_data.pairing_method);
+        if ops.require_mitm() && pairing_data.pairing_method == PairingMethod::JustWorks {
+            return Err(Error::Security(Reason::AuthenticationRequirements));
+        }
         Ok(())
     }
 
@@ -569,7 +580,8 @@ impl Pairing {
             return Err(Error::InvalidValue);
         };
         let addr = BdAddr::new(payload[1..7].try_into().map_err(|_| Error::InvalidValue)?);
-        pairing_data.peer_address = Address::new(kind, addr);
+        // `peer_address` stays the over-the-air address (it keys the pairing state and f5/f6);
+        // the distributed identity address goes only into the bond.
 
         if let Some(ref mut bond) = &mut pairing_data.bond_information {
             bond.identity.addr = Address::new(kind, addr);
@@ -792,7 +804,7 @@ impl Pairing {
 
 #[cfg(all(test, feature = "central"))]
 mod tests {
-    use bt_hci::param::{AddrKind, BdAddr};
+    use bt_hci::param::BdAddr;
     use rand_chacha::{ChaCha12Core, ChaCha12Rng};
     use rand_core::SeedableRng;
 
@@ -1065,6 +1077,8 @@ mod tests {
             )
             .unwrap();
 
+        let air_address = pairing_data.peer_address;
+
         // Central sends identity address information
         let addr_data: [u8; 7] = [
             0x00, // Public address type
@@ -1094,11 +1108,9 @@ mod tests {
                 bond.identity.addr.addr,
                 BdAddr::new([0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC])
             );
-            assert_eq!(pairing_data.peer_address.kind, AddrKind::PUBLIC);
-            assert_eq!(
-                pairing_data.peer_address.addr,
-                BdAddr::new([0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC])
-            );
+            // The pairing address is the over-the-air one; the identity lives only in the bond.
+            assert_eq!(pairing_data.peer_address, air_address);
+            assert_ne!(pairing_data.peer_address, bond.identity.addr);
         }
 
         // Verify completeness

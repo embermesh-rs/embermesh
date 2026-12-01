@@ -590,6 +590,21 @@ pub fn tidy_table<T: BondTable>(table: &mut T) -> Result<Dropped, TableError> {
     Ok(plan.dropped)
 }
 
+/// Puts the stack's table back to what the flash store holds: clears it, then restores every
+/// stored bond. Used when a pairing was refused: the stack may already have replaced a bond with
+/// the refused pairing's keys, so the table is rebuilt from the store, not from itself.
+///
+/// # Errors
+///
+/// [`TableError`] if the clear failed (the restore is not attempted then).
+pub fn reload_table<T: BondTable, D: BlockDevice>(
+    table: &mut T,
+    store: &mut BondStore<D>,
+) -> Result<usize, TableError> {
+    table.clear()?;
+    Ok(restore_table(table, store))
+}
+
 /// Copies the stored bonds into the stack's table (boot). Returns how many were added.
 pub fn restore_table<T: BondTable, D: BlockDevice>(
     table: &mut T,
@@ -1402,6 +1417,21 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(restore_table(&mut t, &mut s2), 1);
+    }
+
+    /// The attack: the stack's table already holds the refused pairing's keys in place of the
+    /// victim's. `reload_table` brings the victim's bond back from the flash store.
+    #[test]
+    fn reload_table_restores_the_stored_bond_over_a_replaced_one() {
+        let mut s = store();
+        s.save(&[peer(1), peer(2)]).unwrap();
+        let mut t = FakeTable {
+            // Slot 1 was overwritten by the attacker's keys; slot 2 is gone.
+            list: std::vec![peer(9)],
+            ..Default::default()
+        };
+        assert_eq!(reload_table(&mut t, &mut s), Ok(2));
+        assert_eq!(t.list, [peer(1), peer(2)]);
     }
 
     #[test]

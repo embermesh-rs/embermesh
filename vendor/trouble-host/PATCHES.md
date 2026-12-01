@@ -241,3 +241,61 @@ Service Changed on that link (the next reconnect does).
 
 Tests: `gap::tests::zephyr_layout` (every handle, declaration, permission and the PPCP bytes)
 and `gap::tests::default_layout_is_unchanged`, with and without `central`.
+
+## 14. Pairing uses the over-the-air peer address, not the bond's identity (`src/connection_manager.rs`, `src/security_manager/mod.rs`, `src/host.rs`)
+
+Bug: a node that still holds a bond for a phone, and resolves that phone's RPA with the stored
+IRK, replaced `ConnectionStorage::peer_identity` with the bond's identity address in
+`connect_with_rpas`. When the phone had removed its bond and paired again, and the controller gave
+no resolvable peer address, `connection_peer_address` fell back to that identity address, so f5
+and f6 (`handle_dhkey_ea`) ran over the wrong address `A`/`B`. The DHKey check failed (Pairing
+Failed 0x0B) after all passkey rounds. Core spec Vol 3 Part H 2.2.8 says A and B are the
+connection's addresses; Zephyr (`smp.c`) takes them from the connection event, never from a bond.
+
+- `ConnectionStorage::peer_air_addr` (new): the peer RPA from `resolvable_addrs.peer` (random) if
+  there is one, else the reported `peer_addr` with its type reduced to the low bit (a controller
+  may report 0x02/0x03; only 0/1 enters f5/f6). Set in `connect_with_rpas` before `peer_identity`
+  is replaced, and never changed afterwards (the `BondAdded` handler still updates `peer_identity`).
+- One pairing key: `Inner::connection_peer_address` returns `peer_air_addr`, and every pairing-state
+  lookup uses it (`pairing_sm_for`, `is_pairing_in_progress`, `wait_finished`,
+  `SecurityManager::disconnect`, `try_enable_encryption`). The pairing-timeout lookup in
+  `handle_security_event` matches `peer_air_addr` first, then the identity as before.
+- Identity Address Information no longer overwrites `PairingData::peer_address` (peripheral,
+  central and both legacy machines). The distributed identity goes only into the bond. Before, the
+  machine's key stopped equalling `peer_air_addr` once the identity arrived, so `disconnect` left a
+  finished machine (with a copy of the LTK) behind, and a later connection whose air address was
+  that identity matched the stale machine (`InvalidState`, a spurious Pairing Failed).
+- Bond replacement (`add_bond`): an existing bond is replaced only by the same identity address or
+  the same IRK, no longer by "the old IRK resolves the new address" (`Identity::match_identity`),
+  which let a spoofed RPA that resolves with a victim's IRK select the victim's slot.
+- A bond that a pairing has produced (`add_bond_from_pairing`, used by `try_update_bond_information`)
+  never replaces a bond of the same peer with a lower security level or, with `legacy-pairing`, a
+  smaller key size (Zephyr `update_keys_check`). The refusal is `Error::Security(
+  AuthenticationRequirements)`; the peripheral machines (`peripheral`, `legacy_peripheral`) then send
+  `PairingFailed` instead of `PairingComplete` (`OutOfMemory` still completes, as before). Policy for
+  everything else stays in the application.
+- `Stack::set_require_mitm(bool)` (new, default off) and `PairingOps::require_mitm` (default
+  `false`): a peripheral pairing that would use Just Works fails at the Pairing Request with
+  Pairing Failed 0x03 (Authentication Requirements), before the Pairing Response or any key exists.
+  EmberMesh turns it on (`em-app` `ble_run`); `on_pairing_complete` still rejects a level below
+  `EncryptedAuthenticated`, and on rejection restores the stack's table from the flash store
+  (`reload_table`) instead of trusting what the stack holds.
+- `sync_resolving_list` put the update back into the signal when an advertise, connect or scan
+  command is active, instead of dropping the update it had already taken (two pending updates
+  coalesce into a full sync). `poll_cancelled` only hands an update out while all three are idle,
+  so this cannot spin.
+
+Policy is not changed otherwise: the new bond replaces the old by identity in
+`add_bond`/`commit_pairing`, and an authenticated re-pair over a bond is allowed.
+
+Tests (`security_manager`): `pairing_address_is_the_air_address_not_the_bond_identity`,
+`pairing_state_is_keyed_by_the_air_address_when_a_bond_replaces_the_identity`,
+`disconnect_clears_a_finished_pairing_keyed_by_the_air_address`,
+`peer_air_address_kind_is_normalised_to_the_low_bit`,
+`a_weaker_pairing_never_displaces_an_authenticated_bond`,
+`add_bond_replaces_only_an_equal_address_or_irk`; (`pairing`)
+`dhkey_check_needs_the_over_the_air_rpa_as_a` (a peripheral with the RPA as A passes, with the
+identity fails with DHKeyCheckFailed), `require_mitm_refuses_just_works_at_the_pairing_request`,
+`refused_bond_update_is_a_pairing_failure_not_a_completion`; the peripheral IAI test asserts the
+pairing address is unchanged. `crypto` already checks f5/f6 against the Core spec Vol 3 Part H
+Appendix D vectors.

@@ -490,6 +490,10 @@ where
             && self.state.advertise_command_state.is_idle()
             && self.state.scan_command_state.is_idle())
         {
+            // The update was already taken from the signal; put it back (two pending updates
+            // coalesce into a full sync) instead of dropping it, so a bond's IRK is not lost.
+            // `poll_cancelled` only hands it out again while all three commands are idle.
+            self.state.resolving_list_state.borrow_mut().push(update);
             return Ok(());
         }
 

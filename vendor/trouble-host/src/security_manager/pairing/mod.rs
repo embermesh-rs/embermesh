@@ -83,6 +83,11 @@ pub trait PairingOps<P: PacketPool> {
     /// Get the configured passkey, if any.
     /// When Some, this passkey should be used for PassKey Entry pairing instead of generating a random one.
     fn passkey(&self) -> Option<u32>;
+    /// Whether a pairing that would use Just Works must be refused (the application needs MITM
+    /// protection).
+    fn require_mitm(&self) -> bool {
+        false
+    }
     /// The persistent LESC secret key.
     fn secret_key(&self) -> &crate::security_manager::crypto::SecretKey;
     /// The persistent LESC public key.
@@ -390,6 +395,7 @@ mod tests {
     use rand_core::SeedableRng;
 
     use super::*;
+    use crate::security_manager::Reason;
     use crate::{Identity, Packet};
 
     #[derive(Debug)]
@@ -435,6 +441,9 @@ mod tests {
         pub(crate) bondable: bool,
         pub(crate) oob_available: bool,
         pub(crate) passkey: Option<u32>,
+        pub(crate) require_mitm: bool,
+        /// Makes `try_update_bond_information` fail with this error.
+        pub(crate) update_bond_error: Option<Error>,
         pub(crate) secret_key: crate::security_manager::crypto::SecretKey,
         pub(crate) public_key: crate::security_manager::crypto::PublicKey,
     }
@@ -452,6 +461,8 @@ mod tests {
                 bondable: false,
                 oob_available: false,
                 passkey: None,
+                require_mitm: false,
+                update_bond_error: None,
                 secret_key,
                 public_key,
             }
@@ -501,7 +512,14 @@ mod tests {
         }
 
         fn try_update_bond_information(&mut self, bond: &BondInformation) -> Result<(), Error> {
-            Ok(())
+            match self.update_bond_error.clone() {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        }
+
+        fn require_mitm(&self) -> bool {
+            self.require_mitm
         }
 
         fn connection_handle(&mut self) -> ConnHandle {
@@ -1202,39 +1220,57 @@ mod tests {
         num_central_data_sent: &mut usize,
         num_peripheral_data_sent: &mut usize,
     ) {
+        try_transmit_packets(
+            peripheral_ops,
+            central_ops,
+            rng,
+            peripheral_pairing,
+            central_pairing,
+            num_central_data_sent,
+            num_peripheral_data_sent,
+        )
+        .unwrap();
+    }
+
+    /// Like `transmit_packets`, but returns the first error a side returns.
+    fn try_transmit_packets<const N: usize>(
+        peripheral_ops: &mut TestOps<N>,
+        central_ops: &mut TestOps<N>,
+        rng: &mut ChaCha12Rng,
+        peripheral_pairing: &mut Pairing,
+        central_pairing: &mut Pairing,
+        num_central_data_sent: &mut usize,
+        num_peripheral_data_sent: &mut usize,
+    ) -> Result<(), Error> {
         let mut loop_count = 0;
         loop {
             let saved_num_central_data_sent = *num_central_data_sent;
             let saved_num_peripheral_data_sent = *num_peripheral_data_sent;
 
             while *num_central_data_sent < central_ops.sent_packets.len() {
-                peripheral_pairing
-                    .handle_l2cap_command(
-                        central_ops.sent_packets[*num_central_data_sent].command,
-                        central_ops.sent_packets[*num_central_data_sent].payload(),
-                        peripheral_ops,
-                        rng,
-                    )
-                    .unwrap();
+                peripheral_pairing.handle_l2cap_command(
+                    central_ops.sent_packets[*num_central_data_sent].command,
+                    central_ops.sent_packets[*num_central_data_sent].payload(),
+                    peripheral_ops,
+                    rng,
+                )?;
                 *num_central_data_sent += 1;
             }
 
             while *num_peripheral_data_sent < peripheral_ops.sent_packets.len() {
-                central_pairing
-                    .handle_l2cap_command(
-                        peripheral_ops.sent_packets[*num_peripheral_data_sent].command,
-                        peripheral_ops.sent_packets[*num_peripheral_data_sent].payload(),
-                        central_ops,
-                        rng,
-                    )
-                    .unwrap();
+                central_pairing.handle_l2cap_command(
+                    peripheral_ops.sent_packets[*num_peripheral_data_sent].command,
+                    peripheral_ops.sent_packets[*num_peripheral_data_sent].payload(),
+                    central_ops,
+                    rng,
+                )?;
                 *num_peripheral_data_sent += 1;
             }
 
             if saved_num_central_data_sent == *num_central_data_sent
                 && saved_num_peripheral_data_sent == *num_peripheral_data_sent
             {
-                break;
+                return Ok(());
             }
 
             loop_count += 1;
@@ -1242,6 +1278,123 @@ mod tests {
                 panic!("Too many loops");
             }
         }
+    }
+
+    /// The peripheral runs f5/f6 over the address the central really used (an RPA). A peripheral
+    /// that used the bond's identity address instead fails the DHKey check (the bug fixed in
+    /// PATCHES.md section 14).
+    #[test]
+    fn dhkey_check_needs_the_over_the_air_rpa_as_a() {
+        let peripheral = Address::random([0xff, 1, 2, 3, 4, 5]);
+        let rpa = Address::random([0x5a, 2, 2, 3, 4, 0x77]);
+        let identity = Address::new(bt_hci::param::AddrKind::PUBLIC, bt_hci::param::BdAddr::new([0xcc, 2, 3, 4, 5, 6]));
+
+        for (peer_seen_by_peripheral, ok) in [(rpa, true), (identity, false)] {
+            let mut peripheral_ops = TestOps::<10>::new(0xDEAD);
+            let mut central_ops = TestOps::<10>::new(0xBEEF);
+            let mut peripheral_pairing =
+                Pairing::new_peripheral(peripheral, peer_seen_by_peripheral, IoCapabilities::NoInputNoOutput);
+            let mut central_pairing =
+                Pairing::initiate_central(rpa, peripheral, &mut central_ops, IoCapabilities::NoInputNoOutput, true)
+                    .unwrap();
+            let mut rng: ChaCha12Rng = ChaCha12Core::seed_from_u64(1).into();
+            let (mut c, mut p) = (0, 0);
+            let r = try_transmit_packets(
+                &mut peripheral_ops,
+                &mut central_ops,
+                &mut rng,
+                &mut peripheral_pairing,
+                &mut central_pairing,
+                &mut c,
+                &mut p,
+            );
+            if ok {
+                r.unwrap();
+                assert_eq!(central_ops.encryptions[0], peripheral_ops.encryptions[0]);
+            } else {
+                assert_eq!(r, Err(Error::Security(Reason::DHKeyCheckFailed)));
+            }
+        }
+    }
+
+    /// A peripheral that requires MITM refuses a Just Works pairing at the Pairing Request,
+    /// before any key exists.
+    #[test]
+    fn require_mitm_refuses_just_works_at_the_pairing_request() {
+        let peripheral = Address::random([0xff, 1, 2, 3, 4, 5]);
+        let central = Address::random([0xff, 2, 2, 3, 4, 5]);
+        let mut peripheral_ops = TestOps::<10>::new(0xDEAD);
+        let mut central_ops = TestOps::<10>::new(0xBEEF);
+        peripheral_ops.require_mitm = true;
+        let mut peripheral_pairing = Pairing::new_peripheral(peripheral, central, IoCapabilities::DisplayOnly);
+        let mut central_pairing =
+            Pairing::initiate_central(central, peripheral, &mut central_ops, IoCapabilities::NoInputNoOutput, true)
+                .unwrap();
+        let mut rng: ChaCha12Rng = ChaCha12Core::seed_from_u64(1).into();
+        let (mut c, mut p) = (0, 0);
+        let r = try_transmit_packets(
+            &mut peripheral_ops,
+            &mut central_ops,
+            &mut rng,
+            &mut peripheral_pairing,
+            &mut central_pairing,
+            &mut c,
+            &mut p,
+        );
+        assert_eq!(r, Err(Error::Security(Reason::AuthenticationRequirements)));
+        assert!(peripheral_ops.encryptions.is_empty());
+        assert!(peripheral_ops.sent_packets.is_empty(), "no Pairing Response goes out");
+    }
+
+    /// A pairing whose bond update is refused as a downgrade ends in PairingFailed, never
+    /// PairingComplete.
+    #[test]
+    fn refused_bond_update_is_a_pairing_failure_not_a_completion() {
+        let peripheral = Address::random([0xff, 1, 2, 3, 4, 5]);
+        let central = Address::random([0xff, 2, 2, 3, 4, 5]);
+        let mut peripheral_ops = TestOps::<80>::new(0xDEAD);
+        let mut central_ops = TestOps::<80>::new(0xBEEF);
+        peripheral_ops.bondable = true;
+        central_ops.bondable = true;
+        peripheral_ops.update_bond_error = Some(Error::Security(Reason::AuthenticationRequirements));
+        let mut peripheral_pairing = Pairing::new_peripheral(peripheral, central, IoCapabilities::NoInputNoOutput);
+        let mut central_pairing =
+            Pairing::initiate_central(central, peripheral, &mut central_ops, IoCapabilities::NoInputNoOutput, true)
+                .unwrap();
+        let mut rng: ChaCha12Rng = ChaCha12Core::seed_from_u64(1).into();
+        let (mut c, mut p) = (0, 0);
+        transmit_packets(
+            &mut peripheral_ops,
+            &mut central_ops,
+            &mut rng,
+            &mut peripheral_pairing,
+            &mut central_pairing,
+            &mut c,
+            &mut p,
+        );
+        central_pairing
+            .handle_event(Event::LinkEncryptedResult(true), &mut central_ops, &mut rng)
+            .unwrap();
+        peripheral_pairing
+            .handle_event(Event::LinkEncryptedResult(true), &mut peripheral_ops, &mut rng)
+            .unwrap();
+        transmit_packets(
+            &mut peripheral_ops,
+            &mut central_ops,
+            &mut rng,
+            &mut peripheral_pairing,
+            &mut central_pairing,
+            &mut c,
+            &mut p,
+        );
+        assert!(matches!(
+            peripheral_ops.connection_events[0],
+            ConnectionEvent::PairingFailed(Error::Security(Reason::AuthenticationRequirements))
+        ));
+        assert!(!peripheral_ops
+            .connection_events
+            .iter()
+            .any(|e| matches!(e, ConnectionEvent::PairingComplete { .. })));
     }
 
     #[test]

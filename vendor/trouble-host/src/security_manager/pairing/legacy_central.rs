@@ -588,7 +588,8 @@ impl Pairing {
             return Err(Error::InvalidValue);
         };
         let addr = BdAddr::new(payload[1..7].try_into().map_err(|_| Error::InvalidValue)?);
-        pairing_data.peer_address = Address::new(kind, addr);
+        // `peer_address` stays the over-the-air address (it keys the pairing state and f5/f6);
+        // the distributed identity address goes only into the bond.
 
         if let Some(ref mut bond) = &mut pairing_data.bond_information {
             bond.identity.addr = Address::new(kind, addr);

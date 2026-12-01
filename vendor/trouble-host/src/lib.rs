@@ -987,6 +987,13 @@ impl<'stack, C: Controller, P: PacketPool> Stack<'stack, C, P> {
         self.host_state.connections.security_manager.set_passkey(passkey);
     }
 
+    /// Require MITM protection: a peripheral-side pairing that would use Just Works is refused with
+    /// Pairing Failed (Authentication Requirements) before any key is made. Off by default.
+    #[cfg(feature = "security")]
+    pub fn set_require_mitm(&self, enabled: bool) {
+        self.host_state.connections.security_manager.set_require_mitm(enabled);
+    }
+
     /// Enable or disable secure connections only mode.
     ///
     /// When enabled, legacy pairing is rejected even if the `legacy-pairing` feature is compiled in.
