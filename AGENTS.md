@@ -31,9 +31,12 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
 ```
 
 - Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `rak3401-1w` (`rak`), `lilygo-techo`
-  (`techo`), `xiao-nrf54l15` (`xiao54`), `xiao-esp32s3` (`xiaos3`), `rak3112`. The RAK3112 (the
-  module on the RAK3312 core) is for development and test: its images are built, never released,
-  until soaked. Roles: `companion`, `repeater`, `room-server`, `sensor`,
+  (`techo`), `xiao-nrf54l15` (`xiao54`), `ablabs-xiao-nrf54l15-lr2021` (`xiao54lr`),
+  `xiao-esp32s3` (`xiaos3`), `rak3112`. The RAK3112 (the
+  module on the RAK3312 core) and the AB Labs XIAO LR2021 carrier (`xiao54lr`: a XIAO nRF54L15
+  with an LR2021 radio, feature `lr2021`; roles `companion` and `repeater`, plus the
+  `bringup_nrf54_lr2021` dev image) are for development and test: their images are built, never
+  released, until soaked (and, for the LR2021, until the PRAM licence review is done). Roles: `companion`, `repeater`, `room-server`, `sensor`,
   `kiss`, and `observer` (ESP32-S3 boards only, feature `wifi`; built and tested but not released
   while `OBSERVER_RELEASED` in `xtask/src/table.rs` is false; about 1.2 MB); `bringup` and `p256-selftest` are debug-only and never shipped.
 - Output goes to `fw-nrf/out/` (ESP32-S3: `fw-esp/out/`). Details: `docs/building.md`,
@@ -47,7 +50,8 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   the file does no harm to nRF builds.
 - On nRF52840, `--serial` is required. Never guess the board: several boards share one flash base,
   so an image for the wrong board passes every check. Ask which board and serial.
-- On nRF54L15, `--serial` is an optional probe selector (`VID:PID:SERIAL`).
+- On nRF54L15, `--serial` is an optional probe selector (`VID:PID:SERIAL`), except on `xiao54lr`:
+  there it is required, and the xiao54 default probe is refused (see "Flash safety" below).
 - Host crates build on stable. Firmware builds on the pinned nightly. Do not change the pin
   without building all images.
 
@@ -76,6 +80,8 @@ cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-defau
   --features nrf54l15,uart-companion,debug-awake -- -D warnings
 cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
   --features nrf54l15,p256-selftest -- -D warnings
+cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
+  --features nrf54l15,lr2021,uart-companion,debug-awake -- -D warnings
 cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
   --features nrf54l15,uart-companion,debug-awake,rtt,hang-test -- -D warnings
 ```
@@ -156,13 +162,22 @@ A mistake here can brick a board or flash someone else's.
   and the wrong board has been flashed this way.
 - Only one process may read a serial port at a time. Stop any monitor before you flash or test.
 - Never write the nRF UICR. It can lock a chip permanently.
-- On nRF54L15, use only `cargo xtask {backup,flash,restore,recover} xiao54` or the scripts
-  `fw-nrf/tools/nrf54-*.sh`. Back up with `cargo xtask backup xiao54 <dir>` (`nrf54-backup.sh`) before any
+- On nRF54L15, use only `cargo xtask {backup,flash,restore,recover} xiao54|xiao54lr` or, for
+  xiao54 only, the scripts `fw-nrf/tools/nrf54-*.sh`. Back up with `cargo xtask backup xiao54 <dir>` (`nrf54-backup.sh`) before any
   erase. `cargo xtask recover xiao54 <dir>` (`nrf54-recover.sh`) is the only tool that erases the whole chip;
-  `restore` puts the backup's `full.bin` back without an erase. Backups from the scripts have no
-  `board.txt` and count as legacy xiao54 backups; xtask and the scripts refuse a `board.txt` for any other board.
-- The nRF54 tools default to the maintainers' probe. That is the default, overridable with
-  `NRF54_PROBE`. Set `NRF54_PROBE` to your own probe; do not edit the scripts or the xtask code.
+  `restore` puts the backup's `full.bin` back without an erase. `nrf54-backup.sh`
+  writes the xiao54 `board.txt`; only older backups lack it and count as legacy xiao54 backups. xtask
+  and the scripts refuse a `board.txt` for any other board, and xtask refuses a backup without one
+  for `xiao54lr`. The scripts are xiao54 only: drive the LR2021 carrier through xtask.
+- The nRF54 tools default to the maintainers' probe (the SX1262 XIAO). That is the default,
+  overridable with `NRF54_PROBE`. Set `NRF54_PROBE` to your own probe; do not edit the scripts or
+  the xtask code.
+- Flash safety, `xiao54lr`: `flash`, `backup`, `restore` and `recover` require `--serial`. There is
+  no default probe, `NRF54_PROBE` is not used, and the xiao54 default probe is refused. An SX1262
+  image on the LR2021 carrier drives pins against the other radio's outputs. xtask prints the board
+  and probe before it writes. The nRF54 `board.txt` records no device id, so a backup can be
+  restored onto a different carrier (an identity clone); restore only onto the node the backup came
+  from.
 - Do not erase the whole chip on nRF52840. The firmware keeps identity, prefs and bonds outside the app area.
 - On the ESP32-S3 boards, use only `cargo xtask {backup,flash,restore,recover} <board> --serial <MAC>`.
   Address a board by its MAC, which is in `/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_<MAC>-if00`.
