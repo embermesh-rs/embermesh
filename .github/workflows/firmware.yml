@@ -68,6 +68,10 @@ jobs:
         run: >
           cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf
           --no-default-features --features nrf54l15,p256-selftest -- -D warnings
+      - name: clippy (nRF54L15, LR2021 carrier)
+        run: >
+          cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf
+          --no-default-features --features nrf54l15,lr2021,uart-companion,debug-awake -- -D warnings
 
   fw-esp:
     name: fw-esp format, clippy and build (ESP32-S3)

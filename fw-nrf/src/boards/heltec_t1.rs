@@ -115,6 +115,8 @@ pub static SPEC: BoardSpec = BoardSpec {
         (0, 15, Level::High),
         (0, 9, Level::Low),
     ],
+    // An SX1262 board.
+    lr2021: None,
 };
 
 impl BoardDef for HeltecT1 {
@@ -183,7 +185,7 @@ impl BoardDef for HeltecT1 {
         let adc_enable = Output::new(p.P0_11, Level::Low, OutputDrive::Standard);
 
         let lora = LoraPins {
-            spi: p.SPI2,
+            spi: crate::chip::LoraSpi::Spim2(p.SPI2),
             sck: p.P1_13.into(),
             miso: p.P0_03.into(),
             mosi: p.P1_14.into(),

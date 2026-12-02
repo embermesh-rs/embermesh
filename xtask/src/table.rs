@@ -88,6 +88,8 @@ pub enum Board {
     Techo,
     /// Seeed XIAO nRF54L15.
     Xiao54,
+    /// AB Labs XIAO LR2021 carrier with a Seeed XIAO nRF54L15 (LR2021 radio, not SX1262).
+    Xiao54Lr2021,
     /// Seeed XIAO ESP32-S3 with the Wio-SX1262 (8 MB flash).
     XiaoEsp32s3,
     /// RAK3112 (ESP32-S3R8, 16 MB flash). Its images are for development and test until soaked.
@@ -96,12 +98,13 @@ pub enum Board {
 
 impl Board {
     /// Every board, in table order.
-    pub const ALL: [Board; 7] = [
+    pub const ALL: [Board; 8] = [
         Board::Xiao,
         Board::HeltecT1,
         Board::Rak3401,
         Board::Techo,
         Board::Xiao54,
+        Board::Xiao54Lr2021,
         Board::XiaoEsp32s3,
         Board::Rak3112,
     ];
@@ -114,6 +117,7 @@ impl Board {
             Board::Rak3401 => "rak3401-1w",
             Board::Techo => "lilygo-techo",
             Board::Xiao54 => "xiao-nrf54l15",
+            Board::Xiao54Lr2021 => "ablabs-xiao-nrf54l15-lr2021",
             Board::XiaoEsp32s3 => "xiao-esp32s3",
             Board::Rak3112 => "rak3112",
         }
@@ -127,7 +131,7 @@ impl Board {
             Board::Rak3401 | Board::HeltecT1 | Board::Techo => Some(0x00B6),
             // s140 7.3.0
             Board::Xiao => Some(0x0123),
-            Board::Xiao54 | Board::XiaoEsp32s3 | Board::Rak3112 => None,
+            Board::Xiao54 | Board::Xiao54Lr2021 | Board::XiaoEsp32s3 | Board::Rak3112 => None,
         }
     }
 
@@ -138,9 +142,20 @@ impl Board {
             Board::Rak3401 => "rak",
             Board::Techo => "techo",
             Board::Xiao54 => "xiao54",
+            Board::Xiao54Lr2021 => "xiao54lr",
             Board::XiaoEsp32s3 => "xiaos3",
             Board::Rak3112 => "rak3112",
         }
+    }
+
+    /// Whether the board's probe must be named with `--serial`, with no default probe.
+    ///
+    /// The default probe (`NRF54_PROBE`, else the maintainers' test probe) sits on the SX1262
+    /// XIAO nRF54L15. The LR2021 carrier has other radio wiring: an image flashed to the wrong
+    /// one drives pins against the other radio's outputs (an SX1262 image drives P2.01 as SCK
+    /// into the LR2021 carrier's DIO8). So flash, backup, restore and recover on it never guess.
+    pub const fn requires_probe_serial(self) -> bool {
+        matches!(self, Board::Xiao54Lr2021)
     }
 
     /// Looks a board up by its canonical name or short alias.
@@ -290,6 +305,9 @@ pub enum Feature {
     /// WiFi OTA updates of `fw-esp` through its hotspot (the companion, repeater and room-server
     /// images; the images with [`Feature::Wifi`] have it through that).
     Ota,
+    /// The LR2021 radio driver in place of the SX126x one (`fw-nrf`, nRF54L15 only: the AB Labs
+    /// XIAO LR2021 carrier).
+    Lr2021,
 }
 
 impl Feature {
@@ -304,6 +322,7 @@ impl Feature {
             Feature::P256Selftest => "p256-selftest",
             Feature::Wifi => "wifi",
             Feature::Ota => "ota",
+            Feature::Lr2021 => "lr2021",
         }
     }
 }
@@ -347,7 +366,7 @@ const fn img(
     target_kib: u32,
 ) -> Image {
     let chip = match board {
-        Board::Xiao54 => Chip::Nrf54l15,
+        Board::Xiao54 | Board::Xiao54Lr2021 => Chip::Nrf54l15,
         Board::XiaoEsp32s3 | Board::Rak3112 => Chip::Esp32s3,
         _ => Chip::Nrf52840,
     };
@@ -360,11 +379,12 @@ const fn img(
         base,
         target_kib,
         shipped: !role.is_dev() && !role.is_tool(),
-        // RAK3112 images are dev and test only until they have been soaked; so are the observer
-        // images until `OBSERVER_RELEASED` and the `*-uplink` images until `UPLINK_RELEASED`.
+        // RAK3112 and LR2021-carrier images are dev and test only until they have been soaked; so
+        // are the observer images until `OBSERVER_RELEASED` and the `*-uplink` images until
+        // `UPLINK_RELEASED`.
         release: !role.is_dev()
             && !role.is_tool()
-            && !matches!(board, Board::Rak3112)
+            && !matches!(board, Board::Rak3112 | Board::Xiao54Lr2021)
             && (OBSERVER_RELEASED || !matches!(role, Role::Observer))
             && (UPLINK_RELEASED || !matches!(role, Role::RepeaterUplink | Role::RoomServerUplink)),
     }
@@ -408,7 +428,7 @@ const OBSERVER_RELEASED: bool = false;
 /// built and tested, but not released until they have passed the hardware tests and a 24 h soak.
 const UPLINK_RELEASED: bool = false;
 
-use Board::{HeltecT1, Rak3112, Rak3401, Techo, Xiao, Xiao54, XiaoEsp32s3};
+use Board::{HeltecT1, Rak3112, Rak3401, Techo, Xiao, Xiao54, Xiao54Lr2021, XiaoEsp32s3};
 use Role::{
     Bringup, Companion, Kiss, Maint, Observer, P256Selftest, Repeater, RepeaterUplink, RoomServer,
     RoomServerUplink, Sensor,
@@ -423,7 +443,7 @@ const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::
 /// (as `repeater-uplink` is the `repeater` with feature `wifi`): add a [`Role`] (whose
 /// [`Role::base`] is the node role it runs, so OTA packages stay interchangeable), a `fw-esp`
 /// binary with its `[[bin]]` entry, and the row's size target.
-pub const IMAGES: [Image; 45] = [
+pub const IMAGES: [Image; 48] = [
     img(
         Xiao,
         Repeater,
@@ -595,6 +615,34 @@ pub const IMAGES: [Image; 45] = [
         0,
         0,
     ),
+    // The AB Labs XIAO LR2021 carrier (XIAO nRF54L15): built, never released until the hardware
+    // tests, a 24 h soak and the PRAM licence review pass. Size targets are the role targets, as
+    // the xiao54's; the first builds measured 381 KiB (companion) and 231 KiB (repeater), about
+    // 7 KiB below the xiao54's.
+    img(
+        Xiao54Lr2021,
+        Companion,
+        "ablabs_xiao_nrf54l15_lr2021_companion",
+        &[Feature::Lr2021],
+        0,
+        560,
+    ),
+    img(
+        Xiao54Lr2021,
+        Repeater,
+        "ablabs_xiao_nrf54l15_lr2021_repeater",
+        &[Feature::Lr2021],
+        0,
+        450,
+    ),
+    img(
+        Xiao54Lr2021,
+        Bringup,
+        "bringup_nrf54_lr2021",
+        &[Feature::Lr2021],
+        0,
+        0,
+    ),
     // ESP32-S3, built in `fw-esp` (base 0x10000, the `ota_0` partition).
     img(
         XiaoEsp32s3,
@@ -744,7 +792,7 @@ mod tests {
                 count(Chip::Nrf54l15),
                 count(Chip::Esp32s3)
             ),
-            (17, 5, 15)
+            (17, 7, 15)
         );
     }
 
@@ -769,7 +817,7 @@ mod tests {
         for i in &IMAGES {
             let want = match i.board {
                 Board::Xiao => 0x27000,
-                Board::Xiao54 => 0,
+                Board::Xiao54 | Board::Xiao54Lr2021 => 0,
                 Board::XiaoEsp32s3 | Board::Rak3112 => 0x10000,
                 _ => 0x26000,
             };
@@ -787,6 +835,7 @@ mod tests {
                 Board::Rak3401 => "rak3401_1w",
                 Board::Techo => "lilygo_techo",
                 Board::Xiao54 => "xiao_nrf54l15",
+                Board::Xiao54Lr2021 => "ablabs_xiao_nrf54l15_lr2021",
                 Board::XiaoEsp32s3 => "xiao_esp32s3",
                 Board::Rak3112 => "rak3112",
             };
@@ -811,7 +860,13 @@ mod tests {
             for f in i.features {
                 assert!(seen.insert(f), "{} repeats {f}", i.bin);
                 if i.chip == Chip::Nrf54l15 {
-                    assert_eq!(*f, Feature::P256Selftest, "{} has {f}", i.bin);
+                    assert!(
+                        matches!(f, Feature::P256Selftest | Feature::Lr2021),
+                        "{} has {f}",
+                        i.bin
+                    );
+                } else {
+                    assert_ne!(*f, Feature::Lr2021, "{} has {f}", i.bin);
                 }
                 if i.chip == Chip::Esp32s3 {
                     assert!(
@@ -827,6 +882,13 @@ mod tests {
             assert_eq!(
                 i.features.contains(&Feature::P256Selftest),
                 i.role == Role::P256Selftest,
+                "{}",
+                i.bin
+            );
+            // The LR2021 driver exactly on the LR2021 carrier's images.
+            assert_eq!(
+                i.features.contains(&Feature::Lr2021),
+                i.board == Board::Xiao54Lr2021,
                 "{}",
                 i.bin
             );
@@ -958,6 +1020,8 @@ mod tests {
             ("techo", Board::Techo),
             ("xiao-nrf54l15", Board::Xiao54),
             ("xiao54", Board::Xiao54),
+            ("ablabs-xiao-nrf54l15-lr2021", Board::Xiao54Lr2021),
+            ("xiao54lr", Board::Xiao54Lr2021),
             ("xiao-esp32s3", Board::XiaoEsp32s3),
             ("xiaos3", Board::XiaoEsp32s3),
             ("rak3112", Board::Rak3112),
@@ -1039,12 +1103,18 @@ mod tests {
             Board::Rak3401,
             Board::Techo,
             Board::Xiao54,
+            Board::Xiao54Lr2021,
         ] {
             assert!(find(b, Role::Observer).is_none(), "{b}");
         }
-        // Every nRF image is released exactly when it is shipped.
+        // Every nRF image is released exactly when it is shipped, except the LR2021 carrier's:
+        // built, never released until the hardware tests, the soak and the PRAM licence review.
         for i in IMAGES.iter().filter(|i| i.chip != Chip::Esp32s3) {
-            assert_eq!(i.release, i.shipped, "{}", i.bin);
+            if i.board == Board::Xiao54Lr2021 {
+                assert!(!i.release, "{}", i.bin);
+            } else {
+                assert_eq!(i.release, i.shipped, "{}", i.bin);
+            }
         }
         // `rak` stays the RAK3401.
         assert_eq!(Board::parse("rak"), Some(Board::Rak3401));
@@ -1127,6 +1197,48 @@ mod tests {
         );
         assert_eq!(Feature::Wifi.name(), "wifi");
         assert_eq!(Role::parse("nope"), None);
+    }
+
+    #[test]
+    fn the_lr2021_carrier_rows_are_as_designed() {
+        let rows: Vec<_> = IMAGES
+            .iter()
+            .filter(|i| i.board == Board::Xiao54Lr2021)
+            .map(|i| (i.role, i.bin, i.target_kib, i.shipped, i.release, i.base))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    Role::Companion,
+                    "ablabs_xiao_nrf54l15_lr2021_companion",
+                    560,
+                    true,
+                    false,
+                    0
+                ),
+                (
+                    Role::Repeater,
+                    "ablabs_xiao_nrf54l15_lr2021_repeater",
+                    450,
+                    true,
+                    false,
+                    0
+                ),
+                (Role::Bringup, "bringup_nrf54_lr2021", 0, false, false, 0),
+            ]
+        );
+        assert!(
+            IMAGES
+                .iter()
+                .filter(|i| i.board == Board::Xiao54Lr2021)
+                .all(|i| i.chip == Chip::Nrf54l15 && i.features == [Feature::Lr2021])
+        );
+        assert_eq!(Feature::Lr2021.name(), "lr2021");
+        // Only the carrier needs `--serial`; the maintainers' xiao54 keeps its default probe.
+        for b in Board::ALL {
+            assert_eq!(b.requires_probe_serial(), b == Board::Xiao54Lr2021, "{b}");
+        }
     }
 
     #[test]

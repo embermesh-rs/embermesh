@@ -12,4 +12,6 @@ pub mod xiao_nrf52840;
 
 // The nRF54L15 boards.
 #[cfg(feature = "nrf54l15")]
+pub mod ablabs_xiao_nrf54l15_lr2021;
+#[cfg(feature = "nrf54l15")]
 pub mod xiao_nrf54l15;

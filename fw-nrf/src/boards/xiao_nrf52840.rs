@@ -79,6 +79,8 @@ pub static SPEC: BoardSpec = BoardSpec {
     lora_nreset: (0, 28),
     // No switched rail: ZephCore's power-off only holds the LoRa NRESET low.
     off_pins: &[],
+    // An SX1262 board.
+    lr2021: None,
 };
 
 impl BoardDef for XiaoNrf52840 {
@@ -95,7 +97,7 @@ impl BoardDef for XiaoNrf52840 {
         let vbat_enable = Output::new(p.P0_14, Level::Low, OutputDrive::Standard);
 
         let lora = LoraPins {
-            spi: p.SPI2,
+            spi: crate::chip::LoraSpi::Spim2(p.SPI2),
             sck: p.P1_13.into(),
             miso: p.P1_14.into(),
             mosi: p.P1_15.into(),

@@ -115,7 +115,9 @@ nRF52840 images (17):
 | LilyGo T-Echo | `lilygo_techo_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
 | RAK3401 + RAK13302 1 W | `rak3401_1w_{repeater,companion}` | `0x26000` |
 
-nRF54L15 images (5, plus a `-dev` copy of each): `xiao_nrf54l15_{repeater,companion,room_server,sensor,kiss}`.
+nRF54L15 images (7, plus a `-dev` copy of each): `xiao_nrf54l15_{repeater,companion,room_server,sensor,kiss}` and, for the
+AB Labs XIAO LR2021 carrier (`xiao54lr`, feature `lr2021`), `ablabs_xiao_nrf54l15_lr2021_{companion,repeater}`. The carrier's
+images are built but not released. The dev-only `bringup_nrf54_lr2021` checks the radio and never transmits.
 The app starts at address 0. Do not flash the `-dev` copies on a node you use: they turn on
 `uart-companion`, `debug-awake`, `rtt` and `hang-test` (the `hang` and `panic` console commands), and the
 companion keeps its log records at the DEBUG level, for hardware testing (log over RTT: [`rtt.md`](rtt.md)).
@@ -181,14 +183,14 @@ nRF52840 (below `0x14A000` on nRF54L15).
 | `cargo xtask ota-keygen <dir>` | Make an OTA signing key in `<dir>` and print its public key. |
 
 Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `rak3401-1w` (`rak`), `lilygo-techo` (`techo`),
-`xiao-nrf54l15` (`xiao54`), `xiao-esp32s3` (`xiaos3`), `rak3112`. Roles: `companion`, `repeater`, `room-server`, `sensor`, `kiss`, `observer` and the uplink images `repeater-uplink` and `room-server-uplink` (short name `room-uplink`) (ESP32-S3 boards only), and the
+`xiao-nrf54l15` (`xiao54`), `ablabs-xiao-nrf54l15-lr2021` (`xiao54lr`), `xiao-esp32s3` (`xiaos3`), `rak3112`. Roles: `companion`, `repeater`, `room-server`, `sensor`, `kiss`, `observer` and the uplink images `repeater-uplink` and `room-server-uplink` (short name `room-uplink`) (ESP32-S3 boards only), and the
 debug-only `bringup` and `p256-selftest`.
 
 `flash` on an nRF52840 board finds the board by its USB serial (under `/dev/serial/by-id`), does the
 1200-baud touch, waits for its UF2 drive (`/dev/disk/by-id/usb-Adafruit_nRF_UF2_<SERIAL>-0:0`), checks
 the drive reports the same serial, mounts it with `udisksctl` if needed and copies the UF2. It writes
 nothing else. `--serial` is required (without it the command lists the attached serials and ports and stops), because the board type cannot be read from USB and several boards share one flash base. A port that does not reappear after the flash is only a warning. On the nRF54L15
-it runs `elf-guard.py` on a private copy of the ELF and flashes that copy over SWD with `probe-rs` (`--serial` is then the probe, `VID:PID:SERIAL`); `cargo xtask flash xiao54 --image <elf>` does the same for any ELF. On the ESP32-S3 boards
+it runs `elf-guard.py` on a private copy of the ELF and flashes that copy over SWD with `probe-rs` (`--serial` is then the probe, `VID:PID:SERIAL`; it is required for `xiao54lr`, which has no default probe, and the xiao54 default probe is refused there; the board and probe are printed before anything is written); `cargo xtask flash xiao54 --image <elf>` does the same for any ELF. On the ESP32-S3 boards
 `--serial` is the board's MAC address and is required; see
 [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112).
 
@@ -283,6 +285,7 @@ other shipped roles); nothing else adds features. To change what an image carrie
 | Feature | What it does | In shipped images |
 |---|---|---|
 | `nrf52840` | Chip: nRF52840 (UF2 bootloader, USB CDC link, RTC1 time driver). Default. | all nRF52840 images |
+| `lr2021` | Radio: the LR2021 driver in place of the SX126x one. nRF54L15 only; set by `cargo xtask` for the `xiao54lr` images. | `xiao54lr` images |
 | `nrf54l15` | Chip: nRF54L15 (no bootloader, SWD only, UARTE20 link, GRTC time driver). Build with `--no-default-features --target thumbv8m.main-none-eabihf`. | all nRF54L15 images |
 | `qspi` | Driver for the external QSPI flash (`/ext`). The build refuses a board that has the flash but not this feature. | XIAO and T-Echo only |
 | `stack-logs` | Log records from the BLE stack crates. | repeater, room server, sensor, KISS |
@@ -362,7 +365,7 @@ and, in `fw-nrf`, `cargo clippy --locked --lib --bins -- -D warnings` once per c
 `--all-targets` or `--all-features` run: its lib and bins have no test targets (they only build for
 the chip), and the chip features `nrf52840` and `nrf54l15` cannot be on together. The nRF54L15 run
 is `cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-default-features
---features nrf54l15,uart-companion,debug-awake -- -D warnings` (and once more with `,rtt` added; more feature sets:
+--features nrf54l15,uart-companion,debug-awake -- -D warnings` (and once more with `,rtt` added, and with `lr2021` added for the LR2021 carrier; more feature sets:
 [`fw-nrf/README.md`](../fw-nrf/README.md)).
 
 ## Patched crates

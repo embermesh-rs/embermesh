@@ -35,7 +35,7 @@ use trouble_host::prelude::*;
 
 use super::bonds::{
     BondRecord, BondStore, BondStoreError, BondTable, Commit, GattSave, PeerGatt, PeerId, PeerLink,
-    STACK_BOND_CAPACITY, TableError, commit_pairing, factory_reset, restore_table, tidy_table,
+    STACK_BOND_CAPACITY, TableError, commit_pairing, factory_reset, reload_table, restore_table,
 };
 use super::{
     BleParams, BleShared, CONN_INTERVAL_MAX_UNITS, CONN_INTERVAL_MIN_UNITS, CONN_LATENCY,
@@ -492,6 +492,9 @@ pub async fn ble_run<C: ConnUpdateController>(
 ) -> ! {
     stack.set_io_capabilities(IoCapabilities::DisplayOnly);
     stack.set_passkey(Some(params.passkey));
+    // A phone that offers no MITM-capable method (Just Works) is refused at the Pairing Request:
+    // it would otherwise run, and replace a bond, before the level check in `on_pairing_complete`.
+    stack.set_require_mitm(true);
     shared.set_name(params.name);
     let restored = restore_table(&mut StackTable(stack), bonds);
     log::info!("{restored} bond(s) restored");
@@ -1085,11 +1088,10 @@ fn on_pairing_complete<C: Controller>(
         log::error!(
             "pairing rejected: level {level:?} is not authenticated; dropping keys and disconnecting"
         );
-        if let Some(b) = bond {
-            let _ = stack.remove_bond_information(b.identity);
-        }
-        if tidy_table(&mut table).is_err() {
-            log::error!("bond table: cleaning up after the refused pairing failed");
+        // The stack may already have replaced the peer's bond with this pairing's keys (or added
+        // them): do not trust its table, put back what the flash store holds.
+        if reload_table(&mut table, bonds).is_err() {
+            log::error!("bond table: restoring the stored bonds after the refused pairing failed");
         }
         conn.raw().disconnect();
         return;

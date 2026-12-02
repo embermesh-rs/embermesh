@@ -19,6 +19,7 @@ pub mod melody;
 pub mod mono;
 pub mod panic_mark;
 pub mod power_stats;
+pub mod radio_limits;
 pub mod redraw;
 pub mod reset;
 pub mod taps;

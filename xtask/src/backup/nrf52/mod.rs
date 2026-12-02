@@ -156,7 +156,7 @@ fn family_words(board: Board) -> &'static [&'static str] {
         Board::HeltecT1 => &["heltec", "mesh-node-t1"],
         Board::Rak3401 => &["rak"],
         Board::Techo => &["techo", "t-echo", "t_echo", "lilygo"],
-        Board::Xiao54 | Board::XiaoEsp32s3 | Board::Rak3112 => &[],
+        Board::Xiao54 | Board::Xiao54Lr2021 | Board::XiaoEsp32s3 | Board::Rak3112 => &[],
     }
 }
 

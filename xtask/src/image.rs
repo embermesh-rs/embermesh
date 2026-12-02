@@ -822,6 +822,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_lr2021_carrier_adds_its_driver_feature() {
+        assert_eq!(
+            feats(Board::Xiao54Lr2021, Role::Repeater, false, false),
+            "nrf54l15,lr2021,stack-logs,info-logs"
+        );
+        let dev = feats(Board::Xiao54Lr2021, Role::Companion, true, false);
+        assert!(dev.starts_with("nrf54l15,lr2021,"), "{dev}");
+    }
+
     const EXPORT: &str = "# espup\n\
         export LIBCLANG_PATH=\"/h/.rustup/toolchains/esp/clang/lib\"\n\
         export PATH=\"/h/.rustup/toolchains/esp/xtensa-esp-elf/bin:$PATH\"\n";

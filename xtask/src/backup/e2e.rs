@@ -146,7 +146,7 @@ fn err<T>(r: Result<T>) -> String {
 fn backup_only_reads_and_writes_a_verified_manifest() {
     let rig = Rig::new("backup");
     let out = rig.dir.join("out");
-    backup(&rig.probe, &out, true).unwrap();
+    backup(xl(), &rig.probe, &out, true).unwrap();
     let kinds = rig.kinds();
     assert_eq!(kinds[0], "list");
     assert_eq!(kinds[1], "read-help");
@@ -181,13 +181,13 @@ fn backup_refuses_before_reading_unless_exactly_one_probe() {
     )
     .unwrap();
     let out = rig.dir.join("out");
-    assert!(err(backup(&rig.probe, &out, true)).contains("expected exactly one probe"));
+    assert!(err(backup(xl(), &rig.probe, &out, true)).contains("expected exactly one probe"));
     assert_eq!(rig.kinds(), ["list"]);
     assert!(!out.exists());
     // Two matching probes are refused as well.
     let two = "[0]: a -- 2886:0066-1:0123ABCD\n[1]: b -- 2886:0066-2:0123ABCD\n";
     fs::write(rig.dir.join("calls.log.list"), two).unwrap();
-    assert!(err(backup(&rig.probe, &out, true)).contains("found 2"));
+    assert!(err(backup(xl(), &rig.probe, &out, true)).contains("found 2"));
 }
 
 #[test]
@@ -196,8 +196,8 @@ fn backup_refuses_a_used_directory() {
     let out = rig.dir.join("out");
     fs::create_dir_all(&out).unwrap();
     fs::write(out.join("x"), b"x").unwrap();
-    assert!(err(backup(&rig.probe, &out, true)).contains("is not empty"));
-    assert!(err(backup(&rig.probe, &out.join("x"), true)).contains("not a directory"));
+    assert!(err(backup(xl(), &rig.probe, &out, true)).contains("is not empty"));
+    assert!(err(backup(xl(), &rig.probe, &out.join("x"), true)).contains("not a directory"));
     assert_eq!(rig.kinds(), ["list", "list"], "no read happened");
 }
 
@@ -216,7 +216,7 @@ fn backup_git_check_works_with_a_relative_directory() {
     let rig = Rig::new("relgit");
     // Outside any work tree, reached by a relative path.
     let outside = relative(&rig.dir.join("out"));
-    backup(&rig.probe, &outside, false).unwrap();
+    backup(xl(), &rig.probe, &outside, false).unwrap();
 
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     if !matches!(git_state(here), Ok(GitState::Tracked | GitState::Ignored)) {
@@ -225,14 +225,14 @@ fn backup_git_check_works_with_a_relative_directory() {
     let id = std::process::id();
     // Inside this work tree and not ignored: refused, and no key-bearing file is left behind.
     let tracked = PathBuf::from(format!("xtask-e2e-untracked-{id}"));
-    let e = err(backup(&rig.probe, &tracked, false));
+    let e = err(backup(xl(), &rig.probe, &tracked, false));
     assert!(e.contains("inside a git work tree and not ignored"), "{e}");
     let files = fs::read_dir(&tracked).unwrap().count();
     let _ = fs::remove_dir_all(&tracked);
     assert_eq!(files, 0);
     // Inside it but ignored (`target/` at the repository root): allowed.
     let ignored = PathBuf::from(format!("../target/xtask-e2e-ignored-{id}"));
-    backup(&rig.probe, &ignored, false).unwrap();
+    backup(xl(), &rig.probe, &ignored, false).unwrap();
     let _ = fs::remove_dir_all(&ignored);
 }
 
@@ -240,7 +240,7 @@ fn backup_git_check_works_with_a_relative_directory() {
 fn restore_writes_full_bin_at_zero_and_never_erases() {
     let rig = Rig::new("restore");
     let bk = rig.backup_dir(true, false);
-    restore(&rig.probe, &bk, 0).unwrap();
+    restore(xl(), &rig.probe, &bk, 0).unwrap();
     assert_eq!(
         rig.kinds(),
         ["list", "download", "write", "write", "reset", "read"]
@@ -276,9 +276,10 @@ fn no_probe_command_runs_before_the_manifest_gate_passes() {
     let bk = rig.backup_dir(true, true);
     // Without full.bin or stock.hex listed, those options are refused.
     make_manifest(&bk, xl(), &["lfs.bin", "bond.bin"]).unwrap();
-    assert!(err(restore(&rig.probe, &bk, 0)).contains("full.bin is not in the manifest"));
+    assert!(err(restore(xl(), &rig.probe, &bk, 0)).contains("full.bin is not in the manifest"));
     assert!(
         err(recover(
+            xl(),
             &rig.probe,
             Path::new("/nonexistent"),
             &bk,
@@ -288,6 +289,7 @@ fn no_probe_command_runs_before_the_manifest_gate_passes() {
     );
     assert!(
         err(recover(
+            xl(),
             &rig.probe,
             Path::new("/nonexistent"),
             &bk,
@@ -301,9 +303,10 @@ fn no_probe_command_runs_before_the_manifest_gate_passes() {
     full[1000] ^= 0xFF;
     fs::remove_file(bk.join("full.bin")).unwrap();
     write_private(&bk.join("full.bin"), &full).unwrap();
-    assert!(err(restore(&rig.probe, &bk, 0)).contains("backup does not verify"));
+    assert!(err(restore(xl(), &rig.probe, &bk, 0)).contains("backup does not verify"));
     assert!(
         err(recover(
+            xl(),
             &rig.probe,
             Path::new("/nonexistent"),
             &bk,
@@ -312,8 +315,8 @@ fn no_probe_command_runs_before_the_manifest_gate_passes() {
         .contains("backup does not verify")
     );
     fs::remove_file(bk.join(".crc")).unwrap();
-    assert!(err(restore(&rig.probe, &bk, 0)).contains("backup does not verify"));
-    assert!(err(restore(&rig.probe, &rig.dir.join("none"), 0)).contains("not a directory"));
+    assert!(err(restore(xl(), &rig.probe, &bk, 0)).contains("backup does not verify"));
+    assert!(err(restore(xl(), &rig.probe, &rig.dir.join("none"), 0)).contains("not a directory"));
     assert!(
         rig.calls().is_empty(),
         "the stub was never run: {:?}",
@@ -326,7 +329,7 @@ fn recover_erases_first_and_writes_lfs_last() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let rig = Rig::new("recover");
     let bk = rig.backup_dir(true, true);
-    recover(&rig.probe, root, &bk, RecoverImage::Full).unwrap();
+    recover(xl(), &rig.probe, root, &bk, RecoverImage::Full).unwrap();
     assert_eq!(
         rig.kinds(),
         ["list", "erase", "download", "download", "read", "reset"]
@@ -343,7 +346,7 @@ fn recover_erases_first_and_writes_lfs_last() {
 
     let hex = Rig::new("recover-hex");
     let bk = hex.backup_dir(true, true);
-    recover(&hex.probe, root, &bk, RecoverImage::StockHex).unwrap();
+    recover(xl(), &hex.probe, root, &bk, RecoverImage::StockHex).unwrap();
     assert!(
         hex.calls()[2]
             .join(" ")
@@ -352,7 +355,7 @@ fn recover_erases_first_and_writes_lfs_last() {
 
     let none = Rig::new("recover-none");
     let bk = none.backup_dir(true, false);
-    recover(&none.probe, root, &bk, RecoverImage::None).unwrap();
+    recover(xl(), &none.probe, root, &bk, RecoverImage::None).unwrap();
     assert_eq!(none.kinds(), ["list", "erase", "download", "read", "reset"]);
 }
 
@@ -361,7 +364,7 @@ fn recover_stops_before_reset_when_lfs_reads_back_wrong() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let rig = Rig::new("recover-bad");
     let bk = rig.backup_dir(false, false);
-    let e = err(recover(&rig.probe, root, &bk, RecoverImage::None));
+    let e = err(recover(xl(), &rig.probe, root, &bk, RecoverImage::None));
     assert!(e.contains("/lfs readback differs from the backup"), "{e}");
     assert!(!rig.kinds().contains(&"reset".to_owned()));
 }
@@ -378,7 +381,7 @@ fn with_board_file(bk: &Path, text: &str) {
 fn backup_writes_board_txt_and_lists_it() {
     let rig = Rig::new("board-written");
     let out = rig.dir.join("out");
-    backup(&rig.probe, &out, true).unwrap();
+    backup(xl(), &rig.probe, &out, true).unwrap();
     assert_eq!(
         fs::read_to_string(out.join(BOARD_FILE)).unwrap(),
         "format=1\nboard=xiao-nrf54l15\nchip=nRF54L15\nsource=xtask backup\n"
@@ -386,7 +389,7 @@ fn backup_writes_board_txt_and_lists_it() {
     let crc = fs::read_to_string(out.join(MANIFEST)).unwrap();
     assert!(crc.lines().any(|l| l.ends_with(" board.txt")), "{crc}");
     // The backup it wrote restores.
-    restore(&rig.probe, &out, 0).unwrap();
+    restore(xl(), &rig.probe, &out, 0).unwrap();
 }
 
 #[test]
@@ -399,8 +402,8 @@ fn restore_and_recover_refuse_a_backup_for_another_board() {
         "format=1\nboard=xiao-nrf54l15\nchip=nRF52840\nsource=x\n",
     ] {
         with_board_file(&bk, text);
-        assert!(err(restore(&rig.probe, &bk, 0)).contains("refusing"));
-        assert!(err(recover(&rig.probe, root, &bk, RecoverImage::None)).contains("refusing"));
+        assert!(err(restore(xl(), &rig.probe, &bk, 0)).contains("refusing"));
+        assert!(err(recover(xl(), &rig.probe, root, &bk, RecoverImage::None)).contains("refusing"));
     }
     // Malformed, repeated, unknown, and unsupported-format files are refused as well.
     for text in [
@@ -411,7 +414,7 @@ fn restore_and_recover_refuse_a_backup_for_another_board() {
         "garbage\n",
     ] {
         with_board_file(&bk, text);
-        assert!(restore(&rig.probe, &bk, 0).is_err(), "{text}");
+        assert!(restore(xl(), &rig.probe, &bk, 0).is_err(), "{text}");
     }
     assert!(rig.calls().is_empty(), "the stub was never run");
     // A board.txt the manifest does not list is not trusted.
@@ -421,7 +424,8 @@ fn restore_and_recover_refuse_a_backup_for_another_board() {
     make_manifest(&legacy, xl(), &["lfs.bin"]).unwrap();
     write_private(&legacy.join(BOARD_FILE), board_text(xl()).as_bytes()).unwrap();
     assert!(
-        err(recover(&rig.probe, root, &legacy, RecoverImage::None)).contains("not in the manifest")
+        err(recover(xl(), &rig.probe, root, &legacy, RecoverImage::None))
+            .contains("not in the manifest")
     );
 }
 
@@ -430,10 +434,38 @@ fn a_backup_without_board_txt_is_a_legacy_xiao54_backup() {
     let rig = Rig::new("board-legacy");
     let bk = rig.backup_dir(true, false);
     assert!(!bk.join(BOARD_FILE).exists());
-    restore(&rig.probe, &bk, 0).unwrap();
+    restore(xl(), &rig.probe, &bk, 0).unwrap();
     // A matching board.txt is accepted too.
     with_board_file(&bk, &board_text(xl()));
-    restore(&rig.probe, &bk, 0).unwrap();
+    restore(xl(), &rig.probe, &bk, 0).unwrap();
+}
+
+#[test]
+fn the_lr2021_carrier_needs_board_txt_naming_it() {
+    let lr = layout(Board::Xiao54Lr2021);
+    let rig = Rig::new("board-lr2021");
+    let bk = rig.backup_dir(true, false);
+    // No board.txt: only xiao54 has legacy backups.
+    let e = err(restore(lr, &rig.probe, &bk, 0));
+    assert!(
+        e.contains("only legacy xiao-nrf54l15 backups may lack it"),
+        "{e}"
+    );
+    // The XIAO's board.txt is for another board.
+    with_board_file(&bk, &board_text(xl()));
+    let e = err(restore(lr, &rig.probe, &bk, 0));
+    assert!(e.contains("not ablabs-xiao-nrf54l15-lr2021"), "{e}");
+    // Its own is accepted, and the XIAO then refuses it.
+    with_board_file(&bk, &board_text(lr));
+    restore(lr, &rig.probe, &bk, 0).unwrap();
+    let e = err(restore(xl(), &rig.probe, &bk, 0));
+    assert!(e.contains("not xiao-nrf54l15"), "{e}");
+    // The carrier's windows are the XIAO's: restore writes full.bin at 0.
+    let log = fs::read_to_string(rig.dir.join("calls.log")).unwrap();
+    assert!(
+        log.contains("--binary-format bin --base-address 0"),
+        "{log}"
+    );
 }
 
 /// A 32-bit ARM ELF with one load segment of four bytes at `at`.

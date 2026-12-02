@@ -80,15 +80,21 @@ Notes:
 - **The stock bootloader does not check signatures.** While the node is in DFU mode, anyone in
   Bluetooth range can flash it. Keep the window short: start DFU only when you are ready to send
   the package, and do not leave a node in DFU mode.
-- **Prefer the OTAFIX bootloader.** It is a build of the Adafruit bootloader that falls back to
-  OTA DFU when there is no valid app, so a failed update does not leave a node that cannot be
-  reached over the air. Get it from
-  [github.com/oltaco/Adafruit_nRF52_Bootloader_OTAFIX](https://github.com/oltaco/Adafruit_nRF52_Bootloader_OTAFIX).
-  Installing it is a bootloader change; back up first
-  ([flashing.md](flashing.md#nrf52840-backup-restore-and-recover)).
+- **Install the OTAFIX bootloader before relying on BLE updates.** It is a build of the Adafruit
+  bootloader that falls back to OTA DFU when there is no valid app, so a failed update does not
+  leave a node that cannot be reached over the air. Get the `update-*.uf2` for your board from
+  [github.com/oltaco/Adafruit_nRF52_Bootloader_OTAFIX](https://github.com/oltaco/Adafruit_nRF52_Bootloader_OTAFIX)
+  (on a XIAO nRF52840, use the Sense build if `INFO_UF2.TXT` shows a Sense Board-ID) and copy it to
+  the board's UF2 drive. Back up first
+  ([flashing.md](flashing.md#nrf52840-backup-restore-and-recover)), and restore the data afterwards:
+  older bootloaders stage the new bootloader inside the data area, so the install can damage
+  `/lfs`.
 
-Known issue: after a BLE DFU the node's USB port may not appear again until you unplug the board
-and plug it back in. This is under investigation. The node itself runs normally.
+  With the stock bootloaders (Adafruit 0.6.1 on the XIAO nRF52840, RAK's 0.4.3 on the RAK3401),
+  BLE DFU was unreliable in testing: an update started from a bonded link (buttonless) stalled at
+  "Initializing DFU", and after a BLE DFU the host gave up on the board's USB port until it was
+  unplugged. With OTAFIX 0.9.2-OTAFIX2.3 both paths completed and USB came back by itself. In
+  OTAFIX the bootloader advertises with a board name (`XIAO_DFU`, `3401_DFU`) instead of AdaDFU.
 
 ## ESP32-S3 boards (WiFi hotspot)
 
@@ -257,6 +263,9 @@ node flashed before OTA existed has a layout with one slot. Flash it once over U
 `cargo xtask flash`. That flash installs the new partition table and blanks `otadata`. The node's
 identity, contacts and settings (`/lfs`) and its BLE bonds are not touched. After that, updates go
 over the air. See [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112).
+
+Likewise, MeshCore's XIAO "format" UF2 does not reset an EmberMesh node's BLE bond store. To drop
+the bonds, use the CLI `erase` (see [cli.md](cli.md)).
 
 ## Observer
 

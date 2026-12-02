@@ -79,6 +79,11 @@ pub const DEFAULT_MAX_CHANNELS: usize = 40;
 /// `FIRMWARE_VER_CODE` in `RESP_CODE_DEVICE_INFO` (v14: `CMD_RUN_CLI_COMMAND`).
 pub const FIRMWARE_VER_CODE: u8 = 14;
 /// `MAX_LORA_TX_POWER`: the TX power ceiling in `SELF_INFO` and `CMD_SET_RADIO_TX_POWER`.
+///
+/// Fixed at 22 on every board, as ZephCore: a board with a lower cap
+/// (`BuildDefaults::max_tx_power_dbm`, such as the AB Labs LR2021 carrier at 17 dBm) still reports
+/// 22 and accepts up to 22. The radio adapter clamps the power it applies to the cap, and the prefs
+/// sanitiser clamps the stored value at the next boot.
 pub const MAX_LORA_TX_POWER: i8 = 22;
 /// `MAX_SIGN_DATA_LEN`: bytes `CMD_SIGN_DATA` may collect.
 pub const MAX_SIGN_DATA_LEN: usize = 8 * 1024;

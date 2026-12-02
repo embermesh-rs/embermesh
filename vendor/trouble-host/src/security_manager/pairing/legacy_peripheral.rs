@@ -221,6 +221,14 @@ impl Pairing {
                     let pairing_bond = if pairing_data.want_bonding() {
                         if let Err(e) = ops.try_update_bond_information(bond) {
                             error!("[smp] Failed to update bond information: {:?}", e);
+                            if e == Error::Security(Reason::AuthenticationRequirements) {
+                                // A weaker pairing over a stronger bond: a failure, not a completion.
+                                if let Err(e) = ops.try_send_connection_event(ConnectionEvent::PairingFailed(e)) {
+                                    error!("[smp] Failed to send PairingFailed event: {:?}", e);
+                                }
+                                *self = next;
+                                return;
+                            }
                         }
                         Some(bond.clone())
                     } else {
@@ -449,6 +457,9 @@ impl Pairing {
         pairing_data.pairing_method =
             choose_legacy_pairing_method(pairing_data.peer_features, pairing_data.local_features);
         debug!("[smp legacy] Pairing method {:?}", pairing_data.pairing_method);
+        if ops.require_mitm() && pairing_data.pairing_method == PairingMethod::JustWorks {
+            return Err(Error::Security(Reason::AuthenticationRequirements));
+        }
 
         // Send PairingResponse and store the command bytes for c1
         let mut packet = prepare_packet::<P>(Command::PairingResponse)?;
@@ -641,7 +652,8 @@ impl Pairing {
             return Err(Error::InvalidValue);
         };
         let addr = BdAddr::new(payload[1..7].try_into().map_err(|_| Error::InvalidValue)?);
-        pairing_data.peer_address = Address::new(kind, addr);
+        // `peer_address` stays the over-the-air address (it keys the pairing state and f5/f6);
+        // the distributed identity address goes only into the bond.
 
         if let Some(ref mut bond) = &mut pairing_data.bond_information {
             bond.identity.addr = Address::new(kind, addr);

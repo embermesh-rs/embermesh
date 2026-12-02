@@ -123,6 +123,8 @@ pub static SPEC: BoardSpec = BoardSpec {
     // high) off. The GPS enable (P1.02) goes with `gps::shutdown`. Whether cutting the three
     // rails as well saves current is a System OFF measurement, not a ZephCore fact.
     off_pins: &[(1, 11, Level::Low)],
+    // An SX1262 board.
+    lr2021: None,
 };
 
 impl BoardDef for LilygoTecho {
@@ -196,7 +198,7 @@ impl BoardDef for LilygoTecho {
         }
 
         let lora = LoraPins {
-            spi: p.SPI2,
+            spi: crate::chip::LoraSpi::Spim2(p.SPI2),
             sck: p.P0_19.into(),
             miso: p.P0_23.into(),
             mosi: p.P0_22.into(),

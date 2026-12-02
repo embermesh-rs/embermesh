@@ -25,6 +25,10 @@ EmberMesh without a cable, see [ota.md](ota.md).
 - Do not erase the whole chip. The firmware keeps its identity, settings, contacts and BLE bonds in
   flash outside the app area, and a UF2 flash leaves them alone. A whole-chip erase loses them. On
   the ESP32-S3 boards only `recover` erases the whole flash.
+- Coming from MeshCore on a XIAO nRF52840? MeshCore's "format" UF2 does not reset an EmberMesh
+  node's BLE bond store (the bonds live outside what that UF2 touches). Before you pair a phone
+  that has forgotten the node, use the CLI `erase` (a factory reset: it formats `/lfs` and erases
+  the bonds) and remove the node on the phone as well.
 - Back up first. On nRF52840 boards see [backup, restore and recover](#nrf52840-backup-restore-and-recover);
   on the nRF54L15 see [Back up](#1-back-up); on the ESP32-S3 boards see
   [ESP32-S3 backup](#esp32-s3-backup-restore-and-recover).
@@ -315,7 +319,7 @@ once on first boot if needed, without an erase, which costs one extra reset.
 The nRF54L15 has no UF2 bootloader and no USB device. You flash it over SWD with the XIAO's
 on-board debug probe, using `probe-rs` and the `cargo xtask` commands `backup`, `flash`,
 `restore` and `recover` (`cargo xtask backup xiao54 <dir>`; `--serial` is the optional probe
-selector). They never write UICR and never use whole-chip erase, except `recover`,
+selector, but required on the AB Labs LR2021 carrier, see below). They never write UICR and never use whole-chip erase, except `recover`,
 which is the one command that does (it erases first, on purpose). The shell scripts in
 `fw-nrf/tools/` (`nrf54-backup.sh`, `nrf54-flash.sh`, `nrf54-recover.sh`) do the same and stay as
 the fallback; the examples below show the xtask command first and the script second.
@@ -333,6 +337,26 @@ before you flash.
 - `git` (the backup command uses it to refuse to write into a tracked directory), and `python3`
   (the image guard `elf-guard.py` is still a Python script).
 - A directory for the backup that is outside any git work tree, or ignored by git.
+
+### The AB Labs XIAO LR2021 carrier (`xiao54lr`)
+
+The AB Labs XIAO LR2021 carrier (board `ablabs-xiao-nrf54l15-lr2021`, alias `xiao54lr`) has a XIAO
+nRF54L15 and an LR2021 radio. Its RRAM layout is the XIAO nRF54L15's, so the same windows are
+backed up and restored. Its images are built but not released yet. Because the default probe is the
+maintainers' SX1262 XIAO, and an image for the wrong radio drives pins against the other board's
+outputs, every command on this board requires `--serial` and has no default:
+
+```sh
+probe-rs list                                   # find the carrier's probe
+cargo xtask backup  xiao54lr ~/em-backup/lr2021 --serial 2886:0066:ABC12345
+cargo xtask flash   xiao54lr repeater --serial 2886:0066:ABC12345
+cargo xtask restore xiao54lr ~/em-backup/lr2021 --serial 2886:0066:ABC12345
+cargo xtask recover xiao54lr ~/em-backup/lr2021 --serial 2886:0066:ABC12345 --restore-full
+```
+
+`NRF54_PROBE` is ignored for this board, and the maintainers' default probe is refused as a
+`--serial`. The command prints the board and probe before it writes. Its backups must carry
+`board.txt`, and the fallback `nrf54-*.sh` scripts are for the XIAO nRF54L15 only: use xtask here.
 
 ### The probe
 
@@ -370,7 +394,7 @@ writes:
 | `lfs.bin` | The `/lfs` volume at `0x14E000` (92 KiB): identity, prefs, contacts, channels |
 | `bond.bin` | The bond store at `0x14A000` (16 KiB) |
 | `full.bin` | The whole RRAM from `0x0` to `0x165000` |
-| `board.txt` | The board and chip the backup was made for. Restore and recover refuse a backup for another board; a backup without it is accepted as a legacy `xiao54` backup. The scripts `nrf54-backup.sh` and `nrf54-recover.sh` write none and check one if it is present |
+| `board.txt` | The board and chip the backup was made for. Restore and recover refuse a backup for another board; a backup without it is accepted as a legacy `xiao54` backup only (never for `xiao54lr`). `nrf54-backup.sh` writes the `xiao54` one, and `nrf54-recover.sh` checks one if it is present. It records no device id, so a backup can be restored onto a different board of the same type, which gives that board this node's identity: restore only onto the node the backup came from |
 | `.crc` | SHA-256 and size of each file; the recover tool refuses a backup without it |
 
 These files contain the node's private key and BLE keys. The tool makes the files mode 600 and the
@@ -399,7 +423,7 @@ The command (and the fallback script) does this:
 4. clears the leftover boot marker, and resets;
 5. waits 60 seconds (`NRF54_ATTACH_WAIT_S=<seconds>` to change it), then tries to attach.
 
-`--serial` is the optional probe selector `VID:PID:SERIAL` (for the script, `NRF54_PROBE`); neither backs up for you.
+`--serial` is the optional probe selector `VID:PID:SERIAL` (for the script, `NRF54_PROBE`); it is required for `xiao54lr`. The command prints the board and probe before it writes. Neither backs up for you.
 
 It ends with `flash ok, attach ok after 60s`. If the attach fails it says so; see
 [Recovery](#recovery).
