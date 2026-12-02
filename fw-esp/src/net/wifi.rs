@@ -125,7 +125,7 @@ mod hw {
         };
         loop {
             let wgen = UPLINK.wifi_gen();
-            let cfg_gen = UPLINK.snapshot(&mut cfg);
+            let cfg_gen = UPLINK.snapshot_legacy(&mut cfg);
             let station = if cfg_gen == 0 {
                 None
             } else {

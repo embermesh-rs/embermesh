@@ -27,7 +27,8 @@ use em_app::uplink::{Connector, SplitStream, StaticUplink};
 use embassy_executor::Spawner;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use embedded_io_async::{Read, Write};
-use embermesh::uplink::{ObserverCreds, Reconnect, TlsMode, UplinkConfig, UplinkPort};
+use embermesh::uplink::legacy::UplinkPort;
+use embermesh::uplink::{ObserverCreds, Reconnect, TlsMode, UplinkConfig};
 use esp_hal::clock::CpuClock;
 use esp_hal::timer::timg::TimerGroup;
 use fw_esp::chip::rng::EspEntropy;
@@ -254,7 +255,7 @@ async fn try_connect(
     mqtt: bool,
 ) {
     let t0 = Instant::now();
-    match c.connect(host, port, mode, ca).await {
+    match c.connect(host, port, mode.into(), ca).await {
         Ok(mut s) => {
             info!("connect [{label}]: ok in {} ms", t0.elapsed().as_millis());
             report(label);

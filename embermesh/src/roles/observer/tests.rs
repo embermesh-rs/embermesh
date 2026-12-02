@@ -29,7 +29,8 @@ use crate::storage::ram::{RamStorage, block_on};
 use crate::testkit::{
     BufConsole, FakeBoard, ManualClock, QueueLink, RecordingRadioCtl, XorShiftRng,
 };
-use crate::uplink::{LinkState, SntpSample, UplinkNews};
+use crate::uplink::legacy::UplinkNews;
+use crate::uplink::{LinkState, SntpSample};
 
 // ---------------------------------------------------------------------------------------------
 // Doubles

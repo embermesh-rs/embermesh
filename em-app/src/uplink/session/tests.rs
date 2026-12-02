@@ -43,7 +43,7 @@ enum Ev {
     Dial {
         host: String,
         port: u16,
-        tls: TlsMode,
+        wire: Wire,
         ca: Vec<u8>,
     },
     DialFailed,
@@ -299,6 +299,8 @@ struct TestWriter {
     flush_yielded: bool,
 }
 
+impl Service for TestWriter {}
+
 impl ErrorType for TestWriter {
     type Error = ErrorKind;
 }
@@ -366,7 +368,7 @@ impl Connector for TestConn {
         &mut self,
         host: &str,
         port: u16,
-        tls: TlsMode,
+        wire: Wire,
         ca: &[u8],
     ) -> Result<TestStream, NetError> {
         let delay = {
@@ -374,7 +376,7 @@ impl Connector for TestConn {
             n.log(Ev::Dial {
                 host: host.to_string(),
                 port,
-                tls,
+                wire,
                 ca: ca.to_vec(),
             });
             n.dial_delay_ms
@@ -518,7 +520,7 @@ fn connects_sends_connect_online_and_drains_the_queue() {
         Ev::Dial {
             host: "broker.lan".into(),
             port: 8883,
-            tls: TlsMode::NoVerify,
+            wire: Wire::Tls { verify: false },
             ca: Vec::new()
         }
     );
@@ -587,7 +589,7 @@ fn verify_ca_mode_passes_the_ca() {
         Ev::Dial {
             host: "h".into(),
             port: 1883,
-            tls: TlsMode::VerifyCa,
+            wire: Wire::Tls { verify: true },
             ca: b"-----BEGIN CERTIFICATE-----".to_vec()
         }
     );

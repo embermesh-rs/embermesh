@@ -311,7 +311,7 @@ mod hw {
     /// Runs the MQTT session over the connector.
     #[embassy_executor::task]
     async fn uplink_task(mut conn: EspConnector, bufs: &'static mut MqttBufs) -> ! {
-        uplink_run(&mut conn, &UPLINK, bufs).await
+        uplink_run(0, &mut conn, &UPLINK, bufs).await
     }
 }
 

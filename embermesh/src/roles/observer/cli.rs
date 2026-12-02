@@ -32,7 +32,8 @@ use crate::effects::{RebootKind, SaveMask};
 use crate::link::Console;
 use crate::prefs::{RADIO_BW_MIN_KHZ, cstr_bytes};
 use crate::role::{Slot, Sys};
-use crate::uplink::{CA_MAX, ObserverCreds, Reconnect, UplinkPort};
+use crate::uplink::legacy::UplinkPort;
+use crate::uplink::{CA_MAX, ObserverCreds, Reconnect};
 
 /// ZephCore's `CLI_LINE_BUF_SIZE`.
 const LINE_BUF: usize = 256;

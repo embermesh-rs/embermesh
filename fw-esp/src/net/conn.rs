@@ -48,7 +48,7 @@ mod hw {
     use core::task::Poll;
 
     use em_app::TestedRng;
-    use em_app::uplink::{Connector, NetError, SplitStream};
+    use em_app::uplink::{Connector, NetError, Service, SplitStream, Wire};
     use embassy_futures::poll_once;
     use embassy_net::dns::DnsQueryType;
     use embassy_net::tcp::{TcpReader, TcpSocket, TcpWriter};
@@ -191,6 +191,8 @@ mod hw {
     impl ErrorType for EspReader<'_> {
         type Error = ErrorKind;
     }
+
+    impl Service for EspWriter<'_> {}
 
     impl ErrorType for EspWriter<'_> {
         type Error = ErrorKind;
@@ -349,9 +351,14 @@ mod hw {
             &mut self,
             host: &str,
             port: u16,
-            mode: TlsMode,
+            wire: Wire,
             ca: &[u8],
         ) -> Result<EspStream<'_>, NetError> {
+            let mode = match wire {
+                Wire::Tcp => TlsMode::Plain,
+                Wire::Tls { verify: false } => TlsMode::NoVerify,
+                Wire::Tls { verify: true } => TlsMode::VerifyCa,
+            };
             if !self.is_ready() {
                 return Err(NetError::NotReady);
             }

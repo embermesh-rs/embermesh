@@ -97,12 +97,44 @@ pub trait SplitStream {
     where
         Self: 'a;
     /// The write half.
-    type Writer<'a>: Write
+    type Writer<'a>: Write + Service
     where
         Self: 'a;
 
     /// Borrows both halves.
     fn split(&mut self) -> (Self::Reader<'_>, Self::Writer<'_>);
+}
+
+/// Work a write half owes the connection beyond the bytes it is given. A plain stream owes
+/// none; the WebSocket writer owes a pong for a ping the read half saw, and sends it on the
+/// next flush.
+pub trait Service {
+    /// Whether the writer has something to send on its own (a stashed pong).
+    fn pending(&self) -> bool {
+        false
+    }
+}
+
+/// How a connection is secured, as the connector sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wire {
+    /// Plain TCP.
+    Tcp,
+    /// TLS; `verify` checks the server certificate against the CA.
+    Tls {
+        /// Check the certificate against the CA bundle.
+        verify: bool,
+    },
+}
+
+impl From<TlsMode> for Wire {
+    fn from(m: TlsMode) -> Self {
+        match m {
+            TlsMode::Plain => Self::Tcp,
+            TlsMode::NoVerify => Self::Tls { verify: false },
+            TlsMode::VerifyCa => Self::Tls { verify: true },
+        }
+    }
 }
 
 /// The network the session runs over; the firmware implements it.
@@ -125,8 +157,8 @@ pub trait Connector {
     /// Whether the network is up now.
     fn is_ready(&self) -> bool;
 
-    /// Opens a connection to `host:port`, over TLS as `tls` says (`ca` is the PEM for
-    /// [`TlsMode::VerifyCa`]), handshake included.
+    /// Opens a connection to `host:port`, over TLS as `wire` says (`ca` is the PEM bundle for
+    /// `Tls { verify: true }`), handshake included.
     ///
     /// # Errors
     ///
@@ -135,7 +167,7 @@ pub trait Connector {
         &mut self,
         host: &str,
         port: u16,
-        tls: TlsMode,
+        wire: Wire,
         ca: &[u8],
     ) -> Result<Self::Stream<'_>, NetError>;
 }
@@ -227,13 +259,18 @@ struct LiveState {
     writing: Cell<bool>,
 }
 
-/// Runs the uplink forever: waits for the network, connects, publishes the queue, keeps
-/// the session alive, and retries with [`super::Backoff`] after a failure.
+/// Runs the uplink of broker `slot` forever: waits for the network, connects, publishes the
+/// queue, keeps the session alive, and retries with [`super::Backoff`] after a failure. Only
+/// slot 0 runs a session for now; the other slots park.
 pub async fn uplink_run<C: Connector>(
+    slot: usize,
     c: &mut C,
     shared: &'static UplinkShared,
     bufs: &'static mut MqttBufs,
 ) -> ! {
+    if slot != 0 {
+        core::future::pending::<()>().await;
+    }
     run(c, shared, bufs).await
 }
 
@@ -242,7 +279,7 @@ async fn run<C: Connector>(c: &mut C, shared: &UplinkShared, bufs: &mut MqttBufs
     let mut backoff = Backoff::new();
     loop {
         c.wait_ready().await;
-        let generation = shared.snapshot(&mut bufs.cfg);
+        let generation = shared.snapshot_legacy(&mut bufs.cfg);
         if generation == 0 || ObserverCreds::field_str(&bufs.cfg.creds.mqtt_host).is_empty() {
             pause(shared, NO_HOST_RETRY).await;
             continue;
@@ -306,7 +343,8 @@ async fn session<C: Connector>(
         });
     }
     ::log::info!("uplink: connecting to {host}:{port} ({tls:?})");
-    let mut stream = match with_timeout(CONNECT_TIMEOUT, c.connect(host, port, tls, ca)).await {
+    let wire = Wire::from(tls);
+    let mut stream = match with_timeout(CONNECT_TIMEOUT, c.connect(host, port, wire, ca)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => return End::Net(e),
         Err(_) => return End::Net(NetError::Timeout),

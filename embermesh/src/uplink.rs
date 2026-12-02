@@ -5,6 +5,10 @@
 //! that ZephCore writes to `/repeater/obs_creds`, so a node can move between the two
 //! firmwares without losing its WiFi and broker settings.
 
+pub mod addon;
+pub mod legacy;
+pub mod token;
+
 use core::fmt;
 
 use heapless::String as HString;
@@ -222,25 +226,373 @@ pub struct SntpSample {
     pub at_ms: u32,
 }
 
+/// How many broker slots the firmware has room for (the static slot count).
+pub const MAX_BROKERS: usize = 6;
+/// Where the extra broker settings live on the flash volume.
+pub const BROKERS_PATH: &str = "/repeater/uplink_brokers";
+/// Longest authentication token, in bytes.
+pub const TOKEN_MAX: usize = 512;
+/// How long a token stays valid, in seconds.
+pub const TOKEN_TTL_S: u32 = 3600;
+/// The target mask that addresses every broker slot.
+pub const TARGETS_ALL: u8 = (1u16 << MAX_BROKERS).wrapping_sub(1) as u8;
+
+/// How a broker connection is carried.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Transport {
+    /// Plain TCP.
+    #[default]
+    Tcp = 0,
+    /// TLS over TCP.
+    Tls = 1,
+    /// WebSocket over plain TCP.
+    Ws = 2,
+    /// WebSocket over TLS.
+    Wss = 3,
+}
+
+impl Transport {
+    /// The transport for a file byte; `None` for an unknown value.
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Tcp),
+            1 => Some(Self::Tls),
+            2 => Some(Self::Ws),
+            3 => Some(Self::Wss),
+            _ => None,
+        }
+    }
+
+    /// Whether the connection runs TLS.
+    pub const fn is_tls(self) -> bool {
+        matches!(self, Self::Tls | Self::Wss)
+    }
+
+    /// Whether MQTT runs inside WebSocket frames.
+    pub const fn is_ws(self) -> bool {
+        matches!(self, Self::Ws | Self::Wss)
+    }
+}
+
+/// How the node proves itself to a broker.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Auth {
+    /// No user name.
+    #[default]
+    None = 0,
+    /// The configured user name and password.
+    Password = 1,
+    /// A signed token made from the node's identity key.
+    Token = 2,
+}
+
+impl Auth {
+    /// The mode for a file byte; `None` for an unknown value.
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::None),
+            1 => Some(Self::Password),
+            2 => Some(Self::Token),
+            _ => Option::None,
+        }
+    }
+}
+
+/// One broker. Text fields are NUL padded like [`ObserverCreds`]; an empty `audience` means
+/// "use the host".
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct BrokerCfg {
+    /// The slot is in use.
+    pub enabled: bool,
+    /// How the connection is carried.
+    #[zeroize(skip)]
+    pub transport: Transport,
+    /// With TLS, check the certificate against the CA bundle.
+    pub verify_ca: bool,
+    /// How the node logs in.
+    #[zeroize(skip)]
+    pub auth: Auth,
+    /// TCP port.
+    pub port: u16,
+    /// Host name or address.
+    pub host: [u8; 128],
+    /// MQTT user name (password mode).
+    pub user: [u8; 64],
+    /// MQTT password (password mode).
+    pub password: [u8; 64],
+    /// Token audience; empty means the host.
+    pub audience: [u8; 64],
+    /// WebSocket request path.
+    pub ws_path: [u8; 32],
+}
+
+impl BrokerCfg {
+    /// Every field empty and the slot disabled.
+    pub const BLANK: Self = Self {
+        enabled: false,
+        transport: Transport::Tcp,
+        verify_ca: false,
+        auth: Auth::None,
+        port: 0,
+        host: [0; 128],
+        user: [0; 64],
+        password: [0; 64],
+        audience: [0; 64],
+        ws_path: [0; 32],
+    };
+
+    /// The host as text (up to the first NUL).
+    pub fn host_str(&self) -> &str {
+        ObserverCreds::field_str(&self.host)
+    }
+
+    /// The token audience as text; empty means the host.
+    pub fn audience_str(&self) -> &str {
+        ObserverCreds::field_str(&self.audience)
+    }
+
+    /// The WebSocket path as text.
+    pub fn ws_path_str(&self) -> &str {
+        ObserverCreds::field_str(&self.ws_path)
+    }
+}
+
+impl Default for BrokerCfg {
+    fn default() -> Self {
+        Self::BLANK
+    }
+}
+
+impl fmt::Debug for BrokerCfg {
+    /// Shows everything except the user name and password.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BrokerCfg")
+            .field("enabled", &self.enabled)
+            .field("transport", &self.transport)
+            .field("verify_ca", &self.verify_ca)
+            .field("auth", &self.auth)
+            .field("port", &self.port)
+            .field("host", &self.host_str())
+            .field("user", &"***")
+            .field("password", &"***")
+            .field("audience", &self.audience_str())
+            .field("ws_path", &self.ws_path_str())
+            .finish()
+    }
+}
+
+/// Magic at the start of the broker file.
+const BROKERS_MAGIC: [u8; 4] = *b"EMUB";
+/// Version of the broker file layout.
+const BROKERS_VERSION: u8 = 1;
+/// Bytes before the first record.
+pub const BROKERS_HEADER_LEN: usize = 8;
+/// Bytes per record.
+pub const BROKER_REC_LEN: usize = 360;
+/// Size of the largest broker file.
+pub const BROKERS_FILE_MAX: usize = BROKERS_HEADER_LEN + MAX_BROKERS * BROKER_REC_LEN;
+
+const REC_FLAGS: usize = 0;
+const REC_TRANSPORT: usize = 1;
+const REC_AUTH: usize = 2;
+const REC_PORT: usize = 4;
+const REC_HOST: usize = 6;
+const REC_USER: usize = REC_HOST + 128;
+const REC_PASS: usize = REC_USER + 64;
+const REC_AUD: usize = REC_PASS + 64;
+const REC_PATH: usize = REC_AUD + 64;
+const FLAG_ENABLED: u8 = 1;
+const FLAG_VERIFY: u8 = 2;
+
+/// Reads the broker file `b` into `out` and returns how many records were read; 0 for a
+/// wrong magic or version, or a header with no complete record. A count above
+/// [`MAX_BROKERS`] or above what `b` holds is cut to fit. A record with an unknown transport
+/// or login mode comes out disabled. Entries of `out` from the returned count on are left
+/// as they were.
+pub fn decode_brokers(b: &[u8], out: &mut [BrokerCfg; MAX_BROKERS]) -> usize {
+    let Some(body) = b.get(BROKERS_HEADER_LEN..) else {
+        return 0;
+    };
+    if b[..4] != BROKERS_MAGIC || b[4] != BROKERS_VERSION {
+        return 0;
+    }
+    let n = usize::from(b[5])
+        .min(MAX_BROKERS)
+        .min(body.len() / BROKER_REC_LEN);
+    for (cfg, r) in out
+        .iter_mut()
+        .zip(body.as_chunks::<BROKER_REC_LEN>().0)
+        .take(n)
+    {
+        let known = Transport::from_u8(r[REC_TRANSPORT]).zip(Auth::from_u8(r[REC_AUTH]));
+        cfg.enabled = r[REC_FLAGS] & FLAG_ENABLED != 0 && known.is_some();
+        cfg.verify_ca = r[REC_FLAGS] & FLAG_VERIFY != 0;
+        (cfg.transport, cfg.auth) = known.unwrap_or_default();
+        cfg.port = u16::from_le_bytes([r[REC_PORT], r[REC_PORT + 1]]);
+        cfg.host.copy_from_slice(&r[REC_HOST..REC_USER]);
+        cfg.user.copy_from_slice(&r[REC_USER..REC_PASS]);
+        cfg.password.copy_from_slice(&r[REC_PASS..REC_AUD]);
+        cfg.audience.copy_from_slice(&r[REC_AUD..REC_PATH]);
+        cfg.ws_path.copy_from_slice(&r[REC_PATH..REC_PATH + 32]);
+    }
+    n
+}
+
+/// Writes the broker file for `t` (at most [`MAX_BROKERS`] records, and only as many as fit
+/// in `out`) and returns the bytes used; 0 if `out` cannot hold the header. The caller wipes
+/// `out` afterwards: it holds passwords.
+pub fn encode_brokers(t: &[BrokerCfg], out: &mut [u8]) -> usize {
+    let Some(body) = out.get_mut(BROKERS_HEADER_LEN..) else {
+        return 0;
+    };
+    let mut n = 0;
+    for (cfg, r) in t
+        .iter()
+        .take(MAX_BROKERS)
+        .zip(body.as_chunks_mut::<BROKER_REC_LEN>().0)
+    {
+        r.fill(0);
+        r[REC_FLAGS] =
+            (u8::from(cfg.enabled) * FLAG_ENABLED) | (u8::from(cfg.verify_ca) * FLAG_VERIFY);
+        r[REC_TRANSPORT] = cfg.transport as u8;
+        r[REC_AUTH] = cfg.auth as u8;
+        r[REC_PORT..REC_PORT + 2].copy_from_slice(&cfg.port.to_le_bytes());
+        r[REC_HOST..REC_USER].copy_from_slice(&cfg.host);
+        r[REC_USER..REC_PASS].copy_from_slice(&cfg.user);
+        r[REC_PASS..REC_AUD].copy_from_slice(&cfg.password);
+        r[REC_AUD..REC_PATH].copy_from_slice(&cfg.audience);
+        r[REC_PATH..REC_PATH + 32].copy_from_slice(&cfg.ws_path);
+        n += 1;
+    }
+    out[..4].copy_from_slice(&BROKERS_MAGIC);
+    out[4] = BROKERS_VERSION;
+    // At most MAX_BROKERS, so it fits.
+    out[5] = n as u8;
+    out[6] = 0;
+    out[7] = 0;
+    BROKERS_HEADER_LEN + n * BROKER_REC_LEN
+}
+
+/// Broker 0: host, port, user and password from the ZephCore credential file, the rest
+/// (enabled, authentication, audience, WebSocket path) from `ext`. The credential file's TLS
+/// byte decides plain or TLS (2 also verifies the certificate); `ext.transport` only decides
+/// whether the connection is carried in WebSocket frames.
+pub fn broker0_from_creds(c: &ObserverCreds, ext: &BrokerCfg) -> BrokerCfg {
+    let mut b = ext.clone();
+    b.host = c.mqtt_host;
+    b.port = c.mqtt_port;
+    b.user = c.mqtt_user;
+    b.password = c.mqtt_password;
+    let mode = c.tls_mode();
+    b.verify_ca = mode == TlsMode::VerifyCa;
+    b.transport = match (mode == TlsMode::Plain, ext.transport.is_ws()) {
+        (true, false) => Transport::Tcp,
+        (false, false) => Transport::Tls,
+        (true, true) => Transport::Ws,
+        (false, true) => Transport::Wss,
+    };
+    b
+}
+
+/// What every broker session shares: WiFi, the topics, the client id and the key-auth user.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct UplinkCommon {
+    /// WiFi network name.
+    pub wifi_ssid: [u8; 64],
+    /// WiFi password; empty means an open network.
+    pub wifi_psk: [u8; 64],
+    /// `meshcore/{iata|XXX}/{PUBKEY64}/packets`.
+    pub packets_topic: HString<TOPIC_MAX>,
+    /// `meshcore/{iata|XXX}/{PUBKEY64}/status`.
+    pub status_topic: HString<TOPIC_MAX>,
+    /// The MQTT client id.
+    pub client_id: HString<32>,
+    /// The user name for token login: `v1_` and the 64 hex digits of the public key.
+    pub key_user: HString<67>,
+}
+
+impl UplinkCommon {
+    /// Everything empty.
+    pub const BLANK: Self = Self {
+        wifi_ssid: [0; 64],
+        wifi_psk: [0; 64],
+        packets_topic: HString::new(),
+        status_topic: HString::new(),
+        client_id: HString::new(),
+        key_user: HString::new(),
+    };
+}
+
+impl Default for UplinkCommon {
+    fn default() -> Self {
+        Self::BLANK
+    }
+}
+
+impl fmt::Debug for UplinkCommon {
+    /// Shows everything except the WiFi password.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UplinkCommon")
+            .field("wifi_ssid", &ObserverCreds::field_str(&self.wifi_ssid))
+            .field("wifi_psk", &"***")
+            .field("packets_topic", &self.packets_topic)
+            .field("status_topic", &self.status_topic)
+            .field("client_id", &self.client_id)
+            .field("key_user", &self.key_user)
+            .finish()
+    }
+}
+
 /// News from the network side since the last call to [`UplinkPort::take_news`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UplinkNews {
-    /// A broker session came up.
-    pub connected: bool,
+    /// Slots whose session came up, one bit per slot.
+    pub connected: u8,
+    /// Slots waiting for a token, one bit per slot.
+    pub token_wanted: u8,
     /// A new time reading, if any.
     pub sntp: Option<SntpSample>,
 }
 
-/// The role's view of the network. Synchronous and non-blocking.
+/// Where one broker slot stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SlotState {
+    /// Not enabled.
+    #[default]
+    Disabled,
+    /// Enabled, waiting for the network or the first configuration.
+    Waiting,
+    /// A token slot waiting for a trusted clock or an IATA code.
+    NoClock,
+    /// Connecting (TCP, TLS, WebSocket, CONNECT).
+    Connecting,
+    /// The session is up.
+    Up,
+    /// Waiting this many seconds before the next try.
+    Backoff(u16),
+    /// The broker refused the login with this CONNACK code.
+    Refused(u8),
+}
+
+/// The role's view of the network. Synchronous; no call blocks.
 pub trait UplinkPort {
-    /// Applies a new configuration; `reconnect` says what to tear down.
-    fn configure(&mut self, cfg: &UplinkConfig, reconnect: Reconnect);
-    /// Sets the broker CA (PEM) for the next connect; empty clears it.
+    /// Applies a new configuration to the first `brokers.len()` slots; `reconnect` says what
+    /// to tear down.
+    fn configure(&mut self, common: &UplinkCommon, brokers: &[BrokerCfg], reconnect: Reconnect);
+    /// Sets the CA bundle (PEM, possibly several certificates) for the next connects; empty
+    /// clears it.
     fn set_ca(&mut self, pem: &[u8]);
-    /// Queues a QoS 0, not retained message. `false` means it was dropped.
-    fn publish(&mut self, topic: TopicKind, payload: &[u8]) -> bool;
-    /// The current link state.
+    /// Queues a QoS 0, not retained message for the slots in the `targets` bit mask (see
+    /// [`TARGETS_ALL`]). `false` only if the payload is over [`PUB_PAYLOAD_MAX`].
+    fn publish(&mut self, targets: u8, topic: TopicKind, payload: &[u8]) -> bool;
+    /// Answers a token request for `slot`; `None` refuses it (no trusted clock, no IATA).
+    fn post_token(&mut self, slot: usize, token: Option<&[u8]>);
+    /// The current link state; `mqtt_connected` is true when any slot is up.
     fn link(&self) -> LinkState;
+    /// The state of one slot ([`SlotState::Disabled`] for a slot out of range).
+    fn slot_state(&self, slot: usize) -> SlotState;
     /// Takes the news since the last call.
     fn take_news(&mut self) -> UplinkNews;
 }
@@ -383,5 +735,197 @@ mod tests {
     fn topic_kind_discriminants() {
         assert_eq!(TopicKind::Packets as u8, 0);
         assert_eq!(TopicKind::Status as u8, 1);
+    }
+
+    fn sample_broker(n: u8) -> BrokerCfg {
+        let mut b = BrokerCfg::BLANK;
+        b.enabled = n.is_multiple_of(2);
+        b.verify_ca = n.is_multiple_of(3);
+        b.transport = Transport::from_u8(n % 4).expect("known");
+        b.auth = Auth::from_u8(n % 3).expect("known");
+        b.port = 1000 + u16::from(n);
+        b.host[..5].copy_from_slice(b"h.exa");
+        b.host[127] = n;
+        b.user[0] = n;
+        b.password[63] = n + 1;
+        b.audience[..3].copy_from_slice(b"aud");
+        b.ws_path[..4].copy_from_slice(b"/mqt");
+        b
+    }
+
+    fn same(a: &BrokerCfg, b: &BrokerCfg) -> bool {
+        a.enabled == b.enabled
+            && a.transport == b.transport
+            && a.verify_ca == b.verify_ca
+            && a.auth == b.auth
+            && a.port == b.port
+            && a.host == b.host
+            && a.user == b.user
+            && a.password == b.password
+            && a.audience == b.audience
+            && a.ws_path == b.ws_path
+    }
+
+    #[test]
+    fn brokers_file_round_trip() {
+        let t: [BrokerCfg; MAX_BROKERS] = core::array::from_fn(|i| sample_broker(i as u8));
+        let mut file = [0xAAu8; BROKERS_FILE_MAX];
+        let n = encode_brokers(&t, &mut file);
+        assert_eq!(n, BROKERS_FILE_MAX);
+        assert_eq!(&file[..8], b"EMUB\x01\x06\0\0");
+        let mut out = [BrokerCfg::BLANK; MAX_BROKERS];
+        assert_eq!(decode_brokers(&file[..n], &mut out), MAX_BROKERS);
+        for (a, b) in t.iter().zip(&out) {
+            assert!(same(a, b));
+        }
+        // Record 0 layout: flags, transport, auth, pad, port, then the text fields.
+        assert_eq!(&file[8..14], &[3, 0, 0, 0, 0xE8, 0x03]);
+        assert_eq!(&file[8 + 6..8 + 11], b"h.exa");
+        assert_eq!(&file[8 + 358..8 + 360], &[0, 0]);
+        file.zeroize();
+    }
+
+    #[test]
+    fn brokers_encode_partial_and_short_buffers() {
+        let t = [sample_broker(0), sample_broker(1)];
+        let mut file = [0u8; BROKERS_HEADER_LEN + BROKER_REC_LEN + 10];
+        assert_eq!(
+            encode_brokers(&t, &mut file),
+            BROKERS_HEADER_LEN + BROKER_REC_LEN
+        );
+        assert_eq!(file[5], 1);
+        let mut out = [BrokerCfg::BLANK; MAX_BROKERS];
+        assert_eq!(decode_brokers(&file, &mut out), 1);
+        assert_eq!(encode_brokers(&t, &mut [0u8; 7]), 0);
+        let mut hdr = [0u8; 8];
+        assert_eq!(encode_brokers(&t, &mut hdr), 8);
+        assert_eq!(hdr[5], 0);
+        assert_eq!(encode_brokers(&[], &mut hdr), 8);
+        // More records than slots are cut.
+        let many = [BrokerCfg::BLANK; MAX_BROKERS + 2];
+        let mut big = [0u8; BROKERS_FILE_MAX + 2 * BROKER_REC_LEN];
+        assert_eq!(encode_brokers(&many, &mut big), BROKERS_FILE_MAX);
+    }
+
+    #[test]
+    fn brokers_decode_rejects_bad_headers() {
+        let t = [sample_broker(2)];
+        let mut file = [0u8; BROKERS_HEADER_LEN + BROKER_REC_LEN];
+        assert_eq!(encode_brokers(&t, &mut file), file.len());
+        let mut out = [BrokerCfg::BLANK; MAX_BROKERS];
+        assert_eq!(decode_brokers(&file, &mut out), 1);
+        let mut bad = file;
+        bad[0] = b'X';
+        assert_eq!(decode_brokers(&bad, &mut out), 0);
+        for v in [0u8, 2, 255] {
+            let mut bad = file;
+            bad[4] = v;
+            assert_eq!(decode_brokers(&bad, &mut out), 0, "version {v}");
+        }
+        assert_eq!(decode_brokers(&[], &mut out), 0);
+        assert_eq!(decode_brokers(&file[..7], &mut out), 0);
+        // Header only, or a record cut short: no complete record.
+        assert_eq!(decode_brokers(&file[..8], &mut out), 0);
+        assert_eq!(decode_brokers(&file[..file.len() - 1], &mut out), 0);
+        // A count above what the file holds or the slots hold is cut.
+        let mut cnt = file;
+        cnt[5] = 200;
+        assert_eq!(decode_brokers(&cnt, &mut out), 1);
+        let mut full = [0u8; BROKERS_FILE_MAX];
+        let all = [BrokerCfg::BLANK; MAX_BROKERS];
+        encode_brokers(&all, &mut full);
+        full[5] = 200;
+        assert_eq!(decode_brokers(&full, &mut out), MAX_BROKERS);
+    }
+
+    #[test]
+    fn brokers_decode_disables_unknown_modes() {
+        let mut t = [sample_broker(0)];
+        t[0].enabled = true;
+        let mut file = [0u8; BROKERS_HEADER_LEN + BROKER_REC_LEN];
+        encode_brokers(&t, &mut file);
+        file[8 + 1] = 9;
+        let mut out = [BrokerCfg::BLANK; MAX_BROKERS];
+        assert_eq!(decode_brokers(&file, &mut out), 1);
+        assert!(!out[0].enabled);
+        assert_eq!(
+            (out[0].transport, out[0].auth),
+            (Transport::Tcp, Auth::None)
+        );
+        assert_eq!(Transport::from_u8(4), None);
+        assert_eq!(Auth::from_u8(3), None);
+    }
+
+    #[test]
+    fn broker_debug_redacts_user_and_password() {
+        let mut b = sample_broker(1);
+        b.user[..7].copy_from_slice(b"userVal");
+        b.password[..7].copy_from_slice(b"passVal");
+        let s = std::format!("{b:?}");
+        assert!(s.contains("h.exa") && s.contains("aud"));
+        assert!(!s.contains("userVal") && !s.contains("passVal"));
+        let mut c = UplinkCommon::BLANK;
+        c.wifi_psk[..6].copy_from_slice(b"pskVal");
+        c.wifi_ssid[..4].copy_from_slice(b"lab1");
+        let s = std::format!("{c:?}");
+        assert!(s.contains("lab1") && !s.contains("pskVal"));
+    }
+
+    #[test]
+    fn broker_zeroize_clears_secrets() {
+        let mut b = sample_broker(1);
+        b.zeroize();
+        assert!(
+            b.host
+                .iter()
+                .chain(&b.user)
+                .chain(&b.password)
+                .all(|&x| x == 0)
+        );
+        assert_eq!(b.port, 0);
+    }
+
+    #[test]
+    fn broker0_takes_the_creds_and_maps_the_tls_byte() {
+        let mut c = ObserverCreds::defaults();
+        c.mqtt_host[..4].copy_from_slice(b"host");
+        c.mqtt_user[..2].copy_from_slice(b"us");
+        c.mqtt_password[..2].copy_from_slice(b"pw");
+        let mut ext = sample_broker(5);
+        ext.enabled = true;
+        ext.transport = Transport::Tcp;
+        let want = |tls: u8, ext_t: Transport| {
+            let mut c = c.clone();
+            c.mqtt_tls = tls;
+            let mut e = ext.clone();
+            e.transport = ext_t;
+            let b = broker0_from_creds(&c, &e);
+            (b.transport, b.verify_ca)
+        };
+        assert_eq!(want(0, Transport::Tcp), (Transport::Tcp, false));
+        assert_eq!(want(1, Transport::Tcp), (Transport::Tls, false));
+        assert_eq!(want(2, Transport::Tcp), (Transport::Tls, true));
+        assert_eq!(want(7, Transport::Tcp), (Transport::Tls, false));
+        assert_eq!(want(0, Transport::Ws), (Transport::Ws, false));
+        assert_eq!(want(1, Transport::Wss), (Transport::Wss, false));
+        assert_eq!(want(2, Transport::Ws), (Transport::Wss, true));
+        assert_eq!(want(2, Transport::Tls), (Transport::Tls, true));
+        let b = broker0_from_creds(&c, &ext);
+        assert_eq!((b.host_str(), b.port), ("host", 8883));
+        assert_eq!(ObserverCreds::field_str(&b.user), "us");
+        assert_eq!(ObserverCreds::field_str(&b.password), "pw");
+        // Everything else is the extension record's.
+        assert!(b.enabled);
+        assert_eq!(
+            (b.auth, b.audience_str(), b.ws_path_str()),
+            (ext.auth, "aud", "/mqt")
+        );
+    }
+
+    #[test]
+    fn targets_all_covers_every_slot() {
+        assert_eq!(TARGETS_ALL, 0x3F);
+        assert_eq!(SlotState::default(), SlotState::Disabled);
+        assert_eq!(UplinkNews::default().connected, 0);
     }
 }

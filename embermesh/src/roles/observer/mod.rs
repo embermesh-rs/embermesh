@@ -52,9 +52,10 @@ use crate::roles::radio_glue::apply_duty_cycle;
 use crate::roles::server::{boot_server_identity, is_due};
 use crate::storage::{SliceSource, Storage, StoreError};
 use crate::tx_guard::TxGate;
+use crate::uplink::legacy::UplinkPort;
 use crate::uplink::{
     CA_MAX, CA_PATH, CREDS_LEN, CREDS_PATH, ObserverCreds, PUB_PAYLOAD_MAX, Reconnect, TOPIC_MAX,
-    TopicKind, UplinkConfig, UplinkPort,
+    TopicKind, UplinkConfig,
 };
 
 /// The status message is published this often while the broker session is up; the mesh

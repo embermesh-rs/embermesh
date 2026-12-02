@@ -10,20 +10,24 @@ pub mod backoff;
 pub mod mqtt;
 pub mod session;
 pub mod sntp;
+pub mod ws;
 
 use core::cell::RefCell;
 use core::fmt;
 use core::future::poll_fn;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::Poll;
 
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::channel::Channel;
+use embassy_sync::pubsub::{PubSubChannel, Subscriber};
 use embassy_sync::waitqueue::MultiWakerRegistration;
 use embermesh::role::MeshEvent;
+use embermesh::uplink::legacy::{UplinkNews, UplinkPort};
 use embermesh::uplink::{
-    CA_MAX, LinkState, ObserverCreds, PUB_PAYLOAD_MAX, Reconnect, SntpSample, TopicKind,
-    UplinkConfig, UplinkNews, UplinkPort,
+    Auth, BrokerCfg, CA_MAX, LinkState, MAX_BROKERS, ObserverCreds, PUB_PAYLOAD_MAX, Reconnect,
+    SlotState, SntpSample, TARGETS_ALL, TOKEN_MAX, TopicKind, UplinkCommon, UplinkConfig,
+    broker0_from_creds,
 };
 use heapless::{String as HString, Vec as HVec};
 
@@ -31,7 +35,7 @@ use crate::Cs;
 use crate::signals::MESH;
 
 pub use backoff::Backoff;
-pub use session::{Connector, MqttBufs, NetError, SplitStream, uplink_run};
+pub use session::{Connector, MqttBufs, NetError, Service, SplitStream, Wire, uplink_run};
 
 /// Messages the publish queue holds.
 pub const PUB_QUEUE_LEN: usize = 8;
@@ -47,6 +51,8 @@ const CHANGE_WAITERS: usize = 4;
 /// One queued MQTT message.
 #[derive(Clone, Debug)]
 pub struct PubMsg {
+    /// The slots it goes to, one bit per slot ([`TARGETS_ALL`] for every slot).
+    pub targets: u8,
     /// The topic it goes to.
     pub topic: TopicKind,
     /// Bytes of `payload` in use.
@@ -58,6 +64,7 @@ pub struct PubMsg {
 impl PubMsg {
     /// An empty message to the packets topic.
     pub const EMPTY: Self = Self {
+        targets: TARGETS_ALL,
         topic: TopicKind::Packets,
         len: 0,
         payload: [0; PUB_PAYLOAD_MAX],
@@ -77,6 +84,8 @@ struct Inner {
     wifi_gen: u32,
     ca: HVec<u8, CA_MAX>,
     news_connected: bool,
+    news_mask: u8,
+    slots: [SlotState; MAX_BROKERS],
     news_sntp: Option<SntpSample>,
     waiters: MultiWakerRegistration<CHANGE_WAITERS>,
 }
@@ -85,9 +94,15 @@ struct Inner {
 pub struct UplinkShared {
     inner: Mutex<Cs, RefCell<Inner>>,
     queue: Channel<Cs, PubMsg, PUB_QUEUE_LEN>,
+    /// The fan-out queue: one subscriber per slot, each with its own read position.
+    bus: PubSubChannel<Cs, PubMsg, PUB_QUEUE_LEN, MAX_BROKERS, 1>,
+    dropped: [AtomicU32; MAX_BROKERS],
     wifi_ready: AtomicBool,
     mqtt_up: AtomicBool,
 }
+
+/// A slot's reader of the fan-out queue.
+pub type Sub<'a> = Subscriber<'a, Cs, PubMsg, PUB_QUEUE_LEN, MAX_BROKERS, 1>;
 
 /// The one instance of [`UplinkShared`].
 pub static UPLINK: UplinkShared = UplinkShared::new();
@@ -144,10 +159,14 @@ impl UplinkShared {
                 wifi_gen: 0,
                 ca: HVec::new(),
                 news_connected: false,
+                news_mask: 0,
+                slots: [SlotState::Disabled; MAX_BROKERS],
                 news_sntp: None,
                 waiters: MultiWakerRegistration::new(),
             })),
             queue: Channel::new(),
+            bus: PubSubChannel::new(),
+            dropped: [const { AtomicU32::new(0) }; MAX_BROKERS],
             wifi_ready: AtomicBool::new(false),
             mqtt_up: AtomicBool::new(false),
         }
@@ -157,9 +176,33 @@ impl UplinkShared {
         self.inner.lock(|c| f(&mut c.borrow_mut()))
     }
 
-    /// Copies the current configuration into `out` and returns its generation
-    /// (0 means never configured).
-    pub fn snapshot(&self, out: &mut UplinkConfig) -> u32 {
+    /// Copies the shared settings and the settings of `slot` and returns the slot's
+    /// generation (0 means never configured). Only slot 0 exists for now: it is the
+    /// observer's broker (credentials as stored, no extras); other slots read as never
+    /// configured and untouched.
+    pub fn snapshot(&self, slot: usize, common: &mut UplinkCommon, cfg: &mut BrokerCfg) -> u32 {
+        if slot != 0 {
+            return 0;
+        }
+        self.with(|s| {
+            common.wifi_ssid = s.cfg.creds.wifi_ssid;
+            common.wifi_psk = s.cfg.creds.wifi_psk;
+            copy_str(&mut common.packets_topic, &s.cfg.packets_topic);
+            copy_str(&mut common.status_topic, &s.cfg.status_topic);
+            copy_str(&mut common.client_id, &s.cfg.client_id);
+            common.key_user.clear();
+            let mut ext = BrokerCfg::BLANK;
+            ext.enabled = true;
+            ext.auth = Auth::Password;
+            let b = broker0_from_creds(&s.cfg.creds, &ext);
+            cfg.clone_from(&b);
+            s.cfg_gen
+        })
+    }
+
+    /// Copies the current single-broker configuration into `out` and returns its
+    /// generation (0 means never configured).
+    pub fn snapshot_legacy(&self, out: &mut UplinkConfig) -> u32 {
         self.with(|s| {
             copy_config(out, &s.cfg);
             s.cfg_gen
@@ -197,6 +240,76 @@ impl UplinkShared {
     /// Calls `f` with the stored CA (empty if none).
     pub fn ca(&self, f: &mut dyn FnMut(&[u8])) {
         self.with(|s| f(&s.ca));
+    }
+
+    /// The reader of the fan-out queue for `slot`. It sees the messages published to
+    /// [`bus_publish`](Self::bus_publish) after this call.
+    ///
+    /// # Panics
+    ///
+    /// If `slot` is out of range or more than [`MAX_BROKERS`] readers are alive: a slot takes
+    /// its reader once.
+    pub fn subscriber(&self, slot: usize) -> Sub<'_> {
+        assert!(slot < MAX_BROKERS, "slot out of range");
+        self.bus.subscriber().expect("one fan-out reader per slot")
+    }
+
+    /// Queues a message for the slots in `targets` on the fan-out queue; never blocks. A
+    /// reader that is full loses its oldest message (see [`dropped`](Self::dropped)).
+    /// `false` only if the payload is over [`PUB_PAYLOAD_MAX`].
+    pub fn bus_publish(&self, targets: u8, topic: TopicKind, payload: &[u8]) -> bool {
+        let Ok(len) = u16::try_from(payload.len()) else {
+            return false;
+        };
+        if payload.len() > PUB_PAYLOAD_MAX {
+            return false;
+        }
+        let mut m = PubMsg {
+            targets,
+            topic,
+            len,
+            payload: [0; PUB_PAYLOAD_MAX],
+        };
+        m.payload[..payload.len()].copy_from_slice(payload);
+        self.bus.immediate_publisher().publish_immediate(m);
+        true
+    }
+
+    /// Asks the role for a token for `slot` and waits for the answer, at most 5 s. `None` if
+    /// the role refused (no trusted clock, no IATA code) or did not answer. Not wired to the
+    /// role yet: always `None`.
+    pub async fn token(&self, slot: usize, out: &mut [u8; TOKEN_MAX]) -> Option<usize> {
+        let _ = (slot, out);
+        None
+    }
+
+    /// Records the state of `slot`. [`SlotState::Up`] also records connected news for the slot
+    /// and wakes the role with [`UPLINK_EVENT`]. A slot out of range is ignored.
+    pub fn set_slot(&self, slot: usize, state: SlotState) {
+        if slot >= MAX_BROKERS {
+            return;
+        }
+        self.with(|s| {
+            s.slots[slot] = state;
+            if state == SlotState::Up {
+                s.news_mask |= 1 << slot;
+            }
+        });
+        if state == SlotState::Up {
+            MESH.raise(UPLINK_EVENT);
+        }
+    }
+
+    /// The recorded state of `slot` ([`SlotState::Disabled`] out of range).
+    pub fn slot_state(&self, slot: usize) -> SlotState {
+        self.with(|s| s.slots.get(slot).copied().unwrap_or_default())
+    }
+
+    /// How many messages `slot` lost because it fell behind.
+    pub fn dropped(&self, slot: usize) -> u32 {
+        self.dropped
+            .get(slot)
+            .map_or(0, |d| d.load(Ordering::Relaxed))
     }
 
     /// Waits for the next queued message.
@@ -262,6 +375,7 @@ impl UplinkShared {
             return false;
         }
         let mut m = PubMsg {
+            targets: TARGETS_ALL,
             topic,
             len,
             payload: [0; PUB_PAYLOAD_MAX],
@@ -367,15 +481,15 @@ mod tests {
     fn configure_generations() {
         let u = UplinkShared::new();
         let mut out = config("", "", "");
-        assert_eq!(u.snapshot(&mut out), 0);
+        assert_eq!(u.snapshot_legacy(&mut out), 0);
         assert_eq!(u.wifi_gen(), 0);
         // The first configuration counts even without a reconnect.
         u.configure(&config("h1", "", ""), Reconnect::None);
-        assert_eq!(u.snapshot(&mut out), 1);
+        assert_eq!(u.snapshot_legacy(&mut out), 1);
         assert_eq!(ObserverCreds::field_str(&out.creds.mqtt_host), "h1");
         // None: stored, no new generation.
         u.configure(&config("h2", "", ""), Reconnect::None);
-        assert_eq!(u.snapshot(&mut out), 1);
+        assert_eq!(u.snapshot_legacy(&mut out), 1);
         assert_eq!(ObserverCreds::field_str(&out.creds.mqtt_host), "h2");
         u.configure(&config("h3", "", ""), Reconnect::Mqtt);
         assert_eq!((u.cfg_gen(), u.wifi_gen()), (2, 0));
@@ -528,5 +642,74 @@ mod tests {
         let _ = p.link();
         let dbg = std::format!("{UPLINK:?}");
         assert!(dbg.contains("cfg_gen") && !dbg.contains("lab"));
+    }
+
+    #[test]
+    fn snapshot_of_slot_zero_derives_from_the_single_config() {
+        let u = UplinkShared::new();
+        let mut common = UplinkCommon::BLANK;
+        let mut b = BrokerCfg::BLANK;
+        assert_eq!(u.snapshot(0, &mut common, &mut b), 0);
+        u.configure(&config("h1", "usr", "pw"), Reconnect::None);
+        assert_eq!(u.snapshot(0, &mut common, &mut b), 1);
+        assert_eq!(b.host_str(), "h1");
+        assert!(b.enabled);
+        assert_eq!(b.transport, embermesh::uplink::Transport::Tls);
+        assert_eq!(ObserverCreds::field_str(&common.wifi_ssid), "lab");
+        assert_eq!(common.client_id.as_str(), "Observer-AB");
+        assert_eq!(common.status_topic.as_str(), "meshcore/XXX/AB/status");
+        // Other slots do not exist yet.
+        assert_eq!(u.snapshot(1, &mut common, &mut b), 0);
+        assert_eq!(u.snapshot(MAX_BROKERS, &mut common, &mut b), 0);
+    }
+
+    #[test]
+    fn slots_record_state_and_up_raises_news() {
+        let _g = CLOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let u = UplinkShared::new();
+        assert_eq!(u.slot_state(2), SlotState::Disabled);
+        MESH.take();
+        u.set_slot(2, SlotState::Backoff(30));
+        assert_eq!(u.slot_state(2), SlotState::Backoff(30));
+        assert!(!MESH.take().contains(UPLINK_EVENT));
+        u.set_slot(2, SlotState::Up);
+        assert!(MESH.take().contains(UPLINK_EVENT));
+        assert_eq!(u.slot_state(2), SlotState::Up);
+        // Out of range is ignored.
+        u.set_slot(MAX_BROKERS, SlotState::Up);
+        assert_eq!(u.slot_state(MAX_BROKERS), SlotState::Disabled);
+        assert_eq!(u.dropped(0), 0);
+        assert_eq!(u.dropped(MAX_BROKERS), 0);
+    }
+
+    #[test]
+    fn bus_gives_every_slot_every_message() {
+        let u = UplinkShared::new();
+        let mut a = u.subscriber(0);
+        let mut b = u.subscriber(1);
+        assert!(u.bus_publish(0b01, TopicKind::Status, b"s"));
+        assert!(!u.bus_publish(TARGETS_ALL, TopicKind::Status, &[0; PUB_PAYLOAD_MAX + 1]));
+        let ma = a.try_next_message_pure().expect("slot 0 message");
+        let mb = b.try_next_message_pure().expect("slot 1 message");
+        assert_eq!((ma.bytes(), ma.targets), (&b"s"[..], 0b01));
+        assert_eq!(mb.bytes(), b"s");
+        assert!(a.try_next_message_pure().is_none());
+    }
+
+    #[test]
+    fn wire_follows_the_tls_mode() {
+        use embermesh::uplink::TlsMode;
+        assert_eq!(Wire::from(TlsMode::Plain), Wire::Tcp);
+        assert_eq!(Wire::from(TlsMode::NoVerify), Wire::Tls { verify: false });
+        assert_eq!(Wire::from(TlsMode::VerifyCa), Wire::Tls { verify: true });
+    }
+
+    #[test]
+    fn token_is_refused_until_the_role_answers() {
+        let u = UplinkShared::new();
+        let mut out = [0u8; TOKEN_MAX];
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut f = pin!(u.token(0, &mut out));
+        assert!(matches!(f.as_mut().poll(&mut cx), Poll::Ready(None)));
     }
 }

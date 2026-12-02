@@ -59,9 +59,9 @@ use embermesh::roles::observer::json::{
 use embermesh::roles::observer::{ObserverRole, STATUS_PERIOD_MS};
 use embermesh::storage::ram::{RamStorage, block_on};
 use embermesh::testkit::{BufConsole, FakeBoard, RecordingRadioCtl, XorShiftRng};
+use embermesh::uplink::legacy::{UplinkNews, UplinkPort};
 use embermesh::uplink::{
     CA_PATH, CREDS_LEN, CREDS_PATH, LinkState, ObserverCreds, Reconnect, TopicKind, UplinkConfig,
-    UplinkNews, UplinkPort,
 };
 use meshcore::consts::MAX_TRANS_UNIT;
 use meshcore::dispatcher::Env;
