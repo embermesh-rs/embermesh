@@ -46,6 +46,9 @@ pub mod chip;
 #[cfg(feature = "net")]
 pub mod net;
 pub mod pure;
+// coex-spike: the throwaway BLE + WiFi coexistence spike.
+#[cfg(feature = "coex-spike")]
+pub mod spike;
 
 use em_app::ble::{BleParams, BleShared, ble_params};
 use em_app::clock::MIN_VALID_TIME;
@@ -251,6 +254,9 @@ pub mod reexport {
     pub use esp_hal;
     pub use esp_rtos;
     pub use static_cell::{ConstStaticCell, StaticCell};
+    // coex-spike: the role goes to the heap (the PSRAM).
+    #[cfg(feature = "coex-spike")]
+    pub extern crate alloc;
 }
 
 /// What [`early_init`] hands to [`run`].
@@ -401,10 +407,12 @@ pub fn usb_mode(kind: RoleKind) -> UsbMode {
     }
 }
 
-/// The mode the wired link runs in: [`usb_mode`], except that a `dev-stats` companion runs its
-/// USB as a console so its log (the heap lines) can be read; it is then reachable over BLE only.
+/// The mode the wired link runs in: [`usb_mode`], except that a `dev-stats` (or `coex-spike`)
+/// companion runs its USB as a console so its log (the heap lines) can be read; it is then
+/// reachable over BLE only.
 fn link_mode(kind: RoleKind) -> UsbMode {
-    if cfg!(feature = "dev-stats") && kind == RoleKind::Companion {
+    if (cfg!(feature = "dev-stats") || cfg!(feature = "coex-spike")) && kind == RoleKind::Companion
+    {
         UsbMode::Console
     } else {
         usb_mode(kind)
@@ -807,6 +815,8 @@ where
         esp_alloc::HEAP.free(),
         esp_alloc::HEAP.used()
     );
+    #[cfg(feature = "coex-spike")]
+    spike::heap_log("boot");
 
     // (4) Entropy: keys only after the source is confirmed. A missing or stuck source records
     // its own cause before the abort.
@@ -894,7 +904,11 @@ where
     }
 
     // (8) The role boots in place.
+    #[cfg(not(feature = "coex-spike"))]
     let mut console = UsbConsole(&USB);
+    // coex-spike: the observer's uplink commands in front of the companion's CLI.
+    #[cfg(feature = "coex-spike")]
+    let mut console = spike::SpikeConsole::new(UsbConsole(&USB), kind == RoleKind::Companion);
     let cfg = BootCfg {
         firmware_version: FIRMWARE_VERSION,
         build_date: BUILD_DATE,
@@ -934,6 +948,12 @@ where
         use meshcore::time::{MillisClock, RtcClock};
         driver.role_mut().trust_clock(io.wall.now(), ms.millis());
     }
+    // coex-spike: the uplink settings for the companion's network side.
+    #[cfg(feature = "coex-spike")]
+    if Ro::KIND == RoleKind::Companion {
+        spike::load_uplink(&mut store, &driver.role().identity().pub_key).await;
+        feed(&mut dog);
+    }
 
     // (9) The radio service on the radio executor.
     let radio_spawner = radio::start_radio_executor(sw_int1);
@@ -950,6 +970,8 @@ where
     };
     #[cfg(feature = "dev-stats")]
     chip::entropy_probe::log("after the BLE controller start");
+    #[cfg(feature = "coex-spike")]
+    spike::heap_log("ble started");
     // (10) The OTA hotspot in the OTA mode. On a failure the node reboots to normal operation.
     #[cfg(not(feature = "ota"))]
     let _ = ota_key_seed;
@@ -969,9 +991,9 @@ where
         Some(wifi)
     };
     // (10) The broker uplink, on its own thread: on the observer always, on the repeater and
-    // room server when `uplink.enable` is on (read at boot, applied at the next reboot). Never
-    // in the OTA mode, which took the WiFi above, so the stack starts once per boot either way.
-    // Failure leaves the node running without it.
+    // room server when `uplink.enable` is on (read at boot, applied at the next reboot), and on
+    // the coex-spike companion. Never in the OTA mode, which took the WiFi above, so the stack
+    // starts once per boot either way. Failure leaves the node running without it.
     #[cfg(feature = "wifi")]
     if let Some(wifi) = wifi.filter(|_| net_wanted(Ro::KIND, driver.role().uplink_enabled())) {
         start_net(net::NetParts { wifi, sha, rsa }, spec, kind);
@@ -979,6 +1001,12 @@ where
     } else if net_wanted(Ro::KIND, true) {
         let why = if ota_mode { "OTA mode" } else { "uplink off" };
         info!("net: no uplink this boot ({why})");
+    }
+    // coex-spike: the heap at each stage of the links.
+    #[cfg(feature = "coex-spike")]
+    if Ro::KIND == RoleKind::Companion {
+        spike::heap_log("net started");
+        spawn!(spawner, "coex monitor", spike::monitor_task());
     }
     #[cfg(not(feature = "wifi"))]
     let _ = (wifi, sha, rsa);
@@ -1088,7 +1116,9 @@ pub fn net_wanted(kind: RoleKind, uplink_enabled: bool) -> bool {
     match kind {
         RoleKind::Observer => true,
         RoleKind::Repeater | RoleKind::RoomServer => cfg!(feature = "wifi") && uplink_enabled,
-        RoleKind::Companion | RoleKind::Sensor | RoleKind::KissModem => false,
+        // coex-spike: the companion runs the uplink next to BLE.
+        RoleKind::Companion => cfg!(feature = "coex-spike"),
+        RoleKind::Sensor | RoleKind::KissModem => false,
     }
 }
 
@@ -1157,8 +1187,13 @@ macro_rules! firmware {
             {
                 #[cfg(not(feature = "ota"))]
                 $crate::reexport::esp_alloc::heap_allocator!(size: 72 * 1024);
-                #[cfg(feature = "ota")]
+                #[cfg(all(feature = "ota", not(feature = "coex-spike")))]
                 $crate::reexport::esp_alloc::heap_allocator!(size: 16 * 1024);
+                // coex-spike: the role on the PSRAM leaves room for BLE and WiFi together.
+                #[cfg(feature = "coex-spike")]
+                $crate::reexport::esp_alloc::heap_allocator!(
+                    size: $crate::spike::COMPANION_EXTRA_HEAP
+                );
             }
         );
     };
@@ -1245,6 +1280,8 @@ macro_rules! __firmware {
     ($board:ty, $role:ty, $blank:expr, $kind:expr, $link:expr, $extra_heap:block) => {
         $crate::reexport::esp_bootloader_esp_idf::esp_app_desc!();
 
+        // coex-spike: the role is built on the heap (the PSRAM) instead, see below.
+        #[cfg(not(feature = "coex-spike"))]
         static ROLE: $crate::reexport::ConstStaticCell<$crate::Driver<$role>> =
             $crate::reexport::ConstStaticCell::new($crate::Driver::new($blank));
 
@@ -1270,10 +1307,21 @@ macro_rules! __firmware {
                 );
                 $extra_heap;
             });
+            #[cfg(not(feature = "coex-spike"))]
+            let role = ROLE.take();
+            // coex-spike: internal RAM cannot hold the role next to BLE, WiFi and the uplink's
+            // statics, so it is built in place on the heap, whose first region is the PSRAM
+            // (`early_init`). Without PSRAM the allocation fails and the boot panics.
+            #[cfg(feature = "coex-spike")]
+            let role = {
+                use $crate::reexport::alloc::boxed::Box;
+                const BLANK: $crate::Driver<$role> = $crate::Driver::new($blank);
+                Box::leak(Box::write(Box::new_uninit(), BLANK))
+            };
             $crate::start_scheduler(&mut early.chip);
             EXECUTOR
                 .init($crate::reexport::esp_rtos::embassy::Executor::new())
-                .run(|spawner| match main_task(spawner, early, ROLE.take()) {
+                .run(|spawner| match main_task(spawner, early, role) {
                     Ok(token) => spawner.spawn(token),
                     Err(_) => $crate::chip::boot::reboot(),
                 })

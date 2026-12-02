@@ -225,6 +225,12 @@ wifi = [
 # `net_spike_esp` only (needs `wifi` and the spike's build-time environment; turns on the heap
 # peak counter and the entropy-setup probe). Never in a node image.
 net-spike = ["esp-alloc/internal-heap-stats", "dev-stats"]
+# coex-spike: THROWAWAY RESEARCH SPIKE, never in a release image, never on a node the user uses,
+# never built by `cargo xtask build`. The XIAO ESP32-S3 companion with BLE and the observer's WiFi
+# station, SNTP, TLS and MQTT uplink running at the same time (esp-radio's WiFi/BLE
+# coexistence), with per-region heap logging (see `src/spike.rs`). Dev builds only (no
+# EM_OTA_PUBKEY); build it with `fw-esp/tools/coex-spike.sh`.
+coex-spike = ["wifi", "esp-radio/coex", "esp-alloc/alloc-hooks"]
 # `radio_test_esp` only (needs `EM_TEST_RADIO`): the dev radio bring-up image. Never in a node image.
 radio-test = []
 # `ota_test_esp` only (needs EM_OTA_TEST_PKG_A and EM_OTA_TEST_PKG_B). Never in a node image.

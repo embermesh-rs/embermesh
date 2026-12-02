@@ -563,11 +563,14 @@ mod hw {
             .try_init(Tls::new(tls_rng).map_err(|_| StartError::Tls)?)
             .ok_or(StartError::Tls)?;
 
-        let mut controller =
-            WifiController::new(parts.wifi, ControllerConfig::default()).map_err(|e| {
-                error!("wifi: init failed: {e:?}");
-                StartError::RadioInit
-            })?;
+        let config = ControllerConfig::default();
+        // coex-spike: smaller WiFi buffers next to BLE.
+        #[cfg(feature = "coex-spike")]
+        let config = crate::spike::wifi_config(config);
+        let mut controller = WifiController::new(parts.wifi, config).map_err(|e| {
+            error!("wifi: init failed: {e:?}");
+            StartError::RadioInit
+        })?;
         // Modem sleep between beacons, as ZephCore's observer runs it.
         controller
             .set_power_saving(PowerSaveMode::Minimum)
