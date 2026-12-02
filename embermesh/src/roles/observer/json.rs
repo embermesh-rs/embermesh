@@ -56,9 +56,10 @@ pub struct PacketJson<'a> {
     pub hash: Option<[u8; 8]>,
 }
 
-/// The status message (`struct MeshcoreStatusJson` as `ObserverMesh::buildStatusJson` fills
-/// it). Battery, debug flags, queue length and the airtime counters are always 0: the
-/// observer has none of them. `repeat` is `off` for the observer, which never forwards.
+/// The status message (`struct MeshcoreStatusJson`). The observer (`ObserverMesh::buildStatusJson`)
+/// has no battery, debug flags, queue or airtime counters and sends 0 for each; the repeater and
+/// room server (`RepeaterMesh::publishUplinkStatus`) fill them. `repeat` is `off` for the
+/// observer, which never forwards.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StatusJson<'a> {
     /// `online` (the only value the role sends; the network side builds `offline`).
@@ -81,10 +82,20 @@ pub struct StatusJson<'a> {
     pub model: &'a str,
     /// The firmware version.
     pub firmware_version: &'a str,
+    /// Battery voltage, mV (0 when unknown).
+    pub battery_mv: u16,
     /// Seconds since the role started.
     pub uptime_secs: u32,
+    /// The mesh error flags (`_err_flags`).
+    pub debug_flags: u32,
+    /// Packets waiting to be sent.
+    pub queue_len: u32,
     /// Radio noise floor, dBm.
     pub noise_floor: i16,
+    /// Seconds spent transmitting.
+    pub tx_air_secs: u32,
+    /// Seconds spent receiving.
+    pub rx_air_secs: u32,
     /// Radio receive errors.
     pub recv_errors: u32,
     /// The node forwards packets (`repeat` is `on`); false for the observer.
@@ -231,8 +242,8 @@ pub fn write_packet_json(out: &mut [u8], p: &PacketJson<'_>) -> Result<usize, Tr
     o.finish()
 }
 
-/// Writes the status JSON into `out`; byte-identical to `meshcore_build_status_json` (as the
-/// observer fills it) apart from the escaped name.
+/// Writes the status JSON into `out`; byte-identical to `meshcore_build_status_json` apart from
+/// the escaped name.
 ///
 /// # Errors
 ///
@@ -259,11 +270,16 @@ pub fn write_status_json(out: &mut [u8], s: &StatusJson<'_>) -> Result<usize, Tr
     let _ = write!(
         o,
         "\",\"client_version\":\"zephcoretomqtt/1.1\",\"repeat\":\"{}\",\"stats\":{{\
-         \"battery_mv\":0,\"uptime_secs\":{},\"debug_flags\":0,\"queue_len\":0,\
-         \"noise_floor\":{},\"tx_air_secs\":0,\"rx_air_secs\":0,\"recv_errors\":{}}}}}",
+         \"battery_mv\":{},\"uptime_secs\":{},\"debug_flags\":{},\"queue_len\":{},\
+         \"noise_floor\":{},\"tx_air_secs\":{},\"rx_air_secs\":{},\"recv_errors\":{}}}}}",
         if s.repeat { "on" } else { "off" },
+        s.battery_mv,
         s.uptime_secs,
+        s.debug_flags,
+        s.queue_len,
         s.noise_floor,
+        s.tx_air_secs,
+        s.rx_air_secs,
         s.recv_errors
     );
     o.finish()

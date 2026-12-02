@@ -7,6 +7,9 @@
 
 pub mod addon;
 pub mod broker_cli;
+pub mod node_cli;
+#[cfg(test)]
+pub(crate) mod test_port;
 pub mod token;
 
 use core::fmt;

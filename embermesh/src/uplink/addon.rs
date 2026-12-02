@@ -22,7 +22,8 @@ use meshcore::identity::LocalIdentity;
 use meshcore::packet::Packet;
 use zeroize::{Zeroize, Zeroizing};
 
-use super::broker_cli::{self, Applied, BrokerTable};
+use super::broker_cli::{self, Applied, BROKER_HELP, BrokerTable};
+use super::node_cli::{self, NODE_HELP, NodeApplied};
 use super::token::write_token;
 use super::{
     Auth, BROKER_REC_LEN, BROKERS_HEADER_LEN, BROKERS_PATH, BrokerCfg, CA_MAX, CA_PATH, CREDS_LEN,
@@ -81,10 +82,20 @@ pub struct StatusFacts<'a> {
     pub radio: ModemConfig,
     /// The role forwards packets.
     pub repeat: bool,
+    /// Battery voltage, mV (0 when the role has none).
+    pub battery_mv: u16,
     /// Seconds since the role started.
     pub uptime_secs: u32,
+    /// The mesh error flags (0 when the role has none).
+    pub debug_flags: u32,
+    /// Packets waiting to be sent (0 when the role has none).
+    pub queue_len: u32,
     /// Radio noise floor, dBm.
     pub noise_floor: i16,
+    /// Seconds spent transmitting (0 when the role has none).
+    pub tx_air_secs: u32,
+    /// Seconds spent receiving (0 when the role has none).
+    pub rx_air_secs: u32,
     /// Radio receive errors.
     pub recv_errors: u32,
     /// The wall clock (UNIX seconds), trusted or not: the status timestamp.
@@ -95,6 +106,11 @@ pub struct StatusFacts<'a> {
 /// network.
 #[allow(async_fn_in_trait)] // Single-core executors; no `Send` bound wanted (see `Storage`).
 pub trait UplinkHook {
+    /// False only for [`NoUplink`]: a role skips its uplink glue (the clock it hands over,
+    /// the status facts it gathers, the console commands it offers) at compile time, so a
+    /// build without an uplink carries none of it.
+    const PRESENT: bool = true;
+
     /// Reads the uplink settings from `st`; `pubkey` and `name` (the node name, as stored)
     /// build the topics, the client id and the JSON. Missing files give the defaults.
     ///
@@ -141,6 +157,25 @@ pub trait UplinkHook {
     ) -> (Option<SntpSample>, Option<u32>);
     /// Whether the uplink is turned on.
     fn enabled(&self) -> bool;
+    /// Line `i` of the help for the uplink commands (`help brokers`), `None` past the last.
+    /// The default has none.
+    fn help_line(&self, _i: usize) -> Option<&'static str> {
+        None
+    }
+    /// Keeps the wall clock (UNIX seconds) of the frames received until the next call. A
+    /// forwarding role calls it before each mesh poll, because its receive log has no clock,
+    /// and passes [`rx_clock`](Self::rx_clock) to [`on_rx`](Self::on_rx). The default keeps
+    /// nothing.
+    fn set_rx_clock(&mut self, _epoch: u32) {}
+    /// What [`set_rx_clock`](Self::set_rx_clock) last kept (0 for the default).
+    fn rx_clock(&self) -> u32 {
+        0
+    }
+    /// When the hook next wants [`service`](Self::service): what the last call returned
+    /// (`None` for the default).
+    fn next_service_at(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// No uplink: every method does nothing. The builds without WiFi use it.
@@ -148,19 +183,26 @@ pub trait UplinkHook {
 pub struct NoUplink;
 
 impl UplinkHook for NoUplink {
-    async fn load<S: Storage>(
+    const PRESENT: bool = false;
+
+    // `load` and `save` return a ready future that holds none of the arguments, so a role's
+    // own boot and save futures stay the size they are without an uplink.
+    fn load<S: Storage>(
         &mut self,
         _st: &mut S,
         _pubkey: &[u8; 32],
         _name: &[u8],
-    ) -> Result<(), StoreError> {
-        Ok(())
+    ) -> impl core::future::Future<Output = Result<(), StoreError>> {
+        core::future::ready(Ok(()))
     }
 
     fn start(&mut self, _now_ms: u32) {}
 
-    async fn save<S: Storage>(&mut self, _st: &mut S) -> Result<(), StoreError> {
-        Ok(())
+    fn save<S: Storage>(
+        &mut self,
+        _st: &mut S,
+    ) -> impl core::future::Future<Output = Result<(), StoreError>> {
+        core::future::ready(Ok(()))
     }
 
     fn set_name(&mut self, _name: &[u8]) {}
@@ -261,6 +303,12 @@ pub struct UplinkAddon<U: UplinkPort> {
     pending_status: u8,
     pending_advert: u8,
     retry_at: u32,
+    /// A setting changed that applies at the next boot ([`Profile::Node`]).
+    reboot_required: bool,
+    /// See [`UplinkHook::set_rx_clock`].
+    rx_clock: u32,
+    /// See [`UplinkHook::next_service_at`].
+    next_at: Option<u32>,
 }
 
 impl<U: UplinkPort> fmt::Debug for UplinkAddon<U> {
@@ -387,6 +435,9 @@ impl<U: UplinkPort> UplinkAddon<U> {
             pending_status: 0,
             pending_advert: 0,
             retry_at: 0,
+            reboot_required: false,
+            rx_clock: 0,
+            next_at: None,
         }
     }
 
@@ -578,8 +629,13 @@ impl<U: UplinkPort> UplinkAddon<U> {
             cr: f.radio.cr,
             model: f.model,
             firmware_version: f.firmware_version,
+            battery_mv: f.battery_mv,
             uptime_secs: f.uptime_secs,
+            debug_flags: f.debug_flags,
+            queue_len: f.queue_len,
             noise_floor: f.noise_floor,
+            tx_air_secs: f.tx_air_secs,
+            rx_air_secs: f.rx_air_secs,
             recv_errors: f.recv_errors,
             repeat: f.repeat,
         };
@@ -848,14 +904,29 @@ impl<U: UplinkPort> UplinkHook for UplinkAddon<U> {
         self.name[..n].copy_from_slice(&name[..n]);
     }
 
-    /// The per-broker commands (see [`broker_cli`]); a change is handed to the network side
-    /// at once (each broker whose settings moved reconnects).
+    /// The per-broker commands (see [`broker_cli`]). For the observer a change is handed to
+    /// the network side at once (each broker whose settings moved reconnects). A forwarding
+    /// node ([`Profile::Node`]) also answers ZephCore's `uplink.*` commands (see
+    /// [`node_cli`]), and its changes apply at the next boot, as ZephCore's.
     fn cli(&mut self, line: &str, reply: &mut HString<CLI_REPLY_MAX>) -> CliOutcome {
+        let live = self.profile == Profile::Observer;
+        if !live {
+            let link = self.port.link();
+            match node_cli::run(line, &mut self.creds, link, self.reboot_required, reply) {
+                NodeApplied::NotMine => {}
+                NodeApplied::Shown => return CliOutcome::Done { save: false },
+                NodeApplied::Changed => {
+                    self.reboot_required = true;
+                    return CliOutcome::Done { save: true };
+                }
+            }
+        }
         let port = &self.port;
         let mut t = BrokerTable {
             creds: &mut self.creds,
             brokers: &mut self.brokers,
             cap: self.cap,
+            live,
         };
         let applied = broker_cli::run(
             line,
@@ -868,7 +939,9 @@ impl<U: UplinkPort> UplinkHook for UplinkAddon<U> {
             Applied::Shown => CliOutcome::Done { save: false },
             Applied::Changed => {
                 self.brokers_dirty = true;
-                if self.enabled() {
+                if !live {
+                    self.reboot_required = true;
+                } else if self.enabled() {
                     self.reconfigure(Reconnect::Mqtt);
                 }
                 CliOutcome::Done { save: true }
@@ -919,6 +992,7 @@ impl<U: UplinkPort> UplinkHook for UplinkAddon<U> {
         f: &StatusFacts<'_>,
     ) -> (Option<SntpSample>, Option<u32>) {
         if !self.enabled() {
+            self.next_at = None;
             return (None, None);
         }
         let news = self.port.take_news();
@@ -938,13 +1012,38 @@ impl<U: UplinkPort> UplinkHook for UplinkAddon<U> {
         }
         self.retry_pending(now_ms, trusted, wall, id, f);
         self.run_status_timer(now_ms, wall, f);
-        (news.sntp, Some(self.next_deadline(now_ms)))
+        self.next_at = Some(self.next_deadline(now_ms));
+        (news.sntp, self.next_at)
     }
 
     fn enabled(&self) -> bool {
         match self.profile {
             Profile::Observer => true,
             Profile::Node => self.creds.reserved & 1 != 0,
+        }
+    }
+
+    fn set_rx_clock(&mut self, epoch: u32) {
+        self.rx_clock = epoch;
+    }
+
+    fn rx_clock(&self) -> u32 {
+        self.rx_clock
+    }
+
+    fn next_service_at(&self) -> Option<u32> {
+        self.next_at
+    }
+
+    /// The observer: the extra brokers' commands. A forwarding node: its `uplink.*` commands,
+    /// then those.
+    fn help_line(&self, i: usize) -> Option<&'static str> {
+        match self.profile {
+            Profile::Observer => BROKER_HELP.get(i).copied(),
+            Profile::Node => NODE_HELP
+                .get(i)
+                .or_else(|| BROKER_HELP.get(i.checked_sub(NODE_HELP.len())?))
+                .copied(),
         }
     }
 }

@@ -496,8 +496,8 @@ fn check_published(
 
 /// Cases the role cannot produce: a `len` that is not the raw length and packet types over 15.
 const PACKET_JSON_SKIPS: usize = 6;
-/// Cases with non-zero counters or a noise floor outside `i16` (`repeat` is compared).
-const STATUS_JSON_SKIPS: usize = 4;
+/// Cases with a noise floor outside `i16` (the counters and `repeat` are compared).
+const STATUS_JSON_SKIPS: usize = 2;
 
 /// ESCAPE, by hand: the test's own `escape` matches a literal expected string, so the
 /// replay does not compare the role with itself.
@@ -587,17 +587,17 @@ fn status_json() {
             run += 1;
             continue;
         }
-        let zero = [
-            "battery_mv",
-            "debug_flags",
-            "queue_len",
-            "tx_air_secs",
-            "rx_air_secs",
-        ]
-        .iter()
-        .all(|k| u(&inp[*k]) == 0);
+        // The writer takes every counter; a vector with a value outside the role's types
+        // (a 16-bit battery or noise floor, 32-bit counters) cannot come from a role.
         let noise = i(&inp["noise_floor"]);
-        if !zero || i16::try_from(noise).is_err() {
+        let fits = |k: &str, max: u64| u(&inp[k]) <= max;
+        let u32_max = u64::from(u32::MAX);
+        if i16::try_from(noise).is_err()
+            || !fits("battery_mv", u64::from(u16::MAX))
+            || !["debug_flags", "queue_len", "tx_air_secs", "rx_air_secs"]
+                .iter()
+                .all(|k| fits(k, u32_max))
+        {
             skipped += 1;
             continue;
         }
@@ -614,8 +614,13 @@ fn status_json() {
             cr: radio[3].parse().unwrap(),
             model: s(&inp["model"]),
             firmware_version: s(&inp["firmware_version"]),
+            battery_mv: u(&inp["battery_mv"]) as u16,
             uptime_secs: u(&inp["uptime_secs"]) as u32,
+            debug_flags: u(&inp["debug_flags"]) as u32,
+            queue_len: u(&inp["queue_len"]) as u32,
             noise_floor: noise as i16,
+            tx_air_secs: u(&inp["tx_air_secs"]) as u32,
+            rx_air_secs: u(&inp["rx_air_secs"]) as u32,
             recv_errors: u(&inp["recv_errors"]) as u32,
             repeat: inp["repeat"] == true,
         };

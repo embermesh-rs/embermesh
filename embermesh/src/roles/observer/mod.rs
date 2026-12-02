@@ -199,8 +199,13 @@ fn status_facts<'a, R: Radio>(
         firmware_version: facts.version.unwrap_or_default(),
         radio: modem_of(prefs),
         repeat: false,
+        battery_mv: 0,
         uptime_secs,
+        debug_flags: 0,
+        queue_len: 0,
         noise_floor: radio.noise_floor(),
+        tx_air_secs: 0,
+        rx_air_secs: 0,
         recv_errors: radio.stats().recv_errors,
         epoch: wall,
     }

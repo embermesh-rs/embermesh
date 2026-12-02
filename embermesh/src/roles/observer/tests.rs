@@ -543,8 +543,13 @@ fn status_json_matches_the_c_format() {
         cr: 5,
         model: "XIAO ESP32S3",
         firmware_version: "1.18.0.1",
+        battery_mv: 0,
         uptime_secs: 3723,
+        debug_flags: 0,
+        queue_len: 0,
         noise_floor: -112,
+        tx_air_secs: 0,
+        rx_air_secs: 0,
         recv_errors: 9,
         repeat: false,
     };
@@ -567,6 +572,24 @@ fn status_json_matches_the_c_format() {
     assert_eq!(
         core::str::from_utf8(&out[..m]).unwrap(),
         want.replace("\"repeat\":\"off\"", "\"repeat\":\"on\"")
+    );
+    // A repeater fills the counters the observer leaves at 0.
+    let full = StatusJson {
+        battery_mv: 4012,
+        debug_flags: 3,
+        queue_len: 2,
+        tx_air_secs: 61,
+        rx_air_secs: 254,
+        ..s
+    };
+    let m = write_status_json(&mut out, &full).unwrap();
+    assert_eq!(
+        core::str::from_utf8(&out[..m]).unwrap(),
+        want.replace("\"battery_mv\":0", "\"battery_mv\":4012")
+            .replace("\"debug_flags\":0", "\"debug_flags\":3")
+            .replace("\"queue_len\":0", "\"queue_len\":2")
+            .replace("\"tx_air_secs\":0", "\"tx_air_secs\":61")
+            .replace("\"rx_air_secs\":0", "\"rx_air_secs\":254")
     );
 }
 

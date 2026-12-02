@@ -7,59 +7,13 @@ use std::vec::Vec;
 
 use super::*;
 use crate::storage::ram::{RamStorage, block_on};
-use crate::uplink::{BROKERS_FILE_MAX, LinkState, TlsMode, Transport, UplinkNews, decode_brokers};
+use crate::uplink::test_port::Port;
+use crate::uplink::{BROKERS_FILE_MAX, TlsMode, Transport, UplinkNews, decode_brokers};
 
 type Store = RamStorage<12, 6144>;
 
 const NOW: u32 = 10_000;
 const T: u32 = 1_800_000_000;
-
-/// Records everything the add-on hands to the network side.
-#[derive(Default)]
-struct Port {
-    configs: Vec<(UplinkCommon, Vec<BrokerCfg>, Reconnect)>,
-    ca: Option<Vec<u8>>,
-    published: Vec<(u8, TopicKind, Vec<u8>)>,
-    tokens: Vec<(usize, Option<Vec<u8>>)>,
-    slots: [SlotState; MAX_BROKERS],
-    lost: [u32; MAX_BROKERS],
-    news: UplinkNews,
-}
-
-impl UplinkPort for Port {
-    fn configure(&mut self, common: &UplinkCommon, brokers: &[BrokerCfg], reconnect: Reconnect) {
-        self.configs
-            .push((common.clone(), brokers.to_vec(), reconnect));
-    }
-    fn set_ca(&mut self, pem: &[u8]) {
-        self.ca = Some(pem.to_vec());
-    }
-    fn publish(&mut self, targets: u8, topic: TopicKind, payload: &[u8]) -> bool {
-        if payload.len() > PUB_PAYLOAD_MAX {
-            return false;
-        }
-        self.published.push((targets, topic, payload.to_vec()));
-        true
-    }
-    fn post_token(&mut self, slot: usize, token: Option<&[u8]>) {
-        self.tokens.push((slot, token.map(<[u8]>::to_vec)));
-    }
-    fn link(&self) -> LinkState {
-        LinkState {
-            wifi_ready: true,
-            mqtt_connected: self.slots.contains(&SlotState::Up),
-        }
-    }
-    fn slot_state(&self, slot: usize) -> SlotState {
-        self.slots.get(slot).copied().unwrap_or_default()
-    }
-    fn take_news(&mut self) -> UplinkNews {
-        core::mem::take(&mut self.news)
-    }
-    fn dropped(&self, slot: usize) -> u32 {
-        self.lost.get(slot).copied().unwrap_or(0)
-    }
-}
 
 fn id() -> LocalIdentity {
     LocalIdentity::from_seed(&[0x42; 32])
@@ -76,8 +30,13 @@ fn facts() -> StatusFacts<'static> {
             cr: 5,
         },
         repeat: false,
+        battery_mv: 0,
         uptime_secs: 5,
+        debug_flags: 0,
+        queue_len: 0,
         noise_floor: -110,
+        tx_air_secs: 0,
+        rx_air_secs: 0,
         recv_errors: 0,
         epoch: T,
     }

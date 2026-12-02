@@ -19,20 +19,21 @@ use crate::role::Sys;
 use crate::roles::radio_glue::{apply_cad_prefs, dc_state};
 use crate::roles::server::gather_stats;
 use crate::tx_guard::TxGate;
+use crate::uplink::addon::UplinkHook;
 
 /// Borrows what one CLI command may touch.
-pub(super) struct Host<'a, 'e, R: Radio> {
+pub(super) struct Host<'a, 'e, R: Radio, A> {
     pub(super) mesh: &'a mut Mesh<R>,
-    pub(super) zc: &'a mut ZcPolicy<RepeaterMesh>,
+    pub(super) zc: &'a mut ZcPolicy<RepeaterMesh<A>>,
     pub(super) sys: &'a mut Sys<'e>,
     pub(super) uptime_secs: u32,
     usb_power: Option<bool>,
 }
 
-impl<'a, 'e, R: Radio> Host<'a, 'e, R> {
+impl<'a, 'e, R: Radio, A: UplinkHook> Host<'a, 'e, R, A> {
     pub(super) fn new(
         mesh: &'a mut Mesh<R>,
-        zc: &'a mut ZcPolicy<RepeaterMesh>,
+        zc: &'a mut ZcPolicy<RepeaterMesh<A>>,
         sys: &'a mut Sys<'e>,
         uptime_secs: u32,
     ) -> Self {
@@ -46,12 +47,12 @@ impl<'a, 'e, R: Radio> Host<'a, 'e, R> {
         }
     }
 
-    fn inner(&self) -> &RepeaterMesh {
+    fn inner(&self) -> &RepeaterMesh<A> {
         self.zc.inner()
     }
 }
 
-impl<R: Radio> CliHost for Host<'_, '_, R> {
+impl<R: Radio, A: UplinkHook> CliHost for Host<'_, '_, R, A> {
     crate::gps::gps_cli_host!();
     fn caps(&self) -> &CliCaps {
         self.inner().caps()

@@ -11,7 +11,9 @@
 //!
 //! `get <key>` replies with the bare value (`(not set)` for an empty text, `***` for a set
 //! password); `set <key> <value>` replies `<key>=<value> (reconnecting)`, the password as
-//! `***`. A slot at or over the limit gives `ERR broker limit <n>`.
+//! `***`. A role whose changes wait for the next boot (the repeater and room server) gets
+//! `(reboot to apply)` in place of `(reconnecting)` and `(stopped)`. A slot at or over the
+//! limit gives `ERR broker limit <n>`.
 //!
 //! The main broker's TLS stays in the credential file's TLS byte, so a node moved back to
 //! ZephCore keeps plain or TLS: `set mqtt.transport tls` or `wss` sets the byte to 1 (2 is
@@ -146,6 +148,9 @@ pub struct BrokerTable<'a> {
     pub brokers: &'a mut [BrokerCfg; MAX_BROKERS],
     /// How many slots the board runs (1..=[`MAX_BROKERS`]).
     pub cap: usize,
+    /// A change reconnects the brokers at once (the observer); otherwise it applies at the
+    /// next boot (the repeater and room server), and the replies say so.
+    pub live: bool,
 }
 
 /// What a command did.
@@ -338,6 +343,15 @@ fn set(
     t: &mut BrokerTable<'_>,
     r: &mut HString<CLI_REPLY_MAX>,
 ) -> Applied {
+    let (after, stopped, saved) = if t.live {
+        ("(reconnecting)", "(stopped)", "(saved, reconnecting)")
+    } else {
+        (
+            "(reboot to apply)",
+            "(reboot to apply)",
+            "(saved, reboot to apply)",
+        )
+    };
     let b = &mut t.brokers[k.slot];
     // What the reply shows after `<key>=`; `None` once an error is written.
     let shown: Option<&str> = match k.field {
@@ -349,7 +363,7 @@ fn set(
                     b.port = default_port(b.transport);
                 }
                 if !on {
-                    let _ = write!(r, "{key}=off (stopped)");
+                    let _ = write!(r, "{key}=off {stopped}");
                     return Applied::Changed;
                 }
                 Some("on")
@@ -368,7 +382,7 @@ fn set(
             match u16::try_from(port) {
                 Ok(p) if p != 0 => {
                     b.port = p;
-                    let _ = write!(r, "{key}={p} (reconnecting)");
+                    let _ = write!(r, "{key}={p} {after}");
                     return Applied::Changed;
                 }
                 _ => err(r, "ERR port must be 1-65535"),
@@ -418,7 +432,7 @@ fn set(
         }
         Field::Password => {
             set_text(&mut b.password, v);
-            let _ = write!(r, "{key}=*** (saved, reconnecting)");
+            let _ = write!(r, "{key}=*** {saved}");
             return Applied::Changed;
         }
         Field::Audience => {
@@ -436,7 +450,7 @@ fn set(
     };
     match shown {
         Some(s) => {
-            let _ = write!(r, "{key}={s} (reconnecting)");
+            let _ = write!(r, "{key}={s} {after}");
             Applied::Changed
         }
         None => Applied::Shown,
@@ -457,6 +471,7 @@ mod tests {
         creds: ObserverCreds,
         brokers: [BrokerCfg; MAX_BROKERS],
         cap: usize,
+        live: bool,
     }
 
     impl T {
@@ -465,6 +480,7 @@ mod tests {
                 creds: ObserverCreds::defaults(),
                 brokers: core::array::from_fn(|_| BrokerCfg::BLANK),
                 cap,
+                live: true,
             }
         }
 
@@ -474,6 +490,7 @@ mod tests {
                 creds: &mut self.creds,
                 brokers: &mut self.brokers,
                 cap: self.cap,
+                live: self.live,
             };
             let a = run(
                 line,
@@ -781,6 +798,32 @@ mod tests {
         assert_eq!(show(SlotState::Up), "up");
         assert_eq!(show(SlotState::Backoff(300)), "backoff 300s");
         assert_eq!(show(SlotState::Refused(5)), "refused 5");
+    }
+
+    #[test]
+    fn a_boot_applied_table_says_reboot_to_apply() {
+        let mut t = T::new(3);
+        t.live = false;
+        let cases = [
+            (
+                "set mqtt1.host b.example",
+                "mqtt1.host=b.example (reboot to apply)",
+            ),
+            ("set mqtt1.port 1884", "mqtt1.port=1884 (reboot to apply)"),
+            (
+                "set mqtt1.password pw",
+                "mqtt1.password=*** (saved, reboot to apply)",
+            ),
+            ("set mqtt1.enable on", "mqtt1.enable=on (reboot to apply)"),
+            ("set mqtt1.enable off", "mqtt1.enable=off (reboot to apply)"),
+            ("set mqtt.auth token", "mqtt.auth=token (reboot to apply)"),
+        ];
+        for (line, want) in cases {
+            assert_eq!(t.run(line), (Applied::Changed, want.into()), "{line}");
+        }
+        // Reads and errors are the same either way.
+        assert_eq!(t.reply("get mqtt1.port"), "1884");
+        assert_eq!(t.reply("set mqtt1.port 0"), "ERR port must be 1-65535");
     }
 
     #[test]

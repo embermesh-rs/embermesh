@@ -6,6 +6,9 @@
 //! replies, the CLI) is queued as a [`Job`] and run by the role after `mesh.poll`.
 //!
 //! Logging: nothing here logs frame bytes, keys or passwords.
+//!
+//! Every received frame goes to the uplink hook `A` (raw, then decoded), as ZephCore's
+//! `logRxRaw` and `logRx` feed its MQTT uplink. [`NoUplink`] makes both calls nothing.
 
 use heapless::{Deque, Vec};
 use meshcore::acl::{
@@ -43,6 +46,7 @@ use crate::roles::server::{
     admin_last, choose_reply_route, choose_reply_scope, copy_path, hop_limit_exceeded, is_due,
     is_unscoped_flood, match_password, read_u32,
 };
+use crate::uplink::addon::{NoUplink, UplinkHook};
 
 /// Neighbour table size (`CONFIG_ZEPHCORE_MAX_NEIGHBOURS` default).
 pub const MAX_NEIGHBOURS: usize = 50;
@@ -111,9 +115,9 @@ impl Drop for Job {
     }
 }
 
-/// The repeater's mesh handler.
+/// The repeater's mesh handler; `A` is the uplink it feeds.
 #[derive(Debug)]
-pub struct RepeaterMesh {
+pub struct RepeaterMesh<A = NoUplink> {
     pub(crate) prefs: NodePrefs,
     /// Set by [`init`](Self::init); a [`Slot`] because `CliCaps` has niches.
     caps: Slot<CliCaps>,
@@ -157,18 +161,20 @@ pub struct RepeaterMesh {
     /// Mesh time sync, fed by [`on_advert_recv`](MeshHandler::on_advert_recv) and
     /// ticked by the role. Not forward-only.
     pub(crate) timesync: MeshTimeSync,
+    /// The uplink: every received frame is offered to it.
+    pub(crate) uplink: A,
 }
 
-impl ZcConfigSource for RepeaterMesh {
+impl<A> ZcConfigSource for RepeaterMesh<A> {
     fn zc_config(&self) -> ZcPolicyConfig {
         ZcPolicyConfig::from_prefs(&self.prefs, None)
     }
 }
 
-impl RepeaterMesh {
-    /// A handler of which every byte is zero, so a role holding it can live in `.bss`.
-    /// Not usable until [`init`](Self::init) has run.
-    pub(crate) const fn blank() -> Self {
+impl<A: UplinkHook> RepeaterMesh<A> {
+    /// A handler of which every byte is zero (but for what `uplink` holds), so a role holding
+    /// it can live in `.bss`. Not usable until [`init`](Self::init) has run.
+    pub(crate) const fn blank(uplink: A) -> Self {
         Self {
             prefs: NodePrefs::BLANK,
             caps: Slot::Empty,
@@ -208,6 +214,7 @@ impl RepeaterMesh {
             revert_radio_at: None,
             pending_radio: None,
             timesync: MeshTimeSync::new(false),
+            uplink,
         }
     }
 
@@ -1088,7 +1095,7 @@ impl RepeaterMesh {
     }
 }
 
-impl MeshHandler for RepeaterMesh {
+impl<A: UplinkHook> MeshHandler for RepeaterMesh<A> {
     fn allow_packet_forward(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) -> bool {
         if self.prefs.disable_fwd != 0 {
             return false;
@@ -1280,5 +1287,17 @@ impl MeshHandler for RepeaterMesh {
             let now = ctx.rtc().now();
             self.put_neighbour(&id, p.snr_q4, now);
         }
+    }
+
+    /// `logRxRaw`: the uplink keeps the frame for the decoded call that follows.
+    fn log_rx_raw(&mut self, snr: f32, rssi: f32, raw: &[u8]) {
+        self.uplink.on_rx_raw(snr, rssi, raw);
+    }
+
+    /// `logRx`: the uplink publishes the frame (`publishUplinkPacket`), stamped with the wall
+    /// clock the role handed it before the poll.
+    fn log_rx(&mut self, p: &Packet, _len: usize, score: f32) {
+        let epoch = self.uplink.rx_clock();
+        self.uplink.on_rx(p, score, epoch);
     }
 }

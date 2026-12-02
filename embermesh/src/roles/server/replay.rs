@@ -102,6 +102,17 @@ impl ClockAnchor {
         }
     }
 
+    /// The time now as a trusted source vouches for it: the wall clock, but no later than the
+    /// anchor plus the time since. `None` with no anchor. What the uplink may sign with.
+    pub(crate) fn trusted_now(&mut self, rtc_now: u32, now_ms: u32) -> Option<u32> {
+        if !self.set {
+            return None;
+        }
+        self.tick(now_ms);
+        let up = u32::try_from(self.since_ms / 1000).unwrap_or(u32::MAX);
+        Some(rtc_now.min(self.secs.saturating_add(up)))
+    }
+
     /// The oldest admin timestamp accepted: `min(rtc_now, anchor + uptime + 600) - 3600`, or 0
     /// with no anchor (only the sidecar then protects against a replay).
     pub(crate) fn floor(&mut self, rtc_now: u32, now_ms: u32) -> u32 {
@@ -176,6 +187,19 @@ mod tests {
         // Re-anchoring (a manual set) moves it.
         a.set(1_000_100 + year, 105_000);
         assert_eq!(a.floor(1_000_100 + year, 105_000), 1_000_100 + year - 3_600);
+    }
+
+    #[test]
+    fn trusted_now_is_capped_at_the_anchor_plus_uptime() {
+        let mut a = ClockAnchor::new();
+        assert_eq!(a.trusted_now(1_000_000, 0), None, "no anchor");
+        a.set(1_000_000, 5_000);
+        assert_eq!(a.trusted_now(1_000_000, 5_000), Some(1_000_000));
+        assert_eq!(a.trusted_now(1_000_010, 15_000), Some(1_000_010));
+        // A clock pushed ahead (the mesh time sync) is not trusted past the anchor.
+        assert_eq!(a.trusted_now(2_000_000, 25_000), Some(1_000_020));
+        // A clock behind the anchor is taken as it is.
+        assert_eq!(a.trusted_now(900_000, 25_000), Some(900_000));
     }
 
     #[test]

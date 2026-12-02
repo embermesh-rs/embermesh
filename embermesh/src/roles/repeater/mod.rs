@@ -7,8 +7,14 @@
 //! commands. Remote requests that need the mesh, board or radio (stats, the CLI) are queued by
 //! the mesh hooks (depth 4) and run after the poll.
 //!
+//! The uplink is a hook `A` ([`UplinkHook`]): every received frame goes to it from the mesh's
+//! receive log, it reads and writes its settings with the role's storage
+//! ([`SaveMask::UPLINK`]), it gets the `uplink.*` and `mqtt*` console commands first, and its
+//! periodic work runs after the maintenance pass with the trusted clock. The default,
+//! [`NoUplink`], compiles all of that out.
+//!
 //! Not in this role: mesh time sync, adaptive CAD, auto-shutdown and battery
-//! alert, GPS, the packet log file and the uplink.
+//! alert, GPS and the packet log file.
 
 mod handler;
 mod host;
@@ -37,7 +43,7 @@ use crate::datastore::ServerStore;
 use crate::effects::{Effects, ModemConfig, RadioChange, RebootKind, SaveMask};
 use crate::ext::timesync::MeshTimeSync;
 use crate::policy::ZcPolicy;
-use crate::prefs::NodePrefs;
+use crate::prefs::{NodePrefs, cstr_bytes};
 use crate::radio_ctl::CadVisit;
 use crate::role::{
     BootCfg, BootInPlace, BootReport, MeshEvent, Persist, Role, RoleInfo, RoleKind, SaveFailed,
@@ -46,12 +52,14 @@ use crate::role::{
 use crate::roles::radio_glue::{CadSync, boot_radio_policy};
 #[cfg(test)]
 use crate::roles::server::boot::generate_with;
+use crate::roles::server::uplink as server_uplink;
 use crate::roles::server::{
     boot_server_identity, boot_server_prefs, boot_tx_guard, clear_stale_marker, gather_stats,
     is_due, publish_tx_gate, warn_default_password,
 };
 use crate::storage::{Storage, StoreError};
 use crate::tx_guard::TxGuard;
+use crate::uplink::addon::{NoUplink, UplinkHook};
 
 /// The first advert after boot is sent this long after it (ZephCore waits for a GPS fix).
 const INITIAL_ADVERT_DELAY_MS: u32 = 10_000;
@@ -62,11 +70,11 @@ const TEMP_RADIO_DELAY_MS: u32 = 2000;
 /// Longest `tempradio` timeout the wrapping ms clock can hold, in minutes.
 const MAX_TEMP_RADIO_MINS: u32 = 30_000;
 
-/// A repeater.
+/// A repeater; `A` is its uplink ([`NoUplink`] for none).
 #[derive(Debug)]
-pub struct RepeaterRole<R: Radio> {
+pub struct RepeaterRole<R: Radio, A = NoUplink> {
     mesh: Mesh<R>,
-    zc: ZcPolicy<RepeaterMesh>,
+    zc: ZcPolicy<RepeaterMesh<A>>,
     console: CliConsole,
     wake: Wake,
     last_ms: u32,
@@ -99,23 +107,10 @@ fn modem_of(p: &NodePrefs) -> ModemConfig {
 }
 
 impl<R: Radio> RepeaterRole<R> {
-    /// A role of which every byte is zero, `const` so a platform can place
+    /// A role without an uplink of which every byte is zero, `const` so a platform can place
     /// it in `.bss` and fill it with [`BootInPlace::boot_in_place`]. Does not touch `radio`.
     pub const fn blank(radio: R) -> Self {
-        Self {
-            mesh: Mesh::blank(radio),
-            zc: ZcPolicy::blank(RepeaterMesh::blank()),
-            console: CliConsole::new(),
-            wake: Wake::Now,
-            last_ms: 0,
-            uptime_ms: 0,
-            out_save: SaveMask::NONE,
-            out_reboot: Slot::Empty,
-            out_power_off: false,
-            out_factory_reset: false,
-            tx: TxGuard::new(),
-            cad: CadSync::new(),
-        }
+        Self::with_uplink(radio, NoUplink)
     }
 
     /// Loads (or generates and saves) the identity, loads prefs, ACL and regions, applies the
@@ -145,6 +140,27 @@ impl<R: Radio> RepeaterRole<R> {
         let report = role.boot_in_place(storage, cfg, sys, id_rng).await?;
         Ok((role, report))
     }
+}
+
+impl<R: Radio, A: UplinkHook> RepeaterRole<R, A> {
+    /// [`blank`](RepeaterRole::blank) with an uplink: every byte zero but for what `radio` and
+    /// `uplink` hold.
+    pub const fn with_uplink(radio: R, uplink: A) -> Self {
+        Self {
+            mesh: Mesh::blank(radio),
+            zc: ZcPolicy::blank(RepeaterMesh::blank(uplink)),
+            console: CliConsole::new(),
+            wake: Wake::Now,
+            last_ms: 0,
+            uptime_ms: 0,
+            out_save: SaveMask::NONE,
+            out_reboot: Slot::Empty,
+            out_power_off: false,
+            out_factory_reset: false,
+            tx: TxGuard::new(),
+            cad: CadSync::new(),
+        }
+    }
 
     /// This node's identity.
     pub fn identity(&self) -> &Identity {
@@ -157,8 +173,18 @@ impl<R: Radio> RepeaterRole<R> {
     }
 
     /// The mesh handler (ACL, neighbours, regions, timers).
-    pub fn handler(&self) -> &RepeaterMesh {
+    pub fn handler(&self) -> &RepeaterMesh<A> {
         self.zc.inner()
+    }
+
+    /// The uplink.
+    pub fn uplink(&self) -> &A {
+        &self.zc.inner().uplink
+    }
+
+    /// The uplink, mutably (for example to set the broker cap before boot).
+    pub fn uplink_mut(&mut self) -> &mut A {
+        &mut self.zc.inner_mut().uplink
     }
 
     /// The mesh.
@@ -172,7 +198,7 @@ impl<R: Radio> RepeaterRole<R> {
     }
 
     /// The policy wrapper (contention tracker and handler).
-    pub fn policy(&self) -> &ZcPolicy<RepeaterMesh> {
+    pub fn policy(&self) -> &ZcPolicy<RepeaterMesh<A>> {
         &self.zc
     }
 
@@ -186,6 +212,11 @@ impl<R: Radio> RepeaterRole<R> {
     }
 
     fn poll(&mut self, sys: &mut Sys<'_>) {
+        if A::PRESENT {
+            // The time of the frames this poll receives.
+            let now = sys.env.rtc.now();
+            self.zc.inner_mut().uplink.set_rx_clock(now);
+        }
         self.zc.inner_mut().flood_factor = self.zc.contention().flood_delay_factor();
         self.wake = self.mesh.poll(&mut self.zc, &mut sys.env);
     }
@@ -281,14 +312,77 @@ impl<R: Radio> RepeaterRole<R> {
             begin_reply(&mut *sys.console);
             let mut reply = String::<{ cli::LOCAL_REPLY_MAX }>::new();
             let uptime = self.uptime_secs();
-            let fx = {
-                let mut host = Host::new(&mut self.mesh, &mut self.zc, sys, uptime);
-                cli::handle_bytes(&line, 0, &mut reply, &mut host)
+            let fx = match self.uplink_command(&line, 0, &mut reply, sys) {
+                Some(fx) => fx,
+                None => {
+                    let mut host = Host::new(&mut self.mesh, &mut self.zc, sys, uptime);
+                    cli::handle_bytes(&line, 0, &mut reply, &mut host)
+                }
             };
             line.as_mut_slice().zeroize();
             self.apply_fx(fx, sys);
             finish_reply(&mut *sys.console, &reply);
             wipe(reply);
+        }
+    }
+
+    /// Offers a command to the uplink first (see [`server_uplink::command`]).
+    fn uplink_command<const N: usize>(
+        &mut self,
+        cmd: &[u8],
+        sender_ts: u32,
+        reply: &mut String<N>,
+        sys: &mut Sys<'_>,
+    ) -> Option<Effects> {
+        if !A::PRESENT {
+            return None;
+        }
+        let h = self.zc.inner_mut();
+        let loading = h.regions.load.is_active();
+        server_uplink::command(
+            &mut h.uplink,
+            loading,
+            cmd,
+            sender_ts,
+            reply,
+            &mut *sys.console,
+        )
+    }
+
+    /// The uplink's periodic work (`maintenanceLoop`'s uplink part): the status timer, the
+    /// brokers that came up, the login tokens, and a network time reading, which sets the clock
+    /// as a trusted source.
+    fn service_uplink(&mut self, sys: &mut Sys<'_>) {
+        if !A::PRESENT || !self.zc.inner().uplink.enabled() {
+            return;
+        }
+        let now = sys.env.ms.millis();
+        let wall = sys.env.rtc.now();
+        let uptime = self.uptime_secs();
+        let h = self.zc.inner();
+        let (model, version) = (h.manufacturer(), h.fw_version());
+        let repeat = h.prefs.disable_fwd == 0;
+        let f = server_uplink::status_facts(
+            &mut self.mesh,
+            sys,
+            &h.prefs,
+            model,
+            version,
+            repeat,
+            uptime,
+            wall,
+        );
+        let h = self.zc.inner_mut();
+        let trusted = h.anchor.trusted_now(wall, now);
+        h.uplink.set_name(cstr_bytes(&h.prefs.node_name));
+        let (sntp, _next) = h.uplink.service(now, trusted, self.mesh.self_id(), &f);
+        if let Some(s) = sntp
+            && let Some(step) =
+                server_uplink::apply_network_time(s, now, sys, &mut h.anchor, &mut h.timesync)
+            && step.unsigned_abs() > 2
+        {
+            // As a GPS fix does: a real step moves the clock-anchored bookkeeping with it.
+            h.shift_clock_bookkeeping(step);
         }
     }
 
@@ -380,9 +474,12 @@ impl<R: Radio> RepeaterRole<R> {
                     let uptime = self.uptime_secs();
                     // Timestamp 0 would run as a local command; a remote one never is.
                     let ts = job.ts.max(1);
-                    let fx = {
-                        let mut host = Host::new(&mut self.mesh, &mut self.zc, sys, uptime);
-                        cli::handle_bytes(&job.data, ts, &mut reply, &mut host)
+                    let fx = match self.uplink_command(&job.data, ts, &mut reply, sys) {
+                        Some(fx) => fx,
+                        None => {
+                            let mut host = Host::new(&mut self.mesh, &mut self.zc, sys, uptime);
+                            cli::handle_bytes(&job.data, ts, &mut reply, &mut host)
+                        }
                     };
                     self.apply_fx(fx, sys);
                     self.mesh.with_ctx(&mut self.zc, &mut sys.env, |zc, ctx| {
@@ -400,7 +497,7 @@ impl<R: Radio> RepeaterRole<R> {
     }
 }
 
-impl<R: Radio, S: Storage> BootInPlace<S> for RepeaterRole<R> {
+impl<R: Radio, A: UplinkHook, S: Storage> BootInPlace<S> for RepeaterRole<R, A> {
     /// See [`RepeaterRole::boot`]. On an error the role is left half-filled and must not be run.
     async fn boot_in_place(
         &mut self,
@@ -450,6 +547,17 @@ impl<R: Radio, S: Storage> BootInPlace<S> for RepeaterRole<R> {
         self.wake = Wake::Now;
         self.last_ms = now;
         self.uptime_ms = 0;
+        if A::PRESENT {
+            // ZephCore loads the uplink settings and starts the uplink at the end of `begin()`.
+            // A settings file that cannot be read keeps its defaults in RAM and is never
+            // written over; the repeater runs on either way. Read through `store`, last, so the
+            // boot future holds nothing more across this wait.
+            let h = self.zc.inner_mut();
+            let key = &self.mesh.self_id().identity().pub_key;
+            let name = cstr_bytes(&h.prefs.node_name);
+            let _ = h.uplink.load(store.storage(), key, name).await;
+            h.uplink.start(now);
+        }
         Ok(BootReport {
             identity: source,
             prefs: load,
@@ -457,7 +565,7 @@ impl<R: Radio, S: Storage> BootInPlace<S> for RepeaterRole<R> {
     }
 }
 
-impl<R: Radio> RoleInfo for RepeaterRole<R> {
+impl<R: Radio, A: UplinkHook> RoleInfo for RepeaterRole<R, A> {
     const KIND: RoleKind = RoleKind::Repeater;
     fn identity(&self) -> &Identity {
         self.mesh.self_id().identity()
@@ -467,7 +575,7 @@ impl<R: Radio> RoleInfo for RepeaterRole<R> {
     }
 }
 
-impl<R: Radio> Role for RepeaterRole<R> {
+impl<R: Radio, A: UplinkHook> Role for RepeaterRole<R, A> {
     fn on_event(&mut self, _ev: MeshEvent, sys: &mut Sys<'_>) -> Effects {
         let now = sys.env.ms.millis();
         self.tick_uptime(now);
@@ -481,6 +589,7 @@ impl<R: Radio> Role for RepeaterRole<R> {
             self.mesh.maintenance(&mut self.zc, &mut sys.env);
         }
         self.run_jobs(sys);
+        self.service_uplink(sys);
         self.time_sync_tick(sys);
         // Start what the timers and replies queued.
         self.poll(sys);
@@ -538,6 +647,7 @@ impl<R: Radio> Role for RepeaterRole<R> {
             h.set_radio_at,
             h.revert_radio_at,
             h.ts_flush.deadline(),
+            h.uplink.next_service_at(),
         ]
         .into_iter()
         .flatten()
@@ -555,7 +665,7 @@ impl<R: Radio> Role for RepeaterRole<R> {
     }
 }
 
-impl<R: Radio, S: Storage> Persist<S> for RepeaterRole<R> {
+impl<R: Radio, A: UplinkHook, S: Storage> Persist<S> for RepeaterRole<R, A> {
     async fn save(&mut self, mask: SaveMask, storage: &mut S) -> Result<(), SaveFailed> {
         let mut store = ServerStore::new(&mut *storage, self.zc.inner().caps().build);
         let mut failed = SaveMask::NONE;
@@ -581,9 +691,17 @@ impl<R: Radio, S: Storage> Persist<S> for RepeaterRole<R> {
         if mask.contains(SaveMask::REGIONS) {
             note(SaveMask::REGIONS, store.save_regions(&h.regions.map).await);
         }
+        if A::PRESENT && mask.contains(SaveMask::UPLINK) {
+            // Through `store`, which already holds the volume: no other local is kept across
+            // this wait, so the future is no larger for it.
+            note(
+                SaveMask::UPLINK,
+                self.zc.inner_mut().uplink.save(store.storage()).await,
+            );
+        }
         let mut identity_saved = false;
         if mask.contains(SaveMask::IDENTITY)
-            && let Some(id) = h.staged_identity.as_ref()
+            && let Some(id) = self.zc.inner().staged_identity.as_ref()
         {
             let r = store.save_identity(id).await;
             identity_saved = r.is_ok();

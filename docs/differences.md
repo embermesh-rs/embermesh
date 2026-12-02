@@ -146,7 +146,7 @@ Steps and limits: [ota.md](ota.md). What differs from ZephCore:
 | KISS modem | Own identity. `KEY_EXCHANGE` with an invalid peer key answers `INVALID_PARAM`. `SET_TX_POWER` also applies to the radio at once. `ENCRYPT_DATA` works up to 478 bytes. |
 | Sensor | Never forwards. Compares passwords in constant time and limits failed logins. Refuses an empty admin password. No voltage field if the board has no battery reading. Boot advert about 10.5 s after boot. |
 | Observer | Listen only; never transmits. See [Observer](#observer) |
-| Room server | Request dropped before the replay window advances when the job queue is busy, so a client retry works. Equal timestamps are refused. |
+| Room server | Request dropped before the replay window advances when the job queue is busy, so a client retry works. Equal timestamps are refused. Can have the MQTT uplink (ZephCore's room server has none). See [Repeater and room server uplink](#repeater-and-room-server-uplink) |
 
 ## Observer
 
@@ -199,6 +199,30 @@ MeshCore's.
 
 The observer has no BLE. A backup of an observer node holds the WiFi PSK and the MQTT password in
 plaintext, with the private key.
+
+## Repeater and room server uplink
+
+On ESP32-S3 images built with WiFi, the repeater can publish what it hears to MQTT brokers, as
+ZephCore's repeater uplink does: the same `uplink.*` commands and replies, the same credentials
+file (`/repeater/obs_creds`, enabled by bit 0 of its reserved byte), topics and JSON. Changes are
+saved and apply at the next reboot. Deliberate differences:
+
+1. **The room server has the uplink too.** ZephCore's room server has none. Its status says
+   `repeat` `off`.
+2. **More brokers**, as on the observer: `set mqttN.*` and `set mqtt.transport`, `mqtt.auth`,
+   `mqtt.audience`, `mqtt.path`, kept in `/repeater/uplink_brokers`. On these roles they reply
+   `(reboot to apply)` and apply at the next reboot. `help brokers` (local console only) lists
+   them after the `uplink.*` commands. Packets are published while any broker is up.
+3. **A failed save is not in the reply.** The reply is `OK - reboot to apply` and the save
+   happens after it; a failure is logged. ZephCore saves first and replies `Error: save failed`.
+4. **The node name is JSON-escaped** and **the MQTT client id is `<name>-<8 key hex digits>`**,
+   as on the observer.
+5. **Each broker that comes up gets the node's self-advert** after the status, when the
+   credentials file holds a position, the name is not the generated default and the clock is
+   trusted. ZephCore's repeater sends only the status.
+6. **Login tokens are signed only from a trusted clock**: a manual or admin `time`, GPS, a
+   retained clock or network time. Network time also holds off the mesh time sync, as in
+   ZephCore; on the room server it may step the clock back.
 
 ## Boards
 

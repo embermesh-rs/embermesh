@@ -6,6 +6,9 @@
 //! and run by the role after `mesh.poll`.
 //!
 //! Logging: nothing here logs frame bytes, keys, passwords or post text.
+//!
+//! Every received frame goes to the uplink hook `A` (raw, then decoded), as the repeater's do.
+//! [`NoUplink`] makes both calls nothing.
 
 use heapless::{Deque, Vec};
 use meshcore::acl::{
@@ -50,6 +53,7 @@ use crate::roles::server::{
     ClockAnchor, PwMatch, ReplyScope, ScopeChoice, Secret, StatsInput, TsFlush, admin_last,
     choose_reply_scope, copy_path, is_due, is_unscoped_flood, match_password, read_u32,
 };
+use crate::uplink::addon::{NoUplink, UplinkHook};
 
 const REQ_TYPE_GET_STATUS: u8 = 0x01;
 const REQ_TYPE_KEEP_ALIVE: u8 = 0x02;
@@ -106,9 +110,9 @@ fn until(now: u32, deadline: u32) -> u32 {
     }
 }
 
-/// The room server's mesh handler.
+/// The room server's mesh handler; `A` is the uplink it feeds.
 #[derive(Debug)]
-pub struct RoomMesh {
+pub struct RoomMesh<A = NoUplink> {
     pub(crate) prefs: NodePrefs,
     /// Set by [`init`](Self::init); a [`Slot`] because `CliCaps` has niches.
     caps: Slot<CliCaps>,
@@ -151,18 +155,20 @@ pub struct RoomMesh {
     pub(crate) pending_radio: Option<ModemConfig>,
     /// Mesh time sync, forward-only: post timestamps order the clients' sync.
     pub(crate) timesync: MeshTimeSync,
+    /// The uplink: every received frame is offered to it.
+    pub(crate) uplink: A,
 }
 
-impl ZcConfigSource for RoomMesh {
+impl<A> ZcConfigSource for RoomMesh<A> {
     fn zc_config(&self) -> ZcPolicyConfig {
         ZcPolicyConfig::from_prefs(&self.prefs, None)
     }
 }
 
-impl RoomMesh {
-    /// A handler of which every byte is zero, so a role holding it can live in `.bss`.
-    /// Not usable until [`init`](Self::init) has run.
-    pub(crate) const fn blank() -> Self {
+impl<A: UplinkHook> RoomMesh<A> {
+    /// A handler of which every byte is zero (but for what `uplink` holds), so a role holding
+    /// it can live in `.bss`. Not usable until [`init`](Self::init) has run.
+    pub(crate) const fn blank(uplink: A) -> Self {
         Self {
             prefs: NodePrefs::BLANK,
             caps: Slot::Empty,
@@ -198,6 +204,7 @@ impl RoomMesh {
             revert_radio_at: None,
             pending_radio: None,
             timesync: MeshTimeSync::new(false),
+            uplink,
         }
     }
 
@@ -1208,7 +1215,7 @@ impl RoomMesh {
     }
 }
 
-impl MeshHandler for RoomMesh {
+impl<A: UplinkHook> MeshHandler for RoomMesh<A> {
     /// A room server is an endpoint: it never forwards transit traffic.
     fn allow_packet_forward(&mut self, _ctx: &mut MeshCtx<'_>, _p: &Packet) -> bool {
         false
@@ -1311,5 +1318,17 @@ impl MeshHandler for RoomMesh {
         if p.payload_type() == PAYLOAD_TYPE_ANON_REQ {
             self.handle_login(ctx, p, sender, secret, data);
         }
+    }
+
+    /// The uplink keeps the frame for the decoded call that follows.
+    fn log_rx_raw(&mut self, snr: f32, rssi: f32, raw: &[u8]) {
+        self.uplink.on_rx_raw(snr, rssi, raw);
+    }
+
+    /// The uplink publishes the frame, stamped with the wall clock the role handed it before
+    /// the poll.
+    fn log_rx(&mut self, p: &Packet, _len: usize, score: f32) {
+        let epoch = self.uplink.rx_clock();
+        self.uplink.on_rx(p, score, epoch);
     }
 }
