@@ -22,7 +22,8 @@ The observer image is about 1.2 MB, much larger than the other ESP32-S3 roles, b
 the WiFi driver, the TCP/IP stack and the TLS library. It has no BLE: there is no phone app and no
 pairing.
 
-The observer images are built but not released yet. Build one yourself (to update it later without
+The XIAO ESP32-S3 observer image is part of the release assets (the RAK3112 observer is dev and test
+only). To build one yourself instead (to update it later without
 a cable, see [Update the firmware over the air](#update-the-firmware-over-the-air)):
 
 ```sh
@@ -364,8 +365,8 @@ Observer `.ota` files are not published yet, with the observer images. Build one
 The role is `embermesh/src/roles/observer/` (`mod.rs`, `cli.rs`, `json.rs`, `advert.rs`). The
 credential file is `embermesh/src/uplink.rs`. The MQTT session, backoff and SNTP codec are in
 `em-app/src/uplink/`, and the WiFi, TLS and SNTP tasks in `fw-esp/src/net/`. The image table rows
-are `xiao_esp32s3_observer` and `rak3112_observer` (feature `wifi`) in `xtask/src/table.rs`. They
-are built and tested but not released until `OBSERVER_RELEASED` is true.
+are `xiao_esp32s3_observer` and `rak3112_observer` (feature `wifi`) in `xtask/src/table.rs`. The
+XIAO one is released (`OBSERVER_RELEASED` is true); the RAK3112 one is dev and test only.
 
 The hardware-in-the-loop scripts are in `fw-esp/tools/hil/observer/`:
 

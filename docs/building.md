@@ -126,7 +126,7 @@ ESP32-S3 images (15, built last):
 
 | Board | Images | Status |
 |---|---|---|
-| Seeed XIAO ESP32-S3 + Wio-SX1262 (8 MB) | `xiao_esp32s3_{companion,repeater,room_server,sensor,kiss}`, `xiao_esp32s3_{repeater,room_server}_uplink`, `xiao_esp32s3_observer` | The release board. The observer and the `_uplink` images are built but not released yet. |
+| Seeed XIAO ESP32-S3 + Wio-SX1262 (8 MB) | `xiao_esp32s3_{companion,repeater,room_server,sensor,kiss}`, `xiao_esp32s3_{repeater,room_server}_uplink`, `xiao_esp32s3_observer` | The release board. The observer is released; the `_uplink` images are built but not released yet. |
 | RAK3112 (the ESP32-S3 module on the RAK3312 core, 16 MB) | `rak3112_{repeater,room_server,sensor,kiss}`, `rak3112_{repeater,room_server}_uplink`, `rak3112_observer` | Development and test only. Built, never released, until it has been soaked. No companion image. |
 
 The `repeater` and `room_server` images carry WiFi OTA only (about 830 KiB, warn target 872 KiB). The
@@ -134,7 +134,7 @@ The `repeater` and `room_server` images carry WiFi OTA only (about 830 KiB, warn
 (feature `wifi`: TLS, the WebSocket client, the PSRAM heap and a network thread), about 1.36 MiB,
 warn target 1360 KiB; the uplink stays off until `uplink.enable on`. They are built and OTA-updated like
 the plain images, but not released until they have passed the hardware tests and a 24 h soak
-(`UPLINK_RELEASED` in `xtask/src/table.rs`, as `OBSERVER_RELEASED` for the observer). A node can
+(`UPLINK_RELEASED` in `xtask/src/table.rs`). A node can
 move between the two over the air: the `.ota`
 package of an `_uplink` image names the plain role (`repeater`, `room-server`), so the node accepts
 it ([ota.md](ota.md#switching-between-feature-sets)).
@@ -143,8 +143,8 @@ Feature sets are rows of the image table (`xtask/src/table.rs`): one row per ima
 role, `fw-esp` binary, Cargo features and size target. `cargo xtask list` prints it. A further optional
 feature set is a further row (and a `[[bin]]` in `fw-esp/Cargo.toml`), not a new build mode.
 
-The observer images (see [observer.md](observer.md)) are about 1.2 MB: the WiFi driver, the TCP/IP
-stack and the TLS library dominate them. Their warn target is 1240 KiB, and they need 64 KiB of free
+The observer images (see [observer.md](observer.md)) are about 1.3 MB: the WiFi driver, the TCP/IP
+stack and the TLS library dominate them. Their warn target is 1280 KiB, and they need 64 KiB of free
 RAM.
 
 `xtask` flashes the `.elf` (see [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112)).
@@ -161,7 +161,7 @@ either slot. It is measured on the `.bin`. The targets:
 | companion | 1204 KiB |
 | repeater, room server | 872 KiB |
 | sensor, KISS | 436 KiB |
-| observer | 1240 KiB |
+| observer | 1280 KiB |
 
 The build also fails if an ELF contains the text `fault test`, which marks the bench-only
 `fault-test` feature, and writes no files for it.

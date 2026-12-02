@@ -421,9 +421,9 @@ const ESP_TARGET: u32 = 436;
 /// the WebSocket client and the signed auth tokens; the role static is all zero and in `.bss`. The WiFi driver blobs, the TCP/IP stack
 /// and MbedTLS dominate them. ZephCore ships no XIAO ESP32-S3 observer.
 const ESP_OBSERVER_TARGET: u32 = 1280;
-/// Whether the observer images go into the release assets. They are built and tested, but not
-/// released until they have passed the hardware tests and a 24 h soak.
-const OBSERVER_RELEASED: bool = false;
+/// Whether the observer images go into the release assets. They passed the hardware tests and a
+/// 24 h soak (the XIAO one; the RAK3112 observer stays dev and test only).
+const OBSERVER_RELEASED: bool = true;
 /// Whether the `*-uplink` repeater and room-server images go into the release assets. They are
 /// built and tested, but not released until they have passed the hardware tests and a 24 h soak.
 const UPLINK_RELEASED: bool = false;

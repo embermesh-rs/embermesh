@@ -292,8 +292,8 @@ a good upload it reboots into the new image. It also reboots after a failed boot
 
 `start ota` and `stop ota` are not listed in the observer's `help` banner. A node on an open
 network is open to everyone on it, so use this only on a network you trust. The package is still
-checked as above. The observer does not take part in releases yet ([observer.md](observer.md)), so
-you build and sign its `.ota` yourself (see [Signing releases](#signing-releases)).
+checked as above. The XIAO ESP32-S3 observer's `.ota` is a release asset ([observer.md](observer.md)); for your own
+build, sign it yourself (see [Signing releases](#signing-releases)).
 
 ## Dev builds
 
