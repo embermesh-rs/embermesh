@@ -6,16 +6,18 @@
 //!
 //! # Boot order
 //!
-//! The entry point of [`firmware!`] sets up the heap, then [`early_init`]: (1) the HAL, the reset
-//! reason and the unclean-boot marker, the board (rails and LEDs parked), the logger; then the
+//! The entry point of [`firmware!`] calls [`early_init`]: (1) the HAL, the reset reason and the
+//! unclean-boot marker, the board (rails and LEDs parked), the heap (the PSRAM first in the
+//! `psram` builds, then the internal regions), the logger; then the
 //! esp-rtos scheduler and the thread executor, which runs [`run`]: (2) the flash windows and the
 //! OTA boot check (a new image that keeps crashing is reverted), then the fault console after
 //! repeated unclean boots, (3) the USB-Serial-JTAG link and the watchdog (fed by the boot steps
 //! from here on), (4) the entropy source and its confirmation, (5) the stores, (6) the radio, (7)
 //! the retained wall clock, (8) the role boot, (9) the radio service on its interrupt executor,
 //! (10) BLE (companion), the OTA hotspot (companion, repeater, room server in their OTA mode,
-//! feature `ota`) or the network (observer, feature `wifi`), (11) the board task (takes the
-//! watchdog over, gated on the mesh loop; healthy-run mark) and the LED task, (12) the mesh loop.
+//! feature `ota`) or the broker uplink on its own thread (observer, feature `wifi`; see
+//! [`net_wanted`]), (11) the board task (takes the watchdog over, gated on the mesh loop;
+//! healthy-run mark) and the LED task, (12) the mesh loop.
 //!
 //! # OTA mode
 //!
@@ -177,15 +179,27 @@ impl core::fmt::Debug for Early {
     }
 }
 
-/// Step 1 of the boot: the HAL, the reset reason, the board (rails and LEDs parked), the logger.
-/// Call from `main` after the heap is set up and before the scheduler starts.
-pub fn early_init<B: BoardDef>(kind: RoleKind) -> Early {
+/// Step 1 of the boot: the HAL, the reset reason, the board (rails and LEDs parked), the heap,
+/// the logger. Call first in `main`, before the scheduler starts; `internal_heap` adds the
+/// internal heap regions (`esp_alloc::heap_allocator!`).
+///
+/// Nothing allocates before the heap is set up here: the HAL init and [`BoardDef::take`] do
+/// not. In the `psram` builds the PSRAM goes in first, so plain allocations land there, and
+/// `internal_heap` runs after it (esp-alloc has three region slots: the PSRAM, the reclaimed
+/// bootloader RAM and the role's extra heap).
+pub fn early_init<B: BoardDef>(kind: RoleKind, internal_heap: impl FnOnce()) -> Early {
     let p =
         esp_hal::init(esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()));
     let reset = boot::take_reset_info();
     let ota_mode = retained::take_ota_request();
     let ota_key_seed = retained::take_ota_key();
-    let (board, chip) = B::take(p);
+    #[cfg_attr(not(feature = "psram"), allow(unused_mut))]
+    let (board, mut chip) = B::take(p);
+    #[cfg(feature = "psram")]
+    if let Some(psram) = chip.psram.take() {
+        chip::psram::add_heap(psram);
+    }
+    internal_heap();
     let level = if cfg!(feature = "verbose-logs") {
         level_policy(kind, false)
     } else {
@@ -213,6 +227,12 @@ pub fn early_init<B: BoardDef>(kind: RoleKind) -> Early {
     }
     if ota_mode {
         info!("boot: OTA mode requested");
+    }
+    if cfg!(feature = "psram") {
+        match chip::psram::psram_bytes() {
+            0 => warn!("psram: none detected, internal heap only"),
+            n => info!("psram: {} KiB in the heap", n / 1024),
+        }
     }
     Early {
         board,
@@ -636,6 +656,8 @@ where
         sw_int0: _,
         sw_int1,
         lpwr: _lpwr,
+        // Taken by `early_init` in the `psram` builds.
+        psram: _,
     } = chip;
 
     // (2) The flash windows (checked against the partition table; a mismatch leaves every
@@ -838,10 +860,12 @@ where
     } else {
         Some(wifi)
     };
-    // (10) The network, observer only. Failure leaves the observer receiving without an uplink.
+    // (10) The broker uplink, on its own thread. Failure leaves the node running without it.
+    // The repeater and room server do not report their uplink switch here yet, so only the
+    // observer starts it.
     #[cfg(feature = "wifi")]
-    if let Some(wifi) = wifi.filter(|_| Ro::KIND == RoleKind::Observer) {
-        start_net(spawner, net::NetParts { wifi, sha, rsa }, spec, kind);
+    if let Some(wifi) = wifi.filter(|_| net_wanted(Ro::KIND, false)) {
+        start_net(net::NetParts { wifi, sha, rsa }, spec, kind);
         feed(&mut dog);
     }
     #[cfg(not(feature = "wifi"))]
@@ -945,26 +969,51 @@ fn start_ota_ap(
     }
 }
 
-/// Starts the observer's network side: the WiFi station, TCP/IP, TLS, the MQTT session and the
-/// upload page (closed until `start ota`). TLS takes a key-grade handle of the TRNG (its startup
-/// test runs again here); SNTP's nonces take the tested one.
+/// Whether this boot starts the broker uplink: always on the observer; on the repeater and the
+/// room server when `uplink_enabled` (the role's `uplink.enable`) and the image has WiFi
+/// (feature `wifi`); never on the other roles.
+pub fn net_wanted(kind: RoleKind, uplink_enabled: bool) -> bool {
+    match kind {
+        RoleKind::Observer => true,
+        RoleKind::Repeater | RoleKind::RoomServer => cfg!(feature = "wifi") && uplink_enabled,
+        RoleKind::Companion | RoleKind::Sensor | RoleKind::KissModem => false,
+    }
+}
+
+/// The broker slots this boot can run: [`pure::net_limits::SLOTS_WITH_PSRAM`] (6) with the
+/// PSRAM in the heap, [`pure::net_limits::SLOTS_INTERNAL`] (2) without; 0 in an image without
+/// the uplink (feature `wifi`). Valid after [`early_init`]. Slots from this number up never run:
+/// the role refuses to enable them (`ERR broker limit <n>`).
+pub fn broker_limit() -> usize {
+    if cfg!(feature = "wifi") {
+        pure::net_limits::broker_limit(chip::psram::psram_bytes(), embermesh::uplink::MAX_BROKERS)
+    } else {
+        0
+    }
+}
+
+/// How many of the [`broker_limit`] slots may use TLS (TLS or secure WebSocket): all of them
+/// with PSRAM, [`pure::net_limits::TLS_INTERNAL`] without (equal to the slot cap today).
+pub fn tls_limit() -> usize {
+    if cfg!(feature = "wifi") {
+        pure::net_limits::tls_limit(chip::psram::psram_bytes(), embermesh::uplink::MAX_BROKERS)
+    } else {
+        0
+    }
+}
+
+/// Starts the broker uplink on its own thread (see [`net::start`]): the WiFi station, TCP/IP,
+/// TLS, one MQTT session per enabled slot up to [`broker_limit`], the clock task and the upload
+/// page (closed until `start ota`). Logs the outcome; the mesh runs on either way.
 #[cfg(feature = "wifi")]
-fn start_net(spawner: Spawner, parts: net::NetParts, spec: &BoardSpec, kind: RoleKind) {
-    let tls_rng = match RNG.confirm() {
-        Ok(r) => r,
-        Err(e) => {
-            error!("net: entropy source rejected: {e:?}; no uplink");
-            return;
-        }
-    };
-    match net::start(
-        spawner,
-        parts,
-        tls_rng,
-        RNG.tested_rng(),
-        page_names(spec, kind),
-    ) {
-        Ok(()) => info!("net: started, heap {} bytes free", esp_alloc::HEAP.free()),
+fn start_net(parts: net::NetParts, spec: &BoardSpec, kind: RoleKind) {
+    match net::start(parts, page_names(spec, kind)) {
+        Ok(()) => info!(
+            "net: thread started, {} broker slot(s) ({} TLS), heap {} bytes free",
+            broker_limit(),
+            tls_limit(),
+            esp_alloc::HEAP.free()
+        ),
         Err(e) => error!("net: {e}; no uplink"),
     }
 }
@@ -1053,7 +1102,9 @@ macro_rules! firmware {
             $crate::RoleKind::Observer,
             $crate::NullLink,
             // The WiFi driver and MbedTLS allocate from the heap: 112 KiB on top of the reclaimed
-            // RAM (the WiFi driver takes 50 to 80 KiB, a TLS handshake 40 to 50 KiB more).
+            // RAM (the WiFi driver takes 50 to 80 KiB, a TLS handshake 40 to 50 KiB more). With
+            // the PSRAM (added first by `early_init`) the sessions' TLS state and buffers go
+            // there and this stays for the WiFi driver and the network thread's stack.
             {
                 $crate::reexport::esp_alloc::heap_allocator!(size: 112 * 1024);
             }
@@ -1086,13 +1137,14 @@ macro_rules! __firmware {
             static EXECUTOR: $crate::reexport::StaticCell<
                 $crate::reexport::esp_rtos::embassy::Executor,
             > = $crate::reexport::StaticCell::new();
-            // The 64 KiB the second-stage bootloader used, reclaimed for the heap, then the
-            // role's extra heap.
-            $crate::reexport::esp_alloc::heap_allocator!(
-                #[$crate::reexport::esp_hal::ram(reclaimed)] size: 64 * 1024
-            );
-            $extra_heap;
-            let mut early = $crate::early_init::<$board>($kind);
+            // The heap's internal regions, added by `early_init` (after the PSRAM, if any): the
+            // 64 KiB the second-stage bootloader used, reclaimed, then the role's extra heap.
+            let mut early = $crate::early_init::<$board>($kind, || {
+                $crate::reexport::esp_alloc::heap_allocator!(
+                    #[$crate::reexport::esp_hal::ram(reclaimed)] size: 64 * 1024
+                );
+                $extra_heap;
+            });
             $crate::start_scheduler(&mut early.chip);
             EXECUTOR
                 .init($crate::reexport::esp_rtos::embassy::Executor::new())

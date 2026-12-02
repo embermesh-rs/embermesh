@@ -255,7 +255,8 @@ fn with<R>(f: impl FnOnce(&mut Installed) -> Result<R, FlashFault>) -> Result<R,
     })
 }
 
-/// Reads `buf.len()` bytes at `off` of region `w`; any alignment.
+/// Reads `buf.len()` bytes at `off` of region `w`; any alignment. The driver reads into a stack
+/// buffer (internal RAM, see [`write`]); `buf` is filled from it after the read.
 fn read(w: Region, off: u32, buf: &mut [u8]) -> Result<(), FlashFault> {
     let len = with(|i| Ok(i.part(w)?.len))?;
     check_read(len, off, buf.len()).map_err(map_range)?;
@@ -280,11 +281,20 @@ fn read(w: Region, off: u32, buf: &mut [u8]) -> Result<(), FlashFault> {
 }
 
 /// Programs `data` at `off` of region `w`, `IO` aligned, one page per critical section.
+///
+/// `data` may live anywhere, PSRAM included: each page is first copied into a stack buffer and
+/// only that buffer is handed to the driver. Keep it so. The cache is off while the flash is
+/// programmed, so a source in PSRAM (or in mapped flash) could not be read then; stacks are
+/// always in internal RAM (esp-rtos allocates them from internal memory).
 fn write(w: Region, off: u32, data: &[u8]) -> Result<(), FlashFault> {
     let len = with(|i| Ok(i.part(w)?.len))?;
     check_write(len, IO as u32, off, data.len()).map_err(map_range)?;
     for (n, piece) in data.chunks(CHUNK).enumerate() {
         let mut bounce = Aligned([0; CHUNK + WORD]);
+        debug_assert!(
+            crate::pure::memmap::is_internal_dram(bounce.0.as_ptr() as usize),
+            "flash bounce buffer outside internal RAM"
+        );
         bounce.0[..piece.len()].copy_from_slice(piece);
         let at = off + (n * CHUNK) as u32;
         with(|i| {

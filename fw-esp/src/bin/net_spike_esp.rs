@@ -4,7 +4,7 @@
 //! (with the read-back of the entropy setup before and after every block) and checks it with
 //! batches of tested fills before WiFi starts, after the WiFi driver is up, after the join and
 //! after each connection, logging the entropy setup each time. Then it brings the network up with
-//! `fw_esp::net::start_link` and drives the connector itself: SNTP (inside `wait_ready`), one
+//! `fw_esp::net::start_link` and drives the connector itself: SNTP (the clock task, which `wait_ready` waits for), one
 //! MQTT session over plain TCP and one over TLS without and with the CA (CONNECT, CONNACK, one
 //! QoS 0 PUBLISH, DISCONNECT), and TLS handshakes to a public server (no-verify, its CA, a wrong
 //! CA). For each it logs the time, the heap peak and the main stack's low-water mark.
@@ -23,11 +23,10 @@
 #![allow(unsafe_code)] // The stack paint and scan, see `paint_stack`.
 
 use em_app::RngCell;
-use em_app::uplink::{Connector, SplitStream, StaticUplink};
+use em_app::uplink::{Connector, SplitStream, UPLINK};
 use embassy_executor::Spawner;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use embedded_io_async::{Read, Write};
-use embermesh::uplink::legacy::UplinkPort;
 use embermesh::uplink::{ObserverCreds, Reconnect, TlsMode, UplinkConfig};
 use esp_hal::clock::CpuClock;
 use esp_hal::timer::timg::TimerGroup;
@@ -300,7 +299,7 @@ async fn main_task(spawner: Spawner, parts: NetParts) {
     };
     put(&mut cfg.creds.wifi_ssid, env!("EM_SPIKE_WIFI_SSID"));
     put(&mut cfg.creds.wifi_psk, env!("EM_SPIKE_WIFI_PSK"));
-    StaticUplink.configure(&cfg, Reconnect::Wifi);
+    UPLINK.configure_single(&cfg, Reconnect::Wifi);
     drop(cfg);
 
     let t0 = Instant::now();
@@ -323,7 +322,7 @@ async fn main_task(spawner: Spawner, parts: NetParts) {
     );
     report("ready");
     entropy_check("after join and DHCP");
-    let news = StaticUplink.take_news();
+    let news = UPLINK.take_news();
     match news.sntp {
         Some(s) => info!("sntp: sample {} at {} ms", s.unix_secs, s.at_ms),
         None => warn!("sntp: no sample"),

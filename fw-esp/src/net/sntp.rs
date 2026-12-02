@@ -1,4 +1,5 @@
-//! One SNTP query to `pool.ntp.org` (UDP 123, 8 s), after each new address lease. A valid
+//! The clock task: one SNTP query to `pool.ntp.org` (UDP 123, 8 s) after each new address
+//! lease, once however many broker sessions run (each waits for the attempt). A valid
 //! answer (checked by `em_app::uplink::sntp::sntp_parse`: mode, stratum, the echoed request
 //! stamp with its random nonce, a time no earlier than 2025 and at most 20 years after the
 //! build) goes to the role as an `SntpSample`; a failure is logged and otherwise ignored (the
@@ -11,8 +12,11 @@ pub const NTP_PORT: u16 = 123;
 /// Longest wait for the name and the answer together.
 pub const SNTP_TIMEOUT_MS: u64 = 8_000;
 
+/// How often the clock task looks for a new lease.
+pub const LEASE_POLL_MS: u64 = 250;
+
 #[cfg(target_os = "none")]
-pub(crate) use hw::query;
+pub(crate) use hw::clock_task;
 
 #[cfg(target_os = "none")]
 mod hw {
@@ -22,14 +26,36 @@ mod hw {
     use embassy_net::dns::DnsQueryType;
     use embassy_net::udp::{PacketMetadata, UdpSocket};
     use embassy_net::{IpAddress, IpEndpoint};
-    use embassy_time::{Duration, Instant, with_timeout};
+    use embassy_time::{Duration, Instant, Timer, with_timeout};
     use embermesh::uplink::SntpSample;
     use log::{info, warn};
     use meshcore::rng::Rng as _;
 
-    use super::{NTP_HOST, NTP_PORT, SNTP_TIMEOUT_MS};
+    use super::{LEASE_POLL_MS, NTP_HOST, NTP_PORT, SNTP_TIMEOUT_MS};
     use crate::chip::rng::EspEntropy;
-    use crate::net::NetStack;
+    use crate::net::{NetStack, bind_gen, link_ready, set_clock_gen};
+
+    /// Runs one SNTP query for every new address lease and records the lease it tried
+    /// (`crate::net::clock_gen`), which the connectors wait for. A time goes to the role
+    /// through `UPLINK.post_sntp`.
+    #[embassy_executor::task]
+    pub(crate) async fn clock_task(
+        stack: NetStack,
+        bufs: &'static mut SntpBufs,
+        mut rng: TestedRng<EspEntropy>,
+    ) -> ! {
+        let mut done_for = 0;
+        loop {
+            let lease = bind_gen();
+            if lease == done_for || !link_ready() || !stack.is_config_up() {
+                Timer::after(Duration::from_millis(LEASE_POLL_MS)).await;
+                continue;
+            }
+            query(stack, bufs, &mut rng).await;
+            done_for = lease;
+            set_clock_gen(lease);
+        }
+    }
 
     /// The UDP socket's buffers (one packet each way).
     pub(crate) struct SntpBufs {
@@ -64,11 +90,7 @@ mod hw {
     /// Queries the NTP server once and posts the time to the role. Never fails the caller.
     /// `rng` supplies the request's nonce (the fraction of its transmit stamp), which the
     /// server must echo: an off-path forger cannot guess it.
-    pub(crate) async fn query(
-        stack: NetStack,
-        bufs: &mut SntpBufs,
-        rng: &mut TestedRng<EspEntropy>,
-    ) {
+    async fn query(stack: NetStack, bufs: &mut SntpBufs, rng: &mut TestedRng<EspEntropy>) {
         let timeout = Duration::from_millis(SNTP_TIMEOUT_MS);
         let mut nonce = [0u8; 4];
         rng.fill_bytes(&mut nonce);

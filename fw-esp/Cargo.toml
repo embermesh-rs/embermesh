@@ -173,10 +173,18 @@ net = ["esp-radio/wifi", "dep:embassy-net"]
 # WiFi OTA updates (`start ota`): the access point, its DHCP server and the upload page on the
 # companion, repeater and room-server images; on the observer, the upload page on its station.
 ota = ["net"]
-# The WiFi station, SNTP and TLS on top of `net`, plus `ota`: the observer images.
+# The octal PSRAM (8 MB on both boards) as the first heap region, so the broker sessions' TLS
+# state and buffers go there; internal RAM stays for the WiFi driver. A board without PSRAM boots
+# without it (fewer broker slots, see `net::broker_limit`). Part of `wifi`: the images without the
+# uplink have no use for it.
+psram = []
+# The WiFi station, SNTP and TLS on top of `net`, plus `ota`: the images with the broker uplink.
+# The network runs on its own lower-priority thread (`esp-radio-rtos-driver`'s thread creation).
 wifi = [
     "net",
     "ota",
+    "psram",
+    "dep:esp-radio-rtos-driver",
     "embassy-net/dhcpv4",
     "embassy-net/dns",
     "dep:mbedtls-rs",
@@ -221,6 +229,9 @@ esp-println = { version = "=0.18.0", default-features = false, features = ["log-
 esp-radio = { version = "=1.0.0-beta.1", features = ["ble", "unstable", "esp-alloc"] }
 esp-rtos = { version = "=0.4.0", features = ["embassy", "esp-radio", "esp-alloc"] }
 esp-storage = { version = "=0.10.0" }
+# Feature `wifi`: creates the network's esp-rtos thread (esp-rtos 0.4 has no public thread API;
+# this is the scheduler interface esp-radio itself uses, already in the tree through it).
+esp-radio-rtos-driver = { version = "=0.4.2", optional = true }
 # Feature `net`: the TCP/IP stack (the OTA hotspot: TCP for the upload page, UDP for its own DHCP
 # server). Feature `wifi` adds the DHCP client and DNS for the observer's station (TCP, UDP for
 # SNTP); left out of the companion, repeater and room-server images they save about 14 KiB.

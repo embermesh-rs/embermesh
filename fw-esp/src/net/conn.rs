@@ -1,12 +1,16 @@
 //! [`EspConnector`]: the `em_app::uplink::Connector` over the WiFi stack.
 //!
-//! `wait_ready` returns once the WiFi task has the link up with a DHCP lease, after one SNTP
-//! query for each new lease. `connect` resolves the host (IPv4 literal, else a DNS A query),
-//! opens TCP and, for the TLS modes, runs the TLS 1.2 handshake ([`super::tls`]). Each step has
-//! its own bound, and together they stay inside the session's 30 s connect bound.
+//! Each broker slot has its own connector: its own TCP buffers over the shared stack and the
+//! shared MbedTLS instance. `wait_ready` returns once the WiFi task has the link up with a DHCP
+//! lease and the clock task has made its SNTP attempt for that lease (so a token login can
+//! count on a clock when the time server answers). `connect` resolves the host (IPv4 literal,
+//! else a DNS A query), opens TCP and, for the TLS modes, runs the TLS 1.2 handshake
+//! ([`super::tls`]). Each step has its own bound, and together they stay inside the session's
+//! 30 s connect bound.
 //!
-//! The stream is a [`TcpSocket`] or a TLS session over one; it borrows the connector's static
-//! socket buffers (4 KiB receive, 2 KiB transmit), so one connection is open at a time.
+//! The stream is a [`TcpSocket`] or a TLS session over one; it borrows the connector's socket
+//! buffers (4 KiB receive, 2 KiB transmit, from the heap), so one connection per connector is
+//! open at a time.
 //! Dropping it aborts the TCP connection at once: the session flushes its last packets first.
 
 /// Longest DNS lookup.
@@ -47,7 +51,6 @@ mod hw {
     use core::pin::Pin;
     use core::task::Poll;
 
-    use em_app::TestedRng;
     use em_app::uplink::{Connector, NetError, Service, SplitStream, Wire};
     use embassy_futures::poll_once;
     use embassy_net::dns::DnsQueryType;
@@ -58,13 +61,10 @@ mod hw {
     use embermesh::uplink::TlsMode;
     use log::{info, warn};
     use mbedtls_rs::{Session, Tls};
-    use static_cell::ConstStaticCell;
 
-    use super::{DNS_TIMEOUT_MS, SOCKET_TIMEOUT_MS, TCP_RX, TCP_TIMEOUT_MS, TCP_TX, ipv4_literal};
-    use crate::chip::rng::EspEntropy;
-    use crate::net::sntp::{self, SntpBufs};
+    use super::{DNS_TIMEOUT_MS, SOCKET_TIMEOUT_MS, TCP_RX, TCP_TIMEOUT_MS, ipv4_literal};
     use crate::net::tls::TcpConn;
-    use crate::net::{NetStack, bind_gen, link_ready, tls};
+    use crate::net::{NetStack, bind_gen, clock_gen, link_ready, tls};
 
     /// How often `wait_ready` looks at the link.
     const READY_POLL: Duration = Duration::from_millis(250);
@@ -261,17 +261,12 @@ mod hw {
         }
     }
 
-    /// The connector: the stack, TLS, the socket buffers and the SNTP bookkeeping.
+    /// One slot's connector: the shared stack and TLS, and the slot's socket buffers.
     pub struct EspConnector {
         stack: NetStack,
-        tls: Tls<'static>,
-        rx: &'static mut [u8; TCP_RX],
-        tx: &'static mut [u8; TCP_TX],
-        sntp: &'static mut SntpBufs,
-        /// SNTP request nonces.
-        nonce_rng: TestedRng<EspEntropy>,
-        /// The lease SNTP last ran for.
-        sntp_for: u32,
+        tls: &'static Tls<'static>,
+        rx: &'static mut [u8],
+        tx: &'static mut [u8],
     }
 
     impl core::fmt::Debug for EspConnector {
@@ -283,25 +278,15 @@ mod hw {
     }
 
     impl EspConnector {
-        /// The connector over `stack` with `tls`, drawing SNTP nonces from `nonce_rng`; `None`
-        /// on a second call (the socket buffers are one-time statics).
+        /// The connector over `stack` with `tls`. `io` holds the socket buffers: the first
+        /// [`TCP_RX`] bytes receive, the rest transmit (`crate::net::conn::TCP_TX` expected).
         pub(crate) fn new(
             stack: NetStack,
-            tls: Tls<'static>,
-            nonce_rng: TestedRng<EspEntropy>,
-        ) -> Option<Self> {
-            static RX: ConstStaticCell<[u8; TCP_RX]> = ConstStaticCell::new([0; TCP_RX]);
-            static TX: ConstStaticCell<[u8; TCP_TX]> = ConstStaticCell::new([0; TCP_TX]);
-            static SNTP: ConstStaticCell<SntpBufs> = ConstStaticCell::new(SntpBufs::new());
-            Some(Self {
-                stack,
-                tls,
-                rx: RX.try_take()?,
-                tx: TX.try_take()?,
-                sntp: SNTP.try_take()?,
-                nonce_rng,
-                sntp_for: 0,
-            })
+            tls: &'static Tls<'static>,
+            io: &'static mut [u8],
+        ) -> Self {
+            let (rx, tx) = io.split_at_mut(TCP_RX.min(io.len()));
+            Self { stack, tls, rx, tx }
         }
 
         /// Resolves `host` to an IPv4 address.
@@ -332,14 +317,11 @@ mod hw {
     impl Connector for EspConnector {
         type Stream<'a> = EspStream<'a>;
 
+        /// Waits for the link and for the clock task's SNTP attempt on the current lease (it
+        /// is bounded, so this ends within `SNTP_TIMEOUT_MS` of the lease).
         async fn wait_ready(&mut self) {
-            while !self.is_ready() {
+            while !(self.is_ready() && clock_gen() == bind_gen()) {
                 Timer::after(READY_POLL).await;
-            }
-            let lease = bind_gen();
-            if lease != self.sntp_for {
-                self.sntp_for = lease;
-                sntp::query(self.stack, self.sntp, &mut self.nonce_rng).await;
             }
         }
 
@@ -385,7 +367,7 @@ mod hw {
             info!("net: TCP connected to port {port}");
             match mode {
                 TlsMode::Plain => Ok(EspStream::Plain(sock)),
-                TlsMode::NoVerify | TlsMode::VerifyCa => tls::open(&self.tls, sock, host, mode, ca)
+                TlsMode::NoVerify | TlsMode::VerifyCa => tls::open(self.tls, sock, host, mode, ca)
                     .await
                     .map(EspStream::Tls),
             }

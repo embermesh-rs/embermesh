@@ -1,19 +1,26 @@
 //! The network side on the ESP32-S3 (feature `net`).
 //!
-//! The observer (feature `wifi`): the WiFi station ([`wifi`]), the embassy-net TCP/IP stack
-//! (DHCP, DNS, TCP, and UDP for SNTP), TLS 1.2 to the broker ([`tls`]), one SNTP query per
-//! address lease ([`sntp`]), [`conn::EspConnector`], the `em_app::uplink::Connector` the MQTT
-//! session runs over, and the OTA upload page on the station's address ([`ota_http`], off until
-//! `start ota`).
+//! The broker uplink (feature `wifi`): the WiFi station ([`wifi`]), the embassy-net TCP/IP stack
+//! (DHCP, DNS, TCP, and UDP for SNTP), TLS 1.2 to the brokers ([`tls`]), the clock task (one SNTP
+//! query per address lease, [`sntp`]), one [`conn::EspConnector`] per broker slot (the
+//! `em_app::uplink::Connector` its MQTT session runs over), and the OTA upload page on the
+//! station's address ([`ota_http`], off until `start ota`).
 //!
 //! The OTA hotspot (feature `ota`, the companion, repeater and room-server images in their OTA
 //! mode): the access point ([`softap`]), its DHCP server ([`dhcpd`]) and the upload page
 //! ([`ota_http`]).
 //!
-//! [`start`] brings the observer's side up and spawns its tasks on the thread executor: the WiFi
-//! task, the stack runner, the uplink session (`em_app::uplink::uplink_run` over the
-//! connector), and the upload page's listeners. The heap holds only what esp-radio and MbedTLS
-//! allocate; the packet path uses the static buffers here.
+//! [`start`] runs the uplink on its own executor, on an esp-rtos thread of core 0 below the
+//! mesh: the mesh thread is raised to priority 3, the network thread runs at 1. A TLS handshake
+//! (half a second of software ECC) then only delays other network work; the mesh and the radio
+//! keep running. Everything that touches the stack lives on that thread: the WiFi task, the
+//! stack runner, the clock task, one session task per broker slot up to [`crate::broker_limit`]
+//! (`em_app::uplink::uplink_run`), and the upload page's listeners. The mesh side reaches them
+//! only through `em_app::uplink::UPLINK` (critical-section state, never blocking) and atomics.
+//!
+//! A slot's buffers (MQTT, 4 KiB + 2 KiB TCP) come from the heap the first time the slot is
+//! enabled and stay for the run; slots never enabled cost nothing but their task's state. With
+//! the PSRAM in the heap (`crate::chip::psram`), they and MbedTLS's session state go there.
 //!
 //! The TLS randomness comes from the firmware's health-tested TRNG ([`tls::TlsRng`] over a
 //! key-grade `em_app::CryptoHwRng`), never from MbedTLS's or the radio blob's own sources.
@@ -47,7 +54,8 @@ pub enum StartError {
     Tls,
     /// A task could not be spawned (a second call).
     Spawn,
-    /// The heap could not hold the buffers (the OTA hotspot takes them at its start).
+    /// The heap could not hold the buffers (the OTA hotspot takes them at its start) or the
+    /// network thread's stack.
     NoMemory,
 }
 
@@ -82,29 +90,40 @@ pub(crate) fn try_leak<T>(v: T) -> Option<&'static mut T> {
 }
 
 #[cfg(all(target_os = "none", feature = "wifi"))]
-pub use hw::{NetParts, TlsRngT, sta_addr, start, start_link};
+pub use hw::{NetCore, NetParts, TlsRngT, sta_addr, start, start_link};
 
 #[cfg(all(target_os = "none", feature = "wifi"))]
 mod hw {
+    extern crate alloc;
+
+    use alloc::vec::Vec;
+    use core::cell::RefCell;
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     use em_app::uplink::{MqttBufs, UPLINK, uplink_run};
     use em_app::{CryptoHwRng, TestedRng};
     use embassy_executor::Spawner;
     use embassy_net::{Config, DhcpConfig, Runner, StackResources};
+    use embassy_sync::blocking_mutex::Mutex;
+    use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+    use embassy_time::Timer;
+    use embermesh::uplink::{BrokerCfg, MAX_BROKERS, UplinkCommon};
+    use esp_alloc::MemoryCapability;
     use esp_hal::peripherals::{RSA, SHA, WIFI};
     use esp_radio::wifi::{ControllerConfig, Interface, PowerSaveMode, WifiController};
-    use log::{error, info};
+    use log::{error, info, warn};
     use mbedtls_rs::Tls;
     use mbedtls_rs_sys_esp::{EspAccel, EspAccelQueue, EspHooksGuard};
     use meshcore::rng::Rng as _;
     use static_cell::{ConstStaticCell, StaticCell};
 
-    use super::conn::EspConnector;
+    use super::conn::{EspConnector, TCP_RX, TCP_TX};
     use super::ota_http::{PageNames, spawn_ota_http};
+    use super::sntp::{SntpBufs, clock_task};
     use super::tls::TlsRng;
     use super::{NetStack, StartError};
     use crate::chip::rng::EspEntropy;
+    use crate::pure::net_limits;
 
     /// The TLS random source: the key-grade handle of the firmware's TRNG cell.
     pub type TlsRngT = TlsRng<CryptoHwRng<EspEntropy>>;
@@ -125,14 +144,44 @@ mod hw {
         }
     }
 
-    /// Sockets of the stack: DHCP, DNS, the broker's TCP, SNTP's UDP and the upload page's
-    /// two listeners.
-    const SOCKETS: usize = 6;
+    /// Sockets of the stack: the base sockets (DHCP, DNS, SNTP, the upload page's two
+    /// listeners) and one per broker slot. Sized for every slot, because a socket the set cannot
+    /// hold is a panic in the stack.
+    const SOCKETS: usize = net_limits::sockets(MAX_BROKERS);
+    const _: () = assert!(net_limits::SLOTS_WITH_PSRAM <= MAX_BROKERS);
+
+    /// The network thread's stack (esp-rtos allocates it from internal memory). A TLS handshake
+    /// with the WiFi driver's calls peaks at about 10 KiB.
+    const NET_STACK: usize = 16 * 1024;
+    /// Internal heap the thread start leaves free beyond its stack (esp-rtos's own overhead and
+    /// guard).
+    const NET_STACK_MARGIN: usize = 2 * 1024;
+    /// The network thread's priority: below the mesh thread and the radio driver's timer
+    /// thread (2).
+    const NET_PRIO: u32 = 1;
+    /// The mesh (main) thread's priority once the network thread runs.
+    const MESH_PRIO: usize = 3;
+    /// Wait before a slot tries again to get its buffers from the heap.
+    const ALLOC_RETRY_S: u64 = 60;
 
     /// Whether the station is associated and the stack has an address (the WiFi task's view).
     static LINK_READY: AtomicBool = AtomicBool::new(false);
-    /// Counts address leases: the connector runs SNTP once per new value.
+    /// Counts address leases: the clock task runs SNTP once per new value.
     static BIND_GEN: AtomicU32 = AtomicU32::new(0);
+    /// The lease the clock task last finished its SNTP attempt for.
+    static CLOCK_GEN: AtomicU32 = AtomicU32::new(0);
+    /// [`start`] ran.
+    static STARTED: AtomicBool = AtomicBool::new(false);
+
+    /// What [`start`] hands to the network thread.
+    struct Handover {
+        parts: NetParts,
+        names: PageNames,
+    }
+
+    /// The hand-over slot between [`start`] (mesh thread) and the network thread.
+    static HANDOVER: Mutex<CriticalSectionRawMutex, RefCell<Option<Handover>>> =
+        Mutex::new(RefCell::new(None));
 
     /// Whether the WiFi task has the link up.
     pub(crate) fn link_ready() -> bool {
@@ -170,6 +219,16 @@ mod hw {
         BIND_GEN.load(Ordering::Acquire)
     }
 
+    /// The lease the clock task last tried SNTP for.
+    pub(crate) fn clock_gen() -> u32 {
+        CLOCK_GEN.load(Ordering::Acquire)
+    }
+
+    /// Records that the clock task finished its SNTP attempt for `lease`.
+    pub(crate) fn set_clock_gen(lease: u32) {
+        CLOCK_GEN.store(lease, Ordering::Release);
+    }
+
     /// Records the link going up (a new lease) or down, here and in the shared uplink state.
     ///
     /// The shared flag is set before the connector can see the link up and cleared on every
@@ -186,64 +245,226 @@ mod hw {
         }
     }
 
-    /// Brings the WiFi station, the TCP/IP stack and TLS up, and spawns the WiFi, stack and
-    /// uplink tasks and the upload page's listeners (off until `start ota`; `names` are what the
-    /// page shows). Call once, from the thread executor, after the scheduler started.
+    /// What every slot's connector shares: the stack and the one MbedTLS instance.
+    #[derive(Clone, Copy)]
+    pub struct NetCore {
+        stack: NetStack,
+        tls: &'static Tls<'static>,
+    }
+
+    impl core::fmt::Debug for NetCore {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("NetCore")
+                .field("config_up", &self.stack.is_config_up())
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl NetCore {
+        /// A slot's connector over `io`, its TCP buffers (receive first, then transmit; see
+        /// [`slot_memory`]).
+        pub fn connector(&self, io: &'static mut [u8]) -> EspConnector {
+            EspConnector::new(self.stack, self.tls, io)
+        }
+    }
+
+    /// A slot's buffers from the heap, for the rest of the run: its MQTT buffers and its TCP
+    /// buffers (one block, [`TCP_RX`] then [`TCP_TX`]). `None`, with nothing kept, when the heap
+    /// cannot hold both. With the PSRAM in the heap they land there.
+    fn slot_memory() -> Option<(&'static mut MqttBufs, &'static mut [u8])> {
+        let mut io: Vec<u8> = Vec::new();
+        io.try_reserve_exact(TCP_RX + TCP_TX).ok()?;
+        let mut mqtt: Vec<MqttBufs> = Vec::new();
+        // On failure `io` is dropped here, so nothing leaks on a retry.
+        mqtt.try_reserve_exact(1).ok()?;
+        io.resize(TCP_RX + TCP_TX, 0);
+        // Reserved above: neither the resize nor the push allocates.
+        mqtt.push(MqttBufs::new());
+        let mqtt = mqtt.leak().first_mut()?;
+        Some((mqtt, io.leak()))
+    }
+
+    /// Whether `slot` is enabled now, and its generation. The settings copies are wiped when
+    /// they drop.
+    fn slot_enabled(slot: usize) -> (u32, bool) {
+        let mut common = UplinkCommon::BLANK;
+        let mut cfg = BrokerCfg::BLANK;
+        let generation = UPLINK.snapshot(slot, &mut common, &mut cfg);
+        (generation, generation != 0 && cfg.enabled)
+    }
+
+    /// One broker slot: waits until the slot is first enabled, takes its buffers from the heap
+    /// (once; they stay when the slot is turned off again), then runs its session forever.
+    /// WebSocket keys and frame masks come from the slot's own handle of the tested TRNG.
+    #[embassy_executor::task(pool_size = MAX_BROKERS)]
+    async fn slot_task(slot: usize, core: NetCore) -> ! {
+        loop {
+            let (generation, on) = slot_enabled(slot);
+            if on {
+                break;
+            }
+            UPLINK.slot_changed(slot, generation).await;
+        }
+        let (bufs, io) = loop {
+            if let Some(m) = slot_memory() {
+                break m;
+            }
+            error!("uplink {slot}: no heap for the session buffers, retrying in {ALLOC_RETRY_S} s");
+            Timer::after_secs(ALLOC_RETRY_S).await;
+        };
+        info!(
+            "uplink {slot}: buffers ready, heap {} bytes free",
+            esp_alloc::HEAP.free()
+        );
+        let mut conn = core.connector(io);
+        uplink_run(slot, &mut conn, crate::RNG.tested_rng(), &UPLINK, bufs).await
+    }
+
+    /// Starts the broker uplink on its own thread: hands `parts` and the upload page's `names`
+    /// over, raises the calling (mesh) thread above it, and creates the thread. The thread
+    /// then brings WiFi, the stack and TLS up and spawns the WiFi, stack, clock, session and
+    /// upload-page tasks on its executor; a failure there is logged and leaves the mesh
+    /// running without the uplink. Call once, from the mesh thread, after the scheduler started.
     ///
     /// # Errors
     ///
-    /// [`StartError`] for the step that failed; nothing is left running then except what was
-    /// already spawned.
-    pub fn start(
-        spawner: Spawner,
-        parts: NetParts,
-        rng: CryptoHwRng<EspEntropy>,
-        nonce_rng: TestedRng<EspEntropy>,
-        names: PageNames,
-    ) -> Result<(), StartError> {
-        static BUFS: ConstStaticCell<MqttBufs> = ConstStaticCell::new(MqttBufs::new());
-        let (connector, stack) = start_station(spawner, parts, rng, nonce_rng)?;
-        let bufs = BUFS.try_take().ok_or(StartError::Spawn)?;
-        spawner.spawn(uplink_task(connector, bufs).map_err(|_| StartError::Spawn)?);
-        // The observer stays up when the page cannot start; `start ota` then says so.
-        let page = sta_addr_task(stack)
-            .map(|t| spawner.spawn(t))
-            .map_err(|_| StartError::Spawn)
-            .and_then(|()| spawn_ota_http(spawner, stack, false, names));
-        if let Err(e) = page {
-            error!("net: upload page not started: {e}");
+    /// [`StartError::Spawn`] on a second call; [`StartError::NoMemory`] when the internal heap
+    /// cannot hold the thread's stack. Nothing runs then.
+    pub fn start(parts: NetParts, names: PageNames) -> Result<(), StartError> {
+        if STARTED.swap(true, Ordering::AcqRel) {
+            return Err(StartError::Spawn);
         }
+        let internal = esp_alloc::HEAP.free_caps(MemoryCapability::Internal.into());
+        if internal < NET_STACK + NET_STACK_MARGIN {
+            error!("net: {internal} bytes of internal heap free, the thread needs {NET_STACK}");
+            return Err(StartError::NoMemory);
+        }
+        HANDOVER.lock(|h| *h.borrow_mut() = Some(Handover { parts, names }));
+        // The mesh above the network: a handshake on the network thread cannot delay it.
+        esp_rtos::CurrentThreadHandle::get().set_priority(MESH_PRIO);
+        create_net_thread();
         Ok(())
     }
 
-    /// The link part of [`start`]: the accelerators, TLS, the WiFi station and the stack, with
-    /// the WiFi and stack tasks spawned. Returns the connector for the caller to run a session
-    /// over ([`start`] hands it to the uplink task; the dev spike drives it itself).
+    /// Creates the network thread on core 0.
+    #[allow(unsafe_code)] // esp-rtos thread creation, see the SAFETY comment.
+    fn create_net_thread() {
+        // SAFETY: the parameter is null and `net_thread` never reads it, so there is no data
+        // whose lifetime or `Send`-ness the thread could violate. `net_thread` takes everything
+        // it needs from `HANDOVER`, a critical-section mutex. The stack size covers the
+        // handshake (measured), and `start` checked the internal heap can hold it. Called once
+        // (`STARTED`).
+        unsafe {
+            esp_radio_rtos_driver::task_create(
+                "net",
+                net_thread,
+                core::ptr::null_mut(),
+                NET_PRIO,
+                Some(0),
+                NET_STACK,
+            );
+        }
+    }
+
+    /// The network thread: a thread-mode executor of its own (its wake flag binds to this
+    /// thread), running [`net_main`].
+    extern "C" fn net_thread(_: *mut core::ffi::c_void) {
+        static EXEC: StaticCell<esp_rtos::embassy::Executor> = StaticCell::new();
+        let Some(exec) = EXEC.try_init(esp_rtos::embassy::Executor::new()) else {
+            error!("net: thread started twice");
+            return;
+        };
+        exec.run(|s| match net_main(s) {
+            Ok(t) => s.spawn(t),
+            Err(_) => error!("net: cannot spawn the network main task"),
+        })
+    }
+
+    /// Brings the uplink up on the network thread (see [`start`]).
+    #[embassy_executor::task]
+    async fn net_main(spawner: Spawner) {
+        let Some(Handover { parts, names }) = HANDOVER.lock(|h| h.borrow_mut().take()) else {
+            error!("net: no peripherals handed over");
+            return;
+        };
+        // TLS takes a key-grade handle of the TRNG (its startup test runs again here).
+        let rng = match crate::RNG.confirm() {
+            Ok(r) => r,
+            Err(e) => {
+                error!("net: entropy source rejected: {e:?}; no uplink");
+                return;
+            }
+        };
+        match bring_up(spawner, parts, rng, names) {
+            Ok(slots) => info!(
+                "net: up on its thread, {slots} broker slot(s), heap {} bytes free",
+                esp_alloc::HEAP.free()
+            ),
+            Err(e) => error!("net: {e}; no uplink"),
+        }
+    }
+
+    /// [`net_main`]'s work: the link, then one session task per slot up to the cap, then the
+    /// upload page. Returns the slot count.
+    fn bring_up(
+        spawner: Spawner,
+        parts: NetParts,
+        rng: CryptoHwRng<EspEntropy>,
+        names: PageNames,
+    ) -> Result<usize, StartError> {
+        let core = start_core(spawner, parts, rng, crate::RNG.tested_rng())?;
+        let slots = crate::broker_limit();
+        for slot in 0..slots {
+            spawner.spawn(slot_task(slot, core).map_err(|_| StartError::Spawn)?);
+        }
+        // The uplink stays up when the page cannot start; `start ota` then says so.
+        let page = sta_addr_task(core.stack)
+            .map(|t| spawner.spawn(t))
+            .map_err(|_| StartError::Spawn)
+            .and_then(|()| spawn_ota_http(spawner, core.stack, false, names));
+        if let Err(e) = page {
+            warn!("net: upload page not started: {e}");
+        }
+        Ok(slots)
+    }
+
+    /// The link alone, on `spawner`'s executor: the accelerators, TLS, the WiFi station and the
+    /// stack, with the WiFi, stack and clock tasks spawned. Returns one connector with heap
+    /// buffers for the caller to drive (the dev spike does; the firmware uses [`start`]).
     ///
     /// # Errors
     ///
-    /// As [`start`].
+    /// [`StartError`] for the step that failed; [`StartError::NoMemory`] when the heap cannot
+    /// hold the connector's buffers.
     pub fn start_link(
         spawner: Spawner,
         parts: NetParts,
         rng: CryptoHwRng<EspEntropy>,
         nonce_rng: TestedRng<EspEntropy>,
     ) -> Result<EspConnector, StartError> {
-        start_station(spawner, parts, rng, nonce_rng).map(|(c, _)| c)
+        let core = start_core(spawner, parts, rng, nonce_rng)?;
+        let mut io: Vec<u8> = Vec::new();
+        io.try_reserve_exact(TCP_RX + TCP_TX)
+            .map_err(|_| StartError::NoMemory)?;
+        io.resize(TCP_RX + TCP_TX, 0);
+        Ok(core.connector(io.leak()))
     }
 
-    /// [`start_link`], also returning the station's stack.
-    fn start_station(
+    /// The accelerators, TLS, the WiFi station and the stack; spawns the WiFi, stack and clock
+    /// tasks (SNTP nonces from `nonce_rng`).
+    fn start_core(
         spawner: Spawner,
         parts: NetParts,
         rng: CryptoHwRng<EspEntropy>,
         nonce_rng: TestedRng<EspEntropy>,
-    ) -> Result<(EspConnector, NetStack), StartError> {
+    ) -> Result<NetCore, StartError> {
         static TLS_RNG: StaticCell<TlsRngT> = StaticCell::new();
+        static TLS: StaticCell<Tls<'static>> = StaticCell::new();
         static ACCEL: StaticCell<EspAccel<'static>> = StaticCell::new();
         static QUEUE: StaticCell<EspAccelQueue<'static, 'static>> = StaticCell::new();
         static HOOKS: StaticCell<EspHooksGuard<'static>> = StaticCell::new();
         static RESOURCES: StaticCell<StackResources<SOCKETS>> = StaticCell::new();
+        static SNTP: ConstStaticCell<SntpBufs> = ConstStaticCell::new(SntpBufs::new());
 
         // The hardware accelerators first: the hooks must be in place before MbedTLS sets up
         // any state that uses them.
@@ -258,7 +479,10 @@ mod hw {
         let mut seed = [0u8; 8];
         rng.inner().fill_bytes(&mut seed);
         let tls_rng: &'static mut TlsRngT = TLS_RNG.try_init(rng).ok_or(StartError::Tls)?;
-        let tls = Tls::new(tls_rng).map_err(|_| StartError::Tls)?;
+        // One MbedTLS instance for every slot; each session holds its own state.
+        let tls: &'static Tls<'static> = TLS
+            .try_init(Tls::new(tls_rng).map_err(|_| StartError::Tls)?)
+            .ok_or(StartError::Tls)?;
 
         let mut controller =
             WifiController::new(parts.wifi, ControllerConfig::default()).map_err(|e| {
@@ -281,10 +505,11 @@ mod hw {
         );
         info!("net: WiFi station up, waiting for the configuration");
 
-        let connector = EspConnector::new(stack, tls, nonce_rng).ok_or(StartError::Spawn)?;
+        let sntp = SNTP.try_take().ok_or(StartError::Spawn)?;
         spawner.spawn(net_runner_task(runner).map_err(|_| StartError::Spawn)?);
         spawner.spawn(super::wifi::wifi_task(controller, stack).map_err(|_| StartError::Spawn)?);
-        Ok((connector, stack))
+        spawner.spawn(clock_task(stack, sntp, nonce_rng).map_err(|_| StartError::Spawn)?);
+        Ok(NetCore { stack, tls })
     }
 
     /// Registers the MbedTLS hooks of the accelerators `queue` services, for the rest of the run.
@@ -294,10 +519,10 @@ mod hw {
         slot: &'static StaticCell<EspHooksGuard<'static>>,
     ) -> Result<(), StartError> {
         // SAFETY: called once, before any MbedTLS state exists (`Tls::new` and every session
-        // come after it in `start`), and the guard is kept in a static that is never dropped,
-        // so MbedTLS state set up under the hooks never outlives them. `queue` is 'static and
-        // never dropped either, so the hooked algorithms' work queues are serviced for the
-        // whole run.
+        // come after it in `start_core`), and the guard is kept in a static that is never
+        // dropped, so MbedTLS state set up under the hooks never outlives them. `queue` is
+        // 'static and never dropped either, so the hooked algorithms' work queues are serviced
+        // for the whole run.
         let guard = unsafe { queue.hook() };
         slot.try_init(guard).map(|_| ()).ok_or(StartError::Tls)
     }
@@ -307,14 +532,7 @@ mod hw {
     async fn net_runner_task(mut runner: Runner<'static, Interface>) -> ! {
         runner.run().await
     }
-
-    /// Runs the MQTT session of broker slot 0 over the connector (WebSocket keys and masks
-    /// from the health-tested TRNG).
-    #[embassy_executor::task]
-    async fn uplink_task(mut conn: EspConnector, bufs: &'static mut MqttBufs) -> ! {
-        uplink_run(0, &mut conn, crate::RNG.tested_rng(), &UPLINK, bufs).await
-    }
 }
 
 #[cfg(all(target_os = "none", feature = "wifi"))]
-pub(crate) use hw::{bind_gen, link_ready, set_link};
+pub(crate) use hw::{bind_gen, clock_gen, link_ready, set_clock_gen, set_link};

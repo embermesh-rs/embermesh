@@ -10,8 +10,8 @@
 //! `unsafe` stays confined to the places that need it, each with a `SAFETY` comment: the BLE
 //! statics (`ble`), the RTC RAM block (`retained`), the halts that take the low-power controller
 //! back (`boot`), the ROM calls of the temperature sensor (`temp`) and of the entropy checks
-//! (`rng`, and `entropy_probe` in `dev-stats` builds), and [`hold_pin`], which takes a pin back for
-//! the power-off.
+//! (`rng`, and `entropy_probe` in `dev-stats` builds), the PSRAM heap region (`psram`), and
+//! [`hold_pin`], which takes a pin back for the power-off.
 
 pub mod ble;
 pub mod boot;
@@ -19,6 +19,7 @@ pub mod boot;
 pub mod entropy_probe;
 pub mod flash;
 pub mod ota;
+pub mod psram;
 pub mod radio;
 pub mod retained;
 pub mod rng;
@@ -29,8 +30,8 @@ pub mod wired;
 
 use esp_hal::gpio::{AnyPin, Level, Output, OutputConfig};
 use esp_hal::peripherals::{
-    ADC1, BT, FLASH, FROM_CPU_INTR0, FROM_CPU_INTR1, LPWR, RNG, RSA, SHA, TIMG0, TIMG1, USB_DEVICE,
-    WIFI,
+    ADC1, BT, FLASH, FROM_CPU_INTR0, FROM_CPU_INTR1, LPWR, PSRAM, RNG, RSA, SHA, TIMG0, TIMG1,
+    USB_DEVICE, WIFI,
 };
 
 /// The chip peripherals left after the board module took its pins.
@@ -63,6 +64,9 @@ pub struct ChipParts {
     pub sw_int1: FROM_CPU_INTR1<'static>,
     /// The low-power controller (deep sleep, the download-mode request).
     pub lpwr: LPWR<'static>,
+    /// The PSRAM. [`crate::early_init`] takes it for the heap in the `psram` builds (`None`
+    /// afterwards).
+    pub psram: Option<PSRAM<'static>>,
 }
 
 impl core::fmt::Debug for ChipParts {
@@ -89,6 +93,7 @@ macro_rules! chip_parts {
             sw_int0: Some($p.FROM_CPU_INTR0),
             sw_int1: $p.FROM_CPU_INTR1,
             lpwr: $p.LPWR,
+            psram: Some($p.PSRAM),
         }
     };
 }

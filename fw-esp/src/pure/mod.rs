@@ -15,6 +15,8 @@ pub mod esp_reset;
 #[path = "../../../fw-nrf/src/pure/health.rs"]
 pub mod health;
 pub mod http;
+pub mod memmap;
+pub mod net_limits;
 #[path = "../../../fw-nrf/src/pure/panic_mark.rs"]
 pub mod panic_mark;
 pub mod partition;
