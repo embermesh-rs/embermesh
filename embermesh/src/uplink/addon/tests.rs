@@ -728,7 +728,7 @@ fn a_node_takes_a_ca_paste_from_the_local_console() {
     assert!(!a.ca_pasting());
     assert_eq!(
         node_cli(&mut a, b"set mqtt.ca begin", Sender::Local).1,
-        "mqtt.ca: paste the PEM certificate, then an empty line"
+        "mqtt.ca: paste the PEM certificate, then an empty line (ESC aborts)"
     );
     assert!(a.ca_pasting());
     for l in PEM.lines() {
@@ -1014,4 +1014,165 @@ fn no_uplink_is_zero_sized_and_inert() {
     let mut st = Store::new();
     assert_eq!(block_on(n.load(&mut st, &[0; 32], b"", BUILD)), Ok(()));
     assert_eq!(block_on(n.save(&mut st)), Ok(()));
+}
+
+// ---- The main broker's own switch, CA paste abort and strict PEM -------------------------------
+
+#[test]
+fn mqtt0_enable_turns_the_main_broker_off_alone_and_survives_a_reboot() {
+    for (profile, stopped, after) in [
+        (Profile::Observer, "(stopped)", "(reconnecting)"),
+        (Profile::Node, "(reboot to apply)", "(reboot to apply)"),
+    ] {
+        let mut store = Store::new();
+        let mut a = addon_on(&mut store, profile, 3);
+        assert_eq!(cli(&mut a, "get mqtt0.enable").1, "on");
+        cli(&mut a, "set mqtt1.host one.test");
+        cli(&mut a, "set mqtt1.enable on");
+        let creds_before = a.creds().to_bytes();
+        assert_eq!(
+            cli(&mut a, "set mqtt0.enable off"),
+            (
+                CliOutcome::Done { save: true },
+                format!("mqtt0.enable=off {stopped}")
+            )
+        );
+        assert_eq!(cli(&mut a, "get mqtt0.enable").1, "off");
+        // ZephCore's file (and its enable bit) is untouched; the switch is in the extras.
+        assert_eq!(a.creds().to_bytes(), creds_before);
+        assert_eq!(a.brokers()[0].port, 0);
+        if profile == Profile::Observer {
+            let (_, brokers, _) = a.port().configs.last().unwrap();
+            assert!(!brokers[0].enabled && brokers[1].enabled);
+        }
+        block_on(a.save(&mut store)).expect("save");
+        let file = store.get(BROKERS_PATH).expect("brokers file").to_vec();
+        let mut decoded = core::array::from_fn(|_| BrokerCfg::BLANK);
+        decode_brokers(&file, &mut decoded);
+        assert!(!decoded[0].enabled && decoded[1].enabled);
+
+        // After a reboot the main broker stays off, the other slot on.
+        let mut store2 = Store::new();
+        store2.put(BROKERS_PATH, &file).unwrap();
+        if let Some(c) = store.get(CREDS_PATH) {
+            store2.put(CREDS_PATH, c).unwrap();
+        }
+        let mut b = UplinkAddon::blank(Port::default(), profile);
+        b.set_broker_cap(3);
+        block_on(b.load(&mut store2, &id().identity().pub_key, b"Hill Top", BUILD)).expect("load");
+        b.reconfigure(Reconnect::Wifi);
+        let (_, brokers, _) = b.port().configs.last().unwrap();
+        assert!(!brokers[0].enabled && brokers[1].enabled);
+        assert_eq!(
+            cli(&mut b, "set mqtt0.enable on").1,
+            format!("mqtt0.enable=on {after}")
+        );
+        b.reconfigure(Reconnect::Wifi);
+        let (_, brokers, _) = b.port().configs.last().unwrap();
+        assert!(brokers[0].enabled);
+        // The main broker's port still comes from the credential file.
+        assert_eq!(brokers[0].port, b.creds().mqtt_port);
+    }
+    // Only `mqtt0.enable` and `mqtt0.status` are slot 0's numbered keys.
+    let mut a = addon(3);
+    assert_eq!(cli(&mut a, "set mqtt0.host x").0, CliOutcome::NotMine);
+    assert_eq!(cli(&mut a, "set mqtt.enable off").0, CliOutcome::NotMine);
+    assert_eq!(
+        cli(&mut a, "set mqtt0.enable maybe").1,
+        "ERR must be on or off"
+    );
+}
+
+#[test]
+fn a_node_ca_paste_aborts_on_the_abort_line_or_the_hook() {
+    let mut store = Store::new();
+    let mut a = addon_on(&mut store, Profile::Node, 3);
+    for abort in [
+        |a: &mut UplinkAddon<Port>| paste(a, "abort"),
+        |a: &mut UplinkAddon<Port>| {
+            let mut r = HString::new();
+            let o = a.ca_paste_abort(&mut r);
+            (o, r.as_str().into())
+        },
+    ] {
+        node_cli(&mut a, b"set mqtt.ca begin", Sender::Local);
+        paste(&mut a, "-----BEGIN CERTIFICATE-----");
+        assert_eq!(
+            abort(&mut a),
+            (CliOutcome::Done { save: true }, CA_ABORTED.into())
+        );
+        assert!(!a.ca_pasting());
+        assert!(a.ca().is_empty());
+        // The next line is a command again.
+        assert_eq!(paste(&mut a, "set mqtt.password x").0, CliOutcome::NotMine);
+    }
+    let mut r = HString::new();
+    assert_eq!(a.ca_paste_abort(&mut r), CliOutcome::NotMine);
+}
+
+#[test]
+fn a_node_ca_paste_with_a_swallowed_command_is_refused() {
+    let mut store = Store::new();
+    let mut a = addon_on(&mut store, Profile::Node, 3);
+    node_cli(&mut a, b"set mqtt.ca begin", Sender::Local);
+    for l in PEM.lines() {
+        paste(&mut a, l);
+    }
+    paste(&mut a, "set mqtt.password hunter2");
+    assert_eq!(
+        paste(&mut a, "").1,
+        "ERR mqtt.ca: text outside the certificate, CA cleared"
+    );
+    assert!(a.ca().is_empty());
+}
+
+#[test]
+fn check_ca_paste_takes_only_pem_certificates() {
+    const C: &str =
+        "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIU+/==\n-----END CERTIFICATE-----\n";
+    let ok = |s: &str| check_ca_paste(s.as_bytes(), false);
+    assert_eq!(ok(C), Ok(()));
+    // Two certificates, blank lines and spaces around them.
+    assert_eq!(ok(&format!("\n{C}\n  {C}  \n")), Ok(()));
+    assert_eq!(ok(&C.replace('\n', " \t\n")), Ok(()));
+    assert_eq!(check_ca_paste(C.as_bytes(), true), Err(CaRefusal::TooLarge));
+    assert_eq!(
+        ok(&format!("{C}-----BEGIN PRIVATE KEY-----\n")),
+        Err(CaRefusal::PrivateKey)
+    );
+    // Junk after, before or between the certificates.
+    for junk in ["set mqtt.password x", "get mqtt.ca", "#", "x"] {
+        assert_eq!(ok(&format!("{C}{junk}\n")), Err(CaRefusal::Stray), "{junk}");
+        assert_eq!(ok(&format!("{junk}\n{C}")), Err(CaRefusal::Stray), "{junk}");
+        assert_eq!(
+            ok(&format!("{C}{junk}\n{C}")),
+            Err(CaRefusal::Stray),
+            "{junk}"
+        );
+    }
+    // No certificate, an unterminated one, a bad line inside, another PEM type.
+    for bad in [
+        "",
+        "\n\n",
+        "hello",
+        "-----BEGIN CERTIFICATE-----\nMIIB\n",
+        "-----BEGIN CERTIFICATE-----\nMII B\n-----END CERTIFICATE-----\n",
+        "-----BEGIN CERTIFICATE-----\nset x\n-----END CERTIFICATE-----\n",
+        "-----BEGIN CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n",
+        "-----END CERTIFICATE-----\n",
+    ] {
+        assert!(
+            matches!(ok(bad), Err(CaRefusal::NotPem | CaRefusal::Stray)),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(ok("hello"), Err(CaRefusal::NotPem));
+    assert_eq!(
+        ok("-----BEGIN CERTIFICATE-----\nMIIB\n"),
+        Err(CaRefusal::NotPem)
+    );
+    assert_eq!(
+        format!("{}", CaRefusal::Stray),
+        "ERR mqtt.ca: text outside the certificate, CA cleared"
+    );
 }

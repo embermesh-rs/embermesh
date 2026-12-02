@@ -151,9 +151,14 @@ pub trait UplinkHook {
     fn ca_pasting(&self) -> bool {
         false
     }
-    /// One local console line of a CA paste; the empty line ends it and writes the reply.
-    /// The default takes nothing.
+    /// One local console line of a CA paste; the empty line ends it and writes the reply, and
+    /// the line [`CA_PASTE_ABORT`] aborts it. The default takes nothing.
     fn ca_paste_line(&mut self, _line: &[u8], _reply: &mut HString<CLI_REPLY_MAX>) -> CliOutcome {
+        CliOutcome::NotMine
+    }
+    /// Aborts a CA paste (ESC or Ctrl-C on the local console) and writes the reply. The
+    /// default has no paste to abort.
+    fn ca_paste_abort(&mut self, _reply: &mut HString<CLI_REPLY_MAX>) -> CliOutcome {
         CliOutcome::NotMine
     }
     /// A received frame as the radio delivered it.
@@ -431,8 +436,9 @@ pub fn zc_packet_hash(pkt: &Packet) -> [u8; MAX_HASH_SIZE] {
     out
 }
 
-/// `get uplink.heap`: `> internal=<free> min=<lowest free seen> psram=<free>` in bytes, or
-/// `> unknown` before the network side has measured it.
+/// `get uplink.heap`: `> internal=<free> min=<lowest sampled free> psram=<free>` in bytes (the
+/// network side samples every 250 ms, so `min` can miss a shorter dip), or `> unknown` before
+/// the network side has measured it.
 fn write_heap(r: &mut HString<CLI_REPLY_MAX>, h: Option<HeapStats>) {
     let _ = match h {
         Some(h) => write!(
@@ -461,8 +467,11 @@ pub enum CaRefusal {
     TooLarge,
     /// It holds a private key (pasted by mistake).
     PrivateKey,
-    /// It holds no PEM certificate.
+    /// It holds no PEM certificate, or a certificate block is not well formed (a line inside
+    /// it that is not base64, or no END line).
     NotPem,
+    /// It holds text outside the certificate blocks (a command typed into the paste, say).
+    Stray,
 }
 
 impl fmt::Display for CaRefusal {
@@ -474,27 +483,64 @@ impl fmt::Display for CaRefusal {
                 f.write_str("ERR mqtt.ca: that is a private key, refused, CA cleared")
             }
             Self::NotPem => f.write_str("ERR mqtt.ca: no PEM certificate, CA cleared"),
+            Self::Stray => f.write_str("ERR mqtt.ca: text outside the certificate, CA cleared"),
         }
     }
 }
 
-/// Checks a pasted CA: at most [`CA_MAX`] bytes (`overflow` says the paste did not fit), a PEM
-/// certificate, and no private key.
+/// The line a paste ends with to abort it (ESC or Ctrl-C do the same on the console).
+pub const CA_PASTE_ABORT: &[u8] = b"abort";
+
+/// The reply to an aborted paste: the paste had already cleared the CA.
+pub const CA_ABORTED: &str = "mqtt.ca paste aborted, CA cleared";
+
+/// Checks a pasted CA: at most [`CA_MAX`] bytes (`overflow` says the paste did not fit), no
+/// private key, and nothing but PEM certificates: one or more
+/// `-----BEGIN CERTIFICATE-----` ... `-----END CERTIFICATE-----` blocks of base64 lines, with
+/// only blank lines between and around them. Spaces and tabs at either end of a line are
+/// ignored.
 ///
 /// # Errors
 ///
-/// The [`CaRefusal`] that applies.
+/// The [`CaRefusal`] that applies: [`TooLarge`](CaRefusal::TooLarge), then
+/// [`PrivateKey`](CaRefusal::PrivateKey), then [`NotPem`](CaRefusal::NotPem) (no complete
+/// certificate, or a bad line inside one), then [`Stray`](CaRefusal::Stray).
 pub fn check_ca_paste(ca: &[u8], overflow: bool) -> Result<(), CaRefusal> {
     const PEM_BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
     const PEM_END: &[u8] = b"-----END CERTIFICATE-----";
     const PEM_PRIVATE: &[u8] = b"PRIVATE KEY";
-    let has = |needle: &[u8]| ca.windows(needle.len()).any(|w| w == needle);
     if overflow {
-        Err(CaRefusal::TooLarge)
-    } else if has(PEM_PRIVATE) {
-        Err(CaRefusal::PrivateKey)
-    } else if !(has(PEM_BEGIN) && has(PEM_END)) {
+        return Err(CaRefusal::TooLarge);
+    }
+    if ca.windows(PEM_PRIVATE.len()).any(|w| w == PEM_PRIVATE) {
+        return Err(CaRefusal::PrivateKey);
+    }
+    let is_b64 = |l: &[u8]| {
+        l.iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    };
+    let mut inside = false;
+    let mut certs = 0usize;
+    let mut stray = false;
+    for line in ca.split(|&b| b == b'\n') {
+        let line = line.trim_ascii();
+        if inside {
+            if line == PEM_END {
+                inside = false;
+                certs += 1;
+            } else if !is_b64(line) {
+                return Err(CaRefusal::NotPem);
+            }
+        } else if line == PEM_BEGIN {
+            inside = true;
+        } else if !line.is_empty() {
+            stray = true;
+        }
+    }
+    if inside || certs == 0 {
         Err(CaRefusal::NotPem)
+    } else if stray {
+        Err(CaRefusal::Stray)
     } else {
         Ok(())
     }
@@ -674,7 +720,7 @@ impl<U: UplinkPort> UplinkAddon<U> {
     }
 
     /// Hands the current settings to the network side: the shared ones, the main broker
-    /// (always on) and the slots under the cap.
+    /// (on unless `mqtt0.enable off`) and the slots under the cap.
     pub fn reconfigure(&mut self, reconnect: Reconnect) {
         let mut common = UplinkCommon::BLANK;
         common.wifi_ssid = self.creds.wifi_ssid;
@@ -686,8 +732,8 @@ impl<U: UplinkPort> UplinkAddon<U> {
         let _ = common
             .key_user
             .push_str(core::str::from_utf8(&self.pub_hex).unwrap_or_default());
+        // The main broker's on/off switch is its extra settings' (`mqtt0.enable`).
         let mut b0 = broker0_from_creds(&self.creds, &self.brokers[0]);
-        b0.enabled = true;
         // Slot 0 holds the whole main broker for the call, then its extras again; `b0` and
         // `common` wipe themselves when they go.
         core::mem::swap(&mut self.brokers[0], &mut b0);
@@ -956,7 +1002,9 @@ impl<U: UplinkPort> UplinkAddon<U> {
                 self.wipe_ca();
                 self.pasting = true;
                 self.paste_overflow = false;
-                let _ = reply.push_str("mqtt.ca: paste the PEM certificate, then an empty line");
+                let _ = reply.push_str(
+                    "mqtt.ca: paste the PEM certificate, then an empty line (ESC aborts)",
+                );
                 CliOutcome::Done { save: false }
             }
             b"clear" => {
@@ -1186,10 +1234,13 @@ impl<U: UplinkPort> UplinkHook for UplinkAddon<U> {
     }
 
     /// A line of the PEM text; the empty line checks the paste, keeps it (saved, applied at the
-    /// next boot) or clears the CA, and replies.
+    /// next boot) or clears the CA, and replies. The line [`CA_PASTE_ABORT`] aborts.
     fn ca_paste_line(&mut self, line: &[u8], reply: &mut HString<CLI_REPLY_MAX>) -> CliOutcome {
         if !self.pasting {
             return CliOutcome::NotMine;
+        }
+        if line.trim_ascii() == CA_PASTE_ABORT {
+            return self.ca_paste_abort(reply);
         }
         if !line.is_empty() {
             if self.ca.extend_from_slice(line).is_err() || self.ca.push(b'\n').is_err() {
@@ -1214,6 +1265,21 @@ impl<U: UplinkPort> UplinkHook for UplinkAddon<U> {
         }
         self.ca_dirty = true;
         self.reboot_required = true;
+        CliOutcome::Done { save: true }
+    }
+
+    /// Ends the paste with no CA (`set mqtt.ca begin` cleared it), saved and applied at the
+    /// next boot.
+    fn ca_paste_abort(&mut self, reply: &mut HString<CLI_REPLY_MAX>) -> CliOutcome {
+        if !self.pasting {
+            return CliOutcome::NotMine;
+        }
+        self.pasting = false;
+        self.paste_overflow = false;
+        self.wipe_ca();
+        self.ca_dirty = true;
+        self.reboot_required = true;
+        let _ = reply.push_str(CA_ABORTED);
         CliOutcome::Done { save: true }
     }
 

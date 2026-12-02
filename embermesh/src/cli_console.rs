@@ -8,6 +8,15 @@
 //!
 //! The line buffer of ZephCore is `CLI_LINE_BUF_SIZE` = 256 bytes, so a line holds up to 255
 //! characters; further characters are dropped without echo.
+//!
+//! Beyond ZephCore:
+//!
+//! * The value typed after a secret's `set` (see [`is_secret_entry`]) echoes as `*`, as on the
+//!   observer. ZephCore echoes it in clear.
+//! * While a CA paste runs ([`CliConsole::poll_input`] with `paste`), ESC or Ctrl-C aborts it,
+//!   and a CRLF or LFCR pair counts as one line end only once. In ZephCore's rule a terminator
+//!   right after a pair is the tail of another pair, so the lone CR a terminal sends after a
+//!   CRLF line never ends the empty line that closes the paste.
 
 use zeroize::Zeroize;
 
@@ -20,11 +29,66 @@ pub const CLI_LINE_BUF_SIZE: usize = 256;
 /// line holds up to 127 characters. The repeater's server console is [`CLI_LINE_BUF_SIZE`].
 pub const COMPANION_LINE_BUF_SIZE: usize = 128;
 
-/// Line editor over a [`Console`]: per-char echo, backspace, CRLF collapsing.
-#[derive(Debug)]
+/// Commands whose value is a secret: the console echoes `*` for each character typed after
+/// them. `set mqtt<N>.password ` is one too (see [`is_secret_entry`]).
+const SECRET_PREFIXES: [&[u8]; 4] = [
+    b"set wifi.psk ",
+    b"set mqtt.password ",
+    b"set uplink.wifi.psk ",
+    b"set uplink.mqtt.password ",
+];
+
+/// Whether the next character typed into `line` is part of a secret: the line so far starts
+/// (after leading spaces) with `set wifi.psk `, `set mqtt.password `, `set uplink.wifi.psk `,
+/// `set uplink.mqtt.password ` or `set mqtt<digits>.password `. The observer's console and
+/// [`CliConsole`] both mask with it.
+pub fn is_secret_entry(line: &[u8]) -> bool {
+    let line = line.trim_ascii_start();
+    if SECRET_PREFIXES.iter().any(|p| line.starts_with(p)) {
+        return true;
+    }
+    // `set mqtt<digits>.password `.
+    line.strip_prefix(b"set mqtt")
+        .map(|r| {
+            let digits = r.iter().take_while(|b| b.is_ascii_digit()).count();
+            digits > 0 && r[digits..].starts_with(b".password ")
+        })
+        .unwrap_or(false)
+}
+
+/// What [`CliConsole::poll_input`] found.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ConsoleInput<const N: usize> {
+    /// A finished line, without its terminator (possibly empty).
+    Line(heapless::Vec<u8, N>),
+    /// ESC or Ctrl-C during a paste; the line typed so far is wiped.
+    Abort,
+}
+
+impl<const N: usize> core::fmt::Debug for ConsoleInput<N> {
+    /// A line can hold a password: only its length is shown.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Line(l) => f.debug_struct("Line").field("len", &l.len()).finish(),
+            Self::Abort => f.write_str("Abort"),
+        }
+    }
+}
+
+/// Line editor over a [`Console`]: per-char echo (`*` for a secret), backspace, CRLF
+/// collapsing.
 pub struct CliConsole<const N: usize = CLI_LINE_BUF_SIZE> {
     buf: heapless::Vec<u8, N>,
     prev: u8,
+}
+
+impl<const N: usize> core::fmt::Debug for CliConsole<N> {
+    /// The line typed so far can hold a password: only its length is shown.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CliConsole")
+            .field("len", &self.buf.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<const N: usize> Drop for CliConsole<N> {
@@ -57,20 +121,40 @@ impl<const N: usize> CliConsole<N> {
     /// Per-char echo, backspace `"\b \b"`, CRLF/LFCR collapsed, blank lines dispatched.
     /// Returns one finished line (without terminator); call until `None`.
     pub fn poll_line(&mut self, io: &mut dyn Console) -> Option<heapless::Vec<u8, N>> {
+        match self.poll_input(io, false)? {
+            ConsoleInput::Line(l) => Some(l),
+            // Only a paste aborts.
+            ConsoleInput::Abort => None,
+        }
+    }
+
+    /// As [`poll_line`](Self::poll_line). With `paste` (a CA paste runs), ESC or Ctrl-C gives
+    /// [`ConsoleInput::Abort`], and a terminator right after a collapsed CRLF or LFCR pair ends
+    /// a line (the empty one that closes the paste) instead of being skipped as another tail.
+    pub fn poll_input(&mut self, io: &mut dyn Console, paste: bool) -> Option<ConsoleInput<N>> {
         let mut one = [0u8; 1];
         while io.read(&mut one) == 1 {
             let byte = one[0];
             let prev = self.prev;
             self.prev = byte;
             match byte {
+                0x03 | 0x1B if paste => {
+                    self.prev = 0;
+                    self.wipe();
+                    return Some(ConsoleInput::Abort);
+                }
                 b'\r' | b'\n' => {
                     // The tail of a CRLF/LFCR pair is skipped.
                     if (prev == b'\r' || prev == b'\n') && byte != prev {
+                        if paste {
+                            // A pair is one line end, once: the next terminator ends a line.
+                            self.prev = 0;
+                        }
                         continue;
                     }
                     let line = self.buf.clone();
                     self.wipe();
-                    return Some(line);
+                    return Some(ConsoleInput::Line(line));
                 }
                 0x7F | 0x08 => {
                     if let Some(last) = self.buf.last_mut() {
@@ -80,8 +164,13 @@ impl<const N: usize> CliConsole<N> {
                     }
                 }
                 _ => {
+                    let secret = is_secret_entry(&self.buf);
                     if self.buf.len() < N.saturating_sub(1) && self.buf.push(byte).is_ok() {
-                        io.write(&[byte]);
+                        io.write(if secret {
+                            b"*"
+                        } else {
+                            core::slice::from_ref(&byte)
+                        });
                     }
                 }
             }
@@ -107,6 +196,9 @@ pub fn finish_reply(io: &mut dyn Console, reply: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::format;
+    use std::vec::Vec;
+
     use super::*;
     use crate::testkit::BufConsole;
 
@@ -181,6 +273,123 @@ mod tests {
         feed(&mut io, b"a\rb\r");
         assert_eq!(&ed.poll_line(&mut io).unwrap()[..], b"a");
         assert_eq!(io.input.len(), 2);
+    }
+
+    #[test]
+    fn secret_values_echo_as_stars() {
+        for (typed, echo) in [
+            ("set uplink.wifi.psk ab c", "set uplink.wifi.psk ****"),
+            ("set uplink.mqtt.password pw", "set uplink.mqtt.password **"),
+            ("set mqtt.password pw", "set mqtt.password **"),
+            ("set mqtt3.password pw", "set mqtt3.password **"),
+            ("set wifi.psk pw", "set wifi.psk **"),
+            ("  set mqtt.password pw", "  set mqtt.password **"),
+            // Not secrets.
+            ("set uplink.mqtt.user pw", "set uplink.mqtt.user pw"),
+            ("set mqtt.passwordx pw", "set mqtt.passwordx pw"),
+            ("get uplink.mqtt.password", "get uplink.mqtt.password"),
+        ] {
+            let mut io = BufConsole::<512>::new();
+            let mut ed = CliConsole::<256>::new();
+            feed(&mut io, typed.as_bytes());
+            feed(&mut io, b"\r");
+            // The line itself keeps the real value.
+            assert_eq!(&ed.poll_line(&mut io).unwrap()[..], typed.as_bytes());
+            assert_eq!(io.output_str(), echo, "{typed}");
+        }
+    }
+
+    #[test]
+    fn backspace_inside_a_secret_still_erases() {
+        let mut io = BufConsole::<512>::new();
+        let mut ed = CliConsole::<256>::new();
+        feed(&mut io, b"set mqtt.password ab\x7Fc\r");
+        assert_eq!(&ed.poll_line(&mut io).unwrap()[..], b"set mqtt.password ac");
+        assert_eq!(io.output_str(), "set mqtt.password **\x08 \x08*");
+    }
+
+    #[test]
+    fn secret_entry_prefixes() {
+        assert!(is_secret_entry(b"set uplink.wifi.psk "));
+        assert!(is_secret_entry(b"set uplink.mqtt.password x"));
+        assert!(is_secret_entry(b"set mqtt12.password "));
+        assert!(!is_secret_entry(b"set uplink.wifi.psk"));
+        assert!(!is_secret_entry(b"set mqtt.password"));
+        assert!(!is_secret_entry(b"set mqttx.password "));
+        assert!(!is_secret_entry(b"set mqtt.password2 "));
+        assert!(!is_secret_entry(b""));
+    }
+
+    /// Feeds `s` in paste mode and collects what comes out until the input runs dry.
+    fn paste_all(s: &[u8]) -> Vec<ConsoleInput<256>> {
+        let mut io = BufConsole::<512>::new();
+        let mut ed = CliConsole::<256>::new();
+        feed(&mut io, s);
+        core::iter::from_fn(|| ed.poll_input(&mut io, true)).collect()
+    }
+
+    fn line(s: &str) -> ConsoleInput<256> {
+        ConsoleInput::Line(heapless::Vec::from_slice(s.as_bytes()).unwrap())
+    }
+
+    #[test]
+    fn crlf_then_a_lone_cr_ends_an_empty_line_while_pasting() {
+        // The hardware case: CRLF lines, then a lone CR for the closing empty line.
+        assert_eq!(paste_all(b"A\r\nB\r\n\r"), [line("A"), line("B"), line("")]);
+        // Outside a paste ZephCore's rule stands: the CR is another pair's tail.
+        let mut io = BufConsole::<512>::new();
+        let mut ed = CliConsole::<256>::new();
+        feed(&mut io, b"A\r\n\r");
+        assert_eq!(&ed.poll_line(&mut io).unwrap()[..], b"A");
+        assert!(ed.poll_line(&mut io).is_none());
+    }
+
+    #[test]
+    fn paste_line_endings_cr_lf_crlf_lfcr_and_mixed() {
+        let want = [line("A"), line("B"), line("")];
+        for input in [
+            &b"A\rB\r\r"[..],
+            b"A\nB\n\n",
+            b"A\r\nB\r\n\r\n",
+            b"A\n\rB\n\r\n\r",
+            b"A\r\nB\n\r\n",
+            b"A\nB\r\n\n",
+            b"A\rB\r\n\r",
+        ] {
+            assert_eq!(paste_all(input), want, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn crlf_split_across_polls_collapses_while_pasting() {
+        let mut io = BufConsole::<512>::new();
+        let mut ed = CliConsole::<256>::new();
+        feed(&mut io, b"A\r");
+        assert_eq!(ed.poll_input(&mut io, true), Some(line("A")));
+        assert_eq!(ed.poll_input(&mut io, true), None);
+        feed(&mut io, b"\n\r");
+        assert_eq!(ed.poll_input(&mut io, true), Some(line("")));
+    }
+
+    #[test]
+    fn esc_and_ctrl_c_abort_a_paste_only() {
+        assert_eq!(paste_all(b"AB\x1bC\r"), [ConsoleInput::Abort, line("C")]);
+        assert_eq!(paste_all(b"\x03"), [ConsoleInput::Abort]);
+        // Outside a paste they are ordinary bytes.
+        let mut io = BufConsole::<512>::new();
+        let mut ed = CliConsole::<256>::new();
+        feed(&mut io, b"a\x1bb\r");
+        assert_eq!(&ed.poll_line(&mut io).unwrap()[..], b"a\x1bb");
+    }
+
+    #[test]
+    fn debug_hides_the_line() {
+        let mut io = BufConsole::<512>::new();
+        let mut ed = CliConsole::<256>::new();
+        feed(&mut io, b"set mqtt.password hunter2");
+        assert!(ed.poll_line(&mut io).is_none());
+        assert!(!format!("{ed:?}").contains("hunter2"));
+        assert_eq!(format!("{:?}", line("hunter2")), "Line { len: 7 }");
     }
 
     #[test]

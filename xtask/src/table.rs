@@ -412,7 +412,10 @@ const ESP_OTA_TARGET: u32 = 872;
 /// uplink add-on and its CLI, the network thread and the PSRAM heap add about 490 KiB. The
 /// add-on's blank is all zero, so the role static stays in `.bss` (it was in `.data`, about
 /// 33 KiB of flash, when the target was 1386 KiB). The uplink is off until `uplink.enable on`.
-const ESP_UPLINK_TARGET: u32 = 1360;
+/// Raised from 1360 to 1376 KiB with the console fixes (masked secrets, the CA paste's line ends,
+/// abort and certificate-only check, `mqtt0.enable`): measured 1358 to 1359 KiB, which left under
+/// 1 KiB for review fixes.
+const ESP_UPLINK_TARGET: u32 = 1376;
 /// Warn target (KiB) of the ESP32-S3 sensor and KISS modem (no WiFi): 298 to 434 KiB, the OTA
 /// boot check and confirmation (linked into every image) included.
 const ESP_TARGET: u32 = 436;

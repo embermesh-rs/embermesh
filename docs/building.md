@@ -132,7 +132,7 @@ ESP32-S3 images (15, built last):
 The `repeater` and `room_server` images carry WiFi OTA only (about 830 KiB, warn target 872 KiB). The
 `repeater_uplink` and `room_server_uplink` images are the same roles with the MQTT broker uplink
 (feature `wifi`: TLS, the WebSocket client, the PSRAM heap and a network thread), about 1.36 MiB,
-warn target 1360 KiB; the uplink stays off until `uplink.enable on`. They are built and OTA-updated like
+warn target 1376 KiB; the uplink stays off until `uplink.enable on`. They are built and OTA-updated like
 the plain images, but not released until they have passed the hardware tests and a 24 h soak
 (`UPLINK_RELEASED` in `xtask/src/table.rs`). A node can
 move between the two over the air: the `.ota`

@@ -11,8 +11,9 @@
 //!
 //! Beyond ZephCore: `set mqtt.tls 2` (TLS with the certificate checked against a stored CA),
 //! `set mqtt.ca begin|clear` and `get mqtt.ca`. After `set mqtt.ca begin` the lines that follow
-//! are the PEM text, up to an empty line (ESC or Ctrl-C aborts); while pasting, a CRLF pair
-//! counts as one line end. A pasted private key is refused.
+//! are the PEM text, up to an empty line (ESC, Ctrl-C or the line `abort` aborts); while
+//! pasting, a CRLF pair counts as one line end. A pasted private key, or text outside the
+//! certificate blocks, is refused.
 //! The banner's title says EmberMesh.
 //!
 //! Also beyond ZephCore: `start ota` and `stop ota` open and close the firmware upload page on
@@ -32,11 +33,14 @@ use zeroize::Zeroize;
 use super::{ObserverRole, modem_of};
 use crate::cli::OtaReply;
 use crate::cli::util::{atof, atoi, c_str, write_fixed};
+pub(super) use crate::cli_console::is_secret_entry;
 use crate::effects::{RebootKind, SaveMask};
 use crate::link::Console;
 use crate::prefs::{RADIO_BW_MIN_KHZ, cstr_bytes};
 use crate::role::{Slot, Sys};
-use crate::uplink::addon::{CLI_REPLY_MAX, CliOutcome, UplinkHook, check_ca_paste};
+use crate::uplink::addon::{
+    CA_ABORTED, CA_PASTE_ABORT, CLI_REPLY_MAX, CliOutcome, UplinkHook, check_ca_paste,
+};
 use crate::uplink::broker_cli::{BROKER_HELP, Sender};
 use crate::uplink::{ObserverCreds, Reconnect, UplinkPort};
 
@@ -230,24 +234,6 @@ impl ObsConsole {
     }
 }
 
-/// Commands whose value is a secret: the console echoes `*` for each character typed after
-/// them (ZephCore echoes the password itself). `set mqttN.password ` is one too.
-const SECRET_PREFIXES: [&[u8]; 2] = [b"set wifi.psk ", b"set mqtt.password "];
-
-/// Whether the next character typed into `line` is part of a secret.
-pub(super) fn is_secret_entry(line: &[u8]) -> bool {
-    if SECRET_PREFIXES.iter().any(|p| line.starts_with(p)) {
-        return true;
-    }
-    // `set mqtt<digits>.password `.
-    line.strip_prefix(b"set mqtt")
-        .map(|r| {
-            let digits = r.iter().take_while(|b| b.is_ascii_digit()).count();
-            digits > 0 && r[digits..].starts_with(b".password ")
-        })
-        .unwrap_or(false)
-}
-
 /// What a command asks the console to print after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Listing {
@@ -326,10 +312,7 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
             let n = match ev {
                 None => break,
                 Some(LineEvent::Abort) => {
-                    self.paste = CaPaste::NONE;
-                    self.core.addon.wipe_ca();
-                    self.out_save |= SaveMask::UPLINK;
-                    finish(&mut *sys.console, b"mqtt.ca paste aborted, CA cleared");
+                    self.abort_paste(sys);
                     continue;
                 }
                 Some(LineEvent::Line(n)) => n,
@@ -368,8 +351,21 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
         }
     }
 
-    /// One line of a CA paste; the empty line ends it.
+    /// Ends a CA paste with no CA (`set mqtt.ca begin` cleared it): ESC, Ctrl-C or the line
+    /// [`CA_PASTE_ABORT`].
+    fn abort_paste(&mut self, sys: &mut Sys<'_>) {
+        self.paste = CaPaste::NONE;
+        self.core.addon.wipe_ca();
+        self.out_save |= SaveMask::UPLINK;
+        finish(&mut *sys.console, CA_ABORTED.as_bytes());
+    }
+
+    /// One line of a CA paste; the empty line ends it, the line [`CA_PASTE_ABORT`] aborts it.
     fn paste_line(&mut self, line: &[u8], sys: &mut Sys<'_>) {
+        if line.trim_ascii() == CA_PASTE_ABORT {
+            self.abort_paste(sys);
+            return;
+        }
         if !line.is_empty() {
             let ca = self.core.addon.ca_mut();
             if ca.extend_from_slice(line).is_err() || ca.push(b'\n').is_err() {

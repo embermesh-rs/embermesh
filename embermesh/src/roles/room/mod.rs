@@ -41,7 +41,7 @@ pub use self::posts::{MAX_POST_TEXT_LEN, MAX_UNSYNCED_POSTS, PostInfo};
 use self::handler::JobKind;
 use self::host::Host;
 use crate::cli::{self, Role as CliRole};
-use crate::cli_console::{CliConsole, begin_reply, finish_reply};
+use crate::cli_console::{CliConsole, ConsoleInput, begin_reply, finish_reply};
 use crate::datastore::ServerStore;
 use crate::effects::{Effects, ModemConfig, RadioChange, RebootKind, SaveMask};
 use crate::ext::timesync::MeshTimeSync;
@@ -345,18 +345,31 @@ impl<R: Radio, A: UplinkHook> RoomServerRole<R, A> {
     }
 
     fn service_console(&mut self, sys: &mut Sys<'_>) {
-        while let Some(mut line) = self.console.poll_line(&mut *sys.console) {
+        loop {
+            let paste = server_uplink::pasting(&self.zc.inner().uplink);
+            let Some(input) = self.console.poll_input(&mut *sys.console, paste) else {
+                break;
+            };
             begin_reply(&mut *sys.console);
             let mut reply = String::<{ cli::LOCAL_REPLY_MAX }>::new();
-            let uptime = self.uptime_secs();
-            let fx = match self.uplink_command(&line, 0, &mut reply, sys) {
-                Some(fx) => fx,
-                None => {
-                    let mut host = Host::new(&mut self.mesh, &mut self.zc, sys, uptime, 0);
-                    cli::handle_bytes(&line, 0, &mut reply, &mut host)
+            let fx = match input {
+                ConsoleInput::Abort => {
+                    server_uplink::abort_paste(&mut self.zc.inner_mut().uplink, &mut reply)
+                        .unwrap_or(Effects::NONE)
+                }
+                ConsoleInput::Line(mut line) => {
+                    let uptime = self.uptime_secs();
+                    let fx = match self.uplink_command(&line, 0, &mut reply, sys) {
+                        Some(fx) => fx,
+                        None => {
+                            let mut host = Host::new(&mut self.mesh, &mut self.zc, sys, uptime, 0);
+                            cli::handle_bytes(&line, 0, &mut reply, &mut host)
+                        }
+                    };
+                    line.as_mut_slice().zeroize();
+                    fx
                 }
             };
-            line.as_mut_slice().zeroize();
             self.apply_fx(fx, sys);
             finish_reply(&mut *sys.console, &reply);
             wipe(reply);

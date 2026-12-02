@@ -4,7 +4,11 @@
 //!
 //! * `mqttN.<field>` for broker slot `N` (1 up to the board's limit): `enable`, `host`, `port`,
 //!   `transport`, `verify`, `auth`, `user`, `password`, `audience`, `path`, and `status`
-//!   (read only). `mqtt0.status` reads the state of the main broker.
+//!   (read only). `mqtt0.status` reads the state of the main broker, and `mqtt0.enable` turns
+//!   the main broker on or off on its own (it is on by default). That switch is kept with the
+//!   extra settings, which ZephCore ignores: ZephCore's own `uplink.enable` still turns the
+//!   whole uplink on or off on a forwarding node, and a node moved back to ZephCore uses its
+//!   main broker again.
 //! * `mqtt.transport`, `mqtt.auth`, `mqtt.audience`, `mqtt.path` and `mqtt.verify`: the
 //!   settings of the main broker (slot 0) that ZephCore's credential file has no room for (and
 //!   its certificate check, which is TLS byte 2). Its host, port, user, password and TLS byte
@@ -63,6 +67,7 @@ pub const BROKER_HELP: &[&str] = &[
     "get mqttN.<key>                    Any key above; a set password shows as ***",
     "get mqttN.status                   Connection state and queue overruns",
     "get mqtt0.status                   The same for the main broker",
+    "set mqtt0.enable    <on|off>       Main broker (default on)",
     "",
     "--- Main broker extras ---",
     "set mqtt.transport  <tcp|tls|ws|wss> tls and wss keep mqtt.tls 2 (CA check)",
@@ -133,7 +138,7 @@ pub struct BrokerKey {
     pub field: Field,
 }
 
-/// Parses a key: `mqtt.transport|auth|audience|path|verify` (slot 0), `mqtt0.status`, or
+/// Parses a key: `mqtt.transport|auth|audience|path|verify` (slot 0), `mqtt0.status|enable`, or
 /// `mqttN.<field>` with `N` a decimal number from 1 without leading zeros (a number too large
 /// to read counts as [`usize::MAX`]). `None` for every other key.
 pub fn parse_key(key: &str) -> Option<BrokerKey> {
@@ -151,7 +156,8 @@ pub fn parse_key(key: &str) -> Option<BrokerKey> {
         return None;
     }
     if num == "0" {
-        return (field == Field::Status).then_some(BrokerKey { slot: 0, field });
+        return matches!(field, Field::Status | Field::Enable)
+            .then_some(BrokerKey { slot: 0, field });
     }
     if num.starts_with('0') {
         return None;
@@ -466,7 +472,8 @@ fn set(
         Field::Enable => match parse_on_off(v) {
             Some(on) => {
                 b.enabled = on;
-                if on && b.port == 0 {
+                // The main broker's port is the credential file's.
+                if on && k.slot != 0 && b.port == 0 {
                     b.port = default_port(b.transport);
                 }
                 if !on {
@@ -666,6 +673,7 @@ mod tests {
         assert_eq!(parse_key("mqtt.audience"), k(0, Field::Audience));
         assert_eq!(parse_key("mqtt.path"), k(0, Field::Path));
         assert_eq!(parse_key("mqtt0.status"), k(0, Field::Status));
+        assert_eq!(parse_key("mqtt0.enable"), k(0, Field::Enable));
         // ZephCore's own keys and malformed ones are not these commands.
         for bad in [
             "mqtt.host",

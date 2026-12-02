@@ -161,7 +161,8 @@ the two in place. It is not released yet. Deliberate differences:
    `help brokers`.
 3. **`set mqtt.tls 2`** is TLS with the broker's certificate checked against a stored CA. Any other
    nonzero value is 1. New: `set mqtt.ca begin|clear` and `get mqtt.ca`.
-4. **Typed secrets echo as `*`** (`set wifi.psk`, `set mqtt.password`). ZephCore echoes them.
+4. **Typed secrets echo as `*`** (`set wifi.psk`, `set mqtt.password`, `set mqttN.password`).
+   ZephCore echoes them.
 5. **`set lat nan` and `set lon nan` are refused** with ZephCore's range text.
 6. **Numbers saturate at 32 bits** (`atoi`), and an out-of-range value is refused.
 7. **`set mqtt.iata` takes letters and digits only.** ZephCore accepts `/`, `+` and `#`, which
@@ -201,7 +202,9 @@ the two in place. It is not released yet. Deliberate differences:
     settings live in `/repeater/uplink_brokers`, which ZephCore ignores: after a move back to
     ZephCore the main broker keeps its host, login and plain or TLS connection. A broker file of a
     newer layout than the firmware knows is left alone, never overwritten. `set mqttN.password`
-    echoes as `*` and a set password reads back as `***`.
+    echoes as `*` and a set password reads back as `***`. `set mqtt0.enable off` turns the main
+    broker off while the others run (`on` by default); the switch is kept in that file, so
+    ZephCore, which ignores it, uses the main broker again after a move back.
 20. **Broker security.** A broker from 1 up that turns to `tls` or `wss` checks the certificate
     (`verify on`) unless `verify off` follows; the main broker keeps ZephCore's TLS byte (1: no
     check). Token login over plain TCP or WebSocket, or over TLS without the check, is allowed,
@@ -218,7 +221,14 @@ the two in place. It is not released yet. Deliberate differences:
     `{"status":"offline"}`; the MeshCore broker refuses a message without `origin_id` and drops
     the client.
 23. **`get uplink.heap`** (new, read only) shows `> internal=<free> min=<lowest> psram=<free>`
-    in bytes, sampled by the network side every 250 ms, or `> unknown` before it runs.
+    in bytes, sampled by the network side every 250 ms (`min` is the lowest sample since boot,
+    so a shorter dip can be missed), or `> unknown` before it runs. With the PSRAM, the TLS
+    sessions and broker buffers live there, so `internal` can stay the same for hours (and from
+    one boot to the next) while `psram` moves.
+24. **A CA paste takes only certificates.** Lines may end in CR, LF, CRLF or a mix; a CRLF pair
+    counts as one line end. ESC, Ctrl-C or the line `abort` aborts. Text outside the
+    `BEGIN CERTIFICATE`/`END CERTIFICATE` blocks (a command typed into the paste, say), or a
+    line inside one that is not base64, refuses the whole paste and clears the CA.
 
 TRACE packets are published with ZephCore's hash. It matches ZephCore and differs from upstream
 MeshCore's.
@@ -267,9 +277,12 @@ Deliberate differences:
    `set uplink.mqtt.host`, whose reply is unchanged) clears that broker's audience, so the next
    token names the new host. ZephCore's other `uplink.*` commands stay open to a remote admin.
 8. **A CA certificate**: `set mqtt.ca begin` on the local console takes a pasted PEM up to an
-   empty line (`set mqtt.ca clear`, `get mqtt.ca`), as on the observer, and `set mqtt.verify on`
-   (local console) turns on the main broker's certificate check (`mqtt.tls 2`). ZephCore's
-   `uplink.mqtt.tls` still takes only 0 or 1. Both apply at the next reboot.
+   empty line (`set mqtt.ca clear`, `get mqtt.ca`), as on the observer (item 24 there: line ends,
+   abort, certificates only), and `set mqtt.verify on` (local console) turns on the main broker's
+   certificate check (`mqtt.tls 2`). ZephCore's `uplink.mqtt.tls` still takes only 0 or 1. Both
+   apply at the next reboot. While a paste runs, a CRLF pair ends a line once: ZephCore's console
+   rule (a terminator right after a pair is another pair's tail) would swallow the lone CR that
+   closes a paste typed with CRLF lines. Outside a paste the console keeps ZephCore's rule.
 9. **Values are stored as the bytes received.** `set uplink.wifi.ssid` and the others store the
    value byte for byte, as ZephCore does (a WiFi name need not be UTF-8); `get` shows a value up
    to its first byte that is not UTF-8, where ZephCore prints it raw.
@@ -278,6 +291,13 @@ Deliberate differences:
 11. **The online status and the will carry `origin_id`, `get uplink.heap` is new, and a silent
     broker is pinged**, as on the observer (items 16, 22 and 23 there). ZephCore answers
     `get uplink.heap` with `unknown config: uplink.heap`.
+12. **Typed secrets echo as `*`** on the USB console: the value after `set uplink.wifi.psk `,
+    `set uplink.mqtt.password `, `set mqtt.password ` and `set mqttN.password `. ZephCore's
+    console echoes every character. The replies are unchanged.
+13. **`set mqtt0.enable off`** turns the main broker off while the other brokers run, as on the
+    observer (item 19 there). ZephCore's `uplink.enable` still turns the whole uplink on or off;
+    the main broker's switch lives in `/repeater/uplink_brokers`, which ZephCore ignores, so after
+    a move back to ZephCore the main broker is used again.
 
 ## Boards
 

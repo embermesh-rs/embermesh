@@ -99,6 +99,32 @@ pub(crate) fn command<A: UplinkHook, const N: usize>(
     Some(save_effects(save))
 }
 
+/// Whether a CA paste takes the local console's lines: the console editor then lets ESC or
+/// Ctrl-C abort it and counts a CRLF pair as one line end only once (see
+/// [`CliConsole::poll_input`](crate::cli_console::CliConsole::poll_input)).
+pub(crate) fn pasting<A: UplinkHook>(hook: &A) -> bool {
+    A::PRESENT && hook.ca_pasting()
+}
+
+/// Aborts a CA paste (ESC or Ctrl-C on the local console): the reply in `reply`, `None` when
+/// no paste runs.
+pub(crate) fn abort_paste<A: UplinkHook, const N: usize>(
+    hook: &mut A,
+    reply: &mut String<N>,
+) -> Option<Effects> {
+    if !A::PRESENT {
+        return None;
+    }
+    let mut text = String::<CLI_REPLY_MAX>::new();
+    let save = match hook.ca_paste_abort(&mut text) {
+        CliOutcome::NotMine => return None,
+        CliOutcome::Done { save } => save,
+    };
+    reply.clear();
+    push_cut(reply, text.as_str());
+    Some(save_effects(save))
+}
+
 /// Appends as much of `part` as fits in `reply`, cut at a character boundary.
 fn push_cut<const N: usize>(reply: &mut String<N>, part: &str) {
     let mut n = part.len().min(N - reply.len());

@@ -2231,3 +2231,42 @@ fn a_token_request_is_answered_from_the_trusted_clock() {
     .unwrap();
     assert_eq!(tok.as_deref(), Some(&want[..len]));
 }
+
+#[test]
+fn ca_paste_abort_line_crlf_then_cr_and_junk() {
+    let mut n = Node::new();
+    // The line `abort` aborts.
+    n.cmd("set mqtt.ca begin");
+    let out = n.type_bytes(b"-----BEGIN CERTIFICATE-----\rabort\r");
+    assert!(
+        out.ends_with("\r\n  -> mqtt.ca paste aborted, CA cleared\r\n\r\n"),
+        "{out:?}"
+    );
+    assert!(n.role.ca().is_empty());
+    // CRLF lines, then a lone CR for the empty line: the paste ends there and the next line is
+    // a command again.
+    let typed = format!(
+        "set mqtt.ca begin\r\n{}\rget mqtt.ca\r\n",
+        PEM.replace('\n', "\r\n")
+    );
+    let out = n.type_bytes(typed.as_bytes());
+    assert!(out.contains("(saved, reconnecting)"), "{out:?}");
+    assert_eq!(n.role.ca(), PEM.as_bytes());
+    assert!(
+        out.contains(&format!("get mqtt.ca\r\n  -> {} bytes\r\n", PEM.len())),
+        "{out:?}"
+    );
+    // A command typed into the paste is refused with the paste, never saved.
+    n.cmd("set mqtt.ca begin");
+    let typed = format!(
+        "{}\rset mqtt.password x\r\r",
+        PEM.trim_end().replace('\n', "\r")
+    );
+    let out = n.type_bytes(typed.as_bytes());
+    assert!(
+        out.ends_with("\r\n  -> ERR mqtt.ca: text outside the certificate, CA cleared\r\n\r\n"),
+        "{out:?}"
+    );
+    assert!(n.role.ca().is_empty());
+    assert!(n.store.get(CA_PATH).is_none());
+}

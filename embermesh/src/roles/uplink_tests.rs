@@ -592,7 +592,7 @@ fn a_ca_is_pasted_on_the_local_console() {
     assert_eq!(n.say("get mqtt.ca"), "(not set)");
     assert_eq!(
         n.say("set mqtt.ca begin"),
-        "mqtt.ca: paste the PEM certificate, then an empty line"
+        "mqtt.ca: paste the PEM certificate, then an empty line (ESC aborts)"
     );
     // The PEM lines are not commands, even one that looks like one.
     for line in [
@@ -652,4 +652,152 @@ impl Node<RepeaterRole<Rd>> {
             saved: SaveMask::NONE,
         }
     }
+}
+
+// ---- The console: masked secrets and the CA paste's line ends -----------------------------------
+
+impl<Ro: Role + Persist<Store> + RoleInfo> Node<Ro> {
+    /// Types raw bytes on the console, steps once and returns everything the console printed.
+    fn type_raw(&mut self, bytes: &[u8]) -> String {
+        self.rig.console.output.clear();
+        assert_eq!(self.rig.console.push_input(bytes), bytes.len());
+        self.step(self.t + 1);
+        self.rig.console.output_str().to_string()
+    }
+}
+
+const CA_PEM: &str =
+    "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIU\n-----END CERTIFICATE-----\n";
+
+fn secrets_echo_as_stars<Ro: WithUplink>(make: fn() -> Ro, is_room: bool) {
+    let mut n = Node::boot(make(), store_with(is_room, Some(&creds(true))));
+    for (line, reply) in [
+        (
+            "set uplink.wifi.psk hunter2",
+            "  -> OK - reboot to apply\r\n",
+        ),
+        (
+            "set uplink.mqtt.password hunter2",
+            "  -> OK - reboot to apply\r\n",
+        ),
+        // Not a key of these roles (ZephCore's reply quotes the line), but still masked as
+        // typed.
+        ("set mqtt.password hunter2", ""),
+        (
+            "set mqtt1.password hunter2",
+            "  -> mqtt1.password=*** (saved, reboot to apply)\r\n",
+        ),
+    ] {
+        let out = n.type_raw(std::format!("{line}\r").as_bytes());
+        let key = line.trim_end_matches("hunter2");
+        let (echo, rest) = out.split_once("\r\n").expect("echo line");
+        assert_eq!(echo, std::format!("{key}*******"), "{out:?}");
+        if !reply.is_empty() {
+            assert_eq!(rest, reply, "{line}: {out:?}");
+        }
+    }
+    assert_eq!(cstr_bytes(&n.d.role().hook().creds().wifi_psk), b"hunter2");
+    assert_eq!(
+        cstr_bytes(&n.d.role().hook().creds().mqtt_password),
+        b"hunter2"
+    );
+}
+
+#[test]
+fn repeater_secrets_echo_as_stars() {
+    secrets_echo_as_stars(repeater, false);
+}
+
+#[test]
+fn room_server_secrets_echo_as_stars() {
+    secrets_echo_as_stars(room, true);
+}
+
+/// The hardware case: CRLF lines, then a lone CR for the closing empty line, then a command.
+fn ca_paste_with_crlf_and_a_lone_cr<Ro: WithUplink>(make: fn() -> Ro, is_room: bool) {
+    let mut n = Node::boot(make(), store_with(is_room, Some(&creds(true))));
+    let typed = std::format!(
+        "set mqtt.ca begin\r\n{}\rset uplink.mqtt.password pw2\r\n",
+        CA_PEM.replace('\n', "\r\n")
+    );
+    let out = n.type_raw(typed.as_bytes());
+    let n_bytes = CA_PEM.len();
+    assert!(
+        out.contains(&std::format!(
+            "mqtt.ca={n_bytes} bytes (saved, reboot to apply)"
+        )),
+        "{out:?}"
+    );
+    // The command after the paste ran as a command, not as part of the CA.
+    assert_eq!(n.d.role().hook().ca(), CA_PEM.as_bytes());
+    assert_eq!(cstr_bytes(&n.d.role().hook().creds().mqtt_password), b"pw2");
+    assert!(!n.d.role().hook().ca_pasting());
+    // Each line ending: CR, LF, LFCR and mixed.
+    for (i, eol) in ["\r", "\n", "\n\r", "\r\n"].iter().enumerate() {
+        let body = CA_PEM.replace('\n', eol);
+        let close = if *eol == "\r\n" { "\n" } else { *eol };
+        let typed = std::format!("set mqtt.ca begin{eol}{body}{close}get mqtt.ca{eol}");
+        let out = n.type_raw(typed.as_bytes());
+        assert!(
+            out.contains(&std::format!("-> {n_bytes} bytes\r\n")),
+            "{i}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn repeater_ca_paste_ends_on_crlf_then_cr() {
+    ca_paste_with_crlf_and_a_lone_cr(repeater, false);
+}
+
+#[test]
+fn room_server_ca_paste_ends_on_crlf_then_cr() {
+    ca_paste_with_crlf_and_a_lone_cr(room, true);
+}
+
+fn ca_paste_aborts<Ro: WithUplink>(make: fn() -> Ro, is_room: bool) {
+    let mut n = Node::boot(make(), store_with(is_room, Some(&creds(true))));
+    for abort in [&b"\x1b"[..], b"\x03", b"\rabort\r"] {
+        n.saved = SaveMask::NONE;
+        let mut typed = b"set mqtt.ca begin\r-----BEGIN CERTIFICATE-----\rMIIB".to_vec();
+        typed.extend_from_slice(abort);
+        typed.extend_from_slice(b"get mqtt.ca\r");
+        let out = n.type_raw(&typed);
+        assert!(
+            out.contains("-> mqtt.ca paste aborted, CA cleared\r\n"),
+            "{abort:?}: {out:?}"
+        );
+        assert!(out.ends_with("-> (not set)\r\n"), "{abort:?}: {out:?}");
+        assert!(!n.d.role().hook().ca_pasting());
+        assert!(n.saved.contains(SaveMask::UPLINK));
+    }
+    // Outside a paste ESC is an ordinary byte.
+    let out = n.type_raw(b"\x1b\r");
+    assert!(!out.contains("aborted"), "{out:?}");
+}
+
+#[test]
+fn repeater_ca_paste_aborts() {
+    ca_paste_aborts(repeater, false);
+}
+
+#[test]
+fn room_server_ca_paste_aborts() {
+    ca_paste_aborts(room, true);
+}
+
+#[test]
+fn a_ca_paste_with_junk_is_refused_and_saves_nothing() {
+    let mut n = Node::boot(repeater(), store_with(false, Some(&creds(true))));
+    let typed = std::format!(
+        "set mqtt.ca begin\r{}set uplink.mqtt.password pw3\r\r",
+        CA_PEM.replace('\n', "\r")
+    );
+    let out = n.type_raw(typed.as_bytes());
+    assert!(
+        out.contains("ERR mqtt.ca: text outside the certificate, CA cleared"),
+        "{out:?}"
+    );
+    assert!(n.d.role().hook().ca().is_empty());
+    assert_eq!(n.say("get mqtt.ca"), "(not set)");
 }

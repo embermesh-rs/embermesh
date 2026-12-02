@@ -275,7 +275,7 @@ reconnect to the broker.
 | `set mqtt.host <hostname>` | `mqtt.host=<hostname> (reconnecting)` |
 | `set mqtt.port <1-65535>` | `mqtt.port=<n> (reconnecting)`, or `ERR port must be 1-65535` |
 | `set mqtt.tls <0\|1\|2>` | `mqtt.tls=<n> (reconnecting)`. 0 off, 1 TLS without a certificate check (default), 2 TLS checked against the CA. Any other nonzero value is stored as 1 **(EM: 2 is new)** |
-| `set mqtt.ca begin` | **(EM)** Clears the CA, then reads the PEM that follows, up to an empty line. ESC or Ctrl-C aborts. Replies `mqtt.ca=<n> bytes (saved, reconnecting)`, or `ERR mqtt.ca too large (max 4096 bytes), CA cleared`, `ERR mqtt.ca: that is a private key, refused, CA cleared`, `ERR mqtt.ca: no PEM certificate, CA cleared`, `mqtt.ca paste aborted, CA cleared` |
+| `set mqtt.ca begin` | **(EM)** Clears the CA, then reads the PEM that follows, up to an empty line (lines may end in CR, LF, CRLF or a mix). ESC, Ctrl-C or the line `abort` aborts. Only certificate blocks (`-----BEGIN CERTIFICATE-----` to `-----END CERTIFICATE-----`, base64 inside) and blank lines are taken. Replies `mqtt.ca=<n> bytes (saved, reconnecting)`, or `ERR mqtt.ca too large (max 4096 bytes), CA cleared`, `ERR mqtt.ca: that is a private key, refused, CA cleared`, `ERR mqtt.ca: no PEM certificate, CA cleared`, `ERR mqtt.ca: text outside the certificate, CA cleared`, `mqtt.ca paste aborted, CA cleared`. The same on the repeater and room server uplink images, with `(saved, reboot to apply)` |
 | `set mqtt.ca clear` | **(EM)** `mqtt.ca cleared (reconnecting)`. Any other argument: `ERR mqtt.ca: use begin or clear` |
 | `set mqtt.user <name>` | `mqtt.user=<name> (reconnecting)` |
 | `set mqtt.password <pass>` | `mqtt.password=*** (saved, reconnecting)`. Echoes `*` while typed **(EM)** |

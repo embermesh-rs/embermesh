@@ -130,10 +130,16 @@ set mqtt.ca begin
   -> mqtt.ca=<n> bytes (saved, reconnecting)
 ```
 
-- ESC or Ctrl-C during the paste aborts it and leaves no CA: `mqtt.ca paste aborted, CA cleared`.
+- Lines may end in CR, LF, CRLF or a mix; a CRLF pair counts as one line end, so the empty
+  line that ends the paste works from any terminal.
+- ESC, Ctrl-C or a line `abort` during the paste aborts it and leaves no CA:
+  `mqtt.ca paste aborted, CA cleared`.
 - The CA is limited to 4096 bytes. A larger one is refused and the CA cleared.
 - A paste that contains `PRIVATE KEY` is refused, never stored, and the CA cleared. A paste with no
-  certificate is refused the same way.
+  certificate, or a line inside a certificate that is not base64, is refused the same way.
+- Only certificate blocks (`-----BEGIN CERTIFICATE-----` to `-----END CERTIFICATE-----`) and blank
+  lines are taken. Any other text (a command typed into the paste by mistake, say) refuses the
+  whole paste: `ERR mqtt.ca: text outside the certificate, CA cleared`.
 - `get mqtt.ca` shows `(not set)` or the size in bytes. `set mqtt.ca clear` removes it.
 - The CA is a certificate, not a secret. It is kept in `/repeater/obs_ca.pem`, and is written only
   when it changes.
@@ -147,6 +153,11 @@ Then `set mqtt.tls 2`.
 `_uplink` images have the same commands; there they apply at the next reboot, and their CA is
 pasted the same way on the local console (`set mqtt.ca begin`, then `set mqtt.verify on` for the
 main broker).
+
+`set mqtt0.enable off` turns the main broker off while the others keep running (`on` is the
+default; `get mqtt0.enable` reads it). The switch is kept in `/repeater/uplink_brokers`, which
+ZephCore ignores, so a node moved back to ZephCore uses its main broker again. On the repeater and
+room server, ZephCore's `uplink.enable` still turns the whole uplink on or off.
 
 A broker can log in with a token instead of a password (`set mqttN.auth token`, or
 `set mqtt.auth token` for the main one). The token is signed with the node's identity key, names
@@ -282,8 +293,11 @@ the clock, the observer sends no self-advert and no token.
 - **Presence.** The online status and the will are `{"status":"online","origin_id":"<key>"}` and
   `{"status":"offline","origin_id":"<key>"}`: the MeshCore broker refuses a message without
   `origin_id`.
-- **Heap.** `get uplink.heap` shows the internal RAM free now and at its lowest so far, and the
-  PSRAM free, in bytes (sampled every 250 ms while the uplink runs).
+- **Heap.** `get uplink.heap` shows the internal RAM free now (`internal`), the lowest of those
+  samples so far (`min`), and the PSRAM free (`psram`), in bytes, sampled every 250 ms while the
+  uplink runs. `min` is the lowest sampled value, so a dip shorter than 250 ms can be missed. With
+  the PSRAM, the TLS sessions and broker buffers live there, so `internal` can stay the same for
+  hours (and from one boot to the next) while `psram` moves.
 - **Limits.** Connect (name lookup, TCP and TLS) 30 seconds, TLS handshake 12 seconds, CONNACK
   5 seconds, each write 10 seconds, PINGRESP 30 seconds. A PINGREQ goes out 45 seconds after the
   last packet sent, or 45 seconds after the last packet received, even while the node publishes;
