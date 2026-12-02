@@ -33,9 +33,8 @@ use embassy_sync::waitqueue::{MultiWakerRegistration, WakerRegistration};
 use embassy_time::{Duration, with_timeout};
 use embermesh::role::MeshEvent;
 use embermesh::uplink::{
-    Auth, BrokerCfg, CA_MAX, LinkState, MAX_BROKERS, PUB_PAYLOAD_MAX, Reconnect, SlotState,
-    SntpSample, TARGETS_ALL, TOKEN_MAX, TopicKind, UplinkCommon, UplinkConfig, UplinkNews,
-    UplinkPort, broker0_from_creds,
+    BrokerCfg, CA_MAX, LinkState, MAX_BROKERS, PUB_PAYLOAD_MAX, Reconnect, SlotState, SntpSample,
+    TARGETS_ALL, TOKEN_MAX, TopicKind, UplinkCommon, UplinkNews, UplinkPort,
 };
 use heapless::{String as HString, Vec as HVec};
 use zeroize::Zeroize;
@@ -159,7 +158,8 @@ pub struct UplinkShared {
     handshake: AsyncMutex<Cs, HVec<u8, CA_MAX>>,
     /// Token requests take turns here.
     token_turn: AsyncMutex<Cs, ()>,
-    dropped: [AtomicU32; MAX_BROKERS],
+    /// Queue overruns per slot.
+    overruns: [AtomicU32; MAX_BROKERS],
     wifi_ready: AtomicBool,
 }
 
@@ -183,6 +183,19 @@ fn copy_str<const N: usize>(d: &mut HString<N>, s: &HString<N>) {
 fn copy_common(d: &mut UplinkCommon, s: &UplinkCommon) {
     d.wifi_ssid = s.wifi_ssid;
     d.wifi_psk = s.wifi_psk;
+    copy_topics(d, s);
+}
+
+/// As [`copy_common`], without the WiFi settings: what a broker session needs. The WiFi
+/// fields of `d` are wiped.
+fn copy_session(d: &mut UplinkCommon, s: &UplinkCommon) {
+    d.wifi_ssid.zeroize();
+    d.wifi_psk.zeroize();
+    copy_topics(d, s);
+}
+
+/// The topics, the client id and the key user.
+fn copy_topics(d: &mut UplinkCommon, s: &UplinkCommon) {
     copy_str(&mut d.packets_topic, &s.packets_topic);
     copy_str(&mut d.status_topic, &s.status_topic);
     copy_str(&mut d.client_id, &s.client_id);
@@ -210,19 +223,6 @@ fn copy_broker(d: &mut BrokerCfg, s: &BrokerCfg) {
     d.password = s.password;
     d.audience = s.audience;
     d.ws_path = s.ws_path;
-}
-
-fn same_broker(a: &BrokerCfg, b: &BrokerCfg) -> bool {
-    a.enabled == b.enabled
-        && a.transport == b.transport
-        && a.verify_ca == b.verify_ca
-        && a.auth == b.auth
-        && a.port == b.port
-        && a.host == b.host
-        && a.user == b.user
-        && a.password == b.password
-        && a.audience == b.audience
-        && a.ws_path == b.ws_path
 }
 
 /// The next generation number: never 0, which means "never configured".
@@ -278,7 +278,7 @@ impl UplinkShared {
             bus: PubSubChannel::new(),
             handshake: AsyncMutex::new(HVec::new()),
             token_turn: AsyncMutex::new(()),
-            dropped: [const { AtomicU32::new(0) }; MAX_BROKERS],
+            overruns: [const { AtomicU32::new(0) }; MAX_BROKERS],
             wifi_ready: AtomicBool::new(false),
         }
     }
@@ -300,34 +300,6 @@ impl UplinkShared {
     ///
     /// A slot turned on or off reconnects (or stops) whatever `reconnect` says.
     pub fn configure(&self, common: &UplinkCommon, brokers: &[BrokerCfg], reconnect: Reconnect) {
-        self.apply(common, brokers, reconnect, false);
-    }
-
-    /// The single-broker configuration of the observer: slot 0 is its broker (password
-    /// login, plain or TLS as its TLS byte says); the other slots are left alone.
-    /// [`Reconnect::Mqtt`] reconnects slot 0 even when nothing changed.
-    pub fn configure_single(&self, cfg: &UplinkConfig, reconnect: Reconnect) {
-        let mut common = UplinkCommon::BLANK;
-        common.wifi_ssid = cfg.creds.wifi_ssid;
-        common.wifi_psk = cfg.creds.wifi_psk;
-        copy_str(&mut common.packets_topic, &cfg.packets_topic);
-        copy_str(&mut common.status_topic, &cfg.status_topic);
-        copy_str(&mut common.client_id, &cfg.client_id);
-        let mut ext = BrokerCfg::BLANK;
-        ext.enabled = true;
-        ext.auth = Auth::Password;
-        let b0 = broker0_from_creds(&cfg.creds, &ext);
-        // `common`, `ext` and `b0` wipe themselves when they go.
-        self.apply(&common, core::slice::from_ref(&b0), reconnect, true);
-    }
-
-    fn apply(
-        &self,
-        common: &UplinkCommon,
-        brokers: &[BrokerCfg],
-        reconnect: Reconnect,
-        force: bool,
-    ) {
         self.with(|s| {
             let mut shared_changed = !same_common(&s.common, common);
             if reconnect != Reconnect::None {
@@ -340,7 +312,7 @@ impl UplinkShared {
                 // Turning a slot on or off always takes effect at once.
                 let toggled = given.is_some_and(|b| b.enabled != stored.enabled);
                 let changed = given.is_some_and(|b| {
-                    let c = !same_broker(stored, b);
+                    let c = stored != b;
                     copy_broker(stored, b);
                     c
                 });
@@ -349,7 +321,7 @@ impl UplinkShared {
                     _ if !configured => given.is_some(),
                     _ if toggled => true,
                     Reconnect::None => false,
-                    Reconnect::Mqtt => changed || shared_changed || (force && given.is_some()),
+                    Reconnect::Mqtt => changed || shared_changed,
                     Reconnect::Wifi => true,
                 };
                 if go {
@@ -382,22 +354,24 @@ impl UplinkShared {
         });
     }
 
-    /// Copies the shared settings and the settings of `slot` and returns the slot's
-    /// generation (0 means never configured). A slot out of range returns 0 and leaves both
-    /// untouched.
+    /// Copies what a broker session needs (the shared settings but WiFi, whose fields come
+    /// back wiped: a session holds no copy of the WiFi password) and the settings of `slot`,
+    /// and returns the slot's generation (0 means never configured). A slot out of range
+    /// returns 0 and leaves both untouched.
     pub fn snapshot(&self, slot: usize, common: &mut UplinkCommon, cfg: &mut BrokerCfg) -> u32 {
         if slot >= MAX_BROKERS {
             return 0;
         }
         self.with(|s| {
-            copy_common(common, &s.common);
+            copy_session(common, &s.common);
             copy_broker(cfg, &s.brokers[slot]);
             s.slot_gen[slot]
         })
     }
 
     /// Copies the shared settings (WiFi, topics) and returns the configuration generation
-    /// (0 means never configured).
+    /// (0 means never configured). The WiFi task's view; a broker session takes
+    /// [`snapshot`](Self::snapshot).
     pub fn snapshot_common(&self, common: &mut UplinkCommon) -> u32 {
         self.with(|s| {
             copy_common(common, &s.common);
@@ -490,7 +464,7 @@ impl UplinkShared {
 
     /// Queues a message for the slots in `targets`; never blocks. The message is stored once
     /// for every slot. A slot that has fallen [`PUB_QUEUE_LEN`] messages behind loses its
-    /// oldest (counted in [`dropped`](Self::dropped)). With no slot reading, the message is
+    /// oldest (counted in [`overruns`](Self::overruns)). With no slot reading, the message is
     /// discarded. `false` only if the payload is over [`PUB_PAYLOAD_MAX`].
     pub fn publish(&self, targets: u8, topic: TopicKind, payload: &[u8]) -> bool {
         let Ok(len) = u16::try_from(payload.len()) else {
@@ -515,9 +489,9 @@ impl UplinkShared {
         self.bus.len()
     }
 
-    /// Adds `n` to the messages `slot` lost by falling behind.
-    pub fn count_dropped(&self, slot: usize, n: u64) {
-        if let Some(d) = self.dropped.get(slot) {
+    /// Adds `n` to the queue overruns of `slot`: messages it lost by falling behind.
+    pub fn count_overruns(&self, slot: usize, n: u64) {
+        if let Some(d) = self.overruns.get(slot) {
             let n = u32::try_from(n).unwrap_or(u32::MAX);
             // Only the slot's own session counts, so a load and a store do not race.
             d.store(
@@ -527,10 +501,11 @@ impl UplinkShared {
         }
     }
 
-    /// How many messages `slot` lost because it fell behind (0 out of range). Counted from
-    /// the queue's lag reports, which include messages that were not for the slot.
-    pub fn dropped(&self, slot: usize) -> u32 {
-        self.dropped
+    /// The queue overruns of `slot`: messages it lost because it fell a whole queue
+    /// ([`PUB_QUEUE_LEN`]) behind (0 out of range). Counted from the queue's lag reports,
+    /// which include messages that were not for the slot.
+    pub fn overruns(&self, slot: usize) -> u32 {
+        self.overruns
             .get(slot)
             .map_or(0, |d| d.load(Ordering::Relaxed))
     }
@@ -709,9 +684,9 @@ impl UplinkPort for StaticUplink {
         UPLINK.take_news()
     }
 
-    /// See [`UplinkShared::dropped`].
-    fn dropped(&self, slot: usize) -> u32 {
-        UPLINK.dropped(slot)
+    /// See [`UplinkShared::overruns`].
+    fn overruns(&self, slot: usize) -> u32 {
+        UPLINK.overruns(slot)
     }
 }
 

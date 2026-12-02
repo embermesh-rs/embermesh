@@ -198,19 +198,6 @@ pub enum Reconnect {
     Wifi,
 }
 
-/// What the network side needs to run a session.
-#[derive(Clone, Debug, Zeroize)]
-pub struct UplinkConfig {
-    /// The credentials.
-    pub creds: ObserverCreds,
-    /// `meshcore/{iata|XXX}/{PUBKEY64}/packets`.
-    pub packets_topic: HString<TOPIC_MAX>,
-    /// `meshcore/{iata|XXX}/{PUBKEY64}/status`.
-    pub status_topic: HString<TOPIC_MAX>,
-    /// The MQTT client id: the node name when the configuration was built.
-    pub client_id: HString<32>,
-}
-
 /// What the network side reports about the link.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LinkState {
@@ -237,6 +224,54 @@ pub const BROKERS_PATH: &str = "/repeater/uplink_brokers";
 pub const TOKEN_MAX: usize = 512;
 /// How long a token stays valid, in seconds.
 pub const TOKEN_TTL_S: u32 = 3600;
+/// The earliest token issue time (UNIX seconds, 2026-03-01): an earlier clock has not been set.
+/// The same floor as the retained clock's.
+pub const TOKEN_MIN_IAT: u32 = 1_772_323_200;
+/// How far past the firmware build a token issue time may lie (730 days, the ceiling of the
+/// mesh time sync's bootstrap step): a later clock is wrong, and a token signed with it would
+/// stay valid until then.
+pub const TOKEN_MAX_AHEAD_SECS: u32 = 730 * 24 * 3600;
+
+/// Whether `t` is at most [`TOKEN_MAX_AHEAD_SECS`] after the firmware build at `build_epoch`:
+/// the ceiling of a clock the node signs with (login tokens and the self-advert). A retained
+/// clock past it is not trusted for signing; its floor is the platform's (the retained clock
+/// is only kept from 2026-03 on).
+pub const fn below_sign_ceiling(t: u32, build_epoch: u32) -> bool {
+    t <= build_epoch.saturating_add(TOKEN_MAX_AHEAD_SECS)
+}
+
+/// Whether `iat` may be a token's issue time for firmware built at `build_epoch`: from
+/// [`TOKEN_MIN_IAT`] to [`TOKEN_MAX_AHEAD_SECS`] after the build.
+pub const fn token_time_ok(iat: u32, build_epoch: u32) -> bool {
+    iat >= TOKEN_MIN_IAT && below_sign_ceiling(iat, build_epoch)
+}
+
+/// How far a network time reading may move the time the node signs with from its current
+/// trusted time without corroboration: 24 hours.
+pub const NET_STEP_TRUST_SECS: u32 = 24 * 3600;
+
+/// Whether a network time reading `t` may become the time the node signs with (login tokens and
+/// the self-advert). It must be a plausible token time ([`token_time_ok`]). With no trusted
+/// time yet (`trusted_now` is `None`) that is enough; otherwise it must lie within
+/// [`NET_STEP_TRUST_SECS`] of `trusted_now`, or `corroborated` (asked only then; the mesh time
+/// sync's consensus) must agree with it. A forged or broken time server can then move the wall
+/// clock, as ZephCore lets it, but not far what the node signs.
+pub fn net_time_signable(
+    t: u32,
+    build_epoch: u32,
+    trusted_now: Option<u32>,
+    corroborated: impl FnOnce() -> bool,
+) -> bool {
+    if !token_time_ok(t, build_epoch) {
+        return false;
+    }
+    match trusted_now {
+        None => true,
+        Some(cur) if cur.abs_diff(t) <= NET_STEP_TRUST_SECS => true,
+        Some(_) => corroborated(),
+    }
+}
+
 /// The target mask that addresses every broker slot.
 pub const TARGETS_ALL: u8 = (1u16 << MAX_BROKERS).wrapping_sub(1) as u8;
 
@@ -305,7 +340,7 @@ impl Auth {
 
 /// One broker. Text fields are NUL padded like [`ObserverCreds`]; an empty `audience` means
 /// "use the host".
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct BrokerCfg {
     /// The slot is in use.
     pub enabled: bool,
@@ -362,6 +397,15 @@ impl BrokerCfg {
     }
 }
 
+impl BrokerCfg {
+    /// Whether the slot logs in with a token over a link that does not prove the broker's
+    /// identity: plain TCP or WebSocket, or TLS without the certificate check. Whoever sits on
+    /// the path (or poses as the broker) can then reuse the token until it expires.
+    pub const fn token_exposed(&self) -> bool {
+        matches!(self.auth, Auth::Token) && !(self.transport.is_tls() && self.verify_ca)
+    }
+}
+
 impl Default for BrokerCfg {
     fn default() -> Self {
         Self::BLANK
@@ -409,6 +453,32 @@ const REC_PATH: usize = REC_AUD + 64;
 const FLAG_ENABLED: u8 = 1;
 const FLAG_VERIFY: u8 = 2;
 
+/// What the header of a broker file says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrokersHeader {
+    /// Too short or a wrong magic: not a broker file (a save replaces it).
+    Foreign,
+    /// A broker file of a layout version this firmware does not know (a newer firmware wrote
+    /// it): kept as it is, never overwritten.
+    UnknownVersion(u8),
+    /// A broker file of this many records, cut to [`MAX_BROKERS`].
+    Records(usize),
+}
+
+/// Reads the header at the start of `b`.
+pub fn brokers_header_kind(b: &[u8]) -> BrokersHeader {
+    let Some(h) = b.get(..BROKERS_HEADER_LEN) else {
+        return BrokersHeader::Foreign;
+    };
+    if h[..4] != BROKERS_MAGIC {
+        return BrokersHeader::Foreign;
+    }
+    if h[4] != BROKERS_VERSION {
+        return BrokersHeader::UnknownVersion(h[4]);
+    }
+    BrokersHeader::Records(usize::from(h[5]).min(MAX_BROKERS))
+}
+
 /// Reads the broker file `b` into `out` and returns how many records were read; 0 for a
 /// wrong magic or version, or a header with no complete record. A count above
 /// [`MAX_BROKERS`] or above what `b` holds is cut to fit. A record with an unknown transport
@@ -433,11 +503,10 @@ pub fn decode_brokers(b: &[u8], out: &mut [BrokerCfg; MAX_BROKERS]) -> usize {
 /// The record count of a broker file header (`b` holds at least the header), cut to
 /// [`MAX_BROKERS`]; `None` for a short header or a wrong magic or version.
 pub fn brokers_header_count(b: &[u8]) -> Option<usize> {
-    let h = b.get(..BROKERS_HEADER_LEN)?;
-    if h[..4] != BROKERS_MAGIC || h[4] != BROKERS_VERSION {
-        return None;
+    match brokers_header_kind(b) {
+        BrokersHeader::Records(n) => Some(n),
+        BrokersHeader::Foreign | BrokersHeader::UnknownVersion(_) => None,
     }
-    Some(usize::from(h[5]).min(MAX_BROKERS))
 }
 
 /// Reads one broker record into `cfg`. A record with an unknown transport or login mode comes
@@ -625,9 +694,9 @@ pub trait UplinkPort {
     fn slot_state(&self, slot: usize) -> SlotState;
     /// Takes the news since the last call.
     fn take_news(&mut self) -> UplinkNews;
-    /// How many messages `slot` lost because its broker fell behind (0 when the network side
-    /// does not count them, or for a slot out of range).
-    fn dropped(&self, _slot: usize) -> u32 {
+    /// Queue overruns of `slot`: messages it lost because its broker fell a whole queue
+    /// behind (0 when the network side does not count them, or for a slot out of range).
+    fn overruns(&self, _slot: usize) -> u32 {
         0
     }
 }
@@ -750,13 +819,6 @@ mod tests {
         for secret in ["pskVal", "userVal", "passVal", "47497900"] {
             assert!(!s.contains(secret), "{secret} leaked");
         }
-        let cfg = UplinkConfig {
-            creds: c,
-            packets_topic: HString::new(),
-            status_topic: HString::new(),
-            client_id: HString::new(),
-        };
-        assert!(!std::format!("{cfg:?}").contains("passVal"));
     }
 
     #[test]
@@ -955,6 +1017,87 @@ mod tests {
             (b.auth, b.audience_str(), b.ws_path_str()),
             (ext.auth, "aud", "/mqt")
         );
+    }
+
+    #[test]
+    fn brokers_header_kinds() {
+        let mut h = brokers_header(2);
+        assert_eq!(brokers_header_kind(&h), BrokersHeader::Records(2));
+        h[5] = 99;
+        assert_eq!(brokers_header_kind(&h), BrokersHeader::Records(MAX_BROKERS));
+        h[4] = 2;
+        assert_eq!(brokers_header_kind(&h), BrokersHeader::UnknownVersion(2));
+        h[4] = 0;
+        assert_eq!(brokers_header_kind(&h), BrokersHeader::UnknownVersion(0));
+        h[0] = b'X';
+        assert_eq!(brokers_header_kind(&h), BrokersHeader::Foreign);
+        assert_eq!(brokers_header_kind(&[]), BrokersHeader::Foreign);
+        assert_eq!(
+            brokers_header_kind(b"EMUB\x01\x01\0"),
+            BrokersHeader::Foreign
+        );
+    }
+
+    #[test]
+    fn token_time_window() {
+        let build = 1_790_000_000;
+        assert!(!token_time_ok(0, build));
+        assert!(!token_time_ok(TOKEN_MIN_IAT - 1, build));
+        assert!(token_time_ok(TOKEN_MIN_IAT, build));
+        let top = build + TOKEN_MAX_AHEAD_SECS;
+        assert!(token_time_ok(top, build));
+        assert!(!token_time_ok(top + 1, build));
+        assert!(!token_time_ok(u32::MAX, build));
+        // A build near the end of u32 saturates instead of wrapping.
+        assert!(token_time_ok(u32::MAX, u32::MAX - 5));
+        // The signing ceiling alone has no floor.
+        assert!(below_sign_ceiling(0, build));
+        assert!(below_sign_ceiling(top, build));
+        assert!(!below_sign_ceiling(top + 1, build));
+    }
+
+    #[test]
+    fn network_time_trust_for_signing() {
+        let build = 1_790_000_000;
+        let t = 1_795_000_000;
+        let never = || -> bool { panic!("not asked") };
+        // No trusted time: any plausible reading.
+        assert!(net_time_signable(t, build, None, never));
+        // Outside the token window: never, corroborated or not.
+        assert!(!net_time_signable(TOKEN_MIN_IAT - 1, build, None, never));
+        let far = build + TOKEN_MAX_AHEAD_SECS + 1;
+        assert!(!net_time_signable(far, build, None, never));
+        assert!(!net_time_signable(far, build, Some(far), never));
+        // Within a day of the trusted time, either way.
+        let day = NET_STEP_TRUST_SECS;
+        assert!(net_time_signable(t, build, Some(t - day), never));
+        assert!(net_time_signable(t, build, Some(t + day), never));
+        // Further: only when corroborated.
+        assert!(!net_time_signable(t, build, Some(t - day - 1), || false));
+        assert!(net_time_signable(t, build, Some(t - day - 1), || true));
+        assert!(!net_time_signable(t, build, Some(t + day + 1), || false));
+    }
+
+    #[test]
+    fn a_token_is_exposed_unless_tls_checks_the_broker() {
+        let mut b = BrokerCfg::BLANK;
+        b.auth = Auth::Token;
+        for (t, verify, exposed) in [
+            (Transport::Tcp, false, true),
+            (Transport::Tcp, true, true),
+            (Transport::Ws, true, true),
+            (Transport::Tls, false, true),
+            (Transport::Wss, false, true),
+            (Transport::Tls, true, false),
+            (Transport::Wss, true, false),
+        ] {
+            b.transport = t;
+            b.verify_ca = verify;
+            assert_eq!(b.token_exposed(), exposed, "{t:?} {verify}");
+        }
+        b.auth = Auth::Password;
+        b.transport = Transport::Tcp;
+        assert!(!b.token_exposed());
     }
 
     #[test]

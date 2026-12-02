@@ -7,7 +7,12 @@
 
 use embermesh::role::Driver;
 use embermesh::roles::companion::CompanionRole;
+use embermesh::roles::observer::ObserverRole;
 use embermesh::roles::repeater::RepeaterRole;
+use embermesh::uplink::addon::{Profile, UplinkAddon};
+use embermesh::uplink::{
+    BrokerCfg, LinkState, Reconnect, SlotState, TopicKind, UplinkCommon, UplinkNews, UplinkPort,
+};
 use meshcore::consts::MAX_TRANS_UNIT;
 use meshcore::radio::{Radio, RxMeta, TxOutcome, TxStartError};
 
@@ -42,6 +47,27 @@ impl Radio for ZstRadio {
     }
 }
 
+/// A zero-sized uplink port, as `StaticUplink` is in the firmware.
+struct ZstPort;
+
+impl UplinkPort for ZstPort {
+    fn configure(&mut self, _: &UplinkCommon, _: &[BrokerCfg], _: Reconnect) {}
+    fn set_ca(&mut self, _: &[u8]) {}
+    fn publish(&mut self, _: u8, _: TopicKind, _: &[u8]) -> bool {
+        true
+    }
+    fn post_token(&mut self, _: usize, _: Option<&[u8]>) {}
+    fn link(&self) -> LinkState {
+        LinkState::default()
+    }
+    fn slot_state(&self, _: usize) -> SlotState {
+        SlotState::Disabled
+    }
+    fn take_news(&mut self) -> UplinkNews {
+        UplinkNews::default()
+    }
+}
+
 /// Lets a static hold a role that is not `Sync`; nothing ever mutates or shares it.
 struct Holder<T>(T);
 
@@ -52,6 +78,12 @@ static COMPANION: Holder<Driver<CompanionRole<ZstRadio>>> =
     Holder(Driver::new(CompanionRole::blank(ZstRadio)));
 static REPEATER: Holder<Driver<RepeaterRole<ZstRadio>>> =
     Holder(Driver::new(RepeaterRole::blank(ZstRadio)));
+/// The `*-uplink` repeater of the ESP32-S3 images: the same role with the uplink add-on.
+static REPEATER_UPLINK: Holder<Driver<RepeaterRole<ZstRadio, UplinkAddon<ZstPort>>>> =
+    Holder(Driver::new(RepeaterRole::with_uplink(
+        ZstRadio,
+        UplinkAddon::blank(ZstPort, Profile::Node),
+    )));
 
 /// Offsets of the non-zero bytes of `*v`.
 fn nonzero_offsets<T>(v: &'static Holder<T>) -> Vec<usize> {
@@ -90,6 +122,40 @@ fn repeater_blank_is_all_zero() {
     assert!(
         bad.is_empty(),
         "repeater blank has {} non-zero bytes, first offsets {:?}",
+        bad.len(),
+        &bad[..bad.len().min(16)]
+    );
+}
+
+#[test]
+fn repeater_with_uplink_blank_is_all_zero() {
+    let bad = nonzero_offsets(&REPEATER_UPLINK);
+    println!(
+        "size_of RepeaterRole<ZstRadio, UplinkAddon<ZstPort>> = {} bytes; Driver = {} bytes",
+        size_of::<RepeaterRole<ZstRadio, UplinkAddon<ZstPort>>>(),
+        size_of::<Driver<RepeaterRole<ZstRadio, UplinkAddon<ZstPort>>>>()
+    );
+    assert!(
+        bad.is_empty(),
+        "repeater-uplink blank has {} non-zero bytes, first offsets {:?}",
+        bad.len(),
+        &bad[..bad.len().min(16)]
+    );
+}
+
+static OBSERVER: Holder<Driver<ObserverRole<ZstRadio, ZstPort>>> =
+    Holder(Driver::new(ObserverRole::blank(ZstRadio, ZstPort)));
+
+#[test]
+fn observer_blank_is_all_zero() {
+    let bad = nonzero_offsets(&OBSERVER);
+    println!(
+        "size_of ObserverRole<ZstRadio, ZstPort> = {} bytes",
+        size_of::<ObserverRole<ZstRadio, ZstPort>>()
+    );
+    assert!(
+        bad.is_empty(),
+        "observer blank has {} non-zero bytes, first offsets {:?}",
         bad.len(),
         &bad[..bad.len().min(16)]
     );

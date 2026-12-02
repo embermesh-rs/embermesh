@@ -27,13 +27,12 @@ use em_app::uplink::{Connector, SplitStream, UPLINK};
 use embassy_executor::Spawner;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use embedded_io_async::{Read, Write};
-use embermesh::uplink::{ObserverCreds, Reconnect, TlsMode, UplinkConfig};
+use embermesh::uplink::{Reconnect, TlsMode, UplinkCommon};
 use esp_hal::clock::CpuClock;
 use esp_hal::timer::timg::TimerGroup;
 use fw_esp::chip::rng::EspEntropy;
 use fw_esp::net::conn::EspConnector;
 use fw_esp::net::{NetParts, start_link};
-use heapless::String as HString;
 use log::{error, info, warn};
 use static_cell::StaticCell;
 
@@ -290,17 +289,13 @@ async fn main_task(spawner: Spawner, parts: NetParts) {
     entropy_check("before WiFi");
     report("boot");
 
-    // The configuration the role would give: test network and broker, TLS mode irrelevant here.
-    let mut cfg = UplinkConfig {
-        creds: ObserverCreds::defaults(),
-        packets_topic: HString::new(),
-        status_topic: HString::new(),
-        client_id: HString::new(),
-    };
-    put(&mut cfg.creds.wifi_ssid, env!("EM_SPIKE_WIFI_SSID"));
-    put(&mut cfg.creds.wifi_psk, env!("EM_SPIKE_WIFI_PSK"));
-    UPLINK.configure_single(&cfg, Reconnect::Wifi);
-    drop(cfg);
+    // The shared settings the role would give: the test network. No broker slot: the spike
+    // drives its own connector. `common` wipes itself when it goes.
+    let mut common = UplinkCommon::BLANK;
+    put(&mut common.wifi_ssid, env!("EM_SPIKE_WIFI_SSID"));
+    put(&mut common.wifi_psk, env!("EM_SPIKE_WIFI_PSK"));
+    UPLINK.configure(&common, &[], Reconnect::Wifi);
+    drop(common);
 
     let t0 = Instant::now();
     let mut conn = match start_link(spawner, parts, rng, RNG.tested_rng()) {

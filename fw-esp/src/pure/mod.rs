@@ -22,3 +22,4 @@ pub mod panic_mark;
 pub mod partition;
 #[path = "../../../fw-nrf/src/pure/reset.rs"]
 pub mod reset;
+pub mod sntp_retry;

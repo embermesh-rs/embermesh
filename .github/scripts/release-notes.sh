@@ -28,7 +28,7 @@ cat <<NOTES
 
 - \`<board>_<role>.uf2\`: nRF52840 images for the Seeed XIAO nRF52840, Heltec T1, LilyGo T-Echo and RAK3401 1 W, in the roles repeater, companion, room_server, sensor and kiss (the RAK3401 has repeater and companion).
 - \`<board>_<role>-ota.zip\`: the same nRF52840 images as DFU packages, for a phone with the nRF Device Firmware Update app.
-- \`xiao_esp32s3_<role>-merged.bin\`: Seeed XIAO ESP32-S3 images (companion, repeater, room_server, repeater_uplink, room_server_uplink, sensor, kiss) for a first flash over USB; \`xiao_esp32s3_<role>.ota\`: the signed packages of the companion, repeater, room_server, repeater_uplink and room_server_uplink, for the WiFi update page. The \`_uplink\` images are the repeater and room server with the MQTT broker uplink; an update package of either image installs over the other.
+- \`xiao_esp32s3_<role>-merged.bin\`: Seeed XIAO ESP32-S3 images (companion, repeater, room_server, sensor, kiss) for a first flash over USB; \`xiao_esp32s3_<role>.ota\`: the signed packages of the companion, repeater and room_server, for the WiFi update page.
 - \`xiao_nrf54l15_<role>.hex\` and \`.elf\`: Seeed XIAO nRF54L15 images. They are flashed over SWD with \`probe-rs\`; the flash tool takes the \`.elf\`.
 - \`embermesh-nrf54-tools-$tag.tar.gz\`: the nRF54L15 backup, flash and recovery tools (\`tools/\`).
 - \`SHA256SUMS\`: checksums of all of the above.

@@ -139,6 +139,37 @@ set mqtt.ca begin
 
 Then `set mqtt.tls 2`.
 
+## More brokers and login tokens
+
+`help brokers` lists the commands. Besides the main broker above, the node runs up to 5 more
+(`set mqttN.*`, N from 1; 6 brokers in all with PSRAM, 2 without). The repeater and room server
+`_uplink` images have the same commands; there they apply at the next reboot, and their CA is
+pasted the same way on the local console (`set mqtt.ca begin`, then `set mqtt.verify on` for the
+main broker).
+
+A broker can log in with a token instead of a password (`set mqttN.auth token`, or
+`set mqtt.auth token` for the main one). The token is signed with the node's identity key, names
+the broker's host (or `set mqttN.audience`), and is valid for one hour. The node signs one only
+from a trusted clock (see [Clock](#clock)) and with `mqtt.iata` set.
+
+Use token login over `wss` (or `tls`) with the certificate check on:
+
+- A token is a bearer credential for its hour. Over plain `tcp` or `ws`, or over TLS without the
+  check, anyone on the path, or a host posing as the broker, can read it and log in as this node
+  until it expires. The node allows it, but the replies end with
+  `; WARN token exposed: use tls or wss with verify on`, and `get mqttN.status` says `insecure`.
+- A broker from 1 up that turns to `tls` or `wss` checks the certificate unless you send
+  `set mqttN.verify off` after it (the status then says `verify=off`). The main broker keeps
+  ZephCore's `mqtt.tls` byte: 1 does not check, 2 (`set mqtt.verify on`) does.
+- The audience stops a token from being used at another broker only if that broker checks it. A
+  broker that ignores the audience accepts a token meant for any other.
+- The identity key that signs tokens is the node's mesh key. On the companion and the KISS modem,
+  which have no uplink, a connected app or host can already have that key sign arbitrary data, as
+  upstream MeshCore allows; treat whoever controls them as able to make tokens for the node.
+- A remote admin (a command over the mesh) cannot change a broker's audience, login mode,
+  transport or turn its check off: those answer `ERR local console only`. A remote host change
+  clears the broker's audience, so the next token names the new host.
+
 ## What it publishes
 
 Topics are `meshcore/<IATA>/<PUBKEY>/packets` and `meshcore/<IATA>/<PUBKEY>/status`. `<IATA>` is
@@ -220,18 +251,23 @@ later adverts.
 The observer stamps every message with its clock. The clock comes from:
 
 - the board's retained clock, kept across a reboot;
-- SNTP: one query to `pool.ntp.org` after each time the node gets a new network address. It waits
-  up to 8 seconds, ignores a failed or implausible answer (the node logs it), and tries again at
-  the next address;
+- SNTP: a query to `pool.ntp.org` after each time the node gets a new network address. It waits
+  up to 8 seconds and ignores a failed or implausible answer (the node logs it). After a failure
+  it tries again 30 seconds later, then doubling up to 10 minutes, until one succeeds; it keeps
+  asking on that schedule while a broker waits for a trusted clock to sign its token;
 - with `set meshtimesync on`, signed adverts heard on the mesh (the same feature as on the other
   roles).
 
 SNTP can set the clock forward or back, so a later reading corrects an earlier one. The request
-carries a random nonce that the server must echo, and the answer must fall between 2025 and 20
-years after the firmware build. SNTP does not start the 7-day hold-off that mesh time sync waits
+carries a random nonce that the server must echo, and the answer must fall between March 2026 and
+20 years after the firmware build. SNTP does not start the 7-day hold-off that mesh time sync waits
 after a clock change.
 
-Until a trusted source has set the clock, the observer sends no self-advert.
+The self-advert and login tokens are signed only with a trusted time: the retained clock or an
+SNTP answer, never more than two years after the firmware build. An SNTP answer more than a day
+away from the trusted time sets the clock but does not move the signed time, unless the mesh time
+sync's consensus (signed adverts heard on the mesh) agrees with it. Until a trusted source has set
+the clock, the observer sends no self-advert and no token.
 
 ## Connection and retries
 
@@ -239,7 +275,7 @@ Until a trusted source has set the clock, the observer sends no self-advert.
   It waits up to 30 seconds for an address. A new SSID or PSK rejoins after 200 ms.
 - **Broker.** A failed connect, refused connection or dropped session waits 5 seconds, then 10, 20,
   and so on up to 300 seconds. The wait restarts from 5 seconds once a session has proven itself:
-  the first PINGRESP, or 60 seconds up. A broker that accepts and then drops the connection at once
+  a PINGRESP to the node's own PINGREQ, or 60 seconds up. A broker that accepts and then drops the connection at once
   keeps backing off. A configuration change reconnects at once.
 - **Limits.** Connect (name lookup, TCP and TLS) 30 seconds, TLS handshake 12 seconds, CONNACK
   5 seconds, each write 10 seconds, PINGRESP 30 seconds. A PINGREQ goes out 45 seconds after the
@@ -273,6 +309,11 @@ backup leaks.
 
 The firmware does not print the PSK or password to its logs. A hardware test checks this (see
 [For contributors](#for-contributors)).
+
+While it runs, each broker session keeps its settings (the broker password until it has logged
+in, then wiped) and its TLS state in the heap, which on boards with PSRAM is mostly the external
+PSRAM chip. The WiFi PSK stays with the WiFi task. Someone with physical access who can read the
+PSRAM could find them, as they could read the flash.
 
 ## Update the firmware over the air
 

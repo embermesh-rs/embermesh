@@ -113,6 +113,17 @@ impl ClockAnchor {
         Some(rtc_now.min(self.secs.saturating_add(up)))
     }
 
+    /// The anchor plus the time since: where the anchored clock is now, whatever the wall
+    /// clock says. `None` with no anchor.
+    pub(crate) fn projected(&mut self, now_ms: u32) -> Option<u32> {
+        if !self.set {
+            return None;
+        }
+        self.tick(now_ms);
+        let up = u32::try_from(self.since_ms / 1000).unwrap_or(u32::MAX);
+        Some(self.secs.saturating_add(up))
+    }
+
     /// The oldest admin timestamp accepted: `min(rtc_now, anchor + uptime + 600) - 3600`, or 0
     /// with no anchor (only the sidecar then protects against a replay).
     pub(crate) fn floor(&mut self, rtc_now: u32, now_ms: u32) -> u32 {
@@ -200,6 +211,15 @@ mod tests {
         assert_eq!(a.trusted_now(2_000_000, 25_000), Some(1_000_020));
         // A clock behind the anchor is taken as it is.
         assert_eq!(a.trusted_now(900_000, 25_000), Some(900_000));
+    }
+
+    #[test]
+    fn projected_follows_the_anchor_not_the_wall_clock() {
+        let mut a = ClockAnchor::new();
+        assert_eq!(a.projected(0), None);
+        a.set(1_000_000, 5_000);
+        assert_eq!(a.projected(5_000), Some(1_000_000));
+        assert_eq!(a.projected(65_000), Some(1_000_060));
     }
 
     #[test]

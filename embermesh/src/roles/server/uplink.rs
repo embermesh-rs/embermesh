@@ -12,20 +12,25 @@ use meshcore::txt::is_blank;
 use zeroize::Zeroize;
 
 use super::ClockAnchor;
-use crate::cli::util::{c_str, skip_space, utf8_prefix};
+use crate::cli::util::{c_str, skip_space};
 use crate::effects::{Effects, ModemConfig, SaveMask};
 use crate::ext::timesync::MeshTimeSync;
 use crate::link::Console;
 use crate::prefs::NodePrefs;
 use crate::role::Sys;
-use crate::uplink::SntpSample;
 use crate::uplink::addon::{CLI_REPLY_MAX, CliOutcome, StatusFacts, UplinkHook};
+use crate::uplink::broker_cli::Sender;
+use crate::uplink::{NET_STEP_TRUST_SECS, SntpSample, net_time_signable};
 
 /// Offers a console or remote command to the uplink before the role's CLI sees it, as
 /// ZephCore's `RepeaterMesh::handleCommand` offers it to `handleUplinkCommand`: after the
 /// leading spaces and the request tag are taken off (the tag is reflected in the reply), and
-/// not while a `region load` takes every line. `help brokers` is answered only from the local
-/// console, its lines written straight to `console`.
+/// not while a `region load` takes every line. The line goes over as the bytes received, as
+/// ZephCore stores them (a WiFi name need not be UTF-8). `sender_ts` 0 is the local console;
+/// a remote admin cannot change where a login token goes (see
+/// [`broker_cli`](crate::uplink::broker_cli)). `help brokers` is answered only from the local
+/// console, its lines written straight to `console`. While a CA paste runs (`set mqtt.ca
+/// begin`), every local console line is the uplink's, the empty one that ends it included.
 ///
 /// `None` when the line is not an uplink command; otherwise the reply is in `reply` (cut to
 /// its capacity) and the effects ask for [`SaveMask::UPLINK`] when a setting changed.
@@ -37,25 +42,41 @@ pub(crate) fn command<A: UplinkHook, const N: usize>(
     reply: &mut String<N>,
     console: &mut dyn Console,
 ) -> Option<Effects> {
-    if !A::PRESENT || region_load_active {
+    if !A::PRESENT {
         return None;
     }
-    let cmd = utf8_prefix(c_str(cmd)).as_bytes();
+    let from = if sender_ts == 0 {
+        Sender::Local
+    } else {
+        Sender::Remote
+    };
+    let mut text = String::<CLI_REPLY_MAX>::new();
+    if from == Sender::Local && hook.ca_pasting() {
+        let save = match hook.ca_paste_line(c_str(cmd), &mut text) {
+            CliOutcome::NotMine => return None,
+            CliOutcome::Done { save } => save,
+        };
+        reply.clear();
+        push_cut(reply, text.as_str());
+        return Some(save_effects(save));
+    }
+    if region_load_active {
+        return None;
+    }
+    let cmd = c_str(cmd);
     if is_blank(cmd) {
         return None;
     }
     let cmd = skip_space(cmd);
-    let (tag, cmd) = if cmd.len() > 4 && cmd[2] == b'|' {
+    let (tag, line) = if cmd.len() > 4 && cmd[2] == b'|' {
         cmd.split_at(3)
     } else {
         (&[][..], cmd)
     };
-    // The tag ends before an ASCII `|`, so both halves are whole characters.
-    let (Ok(tag), Ok(line)) = (core::str::from_utf8(tag), core::str::from_utf8(cmd)) else {
+    let Ok(tag) = core::str::from_utf8(tag) else {
         return None;
     };
-    let mut text = String::<CLI_REPLY_MAX>::new();
-    let save = if sender_ts == 0 && line == "help brokers" && hook.help_line(0).is_some() {
+    let save = if from == Sender::Local && line == b"help brokers" && hook.help_line(0).is_some() {
         let mut i = 0;
         while let Some(l) = hook.help_line(i) {
             console.write(l.as_bytes());
@@ -64,31 +85,40 @@ pub(crate) fn command<A: UplinkHook, const N: usize>(
         }
         false
     } else {
-        match hook.cli(line, &mut text) {
+        match hook.cli(line, from, &mut text) {
             CliOutcome::NotMine => return None,
             CliOutcome::Done { save } => save,
         }
     };
     reply.clear();
     for part in [tag, text.as_str()] {
-        let room = N - reply.len();
-        let mut n = part.len().min(room);
-        while !part.is_char_boundary(n) {
-            n -= 1;
-        }
-        // `n` fits the room left.
-        let _ = reply.push_str(&part[..n]);
+        push_cut(reply, part);
     }
     // The reply can hold a network or user name: wiped as the role wipes its own.
     text.into_bytes().as_mut_slice().zeroize();
-    Some(Effects {
+    Some(save_effects(save))
+}
+
+/// Appends as much of `part` as fits in `reply`, cut at a character boundary.
+fn push_cut<const N: usize>(reply: &mut String<N>, part: &str) {
+    let mut n = part.len().min(N - reply.len());
+    while !part.is_char_boundary(n) {
+        n -= 1;
+    }
+    // `n` fits the room left.
+    let _ = reply.push_str(&part[..n]);
+}
+
+/// The effects of an uplink command: [`SaveMask::UPLINK`] when a setting changed.
+fn save_effects(save: bool) -> Effects {
+    Effects {
         save: if save {
             SaveMask::UPLINK
         } else {
             SaveMask::NONE
         },
         ..Effects::NONE
-    })
+    }
 }
 
 /// What a server role reports in the uplink status (`RepeaterMesh::publishUplinkStatus`).
@@ -129,22 +159,33 @@ pub(crate) fn status_facts<R: Radio>(
 }
 
 /// Applies a network time reading taken at `s.at_ms` (now `now_ms`): sets the wall clock, which
-/// becomes the trusted anchor, and holds off the mesh time sync as a manual set does (ZephCore
-/// `noteManualSync` on its SNTP callback). Returns the step in seconds when the clock was set.
+/// becomes the admin floor's anchor, and holds off the mesh time sync as a manual set does
+/// (ZephCore `noteManualSync` on its SNTP callback). The reading anchors what the uplink signs
+/// with (`sign`) only when [`net_time_signable`] allows it: inside the token window, and within
+/// a day of the time already trusted unless the mesh time sync's consensus agrees. Returns the
+/// step in seconds when the clock was set.
 pub(crate) fn apply_network_time(
     s: SntpSample,
     now_ms: u32,
     sys: &mut Sys<'_>,
     anchor: &mut ClockAnchor,
+    sign: &mut ClockAnchor,
     timesync: &mut MeshTimeSync,
 ) -> Option<i64> {
     let t = s
         .unix_secs
         .saturating_add(now_ms.wrapping_sub(s.at_ms) / 1000);
     let before = sys.env.rtc.now();
+    let trusted = sign.projected(now_ms);
     // `Gps` is the wall clock's trusted external reference, which may step back.
     sys.env.rtc.set(t, TimeSource::Gps).ok()?;
     anchor.set(t, now_ms);
+    let ts = &*timesync;
+    if net_time_signable(t, ts.build_epoch(), trusted, || {
+        ts.corroborates(now_ms, t, NET_STEP_TRUST_SECS)
+    }) {
+        sign.set(t, now_ms);
+    }
     timesync.note_manual_sync(now_ms);
     Some(i64::from(t) - i64::from(before))
 }

@@ -61,6 +61,7 @@ use crate::roles::server::{
 use crate::storage::{Storage, StoreError};
 use crate::tx_guard::TxGuard;
 use crate::uplink::addon::{NoUplink, UplinkHook};
+use crate::uplink::below_sign_ceiling;
 
 /// Remote requests and commands queued between two polls.
 pub const JOB_QUEUE_DEPTH: usize = 4;
@@ -328,6 +329,7 @@ impl<R: Radio, A: UplinkHook> RoomServerRole<R, A> {
             h.live_lon = f.lon;
             if let Some(t) = f.clock {
                 h.anchor.set(t, now_ms);
+                h.sign_anchor.set(t, now_ms);
                 h.timesync.note_manual_sync(now_ms);
                 // As the mesh time sync does: a real step moves the clock-anchored bookkeeping
                 // with it. A second of drift does not (it would reset the login limiters).
@@ -350,7 +352,7 @@ impl<R: Radio, A: UplinkHook> RoomServerRole<R, A> {
             let fx = match self.uplink_command(&line, 0, &mut reply, sys) {
                 Some(fx) => fx,
                 None => {
-                    let mut host = Host::new(&mut self.mesh, &mut self.zc, sys, uptime);
+                    let mut host = Host::new(&mut self.mesh, &mut self.zc, sys, uptime, 0);
                     cli::handle_bytes(&line, 0, &mut reply, &mut host)
                 }
             };
@@ -413,12 +415,18 @@ impl<R: Radio, A: UplinkHook> RoomServerRole<R, A> {
             wall,
         );
         let h = self.zc.inner_mut();
-        let trusted = h.anchor.trusted_now(wall, now);
+        let trusted = h.sign_anchor.trusted_now(wall, now);
         h.uplink.set_name(cstr_bytes(&h.prefs.node_name));
         let (sntp, _next) = h.uplink.service(now, trusted, self.mesh.self_id(), &f);
         if let Some(s) = sntp
-            && let Some(step) =
-                server_uplink::apply_network_time(s, now, sys, &mut h.anchor, &mut h.timesync)
+            && let Some(step) = server_uplink::apply_network_time(
+                s,
+                now,
+                sys,
+                &mut h.anchor,
+                &mut h.sign_anchor,
+                &mut h.timesync,
+            )
             && step.unsigned_abs() > 2
         {
             // As a GPS fix does: a real step moves the clock-anchored bookkeeping with it.
@@ -520,7 +528,7 @@ impl<R: Radio, A: UplinkHook> RoomServerRole<R, A> {
                     let fx = match self.uplink_command(&job.data, ts, &mut reply, sys) {
                         Some(fx) => fx,
                         None => {
-                            let mut host = Host::new(&mut self.mesh, &mut self.zc, sys, uptime);
+                            let mut host = Host::new(&mut self.mesh, &mut self.zc, sys, uptime, ts);
                             cli::handle_bytes(&job.data, ts, &mut reply, &mut host)
                         }
                     };
@@ -600,7 +608,10 @@ impl<R: Radio, A: UplinkHook, S: Storage> BootInPlace<S> for RoomServerRole<R, A
             let h = self.zc.inner_mut();
             let key = &self.mesh.self_id().identity().pub_key;
             let name = cstr_bytes(&h.prefs.node_name);
-            let _ = h.uplink.load(store.storage(), key, name).await;
+            let _ = h
+                .uplink
+                .load(store.storage(), key, name, cfg.build_epoch)
+                .await;
             h.uplink.start(now);
         }
         Ok(BootReport {
@@ -651,7 +662,12 @@ impl<R: Radio, A: UplinkHook> Role for RoomServerRole<R, A> {
     }
 
     fn trust_clock(&mut self, rtc_now: u32, now_ms: u32) {
-        self.zc.inner_mut().anchor.set(rtc_now, now_ms);
+        let h = self.zc.inner_mut();
+        h.anchor.set(rtc_now, now_ms);
+        // The uplink signs with it only up to two years after the build.
+        if below_sign_ceiling(rtc_now, h.timesync.build_epoch()) {
+            h.sign_anchor.set(rtc_now, now_ms);
+        }
     }
 
     fn next_deadline(&self, now_ms: u32) -> Option<u32> {

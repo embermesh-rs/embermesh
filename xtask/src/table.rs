@@ -361,11 +361,12 @@ const fn img(
         target_kib,
         shipped: !role.is_dev() && !role.is_tool(),
         // RAK3112 images are dev and test only until they have been soaked; so are the observer
-        // images until `OBSERVER_RELEASED`.
+        // images until `OBSERVER_RELEASED` and the `*-uplink` images until `UPLINK_RELEASED`.
         release: !role.is_dev()
             && !role.is_tool()
             && !matches!(board, Board::Rak3112)
-            && (OBSERVER_RELEASED || !matches!(role, Role::Observer)),
+            && (OBSERVER_RELEASED || !matches!(role, Role::Observer))
+            && (UPLINK_RELEASED || !matches!(role, Role::RepeaterUplink | Role::RoomServerUplink)),
     }
 }
 
@@ -385,24 +386,27 @@ const ESP_COMPANION_TARGET: u32 = 1204;
 /// about 380 KiB, the OTA slot writer, the package and image-key checks and the hotspot's session
 /// key about 18 KiB. ZephCore's XIAO ESP32-S3 repeater with WiFi OTA is about 778 KiB.
 const ESP_OTA_TARGET: u32 = 872;
-/// Warn target (KiB) of the ESP32-S3 `*-uplink` repeater and room server: 1381 to 1383 KiB with
+/// Warn target (KiB) of the ESP32-S3 `*-uplink` repeater and room server: 1355 to 1356 KiB with
 /// the broker uplink (feature `wifi`, which includes WiFi OTA), up from 866 to 868 KiB with WiFi
 /// OTA alone. The WiFi station with DHCP and DNS, MbedTLS, the MQTT and WebSocket clients, the
-/// uplink add-on and its CLI, the network thread and the PSRAM heap add about 515 KiB; the role
-/// static moves from `.bss` to `.data` (about 33 KiB of flash) because the add-on's blank is not
-/// all zero. The uplink is off until `uplink.enable on`.
-const ESP_UPLINK_TARGET: u32 = 1386;
+/// uplink add-on and its CLI, the network thread and the PSRAM heap add about 490 KiB. The
+/// add-on's blank is all zero, so the role static stays in `.bss` (it was in `.data`, about
+/// 33 KiB of flash, when the target was 1386 KiB). The uplink is off until `uplink.enable on`.
+const ESP_UPLINK_TARGET: u32 = 1360;
 /// Warn target (KiB) of the ESP32-S3 sensor and KISS modem (no WiFi): 298 to 434 KiB, the OTA
 /// boot check and confirmation (linked into every image) included.
 const ESP_TARGET: u32 = 436;
-/// Warn target (KiB) of the ESP32-S3 observers: 1277 KiB (XIAO and RAK3112), up from 1241 KiB
+/// Warn target (KiB) of the ESP32-S3 observers: 1266 KiB (XIAO and RAK3112), up from 1241 KiB
 /// with several brokers (one session per slot on a network thread of its own, the PSRAM heap),
-/// the WebSocket client and the signed auth tokens. The WiFi driver blobs, the TCP/IP stack
+/// the WebSocket client and the signed auth tokens; the role static is all zero and in `.bss`. The WiFi driver blobs, the TCP/IP stack
 /// and MbedTLS dominate them. ZephCore ships no XIAO ESP32-S3 observer.
 const ESP_OBSERVER_TARGET: u32 = 1280;
 /// Whether the observer images go into the release assets. They are built and tested, but not
 /// released until they have passed the hardware tests and a 24 h soak.
 const OBSERVER_RELEASED: bool = false;
+/// Whether the `*-uplink` repeater and room-server images go into the release assets. They are
+/// built and tested, but not released until they have passed the hardware tests and a 24 h soak.
+const UPLINK_RELEASED: bool = false;
 
 use Board::{HeltecT1, Rak3112, Rak3401, Techo, Xiao, Xiao54, XiaoEsp32s3};
 use Role::{
@@ -980,11 +984,12 @@ mod tests {
             assert!(!i.dev_only());
         }
         // Only the XIAO ESP32-S3 images are released, the observer not before
-        // `OBSERVER_RELEASED`; the RAK3112 has no companion.
+        // `OBSERVER_RELEASED`, the uplink images not before `UPLINK_RELEASED`; the RAK3112 has
+        // no companion.
         let released: Vec<_> = esp.iter().filter(|i| i.release).map(|i| i.board).collect();
         assert_eq!(
             released.len(),
-            if OBSERVER_RELEASED { 8 } else { 7 },
+            5 + usize::from(OBSERVER_RELEASED) + 2 * usize::from(UPLINK_RELEASED),
             "{released:?}"
         );
         assert!(released.iter().all(|&b| b == Board::XiaoEsp32s3));
@@ -1003,7 +1008,8 @@ mod tests {
         assert_eq!((ro.bin, ro.release), ("rak3112_observer", false));
         assert!(xo.target_kib > ESP_TARGET && xo.target_kib == ro.target_kib);
         // The plain rows share the OTA target and the uplink rows the uplink target; the uplink
-        // images are released like the plain ones, and each is named for its plain image.
+        // images are released like the plain ones once `UPLINK_RELEASED`, and each is named for
+        // its plain image.
         for (plain, up) in [
             (Role::Repeater, Role::RepeaterUplink),
             (Role::RoomServer, Role::RoomServerUplink),
@@ -1015,7 +1021,7 @@ mod tests {
                 assert_eq!(p.target_kib, ESP_OTA_TARGET, "{b} {plain}");
                 assert_eq!(u.target_kib, ESP_UPLINK_TARGET, "{b} {up}");
                 assert_eq!(u.bin, format!("{}_uplink", p.bin));
-                assert_eq!(u.release, p.release, "{b} {up}");
+                assert_eq!(u.release, p.release && UPLINK_RELEASED, "{b} {up}");
             }
         }
         assert_eq!(Role::Repeater.base(), Role::Repeater);

@@ -14,6 +14,8 @@ type Store = RamStorage<12, 6144>;
 
 const NOW: u32 = 10_000;
 const T: u32 = 1_800_000_000;
+/// The firmware build time the tests load with: `T` is within two years of it.
+const BUILD: u32 = 1_790_000_000;
 
 fn id() -> LocalIdentity {
     LocalIdentity::from_seed(&[0x42; 32])
@@ -50,7 +52,7 @@ fn hex(b: &[u8]) -> String {
 fn addon_on(store: &mut Store, profile: Profile, cap: usize) -> UplinkAddon<Port> {
     let mut a = UplinkAddon::blank(Port::default(), profile);
     a.set_broker_cap(cap);
-    block_on(a.load(store, &id().identity().pub_key, b"Hill Top")).expect("load");
+    block_on(a.load(store, &id().identity().pub_key, b"Hill Top", BUILD)).expect("load");
     a.start(NOW);
     a
 }
@@ -61,7 +63,7 @@ fn addon(cap: usize) -> UplinkAddon<Port> {
 
 fn cli(a: &mut UplinkAddon<Port>, line: &str) -> (CliOutcome, String) {
     let mut r = HString::new();
-    let o = a.cli(line, &mut r);
+    let o = a.cli(line.as_bytes(), Sender::Local, &mut r);
     (o, r.as_str().into())
 }
 
@@ -131,22 +133,88 @@ fn the_audience_defaults_to_the_host() {
 }
 
 #[test]
-fn a_time_reading_in_the_news_is_trusted_at_once() {
+fn a_time_reading_waits_for_the_role_to_trust_it() {
     let mut a = addon(3);
     set_iata(&mut a, b"BUD");
     a.creds_mut().mqtt_host[..1].copy_from_slice(b"h");
+    a.reconfigure(Reconnect::Mqtt);
+    a.creds_mut().lat_e6 = 47_000_000;
+    a.creds_mut().lon_e6 = 19_000_000;
+    a.port_mut().slots[0] = SlotState::Up;
     let sample = SntpSample {
         unix_secs: T,
         at_ms: NOW - 3_000,
     };
     a.port_mut().news = UplinkNews {
+        connected: 1,
+        token_wanted: 1,
+        sntp: Some(sample),
+    };
+    // The reading goes to the role; the token and the greeting wait, and the next call is due
+    // at once.
+    let (got, next) = a.service(NOW, None, &id(), &facts());
+    assert_eq!(got, Some(sample));
+    assert_eq!(next, Some(NOW));
+    assert!(a.port().tokens.is_empty());
+    assert!(a.port().published.is_empty());
+    // The role's verdict: trusted. The token and the status and advert go out.
+    let (got, _) = a.service(NOW, Some(T + 3), &id(), &facts());
+    assert_eq!(got, None);
+    assert_eq!(a.port().tokens, vec![(0, Some(want_token("h", T + 3)))]);
+    assert_eq!(a.port().published.len(), 2);
+    // A reading the role does not trust: refused.
+    a.port_mut().tokens.clear();
+    a.port_mut().news = UplinkNews {
         connected: 0,
         token_wanted: 1,
         sntp: Some(sample),
     };
-    let (got, _) = a.service(NOW, None, &id(), &facts());
-    assert_eq!(got, Some(sample));
-    assert_eq!(a.port().tokens, vec![(0, Some(want_token("h", T + 3)))]);
+    a.service(NOW, None, &id(), &facts());
+    a.service(NOW, None, &id(), &facts());
+    assert_eq!(a.port().tokens, vec![(0, None)]);
+}
+
+#[test]
+fn a_token_time_outside_the_window_is_refused() {
+    let mut a = addon(3);
+    set_iata(&mut a, b"BUD");
+    a.creds_mut().mqtt_host[..1].copy_from_slice(b"h");
+    a.reconfigure(Reconnect::Mqtt);
+    for (t, ok) in [
+        (crate::uplink::TOKEN_MIN_IAT - 1, false),
+        (crate::uplink::TOKEN_MIN_IAT, true),
+        (BUILD + crate::uplink::TOKEN_MAX_AHEAD_SECS, true),
+        (BUILD + crate::uplink::TOKEN_MAX_AHEAD_SECS + 1, false),
+        (u32::MAX, false),
+    ] {
+        a.port_mut().tokens.clear();
+        a.port_mut().news.token_wanted = 1;
+        a.service(NOW, Some(t), &id(), &facts());
+        assert_eq!(a.port().tokens.len(), 1);
+        assert_eq!(a.port().tokens[0].1.is_some(), ok, "{t}");
+    }
+}
+
+#[test]
+fn a_token_names_the_broker_handed_over_not_a_later_setting() {
+    let mut store = Store::new();
+    let mut c = ObserverCreds::defaults();
+    c.reserved = 1;
+    c.mqtt_host[..9].copy_from_slice(b"boot.test");
+    c.mqtt_iata[..3].copy_from_slice(b"BUD");
+    store.put(CREDS_PATH, &c.to_bytes()[..]).unwrap();
+    let mut a = addon_on(&mut store, Profile::Node, 3);
+    cli(&mut a, "set mqtt1.host one.test");
+    cli(&mut a, "set mqtt1.enable on");
+    // Changed on the console, applied at the next boot.
+    cli(&mut a, "set uplink.mqtt.host new.test");
+    cli(&mut a, "set mqtt.audience aud.new");
+    a.port_mut().news.token_wanted = 0b011;
+    a.service(NOW, Some(T), &id(), &facts());
+    assert_eq!(
+        a.port().tokens,
+        vec![(0, Some(want_token("boot.test", T))), (1, None)]
+    );
 }
 
 #[test]
@@ -249,11 +317,12 @@ fn the_node_profile_follows_the_enable_bit_and_the_link() {
     assert!(a.enabled());
     a.on_rx(&pkt, 0.5, T);
     assert!(a.port().published.is_empty());
-    // A broker up: published to all.
+    // A broker up: published to the brokers that are up only, as ZephCore publishes only
+    // while connected.
     a.port_mut().slots[1] = SlotState::Up;
     a.on_rx(&pkt, 0.5, T);
     assert_eq!(a.port().published.len(), 1);
-    assert_eq!(a.port().published[0].0, TARGETS_ALL);
+    assert_eq!(a.port().published[0].0, 0b010);
     // The observer publishes with no broker up (the queue holds it until one connects).
     let mut o = addon(3);
     o.on_rx_raw(5.0, -90.0, &frame);
@@ -329,8 +398,11 @@ fn a_cli_change_reconfigures_and_asks_for_a_save() {
 
 #[test]
 fn slots_over_the_board_cap_are_refused() {
-    let mut a = addon(DEFAULT_BROKER_CAP);
-    assert_eq!(a.broker_cap(), 3);
+    // Unset, the cap is what fits without PSRAM.
+    let a = UplinkAddon::blank(Port::default(), Profile::Node);
+    assert_eq!(a.broker_cap(), DEFAULT_BROKER_CAP);
+    assert_eq!(DEFAULT_BROKER_CAP, 2);
+    let mut a = addon(3);
     let before = a.port().configs.len();
     assert_eq!(
         cli(&mut a, "set mqtt3.host h"),
@@ -359,9 +431,13 @@ fn status_shows_the_slot_state_and_its_losses() {
     let mut a = addon(3);
     a.port_mut().slots[1] = SlotState::Refused(5);
     a.port_mut().lost[1] = 12;
-    assert_eq!(cli(&mut a, "get mqtt1.status").1, "refused 5 dropped=12");
+    assert_eq!(cli(&mut a, "get mqtt1.status").1, "refused 5 overruns=12");
     a.port_mut().slots[0] = SlotState::Up;
-    assert_eq!(cli(&mut a, "get mqtt0.status").1, "up dropped=0");
+    // ZephCore's default TLS byte 1: TLS without the certificate check.
+    assert_eq!(
+        cli(&mut a, "get mqtt0.status").1,
+        "up overruns=0 verify=off"
+    );
 }
 
 // ---- Persistence --------------------------------------------------------------------------------
@@ -372,11 +448,11 @@ fn brokers_round_trip_through_the_cli_save_and_load() {
     let mut a = addon_on(&mut store, Profile::Observer, 6);
     for line in [
         "set mqtt1.host one.test",
+        "set mqtt1.verify on",
         "set mqtt1.transport wss",
         "set mqtt1.auth token",
         "set mqtt1.audience aud.one",
         "set mqtt1.path /ws",
-        "set mqtt1.verify on",
         "set mqtt1.enable on",
         "set mqtt4.host four.test",
         "set mqtt4.port 1884",
@@ -530,7 +606,7 @@ fn an_unreadable_brokers_file_is_never_overwritten() {
     };
     let mut a = UplinkAddon::blank(Port::default(), Profile::Observer);
     assert_eq!(
-        block_on(a.load(&mut st, &[7; 32], b"n")),
+        block_on(a.load(&mut st, &[7; 32], b"n", BUILD)),
         Err(StoreError::Io)
     );
     a.start(NOW);
@@ -539,7 +615,10 @@ fn an_unreadable_brokers_file_is_never_overwritten() {
     cli(&mut a, "set mqtt1.host x");
     assert_eq!(block_on(a.save(&mut st)), Err(StoreError::Io));
     assert_eq!(st.inner.get(BROKERS_PATH).unwrap(), b"precious");
-    // The creds file was written all the same.
+    // The creds file did not change, so it was not written; a change is written all the same.
+    assert!(st.inner.get(CREDS_PATH).is_none());
+    a.creds_mut().mqtt_port = 1884;
+    assert_eq!(block_on(a.save(&mut st)), Err(StoreError::Io));
     assert!(st.inner.get(CREDS_PATH).is_some());
 }
 
@@ -553,12 +632,209 @@ fn an_unreadable_creds_file_is_never_overwritten() {
     };
     let mut a = UplinkAddon::blank(Port::default(), Profile::Observer);
     assert_eq!(
-        block_on(a.load(&mut st, &[7; 32], b"n")),
+        block_on(a.load(&mut st, &[7; 32], b"n", BUILD)),
         Err(StoreError::Io)
     );
     assert_eq!(*a.creds().to_bytes(), *ObserverCreds::defaults().to_bytes());
+    // Nothing changed: nothing to write.
+    assert_eq!(block_on(a.save(&mut st)), Ok(()));
+    a.creds_mut().mqtt_port = 1884;
     assert_eq!(block_on(a.save(&mut st)), Err(StoreError::Io));
     assert_eq!(st.inner.get(CREDS_PATH).unwrap(), b"precious");
+}
+
+#[test]
+fn a_brokers_file_of_a_newer_layout_is_never_overwritten() {
+    let mut store = Store::new();
+    let mut file = [0u8; BROKERS_HEADER_LEN + BROKER_REC_LEN];
+    crate::uplink::encode_brokers(&[BROKER0_DEFAULT], &mut file[..]);
+    file[4] = 2;
+    store.put(BROKERS_PATH, &file).unwrap();
+    let mut a = UplinkAddon::blank(Port::default(), Profile::Observer);
+    assert_eq!(
+        block_on(a.load(&mut store, &[7; 32], b"n", BUILD)),
+        Err(StoreError::Io)
+    );
+    // The defaults run.
+    assert!(a.brokers()[0].enabled);
+    assert_eq!(a.brokers()[0].auth, Auth::Password);
+    cli(&mut a, "set mqtt1.host x");
+    assert_eq!(block_on(a.save(&mut store)), Err(StoreError::Io));
+    assert_eq!(store.get(BROKERS_PATH).unwrap(), &file[..]);
+}
+
+#[test]
+fn only_what_changed_is_written() {
+    let mut store = Store::new();
+    let mut a = addon_on(&mut store, Profile::Observer, 3);
+    // A set to the value a slot already has writes nothing.
+    assert_eq!(
+        cli(&mut a, "set mqtt1.port 0").0,
+        CliOutcome::Done { save: false }
+    );
+    assert_eq!(
+        cli(&mut a, "set mqtt1.verify off").0,
+        CliOutcome::Done { save: false }
+    );
+    block_on(a.save(&mut store)).expect("save");
+    assert!(store.get(BROKERS_PATH).is_none());
+    assert!(store.get(CREDS_PATH).is_none());
+    // A slot change writes the brokers file only.
+    assert_eq!(
+        cli(&mut a, "set mqtt1.host h").0,
+        CliOutcome::Done { save: true }
+    );
+    block_on(a.save(&mut store)).expect("save");
+    assert!(store.get(BROKERS_PATH).is_some());
+    assert!(store.get(CREDS_PATH).is_none());
+    // The main broker's certificate check is the creds file's TLS byte.
+    cli(&mut a, "set mqtt.verify on");
+    block_on(store.remove(BROKERS_PATH)).expect("remove");
+    block_on(a.save(&mut store)).expect("save");
+    assert_eq!(store.get(CREDS_PATH).unwrap()[258], 2);
+    assert!(store.get(BROKERS_PATH).is_none());
+}
+
+// ---- A forwarding node's CA and remote admins --------------------------------------------------
+
+const PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIU\n-----END CERTIFICATE-----";
+
+fn node_cli(a: &mut UplinkAddon<Port>, line: &[u8], from: Sender) -> (CliOutcome, String) {
+    let mut r = HString::new();
+    let o = a.cli(line, from, &mut r);
+    (o, r.as_str().into())
+}
+
+fn paste(a: &mut UplinkAddon<Port>, line: &str) -> (CliOutcome, String) {
+    let mut r = HString::new();
+    let o = a.ca_paste_line(line.as_bytes(), &mut r);
+    (o, r.as_str().into())
+}
+
+#[test]
+fn a_node_takes_a_ca_paste_from_the_local_console() {
+    let mut store = Store::new();
+    let mut a = addon_on(&mut store, Profile::Node, 3);
+    assert!(!a.ca_pasting());
+    assert_eq!(
+        node_cli(&mut a, b"get mqtt.ca", Sender::Remote).1,
+        "(not set)"
+    );
+    // Not from a remote admin.
+    assert_eq!(
+        node_cli(&mut a, b"set mqtt.ca begin", Sender::Remote),
+        (CliOutcome::Done { save: false }, LOCAL_ONLY.into())
+    );
+    assert!(!a.ca_pasting());
+    assert_eq!(
+        node_cli(&mut a, b"set mqtt.ca begin", Sender::Local).1,
+        "mqtt.ca: paste the PEM certificate, then an empty line"
+    );
+    assert!(a.ca_pasting());
+    for l in PEM.lines() {
+        assert_eq!(
+            paste(&mut a, l),
+            (CliOutcome::Done { save: false }, String::new())
+        );
+    }
+    let n = PEM.len() + 1;
+    assert_eq!(
+        paste(&mut a, ""),
+        (
+            CliOutcome::Done { save: true },
+            format!("mqtt.ca={n} bytes (saved, reboot to apply)")
+        )
+    );
+    assert!(!a.ca_pasting());
+    assert_eq!(paste(&mut a, "x").0, CliOutcome::NotMine);
+    assert_eq!(
+        node_cli(&mut a, b"get mqtt.ca", Sender::Local).1,
+        format!("{n} bytes")
+    );
+    assert_eq!(
+        node_cli(&mut a, b"get uplink.status", Sender::Local).1,
+        "> enabled=no wifi=up mqtt=down reboot_required=yes"
+    );
+    block_on(a.save(&mut store)).expect("save");
+    assert_eq!(store.get(CA_PATH).unwrap().len(), n);
+    // A private key or a non-PEM paste is refused and clears the CA.
+    node_cli(&mut a, b"set mqtt.ca begin", Sender::Local);
+    paste(&mut a, "-----BEGIN PRIVATE KEY-----");
+    assert_eq!(
+        paste(&mut a, "").1,
+        "ERR mqtt.ca: that is a private key, refused, CA cleared"
+    );
+    assert!(a.ca().is_empty());
+    node_cli(&mut a, b"set mqtt.ca begin", Sender::Local);
+    paste(&mut a, "hello");
+    assert_eq!(
+        paste(&mut a, "").1,
+        "ERR mqtt.ca: no PEM certificate, CA cleared"
+    );
+    // Too long.
+    node_cli(&mut a, b"set mqtt.ca begin", Sender::Local);
+    let line = "A".repeat(200);
+    for _ in 0..(CA_MAX / 200 + 1) {
+        paste(&mut a, &line);
+    }
+    assert_eq!(
+        paste(&mut a, "").1,
+        format!("ERR mqtt.ca too large (max {CA_MAX} bytes), CA cleared")
+    );
+    assert!(a.ca().is_empty());
+    // Clear, and a bad value.
+    assert_eq!(
+        node_cli(&mut a, b"set mqtt.ca clear", Sender::Local),
+        (
+            CliOutcome::Done { save: true },
+            "mqtt.ca cleared (reboot to apply)".into()
+        )
+    );
+    assert_eq!(
+        node_cli(&mut a, b"set mqtt.ca x", Sender::Local).1,
+        "ERR mqtt.ca: use begin or clear"
+    );
+    block_on(a.save(&mut store)).expect("save");
+    assert!(store.get(CA_PATH).is_none());
+    // The observer has its own paste: the add-on does not take these lines there.
+    let mut o = addon(3);
+    assert_eq!(
+        node_cli(&mut o, b"set mqtt.ca begin", Sender::Local).0,
+        CliOutcome::NotMine
+    );
+}
+
+#[test]
+fn a_remote_host_change_clears_the_main_audience() {
+    let mut store = Store::new();
+    let mut a = addon_on(&mut store, Profile::Node, 3);
+    node_cli(&mut a, b"set mqtt.audience aud.zero", Sender::Local);
+    // Local: the audience stays.
+    node_cli(&mut a, b"set uplink.mqtt.host one.test", Sender::Local);
+    assert_eq!(a.brokers()[0].audience_str(), "aud.zero");
+    // Remote: ZephCore's reply, and the audience goes.
+    assert_eq!(
+        node_cli(&mut a, b"set uplink.mqtt.host two.test", Sender::Remote),
+        (
+            CliOutcome::Done { save: true },
+            "OK - reboot to apply".into()
+        )
+    );
+    assert_eq!(a.brokers()[0].audience_str(), "");
+    block_on(a.save(&mut store)).expect("save");
+    let file = store.get(BROKERS_PATH).expect("brokers file").to_vec();
+    let mut decoded = core::array::from_fn(|_| BrokerCfg::BLANK);
+    decode_brokers(&file, &mut decoded);
+    assert_eq!(decoded[0].audience_str(), "");
+    // ZephCore's other uplink commands stay open to a remote admin.
+    assert_eq!(
+        node_cli(&mut a, b"set uplink.mqtt.tls 0", Sender::Remote).1,
+        "OK - reboot to apply"
+    );
+    assert_eq!(
+        node_cli(&mut a, b"set mqtt.auth token", Sender::Remote).1,
+        LOCAL_ONLY
+    );
 }
 
 // ---- Secrets ------------------------------------------------------------------------------------
@@ -626,12 +902,15 @@ fn no_uplink_is_zero_sized_and_inert() {
     assert_eq!(core::mem::size_of::<NoUplink>(), 0);
     let mut n = NoUplink;
     let mut reply = HString::new();
-    assert_eq!(n.cli("uplink.enable on", &mut reply), CliOutcome::NotMine);
+    assert_eq!(
+        n.cli(b"uplink.enable on", Sender::Local, &mut reply),
+        CliOutcome::NotMine
+    );
     assert!(reply.is_empty());
     assert!(!n.enabled());
     n.on_rx_raw(0.0, 0.0, &[1, 2]);
     assert_eq!(n.service(0, Some(T), &id(), &facts()), (None, None));
     let mut st = Store::new();
-    assert_eq!(block_on(n.load(&mut st, &[0; 32], b"")), Ok(()));
+    assert_eq!(block_on(n.load(&mut st, &[0; 32], b"", BUILD)), Ok(()));
     assert_eq!(block_on(n.save(&mut st)), Ok(()));
 }

@@ -28,6 +28,8 @@ pub(super) struct Host<'a, 'e, R: Radio, A> {
     pub(super) sys: &'a mut Sys<'e>,
     pub(super) uptime_secs: u32,
     usb_power: Option<bool>,
+    /// The command came from a remote admin (non-zero sender timestamp).
+    remote: bool,
 }
 
 impl<'a, 'e, R: Radio, A: UplinkHook> Host<'a, 'e, R, A> {
@@ -36,6 +38,7 @@ impl<'a, 'e, R: Radio, A: UplinkHook> Host<'a, 'e, R, A> {
         zc: &'a mut ZcPolicy<RoomMesh<A>>,
         sys: &'a mut Sys<'e>,
         uptime_secs: u32,
+        sender_ts: u32,
     ) -> Self {
         let usb_power = sys.board.external_powered();
         Self {
@@ -44,6 +47,7 @@ impl<'a, 'e, R: Radio, A: UplinkHook> Host<'a, 'e, R, A> {
             sys,
             uptime_secs,
             usb_power,
+            remote: sender_ts != 0,
         }
     }
 
@@ -93,13 +97,18 @@ impl<R: Radio, A: UplinkHook> CliHost for Host<'_, '_, R, A> {
     fn clock_set(&mut self, secs: u32, src: TimeSource) -> Result<(), ClockError> {
         self.sys.env.rtc.set(secs, src)?;
         // A manual or admin set, a companion sync, GPS or a retained clock are trusted; the mesh
-        // time sync never goes through here.
+        // time sync never goes through here. What the uplink signs with follows only the local
+        // ones: a remote admin's `time` or `clock sync` must not date its login tokens.
         if matches!(
             src,
             TimeSource::Manual | TimeSource::Gps | TimeSource::ClockReboot
         ) {
             let now_ms = self.sys.env.ms.millis();
-            self.zc.inner_mut().anchor.set(secs, now_ms);
+            let h = self.zc.inner_mut();
+            h.anchor.set(secs, now_ms);
+            if !self.remote {
+                h.sign_anchor.set(secs, now_ms);
+            }
         }
         if src == TimeSource::Manual {
             let now = self.sys.env.ms.millis();

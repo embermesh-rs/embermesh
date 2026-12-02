@@ -1,9 +1,11 @@
-//! The clock task: one SNTP query to `pool.ntp.org` (UDP 123, 8 s) after each new address
-//! lease, once however many broker sessions run (each waits for the attempt). A valid
-//! answer (checked by `em_app::uplink::sntp::sntp_parse`: mode, stratum, the echoed request
-//! stamp with its random nonce, a time no earlier than 2025 and at most 20 years after the
-//! build) goes to the role as an `SntpSample`; a failure is logged and otherwise ignored (the
-//! mesh time sync can still set the clock).
+//! The clock task: an SNTP query to `pool.ntp.org` (UDP 123, 8 s) after each new address lease,
+//! once however many broker sessions run (each waits for that first attempt). A valid answer
+//! (checked by `em_app::uplink::sntp::sntp_parse`: mode, stratum, the echoed request stamp with
+//! its random nonce, a time no earlier than 2026-03 and at most 20 years after the build) goes
+//! to the role as an `SntpSample`; the role decides whether it signs with it. A failed attempt is
+//! retried 30 s later, then doubling up to 10 minutes, until one succeeds for the lease, and the
+//! queries go on on that schedule while a broker slot waits for a trusted clock
+//! (`crate::pure::sntp_retry`).
 
 /// The NTP server queried.
 pub const NTP_HOST: &str = "pool.ntp.org";
@@ -27,32 +29,44 @@ mod hw {
     use embassy_net::udp::{PacketMetadata, UdpSocket};
     use embassy_net::{IpAddress, IpEndpoint};
     use embassy_time::{Duration, Instant, Timer, with_timeout};
-    use embermesh::uplink::SntpSample;
+    use embermesh::uplink::{MAX_BROKERS, SlotState, SntpSample};
     use log::{info, warn};
     use meshcore::rng::Rng as _;
 
     use super::{LEASE_POLL_MS, NTP_HOST, NTP_PORT, SNTP_TIMEOUT_MS};
     use crate::chip::rng::EspEntropy;
     use crate::net::{NetStack, bind_gen, link_ready, set_clock_gen};
+    use crate::pure::sntp_retry::SntpRetry;
 
-    /// Runs one SNTP query for every new address lease and records the lease it tried
-    /// (`crate::net::clock_gen`), which the connectors wait for. A time goes to the role
-    /// through `UPLINK.post_sntp`.
+    /// Whether a broker slot waits for a trusted clock.
+    fn clock_wanted() -> bool {
+        (0..MAX_BROKERS).any(|i| UPLINK.slot_state(i) == SlotState::NoClock)
+    }
+
+    /// Runs an SNTP query for every new address lease and records the lease it tried
+    /// (`crate::net::clock_gen`), which the connectors wait for; then retries on the schedule of
+    /// [`SntpRetry`]. A time goes to the role through `UPLINK.post_sntp`.
     #[embassy_executor::task]
     pub(crate) async fn clock_task(
         stack: NetStack,
         bufs: &'static mut SntpBufs,
         mut rng: TestedRng<EspEntropy>,
     ) -> ! {
-        let mut done_for = 0;
+        let mut retry = SntpRetry::new();
         loop {
             let lease = bind_gen();
-            if lease == done_for || !link_ready() || !stack.is_config_up() {
+            let now = Instant::now().as_millis();
+            let up = link_ready() && stack.is_config_up();
+            if !up || !retry.due(lease, now, clock_wanted()) {
                 Timer::after(Duration::from_millis(LEASE_POLL_MS)).await;
                 continue;
             }
-            query(stack, bufs, &mut rng).await;
-            done_for = lease;
+            let ok = query(stack, bufs, &mut rng).await;
+            retry.record(lease, Instant::now().as_millis(), ok);
+            if !ok {
+                warn!("sntp: next try in {} s", retry.wait_s());
+            }
+            // The first attempt of a lease releases the connectors, whatever its outcome.
             set_clock_gen(lease);
         }
     }
@@ -87,10 +101,10 @@ mod hw {
         Invalid,
     }
 
-    /// Queries the NTP server once and posts the time to the role. Never fails the caller.
-    /// `rng` supplies the request's nonce (the fraction of its transmit stamp), which the
-    /// server must echo: an off-path forger cannot guess it.
-    async fn query(stack: NetStack, bufs: &mut SntpBufs, rng: &mut TestedRng<EspEntropy>) {
+    /// Queries the NTP server once and posts the time to the role; whether it gave one. Never
+    /// fails the caller. `rng` supplies the request's nonce (the fraction of its transmit
+    /// stamp), which the server must echo: an off-path forger cannot guess it.
+    async fn query(stack: NetStack, bufs: &mut SntpBufs, rng: &mut TestedRng<EspEntropy>) -> bool {
         let timeout = Duration::from_millis(SNTP_TIMEOUT_MS);
         let mut nonce = [0u8; 4];
         rng.fill_bytes(&mut nonce);
@@ -99,9 +113,16 @@ mod hw {
             Ok(Ok(sample)) => {
                 info!("sntp: time {}", sample.unix_secs);
                 UPLINK.post_sntp(sample);
+                true
             }
-            Ok(Err(f)) => warn!("sntp: no time ({f:?})"),
-            Err(_) => warn!("sntp: no answer in {} s", SNTP_TIMEOUT_MS / 1000),
+            Ok(Err(f)) => {
+                warn!("sntp: no time ({f:?})");
+                false
+            }
+            Err(_) => {
+                warn!("sntp: no answer in {} s", SNTP_TIMEOUT_MS / 1000);
+                false
+            }
         }
     }
 

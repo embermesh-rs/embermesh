@@ -61,7 +61,7 @@ impl UplinkPort for Port {
     fn take_news(&mut self) -> UplinkNews {
         core::mem::take(&mut self.news)
     }
-    fn dropped(&self, slot: usize) -> u32 {
+    fn overruns(&self, slot: usize) -> u32 {
         self.lost.get(slot).copied().unwrap_or(0)
     }
 }

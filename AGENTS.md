@@ -36,7 +36,8 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   until soaked. Roles: `companion`, `repeater`, `room-server`, `sensor`,
   `kiss`, the uplink images `repeater-uplink` and `room-server-uplink` (ESP32-S3 boards only,
   feature `wifi`, about 1.38 MB; the same node role as `repeater` and `room-server`, so an OTA moves
-  a node between them), and `observer` (ESP32-S3 boards only, feature `wifi`; built and tested but not released
+  a node between them; built and tested but not released while `UPLINK_RELEASED` in
+  `xtask/src/table.rs` is false), and `observer` (ESP32-S3 boards only, feature `wifi`; built and tested but not released
   while `OBSERVER_RELEASED` in `xtask/src/table.rs` is false; about 1.2 MB); `bringup` and `p256-selftest` are debug-only and never shipped.
 - Output goes to `fw-nrf/out/` (ESP32-S3: `fw-esp/out/`). Details: `docs/building.md`,
   `docs/flashing.md`.

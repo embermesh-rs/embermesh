@@ -6,25 +6,38 @@ use core::pin::pin;
 use core::task::{Context, Waker};
 use embassy_sync::pubsub::WaitResult;
 use embassy_time::MockDriver;
-use embermesh::uplink::{ObserverCreds, Transport};
+use embermesh::uplink::{Auth, ObserverCreds, Transport};
 use std::sync::MutexGuard;
 
-pub(crate) fn config(host: &str, user: &str, password: &str) -> UplinkConfig {
+/// A single-broker configuration: the shared settings and slot 0, as the observer's main
+/// broker (ZephCore's credential file, password login, TLS byte 1).
+pub(crate) struct Single {
+    pub(crate) common: UplinkCommon,
+    pub(crate) b0: BrokerCfg,
+}
+
+pub(crate) fn config(host: &str, user: &str, password: &str) -> Single {
     let mut creds = ObserverCreds::defaults();
     creds.mqtt_host[..host.len()].copy_from_slice(host.as_bytes());
     creds.mqtt_user[..user.len()].copy_from_slice(user.as_bytes());
     creds.mqtt_password[..password.len()].copy_from_slice(password.as_bytes());
-    creds.wifi_ssid[..3].copy_from_slice(b"lab");
-    let mut cfg = UplinkConfig {
-        creds,
-        packets_topic: HString::new(),
-        status_topic: HString::new(),
-        client_id: HString::new(),
-    };
-    let _ = cfg.packets_topic.push_str("meshcore/XXX/AB/packets");
-    let _ = cfg.status_topic.push_str("meshcore/XXX/AB/status");
-    let _ = cfg.client_id.push_str("Observer-AB");
-    cfg
+    let mut common = UplinkCommon::BLANK;
+    common.wifi_ssid[..3].copy_from_slice(b"lab");
+    let _ = common.packets_topic.push_str("meshcore/XXX/AB/packets");
+    let _ = common.status_topic.push_str("meshcore/XXX/AB/status");
+    let _ = common.client_id.push_str("Observer-AB");
+    let mut ext = BrokerCfg::BLANK;
+    ext.enabled = true;
+    ext.auth = Auth::Password;
+    Single {
+        common,
+        b0: embermesh::uplink::broker0_from_creds(&creds, &ext),
+    }
+}
+
+/// Hands `c` to `u` as slot 0 (the other slots are left alone).
+pub(crate) fn configure_single(u: &UplinkShared, c: &Single, reconnect: Reconnect) {
+    u.configure(&c.common, core::slice::from_ref(&c.b0), reconnect);
 }
 
 /// Shared settings as a multi-broker role would give them.
@@ -65,17 +78,19 @@ fn single_config_generations() {
     assert_eq!(u.snapshot(0, &mut common, &mut b), 0);
     assert_eq!((u.cfg_gen(), u.wifi_gen()), (0, 0));
     // The first configuration counts even without a reconnect.
-    u.configure_single(&config("h1", "", ""), Reconnect::None);
+    configure_single(&u, &config("h1", "", ""), Reconnect::None);
     assert_eq!(u.snapshot(0, &mut common, &mut b), 1);
     assert_eq!(b.host_str(), "h1");
     // None: stored, no new generation.
-    u.configure_single(&config("h2", "", ""), Reconnect::None);
+    configure_single(&u, &config("h2", "", ""), Reconnect::None);
     assert_eq!(u.snapshot(0, &mut common, &mut b), 1);
     assert_eq!(b.host_str(), "h2");
-    // Mqtt reconnects slot 0 even with nothing changed.
-    u.configure_single(&config("h2", "", ""), Reconnect::Mqtt);
+    // Mqtt reconnects slot 0 only when something changed.
+    configure_single(&u, &config("h2", "", ""), Reconnect::Mqtt);
+    assert_eq!((u.slot_gen(0), u.cfg_gen(), u.wifi_gen()), (1, 1, 0));
+    configure_single(&u, &config("h3", "", ""), Reconnect::Mqtt);
     assert_eq!((u.slot_gen(0), u.cfg_gen(), u.wifi_gen()), (2, 2, 0));
-    u.configure_single(&config("h2", "", ""), Reconnect::Wifi);
+    configure_single(&u, &config("h3", "", ""), Reconnect::Wifi);
     assert_eq!((u.slot_gen(0), u.cfg_gen(), u.wifi_gen()), (3, 3, 1));
     // The other slots stay unconfigured.
     assert_eq!(gens(&u)[1..], [0; MAX_BROKERS - 1]);
@@ -87,13 +102,20 @@ fn slot_zero_of_the_single_config() {
     let u = UplinkShared::new();
     let mut common = UplinkCommon::BLANK;
     let mut b = BrokerCfg::BLANK;
-    u.configure_single(&config("h1", "usr", "pw"), Reconnect::None);
+    configure_single(&u, &config("h1", "usr", "pw"), Reconnect::None);
     assert_eq!(u.snapshot(0, &mut common, &mut b), 1);
     assert_eq!(b.host_str(), "h1");
     assert!(b.enabled);
     assert_eq!((b.transport, b.auth), (Transport::Tls, Auth::Password));
     assert_eq!(ObserverCreds::field_str(&b.user), "usr");
-    assert_eq!(ObserverCreds::field_str(&common.wifi_ssid), "lab");
+    // A session's copy holds no WiFi settings; the WiFi task's does.
+    assert!(
+        common
+            .wifi_ssid
+            .iter()
+            .chain(&common.wifi_psk)
+            .all(|&x| x == 0)
+    );
     assert_eq!(common.client_id.as_str(), "Observer-AB");
     assert!(common.key_user.is_empty());
     // Out of range: 0 and untouched.
@@ -239,11 +261,11 @@ fn a_slow_slot_loses_its_oldest_and_a_fast_one_nothing() {
         assert_eq!(m.bytes(), &[i as u8]);
     }
     // The counter saturates and ignores slots out of range.
-    u.count_dropped(1, 3);
-    u.count_dropped(1, u64::MAX);
-    u.count_dropped(MAX_BROKERS, 1);
-    assert_eq!((u.dropped(0), u.dropped(1)), (0, u32::MAX));
-    assert_eq!(u.dropped(MAX_BROKERS), 0);
+    u.count_overruns(1, 3);
+    u.count_overruns(1, u64::MAX);
+    u.count_overruns(MAX_BROKERS, 1);
+    assert_eq!((u.overruns(0), u.overruns(1)), (0, u32::MAX));
+    assert_eq!(u.overruns(MAX_BROKERS), 0);
 }
 
 #[test]
@@ -514,9 +536,9 @@ fn static_uplink_serves_the_port() {
     assert_eq!(r.try_next_message_pure().expect("queued").targets, 0b10);
     drop(r);
     let _ = UplinkPort::take_news(&mut p);
-    UPLINK.count_dropped(1, 3);
-    assert_eq!(UplinkPort::dropped(&p, 1), UPLINK.dropped(1));
-    assert_eq!(UplinkPort::dropped(&p, MAX_BROKERS), 0);
+    UPLINK.count_overruns(1, 3);
+    assert_eq!(UplinkPort::overruns(&p, 1), UPLINK.overruns(1));
+    assert_eq!(UplinkPort::overruns(&p, MAX_BROKERS), 0);
     assert_eq!(UplinkPort::link(&p), UPLINK.link());
     UplinkPort::configure(&mut p, &common(), &[broker("x")], Reconnect::Mqtt);
     assert_eq!(p.slot_state(MAX_BROKERS), SlotState::Disabled);

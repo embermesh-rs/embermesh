@@ -25,7 +25,9 @@
 //!   fires when a step moves the clock past it; the replay predicts those steps and drops
 //!   exactly that one status message.
 //! * `CLOCK`: the replay vouches for the clock after boot (`trust_clock`), as a platform with
-//!   a retained clock does; the role publishes its self-advert only from a trusted clock.
+//!   a retained clock does; the role publishes its self-advert only from a trusted clock, and
+//!   trusts no clock more than two years past the build (`below_sign_ceiling`): a case whose
+//!   clock is past that publishes no self-advert.
 //! * `IATA`: `set mqtt.iata` takes letters and digits only; the oracle stores anything, so its
 //!   topics and creds file are not compared until the next valid code.
 //! * `HELP`: the banner lists TLS mode 2, the CA commands and `help brokers` (the extra
@@ -75,6 +77,8 @@ use serde_json::Value;
 const BOARD: &str = "XIAO ESP32S3";
 const VERSION: &str = "1.18.2-zephcore";
 const BUILD_DATE: &str = "2026 Nov 24";
+/// The oracle build's FIRMWARE_BUILD_EPOCH.
+const ORACLE_BUILD_EPOCH: u32 = 1_795_478_400;
 
 // ---- vectors ------------------------------------------------------------------------------------
 
@@ -409,8 +413,7 @@ impl Obs {
             manufacturer: BOARD,
             build: b,
             cli_caps: CliCaps::repeater(),
-            // The oracle build's FIRMWARE_BUILD_EPOCH.
-            build_epoch: 1_795_478_400,
+            build_epoch: ORACLE_BUILD_EPOCH,
             adv_blob_slots: 20,
         };
         let clk = Ms(o.ms.clone());
@@ -894,6 +897,11 @@ fn advert() {
             // HARNESS: begin() alone leaves the name empty and the oracle advertises it; the
             // role names the node Observer-XXXXXXXX at boot, which is never advertised.
             assert!(o.name().starts_with("Observer-") && got.is_empty(), "{id}");
+            continue;
+        }
+        if !embermesh::uplink::below_sign_ceiling(st.rtc_base, ORACLE_BUILD_EPOCH) {
+            // CLOCK: a clock this far past the build is not trusted for signing.
+            assert!(got.is_empty(), "{id}: advertised from an untrusted clock");
             continue;
         }
         assert_eq!(s(&exp["node_name"]), o.name(), "{id}");

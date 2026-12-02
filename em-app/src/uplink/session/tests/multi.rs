@@ -157,7 +157,7 @@ fn every_slot_gets_every_message_and_targets_are_honoured() {
     let c0 = connect_of(&m.events(0));
     assert_eq!((c0.user, c0.password, c0.flags), (None, None, 0x26));
     assert_eq!(m.shared.queued(), 0);
-    assert_eq!((m.shared.dropped(0), m.shared.dropped(1)), (0, 0));
+    assert_eq!((m.shared.overruns(0), m.shared.overruns(1)), (0, 0));
 }
 
 #[test]
@@ -182,7 +182,7 @@ fn a_slot_that_is_down_loses_only_its_oldest() {
     let all: Vec<Vec<u8>> = (0..PUB_QUEUE_LEN as u8 + 3).map(|i| std::vec![i]).collect();
     assert_eq!(m.packets(0), all);
     assert_eq!(m.packets(1), all[3..]);
-    assert_eq!((m.shared.dropped(0), m.shared.dropped(1)), (0, 3));
+    assert_eq!((m.shared.overruns(0), m.shared.overruns(1)), (0, 3));
 }
 
 #[test]
@@ -418,6 +418,130 @@ fn websocket_slots_upgrade_then_speak_mqtt_in_frames() {
         assert!(m.events(s).contains(&Ev::PingReq));
         assert_eq!(m.times(s, is_dial).len(), 1, "slot {s} reconnected");
     }
+}
+
+#[test]
+fn a_broker_ping_on_an_idle_websocket_is_answered_at_once() {
+    let mut t = [broker("ws")];
+    t[0].transport = Transport::Ws;
+    let m = Multi::new(&common(), &t);
+    m.net(0).ws_on = true;
+    let mut b = bufs(1);
+    let sent;
+    {
+        let mut tasks = m.start(&mut b);
+        step(&mut tasks, 1_000, || {});
+        assert_eq!(m.shared.slot_state(0), SlotState::Up);
+        // Nothing queued; the broker pings.
+        sent = m.now();
+        m.net(0).to_client.extend([0x89, 2, b'h', b'i']);
+        step(&mut tasks, 500, || {});
+    }
+    let pongs = m.times(0, |e| *e == Ev::Pong(b"hi".to_vec()));
+    assert_eq!(pongs.len(), 1, "{:?}", m.events(0));
+    // Within the writer's 100 ms tick, not with the next ping 45 s later.
+    assert!(pongs[0] <= sent + 150, "{pongs:?} sent {sent}");
+    assert!(m.times(0, |e| *e == Ev::PingReq).is_empty());
+}
+
+#[test]
+fn a_slot_changed_during_its_token_wait_does_not_dial_the_old_host() {
+    const TOKEN: &[u8] = b"eyJ.eyJ.sig";
+    let m = Multi::new(&common(), &token_pair());
+    let mut b = bufs(1);
+    {
+        let mut tasks = m.start(&mut b);
+        let mut moved = false;
+        step(&mut tasks, 1_000, || {
+            if m.shared.take_news().token_wanted & 1 != 0 {
+                if !moved {
+                    // The console moves the slot while the role signs for the old host.
+                    let mut t = token_pair();
+                    t[0].host = [0; 128];
+                    t[0].host[..3].copy_from_slice(b"new");
+                    m.shared.configure(&common(), &t, Reconnect::Mqtt);
+                    moved = true;
+                }
+                m.shared.post_token(0, Some(TOKEN));
+            }
+        });
+        assert_eq!(m.shared.slot_state(0), SlotState::Up);
+    }
+    let hosts: Vec<_> = m
+        .events(0)
+        .into_iter()
+        .filter_map(|e| match e {
+            Ev::Dial { host, .. } => Some(host),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(hosts, ["new"]);
+}
+
+#[test]
+fn a_slot_changed_while_it_waits_for_a_handshake_does_not_dial_the_old_host() {
+    let mut t = [broker("first"), broker("old")];
+    t[0].transport = Transport::Tls;
+    t[1].transport = Transport::Tls;
+    let m = Multi::new(&common(), &t);
+    m.net(0).dial_delay_ms = 3_000;
+    let mut b = bufs(2);
+    {
+        let mut tasks = m.start(&mut b);
+        step(&mut tasks, 1_000, || {});
+        // Slot 1 waits behind slot 0's handshake; it is moved meanwhile.
+        t[1].host = [0; 128];
+        t[1].host[..3].copy_from_slice(b"new");
+        m.shared.configure(&common(), &t, Reconnect::Mqtt);
+        step(&mut tasks, 4_000, || {});
+        assert_eq!(m.shared.slot_state(1), SlotState::Up);
+    }
+    let hosts: Vec<_> = m
+        .events(1)
+        .into_iter()
+        .filter_map(|e| match e {
+            Ev::Dial { host, .. } => Some(host),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(hosts, ["new"]);
+}
+
+#[test]
+fn a_slot_turned_off_while_the_network_is_down_stops_at_once() {
+    let mut t = [broker("a")];
+    let m = Multi::new(&common(), &t);
+    m.net(0).ready = false;
+    let mut b = bufs(1);
+    {
+        let mut tasks = m.start(&mut b);
+        step(&mut tasks, 1_000, || {});
+        assert_eq!(m.shared.slot_state(0), SlotState::Waiting);
+        t[0].enabled = false;
+        m.shared.configure(&common(), &t, Reconnect::Mqtt);
+        step(&mut tasks, 50, || {});
+        assert_eq!(m.shared.slot_state(0), SlotState::Disabled);
+    }
+    assert!(m.events(0).is_empty());
+}
+
+#[test]
+fn a_session_holds_no_copy_of_the_wifi_password() {
+    let mut t = [broker("a")];
+    t[0].user[..1].copy_from_slice(b"u");
+    t[0].password[..6].copy_from_slice(b"pw-123");
+    let m = Multi::new(&common(), &t);
+    let mut b = bufs(1);
+    {
+        let mut tasks = m.start(&mut b);
+        step(&mut tasks, 500, || {});
+        assert_eq!(m.shared.slot_state(0), SlotState::Up);
+    }
+    let c = &b[0].common;
+    assert!(c.wifi_ssid.iter().chain(&c.wifi_psk).all(|&x| x == 0));
+    assert_eq!(c.status_topic.as_str(), "meshcore/XXX/AB/status");
+    // The broker password was sent, and the session's copy of it wiped after.
+    assert!(b[0].cfg.password.iter().all(|&x| x == 0));
 }
 
 #[test]

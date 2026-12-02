@@ -7,10 +7,13 @@
 
 /// Broker slots with the PSRAM in the heap.
 pub const SLOTS_WITH_PSRAM: usize = 6;
-/// Broker slots without PSRAM (internal heap only).
+/// Broker slots without PSRAM (internal heap only). The uplink add-on's default cap
+/// (`embermesh::uplink::addon::DEFAULT_BROKER_CAP`) is the same number; the firmware checks it
+/// at compile time.
 pub const SLOTS_INTERNAL: usize = 2;
-/// TLS (or secure WebSocket) slots without PSRAM. Equal to [`SLOTS_INTERNAL`] today, so every
-/// slot may use TLS; kept apart so the two limits can move independently.
+/// TLS (or secure WebSocket) slots without PSRAM: as many as there are slots, so any slot may
+/// use TLS. It is its own number because the measured limit is on TLS sessions (about 47 KiB of
+/// heap each); a cap of more plain slots would leave it at 2.
 pub const TLS_INTERNAL: usize = 2;
 
 /// Sockets of the station's stack besides the broker sessions: the DHCP client, DNS, the SNTP

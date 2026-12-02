@@ -124,14 +124,16 @@ ESP32-S3 images (15, built last):
 
 | Board | Images | Status |
 |---|---|---|
-| Seeed XIAO ESP32-S3 + Wio-SX1262 (8 MB) | `xiao_esp32s3_{companion,repeater,room_server,sensor,kiss}`, `xiao_esp32s3_{repeater,room_server}_uplink`, `xiao_esp32s3_observer` | The release board. The observer is built but not released yet. |
+| Seeed XIAO ESP32-S3 + Wio-SX1262 (8 MB) | `xiao_esp32s3_{companion,repeater,room_server,sensor,kiss}`, `xiao_esp32s3_{repeater,room_server}_uplink`, `xiao_esp32s3_observer` | The release board. The observer and the `_uplink` images are built but not released yet. |
 | RAK3112 (the ESP32-S3 module on the RAK3312 core, 16 MB) | `rak3112_{repeater,room_server,sensor,kiss}`, `rak3112_{repeater,room_server}_uplink`, `rak3112_observer` | Development and test only. Built, never released, until it has been soaked. No companion image. |
 
 The `repeater` and `room_server` images carry WiFi OTA only (about 830 KiB, warn target 872 KiB). The
 `repeater_uplink` and `room_server_uplink` images are the same roles with the MQTT broker uplink
-(feature `wifi`: TLS, the WebSocket client, the PSRAM heap and a network thread), about 1.38 MB, warn
-target 1386 KiB; the uplink stays off until `uplink.enable on`. They are built, released and
-OTA-updated like the plain images, and a node can move between the two over the air: the `.ota`
+(feature `wifi`: TLS, the WebSocket client, the PSRAM heap and a network thread), about 1.36 MiB,
+warn target 1360 KiB; the uplink stays off until `uplink.enable on`. They are built and OTA-updated like
+the plain images, but not released until they have passed the hardware tests and a 24 h soak
+(`UPLINK_RELEASED` in `xtask/src/table.rs`, as `OBSERVER_RELEASED` for the observer). A node can
+move between the two over the air: the `.ota`
 package of an `_uplink` image names the plain role (`repeater`, `room-server`), so the node accepts
 it ([ota.md](ota.md#switching-between-feature-sets)).
 

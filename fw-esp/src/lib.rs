@@ -145,8 +145,8 @@ pub type ObserverRoleT = ObserverRole<PortRadio, StaticUplink>;
 /// The store: `/lfs` only (no external flash on these boards).
 pub type Store = em_app::LfsStore<chip::flash::LfsRegion, em_app::storage::device::NoExt>;
 
-/// The blank repeater of [`firmware!`]: with feature `wifi` it holds the uplink add-on, whose
-/// blank value is not all zero (the main broker's default extras).
+/// The blank repeater of [`firmware!`]: with feature `wifi` it holds the uplink add-on (all
+/// zero as well).
 #[doc(hidden)]
 pub const fn blank_repeater() -> RepeaterRoleT {
     #[cfg(feature = "wifi")]
@@ -172,7 +172,12 @@ pub const fn blank_room_server() -> RoomServerRoleT {
     }
 }
 
-/// The repeater's and room server's uplink before boot.
+// The add-on's slot cap before the platform sets it is what fits without PSRAM.
+const _: () =
+    assert!(pure::net_limits::SLOTS_INTERNAL == embermesh::uplink::addon::DEFAULT_BROKER_CAP);
+
+/// The repeater's and room server's uplink before boot: all zero, so the role static stays in
+/// `.bss`.
 #[cfg(feature = "wifi")]
 const fn blank_node_uplink() -> NodeUplink {
     NodeUplink::blank(StaticUplink, embermesh::uplink::addon::Profile::Node)
@@ -1133,7 +1138,7 @@ fn start_net(parts: net::NetParts, spec: &BoardSpec, kind: RoleKind) {
 /// `RoomServer`, `Sensor`, `Kiss` or `Observer` (needs feature `wifi`).
 ///
 /// Emits the ESP-IDF app descriptor (the bootloader checks it), the heap, the role static
-/// (zero-initialised but for the uplink add-on of the `wifi` builds), the executor and the main
+/// (zero-initialised, so it lands in `.bss`), the executor and the main
 /// task. With feature `wifi` the repeater and room server carry the broker uplink.
 #[macro_export]
 macro_rules! firmware {

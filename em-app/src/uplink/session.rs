@@ -5,26 +5,31 @@
 //! shared publish queue, so one broker can fail without touching the others.
 //!
 //! One session: take the slot's settings (a disabled slot waits for a change and holds no
-//! queue reader); with no broker host configured, look again in 10 s; wait for the network;
-//! for a token login, ask the role for a token first (no answer means no trusted clock yet:
-//! the slot shows [`SlotState::NoClock`] and asks again in 30 s); connect (a TLS connect
-//! holds the handshake semaphore, so one handshake runs at a time); upgrade to WebSocket for
-//! the WebSocket transports; send CONNECT (clean session, keepalive 60 s, a retained
+//! queue reader; the session's copy holds no WiFi password); with no broker host configured,
+//! look again in 10 s; wait for the network (a change of the slot cuts the wait short); for a
+//! token login, ask the role for a token first (no answer means no trusted clock yet: the slot
+//! shows [`SlotState::NoClock`] and asks again in 30 s); connect (a TLS connect holds the
+//! handshake semaphore, so one handshake runs at a time); upgrade to WebSocket for the
+//! WebSocket transports; send CONNECT (clean session, keepalive 60 s, a retained
 //! `{"status":"offline"}` will on the status topic, the login the slot's mode asks for) and
-//! wipe the transmit buffer and the token; wait at most 5 s for CONNACK; publish a retained
-//! `{"status":"online"}`; send what is already queued for the slot; only then report the slot
-//! up (the role then publishes its status and advert to that slot). While up, the queue is
-//! checked every 100 ms and PINGREQ goes out 45 s after the last send. The session ends on an
-//! error, a change of the slot's generation or the network going down; then it publishes a
-//! retained offline status and DISCONNECT as best it can.
+//! wipe the transmit buffer, the token and the session's copy of the password; wait at most
+//! 5 s for CONNACK; publish a retained `{"status":"online"}`; send what is already queued for
+//! the slot; only then report the slot up (the role then publishes its status and advert to
+//! that slot). While up, the queue is checked every 100 ms (with any pong the WebSocket reader
+//! owes), and PINGREQ goes out 45 s after the last send. The session ends on an error, a
+//! change of the slot's generation or the network going down; then it publishes a retained
+//! offline status and DISCONNECT as best it can. The slot's generation is checked again after
+//! each wait before the connect (the token, the handshake semaphore), so a slot changed or
+//! turned off meanwhile does not dial the old broker.
 //!
 //! Reading and writing run side by side on the two halves of a [`SplitStream`]: one read is
 //! always pending and is never dropped while the session lives, so the stream does not have
 //! to survive a cancelled read (a TLS read cannot).
 //!
 //! Retries: a failed connect, CONNACK or session waits out the [`Backoff`] (5 s doubling to
-//! 300 s). The backoff restarts only once a session has proven itself (a PINGRESP, or 60 s
-//! up), so a broker that accepts and then drops the connection at once still backs off. A
+//! 300 s). The backoff restarts only once a session has proven itself (a PINGRESP to its own
+//! PINGREQ, or 60 s up), so a broker that accepts and then drops the connection at once still
+//! backs off; a PINGRESP nobody asked for proves nothing. A
 //! change of the slot's generation restarts it too, and reconnects at once (it also cuts
 //! short a backoff or no-host wait).
 //!
@@ -401,8 +406,10 @@ async fn run<C: Connector, G: Rng>(
         if !c.is_ready() {
             shared.set_slot(slot, SlotState::Waiting);
         }
-        c.wait_ready().await;
-        if shared.slot_gen(slot) != generation {
+        // A slot changed or turned off while the network is down takes effect at once.
+        if let Either::Second(()) =
+            select(c.wait_ready(), shared.slot_changed(slot, generation)).await
+        {
             continue;
         }
         if !c.is_ready() {
@@ -422,6 +429,11 @@ async fn run<C: Connector, G: Rng>(
                     pause(shared, slot, generation, NO_CLOCK_RETRY).await;
                     continue;
                 }
+            }
+            // The token names the host of this generation: not for a slot changed meanwhile.
+            if shared.slot_gen(slot) != generation {
+                bufs.token.zeroize();
+                continue;
             }
         }
         shared.set_slot(slot, SlotState::Connecting);
@@ -511,6 +523,10 @@ async fn session<C: Connector, G: Rng>(
         Wire::Tls { verify } => {
             // One TLS handshake at a time: each holds a lot of heap and CPU.
             let ca = s.shared.handshake(verify).await;
+            // Another slot's handshake may have taken a while: this slot may have changed.
+            if s.shared.slot_gen(s.slot) != s.generation {
+                return End::ConfigChanged;
+            }
             connect(c, host, port, wire, &ca).await
         }
     };
@@ -577,9 +593,11 @@ async fn mqtt<S: SplitStream>(
         token.get(..token_len).unwrap_or(&[]),
     )
     .await;
-    // The CONNECT carried the password or token: wipe both whether or not the write worked.
+    // The CONNECT carried the password or token: wipe them whether or not the write worked
+    // (the next connect takes a fresh copy of the settings).
     tx.zeroize();
     token.zeroize();
+    cfg.password.zeroize();
     if let Err(e) = sent {
         return e;
     }
@@ -723,7 +741,7 @@ async fn reader<R: Read>(
 }
 
 /// The write side of a live session; returns why it stopped.
-async fn writer<W: Write>(
+async fn writer<W: Write + Service>(
     wr: &mut W,
     s: &mut Slot<'_, '_>,
     tx: &mut [u8],
@@ -760,6 +778,10 @@ async fn writer<W: Write>(
             }
             if drain_queue(wr, s, tx, drain, common, &st.writing).await? {
                 last_send = Instant::now();
+            } else if wr.pending() {
+                // A pong the reader owes the broker for its ping: a flush sends it, even when
+                // there is nothing else to send. Bounded as any write.
+                flush_tracked(wr, &st.writing).await?;
             }
             let now = Instant::now();
             if let Some(t) = st.ping_sent.get()
@@ -803,7 +825,7 @@ async fn drain_queue<W: Write>(
         };
         *drain = match r {
             WaitResult::Lagged(n) => {
-                s.shared.count_dropped(s.slot, n);
+                s.shared.count_overruns(s.slot, n);
                 continue;
             }
             WaitResult::Message(m) => m,
@@ -821,8 +843,9 @@ async fn drain_queue<W: Write>(
     Ok(sent)
 }
 
-/// Handles broker packets after CONNACK: PINGRESP clears the outstanding ping, other
-/// well-formed packets are ignored, a second CONNACK or bad bytes end the session.
+/// Handles broker packets after CONNACK: a PINGRESP to an outstanding PINGREQ clears it and
+/// proves the session (one nobody asked for is ignored), other well-formed packets are
+/// ignored, a second CONNACK or bad bytes end the session.
 fn absorb(dec: &mut Decoder, mut bytes: &[u8], st: &LiveState) -> Result<(), End> {
     while !bytes.is_empty() {
         let (used, r) = dec.feed(bytes);
@@ -830,8 +853,9 @@ fn absorb(dec: &mut Decoder, mut bytes: &[u8], st: &LiveState) -> Result<(), End
         match r {
             Ok(None) | Ok(Some(Packet::Skipped { .. })) => {}
             Ok(Some(Packet::PingResp)) => {
-                st.ping_sent.set(None);
-                st.pong.set(true);
+                if st.ping_sent.take().is_some() {
+                    st.pong.set(true);
+                }
             }
             Ok(Some(Packet::ConnAck { .. })) | Err(_) => return Err(End::Protocol),
         }
@@ -865,6 +889,18 @@ async fn publish<S: Write>(
             Ok(false)
         }
     }
+}
+
+/// A flush within [`WRITE_TIMEOUT`], with `busy` set until it is done (a WebSocket writer
+/// sends a pending pong in it). A failed flush leaves `busy` set.
+async fn flush_tracked<S: Write>(s: &mut S, busy: &Cell<bool>) -> Result<(), End> {
+    busy.set(true);
+    with_timeout(WRITE_TIMEOUT, s.flush())
+        .await
+        .map_err(|_| End::Timeout)?
+        .map_err(|_| End::Io)?;
+    busy.set(false);
+    Ok(())
 }
 
 /// [`write_bounded`], with `busy` set until the packet is fully written. A failed write

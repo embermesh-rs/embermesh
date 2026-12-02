@@ -8,7 +8,8 @@
 use super::*;
 use crate::signals::CLOCK_LOCK;
 use crate::uplink::mqtt::SKIP_MAX;
-use embermesh::uplink::{Reconnect, TARGETS_ALL, UplinkConfig};
+use crate::uplink::tests::{Single, configure_single};
+use embermesh::uplink::{Reconnect, TARGETS_ALL};
 use std::boxed::Box;
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -59,6 +60,8 @@ enum Ev {
     Upgrade {
         path: String,
     },
+    /// A WebSocket pong frame from the client, with its payload.
+    Pong(Vec<u8>),
 }
 
 /// The scripted network and broker.
@@ -230,6 +233,10 @@ impl Net {
                         .map(|(b, m)| b ^ m)
                         .collect();
                     self.ws_in.drain(..at + 4 + len);
+                    if op == 0x0A {
+                        self.log(Ev::Pong(payload));
+                        continue;
+                    }
                     assert_eq!(op, 2, "binary frames only");
                     self.from_client.extend_from_slice(&payload);
                     self.parse_client();
@@ -561,16 +568,16 @@ struct Rig {
     _g: MutexGuard<'static, ()>,
 }
 
-fn cfg(host: &str, user: &str, password: &str) -> UplinkConfig {
+fn cfg(host: &str, user: &str, password: &str) -> Single {
     crate::uplink::tests::config(host, user, password)
 }
 
 impl Rig {
-    fn new(config: Option<UplinkConfig>) -> Self {
+    fn new(config: Option<Single>) -> Self {
         let g = CLOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared: &'static UplinkShared = Box::leak(Box::new(UplinkShared::new()));
         if let Some(c) = config {
-            shared.configure_single(&c, Reconnect::Wifi);
+            configure_single(shared, &c, Reconnect::Wifi);
         }
         let net = Rc::new(RefCell::new(Net::new()));
         Self { net, shared, _g: g }
@@ -736,8 +743,9 @@ fn password_without_user_is_not_sent() {
 #[test]
 fn verify_ca_mode_passes_the_ca() {
     let mut c = cfg("h", "", "");
-    c.creds.mqtt_tls = 2;
-    c.creds.mqtt_port = 1883;
+    // TLS byte 2: TLS with the certificate check.
+    c.b0.verify_ca = true;
+    c.b0.port = 1883;
     let rig = Rig::new(Some(c));
     rig.shared.set_ca(b"-----BEGIN CERTIFICATE-----");
     let mut conn = rig.conn();
@@ -864,8 +872,7 @@ fn wrong_password_backs_off_to_300_s() {
     // A new password ends the wait at once and starts the backoff over.
     let t = rig.now();
     rig.net().connacks.clear();
-    rig.shared
-        .configure_single(&cfg("h", "obs", "right"), Reconnect::Mqtt);
+    configure_single(rig.shared, &cfg("h", "obs", "right"), Reconnect::Mqtt);
     advance(f.as_mut(), 200);
     let dials = rig.times(is_dial);
     assert!(*dials.last().expect("dialled") <= t + 20);
@@ -947,6 +954,29 @@ fn a_pingresp_proves_the_session() {
 }
 
 #[test]
+fn an_unsolicited_pingresp_proves_nothing() {
+    let rig = Rig::new(Some(cfg("h", "", "")));
+    rig.net().connacks = [Some(5), Some(0)].into();
+    // The broker sends a PINGRESP nobody asked for, right after it accepts.
+    rig.net().after_connack = std::vec![0xD0, 0];
+    let mut conn = rig.conn();
+    let mut bufs = Box::new(MqttBufs::new());
+    let mut f = pin!(run0(&mut conn, rig.shared, &mut bufs));
+    advance(f.as_mut(), 6_000);
+    assert!(rig.shared.link().mqtt_connected);
+    // Closed before the first ping and short of 60 s: not proven.
+    advance(f.as_mut(), 10_000);
+    assert!(rig.times(|e| *e == Ev::PingReq).is_empty());
+    rig.net().eof = true;
+    let closed = rig.now();
+    advance(f.as_mut(), 11_000);
+    let dials = rig.times(is_dial);
+    assert_eq!(dials.len(), 3, "{dials:?}");
+    // 10 s, after the 5 s of the refusal before: the backoff went on.
+    assert!(near(dials[2], closed + 10_000), "{dials:?} closed {closed}");
+}
+
+#[test]
 fn queue_is_drained_before_the_session_is_reported_up() {
     let rig = Rig::new(Some(cfg("h", "", "")));
     // Writes take a poll each, so the drain spans many polls.
@@ -1003,8 +1033,7 @@ fn reads_are_never_cancelled_while_the_session_lives() {
     assert_eq!(rig.times(is_dial).len(), 1);
     assert_eq!(rig.net().cancelled_reads, 0);
     // Ending the session drops the pending read with the stream, and only then.
-    rig.shared
-        .configure_single(&cfg("h", "", ""), Reconnect::Mqtt);
+    configure_single(rig.shared, &cfg("h", "", ""), Reconnect::Wifi);
     advance(f.as_mut(), 300);
     assert_eq!(rig.net().cancelled_reads, 1);
     assert_eq!(rig.times(is_dial).len(), 2);
@@ -1019,8 +1048,7 @@ fn config_change_during_a_failing_connect_retries_at_once() {
     let mut bufs = Box::new(MqttBufs::new());
     let mut f = pin!(run0(&mut conn, rig.shared, &mut bufs));
     advance(f.as_mut(), 1_000);
-    rig.shared
-        .configure_single(&cfg("new", "", ""), Reconnect::Mqtt);
+    configure_single(rig.shared, &cfg("new", "", ""), Reconnect::Mqtt);
     advance(f.as_mut(), 2_500);
     let ev = rig.events();
     let dials: Vec<(u64, String)> = ev
@@ -1044,13 +1072,11 @@ fn config_change_reconnects_with_a_goodbye() {
     let mut f = pin!(run0(&mut conn, rig.shared, &mut bufs));
     advance(f.as_mut(), 1_000);
     // A change without reconnect leaves the session alone.
-    rig.shared
-        .configure_single(&cfg("ignored", "", ""), Reconnect::None);
+    configure_single(rig.shared, &cfg("ignored", "", ""), Reconnect::None);
     advance(f.as_mut(), 1_000);
     assert_eq!(rig.times(is_dial).len(), 1);
     let t = rig.now();
-    rig.shared
-        .configure_single(&cfg("new", "", ""), Reconnect::Mqtt);
+    configure_single(rig.shared, &cfg("new", "", ""), Reconnect::Mqtt);
     advance(f.as_mut(), 1_000);
     let ev = rig.events();
     let tail: Vec<Ev> = ev
@@ -1104,13 +1130,11 @@ fn no_host_waits_10_s_or_for_a_change() {
     advance(f.as_mut(), 25_000);
     assert!(rig.events().is_empty());
     // Configured, but with no host: still nothing.
-    rig.shared
-        .configure_single(&cfg("", "", ""), Reconnect::Mqtt);
+    configure_single(rig.shared, &cfg("", "", ""), Reconnect::Mqtt);
     advance(f.as_mut(), 25_000);
     assert!(rig.events().is_empty());
     // A host set without a reconnect is picked up by the 10 s look.
-    rig.shared
-        .configure_single(&cfg("h", "", ""), Reconnect::None);
+    configure_single(rig.shared, &cfg("h", "", ""), Reconnect::None);
     let t = rig.now();
     advance(f.as_mut(), 11_000);
     let dials = rig.times(is_dial);
@@ -1200,8 +1224,8 @@ fn packet_before_connack_is_refused() {
 #[test]
 fn bad_client_id_is_an_encode_failure_not_a_panic() {
     let mut c = cfg("h", "", "");
-    c.client_id.clear();
-    let _ = c.client_id.push_str("a\0b");
+    c.common.client_id.clear();
+    let _ = c.common.client_id.push_str("a\0b");
     let rig = Rig::new(Some(c));
     let mut conn = rig.conn();
     let mut bufs = Box::new(MqttBufs::new());

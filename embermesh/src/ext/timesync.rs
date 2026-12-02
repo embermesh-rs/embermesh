@@ -236,6 +236,24 @@ impl MeshTimeSync {
         self
     }
 
+    /// The firmware build time this sync bounds its bootstrap step by (UNIX seconds).
+    pub const fn build_epoch(&self) -> u32 {
+        self.build_epoch
+    }
+
+    /// Whether the mesh agrees that the time is `t` (UNIX seconds, at `now_ms`): a consensus of
+    /// at least [`QUORUM`] eligible senders whose midpoint lies within `tol_secs` of `t`. It
+    /// only reads the table, so it works whether or not the sync is enabled; a node that has
+    /// heard too few adverts never corroborates.
+    pub fn corroborates(&self, now_ms: u32, t: u32, tol_secs: u32) -> bool {
+        self.corroborates_at(self.peek(now_ms), t, tol_secs)
+    }
+
+    fn corroborates_at(&self, up: u32, t: u32, tol_secs: u32) -> bool {
+        let c = self.consensus(t, up);
+        c.valid && c.votes_for >= QUORUM && c.mid.unsigned_abs() <= u64::from(tol_secs)
+    }
+
     /// `reset`: forgets everything and takes new settings.
     pub fn reset(&mut self, build_epoch: u32, forward_only: bool) {
         *self = Self::new(forward_only).with_build_epoch(build_epoch);
@@ -1308,5 +1326,26 @@ mod tests {
         f.now = u32::MAX - 200;
         assert!(!f.run(3700), "the clock would wrap");
         assert_eq!(f.sync.steps, 0);
+    }
+
+    #[test]
+    fn the_mesh_corroborates_a_time_it_agrees_with() {
+        let mut f = Fixture::new(EPOCH, false);
+        assert!(
+            !f.sync.corroborates_at(4000, EPOCH + 4000, 86_400),
+            "no votes yet"
+        );
+        f.g(6, 0);
+        let up = 4000;
+        // Six tenured senders that agree with EPOCH + uptime.
+        assert!(f.sync.corroborates_at(up, EPOCH + up, 86_400));
+        assert!(f.sync.corroborates_at(up, EPOCH + up + 80_000, 86_400));
+        assert!(!f.sync.corroborates_at(up, EPOCH + up + 200_000, 86_400));
+        assert!(!f.sync.corroborates_at(up, EPOCH + up - 200_000, 86_400));
+        assert_eq!(f.sync.build_epoch(), EPOCH);
+        // Five are not a quorum.
+        let mut f = Fixture::new(EPOCH, false);
+        f.g(5, 0);
+        assert!(!f.sync.corroborates_at(up, EPOCH + up, 86_400));
     }
 }

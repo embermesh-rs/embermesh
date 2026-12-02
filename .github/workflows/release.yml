@@ -109,11 +109,11 @@ jobs:
       # The xtask is built here, with no secret in the environment, and run as a binary below.
       - name: Build the xtask
         run: cargo build --locked -p xtask --release
-      # Only the images the release publishes (the observers and RAK3112 are not). A size-gate
-      # WARN fails the build, as in build.yml.
+      # Only the images the release publishes (the observers, the `_uplink` images and the RAK3112
+      # are not). A size-gate WARN fails the build, as in build.yml.
       - name: Build the XIAO ESP32-S3 images with the release key
         env:
-          ONLY: xiao_esp32s3_companion xiao_esp32s3_repeater xiao_esp32s3_room_server xiao_esp32s3_repeater_uplink xiao_esp32s3_room_server_uplink xiao_esp32s3_sensor xiao_esp32s3_kiss
+          ONLY: xiao_esp32s3_companion xiao_esp32s3_repeater xiao_esp32s3_room_server xiao_esp32s3_sensor xiao_esp32s3_kiss
         run: |
           set -euo pipefail
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
@@ -123,10 +123,10 @@ jobs:
             echo "::error::xtask build all reported size-gate warnings"
             exit 1
           fi
-          for role in companion repeater room_server repeater_uplink room_server_uplink sensor kiss; do
+          for role in companion repeater room_server sensor kiss; do
             test -s "fw-esp/out/xiao_esp32s3_${role}-merged.bin" || { echo "::error::missing xiao_esp32s3_${role}-merged.bin"; exit 1; }
           done
-          for role in companion repeater room_server repeater_uplink room_server_uplink; do
+          for role in companion repeater room_server; do
             test -s "fw-esp/out/xiao_esp32s3_${role}.ota" || { echo "::error::missing xiao_esp32s3_${role}.ota"; exit 1; }
           done
       # The only step with the signing key: on stdin, out of the environment of the xtask, and no
@@ -197,8 +197,9 @@ jobs:
           fi
 
       # RAK3112 images are for development and test until soaked (`release: false` in
-      # xtask/src/table.rs), and the observer images stay unpublished (OBSERVER_RELEASED there).
-      # They are not in the collect script's list; this refuses one that slips in.
+      # xtask/src/table.rs), and the observer and `_uplink` images stay unpublished
+      # (OBSERVER_RELEASED and UPLINK_RELEASED there). They are not in the collect script's list;
+      # this refuses one that slips in.
       - name: No RAK3112 images in the release
         run: |
           set -euo pipefail
@@ -208,6 +209,10 @@ jobs:
           fi
           if find dist -name '*_observer*' | grep -q . || grep -q '_observer' dist/SHA256SUMS; then
             echo "::error::observer images are not released yet (OBSERVER_RELEASED in xtask/src/table.rs)"
+            exit 1
+          fi
+          if find dist -name '*_uplink*' | grep -q . || grep -q '_uplink' dist/SHA256SUMS; then
+            echo "::error::uplink images are not released yet (UPLINK_RELEASED in xtask/src/table.rs)"
             exit 1
           fi
 

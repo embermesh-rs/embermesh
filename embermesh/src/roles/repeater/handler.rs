@@ -127,6 +127,10 @@ pub struct RepeaterMesh<A = NoUplink> {
     pub(crate) acl: ClientAcl,
     /// The clock as trusted sources set it; the admin replay floor follows it.
     pub(crate) anchor: ClockAnchor,
+    /// The clock as the sources the uplink may sign with set it: the local console, GPS, the
+    /// retained clock and network time (see `crate::uplink::net_time_signable`). A remote
+    /// admin's `time` or `clock sync` moves only [`anchor`](Self::anchor).
+    pub(crate) sign_anchor: ClockAnchor,
     /// The live GPS position in degrees (ZephCore `sensors.node_lat/lon`): what `gps advert share`
     /// advertises and `gps setloc` copies; 0, 0 until the first fix. Never saved.
     pub(crate) live_lat: f64,
@@ -183,6 +187,7 @@ impl<A: UplinkHook> RepeaterMesh<A> {
             manufacturer: None,
             acl: ClientAcl::new(),
             anchor: ClockAnchor::new(),
+            sign_anchor: ClockAnchor::new(),
             live_lat: 0.0,
             live_lon: 0.0,
             ts_flush: TsFlush::new(),

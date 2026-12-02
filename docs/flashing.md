@@ -478,15 +478,16 @@ Two boards, one tool. You flash over the chip's USB-Serial-JTAG port with `espfl
 - **Seeed XIAO ESP32-S3 + Wio-SX1262** (8 MB flash) is the release board. Roles: `companion`,
   `repeater`, `room_server`, `sensor`, `kiss`, the uplink images `repeater-uplink` and
   `room-server-uplink` (their files are `xiao_esp32s3_repeater_uplink` and
-  `xiao_esp32s3_room_server_uplink`), and `observer` (built, not released yet).
+  `xiao_esp32s3_room_server_uplink`; built, not released yet), and `observer` (built, not
+  released yet).
 - **RAK3112** (16 MB flash; it is the module on the RAK3312 core) has `repeater`, `room_server`,
   `sensor`, `kiss`, the two uplink images and `observer`, and no companion. Its images are for development and test. They are built but
   never released until they have been soaked. Do not put them on a node you rely on.
 
 A release publishes, for the XIAO ESP32-S3, a `xiao_esp32s3_<role>-merged.bin` for every role (the
-whole flash, for a USB flash) and a signed `xiao_esp32s3_<role>.ota` for the companion, repeater,
-room server and the two uplink images (for [OTA updates](ota.md)); `<role>` is `repeater_uplink` or
-`room_server_uplink` for those. The RAK3112 and observer images are not published. To flash
+whole flash, for a USB flash) and a signed `xiao_esp32s3_<role>.ota` for the companion, repeater
+and room server (for [OTA updates](ota.md)). The RAK3112, observer and `_uplink` images are not
+published yet. To flash
 with `cargo xtask`, build the images (see [building.md](building.md#esp32-s3-toolchain)); they land
 in `fw-esp/out/`.
 

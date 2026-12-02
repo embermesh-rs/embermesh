@@ -49,7 +49,10 @@ use crate::storage::{Storage, StoreError};
 use crate::tx_guard::TxGate;
 use crate::uplink::addon::{Profile, StatusFacts, UplinkAddon, UplinkHook};
 pub use crate::uplink::addon::{Publish, RETRY_MS, STATUS_PERIOD_MS};
-use crate::uplink::{ObserverCreds, TARGETS_ALL, TOPIC_MAX, UplinkPort};
+use crate::uplink::{
+    NET_STEP_TRUST_SECS, ObserverCreds, TARGETS_ALL, TOPIC_MAX, UplinkPort, below_sign_ceiling,
+    net_time_signable,
+};
 
 /// Raised by the network side when a broker session comes up, a broker wants a login token,
 /// or a time reading arrives. A hint only: the role checks [`UplinkPort::take_news`] on every
@@ -218,7 +221,8 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
         Self {
             disp: Dispatcher::blank(radio),
             core: Core {
-                addon: UplinkAddon::blank(uplink, Profile::Observer),
+                // Profile 0 keeps the blank all zero; the boot sets the observer's.
+                addon: UplinkAddon::blank(uplink, Profile::Node),
                 prefs: NodePrefs::BLANK,
                 timesync: MeshTimeSync::new(false),
                 score: 0.0,
@@ -369,8 +373,10 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
     }
 
     /// The uplink's periodic work (see [`UplinkHook::service`]). A time reading sets the
-    /// clock in either direction (so a later reading corrects an earlier one) and becomes the
-    /// trusted reading; it does not hold off the mesh time sync.
+    /// clock in either direction (so a later reading corrects an earlier one); it does not hold
+    /// off the mesh time sync. It becomes the trusted reading when [`net_time_signable`] allows:
+    /// inside the token window, and within a day of the trusted reading unless the mesh time
+    /// sync's consensus agrees.
     fn service_uplink(&mut self, sys: &mut Sys<'_>) {
         let now = sys.env.ms.millis();
         self.tick_uptime(now);
@@ -384,7 +390,15 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
             let t = s.unix_secs.saturating_add(now.wrapping_sub(s.at_ms) / 1000);
             // `Gps` is the wall clock's external reference that may step back; network time
             // is applied the same way.
-            if sys.env.rtc.set(t, TimeSource::Gps).is_ok() {
+            let cur = self.trusted.as_ref().map(|&(secs, at)| {
+                let since = (self.up_ms.saturating_sub(at) / 1000).min(u64::from(u32::MAX));
+                secs.saturating_add(since as u32)
+            });
+            let ts = &self.core.timesync;
+            let signable = net_time_signable(t, ts.build_epoch(), cur, || {
+                ts.corroborates(now, t, NET_STEP_TRUST_SECS)
+            });
+            if sys.env.rtc.set(t, TimeSource::Gps).is_ok() && signable {
                 self.trusted = Slot::Full((t, self.up_ms));
             }
         }
@@ -422,6 +436,7 @@ impl<R: Radio, U: UplinkPort, S: Storage> BootInPlace<S> for ObserverRole<R, U> 
         sys: &mut Sys<'_>,
         id_rng: &mut dyn CryptoRng,
     ) -> Result<BootReport, StoreError> {
+        self.core.addon.set_profile(Profile::Observer);
         let mut store = ServerStore::new(&mut *storage, cfg.build);
         let (id, source) = boot_server_identity(&mut store, &mut *id_rng).await?;
         self.id = id;
@@ -448,7 +463,11 @@ impl<R: Radio, U: UplinkPort, S: Storage> BootInPlace<S> for ObserverRole<R, U> 
         // A settings file that cannot be read leaves its defaults in RAM, never written over
         // the file; the observer runs on either way.
         let name = cstr_bytes(&self.core.prefs.node_name);
-        let _ = self.core.addon.load(&mut *storage, &key, name).await;
+        let _ = self
+            .core
+            .addon
+            .load(&mut *storage, &key, name, cfg.build_epoch)
+            .await;
 
         self.facts = Facts {
             version: Some(cfg.firmware_version),
@@ -516,10 +535,13 @@ impl<R: Radio, U: UplinkPort> Role for ObserverRole<R, U> {
         }
     }
 
-    /// The platform's retained clock is a trusted reading for the self-advert and the tokens.
+    /// The platform's retained clock is a trusted reading for the self-advert and the tokens,
+    /// up to two years after the build ([`below_sign_ceiling`]).
     fn trust_clock(&mut self, rtc_now: u32, now_ms: u32) {
         self.tick_uptime(now_ms);
-        self.trusted = Slot::Full((rtc_now, self.up_ms));
+        if below_sign_ceiling(rtc_now, self.core.timesync.build_epoch()) {
+            self.trusted = Slot::Full((rtc_now, self.up_ms));
+        }
     }
 
     fn next_deadline(&self, now_ms: u32) -> Option<u32> {

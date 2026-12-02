@@ -6,14 +6,16 @@
 //! publishes it as meshcoretomqtt JSON to every broker, publishes the status every
 //! [`STATUS_PERIOD_MS`], and greets each broker that comes up with the status and the node's
 //! self-advert, sent to that broker only. It signs the login tokens the network side asks for,
-//! with the node's identity key, and only from a trusted clock and with an IATA code set.
+//! with the node's identity key, and only from a trusted clock inside the plausible window
+//! (see [`token_time_ok`]) and with an IATA code set. A token names the audience (or host) of
+//! the configuration last handed to the network side, which is the broker actually dialled.
 //!
 //! The main broker (slot 0) is ZephCore's `/repeater/obs_creds`, read and written as ZephCore
 //! does; its extra settings (WebSocket, login mode, token audience, WebSocket path) and the
 //! other slots live in [`BROKERS_PATH`], which ZephCore ignores. That file is written only
 //! once one of those settings is changed.
 
-use core::fmt;
+use core::fmt::{self, Write as _};
 
 use heapless::{String as HString, Vec};
 use meshcore::consts::{MAX_HASH_SIZE, MAX_TRANS_UNIT, PAYLOAD_TYPE_ADVERT, PAYLOAD_TYPE_TRACE};
@@ -22,15 +24,15 @@ use meshcore::identity::LocalIdentity;
 use meshcore::packet::Packet;
 use zeroize::{Zeroize, Zeroizing};
 
-use super::broker_cli::{self, Applied, BROKER_HELP, BrokerTable};
+use super::broker_cli::{self, Applied, BROKER_HELP, BrokerTable, LOCAL_ONLY, Sender};
 use super::node_cli::{self, NODE_HELP, NodeApplied};
 use super::token::write_token;
 use super::{
-    Auth, BROKER_REC_LEN, BROKERS_HEADER_LEN, BROKERS_PATH, BrokerCfg, CA_MAX, CA_PATH, CREDS_LEN,
-    CREDS_PATH, MAX_BROKERS, ObserverCreds, PUB_PAYLOAD_MAX, Reconnect, SlotState, SntpSample,
-    TARGETS_ALL, TOKEN_MAX, TOKEN_TTL_S, TOPIC_MAX, TopicKind, UplinkCommon, UplinkPort,
-    broker0_from_creds, brokers_header, brokers_header_count, decode_broker_record,
-    encode_broker_record,
+    Auth, BROKER_REC_LEN, BROKERS_HEADER_LEN, BROKERS_PATH, BrokerCfg, BrokersHeader, CA_MAX,
+    CA_PATH, CREDS_LEN, CREDS_PATH, MAX_BROKERS, ObserverCreds, PUB_PAYLOAD_MAX, Reconnect,
+    SlotState, SntpSample, TARGETS_ALL, TOKEN_MAX, TOKEN_TTL_S, TOPIC_MAX, TopicKind, UplinkCommon,
+    UplinkPort, broker0_from_creds, brokers_header, brokers_header_kind, decode_broker_record,
+    encode_broker_record, token_time_ok,
 };
 use crate::cli::util::{utf8_prefix, write_hex};
 use crate::effects::ModemConfig;
@@ -51,8 +53,9 @@ pub const STATUS_PERIOD_MS: u32 = 300_000;
 /// A connect-time status or self-advert that could not be queued is retried this often.
 pub const RETRY_MS: u32 = 1_000;
 
-/// Broker slots a board runs until the platform says otherwise: what fits without PSRAM.
-pub const DEFAULT_BROKER_CAP: usize = 3;
+/// Broker slots a board runs until the platform says otherwise: what fits without PSRAM (two
+/// TLS sessions next to the WiFi driver in the internal heap).
+pub const DEFAULT_BROKER_CAP: usize = 2;
 
 /// Bytes of the node name kept in the MQTT client id, which ends `-` and 8 key hex digits.
 const CLIENT_NAME_MAX: usize = 32 - 9;
@@ -112,7 +115,8 @@ pub trait UplinkHook {
     const PRESENT: bool = true;
 
     /// Reads the uplink settings from `st`; `pubkey` and `name` (the node name, as stored)
-    /// build the topics, the client id and the JSON. Missing files give the defaults.
+    /// build the topics, the client id and the JSON. `build_epoch` (the firmware's build time,
+    /// UNIX seconds) bounds the times a token may carry. Missing files give the defaults.
     ///
     /// # Errors
     ///
@@ -123,6 +127,7 @@ pub trait UplinkHook {
         st: &mut S,
         pubkey: &[u8; 32],
         name: &[u8],
+        build_epoch: u32,
     ) -> Result<(), StoreError>;
     /// Called once at the end of boot: hands the settings to the network side and starts the
     /// status timer.
@@ -138,8 +143,19 @@ pub trait UplinkHook {
     async fn save<S: Storage>(&mut self, st: &mut S) -> Result<(), StoreError>;
     /// The node name changed: the JSON uses it from now on, the client id at the next connect.
     fn set_name(&mut self, name: &[u8]);
-    /// Offers a CLI line to the hook.
-    fn cli(&mut self, line: &str, reply: &mut HString<CLI_REPLY_MAX>) -> CliOutcome;
+    /// Offers a CLI line (raw bytes, as typed or received) from `from` to the hook. A remote
+    /// admin cannot change where a login token goes or how it travels (see [`broker_cli`]).
+    fn cli(&mut self, line: &[u8], from: Sender, reply: &mut HString<CLI_REPLY_MAX>) -> CliOutcome;
+    /// Whether a CA paste (`set mqtt.ca begin`) takes the local console's lines. The default
+    /// has none.
+    fn ca_pasting(&self) -> bool {
+        false
+    }
+    /// One local console line of a CA paste; the empty line ends it and writes the reply.
+    /// The default takes nothing.
+    fn ca_paste_line(&mut self, _line: &[u8], _reply: &mut HString<CLI_REPLY_MAX>) -> CliOutcome {
+        CliOutcome::NotMine
+    }
     /// A received frame as the radio delivered it.
     fn on_rx_raw(&mut self, snr: f32, rssi: f32, raw: &[u8]);
     /// A received frame, decoded, with its score and the wall clock.
@@ -192,6 +208,7 @@ impl UplinkHook for NoUplink {
         _st: &mut S,
         _pubkey: &[u8; 32],
         _name: &[u8],
+        _build_epoch: u32,
     ) -> impl core::future::Future<Output = Result<(), StoreError>> {
         core::future::ready(Ok(()))
     }
@@ -207,7 +224,12 @@ impl UplinkHook for NoUplink {
 
     fn set_name(&mut self, _name: &[u8]) {}
 
-    fn cli(&mut self, _line: &str, _reply: &mut HString<CLI_REPLY_MAX>) -> CliOutcome {
+    fn cli(
+        &mut self,
+        _line: &[u8],
+        _from: Sender,
+        _reply: &mut HString<CLI_REPLY_MAX>,
+    ) -> CliOutcome {
         CliOutcome::NotMine
     }
 
@@ -241,16 +263,18 @@ pub enum Publish {
     Dropped,
 }
 
-/// How the role uses the uplink.
+/// How the role uses the uplink. [`Profile::Node`] is 0, so a forwarding role's blank add-on
+/// is all zero.
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
-    /// The observer: always on, and received packets are queued even while no broker is up
-    /// (they go out after the next connect).
-    Observer,
     /// A forwarding node (repeater, room server): on when bit 0 of the credential file's
     /// `reserved` byte is set (ZephCore's `uplink.enable`), and received packets are published
-    /// only while a broker is up.
-    Node,
+    /// only to the brokers that are up (ZephCore publishes only while connected).
+    Node = 0,
+    /// The observer: always on, and received packets are queued even while no broker is up
+    /// (they go out after the next connect).
+    Observer = 1,
 }
 
 /// What the raw receive hook saw of the frame being dispatched.
@@ -270,15 +294,25 @@ const BROKER0_DEFAULT: BrokerCfg = {
     b
 };
 
+/// Longest token audience: a host name (the credential file's or a slot's, 127 bytes).
+const AUD_MAX: usize = 128;
+
 /// The uplink engine. See the module docs.
 pub struct UplinkAddon<U: UplinkPort> {
     port: U,
     profile: Profile,
+    /// 0 until set: [`DEFAULT_BROKER_CAP`].
     cap: usize,
+    /// The firmware's build time (UNIX seconds), from [`UplinkHook::load`].
+    build_epoch: u32,
     creds: ObserverCreds,
     /// Entry 0 holds the main broker's extra settings; its host, port and login come from
-    /// `creds`.
+    /// `creds`. All blank until [`UplinkHook::load`] sets the defaults.
     brokers: [BrokerCfg; MAX_BROKERS],
+    /// Each slot's token audience (its audience, or its host when none is set) as last handed
+    /// to the network side, NUL padded: a token names the broker that is dialled, not one the
+    /// console has set since.
+    applied_aud: [[u8; AUD_MAX]; MAX_BROKERS],
     ca: Vec<u8, CA_MAX>,
     /// The public key, upper-case hex (`Utils::toHex`).
     pub_hex: [u8; 64],
@@ -291,14 +325,22 @@ pub struct UplinkAddon<U: UplinkPort> {
     dropped: u32,
     /// The CA changed since it was last written.
     ca_dirty: bool,
-    /// The extra brokers changed since they were last written.
+    /// The credential file changed since it was last written.
+    creds_dirty: bool,
+    /// A byte of the extra brokers changed since they were last written.
     brokers_dirty: bool,
+    /// A CA paste takes the local console's lines ([`Profile::Node`]; the observer has its own).
+    pasting: bool,
+    /// The paste did not fit [`CA_MAX`].
+    paste_overflow: bool,
     /// The credential file could not be read at boot (a device error, not a missing file): the
     /// defaults in RAM must not be written over it.
     creds_unreadable: bool,
     /// The same for the extra brokers file.
     brokers_unreadable: bool,
     status_at: u32,
+    /// Slots whose token request waits for the next [`UplinkHook::service`] call.
+    pending_tokens: u8,
     /// Slots that came up and still need their status or self-advert.
     pending_status: u8,
     pending_advert: u8,
@@ -399,24 +441,72 @@ fn slots_of(mask: u8) -> impl Iterator<Item = usize> {
     (0..MAX_BROKERS).filter(move |i| mask & (1 << i) != 0)
 }
 
+/// Why a pasted CA was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaRefusal {
+    /// It did not fit [`CA_MAX`] bytes.
+    TooLarge,
+    /// It holds a private key (pasted by mistake).
+    PrivateKey,
+    /// It holds no PEM certificate.
+    NotPem,
+}
+
+impl fmt::Display for CaRefusal {
+    /// The console's error reply.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge => write!(f, "ERR mqtt.ca too large (max {CA_MAX} bytes), CA cleared"),
+            Self::PrivateKey => {
+                f.write_str("ERR mqtt.ca: that is a private key, refused, CA cleared")
+            }
+            Self::NotPem => f.write_str("ERR mqtt.ca: no PEM certificate, CA cleared"),
+        }
+    }
+}
+
+/// Checks a pasted CA: at most [`CA_MAX`] bytes (`overflow` says the paste did not fit), a PEM
+/// certificate, and no private key.
+///
+/// # Errors
+///
+/// The [`CaRefusal`] that applies.
+pub fn check_ca_paste(ca: &[u8], overflow: bool) -> Result<(), CaRefusal> {
+    const PEM_BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
+    const PEM_END: &[u8] = b"-----END CERTIFICATE-----";
+    const PEM_PRIVATE: &[u8] = b"PRIVATE KEY";
+    let has = |needle: &[u8]| ca.windows(needle.len()).any(|w| w == needle);
+    if overflow {
+        Err(CaRefusal::TooLarge)
+    } else if has(PEM_PRIVATE) {
+        Err(CaRefusal::PrivateKey)
+    } else if !(has(PEM_BEGIN) && has(PEM_END)) {
+        Err(CaRefusal::NotPem)
+    } else {
+        Ok(())
+    }
+}
+
 impl<U: UplinkPort> UplinkAddon<U> {
-    /// An add-on of which every byte is zero (but for what `port` holds and the main broker's
-    /// default extras), `const` so a role can be placed in `.bss`. The broker cap starts at
-    /// [`DEFAULT_BROKER_CAP`].
+    /// An add-on of which every byte is zero for [`Profile::Node`] (but for what `port` holds),
+    /// `const` so a role can be placed in `.bss`. The broker cap is [`DEFAULT_BROKER_CAP`]
+    /// until set, and the main broker's defaults come with [`UplinkHook::load`].
     pub const fn blank(port: U, profile: Profile) -> Self {
         Self {
             port,
             profile,
-            cap: DEFAULT_BROKER_CAP,
+            cap: 0,
+            build_epoch: 0,
             creds: ObserverCreds::BLANK,
             brokers: [
-                BROKER0_DEFAULT,
+                BrokerCfg::BLANK,
                 BrokerCfg::BLANK,
                 BrokerCfg::BLANK,
                 BrokerCfg::BLANK,
                 BrokerCfg::BLANK,
                 BrokerCfg::BLANK,
             ],
+            applied_aud: [[0; AUD_MAX]; MAX_BROKERS],
             ca: Vec::new(),
             pub_hex: [0; 64],
             name: [0; 32],
@@ -428,10 +518,14 @@ impl<U: UplinkPort> UplinkAddon<U> {
             stage: [0; PUB_PAYLOAD_MAX],
             dropped: 0,
             ca_dirty: false,
+            creds_dirty: false,
             brokers_dirty: false,
+            pasting: false,
+            paste_overflow: false,
             creds_unreadable: false,
             brokers_unreadable: false,
             status_at: 0,
+            pending_tokens: 0,
             pending_status: 0,
             pending_advert: 0,
             retry_at: 0,
@@ -439,6 +533,12 @@ impl<U: UplinkPort> UplinkAddon<U> {
             rx_clock: 0,
             next_at: None,
         }
+    }
+
+    /// Sets how the role uses the uplink. A role whose blank must stay all zero (the observer)
+    /// builds it with [`Profile::Node`] and sets its own here, before [`UplinkHook::load`].
+    pub fn set_profile(&mut self, profile: Profile) {
+        self.profile = profile;
     }
 
     /// Sets how many broker slots the board runs (clamped to 1..=[`MAX_BROKERS`]). Call it
@@ -450,7 +550,10 @@ impl<U: UplinkPort> UplinkAddon<U> {
 
     /// How many broker slots the board runs.
     pub fn broker_cap(&self) -> usize {
-        self.cap
+        match self.cap {
+            0 => DEFAULT_BROKER_CAP,
+            n => n,
+        }
     }
 
     /// The network port.
@@ -468,9 +571,10 @@ impl<U: UplinkPort> UplinkAddon<U> {
         &self.creds
     }
 
-    /// The WiFi, main broker and location settings, to change; hand them over with
-    /// [`reconfigure`](Self::reconfigure).
+    /// The WiFi, main broker and location settings, to change (they are written at the next
+    /// save); hand them over with [`reconfigure`](Self::reconfigure).
     pub fn creds_mut(&mut self) -> &mut ObserverCreds {
+        self.creds_dirty = true;
         &mut self.creds
     }
 
@@ -512,7 +616,9 @@ impl<U: UplinkPort> UplinkAddon<U> {
         &self.pub_hex
     }
 
-    /// Messages dropped since boot: refused by the uplink queue or too long to publish.
+    /// Messages dropped since boot: refused by the uplink queue or too long to publish. The
+    /// messages a broker lost by falling behind are its queue overruns
+    /// ([`UplinkPort::overruns`]).
     pub fn dropped(&self) -> u32 {
         self.dropped
     }
@@ -572,14 +678,22 @@ impl<U: UplinkPort> UplinkAddon<U> {
         // Slot 0 holds the whole main broker for the call, then its extras again; `b0` and
         // `common` wipe themselves when they go.
         core::mem::swap(&mut self.brokers[0], &mut b0);
+        let cap = self.broker_cap();
         self.port
-            .configure(&common, &self.brokers[..self.cap], reconnect);
+            .configure(&common, &self.brokers[..cap], reconnect);
+        for (aud, b) in self.applied_aud.iter_mut().zip(&self.brokers) {
+            let a = match b.audience_str() {
+                "" => b.host_str(),
+                a => a,
+            };
+            broker_cli::set_text(aud, a);
+        }
         core::mem::swap(&mut self.brokers[0], &mut b0);
     }
 
     /// The slots under the cap whose session is up.
     pub fn up_mask(&self) -> u8 {
-        (0..self.cap)
+        (0..self.broker_cap())
             .filter(|&i| self.port.slot_state(i) == SlotState::Up)
             .fold(0, |m, i| m | (1 << i))
     }
@@ -681,22 +795,26 @@ impl<U: UplinkPort> UplinkAddon<U> {
         self.publish_json(targets, TopicKind::Packets, r)
     }
 
-    /// Answers the token request of `slot`: a token for the slot's audience (its host when
-    /// none is set), valid for [`TOKEN_TTL_S`] from `trusted`. Refused without a trusted time,
-    /// without an IATA code, or for a slot over the cap. The token is wiped after it is handed
-    /// over.
+    /// Answers the token request of `slot`: a token for the slot's audience as last handed to
+    /// the network side (its host when none is set), valid for [`TOKEN_TTL_S`] from `trusted`.
+    /// Refused without a trusted time, with one outside the plausible window
+    /// ([`token_time_ok`]: before 2026-03 or more than two years after the build), without an
+    /// IATA code, for a slot with no host, or for a slot over the cap. The token is wiped after
+    /// it is handed over.
     fn answer_token(&mut self, slot: usize, trusted: Option<u32>, id: &LocalIdentity) {
-        let iat = trusted.filter(|&t| t != 0);
-        let Some(iat) = iat.filter(|_| slot < self.cap && self.iata() != "XXX") else {
+        let build = self.build_epoch;
+        let iat = trusted.filter(|&t| token_time_ok(t, build));
+        let ok = slot < self.broker_cap() && self.iata() != "XXX";
+        let Some(iat) = iat.filter(|_| ok) else {
             self.port.post_token(slot, None);
             return;
         };
-        let b = &self.brokers[slot];
-        let aud = match (b.audience_str(), slot) {
-            ("", 0) => utf8_prefix(cstr_bytes(&self.creds.mqtt_host)),
-            ("", _) => b.host_str(),
-            (a, _) => a,
-        };
+        let aud = utf8_prefix(cstr_bytes(&self.applied_aud[slot]));
+        if aud.is_empty() {
+            // No host was handed over for the slot: there is no broker to name.
+            self.port.post_token(slot, None);
+            return;
+        }
         let mut buf = Zeroizing::new([0u8; TOKEN_MAX]);
         match write_token(&mut buf, id, aud, iat, iat.saturating_add(TOKEN_TTL_S)) {
             Ok(n) => self.port.post_token(slot, Some(&buf[..n])),
@@ -755,21 +873,24 @@ impl<U: UplinkPort> UplinkAddon<U> {
         best
     }
 
-    /// Resets the broker slots to their defaults.
+    /// Resets the broker slots to their defaults (the old values are wiped as they are
+    /// replaced).
     fn reset_brokers(&mut self) {
-        for b in &mut self.brokers {
-            b.zeroize();
-        }
+        self.brokers.fill(BrokerCfg::BLANK);
         self.brokers[0] = BROKER0_DEFAULT;
     }
 
-    /// Reads the extra brokers file over the defaults. A file with a wrong magic or version
-    /// counts as missing (and is replaced at the next save).
+    /// Reads the extra brokers file over the defaults. A file with a wrong magic counts as
+    /// missing (and is replaced at the next save); one of a layout version this firmware does
+    /// not know (written by a newer one) is [`StoreError::Io`]: the defaults are used and the
+    /// file is never written over.
     async fn load_brokers<S: Storage>(&mut self, st: &mut S) -> Result<(), StoreError> {
         let mut hdr = [0u8; BROKERS_HEADER_LEN];
         let got = read_at(st, BROKERS_PATH, 0, &mut hdr).await?;
-        let Some(n) = brokers_header_count(&hdr[..got]) else {
-            return Ok(());
+        let n = match brokers_header_kind(&hdr[..got]) {
+            BrokersHeader::Foreign => return Ok(()),
+            BrokersHeader::UnknownVersion(_) => return Err(StoreError::Io),
+            BrokersHeader::Records(n) => n,
         };
         let mut rec = Zeroizing::new([0u8; BROKER_REC_LEN]);
         for (i, cfg) in self.brokers.iter_mut().enumerate().take(n) {
@@ -784,6 +905,51 @@ impl<U: UplinkPort> UplinkAddon<U> {
     }
 }
 
+impl<U: UplinkPort> UplinkAddon<U> {
+    /// A forwarding node's CA commands: `get mqtt.ca`, and `set mqtt.ca begin|clear` from the
+    /// local console only. `None` for another line.
+    fn ca_command(
+        &mut self,
+        line: &[u8],
+        from: Sender,
+        reply: &mut HString<CLI_REPLY_MAX>,
+    ) -> Option<CliOutcome> {
+        if line == b"get mqtt.ca" {
+            if self.ca.is_empty() {
+                let _ = reply.push_str("(not set)");
+            } else {
+                let _ = write!(reply, "{} bytes", self.ca.len());
+            }
+            return Some(CliOutcome::Done { save: false });
+        }
+        let val = line.strip_prefix(b"set mqtt.ca ")?;
+        if from == Sender::Remote {
+            let _ = reply.push_str(LOCAL_ONLY);
+            return Some(CliOutcome::Done { save: false });
+        }
+        Some(match val {
+            b"begin" => {
+                // The paste (or nothing, if it fails) replaces the old CA.
+                self.wipe_ca();
+                self.pasting = true;
+                self.paste_overflow = false;
+                let _ = reply.push_str("mqtt.ca: paste the PEM certificate, then an empty line");
+                CliOutcome::Done { save: false }
+            }
+            b"clear" => {
+                self.wipe_ca();
+                self.reboot_required = true;
+                let _ = reply.push_str("mqtt.ca cleared (reboot to apply)");
+                CliOutcome::Done { save: true }
+            }
+            _ => {
+                let _ = reply.push_str("ERR mqtt.ca: use begin or clear");
+                CliOutcome::Done { save: false }
+            }
+        })
+    }
+}
+
 impl<U: UplinkPort> UplinkHook for UplinkAddon<U> {
     /// Reads the credential file (ZephCore's defaults if it is missing or short), the CA
     /// (left out if it cannot be read or is over [`CA_MAX`]) and the extra brokers file.
@@ -792,7 +958,10 @@ impl<U: UplinkPort> UplinkHook for UplinkAddon<U> {
         st: &mut S,
         pubkey: &[u8; 32],
         name: &[u8],
+        build_epoch: u32,
     ) -> Result<(), StoreError> {
+        self.build_epoch = build_epoch;
+        self.creds_dirty = false;
         let mut hex = HString::<64>::new();
         write_hex(&mut hex, pubkey);
         self.pub_hex.copy_from_slice(hex.as_bytes());
@@ -851,11 +1020,13 @@ impl<U: UplinkPort> UplinkHook for UplinkAddon<U> {
         }
     }
 
-    /// The credential file (atomically, from a buffer wiped after use), the CA file (only
-    /// when it changed; removed when there is no CA) and the extra brokers file (only when
-    /// it changed).
+    /// The credential file (only when it changed; atomically, from a buffer wiped after use),
+    /// the CA file (only when it changed; removed when there is no CA) and the extra brokers
+    /// file (only when a byte of it changed).
     async fn save<S: Storage>(&mut self, st: &mut S) -> Result<(), StoreError> {
-        let creds = if self.creds_unreadable {
+        let creds = if !self.creds_dirty {
+            Ok(())
+        } else if self.creds_unreadable {
             // The file is there but could not be read: keep it rather than write defaults
             // over the settings it holds.
             Err(StoreError::Io)
@@ -864,6 +1035,9 @@ impl<U: UplinkPort> UplinkHook for UplinkAddon<U> {
             st.write_atomic(CREDS_PATH, &mut SliceSource::new(&img[..]))
                 .await
         };
+        if creds.is_ok() {
+            self.creds_dirty = false;
+        }
         let ca = if !self.ca_dirty {
             Ok(())
         } else if self.ca.is_empty() {
@@ -907,8 +1081,10 @@ impl<U: UplinkPort> UplinkHook for UplinkAddon<U> {
     /// The per-broker commands (see [`broker_cli`]). For the observer a change is handed to
     /// the network side at once (each broker whose settings moved reconnects). A forwarding
     /// node ([`Profile::Node`]) also answers ZephCore's `uplink.*` commands (see
-    /// [`node_cli`]), and its changes apply at the next boot, as ZephCore's.
-    fn cli(&mut self, line: &str, reply: &mut HString<CLI_REPLY_MAX>) -> CliOutcome {
+    /// [`node_cli`]) and the CA commands (`set mqtt.ca begin|clear` from the local console,
+    /// `get mqtt.ca`), and its changes apply at the next boot, as ZephCore's. A remote change
+    /// of the main broker's host (`uplink.mqtt.host`) clears its token audience.
+    fn cli(&mut self, line: &[u8], from: Sender, reply: &mut HString<CLI_REPLY_MAX>) -> CliOutcome {
         let live = self.profile == Profile::Observer;
         if !live {
             let link = self.port.link();
@@ -916,29 +1092,47 @@ impl<U: UplinkPort> UplinkHook for UplinkAddon<U> {
                 NodeApplied::NotMine => {}
                 NodeApplied::Shown => return CliOutcome::Done { save: false },
                 NodeApplied::Changed => {
+                    self.creds_dirty = true;
                     self.reboot_required = true;
+                    if from == Sender::Remote
+                        && line.starts_with(b"set uplink.mqtt.host ")
+                        && self.brokers[0].audience[0] != 0
+                    {
+                        self.brokers[0].audience.fill(0);
+                        self.brokers_dirty = true;
+                    }
                     return CliOutcome::Done { save: true };
                 }
             }
+            if let Some(out) = self.ca_command(line, from, reply) {
+                return out;
+            }
         }
+        // The extra brokers' keys and values are text; another line is not theirs.
+        let Ok(line) = core::str::from_utf8(line) else {
+            return CliOutcome::NotMine;
+        };
+        let cap = self.broker_cap();
         let port = &self.port;
         let mut t = BrokerTable {
             creds: &mut self.creds,
             brokers: &mut self.brokers,
-            cap: self.cap,
+            cap,
             live,
         };
         let applied = broker_cli::run(
             line,
             &mut t,
-            |s| (port.slot_state(s), port.dropped(s)),
+            |s| (port.slot_state(s), port.overruns(s)),
+            from,
             reply,
         );
         match applied {
             Applied::NotMine => CliOutcome::NotMine,
             Applied::Shown => CliOutcome::Done { save: false },
-            Applied::Changed => {
-                self.brokers_dirty = true;
+            Applied::Changed { brokers, creds } => {
+                self.brokers_dirty |= brokers;
+                self.creds_dirty |= creds;
                 if !live {
                     self.reboot_required = true;
                 } else if self.enabled() {
@@ -949,6 +1143,42 @@ impl<U: UplinkPort> UplinkHook for UplinkAddon<U> {
         }
     }
 
+    fn ca_pasting(&self) -> bool {
+        self.pasting
+    }
+
+    /// A line of the PEM text; the empty line checks the paste, keeps it (saved, applied at the
+    /// next boot) or clears the CA, and replies.
+    fn ca_paste_line(&mut self, line: &[u8], reply: &mut HString<CLI_REPLY_MAX>) -> CliOutcome {
+        if !self.pasting {
+            return CliOutcome::NotMine;
+        }
+        if !line.is_empty() {
+            if self.ca.extend_from_slice(line).is_err() || self.ca.push(b'\n').is_err() {
+                self.paste_overflow = true;
+            }
+            return CliOutcome::Done { save: false };
+        }
+        self.pasting = false;
+        let overflow = core::mem::take(&mut self.paste_overflow);
+        match check_ca_paste(&self.ca, overflow) {
+            Ok(()) => {
+                let _ = write!(
+                    reply,
+                    "mqtt.ca={} bytes (saved, reboot to apply)",
+                    self.ca.len()
+                );
+            }
+            Err(e) => {
+                self.wipe_ca();
+                let _ = write!(reply, "{e}");
+            }
+        }
+        self.ca_dirty = true;
+        self.reboot_required = true;
+        CliOutcome::Done { save: true }
+    }
+
     fn on_rx_raw(&mut self, _snr: f32, rssi: f32, raw: &[u8]) {
         let n = raw.len().min(MAX_TRANS_UNIT);
         self.rx.rssi = rssi;
@@ -956,9 +1186,15 @@ impl<U: UplinkPort> UplinkHook for UplinkAddon<U> {
         self.rx.len = n;
     }
 
-    /// `enqueuePacket`: the packet JSON of the frame just received, for every broker.
+    /// `enqueuePacket`: the packet JSON of the frame just received, for every broker (a
+    /// forwarding node: for the brokers that are up, as ZephCore publishes only while
+    /// connected).
     fn on_rx(&mut self, pkt: &Packet, score: f32, epoch: u32) {
-        if !self.enabled() || (self.profile == Profile::Node && self.up_mask() == 0) {
+        let targets = match self.profile {
+            Profile::Observer => TARGETS_ALL,
+            Profile::Node => self.up_mask(),
+        };
+        if !self.enabled() || targets == 0 {
             return;
         }
         let len = self.rx.len.min(MAX_TRANS_UNIT);
@@ -977,13 +1213,15 @@ impl<U: UplinkPort> UplinkHook for UplinkAddon<U> {
             hash: Some(zc_packet_hash(pkt)),
         };
         let r = write_packet_json(&mut self.stage, &p);
-        self.publish_json(TARGETS_ALL, TopicKind::Packets, r);
+        self.publish_json(targets, TopicKind::Packets, r);
     }
 
     /// Takes the news: answers token requests, greets each broker that came up with the
     /// status and the self-advert (that broker only), retries what could not be queued, and
-    /// runs the status timer. A time reading in the news counts as trusted at once, and is the
-    /// status timestamp, as the role sets its clock from it.
+    /// runs the status timer. A time reading in the news is the status timestamp at once (the
+    /// role sets its clock from it), but it is the role that decides whether to sign with it:
+    /// while one is in the news, the tokens and the greetings wait for the next call, which is
+    /// due at once, with the role's verdict in `trusted_epoch`.
     fn service(
         &mut self,
         now_ms: u32,
@@ -996,24 +1234,27 @@ impl<U: UplinkPort> UplinkHook for UplinkAddon<U> {
             return (None, None);
         }
         let news = self.port.take_news();
-        let sntp_now = news.sntp.map(|s| {
-            s.unix_secs
-                .saturating_add(now_ms.wrapping_sub(s.at_ms) / 1000)
-        });
-        let trusted = sntp_now.or(trusted_epoch);
-        let wall = sntp_now.unwrap_or(f.epoch);
-        for slot in slots_of(news.token_wanted) {
-            self.answer_token(slot, trusted, id);
-        }
+        self.pending_tokens |= news.token_wanted;
         if news.connected != 0 {
             self.pending_status |= news.connected;
             self.pending_advert |= news.connected;
             self.retry_at = now_ms;
         }
-        self.retry_pending(now_ms, trusted, wall, id, f);
-        self.run_status_timer(now_ms, wall, f);
+        if let Some(s) = news.sntp {
+            let wall = s
+                .unix_secs
+                .saturating_add(now_ms.wrapping_sub(s.at_ms) / 1000);
+            self.run_status_timer(now_ms, wall, f);
+            self.next_at = Some(now_ms);
+            return (news.sntp, self.next_at);
+        }
+        for slot in slots_of(core::mem::take(&mut self.pending_tokens)) {
+            self.answer_token(slot, trusted_epoch, id);
+        }
+        self.retry_pending(now_ms, trusted_epoch, f.epoch, id, f);
+        self.run_status_timer(now_ms, f.epoch, f);
         self.next_at = Some(self.next_deadline(now_ms));
-        (news.sntp, self.next_at)
+        (None, self.next_at)
     }
 
     fn enabled(&self) -> bool {

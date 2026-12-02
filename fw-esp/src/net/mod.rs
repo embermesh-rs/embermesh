@@ -153,9 +153,14 @@ mod hw {
     /// The network thread's stack (esp-rtos allocates it from internal memory). A TLS handshake
     /// with the WiFi driver's calls peaks at about 10 KiB.
     const NET_STACK: usize = 16 * 1024;
-    /// Internal heap the thread start leaves free beyond its stack (esp-rtos's own overhead and
-    /// guard).
-    const NET_STACK_MARGIN: usize = 2 * 1024;
+    /// What esp-rtos adds to the stack it allocates: the stack guard word and its offset, and
+    /// the rounding up to 16 bytes (about 80 bytes); kept generous.
+    const NET_STACK_EXTRA: usize = 512;
+    /// esp-rtos's task record, allocated from internal memory next to the stack (a few hundred
+    /// bytes); kept generous.
+    const NET_TASK_RECORD: usize = 1024;
+    /// The alignment esp-rtos allocates the stack with.
+    const NET_STACK_ALIGN: usize = 16;
     /// The network thread's priority: below the mesh thread and the radio driver's timer
     /// thread (2).
     const NET_PRIO: u32 = 1;
@@ -327,22 +332,27 @@ mod hw {
     }
 
     /// Starts the broker uplink on its own thread: hands `parts` and the upload page's `names`
-    /// (`None`: no upload page on the station) over, raises the calling (mesh) thread above it, and creates the thread. The thread
-    /// then brings WiFi, the stack and TLS up and spawns the WiFi, stack, clock, session and
-    /// upload-page tasks on its executor; a failure there is logged and leaves the mesh
-    /// running without the uplink. Call once, from the mesh thread, after the scheduler started.
+    /// (`None`: no upload page on the station) over, raises the calling (mesh) thread above it,
+    /// and creates the thread. The thread then brings WiFi, the stack and TLS up and spawns the
+    /// WiFi, stack, clock, session and upload-page tasks on its executor; a failure there is
+    /// logged and leaves the mesh running without the uplink. Call once, from the mesh thread,
+    /// after the scheduler started.
     ///
     /// # Errors
     ///
     /// [`StartError::Spawn`] on a second call; [`StartError::NoMemory`] when the internal heap
-    /// cannot hold the thread's stack. Nothing runs then.
+    /// has no free block that holds the thread's stack (esp-rtos would panic on it). Nothing
+    /// runs then.
     pub fn start(parts: NetParts, names: Option<PageNames>) -> Result<(), StartError> {
         if STARTED.swap(true, Ordering::AcqRel) {
             return Err(StartError::Spawn);
         }
-        let internal = internal_free();
-        if internal < NET_STACK + NET_STACK_MARGIN {
-            error!("net: {internal} bytes of internal heap free, the thread needs {NET_STACK}");
+        if !thread_memory_fits() {
+            error!(
+                "net: no internal heap block of {} bytes for the thread's stack ({} bytes free)",
+                NET_STACK + NET_STACK_EXTRA,
+                internal_free()
+            );
             return Err(StartError::NoMemory);
         }
         HANDOVER.lock(|h| *h.borrow_mut() = Some(Handover { parts, names }));
@@ -352,14 +362,50 @@ mod hw {
         Ok(())
     }
 
+    /// Whether the internal heap can hold the network thread now: one block for its stack (with
+    /// esp-rtos's guard and alignment) and one for its task record, tried for real and given
+    /// back. The free total is not enough: the heap may be split into smaller blocks, and esp-rtos
+    /// panics when its allocation fails. Only the mesh thread and the radio driver allocate
+    /// between this check and the thread creation, and they keep their memory, so a block found
+    /// free stays free.
+    #[allow(unsafe_code)] // A heap probe, see the SAFETY comments.
+    fn thread_memory_fits() -> bool {
+        use core::alloc::{GlobalAlloc, Layout};
+        let internal = MemoryCapability::Internal.into();
+        let (Ok(stack), Ok(record)) = (
+            Layout::from_size_align(NET_STACK + NET_STACK_EXTRA, NET_STACK_ALIGN),
+            Layout::from_size_align(NET_TASK_RECORD, NET_STACK_ALIGN),
+        ) else {
+            return false;
+        };
+        // SAFETY: `alloc_caps` is the heap's own allocation call with a non-zero layout; a null
+        // result is checked before use.
+        let s = unsafe { esp_alloc::HEAP.alloc_caps(internal, stack) };
+        if s.is_null() {
+            return false;
+        }
+        // SAFETY: as above.
+        let r = unsafe { esp_alloc::HEAP.alloc_caps(internal, record) };
+        let fits = !r.is_null();
+        // SAFETY: each non-null pointer came from `esp_alloc::HEAP` with this layout just above
+        // and was never used or handed out; it is given back once.
+        unsafe {
+            if fits {
+                esp_alloc::HEAP.dealloc(r, record);
+            }
+            esp_alloc::HEAP.dealloc(s, stack);
+        }
+        fits
+    }
+
     /// Creates the network thread on core 0.
     #[allow(unsafe_code)] // esp-rtos thread creation, see the SAFETY comment.
     fn create_net_thread() {
         // SAFETY: the parameter is null and `net_thread` never reads it, so there is no data
         // whose lifetime or `Send`-ness the thread could violate. `net_thread` takes everything
         // it needs from `HANDOVER`, a critical-section mutex. The stack size covers the
-        // handshake (measured), and `start` checked the internal heap can hold it. Called once
-        // (`STARTED`).
+        // handshake (measured), and `start` checked the internal heap has a block for it
+        // (`thread_memory_fits`). Called once (`STARTED`).
         unsafe {
             esp_radio_rtos_driver::task_create(
                 "net",

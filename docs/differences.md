@@ -170,29 +170,46 @@ the two in place. It is not released yet. Deliberate differences:
 9. **New topics (after `set mqtt.iata`) and a new client id (after `set name`) apply at the next
    reconnect.**
 10. **SNTP may set the clock in either direction**, and does not start the 7-day hold-off of the
-    mesh time sync.
+    mesh time sync. A failed SNTP query is retried (30 s, doubling to 10 minutes) until one
+    succeeds, and again on that schedule while a broker waits for a trusted clock; ZephCore
+    queries once.
 11. **The self-advert is sent only from a trusted clock** (retained clock or SNTP), and its
-    timestamp is capped at the last trusted reading plus the time since.
+    timestamp is capped at the last trusted reading plus the time since. A clock more than two
+    years past the firmware build is never trusted. An SNTP answer still sets the clock as
+    ZephCore's does, but it becomes the trusted reading only if it is within a day of the
+    trusted reading before it (or there was none), or the mesh time sync's consensus agrees
+    with it: one bad time server cannot date the self-advert or a login token far ahead.
 12. **The connect-time status and self-advert are retried every second** if the queue is full.
     Queued packets are sent before the status.
-13. **Unreadable credentials are never overwritten with defaults.** The CA file is written only
-    when the CA changes.
+13. **Unreadable credentials are never overwritten with defaults.** The credentials file is
+    written only when it changed, the CA file only when the CA changes.
 14. **`erase` replies before it formats**, and the node reboots 2 seconds later.
 15. **A first boot on a volume without role data is never formatted.**
-16. **The reconnect backoff resets only after a session proves itself** (the first PINGRESP, or 60
-    seconds up), not on CONNACK.
+16. **The reconnect backoff resets only after a session proves itself** (a PINGRESP to the
+    session's own PINGREQ, or 60 seconds up), not on CONNACK.
 17. **The SNTP request carries a random nonce** that the answer must echo, and the answer must pass
-    a plausibility window (2025 to 20 years after the build).
+    a plausibility window (March 2026 to 20 years after the build).
 18. **`start ota` and `stop ota` open and close a firmware upload page** on the observer's network
     address, with no reboot. They are not in the `help` banner. After an installed update, and
     after a failed boot selection, the observer reboots. See [ota.md](ota.md#observer).
-19. **More brokers.** Up to 6 brokers (3 on a board without PSRAM): the main one from the
+19. **More brokers.** Up to 6 brokers (2 on a board without PSRAM): the main one from the
     credentials file, the others set with `set mqttN.*` (`help brokers` lists them). The main
     broker can also use WebSocket and a login token signed with the node key (`set mqtt.transport`,
-    `mqtt.auth`, `mqtt.audience`, `mqtt.path`). These settings live in
-    `/repeater/uplink_brokers`, which ZephCore ignores: after a move back to ZephCore the main
-    broker keeps its host, login and plain or TLS connection. `set mqttN.password` echoes as `*`
-    and a set password reads back as `***`.
+    `mqtt.auth`, `mqtt.audience`, `mqtt.path`, and `mqtt.verify`, which is `mqtt.tls 2`). These
+    settings live in `/repeater/uplink_brokers`, which ZephCore ignores: after a move back to
+    ZephCore the main broker keeps its host, login and plain or TLS connection. A broker file of a
+    newer layout than the firmware knows is left alone, never overwritten. `set mqttN.password`
+    echoes as `*` and a set password reads back as `***`.
+20. **Broker security.** A broker from 1 up that turns to `tls` or `wss` checks the certificate
+    (`verify on`) unless `verify off` follows; the main broker keeps ZephCore's TLS byte (1: no
+    check). Token login over plain TCP or WebSocket, or over TLS without the check, is allowed,
+    but the replies to `auth`, `transport` and `verify` end with
+    `; WARN token exposed: use tls or wss with verify on`, and `get mqttN.status` (new) shows the
+    state, the queue overruns (`overruns=N`), `verify=off` for TLS without the check and
+    `insecure` for an exposed token. A token is valid for an hour, names the broker's host (or
+    `audience`), and is signed only from a trusted clock between March 2026 and two years after
+    the build.
+21. **`get mqtt.status` is `connected` while any broker is up**, not only the main one.
 
 TRACE packets are published with ZephCore's hash. It matches ZephCore and differs from upstream
 MeshCore's.
@@ -205,14 +222,18 @@ plaintext, with the private key.
 On the ESP32-S3 `repeater_uplink` and `room_server_uplink` images (feature `wifi`; the plain `repeater` and `room_server` images have no uplink), the repeater can publish what it hears to MQTT brokers, as
 ZephCore's repeater uplink does: the same `uplink.*` commands and replies, the same credentials
 file (`/repeater/obs_creds`, enabled by bit 0 of its reserved byte), topics and JSON. Changes are
-saved and apply at the next reboot. Deliberate differences:
+saved and apply at the next reboot. The images are built and tested, not released yet.
+Deliberate differences:
 
 1. **The room server has the uplink too.** ZephCore's room server has none. Its status says
    `repeat` `off`.
 2. **More brokers**, as on the observer: `set mqttN.*` and `set mqtt.transport`, `mqtt.auth`,
-   `mqtt.audience`, `mqtt.path`, kept in `/repeater/uplink_brokers`. On these roles they reply
-   `(reboot to apply)` and apply at the next reboot. `help brokers` (local console only) lists
-   them after the `uplink.*` commands. Packets are published while any broker is up.
+   `mqtt.audience`, `mqtt.path`, `mqtt.verify`, kept in `/repeater/uplink_brokers`, with the
+   observer's security rules (item 20 there). On these roles they reply `(reboot to apply)` and
+   apply at the next reboot; a login token names the host (or audience) the node booted with.
+   `help brokers` (local console only) lists them after the `uplink.*` commands. Packets are
+   published to the brokers that are up (ZephCore publishes while its one broker is up), and
+   `get uplink.status` says `mqtt=up` while any broker is up.
 3. **A failed save is not in the reply.** The reply is `OK - reboot to apply` and the save
    happens after it; a failure is logged. ZephCore saves first and replies `Error: save failed`.
 4. **The node name is JSON-escaped** and **the MQTT client id is `<name>-<8 key hex digits>`**,
@@ -220,9 +241,28 @@ saved and apply at the next reboot. Deliberate differences:
 5. **Each broker that comes up gets the node's self-advert** after the status, when the
    credentials file holds a position, the name is not the generated default and the clock is
    trusted. ZephCore's repeater sends only the status.
-6. **Login tokens are signed only from a trusted clock**: a manual or admin `time`, GPS, a
-   retained clock or network time. Network time also holds off the mesh time sync, as in
-   ZephCore; on the room server it may step the clock back.
+6. **Login tokens are signed only from a trusted clock**: a `time` typed on the local console,
+   GPS, a retained clock or network time, between March 2026 and two years after the build. A
+   remote admin's `time` or `clock sync` sets the clock and the admin replay floor as before, but
+   not the time tokens and the self-advert are signed with. Network time follows the observer's
+   rule (item 11 there): it sets the clock, but moves the signing time by more than a day only
+   when the mesh time sync's consensus agrees. Network time also holds off the mesh time sync,
+   as in ZephCore; on the room server it may step the clock back. A failed SNTP query is retried
+   as on the observer.
+7. **A remote admin cannot redirect a login token.** Over the mesh, `set mqttN.audience`,
+   `auth`, `transport` and `verify off` (and the main broker's `mqtt.*` equivalents) reply
+   `ERR local console only`. A remote change of a broker's host (`set mqttN.host`, or ZephCore's
+   `set uplink.mqtt.host`, whose reply is unchanged) clears that broker's audience, so the next
+   token names the new host. ZephCore's other `uplink.*` commands stay open to a remote admin.
+8. **A CA certificate**: `set mqtt.ca begin` on the local console takes a pasted PEM up to an
+   empty line (`set mqtt.ca clear`, `get mqtt.ca`), as on the observer, and `set mqtt.verify on`
+   (local console) turns on the main broker's certificate check (`mqtt.tls 2`). ZephCore's
+   `uplink.mqtt.tls` still takes only 0 or 1. Both apply at the next reboot.
+9. **Values are stored as the bytes received.** `set uplink.wifi.ssid` and the others store the
+   value byte for byte, as ZephCore does (a WiFi name need not be UTF-8); `get` shows a value up
+   to its first byte that is not UTF-8, where ZephCore prints it raw.
+10. **The credentials file is written only when it changed**, and the broker file only when a
+    byte of it changed.
 
 ## Boards
 
@@ -266,7 +306,8 @@ saved and apply at the next reboot. Deliberate differences:
   - *BLE address.* The identity address is derived from the chip's MAC and differs from the one
     ZephCore uses, so re-pair the phone (this adds to the bond change above).
   - *RAK3112 images* are for development and test. They are built but not released, and have no
-    companion role. Both boards have an observer image (about 1.2 MB), also not released.
+    companion role. Both boards have an observer image (about 1.2 MB) and the `_uplink` repeater
+    and room-server images, also not released.
 
 ## Tools
 

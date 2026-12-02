@@ -36,9 +36,9 @@ use crate::effects::{RebootKind, SaveMask};
 use crate::link::Console;
 use crate::prefs::{RADIO_BW_MIN_KHZ, cstr_bytes};
 use crate::role::{Slot, Sys};
-use crate::uplink::addon::{CLI_REPLY_MAX, CliOutcome, UplinkHook};
-use crate::uplink::broker_cli::BROKER_HELP;
-use crate::uplink::{CA_MAX, ObserverCreds, Reconnect, UplinkPort};
+use crate::uplink::addon::{CLI_REPLY_MAX, CliOutcome, UplinkHook, check_ca_paste};
+use crate::uplink::broker_cli::{BROKER_HELP, Sender};
+use crate::uplink::{ObserverCreds, Reconnect, UplinkPort};
 
 /// ZephCore's `CLI_LINE_BUF_SIZE`.
 const LINE_BUF: usize = 256;
@@ -289,16 +289,6 @@ fn or_not_set(field: &[u8]) -> &[u8] {
 /// `set` bandwidth shorthand: index 0-5.
 const BW_TABLE: [f32; 6] = [125.0, 250.0, 500.0, 62.5, 41.7, 31.25];
 
-/// The PEM a CA paste must hold.
-const PEM_BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
-const PEM_END: &[u8] = b"-----END CERTIFICATE-----";
-/// A paste holding this is a private key pasted by mistake: refused, never stored.
-const PEM_PRIVATE: &[u8] = b"PRIVATE KEY";
-
-fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    hay.windows(needle.len()).any(|w| w == needle)
-}
-
 /// Where a CA paste stands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct CaPaste {
@@ -397,17 +387,13 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
         );
         let mut reply = Snp::<REPLY_BUF>::new();
         let ca = self.core.addon.ca();
-        if paste.overflow {
-            let _ = write!(
-                reply,
-                "ERR mqtt.ca too large (max {CA_MAX} bytes), CA cleared"
-            );
-        } else if contains(ca, PEM_PRIVATE) {
-            reply.bytes(b"ERR mqtt.ca: that is a private key, refused, CA cleared");
-        } else if !(contains(ca, PEM_BEGIN) && contains(ca, PEM_END)) {
-            reply.bytes(b"ERR mqtt.ca: no PEM certificate, CA cleared");
-        } else {
-            let _ = write!(reply, "mqtt.ca={} bytes (saved, reconnecting)", ca.len());
+        match check_ca_paste(ca, paste.overflow) {
+            Ok(()) => {
+                let _ = write!(reply, "mqtt.ca={} bytes (saved, reconnecting)", ca.len());
+            }
+            Err(e) => {
+                let _ = write!(reply, "{e}");
+            }
         }
         if reply.as_bytes().starts_with(b"ERR") {
             self.core.addon.wipe_ca();
@@ -454,11 +440,9 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
 
     /// Offers `cmd` to the uplink add-on (the extra brokers' commands); true when it answered.
     fn addon_command(&mut self, cmd: &[u8], r: &mut Snp<REPLY_BUF>) -> bool {
-        let Ok(line) = core::str::from_utf8(cmd) else {
-            return false;
-        };
         let mut reply = HString::<CLI_REPLY_MAX>::new();
-        let out = self.core.addon.cli(line, &mut reply);
+        // The observer has no remote admin: every line is the local console's.
+        let out = self.core.addon.cli(cmd, Sender::Local, &mut reply);
         r.bytes(reply.as_bytes());
         // A reply never holds a password, but can hold a user name: wiped like the line.
         let mut bytes = reply.into_bytes();

@@ -30,8 +30,10 @@ type Rd = QueueRadio<32>;
 type Store = RamStorage<12, 6144>;
 type Hook = UplinkAddon<Port>;
 
-const T0_RTC: u32 = 1_700_000_000;
+const T0_RTC: u32 = 1_800_000_000;
 const BATTERY_MV: u16 = 3987;
+/// The build time the roles boot with: `T0_RTC` is a plausible token time for it.
+const BUILD_EPOCH: u32 = 1_790_000_000;
 
 struct TestCrypto(XorShiftRng);
 impl Rng for TestCrypto {
@@ -48,7 +50,7 @@ fn cfg() -> BootCfg {
         manufacturer: "Test Board",
         build: BuildDefaults::default(),
         cli_caps: CliCaps::repeater(),
-        build_epoch: 0,
+        build_epoch: BUILD_EPOCH,
         adv_blob_slots: 20,
     }
 }
@@ -359,7 +361,7 @@ fn extra_broker_commands_pass_through_and_wait_for_the_boot() {
         "mqtt1.enable=on (reboot to apply)"
     );
     assert_eq!(n.say("get mqtt1.host"), "second.example");
-    assert_eq!(n.say("set mqtt9.host x"), "ERR broker limit 3");
+    assert_eq!(n.say("set mqtt9.host x"), "ERR broker limit 2");
     assert_eq!(n.port().configs.len(), configs, "not applied live");
     let n = n.reboot(repeater());
     let (_, brokers, _) = &n.port().configs[0];
@@ -420,7 +422,7 @@ fn frames_are_published_while_a_broker_is_up<Ro: WithUplink>(make: fn() -> Ro, i
     assert!(p.contains("\"RSSI\":\"-71\""), "{p}");
     // Stamped with the wall clock of the poll that heard it.
     assert!(
-        p.contains("\"timestamp\":\"2023-11-14T22:13:20.000000\""),
+        p.contains("\"timestamp\":\"2027-01-15T08:00:00.000000\""),
         "{p}"
     );
 
@@ -545,6 +547,72 @@ fn repeater_network_time_sets_the_clock() {
 #[test]
 fn room_network_time_sets_the_clock() {
     network_time_sets_the_clock(room, true);
+}
+
+#[test]
+fn a_far_network_time_step_is_not_signed_with() {
+    let mut n = Node::boot(repeater(), store_with(false, Some(&creds(true))));
+    n.d.role_mut().trust_clock(T0_RTC, 1);
+    // A reading three days ahead of the trusted clock, with no mesh consensus behind it.
+    let t = T0_RTC + 3 * 86_400;
+    n.port_mut().news.sntp = Some(SntpSample {
+        unix_secs: t,
+        at_ms: 2_001,
+    });
+    n.step(2_001);
+    // The wall clock follows it, as ZephCore's does...
+    assert_eq!(n.rig.rtc.0, t);
+    // ...but a token is still dated from the trusted clock.
+    n.port_mut().news.token_wanted = 1;
+    n.step(2_002);
+    let id = n.d.role().self_id();
+    assert_eq!(
+        n.port().tokens.last().unwrap(),
+        &(0, Some(want_token(id, "mqtt.example", T0_RTC + 2)))
+    );
+    // A reading within a day of it is.
+    let t2 = T0_RTC + 3_600;
+    n.port_mut().news.sntp = Some(SntpSample {
+        unix_secs: t2,
+        at_ms: 3_001,
+    });
+    n.step(3_001);
+    n.port_mut().news.token_wanted = 1;
+    n.step(3_002);
+    let id = n.d.role().self_id();
+    assert_eq!(
+        n.port().tokens.last().unwrap(),
+        &(0, Some(want_token(id, "mqtt.example", t2)))
+    );
+}
+
+#[test]
+fn a_ca_is_pasted_on_the_local_console() {
+    let mut n = Node::boot(repeater(), store_with(false, Some(&creds(true))));
+    assert_eq!(n.say("get mqtt.ca"), "(not set)");
+    assert_eq!(
+        n.say("set mqtt.ca begin"),
+        "mqtt.ca: paste the PEM certificate, then an empty line"
+    );
+    // The PEM lines are not commands, even one that looks like one.
+    for line in [
+        "-----BEGIN CERTIFICATE-----",
+        "ver",
+        "-----END CERTIFICATE-----",
+    ] {
+        n.say(line);
+    }
+    n.saved = SaveMask::NONE;
+    let r = n.say("");
+    assert!(
+        r.starts_with("mqtt.ca=") && r.ends_with("bytes (saved, reboot to apply)"),
+        "{r}"
+    );
+    assert!(n.saved.contains(SaveMask::UPLINK));
+    assert_eq!(n.say("get mqtt.ca"), "58 bytes");
+    // Applied at the next boot.
+    let n = n.reboot(repeater());
+    assert_eq!(n.port().ca.as_ref().map(Vec::len), Some(58));
 }
 
 #[test]

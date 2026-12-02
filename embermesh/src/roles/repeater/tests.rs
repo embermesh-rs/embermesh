@@ -1584,6 +1584,33 @@ fn a_manual_time_set_anchors_the_floor_and_no_anchor_means_no_floor() {
 }
 
 #[test]
+fn only_a_local_time_set_dates_what_the_uplink_signs() {
+    let (mut w, c) = world_epoch(0);
+    admin_login(&mut w, 0, &c, 5);
+    let rep = w.nodes[0].pub_key();
+    // A remote admin sets the time: the clock and the admin floor follow it...
+    let line = std::format!("time {}", T0_RTC + 1_000);
+    w.inject(0, &c.txt(&rep, 6, TXT_TYPE_CLI_DATA, &line));
+    w.run(1_000);
+    assert!(w.nodes[0].rig.rtc.0 >= T0_RTC + 1_000);
+    let now = w.t;
+    let h = w.nodes[0].role.zc.inner_mut();
+    assert!(h.anchor.projected(now).is_some());
+    // ...but not the time the uplink may sign tokens and adverts with.
+    assert_eq!(h.sign_anchor.projected(now), None);
+    // The local console's set does both.
+    let out = console(&mut w, 0, &std::format!("time {}", T0_RTC + 5_000));
+    assert!(out.contains("-> OK"), "{out:?}");
+    let now = w.t;
+    let h = w.nodes[0].role.zc.inner_mut();
+    let signed = h.sign_anchor.projected(now).expect("anchored");
+    assert!(
+        (T0_RTC + 5_000..T0_RTC + 5_100).contains(&signed),
+        "{signed}"
+    );
+}
+
+#[test]
 fn members_and_guests_with_skewed_clocks_still_log_in() {
     let (mut w, c) = world_epoch(EPOCH_OK);
     let rep = w.nodes[0].pub_key();

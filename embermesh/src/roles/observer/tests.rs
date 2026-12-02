@@ -113,7 +113,7 @@ impl UplinkPort for FakeUplink {
     fn take_news(&mut self) -> UplinkNews {
         core::mem::take(&mut self.news)
     }
-    fn dropped(&self, slot: usize) -> u32 {
+    fn overruns(&self, slot: usize) -> u32 {
         self.lost.get(slot).copied().unwrap_or(0)
     }
 }
@@ -259,7 +259,7 @@ fn cfg() -> BootCfg {
         manufacturer: "XIAO ESP32S3",
         build: BuildDefaults::default(),
         cli_caps: CliCaps::repeater(),
-        build_epoch: 0,
+        build_epoch: 1_790_000_000,
         adv_blob_slots: 20,
     }
 }
@@ -1544,6 +1544,33 @@ fn sntp_sets_the_clock_either_way_and_does_not_hold_off_the_mesh_sync() {
     assert_eq!(n.rtc.0, T0);
 }
 
+#[test]
+fn a_far_sntp_step_moves_the_clock_but_not_the_signed_time() {
+    let mut n = advertiser();
+    n.clock.set(5_000);
+    n.role.trust_clock(T0, 5_000);
+    // Three days ahead of the trusted reading, with no mesh consensus: the clock follows...
+    n.up().news.sntp = Some(SntpSample {
+        unix_secs: T0 + 3 * 86_400,
+        at_ms: 5_000,
+    });
+    n.step();
+    assert_eq!(n.rtc.0, T0 + 3 * 86_400);
+    // ...the self-advert stays on the trusted reading.
+    n.up().published.clear();
+    assert_eq!(n.role.publish_self_advert(&mut sys!(n)), Publish::Queued);
+    assert_eq!(advert_ts(&n), Some(T0));
+    // A reading past two years after the build is never trusted, even with nothing before it.
+    let mut n = advertiser();
+    n.clock.set(5_000);
+    n.up().news.sntp = Some(SntpSample {
+        unix_secs: 1_790_000_000 + crate::uplink::TOKEN_MAX_AHEAD_SECS + 1,
+        at_ms: 5_000,
+    });
+    n.step();
+    assert_eq!(n.role.publish_self_advert(&mut sys!(n)), Publish::Skipped);
+}
+
 /// A node with a position and a name, connected.
 fn advertiser() -> Node {
     let mut n = Node::new();
@@ -1650,6 +1677,8 @@ fn debug_does_not_show_secrets() {
 fn a_failed_save_is_reported() {
     let mut n = Node::new();
     n.cmd("set wifi.ssid Lab");
+    // The step saved it; a change not yet written is what a save writes.
+    let _ = n.role.core.addon.creds_mut();
     // A store with no room for the credentials file.
     let mut tiny = RamStorage::<12, 64>::new();
     let r = block_on(n.role.save(SaveMask::UPLINK, &mut tiny));
@@ -2091,7 +2120,7 @@ fn extra_broker_commands_reach_the_addon_and_persist() {
     );
     assert_eq!(
         n.cmd("set mqtt1.auth token"),
-        "mqtt1.auth=token (reconnecting)"
+        "mqtt1.auth=token (reconnecting); WARN token exposed: use tls or wss with verify on"
     );
     let b = &n.role.uplink().last_brokers()[1];
     assert!(b.enabled);
@@ -2101,11 +2130,11 @@ fn extra_broker_commands_reach_the_addon_and_persist() {
     assert_eq!(n.last.save, SaveMask::NONE);
     n.up().slots[1] = Some(SlotState::Backoff(20));
     n.up().lost[1] = 4;
-    assert_eq!(n.cmd("get mqtt1.status"), "backoff 20s dropped=4");
+    assert_eq!(n.cmd("get mqtt1.status"), "backoff 20s overruns=4 insecure");
     assert_eq!(n.cmd("get mqtt.transport"), "tls");
     assert_eq!(
         n.cmd("set mqtt.transport wss"),
-        "mqtt.transport=wss (reconnecting)"
+        "mqtt.transport=wss (reconnecting) verify=off"
     );
     assert_eq!(n.cmd("get mqtt.tls"), "1");
     // Unknown fields and malformed slots stay the observer's errors.
@@ -2123,6 +2152,7 @@ fn extra_broker_commands_reach_the_addon_and_persist() {
 #[test]
 fn extra_broker_passwords_echo_as_stars() {
     let mut n = Node::new();
+    n.role.set_broker_cap(3);
     assert!(super::cli::is_secret_entry(b"set mqtt2.password "));
     assert!(super::cli::is_secret_entry(b"set mqtt2.password x"));
     assert!(!super::cli::is_secret_entry(b"set mqtt2.password"));
@@ -2159,6 +2189,7 @@ fn help_brokers_lists_the_extra_broker_commands() {
 #[test]
 fn a_new_broker_gets_its_own_greeting() {
     let mut n = advertiser();
+    n.role.set_broker_cap(3);
     let now = n.clock.0.get();
     n.role.trust_clock(T0, now);
     n.up().published.clear();

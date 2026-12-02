@@ -5,6 +5,10 @@
 //! and the enable bit (bit 0 of its `reserved` byte). A change is saved and applies at the next
 //! boot (`OK - reboot to apply`); `get uplink.status` says whether one is pending. The WiFi
 //! password and the MQTT password can be set but never read back.
+//!
+//! The line is the bytes received, and a value is stored as given, as ZephCore stores it (a
+//! WiFi name need not be UTF-8). A `get` shows a value up to its first byte that is not
+//! UTF-8.
 
 use core::fmt::Write;
 
@@ -44,10 +48,10 @@ pub enum NodeApplied {
 }
 
 /// `StrHelper::strncpy(dst, val, sizeof(dst))`: at most `dst.len() - 1` bytes, NUL padded.
-fn copy_field(dst: &mut [u8], val: &str) {
+fn copy_field(dst: &mut [u8], val: &[u8]) {
     dst.fill(0);
     let n = val.len().min(dst.len().saturating_sub(1));
-    dst[..n].copy_from_slice(&val.as_bytes()[..n]);
+    dst[..n].copy_from_slice(&val[..n]);
 }
 
 /// `> %s` of a text field, `(not set)` when its first byte is NUL.
@@ -69,55 +73,56 @@ fn push_cut(r: &mut HString<CLI_REPLY_MAX>, s: &str) {
 }
 
 /// `unknown config: uplink.<key>`.
-fn unknown(r: &mut HString<CLI_REPLY_MAX>, key: &str) {
+fn unknown(r: &mut HString<CLI_REPLY_MAX>, key: &[u8]) {
     let _ = r.push_str("unknown config: uplink.");
-    push_cut(r, key);
+    push_cut(r, utf8_prefix(key));
 }
 
 /// Runs `line` when it is `get uplink.<key>` or `set uplink.<key> <value>`. `enabled` is the
 /// enable bit, `link` the network state, and `reboot_required` whether a change waits for the
 /// next boot.
 pub fn run(
-    line: &str,
+    line: &[u8],
     creds: &mut ObserverCreds,
     link: LinkState,
     reboot_required: bool,
     r: &mut HString<CLI_REPLY_MAX>,
 ) -> NodeApplied {
-    if let Some(key) = line.strip_prefix("get uplink.") {
+    if let Some(key) = line.strip_prefix(b"get uplink.") {
         get(key, creds, link, reboot_required, r);
         return NodeApplied::Shown;
     }
-    let Some(cfg) = line.strip_prefix("set uplink.") else {
+    let Some(cfg) = line.strip_prefix(b"set uplink.") else {
         return NodeApplied::NotMine;
     };
-    let Some((key, val)) = cfg.split_once(' ') else {
+    let Some(sp) = cfg.iter().position(|&b| b == b' ') else {
         let _ = r.push_str("Error: value required");
         return NodeApplied::Shown;
     };
+    let (key, val) = (&cfg[..sp], &cfg[sp + 1..]);
     match key {
-        "enable" => match val {
-            "on" => creds.reserved |= 1,
-            "off" => creds.reserved &= !1,
+        b"enable" => match val {
+            b"on" => creds.reserved |= 1,
+            b"off" => creds.reserved &= !1,
             _ => {
                 let _ = r.push_str("Error: must be on or off");
                 return NodeApplied::Shown;
             }
         },
-        "wifi.ssid" => copy_field(&mut creds.wifi_ssid, val),
-        "wifi.psk" => copy_field(&mut creds.wifi_psk, val),
-        "mqtt.host" => copy_field(&mut creds.mqtt_host, val),
-        "mqtt.port" => match u16::try_from(atoi(val.as_bytes())) {
+        b"wifi.ssid" => copy_field(&mut creds.wifi_ssid, val),
+        b"wifi.psk" => copy_field(&mut creds.wifi_psk, val),
+        b"mqtt.host" => copy_field(&mut creds.mqtt_host, val),
+        b"mqtt.port" => match u16::try_from(atoi(val)) {
             Ok(p) if p != 0 => creds.mqtt_port = p,
             _ => {
                 let _ = r.push_str("Error: port range 1-65535");
                 return NodeApplied::Shown;
             }
         },
-        "mqtt.tls" => creds.mqtt_tls = u8::from(atoi(val.as_bytes()) != 0),
-        "mqtt.user" => copy_field(&mut creds.mqtt_user, val),
-        "mqtt.password" => copy_field(&mut creds.mqtt_password, val),
-        "mqtt.iata" => copy_field(&mut creds.mqtt_iata, val),
+        b"mqtt.tls" => creds.mqtt_tls = u8::from(atoi(val) != 0),
+        b"mqtt.user" => copy_field(&mut creds.mqtt_user, val),
+        b"mqtt.password" => copy_field(&mut creds.mqtt_password, val),
+        b"mqtt.iata" => copy_field(&mut creds.mqtt_iata, val),
         _ => {
             unknown(r, key);
             return NodeApplied::Shown;
@@ -128,7 +133,7 @@ pub fn run(
 }
 
 fn get(
-    key: &str,
+    key: &[u8],
     c: &ObserverCreds,
     link: LinkState,
     reboot_required: bool,
@@ -138,20 +143,20 @@ fn get(
     let up_down = |b: bool| if b { "up" } else { "down" };
     let enabled = c.reserved & 1 != 0;
     match key {
-        "enable" => {
+        b"enable" => {
             let _ = r.push_str(if enabled { "> on" } else { "> off" });
         }
-        "wifi.ssid" => shown(r, &c.wifi_ssid),
-        "mqtt.host" => shown(r, &c.mqtt_host),
-        "mqtt.port" => {
+        b"wifi.ssid" => shown(r, &c.wifi_ssid),
+        b"mqtt.host" => shown(r, &c.mqtt_host),
+        b"mqtt.port" => {
             let _ = write!(r, "> {}", c.mqtt_port);
         }
-        "mqtt.tls" => {
+        b"mqtt.tls" => {
             let _ = write!(r, "> {}", c.mqtt_tls);
         }
-        "mqtt.user" => shown(r, &c.mqtt_user),
-        "mqtt.iata" => shown(r, &c.mqtt_iata),
-        "status" => {
+        b"mqtt.user" => shown(r, &c.mqtt_user),
+        b"mqtt.iata" => shown(r, &c.mqtt_iata),
+        b"status" => {
             let _ = write!(
                 r,
                 "> enabled={} wifi={} mqtt={} reboot_required={}",
@@ -179,7 +184,7 @@ mod tests {
 
     fn run_line(c: &mut ObserverCreds, line: &str) -> (NodeApplied, String) {
         let mut r = HString::new();
-        let a = run(line, c, DOWN, false, &mut r);
+        let a = run(line.as_bytes(), c, DOWN, false, &mut r);
         (a, r.as_str().into())
     }
 
@@ -316,6 +321,32 @@ mod tests {
     }
 
     #[test]
+    fn values_are_stored_as_the_bytes_received() {
+        let mut c = ObserverCreds::BLANK;
+        let mut r = HString::new();
+        // A Latin-1 network name, as ZephCore stores it: byte for byte.
+        let a = run(
+            b"set uplink.wifi.ssid caf\xe9 net",
+            &mut c,
+            DOWN,
+            false,
+            &mut r,
+        );
+        assert_eq!(a, NodeApplied::Changed);
+        assert_eq!(cstr_bytes(&c.wifi_ssid), b"caf\xe9 net");
+        // Shown up to the first byte that is not UTF-8.
+        let mut r = HString::new();
+        run(b"get uplink.wifi.ssid", &mut c, DOWN, false, &mut r);
+        assert_eq!(r.as_str(), "> caf");
+        let mut r = HString::new();
+        run(b"set uplink.wifi.psk \xff\xfe", &mut c, DOWN, false, &mut r);
+        assert_eq!(cstr_bytes(&c.wifi_psk), b"\xff\xfe");
+        let mut r = HString::new();
+        run(b"get uplink.\xffx", &mut c, DOWN, false, &mut r);
+        assert_eq!(r.as_str(), "unknown config: uplink.");
+    }
+
+    #[test]
     fn status_shows_the_link_and_a_pending_reboot() {
         let mut c = ObserverCreds::BLANK;
         c.reserved = 1;
@@ -324,7 +355,7 @@ mod tests {
             wifi_ready: true,
             mqtt_connected: true,
         };
-        run("get uplink.status", &mut c, link, true, &mut r);
+        run(b"get uplink.status", &mut c, link, true, &mut r);
         assert_eq!(
             r.as_str(),
             "> enabled=yes wifi=up mqtt=up reboot_required=yes"
