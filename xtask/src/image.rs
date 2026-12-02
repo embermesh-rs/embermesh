@@ -961,10 +961,19 @@ mod tests {
         );
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::Repeater, false, false),
-            "esp32s3,wifi,stack-logs,info-logs"
+            "esp32s3,ota,stack-logs,info-logs"
         );
         assert_eq!(
             feats(Board::Rak3112, Role::RoomServer, false, false),
+            "esp32s3,ota,stack-logs,info-logs"
+        );
+        // The uplink images are the plain ones with feature `wifi` (which implies `ota`).
+        assert_eq!(
+            feats(Board::XiaoEsp32s3, Role::RepeaterUplink, false, false),
+            "esp32s3,wifi,stack-logs,info-logs"
+        );
+        assert_eq!(
+            feats(Board::Rak3112, Role::RoomServerUplink, false, false),
             "esp32s3,wifi,stack-logs,info-logs"
         );
         assert_eq!(

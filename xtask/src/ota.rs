@@ -32,10 +32,12 @@ use crate::table::{self, Chip, Image, Role};
 use crate::{Error, Result};
 
 /// Roles whose ESP32-S3 images take OTA updates, and so get a `.ota` package.
-pub const OTA_ROLES: [Role; 4] = [
+pub const OTA_ROLES: [Role; 6] = [
     Role::Companion,
     Role::Repeater,
     Role::RoomServer,
+    Role::RepeaterUplink,
+    Role::RoomServerUplink,
     Role::Observer,
 ];
 /// The build variable with the OTA public key (64 hex digits) the `fw-esp` build embeds.
@@ -57,7 +59,9 @@ pub fn gets_ota(img: &Image) -> bool {
 }
 
 /// The board and role names a package for `img` carries, as the firmware defines them
-/// (`embermesh::ota_image`); `None` for a board or role without OTA packages.
+/// (`embermesh::ota_image`); `None` for a board or role without OTA packages. The `*-uplink`
+/// images carry the role of the plain image (`repeater`, `room-server`): the device compares the
+/// role it runs, so the plain and the uplink image of a role replace each other over the air.
 pub fn package_names(img: &Image) -> Option<(&'static str, &'static str)> {
     use embermesh::role::RoleKind;
     let board = match img.board {
@@ -65,14 +69,19 @@ pub fn package_names(img: &Image) -> Option<(&'static str, &'static str)> {
         table::Board::Rak3112 => ota_image::BOARD_RAK3112,
         _ => return None,
     };
-    let kind = match img.role {
+    let kind = match img.role.base() {
         Role::Companion => RoleKind::Companion,
         Role::Repeater => RoleKind::Repeater,
         Role::RoomServer => RoleKind::RoomServer,
         Role::Sensor => RoleKind::Sensor,
         Role::Kiss => RoleKind::KissModem,
         Role::Observer => RoleKind::Observer,
-        Role::Maint | Role::Bringup | Role::P256Selftest => return None,
+        // `base` never returns an uplink role.
+        Role::Maint
+        | Role::Bringup
+        | Role::P256Selftest
+        | Role::RepeaterUplink
+        | Role::RoomServerUplink => return None,
     };
     Some((board, ota_image::role_name(kind)))
 }
@@ -682,7 +691,7 @@ mod tests {
         for i in table::IMAGES.iter().filter(|i| i.chip == Chip::Esp32s3) {
             assert_eq!(
                 package_names(i),
-                Some((i.board.name(), i.role.name())),
+                Some((i.board.name(), i.role.base().name())),
                 "{}",
                 i.bin
             );
@@ -978,6 +987,43 @@ mod tests {
         assert_eq!(h.role_str(), Some("room-server"));
         assert_eq!(h.version_str(), Some(embermesh::version::VERSION_SHORT));
         assert_eq!(&p[HEADER_LEN..], &a[..]);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The plain and the uplink image of a role carry the same board and role in the package
+    /// header, so a node that runs one accepts the other (the device compares the role it runs).
+    #[test]
+    fn uplink_images_carry_the_plain_role() {
+        use embermesh::role::RoleKind;
+        for (plain, up, kind) in [
+            (Role::Repeater, Role::RepeaterUplink, RoleKind::Repeater),
+            (
+                Role::RoomServer,
+                Role::RoomServerUplink,
+                RoleKind::RoomServer,
+            ),
+        ] {
+            for b in [table::Board::XiaoEsp32s3, table::Board::Rak3112] {
+                let (p, u) = (table::find(b, plain).unwrap(), table::find(b, up).unwrap());
+                assert!(gets_ota(p) && gets_ota(u), "{}", u.bin);
+                let names = package_names(u).unwrap();
+                assert_eq!(package_names(p), Some(names), "{}", u.bin);
+                assert_eq!(names.1, ota_image::role_name(kind));
+                // A package of the uplink image passes the device's header check for the plain
+                // role, and the reverse, and `sign` accepts it.
+                let a = app(Some(public(&SEED)));
+                let mut pkg = package_unsigned(&a, names.0, names.1, "v1").unwrap();
+                let h = header_of(&pkg).1;
+                check_header(&h, p.board.name(), p.role.name(), a.len() as u32, u32::MAX).unwrap();
+                sign_package(&mut pkg, &seed()).unwrap();
+            }
+        }
+        let d = scratch("uplink-pkg");
+        let u = table::find(table::Board::XiaoEsp32s3, Role::RoomServerUplink).unwrap();
+        fs::write(d.join("u.bin"), app(None)).unwrap();
+        write_for_image(u, "u", &d).unwrap();
+        let h = header_of(&fs::read(d.join("u.ota")).unwrap()).1;
+        assert_eq!(h.role_str(), Some("room-server"));
         fs::remove_dir_all(&d).unwrap();
     }
 

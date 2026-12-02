@@ -34,7 +34,9 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   (`techo`), `xiao-nrf54l15` (`xiao54`), `xiao-esp32s3` (`xiaos3`), `rak3112`. The RAK3112 (the
   module on the RAK3312 core) is for development and test: its images are built, never released,
   until soaked. Roles: `companion`, `repeater`, `room-server`, `sensor`,
-  `kiss`, and `observer` (ESP32-S3 boards only, feature `wifi`; built and tested but not released
+  `kiss`, the uplink images `repeater-uplink` and `room-server-uplink` (ESP32-S3 boards only,
+  feature `wifi`, about 1.38 MB; the same node role as `repeater` and `room-server`, so an OTA moves
+  a node between them), and `observer` (ESP32-S3 boards only, feature `wifi`; built and tested but not released
   while `OBSERVER_RELEASED` in `xtask/src/table.rs` is false; about 1.2 MB); `bringup` and `p256-selftest` are debug-only and never shipped.
 - Output goes to `fw-nrf/out/` (ESP32-S3: `fw-esp/out/`). Details: `docs/building.md`,
   `docs/flashing.md`.

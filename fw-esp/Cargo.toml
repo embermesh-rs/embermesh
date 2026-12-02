@@ -80,6 +80,37 @@ test = false
 bench = false
 required-features = ["esp32s3"]
 
+# The images with the broker uplink (feature `wifi`): the same roles as the repeater and room-server
+# images above, which are built without it. The role type follows the feature, so these bins hold
+# the same `firmware!` line as the plain ones; only the feature set differs.
+[[bin]]
+name = "xiao_esp32s3_repeater_uplink"
+path = "src/bin/xiao_esp32s3_repeater_uplink.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "wifi"]
+
+[[bin]]
+name = "xiao_esp32s3_room_server_uplink"
+path = "src/bin/xiao_esp32s3_room_server_uplink.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "wifi"]
+
+[[bin]]
+name = "rak3112_repeater_uplink"
+path = "src/bin/rak3112_repeater_uplink.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "wifi"]
+
+[[bin]]
+name = "rak3112_room_server_uplink"
+path = "src/bin/rak3112_room_server_uplink.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "wifi"]
+
 # The observer images need the WiFi station and the TCP/IP stack (feature `wifi`).
 [[bin]]
 name = "xiao_esp32s3_observer"

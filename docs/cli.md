@@ -307,7 +307,7 @@ No command reads back the WiFi PSK or the MQTT password.
 **ZC-only**: these ZephCore commands do not exist in EmberMesh, and reply as unknown commands
 (`??: <key>`, `unknown config: ...`, or `Unknown command`):
 
-- `uplink.*`. (The observer role and its WiFi and MQTT commands exist: see [Observer](#observer).)
+- `uplink.*` on every image but the ESP32-S3 `repeater_uplink` and `room_server_uplink`. (The observer role and its WiFi and MQTT commands exist: see [Observer](#observer).)
 - `get loop.wakes` and `get mem` (debug builds of ZephCore).
 - `get`/`set wifi.*` (companion WiFi), because no EmberMesh board has it.
 - `get freqerr`, `set extra.sf` and the 2.4 GHz and wide-bandwidth settings do exist as commands,

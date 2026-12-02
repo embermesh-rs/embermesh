@@ -202,7 +202,7 @@ plaintext, with the private key.
 
 ## Repeater and room server uplink
 
-On ESP32-S3 images built with WiFi, the repeater can publish what it hears to MQTT brokers, as
+On the ESP32-S3 `repeater_uplink` and `room_server_uplink` images (feature `wifi`; the plain `repeater` and `room_server` images have no uplink), the repeater can publish what it hears to MQTT brokers, as
 ZephCore's repeater uplink does: the same `uplink.*` commands and replies, the same credentials
 file (`/repeater/obs_creds`, enabled by bit 0 of its reserved byte), topics and JSON. Changes are
 saved and apply at the next reboot. Deliberate differences:

@@ -24,12 +24,14 @@ usage: cargo xtask <command>
 
 boards: xiao-nrf52840 (xiao), heltec-t1 (t1), rak3401-1w (rak), lilygo-techo (techo),
         xiao-nrf54l15 (xiao54), xiao-esp32s3 (xiaos3), rak3112
-roles:  companion repeater room-server sensor kiss observer maint bringup p256-selftest
+roles:  companion repeater room-server repeater-uplink room-server-uplink sensor kiss observer
+        maint bringup p256-selftest
+(room-uplink is a short name of room-server-uplink)
 
 build writes fw-nrf/out/<bin>.{elf,bin,uf2} (nRF52840) or <bin>.{elf,hex} (nRF54L15), and
 fw-esp/out/<bin>.{elf,bin} and <bin>-merged.bin (ESP32-S3; needs the Espressif toolchain, see
 docs/building.md). The RAK3112 images are for development and test, not released.
-ESP32-S3 companion, repeater, room-server and observer builds also write fw-esp/out/<bin>.ota,
+ESP32-S3 companion, repeater, room-server, their -uplink images and observer builds also write fw-esp/out/<bin>.ota,
 an unsigned OTA package. EM_OTA_PUBKEY (64 hex digits) builds the OTA public key into the
 ESP32-S3 images (a release build); unset, they are dev builds that accept unsigned packages.
 sign signs .ota packages in place with --key-file <path> (mode 600, outside any git work tree)

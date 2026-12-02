@@ -104,7 +104,7 @@ This builds every shipped image, one `cargo build --release` per image, and writ
 |---|---|---|
 | nRF52840 | `<name>.elf`, `<name>.bin`, `<name>.uf2`, `<name>-ota.zip` | Copy the `.uf2` to the bootloader drive. The `-ota.zip` is for BLE DFU ([ota.md](ota.md#nrf52840-boards-ble-dfu)) |
 | nRF54L15 | `<name>.elf`, `<name>.hex` (no UF2) | `cargo xtask flash` (or `tools/nrf54-flash.sh`) over SWD |
-| ESP32-S3 | `<name>.elf`, `<name>.bin`, `<name>-merged.bin`, in `fw-esp/out/`; also `<name>.ota` for the companion, repeater, room server and observer | `cargo xtask flash` over USB. The `.ota` is for [OTA updates](ota.md#esp32-s3-boards-wifi-hotspot) |
+| ESP32-S3 | `<name>.elf`, `<name>.bin`, `<name>-merged.bin`, in `fw-esp/out/`; also `<name>.ota` for the companion, repeater, room server, their `_uplink` images and the observer | `cargo xtask flash` over USB. The `.ota` is for [OTA updates](ota.md#esp32-s3-boards-wifi-hotspot) |
 
 nRF52840 images (17):
 
@@ -120,12 +120,24 @@ The app starts at address 0. Do not flash the `-dev` copies on a node you use: t
 `uart-companion`, `debug-awake`, `rtt` and `hang-test` (the `hang` and `panic` console commands), and the
 companion keeps its log records at the DEBUG level, for hardware testing (log over RTT: [`rtt.md`](rtt.md)).
 
-ESP32-S3 images (11, built last):
+ESP32-S3 images (15, built last):
 
 | Board | Images | Status |
 |---|---|---|
-| Seeed XIAO ESP32-S3 + Wio-SX1262 (8 MB) | `xiao_esp32s3_{companion,repeater,room_server,sensor,kiss}`, `xiao_esp32s3_observer` | The release board. The observer is built but not released yet. |
-| RAK3112 (the ESP32-S3 module on the RAK3312 core, 16 MB) | `rak3112_{repeater,room_server,sensor,kiss}`, `rak3112_observer` | Development and test only. Built, never released, until it has been soaked. No companion image. |
+| Seeed XIAO ESP32-S3 + Wio-SX1262 (8 MB) | `xiao_esp32s3_{companion,repeater,room_server,sensor,kiss}`, `xiao_esp32s3_{repeater,room_server}_uplink`, `xiao_esp32s3_observer` | The release board. The observer is built but not released yet. |
+| RAK3112 (the ESP32-S3 module on the RAK3312 core, 16 MB) | `rak3112_{repeater,room_server,sensor,kiss}`, `rak3112_{repeater,room_server}_uplink`, `rak3112_observer` | Development and test only. Built, never released, until it has been soaked. No companion image. |
+
+The `repeater` and `room_server` images carry WiFi OTA only (about 830 KiB, warn target 872 KiB). The
+`repeater_uplink` and `room_server_uplink` images are the same roles with the MQTT broker uplink
+(feature `wifi`: TLS, the WebSocket client, the PSRAM heap and a network thread), about 1.38 MB, warn
+target 1386 KiB; the uplink stays off until `uplink.enable on`. They are built, released and
+OTA-updated like the plain images, and a node can move between the two over the air: the `.ota`
+package of an `_uplink` image names the plain role (`repeater`, `room-server`), so the node accepts
+it ([ota.md](ota.md#switching-between-feature-sets)).
+
+Feature sets are rows of the image table (`xtask/src/table.rs`): one row per image with its board,
+role, `fw-esp` binary, Cargo features and size target. `cargo xtask list` prints it. A further optional
+feature set is a further row (and a `[[bin]]` in `fw-esp/Cargo.toml`), not a new build mode.
 
 The observer images (see [observer.md](observer.md)) are about 1.2 MB: the WiFi driver, the TCP/IP
 stack and the TLS library dominate them. Their warn target is 1240 KiB, and they need 64 KiB of free
@@ -167,7 +179,7 @@ nRF52840 (below `0x14A000` on nRF54L15).
 | `cargo xtask ota-keygen <dir>` | Make an OTA signing key in `<dir>` and print its public key. |
 
 Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `rak3401-1w` (`rak`), `lilygo-techo` (`techo`),
-`xiao-nrf54l15` (`xiao54`), `xiao-esp32s3` (`xiaos3`), `rak3112`. Roles: `companion`, `repeater`, `room-server`, `sensor`, `kiss`, `observer` (ESP32-S3 boards only), and the
+`xiao-nrf54l15` (`xiao54`), `xiao-esp32s3` (`xiaos3`), `rak3112`. Roles: `companion`, `repeater`, `room-server`, `sensor`, `kiss`, `observer` and the uplink images `repeater-uplink` and `room-server-uplink` (short name `room-uplink`) (ESP32-S3 boards only), and the
 debug-only `bringup` and `p256-selftest`.
 
 `flash` on an nRF52840 board finds the board by its USB serial (under `/dev/serial/by-id`), does the
@@ -303,8 +315,8 @@ The nRF52-only features (`display`, `epd`, `gps`, `button-debug`, `off-after-unp
 | `fault-test` | Every boot panics until the fault console runs. | never |
 | `bringup-rak3112` | `bringup_esp` blinks the RAK3112 TX LED. | never |
 | `radio-test` | Needed by the `radio_test_esp` bin, which also needs `EM_TEST_RADIO` (the test channel, which you supply). | never |
-| `wifi` | The broker uplink: the WiFi station, TCP/IP stack, SNTP, TLS and the PSRAM heap. Implies `ota`. On the repeater and room server the uplink stays off until `uplink.enable on`. | observer, repeater, room server |
-| `ota` | WiFi OTA updates: the hotspot, the upload page, the signed-package checks and the slot writer. | companion, repeater, room server, observer |
+| `wifi` | The broker uplink: the WiFi station, TCP/IP stack, SNTP, TLS and the PSRAM heap. Implies `ota`. On the repeater and room server the uplink stays off until `uplink.enable on`. | observer, `repeater_uplink`, `room_server_uplink` |
+| `ota` | WiFi OTA updates: the hotspot, the upload page, the signed-package checks and the slot writer. | companion, repeater, room server, and every image with `wifi` |
 
 `dev-stats` and `fault-test` are bench features. `cargo xtask` never sets them, and the build
 refuses an ELF that holds the `fault-test` text. Dev-only bins `bringup_esp`, `chiptest_esp` and

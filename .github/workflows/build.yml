@@ -116,13 +116,13 @@ jobs:
         if: ${{ inputs.esp }}
         run: |
           set -euo pipefail
-          for role in repeater companion room_server sensor kiss observer; do
+          for role in repeater companion room_server repeater_uplink room_server_uplink sensor kiss observer; do
             for ext in bin elf; do
               test -s "fw-esp/out/xiao_esp32s3_${role}.${ext}" || { echo "::error::missing xiao_esp32s3_${role}.${ext}"; exit 1; }
             done
             test -s "fw-esp/out/xiao_esp32s3_${role}-merged.bin" || { echo "::error::missing xiao_esp32s3_${role}-merged.bin"; exit 1; }
           done
-          for role in repeater room_server sensor kiss observer; do
+          for role in repeater room_server repeater_uplink room_server_uplink sensor kiss observer; do
             for ext in bin elf; do
               test -s "fw-esp/out/rak3112_${role}.${ext}" || { echo "::error::missing rak3112_${role}.${ext}"; exit 1; }
             done

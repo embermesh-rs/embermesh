@@ -98,8 +98,8 @@ jobs:
       - name: clippy (bins)
         run: cargo clippy --locked --release --bins -- -D warnings
       # The observer bins need the `wifi` feature (required-features), so the default clippy above
-      # does not check them; the repeater and room-server images also ship with it (the uplink).
-      - name: clippy (bins with wifi, for the observer, repeater and room-server images)
+      # does not check them; the `*_uplink` repeater and room-server images are built with it.
+      - name: clippy (bins with wifi, for the observer and uplink images)
         run: cargo clippy --locked --release --bins --features wifi -- -D warnings
       # The OTA code (`ota`: the slot writer, the package check, the HTTP upload) is behind a
       # feature, so the default clippy above does not compile it. `wifi` implies `ota`, `net`.

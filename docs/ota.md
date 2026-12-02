@@ -9,7 +9,7 @@ make this safe. The first half is for node owners. The second half,
 | Node | Path | Where it is covered |
 |---|---|---|
 | nRF52840 board (XIAO, Heltec T1, T-Echo, RAK3401) | Bluetooth LE DFU through the bootloader | [nRF52840 boards](#nrf52840-boards-ble-dfu) |
-| XIAO ESP32-S3: companion, repeater, room server | A WiFi hotspot on the node and an upload page | [ESP32-S3 boards](#esp32-s3-boards-wifi-hotspot) |
+| XIAO ESP32-S3: companion, repeater, room server (and their uplink images) | A WiFi hotspot on the node and an upload page | [ESP32-S3 boards](#esp32-s3-boards-wifi-hotspot) |
 | XIAO ESP32-S3: observer | The upload page on the observer's own network address | [Observer](#observer) |
 | XIAO ESP32-S3: sensor, KISS modem | None. Flash over USB | [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112) |
 | XIAO nRF54L15 | None. Flash over SWD | [flashing.md](flashing.md#xiao-nrf54l15-swd) |
@@ -24,7 +24,7 @@ Each release publishes these files. Take the one named for your board and role.
 | Node | File | Notes |
 |---|---|---|
 | nRF52840 | `<board>_<role>-ota.zip` | For example `xiao_nrf52840_repeater-ota.zip`. A DFU package for the bootloader |
-| XIAO ESP32-S3 (companion, repeater, room server) | `xiao_esp32s3_<role>.ota` | Signed. The role in the name is `companion`, `repeater` or `room_server` |
+| XIAO ESP32-S3 (companion, repeater, room server) | `xiao_esp32s3_<role>.ota` | Signed. The role in the name is `companion`, `repeater`, `room_server`, `repeater_uplink` or `room_server_uplink` |
 | XIAO ESP32-S3 (any role) | `xiao_esp32s3_<role>-merged.bin` | Whole-flash image for a USB flash, not for OTA |
 
 Check the file against `SHA256SUMS` from the same release before you use it.
@@ -92,7 +92,18 @@ and plug it back in. This is under investigation. The node itself runs normally.
 
 ## ESP32-S3 boards (WiFi hotspot)
 
-The companion, repeater and room server on the XIAO ESP32-S3 update through a WiFi hotspot that
+### Switching between feature sets
+
+The repeater and room server come in two images: the plain one (`repeater`, `room_server`) and
+the one with the MQTT broker uplink (`repeater_uplink`, `room_server_uplink`). The signed header of
+a package names the board and the *node role*, and both images of a role carry the same one
+(`repeater` or `room-server`). A node running either image therefore accepts the package of the other:
+upload `xiao_esp32s3_repeater_uplink.ota` to a plain repeater to add the uplink, and
+`xiao_esp32s3_repeater.ota` to take it away. Nothing else changes: the node keeps its identity and
+settings, and the uplink's files stay on flash unused by the plain image. Both images are signed
+with the same key. The size limit is the same OTA slot for both.
+
+The companion, repeater and room server on the XIAO ESP32-S3 (plain or with the uplink) update through a WiFi hotspot that
 the node opens on request. You join the hotspot from a laptop or phone and upload one file.
 
 The node checks every update before it uses it:

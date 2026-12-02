@@ -27,10 +27,10 @@ done
 
 # XIAO ESP32-S3: the merged flash image of every role, and the signed OTA package of the roles that
 # have one. Not the RAK3112 (rak3112_*, dev and test only) and not the observer (unreleased).
-for role in companion repeater room_server sensor kiss; do
+for role in companion repeater room_server repeater_uplink room_server_uplink sensor kiss; do
   install -m 644 "$esp/xiao_esp32s3_${role}-merged.bin" "$dist/"
 done
-for role in companion repeater room_server; do
+for role in companion repeater room_server repeater_uplink room_server_uplink; do
   install -m 644 "$esp/xiao_esp32s3_${role}.ota" "$dist/"
 done
 

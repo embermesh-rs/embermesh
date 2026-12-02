@@ -157,7 +157,7 @@ impl fmt::Display for Board {
     }
 }
 
-/// What an image does. The first six are shipped roles; `Maint` is a tool image; the last two
+/// What an image does. The first eight are shipped roles; `Maint` is a tool image; the last two
 /// are bring-up tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
@@ -167,6 +167,11 @@ pub enum Role {
     Repeater,
     /// Room server.
     RoomServer,
+    /// Repeater with the broker uplink add-on (ESP32-S3 only). The same node role as
+    /// [`Role::Repeater`] (see [`Role::base`]); a distinct image.
+    RepeaterUplink,
+    /// Room server with the broker uplink add-on (ESP32-S3 only); see [`Role::RepeaterUplink`].
+    RoomServerUplink,
     /// Sensor node.
     Sensor,
     /// KISS modem.
@@ -183,10 +188,12 @@ pub enum Role {
 }
 
 impl Role {
-    const ALL: [Role; 9] = [
+    const ALL: [Role; 11] = [
         Role::Companion,
         Role::Repeater,
         Role::RoomServer,
+        Role::RepeaterUplink,
+        Role::RoomServerUplink,
         Role::Sensor,
         Role::Kiss,
         Role::Observer,
@@ -201,6 +208,8 @@ impl Role {
             Role::Companion => "companion",
             Role::Repeater => "repeater",
             Role::RoomServer => "room-server",
+            Role::RepeaterUplink => "repeater-uplink",
+            Role::RoomServerUplink => "room-server-uplink",
             Role::Sensor => "sensor",
             Role::Kiss => "kiss",
             Role::Observer => "observer",
@@ -210,10 +219,27 @@ impl Role {
         }
     }
 
-    /// Looks a role up by name; `_` and `-` are interchangeable.
+    /// Looks a role up by name; `_` and `-` are interchangeable. `room-uplink` is a short name of
+    /// `room-server-uplink`.
     pub fn parse(s: &str) -> Option<Role> {
         let s = s.replace('_', "-");
+        let s = if s == "room-uplink" {
+            "room-server-uplink"
+        } else {
+            &s
+        };
         Role::ALL.into_iter().find(|r| r.name() == s)
+    }
+
+    /// The node role the firmware runs, which is what an OTA package names: the uplink images
+    /// run the repeater and room-server roles, so a node switches between the plain and the
+    /// uplink image of a role over the air.
+    pub const fn base(self) -> Role {
+        match self {
+            Role::RepeaterUplink => Role::Repeater,
+            Role::RoomServerUplink => Role::RoomServer,
+            other => other,
+        }
     }
 
     /// Bring-up and self-test roles are never shipped and keep their own log set.
@@ -258,11 +284,11 @@ pub enum Feature {
     Gps,
     /// On-target P-256 known-answer test.
     P256Selftest,
-    /// The WiFi station, TCP/IP, SNTP and TLS of `fw-esp` (the broker uplink of the observer,
-    /// repeater and room-server images; implies `ota` there).
+    /// The WiFi station, TCP/IP, SNTP and TLS of `fw-esp` (the broker uplink of the observer
+    /// and the `*-uplink` images; implies `ota` there).
     Wifi,
-    /// WiFi OTA updates of `fw-esp` through its hotspot (the companion image; the repeater and
-    /// room server have it through [`Feature::Wifi`]).
+    /// WiFi OTA updates of `fw-esp` through its hotspot (the companion, repeater and room-server
+    /// images; the images with [`Feature::Wifi`] have it through that).
     Ota,
 }
 
@@ -354,13 +380,17 @@ const ESP_BASE: u32 = 0x10000;
 /// table (Service Changed with its per-bond state, PPCP, Device Information): about 11 KiB, most
 /// of it the larger BLE connection task the Xtensa build inlines.
 const ESP_COMPANION_TARGET: u32 = 1204;
-/// Warn target (KiB) of the ESP32-S3 repeater and room server: 1381 to 1383 KiB with the broker
-/// uplink (feature `wifi`, which includes WiFi OTA), up from 866 to 868 KiB with WiFi OTA alone.
-/// The WiFi station with DHCP and DNS, MbedTLS, the MQTT and WebSocket clients, the uplink
-/// add-on and its CLI, the network thread and the PSRAM heap add about 515 KiB; the role static
-/// moves from `.bss` to `.data` (about 33 KiB of flash) because the add-on's blank is not all
-/// zero. One image per role: the uplink is off until `uplink.enable on`. ZephCore's XIAO
-/// ESP32-S3 repeater with WiFi OTA is about 778 KiB.
+/// Warn target (KiB) of the ESP32-S3 repeater and room server (no uplink): 825 to 827 KiB with
+/// WiFi OTA (the target dates from 866 to 868 KiB). The WiFi driver blobs and the TCP/IP stack add
+/// about 380 KiB, the OTA slot writer, the package and image-key checks and the hotspot's session
+/// key about 18 KiB. ZephCore's XIAO ESP32-S3 repeater with WiFi OTA is about 778 KiB.
+const ESP_OTA_TARGET: u32 = 872;
+/// Warn target (KiB) of the ESP32-S3 `*-uplink` repeater and room server: 1381 to 1383 KiB with
+/// the broker uplink (feature `wifi`, which includes WiFi OTA), up from 866 to 868 KiB with WiFi
+/// OTA alone. The WiFi station with DHCP and DNS, MbedTLS, the MQTT and WebSocket clients, the
+/// uplink add-on and its CLI, the network thread and the PSRAM heap add about 515 KiB; the role
+/// static moves from `.bss` to `.data` (about 33 KiB of flash) because the add-on's blank is not
+/// all zero. The uplink is off until `uplink.enable on`.
 const ESP_UPLINK_TARGET: u32 = 1386;
 /// Warn target (KiB) of the ESP32-S3 sensor and KISS modem (no WiFi): 298 to 434 KiB, the OTA
 /// boot check and confirmation (linked into every image) included.
@@ -375,12 +405,21 @@ const ESP_OBSERVER_TARGET: u32 = 1280;
 const OBSERVER_RELEASED: bool = false;
 
 use Board::{HeltecT1, Rak3112, Rak3401, Techo, Xiao, Xiao54, XiaoEsp32s3};
-use Role::{Bringup, Companion, Kiss, Maint, Observer, P256Selftest, Repeater, RoomServer, Sensor};
+use Role::{
+    Bringup, Companion, Kiss, Maint, Observer, P256Selftest, Repeater, RepeaterUplink, RoomServer,
+    RoomServerUplink, Sensor,
+};
 
 const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::Epd, Feature::Gps];
 
 /// Every image, in build order. Each image is its own cargo invocation.
-pub const IMAGES: [Image; 41] = [
+///
+/// The feature sets of the ESP32-S3 are rows here: an image is a board, a role, a `fw-esp` binary
+/// and the Cargo features it builds with. An optional feature set is a further row per board
+/// (as `repeater-uplink` is the `repeater` with feature `wifi`): add a [`Role`] (whose
+/// [`Role::base`] is the node role it runs, so OTA packages stay interchangeable), a `fw-esp`
+/// binary with its `[[bin]]` entry, and the row's size target.
+pub const IMAGES: [Image; 45] = [
     img(
         Xiao,
         Repeater,
@@ -565,17 +604,17 @@ pub const IMAGES: [Image; 41] = [
         XiaoEsp32s3,
         Repeater,
         "xiao_esp32s3_repeater",
-        &[Feature::Wifi],
+        &[Feature::Ota],
         ESP_BASE,
-        ESP_UPLINK_TARGET,
+        ESP_OTA_TARGET,
     ),
     img(
         XiaoEsp32s3,
         RoomServer,
         "xiao_esp32s3_room_server",
-        &[Feature::Wifi],
+        &[Feature::Ota],
         ESP_BASE,
-        ESP_UPLINK_TARGET,
+        ESP_OTA_TARGET,
     ),
     img(
         XiaoEsp32s3,
@@ -602,20 +641,36 @@ pub const IMAGES: [Image; 41] = [
         ESP_OBSERVER_TARGET,
     ),
     img(
-        Rak3112,
-        Repeater,
-        "rak3112_repeater",
+        XiaoEsp32s3,
+        RepeaterUplink,
+        "xiao_esp32s3_repeater_uplink",
+        &[Feature::Wifi],
+        ESP_BASE,
+        ESP_UPLINK_TARGET,
+    ),
+    img(
+        XiaoEsp32s3,
+        RoomServerUplink,
+        "xiao_esp32s3_room_server_uplink",
         &[Feature::Wifi],
         ESP_BASE,
         ESP_UPLINK_TARGET,
     ),
     img(
         Rak3112,
+        Repeater,
+        "rak3112_repeater",
+        &[Feature::Ota],
+        ESP_BASE,
+        ESP_OTA_TARGET,
+    ),
+    img(
+        Rak3112,
         RoomServer,
         "rak3112_room_server",
-        &[Feature::Wifi],
+        &[Feature::Ota],
         ESP_BASE,
-        ESP_UPLINK_TARGET,
+        ESP_OTA_TARGET,
     ),
     img(Rak3112, Sensor, "rak3112_sensor", &[], ESP_BASE, ESP_TARGET),
     img(Rak3112, Kiss, "rak3112_kiss", &[], ESP_BASE, ESP_TARGET),
@@ -626,6 +681,22 @@ pub const IMAGES: [Image; 41] = [
         &[Feature::Wifi],
         ESP_BASE,
         ESP_OBSERVER_TARGET,
+    ),
+    img(
+        Rak3112,
+        RepeaterUplink,
+        "rak3112_repeater_uplink",
+        &[Feature::Wifi],
+        ESP_BASE,
+        ESP_UPLINK_TARGET,
+    ),
+    img(
+        Rak3112,
+        RoomServerUplink,
+        "rak3112_room_server_uplink",
+        &[Feature::Wifi],
+        ESP_BASE,
+        ESP_UPLINK_TARGET,
     ),
 ];
 
@@ -669,7 +740,7 @@ mod tests {
                 count(Chip::Nrf54l15),
                 count(Chip::Esp32s3)
             ),
-            (17, 5, 11)
+            (17, 5, 15)
         );
     }
 
@@ -755,23 +826,30 @@ mod tests {
                 "{}",
                 i.bin
             );
-            // The broker uplink (WiFi) exactly on the ESP32-S3 observer, repeater and room
-            // server; the observer exists only on the ESP32-S3.
+            // The broker uplink (WiFi) exactly on the ESP32-S3 observer and the `*-uplink`
+            // images; the observer exists only on the ESP32-S3.
             assert_eq!(
                 i.features.contains(&Feature::Wifi),
                 i.chip == Chip::Esp32s3
-                    && matches!(i.role, Role::Observer | Role::Repeater | Role::RoomServer),
+                    && matches!(
+                        i.role,
+                        Role::Observer | Role::RepeaterUplink | Role::RoomServerUplink
+                    ),
                 "{}",
                 i.bin
             );
-            if i.role == Role::Observer {
+            if matches!(
+                i.role,
+                Role::Observer | Role::RepeaterUplink | Role::RoomServerUplink
+            ) {
                 assert_eq!(i.chip, Chip::Esp32s3, "{}", i.bin);
             }
-            // WiFi OTA alone only on the companion (the `wifi` rows have it through `wifi`);
-            // the sensor and the KISS modem have none.
+            // WiFi OTA alone on the companion, repeater and room server (the `wifi` rows have it
+            // through `wifi`); the sensor and the KISS modem have none.
             assert_eq!(
                 i.features.contains(&Feature::Ota),
-                i.chip == Chip::Esp32s3 && i.role == Role::Companion,
+                i.chip == Chip::Esp32s3
+                    && matches!(i.role, Role::Companion | Role::Repeater | Role::RoomServer),
                 "{}",
                 i.bin
             );
@@ -823,7 +901,9 @@ mod tests {
                 Role::Kiss => 240,
                 Role::Maint => 48,
                 Role::Bringup | Role::P256Selftest => 0,
-                Role::Observer => unreachable!("{} is an nRF observer", i.bin),
+                Role::Observer | Role::RepeaterUplink | Role::RoomServerUplink => {
+                    unreachable!("{} is an ESP32-S3 role", i.bin)
+                }
             };
             assert_eq!(i.target_kib, want, "{}", i.bin);
         }
@@ -848,7 +928,9 @@ mod tests {
                 Role::Kiss => (240, 64),
                 Role::Maint => (48, 64),
                 Role::Bringup | Role::P256Selftest => (0, 0),
-                Role::Observer => unreachable!("{} is an nRF observer", i.bin),
+                Role::Observer | Role::RepeaterUplink | Role::RoomServerUplink => {
+                    unreachable!("{} is an ESP32-S3 role", i.bin)
+                }
             };
             let target = match i.bin {
                 "heltec_t1_companion" | "lilygo_techo_companion" => 600,
@@ -885,12 +967,12 @@ mod tests {
     #[test]
     fn esp32s3_rows_and_the_release_set() {
         let esp: Vec<_> = IMAGES.iter().filter(|i| i.chip == Chip::Esp32s3).collect();
-        assert_eq!(esp.len(), 11);
+        assert_eq!(esp.len(), 15);
         for i in &esp {
             assert!(i.shipped && i.base == 0x10000, "{}", i.bin);
             let want: &[Feature] = match i.role {
-                Role::Observer | Role::Repeater | Role::RoomServer => &[Feature::Wifi],
-                Role::Companion => &[Feature::Ota],
+                Role::Observer | Role::RepeaterUplink | Role::RoomServerUplink => &[Feature::Wifi],
+                Role::Companion | Role::Repeater | Role::RoomServer => &[Feature::Ota],
                 _ => &[],
             };
             assert_eq!(i.features, want, "{}", i.bin);
@@ -902,7 +984,7 @@ mod tests {
         let released: Vec<_> = esp.iter().filter(|i| i.release).map(|i| i.board).collect();
         assert_eq!(
             released.len(),
-            if OBSERVER_RELEASED { 6 } else { 5 },
+            if OBSERVER_RELEASED { 8 } else { 7 },
             "{released:?}"
         );
         assert!(released.iter().all(|&b| b == Board::XiaoEsp32s3));
@@ -920,12 +1002,23 @@ mod tests {
         let ro = find(Board::Rak3112, Role::Observer).unwrap();
         assert_eq!((ro.bin, ro.release), ("rak3112_observer", false));
         assert!(xo.target_kib > ESP_TARGET && xo.target_kib == ro.target_kib);
-        // The uplink rows share one target; every ESP32-S3 target stays inside an OTA slot.
-        for r in [Role::Repeater, Role::RoomServer] {
+        // The plain rows share the OTA target and the uplink rows the uplink target; the uplink
+        // images are released like the plain ones, and each is named for its plain image.
+        for (plain, up) in [
+            (Role::Repeater, Role::RepeaterUplink),
+            (Role::RoomServer, Role::RoomServerUplink),
+        ] {
+            assert_eq!(up.base(), plain);
+            assert_eq!(plain.base(), plain);
             for b in [Board::XiaoEsp32s3, Board::Rak3112] {
-                assert_eq!(find(b, r).unwrap().target_kib, ESP_UPLINK_TARGET, "{b} {r}");
+                let (p, u) = (find(b, plain).unwrap(), find(b, up).unwrap());
+                assert_eq!(p.target_kib, ESP_OTA_TARGET, "{b} {plain}");
+                assert_eq!(u.target_kib, ESP_UPLINK_TARGET, "{b} {up}");
+                assert_eq!(u.bin, format!("{}_uplink", p.bin));
+                assert_eq!(u.release, p.release, "{b} {up}");
             }
         }
+        assert_eq!(Role::Repeater.base(), Role::Repeater);
         for i in &esp {
             assert!(
                 i.target_kib * 1024 < Chip::Esp32s3.fail_bytes(),
@@ -1000,11 +1093,16 @@ mod tests {
 
     #[test]
     fn the_usage_lists_every_role() {
-        let line = crate::cli::USAGE
+        // The line `roles:` and its indented continuation.
+        let mut lines = crate::cli::USAGE
             .lines()
-            .find(|l| l.starts_with("roles:"))
-            .unwrap();
-        let listed: Vec<_> = line["roles:".len()..].split_whitespace().collect();
+            .skip_while(|l| !l.starts_with("roles:"));
+        let first = lines.next().unwrap();
+        let rest = lines.take_while(|l| l.starts_with(' '));
+        let listed: Vec<_> = first["roles:".len()..]
+            .split_whitespace()
+            .chain(rest.flat_map(str::split_whitespace))
+            .collect();
         let all: Vec<_> = Role::ALL.iter().map(|r| r.name()).collect();
         assert_eq!(listed, all);
     }
@@ -1015,6 +1113,12 @@ mod tests {
         assert_eq!(Role::parse("room-server"), Some(Role::RoomServer));
         assert_eq!(Role::parse("p256_selftest"), Some(Role::P256Selftest));
         assert_eq!(Role::parse("observer"), Some(Role::Observer));
+        assert_eq!(Role::parse("repeater_uplink"), Some(Role::RepeaterUplink));
+        assert_eq!(Role::parse("room-uplink"), Some(Role::RoomServerUplink));
+        assert_eq!(
+            Role::parse("room-server-uplink"),
+            Some(Role::RoomServerUplink)
+        );
         assert_eq!(Feature::Wifi.name(), "wifi");
         assert_eq!(Role::parse("nope"), None);
     }

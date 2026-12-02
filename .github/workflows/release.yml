@@ -113,7 +113,7 @@ jobs:
       # WARN fails the build, as in build.yml.
       - name: Build the XIAO ESP32-S3 images with the release key
         env:
-          ONLY: xiao_esp32s3_companion xiao_esp32s3_repeater xiao_esp32s3_room_server xiao_esp32s3_sensor xiao_esp32s3_kiss
+          ONLY: xiao_esp32s3_companion xiao_esp32s3_repeater xiao_esp32s3_room_server xiao_esp32s3_repeater_uplink xiao_esp32s3_room_server_uplink xiao_esp32s3_sensor xiao_esp32s3_kiss
         run: |
           set -euo pipefail
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
@@ -123,10 +123,10 @@ jobs:
             echo "::error::xtask build all reported size-gate warnings"
             exit 1
           fi
-          for role in companion repeater room_server sensor kiss; do
+          for role in companion repeater room_server repeater_uplink room_server_uplink sensor kiss; do
             test -s "fw-esp/out/xiao_esp32s3_${role}-merged.bin" || { echo "::error::missing xiao_esp32s3_${role}-merged.bin"; exit 1; }
           done
-          for role in companion repeater room_server; do
+          for role in companion repeater room_server repeater_uplink room_server_uplink; do
             test -s "fw-esp/out/xiao_esp32s3_${role}.ota" || { echo "::error::missing xiao_esp32s3_${role}.ota"; exit 1; }
           done
       # The only step with the signing key: on stdin, out of the environment of the xtask, and no
