@@ -566,3 +566,31 @@ fn wire_follows_the_tls_mode_and_transport() {
         assert_eq!(Wire::for_broker(&b), want, "{t:?}");
     }
 }
+
+#[test]
+fn heap_measurements_keep_the_lowest_internal_free() {
+    let u = UplinkShared::new();
+    assert_eq!(u.heap(), None);
+    u.note_heap(60_000, 8_000_000);
+    u.note_heap(40_000, 7_000_000);
+    u.note_heap(55_000, usize::MAX);
+    assert_eq!(
+        u.heap(),
+        Some(HeapStats {
+            internal_free: 55_000,
+            internal_min: 40_000,
+            psram_free: u32::MAX,
+        })
+    );
+}
+
+#[test]
+fn heap_of_u32_max_still_reads_as_measured() {
+    let u = UplinkShared::new();
+    u.note_heap(usize::MAX, 0);
+    let h = u.heap().expect("measured");
+    assert_eq!(
+        (h.internal_free, h.internal_min),
+        (u32::MAX - 1, u32::MAX - 1)
+    );
+}

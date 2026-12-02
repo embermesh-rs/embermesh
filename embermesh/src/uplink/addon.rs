@@ -29,12 +29,12 @@ use super::node_cli::{self, NODE_HELP, NodeApplied};
 use super::token::write_token;
 use super::{
     Auth, BROKER_REC_LEN, BROKERS_HEADER_LEN, BROKERS_PATH, BrokerCfg, BrokersHeader, CA_MAX,
-    CA_PATH, CREDS_LEN, CREDS_PATH, MAX_BROKERS, ObserverCreds, PUB_PAYLOAD_MAX, Reconnect,
-    SlotState, SntpSample, TARGETS_ALL, TOKEN_MAX, TOKEN_TTL_S, TOPIC_MAX, TopicKind, UplinkCommon,
-    UplinkPort, broker0_from_creds, brokers_header, brokers_header_kind, decode_broker_record,
-    encode_broker_record, token_time_ok,
+    CA_PATH, CREDS_LEN, CREDS_PATH, HeapStats, MAX_BROKERS, ObserverCreds, PUB_PAYLOAD_MAX,
+    Reconnect, SlotState, SntpSample, TARGETS_ALL, TOKEN_MAX, TOKEN_TTL_S, TOPIC_MAX, TopicKind,
+    UplinkCommon, UplinkPort, broker0_from_creds, brokers_header, brokers_header_kind,
+    decode_broker_record, encode_broker_record, token_time_ok,
 };
-use crate::cli::util::{utf8_prefix, write_hex};
+use crate::cli::util::{atoi, utf8_prefix, write_hex};
 use crate::effects::ModemConfig;
 use crate::prefs::cstr_bytes;
 use crate::roles::observer::advert::{SELF_ADVERT_MAX, build_self_advert, self_advert_wanted};
@@ -429,6 +429,19 @@ pub fn zc_packet_hash(pkt: &Packet) -> [u8; MAX_HASH_SIZE] {
     let mut out = [0u8; MAX_HASH_SIZE];
     sha256_into(&mut out, &[&[t, pkt.path_len], &pkt.payload[..n]]);
     out
+}
+
+/// `get uplink.heap`: `> internal=<free> min=<lowest free seen> psram=<free>` in bytes, or
+/// `> unknown` before the network side has measured it.
+fn write_heap(r: &mut HString<CLI_REPLY_MAX>, h: Option<HeapStats>) {
+    let _ = match h {
+        Some(h) => write!(
+            r,
+            "> internal={} min={} psram={}",
+            h.internal_free, h.internal_min, h.psram_free
+        ),
+        None => r.write_str("> unknown"),
+    };
 }
 
 /// Whether `t` is at or before `now` (wrapping millisecond clock).
@@ -906,6 +919,16 @@ impl<U: UplinkPort> UplinkAddon<U> {
 }
 
 impl<U: UplinkPort> UplinkAddon<U> {
+    /// Whether ZephCore's `set uplink.mqtt.tls <v>` would lower the main broker's protection: off
+    /// its certificate check (2), or from TLS to plain while it logs in with a token. Raising it,
+    /// or a password login between plain and TLS without the check, is ZephCore's.
+    fn remote_tls_lowers(&self, v: &[u8]) -> bool {
+        // The value as ZephCore's command stores it (`node_cli`): 1 for any non-zero number.
+        let new = u8::from(atoi(v) != 0);
+        let now = self.creds.mqtt_tls;
+        new < now && (now == 2 || matches!(self.brokers[0].auth, Auth::Token))
+    }
+
     /// A forwarding node's CA commands: `get mqtt.ca`, and `set mqtt.ca begin|clear` from the
     /// local console only. `None` for another line.
     fn ca_command(
@@ -1086,7 +1109,22 @@ impl<U: UplinkPort> UplinkHook for UplinkAddon<U> {
     /// of the main broker's host (`uplink.mqtt.host`) clears its token audience.
     fn cli(&mut self, line: &[u8], from: Sender, reply: &mut HString<CLI_REPLY_MAX>) -> CliOutcome {
         let live = self.profile == Profile::Observer;
+        if line == b"get uplink.heap" {
+            write_heap(reply, self.port.heap());
+            return CliOutcome::Done { save: false };
+        }
         if !live {
+            // ZephCore's `uplink.mqtt.tls` takes 0 or 1. From a remote admin it may not lower the
+            // main broker's protection: turn its certificate check (2) off, or move a token
+            // login from TLS to plain TCP. Only the local console may, as with `mqtt.verify` and
+            // `mqtt.transport`.
+            if from == Sender::Remote
+                && let Some(v) = line.strip_prefix(b"set uplink.mqtt.tls ")
+                && self.remote_tls_lowers(v)
+            {
+                let _ = reply.push_str(LOCAL_ONLY);
+                return CliOutcome::Done { save: false };
+            }
             let link = self.port.link();
             match node_cli::run(line, &mut self.creds, link, self.reboot_required, reply) {
                 NodeApplied::NotMine => {}

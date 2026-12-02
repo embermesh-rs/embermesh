@@ -42,6 +42,48 @@ pub const fn tls_limit(psram_bytes: usize, max_brokers: usize) -> usize {
     }
 }
 
+/// The stack guard offset esp-rtos uses when `ESP_HAL_CONFIG_STACK_GUARD_OFFSET` is not set
+/// (esp-rtos 0.4 `build.rs`).
+pub const DEFAULT_STACK_GUARD_OFFSET: usize = 60;
+
+/// The bytes esp-rtos 0.4 allocates for a thread stack of `stack` bytes (`Task::new`):
+/// `stack` plus `4 + guard_offset` when stack overflow detection is built in (counted always
+/// here, an upper bound), at least 6 KiB extra in its debug builds (`debug_build`, opt-level
+/// 0 or 1), then rounded down to 16 bytes and 16 added.
+pub const fn rtos_stack_bytes(stack: usize, guard_offset: usize, debug_build: bool) -> usize {
+    let mut extra = 4 + guard_offset;
+    if debug_build && extra < 6 * 1024 {
+        extra = 6 * 1024;
+    }
+    ((stack + extra) & !15) + 16
+}
+
+/// Parses a decimal `usize` at compile time (an environment value); `None` for an empty or
+/// non-decimal text, or one that overflows.
+pub const fn parse_usize(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    let mut v: usize = 0;
+    let mut i = 0;
+    while i < b.len() {
+        let d = b[i];
+        if !d.is_ascii_digit() {
+            return None;
+        }
+        v = match v.checked_mul(10) {
+            Some(x) => match x.checked_add((d - b'0') as usize) {
+                Some(y) => y,
+                None => return None,
+            },
+            None => return None,
+        };
+        i += 1;
+    }
+    Some(v)
+}
+
 /// Sockets the station's stack needs for `slots` broker sessions.
 pub const fn sockets(slots: usize) -> usize {
     BASE_SOCKETS + slots
@@ -80,6 +122,33 @@ mod tests {
                 assert!(tls_limit(psram, max) <= broker_limit(psram, max));
             }
         }
+    }
+
+    #[test]
+    fn rtos_stack_formula() {
+        // 16 KiB with the default guard: 16384 + 64, rounded down to 16 and 16 added.
+        assert_eq!(rtos_stack_bytes(16 * 1024, 60, false), 16_384 + 64 + 16);
+        // Debug builds add at least 6 KiB.
+        assert_eq!(rtos_stack_bytes(16 * 1024, 60, true), 16_384 + 6_144 + 16);
+        assert_eq!(
+            rtos_stack_bytes(16 * 1024, 8_192, true),
+            16_384 + 8_196 - 4 + 16
+        );
+        // Always 16-byte multiples, never smaller than asked.
+        for s in [1usize, 15, 16, 17, 1000] {
+            let n = rtos_stack_bytes(s, 60, false);
+            assert!(n.is_multiple_of(16) && n >= s + 64, "{s}");
+        }
+    }
+
+    #[test]
+    fn parses_the_guard_offset() {
+        assert_eq!(parse_usize("60"), Some(60));
+        assert_eq!(parse_usize("0"), Some(0));
+        assert_eq!(parse_usize(""), None);
+        assert_eq!(parse_usize("6x"), None);
+        assert_eq!(parse_usize("-1"), None);
+        assert_eq!(parse_usize("99999999999999999999999"), None);
     }
 
     #[test]

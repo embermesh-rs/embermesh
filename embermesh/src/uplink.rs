@@ -675,6 +675,17 @@ pub enum SlotState {
     Refused(u8),
 }
 
+/// The heap as the network side last measured it, bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeapStats {
+    /// Internal RAM free now (the WiFi driver and the thread stacks need it).
+    pub internal_free: u32,
+    /// The lowest internal free seen since boot (sampled, so a short dip can be missed).
+    pub internal_min: u32,
+    /// PSRAM free now (0 without PSRAM).
+    pub psram_free: u32,
+}
+
 /// The role's view of the network. Synchronous; no call blocks.
 pub trait UplinkPort {
     /// Applies a new configuration to the first `brokers.len()` slots; `reconnect` says what
@@ -698,6 +709,10 @@ pub trait UplinkPort {
     /// behind (0 when the network side does not count them, or for a slot out of range).
     fn overruns(&self, _slot: usize) -> u32 {
         0
+    }
+    /// The heap as last measured (`get uplink.heap`); `None` when not measured (the default).
+    fn heap(&self) -> Option<HeapStats> {
+        None
     }
 }
 

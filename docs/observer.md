@@ -224,9 +224,10 @@ stays up. Queued packets go out before it.
 
 Two small retained messages on `.../status` tell subscribers whether the observer is there:
 
-- On connect the node publishes `{"status":"online"}`, retained.
-- The broker holds a will: `{"status":"offline"}`, retained, sent if the node vanishes. A clean end
-  of the session publishes the same offline message first.
+- On connect the node publishes `{"status":"online","origin_id":"<key>"}`, retained (`<key>` is
+  the node's public key, 64 upper-case hex digits; ZephCore sends `{"status":"online"}`).
+- The broker holds a will: `{"status":"offline","origin_id":"<key>"}`, retained, sent if the node
+  vanishes. A clean end of the session publishes the same offline message first.
 
 A subscriber that connects later reads the last retained state at once.
 
@@ -275,11 +276,18 @@ the clock, the observer sends no self-advert and no token.
   It waits up to 30 seconds for an address. A new SSID or PSK rejoins after 200 ms.
 - **Broker.** A failed connect, refused connection or dropped session waits 5 seconds, then 10, 20,
   and so on up to 300 seconds. The wait restarts from 5 seconds once a session has proven itself:
-  a PINGRESP to the node's own PINGREQ, or 60 seconds up. A broker that accepts and then drops the connection at once
-  keeps backing off. A configuration change reconnects at once.
+  a PINGRESP to the node's own PINGREQ, or 60 seconds up. A broker that accepts and then drops the
+  connection at once keeps backing off. A configuration change reconnects at once.
+- **Presence.** The online status and the will are `{"status":"online","origin_id":"<key>"}` and
+  `{"status":"offline","origin_id":"<key>"}`: the MeshCore broker refuses a message without
+  `origin_id`.
+- **Heap.** `get uplink.heap` shows the internal RAM free now and at its lowest so far, and the
+  PSRAM free, in bytes (sampled every 250 ms while the uplink runs).
 - **Limits.** Connect (name lookup, TCP and TLS) 30 seconds, TLS handshake 12 seconds, CONNACK
   5 seconds, each write 10 seconds, PINGRESP 30 seconds. A PINGREQ goes out 45 seconds after the
-  last packet sent.
+  last packet sent, or 45 seconds after the last packet received, even while the node publishes;
+  an unanswered one ends the session, so a broker that keeps the socket open but stops answering
+  is found.
 - If the queue is full when the session comes up, the connect-time status and self-advert are
   tried again every second. Queued packets are sent before them.
 - `set name` changes the client id at the next reconnect. `set mqtt.iata` changes the topics and

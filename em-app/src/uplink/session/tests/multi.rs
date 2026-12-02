@@ -545,6 +545,61 @@ fn a_session_holds_no_copy_of_the_wifi_password() {
 }
 
 #[test]
+fn presence_messages_carry_the_origin_id() {
+    const KEY: &str = "0B513AD9B4924015CA0902ED079044D3AC5DBEC2306F06948C10DA8EB6E39F2D";
+    let mut c = common();
+    c.key_user.clear();
+    let _ = c.key_user.push_str("v1_");
+    let _ = c.key_user.push_str(KEY);
+    let m = Multi::new(&c, &[broker("a")]);
+    let mut b = bufs(1);
+    {
+        let mut tasks = m.start(&mut b);
+        step(&mut tasks, 500, || {});
+        assert_eq!(m.shared.slot_state(0), SlotState::Up);
+        // A clean end: the goodbye carries it too.
+        let mut t = [broker("a")];
+        t[0].enabled = false;
+        m.shared.configure(&c, &t, Reconnect::Mqtt);
+        step(&mut tasks, 500, || {});
+    }
+    let online = std::format!(r#"{{"status":"online","origin_id":"{KEY}"}}"#);
+    let offline = std::format!(r#"{{"status":"offline","origin_id":"{KEY}"}}"#);
+    let ev = m.events(0);
+    let conn = connect_of(&ev);
+    assert_eq!(conn.will_payload.as_deref(), Some(offline.as_bytes()));
+    let status: Vec<Vec<u8>> = ev
+        .iter()
+        .filter_map(|e| match e {
+            Ev::Publish { topic, payload, .. } if topic.ends_with("/status") => {
+                Some(payload.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(status, [online.into_bytes(), offline.into_bytes()]);
+}
+
+#[test]
+fn presence_without_a_key_user_is_zephcores() {
+    let mut out = [0u8; PRESENCE_MAX];
+    let mut c = common();
+    // Not a 64-digit key: ZephCore's bare message.
+    let n = presence(&mut out, true, &c);
+    assert_eq!(&out[..n], ONLINE);
+    c.key_user.clear();
+    let n = presence(&mut out, false, &c);
+    assert_eq!(&out[..n], OFFLINE);
+    let _ = c.key_user.push_str("v1_");
+    for _ in 0..64 {
+        let _ = c.key_user.push('f');
+    }
+    let n = presence(&mut out, false, &c);
+    assert_eq!(n, 99);
+    assert!(out[..n].ends_with(b"ffff\"}"));
+}
+
+#[test]
 fn a_refused_upgrade_backs_off() {
     let mut t = [broker("ws")];
     t[0].transport = Transport::Ws;

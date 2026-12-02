@@ -33,8 +33,8 @@ use embassy_sync::waitqueue::{MultiWakerRegistration, WakerRegistration};
 use embassy_time::{Duration, with_timeout};
 use embermesh::role::MeshEvent;
 use embermesh::uplink::{
-    BrokerCfg, CA_MAX, LinkState, MAX_BROKERS, PUB_PAYLOAD_MAX, Reconnect, SlotState, SntpSample,
-    TARGETS_ALL, TOKEN_MAX, TopicKind, UplinkCommon, UplinkNews, UplinkPort,
+    BrokerCfg, CA_MAX, HeapStats, LinkState, MAX_BROKERS, PUB_PAYLOAD_MAX, Reconnect, SlotState,
+    SntpSample, TARGETS_ALL, TOKEN_MAX, TopicKind, UplinkCommon, UplinkNews, UplinkPort,
 };
 use heapless::{String as HString, Vec as HVec};
 use zeroize::Zeroize;
@@ -161,6 +161,10 @@ pub struct UplinkShared {
     /// Queue overruns per slot.
     overruns: [AtomicU32; MAX_BROKERS],
     wifi_ready: AtomicBool,
+    /// The heap as the network side last measured it: internal free, the bitwise complement
+    /// of the lowest internal free (0 before the first: all zero, so the static stays in
+    /// `.bss`), PSRAM free.
+    heap: [AtomicU32; 3],
 }
 
 /// A slot's reader of the fan-out queue.
@@ -280,6 +284,7 @@ impl UplinkShared {
             token_turn: AsyncMutex::new(()),
             overruns: [const { AtomicU32::new(0) }; MAX_BROKERS],
             wifi_ready: AtomicBool::new(false),
+            heap: [const { AtomicU32::new(0) }; 3],
         }
     }
 
@@ -609,6 +614,29 @@ impl UplinkShared {
         MESH.raise(UPLINK_EVENT);
     }
 
+    /// Records a heap measurement (bytes free, internal and PSRAM); the lowest internal free is
+    /// kept. Values over `u32::MAX` saturate.
+    pub fn note_heap(&self, internal_free: usize, psram_free: usize) {
+        // Below u32::MAX, so its complement is never the "none yet" 0.
+        let i = u32::try_from(internal_free)
+            .unwrap_or(u32::MAX)
+            .min(u32::MAX - 1);
+        self.heap[0].store(i, Ordering::Relaxed);
+        self.heap[1].fetch_max(!i, Ordering::Relaxed);
+        let p = u32::try_from(psram_free).unwrap_or(u32::MAX);
+        self.heap[2].store(p, Ordering::Relaxed);
+    }
+
+    /// The last heap measurement, `None` before the first.
+    pub fn heap(&self) -> Option<HeapStats> {
+        let inv = self.heap[1].load(Ordering::Relaxed);
+        (inv != 0).then(|| HeapStats {
+            internal_free: self.heap[0].load(Ordering::Relaxed),
+            internal_min: !inv,
+            psram_free: self.heap[2].load(Ordering::Relaxed),
+        })
+    }
+
     /// WiFi, and whether any slot is up.
     pub fn link(&self) -> LinkState {
         LinkState {
@@ -687,6 +715,11 @@ impl UplinkPort for StaticUplink {
     /// See [`UplinkShared::overruns`].
     fn overruns(&self, slot: usize) -> u32 {
         UPLINK.overruns(slot)
+    }
+
+    /// See [`UplinkShared::heap`].
+    fn heap(&self) -> Option<HeapStats> {
+        UPLINK.heap()
     }
 }
 

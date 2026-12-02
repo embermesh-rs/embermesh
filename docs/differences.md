@@ -186,7 +186,9 @@ the two in place. It is not released yet. Deliberate differences:
 14. **`erase` replies before it formats**, and the node reboots 2 seconds later.
 15. **A first boot on a volume without role data is never formatted.**
 16. **The reconnect backoff resets only after a session proves itself** (a PINGRESP to the
-    session's own PINGREQ, or 60 seconds up), not on CONNACK.
+    session's own PINGREQ, or 60 seconds up), not on CONNACK. A PINGREQ also goes out after
+    45 seconds without anything from the broker, even while the node keeps publishing, and an
+    unanswered one ends the session: a broker that stops answering is found.
 17. **The SNTP request carries a random nonce** that the answer must echo, and the answer must pass
     a plausibility window (March 2026 to 20 years after the build).
 18. **`start ota` and `stop ota` open and close a firmware upload page** on the observer's network
@@ -210,6 +212,13 @@ the two in place. It is not released yet. Deliberate differences:
     `audience`), and is signed only from a trusted clock between March 2026 and two years after
     the build.
 21. **`get mqtt.status` is `connected` while any broker is up**, not only the main one.
+22. **The online status and the will carry the node's key**:
+    `{"status":"online","origin_id":"<PUBKEY>"}` and `{"status":"offline","origin_id":"<PUBKEY>"}`
+    (64 upper-case hex digits), for every broker. ZephCore sends `{"status":"online"}` and
+    `{"status":"offline"}`; the MeshCore broker refuses a message without `origin_id` and drops
+    the client.
+23. **`get uplink.heap`** (new, read only) shows `> internal=<free> min=<lowest> psram=<free>`
+    in bytes, sampled by the network side every 250 ms, or `> unknown` before it runs.
 
 TRACE packets are published with ZephCore's hash. It matches ZephCore and differs from upstream
 MeshCore's.
@@ -251,7 +260,10 @@ Deliberate differences:
    as on the observer.
 7. **A remote admin cannot redirect a login token.** Over the mesh, `set mqttN.audience`,
    `auth`, `transport` and `verify off` (and the main broker's `mqtt.*` equivalents) reply
-   `ERR local console only`. A remote change of a broker's host (`set mqttN.host`, or ZephCore's
+   `ERR local console only`. So does ZephCore's `set uplink.mqtt.tls` when it would lower the
+   main broker's protection: while the broker checks its certificate (`mqtt.tls 2`, which the
+   command's 0 or 1 would turn off), or `0` while it logs in with a token over TLS. ZephCore
+   takes both. A remote change of a broker's host (`set mqttN.host`, or ZephCore's
    `set uplink.mqtt.host`, whose reply is unchanged) clears that broker's audience, so the next
    token names the new host. ZephCore's other `uplink.*` commands stay open to a remote admin.
 8. **A CA certificate**: `set mqtt.ca begin` on the local console takes a pasted PEM up to an
@@ -263,6 +275,9 @@ Deliberate differences:
    to its first byte that is not UTF-8, where ZephCore prints it raw.
 10. **The credentials file is written only when it changed**, and the broker file only when a
     byte of it changed.
+11. **The online status and the will carry `origin_id`, `get uplink.heap` is new, and a silent
+    broker is pinged**, as on the observer (items 16, 22 and 23 there). ZephCore answers
+    `get uplink.heap` with `unknown config: uplink.heap`.
 
 ## Boards
 

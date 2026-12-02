@@ -837,6 +837,107 @@ fn a_remote_host_change_clears_the_main_audience() {
     );
 }
 
+#[test]
+fn a_remote_admin_cannot_turn_the_main_certificate_check_off() {
+    let mut store = Store::new();
+    let mut a = addon_on(&mut store, Profile::Node, 3);
+    node_cli(&mut a, b"set mqtt.verify on", Sender::Local);
+    assert_eq!(a.creds().mqtt_tls, 2);
+    for v in ["0", "1", "2"] {
+        let line = format!("set uplink.mqtt.tls {v}");
+        assert_eq!(
+            node_cli(&mut a, line.as_bytes(), Sender::Remote),
+            (CliOutcome::Done { save: false }, LOCAL_ONLY.into()),
+            "{v}"
+        );
+    }
+    assert_eq!(a.creds().mqtt_tls, 2);
+    // Locally ZephCore's command works as ever.
+    assert_eq!(
+        node_cli(&mut a, b"set uplink.mqtt.tls 1", Sender::Local).1,
+        "OK - reboot to apply"
+    );
+    assert_eq!(a.creds().mqtt_tls, 1);
+    // Without the check there is nothing to protect: remote as in ZephCore.
+    assert_eq!(
+        node_cli(&mut a, b"set uplink.mqtt.tls 0", Sender::Remote).1,
+        "OK - reboot to apply"
+    );
+    assert_eq!(a.creds().mqtt_tls, 0);
+    // Raising it stays open too.
+    assert_eq!(
+        node_cli(&mut a, b"set uplink.mqtt.tls 1", Sender::Remote).1,
+        "OK - reboot to apply"
+    );
+    assert_eq!(a.creds().mqtt_tls, 1);
+}
+
+#[test]
+fn a_remote_admin_cannot_move_a_token_login_off_tls() {
+    let mut store = Store::new();
+    let mut a = addon_on(&mut store, Profile::Node, 3);
+    node_cli(&mut a, b"set uplink.mqtt.tls 1", Sender::Local);
+    node_cli(&mut a, b"set mqtt.auth token", Sender::Local);
+    assert!(matches!(a.brokers()[0].auth, Auth::Token));
+    for v in ["0", "x", ""] {
+        let line = format!("set uplink.mqtt.tls {v}");
+        assert_eq!(
+            node_cli(&mut a, line.as_bytes(), Sender::Remote),
+            (CliOutcome::Done { save: false }, LOCAL_ONLY.into()),
+            "{v:?}"
+        );
+    }
+    assert_eq!(a.creds().mqtt_tls, 1);
+    // Keeping TLS (any non-zero value) is no lowering.
+    assert_eq!(
+        node_cli(&mut a, b"set uplink.mqtt.tls 7", Sender::Remote).1,
+        "OK - reboot to apply"
+    );
+    assert_eq!(a.creds().mqtt_tls, 1);
+    // The local console may.
+    assert_eq!(
+        node_cli(&mut a, b"set uplink.mqtt.tls 0", Sender::Local).1,
+        "OK - reboot to apply"
+    );
+    assert_eq!(a.creds().mqtt_tls, 0);
+    // A password login is ZephCore's: a remote admin may move it off TLS.
+    node_cli(&mut a, b"set uplink.mqtt.tls 1", Sender::Local);
+    node_cli(&mut a, b"set mqtt.auth password", Sender::Local);
+    assert_eq!(
+        node_cli(&mut a, b"set uplink.mqtt.tls 0", Sender::Remote).1,
+        "OK - reboot to apply"
+    );
+    assert_eq!(a.creds().mqtt_tls, 0);
+}
+
+#[test]
+fn get_uplink_heap_shows_what_the_network_side_measured() {
+    for profile in [Profile::Node, Profile::Observer] {
+        let mut a = addon_on(&mut Store::new(), profile, 3);
+        assert_eq!(
+            node_cli(&mut a, b"get uplink.heap", Sender::Remote),
+            (CliOutcome::Done { save: false }, "> unknown".into())
+        );
+        a.port_mut().heap = Some(crate::uplink::HeapStats {
+            internal_free: 61_234,
+            internal_min: 40_000,
+            psram_free: 8_000_000,
+        });
+        assert_eq!(
+            node_cli(&mut a, b"get uplink.heap", Sender::Local).1,
+            "> internal=61234 min=40000 psram=8000000"
+        );
+        assert_eq!(
+            node_cli(&mut a, b"set uplink.heap 1", Sender::Local).0,
+            if profile == Profile::Node {
+                CliOutcome::Done { save: false }
+            } else {
+                CliOutcome::NotMine
+            }
+        );
+    }
+}
+
 // ---- Secrets ------------------------------------------------------------------------------------
 
 #[test]

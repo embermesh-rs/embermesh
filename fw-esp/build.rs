@@ -63,6 +63,15 @@ fn main() {
     println!("cargo:rustc-env=EM_BUILD_EPOCH={epoch}");
     println!("cargo:rustc-env=EM_BUILD_DATE={d} {} {y}", MONTHS[m]);
 
+    // esp-rtos gives each thread stack at least 6 KiB extra when it is built at opt-level 0 or 1
+    // (its own build.rs). It has no profile override here, so it builds at this crate's level:
+    // the network thread's heap probe sizes its block the same way.
+    let rtos_debug = matches!(env::var("OPT_LEVEL").as_deref(), Ok("0" | "1"));
+    println!(
+        "cargo:rustc-env=EM_RTOS_DEBUG_BUILD={}",
+        u8::from(rtos_debug)
+    );
+
     ota_key();
 
     // esp-hal's linker script set (memory layout, interrupt vectors, esp-rtos sections), for the

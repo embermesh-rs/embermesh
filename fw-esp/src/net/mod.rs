@@ -153,9 +153,24 @@ mod hw {
     /// The network thread's stack (esp-rtos allocates it from internal memory). A TLS handshake
     /// with the WiFi driver's calls peaks at about 10 KiB.
     const NET_STACK: usize = 16 * 1024;
-    /// What esp-rtos adds to the stack it allocates: the stack guard word and its offset, and
-    /// the rounding up to 16 bytes (about 80 bytes); kept generous.
-    const NET_STACK_EXTRA: usize = 512;
+    /// The stack guard offset esp-rtos builds with: `ESP_HAL_CONFIG_STACK_GUARD_OFFSET` when
+    /// set for the build (as esp-rtos reads it), else its default.
+    const GUARD_OFFSET: usize = match option_env!("ESP_HAL_CONFIG_STACK_GUARD_OFFSET") {
+        Some(v) => match net_limits::parse_usize(v) {
+            Some(n) => n,
+            None => net_limits::DEFAULT_STACK_GUARD_OFFSET,
+        },
+        None => net_limits::DEFAULT_STACK_GUARD_OFFSET,
+    };
+    /// The block esp-rtos allocates for the thread's stack, by its own formula. Its debug-build
+    /// extra (6 KiB at opt-level 0 or 1) follows the opt-level esp-rtos is built at, which
+    /// `build.rs` reads the way esp-rtos's own build script does (both profiles use "s" today,
+    /// so it adds nothing).
+    const NET_STACK_BLOCK: usize = net_limits::rtos_stack_bytes(
+        NET_STACK,
+        GUARD_OFFSET,
+        matches!(env!("EM_RTOS_DEBUG_BUILD").as_bytes(), b"1"),
+    );
     /// esp-rtos's task record, allocated from internal memory next to the stack (a few hundred
     /// bytes); kept generous.
     const NET_TASK_RECORD: usize = 1024;
@@ -321,6 +336,7 @@ mod hw {
             "uplink {slot}: buffers ready, heap {} bytes free",
             esp_alloc::HEAP.free()
         );
+        note_heap();
         let mut conn = core.connector(io);
         uplink_run(slot, &mut conn, crate::RNG.tested_rng(), &UPLINK, bufs).await
     }
@@ -329,6 +345,13 @@ mod hw {
     /// in the heap, [`esp_alloc::HEAP`]'s total hides it).
     pub fn internal_free() -> usize {
         esp_alloc::HEAP.free_caps(MemoryCapability::Internal.into())
+    }
+
+    /// Records the heap now for `get uplink.heap` (internal and PSRAM free, and the lowest
+    /// internal free so far).
+    pub(crate) fn note_heap() {
+        let psram = esp_alloc::HEAP.free_caps(MemoryCapability::External.into());
+        UPLINK.note_heap(internal_free(), psram);
     }
 
     /// Starts the broker uplink on its own thread: hands `parts` and the upload page's `names`
@@ -350,7 +373,7 @@ mod hw {
         if !thread_memory_fits() {
             error!(
                 "net: no internal heap block of {} bytes for the thread's stack ({} bytes free)",
-                NET_STACK + NET_STACK_EXTRA,
+                NET_STACK_BLOCK,
                 internal_free()
             );
             return Err(StartError::NoMemory);
@@ -373,7 +396,7 @@ mod hw {
         use core::alloc::{GlobalAlloc, Layout};
         let internal = MemoryCapability::Internal.into();
         let (Ok(stack), Ok(record)) = (
-            Layout::from_size_align(NET_STACK + NET_STACK_EXTRA, NET_STACK_ALIGN),
+            Layout::from_size_align(NET_STACK_BLOCK, NET_STACK_ALIGN),
             Layout::from_size_align(NET_TASK_RECORD, NET_STACK_ALIGN),
         ) else {
             return false;
@@ -591,4 +614,4 @@ mod hw {
 }
 
 #[cfg(all(target_os = "none", feature = "wifi"))]
-pub(crate) use hw::{bind_gen, clock_gen, link_ready, set_clock_gen, set_link};
+pub(crate) use hw::{bind_gen, clock_gen, link_ready, note_heap, set_clock_gen, set_link};

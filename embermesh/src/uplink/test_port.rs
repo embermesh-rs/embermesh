@@ -3,7 +3,7 @@
 use std::vec::Vec;
 
 use super::{
-    BrokerCfg, LinkState, MAX_BROKERS, PUB_PAYLOAD_MAX, Reconnect, SlotState, TopicKind,
+    BrokerCfg, HeapStats, LinkState, MAX_BROKERS, PUB_PAYLOAD_MAX, Reconnect, SlotState, TopicKind,
     UplinkCommon, UplinkNews, UplinkPort,
 };
 
@@ -18,6 +18,7 @@ pub(crate) struct Port {
     pub(crate) slots: [SlotState; MAX_BROKERS],
     pub(crate) lost: [u32; MAX_BROKERS],
     pub(crate) news: UplinkNews,
+    pub(crate) heap: Option<HeapStats>,
 }
 
 impl core::fmt::Debug for Port {
@@ -63,5 +64,8 @@ impl UplinkPort for Port {
     }
     fn overruns(&self, slot: usize) -> u32 {
         self.lost.get(slot).copied().unwrap_or(0)
+    }
+    fn heap(&self) -> Option<HeapStats> {
+        self.heap
     }
 }

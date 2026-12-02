@@ -778,20 +778,42 @@ fn pings_45_s_after_the_last_send() {
     for g in gaps(&pings) {
         assert!((45_000..=45_120).contains(&g), "{pings:?}");
     }
-    // A publish moves the next ping out.
+    // A publish does not hold the ping off: the broker last spoke with the last PINGRESP, and
+    // 45 s of its silence ask again.
+    let last = *pings.last().expect("pinged");
     let before = rig.now();
     assert!(rig.shared.publish(TARGETS_ALL, TopicKind::Packets, b"x"));
-    advance(f.as_mut(), 200);
-    let sent = *rig
-        .times(|e| matches!(e, Ev::Publish { retain: false, .. }))
-        .last()
-        .expect("published");
     advance(f.as_mut(), 50_000);
     let pings = rig.times(|e| *e == Ev::PingReq);
     let next = pings.iter().copied().find(|&t| t > before).expect("pinged");
-    assert!(near(next, sent + 45_000), "{pings:?} after {sent}");
+    assert!(near(next, last + 45_000), "{pings:?} after {last}");
     // Still the one session.
     assert_eq!(rig.times(is_dial).len(), 1);
+}
+
+#[test]
+fn a_silent_broker_is_pinged_while_the_node_publishes() {
+    // The broker keeps the socket open but sends nothing more after CONNACK, not even a
+    // PINGRESP; the node publishes every 10 s, so the link is never idle.
+    let rig = Rig::new(Some(cfg("h", "", "")));
+    rig.net().answer_pings = false;
+    let mut conn = rig.conn();
+    let mut bufs = Box::new(MqttBufs::new());
+    let mut f = pin!(run0(&mut conn, rig.shared, &mut bufs));
+    advance(f.as_mut(), 100);
+    let connack = rig.times(|e| matches!(e, Ev::Connect(_)))[0];
+    for i in 0..9u8 {
+        assert!(rig.shared.publish(TARGETS_ALL, TopicKind::Packets, &[i]));
+        advance(f.as_mut(), 10_000);
+    }
+    let pings = rig.times(|e| *e == Ev::PingReq);
+    assert_eq!(pings.len(), 1, "{:?}", rig.events());
+    assert!(near(pings[0], connack + 45_000), "{pings:?}");
+    // Unanswered: the session ends 30 s later and the node reconnects.
+    let dropped = rig.times(|e| *e == Ev::Dropped);
+    assert_eq!(dropped.len(), 1, "{:?}", rig.events());
+    assert!(near(dropped[0], pings[0] + 30_000), "{dropped:?}");
+    assert!(!rig.shared.link().mqtt_connected || rig.times(is_dial).len() == 2);
 }
 
 #[test]

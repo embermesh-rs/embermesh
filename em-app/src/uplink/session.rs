@@ -16,7 +16,9 @@
 //! 5 s for CONNACK; publish a retained `{"status":"online"}`; send what is already queued for
 //! the slot; only then report the slot up (the role then publishes its status and advert to
 //! that slot). While up, the queue is checked every 100 ms (with any pong the WebSocket reader
-//! owes), and PINGREQ goes out 45 s after the last send. The session ends on an error, a
+//! owes), and PINGREQ goes out 45 s after the last send or 45 s after the last byte received,
+//! whichever comes first: a broker that stops answering but keeps the socket open is found even
+//! while the node keeps publishing. The session ends on an error, a
 //! change of the slot's generation or the network going down; then it publishes a retained
 //! offline status and DISCONNECT as best it can. The slot's generation is checked again after
 //! each wait before the connect (the token, the handshake semaphore), so a slot changed or
@@ -58,10 +60,43 @@ use super::{Backoff, PUB_QUEUE_LEN, PubMsg, Sub, UplinkShared};
 
 /// MQTT keepalive announced in CONNECT, in seconds.
 pub const KEEPALIVE_SECS: u16 = 60;
-/// The retained status published after CONNACK.
+/// The retained status published after CONNACK, as ZephCore sends it (see [`presence`]).
 pub const ONLINE: &[u8] = br#"{"status":"online"}"#;
-/// The retained status of the will and of a clean session end.
+/// The retained status of the will and of a clean session end, as ZephCore sends it.
 pub const OFFLINE: &[u8] = br#"{"status":"offline"}"#;
+/// Room for a presence message: `{"status":"offline","origin_id":"<64 hex>"}`.
+pub const PRESENCE_MAX: usize = 112;
+
+/// Writes the presence message (`online`, or `offline` for the will and the goodbye) into `out`
+/// and returns its length: `{"status":"online","origin_id":"<PUBKEY>"}`, with the public key of
+/// the key-login user name (`v1_<PUBKEY>`). A broker that checks every message's `origin_id`
+/// against the logged-in key (the MeshCore broker) refuses a status without it, and drops the
+/// client. Without a key user (64 hex digits after `v1_`) it is ZephCore's bare
+/// [`ONLINE`]/[`OFFLINE`].
+pub fn presence(out: &mut [u8; PRESENCE_MAX], online: bool, common: &UplinkCommon) -> usize {
+    let key = common
+        .key_user
+        .strip_prefix("v1_")
+        .filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()));
+    let state: &[u8] = if online { b"online" } else { b"offline" };
+    let parts: [&[u8]; 5] = match key {
+        Some(k) => [
+            br#"{"status":""#,
+            state,
+            br#"","origin_id":""#,
+            k.as_bytes(),
+            br#""}"#,
+        ],
+        None => [br#"{"status":""#, state, br#""}"#, b"", b""],
+    };
+    let mut n = 0;
+    for p in parts {
+        // At most 33 + 64 + 2 bytes: always fits.
+        out[n..n + p.len()].copy_from_slice(p);
+        n += p.len();
+    }
+    n
+}
 /// The WebSocket request path when the slot sets none.
 pub const DEFAULT_WS_PATH: &str = "/mqtt";
 
@@ -295,6 +330,8 @@ struct LiveState {
     ping_sent: Cell<Option<Instant>>,
     /// A PINGRESP arrived in this session.
     pong: Cell<bool>,
+    /// When the broker last sent anything (CONNACK at first).
+    last_rx: Cell<Option<Instant>>,
     /// A write is under way (cleared when it completes): if the session ends now, a packet
     /// may be half sent and no goodbye can follow it.
     writing: Cell<bool>,
@@ -610,6 +647,7 @@ async fn mqtt<S: SplitStream>(
     };
 
     let st = LiveState::default();
+    st.last_rx.set(Some(Instant::now()));
     let end = match select(
         reader(&mut rd, rx, rest, dec, &st),
         writer(&mut wr, s, tx, drain, common, &st),
@@ -624,12 +662,14 @@ async fn mqtt<S: SplitStream>(
     // a write was cut off: the broker would read the goodbye as the rest of that packet.
     if !st.writing.get() {
         let idle = Cell::new(false);
+        let mut off = [0u8; PRESENCE_MAX];
+        let n = presence(&mut off, false, common);
         let _ = with_timeout(GOODBYE_TIMEOUT, async {
             publish(
                 &mut wr,
                 tx,
                 common.status_topic.as_str(),
-                OFFLINE,
+                &off[..n],
                 true,
                 &idle,
             )
@@ -670,13 +710,15 @@ async fn send_connect<S: Write>(
             (Some(common.key_user.as_str()), Some(token))
         }
     };
+    let mut will = [0u8; PRESENCE_MAX];
+    let will_len = presence(&mut will, false, common);
     let connect = Connect {
         client_id: common.client_id.as_str(),
         keepalive_secs: KEEPALIVE_SECS,
         clean_session: true,
         will: Some(Will {
             topic: common.status_topic.as_str(),
-            payload: OFFLINE,
+            payload: &will[..will_len],
             retain: true,
         }),
         user,
@@ -734,6 +776,7 @@ async fn reader<R: Read>(
             Ok(n) => n,
             Err(e) => return e,
         };
+        st.last_rx.set(Some(Instant::now()));
         if let Err(e) = absorb(&mut dec, &rx[..n], st) {
             return e;
         }
@@ -751,7 +794,9 @@ async fn writer<W: Write + Service>(
 ) -> End {
     let r: Result<Infallible, End> = async {
         let status = common.status_topic.as_str();
-        publish(wr, tx, status, ONLINE, true, &st.writing).await?;
+        let mut on = [0u8; PRESENCE_MAX];
+        let n = presence(&mut on, true, common);
+        publish(wr, tx, status, &on[..n], true, &st.writing).await?;
         let up_at = Instant::now();
         let mut last_send = up_at;
         // Send the backlog before the role hears of the session: it then publishes its
@@ -789,7 +834,13 @@ async fn writer<W: Write + Service>(
             {
                 return Err(End::Timeout);
             }
-            if now.saturating_duration_since(last_send) >= PING_AFTER {
+            let quiet = st
+                .last_rx
+                .get()
+                .is_some_and(|t| now.saturating_duration_since(t) >= PING_AFTER);
+            let idle = now.saturating_duration_since(last_send) >= PING_AFTER;
+            // A quiet broker is pinged once; an idle link every PING_AFTER as before.
+            if idle || (quiet && st.ping_sent.get().is_none()) {
                 // Mark the ping outstanding before writing it. Over TCP the flush ends only
                 // when the broker's ACK arrives, and the PINGRESP usually rides in that same
                 // segment: the reader can clear the mark before the write returns, and a mark

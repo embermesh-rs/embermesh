@@ -35,7 +35,7 @@ mod hw {
 
     use super::{LEASE_POLL_MS, NTP_HOST, NTP_PORT, SNTP_TIMEOUT_MS};
     use crate::chip::rng::EspEntropy;
-    use crate::net::{NetStack, bind_gen, link_ready, set_clock_gen};
+    use crate::net::{NetStack, bind_gen, link_ready, note_heap, set_clock_gen};
     use crate::pure::sntp_retry::SntpRetry;
 
     /// Whether a broker slot waits for a trusted clock.
@@ -54,6 +54,9 @@ mod hw {
     ) -> ! {
         let mut retry = SntpRetry::new();
         loop {
+            // This task wakes every 250 ms for as long as the uplink runs: it also samples the
+            // heap for `get uplink.heap`.
+            note_heap();
             let lease = bind_gen();
             let now = Instant::now().as_millis();
             let up = link_ready() && stack.is_config_up();
