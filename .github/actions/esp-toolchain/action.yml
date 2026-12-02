@@ -24,4 +24,8 @@ runs:
     - name: Install the Espressif toolchain and espflash
       shell: bash
       working-directory: ${{ github.workspace }}
+      # espup queries the GitHub API for the toolchain release; unauthenticated calls share the
+      # runner IP's 60/hour limit and fail with "rate limit exceeded".
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
       run: embermesh/.github/scripts/install-esp-toolchain.sh
