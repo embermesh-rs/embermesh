@@ -161,7 +161,8 @@ the two in place. It is not released yet. Deliberate differences:
    `help brokers`.
 3. **`set mqtt.tls 2`** is TLS with the broker's certificate checked against a stored CA. Any other
    nonzero value is 1. New: `set mqtt.ca begin|clear` and `get mqtt.ca`.
-4. **Typed secrets echo as `*`** (`set wifi.psk`, `set mqtt.password`, `set mqttN.password`).
+4. **Typed secrets echo as `*`** (`set wifi.psk`, `set mqtt.password`, `set mqttN.password`,
+   `password`, `set guest.password`, `set prv.key`, also behind a leading `xx|` tag).
    ZephCore echoes them.
 5. **`set lat nan` and `set lon nan` are refused** with ZephCore's range text.
 6. **Numbers saturate at 32 bits** (`atoi`), and an out-of-range value is refused.
@@ -292,7 +293,8 @@ Deliberate differences:
     broker is pinged**, as on the observer (items 16, 22 and 23 there). ZephCore answers
     `get uplink.heap` with `unknown config: uplink.heap`.
 12. **Typed secrets echo as `*`** on the USB console: the value after `set uplink.wifi.psk `,
-    `set uplink.mqtt.password `, `set mqtt.password ` and `set mqttN.password `. ZephCore's
+    `set uplink.mqtt.password `, `set mqtt.password `, `set mqttN.password `, `password `,
+    `set guest.password ` and `set prv.key `, also behind a leading `xx|` tag. ZephCore's
     console echoes every character. The replies are unchanged.
 13. **`set mqtt0.enable off`** turns the main broker off while the other brokers run, as on the
     observer (item 19 there). ZephCore's `uplink.enable` still turns the whole uplink on or off;

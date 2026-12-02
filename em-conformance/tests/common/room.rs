@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use super::kiss::{hex, unhex};
 
-use super::sensor::{TBoard, TestCrypto};
+use super::sensor::{TBoard, TestCrypto, echoed};
 
 type Store = RamStorage<12, 8192>;
 
@@ -190,7 +190,7 @@ pub fn replay(input: &Value, opts: Opts) -> Run {
     // (t, start of the reply segment, start of this command's echo)
     let mut echoes = Vec::new();
     for (t, cmd) in &cmds {
-        let echo = format!("{cmd}\r\n");
+        let echo = format!("{}\r\n", echoed(cmd));
         // The echo starts a line: a reply that merely contains the next command's text
         // (`??: neighbors` before `neighbors`) must not be taken for its echo.
         let pos = console_all[at..]

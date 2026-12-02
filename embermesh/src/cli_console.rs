@@ -31,19 +31,27 @@ pub const COMPANION_LINE_BUF_SIZE: usize = 128;
 
 /// Commands whose value is a secret: the console echoes `*` for each character typed after
 /// them. `set mqtt<N>.password ` is one too (see [`is_secret_entry`]).
-const SECRET_PREFIXES: [&[u8]; 4] = [
+const SECRET_PREFIXES: [&[u8]; 7] = [
     b"set wifi.psk ",
     b"set mqtt.password ",
     b"set uplink.wifi.psk ",
     b"set uplink.mqtt.password ",
+    b"password ",
+    b"set guest.password ",
+    b"set prv.key ",
 ];
 
 /// Whether the next character typed into `line` is part of a secret: the line so far starts
 /// (after leading spaces) with `set wifi.psk `, `set mqtt.password `, `set uplink.wifi.psk `,
-/// `set uplink.mqtt.password ` or `set mqtt<digits>.password `. The observer's console and
+/// `set uplink.mqtt.password `, `set mqtt<digits>.password `, `password `, `set guest.password `
+/// or `set prv.key `. A leading `xx|` tag (three bytes, `|` at index 2, as
+/// `server_uplink::command` strips it) is skipped first. The observer's console and
 /// [`CliConsole`] both mask with it.
 pub fn is_secret_entry(line: &[u8]) -> bool {
-    let line = line.trim_ascii_start();
+    let mut line = line.trim_ascii_start();
+    if line.len() > 4 && line[2] == b'|' {
+        line = &line[3..];
+    }
     if SECRET_PREFIXES.iter().any(|p| line.starts_with(p)) {
         return true;
     }
@@ -316,6 +324,16 @@ mod tests {
         assert!(!is_secret_entry(b"set uplink.wifi.psk"));
         assert!(!is_secret_entry(b"set mqtt.password"));
         assert!(!is_secret_entry(b"set mqttx.password "));
+        assert!(is_secret_entry(b"ab|set uplink.wifi.psk X"));
+        assert!(is_secret_entry(b"  ab|set mqtt3.password "));
+        assert!(!is_secret_entry(b"ab|set uplink.wifi.psk"));
+        assert!(!is_secret_entry(b"abc|set uplink.wifi.psk x"));
+        assert!(is_secret_entry(b"password hunter2"));
+        assert!(is_secret_entry(b"set guest.password x"));
+        assert!(is_secret_entry(b"set prv.key ab"));
+        assert!(!is_secret_entry(b"password"));
+        assert!(!is_secret_entry(b"set prv.key"));
+        assert!(!is_secret_entry(b"get prv.key "));
         assert!(!is_secret_entry(b"set mqtt.password2 "));
         assert!(!is_secret_entry(b""));
     }

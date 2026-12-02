@@ -203,7 +203,7 @@ pub fn replay(input: &Value, opts: Opts) -> Run {
     // (t, start of the reply segment, start of this command's echo)
     let mut echoes = Vec::new();
     for (t, cmd) in &cmds {
-        let echo = format!("{cmd}\r\n");
+        let echo = format!("{}\r\n", echoed(cmd));
         // The echo starts a line: a reply that merely contains the next command's text
         // (`??: neighbors` before `neighbors`) must not be taken for its echo.
         let pos = console_all[at..]
@@ -236,4 +236,19 @@ pub fn replay(input: &Value, opts: Opts) -> Run {
     .filter_map(|p| store.get(p).map(|b| ((*p).to_string(), b.to_vec())))
     .collect();
     Run { out, files }
+}
+
+/// What the console echoes for a typed line: the bytes typed after a secret's prefix show as `*`.
+pub fn echoed(cmd: &str) -> String {
+    let b = cmd.as_bytes();
+    let masked: Vec<u8> = (0..b.len())
+        .map(|i| {
+            if embermesh::cli_console::is_secret_entry(&b[..i]) {
+                b'*'
+            } else {
+                b[i]
+            }
+        })
+        .collect();
+    String::from_utf8_lossy(&masked).into_owned()
 }
