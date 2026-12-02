@@ -22,6 +22,7 @@ use core::cell::Cell;
 use embedded_io_async::{Error as _, ErrorKind, ErrorType, Read, Write};
 use rand_core::RngCore;
 use sha1::{Digest, Sha1};
+use zeroize::Zeroize;
 
 use super::session::{NetError, Service, SplitStream};
 
@@ -467,6 +468,16 @@ impl<S, R> WsStream<S, R> {
     }
 }
 
+impl<S, R> Drop for WsStream<S, R> {
+    fn drop(&mut self) {
+        self.tx.zeroize();
+        self.rx.pre.zeroize();
+        self.rx.ctl.zeroize();
+        self.rx.hdr.zeroize();
+        self.pong.set(Pong::NONE);
+    }
+}
+
 /// The read half of a [`WsStream`].
 pub struct WsReader<'a, S: SplitStream + 'a> {
     inner: S::Reader<'a>,
@@ -649,10 +660,14 @@ impl<S: SplitStream, R: RngCore> WsWriter<'_, S, R> {
         for ((d, s), m) in tx[at..].iter_mut().zip(payload).zip(mask.iter().cycle()) {
             *d = s ^ m;
         }
-        self.inner
+        let sent = self
+            .inner
             .write_all(&tx[..at + payload.len()])
             .await
-            .map_err(|e| e.kind())
+            .map_err(|e| e.kind());
+        // The frame may hold a credential (the CONNECT) and its mask: do not keep it.
+        tx.zeroize();
+        sent
     }
 }
 
@@ -1323,6 +1338,18 @@ mod tests {
         assert_eq!(at, out.len(), "no empty frame for the empty write");
         // Length encodings.
         assert_eq!(out[1], 0x80 | 125);
+    }
+
+    #[test]
+    fn writer_wipes_its_frame_buffer_after_each_write() {
+        let mut ws = WsStream::new(Mock::new(b"", 1), Count(0));
+        {
+            let (_, mut w) = ws.split();
+            block_on(w.write(b"secret password")).unwrap();
+        }
+        assert!(ws.tx.iter().all(|&b| b == 0));
+        assert!(!ws.inner.out.is_empty());
+        assert_ne!(&ws.inner.out[..2], &[0, 0]);
     }
 
     #[test]
