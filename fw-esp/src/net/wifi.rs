@@ -69,10 +69,9 @@ mod hw {
     use em_app::uplink::UPLINK;
     use embassy_futures::select::{Either, select};
     use embassy_time::{Duration, Timer, with_timeout};
-    use embermesh::uplink::{ObserverCreds, UplinkConfig};
+    use embermesh::uplink::UplinkCommon;
     use esp_radio::wifi::sta::StationConfig;
     use esp_radio::wifi::{AuthenticationMethodConfig, Config, Password, Ssid, WifiController};
-    use heapless::String as HString;
     use log::{info, warn};
     use zeroize::Zeroize;
 
@@ -95,9 +94,9 @@ mod hw {
         .await;
     }
 
-    /// Builds the station configuration from `creds`; `None` while no SSID is set or a field
-    /// does not fit the driver.
-    fn station_config(creds: &ObserverCreds) -> Option<Config> {
+    /// Builds the station configuration from the shared settings; `None` while no SSID is set
+    /// or a field does not fit the driver.
+    fn station_config(creds: &UplinkCommon) -> Option<Config> {
         let ssid = field(&creds.wifi_ssid);
         if ssid.is_empty() {
             return None;
@@ -117,21 +116,16 @@ mod hw {
     /// The station: joins, holds the link, rejoins (see the module docs).
     #[embassy_executor::task]
     pub(crate) async fn wifi_task(mut ctl: WifiController<'static>, stack: NetStack) -> ! {
-        let mut cfg = UplinkConfig {
-            creds: ObserverCreds::BLANK,
-            packets_topic: HString::new(),
-            status_topic: HString::new(),
-            client_id: HString::new(),
-        };
+        let mut cfg = UplinkCommon::BLANK;
         loop {
             let wgen = UPLINK.wifi_gen();
-            let cfg_gen = UPLINK.snapshot_legacy(&mut cfg);
+            let cfg_gen = UPLINK.snapshot_common(&mut cfg);
             let station = if cfg_gen == 0 {
                 None
             } else {
-                station_config(&cfg.creds)
+                station_config(&cfg)
             };
-            let ssid_len = field(&cfg.creds.wifi_ssid).len();
+            let ssid_len = field(&cfg.wifi_ssid).len();
             cfg.zeroize();
             let Some(station) = station else {
                 // Not configured yet (or an SSID or PSK the driver cannot take): wait for a

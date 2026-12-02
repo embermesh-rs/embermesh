@@ -1,14 +1,22 @@
-//! The MQTT session loop and the connection abstraction the firmware implements.
+//! The MQTT session loop of one broker slot and the connection abstraction the firmware
+//! implements.
 //!
-//! One session: wait for the network; with no broker host configured, look again in 10 s;
-//! connect; send CONNECT (clean session, keepalive 60 s, a retained `{"status":"offline"}`
-//! will on the status topic, user name and password if set) and wipe the transmit buffer;
-//! wait at most 5 s for CONNACK; publish a retained `{"status":"online"}`; send what is
-//! already queued; only then report the session up (so the role finds room in the queue
-//! for its connect-time status and advert). While up, the queue is checked every 100 ms and
-//! PINGREQ goes out 45 s after the last send. The session ends on an error, a configuration
-//! change or the network going down; then it publishes a retained offline status and
-//! DISCONNECT as best it can.
+//! Every slot runs its own [`uplink_run`], with its own backoff and its own reader of the
+//! shared publish queue, so one broker can fail without touching the others.
+//!
+//! One session: take the slot's settings (a disabled slot waits for a change and holds no
+//! queue reader); with no broker host configured, look again in 10 s; wait for the network;
+//! for a token login, ask the role for a token first (no answer means no trusted clock yet:
+//! the slot shows [`SlotState::NoClock`] and asks again in 30 s); connect (a TLS connect
+//! holds the handshake semaphore, so one handshake runs at a time); upgrade to WebSocket for
+//! the WebSocket transports; send CONNECT (clean session, keepalive 60 s, a retained
+//! `{"status":"offline"}` will on the status topic, the login the slot's mode asks for) and
+//! wipe the transmit buffer and the token; wait at most 5 s for CONNACK; publish a retained
+//! `{"status":"online"}`; send what is already queued for the slot; only then report the slot
+//! up (the role then publishes its status and advert to that slot). While up, the queue is
+//! checked every 100 ms and PINGREQ goes out 45 s after the last send. The session ends on an
+//! error, a change of the slot's generation or the network going down; then it publishes a
+//! retained offline status and DISCONNECT as best it can.
 //!
 //! Reading and writing run side by side on the two halves of a [`SplitStream`]: one read is
 //! always pending and is never dropped while the session lives, so the stream does not have
@@ -17,11 +25,11 @@
 //! Retries: a failed connect, CONNACK or session waits out the [`Backoff`] (5 s doubling to
 //! 300 s). The backoff restarts only once a session has proven itself (a PINGRESP, or 60 s
 //! up), so a broker that accepts and then drops the connection at once still backs off. A
-//! configuration change restarts it too, and reconnects at once (it also cuts short a
-//! backoff or no-host wait).
+//! change of the slot's generation restarts it too, and reconnects at once (it also cuts
+//! short a backoff or no-host wait).
 //!
 //! Every step has an upper bound so a stalled network cannot hang the task: connect 30 s,
-//! each write 10 s, a PINGRESP 30 s, the goodbye 2 s.
+//! the WebSocket upgrade 10 s, each write 10 s, a PINGRESP 30 s, the goodbye 2 s.
 
 use core::cell::Cell;
 use core::convert::Infallible;
@@ -29,14 +37,19 @@ use core::fmt;
 use core::ops::Range;
 
 use embassy_futures::select::{Either, select};
+use embassy_sync::pubsub::WaitResult;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
-use embedded_io_async::{Read, Write};
-use embermesh::uplink::{CA_MAX, ObserverCreds, TlsMode, TopicKind, UplinkConfig};
-use heapless::{String as HString, Vec as HVec};
+use embedded_io_async::{Error as _, ErrorKind, ErrorType, Read, Write};
+use embermesh::uplink::{
+    Auth, BrokerCfg, MAX_BROKERS, ObserverCreds, SlotState, TOKEN_MAX, TlsMode, TopicKind,
+    UplinkCommon,
+};
+use meshcore::rng::Rng;
 use zeroize::Zeroize;
 
 use super::mqtt::{self, Connect, DISCONNECT, Decoder, PINGREQ, Packet, Will};
-use super::{Backoff, PUB_QUEUE_LEN, PubMsg, UplinkShared};
+use super::ws::{WsStream, ws_handshake};
+use super::{Backoff, PUB_QUEUE_LEN, PubMsg, Sub, UplinkShared};
 
 /// MQTT keepalive announced in CONNECT, in seconds.
 pub const KEEPALIVE_SECS: u16 = 60;
@@ -44,9 +57,13 @@ pub const KEEPALIVE_SECS: u16 = 60;
 pub const ONLINE: &[u8] = br#"{"status":"online"}"#;
 /// The retained status of the will and of a clean session end.
 pub const OFFLINE: &[u8] = br#"{"status":"offline"}"#;
+/// The WebSocket request path when the slot sets none.
+pub const DEFAULT_WS_PATH: &str = "/mqtt";
 
 /// Wait before looking again when no broker host is set.
 const NO_HOST_RETRY: Duration = Duration::from_secs(10);
+/// Wait before asking again for a token the role refused.
+const NO_CLOCK_RETRY: Duration = Duration::from_secs(30);
 /// Longest wait for CONNACK.
 const CONNACK_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often the connected session checks the queue, the configuration and the network.
@@ -59,10 +76,18 @@ const PINGRESP_TIMEOUT: Duration = Duration::from_secs(30);
 const PROVEN_AFTER: Duration = Duration::from_secs(60);
 /// Upper bound on [`Connector::connect`] (DNS, TCP and TLS together).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound on the WebSocket upgrade.
+const WS_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound on writing one packet.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound on the offline status and DISCONNECT at the end of a session.
 const GOODBYE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Size of [`MqttBufs::tx`].
+const TX_LEN: usize = 1280;
+/// The WebSocket handshake's scratch, borrowed from the front of [`MqttBufs::tx`].
+const WS_SCRATCH: usize = 1024;
+const _: () = assert!(TX_LEN >= WS_SCRATCH);
 
 /// Why a connection attempt failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,6 +162,20 @@ impl From<TlsMode> for Wire {
     }
 }
 
+impl Wire {
+    /// The wire under a broker's transport: TLS for TLS and secure WebSocket (verified as the
+    /// broker says), plain TCP otherwise.
+    pub fn for_broker(cfg: &BrokerCfg) -> Self {
+        if cfg.transport.is_tls() {
+            Self::Tls {
+                verify: cfg.verify_ca,
+            }
+        } else {
+            Self::Tcp
+        }
+    }
+}
+
 /// The network the session runs over; the firmware implements it.
 ///
 /// While a stream is open it borrows the connector, so the session watches
@@ -172,35 +211,32 @@ pub trait Connector {
     ) -> Result<Self::Stream<'_>, NetError>;
 }
 
-/// The session's buffers, kept in static memory.
+/// The buffers of one slot's session, kept in static memory (one set per enabled slot).
 pub struct MqttBufs {
-    /// Outgoing packets; wiped after CONNECT.
-    pub tx: [u8; 1280],
+    /// Outgoing packets, and the WebSocket handshake's scratch; wiped after CONNECT.
+    pub tx: [u8; TX_LEN],
     /// Incoming packets.
     pub rx: [u8; 256],
     /// The message being sent.
     pub drain: PubMsg,
-    /// The configuration of the current session.
-    pub cfg: UplinkConfig,
-    /// The session's copy of the CA, taken before each [`TlsMode::VerifyCa`] connect (the
-    /// shared copy cannot stay locked across the handshake).
-    pub ca: HVec<u8, CA_MAX>,
+    /// The shared settings of the current session.
+    pub common: UplinkCommon,
+    /// The slot's settings of the current session.
+    pub cfg: BrokerCfg,
+    /// The login token of the current connect; wiped after CONNECT.
+    pub token: [u8; TOKEN_MAX],
 }
 
 impl MqttBufs {
     /// Empty buffers, for a `static`.
     pub const fn new() -> Self {
         Self {
-            tx: [0; 1280],
+            tx: [0; TX_LEN],
             rx: [0; 256],
             drain: PubMsg::EMPTY,
-            cfg: UplinkConfig {
-                creds: ObserverCreds::BLANK,
-                packets_topic: HString::new(),
-                status_topic: HString::new(),
-                client_id: HString::new(),
-            },
-            ca: HVec::new(),
+            common: UplinkCommon::BLANK,
+            cfg: BrokerCfg::BLANK,
+            token: [0; TOKEN_MAX],
         }
     }
 }
@@ -212,14 +248,14 @@ impl Default for MqttBufs {
 }
 
 impl fmt::Debug for MqttBufs {
-    /// Shows the configuration (which redacts its secrets) and buffer sizes, never the
-    /// buffer contents.
+    /// Shows the settings (which redact their secrets) and buffer sizes, never the buffer
+    /// contents or the token.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MqttBufs")
             .field("tx", &self.tx.len())
             .field("rx", &self.rx.len())
+            .field("common", &self.common)
             .field("cfg", &self.cfg)
-            .field("ca", &self.ca.len())
             .finish_non_exhaustive()
     }
 }
@@ -227,7 +263,7 @@ impl fmt::Debug for MqttBufs {
 /// Why a session ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum End {
-    /// The connector could not connect.
+    /// The connector could not connect, or the WebSocket upgrade failed.
     Net(NetError),
     /// A read or write failed, or a write made no progress.
     Io,
@@ -241,7 +277,7 @@ enum End {
     Refused(u8),
     /// CONNECT could not be encoded (a bad client id, topic or credential).
     Encode,
-    /// The configuration changed.
+    /// The slot's configuration changed.
     ConfigChanged,
     /// The network went down.
     NotReady,
@@ -259,29 +295,114 @@ struct LiveState {
     writing: Cell<bool>,
 }
 
-/// Runs the uplink of broker `slot` forever: waits for the network, connects, publishes the
-/// queue, keeps the session alive, and retries with [`super::Backoff`] after a failure. Only
-/// slot 0 runs a session for now; the other slots park.
-pub async fn uplink_run<C: Connector>(
+/// What one slot's session works with besides its buffers.
+struct Slot<'a, 's> {
+    slot: usize,
+    shared: &'s UplinkShared,
+    generation: u32,
+    sub: &'a mut Sub<'s>,
+    backoff: &'a mut Backoff,
+}
+
+/// The two halves of a split stream as one `Read + Write`, for the WebSocket upgrade.
+struct Joined<R, W> {
+    r: R,
+    w: W,
+}
+
+impl<R, W> ErrorType for Joined<R, W> {
+    type Error = ErrorKind;
+}
+
+impl<R: Read, W> Read for Joined<R, W> {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, ErrorKind> {
+        self.r.read(buf).await.map_err(|e| e.kind())
+    }
+}
+
+impl<R, W: Write> Write for Joined<R, W> {
+    async fn write(&mut self, buf: &[u8]) -> Result<usize, ErrorKind> {
+        self.w.write(buf).await.map_err(|e| e.kind())
+    }
+
+    async fn flush(&mut self) -> Result<(), ErrorKind> {
+        self.w.flush().await.map_err(|e| e.kind())
+    }
+}
+
+/// The session's random source as the WebSocket client's (frame masks).
+struct WsRng<'a, G: ?Sized>(&'a mut G);
+
+impl<G: Rng + ?Sized> rand_core::RngCore for WsRng<'_, G> {
+    fn next_u32(&mut self) -> u32 {
+        let mut b = [0; 4];
+        self.0.fill_bytes(&mut b);
+        u32::from_le_bytes(b)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut b = [0; 8];
+        self.0.fill_bytes(&mut b);
+        u64::from_le_bytes(b)
+    }
+
+    fn fill_bytes(&mut self, dst: &mut [u8]) {
+        self.0.fill_bytes(dst);
+    }
+}
+
+/// Runs the uplink of broker `slot` forever: waits for the slot to be enabled and the
+/// network to be up, connects, publishes the slot's share of the queue, keeps the session
+/// alive, and retries with [`Backoff`] after a failure. `rng` draws the WebSocket keys and
+/// frame masks (they need to be unpredictable, not secret). A slot out of range parks.
+pub async fn uplink_run<C: Connector, G: Rng>(
     slot: usize,
     c: &mut C,
+    mut rng: G,
     shared: &'static UplinkShared,
     bufs: &'static mut MqttBufs,
 ) -> ! {
-    if slot != 0 {
+    if slot >= MAX_BROKERS {
+        ::log::error!("uplink: no slot {slot}");
         core::future::pending::<()>().await;
     }
-    run(c, shared, bufs).await
+    run(slot, c, &mut rng, shared, bufs).await
 }
 
 /// [`uplink_run`] without the `'static` bounds, so tests can look at the buffers afterwards.
-async fn run<C: Connector>(c: &mut C, shared: &UplinkShared, bufs: &mut MqttBufs) -> ! {
+async fn run<C: Connector, G: Rng>(
+    slot: usize,
+    c: &mut C,
+    rng: &mut G,
+    shared: &UplinkShared,
+    bufs: &mut MqttBufs,
+) -> ! {
     let mut backoff = Backoff::new();
+    let mut reader: Option<Sub<'_>> = None;
     loop {
+        let generation = shared.snapshot(slot, &mut bufs.common, &mut bufs.cfg);
+        if generation == 0 || !bufs.cfg.enabled {
+            // Disabled: hold nothing back in the queue.
+            reader = None;
+            shared.set_slot(slot, SlotState::Disabled);
+            backoff.reset();
+            shared.slot_changed(slot, generation).await;
+            continue;
+        }
+        let sub = reader.get_or_insert_with(|| shared.subscriber(slot));
+        if shared.slot_state(slot) == SlotState::Disabled {
+            shared.set_slot(slot, SlotState::Waiting);
+        }
+        if bufs.cfg.host_str().is_empty() {
+            shared.set_slot(slot, SlotState::Waiting);
+            pause(shared, slot, generation, NO_HOST_RETRY).await;
+            continue;
+        }
+        if !c.is_ready() {
+            shared.set_slot(slot, SlotState::Waiting);
+        }
         c.wait_ready().await;
-        let generation = shared.snapshot_legacy(&mut bufs.cfg);
-        if generation == 0 || ObserverCreds::field_str(&bufs.cfg.creds.mqtt_host).is_empty() {
-            pause(shared, NO_HOST_RETRY).await;
+        if shared.slot_gen(slot) != generation {
             continue;
         }
         if !c.is_ready() {
@@ -290,70 +411,175 @@ async fn run<C: Connector>(c: &mut C, shared: &UplinkShared, bufs: &mut MqttBufs
             Timer::after(POLL_TICK).await;
             continue;
         }
-        let end = session(c, shared, bufs, generation, &mut backoff).await;
-        shared.set_mqtt_up(false);
+        // The token comes first: without a trusted clock there is no point in a handshake.
+        let mut token_len = 0;
+        if bufs.cfg.auth == Auth::Token {
+            match shared.token(slot, &mut bufs.token).await {
+                Some(n) => token_len = n,
+                None => {
+                    ::log::info!("uplink {slot}: no token yet (no trusted clock or IATA)");
+                    shared.set_slot(slot, SlotState::NoClock);
+                    pause(shared, slot, generation, NO_CLOCK_RETRY).await;
+                    continue;
+                }
+            }
+        }
+        shared.set_slot(slot, SlotState::Connecting);
+        let mut s = Slot {
+            slot,
+            shared,
+            generation,
+            sub,
+            backoff: &mut backoff,
+        };
+        let end = session(&mut s, c, rng, bufs, token_len).await;
+        // The session wipes them after CONNECT; this covers a connect that failed first.
+        bufs.token.zeroize();
         match end {
-            End::ConfigChanged => ::log::info!("uplink: configuration changed, reconnecting"),
-            End::Refused(code) => ::log::warn!("uplink: broker refused the connection ({code})"),
-            e => ::log::warn!("uplink: session ended: {e:?}"),
+            End::ConfigChanged => ::log::info!("uplink {slot}: configuration changed"),
+            End::Refused(code) => {
+                ::log::warn!("uplink {slot}: broker refused the connection ({code})");
+            }
+            e => ::log::warn!("uplink {slot}: session ended: {e:?}"),
         }
         // A new configuration deserves a fresh start, whatever ended the session.
-        if shared.cfg_gen() != generation {
+        if shared.slot_gen(slot) != generation {
             backoff.reset();
             continue;
         }
         let secs = backoff.next();
-        if pause(shared, Duration::from_secs(u64::from(secs))).await {
+        shared.set_slot(
+            slot,
+            match end {
+                End::Refused(code) => SlotState::Refused(code),
+                _ => SlotState::Backoff(u16::try_from(secs).unwrap_or(u16::MAX)),
+            },
+        );
+        if pause(
+            shared,
+            slot,
+            generation,
+            Duration::from_secs(u64::from(secs)),
+        )
+        .await
+        {
             backoff.reset();
         }
     }
 }
 
-/// Waits `d`, or less if the configuration changes; `true` if it changed.
-async fn pause(shared: &UplinkShared, d: Duration) -> bool {
+/// Waits `d`, or less if the slot's generation moves; `true` if it moved.
+async fn pause(shared: &UplinkShared, slot: usize, generation: u32, d: Duration) -> bool {
     matches!(
-        select(Timer::after(d), shared.changed()).await,
+        select(Timer::after(d), shared.slot_changed(slot, generation)).await,
         Either::Second(())
     )
 }
 
+/// Connects within [`CONNECT_TIMEOUT`].
+async fn connect<'c, C: Connector>(
+    c: &'c mut C,
+    host: &str,
+    port: u16,
+    wire: Wire,
+    ca: &[u8],
+) -> Result<C::Stream<'c>, End> {
+    match with_timeout(CONNECT_TIMEOUT, c.connect(host, port, wire, ca)).await {
+        Ok(Ok(s)) => Ok(s),
+        Ok(Err(e)) => Err(End::Net(e)),
+        Err(_) => Err(End::Net(NetError::Timeout)),
+    }
+}
+
 /// One connection from connect to goodbye.
-async fn session<C: Connector>(
+async fn session<C: Connector, G: Rng>(
+    s: &mut Slot<'_, '_>,
     c: &mut C,
-    shared: &UplinkShared,
+    rng: &mut G,
     bufs: &mut MqttBufs,
-    generation: u32,
-    backoff: &mut Backoff,
+    token_len: usize,
+) -> End {
+    let cfg = &bufs.cfg;
+    let (host, port, transport) = (cfg.host_str(), cfg.port, cfg.transport);
+    let wire = Wire::for_broker(cfg);
+    ::log::info!(
+        "uplink {}: connecting to {host}:{port} ({transport:?})",
+        s.slot
+    );
+    let stream = match wire {
+        Wire::Tcp => connect(c, host, port, wire, &[]).await,
+        Wire::Tls { verify } => {
+            // One TLS handshake at a time: each holds a lot of heap and CPU.
+            let ca = s.shared.handshake(verify).await;
+            connect(c, host, port, wire, &ca).await
+        }
+    };
+    let mut stream = match stream {
+        Ok(st) => st,
+        Err(e) => return e,
+    };
+    if !transport.is_ws() {
+        return mqtt(s, &mut stream, bufs, token_len).await;
+    }
+
+    let path = match cfg.ws_path_str() {
+        "" => DEFAULT_WS_PATH,
+        p => p,
+    };
+    let mut key = [0u8; 16];
+    rng.fill_bytes(&mut key);
+    let Some(scratch) = bufs.tx.first_chunk_mut::<WS_SCRATCH>() else {
+        return End::Io;
+    };
+    let left = {
+        let (r, w) = stream.split();
+        let mut io = Joined { r, w };
+        match with_timeout(
+            WS_TIMEOUT,
+            ws_handshake(&mut io, host, port, path, key, scratch),
+        )
+        .await
+        {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return End::Net(e),
+            Err(_) => return End::Net(NetError::Timeout),
+        }
+    };
+    let mut ws = WsStream::new(stream, WsRng(rng));
+    if let Err(e) = ws.prime(scratch.get(..left).unwrap_or(&[])) {
+        return End::Net(e);
+    }
+    mqtt(s, &mut ws, bufs, token_len).await
+}
+
+/// The MQTT part of a session, over a connected (and upgraded) stream.
+async fn mqtt<S: SplitStream>(
+    s: &mut Slot<'_, '_>,
+    stream: &mut S,
+    bufs: &mut MqttBufs,
+    token_len: usize,
 ) -> End {
     let MqttBufs {
         tx,
         rx,
         drain,
+        common,
         cfg,
-        ca,
+        token,
     } = bufs;
-    let host = ObserverCreds::field_str(&cfg.creds.mqtt_host);
-    let port = cfg.creds.mqtt_port;
-    let tls = cfg.creds.tls_mode();
-    ca.clear();
-    if tls == TlsMode::VerifyCa {
-        shared.ca(&mut |pem| {
-            // Both hold at most CA_MAX bytes.
-            let _ = ca.extend_from_slice(pem);
-        });
-    }
-    ::log::info!("uplink: connecting to {host}:{port} ({tls:?})");
-    let wire = Wire::from(tls);
-    let mut stream = match with_timeout(CONNECT_TIMEOUT, c.connect(host, port, wire, ca)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => return End::Net(e),
-        Err(_) => return End::Net(NetError::Timeout),
-    };
     let (mut rd, mut wr) = stream.split();
 
-    let sent = send_connect(&mut wr, tx, cfg).await;
-    // The CONNECT carried the password: wipe it whether or not the write worked.
+    let sent = send_connect(
+        &mut wr,
+        tx,
+        common,
+        cfg,
+        token.get(..token_len).unwrap_or(&[]),
+    )
+    .await;
+    // The CONNECT carried the password or token: wipe both whether or not the write worked.
     tx.zeroize();
+    token.zeroize();
     if let Err(e) = sent {
         return e;
     }
@@ -368,19 +594,28 @@ async fn session<C: Connector>(
     let st = LiveState::default();
     let end = match select(
         reader(&mut rd, rx, rest, dec, &st),
-        writer(&mut wr, shared, tx, drain, cfg, generation, backoff, &st),
+        writer(&mut wr, s, tx, drain, common, &st),
     )
     .await
     {
         Either::First(e) | Either::Second(e) => e,
     };
-    shared.set_mqtt_up(false);
+    // The role stops sending to this slot.
+    s.shared.set_slot(s.slot, SlotState::Waiting);
     // Best effort: the broker drops the will on DISCONNECT, so say offline first. Not after
     // a write was cut off: the broker would read the goodbye as the rest of that packet.
     if !st.writing.get() {
         let idle = Cell::new(false);
         let _ = with_timeout(GOODBYE_TIMEOUT, async {
-            publish(&mut wr, tx, cfg.status_topic.as_str(), OFFLINE, true, &idle).await?;
+            publish(
+                &mut wr,
+                tx,
+                common.status_topic.as_str(),
+                OFFLINE,
+                true,
+                &idle,
+            )
+            .await?;
             write_tracked(&mut wr, &DISCONNECT, &idle).await
         })
         .await;
@@ -388,24 +623,46 @@ async fn session<C: Connector>(
     end
 }
 
-/// Encodes and sends CONNECT.
-async fn send_connect<S: Write>(s: &mut S, tx: &mut [u8], cfg: &UplinkConfig) -> Result<(), End> {
-    let user = ObserverCreds::field_str(&cfg.creds.mqtt_user);
-    let pw = &cfg.creds.mqtt_password;
-    let pw = &pw[..pw.iter().position(|&b| b == 0).unwrap_or(pw.len())];
-    let has_user = !user.is_empty();
+/// Encodes and sends CONNECT with the login the slot's mode asks for.
+async fn send_connect<S: Write>(
+    s: &mut S,
+    tx: &mut [u8],
+    common: &UplinkCommon,
+    cfg: &BrokerCfg,
+    token: &[u8],
+) -> Result<(), End> {
+    let (user, password) = match cfg.auth {
+        Auth::None => (None, None),
+        Auth::Password => {
+            let user = ObserverCreds::field_str(&cfg.user);
+            let pw = &cfg.password;
+            let pw = &pw[..pw.iter().position(|&b| b == 0).unwrap_or(pw.len())];
+            // MQTT 3.1.1 allows a password only with a user name.
+            let has_user = !user.is_empty();
+            (
+                has_user.then_some(user),
+                (has_user && !pw.is_empty()).then_some(pw),
+            )
+        }
+        Auth::Token => {
+            if common.key_user.is_empty() || token.is_empty() {
+                ::log::warn!("uplink: token login without a key user or token");
+                return Err(End::Encode);
+            }
+            (Some(common.key_user.as_str()), Some(token))
+        }
+    };
     let connect = Connect {
-        client_id: cfg.client_id.as_str(),
+        client_id: common.client_id.as_str(),
         keepalive_secs: KEEPALIVE_SECS,
         clean_session: true,
         will: Some(Will {
-            topic: cfg.status_topic.as_str(),
+            topic: common.status_topic.as_str(),
             payload: OFFLINE,
             retain: true,
         }),
-        user: has_user.then_some(user),
-        // MQTT 3.1.1 allows a password only with a user name.
-        password: (has_user && !pw.is_empty()).then_some(pw),
+        user,
+        password,
     };
     let n = mqtt::encode_connect(tx, &connect).map_err(|e| {
         ::log::warn!("uplink: cannot encode CONNECT: {e:?}");
@@ -466,43 +723,42 @@ async fn reader<R: Read>(
 }
 
 /// The write side of a live session; returns why it stopped.
-#[allow(clippy::too_many_arguments)] // The split borrows of `MqttBufs` plus the session state.
 async fn writer<W: Write>(
     wr: &mut W,
-    shared: &UplinkShared,
+    s: &mut Slot<'_, '_>,
     tx: &mut [u8],
     drain: &mut PubMsg,
-    cfg: &UplinkConfig,
-    generation: u32,
-    backoff: &mut Backoff,
+    common: &UplinkCommon,
     st: &LiveState,
 ) -> End {
     let r: Result<Infallible, End> = async {
-        publish(wr, tx, cfg.status_topic.as_str(), ONLINE, true, &st.writing).await?;
+        let status = common.status_topic.as_str();
+        publish(wr, tx, status, ONLINE, true, &st.writing).await?;
         let up_at = Instant::now();
         let mut last_send = up_at;
-        // Make room before the role hears of the session: it publishes its status and
-        // advert then, and a queue full of stale packets would drop them.
-        if drain_queue(wr, shared, tx, drain, cfg, &st.writing).await? {
+        // Send the backlog before the role hears of the session: it then publishes its
+        // status and advert for this slot, and they should follow the backlog, not be lost
+        // behind it.
+        if drain_queue(wr, s, tx, drain, common, &st.writing).await? {
             last_send = Instant::now();
         }
-        shared.set_mqtt_up(true);
-        ::log::info!("uplink: connected");
+        s.shared.set_slot(s.slot, SlotState::Up);
+        ::log::info!("uplink {}: connected", s.slot);
         let mut proven = false;
         loop {
             Timer::after(POLL_TICK).await;
             let now = Instant::now();
             if !proven && (st.pong.get() || now.saturating_duration_since(up_at) >= PROVEN_AFTER) {
-                backoff.reset();
+                s.backoff.reset();
                 proven = true;
             }
-            if shared.cfg_gen() != generation {
+            if s.shared.slot_gen(s.slot) != s.generation {
                 return Err(End::ConfigChanged);
             }
-            if !shared.link().wifi_ready {
+            if !s.shared.wifi_ready() {
                 return Err(End::NotReady);
             }
-            if drain_queue(wr, shared, tx, drain, cfg, &st.writing).await? {
+            if drain_queue(wr, s, tx, drain, common, &st.writing).await? {
                 last_send = Instant::now();
             }
             let now = Instant::now();
@@ -529,24 +785,36 @@ async fn writer<W: Write>(
     e
 }
 
-/// Sends what is queued now, at most [`PUB_QUEUE_LEN`] messages; `true` if any went out.
+/// Sends what is queued for the slot now, at most [`PUB_QUEUE_LEN`] messages, skipping
+/// those for other slots and counting what the slot lost; `true` if any went out.
 async fn drain_queue<W: Write>(
     wr: &mut W,
-    shared: &UplinkShared,
+    s: &mut Slot<'_, '_>,
     tx: &mut [u8],
     drain: &mut PubMsg,
-    cfg: &UplinkConfig,
+    common: &UplinkCommon,
     busy: &Cell<bool>,
 ) -> Result<bool, End> {
     let mut sent = false;
-    for _ in 0..PUB_QUEUE_LEN {
-        let Some(m) = shared.try_next_publish() else {
+    let mut seen = 0;
+    while seen < PUB_QUEUE_LEN {
+        let Some(r) = s.sub.try_next_message() else {
             break;
         };
-        *drain = m;
+        *drain = match r {
+            WaitResult::Lagged(n) => {
+                s.shared.count_dropped(s.slot, n);
+                continue;
+            }
+            WaitResult::Message(m) => m,
+        };
+        seen += 1;
+        if !drain.is_for(s.slot) {
+            continue;
+        }
         let topic = match drain.topic {
-            TopicKind::Packets => cfg.packets_topic.as_str(),
-            TopicKind::Status => cfg.status_topic.as_str(),
+            TopicKind::Packets => common.packets_topic.as_str(),
+            TopicKind::Status => common.status_topic.as_str(),
         };
         sent |= publish(wr, tx, topic, drain.bytes(), false, busy).await?;
     }

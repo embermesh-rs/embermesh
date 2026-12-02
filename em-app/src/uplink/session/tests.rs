@@ -8,7 +8,7 @@
 use super::*;
 use crate::signals::CLOCK_LOCK;
 use crate::uplink::mqtt::SKIP_MAX;
-use embermesh::uplink::Reconnect;
+use embermesh::uplink::{Reconnect, TARGETS_ALL, UplinkConfig};
 use std::boxed::Box;
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -56,6 +56,9 @@ enum Ev {
     PingReq,
     Disconnect,
     Dropped,
+    Upgrade {
+        path: String,
+    },
 }
 
 /// The scripted network and broker.
@@ -82,9 +85,159 @@ struct Net {
     slow_flushes: bool,
     /// Reads dropped before they finished.
     cancelled_reads: u32,
+    /// The broker speaks MQTT over WebSocket.
+    ws_on: bool,
+    /// The broker answers the upgrade with 400.
+    ws_refuse: bool,
+    /// Where the WebSocket exchange of the current connection stands.
+    ws: Ws,
+    /// The upgrade request read so far.
+    ws_req: Vec<u8>,
+    /// Client frame bytes not parsed yet.
+    ws_in: Vec<u8>,
+}
+
+/// The WebSocket state of the scripted broker.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ws {
+    /// Plain MQTT.
+    Off,
+    /// Waiting for the upgrade request.
+    Upgrade,
+    /// MQTT in binary frames.
+    Framed,
+}
+
+const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+fn b64(src: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in src.chunks(3) {
+        let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 impl Net {
+    fn new() -> Self {
+        Self {
+            t0: Instant::now().as_millis(),
+            ready: true,
+            dial_errors: VecDeque::new(),
+            connacks: VecDeque::new(),
+            answer_pings: true,
+            after_connack: Vec::new(),
+            to_client: VecDeque::new(),
+            from_client: Vec::new(),
+            eof: false,
+            stream: 0,
+            events: Vec::new(),
+            dial_delay_ms: 0,
+            slow_writes: false,
+            slow_flushes: false,
+            cancelled_reads: 0,
+            ws_on: false,
+            ws_refuse: false,
+            ws: Ws::Off,
+            ws_req: Vec::new(),
+            ws_in: Vec::new(),
+        }
+    }
+
+    /// Sends broker bytes to the client, in a binary frame once upgraded.
+    fn reply(&mut self, bytes: &[u8]) {
+        if self.ws == Ws::Framed {
+            assert!(bytes.len() < 126, "test frames are short");
+            self.to_client.extend([0x82, bytes.len() as u8]);
+        }
+        self.to_client.extend(bytes.iter().copied());
+    }
+
+    /// Takes bytes the client wrote: the upgrade request, frames, or plain MQTT.
+    fn client_bytes(&mut self, b: &[u8]) {
+        match self.ws {
+            Ws::Off => {
+                self.from_client.extend_from_slice(b);
+                self.parse_client();
+            }
+            Ws::Upgrade => {
+                self.ws_req.extend_from_slice(b);
+                let Some(p) = self.ws_req.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    return;
+                };
+                let req = String::from_utf8(self.ws_req[..p].to_vec()).expect("ascii request");
+                let rest = self.ws_req[p + 4..].to_vec();
+                let path = req
+                    .strip_prefix("GET ")
+                    .and_then(|r| r.split(' ').next())
+                    .expect("request line")
+                    .to_string();
+                let key = req
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: "))
+                    .expect("key");
+                assert!(req.contains("Sec-WebSocket-Protocol: mqtt"));
+                if self.ws_refuse {
+                    self.log(Ev::Upgrade { path });
+                    self.to_client
+                        .extend(b"HTTP/1.1 400 Bad Request\r\n\r\n".iter().copied());
+                    return;
+                }
+                use sha1::{Digest, Sha1};
+                let mut h = Sha1::new();
+                h.update(key.as_bytes());
+                h.update(WS_GUID);
+                let accept = b64(&h.finalize());
+                let resp = std::format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: mqtt\r\n\r\n"
+                );
+                self.log(Ev::Upgrade { path });
+                self.to_client.extend(resp.bytes());
+                self.ws = Ws::Framed;
+                self.client_bytes(&rest);
+            }
+            Ws::Framed => {
+                self.ws_in.extend_from_slice(b);
+                loop {
+                    let f = &self.ws_in;
+                    if f.len() < 2 {
+                        return;
+                    }
+                    assert!(f[1] & 0x80 != 0, "client frames are masked");
+                    let (len, at) = match f[1] & 0x7F {
+                        126 if f.len() >= 4 => (usize::from(u16::from_be_bytes([f[2], f[3]])), 4),
+                        126 => return,
+                        127 => panic!("64-bit length from the client"),
+                        n => (usize::from(n), 2),
+                    };
+                    if f.len() < at + 4 + len {
+                        return;
+                    }
+                    let op = f[0] & 0x0F;
+                    let mask = [f[at], f[at + 1], f[at + 2], f[at + 3]];
+                    let payload: Vec<u8> = f[at + 4..at + 4 + len]
+                        .iter()
+                        .zip(mask.iter().cycle())
+                        .map(|(b, m)| b ^ m)
+                        .collect();
+                    self.ws_in.drain(..at + 4 + len);
+                    assert_eq!(op, 2, "binary frames only");
+                    self.from_client.extend_from_slice(&payload);
+                    self.parse_client();
+                }
+            }
+        }
+    }
+
     fn now(&self) -> u64 {
         Instant::now().as_millis() - self.t0
     }
@@ -130,11 +283,11 @@ impl Net {
                 self.log(Ev::Connect(c));
                 match self.connacks.pop_front() {
                     None | Some(Some(0)) => {
-                        self.to_client.extend([0x20, 2, 0, 0]);
+                        self.reply(&[0x20, 2, 0, 0]);
                         let extra = core::mem::take(&mut self.after_connack);
-                        self.to_client.extend(extra);
+                        self.reply(&extra);
                     }
-                    Some(Some(code)) => self.to_client.extend([0x20, 2, 0, code]),
+                    Some(Some(code)) => self.reply(&[0x20, 2, 0, code]),
                     Some(None) => {}
                 }
             }
@@ -152,7 +305,7 @@ impl Net {
                 assert!(body.is_empty() && first == 0xC0);
                 self.log(Ev::PingReq);
                 if self.answer_pings {
-                    self.to_client.extend([0xD0, 0]);
+                    self.reply(&[0xD0, 0]);
                 }
             }
             14 => {
@@ -324,8 +477,7 @@ impl Write for TestWriter {
         }
         // A short write, as a TCP send buffer gives.
         let k = buf.len().min(100);
-        n.from_client.extend_from_slice(&buf[..k]);
-        n.parse_client();
+        n.client_bytes(&buf[..k]);
         Ok(k)
     }
 
@@ -390,6 +542,9 @@ impl Connector for TestConn {
             return Err(e);
         }
         n.stream += 1;
+        n.ws = if n.ws_on { Ws::Upgrade } else { Ws::Off };
+        n.ws_req.clear();
+        n.ws_in.clear();
         n.to_client.clear();
         n.from_client.clear();
         n.eof = false;
@@ -415,25 +570,9 @@ impl Rig {
         let g = CLOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared: &'static UplinkShared = Box::leak(Box::new(UplinkShared::new()));
         if let Some(c) = config {
-            shared.configure(&c, Reconnect::Wifi);
+            shared.configure_single(&c, Reconnect::Wifi);
         }
-        let net = Rc::new(RefCell::new(Net {
-            t0: Instant::now().as_millis(),
-            ready: true,
-            dial_errors: VecDeque::new(),
-            connacks: VecDeque::new(),
-            answer_pings: true,
-            after_connack: Vec::new(),
-            to_client: VecDeque::new(),
-            from_client: Vec::new(),
-            eof: false,
-            stream: 0,
-            events: Vec::new(),
-            dial_delay_ms: 0,
-            slow_writes: false,
-            slow_flushes: false,
-            cancelled_reads: 0,
-        }));
+        let net = Rc::new(RefCell::new(Net::new()));
         Self { net, shared, _g: g }
     }
 
@@ -491,6 +630,23 @@ fn gaps(t: &[u64]) -> Vec<u64> {
     t.windows(2).map(|w| w[1] - w[0]).collect()
 }
 
+/// A counting random source.
+struct TestRng(u8);
+
+impl meshcore::rng::Rng for TestRng {
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        for d in dest {
+            self.0 = self.0.wrapping_mul(29).wrapping_add(7);
+            *d = self.0;
+        }
+    }
+}
+
+/// The session of slot 0.
+async fn run0(c: &mut TestConn, shared: &UplinkShared, bufs: &mut MqttBufs) -> ! {
+    run(0, c, &mut TestRng(1), shared, bufs).await
+}
+
 /// Within one step plus one read slice of `want`.
 fn near(got: u64, want: u64) -> bool {
     got >= want && got <= want + 120
@@ -499,19 +655,23 @@ fn near(got: u64, want: u64) -> bool {
 #[test]
 fn connects_sends_connect_online_and_drains_the_queue() {
     let rig = Rig::new(Some(cfg("broker.lan", "obs", "s3cret-pw")));
-    // Queued while down: flushed after the online status, in order.
-    assert!(rig.shared.publish(TopicKind::Packets, b"p1"));
-    assert!(rig.shared.publish(TopicKind::Status, b"s1"));
-    assert!(rig.shared.publish(TopicKind::Packets, b"p2"));
+    rig.net().ready = false;
     let mut conn = rig.conn();
     let mut bufs = Box::new(MqttBufs::new());
     {
-        let mut f = pin!(run(&mut conn, rig.shared, &mut bufs));
+        let mut f = pin!(run0(&mut conn, rig.shared, &mut bufs));
+        advance(f.as_mut(), 0);
+        assert_eq!(rig.shared.slot_state(0), SlotState::Waiting);
+        // Queued while down: flushed after the online status, in order.
+        assert!(rig.shared.publish(TARGETS_ALL, TopicKind::Packets, b"p1"));
+        assert!(rig.shared.publish(TARGETS_ALL, TopicKind::Status, b"s1"));
+        assert!(rig.shared.publish(TARGETS_ALL, TopicKind::Packets, b"p2"));
+        rig.net().ready = true;
         advance(f.as_mut(), 1000);
         assert!(rig.shared.link().mqtt_connected);
-        assert!(rig.shared.take_news().connected);
+        assert!(rig.shared.take_news().connected != 0);
         // Published while up: goes out within a read slice.
-        assert!(rig.shared.publish(TopicKind::Packets, b"p3"));
+        assert!(rig.shared.publish(TARGETS_ALL, TopicKind::Packets, b"p3"));
         advance(f.as_mut(), 200);
     }
     let ev: Vec<Ev> = rig.events().into_iter().map(|(_, e)| e).collect();
@@ -564,7 +724,7 @@ fn password_without_user_is_not_sent() {
     let rig = Rig::new(Some(cfg("h", "", "pw")));
     let mut conn = rig.conn();
     let mut bufs = Box::new(MqttBufs::new());
-    let mut f = pin!(run(&mut conn, rig.shared, &mut bufs));
+    let mut f = pin!(run0(&mut conn, rig.shared, &mut bufs));
     advance(f.as_mut(), 200);
     let Some((_, Ev::Connect(c))) = rig.events().get(1).cloned() else {
         panic!("no CONNECT: {:?}", rig.events());
@@ -582,7 +742,7 @@ fn verify_ca_mode_passes_the_ca() {
     rig.shared.set_ca(b"-----BEGIN CERTIFICATE-----");
     let mut conn = rig.conn();
     let mut bufs = Box::new(MqttBufs::new());
-    let mut f = pin!(run(&mut conn, rig.shared, &mut bufs));
+    let mut f = pin!(run0(&mut conn, rig.shared, &mut bufs));
     advance(f.as_mut(), 100);
     assert_eq!(
         rig.events()[0].1,
@@ -600,7 +760,7 @@ fn pings_45_s_after_the_last_send() {
     let rig = Rig::new(Some(cfg("h", "", "")));
     let mut conn = rig.conn();
     let mut bufs = Box::new(MqttBufs::new());
-    let mut f = pin!(run(&mut conn, rig.shared, &mut bufs));
+    let mut f = pin!(run0(&mut conn, rig.shared, &mut bufs));
     advance(f.as_mut(), 100);
     let online = rig.times(|e| matches!(e, Ev::Publish { .. }))[0];
     advance(f.as_mut(), 140_000);
@@ -612,7 +772,7 @@ fn pings_45_s_after_the_last_send() {
     }
     // A publish moves the next ping out.
     let before = rig.now();
-    assert!(rig.shared.publish(TopicKind::Packets, b"x"));
+    assert!(rig.shared.publish(TARGETS_ALL, TopicKind::Packets, b"x"));
     advance(f.as_mut(), 200);
     let sent = *rig
         .times(|e| matches!(e, Ev::Publish { retain: false, .. }))
@@ -632,7 +792,7 @@ fn unanswered_ping_ends_the_session() {
     rig.net().answer_pings = false;
     let mut conn = rig.conn();
     let mut bufs = Box::new(MqttBufs::new());
-    let mut f = pin!(run(&mut conn, rig.shared, &mut bufs));
+    let mut f = pin!(run0(&mut conn, rig.shared, &mut bufs));
     advance(f.as_mut(), 80_000);
     let ping = rig.times(|e| *e == Ev::PingReq)[0];
     let dropped = rig.times(|e| *e == Ev::Dropped)[0];
@@ -659,7 +819,7 @@ fn connack_timeout_backs_off() {
     rig.net().connacks = [None, None, None].into();
     let mut conn = rig.conn();
     let mut bufs = Box::new(MqttBufs::new());
-    let mut f = pin!(run(&mut conn, rig.shared, &mut bufs));
+    let mut f = pin!(run0(&mut conn, rig.shared, &mut bufs));
     advance(f.as_mut(), 55_000);
     let dials = rig.times(is_dial);
     let drops = rig.times(|e| *e == Ev::Dropped);
@@ -688,7 +848,7 @@ fn wrong_password_backs_off_to_300_s() {
     rig.net().connacks = std::iter::repeat_n(Some(5), 20).collect();
     let mut conn = rig.conn();
     let mut bufs = Box::new(MqttBufs::new());
-    let mut f = pin!(run(&mut conn, rig.shared, &mut bufs));
+    let mut f = pin!(run0(&mut conn, rig.shared, &mut bufs));
     advance(f.as_mut(), 1_000_000);
     let dials = rig.times(is_dial);
     let g = gaps(&dials);
@@ -705,7 +865,7 @@ fn wrong_password_backs_off_to_300_s() {
     let t = rig.now();
     rig.net().connacks.clear();
     rig.shared
-        .configure(&cfg("h", "obs", "right"), Reconnect::Mqtt);
+        .configure_single(&cfg("h", "obs", "right"), Reconnect::Mqtt);
     advance(f.as_mut(), 200);
     let dials = rig.times(is_dial);
     assert!(*dials.last().expect("dialled") <= t + 20);
@@ -719,7 +879,7 @@ fn backoff_restarts_only_after_a_proven_session() {
     rig.net().answer_pings = false;
     let mut conn = rig.conn();
     let mut bufs = Box::new(MqttBufs::new());
-    let mut f = pin!(run(&mut conn, rig.shared, &mut bufs));
+    let mut f = pin!(run0(&mut conn, rig.shared, &mut bufs));
     advance(f.as_mut(), 16_000);
     assert!(rig.shared.link().mqtt_connected);
     // Accepted, then closed at once: not proven, so the backoff goes on to 20 s.
@@ -749,7 +909,7 @@ fn a_pingresp_read_before_the_flush_ends_answers_the_ping() {
     rig.net().slow_flushes = true;
     let mut conn = rig.conn();
     let mut bufs = Box::new(MqttBufs::new());
-    let mut f = pin!(run(&mut conn, rig.shared, &mut bufs));
+    let mut f = pin!(run0(&mut conn, rig.shared, &mut bufs));
     advance(f.as_mut(), 200_000);
     let pings = rig.times(|e| *e == Ev::PingReq);
     assert!(pings.len() >= 4, "{pings:?}");
@@ -771,7 +931,7 @@ fn a_pingresp_proves_the_session() {
     rig.net().connacks = [Some(5), Some(0)].into();
     let mut conn = rig.conn();
     let mut bufs = Box::new(MqttBufs::new());
-    let mut f = pin!(run(&mut conn, rig.shared, &mut bufs));
+    let mut f = pin!(run0(&mut conn, rig.shared, &mut bufs));
     advance(f.as_mut(), 6_000);
     assert!(rig.shared.link().mqtt_connected);
     // Past the first ping (45 s) and its answer, short of 60 s.
@@ -789,15 +949,21 @@ fn a_pingresp_proves_the_session() {
 #[test]
 fn queue_is_drained_before_the_session_is_reported_up() {
     let rig = Rig::new(Some(cfg("h", "", "")));
-    for i in 0..PUB_QUEUE_LEN {
-        assert!(rig.shared.publish(TopicKind::Packets, &[b'0' + i as u8]));
-    }
     // Writes take a poll each, so the drain spans many polls.
     rig.net().slow_writes = true;
+    rig.net().ready = false;
     let mut conn = rig.conn();
     let mut bufs = Box::new(MqttBufs::new());
-    let mut f = pin!(run(&mut conn, rig.shared, &mut bufs));
+    let mut f = pin!(run0(&mut conn, rig.shared, &mut bufs));
     let mut cx = Context::from_waker(Waker::noop());
+    let _ = f.as_mut().poll(&mut cx);
+    for i in 0..PUB_QUEUE_LEN {
+        assert!(
+            rig.shared
+                .publish(TARGETS_ALL, TopicKind::Packets, &[b'0' + i as u8])
+        );
+    }
+    rig.net().ready = true;
     let mut polls = 0;
     while !rig.shared.link().mqtt_connected {
         let _ = f.as_mut().poll(&mut cx);
@@ -809,10 +975,16 @@ fn queue_is_drained_before_the_session_is_reported_up() {
     // role's connect-time status and advert fit.
     let published = rig.times(|e| matches!(e, Ev::Publish { .. })).len();
     assert_eq!(published, 1 + PUB_QUEUE_LEN);
-    assert_eq!(rig.shared.queue.len(), 0);
+    assert_eq!(rig.shared.queued(), 0);
     assert!(polls > PUB_QUEUE_LEN);
-    assert!(rig.shared.publish(TopicKind::Status, b"status"));
-    assert!(rig.shared.publish(TopicKind::Packets, b"advert"));
+    assert!(
+        rig.shared
+            .publish(TARGETS_ALL, TopicKind::Status, b"status")
+    );
+    assert!(
+        rig.shared
+            .publish(TARGETS_ALL, TopicKind::Packets, b"advert")
+    );
 }
 
 #[test]
@@ -820,10 +992,10 @@ fn reads_are_never_cancelled_while_the_session_lives() {
     let rig = Rig::new(Some(cfg("h", "", "")));
     let mut conn = rig.conn();
     let mut bufs = Box::new(MqttBufs::new());
-    let mut f = pin!(run(&mut conn, rig.shared, &mut bufs));
+    let mut f = pin!(run0(&mut conn, rig.shared, &mut bufs));
     // Traffic in both directions: publishes and answered pings over 100 s.
     for i in 0..10u8 {
-        assert!(rig.shared.publish(TopicKind::Packets, &[i]));
+        assert!(rig.shared.publish(TARGETS_ALL, TopicKind::Packets, &[i]));
         advance(f.as_mut(), 10_000);
     }
     advance(f.as_mut(), 50_000);
@@ -831,7 +1003,8 @@ fn reads_are_never_cancelled_while_the_session_lives() {
     assert_eq!(rig.times(is_dial).len(), 1);
     assert_eq!(rig.net().cancelled_reads, 0);
     // Ending the session drops the pending read with the stream, and only then.
-    rig.shared.configure(&cfg("h", "", ""), Reconnect::Mqtt);
+    rig.shared
+        .configure_single(&cfg("h", "", ""), Reconnect::Mqtt);
     advance(f.as_mut(), 300);
     assert_eq!(rig.net().cancelled_reads, 1);
     assert_eq!(rig.times(is_dial).len(), 2);
@@ -844,9 +1017,10 @@ fn config_change_during_a_failing_connect_retries_at_once() {
     rig.net().dial_errors = [NetError::Connect].into();
     let mut conn = rig.conn();
     let mut bufs = Box::new(MqttBufs::new());
-    let mut f = pin!(run(&mut conn, rig.shared, &mut bufs));
+    let mut f = pin!(run0(&mut conn, rig.shared, &mut bufs));
     advance(f.as_mut(), 1_000);
-    rig.shared.configure(&cfg("new", "", ""), Reconnect::Mqtt);
+    rig.shared
+        .configure_single(&cfg("new", "", ""), Reconnect::Mqtt);
     advance(f.as_mut(), 2_500);
     let ev = rig.events();
     let dials: Vec<(u64, String)> = ev
@@ -867,15 +1041,16 @@ fn config_change_reconnects_with_a_goodbye() {
     let rig = Rig::new(Some(cfg("old", "", "")));
     let mut conn = rig.conn();
     let mut bufs = Box::new(MqttBufs::new());
-    let mut f = pin!(run(&mut conn, rig.shared, &mut bufs));
+    let mut f = pin!(run0(&mut conn, rig.shared, &mut bufs));
     advance(f.as_mut(), 1_000);
     // A change without reconnect leaves the session alone.
     rig.shared
-        .configure(&cfg("ignored", "", ""), Reconnect::None);
+        .configure_single(&cfg("ignored", "", ""), Reconnect::None);
     advance(f.as_mut(), 1_000);
     assert_eq!(rig.times(is_dial).len(), 1);
     let t = rig.now();
-    rig.shared.configure(&cfg("new", "", ""), Reconnect::Mqtt);
+    rig.shared
+        .configure_single(&cfg("new", "", ""), Reconnect::Mqtt);
     advance(f.as_mut(), 1_000);
     let ev = rig.events();
     let tail: Vec<Ev> = ev
@@ -898,7 +1073,7 @@ fn network_drop_ends_the_session_with_a_goodbye_and_waits() {
     let rig = Rig::new(Some(cfg("h", "", "")));
     let mut conn = rig.conn();
     let mut bufs = Box::new(MqttBufs::new());
-    let mut f = pin!(run(&mut conn, rig.shared, &mut bufs));
+    let mut f = pin!(run0(&mut conn, rig.shared, &mut bufs));
     advance(f.as_mut(), 1_000);
     rig.net().ready = false;
     rig.shared.set_wifi_ready(false);
@@ -925,15 +1100,17 @@ fn no_host_waits_10_s_or_for_a_change() {
     let rig = Rig::new(None);
     let mut conn = rig.conn();
     let mut bufs = Box::new(MqttBufs::new());
-    let mut f = pin!(run(&mut conn, rig.shared, &mut bufs));
+    let mut f = pin!(run0(&mut conn, rig.shared, &mut bufs));
     advance(f.as_mut(), 25_000);
     assert!(rig.events().is_empty());
     // Configured, but with no host: still nothing.
-    rig.shared.configure(&cfg("", "", ""), Reconnect::Mqtt);
+    rig.shared
+        .configure_single(&cfg("", "", ""), Reconnect::Mqtt);
     advance(f.as_mut(), 25_000);
     assert!(rig.events().is_empty());
     // A host set without a reconnect is picked up by the 10 s look.
-    rig.shared.configure(&cfg("h", "", ""), Reconnect::None);
+    rig.shared
+        .configure_single(&cfg("h", "", ""), Reconnect::None);
     let t = rig.now();
     advance(f.as_mut(), 11_000);
     let dials = rig.times(is_dial);
@@ -947,7 +1124,7 @@ fn dial_failures_back_off() {
     rig.net().dial_errors = [NetError::Dns, NetError::Connect, NetError::Tls].into();
     let mut conn = rig.conn();
     let mut bufs = Box::new(MqttBufs::new());
-    let mut f = pin!(run(&mut conn, rig.shared, &mut bufs));
+    let mut f = pin!(run0(&mut conn, rig.shared, &mut bufs));
     advance(f.as_mut(), 40_000);
     let dials = rig.times(is_dial);
     assert_eq!(dials.len(), 4);
@@ -978,7 +1155,7 @@ fn hostile_broker_bytes_end_the_session() {
         rig.net().after_connack = bytes.to_vec();
         let mut conn = rig.conn();
         let mut bufs = Box::new(MqttBufs::new());
-        let mut f = pin!(run(&mut conn, rig.shared, &mut bufs));
+        let mut f = pin!(run0(&mut conn, rig.shared, &mut bufs));
         advance(f.as_mut(), 1_000);
         assert!(
             rig.events().iter().any(|(_, e)| *e == Ev::Dropped),
@@ -999,7 +1176,7 @@ fn ignored_broker_packets_keep_the_session() {
     rig.net().after_connack = extra;
     let mut conn = rig.conn();
     let mut bufs = Box::new(MqttBufs::new());
-    let mut f = pin!(run(&mut conn, rig.shared, &mut bufs));
+    let mut f = pin!(run0(&mut conn, rig.shared, &mut bufs));
     advance(f.as_mut(), 3_000);
     assert!(!rig.events().iter().any(|(_, e)| *e == Ev::Dropped));
     assert!(rig.shared.link().mqtt_connected);
@@ -1011,7 +1188,7 @@ fn packet_before_connack_is_refused() {
     rig.net().connacks = [None].into();
     let mut conn = rig.conn();
     let mut bufs = Box::new(MqttBufs::new());
-    let mut f = pin!(run(&mut conn, rig.shared, &mut bufs));
+    let mut f = pin!(run0(&mut conn, rig.shared, &mut bufs));
     advance(f.as_mut(), 100);
     rig.net().to_client.extend([0xD0, 0]);
     advance(f.as_mut(), 100);
@@ -1028,7 +1205,7 @@ fn bad_client_id_is_an_encode_failure_not_a_panic() {
     let rig = Rig::new(Some(c));
     let mut conn = rig.conn();
     let mut bufs = Box::new(MqttBufs::new());
-    let mut f = pin!(run(&mut conn, rig.shared, &mut bufs));
+    let mut f = pin!(run0(&mut conn, rig.shared, &mut bufs));
     advance(f.as_mut(), 6_000);
     // Nothing sent; dropped and retried after the backoff.
     assert!(
@@ -1044,6 +1221,9 @@ fn mqtt_bufs_new_is_blank() {
     let b = MqttBufs::default();
     assert!(b.tx.iter().all(|&x| x == 0));
     assert_eq!(b.drain.len, 0);
-    assert!(b.ca.is_empty());
-    assert!(b.cfg.status_topic.is_empty());
+    assert!(b.token.iter().all(|&x| x == 0));
+    assert!(b.common.status_topic.is_empty());
+    assert!(!b.cfg.enabled);
 }
+
+mod multi;

@@ -308,10 +308,11 @@ mod hw {
         runner.run().await
     }
 
-    /// Runs the MQTT session over the connector.
+    /// Runs the MQTT session of broker slot 0 over the connector (WebSocket keys and masks
+    /// from the health-tested TRNG).
     #[embassy_executor::task]
     async fn uplink_task(mut conn: EspConnector, bufs: &'static mut MqttBufs) -> ! {
-        uplink_run(0, &mut conn, &UPLINK, bufs).await
+        uplink_run(0, &mut conn, crate::RNG.tested_rng(), &UPLINK, bufs).await
     }
 }
 
