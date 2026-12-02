@@ -28,7 +28,8 @@
 //!   a retained clock does; the role publishes its self-advert only from a trusted clock.
 //! * `IATA`: `set mqtt.iata` takes letters and digits only; the oracle stores anything, so its
 //!   topics and creds file are not compared until the next valid code.
-//! * `HELP`: the banner lists TLS mode 2 and the CA commands.
+//! * `HELP`: the banner lists TLS mode 2, the CA commands and `help brokers` (the extra
+//!   brokers' commands, which ZephCore does not have).
 //! * `CLIENT_ID`, `SNTP`: the client id (name plus key prefix) and the network time policy
 //!   are not in the vectors (the oracle stubs MQTT and SNTP).
 //!
@@ -59,9 +60,9 @@ use embermesh::roles::observer::json::{
 use embermesh::roles::observer::{ObserverRole, STATUS_PERIOD_MS};
 use embermesh::storage::ram::{RamStorage, block_on};
 use embermesh::testkit::{BufConsole, FakeBoard, RecordingRadioCtl, XorShiftRng};
-use embermesh::uplink::legacy::{UplinkNews, UplinkPort};
 use embermesh::uplink::{
-    CA_PATH, CREDS_LEN, CREDS_PATH, LinkState, ObserverCreds, Reconnect, TopicKind, UplinkConfig,
+    BrokerCfg, CA_PATH, CREDS_LEN, CREDS_PATH, LinkState, ObserverCreds, Reconnect, SlotState,
+    TopicKind, UplinkCommon, UplinkNews, UplinkPort,
 };
 use meshcore::consts::MAX_TRANS_UNIT;
 use meshcore::dispatcher::Env;
@@ -149,26 +150,38 @@ fn escape_origin(json: &str, name: &str) -> String {
 #[derive(Default)]
 struct Net {
     link: LinkState,
-    configs: Vec<(UplinkConfig, Reconnect)>,
+    configs: Vec<(UplinkCommon, Reconnect)>,
     published: Vec<(TopicKind, Vec<u8>)>,
 }
 
 struct Up(Rc<RefCell<Net>>);
 
 impl UplinkPort for Up {
-    fn configure(&mut self, cfg: &UplinkConfig, reconnect: Reconnect) {
-        self.0.borrow_mut().configs.push((cfg.clone(), reconnect));
+    fn configure(&mut self, common: &UplinkCommon, _brokers: &[BrokerCfg], reconnect: Reconnect) {
+        self.0
+            .borrow_mut()
+            .configs
+            .push((common.clone(), reconnect));
     }
     fn set_ca(&mut self, _pem: &[u8]) {}
-    fn publish(&mut self, topic: TopicKind, payload: &[u8]) -> bool {
+    fn publish(&mut self, _targets: u8, topic: TopicKind, payload: &[u8]) -> bool {
         self.0
             .borrow_mut()
             .published
             .push((topic, payload.to_vec()));
         true
     }
+    fn post_token(&mut self, _slot: usize, _token: Option<&[u8]>) {}
     fn link(&self) -> LinkState {
         self.0.borrow().link
+    }
+    /// The oracle has one broker: slot 0, up while MQTT is connected.
+    fn slot_state(&self, slot: usize) -> SlotState {
+        if slot == 0 && self.0.borrow().link.mqtt_connected {
+            SlotState::Up
+        } else {
+            SlotState::Disabled
+        }
     }
     fn take_news(&mut self) -> UplinkNews {
         UplinkNews::default()
@@ -483,7 +496,7 @@ fn check_published(
 
 /// Cases the role cannot produce: a `len` that is not the raw length and packet types over 15.
 const PACKET_JSON_SKIPS: usize = 6;
-/// Cases with non-zero counters, `repeat` on, or a noise floor outside `i16`.
+/// Cases with non-zero counters or a noise floor outside `i16` (`repeat` is compared).
 const STATUS_JSON_SKIPS: usize = 4;
 
 /// ESCAPE, by hand: the test's own `escape` matches a literal expected string, so the
@@ -584,7 +597,7 @@ fn status_json() {
         .iter()
         .all(|k| u(&inp[*k]) == 0);
         let noise = i(&inp["noise_floor"]);
-        if !zero || inp["repeat"] == true || i16::try_from(noise).is_err() {
+        if !zero || i16::try_from(noise).is_err() {
             skipped += 1;
             continue;
         }
@@ -604,6 +617,7 @@ fn status_json() {
             uptime_secs: u(&inp["uptime_secs"]) as u32,
             noise_floor: noise as i16,
             recv_errors: u(&inp["recv_errors"]) as u32,
+            repeat: inp["repeat"] == true,
         };
         let cap = u(&inp["cap"]) as usize;
         let mut out = vec![0u8; cap];
@@ -884,7 +898,7 @@ fn advert() {
 
 // ---- cli.json -----------------------------------------------------------------------------------
 
-/// HELP: the role's banner lists the TLS mode 2 and the CA commands.
+/// HELP: the role's banner lists the TLS mode 2, the CA commands and `help brokers`.
 fn banner_fix(s: &str) -> String {
     s.replacen("=== ZephCore Observer ===", "=== EmberMesh Observer ===", 1)
         .replacen(
@@ -892,6 +906,12 @@ fn banner_fix(s: &str) -> String {
             "set mqtt.tls  <0|1|2>      TLS: 0 off, 1 on, 2 check the CA (default 1)\r\n\
              set mqtt.ca   <begin|clear> Paste the broker CA (PEM, ends at an empty line) or \
              clear it\r\n",
+            1,
+        )
+        .replacen(
+            "set mqtt.iata <code>       Location code (e.g. BUD BTS VIE SEA)\r\n",
+            "set mqtt.iata <code>       Location code (e.g. BUD BTS VIE SEA)\r\n\
+             help brokers               More brokers, WebSocket and token login\r\n",
             1,
         )
         .replacen(

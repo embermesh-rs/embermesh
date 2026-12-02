@@ -18,10 +18,14 @@
 //! Also beyond ZephCore: `start ota` and `stop ota` open and close the firmware upload page on
 //! the observer's WiFi address (the platform's `Board::ota_start`/`ota_stop`), with the replies
 //! of the other roles' CLI.
+//!
+//! And: `help brokers` and the extra brokers' commands (`mqttN.*`, `mqtt.transport`,
+//! `mqtt.auth`, `mqtt.audience`, `mqtt.path`; see [`broker_cli`](crate::uplink::broker_cli)),
+//! answered by the uplink add-on. The value typed after `set mqttN.password ` echoes as `*`.
 
 use core::fmt::{self, Write};
 
-use heapless::Vec;
+use heapless::{String as HString, Vec};
 use meshcore::radio::Radio;
 use zeroize::Zeroize;
 
@@ -32,8 +36,9 @@ use crate::effects::{RebootKind, SaveMask};
 use crate::link::Console;
 use crate::prefs::{RADIO_BW_MIN_KHZ, cstr_bytes};
 use crate::role::{Slot, Sys};
-use crate::uplink::legacy::UplinkPort;
-use crate::uplink::{CA_MAX, ObserverCreds, Reconnect};
+use crate::uplink::addon::{CLI_REPLY_MAX, CliOutcome, UplinkHook};
+use crate::uplink::broker_cli::BROKER_HELP;
+use crate::uplink::{CA_MAX, ObserverCreds, Reconnect, UplinkPort};
 
 /// ZephCore's `CLI_LINE_BUF_SIZE`.
 const LINE_BUF: usize = 256;
@@ -57,6 +62,8 @@ pub(super) struct BannerOut {
     next: u8,
     /// Whether a `"\r\n"` follows the banner (a `help` command ends with it).
     trailer: bool,
+    /// The extra brokers' help (`help brokers`) instead of the banner.
+    brokers: bool,
 }
 
 impl BannerOut {
@@ -64,6 +71,7 @@ impl BannerOut {
     pub(super) const NONE: Self = Self {
         next: 0,
         trailer: false,
+        brokers: false,
     };
 
     /// Whether part of a banner is still to be written.
@@ -223,12 +231,32 @@ impl ObsConsole {
 }
 
 /// Commands whose value is a secret: the console echoes `*` for each character typed after
-/// them (ZephCore echoes the password itself).
+/// them (ZephCore echoes the password itself). `set mqttN.password ` is one too.
 const SECRET_PREFIXES: [&[u8]; 2] = [b"set wifi.psk ", b"set mqtt.password "];
 
 /// Whether the next character typed into `line` is part of a secret.
 pub(super) fn is_secret_entry(line: &[u8]) -> bool {
-    SECRET_PREFIXES.iter().any(|p| line.starts_with(p))
+    if SECRET_PREFIXES.iter().any(|p| line.starts_with(p)) {
+        return true;
+    }
+    // `set mqtt<digits>.password `.
+    line.strip_prefix(b"set mqtt")
+        .map(|r| {
+            let digits = r.iter().take_while(|b| b.is_ascii_digit()).count();
+            digits > 0 && r[digits..].starts_with(b".password ")
+        })
+        .unwrap_or(false)
+}
+
+/// What a command asks the console to print after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Listing {
+    /// Only the reply.
+    Reply,
+    /// The banner (`help`, or an empty command).
+    Banner,
+    /// The extra brokers' help (`help brokers`).
+    Brokers,
 }
 
 /// Prints `"\r\n  -> <reply>\r\n\r\n"`.
@@ -309,7 +337,7 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
                 None => break,
                 Some(LineEvent::Abort) => {
                     self.paste = CaPaste::NONE;
-                    self.core.wipe_ca();
+                    self.core.addon.wipe_ca();
                     self.out_save |= SaveMask::UPLINK;
                     finish(&mut *sys.console, b"mqtt.ca paste aborted, CA cleared");
                     continue;
@@ -327,11 +355,16 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
                 continue;
             }
             let mut reply = Snp::<REPLY_BUF>::new();
-            let banner = self.run_command(c_str(&buf[..n]), &mut reply, sys);
+            let listing = self.run_command(c_str(&buf[..n]), &mut reply, sys);
             buf.zeroize();
-            if banner {
+            if listing != Listing::Reply {
                 // The banner ends with the line's `"\r\n"`; further input waits for it.
-                self.start_banner(true, &mut *sys.console);
+                self.banner = BannerOut {
+                    next: 1,
+                    trailer: true,
+                    brokers: listing == Listing::Brokers,
+                };
+                self.pump_banner(&mut *sys.console);
                 if self.banner.is_active() {
                     break;
                 }
@@ -348,7 +381,7 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
     /// One line of a CA paste; the empty line ends it.
     fn paste_line(&mut self, line: &[u8], sys: &mut Sys<'_>) {
         if !line.is_empty() {
-            let ca = &mut self.core.ca;
+            let ca = self.core.addon.ca_mut();
             if ca.extend_from_slice(line).is_err() || ca.push(b'\n').is_err() {
                 self.paste.overflow = true;
             }
@@ -363,7 +396,7 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
             },
         );
         let mut reply = Snp::<REPLY_BUF>::new();
-        let ca = &self.core.ca;
+        let ca = self.core.addon.ca();
         if paste.overflow {
             let _ = write!(
                 reply,
@@ -377,49 +410,66 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
             let _ = write!(reply, "mqtt.ca={} bytes (saved, reconnecting)", ca.len());
         }
         if reply.as_bytes().starts_with(b"ERR") {
-            self.core.wipe_ca();
+            self.core.addon.wipe_ca();
         }
-        self.core.ca_dirty = true;
+        self.core.addon.mark_ca_dirty();
         self.out_save |= SaveMask::UPLINK;
-        self.core.uplink.set_ca(&self.core.ca);
-        self.core.configure(Reconnect::Mqtt);
+        self.core.addon.hand_over_ca();
+        self.core.addon.reconfigure(Reconnect::Mqtt);
         finish(&mut *sys.console, reply.as_bytes());
     }
 
-    /// `handleCLI` plus the `reboot` and `erase` of `cli_system_command`. True means "print
-    /// the banner" (`help` or an empty command).
-    fn run_command(&mut self, cmd: &[u8], r: &mut Snp<REPLY_BUF>, sys: &mut Sys<'_>) -> bool {
+    /// `handleCLI` plus the `reboot` and `erase` of `cli_system_command`, the extra brokers'
+    /// commands (answered by the uplink add-on) and `help brokers`.
+    fn run_command(&mut self, cmd: &[u8], r: &mut Snp<REPLY_BUF>, sys: &mut Sys<'_>) -> Listing {
         match cmd {
             b"reboot" => {
                 r.bytes(b"OK - rebooting");
                 self.out_reboot = Slot::Full(RebootKind::Normal);
-                false
             }
             b"erase" => {
                 // The reply goes out before the volume is formatted (after this step).
                 r.bytes(b"File system erase: OK - rebooting");
                 self.out_factory_reset = true;
                 self.out_reboot = Slot::Full(RebootKind::Normal);
-                false
             }
-            b"start ota" => {
-                self.ota_reply(OtaReply::Start(sys.board.ota_start()), r);
-                false
-            }
-            b"stop ota" => {
-                self.ota_reply(OtaReply::Stop(sys.board.ota_stop()), r);
-                false
-            }
-            b"help" | b"" => true,
+            b"start ota" => self.ota_reply(OtaReply::Start(sys.board.ota_start()), r),
+            b"stop ota" => self.ota_reply(OtaReply::Stop(sys.board.ota_stop()), r),
+            b"help" | b"" => return Listing::Banner,
+            b"help brokers" => return Listing::Brokers,
             _ => {
-                if let Some(key) = cmd.strip_prefix(b"get ") {
+                if self.addon_command(cmd, r) {
+                    // Answered by the uplink add-on.
+                } else if let Some(key) = cmd.strip_prefix(b"get ") {
                     self.cli_get(key, r, sys);
                 } else if let Some(rest) = cmd.strip_prefix(b"set ") {
                     self.cli_set(rest, r, sys);
                 } else {
                     r.bytes(b"ERR unknown command (type 'help')");
                 }
-                false
+            }
+        }
+        Listing::Reply
+    }
+
+    /// Offers `cmd` to the uplink add-on (the extra brokers' commands); true when it answered.
+    fn addon_command(&mut self, cmd: &[u8], r: &mut Snp<REPLY_BUF>) -> bool {
+        let Ok(line) = core::str::from_utf8(cmd) else {
+            return false;
+        };
+        let mut reply = HString::<CLI_REPLY_MAX>::new();
+        let out = self.core.addon.cli(line, &mut reply);
+        r.bytes(reply.as_bytes());
+        // A reply never holds a password, but can hold a user name: wiped like the line.
+        let mut bytes = reply.into_bytes();
+        bytes.as_mut_slice().zeroize();
+        match out {
+            CliOutcome::NotMine => false,
+            CliOutcome::Done { save } => {
+                if save {
+                    self.out_save |= SaveMask::UPLINK;
+                }
+                true
             }
         }
     }
@@ -433,12 +483,13 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
     }
 
     fn cli_get(&mut self, key: &[u8], r: &mut Snp<REPLY_BUF>, sys: &mut Sys<'_>) {
-        let c = &self.core.creds;
+        let addon = &self.core.addon;
+        let c = addon.creds();
         let p = &self.core.prefs;
         match key {
             b"role" => r.bytes(b"observer"),
             b"name" => r.bytes(cstr_bytes(&p.node_name)),
-            b"public.key" => r.bytes(&self.core.pub_hex),
+            b"public.key" => r.bytes(addon.pub_hex()),
             b"board" => r.bytes(self.facts.model.unwrap_or("unknown").as_bytes()),
             b"version" => {
                 let _ = write!(
@@ -456,12 +507,12 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
                 let _ = write!(r, " sf={} cr={} tx={}dBm", p.sf, p.cr, p.tx_power_dbm);
             }
             b"wifi.ssid" => r.bytes(or_not_set(&c.wifi_ssid)),
-            b"wifi.status" => r.bytes(if self.core.uplink.link().wifi_ready {
+            b"wifi.status" => r.bytes(if addon.port().link().wifi_ready {
                 b"connected"
             } else {
                 b"disconnected"
             }),
-            b"mqtt.status" => r.bytes(if self.core.uplink.link().mqtt_connected {
+            b"mqtt.status" => r.bytes(if addon.port().link().mqtt_connected {
                 b"connected"
             } else {
                 b"disconnected"
@@ -483,10 +534,10 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
                 let _ = write!(r, "{}", c.mqtt_tls);
             }
             b"mqtt.ca" => {
-                if self.core.ca.is_empty() {
+                if addon.ca().is_empty() {
                     r.bytes(b"(not set)");
                 } else {
-                    let _ = write!(r, "{} bytes", self.core.ca.len());
+                    let _ = write!(r, "{} bytes", addon.ca().len());
                 }
             }
             b"lat" | b"lon" => {
@@ -513,7 +564,7 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
     /// A credentials field changed: save them and tell the network side.
     fn creds_changed(&mut self, reconnect: Reconnect) {
         self.out_save |= SaveMask::UPLINK;
-        self.core.configure(reconnect);
+        self.core.addon.reconfigure(reconnect);
     }
 
     fn cli_set(&mut self, rest: &[u8], r: &mut Snp<REPLY_BUF>, sys: &mut Sys<'_>) {
@@ -539,8 +590,9 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
             r.bytes(b"name=");
             r.bytes(cstr_bytes(&p.node_name));
             self.out_save |= SaveMask::PREFS;
-            // The client id follows the name at the next connect.
-            self.core.configure(Reconnect::None);
+            // The JSON takes the name at once, the client id at the next connect.
+            self.core.addon.set_name(cstr_bytes(&p.node_name));
+            self.core.addon.reconfigure(Reconnect::None);
         } else if let Some(val) = find_val(rest, b"freq") {
             let mut f = atof(val) as f32;
             // Hz or MHz.
@@ -610,7 +662,7 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
             .iter()
             .find_map(|&(k, f, s, rc)| find_val(rest, k).map(|v| (k, f, s, rc, v)))
         {
-            let dst = field(&mut self.core.creds);
+            let dst = field(self.core.addon.creds_mut());
             set_field(dst, val);
             r.bytes(key);
             if shown {
@@ -628,7 +680,7 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
         } else if let Some(val) = find_val(rest, b"mqtt.port") {
             let port = atoi(val);
             if (1..=65535).contains(&port) {
-                self.core.creds.mqtt_port = port as u16;
+                self.core.addon.creds_mut().mqtt_port = port as u16;
                 let _ = write!(r, "mqtt.port={port} (reconnecting)");
                 self.creds_changed(Reconnect::Mqtt);
             } else {
@@ -641,7 +693,7 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
                 2 => 2,
                 _ => 1,
             };
-            self.core.creds.mqtt_tls = tls;
+            self.core.addon.creds_mut().mqtt_tls = tls;
             let _ = write!(r, "mqtt.tls={tls} (reconnecting)");
             self.creds_changed(Reconnect::Mqtt);
         } else if let Some(val) = find_val(rest, b"mqtt.ca") {
@@ -649,8 +701,8 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
                 b"begin" => {
                     // The old CA goes at once, here and on the network side; the paste (or
                     // nothing, if it is aborted) replaces it.
-                    self.core.wipe_ca();
-                    self.core.uplink.set_ca(&[]);
+                    self.core.addon.wipe_ca();
+                    self.core.addon.hand_over_ca();
                     self.out_save |= SaveMask::UPLINK;
                     self.paste = CaPaste {
                         active: true,
@@ -659,8 +711,8 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
                     r.bytes(b"mqtt.ca: paste the PEM certificate, then an empty line (ESC aborts)");
                 }
                 b"clear" => {
-                    self.core.wipe_ca();
-                    self.core.uplink.set_ca(&[]);
+                    self.core.addon.wipe_ca();
+                    self.core.addon.hand_over_ca();
                     r.bytes(b"mqtt.ca cleared (reconnecting)");
                     self.creds_changed(Reconnect::Mqtt);
                 }
@@ -684,10 +736,10 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
                 // Truncates toward zero, as the C cast does.
                 let e6 = (d * 1e6) as i32;
                 if is_lat {
-                    self.core.creds.lat_e6 = e6;
+                    self.core.addon.creds_mut().lat_e6 = e6;
                     r.bytes(b"lat=");
                 } else {
-                    self.core.creds.lon_e6 = e6;
+                    self.core.addon.creds_mut().lon_e6 = e6;
                     r.bytes(b"lon=");
                 }
                 let _ = write_fixed(r, d, 6);
@@ -702,7 +754,11 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
     /// Starts `print_banner` (with EmberMesh in the title) and writes what fits now; `trailer`
     /// adds the `"\r\n"` that ends a command line. A banner already pending starts over.
     pub(super) fn start_banner(&mut self, trailer: bool, out: &mut dyn Console) {
-        self.banner = BannerOut { next: 1, trailer };
+        self.banner = BannerOut {
+            next: 1,
+            trailer,
+            brokers: false,
+        };
         self.pump_banner(out);
     }
 
@@ -733,8 +789,17 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
     /// Line `i` of the banner (without its CRLF) into `l`; false past the last line. The
     /// link state, name, radio and credentials are read when the line is written.
     fn banner_line(&self, i: usize, l: &mut Snp<BANNER_LINE_BUF>) -> bool {
+        if self.banner.brokers {
+            return match BROKER_HELP.get(i) {
+                Some(s) => {
+                    l.bytes(s.as_bytes());
+                    true
+                }
+                None => false,
+            };
+        }
         let p = &self.core.prefs;
-        let c = &self.core.creds;
+        let c = self.core.addon.creds();
         match i {
             0 => l.bytes(b"\r\n=== EmberMesh Observer ==="),
             1 => {
@@ -743,7 +808,7 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
             }
             2 => {
                 l.bytes(b"Key:   ");
-                l.bytes(&self.core.pub_hex[..32]);
+                l.bytes(&self.core.addon.pub_hex()[..32]);
                 l.bytes(b"...");
             }
             3 => {
@@ -755,7 +820,7 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
             }
             4 => {}
             5 | 6 => {
-                let link = self.core.uplink.link();
+                let link = self.core.addon.port().link();
                 let (label, up, what, field) = if i == 5 {
                     (
                         &b"WiFi:  "[..],
@@ -813,6 +878,7 @@ const BANNER_HELP: &[&str] = &[
     "set mqtt.user <username>   MQTT username",
     "set mqtt.password <pass>   MQTT password",
     "set mqtt.iata <code>       Location code (e.g. BUD BTS VIE SEA)",
+    "help brokers               More brokers, WebSocket and token login",
     "",
     "--- Configure: node ---",
     "set name      <name>       Node display name",

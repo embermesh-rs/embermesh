@@ -57,8 +57,8 @@ pub struct PacketJson<'a> {
 }
 
 /// The status message (`struct MeshcoreStatusJson` as `ObserverMesh::buildStatusJson` fills
-/// it). Battery, debug flags, queue length and the airtime counters are always 0 and
-/// `repeat` is `off`: the observer has none of them and never forwards.
+/// it). Battery, debug flags, queue length and the airtime counters are always 0: the
+/// observer has none of them. `repeat` is `off` for the observer, which never forwards.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StatusJson<'a> {
     /// `online` (the only value the role sends; the network side builds `offline`).
@@ -87,6 +87,8 @@ pub struct StatusJson<'a> {
     pub noise_floor: i16,
     /// Radio receive errors.
     pub recv_errors: u32,
+    /// The node forwards packets (`repeat` is `on`); false for the observer.
+    pub repeat: bool,
 }
 
 /// `gmtime` of a UNIX time: `(year, month, day, hour, minute, second)`.
@@ -256,10 +258,13 @@ pub fn write_status_json(out: &mut [u8], s: &StatusJson<'_>) -> Result<usize, Tr
     o.bytes(s.firmware_version.as_bytes());
     let _ = write!(
         o,
-        "\",\"client_version\":\"zephcoretomqtt/1.1\",\"repeat\":\"off\",\"stats\":{{\
+        "\",\"client_version\":\"zephcoretomqtt/1.1\",\"repeat\":\"{}\",\"stats\":{{\
          \"battery_mv\":0,\"uptime_secs\":{},\"debug_flags\":0,\"queue_len\":0,\
          \"noise_floor\":{},\"tx_air_secs\":0,\"rx_air_secs\":0,\"recv_errors\":{}}}}}",
-        s.uptime_secs, s.noise_floor, s.recv_errors
+        if s.repeat { "on" } else { "off" },
+        s.uptime_secs,
+        s.noise_floor,
+        s.recv_errors
     );
     o.finish()
 }

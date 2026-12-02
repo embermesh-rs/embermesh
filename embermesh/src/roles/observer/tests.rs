@@ -29,27 +29,44 @@ use crate::storage::ram::{RamStorage, block_on};
 use crate::testkit::{
     BufConsole, FakeBoard, ManualClock, QueueLink, RecordingRadioCtl, XorShiftRng,
 };
-use crate::uplink::legacy::UplinkNews;
-use crate::uplink::{LinkState, SntpSample};
+use crate::uplink::{
+    BROKERS_PATH, BrokerCfg, CA_MAX, CA_PATH, CREDS_PATH, LinkState, MAX_BROKERS, PUB_PAYLOAD_MAX,
+    Reconnect, SlotState, SntpSample, TopicKind, UplinkCommon, UplinkNews,
+};
 
 // ---------------------------------------------------------------------------------------------
 // Doubles
 // ---------------------------------------------------------------------------------------------
 
+/// What one `configure` call handed over.
+struct Configured {
+    common: UplinkCommon,
+    brokers: Vec<BrokerCfg>,
+}
+
 /// Records everything the role hands to the network side.
 #[derive(Default)]
 struct FakeUplink {
-    configs: Vec<(UplinkConfig, Reconnect)>,
+    configs: Vec<(Configured, Reconnect)>,
     ca: Option<Vec<u8>>,
     published: Vec<(TopicKind, Vec<u8>)>,
+    /// The target mask of each published message.
+    targets: Vec<u8>,
+    tokens: Vec<(usize, Option<Vec<u8>>)>,
     link: LinkState,
+    /// Slot states; a slot not set here is up for slot 0 while `link.mqtt_connected`.
+    slots: [Option<SlotState>; MAX_BROKERS],
+    lost: [u32; MAX_BROKERS],
     news: UplinkNews,
     refuse: bool,
 }
 
 impl FakeUplink {
-    fn last_cfg(&self) -> &UplinkConfig {
-        &self.configs.last().expect("configured").0
+    fn last_cfg(&self) -> &UplinkCommon {
+        &self.configs.last().expect("configured").0.common
+    }
+    fn last_brokers(&self) -> &[BrokerCfg] {
+        &self.configs.last().expect("configured").0.brokers
     }
     fn texts(&self) -> Vec<(TopicKind, String)> {
         self.published
@@ -60,24 +77,44 @@ impl FakeUplink {
 }
 
 impl UplinkPort for FakeUplink {
-    fn configure(&mut self, cfg: &UplinkConfig, reconnect: Reconnect) {
-        self.configs.push((cfg.clone(), reconnect));
+    fn configure(&mut self, common: &UplinkCommon, brokers: &[BrokerCfg], reconnect: Reconnect) {
+        self.configs.push((
+            Configured {
+                common: common.clone(),
+                brokers: brokers.to_vec(),
+            },
+            reconnect,
+        ));
     }
     fn set_ca(&mut self, pem: &[u8]) {
         self.ca = Some(pem.to_vec());
     }
-    fn publish(&mut self, topic: TopicKind, payload: &[u8]) -> bool {
+    fn publish(&mut self, targets: u8, topic: TopicKind, payload: &[u8]) -> bool {
         if self.refuse {
             return false;
         }
         self.published.push((topic, payload.to_vec()));
+        self.targets.push(targets);
         true
+    }
+    fn post_token(&mut self, slot: usize, token: Option<&[u8]>) {
+        self.tokens.push((slot, token.map(<[u8]>::to_vec)));
     }
     fn link(&self) -> LinkState {
         self.link
     }
+    fn slot_state(&self, slot: usize) -> SlotState {
+        match self.slots.get(slot).copied().flatten() {
+            Some(s) => s,
+            None if slot == 0 && self.link.mqtt_connected => SlotState::Up,
+            None => SlotState::Disabled,
+        }
+    }
     fn take_news(&mut self) -> UplinkNews {
         core::mem::take(&mut self.news)
+    }
+    fn dropped(&self, slot: usize) -> u32 {
+        self.lost.get(slot).copied().unwrap_or(0)
     }
 }
 
@@ -340,7 +377,7 @@ impl Node {
     }
 
     fn hex(&self) -> String {
-        String::from_utf8(self.role.core.pub_hex.to_vec()).unwrap()
+        String::from_utf8(self.role.core.addon.pub_hex().to_vec()).unwrap()
     }
 
     fn rx(&mut self, frame: &[u8], snr_q4: i8, rssi: i16, score: f32) {
@@ -509,6 +546,7 @@ fn status_json_matches_the_c_format() {
         uptime_secs: 3723,
         noise_floor: -112,
         recv_errors: 9,
+        repeat: false,
     };
     let mut out = [0u8; 1024];
     let n = write_status_json(&mut out, &s).unwrap();
@@ -522,6 +560,13 @@ fn status_json_matches_the_c_format() {
     assert_eq!(
         write_status_json(&mut out[..n], &s),
         Err(Truncated { needed: n })
+    );
+    // A forwarding node says so.
+    let on = StatusJson { repeat: true, ..s };
+    let m = write_status_json(&mut out, &on).unwrap();
+    assert_eq!(
+        core::str::from_utf8(&out[..m]).unwrap(),
+        want.replace("\"repeat\":\"off\"", "\"repeat\":\"on\"")
     );
 }
 
@@ -626,7 +671,7 @@ fn fresh_boot_names_configures_and_prints_the_banner() {
             "help                       Show this screen\r\n=========================\r\n"
         )
     );
-    assert_eq!(out.matches("\r\n").count(), 58);
+    assert_eq!(out.matches("\r\n").count(), 59);
 }
 
 #[test]
@@ -864,7 +909,7 @@ fn set_name_truncates_saves_and_renames_the_client() {
     let (cfg, rc) = n.role.uplink().configs.last().unwrap();
     let id = format!("Alpha-{}", &n.hex()[..8]);
     assert_eq!(
-        (cfg.client_id.as_str(), *rc),
+        (cfg.common.client_id.as_str(), *rc),
         (id.as_str(), Reconnect::None)
     );
     // A long name is cut so the key prefix fits.
@@ -1423,14 +1468,14 @@ fn a_new_session_gets_the_status_and_the_self_advert() {
     let mut n = Node::new();
     n.role.trust_clock(T0, 5_000);
     n.up().link.mqtt_connected = true;
-    n.up().news.connected = true;
+    n.up().news.connected = 1;
     n.step();
     // Default name and no position: status only.
     assert_eq!(n.role.uplink().published.len(), 1);
     n.cmd("set name Hilltop");
     n.cmd("set lat 47.4979");
     n.up().published.clear();
-    n.up().news.connected = true;
+    n.up().news.connected = 1;
     n.step();
     let msgs = n.role.uplink().texts();
     assert_eq!(msgs.len(), 2);
@@ -1498,7 +1543,7 @@ fn advert_ts(n: &Node) -> Option<u32> {
 #[test]
 fn self_advert_needs_a_trusted_clock() {
     let mut n = advertiser();
-    n.up().news.connected = true;
+    n.up().news.connected = 1;
     n.step();
     // Status only: the clock has no trusted source yet.
     assert_eq!(n.role.uplink().published.len(), 1);
@@ -1535,7 +1580,7 @@ fn a_refused_connect_message_is_retried() {
     let mut n = advertiser();
     n.role.trust_clock(T0, 5_000);
     n.up().refuse = true;
-    n.up().news.connected = true;
+    n.up().news.connected = 1;
     n.step();
     assert_eq!(n.role.dropped(), 2);
     assert_eq!(n.role.next_deadline(5_000), Some(5_000 + RETRY_MS));
@@ -1553,7 +1598,7 @@ fn a_refused_connect_message_is_retried() {
     assert_eq!(n.role.uplink().published.len(), 2);
     // A session that went away drops the pending status rather than retrying forever.
     n.up().refuse = true;
-    n.up().news.connected = true;
+    n.up().news.connected = 1;
     n.step();
     n.up().refuse = false;
     n.up().link.mqtt_connected = false;
@@ -2001,4 +2046,134 @@ fn the_boot_banner_reaches_a_small_console_whole() {
         n.step_on(&mut con);
     }
     assert_eq!(con.take_host(), want);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Extra brokers
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn extra_broker_commands_reach_the_addon_and_persist() {
+    let mut n = Node::new();
+    n.role.set_broker_cap(3);
+    assert_eq!(
+        n.cmd("set mqtt1.host b1.example"),
+        "mqtt1.host=b1.example (reconnecting)"
+    );
+    assert_eq!(n.last.save, SaveMask::UPLINK);
+    assert_eq!(n.role.uplink().configs.last().unwrap().1, Reconnect::Mqtt);
+    assert_eq!(
+        n.cmd("set mqtt1.enable on"),
+        "mqtt1.enable=on (reconnecting)"
+    );
+    assert_eq!(
+        n.cmd("set mqtt1.auth token"),
+        "mqtt1.auth=token (reconnecting)"
+    );
+    let b = &n.role.uplink().last_brokers()[1];
+    assert!(b.enabled);
+    assert_eq!((b.host_str(), b.port), ("b1.example", 1883));
+    assert_eq!(n.cmd("get mqtt1.host"), "b1.example");
+    assert_eq!(n.cmd("set mqtt3.host x"), "ERR broker limit 3");
+    assert_eq!(n.last.save, SaveMask::NONE);
+    n.up().slots[1] = Some(SlotState::Backoff(20));
+    n.up().lost[1] = 4;
+    assert_eq!(n.cmd("get mqtt1.status"), "backoff 20s dropped=4");
+    assert_eq!(n.cmd("get mqtt.transport"), "tls");
+    assert_eq!(
+        n.cmd("set mqtt.transport wss"),
+        "mqtt.transport=wss (reconnecting)"
+    );
+    assert_eq!(n.cmd("get mqtt.tls"), "1");
+    // Unknown fields and malformed slots stay the observer's errors.
+    assert_eq!(n.cmd("get mqtt1.bogus"), "ERR unknown key: mqtt1.bogus");
+    assert_eq!(n.cmd("set mqtt1.bogus 1"), "ERR unknown key");
+    assert!(n.store.get(BROKERS_PATH).is_some());
+    // A reboot reads them back.
+    let store = core::mem::take(&mut n.store);
+    let (mut n2, _) = Node::boot_on(store, 5_000);
+    assert_eq!(n2.cmd("get mqtt1.host"), "b1.example");
+    assert_eq!(n2.cmd("get mqtt1.auth"), "token");
+    assert_eq!(n2.cmd("get mqtt.transport"), "wss");
+}
+
+#[test]
+fn extra_broker_passwords_echo_as_stars() {
+    let mut n = Node::new();
+    assert!(super::cli::is_secret_entry(b"set mqtt2.password "));
+    assert!(super::cli::is_secret_entry(b"set mqtt2.password x"));
+    assert!(!super::cli::is_secret_entry(b"set mqtt2.password"));
+    assert!(!super::cli::is_secret_entry(b"set mqtt.passwordx "));
+    assert!(!super::cli::is_secret_entry(b"set mqttx.password "));
+    let out = n.type_bytes(b"set mqtt2.password topsecret\r");
+    assert!(!out.contains("topsecret"), "{out}");
+    assert!(
+        out.contains("mqtt2.password=*** (saved, reconnecting)"),
+        "{out}"
+    );
+    assert_eq!(n.cmd("get mqtt2.password"), "***");
+}
+
+#[test]
+fn help_brokers_lists_the_extra_broker_commands() {
+    let mut n = Node::new();
+    let out = n.type_bytes(b"help brokers\r");
+    let mut want = String::from("help brokers");
+    for l in crate::uplink::broker_cli::BROKER_HELP {
+        want.push_str(l);
+        want.push_str("\r\n");
+    }
+    want.push_str("\r\n");
+    assert_eq!(out, want);
+    // The banner points at it.
+    let out = n.type_bytes(b"help\r");
+    assert!(
+        out.contains("help brokers               More brokers"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_new_broker_gets_its_own_greeting() {
+    let mut n = advertiser();
+    let now = n.clock.0.get();
+    n.role.trust_clock(T0, now);
+    n.up().published.clear();
+    n.up().targets.clear();
+    n.up().slots[2] = Some(SlotState::Up);
+    n.up().news.connected = 0b100;
+    n.step();
+    assert_eq!(n.up().targets, vec![0b100, 0b100]);
+    let texts = n.up().texts();
+    assert_eq!(texts[0].0, TopicKind::Status);
+    assert_eq!(texts[1].0, TopicKind::Packets);
+}
+
+#[test]
+fn a_token_request_is_answered_from_the_trusted_clock() {
+    let mut n = Node::new();
+    n.cmd("set mqtt.iata BUD");
+    n.cmd("set mqtt.host broker.test");
+    // The fresh node has no trusted clock: refused.
+    n.up().news.token_wanted = 1;
+    n.step();
+    assert_eq!(n.up().tokens, vec![(0, None)]);
+    // The platform vouches for its clock: a token for the host.
+    n.up().tokens.clear();
+    let now = n.clock.0.get();
+    n.role.trust_clock(T0, now);
+    n.up().news.token_wanted = 1;
+    n.step();
+    let (slot, tok) = n.up().tokens[0].clone();
+    assert_eq!(slot, 0);
+    let mut want = [0u8; crate::uplink::TOKEN_MAX];
+    let len = crate::uplink::token::write_token(
+        &mut want,
+        &n.role.id,
+        "broker.test",
+        T0,
+        T0 + crate::uplink::TOKEN_TTL_S,
+    )
+    .unwrap();
+    assert_eq!(tok.as_deref(), Some(&want[..len]));
 }

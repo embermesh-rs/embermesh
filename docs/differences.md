@@ -157,7 +157,8 @@ the two in place. It is not released yet. Deliberate differences:
 1. **The node name is JSON-escaped** in `origin`: `"`, `\`, control bytes, and bytes that are not
    UTF-8 (as `\u00XX`). ZephCore copies it raw and can publish invalid JSON. Other text is copied
    raw. A message over 1023 bytes is dropped, never cut.
-2. **The banner title is `EmberMesh Observer`**, and its help lists TLS mode 2 and `mqtt.ca`.
+2. **The banner title is `EmberMesh Observer`**, and its help lists TLS mode 2, `mqtt.ca` and
+   `help brokers`.
 3. **`set mqtt.tls 2`** is TLS with the broker's certificate checked against a stored CA. Any other
    nonzero value is 1. New: `set mqtt.ca begin|clear` and `get mqtt.ca`.
 4. **Typed secrets echo as `*`** (`set wifi.psk`, `set mqtt.password`). ZephCore echoes them.
@@ -185,6 +186,13 @@ the two in place. It is not released yet. Deliberate differences:
 18. **`start ota` and `stop ota` open and close a firmware upload page** on the observer's network
     address, with no reboot. They are not in the `help` banner. After an installed update, and
     after a failed boot selection, the observer reboots. See [ota.md](ota.md#observer).
+19. **More brokers.** Up to 6 brokers (3 on a board without PSRAM): the main one from the
+    credentials file, the others set with `set mqttN.*` (`help brokers` lists them). The main
+    broker can also use WebSocket and a login token signed with the node key (`set mqtt.transport`,
+    `mqtt.auth`, `mqtt.audience`, `mqtt.path`). These settings live in
+    `/repeater/uplink_brokers`, which ZephCore ignores: after a move back to ZephCore the main
+    broker keeps its host, login and plain or TLS connection. `set mqttN.password` echoes as `*`
+    and a set password reads back as `***`.
 
 TRACE packets are published with ZephCore's hash. It matches ZephCore and differs from upstream
 MeshCore's.

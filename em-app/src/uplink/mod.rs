@@ -32,7 +32,6 @@ use embassy_sync::pubsub::{PubSubChannel, Subscriber};
 use embassy_sync::waitqueue::{MultiWakerRegistration, WakerRegistration};
 use embassy_time::{Duration, with_timeout};
 use embermesh::role::MeshEvent;
-use embermesh::uplink::legacy;
 use embermesh::uplink::{
     Auth, BrokerCfg, CA_MAX, LinkState, MAX_BROKERS, PUB_PAYLOAD_MAX, Reconnect, SlotState,
     SntpSample, TARGETS_ALL, TOKEN_MAX, TopicKind, UplinkCommon, UplinkConfig, UplinkNews,
@@ -651,15 +650,6 @@ impl UplinkShared {
             sntp: s.news_sntp.take(),
         })
     }
-
-    /// Takes the news in the single-broker form: `connected` if any slot came up. Token
-    /// requests are left for [`take_news`](Self::take_news).
-    pub fn take_news_single(&self) -> legacy::UplinkNews {
-        self.with(|s| legacy::UplinkNews {
-            connected: core::mem::take(&mut s.news_connected) != 0,
-            sntp: s.news_sntp.take(),
-        })
-    }
 }
 
 impl Default for UplinkShared {
@@ -683,8 +673,7 @@ impl fmt::Debug for UplinkShared {
     }
 }
 
-/// The uplink ports over [`UPLINK`]: the multi-broker [`UplinkPort`], and the single-broker
-/// [`legacy::UplinkPort`] the observer still uses (its broker is slot 0).
+/// The [`UplinkPort`] over [`UPLINK`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StaticUplink;
 
@@ -719,34 +708,10 @@ impl UplinkPort for StaticUplink {
     fn take_news(&mut self) -> UplinkNews {
         UPLINK.take_news()
     }
-}
 
-impl legacy::UplinkPort for StaticUplink {
-    /// Stores the configuration as slot 0 (see [`UplinkShared::configure_single`]).
-    /// [`Reconnect::Mqtt`] reconnects the session; [`Reconnect::Wifi`] also WiFi;
-    /// [`Reconnect::None`] neither, except that the very first configuration always counts.
-    fn configure(&mut self, cfg: &UplinkConfig, reconnect: Reconnect) {
-        UPLINK.configure_single(cfg, reconnect);
-    }
-
-    /// Stores the CA for the next connect. A CA over [`CA_MAX`] bytes clears it.
-    fn set_ca(&mut self, pem: &[u8]) {
-        UPLINK.set_ca(pem);
-    }
-
-    /// Queues the message for every slot; `false` only if the payload is over
-    /// [`PUB_PAYLOAD_MAX`]. Messages wait in the queue while the broker is down and go out
-    /// after the next connect; past [`PUB_QUEUE_LEN`] the oldest are lost.
-    fn publish(&mut self, topic: TopicKind, payload: &[u8]) -> bool {
-        UPLINK.publish(TARGETS_ALL, topic, payload)
-    }
-
-    fn link(&self) -> LinkState {
-        UPLINK.link()
-    }
-
-    fn take_news(&mut self) -> legacy::UplinkNews {
-        UPLINK.take_news_single()
+    /// See [`UplinkShared::dropped`].
+    fn dropped(&self, slot: usize) -> u32 {
+        UPLINK.dropped(slot)
     }
 }
 

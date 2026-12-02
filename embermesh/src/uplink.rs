@@ -6,7 +6,7 @@
 //! firmwares without losing its WiFi and broker settings.
 
 pub mod addon;
-pub mod legacy;
+pub mod broker_cli;
 pub mod token;
 
 use core::fmt;
@@ -412,32 +412,69 @@ const FLAG_VERIFY: u8 = 2;
 /// or login mode comes out disabled. Entries of `out` from the returned count on are left
 /// as they were.
 pub fn decode_brokers(b: &[u8], out: &mut [BrokerCfg; MAX_BROKERS]) -> usize {
-    let Some(body) = b.get(BROKERS_HEADER_LEN..) else {
+    let Some(n) = brokers_header_count(b) else {
         return 0;
     };
-    if b[..4] != BROKERS_MAGIC || b[4] != BROKERS_VERSION {
-        return 0;
-    }
-    let n = usize::from(b[5])
-        .min(MAX_BROKERS)
-        .min(body.len() / BROKER_REC_LEN);
+    let body = &b[BROKERS_HEADER_LEN..];
+    let n = n.min(body.len() / BROKER_REC_LEN);
     for (cfg, r) in out
         .iter_mut()
         .zip(body.as_chunks::<BROKER_REC_LEN>().0)
         .take(n)
     {
-        let known = Transport::from_u8(r[REC_TRANSPORT]).zip(Auth::from_u8(r[REC_AUTH]));
-        cfg.enabled = r[REC_FLAGS] & FLAG_ENABLED != 0 && known.is_some();
-        cfg.verify_ca = r[REC_FLAGS] & FLAG_VERIFY != 0;
-        (cfg.transport, cfg.auth) = known.unwrap_or_default();
-        cfg.port = u16::from_le_bytes([r[REC_PORT], r[REC_PORT + 1]]);
-        cfg.host.copy_from_slice(&r[REC_HOST..REC_USER]);
-        cfg.user.copy_from_slice(&r[REC_USER..REC_PASS]);
-        cfg.password.copy_from_slice(&r[REC_PASS..REC_AUD]);
-        cfg.audience.copy_from_slice(&r[REC_AUD..REC_PATH]);
-        cfg.ws_path.copy_from_slice(&r[REC_PATH..REC_PATH + 32]);
+        decode_broker_record(r, cfg);
     }
     n
+}
+
+/// The record count of a broker file header (`b` holds at least the header), cut to
+/// [`MAX_BROKERS`]; `None` for a short header or a wrong magic or version.
+pub fn brokers_header_count(b: &[u8]) -> Option<usize> {
+    let h = b.get(..BROKERS_HEADER_LEN)?;
+    if h[..4] != BROKERS_MAGIC || h[4] != BROKERS_VERSION {
+        return None;
+    }
+    Some(usize::from(h[5]).min(MAX_BROKERS))
+}
+
+/// Reads one broker record into `cfg`. A record with an unknown transport or login mode comes
+/// out disabled, with plain TCP and no login.
+pub fn decode_broker_record(r: &[u8; BROKER_REC_LEN], cfg: &mut BrokerCfg) {
+    let known = Transport::from_u8(r[REC_TRANSPORT]).zip(Auth::from_u8(r[REC_AUTH]));
+    cfg.enabled = r[REC_FLAGS] & FLAG_ENABLED != 0 && known.is_some();
+    cfg.verify_ca = r[REC_FLAGS] & FLAG_VERIFY != 0;
+    (cfg.transport, cfg.auth) = known.unwrap_or_default();
+    cfg.port = u16::from_le_bytes([r[REC_PORT], r[REC_PORT + 1]]);
+    cfg.host.copy_from_slice(&r[REC_HOST..REC_USER]);
+    cfg.user.copy_from_slice(&r[REC_USER..REC_PASS]);
+    cfg.password.copy_from_slice(&r[REC_PASS..REC_AUD]);
+    cfg.audience.copy_from_slice(&r[REC_AUD..REC_PATH]);
+    cfg.ws_path.copy_from_slice(&r[REC_PATH..REC_PATH + 32]);
+}
+
+/// Writes one broker record for `cfg` into `r` (padding zeroed). The caller wipes `r`
+/// afterwards: it holds the password.
+pub fn encode_broker_record(cfg: &BrokerCfg, r: &mut [u8; BROKER_REC_LEN]) {
+    r.fill(0);
+    r[REC_FLAGS] = (u8::from(cfg.enabled) * FLAG_ENABLED) | (u8::from(cfg.verify_ca) * FLAG_VERIFY);
+    r[REC_TRANSPORT] = cfg.transport as u8;
+    r[REC_AUTH] = cfg.auth as u8;
+    r[REC_PORT..REC_PORT + 2].copy_from_slice(&cfg.port.to_le_bytes());
+    r[REC_HOST..REC_USER].copy_from_slice(&cfg.host);
+    r[REC_USER..REC_PASS].copy_from_slice(&cfg.user);
+    r[REC_PASS..REC_AUD].copy_from_slice(&cfg.password);
+    r[REC_AUD..REC_PATH].copy_from_slice(&cfg.audience);
+    r[REC_PATH..REC_PATH + 32].copy_from_slice(&cfg.ws_path);
+}
+
+/// The header of a broker file of `count` records (at most [`MAX_BROKERS`]).
+pub fn brokers_header(count: usize) -> [u8; BROKERS_HEADER_LEN] {
+    let mut h = [0u8; BROKERS_HEADER_LEN];
+    h[..4].copy_from_slice(&BROKERS_MAGIC);
+    h[4] = BROKERS_VERSION;
+    // Cut to MAX_BROKERS, so it fits.
+    h[5] = count.min(MAX_BROKERS) as u8;
+    h
 }
 
 /// Writes the broker file for `t` (at most [`MAX_BROKERS`] records, and only as many as fit
@@ -453,25 +490,10 @@ pub fn encode_brokers(t: &[BrokerCfg], out: &mut [u8]) -> usize {
         .take(MAX_BROKERS)
         .zip(body.as_chunks_mut::<BROKER_REC_LEN>().0)
     {
-        r.fill(0);
-        r[REC_FLAGS] =
-            (u8::from(cfg.enabled) * FLAG_ENABLED) | (u8::from(cfg.verify_ca) * FLAG_VERIFY);
-        r[REC_TRANSPORT] = cfg.transport as u8;
-        r[REC_AUTH] = cfg.auth as u8;
-        r[REC_PORT..REC_PORT + 2].copy_from_slice(&cfg.port.to_le_bytes());
-        r[REC_HOST..REC_USER].copy_from_slice(&cfg.host);
-        r[REC_USER..REC_PASS].copy_from_slice(&cfg.user);
-        r[REC_PASS..REC_AUD].copy_from_slice(&cfg.password);
-        r[REC_AUD..REC_PATH].copy_from_slice(&cfg.audience);
-        r[REC_PATH..REC_PATH + 32].copy_from_slice(&cfg.ws_path);
+        encode_broker_record(cfg, r);
         n += 1;
     }
-    out[..4].copy_from_slice(&BROKERS_MAGIC);
-    out[4] = BROKERS_VERSION;
-    // At most MAX_BROKERS, so it fits.
-    out[5] = n as u8;
-    out[6] = 0;
-    out[7] = 0;
+    out[..BROKERS_HEADER_LEN].copy_from_slice(&brokers_header(n));
     BROKERS_HEADER_LEN + n * BROKER_REC_LEN
 }
 
@@ -485,15 +507,20 @@ pub fn broker0_from_creds(c: &ObserverCreds, ext: &BrokerCfg) -> BrokerCfg {
     b.port = c.mqtt_port;
     b.user = c.mqtt_user;
     b.password = c.mqtt_password;
-    let mode = c.tls_mode();
-    b.verify_ca = mode == TlsMode::VerifyCa;
-    b.transport = match (mode == TlsMode::Plain, ext.transport.is_ws()) {
+    b.verify_ca = c.tls_mode() == TlsMode::VerifyCa;
+    b.transport = broker0_transport(c, ext);
+    b
+}
+
+/// Broker 0's transport: plain or TLS from the credential file's TLS byte, WebSocket or not
+/// from `ext.transport`.
+pub fn broker0_transport(c: &ObserverCreds, ext: &BrokerCfg) -> Transport {
+    match (c.tls_mode() == TlsMode::Plain, ext.transport.is_ws()) {
         (true, false) => Transport::Tcp,
         (false, false) => Transport::Tls,
         (true, true) => Transport::Ws,
         (false, true) => Transport::Wss,
-    };
-    b
+    }
 }
 
 /// What every broker session shares: WiFi, the topics, the client id and the key-auth user.
@@ -595,6 +622,11 @@ pub trait UplinkPort {
     fn slot_state(&self, slot: usize) -> SlotState;
     /// Takes the news since the last call.
     fn take_news(&mut self) -> UplinkNews;
+    /// How many messages `slot` lost because its broker fell behind (0 when the network side
+    /// does not count them, or for a slot out of range).
+    fn dropped(&self, _slot: usize) -> u32 {
+        0
+    }
 }
 
 #[cfg(test)]

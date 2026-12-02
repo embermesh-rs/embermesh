@@ -6,7 +6,6 @@ use core::pin::pin;
 use core::task::{Context, Waker};
 use embassy_sync::pubsub::WaitResult;
 use embassy_time::MockDriver;
-use embermesh::uplink::legacy::UplinkPort as LegacyPort;
 use embermesh::uplink::{ObserverCreds, Transport};
 use std::sync::MutexGuard;
 
@@ -351,16 +350,6 @@ fn link_news_and_wakeups() {
         }
     );
     assert_eq!(u.take_news(), UplinkNews::default());
-    // The single-broker form folds the mask into a flag.
-    u.set_slot(5, SlotState::Up);
-    assert_eq!(
-        u.take_news_single(),
-        legacy::UplinkNews {
-            connected: true,
-            sntp: None
-        }
-    );
-    assert_eq!(u.take_news_single(), legacy::UplinkNews::default());
     u.set_wifi_ready(false);
     assert!(!u.link().wifi_ready);
 }
@@ -500,18 +489,23 @@ fn token_requests_take_turns() {
 }
 
 #[test]
-fn static_uplink_serves_both_ports() {
+fn static_uplink_serves_the_port() {
     let _g = lock();
     let mut p = StaticUplink;
-    LegacyPort::set_ca(&mut p, b"ca");
+    UplinkPort::set_ca(&mut p, b"ca");
     let mut seen = std::vec::Vec::new();
     UPLINK.ca(&mut |c| seen = c.to_vec());
     assert_eq!(seen, b"ca");
     let g = UPLINK.slot_gen(0);
-    LegacyPort::configure(&mut p, &config("h", "", ""), Reconnect::Mqtt);
+    UplinkPort::configure(&mut p, &common(), &[broker("h")], Reconnect::Mqtt);
     assert_ne!(UPLINK.slot_gen(0), g);
     let mut r = UPLINK.subscriber(0);
-    assert!(LegacyPort::publish(&mut p, TopicKind::Status, b"s"));
+    assert!(UplinkPort::publish(
+        &mut p,
+        TARGETS_ALL,
+        TopicKind::Status,
+        b"s"
+    ));
     assert_eq!(
         r.try_next_message_pure().expect("queued").targets,
         TARGETS_ALL
@@ -519,9 +513,10 @@ fn static_uplink_serves_both_ports() {
     assert!(UplinkPort::publish(&mut p, 0b10, TopicKind::Status, b"t"));
     assert_eq!(r.try_next_message_pure().expect("queued").targets, 0b10);
     drop(r);
-    let _ = LegacyPort::take_news(&mut p);
     let _ = UplinkPort::take_news(&mut p);
-    let _ = LegacyPort::link(&p);
+    UPLINK.count_dropped(1, 3);
+    assert_eq!(UplinkPort::dropped(&p, 1), UPLINK.dropped(1));
+    assert_eq!(UplinkPort::dropped(&p, MAX_BROKERS), 0);
     assert_eq!(UplinkPort::link(&p), UPLINK.link());
     UplinkPort::configure(&mut p, &common(), &[broker("x")], Reconnect::Mqtt);
     assert_eq!(p.slot_state(MAX_BROKERS), SlotState::Disabled);
