@@ -45,6 +45,8 @@ embassy-usb = { version = "0.6", default-features = false, optional = true }
 heapless = { version = "0.9.4", default-features = false, features = ["zeroize"] }
 log = { version = "0.4.16", default-features = false }
 rand_core = { version = "0.9", default-features = false }
+# SHA-1 for the WebSocket Sec-WebSocket-Accept check (RFC 6455; not a security primitive here). sha1 0.11 shares digest 0.11 with the sha2 already in the tree.
+sha1 = { version = "0.11", default-features = false }
 trouble-host = { version = "0.8", default-features = false, optional = true, features = [
     "peripheral",
     "gatt",
