@@ -90,7 +90,7 @@ pub(crate) fn try_leak<T>(v: T) -> Option<&'static mut T> {
 }
 
 #[cfg(all(target_os = "none", feature = "wifi"))]
-pub use hw::{NetCore, NetParts, TlsRngT, sta_addr, start, start_link};
+pub use hw::{NetCore, NetParts, TlsRngT, internal_free, sta_addr, start, start_link};
 
 #[cfg(all(target_os = "none", feature = "wifi"))]
 mod hw {
@@ -176,7 +176,7 @@ mod hw {
     /// What [`start`] hands to the network thread.
     struct Handover {
         parts: NetParts,
-        names: PageNames,
+        names: Option<PageNames>,
     }
 
     /// The hand-over slot between [`start`] (mesh thread) and the network thread.
@@ -320,8 +320,14 @@ mod hw {
         uplink_run(slot, &mut conn, crate::RNG.tested_rng(), &UPLINK, bufs).await
     }
 
+    /// Free internal heap (the WiFi driver and the thread stacks come from it; with the PSRAM
+    /// in the heap, [`esp_alloc::HEAP`]'s total hides it).
+    pub fn internal_free() -> usize {
+        esp_alloc::HEAP.free_caps(MemoryCapability::Internal.into())
+    }
+
     /// Starts the broker uplink on its own thread: hands `parts` and the upload page's `names`
-    /// over, raises the calling (mesh) thread above it, and creates the thread. The thread
+    /// (`None`: no upload page on the station) over, raises the calling (mesh) thread above it, and creates the thread. The thread
     /// then brings WiFi, the stack and TLS up and spawns the WiFi, stack, clock, session and
     /// upload-page tasks on its executor; a failure there is logged and leaves the mesh
     /// running without the uplink. Call once, from the mesh thread, after the scheduler started.
@@ -330,11 +336,11 @@ mod hw {
     ///
     /// [`StartError::Spawn`] on a second call; [`StartError::NoMemory`] when the internal heap
     /// cannot hold the thread's stack. Nothing runs then.
-    pub fn start(parts: NetParts, names: PageNames) -> Result<(), StartError> {
+    pub fn start(parts: NetParts, names: Option<PageNames>) -> Result<(), StartError> {
         if STARTED.swap(true, Ordering::AcqRel) {
             return Err(StartError::Spawn);
         }
-        let internal = esp_alloc::HEAP.free_caps(MemoryCapability::Internal.into());
+        let internal = internal_free();
         if internal < NET_STACK + NET_STACK_MARGIN {
             error!("net: {internal} bytes of internal heap free, the thread needs {NET_STACK}");
             return Err(StartError::NoMemory);
@@ -397,26 +403,30 @@ mod hw {
         };
         match bring_up(spawner, parts, rng, names) {
             Ok(slots) => info!(
-                "net: up on its thread, {slots} broker slot(s), heap {} bytes free",
-                esp_alloc::HEAP.free()
+                "net: up on its thread, {slots} broker slot(s), heap {} bytes free ({} internal)",
+                esp_alloc::HEAP.free(),
+                internal_free()
             ),
             Err(e) => error!("net: {e}; no uplink"),
         }
     }
 
     /// [`net_main`]'s work: the link, then one session task per slot up to the cap, then the
-    /// upload page. Returns the slot count.
+    /// upload page when `names` is given. Returns the slot count.
     fn bring_up(
         spawner: Spawner,
         parts: NetParts,
         rng: CryptoHwRng<EspEntropy>,
-        names: PageNames,
+        names: Option<PageNames>,
     ) -> Result<usize, StartError> {
         let core = start_core(spawner, parts, rng, crate::RNG.tested_rng())?;
         let slots = crate::broker_limit();
         for slot in 0..slots {
             spawner.spawn(slot_task(slot, core).map_err(|_| StartError::Spawn)?);
         }
+        let Some(names) = names else {
+            return Ok(slots);
+        };
         // The uplink stays up when the page cannot start; `start ota` then says so.
         let page = sta_addr_task(core.stack)
             .map(|t| spawner.spawn(t))

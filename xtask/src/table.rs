@@ -258,11 +258,11 @@ pub enum Feature {
     Gps,
     /// On-target P-256 known-answer test.
     P256Selftest,
-    /// The WiFi station, TCP/IP, SNTP and TLS of `fw-esp` (the observer images; implies `ota`
-    /// there).
+    /// The WiFi station, TCP/IP, SNTP and TLS of `fw-esp` (the broker uplink of the observer,
+    /// repeater and room-server images; implies `ota` there).
     Wifi,
-    /// WiFi OTA updates of `fw-esp` through its hotspot (the companion, repeater and room-server
-    /// images).
+    /// WiFi OTA updates of `fw-esp` through its hotspot (the companion image; the repeater and
+    /// room server have it through [`Feature::Wifi`]).
     Ota,
 }
 
@@ -354,18 +354,22 @@ const ESP_BASE: u32 = 0x10000;
 /// table (Service Changed with its per-bond state, PPCP, Device Information): about 11 KiB, most
 /// of it the larger BLE connection task the Xtensa build inlines.
 const ESP_COMPANION_TARGET: u32 = 1204;
-/// Warn target (KiB) of the ESP32-S3 repeater and room server: 866 to 868 KiB with WiFi OTA
-/// (the WiFi driver blobs and the TCP/IP stack add about 380 KiB, the OTA slot writer, the
-/// package and image-key checks and the hotspot's session key about 18 KiB). ZephCore's XIAO ESP32-S3 repeater with WiFi OTA is about 778 KiB.
-const ESP_OTA_TARGET: u32 = 872;
+/// Warn target (KiB) of the ESP32-S3 repeater and room server: 1381 to 1383 KiB with the broker
+/// uplink (feature `wifi`, which includes WiFi OTA), up from 866 to 868 KiB with WiFi OTA alone.
+/// The WiFi station with DHCP and DNS, MbedTLS, the MQTT and WebSocket clients, the uplink
+/// add-on and its CLI, the network thread and the PSRAM heap add about 515 KiB; the role static
+/// moves from `.bss` to `.data` (about 33 KiB of flash) because the add-on's blank is not all
+/// zero. One image per role: the uplink is off until `uplink.enable on`. ZephCore's XIAO
+/// ESP32-S3 repeater with WiFi OTA is about 778 KiB.
+const ESP_UPLINK_TARGET: u32 = 1386;
 /// Warn target (KiB) of the ESP32-S3 sensor and KISS modem (no WiFi): 298 to 434 KiB, the OTA
 /// boot check and confirmation (linked into every image) included.
 const ESP_TARGET: u32 = 436;
-/// Warn target (KiB) of the ESP32-S3 observers: 1241 KiB (XIAO and RAK3112), up from 1171 KiB
-/// with the OTA slot writer, the package and image-key checks and the upload page (with its
-/// start check, body split and drain). The WiFi driver blobs, the
-/// TCP/IP stack and MbedTLS dominate them. ZephCore ships no XIAO ESP32-S3 observer.
-const ESP_OBSERVER_TARGET: u32 = 1244;
+/// Warn target (KiB) of the ESP32-S3 observers: 1277 KiB (XIAO and RAK3112), up from 1241 KiB
+/// with several brokers (one session per slot on a network thread of its own, the PSRAM heap),
+/// the WebSocket client and the signed auth tokens. The WiFi driver blobs, the TCP/IP stack
+/// and MbedTLS dominate them. ZephCore ships no XIAO ESP32-S3 observer.
+const ESP_OBSERVER_TARGET: u32 = 1280;
 /// Whether the observer images go into the release assets. They are built and tested, but not
 /// released until they have passed the hardware tests and a 24 h soak.
 const OBSERVER_RELEASED: bool = false;
@@ -561,17 +565,17 @@ pub const IMAGES: [Image; 41] = [
         XiaoEsp32s3,
         Repeater,
         "xiao_esp32s3_repeater",
-        &[Feature::Ota],
+        &[Feature::Wifi],
         ESP_BASE,
-        ESP_OTA_TARGET,
+        ESP_UPLINK_TARGET,
     ),
     img(
         XiaoEsp32s3,
         RoomServer,
         "xiao_esp32s3_room_server",
-        &[Feature::Ota],
+        &[Feature::Wifi],
         ESP_BASE,
-        ESP_OTA_TARGET,
+        ESP_UPLINK_TARGET,
     ),
     img(
         XiaoEsp32s3,
@@ -601,17 +605,17 @@ pub const IMAGES: [Image; 41] = [
         Rak3112,
         Repeater,
         "rak3112_repeater",
-        &[Feature::Ota],
+        &[Feature::Wifi],
         ESP_BASE,
-        ESP_OTA_TARGET,
+        ESP_UPLINK_TARGET,
     ),
     img(
         Rak3112,
         RoomServer,
         "rak3112_room_server",
-        &[Feature::Ota],
+        &[Feature::Wifi],
         ESP_BASE,
-        ESP_OTA_TARGET,
+        ESP_UPLINK_TARGET,
     ),
     img(Rak3112, Sensor, "rak3112_sensor", &[], ESP_BASE, ESP_TARGET),
     img(Rak3112, Kiss, "rak3112_kiss", &[], ESP_BASE, ESP_TARGET),
@@ -751,22 +755,23 @@ mod tests {
                 "{}",
                 i.bin
             );
-            // WiFi exactly on the observer, which exists only on the ESP32-S3.
+            // The broker uplink (WiFi) exactly on the ESP32-S3 observer, repeater and room
+            // server; the observer exists only on the ESP32-S3.
             assert_eq!(
                 i.features.contains(&Feature::Wifi),
-                i.role == Role::Observer,
+                i.chip == Chip::Esp32s3
+                    && matches!(i.role, Role::Observer | Role::Repeater | Role::RoomServer),
                 "{}",
                 i.bin
             );
             if i.role == Role::Observer {
                 assert_eq!(i.chip, Chip::Esp32s3, "{}", i.bin);
             }
-            // WiFi OTA on the ESP32-S3 roles with a hotspot (the observer has it through
-            // `wifi`); the sensor and the KISS modem have none.
+            // WiFi OTA alone only on the companion (the `wifi` rows have it through `wifi`);
+            // the sensor and the KISS modem have none.
             assert_eq!(
                 i.features.contains(&Feature::Ota),
-                i.chip == Chip::Esp32s3
-                    && matches!(i.role, Role::Companion | Role::Repeater | Role::RoomServer),
+                i.chip == Chip::Esp32s3 && i.role == Role::Companion,
                 "{}",
                 i.bin
             );
@@ -884,8 +889,8 @@ mod tests {
         for i in &esp {
             assert!(i.shipped && i.base == 0x10000, "{}", i.bin);
             let want: &[Feature] = match i.role {
-                Role::Observer => &[Feature::Wifi],
-                Role::Companion | Role::Repeater | Role::RoomServer => &[Feature::Ota],
+                Role::Observer | Role::Repeater | Role::RoomServer => &[Feature::Wifi],
+                Role::Companion => &[Feature::Ota],
                 _ => &[],
             };
             assert_eq!(i.features, want, "{}", i.bin);
@@ -915,6 +920,19 @@ mod tests {
         let ro = find(Board::Rak3112, Role::Observer).unwrap();
         assert_eq!((ro.bin, ro.release), ("rak3112_observer", false));
         assert!(xo.target_kib > ESP_TARGET && xo.target_kib == ro.target_kib);
+        // The uplink rows share one target; every ESP32-S3 target stays inside an OTA slot.
+        for r in [Role::Repeater, Role::RoomServer] {
+            for b in [Board::XiaoEsp32s3, Board::Rak3112] {
+                assert_eq!(find(b, r).unwrap().target_kib, ESP_UPLINK_TARGET, "{b} {r}");
+            }
+        }
+        for i in &esp {
+            assert!(
+                i.target_kib * 1024 < Chip::Esp32s3.fail_bytes(),
+                "{}",
+                i.bin
+            );
+        }
         assert_eq!(Role::Observer.min_free_kib(), 64);
         for b in [
             Board::Xiao,

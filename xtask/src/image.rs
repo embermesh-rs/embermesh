@@ -961,11 +961,11 @@ mod tests {
         );
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::Repeater, false, false),
-            "esp32s3,ota,stack-logs,info-logs"
+            "esp32s3,wifi,stack-logs,info-logs"
         );
         assert_eq!(
             feats(Board::Rak3112, Role::RoomServer, false, false),
-            "esp32s3,ota,stack-logs,info-logs"
+            "esp32s3,wifi,stack-logs,info-logs"
         );
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::Sensor, false, false),

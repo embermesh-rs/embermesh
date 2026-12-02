@@ -15,9 +15,9 @@
 //! from here on), (4) the entropy source and its confirmation, (5) the stores, (6) the radio, (7)
 //! the retained wall clock, (8) the role boot, (9) the radio service on its interrupt executor,
 //! (10) BLE (companion), the OTA hotspot (companion, repeater, room server in their OTA mode,
-//! feature `ota`) or the broker uplink on its own thread (observer, feature `wifi`; see
-//! [`net_wanted`]), (11) the board task (takes the watchdog over, gated on the mesh loop;
-//! healthy-run mark) and the LED task, (12) the mesh loop.
+//! feature `ota`) or the broker uplink on its own thread (observer; repeater and room server
+//! with `uplink.enable on`; feature `wifi`; see [`net_wanted`]), (11) the board task (takes the
+//! watchdog over, gated on the mesh loop; healthy-run mark) and the LED task, (12) the mesh loop.
 //!
 //! # OTA mode
 //!
@@ -120,10 +120,22 @@ const fn parse_u32(s: &str) -> u32 {
 
 /// The companion role of the ESP32-S3 binaries: 350 contacts, ZephCore's default.
 pub type CompanionRoleT = CompanionRole<PortRadio>;
+/// The repeater role. With feature `wifi` it carries the broker uplink (off until
+/// `uplink.enable on` and a reboot).
+#[cfg(feature = "wifi")]
+pub type RepeaterRoleT = RepeaterRole<PortRadio, NodeUplink>;
 /// The repeater role.
+#[cfg(not(feature = "wifi"))]
 pub type RepeaterRoleT = RepeaterRole<PortRadio>;
+/// The room server role. With feature `wifi` it carries the broker uplink, as the repeater.
+#[cfg(feature = "wifi")]
+pub type RoomServerRoleT = RoomServerRole<PortRadio, NodeUplink>;
 /// The room server role.
+#[cfg(not(feature = "wifi"))]
 pub type RoomServerRoleT = RoomServerRole<PortRadio>;
+/// The broker uplink of the repeater and room server (feature `wifi`).
+#[cfg(feature = "wifi")]
+pub type NodeUplink = embermesh::uplink::addon::UplinkAddon<StaticUplink>;
 /// The sensor role.
 pub type SensorRoleT = SensorRole<PortRadio>;
 /// The KISS modem role.
@@ -132,6 +144,92 @@ pub type KissRoleT = KissRole<PortRadio>;
 pub type ObserverRoleT = ObserverRole<PortRadio, StaticUplink>;
 /// The store: `/lfs` only (no external flash on these boards).
 pub type Store = em_app::LfsStore<chip::flash::LfsRegion, em_app::storage::device::NoExt>;
+
+/// The blank repeater of [`firmware!`]: with feature `wifi` it holds the uplink add-on, whose
+/// blank value is not all zero (the main broker's default extras).
+#[doc(hidden)]
+pub const fn blank_repeater() -> RepeaterRoleT {
+    #[cfg(feature = "wifi")]
+    {
+        RepeaterRole::with_uplink(PortRadio, blank_node_uplink())
+    }
+    #[cfg(not(feature = "wifi"))]
+    {
+        RepeaterRole::blank(PortRadio)
+    }
+}
+
+/// The blank room server of [`firmware!`] (see [`blank_repeater`]).
+#[doc(hidden)]
+pub const fn blank_room_server() -> RoomServerRoleT {
+    #[cfg(feature = "wifi")]
+    {
+        RoomServerRole::with_uplink(PortRadio, blank_node_uplink())
+    }
+    #[cfg(not(feature = "wifi"))]
+    {
+        RoomServerRole::blank(PortRadio)
+    }
+}
+
+/// The repeater's and room server's uplink before boot.
+#[cfg(feature = "wifi")]
+const fn blank_node_uplink() -> NodeUplink {
+    NodeUplink::blank(StaticUplink, embermesh::uplink::addon::Profile::Node)
+}
+
+/// How [`run`] reaches a role's broker uplink: it sets the slot cap before the boot and asks
+/// after it whether the uplink is on. The defaults are for the roles without one.
+pub trait UplinkGlue {
+    /// Sets how many broker slots this board runs ([`broker_limit`]). Called before the boot.
+    fn set_broker_cap(&mut self, _cap: usize) {}
+    /// Whether the role's uplink is turned on (after the boot; see [`net_wanted`]).
+    fn uplink_enabled(&self) -> bool {
+        false
+    }
+}
+
+impl UplinkGlue for CompanionRoleT {}
+impl UplinkGlue for SensorRoleT {}
+impl UplinkGlue for KissRoleT {}
+#[cfg(not(feature = "wifi"))]
+impl UplinkGlue for RepeaterRoleT {}
+#[cfg(not(feature = "wifi"))]
+impl UplinkGlue for RoomServerRoleT {}
+
+impl UplinkGlue for ObserverRoleT {
+    fn set_broker_cap(&mut self, cap: usize) {
+        ObserverRole::set_broker_cap(self, cap);
+    }
+
+    fn uplink_enabled(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(feature = "wifi")]
+impl UplinkGlue for RepeaterRoleT {
+    fn set_broker_cap(&mut self, cap: usize) {
+        self.uplink_mut().set_broker_cap(cap);
+    }
+
+    fn uplink_enabled(&self) -> bool {
+        use embermesh::uplink::addon::UplinkHook as _;
+        self.uplink().enabled()
+    }
+}
+
+#[cfg(feature = "wifi")]
+impl UplinkGlue for RoomServerRoleT {
+    fn set_broker_cap(&mut self, cap: usize) {
+        self.uplink_mut().set_broker_cap(cap);
+    }
+
+    fn uplink_enabled(&self) -> bool {
+        use embermesh::uplink::addon::UplinkHook as _;
+        self.uplink().enabled()
+    }
+}
 
 /// The log sink (a RAM ring, drained to USB where the role routes logs there).
 pub static LOG: LogRing = LogRing::new();
@@ -623,7 +721,7 @@ pub async fn run<B, Ro, L>(
 ) -> !
 where
     B: BoardDef,
-    Ro: Role + RoleInfo + BootInPlace<Store> + Persist<Store>,
+    Ro: Role + RoleInfo + BootInPlace<Store> + Persist<Store> + UplinkGlue,
     L: CompanionLink,
 {
     let Early {
@@ -815,6 +913,11 @@ where
         radio: &mut radio_ctl,
     };
     feed(&mut dog);
+    // The broker slots this board can run (PSRAM detected or not), before the role loads its
+    // broker settings: slots over the cap are never configured.
+    if cfg!(feature = "wifi") {
+        driver.role_mut().set_broker_cap(broker_limit());
+    }
     if let Err(e) = boot_role(driver, &mut store, &cfg, &mut io, &mut id_rng).await {
         // A reset with a panic marker: after a second failure in a row the fault console runs.
         panic!("role boot failed: {e}");
@@ -860,13 +963,17 @@ where
     } else {
         Some(wifi)
     };
-    // (10) The broker uplink, on its own thread. Failure leaves the node running without it.
-    // The repeater and room server do not report their uplink switch here yet, so only the
-    // observer starts it.
+    // (10) The broker uplink, on its own thread: on the observer always, on the repeater and
+    // room server when `uplink.enable` is on (read at boot, applied at the next reboot). Never
+    // in the OTA mode, which took the WiFi above, so the stack starts once per boot either way.
+    // Failure leaves the node running without it.
     #[cfg(feature = "wifi")]
-    if let Some(wifi) = wifi.filter(|_| net_wanted(Ro::KIND, false)) {
+    if let Some(wifi) = wifi.filter(|_| net_wanted(Ro::KIND, driver.role().uplink_enabled())) {
         start_net(net::NetParts { wifi, sha, rsa }, spec, kind);
         feed(&mut dog);
+    } else if net_wanted(Ro::KIND, true) {
+        let why = if ota_mode { "OTA mode" } else { "uplink off" };
+        info!("net: no uplink this boot ({why})");
     }
     #[cfg(not(feature = "wifi"))]
     let _ = (wifi, sha, rsa);
@@ -1003,16 +1110,20 @@ pub fn tls_limit() -> usize {
 }
 
 /// Starts the broker uplink on its own thread (see [`net::start`]): the WiFi station, TCP/IP,
-/// TLS, one MQTT session per enabled slot up to [`broker_limit`], the clock task and the upload
-/// page (closed until `start ota`). Logs the outcome; the mesh runs on either way.
+/// TLS, one MQTT session per enabled slot up to [`broker_limit`], the clock task and, on the
+/// observer, the upload page (closed until `start ota`). The repeater and room server take
+/// updates through their hotspot (a reboot into the OTA mode), so they get no page on the
+/// station. Logs the outcome; the mesh runs on either way.
 #[cfg(feature = "wifi")]
 fn start_net(parts: net::NetParts, spec: &BoardSpec, kind: RoleKind) {
-    match net::start(parts, page_names(spec, kind)) {
+    let page = (!board::ota_ap_role(kind)).then(|| page_names(spec, kind));
+    match net::start(parts, page) {
         Ok(()) => info!(
-            "net: thread started, {} broker slot(s) ({} TLS), heap {} bytes free",
+            "net: thread started, {} broker slot(s) ({} TLS), heap {} bytes free ({} internal)",
             broker_limit(),
             tls_limit(),
-            esp_alloc::HEAP.free()
+            esp_alloc::HEAP.free(),
+            net::internal_free()
         ),
         Err(e) => error!("net: {e}; no uplink"),
     }
@@ -1021,8 +1132,9 @@ fn start_net(parts: net::NetParts, spec: &BoardSpec, kind: RoleKind) {
 /// Declares the firmware entry point of a binary: `firmware!(BoardType, Companion)`, `Repeater`,
 /// `RoomServer`, `Sensor`, `Kiss` or `Observer` (needs feature `wifi`).
 ///
-/// Emits the ESP-IDF app descriptor (the bootloader checks it), the heap, the zero-initialised
-/// role static, the executor and the main task.
+/// Emits the ESP-IDF app descriptor (the bootloader checks it), the heap, the role static
+/// (zero-initialised but for the uplink add-on of the `wifi` builds), the executor and the main
+/// task. With feature `wifi` the repeater and room server carry the broker uplink.
 #[macro_export]
 macro_rules! firmware {
     ($board:ty, Companion) => {
@@ -1049,13 +1161,19 @@ macro_rules! firmware {
         $crate::__firmware!(
             $board,
             $crate::RepeaterRoleT,
-            <$crate::RepeaterRoleT>::blank($crate::PortRadio),
+            $crate::blank_repeater(),
             $crate::RoleKind::Repeater,
             $crate::NullLink,
             // With `ota`, the WiFi driver of the OTA mode allocates from the heap (about
-            // 49 KB with the hotspot up): 48 KiB on top of the reclaimed RAM.
+            // 49 KB with the hotspot up): 48 KiB on top of the reclaimed RAM. With `wifi` (the
+            // broker uplink): 88 KiB, for the WiFi driver (50 to 80 KiB) and the network
+            // thread's 16 KiB stack, which stay in internal RAM; the sessions' TLS state and
+            // buffers go to the PSRAM. Less than the observer's 112 KiB because the role and
+            // its uplink statics are larger: more would leave the main stack under 32 KiB.
             {
-                #[cfg(feature = "ota")]
+                #[cfg(feature = "wifi")]
+                $crate::reexport::esp_alloc::heap_allocator!(size: 88 * 1024);
+                #[cfg(all(feature = "ota", not(feature = "wifi")))]
                 $crate::reexport::esp_alloc::heap_allocator!(size: 48 * 1024);
             }
         );
@@ -1064,12 +1182,14 @@ macro_rules! firmware {
         $crate::__firmware!(
             $board,
             $crate::RoomServerRoleT,
-            <$crate::RoomServerRoleT>::blank($crate::PortRadio),
+            $crate::blank_room_server(),
             $crate::RoleKind::RoomServer,
             $crate::NullLink,
             // As the repeater.
             {
-                #[cfg(feature = "ota")]
+                #[cfg(feature = "wifi")]
+                $crate::reexport::esp_alloc::heap_allocator!(size: 88 * 1024);
+                #[cfg(all(feature = "ota", not(feature = "wifi")))]
                 $crate::reexport::esp_alloc::heap_allocator!(size: 48 * 1024);
             }
         );
@@ -1112,7 +1232,7 @@ macro_rules! firmware {
     };
 }
 
-/// The shared body of [`firmware!`]. `$blank` is the role's zero-initialised value; `$extra_heap`
+/// The shared body of [`firmware!`]. `$blank` is the role's blank value (`const`); `$extra_heap`
 /// adds the role's heap on top of the 64 KiB of reclaimed bootloader RAM (`{}` for none).
 #[doc(hidden)]
 #[macro_export]

@@ -303,7 +303,7 @@ The nRF52-only features (`display`, `epd`, `gps`, `button-debug`, `off-after-unp
 | `fault-test` | Every boot panics until the fault console runs. | never |
 | `bringup-rak3112` | `bringup_esp` blinks the RAK3112 TX LED. | never |
 | `radio-test` | Needed by the `radio_test_esp` bin, which also needs `EM_TEST_RADIO` (the test channel, which you supply). | never |
-| `wifi` | The WiFi station, TCP/IP stack, SNTP and TLS. Implies `ota`. | observer images only |
+| `wifi` | The broker uplink: the WiFi station, TCP/IP stack, SNTP, TLS and the PSRAM heap. Implies `ota`. On the repeater and room server the uplink stays off until `uplink.enable on`. | observer, repeater, room server |
 | `ota` | WiFi OTA updates: the hotspot, the upload page, the signed-package checks and the slot writer. | companion, repeater, room server, observer |
 
 `dev-stats` and `fault-test` are bench features. `cargo xtask` never sets them, and the build
