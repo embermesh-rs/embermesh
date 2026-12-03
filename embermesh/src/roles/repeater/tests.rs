@@ -2031,28 +2031,53 @@ fn an_older_reply_is_refused_after_the_guard_forgot_it_and_a_real_command_at_its
     assert!(reply_text(&r).starts_with(b"> "));
 }
 
+fn reply_marks(
+    w: &mut World,
+    c: &Client,
+) -> [meshcore::acl::ReplyMark; meshcore::acl::REPLY_MARKS] {
+    w.nodes[0]
+        .role
+        .zc
+        .inner_mut()
+        .acl
+        .get_client(&c.pubk())
+        .unwrap()
+        .replies
+}
+
 #[test]
-fn a_full_reply_ring_raises_the_client_timestamp_to_the_reply_it_drops() {
+fn ordinary_replies_never_raise_the_mark_and_a_ring_of_commands_does() {
     let (mut w, c) = world_epoch(EPOCH_OK);
     let rep = w.nodes[0].pub_key();
     // The client's clock runs behind the node's: no reply's timestamp is passed by its next
     // command, so the marks pile up.
     let t0 = T0_RTC - 600;
     admin_login(&mut w, 0, &c, t0);
-    let mut first = None;
-    for i in 1..=meshcore::acl::REPLY_MARKS as u32 {
-        let d = cli_reply(&mut w, &c, t0 + i, "ver").expect("back-to-back command answered");
-        first.get_or_insert(reply_ts(&d));
+    let k = meshcore::acl::REPLY_MARKS as u32;
+    // Any number of ordinary commands: the oldest ordinary mark is pushed out, nothing raised.
+    for i in 1..=3 * k {
+        assert!(
+            cli_reply(&mut w, &c, t0 + i, "ver").is_some(),
+            "command {i}"
+        );
+        assert_eq!(marks(&w, &c).0, t0 + i);
     }
+    // `password` replies read as commands: they push the ordinary marks out first.
+    let mut first = None;
+    for i in 1..=k {
+        let d = cli_reply(&mut w, &c, t0 + 3 * k + i, &std::format!("password pw{i}"))
+            .expect("answered");
+        first.get_or_insert(reply_ts(&d));
+        assert_eq!(marks(&w, &c).0, t0 + 3 * k + i);
+    }
+    assert!(reply_marks(&mut w, &c).iter().all(|m| m.is_command()));
+    // The seventh finds only commands: the oldest goes, and the client's mark becomes its
+    // timestamp, so that reply sent back is refused as no newer than the mark.
+    let last = cli_reply(&mut w, &c, t0 + 4 * k + 1, "password pw7").expect("answered");
     let first = first.expect("replies");
-    assert_eq!(marks(&w, &c).0, t0 + meshcore::acl::REPLY_MARKS as u32);
-    // One more: its reply pushes the oldest mark out, and the client's last timestamp becomes
-    // that reply's, so the dropped reply sent back is refused as no newer than the mark.
-    let n = meshcore::acl::REPLY_MARKS as u32 + 1;
-    let last = cli_reply(&mut w, &c, t0 + n, "ver").expect("answered");
     assert_eq!(marks(&w, &c).0, first);
     let t = w.t;
-    w.inject(0, &c.txt(&rep, t0 + n + 1, TXT_TYPE_CLI_DATA, "ver"));
+    w.inject(0, &c.txt(&rep, t0 + 4 * k + 2, TXT_TYPE_CLI_DATA, "ver"));
     w.run(1_000);
     assert!(
         replies_to(&w, 0, &c, t).is_empty(),
@@ -2060,6 +2085,20 @@ fn a_full_reply_ring_raises_the_client_timestamp_to_the_reply_it_drops() {
     );
     // Once the client's clock passes the replies, commands run again.
     assert!(cli_reply(&mut w, &c, reply_ts(&last) + 1, "ver").is_some());
+}
+
+#[test]
+fn a_reply_a_region_load_would_take_as_a_row_is_marked_as_a_command() {
+    let (mut w, c) = world_epoch(EPOCH_OK);
+    admin_login(&mut w, 0, &c, T0_RTC - 100);
+    console(&mut w, 0, "region put west");
+    let d = cli_reply(&mut w, &c, T0_RTC - 99, "region home west").expect("reply");
+    assert!(reply_text(&d).starts_with(b" home is now"));
+    let ordinary = cli_reply(&mut w, &c, T0_RTC - 98, "ver").expect("reply");
+    let m = reply_marks(&mut w, &c);
+    let find = |ts: u32| m.iter().find(|x| x.ts == ts).expect("mark");
+    assert!(find(reply_ts(&d)).is_command());
+    assert!(!find(reply_ts(&ordinary)).is_command());
 }
 
 #[test]

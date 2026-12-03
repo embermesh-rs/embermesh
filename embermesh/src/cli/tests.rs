@@ -2762,6 +2762,38 @@ fn every_reply_that_would_run_as_a_state_change_is_flagged() {
         }
     }
     assert!(!changing.is_empty(), "the password reply is in the corpus");
+
+    // While a `region load` runs, every line goes to the load first: a reply that would add a
+    // row (or commit the load) must be marked as a command too. A line that only ends the load
+    // and runs as a command is covered above.
+    let region_data = |m: &Mock| {
+        std::format!("{:?}", m.regions)
+            .replace("active: true", "")
+            .replace("active: false", "")
+    };
+    for role in [Role::Repeater, Role::RoomServer] {
+        let mut replies = std::collections::BTreeSet::new();
+        for cmd in &commands {
+            let mut m = reflect_mock(role, id, &["west"]);
+            let (reply, _) = run(&mut m, cmd, 1_715_770_400);
+            id = m.id;
+            replies.insert(reply);
+        }
+        replies.insert(Str::new());
+        for text in replies.iter().filter(|r| !r.is_empty()) {
+            let mut m = reflect_mock(role, id, &["west"]);
+            let _ = run(&mut m, "region load", 0);
+            let before = region_data(&m);
+            let _ = run(&mut m, text, 1_715_770_400);
+            let row = region_data(&m) != before;
+            id = m.id;
+            assert!(
+                !row || reply_reads_as_command(text.as_bytes())
+                    || crate::roles::server::replay::reads_as_region_row(text.as_bytes()),
+                "{role:?}: {text:?} becomes region data during a load"
+            );
+        }
+    }
     for r in &changing {
         let line = r.trim_start_matches(' ');
         let line = if line.len() > 4 && line.as_bytes()[2] == b'|' {
