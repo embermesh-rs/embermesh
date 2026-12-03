@@ -162,7 +162,9 @@ impl Fake {
                     .collect();
                 read(self, data);
             }
-            WRITE_TX_FIFO => self.tx_fifo = a.to_vec(),
+            // The chip appends to the Tx FIFO; only CLEAR_TX_FIFO empties it.
+            WRITE_TX_FIFO => self.tx_fifo.extend_from_slice(a),
+            CLEAR_TX_FIFO => self.tx_fifo.clear(),
             SET_RX => self.mode = 4,
             SET_TX => self.mode = 5,
             SET_LORA_CAD => {
@@ -1289,6 +1291,18 @@ fn cad_free_busy_and_timeout() {
 
 // --- TX ----------------------------------------------------------------
 
+/// A packet left in the Tx FIFO (a Tx timeout or an abort) is never sent in
+/// place of the next one.
+#[test]
+fn every_tx_clears_the_fifo_first() {
+    let f = Fake::lr2021();
+    let mut d = ready(&f);
+    block_on(d.start_tx(&[0xAA, 1, 2])).unwrap();
+    // The first packet is never sent (no TX_DONE); the next write starts clean.
+    block_on(d.start_tx(&[0xBB, 9])).unwrap();
+    assert_eq!(f.borrow().tx_fifo, [0xBB, 9]);
+}
+
 #[test]
 fn tx_sequence() {
     let f = Fake::lr2021();
@@ -1303,6 +1317,7 @@ fn tx_sequence() {
     want.push(c(&[0x02, 0x03, 0x2C, 0x05]));
     want.push(dio);
     want.push(c(&[0x02, 0x21, 0x00, 0x20, 0x05, 0x02]));
+    want.push(c(&[0x01, 0x1F]));
     want.push(c(&[0x00, 0x02, 0x11, 0x00, 1, 2, 3]));
     want.push(c(&[0x01, 0x11]));
     want.push(c(&CLEAR_ALL));

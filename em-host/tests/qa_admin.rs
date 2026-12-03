@@ -167,16 +167,23 @@ fn remote_reboot_command_reboots_repeater_and_it_comes_back() {
 }
 
 #[test]
-fn many_wrong_logins_do_not_lock_out_the_admin() {
+fn wrong_logins_hold_off_every_password_until_the_window_ends() {
     big_stack(|| {
         let (mut net, c, _r1, r2) = two_hops();
         let k2 = net.key(r2);
-        for i in 0..8 {
+        for i in 0..4 {
             let r = login(&mut net, c, &k2, &format!("bad{i}"));
             assert!(r.is_none_or(|f| f[0] == PUSH_CODE_LOGIN_FAIL));
         }
-        // ZephCore's limiter only counts: the right password still works.
-        let ok = login(&mut net, c, &k2, "password").expect("login after failures");
+        // The limit (4 per 180 s) is spent: the right password is not even compared.
+        let r = login(&mut net, c, &k2, "password");
+        assert!(
+            r.as_ref().is_none_or(|f| f[0] == PUSH_CODE_LOGIN_FAIL),
+            "{r:?}"
+        );
+        // Once the window has passed it works again.
+        net.run(185_000);
+        let ok = login(&mut net, c, &k2, "password").expect("login after the window");
         assert_eq!(ok[0], PUSH_CODE_LOGIN_SUCCESS);
     });
 }

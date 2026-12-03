@@ -218,7 +218,8 @@ impl Radio for ScriptRadio {
     fn stats(&self) -> RadioStats {
         RadioStats {
             recv_errors: self.recv_errors,
-            ..RadioStats::default()
+            recv: 44,
+            sent: 0,
         }
     }
 }
@@ -548,9 +549,11 @@ fn status_json_matches_the_c_format() {
         debug_flags: 0,
         queue_len: 0,
         noise_floor: -112,
-        tx_air_secs: 0,
-        rx_air_secs: 0,
+        tx_air_secs: 11,
+        rx_air_secs: 22,
         recv_errors: 9,
+        packets_recv: 44,
+        packets_sent: 55,
         repeat: false,
     };
     let mut out = [0u8; 1024];
@@ -560,7 +563,8 @@ fn status_json_matches_the_c_format() {
         \"model\":\"XIAO ESP32S3\",\"firmware_version\":\"1.18.0.1\",\
         \"client_version\":\"zephcoretomqtt/1.1\",\"repeat\":\"off\",\"stats\":{\
         \"battery_mv\":0,\"uptime_secs\":3723,\"debug_flags\":0,\"queue_len\":0,\
-        \"noise_floor\":-112,\"tx_air_secs\":0,\"rx_air_secs\":0,\"recv_errors\":9}}";
+        \"noise_floor\":-112,\"tx_air_secs\":11,\"rx_air_secs\":22,\"recv_errors\":9,\
+        \"packets_recv\":44,\"packets_sent\":55}}";
     assert_eq!(core::str::from_utf8(&out[..n]).unwrap(), want);
     assert_eq!(
         write_status_json(&mut out[..n], &s),
@@ -573,7 +577,7 @@ fn status_json_matches_the_c_format() {
         core::str::from_utf8(&out[..m]).unwrap(),
         want.replace("\"repeat\":\"off\"", "\"repeat\":\"on\"")
     );
-    // A repeater fills the counters the observer leaves at 0.
+    // A repeater fills the counters the observer leaves at 0 (battery, flags, queue).
     let full = StatusJson {
         battery_mv: 4012,
         debug_flags: 3,
@@ -588,8 +592,8 @@ fn status_json_matches_the_c_format() {
         want.replace("\"battery_mv\":0", "\"battery_mv\":4012")
             .replace("\"debug_flags\":0", "\"debug_flags\":3")
             .replace("\"queue_len\":0", "\"queue_len\":2")
-            .replace("\"tx_air_secs\":0", "\"tx_air_secs\":61")
-            .replace("\"rx_air_secs\":0", "\"rx_air_secs\":254")
+            .replace("\"tx_air_secs\":11", "\"tx_air_secs\":61")
+            .replace("\"rx_air_secs\":22", "\"rx_air_secs\":254")
     );
 }
 
@@ -1005,6 +1009,10 @@ fn set_sf_cr_and_bw() {
         ("set bw 7.8", "bw=7.80 kHz"),
         ("set bw 500", "bw=500.00 kHz"),
         ("set bw 500.1", "ERR bw must be 7-500 kHz (or index 0-5)"),
+        // In range but no LoRa bandwidth (ZephCore 1.18.3 `zcRadioBwValid`).
+        ("set bw 100", "ERR bw must be 7-500 kHz (or index 0-5)"),
+        ("set bw 42", "ERR bw must be 7-500 kHz (or index 0-5)"),
+        ("set bw 203", "ERR bw must be 7-500 kHz (or index 0-5)"),
         ("set bw 6.99", "ERR bw must be 7-500 kHz (or index 0-5)"),
         ("set bw 0.5", "bw=125.00 kHz"),
         ("set bw 2.9", "bw=500.00 kHz"),
@@ -1468,7 +1476,12 @@ fn status_is_published_only_while_connected() {
     assert_eq!(msgs[0].0, TopicKind::Status);
     assert!(msgs[0].1.contains("\"uptime_secs\":600,"));
     assert!(msgs[0].1.contains("\"noise_floor\":-101,"));
-    assert!(msgs[0].1.contains("\"recv_errors\":9}"));
+    assert!(
+        msgs[0]
+            .1
+            .contains("\"recv_errors\":9,\"packets_recv\":44,\"packets_sent\":0}")
+    );
+    assert!(msgs[0].1.contains("\"tx_air_secs\":0,\"rx_air_secs\":"));
     assert!(msgs[0].1.contains("\"radio\":\"869.618,62.5,7,5\",\"model\":\"XIAO ESP32S3\",\"firmware_version\":\"1.18.0.1\""));
     assert_eq!(
         n.role.next_deadline(n.clock.0.get()),

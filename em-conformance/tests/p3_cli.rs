@@ -23,8 +23,121 @@ use meshcore::identity::LocalIdentity;
 use meshcore::time::{ClockError, TimeSource};
 use serde_json::Value;
 
-/// Deliberate divergences: `(case id, step index, field, reason)`.
-const ALLOW: &[(&str, usize, &str, &str)] = &[];
+/// Deliberate divergences: `(case id, step index, field, the exact text EmberMesh sends,
+/// reason)`. A difference is accepted only when EmberMesh's text is exactly the one given.
+///
+/// The `BW_1_18_3` and `GPS_1_18_3` entries are ZephCore 1.18.3 replies (the texts of its
+/// `CommonCLI.cpp`) that EmberMesh already sends while the oracle is pinned to 1.18.2; the
+/// stale-entry check fails once a re-pin makes them match, so they go with that re-pin.
+const ALLOW: &[(&str, usize, &str, &str, &str)] = &[
+    (
+        "cli/repeater/set-radio",
+        2,
+        "reply",
+        "Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default",
+        BW_1_18_3,
+    ),
+    (
+        "cli/repeater/set-radio",
+        3,
+        "reply",
+        "Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default",
+        BW_1_18_3,
+    ),
+    (
+        "cli/repeater/set-radio",
+        4,
+        "reply",
+        "Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default",
+        BW_1_18_3,
+    ),
+    (
+        "cli/repeater/set-radio",
+        5,
+        "reply",
+        "Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default",
+        BW_1_18_3,
+    ),
+    (
+        "cli/repeater/set-radio",
+        6,
+        "reply",
+        "Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default",
+        BW_1_18_3,
+    ),
+    (
+        "cli/repeater/set-radio",
+        7,
+        "reply",
+        "Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default",
+        BW_1_18_3,
+    ),
+    (
+        "cli/repeater/set-radio",
+        47,
+        "reply",
+        "Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, timeout 1-35000",
+        BW_1_18_3,
+    ),
+    (
+        "cli/repeater/set-radio",
+        48,
+        "reply",
+        "Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, timeout 1-35000",
+        BW_1_18_3,
+    ),
+    (
+        "cli/repeater/gps",
+        0,
+        "reply",
+        "Error, gps provider not found",
+        GPS_1_18_3,
+    ),
+    (
+        "cli/repeater/gps",
+        1,
+        "reply",
+        "Error, gps toggle not found",
+        GPS_1_18_3,
+    ),
+    (
+        "cli/repeater/gps",
+        2,
+        "reply",
+        "Error, gps toggle not found",
+        GPS_1_18_3,
+    ),
+    (
+        "cli/repeater/gps",
+        3,
+        "reply",
+        "Error, gps provider not found",
+        GPS_1_18_3,
+    ),
+    (
+        "cli/repeater/gps",
+        4,
+        "reply",
+        "Error, gps provider not found",
+        GPS_1_18_3,
+    ),
+    ("cli/repeater/gps", 5, "reply", "OK", GPS_1_18_3),
+    ("cli/repeater/gps", 7, "reply", "OK", GPS_1_18_3),
+    ("cli/repeater/gps", 9, "reply", "OK", GPS_1_18_3),
+    ("cli/repeater/gps", 10, "reply", "OK", GPS_1_18_3),
+    (
+        "cli/repeater/gps",
+        11,
+        "reply",
+        "Error, invalid policy",
+        GPS_1_18_3,
+    ),
+];
+/// See [`ALLOW`].
+const BW_1_18_3: &str = "ZephCore 1.18.3 reply (only LoRa bandwidths); the pinned oracle is 1.18.2";
+/// See [`ALLOW`].
+const GPS_1_18_3: &str =
+    "ZephCore 1.18.3 `gps` reply (MeshCore 1.18 form); the pinned oracle is 1.18.2";
 
 struct Host {
     caps: CliCaps,
@@ -302,8 +415,9 @@ fn cli_vectors() {
                 if exp == act {
                     continue;
                 }
-                if let Some((.., why)) =
-                    ALLOW.iter().find(|a| a.0 == id && a.1 == k && a.2 == field)
+                if let Some((.., why)) = ALLOW
+                    .iter()
+                    .find(|a| a.0 == id && a.1 == k && a.2 == field && a.3 == act)
                 {
                     allowed.push(format!("{id}#{k} {field}: {why}"));
                     continue;

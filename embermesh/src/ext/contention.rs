@@ -218,7 +218,9 @@ impl ContentionTracker {
                 if now_ms.wrapping_sub(self.last_decay_ms) < DECAY_PERIOD_MS || self.ema_x256 == 0 {
                     break;
                 }
-                self.ema_x256 -= self.ema_x256 >> EMA_SHIFT;
+                // At least 1, or the value sticks below 8, never rests, and the node keeps
+                // waking every decay period.
+                self.ema_x256 -= (self.ema_x256 >> EMA_SHIFT).max(1);
                 self.last_decay_ms = self.last_decay_ms.wrapping_add(DECAY_PERIOD_MS);
             }
         } else {
@@ -376,6 +378,31 @@ mod tests {
         }
         assert_eq!(e.extract_dupe_count(0), None);
         assert_eq!(e.extract_dupe_count(1), Some(0));
+    }
+
+    /// UNIT-CONTENTION-005: stale decay reaches zero and the tracker goes idle.
+    #[test]
+    fn unit_contention_005_decay_rests_at_zero() {
+        let mut c = ContentionTracker::new();
+        c.track_retransmit(1, 100);
+        for _ in 0..6 {
+            c.record_dupe_if_tracked(1, 101);
+        }
+        assert_eq!(c.extract_dupe_count(1), Some(6));
+        let mut now = 300_101u32;
+        let mut ticks = 0;
+        while ticks < 1000 {
+            c.tick(now);
+            let next = c.ms_until_next_tick(now);
+            if next == MAINTENANCE_IDLE {
+                break;
+            }
+            now += next.max(1);
+            ticks += 1;
+        }
+        assert!(ticks < 200, "{ticks} ticks");
+        assert_eq!(c.contention_estimate(), 0.0);
+        assert_eq!(c.ms_until_next_tick(now + 3_600_000), MAINTENANCE_IDLE);
     }
 
     #[test]

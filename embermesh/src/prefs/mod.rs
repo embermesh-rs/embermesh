@@ -29,6 +29,61 @@ pub const RADIO_FREQ_MIN_MHZ: f32 = 150.0;
 pub const RADIO_FREQ_MAX_MHZ: f32 = 2500.0;
 /// Lowest accepted bandwidth, kHz (`ZC_RADIO_BW_MIN_KHZ`).
 pub const RADIO_BW_MIN_KHZ: f32 = 7.0;
+/// Largest airtime factor a setter or the loader accepts, a 10 % duty cycle
+/// (`ZC_AIRTIME_FACTOR_MAX`).
+pub const AIRTIME_FACTOR_MAX: f32 = 9.0;
+
+/// Whether `khz` is a LoRa bandwidth this build's radio has (ZephCore `zcRadioBwValid`).
+///
+/// LoRa bandwidths are a fixed set, named by their whole-kHz part as ZephCore's radio adapter
+/// names them: 7.8 and 7.81 are 7, 62.5 is 62. A value in range but outside the set (42, 100),
+/// or one the radio lacks, is refused by every setter and the loader instead of running as
+/// something else. `bw_max_khz` is the build's `ZC_RADIO_BW_MAX_KHZ`; `lr2021` says the radio
+/// is an LR2021, which has the wide bandwidths and starts at 31.25 kHz (the SX126x has 7.81 to
+/// 500 kHz). A NaN is refused.
+pub fn radio_bw_valid(khz: f32, bw_max_khz: f32, lr2021: bool) -> bool {
+    if !(khz >= RADIO_BW_MIN_KHZ && khz <= bw_max_khz) {
+        return false;
+    }
+    let floor = if lr2021 { 31 } else { 7 };
+    // Truncated to whole kHz, as ZephCore's `(unsigned)khz`; in range, so it fits.
+    let whole = khz as u32;
+    if whole < floor {
+        return false;
+    }
+    match whole {
+        7 | 10 | 15 | 20 | 31 | 41 | 62 | 125 | 250 | 500 => true,
+        200 | 203 | 400 | 406 | 800 | 812 | 1000 => lr2021,
+        _ => false,
+    }
+}
+
+/// The chip bandwidth, in Hz, that a bandwidth in kHz names (ZephCore `bw_khz_to_enum` then
+/// `bandwidth_to_hz`): the whole-kHz part picks one of the LoRa bandwidths, so a typed 7.8,
+/// 10.4, 15.6, 20.8, 31.25, 41.7 or 62.5 runs as the chip's 7 812, 10 417, 15 625, 20 833,
+/// 31 250, 41 667 or 62 500 Hz. `None` for a value that names no LoRa bandwidth.
+pub fn lora_bw_hz(khz: f32) -> Option<u32> {
+    if !(0.0..65_536.0).contains(&khz) {
+        return None;
+    }
+    Some(match khz as u32 {
+        7 => 7_812,
+        10 => 10_417,
+        15 => 15_625,
+        20 => 20_833,
+        31 => 31_250,
+        41 => 41_667,
+        62 => 62_500,
+        125 => 125_000,
+        250 => 250_000,
+        500 => 500_000,
+        200 | 203 => 203_000,
+        400 | 406 => 406_000,
+        800 | 812 => 812_000,
+        1000 => 1_000_000,
+        _ => return None,
+    })
+}
 
 /// `TELEM_MODE_ALLOW_ALL`: highest telemetry mode.
 pub const TELEM_MODE_ALLOW_ALL: u8 = 2;
@@ -86,6 +141,9 @@ pub struct BuildDefaults {
     pub repeater_gps_interval_sec: u32,
     /// `ZC_RADIO_BW_MAX_KHZ`: 500, or 1000 on LR2021 builds.
     pub bw_max_khz: f32,
+    /// The radio is an LR2021 (`CONFIG_ZEPHCORE_RADIO_LR2021`): its bandwidths are 31.25 kHz
+    /// and up, with the wide ones; otherwise an SX126x's, 7.81 to 500 kHz.
+    pub radio_lr2021: bool,
 }
 
 impl Default for BuildDefaults {
@@ -100,6 +158,7 @@ impl Default for BuildDefaults {
             gps_poll_interval_sec: 300,
             repeater_gps_interval_sec: 172_800,
             bw_max_khz: 500.0,
+            radio_lr2021: false,
         }
     }
 }
@@ -264,14 +323,15 @@ pub fn clamp_gps_interval(sec: u32) -> u32 {
     }
 }
 
-/// The radio plausibility test, written with the same comparisons as ZephCore so a NaN passes
-/// (every comparison against NaN is false) exactly as it does there.
+/// The radio plausibility test, written with the same comparisons as ZephCore so a NaN
+/// frequency passes (every comparison against NaN is false) exactly as it does there. The
+/// bandwidth must be a LoRa bandwidth of the build's radio ([`radio_bw_valid`]), which refuses
+/// a NaN.
 pub fn radio_out_of_range(freq: f32, sf: u8, bw: f32, build: &BuildDefaults) -> bool {
     freq < RADIO_FREQ_MIN_MHZ
         || freq > RADIO_FREQ_MAX_MHZ
         || !(5..=12).contains(&sf)
-        || bw < RADIO_BW_MIN_KHZ
-        || bw > build.bw_max_khz
+        || !radio_bw_valid(bw, build.bw_max_khz, build.radio_lr2021)
 }
 
 impl NodePrefs {
@@ -546,7 +606,12 @@ impl NodePrefs {
         }
         self.wifi_enabled = sane_bool(self.wifi_enabled, 1);
 
-        self.airtime_factor = sane_float32(self.airtime_factor, 0.0, 9.0, 9.0);
+        self.airtime_factor = sane_float32(
+            self.airtime_factor,
+            0.0,
+            AIRTIME_FACTOR_MAX,
+            AIRTIME_FACTOR_MAX,
+        );
         self.rx_delay_base = sane_float32(self.rx_delay_base, 0.0, 3600.0, 0.0);
         self.adc_multiplier = sane_float32(self.adc_multiplier, 0.0, 30000.0, 0.0);
         self.offgrid_home_freq = sane_float32(
@@ -638,5 +703,66 @@ impl NodePrefs {
         if self.auto_shutdown_mv != 0 && !(2900..=4200).contains(&self.auto_shutdown_mv) {
             self.auto_shutdown_mv = build.auto_shutdown_mv;
         }
+    }
+}
+
+#[cfg(test)]
+mod bw_tests {
+    use super::*;
+
+    /// UNIT-LORATIME-006: only LoRa bandwidths pass, with the per-radio floor.
+    #[test]
+    fn only_lora_bandwidths_are_valid() {
+        for ok in [
+            7.8, 7.81, 10.4, 15.6, 20.8, 31.25, 41.7, 62.5, 125.0, 250.0, 500.0,
+        ] {
+            assert!(radio_bw_valid(ok, 500.0, false), "{ok}");
+        }
+        for bad in [
+            0.0,
+            -62.5,
+            6.9,
+            42.0,
+            100.0,
+            200.0,
+            203.0,
+            501.0,
+            1000.0,
+            f32::NAN,
+        ] {
+            assert!(!radio_bw_valid(bad, 500.0, false), "{bad}");
+        }
+        // The wide set needs the LR2021 flag, not just a wider range.
+        assert!(!radio_bw_valid(203.0, 1000.0, false));
+        // LR2021: 31.25 kHz and up, plus the wide set.
+        for ok in [
+            31.25, 62.5, 125.0, 200.0, 203.0, 406.0, 500.0, 812.0, 1000.0,
+        ] {
+            assert!(radio_bw_valid(ok, 1000.0, true), "{ok}");
+        }
+        for bad in [7.8, 10.4, 20.8, 300.0, 1001.0] {
+            assert!(!radio_bw_valid(bad, 1000.0, true), "{bad}");
+        }
+        // An LR2021 whose driver lacks the wide bandwidths (max 500) refuses them by range.
+        assert!(!radio_bw_valid(812.0, 500.0, true));
+    }
+
+    #[test]
+    fn bandwidths_map_to_the_chip_values_by_whole_khz() {
+        assert_eq!(lora_bw_hz(7.8), Some(7_812));
+        assert_eq!(lora_bw_hz(41.7), Some(41_667));
+        assert_eq!(lora_bw_hz(62.9), Some(62_500));
+        assert_eq!(lora_bw_hz(200.0), Some(203_000));
+        assert_eq!(lora_bw_hz(100.0), None);
+        assert_eq!(lora_bw_hz(-1.0), None);
+        assert_eq!(lora_bw_hz(f32::NAN), None);
+    }
+
+    #[test]
+    fn the_loader_refuses_a_bandwidth_the_radio_lacks() {
+        let b = BuildDefaults::default();
+        assert!(!radio_out_of_range(869.5, 8, 62.5, &b));
+        assert!(radio_out_of_range(869.5, 8, 100.0, &b));
+        assert!(radio_out_of_range(869.5, 8, f32::NAN, &b));
     }
 }

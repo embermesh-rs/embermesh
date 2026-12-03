@@ -106,6 +106,8 @@ pub(crate) struct Shared {
     utc: u32,
     last_fix_ms: Option<u32>,
     next_wake_ms: u32,
+    /// When the current acquire window began.
+    acq_since_ms: u32,
     synced_at: Option<u32>,
     pending: Option<GpsFix>,
     ok: u32,
@@ -134,6 +136,7 @@ impl Shared {
             utc: 0,
             last_fix_ms: None,
             next_wake_ms: 0,
+            acq_since_ms: 0,
             synced_at: None,
             pending: None,
             ok: 0,
@@ -215,6 +218,7 @@ impl Core {
 
     fn start_acquiring(&mut self, sh: &mut Shared, now: u32) -> Hw {
         sh.duty = Duty::Acquiring;
+        sh.acq_since_ms = now;
         self.good = 0;
         self.nmea.reset_line();
         self.solver.clear();
@@ -495,6 +499,14 @@ impl GpsLink for GpsHandle {
             } else {
                 0
             },
+            acquiring_s: if s.duty == Duty::Acquiring {
+                now_ms.wrapping_sub(s.acq_since_ms) / 1000
+            } else {
+                0
+            },
+            fix_live: s.duty == Duty::Acquiring
+                && s.last_fix_ms
+                    .is_some_and(|t| now_ms.wrapping_sub(t) <= 2000),
             position_ndeg: s.have_pos.then_some((s.lat_ndeg, s.lon_ndeg)),
         })
     }
@@ -966,6 +978,16 @@ mod tests {
         );
         // Past its wake time the standby countdown is 0, not wrapped.
         assert_eq!(h.info(20_000).next_search_s, 0);
+        // Live only while acquiring with a fix at most 2000 ms old (milliseconds, not seconds).
+        assert!(!i.fix_live && i.acquiring_s == 0, "standby");
+        with(|s| {
+            s.duty = Duty::Acquiring;
+            s.acq_since_ms = 1_000;
+        });
+        let live = h.info(6_000);
+        assert!(live.fix_live && live.acquiring_s == 5);
+        assert!(!h.info(6_001).fix_live, "2001 ms old");
+        with(|s| s.duty = Duty::Standby);
         // Time sync lasts two hours.
         with(|s| s.synced_at = Some(1_000));
         assert!(h.time_synced(1_000 + SYNCED_MS - 1));

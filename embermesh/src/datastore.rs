@@ -14,7 +14,9 @@
 
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use meshcore::acl::{ACL_RECORD_SIZE, ACL_TS_FILE_MAX, ClientAcl, ClientInfo, MAX_CLIENTS};
+use meshcore::acl::{
+    ACL_MARKS_FILE_MAX, ACL_RECORD_SIZE, ACL_TS_FILE_MAX, ClientAcl, ClientInfo, MAX_CLIENTS,
+};
 use meshcore::config::{ConfigError, SliceWriter};
 use meshcore::consts::{PRV_KEY_SIZE, PUB_KEY_SIZE};
 use meshcore::identity::LocalIdentity;
@@ -54,6 +56,10 @@ pub mod paths {
     /// Last timestamp of each ACL client, a sidecar of [`ACL`] (`EMT1`, see
     /// [`ClientAcl::save_timestamps`]); the ACL file keeps ZephCore's format.
     pub const ACL_TS: &str = "/repeater/acl_ts";
+    /// The other replay marks of each ACL client (request, blank re-login, reply) and the role's
+    /// own replay state, a second sidecar (`EMM1`, see [`ClientAcl::save_marks`]). Apart from
+    /// [`ACL_TS`] so an older image still reads that one.
+    pub const ACL_MARKS: &str = "/repeater/acl_mk";
     /// Region map.
     pub const REGIONS: &str = "/repeater/regions2";
     /// Marker: this volume booted without any prefs and no radio preset was set since. Next to
@@ -1177,6 +1183,22 @@ impl<S: Storage> ServerStore<S> {
         acl: &mut ClientAcl,
         self_id: &LocalIdentity,
     ) -> Result<usize, StoreError> {
+        self.load_acl_with(acl, self_id, &mut []).await.map(|r| r.0)
+    }
+
+    /// [`load_acl`](Self::load_acl), then the marks sidecar: the clients' other marks, and the
+    /// role trailer copied into `trailer`. Returns the clients loaded and the trailer length
+    /// (`None`: no usable marks file, or a trailer longer than `trailer`).
+    ///
+    /// # Errors
+    ///
+    /// A device error while reading the ACL.
+    pub async fn load_acl_with(
+        &mut self,
+        acl: &mut ClientAcl,
+        self_id: &LocalIdentity,
+        trailer: &mut [u8],
+    ) -> Result<(usize, Option<usize>), StoreError> {
         let mut buf = Zeroizing::new([0u8; ACL_FILE_MAX]);
         let n = match read_file(&mut self.storage, paths::ACL, &mut buf[..]).await {
             Ok(n) => n,
@@ -1192,7 +1214,17 @@ impl<S: Storage> ServerStore<S> {
                 acl.load_timestamps(&ts[..n]);
             }
         }
-        Ok(loaded)
+        // The role trailer is kept even with no clients (it is the node's, not a client's).
+        let mut mk = [0u8; ACL_MARKS_FILE_MAX];
+        let mut got = None;
+        if let Ok(n) = read_file(&mut self.storage, paths::ACL_MARKS, &mut mk).await
+            && let Some(t) = acl.load_marks(&mk[..n])
+            && let Some(dst) = trailer.get_mut(..t.len())
+        {
+            dst.copy_from_slice(t);
+            got = Some(t.len());
+        }
+        Ok((loaded, got))
     }
 
     /// Rewrites the ACL file with the entries that have permissions and pass `filter`, then the
@@ -1211,6 +1243,21 @@ impl<S: Storage> ServerStore<S> {
         acl: &ClientAcl,
         filter: impl FnMut(&ClientInfo) -> bool,
     ) -> Result<(), StoreError> {
+        self.save_acl_with(acl, filter, &[]).await
+    }
+
+    /// [`save_acl`](Self::save_acl), then the marks sidecar with the role's `trailer` (its own
+    /// replay state, at most [`meshcore::acl::ACL_MARKS_TRAILER_MAX`] bytes).
+    ///
+    /// # Errors
+    ///
+    /// The storage error, or [`StoreError::NoSpace`] for a trailer too long.
+    pub async fn save_acl_with(
+        &mut self,
+        acl: &ClientAcl,
+        filter: impl FnMut(&ClientInfo) -> bool,
+        trailer: &[u8],
+    ) -> Result<(), StoreError> {
         let mut filter = filter;
         let mut buf = Zeroizing::new([0u8; ACL_FILE_MAX]);
         let n = acl
@@ -1221,10 +1268,17 @@ impl<S: Storage> ServerStore<S> {
         }
         let mut ts = [0u8; ACL_TS_FILE_MAX];
         let m = acl
-            .save_timestamps(&mut ts, filter)
+            .save_timestamps(&mut ts, &mut filter)
             .map_err(|_| StoreError::NoSpace)?;
         if !file_equals(&mut self.storage, paths::ACL_TS, &ts[..m]).await {
             self.replace_unlinked(paths::ACL_TS, &ts[..m]).await?;
+        }
+        let mut mk = [0u8; ACL_MARKS_FILE_MAX];
+        let k = acl
+            .save_marks(&mut mk, trailer, &mut filter)
+            .map_err(|_| StoreError::NoSpace)?;
+        if !file_equals(&mut self.storage, paths::ACL_MARKS, &mk[..k]).await {
+            self.replace_unlinked(paths::ACL_MARKS, &mk[..k]).await?;
         }
         Ok(())
     }
@@ -1235,7 +1289,7 @@ impl<S: Storage> ServerStore<S> {
     ///
     /// A device error.
     pub async fn remove_acl(&mut self) -> Result<(), StoreError> {
-        for path in [paths::ACL_TS, paths::ACL] {
+        for path in [paths::ACL_MARKS, paths::ACL_TS, paths::ACL] {
             match self.storage.remove(path).await {
                 Ok(()) | Err(StoreError::NotFound) => {}
                 Err(e) => return Err(e),
@@ -2109,9 +2163,61 @@ mod tests {
             8,
             "no timestamps to keep: header and checksum"
         );
-        // Removing the ACL removes the sidecar with it.
+        // Removing the ACL removes the sidecars with it.
         block_on(s.remove_acl()).unwrap();
         assert_eq!(s.storage().get(paths::ACL_TS), None);
+        assert_eq!(s.storage().get(paths::ACL_MARKS), None);
+    }
+
+    #[test]
+    fn acl_marks_sidecar_carries_the_other_marks_and_the_role_trailer() {
+        let me = id(1);
+        let mut s = server();
+        let mut acl = ClientAcl::new();
+        let c = acl.put_client(id(2).identity(), 3).unwrap();
+        c.permissions = 3;
+        c.last_timestamp = 100;
+        c.last_req_timestamp = 200;
+        c.last_blank_timestamp = 150;
+        c.last_reply_hash = 300;
+        block_on(s.save_acl_with(&acl, |_| true, b"echo")).unwrap();
+        // The timestamp sidecar keeps its older format.
+        assert_eq!(&s.storage().get(paths::ACL_TS).unwrap()[..4], b"EMT1");
+        let mut back = ClientAcl::new();
+        let mut t = [0u8; 16];
+        assert_eq!(
+            block_on(s.load_acl_with(&mut back, &me, &mut t)),
+            Ok((1, Some(4)))
+        );
+        assert_eq!(&t[..4], b"echo");
+        let b = back.get_by_idx(0).unwrap();
+        assert_eq!(
+            (
+                b.last_timestamp,
+                b.last_req_timestamp,
+                b.last_blank_timestamp,
+                b.last_reply_hash
+            ),
+            (100, 200, 150, 300)
+        );
+        // No marks file: the request mark starts at the timestamp sidecar's mark.
+        block_on(crate::storage::Storage::remove(
+            s.storage(),
+            paths::ACL_MARKS,
+        ))
+        .unwrap();
+        let mut back = ClientAcl::new();
+        assert_eq!(
+            block_on(s.load_acl_with(&mut back, &me, &mut t)),
+            Ok((1, None))
+        );
+        assert_eq!(back.get_by_idx(0).unwrap().last_req_timestamp, 100);
+        // A trailer longer than the caller's buffer is not handed back.
+        block_on(s.save_acl_with(&acl, |_| true, &[7; 20])).unwrap();
+        assert_eq!(
+            block_on(s.load_acl_with(&mut ClientAcl::new(), &me, &mut t)),
+            Ok((1, None))
+        );
     }
 
     #[test]

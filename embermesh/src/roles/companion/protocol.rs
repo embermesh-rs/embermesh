@@ -34,7 +34,9 @@ use crate::cli::offgrid::{
     OFFGRID_FREQ_RANGES, is_offgrid_freq_khz, offgrid_active, offgrid_freq_edited,
 };
 use crate::effects::{Effects, RebootKind, SaveMask};
-use crate::prefs::{RADIO_BW_MIN_KHZ, RADIO_FREQ_MAX_MHZ, RADIO_FREQ_MIN_MHZ, clamp_gps_interval};
+use crate::prefs::{
+    AIRTIME_FACTOR_MAX, RADIO_FREQ_MAX_MHZ, RADIO_FREQ_MIN_MHZ, clamp_gps_interval, radio_bw_valid,
+};
 use crate::role::Sys;
 
 fn le32(d: &[u8], at: usize) -> u32 {
@@ -196,7 +198,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 }
             }
             CMD_SET_TUNING_PARAMS => {
-                if d.len() < 9 {
+                // The same airtime-factor range as `set af`: a larger factor would not survive
+                // a reload (the loader clamps it to 9).
+                if d.len() < 9 || le32(d, 5) as f32 / 1000.0 > AIRTIME_FACTOR_MAX {
                     self.h().err(ERR_CODE_ILLEGAL_ARG);
                 } else {
                     let p = &mut self.h().prefs;
@@ -771,7 +775,8 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
 
     fn cmd_add_update_contact(&mut self, d: &[u8], sys: &mut Sys<'_>) {
         const MIN: usize = 1 + PUB_KEY_SIZE + 3 + MAX_PATH_SIZE + 32 + 4;
-        if d.len() < MIN {
+        // A small-order key (the all-zero one among them) gives an all-zero ECDH secret.
+        if d.len() < MIN || Identity::new(key_at(d, 1)).is_small_order() {
             self.h().err(ERR_CODE_ILLEGAL_ARG);
             return;
         }
@@ -803,6 +808,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 .tables()
                 .lookup_contact_by_pub_key(&c.id.pub_key, PUB_KEY_SIZE)
             {
+                // The stored advert timestamp is the replay guard of adverts: the app may raise
+                // it, never lower it.
+                c.last_advert_timestamp = c.last_advert_timestamp.max(e.last_advert_timestamp);
                 *e = c;
                 true
             } else if !h.contacts_room(x.tables().num_contacts()) {
@@ -1049,14 +1057,16 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         let bw = le32(d, 5); // Hz
         let (sf, cr) = (d[9], d[10]);
         let repeat = d.get(11).copied().unwrap_or(0);
-        let bw_max = self.cfg.get().build.bw_max_khz;
+        let (bw_max, lr2021) = {
+            let b = &self.cfg.get().build;
+            (b.bw_max_khz, b.radio_lr2021)
+        };
         let h = self.h();
         if repeat != 0 && !is_offgrid_freq_khz(freq) {
             h.err(ERR_CODE_ILLEGAL_ARG);
         } else if freq >= (RADIO_FREQ_MIN_MHZ * 1000.0) as u32
             && freq <= (RADIO_FREQ_MAX_MHZ * 1000.0) as u32
-            && bw >= (RADIO_BW_MIN_KHZ * 1000.0) as u32
-            && bw <= (bw_max * 1000.0) as u32
+            && radio_bw_valid(bw as f32 / 1000.0, bw_max, lr2021)
             && (5..=12).contains(&sf)
             && (5..=8).contains(&cr)
         {
@@ -1165,7 +1175,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
     }
 
     fn cmd_send_anon_req(&mut self, d: &[u8], sys: &mut Sys<'_>) {
-        if d.len() < 1 + PUB_KEY_SIZE + 1 {
+        // A small-order key: an all-zero ECDH secret, and the all-zero key would take an anon
+        // slot.
+        if d.len() < 1 + PUB_KEY_SIZE + 1 || Identity::new(key_at(d, 1)).is_small_order() {
             self.h().err(ERR_CODE_ILLEGAL_ARG);
             return;
         }

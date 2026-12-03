@@ -106,6 +106,10 @@ pub struct ModemConfig {
     pub cr: u8,
 }
 
+/// Longest `tempradio` timeout, minutes (ZephCore `ZC_TEMPRADIO_MAX_MINS`). In milliseconds it
+/// stays under half the wrapping 32-bit clock (2.1e9 < 2^31), so the revert deadline is sound.
+pub const TEMPRADIO_MAX_MINS: u32 = 35_000;
+
 /// A radio change the performer applies.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RadioChange {
@@ -115,7 +119,7 @@ pub enum RadioChange {
     Temporary {
         /// The temporary preset.
         config: ModemConfig,
-        /// Minutes until the saved preset returns (always above 0).
+        /// Minutes until the saved preset returns, 1 to [`TEMPRADIO_MAX_MINS`].
         timeout_mins: u32,
     },
     /// `set radio` / `set freq`: the prefs hold the new preset for the next boot, and the radio

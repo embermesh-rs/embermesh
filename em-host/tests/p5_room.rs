@@ -165,12 +165,18 @@ fn r1_logins_wrong_password_blank_password_and_replay() {
         w.sim.cli(w.room, "set allow.read.only off").expect("cli");
 
         // Blank password: a known client reuses its entry (keeps admin), a stranger gets nothing.
-        let r = w.login(&a, 100, 0, b"");
+        // At or below the client's mark it is a replay and gets no reply.
+        assert!(w.login(&a, 100, 0, b"").is_empty());
+        let r = w.login(&a, 101, 0, b"");
         assert_eq!(r.len(), 1);
         assert_eq!((r[0].1[6], r[0].1[7]), (1, PERM_ACL_ADMIN));
         assert!(w.login(&u, 1, 0, b"").is_empty());
         assert!(w.entry(&u).is_none());
 
+        // The stranger's blank login was the fourth wrong password: the limit holds every
+        // password for 180 s. Let the window pass.
+        assert!(w.login(&b, 102, 0, b"club").is_empty(), "limit spent");
+        w.run(181_000);
         // Replay: the timestamp must be newer than the last login's.
         for ts in [100, 99] {
             assert!(w.login(&b, ts, 0, b"club").is_empty(), "ts {ts}");

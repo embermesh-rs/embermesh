@@ -606,12 +606,21 @@ fn allow_read_only_makes_a_guest_who_is_never_saved() {
 fn blank_password_needs_a_known_client() {
     let (mut r, a) = room_with_admin();
     let rep = r.rep();
-    // Known: reuses the entry, no replay check, no new permissions.
+    // Known: reuses the entry, no new permissions. At or below the mark (the login at 100) it
+    // is a replay and gets no reply.
+    for ts in [100, 99] {
+        let t = r.t;
+        r.send(&a.login(&rep, ts, 0, b"", ROUTE_TYPE_DIRECT), 400);
+        assert!(r.replies_to(&a, t).is_empty(), "blank re-login at {ts}");
+    }
     let t = r.t;
-    r.send(&a.login(&rep, 100, 0, b"", ROUTE_TYPE_DIRECT), 400);
+    r.send(&a.login(&rep, 101, 0, b"", ROUTE_TYPE_DIRECT), 400);
     let got = r.replies_to(&a, t);
     assert_eq!(got.len(), 1);
     assert_eq!((got[0].1[6], got[0].1[7]), (1, PERM_ACL_ADMIN));
+    // It proves no password: the login and CLI mark stays, the request mark moves.
+    let e = r.handler().acl().get_client(&a.pubk()).unwrap();
+    assert_eq!((e.last_timestamp, e.last_req_timestamp), (100, 101));
     // Unknown: no reply, no entry.
     let u = Client::new(50);
     let t = r.t;
@@ -662,30 +671,35 @@ fn flood_login_forgets_the_path_and_answers_with_a_path_return() {
 }
 
 #[test]
-fn failed_logins_count_over_the_limit_without_blocking() {
-    let mut r = Room::new(1);
-    r.run(2);
+fn failed_logins_over_the_limit_block_every_password_until_the_window_ends() {
+    let (mut r, member) = room_with_admin();
     let rep = r.rep();
-    for i in 0..6u32 {
+    for i in 0..4u32 {
         let c = Client::new(60 + i as u8);
         r.send(&c.login(&rep, 5, 0, b"nope", ROUTE_TYPE_DIRECT), 20);
     }
-    // 4 per 180 s are allowed; the fifth and sixth are over.
-    assert_eq!(r.handler().login_rate_limited(), 2);
-    // ZephCore only logs them: the right password still works.
-    let a = Client::new(10);
+    // 4 wrong passwords per 180 s spend the limit; nothing is over it yet.
+    assert_eq!(r.handler().login_rate_limited(), 0);
+    // Now no password is compared, the right one included.
+    let a = Client::new(11);
     let t = r.t;
-    login(&mut r, &a, 100, 0, PW);
-    assert_eq!(r.replies_to(&a, t).len(), 1);
-    // The window rolls over after 180 s of wall clock.
+    r.send(&a.login(&rep, 100, 0, PW, ROUTE_TYPE_DIRECT), 400);
+    assert!(r.replies_to(&a, t).is_empty(), "blocked");
+    assert!(r.handler().acl().get_client(&a.pubk()).is_none());
+    assert_eq!(r.handler().login_rate_limited(), 1);
+    // A known client's blank re-login is no password check: it still gets in.
+    let t = r.t;
+    r.send(&member.login(&rep, 150, 0, b"", ROUTE_TYPE_DIRECT), 400);
+    assert_eq!(r.replies_to(&member, t).len(), 1);
+    // The window rolls over after 180 s of wall clock: the right password works again.
     r.rig.rtc.0 += 181;
-    let c = Client::new(70);
-    r.send(&c.login(&rep, 5, 0, b"nope", ROUTE_TYPE_DIRECT), 20);
-    assert_eq!(r.handler().login_rate_limited(), 2);
+    let t = r.t;
+    r.send(&a.login(&rep, 101, 0, PW, ROUTE_TYPE_DIRECT), 400);
+    assert_eq!(r.replies_to(&a, t).len(), 1);
 }
 
 #[test]
-fn a_clock_step_forgets_the_failed_login_window_and_moves_last_activity() {
+fn a_clock_step_moves_the_failed_login_window_and_last_activity() {
     let (mut r, a) = room_with_admin();
     let rep = r.rep();
     for i in 0..5u32 {
@@ -711,7 +725,8 @@ fn a_clock_step_forgets_the_failed_login_window_and_moves_last_activity() {
         let c = Client::new(90 + i as u8);
         r.send(&c.login(&rep, 5, 0, b"nope", ROUTE_TYPE_DIRECT), 20);
     }
-    assert_eq!(r.handler().login_rate_limited(), 1, "window was reset");
+    // The window moved with the clock: still spent, so all four were refused unchecked.
+    assert_eq!(r.handler().login_rate_limited(), 5, "window moved");
     // A step below zero clamps to 1; an unset activity stays unset.
     r.handler().shift_clock_bookkeeping(-4_000_000_000);
     assert_eq!(
@@ -1332,10 +1347,10 @@ fn owner_info_and_replay_window_for_requests() {
     let text = core::str::from_utf8(&d[4..end]).unwrap();
     assert!(text.starts_with("1.18.2-zephcore\nRoom-"), "{text:?}");
     assert!(text.ends_with('\n'), "empty owner info: {text:?}");
-    // The same timestamp is a replay now (`ts > last`, as the sensor), and so is an older one.
+    // The same timestamp is accepted (ZephCore: only an older one is a replay).
     let t = r.t;
     r.send(&a.req_via(&rep, 300, &[0x07, 1], ROUTE_TYPE_FLOOD), 800);
-    assert!(r.replies_to(&a, t).is_empty());
+    assert!(!r.replies_to(&a, t).is_empty());
     let t = r.t;
     r.send(&a.req(&rep, 299, &[0x07, 1]), 800);
     assert!(r.replies_to(&a, t).is_empty());
@@ -1601,7 +1616,11 @@ fn a_recorded_admin_request_is_refused_after_a_reboot() {
     login(&mut r, &a, T0_RTC - 100, 0, PW);
     assert!(answered(&mut r, &a, T0_RTC - 50));
     let mut r2 = reboot(r, EPOCH_OK);
-    assert!(!answered(&mut r2, &a, T0_RTC - 50), "replayed request");
+    // As ZephCore, the newest request's own timestamp is accepted again; an older one is not.
+    assert!(
+        !answered(&mut r2, &a, T0_RTC - 51),
+        "replayed older request"
+    );
     assert!(!answered(&mut r2, &a, T0_RTC - 90));
     assert!(answered(&mut r2, &a, T0_RTC - 49), "a newer command works");
 }
@@ -1651,7 +1670,7 @@ fn room_clock_floor_needs_a_trusted_rtc() {
 }
 
 #[test]
-fn requests_and_keep_alives_need_a_strictly_newer_timestamp() {
+fn requests_and_keep_alives_need_a_timestamp_not_older_than_the_last() {
     let (mut r, a) = room_with_admin(); // last timestamp 100
     let rep = r.rep();
     // A keep-alive (type 2) with `forceSince`: the replay moves nothing, a newer one does.
@@ -1660,17 +1679,6 @@ fn requests_and_keep_alives_need_a_strictly_newer_timestamp() {
         body.extend_from_slice(&since.to_le_bytes());
         a.req(&rep, ts, &body)
     };
-    r.send(&keep(100, 777), 300);
-    assert_eq!(
-        r.handler()
-            .acl()
-            .get_client(&a.pubk())
-            .unwrap()
-            .extra
-            .room
-            .sync_since,
-        0
-    );
     r.send(&keep(99, 777), 300);
     assert_eq!(
         r.handler()
@@ -1684,12 +1692,26 @@ fn requests_and_keep_alives_need_a_strictly_newer_timestamp() {
     );
     r.send(&keep(101, 777), 300);
     let e = r.handler().acl().get_client(&a.pubk()).unwrap();
-    assert_eq!((e.extra.room.sync_since, e.last_timestamp), (777, 101));
-    // Back-to-back requests with increasing timestamps keep working (the window advances
-    // on arrival).
+    // A keep-alive moves the request mark only.
+    assert_eq!(
+        (
+            e.extra.room.sync_since,
+            e.last_req_timestamp,
+            e.last_timestamp
+        ),
+        (777, 101, 100)
+    );
+    // Back-to-back requests keep working (the mark advances on arrival); the same timestamp
+    // is accepted (ZephCore), an older one is not.
     assert!(answered(&mut r, &a, 102));
     assert!(answered(&mut r, &a, 103));
-    assert!(!answered(&mut r, &a, 103));
+    // (Another request body: the same packet again would be a seen duplicate.)
+    let t = r.t;
+    r.send(&a.req(&rep, 103, &[0x07, 1]), 800);
+    assert!(!r.replies_to(&a, t).is_empty(), "same timestamp");
+    let t = r.t;
+    r.send(&a.req(&rep, 102, &[0x07, 2]), 800);
+    assert!(r.replies_to(&a, t).is_empty(), "older");
 }
 
 /// An open room whose table is full of the given roles, 32 entries (none logged in).
@@ -1800,4 +1822,122 @@ fn gps_fix_sets_the_clock_anchor_and_live_position() {
     let t = r.t;
     let floor = r.handler().anchor.floor(1_795_000_000, t);
     assert_eq!(floor, 1_795_000_000 - meshcore::acl::REPLAY_WINDOW_SECS);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Role escalation, request marks, reflected replies, padding
+// ---------------------------------------------------------------------------------------------
+
+fn perms_of(r: &mut Room, c: &Client) -> u8 {
+    r.handler().acl().get_client(&c.pubk()).unwrap().permissions
+}
+
+#[test]
+fn a_login_never_lowers_a_role() {
+    let (mut r, a) = room_with_admin();
+    set_guest_password(&mut r, "club");
+    r.handler().prefs.allow_read_only = 1;
+    // An admin who mistypes the password under allow.read.only stays admin.
+    login(&mut r, &a, 101, 0, b"typo");
+    assert_eq!(perms_of(&mut r, &a), PERM_ACL_ADMIN);
+    // An admin who uses the room password stays admin, and the reply says so.
+    let rep = r.rep();
+    let t = r.t;
+    r.send(&a.login(&rep, 102, 0, b"club", ROUTE_TYPE_DIRECT), 400);
+    let got = r.replies_to(&a, t);
+    assert_eq!(got.len(), 1);
+    assert_eq!((got[0].1[6], got[0].1[7]), (1, PERM_ACL_ADMIN));
+    assert_eq!(perms_of(&mut r, &a), PERM_ACL_ADMIN);
+    // A member who logs in under allow.read.only with a wrong password stays read-write; the
+    // admin password escalates them.
+    let b = Client::new(20);
+    login(&mut r, &b, 100, 0, b"club");
+    assert_eq!(perms_of(&mut r, &b), PERM_ACL_READ_WRITE);
+    login(&mut r, &b, 101, 0, b"wrong");
+    assert_eq!(perms_of(&mut r, &b), PERM_ACL_READ_WRITE);
+    login(&mut r, &b, 102, 0, PW);
+    assert_eq!(perms_of(&mut r, &b), PERM_ACL_ADMIN);
+}
+
+#[test]
+fn a_forged_request_does_not_lock_a_member_out_of_posts_or_login() {
+    let (mut r, a) = room_with_admin();
+    let rep = r.rep();
+    assert!(answered(&mut r, &a, u32::MAX - 3));
+    let e = r.handler().acl().get_client(&a.pubk()).unwrap().clone();
+    assert_eq!(
+        (e.last_timestamp, e.last_req_timestamp),
+        (100, u32::MAX - 3)
+    );
+    // CLI still runs.
+    let t = r.t;
+    r.send(&a.txt(&rep, 101, TXT_TYPE_CLI_DATA, "ver"), 1_500);
+    assert_eq!(r.replies_to(&a, t).len(), 1);
+    // A login clears the forged request mark.
+    login(&mut r, &a, 102, 0, PW);
+    assert!(answered(&mut r, &a, 103));
+}
+
+#[test]
+fn a_keep_alive_must_be_nine_bytes_then_zero_padding() {
+    let (mut r, a) = room_with_admin();
+    let rep = r.rep();
+    let mut body = vec![0x02u8]; // REQ_TYPE_KEEP_ALIVE
+    body.extend_from_slice(&777u32.to_le_bytes());
+    body.extend_from_slice(&[0, 0, 3]); // garbage after the 9 bytes
+    r.send(&a.req(&rep, 101, &body), 300);
+    let e = r.handler().acl().get_client(&a.pubk()).unwrap().clone();
+    assert_eq!((e.extra.room.sync_since, e.last_req_timestamp), (0, 100));
+}
+
+#[test]
+fn a_reflected_room_cli_reply_is_refused() {
+    let (mut r, a) = room_with_admin();
+    let rep = r.rep();
+    let t = r.t;
+    r.send(
+        &a.txt(&rep, 101, TXT_TYPE_CLI_DATA, "password newpw1"),
+        1_500,
+    );
+    let got = r.replies_to(&a, t);
+    assert_eq!(got.len(), 1);
+    let d = got[0].1.clone();
+    let n = 5 + meshcore::txt::c_str(&d[5..]).len();
+    assert_eq!(&d[5..n], b"password now: newpw1");
+    let t = r.t;
+    r.send(
+        &a.datagram(&rep, PAYLOAD_TYPE_TXT_MSG, &d[..n], ROUTE_TYPE_DIRECT),
+        1_500,
+    );
+    assert!(r.replies_to(&a, t).is_empty());
+    assert_eq!(
+        crate::prefs::cstr_bytes(&r.handler().prefs.password),
+        b"newpw1"
+    );
+}
+
+#[test]
+fn a_post_with_garbage_after_its_text_is_dropped() {
+    let (mut r, _a, b) = room_with_two();
+    let rep = r.rep();
+    let mut plain = 200u32.to_le_bytes().to_vec();
+    plain.push(TXT_TYPE_PLAIN << 2);
+    plain.extend_from_slice(b"hi\0\x01\x02");
+    let before = r.handler().num_posted();
+    let t = r.t;
+    r.send(
+        &b.datagram(&rep, PAYLOAD_TYPE_TXT_MSG, &plain, ROUTE_TYPE_DIRECT),
+        1_000,
+    );
+    assert!(r.acks_since(t).is_empty(), "no ACK");
+    assert_eq!(r.handler().num_posted(), before);
+    // The attempt number and padding hint are allowed after a post's NUL.
+    let mut plain = 201u32.to_le_bytes().to_vec();
+    plain.push(TXT_TYPE_PLAIN << 2);
+    plain.extend_from_slice(b"hi\0\x05\x5A");
+    r.send(
+        &b.datagram(&rep, PAYLOAD_TYPE_TXT_MSG, &plain, ROUTE_TYPE_DIRECT),
+        1_000,
+    );
+    assert_eq!(r.handler().num_posted(), before + 1);
 }

@@ -65,8 +65,8 @@ const INITIAL_ADVERT_DELAY_MS: u32 = 10_000;
 const INITIAL_ADVERT_SEND_DELAY_MS: u32 = 500;
 /// `tempradio` is applied after this, so the CLI reply can leave first.
 const TEMP_RADIO_DELAY_MS: u32 = 2000;
-/// Longest `tempradio` timeout the wrapping ms clock can hold, in minutes.
-const MAX_TEMP_RADIO_MINS: u32 = 30_000;
+/// Longest `tempradio` timeout, in minutes (the CLI refuses a longer one).
+const MAX_TEMP_RADIO_MINS: u32 = crate::effects::TEMPRADIO_MAX_MINS;
 
 /// A sensor.
 #[derive(Debug)]
@@ -478,7 +478,15 @@ impl<R: Radio, S: Storage> BootInPlace<S> for SensorRole<R> {
         boot_tx_guard(&mut store, &load, &mut self.tx, &mut *sys.console).await;
 
         warn_default_password(&handler.prefs, &mut *sys.console);
-        store.load_acl(&mut handler.acl, &id).await?;
+        // The reply-echo guard is saved with the ACL, so a reboot does not forget the replies.
+        let mut echo = [0u8; crate::roles::server::ReplyEchoGuard::BYTES];
+        if let (_, Some(n)) = store
+            .load_acl_with(&mut handler.acl, &id, &mut echo)
+            .await?
+            && let Some(g) = crate::roles::server::ReplyEchoGuard::from_bytes(&echo[..n])
+        {
+            handler.reply_echo = g;
+        }
         match store.load_regions(&mut handler.regions.map).await {
             Ok(_) | Err(StoreError::Corrupt) => {}
             Err(e) => return Err(e),
@@ -644,7 +652,12 @@ impl<R: Radio, S: Storage> Persist<S> for SensorRole<R> {
         }
         if acl_wanted {
             // Every client is saved, with no filter (upstream `acl.save`).
-            note(SaveMask::ACL, store.save_acl(&h.acl, |_| true).await);
+            note(
+                SaveMask::ACL,
+                store
+                    .save_acl_with(&h.acl, |_| true, &h.reply_echo.to_bytes())
+                    .await,
+            );
         }
         if mask.contains(SaveMask::REGIONS) {
             note(SaveMask::REGIONS, store.save_regions(&h.regions.map).await);

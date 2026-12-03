@@ -180,6 +180,8 @@ pub(crate) fn status_facts<R: Radio>(
         tx_air_secs: d.total_air_ms / 1000,
         rx_air_secs: d.rx_air_ms / 1000,
         recv_errors: radio.stats().recv_errors,
+        packets_recv: radio.stats().recv,
+        packets_sent: radio.stats().sent,
         epoch: wall,
     }
 }

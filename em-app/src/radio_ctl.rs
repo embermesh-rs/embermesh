@@ -4,6 +4,7 @@ use em_radio::cad::CadConfig;
 use em_radio::timing::preamble_len_for_sf;
 use em_radio::{LoraChipKind, LoraHwCaps, RadioControl};
 use embermesh::effects::ModemConfig;
+use embermesh::prefs::lora_bw_hz;
 use embermesh::radio_ctl::{CadPrefs, CadVisit, RadioCtl};
 use embermesh::tx_guard::TxGate;
 
@@ -14,9 +15,11 @@ pub const SYNC_WORD: u8 = 0x12;
 /// MeshCore never asks).
 const MIN_POWER_DBM: i8 = -9;
 
-/// Converts the roles' radio requests to the driver's units: `freq_hz = round(MHz * 1e6)`,
-/// `bw_hz = round(kHz * 1e3)`, power clamped to the board's maximum, sync word 0x12, preamble
-/// from the spreading factor.
+/// Converts the roles' radio requests to the driver's units: `freq_hz = round(MHz * 1e6)`; the
+/// bandwidth is the LoRa bandwidth its whole-kHz part names, as ZephCore's `bw_khz_to_enum`
+/// (`7.8` is the chip's 7 812 Hz, `62.5` is 62 500 Hz; see [`lora_bw_hz`]), else
+/// `round(kHz * 1e3)`, which the chip then refuses; power clamped to the board's maximum, sync
+/// word 0x12, preamble from the spreading factor.
 #[derive(Debug)]
 pub struct RadioCtlAdapter {
     ctl: RadioControl,
@@ -56,7 +59,7 @@ impl RadioCtlAdapter {
     fn driver_config(cfg: &ModemConfig, dbm: i8) -> em_radio::ModemConfig {
         em_radio::ModemConfig {
             freq_hz: to_hz(cfg.freq_mhz, 1e6),
-            bw_hz: to_hz(cfg.bw_khz, 1e3),
+            bw_hz: lora_bw_hz(cfg.bw_khz).unwrap_or_else(|| to_hz(cfg.bw_khz, 1e3)),
             sf: cfg.sf,
             cr: cfg.cr,
             tx_power_dbm: dbm,
@@ -255,6 +258,36 @@ mod tests {
             RadioCtlAdapter::driver_config(&mc(869.5, 125.0, 11, 8), 0).preamble_len,
             16
         );
+    }
+
+    /// The narrow bandwidths as typed on the CLI or in the app reach the chip as its own
+    /// values (the entries of the drivers' bandwidth tables), as ZephCore's `bw_khz_to_enum`.
+    #[test]
+    fn typed_bandwidths_map_to_the_chip_values() {
+        for (khz, hz) in [
+            (7.8, 7_812),
+            (7.81, 7_812),
+            (10.4, 10_417),
+            (15.6, 15_625),
+            (20.8, 20_833),
+            (31.25, 31_250),
+            (41.7, 41_667),
+            (62.5, 62_500),
+            (125.0, 125_000),
+            (250.0, 250_000),
+            (500.0, 500_000),
+        ] {
+            let c = RadioCtlAdapter::driver_config(&mc(869.5, khz, 8, 5), 14);
+            assert_eq!(c.bw_hz, hz, "{khz} kHz");
+        }
+        // The wide LR2021 bandwidths under both names.
+        for (khz, hz) in [(200.0, 203_000), (203.0, 203_000), (812.0, 812_000)] {
+            let c = RadioCtlAdapter::driver_config(&mc(2400.0, khz, 8, 5), 10);
+            assert_eq!(c.bw_hz, hz, "{khz} kHz");
+        }
+        // A value that names no bandwidth is passed on exactly, for the chip to refuse.
+        let c = RadioCtlAdapter::driver_config(&mc(869.5, 100.0, 8, 5), 14);
+        assert_eq!(c.bw_hz, 100_000);
     }
 
     #[test]

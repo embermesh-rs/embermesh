@@ -805,7 +805,7 @@ fn password_and_setperm() {
     // An empty or blank admin password is refused and the old one kept.
     for c in ["password ", "password    "] {
         let (r, fx) = run(&mut m, c, 0);
-        assert_eq!(r, "Err - password cannot be empty");
+        assert_eq!(r, "Error: empty admin password");
         assert!(fx.save.is_empty());
     }
     eq(&mut m, "password  x", "password now:  x");
@@ -1042,18 +1042,25 @@ fn stats_and_log() {
 #[test]
 fn gps_commands() {
     let mut m = Mock::repeater();
-    eq(&mut m, "gps", "Can't find GPS");
-    eq(&mut m, "gps on", "gps toggle not found");
-    eq(&mut m, "gps sync", "gps provider not found");
-    eq(&mut m, "gps diag", "gps provider not found");
+    m.prefs.gps_interval = 300;
+    // MeshCore 1.18's forms (ZephCore 1.18.3).
+    eq(&mut m, "gps", "Error, gps provider not found");
+    eq(&mut m, "gps fix", "Error, gps provider not found");
+    eq(&mut m, "gps on", "Error, gps toggle not found");
+    eq(&mut m, "gps sync", "Error, gps provider not found");
+    eq(&mut m, "gps diag", "Error, gps provider not found");
+    eq(&mut m, "gps period 5m", "Error, gps provider not found");
     eq(&mut m, "get gps", "> not found");
     m.gps_detected = true;
     m.sensors = std::vec![("gps".to_string(), "0".to_string())];
-    eq(&mut m, "gps", "off");
-    eq(&mut m, "gps sync", "gps is off");
+    eq(&mut m, "gps", "> off, periodic (300s)");
+    eq(&mut m, "gps sync", "Error, gps is off");
     eq(&mut m, "get gps", "> off");
+    // `gps once` is not ported, and never taken for `gps on`.
+    eq(&mut m, "gps once", "Unknown command");
+    assert_eq!(m.sensors[0].1, "0");
     let (r, fx) = run(&mut m, "gps on", 0);
-    assert_eq!(r, "ok");
+    assert_eq!(r, "OK");
     assert!(saved(&fx) && m.prefs.gps_enabled == 1);
     assert_eq!(m.sensors[0].1, "1");
     m.gps_on = true;
@@ -1062,9 +1069,37 @@ fn gps_commands() {
         satellites: 7,
         last_fix_age_s: 30,
         next_search_s: 0,
+        acquiring_s: 0,
+        fix_live: false,
         position_ndeg: Some((47_500_000_000, -122_250_000_000)),
     });
-    eq(&mut m, "gps", "on, active, fix, 7 sats"); // CC:675
+    eq(
+        &mut m,
+        "gps",
+        "> on, active, 7 sats 30s ago, periodic (300s)",
+    );
+    eq(
+        &mut m,
+        "gps fix",
+        "> Fix 30s ago (7 sat), acq 0s: 47.500000, -122.250000",
+    );
+    // Live: the receiver says the fix is at most 2000 ms old while acquiring.
+    m.gps.as_mut().unwrap().last_fix_age_s = 1;
+    m.gps.as_mut().unwrap().acquiring_s = 75;
+    m.gps.as_mut().unwrap().fix_live = true;
+    eq(&mut m, "gps fix", "> Fix (7 sat): 47.500000, -122.250000");
+    // One second old by the seconds count but older than 2000 ms: not live.
+    m.gps.as_mut().unwrap().fix_live = false;
+    eq(
+        &mut m,
+        "gps fix",
+        "> Fix 1s ago (7 sat), acq 1m: 47.500000, -122.250000",
+    );
+    // A position without a validated fix (no fix age) is no fix.
+    m.gps.as_mut().unwrap().last_fix_age_s = u32::MAX;
+    eq(&mut m, "gps fix", "> No fix, acq 1m");
+    eq(&mut m, "gps", "> on, active, no fix, periodic (300s)");
+    m.gps.as_mut().unwrap().last_fix_age_s = 30;
     eq(
         &mut m,
         "get gps",
@@ -1075,9 +1110,20 @@ fn gps_commands() {
         satellites: 0,
         last_fix_age_s: 0,
         next_search_s: 3600,
+        acquiring_s: 0,
+        fix_live: false,
         position_ndeg: None,
     });
-    eq(&mut m, "gps", "on, standby, no fix, 0 sats");
+    eq(&mut m, "gps", "> on, waiting, no fix, periodic (300s)");
+    eq(&mut m, "gps fix", "> No fix");
+    m.gps.as_mut().unwrap().last_fix_age_s = 7_300;
+    m.gps.as_mut().unwrap().position_ndeg = Some((1_000_000_000, 2_000_000_000));
+    eq(
+        &mut m,
+        "gps fix",
+        "> Fix 2h ago (0 sat): 1.000000, 2.000000",
+    );
+    m.gps.as_mut().unwrap().position_ndeg = None;
     eq(
         &mut m,
         "get gps",
@@ -1085,21 +1131,49 @@ fn gps_commands() {
     );
     m.gps.as_mut().unwrap().next_search_s = 0;
     eq(&mut m, "get gps", "> on state=standby sats=0 no fix");
-    eq(&mut m, "gps diag", "req:1 en:1 ok:5");
+    eq(&mut m, "gps diag", "> req:1 en:1 ok:5");
     eq(&mut m, "get gps diag", "> diag=on cfg=uart");
-    eq(&mut m, "gps sync", "ok");
-    eq(&mut m, "gps off", "ok");
+    eq(&mut m, "gps sync", "OK");
+    // `gps period`: the duty interval of `set gps duty`.
+    eq(&mut m, "gps period", "> 300");
+    let (r, fx) = run(&mut m, "gps period 2h", 0);
+    assert_eq!(r, "OK");
+    assert!(saved(&fx) && m.prefs.gps_interval == 7200 && m.prefs.gps_enabled == 1);
+    eq(&mut m, "gps period", "> 7200");
+    eq(&mut m, "gps period 0", "OK");
+    eq(&mut m, "gps period", "> 0 (continuous)");
+    for bad in [
+        "gps period x",
+        "gps period 5w",
+        "gps period -1",
+        "gps period 1.5",
+    ] {
+        eq(&mut m, bad, "Error, invalid gps period");
+    }
+    m.gps.as_mut().unwrap().state = GpsState::Acquiring;
+    m.gps.as_mut().unwrap().acquiring_s = 20;
+    eq(&mut m, "gps", "> on, active, no fix, continuous");
+    eq(&mut m, "gps fix", "> No fix, acq 20s");
+    eq(&mut m, "gps period 300", "OK");
+    eq(&mut m, "gps off", "OK");
     assert_eq!(m.prefs.gps_enabled, 0);
-    eq(&mut m, "gps setloc", "ok");
+    eq(&mut m, "gps setloc", "OK");
     assert_eq!((m.prefs.node_lat, m.prefs.node_lon), (47.5, -122.25));
     eq(&mut m, "gps advert", "> prefs"); // the repeater default is ADVERT_LOC_PREFS
-    eq(&mut m, "gps advert none", "ok");
+    eq(&mut m, "get advert.loc", "> prefs");
+    eq(&mut m, "gps advert none", "OK");
     eq(&mut m, "gps advert", "> none");
-    eq(&mut m, "gps advert share", "ok");
+    eq(&mut m, "gps advert share", "OK");
     eq(&mut m, "gps advert", "> share");
-    eq(&mut m, "gps advert prefs", "ok");
-    eq(&mut m, "gps advert bogus", "error");
-    eq(&mut m, "gps advert ", "error");
+    eq(&mut m, "gps advert prefs", "OK");
+    eq(&mut m, "gps advert bogus", "Error, invalid policy");
+    eq(&mut m, "gps advert ", "Error, invalid policy");
+    // `get/set advert.loc` is the same setting.
+    eq(&mut m, "set advert.loc share", "OK");
+    eq(&mut m, "gps advert", "> share");
+    eq(&mut m, "get advert.loc", "> share");
+    eq(&mut m, "set advert.loc bogus", "Error, invalid policy");
+    eq(&mut m, "set advert.loc prefs", "OK");
     // set gps ...
     eq(
         &mut m,
@@ -1267,11 +1341,15 @@ fn set_radio_commands() {
         "set radio 915,600,9,6",
         "set radio 915,250,9,9",
         "set radio 915,250,9",
+        // In range but no LoRa bandwidth.
+        "set radio 915,100,9,6",
+        "set radio 915,42,9,6",
+        "set radio 915,6.9,9,6",
     ] {
         eq(
             &mut m,
             bad,
-            "Error: freq 150-2500, bw 7-500, sf 5-12, cr 5-8, or default",
+            "Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default",
         );
     }
     eq(&mut m, "set radio", "unknown config: radio"); // no argument: the `radio ` prefix needs its space
@@ -1424,8 +1502,27 @@ fn tempradio() {
             timeout_mins: 30
         })
     );
-    let err = "Error: freq 150-2500, bw 7-500, sf 5-12, cr 5-8, timeout>0";
+    let err = "Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, timeout 1-35000";
+    // The narrow bandwidths as typed, and the longest timeout.
+    for ok in [
+        "tempradio 869.525,7.8,8,5,5",
+        "tempradio 869.525,10.4,8,5,5",
+        "tempradio 869.525,15.6,8,5,5",
+        "tempradio 869.525,20.8,8,5,5",
+        "tempradio 869.525,31.25,8,5,5",
+        "tempradio 869.525,41.7,8,5,5",
+    ] {
+        eq(&mut m, ok, "OK - temp params for 5 mins");
+    }
+    eq(
+        &mut m,
+        "tempradio 869.525,62.5,8,5,35000",
+        "OK - temp params for 35000 mins",
+    );
     for bad in [
+        "tempradio 869.525,125,8,5,35001",
+        "tempradio 869.525,125,8,5,-5",
+        "tempradio 869.525,100,8,5,5",
         "tempradio 869.525,125,8,5,0",
         "tempradio 869.525,125,8,5",
         "tempradio 100,125,8,5,5",
@@ -1435,6 +1532,7 @@ fn tempradio() {
         eq(&mut m, bad, err);
     }
     m.caps.build.bw_max_khz = 1000.0;
+    m.caps.build.radio_lr2021 = true;
     eq(
         &mut m,
         "tempradio 2445,812,8,5,5",
@@ -1443,7 +1541,13 @@ fn tempradio() {
     eq(
         &mut m,
         "tempradio 2445,1200,8,5,5",
-        "Error: freq 150-2500, bw 7-1000, sf 5-12, cr 5-8, timeout>0",
+        "Error: freq 150-2500, bw 7-1000 (a LoRa bandwidth), sf 5-12, cr 5-8, timeout 1-35000",
+    );
+    // An LR2021 starts at 31.25 kHz.
+    eq(
+        &mut m,
+        "tempradio 869.5,7.8,8,5,5",
+        "Error: freq 150-2500, bw 7-1000 (a LoRa bandwidth), sf 5-12, cr 5-8, timeout 1-35000",
     );
     assert!(
         m.prefs.freq < 1000.0,

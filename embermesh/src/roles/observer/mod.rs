@@ -189,14 +189,18 @@ fn modem_of(p: &NodePrefs) -> ModemConfig {
     }
 }
 
-/// The status facts of the observer: it never forwards.
+/// The status facts of the observer: it never forwards. The airtimes are the dispatcher's
+/// (`tx_air_secs` stays 0: the observer never transmits).
 fn status_facts<'a, R: Radio>(
     facts: &'a Facts,
     prefs: &NodePrefs,
-    radio: &R,
+    disp: &Dispatcher<R>,
     uptime_secs: u32,
     wall: u32,
 ) -> StatusFacts<'a> {
+    let radio = disp.radio();
+    let d = disp.stats();
+    let rs = radio.stats();
     StatusFacts {
         model: facts.model.unwrap_or("unknown"),
         firmware_version: facts.version.unwrap_or_default(),
@@ -207,9 +211,11 @@ fn status_facts<'a, R: Radio>(
         debug_flags: 0,
         queue_len: 0,
         noise_floor: radio.noise_floor(),
-        tx_air_secs: 0,
-        rx_air_secs: 0,
-        recv_errors: radio.stats().recv_errors,
+        tx_air_secs: d.total_air_ms / 1000,
+        rx_air_secs: d.rx_air_ms / 1000,
+        recv_errors: rs.recv_errors,
+        packets_recv: rs.recv,
+        packets_sent: rs.sent,
         epoch: wall,
     }
 }
@@ -329,7 +335,7 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
         self.tick_uptime(now);
         let wall = sys.env.rtc.now();
         let up = self.uptime_secs();
-        let f = status_facts(&self.facts, &self.core.prefs, self.disp.radio(), up, wall);
+        let f = status_facts(&self.facts, &self.core.prefs, &self.disp, up, wall);
         self.core.addon.publish_status(TARGETS_ALL, wall, &f)
     }
 
@@ -383,7 +389,7 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
         let wall = sys.env.rtc.now();
         let trusted = self.trusted_time(wall);
         let up = self.uptime_secs();
-        let f = status_facts(&self.facts, &self.core.prefs, self.disp.radio(), up, wall);
+        let f = status_facts(&self.facts, &self.core.prefs, &self.disp, up, wall);
         let (sntp, next) = self.core.addon.service(now, trusted, &self.id, &f);
         self.uplink_at = next;
         if let Some(s) = sntp {

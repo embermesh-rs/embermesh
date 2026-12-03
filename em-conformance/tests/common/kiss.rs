@@ -249,7 +249,7 @@ pub fn replay(input: &Value, opts: Opts) -> Vec<Value> {
     let id = LocalIdentity::import(&prv).expect("self identity");
     let mut prefs = NodePrefs::new(&BuildDefaults::default());
     let mut modem = KissModem::new();
-    modem.init_defaults(500.0);
+    modem.init_defaults(500.0, false);
 
     let flush = |host: &mut Host, t: u32| {
         if !host.out.is_empty() {

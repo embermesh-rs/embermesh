@@ -344,6 +344,22 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_file_with_a_non_lora_bandwidth_is_refused() {
+        let b = build();
+        for bw in [100.0f32, 42.0] {
+            let mut bin = hex(golden::COMPANION_LEGACY_BIN);
+            bin[64..68].copy_from_slice(&bw.to_le_bytes());
+            let mut p = NodePrefs::companion(&b);
+            assert_eq!(
+                companion_decode(&mut p, &bin, &b),
+                Err(LegacyError::RadioOutOfRange),
+                "bw {bw}"
+            );
+            assert!(companion_radio_implausible(&bin, &b));
+        }
+    }
+
+    #[test]
     fn foreign_radio_preset_is_rejected_and_prefs_untouched() {
         let mut bin = hex(golden::COMPANION_LEGACY_BIN);
         bin[56..60].fill(0); // freq = 0.0

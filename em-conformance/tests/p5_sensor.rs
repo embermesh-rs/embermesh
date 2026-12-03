@@ -327,6 +327,14 @@ const PREFS: &str = "sensor role basis: ZephCore prefs and CLI front end";
 
 const ALLOW: &[Allow] = &[
     Allow {
+        case: "sensor/s1",
+        kind: "r_only",
+        what: "",
+        why: "requests keep their own replay mark (ZephCore 1.18.3): a login newer than the last \
+              login but older than the last request is accepted (upstream refuses it)",
+        check: login_after_request,
+    },
+    Allow {
         case: "sensor/",
         kind: "advert",
         what: "",
@@ -701,6 +709,67 @@ fn advert_match(c: &Case, d: &Diff) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// A sole login reply (`RESP_SERVER_LOGIN_OK`, in a RESPONSE or a PATH return) that the oracle
+/// does not send.
+/// Narrowly: the reply answers a password login whose timestamp is above every earlier login
+/// of that sender (the login mark) and at or below one of its earlier requests (the request
+/// mark upstream folds into the same mark), and the event before the login is a request.
+fn login_after_request(c: &Case, d: &Diff) -> Result<(), String> {
+    let sole_login_ok = d.o.is_empty()
+        && d.r.len() == 1
+        && matches!(d.r[0].ptype, 1 | 8)
+        && d.r[0].plain.as_ref().and_then(|p| p.get(d.r[0].base + 4)) == Some(&0);
+    if !sole_login_ok {
+        return Err(format!("not a sole login reply: {}", d.rstr));
+    }
+    let at = d.r[0].t;
+    let rx: Vec<(u64, Vec<u8>)> = c.input()["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["ev"] == "rx")
+        .map(|e| (e["t"].as_u64().unwrap(), unhex(&e["frame"])))
+        .collect();
+    let ty = |f: &[u8]| (f[0] >> 2) & 15;
+    let body = |f: &[u8]| -> Vec<u8> { f[2 + usize::from(f[1] & 63)..].to_vec() };
+    // The login answered: the last ANON_REQ before the reply.
+    let li = rx
+        .iter()
+        .rposition(|(t, f)| *t < at && ty(f) == 7)
+        .ok_or("no login before the reply")?;
+    let login = body(&rx[li].1);
+    let sender: [u8; 32] = login[1..33].try_into().unwrap();
+    let secret = *c.me.shared_secret(&sender).ok_or("secret")?.as_bytes();
+    let ts = |ct: &[u8]| -> Option<u32> {
+        let mut plain = vec![0u8; ct.len()];
+        let n = meshcore::crypto::mac_then_decrypt(&secret, &mut plain, ct)?;
+        (n >= 4).then(|| u32::from_le_bytes([plain[0], plain[1], plain[2], plain[3]]))
+    };
+    let login_ts = ts(&login[33..]).ok_or("login does not decrypt")?;
+    if li == 0 || ty(&rx[li - 1].1) != 0 {
+        return Err("the event before the login is no request".into());
+    }
+    let mut login_mark = 0;
+    let mut req_mark = 0;
+    for (_, f) in &rx[..li] {
+        let p = body(f);
+        match ty(f) {
+            7 if p.get(1..33) == Some(&sender[..]) => {
+                login_mark = login_mark.max(ts(&p[33..]).unwrap_or(0));
+            }
+            0 if p.get(1) == Some(&sender[0]) => {
+                req_mark = req_mark.max(ts(&p[2..]).unwrap_or(0));
+            }
+            _ => {}
+        }
+    }
+    (login_ts > login_mark && login_ts <= req_mark)
+        .then_some(())
+        .ok_or_else(|| {
+            format!("login {login_ts}: login mark {login_mark}, request mark {req_mark}")
+        })
 }
 
 fn sole(d: &Diff) -> (&str, &str) {

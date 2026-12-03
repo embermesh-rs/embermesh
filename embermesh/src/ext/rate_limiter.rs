@@ -33,6 +33,22 @@ impl RateLimiter {
         }
     }
 
+    /// Whether the window holding `now` has reached its maximum, so [`allow`](Self::allow) would
+    /// deny. Counts nothing (ZephCore `RateLimiter::blocked`).
+    pub fn blocked(&self, now: u32) -> bool {
+        now < self.start.wrapping_add(self.secs) && self.count >= self.maximum
+    }
+
+    /// Moves the window with a wall-clock step of `delta` seconds, so a step neither wedges it
+    /// shut (backward) nor ends it early (forward). The start saturates at 0 and `u32::MAX`.
+    pub fn shift(&mut self, delta: i64) {
+        if self.count == 0 {
+            return; // no window open
+        }
+        let s = i64::from(self.start).saturating_add(delta);
+        self.start = u32::try_from(s.max(0)).unwrap_or(u32::MAX);
+    }
+
     /// Forgets the current window.
     pub fn reset(&mut self) {
         self.start = 0;
@@ -58,6 +74,48 @@ mod tests {
         assert!(l.allow(113));
         assert!(l.allow(114));
         assert!(!l.allow(115));
+    }
+
+    #[test]
+    fn blocked_reports_a_spent_window_without_counting() {
+        let mut l = RateLimiter::new(2, 10);
+        assert!(!l.blocked(100), "fresh");
+        assert!(l.allow(100));
+        assert!(!l.blocked(101));
+        assert!(l.allow(101));
+        assert!(l.blocked(102), "maximum reached");
+        assert!(l.blocked(109));
+        assert!(!l.blocked(110), "window over");
+        // blocked() books nothing: the window still allows its two events.
+        assert!(l.allow(110));
+        assert!(l.allow(111));
+        assert!(l.blocked(111));
+        l.reset();
+        assert!(!l.blocked(112));
+    }
+
+    #[test]
+    fn shift_moves_the_window_with_the_clock() {
+        let mut l = RateLimiter::new(2, 180);
+        l.shift(-1_000); // no window: nothing to move
+        assert!(l.allow(1_000) && l.allow(1_001));
+        assert!(l.blocked(1_002));
+        // The clock steps back 500 s: the window follows it and stays shut for its rest.
+        l.shift(-500);
+        assert!(l.blocked(502) && l.blocked(679));
+        assert!(!l.blocked(680));
+        // Forward: the window does not end early.
+        let mut f = RateLimiter::new(1, 180);
+        assert!(f.allow(100));
+        f.shift(10_000);
+        assert!(f.blocked(10_150));
+        assert!(!f.blocked(10_280));
+        // Saturating at the ends.
+        let mut z = RateLimiter::new(1, 180);
+        assert!(z.allow(10));
+        z.shift(-100);
+        assert!(z.blocked(0) && z.blocked(179));
+        assert!(!z.blocked(180));
     }
 
     #[test]

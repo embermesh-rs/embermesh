@@ -323,7 +323,6 @@ const DEFAULT_ROOM_NAME: &str =
     "default name Room-XXXXXXXX from the public key (no device id on the host)";
 const D114_FLOOR: &str =
     "clock floor: admin logins and requests more than 1 h behind trusted time are refused";
-const D114_EQ: &str = "REQ / KEEP_ALIVE need a timestamp newer than the last";
 const DOUBLE: &str =
     "test double: QueueRadio records no RSSI/SNR; ZephCore's uptime lags one loop pass";
 
@@ -355,13 +354,6 @@ const ALLOW: &[Allow] = &[
         what: "",
         why: D114_FLOOR,
         check: clock_floor_frame,
-    },
-    Allow {
-        case: "room/",
-        kind: "o_only",
-        what: "",
-        why: D114_EQ,
-        check: equal_timestamp_frame,
     },
     Allow {
         case: "room/",
@@ -424,7 +416,7 @@ fn default_name(c: &Case, d: &Diff) -> Result<(), String> {
 
 fn empty_password(_c: &Case, d: &Diff) -> Result<(), String> {
     let (o, r) = sole(d);
-    (o.starts_with("password now:") && r == "Err - password cannot be empty")
+    (o.starts_with("password now:") && r == "Error: empty admin password")
         .then_some(())
         .ok_or_else(|| format!("{o:?} / {r:?}"))
 }
@@ -553,51 +545,6 @@ fn clock_floor_frame(c: &Case, d: &Diff) -> Result<(), String> {
         .is_some_and(|b| stale.contains(b))
         .then_some(())
         .ok_or_else(|| "the frame is not for a stale peer".into())
-}
-
-/// An oracle-only reply to a REQ whose (decrypted) timestamp equals the previous request's from the same client.
-fn equal_timestamp_frame(c: &Case, d: &Diff) -> Result<(), String> {
-    let f = d.o.first().ok_or("no oracle frame")?;
-    if !d.r.is_empty() {
-        return Err("Rust sent a frame".into());
-    }
-    // Every REQ in the input with its decrypted timestamp, by time and source hash.
-    let mut last: std::collections::HashMap<u8, u32> = std::collections::HashMap::new();
-    let mut hit = false;
-    for e in c.input()["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|e| e["ev"] == "rx")
-    {
-        let fr = unhex(&e["frame"]);
-        if (fr[0] >> 2) & 15 != 0 {
-            continue;
-        }
-        let at = 2 + usize::from(fr[1] & 63);
-        let (src, payload) = (fr[at + 1], &fr[at..]);
-        let Some(peer) = c.peers.iter().find(|p| p[0] == src) else {
-            continue;
-        };
-        let secret = c.me.shared_secret(peer).ok_or("secret")?;
-        let mut plain = vec![0u8; payload.len()];
-        let Some(n) =
-            meshcore::crypto::mac_then_decrypt(secret.as_bytes(), &mut plain, &payload[2..])
-        else {
-            continue;
-        };
-        if n < 4 {
-            continue;
-        }
-        let ts = u32::from_le_bytes(plain[..4].try_into().unwrap());
-        let t = e["t"].as_u64().unwrap();
-        if last.get(&src) == Some(&ts) && f.t >= t && f.t <= t + 600 {
-            hit = true;
-        }
-        last.insert(src, ts);
-    }
-    hit.then_some(())
-        .ok_or_else(|| "not the answer to a request repeating the previous timestamp".into())
 }
 
 fn clock_floor_acl(c: &Case, d: &Diff) -> Result<(), String> {

@@ -36,7 +36,7 @@ use crate::cli::util::{atof, atoi, c_str, write_fixed};
 pub(super) use crate::cli_console::is_secret_entry;
 use crate::effects::{RebootKind, SaveMask};
 use crate::link::Console;
-use crate::prefs::{RADIO_BW_MIN_KHZ, cstr_bytes};
+use crate::prefs::{cstr_bytes, radio_bw_valid};
 use crate::role::{Slot, Sys};
 use crate::uplink::addon::{
     CA_ABORTED, CA_PASTE_ABORT, CLI_REPLY_MAX, CliOutcome, UplinkHook, check_ca_paste,
@@ -564,6 +564,7 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
             (b"mqtt.iata", |c| &mut c.mqtt_iata, true, Reconnect::Mqtt),
         ];
         let build_bw_max = self.facts.build.as_ref().map_or(500.0, |b| b.bw_max_khz);
+        let lr2021 = self.facts.build.as_ref().is_some_and(|b| b.radio_lr2021);
         let p = &mut self.core.prefs;
         if let Some(val) = find_val(rest, b"name") {
             set_field(&mut p.node_name, val);
@@ -604,7 +605,7 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
                 .ok()
                 .and_then(|i| BW_TABLE.get(i).copied())
                 .unwrap_or_else(|| atof(val) as f32);
-            if bw >= RADIO_BW_MIN_KHZ && bw <= build_bw_max {
+            if radio_bw_valid(bw, build_bw_max, lr2021) {
                 p.bw = bw;
                 r.bytes(b"bw=");
                 let _ = write_fixed(r, f64::from(bw), 2);

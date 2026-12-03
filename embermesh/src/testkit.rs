@@ -277,6 +277,8 @@ impl crate::gps::GpsLink for FakeGps {
             satellites: 0,
             last_fix_age_s: 0,
             next_search_s: 0,
+            acquiring_s: 0,
+            fix_live: false,
             position_ndeg: None,
         })
     }

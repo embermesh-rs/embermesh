@@ -56,10 +56,11 @@ pub struct PacketJson<'a> {
     pub hash: Option<[u8; 8]>,
 }
 
-/// The status message (`struct MeshcoreStatusJson`). The observer (`ObserverMesh::buildStatusJson`)
-/// has no battery, debug flags, queue or airtime counters and sends 0 for each; the repeater and
-/// room server (`RepeaterMesh::publishUplinkStatus`) fill them. `repeat` is `off` for the
-/// observer, which never forwards.
+/// The status message (`struct MeshcoreStatusJson`, ZephCore 1.18.3). The observer
+/// (`ObserverMesh::buildStatusJson`) has no battery, debug flags or queue and sends 0 for each;
+/// it sends its receive airtime and packet counters, and 0 transmit airtime and packets sent as
+/// it never transmits. The repeater and room server (`RepeaterMesh::publishUplinkStatus`) fill
+/// every counter. `repeat` is `off` for the observer, which never forwards.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StatusJson<'a> {
     /// `online` (the only value the role sends; the network side builds `offline`).
@@ -98,6 +99,10 @@ pub struct StatusJson<'a> {
     pub rx_air_secs: u32,
     /// Radio receive errors.
     pub recv_errors: u32,
+    /// Frames the radio received with a good CRC.
+    pub packets_recv: u32,
+    /// Frames the radio sent.
+    pub packets_sent: u32,
     /// The node forwards packets (`repeat` is `on`); false for the observer.
     pub repeat: bool,
 }
@@ -271,7 +276,8 @@ pub fn write_status_json(out: &mut [u8], s: &StatusJson<'_>) -> Result<usize, Tr
         o,
         "\",\"client_version\":\"zephcoretomqtt/1.1\",\"repeat\":\"{}\",\"stats\":{{\
          \"battery_mv\":{},\"uptime_secs\":{},\"debug_flags\":{},\"queue_len\":{},\
-         \"noise_floor\":{},\"tx_air_secs\":{},\"rx_air_secs\":{},\"recv_errors\":{}}}}}",
+         \"noise_floor\":{},\"tx_air_secs\":{},\"rx_air_secs\":{},\"recv_errors\":{},\
+         \"packets_recv\":{},\"packets_sent\":{}}}}}",
         if s.repeat { "on" } else { "off" },
         s.battery_mv,
         s.uptime_secs,
@@ -280,7 +286,9 @@ pub fn write_status_json(out: &mut [u8], s: &StatusJson<'_>) -> Result<usize, Tr
         s.noise_floor,
         s.tx_air_secs,
         s.rx_air_secs,
-        s.recv_errors
+        s.recv_errors,
+        s.packets_recv,
+        s.packets_sent
     );
     o.finish()
 }

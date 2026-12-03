@@ -13,6 +13,7 @@ pub const SET_DIO_IRQ_CFG: u16 = 0x0115;
 pub const CLEAR_IRQ: u16 = 0x0116;
 pub const GET_AND_CLEAR_IRQ: u16 = 0x0117;
 pub const CLEAR_RX_FIFO: u16 = 0x011E;
+pub const CLEAR_TX_FIFO: u16 = 0x011F;
 pub const SET_TCXO_MODE: u16 = 0x0120;
 pub const CALIBRATE: u16 = 0x0122;
 pub const CALIBRATE_FRONT_END: u16 = 0x0123;
