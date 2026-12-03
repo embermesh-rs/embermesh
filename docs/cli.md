@@ -100,7 +100,7 @@ upstream's companion has): `get`/`set radio`, `freq`, `af`, `dutycycle`, `int.th
 | `neighbors` | One `<4-byte key hex>:<age s>:<SNR>` line per neighbour, newest first, or `-none-`. Sensor and room server reply `not supported` |
 | `neighbor.remove <pubkey hex>` | `OK`, or `ERR: bad pubkey`. A key prefix matches |
 | `discover.neighbors` | Repeater only. `OK - Discover sent`; anything after the command gives `Err - discover.neighbors has no options`. EM refusals as for `advert` |
-| `password <new>` | Set the admin password (up to 15 characters). `password now: <new>` **(EM: an empty password replies `Err - password cannot be empty`)** |
+| `password <new>` | Set the admin password (up to 15 characters). `password now: <new>`. An empty password replies `Error: empty admin password` **(EM: so does one of only spaces)** |
 | `setperm <perms hex> <pubkey hex>` | Repeater, room server, sensor. App format. `OK`, `Err - bad params`, `Err - bad pubkey`, `Err - invalid params`. Saved at once **(EM)** |
 | `setperm <pubkey hex> <perms dec>` | Same, Arduino format |
 | `get acl` | **Local only.** Repeater, room server, sensor. `ACL:` then one `<perms hex> <pubkey hex>` line per entry. Guest entries (permissions 0) are skipped |
@@ -116,8 +116,8 @@ then, `get radio` shows the saved preset and `get radio.active` shows the one th
 |---|---|
 | `get radio` | `> <freq>,<bw>,<sf>,<cr>` (the saved preset, in the form `set radio` takes) |
 | `get radio.active` | **(EM)** `> <freq>,<bw>,<sf>,<cr> tx=<dBm> tx_enabled=<0\|1> (<open\|not configured\|pending reboot>) tx_blocked=<n> pkt_status_retries=<n> rssi_zero=<n> dc:<on\|off\|fallback\|forced-off>`. `tx_blocked` counts frames refused by the transmit guard. `dc:` is the RX duty-cycle state |
-| `set radio <freq>,<bw>,<sf>,<cr>` | Comma-separated, no spaces. freq 150-2500 MHz, bw 7-500 kHz, sf 5-12, cr 5-8, or `default`. `OK - reboot to apply`, or `OK - reboot to apply (CAD reset)` when freq, bw or sf changed. On error: `Error: freq 150-2500, bw 7-500, sf 5-12, cr 5-8, or default`. **(EM: the first set of a preset on a fresh node also opens transmit, after the reboot)** |
-| `tempradio <freq>,<bw>,<sf>,<cr>,<mins>` | Run a preset for `<mins>` minutes, then go back. Does not change saved prefs. `OK - temp params for <mins> mins`, or `Error: freq 150-2500, bw 7-500, sf 5-12, cr 5-8, timeout>0` |
+| `set radio <freq>,<bw>,<sf>,<cr>` | Comma-separated, no spaces. freq 150-2500 MHz, bw a LoRa bandwidth (7.8, 10.4, 15.6, 20.8, 31.25, 41.7, 62.5, 125, 250, 500 kHz; an LR2021 has 31.25 and up, plus 203, 406, 812 and 1000), sf 5-12, cr 5-8, or `default`. `OK - reboot to apply`, or `OK - reboot to apply (CAD reset)` when freq, bw or sf changed. On error: `Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default`. **(EM: the first set of a preset on a fresh node also opens transmit, after the reboot)** |
+| `tempradio <freq>,<bw>,<sf>,<cr>,<mins>` | Run a preset for `<mins>` minutes, then go back. Does not change saved prefs. `<mins>` is 1 to 35000. `OK - temp params for <mins> mins`, or `Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, timeout 1-35000` (`7-1000` on an LR2021) |
 | `get freq`, `set freq <mhz>` | Frequency alone. `set freq` is local only, 150-2500, reboot to apply |
 | `get tx`, `set tx <dbm>` | TX power. Range -9 to the board's ceiling **(EM: the ceiling is per board, 22 dBm today; `set tx 30` on a 22 dBm board replies `Error: range -9 to 22 dBm, or default`)**. Replies `OK - tx power=<n> dBm` |
 | `get dutycycle`, `set dutycycle <pct>` | `> 10.0%`. 10-100. `OK - <pct>%` |
@@ -215,15 +215,20 @@ Repeater, room server and sensor roles with a region table.
 
 ## GPS
 
-On boards with a GPS (Heltec T1, LilyGo T-Echo). Without one: `Can't find GPS` and similar.
+On boards with a GPS (Heltec T1, LilyGo T-Echo). Without one: `Error, gps provider not found` and
+similar. The replies are MeshCore 1.18's, as in ZephCore 1.18.3. **(EM: `gps once`, `gps firstfix`
+and `gps fix_stats` are not there)**
 
 | Command | Reply or effect |
 |---|---|
-| `gps` | `on, active\|standby, fix\|no fix, <n> sats`, `off`, or `Can't find GPS` |
+| `gps` | `> on, <active\|waiting\|inactive>, <n> sats <age> ago\|no fix, periodic (<s>s)\|continuous`, or `> off, <mode>` |
+| `gps fix` | `> Fix (<n> sat): <lat>, <lon>` for a live fix, `> Fix <age> ago (<n> sat)[, acq <t>]: <lat>, <lon>`, or `> No fix[, acq <t>]` |
+| `gps period`, `gps period <n>[s\|m\|h\|d]` | The duty interval of `set gps duty`: `> <s>` or `> 0 (continuous)`. Setting it also turns the GPS on; `Error, invalid gps period` |
 | `get gps` | `> on state=<..> sats=<n> fix=<n>s ago lat=<..> lon=<..>`, `> off`, `> not found` |
-| `gps on`, `gps off` | Switch the receiver. Saved |
-| `gps sync` | Take a fresh fix now |
-| `gps setloc` | Store the last fix as the node position |
+| `gps on`, `gps off` | Switch the receiver. Saved. `OK`, or `Error, gps toggle not found` |
+| `gps sync` | Take a fresh fix now. `OK`, `Error, gps is off` |
+| `gps setloc` | Store the last fix as the node position. `OK` |
+| `gps advert [none\|share\|prefs]`, `get advert.loc`, `set advert.loc <none\|share\|prefs>` | What position adverts carry. `OK`, `Error, invalid policy` |
 | `gps diag`, `get gps diag`, `set gps diag <0\|1\|on\|off>` | Receiver diagnostics. `set` is not saved |
 | `get gps duty`, `set gps duty <sec\|default>` | Seconds between fixes. 0 is always on; 10 to 604800 otherwise |
 | `get gps standby`, `set gps standby <sec\|default>` | Duty intervals up to this keep the module's state; longer ones power it off. Default 3600 **(EM: standby is always a full rail power-off on the T1 and T-Echo)** |
@@ -313,8 +318,8 @@ No command reads back the WiFi PSK or the MQTT password.
 - `get freqerr`, `set extra.sf` and the 2.4 GHz and wide-bandwidth settings do exist as commands,
   but only an LR2021 radio acts on them. No shipped board has one.
 
-**EM-only**: `get radio.active` and its `dc:` field; the `Err - radio ...` refusals on `advert`,
-`advert.zerohop` and `discover.neighbors`; `Err - password cannot be empty`.
+**EM-only**: `get radio.active` and its `dc:` field; `get mac.throttled` (repeater, room server, sensor: datagrams not decrypted because their source hash spent its failure budget); the `Err - radio ...` refusals on `advert`,
+`advert.zerohop` and `discover.neighbors`.
 
 ## Defaults of a fresh node
 

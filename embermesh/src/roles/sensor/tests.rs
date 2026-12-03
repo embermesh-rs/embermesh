@@ -592,13 +592,28 @@ fn login_replay_blank_password_and_unknown_sender() {
     w.inject(0, &c.login(&rep, 100, b"password", ROUTE_TYPE_DIRECT));
     w.run(500);
     assert!(replies_to(&w, 0, &c, t).is_empty());
-    // A blank password from a known client is answered (no replay check, as upstream).
+    // A blank password from a known client at or below the mark is a replay: no reply.
+    for ts in [3, 100] {
+        let t = w.t;
+        w.inject(0, &c.login(&rep, ts, b"", ROUTE_TYPE_DIRECT));
+        w.run(500);
+        assert!(replies_to(&w, 0, &c, t).is_empty(), "blank at {ts}");
+    }
+    // A fresh one is answered; it proves no password, so only the request mark moves.
     let t = w.t;
-    w.inject(0, &c.login(&rep, 3, b"", ROUTE_TYPE_DIRECT));
+    w.inject(0, &c.login(&rep, 101, b"", ROUTE_TYPE_DIRECT));
     w.run(500);
     let r = replies_to(&w, 0, &c, t);
     assert_eq!(r.len(), 1);
     assert_eq!(r[0].1[6], 1, "still admin");
+    let e = w.nodes[0]
+        .role
+        .handler()
+        .acl()
+        .get_client(&c.pubk())
+        .unwrap()
+        .clone();
+    assert_eq!((e.last_timestamp, e.last_req_timestamp), (100, 101));
 }
 
 #[test]
@@ -648,16 +663,24 @@ fn password_compare_is_exact() {
 }
 
 #[test]
-fn failed_logins_are_counted_over_the_limit_but_never_block_a_good_one() {
+fn failed_logins_over_the_limit_block_every_password_until_the_window_ends() {
     let (mut w, c) = world_with_client();
     let rep = w.nodes[0].pub_key();
-    for i in 0..6u32 {
+    for i in 0..4u32 {
         w.inject(0, &c.login(&rep, 10 + i, b"bad", ROUTE_TYPE_DIRECT));
         w.run(5);
     }
-    assert_eq!(w.nodes[0].role.handler().login_rate_limited(), 2);
+    assert_eq!(w.nodes[0].role.handler().login_rate_limited(), 0);
+    // The limit is spent: the right password is not even compared.
     let t = w.t;
-    admin_login(&mut w, 0, &c, 100);
+    w.inject(0, &c.login(&rep, 100, b"password", ROUTE_TYPE_DIRECT));
+    w.run(500);
+    assert!(replies_to(&w, 0, &c, t).is_empty(), "blocked");
+    assert_eq!(w.nodes[0].role.handler().login_rate_limited(), 1);
+    // After the 180 s window it works again.
+    w.nodes[0].rig.rtc.0 += 181;
+    let t = w.t;
+    admin_login(&mut w, 0, &c, 101);
     assert_eq!(replies_to(&w, 0, &c, t).len(), 1);
 }
 
@@ -1657,8 +1680,11 @@ fn remote_cli_is_admin_only_delayed_and_strictly_newer() {
     let (mut w, c) = world_with_client();
     let rep = w.nodes[0].pub_key();
     admin_login(&mut w, 0, &c, 100);
+    // Commands carry the client's clock, ahead of the node's here: a command at or before the
+    // last reply's timestamp (the node's clock) is refused as a possible reflected reply.
+    let base = T0_RTC + 10_000;
     let t = w.t;
-    w.inject(0, &c.txt(&rep, 200, TXT_TYPE_CLI_DATA, "get role"));
+    w.inject(0, &c.txt(&rep, base + 200, TXT_TYPE_CLI_DATA, "get role"));
     w.run(1_600);
     let r = replies_to(&w, 0, &c, t);
     assert_eq!(r.len(), 1);
@@ -1669,10 +1695,14 @@ fn remote_cli_is_admin_only_delayed_and_strictly_newer() {
     );
     assert_eq!(r[0].1[4] >> 2, TXT_TYPE_CLI_DATA);
     assert_eq!(c_str(&r[0].1[5..]), b"> sensor");
-    assert_ne!(&r[0].1[..4], &200u32.to_le_bytes(), "a different timestamp");
+    assert_ne!(
+        &r[0].1[..4],
+        &(base + 200).to_le_bytes(),
+        "a different timestamp"
+    );
 
     // The same timestamp again (a retry) and an older one: nothing, unlike the repeater.
-    for ts in [200u32, 150] {
+    for ts in [base + 200, base + 150] {
         let t = w.t;
         w.inject(0, &c.txt(&rep, ts, TXT_TYPE_CLI_DATA, "get role"));
         w.run(1_600);
@@ -1680,11 +1710,11 @@ fn remote_cli_is_admin_only_delayed_and_strictly_newer() {
     }
     // CLI_COMMAND works too; `get acl` is local only; `io` works remotely.
     let t = w.t;
-    w.inject(0, &c.txt(&rep, 300, TXT_TYPE_CLI_COMMAND, "io"));
+    w.inject(0, &c.txt(&rep, base + 300, TXT_TYPE_CLI_COMMAND, "io"));
     w.run(1_600);
     assert_eq!(c_str(&replies_to(&w, 0, &c, t)[0].1[5..]), b"0");
     let t = w.t;
-    w.inject(0, &c.txt(&rep, 301, TXT_TYPE_CLI_DATA, "get acl"));
+    w.inject(0, &c.txt(&rep, base + 301, TXT_TYPE_CLI_DATA, "get acl"));
     w.run(1_600);
     let r = replies_to(&w, 0, &c, t);
     assert!(
@@ -1979,7 +2009,7 @@ fn a_path_that_did_not_change_does_not_arm_an_acl_write() {
     let path_pkt = |p: &[u8]| {
         let mut plain = vec![p.len() as u8];
         plain.extend_from_slice(p);
-        plain.push(0x0F); // extra type: none
+        plain.push(0xFF); // the filler: no extra
         c.datagram(&rep, PAYLOAD_TYPE_PATH, &plain, ROUTE_TYPE_DIRECT)
     };
     // A new path: written.
@@ -2029,5 +2059,76 @@ fn gps_fix_sets_the_clock_anchor_and_live_position() {
     assert_eq!(
         h.anchor.floor(1_795_000_001, 1_000),
         1_795_000_001 - meshcore::acl::REPLAY_WINDOW_SECS
+    );
+}
+
+#[test]
+fn a_forged_request_does_not_lock_out_cli_and_a_reflected_reply_is_refused() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    admin_login(&mut w, 0, &c, 100);
+    assert!(answered(&mut w, &c, u32::MAX - 9));
+    let t = w.t;
+    w.inject(0, &c.txt(&rep, 101, TXT_TYPE_CLI_DATA, "password newpw1"));
+    w.run(2_000);
+    let r = replies_to(&w, 0, &c, t);
+    assert_eq!(r.len(), 1, "CLI after a forged request");
+    let d = r[0].1.clone();
+    let n = 5 + meshcore::txt::c_str(&d[5..]).len();
+    assert_eq!(&d[5..n], b"password now: newpw1");
+    // The reply sent back as a command is refused.
+    let t = w.t;
+    w.inject(
+        0,
+        &c.datagram(&rep, PAYLOAD_TYPE_TXT_MSG, &d[..n], ROUTE_TYPE_DIRECT),
+    );
+    w.run(2_000);
+    assert!(replies_to(&w, 0, &c, t).is_empty());
+    assert_eq!(
+        crate::prefs::cstr_bytes(&w.nodes[0].h().prefs.password),
+        b"newpw1"
+    );
+    // A login clears the forged request mark.
+    let t = w.t;
+    w.inject(0, &c.login(&rep, 102, b"newpw1", ROUTE_TYPE_DIRECT));
+    w.run(500);
+    assert_eq!(replies_to(&w, 0, &c, t).len(), 1);
+    assert!(answered(&mut w, &c, 103));
+}
+
+#[test]
+fn a_reply_relabelled_as_a_request_is_refused() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    admin_login(&mut w, 0, &c, 100);
+    let t = w.t;
+    w.inject(
+        0,
+        &c.txt(&rep, T0_RTC + 10_000, TXT_TYPE_CLI_DATA, "get role"),
+    );
+    w.run(2_000);
+    let r = replies_to(&w, 0, &c, t);
+    assert_eq!(r.len(), 1);
+    let d = r[0].1.clone();
+    let n = 5 + meshcore::txt::c_str(&d[5..]).len();
+    // The reply's flags byte (CLI data, 0x04) reads as a request type once relabelled.
+    assert_eq!(d[4], TXT_TYPE_CLI_DATA << 2);
+    let t = w.t;
+    w.inject(
+        0,
+        &c.datagram(&rep, PAYLOAD_TYPE_REQ, &d[..n], ROUTE_TYPE_DIRECT),
+    );
+    w.run(2_000);
+    assert!(replies_to(&w, 0, &c, t).is_empty());
+    let e = w.nodes[0]
+        .role
+        .handler()
+        .acl()
+        .get_client(&c.pubk())
+        .unwrap()
+        .clone();
+    assert!(
+        e.last_req_timestamp < u32::from_le_bytes([d[0], d[1], d[2], d[3]]),
+        "no mark moved"
     );
 }

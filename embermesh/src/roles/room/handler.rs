@@ -31,6 +31,7 @@ use meshcore::time::{RtcClock, UniqueTime};
 use meshcore::transport_key::{TRANSPORT_KEY_SIZE, TransportKey, TransportKeyStore};
 use meshcore::txt::{
     TXT_TYPE_CLI_COMMAND, TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, TXT_TYPE_SIGNED_PLAIN, c_str,
+    is_text_then_padding, is_zero_padding,
 };
 use zeroize::Zeroize;
 
@@ -50,8 +51,9 @@ use crate::prefs::{NodePrefs, cstr_bytes};
 use crate::role::Slot;
 use crate::roles::repeater::{SERVER_RESPONSE_DELAY_MS, TXT_ACK_DELAY_MS};
 use crate::roles::server::{
-    ClockAnchor, PwMatch, ReplyScope, ScopeChoice, Secret, StatsInput, TsFlush, admin_last,
-    choose_reply_scope, copy_path, is_due, is_unscoped_flood, match_password, read_u32,
+    ClockAnchor, PwMatch, ReplyEchoGuard, ReplyScope, ScopeChoice, Secret, StatsInput, TsFlush,
+    admin_last, choose_reply_scope, copy_path, echo_plain, is_due, is_unscoped_flood,
+    match_password, read_u32,
 };
 use crate::uplink::addon::{NoUplink, UplinkHook};
 
@@ -144,8 +146,10 @@ pub struct RoomMesh<A = NoUplink> {
     /// Admin timestamps not yet in the sidecar file.
     pub(crate) ts_flush: TsFlush,
     login_fail_limiter: RateLimiter,
-    /// Wrong-password attempts over the limit (ZephCore only logs them).
+    /// Logins refused by the failed-login limit (ZephCore only logs them).
     pub(crate) login_rate_limited: u32,
+    /// The last CLI replies, refused when they come back as commands.
+    pub(crate) reply_echo: ReplyEchoGuard,
     unique: UniqueTime,
     pub(crate) jobs: Deque<Job, JOB_QUEUE_DEPTH>,
     /// Stores the mesh hooks asked to write, drained by the role.
@@ -198,6 +202,7 @@ impl<A: UplinkHook> RoomMesh<A> {
             ts_flush: TsFlush::new(),
             login_fail_limiter: RateLimiter::new(0, 0),
             login_rate_limited: 0,
+            reply_echo: ReplyEchoGuard::new(),
             unique: UniqueTime::new(),
             jobs: Deque::new(),
             pending_save: SaveMask::NONE,
@@ -247,7 +252,8 @@ impl<A: UplinkHook> RoomMesh<A> {
             }
             i += 1;
         }
-        self.login_fail_limiter.reset();
+        // The failed-login window moves with the clock: a step must not reopen guessing.
+        self.login_fail_limiter.shift(delta);
     }
 
     /// The CLI caps.
@@ -680,7 +686,9 @@ impl<A: UplinkHook> RoomMesh<A> {
         secret: &[u8; 32],
         data: &[u8],
     ) {
-        if data.len() < 8 {
+        // A password is text, then zero padding; anything else is dropped before it can move a
+        // client's timestamp.
+        if data.len() < 8 || !is_text_then_padding(&data[8..], false) {
             return;
         }
         let (sender_ts, sender_sync_since) = (read_u32(data), read_u32(&data[4..]));
@@ -691,6 +699,20 @@ impl<A: UplinkHook> RoomMesh<A> {
         // A blank password: the sender must already be a known client.
         let known = text.is_empty() && self.acl.get_client(&sender.pub_key).is_some();
         if !known {
+            // While the failed-login limit is spent no password is compared, the right one
+            // included: otherwise guessing is limited by airtime only. ACL clients (a blank
+            // re-login) and the console still get in.
+            // The sender's key already being an admin entry is authenticated (the request
+            // decrypted with its ECDH secret), so the limit does not lock admins out; guests and
+            // members are held to it.
+            let admin_entry = self
+                .acl
+                .get_client(&sender.pub_key)
+                .is_some_and(|c| c.is_admin());
+            if self.login_fail_limiter.blocked(now_rtc) && !admin_entry {
+                self.login_rate_limited = self.login_rate_limited.saturating_add(1);
+                return;
+            }
             // Zero-padded, full-width constant-time compare (strnlen caps at 15).
             let mut admin_pw = [0u8; 16];
             let mut guest_pw = [0u8; 16];
@@ -710,7 +732,8 @@ impl<A: UplinkHook> RoomMesh<A> {
                 PwMatch::Guest if guest_set => PERM_ACL_READ_WRITE,
                 _ if self.prefs.allow_read_only != 0 => PERM_ACL_GUEST,
                 _ => {
-                    // ZephCore only counts and logs over-limit attempts; it never blocks on them.
+                    // A wrong password counts against the limit; once it is spent, `blocked`
+                    // above refuses every password until the window ends.
                     if !self.login_fail_limiter.allow(now_rtc) {
                         self.login_rate_limited = self.login_rate_limited.saturating_add(1);
                     }
@@ -753,6 +776,8 @@ impl<A: UplinkHook> RoomMesh<A> {
             let secret_changed = client.shared_secret != *secret;
 
             client.last_timestamp = sender_ts;
+            // A login clears a forged request mark.
+            client.last_req_timestamp = sender_ts;
             if perms == PERM_ACL_ADMIN || client.is_admin() {
                 self.ts_flush.note(now_ms);
             }
@@ -760,8 +785,13 @@ impl<A: UplinkHook> RoomMesh<A> {
             client.extra.room.pending_ack = 0;
             client.extra.room.push_failures = 0;
             client.last_activity = now_rtc;
-            client.permissions &= !PERM_ACL_ROLE_MASK;
-            client.permissions |= perms;
+            // The role only ever escalates (guest < read-only < read-write < admin): a login
+            // with a weaker password, or any password under `allow.read.only`, must not demote
+            // an existing member or admin. Lowering a role is `setperm`'s job.
+            if perms & PERM_ACL_ROLE_MASK > client.permissions & PERM_ACL_ROLE_MASK {
+                client.permissions &= !PERM_ACL_ROLE_MASK;
+                client.permissions |= perms;
+            }
             client.shared_secret = *secret;
 
             // A member logging in again with nothing new would rewrite an identical ACL, and a
@@ -772,6 +802,31 @@ impl<A: UplinkHook> RoomMesh<A> {
                     || secret_changed)
             {
                 self.arm_acl_write(now_ms);
+            }
+        } else {
+            // A blank re-login of a known client proves no password, so it never moves
+            // `last_timestamp` (the mark of posts, CLI and login). A fresh one clears a forged
+            // request mark; one at or below the mark is a replay and gets no reply (so no path
+            // return echoing its outer path). An admin's must also beat the clock floor.
+            let floor = self.anchor.floor(now_rtc, now_ms);
+            let Some(client) = self.acl.get_client_mut(&sender.pub_key) else {
+                return;
+            };
+            // Blank re-logins keep their own mark too, so a recorded one cannot be replayed;
+            // the request mark is never lowered by one.
+            let newest = if client.is_admin() {
+                admin_last(client.last_timestamp, floor)
+            } else {
+                client.last_timestamp
+            }
+            .max(client.last_blank_timestamp);
+            if sender_ts <= newest {
+                return; // possible replay
+            }
+            client.last_blank_timestamp = sender_ts;
+            client.last_req_timestamp = client.last_req_timestamp.max(sender_ts);
+            if client.is_admin() {
+                self.ts_flush.note(now_ms);
             }
         }
 
@@ -996,6 +1051,13 @@ impl<A: UplinkHook> RoomMesh<A> {
         temp[4] = TXT_TYPE_CLI_DATA << 2;
         let n = text.len().min(160);
         temp[5..5 + n].copy_from_slice(&text.as_bytes()[..n]);
+        self.reply_echo.note(&temp[..5 + n]);
+        // The newest reply to this client is remembered apart (its hash, saved with the ACL as
+        // the guard is), so it is refused as a command even once the guard has forgotten it.
+        if let Some(c) = self.acl.get_client_mut(&job.client.pub_key) {
+            c.last_reply_hash = ReplyEchoGuard::hash_of(&temp[..5 + n]);
+        }
+        self.ts_flush.note(ctx.millis());
         if let Some(h) =
             ctx.create_datagram(PAYLOAD_TYPE_TXT_MSG, &job.client, &secret.0, &temp[..5 + n])
         {
@@ -1061,6 +1123,7 @@ impl<A: UplinkHook> RoomMesh<A> {
             raw_last
         };
         let guest = client.permissions & PERM_ACL_ROLE_MASK == PERM_ACL_GUEST;
+        let last_reply = client.last_reply_hash;
         let out = (client.out_path_len != OUT_PATH_UNKNOWN)
             .then_some((client.out_path, client.out_path_len));
         let flags = data[4] >> 2;
@@ -1069,6 +1132,18 @@ impl<A: UplinkHook> RoomMesh<A> {
             flags,
             TXT_TYPE_PLAIN | TXT_TYPE_CLI_DATA | TXT_TYPE_CLI_COMMAND
         ) {
+            return;
+        }
+        // A command or post is text, then zero padding (a post may carry its attempt number and
+        // padding hint); anything else is dropped before it can move the mark.
+        if !is_text_then_padding(&data[5..], flags == TXT_TYPE_PLAIN) {
+            return;
+        }
+        // One of our own CLI replies coming back with the hash bytes swapped: remembered, or a
+        // the newest reply sent to this client.
+        if self.reply_echo.matches(echo_plain(data))
+            || ReplyEchoGuard::hash_of(echo_plain(data)) == last_reply
+        {
             return;
         }
         if ts < last_ts {
@@ -1162,7 +1237,7 @@ impl<A: UplinkHook> RoomMesh<A> {
         };
         let id = client.id;
         let admin = client.is_admin();
-        let last_ts = client.last_timestamp;
+        let last_req = client.last_req_timestamp;
         let is_text = ty == PAYLOAD_TYPE_TXT_MSG && data.len() > 5;
         let is_req = ty == PAYLOAD_TYPE_REQ && data.len() >= 5;
         if !is_text && !is_req {
@@ -1187,16 +1262,23 @@ impl<A: UplinkHook> RoomMesh<A> {
             return;
         }
         let ts = job.ts;
-        // A request or keep-alive must be newer than the last message, as the sensor requires
-        // (the window advances on arrival, so back-to-back requests keep working). An admin's
-        // must also beat the clock floor.
+        // A request or keep-alive must not be older than the last request (ZephCore: the same
+        // timestamp is accepted). Requests keep their own mark, so a request (perhaps forged,
+        // by guessing the 16-bit MAC) cannot lock a member out of posting, login or CLI. An
+        // admin's must also beat the clock floor. One of our own CLI replies relabelled as a
+        // request is refused.
         let newest = if admin {
-            admin_last(last_ts, self.anchor.floor(ctx.rtc().now(), ctx.millis()))
+            admin_last(last_req, self.anchor.floor(ctx.rtc().now(), ctx.millis()))
         } else {
-            last_ts
+            last_req
         };
-        if ts <= newest {
+        if ts < newest || self.reply_echo.matches(echo_plain(data)) {
             return; // possible replay
+        }
+        // A keep-alive is 9 bytes, then zero padding; anything else is dropped before it can
+        // set sync_since or the mark.
+        if data[4] == REQ_TYPE_KEEP_ALIVE && data.len() > 9 && !is_zero_padding(&data[9..]) {
+            return;
         }
         let keep_alive = data[4] == REQ_TYPE_KEEP_ALIVE && p.is_route_direct();
         if !keep_alive && self.jobs.is_full() {
@@ -1204,7 +1286,7 @@ impl<A: UplinkHook> RoomMesh<A> {
         }
         let now_rtc = ctx.rtc().now();
         if let Some(c) = self.acl.get_by_idx_mut(idx) {
-            c.last_timestamp = ts;
+            c.last_req_timestamp = ts;
             c.last_activity = now_rtc;
             c.extra.room.push_failures = 0;
             if admin {
@@ -1228,6 +1310,12 @@ impl<A: UplinkHook> MeshHandler for RoomMesh<A> {
 
     fn extra_ack_transmit_count(&self) -> u8 {
         self.prefs.multi_acks
+    }
+
+    /// A server budgets failed datagrams per source hash (ZephCore `MacFailThrottle`): its
+    /// clients' requests and commands are what a 16-bit MAC search targets.
+    fn mac_fail_throttle(&self) -> bool {
+        true
     }
 
     fn search_peers_by_hash(

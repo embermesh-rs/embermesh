@@ -583,6 +583,30 @@ mod tests {
         assert_eq!(q.gps_interval, 900);
     }
 
+    /// A bandwidth in range that is no LoRa bandwidth (100, 42 kHz) is refused by the loader
+    /// as ZephCore 1.18.3 does: the radio preset falls back to the defaults.
+    #[test]
+    fn a_non_lora_bandwidth_falls_back() {
+        for bw in ["100", "42", "203"] {
+            let text = std::format!("{{name:\"Z\",radio:{{freq:915.5,bw:{bw},sf:9,cr:6}}}}");
+            let mut q = NodePrefs::repeater(&build());
+            load_server(&mut q, &text).unwrap();
+            assert_eq!(q.freq, crate::prefs::DEFAULT_FREQ_MHZ, "server bw {bw}");
+            assert_eq!(q.bw, crate::prefs::DEFAULT_BANDWIDTH_KHZ, "server bw {bw}");
+            let mut q = companion_defaults();
+            load_companion(&mut q, &text).unwrap();
+            assert_eq!(
+                q.bw,
+                crate::prefs::DEFAULT_BANDWIDTH_KHZ,
+                "companion bw {bw}"
+            );
+        }
+        // A typed narrow bandwidth is kept.
+        let mut q = NodePrefs::repeater(&build());
+        load_server(&mut q, "{radio:{freq:915.5,bw:10.4,sf:9,cr:6}}").unwrap();
+        assert_eq!((q.freq, q.bw), (915.5, 10.4));
+    }
+
     /// UNIT-PJSON-008
     #[test]
     fn pjson_008_server_gps_upgrade_once() {

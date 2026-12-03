@@ -684,6 +684,7 @@ fn build_defaults(spec: &BoardSpec) -> BuildDefaults {
             lr2021,
             em_radio::lr2021::BANDWIDTHS.iter().map(|&(hz, _)| hz),
         ),
+        radio_lr2021: lr2021,
         ..BuildDefaults::default()
     }
 }

@@ -245,6 +245,11 @@ pub struct GpsInfo {
     pub last_fix_age_s: u32,
     /// Seconds to the next wake (0 when unknown).
     pub next_search_s: u32,
+    /// Seconds into the current acquire window while acquiring, else 0 (`gps fix`'s `acq`).
+    pub acquiring_s: u32,
+    /// The validated fix is live: still acquiring, and the fix at most 2000 ms old (ZephCore
+    /// `fix_live`, 1 Hz NMEA).
+    pub fix_live: bool,
     /// Last known position in nano-degrees (latitude, longitude), if there has been a fix.
     pub position_ndeg: Option<(i64, i64)>,
 }
@@ -554,6 +559,11 @@ pub trait CliHost {
     }
     /// `get radio.active` data; `None` replies `not available`.
     fn radio_active(&mut self) -> Option<RadioActive> {
+        None
+    }
+    /// `get mac.throttled`: datagrams not decrypted because their source hash spent its
+    /// failure budget, since boot. `None` (no budget in this role) answers as an unknown key.
+    fn mac_throttled(&self) -> Option<u32> {
         None
     }
     /// The transmit gate (see [`crate::tx_guard`]). The default is open.

@@ -2220,6 +2220,8 @@ fn gps_position_in_self_telemetry_only_with_a_fix_and_permission() {
         satellites: 8,
         last_fix_age_s: 5,
         next_search_s: 100,
+        acquiring_s: 0,
+        fix_live: false,
         position_ndeg: Some((48_117_300_000, 11_516_666_667)),
     }));
     g.state.set(crate::gps::GpsState {
@@ -2385,4 +2387,97 @@ fn ui_snapshot_lists_heard_adverts_newest_first_with_clean_names() {
             .iter()
             .all(|r| r.age_s == 0)
     );
+}
+
+// ---- ZephCore 1.18.3 command checks ------------------------------------------------------------
+
+/// The stored advert timestamp of `key`, from `CMD_GET_CONTACT_BY_KEY`.
+fn advert_ts(n: &mut Node, key: &[u8; 32]) -> u32 {
+    let r = n.one(&key_cmd(CMD_GET_CONTACT_BY_KEY, key));
+    let at = 1 + 32 + 3 + 64 + 32;
+    u32::from_le_bytes([r[at], r[at + 1], r[at + 2], r[at + 3]])
+}
+
+#[test]
+fn the_app_never_lowers_a_contacts_advert_timestamp() {
+    let mut n = Node::new(9);
+    let k = some_key(150);
+    let with_ts = |ts: u32| {
+        let mut f = contact_bytes(k, b"alice", None);
+        let at = 1 + 32 + 3 + 64 + 32;
+        f[at..at + 4].copy_from_slice(&ts.to_le_bytes());
+        f
+    };
+    assert_eq!(n.one(&with_ts(500)), [RESP_CODE_OK]);
+    assert_eq!(advert_ts(&mut n, &k), 500);
+    // Lower: the update applies, the advert replay guard keeps its mark.
+    assert_eq!(n.one(&with_ts(3)), [RESP_CODE_OK]);
+    assert_eq!(advert_ts(&mut n, &k), 500);
+    // Higher: raised.
+    assert_eq!(n.one(&with_ts(900)), [RESP_CODE_OK]);
+    assert_eq!(advert_ts(&mut n, &k), 900);
+}
+
+#[test]
+fn tuning_refuses_an_airtime_factor_over_nine() {
+    let mut n = Node::new(9);
+    let tune = |af_x1000: u32| {
+        let mut t = vec![CMD_SET_TUNING_PARAMS];
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t.extend_from_slice(&af_x1000.to_le_bytes());
+        t
+    };
+    assert_eq!(n.one(&tune(9000)), [RESP_CODE_OK]);
+    assert_eq!(n.one(&tune(9001)), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
+    assert_eq!(
+        n.one(&tune(u32::MAX)),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+    assert_eq!(
+        n.role.prefs().airtime_factor,
+        9.0,
+        "the refused value is not kept"
+    );
+}
+
+#[test]
+fn small_order_keys_are_refused_at_the_command() {
+    let mut n = Node::new(9);
+    let mut one = [0u8; 32];
+    one[0] = 1; // the identity point
+    for k in [[0u8; 32], one] {
+        assert_eq!(
+            n.one(&contact_bytes(k, b"evil", None)),
+            [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+        );
+        let mut anon = key_cmd(CMD_SEND_ANON_REQ, &k);
+        anon.push(1);
+        assert_eq!(n.one(&anon), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
+    }
+    assert_eq!(
+        n.cmd(&[CMD_GET_CONTACTS])[0],
+        [RESP_CODE_CONTACTS_START, 0, 0, 0, 0]
+    );
+}
+
+#[test]
+fn set_radio_params_takes_the_narrow_bandwidths_and_refuses_others() {
+    let mut n = Node::new(9);
+    let radio = |bw_hz: u32| {
+        let mut f = vec![CMD_SET_RADIO_PARAMS];
+        f.extend_from_slice(&869_525u32.to_le_bytes());
+        f.extend_from_slice(&bw_hz.to_le_bytes());
+        f.extend_from_slice(&[8, 5]);
+        f
+    };
+    for ok in [7_800, 10_400, 15_600, 20_800, 31_250, 41_700, 62_500] {
+        assert_eq!(n.one(&radio(ok)), [RESP_CODE_OK], "{ok} Hz");
+    }
+    for bad in [100_000, 42_000, 6_900, 600_000] {
+        assert_eq!(
+            n.one(&radio(bad)),
+            [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG],
+            "{bad} Hz"
+        );
+    }
 }

@@ -191,6 +191,10 @@ impl<R: Radio> CliHost for Host<'_, '_, R> {
     fn tx_gate(&self) -> TxGate {
         self.sys.radio.tx_gate()
     }
+    fn mac_throttled(&self) -> Option<u32> {
+        Some(self.mesh.mac_throttled())
+    }
+
     fn radio_active(&mut self) -> Option<RadioActive> {
         Some(RadioActive {
             modem: self.sys.radio.modem(),

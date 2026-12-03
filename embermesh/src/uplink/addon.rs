@@ -101,6 +101,10 @@ pub struct StatusFacts<'a> {
     pub rx_air_secs: u32,
     /// Radio receive errors.
     pub recv_errors: u32,
+    /// Frames the radio received with a good CRC.
+    pub packets_recv: u32,
+    /// Frames the radio sent.
+    pub packets_sent: u32,
     /// The wall clock (UNIX seconds), trusted or not: the status timestamp.
     pub epoch: u32,
 }
@@ -810,6 +814,8 @@ impl<U: UplinkPort> UplinkAddon<U> {
             tx_air_secs: f.tx_air_secs,
             rx_air_secs: f.rx_air_secs,
             recv_errors: f.recv_errors,
+            packets_recv: f.packets_recv,
+            packets_sent: f.packets_sent,
             repeat: f.repeat,
         };
         let r = write_status_json(&mut self.stage, &s);

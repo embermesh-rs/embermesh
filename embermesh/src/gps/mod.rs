@@ -322,6 +322,8 @@ mod tests {
             satellites: 0,
             last_fix_age_s: 0,
             next_search_s: 0,
+            acquiring_s: 0,
+            fix_live: false,
             position_ndeg: Some((1_000_000_000, -2_000_000_000)),
         }));
         assert!(append_location(&g, TELEM_PERM_LOCATION, &mut lpp));

@@ -40,6 +40,8 @@ fn facts() -> StatusFacts<'static> {
         tx_air_secs: 0,
         rx_air_secs: 0,
         recv_errors: 0,
+        packets_recv: 0,
+        packets_sent: 0,
         epoch: T,
     }
 }

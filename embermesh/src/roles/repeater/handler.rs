@@ -30,7 +30,9 @@ use meshcore::region::{MAX_REGION_ENTRIES, REGION_DENY_FLOOD, RegionEntry, Regio
 use meshcore::time::UniqueTime;
 use meshcore::transport_key::TransportKeyStore;
 use meshcore::transport_key::{TRANSPORT_KEY_SIZE, TransportKey};
-use meshcore::txt::{TXT_TYPE_CLI_COMMAND, TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, c_str};
+use meshcore::txt::{
+    TXT_TYPE_CLI_COMMAND, TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, c_str, is_text_then_padding,
+};
 use zeroize::Zeroize;
 
 use crate::cli::{CliCaps, Neighbor, RegionState};
@@ -42,9 +44,9 @@ use crate::policy::{ZcConfigSource, ZcPolicyConfig};
 use crate::prefs::{LOOP_DETECT_MINIMAL, LOOP_DETECT_MODERATE, NodePrefs, cstr_bytes};
 use crate::role::Slot;
 use crate::roles::server::{
-    ClockAnchor, PwMatch, ReplyRoute, ReplyScope, ScopeChoice, Secret, StatsInput, TsFlush,
-    admin_last, choose_reply_route, choose_reply_scope, copy_path, hop_limit_exceeded, is_due,
-    is_unscoped_flood, match_password, read_u32,
+    ClockAnchor, PwMatch, ReplyEchoGuard, ReplyRoute, ReplyScope, ScopeChoice, Secret, StatsInput,
+    TsFlush, admin_last, choose_reply_route, choose_reply_scope, copy_path, echo_plain,
+    hop_limit_exceeded, is_due, is_unscoped_flood, match_password, read_u32,
 };
 use crate::uplink::addon::{NoUplink, UplinkHook};
 
@@ -145,8 +147,10 @@ pub struct RepeaterMesh<A = NoUplink> {
     discover_limiter: RateLimiter,
     anon_limiter: RateLimiter,
     login_fail_limiter: RateLimiter,
-    /// Wrong-password attempts over the limit (ZephCore only logs them).
+    /// Logins refused by the failed-login limit (ZephCore only logs them).
     pub(crate) login_rate_limited: u32,
+    /// The last CLI replies, refused when they come back as commands.
+    pub(crate) reply_echo: ReplyEchoGuard,
     pending_discover_tag: u32,
     pending_discover_until: u32,
     unique: UniqueTime,
@@ -205,6 +209,7 @@ impl<A: UplinkHook> RepeaterMesh<A> {
             anon_limiter: RateLimiter::new(0, 0),
             login_fail_limiter: RateLimiter::new(0, 0),
             login_rate_limited: 0,
+            reply_echo: ReplyEchoGuard::new(),
             pending_discover_tag: 0,
             pending_discover_until: 0,
             unique: UniqueTime::new(),
@@ -271,7 +276,8 @@ impl<A: UplinkHook> RepeaterMesh<A> {
         // A backward step would otherwise wedge these shut until the wall clock catches up.
         self.discover_limiter.reset();
         self.anon_limiter.reset();
-        self.login_fail_limiter.reset();
+        // The failed-login window moves with the clock: a step must not reopen guessing.
+        self.login_fail_limiter.shift(delta);
     }
 
     /// The CLI caps.
@@ -563,6 +569,20 @@ impl<A: UplinkHook> RepeaterMesh<A> {
         let now_rtc = ctx.rtc().now();
         let known = text.first() == Some(&0) && self.acl.get_client(&sender.pub_key).is_some();
         if !known {
+            // While the failed-login limit is spent no password is compared, the right one
+            // included: otherwise guessing is limited by airtime only. ACL clients (a blank
+            // re-login) and the console still get in.
+            // The sender's key already being an admin entry is authenticated (the request
+            // decrypted with its ECDH secret), so the limit does not lock admins out; guests and
+            // members are held to it.
+            let admin_entry = self
+                .acl
+                .get_client(&sender.pub_key)
+                .is_some_and(|c| c.is_admin());
+            if self.login_fail_limiter.blocked(now_rtc) && !admin_entry {
+                self.login_rate_limited = self.login_rate_limited.saturating_add(1);
+                return 0;
+            }
             // Zero-padded, full-width constant-time compare (strnlen caps at 15).
             let mut admin_pw = [0u8; 16];
             let mut guest_pw = [0u8; 16];
@@ -579,7 +599,8 @@ impl<A: UplinkHook> RepeaterMesh<A> {
             } else if matched == PwMatch::Guest {
                 PERM_ACL_GUEST
             } else {
-                // ZephCore only counts and logs over-limit attempts; it never blocks on them.
+                // A wrong password counts against the limit; once it is spent, `blocked` above
+                // refuses every password until the window ends.
                 if !self.login_fail_limiter.allow(now_rtc) {
                     self.login_rate_limited = self.login_rate_limited.saturating_add(1);
                 }
@@ -615,6 +636,8 @@ impl<A: UplinkHook> RepeaterMesh<A> {
             let prev_perms = client.permissions;
             let secret_changed = client.shared_secret != *secret;
             client.last_timestamp = sender_ts;
+            // A login clears a forged request mark.
+            client.last_req_timestamp = sender_ts;
             self.ts_flush.note(ctx.millis());
             client.last_activity = now_rtc;
             // The role only ever escalates; revoking admin is for the CLI.
@@ -627,6 +650,29 @@ impl<A: UplinkHook> RepeaterMesh<A> {
                 // Flush admin sessions now: the entry carries the session's secret.
                 self.pending_save |= SaveMask::ACL;
             }
+        } else {
+            // A blank re-login of a known client proves no password, so it never moves
+            // `last_timestamp` (the mark of login and CLI). A fresh one clears a forged request
+            // mark; one at or below the mark is a replay and gets no reply (so no path return
+            // echoing its outer path). An admin's must also beat the clock floor.
+            let floor = self.anchor.floor(now_rtc, ctx.millis());
+            let Some(client) = self.acl.get_client_mut(&sender.pub_key) else {
+                return 0;
+            };
+            // Blank re-logins keep their own mark too, so a recorded one cannot be replayed;
+            // the request mark is never lowered by one.
+            let newest = if client.is_admin() {
+                admin_last(client.last_timestamp, floor)
+            } else {
+                client.last_timestamp
+            }
+            .max(client.last_blank_timestamp);
+            if sender_ts <= newest {
+                return 0; // possible replay
+            }
+            client.last_blank_timestamp = sender_ts;
+            client.last_req_timestamp = client.last_req_timestamp.max(sender_ts);
+            self.ts_flush.note(ctx.millis());
         }
         let Some(client) = self.acl.get_client_mut(&sender.pub_key) else {
             return 0;
@@ -682,7 +728,13 @@ impl<A: UplinkHook> RepeaterMesh<A> {
         let mut reply_path_len = OUT_PATH_UNKNOWN;
         let direct = p.is_route_direct();
         let len = if kind == 0 || kind >= b' ' {
-            self.handle_login(ctx, p, sender, secret, data, &mut reply)
+            // A password is text, then zero padding; anything else is dropped before it can
+            // move a client's timestamp.
+            if is_text_then_padding(&data[4..], false) {
+                self.handle_login(ctx, p, sender, secret, data, &mut reply)
+            } else {
+                0
+            }
         } else if direct
             && matches!(
                 kind,
@@ -785,6 +837,22 @@ impl<A: UplinkHook> RepeaterMesh<A> {
         // The replay window was checked and advanced when the request arrived.
         let admin = client.is_admin();
         self.handle_request(admin, job.ts, &job.data, rtc_now, stats, reply)
+    }
+
+    /// Whether [`handle_request`](Self::handle_request) answers `payload` (the request after the
+    /// timestamp) from a client that is `admin` or not. Only such a request moves the client's
+    /// request mark, as ZephCore, which advances it only for a request it answers.
+    fn req_answerable(admin: bool, payload: &[u8]) -> bool {
+        match payload.first() {
+            Some(
+                &(REQ_TYPE_GET_STATUS | REQ_TYPE_GET_TELEMETRY_DATA | REQ_TYPE_GET_OWNER_INFO),
+            ) => true,
+            Some(&REQ_TYPE_GET_ACCESS_LIST) => {
+                admin && payload.get(1) == Some(&0) && payload.get(2) == Some(&0)
+            }
+            Some(&REQ_TYPE_GET_NEIGHBOURS) => payload.get(1) == Some(&0) && payload.len() >= 7,
+            _ => false,
+        }
     }
 
     /// `handleRequest`; `payload` is the request after the timestamp.
@@ -996,11 +1064,19 @@ impl<A: UplinkHook> RepeaterMesh<A> {
         temp[4] = TXT_TYPE_CLI_DATA << 2;
         let n = text.len().min(160);
         temp[5..5 + n].copy_from_slice(&text.as_bytes()[..n]);
+        self.reply_echo.note(&temp[..5 + n]);
+        // The newest reply to this client is remembered apart (its hash, saved with the ACL as
+        // the guard is), so it is refused as a command even once the guard has forgotten it.
+        if let Some(c) = self.acl.get_client_mut(&job.client.pub_key) {
+            c.last_reply_hash = ReplyEchoGuard::hash_of(&temp[..5 + n]);
+        }
+        self.ts_flush.note(ctx.millis());
         if let Some(h) =
             ctx.create_datagram(PAYLOAD_TYPE_TXT_MSG, &job.client, &secret.0, &temp[..5 + n])
         {
             self.send_to_client(ctx, h, out, CLI_REPLY_DELAY_MS, job.hash_size, &job.scope);
         }
+        temp.zeroize();
     }
 
     /// A REQ or CLI text from a known client; queues it for the role.
@@ -1020,16 +1096,17 @@ impl<A: UplinkHook> RepeaterMesh<A> {
         let admin = client.is_admin();
         let now_rtc = ctx.rtc().now();
         // Admin messages must also beat the clock floor; a client of another role is held to its
-        // own last timestamp only.
-        let last_ts = if admin {
-            admin_last(
-                client.last_timestamp,
-                self.anchor.floor(now_rtc, ctx.millis()),
-            )
+        // own last timestamp only. Requests keep their own mark, so a request (perhaps forged,
+        // by guessing the 16-bit MAC) cannot lock the admin out of login and CLI.
+        let floor = if admin {
+            self.anchor.floor(now_rtc, ctx.millis())
         } else {
-            client.last_timestamp
+            0
         };
+        let last_ts = admin_last(client.last_timestamp, floor);
+        let last_req = admin_last(client.last_req_timestamp, floor);
         let raw_last = client.last_timestamp;
+        let last_reply = client.last_reply_hash;
         let out = (client.out_path_len != OUT_PATH_UNKNOWN)
             .then_some((client.out_path, client.out_path_len));
         if data.len() < 5 || self.jobs.is_full() {
@@ -1051,15 +1128,17 @@ impl<A: UplinkHook> RepeaterMesh<A> {
         job.path[..pl].copy_from_slice(&p.path[..pl]);
 
         if ty == PAYLOAD_TYPE_REQ {
-            // Replay check and window update happen here, in arrival order, so a CLI text
-            // arriving in the same poll cannot make this request look like a replay. (ZephCore
-            // advances the window only for a request it can answer; here any request from a
-            // known client does.)
-            if ts <= last_ts {
+            // Replay check and mark update happen here, in arrival order. Only a request the
+            // repeater answers moves the request mark, as ZephCore.
+            // One of our own CLI replies relabelled as a request is refused too.
+            if ts <= last_req
+                || !Self::req_answerable(admin, &data[4..])
+                || self.reply_echo.matches(echo_plain(data))
+            {
                 return;
             }
             if let Some(c) = self.acl.get_by_idx_mut(usize::from(sender)) {
-                c.last_timestamp = ts;
+                c.last_req_timestamp = ts;
                 c.last_activity = now_rtc;
                 self.ts_flush.note(ctx.millis());
             }
@@ -1071,6 +1150,18 @@ impl<A: UplinkHook> RepeaterMesh<A> {
                 flags,
                 TXT_TYPE_PLAIN | TXT_TYPE_CLI_DATA | TXT_TYPE_CLI_COMMAND
             ) {
+                return;
+            }
+            // A command is text, then zero padding (a plain text may carry its attempt number
+            // and padding hint); anything else is dropped before it can move the mark.
+            if !is_text_then_padding(&data[5..], flags == TXT_TYPE_PLAIN) {
+                return;
+            }
+            // One of our own CLI replies coming back with the hash bytes swapped: remembered, or
+            // the newest reply sent to this client.
+            if self.reply_echo.matches(echo_plain(data))
+                || ReplyEchoGuard::hash_of(echo_plain(data)) == last_reply
+            {
                 return;
             }
             if ts < last_ts {
@@ -1142,6 +1233,12 @@ impl<A: UplinkHook> MeshHandler for RepeaterMesh<A> {
 
     fn extra_ack_transmit_count(&self) -> u8 {
         self.prefs.multi_acks
+    }
+
+    /// A server budgets failed datagrams per source hash (ZephCore `MacFailThrottle`): its
+    /// clients' requests and commands are what a 16-bit MAC search targets.
+    fn mac_fail_throttle(&self) -> bool {
+        true
     }
 
     fn search_peers_by_hash(

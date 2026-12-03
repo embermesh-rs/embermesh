@@ -23,8 +23,8 @@ use crate::ext::contention::flood_jitter_max_ms;
 use crate::prefs::BuildDefaults;
 use crate::role::{Driver, IdentitySource, Step, perform};
 use crate::roles::server::{
-    ReplyRoute, ScopeChoice, choose_reply_route, choose_reply_scope, hop_limit_exceeded,
-    is_unscoped_flood,
+    ReplyEchoGuard, ReplyRoute, ScopeChoice, choose_reply_route, choose_reply_scope,
+    hop_limit_exceeded, is_unscoped_flood,
 };
 use crate::storage::ram::{RamStorage, block_on};
 use crate::testkit::{ManualRtc, QueueRadio, Rig, XorShiftRng};
@@ -671,18 +671,33 @@ fn login_over_a_flood_gets_a_path_return() {
 }
 
 #[test]
-fn failed_logins_are_counted_over_the_limit_but_never_block_a_good_one() {
+fn failed_logins_over_the_limit_block_every_password_until_the_window_ends() {
     let (mut w, c) = world_with_client();
     let rep = w.nodes[0].pub_key();
     w.run(2);
-    for i in 0..6u32 {
+    let member = Client::new(61);
+    admin_login(&mut w, 0, &member, 50);
+    for i in 0..4u32 {
         w.inject(0, &c.login(&rep, 10 + i, b"bad", ROUTE_TYPE_DIRECT));
         w.run(5);
     }
-    // 4 per 180 s are allowed; the 5th and 6th are over the limit.
-    assert_eq!(w.nodes[0].role.handler().login_rate_limited(), 2);
+    // 4 per 180 s spend the limit; nothing over it yet.
+    assert_eq!(w.nodes[0].role.handler().login_rate_limited(), 0);
+    // Now no password is compared, the right one included.
     let t = w.t;
-    admin_login(&mut w, 0, &c, 100);
+    w.inject(0, &c.login(&rep, 100, b"password", ROUTE_TYPE_DIRECT));
+    w.run(500);
+    assert!(replies_to(&w, 0, &c, t).is_empty(), "blocked");
+    assert_eq!(w.nodes[0].role.handler().login_rate_limited(), 1);
+    // A known client's blank re-login compares no password: it still gets in.
+    let t = w.t;
+    w.inject(0, &member.login(&rep, 60, b"", ROUTE_TYPE_DIRECT));
+    w.run(500);
+    assert_eq!(replies_to(&w, 0, &member, t).len(), 1);
+    // After the 180 s window the right password works again.
+    w.nodes[0].rig.rtc.0 += 181;
+    let t = w.t;
+    admin_login(&mut w, 0, &c, 101);
     assert_eq!(replies_to(&w, 0, &c, t).len(), 1);
 }
 
@@ -925,8 +940,10 @@ fn remote_cli_queue_holds_four() {
     w.run(2);
     admin_login(&mut w, 0, &c, 100);
     let t = w.t;
+    // Client clock ahead of the node's, so no command is at or before a reply's timestamp.
+    let base = T0_RTC + 10_000;
     for i in 0..6u32 {
-        let f = c.txt(&rep, 400 + i, TXT_TYPE_CLI_DATA, "board");
+        let f = c.txt(&rep, base + i, TXT_TYPE_CLI_DATA, "board");
         w.inject(0, &f);
     }
     w.run(2_000);
@@ -934,7 +951,7 @@ fn remote_cli_queue_holds_four() {
     // The two dropped ones did not advance the replay window: a resend with other text works
     // (the identical packet is in the seen table).
     let t = w.t;
-    w.inject(0, &c.txt(&rep, 404, TXT_TYPE_CLI_DATA, "ver"));
+    w.inject(0, &c.txt(&rep, base + 4, TXT_TYPE_CLI_DATA, "ver"));
     w.run(8_000);
     assert_eq!(replies_to(&w, 0, &c, t).len(), 1);
 }
@@ -1447,6 +1464,12 @@ fn without_a_sidecar_the_clock_floor_still_refuses_old_commands() {
             Ok(())
         );
         let mut store = core::mem::take(&mut node.store);
+        // Both sidecars are lost (the marks file would still hold the request mark).
+        block_on(crate::storage::Storage::remove(
+            &mut store,
+            "/repeater/acl_mk",
+        ))
+        .unwrap();
         match damage {
             0 => block_on(crate::storage::Storage::remove(
                 &mut store,
@@ -1455,7 +1478,8 @@ fn without_a_sidecar_the_clock_floor_still_refuses_old_commands() {
             .unwrap(),
             1 => {
                 let mut f = store.get("/repeater/acl_ts").unwrap().to_vec();
-                f[8] ^= 0xFF; // damaged key bytes: the checksum fails
+                let last = f.len() - 1;
+                f[last] ^= 0xFF; // a damaged checksum
                 store.put("/repeater/acl_ts", &f).unwrap();
             }
             _ => store.put("/repeater/acl_ts", b"junk").unwrap(),
@@ -1721,8 +1745,8 @@ fn gps_commands_reach_the_receiver() {
     use crate::cli::{GpsInfo, GpsState};
     let mut n = Node::new(22);
     // No receiver at all: the commands answer as without one.
-    assert!(cli(&mut n, 100, "gps").contains("Can't find GPS"));
-    assert!(cli(&mut n, 200, "gps on").contains("gps toggle not found"));
+    assert!(cli(&mut n, 100, "gps").contains("Error, gps provider not found"));
+    assert!(cli(&mut n, 200, "gps on").contains("Error, gps toggle not found"));
 
     let g = fake_gps(&mut n);
     g.available.set(true);
@@ -1731,17 +1755,19 @@ fn gps_commands_reach_the_receiver() {
         satellites: 8,
         last_fix_age_s: 3,
         next_search_s: 0,
+        acquiring_s: 0,
+        fix_live: false,
         position_ndeg: Some((48_117_300_000, 11_516_666_667)),
     }));
-    assert!(cli(&mut n, 300, "gps").contains("off"));
-    assert!(cli(&mut n, 400, "gps on").contains("ok"));
+    assert!(cli(&mut n, 300, "gps").contains("> off, "));
+    assert!(cli(&mut n, 400, "gps on").contains("OK"));
     assert!(fake_gps(&mut n).enabled.get());
     assert_eq!(n.role.zc.inner().prefs.gps_enabled, 1);
-    assert!(cli(&mut n, 500, "gps").contains("on, active, fix, 8 sats"));
-    assert!(cli(&mut n, 600, "gps sync").contains("ok"));
+    assert!(cli(&mut n, 500, "gps").contains("> on, active, 8 sats 3s ago, "));
+    assert!(cli(&mut n, 600, "gps sync").contains("OK"));
     assert_eq!(fake_gps(&mut n).fresh.get(), 1);
     // `gps setloc` copies the live position into the prefs.
-    assert!(cli(&mut n, 700, "gps setloc").contains("ok"));
+    assert!(cli(&mut n, 700, "gps setloc").contains("OK"));
     let p = &n.role.zc.inner().prefs;
     assert!((p.node_lat - 48.1173).abs() < 1e-9 && (p.node_lon - 11.516_666_667).abs() < 1e-9);
     // `set gps duty` and `gps standby` reach it, `get gps duty` reads it back.
@@ -1752,11 +1778,11 @@ fn gps_commands_reach_the_receiver() {
     assert_eq!(fake_gps(&mut n).standby_max.get(), 120);
     // `sensor get/set gps` is the same switch.
     assert!(cli(&mut n, 1100, "sensor get gps").contains("1"));
-    assert!(cli(&mut n, 1200, "gps off").contains("ok"));
+    assert!(cli(&mut n, 1200, "gps off").contains("OK"));
     assert!(!fake_gps(&mut n).enabled.get());
     assert_eq!(n.role.zc.inner().prefs.gps_enabled, 0);
     assert!(cli(&mut n, 1300, "sensor get gps").contains("0"));
-    assert!(cli(&mut n, 1400, "gps diag").contains("req:0 en:1"));
+    assert!(cli(&mut n, 1400, "gps diag").contains("> req:0 en:1"));
     // A receiver that was not found takes no commands.
     fake_gps(&mut n).available.set(false);
     assert!(cli(&mut n, 1500, "gps sync").contains("gps provider not found"));
@@ -1772,4 +1798,293 @@ fn gps_device_switch_is_saved_and_the_receiver_is_not_told_twice() {
     assert!(fx.save.contains(SaveMask::PREFS));
     assert_eq!(n.role.zc.inner().prefs.gps_enabled, 0);
     assert!(!n.step(200).save.contains(SaveMask::PREFS));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Replay marks, reflected replies and text padding
+// ---------------------------------------------------------------------------------------------
+
+/// The text of a CLI reply's plaintext (`[ts][flags][text][padding]`).
+fn reply_text(d: &[u8]) -> &[u8] {
+    c_str(&d[5..])
+}
+
+fn marks(w: &World, c: &Client) -> (u32, u32) {
+    let e = w.nodes[0]
+        .role
+        .handler()
+        .acl()
+        .get_client(&c.pubk())
+        .unwrap()
+        .clone();
+    (e.last_timestamp, e.last_req_timestamp)
+}
+
+#[test]
+fn a_forged_far_future_request_locks_out_neither_cli_nor_login() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    w.run(2);
+    admin_login(&mut w, 0, &c, 100);
+    // A request with a far-future timestamp (one found by guessing the 16-bit MAC looks the
+    // same once decrypted) is answered and moves only the request mark.
+    assert!(answered(&mut w, &c, u32::MAX - 5));
+    assert_eq!(marks(&w, &c), (100, u32::MAX - 5));
+    // CLI still works.
+    let t = w.t;
+    w.inject(0, &c.txt(&rep, 101, TXT_TYPE_CLI_DATA, "ver"));
+    w.run(1_000);
+    assert_eq!(
+        replies_to(&w, 0, &c, t).len(),
+        1,
+        "CLI after a forged request"
+    );
+    // Requests are held by the forged mark until a login clears it.
+    assert!(!answered(&mut w, &c, 102));
+    admin_login(&mut w, 0, &c, 103);
+    assert_eq!(marks(&w, &c), (103, 103));
+    assert!(answered(&mut w, &c, 104));
+}
+
+#[test]
+fn a_request_the_repeater_cannot_answer_moves_no_mark() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    w.run(2);
+    admin_login(&mut w, 0, &c, 100);
+    let t = w.t;
+    w.inject(0, &c.req(&rep, 5_000, &[0x55]));
+    w.run(500);
+    assert!(replies_to(&w, 0, &c, t).is_empty());
+    assert_eq!(marks(&w, &c), (100, 100));
+    assert!(answered(&mut w, &c, 200));
+}
+
+#[test]
+fn a_blank_re_login_at_or_below_the_mark_is_a_replay() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    w.run(2);
+    admin_login(&mut w, 0, &c, 100);
+    for ts in [99, 100] {
+        let t = w.t;
+        w.inject(0, &c.login(&rep, ts, b"", ROUTE_TYPE_DIRECT));
+        w.run(500);
+        assert!(
+            replies_to(&w, 0, &c, t).is_empty(),
+            "blank re-login at {ts}"
+        );
+    }
+    // A fresh one is answered. It never moves the CLI mark and never lowers the request mark
+    // (only a password login clears a forged one).
+    assert!(answered(&mut w, &c, u32::MAX - 1));
+    let t = w.t;
+    let blank = c.login(&rep, 150, b"", ROUTE_TYPE_DIRECT);
+    w.inject(0, &blank);
+    w.run(500);
+    assert_eq!(replies_to(&w, 0, &c, t).len(), 1);
+    assert_eq!(marks(&w, &c), (100, u32::MAX - 1));
+    let e = w.nodes[0]
+        .role
+        .handler()
+        .acl()
+        .get_client(&c.pubk())
+        .unwrap()
+        .clone();
+    assert_eq!(e.last_blank_timestamp, 150);
+    // An older blank re-login, above the CLI mark but at or below the blank mark, gets no
+    // reply (a recorded one at 150 is the same case once the seen table has forgotten it).
+    for ts in [120, 101] {
+        let t = w.t;
+        let f = c.login(&rep, ts, b"", ROUTE_TYPE_DIRECT);
+        w.inject(0, &f);
+        w.run(500);
+        assert!(
+            replies_to(&w, 0, &c, t).is_empty(),
+            "replayed blank at {ts}"
+        );
+    }
+}
+
+#[test]
+fn a_reflected_cli_reply_is_not_run_as_a_command() {
+    let (mut w, c) = world_epoch(EPOCH_OK);
+    let rep = w.nodes[0].pub_key();
+    admin_login(&mut w, 0, &c, T0_RTC - 100);
+    let password =
+        |w: &mut World| cstr_bytes(&w.nodes[0].role.zc.inner_mut().prefs.password).to_vec();
+    let t = w.t;
+    w.inject(
+        0,
+        &c.txt(&rep, T0_RTC - 99, TXT_TYPE_CLI_DATA, "password newpw1"),
+    );
+    w.run(1_000);
+    let r = replies_to(&w, 0, &c, t);
+    assert_eq!(r.len(), 1);
+    let d = r[0].1.clone();
+    assert_eq!(reply_text(&d), b"password now: newpw1");
+    // Someone on air swaps the hash bytes and sends the reply back: same secret, same
+    // plaintext, a timestamp newer than the mark. Run, it would set the password to
+    // "now: newpw1".
+    let n = 5 + reply_text(&d).len();
+    let reflected = c.datagram(&rep, PAYLOAD_TYPE_TXT_MSG, &d[..n], ROUTE_TYPE_DIRECT);
+    let t = w.t;
+    w.inject(0, &reflected);
+    w.run(1_000);
+    assert!(replies_to(&w, 0, &c, t).is_empty());
+    assert_eq!(password(&mut w), b"newpw1");
+    assert_eq!(marks(&w, &c).0, T0_RTC - 99, "the reflection moved no mark");
+
+    // After a reboot through the store the guard and the reply mark are still there.
+    let mut w = reboot(w, EPOCH_OK);
+    let rep = w.nodes[0].pub_key();
+    // (The test harness persists the ACL at the reboot, not the prefs.)
+    let before = password(&mut w);
+    let t = w.t;
+    w.inject(0, &reflected);
+    w.run(1_000);
+    assert!(
+        replies_to(&w, 0, &c, t).is_empty(),
+        "reflected after a reboot"
+    );
+    assert_eq!(password(&mut w), before);
+
+    // Another admin's 16 commands push the reply out of the guard; the client's own reply
+    // mark (its newest reply) still refuses it.
+    let other = Client::new(77);
+    admin_login(&mut w, 0, &other, T0_RTC + 500);
+    for i in 0..ReplyEchoGuard::SLOTS as u32 {
+        let t = w.t;
+        w.inject(
+            0,
+            &other.txt(&rep, T0_RTC + 1_000 + i, TXT_TYPE_CLI_DATA, "ver"),
+        );
+        w.run(1_000);
+        assert_eq!(replies_to(&w, 0, &other, t).len(), 1, "command {i}");
+    }
+    let t = w.t;
+    w.inject(0, &reflected);
+    w.run(1_000);
+    assert!(
+        replies_to(&w, 0, &c, t).is_empty(),
+        "reflected after 16 other replies"
+    );
+    assert_eq!(password(&mut w), before);
+    // Commands back to back, at or below the node's reply timestamp (the client's clock is
+    // behind the node's here), still run: replies are told apart by their content.
+    for ts in [T0_RTC - 98, T0_RTC - 97] {
+        let t = w.t;
+        w.inject(0, &c.txt(&rep, ts, TXT_TYPE_CLI_DATA, "ver"));
+        w.run(1_000);
+        assert_eq!(replies_to(&w, 0, &c, t).len(), 1, "command at {ts}");
+    }
+}
+
+#[test]
+fn texts_and_passwords_must_be_text_then_zero_padding() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    w.run(2);
+    // A login whose password is followed by garbage is dropped: no entry, no reply.
+    let mut plain = 100u32.to_le_bytes().to_vec();
+    plain.extend_from_slice(b"password\0\x07");
+    let mut payload = vec![rep.pub_key[0]];
+    payload.extend_from_slice(&c.pubk());
+    let mut ct = [0u8; 200];
+    let n = encrypt_then_mac(&c.secret(&rep), &mut ct, &plain);
+    payload.extend_from_slice(&ct[..n]);
+    let t = w.t;
+    w.inject(
+        0,
+        &build(
+            ROUTE_TYPE_DIRECT,
+            PAYLOAD_TYPE_ANON_REQ,
+            None,
+            &[],
+            &payload,
+        ),
+    );
+    w.run(500);
+    assert!(replies_to(&w, 0, &c, t).is_empty());
+    assert!(
+        w.nodes[0]
+            .role
+            .handler()
+            .acl()
+            .get_client(&c.pubk())
+            .is_none()
+    );
+
+    admin_login(&mut w, 0, &c, 100);
+    // A command with a control character, or garbage after its NUL, moves nothing.
+    for (ts, body) in [(500u32, &b"ver\x01"[..]), (501, b"ver\0\0\x09")] {
+        let mut plain = ts.to_le_bytes().to_vec();
+        plain.push(TXT_TYPE_CLI_DATA << 2);
+        plain.extend_from_slice(body);
+        let t = w.t;
+        w.inject(
+            0,
+            &c.datagram(&rep, PAYLOAD_TYPE_TXT_MSG, &plain, ROUTE_TYPE_DIRECT),
+        );
+        w.run(1_000);
+        assert!(replies_to(&w, 0, &c, t).is_empty(), "ts {ts}");
+    }
+    assert_eq!(marks(&w, &c).0, 100);
+    let t = w.t;
+    w.inject(0, &c.txt(&rep, 101, TXT_TYPE_CLI_DATA, "ver"));
+    w.run(1_000);
+    assert_eq!(replies_to(&w, 0, &c, t).len(), 1);
+}
+
+#[test]
+fn an_admin_key_gets_past_a_spent_login_limit_and_others_do_not() {
+    let (mut w, admin) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    w.run(2);
+    admin_login(&mut w, 0, &admin, 100);
+    let member = Client::new(61);
+    w.inject(0, &member.login(&rep, 100, b"guest", ROUTE_TYPE_DIRECT));
+    w.run(400);
+    // Someone spends the limit.
+    let stranger = Client::new(62);
+    for i in 0..4u32 {
+        w.inject(0, &stranger.login(&rep, 10 + i, b"bad", ROUTE_TYPE_DIRECT));
+        w.run(5);
+    }
+    // The admin's key is an admin entry (the request decrypted with its secret): checked.
+    let t = w.t;
+    admin_login(&mut w, 0, &admin, 101);
+    assert_eq!(replies_to(&w, 0, &admin, t).len(), 1, "admin locked out");
+    // Anyone else, a known guest included, waits for the window.
+    let t = w.t;
+    w.inject(0, &member.login(&rep, 101, b"password", ROUTE_TYPE_DIRECT));
+    w.run(500);
+    assert!(replies_to(&w, 0, &member, t).is_empty(), "guest not held");
+}
+
+#[test]
+fn failed_datagrams_are_throttled_per_source_hash_and_counted() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    w.run(2);
+    admin_login(&mut w, 0, &c, 100);
+    assert!(console(&mut w, 0, "get mac.throttled").contains("-> > 0"));
+    // Datagrams claiming the client's hash with a MAC that never verifies.
+    let forged = |n: u8| {
+        let mut plain = (200 + u32::from(n)).to_le_bytes().to_vec();
+        plain.push(0x01);
+        let mut payload = vec![rep.pub_key[0], c.pubk()[0]];
+        let mut ct = [0u8; 64];
+        let k = encrypt_then_mac(&[0x5A; 32], &mut ct, &plain);
+        payload.extend_from_slice(&ct[..k]);
+        build(ROUTE_TYPE_DIRECT, PAYLOAD_TYPE_REQ, None, &[], &payload)
+    };
+    for n in 0..6 {
+        w.inject(0, &forged(n));
+        w.run(5);
+    }
+    // 4 failures spend the budget; the next two are not decrypted.
+    assert!(console(&mut w, 0, "get mac.throttled").contains("-> > 2"));
+    // The real client is held until the window ends too.
+    assert!(!answered(&mut w, &c, 300));
 }

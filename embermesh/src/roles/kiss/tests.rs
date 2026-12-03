@@ -136,7 +136,7 @@ struct Fix<R: Radio> {
 impl<R: Radio> Fix<R> {
     fn with_radio(radio: R) -> Self {
         let mut modem = KissModem::new();
-        modem.init_defaults(500.0);
+        modem.init_defaults(500.0, false);
         Self {
             modem,
             radio,
@@ -523,6 +523,10 @@ fn set_radio_rejects_out_of_range_and_short_requests() {
         radio_req(869_618_000, 62_500, 13, 5),
         radio_req(869_618_000, 62_500, 8, 4),
         radio_req(869_618_000, 62_500, 8, 9),
+        // In range but no LoRa bandwidth, and a wide one an SX126x does not have.
+        radio_req(869_618_000, 100_000, 8, 5),
+        radio_req(869_618_000, 42_000, 8, 5),
+        radio_req(869_618_000, 203_000, 8, 5),
     ];
     for r in &bad {
         f.expect_err(HW_CMD_SET_RADIO, r, HW_ERR_INVALID_PARAM);
@@ -535,8 +539,15 @@ fn set_radio_rejects_out_of_range_and_short_requests() {
     ] {
         assert_eq!(f.reply(HW_CMD_SET_RADIO, &r), (HW_RESP_OK, vec![]));
     }
+    // The wide bandwidths need an LR2021, not only a wider limit.
+    f.modem.init_defaults(1000.0, false);
+    f.expect_err(
+        HW_CMD_SET_RADIO,
+        &radio_req(2_400_000_000, 812_500, 8, 5),
+        HW_ERR_INVALID_PARAM,
+    );
     // A 1000 kHz bandwidth needs the LR2021 build limit.
-    f.modem.init_defaults(1000.0);
+    f.modem.init_defaults(1000.0, true);
     assert_eq!(
         f.reply(HW_CMD_SET_RADIO, &radio_req(2_400_000_000, 812_500, 8, 5))
             .0,
@@ -573,7 +584,7 @@ fn rssi_is_the_last_sample_or_no_callback() {
         let mut radio = QueueRadio::<1>::new();
         let id = identity();
         let mut m = KissModem::new();
-        m.init_defaults(500.0);
+        m.init_defaults(500.0, false);
         let mut io = KissIo {
             radio: &mut radio,
             host: &mut host,
@@ -1500,7 +1511,7 @@ fn replay(input: &Value) -> Vec<Value> {
     let mut prv = unhex(&input["self_prv"]);
     prv.extend(unhex(&input["self_pub"]));
     f.id = LocalIdentity::import(&prv).expect("self identity");
-    f.modem.init_defaults(500.0);
+    f.modem.init_defaults(500.0, false);
 
     let flush_serial = |f: &mut Fix<ScriptRadio>, log: &Log, t: u32| {
         if !f.host.out.is_empty() {

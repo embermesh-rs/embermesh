@@ -15,12 +15,14 @@ use super::util::{
     parse_text_parts, skip_space, strtof, strtol, utf8_prefix, write_fixed, write_hex, write_utc,
 };
 use super::{Cx, region, reply, say};
-use crate::effects::{AdvertRequest, ModemConfig, RadioChange, RebootKind, SaveMask};
+use crate::effects::{
+    AdvertRequest, ModemConfig, RadioChange, RebootKind, SaveMask, TEMPRADIO_MAX_MINS,
+};
 use crate::prefs::{
-    ADVERT_LOC_NONE, ADVERT_LOC_PREFS, CAD_OFFSET_MAX, CAD_OFFSET_MIN, EXTRA_SF_MAX,
-    GPS_INTERVAL_MAX_SEC, GPS_STANDBY_MAX_DEFAULT_SEC, LOOP_DETECT_MINIMAL, LOOP_DETECT_MODERATE,
-    LOOP_DETECT_STRICT, NodePrefs, RADIO_BW_MIN_KHZ, RADIO_FREQ_MAX_MHZ, RADIO_FREQ_MIN_MHZ,
-    clamp_gps_interval, tz_offset_minutes, tz_offset_sanitize,
+    ADVERT_LOC_NONE, ADVERT_LOC_PREFS, AIRTIME_FACTOR_MAX, CAD_OFFSET_MAX, CAD_OFFSET_MIN,
+    EXTRA_SF_MAX, GPS_INTERVAL_MAX_SEC, GPS_STANDBY_MAX_DEFAULT_SEC, LOOP_DETECT_MINIMAL,
+    LOOP_DETECT_MODERATE, LOOP_DETECT_STRICT, NodePrefs, RADIO_FREQ_MAX_MHZ, RADIO_FREQ_MIN_MHZ,
+    clamp_gps_interval, radio_bw_valid, tz_offset_minutes, tz_offset_sanitize,
 };
 use meshcore::txt::{strip_trailing_zeros, strncpy, strzcpy};
 
@@ -45,6 +47,12 @@ fn defaults(cx: &Cx<'_>) -> NodePrefs {
 
 fn bw_max(cx: &Cx<'_>) -> f32 {
     cx.host.caps().build.bw_max_khz
+}
+
+/// [`radio_bw_valid`] for this build's radio.
+fn bw_valid(cx: &Cx<'_>, khz: f32) -> bool {
+    let b = &cx.host.caps().build;
+    radio_bw_valid(khz, b.bw_max_khz, b.radio_lr2021)
 }
 
 fn bw_range_str(cx: &Cx<'_>) -> &'static str {
@@ -239,8 +247,9 @@ pub(crate) fn handle_command(cx: &mut Cx<'_>, command: &[u8]) {
     } else if command.starts_with(b"tempradio ") {
         tempradio(cx, &command[10..]);
     } else if command.starts_with(b"password ") && skip_space(&command[9..]).is_empty() {
-        // ZephCore stores an empty admin password; refused here.
-        say!(cx, "Err - password cannot be empty");
+        // An empty admin password would disable admin login by password (ZephCore's reply).
+        // Only spaces are refused here too.
+        say!(cx, "Error: empty admin password");
     } else if command.starts_with(b"password ") {
         strzcpy(&mut cx.host.prefs_mut().password, &command[9..]);
         cx.save_prefs();
@@ -289,48 +298,17 @@ pub(crate) fn handle_command(cx: &mut Cx<'_>, command: &[u8]) {
         }
     } else if command.starts_with(b"sensor list") {
         sensor_list(cx, command);
-    } else if command.starts_with(b"gps on") {
-        gps_toggle(cx, true);
-    } else if command.starts_with(b"gps off") {
-        gps_toggle(cx, false);
-    } else if command.starts_with(b"gps sync") {
-        if !cx.host.gps_detected() {
-            say!(cx, "gps provider not found");
-        } else if !cx.host.gps_enabled() {
-            say!(cx, "gps is off");
-        } else {
-            cx.host.gps_request_fresh_fix();
-            say!(cx, "ok");
-        }
-    } else if command == b"gps diag" {
-        if cx.host.gps_detected() {
-            let requested = cx
-                .host
-                .sensor_setting_by_key("gps")
-                .is_some_and(|v| v.as_str() == "1");
-            reply!(cx, "req:{} ", u32::from(requested));
-            let used = cx.r.len() - cx.base;
-            let cap = 160usize.saturating_sub(used);
-            let limit = cx.base + 159;
-            let mut w = Capped {
-                inner: &mut cx.r,
-                end: limit,
-            };
-            cx.host.gps_format_diagnostics(&mut w, cap);
-        } else {
-            say!(cx, "gps provider not found");
-        }
+    } else if command.starts_with(b"gps") && gps_command(cx, command) {
+        // MeshCore 1.18's `gps` commands (`CommonGpsPrefs`), see `gps_command`.
     } else if command.starts_with(b"gps setloc") {
         let (lat, lon) = cx.host.sensor_position();
         let p = cx.host.prefs_mut();
         p.node_lat = lat;
         p.node_lon = lon;
         cx.save_prefs();
-        say!(cx, "ok");
+        say!(cx, "OK");
     } else if command.starts_with(b"gps advert") {
         gps_advert(cx, command);
-    } else if command.starts_with(b"gps") {
-        gps_status(cx);
     } else if command.starts_with(b"powersaving on") {
         match cx.host.caps().power_saving {
             PowerSaving::LightSleep => {
@@ -471,12 +449,13 @@ fn tempradio(cx: &mut Cx<'_>, args: &[u8]) {
     let bw = if num > 1 { strtof(parts[1]).0 } else { 0.0 };
     let sf = if num > 2 { atoi(parts[2]) as u8 } else { 0 };
     let cr = if num > 3 { atoi(parts[3]) as u8 } else { 0 };
-    let mins = if num > 4 { atoi(parts[4]) } else { 0 };
+    // A negative count is no count: 0, refused below.
+    let mins = u32::try_from(if num > 4 { atoi(parts[4]) } else { 0 }).unwrap_or(0);
     if (RADIO_FREQ_MIN_MHZ..=RADIO_FREQ_MAX_MHZ).contains(&freq)
         && (5..=12).contains(&sf)
         && (5..=8).contains(&cr)
-        && (RADIO_BW_MIN_KHZ..=bw_max(cx)).contains(&bw)
-        && mins > 0
+        && bw_valid(cx, bw)
+        && (1..=TEMPRADIO_MAX_MINS).contains(&mins)
     {
         cx.fx.radio_reconfigure = Some(RadioChange::Temporary {
             config: ModemConfig {
@@ -485,14 +464,14 @@ fn tempradio(cx: &mut Cx<'_>, args: &[u8]) {
                 sf,
                 cr,
             },
-            timeout_mins: mins.unsigned_abs(),
+            timeout_mins: mins,
         });
         reply!(cx, "OK - temp params for {mins} mins");
     } else {
         let r = bw_range_str(cx);
         reply!(
             cx,
-            "Error: freq 150-2500, bw {r}, sf 5-12, cr 5-8, timeout>0"
+            "Error: freq 150-2500, bw {r} (a LoRa bandwidth), sf 5-12, cr 5-8, timeout 1-{TEMPRADIO_MAX_MINS}"
         );
     }
 }
@@ -568,67 +547,231 @@ fn sensor_list(cx: &mut Cx<'_>, command: &[u8]) {
     }
 }
 
-fn gps_toggle(cx: &mut Cx<'_>, on: bool) {
-    if cx
-        .host
-        .sensor_set_setting("gps", if on { "1" } else { "0" })
-    {
-        cx.host.prefs_mut().gps_enabled = u8::from(on);
-        cx.save_prefs();
-        say!(cx, "ok");
+/// `ADVERT_LOC_SHARE`: advertise the live GPS position.
+const ADVERT_LOC_SHARE: u8 = 1;
+
+/// The `gps` commands in MeshCore 1.18's form (ZephCore `handleGpsCmd`, upstream
+/// `CommonGpsPrefs`). False: not one of them (`gps setloc`, `gps advert` and anything else go
+/// on). `gps period` is the duty interval of `set gps duty`. Not ported: `gps once`,
+/// `gps firstfix` and `gps fix_stats`, which need receiver state this GPS manager does not keep.
+fn gps_command(cx: &mut Cx<'_>, command: &[u8]) -> bool {
+    let found = cx.host.gps_detected();
+    if command == b"gps" || command == b"gps fix" {
+        if !found {
+            say!(cx, "Error, gps provider not found");
+            return true;
+        }
+        let g = gps_info(cx);
+        let on = cx.host.gps_enabled();
+        let period = cx.host.gps_poll_interval_sec();
+        if command.len() == 3 {
+            gps_status_text(cx, on, &g, period);
+        } else {
+            gps_fix_text(cx, on, &g);
+        }
+    } else if command.starts_with(b"gps once") {
+        // Not ported; never read as `gps on`.
+        return false;
+    } else if command.starts_with(b"gps on") || command.starts_with(b"gps off") {
+        let on = command[5] == b'n';
+        if cx
+            .host
+            .sensor_set_setting("gps", if on { "1" } else { "0" })
+        {
+            cx.host.prefs_mut().gps_enabled = u8::from(on);
+            cx.save_prefs();
+            say!(cx, "OK");
+        } else {
+            say!(cx, "Error, gps toggle not found");
+        }
+    } else if command == b"gps period" {
+        match cx.host.gps_poll_interval_sec() {
+            0 => say!(cx, "> 0 (continuous)"),
+            s => reply!(cx, "> {s}"),
+        }
+    } else if let Some(arg) = command.strip_prefix(b"gps period ") {
+        match parse_gps_period(arg) {
+            None => say!(cx, "Error, invalid gps period"),
+            Some(_) if !found => say!(cx, "Error, gps provider not found"),
+            Some(secs) => {
+                // As upstream: a period also turns the GPS on. Clamped as `set gps duty`.
+                let val = clamp_gps_interval(secs);
+                cx.host.prefs_mut().gps_interval = val;
+                cx.host.gps_set_poll_interval_sec(val);
+                cx.host.sensor_set_setting("gps", "1");
+                cx.host.prefs_mut().gps_enabled = 1;
+                cx.save_prefs();
+                say!(cx, "OK");
+            }
+        }
+    } else if command.starts_with(b"gps sync") {
+        if !found {
+            say!(cx, "Error, gps provider not found");
+        } else if !cx.host.gps_enabled() {
+            say!(cx, "Error, gps is off");
+        } else {
+            cx.host.gps_request_fresh_fix();
+            say!(cx, "OK");
+        }
+    } else if command == b"gps diag" {
+        if found {
+            reply!(cx, "> req:{} ", u32::from(cx.host.gps_enabled()));
+            let used = cx.r.len() - cx.base;
+            let cap = 160usize.saturating_sub(used);
+            let limit = cx.base + 159;
+            let mut w = Capped {
+                inner: &mut cx.r,
+                end: limit,
+            };
+            cx.host.gps_format_diagnostics(&mut w, cap);
+        } else {
+            say!(cx, "Error, gps provider not found");
+        }
     } else {
-        say!(cx, "gps toggle not found");
+        return false;
+    }
+    true
+}
+
+/// `gps_cli_parse_period`: digits, then an optional `s`, `m`, `h` or `d`. Saturates at
+/// `u32::MAX` seconds; `None` for anything else (empty, a sign, a fraction, junk).
+fn parse_gps_period(arg: &[u8]) -> Option<u32> {
+    let digits = arg.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let value = arg[..digits].iter().fold(0u64, |v, &d| {
+        if v <= u64::from(u32::MAX) {
+            v * 10 + u64::from(d - b'0')
+        } else {
+            v
+        }
+    });
+    let mult = match &arg[digits..] {
+        b"" | b"s" => 1,
+        b"m" => 60,
+        b"h" => 3600,
+        b"d" => 86_400,
+        _ => return None,
+    };
+    Some(u32::try_from(value.saturating_mul(mult)).unwrap_or(u32::MAX))
+}
+
+/// `gps_cli_duration`: one unit, rounded down (`45s`, `12m`, `3h`).
+fn write_gps_duration(out: &mut impl Write, secs: u32) {
+    let _ = if secs < 60 {
+        write!(out, "{secs}s")
+    } else if secs < 3600 {
+        write!(out, "{}m", secs / 60)
+    } else {
+        write!(out, "{}h", secs / 3600)
+    };
+}
+
+/// The last validated fix, if there is one: a position the receiver reported without a
+/// validated fix (no fix age) is not shown as a fix.
+fn validated_fix(g: &GpsInfo) -> Option<(i64, i64)> {
+    g.position_ndeg.filter(|_| g.last_fix_age_s != u32::MAX)
+}
+
+/// The GPS activity word: acquiring is `active`, asleep between fixes is `waiting`.
+fn gps_activity(state: GpsState) -> &'static str {
+    match state {
+        GpsState::Acquiring => "active",
+        GpsState::Standby => "waiting",
+        _ => "inactive",
+    }
+}
+
+/// `gps_cli_status`: `> on, active, 7 sats 3m ago, periodic (300s)` or `> off, continuous`.
+fn gps_status_text(cx: &mut Cx<'_>, on: bool, g: &GpsInfo, period_s: u32) {
+    cx.r.truncate(cx.base);
+    cx.r.push_str(if on { "> on, " } else { "> off, " });
+    if on {
+        cx.r.push_str(gps_activity(g.state));
+        cx.r.push_str(", ");
+        if validated_fix(g).is_some() {
+            let _ = write!(cx.r, "{} sats ", g.satellites);
+            write_gps_duration(&mut cx.r, g.last_fix_age_s);
+            cx.r.push_str(" ago, ");
+        } else {
+            cx.r.push_str("no fix, ");
+        }
+    }
+    if period_s == 0 {
+        cx.r.push_str("continuous");
+    } else {
+        let _ = write!(cx.r, "periodic ({period_s}s)");
+    }
+}
+
+/// `gps_cli_fix`: `> Fix (7 sat): lat, lon` for a live fix, `> Fix 3m ago (7 sat), acq 20s:
+/// lat, lon` for an older one, `> No fix, acq 20s` without one (`acq` only while acquiring).
+fn gps_fix_text(cx: &mut Cx<'_>, on: bool, g: &GpsInfo) {
+    let acquiring = on && g.state == GpsState::Acquiring;
+    cx.r.truncate(cx.base);
+    let Some((lat, lon)) = validated_fix(g) else {
+        cx.r.push_str("> No fix");
+        if acquiring {
+            cx.r.push_str(", acq ");
+            write_gps_duration(&mut cx.r, g.acquiring_s);
+        }
+        return;
+    };
+    // Live: still acquiring and the fix from the last 2000 ms (1 Hz NMEA).
+    if acquiring && g.fix_live {
+        let _ = write!(cx.r, "> Fix ({} sat): ", g.satellites);
+    } else {
+        cx.r.push_str("> Fix ");
+        write_gps_duration(&mut cx.r, g.last_fix_age_s);
+        let _ = write!(cx.r, " ago ({} sat)", g.satellites);
+        if acquiring {
+            cx.r.push_str(", acq ");
+            write_gps_duration(&mut cx.r, g.acquiring_s);
+        }
+        cx.r.push_str(": ");
+    }
+    let _ = write_fixed(&mut cx.r, lat as f64 / 1e9, 6);
+    cx.r.push_str(", ");
+    let _ = write_fixed(&mut cx.r, lon as f64 / 1e9, 6);
+}
+
+/// `gps advert [none|share|prefs]` and `set advert.loc`: sets the policy, or `None` for an
+/// unknown one.
+fn advert_loc_policy(arg: &[u8]) -> Option<u8> {
+    if arg.starts_with(b"none") {
+        Some(ADVERT_LOC_NONE)
+    } else if arg.starts_with(b"share") {
+        Some(ADVERT_LOC_SHARE)
+    } else if arg.starts_with(b"prefs") {
+        Some(ADVERT_LOC_PREFS)
+    } else {
+        None
+    }
+}
+
+/// The `> none`/`> prefs`/`> share` reply of `gps advert` and `get advert.loc`.
+fn say_advert_loc(cx: &mut Cx<'_>) {
+    match cx.host.prefs().advert_loc_policy {
+        ADVERT_LOC_NONE => say!(cx, "> none"),
+        ADVERT_LOC_PREFS => say!(cx, "> prefs"),
+        ADVERT_LOC_SHARE => say!(cx, "> share"),
+        _ => say!(cx, "Error, invalid policy"),
     }
 }
 
 fn gps_advert(cx: &mut Cx<'_>, command: &[u8]) {
     if command.len() == 10 {
-        match cx.host.prefs().advert_loc_policy {
-            0 => say!(cx, "> none"),
-            2 => say!(cx, "> prefs"),
-            1 => say!(cx, "> share"),
-            _ => say!(cx, "error"),
-        }
+        say_advert_loc(cx);
         return;
     }
-    let arg = command.get(11..).unwrap_or_default();
-    let policy = if arg.starts_with(b"none") {
-        Some(ADVERT_LOC_NONE)
-    } else if arg.starts_with(b"share") {
-        Some(1)
-    } else if arg.starts_with(b"prefs") {
-        Some(ADVERT_LOC_PREFS)
-    } else {
-        None
-    };
-    match policy {
+    match advert_loc_policy(command.get(11..).unwrap_or_default()) {
         Some(p) => {
             cx.host.prefs_mut().advert_loc_policy = p;
             cx.save_prefs();
-            say!(cx, "ok");
+            say!(cx, "OK");
         }
-        None => say!(cx, "error"),
-    }
-}
-
-fn gps_status(cx: &mut Cx<'_>) {
-    if !cx.host.gps_detected() {
-        say!(cx, "Can't find GPS");
-    } else if !cx.host.gps_enabled() {
-        say!(cx, "off");
-    } else {
-        let g = gps_info(cx);
-        let state = if g.state == GpsState::Acquiring {
-            "active"
-        } else {
-            "standby"
-        };
-        let fix = if g.position_ndeg.is_some() {
-            "fix"
-        } else {
-            "no fix"
-        };
-        reply!(cx, "on, {state}, {fix}, {} sats", g.satellites as i32);
+        None => say!(cx, "Error, invalid policy"),
     }
 }
 
@@ -638,6 +781,8 @@ fn gps_info(cx: &Cx<'_>) -> GpsInfo {
         satellites: 0,
         last_fix_age_s: 0,
         next_search_s: 0,
+        acquiring_s: 0,
+        fix_live: false,
         position_ndeg: None,
     })
 }
@@ -688,6 +833,12 @@ fn radio_get(cx: &mut Cx<'_>, config: &[u8]) -> bool {
         say!(cx, if on { "> on" } else { "> off" });
     } else if config.starts_with(b"radio.active") {
         radio_active(cx);
+    } else if let Some(n) = config
+        .starts_with(b"mac.throttled")
+        .then(|| cx.host.mac_throttled())
+        .flatten()
+    {
+        reply!(cx, "> {n}");
     } else if config.starts_with(b"radio") {
         let p = cx.host.prefs();
         let (freq, bw, sf, cr) = (p.freq, p.bw, p.sf, p.cr);
@@ -758,7 +909,9 @@ fn radio_set(cx: &mut Cx<'_>, config: &[u8]) -> bool {
         let d = defaults(cx);
         match cli_float(arg, d.airtime_factor) {
             None => say!(cx, "Error: expected a number or default"),
-            Some(af) if !(0.0..=9.0).contains(&af) => say!(cx, "Error: af must be 0-9"),
+            Some(af) if !(0.0..=AIRTIME_FACTOR_MAX).contains(&af) => {
+                say!(cx, "Error: af must be 0-9")
+            }
             Some(af) => {
                 cx.host.prefs_mut().airtime_factor = af;
                 cx.save_prefs();
@@ -969,7 +1122,7 @@ fn set_radio(cx: &mut Cx<'_>, arg: &[u8]) {
     if (RADIO_FREQ_MIN_MHZ..=RADIO_FREQ_MAX_MHZ).contains(&freq)
         && (5..=12).contains(&sf)
         && (5..=8).contains(&cr)
-        && (RADIO_BW_MIN_KHZ..=bw_max(cx)).contains(&bw)
+        && bw_valid(cx, bw)
     {
         let p = cx.host.prefs_mut();
         let old = ModemConfig {
@@ -997,7 +1150,7 @@ fn set_radio(cx: &mut Cx<'_>, arg: &[u8]) {
     } else {
         say!(
             cx,
-            "Error: freq 150-2500, bw 7-500, sf 5-12, cr 5-8, or default"
+            "Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default"
         );
     }
 }
@@ -1094,6 +1247,9 @@ pub(crate) fn handle_get_cmd(cx: &mut Cx<'_>, config: &[u8]) {
         reply!(cx, "> {}", cx.host.prefs().flood_advert_interval);
     } else if config.starts_with(b"advert.interval") {
         reply!(cx, "> {}", u32::from(cx.host.prefs().advert_interval) * 2);
+    } else if config.starts_with(b"advert.loc") {
+        // As upstream: the same setting as `gps advert`.
+        say_advert_loc(cx);
     } else if config.starts_with(b"guest.password") {
         cx.r.set_str(cx.base, "> ");
         let pw = cx.host.prefs().guest_password;
@@ -1551,6 +1707,16 @@ pub(crate) fn handle_set_cmd(cx: &mut Cx<'_>, config: &[u8]) {
                 cx.save_prefs();
                 say!(cx, "OK");
             }
+        }
+    } else if let Some(arg) = config.strip_prefix(b"advert.loc ") {
+        // As upstream: the same setting as `gps advert <policy>`.
+        match advert_loc_policy(arg) {
+            Some(p) => {
+                cx.host.prefs_mut().advert_loc_policy = p;
+                cx.save_prefs();
+                say!(cx, "OK");
+            }
+            None => say!(cx, "Error, invalid policy"),
         }
     } else if let Some(arg) = config.strip_prefix(b"advert.interval ") {
         let d = defaults(cx);

@@ -962,9 +962,9 @@ where
     }
 
     /// Port of the host-CAD path of `lr20xx_lora_send_async`: standby,
-    /// clear errors and IRQs, the TX modem programme, packet length, Tx
-    /// FIFO, clear errors and IRQs, SetTx with airtime +25% +500 ms (at
-    /// least 5 s).
+    /// clear errors and IRQs, the TX modem programme, packet length, clear
+    /// and write the Tx FIFO, clear errors and IRQs, SetTx with airtime +25%
+    /// +500 ms (at least 5 s).
     async fn start_tx(&mut self, data: &[u8]) -> Result<(), Self::Error> {
         let (_, cfg) = self.ensure_configured()?;
         let len = match u8::try_from(data.len()) {
@@ -976,6 +976,10 @@ where
         self.clear_irq_raw(IRQ_ALL).await?;
         self.apply_modem(&cfg, true).await?;
         self.set_packet_params(cfg.preamble_len, len).await?;
+        // The Tx FIFO appends and Tx reads from its head: bytes a Tx timeout
+        // or an abort left unsent would go out in place of this packet.
+        // Cleared before every write (ZephCore 1.18.3).
+        self.command(CLEAR_TX_FIFO, &[]).await?;
         self.ready().await?;
         self.spi
             .transaction(&mut [

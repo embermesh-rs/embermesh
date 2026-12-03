@@ -491,8 +491,24 @@ fn check_published(
         if let Some(def) = unnamed {
             exp = exp.replacen("\"origin\":\"\"", &format!("\"origin\":\"{def}\""), 1);
         }
-        assert_eq!(&exp, json, "{id}");
+        assert_eq!(&exp, &without_packet_counters(&exp, json), "{id}");
     }
+}
+
+/// The status JSON as an oracle before ZephCore 1.18.3 writes it: that version added
+/// `packets_recv` and `packets_sent` after `recv_errors`, which EmberMesh writes already. When the
+/// expected text (`want`) has no `packets_recv`, they are cut from `got` (and must be there, last
+/// in `stats`); otherwise `got` is compared whole. Remove when the oracle pin moves to 1.18.3.
+fn without_packet_counters(want: &str, got: &str) -> String {
+    if want.contains("\"packets_recv\"") || !want.contains("\"recv_errors\"") {
+        return got.to_string();
+    }
+    let at = got
+        .find(",\"packets_recv\":")
+        .unwrap_or_else(|| panic!("no packet counters in {got}"));
+    let end = got[at..].find('}').map(|e| at + e).expect("end of stats");
+    assert!(got[at..end].contains(",\"packets_sent\":"), "{got}");
+    format!("{}{}", &got[..at], &got[end..])
 }
 
 // ---- packet_json.json, status_json.json ---------------------------------------------------------
@@ -570,7 +586,8 @@ fn packet_json() {
             assert_eq!(got, Err(Truncated { needed: full }), "{id}");
         } else {
             let n = got.unwrap_or_else(|e| panic!("{id}: {e}"));
-            assert_eq!(std::str::from_utf8(&out[..n]).unwrap(), exp, "{id}");
+            let text = std::str::from_utf8(&out[..n]).unwrap();
+            assert_eq!(without_packet_counters(&exp, text), exp, "{id}");
         }
         run += 1;
     }
@@ -625,6 +642,9 @@ fn status_json() {
             tx_air_secs: u(&inp["tx_air_secs"]) as u32,
             rx_air_secs: u(&inp["rx_air_secs"]) as u32,
             recv_errors: u(&inp["recv_errors"]) as u32,
+            // ZephCore 1.18.3 counters; a vector from an older oracle has none.
+            packets_recv: inp["packets_recv"].as_u64().unwrap_or(0) as u32,
+            packets_sent: inp["packets_sent"].as_u64().unwrap_or(0) as u32,
             repeat: inp["repeat"] == true,
         };
         let cap = u(&inp["cap"]) as usize;
@@ -632,12 +652,20 @@ fn status_json() {
         let got = write_status_json(&mut out, &st);
         let raw = s(&c["expect"]["json"]);
         let exp = escape_origin(raw, origin);
-        let full = i(&c["expect"]["ret"]) as usize + exp.len() - raw.len();
+        let mut full = i(&c["expect"]["ret"]) as usize + exp.len() - raw.len();
+        if inp.get("packets_recv").is_none() {
+            // An oracle before ZephCore 1.18.3: the counters EmberMesh adds lengthen the text.
+            let mut big = vec![0u8; 4096];
+            let n = write_status_json(&mut big, &st).expect("fits");
+            let text = std::str::from_utf8(&big[..n]).unwrap();
+            full += n - without_packet_counters("\"recv_errors\"", text).len();
+        }
         if full >= cap {
             assert_eq!(got, Err(Truncated { needed: full }), "{id}");
         } else {
             let n = got.unwrap_or_else(|e| panic!("{id}: {e}"));
-            assert_eq!(std::str::from_utf8(&out[..n]).unwrap(), exp, "{id}");
+            let text = std::str::from_utf8(&out[..n]).unwrap();
+            assert_eq!(without_packet_counters(&exp, text), exp, "{id}");
         }
         run += 1;
     }

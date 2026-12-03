@@ -214,6 +214,9 @@ impl<H: MeshHandler + ZcConfigSource> MeshHandler for ZcPolicy<H> {
     fn extra_ack_transmit_count(&self) -> u8 {
         self.inner.extra_ack_transmit_count()
     }
+    fn mac_fail_throttle(&self) -> bool {
+        self.inner.mac_fail_throttle()
+    }
 
     // ---- composed: wrapper first, then inner ----
     fn on_flood_heard(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) {

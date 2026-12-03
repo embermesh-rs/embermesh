@@ -142,6 +142,89 @@ impl ClockAnchor {
     }
 }
 
+/// The last [`ReplyEchoGuard::SLOTS`] CLI replies a server sent, as a hash of each reply's
+/// plaintext (timestamp, flags, text), so the same bytes coming back as a command are refused
+/// (ZephCore `ReplyEchoGuard`). A reply is encrypted with the client's shared secret, which is
+/// the same in both directions: someone on air can swap the two hash bytes and send it back, and
+/// `password now: X` would run as a command. All zero is empty, so a role holding it can live in
+/// `.bss`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ReplyEchoGuard {
+    hash: [u32; Self::SLOTS],
+    next: u8,
+}
+
+impl ReplyEchoGuard {
+    /// Replies remembered.
+    pub(crate) const SLOTS: usize = 16;
+    /// Size of [`to_bytes`](Self::to_bytes): the hashes, then the next slot.
+    pub(crate) const BYTES: usize = Self::SLOTS * 4 + 1;
+
+    /// Empty.
+    pub(crate) const fn new() -> Self {
+        Self {
+            hash: [0; Self::SLOTS],
+            next: 0,
+        }
+    }
+
+    /// Remembers a reply's plaintext.
+    pub(crate) fn note(&mut self, plain: &[u8]) {
+        self.hash[usize::from(self.next)] = Self::fnv(plain);
+        self.next = (self.next + 1) % Self::SLOTS as u8;
+    }
+
+    /// Whether `plain` hashes as one of the remembered replies.
+    pub(crate) fn matches(&self, plain: &[u8]) -> bool {
+        let h = Self::fnv(plain);
+        self.hash.contains(&h)
+    }
+
+    /// The hash a reply is remembered by (never 0, which marks "none").
+    pub(crate) fn hash_of(plain: &[u8]) -> u32 {
+        Self::fnv(plain)
+    }
+
+    /// The state as it is saved with the ACL, so a reboot does not forget the replies.
+    pub(crate) fn to_bytes(self) -> [u8; Self::BYTES] {
+        let mut b = [0u8; Self::BYTES];
+        for (d, h) in b.as_chunks_mut::<4>().0.iter_mut().zip(self.hash) {
+            d.copy_from_slice(&h.to_le_bytes());
+        }
+        b[Self::BYTES - 1] = self.next;
+        b
+    }
+
+    /// The state [`to_bytes`](Self::to_bytes) wrote; `None` for anything else.
+    pub(crate) fn from_bytes(b: &[u8]) -> Option<Self> {
+        if b.len() != Self::BYTES || usize::from(b[Self::BYTES - 1]) >= Self::SLOTS {
+            return None;
+        }
+        let mut g = Self::new();
+        for (h, c) in g.hash.iter_mut().zip(b.as_chunks::<4>().0) {
+            *h = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        }
+        g.next = b[Self::BYTES - 1];
+        Some(g)
+    }
+
+    /// FNV-1a, never zero (zero marks an empty slot).
+    fn fnv(p: &[u8]) -> u32 {
+        let h = p.iter().fold(0x811C_9DC5u32, |h, &b| {
+            (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+        });
+        h.max(1)
+    }
+}
+
+/// The plaintext a reply echo is compared on: timestamp, flags byte and text up to its NUL
+/// (`data` is at least 5 bytes).
+pub(crate) fn echo_plain(data: &[u8]) -> &[u8] {
+    let n = data.len().min(5);
+    let text = data.get(5..).map_or(0, |t| meshcore::txt::c_str(t).len());
+    &data[..n + text]
+}
+
 /// The newest timestamp an admin message must beat: the client's last one, or the clock floor.
 pub(crate) fn admin_last(last_ts: u32, floor: u32) -> u32 {
     last_ts.max(floor)
@@ -174,6 +257,32 @@ mod tests {
         let mut f = TsFlush::new();
         f.note(u32::MAX - 10);
         assert!(f.take_due(TS_FLUSH_MS - 11));
+    }
+
+    #[test]
+    fn reply_echo_guard_remembers_the_last_sixteen() {
+        let mut g = ReplyEchoGuard::new();
+        assert!(!g.matches(b""), "an empty guard matches nothing");
+        assert!(!g.matches(b"\x01\x02\x03\x04\x04password now: x"));
+        g.note(b"\x01\x02\x03\x04\x04password now: x");
+        assert!(g.matches(b"\x01\x02\x03\x04\x04password now: x"));
+        // Another timestamp is another reply.
+        assert!(!g.matches(b"\x01\x02\x03\x05\x04password now: x"));
+        for n in 0..ReplyEchoGuard::SLOTS as u8 {
+            g.note(&[n; 9]);
+        }
+        assert!(
+            !g.matches(b"\x01\x02\x03\x04\x04password now: x"),
+            "overwritten"
+        );
+        assert!(g.matches(&[0; 9]) && g.matches(&[15; 9]));
+        // Saved and restored whole; anything else is refused.
+        let back = ReplyEchoGuard::from_bytes(&g.to_bytes()).expect("round trip");
+        assert!(back.matches(&[3; 9]) && !back.matches(&[16; 9]));
+        assert!(ReplyEchoGuard::from_bytes(&[0; 3]).is_none());
+        let mut bad = g.to_bytes();
+        bad[ReplyEchoGuard::BYTES - 1] = 16;
+        assert!(ReplyEchoGuard::from_bytes(&bad).is_none());
     }
 
     #[test]

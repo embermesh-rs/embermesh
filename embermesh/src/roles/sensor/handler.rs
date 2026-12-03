@@ -27,7 +27,9 @@ use meshcore::pool::PacketHandle;
 use meshcore::region::{MAX_REGION_ENTRIES, REGION_DENY_FLOOD, RegionEntry, RegionMap};
 use meshcore::time::UniqueTime;
 use meshcore::transport_key::{TRANSPORT_KEY_SIZE, TransportKey, TransportKeyStore};
-use meshcore::txt::{TXT_TYPE_CLI_COMMAND, TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, c_str};
+use meshcore::txt::{
+    TXT_TYPE_CLI_COMMAND, TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, c_str, is_text_then_padding,
+};
 use zeroize::Zeroize;
 
 use super::alerts::{AlertPriority, Alerts, CRITICAL, LOW, MAX_ATTEMPTS};
@@ -42,8 +44,8 @@ use crate::policy::{ZcConfigSource, ZcPolicyConfig};
 use crate::prefs::{NodePrefs, cstr_bytes};
 use crate::role::Slot;
 use crate::roles::server::{
-    ClockAnchor, PwMatch, ReplyScope, ScopeChoice, Secret, TsFlush, admin_last, choose_reply_scope,
-    copy_path, is_due, is_unscoped_flood, match_password, read_u32,
+    ClockAnchor, PwMatch, ReplyEchoGuard, ReplyScope, ScopeChoice, Secret, TsFlush, admin_last,
+    choose_reply_scope, copy_path, echo_plain, is_due, is_unscoped_flood, match_password, read_u32,
 };
 
 /// Seconds between sensor readings (`SENSOR_READ_INTERVAL_SECS`).
@@ -138,8 +140,10 @@ pub struct SensorMesh {
     key_store: TransportKeyStore,
     default_scope: TransportKey,
     login_fail_limiter: RateLimiter,
-    /// Wrong-password attempts over the limit (ZephCore only logs them).
+    /// Logins refused by the failed-login limit (ZephCore only logs them).
     pub(crate) login_rate_limited: u32,
+    /// The last CLI replies, refused when they come back as commands.
+    pub(crate) reply_echo: ReplyEchoGuard,
     unique: UniqueTime,
     pub(crate) jobs: Deque<Job, JOB_QUEUE_DEPTH>,
     /// Stores the mesh hooks asked to write, drained by the role.
@@ -201,6 +205,7 @@ impl SensorMesh {
             },
             login_fail_limiter: RateLimiter::new(0, 0),
             login_rate_limited: 0,
+            reply_echo: ReplyEchoGuard::new(),
             unique: UniqueTime::new(),
             jobs: Deque::new(),
             pending_save: SaveMask::NONE,
@@ -277,8 +282,9 @@ impl SensorMesh {
             self.last_read_rtc = shift(self.last_read_rtc);
         }
         self.battery.shift(delta);
-        // A backward step would otherwise wedge this shut until the wall clock catches up.
-        self.login_fail_limiter.reset();
+        // The failed-login window moves with the clock: a backward step does not wedge it shut,
+        // and a step does not reopen guessing.
+        self.login_fail_limiter.shift(delta);
     }
 
     /// The CLI caps.
@@ -516,7 +522,8 @@ impl SensorMesh {
     // ---- login ---------------------------------------------------------------------------
 
     /// `handleLoginReq`, hardened as the ZephCore servers: a constant-time compare over zero
-    /// padded buffers, an empty admin password never matches, over-limit failures are counted.
+    /// padded buffers, an empty admin password never matches, no password is compared while the
+    /// failed-login limit is spent, and a blank re-login at or below the mark is a replay.
     /// There is no guest access: only the admin password logs in.
     fn handle_login(
         &mut self,
@@ -530,11 +537,41 @@ impl SensorMesh {
         let (sender_ts, text, is_flood) = (read_u32(data), &data[4..], p.is_route_flood());
         let now_rtc = ctx.rtc().now();
         if text.first() == Some(&0) {
-            // A blank password only re-attaches a sender already in the ACL.
-            if self.acl.get_client(&sender.pub_key).is_none() {
+            // A blank password only re-attaches a sender already in the ACL. It proves no
+            // password, so it never moves `last_timestamp`; a fresh one clears a forged request
+            // mark, one at or below the mark is a replay and gets no reply.
+            let floor = self.anchor.floor(now_rtc, ctx.millis());
+            let Some(client) = self.acl.get_client_mut(&sender.pub_key) else {
+                return 0;
+            };
+            // Blank re-logins keep their own mark too, so a recorded one cannot be replayed;
+            // the request mark is never lowered by one.
+            let newest = if client.is_admin() {
+                admin_last(client.last_timestamp, floor)
+            } else {
+                client.last_timestamp
+            }
+            .max(client.last_blank_timestamp);
+            if sender_ts <= newest {
+                return 0; // possible replay
+            }
+            client.last_blank_timestamp = sender_ts;
+            client.last_req_timestamp = client.last_req_timestamp.max(sender_ts);
+            self.ts_flush.note(ctx.millis());
+        } else {
+            // While the failed-login limit is spent no password is compared, the right one
+            // included: otherwise guessing is limited by airtime only.
+            // The sender's key already being an admin entry is authenticated (the request
+            // decrypted with its ECDH secret), so the limit does not lock admins out; guests and
+            // members are held to it.
+            let admin_entry = self
+                .acl
+                .get_client(&sender.pub_key)
+                .is_some_and(|c| c.is_admin());
+            if self.login_fail_limiter.blocked(now_rtc) && !admin_entry {
+                self.login_rate_limited = self.login_rate_limited.saturating_add(1);
                 return 0;
             }
-        } else {
             let mut admin_pw = [0u8; 16];
             let a = cstr_bytes(&self.prefs.password);
             admin_pw[..a.len().min(15)].copy_from_slice(&a[..a.len().min(15)]);
@@ -543,7 +580,8 @@ impl SensorMesh {
             let matched = match_password(c_str(text), &admin_pw, &no_guest);
             admin_pw.zeroize();
             if matched != PwMatch::Admin {
-                // ZephCore only counts and logs over-limit attempts; it never blocks on them.
+                // A wrong password counts against the limit; once it is spent, `blocked` above
+                // refuses every password until the window ends.
                 if !self.login_fail_limiter.allow(now_rtc) {
                     self.login_rate_limited = self.login_rate_limited.saturating_add(1);
                 }
@@ -567,6 +605,8 @@ impl SensorMesh {
                 return 0;
             };
             client.last_timestamp = sender_ts;
+            // A login clears a forged request mark.
+            client.last_req_timestamp = sender_ts;
             client.last_activity = now_rtc;
             client.permissions |= PERM_ACL_ADMIN;
             client.shared_secret = *secret;
@@ -603,8 +643,10 @@ impl SensorMesh {
             return;
         }
         let kind = data[4];
-        // Only a login (a password, or none) exists; other type codes are for the future.
-        if kind != 0 && kind < b' ' {
+        // Only a login (a password, or none) exists; other type codes are for the future. A
+        // password is text, then zero padding; anything else is dropped before it can move a
+        // client's timestamp.
+        if (kind != 0 && kind < b' ') || !is_text_then_padding(&data[4..], false) {
             return;
         }
         let mut reply = [0u8; MAX_PACKET_PAYLOAD];
@@ -848,6 +890,13 @@ impl SensorMesh {
         temp[4] = TXT_TYPE_CLI_DATA << 2;
         let n = text.len().min(160);
         temp[5..5 + n].copy_from_slice(&text.as_bytes()[..n]);
+        self.reply_echo.note(&temp[..5 + n]);
+        // The newest reply to this client is remembered apart (its hash, saved with the ACL as
+        // the guard is), so it is refused as a command even once the guard has forgotten it.
+        if let Some(c) = self.acl.get_client_mut(&job.client.pub_key) {
+            c.last_reply_hash = ReplyEchoGuard::hash_of(&temp[..5 + n]);
+        }
+        self.ts_flush.note(ctx.millis());
         if let Some(h) =
             ctx.create_datagram(PAYLOAD_TYPE_TXT_MSG, &job.client, &secret.0, &temp[..5 + n])
         {
@@ -878,26 +927,30 @@ impl SensorMesh {
         let admin = client.is_admin();
         let perms = if admin { 0xFF } else { client.permissions };
         let now_rtc = ctx.rtc().now();
-        // Admin messages must also beat the clock floor.
-        let last_ts = if admin {
-            admin_last(
-                client.last_timestamp,
-                self.anchor.floor(now_rtc, ctx.millis()),
-            )
+        // Admin messages must also beat the clock floor. Requests keep their own mark, so a
+        // request (perhaps forged, by guessing the 16-bit MAC) cannot lock the admin out of
+        // login and CLI.
+        let floor = if admin {
+            self.anchor.floor(now_rtc, ctx.millis())
         } else {
-            client.last_timestamp
+            0
         };
+        let last_ts = admin_last(client.last_timestamp, floor);
+        let last_req = admin_last(client.last_req_timestamp, floor);
+        let last_reply = client.last_reply_hash;
         if data.len() < 5 || self.jobs.is_full() {
             return; // full queue: the sender retries with the same timestamp
         }
         let ts = read_u32(data);
-        // Replay: strictly newer than the last accepted, for requests and commands alike.
-        if ts <= last_ts {
-            return;
-        }
+        // Replay: strictly newer than the last accepted request, or command.
         let kind = if ty == PAYLOAD_TYPE_REQ {
-            // Only a request the sensor can answer moves the replay window.
-            if !Self::req_answerable(perms, &data[4..]) {
+            // Only a request the sensor can answer moves the request mark.
+            // One of our own CLI replies relabelled as a request (its flags byte reads as
+            // request type 0x04) is refused too.
+            if ts <= last_req
+                || !Self::req_answerable(perms, &data[4..])
+                || self.reply_echo.matches(echo_plain(data))
+            {
                 return;
             }
             JobKind::Req
@@ -906,6 +959,16 @@ impl SensorMesh {
             // ACK, and the window does not move.
             let flags = data[4] >> 2;
             if flags != TXT_TYPE_CLI_DATA && flags != TXT_TYPE_CLI_COMMAND {
+                return;
+            }
+            // A command is text, then zero padding, and not one of our own replies coming back
+            // with the hash bytes swapped (remembered, or the newest reply sent to this
+            // client).
+            if !is_text_then_padding(&data[5..], false)
+                || self.reply_echo.matches(echo_plain(data))
+                || ReplyEchoGuard::hash_of(echo_plain(data)) == last_reply
+                || ts <= last_ts
+            {
                 return;
             }
             JobKind::Cli
@@ -933,8 +996,12 @@ impl SensorMesh {
             job.data.extend_from_slice(c_str(&data[5..]))
         };
         if let Some(c) = self.acl.get_by_idx_mut(usize::from(sender)) {
-            c.last_timestamp = ts;
             c.last_activity = now_rtc;
+            if kind == JobKind::Req {
+                c.last_req_timestamp = ts;
+            } else {
+                c.last_timestamp = ts;
+            }
             self.ts_flush.note(ctx.millis());
         }
         // Cannot fail: the queue was checked for room.
@@ -1215,6 +1282,12 @@ impl MeshHandler for SensorMesh {
 
     fn extra_ack_transmit_count(&self) -> u8 {
         self.prefs.multi_acks
+    }
+
+    /// A server budgets failed datagrams per source hash (ZephCore `MacFailThrottle`): its
+    /// clients' requests and commands are what a 16-bit MAC search targets.
+    fn mac_fail_throttle(&self) -> bool {
+        true
     }
 
     fn search_peers_by_hash(

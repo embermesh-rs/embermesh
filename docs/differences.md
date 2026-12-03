@@ -11,8 +11,9 @@ listed here.
 ## The ones that matter most
 
 1. **No transmit until you set a radio preset**. See [Transmit guard](#transmit-guard).
-2. **Empty admin passwords are refused.** ZephCore and MeshCore accept them, which gives admin to
-   anyone. Set a real password on every repeater, room server and sensor.
+2. **Empty admin passwords are refused**, as in ZephCore 1.18.3 (`Error: empty admin password`);
+   EmberMesh also refuses one of only spaces. MeshCore and ZephCore before 1.18.3 accept them,
+   which gives admin to anyone. Set a real password on every repeater, room server and sensor.
 3. **Remote CLI with timestamp 0 is remote.** In ZephCore and MeshCore it counts as local and can
    run `get prv.key` and `get acl`.
 4. **BLE bonds are not carried over from ZephCore.** Re-pair your phone after the upgrade. A
@@ -45,11 +46,16 @@ illegal where you are, so it listens but does not transmit.
 
 | Behaviour | ZephCore | EmberMesh |
 |---|---|---|
-| Empty admin password | Accepted | Refused (`Err - password cannot be empty`); the default password prints a boot warning |
+| Empty admin password | Refused since 1.18.3 (`Error: empty admin password`) | Refused with the same reply, and a password of only spaces too; the default password prints a boot warning |
 | Remote CLI with timestamp 0 | Runs as local | Runs as remote |
 | Remote CLI replay (same or older timestamp, per contact) | Not checked | Refused |
 | Admin traffic when the client's clock is over 1 h behind the node | Accepted | Refused until the clock syncs (repeater, room server, sensor) |
-| Replay after a reboot | Counter resets | Last-seen times persist in `repeater/acl_ts` |
+| Replay after a reboot | Marks restart at the boot clock less 10 s | Last-seen times persist: the login and CLI mark in `repeater/acl_ts` (unchanged, so an older EmberMesh still reads it), and the request mark, the blank re-login mark, the last reply and the reply guard in `repeater/acl_mk`. Without `acl_mk` the request mark starts at the login mark |
+| Requests (REQ) and the replay mark | A request has its own mark; a login resets it (1.18.3) | The same, on the sensor too. Only a request the role answers moves the mark (as ZephCore). The room server accepts a request at the same timestamp as the last one, as ZephCore |
+| Blank (password-less) re-login | Answered above the login mark; resets the request mark (1.18.3) | Answered above the login mark and the client's last blank re-login (its own mark), so a recorded one cannot be replayed; never lowers the request mark (only a password login clears a forged one) |
+| Failed-login limit (4 wrong passwords in 180 s) | No password is compared until the window ends (1.18.3) | The same, on the sensor too, except for a key that is already an admin in the access list (the request decrypted with its key), so a stranger cannot lock the admins out. A clock step moves the window with the clock |
+| Our own CLI replies sent back as commands | The last 16 replies are refused, until a reboot (1.18.3) | The last 16 replies, and the newest reply to each client, are refused; both survive a reboot |
+| Budget of failed datagrams per source hash (4 MAC failures in 5 min) | Every role; a good MAC refused for its content counts | Repeater, room server and sensor only (a companion or KISS modem must hear every peer, and a one-byte hash is easy to collide with or spend on purpose); a good MAC never counts. `get mac.throttled` (new) shows the datagrams not decrypted since boot |
 | Failed BLE pairings | No limit | Connectable advertising pauses 30 s after a failure, doubling to 8 min |
 | BLE pairing method | LESC, plus legacy for some hosts | LESC only |
 | Time to type the BLE PIN | 15 s from connect | 15 s to start pairing, then 60 s from passkey entry |
@@ -103,6 +109,8 @@ once (see [ota.md](ota.md)).
 Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md).
 
 - `ver` prints `EmberMesh v<MeshCore base>.<revision> (Build: <date>)`.
+- `get mac.throttled` is new (repeater, room server, sensor): datagrams not decrypted because
+  their source hash spent its failure budget, since boot.
 - `get radio.active` is new. It also shows the RX duty-cycle state (`dc:on`, `dc:off`,
   `dc:fallback` or `dc:forced-off`).
 - `advert`, `advert.zerohop` and `discover.neighbors` refuse while transmit is off.
@@ -111,6 +119,12 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
 - `rxduty` is honoured only by the companion and the sensor.
 - `io` on the sensor reads only.
 - Packet logging (`log start`, `log stop`, `log erase`, `log`) does nothing yet.
+- `gps` has MeshCore 1.18's replies (`> on, active, 7 sats 3m ago, periodic (300s)`, `gps fix`,
+  `gps period`, `OK` / `Error, ...`) as ZephCore 1.18.3, but not `gps once`, `gps firstfix` or
+  `gps fix_stats` (they answer `Unknown command`).
+- `tempradio` takes 1 to 35000 minutes and, as `set radio`, the app and the prefs loader, only a
+  LoRa bandwidth of the radio (ZephCore 1.18.3); a typed `7.8`, `10.4`, `15.6`, `20.8`, `31.25`,
+  `41.7` or `62.5` runs as the chip's bandwidth, as in ZephCore.
 
 ## Over-the-air updates
 
@@ -144,9 +158,9 @@ Steps and limits: [ota.md](ota.md). What differs from ZephCore:
 | Role | Difference |
 |---|---|
 | KISS modem | Own identity. `KEY_EXCHANGE` with an invalid peer key answers `INVALID_PARAM`. `SET_TX_POWER` also applies to the radio at once. `ENCRYPT_DATA` works up to 478 bytes. |
-| Sensor | Never forwards. Compares passwords in constant time and limits failed logins. Refuses an empty admin password. No voltage field if the board has no battery reading. Boot advert about 10.5 s after boot. |
+| Sensor | Never forwards. Compares passwords in constant time and, as the EmberMesh repeater and room server, compares none while the failed-login limit is spent, keeps separate request and blank re-login marks, refuses its own CLI replies sent back as commands or requests and drops texts that are not text then zero padding. Refuses an empty admin password. No voltage field if the board has no battery reading. Boot advert about 10.5 s after boot. |
 | Observer | Listen only; never transmits. See [Observer](#observer) |
-| Room server | Request dropped before the replay window advances when the job queue is busy, so a client retry works. Equal timestamps are refused. Can have the MQTT uplink (ZephCore's room server has none). See [Repeater and room server uplink](#repeater-and-room-server-uplink) |
+| Room server | Request dropped before the replay window advances when the job queue is busy, so a client retry works. A request at the same timestamp as the last one is accepted, as ZephCore. Can have the MQTT uplink (ZephCore's room server has none). See [Repeater and room server uplink](#repeater-and-room-server-uplink) |
 
 ## Observer
 
