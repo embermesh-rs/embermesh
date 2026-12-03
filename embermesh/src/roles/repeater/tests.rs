@@ -1950,7 +1950,7 @@ fn a_reflected_cli_reply_is_not_run_as_a_command() {
     assert_eq!(password(&mut w), before);
 
     // Another admin's 16 commands push the reply out of the guard; the client's own reply
-    // mark (its newest reply) still refuses it.
+    // marks (its recent replies) still refuse it.
     let other = Client::new(77);
     admin_login(&mut w, 0, &other, T0_RTC + 500);
     for i in 0..ReplyEchoGuard::SLOTS as u32 {
@@ -1978,6 +1978,88 @@ fn a_reflected_cli_reply_is_not_run_as_a_command() {
         w.run(1_000);
         assert_eq!(replies_to(&w, 0, &c, t).len(), 1, "command at {ts}");
     }
+}
+
+/// Runs `cmd` from `c` at `ts` and returns the reply's plaintext up to its text's end (`None`
+/// without a reply).
+fn cli_reply(w: &mut World, c: &Client, ts: u32, cmd: &str) -> Option<Vec<u8>> {
+    let rep = w.nodes[0].pub_key();
+    let t = w.t;
+    w.inject(0, &c.txt(&rep, ts, TXT_TYPE_CLI_DATA, cmd));
+    w.run(1_000);
+    let r = replies_to(w, 0, c, t);
+    let d = &r.first()?.1;
+    Some(d[..5 + reply_text(d).len()].to_vec())
+}
+
+fn reply_ts(d: &[u8]) -> u32 {
+    u32::from_le_bytes([d[0], d[1], d[2], d[3]])
+}
+
+#[test]
+fn an_older_reply_is_refused_after_the_guard_forgot_it_and_a_real_command_at_its_time_runs() {
+    let (mut w, c) = world_epoch(EPOCH_OK);
+    let rep = w.nodes[0].pub_key();
+    admin_login(&mut w, 0, &c, T0_RTC - 100);
+    let password =
+        |w: &mut World| cstr_bytes(&w.nodes[0].role.zc.inner_mut().prefs.password).to_vec();
+    let a = cli_reply(&mut w, &c, T0_RTC - 99, "password newpw1").expect("reply");
+    assert_eq!(reply_text(&a), b"password now: newpw1");
+    // A newer reply: the older one is no longer the newest.
+    cli_reply(&mut w, &c, T0_RTC - 98, "ver").expect("reply");
+    // The node-wide guard has moved on (other admins' replies).
+    w.nodes[0].role.zc.inner_mut().reply_echo = ReplyEchoGuard::new();
+    let t = w.t;
+    w.inject(
+        0,
+        &c.datagram(&rep, PAYLOAD_TYPE_TXT_MSG, &a, ROUTE_TYPE_DIRECT),
+    );
+    w.run(1_000);
+    assert!(replies_to(&w, 0, &c, t).is_empty(), "reflected command ran");
+    assert_eq!(password(&mut w), b"newpw1");
+    // Relabelled as a request: refused, no mark moved.
+    let t = w.t;
+    w.inject(
+        0,
+        &c.datagram(&rep, PAYLOAD_TYPE_REQ, &a, ROUTE_TYPE_DIRECT),
+    );
+    w.run(1_000);
+    assert!(replies_to(&w, 0, &c, t).is_empty());
+    assert_eq!(marks(&w, &c), (T0_RTC - 98, T0_RTC - 100));
+    // A real command that happens to carry the reply's timestamp is not a reflection.
+    let r = cli_reply(&mut w, &c, reply_ts(&a), "get name").expect("a real command runs");
+    assert!(reply_text(&r).starts_with(b"> "));
+}
+
+#[test]
+fn a_full_reply_ring_raises_the_client_timestamp_to_the_reply_it_drops() {
+    let (mut w, c) = world_epoch(EPOCH_OK);
+    let rep = w.nodes[0].pub_key();
+    // The client's clock runs behind the node's: no reply's timestamp is passed by its next
+    // command, so the marks pile up.
+    let t0 = T0_RTC - 600;
+    admin_login(&mut w, 0, &c, t0);
+    let mut first = None;
+    for i in 1..=meshcore::acl::REPLY_MARKS as u32 {
+        let d = cli_reply(&mut w, &c, t0 + i, "ver").expect("back-to-back command answered");
+        first.get_or_insert(reply_ts(&d));
+    }
+    let first = first.expect("replies");
+    assert_eq!(marks(&w, &c).0, t0 + meshcore::acl::REPLY_MARKS as u32);
+    // One more: its reply pushes the oldest mark out, and the client's last timestamp becomes
+    // that reply's, so the dropped reply sent back is refused as no newer than the mark.
+    let n = meshcore::acl::REPLY_MARKS as u32 + 1;
+    let last = cli_reply(&mut w, &c, t0 + n, "ver").expect("answered");
+    assert_eq!(marks(&w, &c).0, first);
+    let t = w.t;
+    w.inject(0, &c.txt(&rep, t0 + n + 1, TXT_TYPE_CLI_DATA, "ver"));
+    w.run(1_000);
+    assert!(
+        replies_to(&w, 0, &c, t).is_empty(),
+        "older than the raised mark"
+    );
+    // Once the client's clock passes the replies, commands run again.
+    assert!(cli_reply(&mut w, &c, reply_ts(&last) + 1, "ver").is_some());
 }
 
 #[test]

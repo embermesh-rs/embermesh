@@ -1,7 +1,9 @@
 //! Replay protection shared by the server roles: the lazy flush of the ACL timestamp sidecar and
 //! the admin clock floor.
 
-use super::is_due;
+use meshcore::acl::ClientInfo;
+
+use super::{is_due, read_u32};
 
 /// The longest a changed client timestamp waits before the sidecar is written (10 minutes), to
 /// keep flash wear low.
@@ -175,9 +177,14 @@ impl ReplyEchoGuard {
     }
 
     /// Whether `plain` hashes as one of the remembered replies.
+    #[cfg(test)]
     pub(crate) fn matches(&self, plain: &[u8]) -> bool {
-        let h = Self::fnv(plain);
-        self.hash.contains(&h)
+        self.contains_hash(Self::fnv(plain))
+    }
+
+    /// Whether `hash` (from [`hash_of`](Self::hash_of)) is one of the remembered replies.
+    pub(crate) fn contains_hash(&self, hash: u32) -> bool {
+        self.hash.contains(&hash)
     }
 
     /// The hash a reply is remembered by (never 0, which marks "none").
@@ -223,6 +230,84 @@ pub(crate) fn echo_plain(data: &[u8]) -> &[u8] {
     let n = data.len().min(5);
     let text = data.get(5..).map_or(0, |t| meshcore::txt::c_str(t).len());
     &data[..n + text]
+}
+
+/// Whether `data` (a decrypted CLI text or request: timestamp, flags or request type, then
+/// text) is one of this node's own CLI replies sent back: one the node-wide guard remembers, or
+/// one of `client`'s reply marks (timestamp and hash both match, so a real command that happens
+/// to carry a reply's timestamp still runs). `data` shorter than 5 bytes never matches.
+pub(crate) fn is_own_reply(guard: &ReplyEchoGuard, client: &ClientInfo, data: &[u8]) -> bool {
+    if data.len() < 5 {
+        return false;
+    }
+    let hash = ReplyEchoGuard::hash_of(echo_plain(data));
+    guard.contains_hash(hash) || client.is_reply(read_u32(data), hash)
+}
+
+/// Remembers a CLI reply sent to `client` at `ts` (`plain`: its timestamp, flags and text, as
+/// sent): in the node-wide guard, and as one of the client's reply marks (saved with the ACL),
+/// so it is refused when it comes back as a command or request even once the guard has moved
+/// on. Returns whether the marks should go to flash now rather than at the lazy flush: the reply
+/// reads as a state-changing command ([`reply_reads_as_command`]).
+pub(crate) fn note_reply(
+    guard: &mut ReplyEchoGuard,
+    client: Option<&mut ClientInfo>,
+    ts: u32,
+    plain: &[u8],
+) -> bool {
+    let hash = ReplyEchoGuard::hash_of(plain);
+    guard.note(plain);
+    if let Some(c) = client {
+        c.note_reply(ts, hash);
+    }
+    reply_reads_as_command(plain.get(5..).unwrap_or_default())
+}
+
+/// The commands that change state on a server role, as the CLI parser matches them (prefix
+/// tests on the line after its leading spaces and request tag). A reply whose text reads as one
+/// of these would run it if it came back as a command; [`reply_reads_as_command`] uses this
+/// list, and a test runs every reply the server roles produce through the parser to check
+/// that every reply which changes state when run starts with one of these.
+const STATE_COMMANDS: &[&[u8]] = &[
+    b"password ",
+    b"reboot",
+    b"clkreboot",
+    b"poweroff",
+    b"shutdown",
+    b"start ",
+    b"stop ota",
+    b"advert",
+    b"discover.neighbors",
+    b"clock sync",
+    b"time ",
+    b"region",
+    b"neighbor.remove ",
+    b"tempradio ",
+    b"clear stats",
+    b"set",
+    b"sensor set ",
+    b"gps",
+    b"powersaving",
+    b"erase",
+    b"log",
+    b"room.post",
+];
+
+/// Whether a CLI reply's text would change state if it came back as a command: it reads, after
+/// leading spaces and a request tag (as the parser strips them), as one of the state-changing
+/// commands. In practice `password now: <pw>` (the reply to `password`, also behind a tag);
+/// region names an admin chose can begin a `region list` reply too. Such a reply's mark is
+/// written to flash at once, not at the lazy flush, so a power loss cannot forget it.
+pub(crate) fn reply_reads_as_command(text: &[u8]) -> bool {
+    let mut line = text;
+    while let [b' ', rest @ ..] = line {
+        line = rest;
+    }
+    // The parser's request tag: two bytes and `|`, on a line longer than four bytes.
+    if line.len() > 4 && line[2] == b'|' {
+        line = &line[3..];
+    }
+    STATE_COMMANDS.iter().any(|c| line.starts_with(c))
 }
 
 /// The newest timestamp an admin message must beat: the client's last one, or the clock floor.
@@ -283,6 +368,56 @@ mod tests {
         let mut bad = g.to_bytes();
         bad[ReplyEchoGuard::BYTES - 1] = 16;
         assert!(ReplyEchoGuard::from_bytes(&bad).is_none());
+    }
+
+    #[test]
+    fn replies_that_read_as_commands() {
+        for r in [
+            &b"password now: x"[..],
+            b"ab|password now: x",
+            b"  password now: x",
+            b"reboot,west",
+            b"advert",
+        ] {
+            assert!(reply_reads_as_command(r), "{r:?}");
+        }
+        for r in [
+            &b""[..],
+            b"OK",
+            b"> reboot",
+            b"Error: empty admin password",
+            b"OK - rebooting",
+            b"ab|OK",
+            b"ab|x", // too short to carry a tag: read as is
+            b"Unknown command",
+        ] {
+            assert!(!reply_reads_as_command(r), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn own_replies_match_the_guard_or_the_client_marks() {
+        let mut g = ReplyEchoGuard::new();
+        let mut c = ClientInfo::default();
+        let mut plain = 500u32.to_le_bytes().to_vec();
+        plain.push(4);
+        plain.extend_from_slice(b"password now: x");
+        // Noted in both; a state-changing text asks for an immediate write.
+        assert!(note_reply(&mut g, Some(&mut c), 500, &plain));
+        assert!(!note_reply(&mut g, None, 501, b"\x01\x02\x03\x04\x04OK"));
+        let mut padded = plain.clone();
+        padded.extend_from_slice(&[0; 7]);
+        assert!(is_own_reply(&g, &c, &padded), "padding is not compared");
+        // Forgotten by the guard: the client's mark still knows it.
+        let g2 = ReplyEchoGuard::new();
+        assert!(is_own_reply(&g2, &c, &plain));
+        // Not another client's, and not with another timestamp.
+        assert!(!is_own_reply(&g2, &ClientInfo::default(), &plain));
+        let mut other = plain.clone();
+        other[0] = 0xF5;
+        assert!(!is_own_reply(&g2, &c, &other));
+        // Too short to carry a timestamp and flags.
+        assert!(!is_own_reply(&g, &c, &plain[..4]));
     }
 
     #[test]

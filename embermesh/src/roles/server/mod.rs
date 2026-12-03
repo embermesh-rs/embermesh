@@ -18,7 +18,10 @@ pub(crate) use boot::{
 #[allow(unused_imports)]
 pub(crate) use login::{PwMatch, Secret, ct_eq, is_due, match_password, read_u32};
 #[allow(unused_imports)]
-pub(crate) use replay::{ClockAnchor, ReplyEchoGuard, TsFlush, admin_last, echo_plain};
+pub(crate) use replay::{
+    ClockAnchor, ReplyEchoGuard, TsFlush, admin_last, echo_plain, is_own_reply, note_reply,
+    reply_reads_as_command,
+};
 #[allow(unused_imports)]
 pub(crate) use scope::{
     ReplyRoute, ReplyScope, ScopeChoice, choose_reply_route, choose_reply_scope, copy_path,

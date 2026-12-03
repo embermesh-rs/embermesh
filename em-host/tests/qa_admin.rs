@@ -293,6 +293,44 @@ fn login_and_cli_with_older_timestamps_are_ignored_as_replays() {
     });
 }
 
+/// The client's clock runs ten minutes behind the repeater's, so every CLI reply carries a
+/// timestamp ahead of the client's next command. Back-to-back commands still run: a reply is
+/// told apart from a command by its timestamp and content together. The repeater keeps the
+/// replies the client's clock has not passed (`REPLY_MARKS` of them); the command whose reply
+/// pushes the oldest out raises the client's mark to that reply's timestamp, so the next
+/// command waits until the client's clock passes it.
+#[test]
+fn back_to_back_commands_from_a_client_whose_clock_is_behind() {
+    big_stack(|| {
+        let (mut net, r, p, k) = raw_rig(35);
+        let cl = Client::new(5);
+        let t = net.sim.wall_secs(r).expect("wall") - 600;
+        assert_eq!(
+            exchange(&mut net, p, &cl, &k, &cl.login(&k, t, b"password")),
+            1
+        );
+        let n = meshcore::acl::REPLY_MARKS as u32;
+        for i in 1..=n + 1 {
+            assert_eq!(
+                exchange(&mut net, p, &cl, &k, &cl.cli(&k, t + i, "ver")),
+                1,
+                "command {i}"
+            );
+        }
+        assert_eq!(
+            exchange(&mut net, p, &cl, &k, &cl.cli(&k, t + n + 2, "ver")),
+            0,
+            "behind the raised mark"
+        );
+        let now = net.sim.wall_secs(r).expect("wall");
+        assert_eq!(
+            exchange(&mut net, p, &cl, &k, &cl.cli(&k, now + 1, "ver")),
+            1,
+            "once the client's clock has caught up"
+        );
+    });
+}
+
 #[test]
 fn anonymous_basic_requests_are_rate_limited_then_recover() {
     big_stack(|| {

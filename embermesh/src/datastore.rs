@@ -57,8 +57,8 @@ pub mod paths {
     /// [`ClientAcl::save_timestamps`]); the ACL file keeps ZephCore's format.
     pub const ACL_TS: &str = "/repeater/acl_ts";
     /// The other replay marks of each ACL client (request, blank re-login, reply) and the role's
-    /// own replay state, a second sidecar (`EMM1`, see [`ClientAcl::save_marks`]). Apart from
-    /// [`ACL_TS`] so an older image still reads that one.
+    /// own replay state, a second sidecar (`EMM2`; the first format `EMM1` is still read; see
+    /// [`ClientAcl::save_marks`]). Apart from [`ACL_TS`] so an older image still reads that one.
     pub const ACL_MARKS: &str = "/repeater/acl_mk";
     /// Region map.
     pub const REGIONS: &str = "/repeater/regions2";
@@ -2179,10 +2179,12 @@ mod tests {
         c.last_timestamp = 100;
         c.last_req_timestamp = 200;
         c.last_blank_timestamp = 150;
-        c.last_reply_hash = 300;
+        c.note_reply(120, 300);
+        c.note_reply(90, 301); // older than the client's last timestamp: dropped on load
         block_on(s.save_acl_with(&acl, |_| true, b"echo")).unwrap();
-        // The timestamp sidecar keeps its older format.
+        // The timestamp sidecar keeps its older format; the marks file is the second one.
         assert_eq!(&s.storage().get(paths::ACL_TS).unwrap()[..4], b"EMT1");
+        assert_eq!(&s.storage().get(paths::ACL_MARKS).unwrap()[..4], b"EMM2");
         let mut back = ClientAcl::new();
         let mut t = [0u8; 16];
         assert_eq!(
@@ -2195,11 +2197,11 @@ mod tests {
             (
                 b.last_timestamp,
                 b.last_req_timestamp,
-                b.last_blank_timestamp,
-                b.last_reply_hash
+                b.last_blank_timestamp
             ),
-            (100, 200, 150, 300)
+            (100, 200, 150)
         );
+        assert!(b.is_reply(120, 300) && !b.is_reply(90, 301));
         // No marks file: the request mark starts at the timestamp sidecar's mark.
         block_on(crate::storage::Storage::remove(
             s.storage(),

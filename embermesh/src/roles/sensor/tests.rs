@@ -1680,8 +1680,7 @@ fn remote_cli_is_admin_only_delayed_and_strictly_newer() {
     let (mut w, c) = world_with_client();
     let rep = w.nodes[0].pub_key();
     admin_login(&mut w, 0, &c, 100);
-    // Commands carry the client's clock, ahead of the node's here: a command at or before the
-    // last reply's timestamp (the node's clock) is refused as a possible reflected reply.
+    // Commands carry the client's clock, ahead of the node's here.
     let base = T0_RTC + 10_000;
     let t = w.t;
     w.inject(0, &c.txt(&rep, base + 200, TXT_TYPE_CLI_DATA, "get role"));
@@ -2131,4 +2130,68 @@ fn a_reply_relabelled_as_a_request_is_refused() {
         e.last_req_timestamp < u32::from_le_bytes([d[0], d[1], d[2], d[3]]),
         "no mark moved"
     );
+}
+
+/// Runs `cmd` from `c` at `ts`; the reply's plaintext up to its text's end.
+fn sensor_cli(w: &mut World, c: &Client, ts: u32, cmd: &str) -> Option<Vec<u8>> {
+    let rep = w.nodes[0].pub_key();
+    let t = w.t;
+    w.inject(0, &c.txt(&rep, ts, TXT_TYPE_CLI_DATA, cmd));
+    w.run(2_000);
+    let r = replies_to(w, 0, c, t);
+    let d = &r.first()?.1;
+    Some(d[..5 + c_str(&d[5..]).len()].to_vec())
+}
+
+#[test]
+fn an_older_sensor_reply_is_refused_as_command_and_request_after_the_guard_forgot_it() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    admin_login(&mut w, 0, &c, 100);
+    let first = sensor_cli(&mut w, &c, 101, "password newpw1").expect("reply");
+    assert_eq!(&first[5..], b"password now: newpw1");
+    sensor_cli(&mut w, &c, 102, "get role").expect("reply");
+    w.nodes[0].h().reply_echo = crate::roles::server::ReplyEchoGuard::new();
+    let t = w.t;
+    w.inject(
+        0,
+        &c.datagram(&rep, PAYLOAD_TYPE_TXT_MSG, &first, ROUTE_TYPE_DIRECT),
+    );
+    w.run(2_000);
+    assert!(replies_to(&w, 0, &c, t).is_empty());
+    assert_eq!(
+        crate::prefs::cstr_bytes(&w.nodes[0].h().prefs.password),
+        b"newpw1"
+    );
+    // Relabelled as a request (type 0x04, which an admin may ask): refused, no mark moved.
+    let t = w.t;
+    w.inject(
+        0,
+        &c.datagram(&rep, PAYLOAD_TYPE_REQ, &first, ROUTE_TYPE_DIRECT),
+    );
+    w.run(2_000);
+    assert!(replies_to(&w, 0, &c, t).is_empty());
+    let e = w.nodes[0].h().acl.get_client(&c.pubk()).unwrap().clone();
+    assert_eq!((e.last_timestamp, e.last_req_timestamp), (102, 100));
+    // A real command at the reply's timestamp runs.
+    let ts = u32::from_le_bytes([first[0], first[1], first[2], first[3]]);
+    assert_eq!(
+        &sensor_cli(&mut w, &c, ts, "get role").expect("runs")[5..],
+        b"> sensor"
+    );
+}
+
+#[test]
+fn a_sensor_password_reply_is_written_at_once_even_with_a_lazy_write_pending() {
+    let (mut w, c) = world_with_client();
+    admin_login(&mut w, 0, &c, 100);
+    assert!(w.nodes[0].h().dirty_acl_at.is_some(), "the login armed it");
+    w.fx.clear();
+    sensor_cli(&mut w, &c, 101, "get role").expect("reply");
+    assert!(
+        !w.saved().contains(SaveMask::ACL),
+        "waits for the lazy write"
+    );
+    sensor_cli(&mut w, &c, 102, "password newpw1").expect("reply");
+    assert!(w.saved().contains(SaveMask::ACL), "written at once");
 }
