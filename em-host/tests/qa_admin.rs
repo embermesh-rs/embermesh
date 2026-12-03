@@ -295,10 +295,11 @@ fn login_and_cli_with_older_timestamps_are_ignored_as_replays() {
 
 /// The client's clock runs ten minutes behind the repeater's, so every CLI reply carries a
 /// timestamp ahead of the client's next command. Back-to-back commands still run: a reply is
-/// told apart from a command by its timestamp and content together. The repeater keeps the
-/// replies the client's clock has not passed (`REPLY_MARKS` of them); the command whose reply
-/// pushes the oldest out raises the client's mark to that reply's timestamp, so the next
-/// command waits until the client's clock passes it.
+/// told apart from a command by its timestamp and content together, and ordinary replies are
+/// pushed out of the client's reply marks without raising anything, however many there are.
+/// Only replies that read as state-changing commands (`password now: ...`) are kept: when all
+/// `REPLY_MARKS` marks are such replies, the next reply pushes the oldest out and raises the
+/// client's mark to its timestamp, so the next command waits until the client's clock passes it.
 #[test]
 fn back_to_back_commands_from_a_client_whose_clock_is_behind() {
     big_stack(|| {
@@ -310,15 +311,25 @@ fn back_to_back_commands_from_a_client_whose_clock_is_behind() {
             1
         );
         let n = meshcore::acl::REPLY_MARKS as u32;
-        for i in 1..=n + 1 {
+        // Many more ordinary commands than there are marks: no lockout.
+        for i in 1..=3 * n {
             assert_eq!(
                 exchange(&mut net, p, &cl, &k, &cl.cli(&k, t + i, "ver")),
                 1,
                 "command {i}"
             );
         }
+        // `password` changes within the lag: the seventh raises the mark.
+        for i in 1..=n + 1 {
+            let cmd = format!("password pw{i}");
+            assert_eq!(
+                exchange(&mut net, p, &cl, &k, &cl.cli(&k, t + 3 * n + i, &cmd)),
+                1,
+                "password {i}"
+            );
+        }
         assert_eq!(
-            exchange(&mut net, p, &cl, &k, &cl.cli(&k, t + n + 2, "ver")),
+            exchange(&mut net, p, &cl, &k, &cl.cli(&k, t + 4 * n + 2, "ver")),
             0,
             "behind the raised mark"
         );

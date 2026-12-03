@@ -194,6 +194,8 @@ pub fn max_saveable_contacts(free: u32, block_size: u32) -> usize {
 pub const CHANNEL_RECORD_SIZE: usize = 68;
 /// Size of the largest `acl` file.
 pub const ACL_FILE_MAX: usize = MAX_CLIENTS * ACL_RECORD_SIZE;
+// The ACL buffer also carries the two sidecars (`load_acl_with`, `save_acl_with`).
+const _: () = assert!(ACL_FILE_MAX >= ACL_TS_FILE_MAX && ACL_FILE_MAX >= ACL_MARKS_FILE_MAX);
 /// Size of the largest `regions2` file that is read.
 pub const REGIONS_FILE_MAX: usize = REGIONS_HEADER_SIZE + MAX_REGION_ENTRIES * REGION_RECORD_SIZE;
 
@@ -1206,19 +1208,22 @@ impl<S: Storage> ServerStore<S> {
             Err(e) => return Err(e),
         };
         let loaded = acl.load(&buf[..n], self_id);
+        // One buffer for the three files, one after another: it lives in the boot future, so
+        // the role's static RAM holds only the largest (the ACL), not the sum.
+        buf.fill(0);
         if loaded > 0 {
             // The sidecar only raises replay windows: missing, unreadable, damaged or stale
             // content is ignored and the clients start at 0 (the clock floor still applies).
-            let mut ts = [0u8; ACL_TS_FILE_MAX];
-            if let Ok(n) = read_file(&mut self.storage, paths::ACL_TS, &mut ts).await {
-                acl.load_timestamps(&ts[..n]);
+            let ts = &mut buf[..ACL_TS_FILE_MAX];
+            if let Ok(n) = read_file(&mut self.storage, paths::ACL_TS, ts).await {
+                acl.load_timestamps(&buf[..n]);
             }
         }
         // The role trailer is kept even with no clients (it is the node's, not a client's).
-        let mut mk = [0u8; ACL_MARKS_FILE_MAX];
         let mut got = None;
-        if let Ok(n) = read_file(&mut self.storage, paths::ACL_MARKS, &mut mk).await
-            && let Some(t) = acl.load_marks(&mk[..n])
+        let mk = &mut buf[..ACL_MARKS_FILE_MAX];
+        if let Ok(n) = read_file(&mut self.storage, paths::ACL_MARKS, mk).await
+            && let Some(t) = acl.load_marks(&buf[..n])
             && let Some(dst) = trailer.get_mut(..t.len())
         {
             dst.copy_from_slice(t);
@@ -1266,19 +1271,20 @@ impl<S: Storage> ServerStore<S> {
         if !file_equals(&mut self.storage, paths::ACL, &buf[..n]).await {
             self.replace_unlinked(paths::ACL, &buf[..n]).await?;
         }
-        let mut ts = [0u8; ACL_TS_FILE_MAX];
+        // The same buffer for the sidecars, one after another (see `load_acl_with`).
+        buf.fill(0);
         let m = acl
-            .save_timestamps(&mut ts, &mut filter)
+            .save_timestamps(&mut buf[..ACL_TS_FILE_MAX], &mut filter)
             .map_err(|_| StoreError::NoSpace)?;
-        if !file_equals(&mut self.storage, paths::ACL_TS, &ts[..m]).await {
-            self.replace_unlinked(paths::ACL_TS, &ts[..m]).await?;
+        if !file_equals(&mut self.storage, paths::ACL_TS, &buf[..m]).await {
+            self.replace_unlinked(paths::ACL_TS, &buf[..m]).await?;
         }
-        let mut mk = [0u8; ACL_MARKS_FILE_MAX];
+        buf.fill(0);
         let k = acl
-            .save_marks(&mut mk, trailer, &mut filter)
+            .save_marks(&mut buf[..ACL_MARKS_FILE_MAX], trailer, &mut filter)
             .map_err(|_| StoreError::NoSpace)?;
-        if !file_equals(&mut self.storage, paths::ACL_MARKS, &mk[..k]).await {
-            self.replace_unlinked(paths::ACL_MARKS, &mk[..k]).await?;
+        if !file_equals(&mut self.storage, paths::ACL_MARKS, &buf[..k]).await {
+            self.replace_unlinked(paths::ACL_MARKS, &buf[..k]).await?;
         }
         Ok(())
     }
@@ -2179,8 +2185,8 @@ mod tests {
         c.last_timestamp = 100;
         c.last_req_timestamp = 200;
         c.last_blank_timestamp = 150;
-        c.note_reply(120, 300);
-        c.note_reply(90, 301); // older than the client's last timestamp: dropped on load
+        c.note_reply(120, 300, true);
+        c.note_reply(90, 301, false); // older than the client's last timestamp: dropped on load
         block_on(s.save_acl_with(&acl, |_| true, b"echo")).unwrap();
         // The timestamp sidecar keeps its older format; the marks file is the second one.
         assert_eq!(&s.storage().get(paths::ACL_TS).unwrap()[..4], b"EMT1");
@@ -2202,6 +2208,7 @@ mod tests {
             (100, 200, 150)
         );
         assert!(b.is_reply(120, 300) && !b.is_reply(90, 301));
+        assert!(b.replies[0].is_command(), "the command flag is saved");
         // No marks file: the request mark starts at the timestamp sidecar's mark.
         block_on(crate::storage::Storage::remove(
             s.storage(),

@@ -1068,8 +1068,11 @@ impl<A: UplinkHook> RepeaterMesh<A> {
         // Remembered node-wide and as one of the client's reply marks. A reply that reads as a
         // state-changing command (`password now: ...`) has its mark written at once, so a power
         // loss before the lazy flush cannot forget it.
+        // A running `region load` takes every line, so any reply sent back would become region
+        // data: then every reply counts as a command.
+        let loading = self.regions.load.is_active();
         let client = self.acl.get_client_mut(&job.client.pub_key);
-        if note_reply(&mut self.reply_echo, client, ts, &temp[..5 + n]) {
+        if note_reply(&mut self.reply_echo, client, ts, &temp[..5 + n], loading) {
             self.pending_save |= SaveMask::ACL;
         }
         self.ts_flush.note(ctx.millis());

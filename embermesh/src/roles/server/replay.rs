@@ -247,20 +247,37 @@ pub(crate) fn is_own_reply(guard: &ReplyEchoGuard, client: &ClientInfo, data: &[
 /// Remembers a CLI reply sent to `client` at `ts` (`plain`: its timestamp, flags and text, as
 /// sent): in the node-wide guard, and as one of the client's reply marks (saved with the ACL),
 /// so it is refused when it comes back as a command or request even once the guard has moved
-/// on. Returns whether the marks should go to flash now rather than at the lazy flush: the reply
-/// reads as a state-changing command ([`reply_reads_as_command`]).
+/// on.
+///
+/// The mark is flagged as a command when the reply reads as a state-changing command
+/// ([`reply_reads_as_command`]), when a `region load` is running on the node (`region_load`:
+/// every line then goes to the load before the parser, so any reply sent back would become
+/// region data), or when it starts with a space (a load started later would take it as a
+/// region row). A flagged mark outlasts ordinary ones in the ring (see
+/// [`ClientInfo::note_reply`]). Returns the flag: the marks should go to flash now rather than at
+/// the lazy flush.
 pub(crate) fn note_reply(
     guard: &mut ReplyEchoGuard,
     client: Option<&mut ClientInfo>,
     ts: u32,
     plain: &[u8],
+    region_load: bool,
 ) -> bool {
     let hash = ReplyEchoGuard::hash_of(plain);
     guard.note(plain);
+    let text = plain.get(5..).unwrap_or_default();
+    let command = region_load || reply_reads_as_command(text) || reads_as_region_row(text);
     if let Some(c) = client {
-        c.note_reply(ts, hash);
+        c.note_reply(ts, hash, command);
     }
-    reply_reads_as_command(plain.get(5..).unwrap_or_default())
+    command
+}
+
+/// Whether a reply would be taken as a region row if it came back while a `region load` runs
+/// (started now or later): the load reads every indented line as a row before the parser sees
+/// it. Some `region` replies start with a space (` home is now ...`).
+pub(crate) fn reads_as_region_row(text: &[u8]) -> bool {
+    text.first() == Some(&b' ')
 }
 
 /// The commands that change state on a server role, as the CLI parser matches them (prefix
@@ -403,8 +420,22 @@ mod tests {
         plain.push(4);
         plain.extend_from_slice(b"password now: x");
         // Noted in both; a state-changing text asks for an immediate write.
-        assert!(note_reply(&mut g, Some(&mut c), 500, &plain));
-        assert!(!note_reply(&mut g, None, 501, b"\x01\x02\x03\x04\x04OK"));
+        assert!(note_reply(&mut g, Some(&mut c), 500, &plain, false));
+        assert!(c.replies[0].is_command());
+        let ok = b"\xF6\x01\x00\x00\x04OK";
+        assert!(!note_reply(&mut g, Some(&mut c), 502, ok, false));
+        assert!(!c.replies[1].is_command());
+        // While a region load runs, any reply is a command.
+        assert!(note_reply(&mut g, Some(&mut c), 503, ok, true));
+        assert!(c.replies[2].is_command());
+        // A reply that a load would read as a region row.
+        assert!(note_reply(
+            &mut g,
+            Some(&mut c),
+            504,
+            b"\xF8\x01\x00\x00\x04 home is now west",
+            false
+        ));
         let mut padded = plain.clone();
         padded.extend_from_slice(&[0; 7]);
         assert!(is_own_reply(&g, &c, &padded), "padding is not compared");
