@@ -43,7 +43,13 @@ pub const OTA_LIMIT_S: u32 = 20 * 60;
 pub const PROGRESS_BYTES: u32 = 4096;
 /// The slowest upload rate allowed, bytes per second: an upload must finish within its image
 /// length at this rate plus [`UPLOAD_SLACK_S`].
+#[cfg(not(feature = "coex-spike-sta-ota"))]
 pub const MIN_UPLOAD_RATE: u32 = 20 * 1024;
+/// coex-spike: the companion's station upload runs next to BLE, in modem sleep (required with
+/// BLE), and every 4 KiB sector erase stops the radio for tens of ms; it was measured at about
+/// 8 KiB/s. 4 KiB/s gives a 1.4 MB image about 400 s, well inside [`OTA_LIMIT_S`].
+#[cfg(feature = "coex-spike-sta-ota")]
+pub const MIN_UPLOAD_RATE: u32 = 4 * 1024;
 /// Slack on top of an upload's time at [`MIN_UPLOAD_RATE`] (connection, read-back and hash).
 pub const UPLOAD_SLACK_S: u32 = 60;
 
@@ -240,10 +246,10 @@ pub use hw::{OTA, OtaCtl, PageNames, spawn_ota_http};
 
 #[cfg(target_os = "none")]
 mod hw {
-    #[cfg(not(feature = "wifi"))]
+    #[cfg(not(feature = "wifi-station"))]
     extern crate alloc;
 
-    #[cfg(not(feature = "wifi"))]
+    #[cfg(not(feature = "wifi-station"))]
     use alloc::vec::Vec;
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -256,7 +262,7 @@ mod hw {
     use embermesh::ota_image::{HEADER_LEN, HeaderError};
     use embermesh::role::MeshEvent;
     use log::{info, warn};
-    #[cfg(feature = "wifi")]
+    #[cfg(feature = "wifi-station")]
     use static_cell::ConstStaticCell;
 
     use super::{
@@ -389,7 +395,7 @@ mod hw {
 
     /// `n` zeroed bytes from the heap for the rest of the run, or `None` when the heap cannot
     /// give them (never a panic).
-    #[cfg(not(feature = "wifi"))]
+    #[cfg(not(feature = "wifi-station"))]
     fn try_leak_zeroed(n: usize) -> Option<&'static mut [u8]> {
         let mut v: Vec<u8> = Vec::new();
         v.try_reserve_exact(n).ok()?;
@@ -406,7 +412,7 @@ mod hw {
     /// The listeners' buffers. The observer keeps them in `.bss` (its heap is for TLS); the
     /// access point roles take them from the heap when the OTA mode starts, so a normal boot
     /// (BLE on the companion) does not pay for them.
-    #[cfg(feature = "wifi")]
+    #[cfg(feature = "wifi-station")]
     fn listener_bufs() -> Option<[ListenerBufs; LISTENERS]> {
         static RX: ConstStaticCell<[[u8; TCP_RX]; LISTENERS]> =
             ConstStaticCell::new([[0; TCP_RX]; LISTENERS]);
@@ -421,7 +427,7 @@ mod hw {
     }
 
     /// See the `wifi` variant.
-    #[cfg(not(feature = "wifi"))]
+    #[cfg(not(feature = "wifi-station"))]
     fn listener_bufs() -> Option<[ListenerBufs; LISTENERS]> {
         static TAKEN: AtomicBool = AtomicBool::new(false);
         if TAKEN.swap(true, Ordering::AcqRel) {

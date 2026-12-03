@@ -14,7 +14,7 @@
 //!   allocations) through esp-alloc's allocation hooks, logged at each stage ([`heap_log`]) and
 //!   published to the status topic every minute while the broker session is up;
 //! - the 8 MB octal PSRAM as the first heap region (feature `psram`, which `coex-spike` pulls in
-//!   through `wifi`; see `chip::psram`), so general allocations (MbedTLS, the TLS
+//!   through `wifi-station`; see `chip::psram`), so general allocations (MbedTLS, the TLS
 //!   sessions) land there, while the radio's internal-only allocations stay internal.
 //!
 //! The companion's received LoRa packets are not published (the companion role has no tap for

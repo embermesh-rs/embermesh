@@ -176,10 +176,21 @@ pub fn cache_storage_usage(u: StorageUsage) {
 /// companion, the repeater and the room server. The observer uses its own station instead; the
 /// sensor and the KISS modem have no OTA.
 pub const fn ota_ap_role(kind: RoleKind) -> bool {
+    // coex-spike: `coex-spike-sta-ota` has no hotspot (see [`ota_sta_role`]).
+    if cfg!(feature = "coex-spike-sta-ota") {
+        return false;
+    }
     matches!(
         kind,
         RoleKind::Companion | RoleKind::Repeater | RoleKind::RoomServer
     )
+}
+
+/// Whether `kind` takes WiFi OTA updates through the upload page on its WiFi station: the
+/// observer (coex-spike with `coex-spike-sta-ota`: the companion too, which has a station).
+pub const fn ota_sta_role(kind: RoleKind) -> bool {
+    matches!(kind, RoleKind::Observer)
+        || (cfg!(feature = "coex-spike-sta-ota") && matches!(kind, RoleKind::Companion))
 }
 
 /// The `ota.ap` pref, kept current by the mesh hooks after every step ([`note_ota_prefs`]).
@@ -201,7 +212,7 @@ fn dev_build() -> bool {
     )
 }
 
-#[cfg(feature = "ota")]
+#[cfg(all(feature = "ota", not(feature = "coex-spike-sta-ota")))]
 const _: () = assert!(crate::net::softap::KEY_LEN == embermesh::cli::OTA_AP_KEY_LEN);
 
 /// Whether the slot writer could take an update now (`chip::ota::update_possible`), as the
@@ -221,7 +232,7 @@ fn ota_possible() -> Result<(), OtaStart> {
 
 /// A fresh one-session WPA2 key: a seed from the key-grade TRNG, kept in the retained block for
 /// the OTA-mode boot, and the key derived from it. `None` if the TRNG is not usable.
-#[cfg(feature = "ota")]
+#[cfg(all(feature = "ota", not(feature = "coex-spike-sta-ota")))]
 fn new_ota_key() -> Option<embermesh::cli::OtaApKey> {
     use meshcore::rng::Rng as _;
     use zeroize::Zeroize as _;
@@ -338,10 +349,13 @@ impl Board for EspBoard {
     /// log. The key is never logged.
     #[cfg(feature = "ota")]
     fn ota_start(&mut self) -> OtaStart {
-        #[cfg(feature = "wifi")]
+        #[cfg(feature = "wifi-station")]
         use crate::net::ota_http::OTA;
+        #[cfg(not(feature = "coex-spike-sta-ota"))]
         use crate::net::softap::{AP_ADDR, AP_MODE_PASSWORD};
         let dev = dev_build();
+        // coex-spike: `coex-spike-sta-ota` has no hotspot.
+        #[cfg(not(feature = "coex-spike-sta-ota"))]
         if ota_ap_role(self.kind) {
             if self.ota_mode {
                 // The hotspot failed to start this boot (the node reboots by itself).
@@ -381,10 +395,10 @@ impl Board for EspBoard {
                 unsigned: dev,
             };
         }
-        if self.kind != RoleKind::Observer {
+        if !ota_sta_role(self.kind) {
             return OtaStart::Unavailable;
         }
-        #[cfg(feature = "wifi")]
+        #[cfg(feature = "wifi-station")]
         {
             if !OTA.is_running() {
                 return OtaStart::WifiError(OTA_ERR_NOT_RUNNING);
@@ -414,7 +428,7 @@ impl Board for EspBoard {
                 None => OtaStart::WifiError(OTA_ERR_NO_LEASE),
             }
         }
-        #[cfg(not(feature = "wifi"))]
+        #[cfg(not(feature = "wifi-station"))]
         OtaStart::Unavailable
     }
 
@@ -430,7 +444,7 @@ impl Board for EspBoard {
                 OtaStop::NotActive
             };
         }
-        if self.kind != RoleKind::Observer {
+        if !ota_sta_role(self.kind) {
             return OtaStop::NotSupported;
         }
         if OTA.is_enabled() {

@@ -49,6 +49,14 @@ pub mod pure;
 // coex-spike: the throwaway BLE + WiFi coexistence spike.
 #[cfg(feature = "coex-spike")]
 pub mod spike;
+// coex-spike: the MbedTLS profile is chosen by exactly one feature (see Cargo.toml).
+#[cfg(all(
+    feature = "coex-spike",
+    not(any(feature = "coex-spike-tls-full", feature = "coex-spike-tls-min"))
+))]
+compile_error!("coex-spike needs one of coex-spike-tls-full and coex-spike-tls-min");
+#[cfg(all(feature = "coex-spike-tls-full", feature = "coex-spike-tls-min"))]
+compile_error!("coex-spike-tls-full and coex-spike-tls-min do not go together");
 
 use em_app::ble::{BleParams, BleShared, ble_params};
 use em_app::clock::MIN_VALID_TIME;
@@ -125,19 +133,19 @@ const fn parse_u32(s: &str) -> u32 {
 pub type CompanionRoleT = CompanionRole<PortRadio>;
 /// The repeater role. With feature `wifi` it carries the broker uplink (off until
 /// `uplink.enable on` and a reboot).
-#[cfg(feature = "wifi")]
+#[cfg(feature = "wifi-station")]
 pub type RepeaterRoleT = RepeaterRole<PortRadio, NodeUplink>;
 /// The repeater role.
-#[cfg(not(feature = "wifi"))]
+#[cfg(not(feature = "wifi-station"))]
 pub type RepeaterRoleT = RepeaterRole<PortRadio>;
 /// The room server role. With feature `wifi` it carries the broker uplink, as the repeater.
-#[cfg(feature = "wifi")]
+#[cfg(feature = "wifi-station")]
 pub type RoomServerRoleT = RoomServerRole<PortRadio, NodeUplink>;
 /// The room server role.
-#[cfg(not(feature = "wifi"))]
+#[cfg(not(feature = "wifi-station"))]
 pub type RoomServerRoleT = RoomServerRole<PortRadio>;
 /// The broker uplink of the repeater and room server (feature `wifi`).
-#[cfg(feature = "wifi")]
+#[cfg(feature = "wifi-station")]
 pub type NodeUplink = embermesh::uplink::addon::UplinkAddon<StaticUplink>;
 /// The sensor role.
 pub type SensorRoleT = SensorRole<PortRadio>;
@@ -152,11 +160,11 @@ pub type Store = em_app::LfsStore<chip::flash::LfsRegion, em_app::storage::devic
 /// zero as well).
 #[doc(hidden)]
 pub const fn blank_repeater() -> RepeaterRoleT {
-    #[cfg(feature = "wifi")]
+    #[cfg(feature = "wifi-station")]
     {
         RepeaterRole::with_uplink(PortRadio, blank_node_uplink())
     }
-    #[cfg(not(feature = "wifi"))]
+    #[cfg(not(feature = "wifi-station"))]
     {
         RepeaterRole::blank(PortRadio)
     }
@@ -165,11 +173,11 @@ pub const fn blank_repeater() -> RepeaterRoleT {
 /// The blank room server of [`firmware!`] (see [`blank_repeater`]).
 #[doc(hidden)]
 pub const fn blank_room_server() -> RoomServerRoleT {
-    #[cfg(feature = "wifi")]
+    #[cfg(feature = "wifi-station")]
     {
         RoomServerRole::with_uplink(PortRadio, blank_node_uplink())
     }
-    #[cfg(not(feature = "wifi"))]
+    #[cfg(not(feature = "wifi-station"))]
     {
         RoomServerRole::blank(PortRadio)
     }
@@ -181,7 +189,7 @@ const _: () =
 
 /// The repeater's and room server's uplink before boot: all zero, so the role static stays in
 /// `.bss`.
-#[cfg(feature = "wifi")]
+#[cfg(feature = "wifi-station")]
 const fn blank_node_uplink() -> NodeUplink {
     NodeUplink::blank(StaticUplink, embermesh::uplink::addon::Profile::Node)
 }
@@ -200,9 +208,9 @@ pub trait UplinkGlue {
 impl UplinkGlue for CompanionRoleT {}
 impl UplinkGlue for SensorRoleT {}
 impl UplinkGlue for KissRoleT {}
-#[cfg(not(feature = "wifi"))]
+#[cfg(not(feature = "wifi-station"))]
 impl UplinkGlue for RepeaterRoleT {}
-#[cfg(not(feature = "wifi"))]
+#[cfg(not(feature = "wifi-station"))]
 impl UplinkGlue for RoomServerRoleT {}
 
 impl UplinkGlue for ObserverRoleT {
@@ -215,7 +223,7 @@ impl UplinkGlue for ObserverRoleT {
     }
 }
 
-#[cfg(feature = "wifi")]
+#[cfg(feature = "wifi-station")]
 impl UplinkGlue for RepeaterRoleT {
     fn set_broker_cap(&mut self, cap: usize) {
         self.uplink_mut().set_broker_cap(cap);
@@ -227,7 +235,7 @@ impl UplinkGlue for RepeaterRoleT {
     }
 }
 
-#[cfg(feature = "wifi")]
+#[cfg(feature = "wifi-station")]
 impl UplinkGlue for RoomServerRoleT {
     fn set_broker_cap(&mut self, cap: usize) {
         self.uplink_mut().set_broker_cap(cap);
@@ -934,7 +942,7 @@ where
     feed(&mut dog);
     // The broker slots this board can run (PSRAM detected or not), before the role loads its
     // broker settings: slots over the cap are never configured.
-    if cfg!(feature = "wifi") {
+    if cfg!(feature = "wifi-station") {
         driver.role_mut().set_broker_cap(broker_limit());
     }
     if let Err(e) = boot_role(driver, &mut store, &cfg, &mut io, &mut id_rng).await {
@@ -973,9 +981,9 @@ where
     #[cfg(feature = "coex-spike")]
     spike::heap_log("ble started");
     // (10) The OTA hotspot in the OTA mode. On a failure the node reboots to normal operation.
-    #[cfg(not(feature = "ota"))]
+    #[cfg(any(not(feature = "ota"), feature = "coex-spike-sta-ota"))]
     let _ = ota_key_seed;
-    #[cfg(feature = "ota")]
+    #[cfg(all(feature = "ota", not(feature = "coex-spike-sta-ota")))]
     let wifi = if ota_mode {
         start_ota_ap(
             spawner,
@@ -990,11 +998,14 @@ where
     } else {
         Some(wifi)
     };
+    // coex-spike: `coex-spike-sta-ota` has no hotspot, so no OTA mode (`ota_mode` is false).
+    #[cfg(feature = "coex-spike-sta-ota")]
+    let wifi = Some(wifi);
     // (10) The broker uplink, on its own thread: on the observer always, on the repeater and
     // room server when `uplink.enable` is on (read at boot, applied at the next reboot), and on
     // the coex-spike companion. Never in the OTA mode, which took the WiFi above, so the stack
     // starts once per boot either way. Failure leaves the node running without it.
-    #[cfg(feature = "wifi")]
+    #[cfg(feature = "wifi-station")]
     if let Some(wifi) = wifi.filter(|_| net_wanted(Ro::KIND, driver.role().uplink_enabled())) {
         start_net(net::NetParts { wifi, sha, rsa }, spec, kind);
         feed(&mut dog);
@@ -1008,7 +1019,7 @@ where
         spike::heap_log("net started");
         spawn!(spawner, "coex monitor", spike::monitor_task());
     }
-    #[cfg(not(feature = "wifi"))]
+    #[cfg(not(feature = "wifi-station"))]
     let _ = (wifi, sha, rsa);
 
     // (11) The board task and the LED task. `leds_disabled` keeps the LEDs dark from boot.
@@ -1068,7 +1079,7 @@ fn page_names(spec: &BoardSpec, kind: RoleKind) -> net::ota_http::PageNames {
 /// lost: it never falls back to an open hotspot), the node reboots to normal operation as soon
 /// as the mesh loop runs: without the upload page nothing else would end the OTA mode, and the
 /// companion would stay without BLE. The key is never logged.
-#[cfg(feature = "ota")]
+#[cfg(all(feature = "ota", not(feature = "coex-spike-sta-ota")))]
 fn start_ota_ap(
     spawner: Spawner,
     wifi: esp_hal::peripherals::WIFI<'static>,
@@ -1115,7 +1126,9 @@ fn start_ota_ap(
 pub fn net_wanted(kind: RoleKind, uplink_enabled: bool) -> bool {
     match kind {
         RoleKind::Observer => true,
-        RoleKind::Repeater | RoleKind::RoomServer => cfg!(feature = "wifi") && uplink_enabled,
+        RoleKind::Repeater | RoleKind::RoomServer => {
+            cfg!(feature = "wifi-station") && uplink_enabled
+        }
         // coex-spike: the companion runs the uplink next to BLE.
         RoleKind::Companion => cfg!(feature = "coex-spike"),
         RoleKind::Sensor | RoleKind::KissModem => false,
@@ -1127,7 +1140,7 @@ pub fn net_wanted(kind: RoleKind, uplink_enabled: bool) -> bool {
 /// the uplink (feature `wifi`). Valid after [`early_init`]. Slots from this number up never run:
 /// the role refuses to enable them (`ERR broker limit <n>`).
 pub fn broker_limit() -> usize {
-    if cfg!(feature = "wifi") {
+    if cfg!(feature = "wifi-station") {
         pure::net_limits::broker_limit(chip::psram::psram_bytes(), embermesh::uplink::MAX_BROKERS)
     } else {
         0
@@ -1137,7 +1150,7 @@ pub fn broker_limit() -> usize {
 /// How many of the [`broker_limit`] slots may use TLS (TLS or secure WebSocket): all of them
 /// with PSRAM, [`pure::net_limits::TLS_INTERNAL`] without (equal to the slot cap today).
 pub fn tls_limit() -> usize {
-    if cfg!(feature = "wifi") {
+    if cfg!(feature = "wifi-station") {
         pure::net_limits::tls_limit(chip::psram::psram_bytes(), embermesh::uplink::MAX_BROKERS)
     } else {
         0
@@ -1149,7 +1162,7 @@ pub fn tls_limit() -> usize {
 /// observer, the upload page (closed until `start ota`). The repeater and room server take
 /// updates through their hotspot (a reboot into the OTA mode), so they get no page on the
 /// station. Logs the outcome; the mesh runs on either way.
-#[cfg(feature = "wifi")]
+#[cfg(feature = "wifi-station")]
 fn start_net(parts: net::NetParts, spec: &BoardSpec, kind: RoleKind) {
     let page = (!board::ota_ap_role(kind)).then(|| page_names(spec, kind));
     match net::start(parts, page) {
@@ -1211,9 +1224,9 @@ macro_rules! firmware {
             // buffers go to the PSRAM. Less than the observer's 112 KiB because the role and
             // its uplink statics are larger: more would leave the main stack under 32 KiB.
             {
-                #[cfg(feature = "wifi")]
+                #[cfg(feature = "wifi-station")]
                 $crate::reexport::esp_alloc::heap_allocator!(size: 88 * 1024);
-                #[cfg(all(feature = "ota", not(feature = "wifi")))]
+                #[cfg(all(feature = "ota", not(feature = "wifi-station")))]
                 $crate::reexport::esp_alloc::heap_allocator!(size: 48 * 1024);
             }
         );
@@ -1227,9 +1240,9 @@ macro_rules! firmware {
             $crate::NullLink,
             // As the repeater.
             {
-                #[cfg(feature = "wifi")]
+                #[cfg(feature = "wifi-station")]
                 $crate::reexport::esp_alloc::heap_allocator!(size: 88 * 1024);
-                #[cfg(all(feature = "ota", not(feature = "wifi")))]
+                #[cfg(all(feature = "ota", not(feature = "wifi-station")))]
                 $crate::reexport::esp_alloc::heap_allocator!(size: 48 * 1024);
             }
         );
