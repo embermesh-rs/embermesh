@@ -65,6 +65,9 @@ fn seed_id() -> LocalIdentity {
 
 impl Mock {
     fn new(role: Role) -> Self {
+        Self::with_id(role, seed_id())
+    }
+    fn with_id(role: Role, id: LocalIdentity) -> Self {
         let mut caps = CliCaps::repeater();
         caps.role = role;
         let mut prefs = match role {
@@ -77,7 +80,7 @@ impl Mock {
         Self {
             caps,
             prefs,
-            id: seed_id(),
+            id,
             staged: None,
             now: Cell::new(1_715_770_351),
             clock_sets: Vec::new(),
@@ -2581,5 +2584,211 @@ mod nrf54_board {
             "get pwrmgt.bootmv",
             "ERROR: Power management not supported",
         );
+    }
+}
+
+// ---- Replies sent back as commands ------------------------------------------------------------
+
+/// The string literals of a Rust source: commands and golden replies of the tests above.
+fn string_literals(src: &str) -> Vec<Str> {
+    let b = src.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            // A char literal (`'x'`, `'\n'`), so a quote inside one starts no string.
+            b'\'' if b.get(i + 2) == Some(&b'\'') => i += 3,
+            b'\'' if b.get(i + 1) == Some(&b'\\') && b.get(i + 3) == Some(&b'\'') => i += 4,
+            b'"' => {
+                let mut s = Vec::new();
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    if b[i] == b'\\' && i + 1 < b.len() {
+                        i += 1;
+                        match b[i] {
+                            b'n' => s.push(b'\n'),
+                            b'r' => s.push(b'\r'),
+                            b't' => s.push(b'\t'),
+                            b'0' => s.push(0),
+                            b'x' => {
+                                let h = src.get(i + 1..i + 3).unwrap_or("00");
+                                s.push(u8::from_str_radix(h, 16).unwrap_or(0));
+                                i += 2;
+                            }
+                            b'\n' => {
+                                while i + 1 < b.len() && b[i + 1].is_ascii_whitespace() {
+                                    i += 1;
+                                }
+                            }
+                            c => s.push(c),
+                        }
+                    } else {
+                        s.push(b[i]);
+                    }
+                    i += 1;
+                }
+                out.push(Str::from_utf8_lossy(&s).into_owned());
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A fresh server-role mock built around `id` (deriving a key per mock would make the test
+/// slow); `regions` names regions an admin defined, which deny flood, so they start a
+/// `region list denied` reply.
+fn reflect_mock(role: Role, id: LocalIdentity, regions: &[&str]) -> Mock {
+    let mut m = Mock::with_id(role, id);
+    if matches!(role, Role::Repeater | Role::RoomServer) {
+        m.regions = Some(RegionState::new());
+    }
+    if role == Role::Repeater {
+        m.neighbors = Some(std::vec![Neighbor {
+            pub_key: [0xAB; 32],
+            heard_timestamp: 1_715_770_000,
+            snr: 20,
+        }]);
+    }
+    m.sensors.push(("gain".to_string(), "2".to_string()));
+    if let Some(st) = m.regions.as_mut() {
+        for r in regions {
+            assert!(st.map.put_region(r.as_bytes(), 0, 0).is_some(), "{r}");
+        }
+    }
+    m
+}
+
+/// What a command can change on the mock.
+fn mock_state(m: &Mock) -> Str {
+    std::format!(
+        "{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{:?}",
+        m.prefs,
+        m.calls,
+        m.clock_sets,
+        m.removed,
+        m.sensors,
+        m.staged.is_some(),
+        m.offgrid_active,
+        m.adc,
+        m.regions,
+    )
+}
+
+/// Whether `text`, run as a remote admin command on a fresh mock, changes anything. Takes and
+/// hands back the key the mocks share.
+fn runs_as_state_change(
+    role: Role,
+    id: LocalIdentity,
+    regions: &[&str],
+    text: &str,
+) -> (bool, LocalIdentity) {
+    let mut m = reflect_mock(role, id, regions);
+    let before = mock_state(&m);
+    let (_, fx) = run(&mut m, text, 1_715_770_400);
+    let changed = !fx.is_none() || mock_state(&m) != before;
+    (changed, m.id)
+}
+
+/// A CLI reply comes back to the server encrypted with the same secret as a command, so one
+/// swapped hash byte turns it into a command. Every reply the server roles produce (every
+/// command and golden reply in this file, run remotely on each role) is fed back through the
+/// parser; any reply that would change state must be one the roles write to flash at once
+/// (`reply_reads_as_command`). Apart from replies that start with a region name an admin chose,
+/// `password now: <pw>` (also behind a request tag) is the only such reply.
+#[test]
+fn every_reply_that_would_run_as_a_state_change_is_flagged() {
+    use crate::roles::server::reply_reads_as_command;
+
+    let mut commands: std::collections::BTreeSet<Str> = string_literals(include_str!("tests.rs"))
+        .into_iter()
+        .collect();
+    commands.extend(
+        [
+            "password abc",
+            "password reboot",
+            "ab|password x",
+            "  password  spaced",
+            "set name reboot",
+            "get name",
+            "region",
+            "region list allowed",
+            "region list denied",
+            "sensor list",
+            "neighbors",
+            "clock",
+        ]
+        .map(ToString::to_string),
+    );
+    commands.remove("");
+    let mut id = seed_id();
+    let mut changing = std::collections::BTreeSet::new();
+    for role in [Role::Repeater, Role::RoomServer, Role::Sensor] {
+        let mut replies = std::collections::BTreeMap::new();
+        for cmd in &commands {
+            let mut m = reflect_mock(role, id, &[]);
+            let (reply, _) = run(&mut m, cmd, 1_715_770_400);
+            id = m.id;
+            if !reply.is_empty() {
+                replies.entry(reply).or_insert(cmd);
+            }
+        }
+        // Every reply produced, then the literals themselves (the golden replies among them):
+        // whatever runs as a state change must be flagged.
+        for (text, cmd) in replies.iter().map(|(r, c)| (r, Some(*c))).chain(
+            commands
+                .iter()
+                .filter(|c| !replies.contains_key(*c))
+                .map(|c| (c, None)),
+        ) {
+            let (changed, back) = runs_as_state_change(role, id, &[], text);
+            id = back;
+            if !changed {
+                continue;
+            }
+            assert!(
+                reply_reads_as_command(text.as_bytes()),
+                "{role:?}: {text:?} (the reply to {cmd:?}) runs as a state change"
+            );
+            if cmd.is_some() {
+                changing.insert(text.clone());
+            }
+        }
+    }
+    assert!(!changing.is_empty(), "the password reply is in the corpus");
+    for r in &changing {
+        let line = r.trim_start_matches(' ');
+        let line = if line.len() > 4 && line.as_bytes()[2] == b'|' {
+            &line[3..]
+        } else {
+            line
+        };
+        assert!(
+            line.starts_with("password now: "),
+            "a reply other than `password now:` runs as a state change: {r:?}"
+        );
+    }
+
+    // Region names are the admin's: a `region list` reply can start with one that reads as a
+    // command. Those replies are flagged too.
+    for role in [Role::Repeater, Role::RoomServer] {
+        for name in ["reboot", "advert", "poweroff", "clkreboot", "gps", "setx"] {
+            let mut m = reflect_mock(role, id, &[name]);
+            let (reply, _) = run(&mut m, "region list denied", 1_715_770_400);
+            id = m.id;
+            assert!(reply.starts_with(name), "{reply:?}");
+            let (changed, back) = runs_as_state_change(role, id, &[name], &reply);
+            id = back;
+            assert!(
+                !changed || reply_reads_as_command(reply.as_bytes()),
+                "{reply:?}"
+            );
+        }
     }
 }

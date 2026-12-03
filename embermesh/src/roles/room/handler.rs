@@ -52,8 +52,8 @@ use crate::role::Slot;
 use crate::roles::repeater::{SERVER_RESPONSE_DELAY_MS, TXT_ACK_DELAY_MS};
 use crate::roles::server::{
     ClockAnchor, PwMatch, ReplyEchoGuard, ReplyScope, ScopeChoice, Secret, StatsInput, TsFlush,
-    admin_last, choose_reply_scope, copy_path, echo_plain, is_due, is_unscoped_flood,
-    match_password, read_u32,
+    admin_last, choose_reply_scope, copy_path, is_due, is_own_reply, is_unscoped_flood,
+    match_password, note_reply, read_u32,
 };
 use crate::uplink::addon::{NoUplink, UplinkHook};
 
@@ -775,8 +775,8 @@ impl<A: UplinkHook> RoomMesh<A> {
             let prev_sync_since = client.extra.room.sync_since;
             let secret_changed = client.shared_secret != *secret;
 
-            client.last_timestamp = sender_ts;
-            // A login clears a forged request mark.
+            client.advance_timestamp(sender_ts);
+            // A password login clears a forged request mark.
             client.last_req_timestamp = sender_ts;
             if perms == PERM_ACL_ADMIN || client.is_admin() {
                 self.ts_flush.note(now_ms);
@@ -805,9 +805,11 @@ impl<A: UplinkHook> RoomMesh<A> {
             }
         } else {
             // A blank re-login of a known client proves no password, so it never moves
-            // `last_timestamp` (the mark of posts, CLI and login). A fresh one clears a forged
-            // request mark; one at or below the mark is a replay and gets no reply (so no path
-            // return echoing its outer path). An admin's must also beat the clock floor.
+            // `last_timestamp` (the mark of posts, CLI and login) and never lowers the request
+            // mark (only a password login clears a forged one); a fresh one raises the request
+            // mark to its own timestamp. One at or below the marks is a replay and gets no reply
+            // (so no path return echoing its outer path). An admin's must also beat the clock
+            // floor.
             let floor = self.anchor.floor(now_rtc, now_ms);
             let Some(client) = self.acl.get_client_mut(&sender.pub_key) else {
                 return;
@@ -1051,11 +1053,12 @@ impl<A: UplinkHook> RoomMesh<A> {
         temp[4] = TXT_TYPE_CLI_DATA << 2;
         let n = text.len().min(160);
         temp[5..5 + n].copy_from_slice(&text.as_bytes()[..n]);
-        self.reply_echo.note(&temp[..5 + n]);
-        // The newest reply to this client is remembered apart (its hash, saved with the ACL as
-        // the guard is), so it is refused as a command even once the guard has forgotten it.
-        if let Some(c) = self.acl.get_client_mut(&job.client.pub_key) {
-            c.last_reply_hash = ReplyEchoGuard::hash_of(&temp[..5 + n]);
+        // Remembered node-wide and as one of the client's reply marks. A reply that reads as a
+        // state-changing command (`password now: ...`) has its mark written at once, so a power
+        // loss before the lazy flush cannot forget it.
+        let client = self.acl.get_client_mut(&job.client.pub_key);
+        if note_reply(&mut self.reply_echo, client, ts, &temp[..5 + n]) {
+            self.pending_save |= SaveMask::ACL;
         }
         self.ts_flush.note(ctx.millis());
         if let Some(h) =
@@ -1123,7 +1126,8 @@ impl<A: UplinkHook> RoomMesh<A> {
             raw_last
         };
         let guest = client.permissions & PERM_ACL_ROLE_MASK == PERM_ACL_GUEST;
-        let last_reply = client.last_reply_hash;
+        // One of our own CLI replies coming back with the hash bytes swapped.
+        let own_reply = is_own_reply(&self.reply_echo, client, data);
         let out = (client.out_path_len != OUT_PATH_UNKNOWN)
             .then_some((client.out_path, client.out_path_len));
         let flags = data[4] >> 2;
@@ -1139,11 +1143,7 @@ impl<A: UplinkHook> RoomMesh<A> {
         if !is_text_then_padding(&data[5..], flags == TXT_TYPE_PLAIN) {
             return;
         }
-        // One of our own CLI replies coming back with the hash bytes swapped: remembered, or a
-        // the newest reply sent to this client.
-        if self.reply_echo.matches(echo_plain(data))
-            || ReplyEchoGuard::hash_of(echo_plain(data)) == last_reply
-        {
+        if own_reply {
             return;
         }
         if ts < last_ts {
@@ -1158,7 +1158,7 @@ impl<A: UplinkHook> RoomMesh<A> {
         let now_rtc = ctx.rtc().now();
         let now_ms = ctx.millis();
         if let Some(c) = self.acl.get_by_idx_mut(idx) {
-            c.last_timestamp = ts;
+            c.advance_timestamp(ts);
             c.last_activity = now_rtc;
             c.extra.room.push_failures = 0; // the peer is alive: resume pushes
             if admin {
@@ -1240,6 +1240,7 @@ impl<A: UplinkHook> RoomMesh<A> {
         let last_req = client.last_req_timestamp;
         let is_text = ty == PAYLOAD_TYPE_TXT_MSG && data.len() > 5;
         let is_req = ty == PAYLOAD_TYPE_REQ && data.len() >= 5;
+        let own_reply = is_req && is_own_reply(&self.reply_echo, client, data);
         if !is_text && !is_req {
             return;
         }
@@ -1272,7 +1273,12 @@ impl<A: UplinkHook> RoomMesh<A> {
         } else {
             last_req
         };
-        if ts < newest || self.reply_echo.matches(echo_plain(data)) {
+        // A keep-alive that sets `forceSince` must be strictly newer (EmberMesh): replayed at
+        // the mark it would rewind the client's sync point, and the posts since would be pushed
+        // again.
+        let force_since = data[4] == REQ_TYPE_KEEP_ALIVE
+            && data.get(5..9).is_some_and(|f| f.iter().any(|&b| b != 0));
+        if ts < newest || (force_since && ts == newest) || own_reply {
             return; // possible replay
         }
         // A keep-alive is 9 bytes, then zero padding; anything else is dropped before it can

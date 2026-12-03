@@ -1916,6 +1916,112 @@ fn a_reflected_room_cli_reply_is_refused() {
     );
 }
 
+/// Runs `cmd` from `c` at `ts`; the reply's plaintext up to its text's end.
+fn room_cli(r: &mut Room, c: &Client, ts: u32, cmd: &str) -> Option<Vec<u8>> {
+    let rep = r.rep();
+    let t = r.t;
+    r.send(&c.txt(&rep, ts, TXT_TYPE_CLI_DATA, cmd), 1_500);
+    let got = r.replies_to(c, t);
+    let d = &got.first()?.1;
+    Some(d[..5 + meshcore::txt::c_str(&d[5..]).len()].to_vec())
+}
+
+#[test]
+fn an_older_room_reply_is_refused_as_command_and_request_after_the_guard_forgot_it() {
+    let (mut r, a) = room_with_admin();
+    let rep = r.rep();
+    let first = room_cli(&mut r, &a, 101, "password newpw1").expect("reply");
+    assert_eq!(&first[5..], b"password now: newpw1");
+    room_cli(&mut r, &a, 102, "get role").expect("reply");
+    r.handler().reply_echo = crate::roles::server::ReplyEchoGuard::new();
+    // As a command.
+    let t = r.t;
+    r.send(
+        &a.datagram(&rep, PAYLOAD_TYPE_TXT_MSG, &first, ROUTE_TYPE_DIRECT),
+        1_500,
+    );
+    assert!(r.replies_to(&a, t).is_empty());
+    assert_eq!(
+        crate::prefs::cstr_bytes(&r.handler().prefs.password),
+        b"newpw1"
+    );
+    // Relabelled as a request: refused before it can move the request mark.
+    r.send(
+        &a.datagram(&rep, PAYLOAD_TYPE_REQ, &first, ROUTE_TYPE_DIRECT),
+        1_500,
+    );
+    let e = r.handler().acl().get_client(&a.pubk()).unwrap().clone();
+    assert_eq!((e.last_timestamp, e.last_req_timestamp), (102, 100));
+    // A real command at the reply's timestamp runs.
+    let ts = u32::from_le_bytes([first[0], first[1], first[2], first[3]]);
+    assert_eq!(
+        &room_cli(&mut r, &a, ts, "get role").expect("runs")[5..],
+        b"> room_server"
+    );
+}
+
+#[test]
+fn a_password_reply_is_written_at_once_even_with_a_lazy_write_pending() {
+    let (mut r, a) = room_with_admin();
+    // The login armed the lazy (5 s) ACL write.
+    assert!(r.handler().dirty_acl_at.is_some());
+    let t = r.t;
+    room_cli(&mut r, &a, 101, "get role").expect("reply");
+    assert!(
+        !r.saves_since(t).contains(SaveMask::ACL),
+        "an ordinary reply waits for the lazy write"
+    );
+    let t = r.t;
+    room_cli(&mut r, &a, 102, "password newpw1").expect("reply");
+    assert!(r.saves_since(t).contains(SaveMask::ACL), "written at once");
+}
+
+#[test]
+fn a_keep_alive_with_force_since_must_be_strictly_newer() {
+    let (mut r, a) = room_with_admin();
+    let rep = r.rep();
+    {
+        let e = r.handler().acl.get_client_mut(&a.pubk()).unwrap();
+        e.out_path_len = 1;
+        e.out_path[0] = 0x55;
+    }
+    let mut body = vec![0x02u8];
+    body.extend_from_slice(&1_234u32.to_le_bytes());
+    let keep_alive = a.req(&rep, 300, &body);
+    r.send(&keep_alive, 800);
+    let sync = |r: &mut Room| {
+        r.handler()
+            .acl()
+            .get_client(&a.pubk())
+            .unwrap()
+            .extra
+            .room
+            .sync_since
+    };
+    assert_eq!(sync(&mut r), 1_234);
+    // The client has synced on since; the same keep-alive replayed at the mark would rewind it.
+    r.handler()
+        .acl
+        .get_client_mut(&a.pubk())
+        .unwrap()
+        .extra
+        .room
+        .sync_since = 5_000;
+    let mut other = vec![0x02u8];
+    other.extend_from_slice(&1_000u32.to_le_bytes());
+    let t = r.t;
+    r.send(&a.req(&rep, 300, &other), 800);
+    assert_eq!(sync(&mut r), 5_000, "refused at the mark");
+    assert!(r.acks_since(t).is_empty());
+    // Without forceSince the same timestamp is still accepted (ZephCore), and a newer one with
+    // forceSince is too.
+    let t = r.t;
+    r.send(&a.req(&rep, 300, &[0x02]), 800);
+    assert_eq!(r.acks_since(t).len(), 1);
+    r.send(&a.req(&rep, 301, &other), 800);
+    assert_eq!(sync(&mut r), 1_000);
+}
+
 #[test]
 fn a_post_with_garbage_after_its_text_is_dropped() {
     let (mut r, _a, b) = room_with_two();

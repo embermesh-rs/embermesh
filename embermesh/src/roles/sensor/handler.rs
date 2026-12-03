@@ -45,7 +45,8 @@ use crate::prefs::{NodePrefs, cstr_bytes};
 use crate::role::Slot;
 use crate::roles::server::{
     ClockAnchor, PwMatch, ReplyEchoGuard, ReplyScope, ScopeChoice, Secret, TsFlush, admin_last,
-    choose_reply_scope, copy_path, echo_plain, is_due, is_unscoped_flood, match_password, read_u32,
+    choose_reply_scope, copy_path, is_due, is_own_reply, is_unscoped_flood, match_password,
+    note_reply, read_u32,
 };
 
 /// Seconds between sensor readings (`SENSOR_READ_INTERVAL_SECS`).
@@ -538,8 +539,9 @@ impl SensorMesh {
         let now_rtc = ctx.rtc().now();
         if text.first() == Some(&0) {
             // A blank password only re-attaches a sender already in the ACL. It proves no
-            // password, so it never moves `last_timestamp`; a fresh one clears a forged request
-            // mark, one at or below the mark is a replay and gets no reply.
+            // password, so it never moves `last_timestamp` and never lowers the request mark
+            // (only a password login clears a forged one); a fresh one raises the request mark
+            // to its own timestamp. One at or below the marks is a replay and gets no reply.
             let floor = self.anchor.floor(now_rtc, ctx.millis());
             let Some(client) = self.acl.get_client_mut(&sender.pub_key) else {
                 return 0;
@@ -604,8 +606,8 @@ impl SensorMesh {
             else {
                 return 0;
             };
-            client.last_timestamp = sender_ts;
-            // A login clears a forged request mark.
+            client.advance_timestamp(sender_ts);
+            // A password login clears a forged request mark.
             client.last_req_timestamp = sender_ts;
             client.last_activity = now_rtc;
             client.permissions |= PERM_ACL_ADMIN;
@@ -890,11 +892,12 @@ impl SensorMesh {
         temp[4] = TXT_TYPE_CLI_DATA << 2;
         let n = text.len().min(160);
         temp[5..5 + n].copy_from_slice(&text.as_bytes()[..n]);
-        self.reply_echo.note(&temp[..5 + n]);
-        // The newest reply to this client is remembered apart (its hash, saved with the ACL as
-        // the guard is), so it is refused as a command even once the guard has forgotten it.
-        if let Some(c) = self.acl.get_client_mut(&job.client.pub_key) {
-            c.last_reply_hash = ReplyEchoGuard::hash_of(&temp[..5 + n]);
+        // Remembered node-wide and as one of the client's reply marks. A reply that reads as a
+        // state-changing command (`password now: ...`) has its mark written at once, so a power
+        // loss before the lazy flush cannot forget it.
+        let client = self.acl.get_client_mut(&job.client.pub_key);
+        if note_reply(&mut self.reply_echo, client, ts, &temp[..5 + n]) {
+            self.pending_save |= SaveMask::ACL;
         }
         self.ts_flush.note(ctx.millis());
         if let Some(h) =
@@ -937,7 +940,9 @@ impl SensorMesh {
         };
         let last_ts = admin_last(client.last_timestamp, floor);
         let last_req = admin_last(client.last_req_timestamp, floor);
-        let last_reply = client.last_reply_hash;
+        // One of our own CLI replies sent back: as a command with the hash bytes swapped, or
+        // relabelled as a request (its flags byte reads as request type 0x04).
+        let own_reply = is_own_reply(&self.reply_echo, client, data);
         if data.len() < 5 || self.jobs.is_full() {
             return; // full queue: the sender retries with the same timestamp
         }
@@ -945,12 +950,7 @@ impl SensorMesh {
         // Replay: strictly newer than the last accepted request, or command.
         let kind = if ty == PAYLOAD_TYPE_REQ {
             // Only a request the sensor can answer moves the request mark.
-            // One of our own CLI replies relabelled as a request (its flags byte reads as
-            // request type 0x04) is refused too.
-            if ts <= last_req
-                || !Self::req_answerable(perms, &data[4..])
-                || self.reply_echo.matches(echo_plain(data))
-            {
+            if ts <= last_req || !Self::req_answerable(perms, &data[4..]) || own_reply {
                 return;
             }
             JobKind::Req
@@ -961,14 +961,8 @@ impl SensorMesh {
             if flags != TXT_TYPE_CLI_DATA && flags != TXT_TYPE_CLI_COMMAND {
                 return;
             }
-            // A command is text, then zero padding, and not one of our own replies coming back
-            // with the hash bytes swapped (remembered, or the newest reply sent to this
-            // client).
-            if !is_text_then_padding(&data[5..], false)
-                || self.reply_echo.matches(echo_plain(data))
-                || ReplyEchoGuard::hash_of(echo_plain(data)) == last_reply
-                || ts <= last_ts
-            {
+            // A command is text, then zero padding, and not one of our own replies.
+            if !is_text_then_padding(&data[5..], false) || own_reply || ts <= last_ts {
                 return;
             }
             JobKind::Cli
@@ -1000,7 +994,7 @@ impl SensorMesh {
             if kind == JobKind::Req {
                 c.last_req_timestamp = ts;
             } else {
-                c.last_timestamp = ts;
+                c.advance_timestamp(ts);
             }
             self.ts_flush.note(ctx.millis());
         }

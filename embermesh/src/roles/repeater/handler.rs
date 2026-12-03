@@ -45,8 +45,8 @@ use crate::prefs::{LOOP_DETECT_MINIMAL, LOOP_DETECT_MODERATE, NodePrefs, cstr_by
 use crate::role::Slot;
 use crate::roles::server::{
     ClockAnchor, PwMatch, ReplyEchoGuard, ReplyRoute, ReplyScope, ScopeChoice, Secret, StatsInput,
-    TsFlush, admin_last, choose_reply_route, choose_reply_scope, copy_path, echo_plain,
-    hop_limit_exceeded, is_due, is_unscoped_flood, match_password, read_u32,
+    TsFlush, admin_last, choose_reply_route, choose_reply_scope, copy_path, hop_limit_exceeded,
+    is_due, is_own_reply, is_unscoped_flood, match_password, note_reply, read_u32,
 };
 use crate::uplink::addon::{NoUplink, UplinkHook};
 
@@ -635,8 +635,8 @@ impl<A: UplinkHook> RepeaterMesh<A> {
             };
             let prev_perms = client.permissions;
             let secret_changed = client.shared_secret != *secret;
-            client.last_timestamp = sender_ts;
-            // A login clears a forged request mark.
+            client.advance_timestamp(sender_ts);
+            // A password login clears a forged request mark.
             client.last_req_timestamp = sender_ts;
             self.ts_flush.note(ctx.millis());
             client.last_activity = now_rtc;
@@ -652,9 +652,10 @@ impl<A: UplinkHook> RepeaterMesh<A> {
             }
         } else {
             // A blank re-login of a known client proves no password, so it never moves
-            // `last_timestamp` (the mark of login and CLI). A fresh one clears a forged request
-            // mark; one at or below the mark is a replay and gets no reply (so no path return
-            // echoing its outer path). An admin's must also beat the clock floor.
+            // `last_timestamp` (the mark of login and CLI) and never lowers the request mark
+            // (only a password login clears a forged one); a fresh one raises the request mark
+            // to its own timestamp. One at or below the marks is a replay and gets no reply (so
+            // no path return echoing its outer path). An admin's must also beat the clock floor.
             let floor = self.anchor.floor(now_rtc, ctx.millis());
             let Some(client) = self.acl.get_client_mut(&sender.pub_key) else {
                 return 0;
@@ -1064,11 +1065,12 @@ impl<A: UplinkHook> RepeaterMesh<A> {
         temp[4] = TXT_TYPE_CLI_DATA << 2;
         let n = text.len().min(160);
         temp[5..5 + n].copy_from_slice(&text.as_bytes()[..n]);
-        self.reply_echo.note(&temp[..5 + n]);
-        // The newest reply to this client is remembered apart (its hash, saved with the ACL as
-        // the guard is), so it is refused as a command even once the guard has forgotten it.
-        if let Some(c) = self.acl.get_client_mut(&job.client.pub_key) {
-            c.last_reply_hash = ReplyEchoGuard::hash_of(&temp[..5 + n]);
+        // Remembered node-wide and as one of the client's reply marks. A reply that reads as a
+        // state-changing command (`password now: ...`) has its mark written at once, so a power
+        // loss before the lazy flush cannot forget it.
+        let client = self.acl.get_client_mut(&job.client.pub_key);
+        if note_reply(&mut self.reply_echo, client, ts, &temp[..5 + n]) {
+            self.pending_save |= SaveMask::ACL;
         }
         self.ts_flush.note(ctx.millis());
         if let Some(h) =
@@ -1106,7 +1108,9 @@ impl<A: UplinkHook> RepeaterMesh<A> {
         let last_ts = admin_last(client.last_timestamp, floor);
         let last_req = admin_last(client.last_req_timestamp, floor);
         let raw_last = client.last_timestamp;
-        let last_reply = client.last_reply_hash;
+        // One of our own CLI replies sent back: as a command with the hash bytes swapped, or
+        // relabelled as a request.
+        let own_reply = is_own_reply(&self.reply_echo, client, data);
         let out = (client.out_path_len != OUT_PATH_UNKNOWN)
             .then_some((client.out_path, client.out_path_len));
         if data.len() < 5 || self.jobs.is_full() {
@@ -1131,10 +1135,7 @@ impl<A: UplinkHook> RepeaterMesh<A> {
             // Replay check and mark update happen here, in arrival order. Only a request the
             // repeater answers moves the request mark, as ZephCore.
             // One of our own CLI replies relabelled as a request is refused too.
-            if ts <= last_req
-                || !Self::req_answerable(admin, &data[4..])
-                || self.reply_echo.matches(echo_plain(data))
-            {
+            if ts <= last_req || !Self::req_answerable(admin, &data[4..]) || own_reply {
                 return;
             }
             if let Some(c) = self.acl.get_by_idx_mut(usize::from(sender)) {
@@ -1157,11 +1158,7 @@ impl<A: UplinkHook> RepeaterMesh<A> {
             if !is_text_then_padding(&data[5..], flags == TXT_TYPE_PLAIN) {
                 return;
             }
-            // One of our own CLI replies coming back with the hash bytes swapped: remembered, or
-            // the newest reply sent to this client.
-            if self.reply_echo.matches(echo_plain(data))
-                || ReplyEchoGuard::hash_of(echo_plain(data)) == last_reply
-            {
+            if own_reply {
                 return;
             }
             if ts < last_ts {
@@ -1169,7 +1166,7 @@ impl<A: UplinkHook> RepeaterMesh<A> {
             }
             let is_retry = ts == raw_last;
             if let Some(c) = self.acl.get_by_idx_mut(usize::from(sender)) {
-                c.last_timestamp = ts;
+                c.advance_timestamp(ts);
                 c.last_activity = now_rtc;
                 self.ts_flush.note(ctx.millis());
             }
