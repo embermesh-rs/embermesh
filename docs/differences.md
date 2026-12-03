@@ -50,11 +50,11 @@ illegal where you are, so it listens but does not transmit.
 | Remote CLI with timestamp 0 | Runs as local | Runs as remote |
 | Remote CLI replay (same or older timestamp, per contact) | Not checked | Refused |
 | Admin traffic when the client's clock is over 1 h behind the node | Accepted | Refused until the clock syncs (repeater, room server, sensor) |
-| Replay after a reboot | Marks restart at the boot clock less 10 s | Last-seen times persist: the login and CLI mark in `repeater/acl_ts` (unchanged, so an older EmberMesh still reads it), and the request mark, the blank re-login mark, the last reply and the reply guard in `repeater/acl_mk`. Without `acl_mk` the request mark starts at the login mark |
-| Requests (REQ) and the replay mark | A request has its own mark; a login resets it (1.18.3) | The same, on the sensor too. Only a request the role answers moves the mark (as ZephCore). The room server accepts a request at the same timestamp as the last one, as ZephCore |
+| Replay after a reboot | Marks restart at the boot clock less 10 s | Last-seen times persist: the login and CLI mark in `repeater/acl_ts` (unchanged, so an older EmberMesh still reads it), and the request mark, the blank re-login mark, each client's recent replies and the reply guard in `repeater/acl_mk` (format `EMM2`; the earlier `EMM1` is still read, and an image that knows only `EMM1` ignores the file). Without `acl_mk` the request mark starts at the login mark. A reply that reads as a state-changing command (`password now: ...`) is written at once, not at the 10-minute flush |
+| Requests (REQ) and the replay mark | A request has its own mark; a login resets it (1.18.3) | The same, on the sensor too. Only a request the role answers moves the mark (as ZephCore). The room server accepts a request at the same timestamp as the last one, as ZephCore, except a keep-alive that sets `forceSince`: it must be newer, so a replayed one cannot rewind the client's sync point |
 | Blank (password-less) re-login | Answered above the login mark; resets the request mark (1.18.3) | Answered above the login mark and the client's last blank re-login (its own mark), so a recorded one cannot be replayed; never lowers the request mark (only a password login clears a forged one) |
 | Failed-login limit (4 wrong passwords in 180 s) | No password is compared until the window ends (1.18.3) | The same, on the sensor too, except for a key that is already an admin in the access list (the request decrypted with its key), so a stranger cannot lock the admins out. A clock step moves the window with the clock |
-| Our own CLI replies sent back as commands | The last 16 replies are refused, until a reboot (1.18.3) | The last 16 replies, and the newest reply to each client, are refused; both survive a reboot |
+| Our own CLI replies sent back as commands | The last 16 replies are refused, until a reboot (1.18.3) | The last 16 replies are refused, and so is each client's recent reply (up to 6 per client, matched by timestamp and content, so a real command at a reply's timestamp still runs), as a command or as a request; both survive a reboot. A reply is forgotten once the client's own clock passes it. When a 7th reply pushes out the oldest, the client's last timestamp is raised to that reply's: a client whose clock is behind the node's waits until its clock passes it before the next command runs |
 | Budget of failed datagrams per source hash (4 MAC failures in 5 min) | Every role; a good MAC refused for its content counts | Repeater, room server and sensor only (a companion or KISS modem must hear every peer, and a one-byte hash is easy to collide with or spend on purpose); a good MAC never counts. `get mac.throttled` (new) shows the datagrams not decrypted since boot |
 | Failed BLE pairings | No limit | Connectable advertising pauses 30 s after a failure, doubling to 8 min |
 | BLE pairing method | LESC, plus legacy for some hosts | LESC only |
@@ -76,7 +76,7 @@ differs:
 |---|---|---|
 | Device Information, Manufacturer Name | `ZephCore` | `EmberMesh` |
 | Device Information, Software Revision | `Zephyr` | `Embassy` |
-| Device Information, Firmware Revision | ZephCore's version, e.g. `1.18.2-zephcore` | EmberMesh's version, e.g. `EmberMesh v1.18.0.1` (what the app's device query shows, in both) |
+| Device Information, Firmware Revision | ZephCore's version, e.g. `1.18.3-zephcore` | EmberMesh's version, e.g. `EmberMesh v1.18.0.1` (what the app's device query shows, in both) |
 | Device Information, Model Number | A separate model string per board | The board name `ver` reports. The same on the T1, T-Echo, XIAO nRF54L15 and XIAO ESP32-S3; ZephCore says `Seeed XIAO nRF52840` (EmberMesh `XIAO nRF52840`) and `RAK3401 1W` (EmberMesh `RAK 3401`) |
 | A phone writes the GAP Device Name (encrypted link) | Becomes the Bluetooth name until the next name change | Answered as accepted, not applied: the name follows the node name |
 | When Service Changed is sent | Bonded, subscribed phone, when ZephCore's layout version number is newer than the one the phone saw | Bonded, subscribed phone, when the table's database hash differs from the one the phone saw |
@@ -157,7 +157,7 @@ Steps and limits: [ota.md](ota.md). What differs from ZephCore:
 
 | Role | Difference |
 |---|---|
-| KISS modem | Own identity. `KEY_EXCHANGE` with an invalid peer key answers `INVALID_PARAM`. `SET_TX_POWER` also applies to the radio at once. `ENCRYPT_DATA` works up to 478 bytes. |
+| KISS modem | Own identity. `KEY_EXCHANGE` with an invalid peer key answers `INVALID_PARAM`. `SET_TX_POWER` also applies to the radio at once. `ENCRYPT_DATA` takes up to 184 bytes of plaintext, as ZephCore 1.18.3 (upstream MeshCore takes more). Protocol version 1: see [Not yet ported from ZephCore 1.18.3](#not-yet-ported-from-zephcore-1183). |
 | Sensor | Never forwards. Compares passwords in constant time and, as the EmberMesh repeater and room server, compares none while the failed-login limit is spent, keeps separate request and blank re-login marks, refuses its own CLI replies sent back as commands or requests and drops texts that are not text then zero padding. Refuses an empty admin password. No voltage field if the board has no battery reading. Boot advert about 10.5 s after boot. |
 | Observer | Listen only; never transmits. See [Observer](#observer) |
 | Room server | Request dropped before the replay window advances when the job queue is busy, so a client retry works. A request at the same timestamp as the last one is accepted, as ZephCore. Can have the MQTT uplink (ZephCore's room server has none). See [Repeater and room server uplink](#repeater-and-room-server-uplink) |
@@ -419,6 +419,31 @@ you move a node.
 | AB Labs XIAO LR2021 carrier | The board reports `AB Labs LLC Xiao-nrf54 LR2021` (the BLE model string is the same, ZephCore's differs). Transmit power is capped at 17 dBm (ZephCore's PA limit; `set tx` above it is clamped). No I2C. The radio interrupt reaches the chip through a hand wire from D8 to D0. The LED stays active low, as on the XIAO nRF54L15 (ZephCore's devicetree says active high). Flashed only with `cargo xtask ... xiao54lr --serial <probe>` |
 | Boards beyond XIAO nRF52840, Heltec T1, RAK3401 1 W, LilyGo T-Echo, XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3 and RAK3112 | Not supported |
 | Native Linux target | Out of scope |
+
+## Not yet ported from ZephCore 1.18.3
+
+EmberMesh follows ZephCore 1.18.3 (its conformance oracle) except for these, which are planned.
+Settings a ZephCore 1.18.3 file holds for them (`zc.cad_ceil`, `zc.twin`, `comp.ble_name`,
+`gps.ffix`) are kept and saved, so a node moved from ZephCore and back loses none; EmberMesh does
+not act on them.
+
+| ZephCore 1.18.3 | EmberMesh |
+|---|---|
+| Listen-before-talk rework: forwards and post-busy retries draw from a contention-sized slot window counted from the reception end; a refused packet keeps its place in the queue; `backoff.multiplier` retired; `get txdelay` replies `> slots (est=.. win=..)`; `get lbt.stats` | The 1.18.2 model: adaptive flood and direct delays, the reactive backoff and `get/set backoff.multiplier`, `get txdelay` replies `> adaptive (est=.. flood=..)` |
+| `get/set cad.ceiling` (send without CAD after a long LBT hold) | Not available; EmberMesh has its own LBT starvation relief |
+| `get/set lbt.cad` (4, 8 or 16 CAD symbols); `get cad.stats` prints the count (`b<base>/<n>s`), two more burst counters (`/c<re-reads>/l<below floor>`) and per level the probes that saw a preamble but decoded nothing (`<n>u`) | CAD is always 4 symbols; `get cad.stats` has the 1.18.2 fields only |
+| Twin guard (`get/set twin.guard`): a repeater does not re-flood a damaged copy of a flood it forwarded | Not available |
+| Clock slew: `time`, `clock sync`, the app and GPS may set an earlier time, which is slewed back (`OK - clock slewing back <n> s`) | An earlier time is refused (`(ERR: clock cannot go backwards)`, `ERR: clock cannot go backwards`; the app's set-time gets `ERR_CODE_ILLEGAL_ARG`) |
+| Replay marks start at the boot clock less 10 s on every boot | Marks persist across reboots, and admin traffic must be within an hour of trusted time (see [Security and access](#security-and-access)) |
+| `get/set ble.name` on the companion | Not available: the Bluetooth name follows the node name |
+| `gps once`, `gps firstfix`, `gps fix_stats`, the GPS guard (`gps guard`, `gps fence`) | Not available (`Unknown command`) |
+| Remote CLI on a companion: the gps commands, `adc.multiplier`, `ble.name`, `buzzer` | The 1.18.2 list |
+| KISS protocol version 2 (`GetCapabilities`, boosted gain and FEM commands, AGC interval `HW_ERR_UNSUPPORTED`) | Version 1 |
+| Forwarder role (two radios), repeater flood blacklists (`filter`) | Not available |
+| T-Echo e-paper controller sleeps while the screen is off | The controller stays awake |
+| Heltec `0x08B5` RX workaround kept across warm sleep; RAK3401 image on a RAK4631 core puts the unused SX1262 to sleep | Not applied |
+| LR2021 SDK v2.1.0 (PRAM 0x16, new PA tables) | The older PRAM and tables |
+| Observer: RX watchdog and temperature recalibration, raw console line; WiFi reconnect pauses grow | Not checked against EmberMesh's own loops |
 
 ## Status
 

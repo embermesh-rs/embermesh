@@ -219,7 +219,7 @@ After the downgrade:
 
 | ZephCore | EmberMesh |
 |---|---|
-| Version `1.18.2-zephcore` | `EmberMesh v<MeshCore base>.<revision>` (now v1.18.0.1) |
+| Version `1.18.3-zephcore` | `EmberMesh v<MeshCore base>.<revision>` (now v1.18.0.1) |
 | Transmits on the build default preset | No transmit until a preset is set |
 | Empty admin password allowed | Refused |
 | `set tx` clamped later by the radio | `set tx` refuses a value above the board's ceiling |

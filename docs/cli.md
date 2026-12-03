@@ -69,7 +69,7 @@ upstream's companion has): `get`/`set radio`, `freq`, `af`, `dutycycle`, `int.th
 
 | Command | Reply or effect |
 |---|---|
-| `ver` | `EmberMesh v<MeshCore base>.<revision> (Build: <date>)` **(EM: ZephCore prints `1.18.2-zephcore` style)** |
+| `ver` | `EmberMesh v<MeshCore base>.<revision> (Build: <date>)` **(EM: ZephCore prints `1.18.3-zephcore` style)** |
 | `board` | Board name |
 | `power` | `batt:<mV> mV usb:<yes\|no\|n/a> solar_chg:<..> ext:<yes\|no> charger:<yes\|no>` |
 | `reboot` | `OK - rebooting` |

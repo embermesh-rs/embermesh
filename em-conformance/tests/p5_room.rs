@@ -321,8 +321,10 @@ struct Allow {
 
 const DEFAULT_ROOM_NAME: &str =
     "default name Room-XXXXXXXX from the public key (no device id on the host)";
-const D114_FLOOR: &str =
-    "clock floor: admin logins and requests more than 1 h behind trusted time are refused";
+const ADMIN_PAST_LIMIT: &str = "failed-login limit: a key that is already an admin in the access \
+                                list (the request decrypted with its key) is not held by a limit \
+                                others spent; ZephCore 1.18.3 refuses every password until the \
+                                window ends";
 const DOUBLE: &str =
     "test double: QueueRadio records no RSSI/SNR; ZephCore's uptime lags one loop pass";
 
@@ -349,18 +351,18 @@ const ALLOW: &[Allow] = &[
         check: owner_info_name,
     },
     Allow {
-        case: "room/",
+        case: "room/r6",
         kind: "o_only",
         what: "",
-        why: D114_FLOOR,
-        check: clock_floor_frame,
+        why: "a keep-alive that sets forceSince must be strictly newer",
+        check: same_ts_force_since_keep_alive,
     },
     Allow {
-        case: "room/",
-        kind: "acl",
+        case: "room/r1",
+        kind: "r_only",
         what: "",
-        why: D114_FLOOR,
-        check: clock_floor_acl,
+        why: ADMIN_PAST_LIMIT,
+        check: admin_past_login_limit,
     },
     Allow {
         case: "room/",
@@ -373,7 +375,7 @@ const ALLOW: &[Allow] = &[
         case: "room/r5",
         kind: "cli",
         what: "password  ",
-        why: "an empty admin password is refused",
+        why: "a password of only spaces is refused (as an empty one is, in both)",
         check: empty_password,
     },
 ];
@@ -497,76 +499,87 @@ fn owner_info_name(c: &Case, d: &Diff) -> Result<(), String> {
         .ok_or_else(|| format!("{o:?} / {r:?}"))
 }
 
-/// Peers whose login in the input has a timestamp more than an hour behind the RTC at that time.
-fn stale_peers(c: &Case) -> Vec<u8> {
-    let rtc_base = c.input()["rtc_base"].as_u64().unwrap();
-    c.input()["events"]
+/// The oracle's ACK of a keep-alive (REQ type 2) with a non-zero forceSince whose timestamp
+/// equals an earlier request's from the same client; EmberMesh sends nothing.
+fn same_ts_force_since_keep_alive(c: &Case, d: &Diff) -> Result<(), String> {
+    let o = match (d.o.as_slice(), d.r.as_slice()) {
+        ([o], []) => o,
+        _ => return Err("not a sole oracle frame".into()),
+    };
+    if o.ptype != 3 {
+        return Err("not an ACK".into());
+    }
+    // The requests before the ACK, decrypted: (source hash, timestamp, type, forceSince).
+    let mut reqs = vec![];
+    for e in c.input()["events"].as_array().unwrap() {
+        if e["ev"] != "rx" || e["t"].as_u64().unwrap() >= o.t {
+            continue;
+        }
+        let f = unhex(&e["frame"]);
+        if (f[0] >> 2) & 15 != 0 {
+            continue;
+        }
+        let at = 2 + usize::from(f[1] & 63);
+        let src = f[at + 1];
+        let Some(peer) = c.peers.iter().find(|p| p[0] == src) else {
+            continue;
+        };
+        let secret = *c.me.shared_secret(peer).ok_or("secret")?.as_bytes();
+        let ct = &f[at + 2..];
+        let mut plain = vec![0u8; ct.len()];
+        if meshcore::crypto::mac_then_decrypt(&secret, &mut plain, ct).is_none() {
+            continue;
+        }
+        let ts = u32::from_le_bytes([plain[0], plain[1], plain[2], plain[3]]);
+        let since = u32::from_le_bytes([plain[5], plain[6], plain[7], plain[8]]);
+        reqs.push((src, ts, plain[4], since));
+    }
+    let (src, ts, ty, since) = *reqs.last().ok_or("no request before the ACK")?;
+    let earlier = reqs[..reqs.len() - 1]
+        .iter()
+        .any(|r| r.0 == src && r.1 == ts);
+    (ty == 2 && since != 0 && earlier)
+        .then_some(())
+        .ok_or_else(|| format!("request type {ty}, forceSince {since}, same ts before: {earlier}"))
+}
+
+/// A sole admin login reply the oracle does not send: an admin's password login after at least
+/// four other logins in the 180 s before it (the failed-login limit ZephCore holds every
+/// password to).
+fn admin_past_login_limit(c: &Case, d: &Diff) -> Result<(), String> {
+    let r = match (d.o.as_slice(), d.r.as_slice()) {
+        ([], [r]) => r,
+        _ => return Err("not a sole Rust frame".into()),
+    };
+    let reply = r
+        .plain
+        .as_ref()
+        .and_then(|p| p.get(r.base..))
+        .ok_or("no plaintext")?;
+    if !matches!(r.ptype, 1 | 8) || reply.get(4) != Some(&0) || reply.get(6) != Some(&1) {
+        return Err("not an admin login reply".into());
+    }
+    let logins: Vec<(u64, Vec<u8>)> = c.input()["events"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|e| e["ev"] == "rx")
-        .filter_map(|e| {
-            let f = unhex(&e["frame"]);
-            if (f[0] >> 2) & 15 != 7 {
-                return None;
-            }
-            let at = 2 + usize::from(f[1] & 63);
-            let ts = u64::from(u32::from_le_bytes(f[at + 33..at + 37].try_into().ok()?));
-            let now = rtc_base + e["t"].as_u64()? / 1000;
-            (ts + 3600 < now).then_some(f[at + 1])
-        })
-        .collect()
-}
-
-fn clock_floor_frame(c: &Case, d: &Diff) -> Result<(), String> {
-    let f = d.o.first().ok_or("no oracle frame")?;
-    let stale = stale_peers(c);
-    if !d.r.is_empty() || stale.is_empty() {
-        return Err("Rust sent a frame, or no stale login in the input".into());
-    }
-    let dest = f.raw[f.raw.len().min(2)..].first().copied();
-    // The destination hash of a datagram is the first payload byte: after the (path-less) header.
-    let at =
-        1 + if f.raw[0] & 3 == 0 || f.raw[0] & 3 == 3 {
-            4
-        } else {
-            0
-        } + 1
-            + usize::from(
-                f.raw[1 + if f.raw[0] & 3 == 0 || f.raw[0] & 3 == 3 {
-                    4
-                } else {
-                    0
-                }] & 63,
-            );
-    let _ = dest;
-    f.raw
-        .get(at)
-        .is_some_and(|b| stale.contains(b))
-        .then_some(())
-        .ok_or_else(|| "the frame is not for a stale peer".into())
-}
-
-fn clock_floor_acl(c: &Case, d: &Diff) -> Result<(), String> {
-    let (o, r) = (
-        unhex(&Value::String(d.ostr.clone())),
-        unhex(&Value::String(d.rstr.clone())),
-    );
-    let stale = stale_peers(c);
-    let recs = |b: &[u8]| b.chunks(136).map(<[u8]>::to_vec).collect::<Vec<_>>();
-    let (ro, rr) = (recs(&o), recs(&r));
-    let extra: Vec<&Vec<u8>> = ro
-        .iter()
-        .filter(|x| !rr.iter().any(|y| y[..32] == x[..32]))
+        .filter(|e| e["ev"] == "rx" && e["t"].as_u64().unwrap() < r.t)
+        .map(|e| (e["t"].as_u64().unwrap(), unhex(&e["frame"])))
+        .filter(|(_, f)| (f[0] >> 2) & 15 == 7)
         .collect();
-    let ok = !stale.is_empty()
-        && !extra.is_empty()
-        && extra.iter().all(|x| stale.contains(&x[0]))
-        && rr
-            .iter()
-            .all(|y| ro.iter().any(|x| x[..32] == y[..32] && x[32] == y[32]));
-    ok.then_some(())
-        .ok_or_else(|| "differs beyond the refused stale logins".into())
+    let (t, f) = logins.last().ok_or("no login before the reply")?;
+    let at = 2 + usize::from(f[1] & 63);
+    let sender = &f[at + 1..at + 33];
+    let others = logins
+        .iter()
+        .filter(|(u, g)| {
+            let a = 2 + usize::from(g[1] & 63);
+            *u + 180_000 > *t && &g[a + 1..a + 33] != sender
+        })
+        .count();
+    (others >= 4)
+        .then_some(())
+        .ok_or_else(|| format!("only {others} other logins in the 180 s before"))
 }
 
 fn vectors() -> Value {

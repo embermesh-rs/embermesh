@@ -566,6 +566,11 @@ impl Core {
                     return self.error(&mut *io.host, HW_ERR_INVALID_LENGTH);
                 }
                 let (key, plain) = data.split_at(PUB_KEY_SIZE);
+                // ZephCore 1.18.3 (`Utils::encrypt`): at most a packet payload of plaintext;
+                // anything longer is ENCRYPT_FAILED.
+                if plain.len() > meshcore::consts::MAX_PACKET_PAYLOAD {
+                    return self.error(&mut *io.host, HW_ERR_ENCRYPT_FAILED);
+                }
                 let mut buf = Zeroizing::new([0u8; KISS_MAX_FRAME_SIZE]);
                 let n = key
                     .try_into()

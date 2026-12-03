@@ -168,11 +168,64 @@ fn apply(s: &mut CadState, line: &str) -> Option<String> {
             let cap = a[0] as usize;
             let mut o = String::new();
             assert!(format_cad_status(s, &mut o, cap));
+            if zc_has_1_18_3_cad_fields() {
+                // Rendered whole, so the 1.18.3 fields go in before the cap cuts the text.
+                let mut full = String::new();
+                assert!(format_cad_status(s, &mut full, usize::MAX));
+                o = as_zc_1_18_3(&full, cap);
+            }
             return Some(format!("FMT|{}", o.replace('\n', "\\n")));
         }
         _ => panic!("op {op}"),
     }
     None
+}
+
+/// The EmberMesh status text (`full`, rendered without a cap) as ZephCore 1.18.3 prints it,
+/// capped as `snprintf` caps it.
+///
+/// Not yet ported (docs/differences.md, "Not yet ported from ZephCore 1.18.3"): 1.18.3 adds two
+/// burst counters, `/c<confirm re-reads>/l<below thermal floor>`, and per level the probes that saw
+/// a preamble but decoded nothing (`<n>u`, CAD outcome 3). EmberMesh keeps none of them. The oracle
+/// holds the counters at 0 and the scripts never send outcome 3, so this adds exactly `/c0/l0` to
+/// the burst group and ` 0u` before each level's percentage; nothing else may differ. The CAD
+/// symbol count (`b<base>/4s`, set by `lbt.cad` in 1.18.3) matches because the oracle is held at 4.
+fn as_zc_1_18_3(full: &str, cap: usize) -> String {
+    let mut lines = full.split('\n');
+    let first = lines.next().expect("one line");
+    let mut t = match first.find(" sp:") {
+        None => first.to_string(), // "cad n/a"
+        Some(sp) => {
+            let open = sp + first[sp..].find('(').expect("burst group");
+            let close = open + first[open..].find(')').expect("burst group end");
+            if cap >= 200 {
+                format!("{}/c0/l0{}", &first[..close], &first[close..])
+            } else {
+                // Without the cap the burst group is always printed; capped below 200 it is not.
+                format!("{}{}", &first[..open], &first[close + 1..])
+            }
+        }
+    };
+    for l in lines {
+        let pct = l.rfind(' ').expect("level percentage");
+        t.push('\n');
+        t.push_str(&l[..pct]);
+        t.push_str(" 0u");
+        t.push_str(&l[pct..]);
+    }
+    t.truncate(t.len().min(cap.saturating_sub(1)));
+    t
+}
+
+/// Whether the ZephCore tree's `formatCadStatus` prints the 1.18.3 fields (an older tree, such as
+/// the sibling checkout used without `ZEPHCORE_UPSTREAM`, does not).
+fn zc_has_1_18_3_cad_fields() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| {
+        let src = std::fs::read_to_string(zc().join("adapters/radio/LoRaRadio.cpp"))
+            .expect("ZephCore tree");
+        extract(&src, "int LoRaRadio::formatCadStatus").contains("_rssi_confirms")
+    })
 }
 
 fn check(script: &str, exe: &Path) {

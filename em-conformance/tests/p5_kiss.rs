@@ -49,6 +49,24 @@ const PWR: &str =
 
 const ALLOW: &[Allow] = &[
     Allow {
+        case: "framing/kiss/10-info",
+        oracle: "zephcore",
+        why: KISS_V2,
+        check: version_one,
+    },
+    Allow {
+        case: "kiss/04-encrypt-478-upstream-only",
+        oracle: "upstream",
+        why: ENC,
+        check: encrypt_bounded,
+    },
+    Allow {
+        case: "kiss/05-crypto-max",
+        oracle: "upstream",
+        why: ENC,
+        check: encrypt_bounded,
+    },
+    Allow {
         case: "framing/kiss/07-key-exchange",
         oracle: "zephcore",
         why: KX,
@@ -109,6 +127,35 @@ const ALLOW: &[Allow] = &[
         check: tx_power_clamp,
     },
 ];
+
+/// Not yet ported: ZephCore 1.18.3's KISS protocol version 2.
+const KISS_V2: &str = "KISS protocol version 2 (ZephCore 1.18.3) not ported: GET_VERSION reports 1";
+/// Rust follows ZephCore 1.18.3's encrypt bound.
+const ENC: &str = "ENCRYPT_DATA takes at most a packet payload (184 bytes) of plaintext, as ZephCore \
+                   1.18.3; upstream encrypts more";
+
+/// The only difference is the protocol version byte of GET_VERSION: 1 (Rust) against 2.
+fn version_one(_s: &Session, d: &Diff) -> Result<(), String> {
+    (serial_bytes(&d.rust) == [0xc0, 0x06, 0x91, 0x01, 0x00, 0xc0]
+        && serial_bytes(&d.expect) == [0xc0, 0x06, 0x91, 0x02, 0x00, 0xc0])
+    .then_some(())
+    .ok_or_else(|| "not the version byte alone".into())
+}
+
+/// Rust answers ENCRYPT_FAILED where upstream encrypts a plaintext over 184 bytes, as ZephCore
+/// 1.18.3 does.
+fn encrypt_bounded(s: &Session, d: &Diff) -> Result<(), String> {
+    if serial_bytes(&d.rust) != err_frame(6) {
+        return Err(format!("Rust did not answer ENCRYPT_FAILED: {:?}", d.rust));
+    }
+    let frame = host_frames(&s.input)
+        .into_iter()
+        .find(|(t, ty, data)| *t == d.t && *ty == 6 && data.first() == Some(&0x05))
+        .ok_or("no ENCRYPT_DATA frame at this ms")?;
+    (frame.2.len() > 1 + 32 + 184)
+        .then_some(())
+        .ok_or_else(|| "the plaintext fits a packet payload".into())
+}
 
 fn err_frame(code: u8) -> Vec<u8> {
     vec![0xc0, 0x06, 0xf1, code, 0xc0]

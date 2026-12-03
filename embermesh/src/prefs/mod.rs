@@ -29,6 +29,13 @@ pub const RADIO_FREQ_MIN_MHZ: f32 = 150.0;
 pub const RADIO_FREQ_MAX_MHZ: f32 = 2500.0;
 /// Lowest accepted bandwidth, kHz (`ZC_RADIO_BW_MIN_KHZ`).
 pub const RADIO_BW_MIN_KHZ: f32 = 7.0;
+/// `CAD_CEILING_MIN_S`, `CAD_CEILING_MAX_S`, `CAD_CEILING_DEFAULT_S` (ZephCore 1.18.3
+/// `cad.ceiling`, kept for the prefs round trip).
+pub const CAD_CEILING_MIN_S: u8 = 5;
+/// See [`CAD_CEILING_MIN_S`].
+pub const CAD_CEILING_MAX_S: u8 = 59;
+/// See [`CAD_CEILING_MIN_S`].
+pub const CAD_CEILING_DEFAULT_S: u8 = 15;
 /// Largest airtime factor a setter or the loader accepts, a 10 % duty cycle
 /// (`ZC_AIRTIME_FACTOR_MAX`).
 pub const AIRTIME_FACTOR_MAX: f32 = 9.0;
@@ -187,6 +194,19 @@ pub struct NodePrefs {
     pub guest_password: [u8; 16],
     pub direct_tx_delay_factor: f32,
     pub backoff_multiplier: f32,
+    /// `gps.ffix` (ZephCore 1.18.3 `gps firstfix`): the first-fix timeout in seconds, -1 for
+    /// the build default. Kept and saved so a ZephCore file survives a round trip; this port's
+    /// GPS manager does not use it.
+    pub gps_first_fix: i32,
+    /// `zc.cad_ceil` (ZephCore 1.18.3 `cad.ceiling`), 5-59 s, default 15. Kept and saved for the
+    /// round trip; not used (EmberMesh has its own LBT starvation relief).
+    pub cad_ceiling: u8,
+    /// `zc.twin` (ZephCore 1.18.3 `twin.guard`), default 1. Kept and saved for the round trip;
+    /// the twin guard is not ported.
+    pub twin_guard: u8,
+    /// `comp.ble_name` (ZephCore 1.18.3 `set ble.name`), "" for the default. Kept and saved for
+    /// the round trip; the Bluetooth name follows the node name here.
+    pub ble_name: [u8; 32],
     pub sf: u8,
     pub cr: u8,
     pub allow_read_only: u8,
@@ -353,6 +373,10 @@ impl NodePrefs {
         guest_password: [0; 16],
         direct_tx_delay_factor: 0.0,
         backoff_multiplier: 0.0,
+        gps_first_fix: 0,
+        cad_ceiling: 0,
+        twin_guard: 0,
+        ble_name: [0; 32],
         sf: 0,
         cr: 0,
         allow_read_only: 0,
@@ -437,6 +461,10 @@ impl NodePrefs {
             guest_password: [0; 16],
             direct_tx_delay_factor: 0.3,
             backoff_multiplier: 0.2,
+            gps_first_fix: -1,
+            cad_ceiling: CAD_CEILING_DEFAULT_S,
+            twin_guard: 1,
+            ble_name: [0; 32],
             sf: DEFAULT_SPREADING_FACTOR,
             cr: DEFAULT_CODING_RATE,
             allow_read_only: 0,
@@ -636,6 +664,13 @@ impl NodePrefs {
         self.buzzer_quiet = sane_bool(self.buzzer_quiet, 0);
         self.gps_enabled = sane_bool(self.gps_enabled, 0);
         self.gps_enabled_set = sane_bool(self.gps_enabled_set, 0);
+        if !(-1..=86_400).contains(&self.gps_first_fix) {
+            self.gps_first_fix = -1;
+        }
+        self.twin_guard = sane_bool(self.twin_guard, 1);
+        if !(CAD_CEILING_MIN_S..=CAD_CEILING_MAX_S).contains(&self.cad_ceiling) {
+            self.cad_ceiling = CAD_CEILING_DEFAULT_S;
+        }
         self.auto_shutdown_set = sane_bool(self.auto_shutdown_set, 0);
         self.rx_duty_cycle = sane_bool(self.rx_duty_cycle, 0);
         self.leds_disabled = sane_bool(self.leds_disabled, 0);
