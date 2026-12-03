@@ -10,6 +10,7 @@
 pub mod blink;
 #[path = "../../../fw-nrf/src/pure/bond_erase.rs"]
 pub mod bond_erase;
+pub mod build_num;
 pub mod dhcp;
 pub mod esp_reset;
 #[path = "../../../fw-nrf/src/pure/health.rs"]

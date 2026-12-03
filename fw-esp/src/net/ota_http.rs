@@ -246,10 +246,10 @@ pub use hw::{OTA, OtaCtl, PageNames, spawn_ota_http};
 
 #[cfg(target_os = "none")]
 mod hw {
-    #[cfg(not(feature = "wifi-station"))]
+    #[cfg(any(not(feature = "wifi-station"), feature = "ota-rx"))]
     extern crate alloc;
 
-    #[cfg(not(feature = "wifi-station"))]
+    #[cfg(any(not(feature = "wifi-station"), feature = "ota-rx"))]
     use alloc::vec::Vec;
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -262,7 +262,7 @@ mod hw {
     use embermesh::ota_image::{HEADER_LEN, HeaderError};
     use embermesh::role::MeshEvent;
     use log::{info, warn};
-    #[cfg(feature = "wifi-station")]
+    #[cfg(all(feature = "wifi-station", not(feature = "ota-rx")))]
     use static_cell::ConstStaticCell;
 
     use super::{
@@ -278,7 +278,13 @@ mod hw {
     const _: () = assert!(PACKAGE_HEADER as usize == HEADER_LEN);
 
     /// TCP receive buffer of a listener.
+    #[cfg(not(feature = "ota-rx"))]
     const TCP_RX: usize = 4096;
+    /// Bench feature `ota-rx`: EM_OTA_RX_KIB KiB at build time (default 16, 4 to 64), from the
+    /// heap (see [`listener_bufs`]).
+    #[cfg(feature = "ota-rx")]
+    const TCP_RX: usize =
+        1024 * crate::pure::build_num::env_num(option_env!("EM_OTA_RX_KIB"), 16, 4, 64) as usize;
     /// TCP transmit buffer of a listener (the page goes out in two windows).
     const TCP_TX: usize = 1024;
     /// Time for the log to reach the console before a reboot the server asks for.
@@ -395,7 +401,7 @@ mod hw {
 
     /// `n` zeroed bytes from the heap for the rest of the run, or `None` when the heap cannot
     /// give them (never a panic).
-    #[cfg(not(feature = "wifi-station"))]
+    #[cfg(any(not(feature = "wifi-station"), feature = "ota-rx"))]
     fn try_leak_zeroed(n: usize) -> Option<&'static mut [u8]> {
         let mut v: Vec<u8> = Vec::new();
         v.try_reserve_exact(n).ok()?;
@@ -411,8 +417,9 @@ mod hw {
 
     /// The listeners' buffers. The observer keeps them in `.bss` (its heap is for TLS); the
     /// access point roles take them from the heap when the OTA mode starts, so a normal boot
-    /// (BLE on the companion) does not pay for them.
-    #[cfg(feature = "wifi-station")]
+    /// (BLE on the companion) does not pay for them. With the bench feature `ota-rx` every role
+    /// takes them from the heap at start-up (the coex spike's first heap region is PSRAM).
+    #[cfg(all(feature = "wifi-station", not(feature = "ota-rx")))]
     fn listener_bufs() -> Option<[ListenerBufs; LISTENERS]> {
         static RX: ConstStaticCell<[[u8; TCP_RX]; LISTENERS]> =
             ConstStaticCell::new([[0; TCP_RX]; LISTENERS]);
@@ -427,7 +434,7 @@ mod hw {
     }
 
     /// See the `wifi` variant.
-    #[cfg(not(feature = "wifi-station"))]
+    #[cfg(any(not(feature = "wifi-station"), feature = "ota-rx"))]
     fn listener_bufs() -> Option<[ListenerBufs; LISTENERS]> {
         static TAKEN: AtomicBool = AtomicBool::new(false);
         if TAKEN.swap(true, Ordering::AcqRel) {
@@ -461,6 +468,8 @@ mod hw {
         }
         spawner.spawn(idle_task(reboot_when_idle).map_err(|_| StartError::Spawn)?);
         OTA.spawned.store(true, Ordering::Release);
+        #[cfg(feature = "ota-rx")]
+        info!("ota http: TCP receive buffers {TCP_RX} bytes per listener");
         info!(
             "ota http: listening on port {HTTP_PORT} while enabled, idle window {IDLE_WINDOW_S} s, \
              limit {OTA_LIMIT_S} s"
@@ -801,6 +810,139 @@ mod hw {
         }
     }
 
+    /// Bench feature `ota-erase-ahead`: the pause between two sectors erased ahead, ms
+    /// (EM_OTA_ERASE_GAP_MS at build time, default 5; 0 is a plain yield).
+    #[cfg(feature = "ota-erase-ahead")]
+    const ERASE_GAP_MS: u64 =
+        crate::pure::build_num::env_num(option_env!("EM_OTA_ERASE_GAP_MS"), 5, 0, 1000) as u64;
+
+    /// Bench feature `ota-erase-ahead`: once the image prefix has passed its check (never
+    /// before), erases the rest of the image's sectors, once per upload. Ends early when the
+    /// window closes or the upload's deadline passes.
+    #[cfg(feature = "ota-erase-ahead")]
+    async fn erase_ahead(
+        session: &mut OtaSession,
+        done: &mut bool,
+        deadline: Instant,
+    ) -> Result<(), Fail> {
+        use embassy_futures::select::{Either3, select3};
+        if *done || !session.prefix_checked() {
+            return Ok(());
+        }
+        *done = true;
+        let t0 = Instant::now();
+        let erase = session.erase_ahead(Duration::from_millis(ERASE_GAP_MS));
+        match select3(erase, disabled(), Timer::at(deadline)).await {
+            Either3::First(r) => {
+                let n = r?;
+                info!(
+                    "ota: erased {n} sectors ahead in {} ms (gap {ERASE_GAP_MS} ms)",
+                    t0.elapsed().as_millis()
+                );
+                Ok(())
+            }
+            Either3::Second(()) => Err(Fail::Stopped),
+            Either3::Third(()) => Err(Fail::TooSlow),
+        }
+    }
+
+    /// Bench feature `ota-timing`: the upload's timing log.
+    #[cfg(feature = "ota-timing")]
+    mod probe {
+        use embassy_time::{Duration, Instant};
+        use esp_alloc::{HEAP, MemoryCapability};
+        use log::info;
+
+        use crate::chip::ota::timing;
+
+        /// A line every this many image bytes.
+        const REPORT_EVERY: u32 = 64 * 1024;
+        /// A socket read that waited longer is logged at once.
+        const SLOW_READ_MS: u64 = 500;
+
+        /// The timing of one upload's body. Logs a summary when dropped, so every way out of
+        /// the upload ends with one.
+        pub(super) struct Probe {
+            started: Instant,
+            image_len: u32,
+            /// Image bytes written so far.
+            offset: u32,
+            /// The next offset that gets a line.
+            next: u32,
+            reads: u32,
+            wait_us: u64,
+            wait_max_us: u64,
+        }
+
+        impl Probe {
+            pub(super) fn new(started: Instant, image_len: u32) -> Self {
+                Self {
+                    started,
+                    image_len,
+                    offset: 0,
+                    next: REPORT_EVERY,
+                    reads: 0,
+                    wait_us: 0,
+                    wait_max_us: 0,
+                }
+            }
+
+            /// One socket read (successful or not) that waited `waited`, at image offset
+            /// `offset` (before its bytes).
+            pub(super) fn read(&mut self, waited: Duration, offset: u32) {
+                let us = waited.as_micros();
+                self.reads = self.reads.saturating_add(1);
+                self.wait_us = self.wait_us.saturating_add(us);
+                self.wait_max_us = self.wait_max_us.max(us);
+                self.offset = offset;
+                if waited.as_millis() > SLOW_READ_MS {
+                    info!(
+                        "ota timing: socket read waited {} ms at offset {offset}, {} ms in",
+                        waited.as_millis(),
+                        self.started.elapsed().as_millis()
+                    );
+                }
+            }
+
+            /// The image offset after a write: a line each [`REPORT_EVERY`] bytes.
+            pub(super) fn at(&mut self, offset: u32) {
+                self.offset = offset;
+                if offset >= self.next {
+                    self.next = (offset / REPORT_EVERY + 1).saturating_mul(REPORT_EVERY);
+                    self.log("progress");
+                }
+            }
+
+            /// Logs the totals so far.
+            pub(super) fn log(&self, what: &str) {
+                let f = timing::snapshot();
+                info!(
+                    "ota timing [{what}]: offset {} of {} at {} ms; reads {} wait {} ms max {} ms; erases {} total {} ms max {} ms; programs {} total {} ms max {} ms; heap free internal {} all {}",
+                    self.offset,
+                    self.image_len,
+                    self.started.elapsed().as_millis(),
+                    self.reads,
+                    self.wait_us / 1000,
+                    self.wait_max_us / 1000,
+                    f.erases,
+                    f.erase_us / 1000,
+                    f.erase_max_us / 1000,
+                    f.programs,
+                    f.program_us / 1000,
+                    f.program_max_us / 1000,
+                    HEAP.free_caps(MemoryCapability::Internal.into()),
+                    HEAP.free(),
+                );
+            }
+        }
+
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.log("end");
+            }
+        }
+    }
+
     /// Takes one upload: `buf[head_len..n]` holds the first body bytes already read, and the
     /// body is `content_len` bytes in all. Nothing past `content_len` is read. The whole upload
     /// must finish within [`upload_budget_s`]; the window closing aborts it.
@@ -832,6 +974,11 @@ mod hw {
         info!("ota: upload of {} image bytes accepted", h.image_len);
         // Small: the sector buffer is the slot writer's static one (busy: 503).
         let mut session = OtaSession::begin(h.image_len)?;
+        // Bench feature `ota-timing`: logs the upload's timing until it ends, however it ends.
+        #[cfg(feature = "ota-timing")]
+        let mut probe = probe::Probe::new(started, h.image_len);
+        #[cfg(feature = "ota-erase-ahead")]
+        let mut erased_ahead = false;
         // The rest of the body: the bytes left in the buffer first.
         let mut unreported: u32 = 0;
         if !split.body.is_empty() {
@@ -841,10 +988,19 @@ mod hw {
             if !OTA.is_enabled() {
                 return Err(Fail::Stopped);
             }
+            #[cfg(feature = "ota-erase-ahead")]
+            erase_ahead(&mut session, &mut erased_ahead, deadline).await?;
             let want = (*unread).min(buf.len());
-            let k = read_some(sock, &mut buf[..want], deadline).await?;
+            #[cfg(feature = "ota-timing")]
+            let t0 = Instant::now();
+            let r = read_some(sock, &mut buf[..want], deadline).await;
+            #[cfg(feature = "ota-timing")]
+            probe.read(t0.elapsed(), session.received());
+            let k = r?;
             *unread -= k;
             session.write(&buf[..k])?;
+            #[cfg(feature = "ota-timing")]
+            probe.at(session.received());
             // A sector's worth of body is progress: the idle window starts over.
             unreported = unreported.saturating_add(k as u32);
             if unreported >= PROGRESS_BYTES {
@@ -852,6 +1008,8 @@ mod hw {
                 OTA.touch();
             }
         }
+        #[cfg(feature = "ota-timing")]
+        probe.log("body done");
         // The read-back and hash (yields per sector).
         let verified = session.finish(&h.image_sha256).await?;
         if !OTA.is_enabled() {

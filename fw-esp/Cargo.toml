@@ -194,6 +194,20 @@ verbose-logs = []
 # companion built with it runs its USB as a console (the log is readable there) and is reachable
 # over BLE only.
 dev-stats = []
+# Bench only, never in a release image: OTA upload timing in the log (socket read waits, sector
+# erase and program times, every 64 KiB of body and at the end; slow reads and erases at once).
+ota-timing = ["ota"]
+# Bench only (WiFi OTA upload stall research): once the image prefix check has passed, erase the
+# rest of the image's sectors before reading more body, one sector per critical section with a
+# pause of EM_OTA_ERASE_GAP_MS (build-time, default 5 ms) between them; the body then only
+# programs.
+ota-erase-ahead = ["ota"]
+# Bench only: the upload page's TCP receive buffers are EM_OTA_RX_KIB KiB each (build-time,
+# default 16, 4-64) from the heap at start-up, instead of 4 KiB.
+ota-rx = ["ota"]
+# Bench only: the WiFi station drops modem sleep (PowerSaveMode::None) while the upload page is
+# open and goes back to Minimum when it closes; logs whether the driver accepted it.
+ota-ps-none = ["wifi-station"]
 # Bench only, never in a release image: every boot panics until the fault console runs (the
 # hardware test of the fault console and its `erase`).
 fault-test = []

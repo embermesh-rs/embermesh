@@ -10,7 +10,9 @@
 //!    revert target) and for the rest of a run once [`activate`] was called.
 //!    [`OtaSession::write`] buffers the body a sector at a time and erases each sector just
 //!    before it programs it, checks the first 16 bytes look like an ESP32-S3 app image before
-//!    the first erase, and refuses any byte past the image length;
+//!    the first erase, and refuses any byte past the image length. With the bench feature
+//!    `ota-erase-ahead`, `OtaSession::erase_ahead` erases the rest of the image's sectors
+//!    once that check has passed, and the writer then only programs them;
 //! 3. [`OtaSession::finish`] (or [`OtaSession::finish_blocking`]) programs the last sector, reads
 //!    exactly the image length back from the flash and compares its SHA-256 with the signed
 //!    header's. On a build with a release key the image read back must also carry exactly one
@@ -113,6 +115,10 @@ pub struct Writer<'b> {
     fill: usize,
     /// A sector of the slot has been erased.
     touched: bool,
+    /// Sectors below this offset were erased ahead of the data ([`Writer::erase_ahead_one`]):
+    /// the flush programs them without erasing again.
+    #[cfg(any(test, feature = "ota-erase-ahead"))]
+    erased_to: u32,
     prefix_ok: fn(&[u8; PREFIX_LEN]) -> bool,
     prefix_checked: bool,
     buf: &'b mut [u8; SECTOR_LEN],
@@ -153,6 +159,8 @@ impl<'b> Writer<'b> {
             sector: 0,
             fill: 0,
             touched: false,
+            #[cfg(any(test, feature = "ota-erase-ahead"))]
+            erased_to: 0,
             prefix_ok,
             prefix_checked: false,
             buf,
@@ -205,7 +213,14 @@ impl<'b> Writer<'b> {
             return Err(WriteError::NotAppImage);
         }
         self.touched = true;
-        io.erase(self.sector).map_err(WriteError::Io)?;
+        // A sector erased ahead is only programmed.
+        #[cfg(any(test, feature = "ota-erase-ahead"))]
+        let erased = self.sector < self.erased_to;
+        #[cfg(not(any(test, feature = "ota-erase-ahead")))]
+        let erased = false;
+        if !erased {
+            io.erase(self.sector).map_err(WriteError::Io)?;
+        }
         let len = self.fill.next_multiple_of(PROG_ALIGN);
         io.program(self.sector, &self.buf[..len])
             .map_err(WriteError::Io)?;
@@ -214,6 +229,42 @@ impl<'b> Writer<'b> {
         self.fill = 0;
         self.buf.fill(0xFF);
         Ok(())
+    }
+
+    /// Whether the first [`PREFIX_LEN`] image bytes were seen and passed the app-image check:
+    /// only then may the slot be erased.
+    #[cfg(any(test, feature = "ota-erase-ahead"))]
+    pub fn prefix_checked(&self) -> bool {
+        self.prefix_checked
+    }
+
+    /// Erases the next sector of the image's range that is neither written nor erased yet,
+    /// ahead of its data (the sector being buffered counts as not written). `Ok(true)` when it
+    /// erased one, `Ok(false)` when every sector up to the image length is erased or written.
+    /// A later flush of an erased sector only programs it. The writer is marked as having
+    /// touched the slot before the erase, so a failed or aborted session still clears the
+    /// slot's first sector.
+    ///
+    /// # Errors
+    ///
+    /// [`WriteError::NotAppImage`] before the prefix check passed ([`Writer::prefix_checked`];
+    /// nothing is erased), [`WriteError::Io`].
+    #[cfg(any(test, feature = "ota-erase-ahead"))]
+    pub fn erase_ahead_one<I: SlotIo>(&mut self, io: &mut I) -> Result<bool, WriteError<I::Error>> {
+        if !self.prefix_checked {
+            return Err(WriteError::NotAppImage);
+        }
+        // image_len fits the slot (checked in `new`), whose length is a sector multiple, so
+        // this stays inside the slot and fits u32.
+        let end = self.image_len.next_multiple_of(SECTOR_LEN as u32);
+        let next = self.erased_to.max(self.sector);
+        if next >= end {
+            return Ok(false);
+        }
+        self.touched = true;
+        io.erase(next).map_err(WriteError::Io)?;
+        self.erased_to = next + SECTOR_LEN as u32;
+        Ok(true)
     }
 
     /// Takes the next body bytes. The whole call is refused with [`WriteError::Overrun`] (nothing
@@ -895,6 +946,7 @@ mod hw {
     /// The inactive slot through the checked flash windows.
     struct Slot;
 
+    #[cfg(not(feature = "ota-timing"))]
     impl SlotIo for Slot {
         type Error = FlashFault;
         fn erase(&mut self, off: u32) -> Result<(), FlashFault> {
@@ -902,6 +954,117 @@ mod hw {
         }
         fn program(&mut self, off: u32, data: &[u8]) -> Result<(), FlashFault> {
             slot_program(off, data)
+        }
+        fn read(&mut self, off: u32, buf: &mut [u8]) -> Result<(), FlashFault> {
+            slot_read(off, buf)
+        }
+    }
+
+    /// Bench feature `ota-timing`: the time the session's sector erases and programs take
+    /// (each runs with interrupts off). One session at a time, so plain statics, reset by
+    /// [`OtaSession::begin`].
+    #[cfg(feature = "ota-timing")]
+    pub mod timing {
+        use core::sync::atomic::{AtomicU32, Ordering};
+
+        use embassy_time::Instant;
+        use log::info;
+
+        /// An erase longer than this is logged at once.
+        const SLOW_ERASE_US: u32 = 100_000;
+
+        static ERASES: AtomicU32 = AtomicU32::new(0);
+        static ERASE_US: AtomicU32 = AtomicU32::new(0);
+        static ERASE_MAX_US: AtomicU32 = AtomicU32::new(0);
+        static PROGRAMS: AtomicU32 = AtomicU32::new(0);
+        static PROGRAM_US: AtomicU32 = AtomicU32::new(0);
+        static PROGRAM_MAX_US: AtomicU32 = AtomicU32::new(0);
+
+        /// The flash times so far in this session.
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct FlashTimes {
+            /// Sector erases.
+            pub erases: u32,
+            /// Total erase time, microseconds.
+            pub erase_us: u32,
+            /// Longest single erase, microseconds.
+            pub erase_max_us: u32,
+            /// Program calls (one per sector, each up to 16 page programs).
+            pub programs: u32,
+            /// Total program time, microseconds.
+            pub program_us: u32,
+            /// Longest single program call, microseconds.
+            pub program_max_us: u32,
+        }
+
+        /// Clears the counters (a new session).
+        pub(super) fn reset() {
+            for a in [
+                &ERASES,
+                &ERASE_US,
+                &ERASE_MAX_US,
+                &PROGRAMS,
+                &PROGRAM_US,
+                &PROGRAM_MAX_US,
+            ] {
+                a.store(0, Ordering::Relaxed);
+            }
+        }
+
+        /// The counters now.
+        pub fn snapshot() -> FlashTimes {
+            FlashTimes {
+                erases: ERASES.load(Ordering::Relaxed),
+                erase_us: ERASE_US.load(Ordering::Relaxed),
+                erase_max_us: ERASE_MAX_US.load(Ordering::Relaxed),
+                programs: PROGRAMS.load(Ordering::Relaxed),
+                program_us: PROGRAM_US.load(Ordering::Relaxed),
+                program_max_us: PROGRAM_MAX_US.load(Ordering::Relaxed),
+            }
+        }
+
+        fn us_since(t0: Instant) -> u32 {
+            u32::try_from(t0.elapsed().as_micros()).unwrap_or(u32::MAX)
+        }
+
+        /// Times `f`, an erase of the sector at `off`; logs it at once when slow.
+        pub(super) fn erase<R>(off: u32, f: impl FnOnce() -> R) -> R {
+            let t0 = Instant::now();
+            let r = f();
+            let us = us_since(t0);
+            ERASES.fetch_add(1, Ordering::Relaxed);
+            ERASE_US.fetch_add(us, Ordering::Relaxed);
+            ERASE_MAX_US.fetch_max(us, Ordering::Relaxed);
+            if us > SLOW_ERASE_US {
+                info!(
+                    "ota timing: slow erase at slot offset {off:#x}: {} ms",
+                    us / 1000
+                );
+            }
+            r
+        }
+
+        /// Times `f`, a program call.
+        pub(super) fn program<R>(f: impl FnOnce() -> R) -> R {
+            let t0 = Instant::now();
+            let r = f();
+            let us = us_since(t0);
+            PROGRAMS.fetch_add(1, Ordering::Relaxed);
+            PROGRAM_US.fetch_add(us, Ordering::Relaxed);
+            PROGRAM_MAX_US.fetch_max(us, Ordering::Relaxed);
+            r
+        }
+    }
+
+    /// With `ota-timing`: the erases and programs are timed ([`timing`]).
+    #[cfg(feature = "ota-timing")]
+    impl SlotIo for Slot {
+        type Error = FlashFault;
+        fn erase(&mut self, off: u32) -> Result<(), FlashFault> {
+            timing::erase(off, || slot_erase(off))
+        }
+        fn program(&mut self, off: u32, data: &[u8]) -> Result<(), FlashFault> {
+            timing::program(|| slot_program(off, data))
         }
         fn read(&mut self, off: u32, buf: &mut [u8]) -> Result<(), FlashFault> {
             slot_read(off, buf)
@@ -1050,6 +1213,8 @@ mod hw {
                 "ota: writing {image_len} bytes into {}",
                 slots.inactive.label
             );
+            #[cfg(feature = "ota-timing")]
+            timing::reset();
             Ok(Self {
                 writer: Some(writer),
                 slot: slots.inactive,
@@ -1074,6 +1239,40 @@ mod hw {
         /// Body bytes taken so far.
         pub fn received(&self) -> u32 {
             self.writer.as_ref().map_or(0, Writer::received)
+        }
+
+        /// Whether the image's first bytes passed the app-image check, so
+        /// [`OtaSession::erase_ahead`] may run.
+        #[cfg(feature = "ota-erase-ahead")]
+        pub fn prefix_checked(&self) -> bool {
+            self.writer.as_ref().is_some_and(Writer::prefix_checked)
+        }
+
+        /// Erases every sector of the image's range not yet written or erased, one sector per
+        /// critical section (as the writer does), waiting `gap` between sectors (zero: a plain
+        /// yield to the executor) so the radio,
+        /// its interrupts and the other tasks run. The body writes after it only program.
+        /// Cancel-safe between sectors: dropping the future leaves the session consistent
+        /// (sectors erased so far are skipped by later writes; an abort still clears the
+        /// first sector). Returns the number of sectors erased.
+        ///
+        /// # Errors
+        ///
+        /// [`OtaError::NotAppImage`] before the prefix check passed (nothing erased),
+        /// [`OtaError::Flash`]. Abort the session after an error.
+        #[cfg(feature = "ota-erase-ahead")]
+        pub async fn erase_ahead(&mut self, gap: embassy_time::Duration) -> Result<u32, OtaError> {
+            let mut n = 0;
+            while self.writer()?.erase_ahead_one(&mut Slot)? {
+                n += 1;
+                // A zero timer completes without yielding.
+                if gap.as_ticks() == 0 {
+                    embassy_futures::yield_now().await;
+                } else {
+                    embassy_time::Timer::after(gap).await;
+                }
+            }
+            Ok(n)
         }
 
         /// Programs the rest; the verification state for [`OtaSession::verify_sector`].
@@ -1559,6 +1758,147 @@ mod tests {
         w.write(&mut io, &[0xE9; 8]).unwrap();
         assert_eq!(w.finish_write(&mut io), Err(WriteError::NotAppImage));
         assert!(io.erases.is_empty());
+    }
+
+    /// Writes `img` in `chunk`-byte pieces, erasing ahead as soon as the prefix check passed
+    /// and `ahead_after` body bytes are in (at most `ahead_max` sectors); then finishes and
+    /// checks the read-back. Every sector of the image must be erased exactly once.
+    fn write_erasing_ahead(
+        img: &[u8],
+        slot: usize,
+        chunk: usize,
+        ahead_after: usize,
+        ahead_max: usize,
+    ) -> Ram {
+        let mut io = Ram::new(slot);
+        let mut buf = [0u8; SECTOR_LEN];
+        let mut w = writer(img.len(), slot, &mut buf);
+        let mut done = false;
+        for c in img.chunks(chunk) {
+            w.write(&mut io, c).unwrap();
+            if !done && w.prefix_checked() && w.received() as usize >= ahead_after {
+                done = true;
+                let mut n = 0;
+                while n < ahead_max && w.erase_ahead_one(&mut io).unwrap() {
+                    n += 1;
+                }
+            }
+        }
+        w.finish_write(&mut io).unwrap();
+        let mut back = Vec::new();
+        for off in (0..w.image_len()).step_by(SECTOR_LEN) {
+            back.extend_from_slice(w.read_back(&mut io, off).unwrap());
+        }
+        assert_eq!(back, img);
+        let mut erased = io.erases.clone();
+        erased.sort_unstable();
+        let want: Vec<u32> = (0..img.len().div_ceil(SECTOR_LEN))
+            .map(|i| (i * SECTOR_LEN) as u32)
+            .collect();
+        assert_eq!(erased, want, "each image sector erased exactly once");
+        io
+    }
+
+    #[test]
+    fn erase_ahead_then_program_only() {
+        for len in [
+            PREFIX_LEN,
+            SECTOR_LEN - 1,
+            SECTOR_LEN,
+            SECTOR_LEN + 1,
+            5 * SECTOR_LEN + 100,
+        ] {
+            for chunk in [1, 16, 700, SECTOR_LEN, 3 * SECTOR_LEN] {
+                let img = image(len);
+                let io = write_erasing_ahead(&img, 8 * SECTOR_LEN, chunk, 0, usize::MAX);
+                // All erases came first, in order, before any sector was programmed.
+                let mut sorted = io.erases.clone();
+                sorted.sort_unstable();
+                assert_eq!(io.erases, sorted, "len {len} chunk {chunk}");
+            }
+        }
+    }
+
+    #[test]
+    fn erase_ahead_mid_stream_and_partial() {
+        let img = image(6 * SECTOR_LEN + 7);
+        // After two sectors were written the usual way.
+        write_erasing_ahead(&img, 8 * SECTOR_LEN, 512, 2 * SECTOR_LEN + 5, usize::MAX);
+        // Only some sectors ahead; the writer erases the rest itself.
+        for max in [0, 1, 3] {
+            write_erasing_ahead(&img, 8 * SECTOR_LEN, 512, 0, max);
+        }
+        // An image that fills the slot exactly.
+        write_erasing_ahead(&image(4 * SECTOR_LEN), 4 * SECTOR_LEN, 1000, 0, usize::MAX);
+    }
+
+    #[test]
+    fn erase_ahead_reports_the_end() {
+        let mut io = Ram::new(4 * SECTOR_LEN);
+        let img = image(2 * SECTOR_LEN);
+        let mut buf = [0u8; SECTOR_LEN];
+        let mut w = writer(img.len(), io.data.len(), &mut buf);
+        w.write(&mut io, &img[..PREFIX_LEN]).unwrap();
+        assert_eq!(w.erase_ahead_one(&mut io), Ok(true));
+        assert_eq!(w.erase_ahead_one(&mut io), Ok(true));
+        // Nothing past the image's last sector, however often it is asked.
+        assert_eq!(w.erase_ahead_one(&mut io), Ok(false));
+        assert_eq!(w.erase_ahead_one(&mut io), Ok(false));
+        assert_eq!(io.erases, [0, SECTOR_LEN as u32]);
+        assert!(w.touched());
+    }
+
+    #[test]
+    fn erase_ahead_never_before_the_prefix_check() {
+        let mut io = Ram::new(4 * SECTOR_LEN);
+        let mut buf = [0u8; SECTOR_LEN];
+        let mut w = writer(3 * SECTOR_LEN, io.data.len(), &mut buf);
+        // Nothing written yet, then less than the prefix.
+        assert_eq!(w.erase_ahead_one(&mut io), Err(WriteError::NotAppImage));
+        w.write(&mut io, &image(PREFIX_LEN)[..PREFIX_LEN - 1])
+            .unwrap();
+        assert!(!w.prefix_checked());
+        assert_eq!(w.erase_ahead_one(&mut io), Err(WriteError::NotAppImage));
+        assert!(io.erases.is_empty());
+        assert!(!w.touched());
+        // A prefix that fails the check.
+        let mut buf = [0u8; SECTOR_LEN];
+        let mut w = writer(3 * SECTOR_LEN, io.data.len(), &mut buf);
+        let mut bad = image(PREFIX_LEN);
+        bad[0] = 0xEA;
+        assert_eq!(w.write(&mut io, &bad), Err(WriteError::NotAppImage));
+        assert_eq!(w.erase_ahead_one(&mut io), Err(WriteError::NotAppImage));
+        assert!(io.erases.is_empty());
+        assert!(!w.touched());
+    }
+
+    #[test]
+    fn erase_ahead_fault_marks_the_slot_touched() {
+        let mut io = Ram::new(4 * SECTOR_LEN);
+        io.fail_at = Some(2 * SECTOR_LEN as u32);
+        let img = image(3 * SECTOR_LEN);
+        let mut buf = [0u8; SECTOR_LEN];
+        let mut w = writer(img.len(), io.data.len(), &mut buf);
+        w.write(&mut io, &img[..100]).unwrap();
+        assert_eq!(w.erase_ahead_one(&mut io), Ok(true));
+        assert_eq!(w.erase_ahead_one(&mut io), Ok(true));
+        assert_eq!(
+            w.erase_ahead_one(&mut io),
+            Err(WriteError::Io(Fault::Injected))
+        );
+        // The session's abort then clears the first sector.
+        assert!(w.touched());
+        // A fault on the very first erase ahead also counts as touched.
+        let mut io = Ram::new(4 * SECTOR_LEN);
+        io.fail_at = Some(0);
+        let mut buf = [0u8; SECTOR_LEN];
+        let mut w = writer(img.len(), io.data.len(), &mut buf);
+        w.write(&mut io, &img[..PREFIX_LEN]).unwrap();
+        assert_eq!(
+            w.erase_ahead_one(&mut io),
+            Err(WriteError::Io(Fault::Injected))
+        );
+        assert!(w.touched());
     }
 
     #[test]

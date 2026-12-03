@@ -20,6 +20,10 @@ zeroize = { version = "1.9", default-features = false }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+# The fw-esp features the shared modules test with `cfg` (never set here).
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(feature, values("coex-spike-sta-ota", "ota-erase-ahead"))',
+] }
 missing_docs = "warn"
 
 [lints.clippy]
