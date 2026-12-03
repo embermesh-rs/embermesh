@@ -210,8 +210,12 @@ ota = ["net"]
 # uplink have no use for it.
 psram = []
 # The WiFi station, SNTP and TLS on top of `net`, plus `ota`: the images with the broker uplink.
-# The network runs on its own lower-priority thread (`esp-radio-rtos-driver`'s thread creation).
-wifi = [
+# MbedTLS is the prebuilt `tls` profile.
+wifi = ["wifi-station", "mbedtls-rs/tls"]
+# `wifi` without a choice of MbedTLS profile (the code is gated on this one). Not for an image
+# by itself: `wifi` or a coex-spike TLS profile picks the MbedTLS features. The network runs on
+# its own lower-priority thread (`esp-radio-rtos-driver`'s thread creation).
+wifi-station = [
     "net",
     "ota",
     "psram",
@@ -230,7 +234,38 @@ net-spike = ["esp-alloc/internal-heap-stats", "dev-stats"]
 # station, SNTP, TLS and MQTT uplink running at the same time (esp-radio's WiFi/BLE
 # coexistence), with per-region heap logging (see `src/spike.rs`). Dev builds only (no
 # EM_OTA_PUBKEY); build it with `fw-esp/tools/coex-spike.sh`.
-coex-spike = ["wifi", "esp-radio/coex", "esp-alloc/alloc-hooks"]
+coex-spike = ["wifi-station", "esp-radio/coex", "esp-alloc/alloc-hooks"]
+# coex-spike: the MbedTLS profile, exactly one of these two. `tls-full` is the observer's
+# prebuilt `tls` profile. `tls-min` builds MbedTLS from C (with the Xtensa GCC) with only what the
+# uplink needs: a TLS 1.2 client with SNI, ECDHE-ECDSA and ECDHE-RSA with AES-GCM, SHA-256 and
+# SHA-384, P-256 and P-384, X.509/PEM parsing and RSA/ECDSA certificate checks. mbedtls-rs itself
+# always adds the TLS 1.3 and server code, HKDF, CTR-DRBG, entropy and base64.
+coex-spike-tls-full = ["coex-spike", "mbedtls-rs/tls"]
+coex-spike-tls-min = [
+    "coex-spike",
+    "mbedtls-rs/use-gcc",
+    "mbedtls-rs/tls-client",
+    "mbedtls-rs/tls-proto-tls12",
+    "mbedtls-rs/tls-sni",
+    "mbedtls-rs/x509-parse",
+    "mbedtls-rs/pem-parse",
+    "mbedtls-rs/pk",
+    "mbedtls-rs/kex-ecdhe-ecdsa",
+    "mbedtls-rs/kex-ecdhe-rsa",
+    "mbedtls-rs/alg-aes",
+    "mbedtls-rs/alg-gcm",
+    "mbedtls-rs/alg-sha256",
+    "mbedtls-rs/alg-sha512",
+    "mbedtls-rs/alg-ecdsa",
+    "mbedtls-rs/alg-ecdh",
+    "mbedtls-rs/alg-ecp",
+    "mbedtls-rs/alg-rsa",
+    "mbedtls-rs/curve-secp256r1",
+    "mbedtls-rs/curve-secp384r1",
+]
+# coex-spike: no OTA hotspot (access point and DHCP server). `start ota` on the companion opens
+# the upload page on the WiFi station's address instead, as on the observer.
+coex-spike-sta-ota = ["coex-spike"]
 # `radio_test_esp` only (needs `EM_TEST_RADIO`): the dev radio bring-up image. Never in a node image.
 radio-test = []
 # `ota_test_esp` only (needs EM_OTA_TEST_PKG_A and EM_OTA_TEST_PKG_B). Never in a node image.
@@ -278,10 +313,11 @@ embassy-net = { version = "=0.9.1", optional = true, default-features = false, f
     "tcp",
     "udp",
 ] }
-# Feature `wifi`: TLS 1.2 to the MQTT broker. The default `tls` profile links the prebuilt MbedTLS
-# (no C toolchain at build time); it has TLS 1.2, ECDHE-ECDSA/RSA with AES-128-GCM, P-256/P-384
-# and SHA-384.
-mbedtls-rs = { version = "=0.4.0", optional = true }
+# Feature `wifi`: TLS 1.2 to the MQTT broker. The `tls` profile (feature `wifi` turns it on; the
+# default features are off so that the coex spike can pick a smaller one) links the prebuilt
+# MbedTLS (no C toolchain at build time); it has TLS 1.2, ECDHE-ECDSA/RSA with AES-128-GCM,
+# P-256/P-384 and SHA-384.
+mbedtls-rs = { version = "=0.4.0", optional = true, default-features = false }
 # Feature `wifi`: the SHA and RSA accelerators behind MbedTLS's hooks.
 mbedtls-rs-sys-esp = { version = "=0.1.0", optional = true, features = ["esp32s3", "esp-hal"] }
 # Feature `wifi`: the RNG traits MbedTLS takes (the adapter over the tested TRNG).

@@ -28,19 +28,21 @@
 //! The parts above `cfg(target_os = "none")` in the submodules are hardware-free and are tested
 //! on the host.
 
-#[cfg(feature = "wifi")]
+#[cfg(feature = "wifi-station")]
 pub mod conn;
-#[cfg(feature = "ota")]
+// coex-spike: `coex-spike-sta-ota` has no hotspot.
+#[cfg(all(feature = "ota", not(feature = "coex-spike-sta-ota")))]
 pub mod dhcpd;
 #[cfg(feature = "ota")]
 pub mod ota_http;
-#[cfg(feature = "wifi")]
+#[cfg(feature = "wifi-station")]
 pub mod sntp;
-#[cfg(feature = "ota")]
+// coex-spike: `coex-spike-sta-ota` has no hotspot.
+#[cfg(all(feature = "ota", not(feature = "coex-spike-sta-ota")))]
 pub mod softap;
-#[cfg(feature = "wifi")]
+#[cfg(feature = "wifi-station")]
 pub mod tls;
-#[cfg(feature = "wifi")]
+#[cfg(feature = "wifi-station")]
 pub mod wifi;
 
 /// Why bringing the network up failed. The mesh runs on without it in every case.
@@ -79,7 +81,11 @@ pub(crate) type NetStack = embassy_net::Stack<'static>;
 
 /// Moves `v` to the heap for the rest of the run, or gives `None` when the heap cannot hold it
 /// (never a panic, unlike `Box::new`). `v` is built on the stack first.
-#[cfg(all(target_os = "none", feature = "ota"))]
+#[cfg(all(
+    target_os = "none",
+    feature = "ota",
+    not(feature = "coex-spike-sta-ota")
+))]
 pub(crate) fn try_leak<T>(v: T) -> Option<&'static mut T> {
     extern crate alloc;
     let mut holder = alloc::vec::Vec::new();
@@ -89,10 +95,10 @@ pub(crate) fn try_leak<T>(v: T) -> Option<&'static mut T> {
     holder.leak().first_mut()
 }
 
-#[cfg(all(target_os = "none", feature = "wifi"))]
+#[cfg(all(target_os = "none", feature = "wifi-station"))]
 pub use hw::{NetCore, NetParts, TlsRngT, internal_free, sta_addr, start, start_link};
 
-#[cfg(all(target_os = "none", feature = "wifi"))]
+#[cfg(all(target_os = "none", feature = "wifi-station"))]
 mod hw {
     extern crate alloc;
 
@@ -616,5 +622,5 @@ mod hw {
     }
 }
 
-#[cfg(all(target_os = "none", feature = "wifi"))]
+#[cfg(all(target_os = "none", feature = "wifi-station"))]
 pub(crate) use hw::{bind_gen, clock_gen, link_ready, note_heap, set_clock_gen, set_link};
