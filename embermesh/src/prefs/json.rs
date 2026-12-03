@@ -45,6 +45,7 @@ impl ConfigSchema for Gps<'_> {
         v.def_u8("en", &mut p.gps_enabled);
         v.def_u32("int", &mut p.gps_interval);
         v.def_u8("adv_loc", &mut p.advert_loc_policy);
+        v.def_i32("ffix", &mut p.gps_first_fix);
     }
 }
 
@@ -73,6 +74,7 @@ impl ConfigSchema for Zc<'_> {
         v.def_u8("cad_base", &mut p.cad_base);
         v.def_u8("probe_int", &mut p.probe_interval);
         v.def_u8("busycap", &mut p.cad_busycap);
+        v.def_u8("cad_ceil", &mut p.cad_ceiling);
         v.def_blob("xsf", &mut p.extra_sf);
         v.def_u8("disp_rot", &mut p.display_rotate);
         v.def_u8("in_rot", &mut p.input_rotate);
@@ -103,6 +105,7 @@ impl ConfigSchema for Zc<'_> {
                 v.def_f32("backoff", &mut p.backoff_multiplier);
                 v.def_u32("disc_ts", &mut p.discovery_mod_timestamp);
                 v.def_u8("gps_set", &mut p.gps_enabled_set);
+                v.def_u8("twin", &mut p.twin_guard);
                 // This port's own key (the OTA hotspot's security), written only while it is on
                 // so that a file with it off is byte-identical to ZephCore's; always read.
                 if !saving || p.ota_ap != 0 {
@@ -132,6 +135,7 @@ impl ConfigSchema for Comp<'_> {
         v.def_str("defs_nm", &mut p.default_scope_name);
         v.def_blob("defs_key", &mut p.default_scope_key);
         v.def_u32("pin", &mut p.ble_pin);
+        v.def_str("ble_name", &mut p.ble_name);
         v.def_u8("buzz_q", &mut p.buzzer_quiet);
         v.def_u8("auto_add", &mut p.autoadd_config);
         v.def_u8("man_add", &mut p.manual_add_contacts);

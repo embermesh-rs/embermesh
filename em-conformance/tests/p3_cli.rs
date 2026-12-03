@@ -25,119 +25,82 @@ use serde_json::Value;
 
 /// Deliberate divergences: `(case id, step index, field, the exact text EmberMesh sends,
 /// reason)`. A difference is accepted only when EmberMesh's text is exactly the one given.
-///
-/// The `BW_1_18_3` and `GPS_1_18_3` entries are ZephCore 1.18.3 replies (the texts of its
-/// `CommonCLI.cpp`) that EmberMesh already sends while the oracle is pinned to 1.18.2; the
-/// stale-entry check fails once a re-pin makes them match, so they go with that re-pin.
 const ALLOW: &[(&str, usize, &str, &str, &str)] = &[
     (
-        "cli/repeater/set-radio",
-        2,
-        "reply",
-        "Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default",
-        BW_1_18_3,
-    ),
-    (
-        "cli/repeater/set-radio",
-        3,
-        "reply",
-        "Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default",
-        BW_1_18_3,
-    ),
-    (
-        "cli/repeater/set-radio",
-        4,
-        "reply",
-        "Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default",
-        BW_1_18_3,
-    ),
-    (
-        "cli/repeater/set-radio",
-        5,
-        "reply",
-        "Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default",
-        BW_1_18_3,
-    ),
-    (
-        "cli/repeater/set-radio",
+        "cli/repeater/system",
         6,
         "reply",
-        "Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default",
-        BW_1_18_3,
+        "(ERR: clock cannot go backwards)",
+        SLEW,
     ),
     (
-        "cli/repeater/set-radio",
+        "cli/repeater/system",
         7,
         "reply",
-        "Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default",
-        BW_1_18_3,
+        "08:01 - 15/1/2027 UTC",
+        SLEW,
     ),
     (
-        "cli/repeater/set-radio",
-        47,
+        "cli/repeater/system",
+        24,
         "reply",
-        "Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, timeout 1-35000",
-        BW_1_18_3,
+        "ERR: clock cannot go backwards",
+        SLEW,
     ),
     (
-        "cli/repeater/set-radio",
-        48,
+        "cli/repeater/get-all",
+        10,
         "reply",
-        "Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, timeout 1-35000",
-        BW_1_18_3,
+        "> adaptive (est=0.0 flood=0.50)",
+        LBT,
+    ),
+    ("cli/repeater/get-all", 13, "reply", "> 0.20", LBT),
+    (
+        "cli/repeater/set-routing",
+        6,
+        "reply",
+        "> adaptive (est=0.0 flood=0.50)",
+        LBT,
     ),
     (
-        "cli/repeater/gps",
-        0,
+        "cli/repeater/set-routing",
+        8,
         "reply",
-        "Error, gps provider not found",
-        GPS_1_18_3,
+        "> adaptive (est=0.0 flood=0.50)",
+        LBT,
     ),
+    ("cli/repeater/set-routing", 13, "reply", "OK", LBT),
+    ("cli/repeater/set-routing", 14, "reply", "> 0.50", LBT),
     (
-        "cli/repeater/gps",
-        1,
+        "cli/repeater/set-routing",
+        15,
         "reply",
-        "Error, gps toggle not found",
-        GPS_1_18_3,
-    ),
-    (
-        "cli/repeater/gps",
-        2,
-        "reply",
-        "Error, gps toggle not found",
-        GPS_1_18_3,
-    ),
-    (
-        "cli/repeater/gps",
-        3,
-        "reply",
-        "Error, gps provider not found",
-        GPS_1_18_3,
-    ),
-    (
-        "cli/repeater/gps",
-        4,
-        "reply",
-        "Error, gps provider not found",
-        GPS_1_18_3,
-    ),
-    ("cli/repeater/gps", 5, "reply", "OK", GPS_1_18_3),
-    ("cli/repeater/gps", 7, "reply", "OK", GPS_1_18_3),
-    ("cli/repeater/gps", 9, "reply", "OK", GPS_1_18_3),
-    ("cli/repeater/gps", 10, "reply", "OK", GPS_1_18_3),
-    (
-        "cli/repeater/gps",
-        11,
-        "reply",
-        "Error, invalid policy",
-        GPS_1_18_3,
+        "Error, range 0.0-2.0",
+        LBT,
     ),
 ];
 /// See [`ALLOW`].
-const BW_1_18_3: &str = "ZephCore 1.18.3 reply (only LoRa bandwidths); the pinned oracle is 1.18.2";
+const SLEW: &str = "Not yet ported (docs/differences.md): ZephCore 1.18.3 slews the clock back on \
+                    `time` / `clock sync` to an earlier time; EmberMesh refuses a backward set";
 /// See [`ALLOW`].
-const GPS_1_18_3: &str =
-    "ZephCore 1.18.3 `gps` reply (MeshCore 1.18 form); the pinned oracle is 1.18.2";
+const LBT: &str = "Not yet ported (docs/differences.md): ZephCore 1.18.3's LBT rework retires \
+                   `backoff.multiplier` and reports `get txdelay` as LBT slots; EmberMesh keeps \
+                   the 1.18.2 adaptive delays and their setting";
+
+/// Cases from whose step on the saved prefs may differ only in `zc.backoff` (a
+/// `set backoff.multiplier` that ZephCore 1.18.3 refuses as an unknown key; see [`LBT`]).
+const PREFS_BACKOFF_FROM: &[(&str, usize)] = &[("cli/repeater/set-routing", 13)];
+
+/// `text` without its `backoff:<value>,` key.
+fn without_backoff(text: &str) -> String {
+    match text.find("backoff:") {
+        Some(at) => {
+            let end = text[at..].find(',').map_or(text.len(), |e| at + e + 1);
+            format!("{}{}", &text[..at], &text[end..])
+        }
+        None => text.to_string(),
+    }
+}
 
 struct Host {
     caps: CliCaps,
@@ -420,6 +383,15 @@ fn cli_vectors() {
                     .find(|a| a.0 == id && a.1 == k && a.2 == field && a.3 == act)
                 {
                     allowed.push(format!("{id}#{k} {field}: {why}"));
+                    continue;
+                }
+                if field == "prefs"
+                    && PREFS_BACKOFF_FROM
+                        .iter()
+                        .any(|(c, from)| *c == id && k >= *from)
+                    && without_backoff(&exp) == without_backoff(&act)
+                {
+                    allowed.push(format!("{id}#{k} {field}: {LBT}"));
                     continue;
                 }
                 let mut s = format!(

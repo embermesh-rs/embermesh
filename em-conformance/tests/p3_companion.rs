@@ -599,6 +599,13 @@ type Check = fn(&Value, &Diff) -> Result<(), String>;
 const ALLOW: &[(&str, &[usize], &str, &str, Check)] = &[
     (
         "companion/session/info",
+        &[6],
+        "app",
+        "clock slew not ported: an earlier CMD_SET_DEVICE_TIME is refused (ZephCore 1.18.3 slews back)",
+        earlier_time_refused,
+    ),
+    (
+        "companion/session/info",
         &[10],
         "app",
         "storage figures 0",
@@ -667,6 +674,15 @@ fn one(v: &[String]) -> Result<Vec<u8>, String> {
         [f] => Ok(unhex(f)),
         _ => Err(format!("expected one frame, got {}", v.len())),
     }
+}
+
+/// `CMD_SET_DEVICE_TIME` to an earlier time: ZephCore 1.18.3 answers OK and slews the clock back,
+/// EmberMesh answers `ERR_CODE_ILLEGAL_ARG` (6) and keeps its clock.
+fn earlier_time_refused(_c: &Value, d: &Diff) -> Result<(), String> {
+    let (o, r) = (one(&d.oracle)?, one(&d.rust)?);
+    (o == [0x00] && r == [0x01, 0x06])
+        .then_some(())
+        .ok_or_else(|| format!("not OK against ERR_CODE_ILLEGAL_ARG: {o:02x?} / {r:02x?}"))
 }
 
 /// `RESP_CODE_BATT_AND_STORAGE`: battery equal, the Rust storage used/total both 0, ZephCore's not.

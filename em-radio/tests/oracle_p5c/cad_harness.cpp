@@ -28,6 +28,11 @@ struct R {
 	CadController _cad{hw};
 	uint32_t _rssi_bursts = 0, _rssi_spread_sum = 0, _rssi_degenerate = 0;
 	uint32_t _rssi_reads_ok = 0, _rssi_reads_busy = 0, _rssi_bursts_abandoned = 0, _rssi_dc_blocked = 0;
+	// ZephCore 1.18.3 (LBT rework, not yet ported): confirm re-reads and below-thermal-floor drops,
+	// which EmberMesh does not count, and the `lbt.cad` symbol count, which EmberMesh fixes at 4.
+	// The test expects these exact values (see `with_lbt_fields` in p5c_oracle.rs).
+	uint32_t _rssi_confirms = 0, _rssi_below_min = 0;
+	uint8_t getLbtCadSymbols() { return hw.base ? 4 : 0; }
 	uint32_t cad_rx_ms = 0;
 	uint8_t hwCadBasePeak() { return hw.base; }
 	uint32_t hwCadRxTimeoutMs() { return cad_rx_ms; }
@@ -50,7 +55,9 @@ int main()
 		else if (!strcmp(op, "cfg")) r._cad.configure(a, (int8_t)b, c, d);
 		else if (!strcmp(op, "probe")) r._cad.recordProbe((int8_t)a, b);
 		else if (!strcmp(op, "pend")) r._cad.setPending((int8_t)a, b);
-		else if (!strcmp(op, "res")) r._cad.resolvePending(a);
+		// As LoRaRadio calls it: only with a probe pending (with none it indexes outside the
+		// level table). The Rust side ignores a resolve with nothing pending.
+		else if (!strcmp(op, "res")) { if (r._cad.hasPending()) r._cad.resolvePending(a); }
 		else if (!strcmp(op, "adapt")) r._cad.adapt();
 		else if (!strcmp(op, "relax")) printf("relax %d\n", r._cad.relaxOnTxStarvation());
 		else if (!strcmp(op, "decay")) r._cad.decayStats();
