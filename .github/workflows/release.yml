@@ -109,10 +109,10 @@ jobs:
       # The xtask is built here, with no secret in the environment, and run as a binary below.
       - name: Build the xtask
         run: cargo build --locked -p xtask --release
-      # Only the images the release publishes (the `_uplink` images and the RAK3112 are not). A size-gate WARN fails the build, as in build.yml.
+      # Only the images the release publishes (the RAK3112 is not). A size-gate WARN fails the build, as in build.yml.
       - name: Build the XIAO ESP32-S3 images with the release key
         env:
-          ONLY: xiao_esp32s3_companion xiao_esp32s3_repeater xiao_esp32s3_room_server xiao_esp32s3_sensor xiao_esp32s3_kiss xiao_esp32s3_observer
+          ONLY: xiao_esp32s3_companion xiao_esp32s3_repeater xiao_esp32s3_room_server xiao_esp32s3_repeater_uplink xiao_esp32s3_room_server_uplink xiao_esp32s3_sensor xiao_esp32s3_kiss xiao_esp32s3_observer
         run: |
           set -euo pipefail
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
@@ -196,18 +196,13 @@ jobs:
           fi
 
       # RAK3112 images are for development and test until soaked (`release: false` in
-      # xtask/src/table.rs), and the `_uplink` images stay unpublished
-      # (UPLINK_RELEASED there). They are not in the collect script's list;
+      # xtask/src/table.rs). They are not in the collect script's list;
       # this refuses one that slips in.
       - name: No RAK3112 images in the release
         run: |
           set -euo pipefail
           if find dist -name 'rak3112_*' | grep -q . || grep -q 'rak3112_' dist/SHA256SUMS; then
             echo "::error::RAK3112 images are dev and test only and must not be published"
-            exit 1
-          fi
-          if find dist -name '*_uplink*' | grep -q . || grep -q '_uplink' dist/SHA256SUMS; then
-            echo "::error::uplink images are not released yet (UPLINK_RELEASED in xtask/src/table.rs)"
             exit 1
           fi
 

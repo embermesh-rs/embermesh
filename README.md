@@ -16,7 +16,7 @@ upgraded in place and keeps its identity, contacts and settings, and can be put 
 
 Roles: **companion** (phone app over BLE or USB), **repeater**, **room server**, **sensor**,
 **KISS modem**, and on the ESP32-S3 boards the **observer** (hears the mesh and publishes each
-packet as JSON to an MQTT broker over WiFi; ZephCore-compatible; built, not released yet; see
+packet as JSON to an MQTT broker over WiFi; ZephCore-compatible; released for the XIAO ESP32-S3; see
 [docs/observer.md](docs/observer.md)).
 
 ## Supported boards
@@ -28,7 +28,7 @@ packet as JSON to an MQTT broker over WiFi; ZephCore-compatible; built, not rele
 | LilyGo T-Echo | nRF52840 | SX1262 | all five | UF2 |
 | RAK3401 + RAK13302 1 W | nRF52840 | SX1262 | companion, repeater | UF2 |
 | Seeed XIAO nRF54L15 + Wio-SX1262 | nRF54L15 | SX1262 | all five | SWD (`probe-rs` and the scripts in `fw-nrf/tools/`) |
-| Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | SX1262 | all five, and observer (not released yet) | `cargo xtask flash` over USB (`espflash`) |
+| Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | SX1262 | all five, the observer, and repeater and room server with the MQTT uplink | `cargo xtask flash` over USB (`espflash`) |
 | RAK3112 (ESP32-S3 module of the RAK3312 core) | ESP32-S3 | SX1262 | repeater, room server, sensor, KISS, observer | Development and test only: built, not released |
 
 The nRF54L15 and ESP32-S3 ports are the newest. Back up the node before you flash it, and read the
