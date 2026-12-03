@@ -896,6 +896,8 @@ mod hw {
                 self.wait_max_us = self.wait_max_us.max(us);
                 self.offset = offset;
                 if waited.as_millis() > SLOW_READ_MS {
+                    #[cfg(feature = "wifi-link-stats")]
+                    crate::net::wifi::PROBE_NOW.signal(());
                     info!(
                         "ota timing: socket read waited {} ms at offset {offset}, {} ms in",
                         waited.as_millis(),
