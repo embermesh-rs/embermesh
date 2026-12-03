@@ -162,11 +162,27 @@ pub const COMPANION_EXTRA_HEAP: usize = 80 * 1024;
 /// up to about 118 KB of internal RAM under load): 6 static RX, 12 dynamic RX and TX, A-MPDU
 /// off, up to about 48 KB. The buffers are internal RAM whether or not PSRAM is on. MQTT needs
 /// little throughput.
+///
+/// The RX side can be changed at build time for the OTA upload tests (`coex-spike.sh`
+/// `--wifi-rx=N`, `--wifi-dyn-rx=N`, `--wifi-ampdu`): EM_COEX_WIFI_STATIC_RX (default 6),
+/// EM_COEX_WIFI_DYNAMIC_RX (default 12, raised to the static count if below it) and
+/// EM_COEX_WIFI_AMPDU_RX (1: A-MPDU RX on).
 pub fn wifi_config(c: esp_radio::wifi::ControllerConfig) -> esp_radio::wifi::ControllerConfig {
-    c.with_static_rx_buf_num(6)
-        .with_dynamic_rx_buf_num(12)
+    use crate::pure::build_num::env_num;
+    const STATIC_RX: u32 = env_num(option_env!("EM_COEX_WIFI_STATIC_RX"), 6, 2, 64);
+    const DYNAMIC_RX: u32 = {
+        let n = env_num(option_env!("EM_COEX_WIFI_DYNAMIC_RX"), 12, 2, 128);
+        if n < STATIC_RX { STATIC_RX } else { n }
+    };
+    const AMPDU_RX: bool = env_num(option_env!("EM_COEX_WIFI_AMPDU_RX"), 0, 0, 1) == 1;
+    info!(
+        "coex: WiFi buffers static RX {STATIC_RX}, dynamic RX {DYNAMIC_RX}, dynamic TX 12, A-MPDU RX {AMPDU_RX}, A-MPDU TX false"
+    );
+    // The bounds above keep both in range of the driver's types.
+    c.with_static_rx_buf_num(STATIC_RX as u8)
+        .with_dynamic_rx_buf_num(DYNAMIC_RX as u16)
         .with_dynamic_tx_buf_num(12)
-        .with_ampdu_rx_enable(false)
+        .with_ampdu_rx_enable(AMPDU_RX)
         .with_ampdu_tx_enable(false)
 }
 

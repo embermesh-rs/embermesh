@@ -113,6 +113,79 @@ mod hw {
         ))
     }
 
+    /// Bench feature `ota-ps-none`: no modem sleep while the upload page is open.
+    #[cfg(feature = "ota-ps-none")]
+    mod ota_ps {
+        use core::sync::atomic::{AtomicBool, Ordering};
+
+        use embassy_futures::select::{Either, Either3, select3};
+        use embassy_time::Timer;
+        use esp_radio::wifi::sta::DisconnectedInfo;
+        use esp_radio::wifi::{PowerSaveMode, WifiController, WifiError};
+        use log::{info, warn};
+
+        use super::gen_changed;
+        use crate::net::ota_http::OTA;
+
+        /// `PowerSaveMode::None` is in effect (the driver accepted it).
+        static PS_NONE: AtomicBool = AtomicBool::new(false);
+
+        /// Asks the driver for the mode the upload page's state calls for, if it is not in
+        /// effect yet, and logs the answer. A refusal is logged and tried again on the next
+        /// change or join.
+        fn apply(ctl: &mut WifiController<'static>) {
+            let want = OTA.is_enabled();
+            if want == PS_NONE.load(Ordering::Relaxed) {
+                return;
+            }
+            let mode = if want {
+                PowerSaveMode::None
+            } else {
+                PowerSaveMode::Minimum
+            };
+            match ctl.set_power_saving(mode) {
+                Ok(()) => {
+                    PS_NONE.store(want, Ordering::Relaxed);
+                    info!("wifi: power saving {mode:?} accepted (upload page open: {want})");
+                }
+                Err(e) => warn!("wifi: power saving {mode:?} refused: {e:?}"),
+            }
+        }
+
+        /// Completes once the upload page's state differs from `open`.
+        async fn page_changed(open: bool) {
+            while OTA.is_enabled() == open {
+                Timer::after_millis(250).await;
+            }
+        }
+
+        /// Holds the link as the plain task does (until it drops or the configuration
+        /// changes), switching the power saving with the upload page meanwhile.
+        ///
+        /// The disconnect wait is restarted after each switch: a drop in that instant would
+        /// be seen only at the next one (acceptable for a bench build).
+        pub(super) async fn hold_link(
+            ctl: &mut WifiController<'static>,
+            wgen: u32,
+        ) -> Either<Result<DisconnectedInfo, WifiError>, ()> {
+            loop {
+                apply(ctl);
+                let open = OTA.is_enabled();
+                match select3(
+                    ctl.wait_for_disconnect_async(),
+                    gen_changed(wgen),
+                    page_changed(open),
+                )
+                .await
+                {
+                    Either3::First(r) => return Either::First(r),
+                    Either3::Second(()) => return Either::Second(()),
+                    Either3::Third(()) => {}
+                }
+            }
+        }
+    }
+
     /// The station: joins, holds the link, rejoins (see the module docs).
     #[embassy_executor::task]
     pub(crate) async fn wifi_task(mut ctl: WifiController<'static>, stack: NetStack) -> ! {
@@ -170,8 +243,11 @@ mod hw {
                         info!("wifi: address {}", v4.address);
                     }
                     set_link(true);
-                    let why = match select(ctl.wait_for_disconnect_async(), gen_changed(wgen)).await
-                    {
+                    #[cfg(not(feature = "ota-ps-none"))]
+                    let held = select(ctl.wait_for_disconnect_async(), gen_changed(wgen)).await;
+                    #[cfg(feature = "ota-ps-none")]
+                    let held = ota_ps::hold_link(&mut ctl, wgen).await;
+                    let why = match held {
                         Either::First(r) => {
                             match r {
                                 Ok(info) => warn!("wifi: dropped ({:?})", info.reason),

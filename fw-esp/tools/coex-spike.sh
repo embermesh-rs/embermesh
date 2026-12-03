@@ -6,6 +6,8 @@
 #   coex-spike.sh [--dev-stats] [--release-like] [--slim]
 #                 [--tls-min] [--tls-opt=LEVEL] [--sta-ota] [--crypto-opt=LEVEL]
 #                 [--radio-opt=LEVEL]
+#                 [--ota-timing] [--ota-erase-ahead] [--ota-erase-gap=MS] [--ota-rx=KIB]
+#                 [--wifi-rx=N] [--wifi-dyn-rx=N] [--wifi-ampdu] [--ota-ps-none]
 #
 # Default: verbose logs and the BLE host's logs (the original spike build); --dev-stats adds the
 # 60 s dev-stats line. The PSRAM is always the first heap region (feature `psram`, part of
@@ -29,6 +31,24 @@
 #   --slim             --release-like --tls-min --sta-ota (the opt-levels stay at their defaults
 #                      unless given: they are pending the hardware pairing timing).
 #
+# Station OTA upload stall (bench options; each alone or combined, with --sta-ota):
+#   --ota-timing       log the upload's timing (feature `ota-timing`): socket read waits, sector
+#                      erase and program times, every 64 KiB and at the end; reads over 500 ms
+#                      and erases over 100 ms at once. Needs the verbose logs (not
+#                      --release-like).
+#   --ota-erase-ahead  erase the image's sectors ahead of the data once the image prefix passed
+#                      its check, then only program (feature `ota-erase-ahead`).
+#   --ota-erase-gap=MS the pause between two sectors erased ahead (default 5 ms; 0 is a plain
+#                      yield). Needs --ota-erase-ahead.
+#   --ota-rx=KIB       the upload page's TCP receive buffers, KiB each (4-64; default 4 without
+#                      this option), from the heap (feature `ota-rx`).
+#   --wifi-rx=N        WiFi static RX buffers (default 6; about 1.6 KB of internal RAM each). The
+#                      dynamic RX limit is raised to N if it is below.
+#   --wifi-dyn-rx=N    WiFi dynamic RX buffer limit (default 12).
+#   --wifi-ampdu       A-MPDU RX on (default off).
+#   --ota-ps-none      no modem sleep while the upload page is open (feature `ota-ps-none`;
+#                      logs whether the driver accepts it).
+#
 # Writes fw-esp/out/xiao_esp32s3_companion_coex_spike*.elf (and .bin, the app image xtask would
 # flash; the .bin must fit the smaller OTA slot, ota_1, 1776 KiB) and prints the section sizes.
 # Flash it with
@@ -41,7 +61,9 @@
 set -euo pipefail
 
 usage="usage: coex-spike.sh [--dev-stats] [--release-like] [--slim] [--tls-min] \
-[--tls-opt=LEVEL] [--sta-ota] [--crypto-opt=LEVEL] [--radio-opt=LEVEL]"
+[--tls-opt=LEVEL] [--sta-ota] [--crypto-opt=LEVEL] [--radio-opt=LEVEL] [--ota-timing] \
+[--ota-erase-ahead] [--ota-erase-gap=MS] [--ota-rx=KIB] [--wifi-rx=N] [--wifi-dyn-rx=N] \
+[--wifi-ampdu] [--ota-ps-none]"
 
 die() {
     printf 'coex-spike.sh: %s\n' "$*" >&2
@@ -64,6 +86,14 @@ tls_opt=O2
 sta_ota=0
 crypto_opt=""
 radio_opt=""
+ota_timing=0
+erase_ahead=0
+erase_gap=""
+ota_rx=""
+wifi_rx=""
+wifi_dyn_rx=""
+wifi_ampdu=0
+ps_none=0
 for a in "$@"; do
     case "$a" in
         --dev-stats) stats=1 ;;
@@ -73,6 +103,14 @@ for a in "$@"; do
         --sta-ota) sta_ota=1 ;;
         --crypto-opt=*) crypto_opt="${a#*=}" ;;
         --radio-opt=*) radio_opt="${a#*=}" ;;
+        --ota-timing) ota_timing=1 ;;
+        --ota-erase-ahead) erase_ahead=1 ;;
+        --ota-erase-gap=*) erase_gap="${a#*=}" ;;
+        --ota-rx=*) ota_rx="${a#*=}" ;;
+        --wifi-rx=*) wifi_rx="${a#*=}" ;;
+        --wifi-dyn-rx=*) wifi_dyn_rx="${a#*=}" ;;
+        --wifi-ampdu) wifi_ampdu=1 ;;
+        --ota-ps-none) ps_none=1 ;;
         --slim)
             release=1
             tls_min=1
@@ -128,6 +166,62 @@ if [ "$sta_ota" -eq 1 ]; then
     stem="${stem}_staota"
 fi
 
+# The OTA upload stall options. The numbers reach the firmware as build-time environment
+# variables (checked again there: a bad value stops the build); unset ones are removed so a
+# value left in the caller's environment cannot leak into the image.
+is_num() {
+    case "$1" in
+        '' | *[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+unset EM_OTA_ERASE_GAP_MS EM_OTA_RX_KIB EM_COEX_WIFI_STATIC_RX EM_COEX_WIFI_DYNAMIC_RX \
+    EM_COEX_WIFI_AMPDU_RX
+if [ "$ota_timing" -eq 1 ]; then
+    if [ "$release" -eq 1 ]; then
+        die "--ota-timing logs at info level: not with --release-like or --slim (quiet-logs)"
+    fi
+    feats="$feats,ota-timing"
+    stem="${stem}_otat"
+fi
+if [ "$erase_ahead" -eq 1 ]; then
+    feats="$feats,ota-erase-ahead"
+    stem="${stem}_eah"
+fi
+if [ -n "$erase_gap" ]; then
+    [ "$erase_ahead" -eq 1 ] || die "--ota-erase-gap needs --ota-erase-ahead"
+    is_num "$erase_gap" && [ "$erase_gap" -le 1000 ] || die "bad --ota-erase-gap $erase_gap (0-1000)"
+    export EM_OTA_ERASE_GAP_MS="$erase_gap"
+    stem="${stem}_gap${erase_gap}"
+fi
+if [ -n "$ota_rx" ]; then
+    is_num "$ota_rx" && [ "$ota_rx" -ge 4 ] && [ "$ota_rx" -le 64 ] ||
+        die "bad --ota-rx $ota_rx (4-64 KiB)"
+    feats="$feats,ota-rx"
+    export EM_OTA_RX_KIB="$ota_rx"
+    stem="${stem}_rx${ota_rx}k"
+fi
+if [ -n "$wifi_rx" ]; then
+    is_num "$wifi_rx" && [ "$wifi_rx" -ge 2 ] && [ "$wifi_rx" -le 64 ] ||
+        die "bad --wifi-rx $wifi_rx (2-64)"
+    export EM_COEX_WIFI_STATIC_RX="$wifi_rx"
+    stem="${stem}_wrx${wifi_rx}"
+fi
+if [ -n "$wifi_dyn_rx" ]; then
+    is_num "$wifi_dyn_rx" && [ "$wifi_dyn_rx" -ge 2 ] && [ "$wifi_dyn_rx" -le 128 ] ||
+        die "bad --wifi-dyn-rx $wifi_dyn_rx (2-128)"
+    export EM_COEX_WIFI_DYNAMIC_RX="$wifi_dyn_rx"
+    stem="${stem}_wdrx${wifi_dyn_rx}"
+fi
+if [ "$wifi_ampdu" -eq 1 ]; then
+    export EM_COEX_WIFI_AMPDU_RX=1
+    stem="${stem}_ampdu"
+fi
+if [ "$ps_none" -eq 1 ]; then
+    feats="$feats,ota-ps-none"
+    stem="${stem}_psnone"
+fi
+
 # Per-package opt-levels through `cargo --config` (a profile in the config overrides the one in
 # Cargo.toml).
 config=()
@@ -163,6 +257,12 @@ espflash save-image --chip esp32s3 --flash-size 8mb \
     --partition-table "$fw/partitions/xiao_esp32s3.csv" "$elf" "$out/$stem.bin" >/dev/null
 bytes="$(stat -c %s -- "$out/$stem.bin")"
 printf 'features: %s\n' "$feats"
+for v in EM_OTA_ERASE_GAP_MS EM_OTA_RX_KIB EM_COEX_WIFI_STATIC_RX EM_COEX_WIFI_DYNAMIC_RX \
+    EM_COEX_WIFI_AMPDU_RX; do
+    if [ -n "${!v:-}" ]; then
+        printf 'build env: %s=%s\n' "$v" "${!v}"
+    fi
+done
 if [ -n "$tls_cflags" ]; then
     printf 'MbedTLS C flags: %s\n' "$tls_cflags"
 fi
