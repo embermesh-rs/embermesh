@@ -360,7 +360,7 @@ key, except on a dev build, which accepts unsigned images and says so in the rep
 only on a network you trust, and close it when done. Details, limits and refusals:
 [ota.md](ota.md#observer).
 
-Observer `.ota` files are not published yet, with the observer images. Build one with
+Releases include the XIAO ESP32-S3 observer `.ota`. To update a node built from source, build one with
 `EM_OTA_PUBKEY` set and sign it (see [building.md](building.md#ota-packages)).
 
 ## Move to or from an observer

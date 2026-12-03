@@ -427,9 +427,9 @@ const ESP_OBSERVER_TARGET: u32 = 1280;
 /// Whether the observer images go into the release assets. They passed the hardware tests and a
 /// 24 h soak (the XIAO one; the RAK3112 observer stays dev and test only).
 const OBSERVER_RELEASED: bool = true;
-/// Whether the `*-uplink` repeater and room-server images go into the release assets. They are
-/// built and tested, but not released until they have passed the hardware tests and a 24 h soak.
-const UPLINK_RELEASED: bool = false;
+/// Whether the `*-uplink` repeater and room-server images go into the release assets. They passed
+/// the hardware tests and a 24 h soak (the XIAO ones; the RAK3112 images stay dev and test only).
+const UPLINK_RELEASED: bool = true;
 
 use Board::{HeltecT1, Rak3112, Rak3401, Techo, Xiao, Xiao54, Xiao54Lr2021, XiaoEsp32s3};
 use Role::{
@@ -1050,9 +1050,8 @@ mod tests {
             assert_eq!(i.stem(false), i.bin);
             assert!(!i.dev_only());
         }
-        // Only the XIAO ESP32-S3 images are released, the observer not before
-        // `OBSERVER_RELEASED`, the uplink images not before `UPLINK_RELEASED`; the RAK3112 has
-        // no companion.
+        // Only the XIAO ESP32-S3 images are released, and the observer and uplink images only
+        // while `OBSERVER_RELEASED` and `UPLINK_RELEASED` are set; the RAK3112 has no companion.
         let released: Vec<_> = esp.iter().filter(|i| i.release).map(|i| i.board).collect();
         assert_eq!(
             released.len(),
@@ -1075,8 +1074,8 @@ mod tests {
         assert_eq!((ro.bin, ro.release), ("rak3112_observer", false));
         assert!(xo.target_kib > ESP_TARGET && xo.target_kib == ro.target_kib);
         // The plain rows share the OTA target and the uplink rows the uplink target; the uplink
-        // images are released like the plain ones once `UPLINK_RELEASED`, and each is named for
-        // its plain image.
+        // images are released like the plain ones while `UPLINK_RELEASED` (so the RAK3112's stay
+        // test-only), and each is named for its plain image.
         for (plain, up) in [
             (Role::Repeater, Role::RepeaterUplink),
             (Role::RoomServer, Role::RoomServerUplink),

@@ -242,7 +242,7 @@ plaintext, with the private key.
 On the ESP32-S3 `repeater_uplink` and `room_server_uplink` images (feature `wifi`; the plain `repeater` and `room_server` images have no uplink), the repeater can publish what it hears to MQTT brokers, as
 ZephCore's repeater uplink does: the same `uplink.*` commands and replies, the same credentials
 file (`/repeater/obs_creds`, enabled by bit 0 of its reserved byte), topics and JSON. Changes are
-saved and apply at the next reboot. The images are built and tested, not released yet.
+saved and apply at the next reboot. The XIAO ESP32-S3 images are released.
 Deliberate differences:
 
 1. **The room server has the uplink too.** ZephCore's room server has none. Its status says
@@ -344,7 +344,7 @@ Deliberate differences:
     ZephCore uses, so re-pair the phone (this adds to the bond change above).
   - *RAK3112 images* are for development and test. They are built but not released, and have no
     companion role. Both boards have an observer image (about 1.2 MB) and the `_uplink` repeater
-    and room-server images, also not released.
+    and room-server images; only the XIAO ESP32-S3 ones are released.
 
 ## Tools
 
@@ -396,7 +396,7 @@ you move a node.
 |---|---|
 | Other ESP32-S3 boards | Not supported. Only the XIAO ESP32-S3 (release) and RAK3112 (development and test) have images |
 | ESP32-S3: companion on RAK3112, light sleep, battery reading | Not yet |
-| Observer role (WiFi, MQTT) | ESP32-S3 only; built, not released yet. See [Observer](#observer). `uplink.*` commands: not available |
+| Observer role (WiFi, MQTT) | ESP32-S3 only; released for the XIAO ESP32-S3 (RAK3112 test only). See [Observer](#observer). `uplink.*` commands: not available |
 | Over-the-air updates | See [Over-the-air updates](#over-the-air-updates). Not on the ESP32-S3 sensor and KISS modem or the nRF54L15: `start ota` replies `Err: no OTA in this build - flash over USB` |
 | Bridges (ESP-NOW, RS232) | Planned, low priority |
 | Companion WiFi | Not on any current board |
