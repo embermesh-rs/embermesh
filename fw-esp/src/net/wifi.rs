@@ -64,6 +64,14 @@ pub const fn pause_ms(p: Pause) -> u64 {
 #[cfg(target_os = "none")]
 pub(crate) use hw::wifi_task;
 
+/// Bench feature `wifi-link-stats`: raised to log the link quality at once (the OTA timing
+/// probe does it on a socket read stall).
+#[cfg(all(target_os = "none", feature = "wifi-link-stats"))]
+pub(crate) static PROBE_NOW: embassy_sync::signal::Signal<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    (),
+> = embassy_sync::signal::Signal::new();
+
 #[cfg(target_os = "none")]
 mod hw {
     use em_app::uplink::UPLINK;
@@ -159,6 +167,25 @@ mod hw {
             }
         }
 
+        /// Completes on a page change (`None`) or, with `wifi-link-stats`, on a link-stats
+        /// wake (`Some(reason)`).
+        async fn wake(open: bool) -> Option<&'static str> {
+            #[cfg(feature = "wifi-link-stats")]
+            {
+                match embassy_futures::select::select(page_changed(open), super::stats::tick())
+                    .await
+                {
+                    Either::First(()) => None,
+                    Either::Second(r) => Some(r),
+                }
+            }
+            #[cfg(not(feature = "wifi-link-stats"))]
+            {
+                page_changed(open).await;
+                None
+            }
+        }
+
         /// Holds the link as the plain task does (until it drops or the configuration
         /// changes), switching the power saving with the upload page meanwhile.
         ///
@@ -174,14 +201,88 @@ mod hw {
                 match select3(
                     ctl.wait_for_disconnect_async(),
                     gen_changed(wgen),
-                    page_changed(open),
+                    wake(open),
                 )
                 .await
                 {
                     Either3::First(r) => return Either::First(r),
                     Either3::Second(()) => return Either::Second(()),
-                    Either3::Third(()) => {}
+                    Either3::Third(None) => {}
+                    #[cfg(feature = "wifi-link-stats")]
+                    Either3::Third(Some(reason)) => super::stats::log_link(ctl, reason),
+                    #[cfg(not(feature = "wifi-link-stats"))]
+                    Either3::Third(Some(_)) => {}
                 }
+            }
+        }
+    }
+
+    /// Bench feature `wifi-link-stats`: the link quality in the log.
+    #[cfg(feature = "wifi-link-stats")]
+    mod stats {
+        use embassy_futures::select::{Either, select};
+        #[cfg(not(feature = "ota-ps-none"))]
+        use embassy_futures::select::{Either3, select3};
+        use embassy_time::Timer;
+        #[cfg(not(feature = "ota-ps-none"))]
+        use esp_radio::wifi::WifiError;
+        #[cfg(not(feature = "ota-ps-none"))]
+        use esp_radio::wifi::sta::DisconnectedInfo;
+        use esp_radio::wifi::{SecondaryChannel, WifiController};
+        use log::info;
+
+        #[cfg(not(feature = "ota-ps-none"))]
+        use super::gen_changed;
+        use crate::net::wifi::PROBE_NOW;
+
+        /// The period of the plain log line.
+        const EVERY_MS: u64 = 5_000;
+
+        /// One line: `wifi link: rssi <dBm> ch <primary>[/<secondary>] bssid <aa:..> [reason]`.
+        /// The SSID is never logged. TX power and retry counters are not in the public API.
+        pub(super) fn log_link(ctl: &WifiController<'static>, reason: &str) {
+            match ctl.ap_info() {
+                Ok(ap) => {
+                    let b = ap.bssid;
+                    let sec = match ap.secondary_channel {
+                        SecondaryChannel::None => "",
+                        SecondaryChannel::Above => "/above",
+                        SecondaryChannel::Below => "/below",
+                    };
+                    info!(
+                        "wifi link: rssi {} ch {}{sec} bssid {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} [{reason}]",
+                        ap.signal_strength, ap.channel, b[0], b[1], b[2], b[3], b[4], b[5]
+                    );
+                }
+                Err(e) => info!("wifi link: ap_info failed: {e:?} [{reason}]"),
+            }
+        }
+
+        /// Completes after 5 s ("5s") or when `PROBE_NOW` fires ("stall").
+        pub(super) async fn tick() -> &'static str {
+            match select(Timer::after_millis(EVERY_MS), PROBE_NOW.wait()).await {
+                Either::First(()) => "5s",
+                Either::Second(()) => "stall",
+            }
+        }
+
+        /// Holds the link like `select(wait_for_disconnect_async, gen_changed)`, logging the
+        /// link every 5 s and when `PROBE_NOW` fires. The disconnect wait restarts at each
+        /// wake: a drop in that instant is seen at the next wait.
+        #[cfg(not(feature = "ota-ps-none"))]
+        pub(super) async fn hold_link(
+            ctl: &mut WifiController<'static>,
+            wgen: u32,
+        ) -> Either<Result<DisconnectedInfo, WifiError>, ()> {
+            loop {
+                let reason =
+                    match select3(ctl.wait_for_disconnect_async(), gen_changed(wgen), tick()).await
+                    {
+                        Either3::First(r) => return Either::First(r),
+                        Either3::Second(()) => return Either::Second(()),
+                        Either3::Third(r) => r,
+                    };
+                log_link(ctl, reason);
             }
         }
     }
@@ -243,8 +344,10 @@ mod hw {
                         info!("wifi: address {}", v4.address);
                     }
                     set_link(true);
-                    #[cfg(not(feature = "ota-ps-none"))]
+                    #[cfg(not(any(feature = "ota-ps-none", feature = "wifi-link-stats")))]
                     let held = select(ctl.wait_for_disconnect_async(), gen_changed(wgen)).await;
+                    #[cfg(all(feature = "wifi-link-stats", not(feature = "ota-ps-none")))]
+                    let held = stats::hold_link(&mut ctl, wgen).await;
                     #[cfg(feature = "ota-ps-none")]
                     let held = ota_ps::hold_link(&mut ctl, wgen).await;
                     let why = match held {

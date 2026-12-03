@@ -1054,7 +1054,13 @@ fn start_ble(
 ) -> Option<&'static BleShared> {
     let params: BleParams = ble_params(prefs);
     // `ble_off` keeps BLE silent from boot.
+    #[cfg(not(feature = "coex-ble-off"))]
     BLE.set_enabled(prefs.ble_disabled == 0);
+    #[cfg(feature = "coex-ble-off")]
+    {
+        BLE.set_enabled(false);
+        info!("coex spike: BLE off (bench)");
+    }
     match chip::ble::start(spawner, bt, &BLE, params, model) {
         Ok(()) => Some(&BLE),
         Err(e) => {

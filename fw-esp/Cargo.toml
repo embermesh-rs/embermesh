@@ -208,6 +208,12 @@ ota-rx = ["ota"]
 # Bench only: the WiFi station drops modem sleep (PowerSaveMode::None) while the upload page is
 # open and goes back to Minimum when it closes; logs whether the driver accepted it.
 ota-ps-none = ["wifi-station"]
+# Bench only: log the station's link quality (RSSI, channel, BSSID) every 5 s while the link is
+# held, and at once when `ota-timing` sees a socket read stall (WiFi OTA upload stall research).
+wifi-link-stats = ["wifi-station"]
+# Bench only (coex A/B): BLE starts disabled from boot whatever the prefs say; the controller
+# still starts, so the coex setup is the same.
+coex-ble-off = []
 # Bench only, never in a release image: every boot panics until the fault console runs (the
 # hardware test of the fault console and its `erase`).
 fault-test = []

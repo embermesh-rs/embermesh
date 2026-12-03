@@ -8,6 +8,7 @@
 #                 [--radio-opt=LEVEL]
 #                 [--ota-timing] [--ota-erase-ahead] [--ota-erase-gap=MS] [--ota-rx=KIB]
 #                 [--wifi-rx=N] [--wifi-dyn-rx=N] [--wifi-ampdu] [--ota-ps-none]
+#                 [--wifi-link-stats] [--ble-off]
 #
 # Default: verbose logs and the BLE host's logs (the original spike build); --dev-stats adds the
 # 60 s dev-stats line. The PSRAM is always the first heap region (feature `psram`, part of
@@ -48,6 +49,9 @@
 #   --wifi-ampdu       A-MPDU RX on (default off).
 #   --ota-ps-none      no modem sleep while the upload page is open (feature `ota-ps-none`;
 #                      logs whether the driver accepts it).
+#   --wifi-link-stats  log the station RSSI, channel and BSSID every 5 s and on each socket
+#                      read stall of --ota-timing (feature `wifi-link-stats`; no SSID).
+#   --ble-off          BLE disabled from boot, controller still started (feature `coex-ble-off`).
 #
 # Writes fw-esp/out/xiao_esp32s3_companion_coex_spike*.elf (and .bin, the app image xtask would
 # flash; the .bin must fit the smaller OTA slot, ota_1, 1776 KiB) and prints the section sizes.
@@ -63,7 +67,7 @@ set -euo pipefail
 usage="usage: coex-spike.sh [--dev-stats] [--release-like] [--slim] [--tls-min] \
 [--tls-opt=LEVEL] [--sta-ota] [--crypto-opt=LEVEL] [--radio-opt=LEVEL] [--ota-timing] \
 [--ota-erase-ahead] [--ota-erase-gap=MS] [--ota-rx=KIB] [--wifi-rx=N] [--wifi-dyn-rx=N] \
-[--wifi-ampdu] [--ota-ps-none]"
+[--wifi-ampdu] [--ota-ps-none] [--wifi-link-stats] [--ble-off]"
 
 die() {
     printf 'coex-spike.sh: %s\n' "$*" >&2
@@ -94,6 +98,8 @@ wifi_rx=""
 wifi_dyn_rx=""
 wifi_ampdu=0
 ps_none=0
+link_stats=0
+ble_off=0
 for a in "$@"; do
     case "$a" in
         --dev-stats) stats=1 ;;
@@ -111,6 +117,8 @@ for a in "$@"; do
         --wifi-dyn-rx=*) wifi_dyn_rx="${a#*=}" ;;
         --wifi-ampdu) wifi_ampdu=1 ;;
         --ota-ps-none) ps_none=1 ;;
+        --wifi-link-stats) link_stats=1 ;;
+        --ble-off) ble_off=1 ;;
         --slim)
             release=1
             tls_min=1
@@ -220,6 +228,14 @@ fi
 if [ "$ps_none" -eq 1 ]; then
     feats="$feats,ota-ps-none"
     stem="${stem}_psnone"
+fi
+if [ "$link_stats" -eq 1 ]; then
+    feats="$feats,wifi-link-stats"
+    stem="${stem}_wls"
+fi
+if [ "$ble_off" -eq 1 ]; then
+    feats="$feats,coex-ble-off"
+    stem="${stem}_bleoff"
 fi
 
 # Per-package opt-levels through `cargo --config` (a profile in the config overrides the one in
