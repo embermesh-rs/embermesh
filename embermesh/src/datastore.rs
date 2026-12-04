@@ -23,7 +23,8 @@ use meshcore::identity::LocalIdentity;
 use meshcore::region::{MAX_REGION_ENTRIES, REGION_RECORD_SIZE, REGIONS_HEADER_SIZE, RegionMap};
 
 use crate::prefs::json::{
-    PREFS_JSON_MAX, companion_from_json, companion_to_json, server_from_json, server_to_json,
+    PREFS_JSON_MAX, ServerJson, companion_from_json, companion_to_json, server_from_json,
+    server_to_json,
 };
 use crate::prefs::legacy::{self, LegacyError};
 use crate::prefs::{BuildDefaults, NodePrefs};
@@ -678,7 +679,7 @@ async fn save_prefs<S: Storage>(
     let mut w = SliceWriter::new(&mut buf);
     match kind {
         Kind::Companion => companion_to_json(p, &mut w),
-        Kind::Server => server_to_json(p, &mut w),
+        Kind::Server => server_to_json(p, &mut w, ServerJson { bridge: false }),
     }
     .map_err(|_| StoreError::NoSpace)?;
     let bytes = w.as_bytes();

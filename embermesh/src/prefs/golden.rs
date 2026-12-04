@@ -154,6 +154,6 @@ pub(crate) fn companion_text(p: &NodePrefs) -> String {
 pub(crate) fn server_text(p: &NodePrefs) -> String {
     let mut buf = [0u8; json::PREFS_JSON_MAX];
     let mut w = SliceWriter::new(&mut buf);
-    json::server_to_json(p, &mut w).unwrap();
+    json::server_to_json(p, &mut w, json::ServerJson { bridge: false }).unwrap();
     text(w.as_bytes())
 }

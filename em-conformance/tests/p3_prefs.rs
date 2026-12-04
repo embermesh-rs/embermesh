@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use embermesh::prefs::json::{
-    companion_from_json, companion_to_json, server_from_json, server_to_json,
+    ServerJson, companion_from_json, companion_to_json, server_from_json, server_to_json,
 };
 use embermesh::prefs::{BuildDefaults, NodePrefs};
 use serde_json::Value;
@@ -70,7 +70,7 @@ fn run(role: &str, input: Option<&[u8]>) -> (bool, Vec<u8>) {
     if comp {
         companion_to_json(&p, &mut out).unwrap();
     } else {
-        server_to_json(&p, &mut out).unwrap();
+        server_to_json(&p, &mut out, ServerJson { bridge: false }).unwrap();
     }
     (ok, out.to_vec())
 }

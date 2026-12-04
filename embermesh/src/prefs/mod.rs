@@ -274,7 +274,31 @@ pub struct NodePrefs {
     /// with a fresh random key per `start ota` (1). Servers only; `prefs.json` key `zc.ota_ap`,
     /// written only while it is 1.
     pub ota_ap: u8,
+    /// `bridge.en` (upstream `bridge_enabled`), default 1. Bridge images use it; the others carry
+    /// it only as far as `prefs.json` is concerned (see [`json::ServerJson`]).
+    pub bridge_enabled: u8,
+    /// `bridge.delay` (upstream `bridge_delay`): ms before a bridged packet enters the mesh,
+    /// 0-10000, default 500.
+    pub bridge_delay: u16,
+    /// `bridge.src` (upstream `bridge_pkt_src`): 0 sends from `log_tx`, 1 from `log_rx`.
+    pub bridge_pkt_src: u8,
+    /// `bridge.baud` (upstream `bridge_baud`): 9600-115200, default 115200.
+    pub bridge_baud: u32,
+    /// `bridge.ch` (upstream `bridge_channel`): ESP-NOW channel, 0-14, default 1.
+    pub bridge_channel: u8,
+    /// `bridge.secret` (upstream `bridge_secret`): the ESP-NOW XOR key, at most 15 characters and
+    /// NUL-terminated, default `LVSITANOS`.
+    pub bridge_secret: [u8; 16],
 }
+
+/// Upstream's bridge defaults (`CommonCLI` `NodePrefs` and `initNodePrefs`).
+pub const BRIDGE_DEFAULT_DELAY_MS: u16 = 500;
+/// Upstream's default bridge baud rate.
+pub const BRIDGE_DEFAULT_BAUD: u32 = 115_200;
+/// Upstream's default bridge ESP-NOW channel.
+pub const BRIDGE_DEFAULT_CHANNEL: u8 = 1;
+/// Upstream's default bridge secret.
+pub const BRIDGE_DEFAULT_SECRET: &str = "LVSITANOS";
 
 /// `strcpy` into a zeroed fixed buffer, truncating so the terminator always fits.
 pub fn set_cstr(dst: &mut [u8], s: &str) {
@@ -441,6 +465,12 @@ impl NodePrefs {
         wifi_pwd: [0; 64],
         wifi_enabled: 0,
         ota_ap: 0,
+        bridge_enabled: 0,
+        bridge_delay: 0,
+        bridge_pkt_src: 0,
+        bridge_baud: 0,
+        bridge_channel: 0,
+        bridge_secret: [0; 16],
     };
 
     /// `initNodePrefs()`: every field at ZephCore's default for `build`.
@@ -529,9 +559,16 @@ impl NodePrefs {
             wifi_pwd: [0; 64],
             wifi_enabled: 1,
             ota_ap: 0,
+            bridge_enabled: 1,
+            bridge_delay: BRIDGE_DEFAULT_DELAY_MS,
+            bridge_pkt_src: 0,
+            bridge_baud: BRIDGE_DEFAULT_BAUD,
+            bridge_channel: BRIDGE_DEFAULT_CHANNEL,
+            bridge_secret: [0; 16],
         };
         set_cstr(&mut p.password, build.admin_password);
         set_cstr(&mut p.guest_password, build.guest_password);
+        set_cstr(&mut p.bridge_secret, BRIDGE_DEFAULT_SECRET);
         p
     }
 
@@ -617,6 +654,18 @@ impl NodePrefs {
         self.powersaving_set = 1;
     }
 
+    /// Upstream's `constrain` calls on the bridge fields after a load.
+    fn sanitize_bridge(&mut self) {
+        self.bridge_enabled = self.bridge_enabled.min(1);
+        self.bridge_delay = self.bridge_delay.min(10_000);
+        self.bridge_pkt_src = self.bridge_pkt_src.min(1);
+        self.bridge_baud = self.bridge_baud.clamp(9600, 115_200);
+        self.bridge_channel = self.bridge_channel.min(14);
+        if let Some(last) = self.bridge_secret.last_mut() {
+            *last = 0;
+        }
+    }
+
     /// `sanitizeNodePrefs`: range guards for prefs that came off flash.
     pub fn sanitize(&mut self, build: &BuildDefaults) {
         for s in [
@@ -689,6 +738,7 @@ impl NodePrefs {
         self.wake_on_msg = sane_bool(self.wake_on_msg, 1);
         self.msg_light = sane_bool(self.msg_light, 0);
         self.ota_ap = sane_bool(self.ota_ap, 0);
+        self.sanitize_bridge();
         self.v_contact_enabled = sane_bool(self.v_contact_enabled, 1);
         self.ble_disabled = sane_bool(self.ble_disabled, 0);
 
