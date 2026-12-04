@@ -13,6 +13,13 @@
 //! periodic work runs after the maintenance pass with the trusted clock. The default,
 //! [`NoUplink`], compiles all of that out.
 //!
+//! The bridge is a hook `B` ([`BridgeHook`], see [`crate::bridge`]): the mesh's transmit or
+//! receive log feeds it, what it received is queued into the mesh before each poll, it gets the
+//! `bridge.*` commands first, it starts at boot when enabled, and a bridge build writes the
+//! `bridge` object into `prefs.json`. The platform raises [`MeshEvent::BRIDGE_RX`] when its
+//! transport has a packet, and asks [`RepeaterRole::bridge_keeps_awake`] before power-save sleep.
+//! The default, [`NoBridge`], compiles all of that out.
+//!
 //! Not in this role: mesh time sync, adaptive CAD, auto-shutdown and battery
 //! alert, GPS and the packet log file.
 
@@ -37,6 +44,7 @@ pub use handler::{
 
 use self::handler::JobKind;
 use self::host::Host;
+use crate::bridge::{self, BridgeHook, NoBridge};
 use crate::cli::{self, Role as CliRole};
 use crate::cli_console::{CliConsole, ConsoleInput, begin_reply, finish_reply};
 use crate::datastore::ServerStore;
@@ -71,11 +79,12 @@ const TEMP_RADIO_DELAY_MS: u32 = 2000;
 /// Longest `tempradio` timeout, in minutes (the CLI refuses a longer one).
 const MAX_TEMP_RADIO_MINS: u32 = crate::effects::TEMPRADIO_MAX_MINS;
 
-/// A repeater; `A` is its uplink ([`NoUplink`] for none).
+/// A repeater; `A` is its uplink ([`NoUplink`] for none), `B` its bridge ([`NoBridge`] for none,
+/// a [`Bridge`](crate::bridge::Bridge) over the platform's port otherwise).
 #[derive(Debug)]
-pub struct RepeaterRole<R: Radio, A = NoUplink> {
+pub struct RepeaterRole<R: Radio, A = NoUplink, B = NoBridge> {
     mesh: Mesh<R>,
-    zc: ZcPolicy<RepeaterMesh<A>>,
+    zc: ZcPolicy<RepeaterMesh<A, B>>,
     console: CliConsole,
     wake: Wake,
     last_ms: u32,
@@ -147,9 +156,25 @@ impl<R: Radio, A: UplinkHook> RepeaterRole<R, A> {
     /// [`blank`](RepeaterRole::blank) with an uplink: every byte zero but for what `radio` and
     /// `uplink` hold.
     pub const fn with_uplink(radio: R, uplink: A) -> Self {
+        Self::with_parts(radio, uplink, NoBridge)
+    }
+}
+
+impl<R: Radio, B: BridgeHook> RepeaterRole<R, NoUplink, B> {
+    /// [`blank`](RepeaterRole::blank) with a bridge: every byte zero but for what `radio` and
+    /// `bridge` hold.
+    pub const fn with_bridge(radio: R, bridge: B) -> Self {
+        Self::with_parts(radio, NoUplink, bridge)
+    }
+}
+
+impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
+    /// [`blank`](RepeaterRole::blank) with an uplink and a bridge: every byte zero but for what
+    /// `radio`, `uplink` and `bridge` hold.
+    pub const fn with_parts(radio: R, uplink: A, bridge: B) -> Self {
         Self {
             mesh: Mesh::blank(radio),
-            zc: ZcPolicy::blank(RepeaterMesh::blank(uplink)),
+            zc: ZcPolicy::blank(RepeaterMesh::blank(uplink, bridge)),
             console: CliConsole::new(),
             wake: Wake::Now,
             last_ms: 0,
@@ -174,7 +199,7 @@ impl<R: Radio, A: UplinkHook> RepeaterRole<R, A> {
     }
 
     /// The mesh handler (ACL, neighbours, regions, timers).
-    pub fn handler(&self) -> &RepeaterMesh<A> {
+    pub fn handler(&self) -> &RepeaterMesh<A, B> {
         self.zc.inner()
     }
 
@@ -188,6 +213,22 @@ impl<R: Radio, A: UplinkHook> RepeaterRole<R, A> {
         &mut self.zc.inner_mut().uplink
     }
 
+    /// The bridge.
+    pub fn bridge(&self) -> &B {
+        &self.zc.inner().bridge
+    }
+
+    /// The bridge, mutably.
+    pub fn bridge_mut(&mut self) -> &mut B {
+        &mut self.zc.inner_mut().bridge
+    }
+
+    /// Whether the node must stay out of power-save sleep for its bridge: true while a bridge
+    /// link runs (upstream's `hasPendingWork`). Always false without a bridge.
+    pub fn bridge_keeps_awake(&self) -> bool {
+        B::KIND.is_some() && self.zc.inner().bridge.running()
+    }
+
     /// The mesh.
     pub fn mesh(&self) -> &Mesh<R> {
         &self.mesh
@@ -199,7 +240,7 @@ impl<R: Radio, A: UplinkHook> RepeaterRole<R, A> {
     }
 
     /// The policy wrapper (contention tracker and handler).
-    pub fn policy(&self) -> &ZcPolicy<RepeaterMesh<A>> {
+    pub fn policy(&self) -> &ZcPolicy<RepeaterMesh<A, B>> {
         &self.zc
     }
 
@@ -213,6 +254,13 @@ impl<R: Radio, A: UplinkHook> RepeaterRole<R, A> {
     }
 
     fn poll(&mut self, sys: &mut Sys<'_>) {
+        if B::KIND.is_some() {
+            // What came over the bridge enters the mesh before this poll (upstream runs
+            // `bridge.loop()` before `Mesh::loop()`).
+            let now = sys.env.ms.millis();
+            let h = self.zc.inner_mut();
+            h.bridge.poll_inbound(&mut self.mesh, &h.prefs, now);
+        }
         if A::PRESENT {
             // The time of the frames this poll receives.
             let now = sys.env.rtc.now();
@@ -324,7 +372,10 @@ impl<R: Radio, A: UplinkHook> RepeaterRole<R, A> {
                 }
                 ConsoleInput::Line(mut line) => {
                     let uptime = self.uptime_secs();
-                    let fx = match self.uplink_command(&line, 0, &mut reply, sys) {
+                    let fx = match self
+                        .bridge_command(&line, &mut reply)
+                        .or_else(|| self.uplink_command(&line, 0, &mut reply, sys))
+                    {
                         Some(fx) => fx,
                         None => {
                             let mut host = Host::new(&mut self.mesh, &mut self.zc, sys, uptime, 0);
@@ -339,6 +390,18 @@ impl<R: Radio, A: UplinkHook> RepeaterRole<R, A> {
             finish_reply(&mut *sys.console, &reply);
             wipe(reply);
         }
+    }
+
+    /// Offers a command to the bridge first (`bridge.*`, see [`crate::bridge`]).
+    fn bridge_command<const N: usize>(
+        &mut self,
+        cmd: &[u8],
+        reply: &mut String<N>,
+    ) -> Option<Effects> {
+        B::KIND?;
+        let h = self.zc.inner_mut();
+        let loading = h.regions.load.is_active();
+        bridge::command(&mut h.bridge, loading, cmd, &mut h.prefs, reply)
     }
 
     /// Offers a command to the uplink first (see [`server_uplink::command`]).
@@ -495,7 +558,10 @@ impl<R: Radio, A: UplinkHook> RepeaterRole<R, A> {
                     let uptime = self.uptime_secs();
                     // Timestamp 0 would run as a local command; a remote one never is.
                     let ts = job.ts.max(1);
-                    let fx = match self.uplink_command(&job.data, ts, &mut reply, sys) {
+                    let fx = match self
+                        .bridge_command(&job.data, &mut reply)
+                        .or_else(|| self.uplink_command(&job.data, ts, &mut reply, sys))
+                    {
                         Some(fx) => fx,
                         None => {
                             let mut host = Host::new(&mut self.mesh, &mut self.zc, sys, uptime, ts);
@@ -518,7 +584,7 @@ impl<R: Radio, A: UplinkHook> RepeaterRole<R, A> {
     }
 }
 
-impl<R: Radio, A: UplinkHook, S: Storage> BootInPlace<S> for RepeaterRole<R, A> {
+impl<R: Radio, A: UplinkHook, B: BridgeHook, S: Storage> BootInPlace<S> for RepeaterRole<R, A, B> {
     /// See [`RepeaterRole::boot`]. On an error the role is left half-filled and must not be run.
     async fn boot_in_place(
         &mut self,
@@ -527,7 +593,7 @@ impl<R: Radio, A: UplinkHook, S: Storage> BootInPlace<S> for RepeaterRole<R, A> 
         sys: &mut Sys<'_>,
         id_rng: &mut dyn CryptoRng,
     ) -> Result<BootReport, StoreError> {
-        let mut store = ServerStore::new(&mut *storage, cfg.build);
+        let mut store = ServerStore::new(&mut *storage, cfg.build).with_json::<B>();
         let (id, source) = boot_server_identity(&mut store, &mut *id_rng).await?;
 
         let mut caps = cfg.cli_caps;
@@ -573,6 +639,11 @@ impl<R: Radio, A: UplinkHook, S: Storage> BootInPlace<S> for RepeaterRole<R, A> 
         self.zc.contention_mut().set_backoff_multiplier(bm);
         self.publish_tx_gate(sys);
         self.mesh.start(id, now);
+        if B::KIND.is_some() {
+            // Upstream starts the bridge in `begin()` when it is enabled.
+            let h = self.zc.inner_mut();
+            h.bridge.apply(&h.prefs);
+        }
         self.wake = Wake::Now;
         self.last_ms = now;
         self.uptime_ms = 0;
@@ -597,7 +668,7 @@ impl<R: Radio, A: UplinkHook, S: Storage> BootInPlace<S> for RepeaterRole<R, A> 
     }
 }
 
-impl<R: Radio, A: UplinkHook> RoleInfo for RepeaterRole<R, A> {
+impl<R: Radio, A: UplinkHook, B: BridgeHook> RoleInfo for RepeaterRole<R, A, B> {
     const KIND: RoleKind = RoleKind::Repeater;
     fn identity(&self) -> &Identity {
         self.mesh.self_id().identity()
@@ -607,7 +678,7 @@ impl<R: Radio, A: UplinkHook> RoleInfo for RepeaterRole<R, A> {
     }
 }
 
-impl<R: Radio, A: UplinkHook> Role for RepeaterRole<R, A> {
+impl<R: Radio, A: UplinkHook, B: BridgeHook> Role for RepeaterRole<R, A, B> {
     fn on_event(&mut self, _ev: MeshEvent, sys: &mut Sys<'_>) -> Effects {
         let now = sys.env.ms.millis();
         self.tick_uptime(now);
@@ -702,9 +773,10 @@ impl<R: Radio, A: UplinkHook> Role for RepeaterRole<R, A> {
     }
 }
 
-impl<R: Radio, A: UplinkHook, S: Storage> Persist<S> for RepeaterRole<R, A> {
+impl<R: Radio, A: UplinkHook, B: BridgeHook, S: Storage> Persist<S> for RepeaterRole<R, A, B> {
     async fn save(&mut self, mask: SaveMask, storage: &mut S) -> Result<(), SaveFailed> {
-        let mut store = ServerStore::new(&mut *storage, self.zc.inner().caps().build);
+        let mut store =
+            ServerStore::new(&mut *storage, self.zc.inner().caps().build).with_json::<B>();
         let mut failed = SaveMask::NONE;
         let mut first: Option<StoreError> = None;
         let h = self.zc.inner();

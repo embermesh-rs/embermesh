@@ -239,6 +239,21 @@ pub struct ServerJson {
     pub bridge: bool,
 }
 
+/// Picks the [`ServerJson`] a store writes at compile time, so a build without a bridge carries
+/// none of the choice.
+pub trait ServerJsonOpts {
+    /// The options.
+    const OPTS: ServerJson;
+}
+
+/// ZephCore's `prefs.json`: no `bridge{}` object.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlainJson;
+
+impl ServerJsonOpts for PlainJson {
+    const OPTS: ServerJson = ServerJson { bridge: false };
+}
+
 /// The server root object (repeater, room server). `saving` says the schema writes the file
 /// (it reads it otherwise); `bridge` adds the `bridge{}` object when saving (it is always read).
 struct Server<'a> {

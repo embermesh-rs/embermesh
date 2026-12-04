@@ -2209,3 +2209,7 @@ fn failed_datagrams_are_throttled_per_source_hash_and_counted() {
     // The real client is held until the window ends too.
     assert!(!answered(&mut w, &c, 300));
 }
+
+/// The repeater with a bridge.
+#[path = "tests_bridge.rs"]
+mod bridged;

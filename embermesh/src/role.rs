@@ -34,7 +34,10 @@ impl MeshEvent {
     pub const TIMER: Self = Self(1 << 3);
     /// Reserved for GPS.
     pub const GPS: Self = Self(1 << 4);
-    // Bit 5 (TX_DRAIN) is folded into TIMER; bit 6 is free.
+    // Bit 5 (TX_DRAIN) is folded into TIMER.
+    /// The repeater's bridge transport has a packet (bit 6, unused in ZephCore since
+    /// `MESH_EVENT_RTC_SAVE` was removed).
+    pub const BRIDGE_RX: Self = Self(1 << 6);
     /// Number of the first role-private bit.
     pub const ROLE_BASE: u8 = 7;
 
@@ -575,6 +578,21 @@ mod tests {
         assert_eq!(e.bits(), 1 | 8 | (1 << 9));
         assert!(MeshEvent::NONE.is_empty() && !e.is_empty());
         assert!(MeshEvent::default().is_empty());
+    }
+
+    #[test]
+    fn bridge_rx_has_a_bit_of_its_own() {
+        assert_eq!(MeshEvent::BRIDGE_RX.bits(), 0x40);
+        let fixed = [
+            MeshEvent::LORA_RX,
+            MeshEvent::TX_DONE,
+            MeshEvent::LINK_RX,
+            MeshEvent::TIMER,
+            MeshEvent::GPS,
+        ];
+        let all = fixed.iter().fold(0, |a, e| a | e.bits());
+        assert_eq!(all & MeshEvent::BRIDGE_RX.bits(), 0);
+        assert!(MeshEvent::BRIDGE_RX.bits() < MeshEvent::role(0).bits());
     }
 
     #[test]

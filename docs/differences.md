@@ -315,6 +315,29 @@ Deliberate differences:
     the main broker's switch lives in `/repeater/uplink_brokers`, which ZephCore ignores, so after
     a move back to ZephCore the main broker is used again.
 
+## Repeater bridges
+
+ZephCore has no bridges; MeshCore's repeater has an RS232 and an ESP-NOW bridge. EmberMesh follows
+MeshCore's frames, settings and `bridge.*` replies, in separate repeater bridge images, with these
+differences:
+
+1. **Images without a bridge answer as ZephCore**: `get bridge.type` replies `??: bridge.type`
+   and `set bridge.delay 5` replies `unknown config: bridge.delay 5`. MeshCore without a bridge
+   answers `get bridge.type` with `> none`.
+2. **An empty ESP-NOW secret means no XOR.** `set bridge.secret ` (nothing after the space) is
+   accepted, as in MeshCore, where the next ESP-NOW packet then divides by zero and crashes the
+   node.
+3. **A packet over 246 bytes is not sent over ESP-NOW.** It is dropped; MeshCore writes it past
+   the end of its 246-byte buffer.
+4. **Injection keeps two pool packets free.** A packet from the bridge is dropped while fewer
+   than 2 packets of the mesh pool are free, so a flood over the bridge cannot starve the radio
+   and the node's own traffic. MeshCore takes the last free packet. A packet dropped this way is
+   not remembered, so it can come in again later.
+5. **The secret ends at its first NUL byte**, as MeshCore's `strlen` reads it: a secret in
+   `prefs.json` with an escaped NUL (`\u0000`) is cut there. `set bridge.secret` keeps the first
+   15 bytes, as MeshCore, and clears the rest of the field (MeshCore leaves the old bytes after
+   the terminator); `get bridge.secret` shows it up to the last whole UTF-8 character.
+
 ## Boards
 
 - **RAK3401 + RAK13302 1 W**: the SX126x RX register patch for the SKY66122 front end is not

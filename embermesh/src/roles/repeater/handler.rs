@@ -9,6 +9,9 @@
 //!
 //! Every received frame goes to the uplink hook `A` (raw, then decoded), as ZephCore's
 //! `logRxRaw` and `logRx` feed its MQTT uplink. [`NoUplink`] makes both calls nothing.
+//!
+//! The bridge hook `B` gets every frame sent (`logTx`) and received (`logRx`) and sends those
+//! from the source `bridge.source` selects. [`NoBridge`] makes both calls nothing.
 
 use heapless::{Deque, Vec};
 use meshcore::acl::{
@@ -35,6 +38,7 @@ use meshcore::txt::{
 };
 use zeroize::Zeroize;
 
+use crate::bridge::{BridgeHook, BridgeSrc, NoBridge};
 use crate::cli::{CliCaps, Neighbor, RegionState};
 use crate::effects::{ModemConfig, SaveMask};
 use crate::ext::contention::flood_jitter_max_ms;
@@ -117,9 +121,9 @@ impl Drop for Job {
     }
 }
 
-/// The repeater's mesh handler; `A` is the uplink it feeds.
+/// The repeater's mesh handler; `A` is the uplink it feeds, `B` the bridge.
 #[derive(Debug)]
-pub struct RepeaterMesh<A = NoUplink> {
+pub struct RepeaterMesh<A = NoUplink, B = NoBridge> {
     pub(crate) prefs: NodePrefs,
     /// Set by [`init`](Self::init); a [`Slot`] because `CliCaps` has niches.
     caps: Slot<CliCaps>,
@@ -171,18 +175,20 @@ pub struct RepeaterMesh<A = NoUplink> {
     pub(crate) timesync: MeshTimeSync,
     /// The uplink: every received frame is offered to it.
     pub(crate) uplink: A,
+    /// The bridge: the packets sent or received are offered to it.
+    pub(crate) bridge: B,
 }
 
-impl<A> ZcConfigSource for RepeaterMesh<A> {
+impl<A, B> ZcConfigSource for RepeaterMesh<A, B> {
     fn zc_config(&self) -> ZcPolicyConfig {
         ZcPolicyConfig::from_prefs(&self.prefs, None)
     }
 }
 
-impl<A: UplinkHook> RepeaterMesh<A> {
-    /// A handler of which every byte is zero (but for what `uplink` holds), so a role holding
-    /// it can live in `.bss`. Not usable until [`init`](Self::init) has run.
-    pub(crate) const fn blank(uplink: A) -> Self {
+impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
+    /// A handler of which every byte is zero (but for what `uplink` and `bridge` hold), so a
+    /// role holding it can live in `.bss`. Not usable until [`init`](Self::init) has run.
+    pub(crate) const fn blank(uplink: A, bridge: B) -> Self {
         Self {
             prefs: NodePrefs::BLANK,
             caps: Slot::Empty,
@@ -225,6 +231,7 @@ impl<A: UplinkHook> RepeaterMesh<A> {
             pending_radio: None,
             timesync: MeshTimeSync::new(false),
             uplink,
+            bridge,
         }
     }
 
@@ -769,7 +776,9 @@ impl<A: UplinkHook> RepeaterMesh<A> {
                         n
                     }
                     _ => {
-                        reply[8] = if self.prefs.disable_fwd != 0 { 0x80 } else { 0 };
+                        // The features byte: the bridge type, and 0x80 while forwarding is off.
+                        reply[8] =
+                            B::FEATURE_BITS | if self.prefs.disable_fwd != 0 { 0x80 } else { 0 };
                         9
                     }
                 }
@@ -1191,7 +1200,7 @@ impl<A: UplinkHook> RepeaterMesh<A> {
     }
 }
 
-impl<A: UplinkHook> MeshHandler for RepeaterMesh<A> {
+impl<A: UplinkHook, B: BridgeHook> MeshHandler for RepeaterMesh<A, B> {
     fn allow_packet_forward(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) -> bool {
         if self.prefs.disable_fwd != 0 {
             return false;
@@ -1399,7 +1408,13 @@ impl<A: UplinkHook> MeshHandler for RepeaterMesh<A> {
     /// `logRx`: the uplink publishes the frame (`publishUplinkPacket`), stamped with the wall
     /// clock the role handed it before the poll.
     fn log_rx(&mut self, p: &Packet, _len: usize, score: f32) {
+        self.bridge.on_mesh_packet(p, BridgeSrc::Rx, &self.prefs);
         let epoch = self.uplink.rx_clock();
         self.uplink.on_rx(p, score, epoch);
+    }
+
+    /// `logTx`: the bridge sends what the radio sent, when `bridge.source` is `logTx`.
+    fn log_tx(&mut self, p: &Packet, _len: usize) {
+        self.bridge.on_mesh_packet(p, BridgeSrc::Tx, &self.prefs);
     }
 }
