@@ -285,17 +285,17 @@ pub struct NodePrefs {
     pub flood_advert_gap: u16,
     /// Servers: floods accepted per minute from one source key (0 off). `zc.f_rate`.
     pub flood_rate: u8,
-    /// `bridge.en` (upstream `bridge_enabled`), default 1. Bridge images use it; the others carry
+    /// `bridge.enabled` (upstream `bridge_enabled`), default 1. Bridge images use it; the others carry
     /// it only as far as `prefs.json` is concerned (see [`json::ServerJson`]).
     pub bridge_enabled: u8,
     /// `bridge.delay` (upstream `bridge_delay`): ms before a bridged packet enters the mesh,
     /// 0-10000, default 500.
     pub bridge_delay: u16,
-    /// `bridge.src` (upstream `bridge_pkt_src`): 0 sends from `log_tx`, 1 from `log_rx`.
+    /// `bridge.source` (upstream `bridge_pkt_src`): 0 sends from `log_tx`, 1 from `log_rx`.
     pub bridge_pkt_src: u8,
     /// `bridge.baud` (upstream `bridge_baud`): 9600-115200, default 115200.
     pub bridge_baud: u32,
-    /// `bridge.ch` (upstream `bridge_channel`): ESP-NOW channel, 0-14, default 1.
+    /// `bridge.channel` (upstream `bridge_channel`): ESP-NOW channel, 0-14, default 1.
     pub bridge_channel: u8,
     /// `bridge.secret` (upstream `bridge_secret`): the ESP-NOW XOR key, at most 15 characters and
     /// NUL-terminated, default `LVSITANOS`.
