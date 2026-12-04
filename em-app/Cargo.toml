@@ -25,6 +25,8 @@ ble-dfu = ["ble"]
 # dev-dependencies below.)
 # Transport-agnostic wired link over embedded-io-async (UART behind a USB bridge).
 serial = []
+# P11 bridges: the firmware channels and the RS-232 transport task (em_app::bridge).
+bridge = []
 # Also route logs to USB in a companion text session.
 usb-log = ["usb"]
 # Debug only: a second CDC ACM interface streaming the text trace of the trace module.
