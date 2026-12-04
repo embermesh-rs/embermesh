@@ -271,6 +271,10 @@ mod hw {
             error!("ota ap: WiFi init failed: {e:?}");
             StartError::RadioInit
         })?;
+        // `new` has started the driver (station mode) and set esp-radio's 5 dBm; raise it. The
+        // `set_config` below changes the mode, which restarts the driver, so it is applied
+        // again after that.
+        crate::net::apply_max_tx_power(&mut controller, true);
         // The configuration holds a copy of the passphrase. esp-radio's `Password` has no
         // zeroize, so it is dropped right after use; the driver keeps its own copy for the run
         // (as with the observer's station PSK).
@@ -285,6 +289,7 @@ mod hw {
             error!("ota ap: access point refused: {e:?}");
             return Err(StartError::Wifi);
         }
+        crate::net::apply_max_tx_power(&mut controller, false);
         let iface = Interface::try_access_point().ok_or(StartError::Wifi)?;
         // From the heap: the OTA mode only (see `controller_config`).
         let resources: &'static mut StackResources<SOCKETS> =

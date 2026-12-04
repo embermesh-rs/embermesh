@@ -75,6 +75,49 @@ impl core::fmt::Display for StartError {
 
 impl core::error::Error for StartError {}
 
+/// The WiFi maximum TX power, in 0.25 dBm units (range 8 to 84, 2 to 20 dBm), applied to the
+/// station and to the OTA hotspot.
+///
+/// esp-radio 1.0.0-beta.1 sets 20 (5 dBm) inside `WifiController::new`, about 15 dB below
+/// ESP-IDF's own default (about 20 dBm). With that, an access point hears the node at -80 to
+/// -84 dBm where other firmware on the same board is heard at -54 dBm, so the uplink and the
+/// upload page lose frames and links. We raise it. esp-radio warns that values above about 65
+/// (16 dBm) have been reported to cause authentication failures on some hardware (weak
+/// antennas, "Connection failures on boards with a weak antenna" in its WiFi docs): if a board
+/// cannot join, lower this. 78 is 19.5 dBm.
+///
+/// Bench builds override it with the build environment variable `EM_WIFI_TX_POWER` (8 to 84,
+/// see `tools/coex-spike.sh --wifi-tx-power`); a value out of range stops the build.
+pub const WIFI_TX_POWER: i8 = crate::pure::build_num::env_num(
+    option_env!("EM_WIFI_TX_POWER"),
+    78,
+    WIFI_TX_POWER_MIN,
+    WIFI_TX_POWER_MAX,
+) as i8;
+
+/// The lowest TX power esp-radio accepts (0.25 dBm units).
+pub const WIFI_TX_POWER_MIN: u32 = 8;
+/// The highest TX power esp-radio accepts (0.25 dBm units).
+pub const WIFI_TX_POWER_MAX: u32 = 84;
+
+/// Sets [`WIFI_TX_POWER`] on a started WiFi driver. A refusal is logged and the WiFi start goes
+/// on. `log_ok` logs the success too (the boot line); a repeat after a reconfiguration passes
+/// `false`. There is no read-back: `esp_wifi_get_max_tx_power` is not in esp-radio's public API.
+/// The lines are `info!`/`warn!`, so `quiet-logs` (`log/release_max_level_off`) drops them.
+#[cfg(all(target_os = "none", feature = "net"))]
+pub(crate) fn apply_max_tx_power(ctl: &mut esp_radio::wifi::WifiController<'_>, log_ok: bool) {
+    match ctl.set_max_tx_power(WIFI_TX_POWER) {
+        Ok(()) if log_ok => log::info!(
+            "wifi: max TX power set to {} ({}.{:02} dBm)",
+            WIFI_TX_POWER,
+            WIFI_TX_POWER / 4,
+            (WIFI_TX_POWER % 4) * 25
+        ),
+        Ok(()) => {}
+        Err(e) => log::warn!("wifi: max TX power {WIFI_TX_POWER} refused: {e:?}"),
+    }
+}
+
 /// The stack handle type the submodules share.
 #[cfg(target_os = "none")]
 pub(crate) type NetStack = embassy_net::Stack<'static>;
@@ -581,6 +624,9 @@ mod hw {
         controller
             .set_power_saving(PowerSaveMode::Minimum)
             .map_err(|_| StartError::Wifi)?;
+        // `new` has started the driver (it applies the initial station configuration, which
+        // the power setting needs) and set esp-radio's 5 dBm; raise it.
+        super::apply_max_tx_power(&mut controller, true);
         let station = Interface::try_station().ok_or(StartError::Wifi)?;
         let resources = RESOURCES
             .try_init(StackResources::new())

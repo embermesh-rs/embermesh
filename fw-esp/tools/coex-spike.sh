@@ -8,7 +8,7 @@
 #                 [--radio-opt=LEVEL]
 #                 [--ota-timing] [--ota-erase-ahead] [--ota-erase-gap=MS] [--ota-rx=KIB]
 #                 [--wifi-rx=N] [--wifi-dyn-rx=N] [--wifi-ampdu] [--ota-ps-none]
-#                 [--wifi-link-stats] [--ble-off]
+#                 [--wifi-link-stats] [--ble-off] [--wifi-tx-power=N]
 #
 # Default: verbose logs and the BLE host's logs (the original spike build); --dev-stats adds the
 # 60 s dev-stats line. The PSRAM is always the first heap region (feature `psram`, part of
@@ -51,6 +51,9 @@
 #                      logs whether the driver accepts it).
 #   --wifi-link-stats  log the station RSSI, channel and BSSID every 5 s and on each socket
 #                      read stall of --ota-timing (feature `wifi-link-stats`; no SSID).
+#   --wifi-tx-power=N  WiFi max TX power, 8-84 in 0.25 dBm units (build env EM_WIFI_TX_POWER;
+#                      78 = 19.5 dBm; unset uses WIFI_TX_POWER in src/net/mod.rs). Above about
+#                      65 some boards fail to authenticate.
 #   --ble-off          BLE disabled from boot, controller still started (feature `coex-ble-off`).
 #
 # Writes fw-esp/out/xiao_esp32s3_companion_coex_spike*.elf (and .bin, the app image xtask would
@@ -67,7 +70,7 @@ set -euo pipefail
 usage="usage: coex-spike.sh [--dev-stats] [--release-like] [--slim] [--tls-min] \
 [--tls-opt=LEVEL] [--sta-ota] [--crypto-opt=LEVEL] [--radio-opt=LEVEL] [--ota-timing] \
 [--ota-erase-ahead] [--ota-erase-gap=MS] [--ota-rx=KIB] [--wifi-rx=N] [--wifi-dyn-rx=N] \
-[--wifi-ampdu] [--ota-ps-none] [--wifi-link-stats] [--ble-off]"
+[--wifi-ampdu] [--ota-ps-none] [--wifi-link-stats] [--ble-off] [--wifi-tx-power=N]"
 
 die() {
     printf 'coex-spike.sh: %s\n' "$*" >&2
@@ -96,6 +99,7 @@ erase_gap=""
 ota_rx=""
 wifi_rx=""
 wifi_dyn_rx=""
+wifi_tx_power=""
 wifi_ampdu=0
 ps_none=0
 link_stats=0
@@ -118,6 +122,7 @@ for a in "$@"; do
         --wifi-ampdu) wifi_ampdu=1 ;;
         --ota-ps-none) ps_none=1 ;;
         --wifi-link-stats) link_stats=1 ;;
+        --wifi-tx-power=*) wifi_tx_power="${a#*=}" ;;
         --ble-off) ble_off=1 ;;
         --slim)
             release=1
@@ -184,7 +189,7 @@ is_num() {
     esac
 }
 unset EM_OTA_ERASE_GAP_MS EM_OTA_RX_KIB EM_COEX_WIFI_STATIC_RX EM_COEX_WIFI_DYNAMIC_RX \
-    EM_COEX_WIFI_AMPDU_RX
+    EM_COEX_WIFI_AMPDU_RX EM_WIFI_TX_POWER
 if [ "$ota_timing" -eq 1 ]; then
     if [ "$release" -eq 1 ]; then
         die "--ota-timing logs at info level: not with --release-like or --slim (quiet-logs)"
@@ -220,6 +225,12 @@ if [ -n "$wifi_dyn_rx" ]; then
         die "bad --wifi-dyn-rx $wifi_dyn_rx (2-128)"
     export EM_COEX_WIFI_DYNAMIC_RX="$wifi_dyn_rx"
     stem="${stem}_wdrx${wifi_dyn_rx}"
+fi
+if [ -n "$wifi_tx_power" ]; then
+    is_num "$wifi_tx_power" && [ "$wifi_tx_power" -ge 8 ] && [ "$wifi_tx_power" -le 84 ] ||
+        die "bad --wifi-tx-power $wifi_tx_power (8-84)"
+    export EM_WIFI_TX_POWER="$wifi_tx_power"
+    stem="${stem}_tx${wifi_tx_power}"
 fi
 if [ "$wifi_ampdu" -eq 1 ]; then
     export EM_COEX_WIFI_AMPDU_RX=1
@@ -274,7 +285,7 @@ espflash save-image --chip esp32s3 --flash-size 8mb \
 bytes="$(stat -c %s -- "$out/$stem.bin")"
 printf 'features: %s\n' "$feats"
 for v in EM_OTA_ERASE_GAP_MS EM_OTA_RX_KIB EM_COEX_WIFI_STATIC_RX EM_COEX_WIFI_DYNAMIC_RX \
-    EM_COEX_WIFI_AMPDU_RX; do
+    EM_COEX_WIFI_AMPDU_RX EM_WIFI_TX_POWER; do
     if [ -n "${!v:-}" ]; then
         printf 'build env: %s=%s\n' "$v" "${!v}"
     fi
