@@ -13,6 +13,7 @@
 //! | LEDs (active low) | red P0.26 = `lora-tx-led`, blue P0.06 = `led0`, green P0.30 off |
 //! | user button | P0.02 (wakes from System OFF) |
 //! | QSPI P25Q16H | SCK P0.21, CSN P0.25, IO0..3 = P0.20, P0.24, P0.22, P0.23 |
+//! | UART (`uart0`: D6 TX, D7 RX) | P1.11 TX, P1.12 RX: the RS-232 bridge (feature `rs232-bridge`) |
 
 use em_radio::{LoraChipKind, LoraHwCaps, Tcxo};
 use embassy_nrf::gpio::{Level, Output, OutputDrive};
@@ -140,6 +141,18 @@ impl BoardDef for XiaoNrf52840 {
             // RAK3401: the RAK12500 GPS (WisBlock slot) would be built here as a `GpsHw`.
             #[cfg(feature = "gps")]
             gps: None,
+            // D6 = P1.11 (TX), D7 = P1.12 (RX), the XIAO's UART pins.
+            #[cfg(all(feature = "rs232-bridge", feature = "nrf52840"))]
+            bridge_uart: Some(crate::chip::bridge_uart::BridgeUartHw {
+                uarte: p.UARTE0,
+                timer: p.TIMER1,
+                ppi_a: p.PPI_CH0,
+                ppi_b: p.PPI_CH1,
+                ppi_group: p.PPI_GROUP0,
+                tx: p.P1_11.into(),
+                rx: p.P1_12.into(),
+                rx_raw: (1, 12),
+            }),
         };
         (
             board,

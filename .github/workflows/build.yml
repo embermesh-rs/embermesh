@@ -105,6 +105,11 @@ jobs:
               test -s "$f" || { echo "::error::missing $f"; exit 1; }
             done
           done
+          # The RS-232 bridge repeaters (built, not released: BRIDGE_RELEASED in xtask/src/table.rs).
+          for board in xiao_nrf52840 rak3401_1w; do
+            f="fw-nrf/out/${board}_repeater_bridge_rs232.uf2"
+            test -s "$f" || { echo "::error::missing $f"; exit 1; }
+          done
           for role in repeater companion room_server sensor kiss; do
             for ext in elf hex; do
               test -s "fw-nrf/out/xiao_nrf54l15_${role}.${ext}" || { echo "::error::missing xiao_nrf54l15_${role}.${ext}"; exit 1; }
@@ -116,13 +121,13 @@ jobs:
         if: ${{ inputs.esp }}
         run: |
           set -euo pipefail
-          for role in repeater companion room_server repeater_uplink room_server_uplink sensor kiss observer; do
+          for role in repeater companion room_server repeater_uplink room_server_uplink repeater_bridge_rs232 repeater_bridge_espnow sensor kiss observer; do
             for ext in bin elf; do
               test -s "fw-esp/out/xiao_esp32s3_${role}.${ext}" || { echo "::error::missing xiao_esp32s3_${role}.${ext}"; exit 1; }
             done
             test -s "fw-esp/out/xiao_esp32s3_${role}-merged.bin" || { echo "::error::missing xiao_esp32s3_${role}-merged.bin"; exit 1; }
           done
-          for role in repeater room_server repeater_uplink room_server_uplink sensor kiss observer; do
+          for role in repeater room_server repeater_uplink room_server_uplink repeater_bridge_rs232 repeater_bridge_espnow sensor kiss observer; do
             for ext in bin elf; do
               test -s "fw-esp/out/rak3112_${role}.${ext}" || { echo "::error::missing rak3112_${role}.${ext}"; exit 1; }
             done

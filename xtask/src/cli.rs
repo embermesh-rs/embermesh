@@ -25,8 +25,8 @@ usage: cargo xtask <command>
 boards: xiao-nrf52840 (xiao), heltec-t1 (t1), rak3401-1w (rak), lilygo-techo (techo),
         xiao-nrf54l15 (xiao54), ablabs-xiao-nrf54l15-lr2021 (xiao54lr), xiao-esp32s3 (xiaos3),
         rak3112
-roles:  companion repeater room-server repeater-uplink room-server-uplink sensor kiss observer
-        maint bringup p256-selftest
+roles:  companion repeater room-server repeater-uplink room-server-uplink repeater-bridge-rs232
+        repeater-bridge-espnow sensor kiss observer maint bringup p256-selftest
 (room-uplink is a short name of room-server-uplink)
 
 build writes fw-nrf/out/<bin>.{elf,bin,uf2} (nRF52840) or <bin>.{elf,hex} (nRF54L15), and

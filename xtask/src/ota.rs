@@ -32,12 +32,14 @@ use crate::table::{self, Chip, Image, Role};
 use crate::{Error, Result};
 
 /// Roles whose ESP32-S3 images take OTA updates, and so get a `.ota` package.
-pub const OTA_ROLES: [Role; 6] = [
+pub const OTA_ROLES: [Role; 8] = [
     Role::Companion,
     Role::Repeater,
     Role::RoomServer,
     Role::RepeaterUplink,
     Role::RoomServerUplink,
+    Role::RepeaterBridgeRs232,
+    Role::RepeaterBridgeEspnow,
     Role::Observer,
 ];
 /// The build variable with the OTA public key (64 hex digits) the `fw-esp` build embeds.
@@ -59,9 +61,10 @@ pub fn gets_ota(img: &Image) -> bool {
 }
 
 /// The board and role names a package for `img` carries, as the firmware defines them
-/// (`embermesh::ota_image`); `None` for a board or role without OTA packages. The `*-uplink`
-/// images carry the role of the plain image (`repeater`, `room-server`): the device compares the
-/// role it runs, so the plain and the uplink image of a role replace each other over the air.
+/// (`embermesh::ota_image`); `None` for a board or role without OTA packages. The `*-uplink` and
+/// `repeater-bridge-*` images carry the role of the plain image (`repeater`, `room-server`): the
+/// device compares the role it runs, so the plain, uplink and bridge images of a role replace
+/// each other over the air.
 pub fn package_names(img: &Image) -> Option<(&'static str, &'static str)> {
     use embermesh::role::RoleKind;
     let board = match img.board {
@@ -76,12 +79,14 @@ pub fn package_names(img: &Image) -> Option<(&'static str, &'static str)> {
         Role::Sensor => RoleKind::Sensor,
         Role::Kiss => RoleKind::KissModem,
         Role::Observer => RoleKind::Observer,
-        // `base` never returns an uplink role.
+        // `base` never returns an uplink or bridge role.
         Role::Maint
         | Role::Bringup
         | Role::P256Selftest
         | Role::RepeaterUplink
-        | Role::RoomServerUplink => return None,
+        | Role::RoomServerUplink
+        | Role::RepeaterBridgeRs232
+        | Role::RepeaterBridgeEspnow => return None,
     };
     Some((board, ota_image::role_name(kind)))
 }
@@ -997,6 +1002,16 @@ mod tests {
         use embermesh::role::RoleKind;
         for (plain, up, kind) in [
             (Role::Repeater, Role::RepeaterUplink, RoleKind::Repeater),
+            (
+                Role::Repeater,
+                Role::RepeaterBridgeRs232,
+                RoleKind::Repeater,
+            ),
+            (
+                Role::Repeater,
+                Role::RepeaterBridgeEspnow,
+                RoleKind::Repeater,
+            ),
             (
                 Role::RoomServer,
                 Role::RoomServerUplink,

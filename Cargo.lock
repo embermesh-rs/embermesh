@@ -486,6 +486,7 @@ dependencies = [
 name = "em-host"
 version = "0.1.0"
 dependencies = [
+ "em-app",
  "em-radio",
  "ember-meshcore",
  "embermesh",

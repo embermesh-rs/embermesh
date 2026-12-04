@@ -14,3 +14,8 @@ embermesh = { path = "../embermesh", features = ["ram", "testkit"] }
 meshcore = { package = "ember-meshcore", path = "../../ember-meshcore/meshcore" }
 em-radio = { path = "../em-radio" }
 
+[dev-dependencies]
+# The zero-sized bridge ports of the firmware, for the blank-role test. This also builds em-app
+# with `bridge` in `cargo test --workspace`, so its bridge tests run there.
+em-app = { path = "../em-app", features = ["bridge"] }
+

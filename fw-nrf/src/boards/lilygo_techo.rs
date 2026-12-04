@@ -240,6 +240,9 @@ impl BoardDef for LilygoTecho {
             display,
             #[cfg(feature = "gps")]
             gps,
+            // No free UART pins: UARTE0 is the GPS.
+            #[cfg(all(feature = "rs232-bridge", feature = "nrf52840"))]
+            bridge_uart: None,
         };
         (
             board,

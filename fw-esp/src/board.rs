@@ -132,6 +132,9 @@ pub struct BoardParts {
     pub wake: Option<AnyPin<'static>>,
     /// Rails and other pins held at a fixed level. Only here to stay driven.
     pub parked: Parked,
+    /// The RS-232 bridge's UART (feature `rs232-bridge`).
+    #[cfg(feature = "rs232-bridge")]
+    pub bridge_uart: crate::bridge::uart::BridgeUartHw,
 }
 
 impl core::fmt::Debug for BoardParts {

@@ -39,6 +39,12 @@ compile_error!(
 compile_error!("feature `uart-companion` needs the nRF54L15 (the nRF52 companion is on USB)");
 #[cfg(all(feature = "nrf52840", feature = "lr2021"))]
 compile_error!("feature `lr2021` needs the nRF54L15 (no nRF52840 board carries an LR2021 yet)");
+#[cfg(all(feature = "nrf54l15", feature = "rs232-bridge"))]
+compile_error!(
+    "feature `rs232-bridge` needs the nRF52840 (on the XIAO nRF54L15, D6 and D7 are on port P2, which only the LoRa SPI's SERIAL00 reaches)"
+);
+#[cfg(all(feature = "gps", feature = "rs232-bridge"))]
+compile_error!("features `gps` and `rs232-bridge` do not go together: both use UARTE0");
 #[cfg(all(feature = "nrf52840", feature = "rtt"))]
 compile_error!("feature `rtt` needs the nRF54L15 (the nRF52 images log over USB)");
 

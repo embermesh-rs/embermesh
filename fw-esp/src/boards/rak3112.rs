@@ -9,6 +9,7 @@
 //! | TX LED | 46, active high |
 //! | VEXT_EN | 14, parked low (the WisBlock sensor rail stays off) |
 //! | battery | GPIO1 / ADC1: not measured (ADC1 is held by the entropy source) |
+//! | RS-232 bridge (UART1) | TX 43, RX 44 (the chip's UART0 pins, the WisBlock UART); feature `rs232-bridge` |
 //!
 //! No user button, so no deep-sleep wake source: a power-off sleeps until reset.
 
@@ -84,7 +85,13 @@ impl BoardDef for Rak3112 {
                 radio: Some(radio),
             },
             wake: None,
-            parked,
+            parked, // The RS-232 bridge: UART1 on the WisBlock UART: GPIO43 (TX), GPIO44 (RX).
+            #[cfg(feature = "rs232-bridge")]
+            bridge_uart: crate::bridge::uart::BridgeUartHw {
+                uart: p.UART1,
+                tx: p.GPIO43.into(),
+                rx: p.GPIO44.into(),
+            },
         };
         (board, chip_parts!(p))
     }

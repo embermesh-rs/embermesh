@@ -10,6 +10,7 @@
 //! | RF switch RXEN | 38, active high (TX side: DIO2) |
 //! | user button | 21, active low, pulled up (an RTC GPIO: wakes from deep sleep) |
 //! | LED | none: the user LED shares GPIO21 with the button, so ZephCore deletes `led0` |
+//! | RS-232 bridge (UART1) | TX 43 (D6), RX 44 (D7); feature `rs232-bridge` |
 //!
 //! The SX1262 runs a 1.8 V TCXO on DIO3 (10 ms start-up) and its DC-DC regulator.
 
@@ -83,7 +84,13 @@ impl BoardDef for XiaoEsp32s3 {
                 radio: None,
             },
             wake: Some(p.GPIO21.into()),
-            parked: Vec::new(),
+            parked: Vec::new(), // The RS-232 bridge: UART1 on D6 = GPIO43 (TX), D7 = GPIO44 (RX).
+            #[cfg(feature = "rs232-bridge")]
+            bridge_uart: crate::bridge::uart::BridgeUartHw {
+                uart: p.UART1,
+                tx: p.GPIO43.into(),
+                rx: p.GPIO44.into(),
+            },
         };
         (board, chip_parts!(p))
     }
