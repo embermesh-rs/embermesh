@@ -85,6 +85,8 @@ jobs:
         working-directory: embermesh
     steps:
       - name: The release public key is set
+        # Runs before the checkout, so not in the job's default embermesh/ directory.
+        working-directory: .
         run: |
           if ! [[ "$EM_OTA_PUBKEY" =~ ^[0-9a-fA-F]{64}$ ]]; then
             echo "::error::the variable EM_OTA_PUBKEY is empty or not 64 hex digits: no release without the OTA public key (see the comment at the top of release.yml)"
