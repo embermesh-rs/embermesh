@@ -10,6 +10,7 @@ use meshcore::rng::CryptoRng;
 use crate::datastore::{IdentityLoad, PrefsLoad, ServerStore};
 use crate::effects::ModemConfig;
 use crate::link::Console;
+use crate::prefs::json::ServerJsonOpts;
 use crate::prefs::{NodePrefs, cstr_bytes, set_cstr};
 use crate::radio_ctl::RadioCtl;
 use crate::role::IdentitySource;
@@ -47,8 +48,8 @@ pub(crate) fn generate_with(
 /// # Errors
 ///
 /// A [`StoreError`] on a device error, or on a stuck random source.
-pub(crate) async fn boot_server_identity<S: Storage>(
-    store: &mut ServerStore<&mut S>,
+pub(crate) async fn boot_server_identity<S: Storage, J: ServerJsonOpts>(
+    store: &mut ServerStore<&mut S, J>,
     id_rng: &mut dyn CryptoRng,
 ) -> Result<(LocalIdentity, IdentitySource), StoreError> {
     Ok(match store.load_identity().await? {
@@ -88,8 +89,8 @@ pub(crate) fn warn_default_password(prefs: &NodePrefs, console: &mut dyn Console
 
 /// Resolves the transmit guard after the prefs loaded (see [`crate::tx_guard`]) and, on a node
 /// that is not configured, prints the boot warning.
-pub(crate) async fn boot_tx_guard<S: Storage>(
-    store: &mut ServerStore<&mut S>,
+pub(crate) async fn boot_tx_guard<S: Storage, J: ServerJsonOpts>(
+    store: &mut ServerStore<&mut S, J>,
     load: &PrefsLoad,
     guard: &mut TxGuard,
     console: &mut dyn Console,
@@ -120,8 +121,8 @@ pub(crate) fn publish_tx_gate(
 }
 
 /// Removes the `radio_unset` marker after the prefs holding the new preset were saved.
-pub(crate) async fn clear_stale_marker<S: Storage>(
-    store: &mut ServerStore<&mut S>,
+pub(crate) async fn clear_stale_marker<S: Storage, J: ServerJsonOpts>(
+    store: &mut ServerStore<&mut S, J>,
     guard: &mut TxGuard,
 ) {
     if guard.marker_stale() && store.clear_radio_unset().await.is_ok() {
@@ -136,8 +137,8 @@ pub(crate) async fn clear_stale_marker<S: Storage>(
 /// # Errors
 ///
 /// A [`StoreError`] on a device error.
-pub(crate) async fn boot_server_prefs<S: Storage>(
-    store: &mut ServerStore<&mut S>,
+pub(crate) async fn boot_server_prefs<S: Storage, J: ServerJsonOpts>(
+    store: &mut ServerStore<&mut S, J>,
     prefs: &mut NodePrefs,
     name_prefix: &str,
     id: &Identity,
