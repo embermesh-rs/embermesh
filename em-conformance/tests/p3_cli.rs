@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use embermesh::cli::{
     CliCaps, CliHost, CoreStats, Neighbor, OtaStart, PacketStats, RadioStats, RegionState,
 };
-use embermesh::prefs::json::server_to_json;
+use embermesh::prefs::json::{ServerJson, server_to_json};
 use embermesh::prefs::{BuildDefaults, NodePrefs};
 use meshcore::acl::ClientAcl;
 use meshcore::identity::LocalIdentity;
@@ -365,7 +365,7 @@ fn cli_vectors() {
             let mut reply = heapless::String::<512>::new();
             let fx = embermesh::cli::handle(&cmd, ts, &mut reply, &mut h);
             let mut prefs: heapless::Vec<u8, 4096> = heapless::Vec::new();
-            server_to_json(&h.prefs, &mut prefs).unwrap();
+            server_to_json(&h.prefs, &mut prefs, ServerJson { bridge: false }).unwrap();
             for (field, exp, act) in [
                 ("reply", txt(&want["reply"]), reply.as_str().to_string()),
                 ("console", txt(&want["console"]), h.console.clone()),

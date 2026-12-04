@@ -235,13 +235,41 @@ impl ConfigSchema for Power<'_> {
     }
 }
 
-/// The server root object (repeater, room server). The flag says the schema writes the file
-/// (it reads it otherwise).
-struct Server<'a>(&'a mut NodePrefs, bool);
+/// `bridge{}` (upstream's `BridgePrefs`).
+struct Bridge<'a>(&'a mut NodePrefs);
+
+impl ConfigSchema for Bridge<'_> {
+    fn structure(&mut self, v: &mut dyn ConfigVisitor) {
+        let p = &mut *self.0;
+        v.def_u8("en", &mut p.bridge_enabled);
+        v.def_u16("delay", &mut p.bridge_delay);
+        v.def_u8("src", &mut p.bridge_pkt_src);
+        v.def_u32("baud", &mut p.bridge_baud);
+        v.def_u8("ch", &mut p.bridge_channel);
+        v.def_str("secret", &mut p.bridge_secret);
+    }
+}
+
+/// Options for [`server_to_json`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ServerJson {
+    /// Write upstream's `bridge{}` object after `radio{}`. Only bridge images set it. Every
+    /// image reads the object, but an image without a bridge drops it on its next save, so a
+    /// file that moves to one loses its bridge settings.
+    pub bridge: bool,
+}
+
+/// The server root object (repeater, room server). `saving` says the schema writes the file
+/// (it reads it otherwise); `bridge` adds the `bridge{}` object when saving (it is always read).
+struct Server<'a> {
+    p: &'a mut NodePrefs,
+    saving: bool,
+    bridge: bool,
+}
 
 impl ConfigSchema for Server<'_> {
     fn structure(&mut self, v: &mut dyn ConfigVisitor) {
-        let p = &mut *self.0;
+        let p = &mut *self.p;
         v.def_str("name", &mut p.node_name);
         v.def_str("pass", &mut p.password);
         v.def_str("guest", &mut p.guest_password);
@@ -251,11 +279,14 @@ impl ConfigSchema for Server<'_> {
         v.def_f64("lat", &mut p.node_lat);
         v.def_f64("lon", &mut p.node_lon);
         v.def_object("radio", &mut Radio(&mut *p));
+        if !self.saving || self.bridge {
+            v.def_object("bridge", &mut Bridge(&mut *p));
+        }
         v.def_object("gps", &mut Gps(&mut *p));
         v.def_object("repeat", &mut Repeat(&mut *p));
         v.def_object("room", &mut Room(&mut *p));
         v.def_object("power", &mut Power(&mut *p));
-        v.def_object("zc", &mut Zc(&mut *p, ZcKind::Server, self.1));
+        v.def_object("zc", &mut Zc(&mut *p, ZcKind::Server, self.saving));
     }
 }
 
@@ -282,15 +313,26 @@ pub fn companion_to_json<W: ConfigWrite + ?Sized>(
 
 /// Writes the server (repeater / room server) `prefs.json` for `p` (`serverPrefsToJson`).
 ///
+/// With `opts.bridge` false the bytes are ZephCore's; with it true the `bridge{}` object follows
+/// `radio{}`.
+///
 /// # Errors
 ///
 /// [`ConfigError::Write`] if the sink refuses a write.
 pub fn server_to_json<W: ConfigWrite + ?Sized>(
     p: &NodePrefs,
     w: &mut W,
+    opts: ServerJson,
 ) -> Result<(), ConfigError> {
     let mut copy = p.clone();
-    config::save(&mut Server(&mut copy, true), w)
+    config::save(
+        &mut Server {
+            p: &mut copy,
+            saving: true,
+            bridge: opts.bridge,
+        },
+        w,
+    )
 }
 
 /// Loads a companion `prefs.json` over `p` (`companionPrefsFromJson`).
@@ -342,7 +384,14 @@ pub fn server_from_json(
     let mut t = p.clone();
     t.gps_enabled_set = 0;
     t.powersaving_set = 0;
-    config::load(&mut Server(&mut t, false), &mut data)?;
+    config::load(
+        &mut Server {
+            p: &mut t,
+            saving: false,
+            bridge: true,
+        },
+        &mut data,
+    )?;
     if t.gps_enabled_set == 0 {
         t.gps_enabled = 1;
         t.gps_enabled_set = 1;
@@ -357,6 +406,7 @@ pub fn server_from_json(
 #[cfg(test)]
 mod tests {
     use std::format;
+    use meshcore::config::SliceWriter;
     use std::string::String;
 
     use super::*;
@@ -883,6 +933,132 @@ mod tests {
         for text in [companion_text(&p), server_text(&p)] {
             assert!(text.len() + 256 < PREFS_JSON_MAX, "{} bytes", text.len());
         }
+    }
+
+    /// The server text with the `bridge{}` object.
+    fn bridge_text(p: &NodePrefs) -> String {
+        let mut buf = [0u8; PREFS_JSON_MAX];
+        let mut w = SliceWriter::new(&mut buf);
+        server_to_json(p, &mut w, ServerJson { bridge: true }).unwrap();
+        String::from_utf8(w.as_bytes().to_vec()).unwrap()
+    }
+
+    const BRIDGE_DEFAULT_OBJ: &str =
+        "bridge:{en:1,delay:500,src:0,baud:115200,ch:1,secret:\"LVSITANOS\"},";
+
+    #[test]
+    fn bridge_defaults_are_upstreams() {
+        let p = NodePrefs::repeater(&build());
+        assert_eq!(
+            (p.bridge_enabled, p.bridge_delay, p.bridge_pkt_src),
+            (1, 500, 0)
+        );
+        assert_eq!((p.bridge_baud, p.bridge_channel), (115_200, 1));
+        assert_eq!(cstr_bytes(&p.bridge_secret), b"LVSITANOS");
+        assert_eq!(p.bridge_secret[15], 0);
+    }
+
+    #[test]
+    fn bridge_object_follows_radio_and_only_when_asked() {
+        let p = NodePrefs::repeater(&build());
+        let plain = server_text(&p);
+        assert!(!plain.contains("bridge"), "non-bridge bytes are ZephCore's");
+        assert_eq!(plain, golden::REPEATER_DEFAULT);
+        let with = bridge_text(&p);
+        let at = with.find("multi_ack:0},").unwrap() + "multi_ack:0},".len();
+        assert_eq!(&with[at..at + BRIDGE_DEFAULT_OBJ.len()], BRIDGE_DEFAULT_OBJ);
+        assert_eq!(with.replace(BRIDGE_DEFAULT_OBJ, ""), plain);
+    }
+
+    #[test]
+    fn bridge_roundtrip() {
+        let mut p = NodePrefs::repeater(&build());
+        p.bridge_enabled = 0;
+        p.bridge_delay = 1234;
+        p.bridge_pkt_src = 1;
+        p.bridge_baud = 38_400;
+        p.bridge_channel = 11;
+        set_cstr(&mut p.bridge_secret, "a\"b\\c");
+        let text = bridge_text(&p);
+        let mut q = NodePrefs::repeater(&build());
+        load_server(&mut q, &text).unwrap();
+        assert_eq!(bridge_text(&q), text);
+        assert_eq!(
+            (q.bridge_enabled, q.bridge_delay, q.bridge_pkt_src),
+            (0, 1234, 1)
+        );
+        assert_eq!((q.bridge_baud, q.bridge_channel), (38_400, 11));
+        assert_eq!(cstr_bytes(&q.bridge_secret), b"a\"b\\c");
+    }
+
+    #[test]
+    fn bridge_object_in_upstream_layout_loads() {
+        // Upstream's key order and spacing-free layout, with the object right after radio.
+        let text = "{name:\"U\",radio:{freq:869.5250,bw:125.0000,sf:9,cr:5,tx:14},\
+            bridge:{en:0,delay:250,src:1,baud:9600,ch:14,secret:\"abc\"},gps:{en:1}}";
+        let mut p = NodePrefs::repeater(&build());
+        load_server(&mut p, text).unwrap();
+        assert_eq!(
+            (p.bridge_enabled, p.bridge_delay, p.bridge_pkt_src),
+            (0, 250, 1)
+        );
+        assert_eq!((p.bridge_baud, p.bridge_channel), (9600, 14));
+        assert_eq!(cstr_bytes(&p.bridge_secret), b"abc");
+    }
+
+    #[test]
+    fn bridge_absent_keeps_defaults_and_partial_keeps_rest() {
+        let mut p = NodePrefs::repeater(&build());
+        load_server(&mut p, "{name:\"x\"}").unwrap();
+        assert_eq!(
+            bridge_text(&p),
+            bridge_text(&NodePrefs::repeater(&build())).replace("\"Repeater\"", "\"x\"")
+        );
+        load_server(&mut p, "{bridge:{delay:7}}").unwrap();
+        assert_eq!(
+            (p.bridge_delay, p.bridge_baud, p.bridge_channel),
+            (7, 115_200, 1)
+        );
+    }
+
+    #[test]
+    fn bridge_values_are_clamped_on_load() {
+        let mut p = NodePrefs::repeater(&build());
+        load_server(
+            &mut p,
+            "{bridge:{en:7,delay:65535,src:9,baud:300,ch:200,secret:\"0123456789ABCDEFGHIJ\"}}",
+        )
+        .unwrap();
+        assert_eq!(
+            (p.bridge_enabled, p.bridge_delay, p.bridge_pkt_src),
+            (1, 10_000, 1)
+        );
+        assert_eq!((p.bridge_baud, p.bridge_channel), (9600, 14));
+        assert_eq!(cstr_bytes(&p.bridge_secret), b"0123456789ABCDE");
+        assert_eq!(p.bridge_secret[15], 0);
+        load_server(&mut p, "{bridge:{baud:4000000,delay:0,ch:0}}").unwrap();
+        assert_eq!(
+            (p.bridge_baud, p.bridge_delay, p.bridge_channel),
+            (115_200, 0, 0)
+        );
+    }
+
+    #[test]
+    fn non_bridge_save_drops_the_object_but_keeps_loading_it() {
+        let mut p = NodePrefs::repeater(&build());
+        load_server(&mut p, "{bridge:{delay:9,secret:\"zz\"}}").unwrap();
+        assert_eq!(p.bridge_delay, 9);
+        assert!(!server_text(&p).contains("bridge"));
+    }
+
+    #[test]
+    fn bridge_object_fits_the_size_bound() {
+        let mut p = sample();
+        p.bridge_secret = [b'"'; 16];
+        p.bridge_secret[15] = 0;
+        p.bridge_delay = 10_000;
+        p.bridge_baud = 115_200;
+        assert!(bridge_text(&p).len() + 256 < PREFS_JSON_MAX);
     }
 
     #[test]
