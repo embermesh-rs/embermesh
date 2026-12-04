@@ -104,16 +104,19 @@ This builds every shipped image, one `cargo build --release` per image, and writ
 |---|---|---|
 | nRF52840 | `<name>.elf`, `<name>.bin`, `<name>.uf2`, `<name>-ota.zip` | Copy the `.uf2` to the bootloader drive. The `-ota.zip` is for BLE DFU ([ota.md](ota.md#nrf52840-boards-ble-dfu)) |
 | nRF54L15 | `<name>.elf`, `<name>.hex` (no UF2) | `cargo xtask flash` (or `tools/nrf54-flash.sh`) over SWD |
-| ESP32-S3 | `<name>.elf`, `<name>.bin`, `<name>-merged.bin`, in `fw-esp/out/`; also `<name>.ota` for the companion, repeater, room server, their `_uplink` images and the observer | `cargo xtask flash` over USB. The `.ota` is for [OTA updates](ota.md#esp32-s3-boards-wifi-hotspot) |
+| ESP32-S3 | `<name>.elf`, `<name>.bin`, `<name>-merged.bin`, in `fw-esp/out/`; also `<name>.ota` for the companion, repeater, room server, their `_uplink` images, the bridge repeaters and the observer | `cargo xtask flash` over USB. The `.ota` is for [OTA updates](ota.md#esp32-s3-boards-wifi-hotspot) |
 
-nRF52840 images (17):
+nRF52840 images (19):
 
 | Board | Images | App base |
 |---|---|---|
-| Seeed XIAO nRF52840 | `xiao_nrf52840_{repeater,companion,room_server,sensor,kiss}` | `0x27000` |
+| Seeed XIAO nRF52840 | `xiao_nrf52840_{repeater,companion,room_server,sensor,kiss}`, `xiao_nrf52840_repeater_bridge_rs232` | `0x27000` |
 | Heltec Mesh Node T1 | `heltec_t1_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
 | LilyGo T-Echo | `lilygo_techo_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
-| RAK3401 + RAK13302 1 W | `rak3401_1w_{repeater,companion}` | `0x26000` |
+| RAK3401 + RAK13302 1 W | `rak3401_1w_{repeater,companion}`, `rak3401_1w_repeater_bridge_rs232` | `0x26000` |
+
+The `repeater_bridge_rs232` images are the repeater with an RS232 bridge: see
+[bridges.md](bridges.md). They are built but not released.
 
 nRF54L15 images (7, plus a `-dev` copy of each): `xiao_nrf54l15_{repeater,companion,room_server,sensor,kiss}` and, for the
 AB Labs XIAO LR2021 carrier (`xiao54lr`, feature `lr2021`), `ablabs_xiao_nrf54l15_lr2021_{companion,repeater}`. The carrier's
@@ -122,12 +125,17 @@ The app starts at address 0. Do not flash the `-dev` copies on a node you use: t
 `uart-companion`, `debug-awake`, `rtt` and `hang-test` (the `hang` and `panic` console commands), and the
 companion keeps its log records at the DEBUG level, for hardware testing (log over RTT: [`rtt.md`](rtt.md)).
 
-ESP32-S3 images (15, built last):
+ESP32-S3 images (19, built last):
 
 | Board | Images | Status |
 |---|---|---|
-| Seeed XIAO ESP32-S3 + Wio-SX1262 (8 MB) | `xiao_esp32s3_{companion,repeater,room_server,sensor,kiss}`, `xiao_esp32s3_{repeater,room_server}_uplink`, `xiao_esp32s3_observer` | The release board. The observer and the `_uplink` images are released. |
-| RAK3112 (the ESP32-S3 module on the RAK3312 core, 16 MB) | `rak3112_{repeater,room_server,sensor,kiss}`, `rak3112_{repeater,room_server}_uplink`, `rak3112_observer` | Development and test only. Built, never released, until it has been soaked. No companion image. |
+| Seeed XIAO ESP32-S3 + Wio-SX1262 (8 MB) | `xiao_esp32s3_{companion,repeater,room_server,sensor,kiss}`, `xiao_esp32s3_{repeater,room_server}_uplink`, `xiao_esp32s3_observer`, `xiao_esp32s3_repeater_bridge_{rs232,espnow}` | The release board. The observer and the `_uplink` images are released. The bridge images are built, not released yet. |
+| RAK3112 (the ESP32-S3 module on the RAK3312 core, 16 MB) | `rak3112_{repeater,room_server,sensor,kiss}`, `rak3112_{repeater,room_server}_uplink`, `rak3112_observer`, `rak3112_repeater_bridge_{rs232,espnow}` | Development and test only. Built, never released, until it has been soaked. No companion image. |
+
+The `repeater_bridge_rs232` and `repeater_bridge_espnow` images are the repeater with a bridge to a
+second repeater: see [bridges.md](bridges.md). They are the node role `repeater`, so an OTA moves a
+node between them and the plain repeater. Their warn targets are 872 KiB (RS232) and 880 KiB
+(ESP-NOW). The release keeps them out of its assets (`BRIDGE_RELEASED` in `xtask/src/table.rs`).
 
 The `repeater` and `room_server` images carry WiFi OTA only (about 830 KiB, warn target 872 KiB). The
 `repeater_uplink` and `room_server_uplink` images are the same roles with the MQTT broker uplink
@@ -159,7 +167,8 @@ either slot. It is measured on the `.bin`. The targets:
 | Images | Warn target |
 |---|---|
 | companion | 1204 KiB |
-| repeater, room server | 872 KiB |
+| repeater, room server, RS232 bridge repeater | 872 KiB |
+| ESP-NOW bridge repeater | 880 KiB |
 | sensor, KISS | 436 KiB |
 | observer | 1280 KiB |
 
@@ -183,8 +192,9 @@ nRF52840 (below `0x14A000` on nRF54L15).
 | `cargo xtask ota-keygen <dir>` | Make an OTA signing key in `<dir>` and print its public key. |
 
 Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `rak3401-1w` (`rak`), `lilygo-techo` (`techo`),
-`xiao-nrf54l15` (`xiao54`), `ablabs-xiao-nrf54l15-lr2021` (`xiao54lr`), `xiao-esp32s3` (`xiaos3`), `rak3112`. Roles: `companion`, `repeater`, `room-server`, `sensor`, `kiss`, `observer` and the uplink images `repeater-uplink` and `room-server-uplink` (short name `room-uplink`) (ESP32-S3 boards only), and the
-debug-only `bringup` and `p256-selftest`.
+`xiao-nrf54l15` (`xiao54`), `ablabs-xiao-nrf54l15-lr2021` (`xiao54lr`), `xiao-esp32s3` (`xiaos3`), `rak3112`. Roles: `companion`, `repeater`, `room-server`, `sensor`, `kiss`, `observer` and the uplink images `repeater-uplink` and `room-server-uplink` (short name `room-uplink`) (ESP32-S3 boards only), the bridge repeaters
+`repeater-bridge-rs232` (XIAO nRF52840, RAK3401, both ESP32-S3 boards) and `repeater-bridge-espnow`
+(ESP32-S3 boards only), and the debug-only `bringup` and `p256-selftest`.
 
 `flash` on an nRF52840 board finds the board by its USB serial (under `/dev/serial/by-id`), does the
 1200-baud touch, waits for its UF2 drive (`/dev/disk/by-id/usb-Adafruit_nRF_UF2_<SERIAL>-0:0`), checks
@@ -261,7 +271,7 @@ It warns when an image goes over its target, and CI fails on any `WARN` line.
 | Role | Flash target | Free RAM before the stack |
 |---|---|---|
 | companion | 560 KiB (600 KiB for `heltec_t1_companion` and `lilygo_techo_companion`) | at least 16 KiB |
-| repeater | 450 KiB | at least 64 KiB |
+| repeater (also the RS232 bridge repeater) | 450 KiB | at least 64 KiB |
 | room server, sensor | 360 KiB | at least 64 KiB |
 | KISS | 240 KiB | at least 64 KiB |
 
@@ -298,6 +308,7 @@ other shipped roles); nothing else adds features. To change what an image carrie
 | `uart-companion` | nRF54L15 only: the companion also answers on the UART. | `-dev` images only |
 | `debug-awake` | A power-off ends in an awake loop so a probe can attach. | `-dev` images only |
 | `rtt` | nRF54L15 only: mirrors the log and the panic cause to RTT. | `-dev` images only |
+| `rs232-bridge` | The repeater's RS232 bridge on the board's UART (uses UARTE0, so not with `gps`). | `repeater_bridge_rs232` images (XIAO nRF52840, RAK3401) |
 | `p256-selftest` | On-target P-256 known-answer test image. | never |
 | `dev-stats` | Log stack high-water and free RAM periodically. | never |
 | `hfxo-always-held` | Hold the high-frequency crystal for the whole run (fallback). | never |
@@ -322,6 +333,8 @@ The nRF52-only features (`display`, `epd`, `gps`, `button-debug`, `off-after-unp
 | `radio-test` | Needed by the `radio_test_esp` bin, which also needs `EM_TEST_RADIO` (the test channel, which you supply). | never |
 | `wifi` | The broker uplink: the WiFi station, TCP/IP stack, SNTP, TLS and the PSRAM heap. Implies `ota`. On the repeater and room server the uplink stays off until `uplink.enable on`. | observer, `repeater_uplink`, `room_server_uplink` |
 | `ota` | WiFi OTA updates: the hotspot, the upload page, the signed-package checks and the slot writer. | companion, repeater, room server, and every image with `wifi` |
+| `rs232-bridge` | The repeater's RS232 bridge on UART1. Never with `wifi`. | `repeater_bridge_rs232` images |
+| `espnow-bridge` | The repeater's ESP-NOW bridge. Implies `ota`. Never with `wifi`. | `repeater_bridge_espnow` images |
 
 `dev-stats` and `fault-test` are bench features. `cargo xtask` never sets them, and the build
 refuses an ELF that holds the `fault-test` text. Dev-only bins `bringup_esp`, `chiptest_esp` and

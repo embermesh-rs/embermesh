@@ -17,7 +17,9 @@ upgraded in place and keeps its identity, contacts and settings, and can be put 
 Roles: **companion** (phone app over BLE or USB), **repeater**, **room server**, **sensor**,
 **KISS modem**, and on the ESP32-S3 boards the **observer** (hears the mesh and publishes each
 packet as JSON to an MQTT broker over WiFi; ZephCore-compatible; released for the XIAO ESP32-S3; see
-[docs/observer.md](docs/observer.md)).
+[docs/observer.md](docs/observer.md)). Separate **bridge repeater** images join two repeaters over
+a serial cable (RS232) or ESP-NOW; they are built, not released yet (see
+[docs/bridges.md](docs/bridges.md)).
 
 ## Supported boards
 
@@ -80,6 +82,7 @@ Espressif toolchain; `cargo xtask build all --no-esp` skips them
 | [docs/flashing.md](docs/flashing.md) | Flashing each board, backup, restore and recovery for the nRF52840 boards, the nRF54L15 and the ESP32-S3 boards |
 | [docs/ota.md](docs/ota.md) | Updating firmware over the air (BLE DFU on nRF52840, a WiFi hotspot on ESP32-S3), and signing releases |
 | [docs/cli.md](docs/cli.md) | Every CLI command and setting, with ZephCore parity notes |
+| [docs/bridges.md](docs/bridges.md) | Repeater bridges (RS232 and ESP-NOW): wiring, `bridge.*` commands, security, limits |
 | [docs/observer.md](docs/observer.md) | Setting up the observer: WiFi, MQTT, TLS and the CA, what it publishes |
 | [docs/migrating-from-zephcore.md](docs/migrating-from-zephcore.md) | Upgrading a ZephCore node in place, and going back |
 | [docs/differences.md](docs/differences.md) | What differs from ZephCore and MeshCore |

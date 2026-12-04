@@ -440,6 +440,23 @@ reconnect to the broker.
 
 No command reads back the WiFi PSK or the MQTT password.
 
+## Bridge
+
+Only the repeater bridge images answer these (`repeater-bridge-rs232`, `repeater-bridge-espnow`;
+setup in [bridges.md](bridges.md)). They match MeshCore's `bridge.*` commands. Every other image
+answers as ZephCore does: `get bridge.type` replies `??: bridge.type` and `set bridge.delay 5`
+replies `unknown config: bridge.delay 5` **(EM)**. `set` commands save at once.
+
+| Command | Reply or effect |
+|---|---|
+| `get bridge.type` | `> rs232` or `> espnow` |
+| `get bridge.enabled`, `set bridge.enabled <on\|off>` | `> on` or `> off`; `OK`. Default on. Anything not starting with `on` is off |
+| `get bridge.delay`, `set bridge.delay <0-10000>` | `> <ms>`; `OK`, or `Error: delay must be between 0-10000 ms`. Default 500 |
+| `get bridge.source`, `set bridge.source <rx\|tx>` | `> logTx` or `> logRx`; `OK`. Default `logTx` |
+| `get bridge.baud`, `set bridge.baud <9600-115200>` | RS232 images only. `> <baud>`; `OK`, or `Error: baud rate must be between 9600-115200`. Default 115200 |
+| `get bridge.channel`, `set bridge.channel <1-14>` | ESP-NOW images only. `> <n>`; `OK`, or `Error: channel must be between 1-14`. Default 1 |
+| `get bridge.secret`, `set bridge.secret <text>` | ESP-NOW images only. `> <secret>`; `OK`. At most 15 characters. Default `LVSITANOS` |
+
 ## Not in EmberMesh
 
 **ZC-only**: these ZephCore commands do not exist in EmberMesh, and reply as unknown commands
