@@ -5,7 +5,7 @@ use std::vec;
 use std::vec::Vec;
 
 use heapless::String;
-use meshcore::consts::{PAYLOAD_TYPE_GRP_TXT, PH_TYPE_SHIFT, ROUTE_TYPE_FLOOD};
+use meshcore::consts::{PAYLOAD_TYPE_GRP_TXT, PH_TYPE_SHIFT, PH_VER_SHIFT, ROUTE_TYPE_FLOOD};
 use meshcore::identity::LocalIdentity;
 use meshcore::mesh::Mesh;
 use meshcore::packet::Packet;
@@ -15,7 +15,8 @@ use crate::effects::SaveMask;
 use crate::prefs::BuildDefaults;
 use crate::testkit::QueueRadio;
 
-/// A port that records what the bridge does; `ESP` picks the ESP-NOW kind.
+/// A port that records what the bridge does; `ESP` picks the ESP-NOW kind. `lazy` makes
+/// `apply` leave `running` alone, as a real transport that acts on a request later.
 #[derive(Debug, Default)]
 pub(crate) struct TestPort<const ESP: bool> {
     pub(crate) running: bool,
@@ -23,6 +24,7 @@ pub(crate) struct TestPort<const ESP: bool> {
     pub(crate) sent: Vec<Vec<u8>>,
     pub(crate) inbox: VecDeque<Vec<u8>>,
     pub(crate) refuse: bool,
+    pub(crate) lazy: bool,
 }
 
 impl<const ESP: bool> BridgePort for TestPort<ESP> {
@@ -32,7 +34,9 @@ impl<const ESP: bool> BridgePort for TestPort<ESP> {
         BridgeKind::Rs232
     });
     fn apply(&mut self, cfg: Option<&BridgeLinkCfg>) {
-        self.running = cfg.is_some();
+        if !self.lazy {
+            self.running = cfg.is_some();
+        }
         self.applied.push(cfg.cloned());
     }
     fn running(&self) -> bool {
@@ -59,9 +63,11 @@ fn prefs() -> NodePrefs {
     NodePrefs::repeater(&BuildDefaults::default())
 }
 
+/// A bridge whose link was asked to run and runs, with nothing recorded yet.
 fn running<const ESP: bool>() -> Bridge<TestPort<ESP>> {
     let mut b = Bridge::new(TestPort::default());
     b.port_mut().running = true;
+    b.wanted = true;
     b
 }
 
@@ -288,6 +294,150 @@ fn a_stopped_bridge_drains_and_drops_without_remembering() {
     b.port_mut().inbox.push_back(raw(&packet(8, &[])));
     b.poll_inbound(&mut m, &p, 0);
     assert_eq!(inbound(&m), 1);
+}
+
+#[test]
+fn the_pool_reserve_is_half_the_pool() {
+    assert_eq!(pool_reserve(0), 2);
+    assert_eq!(pool_reserve(4), 2);
+    assert_eq!(pool_reserve(8), 4);
+    assert_eq!(pool_reserve(32), 16);
+    let p = prefs();
+    let mut m = mesh::<8>();
+    let mut b: Rs = running();
+    for t in 0..8 {
+        b.port_mut().inbox.push_back(raw(&packet(40 + t, &[])));
+    }
+    b.poll_inbound(&mut m, &p, 0);
+    // In while at least 4 of 8 are free: at 8, 7, 6, 5 and 4 free.
+    assert_eq!(inbound(&m), 5);
+    assert_eq!(m.dispatcher().pool().free_count(), 3);
+    assert_eq!(b.stats().rx_dropped, 3);
+}
+
+#[test]
+fn injection_is_rate_limited() {
+    let p = prefs();
+    let mut m = mesh::<32>();
+    let mut b: Rs = running();
+    let mut tag = 0u8;
+    let mut feed = |b: &mut Rs, n: u8| {
+        for _ in 0..n {
+            b.port_mut().inbox.push_back(raw(&packet(tag, &[9])));
+            tag += 1;
+        }
+    };
+    // A burst of 8 goes in at once; the rest of a flood is dropped and counted.
+    feed(&mut b, 12);
+    b.poll_inbound(&mut m, &p, 5_000);
+    assert_eq!(b.stats().injected, INJECT_BURST);
+    assert_eq!(b.stats().rx_dropped, 4);
+    // One token comes back every 125 ms.
+    feed(&mut b, 2);
+    b.poll_inbound(&mut m, &p, 5_124);
+    assert_eq!(b.stats().injected, 8);
+    b.poll_inbound(&mut m, &p, 5_125);
+    feed(&mut b, 2);
+    b.poll_inbound(&mut m, &p, 5_125);
+    assert_eq!(b.stats().injected, 9);
+    // Duplicates and bad packets take no token.
+    let mut m2 = mesh::<32>();
+    b.port_mut().inbox.push_back(raw(&packet(0, &[9])));
+    b.port_mut().inbox.push_back(vec![0x15, 0x3F, 1, 2]);
+    b.poll_inbound(&mut m2, &p, 5_125);
+    assert_eq!(b.stats().rx_duplicate, 1);
+    // After a quiet second the bucket is full again.
+    feed(&mut b, 9);
+    b.poll_inbound(&mut m2, &p, 6_200);
+    assert_eq!(b.stats().injected, 17);
+    // A packet over the rate was not remembered: it goes in once there is a token.
+    let dropped = raw(&packet(tag - 1, &[9]));
+    b.port_mut().inbox.push_back(dropped);
+    b.poll_inbound(&mut m2, &p, 6_400);
+    assert_eq!(b.stats().injected, 18);
+}
+
+#[test]
+fn injection_takes_what_lora_receive_takes() {
+    let p = prefs();
+    let mut m = mesh::<8>();
+    let mut b: Rs = running();
+    // A payload version the mesh does not speak (the radio path drops it too).
+    for ver in 1..=3u8 {
+        let mut pk = packet(60 + ver, &[]);
+        pk.header |= ver << PH_VER_SHIFT;
+        b.port_mut().inbox.push_back(raw(&pk));
+    }
+    // No payload byte: upstream's bridges refuse it as well (`readFrom`).
+    let mut empty = packet(64, &[1]);
+    empty.payload_len = 0;
+    b.port_mut().inbox.push_back(raw(&empty));
+    b.poll_inbound(&mut m, &p, 0);
+    assert_eq!(b.stats().rx_invalid, 4);
+    assert_eq!(inbound(&m), 0);
+    // Version 1 (0) is taken.
+    b.port_mut().inbox.push_back(raw(&packet(65, &[])));
+    b.poll_inbound(&mut m, &p, 0);
+    assert_eq!(inbound(&m), 1);
+}
+
+#[test]
+fn state_changes_follow_the_request_not_the_ports_late_state() {
+    let mut p = prefs();
+    let mut b: Rs = Bridge::new(TestPort {
+        lazy: true,
+        ..TestPort::default()
+    });
+    // `on` before the transport has started: asked once, not again.
+    say(&mut b, &mut p, "set bridge.enabled on");
+    say(&mut b, &mut p, "set bridge.enabled on");
+    assert_eq!(b.port().applied.len(), 1);
+    assert!(b.wanted() && !b.port().running);
+    // A setting change restarts a link that is meant to run, even if it is not up yet.
+    say(&mut b, &mut p, "set bridge.delay 100");
+    say(&mut b, &mut p, "set bridge.baud 57600");
+    assert_eq!(b.port().applied.len(), 2);
+    assert_eq!(b.port().applied[1].as_ref().map(|c| c.baud), Some(57_600));
+    // `off` right after `on`, before the transport acted on either: not lost.
+    say(&mut b, &mut p, "set bridge.enabled off");
+    assert_eq!(b.port().applied.last(), Some(&None));
+    assert!(!b.wanted());
+    // The transport comes up late (it acted on an old request): `on` is still a change from the
+    // last request (`off`), and `off` while it runs stops it.
+    b.port_mut().running = true;
+    say(&mut b, &mut p, "set bridge.enabled on");
+    assert_eq!(b.port().applied.len(), 4);
+    say(&mut b, &mut p, "set bridge.enabled off");
+    assert_eq!(b.port().applied.len(), 5);
+    // Stopped: a setting change does not start it.
+    say(&mut b, &mut p, "set bridge.baud 9600");
+    assert_eq!(b.port().applied.len(), 5);
+}
+
+#[test]
+fn boot_warns_about_the_default_espnow_secret() {
+    let mut p = prefs();
+    assert!(p.bridge_enabled != 0);
+    let w = boot_warning(Some(BridgeKind::EspNow), &p).expect("default secret");
+    assert!(w.starts_with(b"WARNING: ") && w.ends_with(b"\r\n"));
+    // Not for RS232, a build without a bridge, a stopped bridge or another secret.
+    assert_eq!(boot_warning(Some(BridgeKind::Rs232), &p), None);
+    assert_eq!(boot_warning(None, &p), None);
+    p.bridge_enabled = 0;
+    assert_eq!(boot_warning(Some(BridgeKind::EspNow), &p), None);
+    p.bridge_enabled = 1;
+    p.bridge_secret = *b"LVSITANOSX\0\0\0\0\0\0";
+    assert_eq!(boot_warning(Some(BridgeKind::EspNow), &p), None);
+}
+
+#[test]
+fn the_json_options_follow_the_hook() {
+    use crate::prefs::json::ServerJsonOpts;
+    const {
+        assert!(<BridgeJson<Rs> as ServerJsonOpts>::OPTS.bridge);
+        assert!(<BridgeJson<Esp> as ServerJsonOpts>::OPTS.bridge);
+        assert!(!<BridgeJson<NoBridge> as ServerJsonOpts>::OPTS.bridge);
+    }
 }
 
 #[test]

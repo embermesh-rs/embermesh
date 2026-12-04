@@ -3,6 +3,9 @@
 //!
 //! [`bridge_uart_task`] waits for the bridge's config, opens the UART at `bridge.baud`, runs the
 //! transport until the next config, closes the UART and repeats; a stop request leaves it closed.
+//! It runs on the radio executor, which a busy main executor cannot hold up. A receive FIFO
+//! overflow (bytes lost) is a read error, counted by `em_app::bridge::serial_run` as an I/O error;
+//! the deframer then drops the broken frame.
 //!
 //! GPIO43 is also the chip's default UART0 TX, so the ROM and the second-stage bootloader print
 //! their boot log on it before this firmware takes the pin. The other side's deframer skips it
@@ -11,8 +14,12 @@
 use em_app::bridge::{BRIDGE, BridgeLinkCfg, serial_run};
 use esp_hal::gpio::{AnyPin, Input, InputConfig, Pull};
 use esp_hal::peripherals::UART1;
-use esp_hal::uart::{Config, Uart};
+use esp_hal::uart::{Config, RxConfig, Uart};
 use log::{error, info};
+
+/// The receive FIFO level (of 128 bytes) that wakes the task: low, so the task drains it long
+/// before it overflows (esp-hal's default, 120, leaves 8 bytes, under a millisecond at 115200).
+const RX_WAKE_LEVEL: u16 = 32;
 
 /// What a board gives the bridge task.
 pub struct BridgeUartHw {
@@ -49,7 +56,9 @@ pub async fn bridge_uart_task(mut hw: BridgeUartHw) -> ! {
 async fn run_once(hw: &mut BridgeUartHw, cfg: &BridgeLinkCfg) -> Option<BridgeLinkCfg> {
     let uart = match Uart::new(
         hw.uart.reborrow(),
-        Config::default().with_baudrate(cfg.baud),
+        Config::default()
+            .with_baudrate(cfg.baud)
+            .with_rx(RxConfig::default().with_fifo_full_threshold(RX_WAKE_LEVEL)),
     ) {
         Ok(u) => u,
         Err(e) => {

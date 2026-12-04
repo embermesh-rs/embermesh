@@ -33,6 +33,36 @@ const RX_BYTES: usize = 512;
 /// The transmit buffer, bytes: one full frame (`MAX_SERIAL_FRAME` is 262).
 const TX_BYTES: usize = 288;
 
+// The rate table of `pure::uart_baud` holds the HAL's register constants.
+const _: () = {
+    use uarte::Baudrate as B;
+    let hal = [
+        B::Baud1200,
+        B::Baud2400,
+        B::Baud4800,
+        B::Baud9600,
+        B::Baud14400,
+        B::Baud19200,
+        B::Baud28800,
+        B::Baud31250,
+        B::Baud38400,
+        B::Baud56000,
+        B::Baud57600,
+        B::Baud76800,
+        B::Baud115200,
+        B::Baud230400,
+        B::Baud250000,
+        B::Baud460800,
+        B::Baud921600,
+        B::Baud1m,
+    ];
+    let mut i = 0;
+    while i < hal.len() {
+        assert!(uart_baud::TABLE[i].1 == hal[i].to_bits());
+        i += 1;
+    }
+};
+
 /// What a board gives the bridge task.
 pub struct BridgeUartHw {
     /// UARTE0.
