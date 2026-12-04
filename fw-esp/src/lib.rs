@@ -1017,18 +1017,11 @@ where
         feed(&mut dog);
     }
 
-    // The bridge transports (repeater only; the role's boot just sent the bridge's config). The
-    // ESP-NOW one takes the WiFi in a normal boot and starts before the radio service, since
-    // the first WiFi start masks interrupts for up to about 60 ms. The OTA mode's boot gives the
-    // WiFi to the hotspot instead, and the bridge does not run there.
-    #[cfg(feature = "rs232-bridge")]
-    if Ro::KIND == RoleKind::Repeater {
-        spawn!(
-            spawner,
-            "bridge uart",
-            bridge::uart::bridge_uart_task(bridge_uart)
-        );
-    }
+    // The bridge transports (repeater only; the role's boot just sent the bridge's config), in a
+    // normal boot only: the OTA mode's boot is for the upload, and the bridge does not run there.
+    // The ESP-NOW one takes the WiFi and starts before the radio service, since the first WiFi
+    // start masks interrupts for up to about 60 ms; in the OTA mode the WiFi goes to the hotspot.
+    // The RS-232 one runs on the radio executor (below).
     let wifi = Some(wifi);
     #[cfg(feature = "espnow-bridge")]
     let wifi = match wifi {
@@ -1048,6 +1041,20 @@ where
     // (9) The radio service on the radio executor.
     let radio_spawner = radio::start_radio_executor(sw_int1);
     spawn!(radio_spawner, "the radio task", radio_task(service));
+    // The RS-232 bridge's UART on the radio executor: the main executor can stall for tens of
+    // milliseconds (flash writes, the mesh step), longer than the UART's 128-byte receive FIFO
+    // lasts at 115200 baud. Reading and deframing a chunk takes microseconds, so the radio
+    // service does not feel it.
+    #[cfg(feature = "rs232-bridge")]
+    if Ro::KIND == RoleKind::Repeater && !ota_mode {
+        spawn!(
+            radio_spawner,
+            "bridge uart",
+            bridge::uart::bridge_uart_task(bridge_uart)
+        );
+    } else if Ro::KIND == RoleKind::Repeater {
+        info!("bridge: rs232 not started (OTA mode)");
+    }
 
     // (10) BLE, companion only, and never in the OTA mode (BLE and WiFi do not run together).
     // Failure leaves the companion on USB.

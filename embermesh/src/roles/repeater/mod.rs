@@ -17,7 +17,8 @@
 //! receive log feeds it, what it received is queued into the mesh before each poll, it gets the
 //! `bridge.*` commands first, it starts at boot when enabled, and a bridge build writes the
 //! `bridge` object into `prefs.json`. The platform raises [`MeshEvent::BRIDGE_RX`] when its
-//! transport has a packet, and asks [`RepeaterRole::bridge_keeps_awake`] before power-save sleep.
+//! transport has a packet, and asks [`RepeaterRole::bridge_keeps_awake`] before power-save sleep
+//! (no platform sleeps between radio events yet, so nothing calls it today).
 //! The default, [`NoBridge`], compiles all of that out.
 //!
 //! Not in this role: mesh time sync, adaptive CAD, auto-shutdown and battery
@@ -607,7 +608,8 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, S: Storage> BootInPlace<S> for Repe
         sys: &mut Sys<'_>,
         id_rng: &mut dyn CryptoRng,
     ) -> Result<BootReport, StoreError> {
-        let mut store = ServerStore::new(&mut *storage, cfg.build).with_json::<B>();
+        let mut store =
+            ServerStore::new(&mut *storage, cfg.build).with_json::<bridge::BridgeJson<B>>();
         let (id, source) = boot_server_identity(&mut store, &mut *id_rng).await?;
 
         let mut caps = cfg.cli_caps;
@@ -657,6 +659,9 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, S: Storage> BootInPlace<S> for Repe
             // Upstream starts the bridge in `begin()` when it is enabled.
             let h = self.zc.inner_mut();
             h.bridge.apply(&h.prefs);
+            if let Some(w) = bridge::boot_warning(B::KIND, &h.prefs) {
+                sys.console.write(w);
+            }
         }
         self.wake = Wake::Now;
         self.last_ms = now;
@@ -798,8 +803,8 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> Role for RepeaterRole<R, A, B> {
 
 impl<R: Radio, A: UplinkHook, B: BridgeHook, S: Storage> Persist<S> for RepeaterRole<R, A, B> {
     async fn save(&mut self, mask: SaveMask, storage: &mut S) -> Result<(), SaveFailed> {
-        let mut store =
-            ServerStore::new(&mut *storage, self.zc.inner().caps().build).with_json::<B>();
+        let mut store = ServerStore::new(&mut *storage, self.zc.inner().caps().build)
+            .with_json::<bridge::BridgeJson<B>>();
         let mut failed = SaveMask::NONE;
         let mut first: Option<StoreError> = None;
         let h = self.zc.inner();
