@@ -329,10 +329,16 @@ differences:
    node.
 3. **A packet over 246 bytes is not sent over ESP-NOW.** It is dropped; MeshCore writes it past
    the end of its 246-byte buffer.
-4. **Injection keeps two pool packets free.** A packet from the bridge is dropped while fewer
-   than 2 packets of the mesh pool are free, so a flood over the bridge cannot starve the radio
-   and the node's own traffic. MeshCore takes the last free packet. A packet dropped this way is
-   not remembered, so it can come in again later.
+4. **Injection is limited.** ESP-NOW is open to anyone in WiFi range who knows the secret, and
+   the default secret is public, so a flood over the bridge must not starve the radio and the
+   node's own traffic. MeshCore injects everything that parses, into the last free packet.
+   EmberMesh drops a packet from the bridge (counted, and not remembered, so it can come in
+   again later):
+   - while fewer than half of the mesh's packet pool is free (16 of 32), whatever
+     `bridge.delay` holds back;
+   - over 8 packets a second, after a burst of 8 (a token bucket; duplicates and packets that do
+     not parse take no token). Real mesh traffic stays far below this; a busier bridge loses
+     packets that MeshCore would pass.
 5. **The secret ends at its first NUL byte**, as MeshCore's `strlen` reads it: a secret in
    `prefs.json` with an escaped NUL (`\u0000`) is cut there. `set bridge.secret` keeps the first
    15 bytes, as MeshCore, and clears the rest of the field (MeshCore leaves the old bytes after
@@ -340,6 +346,32 @@ differences:
 6. **The RAK3112's RS232 bridge is on GPIO43 (TX) and GPIO44 (RX)**, the WisBlock UART.
    MeshCore's `RAK_3112_repeater_bridge_rs232` puts it on GPIO6 (TX) and GPIO5 (RX), which are
    the LoRa SPI's MOSI and SCK on that board.
+7. **Injected packets are checked as packets heard over LoRa are.** A packet from the bridge
+   with a payload version above 1 is dropped, as the radio receive path drops it; MeshCore's
+   bridges pass it to the mesh. A packet without payload bytes is dropped, as in MeshCore's
+   bridges (the radio path accepts one).
+8. **The ESP-NOW bridge warns about the default secret.** When it starts with MeshCore's public
+   default `LVSITANOS`, the boot console prints `WARNING: the ESP-NOW bridge uses the default
+   secret; change it with: set bridge.secret <new>`. The bridge still starts (MeshCore's default,
+   `bridge.enabled` on, is kept). Set a secret of your own on every node of the bridge: the XOR
+   only keeps bridges apart, it is not encryption, and anyone with the secret can inject
+   packets.
+9. **A `bridge.baud` between the nRF52840's standard rates is rounded up to the next one**
+   (100000 runs at 115200), as in MeshCore's nRF52 builds; on the ESP32-S3 the UART runs the
+   rate as given, as in MeshCore's ESP32 builds. Use a standard rate (9600, 19200, 38400, 57600,
+   115200) between an nRF52 and an ESP32-S3 node.
+10. **The power-save veto has no effect yet.** MeshCore keeps a node with a running bridge out of
+    power-save sleep. EmberMesh has the same rule (the repeater's `bridge_keeps_awake`), but no
+    EmberMesh image sleeps between radio events yet, so nothing asks it.
+11. **Turning the ESP-NOW bridge on at run time can cost a LoRa packet.** At boot the bridge
+    starts before the LoRa radio, but `set bridge.enabled on` (or a settings change after the
+    radio refused a channel) starts the WiFi while the radio runs; the first WiFi start masks
+    interrupts for up to about 60 ms, and a packet arriving then can be missed.
+12. **A channel the WiFi radio refuses leaves the bridge stopped.** MeshCore's CLI accepts
+    `bridge.channel` 1 to 14, but channel 14 is not allowed in the radio's default country;
+    the bridge then logs it and stays stopped until the next `bridge.*` change, as MeshCore's
+    `begin()` gives up. (Item 5 covers how a secret with a NUL or non-UTF-8 bytes is cut and
+    shown.)
 
 ## Boards
 

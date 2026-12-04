@@ -21,14 +21,20 @@
 //! Received frames longer than 250 bytes are dropped (ESP-NOW v2 delivers up to 1470); packets
 //! longer than 246 bytes cannot be sent and are dropped and counted
 //! (`em_app::bridge::espnow`). Sends are `send_async` only: a blocking send would spin on the
-//! driver's callback. The secret never reaches the log.
+//! driver's callback. A send is awaited to the end (dropping the driver's future early would
+//! confuse its completion state) and logged when it takes over 100 ms. The secret never reaches
+//! the log.
+//!
+//! Turning the bridge on at run time (`set bridge.enabled on`, or a restart after the radio
+//! refused a channel) starts the WiFi from the mesh's executor: the first start after boot can
+//! then mask interrupts for up to about 60 ms, during which a LoRa reception may be missed.
 
 use em_app::bridge::espnow::{encode_frame, receive_frame};
 use em_app::bridge::{BRIDGE, BridgeLinkCfg};
-use embassy_futures::select::{Either3, select3};
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
-use embassy_time::{Duration, with_timeout};
+use embassy_time::{Duration, Instant, Timer, with_timeout};
 use esp_hal::peripherals::WIFI;
 use esp_radio::esp_now::BROADCAST_ADDRESS;
 use esp_radio::wifi::{ControllerConfig, WifiController};
@@ -37,6 +43,10 @@ use meshcore::bridge::ESPNOW_MAX_FRAME;
 
 /// Set once the task has handled the boot's first config (started the link, or found it off).
 static FIRST_DONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// A send that takes longer than this is logged (it still completes: the driver's future must
+/// not be dropped before its callback). Sends normally take 2 to 5 ms, at worst about 40.
+const SLOW_SEND: Duration = Duration::from_millis(100);
 
 /// How long [`start`] waits for the first config to be handled.
 const FIRST_WAIT: Duration = Duration::from_secs(2);
@@ -132,11 +142,27 @@ async fn run_link(wifi: WIFI<'_>, mut cfg: BridgeLinkCfg) -> Option<BridgeLinkCf
             Either3::Second(pkt) => {
                 if let Some(n) = encode_frame(&BRIDGE, &pkt, cfg.secret(), &mut frame) {
                     // Broadcast has no acknowledgement: Ok only means the frame left the MAC.
-                    if tx
-                        .send_async(&BROADCAST_ADDRESS, &frame[..n])
-                        .await
-                        .is_err()
-                    {
+                    // Nothing else of the link runs while a send waits (received frames wait in
+                    // the driver's queue, outgoing packets in the bridge queue), so a send that
+                    // hangs is logged; it is never abandoned.
+                    let started = Instant::now();
+                    let mut send = core::pin::pin!(tx.send_async(&BROADCAST_ADDRESS, &frame[..n]));
+                    let sent = match select(send.as_mut(), Timer::after(SLOW_SEND)).await {
+                        Either::First(r) => r,
+                        Either::Second(()) => {
+                            warn!(
+                                "bridge: espnow send still waiting after {} ms",
+                                SLOW_SEND.as_millis()
+                            );
+                            let r = send.await;
+                            warn!(
+                                "bridge: espnow send done after {} ms",
+                                started.elapsed().as_millis()
+                            );
+                            r
+                        }
+                    };
+                    if sent.is_err() {
                         BRIDGE.count_io_error();
                     }
                 }
