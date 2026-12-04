@@ -9,6 +9,7 @@ use meshcore::time::{ClockError, TimeSource};
 
 use super::flood_filter::FloodDropStats;
 use super::handler::RepeaterMesh;
+use crate::bridge::BridgeHook;
 use crate::cli::{
     CliCaps, CliHost, CoreStats, Neighbor, OtaStart, OtaStop, PacketStats, RadioActive, RadioStats,
     RegionState,
@@ -24,9 +25,9 @@ use crate::tx_guard::TxGate;
 use crate::uplink::addon::UplinkHook;
 
 /// Borrows what one CLI command may touch.
-pub(super) struct Host<'a, 'e, R: Radio, A> {
+pub(super) struct Host<'a, 'e, R: Radio, A, B> {
     pub(super) mesh: &'a mut Mesh<R>,
-    pub(super) zc: &'a mut ZcPolicy<RepeaterMesh<A>>,
+    pub(super) zc: &'a mut ZcPolicy<RepeaterMesh<A, B>>,
     pub(super) sys: &'a mut Sys<'e>,
     pub(super) uptime_secs: u32,
     usb_power: Option<bool>,
@@ -34,10 +35,10 @@ pub(super) struct Host<'a, 'e, R: Radio, A> {
     remote: bool,
 }
 
-impl<'a, 'e, R: Radio, A: UplinkHook> Host<'a, 'e, R, A> {
+impl<'a, 'e, R: Radio, A: UplinkHook, B: BridgeHook> Host<'a, 'e, R, A, B> {
     pub(super) fn new(
         mesh: &'a mut Mesh<R>,
-        zc: &'a mut ZcPolicy<RepeaterMesh<A>>,
+        zc: &'a mut ZcPolicy<RepeaterMesh<A, B>>,
         sys: &'a mut Sys<'e>,
         uptime_secs: u32,
         sender_ts: u32,
@@ -53,12 +54,12 @@ impl<'a, 'e, R: Radio, A: UplinkHook> Host<'a, 'e, R, A> {
         }
     }
 
-    fn inner(&self) -> &RepeaterMesh<A> {
+    fn inner(&self) -> &RepeaterMesh<A, B> {
         self.zc.inner()
     }
 }
 
-impl<R: Radio, A: UplinkHook> CliHost for Host<'_, '_, R, A> {
+impl<R: Radio, A: UplinkHook, B: BridgeHook> CliHost for Host<'_, '_, R, A, B> {
     crate::gps::gps_cli_host!();
     fn caps(&self) -> &CliCaps {
         self.inner().caps()

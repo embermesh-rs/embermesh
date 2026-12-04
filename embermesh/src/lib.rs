@@ -9,6 +9,7 @@
 extern crate std;
 
 pub mod board;
+pub mod bridge;
 pub mod cli;
 pub mod cli_console;
 pub mod clock;

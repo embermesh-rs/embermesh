@@ -12,19 +12,22 @@
 //! are not ported; the legacy prefs files are read when `prefs.json` is unusable and are never
 //! modified or deleted, so a downgrade still finds them.
 
+use core::marker::PhantomData;
+
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use meshcore::acl::{
     ACL_MARKS_FILE_MAX, ACL_RECORD_SIZE, ACL_TS_FILE_MAX, ClientAcl, ClientInfo, MAX_CLIENTS,
 };
+
 use meshcore::config::{ConfigError, SliceWriter};
 use meshcore::consts::{PRV_KEY_SIZE, PUB_KEY_SIZE};
 use meshcore::identity::LocalIdentity;
 use meshcore::region::{MAX_REGION_ENTRIES, REGION_RECORD_SIZE, REGIONS_HEADER_SIZE, RegionMap};
 
 use crate::prefs::json::{
-    PREFS_JSON_MAX, ServerJson, companion_from_json, companion_to_json, server_from_json,
-    server_to_json,
+    PREFS_JSON_MAX, PlainJson, ServerJsonOpts, companion_from_json, companion_to_json,
+    server_from_json, server_to_json,
 };
 use crate::prefs::legacy::{self, LegacyError};
 use crate::prefs::{BuildDefaults, NodePrefs};
@@ -669,7 +672,8 @@ async fn file_equals<S: Storage>(s: &mut S, path: &str, want: &[u8]) -> bool {
     true
 }
 
-async fn save_prefs<S: Storage>(
+/// Writes `prefs.json`; a server file takes the options `J` picks.
+async fn save_prefs<S: Storage, J: ServerJsonOpts>(
     s: &mut S,
     path: &str,
     kind: Kind,
@@ -679,7 +683,7 @@ async fn save_prefs<S: Storage>(
     let mut w = SliceWriter::new(&mut buf);
     match kind {
         Kind::Companion => companion_to_json(p, &mut w),
-        Kind::Server => server_to_json(p, &mut w, ServerJson { bridge: false }),
+        Kind::Server => server_to_json(p, &mut w, J::OPTS),
     }
     .map_err(|_| StoreError::NoSpace)?;
     let bytes = w.as_bytes();
@@ -715,7 +719,7 @@ async fn clear_radio_unset<S: Storage>(s: &mut S, marker: &str) -> Result<(), St
     }
 }
 
-async fn load_prefs<S: Storage>(
+async fn load_prefs<S: Storage, J: ServerJsonOpts>(
     s: &mut S,
     json_path: &str,
     legacy_path: &str,
@@ -750,7 +754,7 @@ async fn load_prefs<S: Storage>(
         }
     }
     // Persist, so flash holds a prefs file from boot 1 and later code can trust it.
-    let persisted = save_prefs(s, json_path, kind, p).await.is_ok();
+    let persisted = save_prefs::<S, J>(s, json_path, kind, p).await.is_ok();
     Ok(PrefsLoad {
         source,
         fault,
@@ -817,7 +821,7 @@ impl<S: Storage> CompanionStore<S> {
     /// A device error while reading `prefs.json`. A damaged file is reported in
     /// [`PrefsLoad::fault`], not as an error.
     pub async fn load_prefs(&mut self, prefs: &mut NodePrefs) -> Result<PrefsLoad, StoreError> {
-        load_prefs(
+        load_prefs::<_, PlainJson>(
             &mut self.storage,
             paths::COMPANION_PREFS_JSON,
             paths::COMPANION_PREFS_LEGACY,
@@ -852,7 +856,7 @@ impl<S: Storage> CompanionStore<S> {
     ///
     /// The storage error; the old file is kept.
     pub async fn save_prefs(&mut self, prefs: &NodePrefs) -> Result<bool, StoreError> {
-        save_prefs(
+        save_prefs::<_, PlainJson>(
             &mut self.storage,
             paths::COMPANION_PREFS_JSON,
             Kind::Companion,
@@ -1056,17 +1060,44 @@ impl<S: Storage> KissStore<S> {
 // Server store
 // ---------------------------------------------------------------------------------------------
 
-/// Persistence for the repeater and room-server roles, under `repeater/`.
-#[derive(Debug)]
-pub struct ServerStore<S: Storage> {
+/// Persistence for the repeater and room-server roles, under `repeater/`. `J` picks how
+/// `prefs.json` is written ([`PlainJson`]: as ZephCore writes it).
+pub struct ServerStore<S: Storage, J = PlainJson> {
     storage: S,
     build: BuildDefaults,
+    json: PhantomData<J>,
+}
+
+impl<S: Storage + core::fmt::Debug, J> core::fmt::Debug for ServerStore<S, J> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ServerStore")
+            .field("storage", &self.storage)
+            .field("build", &self.build)
+            .finish()
+    }
 }
 
 impl<S: Storage> ServerStore<S> {
-    /// Wraps `storage`; `build` carries the Kconfig-dependent defaults.
+    /// Wraps `storage`; `build` carries the Kconfig-dependent defaults. `prefs.json` is written
+    /// as ZephCore writes it; see [`with_json`](Self::with_json).
     pub fn new(storage: S, build: BuildDefaults) -> Self {
-        Self { storage, build }
+        Self {
+            storage,
+            build,
+            json: PhantomData,
+        }
+    }
+}
+
+impl<S: Storage, J: ServerJsonOpts> ServerStore<S, J> {
+    /// The same store writing `prefs.json` with the options `K` picks (a bridge build adds the
+    /// `bridge` object).
+    pub fn with_json<K: ServerJsonOpts>(self) -> ServerStore<S, K> {
+        ServerStore {
+            storage: self.storage,
+            build: self.build,
+            json: PhantomData,
+        }
     }
 
     /// The underlying storage.
@@ -1131,7 +1162,7 @@ impl<S: Storage> ServerStore<S> {
     /// A device error while reading `prefs.json`. A damaged file is reported in
     /// [`PrefsLoad::fault`].
     pub async fn load_prefs(&mut self, prefs: &mut NodePrefs) -> Result<PrefsLoad, StoreError> {
-        load_prefs(
+        load_prefs::<_, J>(
             &mut self.storage,
             paths::SERVER_PREFS_JSON,
             paths::SERVER_PREFS_LEGACY,
@@ -1166,7 +1197,7 @@ impl<S: Storage> ServerStore<S> {
     ///
     /// The storage error; the old file is kept.
     pub async fn save_prefs(&mut self, prefs: &NodePrefs) -> Result<bool, StoreError> {
-        save_prefs(
+        save_prefs::<_, J>(
             &mut self.storage,
             paths::SERVER_PREFS_JSON,
             Kind::Server,

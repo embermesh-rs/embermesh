@@ -2462,3 +2462,7 @@ fn remote_log_never_dumps() {
     assert!(w.fx.iter().all(|(_, f)| !f.dump_log));
     assert!(w.nodes[0].role.handler().pktlog.is_on());
 }
+
+/// The repeater with a bridge.
+#[path = "tests_bridge.rs"]
+mod bridged;
