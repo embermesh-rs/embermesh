@@ -118,6 +118,16 @@ pub fn drive_raw(port: u8, pin: u8, level: Level) {
     }
 }
 
+/// Turns on the pull-up of `port`.`pin` and keeps the rest of its configuration. For a UART RX
+/// pin after the driver set it up: the HAL leaves it without a pull, so an unconnected line
+/// would float and read as noise (ZephCore's `bias-pull-up`).
+#[cfg(feature = "rs232-bridge")]
+pub fn pull_up_raw(port: u8, pin: u8) {
+    let p = if port == 0 { pac::P0 } else { pac::P1 };
+    p.pin_cnf(usize::from(pin))
+        .modify(|c| c.set_pull(Pull::Pullup));
+}
+
 /// Whether USB power is present (`POWER.USBREGSTATUS.VBUSDETECT`).
 pub fn external_power() -> Option<bool> {
     Some(pac::POWER.usbregstatus().read().vbusdetect())

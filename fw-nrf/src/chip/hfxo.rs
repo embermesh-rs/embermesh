@@ -1,5 +1,5 @@
-//! The HFXO request, shared by the users that need the crystal clock: USB while VBUS is present
-//! and the GPS UART for each window.
+//! The HFXO request, shared by the users that need the crystal clock: USB while VBUS is present,
+//! the GPS UART for each window and the bridge UART while it is open.
 //!
 //! The high-frequency crystal costs current while it runs, and nothing the firmware does at idle
 //! needs it: MPSL starts and stops it itself for the radio and flash timeslots. The USB device
@@ -37,6 +37,8 @@ pub enum User {
     Gps = 2,
     /// [`ALWAYS_HELD`].
     Always = 4,
+    /// The bridge UART, for as long as it is open (feature `rs232-bridge`).
+    Bridge = 8,
 }
 
 /// The users that want the clock now, as a bit mask of [`User`].

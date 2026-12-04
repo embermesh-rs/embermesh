@@ -81,7 +81,7 @@ const RETAINED_BYTES: u32 = 32;
 
 /// Binary name, chip and application start address. Only the bins of the chip feature that is on
 /// get a `memory.x`.
-const BINS: [(&str, Chip, u32); 33] = [
+const BINS: [(&str, Chip, u32); 35] = [
     ("xiao_nrf52840_repeater", Chip::Nrf52, 0x0002_7000),
     ("xiao_nrf52840_companion", Chip::Nrf52, 0x0002_7000),
     ("heltec_t1_repeater", Chip::Nrf52, 0x0002_6000),
@@ -94,6 +94,12 @@ const BINS: [(&str, Chip, u32); 33] = [
     ("heltec_t1_kiss", Chip::Nrf52, 0x0002_6000),
     ("rak3401_1w_repeater", Chip::Nrf52, 0x0002_6000),
     ("rak3401_1w_companion", Chip::Nrf52, 0x0002_6000),
+    (
+        "xiao_nrf52840_repeater_bridge_rs232",
+        Chip::Nrf52,
+        0x0002_7000,
+    ),
+    ("rak3401_1w_repeater_bridge_rs232", Chip::Nrf52, 0x0002_6000),
     ("lilygo_techo_repeater", Chip::Nrf52, 0x0002_6000),
     ("lilygo_techo_companion", Chip::Nrf52, 0x0002_6000),
     ("lilygo_techo_room_server", Chip::Nrf52, 0x0002_6000),

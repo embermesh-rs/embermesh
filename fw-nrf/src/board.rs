@@ -284,6 +284,10 @@ pub struct BoardParts {
     /// feature is on.
     #[cfg(feature = "gps")]
     pub gps: Option<crate::chip::gps::GpsHw>,
+    /// The RS-232 bridge's UART, on a board with free pins for it, when the `rs232-bridge`
+    /// feature is on.
+    #[cfg(all(feature = "rs232-bridge", feature = "nrf52840"))]
+    pub bridge_uart: Option<crate::chip::bridge_uart::BridgeUartHw>,
 }
 
 impl core::fmt::Debug for LoraPins {

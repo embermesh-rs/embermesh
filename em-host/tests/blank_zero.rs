@@ -5,11 +5,13 @@
 //! Padding bytes of a static are emitted as zero by the compiler, so they read as zero here.
 //! Run `cargo test -p em-host --test blank_zero -- --nocapture` to see the sizes.
 
+use em_app::bridge::{EspNowPort, Rs232Port};
+use embermesh::bridge::Bridge;
 use embermesh::role::Driver;
 use embermesh::roles::companion::CompanionRole;
 use embermesh::roles::observer::ObserverRole;
 use embermesh::roles::repeater::RepeaterRole;
-use embermesh::uplink::addon::{Profile, UplinkAddon};
+use embermesh::uplink::addon::{NoUplink, Profile, UplinkAddon};
 use embermesh::uplink::{
     BrokerCfg, LinkState, Reconnect, SlotState, TopicKind, UplinkCommon, UplinkNews, UplinkPort,
 };
@@ -141,6 +143,38 @@ fn repeater_with_uplink_blank_is_all_zero() {
         bad.len(),
         &bad[..bad.len().min(16)]
     );
+}
+
+/// The `repeater-bridge-*` images: the repeater with a bridge over the firmware's zero-sized
+/// ports.
+static REPEATER_RS232: Holder<Driver<RepeaterRole<ZstRadio, NoUplink, Bridge<Rs232Port>>>> = Holder(
+    Driver::new(RepeaterRole::with_bridge(ZstRadio, Bridge::new(Rs232Port))),
+);
+static REPEATER_ESPNOW: Holder<Driver<RepeaterRole<ZstRadio, NoUplink, Bridge<EspNowPort>>>> =
+    Holder(Driver::new(RepeaterRole::with_bridge(
+        ZstRadio,
+        Bridge::new(EspNowPort),
+    )));
+
+#[test]
+fn repeater_with_bridge_blank_is_all_zero() {
+    println!(
+        "size_of RepeaterRole<ZstRadio, NoUplink, Bridge<Rs232Port>> = {} bytes (+{} for the bridge)",
+        size_of::<RepeaterRole<ZstRadio, NoUplink, Bridge<Rs232Port>>>(),
+        size_of::<RepeaterRole<ZstRadio, NoUplink, Bridge<Rs232Port>>>()
+            - size_of::<RepeaterRole<ZstRadio>>()
+    );
+    for (name, bad) in [
+        ("rs232", nonzero_offsets(&REPEATER_RS232)),
+        ("espnow", nonzero_offsets(&REPEATER_ESPNOW)),
+    ] {
+        assert!(
+            bad.is_empty(),
+            "repeater-bridge-{name} blank has {} non-zero bytes, first offsets {:?}",
+            bad.len(),
+            &bad[..bad.len().min(16)]
+        );
+    }
 }
 
 static OBSERVER: Holder<Driver<ObserverRole<ZstRadio, ZstPort>>> =

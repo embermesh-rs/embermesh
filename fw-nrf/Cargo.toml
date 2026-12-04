@@ -137,6 +137,22 @@ test = false
 bench = false
 required-features = ["nrf52840"]
 
+# The repeater with the RS-232 bridge (feature `rs232-bridge`): the `repeater` role, whose type
+# follows the feature, so these bins hold the same `firmware!` line as the plain repeaters.
+[[bin]]
+name = "xiao_nrf52840_repeater_bridge_rs232"
+path = "src/bin/xiao_nrf52840_repeater_bridge_rs232.rs"
+test = false
+bench = false
+required-features = ["nrf52840", "rs232-bridge"]
+
+[[bin]]
+name = "rak3401_1w_repeater_bridge_rs232"
+path = "src/bin/rak3401_1w_repeater_bridge_rs232.rs"
+test = false
+bench = false
+required-features = ["nrf52840", "rs232-bridge"]
+
 # Tool image, not a node: the backup and restore server for the XIAO nRF52840 (with the external flash).
 [[bin]]
 name = "xiao_nrf52840_maint"
@@ -308,6 +324,11 @@ button-debug = ["display", "em-app/usb-trace"]
 # (Heltec T1). Without it the T1 holds the GNSS rail off and the image carries no GPS code.
 # cargo xtask enables it for the heltec_t1 images that run a role (all but KISS).
 gps = []
+# The repeater's RS-232 bridge (upstream MeshCore's `RS232Bridge`): a 3.3 V TTL UART on UARTE0
+# (XIAO nRF52840: D6/D7; RAK3401: the WisBlock UART) carrying bridge frames. Repeater images only;
+# not with `gps` (the same UARTE) and nRF52840 only. cargo xtask enables it for the
+# `repeater-bridge-rs232` images.
+rs232-bridge = ["em-app/bridge"]
 # The T-Echo's SSD1681 e-paper (200x200, 1 bpp) in place of the T1's TFT: the UI draws into a 200x200
 # frame buffer, refreshes are partial with a periodic full one. Implies `display`.
 epd = ["display"]

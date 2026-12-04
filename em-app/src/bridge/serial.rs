@@ -5,9 +5,8 @@ use embassy_futures::select::{Either, select};
 use embassy_futures::yield_now;
 use embedded_io_async::{Read, Write};
 use meshcore::bridge::{MAX_SERIAL_FRAME, SerialDeframer, encode_serial};
-use meshcore::consts::MAX_TRANS_UNIT;
 
-use super::{BridgeChannels, BridgeLinkCfg, Item};
+use super::{BridgeChannels, BridgeLinkCfg};
 
 /// Bytes per UART read.
 const CHUNK: usize = 64;
@@ -16,11 +15,11 @@ const CHUNK: usize = 64;
 /// (`None` means stop). The caller then closes the UART and, on `Some`, reopens it at the new
 /// baud and calls this again; this task never changes the baud itself.
 ///
-/// Received bytes go through a [`SerialDeframer`]; each payload with a good checksum and at most
-/// `MAX_TRANS_UNIT` bytes is queued on the inbound channel and `wake` is called (the firmware
-/// raises the bridge event there). A full queue drops the packet and counts it. Queued outbound
-/// packets are framed with `encode_serial` and written. Read and write errors are counted;
-/// a read error also forgets the partial frame, and a write error drops that frame.
+/// Received bytes go through a [`SerialDeframer`]; each payload with a good checksum goes to
+/// [`BridgeChannels::push_inbound`], which queues it and calls `wake` (the firmware raises the
+/// bridge event there), or drops and counts it. Queued outbound packets are framed with
+/// `encode_serial` and written. Read and write errors are counted; a read error also forgets the
+/// partial frame, and a write error drops that frame.
 ///
 /// While it runs, [`BridgeChannels::running`] is true. On return both queues are emptied.
 pub async fn serial_run<R, W>(
@@ -45,7 +44,6 @@ where
         Either::Second(cfg) => cfg,
     };
     chans.set_running(false);
-    chans.clear_queues();
     next
 }
 
@@ -57,24 +55,8 @@ async fn read_task<R: Read>(mut rx: R, chans: &BridgeChannels, wake: &impl Fn())
             Ok(0) => yield_now().await,
             Ok(n) => {
                 for &b in buf.iter().take(n) {
-                    let Some(payload) = deframer.push(b) else {
-                        continue;
-                    };
-                    // An empty payload is not a packet.
-                    if payload.is_empty() {
-                        continue;
-                    }
-                    if payload.len() > MAX_TRANS_UNIT {
-                        chans.count_rx_drop();
-                        continue;
-                    }
-                    let queued = Item::from_slice(payload)
-                        .ok()
-                        .is_some_and(|item| chans.inbound.try_send(item).is_ok());
-                    if queued {
-                        wake();
-                    } else {
-                        chans.count_rx_drop();
+                    if let Some(payload) = deframer.push(b) {
+                        chans.push_inbound(payload, wake);
                     }
                 }
             }
@@ -91,9 +73,10 @@ async fn read_task<R: Read>(mut rx: R, chans: &BridgeChannels, wake: &impl Fn())
 async fn write_task<W: Write>(mut tx: W, chans: &BridgeChannels) {
     let mut frame = [0u8; MAX_SERIAL_FRAME];
     loop {
-        let item = chans.outbound.receive().await;
+        let item = chans.next_outbound().await;
         // Cannot fail: an item is at most MAX_TRANS_UNIT + 1 bytes.
         let Some(n) = encode_serial(&item, &mut frame) else {
+            chans.count_tx_drop();
             continue;
         };
         let sent = async {
@@ -118,6 +101,9 @@ mod tests {
 
     use embassy_futures::block_on;
     use embedded_io_async::{ErrorKind, ErrorType};
+
+    use embermesh::bridge::BridgePort;
+    use meshcore::consts::MAX_TRANS_UNIT;
 
     use super::super::ChannelPort;
     use super::*;

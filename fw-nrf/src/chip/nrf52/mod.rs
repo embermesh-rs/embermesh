@@ -13,6 +13,8 @@ use embassy_nrf::peripherals::{
 pub use ext::{ExtParts, ExtStore};
 pub use wired::WiredParts;
 
+#[cfg(feature = "rs232-bridge")]
+pub mod bridge_uart;
 pub mod ext;
 #[cfg(feature = "gps")]
 pub mod gps;

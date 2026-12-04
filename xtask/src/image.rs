@@ -789,6 +789,10 @@ mod tests {
             "nrf52840,qspi,stack-logs,info-logs"
         );
         assert_eq!(
+            feats(Board::Rak3401, Role::RepeaterBridgeRs232, false, false),
+            "nrf52840,rs232-bridge,stack-logs,info-logs"
+        );
+        assert_eq!(
             feats(Board::HeltecT1, Role::Companion, false, false),
             "nrf52840,display,gps,quiet-logs"
         );
@@ -989,6 +993,15 @@ mod tests {
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::Sensor, false, false),
             "esp32s3,stack-logs,info-logs"
+        );
+        // The bridge images are the repeater with a bridge feature (`espnow-bridge` implies `ota`).
+        assert_eq!(
+            feats(Board::Rak3112, Role::RepeaterBridgeRs232, false, false),
+            "esp32s3,ota,rs232-bridge,stack-logs,info-logs"
+        );
+        assert_eq!(
+            feats(Board::XiaoEsp32s3, Role::RepeaterBridgeEspnow, false, false),
+            "esp32s3,espnow-bridge,stack-logs,info-logs"
         );
         assert_eq!(
             feats(Board::Rak3112, Role::Kiss, false, true),

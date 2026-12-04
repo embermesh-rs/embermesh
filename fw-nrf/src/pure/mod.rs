@@ -25,6 +25,7 @@ pub mod reset;
 pub mod taps;
 pub mod test_cmd;
 pub mod theme;
+pub mod uart_baud;
 pub mod ui;
 pub mod uicr;
 pub mod usb_power;
