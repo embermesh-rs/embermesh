@@ -10,6 +10,7 @@
 //!
 //! - `usb`: CDC ACM link (`embassy-usb`); `usb-log` also routes logs to a companion text session.
 //! - `ble`: NUS GATT peripheral (`trouble-host`).
+//! - `bridge`: the P11 bridge channels and RS-232 transport task.
 //! - `rtt-log`: RTT log sink (dev only).
 //! - `frame-hexdump`: dump frames to the log, redacting secret-bearing opcodes (off).
 
@@ -23,6 +24,8 @@ extern crate std;
 use rand_core as _;
 
 pub mod ble;
+#[cfg(feature = "bridge")]
+pub mod bridge;
 pub mod clock;
 pub mod fault;
 pub mod gps;
