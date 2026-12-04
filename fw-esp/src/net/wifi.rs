@@ -141,6 +141,9 @@ mod hw {
                 pause(Pause::Failed, wgen).await;
                 continue;
             }
+            // A refused configuration stops the driver and the next one restarts it, which may
+            // reset the power: set it again (harmless when the driver was not restarted).
+            crate::net::apply_max_tx_power(&mut ctl, false);
             info!("wifi: joining ({ssid_len}-byte SSID)");
             let joined = match select(ctl.connect_async(), gen_changed(wgen)).await {
                 Either::First(r) => r,
