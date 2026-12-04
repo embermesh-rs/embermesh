@@ -80,6 +80,36 @@ test = false
 bench = false
 required-features = ["esp32s3"]
 
+# The repeater images with a bridge: `rs232-bridge` (UART1) and `espnow-bridge` (ESP-NOW). The role
+# type follows the feature, as for the uplink images below.
+[[bin]]
+name = "xiao_esp32s3_repeater_bridge_rs232"
+path = "src/bin/xiao_esp32s3_repeater_bridge_rs232.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "rs232-bridge"]
+
+[[bin]]
+name = "xiao_esp32s3_repeater_bridge_espnow"
+path = "src/bin/xiao_esp32s3_repeater_bridge_espnow.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "espnow-bridge"]
+
+[[bin]]
+name = "rak3112_repeater_bridge_rs232"
+path = "src/bin/rak3112_repeater_bridge_rs232.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "rs232-bridge"]
+
+[[bin]]
+name = "rak3112_repeater_bridge_espnow"
+path = "src/bin/rak3112_repeater_bridge_espnow.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "espnow-bridge"]
+
 # The images with the broker uplink (feature `wifi`): the same roles as the repeater and room-server
 # images above, which are built without it. The role type follows the feature, so these bins hold
 # the same `firmware!` line as the plain ones; only the feature set differs.
@@ -249,6 +279,14 @@ wifi-station = [
 # `net_spike_esp` only (needs `wifi` and the spike's build-time environment; turns on the heap
 # peak counter and the entropy-setup probe). Never in a node image.
 net-spike = ["esp-alloc/internal-heap-stats", "dev-stats"]
+# The repeater's RS-232 bridge (upstream MeshCore's `RS232Bridge`): a 3.3 V TTL UART on UART1,
+# GPIO43 TX and GPIO44 RX, carrying bridge frames. The `repeater-bridge-rs232` images (with `ota`).
+# Not with `wifi` or `espnow-bridge`.
+rs232-bridge = ["em-app/bridge"]
+# The repeater's ESP-NOW bridge (upstream MeshCore's `ESPNowBridge`): broadcast frames on one WiFi
+# channel, the WiFi in station mode without an access point. The `repeater-bridge-espnow` images.
+# Not with `wifi` (a joined station is held on its access point's channel) or `rs232-bridge`.
+espnow-bridge = ["ota", "em-app/bridge", "esp-radio/esp-now"]
 # coex-spike: THROWAWAY RESEARCH SPIKE, never in a release image, never on a node the user uses,
 # never built by `cargo xtask build`. The XIAO ESP32-S3 companion with BLE and the observer's WiFi
 # station, SNTP, TLS and MQTT uplink running at the same time (esp-radio's WiFi/BLE

@@ -187,6 +187,11 @@ pub enum Role {
     RepeaterUplink,
     /// Room server with the broker uplink add-on (ESP32-S3 only); see [`Role::RepeaterUplink`].
     RoomServerUplink,
+    /// Repeater with the RS-232 (3.3 V UART) bridge. The same node role as [`Role::Repeater`].
+    RepeaterBridgeRs232,
+    /// Repeater with the ESP-NOW bridge (ESP32-S3 only). The same node role as
+    /// [`Role::Repeater`].
+    RepeaterBridgeEspnow,
     /// Sensor node.
     Sensor,
     /// KISS modem.
@@ -203,12 +208,14 @@ pub enum Role {
 }
 
 impl Role {
-    const ALL: [Role; 11] = [
+    const ALL: [Role; 13] = [
         Role::Companion,
         Role::Repeater,
         Role::RoomServer,
         Role::RepeaterUplink,
         Role::RoomServerUplink,
+        Role::RepeaterBridgeRs232,
+        Role::RepeaterBridgeEspnow,
         Role::Sensor,
         Role::Kiss,
         Role::Observer,
@@ -225,6 +232,8 @@ impl Role {
             Role::RoomServer => "room-server",
             Role::RepeaterUplink => "repeater-uplink",
             Role::RoomServerUplink => "room-server-uplink",
+            Role::RepeaterBridgeRs232 => "repeater-bridge-rs232",
+            Role::RepeaterBridgeEspnow => "repeater-bridge-espnow",
             Role::Sensor => "sensor",
             Role::Kiss => "kiss",
             Role::Observer => "observer",
@@ -246,15 +255,22 @@ impl Role {
         Role::ALL.into_iter().find(|r| r.name() == s)
     }
 
-    /// The node role the firmware runs, which is what an OTA package names: the uplink images
-    /// run the repeater and room-server roles, so a node switches between the plain and the
-    /// uplink image of a role over the air.
+    /// The node role the firmware runs, which is what an OTA package names: the uplink and
+    /// bridge images run the repeater and room-server roles, so a node switches between the
+    /// plain, the uplink and the bridge images of a role over the air.
     pub const fn base(self) -> Role {
         match self {
-            Role::RepeaterUplink => Role::Repeater,
+            Role::RepeaterUplink | Role::RepeaterBridgeRs232 | Role::RepeaterBridgeEspnow => {
+                Role::Repeater
+            }
             Role::RoomServerUplink => Role::RoomServer,
             other => other,
         }
+    }
+
+    /// Whether the image is a repeater with a bridge (`repeater-bridge-*`).
+    pub const fn is_bridge(self) -> bool {
+        matches!(self, Role::RepeaterBridgeRs232 | Role::RepeaterBridgeEspnow)
     }
 
     /// Bring-up and self-test roles are never shipped and keep their own log set.
@@ -308,11 +324,15 @@ pub enum Feature {
     /// The LR2021 radio driver in place of the SX126x one (`fw-nrf`, nRF54L15 only: the AB Labs
     /// XIAO LR2021 carrier).
     Lr2021,
+    /// The repeater's RS-232 bridge on a UART (`fw-nrf` and `fw-esp`).
+    Rs232Bridge,
+    /// The repeater's ESP-NOW bridge (`fw-esp`; implies `ota` there).
+    EspnowBridge,
 }
 
 impl Feature {
-    /// The `fw-nrf` (or, for [`Feature::Wifi`] and [`Feature::Ota`], `fw-esp`) Cargo feature
-    /// name.
+    /// The `fw-nrf` (or, for [`Feature::Wifi`], [`Feature::Ota`] and
+    /// [`Feature::EspnowBridge`], `fw-esp`) Cargo feature name.
     pub const fn name(self) -> &'static str {
         match self {
             Feature::Qspi => "qspi",
@@ -323,6 +343,8 @@ impl Feature {
             Feature::Wifi => "wifi",
             Feature::Ota => "ota",
             Feature::Lr2021 => "lr2021",
+            Feature::Rs232Bridge => "rs232-bridge",
+            Feature::EspnowBridge => "espnow-bridge",
         }
     }
 }
@@ -380,13 +402,14 @@ const fn img(
         target_kib,
         shipped: !role.is_dev() && !role.is_tool(),
         // RAK3112 and LR2021-carrier images are dev and test only until they have been soaked; so
-        // are the observer images until `OBSERVER_RELEASED` and the `*-uplink` images until
-        // `UPLINK_RELEASED`.
+        // are the observer images until `OBSERVER_RELEASED`, the `*-uplink` images until
+        // `UPLINK_RELEASED` and the `repeater-bridge-*` images until `BRIDGE_RELEASED`.
         release: !role.is_dev()
             && !role.is_tool()
             && !matches!(board, Board::Rak3112 | Board::Xiao54Lr2021)
             && (OBSERVER_RELEASED || !matches!(role, Role::Observer))
-            && (UPLINK_RELEASED || !matches!(role, Role::RepeaterUplink | Role::RoomServerUplink)),
+            && (UPLINK_RELEASED || !matches!(role, Role::RepeaterUplink | Role::RoomServerUplink))
+            && (BRIDGE_RELEASED || !role.is_bridge()),
     }
 }
 
@@ -430,11 +453,26 @@ const OBSERVER_RELEASED: bool = true;
 /// Whether the `*-uplink` repeater and room-server images go into the release assets. They passed
 /// the hardware tests and a 24 h soak (the XIAO ones; the RAK3112 images stay dev and test only).
 const UPLINK_RELEASED: bool = true;
+/// Whether the `repeater-bridge-rs232` and `repeater-bridge-espnow` images go into the release
+/// assets. They are built and tested, but not released until they have passed the hardware tests
+/// (two bridged repeaters, interop with upstream MeshCore) and a soak.
+const BRIDGE_RELEASED: bool = false;
+/// Warn target (KiB) of the ESP32-S3 `repeater-bridge-rs232` images: the plain repeater's
+/// target. The first builds measured 853 KiB (874,080 to 874,096 bytes), 20 KiB above the plain
+/// repeater's 834 KiB: the async UART1 driver and transport task (about 8 KiB), the bridge logic,
+/// its CLI and the `bridge` object of `prefs.json`.
+const ESP_BRIDGE_RS232_TARGET: u32 = ESP_OTA_TARGET;
+/// Warn target (KiB) of the ESP32-S3 `repeater-bridge-espnow` images: 880 KiB. The first builds
+/// measured 860 KiB (880,832 to 881,008 bytes), 27 KiB above the plain repeater: the WiFi
+/// station start without an access point, the ESP-NOW driver and task, the bridge logic, its CLI
+/// and the `bridge` object of `prefs.json`. The WiFi driver blobs are already in the plain
+/// repeater for its OTA hotspot.
+const ESP_BRIDGE_ESPNOW_TARGET: u32 = 880;
 
 use Board::{HeltecT1, Rak3112, Rak3401, Techo, Xiao, Xiao54, Xiao54Lr2021, XiaoEsp32s3};
 use Role::{
-    Bringup, Companion, Kiss, Maint, Observer, P256Selftest, Repeater, RepeaterUplink, RoomServer,
-    RoomServerUplink, Sensor,
+    Bringup, Companion, Kiss, Maint, Observer, P256Selftest, Repeater, RepeaterBridgeEspnow,
+    RepeaterBridgeRs232, RepeaterUplink, RoomServer, RoomServerUplink, Sensor,
 };
 
 const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::Epd, Feature::Gps];
@@ -446,7 +484,7 @@ const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::
 /// (as `repeater-uplink` is the `repeater` with feature `wifi`): add a [`Role`] (whose
 /// [`Role::base`] is the node role it runs, so OTA packages stay interchangeable), a `fw-esp`
 /// binary with its `[[bin]]` entry, and the row's size target.
-pub const IMAGES: [Image; 48] = [
+pub const IMAGES: [Image; 54] = [
     img(
         Xiao,
         Repeater,
@@ -575,6 +613,26 @@ pub const IMAGES: [Image; 48] = [
         &[Feature::Qspi],
         S140V6_BASE,
         240,
+    ),
+    // The repeater with the RS-232 bridge: built, not released until `BRIDGE_RELEASED`. The
+    // role's size target, as the plain repeaters: the first builds measured 274 KiB (XIAO) and
+    // 266 KiB (RAK3401), 10 KiB above the plain repeaters, with 5.6 KiB more static RAM (the
+    // bridge's seen table, the queues and the UART buffers).
+    img(
+        Xiao,
+        RepeaterBridgeRs232,
+        "xiao_nrf52840_repeater_bridge_rs232",
+        &[Feature::Qspi, Feature::Rs232Bridge],
+        XIAO_BASE,
+        450,
+    ),
+    img(
+        Rak3401,
+        RepeaterBridgeRs232,
+        "rak3401_1w_repeater_bridge_rs232",
+        &[Feature::Rs232Bridge],
+        S140V6_BASE,
+        450,
     ),
     // Tool images: the backup and restore server, one per nRF52840 board. Warn-only size gate.
     img(
@@ -712,6 +770,22 @@ pub const IMAGES: [Image; 48] = [
         ESP_UPLINK_TARGET,
     ),
     img(
+        XiaoEsp32s3,
+        RepeaterBridgeRs232,
+        "xiao_esp32s3_repeater_bridge_rs232",
+        &[Feature::Ota, Feature::Rs232Bridge],
+        ESP_BASE,
+        ESP_BRIDGE_RS232_TARGET,
+    ),
+    img(
+        XiaoEsp32s3,
+        RepeaterBridgeEspnow,
+        "xiao_esp32s3_repeater_bridge_espnow",
+        &[Feature::EspnowBridge],
+        ESP_BASE,
+        ESP_BRIDGE_ESPNOW_TARGET,
+    ),
+    img(
         Rak3112,
         Repeater,
         "rak3112_repeater",
@@ -752,6 +826,22 @@ pub const IMAGES: [Image; 48] = [
         &[Feature::Wifi],
         ESP_BASE,
         ESP_UPLINK_TARGET,
+    ),
+    img(
+        Rak3112,
+        RepeaterBridgeRs232,
+        "rak3112_repeater_bridge_rs232",
+        &[Feature::Ota, Feature::Rs232Bridge],
+        ESP_BASE,
+        ESP_BRIDGE_RS232_TARGET,
+    ),
+    img(
+        Rak3112,
+        RepeaterBridgeEspnow,
+        "rak3112_repeater_bridge_espnow",
+        &[Feature::EspnowBridge],
+        ESP_BASE,
+        ESP_BRIDGE_ESPNOW_TARGET,
     ),
 ];
 
@@ -795,7 +885,7 @@ mod tests {
                 count(Chip::Nrf54l15),
                 count(Chip::Esp32s3)
             ),
-            (17, 7, 15)
+            (19, 7, 19)
         );
     }
 
@@ -873,7 +963,13 @@ mod tests {
                 }
                 if i.chip == Chip::Esp32s3 {
                     assert!(
-                        matches!(f, Feature::Wifi | Feature::Ota),
+                        matches!(
+                            f,
+                            Feature::Wifi
+                                | Feature::Ota
+                                | Feature::Rs232Bridge
+                                | Feature::EspnowBridge
+                        ),
                         "{} has {f}",
                         i.bin
                     );
@@ -913,15 +1009,46 @@ mod tests {
             ) {
                 assert_eq!(i.chip, Chip::Esp32s3, "{}", i.bin);
             }
-            // WiFi OTA alone on the companion, repeater and room server (the `wifi` rows have it
-            // through `wifi`); the sensor and the KISS modem have none.
+            // WiFi OTA on the companion, repeater, room server and RS-232 bridge (the `wifi` and
+            // `espnow-bridge` rows have it through their feature); the sensor and the KISS modem
+            // have none.
             assert_eq!(
                 i.features.contains(&Feature::Ota),
                 i.chip == Chip::Esp32s3
-                    && matches!(i.role, Role::Companion | Role::Repeater | Role::RoomServer),
+                    && matches!(
+                        i.role,
+                        Role::Companion
+                            | Role::Repeater
+                            | Role::RoomServer
+                            | Role::RepeaterBridgeRs232
+                    ),
                 "{}",
                 i.bin
             );
+            // Each bridge feature exactly on its bridge image, never with `wifi` or `gps`, and
+            // no ESP-NOW off the ESP32-S3.
+            assert_eq!(
+                i.features.contains(&Feature::Rs232Bridge),
+                i.role == Role::RepeaterBridgeRs232,
+                "{}",
+                i.bin
+            );
+            assert_eq!(
+                i.features.contains(&Feature::EspnowBridge),
+                i.role == Role::RepeaterBridgeEspnow,
+                "{}",
+                i.bin
+            );
+            if i.role.is_bridge() {
+                assert!(
+                    !i.features.contains(&Feature::Wifi) && !i.features.contains(&Feature::Gps),
+                    "{}",
+                    i.bin
+                );
+            }
+            if i.role == Role::RepeaterBridgeEspnow {
+                assert_eq!(i.chip, Chip::Esp32s3, "{}", i.bin);
+            }
         }
     }
 
@@ -965,12 +1092,15 @@ mod tests {
             let want = match i.role {
                 Role::Companion if display => 600,
                 Role::Companion => 560,
-                Role::Repeater => 450,
+                Role::Repeater | Role::RepeaterBridgeRs232 => 450,
                 Role::RoomServer | Role::Sensor => 360,
                 Role::Kiss => 240,
                 Role::Maint => 48,
                 Role::Bringup | Role::P256Selftest => 0,
-                Role::Observer | Role::RepeaterUplink | Role::RoomServerUplink => {
+                Role::Observer
+                | Role::RepeaterUplink
+                | Role::RoomServerUplink
+                | Role::RepeaterBridgeEspnow => {
                     unreachable!("{} is an ESP32-S3 role", i.bin)
                 }
             };
@@ -992,12 +1122,15 @@ mod tests {
         for i in IMAGES.iter().filter(|i| i.chip != Chip::Esp32s3) {
             let (target, min_free) = match i.role {
                 Role::Companion => (560, 16),
-                Role::Repeater => (450, 64),
+                Role::Repeater | Role::RepeaterBridgeRs232 => (450, 64),
                 Role::RoomServer | Role::Sensor => (360, 64),
                 Role::Kiss => (240, 64),
                 Role::Maint => (48, 64),
                 Role::Bringup | Role::P256Selftest => (0, 0),
-                Role::Observer | Role::RepeaterUplink | Role::RoomServerUplink => {
+                Role::Observer
+                | Role::RepeaterUplink
+                | Role::RoomServerUplink
+                | Role::RepeaterBridgeEspnow => {
                     unreachable!("{} is an ESP32-S3 role", i.bin)
                 }
             };
@@ -1038,12 +1171,14 @@ mod tests {
     #[test]
     fn esp32s3_rows_and_the_release_set() {
         let esp: Vec<_> = IMAGES.iter().filter(|i| i.chip == Chip::Esp32s3).collect();
-        assert_eq!(esp.len(), 15);
+        assert_eq!(esp.len(), 19);
         for i in &esp {
             assert!(i.shipped && i.base == 0x10000, "{}", i.bin);
             let want: &[Feature] = match i.role {
                 Role::Observer | Role::RepeaterUplink | Role::RoomServerUplink => &[Feature::Wifi],
                 Role::Companion | Role::Repeater | Role::RoomServer => &[Feature::Ota],
+                Role::RepeaterBridgeRs232 => &[Feature::Ota, Feature::Rs232Bridge],
+                Role::RepeaterBridgeEspnow => &[Feature::EspnowBridge],
                 _ => &[],
             };
             assert_eq!(i.features, want, "{}", i.bin);
@@ -1055,7 +1190,9 @@ mod tests {
         let released: Vec<_> = esp.iter().filter(|i| i.release).map(|i| i.board).collect();
         assert_eq!(
             released.len(),
-            5 + usize::from(OBSERVER_RELEASED) + 2 * usize::from(UPLINK_RELEASED),
+            5 + usize::from(OBSERVER_RELEASED)
+                + 2 * usize::from(UPLINK_RELEASED)
+                + 2 * usize::from(BRIDGE_RELEASED),
             "{released:?}"
         );
         assert!(released.iter().all(|&b| b == Board::XiaoEsp32s3));
@@ -1109,11 +1246,14 @@ mod tests {
         ] {
             assert!(find(b, Role::Observer).is_none(), "{b}");
         }
-        // Every nRF image is released exactly when it is shipped, except the LR2021 carrier's:
-        // built, never released until the hardware tests, the soak and the PRAM licence review.
+        // Every nRF image is released exactly when it is shipped, except the LR2021 carrier's
+        // (built, never released until the hardware tests, the soak and the PRAM licence review)
+        // and the bridge images (until `BRIDGE_RELEASED`).
         for i in IMAGES.iter().filter(|i| i.chip != Chip::Esp32s3) {
             if i.board == Board::Xiao54Lr2021 {
                 assert!(!i.release, "{}", i.bin);
+            } else if i.role.is_bridge() {
+                assert_eq!(i.release, i.shipped && BRIDGE_RELEASED, "{}", i.bin);
             } else {
                 assert_eq!(i.release, i.shipped, "{}", i.bin);
             }
@@ -1241,6 +1381,80 @@ mod tests {
         for b in Board::ALL {
             assert_eq!(b.requires_probe_serial(), b == Board::Xiao54Lr2021, "{b}");
         }
+    }
+
+    /// The bridge images: RS-232 on the XIAO nRF52840, the RAK3401 and both ESP32-S3 boards,
+    /// ESP-NOW on the ESP32-S3 boards only; none on the T1, the T-Echo or the nRF54L15 boards (no
+    /// free UART pins). Each runs the repeater role, so OTA moves a node between it and the plain
+    /// repeater, and none is released until `BRIDGE_RELEASED`.
+    #[test]
+    fn bridge_rows_are_as_designed() {
+        let rows: Vec<_> = IMAGES
+            .iter()
+            .filter(|i| i.role.is_bridge())
+            .map(|i| (i.board, i.role, i.bin))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    Board::Xiao,
+                    Role::RepeaterBridgeRs232,
+                    "xiao_nrf52840_repeater_bridge_rs232"
+                ),
+                (
+                    Board::Rak3401,
+                    Role::RepeaterBridgeRs232,
+                    "rak3401_1w_repeater_bridge_rs232"
+                ),
+                (
+                    Board::XiaoEsp32s3,
+                    Role::RepeaterBridgeRs232,
+                    "xiao_esp32s3_repeater_bridge_rs232"
+                ),
+                (
+                    Board::XiaoEsp32s3,
+                    Role::RepeaterBridgeEspnow,
+                    "xiao_esp32s3_repeater_bridge_espnow"
+                ),
+                (
+                    Board::Rak3112,
+                    Role::RepeaterBridgeRs232,
+                    "rak3112_repeater_bridge_rs232"
+                ),
+                (
+                    Board::Rak3112,
+                    Role::RepeaterBridgeEspnow,
+                    "rak3112_repeater_bridge_espnow"
+                ),
+            ]
+        );
+        for i in IMAGES.iter().filter(|i| i.role.is_bridge()) {
+            assert_eq!(i.role.base(), Role::Repeater, "{}", i.bin);
+            assert!(i.shipped, "{}", i.bin);
+            assert_eq!(
+                i.release,
+                BRIDGE_RELEASED && i.board != Board::Rak3112,
+                "{}",
+                i.bin
+            );
+            let plain = find(i.board, Role::Repeater).unwrap();
+            assert_eq!(i.base, plain.base, "{}", i.bin);
+            assert_eq!(
+                i.bin,
+                format!("{}_{}", plain.bin, i.role.name()[9..].replace('-', "_"))
+            );
+            assert!(i.target_kib >= plain.target_kib, "{}", i.bin);
+        }
+        for (s, r) in [
+            ("repeater-bridge-rs232", Role::RepeaterBridgeRs232),
+            ("repeater_bridge_espnow", Role::RepeaterBridgeEspnow),
+        ] {
+            assert_eq!(Role::parse(s), Some(r));
+        }
+        assert_eq!(Feature::Rs232Bridge.name(), "rs232-bridge");
+        assert_eq!(Feature::EspnowBridge.name(), "espnow-bridge");
+        assert!(!Role::Repeater.is_bridge() && !Role::RepeaterUplink.is_bridge());
     }
 
     #[test]

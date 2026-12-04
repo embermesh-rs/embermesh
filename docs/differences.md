@@ -396,6 +396,9 @@ differences:
    `prefs.json` with an escaped NUL (`\u0000`) is cut there. `set bridge.secret` keeps the first
    15 bytes, as MeshCore, and clears the rest of the field (MeshCore leaves the old bytes after
    the terminator); `get bridge.secret` shows it up to the last whole UTF-8 character.
+6. **The RAK3112's RS232 bridge is on GPIO43 (TX) and GPIO44 (RX)**, the WisBlock UART.
+   MeshCore's `RAK_3112_repeater_bridge_rs232` puts it on GPIO6 (TX) and GPIO5 (RX), which are
+   the LoRa SPI's MOSI and SCK on that board.
 
 ## Boards
 

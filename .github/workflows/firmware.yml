@@ -54,6 +54,9 @@ jobs:
         run: cargo clippy --locked --lib --bins -- -D warnings
       - name: clippy (lib and bins, p256-selftest)
         run: cargo clippy --locked --lib --bins --features p256-selftest -- -D warnings
+      # The `*_repeater_bridge_rs232` bins need `rs232-bridge` (required-features).
+      - name: clippy (lib and bins, rs232-bridge)
+        run: cargo clippy --locked --lib --bins --features rs232-bridge -- -D warnings
       # nRF54L15: a different chip feature and target (the chips cannot be built together, so there is
       # no --all-features here).
       - name: clippy (nRF54L15, lib and bins)
@@ -109,6 +112,12 @@ jobs:
       # feature, so the default clippy above does not compile it. `wifi` implies `ota`, `net`.
       - name: clippy (bins with ota, for the WiFi OTA images)
         run: cargo clippy --locked --release --bins --features ota -- -D warnings
+      # The `*_repeater_bridge_*` bins need their bridge feature (required-features); the two
+      # bridges do not go together.
+      - name: clippy (bins with rs232-bridge, for the RS-232 bridge images)
+        run: cargo clippy --locked --release --bins --features ota,rs232-bridge -- -D warnings
+      - name: clippy (bins with espnow-bridge, for the ESP-NOW bridge images)
+        run: cargo clippy --locked --release --bins --features espnow-bridge -- -D warnings
       - name: Build every binary
         run: cargo build --locked --release
 

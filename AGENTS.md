@@ -41,7 +41,11 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   feature `wifi`, about 1.38 MB; the same node role as `repeater` and `room-server`, so an OTA moves
   a node between them; released on the XIAO ESP32-S3 (`UPLINK_RELEASED` in
   `xtask/src/table.rs`), the RAK3112 ones are dev and test only), and `observer` (ESP32-S3 boards only, feature `wifi`; released on the XIAO ESP32-S3 (`OBSERVER_RELEASED`
-  in `xtask/src/table.rs`), the RAK3112 one is dev and test only; about 1.2 MB); `bringup` and `p256-selftest` are debug-only and never shipped.
+  in `xtask/src/table.rs`), the RAK3112 one is dev and test only; about 1.2 MB), and the bridge repeaters
+  `repeater-bridge-rs232` (XIAO nRF52840, RAK3401, XIAO ESP32-S3, RAK3112; feature `rs232-bridge`)
+  and `repeater-bridge-espnow` (ESP32-S3 boards; feature `espnow-bridge`), the same node role as
+  `repeater`, built but not released (`BRIDGE_RELEASED` in `xtask/src/table.rs`); `bringup` and
+  `p256-selftest` are debug-only and never shipped.
 - Output goes to `fw-nrf/out/` (ESP32-S3: `fw-esp/out/`). Details: `docs/building.md`,
   `docs/flashing.md`.
 - On the ESP32-S3 boards, `--serial` is required and is the board's MAC (`AA:BB:CC:DD:EE:FF`).
@@ -79,6 +83,7 @@ When you touch `fw-nrf/`, also run clippy there, once per chip (CI: `.github/wor
 cd fw-nrf
 cargo clippy --locked --lib --bins -- -D warnings
 cargo clippy --locked --lib --bins --features p256-selftest -- -D warnings
+cargo clippy --locked --lib --bins --features rs232-bridge -- -D warnings
 cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
   --features nrf54l15,uart-companion,debug-awake -- -D warnings
 cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
@@ -96,6 +101,10 @@ They need the Espressif toolchain (see above; source `~/export-esp.sh` for plain
 cd fw-esp
 cargo fmt --check
 cargo clippy --locked --release --bins -- -D warnings
+cargo clippy --locked --release --bins --features wifi -- -D warnings
+cargo clippy --locked --release --bins --features ota -- -D warnings
+cargo clippy --locked --release --bins --features ota,rs232-bridge -- -D warnings
+cargo clippy --locked --release --bins --features espnow-bridge -- -D warnings
 cargo build --locked --release
 ```
 

@@ -25,7 +25,8 @@ ble-dfu = ["ble"]
 # dev-dependencies below.)
 # Transport-agnostic wired link over embedded-io-async (UART behind a USB bridge).
 serial = []
-# P11 bridges: the firmware channels and the RS-232 transport task (em_app::bridge).
+# The repeater bridges: the firmware channels and ports, the RS-232 transport task and the ESP-NOW
+# frame helpers (em_app::bridge).
 bridge = []
 # Also route logs to USB in a companion text session.
 usb-log = ["usb"]

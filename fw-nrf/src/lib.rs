@@ -136,7 +136,33 @@ pub type CompanionRoleT = CompanionRole<
     { embermesh::roles::companion::DEFAULT_MAX_CHANNELS },
 >;
 /// The repeater role of the shipped binaries.
+#[cfg(not(feature = "rs232-bridge"))]
 pub type RepeaterRoleT = RepeaterRole<PortRadio>;
+/// The repeater role with the RS-232 bridge (feature `rs232-bridge`, the `repeater-bridge-rs232`
+/// images): the bridge runs over the UART task of `chip::bridge_uart`.
+#[cfg(feature = "rs232-bridge")]
+pub type RepeaterRoleT = RepeaterRole<
+    PortRadio,
+    embermesh::uplink::addon::NoUplink,
+    embermesh::bridge::Bridge<em_app::bridge::Rs232Port>,
+>;
+
+/// The blank repeater of [`firmware!`]: with feature `rs232-bridge` it holds the bridge (all
+/// zero as well, so the role static stays in `.bss`).
+#[doc(hidden)]
+pub const fn blank_repeater() -> RepeaterRoleT {
+    #[cfg(feature = "rs232-bridge")]
+    {
+        RepeaterRole::with_bridge(
+            PortRadio,
+            embermesh::bridge::Bridge::new(em_app::bridge::Rs232Port),
+        )
+    }
+    #[cfg(not(feature = "rs232-bridge"))]
+    {
+        RepeaterRole::blank(PortRadio)
+    }
+}
 /// The room server role of the shipped binaries.
 pub type RoomServerRoleT = RoomServerRole<PortRadio>;
 /// The sensor role of the shipped binaries.
@@ -742,6 +768,8 @@ where
         display,
         #[cfg(feature = "gps")]
         gps,
+        #[cfg(feature = "rs232-bridge")]
+        bridge_uart,
     } = board;
     const { ext_flash_needs_qspi::<B>() };
     let ChipParts {
@@ -960,6 +988,21 @@ where
         }
     }
 
+    // The RS-232 bridge's UART (feature `rs232-bridge`, repeater only): the task opens it when
+    // the role's boot (or a later `bridge.*` command) asks for the bridge.
+    #[cfg(feature = "rs232-bridge")]
+    match bridge_uart {
+        Some(hw) if Ro::KIND == RoleKind::Repeater => {
+            spawn!(
+                spawner,
+                "bridge uart",
+                chip::bridge_uart::bridge_uart_task(hw)
+            );
+        }
+        Some(_) => {}
+        None => warn!("bridge: this board has no bridge UART"),
+    }
+
     // (13) BLE, companion only. Failure leaves the companion on USB.
     let ble = if Ro::KIND == RoleKind::Companion {
         start_ble(
@@ -1070,7 +1113,8 @@ fn start_ble(
 }
 
 /// Declares the firmware entry point of a binary: `firmware!(BoardType, Companion)`, `Repeater`,
-/// `RoomServer`, `Sensor` or `Kiss`.
+/// `RoomServer`, `Sensor` or `Kiss`. With feature `rs232-bridge` the repeater carries the RS-232
+/// bridge.
 ///
 /// Emits the zero-initialised role static in `.bss.em_role` (the linker
 /// rejects a non-zero initializer in a `.bss` section, so a role whose blank is not all zero
@@ -1081,6 +1125,7 @@ macro_rules! firmware {
         $crate::__firmware!(
             $board,
             $crate::CompanionRoleT,
+            <$crate::CompanionRoleT>::blank($crate::PortRadio),
             $crate::RoleKind::Companion,
             $crate::MultiLink::new($crate::UsbLink(&$crate::USB), $crate::BleLink(&$crate::BLE))
         );
@@ -1089,6 +1134,7 @@ macro_rules! firmware {
         $crate::__firmware!(
             $board,
             $crate::RepeaterRoleT,
+            $crate::blank_repeater(),
             $crate::RoleKind::Repeater,
             $crate::NullLink
         );
@@ -1097,6 +1143,7 @@ macro_rules! firmware {
         $crate::__firmware!(
             $board,
             $crate::RoomServerRoleT,
+            <$crate::RoomServerRoleT>::blank($crate::PortRadio),
             $crate::RoleKind::RoomServer,
             $crate::NullLink
         );
@@ -1105,6 +1152,7 @@ macro_rules! firmware {
         $crate::__firmware!(
             $board,
             $crate::SensorRoleT,
+            <$crate::SensorRoleT>::blank($crate::PortRadio),
             $crate::RoleKind::Sensor,
             $crate::NullLink
         );
@@ -1113,22 +1161,21 @@ macro_rules! firmware {
         $crate::__firmware!(
             $board,
             $crate::KissRoleT,
+            <$crate::KissRoleT>::blank($crate::PortRadio),
             $crate::RoleKind::KissModem,
             $crate::NullLink
         );
     };
 }
 
-/// The shared body of [`firmware!`].
+/// The shared body of [`firmware!`]. `$blank` is the role's blank value (`const`).
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __firmware {
-    ($board:ty, $role:ty, $kind:expr, $link:expr) => {
+    ($board:ty, $role:ty, $blank:expr, $kind:expr, $link:expr) => {
         #[unsafe(link_section = ".bss.em_role")]
         static ROLE: $crate::reexport::ConstStaticCell<$crate::Driver<$role>> =
-            $crate::reexport::ConstStaticCell::new($crate::Driver::new(<$role>::blank(
-                $crate::PortRadio,
-            )));
+            $crate::reexport::ConstStaticCell::new($crate::Driver::new($blank));
 
         #[::embassy_executor::task]
         async fn main_task(

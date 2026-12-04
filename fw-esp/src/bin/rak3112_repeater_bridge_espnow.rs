@@ -1,0 +1,6 @@
+//! rak3112 repeater with the ESP-NOW bridge: the `repeater` role built with
+//! feature `espnow-bridge` (see `fw_esp::firmware!`); needs `espnow-bridge`.
+#![no_std]
+#![no_main]
+
+fw_esp::firmware!(fw_esp::boards::Rak3112, Repeater);

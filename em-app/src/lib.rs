@@ -10,7 +10,8 @@
 //!
 //! - `usb`: CDC ACM link (`embassy-usb`); `usb-log` also routes logs to a companion text session.
 //! - `ble`: NUS GATT peripheral (`trouble-host`).
-//! - `bridge`: the P11 bridge channels and RS-232 transport task.
+//! - `bridge`: the repeater bridge channels and ports, the RS-232 transport task and the ESP-NOW
+//!   frame helpers.
 //! - `rtt-log`: RTT log sink (dev only).
 //! - `frame-hexdump`: dump frames to the log, redacting secret-bearing opcodes (off).
 

@@ -13,6 +13,7 @@
 //! | battery | AIN3 = P0.05, no switch, `mV = raw * 6259 / 4096` |
 //! | LEDs (active high) | green P1.03 = `lora-tx-led`, blue P1.04 = `led0` |
 //! | QSPI | disabled: its pins are the LoRa SPI bus |
+//! | WisBlock UART (`uart0`, ZephCore's GPS port) | P0.16 TX, P0.15 RX: the RS-232 bridge (feature `rs232-bridge`) |
 //!
 //! # TX power (safety)
 //!
@@ -158,6 +159,19 @@ impl BoardDef for Rak3401OneWatt {
             // RAK3401: the RAK12500 GPS (WisBlock slot) would be built here as a `GpsHw`.
             #[cfg(feature = "gps")]
             gps: None,
+            // The WisBlock UART (ZephCore's `uart0`, which it gives to a GPS module): P0.16 TX,
+            // P0.15 RX.
+            #[cfg(all(feature = "rs232-bridge", feature = "nrf52840"))]
+            bridge_uart: Some(crate::chip::bridge_uart::BridgeUartHw {
+                uarte: p.UARTE0,
+                timer: p.TIMER1,
+                ppi_a: p.PPI_CH0,
+                ppi_b: p.PPI_CH1,
+                ppi_group: p.PPI_GROUP0,
+                tx: p.P0_16.into(),
+                rx: p.P0_15.into(),
+                rx_raw: (0, 15),
+            }),
         };
         // QSPI stays unclaimed: its pins are the LoRa bus.
         (board, chip_parts!(p, None, WiredParts { usbd: p.USBD }))

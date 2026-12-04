@@ -42,6 +42,8 @@ use trouble_host as _;
 
 pub mod board;
 pub mod boards;
+#[cfg(any(feature = "rs232-bridge", feature = "espnow-bridge"))]
+pub mod bridge;
 pub mod chip;
 #[cfg(feature = "net")]
 pub mod net;
@@ -57,6 +59,20 @@ pub mod spike;
 compile_error!("coex-spike needs one of coex-spike-tls-full and coex-spike-tls-min");
 #[cfg(all(feature = "coex-spike-tls-full", feature = "coex-spike-tls-min"))]
 compile_error!("coex-spike-tls-full and coex-spike-tls-min do not go together");
+// The bridges: one per image, and never with the WiFi station (the uplink, the observer): a
+// station joined to an access point is held on its channel, which ESP-NOW would fight.
+#[cfg(all(feature = "rs232-bridge", feature = "espnow-bridge"))]
+compile_error!(
+    "features `rs232-bridge` and `espnow-bridge` do not go together: one bridge per image"
+);
+#[cfg(all(feature = "rs232-bridge", feature = "wifi-station"))]
+compile_error!(
+    "feature `rs232-bridge` does not go with `wifi` (the bridge images carry no uplink)"
+);
+#[cfg(all(feature = "espnow-bridge", feature = "wifi-station"))]
+compile_error!(
+    "feature `espnow-bridge` does not go with `wifi`: the station's access point would set the channel"
+);
 
 use em_app::ble::{BleParams, BleShared, ble_params};
 use em_app::clock::MIN_VALID_TIME;
@@ -136,8 +152,26 @@ pub type CompanionRoleT = CompanionRole<PortRadio>;
 #[cfg(feature = "wifi-station")]
 pub type RepeaterRoleT = RepeaterRole<PortRadio, NodeUplink>;
 /// The repeater role.
-#[cfg(not(feature = "wifi-station"))]
+#[cfg(not(any(
+    feature = "wifi-station",
+    feature = "rs232-bridge",
+    feature = "espnow-bridge"
+)))]
 pub type RepeaterRoleT = RepeaterRole<PortRadio>;
+/// The repeater role with a bridge (features `rs232-bridge` and `espnow-bridge`, the
+/// `repeater-bridge-*` images): the bridge runs over the transport task of [`bridge`].
+#[cfg(any(feature = "rs232-bridge", feature = "espnow-bridge"))]
+pub type RepeaterRoleT = RepeaterRole<
+    PortRadio,
+    embermesh::uplink::addon::NoUplink,
+    embermesh::bridge::Bridge<BridgePortT>,
+>;
+/// The bridge port of a bridge image.
+#[cfg(feature = "rs232-bridge")]
+pub type BridgePortT = em_app::bridge::Rs232Port;
+/// The bridge port of a bridge image.
+#[cfg(feature = "espnow-bridge")]
+pub type BridgePortT = em_app::bridge::EspNowPort;
 /// The room server role. With feature `wifi` it carries the broker uplink, as the repeater.
 #[cfg(feature = "wifi-station")]
 pub type RoomServerRoleT = RoomServerRole<PortRadio, NodeUplink>;
@@ -156,15 +190,33 @@ pub type ObserverRoleT = ObserverRole<PortRadio, StaticUplink>;
 /// The store: `/lfs` only (no external flash on these boards).
 pub type Store = em_app::LfsStore<chip::flash::LfsRegion, em_app::storage::device::NoExt>;
 
-/// The blank repeater of [`firmware!`]: with feature `wifi` it holds the uplink add-on (all
-/// zero as well).
+/// The blank repeater of [`firmware!`]: with feature `wifi` it holds the uplink add-on, with a
+/// bridge feature the bridge (all zero as well).
 #[doc(hidden)]
 pub const fn blank_repeater() -> RepeaterRoleT {
     #[cfg(feature = "wifi-station")]
     {
         RepeaterRole::with_uplink(PortRadio, blank_node_uplink())
     }
-    #[cfg(not(feature = "wifi-station"))]
+    #[cfg(feature = "rs232-bridge")]
+    {
+        RepeaterRole::with_bridge(
+            PortRadio,
+            embermesh::bridge::Bridge::new(em_app::bridge::Rs232Port),
+        )
+    }
+    #[cfg(feature = "espnow-bridge")]
+    {
+        RepeaterRole::with_bridge(
+            PortRadio,
+            embermesh::bridge::Bridge::new(em_app::bridge::EspNowPort),
+        )
+    }
+    #[cfg(not(any(
+        feature = "wifi-station",
+        feature = "rs232-bridge",
+        feature = "espnow-bridge"
+    )))]
     {
         RepeaterRole::blank(PortRadio)
     }
@@ -759,6 +811,8 @@ where
         leds,
         wake: _wake,
         parked,
+        #[cfg(feature = "rs232-bridge")]
+        bridge_uart,
     } = board;
     let ChipParts {
         flash,
@@ -963,6 +1017,34 @@ where
         feed(&mut dog);
     }
 
+    // The bridge transports (repeater only; the role's boot just sent the bridge's config). The
+    // ESP-NOW one takes the WiFi in a normal boot and starts before the radio service, since
+    // the first WiFi start masks interrupts for up to about 60 ms. The OTA mode's boot gives the
+    // WiFi to the hotspot instead, and the bridge does not run there.
+    #[cfg(feature = "rs232-bridge")]
+    if Ro::KIND == RoleKind::Repeater {
+        spawn!(
+            spawner,
+            "bridge uart",
+            bridge::uart::bridge_uart_task(bridge_uart)
+        );
+    }
+    let wifi = Some(wifi);
+    #[cfg(feature = "espnow-bridge")]
+    let wifi = match wifi {
+        Some(w) if Ro::KIND == RoleKind::Repeater && !ota_mode => {
+            bridge::espnow::start(spawner, w).await;
+            feed(&mut dog);
+            None
+        }
+        other => {
+            if ota_mode {
+                info!("bridge: espnow not started (OTA mode)");
+            }
+            other
+        }
+    };
+
     // (9) The radio service on the radio executor.
     let radio_spawner = radio::start_radio_executor(sw_int1);
     spawn!(radio_spawner, "the radio task", radio_task(service));
@@ -984,23 +1066,15 @@ where
     #[cfg(any(not(feature = "ota"), feature = "coex-spike-sta-ota"))]
     let _ = ota_key_seed;
     #[cfg(all(feature = "ota", not(feature = "coex-spike-sta-ota")))]
-    let wifi = if ota_mode {
-        start_ota_ap(
-            spawner,
-            wifi,
-            spec,
-            kind,
-            driver.role().prefs(),
-            ota_key_seed,
-        );
-        feed(&mut dog);
-        None
-    } else {
-        Some(wifi)
+    let wifi = match wifi {
+        Some(w) if ota_mode => {
+            start_ota_ap(spawner, w, spec, kind, driver.role().prefs(), ota_key_seed);
+            feed(&mut dog);
+            None
+        }
+        other => other,
     };
     // coex-spike: `coex-spike-sta-ota` has no hotspot, so no OTA mode (`ota_mode` is false).
-    #[cfg(feature = "coex-spike-sta-ota")]
-    let wifi = Some(wifi);
     // (10) The broker uplink, on its own thread: on the observer always, on the repeater and
     // room server when `uplink.enable` is on (read at boot, applied at the next reboot), and on
     // the coex-spike companion. Never in the OTA mode, which took the WiFi above, so the stack

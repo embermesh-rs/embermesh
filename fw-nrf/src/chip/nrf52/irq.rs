@@ -4,7 +4,7 @@
 //! |---|---|
 //! | P0 | MPSL only: RADIO, TIMER0, RTC0 |
 //! | P1 | unused |
-//! | P2 | RTC1 time driver, GPIOTE (DIO1/BUSY), SPIM2 (LoRa), USBD, QSPI, UARTE0 (GPS, feature `gps`) |
+//! | P2 | RTC1 time driver, GPIOTE (DIO1/BUSY), SPIM2 (LoRa), USBD, QSPI, UARTE0 (GPS, feature `gps`; bridge, `rs232-bridge`) |
 //! | P3 | `EGU1_SWI1`: [`RADIO_EXECUTOR`] running `RadioService::run` |
 //! | P4 | `EGU0_SWI0` (MPSL low priority), `CLOCK_POWER` (MPSL clock and VBUS) |
 //! | P5 | SAADC |
@@ -40,7 +40,7 @@ bind_interrupts!(
         RTC0 => mpsl::HighPrioInterruptHandler;
         USBD => usb::InterruptHandler<peripherals::USBD>;
         SPI2 => spim::InterruptHandler<peripherals::SPI2>;
-        #[cfg(feature = "gps")]
+        #[cfg(any(feature = "gps", feature = "rs232-bridge"))]
         UARTE0 => embassy_nrf::buffered_uarte::InterruptHandler<peripherals::UARTE0>;
         SAADC => saadc::InterruptHandler;
         #[cfg(feature = "qspi")]
@@ -80,7 +80,7 @@ pub fn hal_config(spec: &BoardSpec) -> Config {
 pub fn init_priorities() {
     hal_irq::USBD.set_priority(PRIO_PERIPHERAL);
     hal_irq::SPI2.set_priority(PRIO_PERIPHERAL);
-    #[cfg(feature = "gps")]
+    #[cfg(any(feature = "gps", feature = "rs232-bridge"))]
     hal_irq::UARTE0.set_priority(PRIO_PERIPHERAL);
     #[cfg(feature = "display")]
     hal_irq::SPIM3.set_priority(PRIO_PERIPHERAL);
