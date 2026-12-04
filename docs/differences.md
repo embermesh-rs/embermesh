@@ -317,6 +317,8 @@ Deliberate differences:
 
 ## Repeater bridges
 
+Setup, wiring and commands: [bridges.md](bridges.md).
+
 ZephCore has no bridges; MeshCore's repeater has an RS232 and an ESP-NOW bridge. EmberMesh follows
 MeshCore's frames, settings and `bridge.*` replies, in separate repeater bridge images, with these
 differences:
@@ -470,7 +472,7 @@ you move a node.
 | ESP32-S3: companion on RAK3112, light sleep, battery reading | Not yet |
 | Observer role (WiFi, MQTT) | ESP32-S3 only; released for the XIAO ESP32-S3 (RAK3112 test only). See [Observer](#observer). `uplink.*` commands: not available |
 | Over-the-air updates | See [Over-the-air updates](#over-the-air-updates). Not on the ESP32-S3 sensor and KISS modem or the nRF54L15: `start ota` replies `Err: no OTA in this build - flash over USB` |
-| Bridges (ESP-NOW, RS232) | Planned, low priority |
+| Bridges (ESP-NOW, RS232) | Separate repeater images, built but not released yet; see [Repeater bridges](#repeater-bridges) and [bridges.md](bridges.md). The other images have no `bridge.*` commands |
 | Companion WiFi | Not on any current board |
 | Packet log file | Planned: `log` commands reply but write nothing |
 | LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests, a 24 h soak and the PRAM licence review pass. Other LR2021 boards and other chip families (LR1110, SX127x, STM32WL): not supported |

@@ -21,7 +21,10 @@ EmberMesh without a cable, see [ota.md](ota.md).
   `observer` (hears the mesh and publishes to MQTT over WiFi; see [observer.md](observer.md)),
   `repeater-uplink` and `room-server-uplink` (the repeater and room server with the MQTT broker
   uplink; the plain `repeater` and `room_server` have none). The
-  RAK3401 has only `companion` and `repeater`.
+  RAK3401 has only `companion` and `repeater`. The bridge repeaters `repeater-bridge-rs232` (XIAO
+  nRF52840, RAK3401, both ESP32-S3 boards) and `repeater-bridge-espnow` (ESP32-S3 boards) join two
+  repeaters over a wire or ESP-NOW; they are not released yet, so you build them
+  ([bridges.md](bridges.md)).
 - Do not erase the whole chip. The firmware keeps its identity, settings, contacts and BLE bonds in
   flash outside the app area, and a UF2 flash leaves them alone. A whole-chip erase loses them. On
   the ESP32-S3 boards only `recover` erases the whole flash.
@@ -502,15 +505,17 @@ Two boards, one tool. You flash over the chip's USB-Serial-JTAG port with `espfl
 - **Seeed XIAO ESP32-S3 + Wio-SX1262** (8 MB flash) is the release board. Roles: `companion`,
   `repeater`, `room_server`, `sensor`, `kiss`, the uplink images `repeater-uplink` and
   `room-server-uplink` (their files are `xiao_esp32s3_repeater_uplink` and
-  `xiao_esp32s3_room_server_uplink`), and `observer`. All are released.
+  `xiao_esp32s3_room_server_uplink`), and `observer`. All are released. The bridge images
+  `repeater-bridge-rs232` and `repeater-bridge-espnow` (`xiao_esp32s3_repeater_bridge_rs232` and
+  `xiao_esp32s3_repeater_bridge_espnow`) are built, not released ([bridges.md](bridges.md)).
 - **RAK3112** (16 MB flash; it is the module on the RAK3312 core) has `repeater`, `room_server`,
-  `sensor`, `kiss`, the two uplink images and `observer`, and no companion. Its images are for development and test. They are built but
+  `sensor`, `kiss`, the two uplink images, the two bridge images and `observer`, and no companion. Its images are for development and test. They are built but
   never released until they have been soaked. Do not put them on a node you rely on.
 
 A release publishes, for the XIAO ESP32-S3, a `xiao_esp32s3_<role>-merged.bin` for every role (the
 whole flash, for a USB flash) and a signed `xiao_esp32s3_<role>.ota` for the companion, repeater,
-room server, their `_uplink` images and the observer (for [OTA updates](ota.md)). The RAK3112 images are not
-published. To flash
+room server, their `_uplink` images and the observer (for [OTA updates](ota.md)). The RAK3112 images and
+the bridge images are not published. To flash
 with `cargo xtask`, build the images (see [building.md](building.md#esp32-s3-toolchain)); they land
 in `fw-esp/out/`.
 
