@@ -3054,3 +3054,231 @@ fn flood_spam_rules_are_repeater_only() {
         eq(&mut m, "get flood.retry", "> 2");
     }
 }
+
+// --- The OTA replies of the uplink images (no hotspot) -------------------------------------
+
+/// Every `start ota` / `stop ota` outcome the ESP32-S3 images can produce, with the worst-case
+/// payloads (longest IPv4 text, widest error code, key and warning together).
+fn worst_case_ota_replies() -> Vec<OtaReply> {
+    let mut v = Vec::new();
+    for addr in [[255, 255, 255, 255], [0, 0, 0, 0], [192, 168, 100, 1]] {
+        for (key, unsigned) in [
+            (None, false),
+            (None, true),
+            (Some(OtaApKey(*b"ABCDEFGHJKMNPQRS")), false),
+            (Some(OtaApKey(*b"ABCDEFGHJKMNPQRS")), true),
+        ] {
+            for reboot in [false, true] {
+                v.push(OtaReply::Start(OtaStart::WifiStarted {
+                    addr,
+                    reboot,
+                    wpa2_key: key,
+                    unsigned,
+                }));
+            }
+        }
+    }
+    for e in [i32::MIN, i32::MAX, -115, -5, -1, 0] {
+        v.push(OtaReply::Start(OtaStart::WifiError(e)));
+    }
+    v.extend([
+        OtaReply::Start(OtaStart::WifiAlready),
+        OtaReply::Start(OtaStart::WifiStationOff),
+        OtaReply::Start(OtaStart::WifiNoAddress),
+        OtaReply::Start(OtaStart::Unavailable),
+        OtaReply::Stop(OtaStop::WifiStopped { reboot: false }),
+        OtaReply::Stop(OtaStop::WifiStopped { reboot: true }),
+        OtaReply::Stop(OtaStop::NotActive),
+        OtaReply::Stop(OtaStop::NotSupported),
+    ]);
+    v
+}
+
+#[test]
+fn ota_replies_are_under_160_bytes_untruncated() {
+    use core::fmt::Write as _;
+    for r in worst_case_ota_replies() {
+        let mut full = Str::new();
+        write!(full, "{r}").unwrap();
+        assert!(full.len() < 160, "{} bytes: {full}", full.len());
+    }
+}
+
+#[test]
+fn ota_replies_survive_the_remote_path_with_a_request_tag() {
+    use core::fmt::Write as _;
+    for mk in [Mock::repeater as fn() -> Mock, Mock::room] {
+        for r in worst_case_ota_replies() {
+            let mut full = Str::new();
+            write!(full, "{r}").unwrap();
+            for (cmd, ts) in [
+                ("start ota", 0u32),
+                ("start ota", 1_715_770_400),
+                ("ab|start ota", 1_715_770_400),
+            ] {
+                let (start, stop) = match r {
+                    OtaReply::Start(s) => (Some(s), OtaStop::NotSupported),
+                    OtaReply::Stop(s) => (None, s),
+                };
+                let mut m = mk();
+                m.caps.dfu = DfuSupport::Esp32S3;
+                m.ota = start;
+                m.ota_stop = stop;
+                let cmd = if start.is_none() {
+                    cmd.replace("start", "stop")
+                } else {
+                    cmd.to_string()
+                };
+                let (got, _) = run(&mut m, &cmd, ts);
+                let want = if cmd.starts_with("ab|") {
+                    std::format!("ab|{full}")
+                } else {
+                    full.clone()
+                };
+                assert_eq!(got, want, "`{cmd}` ts={ts}");
+                assert!(got.len() < 160, "{} bytes: {got}", got.len());
+            }
+        }
+    }
+}
+
+/// The station path never reboots into a hotspot/OTA boot mode: whichever station outcome the
+/// board reports, an uplink image (no hotspot) schedules no reboot.
+#[test]
+fn uplink_station_outcomes_never_reboot() {
+    for mk in [Mock::repeater as fn() -> Mock, Mock::room] {
+        for (ota, want) in [
+            (
+                OtaStart::WifiStarted {
+                    addr: [10, 0, 0, 2],
+                    reboot: false,
+                    wpa2_key: None,
+                    unsigned: false,
+                },
+                "Started: http://10.0.0.2/update",
+            ),
+            (
+                OtaStart::WifiStarted {
+                    addr: [255, 255, 255, 255],
+                    reboot: false,
+                    wpa2_key: None,
+                    unsigned: false,
+                },
+                "Started: http://255.255.255.255/update",
+            ),
+            (OtaStart::WifiAlready, "OTA already active"),
+        ] {
+            for ts in [0, 1_715_770_400] {
+                let mut m = mk();
+                m.caps.dfu = DfuSupport::Esp32S3;
+                m.ota = Some(ota);
+                let (r, fx) = run(&mut m, "start ota", ts);
+                assert_eq!(r, want);
+                assert_eq!(fx.reboot, None);
+            }
+        }
+        for ota in [
+            OtaStart::WifiStationOff,
+            OtaStart::WifiNoAddress,
+            OtaStart::WifiError(-5),
+        ] {
+            let mut m = mk();
+            m.caps.dfu = DfuSupport::Esp32S3;
+            m.ota = Some(ota);
+            let (r, fx) = run(&mut m, "start ota", 0);
+            assert!(r.starts_with("Error starting OTA: "), "{r}");
+            assert!(!r.starts_with("Started"), "{r}");
+            assert_eq!(fx.reboot, None);
+        }
+        let mut m = mk();
+        m.caps.dfu = DfuSupport::Esp32S3;
+        m.ota_stop = OtaStop::WifiStopped { reboot: false };
+        let (r, fx) = run(&mut m, "stop ota", 0);
+        assert_eq!((r.as_str(), fx.reboot), ("OTA stopped", None));
+    }
+}
+
+/// `ota.ap` is an unknown key on every no-hotspot configuration, local and remote, in every
+/// role, whatever the stored pref; and `ota.ap` does not leak into `get`/`set` of other keys.
+#[test]
+fn ota_ap_is_unknown_without_the_hotspot_everywhere() {
+    for role in [
+        Role::Repeater,
+        Role::RoomServer,
+        Role::Companion,
+        Role::Sensor,
+    ] {
+        for dfu in [
+            DfuSupport::Esp32S3,
+            DfuSupport::EspOther,
+            DfuSupport::Nrf52,
+            DfuSupport::None,
+        ] {
+            for ts in [0, 1_715_770_400] {
+                let mut m = Mock::new(role);
+                m.caps.dfu = dfu;
+                m.caps.ota_hotspot = false;
+                m.prefs.ota_ap = 1;
+                for cmd in [
+                    "get ota.ap",
+                    "set ota.ap open",
+                    "set ota.ap password",
+                    "set ota.ap",
+                    "set ota.ap  ",
+                ] {
+                    let (r, fx) = run(&mut m, cmd, ts);
+                    assert!(
+                        r.starts_with("??: ota.ap")
+                            || r.starts_with("unknown config: ota.ap")
+                            || r == "Unknown command",
+                        "{role:?} {dfu:?} ts={ts} `{cmd}` -> {r}"
+                    );
+                    assert!(fx.save.is_empty(), "{cmd}");
+                }
+                assert_eq!(m.prefs.ota_ap, 1);
+            }
+        }
+    }
+}
+
+/// With the hotspot flag set on a role that must not have it (hotspot on a companion/sensor,
+/// or on a non-ESP32-S3 target) `ota.ap` stays unknown.
+#[test]
+fn ota_ap_needs_hotspot_role_and_esp32s3() {
+    for (role, dfu) in [
+        (Role::Companion, DfuSupport::Esp32S3),
+        (Role::Sensor, DfuSupport::Esp32S3),
+        (Role::Repeater, DfuSupport::Nrf52),
+        (Role::RoomServer, DfuSupport::EspOther),
+    ] {
+        let mut m = Mock::new(role);
+        m.caps.dfu = dfu;
+        m.caps.ota_hotspot = true;
+        eq(&mut m, "get ota.ap", "??: ota.ap");
+        eq(
+            &mut m,
+            "set ota.ap password",
+            "unknown config: ota.ap password",
+        );
+    }
+}
+
+/// Hotspot images: `ota.ap` works as before, remote too, and `start ota` then reboots.
+#[test]
+fn hotspot_image_keeps_ota_ap_and_reboot() {
+    for mk in [Mock::repeater as fn() -> Mock, Mock::room] {
+        let mut m = mk();
+        m.caps.dfu = DfuSupport::Esp32S3;
+        m.caps.ota_hotspot = true;
+        eq_remote(&mut m, "get ota.ap", "> open");
+        m.ota = Some(OtaStart::WifiStarted {
+            addr: [192, 168, 100, 1],
+            reboot: true,
+            wpa2_key: None,
+            unsigned: false,
+        });
+        let (r, fx) = run(&mut m, "start ota", 0);
+        assert_eq!(r, "Started: http://192.168.100.1/update");
+        assert_eq!(fx.reboot, Some(RebootKind::WifiOta));
+    }
+}
