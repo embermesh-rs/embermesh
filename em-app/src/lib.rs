@@ -48,7 +48,10 @@ pub use rng::{
     CryptoHwRng, EntropyFault, EntropySource, HwRng, RngCell, TestedRng, entropy_fault,
     set_fault_hook,
 };
-pub use signals::{EmbassyMillis, MESH, MeshSignals, TX_LED, TX_LED_CHANGED};
+pub use signals::{
+    EmbassyMillis, FIND_LED, FIND_UI, FIND_UNTIL, MESH, MeshSignals, TX_LED, TX_LED_CHANGED,
+    find_left_ms, publish_find,
+};
 pub use storage::{LfsStore, StoreReport};
 
 /// The raw mutex for state that only thread-mode code touches: the flash bridge, the RNG cell and

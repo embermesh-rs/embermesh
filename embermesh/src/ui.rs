@@ -42,6 +42,8 @@ pub const EV_OFFGRID_ON: MeshEvent = MeshEvent::role(15);
 pub const EV_MSG_LIGHT_ON: MeshEvent = MeshEvent::role(16);
 /// Leave the front light to the touch pad alone.
 pub const EV_MSG_LIGHT_OFF: MeshEvent = MeshEvent::role(17);
+/// Stop the find-me alert (any press on the device).
+pub const EV_FIND_STOP: MeshEvent = MeshEvent::role(18);
 
 /// How long a time source tag stays shown after the sync (ZephCore
 /// `CONFIG_ZEPHCORE_UI_TIME_SOURCE_FRESH_HOURS`, 12).

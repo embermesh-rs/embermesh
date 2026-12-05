@@ -89,6 +89,35 @@ impl RadioWake for MeshSignals {
     }
 }
 
+/// When the find-me alert ends, the embassy ms clock as a `u32` (bit 0 set); 0 = none.
+pub static FIND_UNTIL: AtomicU32 = AtomicU32::new(0);
+
+/// Signalled when [`FIND_UNTIL`] changes, for the LED task (one waiter).
+pub static FIND_LED: Signal<Cs, ()> = Signal::new();
+
+/// Signalled when [`FIND_UNTIL`] changes, for the UI task (one waiter).
+pub static FIND_UI: Signal<Cs, ()> = Signal::new();
+
+/// Stores `until` in [`FIND_UNTIL`] and signals [`FIND_LED`] and [`FIND_UI`], only when it
+/// changed.
+pub fn publish_find(until: u32) {
+    if FIND_UNTIL.swap(until, Ordering::AcqRel) != until {
+        FIND_LED.signal(());
+        FIND_UI.signal(());
+    }
+}
+
+/// Milliseconds left of the find-me alert at `now_ms`, wrap-safe; 0 when off or expired.
+pub fn find_left_ms(now_ms: u32) -> u32 {
+    let until = FIND_UNTIL.load(Ordering::Acquire);
+    if until == 0 {
+        return 0;
+    }
+    // The wrapping difference read as signed: positive while `until` is ahead of `now_ms`.
+    let left = until.wrapping_sub(now_ms).cast_signed();
+    u32::try_from(left).unwrap_or(0)
+}
+
 /// The mock time driver is global: host tests that move or depend on it take this lock.
 #[cfg(test)]
 pub(crate) static CLOCK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -111,6 +140,49 @@ mod tests {
     use embassy_futures::select::{Either, select};
     use embassy_time::{Duration, MockDriver};
     use std::sync::Mutex;
+
+    /// `FIND_UNTIL` and its signals are global: tests that touch them take this lock.
+    static FIND: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn publish_find_signals_only_on_change() {
+        let _g = FIND.lock().unwrap_or_else(|e| e.into_inner());
+        publish_find(0);
+        FIND_LED.reset();
+        FIND_UI.reset();
+        publish_find(0);
+        assert!(!FIND_LED.signaled() && !FIND_UI.signaled());
+        publish_find(5001);
+        assert!(FIND_LED.signaled() && FIND_UI.signaled());
+        assert_eq!(FIND_UNTIL.load(Ordering::Relaxed), 5001);
+        FIND_LED.reset();
+        FIND_UI.reset();
+        publish_find(5001);
+        assert!(!FIND_LED.signaled() && !FIND_UI.signaled());
+        publish_find(0);
+        assert!(FIND_LED.signaled() && FIND_UI.signaled());
+        FIND_LED.reset();
+        FIND_UI.reset();
+    }
+
+    #[test]
+    fn find_left_ms_is_wrap_safe() {
+        let _g = FIND.lock().unwrap_or_else(|e| e.into_inner());
+        publish_find(0);
+        assert_eq!(find_left_ms(123), 0);
+        publish_find(1001);
+        assert_eq!(find_left_ms(1), 1000);
+        assert_eq!(find_left_ms(1001), 0);
+        assert_eq!(find_left_ms(2000), 0);
+        // Across the u32 wrap: until is 1001 past the wrap, now is 500 before it.
+        assert_eq!(find_left_ms(u32::MAX - 499), 1501);
+        // Just expired across the wrap.
+        publish_find(11);
+        assert_eq!(find_left_ms(20), 0);
+        publish_find(0);
+        FIND_LED.reset();
+        FIND_UI.reset();
+    }
 
     /// `TX_LED` is global: tests that touch it take this lock.
     static LED: Mutex<()> = Mutex::new(());

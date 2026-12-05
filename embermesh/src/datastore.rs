@@ -39,6 +39,8 @@ pub mod paths {
     pub const COMPANION_PREFS_JSON: &str = "/prefs.json";
     /// Legacy binary companion prefs, read once and kept for downgrades.
     pub const COMPANION_PREFS_LEGACY: &str = "/new_prefs";
+    /// The companion find-me allow list.
+    pub const COMPANION_FIND_ACL: &str = "/find_acl";
     /// Contacts, 152-byte records.
     pub const CONTACTS: &str = "/contacts3";
     /// Channels, 68-byte records.
