@@ -256,6 +256,12 @@ pub trait Persist<S: Storage> {
         let _ = (key, storage);
         Ok(())
     }
+
+    /// Streams the packet log to `out`, then the `log` reply the role held back (`Step::dump_log`).
+    /// Roles without a packet log keep the default and write nothing.
+    async fn dump_log(&mut self, storage: &mut S, out: &mut dyn FnMut(&[u8])) {
+        let _ = (storage, out);
+    }
 }
 
 /// Build facts handed to a role's boot.
@@ -350,6 +356,8 @@ pub struct Step {
     pub halt: Option<Halt>,
     /// Read this `adv_blobs` slot now (after the saves).
     pub blob_read: Option<BlobKey>,
+    /// Stream the packet log to the console now (after the saves).
+    pub dump_log: bool,
 }
 
 /// Wraps a [`Role`], applying the reboot delay and the factory-reset rules once for every
@@ -447,6 +455,7 @@ impl<Ro: Role> Driver<Ro> {
             factory_reset,
             halt,
             blob_read,
+            dump_log: fx.dump_log,
         }
     }
 
@@ -496,12 +505,24 @@ impl Default for PerformReport {
     }
 }
 
-/// Saves, then reads a requested blob, then formats (factory reset). The caller then performs `step.halt` (em-app: board
-/// reboot; em-host: rebuild the node).
+/// [`perform_with_console`] for a caller with no console: a requested packet-log dump goes
+/// nowhere.
 pub async fn perform<Ro: Persist<S>, S: Storage>(
     role: &mut Ro,
     step: &Step,
     storage: &mut S,
+) -> PerformReport {
+    perform_with_console(role, step, storage, &mut |_| {}).await
+}
+
+/// Saves, then reads a requested blob, then streams the packet log to `console`, then formats
+/// (factory reset). The caller then performs `step.halt` (em-app: board reboot; em-host:
+/// rebuild the node).
+pub async fn perform_with_console<Ro: Persist<S>, S: Storage>(
+    role: &mut Ro,
+    step: &Step,
+    storage: &mut S,
+    console: &mut dyn FnMut(&[u8]),
 ) -> PerformReport {
     let mut report = PerformReport::default();
     if !step.save.is_empty() {
@@ -509,6 +530,9 @@ pub async fn perform<Ro: Persist<S>, S: Storage>(
     }
     if let Some(key) = step.blob_read {
         report.blob = Some(role.load_blob(key, storage).await);
+    }
+    if step.dump_log {
+        role.dump_log(storage, console).await;
     }
     if step.factory_reset {
         report.format = Some(storage.format().await);
@@ -808,6 +832,7 @@ mod tests {
             factory_reset: true,
             halt: None,
             blob_read: None,
+            dump_log: false,
         };
         let rep = block_on(perform(&mut w, &step, &mut ram));
         assert_eq!(rep.save, Ok(()));
@@ -843,6 +868,7 @@ mod tests {
             factory_reset: true,
             halt: None,
             blob_read: None,
+            dump_log: false,
         };
         let rep = block_on(perform(&mut w, &step, &mut ram));
         assert_eq!(
@@ -867,6 +893,7 @@ mod tests {
             factory_reset: false,
             halt: None,
             blob_read: None,
+            dump_log: false,
         };
         let mut by_ref = &mut ram;
         let rep = block_on(perform(&mut w, &step, &mut by_ref));

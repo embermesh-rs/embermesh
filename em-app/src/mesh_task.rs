@@ -15,7 +15,7 @@ use embermesh::prefs::NodePrefs;
 use embermesh::radio_ctl::RadioCtl;
 use embermesh::role::{
     BootCfg, BootInPlace, BootReport, Driver, Halt, MeshEvent, PerformReport, Persist, Role,
-    RoleInfo, Sys, perform,
+    RoleInfo, Sys, perform_with_console,
 };
 use embermesh::storage::{Storage, StorageUsage, StoreError};
 use embermesh::ui::UiSnap;
@@ -237,11 +237,12 @@ async fn mesh_iteration<Ro: Role + Persist<S> + RoleInfo, S: Storage>(
         snap.tx_off = !io.radio.tx_gate().is_open();
         hooks.on_ui(&snap, now);
     }
-    if !step.save.is_empty() || step.blob_read.is_some() || step.factory_reset {
+    if !step.save.is_empty() || step.blob_read.is_some() || step.factory_reset || step.dump_log {
         if step.factory_reset {
             erase_bonds(s, hooks).await;
         }
-        let rep = perform(d.role_mut(), &step, s).await;
+        let console = &mut *io.console;
+        let rep = perform_with_console(d.role_mut(), &step, s, &mut |b| console.write(b)).await;
         log_report(&rep);
         if let Ok(u) = s.usage().await {
             hooks.on_storage_usage(u);

@@ -2209,3 +2209,93 @@ fn failed_datagrams_are_throttled_per_source_hash_and_counted() {
     // The real client is held until the window ends too.
     assert!(!answered(&mut w, &c, 300));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Packet log file
+// ---------------------------------------------------------------------------------------------
+
+/// What the platform does with a step's effects: the saves, then the dump to a console buffer.
+fn perform_fx(node: &mut Node, w_fx: &[(usize, Effects)]) -> Vec<u8> {
+    let mut step = Step::default();
+    for (_, f) in w_fx {
+        step.save |= f.save;
+        step.dump_log |= f.dump_log;
+    }
+    let mut out = Vec::new();
+    let rep = block_on(crate::role::perform_with_console(
+        &mut node.role,
+        &step,
+        &mut node.store,
+        &mut |b| out.extend_from_slice(b),
+    ));
+    assert_eq!(rep.save, Ok(()));
+    out
+}
+
+#[test]
+fn log_start_traffic_log_dumps_the_lines_then_eof() {
+    let (mut w, c) = world_with_client();
+    w.run(2);
+    let rep = w.nodes[0].pub_key();
+    // Off at boot: this frame is not logged.
+    w.inject(0, &c.login(&rep, 100, b"password", ROUTE_TYPE_DIRECT));
+    w.run(50);
+    assert!(console(&mut w, 0, "log start").contains("logging on"));
+    w.inject(0, &c.login(&rep, 101, b"password", ROUTE_TYPE_DIRECT));
+    w.run(400);
+
+    w.fx.clear();
+    let out = console(&mut w, 0, "log");
+    assert!(
+        !out.contains("EOF"),
+        "the reply waits for the file: {out:?}"
+    );
+    assert!(w.fx.iter().any(|(_, f)| f.dump_log));
+    let mut node = w.nodes.pop().expect("node");
+    let dumped = perform_fx(&mut node, &w.fx);
+    let text = std::string::String::from_utf8(dumped).expect("ascii");
+    assert_eq!(text.matches("RX, len=").count(), 1, "{text}");
+    assert!(
+        text.contains("TX, len="),
+        "the login reply is logged: {text}"
+    );
+    assert!(text.ends_with("  ->    EOF\r\n"), "{text:?}");
+    assert!(text.find("RX, len=").unwrap() < text.find("EOF").unwrap());
+}
+
+#[test]
+fn log_erase_removes_the_files_and_log_stop_flushes() {
+    use crate::roles::server::pktlog::PKTLOG_PATHS;
+    let (mut w, c) = world_with_client();
+    w.run(2);
+    let rep = w.nodes[0].pub_key();
+    console(&mut w, 0, "log start");
+    w.inject(0, &c.login(&rep, 101, b"password", ROUTE_TYPE_DIRECT));
+    w.run(50);
+    w.fx.clear();
+    assert!(console(&mut w, 0, "log stop").contains("logging off"));
+    assert!(w.fx.iter().any(|(_, f)| f.save.contains(SaveMask::PKTLOG)));
+    let mut node = w.nodes.pop().expect("node");
+    perform_fx(&mut node, &w.fx);
+    assert!(node.store.get(PKTLOG_PATHS[0]).is_some());
+
+    // Back in a world to type `log erase`.
+    w.nodes.push(node);
+    w.fx.clear();
+    assert!(console(&mut w, 0, "log erase").contains("log erased"));
+    let mut node = w.nodes.pop().expect("node");
+    perform_fx(&mut node, &w.fx);
+    assert!(node.store.get(PKTLOG_PATHS[0]).is_none());
+    assert!(node.store.get(PKTLOG_PATHS[1]).is_none());
+}
+
+#[test]
+fn remote_log_never_dumps() {
+    let (mut w, c) = world_with_client();
+    w.run(2);
+    admin_login(&mut w, 0, &c, 100);
+    w.fx.clear();
+    let _ = console(&mut w, 0, "log start");
+    assert!(w.fx.iter().all(|(_, f)| !f.dump_log));
+    assert!(w.nodes[0].role.handler().pktlog.is_on());
+}

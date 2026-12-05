@@ -50,6 +50,7 @@ use crate::policy::{ZcConfigSource, ZcPolicyConfig};
 use crate::prefs::{NodePrefs, cstr_bytes};
 use crate::role::Slot;
 use crate::roles::repeater::{SERVER_RESPONSE_DELAY_MS, TXT_ACK_DELAY_MS};
+use crate::roles::server::pktlog::PacketLog;
 use crate::roles::server::{
     ClockAnchor, PwMatch, ReplyEchoGuard, ReplyScope, ScopeChoice, Secret, StatsInput, TsFlush,
     admin_last, choose_reply_scope, copy_path, is_due, is_own_reply, is_unscoped_flood,
@@ -154,6 +155,8 @@ pub struct RoomMesh<A = NoUplink> {
     pub(crate) jobs: Deque<Job, JOB_QUEUE_DEPTH>,
     /// Stores the mesh hooks asked to write, drained by the role.
     pub(crate) pending_save: SaveMask,
+    /// The packet log file (`log start`, `log`, `log erase`).
+    pub(crate) pktlog: PacketLog,
     pub(crate) staged_identity: Option<LocalIdentity>,
     pub(crate) next_local_advert: Option<u32>,
     pub(crate) next_flood_advert: Option<u32>,
@@ -206,6 +209,7 @@ impl<A: UplinkHook> RoomMesh<A> {
             unique: UniqueTime::new(),
             jobs: Deque::new(),
             pending_save: SaveMask::NONE,
+            pktlog: PacketLog::new(),
             staged_identity: None,
             next_local_advert: None,
             next_flood_advert: None,
@@ -1424,13 +1428,25 @@ impl<A: UplinkHook> MeshHandler for RoomMesh<A> {
 
     /// The uplink keeps the frame for the decoded call that follows.
     fn log_rx_raw(&mut self, snr: f32, rssi: f32, raw: &[u8]) {
+        self.pktlog.note_rssi(rssi);
         self.uplink.on_rx_raw(snr, rssi, raw);
     }
 
     /// The uplink publishes the frame, stamped with the wall clock the role handed it before
     /// the poll.
-    fn log_rx(&mut self, p: &Packet, _len: usize, score: f32) {
+    fn log_rx(&mut self, p: &Packet, len: usize, score: f32) {
+        self.pktlog.push_rx(p, len, score);
         let epoch = self.uplink.rx_clock();
         self.uplink.on_rx(p, score, epoch);
+    }
+
+    /// `logTx`.
+    fn log_tx(&mut self, p: &Packet, len: usize) {
+        self.pktlog.push_tx(p, len);
+    }
+
+    /// `logTxFail`.
+    fn log_tx_fail(&mut self, p: &Packet, len: usize) {
+        self.pktlog.push_tx_fail(p, len);
     }
 }

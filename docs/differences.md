@@ -118,7 +118,15 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
 - `erase` and `region save` always reply `OK`, even if the write fails.
 - `rxduty` is honoured only by the companion and the sensor.
 - `io` on the sensor reads only.
-- Packet logging (`log start`, `log stop`, `log erase`, `log`) does nothing yet.
+- Packet logging (`log start`, `log stop`, `log erase`, `log`) works on the repeater and the room
+  server, in MeshCore's line format (time, length, type, route, payload length, SNR, RSSI, score,
+  and for path, request, response and text packets the two one-byte hashes). ZephCore writes no
+  file, and MeshCore's file grows without a limit. EmberMesh keeps two segments of 8 KiB
+  (`/packet_log`, `/packet_log.1`), so at most about 16 KiB, and drops the oldest segment when
+  both are full. Lines are written in batches (768 bytes, or 60 s after the first), on `log stop`
+  and before a reboot or power-off, so a power cut can lose the last minute. Logging is off after
+  every boot. `log` works from the local console only. No frame bytes, keys or text are logged.
+  The companion and sensor roles keep the old replies and write nothing.
 - `gps` has MeshCore 1.18's replies (`> on, active, 7 sats 3m ago, periodic (300s)`, `gps fix`,
   `gps period`, `OK` / `Error, ...`) as ZephCore 1.18.3, but not `gps once`, `gps firstfix` or
   `gps fix_stats` (they answer `Unknown command`).

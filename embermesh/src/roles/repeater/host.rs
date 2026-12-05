@@ -263,6 +263,15 @@ impl<R: Radio, A: UplinkHook> CliHost for Host<'_, '_, R, A> {
             f(c.permissions, &c.id.pub_key);
         }
     }
+    fn set_logging(&mut self, on: bool) {
+        self.zc.inner_mut().pktlog.set_on(on);
+    }
+    fn erase_log(&mut self) {
+        self.zc.inner_mut().pktlog.request_erase();
+    }
+    fn dump_log(&mut self) {
+        self.zc.inner_mut().pktlog.request_dump();
+    }
     fn console_write(&mut self, bytes: &[u8]) {
         self.sys.console.write(bytes);
     }
