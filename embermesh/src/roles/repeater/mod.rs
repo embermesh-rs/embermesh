@@ -16,6 +16,7 @@
 //! Not in this role: mesh time sync, adaptive CAD, auto-shutdown and battery
 //! alert, GPS and the packet log file.
 
+pub mod flood_filter;
 mod handler;
 mod host;
 #[cfg(test)]
