@@ -61,7 +61,7 @@ On a companion, a contact with the remote-CLI permission reaches only these comm
 upstream's companion has): `get`/`set radio`, `freq`, `af`, `dutycycle`, `int.thresh`, `cad`,
 `radio.rxgain`, `tx`, `rxdelay`, `txdelay`, `direct.txdelay`, `agc.reset.interval`,
 `path.hash.mode`, `multi.acks`, `name`, `tz.offset`; `reboot`, `poweroff`, `shutdown`, `board`,
-`ver`. Anything else replies `Unknown command`. (Upstream's list also names `set pin` and the
+`ver`, and **(EM)** the [find me](#find-me) commands. Anything else replies `Unknown command`. (Upstream's list also names `set pin` and the
 `wifi.*` commands. EmberMesh passes them through, but it does not implement them, so they reply
 `unknown config: ...`. Change the BLE PIN from the app.)
 
@@ -391,6 +391,142 @@ The same contact delivers the node's own notices:
 Turning `v.contact` off removes the contact from the app. A `get prv.key` run in the v-contact
 chat leaves the key in the message history and the node's offline queue: use USB instead.
 
+## Find me
+
+**(EM)** Companion only. Makes a lost companion beep and flash, and lets a second companion
+trigger that over the mesh and read how well it heard the reply. On every other role these
+commands reply as unknown commands. Why they exist and how they differ from FluxCore's:
+[differences.md](differences.md#cli).
+
+Two nodes are involved:
+
+- The **lost node** sounds the alert. You prepare it before it is lost: put the finder on its
+  allow list.
+- The **finder** sends the request and shows the reading.
+
+Each must have the other as a contact.
+
+### Alert on this node
+
+| Command | Reply |
+|---|---|
+| `find me` | Alert for 120 s. `> on left=<s>s` |
+| `find me <1-600>` | Alert for that many seconds. `> on left=<s>s`. Any other value gives `Error: range 1-600` |
+| `find me stop` | `> off` |
+
+A new `find me` never shortens a running alert: the alert ends at the later of the old end and the
+new one. A press on any button also stops it (see [What the device does](#what-the-device-does)).
+A reboot, power-off or flat battery ends it too.
+
+### Find another node
+
+| Command | Reply |
+|---|---|
+| `find beep <name\|hex>` | `OK`. Queues a `find me` (120 s) to that contact |
+| `find stop <name\|hex>` | `OK`. Queues a `find me stop` |
+
+`<name>` is the contact's exact name. `<hex>` is the start of its public key, at least 8 hex
+digits, an even number. If no contact has that name, the argument is tried as a key. Errors:
+`Error: contact not found`, `Error: ambiguous name`.
+
+`OK` means the request was queued, not that the lost node answered. Read the answer with
+`get find.last`. The finder waits 60 s for it. A newer `find beep` before the request goes out
+replaces the older one.
+
+### Read the state
+
+| Command | Reply |
+|---|---|
+| `get find` | `> off allow=<n>` or `> on left=<s>s allow=<n>`. `allow` is the size of the allow list |
+| `get find.allow` | `> none`, or `> <name>,<name>,...`. A key that is not a contact any more shows as 16 hex digits. A long list is cut with `...` |
+| `get find.last` | `> none`, or the last reading, below |
+
+`get find.last` looks like this:
+
+```
+get find.last
+> Bob on left=118s out=-92/5.50 back=-88/3.00 hops=0/0 trend=closer age=3s
+```
+
+| Field | Meaning |
+|---|---|
+| `Bob` | The contact (hex if it is not a contact any more) |
+| `on` or `off` | Whether the lost node's alert was running when it replied |
+| `left=<s>s` | Seconds of alert it had left; 0 when off |
+| `out=<rssi>/<snr>` | Your request as the lost node heard it: RSSI in dBm, SNR in dB. `?/?` if unknown |
+| `back=<rssi>/<snr>` | Its reply as you heard it |
+| `hops=<out>/<back>` | Hops on each leg. `0` is direct radio contact. `?` is unknown |
+| `trend=` | `first`, `closer`, `farther`, `steady` or `n/a`. See [Judge the distance](#judge-the-distance) |
+| `age=<s>s` | Seconds since the reply arrived. If no reply comes, the old reading stays and `age` grows |
+
+### Who may trigger it
+
+On the lost node, a contact can send `find me` (and `find me stop`) in two ways:
+
+- **On the allow list.** The contact may run `find me` and `find me stop`, and nothing else. Any
+  other command from it goes to the app as a message, as for any contact.
+- **With the remote-CLI permission.** The contact may run every command a remote companion
+  contact can run (see [Local and remote](#local-and-remote)), and also `find me`, `find beep`,
+  `find stop`, `get find*` and `set find.*`.
+
+Anyone else gets no alert and no reply; the request goes to the app as a message.
+
+| Command | Reply |
+|---|---|
+| `set find.allow <name\|hex>` | `OK`, or `Error: contact not found`, `Error: ambiguous name`, `Error: list full` |
+| `set find.deny <name\|hex\|all>` | `OK`, or `Error: not in list`. A hex key of 8 digits or more removes an entry whose contact was deleted |
+
+The list holds 8 contacts and is saved in `/find_acl`. If that file cannot be read, the list is
+empty and remote finding is off. Allow only contacts you trust: anyone on the list can make the
+node beep and flash for up to 10 minutes at a time and learns the signal strength of your node.
+
+A request is dropped, with no reply, if its timestamp is not newer than the contact's last
+accepted one. A finder whose clock went backwards is ignored until its clock passes that
+timestamp; the app sets the clock when it connects.
+
+### How to send these commands
+
+The stock MeshCore app cannot send CLI text to a contact. Use one of these instead:
+
+- The CLI of an EmberMesh companion (USB console, or the app's CLI on that companion): run
+  `find beep <name>` there.
+- meshcore-cli's `cmd`, to send the line `find me` to the contact as a CLI command.
+
+The lost node's reply comes back to the finder as a normal CLI-data message, so the app also
+shows it.
+
+### What the device does
+
+| Board | Buzzer | LED | Screen |
+|---|---|---|---|
+| Heltec T1 | Three 2700 Hz beeps every 2 s, **even when the buzzer is muted** | Strobes 150 ms on, 350 ms off | Full-screen "FIND ME" with the seconds left, backlight held on |
+| LilyGo T-Echo | None | Strobes | "FIND ME" overlay, drawn once and cleared at the end, front light on |
+| Other nRF and ESP32-S3 companions | None | Strobes, on the board's heartbeat LED | None |
+
+- The LED strobe replaces the heartbeat and the message flash, and **shows even with LEDs off**
+  (`set leds off`). On a board where one LED also shows transmit, a transmit still lights it.
+- On the T1 and T-Echo, any button press stops the alert, and the press does nothing else.
+- The alert also ends when its time is up, on `find me stop`, and on reboot, power-off or a flat
+  battery.
+
+### Judge the distance
+
+The reading tells you warmer or colder. It does not give a distance, and no command prints
+metres.
+
+- **Trend only on direct links.** `trend` is computed only when both legs are direct (`hops=0/0`),
+  from the mean of the two RSSIs. A change of 3 dB or more from the previous reading of the same
+  contact is `closer` or `farther`; less is `steady`; the first direct reading is `first`. Through
+  a repeater the reading belongs to the repeater, so `trend=n/a`, and the next direct reading
+  starts again at `first`.
+- **Take 3 or more samples.** One reading says little. A body, the antenna's angle or a wall moves
+  RSSI by 10 dB or more. Run `find beep`, wait for `get find.last` to change (its `age` resets),
+  and repeat.
+- **Turn while you sample.** Turn on the spot between readings, or step a few paces, and compare
+  the trend. Move toward the direction where it says `closer`.
+- Trust RSSI over SNR. SNR stops rising when you are close.
+- Only in free space does 6 dB mean about half or double the distance. Indoors it does not.
+
 ## Observer
 
 The observer (ESP32-S3 only) has its own small console, ported from ZephCore's observer. It does
@@ -453,7 +589,8 @@ No command reads back the WiFi PSK or the MQTT password.
 
 **EM-only**: `get radio.active` and its `dc:` field; `get mac.throttled` (repeater, room server, sensor: datagrams not decrypted because their source hash spent its failure budget); the `Err - radio ...` refusals on `advert`,
 `advert.zerohop` and `discover.neighbors`; `get/set flood.retry`, `flood.retry.wait`,
-`flood.advert.gap` and `flood.rate`, `get flood.retry.stats` and `get flood.drop.stats`.
+`flood.advert.gap` and `flood.rate`, `get flood.retry.stats` and `get flood.drop.stats`; the
+companion's [find me](#find-me) commands.
 
 ## Defaults of a fresh node
 

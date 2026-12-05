@@ -91,6 +91,22 @@ Changed state at most four times per boot; further changes last until the link e
 image from before this table holds the old handles and never subscribed: refresh its services
 once (see [ota.md](ota.md)).
 
+## BLE connection pacing
+
+ZephCore asks the phone, after the first sync, for a 15 to 45 ms connection interval with
+latency 4. The node may then skip 4 connection events, so one app request can wait up to
+225 ms. EmberMesh keeps those values at rest and adds a faster mode for bursts:
+
+- When the app writes twice within 1 s, the companion asks the phone for 15 to 30 ms with
+  latency 0.
+- After 15 s with no writes, it asks for ZephCore's 15 to 45 ms with latency 4 again.
+- Requests are at least 2 s apart. The phone decides: if it refuses the fast mode, the
+  companion asks again on a later burst, and after 3 refusals it stops asking on that link.
+  Dropping the link resets the state.
+
+This changes BLE timing only, has no setting, and does not touch the radio or the companion
+protocol. It applies to the nRF52840, nRF54L15 and ESP32-S3 companions.
+
 ## Storage and files
 
 - **Never formats a volume that has data**. ZephCore formats after any failed mount.
@@ -125,6 +141,22 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
     only.
   - **Repeater only.** `flood.advert.gap` and `flood.rate` act only on a repeater. On a
     companion, room server or sensor both `get` and `set` reply `Error: not supported on <role>`.
+- Find me is new on the companion: `find me`, `find beep`, `find stop`, `get find`,
+  `get find.allow`, `get find.last`, `set find.allow` and `set find.deny`. Usage:
+  [cli.md](cli.md#find-me).
+  - **Not in ZephCore.** These are EmberMesh additions. FluxCore has similar commands, but
+    EmberMesh does not claim to talk to FluxCore's: the request is a plain CLI-command message
+    with the text `find me`, and the reply text is EmberMesh's own.
+  - **`/find_acl`.** The allow list is stored in its own file, `/find_acl` (magic `EMF1`, up to 8
+    key prefixes). ZephCore ignores it. After a move back to ZephCore the list is kept, and
+    ignored.
+  - **The alert overrides mute and LED-off.** The T1 buzzer sounds with the buzzer muted. The LED
+    strobes with `set leds off`. ZephCore has no such alert.
+  - **A flagged contact's `find ...` lines now run.** On a companion, a contact with the
+    remote-CLI permission used to get `Unknown command` for `find ...` lines. It now runs them.
+    A contact on the allow list, without the permission, can run only `find me` and
+    `find me stop`.
+  - **Remote CLI.** Other remote commands are unchanged.
 - `get mac.throttled` is new (repeater, room server, sensor): datagrams not decrypted because
   their source hash spent its failure budget, since boot.
 - `get radio.active` is new. It also shows the RX duty-cycle state (`dc:on`, `dc:off`,
