@@ -38,10 +38,10 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   `bringup_nrf54_lr2021` dev image) are for development and test: their images are built, never
   released, until soaked (and, for the LR2021, until the PRAM licence review is done). Roles: `companion`, `repeater`, `room-server`, `sensor`,
   `kiss`, the uplink images `repeater-uplink` and `room-server-uplink` (ESP32-S3 boards only,
-  feature `wifi`, about 1.38 MB; the same node role as `repeater` and `room-server`, so an OTA moves
+  feature `wifi`, about 1.1 MB; the same node role as `repeater` and `room-server`, so an OTA moves
   a node between them; released on the XIAO ESP32-S3 (`UPLINK_RELEASED` in
   `xtask/src/table.rs`), the RAK3112 ones are dev and test only), and `observer` (ESP32-S3 boards only, feature `wifi`; released on the XIAO ESP32-S3 (`OBSERVER_RELEASED`
-  in `xtask/src/table.rs`), the RAK3112 one is dev and test only; about 1.2 MB), and the bridge repeaters
+  in `xtask/src/table.rs`), the RAK3112 one is dev and test only; about 1.0 MB), and the bridge repeaters
   `repeater-bridge-rs232` (XIAO nRF52840, RAK3401, XIAO ESP32-S3, RAK3112; feature `rs232-bridge`)
   and `repeater-bridge-espnow` (ESP32-S3 boards; feature `espnow-bridge`), the same node role as
   `repeater`, released on the XIAO nRF52840, RAK3401 and XIAO ESP32-S3 (`BRIDGE_RELEASED` in
@@ -50,7 +50,8 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
 - Output goes to `fw-nrf/out/` (ESP32-S3: `fw-esp/out/`). Details: `docs/building.md`,
   `docs/flashing.md`.
 - On the ESP32-S3 boards, `--serial` is required and is the board's MAC (`AA:BB:CC:DD:EE:FF`).
-- ESP32-S3 toolchain: `cargo install espup --locked`, then
+- ESP32-S3 toolchain (the `wifi` images also compile MbedTLS from C: they need `cmake` and `make`
+  on the host, with the Xtensa GCC and the `libclang` that espup provides): `cargo install espup --locked`, then
   `espup install --targets esp32s3 --toolchain-version 1.97.0.0`; `cargo install espflash --locked`
   (4 or newer); `pipx install esptool` (5 or newer). `cargo xtask` reads `~/export-esp.sh` itself:
   the file must be a regular file you own that group and others cannot write (`chmod go-w
