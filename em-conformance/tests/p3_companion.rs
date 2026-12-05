@@ -28,6 +28,7 @@ use embermesh::link::{CompanionLink, Frame, LinkBusy, LinkEvent, NullConsole};
 use embermesh::prefs::{BuildDefaults, NodePrefs};
 use embermesh::role::{BootCfg, MeshEvent, Role, Step, Sys, perform};
 use embermesh::roles::companion::CompanionRole;
+use embermesh::roles::companion::vcontact::VContact;
 use embermesh::storage::ram::{RamStorage, block_on};
 use embermesh::testkit::{FakeBoard, RecordingRadioCtl, XorShiftRng};
 use meshcore::consts::MAX_TRANS_UNIT;
@@ -495,22 +496,31 @@ fn canon(f: &[u8], me: &LocalIdentity, peers: &[[u8; 32]]) -> String {
 
 /// App frames in comparable form. The one app-side byte run ZephCore draws from the RNG is masked
 /// (zeroed), and only it: the tag of the `PACKET_SENT` that answers a v-contact
-/// `SEND_TELEMETRY_REQ` (`VContact.cpp`, `getRNG()->random(&tag, 4)`), in the steps whose input
-/// is such a request.
-fn canon_app(c: &Value, ks: &[usize], frames: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+/// `SEND_TELEMETRY_REQ` (`VContact.cpp`, `getRNG()->random(&tag, 4)`). For each step of `ks`
+/// whose input is a telemetry request addressed to the v-contact (its key at bytes 4..36, derived
+/// from the session identity), the first not yet masked `PACKET_SENT` is masked; the Rust tag must
+/// not be 0 (`tag == 0` becomes 1).
+fn canon_app(c: &Value, ks: &[usize], frames: Vec<Vec<u8>>, rust: bool) -> Vec<Vec<u8>> {
+    if c["input"]["vcontact"] != true {
+        return frames;
+    }
     let steps = c["input"]["steps"].as_array().unwrap();
-    let telemetry_req = c["input"]["vcontact"] == true
-        && ks.iter().any(|&k| {
-            k > 0
-                && steps[k - 1]["ev"] == "app"
-                && steps[k - 1]["frame"]
-                    .as_str()
-                    .is_some_and(|f| f.len() >= 2 * 36 && f.starts_with("27"))
-        });
+    let me = LocalIdentity::import(&unhex(c["input"]["self_prv"].as_str().unwrap())).unwrap();
+    let vkey = VContact::derive_key(&me);
+    let mut to_mask = ks
+        .iter()
+        .filter(|&&k| k > 0 && steps[k - 1]["ev"] == "app")
+        .filter_map(|&k| steps[k - 1]["frame"].as_str().map(unhex))
+        .filter(|f| f.len() >= 36 && f[0] == 0x27 && f[4..36] == vkey)
+        .count();
     frames
         .into_iter()
         .map(|mut f| {
-            if telemetry_req && f.len() == 10 && f[0] == 0x06 {
+            if to_mask > 0 && f.len() == 10 && f[0] == 0x06 {
+                to_mask -= 1;
+                if rust {
+                    assert_ne!(&f[2..6], &[0; 4], "v-contact telemetry tag 0");
+                }
                 f[2..6].fill(0);
             }
             f
@@ -576,8 +586,8 @@ fn compare(c: &Value) -> Vec<Diff> {
         }
     }
     for ((ks, oa, ot), (_, ra, rt)) in o.into_iter().zip(r) {
-        let oa = canon_app(c, &ks, oa);
-        let ra = canon_app(c, &ks, ra);
+        let oa = canon_app(c, &ks, oa, false);
+        let ra = canon_app(c, &ks, ra, true);
         if oa != ra {
             d.push(Diff {
                 case: id.clone(),

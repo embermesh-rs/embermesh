@@ -28,6 +28,10 @@ pub const VC_DEDUP_SLOTS: usize = 16;
 /// How long `SEND_CONFIRMED` is held after its `PACKET_SENT` (`VCONTACT_CONFIRM_DELAY_MS`): sent
 /// at once, the app can see the confirm before the sent reply's timeout is set up.
 pub const VC_CONFIRM_DELAY_MS: u32 = 300;
+// A `reboot` (or other halt) sent through the v-contact must not cut off its own confirm: the
+// driver's fixed halt delay is longer than the confirm's, so the confirm always goes first. This
+// replaces ZephCore's reboot gate on a pending confirm (`CompanionCLI.h:55`).
+const _: () = assert!(VC_CONFIRM_DELAY_MS < crate::role::REBOOT_DELAY_MS);
 /// Longest text of one v-contact message (a queued frame holds 172 bytes, the header takes 16).
 pub const VC_CHUNK_MAX: usize = 150;
 /// Notices held while the clock is not valid yet.
