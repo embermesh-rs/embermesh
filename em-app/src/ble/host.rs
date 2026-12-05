@@ -13,7 +13,9 @@
 //! - IO capability DisplayOnly with a fixed passkey, bonding on, LE Secure Connections only
 //!   (TrouBLE is built without `legacy-pairing`, so legacy pairing does not exist);
 //! - advertising uses the identity address; connection parameters are left alone until the app's initial sync is done, then
-//!   requested once (15-45 ms, latency 4, supervision 5 s; ZephCore `zephcore_ble_conn_params_ready`);
+//!   requested once (15-45 ms, latency 4, supervision 5 s; ZephCore `zephcore_ble_conn_params_ready`).
+//!   A burst of app writes asks for 15-30 ms, latency 0 (see [`super::ConnPace`]), and 15 s without writes
+//!   goes back to the relaxed ones;
 //! - a connection that does not get encrypted within 15 s is dropped;
 //! - the passkey and frame contents are never logged.
 //!
@@ -28,7 +30,7 @@ use core::future::pending;
 
 use bt_hci::cmd::le::{LeConnUpdate, LeReadLocalSupportedFeatures};
 use bt_hci::controller::{ControllerCmdAsync, ControllerCmdSync};
-use embassy_futures::select::{Either, Either3, Either4, select, select3, select4};
+use embassy_futures::select::{Either, Either3, Either5, select, select3, select5};
 use embassy_sync::blocking_mutex::raw::RawMutex;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use trouble_host::prelude::*;
@@ -39,11 +41,12 @@ use super::bonds::{
 };
 use super::{
     BleParams, BleShared, CONN_INTERVAL_MAX_UNITS, CONN_INTERVAL_MIN_UNITS, CONN_LATENCY,
-    CONN_SUPERVISION_MS, DISCONNECT_GRACE_MS, DeviceInformation, NameWrite, NotifyVerdict,
-    PPCP_LATENCY, PPCP_MAX_INTERVAL_UNITS, PPCP_MIN_INTERVAL_UNITS, PPCP_TIMEOUT_UNITS,
-    PairBackoff, SC_CONFIRM_TIMEOUT_MS, SC_INDICATE_DELAY_MS, SC_RANGE_ALL, SECURITY_TIMEOUT_MS,
-    ScAttempts, WriteVerdict, cccd_indicates, gap_name_write_verdict, notify_verdict,
-    reconnect_plan, service_changed_due, table_tag,
+    CONN_SUPERVISION_MS, ConnPace, DISCONNECT_GRACE_MS, DeviceInformation, FAST_INTERVAL_MAX_UNITS,
+    FAST_INTERVAL_MIN_UNITS, FAST_LATENCY, NameWrite, NotifyVerdict, PPCP_LATENCY,
+    PPCP_MAX_INTERVAL_UNITS, PPCP_MIN_INTERVAL_UNITS, PPCP_TIMEOUT_UNITS, PaceRequest, PairBackoff,
+    SC_CONFIRM_TIMEOUT_MS, SC_INDICATE_DELAY_MS, SC_RANGE_ALL, SECURITY_TIMEOUT_MS, ScAttempts,
+    WriteVerdict, cccd_indicates, gap_name_write_verdict, notify_verdict, reconnect_plan,
+    service_changed_due, table_tag,
 };
 #[cfg(feature = "ble-dfu")]
 use super::{DFU_JUMP_DELAY_MS, DfuControl, dfu_control_verdict};
@@ -653,6 +656,8 @@ async fn serve<C: ConnUpdateController>(
     let mut pairing_started = false;
     // The link was ever encrypted (a bonded reconnect): never penalised.
     let mut was_encrypted = false;
+    // Connection-parameter pacing for this link; dropped with it.
+    let mut pace = ConnPace::new();
     let end = loop {
         let up = shared.link_up.load(core::sync::atomic::Ordering::Acquire);
         let timeout = async {
@@ -683,13 +688,20 @@ async fn serve<C: ConnUpdateController>(
                 pending().await
             }
         };
+        let pace_timer = async {
+            match pace.due_ms(pace_now_ms()) {
+                Some(ms) => Timer::after_millis(u64::from(ms)).await,
+                None => pending().await,
+            }
+        };
         let event = select3(
             conn.next(),
-            select4(
+            select5(
                 shared.disconnect.wait(),
                 shared.factory_reset.wait(),
                 timeout,
                 shared.conn_params.wait(),
+                pace_timer,
             ),
             outgoing,
         )
@@ -793,8 +805,11 @@ async fn serve<C: ConnUpdateController>(
                 }
                 GattConnectionEvent::Gatt { event } => {
                     let sc_cccd = sc.map(|sc| sc.cccd);
-                    let (enter_dfu, sc_written) =
+                    let (enter_dfu, sc_written, rx_written) =
                         handle_gatt(server, shared, conn, event, sc_cccd).await;
+                    if rx_written && let Some(req) = pace.on_write(pace_now_ms()) {
+                        request_pace(stack, conn, &mut pace, req).await;
+                    }
                     // Before `peer` is set (the link not yet encrypted with a stored bond), a
                     // write is not the bonded phone's: `bonded_reconnect` replaces it.
                     if sc_written
@@ -817,26 +832,26 @@ async fn serve<C: ConnUpdateController>(
                 }
                 _ => {}
             },
-            Either3::Second(Either4::First(())) => {
+            Either3::Second(Either5::First(())) => {
                 log::info!("disconnect requested");
                 conn.raw().disconnect();
             }
-            Either3::Second(Either4::Second(())) => {
+            Either3::Second(Either5::Second(())) => {
                 log::info!("factory reset requested: disconnecting");
                 conn.raw().disconnect();
                 break End::FactoryReset;
             }
-            Either3::Second(Either4::Third(Wake::Grace)) => {
+            Either3::Second(Either5::Third(Wake::Grace)) => {
                 log::warn!("no disconnect event after the request; abandoning the link");
                 break End::Link;
             }
-            Either3::Second(Either4::Third(Wake::ServiceChanged)) => {
+            Either3::Second(Either5::Third(Wake::ServiceChanged)) => {
                 sc_at = None;
                 if let (Some(sc), Some(p)) = (sc, peer.as_mut()) {
                     indicate_service_changed(sc, bonds, conn, p, sc_attempts).await;
                 }
             }
-            Either3::Second(Either4::Third(Wake::Security)) => {
+            Either3::Second(Either5::Third(Wake::Security)) => {
                 log::warn!("security timeout: not authenticated, disconnecting");
                 // An idle link that never started pairing is just dropped, no backoff.
                 if !failed && pairing_started && !was_encrypted {
@@ -847,9 +862,16 @@ async fn serve<C: ConnUpdateController>(
                 deadline = None;
                 grace = Some(Instant::now() + Duration::from_millis(DISCONNECT_GRACE_MS));
             }
-            Either3::Second(Either4::Fourth(())) => {
-                if shared.take_conn_params_request() {
-                    request_conn_params(stack, conn).await;
+            Either3::Second(Either5::Fourth(())) => {
+                if shared.take_conn_params_request()
+                    && let Some(req) = pace.on_sync_finished(pace_now_ms())
+                {
+                    request_pace(stack, conn, &mut pace, req).await;
+                }
+            }
+            Either3::Second(Either5::Fifth(())) => {
+                if let Some(req) = pace.poll(pace_now_ms()) {
+                    request_pace(stack, conn, &mut pace, req).await;
                 }
             }
             Either3::Third(frame) => send_frame(server, conn, &frame).await,
@@ -901,24 +923,66 @@ impl<C> ConnUpdateController for C where
 {
 }
 
-/// Asks the phone for the relaxed post-sync connection parameters. The phone may refuse or pick
-/// other values; a failure only costs power, so it is logged and forgotten.
+/// The millisecond clock [`ConnPace`] runs on: `embassy_time` truncated to 32 bits (it only
+/// ever takes differences).
+fn pace_now_ms() -> u32 {
+    Instant::now().as_millis() as u32
+}
+
+/// Makes one pacing request and reports its outcome to `pace`.
+async fn request_pace<C: ConnUpdateController>(
+    stack: &Stack<'_, C, DefaultPacketPool>,
+    conn: &GattConnection<'_, '_, DefaultPacketPool>,
+    pace: &mut ConnPace,
+    req: PaceRequest,
+) {
+    let ok = request_conn_params(stack, conn, req).await;
+    pace.on_result(req, ok);
+}
+
+/// Asks the phone for the burst or the relaxed connection parameters. The phone may refuse or
+/// pick other values; a failure only costs power, so it is logged. True when the request went
+/// through.
 async fn request_conn_params<C: ConnUpdateController>(
     stack: &Stack<'_, C, DefaultPacketPool>,
     conn: &GattConnection<'_, '_, DefaultPacketPool>,
-) {
+    req: PaceRequest,
+) -> bool {
     let unit = Duration::from_micros(1_250);
+    let (min, max, latency) = match req {
+        PaceRequest::Fast => (
+            FAST_INTERVAL_MIN_UNITS,
+            FAST_INTERVAL_MAX_UNITS,
+            FAST_LATENCY,
+        ),
+        PaceRequest::Relaxed => (
+            CONN_INTERVAL_MIN_UNITS,
+            CONN_INTERVAL_MAX_UNITS,
+            CONN_LATENCY,
+        ),
+    };
     let params = RequestedConnParams {
-        min_connection_interval: unit * u32::from(CONN_INTERVAL_MIN_UNITS),
-        max_connection_interval: unit * u32::from(CONN_INTERVAL_MAX_UNITS),
-        max_latency: CONN_LATENCY,
+        min_connection_interval: unit * u32::from(min),
+        max_connection_interval: unit * u32::from(max),
+        max_latency: latency,
         min_event_length: Duration::from_secs(0),
         max_event_length: Duration::from_secs(0),
         supervision_timeout: Duration::from_millis(u64::from(CONN_SUPERVISION_MS)),
     };
     match conn.raw().update_connection_params(stack, &params).await {
-        Ok(()) => log::info!("post-sync conn params requested: 15-45 ms, latency 4"),
-        Err(e) => log::warn!("post-sync conn param update failed: {e:?}"),
+        Ok(()) => {
+            match req {
+                PaceRequest::Fast => log::info!("conn params requested: fast, 15-30 ms, latency 0"),
+                PaceRequest::Relaxed => {
+                    log::info!("conn params requested: relaxed, 15-45 ms, latency 4");
+                }
+            }
+            true
+        }
+        Err(e) => {
+            log::warn!("conn param update failed: {e:?}");
+            false
+        }
     }
 }
 
@@ -1138,10 +1202,11 @@ async fn handle_gatt(
     conn: &GattConnection<'_, '_, DefaultPacketPool>,
     event: GattEvent<'_, '_, DefaultPacketPool>,
     sc_cccd: Option<u16>,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     let rx_handle = server.nus.rx.handle;
     let tx_cccd = server.nus.tx.cccd_handle;
     let mut enter_dfu = false;
+    let mut rx_written = false;
     let sc_written = matches!(&event, GattEvent::Write(e) if Some(e.handle()) == sc_cccd);
     let reply = match event {
         GattEvent::NotAllowed(e) => {
@@ -1155,7 +1220,10 @@ async fn handle_gatt(
         GattEvent::Write(e) if e.handle() == rx_handle => {
             let verdict = e.with_data(|offset, data| shared.accept_write(offset, data));
             match verdict {
-                WriteVerdict::Accepted => e.accept(),
+                WriteVerdict::Accepted => {
+                    rx_written = true;
+                    e.accept()
+                }
                 WriteVerdict::InvalidLength => {
                     log::warn!("NUS RX rejected: empty, at an offset or too long");
                     e.reject(AttErrorCode::INVALID_ATTRIBUTE_VALUE_LENGTH)
@@ -1217,9 +1285,10 @@ async fn handle_gatt(
             log::warn!("GATT response failed: {e:?}");
             // No reboot unless the phone got its answer.
             enter_dfu = false;
+            rx_written = false;
         }
     }
-    (enter_dfu, sc_written)
+    (enter_dfu, sc_written, rx_written)
 }
 
 /// Sends one frame as one notification, only on an authenticated, subscribed link and when it
