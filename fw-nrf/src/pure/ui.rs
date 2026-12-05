@@ -445,6 +445,39 @@ fn age(s: &mut String<8>, secs: u32) {
     };
 }
 
+/// Whole seconds shown for the find-me alert with `left_ms` left (rounded up, so the last
+/// second reads 1 and 0 means over).
+pub const fn find_secs(left_ms: u32) -> u32 {
+    left_ms.div_ceil(1000)
+}
+
+/// Draws the full-screen find-me alert: "FIND ME", the seconds left (`None`: not shown, for a
+/// panel drawn once) and "press to stop".
+pub fn render_find(fb: &mut FrameBuf, secs: Option<u32>) {
+    let (big, small) = if EPD { (4, 2) } else { (3, 1) };
+    let centre = |fb: &mut FrameBuf, y: usize, text: &str, scale: usize| {
+        let x = WIDTH.saturating_sub(text.len() * CELL_W * scale) / 2;
+        fb.text(x, y, text, scale);
+    };
+    fb.clear();
+    fb.pen(ERROR);
+    centre(fb, HEIGHT / 8 + 2, "FIND ME", big);
+    if let Some(secs) = secs {
+        let mut s: String<16> = String::new();
+        // Overflow only truncates the row.
+        let _ = write!(s, "{secs} s left");
+        fb.pen(WHITE);
+        centre(
+            fb,
+            HEIGHT * 5 / 8 - 14 * (small - 1),
+            &s,
+            small + usize::from(EPD),
+        );
+    }
+    fb.pen(DIM);
+    centre(fb, HEIGHT - 10 * small - 4, "press to stop", small);
+}
+
 /// Draws page number `idx` of `pages` (the top bar and dots included) over a cleared buffer; a
 /// pairing in progress replaces the page with the passkey.
 pub fn render(fb: &mut FrameBuf, info: &Info, live: &Live, pages: &[Page], idx: usize) {
@@ -880,6 +913,42 @@ pub fn prev(idx: usize, total: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_seconds_round_up() {
+        assert_eq!(find_secs(0), 0);
+        assert_eq!(find_secs(1), 1);
+        assert_eq!(find_secs(1000), 1);
+        assert_eq!(find_secs(1001), 2);
+        assert_eq!(find_secs(120_000), 120);
+        assert_eq!(find_secs(u32::MAX), 4_294_968);
+    }
+
+    fn pixels(fb: &FrameBuf) -> std::vec::Vec<bool> {
+        (0..HEIGHT)
+            .flat_map(|y| (0..WIDTH).map(move |x| (x, y)))
+            .map(|(x, y)| fb.pixel(x, y))
+            .collect()
+    }
+
+    #[test]
+    fn find_overlay_draws_and_differs_by_seconds() {
+        let mut a = FrameBuf::new();
+        let mut b = FrameBuf::new();
+        render_find(&mut a, Some(120));
+        render_find(&mut b, Some(99));
+        assert_ne!(pixels(&a), pixels(&b));
+        let mut c = FrameBuf::new();
+        render_find(&mut c, None);
+        assert_ne!(pixels(&a), pixels(&c));
+        let blank = FrameBuf::new();
+        assert_ne!(pixels(&c), pixels(&blank), "text is drawn");
+        // The same call twice gives the same picture, and a huge count truncates, not panics.
+        let mut d = FrameBuf::new();
+        render_find(&mut d, Some(120));
+        assert_eq!(pixels(&a), pixels(&d));
+        render_find(&mut d, Some(u32::MAX));
+    }
 
     #[test]
     fn a_page_change_alone_forces_a_redraw() {
