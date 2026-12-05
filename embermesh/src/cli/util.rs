@@ -488,6 +488,7 @@ fn write_big_int(w: &mut dyn Write, mant: u64, shift: u32) -> fmt::Result {
 pub(crate) struct Utc {
     pub(crate) hour: u32,
     pub(crate) min: u32,
+    pub(crate) sec: u32,
     pub(crate) day: u32,
     pub(crate) month: u32,
     pub(crate) year: i64,
@@ -510,6 +511,7 @@ pub(crate) fn gmtime(t: u32) -> Utc {
     Utc {
         hour: rem / 3600,
         min: (rem % 3600) / 60,
+        sec: rem % 60,
         day,
         month,
         year,

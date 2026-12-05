@@ -373,6 +373,7 @@ fn replay(c: &Value) -> (Buckets, Fx) {
                 factory_reset: fx.factory_reset,
                 halt: None,
                 blob_read: fx.blob_read,
+                dump_log: false,
             };
             if !fx.save.is_empty() || fx.blob_read.is_some() || fx.factory_reset {
                 block_on(perform(&mut *role, &step, &mut storage));

@@ -43,6 +43,7 @@ use crate::ext::timesync::MeshTimeSync;
 use crate::policy::{ZcConfigSource, ZcPolicyConfig};
 use crate::prefs::{LOOP_DETECT_MINIMAL, LOOP_DETECT_MODERATE, NodePrefs, cstr_bytes};
 use crate::role::Slot;
+use crate::roles::server::pktlog::PacketLog;
 use crate::roles::server::{
     ClockAnchor, PwMatch, ReplyEchoGuard, ReplyRoute, ReplyScope, ScopeChoice, Secret, StatsInput,
     TsFlush, admin_last, choose_reply_route, choose_reply_scope, copy_path, hop_limit_exceeded,
@@ -157,6 +158,8 @@ pub struct RepeaterMesh<A = NoUplink> {
     pub(crate) jobs: Deque<Job, JOB_QUEUE_DEPTH>,
     /// Stores the mesh hooks asked to write, drained by the role.
     pub(crate) pending_save: SaveMask,
+    /// The packet log file (`log start`, `log`, `log erase`).
+    pub(crate) pktlog: PacketLog,
     pub(crate) staged_identity: Option<LocalIdentity>,
     /// The contention tracker's flood-delay factor, refreshed by the role before each poll.
     pub(crate) flood_factor: f32,
@@ -215,6 +218,7 @@ impl<A: UplinkHook> RepeaterMesh<A> {
             unique: UniqueTime::new(),
             jobs: Deque::new(),
             pending_save: SaveMask::NONE,
+            pktlog: PacketLog::new(),
             staged_identity: None,
             flood_factor: 0.0,
             next_local_advert: None,
@@ -1393,13 +1397,25 @@ impl<A: UplinkHook> MeshHandler for RepeaterMesh<A> {
 
     /// `logRxRaw`: the uplink keeps the frame for the decoded call that follows.
     fn log_rx_raw(&mut self, snr: f32, rssi: f32, raw: &[u8]) {
+        self.pktlog.note_rssi(rssi);
         self.uplink.on_rx_raw(snr, rssi, raw);
     }
 
     /// `logRx`: the uplink publishes the frame (`publishUplinkPacket`), stamped with the wall
     /// clock the role handed it before the poll.
-    fn log_rx(&mut self, p: &Packet, _len: usize, score: f32) {
+    fn log_rx(&mut self, p: &Packet, len: usize, score: f32) {
+        self.pktlog.push_rx(p, len, score);
         let epoch = self.uplink.rx_clock();
         self.uplink.on_rx(p, score, epoch);
+    }
+
+    /// `logTx`.
+    fn log_tx(&mut self, p: &Packet, len: usize) {
+        self.pktlog.push_tx(p, len);
+    }
+
+    /// `logTxFail`.
+    fn log_tx_fail(&mut self, p: &Packet, len: usize) {
+        self.pktlog.push_tx_fail(p, len);
     }
 }

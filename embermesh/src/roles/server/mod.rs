@@ -4,6 +4,7 @@
 
 pub(crate) mod boot;
 pub(crate) mod login;
+pub(crate) mod pktlog;
 pub(crate) mod replay;
 pub(crate) mod scope;
 pub(crate) mod stats;

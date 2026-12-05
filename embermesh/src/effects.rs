@@ -31,6 +31,8 @@ impl SaveMask {
     pub const BLOBS: Self = Self(1 << 7);
     /// The uplink credentials and CA (observer).
     pub const UPLINK: Self = Self(1 << 8);
+    /// The packet log file (repeater and room server): append the buffered lines, or erase it.
+    pub const PKTLOG: Self = Self(1 << 9);
 
     /// Whether every bit of `other` is set.
     pub const fn contains(self, other: Self) -> bool {
@@ -154,6 +156,9 @@ pub struct Effects {
     /// Read this `adv_blobs` slot before the next step (driver-consumed; see
     /// [`crate::role::Persist::load_blob`]).
     pub blob_read: Option<BlobKey>,
+    /// Stream the packet log to the console, then the held `log` reply (see
+    /// [`crate::role::Persist::dump_log`]).
+    pub dump_log: bool,
 }
 
 impl Effects {
@@ -170,6 +175,7 @@ impl Effects {
         rearm_battery_alert: false,
         reset_shutdown_count: false,
         blob_read: None,
+        dump_log: false,
     };
 
     /// Whether nothing is requested.

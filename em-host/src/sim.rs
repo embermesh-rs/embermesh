@@ -22,7 +22,7 @@ use embermesh::prefs::{BuildDefaults, NodePrefs};
 use embermesh::radio_ctl::RadioCtl;
 use embermesh::role::{
     BootCfg, BootInPlace, BootReport, Driver, Halt, IdentitySource, MeshEvent, PerformReport,
-    RoleInfo, Step, Sys, perform,
+    RoleInfo, Step, Sys, perform_with_console,
 };
 use embermesh::roles::companion::CompanionRole;
 use embermesh::roles::kiss::KissRole;
@@ -333,8 +333,13 @@ impl AnyDriver {
         driver!(self, d => d.next_wake(now))
     }
 
-    fn perform(&mut self, step: &Step, storage: &mut NodeStorage) -> PerformReport {
-        driver!(self, d => block_now(perform(d.role_mut(), step, storage)))
+    fn perform(
+        &mut self,
+        step: &Step,
+        storage: &mut NodeStorage,
+        console: &mut dyn FnMut(&[u8]),
+    ) -> PerformReport {
+        driver!(self, d => block_now(perform_with_console(d.role_mut(), step, storage, console)))
     }
 
     fn public_key(&self) -> Option<[u8; 32]> {
@@ -1313,11 +1318,15 @@ impl Sim {
                 return;
             }
             let step = role.step(ev, &mut n.io.sys());
-            let report = if step.save.is_empty() && !step.factory_reset && step.blob_read.is_none()
+            let report = if step.save.is_empty()
+                && !step.factory_reset
+                && step.blob_read.is_none()
+                && !step.dump_log
             {
                 None
             } else {
-                Some(role.perform(&step, &mut n.storage))
+                let console = &mut n.io.console;
+                Some(role.perform(&step, &mut n.storage, &mut |b| console.write(b)))
             };
             let name = n.name.clone();
             if let Some(r) = report {

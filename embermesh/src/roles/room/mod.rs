@@ -114,6 +114,8 @@ pub struct RoomServerRole<R: Radio, A = NoUplink> {
     out_reboot: Slot<RebootKind>,
     out_power_off: bool,
     out_factory_reset: bool,
+    /// Stream the packet log after the saves (a local `log`).
+    out_dump_log: bool,
     /// The transmit guard (\"no preset = no transmit\").
     tx: TxGuard,
     /// The CAD offset and base last seen (the shadow `Dispatcher::maintenance` keeps).
@@ -203,6 +205,7 @@ impl<R: Radio, A: UplinkHook> RoomServerRole<R, A> {
             out_reboot: Slot::Empty,
             out_power_off: false,
             out_factory_reset: false,
+            out_dump_log: false,
             tx: TxGuard::new(),
             cad: CadSync::new(),
         }
@@ -371,7 +374,12 @@ impl<R: Radio, A: UplinkHook> RoomServerRole<R, A> {
                 }
             };
             self.apply_fx(fx, sys);
-            finish_reply(&mut *sys.console, &reply);
+            // A `log` reply waits for the file, which is streamed after the saves.
+            if self.zc.inner_mut().pktlog.hold_reply(&reply) {
+                self.out_dump_log = true;
+            } else {
+                finish_reply(&mut *sys.console, &reply);
+            }
             wipe(reply);
         }
     }
@@ -671,6 +679,10 @@ impl<R: Radio, A: UplinkHook> Role for RoomServerRole<R, A> {
         if h.ts_flush.take_due(now) || (h.ts_flush.is_dirty() && halting) {
             pending |= SaveMask::ACL;
         }
+        // The packet log is written in batches, and before a deliberate reboot or halt.
+        if h.pktlog.save_wanted(now, halting) {
+            pending |= SaveMask::PKTLOG;
+        }
         // The lazy ACL write that came due is not deferred again.
         self.out_save |= pending;
         Effects {
@@ -678,6 +690,7 @@ impl<R: Radio, A: UplinkHook> Role for RoomServerRole<R, A> {
             reboot: self.out_reboot.take(),
             power_off: core::mem::take(&mut self.out_power_off),
             factory_reset: core::mem::take(&mut self.out_factory_reset),
+            dump_log: core::mem::take(&mut self.out_dump_log),
             ..Effects::NONE
         }
     }
@@ -716,6 +729,7 @@ impl<R: Radio, A: UplinkHook> Role for RoomServerRole<R, A> {
             h.revert_radio_at,
             h.dirty_acl_at,
             h.ts_flush.deadline(),
+            h.pktlog.next_deadline(),
             h.uplink.next_service_at(),
         ]
         .into_iter()
@@ -774,6 +788,12 @@ impl<R: Radio, A: UplinkHook, S: Storage> Persist<S> for RoomServerRole<R, A> {
         if mask.contains(SaveMask::REGIONS) {
             note(SaveMask::REGIONS, store.save_regions(&h.regions.map).await);
         }
+        if mask.contains(SaveMask::PKTLOG) {
+            note(
+                SaveMask::PKTLOG,
+                self.zc.inner_mut().pktlog.save(store.storage()).await,
+            );
+        }
         if A::PRESENT && mask.contains(SaveMask::UPLINK) {
             // Through `store`, which already holds the volume: no other local is kept across
             // this wait, so the future is no larger for it.
@@ -802,6 +822,10 @@ impl<R: Radio, A: UplinkHook, S: Storage> Persist<S> for RoomServerRole<R, A> {
             None => Ok(()),
             Some(error) => Err(SaveFailed { failed, error }),
         }
+    }
+
+    async fn dump_log(&mut self, storage: &mut S, out: &mut dyn FnMut(&[u8])) {
+        self.zc.inner_mut().pktlog.dump(storage, out).await;
     }
 }
 

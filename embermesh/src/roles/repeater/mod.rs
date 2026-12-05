@@ -87,6 +87,8 @@ pub struct RepeaterRole<R: Radio, A = NoUplink> {
     out_reboot: Slot<RebootKind>,
     out_power_off: bool,
     out_factory_reset: bool,
+    /// Stream the packet log after the saves (a local `log`).
+    out_dump_log: bool,
     /// The transmit guard (\"no preset = no transmit\").
     tx: TxGuard,
     /// The CAD offset and base last seen (the shadow `Dispatcher::maintenance` keeps).
@@ -158,6 +160,7 @@ impl<R: Radio, A: UplinkHook> RepeaterRole<R, A> {
             out_reboot: Slot::Empty,
             out_power_off: false,
             out_factory_reset: false,
+            out_dump_log: false,
             tx: TxGuard::new(),
             cad: CadSync::new(),
         }
@@ -218,6 +221,9 @@ impl<R: Radio, A: UplinkHook> RepeaterRole<R, A> {
             let now = sys.env.rtc.now();
             self.zc.inner_mut().uplink.set_rx_clock(now);
         }
+        let now_ms = sys.env.ms.millis();
+        let epoch = sys.env.rtc.now();
+        self.zc.inner_mut().pktlog.set_clock(epoch, now_ms);
         self.zc.inner_mut().flood_factor = self.zc.contention().flood_delay_factor();
         self.wake = self.mesh.poll(&mut self.zc, &mut sys.env);
     }
@@ -336,7 +342,12 @@ impl<R: Radio, A: UplinkHook> RepeaterRole<R, A> {
                 }
             };
             self.apply_fx(fx, sys);
-            finish_reply(&mut *sys.console, &reply);
+            // A `log` reply waits for the file, which is streamed after the saves.
+            if self.zc.inner_mut().pktlog.hold_reply(&reply) {
+                self.out_dump_log = true;
+            } else {
+                finish_reply(&mut *sys.console, &reply);
+            }
             wipe(reply);
         }
     }
@@ -635,6 +646,13 @@ impl<R: Radio, A: UplinkHook> Role for RepeaterRole<R, A> {
         {
             pending |= SaveMask::ACL;
         }
+        // The packet log is written in batches, and before a deliberate reboot or halt.
+        if h.pktlog.save_wanted(
+            now,
+            self.out_reboot.as_ref().is_some() || self.out_power_off,
+        ) {
+            pending |= SaveMask::PKTLOG;
+        }
         self.apply_fx(
             Effects {
                 save: pending,
@@ -647,6 +665,7 @@ impl<R: Radio, A: UplinkHook> Role for RepeaterRole<R, A> {
             reboot: self.out_reboot.take(),
             power_off: core::mem::take(&mut self.out_power_off),
             factory_reset: core::mem::take(&mut self.out_factory_reset),
+            dump_log: core::mem::take(&mut self.out_dump_log),
             ..Effects::NONE
         }
     }
@@ -684,6 +703,7 @@ impl<R: Radio, A: UplinkHook> Role for RepeaterRole<R, A> {
             h.set_radio_at,
             h.revert_radio_at,
             h.ts_flush.deadline(),
+            h.pktlog.next_deadline(),
             h.uplink.next_service_at(),
         ]
         .into_iter()
@@ -733,6 +753,12 @@ impl<R: Radio, A: UplinkHook, S: Storage> Persist<S> for RepeaterRole<R, A> {
         if mask.contains(SaveMask::REGIONS) {
             note(SaveMask::REGIONS, store.save_regions(&h.regions.map).await);
         }
+        if mask.contains(SaveMask::PKTLOG) {
+            note(
+                SaveMask::PKTLOG,
+                self.zc.inner_mut().pktlog.save(store.storage()).await,
+            );
+        }
         if A::PRESENT && mask.contains(SaveMask::UPLINK) {
             // Through `store`, which already holds the volume: no other local is kept across
             // this wait, so the future is no larger for it.
@@ -761,5 +787,9 @@ impl<R: Radio, A: UplinkHook, S: Storage> Persist<S> for RepeaterRole<R, A> {
             None => Ok(()),
             Some(error) => Err(SaveFailed { failed, error }),
         }
+    }
+
+    async fn dump_log(&mut self, storage: &mut S, out: &mut dyn FnMut(&[u8])) {
+        self.zc.inner_mut().pktlog.dump(storage, out).await;
     }
 }
