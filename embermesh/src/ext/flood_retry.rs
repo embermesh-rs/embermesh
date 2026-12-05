@@ -19,6 +19,12 @@ pub const RETRY_WAIT_MIN_MS: u16 = 500;
 pub const RETRY_WAIT_MAX_MS: u16 = 30_000;
 /// Resends are dropped instead of queued when this many packets are already waiting to send.
 const QUEUE_LIMIT: usize = 2;
+/// How long a handed-out resend may stay unreported (neither sent nor failed) before the
+/// caller is asked whether it is still queued; while it is, the check repeats this often.
+pub const RESEND_STALE_MS: u32 = 60_000;
+/// How long a closed slot keeps absorbing a late TX report of its packet, so a resend that
+/// still goes out is not tracked again as a new packet.
+const LINGER_MS: u32 = RETRY_WAIT_MAX_MS as u32;
 
 /// Automatic wait (a configured 0): `1000 + 8 * airtime`, capped at [`RETRY_WAIT_MAX_MS`].
 pub fn auto_wait_ms(airtime_ms: u32) -> u32 {
@@ -71,6 +77,9 @@ enum Phase {
     Final,
     /// Echo heard while the resend was queued; the queued copy must be withdrawn.
     Cancel,
+    /// Closed, but a resend may still be reported sent: absorbs that report (no new slot,
+    /// no counter) until its deadline.
+    Linger,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -159,13 +168,18 @@ impl FloodRetry {
             return;
         }
         if let Some(s) = self.used().find(|s| same_sent(&s.pkt, p)) {
-            if s.phase == Phase::Resending {
-                s.phase = if s.left > 0 {
-                    Phase::Watch
-                } else {
-                    Phase::Final
-                };
-                s.armed = false;
+            match s.phase {
+                Phase::Resending => {
+                    s.phase = if s.left > 0 {
+                        Phase::Watch
+                    } else {
+                        Phase::Final
+                    };
+                    s.armed = false;
+                }
+                // The late report a lingering slot was kept for.
+                Phase::Linger => s.phase = Phase::Free,
+                _ => {}
             }
             return;
         }
@@ -186,9 +200,15 @@ impl FloodRetry {
     /// TX failed: drop a matching resending slot (`skipped` += 1).
     pub fn on_tx_fail(&mut self, p: &Packet) {
         for s in &mut self.slots {
-            if s.phase == Phase::Resending && same_sent(&s.pkt, p) {
-                s.phase = Phase::Free;
-                self.stats.skipped = self.stats.skipped.wrapping_add(1);
+            if same_sent(&s.pkt, p) {
+                match s.phase {
+                    Phase::Resending => {
+                        s.phase = Phase::Free;
+                        self.stats.skipped = self.stats.skipped.wrapping_add(1);
+                    }
+                    Phase::Linger => s.phase = Phase::Free,
+                    _ => {}
+                }
             }
         }
     }
@@ -199,7 +219,8 @@ impl FloodRetry {
     /// queued, it is marked cancel-pending.
     pub fn on_rx(&mut self, p: &Packet) {
         for s in &mut self.slots {
-            if matches!(s.phase, Phase::Free | Phase::Cancel) || !is_echo(&s.pkt, p) {
+            if matches!(s.phase, Phase::Free | Phase::Cancel | Phase::Linger) || !is_echo(&s.pkt, p)
+            {
                 continue;
             }
             if s.resent {
@@ -221,7 +242,8 @@ impl FloodRetry {
         for s in &self.slots {
             let t = match s.phase {
                 Phase::Cancel => 0,
-                Phase::Free | Phase::Resending => continue,
+                Phase::Free => continue,
+                Phase::Resending | Phase::Linger => maintenance_until(now, s.deadline),
                 Phase::Watch | Phase::Final if !s.armed => 0,
                 Phase::Watch | Phase::Final => maintenance_until(now, s.deadline),
             };
@@ -247,12 +269,42 @@ impl FloodRetry {
         }
     }
 
-    /// Calls `f` with each payload whose queued resend must be withdrawn, and frees the slot.
-    pub fn take_cancels(&mut self, f: &mut dyn FnMut(&Packet)) {
+    /// Calls `f` with each packet whose queued resend must be withdrawn; `f` returns whether
+    /// it found and removed it. Found: the slot is freed. Not found (the resend is on air): the
+    /// slot lingers until `now` + 30 s so the coming TX report does not start a new slot.
+    pub fn take_cancels(&mut self, now: u32, f: &mut dyn FnMut(&Packet) -> bool) {
         for s in &mut self.slots {
             if s.phase == Phase::Cancel {
-                f(&s.pkt);
+                if f(&s.pkt) {
+                    s.phase = Phase::Free;
+                } else {
+                    s.phase = Phase::Linger;
+                    s.deadline = now.wrapping_add(LINGER_MS);
+                }
+            }
+        }
+    }
+
+    /// Checks handed-out resends that have gone unreported for [`RESEND_STALE_MS`]. If
+    /// `queued` says the packet is still in the outbound queue, the check is pushed back;
+    /// otherwise the resend was lost (dropped or freed elsewhere): `skipped` += 1 and the slot
+    /// lingers, so a late TX report of it is absorbed. Also frees lingering slots past their
+    /// deadline.
+    pub fn take_stale(&mut self, now: u32, queued: &mut dyn FnMut(&Packet) -> bool) {
+        for s in &mut self.slots {
+            if !matches!(s.phase, Phase::Resending | Phase::Linger)
+                || maintenance_until(now, s.deadline) != 0
+            {
+                continue;
+            }
+            if s.phase == Phase::Linger {
                 s.phase = Phase::Free;
+            } else if queued(&s.pkt) {
+                s.deadline = now.wrapping_add(RESEND_STALE_MS);
+            } else {
+                s.phase = Phase::Linger;
+                s.deadline = now.wrapping_add(LINGER_MS);
+                self.stats.skipped = self.stats.skipped.wrapping_add(1);
             }
         }
     }
@@ -276,6 +328,7 @@ impl FloodRetry {
             } else {
                 s.left = s.left.saturating_sub(1);
                 s.phase = Phase::Resending;
+                s.deadline = now.wrapping_add(RESEND_STALE_MS);
                 s.resent = true;
                 self.stats.resent = self.stats.resent.wrapping_add(1);
                 return Some(s.pkt.clone());
@@ -449,7 +502,7 @@ mod tests {
             now += 500;
             assert_eq!(r.take_due(now, 0), Some(p.clone()));
             assert_eq!(r.stats().resent, n);
-            assert_eq!(r.ms_until_due(now), None); // resending: no deadline
+            assert_eq!(r.ms_until_due(now), Some(RESEND_STALE_MS)); // resending: stale check
             assert_eq!(r.take_due(now, 0), None);
             r.on_tx(&p, 3);
         }
@@ -497,7 +550,10 @@ mod tests {
         assert_eq!(r.stats().echoed, 0);
         assert_eq!(r.ms_until_due(500), None);
         let mut n = 0;
-        r.take_cancels(&mut |_| n += 1);
+        r.take_cancels(500, &mut |_| {
+            n += 1;
+            true
+        });
         assert_eq!(n, 0);
     }
 
@@ -512,13 +568,14 @@ mod tests {
         assert_eq!(r.stats().rescued, 1);
         assert_eq!(r.ms_until_due(500), Some(0));
         let mut got = None;
-        r.take_cancels(&mut |q| {
+        r.take_cancels(500, &mut |q| {
             assert!(got.is_none());
             got = Some(q.clone());
+            true
         });
         assert_eq!(got, Some(p.clone()));
         assert_eq!(r.ms_until_due(500), None);
-        r.take_cancels(&mut |_| panic!("flags cleared"));
+        r.take_cancels(500, &mut |_| panic!("flags cleared"));
     }
 
     #[test]
@@ -576,5 +633,79 @@ mod tests {
     fn ram_stays_small() {
         // One Packet clone per slot plus a few bytes of state.
         assert!(core::mem::size_of::<FloodRetry>() <= 1100);
+    }
+
+    #[test]
+    fn cancel_with_the_resend_on_air_absorbs_its_tx_report() {
+        let mut r = FloodRetry::new();
+        let p = flood(0, 1);
+        r.on_tx(&p, 3);
+        r.arm(0, 500, &air);
+        assert!(r.take_due(500, 0).is_some());
+        r.on_rx(&flood(1, 1));
+        // Not in the queue any more: it is being transmitted.
+        r.take_cancels(600, &mut |_| false);
+        assert_eq!(r.ms_until_due(600), Some(LINGER_MS));
+        r.on_rx(&flood(2, 1));
+        assert_eq!(r.stats().rescued, 1, "a lingering slot counts no echo");
+        r.on_tx(&p, 3);
+        let s = r.stats();
+        assert_eq!(
+            (s.tracked, s.resent, s.rescued),
+            (1, 1, 1),
+            "not tracked again"
+        );
+        assert_eq!(r.ms_until_due(700), None);
+    }
+
+    #[test]
+    fn lingering_slot_expires() {
+        let mut r = FloodRetry::new();
+        let p = flood(0, 1);
+        r.on_tx(&p, 1);
+        r.arm(0, 500, &air);
+        assert!(r.take_due(500, 0).is_some());
+        r.on_rx(&flood(1, 1));
+        r.take_cancels(500, &mut |_| false);
+        r.take_stale(500 + LINGER_MS - 1, &mut |_| unreachable!());
+        assert!(r.ms_until_due(500 + LINGER_MS - 1).is_some());
+        r.take_stale(500 + LINGER_MS, &mut |_| unreachable!());
+        assert_eq!(r.ms_until_due(500 + LINGER_MS), None);
+        // A failed report of a lingering slot frees it without a count.
+        r.on_tx(&p, 1);
+        r.arm(0, 500, &air);
+        assert!(r.take_due(1000, 0).is_some());
+        r.on_rx(&flood(1, 1));
+        r.take_cancels(1000, &mut |_| false);
+        r.on_tx_fail(&p);
+        assert_eq!(r.stats().skipped, 0);
+        assert_eq!(r.ms_until_due(1000), None);
+    }
+
+    #[test]
+    fn unreported_resend_is_checked_and_reaped_when_no_longer_queued() {
+        let mut r = FloodRetry::new();
+        let p = flood(0, 1);
+        r.on_tx(&p, 2);
+        r.arm(0, 500, &air);
+        assert!(r.take_due(500, 0).is_some());
+        let due = 500 + RESEND_STALE_MS;
+        assert_eq!(r.ms_until_due(500), Some(RESEND_STALE_MS));
+        // Still queued (duty cycle hold): pushed back.
+        let mut asked = 0;
+        r.take_stale(due, &mut |q| {
+            asked += 1;
+            assert_eq!(q, &p);
+            true
+        });
+        assert_eq!(asked, 1);
+        assert_eq!(r.stats().skipped, 0);
+        assert_eq!(r.ms_until_due(due), Some(RESEND_STALE_MS));
+        // Gone without a report: skipped, and a late report is absorbed.
+        r.take_stale(due + RESEND_STALE_MS, &mut |_| false);
+        assert_eq!(r.stats().skipped, 1);
+        r.on_tx(&p, 2);
+        assert_eq!(r.stats().tracked, 1);
+        assert_eq!(r.ms_until_due(due + RESEND_STALE_MS), None);
     }
 }

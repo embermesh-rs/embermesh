@@ -1239,13 +1239,22 @@ impl<A: UplinkHook> MeshHandler for RepeaterMesh<A> {
             }
         }
         // Last, so only floods every other rule lets through are booked.
-        !flood
-            || self.flood_filter.check(
-                p,
-                ctx.millis(),
-                self.prefs.flood_advert_gap,
-                self.prefs.flood_rate,
-            ) == Verdict::Forward
+        if !flood {
+            return true;
+        }
+        let now = ctx.millis();
+        let trusted = if self.prefs.flood_advert_gap != 0 {
+            self.anchor.trusted_now(ctx.rtc().now(), now)
+        } else {
+            None
+        };
+        self.flood_filter.check(
+            p,
+            now,
+            trusted,
+            self.prefs.flood_advert_gap,
+            self.prefs.flood_rate,
+        ) == Verdict::Forward
     }
 
     fn extra_ack_transmit_count(&self) -> u8 {

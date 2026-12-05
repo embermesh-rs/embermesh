@@ -157,18 +157,18 @@ impl<H: MeshHandler + ZcConfigSource> ZcPolicy<H> {
     }
 
     /// Drives the resend tracker: arms new entries, withdraws queued resends whose echo was
-    /// heard, and queues the resends that are due.
+    /// heard, reaps resends that vanished unreported, and queues the resends that are due.
     fn flood_retry_maintenance(&mut self, ctx: &mut MeshCtx<'_>) {
         let now = ctx.millis();
         let wait = self.inner.zc_config().flood_retry_wait_ms;
         self.retry.arm(now, wait, &|len| ctx.airtime_ms(len));
-        self.retry.take_cancels(&mut |p| {
-            let found =
-                (0..ctx.outbound_total()).find(|&i| ctx.outbound_packet(i).is_some_and(|q| q == p));
-            if let Some(i) = found {
-                ctx.remove_outbound(i);
-            }
-        });
+        self.retry
+            .take_cancels(now, &mut |p| match queued_index(ctx, p) {
+                Some(i) => ctx.remove_outbound(i),
+                None => false,
+            });
+        self.retry
+            .take_stale(now, &mut |p| queued_index(ctx, p).is_some());
         while let Some(p) = self.retry.take_due(now, ctx.outbound_total()) {
             let Some(h) = ctx.obtain_new_packet() else {
                 // No free packet: drop this resend (counted as skipped).
@@ -186,6 +186,11 @@ impl<H: MeshHandler + ZcConfigSource> ZcPolicy<H> {
             ctx.send_packet(h, prio, delay);
         }
     }
+}
+
+/// Index of `p` in the outbound queue, if it is still queued.
+fn queued_index(ctx: &MeshCtx<'_>, p: &Packet) -> Option<usize> {
+    (0..ctx.outbound_total()).find(|&i| ctx.outbound_packet(i).is_some_and(|q| q == p))
 }
 
 /// Length of the duty-cycle window in ms (`getDutyCycleWindowMs`).
@@ -414,6 +419,10 @@ impl<H: MeshHandler + ZcConfigSource> MeshHandler for ZcPolicy<H> {
     fn log_tx_fail(&mut self, p: &Packet, len: usize) {
         self.retry.on_tx_fail(p);
         self.inner.log_tx_fail(p, len);
+    }
+    fn log_tx_requeued(&mut self, p: &Packet, len: usize) {
+        // Still queued and may yet be sent: the tracker keeps waiting for its TX report.
+        self.inner.log_tx_requeued(p, len);
     }
 }
 
@@ -688,8 +697,35 @@ mod tests {
         // The resend went out: the last watch, then nothing more.
         zc.log_tx(&p, p.raw_len());
         assert_eq!(zc.flood_retry().stats().tracked, 1);
+        assert_eq!(
+            zc.ms_until_maintenance(rig.clock.0.get()),
+            Some(0),
+            "final watch to arm"
+        );
+        let maint = |zc: &mut ZcPolicy<Probe>, rig: &mut Rig, mesh: &mut Mesh<QueueRadio<4>>| {
+            let mut sys = rig.sys();
+            mesh.with_ctx(zc, &mut sys.env, |zc, ctx| {
+                zc.on_maintenance(ctx);
+                ctx.outbound_total()
+            })
+        };
+        assert_eq!(maint(&mut zc, &mut rig, &mut mesh), 1);
+        let t1 = rig.clock.0.get();
+        assert_eq!(
+            zc.flood_retry().ms_until_due(t1),
+            Some(1000),
+            "final watch armed"
+        );
+        rig.clock.advance(1000);
+        assert_eq!(maint(&mut zc, &mut rig, &mut mesh), 1, "no second resend");
+        assert_eq!(zc.flood_retry().stats().resent, 1);
+        assert_eq!(
+            zc.flood_retry().ms_until_due(t1 + 1000),
+            None,
+            "slot closed"
+        );
         // The inner handler still sees every maintenance pass.
-        assert_eq!(zc.inner().calls, ["maintenance"; 3]);
+        assert_eq!(zc.inner().calls, ["maintenance"; 5]);
     }
 
     #[test]
@@ -746,5 +782,166 @@ mod tests {
         assert_eq!(zc.ms_until_maintenance(0), None);
         zc.flood_retry_mut().reset_stats();
         assert_eq!(zc.flood_retry().stats(), Default::default());
+    }
+
+    type TestMesh = Mesh<QueueRadio<8>>;
+
+    fn new_mesh() -> TestMesh {
+        Mesh::new(QueueRadio::new(), LocalIdentity::from_seed(&[1; 32]), 0)
+    }
+
+    /// Queues `p` as an own packet with `delay_ms`.
+    fn queue(zc: &mut ZcPolicy<Probe>, rig: &mut Rig, mesh: &mut TestMesh, p: &Packet, delay: u32) {
+        let mut sys = rig.sys();
+        mesh.with_ctx(zc, &mut sys.env, |_, ctx| {
+            let h = ctx.obtain_new_packet().expect("free packet");
+            ctx.packet_mut(&h).clone_from(p);
+            ctx.send_packet(h, 1, delay);
+        });
+    }
+
+    /// Runs the mesh as a role does (poll, maintenance when asked, poll), 1 ms a step.
+    fn run(zc: &mut ZcPolicy<Probe>, rig: &mut Rig, mesh: &mut TestMesh, ms: u32) {
+        for _ in 0..ms {
+            let now = rig.clock.0.get();
+            let mut sys = rig.sys();
+            mesh.poll(zc, &mut sys.env);
+            if mesh.ms_until_maintenance(zc, now) == Some(0) {
+                mesh.maintenance(zc, &mut sys.env);
+                mesh.poll(zc, &mut sys.env);
+            }
+            rig.clock.advance(1);
+        }
+    }
+
+    #[test]
+    fn lbt_requeue_of_a_resend_keeps_the_slot_and_the_cap() {
+        let mut zc = ZcPolicy::new(Probe {
+            cfg: retry_cfg(1, 500),
+            ..Probe::default()
+        });
+        let mut rig = Rig::new();
+        let mut mesh = new_mesh();
+        let p = flood_packet(11);
+        queue(&mut zc, &mut rig, &mut mesh, &p, 0);
+        run(&mut zc, &mut rig, &mut mesh, 10);
+        assert_eq!(mesh.radio().tx_log.len(), 1);
+        // The resend's first start is refused by listen-before-talk and requeued.
+        mesh.radio().lbt_refuse = 1;
+        let mut waited = 0;
+        while mesh.radio().tx_log.len() < 2 {
+            assert!(waited < 5_000, "the resend was never sent");
+            run(&mut zc, &mut rig, &mut mesh, 1);
+            waited += 1;
+        }
+        assert_eq!(mesh.radio().lbt_refuse, 0, "the refusal happened");
+        // Sent after the requeue: the same slot (no new tracking, no skip) is now on its
+        // final watch.
+        let s = zc.flood_retry().stats();
+        assert_eq!((s.tracked, s.resent, s.skipped), (1, 1, 0));
+        let t = rig.clock.0.get();
+        assert!(
+            zc.flood_retry().ms_until_due(t).is_some(),
+            "final watch open"
+        );
+        run(&mut zc, &mut rig, &mut mesh, 5_000);
+        assert_eq!(mesh.radio().tx_log.len(), 2, "one resend only");
+        let s = zc.flood_retry().stats();
+        assert_eq!((s.tracked, s.resent, s.skipped), (1, 1, 0));
+        // The final watch ran out: nothing tracked, nothing more sent.
+        assert_eq!(zc.flood_retry().ms_until_due(rig.clock.0.get()), None);
+        run(&mut zc, &mut rig, &mut mesh, 5_000);
+        assert_eq!(mesh.radio().tx_log.len(), 2);
+    }
+
+    #[test]
+    fn busy_queue_at_the_deadline_skips_the_resend() {
+        let mut zc = ZcPolicy::new(Probe {
+            cfg: retry_cfg(2, 500),
+            ..Probe::default()
+        });
+        let mut rig = Rig::new();
+        let mut mesh = new_mesh();
+        let p = flood_packet(12);
+        queue(&mut zc, &mut rig, &mut mesh, &p, 0);
+        run(&mut zc, &mut rig, &mut mesh, 10);
+        // Two other packets wait far in the future.
+        queue(&mut zc, &mut rig, &mut mesh, &flood_packet(13), 100_000);
+        queue(&mut zc, &mut rig, &mut mesh, &flood_packet(14), 100_000);
+        run(&mut zc, &mut rig, &mut mesh, 2_000);
+        let s = zc.flood_retry().stats();
+        assert_eq!((s.tracked, s.resent, s.skipped), (1, 0, 1));
+        assert_eq!(mesh.radio().tx_log.len(), 1);
+        assert_eq!(
+            zc.flood_retry().ms_until_due(rig.clock.0.get()),
+            None,
+            "slot dropped"
+        );
+    }
+
+    #[test]
+    fn no_free_packet_at_the_deadline_skips_the_resend() {
+        let mut zc = ZcPolicy::new(Probe {
+            cfg: retry_cfg(1, 500),
+            ..Probe::default()
+        });
+        let mut rig = Rig::new();
+        let mut mesh = new_mesh();
+        let p = flood_packet(15);
+        zc.log_tx(&p, p.raw_len());
+        let mut sys = rig.sys();
+        mesh.with_ctx(&mut zc, &mut sys.env, |zc, ctx| zc.on_maintenance(ctx));
+        rig.clock.advance(500);
+        let mut sys = rig.sys();
+        mesh.with_ctx(&mut zc, &mut sys.env, |zc, ctx| {
+            let mut held = std::vec::Vec::new();
+            while let Some(h) = ctx.obtain_new_packet() {
+                held.push(h);
+            }
+            zc.on_maintenance(ctx);
+            assert_eq!(ctx.outbound_total(), 0);
+            for h in held {
+                ctx.release(h);
+            }
+        });
+        let s = zc.flood_retry().stats();
+        assert_eq!((s.resent, s.skipped), (1, 1));
+        assert_eq!(zc.flood_retry().ms_until_due(500), None);
+    }
+
+    #[test]
+    fn echo_with_the_resend_already_on_air_is_absorbed_not_tracked_again() {
+        let mut zc = ZcPolicy::new(Probe {
+            cfg: retry_cfg(3, 500),
+            ..Probe::default()
+        });
+        let mut rig = Rig::new();
+        let mut mesh = new_mesh();
+        let p = flood_packet(16);
+        zc.log_tx(&p, p.raw_len());
+        let maint = |zc: &mut ZcPolicy<Probe>, rig: &mut Rig, mesh: &mut TestMesh| {
+            let mut sys = rig.sys();
+            mesh.with_ctx(zc, &mut sys.env, |zc, ctx| {
+                zc.on_maintenance(ctx);
+                ctx.outbound_total()
+            })
+        };
+        assert_eq!(maint(&mut zc, &mut rig, &mut mesh), 0);
+        rig.clock.advance(500);
+        assert_eq!(maint(&mut zc, &mut rig, &mut mesh), 1, "resend queued");
+        // The dispatcher takes it off the queue to transmit it.
+        {
+            let mut sys = rig.sys();
+            mesh.with_ctx(&mut zc, &mut sys.env, |_, ctx| {
+                assert!(ctx.remove_outbound(0))
+            });
+        }
+        // The echo arrives while it is on air, then the TX completes.
+        zc.log_rx(&with_hops(p.clone(), 1), 0, 0.0);
+        assert_eq!(maint(&mut zc, &mut rig, &mut mesh), 0);
+        zc.log_tx(&p, p.raw_len());
+        let s = zc.flood_retry().stats();
+        assert_eq!((s.tracked, s.resent, s.rescued), (1, 1, 1));
+        assert_eq!(zc.flood_retry().ms_until_due(rig.clock.0.get()), None);
     }
 }
