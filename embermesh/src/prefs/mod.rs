@@ -274,7 +274,29 @@ pub struct NodePrefs {
     /// with a fresh random key per `start ota` (1). Servers only; `prefs.json` key `zc.ota_ap`,
     /// written only while it is 1.
     pub ota_ap: u8,
+    /// Flood retry: resends of a transmitted flood that no neighbour echoed (0 off, at most
+    /// `FLOOD_RETRY_MAX`). Role default: companion 1, servers 0. `prefs.json` key `zc.f_retry`,
+    /// written only when it differs from the role default.
+    pub flood_retry: u8,
+    /// Wait before a flood retry, in ms (0 = auto, else 500..=30000). `zc.f_retry_w`.
+    pub flood_retry_wait: u16,
+    /// Servers: minimum minutes between adverts from one source key (0 off, at most 1440).
+    /// `zc.f_adv_gap`.
+    pub flood_advert_gap: u16,
+    /// Servers: floods accepted per minute from one source key (0 off). `zc.f_rate`.
+    pub flood_rate: u8,
 }
+
+/// Upper bound of [`NodePrefs::flood_retry`].
+pub const FLOOD_RETRY_MAX: u8 = 3;
+/// Lower bound of a non-zero [`NodePrefs::flood_retry_wait`], in ms.
+pub const FLOOD_RETRY_WAIT_MIN_MS: u16 = 500;
+/// Upper bound of a non-zero [`NodePrefs::flood_retry_wait`], in ms.
+pub const FLOOD_RETRY_WAIT_MAX_MS: u16 = 30_000;
+/// Upper bound of [`NodePrefs::flood_advert_gap`], in minutes.
+pub const FLOOD_ADVERT_GAP_MAX_MIN: u16 = 1440;
+/// The companion's default [`NodePrefs::flood_retry`].
+pub const FLOOD_RETRY_COMPANION: u8 = 1;
 
 /// `strcpy` into a zeroed fixed buffer, truncating so the terminator always fits.
 pub fn set_cstr(dst: &mut [u8], s: &str) {
@@ -441,6 +463,10 @@ impl NodePrefs {
         wifi_pwd: [0; 64],
         wifi_enabled: 0,
         ota_ap: 0,
+        flood_retry: 0,
+        flood_retry_wait: 0,
+        flood_advert_gap: 0,
+        flood_rate: 0,
     };
 
     /// `initNodePrefs()`: every field at ZephCore's default for `build`.
@@ -529,6 +555,10 @@ impl NodePrefs {
             wifi_pwd: [0; 64],
             wifi_enabled: 1,
             ota_ap: 0,
+            flood_retry: 0,
+            flood_retry_wait: 0,
+            flood_advert_gap: 0,
+            flood_rate: 0,
         };
         set_cstr(&mut p.password, build.admin_password);
         set_cstr(&mut p.guest_password, build.guest_password);
@@ -539,6 +569,7 @@ impl NodePrefs {
     pub fn companion(build: &BuildDefaults) -> Self {
         let mut p = Self::new(build);
         p.gps_interval = build.gps_poll_interval_sec;
+        p.flood_retry = FLOOD_RETRY_COMPANION;
         p
     }
 
@@ -689,6 +720,13 @@ impl NodePrefs {
         self.wake_on_msg = sane_bool(self.wake_on_msg, 1);
         self.msg_light = sane_bool(self.msg_light, 0);
         self.ota_ap = sane_bool(self.ota_ap, 0);
+        self.flood_retry = self.flood_retry.min(FLOOD_RETRY_MAX);
+        if self.flood_retry_wait != 0
+            && !(FLOOD_RETRY_WAIT_MIN_MS..=FLOOD_RETRY_WAIT_MAX_MS).contains(&self.flood_retry_wait)
+        {
+            self.flood_retry_wait = 0;
+        }
+        self.flood_advert_gap = self.flood_advert_gap.min(FLOOD_ADVERT_GAP_MAX_MIN);
         self.v_contact_enabled = sane_bool(self.v_contact_enabled, 1);
         self.ble_disabled = sane_bool(self.ble_disabled, 0);
 

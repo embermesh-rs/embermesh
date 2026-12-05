@@ -7,7 +7,7 @@
 
 use meshcore::config::{self, ConfigError, ConfigSchema, ConfigVisitor, ConfigWrite};
 
-use super::{BuildDefaults, NodePrefs};
+use super::{BuildDefaults, FLOOD_RETRY_COMPANION, NodePrefs};
 
 /// Upper bound for a serialised `prefs.json` (the worst case with every string at full length
 /// and every character escaped is below this; a test pins it).
@@ -99,6 +99,13 @@ impl ConfigSchema for Zc<'_> {
                 if !saving || p.msg_light != 0 {
                     v.def_u8("msg_lt", &mut p.msg_light);
                 }
+                // Flood retry (this port's keys): written only when not the role default.
+                if !saving || p.flood_retry != FLOOD_RETRY_COMPANION {
+                    v.def_u8("f_retry", &mut p.flood_retry);
+                }
+                if !saving || p.flood_retry_wait != 0 {
+                    v.def_u16("f_retry_w", &mut p.flood_retry_wait);
+                }
             }
             ZcKind::Server => {
                 v.def_f32("tz_offset", &mut p.tz_offset);
@@ -110,6 +117,19 @@ impl ConfigSchema for Zc<'_> {
                 // so that a file with it off is byte-identical to ZephCore's; always read.
                 if !saving || p.ota_ap != 0 {
                     v.def_u8("ota_ap", &mut p.ota_ap);
+                }
+                // Flood retry and spam rules (this port's keys): written only when non-default.
+                if !saving || p.flood_retry != 0 {
+                    v.def_u8("f_retry", &mut p.flood_retry);
+                }
+                if !saving || p.flood_retry_wait != 0 {
+                    v.def_u16("f_retry_w", &mut p.flood_retry_wait);
+                }
+                if !saving || p.flood_advert_gap != 0 {
+                    v.def_u16("f_adv_gap", &mut p.flood_advert_gap);
+                }
+                if !saving || p.flood_rate != 0 {
+                    v.def_u8("f_rate", &mut p.flood_rate);
                 }
             }
         }
@@ -336,10 +356,11 @@ pub fn server_from_json(
 
 #[cfg(test)]
 mod tests {
+    use std::format;
     use std::string::String;
 
     use super::*;
-    use crate::prefs::golden::{self, build, companion_text, sample, server_text};
+    use crate::prefs::golden::{self, build, companion_text, sample, server_sample, server_text};
     use crate::prefs::{cstr_bytes, set_cstr};
 
     fn companion_defaults() -> NodePrefs {
@@ -373,7 +394,7 @@ mod tests {
     #[test]
     fn golden_every_field_off_default() {
         assert_eq!(companion_text(&sample()), golden::COMPANION_SAMPLE);
-        assert_eq!(server_text(&sample()), golden::SERVER_SAMPLE);
+        assert_eq!(server_text(&server_sample()), golden::SERVER_SAMPLE);
     }
 
     #[test]
@@ -388,6 +409,7 @@ mod tests {
         p.node_lat = -33.8688;
         p.node_lon = 151.2093;
         assert_eq!(companion_text(&p), golden::COMPANION_ODD);
+        p.flood_retry = 0; // the server role default
         assert_eq!(server_text(&p), golden::SERVER_ODD);
     }
 
@@ -434,7 +456,7 @@ mod tests {
 
     #[test]
     fn ota_ap_is_written_only_while_on_and_always_read() {
-        let mut p = sample();
+        let mut p = server_sample();
         assert_eq!(p.ota_ap, 0);
         assert!(!server_text(&p).contains("ota_ap"), "off: ZephCore's bytes");
         p.ota_ap = 1;
@@ -451,6 +473,120 @@ mod tests {
         load_server(&mut q, "{zc:{ota_ap:9}}").unwrap();
         assert_eq!(q.ota_ap, 0);
         assert!(!companion_text(&p).contains("ota_ap"));
+    }
+
+    fn has_flood_keys(text: &str) -> bool {
+        ["f_retry", "f_adv_gap", "f_rate"]
+            .iter()
+            .any(|k| text.contains(k))
+    }
+
+    #[test]
+    fn flood_keys_are_written_only_off_the_role_default() {
+        // Companion: retry 1 is the default, so the key appears for 0, 2 and 3.
+        let mut p = companion_defaults();
+        let base = companion_text(&p);
+        assert!(!base.contains("f_retry"), "{base}");
+        for n in [0u8, 2, 3] {
+            p.flood_retry = n;
+            let text = companion_text(&p);
+            assert!(text.contains(&format!(",f_retry:{n}")), "{text}");
+            let mut q = companion_defaults();
+            load_companion(&mut q, &text).unwrap();
+            assert_eq!(q.flood_retry, n);
+        }
+        p.flood_retry = 1;
+        p.flood_retry_wait = 2500;
+        let text = companion_text(&p);
+        assert!(text.contains(",f_retry_w:2500"), "{text}");
+        let mut q = companion_defaults();
+        load_companion(&mut q, &text).unwrap();
+        assert_eq!(q.flood_retry_wait, 2500);
+        assert_eq!(companion_text(&q), text);
+        // Companions never carry the server-only keys.
+        p.flood_advert_gap = 30;
+        p.flood_rate = 5;
+        let text = companion_text(&p);
+        assert!(
+            !text.contains("f_adv_gap") && !text.contains("f_rate"),
+            "{text}"
+        );
+
+        // Server: every default is 0.
+        let mut s = NodePrefs::repeater(&build());
+        assert!(!has_flood_keys(&server_text(&s)), "defaults add no keys");
+        s.flood_retry = 2;
+        s.flood_retry_wait = 30_000;
+        s.flood_advert_gap = 1440;
+        s.flood_rate = 255;
+        let text = server_text(&s);
+        for k in [
+            ",f_retry:2",
+            ",f_retry_w:30000",
+            ",f_adv_gap:1440",
+            ",f_rate:255",
+        ] {
+            assert!(text.contains(k), "{k} in {text}");
+        }
+        let mut q = NodePrefs::repeater(&build());
+        load_server(&mut q, &text).unwrap();
+        assert_eq!(
+            (
+                q.flood_retry,
+                q.flood_retry_wait,
+                q.flood_advert_gap,
+                q.flood_rate
+            ),
+            (2, 30_000, 1440, 255)
+        );
+        assert_eq!(server_text(&q), text);
+        // Back to defaults: the keys leave the file.
+        q.flood_retry = 0;
+        q.flood_retry_wait = 0;
+        q.flood_advert_gap = 0;
+        q.flood_rate = 0;
+        assert!(!has_flood_keys(&server_text(&q)));
+    }
+
+    #[test]
+    fn flood_keys_sanitise_on_load() {
+        let mut q = companion_defaults();
+        load_companion(&mut q, "{zc:{f_retry:9,f_retry_w:100}}").unwrap();
+        assert_eq!(q.flood_retry, 3, "clamped");
+        assert_eq!(q.flood_retry_wait, 0, "below 500: auto");
+        load_companion(&mut q, "{zc:{f_retry_w:30001}}").unwrap();
+        assert_eq!(q.flood_retry_wait, 0, "above 30000: auto");
+        load_companion(&mut q, "{zc:{f_retry_w:500}}").unwrap();
+        assert_eq!(q.flood_retry_wait, 500);
+        let mut s = NodePrefs::repeater(&build());
+        load_server(&mut s, "{zc:{f_adv_gap:5000,f_rate:200,f_retry_w:60000}}").unwrap();
+        assert_eq!(s.flood_advert_gap, 1440);
+        assert_eq!(s.flood_rate, 200);
+        assert_eq!(s.flood_retry_wait, 0);
+    }
+
+    #[test]
+    fn zephcore_file_loads_with_flood_defaults() {
+        // A ZephCore file has none of the keys: the role defaults stay.
+        let mut c = companion_defaults();
+        load_companion(&mut c, golden::COMPANION_DEFAULT).unwrap();
+        assert_eq!(c.flood_retry, 1);
+        assert_eq!(c.flood_retry_wait, 0);
+        let mut s = NodePrefs::repeater(&build());
+        load_server(&mut s, golden::REPEATER_DEFAULT).unwrap();
+        assert_eq!(
+            (
+                s.flood_retry,
+                s.flood_retry_wait,
+                s.flood_advert_gap,
+                s.flood_rate
+            ),
+            (0, 0, 0, 0)
+        );
+        // The same file loaded over zeroed fields keeps those zeros (absent keys are not read).
+        let mut z = NodePrefs::BLANK;
+        load_companion(&mut z, golden::COMPANION_DEFAULT).unwrap();
+        assert_eq!(z.flood_retry, 0);
     }
 
     #[test]
