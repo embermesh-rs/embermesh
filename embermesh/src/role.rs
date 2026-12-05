@@ -11,6 +11,7 @@ use crate::board::Board;
 use crate::cli::CliCaps;
 use crate::datastore::PrefsLoad;
 use crate::effects::{BlobKey, Effects, RebootKind, SaveMask};
+use crate::ext::image_cal::{ImageCal, ImageCalStep};
 use crate::link::{CompanionLink, Console};
 use crate::prefs::{BuildDefaults, NodePrefs};
 use crate::radio_ctl::RadioCtl;
@@ -228,6 +229,30 @@ pub struct SaveFailed {
     pub error: StoreError,
 }
 
+/// Where a packet-log dump goes. A console may take fewer bytes than offered (its buffer is
+/// small next to a 16 KiB log), so the dump writes in pieces and waits between them.
+#[allow(async_fn_in_trait)] // Single-core executors; no `Send` bound wanted (see `Storage`).
+pub trait DumpSink {
+    /// Takes as much of `data` as fits now and returns how many bytes it took (0: full).
+    fn write(&mut self, data: &[u8]) -> usize;
+
+    /// Called after a write took nothing: waits a little for room. Returns false to give up
+    /// (the reader is gone), which ends the dump.
+    async fn wait(&mut self) -> bool;
+}
+
+/// A closure takes everything and never waits (tests, the host simulator).
+impl<F: FnMut(&[u8])> DumpSink for F {
+    fn write(&mut self, data: &[u8]) -> usize {
+        self(data);
+        data.len()
+    }
+
+    async fn wait(&mut self) -> bool {
+        false
+    }
+}
+
 /// Writes a role's stores.
 #[allow(async_fn_in_trait)] // Single-core executors; no `Send` bound wanted (see `Storage`).
 pub trait Persist<S: Storage> {
@@ -259,7 +284,7 @@ pub trait Persist<S: Storage> {
 
     /// Streams the packet log to `out`, then the `log` reply the role held back (`Step::dump_log`).
     /// Roles without a packet log keep the default and write nothing.
-    async fn dump_log(&mut self, storage: &mut S, out: &mut dyn FnMut(&[u8])) {
+    async fn dump_log<K: DumpSink + ?Sized>(&mut self, storage: &mut S, out: &mut K) {
         let _ = (storage, out);
     }
 }
@@ -369,6 +394,12 @@ pub struct Driver<Ro: Role> {
     /// driver is a valid unarmed one (`Halt` has niches).
     halt_at: Slot<(u32, Halt)>,
     formatted: bool,
+    /// The radio image recalibration rule (runs only when the radio supports it).
+    image_cal: ImageCal,
+    /// The radio supported it at the last step, so the rule's deadline counts.
+    cal_armed: bool,
+    /// The radio's last TX start as of the last step (0 = never).
+    cal_last_tx: u32,
 }
 
 impl<Ro: Role> Driver<Ro> {
@@ -378,6 +409,9 @@ impl<Ro: Role> Driver<Ro> {
             role,
             halt_at: Slot::Empty,
             formatted: false,
+            image_cal: ImageCal::new(),
+            cal_armed: false,
+            cal_last_tx: 0,
         }
     }
 
@@ -412,6 +446,7 @@ impl<Ro: Role> Driver<Ro> {
             "role left role-consumed effects in its result: {fx:?}"
         );
         let now = sys.env.ms.millis();
+        self.image_cal_step(now, sys);
 
         let save = if self.formatted {
             SaveMask::NONE
@@ -459,22 +494,48 @@ impl<Ro: Role> Driver<Ro> {
         }
     }
 
-    /// The soonest of the role's deadline and the pending halt. When it is at or before
-    /// `now_ms`, step again at once with [`MeshEvent::TIMER`].
+    /// Radio image recalibration: if the radio supports it and the rule is due, reads the board
+    /// temperature (only then, on this task) and asks for a recalibration when the rule says so.
+    fn image_cal_step(&mut self, now: u32, sys: &mut Sys<'_>) {
+        self.cal_armed = sys.radio.image_cal_supported();
+        if !self.cal_armed {
+            return;
+        }
+        let last_tx = sys.radio.last_tx_start_ms();
+        self.cal_last_tx = last_tx.unwrap_or(0);
+        if !self.image_cal.due(now, last_tx) {
+            return;
+        }
+        let temp = sys.board.mcu_temperature_c();
+        if let ImageCalStep::Recalibrate { from_c, to_c } = self.image_cal.on_reading(now, temp) {
+            sys.radio.request_recalibrate(from_c, to_c);
+        }
+    }
+
+    /// The soonest of the role's deadline, the pending halt and the image recalibration rule.
+    /// When it is at or before `now_ms`, step again at once with [`MeshEvent::TIMER`].
     pub fn next_wake(&self, now_ms: u32) -> Option<u32> {
         let role = self.role.next_deadline(now_ms);
         let halt = self.halt_at.as_ref().map(|&(at, _)| at);
-        match (role, halt) {
-            (Some(a), Some(b)) => {
-                // Wrap-safe: compare the distances from `now_ms`.
-                if (a.wrapping_sub(now_ms) as i32) <= (b.wrapping_sub(now_ms) as i32) {
-                    Some(a)
-                } else {
-                    Some(b)
-                }
+        let cal = self.cal_armed.then(|| {
+            let last_tx = (self.cal_last_tx != 0).then_some(self.cal_last_tx);
+            now_ms.wrapping_add(self.image_cal.ms_until_ready(now_ms, last_tx))
+        });
+        soonest(now_ms, role, soonest(now_ms, halt, cal))
+    }
+}
+
+/// The sooner of two optional deadlines on the wrapping clock.
+fn soonest(now: u32, a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            if (a.wrapping_sub(now) as i32) <= (b.wrapping_sub(now) as i32) {
+                Some(a)
+            } else {
+                Some(b)
             }
-            (a, b) => a.or(b),
         }
+        (a, b) => a.or(b),
     }
 }
 
@@ -512,17 +573,17 @@ pub async fn perform<Ro: Persist<S>, S: Storage>(
     step: &Step,
     storage: &mut S,
 ) -> PerformReport {
-    perform_with_console(role, step, storage, &mut |_| {}).await
+    perform_with_console(role, step, storage, &mut |_: &[u8]| {}).await
 }
 
 /// Saves, then reads a requested blob, then streams the packet log to `console`, then formats
 /// (factory reset). The caller then performs `step.halt` (em-app: board reboot; em-host:
 /// rebuild the node).
-pub async fn perform_with_console<Ro: Persist<S>, S: Storage>(
+pub async fn perform_with_console<Ro: Persist<S>, S: Storage, K: DumpSink + ?Sized>(
     role: &mut Ro,
     step: &Step,
     storage: &mut S,
-    console: &mut dyn FnMut(&[u8]),
+    console: &mut K,
 ) -> PerformReport {
     let mut report = PerformReport::default();
     if !step.save.is_empty() {
@@ -599,6 +660,71 @@ mod tests {
         assert_eq!(e.bits(), 1 | 8 | (1 << 9));
         assert!(MeshEvent::NONE.is_empty() && !e.is_empty());
         assert!(MeshEvent::default().is_empty());
+    }
+
+    #[test]
+    fn image_cal_reads_the_temperature_only_when_due() {
+        use crate::ext::image_cal::{IMAGE_CAL_CONFIRM_MS, IMAGE_CAL_POLL_MS};
+        let mut rig = Rig::new();
+        let mut d = driver();
+        // Radio without the capability: never read, no deadline from the rule.
+        d.step(MeshEvent::TIMER, &mut rig.sys());
+        assert_eq!(rig.board.temp_reads, 0);
+        assert_eq!(d.next_wake(0), None);
+
+        rig.radio.image_cal = true;
+        rig.clock.set(1000);
+        d.step(MeshEvent::TIMER, &mut rig.sys());
+        assert_eq!(rig.board.temp_reads, 1);
+        assert_eq!(d.next_wake(1000), Some(1000 + IMAGE_CAL_POLL_MS));
+        // Further steps before the hour do not read.
+        rig.clock.set(1000 + IMAGE_CAL_POLL_MS - 1);
+        d.step(MeshEvent::LINK_RX, &mut rig.sys());
+        assert_eq!(rig.board.temp_reads, 1);
+
+        // A big move: confirm after 15 s, then request, once.
+        rig.board.temperature_c = Some(31.0);
+        rig.clock.set(1000 + IMAGE_CAL_POLL_MS);
+        d.step(MeshEvent::TIMER, &mut rig.sys());
+        assert_eq!(rig.board.temp_reads, 2);
+        assert!(rig.radio.recal_requests.is_empty());
+        assert_eq!(
+            d.next_wake(1000 + IMAGE_CAL_POLL_MS),
+            Some(1000 + IMAGE_CAL_POLL_MS + IMAGE_CAL_CONFIRM_MS)
+        );
+        rig.clock
+            .set(1000 + IMAGE_CAL_POLL_MS + IMAGE_CAL_CONFIRM_MS);
+        d.step(MeshEvent::TIMER, &mut rig.sys());
+        assert_eq!(rig.board.temp_reads, 3);
+        assert_eq!(rig.radio.recal_requests.as_slice(), &[(25, 31)]);
+    }
+
+    #[test]
+    fn image_cal_waits_out_a_recent_tx() {
+        use crate::ext::image_cal::IMAGE_CAL_TX_QUIET_MS;
+        let mut rig = Rig::new();
+        let mut d = driver();
+        rig.radio.image_cal = true;
+        rig.radio.last_tx_ms = Some(500);
+        rig.clock.set(1000);
+        d.step(MeshEvent::TIMER, &mut rig.sys());
+        assert_eq!(rig.board.temp_reads, 0);
+        assert_eq!(d.next_wake(1000), Some(500 + IMAGE_CAL_TX_QUIET_MS));
+        rig.clock.set(500 + IMAGE_CAL_TX_QUIET_MS);
+        d.step(MeshEvent::TIMER, &mut rig.sys());
+        assert_eq!(rig.board.temp_reads, 1);
+    }
+
+    #[test]
+    fn image_cal_without_a_sensor_retries_later() {
+        let mut rig = Rig::new();
+        let mut d = driver();
+        rig.radio.image_cal = true;
+        rig.board.temperature_c = None;
+        d.step(MeshEvent::TIMER, &mut rig.sys());
+        assert_eq!(rig.board.temp_reads, 1);
+        // Not a busy loop: the retry is seconds away.
+        assert!(d.next_wake(0).unwrap() > 0);
     }
 
     #[test]

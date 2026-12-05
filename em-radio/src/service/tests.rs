@@ -92,6 +92,10 @@ struct State {
     /// Raised into `polled` once this many RSSI reads were made (a preamble).
     preamble_after: Option<usize>,
     rssi_reads: usize,
+    /// `caps().image_cal_on_temp`.
+    image_cal: bool,
+    /// `recalibrate` succeeds.
+    recal_ok: bool,
 }
 
 impl Default for State {
@@ -129,6 +133,8 @@ impl Default for State {
             polled_after_rx: Irq::empty(),
             preamble_after: None,
             rssi_reads: 0,
+            image_cal: false,
+            recal_ok: true,
         }
     }
 }
@@ -350,6 +356,12 @@ impl LoRaChip for Fake {
         st.boosts.push(on);
         Ok(())
     }
+    async fn recalibrate(&mut self) -> Result<(), FakeErr> {
+        let mut st = self.st();
+        st.calls.push("recalibrate");
+        st.mode = Mode::Standby;
+        if st.recal_ok { Ok(()) } else { Err(FakeErr) }
+    }
     async fn sleep(&mut self) -> Result<(), FakeErr> {
         let mut st = self.st();
         st.calls.push("sleep");
@@ -360,7 +372,7 @@ impl LoRaChip for Fake {
         let st = self.st();
         ChipCaps {
             needs_agc_reset: true,
-            image_cal_on_temp: false,
+            image_cal_on_temp: st.image_cal,
             cad_base_peak: st.base,
             cad_peak_min: st.pmin,
             cad_peak_max: st.pmax,
@@ -3030,5 +3042,119 @@ fn unsupported_probe_survives_a_reconfigure() {
         until("applied", || fake.st().configured == Some(modem(9))).await;
         settle().await;
         assert!(!shared.cad.lock(|c| c.borrow().probe_supported));
+    });
+}
+
+#[test]
+fn recalibrate_runs_then_returns_to_rx() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = rig_with(|s| s.image_cal = true);
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        let ctl = port.control();
+        assert!(ctl.image_cal_supported());
+        assert_eq!(ctl.recal_count(), 0);
+        ctl.recalibrate();
+        until("count", || ctl.recal_count() == 1).await;
+        assert!(port.is_in_recv_mode());
+    });
+    assert_eq!(fake.mode(), Mode::Rx);
+    let calls = fake.st().calls.clone();
+    let at = calls.iter().position(|c| *c == "recalibrate").unwrap();
+    assert_eq!(calls[at + 1], "start_rx");
+}
+
+#[test]
+fn recalibrate_failure_reapplies_the_configuration() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = rig_with(|s| {
+        s.image_cal = true;
+        s.recal_ok = false;
+    });
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        port.control().recalibrate();
+        until("count", || port.control().recal_count() == 1).await;
+    });
+    assert_eq!(fake.count("configure"), 2);
+    assert_eq!(fake.mode(), Mode::Rx);
+}
+
+#[test]
+fn recalibrate_waits_while_a_frame_is_arriving() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig_with(|s| s.image_cal = true);
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        fake.raise(Irq::HEADER_VALID);
+        until("latched", || port.is_receiving()).await;
+        let ctl = port.control();
+        ctl.recalibrate();
+        settle().await;
+        assert_eq!(fake.count("recalibrate"), 0);
+        assert_eq!(ctl.recal_count(), 0);
+        // The gate times out; the next request of any kind retries.
+        advance_ms(3663);
+        until("released", || !port.is_receiving()).await;
+        ctl.set_rx_boosted_gain(true);
+        until("count", || ctl.recal_count() == 1).await;
+    });
+    assert_eq!(fake.count("recalibrate"), 1);
+}
+
+#[test]
+fn recalibrate_is_skipped_without_the_capability() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        let ctl = port.control();
+        assert!(!ctl.image_cal_supported());
+        ctl.recalibrate();
+        settle().await;
+        assert_eq!(ctl.recal_count(), 0);
+    });
+    assert_eq!(fake.count("recalibrate"), 0);
+}
+
+#[test]
+fn last_tx_start_is_stamped() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        let ctl = port.control();
+        assert_eq!(ctl.last_tx_start_ms(), None);
+        advance_ms(1234);
+        port.start_send_raw(&[1, 2, 3]).unwrap();
+        until("on air", || fake.mode() == Mode::Tx).await;
+        assert_eq!(ctl.last_tx_start_ms(), Some(1234));
+        fake.raise(Irq::TX_DONE);
+        until("tx end", || !port.is_tx_active()).await;
     });
 }

@@ -322,6 +322,8 @@ pub struct FakeBoard {
     pub battery_mv: Option<u16>,
     /// MCU temperature reading.
     pub temperature_c: Option<f32>,
+    /// Number of `mcu_temperature_c` calls.
+    pub temp_reads: u32,
     /// External power reading.
     pub external_powered: Option<bool>,
     /// Reset reason text.
@@ -340,6 +342,7 @@ impl Default for FakeBoard {
             manufacturer: "Seeed Xiao nRF52840",
             battery_mv: Some(4000),
             temperature_c: Some(25.0),
+            temp_reads: 0,
             external_powered: Some(false),
             reset_reason: "power-on",
             boot_voltage_mv: 4000,
@@ -357,6 +360,7 @@ impl Board for FakeBoard {
         self.battery_mv
     }
     fn mcu_temperature_c(&mut self) -> Option<f32> {
+        self.temp_reads += 1;
         self.temperature_c
     }
     fn external_powered(&mut self) -> Option<bool> {
@@ -413,6 +417,12 @@ pub struct RecordingRadioCtl {
     pub dc_fallback: bool,
     /// What `dc_restarts` reports.
     pub dc_restarts: u32,
+    /// What `image_cal_supported` reports.
+    pub image_cal: bool,
+    /// What `last_tx_start_ms` reports.
+    pub last_tx_ms: Option<u32>,
+    /// Every `request_recalibrate` call as `(from_c, to_c)`, oldest first.
+    pub recal_requests: Vec<(i16, i16), 4>,
 }
 
 impl RadioCtl for RecordingRadioCtl {
@@ -469,6 +479,18 @@ impl RadioCtl for RecordingRadioCtl {
     }
     fn rx_duty_cycle_fallback(&self) -> bool {
         self.dc_fallback
+    }
+    fn image_cal_supported(&self) -> bool {
+        self.image_cal
+    }
+    fn last_tx_start_ms(&self) -> Option<u32> {
+        self.last_tx_ms
+    }
+    fn request_recalibrate(&mut self, from_c: i16, to_c: i16) {
+        let _ = self.recal_requests.push((from_c, to_c));
+    }
+    fn recal_count(&self) -> u32 {
+        self.recal_requests.len() as u32
     }
     fn dc_restarts(&self) -> u32 {
         self.dc_restarts

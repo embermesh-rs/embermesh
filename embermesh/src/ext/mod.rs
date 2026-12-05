@@ -4,6 +4,7 @@
 
 pub mod battery_curve;
 pub mod contention;
+pub mod image_cal;
 pub mod power_policy;
 pub mod rate_limiter;
 pub mod timesync;

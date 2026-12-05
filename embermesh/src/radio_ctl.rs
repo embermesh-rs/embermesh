@@ -117,4 +117,20 @@ pub trait RadioCtl {
     fn dc_restarts(&self) -> u32 {
         0
     }
+    /// Whether the radio recalibrates on a board-temperature drift (a chip with that need,
+    /// configured). The default says no, and the roles then never read the temperature.
+    fn image_cal_supported(&self) -> bool {
+        false
+    }
+    /// Millisecond stamp (wrapping) of the radio's last TX start; `None` before the first.
+    fn last_tx_start_ms(&self) -> Option<u32> {
+        None
+    }
+    /// Asks for a recalibration because the board temperature moved from `from_c` to `to_c`
+    /// (degrees Celsius; for the log). The radio runs it when it is idle, so it may come later.
+    fn request_recalibrate(&mut self, _from_c: i16, _to_c: i16) {}
+    /// Recalibrations the radio has run since boot.
+    fn recal_count(&self) -> u32 {
+        0
+    }
 }
