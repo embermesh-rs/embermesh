@@ -17,6 +17,7 @@ use meshcore::consts::{
 use meshcore::packet::Packet;
 
 use crate::cli::util::gmtime;
+use crate::role::DumpSink;
 use crate::storage::{SliceSource, Storage, StoreError};
 
 /// The two segments; the log is the older one followed by the newer one.
@@ -289,16 +290,34 @@ impl PacketLog {
         let b = s.len(PKTLOG_PATHS[1]).await.ok();
         self.active = match (a, b) {
             (Some(a), Some(b)) => {
-                let (under_a, under_b) = (a < PKTLOG_SEGMENT_MAX, b < PKTLOG_SEGMENT_MAX);
-                if under_a != under_b {
-                    u8::from(under_b)
-                } else {
-                    u8::from(b < a)
+                // A segment is left behind only when the next flush (at most `BUF_LEN` bytes)
+                // would not fit, so it is longer than `SEGMENT_MAX - BUF_LEN`. One that is not
+                // can only be the active one.
+                const FULL: u32 = PKTLOG_SEGMENT_MAX - BUF_LEN as u32;
+                match (a > FULL, b > FULL) {
+                    (true, false) => 1,
+                    (false, true) => 0,
+                    // Both could be the old one: the segment whose first line is later is the
+                    // active one. Without readable dates, the shorter one.
+                    _ => {
+                        let (ta, tb) = (self.first_time(s, 0).await, self.first_time(s, 1).await);
+                        match (ta, tb) {
+                            (Some(ta), Some(tb)) if ta != tb => u8::from(tb > ta),
+                            _ => u8::from(b < a),
+                        }
+                    }
                 }
             }
             (None, Some(_)) => 1,
             _ => 0,
         };
+    }
+
+    /// The time of the first line of segment `idx`, as a sortable number, if it can be read.
+    async fn first_time<S: Storage>(&self, s: &mut S, idx: usize) -> Option<u64> {
+        let mut head = [0u8; 32];
+        let n = s.read(PKTLOG_PATHS[idx], 0, &mut head).await.ok()?;
+        parse_line_time(&head[..n])
     }
 
     /// The save step: removes both segments when `log erase` asked, then writes the buffer.
@@ -377,7 +396,7 @@ impl PacketLog {
 
     /// Streams the log to `out`: the buffered lines are written first, then the full segment,
     /// then the active one, then the held `log` reply.
-    pub async fn dump<S: Storage>(&mut self, s: &mut S, out: &mut dyn FnMut(&[u8])) {
+    pub async fn dump<S: Storage, K: DumpSink + ?Sized>(&mut self, s: &mut S, out: &mut K) {
         // A failed write drops the lines and counts them; the dump goes on with what is stored.
         let _ = self.flush(s).await;
         self.resolve(s).await;
@@ -389,15 +408,42 @@ impl PacketLog {
                 if n == 0 {
                     break;
                 }
-                out(&buf[..n]);
+                if !emit(out, &buf[..n]).await {
+                    self.tail.clear();
+                    return;
+                }
                 at = at.saturating_add(n as u32);
             }
         }
         if !self.tail.is_empty() {
-            out(&self.tail);
+            emit(out, &self.tail).await;
             self.tail.clear();
         }
     }
+}
+
+/// Reads `"HH:MM:SS - D/M/YYYY U"` at the start of a line as a number that sorts by time.
+fn parse_line_time(head: &[u8]) -> Option<u64> {
+    let text = core::str::from_utf8(head).ok()?;
+    let (time, rest) = text.split_once(" - ")?;
+    let (date, _) = rest.split_once(" U")?;
+    let mut t = time.split(':').map(|v| v.parse::<u64>().ok());
+    let (h, m, sec) = (t.next()??, t.next()??, t.next()??);
+    let mut d = date.split('/').map(|v| v.parse::<u64>().ok());
+    let (day, mon, year) = (d.next()??, d.next()??, d.next()??);
+    Some((((year * 13 + mon) * 32 + day) * 24 + h) * 3600 + m * 60 + sec)
+}
+
+/// Writes all of `data` to `out`, waiting whenever the sink is full. False when the sink gave up.
+async fn emit<K: DumpSink + ?Sized>(out: &mut K, mut data: &[u8]) -> bool {
+    while !data.is_empty() {
+        let n = out.write(data).min(data.len());
+        data = &data[n..];
+        if n == 0 && !out.wait().await {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -437,7 +483,7 @@ mod tests {
 
     fn dump_all(l: &mut PacketLog, s: &mut Ram) -> StdVec<u8> {
         let mut got = StdVec::new();
-        block_on(l.dump(s, &mut |b| got.extend_from_slice(b)));
+        block_on(l.dump(s, &mut |b: &[u8]| got.extend_from_slice(b)));
         got
     }
 
@@ -720,6 +766,123 @@ mod tests {
         assert_eq!(pick(Some(&part), Some(&full)), 0);
         assert_eq!(pick(Some(&part), Some(&more)), 0);
         assert_eq!(pick(Some(&more), Some(&part)), 1);
+    }
+
+    /// A segment of whole lines, `bytes` long or a little more, the first at second `t0`.
+    fn lines_from(t0: u32, bytes: usize) -> StdVec<u8> {
+        let mut l = log_on();
+        let mut out = StdVec::new();
+        let mut i = 0;
+        while out.len() < bytes {
+            l.buf.clear();
+            l.set_clock(T0 + t0 + i, 0);
+            l.push_tx(&pkt(PAYLOAD_TYPE_ADVERT, false, &[0; 4]), 1);
+            out.extend_from_slice(&l.buf);
+            i += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn boot_tells_two_nearly_full_segments_apart_by_their_dates() {
+        let older = lines_from(0, 7_500);
+        let newer = lines_from(1_000, 7_600);
+        assert!(older.len() > 7_168 && newer.len() > 7_168);
+        for (a, b, want) in [(&older, &newer, 1u8), (&newer, &older, 0)] {
+            let mut s = Ram::new();
+            s.put(PKTLOG_PATHS[0], a).expect("put");
+            s.put(PKTLOG_PATHS[1], b).expect("put");
+            let mut l = log_on();
+            block_on(l.resolve(&mut s));
+            assert_eq!(l.active, want);
+        }
+    }
+
+    #[test]
+    fn line_time_parses_and_rejects_junk() {
+        let a = parse_line_time(b"11:12:31 - 15/5/2024 U: TX").expect("a");
+        let b = parse_line_time(b"11:12:32 - 15/5/2024 U: TX").expect("b");
+        let c = parse_line_time(b"00:00:00 - 1/6/2024 U: TX").expect("c");
+        assert!(a < b && b < c);
+        assert_eq!(parse_line_time(b"garbage"), None);
+        assert_eq!(parse_line_time(b""), None);
+        assert_eq!(parse_line_time(b"11:12 - 15/5/2024 U"), None);
+    }
+
+    /// A sink that takes `room` bytes per round and refills after each wait.
+    struct Slow {
+        got: StdVec<u8>,
+        room: usize,
+        left: usize,
+        waits: u32,
+        give_up_after: u32,
+    }
+
+    impl DumpSink for Slow {
+        fn write(&mut self, data: &[u8]) -> usize {
+            let n = data.len().min(self.left);
+            self.got.extend_from_slice(&data[..n]);
+            self.left -= n;
+            n
+        }
+        async fn wait(&mut self) -> bool {
+            self.waits += 1;
+            self.left = self.room;
+            self.waits <= self.give_up_after
+        }
+    }
+
+    #[test]
+    fn a_slow_sink_gets_the_whole_log_in_order_then_the_reply() {
+        let mut l = log_on();
+        let mut s = Ram::new();
+        fill(&mut l, &mut s, 400);
+        l.request_dump();
+        assert!(l.hold_reply("   EOF"));
+        let mut slow = Slow {
+            got: StdVec::new(),
+            room: 50,
+            left: 50,
+            waits: 0,
+            give_up_after: u32::MAX,
+        };
+        block_on(l.dump(&mut s, &mut slow));
+        let fast = {
+            let mut l2 = log_on();
+            l2.request_dump();
+            assert!(l2.hold_reply("   EOF"));
+            dump_all(&mut l2, &mut s)
+        };
+        assert!(slow.waits > 100);
+        assert_eq!(slow.got, fast);
+        assert!(slow.got.ends_with(b"  ->    EOF\r\n"));
+    }
+
+    #[test]
+    fn a_sink_that_gives_up_ends_the_dump_without_the_reply() {
+        let mut l = log_on();
+        let mut s = Ram::new();
+        fill(&mut l, &mut s, 100);
+        l.request_dump();
+        assert!(l.hold_reply("   EOF"));
+        let mut slow = Slow {
+            got: StdVec::new(),
+            room: 10,
+            left: 10,
+            waits: 0,
+            give_up_after: 3,
+        };
+        block_on(l.dump(&mut s, &mut slow));
+        assert_eq!(slow.got.len(), 40);
+        assert!(!slow.got.ends_with(b"\r\n"));
+        // The held reply is dropped, not printed by a later dump.
+        assert_eq!(
+            dump_all(&mut l, &mut s)
+                .iter()
+                .filter(|&&b| b == b'>')
+                .count(),
+            0
+        );
     }
 
     #[test]

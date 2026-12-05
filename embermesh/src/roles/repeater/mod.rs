@@ -46,8 +46,8 @@ use crate::policy::ZcPolicy;
 use crate::prefs::{NodePrefs, cstr_bytes};
 use crate::radio_ctl::CadVisit;
 use crate::role::{
-    BootCfg, BootInPlace, BootReport, MeshEvent, Persist, Role, RoleInfo, RoleKind, SaveFailed,
-    Slot, Sys,
+    BootCfg, BootInPlace, BootReport, DumpSink, MeshEvent, Persist, Role, RoleInfo, RoleKind,
+    SaveFailed, Slot, Sys,
 };
 use crate::roles::radio_glue::{CadSync, boot_radio_policy};
 #[cfg(test)]
@@ -789,7 +789,7 @@ impl<R: Radio, A: UplinkHook, S: Storage> Persist<S> for RepeaterRole<R, A> {
         }
     }
 
-    async fn dump_log(&mut self, storage: &mut S, out: &mut dyn FnMut(&[u8])) {
+    async fn dump_log<K: DumpSink + ?Sized>(&mut self, storage: &mut S, out: &mut K) {
         self.zc.inner_mut().pktlog.dump(storage, out).await;
     }
 }

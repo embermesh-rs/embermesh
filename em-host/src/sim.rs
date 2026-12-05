@@ -337,7 +337,7 @@ impl AnyDriver {
         &mut self,
         step: &Step,
         storage: &mut NodeStorage,
-        console: &mut dyn FnMut(&[u8]),
+        console: &mut impl FnMut(&[u8]),
     ) -> PerformReport {
         driver!(self, d => block_now(perform_with_console(d.role_mut(), step, storage, console)))
     }
