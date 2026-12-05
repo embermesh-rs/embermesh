@@ -1002,33 +1002,33 @@ mod tests {
     fn esp_features_and_partition_tables() {
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::Companion, false, false),
-            "esp32s3,ota,quiet-logs"
+            "esp32s3,ota-ap,quiet-logs"
         );
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::Repeater, false, false),
-            "esp32s3,ota,stack-logs,info-logs"
+            "esp32s3,ota-ap,stack-logs,info-logs"
         );
         assert_eq!(
             feats(Board::Rak3112, Role::RoomServer, false, false),
-            "esp32s3,ota,stack-logs,info-logs"
+            "esp32s3,ota-ap,stack-logs,info-logs"
         );
-        // The uplink images are the plain ones with feature `wifi` (which implies `ota`).
+        // The uplink images are the plain ones with `wifi` (station and TLS) and the hotspot.
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::RepeaterUplink, false, false),
-            "esp32s3,wifi,stack-logs,info-logs"
+            "esp32s3,wifi,ota-ap,stack-logs,info-logs"
         );
         assert_eq!(
             feats(Board::Rak3112, Role::RoomServerUplink, false, false),
-            "esp32s3,wifi,stack-logs,info-logs"
+            "esp32s3,wifi,ota-ap,stack-logs,info-logs"
         );
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::Sensor, false, false),
             "esp32s3,stack-logs,info-logs"
         );
-        // The bridge images are the repeater with a bridge feature (`espnow-bridge` implies `ota`).
+        // The bridge images are the repeater with a bridge feature (`espnow-bridge` implies `ota-ap`).
         assert_eq!(
             feats(Board::Rak3112, Role::RepeaterBridgeRs232, false, false),
-            "esp32s3,ota,rs232-bridge,stack-logs,info-logs"
+            "esp32s3,ota-ap,rs232-bridge,stack-logs,info-logs"
         );
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::RepeaterBridgeEspnow, false, false),

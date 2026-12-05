@@ -104,8 +104,9 @@ cd fw-esp
 cargo fmt --check
 cargo clippy --locked --release --bins -- -D warnings
 cargo clippy --locked --release --bins --features wifi -- -D warnings
-cargo clippy --locked --release --bins --features ota -- -D warnings
-cargo clippy --locked --release --bins --features ota,rs232-bridge -- -D warnings
+cargo clippy --locked --release --bins --features ota-ap -- -D warnings
+cargo clippy --locked --release --bins --features wifi,ota-ap -- -D warnings
+cargo clippy --locked --release --bins --features ota-ap,rs232-bridge -- -D warnings
 cargo clippy --locked --release --bins --features espnow-bridge -- -D warnings
 cargo build --locked --release
 ```

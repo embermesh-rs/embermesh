@@ -157,7 +157,8 @@ role, `fw-esp` binary, Cargo features and size target. `cargo xtask list` prints
 feature set is a further row (and a `[[bin]]` in `fw-esp/Cargo.toml`), not a new build mode.
 
 The observer images (see [observer.md](observer.md)) are about 1.0 MB: the WiFi driver, the TCP/IP
-stack and the TLS library dominate them. Their warn target is 1027 KiB, and they need 64 KiB of free
+stack and the TLS library dominate them (they have no OTA hotspot: `start ota` opens the upload
+page on the station). Their warn target is 1008 KiB, and they need 64 KiB of free
 RAM.
 
 `xtask` flashes the `.elf` (see [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112)).
@@ -175,7 +176,7 @@ either slot. It is measured on the `.bin`. The targets:
 | repeater, room server, RS232 bridge repeater | 872 KiB |
 | ESP-NOW bridge repeater | 880 KiB |
 | sensor, KISS | 436 KiB |
-| observer | 1027 KiB |
+| observer | 1008 KiB |
 | repeater and room server uplink | 1133 KiB |
 
 The build also fails if an ELF contains the text `fault test`, which marks the bench-only
@@ -343,7 +344,7 @@ The nRF52-only features (`display`, `epd`, `gps`, `button-debug`, `off-after-unp
 | `wifi` | The broker uplink: the WiFi station, TCP/IP stack, SNTP, TLS and the PSRAM heap. Implies `ota`. On the repeater and room server the uplink stays off until `uplink.enable on`. | observer, `repeater_uplink`, `room_server_uplink` |
 | `ota` | WiFi OTA updates: the hotspot, the upload page, the signed-package checks and the slot writer. | companion, repeater, room server, and every image with `wifi` |
 | `rs232-bridge` | The repeater's RS232 bridge on UART1. Never with `wifi`. | `repeater_bridge_rs232` images |
-| `espnow-bridge` | The repeater's ESP-NOW bridge. Implies `ota`. Never with `wifi`. | `repeater_bridge_espnow` images |
+| `espnow-bridge` | The repeater's ESP-NOW bridge. Implies `ota-ap` (the OTA hotspot; the OTA mode runs no ESP-NOW). Never with `wifi`. | `repeater_bridge_espnow` images |
 
 `dev-stats`, `fault-test` and `dmg-test` are bench features. `cargo xtask` never sets them, and the build
 refuses an ELF that holds the `fault-test` text. Dev-only bins `bringup_esp`, `chiptest_esp` and

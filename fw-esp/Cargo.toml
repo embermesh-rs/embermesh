@@ -255,9 +255,14 @@ dmg-test = ["em-radio/dmg-test"]
 bringup-rak3112 = []
 # The WiFi driver and the TCP/IP stack, shared by the OTA hotspot and the observer's station.
 net = ["esp-radio/wifi", "dep:embassy-net"]
-# WiFi OTA updates (`start ota`): the access point, its DHCP server and the upload page on the
-# companion, repeater and room-server images; on the observer, the upload page on its station.
+# WiFi OTA updates (`start ota`): the upload page and the slot writer. The hotspot under it on the
+# companion, repeater and room-server images is `ota-ap`; the observer serves the page on its
+# station.
 ota = ["net"]
+# The OTA hotspot (access point, DHCP server, the WPA2 session key) for `start ota` on the
+# companion, repeater and room-server images and their uplink variants. The observer has none
+# (its upload page runs on its station), which saves about 19 KiB there.
+ota-ap = ["ota"]
 # The octal PSRAM (8 MB on both boards) as the first heap region, so the broker sessions' TLS
 # state and buffers go there; internal RAM stays for the WiFi driver. A board without PSRAM boots
 # without it (fewer broker slots, see `net::broker_limit`). Part of `wifi`: the images without the
@@ -312,19 +317,21 @@ wifi-station = [
 # peak counter and the entropy-setup probe). Never in a node image.
 net-spike = ["esp-alloc/internal-heap-stats", "dev-stats"]
 # The repeater's RS-232 bridge (upstream MeshCore's `RS232Bridge`): a 3.3 V TTL UART on UART1,
-# GPIO43 TX and GPIO44 RX, carrying bridge frames. The `repeater-bridge-rs232` images (with `ota`).
+# GPIO43 TX and GPIO44 RX, carrying bridge frames. The `repeater-bridge-rs232` images (with `ota-ap`).
 # Not with `wifi` or `espnow-bridge`.
 rs232-bridge = ["em-app/bridge"]
 # The repeater's ESP-NOW bridge (upstream MeshCore's `ESPNowBridge`): broadcast frames on one WiFi
 # channel, the WiFi in station mode without an access point. The `repeater-bridge-espnow` images.
 # Not with `wifi` (a joined station is held on its access point's channel) or `rs232-bridge`.
-espnow-bridge = ["ota", "em-app/bridge", "esp-radio/esp-now"]
+# With the OTA hotspot (`ota-ap`): the OTA mode's boot gives the WiFi to the hotspot and starts no
+# ESP-NOW, a normal boot the other way round.
+espnow-bridge = ["ota-ap", "em-app/bridge", "esp-radio/esp-now"]
 # coex-spike: THROWAWAY RESEARCH SPIKE, never in a release image, never on a node the user uses,
 # never built by `cargo xtask build`. The XIAO ESP32-S3 companion with BLE and the observer's WiFi
 # station, SNTP, TLS and MQTT uplink running at the same time (esp-radio's WiFi/BLE
 # coexistence), with per-region heap logging (see `src/spike.rs`). Dev builds only (no
 # EM_OTA_PUBKEY); build it with `fw-esp/tools/coex-spike.sh`.
-coex-spike = ["wifi-station", "esp-radio/coex", "esp-alloc/alloc-hooks"]
+coex-spike = ["wifi-station", "ota-ap", "esp-radio/coex", "esp-alloc/alloc-hooks"]
 # coex-spike: the MbedTLS profile, exactly one of these two. `tls-full` is the prebuilt `tls`
 # profile (the former observer profile, for A/B). `tls-min` is the profile of `wifi`.
 coex-spike-tls-full = ["coex-spike", "mbedtls-rs/tls"]
