@@ -242,8 +242,8 @@ keeps running after every failure.
 |---|---|
 | 200 | Installed. The node reboots into the new image |
 | 400 | The package is wrong: not an OTA package, wrong board, wrong role, unsigned, bad signature, hash mismatch, wrong length, not an ESP32-S3 app image, or a key block this node does not accept |
-| 408 | The request or the upload was too slow, or the connection went quiet for 15 seconds |
-| 409 | Another upload is in progress |
+| 408 | The request was too slow: its head took more than 10 seconds, the 160-byte package header did not follow within 10 seconds, the upload ran past its time, or the connection went quiet for 15 seconds |
+| 409 | Another upload is in progress (one whose package header has passed its checks) |
 | 411 | No `Content-Length`. Send the file as one plain body |
 | 413 | The package, or the image length its header declares, is larger than the spare slot |
 | 500 | The flash or the boot selection failed. After a failed boot selection the node takes no further update until it restarts, and it reboots right away (the observer too) |
