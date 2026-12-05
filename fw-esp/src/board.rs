@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use em_app::{TX_LED, TX_LED_CHANGED};
 use em_radio::LoraHwCaps;
-use embassy_futures::select::select3;
+use embassy_futures::select::select4;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
@@ -27,7 +27,8 @@ use heapless::String;
 use crate::chip::ChipParts;
 use crate::chip::temp;
 use crate::pure::blink::{
-    HEARTBEAT_ON_MS, HEARTBEAT_PERIOD_MS, flash_end, flash_left_ms, heartbeat_lit,
+    HEARTBEAT_ON_MS, HEARTBEAT_PERIOD_MS, find_lit, find_next_change_ms, flash_end, flash_left_ms,
+    heartbeat_lit,
 };
 use crate::pure::reset::REASON_LEN;
 
@@ -480,7 +481,12 @@ pub fn flash_msg_led() {
 
 /// Lights or darkens an LED.
 fn drive(led: &mut Output<'static>, lit: bool) {
-    let lit = lit && !LEDS_OFF.load(Ordering::Relaxed);
+    drive_forced(led, lit, false);
+}
+
+/// Like [`drive`]; `force` lights the LED even with the LEDs disabled (the find-me alert).
+fn drive_forced(led: &mut Output<'static>, lit: bool, force: bool) {
+    let lit = lit && (force || !LEDS_OFF.load(Ordering::Relaxed));
     let high = lit == LEDS_ACTIVE_HIGH.load(Ordering::Relaxed);
     led.set_level(if high { Level::High } else { Level::Low });
 }
@@ -500,8 +506,16 @@ pub async fn led_task(mut leds: Leds) -> ! {
         let tx = TX_LED.load(Ordering::Relaxed);
         let flash_left = flash_left_ms(now, MSG_FLASH_END.load(Ordering::Relaxed));
         let hb = heartbeat_lit(now) || flash_left > 0;
+        // The find-me alert strobes the heartbeat LED instead of the heartbeat and the message
+        // flash, and shows even with the LEDs disabled; the TX LED is left alone.
+        let find_left = em_app::signals::find_left_ms(now);
+        let finding = find_left > 0;
         if let Some(led) = leds.heartbeat.as_mut() {
-            drive(led, hb);
+            if finding {
+                drive_forced(led, find_lit(now), true);
+            } else {
+                drive(led, hb);
+            }
         }
         if let Some(led) = leds.radio.as_mut() {
             drive(led, tx);
@@ -516,10 +530,14 @@ pub async fn led_task(mut leds: Leds) -> ! {
         if flash_left > 0 {
             ms = ms.min(flash_left);
         }
-        let _ = select3(
+        if finding {
+            ms = find_next_change_ms(now).min(find_left);
+        }
+        let _ = select4(
             Timer::after_millis(u64::from(ms)),
             TX_LED_CHANGED.wait(),
             MSG_FLASH_CHANGED.wait(),
+            em_app::signals::FIND_LED.wait(),
         )
         .await;
     }

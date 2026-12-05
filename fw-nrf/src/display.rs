@@ -15,7 +15,7 @@
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use embassy_futures::select::{Either3, Either4, select3, select4};
+use embassy_futures::select::{Either, Either3, Either5, select, select3, select5};
 use embassy_nrf::gpio::{Input, Output};
 use embassy_nrf::spim::{self, Spim};
 use embassy_nrf::{bind_interrupts, peripherals};
@@ -29,10 +29,12 @@ use embermesh::ext::battery_curve::BATTERY_CURVE_DEFAULT;
 use embermesh::role::MeshEvent;
 use embermesh::ui::{
     EV_ADVERT_FLOOD, EV_ADVERT_ZERO_HOP, EV_BLE_OFF, EV_BLE_ON, EV_BUZZER_OFF, EV_BUZZER_ON,
-    EV_GPS_OFF, EV_GPS_ON, EV_LEDS_OFF, EV_LEDS_ON, EV_MSG_LIGHT_OFF, EV_MSG_LIGHT_ON,
-    EV_OFFGRID_OFF, EV_OFFGRID_ON, MsgKind, UiSnap,
+    EV_FIND_STOP, EV_GPS_OFF, EV_GPS_ON, EV_LEDS_OFF, EV_LEDS_ON, EV_MSG_LIGHT_OFF,
+    EV_MSG_LIGHT_ON, EV_OFFGRID_OFF, EV_OFFGRID_ON, MsgKind, UiSnap,
 };
 use heapless::{String, Vec};
+
+use em_app::signals::{FIND_UI, find_left_ms, publish_find};
 
 use crate::board::{DisplayHw, DisplaySpec};
 #[cfg(feature = "epd")]
@@ -459,15 +461,55 @@ async fn play(notes: &'static [Note]) {
     MELODY.signal(notes);
 }
 
+/// The find-me alarm is sounding: the buzzer task repeats [`melody::FIND_ALARM`], muted or not,
+/// until this clears, the alert's time is up or a melody is not wanted. Only the UI task writes it.
+static ALARM_ON: AtomicBool = AtomicBool::new(false);
+/// [`ALARM_ON`] changed.
+static ALARM_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Starts or stops the find-me alarm.
+fn set_alarm(on: bool) {
+    if ALARM_ON.swap(on, Ordering::AcqRel) != on {
+        ALARM_CHANGED.signal(());
+    }
+}
+
 /// Plays melodies by toggling the buzzer input (the PAM8904 is a tone-in piezo driver; idle low
-/// it draws under 1 uA).
+/// it draws under 1 uA). While the find-me alarm is on it repeats the alarm instead, and drops
+/// any melody asked for meanwhile.
+///
+/// The tone is made by software: about 5400 timer wakeups a second while a beep sounds, 18% of
+/// the time. Radio events preempt it, so a beep can stutter during a receive; that is accepted
+/// for the alert.
 #[embassy_executor::task]
 pub async fn buzzer_task() {
     loop {
-        let notes = MELODY.wait().await;
-        crate::btrace!("MELODY start {} notes", notes.len());
-        play_now(notes).await;
-        crate::btrace!("MELODY end");
+        if ALARM_ON.load(Ordering::Acquire) {
+            let left = em_app::signals::find_left_ms(Instant::now().as_millis() as u32);
+            if left == 0 {
+                // Timed out without the UI having stopped it yet.
+                ALARM_ON.store(false, Ordering::Release);
+                MELODY.reset();
+                continue;
+            }
+            // One cycle, cut short by a stop or by the alert's end.
+            let _ = select3(
+                play_now(&melody::FIND_ALARM),
+                ALARM_CHANGED.wait(),
+                Timer::after_millis(u64::from(left)),
+            )
+            .await;
+            embassy_nrf::pac::P0.outclr().write(|w| w.0 = BUZZER_PIN);
+            continue;
+        }
+        match select(MELODY.wait(), ALARM_CHANGED.wait()).await {
+            Either::First(notes) => {
+                crate::btrace!("MELODY start {} notes", notes.len());
+                play_now(notes).await;
+                crate::btrace!("MELODY end");
+            }
+            Either::Second(()) => {}
+        }
     }
 }
 
@@ -844,8 +886,53 @@ pub async fn display_task(
     let mut usb_seen = usb_present();
     // When the e-paper's full refresh may run (not while the user is paging).
     let mut sched = FullSchedule::new();
+    // The find-me alert is up (the screen shows it, the alarm sounds), and whether the light was
+    // lit before it started.
+    let mut find_on = false;
+    let mut light_before_find = false;
+    let mut find_secs_shown = u32::MAX;
     loop {
         let now = Instant::now();
+        let find_left = find_left_ms(ms());
+        if find_left > 0 {
+            if !find_on {
+                find_on = true;
+                find_secs_shown = u32::MAX;
+                splash_until = None;
+                light_before_find = u.light.lit();
+                // The alarm sounds even when the buzzer is muted, but only where there is one.
+                set_alarm(spec.buzzer);
+            }
+            // Hold the light on, waking the panel if it slept (the light was off).
+            let was_lit = u.light.lit();
+            u.light.force_on(ms(), 2000);
+            if !was_lit {
+                wake(&mut lcd, &mut backlight, &spec).await;
+            }
+            // A TFT redraws each second; a bistable panel once, at the start.
+            let secs = ui::find_secs(find_left);
+            if secs != find_secs_shown && (!Lcd::BISTABLE || find_secs_shown == u32::MAX) {
+                find_secs_shown = secs;
+                ui::render_find(&mut fb, (!Lcd::BISTABLE).then_some(secs));
+                let shown = if Lcd::BISTABLE {
+                    lcd.show_all(&mut fb).await
+                } else {
+                    lcd.present(&mut fb).await
+                };
+                if shown.is_err() {
+                    log::warn!("display: bus error");
+                }
+            }
+        } else if find_on {
+            find_on = false;
+            set_alarm(false);
+            // Back to the pages: the normal timeout runs from now; a manual light that was off
+            // before goes off again.
+            let keep = light_before_find || !spec.manual_light;
+            u.light.force_on(ms(), if keep { timeout_ms } else { 0 });
+            drawn = None;
+            forced = true;
+        }
         // Timed state.
         if splash_until.is_some_and(|t| now >= t) {
             splash_until = None;
@@ -893,6 +980,7 @@ pub async fn display_task(
                 !u.light.lit() && !u.light.manual(),
             );
         let may_draw = (u.light.lit() || Lcd::BISTABLE)
+            && !find_on
             && splash_until.is_none()
             && (!Lcd::BISTABLE || forced || drawn.is_none());
         if may_draw {
@@ -928,19 +1016,28 @@ pub async fn display_task(
         // Everything the buttons queued, in order: presses that arrived during a refresh are
         // applied together and the next redraw shows only the final page.
         let mut batch: heapless::Vec<BtnEvent, 16> = heapless::Vec::new();
-        match select4(
-            Timer::after_millis(1000),
+        // While the find-me alert is up, wake when the seconds shown change.
+        let tick_ms = if find_on {
+            ((find_left_ms(ms()).max(1) - 1) % 1000) + 1
+        } else {
+            1000
+        };
+        match select5(
+            Timer::after_millis(u64::from(tick_ms)),
             BUTTON_EVENTS.receive(),
             NOTIFY.wait(),
             LOW_BATTERY.wait(),
+            FIND_UI.wait(),
         )
         .await
         {
-            Either4::First(()) => {}
-            Either4::Second(ev) => {
+            Either5::First(()) | Either5::Fifth(()) => {}
+            Either5::Second(ev) => {
                 let _ = batch.push(ev);
             }
-            Either4::Fourth(()) => {
+            Either5::Fourth(()) => {
+                set_alarm(false);
+                publish_find(0);
                 low_battery(
                     &mut u,
                     &mut Screen {
@@ -953,7 +1050,7 @@ pub async fn display_task(
                 )
                 .await
             }
-            Either4::Third(kind) => {
+            Either5::Third(kind) => {
                 // An incoming message redraws a bistable panel; it lights the front light only
                 // where the light follows the UI or "light on message" is on.
                 forced = true;
@@ -999,6 +1096,14 @@ pub async fn display_task(
                 BUTTON_EVENTS.len(),
                 u8::from(u.light.lit())
             );
+            // The alert: any press stops it and is used up, with the gesture it starts.
+            if find_on {
+                if let BtnEvent::Press(b) = ev {
+                    u.swallow.arm(b, ms());
+                }
+                request(EV_FIND_STOP);
+                continue;
+            }
             let mut gesture = None;
             let mut prev_pressed = false;
             let mut woke_by_press = None;
