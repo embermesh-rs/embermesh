@@ -23,7 +23,8 @@ use meshcore::companion::{
     PUSH_CODE_TELEMETRY_RESPONSE, PUSH_CODE_TRACE_DATA, path_byte_len, strzcpy,
 };
 use meshcore::consts::{
-    MAX_FRAME_SIZE, MAX_PACKET_PAYLOAD, MAX_PATH_SIZE, PAYLOAD_TYPE_RESPONSE, PUB_KEY_SIZE,
+    MAX_FRAME_SIZE, MAX_PACKET_PAYLOAD, MAX_PATH_SIZE, PATH_COUNT_MASK, PAYLOAD_TYPE_RESPONSE,
+    PUB_KEY_SIZE,
 };
 use meshcore::identity::{GroupChannel, Identity};
 use meshcore::lpp::CayenneLpp;
@@ -36,6 +37,7 @@ use meshcore::txt::{
 };
 
 use super::blobs::{BlobIo, PutQueue};
+use super::find::{Find, HOPS_UNKNOWN, RxInfo, parse_find_me};
 use crate::cli::offgrid::offgrid_active;
 use crate::ext::timesync::MeshTimeSync;
 use crate::link::Frame;
@@ -318,6 +320,10 @@ pub(crate) struct RemoteCli {
     pub(crate) pub_key: [u8; PUB_KEY_SIZE],
     pub(crate) sender_ts: u32,
     pub(crate) text: Vec<u8, MAX_TEXT_LEN>,
+    /// How the command was heard, for a find-me reply.
+    pub(crate) rx: RxInfo,
+    /// Queued only because the sender is on the find allow list: only `find me` may run.
+    pub(crate) find_only: bool,
 }
 
 /// Requests whose answers are matched in `onContactResponse` (`_pending_*`).
@@ -418,6 +424,8 @@ pub struct CompanionHandler {
     pub(crate) hold_expiry: Option<u32>,
     /// A contact dump is streaming (re-prompts would interleave with it).
     pub(crate) iter_active: bool,
+    /// Find-me: the alert, the allow list and the finder's state.
+    pub(crate) find: Find,
 }
 
 impl fmt::Debug for CompanionHandler {
@@ -490,6 +498,7 @@ impl CompanionHandler {
             hold_msgwait: false,
             hold_expiry: None,
             iter_active: false,
+            find: Find::new(),
         }
     }
 
@@ -681,6 +690,24 @@ impl CompanionHandler {
         let mut prefix = [0u8; 8];
         prefix.copy_from_slice(&key[..8]);
         self.cli_last_ts[i] = (prefix, ts, clock);
+    }
+
+    /// How `pkt` from `contact` was heard: the RSSI of the frame just received, its SNR, and
+    /// its hop count (flood: the path it carries; direct: our out path to the contact).
+    fn rx_info(&self, contact: &ContactInfo, pkt: &Packet) -> RxInfo {
+        let hops = if pkt.is_route_flood() {
+            pkt.path_hash_count()
+        } else if contact.out_path_len == OUT_PATH_UNKNOWN {
+            HOPS_UNKNOWN
+        } else {
+            contact.out_path_len & PATH_COUNT_MASK
+        };
+        RxInfo {
+            // A float-to-int `as` saturates; RSSI is far inside i16.
+            rssi: self.last_rssi as i16,
+            snr_q4: snr_x4(pkt.snr()) as i8,
+            hops,
+        }
     }
 
     // ---- advert paths -------------------------------------------------------------------
@@ -1137,8 +1164,11 @@ impl ChatHandler for CompanionHandler {
         text: &[u8],
     ) {
         ctx.mark_connection_active(contact);
-        self.queue_message(contact, TXT_TYPE_CLI_DATA, pkt, sender_timestamp, &[], text);
+        // A find-me reply is recorded for `get find.last`; the app still gets the message.
+        let back = self.rx_info(contact, pkt);
         let now = ctx.mesh().millis();
+        self.find.on_cli_data(now, &contact.id.pub_key, text, back);
+        self.queue_message(contact, TXT_TYPE_CLI_DATA, pkt, sender_timestamp, &[], text);
         self.push_msg_waiting(now);
     }
 
@@ -1152,7 +1182,13 @@ impl ChatHandler for CompanionHandler {
         _reply: &mut Vec<u8, MAX_TEXT_LEN>,
     ) {
         ctx.mark_connection_active(contact);
-        if contact.is_remote_cli_allowed() {
+        let remote_cli = contact.is_remote_cli_allowed();
+        // A contact on the find allow list (and without the remote-CLI flag) may run `find me`
+        // and nothing else; any other line from it goes to the app as from anyone.
+        let find_only = !remote_cli
+            && self.find.is_allowed(&contact.id.pub_key)
+            && matches!(parse_find_me(cli_line(text)), Some(Ok(_)));
+        if remote_cli || find_only {
             // Timestamp 0 would run as a local command; an old one is a replay. Both are dropped.
             if !self.cli_ts_fresh(&contact.id.pub_key, sender_timestamp) {
                 return;
@@ -1166,6 +1202,8 @@ impl ChatHandler for CompanionHandler {
                 pub_key: contact.id.pub_key,
                 sender_ts: sender_timestamp,
                 text: t,
+                rx: self.rx_info(contact, pkt),
+                find_only,
             });
         } else {
             self.queue_message(
@@ -1434,6 +1472,11 @@ impl ChatHandler for CompanionHandler {
         let now = self.now_ms;
         self.timesync.note_advert(&id.pub_key, timestamp, hops, now);
     }
+}
+
+/// A CLI line as text: up to the first NUL, and the longest valid UTF-8 prefix of that.
+pub(crate) fn cli_line(b: &[u8]) -> &str {
+    crate::cli::util::utf8_prefix(crate::cli::util::c_str(b))
 }
 
 /// `serializeContact` as a frame with `code`.

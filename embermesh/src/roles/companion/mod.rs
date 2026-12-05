@@ -62,12 +62,15 @@ use crate::storage::{Storage, StoreError};
 use crate::tx_guard::{TxGate, TxGuard};
 
 use blobs::BlobOp;
-use handler::is_due;
+use find::{
+    AllowError, FIND_DEFAULT_SECS, FIND_FILE_MAX, FIND_KEY_PREFIX, Find, FindCmd, parse_find_me,
+};
 pub use handler::{
     ACK_TABLE_SIZE, ADVERT_PATH_TABLE_SIZE, CONTACTS_RETRY_FULL_MS, CONTACTS_RETRY_MS,
     CompanionHandler, LAZY_WRITE_DELAY_MS, LAZY_WRITE_LIVENESS_MS, OFFLINE_QUEUE_SIZE,
     OUT_QUEUE_SIZE, REMOTE_CLI_QUEUE,
 };
+use handler::{cli_line, is_due};
 use vcontact::{VC_CONFIRM_DELAY_MS, VC_SHUTDOWN_GRACE_MS, VContact};
 
 /// Contact slots of the default build: ZephCore's `CONFIG_ZEPHCORE_MAX_CONTACTS` (350) plus
@@ -523,6 +526,14 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         fx: &mut Effects,
     ) -> CliReply {
         let mut reply = CliReply::new();
+        // The find-me lines are the companion's own; every other line is unchanged.
+        let now = sys.env.ms.millis();
+        if self.find_cli(line, source, now, &mut reply) {
+            if self.h().find.take_dirty() {
+                fx.save |= SaveMask::FIND;
+            }
+            return reply;
+        }
         let gated = source != CliSource::Console;
         let (cfx, host_save) = {
             let mut host = cli_host::Host {
@@ -578,7 +589,18 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             ran = true;
             // A remote command never runs as local, whatever its timestamp.
             let ts = job.sender_ts.max(1);
-            let reply = self.run_cli(&job.text, ts, CliSource::Remote, sys, fx);
+            let reply = match parse_find_me(cli_line(&job.text)) {
+                // `find me` answers with how the request was heard.
+                Some(Ok(cmd)) => {
+                    let mut r = CliReply::new();
+                    let now = sys.env.ms.millis();
+                    self.h().find.remote(now, cmd, job.rx, &mut r.0);
+                    r
+                }
+                // A sender only on the find allow list runs nothing else.
+                _ if job.find_only => continue,
+                _ => self.run_cli(&job.text, ts, CliSource::Remote, sys, fx),
+            };
             let n = reply.len().min(cli::REMOTE_REPLY_MAX);
             self.send_cli_reply(&job.pub_key, job.sender_ts, &reply.as_bytes()[..n], sys);
         }
@@ -1003,6 +1025,252 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
     }
 }
 
+/// A contact named by a find CLI argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pick {
+    One([u8; 32]),
+    NotFound,
+    Ambiguous,
+}
+
+impl Pick {
+    /// The single match of `it`, if there is exactly one.
+    fn of<'a>(mut it: impl Iterator<Item = &'a ContactInfo>) -> Self {
+        match (it.next(), it.next()) {
+            (None, _) => Self::NotFound,
+            (Some(c), None) => Self::One(c.id.pub_key),
+            (Some(_), Some(_)) => Self::Ambiguous,
+        }
+    }
+
+    /// The CLI error for a failed pick.
+    fn error(self) -> &'static str {
+        match self {
+            Self::Ambiguous => "Error: ambiguous name",
+            _ => "Error: contact not found",
+        }
+    }
+}
+
+/// The bytes of a hex public-key prefix: an even number of hex digits, 8 to 64.
+fn hex_prefix(s: &str) -> Option<heapless::Vec<u8, 32>> {
+    let b = s.as_bytes();
+    if !(8..=64).contains(&b.len())
+        || !b.len().is_multiple_of(2)
+        || !b.iter().all(u8::is_ascii_hexdigit)
+    {
+        return None;
+    }
+    let mut v = heapless::Vec::new();
+    v.resize(b.len() / 2, 0).ok()?;
+    cli::util::from_hex(&mut v, b);
+    Some(v)
+}
+
+/// The argument after the command words `head`: `Some("")` when there is none, `None` when the
+/// line is another command.
+fn find_arg<'a>(cmd: &'a str, head: &str) -> Option<&'a str> {
+    cmd.strip_prefix(head)
+        .filter(|r| r.is_empty() || r.starts_with(' '))
+        .map(str::trim)
+}
+
+/// The find-me CLI (companion only).
+impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
+    /// Runs a find-me line (`find me`, `find beep`, `find stop`, `get find*`, `set find.*`)
+    /// into `reply`. False, with `reply` untouched, for any other line.
+    fn find_cli(&mut self, line: &[u8], source: CliSource, now: u32, reply: &mut CliReply) -> bool {
+        use core::fmt::Write;
+        let line = cli_line(line).trim_start_matches(' ');
+        // An `xx|` tag is echoed in front of the reply, as the CLI does.
+        let (tag, cmd) = if line.len() > 4 && line.as_bytes()[2] == b'|' {
+            line.split_at(3)
+        } else {
+            ("", line)
+        };
+        let cmd = cmd.trim_end();
+        // What reaches the user: one mesh message, one app frame, or a console line.
+        let cap = match source {
+            CliSource::Remote => cli::REMOTE_REPLY_MAX,
+            CliSource::App => meshcore::consts::MAX_FRAME_SIZE - 1,
+            CliSource::Console => LOCAL_REPLY_MAX,
+        };
+        let r = &mut reply.0;
+        let _ = r.push_str(tag);
+        let find = &mut self.zc.inner_mut().handler_mut().find;
+        let text = if let Some(p) = parse_find_me(cmd) {
+            match p {
+                Ok(c) => {
+                    match c {
+                        FindCmd::Start(secs) => find.start(now, secs),
+                        FindCmd::Stop => find.stop(),
+                    }
+                    let _ = find.write_local_reply(now, r);
+                    return true;
+                }
+                Err(_) => "Error: range 1-600",
+            }
+        } else if let Some(arg) = find_arg(cmd, "find beep") {
+            self.find_queue(arg, FindCmd::Start(FIND_DEFAULT_SECS))
+        } else if let Some(arg) = find_arg(cmd, "find stop") {
+            self.find_queue(arg, FindCmd::Stop)
+        } else if cmd == "get find.allow" {
+            self.find_write_allow(r, cap);
+            return true;
+        } else if cmd == "get find.last" {
+            let Some(key) = self.h().find.last().map(|l| l.key) else {
+                let _ = r.push_str("> none");
+                return true;
+            };
+            let name = self.find_name(&key);
+            let _ = self.h().find.write_last(now, &name, r);
+            return true;
+        } else if cmd == "get find" {
+            let _ = self.h().find.write_status(now, r);
+            return true;
+        } else if let Some(arg) = find_arg(cmd, "set find.allow") {
+            match self.find_pick(arg) {
+                Pick::One(k) => match self.h().find.allow(&k) {
+                    Ok(()) => "OK",
+                    Err(_) => "Error: list full",
+                },
+                p => p.error(),
+            }
+        } else if let Some(arg) = find_arg(cmd, "set find.deny") {
+            self.find_deny(arg)
+        } else {
+            r.clear();
+            return false;
+        };
+        let _ = r.write_str(text);
+        true
+    }
+
+    /// `find beep` / `find stop`: queues the DM to the named contact.
+    fn find_queue(&mut self, arg: &str, cmd: FindCmd) -> &'static str {
+        match self.find_pick(arg) {
+            Pick::One(k) => {
+                self.h().find.queue_send(k, cmd);
+                "OK"
+            }
+            p => p.error(),
+        }
+    }
+
+    /// `set find.deny <name|hex|all>`. A hex prefix is matched against the list itself, so an
+    /// entry whose contact was deleted can still be removed.
+    fn find_deny(&mut self, arg: &str) -> &'static str {
+        let find_deny = |f: &mut Find, key: &[u8]| match f.deny(key) {
+            Ok(()) => "OK",
+            Err(AllowError::NotListed | AllowError::Full) => "Error: not in list",
+        };
+        if arg == "all" {
+            self.h().find.deny_all();
+            return "OK";
+        }
+        match self.find_pick(arg) {
+            Pick::One(k) => return find_deny(&mut self.h().find, &k),
+            Pick::Ambiguous => return Pick::Ambiguous.error(),
+            Pick::NotFound => {}
+        }
+        match hex_prefix(arg) {
+            Some(p) => find_deny(&mut self.h().find, &p),
+            None => "Error: not in list",
+        }
+    }
+
+    /// The contact named `arg` exactly; with no such name, the contact whose key starts with
+    /// the hex prefix `arg`.
+    fn find_pick(&mut self, arg: &str) -> Pick {
+        use meshcore::advert::ADV_TYPE_NONE;
+        let t = self.zc.inner_mut().tables();
+        let live = || t.contacts().iter().filter(|c| c.adv_type != ADV_TYPE_NONE);
+        if arg.is_empty() {
+            return Pick::NotFound;
+        }
+        let by_name = Pick::of(live().filter(|c| meshcore::txt::c_str(&c.name) == arg.as_bytes()));
+        if by_name != Pick::NotFound {
+            return by_name;
+        }
+        match hex_prefix(arg) {
+            Some(p) => Pick::of(live().filter(|c| c.id.pub_key.starts_with(&p))),
+            None => Pick::NotFound,
+        }
+    }
+
+    /// The contact name for an allow-list key prefix, or the prefix in hex when it is not a
+    /// contact (or has no name).
+    fn find_name(&mut self, key: &[u8; FIND_KEY_PREFIX]) -> String<32> {
+        use meshcore::advert::ADV_TYPE_NONE;
+        let mut out: String<32> = String::new();
+        let t = self.zc.inner_mut().tables();
+        let name = t
+            .contacts()
+            .iter()
+            .find(|c| c.adv_type != ADV_TYPE_NONE && c.id.pub_key.starts_with(key))
+            .map(|c| meshcore::txt::c_str(&c.name))
+            .filter(|n| !n.is_empty());
+        match name {
+            Some(n) => {
+                let _ = out.push_str(cli::util::utf8_prefix(n));
+            }
+            None => cli::util::write_hex(&mut out, key),
+        }
+        out
+    }
+
+    /// `get find.allow`: `> none`, or the names (or hex prefixes) separated by commas, cut with
+    /// `,...` where the next one would not fit in `cap`.
+    fn find_write_allow(&mut self, r: &mut String<{ LOCAL_REPLY_MAX + 3 }>, cap: usize) {
+        let keys: heapless::Vec<[u8; FIND_KEY_PREFIX], { find::FIND_ALLOW_MAX }> =
+            self.h().find.allowed().iter().copied().collect();
+        if keys.is_empty() {
+            let _ = r.push_str("> none");
+            return;
+        }
+        let _ = r.push_str("> ");
+        for (i, k) in keys.iter().enumerate() {
+            let name = self.find_name(k);
+            let sep = if i == 0 { "" } else { "," };
+            // Room for `,...` unless this is the last entry.
+            let room = if i + 1 == keys.len() { cap } else { cap - 4 };
+            if r.len() + sep.len() + name.len() > room {
+                let _ = r.push_str(sep);
+                let _ = r.push_str("...");
+                return;
+            }
+            let _ = r.push_str(sep);
+            let _ = r.push_str(&name);
+        }
+    }
+
+    /// Sends the queued finder DM (`find me` or `find me stop` as a CLI command) and starts
+    /// waiting for the reply. True if one was taken.
+    fn find_send(&mut self, sys: &mut Sys<'_>) -> bool {
+        use meshcore::txt::TXT_TYPE_CLI_COMMAND;
+        let Some((target, cmd)) = self.h().find.take_send() else {
+            return false;
+        };
+        let mut text: String<16> = String::new();
+        // At most 12 bytes: always fits.
+        let _ = match cmd {
+            FindCmd::Start(FIND_DEFAULT_SECS) => fmt::Write::write_str(&mut text, "find me"),
+            FindCmd::Start(s) => fmt::Write::write_fmt(&mut text, format_args!("find me {s}")),
+            FindCmd::Stop => fmt::Write::write_str(&mut text, "find me stop"),
+        };
+        let now = sys.env.ms.millis();
+        let sent = self.chat(sys, |h, c| {
+            let ts = c.unique_time();
+            c.send_command_data(h, &target, ts, 0, TXT_TYPE_CLI_COMMAND, text.as_bytes())
+                .is_ok()
+        });
+        if sent {
+            self.h().find.note_sent(&target, now);
+        }
+        true
+    }
+}
+
 impl<R: Radio, const C: usize, const CH: usize, S: Storage> BootInPlace<S>
     for CompanionRole<R, C, CH>
 {
@@ -1087,6 +1355,13 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> BootInPlace<S>
                 added_public = true;
             }
         }
+        // The find allow list. A missing or unreadable file is an empty list: remote finding is
+        // then off (it fails closed).
+        self.h().find = Find::new();
+        let mut acl = [0u8; FIND_FILE_MAX + 1];
+        if let Ok(n @ 1..) = store.load_find_acl(&mut acl).await {
+            self.h().find.load_file(&acl[..n]);
+        }
         if added_public {
             // First boot: persist the default channel now, as ZephCore does.
             let t = self.zc.inner_mut().tables();
@@ -1167,6 +1442,8 @@ impl<R: Radio, const C: usize, const CH: usize> RoleInfo for CompanionRole<R, C,
 }
 
 impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH> {
+    const HAS_FIND: bool = true;
+
     fn on_event(&mut self, ev: MeshEvent, sys: &mut Sys<'_>) -> Effects {
         let mut fx = Effects::NONE;
 
@@ -1188,6 +1465,10 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
             self.send_self_advert(false, sys);
         }
         self.ui_requests(ev, sys, &mut fx);
+        // Any press on the device ends the find-me alert.
+        if ev.contains(crate::ui::EV_FIND_STOP) {
+            self.h().find.stop();
+        }
         let link_up = sys.link.is_connected();
         let battery = sys.board.battery_mv().unwrap_or(0);
         let temp = sys.board.mcu_temperature_c();
@@ -1227,7 +1508,8 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
         self.run_console(sys, &mut fx);
         self.continue_iteration(&mut *sys.link);
         self.poll_mesh(sys);
-        if self.run_remote_cli(sys, &mut fx) {
+        let ran = self.run_remote_cli(sys, &mut fx);
+        if self.find_send(sys) || ran {
             self.poll_mesh(sys);
         }
         let now = sys.env.ms.millis();
@@ -1251,8 +1533,17 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
         }
         if self.halt_pending {
             fx.save |= self.take_dirty();
+            // Power-off, reboot or a flat battery end the alert.
+            self.h().find.stop();
+        } else {
+            // A stale end time must not come back when the ms clock wraps.
+            self.h().find.expire(sys.env.ms.millis());
         }
         fx
+    }
+
+    fn find_until_ms(&self) -> u32 {
+        self.zc.inner().handler().find.until_ms()
     }
 
     fn ui_snapshot(&mut self, out: &mut crate::ui::UiSnap, rtc_now: u32) {
@@ -1353,6 +1644,11 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
         }
         if let Some(t) = self.shutdown_at {
             note(t);
+        }
+        // Wake when the alert ends, so it is cleared and the change published.
+        match h.find.until_ms() {
+            0 => {}
+            t => note(t),
         }
         best
     }
@@ -1478,6 +1774,11 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> Persist<S> for Compa
                 self.staged_identity = None;
             }
             note(SaveMask::IDENTITY, r);
+        }
+        if mask.contains(SaveMask::FIND) {
+            let mut buf = [0u8; FIND_FILE_MAX];
+            let n = self.zc.inner().handler().find.encode_file(&mut buf);
+            note(SaveMask::FIND, store.save_find_acl(&buf[..n]).await);
         }
         // Every file shares the volume: re-measure the room after any write.
         if !mask.is_empty() {

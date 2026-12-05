@@ -8,9 +8,6 @@
 //! only when both legs are direct radio contact (zero hops), from RSSI (SNR saturates when
 //! close).
 
-// The companion wiring (work unit U3) is not in yet; nothing outside the tests calls this.
-#![allow(dead_code)]
-
 use core::fmt::{self, Write};
 
 use heapless::Vec;
@@ -101,6 +98,7 @@ pub enum AllowError {
 
 /// Warmer or colder since the previous reading from the same contact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Trend {
     /// No earlier direct reading from this contact.
     First,
@@ -146,6 +144,21 @@ pub struct FindResult {
 }
 
 impl FindResult {
+    /// All zero: the placeholder before the first reading.
+    const EMPTY: Self = Self {
+        key: [0; FIND_KEY_PREFIX],
+        on: false,
+        left_s: 0,
+        out: None,
+        back: RxInfo {
+            rssi: 0,
+            snr_q4: 0,
+            hops: 0,
+        },
+        at_ms: 0,
+        trend: Trend::First,
+    };
+
     /// Mean RSSI of both legs, when the reading is direct on both.
     fn direct_mean(&self) -> Option<i16> {
         let out = self.out?;
@@ -158,14 +171,20 @@ impl FindResult {
 }
 
 /// Find-me state of a companion: alert, allow list, finder bookkeeping.
+///
+/// [`new`](Self::new) is all zero bytes, so the role holding it can sit in `.bss`: no field is
+/// an `Option` of a type with a niche (an enum or a `bool`), whose `None` would not be zero.
 #[derive(Clone, Debug)]
 pub struct Find {
     until_ms: u32,
     allow: Vec<[u8; FIND_KEY_PREFIX], FIND_ALLOW_MAX>,
     dirty: bool,
-    send: Option<([u8; 32], FindCmd)>,
+    /// The queued finder command: the target and the seconds of a start, 0 for a stop.
+    send: Option<([u8; 32], u16)>,
     awaiting: Option<([u8; 32], u32)>,
-    last: Option<FindResult>,
+    /// The latest reading, valid when `has_last`.
+    last: FindResult,
+    has_last: bool,
 }
 
 impl Default for Find {
@@ -183,7 +202,8 @@ impl Find {
             dirty: false,
             send: None,
             awaiting: None,
-            last: None,
+            last: FindResult::EMPTY,
+            has_last: false,
         }
     }
 
@@ -374,7 +394,7 @@ impl Find {
         name: &dyn fmt::Display,
         out: &mut dyn Write,
     ) -> fmt::Result {
-        let Some(r) = &self.last else {
+        let Some(r) = self.last() else {
             return out.write_str("> none");
         };
         write!(
@@ -405,12 +425,21 @@ impl Find {
 
     /// Finder side: queue a command for `target`. A later call replaces an unsent one.
     pub fn queue_send(&mut self, target: [u8; 32], cmd: FindCmd) {
-        self.send = Some((target, cmd));
+        let secs = match cmd {
+            FindCmd::Start(s) => s.clamp(1, FIND_MAX_SECS),
+            FindCmd::Stop => 0,
+        };
+        self.send = Some((target, secs));
     }
 
     /// Takes the queued command, if any.
     pub fn take_send(&mut self) -> Option<([u8; 32], FindCmd)> {
-        self.send.take()
+        let (target, secs) = self.send.take()?;
+        let cmd = match secs {
+            0 => FindCmd::Stop,
+            s => FindCmd::Start(s),
+        };
+        Some((target, cmd))
     }
 
     /// The queued command went out at `now_ms`: now wait for `target`'s reply.
@@ -450,8 +479,7 @@ impl Find {
         };
         if let Some(mean) = res.direct_mean_unchecked() {
             res.trend = match self
-                .last
-                .as_ref()
+                .last()
                 .filter(|l| l.key == key)
                 .and_then(FindResult::direct_mean)
             {
@@ -465,13 +493,14 @@ impl Find {
                 Some(_) => Trend::Steady,
             };
         }
-        self.last = Some(res);
+        self.last = res;
+        self.has_last = true;
         true
     }
 
     /// The finder's latest reading.
     pub fn last(&self) -> Option<&FindResult> {
-        self.last.as_ref()
+        self.has_last.then_some(&self.last)
     }
 }
 
@@ -1084,6 +1113,28 @@ mod tests {
             let mut buf = [0u8; FIND_FILE_MAX];
             let _ = g.encode_file(&mut buf);
         }
+    }
+
+    #[test]
+    fn queued_send_keeps_the_command() {
+        let mut f = Find::new();
+        assert!(f.take_send().is_none());
+        for (cmd, want) in [
+            (FindCmd::Start(120), FindCmd::Start(120)),
+            (FindCmd::Start(600), FindCmd::Start(600)),
+            (FindCmd::Stop, FindCmd::Stop),
+            // Out of range is clamped; a zero start never turns into a stop.
+            (FindCmd::Start(0), FindCmd::Start(1)),
+            (FindCmd::Start(u16::MAX), FindCmd::Start(FIND_MAX_SECS)),
+        ] {
+            f.queue_send(KEY_B, cmd);
+            assert_eq!(f.take_send(), Some((KEY_B, want)));
+            assert!(f.take_send().is_none());
+        }
+        // A later command replaces an unsent one.
+        f.queue_send(KEY_A, FindCmd::Start(5));
+        f.queue_send(KEY_B, FindCmd::Stop);
+        assert_eq!(f.take_send(), Some((KEY_B, FindCmd::Stop)));
     }
 
     #[test]
