@@ -437,16 +437,19 @@ const ESP_OTA_TARGET: u32 = 872;
 /// 33 KiB of flash, when the target was 1386 KiB). The uplink is off until `uplink.enable on`.
 /// Raised from 1360 to 1376 KiB with the console fixes (masked secrets, the CA paste's line ends,
 /// abort and certificate-only check, `mqtt0.enable`): measured 1358 to 1359 KiB, which left under
-/// 1 KiB for review fixes.
-const ESP_UPLINK_TARGET: u32 = 1376;
+/// 1 KiB for review fixes. Lowered from 1376 to 1133 KiB with the from-C MbedTLS profile
+/// (`tls-min`, 245 KiB smaller than the prebuilt `tls`): measured 1126 to 1129 KiB.
+const ESP_UPLINK_TARGET: u32 = 1133;
 /// Warn target (KiB) of the ESP32-S3 sensor and KISS modem (no WiFi): 298 to 434 KiB, the OTA
 /// boot check and confirmation (linked into every image) included.
 const ESP_TARGET: u32 = 436;
-/// Warn target (KiB) of the ESP32-S3 observers: 1266 KiB (XIAO and RAK3112), up from 1241 KiB
+/// Warn target (KiB) of the ESP32-S3 observers: 1023 KiB (XIAO and RAK3112) with the from-C
+/// MbedTLS profile (`tls-min`; 1266 KiB with the prebuilt `tls` profile), up from 1241 KiB
 /// with several brokers (one session per slot on a network thread of its own, the PSRAM heap),
-/// the WebSocket client and the signed auth tokens; the role static is all zero and in `.bss`. The WiFi driver blobs, the TCP/IP stack
-/// and MbedTLS dominate them. ZephCore ships no XIAO ESP32-S3 observer.
-const ESP_OBSERVER_TARGET: u32 = 1280;
+/// the WebSocket client and the signed auth tokens; the role static is all zero and in `.bss`. The
+/// WiFi driver blobs, the TCP/IP stack and MbedTLS dominate them. ZephCore ships no XIAO ESP32-S3
+/// observer.
+const ESP_OBSERVER_TARGET: u32 = 1027;
 /// Whether the observer images go into the release assets. They passed the hardware tests and a
 /// 24 h soak (the XIAO one; the RAK3112 observer stays dev and test only).
 const OBSERVER_RELEASED: bool = true;
