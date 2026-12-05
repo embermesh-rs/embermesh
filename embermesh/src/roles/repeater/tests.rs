@@ -17,6 +17,7 @@ use meshcore::rng::{CryptoRng, Rng};
 use meshcore::transport_key::TransportKey;
 use meshcore::txt::{TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, c_str};
 
+use super::flood_filter::FloodDropStats;
 use super::*;
 use crate::cli::CliCaps;
 use crate::ext::contention::flood_jitter_max_ms;
@@ -212,11 +213,15 @@ fn build(route: u8, ty: u8, codes: Option<[u16; 2]>, path: &[u8], payload: &[u8]
 }
 
 fn signed_advert(id: &LocalIdentity, route: u8, path: &[u8], name: &[u8]) -> Vec<u8> {
+    signed_advert_at(id, route, path, name, T0_RTC)
+}
+
+fn signed_advert_at(id: &LocalIdentity, route: u8, path: &[u8], name: &[u8], ts: u32) -> Vec<u8> {
     let mut app = [0u8; MAX_ADVERT_DATA_SIZE];
     let n = AdvertDataBuilder::new(ADV_TYPE_REPEATER)
         .name(name)
         .encode_to(&mut app);
-    let ts = T0_RTC.to_le_bytes();
+    let ts = ts.to_le_bytes();
     let mut msg = Vec::new();
     msg.extend_from_slice(&id.identity().pub_key);
     msg.extend_from_slice(&ts);
@@ -496,6 +501,134 @@ fn forwarding_rules() {
 }
 
 const REGION_DENY: u8 = meshcore::region::REGION_DENY_FLOOD;
+
+/// Injects each frame `gap` ms apart and returns which of them the node forwarded.
+fn forwarded_each(w: &mut World, frames: &[Vec<u8>], gap: u32) -> Vec<bool> {
+    frames
+        .iter()
+        .map(|f| {
+            let t = w.t;
+            w.inject(0, f);
+            w.run(gap);
+            !w.frames_from(0, t).is_empty()
+        })
+        .collect()
+}
+
+fn drop_stats(w: &World) -> FloodDropStats {
+    w.nodes[0].role.handler().flood_filter.stats()
+}
+
+#[test]
+fn hop_and_loop_drops_are_counted_and_the_filter_is_off_by_default() {
+    let ext = LocalIdentity::from_seed(&[42; 32]);
+    let me = Node::new(1).pub_key().pub_key[0];
+    let mut w = World::new(vec![Node::new(1)]);
+    w.run(2);
+    let frames = [
+        signed_advert_at(
+            &ext,
+            ROUTE_TYPE_FLOOD,
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            b"x",
+            T0_RTC,
+        ),
+        signed_advert_at(&ext, ROUTE_TYPE_FLOOD, &[me, 9, me], b"x", T0_RTC + 1),
+        signed_advert_at(&ext, ROUTE_TYPE_FLOOD, &[], b"x", T0_RTC + 4),
+        signed_advert_at(&ext, ROUTE_TYPE_FLOOD, &[5], b"x", T0_RTC + 3),
+    ];
+    assert_eq!(
+        forwarded_each(&mut w, &frames, 800),
+        [false, false, true, true],
+        "both filter rules off: an older advert from the same key still passes"
+    );
+    assert_eq!(
+        drop_stats(&w),
+        FloodDropStats {
+            hops: 1,
+            loops: 1,
+            advert: 0,
+            rate: 0
+        }
+    );
+}
+
+#[test]
+fn advert_gap_and_replay_hold_back_adverts_from_one_key() {
+    let ext = LocalIdentity::from_seed(&[43; 32]);
+    let mut n = Node::new(1);
+    n.role.zc.inner_mut().prefs.flood_advert_gap = 1;
+    let mut w = World::new(vec![n]);
+    w.run(2);
+    let at = |ts: u32| signed_advert_at(&ext, ROUTE_TYPE_FLOOD, &[], b"x", T0_RTC + ts);
+    // First forwarded; a newer one 1 s later is inside the gap.
+    assert_eq!(
+        forwarded_each(&mut w, &[at(0), at(1)], 1_000),
+        [true, false]
+    );
+    w.run(60_000);
+    // After the gap a newer one passes; an older one (a replay) does not, even after the gap.
+    assert_eq!(forwarded_each(&mut w, &[at(5)], 61_000), [true]);
+    assert_eq!(forwarded_each(&mut w, &[at(3)], 1_000), [false]);
+    let s = drop_stats(&w);
+    assert_eq!((s.advert, s.rate), (2, 0));
+}
+
+#[test]
+fn flood_rate_limits_one_channel_and_clear_stats_resets_the_counters() {
+    let mut n = Node::new(1);
+    n.role.zc.inner_mut().prefs.flood_rate = 2;
+    let mut w = World::new(vec![n]);
+    w.run(2);
+    let msg = |i: u8| {
+        build(
+            ROUTE_TYPE_FLOOD,
+            PAYLOAD_TYPE_GRP_TXT,
+            None,
+            &[],
+            &[0x11, i, 2, 3, 4, 5, 6, 7, 8],
+        )
+    };
+    let other = build(
+        ROUTE_TYPE_FLOOD,
+        PAYLOAD_TYPE_GRP_TXT,
+        None,
+        &[],
+        &[0x22, 1, 2, 3, 4, 5, 6, 7, 8],
+    );
+    let got = forwarded_each(&mut w, &[msg(1), msg(2), msg(3), other, msg(4)], 800);
+    assert_eq!(got, [true, true, false, true, false]);
+    assert_eq!(drop_stats(&w).rate, 2);
+    // Direct packets are never rate limited.
+    let direct = build(
+        ROUTE_TYPE_DIRECT,
+        PAYLOAD_TYPE_GRP_TXT,
+        None,
+        &[me_hash(&w)],
+        &[0x11, 9, 2, 3],
+    );
+    assert_eq!(forwarded_each(&mut w, &[direct], 800), [true]);
+    // A new window.
+    w.run(60_000);
+    assert_eq!(forwarded_each(&mut w, &[msg(5)], 800), [true]);
+
+    let out = console(&mut w, 0, "get flood.drop.stats");
+    assert!(
+        out.ends_with("  -> > hops=0 loop=0 advert=0 rate=2\r\n"),
+        "{out}"
+    );
+    let out = console(&mut w, 0, "get flood.retry.stats");
+    assert!(
+        out.ends_with("  -> > tracked=0 echoed=0 resent=0 rescued=0 skipped=0\r\n"),
+        "{out}"
+    );
+    console(&mut w, 0, "clear stats");
+    assert_eq!(drop_stats(&w), FloodDropStats::default());
+}
+
+fn me_hash(w: &World) -> u8 {
+    w.nodes[0].pub_key().pub_key[0]
+}
 
 #[test]
 fn transport_floods_follow_the_region_map() {

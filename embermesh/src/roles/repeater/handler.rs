@@ -35,6 +35,7 @@ use meshcore::txt::{
 };
 use zeroize::Zeroize;
 
+use super::flood_filter::{FloodFilter, Verdict};
 use crate::cli::{CliCaps, Neighbor, RegionState};
 use crate::effects::{ModemConfig, SaveMask};
 use crate::ext::contention::flood_jitter_max_ms;
@@ -172,6 +173,8 @@ pub struct RepeaterMesh<A = NoUplink> {
     /// Mesh time sync, fed by [`on_advert_recv`](MeshHandler::on_advert_recv) and
     /// ticked by the role. Not forward-only.
     pub(crate) timesync: MeshTimeSync,
+    /// The flood spam filter (advert gap, per-source rate) and the flood drop counters.
+    pub(crate) flood_filter: FloodFilter,
     /// The uplink: every received frame is offered to it.
     pub(crate) uplink: A,
 }
@@ -228,6 +231,7 @@ impl<A: UplinkHook> RepeaterMesh<A> {
             revert_radio_at: None,
             pending_radio: None,
             timesync: MeshTimeSync::new(false),
+            flood_filter: FloodFilter::new(),
             uplink,
         }
     }
@@ -1209,6 +1213,7 @@ impl<A: UplinkHook> MeshHandler for RepeaterMesh<A> {
                 self.prefs.flood_max_advert,
             )
         {
+            self.flood_filter.note_hops();
             return false;
         }
         if flood && self.recv_region(p).is_none() {
@@ -1228,11 +1233,19 @@ impl<A: UplinkHook> MeshHandler for RepeaterMesh<A> {
                     .filter(|h| me.is_hash_match(h))
                     .count();
                 if n >= usize::from(limit) {
+                    self.flood_filter.note_loop();
                     return false; // loop detected
                 }
             }
         }
-        true
+        // Last, so only floods every other rule lets through are booked.
+        !flood
+            || self.flood_filter.check(
+                p,
+                ctx.millis(),
+                self.prefs.flood_advert_gap,
+                self.prefs.flood_rate,
+            ) == Verdict::Forward
     }
 
     fn extra_ack_transmit_count(&self) -> u8 {

@@ -81,7 +81,7 @@ upstream's companion has): `get`/`set radio`, `freq`, `af`, `dutycycle`, `int.th
 | `powersaving`, `powersaving on`, `powersaving off` | `on` / `off`. On nRF boards the setting is stored and replies `on - Immediate effect`; nothing changes (they always idle in System ON). The ESP32-S3 boards behave the same: stored, no light sleep yet |
 | `get pm` | `Error: no light sleep on this build` |
 | `erase` | **Local only.** Factory reset: formats `/lfs` and erases the BLE bonds, then reboots. Replies `File system erase: OK - rebooting` **(EM: always replies OK, even if the erase fails)** |
-| `clear stats` | `(OK - stats reset)` |
+| `clear stats` | `(OK - stats reset)`. Also zeroes the `flood.retry.stats` and `flood.drop.stats` counters **(EM)** |
 
 ## Clock
 
@@ -154,7 +154,106 @@ then, `get radio` shows the saved preset and `get radio.active` shows the one th
 | `get advert.interval`, `set advert.interval <0\|60-240>` | Minutes between zero-hop adverts. Default 0 (off). Stored in steps of 2 minutes |
 | `get loop.detect`, `set loop.detect <off\|minimal\|moderate\|strict>` | Not on a companion. Default off; a repeater starts on `moderate` |
 | `get backoff.multiplier`, `set backoff.multiplier <0.0-2.0>` | Not on a companion. Default 0.2 |
+| `get flood.retry`, `set flood.retry <0-3\|off\|default>` | **(EM)** Resends of a packet that was not heard repeated. `> off` or `> <n>`. Default 1 on a companion, 0 (off) on every other role. Error: `Error: range 0-3, off, or default`. See [Flood resend and spam rules](#flood-resend-and-spam-rules) |
+| `get flood.retry.wait`, `set flood.retry.wait <500-30000\|auto\|default>` | **(EM)** Milliseconds to wait for a repeat before a resend. `> auto` or `> <ms>`. Default `auto`; `default` sets `auto`. Error: `Error: range 500-30000, auto, or default` |
+| `get flood.retry.stats` | **(EM)** `> tracked=<n> echoed=<n> resent=<n> rescued=<n> skipped=<n>`. Companion, repeater, room server, sensor |
+| `get flood.advert.gap`, `set flood.advert.gap <0-1440\|off\|default>` | **(EM)** Minutes between forwarded flood adverts from one node. `> off` or `> <min>`. Default 0 (off). `set` on a companion replies `Error: not supported on companion`. Error: `Error: range 0-1440, off, or default` |
+| `get flood.rate`, `set flood.rate <0-255\|off\|default>` | **(EM)** Floods forwarded per minute from one source. `> off` or `> <n>`. Default 0 (off). `set` on a companion replies `Error: not supported on companion`. Error: `Error: range 0-255, off, or default` |
+| `get flood.drop.stats` | **(EM)** Repeater only: `> hops=<n> loop=<n> advert=<n> rate=<n>`. Other roles reply `??: flood.drop.stats` |
 | `gps advert`, `gps advert <none\|share\|prefs>` | Whether adverts carry a location |
+
+A successful `set` of any of the new commands replies `OK` and is saved.
+
+### Flood resend and spam rules
+
+A **flood** is a packet that every repeater forwards. A node that sends a flood cannot know
+whether anyone heard it. These settings help with that, and with nodes that send too much.
+
+#### Auto-resend: `flood.retry`
+
+When a node sends a packet, it listens for another node repeating it (an echo). If it hears no
+echo within the wait, it sends the packet again. `flood.retry` is the most resends of one packet.
+With `off` (0) nothing is tracked or resent.
+
+- **Default.** A companion resends once (1). A repeater, room server and sensor do not (0).
+  Channel messages have no ACK, so a resend is the only second chance they get.
+- **The wait.** `flood.retry.wait` is how long to listen. `auto` is 1 s plus 8 airtimes of the
+  packet, at most 30 s. Set a number of milliseconds (500-30000) if `auto` is too short for a
+  dense mesh where repeaters hold packets back for a long time.
+- **What counts as an echo.** The same payload, heard with one more hop (a flood) or one fewer
+  (a direct packet). A copy that took another path also counts, so no resend follows. If the node
+  was transmitting and missed the echo, it resends needlessly.
+- **A resend is a byte-identical copy.** Nodes that already have the packet drop it as a
+  duplicate, so a resend costs airtime but cannot deliver a message twice. If an echo arrives
+  while the resend is still queued, the resend is withdrawn.
+- **Never resent:** adverts, trace packets, multipart packets, packets marked do-not-retransmit,
+  and direct packets with an empty path (zero-hop direct).
+- **Limits.** Up to 4 packets are tracked at once; a packet sent while all 4 are busy is not
+  tracked. A resend is dropped, not queued, if 2 or more packets are already waiting to send.
+  Resends go through the normal duty-cycle limit and listen-before-talk.
+- **Edge repeaters.** Keep `flood.retry` off on a repeater at the edge of the mesh. Nothing
+  repeats its packets, so it would resend every time.
+
+`get flood.retry.stats` counts, since boot or the last `clear stats`:
+
+| Field | Meaning |
+|---|---|
+| `tracked` | Packets put in the tracker |
+| `echoed` | Echo heard before any resend |
+| `resent` | Resends queued |
+| `rescued` | Echo heard after a resend |
+| `skipped` | Resends not sent: transmit queue busy, or the send failed |
+
+Example, after one message that nobody repeated and one that was:
+
+```
+get flood.retry.stats
+> tracked=2 echoed=1 resent=1 rescued=0 skipped=0
+```
+
+#### Spam rules (repeater): `flood.advert.gap` and `flood.rate`
+
+Both rules are off by default, apply only to floods the repeater would otherwise forward, and
+only stop it forwarding. The repeater still reads the packet itself. They run after the hop
+limits (`flood.max*`) and `loop.detect`.
+
+- **`flood.advert.gap <minutes>`.** The repeater forwards at most one flood advert from the same
+  node per gap. It also refuses an advert whose timestamp is not newer than the last one it
+  forwarded for that node, which stops replays of an old advert. The first advert from a node is
+  always forwarded. Adverts with transport codes `0,0` (share adverts) skip the timestamp check
+  but keep the gap.
+- **`flood.rate <packets per minute>`.** The repeater forwards at most that many floods per
+  minute from one source. The minute is a fixed 60 s window that starts at the first packet.
+  The source is read from the packet: the sender and destination hashes of a direct message,
+  request, response or path packet; the channel hash of a channel message or channel data; a
+  prefix of the sender's key for an anonymous request. Adverts, ACKs and other types are not
+  counted.
+- The repeater remembers 32 sources. When the table is full it reuses an expired slot, else the
+  oldest.
+
+`get flood.drop.stats` counts floods not forwarded since boot or the last `clear stats`:
+
+| Field | Meaning |
+|---|---|
+| `hops` | Over a `flood.max*` hop limit |
+| `loop` | Stopped by `loop.detect` |
+| `advert` | Stopped by `flood.advert.gap` (too soon, or not newer) |
+| `rate` | Stopped by `flood.rate` |
+
+```
+get flood.drop.stats
+> hops=0 loop=2 advert=5 rate=11
+```
+
+**These rules limit a node that misbehaves, not an attacker.** A source hash and a channel hash
+are plain header bytes that anyone can copy. An attacker can send packets that carry a victim's
+hashes and use up the victim's `flood.rate` budget, or the whole budget of a channel. Fresh
+node keys are cheap, so an attacker can also fill the 32-slot table with new sources. Turn a rule
+on only if you accept this.
+
+No starting values are recommended: none has been tested on a live mesh. Turn on one rule at a
+time, then watch `get flood.drop.stats` to see what it stops. If `rate` counts packets you want,
+raise the limit or set `off`.
 
 ## Regions
 
@@ -343,7 +442,8 @@ No command reads back the WiFi PSK or the MQTT password.
   but only an LR2021 radio acts on them. No shipped board has one.
 
 **EM-only**: `get radio.active` and its `dc:` field; `get mac.throttled` (repeater, room server, sensor: datagrams not decrypted because their source hash spent its failure budget); the `Err - radio ...` refusals on `advert`,
-`advert.zerohop` and `discover.neighbors`.
+`advert.zerohop` and `discover.neighbors`; `get/set flood.retry`, `flood.retry.wait`,
+`flood.advert.gap` and `flood.rate`, `get flood.retry.stats` and `get flood.drop.stats`.
 
 ## Defaults of a fresh node
 
@@ -358,5 +458,7 @@ No command reads back the WiFi PSK or the MQTT password.
 | Room server forwarding | off |
 | Sensor forwarding | never |
 | Repeater `loop.detect` | `moderate` |
+| `flood.retry` | 1 on a companion; 0 (off) on repeater, room server, sensor |
+| `flood.retry.wait`, `flood.advert.gap`, `flood.rate` | auto, 0 (off), 0 (off) |
 | `cad.auto`, `cad.offset`, `cad.busycap`, `probe.interval` | on, 0, 15, 15 |
 | `rxduty`, `meshtimesync` | 0, off |

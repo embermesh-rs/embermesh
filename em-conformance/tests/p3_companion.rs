@@ -6,8 +6,8 @@
 //! Differences are accepted only through `ALLOW`, whose checks re-prove each reason from the data.
 //!
 //! Fixture (mirrors the oracle; see vectors/README.md, companion.json): identity stored before
-//! boot, no prefs.json (role defaults, nRF52 build) except that a session with `vcontact: false`
-//! boots from a prefs.json of those defaults with the v-contact off (the oracle forces
+//! boot, a prefs.json of the role defaults (nRF52 build) with the flood resend off (the oracle
+//! has none) and, for a session with `vcontact: false`, the v-contact off (the oracle forces
 //! `v_contact_enabled` the same way), build epoch 1795478400, XIAO nRF52840 (`BootCfg.manufacturer` = the
 //! ZephCore board name), version `1.18.2-zephcore`, build date `2026 Nov 24`, battery 3987 mV,
 //! MCU 23.5 C, RTC = `rtc_base` + ms / 1000 (settable), airtime `base + per_byte * len` ms, one
@@ -264,11 +264,13 @@ fn replay(c: &Value) -> (Buckets, Fx) {
             block_on(st.save_contacts(|k| recs.get(k as usize).cloned())).expect("contacts");
         }
         // The companion default has the v-contact on; the oracle forces `input.vcontact`.
+        // Flood resend is off: the oracle has no such feature, and a resend is an extra TX.
+        let mut p = NodePrefs::companion(&BuildDefaults::default());
+        p.flood_retry = 0;
         if i["vcontact"] == false {
-            let mut p = NodePrefs::companion(&BuildDefaults::default());
             p.v_contact_enabled = 0;
-            block_on(st.save_prefs(&p)).expect("prefs");
         }
+        block_on(st.save_prefs(&p)).expect("prefs");
     }
     // adv_blobs before boot, as the oracle's store holds them (ZephyrDataStore `BlobRec`: 100
     // slots, timestamp = the RTC when put, 7-byte key, len, raw advert; 180 bytes a slot).

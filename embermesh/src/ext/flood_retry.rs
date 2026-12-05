@@ -58,8 +58,11 @@ pub struct FloodRetryStats {
     pub skipped: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Phase {
+    /// Unused slot. The zero discriminant, so an empty tracker is all zero bytes.
+    #[default]
+    Free,
     /// Waiting for an echo, with resends left.
     Watch,
     /// A resend was handed out and is queued or on air.
@@ -70,7 +73,7 @@ enum Phase {
     Cancel,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct Slot {
     pkt: Packet,
     phase: Phase,
@@ -80,10 +83,11 @@ struct Slot {
     resent: bool,
 }
 
-/// The retry tracker. See the module docs.
+/// The retry tracker. See the module docs. Every byte of [`FloodRetry::new`] is zero, so a
+/// role holding one can sit in `.bss`.
 #[derive(Clone, Debug)]
 pub struct FloodRetry {
-    slots: [Option<Slot>; RETRY_SLOTS],
+    slots: [Slot; RETRY_SLOTS],
     stats: FloodRetryStats,
 }
 
@@ -119,7 +123,16 @@ impl FloodRetry {
     /// An empty tracker.
     pub const fn new() -> Self {
         Self {
-            slots: [const { None }; RETRY_SLOTS],
+            slots: [const {
+                Slot {
+                    pkt: Packet::new(),
+                    phase: Phase::Free,
+                    armed: false,
+                    deadline: 0,
+                    left: 0,
+                    resent: false,
+                }
+            }; RETRY_SLOTS],
             stats: FloodRetryStats {
                 tracked: 0,
                 echoed: 0,
@@ -130,20 +143,22 @@ impl FloodRetry {
         }
     }
 
+    /// The slots in use.
+    fn used(&mut self) -> impl Iterator<Item = &mut Slot> {
+        self.slots.iter_mut().filter(|s| s.phase != Phase::Free)
+    }
+
     /// TX completed. `count` 0 clears every slot. If `p` matches a slot that is resending,
     /// re-arm it (resends left > 0) or move it to a final watch. Otherwise track `p` if it is
     /// eligible and a slot is free (when full, `p` is not tracked).
     pub fn on_tx(&mut self, p: &Packet, count: u8) {
         if count == 0 {
-            self.slots = [const { None }; RETRY_SLOTS];
+            for s in &mut self.slots {
+                s.phase = Phase::Free;
+            }
             return;
         }
-        if let Some(s) = self
-            .slots
-            .iter_mut()
-            .flatten()
-            .find(|s| same_sent(&s.pkt, p))
-        {
+        if let Some(s) = self.used().find(|s| same_sent(&s.pkt, p)) {
             if s.phase == Phase::Resending {
                 s.phase = if s.left > 0 {
                     Phase::Watch
@@ -157,27 +172,22 @@ impl FloodRetry {
         if !retry_eligible(p) {
             return;
         }
-        if let Some(free) = self.slots.iter_mut().find(|s| s.is_none()) {
-            *free = Some(Slot {
-                pkt: p.clone(),
-                phase: Phase::Watch,
-                armed: false,
-                deadline: 0,
-                left: count.min(RETRY_MAX),
-                resent: false,
-            });
+        if let Some(free) = self.slots.iter_mut().find(|s| s.phase == Phase::Free) {
+            free.pkt.clone_from(p);
+            free.phase = Phase::Watch;
+            free.armed = false;
+            free.deadline = 0;
+            free.left = count.min(RETRY_MAX);
+            free.resent = false;
             self.stats.tracked = self.stats.tracked.wrapping_add(1);
         }
     }
 
     /// TX failed: drop a matching resending slot (`skipped` += 1).
     pub fn on_tx_fail(&mut self, p: &Packet) {
-        for slot in &mut self.slots {
-            if slot
-                .as_ref()
-                .is_some_and(|s| s.phase == Phase::Resending && same_sent(&s.pkt, p))
-            {
-                *slot = None;
+        for s in &mut self.slots {
+            if s.phase == Phase::Resending && same_sent(&s.pkt, p) {
+                s.phase = Phase::Free;
                 self.stats.skipped = self.stats.skipped.wrapping_add(1);
             }
         }
@@ -188,9 +198,8 @@ impl FloodRetry {
     /// A matching slot is closed (echoed, or rescued after a resend). If its resend is
     /// queued, it is marked cancel-pending.
     pub fn on_rx(&mut self, p: &Packet) {
-        for slot in &mut self.slots {
-            let Some(s) = slot else { continue };
-            if s.phase == Phase::Cancel || !is_echo(&s.pkt, p) {
+        for s in &mut self.slots {
+            if matches!(s.phase, Phase::Free | Phase::Cancel) || !is_echo(&s.pkt, p) {
                 continue;
             }
             if s.resent {
@@ -198,21 +207,21 @@ impl FloodRetry {
             } else {
                 self.stats.echoed = self.stats.echoed.wrapping_add(1);
             }
-            if s.phase == Phase::Resending {
-                s.phase = Phase::Cancel;
+            s.phase = if s.phase == Phase::Resending {
+                Phase::Cancel
             } else {
-                *slot = None;
-            }
+                Phase::Free
+            };
         }
     }
 
     /// `Some(0)` while a slot is unarmed or cancel-pending; `None` when idle.
     pub fn ms_until_due(&self, now: u32) -> Option<u32> {
         let mut out: Option<u32> = None;
-        for s in self.slots.iter().flatten() {
+        for s in &self.slots {
             let t = match s.phase {
                 Phase::Cancel => 0,
-                Phase::Resending => continue,
+                Phase::Free | Phase::Resending => continue,
                 Phase::Watch | Phase::Final if !s.armed => 0,
                 Phase::Watch | Phase::Final => maintenance_until(now, s.deadline),
             };
@@ -224,7 +233,7 @@ impl FloodRetry {
     /// Gives unarmed slots deadline `now` + `wait_cfg_ms` (clamped to the wait limits), or
     /// `now` + [`auto_wait_ms`]`(airtime(raw_len))` if it is 0.
     pub fn arm(&mut self, now: u32, wait_cfg_ms: u16, airtime: &dyn Fn(usize) -> u32) {
-        for s in self.slots.iter_mut().flatten() {
+        for s in &mut self.slots {
             if s.armed || !matches!(s.phase, Phase::Watch | Phase::Final) {
                 continue;
             }
@@ -240,12 +249,10 @@ impl FloodRetry {
 
     /// Calls `f` with each payload whose queued resend must be withdrawn, and frees the slot.
     pub fn take_cancels(&mut self, f: &mut dyn FnMut(&Packet)) {
-        for slot in &mut self.slots {
-            if let Some(s) = slot
-                && s.phase == Phase::Cancel
-            {
+        for s in &mut self.slots {
+            if s.phase == Phase::Cancel {
                 f(&s.pkt);
-                *slot = None;
+                s.phase = Phase::Free;
             }
         }
     }
@@ -254,8 +261,7 @@ impl FloodRetry {
     /// tried. Otherwise its resends-left is decremented and a copy is returned to queue.
     /// A final watch that expires is freed silently.
     pub fn take_due(&mut self, now: u32, queued: usize) -> Option<Packet> {
-        for slot in &mut self.slots {
-            let Some(s) = slot else { continue };
+        for s in &mut self.slots {
             if !s.armed
                 || !matches!(s.phase, Phase::Watch | Phase::Final)
                 || maintenance_until(now, s.deadline) != 0
@@ -263,9 +269,9 @@ impl FloodRetry {
                 continue;
             }
             if s.phase == Phase::Final {
-                *slot = None;
+                s.phase = Phase::Free;
             } else if queued >= QUEUE_LIMIT {
-                *slot = None;
+                s.phase = Phase::Free;
                 self.stats.skipped = self.stats.skipped.wrapping_add(1);
             } else {
                 s.left = s.left.saturating_sub(1);
