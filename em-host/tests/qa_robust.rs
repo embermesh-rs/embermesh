@@ -190,11 +190,12 @@ fn companion_factory_reset_new_identity_empty_tables_default_channel() {
         assert_eq!(rep.identity, embermesh::role::IdentitySource::Generated);
         assert_ne!(net.key(c1), old, "identity survived a factory reset");
         net.connect(c1);
-        // No contacts; channel 0 is Public again.
+        // No contacts (the dump holds only the v-contact, on by default); channel 0 is Public
+        // again.
         let r = net
             .request(c1, &[meshcore::companion::CMD_GET_CONTACTS])
             .expect("reply");
-        assert_eq!(&r[1..5], &0u32.to_le_bytes());
+        assert_eq!(&r[1..5], &1u32.to_le_bytes());
         net.run(100);
         net.connect(c1);
         let ch = net.request(c1, &[CMD_GET_CHANNEL, 0]).expect("reply");

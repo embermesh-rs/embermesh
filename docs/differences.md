@@ -126,6 +126,10 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
   both are full. Lines are written in batches (768 bytes, or 60 s after the first), on `log stop`
   and before a reboot or power-off, so a power cut can lose the last minute. Logging is off after
   every boot. `log` works from the local console only. No frame bytes, keys or text are logged.
+  While `log` streams the file the node does not route packets, as in MeshCore. The log never
+  takes the last 8 free blocks of the volume (32 KiB): when less is free, lines are dropped
+  instead of written, so prefs and the ACL can always be saved. After a reboot the newer segment
+  is found from a closing empty line the old one gets when it is left, not from the clock.
   The companion and sensor roles keep the old replies and write nothing.
 - `gps` has MeshCore 1.18's replies (`> on, active, 7 sats 3m ago, periodic (300s)`, `gps fix`,
   `gps period`, `OK` / `Error, ...`) as ZephCore 1.18.3, but not `gps once`, `gps firstfix` or
@@ -169,6 +173,22 @@ Steps and limits: [ota.md](ota.md). What differs from ZephCore:
 | Sensor | Never forwards. Compares passwords in constant time and, as the EmberMesh repeater and room server, compares none while the failed-login limit is spent, keeps separate request and blank re-login marks, refuses its own CLI replies sent back as commands or requests and drops texts that are not text then zero padding. Refuses an empty admin password. No voltage field if the board has no battery reading. Boot advert about 10.5 s after boot. |
 | Observer | Listen only; never transmits. See [Observer](#observer) |
 | Room server | Request dropped before the replay window advances when the job queue is busy, so a client retry works. A request at the same timestamp as the last one is accepted, as ZephCore. Can have the MQTT uplink (ZephCore's room server has none). See [Repeater and room server uplink](#repeater-and-room-server-uplink) |
+
+## Companion v-contact
+
+The companion's v-contact (`v` plus the node name: chat to it runs the CLI, and it brings the
+battery alert, the low-battery power-off notice and the restart notice) works as in ZephCore
+1.18.3, with these differences:
+
+- **Restart notice labels.** The labels are the ones `get pwrmgt.bootreason` shows, with ZephCore's
+  hints (`Restarted: PIN(reset button)`). A panic note there is not repeated in the notice. A reset
+  the board cannot name (`Unknown`) gives no notice, as a wake from power-off or a debugger reset.
+- **Low-battery power-off with the app connected.** The notice goes out and the node powers off
+  about 3 s later (ZephCore: 1 s): the 1 s grace, then the 2 s delay every power-off has. Until the
+  platform side is done, the node also saves the `Low Voltage` reason in this case, so the next
+  boot repeats `Last shutdown: low battery` (ZephCore saves it only when nobody was told).
+- **Long replies** are cut into 150-byte messages as in ZephCore, but a cut never splits a UTF-8
+  character: it moves back to the character's first byte.
 
 ## Observer
 

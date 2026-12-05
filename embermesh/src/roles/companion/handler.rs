@@ -183,6 +183,14 @@ impl OfflineQueue {
     /// message. With `keep_head` (the app was handed the head and has not confirmed it) the head
     /// is never the one evicted, so the next confirm drops the message actually delivered.
     pub(crate) fn push(&mut self, data: &[u8], keep_head: bool) {
+        self.push_quiet(data, keep_head);
+        self.total = self.total.wrapping_add(1);
+    }
+
+    /// [`push`](Self::push) without counting the message in [`total`](Self::total): the UI does
+    /// not treat it as new mail (no screen wake, no melody). The v-contact's messages go this way,
+    /// as ZephCore notifies its UI only for mesh messages.
+    pub(crate) fn push_quiet(&mut self, data: &[u8], keep_head: bool) {
         if self.count >= OFFLINE_QUEUE_SIZE {
             let first = usize::from(keep_head);
             let victim = (first..self.count)
@@ -195,7 +203,6 @@ impl OfflineQueue {
         self.q[t].buf[..n].copy_from_slice(&data[..n]);
         self.q[t].len = n as u8; // at most QUEUED_FRAME_MAX
         self.count += 1;
-        self.total = self.total.wrapping_add(1);
     }
 
     /// Removes the `i`th message (0 = oldest), keeping the order of the rest.
@@ -736,6 +743,24 @@ impl CompanionHandler {
         let mut frame = [0u8; MAX_FRAME_SIZE];
         if let Some(n) = msg.encode(&mut frame) {
             self.offline.push(&frame[..n], self.sync_pending);
+        }
+    }
+
+    /// Queues one v-contact message (`queueMessage` with no packet: SNR 0, no path), quietly
+    /// (see [`OfflineQueue::push_quiet`]).
+    pub(crate) fn queue_vcontact_text(&mut self, prefix: [u8; 6], timestamp: u32, text: &[u8]) {
+        let msg = ContactMsg {
+            v3: self.app_target_ver >= 3,
+            snr_x4: 0,
+            sender_prefix: prefix,
+            path_len: OUT_PATH_UNKNOWN,
+            txt_type: TXT_TYPE_PLAIN,
+            timestamp,
+            data: text,
+        };
+        let mut frame = [0u8; MAX_FRAME_SIZE];
+        if let Some(n) = msg.encode(&mut frame) {
+            self.offline.push_quiet(&frame[..n], self.sync_pending);
         }
     }
 

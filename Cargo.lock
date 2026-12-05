@@ -695,6 +695,7 @@ dependencies = [
  "ember-meshcore",
  "heapless",
  "serde_json",
+ "sha2",
  "zeroize",
 ]
 

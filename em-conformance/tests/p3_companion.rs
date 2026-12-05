@@ -6,7 +6,9 @@
 //! Differences are accepted only through `ALLOW`, whose checks re-prove each reason from the data.
 //!
 //! Fixture (mirrors the oracle; see vectors/README.md, companion.json): identity stored before
-//! boot, no prefs.json (role defaults, nRF52 build), XIAO nRF52840 (`BootCfg.manufacturer` = the
+//! boot, no prefs.json (role defaults, nRF52 build) except that a session with `vcontact: false`
+//! boots from a prefs.json of those defaults with the v-contact off (the oracle forces
+//! `v_contact_enabled` the same way), build epoch 1795478400, XIAO nRF52840 (`BootCfg.manufacturer` = the
 //! ZephCore board name), version `1.18.2-zephcore`, build date `2026 Nov 24`, battery 3987 mV,
 //! MCU 23.5 C, RTC = `rtc_base` + ms / 1000 (settable), airtime `base + per_byte * len` ms, one
 //! `on_event` per scripted millisecond. The radio RNG is not the oracle's (Rust and C++ draw
@@ -23,7 +25,7 @@ use std::rc::Rc;
 use embermesh::cli::CliCaps;
 use embermesh::datastore::{CompanionStore, ContactRecord};
 use embermesh::link::{CompanionLink, Frame, LinkBusy, LinkEvent, NullConsole};
-use embermesh::prefs::BuildDefaults;
+use embermesh::prefs::{BuildDefaults, NodePrefs};
 use embermesh::role::{BootCfg, MeshEvent, Role, Step, Sys, perform};
 use embermesh::roles::companion::CompanionRole;
 use embermesh::storage::ram::{RamStorage, block_on};
@@ -185,7 +187,8 @@ fn cfg() -> BootCfg {
         manufacturer: "XIAO nRF52840",
         build: BuildDefaults::default(),
         cli_caps: CliCaps::repeater(),
-        build_epoch: 0,
+        // The oracle's `FIRMWARE_BUILD_EPOCH` (the v-contact's valid-clock threshold).
+        build_epoch: 1_795_478_400,
         // The oracle models a board with /ext: 100 adv_blobs slots.
         adv_blob_slots: 100,
     }
@@ -258,6 +261,12 @@ fn replay(c: &Value) -> (Buckets, Fx) {
             .collect();
         if !recs.is_empty() {
             block_on(st.save_contacts(|k| recs.get(k as usize).cloned())).expect("contacts");
+        }
+        // The companion default has the v-contact on; the oracle forces `input.vcontact`.
+        if i["vcontact"] == false {
+            let mut p = NodePrefs::companion(&BuildDefaults::default());
+            p.v_contact_enabled = 0;
+            block_on(st.save_prefs(&p)).expect("prefs");
         }
     }
     // adv_blobs before boot, as the oracle's store holds them (ZephyrDataStore `BlobRec`: 100
@@ -484,6 +493,31 @@ fn canon(f: &[u8], me: &LocalIdentity, peers: &[[u8; 32]]) -> String {
     }
 }
 
+/// App frames in comparable form. The one app-side byte run ZephCore draws from the RNG is masked
+/// (zeroed), and only it: the tag of the `PACKET_SENT` that answers a v-contact
+/// `SEND_TELEMETRY_REQ` (`VContact.cpp`, `getRNG()->random(&tag, 4)`), in the steps whose input
+/// is such a request.
+fn canon_app(c: &Value, ks: &[usize], frames: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let steps = c["input"]["steps"].as_array().unwrap();
+    let telemetry_req = c["input"]["vcontact"] == true
+        && ks.iter().any(|&k| {
+            k > 0
+                && steps[k - 1]["ev"] == "app"
+                && steps[k - 1]["frame"]
+                    .as_str()
+                    .is_some_and(|f| f.len() >= 2 * 36 && f.starts_with("27"))
+        });
+    frames
+        .into_iter()
+        .map(|mut f| {
+            if telemetry_req && f.len() == 10 && f[0] == 0x06 {
+                f[2..6].fill(0);
+            }
+            f
+        })
+        .collect()
+}
+
 /// One difference: (case, merged step indexes, what, oracle, rust).
 struct Diff {
     case: String,
@@ -542,6 +576,8 @@ fn compare(c: &Value) -> Vec<Diff> {
         }
     }
     for ((ks, oa, ot), (_, ra, rt)) in o.into_iter().zip(r) {
+        let oa = canon_app(c, &ks, oa);
+        let ra = canon_app(c, &ks, ra);
         if oa != ra {
             d.push(Diff {
                 case: id.clone(),
@@ -646,13 +682,6 @@ const ALLOW: &[(&str, &[usize], &str, &str, Check)] = &[
         "tx",
         "remote CLI ts=0 dropped",
         cli_reply_refused,
-    ),
-    (
-        "companion/session/vcontact_default",
-        &[2],
-        "app",
-        "v-contact not ported",
-        vcontact_only,
     ),
     (
         "companion/session/boot_store",
@@ -768,42 +797,6 @@ fn cli_reply_refused(c: &Value, d: &Diff) -> Result<(), String> {
     (ts == 0 || replay)
         .then_some(())
         .ok_or_else(|| format!("CLI ts {ts} is neither 0 nor a replay (earlier {earlier:?})"))
-}
-
-/// The dump differs only by ZephCore's v-contact entry (name "v" + node name, a key that is no
-/// contact) and the count and lastmod that follow from it.
-fn vcontact_only(c: &Value, d: &Diff) -> Result<(), String> {
-    if c["input"]["vcontact"] != true {
-        return Err("session has the v-contact off".into());
-    }
-    let o: Vec<Vec<u8>> = d.oracle.iter().map(|f| unhex(f)).collect();
-    let r: Vec<Vec<u8>> = d.rust.iter().map(|f| unhex(f)).collect();
-    let vc: Vec<&Vec<u8>> = o
-        .iter()
-        .filter(|f| f[0] == 0x03 && f[100] == b'v')
-        .collect();
-    let [vcf] = vc.as_slice() else {
-        return Err("no single v-contact entry".into());
-    };
-    let rest: Vec<&Vec<u8>> = o.iter().filter(|f| f != vcf).collect();
-    let count = |f: &Vec<u8>| u32::from_le_bytes(f[1..5].try_into().unwrap());
-    let (os, rs) = (rest.first().ok_or("empty")?, r.first().ok_or("empty")?);
-    let lastmod = |f: &&Vec<u8>| u32::from_le_bytes(f[144..148].try_into().unwrap());
-    let max_other = rest
-        .iter()
-        .filter(|f| f[0] == 0x03)
-        .map(lastmod)
-        .max()
-        .unwrap_or(0);
-    let ok = os[0] == 0x02
-        && count(os) == count(rs) + 1
-        && rest.len() == r.len()
-        && rest[1..rest.len() - 1] == r.iter().collect::<Vec<_>>()[1..r.len() - 1]
-        && r.last().is_some_and(|e| {
-            e[0] == 0x04 && u32::from_le_bytes(e[1..5].try_into().unwrap()) == max_other
-        });
-    ok.then_some(())
-        .ok_or_else(|| "differs beyond the v-contact entry".into())
 }
 
 #[test]
