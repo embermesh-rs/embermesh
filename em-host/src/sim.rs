@@ -1361,7 +1361,7 @@ impl Sim {
                     self.say(format!("error: {e}"));
                 }
             }
-            Halt::PowerOff | Halt::LowBattery => {
+            Halt::PowerOff | Halt::LowBattery | Halt::LowBatteryNotified => {
                 self.say(format!("{name}: powered off at {t} ms"));
                 self.power_off(id);
             }

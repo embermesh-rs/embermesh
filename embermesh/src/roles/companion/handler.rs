@@ -762,6 +762,8 @@ impl CompanionHandler {
         if let Some(n) = msg.encode(&mut frame) {
             self.offline.push_quiet(&frame[..n], self.sync_pending);
         }
+        // The text can be a CLI reply holding a key or a password: only the queue keeps it.
+        frame.zeroize();
     }
 
     /// `appendSelfTelemetry`: battery, the GPS position (a real fix only, with

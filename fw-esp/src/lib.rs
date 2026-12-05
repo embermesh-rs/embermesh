@@ -668,7 +668,7 @@ impl MeshHooks for Hooks {
                 boot::reboot()
             }
             Halt::Reboot(RebootKind::Bootloader) => boot::reboot_to_bootloader(),
-            Halt::PowerOff | Halt::LowBattery => self.power_off(),
+            Halt::PowerOff | Halt::LowBattery | Halt::LowBatteryNotified => self.power_off(),
         }
     }
 }

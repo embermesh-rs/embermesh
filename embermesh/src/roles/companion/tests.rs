@@ -2998,3 +2998,26 @@ fn vcontact_reboot_confirms_before_the_halt() {
         assert!(at >= t + crate::role::REBOOT_DELAY_MS);
     });
 }
+
+/// Through the driver: a low-battery power-off told to the app is the halt that saves no reason.
+#[test]
+fn notified_low_battery_is_a_driver_halt_without_a_reason() {
+    big_stack(|| {
+        let mut n = vc_node(76);
+        n.rig.board.battery_mv = Some(3100);
+        n.rig.board.external_powered = Some(false);
+        let t0 = n.t;
+        let Node { role, mut rig, .. } = *n;
+        let mut drv = Box::new(Driver::new(role));
+        let mut at = t0;
+        let halt = loop {
+            at = drv.next_wake(at).expect("a deadline").max(at + 1);
+            rig.clock.set(at);
+            if let Some(h) = drv.step(MeshEvent::TIMER, &mut rig.sys()).halt {
+                break h;
+            }
+            assert!(at < t0 + 200_000, "no halt");
+        };
+        assert_eq!(halt, Halt::LowBatteryNotified);
+    });
+}
