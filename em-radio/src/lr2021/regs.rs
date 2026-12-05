@@ -70,6 +70,14 @@ pub const RAMP_48_US: u8 = 0x05;
 pub const PKT_EXPLICIT_CRC_STD_IQ: u8 = 0x02;
 /// CAD exit mode: fallback (STDBY_RC) whatever the result (Table 6-18).
 pub const CAD_EXIT_STANDBY: u8 = 0x00;
+/// CAD exit mode: transmit when the channel is clear, else STDBY_RC.
+pub const CAD_EXIT_TX: u8 = 0x10;
+/// Largest CAD timeout, in 32 MHz periods (24 bits); also the TX timeout of a CAD-to-TX run.
+pub const CAD_LBT_MAX_STEPS: u64 = 0x00FF_FFFF;
+/// 32 MHz periods per millisecond.
+pub const CAD_LBT_STEPS_PER_MS: u64 = 32_000;
+/// Margin added to airtime +25% for the CAD-to-TX timeout, ms.
+pub const CAD_LBT_TX_MARGIN_MS: u64 = 50;
 /// Best-effort CAD, the vendor-recommended PNR delta (§6.3.11).
 pub const CAD_PNR_DELTA: u8 = 8;
 /// SetRx timeout for continuous RX.

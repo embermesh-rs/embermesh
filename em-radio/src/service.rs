@@ -61,7 +61,7 @@ use crate::port::{CadStatus, DcFallback, RadioEvent, RadioPort, RadioShared, Req
 use crate::timing::{
     dc_detect_symbols, dc_off_pct, dc_watchdog_ms, dc_window, max_payload_ms, time_on_air_ms,
 };
-use crate::types::{CadParams, CadProbe, DcWindow, Irq, LoraHwCaps, ModemConfig};
+use crate::types::{CadParams, CadProbe, CadTx, DcWindow, Irq, LoraHwCaps, ModemConfig};
 
 /// Halve the burst counters together at this many bursts (`RSSI_BURST_STATS_CAP`).
 const RSSI_BURST_STATS_CAP: u32 = 8192;
@@ -657,20 +657,34 @@ impl<C: LoRaChip> RadioService<C> {
             return self.finish(TxOutcome::LbtRefused, false).await;
         }
 
-        // LBT: one CAD, which leaves the chip in standby.
+        // LBT: chip-side CAD then TX where the chip offers it, else one host
+        // CAD (which leaves the chip in standby) and a separate TX start.
         let params = self.cad_params();
-        let cad = self.chip.cad(&params).await;
         self.leave_rx();
-        self.record_cad(params, &cad);
-        if !matches!(cad, Ok(false)) {
-            return self.finish(TxOutcome::LbtRefused, true).await;
+        match self.chip.cad_then_tx(&params, &data[..len]).await {
+            Ok(CadTx::Started) => self.record_cad::<()>(params, &Ok(false)),
+            Ok(CadTx::Busy) => {
+                self.record_cad::<()>(params, &Ok(true));
+                return self.finish(TxOutcome::LbtRefused, true).await;
+            }
+            Ok(CadTx::Unsupported) => {
+                let cad = self.chip.cad(&params).await;
+                self.record_cad(params, &cad);
+                if !matches!(cad, Ok(false)) {
+                    return self.finish(TxOutcome::LbtRefused, true).await;
+                }
+                if self.chip.start_tx(&data[..len]).await.is_err() {
+                    let _ = self.chip.standby().await;
+                    return self.finish(TxOutcome::LbtRefused, true).await;
+                }
+            }
+            Err(e) => {
+                self.record_cad(params, &Err::<bool, _>(e));
+                let _ = self.chip.standby().await;
+                return self.finish(TxOutcome::LbtRefused, true).await;
+            }
         }
-
         self.gate.reset();
-        if self.chip.start_tx(&data[..len]).await.is_err() {
-            let _ = self.chip.standby().await;
-            return self.finish(TxOutcome::LbtRefused, true).await;
-        }
         self.shared.mesh.wake(RadioEvent::TX_START);
         let started = Instant::now();
         let budget = u64::from(tx_wait_budget_ms(&self.cfg, len));

@@ -139,6 +139,17 @@ pub enum CadProbe {
     Unsupported,
 }
 
+/// Result of a chip-side CAD-then-TX ([`LoRaChip::cad_then_tx`](crate::LoRaChip::cad_then_tx)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CadTx {
+    /// Channel busy: nothing sent, chip in standby (frame may remain in the TX FIFO).
+    Busy,
+    /// Channel clear: the chip is transmitting; TX_DONE or TIMEOUT follows on DIO1.
+    Started,
+    /// Not available for this chip or frame (over the timeout ceiling); no command was sent.
+    Unsupported,
+}
+
 /// TCXO supplied by the radio's DIO3 pin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tcxo {
