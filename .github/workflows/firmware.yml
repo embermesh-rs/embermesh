@@ -105,10 +105,14 @@ jobs:
       # does not check them; the `*_uplink` repeater and room-server images are built with it.
       - name: clippy (bins with wifi, for the observer and uplink images)
         run: cargo clippy --locked --release --bins --features wifi -- -D warnings
-      # The OTA code (`ota`: the slot writer, the package check, the HTTP upload) is behind a
-      # feature, so the default clippy above does not compile it. `wifi` implies `ota`, `net`.
-      - name: clippy (bins with ota, for the WiFi OTA images)
-        run: cargo clippy --locked --release --bins --features ota -- -D warnings
+      # The OTA code (`ota-ap`: the hotspot, the slot writer, the package check, the HTTP upload) is
+      # behind a feature, so the default clippy above does not compile it. `wifi` implies `ota`
+      # (the upload page on the station) and `net`, but not the hotspot.
+      - name: clippy (bins with ota-ap, for the WiFi OTA hotspot images)
+        run: cargo clippy --locked --release --bins --features ota-ap -- -D warnings
+      # The uplink images: the station and TLS plus the hotspot (the observer has no hotspot).
+      - name: clippy (bins with wifi and ota-ap, for the uplink images)
+        run: cargo clippy --locked --release --bins --features wifi,ota-ap -- -D warnings
       - name: Build every binary
         run: cargo build --locked --release
 

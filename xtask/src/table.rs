@@ -302,8 +302,9 @@ pub enum Feature {
     /// The WiFi station, TCP/IP, SNTP and TLS of `fw-esp` (the broker uplink of the observer
     /// and the `*-uplink` images; implies `ota` there).
     Wifi,
-    /// WiFi OTA updates of `fw-esp` through its hotspot (the companion, repeater and room-server
-    /// images; the images with [`Feature::Wifi`] have it through that).
+    /// WiFi OTA updates of `fw-esp` through its hotspot, `fw-esp` feature `ota-ap` (the
+    /// companion, repeater and room-server images and their `*-uplink` variants; not the
+    /// observer, whose upload page runs on its station: [`Feature::Wifi`] alone has that).
     Ota,
     /// The LR2021 radio driver in place of the SX126x one (`fw-nrf`, nRF54L15 only: the AB Labs
     /// XIAO LR2021 carrier).
@@ -321,7 +322,7 @@ impl Feature {
             Feature::Gps => "gps",
             Feature::P256Selftest => "p256-selftest",
             Feature::Wifi => "wifi",
-            Feature::Ota => "ota",
+            Feature::Ota => "ota-ap",
             Feature::Lr2021 => "lr2021",
         }
     }
@@ -420,13 +421,14 @@ const ESP_UPLINK_TARGET: u32 = 1133;
 /// Warn target (KiB) of the ESP32-S3 sensor and KISS modem (no WiFi): 298 to 434 KiB, the OTA
 /// boot check and confirmation (linked into every image) included.
 const ESP_TARGET: u32 = 436;
-/// Warn target (KiB) of the ESP32-S3 observers: 1023 KiB (XIAO and RAK3112) with the from-C
-/// MbedTLS profile (`tls-min`; 1266 KiB with the prebuilt `tls` profile), up from 1241 KiB
-/// with several brokers (one session per slot on a network thread of its own, the PSRAM heap),
-/// the WebSocket client and the signed auth tokens; the role static is all zero and in `.bss`. The
-/// WiFi driver blobs, the TCP/IP stack and MbedTLS dominate them. ZephCore ships no XIAO ESP32-S3
+/// Warn target (KiB) of the ESP32-S3 observers: 1004 KiB (XIAO and RAK3112; they were 1266 KiB
+/// before the from-C MbedTLS profile, `tls-min`, and the removal of the OTA hotspot, which the
+/// observer does not use: its upload page runs on its station). Up from 1241 KiB at that time with
+/// several brokers (one session per slot on a network thread of its own, the PSRAM heap), the
+/// WebSocket client and the signed auth tokens; the role static is all zero and in `.bss`. The WiFi
+/// driver blobs, the TCP/IP stack and MbedTLS dominate them. ZephCore ships no XIAO ESP32-S3
 /// observer.
-const ESP_OBSERVER_TARGET: u32 = 1027;
+const ESP_OBSERVER_TARGET: u32 = 1008;
 /// Whether the observer images go into the release assets. They passed the hardware tests and a
 /// 24 h soak (the XIAO one; the RAK3112 observer stays dev and test only).
 const OBSERVER_RELEASED: bool = true;
@@ -702,7 +704,7 @@ pub const IMAGES: [Image; 48] = [
         XiaoEsp32s3,
         RepeaterUplink,
         "xiao_esp32s3_repeater_uplink",
-        &[Feature::Wifi],
+        &[Feature::Wifi, Feature::Ota],
         ESP_BASE,
         ESP_UPLINK_TARGET,
     ),
@@ -710,7 +712,7 @@ pub const IMAGES: [Image; 48] = [
         XiaoEsp32s3,
         RoomServerUplink,
         "xiao_esp32s3_room_server_uplink",
-        &[Feature::Wifi],
+        &[Feature::Wifi, Feature::Ota],
         ESP_BASE,
         ESP_UPLINK_TARGET,
     ),
@@ -744,7 +746,7 @@ pub const IMAGES: [Image; 48] = [
         Rak3112,
         RepeaterUplink,
         "rak3112_repeater_uplink",
-        &[Feature::Wifi],
+        &[Feature::Wifi, Feature::Ota],
         ESP_BASE,
         ESP_UPLINK_TARGET,
     ),
@@ -752,7 +754,7 @@ pub const IMAGES: [Image; 48] = [
         Rak3112,
         RoomServerUplink,
         "rak3112_room_server_uplink",
-        &[Feature::Wifi],
+        &[Feature::Wifi, Feature::Ota],
         ESP_BASE,
         ESP_UPLINK_TARGET,
     ),
@@ -916,12 +918,20 @@ mod tests {
             ) {
                 assert_eq!(i.chip, Chip::Esp32s3, "{}", i.bin);
             }
-            // WiFi OTA alone on the companion, repeater and room server (the `wifi` rows have it
-            // through `wifi`); the sensor and the KISS modem have none.
+            // The OTA hotspot (`ota-ap`) on the companion, repeater and room server and the
+            // uplink variants of the last two; not the observer (its upload page runs on its
+            // station), the sensor or the KISS modem.
             assert_eq!(
                 i.features.contains(&Feature::Ota),
                 i.chip == Chip::Esp32s3
-                    && matches!(i.role, Role::Companion | Role::Repeater | Role::RoomServer),
+                    && matches!(
+                        i.role,
+                        Role::Companion
+                            | Role::Repeater
+                            | Role::RoomServer
+                            | Role::RepeaterUplink
+                            | Role::RoomServerUplink
+                    ),
                 "{}",
                 i.bin
             );
@@ -1045,7 +1055,8 @@ mod tests {
         for i in &esp {
             assert!(i.shipped && i.base == 0x10000, "{}", i.bin);
             let want: &[Feature] = match i.role {
-                Role::Observer | Role::RepeaterUplink | Role::RoomServerUplink => &[Feature::Wifi],
+                Role::Observer => &[Feature::Wifi],
+                Role::RepeaterUplink | Role::RoomServerUplink => &[Feature::Wifi, Feature::Ota],
                 Role::Companion | Role::Repeater | Role::RoomServer => &[Feature::Ota],
                 _ => &[],
             };

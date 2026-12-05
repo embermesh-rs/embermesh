@@ -149,7 +149,8 @@ role, `fw-esp` binary, Cargo features and size target. `cargo xtask list` prints
 feature set is a further row (and a `[[bin]]` in `fw-esp/Cargo.toml`), not a new build mode.
 
 The observer images (see [observer.md](observer.md)) are about 1.0 MB: the WiFi driver, the TCP/IP
-stack and the TLS library dominate them. Their warn target is 1027 KiB, and they need 64 KiB of free
+stack and the TLS library dominate them (they have no OTA hotspot: `start ota` opens the upload
+page on the station). Their warn target is 1008 KiB, and they need 64 KiB of free
 RAM.
 
 `xtask` flashes the `.elf` (see [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112)).
@@ -166,7 +167,7 @@ either slot. It is measured on the `.bin`. The targets:
 | companion | 1204 KiB |
 | repeater, room server | 872 KiB |
 | sensor, KISS | 436 KiB |
-| observer | 1027 KiB |
+| observer | 1008 KiB |
 | repeater and room server uplink | 1133 KiB |
 
 The build also fails if an ELF contains the text `fault test`, which marks the bench-only
