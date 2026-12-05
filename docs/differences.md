@@ -437,6 +437,16 @@ Steps: [flashing.md](flashing.md#nrf52840-backup-restore-and-recover) and
   the unused IMU rail enable (P0.01) low. ZephCore leaves them as they ran. Boot restores them.
 - The adaptive CAD, RX duty-cycle and low-battery power-off policies are ZephCore's. Where
   EmberMesh differs, it is in how the radio chip is driven, not what you see.
+- **LR2021 image recalibration** (LR2021 radios only). The baseline temperature is set when the
+  recalibration is requested, not after it runs. The radio service runs it only when the radio is
+  configured and not receiving. Until then it stays pending. If it fails, it is tried again, up to
+  3 times in all. A missing temperature reading is retried after 15 s, and after 3 misses in a
+  row the check falls back to hourly.
+- **LR2021 CAD then TX.** The chip does channel-activity detection and starts the transmission
+  itself. This works while the frame's airtime plus 25% plus 50 ms fits the chip's 24-bit timeout
+  (about 524 ms, so an airtime of up to about 379 ms). A longer frame uses the host CAD path: the
+  host runs one CAD, then starts the transmission. Either way the node does not transmit on a busy
+  channel.
 
 ## Not available
 
@@ -451,7 +461,7 @@ you move a node.
 | Over-the-air updates | See [Over-the-air updates](#over-the-air-updates). Not on the ESP32-S3 sensor and KISS modem or the nRF54L15: `start ota` replies `Err: no OTA in this build - flash over USB` |
 | Bridges (ESP-NOW, RS232) | Planned, low priority |
 | Companion WiFi | Not on any current board |
-| Packet log file | Planned: `log` commands reply but write nothing |
+| Companion UI tags, device-UI queued messages | Not ported. ZephCore uses them only on boards with a joystick or keyboard, and EmberMesh has none |
 | LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests, a 24 h soak and the PRAM licence review pass. Other LR2021 boards and other chip families (LR1110, SX127x, STM32WL): not supported |
 | AB Labs XIAO LR2021 carrier | The board reports `AB Labs LLC Xiao-nrf54 LR2021` (the BLE model string is the same, ZephCore's differs). Transmit power is capped at 17 dBm (ZephCore's PA limit; `set tx` above it is clamped). No I2C. The radio interrupt reaches the chip through a hand wire from D8 to D0. The LED stays active low, as on the XIAO nRF54L15 (ZephCore's devicetree says active high). Flashed only with `cargo xtask ... xiao54lr --serial <probe>` |
 | Boards beyond XIAO nRF52840, Heltec T1, RAK3401 1 W, LilyGo T-Echo, XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3 and RAK3112 | Not supported |
