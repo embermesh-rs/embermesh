@@ -1006,6 +1006,31 @@ impl<S: Storage> CompanionStore<S> {
         Ok(u32::from(idx))
     }
 
+    /// Reads `/find_acl` (the find-me allow list) into `buf`; returns the byte count. A missing
+    /// file reads as 0 bytes. A file longer than `buf` fills it, so the caller sees a length it
+    /// does not accept.
+    ///
+    /// # Errors
+    ///
+    /// The storage error.
+    pub async fn load_find_acl(&mut self, buf: &mut [u8]) -> Result<usize, StoreError> {
+        match read_file(&mut self.storage, paths::COMPANION_FIND_ACL, buf).await {
+            Err(StoreError::NotFound) => Ok(0),
+            r => r,
+        }
+    }
+
+    /// Replaces `/find_acl` atomically with `data`.
+    ///
+    /// # Errors
+    ///
+    /// The storage error; the old file is kept.
+    pub async fn save_find_acl(&mut self, data: &[u8]) -> Result<(), StoreError> {
+        self.storage
+            .write_atomic(paths::COMPANION_FIND_ACL, &mut SliceSource::new(data))
+            .await
+    }
+
     /// Factory reset: erases the whole volume. Destructive; call it only on explicit user
     /// action, and reboot afterwards.
     ///

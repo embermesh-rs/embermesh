@@ -850,6 +850,10 @@ fn stored_blob(store: &Store, key: &[u8; 32]) -> Option<super::blobs::BlobRec> {
 /// `ERR_NOT_FOUND`).
 #[test]
 fn share_and_export_work_after_a_reboot() {
+    big_stack(share_and_export_after_reboot_scenario);
+}
+
+fn share_and_export_after_reboot_scenario() {
     let (mut a, b) = pair();
     let before = a.one(&key_cmd(CMD_EXPORT_CONTACT, &b.pub_key()));
     assert_eq!(before[0], RESP_CODE_EXPORT_CONTACT);
@@ -3063,4 +3067,406 @@ fn vcontact_reply_does_not_change_the_newest_kind() {
     n.cmd(&vc_chat(&n, 0, T0_RTC + 2, b"get role"));
     n.role.ui_snapshot(&mut snap, T0_RTC);
     assert_eq!((snap.unread, snap.newest), (1, MsgKind::None));
+}
+
+// ---- find me -----------------------------------------------------------------------------------
+
+/// Runs one CLI line over the app link and returns the reply text.
+fn cli(n: &mut Node, line: &str) -> std::string::String {
+    let mut f = vec![CMD_RUN_CLI_COMMAND];
+    f.extend_from_slice(line.as_bytes());
+    let r = n.one(&f);
+    assert_eq!(r[0], RESP_CODE_CLI_REPLY, "{line}");
+    std::string::String::from_utf8(r[1..].to_vec()).expect("utf-8 reply")
+}
+
+/// The first 8 key bytes as the CLI prints them (16 uppercase hex digits).
+fn hex8(key: &[u8; 32]) -> std::string::String {
+    key[..8].iter().map(|b| std::format!("{b:02X}")).collect()
+}
+
+fn find_until(n: &Node) -> u32 {
+    Role::find_until_ms(&n.role)
+}
+
+/// Every message queued for the app, as (txt_type, text).
+fn app_messages(n: &mut Node) -> Vec<(u8, Vec<u8>)> {
+    n.drain();
+    let mut out = Vec::new();
+    loop {
+        let m = n.one(&[CMD_SYNC_NEXT_MESSAGE]);
+        if m == [RESP_CODE_NO_MORE_MESSAGES] {
+            return out;
+        }
+        let cm = ContactMsg::decode(&m).expect("contact message");
+        out.push((cm.txt_type, cm.data.to_vec()));
+    }
+}
+
+/// Runs both nodes for `ms` and reports whether `b` asked for a reboot.
+fn run_watch_reboot(a: &mut Node, b: &mut Node, ms: u32) -> bool {
+    let mut reboot = false;
+    for _ in 0..ms / 10 {
+        a.t += 10;
+        b.t += 10;
+        a.step();
+        reboot |= b.step().reboot.is_some();
+        while let Some(f) = a.radio().tx_log.pop_front() {
+            b.radio().push_rx(&f, 32, -60);
+        }
+        while let Some(f) = b.radio().tx_log.pop_front() {
+            a.radio().push_rx(&f, 32, -60);
+        }
+    }
+    reboot
+}
+
+#[test]
+fn find_beep_from_a_listed_contact_starts_the_alert_and_replies() {
+    let (mut a, mut b) = pair();
+    let a_hex = hex8(&a.pub_key());
+    let b_hex = hex8(&b.pub_key());
+    assert_eq!(cli(&mut b, &std::format!("set find.allow {a_hex}")), "OK");
+    assert_eq!(cli(&mut a, "get find.last"), "> none");
+
+    assert_eq!(cli(&mut a, &std::format!("find beep {b_hex}")), "OK");
+    run(&mut a, &mut b, 4000);
+    assert_ne!(find_until(&b), 0, "alert on");
+    assert!(cli(&mut b, "get find").starts_with("> on left=11"));
+    // Nothing reached the lost node's app: neither the command nor anything else.
+    assert!(app_messages(&mut b).is_empty());
+
+    // The finder recorded the reading; the reply also reached its app.
+    let last = cli(&mut a, "get find.last");
+    let b_name = std::format!(
+        "{:02X}{:02X}{:02X}{:02X}",
+        b.pub_key()[0],
+        b.pub_key()[1],
+        b.pub_key()[2],
+        b.pub_key()[3]
+    );
+    assert!(
+        last.starts_with(&std::format!("> {b_name} on left=")),
+        "{last}"
+    );
+    assert!(
+        last.contains(" out=-60/8.00 back=-60/8.00 hops=0/0 trend=first age="),
+        "{last}"
+    );
+    let msgs = app_messages(&mut a);
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].0, meshcore::txt::TXT_TYPE_CLI_DATA);
+    assert!(msgs[0].1.starts_with(b"> on left="), "{:?}", msgs[0].1);
+    assert!(msgs[0].1.ends_with(b" rssi=-60 snr=8.00 hops=0"));
+
+    // A second reading from the same place is steady; `find stop` ends the alert.
+    assert_eq!(cli(&mut a, &std::format!("find beep {b_hex}")), "OK");
+    run(&mut a, &mut b, 4000);
+    assert!(cli(&mut a, "get find.last").contains(" trend=steady "));
+    assert_eq!(cli(&mut a, &std::format!("find stop {b_hex}")), "OK");
+    run(&mut a, &mut b, 4000);
+    assert_eq!(find_until(&b), 0, "alert off");
+    let last = cli(&mut a, "get find.last");
+    assert!(
+        last.starts_with(&std::format!("> {b_name} off left=0s ")),
+        "{last}"
+    );
+}
+
+#[test]
+fn find_me_from_an_unlisted_contact_goes_to_the_app_as_today() {
+    let (mut a, mut b) = pair();
+    send_cli_raw(&mut a, &b.pub_key(), T0_RTC + 10, b"find me");
+    run(&mut a, &mut b, 4000);
+    assert_eq!(find_until(&b), 0, "no alert");
+    assert_eq!(
+        app_messages(&mut b),
+        [(meshcore::txt::TXT_TYPE_CLI_COMMAND, b"find me".to_vec())]
+    );
+    assert!(app_messages(&mut a).is_empty(), "no reply");
+}
+
+#[test]
+fn a_listed_contact_can_run_find_me_and_nothing_else() {
+    let (mut a, mut b) = pair();
+    let a_hex = hex8(&a.pub_key());
+    assert_eq!(cli(&mut b, &std::format!("set find.allow {a_hex}")), "OK");
+    let mut ts = T0_RTC + 10;
+    for line in [
+        &b"reboot"[..],
+        b"get find",
+        b"set find.allow 0000000000",
+        b"find me 0",
+        b"find beep x",
+        b"ver",
+    ] {
+        ts += 1;
+        send_cli_raw(&mut a, &b.pub_key(), ts, line);
+        assert!(!run_watch_reboot(&mut a, &mut b, 4000), "ran {line:?}");
+        assert!(!b.role.halt_pending);
+        assert_eq!(
+            app_messages(&mut b),
+            [(meshcore::txt::TXT_TYPE_CLI_COMMAND, line.to_vec())],
+            "{line:?} is queued for the app"
+        );
+        assert!(app_messages(&mut a).is_empty(), "no reply to {line:?}");
+    }
+    assert_eq!(find_until(&b), 0);
+    // `find me stop` runs too.
+    send_cli_raw(&mut a, &b.pub_key(), ts + 1, b"find me 30");
+    run(&mut a, &mut b, 4000);
+    assert!(cli(&mut b, "get find").starts_with("> on left="));
+    send_cli_raw(&mut a, &b.pub_key(), ts + 2, b"find me stop");
+    run(&mut a, &mut b, 4000);
+    assert_eq!(find_until(&b), 0);
+    let msgs = app_messages(&mut a);
+    assert_eq!(msgs.len(), 2);
+    assert!(msgs[0].1.starts_with(b"> on left="));
+    assert!(msgs[1].1.starts_with(b"> off rssi=-60 snr=8.00 hops="));
+    assert!(app_messages(&mut b).is_empty());
+}
+
+#[test]
+fn a_replayed_find_me_is_dropped() {
+    let (mut a, mut b) = pair();
+    let a_hex = hex8(&a.pub_key());
+    assert_eq!(cli(&mut b, &std::format!("set find.allow {a_hex}")), "OK");
+    send_cli_raw(&mut a, &b.pub_key(), T0_RTC + 10, b"find me");
+    run(&mut a, &mut b, 4000);
+    assert_ne!(find_until(&b), 0);
+    assert_eq!(cli(&mut b, "find me stop"), "> off");
+    // The same timestamp (other text, so the packet is new) and an older one are refused.
+    send_cli_raw(&mut a, &b.pub_key(), T0_RTC + 10, b"find me 30");
+    run(&mut a, &mut b, 4000);
+    send_cli_raw(&mut a, &b.pub_key(), T0_RTC + 9, b"find me 40");
+    run(&mut a, &mut b, 4000);
+    assert_eq!(find_until(&b), 0, "replay ran");
+    assert!(app_messages(&mut b).is_empty());
+    let msgs = app_messages(&mut a);
+    assert_eq!(msgs.len(), 1, "one reply, to the first command only");
+}
+
+#[test]
+fn a_flagged_contact_can_run_the_find_commands() {
+    let (mut a, mut b) = pair();
+    allow_cli(&mut b, &a.pub_key());
+    let a_hex = hex8(&a.pub_key());
+    a.one(&send_txt(
+        &b.pub_key(),
+        3,
+        0,
+        std::format!("set find.allow {a_hex}").as_bytes(),
+    ));
+    run(&mut a, &mut b, 4000);
+    assert_eq!(app_messages(&mut a), [(1, b"OK".to_vec())]);
+    assert_eq!(cli(&mut b, "get find"), "> off allow=1");
+    // Its `find me` gets the remote answer, with the readings.
+    a.one(&send_txt(&b.pub_key(), 3, 0, b"find me 9"));
+    run(&mut a, &mut b, 4000);
+    let msgs = app_messages(&mut a);
+    assert_eq!(msgs.len(), 1);
+    assert!(
+        msgs[0].1.starts_with(b"> on left=") && msgs[0].1.ends_with(b" rssi=-60 snr=8.00 hops=0"),
+        "{:?}",
+        msgs[0].1
+    );
+    a.one(&send_txt(&b.pub_key(), 3, 0, b"find me 0"));
+    run(&mut a, &mut b, 4000);
+    assert_eq!(app_messages(&mut a), [(1, b"Error: range 1-600".to_vec())]);
+}
+
+#[test]
+fn find_local_cli_replies() {
+    let mut n = Node::new(60);
+    let (k1, k2, k3) = (some_key(600), some_key(601), some_key(602));
+    for (k, name) in [(k1, &b"alice"[..]), (k2, b"twin"), (k3, b"twin")] {
+        assert_eq!(n.one(&contact_bytes(k, name, None)), [RESP_CODE_OK]);
+    }
+    assert_eq!(cli(&mut n, "get find"), "> off allow=0");
+    assert_eq!(cli(&mut n, "get find.allow"), "> none");
+    assert_eq!(cli(&mut n, "get find.last"), "> none");
+    assert_eq!(cli(&mut n, "find me"), "> on left=120s");
+    assert_eq!(
+        cli(&mut n, "find me 30"),
+        "> on left=120s",
+        "never shortened"
+    );
+    assert_eq!(cli(&mut n, "find me 600"), "> on left=600s");
+    assert_eq!(cli(&mut n, "get find"), "> on left=600s allow=0");
+    assert_eq!(cli(&mut n, "find me 0"), "Error: range 1-600");
+    assert_eq!(cli(&mut n, "find me 601"), "Error: range 1-600");
+    assert_eq!(cli(&mut n, "find me stop"), "> off");
+    assert_eq!(cli(&mut n, "ab|find me 5"), "ab|> on left=5s");
+    assert_eq!(cli(&mut n, "  find me stop  "), "> off");
+
+    assert_eq!(cli(&mut n, "set find.allow alice"), "OK");
+    assert_eq!(cli(&mut n, "set find.allow alice"), "OK", "already listed");
+    assert_eq!(cli(&mut n, "set find.allow twin"), "Error: ambiguous name");
+    assert_eq!(
+        cli(&mut n, "set find.allow nobody"),
+        "Error: contact not found"
+    );
+    assert_eq!(cli(&mut n, "set find.allow"), "Error: contact not found");
+    assert_eq!(
+        cli(&mut n, "set find.allow Alice"),
+        "Error: contact not found"
+    );
+    let k2_hex = hex8(&k2);
+    assert_eq!(
+        cli(&mut n, &std::format!("set find.allow {}", &k2_hex[..8])),
+        "OK"
+    );
+    assert_eq!(cli(&mut n, "get find.allow"), "> alice,twin");
+    assert_eq!(cli(&mut n, "get find"), "> off allow=2");
+    assert_eq!(
+        cli(&mut n, "set find.allow 1234567"),
+        "Error: contact not found"
+    );
+
+    assert_eq!(cli(&mut n, "find beep alice"), "OK");
+    assert_eq!(cli(&mut n, "find stop alice"), "OK");
+    assert_eq!(cli(&mut n, "find beep twin"), "Error: ambiguous name");
+    assert_eq!(cli(&mut n, "find beep nobody"), "Error: contact not found");
+
+    assert_eq!(cli(&mut n, "set find.deny nobody"), "Error: not in list");
+    assert_eq!(cli(&mut n, "set find.deny twin"), "Error: ambiguous name");
+    assert_eq!(
+        cli(&mut n, &std::format!("set find.deny {}", &k2_hex[..8])),
+        "OK"
+    );
+    assert_eq!(
+        cli(&mut n, &std::format!("set find.deny {}", &k2_hex[..8])),
+        "Error: not in list"
+    );
+    assert_eq!(cli(&mut n, "set find.deny alice"), "OK");
+    assert_eq!(cli(&mut n, "set find.allow alice"), "OK");
+    assert_eq!(cli(&mut n, "set find.deny all"), "OK");
+    assert_eq!(cli(&mut n, "get find.allow"), "> none");
+
+    // Not find lines: the CLI answers them as before.
+    for line in ["find", "find mex", "get findx", "set find.x 1", "FIND ME"] {
+        let mut f = vec![CMD_RUN_CLI_COMMAND];
+        f.extend_from_slice(line.as_bytes());
+        let ours = n.one(&f);
+        let mut m = Node::new(61);
+        assert_eq!(ours, m.one(&f), "{line}");
+    }
+    // The console takes them too.
+    n.rig.console.push_input(b"get find\r");
+    n.step();
+    assert!(n.rig.console.output_str().ends_with("-> > off allow=0\r\n"));
+}
+
+#[test]
+fn find_allow_list_is_cut_at_the_reply_cap() {
+    let mut n = Node::new(62);
+    for i in 0..8u8 {
+        let k = some_key(700 + u64::from(i));
+        let name = [b'a' + i; 31];
+        assert_eq!(n.one(&contact_bytes(k, &name, None)), [RESP_CODE_OK]);
+        let line = std::format!("set find.allow {}", core::str::from_utf8(&name).unwrap());
+        assert_eq!(cli(&mut n, &line), "OK");
+    }
+    assert_eq!(cli(&mut n, "set find.allow x"), "Error: contact not found");
+    let k = some_key(800);
+    assert_eq!(n.one(&contact_bytes(k, b"ninth", None)), [RESP_CODE_OK]);
+    assert_eq!(cli(&mut n, "set find.allow ninth"), "Error: list full");
+    // An app frame holds 171 bytes of text: five names of 31 and the marker.
+    let r = cli(&mut n, "get find.allow");
+    assert!(r.len() < meshcore::consts::MAX_FRAME_SIZE, "{}", r.len());
+    assert!(r.ends_with("eeeeeee,..."), "{r}");
+    assert_eq!(r.matches(',').count(), 5);
+    // The console holds 255: seven names (2 + 7 * 32 - 1 = 225), the eighth would not fit.
+    n.rig.console.push_input(b"get find.allow\r");
+    n.step();
+    let out = n.rig.console.output_str();
+    assert!(out.ends_with("ggggggg,...\r\n"), "{out}");
+    assert!(out.len() <= 255 + 32);
+    // A deleted contact shows as its key prefix.
+    let first = some_key(700);
+    assert_eq!(n.one(&key_cmd(CMD_REMOVE_CONTACT, &first)), [RESP_CODE_OK]);
+    let r = cli(&mut n, "get find.allow");
+    assert!(r.starts_with(&std::format!("> {},", hex8(&first))), "{r}");
+}
+
+#[test]
+fn find_stop_event_expiry_and_deadline() {
+    let mut n = Node::new(63);
+    assert_eq!(find_until(&n), 0);
+    assert_eq!(cli(&mut n, "find me 10"), "> on left=10s");
+    let until = find_until(&n);
+    assert_eq!(until & 1, 1);
+    assert_eq!(until, (n.t + 10_000) | 1);
+    assert!(
+        n.role
+            .next_deadline(n.t)
+            .is_some_and(|d| d.wrapping_sub(n.t) <= 10_001)
+    );
+    let mut total = Effects::NONE;
+    n.event(crate::ui::EV_FIND_STOP, &mut total);
+    assert_eq!(find_until(&n), 0);
+
+    // The timeout clears it on the step at the end time.
+    cli(&mut n, "find me 1");
+    n.t += 1001;
+    n.step();
+    assert_eq!(find_until(&n), 0);
+    assert_eq!(cli(&mut n, "get find"), "> off allow=0");
+
+    // A reboot request ends it too.
+    cli(&mut n, "find me 60");
+    assert!(n.rig.link.push_rx(b"\x13reboot"));
+    n.step();
+    assert_eq!(find_until(&n), 0);
+}
+
+#[test]
+fn find_allow_list_is_saved_and_loaded() {
+    big_stack(find_save_load_scenario);
+}
+
+fn find_save_load_scenario() {
+    let mut n = Node::new(64);
+    let k = some_key(900);
+    assert_eq!(n.one(&contact_bytes(k, b"pal", None)), [RESP_CODE_OK]);
+    n.drain();
+    assert!(n.rig.link.push_rx(b"\x42set find.allow pal"));
+    let fx = n.step();
+    assert!(fx.save.contains(SaveMask::FIND));
+    // A refused or unchanged line saves nothing.
+    assert!(n.rig.link.push_rx(b"\x42set find.allow pal"));
+    assert!(!n.step().save.contains(SaveMask::FIND));
+    assert!(n.rig.link.push_rx(b"\x42find me"));
+    assert!(!n.step().save.contains(SaveMask::FIND));
+    block_on(
+        n.role
+            .save(SaveMask::FIND | SaveMask::CONTACTS, &mut n.store),
+    )
+    .expect("save");
+    let file = n
+        .store
+        .get(crate::datastore::paths::COMPANION_FIND_ACL)
+        .expect("file");
+    assert_eq!(&file[..5], b"EMF1\x01");
+    assert_eq!(&file[5..], &k[..8]);
+
+    let store = core::mem::take(&mut n.store);
+    let mut m = Node::boot_on(64, store, 0).0;
+    m.rig.link.connect();
+    m.step();
+    assert_eq!(cli(&mut m, "get find"), "> off allow=1");
+    assert_eq!(cli(&mut m, "get find.allow"), "> pal");
+
+    // A damaged file loads as an empty list.
+    let mut store = core::mem::take(&mut m.store);
+    block_on(crate::storage::Storage::write_atomic(
+        &mut store,
+        crate::datastore::paths::COMPANION_FIND_ACL,
+        &mut crate::storage::SliceSource::new(b"EMF1\x02short"),
+    ))
+    .expect("write");
+    let mut m = Node::boot_on(64, store, 0).0;
+    m.rig.link.connect();
+    m.step();
+    assert_eq!(cli(&mut m, "get find"), "> off allow=0");
 }
