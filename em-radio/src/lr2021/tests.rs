@@ -1289,6 +1289,104 @@ fn cad_free_busy_and_timeout() {
     assert!(f.borrow().log.is_empty());
 }
 
+// --- CAD then TX ---------------------------------------------------------
+
+#[test]
+fn cad_then_tx_clear_starts_tx() {
+    let f = Fake::lr2021();
+    let mut d = ready(&f);
+    let p = cad_params_for(&modem());
+    let frame = [0x11u8, 0x00, 1, 2, 3];
+    f.borrow_mut().cad_result = Some(false);
+    // Bytes of a stale frame left in the FIFO must not go out.
+    f.borrow_mut().tx_fifo.extend_from_slice(&[0xEE; 4]);
+    assert_eq!(block_on(d.cad_then_tx(&p, &frame)), Ok(CadTx::Started));
+    assert_eq!(d.mode(), Mode::Tx);
+    assert_eq!(f.borrow().tx_fifo, frame);
+    assert_eq!(f.borrow().count(SET_TX), 0);
+
+    let ops = f.borrow().ops();
+    let clear = ops.iter().position(|&o| o == CLEAR_TX_FIFO).unwrap();
+    let write = ops.iter().position(|&o| o == WRITE_TX_FIFO).unwrap();
+    let cadp = ops.iter().position(|&o| o == SET_LORA_CAD_PARAMS).unwrap();
+    let cad = ops.iter().position(|&o| o == SET_LORA_CAD).unwrap();
+    assert!(clear < write && write < cadp && cadp < cad);
+    assert_eq!(f.borrow().count(SET_LORA_CAD_PARAMS), 1);
+
+    // Exit mode TX; timeout = (airtime + 25% + 50 ms) * 32 000 periods.
+    let air = airtime_ms(&modem(), frame.len());
+    let steps = (u64::from(air + air / 4) + 50) * 32_000;
+    let [.., t2, t1, t0] = steps.to_be_bytes();
+    assert_eq!(
+        f.borrow().find(SET_LORA_CAD_PARAMS).unwrap(),
+        [0x02, 0x27, 0x04, 0x08, 0x10, t2, t1, t0, 54]
+    );
+    assert_ne!((t2, t1, t0), (0, 0, 0));
+}
+
+#[test]
+fn cad_then_tx_busy_returns_to_standby() {
+    let f = Fake::lr2021();
+    let mut d = ready(&f);
+    let p = cad_params_for(&modem());
+    f.borrow_mut().cad_result = Some(true);
+    assert_eq!(block_on(d.cad_then_tx(&p, &[1, 2, 3])), Ok(CadTx::Busy));
+    assert_eq!(d.mode(), Mode::Standby);
+    assert_eq!(f.borrow().count(SET_TX), 0);
+}
+
+#[test]
+fn cad_then_tx_no_cad_done_times_out_to_standby() {
+    let f = Fake::lr2021();
+    let mut d = ready(&f);
+    let p = cad_params_for(&modem());
+    f.borrow_mut().cad_result = None;
+    assert_eq!(
+        block_on(d.cad_then_tx(&p, &[1, 2, 3])),
+        Err(Error::CadTimeout)
+    );
+    assert_eq!(f.borrow().cmds().last().unwrap(), &[0x01, 0x28, 0x00]);
+    assert_eq!(d.mode(), Mode::Standby);
+}
+
+#[test]
+fn cad_then_tx_over_the_ceiling_is_unsupported_without_spi() {
+    let f = Fake::lr2021();
+    let mut d = initialised(&f);
+    let slow = ModemConfig {
+        sf: 12,
+        bw_hz: 31_250,
+        cr: 8,
+        preamble_len: 16,
+        ..modem()
+    };
+    block_on(d.configure(&slow)).unwrap();
+    f.borrow_mut().log.clear();
+    let p = cad_params_for(&slow);
+    assert_eq!(
+        block_on(d.cad_then_tx(&p, &[0u8; 255])),
+        Ok(CadTx::Unsupported)
+    );
+    assert!(f.borrow().log.is_empty());
+}
+
+#[test]
+fn cad_then_tx_rejections_send_nothing() {
+    let f = Fake::lr2021();
+    let mut d = ready(&f);
+    let p = cad_params_for(&modem());
+    assert_eq!(
+        block_on(d.cad_then_tx(&CadParams { symbols: 3, ..p }, &[1])),
+        Err(Error::InvalidConfig(ConfigError::CadSymbols))
+    );
+    assert!(f.borrow().log.is_empty());
+    assert_eq!(
+        block_on(d.cad_then_tx(&p, &[])),
+        Err(Error::InvalidLength(0))
+    );
+    assert_eq!(f.borrow().count(SET_LORA_CAD), 0);
+}
+
 // --- TX ----------------------------------------------------------------
 
 /// A packet left in the Tx FIFO (a Tx timeout or an abort) is never sent in

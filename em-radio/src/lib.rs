@@ -36,6 +36,6 @@ pub use port::{
 pub use service::{RadioService, radio_split};
 pub use timing::time_on_air_ms;
 pub use types::{
-    CadParams, CadProbe, ChipCaps, ChipInfo, DcWindow, Irq, LoraChipKind, LoraHwCaps, ModemConfig,
-    RxMeta, Tcxo,
+    CadParams, CadProbe, CadTx, ChipCaps, ChipInfo, DcWindow, Irq, LoraChipKind, LoraHwCaps,
+    ModemConfig, RxMeta, Tcxo,
 };

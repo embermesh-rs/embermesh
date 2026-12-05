@@ -34,7 +34,7 @@ use embedded_hal_async::spi::{Operation, SpiDevice};
 use crate::chip::LoRaChip;
 use crate::timing::cad_timeout_ms;
 use crate::types::{
-    CadParams, ChipCaps, ChipInfo, Irq, LoraChipKind, LoraHwCaps, ModemConfig, RxMeta,
+    CadParams, CadTx, ChipCaps, ChipInfo, Irq, LoraChipKind, LoraHwCaps, ModemConfig, RxMeta,
 };
 use regs::*;
 pub use tables::{
@@ -521,6 +521,33 @@ where
 
     // --- chip operations -------------------------------------------------
 
+    /// The TX staging shared by both TX paths: standby, clear errors and
+    /// IRQs, the TX modem programme, packet length, then clear and write the
+    /// Tx FIFO. Sends nothing.
+    async fn stage_tx(&mut self, cfg: &ModemConfig, data: &[u8]) -> Res<(), SPI::Error> {
+        let len = match u8::try_from(data.len()) {
+            Ok(n) if n > 0 => n,
+            _ => return Err(Error::InvalidLength(data.len())),
+        };
+        self.standby_rc().await?;
+        self.clear_errors().await?;
+        self.clear_irq_raw(IRQ_ALL).await?;
+        self.apply_modem(cfg, true).await?;
+        self.set_packet_params(cfg.preamble_len, len).await?;
+        // The Tx FIFO appends and Tx reads from its head: bytes a Tx timeout
+        // or an abort left unsent would go out in place of this packet.
+        // Cleared before every write (ZephCore 1.18.3).
+        self.command(CLEAR_TX_FIFO, &[]).await?;
+        self.ready().await?;
+        self.spi
+            .transaction(&mut [
+                Operation::Write(&WRITE_TX_FIFO.to_be_bytes()),
+                Operation::Write(data),
+            ])
+            .await
+            .map_err(Error::Spi)
+    }
+
     async fn standby_rc(&mut self) -> Res<(), SPI::Error> {
         self.command(SET_STANDBY, &[STANDBY_RC]).await?;
         self.mode = Mode::Standby;
@@ -967,27 +994,7 @@ where
     /// +500 ms (at least 5 s).
     async fn start_tx(&mut self, data: &[u8]) -> Result<(), Self::Error> {
         let (_, cfg) = self.ensure_configured()?;
-        let len = match u8::try_from(data.len()) {
-            Ok(n) if n > 0 => n,
-            _ => return Err(Error::InvalidLength(data.len())),
-        };
-        self.standby_rc().await?;
-        self.clear_errors().await?;
-        self.clear_irq_raw(IRQ_ALL).await?;
-        self.apply_modem(&cfg, true).await?;
-        self.set_packet_params(cfg.preamble_len, len).await?;
-        // The Tx FIFO appends and Tx reads from its head: bytes a Tx timeout
-        // or an abort left unsent would go out in place of this packet.
-        // Cleared before every write (ZephCore 1.18.3).
-        self.command(CLEAR_TX_FIFO, &[]).await?;
-        self.ready().await?;
-        self.spi
-            .transaction(&mut [
-                Operation::Write(&WRITE_TX_FIFO.to_be_bytes()),
-                Operation::Write(data),
-            ])
-            .await
-            .map_err(Error::Spi)?;
+        self.stage_tx(&cfg, data).await?;
         self.clear_errors().await?;
         self.clear_irq_raw(IRQ_ALL).await?;
         self.last_irq = Irq::empty();
@@ -995,6 +1002,59 @@ where
         self.command(SET_TX, &[t2, t1, t0]).await?;
         self.mode = Mode::Tx;
         Ok(())
+    }
+
+    /// Chip-side CAD then TX (ZephCore `lr20xx_lora_send_async` CAD-to-TX
+    /// path): stage the frame, arm CAD with exit mode TX and a timeout of
+    /// airtime +25% +50 ms, then wait for CAD_DONE. Clear: the chip is
+    /// already transmitting. Detected: it fell back to STDBY_RC.
+    async fn cad_then_tx(&mut self, p: &CadParams, data: &[u8]) -> Result<CadTx, Self::Error> {
+        let (_, cfg) = self.ensure_configured()?;
+        if ![1, 2, 4, 8, 16].contains(&p.symbols) {
+            return Err(Error::InvalidConfig(ConfigError::CadSymbols));
+        }
+        let air = airtime_ms(&cfg, data.len());
+        let tx_ms = u64::from(air) + u64::from(air / 4) + CAD_LBT_TX_MARGIN_MS;
+        let steps = tx_ms * CAD_LBT_STEPS_PER_MS;
+        if steps > CAD_LBT_MAX_STEPS {
+            return Ok(CadTx::Unsupported);
+        }
+        let peak = if p.det_peak == 0 {
+            cad_det_peak(cfg.sf, p.symbols)
+        } else {
+            p.det_peak
+        };
+        let timeout = cad_timeout_ms(cfg.sf, cfg.bw_hz, p.symbols);
+        self.stage_tx(&cfg, data).await?;
+        // `steps` fits 24 bits (checked above).
+        let [.., t2, t1, t0] = steps.to_be_bytes();
+        self.command(
+            SET_LORA_CAD_PARAMS,
+            &[p.symbols, CAD_PNR_DELTA, CAD_EXIT_TX, t2, t1, t0, peak],
+        )
+        .await?;
+        self.clear_irq_raw(IRQ_ALL).await?;
+        self.command(SET_LORA_CAD, &[]).await?;
+        self.mode = Mode::Cad;
+
+        for _ in 0..3 {
+            match select(self.irq.wait_for_high(), self.delay.delay_ms(timeout)).await {
+                Either::First(r) => r.map_err(|_| Error::Pin)?,
+                Either::Second(()) => break,
+            }
+            let irq = self.take_irq().await?;
+            if irq.contains(Irq::CAD_DONE) {
+                if irq.contains(Irq::CAD_DETECTED) {
+                    self.mode = Mode::Standby;
+                    return Ok(CadTx::Busy);
+                }
+                self.mode = Mode::Tx;
+                self.last_irq = Irq::empty();
+                return Ok(CadTx::Started);
+            }
+        }
+        self.standby_rc().await?;
+        Err(Error::CadTimeout)
     }
 
     async fn standby(&mut self) -> Result<(), Self::Error> {

@@ -22,7 +22,7 @@ use crate::cad::CadConfig;
 use crate::port::{NOISE_FLOOR_INTERVAL_MS, RadioWake};
 use crate::timing::preamble_len_for_sf;
 use crate::timing::{dc_window, max_payload_ms};
-use crate::types::{CadProbe, ChipCaps, ChipInfo, DcWindow, LoraChipKind};
+use crate::types::{CadProbe, CadTx, ChipCaps, ChipInfo, DcWindow, LoraChipKind};
 
 /// The mock clock is global: tests that run the service take this lock.
 static CLOCK: Mutex<()> = Mutex::new(());
@@ -64,6 +64,8 @@ struct State {
     start_tx_ok: bool,
     frames: VecDeque<Result<(Vec<u8>, RxMeta), FakeErr>>,
     cad: VecDeque<Result<bool, FakeErr>>,
+    /// Answers of `cad_then_tx`; empty answers `Unsupported`.
+    cad_tx: VecDeque<Result<CadTx, FakeErr>>,
     rssi: i16,
     configured: Option<ModemConfig>,
     calls: Vec<&'static str>,
@@ -106,6 +108,7 @@ impl Default for State {
             start_tx_ok: true,
             frames: VecDeque::new(),
             cad: VecDeque::new(),
+            cad_tx: VecDeque::new(),
             rssi: -110,
             configured: None,
             calls: Vec::new(),
@@ -291,6 +294,23 @@ impl LoRaChip for Fake {
         st.cad_log.push(*p);
         st.mode = Mode::Standby;
         st.cad.pop_front().unwrap_or(Ok(false))
+    }
+    async fn cad_then_tx(&mut self, p: &CadParams, data: &[u8]) -> Result<CadTx, FakeErr> {
+        let mut st = self.st();
+        st.calls.push("cad_then_tx");
+        let r = st.cad_tx.pop_front().unwrap_or(Ok(CadTx::Unsupported));
+        if !matches!(r, Ok(CadTx::Unsupported)) {
+            st.cad_log.push(*p);
+        }
+        match r {
+            Ok(CadTx::Started) => {
+                st.tx_log.push(data.to_vec());
+                st.irq = Irq::empty();
+                st.mode = Mode::Tx;
+            }
+            _ => st.mode = Mode::Standby,
+        }
+        r
     }
     async fn start_tx(&mut self, data: &[u8]) -> Result<(), FakeErr> {
         let mut st = self.st();
@@ -651,6 +671,103 @@ fn lbt_cad_error_refuses() {
 }
 
 #[test]
+fn chip_cad_then_tx_started_sends() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig_with(|s| s.cad_tx.push_back(Ok(CadTx::Started)));
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        port.start_send_raw(&[1, 2, 3]).unwrap();
+        until("tx", || fake.mode() == Mode::Tx).await;
+        fake.raise(Irq::TX_DONE);
+        until("tx end", || !port.is_tx_active()).await;
+        assert!(matches!(
+            port.take_send_outcome(),
+            Some(TxOutcome::Sent { .. })
+        ));
+    });
+    assert_eq!(fake.st().tx_log, [std::vec![1, 2, 3]]);
+    assert_eq!(fake.count("cad_then_tx"), 1);
+    assert_eq!(fake.count("cad"), 0);
+    assert_eq!(fake.count("start_tx"), 0);
+    assert_eq!(port.stats().sent, 1);
+    let cad = port.control().cad_status();
+    assert_eq!((cad.runs, cad.busy, cad.errors), (1, 0, 0));
+}
+
+#[test]
+fn chip_cad_then_tx_started_chip_timeout_fails() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig_with(|s| s.cad_tx.push_back(Ok(CadTx::Started)));
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        port.start_send_raw(&[1, 2, 3]).unwrap();
+        until("tx", || fake.mode() == Mode::Tx).await;
+        fake.raise(Irq::TIMEOUT);
+        until("tx end", || !port.is_tx_active()).await;
+        assert_eq!(port.take_send_outcome(), Some(TxOutcome::Failed));
+    });
+    assert_eq!(port.stats().sent, 0);
+}
+
+#[test]
+fn chip_cad_then_tx_busy_refuses() {
+    let _c = clock();
+    let (fake, port) = lbt_refused(|s| s.cad_tx.push_back(Ok(CadTx::Busy)));
+    assert_eq!(fake.count("cad_then_tx"), 1);
+    assert_eq!(fake.count("cad"), 0);
+    assert_eq!(fake.count("start_tx"), 0);
+    let cad = port.control().cad_status();
+    assert_eq!((cad.runs, cad.busy, cad.errors), (1, 1, 0));
+}
+
+#[test]
+fn chip_cad_then_tx_error_refuses() {
+    let _c = clock();
+    let (fake, port) = lbt_refused(|s| s.cad_tx.push_back(Err(FakeErr)));
+    assert_eq!(fake.count("cad"), 0);
+    let cad = port.control().cad_status();
+    assert_eq!((cad.runs, cad.busy, cad.errors), (1, 0, 1));
+}
+
+#[test]
+fn chip_cad_then_tx_unsupported_uses_the_host_path() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig_with(|s| s.cad_tx.push_back(Ok(CadTx::Unsupported)));
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        port.start_send_raw(&[1, 2, 3]).unwrap();
+        until("tx", || fake.mode() == Mode::Tx).await;
+        fake.raise(Irq::TX_DONE);
+        until("tx end", || !port.is_tx_active()).await;
+        assert!(matches!(
+            port.take_send_outcome(),
+            Some(TxOutcome::Sent { .. })
+        ));
+    });
+    assert_eq!(fake.count("cad_then_tx"), 1);
+    assert_eq!(fake.count("cad"), 1);
+    assert_eq!(fake.count("start_tx"), 1);
+    assert_eq!(port.stats().sent, 1);
+    let cad = port.control().cad_status();
+    assert_eq!((cad.runs, cad.busy, cad.errors), (1, 0, 0));
+}
+
+#[test]
 fn start_tx_error_refuses() {
     let _c = clock();
     let (fake, _) = lbt_refused(|s| s.start_tx_ok = false);
@@ -706,6 +823,7 @@ fn header_valid_gate_refuses_tx_before_cad() {
         assert_eq!(port.recv_raw(&mut buf).map(|m| m.len), Some(12));
     });
     assert_eq!(fake.count("cad"), 0);
+    assert_eq!(fake.count("cad_then_tx"), 0);
     assert_eq!(fake.mode(), Mode::Rx);
 }
 

@@ -1,7 +1,7 @@
 //! The async LoRa chip interface every driver implements.
 
 use crate::types::{
-    CadParams, CadProbe, ChipCaps, ChipInfo, DcWindow, Irq, LoraHwCaps, ModemConfig, RxMeta,
+    CadParams, CadProbe, CadTx, ChipCaps, ChipInfo, DcWindow, Irq, LoraHwCaps, ModemConfig, RxMeta,
 };
 
 /// Async LoRa transceiver.
@@ -113,6 +113,15 @@ pub trait LoRaChip {
         _rx_timeout_ms: u32,
     ) -> Result<CadProbe, Self::Error> {
         Ok(CadProbe::Unsupported)
+    }
+
+    /// Chip-side listen-before-talk: CAD, then transmit `data` if the channel
+    /// is clear. [`CadTx::Started`] means the chip is transmitting (TX_DONE or
+    /// TIMEOUT follows); [`CadTx::Busy`] leaves it in standby;
+    /// [`CadTx::Unsupported`] means nothing was sent and the caller uses CAD
+    /// then [`start_tx`](Self::start_tx).
+    async fn cad_then_tx(&mut self, _p: &CadParams, _data: &[u8]) -> Result<CadTx, Self::Error> {
+        Ok(CadTx::Unsupported)
     }
 
     /// Times the driver healed itself out of a knocked duty cycle (diagnostics).
