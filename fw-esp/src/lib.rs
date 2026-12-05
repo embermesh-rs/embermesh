@@ -377,7 +377,9 @@ pub fn early_init<B: BoardDef>(kind: RoleKind, internal_heap: impl FnOnce()) -> 
         default_level(kind)
     };
     em_app::log::init_logger(&LOG, level);
-    info!(
+    // WARN, not INFO: the images built with `warn-logs` keep it, so every boot shows on the
+    // console with the version (operators and soak monitors count boots by it).
+    warn!(
         "{FIRMWARE_VERSION} ({BUILD_DATE}) {} on {}",
         role_label(kind),
         B::SPEC.manufacturer
@@ -875,7 +877,8 @@ where
         Timer::after_millis(500).await;
         panic!("fault test");
     }
-    info!("reset: {}", reset_text(&reset).as_str());
+    // WARN for the same reason as the boot line: why the node restarted is field diagnostics.
+    warn!("reset: {}", reset_text(&reset).as_str());
     info!(
         "heap: {} bytes free, {} used",
         esp_alloc::HEAP.free(),

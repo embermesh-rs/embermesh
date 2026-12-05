@@ -216,8 +216,15 @@ esp32s3 = [
 stack-logs = ["trouble-host/log"]
 # Compiles out every log record in release builds (companion images, as on nRF).
 quiet-logs = ["log/release_max_level_off"]
-# Compiles out DEBUG and TRACE records in release builds (server and KISS images, as on nRF).
+# Compiles out DEBUG and TRACE records in release builds (the ESP32-S3 sensor; on nRF the server
+# and KISS images too).
 info-logs = ["log/release_max_level_info"]
+# Compiles out INFO, DEBUG and TRACE records in release builds: the repeater, room server, uplink,
+# bridge, observer and KISS images (about 7.5 KiB smaller than with `info-logs` on the repeater, 9 KiB on
+# the uplink and observer images). The console keeps warnings and errors, plus the boot line
+# (version, role, board), the reset reason and the OTA activation, which are logged at WARN for
+# this. Do not combine with `info-logs` or `quiet-logs` (`log` takes one level).
+warn-logs = ["log/release_max_level_warn"]
 # Full logs in a release image (do not combine with `quiet-logs`).
 verbose-logs = []
 # Dev builds only: log the heap, the dropped USB chunks and the dropped log lines every 60 s. A

@@ -574,6 +574,12 @@ Steps: [flashing.md](flashing.md#nrf52840-backup-restore-and-recover) and
 ## Power and reliability
 
 - A 30-second hardware watchdog restarts a hung node.
+- **ESP32-S3 console log: warnings and errors only** on the repeater, room server, their uplink
+  and bridge images, the observer and the KISS modem (the sensor keeps INFO; the companion logs nothing).
+  Each boot still prints the version line (`WARN fw_esp: EmberMesh v...`) and the reset reason
+  (`WARN fw_esp: reset: ...`), and an installed OTA update prints `ota: upload complete and
+  activated`. Connection progress (WiFi joins, broker connects, SNTP) is not logged: read it with
+  `get uplink.status` or `get wifi.status` / `get mqtt.status`. CLI replies are unchanged.
 - After two failed boots in a row, the node stays in a fault console (`reboot`, `dfu`, `erase`)
   instead of boot-looping. On the nRF54L15, `dfu` replies that it needs SWD.
 - Radio sleep holds the radio in reset until the next probe. System OFF powers the board's own

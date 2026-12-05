@@ -432,8 +432,9 @@ const ESP_COMPANION_TARGET: u32 = 1150;
 /// about 380 KiB, the OTA slot writer, the package and image-key checks and the hotspot's session
 /// key about 18 KiB. ZephCore's XIAO ESP32-S3 repeater with WiFi OTA is about 778 KiB. Lowered
 /// from 872 to 838 KiB with opt-level "z" for most crates: measured 830 to 834 KiB, from 841 to
-/// 843 KiB.
-const ESP_OTA_TARGET: u32 = 838;
+/// 843 KiB. Lowered from 838 to 830 KiB with the WARN log level (`warn-logs`): measured 823 to
+/// 826 KiB.
+const ESP_OTA_TARGET: u32 = 830;
 /// Warn target (KiB) of the ESP32-S3 `*-uplink` repeater and room server: 1355 to 1356 KiB with
 /// the broker uplink (feature `wifi`, which includes WiFi OTA), up from 866 to 868 KiB with WiFi
 /// OTA alone. The WiFi station with DHCP and DNS, MbedTLS, the MQTT and WebSocket clients, the
@@ -446,11 +447,13 @@ const ESP_OTA_TARGET: u32 = 838;
 /// (`tls-min`, 245 KiB smaller than the prebuilt `tls`): measured 1126 to 1129 KiB. Lowered from
 /// 1133 to 1112 KiB with opt-level "z" for most crates: measured 1106 to 1109 KiB. Lowered from
 /// 1112 to 1094 KiB without the OTA hotspot (the images update over their station): measured 1087
-/// to 1090 KiB.
-const ESP_UPLINK_TARGET: u32 = 1094;
+/// to 1090 KiB. Lowered from 1094 to 1085 KiB with the WARN log level (`warn-logs`): measured
+/// 1078 to 1081 KiB.
+const ESP_UPLINK_TARGET: u32 = 1085;
 /// Warn target (KiB) of the ESP32-S3 sensor and KISS modem (no WiFi): 291 to 414 KiB, the OTA
 /// boot check and confirmation (linked into every image) included. Lowered from 436 to 418 KiB
-/// with opt-level "z" for most crates (the sensor was 421 KiB).
+/// with opt-level "z" for most crates (the sensor was 421 KiB). The KISS modem builds with the
+/// WARN log level (288 KiB); the sensor keeps INFO (413 KiB), which this target is set by.
 const ESP_TARGET: u32 = 418;
 /// Warn target (KiB) of the ESP32-S3 observers: 1004 KiB (XIAO and RAK3112; they were 1266 KiB
 /// before the from-C MbedTLS profile, `tls-min`, and the removal of the OTA hotspot, which the
@@ -459,7 +462,8 @@ const ESP_TARGET: u32 = 418;
 /// WebSocket client and the signed auth tokens; the role static is all zero and in `.bss`. The WiFi
 /// driver blobs, the TCP/IP stack and MbedTLS dominate them. ZephCore ships no XIAO ESP32-S3
 /// observer. Lowered from 1008 to 994 KiB with opt-level "z" for most crates: measured 990 KiB.
-const ESP_OBSERVER_TARGET: u32 = 994;
+/// Lowered from 994 to 986 KiB with the WARN log level (`warn-logs`): measured 982 KiB.
+const ESP_OBSERVER_TARGET: u32 = 986;
 /// Whether the observer images go into the release assets. They passed the hardware tests and a
 /// 24 h soak (the XIAO one; the RAK3112 observer stays dev and test only).
 const OBSERVER_RELEASED: bool = true;
