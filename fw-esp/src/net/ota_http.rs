@@ -7,9 +7,11 @@
 //! - `POST /upload` takes the raw `.ota` package as the body. Refused before any body byte is
 //!   read: any `Transfer-Encoding` (501), no `Content-Length` (411), a length shorter than the
 //!   package header (400) or longer than the header plus the inactive slot (413), another upload
-//!   in progress (409). Then the 160-byte package header is checked
-//!   (`chip::ota::check_package_header`: board, role, lengths, signature) before a session
-//!   begins and anything is erased; the body is streamed into the session, the image is read
+//!   in progress (409). Then the 160-byte package header must arrive within
+//!   [`HEADER_TIMEOUT_S`] and is checked (`chip::ota::check_package_header`: board, role,
+//!   lengths, signature) before the upload claims the server (409 if another one did first), a
+//!   session begins and anything is erased. So a client that never sends a valid header holds
+//!   no upload slot and blocks nobody; the body is streamed into the session, the image is read
 //!   back and hashed, and only then activated. The reply is `200 OK` and the node reboots
 //!   into the new image 2 s later, or `400`/`500` `FAIL: <reason>` with the session aborted
 //!   (the old image stays); `503` when memory or the OTA window runs out. After an activation
@@ -117,8 +119,24 @@ pub const fn upload_budget_s(image_len: u32) -> u32 {
 }
 /// A connection that sends nothing for this long is dropped.
 pub const SOCKET_TIMEOUT_S: u64 = 15;
-/// The request head must be complete within this long after the connection opened.
+/// The request head must be complete within this long after the connection opened (one
+/// deadline for the whole head, not per read).
 pub const HEAD_TIMEOUT_S: u64 = 10;
+/// The 160-byte package header must be complete within this long after the head: one deadline
+/// for all of it, not per read, and much shorter than the upload's budget, so a client that
+/// trickles bytes cannot hold an upload slot.
+pub const HEADER_TIMEOUT_S: u32 = 10;
+
+/// The deadline of the package-header read, seconds after the head: [`HEADER_TIMEOUT_S`], or
+/// the upload's whole budget for `content_len` if that were shorter.
+pub const fn header_deadline_s(content_len: u32) -> u32 {
+    let budget = upload_budget_s(content_len);
+    if budget < HEADER_TIMEOUT_S {
+        budget
+    } else {
+        HEADER_TIMEOUT_S
+    }
+}
 /// The delay between the `200 OK` of a good upload and the reboot into the new image.
 pub const REBOOT_DELAY_MS: u64 = 2_000;
 /// The listening TCP port.
@@ -267,8 +285,8 @@ mod hw {
 
     use super::{
         DRAIN_S, HEAD_TIMEOUT_S, HTTP_PORT, IDLE_WINDOW_S, OTA_LIMIT_S, PACKAGE_HEADER,
-        PROGRESS_BYTES, REBOOT_DELAY_MS, Route, SOCKET_TIMEOUT_S, WindowEnd, page, route,
-        split_upload, upload_budget_s, window_end,
+        PROGRESS_BYTES, REBOOT_DELAY_MS, Route, SOCKET_TIMEOUT_S, WindowEnd, header_deadline_s,
+        page, route, split_upload, upload_budget_s, window_end,
     };
     use crate::chip::flash;
     use crate::chip::ota::{self, OtaError, OtaSession};
@@ -703,13 +721,10 @@ mod hw {
                 false
             }
             Route::Upload { content_len } => {
-                if UPLOADING.swap(true, Ordering::AcqRel) {
-                    reply_text(sock, 409, "FAIL: another upload is in progress").await;
-                    return false;
-                }
+                // `upload` claims the server (`UPLOADING`) only once the package header has
+                // passed its check, and gives it back however it ends.
                 let mut unread = 0;
                 let r = upload(sock, &mut buf, head_len, n, content_len, &mut unread).await;
-                UPLOADING.store(false, Ordering::Release);
                 match r {
                     Ok(()) => {
                         reply_text(sock, 200, "OK").await;
@@ -788,6 +803,23 @@ mod hw {
                 Fail::Ota(_) | Fail::Closed => 400,
             };
             (status, Reason(self))
+        }
+    }
+
+    /// The claim on the server for one upload past its header check: at most one at a time.
+    /// Dropping it (however the upload ends) gives the server back.
+    struct UploadClaim;
+
+    impl UploadClaim {
+        /// Claims the server, or `None` while another upload holds it.
+        fn take() -> Option<Self> {
+            (!UPLOADING.swap(true, Ordering::AcqRel)).then_some(Self)
+        }
+    }
+
+    impl Drop for UploadClaim {
+        fn drop(&mut self) {
+            UPLOADING.store(false, Ordering::Release);
         }
     }
 
@@ -946,8 +978,10 @@ mod hw {
     }
 
     /// Takes one upload: `buf[head_len..n]` holds the first body bytes already read, and the
-    /// body is `content_len` bytes in all. Nothing past `content_len` is read. The whole upload
-    /// must finish within [`upload_budget_s`]; the window closing aborts it.
+    /// body is `content_len` bytes in all. Nothing past `content_len` is read. The package header
+    /// must arrive within [`header_deadline_s`]; once it has passed its check the upload claims
+    /// the server ([`UploadClaim`], else 409), and the whole upload must finish within
+    /// [`upload_budget_s`]. The window closing aborts it.
     async fn upload(
         sock: &mut TcpSocket<'_>,
         buf: &mut [u8; MAX_HEAD],
@@ -957,8 +991,10 @@ mod hw {
         unread: &mut usize,
     ) -> Result<(), Fail> {
         let started = Instant::now();
-        // The budget for the header, from the largest image this request could carry.
-        let mut deadline = started + Duration::from_secs(u64::from(upload_budget_s(content_len)));
+        // The header has its own short deadline: a slow or silent client must not keep the
+        // request alive for the whole budget of the length it declared.
+        let header_deadline =
+            started + Duration::from_secs(u64::from(header_deadline_s(content_len)));
         let split = split_upload(head_len, n, content_len);
         *unread = split.header_missing + split.remaining;
         // The package header.
@@ -967,12 +1003,15 @@ mod hw {
         raw[..first].copy_from_slice(&buf[split.header.clone()]);
         let mut got = first;
         while got < HEADER_LEN {
-            let k = read_some(sock, &mut raw[got..], deadline).await?;
+            let k = read_some(sock, &mut raw[got..], header_deadline).await?;
             got += k;
             *unread -= k;
         }
         let h = ota::check_package_header(&raw, content_len)?;
-        deadline = started + Duration::from_secs(u64::from(upload_budget_s(h.image_len)));
+        // Only a request with a valid, signed header holds the server; the slot writer's own
+        // session guard stays behind it.
+        let _claim = UploadClaim::take().ok_or(Fail::Ota(OtaError::Busy))?;
+        let deadline = started + Duration::from_secs(u64::from(upload_budget_s(h.image_len)));
         info!("ota: upload of {} image bytes accepted", h.image_len);
         // Small: the sector buffer is the slot writer's static one (busy: 503).
         let mut session = OtaSession::begin(h.image_len)?;
@@ -1188,6 +1227,25 @@ mod tests {
         );
         // Even the largest budget ends well inside the window's limit.
         assert!(upload_budget_s(0x7C_6000 + PACKAGE_HEADER) < OTA_LIMIT_S);
+    }
+
+    /// The package header has a short deadline of its own, whatever length the request
+    /// declares: a huge `Content-Length` must not buy a trickling client the whole budget.
+    #[test]
+    fn the_header_deadline_does_not_grow_with_the_declared_length() {
+        for len in [
+            PACKAGE_HEADER,
+            PACKAGE_HEADER + 1,
+            0x1B_C000,
+            0x7C_6000 + PACKAGE_HEADER,
+            u32::MAX,
+        ] {
+            assert_eq!(header_deadline_s(len), HEADER_TIMEOUT_S, "{len}");
+            assert!(header_deadline_s(len) <= upload_budget_s(len), "{len}");
+        }
+        // Shorter than one silent read may last, and than the time a real upload is allowed.
+        assert!(u64::from(HEADER_TIMEOUT_S) < SOCKET_TIMEOUT_S);
+        assert!(HEADER_TIMEOUT_S < UPLOAD_SLACK_S);
     }
 
     fn split(head: usize, n: usize, len: u32) -> UploadSplit {
