@@ -795,7 +795,7 @@ where
         boot::reboot();
     }
     // The OTA mode: the hotspot instead of BLE, on the roles that have it in this image.
-    let ota_mode = if ota_mode && !(cfg!(feature = "ota") && board::ota_ap_role(kind)) {
+    let ota_mode = if ota_mode && !(cfg!(feature = "ota-ap") && board::ota_ap_role(kind)) {
         warn!("boot: OTA mode requested, but this image has no OTA hotspot; booting normally");
         false
     } else {
@@ -981,9 +981,12 @@ where
     #[cfg(feature = "coex-spike")]
     spike::heap_log("ble started");
     // (10) The OTA hotspot in the OTA mode. On a failure the node reboots to normal operation.
-    #[cfg(any(not(feature = "ota"), feature = "coex-spike-sta-ota"))]
+    #[cfg(any(not(feature = "ota-ap"), feature = "coex-spike-sta-ota"))]
     let _ = ota_key_seed;
-    #[cfg(all(feature = "ota", not(feature = "coex-spike-sta-ota")))]
+    // No hotspot code (the observer): the station gets the peripheral, as with `ota_mode` false.
+    #[cfg(all(feature = "wifi-station", not(feature = "ota-ap")))]
+    let wifi = Some(wifi);
+    #[cfg(all(feature = "ota-ap", not(feature = "coex-spike-sta-ota")))]
     let wifi = if ota_mode {
         start_ota_ap(
             spawner,
@@ -1085,7 +1088,7 @@ fn page_names(spec: &BoardSpec, kind: RoleKind) -> net::ota_http::PageNames {
 /// lost: it never falls back to an open hotspot), the node reboots to normal operation as soon
 /// as the mesh loop runs: without the upload page nothing else would end the OTA mode, and the
 /// companion would stay without BLE. The key is never logged.
-#[cfg(all(feature = "ota", not(feature = "coex-spike-sta-ota")))]
+#[cfg(all(feature = "ota-ap", not(feature = "coex-spike-sta-ota")))]
 fn start_ota_ap(
     spawner: Spawner,
     wifi: esp_hal::peripherals::WIFI<'static>,
@@ -1167,10 +1170,10 @@ pub fn tls_limit() -> usize {
 /// TLS, one MQTT session per enabled slot up to [`broker_limit`], the clock task and, on the
 /// observer, the upload page (closed until `start ota`). The repeater and room server take
 /// updates through their hotspot (a reboot into the OTA mode), so they get no page on the
-/// station. Logs the outcome; the mesh runs on either way.
+/// station (an image without `ota-ap` has no WiFi OTA on them at all). Logs the outcome; the mesh runs on either way.
 #[cfg(feature = "wifi-station")]
 fn start_net(parts: net::NetParts, spec: &BoardSpec, kind: RoleKind) {
-    let page = (!board::ota_ap_role(kind)).then(|| page_names(spec, kind));
+    let page = board::ota_sta_role(kind).then(|| page_names(spec, kind));
     match net::start(parts, page) {
         Ok(()) => info!(
             "net: thread started, {} broker slot(s) ({} TLS), heap {} bytes free ({} internal)",

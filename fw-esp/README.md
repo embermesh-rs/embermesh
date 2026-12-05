@@ -42,6 +42,10 @@ espup install --targets esp32s3 --toolchain-version 1.97.0.0   # the `esp` rustu
 . ~/export-esp.sh                            # LIBCLANG_PATH and the Xtensa GCC on PATH
 ```
 
+The images with the broker uplink (`wifi`: the observer and the `*-uplink` ones) compile MbedTLS
+from C with that GCC, so `cmake` and `make` must be installed too; the `libclang` for bindgen is
+the one `export-esp.sh` points `LIBCLANG_PATH` at.
+
 `cargo xtask` does not need the `. ~/export-esp.sh` line: it reads the file itself, if it is a
 regular file you own that group and others cannot write (`chmod go-w ~/export-esp.sh`). Flashing
 and backup also need `espflash` 4 or newer and `esptool` 5 or newer. See

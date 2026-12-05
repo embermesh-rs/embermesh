@@ -221,17 +221,51 @@ fault-test = []
 bringup-rak3112 = []
 # The WiFi driver and the TCP/IP stack, shared by the OTA hotspot and the observer's station.
 net = ["esp-radio/wifi", "dep:embassy-net"]
-# WiFi OTA updates (`start ota`): the access point, its DHCP server and the upload page on the
-# companion, repeater and room-server images; on the observer, the upload page on its station.
+# WiFi OTA updates (`start ota`): the upload page and the slot writer. The hotspot under it on the
+# companion, repeater and room-server images is `ota-ap`; the observer serves the page on its
+# station. Not for an image by itself (it has no hotspot and no station to serve the page): use
+# `ota-ap` or `wifi`.
 ota = ["net"]
+# The OTA hotspot (access point, DHCP server, the WPA2 session key) for `start ota` on the
+# companion, repeater and room-server images and their uplink variants. The observer has none
+# (its upload page runs on its station), which saves about 19 KiB there.
+ota-ap = ["ota"]
 # The octal PSRAM (8 MB on both boards) as the first heap region, so the broker sessions' TLS
 # state and buffers go there; internal RAM stays for the WiFi driver. A board without PSRAM boots
 # without it (fewer broker slots, see `net::broker_limit`). Part of `wifi`: the images without the
 # uplink have no use for it.
 psram = []
 # The WiFi station, SNTP and TLS on top of `net`, plus `ota`: the images with the broker uplink.
-# MbedTLS is the prebuilt `tls` profile.
-wifi = ["wifi-station", "mbedtls-rs/tls"]
+# MbedTLS is the `tls-min` profile below.
+wifi = ["wifi-station", "tls-min"]
+# The MbedTLS profile of the uplink and observer images, built from C with the Xtensa GCC (needs
+# CMake and libclang too). A TLS 1.2 client with SNI, ECDHE-ECDSA and ECDHE-RSA with AES-GCM,
+# SHA-256 and SHA-384, P-256 and P-384, X.509/PEM parsing and RSA/ECDSA certificate checks.
+# Against the prebuilt `tls` profile (about 245 KiB smaller) it drops all but four cipher suites
+# (ECDHE-ECDSA and ECDHE-RSA with AES-128/256-GCM), TLS 1.3, and RSA-PSS, SHA-1 and P-521
+# certificate chains. mbedtls-rs itself always adds the TLS 1.3 and server code, HKDF, CTR-DRBG,
+# entropy and base64. Not for an image by itself: use `wifi`.
+tls-min = [
+    "mbedtls-rs/use-gcc",
+    "mbedtls-rs/tls-client",
+    "mbedtls-rs/tls-proto-tls12",
+    "mbedtls-rs/tls-sni",
+    "mbedtls-rs/x509-parse",
+    "mbedtls-rs/pem-parse",
+    "mbedtls-rs/pk",
+    "mbedtls-rs/kex-ecdhe-ecdsa",
+    "mbedtls-rs/kex-ecdhe-rsa",
+    "mbedtls-rs/alg-aes",
+    "mbedtls-rs/alg-gcm",
+    "mbedtls-rs/alg-sha256",
+    "mbedtls-rs/alg-sha512",
+    "mbedtls-rs/alg-ecdsa",
+    "mbedtls-rs/alg-ecdh",
+    "mbedtls-rs/alg-ecp",
+    "mbedtls-rs/alg-rsa",
+    "mbedtls-rs/curve-secp256r1",
+    "mbedtls-rs/curve-secp384r1",
+]
 # `wifi` without a choice of MbedTLS profile (the code is gated on this one). Not for an image
 # by itself: `wifi` or a coex-spike TLS profile picks the MbedTLS features. The network runs on
 # its own lower-priority thread (`esp-radio-rtos-driver`'s thread creation).
@@ -254,35 +288,11 @@ net-spike = ["esp-alloc/internal-heap-stats", "dev-stats"]
 # station, SNTP, TLS and MQTT uplink running at the same time (esp-radio's WiFi/BLE
 # coexistence), with per-region heap logging (see `src/spike.rs`). Dev builds only (no
 # EM_OTA_PUBKEY); build it with `fw-esp/tools/coex-spike.sh`.
-coex-spike = ["wifi-station", "esp-radio/coex", "esp-alloc/alloc-hooks"]
-# coex-spike: the MbedTLS profile, exactly one of these two. `tls-full` is the observer's
-# prebuilt `tls` profile. `tls-min` builds MbedTLS from C (with the Xtensa GCC) with only what the
-# uplink needs: a TLS 1.2 client with SNI, ECDHE-ECDSA and ECDHE-RSA with AES-GCM, SHA-256 and
-# SHA-384, P-256 and P-384, X.509/PEM parsing and RSA/ECDSA certificate checks. mbedtls-rs itself
-# always adds the TLS 1.3 and server code, HKDF, CTR-DRBG, entropy and base64.
+coex-spike = ["wifi-station", "ota-ap", "esp-radio/coex", "esp-alloc/alloc-hooks"]
+# coex-spike: the MbedTLS profile, exactly one of these two. `tls-full` is the prebuilt `tls`
+# profile (the former observer profile, for A/B). `tls-min` is the profile of `wifi`.
 coex-spike-tls-full = ["coex-spike", "mbedtls-rs/tls"]
-coex-spike-tls-min = [
-    "coex-spike",
-    "mbedtls-rs/use-gcc",
-    "mbedtls-rs/tls-client",
-    "mbedtls-rs/tls-proto-tls12",
-    "mbedtls-rs/tls-sni",
-    "mbedtls-rs/x509-parse",
-    "mbedtls-rs/pem-parse",
-    "mbedtls-rs/pk",
-    "mbedtls-rs/kex-ecdhe-ecdsa",
-    "mbedtls-rs/kex-ecdhe-rsa",
-    "mbedtls-rs/alg-aes",
-    "mbedtls-rs/alg-gcm",
-    "mbedtls-rs/alg-sha256",
-    "mbedtls-rs/alg-sha512",
-    "mbedtls-rs/alg-ecdsa",
-    "mbedtls-rs/alg-ecdh",
-    "mbedtls-rs/alg-ecp",
-    "mbedtls-rs/alg-rsa",
-    "mbedtls-rs/curve-secp256r1",
-    "mbedtls-rs/curve-secp384r1",
-]
+coex-spike-tls-min = ["coex-spike", "tls-min"]
 # coex-spike: no OTA hotspot (access point and DHCP server). `start ota` on the companion opens
 # the upload page on the WiFi station's address instead, as on the observer.
 coex-spike-sta-ota = ["coex-spike"]
