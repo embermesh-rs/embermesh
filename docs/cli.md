@@ -210,7 +210,13 @@ Repeater, room server and sensor roles with a region table.
 | `stats-core` | **Local only.** `{"battery_mv":..,"uptime_secs":..,"errors":..,"queue_len":..}` |
 | `stats-radio` | **Local only.** `{"noise_floor":..,"last_rssi":..,"last_snr":..,"tx_air_secs":..,"rx_air_secs":..}` |
 | `stats-packets` | **Local only.** `{"recv":..,"sent":..,"flood_tx":..,"direct_tx":..,"flood_rx":..,"direct_rx":..,"recv_errors":..}` |
-| `log start`, `log stop`, `log erase`, `log` | Reply as ZephCore (`   logging on`, ...). **(EM: there is no packet log file yet, so nothing is logged and `log` dumps nothing)** |
+| `log start`, `log stop`, `log erase` | Repeater and room server: start or stop the packet log, or erase it. `   logging on`, `   logging off`, `   log erased`. A remote admin can run all three. Logging is off after every boot. Other roles reply the same but write nothing |
+| `log` | Repeater and room server, **local console only**: prints the packet log, then `   EOF`. A remote `log` replies `Unknown command`. On the other roles it prints only `   EOF` |
+
+The packet log is kept in two files of 8 KiB each, so it holds about 16 KiB; when both are full,
+the oldest is dropped. The log is written to flash in batches, never closer than 30 s apart, so a
+power cut can lose the last minute. Details: [differences.md](differences.md#cli). **(EM: ZephCore
+writes no log file)**
 | `get meshtimesync`, `set meshtimesync <on\|off>` | Correct the clock from signed adverts heard on the mesh. Default off. `get` prints the full evidence table on the local console only |
 
 ## GPS
@@ -253,10 +259,28 @@ Local only, from USB or the app's CLI. Each `set` is saved.
 | Command | Reply or effect |
 |---|---|
 | `help`, `?` | Lists these commands |
-| `get v.contact`, `set v.contact <on\|off>` | Show the virtual contact that delivers device notices. Default on |
-| `get v.batteryalert`, `set v.batteryalert <mV\|0\|default>` | Low-battery alert threshold. 1-5000 mV, 0 off |
+| `get v.contact`, `set v.contact <on\|off\|1\|0>` | The virtual contact (v-contact). `v.contact: on` or `v.contact: off`; `OK - v.contact on` or `OK - v.contact off`; any other value: `ERROR: use on\|off\|1\|0`. Default on |
+| `get v.batteryalert`, `set v.batteryalert <mV\|0\|default>` | Low-battery alert threshold. `v.batteryalert: off`, `v.batteryalert: <mV> mV` or `v.batteryalert: default (<mV> mV)`; `set` replies `OK - v.batteryalert off`, `OK - v.batteryalert <mV> mV` or `OK - v.batteryalert default (<mV> mV)`. 1-5000 mV, 0 off; anything else: `ERROR: use 0 (off), 1-5000 mV, or default` |
 | `get autoshutdown`, `set autoshutdown <mV>` | Low-battery power-off threshold. 0 is off. Default 3200 mV on nRF52 boards. Absent on a build without auto-shutdown |
 | `get wifi.*`, `set wifi.*` | Not on any current board. Replies as an unknown config |
+
+### The v-contact
+
+With `v.contact` on, the phone app lists a contact named `v` plus the node's name (for a node named
+`Hill`, `vHill`). Open a chat with it and type any CLI command from this page as a message. The
+reply comes back as a message. Replies longer than 150 bytes arrive as several messages.
+
+The same contact delivers the node's own notices:
+
+- **Battery alert.** When the battery falls to the `v.batteryalert` threshold, the node sends a
+  notice. Set the threshold with `set v.batteryalert <mV>`; `0` turns it off and `default` uses
+  the board's default.
+- **Low-battery power-off.** Before the node powers off at the `autoshutdown` threshold, it sends
+  a notice. With the app connected, it powers off about 3 s later so the app can fetch it.
+- **Restart.** After a restart the node says why, using the labels of `get pwrmgt.bootreason`.
+
+Turning `v.contact` off removes the contact from the app. A `get prv.key` run in the v-contact
+chat leaves the key in the message history and the node's offline queue: use USB instead.
 
 ## Observer
 
