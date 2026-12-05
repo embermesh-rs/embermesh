@@ -100,9 +100,10 @@ latency 4. The node may then skip 4 connection events, so one app request can wa
 - When the app writes twice within 1 s, the companion asks the phone for 15 to 30 ms with
   latency 0.
 - After 15 s with no writes, it asks for ZephCore's 15 to 45 ms with latency 4 again.
-- Requests are at least 2 s apart. The phone decides: if it refuses the fast mode, the
-  companion asks again on a later burst, and after 3 refusals it stops asking on that link.
-  Dropping the link resets the state.
+- Requests are at least 2 s apart. The phone decides: if a fast request fails, the
+  companion asks again on a later burst, and after 3 failures it stops asking on that link. A
+  request that could not start because another link procedure was running is retried 2 s
+  later and is not counted. Dropping the link resets the state.
 
 This changes BLE timing only, has no setting, and does not touch the radio or the companion
 protocol. It applies to the nRF52840, nRF54L15 and ESP32-S3 companions.
@@ -156,6 +157,10 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
     remote-CLI permission used to get `Unknown command` for `find ...` lines. It now runs them.
     A contact on the allow list, without the permission, can run only `find me` and
     `find me stop`.
+  - **Owner stop and replay window.** For 5 minutes after the alert is stopped on the device,
+    a `find me` from an allow-listed contact is answered but does not sound. With its clock set,
+    the lost node drops a remote `find me` stamped more than 5 minutes from its clock. Neither
+    applies to other remote commands.
   - **Remote CLI.** Other remote commands are unchanged.
 - `get mac.throttled` is new (repeater, room server, sensor): datagrams not decrypted because
   their source hash spent its failure budget, since boot.

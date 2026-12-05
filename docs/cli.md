@@ -422,16 +422,18 @@ A reboot, power-off or flat battery ends it too.
 
 | Command | Reply |
 |---|---|
-| `find beep <name\|hex>` | `OK`. Queues a `find me` (120 s) to that contact |
-| `find stop <name\|hex>` | `OK`. Queues a `find me stop` |
+| `find beep <name\|hex>` | `OK`. Sends a `find me` (120 s) to that contact |
+| `find stop <name\|hex>` | `OK`. Sends a `find me stop` |
 
 `<name>` is the contact's exact name. `<hex>` is the start of its public key, at least 8 hex
 digits, an even number. If no contact has that name, the argument is tried as a key. Errors:
-`Error: contact not found`, `Error: ambiguous name`.
+`Error: contact not found`, `Error: ambiguous name`, and `Error: send failed` when the message
+could not be sent.
 
-`OK` means the request was queued, not that the lost node answered. Read the answer with
-`get find.last`. The finder waits 60 s for it. A newer `find beep` before the request goes out
-replaces the older one.
+`OK` means the request was sent, not that the lost node answered. Read the answer with
+`get find.last`. The finder waits 60 s for it.
+
+A tagged line works as for other commands: `ab|find me` is answered `ab|> on ...`.
 
 ### Read the state
 
@@ -484,6 +486,18 @@ A request is dropped, with no reply, if its timestamp is not newer than the cont
 accepted one. A finder whose clock went backwards is ignored until its clock passes that
 timestamp; the app sets the clock when it connects.
 
+Once the lost node's clock is set, it also drops a `find me` whose timestamp is more than
+5 minutes from its own clock. This limits replays of a recorded request after a reboot, when
+the list of last accepted timestamps is empty. Keep the finder's clock right: set it from the
+app, or GPS.
+
+**Stopping it on the device.** After the owner stops the alert (a button press, or `find me stop`
+on the node's own console or app), a `find me` from a contact on the allow list is answered
+`> off ...` but does not sound for 5 minutes. A `find me` given on the node itself ends that
+pause, and a contact with the remote-CLI permission is not held. To stop a contact that keeps
+starting the alert, remove it: `set find.deny <name>`. A failed write of `/find_acl` is retried
+until it succeeds, so a removal survives a reboot.
+
 ### How to send these commands
 
 The stock MeshCore app cannot send CLI text to a contact. Use one of these instead:
@@ -507,7 +521,7 @@ shows it.
   (`set leds off`). On a board where one LED also shows transmit, a transmit still lights it.
 - On the T1 and T-Echo, any button press stops the alert, and the press does nothing else.
 - The alert also ends when its time is up, on `find me stop`, and on reboot, power-off or a flat
-  battery.
+  battery (as soon as the node decides to power off).
 
 ### Judge the distance
 

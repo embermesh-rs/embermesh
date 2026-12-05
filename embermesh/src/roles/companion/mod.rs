@@ -64,6 +64,7 @@ use crate::tx_guard::{TxGate, TxGuard};
 use blobs::BlobOp;
 use find::{
     AllowError, FIND_DEFAULT_SECS, FIND_FILE_MAX, FIND_KEY_PREFIX, Find, FindCmd, parse_find_me,
+    split_tag,
 };
 pub use handler::{
     ACK_TABLE_SIZE, ADVERT_PATH_TABLE_SIZE, CONTACTS_RETRY_FULL_MS, CONTACTS_RETRY_MS,
@@ -274,6 +275,11 @@ fn generate_identity(rng: &mut dyn CryptoRng) -> Option<LocalIdentity> {
         LocalIdentity::validate_private_key(&k).then_some(id)
     })
 }
+
+/// A remote `find me` stamped further than this from our clock (when the clock is valid) is
+/// dropped: it limits replaying a recorded request after a reboot, when the replay table is
+/// empty.
+pub const FIND_TS_WINDOW_S: u32 = 300;
 
 /// Attempts at a usable key before giving up (ZephCore gives up after 100).
 const IDENTITY_ATTEMPTS: u32 = 100;
@@ -527,8 +533,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
     ) -> CliReply {
         let mut reply = CliReply::new();
         // The find-me lines are the companion's own; every other line is unchanged.
-        let now = sys.env.ms.millis();
-        if self.find_cli(line, source, now, &mut reply) {
+        if self.find_cli(line, source, sys, &mut reply) {
             if self.h().find.take_dirty() {
                 fx.save |= SaveMask::FIND;
             }
@@ -585,21 +590,39 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             if !self.h().cli_ts_fresh(&job.pub_key, job.sender_ts) {
                 continue;
             }
+            let (tag, cmd) = split_tag(cli_line(&job.text));
+            let find = match parse_find_me(cmd) {
+                Some(Ok(c)) => Some(c),
+                _ => None,
+            };
+            // A sender only on the find allow list runs `find me` and nothing else, and only
+            // while it is still listed (a deny can come in the same poll).
+            if job.find_only && (find.is_none() || !self.h().find.is_allowed(&job.pub_key)) {
+                continue;
+            }
+            // With a valid clock, a find request far from it is dropped as a possible replay.
+            let rtc = sys.env.rtc.now();
+            if find.is_some()
+                && self.clock_valid(rtc)
+                && rtc.abs_diff(job.sender_ts) > FIND_TS_WINDOW_S
+            {
+                continue;
+            }
             self.h().note_cli_ts(&job.pub_key, job.sender_ts);
             ran = true;
             // A remote command never runs as local, whatever its timestamp.
             let ts = job.sender_ts.max(1);
-            let reply = match parse_find_me(cli_line(&job.text)) {
+            let reply = match find {
                 // `find me` answers with how the request was heard.
-                Some(Ok(cmd)) => {
+                Some(c) => {
                     let mut r = CliReply::new();
+                    let _ = r.0.push_str(tag);
                     let now = sys.env.ms.millis();
-                    self.h().find.remote(now, cmd, job.rx, &mut r.0);
+                    let admin = !job.find_only;
+                    self.h().find.remote(now, c, job.rx, admin, &mut r.0);
                     r
                 }
-                // A sender only on the find allow list runs nothing else.
-                _ if job.find_only => continue,
-                _ => self.run_cli(&job.text, ts, CliSource::Remote, sys, fx),
+                None => self.run_cli(&job.text, ts, CliSource::Remote, sys, fx),
             };
             let n = reply.len().min(cli::REMOTE_REPLY_MAX);
             self.send_cli_reply(&job.pub_key, job.sender_ts, &reply.as_bytes()[..n], sys);
@@ -795,6 +818,15 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             h.dirty_prefs = None;
             fx.save |= SaveMask::PREFS;
         }
+        if let Some(delay) = h.find_retry.take() {
+            h.dirty_find = Some(now.wrapping_add(delay));
+        }
+        if let Some(t) = h.dirty_find
+            && is_due(now, t)
+        {
+            h.dirty_find = None;
+            fx.save |= SaveMask::FIND;
+        }
         if core::mem::take(&mut h.full_notify) {
             h.push(&[PUSH_CODE_CONTACTS_FULL]);
         }
@@ -858,6 +890,8 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             self.vc_notify(&msg, sys);
         }
         if acts.shutdown {
+            // A node about to power off for a flat battery does not keep sounding.
+            self.h().find.stop();
             if sys.link.is_connected() && vc_on {
                 self.vc_notify("Powering off: low battery", sys);
                 self.shutdown_at = Some(now.wrapping_add(VC_SHUTDOWN_GRACE_MS));
@@ -893,6 +927,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         }
         if h.dirty_prefs.take().is_some() {
             m |= SaveMask::PREFS;
+        }
+        if h.dirty_find.take().is_some() {
+            m |= SaveMask::FIND;
         }
         m
     }
@@ -1079,16 +1116,20 @@ fn find_arg<'a>(cmd: &'a str, head: &str) -> Option<&'a str> {
 impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
     /// Runs a find-me line (`find me`, `find beep`, `find stop`, `get find*`, `set find.*`)
     /// into `reply`. False, with `reply` untouched, for any other line.
-    fn find_cli(&mut self, line: &[u8], source: CliSource, now: u32, reply: &mut CliReply) -> bool {
+    fn find_cli(
+        &mut self,
+        line: &[u8],
+        source: CliSource,
+        sys: &mut Sys<'_>,
+        reply: &mut CliReply,
+    ) -> bool {
         use core::fmt::Write;
-        let line = cli_line(line).trim_start_matches(' ');
+        let now = sys.env.ms.millis();
         // An `xx|` tag is echoed in front of the reply, as the CLI does.
-        let (tag, cmd) = if line.len() > 4 && line.as_bytes()[2] == b'|' {
-            line.split_at(3)
-        } else {
-            ("", line)
-        };
+        let (tag, cmd) = split_tag(cli_line(line));
         let cmd = cmd.trim_end();
+        // The owner at the device: its stop holds off remote restarts for a while.
+        let owner = source != CliSource::Remote;
         // What reaches the user: one mesh message, one app frame, or a console line.
         let cap = match source {
             CliSource::Remote => cli::REMOTE_REPLY_MAX,
@@ -1102,7 +1143,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             match p {
                 Ok(c) => {
                     match c {
+                        FindCmd::Start(secs) if owner => find.start_by_owner(now, secs),
                         FindCmd::Start(secs) => find.start(now, secs),
+                        FindCmd::Stop if owner => find.stop_by_owner(now),
                         FindCmd::Stop => find.stop(),
                     }
                     let _ = find.write_local_reply(now, r);
@@ -1111,9 +1154,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 Err(_) => "Error: range 1-600",
             }
         } else if let Some(arg) = find_arg(cmd, "find beep") {
-            self.find_queue(arg, FindCmd::Start(FIND_DEFAULT_SECS))
+            self.find_send(arg, FindCmd::Start(FIND_DEFAULT_SECS), sys)
         } else if let Some(arg) = find_arg(cmd, "find stop") {
-            self.find_queue(arg, FindCmd::Stop)
+            self.find_send(arg, FindCmd::Stop, sys)
         } else if cmd == "get find.allow" {
             self.find_write_allow(r, cap);
             return true;
@@ -1146,15 +1189,29 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         true
     }
 
-    /// `find beep` / `find stop`: queues the DM to the named contact.
-    fn find_queue(&mut self, arg: &str, cmd: FindCmd) -> &'static str {
-        match self.find_pick(arg) {
-            Pick::One(k) => {
-                self.h().find.queue_send(k, cmd);
-                "OK"
-            }
-            p => p.error(),
+    /// `find beep` / `find stop`: sends `find me` (or `find me stop`) as a CLI command to the
+    /// named contact and waits for its reply. `OK` only when the DM went out.
+    fn find_send(&mut self, arg: &str, cmd: FindCmd, sys: &mut Sys<'_>) -> &'static str {
+        use meshcore::txt::TXT_TYPE_CLI_COMMAND;
+        let target = match self.find_pick(arg) {
+            Pick::One(k) => k,
+            p => return p.error(),
+        };
+        let text: &[u8] = match cmd {
+            FindCmd::Start(_) => b"find me",
+            FindCmd::Stop => b"find me stop",
+        };
+        let now = sys.env.ms.millis();
+        let sent = self.chat(sys, |h, c| {
+            let ts = c.unique_time();
+            c.send_command_data(h, &target, ts, 0, TXT_TYPE_CLI_COMMAND, text)
+                .is_ok()
+        });
+        if !sent {
+            return "Error: send failed";
         }
+        self.h().find.note_sent(&target, now);
+        "OK"
     }
 
     /// `set find.deny <name|hex|all>`. A hex prefix is matched against the list itself, so an
@@ -1242,32 +1299,6 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             let _ = r.push_str(sep);
             let _ = r.push_str(&name);
         }
-    }
-
-    /// Sends the queued finder DM (`find me` or `find me stop` as a CLI command) and starts
-    /// waiting for the reply. True if one was taken.
-    fn find_send(&mut self, sys: &mut Sys<'_>) -> bool {
-        use meshcore::txt::TXT_TYPE_CLI_COMMAND;
-        let Some((target, cmd)) = self.h().find.take_send() else {
-            return false;
-        };
-        let mut text: String<16> = String::new();
-        // At most 12 bytes: always fits.
-        let _ = match cmd {
-            FindCmd::Start(FIND_DEFAULT_SECS) => fmt::Write::write_str(&mut text, "find me"),
-            FindCmd::Start(s) => fmt::Write::write_fmt(&mut text, format_args!("find me {s}")),
-            FindCmd::Stop => fmt::Write::write_str(&mut text, "find me stop"),
-        };
-        let now = sys.env.ms.millis();
-        let sent = self.chat(sys, |h, c| {
-            let ts = c.unique_time();
-            c.send_command_data(h, &target, ts, 0, TXT_TYPE_CLI_COMMAND, text.as_bytes())
-                .is_ok()
-        });
-        if sent {
-            self.h().find.note_sent(&target, now);
-        }
-        true
     }
 }
 
@@ -1465,9 +1496,10 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
             self.send_self_advert(false, sys);
         }
         self.ui_requests(ev, sys, &mut fx);
-        // Any press on the device ends the find-me alert.
+        // Any press on the device ends the find-me alert (and holds off remote restarts).
         if ev.contains(crate::ui::EV_FIND_STOP) {
-            self.h().find.stop();
+            let now = sys.env.ms.millis();
+            self.h().find.stop_by_owner(now);
         }
         let link_up = sys.link.is_connected();
         let battery = sys.board.battery_mv().unwrap_or(0);
@@ -1508,8 +1540,7 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
         self.run_console(sys, &mut fx);
         self.continue_iteration(&mut *sys.link);
         self.poll_mesh(sys);
-        let ran = self.run_remote_cli(sys, &mut fx);
-        if self.find_send(sys) || ran {
+        if self.run_remote_cli(sys, &mut fx) {
             self.poll_mesh(sys);
         }
         let now = sys.env.ms.millis();
@@ -1614,6 +1645,9 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
         if let Some(t) = h.dirty_prefs {
             note(t);
         }
+        if let Some(t) = h.dirty_find {
+            note(t);
+        }
         if !h.cli_queue.is_empty() {
             note(now_ms);
         }
@@ -1623,6 +1657,7 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
         if h.contacts_retry.is_some()
             || h.channels_retry.is_some()
             || h.prefs_retry.is_some()
+            || h.find_retry.is_some()
             || h.full_notify
         {
             note(now_ms);
@@ -1645,10 +1680,14 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
         if let Some(t) = self.shutdown_at {
             note(t);
         }
-        // Wake when the alert ends, so it is cleared and the change published.
+        // Wake when the alert ends, so it is cleared and the change published, and when the
+        // hold after an owner stop ends, so it is forgotten.
         match h.find.until_ms() {
             0 => {}
             t => note(t),
+        }
+        if let Some(t) = h.find.owner_hold_until() {
+            note(t);
         }
         best
     }
@@ -1778,7 +1817,10 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> Persist<S> for Compa
         if mask.contains(SaveMask::FIND) {
             let mut buf = [0u8; FIND_FILE_MAX];
             let n = self.zc.inner().handler().find.encode_file(&mut buf);
-            note(SaveMask::FIND, store.save_find_acl(&buf[..n]).await);
+            let r = store.save_find_acl(&buf[..n]).await;
+            // A failed write is retried until it lands: a deny must survive a reboot.
+            self.h().find_retry = r.err().map(retry_delay);
+            note(SaveMask::FIND, r);
         }
         // Every file shares the volume: re-measure the room after any write.
         if !mask.is_empty() {
