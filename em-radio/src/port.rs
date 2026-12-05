@@ -267,6 +267,8 @@ pub struct RadioShared {
     pub(crate) last_tx_start_ms: AtomicU32,
     /// Recalibrations run since boot.
     pub(crate) recals: AtomicU32,
+    /// Recalibration attempts the chip failed.
+    pub(crate) recal_failures: AtomicU32,
 }
 
 impl RadioShared {
@@ -318,6 +320,7 @@ impl RadioShared {
             image_cal: AtomicBool::new(false),
             last_tx_start_ms: AtomicU32::new(0),
             recals: AtomicU32::new(0),
+            recal_failures: AtomicU32::new(0),
         }
     }
 
@@ -813,6 +816,11 @@ impl RadioControl {
             0 => None,
             ms => Some(ms),
         }
+    }
+
+    /// Recalibration attempts the chip failed since boot.
+    pub fn recal_failures(&self) -> u32 {
+        self.shared.recal_failures.load(Ordering::Relaxed)
     }
 
     /// Recalibrations run since boot.

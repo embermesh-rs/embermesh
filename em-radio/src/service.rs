@@ -78,6 +78,11 @@ pub const TX_WAIT_MIN_MS: u32 = 5_000;
 
 /// CAD symbols for LBT on every SF (ZephCore `LORA_CAD_SYMB_4`).
 pub const CAD_SYMBOLS: u8 = 4;
+// The chip-side CAD accepts 1, 2, 4, 8 or 16 symbols only; the default must be one of them.
+const _: () = assert!(matches!(CAD_SYMBOLS, 1 | 2 | 4 | 8 | 16));
+
+/// Attempts at one recalibration request before it is dropped.
+const RECAL_MAX_TRIES: u8 = 3;
 
 /// CAD detMin used with the chip's base detPeak.
 pub const CAD_DET_MIN: u8 = 10;
@@ -128,6 +133,7 @@ pub fn radio_split<C: LoRaChip>(
         dc_seen_wanted: false,
         probe_deadline: None,
         recal_pending: false,
+        recal_tries: 0,
     };
     (service, RadioPort::new(shared))
 }
@@ -179,6 +185,8 @@ pub struct RadioService<C: LoRaChip> {
     probe_deadline: Option<Instant>,
     /// A recalibration was asked for and has not run yet.
     recal_pending: bool,
+    /// Failed attempts of the pending recalibration.
+    recal_tries: u8,
 }
 
 /// What a service timer fired for.
@@ -354,14 +362,29 @@ impl<C: LoRaChip> RadioService<C> {
         if self.receiving_now().await {
             return;
         }
-        self.recal_pending = false;
         self.leave_rx();
-        if self.chip.recalibrate().await.is_err() {
+        let ok = self.chip.recalibrate().await.is_ok();
+        if !ok {
+            // The chip may be asleep or half calibrated: configure it afresh (the next command
+            // wakes it).
             let cfg = self.cfg;
             let _ = self.apply(&cfg).await;
         }
         self.enter_rx().await;
-        self.shared.recals.fetch_add(1, Ordering::Relaxed);
+        if ok {
+            self.recal_pending = false;
+            self.recal_tries = 0;
+            self.shared.recals.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.shared.recal_failures.fetch_add(1, Ordering::Relaxed);
+            // Keep the request for the next one, a bounded number of times: the driver has
+            // already moved its baseline, so a dropped request would not come again.
+            self.recal_tries += 1;
+            if self.recal_tries >= RECAL_MAX_TRIES {
+                self.recal_pending = false;
+                self.recal_tries = 0;
+            }
+        }
     }
 
     /// Apply the pending RX gain selection. A chip that fails keeps its

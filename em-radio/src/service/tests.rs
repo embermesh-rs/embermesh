@@ -3070,7 +3070,7 @@ fn recalibrate_runs_then_returns_to_rx() {
 }
 
 #[test]
-fn recalibrate_failure_reapplies_the_configuration() {
+fn recalibrate_failure_reapplies_the_configuration_and_retries_a_bounded_number_of_times() {
     let _c = clock();
     let Rig {
         fake,
@@ -3083,11 +3083,47 @@ fn recalibrate_failure_reapplies_the_configuration() {
     });
     drive(service, async {
         until("ready", || port.is_radio_ready()).await;
-        port.control().recalibrate();
-        until("count", || port.control().recal_count() == 1).await;
+        let ctl = port.control();
+        ctl.recalibrate();
+        until("fail 1", || ctl.recal_failures() == 1).await;
+        // Each later request retries; the third failure drops it.
+        ctl.set_rx_boosted_gain(true);
+        until("fail 2", || ctl.recal_failures() == 2).await;
+        ctl.set_rx_boosted_gain(true);
+        until("fail 3", || ctl.recal_failures() == 3).await;
+        ctl.set_rx_boosted_gain(true);
+        settle().await;
+        assert_eq!(ctl.recal_failures(), 3);
+        assert_eq!(ctl.recal_count(), 0);
+        assert!(port.is_in_recv_mode());
     });
-    assert_eq!(fake.count("configure"), 2);
+    assert_eq!(fake.count("recalibrate"), 3);
+    assert_eq!(fake.count("configure"), 4);
     assert_eq!(fake.mode(), Mode::Rx);
+}
+
+#[test]
+fn recalibrate_succeeds_on_a_retry() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = rig_with(|s| {
+        s.image_cal = true;
+        s.recal_ok = false;
+    });
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        let ctl = port.control();
+        ctl.recalibrate();
+        until("fail", || ctl.recal_failures() == 1).await;
+        fake.st().recal_ok = true;
+        ctl.set_rx_boosted_gain(true);
+        until("count", || ctl.recal_count() == 1).await;
+        assert_eq!(ctl.recal_failures(), 1);
+    });
 }
 
 #[test]
