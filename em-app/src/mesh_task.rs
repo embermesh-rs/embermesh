@@ -14,8 +14,8 @@ use embermesh::link::{CompanionLink, Console};
 use embermesh::prefs::NodePrefs;
 use embermesh::radio_ctl::RadioCtl;
 use embermesh::role::{
-    BootCfg, BootInPlace, BootReport, Driver, Halt, MeshEvent, PerformReport, Persist, Role,
-    RoleInfo, Sys, perform_with_console,
+    BootCfg, BootInPlace, BootReport, Driver, DumpSink, Halt, MeshEvent, PerformReport, Persist,
+    Role, RoleInfo, Sys, perform_with_console,
 };
 use embermesh::storage::{Storage, StorageUsage, StoreError};
 use embermesh::ui::UiSnap;
@@ -241,14 +241,54 @@ async fn mesh_iteration<Ro: Role + Persist<S> + RoleInfo, S: Storage>(
         if step.factory_reset {
             erase_bonds(s, hooks).await;
         }
-        let console = &mut *io.console;
-        let rep = perform_with_console(d.role_mut(), &step, s, &mut |b| console.write(b)).await;
+        let mut sink = ConsoleSink {
+            console: &mut *io.console,
+            ms: io.ms,
+            stalled_since: None,
+        };
+        let rep = perform_with_console(d.role_mut(), &step, s, &mut sink).await;
         log_report(&rep);
         if let Ok(u) = s.usage().await {
             hooks.on_storage_usage(u);
         }
     }
     merge_halt(step.halt, hooks.take_halt())
+}
+
+/// How long a packet-log dump waits for the console to drain before it gives up.
+const DUMP_STALL_MS: u32 = 3_000;
+/// Pause between checks for console room while a dump waits.
+const DUMP_POLL_MS: u64 = 5;
+
+/// The packet-log dump's view of the console: takes only what the console's buffer has room
+/// for, and waits (yielding to the USB task) for it to drain, up to [`DUMP_STALL_MS`] without
+/// progress. A log is far larger than the buffer, and `Console::write` drops what does not fit.
+struct ConsoleSink<'a> {
+    console: &'a mut dyn Console,
+    ms: &'a EmbassyMillis,
+    /// When the sink last found the console full with no byte taken since.
+    stalled_since: Option<u32>,
+}
+
+impl DumpSink for ConsoleSink<'_> {
+    fn write(&mut self, data: &[u8]) -> usize {
+        let n = data.len().min(self.console.write_room());
+        if n > 0 {
+            self.console.write(&data[..n]);
+            self.stalled_since = None;
+        }
+        n
+    }
+
+    async fn wait(&mut self) -> bool {
+        let now = self.ms.millis();
+        let since = *self.stalled_since.get_or_insert(now);
+        if now.wrapping_sub(since) >= DUMP_STALL_MS {
+            return false;
+        }
+        embassy_time::Timer::after_millis(DUMP_POLL_MS).await;
+        true
+    }
 }
 
 /// The bond erase of a factory reset, guarded by the persistent erase-pending marker: written
@@ -346,6 +386,37 @@ mod tests {
 
     use super::*;
     use crate::signals::CLOCK_LOCK;
+
+    /// A console with a small output buffer that reports its free room.
+    struct Small(Vec<u8>, usize);
+
+    impl Console for Small {
+        fn read(&mut self, _buf: &mut [u8]) -> usize {
+            0
+        }
+        fn write(&mut self, data: &[u8]) {
+            self.0.extend_from_slice(data);
+        }
+        fn write_room(&self) -> usize {
+            self.1 - self.0.len()
+        }
+    }
+
+    #[test]
+    fn dump_sink_takes_only_what_the_console_has_room_for() {
+        let ms = EmbassyMillis;
+        let mut con = Small(Vec::new(), 10);
+        let mut sink = ConsoleSink {
+            console: &mut con,
+            ms: &ms,
+            stalled_since: Some(0),
+        };
+        assert_eq!(sink.write(b"0123456789abcdef"), 10);
+        assert_eq!(sink.stalled_since, None, "progress clears the stall");
+        assert_eq!(sink.write(b"abc"), 0, "full console: nothing is dropped");
+        assert_eq!(sink.write(b""), 0);
+        assert_eq!(con.0, b"0123456789");
+    }
 
     type Store = RamStorage<12, 6144>;
 

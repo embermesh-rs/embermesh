@@ -2226,7 +2226,7 @@ fn perform_fx(node: &mut Node, w_fx: &[(usize, Effects)]) -> Vec<u8> {
         &mut node.role,
         &step,
         &mut node.store,
-        &mut |b| out.extend_from_slice(b),
+        &mut |b: &[u8]| out.extend_from_slice(b),
     ));
     assert_eq!(rep.save, Ok(()));
     out
