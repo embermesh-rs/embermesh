@@ -377,6 +377,8 @@ impl<R: Radio, A: UplinkHook> RoomServerRole<R, A> {
             // A `log` reply waits for the file, which is streamed after the saves.
             if self.zc.inner_mut().pktlog.hold_reply(&reply) {
                 self.out_dump_log = true;
+                // The file must hold the buffered lines before it is read.
+                self.out_save |= SaveMask::PKTLOG;
             } else {
                 finish_reply(&mut *sys.console, &reply);
             }
@@ -808,7 +810,7 @@ impl<R: Radio, A: UplinkHook, S: Storage> Persist<S> for RoomServerRole<R, A> {
         if mask.contains(SaveMask::PKTLOG) {
             note(
                 SaveMask::PKTLOG,
-                self.zc.inner_mut().pktlog.save(store.storage()).await,
+                self.zc.inner_mut().pktlog.save(&mut *storage).await,
             );
         }
         if acl_wanted && !failed.contains(SaveMask::ACL) {

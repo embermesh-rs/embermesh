@@ -123,10 +123,13 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
   and for path, request, response and text packets the two one-byte hashes). ZephCore writes no
   file, and MeshCore's file grows without a limit. EmberMesh keeps two segments of 8 KiB
   (`/packet_log`, `/packet_log.1`), so at most about 16 KiB, and drops the oldest segment when
-  both are full. Lines are written in batches (768 bytes, or 60 s after the first), on `log stop`
-  and before a reboot or power-off, so a power cut can lose the last minute. Logging is off after
+  both are full. Lines are written in batches (768 bytes, or 60 s after the first, and never
+  within 30 s of the last write, so traffic in range cannot wear the flash faster; lines that
+  arrive while the buffer is full are dropped), on `log stop` and before a reboot or power-off,
+  so a power cut can lose the last minute. Logging is off after
   every boot. `log` works from the local console only. No frame bytes, keys or text are logged.
-  While `log` streams the file the node does not route packets, as in MeshCore. The log never
+  While `log` streams the file the node does not route packets, as in MeshCore. The stream ends
+  after 60 s, or after 3 s with no room on the console, and then drops the rest and the `EOF`. The log never
   takes the last 8 free blocks of the volume (32 KiB): when less is free, lines are dropped
   instead of written, so prefs and the ACL can always be saved. After a reboot the newer segment
   is found from a closing empty line the old one gets when it is left, not from the clock.
@@ -184,11 +187,17 @@ battery alert, the low-battery power-off notice and the restart notice) works as
   hints (`Restarted: PIN(reset button)`). A panic note there is not repeated in the notice. A reset
   the board cannot name (`Unknown`) gives no notice, as a wake from power-off or a debugger reset.
 - **Low-battery power-off with the app connected.** The notice goes out and the node powers off
-  about 3 s later (ZephCore: 1 s): the 1 s grace, then the 2 s delay every power-off has. Until the
-  platform side is done, the node also saves the `Low Voltage` reason in this case, so the next
-  boot repeats `Last shutdown: low battery` (ZephCore saves it only when nobody was told).
+  about 3 s later (ZephCore: 1 s): the 1 s grace, then the 2 s delay every power-off has.
 - **Long replies** are cut into 150-byte messages as in ZephCore, but a cut never splits a UTF-8
   character: it moves back to the character's first byte.
+
+Worth knowing, the same as in ZephCore:
+
+- A private key fetched with `get prv.key` through the v-contact waits in the offline queue, as a
+  message, until an app syncs it.
+- After the app's key import, the v-contact gets its new key at once (the app is told to drop
+  the old contact and gets the new one). After CLI `set prv.key` it keeps the old key until the
+  next reboot; the app may then still list the old v-contact beside the new one.
 
 ## Observer
 
