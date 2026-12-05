@@ -33,6 +33,8 @@ impl SaveMask {
     pub const UPLINK: Self = Self(1 << 8);
     /// The packet log file (repeater and room server): append the buffered lines, or erase it.
     pub const PKTLOG: Self = Self(1 << 9);
+    /// The find-me allow list: write `/find_acl` (companion).
+    pub const FIND: Self = Self(1 << 10);
 
     /// Whether every bit of `other` is set.
     pub const fn contains(self, other: Self) -> bool {
