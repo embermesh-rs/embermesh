@@ -18,6 +18,7 @@ pub mod health;
 pub mod http;
 pub mod memmap;
 pub mod net_limits;
+pub mod ota_path;
 #[path = "../../../fw-nrf/src/pure/panic_mark.rs"]
 pub mod panic_mark;
 pub mod partition;

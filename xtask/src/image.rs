@@ -1012,14 +1012,15 @@ mod tests {
             feats(Board::Rak3112, Role::RoomServer, false, false),
             "esp32s3,ota-ap,stack-logs,info-logs"
         );
-        // The uplink images are the plain ones with `wifi` (station and TLS) and the hotspot.
+        // The uplink images are the plain ones with `wifi` (station and TLS) in place of the
+        // hotspot: they update over the station.
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::RepeaterUplink, false, false),
-            "esp32s3,wifi,ota-ap,stack-logs,info-logs"
+            "esp32s3,wifi,stack-logs,info-logs"
         );
         assert_eq!(
             feats(Board::Rak3112, Role::RoomServerUplink, false, false),
-            "esp32s3,wifi,ota-ap,stack-logs,info-logs"
+            "esp32s3,wifi,stack-logs,info-logs"
         );
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::Sensor, false, false),

@@ -218,6 +218,13 @@ Steps and limits: [ota.md](ota.md). What differs from ZephCore:
   MCUmgr). EmberMesh reboots into an OTA mode, with BLE off, and opens a hotspot
   (`EmberMesh-OTA`, `192.168.100.1`, upload page at `/update`). The repeater and room server use the
   same mode.
+- **The uplink images update over their WiFi station only.** `repeater_uplink` and
+  `room_server_uplink` have no hotspot: `start ota` opens the upload page on the node's address on
+  the uplink's network, with no reboot (as on the observer). With the uplink off it replies
+  `Error starting OTA: WiFi is off - set uplink.wifi.ssid, uplink.wifi.psk, uplink.enable on, then
+  reboot`, and without an address `Error starting OTA: WiFi not connected - check
+  uplink.wifi.ssid, uplink.wifi.psk and get uplink.status`; `ota.ap` does not exist there. USB
+  flashing remains the fallback.
 - **OTA mode is entered by a reboot and ends by itself.** It closes after 600 seconds without
   upload progress and in any case 1200 seconds after it opened, then the node reboots to normal
   operation. `start ota` does not reboot when no update can be taken (no OTA partition table, the
@@ -228,7 +235,7 @@ Steps and limits: [ota.md](ota.md). What differs from ZephCore:
   seconds is reverted. Downgrades to an older signed release are allowed.
 - **Dev builds accept unsigned packages.** A build made without a key says so in the `start ota`
   reply. Never run one in the field.
-- **New pref `ota.ap`** (ESP32-S3 repeater and room server): `open` (default) or `password`. It is
+- **New pref `ota.ap`** (ESP32-S3 repeater and room server with the hotspot): `open` (default) or `password`. It is
   stored as `zc.ota_ap` in `prefs.json`, and written only when it is `password`, so a node on the
   default keeps ZephCore's bytes.
 - **`start ota` reply suffixes.** ZephCore replies `Started: http://<address>/update`. EmberMesh

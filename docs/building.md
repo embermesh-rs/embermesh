@@ -144,9 +144,10 @@ node between them and the plain repeater. Their warn targets are 872 KiB (RS232)
 
 The `repeater` and `room_server` images carry WiFi OTA only (about 830 KiB, warn target 838 KiB). The
 `repeater_uplink` and `room_server_uplink` images are the same roles with the MQTT broker uplink
-(feature `wifi`: TLS, the WebSocket client, the PSRAM heap and a network thread), about 1.10 MiB,
-warn target 1112 KiB; the uplink stays off until `uplink.enable on`. They are built and OTA-updated like
-the plain images, and the XIAO ESP32-S3 ones are released (`UPLINK_RELEASED` in
+(feature `wifi`: TLS, the WebSocket client, the PSRAM heap and a network thread), about 1.06 MiB,
+warn target 1094 KiB; the uplink stays off until `uplink.enable on`. They have no OTA hotspot:
+they take updates over the uplink's WiFi station ([ota.md](ota.md#uplink-images)), so OTA needs the
+uplink on. They are built and signed like the plain images, and the XIAO ESP32-S3 ones are released (`UPLINK_RELEASED` in
 `xtask/src/table.rs`; the RAK3112 ones are dev and test only). A node can
 move between the two over the air: the `.ota`
 package of an `_uplink` image names the plain role (`repeater`, `room-server`), so the node accepts
@@ -178,7 +179,7 @@ either slot. It is measured on the `.bin`. The targets:
 | ESP-NOW bridge repeater | 880 KiB |
 | sensor, KISS | 418 KiB |
 | observer | 994 KiB |
-| repeater and room server uplink | 1112 KiB |
+| repeater and room server uplink | 1094 KiB |
 
 The build also fails if an ELF contains the text `fault test`, which marks the bench-only
 `fault-test` feature, and writes no files for it.
@@ -342,8 +343,9 @@ The nRF52-only features (`display`, `epd`, `gps`, `button-debug`, `off-after-unp
 | `dmg-test` | As on nRF (the radio's `dmg-test`). A bench image: `sign` refuses it. | never |
 | `bringup-rak3112` | `bringup_esp` blinks the RAK3112 TX LED. | never |
 | `radio-test` | Needed by the `radio_test_esp` bin, which also needs `EM_TEST_RADIO` (the test channel, which you supply). | never |
-| `wifi` | The broker uplink: the WiFi station, TCP/IP stack, SNTP, TLS and the PSRAM heap. Implies `ota`. On the repeater and room server the uplink stays off until `uplink.enable on`. | observer, `repeater_uplink`, `room_server_uplink` |
-| `ota` | WiFi OTA updates: the hotspot, the upload page, the signed-package checks and the slot writer. | companion, repeater, room server, and every image with `wifi` |
+| `wifi` | The broker uplink: the WiFi station, TCP/IP stack, SNTP, TLS and the PSRAM heap. Implies `ota`, with the upload page on the station. On the repeater and room server the uplink stays off until `uplink.enable on`. | observer, `repeater_uplink`, `room_server_uplink` |
+| `ota` | WiFi OTA updates: the upload page, the signed-package checks and the slot writer. Not for an image by itself. | every image with `ota-ap` or `wifi` |
+| `ota-ap` | The OTA hotspot (access point, DHCP server, WPA2 session key) and the OTA mode. Implies `ota`. | companion, repeater, room server, both bridge repeaters |
 | `rs232-bridge` | The repeater's RS232 bridge on UART1. Never with `wifi`. | `repeater_bridge_rs232` images |
 | `espnow-bridge` | The repeater's ESP-NOW bridge. Implies `ota-ap` (the OTA hotspot; the OTA mode runs no ESP-NOW). Never with `wifi`. | `repeater_bridge_espnow` images |
 

@@ -81,7 +81,7 @@ Espressif toolchain; `cargo xtask build all --no-esp` skips them
 |---|---|
 | [docs/building.md](docs/building.md) | Toolchains (stable for the host, a pinned nightly for nRF firmware, the Espressif toolchain for ESP32-S3), `cargo xtask`, the `ONLY` filter, features |
 | [docs/flashing.md](docs/flashing.md) | Flashing each board, backup, restore and recovery for the nRF52840 boards, the nRF54L15 and the ESP32-S3 boards |
-| [docs/ota.md](docs/ota.md) | Updating firmware over the air (BLE DFU on nRF52840, a WiFi hotspot on ESP32-S3), and signing releases |
+| [docs/ota.md](docs/ota.md) | Updating firmware over the air (BLE DFU on nRF52840, WiFi on ESP32-S3), and signing releases |
 | [docs/cli.md](docs/cli.md) | Every CLI command and setting, with ZephCore parity notes |
 | [docs/bridges.md](docs/bridges.md) | Repeater bridges (RS232 and ESP-NOW): wiring, `bridge.*` commands, security, limits |
 | [docs/observer.md](docs/observer.md) | Setting up the observer: WiFi, MQTT, TLS and the CA, what it publishes |

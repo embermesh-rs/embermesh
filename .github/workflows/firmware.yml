@@ -105,7 +105,8 @@ jobs:
       - name: clippy (bins)
         run: cargo clippy --locked --release --bins -- -D warnings
       # The observer bins need the `wifi` feature (required-features), so the default clippy above
-      # does not check them; the `*_uplink` repeater and room-server images are built with it.
+      # does not check them; the `*_uplink` repeater and room-server images are built with it
+      # (they update over the station, like the observer).
       - name: clippy (bins with wifi, for the observer and uplink images)
         run: cargo clippy --locked --release --bins --features wifi -- -D warnings
       # The OTA code (`ota-ap`: the hotspot, the slot writer, the package check, the HTTP upload) is
@@ -113,8 +114,9 @@ jobs:
       # (the upload page on the station) and `net`, but not the hotspot.
       - name: clippy (bins with ota-ap, for the WiFi OTA hotspot images)
         run: cargo clippy --locked --release --bins --features ota-ap -- -D warnings
-      # The uplink images: the station and TLS plus the hotspot (the observer has no hotspot).
-      - name: clippy (bins with wifi and ota-ap, for the uplink images)
+      # The station and TLS plus the hotspot: no shipped image has both (the coex spike does), but
+      # the code paths that pick between them must keep compiling.
+      - name: clippy (bins with wifi and ota-ap)
         run: cargo clippy --locked --release --bins --features wifi,ota-ap -- -D warnings
       # The `*_repeater_bridge_*` bins need their bridge feature (required-features); the two
       # bridges do not go together. Both keep the OTA hotspot (`espnow-bridge` implies `ota-ap`).

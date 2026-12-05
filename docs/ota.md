@@ -9,7 +9,8 @@ make this safe. The first half is for node owners. The second half,
 | Node | Path | Where it is covered |
 |---|---|---|
 | nRF52840 board (XIAO, Heltec T1, T-Echo, RAK3401) | Bluetooth LE DFU through the bootloader | [nRF52840 boards](#nrf52840-boards-ble-dfu) |
-| XIAO ESP32-S3: companion, repeater, room server (and their uplink images) | A WiFi hotspot on the node and an upload page | [ESP32-S3 boards](#esp32-s3-boards-wifi-hotspot) |
+| XIAO ESP32-S3: companion, repeater, room server | A WiFi hotspot on the node and an upload page | [ESP32-S3 boards](#esp32-s3-boards-wifi-hotspot) |
+| XIAO ESP32-S3: repeater and room server uplink images (`repeater_uplink`, `room_server_uplink`) | The upload page on the node's address on your WiFi network (its uplink station). No hotspot | [Uplink images](#uplink-images) |
 | XIAO ESP32-S3: observer | The upload page on the observer's own network address | [Observer](#observer) |
 | XIAO ESP32-S3: sensor, KISS modem | None. Flash over USB | [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112) |
 | XIAO nRF54L15 | None. Flash over SWD | [flashing.md](flashing.md#xiao-nrf54l15-swd) |
@@ -109,8 +110,17 @@ upload `xiao_esp32s3_repeater_uplink.ota` to a plain repeater to add the uplink,
 settings, and the uplink's files stay on flash unused by the plain image. Both images are signed
 with the same key. The size limit is the same OTA slot for both.
 
-The companion, repeater and room server on the XIAO ESP32-S3 (plain or with the uplink) update through a WiFi hotspot that
-the node opens on request. You join the hotspot from a laptop or phone and upload one file.
+The two images update in different ways. The plain image opens a hotspot (below). The uplink
+image has no hotspot: it takes the update on its WiFi station, so its uplink must be on and
+connected to your network (see [Uplink images](#uplink-images)). So:
+
+- **Plain to uplink:** through the hotspot of the plain image, as below.
+- **Uplink to plain, or to a newer uplink image:** through the uplink image's station. If the
+  uplink is off or cannot join your network, flash over USB instead
+  ([flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112)).
+
+The companion and the plain repeater and room server on the XIAO ESP32-S3 update through a WiFi
+hotspot that the node opens on request. You join the hotspot from a laptop or phone and upload one file.
 
 The node checks every update before it uses it:
 
@@ -200,8 +210,10 @@ set ota.ap password
 OK - ota.ap=password
 ```
 
-`set ota.ap open` goes back. `ota.ap` exists on the ESP32-S3 repeater and room server only. The
-companion has no such setting, and its hotspot is open.
+`set ota.ap open` goes back. `ota.ap` exists on the plain ESP32-S3 repeater and room server
+only. The companion has no such setting, and its hotspot is open. The uplink images have no
+hotspot, so there `get ota.ap` replies `??: ota.ap` (as on the observer); a stored value is kept
+and applies again after a move back to the plain image.
 
 With `password`, each `start ota` draws a new random 16-character key and shows it in the reply.
 The key works for that OTA mode only. It is never logged and is not the admin password. If the node
@@ -266,6 +278,55 @@ over the air. See [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112).
 
 Likewise, MeshCore's XIAO "format" UF2 does not reset an EmberMesh node's BLE bond store. To drop
 the bonds, use the CLI `erase` (see [cli.md](cli.md)).
+
+## Uplink images
+
+The `repeater_uplink` and `room_server_uplink` images have no hotspot. They update like the
+observer: `start ota` opens the upload page on the address the node has on your WiFi network,
+through the same station the broker uplink uses. The node does not reboot into an OTA mode, and
+the mesh and the broker sessions keep running during the upload. The package is checked exactly
+as above (signature, board, role, hash), and after a good upload the node reboots into the new
+image.
+
+The station runs only while the uplink is on. Set it up once (see [cli.md](cli.md)):
+
+```text
+set uplink.wifi.ssid <your network>
+set uplink.wifi.psk <its password>
+set uplink.enable on
+reboot
+```
+
+No broker needs to be set for OTA: the station joins the network either way. `get uplink.status`
+shows `wifi=up` once it has joined.
+
+1. Send `start ota` to the node's CLI:
+
+   ```text
+   start ota
+   Started: http://<node address>/update
+   ```
+
+   The other replies:
+
+   | Reply | Meaning |
+   |---|---|
+   | `Error starting OTA: WiFi is off - set uplink.wifi.ssid, uplink.wifi.psk, uplink.enable on, then reboot` | The uplink is off this boot, so the station does not run. Set it up as above. `uplink.enable` applies at the next reboot |
+   | `Error starting OTA: WiFi not connected - check uplink.wifi.ssid, uplink.wifi.psk and get uplink.status` | The station runs but has no address on your network yet: wait, or fix the WiFi settings |
+   | `OTA already active` | The page is open. This does not extend its time limits |
+   | `Error starting OTA: -5`, `-1` | As for the hotspot nodes (see [Update](#update)); `-5` also when the upload page failed to start |
+
+2. From a machine on the same network, open that address in a browser, or use `curl --data-binary
+   @xiao_esp32s3_repeater_uplink.ota http://<node address>/upload`. Any package for the node's
+   board and role installs, so `xiao_esp32s3_repeater.ota` moves the node back to the plain image.
+3. Send `stop ota` when you are done (`OTA stopped`; `OTA not active` if the page was not open).
+   The page also closes by itself after 600 seconds with no upload progress, or 1200 seconds after
+   `start ota`. The node keeps running. A failed boot selection (status 500) reboots it on its old
+   image.
+
+A node on an open network is open to everyone on it while the page is open, so use this only on a
+network you trust; the package check still applies. If the station cannot be used, USB flashing
+always works ([flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112)).
 
 ## Observer
 

@@ -30,6 +30,7 @@ use crate::pure::blink::{
     HEARTBEAT_ON_MS, HEARTBEAT_PERIOD_MS, find_lit, find_next_change_ms, flash_end, flash_left_ms,
     heartbeat_lit,
 };
+use crate::pure::ota_path::{OtaBuild, OtaRole, hotspot_role, station_role};
 use crate::pure::reset::REASON_LEN;
 
 pub use crate::pure::partition::{OtaParts, Part};
@@ -176,29 +177,41 @@ pub fn cache_storage_usage(u: StorageUsage) {
 
 // --- OTA ---------------------------------------------------------------------------------------
 
-/// Whether `kind` takes WiFi OTA updates through the hotspot (a reboot into the OTA mode): the
-/// companion, the repeater and the room server. The observer uses its own station instead; the
-/// sensor and the KISS modem have no OTA. False in an image without the hotspot code (no
-/// `ota-ap`): those roles then have no WiFi OTA at all (`start ota` says unavailable).
-pub const fn ota_ap_role(kind: RoleKind) -> bool {
-    if !cfg!(feature = "ota-ap") {
-        return false;
+/// `kind` as far as WiFi OTA is concerned.
+const fn ota_role(kind: RoleKind) -> OtaRole {
+    match kind {
+        RoleKind::Companion => OtaRole::Companion,
+        RoleKind::Repeater => OtaRole::Repeater,
+        RoleKind::RoomServer => OtaRole::RoomServer,
+        RoleKind::Observer => OtaRole::Observer,
+        RoleKind::Sensor | RoleKind::KissModem => OtaRole::Other,
     }
-    // coex-spike: `coex-spike-sta-ota` has no hotspot (see [`ota_sta_role`]).
-    if cfg!(feature = "coex-spike-sta-ota") {
-        return false;
-    }
-    matches!(
-        kind,
-        RoleKind::Companion | RoleKind::Repeater | RoleKind::RoomServer
-    )
 }
 
-/// Whether `kind` takes WiFi OTA updates through the upload page on its WiFi station: the
-/// observer (coex-spike with `coex-spike-sta-ota`: the companion too, which has a station).
+/// Whether `kind` takes WiFi OTA updates through the hotspot (a reboot into the OTA mode) in this
+/// image: the companion, the repeater and the room server, in an image with the hotspot code
+/// (`ota-ap`). See [`crate::pure::ota_path`].
+pub const fn ota_ap_role(kind: RoleKind) -> bool {
+    hotspot_role(ota_role(kind), OtaBuild::current())
+}
+
+/// Whether `kind` takes WiFi OTA updates through the upload page on its WiFi station in this
+/// image: the observer, and the repeater and room server of the uplink images (`wifi` without
+/// `ota-ap`). See [`crate::pure::ota_path`].
 pub const fn ota_sta_role(kind: RoleKind) -> bool {
-    matches!(kind, RoleKind::Observer)
-        || (cfg!(feature = "coex-spike-sta-ota") && matches!(kind, RoleKind::Companion))
+    station_role(ota_role(kind), OtaBuild::current())
+}
+
+/// The network (the WiFi station) was started this boot: always on the observer, on the repeater
+/// and room server only with `uplink.enable on` (read at boot). Set by [`note_station_on`].
+#[cfg(feature = "wifi-station")]
+static STATION_ON: AtomicBool = AtomicBool::new(false);
+
+/// Records that the network was started this boot (also when its start then failed: `start ota`
+/// then reports the upload page down, not the uplink off).
+#[cfg(feature = "wifi-station")]
+pub fn note_station_on() {
+    STATION_ON.store(true, Ordering::Release);
 }
 
 /// The `ota.ap` pref, kept current by the mesh hooks after every step ([`note_ota_prefs`]).
@@ -352,8 +365,9 @@ impl Board for EspBoard {
     /// The access point roles reboot into the OTA mode (`WifiStarted` with the hotspot's
     /// address, and its one-session WPA2 key when `ota.ap` is `password`); in that mode
     /// `start ota` says it is already active (it does not extend the mode's time limit). The
-    /// observer opens the upload page on its station address. The sensor and the KISS modem have
-    /// none. A dev build (no OTA key) on an unauthenticated network warns in the reply and the
+    /// observer, and the repeater and room server of the uplink images, open the upload page on
+    /// their station address; with the uplink off this boot, or no address yet, the uplink images
+    /// say which settings it needs. The sensor and the KISS modem have none. A dev build (no OTA key) on an unauthenticated network warns in the reply and the
     /// log. The key is never logged.
     #[cfg(feature = "ota")]
     fn ota_start(&mut self) -> OtaStart {
@@ -409,18 +423,21 @@ impl Board for EspBoard {
         }
         #[cfg(feature = "wifi-station")]
         {
-            if !OTA.is_running() {
-                return OtaStart::WifiError(OTA_ERR_NOT_RUNNING);
-            }
-            // Already open, or an update was just installed: no new window.
-            if OTA.is_enabled() || OTA.is_done() {
-                return OtaStart::WifiAlready;
-            }
-            if let Err(e) = ota_possible() {
-                return e;
-            }
-            match crate::net::sta_addr() {
-                Some(addr) => {
+            use crate::pure::ota_path::{StaOta, StaState, sta_ota_start};
+            let state = StaState {
+                station_on: STATION_ON.load(Ordering::Acquire),
+                page_running: OTA.is_running(),
+                // Already open, or an update was just installed: no new window.
+                open_or_done: OTA.is_enabled() || OTA.is_done(),
+                addr: crate::net::sta_addr(),
+            };
+            match sta_ota_start(&state, ota_possible) {
+                Err(e) => e,
+                // The repeater and room server with the uplink off this boot.
+                Ok(StaOta::StationOff) => OtaStart::WifiStationOff,
+                Ok(StaOta::PageDown) => OtaStart::WifiError(OTA_ERR_NOT_RUNNING),
+                Ok(StaOta::Already) => OtaStart::WifiAlready,
+                Ok(StaOta::Open(addr)) => {
                     OTA.enable();
                     if dev {
                         log::warn!(
@@ -434,14 +451,19 @@ impl Board for EspBoard {
                         unsigned: dev,
                     }
                 }
-                None => OtaStart::WifiError(OTA_ERR_NO_LEASE),
+                // The observer keeps its errno reply; the uplink images name the settings.
+                Ok(StaOta::NoAddress) if self.kind == RoleKind::Observer => {
+                    OtaStart::WifiError(OTA_ERR_NO_LEASE)
+                }
+                Ok(StaOta::NoAddress) => OtaStart::WifiNoAddress,
             }
         }
         #[cfg(not(feature = "wifi-station"))]
         OtaStart::Unavailable
     }
 
-    /// The access point roles leave the OTA mode by a reboot; the observer closes its page.
+    /// The access point roles leave the OTA mode by a reboot; the station roles (the observer,
+    /// the uplink images) close their page.
     #[cfg(feature = "ota")]
     fn ota_stop(&mut self) -> OtaStop {
         use crate::net::ota_http::OTA;
