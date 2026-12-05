@@ -17,6 +17,8 @@ pub const IMAGE_CAL_CONFIRM_MS: u32 = 15_000;
 pub const IMAGE_CAL_TX_QUIET_MS: u32 = 60_000;
 /// Retry delay after a missing reading, ms.
 pub const IMAGE_CAL_RETRY_MS: u32 = IMAGE_CAL_CONFIRM_MS;
+/// Missing readings in a row after which the retry slows to the routine interval.
+pub const IMAGE_CAL_MAX_MISSES: u8 = 3;
 
 /// What a reading led to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +42,8 @@ pub struct ImageCal {
     wait_ms: u32,
     baseline: Slot<i16>,
     confirming: bool,
+    /// Missing readings in a row.
+    misses: u8,
 }
 
 impl Default for ImageCal {
@@ -57,6 +61,7 @@ impl ImageCal {
             wait_ms: 0,
             baseline: Slot::Empty,
             confirming: false,
+            misses: 0,
         }
     }
 
@@ -86,14 +91,21 @@ impl ImageCal {
 
     /// Takes a reading made because [`due`](Self::due) held. `None` (no sensor yet) runs
     /// nothing and does not start the hourly cadence; it asks for a retry after
-    /// [`IMAGE_CAL_RETRY_MS`].
+    /// [`IMAGE_CAL_RETRY_MS`], and after [`IMAGE_CAL_MAX_MISSES`] misses in a row (a board with
+    /// no sensor) after the routine interval.
     pub fn on_reading(&mut self, now_ms: u32, temp_c: Option<f32>) -> ImageCalStep {
         let Some(temp) = temp_c.filter(|t| !t.is_nan()) else {
             self.started = true;
             self.last_ms = now_ms;
-            self.wait_ms = IMAGE_CAL_RETRY_MS;
+            self.misses = self.misses.saturating_add(1);
+            self.wait_ms = if self.misses >= IMAGE_CAL_MAX_MISSES {
+                IMAGE_CAL_POLL_MS
+            } else {
+                IMAGE_CAL_RETRY_MS
+            };
             return ImageCalStep::Idle;
         };
+        self.misses = 0;
         let temp = round_c(temp);
         self.started = true;
         self.last_ms = now_ms;
@@ -243,6 +255,21 @@ mod tests {
         assert_eq!(c.on_reading(20_000, Some(25.0)), R);
         assert_eq!(c.on_reading(30_000, Some(40.0)), R);
         assert_eq!(c.ms_until_due(30_000), IMAGE_CAL_CONFIRM_MS);
+    }
+
+    #[test]
+    fn a_board_with_no_sensor_backs_off_to_the_hour() {
+        let mut c = ImageCal::new();
+        for n in 1..IMAGE_CAL_MAX_MISSES {
+            c.on_reading(u32::from(n), None);
+            assert_eq!(c.ms_until_due(u32::from(n)), IMAGE_CAL_RETRY_MS);
+        }
+        c.on_reading(10, None);
+        assert_eq!(c.ms_until_due(10), IMAGE_CAL_POLL_MS);
+        // A reading resets the count.
+        c.on_reading(20, Some(25.0));
+        c.on_reading(30, None);
+        assert_eq!(c.ms_until_due(30), IMAGE_CAL_RETRY_MS);
     }
 
     #[test]

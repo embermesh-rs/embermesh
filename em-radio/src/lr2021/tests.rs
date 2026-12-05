@@ -63,6 +63,10 @@ struct Fake {
     tx_fifo: Vec<u8>,
     rssi: u8,
     cad_result: Option<bool>,
+    /// A stray, non-CAD_DONE IRQ raised by SET_LORA_CAD; the CAD answer then comes only after
+    /// the first GET_AND_CLEAR_IRQ.
+    cad_stray_first: bool,
+    cad_later: Option<bool>,
     busy_stuck: bool,
     sleeping: bool,
     reset_log: Vec<bool>,
@@ -168,7 +172,10 @@ impl Fake {
             SET_RX => self.mode = 4,
             SET_TX => self.mode = 5,
             SET_LORA_CAD => {
-                if let Some(det) = self.cad_result {
+                if self.cad_stray_first {
+                    self.irq |= IRQ_SYNC_WORD_HEADER_VALID;
+                    self.cad_later = self.cad_result;
+                } else if let Some(det) = self.cad_result {
                     self.irq |= IRQ_CAD_DONE | if det { IRQ_CAD_DETECTED } else { 0 };
                 }
             }
@@ -192,6 +199,9 @@ impl Fake {
                 }
                 if op == GET_AND_CLEAR_IRQ {
                     self.irq = 0;
+                    if let Some(det) = self.cad_later.take() {
+                        self.irq |= IRQ_CAD_DONE | if det { IRQ_CAD_DETECTED } else { 0 };
+                    }
                 }
                 let mut s = self.stat(CMD_STATUS_DATA).to_vec();
                 s.extend(data);
@@ -1333,6 +1343,35 @@ fn cad_then_tx_busy_returns_to_standby() {
     assert_eq!(block_on(d.cad_then_tx(&p, &[1, 2, 3])), Ok(CadTx::Busy));
     assert_eq!(d.mode(), Mode::Standby);
     assert_eq!(f.borrow().count(SET_TX), 0);
+}
+
+#[test]
+fn cad_then_tx_busy_then_clear_sends_only_the_new_frame() {
+    let f = Fake::lr2021();
+    let mut d = ready(&f);
+    let p = cad_params_for(&modem());
+    f.borrow_mut().cad_result = Some(true);
+    assert_eq!(block_on(d.cad_then_tx(&p, &[0xAA, 1, 2])), Ok(CadTx::Busy));
+    // The refused frame was staged; the next one replaces it, never follows it.
+    f.borrow_mut().cad_result = Some(false);
+    let frame = [0xBBu8, 9, 8, 7];
+    assert_eq!(block_on(d.cad_then_tx(&p, &frame)), Ok(CadTx::Started));
+    assert_eq!(f.borrow().tx_fifo, frame);
+}
+
+#[test]
+fn cad_then_tx_waits_again_after_an_irq_that_is_not_cad_done() {
+    let f = Fake::lr2021();
+    let mut d = ready(&f);
+    let p = cad_params_for(&modem());
+    {
+        let mut st = f.borrow_mut();
+        st.cad_stray_first = true;
+        st.cad_result = Some(false);
+    }
+    assert_eq!(block_on(d.cad_then_tx(&p, &[1, 2, 3])), Ok(CadTx::Started));
+    assert_eq!(d.mode(), Mode::Tx);
+    assert_eq!(f.borrow().count(GET_AND_CLEAR_IRQ), 2);
 }
 
 #[test]

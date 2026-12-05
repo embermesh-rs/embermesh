@@ -950,6 +950,10 @@ where
     /// Port of `lr20xx_lora_cad` / `lr20xx_do_cad` (CAD only, exit to
     /// STDBY_RC). `det_peak` 0 selects the DS Table 6-19 base; `det_min` is
     /// unused on this chip.
+    ///
+    /// ZephCore switches the LoRa side detectors off around CAD. This driver never
+    /// enables them (it sends no side-detector command, and the chip resets with
+    /// them off), so neither `cad` nor `cad_then_tx` has anything to disable.
     async fn cad(&mut self, p: &CadParams) -> Result<bool, Self::Error> {
         let (_, cfg) = self.ensure_configured()?;
         if ![1, 2, 4, 8, 16].contains(&p.symbols) {
