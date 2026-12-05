@@ -416,7 +416,7 @@ Deliberate differences:
   - *BLE address.* The identity address is derived from the chip's MAC and differs from the one
     ZephCore uses, so re-pair the phone (this adds to the bond change above).
   - *RAK3112 images* are for development and test. They are built but not released, and have no
-    companion role. Both boards have an observer image (about 1.2 MB) and the `_uplink` repeater
+    companion role. Both boards have an observer image (about 1.0 MB) and the `_uplink` repeater
     and room-server images; only the XIAO ESP32-S3 ones are released.
 
 ## Tools

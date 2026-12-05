@@ -18,7 +18,7 @@ This page is for people who set up an observer and for contributors. The command
 - The radio settings (frequency, bandwidth, spreading factor, coding rate) of the mesh you want to
   hear. This page gives no values: use your local mesh's.
 
-The observer image is about 1.2 MB, much larger than the other ESP32-S3 roles, because it carries
+The observer image is about 1.0 MB, much larger than the other ESP32-S3 roles, because it carries
 the WiFi driver, the TCP/IP stack and the TLS library. It has no BLE: there is no phone app and no
 pairing.
 

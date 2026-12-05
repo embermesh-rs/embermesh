@@ -1,7 +1,7 @@
 name: Install the ESP32-S3 toolchain
 description: >
   Install the Espressif Rust toolchain (rustup toolchain `esp`, Xtensa GCC and clang, from espup)
-  and espflash, at the versions pinned in .github/scripts/install-esp-toolchain.sh, and put
+  and espflash, plus CMake and make for the from-C MbedTLS build, at the versions pinned in .github/scripts/install-esp-toolchain.sh, and put
   LIBCLANG_PATH and the Xtensa GCC on the environment of the following steps. The toolchain and the
   two cargo-installed tools are cached under a key of that script, so bumping a pin refreshes it.
   This repository must be checked out at $GITHUB_WORKSPACE/embermesh first. The fw-esp crates need
@@ -20,6 +20,17 @@ runs:
           ~/.cargo/bin/espup
           ~/.cargo/bin/espflash
         key: esp-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('embermesh/.github/scripts/install-esp-toolchain.sh') }}
+    # The `wifi` images (observer, uplinks) build MbedTLS from C (mbedtls-rs `use-gcc`): CMake
+    # drives it with the Xtensa GCC the step below puts on PATH, and bindgen uses the espup
+    # libclang (LIBCLANG_PATH, also set below). The runner image has cmake and make; this makes
+    # the dependency explicit and is a no-op when they are there.
+    - name: Install CMake and make
+      shell: bash
+      run: |
+        if ! command -v cmake >/dev/null || ! command -v make >/dev/null; then
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake make
+        fi
     # Does nothing for what the cache restored; installs the rest. Only a pinned version is used.
     - name: Install the Espressif toolchain and espflash
       shell: bash
