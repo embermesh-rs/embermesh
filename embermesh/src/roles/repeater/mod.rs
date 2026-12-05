@@ -753,12 +753,6 @@ impl<R: Radio, A: UplinkHook, S: Storage> Persist<S> for RepeaterRole<R, A> {
         if mask.contains(SaveMask::REGIONS) {
             note(SaveMask::REGIONS, store.save_regions(&h.regions.map).await);
         }
-        if mask.contains(SaveMask::PKTLOG) {
-            note(
-                SaveMask::PKTLOG,
-                self.zc.inner_mut().pktlog.save(store.storage()).await,
-            );
-        }
         if A::PRESENT && mask.contains(SaveMask::UPLINK) {
             // Through `store`, which already holds the volume: no other local is kept across
             // this wait, so the future is no larger for it.
@@ -774,6 +768,13 @@ impl<R: Radio, A: UplinkHook, S: Storage> Persist<S> for RepeaterRole<R, A> {
             let r = store.save_identity(id).await;
             identity_saved = r.is_ok();
             note(SaveMask::IDENTITY, r);
+        }
+        // Last, so the log never takes space a store above still needed.
+        if mask.contains(SaveMask::PKTLOG) {
+            note(
+                SaveMask::PKTLOG,
+                self.zc.inner_mut().pktlog.save(store.storage()).await,
+            );
         }
         if mask.contains(SaveMask::ACL) && !failed.contains(SaveMask::ACL) {
             self.zc.inner_mut().ts_flush.clear();
