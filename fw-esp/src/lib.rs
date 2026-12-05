@@ -1072,9 +1072,9 @@ where
     #[cfg(feature = "coex-spike")]
     spike::heap_log("ble started");
     // (10) The OTA hotspot in the OTA mode. On a failure the node reboots to normal operation.
-    #[cfg(any(not(feature = "ota"), feature = "coex-spike-sta-ota"))]
+    #[cfg(any(not(feature = "ota-ap"), feature = "coex-spike-sta-ota"))]
     let _ = ota_key_seed;
-    #[cfg(all(feature = "ota", not(feature = "coex-spike-sta-ota")))]
+    #[cfg(all(feature = "ota-ap", not(feature = "coex-spike-sta-ota")))]
     let wifi = match wifi {
         Some(w) if ota_mode => {
             start_ota_ap(spawner, w, spec, kind, driver.role().prefs(), ota_key_seed);
@@ -1168,7 +1168,7 @@ fn page_names(spec: &BoardSpec, kind: RoleKind) -> net::ota_http::PageNames {
 /// lost: it never falls back to an open hotspot), the node reboots to normal operation as soon
 /// as the mesh loop runs: without the upload page nothing else would end the OTA mode, and the
 /// companion would stay without BLE. The key is never logged.
-#[cfg(all(feature = "ota", not(feature = "coex-spike-sta-ota")))]
+#[cfg(all(feature = "ota-ap", not(feature = "coex-spike-sta-ota")))]
 fn start_ota_ap(
     spawner: Spawner,
     wifi: esp_hal::peripherals::WIFI<'static>,

@@ -31,14 +31,14 @@
 #[cfg(feature = "wifi-station")]
 pub mod conn;
 // coex-spike: `coex-spike-sta-ota` has no hotspot.
-#[cfg(all(feature = "ota", not(feature = "coex-spike-sta-ota")))]
+#[cfg(all(feature = "ota-ap", not(feature = "coex-spike-sta-ota")))]
 pub mod dhcpd;
 #[cfg(feature = "ota")]
 pub mod ota_http;
 #[cfg(feature = "wifi-station")]
 pub mod sntp;
 // coex-spike: `coex-spike-sta-ota` has no hotspot.
-#[cfg(all(feature = "ota", not(feature = "coex-spike-sta-ota")))]
+#[cfg(all(feature = "ota-ap", not(feature = "coex-spike-sta-ota")))]
 pub mod softap;
 #[cfg(feature = "wifi-station")]
 pub mod tls;
@@ -126,7 +126,7 @@ pub(crate) type NetStack = embassy_net::Stack<'static>;
 /// (never a panic, unlike `Box::new`). `v` is built on the stack first.
 #[cfg(all(
     target_os = "none",
-    feature = "ota",
+    feature = "ota-ap",
     not(feature = "coex-spike-sta-ota")
 ))]
 pub(crate) fn try_leak<T>(v: T) -> Option<&'static mut T> {
