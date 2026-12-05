@@ -1,15 +1,16 @@
-//! TLS 1.2 to the broker over MbedTLS (mbedtls-rs, the prebuilt `tls` profile).
+//! TLS 1.2 to the broker over MbedTLS (mbedtls-rs, the from-C `tls-min` profile).
 //!
 //! A session offers TLS 1.2 only (ZephCore's observer pins 1.2: many brokers mishandle a 1.3
 //! client hello) with the P-256 and P-384 key-exchange groups, and sends the broker's host name
 //! as SNI. [`TlsMode::NoVerify`](embermesh::uplink::TlsMode::NoVerify) checks no certificate
 //! (ZephCore's behaviour; open to a man in the middle). `VerifyCa` requires the broker's chain
-//! to end at the stored CA and its certificate to name the host. The prebuilt MbedTLS has no
+//! to end at the stored CA and its certificate to name the host. This MbedTLS has no
 //! wall clock, so certificate dates are not checked.
 //!
-//! The cipher suites are MbedTLS's TLS 1.2 defaults (they include ECDHE-ECDSA and ECDHE-RSA
-//! with AES-128-GCM-SHA256, which ZephCore restricts itself to): mbedtls-rs does not expose the
-//! suite list for certificate sessions.
+//! The `tls-min` build has exactly four TLS 1.2 suites: ECDHE-ECDSA and ECDHE-RSA with AES-128-GCM
+//! and AES-256-GCM (a superset of what ZephCore restricts itself to); mbedtls-rs does not expose
+//! the suite list for certificate sessions. Chains signed with SHA-1, RSA-PSS or on P-521 do not
+//! verify.
 //!
 //! The record buffers are MbedTLS's defaults (16 KiB in and out per session, on the heap):
 //! smaller ones need MbedTLS built from source, with a C toolchain at build time.
