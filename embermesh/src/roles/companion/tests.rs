@@ -3234,7 +3234,8 @@ fn a_replayed_find_me_is_dropped() {
     send_cli_raw(&mut a, &b.pub_key(), T0_RTC + 10, b"find me");
     run(&mut a, &mut b, 4000);
     assert_ne!(find_until(&b), 0);
-    assert_eq!(cli(&mut b, "find me stop"), "> off");
+    // Stopped without the owner hold, so only the replay check can refuse what follows.
+    b.role.h().find.stop();
     // The same timestamp (other text, so the packet is new) and an older one are refused.
     send_cli_raw(&mut a, &b.pub_key(), T0_RTC + 10, b"find me 30");
     run(&mut a, &mut b, 4000);
@@ -3469,4 +3470,180 @@ fn find_save_load_scenario() {
     m.rig.link.connect();
     m.step();
     assert_eq!(cli(&mut m, "get find"), "> off allow=0");
+}
+
+/// Makes `who` a listed contact on `on`.
+fn find_allow(on: &mut Node, who: &[u8; 32]) {
+    assert_eq!(cli(on, &std::format!("set find.allow {}", hex8(who))), "OK");
+}
+
+#[test]
+fn an_owner_stop_holds_off_remote_restarts_for_five_minutes() {
+    let (mut a, mut b) = pair();
+    find_allow(&mut b, &a.pub_key());
+    send_cli_raw(&mut a, &b.pub_key(), T0_RTC + 10, b"find me");
+    run(&mut a, &mut b, 4000);
+    assert_ne!(find_until(&b), 0);
+    // A press on the device stops it.
+    let mut fx = Effects::NONE;
+    b.event(crate::ui::EV_FIND_STOP, &mut fx);
+    assert_eq!(find_until(&b), 0);
+    app_messages(&mut a);
+    // The listed contact asks again: answered, but it stays off.
+    send_cli_raw(&mut a, &b.pub_key(), T0_RTC + 11, b"find me");
+    run(&mut a, &mut b, 4000);
+    assert_eq!(find_until(&b), 0);
+    let m = app_messages(&mut a);
+    assert_eq!(m.len(), 1);
+    assert!(m[0].1.starts_with(b"> off rssi="), "{:?}", m[0].1);
+    assert!(
+        b.role
+            .next_deadline(b.t)
+            .is_some_and(|d| d.wrapping_sub(b.t) <= super::find::FIND_OWNER_HOLD_MS)
+    );
+    // After five minutes it works again.
+    b.t += super::find::FIND_OWNER_HOLD_MS;
+    a.t = b.t;
+    b.step();
+    send_cli_raw(&mut a, &b.pub_key(), T0_RTC + 12, b"find me");
+    run(&mut a, &mut b, 4000);
+    assert_ne!(find_until(&b), 0);
+    // A local `find me stop` holds too; a contact with the remote-CLI flag is not held.
+    assert_eq!(cli(&mut b, "find me stop"), "> off");
+    send_cli_raw(&mut a, &b.pub_key(), T0_RTC + 13, b"find me");
+    run(&mut a, &mut b, 4000);
+    assert_eq!(find_until(&b), 0);
+    allow_cli(&mut b, &a.pub_key());
+    send_cli_raw(&mut a, &b.pub_key(), T0_RTC + 14, b"find me");
+    run(&mut a, &mut b, 4000);
+    assert_ne!(find_until(&b), 0, "an admin is not held");
+    // A local start ends the hold.
+    assert_eq!(cli(&mut b, "find me stop"), "> off");
+    assert_eq!(cli(&mut b, "find me 5"), "> on left=5s");
+    assert!(!b.role.handler().find.owner_hold(b.t));
+}
+
+#[test]
+fn a_find_me_far_from_the_clock_is_dropped() {
+    let (mut a, mut b) = pair();
+    find_allow(&mut b, &a.pub_key());
+    let w = FIND_TS_WINDOW_S;
+    for ts in [T0_RTC + w + 1, T0_RTC - w - 1] {
+        send_cli_raw(&mut a, &b.pub_key(), ts, b"find me");
+        run(&mut a, &mut b, 4000);
+        assert_eq!(find_until(&b), 0, "ts {ts}");
+    }
+    assert!(app_messages(&mut a).is_empty(), "no reply");
+    assert!(app_messages(&mut b).is_empty(), "not for the app either");
+    // Inside the window it runs (the dropped ones did not advance the replay check).
+    send_cli_raw(&mut a, &b.pub_key(), T0_RTC - w, b"find me");
+    run(&mut a, &mut b, 4000);
+    assert_ne!(find_until(&b), 0);
+}
+
+#[test]
+fn a_find_only_job_is_dropped_once_the_sender_is_denied() {
+    let mut n = Node::new(65);
+    let k = some_key(950);
+    assert_eq!(n.one(&contact_bytes(k, b"gone", None)), [RESP_CODE_OK]);
+    let mut text = heapless::Vec::new();
+    text.extend_from_slice(b"find me").unwrap();
+    // Queued while it was listed; denied before the job runs.
+    assert!(
+        n.role
+            .h()
+            .cli_queue
+            .push_back(super::handler::RemoteCli {
+                pub_key: k,
+                sender_ts: T0_RTC,
+                text,
+                rx: super::find::RxInfo {
+                    rssi: -50,
+                    snr_q4: 0,
+                    hops: 0,
+                },
+                find_only: true,
+            })
+            .is_ok()
+    );
+    n.step();
+    assert_eq!(find_until(&n), 0);
+    assert!(n.radio().tx_log.is_empty(), "no reply sent");
+}
+
+#[test]
+fn a_tagged_find_me_takes_the_remote_path() {
+    let (mut a, mut b) = pair();
+    allow_cli(&mut b, &a.pub_key());
+    a.one(&send_txt(&b.pub_key(), 3, 0, b"ab|find me 9"));
+    run(&mut a, &mut b, 4000);
+    let m = app_messages(&mut a);
+    assert_eq!(m.len(), 1);
+    assert!(
+        m[0].1.starts_with(b"ab|> on left=") && m[0].1.ends_with(b" rssi=-60 snr=8.00 hops=0"),
+        "{:?}",
+        m[0].1
+    );
+    // A listed contact may tag it too.
+    let (mut c, mut d) = pair();
+    find_allow(&mut d, &c.pub_key());
+    send_cli_raw(&mut c, &d.pub_key(), T0_RTC + 10, b"xy|find me");
+    run(&mut c, &mut d, 4000);
+    assert_ne!(find_until(&d), 0);
+    assert!(app_messages(&mut c)[0].1.starts_with(b"xy|> on left="));
+}
+
+#[test]
+fn a_flat_battery_ends_the_alert() {
+    let mut n = Node::new(66);
+    assert_eq!(cli(&mut n, "find me 600"), "> on left=600s");
+    n.rig.board.battery_mv = Some(3100);
+    n.rig.board.external_powered = Some(false);
+    let fx = low_battery_steps(&mut n, 30_000, 3);
+    assert!(fx[2].low_battery);
+    assert_eq!(
+        find_until(&n),
+        0,
+        "off in the step that decides the power-off"
+    );
+    // With the v-contact on, the power-off waits for the notice, the alert does not.
+    let mut v = vc_node(67);
+    assert_eq!(cli(&mut v, "find me 600"), "> on left=600s");
+    v.rig.board.battery_mv = Some(3100);
+    v.rig.board.external_powered = Some(false);
+    let fx = low_battery_steps(&mut v, 30_000, 3);
+    assert!(fx.iter().all(|f| !f.low_battery), "the notice goes first");
+    assert!(v.role.shutdown_at.is_some());
+    assert_eq!(find_until(&v), 0);
+}
+
+#[test]
+fn a_failed_find_acl_save_is_retried() {
+    let mut n = Node::new(68);
+    let k = some_key(960);
+    assert_eq!(n.one(&contact_bytes(k, b"pal", None)), [RESP_CODE_OK]);
+    n.drain();
+    assert!(n.rig.link.push_rx(b"\x42set find.allow pal"));
+    assert!(n.step().save.contains(SaveMask::FIND));
+    n.store.fail_writes = 1;
+    assert!(block_on(n.role.save(SaveMask::FIND, &mut n.store)).is_err());
+    assert_eq!(n.role.h().find_retry, Some(CONTACTS_RETRY_MS));
+    assert_eq!(n.role.next_deadline(n.t), Some(n.t));
+    assert!(!n.step().save.contains(SaveMask::FIND));
+    assert_eq!(n.role.h().dirty_find, Some(n.t + CONTACTS_RETRY_MS));
+    n.t += CONTACTS_RETRY_MS;
+    assert!(n.step().save.contains(SaveMask::FIND));
+    block_on(n.role.save(SaveMask::FIND, &mut n.store)).expect("save");
+    assert_eq!(n.role.h().find_retry, None);
+    assert!(
+        n.store
+            .get(crate::datastore::paths::COMPANION_FIND_ACL)
+            .is_some()
+    );
+    // A retry still pending is flushed with a halt.
+    n.store.fail_writes = 1;
+    assert!(block_on(n.role.save(SaveMask::FIND, &mut n.store)).is_err());
+    n.step();
+    assert!(n.rig.link.push_rx(b"\x13reboot"));
+    assert!(n.step().save.contains(SaveMask::FIND));
 }

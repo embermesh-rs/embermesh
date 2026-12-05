@@ -656,7 +656,8 @@ async fn serve<C: ConnUpdateController>(
     let mut pairing_started = false;
     // The link was ever encrypted (a bonded reconnect): never penalised.
     let mut was_encrypted = false;
-    // Connection-parameter pacing for this link; dropped with it.
+    // Connection-parameter pacing for this link: every connection starts from `new()` (the
+    // phone's parameters, no refusals) and the state is dropped with the link.
     let mut pace = ConnPace::new();
     let end = loop {
         let up = shared.link_up.load(core::sync::atomic::Ordering::Acquire);
@@ -936,18 +937,48 @@ async fn request_pace<C: ConnUpdateController>(
     pace: &mut ConnPace,
     req: PaceRequest,
 ) {
-    let ok = request_conn_params(stack, conn, req).await;
-    pace.on_result(req, ok);
+    match request_conn_params(stack, conn, req).await {
+        ParamsOutcome::Sent => pace.on_result(req, true),
+        ParamsOutcome::Busy => pace.on_busy(req),
+        ParamsOutcome::Failed => pace.on_result(req, false),
+    }
+}
+
+/// How a connection-parameter request went, as far as the host can tell.
+///
+/// TrouBLE reports the status of the LE Connection Update command (or, on the L2CAP path, only
+/// that the request was sent), not the phone's answer: a phone that rejects or ignores the
+/// parameters is not seen here. So the refusal cap counts the failures the host does see, less
+/// the passing ones: a link-layer procedure collision or a busy controller is retried instead.
+enum ParamsOutcome {
+    /// The request went out.
+    Sent,
+    /// Another procedure was in progress, or the controller was busy: try again later.
+    Busy,
+    /// Any other failure: counts as a refusal.
+    Failed,
+}
+
+/// Whether a request failure is a passing one (see [`ParamsOutcome::Busy`]).
+fn is_transient<E>(e: &BleHostError<E>) -> bool {
+    use bt_hci::param::Error as Hci;
+    match e {
+        BleHostError::BleHost(trouble_host::Error::Busy) => true,
+        BleHostError::BleHost(trouble_host::Error::Hci(h)) => matches!(
+            *h,
+            Hci::LMP_LL_COLLISION | Hci::DIFFERENT_TRANSACTION_COLLISION | Hci::CONTROLLER_BUSY
+        ),
+        _ => false,
+    }
 }
 
 /// Asks the phone for the burst or the relaxed connection parameters. The phone may refuse or
-/// pick other values; a failure only costs power, so it is logged. True when the request went
-/// through.
+/// pick other values; a failure only costs power, so it is logged.
 async fn request_conn_params<C: ConnUpdateController>(
     stack: &Stack<'_, C, DefaultPacketPool>,
     conn: &GattConnection<'_, '_, DefaultPacketPool>,
     req: PaceRequest,
-) -> bool {
+) -> ParamsOutcome {
     let unit = Duration::from_micros(1_250);
     let (min, max, latency) = match req {
         PaceRequest::Fast => (
@@ -977,11 +1008,15 @@ async fn request_conn_params<C: ConnUpdateController>(
                     log::info!("conn params requested: relaxed, 15-45 ms, latency 4");
                 }
             }
-            true
+            ParamsOutcome::Sent
+        }
+        Err(e) if is_transient(&e) => {
+            log::info!("conn param update busy, retrying: {e:?}");
+            ParamsOutcome::Busy
         }
         Err(e) => {
             log::warn!("conn param update failed: {e:?}");
-            false
+            ParamsOutcome::Failed
         }
     }
 }
