@@ -29,6 +29,9 @@ pub const PKTLOG_FLUSH_BYTES: usize = 768;
 /// The buffered lines are written this long after the first of them.
 pub const PKTLOG_FLUSH_MS: u32 = 60_000;
 
+/// Least time between two timed or size-triggered flushes, so traffic in range cannot make the
+/// node rewrite flash faster than this. `log stop`, `log erase`, `log` and a halt are not held.
+pub const PKTLOG_MIN_GAP_MS: u32 = 30_000;
 /// Free blocks the log leaves on the volume. The smallest `/lfs` is the nRF54L15's 23 blocks
 /// of 4 KiB (the nRF52840 has 32), of which the log may fill about 5 for its two segments; the
 /// rest is for the files that matter more, each rewritten with a spare copy.
@@ -72,6 +75,9 @@ pub struct PacketLog {
     first_unflushed_ms: u32,
     /// Write the buffer at the next step (`log stop`).
     flush_now: bool,
+    /// Millisecond clock at the last flush; only meaningful once `flushed_before` is set.
+    last_flush_ms: u32,
+    flushed_before: bool,
     /// `log erase` was given: the next save removes both segments.
     erase_pending: bool,
     /// `log` was given: the role holds back its reply for the dump.
@@ -104,6 +110,8 @@ impl PacketLog {
             resolved: false,
             first_unflushed_ms: 0,
             flush_now: false,
+            last_flush_ms: 0,
+            flushed_before: false,
             erase_pending: false,
             dump_requested: false,
             tail: Vec::new(),
@@ -271,9 +279,13 @@ impl PacketLog {
         if self.buf.is_empty() {
             return false;
         }
+        let spaced = !self.flushed_before
+            || (now_ms.wrapping_sub(self.last_flush_ms) as i32) >= PKTLOG_MIN_GAP_MS as i32;
         self.flush_now
-            || self.buf.len() >= PKTLOG_FLUSH_BYTES
-            || (now_ms.wrapping_sub(self.first_unflushed_ms) as i32) >= PKTLOG_FLUSH_MS as i32
+            || (spaced
+                && (self.buf.len() >= PKTLOG_FLUSH_BYTES
+                    || (now_ms.wrapping_sub(self.first_unflushed_ms) as i32)
+                        >= PKTLOG_FLUSH_MS as i32))
     }
 
     /// Whether the role should add `SaveMask::PKTLOG` now: a flush is due, an erase is waiting,
@@ -282,48 +294,41 @@ impl PacketLog {
         self.erase_pending || self.flush_due(now_ms) || (halting && !self.buf.is_empty())
     }
 
-    /// When the age flush falls due, if lines are buffered.
+    /// When the next flush falls due, if lines are buffered: the age flush, or for a buffer that
+    /// is already large, the end of the minimum gap. Never earlier than `flush_due` allows,
+    /// since the age is longer than the gap.
     pub fn next_deadline(&self) -> Option<u32> {
-        (!self.buf.is_empty()).then(|| self.first_unflushed_ms.wrapping_add(PKTLOG_FLUSH_MS))
+        if self.buf.is_empty() {
+            return None;
+        }
+        Some(
+            if self.flushed_before && self.buf.len() >= PKTLOG_FLUSH_BYTES {
+                self.last_flush_ms.wrapping_add(PKTLOG_MIN_GAP_MS)
+            } else {
+                self.first_unflushed_ms.wrapping_add(PKTLOG_FLUSH_MS)
+            },
+        )
     }
 
-    /// Picks the segment to append to, once: with both files present, the one under the cap, or
-    /// the smaller one.
+    /// Picks the segment to append to, once, from the files left by the last run.
     async fn resolve<S: Storage>(&mut self, s: &mut S) {
         if core::mem::replace(&mut self.resolved, true) {
             return;
         }
-        let a = s.len(PKTLOG_PATHS[0]).await.ok();
-        let b = s.len(PKTLOG_PATHS[1]).await.ok();
+        let a = segment(s, 0).await.ok();
+        let b = segment(s, 1).await.ok();
+        // A segment that was left behind ends with an empty line (see `append`), which no other
+        // segment does, so the one without it is the active one. This does not look at the
+        // clock. If neither or both are closed (a power cut at the wrong moment), the shorter.
         self.active = match (a, b) {
-            (Some(_), Some(_)) => {
-                // A segment that was left behind ends with an empty line (see `append`), which
-                // no other segment does, so the one without it is the active one. This does
-                // not look at the clock. If neither or both are closed (a power cut at the
-                // wrong moment), the shorter one.
-                let (ca, cb) = (self.closed(s, 0).await, self.closed(s, 1).await);
-                match (ca, cb) {
-                    (true, false) => 1,
-                    (false, true) => 0,
-                    _ => u8::from(b < a),
-                }
-            }
+            (Some((la, ca)), Some((lb, cb))) => match (ca, cb) {
+                (true, false) => 1,
+                (false, true) => 0,
+                _ => u8::from(lb < la),
+            },
             (None, Some(_)) => 1,
             _ => 0,
         };
-    }
-
-    /// Whether segment `idx` was closed by a rotation: its last two bytes are `"\n\n"`.
-    async fn closed<S: Storage>(&self, s: &mut S, idx: usize) -> bool {
-        let path = PKTLOG_PATHS[idx];
-        let Ok(len) = s.len(path).await else {
-            return false;
-        };
-        let mut tail = [0u8; 2];
-        let Some(at) = len.checked_sub(2) else {
-            return false;
-        };
-        matches!(s.read(path, at, &mut tail).await, Ok(2)) && tail == *b"\n\n"
     }
 
     /// The save step: removes both segments when `log erase` asked, then writes the buffer.
@@ -351,6 +356,8 @@ impl PacketLog {
         if self.buf.is_empty() {
             return Ok(());
         }
+        self.last_flush_ms = self.now_ms;
+        self.flushed_before = true;
         let r = self.append(s).await;
         if r.is_err() {
             let lines = self.buf.iter().filter(|&&b| b == b'\n').count();
@@ -362,45 +369,36 @@ impl PacketLog {
 
     async fn append<S: Storage>(&mut self, s: &mut S) -> Result<(), StoreError> {
         self.resolve(s).await;
-        let mut len = match s.len(PKTLOG_PATHS[usize::from(self.active)]).await {
-            Ok(n) => Some(n),
+        let seg = match segment(s, usize::from(self.active)).await {
+            Ok(x) => Some(x),
             Err(StoreError::NotFound) => None,
             Err(e) => return Err(e),
         };
-        let used = len.unwrap_or(0);
+        let (used, closed) = seg.unwrap_or((0, false));
+        let mut len = seg.map(|x| x.0);
         // One byte is kept for the closing empty line.
         if used > 0 && used as usize + self.buf.len() + 1 > PKTLOG_SEGMENT_MAX as usize {
-            let cur = PKTLOG_PATHS[usize::from(self.active)];
             let other = 1 - self.active;
-            match s.remove(PKTLOG_PATHS[usize::from(other)]).await {
-                Ok(()) | Err(StoreError::NotFound) => {}
-                Err(e) => return Err(e),
-            }
+            remove_seg(s, usize::from(other)).await?;
             // Mark the old segment as closed so a boot can tell which one is newer without
             // trusting the clock. Skipped when an earlier, interrupted rotation did it.
-            if !self.closed(s, usize::from(self.active)).await {
-                s.write_at(cur, used, b"\n").await?;
+            if !closed {
+                write_seg(s, usize::from(self.active), Some(used), b"\n").await?;
             }
             self.active = other;
             len = None;
         }
-        let path = PKTLOG_PATHS[usize::from(self.active)];
-        self.check_room(s, path).await?;
-        match len {
-            None => {
-                s.write_in_place(path, &mut SliceSource::new(&self.buf))
-                    .await
-            }
-            Some(at) => s.write_at(path, at, &self.buf).await,
-        }
+        let idx = usize::from(self.active);
+        self.check_room(s, idx).await?;
+        write_seg(s, idx, len, &self.buf).await
     }
 
     /// Refuses the write when it would leave fewer than [`PKTLOG_RESERVE_BLOCKS`] blocks free
     /// on the volume: prefs, the ACL and the identity must always be able to save. The new
     /// bytes may need a fresh block, and the file system a spare one while it rewrites the
     /// tail, hence the `+ 1`.
-    async fn check_room<S: Storage>(&self, s: &mut S, path: &str) -> Result<(), StoreError> {
-        let Some(f) = s.free_blocks(path).await? else {
+    async fn check_room<S: Storage>(&self, s: &mut S, idx: usize) -> Result<(), StoreError> {
+        let Some(f) = s.free_blocks(PKTLOG_PATHS[idx]).await? else {
             return Ok(());
         };
         let need = (self.buf.len() as u32).div_ceil(f.block_size.max(1)) + 1;
@@ -413,8 +411,8 @@ impl PacketLog {
     /// Removes both segments and forgets the buffered lines (`log erase`). Files that are not
     /// there are fine.
     pub async fn erase<S: Storage>(&mut self, s: &mut S) {
-        for path in PKTLOG_PATHS {
-            let _ = s.remove(path).await;
+        for idx in 0..PKTLOG_PATHS.len() {
+            let _ = remove_seg(s, idx).await;
         }
         self.buf.clear();
         self.active = 0;
@@ -423,17 +421,28 @@ impl PacketLog {
         self.erase_pending = false;
     }
 
-    /// Streams the log to `out`: the buffered lines are written first, then the full segment,
-    /// then the active one, then the held `log` reply.
+    /// Streams the log to `out`: the full segment first (the role saves the buffered lines
+    /// before it asks for the dump), then the active one, then the held `log` reply. One loop
+    /// and one `emit` call serve all three, which keeps the code small.
     pub async fn dump<S: Storage, K: DumpSink + ?Sized>(&mut self, s: &mut S, out: &mut K) {
-        // A failed write drops the lines and counts them; the dump goes on with what is stored.
-        let _ = self.flush(s).await;
         self.resolve(s).await;
         let newer = usize::from(self.active);
-        for idx in [1 - newer, newer] {
-            let mut buf = [0u8; DUMP_CHUNK];
+        let mut buf = [0u8; DUMP_CHUNK];
+        for part in 0..3 {
             let mut at = 0u32;
-            while let Ok(n) = s.read(PKTLOG_PATHS[idx], at, &mut buf).await {
+            loop {
+                let n = match part {
+                    0 | 1 => read_seg(s, if part == 0 { 1 - newer } else { newer }, at, &mut buf)
+                        .await
+                        .unwrap_or(0),
+                    // The held reply fits one chunk.
+                    _ if at == 0 => {
+                        let n = self.tail.len().min(DUMP_CHUNK);
+                        buf[..n].copy_from_slice(&self.tail[..n]);
+                        n
+                    }
+                    _ => 0,
+                };
                 if n == 0 {
                     break;
                 }
@@ -444,11 +453,53 @@ impl PacketLog {
                 at = at.saturating_add(n as u32);
             }
         }
-        if !self.tail.is_empty() {
-            emit(out, &self.tail).await;
-            self.tail.clear();
-        }
+        self.tail.clear();
     }
+}
+
+/// Each storage call has one call site, because the volume code behind it is large.
+async fn remove_seg<S: Storage>(s: &mut S, idx: usize) -> Result<(), StoreError> {
+    match s.remove(PKTLOG_PATHS[idx]).await {
+        Err(StoreError::NotFound) => Ok(()),
+        r => r,
+    }
+}
+
+async fn read_seg<S: Storage>(
+    s: &mut S,
+    idx: usize,
+    at: u32,
+    buf: &mut [u8],
+) -> Result<usize, StoreError> {
+    s.read(PKTLOG_PATHS[idx], at, buf).await
+}
+
+/// Appends `data` at `at`, or creates the segment with `data` when `at` is `None`.
+async fn write_seg<S: Storage>(
+    s: &mut S,
+    idx: usize,
+    at: Option<u32>,
+    data: &[u8],
+) -> Result<(), StoreError> {
+    let path = PKTLOG_PATHS[idx];
+    if at.is_none() {
+        // `write_atomic` is already in the image for the other stores; `write_in_place` would
+        // be a second copy of the file-writing code for this one use.
+        s.write_atomic(path, &mut SliceSource::new(&[])).await?;
+    }
+    s.write_at(path, at.unwrap_or(0), data).await
+}
+
+/// Length of segment `idx` and whether a rotation closed it (its last two bytes are `"\n\n"`).
+async fn segment<S: Storage>(s: &mut S, idx: usize) -> Result<(u32, bool), StoreError> {
+    let path = PKTLOG_PATHS[idx];
+    let len = s.len(path).await?;
+    let mut tail = [0u8; 2];
+    let closed = match len.checked_sub(2) {
+        Some(at) => matches!(read_seg(s, idx, at, &mut tail).await, Ok(2)) && tail == *b"\n\n",
+        None => false,
+    };
+    Ok((len, closed))
 }
 
 /// Writes all of `data` to `out`, waiting whenever the sink is full. False when the sink gave up.
@@ -499,6 +550,8 @@ mod tests {
     }
 
     fn dump_all(l: &mut PacketLog, s: &mut Ram) -> StdVec<u8> {
+        // The role saves before it dumps.
+        let _ = block_on(l.save(s));
         let mut got = StdVec::new();
         block_on(l.dump(s, &mut |b: &[u8]| got.extend_from_slice(b)));
         got
@@ -634,6 +687,40 @@ mod tests {
     }
 
     #[test]
+    fn flushes_are_spaced_and_a_full_buffer_drops() {
+        let p = pkt(PAYLOAD_TYPE_ADVERT, false, &[0; 4]);
+        let mut l = log_on();
+        let mut s = Ram::new();
+        while l.buffered() < PKTLOG_FLUSH_BYTES {
+            l.push_tx(&p, 1);
+        }
+        assert!(l.flush_due(1_000), "the first flush is not held");
+        block_on(l.flush(&mut s)).expect("flush");
+        // Traffic fills the buffer again right away: no flush inside the gap.
+        l.set_clock(T0, 2_000);
+        while l.buffered() < PKTLOG_FLUSH_BYTES {
+            l.push_tx(&p, 1);
+        }
+        assert!(!l.flush_due(2_000));
+        assert!(!l.flush_due(1_000 + PKTLOG_MIN_GAP_MS - 1));
+        assert_eq!(l.next_deadline(), Some(1_000 + PKTLOG_MIN_GAP_MS));
+        assert!(l.flush_due(1_000 + PKTLOG_MIN_GAP_MS));
+        // Meanwhile a full buffer drops new lines and counts them.
+        for _ in 0..20 {
+            l.push_tx(&p, 1);
+        }
+        assert!(l.buffered() <= BUF_LEN && l.dropped() > 0);
+        // A halt, `log stop` and a dump are not held back.
+        assert!(l.save_wanted(2_000, true));
+        l.set_on(false);
+        assert!(l.flush_due(2_000));
+        block_on(l.save(&mut s)).expect("save");
+        assert_eq!(l.buffered(), 0);
+        // The age limit is longer than the gap, so a deadline is never already past.
+        const _: () = assert!(PKTLOG_FLUSH_MS > PKTLOG_MIN_GAP_MS);
+    }
+
+    #[test]
     fn full_buffer_drops_and_counts() {
         let mut l = log_on();
         let p = pkt(PAYLOAD_TYPE_ADVERT, false, &[0; 4]);
@@ -664,7 +751,7 @@ mod tests {
     }
 
     #[test]
-    fn dump_flushes_first_and_ends_with_the_held_reply() {
+    fn dump_after_the_save_ends_with_the_held_reply() {
         let mut l = log_on();
         let mut s = Ram::new();
         l.push_tx(&pkt(PAYLOAD_TYPE_ADVERT, false, &[0; 4]), 7);
@@ -706,7 +793,7 @@ mod tests {
                 &pkt(PAYLOAD_TYPE_ADVERT, false, &[0; 4]),
                 (i % 200) as usize,
             );
-            if l.flush_due(1_000) {
+            if l.buffered() >= PKTLOG_FLUSH_BYTES {
                 block_on(l.flush(s)).expect("flush");
             }
         }

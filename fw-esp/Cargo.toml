@@ -402,6 +402,10 @@ opt-level = 3
 [profile.release.package.aes]
 opt-level = 3
 
+# The role logic and the CLI are not time-critical: "z" is smaller than "s".
+[profile.release.package.embermesh]
+opt-level = "z"
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 missing_docs = "warn"

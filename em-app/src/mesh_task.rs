@@ -194,12 +194,13 @@ fn merge_halt(role: Option<Halt>, platform: Option<Halt>) -> Option<Halt> {
 
 /// Writes the shutdown reason before a power-off (`U` for the user, `L` for a low battery), so the
 /// next boot can say why. Best effort: a failed write is logged and the node still powers off. A
-/// reboot records nothing.
+/// reboot, and a low-battery power-off the app was already told about, record nothing.
 async fn record_halt_reason<S: Storage>(s: &mut S, h: Halt) {
     let code = match h {
         Halt::PowerOff => SHUTDOWN_USER,
         Halt::LowBattery => SHUTDOWN_LOW_VOLTAGE,
-        Halt::Reboot(_) => return,
+        // The app was told live; the next boot must not report it again (ZephCore).
+        Halt::LowBatteryNotified | Halt::Reboot(_) => return,
     };
     if let Err(e) = save_shutdown_reason(s, code).await {
         ::log::warn!("shutdown reason {code:#04x} not saved: {e}");
@@ -245,6 +246,7 @@ async fn mesh_iteration<Ro: Role + Persist<S> + RoleInfo, S: Storage>(
             console: &mut *io.console,
             ms: io.ms,
             stalled_since: None,
+            started: io.ms.millis(),
         };
         let rep = perform_with_console(d.role_mut(), &step, s, &mut sink).await;
         log_report(&rep);
@@ -257,6 +259,9 @@ async fn mesh_iteration<Ro: Role + Persist<S> + RoleInfo, S: Storage>(
 
 /// How long a packet-log dump waits for the console to drain before it gives up.
 const DUMP_STALL_MS: u32 = 3_000;
+/// The longest a whole dump may take, so a reader that takes a few bytes at a time cannot hold
+/// the mesh task for long.
+const DUMP_TOTAL_MS: u32 = 60_000;
 /// Pause between checks for console room while a dump waits.
 const DUMP_POLL_MS: u64 = 5;
 
@@ -268,10 +273,21 @@ struct ConsoleSink<'a> {
     ms: &'a EmbassyMillis,
     /// When the sink last found the console full with no byte taken since.
     stalled_since: Option<u32>,
+    /// When the dump began.
+    started: u32,
+}
+
+impl ConsoleSink<'_> {
+    fn out_of_time(&self) -> bool {
+        self.ms.millis().wrapping_sub(self.started) >= DUMP_TOTAL_MS
+    }
 }
 
 impl DumpSink for ConsoleSink<'_> {
     fn write(&mut self, data: &[u8]) -> usize {
+        if self.out_of_time() {
+            return 0;
+        }
         let n = data.len().min(self.console.write_room());
         if n > 0 {
             self.console.write(&data[..n]);
@@ -281,6 +297,9 @@ impl DumpSink for ConsoleSink<'_> {
     }
 
     async fn wait(&mut self) -> bool {
+        if self.out_of_time() {
+            return false;
+        }
         let now = self.ms.millis();
         let since = *self.stalled_since.get_or_insert(now);
         if now.wrapping_sub(since) >= DUMP_STALL_MS {
@@ -410,12 +429,29 @@ mod tests {
             console: &mut con,
             ms: &ms,
             stalled_since: Some(0),
+            started: ms.millis(),
         };
         assert_eq!(sink.write(b"0123456789abcdef"), 10);
         assert_eq!(sink.stalled_since, None, "progress clears the stall");
         assert_eq!(sink.write(b"abc"), 0, "full console: nothing is dropped");
         assert_eq!(sink.write(b""), 0);
         assert_eq!(con.0, b"0123456789");
+    }
+
+    #[test]
+    fn dump_sink_gives_up_after_the_total_time() {
+        let ms = EmbassyMillis;
+        let mut con = Small(Vec::new(), 100);
+        let mut sink = ConsoleSink {
+            console: &mut con,
+            ms: &ms,
+            stalled_since: None,
+            // Began a minute and a second ago.
+            started: ms.millis().wrapping_sub(DUMP_TOTAL_MS + 1_000),
+        };
+        assert_eq!(sink.write(b"abc"), 0, "nothing is written once out of time");
+        assert!(!block_on(sink.wait()));
+        assert!(con.0.is_empty());
     }
 
     type Store = RamStorage<12, 6144>;
@@ -945,10 +981,12 @@ mod tests {
             block_on(record_halt_reason(&mut s, h));
             assert_eq!(block_on(take_shutdown_reason(&mut s)), Ok(want));
         }
-        // A reboot leaves no marker.
-        let mut s = Store::new();
-        block_on(record_halt_reason(&mut s, Halt::Reboot(RebootKind::Normal)));
-        assert_eq!(block_on(s.len(SHUTDOWN_REASON)), Err(StoreError::NotFound));
+        // A reboot, and a low-battery power-off the app was told about, leave no marker.
+        for h in [Halt::Reboot(RebootKind::Normal), Halt::LowBatteryNotified] {
+            let mut s = Store::new();
+            block_on(record_halt_reason(&mut s, h));
+            assert_eq!(block_on(s.len(SHUTDOWN_REASON)), Err(StoreError::NotFound));
+        }
         // A failing write is best effort: nothing panics and nothing is left over.
         let mut s = Store::new();
         s.fail_writes = 1;
