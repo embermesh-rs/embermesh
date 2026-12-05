@@ -174,8 +174,12 @@ pub fn cache_storage_usage(u: StorageUsage) {
 
 /// Whether `kind` takes WiFi OTA updates through the hotspot (a reboot into the OTA mode): the
 /// companion, the repeater and the room server. The observer uses its own station instead; the
-/// sensor and the KISS modem have no OTA.
+/// sensor and the KISS modem have no OTA. False in an image without the hotspot code (no
+/// `ota-ap`): those roles then have no WiFi OTA at all (`start ota` says unavailable).
 pub const fn ota_ap_role(kind: RoleKind) -> bool {
+    if !cfg!(feature = "ota-ap") {
+        return false;
+    }
     // coex-spike: `coex-spike-sta-ota` has no hotspot (see [`ota_sta_role`]).
     if cfg!(feature = "coex-spike-sta-ota") {
         return false;
