@@ -37,7 +37,7 @@ use meshcore::txt::{
 };
 
 use super::blobs::{BlobIo, PutQueue};
-use super::find::{Find, HOPS_UNKNOWN, RxInfo, parse_find_me};
+use super::find::{Find, HOPS_UNKNOWN, RxInfo, parse_find_me, split_tag};
 use crate::cli::offgrid::offgrid_active;
 use crate::ext::timesync::MeshTimeSync;
 use crate::link::Frame;
@@ -403,6 +403,10 @@ pub struct CompanionHandler {
     /// A channels or prefs save failed: re-arm the write after this many ms.
     pub(crate) channels_retry: Option<u32>,
     pub(crate) prefs_retry: Option<u32>,
+    /// A `/find_acl` save failed: re-arm the write after this many ms, and its deadline. A deny
+    /// must not be lost across a reboot.
+    pub(crate) find_retry: Option<u32>,
+    pub(crate) dirty_find: Option<u32>,
     /// Most contacts the contacts file can still be rewritten with (`None`: no limit known).
     pub(crate) contacts_max: Option<usize>,
     /// A `contacts3` save failed: re-arm the lazy write after this many ms.
@@ -491,6 +495,8 @@ impl CompanionHandler {
             time_tag_at: 0,
             channels_retry: None,
             prefs_retry: None,
+            find_retry: None,
+            dirty_find: None,
             known_contacts: 0,
             overwrote: false,
             last_msgwait_ms: 0,
@@ -1187,7 +1193,7 @@ impl ChatHandler for CompanionHandler {
         // and nothing else; any other line from it goes to the app as from anyone.
         let find_only = !remote_cli
             && self.find.is_allowed(&contact.id.pub_key)
-            && matches!(parse_find_me(cli_line(text)), Some(Ok(_)));
+            && matches!(parse_find_me(split_tag(cli_line(text)).1), Some(Ok(_)));
         if remote_cli || find_only {
             // Timestamp 0 would run as a local command; an old one is a replay. Both are dropped.
             if !self.cli_ts_fresh(&contact.id.pub_key, sender_timestamp) {

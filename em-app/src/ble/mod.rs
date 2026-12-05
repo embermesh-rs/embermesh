@@ -576,7 +576,11 @@ pub enum PaceRequest {
 /// Per-connection pacing: asks for fast parameters while the app writes in bursts and for relaxed
 /// ones when it goes quiet. Pure: the caller supplies a millisecond clock (wrapping `u32`) and
 /// performs the requests. A request returned is counted as made; report its outcome with
-/// [`on_result`](Self::on_result) before asking for anything else.
+/// [`on_result`](Self::on_result) (or [`on_busy`](Self::on_busy)) before asking for anything
+/// else.
+///
+/// One per connection: each link starts from [`new`](Self::new) (the phone's parameters, no
+/// refusals), and dropping the link drops its state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConnPace {
     state: Pace,
@@ -704,6 +708,13 @@ impl ConnPace {
             return wanted.then(|| self.issue(req, now_ms)).flatten();
         }
         self.issue(PaceRequest::Relaxed, now_ms)
+    }
+
+    /// A request returned by this machine could not be started for a passing reason (another
+    /// link-layer procedure in progress, a busy controller). It is not a refusal: it is retried
+    /// once the minimum gap has passed (a fast one only while the app is still writing).
+    pub fn on_busy(&mut self, req: PaceRequest) {
+        self.deferred = Some(req);
     }
 
     /// The outcome of a request returned by this machine. A refused fast request counts toward
@@ -1180,6 +1191,14 @@ mod tests {
         assert!(!s.take_conn_params_request());
     }
 
+    /// A burst at `t` and `t + 100` whose fast request the phone refused.
+    fn fast_refused(p: &mut ConnPace, t: u32) {
+        assert_eq!(p.on_write(t), None);
+        assert_eq!(p.on_write(t + 100), Some(PaceRequest::Fast));
+        p.on_result(PaceRequest::Fast, false);
+        assert_eq!(p.state(), Pace::Phone);
+    }
+
     fn fast(p: &mut ConnPace, t: u32) {
         assert_eq!(p.on_write(t), None);
         assert_eq!(p.on_write(t + 100), Some(PaceRequest::Fast));
@@ -1277,6 +1296,99 @@ mod tests {
         assert_eq!(r.on_sync_finished(0), Some(PaceRequest::Relaxed));
         r.on_result(PaceRequest::Relaxed, false);
         assert_eq!(r.due_ms(10), None);
+    }
+
+    #[test]
+    fn pace_sync_finished_in_the_gap_is_deferred_and_consumed() {
+        let mut p = ConnPace::new();
+        // A refused fast request leaves the link on the phone's parameters and starts the gap.
+        fast_refused(&mut p, 0);
+        assert_eq!(p.on_sync_finished(500), None);
+        assert_eq!(p.due_ms(500), Some(100 + PACE_MIN_GAP_MS - 500));
+        assert_eq!(p.poll(PACE_MIN_GAP_MS + 99), None);
+        assert_eq!(p.poll(PACE_MIN_GAP_MS + 100), Some(PaceRequest::Relaxed));
+        p.on_result(PaceRequest::Relaxed, true);
+        assert_eq!(p.state(), Pace::Relaxed);
+        // Consumed: nothing more is due or returned.
+        assert_eq!(p.due_ms(PACE_MIN_GAP_MS + 100), None);
+        assert_eq!(p.poll(10 * PACE_MIN_GAP_MS), None);
+    }
+
+    #[test]
+    fn pace_deferred_relaxed_then_a_burst_goes_fast() {
+        let mut p = ConnPace::new();
+        fast_refused(&mut p, 0);
+        assert_eq!(p.on_sync_finished(300), None);
+        // The app writes in a burst before the gap is over: the burst wins.
+        assert_eq!(p.on_write(400), None);
+        assert_eq!(p.on_write(500), None);
+        let gap_end = 100 + PACE_MIN_GAP_MS;
+        assert_eq!(p.poll(gap_end), Some(PaceRequest::Fast));
+        p.on_result(PaceRequest::Fast, true);
+        assert_eq!(p.state(), Pace::Fast);
+        // The deferred request is gone: next is the idle fall back.
+        assert_eq!(p.due_ms(gap_end), Some(PACE_IDLE_MS - (gap_end - 500)));
+        assert_eq!(p.poll(gap_end + 1), None);
+    }
+
+    #[test]
+    fn pace_deferred_fast_then_sync_finished_asks_relaxed() {
+        let mut p = ConnPace::new();
+        fast_refused(&mut p, 0);
+        // A second burst inside the gap is held back...
+        assert_eq!(p.on_write(300), None);
+        assert_eq!(p.on_write(400), None);
+        assert_eq!(p.due_ms(400), Some(100 + PACE_MIN_GAP_MS - 400));
+        // ...then the sync finishes: the relaxed request replaces it.
+        assert_eq!(p.on_sync_finished(600), None);
+        let gap_end = 100 + PACE_MIN_GAP_MS;
+        assert_eq!(p.poll(gap_end), Some(PaceRequest::Relaxed));
+        p.on_result(PaceRequest::Relaxed, true);
+        assert_eq!(p.due_ms(gap_end), None);
+        assert_eq!(p.poll(gap_end + PACE_MIN_GAP_MS), None);
+    }
+
+    #[test]
+    fn pace_busy_is_retried_not_counted() {
+        let mut p = ConnPace::new();
+        for i in 0..2 * u32::from(PACE_MAX_REFUSALS) {
+            let t = i * (PACE_MIN_GAP_MS + 10);
+            if i == 0 {
+                assert_eq!(p.on_write(t), None);
+                assert_eq!(p.on_write(t + 1), Some(PaceRequest::Fast));
+            } else {
+                // The app keeps writing; the retry comes from the timer.
+                assert_eq!(p.on_write(t), None);
+                assert_eq!(p.poll(t), Some(PaceRequest::Fast), "retry {i}");
+            }
+            p.on_busy(PaceRequest::Fast);
+            assert_eq!(p.state(), Pace::Phone);
+        }
+        // Never counted as refusals: an accepted retry still goes fast.
+        let t = 2 * u32::from(PACE_MAX_REFUSALS) * (PACE_MIN_GAP_MS + 10);
+        assert_eq!(p.on_write(t), None);
+        assert_eq!(p.poll(t), Some(PaceRequest::Fast));
+        p.on_result(PaceRequest::Fast, true);
+        assert_eq!(p.state(), Pace::Fast);
+        // A busy relaxed request is retried after the gap too.
+        let mut r = ConnPace::new();
+        assert_eq!(r.on_sync_finished(0), Some(PaceRequest::Relaxed));
+        r.on_busy(PaceRequest::Relaxed);
+        assert_eq!(r.due_ms(0), Some(PACE_MIN_GAP_MS));
+        assert_eq!(r.poll(PACE_MIN_GAP_MS), Some(PaceRequest::Relaxed));
+    }
+
+    #[test]
+    fn pace_new_connection_starts_clean() {
+        // The connection task makes one per link (`ConnPace::new()` in `serve_connection`), so
+        // nothing of an earlier link (state, refusals, a held request) carries over.
+        let p = ConnPace::new();
+        assert_eq!(p, ConnPace::default());
+        assert_eq!(p.state(), Pace::Phone);
+        assert_eq!(p.due_ms(0), None);
+        let mut q = ConnPace::new();
+        assert_eq!(q.on_write(0), None);
+        assert_eq!(q.on_write(1), Some(PaceRequest::Fast));
     }
 
     #[test]

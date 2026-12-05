@@ -30,6 +30,9 @@ pub const FIND_REPLY_WAIT_MS: u32 = 60_000;
 pub const TREND_STEP_DB: i16 = 3;
 /// Hop count that is not known.
 pub const HOPS_UNKNOWN: u8 = 0xFF;
+/// After the owner stops the alert on the device or with a local `find me stop`, a remote
+/// start from an allow-listed contact is answered but does not sound for this long.
+pub const FIND_OWNER_HOLD_MS: u32 = 300_000;
 /// Shortest key prefix `deny` accepts, in bytes.
 const DENY_MIN_PREFIX: usize = 4;
 
@@ -65,6 +68,18 @@ pub fn parse_find_me(line: &str) -> Option<Result<FindCmd, FindRangeError>> {
             _ => Err(FindRangeError),
         },
     })
+}
+
+/// Splits a CLI line into its `xx|` tag (echoed in front of the reply, as the CLI does) and the
+/// command, after leading spaces.
+pub fn split_tag(line: &str) -> (&str, &str) {
+    let line = line.trim_start_matches(' ');
+    if line.len() > 4 && line.as_bytes()[2] == b'|' {
+        // Byte 2 is ASCII, so byte 3 starts a character.
+        line.split_at(3)
+    } else {
+        ("", line)
+    }
 }
 
 /// Digits only (no sign, no empty string), at most `u16::MAX`.
@@ -159,10 +174,11 @@ impl FindResult {
         trend: Trend::First,
     };
 
-    /// Mean RSSI of both legs, when the reading is direct on both.
+    /// Mean RSSI of both legs, when both are direct radio contact (zero hops). A reading is
+    /// `NotDirect` exactly when this is `None`.
     fn direct_mean(&self) -> Option<i16> {
         let out = self.out?;
-        if self.trend == Trend::NotDirect || out.hops != 0 || self.back.hops != 0 {
+        if out.hops != 0 || self.back.hops != 0 {
             return None;
         }
         // i32 sum cannot overflow; the mean of two i16 fits i16.
@@ -172,15 +188,17 @@ impl FindResult {
 
 /// Find-me state of a companion: alert, allow list, finder bookkeeping.
 ///
-/// [`new`](Self::new) is all zero bytes, so the role holding it can sit in `.bss`: no field is
-/// an `Option` of a type with a niche (an enum or a `bool`), whose `None` would not be zero.
+/// [`new`](Self::new) must be all zero bytes so the role holding it can sit in `.bss` (em-host's
+/// `blank_zero` test checks it). So no field is an `Option` of an enum or a `bool`: its `None`
+/// would be stored as a spare, non-zero value of that type. The `Option`s left wrap plain
+/// integers and arrays, whose `None` is a zero tag.
 #[derive(Clone, Debug)]
 pub struct Find {
     until_ms: u32,
     allow: Vec<[u8; FIND_KEY_PREFIX], FIND_ALLOW_MAX>,
     dirty: bool,
-    /// The queued finder command: the target and the seconds of a start, 0 for a stop.
-    send: Option<([u8; 32], u16)>,
+    /// When the owner last stopped the alert (see [`FIND_OWNER_HOLD_MS`]).
+    owner_stop: Option<u32>,
     awaiting: Option<([u8; 32], u32)>,
     /// The latest reading, valid when `has_last`.
     last: FindResult,
@@ -200,7 +218,7 @@ impl Find {
             until_ms: 0,
             allow: Vec::new(),
             dirty: false,
-            send: None,
+            owner_stop: None,
             awaiting: None,
             last: FindResult::EMPTY,
             has_last: false,
@@ -223,11 +241,39 @@ impl Find {
         self.until_ms = 0;
     }
 
-    /// Clears an expired alert. The end time is only meaningful within 600 s; call this each
-    /// step so a stale value cannot come back when the u32 clock wraps (every 49.7 days).
+    /// The owner ended the alert (a press on the device, a local `find me stop`): for
+    /// [`FIND_OWNER_HOLD_MS`] remote starts from allow-listed contacts do not sound.
+    pub fn stop_by_owner(&mut self, now_ms: u32) {
+        self.stop();
+        self.owner_stop = Some(now_ms);
+    }
+
+    /// The owner started the alert: the hold after an earlier stop ends.
+    pub fn start_by_owner(&mut self, now_ms: u32, secs: u16) {
+        self.owner_stop = None;
+        self.start(now_ms, secs);
+    }
+
+    /// Whether remote starts are held after an owner stop.
+    pub fn owner_hold(&self, now_ms: u32) -> bool {
+        self.owner_stop
+            .is_some_and(|t| now_ms.wrapping_sub(t) < FIND_OWNER_HOLD_MS)
+    }
+
+    /// When the hold after an owner stop ends, if one is running.
+    pub fn owner_hold_until(&self) -> Option<u32> {
+        self.owner_stop.map(|t| t.wrapping_add(FIND_OWNER_HOLD_MS))
+    }
+
+    /// Clears an expired alert and an expired owner hold. Both times are only meaningful for a
+    /// few minutes; call this each step so a stale value cannot come back when the u32 clock
+    /// wraps (every 49.7 days).
     pub fn expire(&mut self, now_ms: u32) {
         if self.remaining_ms(now_ms) == 0 {
             self.until_ms = 0;
+        }
+        if !self.owner_hold(now_ms) {
+            self.owner_stop = None;
         }
     }
 
@@ -348,8 +394,18 @@ impl Find {
 
     /// Lost side: applies a remote command and writes the reply text:
     /// `> on left=<s>s rssi=<dBm> snr=<x.xx> hops=<n|?>` or `> off rssi=... snr=... hops=...`.
-    pub fn remote(&mut self, now_ms: u32, cmd: FindCmd, rx: RxInfo, out: &mut dyn Write) {
+    /// `admin` is a contact with the remote-CLI flag; any other sender's start is answered but
+    /// ignored during the hold after an owner stop (see [`FIND_OWNER_HOLD_MS`]).
+    pub fn remote(
+        &mut self,
+        now_ms: u32,
+        cmd: FindCmd,
+        rx: RxInfo,
+        admin: bool,
+        out: &mut dyn Write,
+    ) {
         match cmd {
+            FindCmd::Start(_) if !admin && self.owner_hold(now_ms) => {}
             FindCmd::Start(s) => self.start(now_ms, s),
             FindCmd::Stop => self.stop(),
         }
@@ -423,26 +479,7 @@ impl Find {
         write!(out, " trend={} age={age}s", r.trend.as_str())
     }
 
-    /// Finder side: queue a command for `target`. A later call replaces an unsent one.
-    pub fn queue_send(&mut self, target: [u8; 32], cmd: FindCmd) {
-        let secs = match cmd {
-            FindCmd::Start(s) => s.clamp(1, FIND_MAX_SECS),
-            FindCmd::Stop => 0,
-        };
-        self.send = Some((target, secs));
-    }
-
-    /// Takes the queued command, if any.
-    pub fn take_send(&mut self) -> Option<([u8; 32], FindCmd)> {
-        let (target, secs) = self.send.take()?;
-        let cmd = match secs {
-            0 => FindCmd::Stop,
-            s => FindCmd::Start(s),
-        };
-        Some((target, cmd))
-    }
-
-    /// The queued command went out at `now_ms`: now wait for `target`'s reply.
+    /// Finder side: a `find me` command went to `target` at `now_ms`; wait for its reply.
     pub fn note_sent(&mut self, target: &[u8; 32], now_ms: u32) {
         self.awaiting = Some((*target, now_ms));
     }
@@ -477,7 +514,7 @@ impl Find {
             at_ms: now_ms,
             trend: Trend::NotDirect,
         };
-        if let Some(mean) = res.direct_mean_unchecked() {
+        if let Some(mean) = res.direct_mean() {
             res.trend = match self
                 .last()
                 .filter(|l| l.key == key)
@@ -501,17 +538,6 @@ impl Find {
     /// The finder's latest reading.
     pub fn last(&self) -> Option<&FindResult> {
         self.has_last.then_some(&self.last)
-    }
-}
-
-impl FindResult {
-    /// Like `direct_mean` but ignoring the (not yet set) trend.
-    fn direct_mean_unchecked(&self) -> Option<i16> {
-        let out = self.out?;
-        if out.hops != 0 || self.back.hops != 0 {
-            return None;
-        }
-        Some(((i32::from(out.rssi) + i32::from(self.back.rssi)) / 2) as i16)
     }
 }
 
@@ -591,7 +617,7 @@ mod tests {
     fn reply(f: &Find, now: u32, cmd: FindCmd, r: RxInfo) -> String<96> {
         let mut f2 = f.clone();
         let mut s = String::new();
-        f2.remote(now, cmd, r, &mut s);
+        f2.remote(now, cmd, r, false, &mut s);
         s
     }
 
@@ -680,10 +706,13 @@ mod tests {
         let later = 1000 + 20_000;
         f.expire(later);
         assert_eq!(f.until_ms(), 0);
-        // Without expire(), the same stale end time is still inert outside its 600 s window.
+        // Without expire(), a stale end time reads as off once it is more than 600 s away, but
+        // it would read as on again when the clock wraps back to it: hence expire() each step.
         let mut g = Find::new();
         g.start(1000, 10);
         assert_eq!(g.left_s(1000u32.wrapping_add(1 << 31)), 0);
+        // 2^32 ms later the clock reads 1000 again.
+        assert_eq!(g.left_s(1000), 10, "the wrap would revive it");
     }
 
     #[test]
@@ -827,10 +856,10 @@ mod tests {
         );
         let mut g = Find::new();
         let mut out: String<96> = String::new();
-        g.remote(0, FindCmd::Start(7), rx(-1, 1, 0), &mut out);
+        g.remote(0, FindCmd::Start(7), rx(-1, 1, 0), false, &mut out);
         assert_eq!(g.left_s(0), 7);
         out.clear();
-        g.remote(0, FindCmd::Stop, rx(-1, 1, 0), &mut out);
+        g.remote(0, FindCmd::Stop, rx(-1, 1, 0), false, &mut out);
         assert_eq!(g.until_ms(), 0);
     }
 
@@ -855,10 +884,6 @@ mod tests {
 
     fn finder_with_reply(text: &str, back: RxInfo, now: u32) -> (Find, bool) {
         let mut f = Find::new();
-        f.queue_send(KEY_A, FindCmd::Start(120));
-        let (t, c) = f.take_send().unwrap();
-        assert_eq!((t, c), (KEY_A, FindCmd::Start(120)));
-        assert!(f.take_send().is_none());
         f.note_sent(&KEY_A, 1000);
         let ok = f.on_cli_data(now, &KEY_A, text.as_bytes(), back);
         (f, ok)
@@ -1116,25 +1141,66 @@ mod tests {
     }
 
     #[test]
-    fn queued_send_keeps_the_command() {
+    fn owner_stop_holds_remote_starts() {
+        let r = rx(-70, 4, 0);
+        let mut out: String<96> = String::new();
         let mut f = Find::new();
-        assert!(f.take_send().is_none());
-        for (cmd, want) in [
-            (FindCmd::Start(120), FindCmd::Start(120)),
-            (FindCmd::Start(600), FindCmd::Start(600)),
-            (FindCmd::Stop, FindCmd::Stop),
-            // Out of range is clamped; a zero start never turns into a stop.
-            (FindCmd::Start(0), FindCmd::Start(1)),
-            (FindCmd::Start(u16::MAX), FindCmd::Start(FIND_MAX_SECS)),
-        ] {
-            f.queue_send(KEY_B, cmd);
-            assert_eq!(f.take_send(), Some((KEY_B, want)));
-            assert!(f.take_send().is_none());
-        }
-        // A later command replaces an unsent one.
-        f.queue_send(KEY_A, FindCmd::Start(5));
-        f.queue_send(KEY_B, FindCmd::Stop);
-        assert_eq!(f.take_send(), Some((KEY_B, FindCmd::Stop)));
+        f.start_by_owner(0, 60);
+        f.stop_by_owner(1000);
+        assert!(f.owner_hold(1000));
+        assert_eq!(f.owner_hold_until(), Some(1000 + FIND_OWNER_HOLD_MS));
+        // A listed contact's start is answered (off) but does not sound.
+        f.remote(2000, FindCmd::Start(120), r, false, &mut out);
+        assert_eq!(out, "> off rssi=-70 snr=1.00 hops=0");
+        assert_eq!(f.until_ms(), 0);
+        // An admin's start does.
+        out.clear();
+        f.remote(2000, FindCmd::Start(5), r, true, &mut out);
+        assert_eq!(out, "> on left=5s rssi=-70 snr=1.00 hops=0");
+        f.stop();
+        // The hold ends after 300 s; expire() forgets it.
+        let end = 1000 + FIND_OWNER_HOLD_MS;
+        assert!(f.owner_hold(end - 1));
+        assert!(!f.owner_hold(end));
+        f.expire(end);
+        assert_eq!(f.owner_hold_until(), None);
+        out.clear();
+        f.remote(end, FindCmd::Start(10), r, false, &mut out);
+        assert_eq!(f.left_s(end), 10);
+        // A local start ends the hold at once.
+        f.stop_by_owner(end);
+        f.start_by_owner(end + 1, 10);
+        assert!(!f.owner_hold(end + 2));
+        // Remote stops always work.
+        f.remote(end + 3, FindCmd::Stop, r, false, &mut out);
+        assert_eq!(f.until_ms(), 0);
+        assert!(!f.owner_hold(end + 3), "a remote stop is not an owner stop");
+        // The hold survives a clock wrap.
+        let mut g = Find::new();
+        g.stop_by_owner(u32::MAX - 10);
+        assert!(g.owner_hold(5));
+    }
+
+    #[test]
+    fn split_tag_forms() {
+        assert_eq!(split_tag("ab|find me"), ("ab|", "find me"));
+        assert_eq!(split_tag("  ab|get find"), ("ab|", "get find"));
+        assert_eq!(split_tag("find me"), ("", "find me"));
+        assert_eq!(split_tag("ab|xy"), ("ab|", "xy"));
+        // As the CLI: a tag needs a command of two characters or more after it.
+        assert_eq!(split_tag("ab|x"), ("", "ab|x"));
+        assert_eq!(split_tag("ab|"), ("", "ab|"));
+        assert_eq!(
+            split_tag("\u{e9}|xx"),
+            ("\u{e9}|", "xx"),
+            "a two-byte character"
+        );
+        assert_eq!(
+            split_tag("a\u{e9}|xx"),
+            ("", "a\u{e9}|xx"),
+            "byte 2 is not a bar"
+        );
+        assert_eq!(split_tag(""), ("", ""));
     }
 
     #[test]
