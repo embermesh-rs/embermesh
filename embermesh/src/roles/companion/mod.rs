@@ -19,6 +19,7 @@
 
 mod blobs;
 mod cli_host;
+mod find;
 mod handler;
 mod protocol;
 #[cfg(test)]
