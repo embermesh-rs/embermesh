@@ -324,9 +324,16 @@ shows `wifi=up` once it has joined.
    `start ota`. The node keeps running. A failed boot selection (status 500) reboots it on its old
    image.
 
-A node on an open network is open to everyone on it while the page is open, so use this only on a
-network you trust; the package check still applies. If the station cannot be used, USB flashing
-always works ([flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112)).
+**Who can reach the page.** The station's upload page has no key of its own: while it is open,
+any host on the node's network can load it and post a package, whatever the WiFi security of that
+network. There is no WPA2 session key as on the hotspot, and `ota.ap` does not apply: a stored
+`ota.ap password` from the plain image does not carry over to the uplink image (it is kept and
+applies again after a move back). What gets flashed is still protected by the package check:
+only a package signed with the release key, for this board and role, installs. Open the page only
+when you are about to upload, on a network you trust, and close it with `stop ota` afterwards.
+
+If the station cannot be used, USB flashing always works
+([flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112)).
 
 ## Observer
 
