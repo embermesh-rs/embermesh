@@ -123,6 +123,8 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
     defaults keeps ZephCore's bytes. (`f_retry` is written as `0` on a companion set to off.)
     ZephCore ignores them. `f_adv_gap` and `f_rate` exist on repeater, room server and sensor
     only.
+  - **Repeater only.** `flood.advert.gap` and `flood.rate` act only on a repeater. On a
+    companion, room server or sensor both `get` and `set` reply `Error: not supported on <role>`.
 - `get mac.throttled` is new (repeater, room server, sensor): datagrams not decrypted because
   their source hash spent its failure budget, since boot.
 - `get radio.active` is new. It also shows the RX duty-cycle state (`dc:on`, `dc:off`,

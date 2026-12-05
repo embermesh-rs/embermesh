@@ -2977,6 +2977,40 @@ fn flood_keys_on_a_companion() {
         assert!(!saved(&fx));
     }
     assert_eq!((m.prefs.flood_advert_gap, m.prefs.flood_rate), (0, 0));
-    eq(&mut m, "get flood.advert.gap", "> off");
+    eq(
+        &mut m,
+        "get flood.advert.gap",
+        "Error: not supported on companion",
+    );
+    eq(
+        &mut m,
+        "get flood.rate",
+        "Error: not supported on companion",
+    );
     eq(&mut m, "get flood.drop.stats", "??: flood.drop.stats");
+}
+
+#[test]
+fn flood_spam_rules_are_repeater_only() {
+    for (mut m, name) in [
+        (Mock::room(), "room_server"),
+        (Mock::new(Role::Sensor), "sensor"),
+    ] {
+        let want = std::format!("Error: not supported on {name}");
+        for cmd in [
+            "get flood.advert.gap",
+            "get flood.rate",
+            "set flood.advert.gap 10",
+            "set flood.rate 3",
+            "set flood.rate x",
+        ] {
+            let (r, fx) = run(&mut m, cmd, 0);
+            assert_eq!(r, want, "{name} `{cmd}`");
+            assert!(!saved(&fx));
+        }
+        assert_eq!((m.prefs.flood_advert_gap, m.prefs.flood_rate), (0, 0));
+        // The resend works in every role.
+        eq(&mut m, "set flood.retry 2", "OK");
+        eq(&mut m, "get flood.retry", "> 2");
+    }
 }

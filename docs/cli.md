@@ -157,8 +157,8 @@ then, `get radio` shows the saved preset and `get radio.active` shows the one th
 | `get flood.retry`, `set flood.retry <0-3\|off\|default>` | **(EM)** Resends of a packet that was not heard repeated. `> off` or `> <n>`. Default 1 on a companion, 0 (off) on every other role. Error: `Error: range 0-3, off, or default`. See [Flood resend and spam rules](#flood-resend-and-spam-rules) |
 | `get flood.retry.wait`, `set flood.retry.wait <500-30000\|auto\|default>` | **(EM)** Milliseconds to wait for a repeat before a resend. `> auto` or `> <ms>`. Default `auto`; `default` sets `auto`. Error: `Error: range 500-30000, auto, or default` |
 | `get flood.retry.stats` | **(EM)** `> tracked=<n> echoed=<n> resent=<n> rescued=<n> skipped=<n>`. Companion, repeater, room server, sensor |
-| `get flood.advert.gap`, `set flood.advert.gap <0-1440\|off\|default>` | **(EM)** Minutes between forwarded flood adverts from one node. `> off` or `> <min>`. Default 0 (off). `set` on a companion replies `Error: not supported on companion`. Error: `Error: range 0-1440, off, or default` |
-| `get flood.rate`, `set flood.rate <0-255\|off\|default>` | **(EM)** Floods forwarded per minute from one source. `> off` or `> <n>`. Default 0 (off). `set` on a companion replies `Error: not supported on companion`. Error: `Error: range 0-255, off, or default` |
+| `get flood.advert.gap`, `set flood.advert.gap <0-1440\|off\|default>` | **(EM)** Repeater only. Minutes between forwarded flood adverts from one node. `> off` or `> <min>`. Default 0 (off). On another role both `get` and `set` reply `Error: not supported on <role>` (`companion`, `room_server`, `sensor`). Error: `Error: range 0-1440, off, or default` |
+| `get flood.rate`, `set flood.rate <0-255\|off\|default>` | **(EM)** Repeater only. Floods forwarded per minute from one source. `> off` or `> <n>`. Default 0 (off). On another role both `get` and `set` reply `Error: not supported on <role>`. Error: `Error: range 0-255, off, or default` |
 | `get flood.drop.stats` | **(EM)** Repeater only: `> hops=<n> loop=<n> advert=<n> rate=<n>`. Other roles reply `??: flood.drop.stats` |
 | `gps advert`, `gps advert <none\|share\|prefs>` | Whether adverts carry a location |
 
@@ -202,7 +202,7 @@ With `off` (0) nothing is tracked or resent.
 | `echoed` | Echo heard before any resend |
 | `resent` | Resends queued |
 | `rescued` | Echo heard after a resend |
-| `skipped` | Resends not sent: transmit queue busy, or the send failed |
+| `skipped` | Resends not sent: transmit queue busy, no free packet buffer, the send failed, or the resend left the queue without being sent |
 
 Example, after one message that nobody repeated and one that was:
 
@@ -218,10 +218,12 @@ only stop it forwarding. The repeater still reads the packet itself. They run af
 limits (`flood.max*`) and `loop.detect`.
 
 - **`flood.advert.gap <minutes>`.** The repeater forwards at most one flood advert from the same
-  node per gap. It also refuses an advert whose timestamp is not newer than the last one it
-  forwarded for that node, which stops replays of an old advert. The first advert from a node is
-  always forwarded. Adverts with transport codes `0,0` (share adverts) skip the timestamp check
-  but keep the gap.
+  node (the first 4 bytes of its key) per gap. The first advert from a node is always forwarded.
+  When the repeater's clock was set by a trusted source (the console, an admin `time`, a
+  companion `clock sync`, GPS), it also refuses an advert dated more than 5 minutes ahead of its
+  clock, and that advert does not start a gap. The timestamp is not otherwise compared, so a
+  node whose clock stepped back is not shut out. An exact replay is still caught by the
+  repeater's table of packets already seen.
 - **`flood.rate <packets per minute>`.** The repeater forwards at most that many floods per
   minute from one source. The minute is a fixed 60 s window that starts at the first packet.
   The source is read from the packet: the sender and destination hashes of a direct message,
@@ -237,7 +239,7 @@ limits (`flood.max*`) and `loop.detect`.
 |---|---|
 | `hops` | Over a `flood.max*` hop limit |
 | `loop` | Stopped by `loop.detect` |
-| `advert` | Stopped by `flood.advert.gap` (too soon, or not newer) |
+| `advert` | Stopped by `flood.advert.gap` (too soon, or dated too far ahead) |
 | `rate` | Stopped by `flood.rate` |
 
 ```
@@ -248,8 +250,16 @@ get flood.drop.stats
 **These rules limit a node that misbehaves, not an attacker.** A source hash and a channel hash
 are plain header bytes that anyone can copy. An attacker can send packets that carry a victim's
 hashes and use up the victim's `flood.rate` budget, or the whole budget of a channel. Fresh
-node keys are cheap, so an attacker can also fill the 32-slot table with new sources. Turn a rule
-on only if you accept this.
+node keys are cheap, so an attacker can also fill the 32-slot table with new sources. A forged
+advert with a victim's key prefix can use up that node's `flood.advert.gap` once, holding its
+real advert back for at most one gap. Turn a rule on only if you accept this.
+
+**A low `flood.rate` is a denial-of-service lever.** Anyone in range can send floods that carry
+the same hash as traffic you care about, and the repeater then stops forwarding that traffic
+for the rest of the minute. This includes the public channel (channel hash `0x11`): a few faked
+packets a minute can silence it through this repeater. Logins and other anonymous requests are
+keyed on a prefix of the sender's key, which a faker can copy too, so they can be blocked the
+same way. The lower the limit, the cheaper the attack.
 
 No starting values are recommended: none has been tested on a live mesh. Turn on one rule at a
 time, then watch `get flood.drop.stats` to see what it stops. If `rate` counts packets you want,

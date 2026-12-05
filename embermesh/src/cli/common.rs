@@ -1303,9 +1303,13 @@ pub(crate) fn handle_get_cmd(cx: &mut Cx<'_>, config: &[u8]) {
     } else if config.starts_with(b"flood.retry") && !config.starts_with(b"flood.retry.stats") {
         say_off_or(cx, u32::from(cx.host.prefs().flood_retry));
     } else if config.starts_with(b"flood.advert.gap") {
-        say_off_or(cx, u32::from(cx.host.prefs().flood_advert_gap));
+        if repeater_only(cx) {
+            say_off_or(cx, u32::from(cx.host.prefs().flood_advert_gap));
+        }
     } else if config.starts_with(b"flood.rate") {
-        say_off_or(cx, u32::from(cx.host.prefs().flood_rate));
+        if repeater_only(cx) {
+            say_off_or(cx, u32::from(cx.host.prefs().flood_rate));
+        }
     } else if let Some(s) = config
         .starts_with(b"flood.drop.stats")
         .then(|| cx.host.flood_drop_stats())
@@ -1863,9 +1867,7 @@ pub(crate) fn handle_set_cmd(cx: &mut Cx<'_>, config: &[u8]) {
             None => say!(cx, "Error: range 0-3, off, or default"),
         }
     } else if let Some(arg) = config.strip_prefix(b"flood.advert.gap ") {
-        if companion {
-            say!(cx, "Error: not supported on companion");
-        } else {
+        if repeater_only(cx) {
             match off_or_num(arg, 0, FLOOD_ADVERT_GAP_MAX_MIN.into()) {
                 Some(n) => {
                     cx.host.prefs_mut().flood_advert_gap = n as u16;
@@ -1876,9 +1878,7 @@ pub(crate) fn handle_set_cmd(cx: &mut Cx<'_>, config: &[u8]) {
             }
         }
     } else if let Some(arg) = config.strip_prefix(b"flood.rate ") {
-        if companion {
-            say!(cx, "Error: not supported on companion");
-        } else {
+        if repeater_only(cx) {
             match off_or_num(arg, 0, u8::MAX.into()) {
                 Some(n) => {
                     cx.host.prefs_mut().flood_rate = n as u8;
@@ -2195,6 +2195,16 @@ fn off_or_num(arg: &[u8], def: i64, max: i64) -> Option<i64> {
         return Some(0);
     }
     cli_num(arg, def).filter(|v| (0..=max).contains(v))
+}
+
+/// True on a repeater. Elsewhere replies `Error: not supported on <role>` (the `get role` name)
+/// and returns false: the flood spam rules run only in the repeater's forward path.
+fn repeater_only(cx: &mut Cx<'_>) -> bool {
+    let role = cx.host.caps().role;
+    if role != Role::Repeater {
+        reply!(cx, "Error: not supported on {}", role.name());
+    }
+    role == Role::Repeater
 }
 
 /// `> off` for 0, else `> <n>`.

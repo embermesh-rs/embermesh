@@ -554,7 +554,7 @@ fn hop_and_loop_drops_are_counted_and_the_filter_is_off_by_default() {
 }
 
 #[test]
-fn advert_gap_and_replay_hold_back_adverts_from_one_key() {
+fn advert_gap_holds_back_adverts_from_one_key() {
     let ext = LocalIdentity::from_seed(&[43; 32]);
     let mut n = Node::new(1);
     n.role.zc.inner_mut().prefs.flood_advert_gap = 1;
@@ -567,11 +567,41 @@ fn advert_gap_and_replay_hold_back_adverts_from_one_key() {
         [true, false]
     );
     w.run(60_000);
-    // After the gap a newer one passes; an older one (a replay) does not, even after the gap.
-    assert_eq!(forwarded_each(&mut w, &[at(5)], 61_000), [true]);
-    assert_eq!(forwarded_each(&mut w, &[at(3)], 1_000), [false]);
+    // After the gap one passes; inside the next gap even an older one does not.
+    assert_eq!(
+        forwarded_each(&mut w, &[at(5), at(3)], 1_000),
+        [true, false]
+    );
+    w.run(60_000);
+    // An older timestamp after the gap passes: the sender's clock may have stepped back.
+    assert_eq!(forwarded_each(&mut w, &[at(2)], 1_000), [true]);
     let s = drop_stats(&w);
     assert_eq!((s.advert, s.rate), (2, 0));
+}
+
+#[test]
+fn advert_far_ahead_of_a_trusted_clock_is_not_forwarded_or_booked() {
+    use super::flood_filter::ADVERT_FUTURE_SLACK_SECS;
+    let ext = LocalIdentity::from_seed(&[44; 32]);
+    let (mut n, _) = Node::boot_epoch(1, configured_store(), 0, T0_RTC);
+    n.role.zc.inner_mut().prefs.flood_advert_gap = 1;
+    let mut w = World::new(vec![n]);
+    w.run(2);
+    let at = |ts: u32| signed_advert_at(&ext, ROUTE_TYPE_FLOOD, &[], b"x", ts);
+    assert_eq!(
+        forwarded_each(
+            &mut w,
+            &[
+                at(u32::MAX),
+                at(T0_RTC + ADVERT_FUTURE_SLACK_SECS + 60),
+                at(T0_RTC + 1)
+            ],
+            1_000
+        ),
+        [false, false, true],
+        "the forgeries were not booked, so the real advert passes at once"
+    );
+    assert_eq!(drop_stats(&w).advert, 2);
 }
 
 #[test]
