@@ -423,13 +423,17 @@ const ESP_BASE: u32 = 0x10000;
 /// (about 380 KiB, for the OTA hotspot) dominate it. ZephCore's XIAO ESP32-S3 companion, which
 /// updates over BLE (MCUmgr), is about 778 KiB. Raised from 1192 to 1204 KiB for ZephCore's GATT
 /// table (Service Changed with its per-bond state, PPCP, Device Information): about 11 KiB, most
-/// of it the larger BLE connection task the Xtensa build inlines.
-const ESP_COMPANION_TARGET: u32 = 1204;
+/// of it the larger BLE connection task the Xtensa build inlines. Lowered from 1204 to 1150 KiB
+/// with opt-level "z" for most crates (the BLE host stays at "s", which is smaller for it):
+/// measured 1146 KiB, from 1163 KiB.
+const ESP_COMPANION_TARGET: u32 = 1150;
 /// Warn target (KiB) of the ESP32-S3 repeater and room server (no uplink): 825 to 827 KiB with
 /// WiFi OTA (the target dates from 866 to 868 KiB). The WiFi driver blobs and the TCP/IP stack add
 /// about 380 KiB, the OTA slot writer, the package and image-key checks and the hotspot's session
-/// key about 18 KiB. ZephCore's XIAO ESP32-S3 repeater with WiFi OTA is about 778 KiB.
-const ESP_OTA_TARGET: u32 = 872;
+/// key about 18 KiB. ZephCore's XIAO ESP32-S3 repeater with WiFi OTA is about 778 KiB. Lowered
+/// from 872 to 838 KiB with opt-level "z" for most crates: measured 830 to 834 KiB, from 841 to
+/// 843 KiB.
+const ESP_OTA_TARGET: u32 = 838;
 /// Warn target (KiB) of the ESP32-S3 `*-uplink` repeater and room server: 1355 to 1356 KiB with
 /// the broker uplink (feature `wifi`, which includes WiFi OTA), up from 866 to 868 KiB with WiFi
 /// OTA alone. The WiFi station with DHCP and DNS, MbedTLS, the MQTT and WebSocket clients, the
@@ -439,19 +443,21 @@ const ESP_OTA_TARGET: u32 = 872;
 /// Raised from 1360 to 1376 KiB with the console fixes (masked secrets, the CA paste's line ends,
 /// abort and certificate-only check, `mqtt0.enable`): measured 1358 to 1359 KiB, which left under
 /// 1 KiB for review fixes. Lowered from 1376 to 1133 KiB with the from-C MbedTLS profile
-/// (`tls-min`, 245 KiB smaller than the prebuilt `tls`): measured 1126 to 1129 KiB.
-const ESP_UPLINK_TARGET: u32 = 1133;
-/// Warn target (KiB) of the ESP32-S3 sensor and KISS modem (no WiFi): 298 to 434 KiB, the OTA
-/// boot check and confirmation (linked into every image) included.
-const ESP_TARGET: u32 = 436;
+/// (`tls-min`, 245 KiB smaller than the prebuilt `tls`): measured 1126 to 1129 KiB. Lowered from
+/// 1133 to 1112 KiB with opt-level "z" for most crates: measured 1106 to 1109 KiB.
+const ESP_UPLINK_TARGET: u32 = 1112;
+/// Warn target (KiB) of the ESP32-S3 sensor and KISS modem (no WiFi): 291 to 414 KiB, the OTA
+/// boot check and confirmation (linked into every image) included. Lowered from 436 to 418 KiB
+/// with opt-level "z" for most crates (the sensor was 421 KiB).
+const ESP_TARGET: u32 = 418;
 /// Warn target (KiB) of the ESP32-S3 observers: 1004 KiB (XIAO and RAK3112; they were 1266 KiB
 /// before the from-C MbedTLS profile, `tls-min`, and the removal of the OTA hotspot, which the
 /// observer does not use: its upload page runs on its station). Up from 1241 KiB at that time with
 /// several brokers (one session per slot on a network thread of its own, the PSRAM heap), the
 /// WebSocket client and the signed auth tokens; the role static is all zero and in `.bss`. The WiFi
 /// driver blobs, the TCP/IP stack and MbedTLS dominate them. ZephCore ships no XIAO ESP32-S3
-/// observer.
-const ESP_OBSERVER_TARGET: u32 = 1008;
+/// observer. Lowered from 1008 to 994 KiB with opt-level "z" for most crates: measured 990 KiB.
+const ESP_OBSERVER_TARGET: u32 = 994;
 /// Whether the observer images go into the release assets. They passed the hardware tests and a
 /// 24 h soak (the XIAO one; the RAK3112 observer stays dev and test only).
 const OBSERVER_RELEASED: bool = true;
@@ -463,11 +469,13 @@ const UPLINK_RELEASED: bool = true;
 /// MeshCore bridge nodes) and a soak (the XIAO nRF52840, RAK3401 and XIAO ESP32-S3 ones; the
 /// RAK3112 images stay dev and test only).
 const BRIDGE_RELEASED: bool = true;
-/// Warn target (KiB) of the ESP32-S3 `repeater-bridge-rs232` images: the plain repeater's
-/// target. The first builds measured 853 KiB (874,080 to 874,096 bytes), 20 KiB above the plain
-/// repeater's 834 KiB: the async UART1 driver and transport task (about 8 KiB), the bridge logic,
-/// its CLI and the `bridge` object of `prefs.json`.
-const ESP_BRIDGE_RS232_TARGET: u32 = ESP_OTA_TARGET;
+/// Warn target (KiB) of the ESP32-S3 `repeater-bridge-rs232` images: 872 KiB, the plain
+/// repeater's target when they were added. The first builds measured 853 KiB (874,080 to 874,096
+/// bytes), 20 KiB above the plain repeater's 834 KiB: the async UART1 driver and transport task
+/// (about 8 KiB), the bridge logic, its CLI and the `bridge` object of `prefs.json`. Kept at 872 KiB
+/// when the plain repeater's target was lowered for opt-level "z", until the bridge images were
+/// measured with it.
+const ESP_BRIDGE_RS232_TARGET: u32 = 872;
 /// Warn target (KiB) of the ESP32-S3 `repeater-bridge-espnow` images: 880 KiB. The first builds
 /// measured 860 KiB (880,832 to 881,008 bytes), 27 KiB above the plain repeater: the WiFi
 /// station start without an access point, the ESP-NOW driver and task, the bridge logic, its CLI
