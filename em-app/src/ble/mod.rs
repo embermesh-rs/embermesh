@@ -536,6 +536,187 @@ pub const CONN_LATENCY: u16 = 4;
 /// Post-sync supervision timeout, in milliseconds.
 pub const CONN_SUPERVISION_MS: u32 = 5_000;
 
+/// Burst connection interval, minimum, in 1.25 ms units (15 ms).
+pub const FAST_INTERVAL_MIN_UNITS: u16 = 12;
+/// Burst connection interval, maximum, in 1.25 ms units (30 ms; meets the iOS rule min + 15 ms <= max).
+pub const FAST_INTERVAL_MAX_UNITS: u16 = 24;
+/// Burst peripheral latency, in connection events.
+pub const FAST_LATENCY: u16 = 0;
+/// Writes within [`PACE_BURST_WINDOW_MS`] that count as a burst.
+pub const PACE_BURST_WRITES: u8 = 2;
+/// The window in which [`PACE_BURST_WRITES`] writes make a burst.
+pub const PACE_BURST_WINDOW_MS: u32 = 1_000;
+/// With no write for this long, the fast parameters go back to the relaxed ones.
+pub const PACE_IDLE_MS: u32 = 15_000;
+/// Minimum time between two of our parameter requests on one link.
+pub const PACE_MIN_GAP_MS: u32 = 2_000;
+/// Refused fast requests after which the node stops asking for them on that link.
+pub const PACE_MAX_REFUSALS: u8 = 3;
+
+/// Which connection parameters a link is believed to use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pace {
+    /// The phone's own parameters (nothing requested yet).
+    Phone,
+    /// The burst parameters (15-30 ms, latency 0).
+    Fast,
+    /// The relaxed parameters (15-45 ms, latency 4).
+    Relaxed,
+}
+
+/// A connection-parameter request the connection task should make.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaceRequest {
+    /// Ask for the burst parameters.
+    Fast,
+    /// Ask for the relaxed parameters.
+    Relaxed,
+}
+
+/// Per-connection pacing: asks for fast parameters while the app writes in bursts and for relaxed
+/// ones when it goes quiet. Pure: the caller supplies a millisecond clock (wrapping `u32`) and
+/// performs the requests. A request returned is counted as made; report its outcome with
+/// [`on_result`](Self::on_result) before asking for anything else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnPace {
+    state: Pace,
+    /// Start of the current burst window and the writes seen in it.
+    burst_start: Option<u32>,
+    burst_count: u8,
+    last_write: Option<u32>,
+    last_request: Option<u32>,
+    refusals: u8,
+    /// A request held back by the minimum gap.
+    deferred: Option<PaceRequest>,
+}
+
+impl Default for ConnPace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ConnPace {
+    /// Pacing for a new connection: the phone's parameters, nothing pending.
+    pub const fn new() -> Self {
+        Self {
+            state: Pace::Phone,
+            burst_start: None,
+            burst_count: 0,
+            last_write: None,
+            last_request: None,
+            refusals: 0,
+            deferred: None,
+        }
+    }
+
+    /// The parameters the link is believed to use.
+    pub const fn state(&self) -> Pace {
+        self.state
+    }
+
+    fn gap_left(&self, now_ms: u32) -> u32 {
+        self.last_request.map_or(0, |t| {
+            PACE_MIN_GAP_MS.saturating_sub(now_ms.wrapping_sub(t))
+        })
+    }
+
+    fn issue(&mut self, req: PaceRequest, now_ms: u32) -> Option<PaceRequest> {
+        self.last_request = Some(now_ms);
+        self.deferred = None;
+        Some(req)
+    }
+
+    /// An accepted app write at `now_ms`. A burst asks for the fast parameters (held back until
+    /// the minimum gap since our last request has passed).
+    pub fn on_write(&mut self, now_ms: u32) -> Option<PaceRequest> {
+        self.last_write = Some(now_ms);
+        match self.burst_start {
+            Some(t) if now_ms.wrapping_sub(t) <= PACE_BURST_WINDOW_MS => {
+                self.burst_count = self.burst_count.saturating_add(1);
+            }
+            _ => {
+                self.burst_start = Some(now_ms);
+                self.burst_count = 1;
+            }
+        }
+        if self.state == Pace::Fast
+            || self.refusals >= PACE_MAX_REFUSALS
+            || self.burst_count < PACE_BURST_WRITES
+        {
+            return None;
+        }
+        if self.gap_left(now_ms) > 0 {
+            self.deferred = Some(PaceRequest::Fast);
+            return None;
+        }
+        self.burst_start = None;
+        self.burst_count = 0;
+        self.issue(PaceRequest::Fast, now_ms)
+    }
+
+    /// The app's initial sync finished. On the phone's own parameters this asks for the relaxed
+    /// ones (today's post-sync request); in `Fast` or `Relaxed` there is nothing to do.
+    pub fn on_sync_finished(&mut self, now_ms: u32) -> Option<PaceRequest> {
+        if self.state != Pace::Phone {
+            return None;
+        }
+        if self.gap_left(now_ms) > 0 {
+            self.deferred = Some(PaceRequest::Relaxed);
+            return None;
+        }
+        self.issue(PaceRequest::Relaxed, now_ms)
+    }
+
+    /// Milliseconds from `now_ms` until [`poll`](Self::poll) has something to do; `None` for
+    /// never. Drives the connection task's timer.
+    pub fn due_ms(&self, now_ms: u32) -> Option<u32> {
+        let gap = self.gap_left(now_ms);
+        let idle = (self.state == Pace::Fast).then(|| {
+            let quiet = self
+                .last_write
+                .map_or(PACE_IDLE_MS, |t| now_ms.wrapping_sub(t));
+            PACE_IDLE_MS.saturating_sub(quiet)
+        });
+        let deferred = self.deferred.map(|_| 0);
+        [idle, deferred]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|d| d.max(gap))
+    }
+
+    /// Timer tick: a held-back request whose gap has passed, or the idle fall back to relaxed.
+    pub fn poll(&mut self, now_ms: u32) -> Option<PaceRequest> {
+        if self.due_ms(now_ms) != Some(0) {
+            return None;
+        }
+        if let Some(req) = self.deferred.take() {
+            let recent = self
+                .last_write
+                .is_some_and(|t| now_ms.wrapping_sub(t) < PACE_IDLE_MS);
+            let wanted = match req {
+                PaceRequest::Fast => {
+                    self.state != Pace::Fast && self.refusals < PACE_MAX_REFUSALS && recent
+                }
+                PaceRequest::Relaxed => self.state == Pace::Phone,
+            };
+            return wanted.then(|| self.issue(req, now_ms)).flatten();
+        }
+        self.issue(PaceRequest::Relaxed, now_ms)
+    }
+
+    /// The outcome of a request returned by this machine. A refused fast request counts toward
+    /// [`PACE_MAX_REFUSALS`]; a refused relaxed one is forgotten (the link stays as it is).
+    pub fn on_result(&mut self, req: PaceRequest, ok: bool) {
+        match (req, ok) {
+            (PaceRequest::Fast, true) => self.state = Pace::Fast,
+            (PaceRequest::Fast, false) => self.refusals = self.refusals.saturating_add(1),
+            (PaceRequest::Relaxed, _) => self.state = Pace::Relaxed,
+        }
+    }
+}
+
 impl BleShared {
     /// Empty shared state.
     pub const fn new() -> Self {
@@ -997,6 +1178,116 @@ mod tests {
         // A drop between the signal and the take cancels it.
         s.publish_link(false);
         assert!(!s.take_conn_params_request());
+    }
+
+    fn fast(p: &mut ConnPace, t: u32) {
+        assert_eq!(p.on_write(t), None);
+        assert_eq!(p.on_write(t + 100), Some(PaceRequest::Fast));
+        p.on_result(PaceRequest::Fast, true);
+        assert_eq!(p.state(), Pace::Fast);
+    }
+
+    #[test]
+    fn pace_burst_asks_for_fast() {
+        let mut p = ConnPace::new();
+        assert_eq!(p.state(), Pace::Phone);
+        fast(&mut p, 10);
+        // More writes while fast change nothing and keep the idle timer moving.
+        assert_eq!(p.on_write(500), None);
+        assert_eq!(p.due_ms(500), Some(PACE_IDLE_MS));
+    }
+
+    #[test]
+    fn pace_single_write_or_slow_writes_stay_put() {
+        let mut p = ConnPace::new();
+        assert_eq!(p.on_write(0), None);
+        assert_eq!(p.due_ms(0), None);
+        // Past the window the count restarts.
+        assert_eq!(p.on_write(PACE_BURST_WINDOW_MS + 1), None);
+        assert_eq!(p.on_write(2 * PACE_BURST_WINDOW_MS + 5), None);
+        assert_eq!(p.state(), Pace::Phone);
+    }
+
+    #[test]
+    fn pace_idle_falls_back_to_relaxed() {
+        let mut p = ConnPace::new();
+        fast(&mut p, 0);
+        assert_eq!(p.poll(100 + PACE_IDLE_MS - 1), None);
+        assert_eq!(p.due_ms(100 + PACE_IDLE_MS - 1), Some(1));
+        assert_eq!(p.poll(100 + PACE_IDLE_MS), Some(PaceRequest::Relaxed));
+        p.on_result(PaceRequest::Relaxed, true);
+        assert_eq!(p.state(), Pace::Relaxed);
+        assert_eq!(p.due_ms(100 + PACE_IDLE_MS), None);
+        // A new burst goes fast again once the gap has passed.
+        let t = 100 + PACE_IDLE_MS + PACE_MIN_GAP_MS;
+        assert_eq!(p.on_write(t), None);
+        assert_eq!(p.on_write(t + 1), Some(PaceRequest::Fast));
+    }
+
+    #[test]
+    fn pace_min_gap_defers_the_request() {
+        let mut p = ConnPace::new();
+        // A sync-finished request, then a burst right after it.
+        assert_eq!(p.on_sync_finished(0), Some(PaceRequest::Relaxed));
+        p.on_result(PaceRequest::Relaxed, true);
+        assert_eq!(p.on_write(100), None);
+        assert_eq!(p.on_write(200), None);
+        assert_eq!(p.due_ms(200), Some(PACE_MIN_GAP_MS - 200));
+        assert_eq!(p.poll(PACE_MIN_GAP_MS - 1), None);
+        assert_eq!(p.poll(PACE_MIN_GAP_MS), Some(PaceRequest::Fast));
+        // Held back, then the app went quiet: dropped.
+        let mut q = ConnPace::new();
+        assert_eq!(q.on_sync_finished(0), Some(PaceRequest::Relaxed));
+        q.on_result(PaceRequest::Relaxed, true);
+        q.on_write(10);
+        q.on_write(20);
+        let late = PACE_IDLE_MS + 100;
+        assert_eq!(q.poll(late), None);
+        assert_eq!(q.due_ms(late), None);
+    }
+
+    #[test]
+    fn pace_stops_asking_after_refusals() {
+        let mut p = ConnPace::new();
+        let mut t = 0;
+        for _ in 0..PACE_MAX_REFUSALS {
+            assert_eq!(p.on_write(t), None);
+            assert_eq!(p.on_write(t + 1), Some(PaceRequest::Fast));
+            p.on_result(PaceRequest::Fast, false);
+            assert_eq!(p.state(), Pace::Phone);
+            t += PACE_MIN_GAP_MS + 10;
+        }
+        assert_eq!(p.on_write(t), None);
+        assert_eq!(p.on_write(t + 1), None);
+        assert_eq!(p.due_ms(t + 1), None);
+    }
+
+    #[test]
+    fn pace_sync_finished_by_state() {
+        let mut p = ConnPace::new();
+        assert_eq!(p.on_sync_finished(5), Some(PaceRequest::Relaxed));
+        p.on_result(PaceRequest::Relaxed, true);
+        assert_eq!(p.on_sync_finished(10_000), None);
+        let mut f = ConnPace::new();
+        fast(&mut f, 0);
+        assert_eq!(f.on_sync_finished(5_000), None);
+        assert_eq!(f.state(), Pace::Fast);
+        // A refused relaxed request is forgotten, not retried.
+        let mut r = ConnPace::new();
+        assert_eq!(r.on_sync_finished(0), Some(PaceRequest::Relaxed));
+        r.on_result(PaceRequest::Relaxed, false);
+        assert_eq!(r.due_ms(10), None);
+    }
+
+    #[test]
+    fn pace_clock_wraps() {
+        let mut p = ConnPace::new();
+        let t = u32::MAX - 50;
+        assert_eq!(p.on_write(t), None);
+        assert_eq!(p.on_write(t.wrapping_add(100)), Some(PaceRequest::Fast));
+        p.on_result(PaceRequest::Fast, true);
+        let end = t.wrapping_add(100 + PACE_IDLE_MS);
+        assert_eq!(p.poll(end), Some(PaceRequest::Relaxed));
     }
 
     #[test]
