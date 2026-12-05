@@ -18,6 +18,9 @@ pub mod pure;
 #[cfg(test)]
 mod partitions;
 
+#[cfg(test)]
+mod ota_path_matrix;
+
 /// The hardware-free parts of the chip modules (their hardware parts are behind
 /// `cfg(target_os = "none")`), for their unit tests.
 #[cfg(test)]
