@@ -565,7 +565,7 @@ impl MeshHooks for Hooks {
     /// the executor: ask for it here and let the loop wait it out.
     fn announce_halt(&mut self, h: Halt) -> u32 {
         #[cfg(feature = "display")]
-        if h == Halt::LowBattery {
+        if h.is_low_battery() {
             return display::show_low_battery();
         }
         let _ = h;
@@ -620,7 +620,7 @@ impl MeshHooks for Hooks {
             Halt::Reboot(RebootKind::Normal | RebootKind::WifiOta) => boot::reboot(),
             Halt::Reboot(RebootKind::Bootloader) => boot::reboot_to_bootloader(),
             Halt::Reboot(RebootKind::BleOta) => boot::reboot_to_ota(),
-            Halt::PowerOff | Halt::LowBattery => self.power_off(),
+            Halt::PowerOff | Halt::LowBattery | Halt::LowBatteryNotified => self.power_off(),
         }
     }
 }

@@ -956,9 +956,11 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
     fn vc_queue_text(&mut self, text: &str, sys: &mut Sys<'_>) {
         let mut prefix = [0u8; 6];
         prefix.copy_from_slice(&self.vc.pubkey[..6]);
-        for chunk in VContact::chunks(text) {
+        for mut chunk in VContact::chunks(text) {
             let ts = self.chat(sys, |_, c| c.unique_time());
             self.h().queue_vcontact_text(prefix, ts, chunk.as_bytes());
+            // A CLI reply can hold a key or a password (`get prv.key`): no copy is left behind.
+            chunk.zeroize();
         }
         let now = sys.env.ms.millis();
         let hidden = self.vc.hidden;
@@ -993,8 +995,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         if self.vc.lastmod == 0 {
             self.vc_push_advert(rtc_now);
         }
-        for notice in self.vc.take_pending() {
+        for mut notice in self.vc.take_pending() {
             self.vc_queue_text(&notice, sys);
+            notice.zeroize();
         }
     }
 }

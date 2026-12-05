@@ -360,13 +360,26 @@ pub enum Halt {
     PowerOff,
     /// Power the node off because the battery is low (shutdown reason `L`, 0x4C).
     LowBattery,
+    /// Power the node off because the battery is low, after the app was told so live (the
+    /// companion's v-contact notice): no shutdown reason is saved, so the next boot does not
+    /// report it again (ZephCore `PowerPolicy`).
+    LowBatteryNotified,
 }
 
 impl Halt {
     /// Whether this halt powers the node off (a user power-off or a low battery), as opposed to
     /// restarting it. A power-off wins over a reboot.
     pub const fn is_power_off(self) -> bool {
-        matches!(self, Self::PowerOff | Self::LowBattery)
+        matches!(
+            self,
+            Self::PowerOff | Self::LowBattery | Self::LowBatteryNotified
+        )
+    }
+
+    /// Whether this halt is a low-battery power-off (either kind): the platform shows its
+    /// low-battery screen.
+    pub const fn is_low_battery(self) -> bool {
+        matches!(self, Self::LowBattery | Self::LowBatteryNotified)
     }
 }
 
@@ -458,7 +471,9 @@ impl<Ro: Role> Driver<Ro> {
             self.formatted = true;
         }
 
-        let wanted = if fx.low_battery {
+        let wanted = if fx.low_battery && fx.low_battery_quiet {
+            Some(Halt::LowBatteryNotified)
+        } else if fx.low_battery {
             Some(Halt::LowBattery)
         } else if fx.power_off {
             Some(Halt::PowerOff)
@@ -854,7 +869,27 @@ mod tests {
     #[test]
     fn halt_power_off_kinds() {
         assert!(Halt::PowerOff.is_power_off() && Halt::LowBattery.is_power_off());
+        assert!(Halt::LowBatteryNotified.is_power_off());
         assert!(!Halt::Reboot(RebootKind::Normal).is_power_off());
+        assert!(Halt::LowBattery.is_low_battery() && Halt::LowBatteryNotified.is_low_battery());
+        assert!(!Halt::PowerOff.is_low_battery());
+    }
+
+    #[test]
+    fn quiet_low_battery_is_its_own_halt() {
+        let mut rig = Rig::new();
+        let mut d = driver();
+        rig.clock.set(0);
+        d.role_mut().fx.low_battery = true;
+        d.role_mut().fx.low_battery_quiet = true;
+        d.step(MeshEvent::NONE, &mut rig.sys());
+        d.role_mut().fx.low_battery_quiet = false;
+        rig.clock.set(REBOOT_DELAY_MS);
+        assert_eq!(
+            d.step(MeshEvent::NONE, &mut rig.sys()).halt,
+            Some(Halt::LowBatteryNotified),
+            "the first power-off keeps its kind"
+        );
     }
 
     #[test]
