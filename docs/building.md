@@ -142,10 +142,10 @@ second repeater: see [bridges.md](bridges.md). They are the node role `repeater`
 node between them and the plain repeater. Their warn targets are 872 KiB (RS232) and 880 KiB
 (ESP-NOW). The XIAO nRF52840, RAK3401 and XIAO ESP32-S3 bridge images are released; the RAK3112 ones are dev and test only (`BRIDGE_RELEASED` in `xtask/src/table.rs`).
 
-The `repeater` and `room_server` images carry WiFi OTA only (about 830 KiB, warn target 838 KiB). The
+The `repeater` and `room_server` images carry WiFi OTA only (about 825 KiB, warn target 830 KiB). The
 `repeater_uplink` and `room_server_uplink` images are the same roles with the MQTT broker uplink
 (feature `wifi`: TLS, the WebSocket client, the PSRAM heap and a network thread), about 1.06 MiB,
-warn target 1094 KiB; the uplink stays off until `uplink.enable on`. They have no OTA hotspot:
+warn target 1085 KiB; the uplink stays off until `uplink.enable on`. They have no OTA hotspot:
 they take updates over the uplink's WiFi station ([ota.md](ota.md#uplink-images)), so OTA needs the
 uplink on. They are built and signed like the plain images, and the XIAO ESP32-S3 ones are released (`UPLINK_RELEASED` in
 `xtask/src/table.rs`; the RAK3112 ones are dev and test only). A node can
@@ -159,7 +159,7 @@ feature set is a further row (and a `[[bin]]` in `fw-esp/Cargo.toml`), not a new
 
 The observer images (see [observer.md](observer.md)) are about 1.0 MB: the WiFi driver, the TCP/IP
 stack and the TLS library dominate them (they have no OTA hotspot: `start ota` opens the upload
-page on the station). Their warn target is 994 KiB, and they need 64 KiB of free
+page on the station). Their warn target is 986 KiB, and they need 64 KiB of free
 RAM.
 
 `xtask` flashes the `.elf` (see [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112)).
@@ -174,12 +174,12 @@ either slot. It is measured on the `.bin`. The targets:
 | Images | Warn target |
 |---|---|
 | companion | 1150 KiB |
-| repeater, room server | 838 KiB |
+| repeater, room server | 830 KiB |
 | RS232 bridge repeater | 872 KiB |
 | ESP-NOW bridge repeater | 880 KiB |
 | sensor, KISS | 418 KiB |
-| observer | 994 KiB |
-| repeater and room server uplink | 1094 KiB |
+| observer | 986 KiB |
+| repeater and room server uplink | 1085 KiB |
 
 The build also fails if an ELF contains the text `fault test`, which marks the bench-only
 `fault-test` feature, and writes no files for it.
@@ -337,7 +337,8 @@ The nRF52-only features (`display`, `epd`, `gps`, `button-debug`, `off-after-unp
 | Feature | What it does | In shipped images |
 |---|---|---|
 | `esp32s3` | The chip. Default. | all |
-| `stack-logs`, `quiet-logs`, `info-logs`, `verbose-logs` | The same log sets as on nRF (companions `quiet-logs`; other roles `stack-logs,info-logs`; `VERBOSE=1` gives `verbose-logs`). | by role |
+| `stack-logs`, `quiet-logs`, `info-logs`, `verbose-logs` | The same log sets as on nRF (companions `quiet-logs`; the sensor `stack-logs,info-logs`; `VERBOSE=1` gives `verbose-logs`). | by role |
+| `warn-logs` | Compile out INFO, DEBUG and TRACE records in release builds. The console shows warnings and errors, and on every boot the version line and the reset reason (logged at WARN for this), and an OTA activation. About 7.5 KiB smaller than `info-logs` on the repeater, 9 KiB on the uplink images and the observer. Build with `VERBOSE=1` for the full log. | repeater, room server, their `_uplink` and `_bridge_*` images, observer, KISS |
 | `dev-stats` | Logs heap use and dropped USB chunks every 60 s. A companion with it uses its USB port as a console and works over BLE only. | never |
 | `fault-test` | Every boot panics until the fault console runs. | never |
 | `dmg-test` | As on nRF (the radio's `dmg-test`). A bench image: `sign` refuses it. | never |

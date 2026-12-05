@@ -174,7 +174,8 @@ pub fn ram_short(free: u32, min_free: u32) -> bool {
 pub fn features(img: &Image, dev: bool, verbose: bool) -> Vec<&'static str> {
     let mut f = vec![img.chip.feature()];
     f.extend(img.features.iter().map(|f| f.name()));
-    // Companions compile out the records below WARN; the other roles keep INFO for the console.
+    // Companions compile out every record; the other roles keep INFO for the console, except
+    // the ESP32-S3 server, observer and KISS images, which keep WARN ([`esp_warn_logs`]).
     // The nRF54L15  images read their log over RTT and the UART, so a companion keeps the
     // records and the DEBUG level there, as with VERBOSE=1.
     let dev_image = dev || img.dev_only();
@@ -187,6 +188,8 @@ pub fn features(img: &Image, dev: bool, verbose: bool) -> Vec<&'static str> {
         f.push("quiet-logs");
     } else if img.role.is_dev() {
         f.push("stack-logs");
+    } else if esp_warn_logs(img) {
+        f.extend(["stack-logs", "warn-logs"]);
     } else {
         f.extend(["stack-logs", "info-logs"]);
     }
@@ -194,6 +197,27 @@ pub fn features(img: &Image, dev: bool, verbose: bool) -> Vec<&'static str> {
         f.extend(["uart-companion", "debug-awake", "rtt", "hang-test"]);
     }
     f
+}
+
+/// Whether a release image keeps only WARN and ERROR records (`fw-esp` feature `warn-logs`):
+/// the ESP32-S3 repeater, room server, their uplink and bridge images, the observer and the KISS
+/// modem.
+/// Their flash is the tightest, and a node in the field is read through its CLI, not its log. The
+/// KISS modem filters its log at WARN at run time anyway, so it shows nothing new or less. The
+/// sensor keeps INFO; the companion compiles every record out.
+fn esp_warn_logs(img: &Image) -> bool {
+    img.chip == crate::table::Chip::Esp32s3
+        && matches!(
+            img.role,
+            Role::Repeater
+                | Role::RoomServer
+                | Role::RepeaterUplink
+                | Role::RoomServerUplink
+                | Role::RepeaterBridgeRs232
+                | Role::RepeaterBridgeEspnow
+                | Role::Observer
+                | Role::Kiss
+        )
 }
 
 /// One row of the nRF54L15 summary table.
@@ -1006,34 +1030,40 @@ mod tests {
         );
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::Repeater, false, false),
-            "esp32s3,ota-ap,stack-logs,info-logs"
+            "esp32s3,ota-ap,stack-logs,warn-logs"
         );
         assert_eq!(
             feats(Board::Rak3112, Role::RoomServer, false, false),
-            "esp32s3,ota-ap,stack-logs,info-logs"
+            "esp32s3,ota-ap,stack-logs,warn-logs"
         );
         // The uplink images are the plain ones with `wifi` (station and TLS) in place of the
         // hotspot: they update over the station.
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::RepeaterUplink, false, false),
-            "esp32s3,wifi,stack-logs,info-logs"
+            "esp32s3,wifi,stack-logs,warn-logs"
         );
         assert_eq!(
             feats(Board::Rak3112, Role::RoomServerUplink, false, false),
-            "esp32s3,wifi,stack-logs,info-logs"
+            "esp32s3,wifi,stack-logs,warn-logs"
         );
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::Sensor, false, false),
             "esp32s3,stack-logs,info-logs"
         );
-        // The bridge images are the repeater with a bridge feature (`espnow-bridge` implies `ota-ap`).
+        // The bridge images are the repeater with a bridge feature (`espnow-bridge` implies
+        // `ota-ap`), with the repeater's log set.
         assert_eq!(
             feats(Board::Rak3112, Role::RepeaterBridgeRs232, false, false),
-            "esp32s3,ota-ap,rs232-bridge,stack-logs,info-logs"
+            "esp32s3,ota-ap,rs232-bridge,stack-logs,warn-logs"
         );
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::RepeaterBridgeEspnow, false, false),
-            "esp32s3,espnow-bridge,stack-logs,info-logs"
+            "esp32s3,espnow-bridge,stack-logs,warn-logs"
+        );
+        // The KISS modem filters at WARN at run time; the records below are compiled out.
+        assert_eq!(
+            feats(Board::XiaoEsp32s3, Role::Kiss, false, false),
+            "esp32s3,stack-logs,warn-logs"
         );
         assert_eq!(
             feats(Board::Rak3112, Role::Kiss, false, true),
@@ -1043,8 +1073,20 @@ mod tests {
         for b in [Board::XiaoEsp32s3, Board::Rak3112] {
             assert_eq!(
                 feats(b, Role::Observer, false, false),
-                "esp32s3,wifi,stack-logs,info-logs"
+                "esp32s3,wifi,stack-logs,warn-logs"
             );
+        }
+        // No image takes two log levels, and `warn-logs` never reaches an nRF build.
+        for i in table::IMAGES.iter() {
+            for verbose in [false, true] {
+                let f = features(i, false, verbose);
+                let levels = ["quiet-logs", "info-logs", "warn-logs", "verbose-logs"];
+                let n = f.iter().filter(|x| levels.contains(x)).count();
+                assert!(n <= 1, "{}: {f:?}", i.bin);
+                if i.chip != crate::table::Chip::Esp32s3 {
+                    assert!(!f.contains(&"warn-logs"), "{}", i.bin);
+                }
+            }
         }
         let fw = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fw-esp");
         if fw.join("partitions").is_dir() {

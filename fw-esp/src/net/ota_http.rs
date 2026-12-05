@@ -1023,7 +1023,8 @@ mod hw {
         let activated = ota::activate(verified);
         OTA.mark_done();
         activated.map_err(Fail::Activate)?;
-        info!("ota: upload complete and activated");
+        // WARN so that the `warn-logs` images record it: the node reboots into a new image.
+        warn!("ota: upload complete and activated");
         Ok(())
     }
 }
