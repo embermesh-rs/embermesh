@@ -39,9 +39,9 @@
 //!   calibration probe ([`LoRaChip::cad_probe`]); its ground truth is the
 //!   next RX_DONE (`Packet`) or TIMEOUT (`Timeout`), else `Unresolved`.
 //!   Probes never transmit. LBT uses `base + effective offset`.
-//!
-//! Not ported: temperature image recalibration (needs a board temperature
-//! source).
+//! - **Image recalibration**: the mesh task decides from the board temperature and sets
+//!   `Request::RECALIBRATE`; the service runs [`LoRaChip::recalibrate`] once it is configured
+//!   and not receiving a frame, and keeps the request pending until then.
 
 use core::cell::Cell;
 use core::sync::atomic::Ordering;
@@ -127,6 +127,7 @@ pub fn radio_split<C: LoRaChip>(
         dc_resume: false,
         dc_seen_wanted: false,
         probe_deadline: None,
+        recal_pending: false,
     };
     (service, RadioPort::new(shared))
 }
@@ -176,6 +177,8 @@ pub struct RadioService<C: LoRaChip> {
     dc_seen_wanted: bool,
     /// Terminal-IRQ deadline of the CAD probe whose RX is running.
     probe_deadline: Option<Instant>,
+    /// A recalibration was asked for and has not run yet.
+    recal_pending: bool,
 }
 
 /// What a service timer fired for.
@@ -324,9 +327,41 @@ impl<C: LoRaChip> RadioService<C> {
             self.cad_decay();
             self.maintenance().await;
         }
+        if req.contains(Request::RECALIBRATE) {
+            self.recal_pending = true;
+        }
+        if self.recal_pending {
+            self.try_recalibrate().await;
+        }
         if req.contains(Request::SLEEP) {
             self.power_down().await;
         }
+    }
+
+    /// Runs a pending recalibration if the radio is configured, the chip wants it and no frame
+    /// is arriving; otherwise it stays pending and the next request (maintenance comes about
+    /// every 15 s) retries. The chip ends in standby; a failure re-applies the configuration,
+    /// as recovery does.
+    async fn try_recalibrate(&mut self) {
+        if self.stage != Stage::Configured {
+            return;
+        }
+        if !self.chip.caps().image_cal_on_temp {
+            // Nothing to do on this chip: drop the request.
+            self.recal_pending = false;
+            return;
+        }
+        if self.receiving_now().await {
+            return;
+        }
+        self.recal_pending = false;
+        self.leave_rx();
+        if self.chip.recalibrate().await.is_err() {
+            let cfg = self.cfg;
+            let _ = self.apply(&cfg).await;
+        }
+        self.enter_rx().await;
+        self.shared.recals.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Apply the pending RX gain selection. A chip that fails keeps its
@@ -685,6 +720,10 @@ impl<C: LoRaChip> RadioService<C> {
             }
         }
         self.gate.reset();
+        // 0 means "never", so a real stamp of 0 is stored as 1.
+        self.shared
+            .last_tx_start_ms
+            .store(now_ms().max(1), Ordering::Relaxed);
         self.shared.mesh.wake(RadioEvent::TX_START);
         let started = Instant::now();
         let budget = u64::from(tx_wait_budget_ms(&self.cfg, len));
@@ -778,6 +817,8 @@ impl<C: LoRaChip> RadioService<C> {
         } else {
             self.stage = Stage::Initialised;
         }
+        s.image_cal
+            .store(ok && self.chip.caps().image_cal_on_temp, Ordering::Release);
         s.ready.store(ok, Ordering::Release);
         ok
     }

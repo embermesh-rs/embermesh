@@ -124,6 +124,12 @@ pub trait LoRaChip {
         Ok(CadTx::Unsupported)
     }
 
+    /// Redo the temperature-dependent calibrations. Leaves the chip in standby; the caller
+    /// restarts RX. Only chips with `ChipCaps::image_cal_on_temp` are asked. Default: nothing.
+    async fn recalibrate(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     /// Times the driver healed itself out of a knocked duty cycle (diagnostics).
     fn dc_heals(&self) -> u32 {
         0

@@ -1086,6 +1086,11 @@ where
         Ok(())
     }
 
+    /// Forwards to the inherent [`recalibrate`](Lr2021::recalibrate).
+    async fn recalibrate(&mut self) -> Result<(), Self::Error> {
+        Lr2021::recalibrate(self).await
+    }
+
     /// No jammed-AGC fault on this part; drift is handled by
     /// [`recalibrate`](Lr2021::recalibrate) (`image_cal_on_temp`).
     fn caps(&self) -> ChipCaps {

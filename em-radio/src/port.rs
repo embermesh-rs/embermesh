@@ -93,6 +93,7 @@ bitflags! {
         const REARM = 1 << 6;
         const RX_GAIN = 1 << 7;
         const SLEEP = 1 << 8;
+        const RECALIBRATE = 1 << 9;
     }
 }
 
@@ -259,6 +260,13 @@ pub struct RadioShared {
     /// Chip diagnostics, see `LoRaChip::rx_diag`.
     pub(crate) pkt_status_retries: AtomicU32,
     pub(crate) rssi_zero: AtomicU32,
+    /// The configured chip recalibrates on temperature drift (`ChipCaps::image_cal_on_temp`),
+    /// published by the service when it applies a configuration.
+    pub(crate) image_cal: AtomicBool,
+    /// Wrapping millisecond stamp of the last TX start; 0 = never (a real 0 reads as 1).
+    pub(crate) last_tx_start_ms: AtomicU32,
+    /// Recalibrations run since boot.
+    pub(crate) recals: AtomicU32,
 }
 
 impl RadioShared {
@@ -307,6 +315,9 @@ impl RadioShared {
             tx_blocked: AtomicU32::new(0),
             pkt_status_retries: AtomicU32::new(0),
             rssi_zero: AtomicU32::new(0),
+            image_cal: AtomicBool::new(false),
+            last_tx_start_ms: AtomicU32::new(0),
+            recals: AtomicU32::new(0),
         }
     }
 
@@ -782,6 +793,31 @@ impl RadioControl {
     /// Why duty cycle is wanted but not running, as of the last RX entry.
     pub fn rx_duty_cycle_fallback(&self) -> DcFallback {
         DcFallback::from_u8(self.shared.dc_fallback.load(Ordering::Relaxed))
+    }
+
+    /// Whether the radio recalibrates on a board-temperature drift (the configured chip
+    /// supports it).
+    pub fn image_cal_supported(&self) -> bool {
+        self.shared.image_cal.load(Ordering::Acquire)
+    }
+
+    /// Asks for a recalibration. The service runs it when it is configured and not receiving a
+    /// frame, and keeps it pending until then.
+    pub fn recalibrate(&self) {
+        self.shared.request(Request::RECALIBRATE);
+    }
+
+    /// The millisecond stamp (wrapping) of the last TX start; `None` before the first.
+    pub fn last_tx_start_ms(&self) -> Option<u32> {
+        match self.shared.last_tx_start_ms.load(Ordering::Relaxed) {
+            0 => None,
+            ms => Some(ms),
+        }
+    }
+
+    /// Recalibrations run since boot.
+    pub fn recal_count(&self) -> u32 {
+        self.shared.recals.load(Ordering::Relaxed)
     }
 
     /// Duty-cycle restarts since boot.
