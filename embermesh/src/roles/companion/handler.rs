@@ -120,6 +120,11 @@ pub struct OfflineQueue {
     count: usize,
     /// Messages ever pushed since boot (the UI notices new ones by this).
     total: u32,
+    /// The kind of the last counted message (see [`push`](Self::push)): [`KIND_NONE`] once the
+    /// queue empties, else [`KIND_CONTACT`] or [`KIND_CHANNEL`]. Quiet messages leave it alone, so
+    /// the UI never reports one as the new mail. A `u8`, not an `Option`, so a blank queue is all
+    /// zero bytes.
+    last_counted: u8,
 }
 
 impl fmt::Debug for OfflineQueue {
@@ -129,6 +134,11 @@ impl fmt::Debug for OfflineQueue {
             .finish_non_exhaustive()
     }
 }
+
+/// [`OfflineQueue`]'s last counted message kinds.
+const KIND_NONE: u8 = 0;
+const KIND_CONTACT: u8 = 1;
+const KIND_CHANNEL: u8 = 2;
 
 /// `isChannelMessage`.
 fn is_channel_message(b: &[u8]) -> bool {
@@ -152,6 +162,7 @@ impl OfflineQueue {
             head: 0,
             count: 0,
             total: 0,
+            last_counted: KIND_NONE,
         }
     }
 
@@ -165,9 +176,15 @@ impl OfflineQueue {
         self.total
     }
 
-    /// Whether the newest waiting message is a channel message (`None` if the queue is empty).
+    /// Whether the newest counted message is a channel message (`None` if the queue is empty or
+    /// holds only quiet messages pushed since it last emptied).
     pub(crate) fn newest_is_channel(&self) -> Option<bool> {
-        (self.count > 0).then(|| is_channel_message(self.q[self.slot(self.count - 1)].bytes()))
+        match self.last_counted {
+            _ if self.count == 0 => None,
+            KIND_CONTACT => Some(false),
+            KIND_CHANNEL => Some(true),
+            _ => None,
+        }
     }
 
     /// Whether nothing is queued.
@@ -185,6 +202,11 @@ impl OfflineQueue {
     pub(crate) fn push(&mut self, data: &[u8], keep_head: bool) {
         self.push_quiet(data, keep_head);
         self.total = self.total.wrapping_add(1);
+        self.last_counted = if is_channel_message(data) {
+            KIND_CHANNEL
+        } else {
+            KIND_CONTACT
+        };
     }
 
     /// [`push`](Self::push) without counting the message in [`total`](Self::total): the UI does
@@ -222,6 +244,9 @@ impl OfflineQueue {
             self.q[last].buf.zeroize();
         }
         self.count -= 1;
+        if self.count == 0 {
+            self.last_counted = KIND_NONE;
+        }
     }
 
     /// `peekOfflineMessage`: the oldest message, left in the queue.
@@ -237,6 +262,9 @@ impl OfflineQueue {
         self.q[self.head].buf.zeroize();
         self.head = (self.head + 1) % OFFLINE_QUEUE_SIZE;
         self.count -= 1;
+        if self.count == 0 {
+            self.last_counted = KIND_NONE;
+        }
     }
 }
 

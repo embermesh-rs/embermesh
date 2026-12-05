@@ -187,9 +187,12 @@ battery alert, the low-battery power-off notice and the restart notice) works as
   hints (`Restarted: PIN(reset button)`). A panic note there is not repeated in the notice. A reset
   the board cannot name (`Unknown`) gives no notice, as a wake from power-off or a debugger reset.
 - **Low-battery power-off with the app connected.** The notice goes out and the node powers off
-  about 3 s later (ZephCore: 1 s): the 1 s grace, then the 2 s delay every power-off has.
+  about 3 s later (ZephCore: 1 s): the 1 s grace, then the 2 s delay every power-off has. The
+  low-battery screen appears at the power-off, about 3 s after the notice; ZephCore draws it when
+  the grace starts.
 - **Long replies** are cut into 150-byte messages as in ZephCore, but a cut never splits a UTF-8
-  character: it moves back to the character's first byte.
+  character: it moves back to the character's first byte. A notice held while the clock is not
+  set is cut to 127 bytes the same way (ZephCore cuts at a byte); today's notices are all ASCII.
 
 Worth knowing, the same as in ZephCore:
 
@@ -198,6 +201,9 @@ Worth knowing, the same as in ZephCore:
 - After the app's key import, the v-contact gets its new key at once (the app is told to drop
   the old contact and gets the new one). After CLI `set prv.key` it keeps the old key until the
   next reboot; the app may then still list the old v-contact beside the new one.
+- A low-battery notice can be lost: with the clock not set it waits for a time source that may
+  never come before the power-off, with the v-contact hidden by the app it is queued without a
+  prompt, and if the app disconnects during the grace it is not fetched.
 
 ## Observer
 

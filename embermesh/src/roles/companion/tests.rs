@@ -2967,7 +2967,9 @@ fn low_battery_with_the_app_connected_says_so_then_powers_off_quietly() {
     assert!(fx[2].low_battery && !fx[2].low_battery_quiet);
 }
 
-/// A `reboot` sent through the v-contact: its confirm reaches the app before the halt.
+/// A `reboot` sent through the v-contact: its confirm reaches the app before the halt. There is
+/// no gate on the pending confirm (ZephCore's `transportTxIdle`); the ordering holds by delay,
+/// [`VC_CONFIRM_DELAY_MS`] being shorter than the driver's `REBOOT_DELAY_MS`, and this proves it.
 #[test]
 fn vcontact_reboot_confirms_before_the_halt() {
     big_stack(|| {
@@ -3020,4 +3022,45 @@ fn notified_low_battery_is_a_driver_halt_without_a_reason() {
         };
         assert_eq!(halt, Halt::LowBatteryNotified);
     });
+}
+
+/// The newest-message kind the UI shows comes from the last counted message: a v-contact reply
+/// queued after a channel message leaves it at Channel.
+#[test]
+fn vcontact_reply_does_not_change_the_newest_kind() {
+    use crate::role::Role;
+    use crate::ui::{MsgKind, UiSnap};
+    let mut n = vc_node(77);
+    let mut snap = UiSnap::default();
+    n.role.ui_snapshot(&mut snap, T0_RTC);
+    assert_eq!(snap.newest, MsgKind::None);
+    // A channel message as the mesh hook queues it (v3 layout: code, SNR, reserved, index ...).
+    let ch = [
+        RESP_CODE_CHANNEL_MSG_RECV_V3,
+        0,
+        0,
+        0,
+        0,
+        0xFF,
+        0,
+        1,
+        2,
+        3,
+        4,
+        b'h',
+        b'i',
+    ];
+    n.role.h().offline.push(&ch, false);
+    n.cmd(&vc_chat(&n, 0, T0_RTC + 1, b"get role"));
+    n.role.ui_snapshot(&mut snap, T0_RTC);
+    assert_eq!(
+        (snap.unread, snap.queued_total, snap.newest),
+        (2, 1, MsgKind::Channel)
+    );
+    // Only quiet messages waiting (the counted one was read): no new-mail kind.
+    n.role.h().offline.confirm();
+    n.role.h().offline.confirm();
+    n.cmd(&vc_chat(&n, 0, T0_RTC + 2, b"get role"));
+    n.role.ui_snapshot(&mut snap, T0_RTC);
+    assert_eq!((snap.unread, snap.newest), (1, MsgKind::None));
 }
