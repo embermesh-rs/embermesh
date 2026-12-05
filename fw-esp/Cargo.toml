@@ -422,8 +422,13 @@ curve25519-dalek = { path = "../../ember-meshcore/vendor/curve25519-dalek" }
 # Vendored trouble-host 0.8.0 (LESC secrets wiped). See its PATCHES.md.
 trouble-host = { path = "../vendor/trouble-host" }
 
+# Size first: "z" for everything (the role logic, the CLI, the mesh crates, embassy, core), with
+# the exceptions below where speed matters or "s" is not larger. Under fat LTO the level of the
+# crate a function comes from governs it, so a crate listed here keeps its level when its code is
+# inlined into another. Against "s" everywhere, the bin sizes and the reasons are in the commit
+# that made this change; the xtask size targets follow them.
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 debug = 0
@@ -440,7 +445,8 @@ opt-level = 3
 [profile.release.package.esp-radio]
 opt-level = 3
 # Software P-256 (LESC) is slow at "s": the pairing must finish inside the central's supervision
-# timeout. The hashes and AES of the pairing go with it.
+# timeout. The hashes and AES of the pairing go with it (they also serve every MeshCore packet's
+# MAC and cipher).
 [profile.release.package.p256]
 opt-level = 3
 [profile.release.package.crypto-bigint]
@@ -456,9 +462,35 @@ opt-level = 3
 [profile.release.package.aes]
 opt-level = 3
 
-# The role logic and the CLI are not time-critical: "z" is smaller than "s".
-[profile.release.package.embermesh]
-opt-level = "z"
+# Kept at "s", their level before the switch to "z", where the code is timing-sensitive. Together
+# they cost under 1 KiB against "z" (trouble-host saves 11 KiB, below).
+# The SX126x driver and the radio service (RX/TX turnaround, CAD and listen-before-talk, the
+# radio's interrupt executor). "z" is no smaller here.
+[profile.release.package.em-radio]
+opt-level = "s"
+# Ed25519 and X25519: advert signature checks and shared secrets on the mesh path.
+[profile.release.package.curve25519-dalek]
+opt-level = "s"
+# The HAL (the radio's SPI and GPIO, interrupt handlers, the time driver, the USB-Serial-JTAG)
+# and the scheduler (context switches, the tick).
+[profile.release.package.esp-hal]
+opt-level = "s"
+[profile.release.package.esp-rtos]
+opt-level = "s"
+# The TCP/IP stack and the TLS glue: the OTA upload rate and the broker sessions. "z" made them
+# about 2 KiB larger.
+[profile.release.package.smoltcp]
+opt-level = "s"
+[profile.release.package.embassy-net]
+opt-level = "s"
+[profile.release.package.mbedtls-rs]
+opt-level = "s"
+# The BLE host (the companion's connection task, GATT and pairing). "z" made it about 11 KiB
+# larger.
+[profile.release.package.trouble-host]
+opt-level = "s"
+[profile.release.package.bt-hci]
+opt-level = "s"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
