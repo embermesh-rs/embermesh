@@ -139,6 +139,16 @@ pub(crate) fn sample() -> NodePrefs {
     set_cstr(&mut p.ble_name, "My Radio");
     p.cad_ceiling = 42;
     p.twin_guard = 0;
+    // The companion's role default, so the companion goldens stay byte-identical to ZephCore's
+    // (a non-default value would add a `f_retry` key). Servers use `server_sample`.
+    p.flood_retry = crate::prefs::FLOOD_RETRY_COMPANION;
+    p
+}
+
+/// `sample()` for the server roles, whose `flood_retry` default is 0.
+pub(crate) fn server_sample() -> NodePrefs {
+    let mut p = sample();
+    p.flood_retry = 0;
     p
 }
 
