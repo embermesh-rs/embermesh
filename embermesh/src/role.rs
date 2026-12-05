@@ -97,6 +97,9 @@ pub struct Sys<'a> {
 
 /// A firmware role driven by events.
 pub trait Role {
+    /// The role can run a find-me alert; the mesh task publishes it only when true.
+    const HAS_FIND: bool = false;
+
     /// Sync, never blocks. On any event, service everything due: link and console input,
     /// `mesh.poll`, `mesh.maintenance` when `ms_until_maintenance == Some(0)`, queued remote
     /// CLI, own timers. Spurious events are harmless. The returned [`Effects`] carries only
@@ -115,6 +118,11 @@ pub trait Role {
     /// Fills `out` for the on-screen UI (`rtc_now` is the wall clock, UNIX seconds). Read only:
     /// it must not change what the role does. The default fills nothing.
     fn ui_snapshot(&mut self, _out: &mut crate::ui::UiSnap, _rtc_now: u32) {}
+
+    /// When the find-me alert ends on the role's ms clock (bit 0 forced set); 0 = none.
+    fn find_until_ms(&self) -> u32 {
+        0
+    }
 }
 
 /// An optional value whose "none" is the all-zero byte pattern.

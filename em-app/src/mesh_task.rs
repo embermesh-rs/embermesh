@@ -24,7 +24,7 @@ use meshcore::rng::{CryptoRng, Rng};
 use meshcore::time::{MillisClock, RtcClock};
 
 use crate::clock::RetainedSink;
-use crate::signals::{EmbassyMillis, MESH, MeshSignals};
+use crate::signals::{EmbassyMillis, MESH, MeshSignals, publish_find};
 use crate::storage::LfsStore;
 use crate::storage::device::BlockDevice;
 
@@ -230,6 +230,9 @@ async fn mesh_iteration<Ro: Role + Persist<S> + RoleInfo, S: Storage>(
 ) -> Option<Halt> {
     let ev = wait_for_work(d, io.ms.millis(), sig).await;
     let step = d.step(ev, &mut io.sys());
+    if Ro::HAS_FIND {
+        publish_find(d.role().find_until_ms());
+    }
     hooks.after_step(d.role().prefs(), io.wall.now());
     if hooks.ui_due() {
         let mut snap = UiSnap::default();
