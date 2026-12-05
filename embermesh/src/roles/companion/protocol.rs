@@ -26,6 +26,7 @@ use super::handler::{
     CompanionHandler, REQ_TYPE_GET_TELEMETRY_DATA, TELEM_PERM_BASE, TELEM_PERM_ENVIRONMENT,
     TELEM_PERM_LOCATION, contact_frame,
 };
+use super::vcontact::{VC_SENT_TIMEOUT_MS, VContact};
 use super::{
     CliSource, CompanionRole, DEFAULT_BLE_PIN, FIRMWARE_VER_CODE, MAX_LORA_TX_POWER,
     MAX_SIGN_DATA_LEN, MSGWAIT_HOLD_MAX_MS, apply_radio, duplicate_identity, fixed,
@@ -97,6 +98,11 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         let Some(&op) = d.first() else {
             return false;
         };
+        // First, before any contact lookup: a frame addressed to the v-contact must never reach
+        // a send path that could create a radio packet.
+        if self.vc_handle_frame(d, sys, fx) {
+            return true;
+        }
         match op {
             CMD_DEVICE_QUERY => self.cmd_device_query(d),
             CMD_APP_START => self.cmd_app_start(d, sys),
@@ -112,6 +118,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                     p.node_name[..n].copy_from_slice(&d[1..1 + n]);
                     p.node_name[n] = 0;
                     fx.save |= SaveMask::PREFS;
+                    // The v-contact's name follows the node name: update the app's copy.
+                    let now = sys.env.rtc.now();
+                    self.vc_push_advert(now);
                 }
                 self.h().ok();
             }
@@ -153,6 +162,8 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                         .is_some_and(|g| g.time_synced(sys.env.ms.millis()))
                     {
                         self.h().ok();
+                        // GPS time counts as a valid clock too.
+                        self.vc_clock_synced(sys);
                     // Forward only (prevents time attacks).
                     } else if secs >= sys.env.rtc.now() {
                         if sys.env.rtc.set(secs, TimeSource::Manual).is_ok() {
@@ -163,6 +174,8 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                             self.h().timesync.note_manual_sync(now);
                         }
                         self.h().ok();
+                        // Wall time from the app: activate a waiting v-contact, flush notices.
+                        self.vc_clock_synced(sys);
                     } else {
                         self.h().err(ERR_CODE_ILLEGAL_ARG);
                     }
@@ -285,7 +298,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                     self.h().reply(&[RESP_CODE_DISABLED]);
                 }
             }
-            CMD_IMPORT_PRIVATE_KEY => self.cmd_import_private_key(d, fx),
+            CMD_IMPORT_PRIVATE_KEY => self.cmd_import_private_key(d, sys, fx),
             CMD_SEND_RAW_DATA => self.cmd_send_raw_data(d, sys),
             CMD_SEND_LOGIN => self.cmd_send_login(d, sys),
             CMD_SEND_ANON_REQ => self.cmd_send_anon_req(d, sys),
@@ -567,6 +580,18 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         h.sync_pending = false;
         h.hold_msgwait = true;
         h.hold_expiry = Some(now.wrapping_add(MSGWAIT_HOLD_MAX_MS));
+        // A held confirm belongs to the previous session: the new app never sent its message.
+        self.vc.drop_confirm();
+        // An app-side delete hides the v-contact for its session only; this is the boundary.
+        self.vc.hidden = false;
+        // A time source may already have run: activate and flush for this session.
+        self.vc_clock_synced(sys);
+        // Re-stamped once per session, before the contact sync that follows. No push.
+        let rtc_now = sys.env.rtc.now();
+        if self.vc.ready(self.vc_enabled()) && self.clock_valid(rtc_now) {
+            self.vc.lastmod = rtc_now;
+        }
+        let h = self.h();
         let p = &h.prefs;
         let f = SelfInfo {
             adv_type: meshcore::advert::ADV_TYPE_CHAT,
@@ -732,7 +757,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             return;
         }
         let since = if d.len() >= 5 { le32(d, 1) } else { 0 };
-        let (num, total) = {
+        let (num, mut total) = {
             let t = self.zc.inner_mut().tables();
             let c = t.contacts();
             (
@@ -740,6 +765,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 c.iter().filter(|c| c.adv_type != ADV_TYPE_NONE).count(),
             )
         };
+        // The v-contact follows the table as a virtual last entry, once activated.
+        let vc = self.vc.ready(self.vc_enabled());
+        total += usize::from(vc);
         let mut b = [0u8; ContactsStart::LEN];
         let n = ContactsStart {
             count: total as u32,
@@ -753,6 +781,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             num,
             lastmod: 0,
             since,
+            vc,
         };
         self.h().iter_active = true;
     }
@@ -1089,7 +1118,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         }
     }
 
-    fn cmd_import_private_key(&mut self, d: &[u8], fx: &mut Effects) {
+    fn cmd_import_private_key(&mut self, d: &[u8], sys: &mut Sys<'_>, fx: &mut Effects) {
         if !self.key_import {
             self.h().reply(&[RESP_CODE_DISABLED]);
             return;
@@ -1106,11 +1135,29 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         }
         match LocalIdentity::import(&prv[..]) {
             Ok(id) => {
+                // The v-contact key derives from the identity: the app drops the old one (its
+                // key, so before the switch), then gets the new one.
+                let vc_was_on = self.vc_enabled();
+                if vc_was_on {
+                    self.vc_push_deleted();
+                }
                 // Contact secrets belong to the old key; ChatMesh drops them when the mesh
                 // identity changes.
                 self.staged_identity = Some(duplicate_identity(&id));
                 self.mesh.set_self_id(id);
                 fx.save |= SaveMask::IDENTITY;
+                // Not activated: stamped and pushed now with a valid clock, else at the next
+                // time source.
+                self.vc.rekey(self.mesh.self_id());
+                // A different contact for the app: the old flags do not carry over.
+                if self.prefs().v_contact_flags != 0 {
+                    self.h().prefs.v_contact_flags = 0;
+                    fx.save |= SaveMask::PREFS;
+                }
+                if vc_was_on {
+                    let now = sys.env.rtc.now();
+                    self.vc_push_advert(now);
+                }
                 self.h().ok();
             }
             Err(_) => self.h().err(ERR_CODE_ILLEGAL_ARG),
@@ -1501,6 +1548,137 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 h.ok();
             }
             _ => h.err(ERR_CODE_ILLEGAL_ARG),
+        }
+    }
+
+    /// `vcontactHandleFrame`: answers the frames addressed to the v-contact; false for any other
+    /// frame (the normal handler then runs). Every other key-addressed opcode looks the key up in
+    /// the table, misses, and fails with `ERR_CODE_NOT_FOUND` before any packet exists.
+    fn vc_handle_frame(&mut self, d: &[u8], sys: &mut Sys<'_>, fx: &mut Effects) -> bool {
+        let on = self.vc_enabled();
+        if !on {
+            return false;
+        }
+        let len = d.len();
+        match d[0] {
+            // cmd | txt_type | attempt | timestamp(4) | key prefix(6) | text
+            CMD_SEND_TXT_MSG if len >= 14 && self.vc.is_key(on, &d[7..13]) => {
+                self.vc_chat(d, sys, fx);
+            }
+            CMD_GET_CONTACT_BY_KEY if len > PUB_KEY_SIZE && self.vc.is_key(on, &d[1..33]) => {
+                let f = contact_frame(RESP_CODE_CONTACT, &self.vc.contact(self.prefs()));
+                let mut b = [0u8; ContactFrame::LEN];
+                let n = f.encode(&mut b).unwrap_or(0);
+                self.h().reply(&b[..n]);
+            }
+            // cmd | reserved | key prefix(7). It has no advert heard over the air and the app
+            // treats NOT_FOUND here as fatal: it is this node, so the path is direct.
+            CMD_GET_ADVERT_PATH if len >= 2 + 7 && self.vc.is_key(on, &d[2..9]) => {
+                let ts = match self.vc.lastmod {
+                    0 => sys.env.rtc.now(),
+                    t => t,
+                };
+                let f = AdvertPath {
+                    recv_timestamp: ts,
+                    path_len: 0,
+                    path: &[],
+                };
+                let mut b = [0u8; 6];
+                let n = f.encode(&mut b).unwrap_or(0);
+                self.h().reply(&b[..n]);
+            }
+            // cmd | key(32) | type | flags | ...: never into the table; only the flags byte,
+            // which the app owns, is kept (in the prefs).
+            CMD_ADD_UPDATE_CONTACT if len > PUB_KEY_SIZE && self.vc.is_key(on, &d[1..33]) => {
+                if let Some(&flags) = d.get(1 + PUB_KEY_SIZE + 1)
+                    && flags != self.prefs().v_contact_flags
+                {
+                    self.h().prefs.v_contact_flags = flags;
+                    fx.save |= SaveMask::PREFS;
+                }
+                self.h().ok();
+            }
+            // Meaningless for a contact that is this node: accepted.
+            CMD_RESET_PATH if len > PUB_KEY_SIZE && self.vc.is_key(on, &d[1..33]) => {
+                self.h().ok();
+            }
+            // Hidden for this session; the flags stay, so a favourite comes back with it.
+            CMD_REMOVE_CONTACT if len > PUB_KEY_SIZE && self.vc.is_key(on, &d[1..33]) => {
+                self.vc.hidden = true;
+                self.h().ok();
+            }
+            // cmd | reserved(3) | key(32): its telemetry is this node's. The `SENT` the app waits
+            // for, then the response under the v-contact's key.
+            CMD_SEND_TELEMETRY_REQ if len >= 4 + PUB_KEY_SIZE && self.vc.is_key(on, &d[4..36]) => {
+                let mut t = [0u8; 4];
+                sys.env.rng.fill_bytes(&mut t);
+                let tag = u32::from_le_bytes(t).max(1);
+                self.vc_sent(tag);
+                let mut prefix = [0u8; 6];
+                prefix.copy_from_slice(&self.vc.pubkey[..6]);
+                let h = self.h();
+                let mut rsp = [0u8; 8 + MAX_PACKET_PAYLOAD - 4];
+                rsp[0] = PUSH_CODE_TELEMETRY_RESPONSE;
+                rsp[2..8].copy_from_slice(&prefix);
+                let n = h.self_telemetry(
+                    TELEM_PERM_BASE | TELEM_PERM_LOCATION | TELEM_PERM_ENVIRONMENT,
+                    &mut rsp[8..],
+                );
+                h.push(&rsp[..8 + n]);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// `PACKET_SENT` for a v-contact frame: direct, `tag`, the fixed timeout.
+    fn vc_sent(&mut self, tag: u32) {
+        let mut b = [0u8; SentFrame::LEN];
+        let f = SentFrame {
+            is_flood: 0,
+            tag,
+            est_timeout_ms: VC_SENT_TIMEOUT_MS,
+        };
+        if let Some(n) = f.encode(&mut b) {
+            self.h().reply(&b[..n]);
+        }
+    }
+
+    /// A message to the v-contact: a CLI line. Plain, CLI-data and CLI-command texts are taken
+    /// (any other type is `ERR_CODE_UNSUPPORTED_CMD`). Answered `SENT` with the ack the app
+    /// derives, confirmed [`VC_CONFIRM_DELAY_MS`](super::vcontact::VC_CONFIRM_DELAY_MS) later;
+    /// a resend (same timestamp) is acked again without running the line twice. The reply comes
+    /// back as v-contact messages.
+    fn vc_chat(&mut self, d: &[u8], sys: &mut Sys<'_>, fx: &mut Effects) {
+        let txt_type = d[1];
+        if !matches!(
+            txt_type,
+            TXT_TYPE_PLAIN | TXT_TYPE_CLI_DATA | TXT_TYPE_CLI_COMMAND
+        ) {
+            self.h().err(ERR_CODE_UNSUPPORTED_CMD);
+            return;
+        }
+        let ts = le32(d, 3);
+        let n = (d.len() - 13).min(MAX_TEXT_LEN);
+        // The line can hold a password (`password ...`, `set prv.key ...`): wiped on drop.
+        let mut line = Zeroizing::new([0u8; MAX_TEXT_LEN]);
+        line[..n].copy_from_slice(&d[13..13 + n]);
+        let self_pub = self.mesh.self_id().identity().pub_key;
+        let ack = VContact::delivery_ack([d[3], d[4], d[5], d[6]], d[2], &line[..n], &self_pub);
+        self.vc_sent(ack);
+        let now = sys.env.ms.millis();
+        self.vc_arm_confirm(ack, now);
+        if self.vc.note_ts(ts) {
+            return; // a resend: acked again above, not run again
+        }
+        // Undo a phone keyboard's capital on the first character only, which is always inside
+        // the command verb (folding more would change passwords). After the ack, which covers
+        // the text as sent.
+        line[0] = line[0].to_ascii_lowercase();
+        let text = c_str(&line[..n]);
+        let reply = self.run_cli(text, 0, CliSource::App, sys, fx);
+        if !reply.is_empty() {
+            self.vc_queue_text(reply.as_str(), sys);
         }
     }
 

@@ -176,6 +176,15 @@ fn contact_frame(seed: u32, name: &str) -> Vec<u8> {
 /// Counts contacts with `CMD_GET_CONTACTS`: the CONTACTS_START count. The dump itself stalls
 /// past the link queue (see `contact_dump_larger_than_link_queue_completes`), so the session is
 /// reset with APP_START afterwards instead of waiting for END_OF_CONTACTS.
+/// Turns the companion's v-contact off. These tests count the contact table, and the v-contact
+/// (on by default) is a virtual extra entry of every dump.
+fn vcontact_off(net: &mut Net, c: NodeId) {
+    let mut f = vec![meshcore::companion::CMD_RUN_CLI_COMMAND];
+    f.extend_from_slice(b"set v.contact off");
+    net.request(c, &f).expect("reply");
+    net.take(c);
+}
+
 fn count_contacts(net: &mut Net, c: NodeId) -> u32 {
     net.take(c);
     let r = net.request(c, &[CMD_GET_CONTACTS]).expect("reply");
@@ -197,6 +206,7 @@ fn contact_dump_larger_than_link_queue_completes() {
         let mut net = Net::new(53);
         let c = net.add("c", RoleKind::Companion, 1);
         net.connect(c);
+        vcontact_off(&mut net, c);
         for i in 0..70u32 {
             let r = net
                 .request(c, &contact_frame(i, &format!("n{i}")))
@@ -232,6 +242,7 @@ fn state_dir(name: &str) -> std::path::PathBuf {
 fn full_table_survives_reboot(mut net: Net) {
     let c = net.add("c", RoleKind::Companion, 1);
     net.connect(c);
+    vcontact_off(&mut net, c);
     {
         let mut ok = 0;
         let mut full = 0;
@@ -292,6 +303,7 @@ fn advert_when_table_full_pushes_contacts_full_or_overwrites_when_enabled() {
         let other = net.add("other", RoleKind::Companion, 2);
         net.link(c, other, good());
         net.connect(c);
+        vcontact_off(&mut net, c);
         net.connect(other);
         for i in 0..350u32 {
             let r = net
@@ -362,6 +374,7 @@ fn app_reboot_flushes_a_just_added_contact() {
         let mut net = Net::new(55);
         let c = net.add("c", RoleKind::Companion, 1);
         net.connect(c);
+        vcontact_off(&mut net, c);
         net.run(1000);
         let r = net.request(c, &contact_frame(7, "fresh")).expect("reply");
         assert_eq!(r, [RESP_CODE_OK]);

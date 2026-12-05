@@ -141,6 +141,9 @@ pub struct Effects {
     /// Power the node off because the battery is low (auto-shutdown): like `power_off`, but the
     /// shutdown reason is `Low Voltage` and the platform shows its low-battery screen.
     pub low_battery: bool,
+    /// With `low_battery`: the app was told live (the companion's v-contact notice), so the
+    /// `Low Voltage` reason is not saved for the next boot to report again.
+    pub low_battery_quiet: bool,
     /// Erase the whole file system and the BLE bonds (`erase`); `reboot` is also set.
     pub factory_reset: bool,
     /// Send a self-advertisement.
@@ -168,6 +171,7 @@ impl Effects {
         reboot: None,
         power_off: false,
         low_battery: false,
+        low_battery_quiet: false,
         factory_reset: false,
         advert: None,
         discover_neighbors: false,

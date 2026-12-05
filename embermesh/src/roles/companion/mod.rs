@@ -9,9 +9,8 @@
 //!
 //! # Not ported
 //!
-//! The v-contact, UI tags, device-UI queued messages, BLE (PIN changes are stored only), GPS
-//! and sensors (telemetry is battery and MCU temperature), adaptive CAD, the low-battery
-//! policy, the packet log.
+//! UI tags, device-UI queued messages, BLE (PIN changes are stored only), sensors (telemetry is
+//! battery, MCU temperature and the GPS position), adaptive CAD, the packet log.
 //!
 //! # Logging
 //!
@@ -25,6 +24,7 @@ mod protocol;
 #[cfg(test)]
 mod tests;
 mod timesync;
+pub mod vcontact;
 
 use core::fmt;
 
@@ -67,6 +67,7 @@ pub use handler::{
     CompanionHandler, LAZY_WRITE_DELAY_MS, LAZY_WRITE_LIVENESS_MS, OFFLINE_QUEUE_SIZE,
     OUT_QUEUE_SIZE, REMOTE_CLI_QUEUE,
 };
+use vcontact::{VC_CONFIRM_DELAY_MS, VC_SHUTDOWN_GRACE_MS, VContact};
 
 /// Contact slots of the default build: ZephCore's `CONFIG_ZEPHCORE_MAX_CONTACTS` (350) plus
 /// the [`MAX_ANON_CONTACTS`] transient slots ZephCore keeps beside them. `C` counts every slot
@@ -118,6 +119,8 @@ struct ContactIter {
     num: usize,
     lastmod: u32,
     since: u32,
+    /// The v-contact follows the table as a virtual last entry (`_contact_iter_vc`).
+    vc: bool,
 }
 
 impl ContactIter {
@@ -127,6 +130,7 @@ impl ContactIter {
         num: 0,
         lastmod: 0,
         since: 0,
+        vc: false,
     };
 }
 
@@ -188,9 +192,13 @@ pub struct CompanionRole<
     tx: TxGuard,
     /// The CAD offset and base last seen (the shadow `Dispatcher::maintenance` keeps).
     cad: CadSync,
-    /// Low-battery auto-shutdown (`app/PowerPolicy.cpp`); the battery alert is off until the
-    /// v-contact exists.
+    /// Low-battery auto-shutdown and the battery alert (`app/PowerPolicy.cpp`).
     power: PowerPolicy,
+    /// The v-contact (`app/VContact.cpp`).
+    vc: VContact,
+    /// A low-battery power-off told to the app: power off (without saving the reason) at this
+    /// time, once the notice had time to reach the app.
+    shutdown_at: Option<u32>,
 }
 
 impl<R: Radio, const C: usize, const CH: usize> fmt::Debug for CompanionRole<R, C, CH> {
@@ -304,6 +312,8 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             tx: TxGuard::new(),
             cad: CadSync::new(),
             power: PowerPolicy::new(),
+            vc: VContact::new(),
+            shutdown_at: None,
         }
     }
 
@@ -407,13 +417,20 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         let p = crate::gps::poll(sys);
         let now_ms = sys.env.ms.millis();
         let h = self.h();
+        let mut clock_set = false;
         if let Some(f) = p.fix {
             h.prefs.node_lat = f.lat;
             h.prefs.node_lon = f.lon;
             if f.clock.is_some() {
                 h.timesync.note_manual_sync(now_ms);
+                clock_set = true;
             }
         }
+        // GPS time counts as a valid clock for the v-contact too.
+        if clock_set {
+            self.vc_clock_synced(sys);
+        }
+        let h = self.h();
         if let Some(on) = p.toggled {
             h.prefs.gps_enabled = u8::from(on);
             fx.save |= SaveMask::PREFS;
@@ -518,6 +535,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 key_export: !gated || self.key_export,
                 key_import: !gated || self.key_import,
                 to_console: !gated,
+                vc: &mut self.vc,
             };
             let cfx = cli::handle_bytes(line, sender_ts, &mut reply.0, &mut host);
             (cfx, host.save)
@@ -542,8 +560,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         }
         self.publish_tx_gate(sys);
         // ZephCore's companion applies none of these live: `set tx` and `set radio` take
-        // effect at the next boot, `tempradio` is a stub, and the companion has no discovery,
-        // battery alert or auto-shutdown here.
+        // effect at the next boot, `tempradio` is a stub, and the companion has no discovery.
         reply
     }
 
@@ -658,6 +675,21 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                     }
                 }
                 self.iter.idx += 1;
+            } else if it.idx == it.num {
+                // The v-contact, a virtual last entry. `vc` implies it is activated, so the app
+                // never sees a 1970 timestamp.
+                if it.vc && self.vc.lastmod > it.since {
+                    if self.vc.lastmod > self.iter.lastmod {
+                        self.iter.lastmod = self.vc.lastmod;
+                    }
+                    let f = contact_frame(RESP_CODE_CONTACT, &self.vc.contact(self.prefs()));
+                    let mut buf = [0u8; ContactFrame::LEN];
+                    let n = f.encode(&mut buf).unwrap_or(0);
+                    if !self.h().reply(&buf[..n]) {
+                        return;
+                    }
+                }
+                self.iter.idx += 1;
             } else {
                 let mut buf = [0u8; EndOfContacts::LEN];
                 let n = EndOfContacts {
@@ -757,17 +789,29 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         }
     }
 
-    /// The low-battery policy: samples the battery every 30 s and, after three low readings
-    /// with no external power, asks for a power-off with the `Low Voltage` reason. The role
-    /// flushes its lazy writes in the same step (see `on_event`).
+    /// The low-battery policy: samples the battery every 30 s; after three low readings with no
+    /// external power it sends the battery alert through the v-contact (when the v-contact is
+    /// on) or powers off. The role flushes its lazy writes in the same step (see `on_event`).
+    ///
+    /// The power-off: with an app connected and the v-contact on, the notice "Powering off: low
+    /// battery" goes out live and the node powers off [`VC_SHUTDOWN_GRACE_MS`] later without
+    /// saving the reason; otherwise at once, with the `Low Voltage` reason saved for the next boot.
     ///
     /// Unknown external power counts as external power, so a board that cannot tell is never cut
-    /// off. The battery alert is not delivered (it needs the v-contact).
+    /// off.
     fn power_step(&mut self, now: u32, sys: &mut Sys<'_>, fx: &mut Effects) {
+        if let Some(t) = self.shutdown_at
+            && is_due(now, t)
+        {
+            self.shutdown_at = None;
+            fx.low_battery = true;
+            fx.low_battery_quiet = true;
+        }
         if self.halt_pending {
             return;
         }
         let p = &self.zc.inner().handler().prefs;
+        let vc_on = p.v_contact_enabled != 0;
         let cfg = PowerConfig {
             auto_shutdown_mv: if self.caps.get().auto_shutdown {
                 p.auto_shutdown_mv
@@ -775,15 +819,28 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 0
             },
             v_battery_alert_mv: p.v_battery_alert_mv,
-            alert_enabled: false,
+            alert_enabled: vc_on,
         };
         let board = &mut *sys.board;
         let acts = self.power.tick(now, &cfg, || BatterySample {
             mv: board.battery_mv().unwrap_or(0),
             external_power: board.external_powered().unwrap_or(true),
         });
+        if let Some((mv, at)) = acts.alert {
+            let mut msg: String<48> = String::new();
+            let _ = fmt::Write::write_fmt(
+                &mut msg,
+                format_args!("Battery low: {mv} mV (alert at {at} mV)"),
+            );
+            self.vc_notify(&msg, sys);
+        }
         if acts.shutdown {
-            fx.low_battery = true;
+            if sys.link.is_connected() && vc_on {
+                self.vc_notify("Powering off: low battery", sys);
+                self.shutdown_at = Some(now.wrapping_add(VC_SHUTDOWN_GRACE_MS));
+            } else {
+                fx.low_battery = true;
+            }
         }
     }
 
@@ -815,6 +872,130 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             m |= SaveMask::PREFS;
         }
         m
+    }
+}
+
+/// `vcontactPushAdvert`: stamps the v-contact and pushes it to the app as `PUSH_CODE_NEW_ADVERT`
+/// (a rename, a re-enable, a first activation). Nothing while it is off, hidden this session, or
+/// the clock is not valid yet (it would say 1970; the first time source activates it).
+pub(super) fn vc_push_advert(
+    vc: &mut VContact,
+    h: &mut CompanionHandler,
+    rtc_now: u32,
+    epoch: u32,
+) {
+    use meshcore::companion::{ContactFrame, PUSH_CODE_NEW_ADVERT};
+    if h.prefs.v_contact_enabled == 0 || vc.hidden || rtc_now < epoch {
+        return;
+    }
+    vc.lastmod = rtc_now;
+    let f = handler::contact_frame(PUSH_CODE_NEW_ADVERT, &vc.contact(&h.prefs));
+    let mut buf = [0u8; ContactFrame::LEN];
+    let n = f.encode(&mut buf).unwrap_or(0);
+    h.push(&buf[..n]);
+}
+
+/// `vcontactPushDeleted`: tells the app to drop the v-contact.
+pub(super) fn vc_push_deleted(vc: &VContact, h: &mut CompanionHandler) {
+    use meshcore::companion::PUSH_CODE_CONTACT_DELETED;
+    let mut f = [0u8; 1 + meshcore::consts::PUB_KEY_SIZE];
+    f[0] = PUSH_CODE_CONTACT_DELETED;
+    f[1..].copy_from_slice(&vc.pubkey);
+    h.push(&f);
+}
+
+/// The v-contact glue (`app/VContact.cpp` and its call sites).
+impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
+    /// Whether the v-contact is on (`isVContactEnabled`).
+    fn vc_enabled(&self) -> bool {
+        self.prefs().v_contact_enabled != 0
+    }
+
+    /// `vcontactClockValid`: a clock before the firmware build time was never set.
+    fn clock_valid(&self, rtc_now: u32) -> bool {
+        rtc_now >= self.cfg.get().build_epoch
+    }
+
+    /// Pushes the v-contact to the app (see [`vc_push_advert`]).
+    fn vc_push_advert(&mut self, rtc_now: u32) {
+        let epoch = self.cfg.get().build_epoch;
+        let h = self.zc.inner_mut().handler_mut();
+        vc_push_advert(&mut self.vc, h, rtc_now, epoch);
+    }
+
+    /// Pushes the v-contact's deletion to the app.
+    fn vc_push_deleted(&mut self) {
+        let h = self.zc.inner_mut().handler_mut();
+        vc_push_deleted(&self.vc, h);
+    }
+
+    /// `vcontactFlushConfirm`: sends the held `SEND_CONFIRMED` now (trip time 0: it never left
+    /// the node).
+    fn vc_flush_confirm(&mut self) {
+        use meshcore::companion::PUSH_CODE_SEND_CONFIRMED;
+        if let Some(ack) = self.vc.take_confirm() {
+            let mut f = [0u8; 9];
+            f[0] = PUSH_CODE_SEND_CONFIRMED;
+            f[1..5].copy_from_slice(&ack.to_le_bytes());
+            self.h().push(&f);
+        }
+    }
+
+    /// Holds `ack` for [`VC_CONFIRM_DELAY_MS`]; a confirm still held is sent first (it is past
+    /// the window that needed holding) rather than overwritten.
+    fn vc_arm_confirm(&mut self, ack: u32, now: u32) {
+        self.vc_flush_confirm();
+        self.vc
+            .arm_confirm(ack, now.wrapping_add(VC_CONFIRM_DELAY_MS));
+    }
+
+    /// `vcontactQueueText`: queues `text` as v-contact messages (see [`VContact::chunks`]) with
+    /// increasing timestamps, then prompts the app with `MSG_WAITING` unless the post-APP_START
+    /// hold or a contact dump is on, or the app hid the v-contact this session (the messages stay
+    /// queued either way).
+    fn vc_queue_text(&mut self, text: &str, sys: &mut Sys<'_>) {
+        let mut prefix = [0u8; 6];
+        prefix.copy_from_slice(&self.vc.pubkey[..6]);
+        for chunk in VContact::chunks(text) {
+            let ts = self.chat(sys, |_, c| c.unique_time());
+            self.h().queue_vcontact_text(prefix, ts, chunk.as_bytes());
+        }
+        let now = sys.env.ms.millis();
+        let hidden = self.vc.hidden;
+        let h = self.h();
+        if !h.msg_wait_held(now) && !hidden {
+            h.push_msg_waiting(now);
+        }
+    }
+
+    /// `vcontactNotify`: a notice from the node (battery alert, power-off, restart reason). While
+    /// the clock is not valid it is held (it would be stamped 1970) until
+    /// [`vc_clock_synced`](Self::vc_clock_synced).
+    pub(crate) fn vc_notify(&mut self, text: &str, sys: &mut Sys<'_>) {
+        if !self.vc_enabled() || text.is_empty() {
+            return;
+        }
+        if !self.clock_valid(sys.env.rtc.now()) {
+            self.vc.hold(text);
+            return;
+        }
+        self.vc_queue_text(text, sys);
+    }
+
+    /// `vcontactClockSynced`: a time source ran. With a valid clock, activates a v-contact that was
+    /// waiting for one (an advert push) and queues the held notices. Checks its own conditions,
+    /// so it is called wherever the clock may have become valid.
+    fn vc_clock_synced(&mut self, sys: &mut Sys<'_>) {
+        let rtc_now = sys.env.rtc.now();
+        if !self.vc_enabled() || !self.clock_valid(rtc_now) {
+            return;
+        }
+        if self.vc.lastmod == 0 {
+            self.vc_push_advert(rtc_now);
+        }
+        for notice in self.vc.take_pending() {
+            self.vc_queue_text(&notice, sys);
+        }
     }
 }
 
@@ -950,6 +1131,20 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> BootInPlace<S>
         // Forward-only, as ZephCore's companion; wall times before the build time count as a dead clock.
         self.h().timesync = MeshTimeSync::new(true).with_build_epoch(cfg.build_epoch);
         self.h().known_contacts = self.zc.inner_mut().tables().num_contacts();
+        // The v-contact key follows the identity. It is stamped now only if the clock is already
+        // valid (a battery-backed RTC); otherwise it waits for the first time source.
+        self.vc = VContact::new();
+        self.vc.pubkey = VContact::derive_key(self.mesh.self_id());
+        self.shutdown_at = None;
+        let rtc_now = sys.env.rtc.now();
+        if self.clock_valid(rtc_now) {
+            self.vc.lastmod = rtc_now;
+        }
+        // The restart notice, held until the clock is valid if need be.
+        let notice = vcontact::boot_notice(sys.board.reset_reason(), sys.board.shutdown_reason());
+        if !notice.is_empty() {
+            self.vc_notify(&notice, sys);
+        }
         Ok(BootReport {
             identity: source,
             prefs: prefs_load,
@@ -997,6 +1192,12 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
             h.link_up = link_up;
             h.battery_mv = battery;
             h.temperature_c = temp;
+        }
+        // The held v-contact confirm, before this step's commands (a command may arm a new one).
+        if let Some(t) = self.vc.confirm_due()
+            && is_due(sys.env.ms.millis(), t)
+        {
+            self.vc_flush_confirm();
         }
         self.flush(&mut *sys.link);
 
@@ -1142,6 +1343,12 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
         }
         if let Some(ms) = self.power.ms_until_next_check(now_ms) {
             note(now_ms.wrapping_add(ms));
+        }
+        if let Some(t) = self.vc.confirm_due() {
+            note(t);
+        }
+        if let Some(t) = self.shutdown_at {
+            note(t);
         }
         best
     }

@@ -8,7 +8,8 @@ use meshcore::mesh::Mesh;
 use meshcore::radio::Radio;
 use meshcore::time::{ClockError, TimeSource};
 
-use super::{Chat, apply_radio, duplicate_identity};
+use super::vcontact::VContact;
+use super::{Chat, apply_radio, duplicate_identity, vc_push_advert, vc_push_deleted};
 use crate::cli::offgrid::{OffgridResult, offgrid_set};
 use crate::cli::{
     CliCaps, CliHost, CoreStats, OtaStart, OtaStop, PacketStats, RadioActive, RadioStats,
@@ -36,6 +37,8 @@ pub(super) struct Host<'a, 's, 'e, R: Radio, const C: usize, const CH: usize> {
     /// The command came from the USB console, which receives console output. App-link and
     /// remote callers do not (ZephCore prints such output on its serial console).
     pub(super) to_console: bool,
+    /// The v-contact, for `set v.contact` (its advert or deletion goes to the app).
+    pub(super) vc: &'a mut VContact,
 }
 
 impl<R: Radio, const C: usize, const CH: usize> CliHost for Host<'_, '_, '_, R, C, CH> {
@@ -76,6 +79,17 @@ impl<R: Radio, const C: usize, const CH: usize> CliHost for Host<'_, '_, '_, R, 
     fn stage_identity(&mut self, id: LocalIdentity) {
         *self.staged = Some(duplicate_identity(&id));
         self.mesh.set_self_id(id);
+    }
+    /// `set v.contact on|off` changed the setting: the app gets the contact, or drops it.
+    fn vcontact_changed(&mut self, enabled: bool) {
+        let rtc_now = self.sys.env.rtc.now();
+        let epoch = self.cfg.build_epoch;
+        let h = self.zc.inner_mut().handler_mut();
+        if enabled {
+            vc_push_advert(self.vc, h, rtc_now, epoch);
+        } else {
+            vc_push_deleted(self.vc, h);
+        }
     }
     fn ota_start(&mut self) -> OtaStart {
         self.sys.board.ota_start()

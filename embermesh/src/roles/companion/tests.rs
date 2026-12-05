@@ -54,15 +54,28 @@ fn cfg_with(build: BuildDefaults) -> BootCfg {
 }
 
 /// A volume that already holds a prefs file (a node upgraded in place), so the radio counts as
-/// configured and the transmit guard (see `guard_tests.rs`) is open.
+/// configured and the transmit guard (see `guard_tests.rs`) is open. The v-contact is off, so it
+/// does not show in the contact dumps of the tests about other features; its own tests use
+/// [`vc_store`].
 fn configured_store() -> Store {
     let b = BuildDefaults::default();
+    let mut p = NodePrefs::companion(&b);
+    p.v_contact_enabled = 0;
+    store_with(&p)
+}
+
+/// A configured volume holding `prefs`.
+fn store_with(prefs: &NodePrefs) -> Store {
+    let b = BuildDefaults::default();
     let mut s = Store::new();
-    block_on(
-        crate::datastore::CompanionStore::new(&mut s, b).save_prefs(&NodePrefs::companion(&b)),
-    )
-    .expect("seed prefs");
+    block_on(crate::datastore::CompanionStore::new(&mut s, b).save_prefs(prefs))
+        .expect("seed prefs");
     s
+}
+
+/// [`configured_store`] with the v-contact on (the companion default).
+fn vc_store() -> Store {
+    store_with(&NodePrefs::companion(&BuildDefaults::default()))
 }
 
 struct Node {
@@ -77,8 +90,18 @@ impl Node {
         Self::boot_with(seed, store, t, &cfg())
     }
 
-    fn boot_with(seed: u64, mut store: Store, t: u32, cfg: &BootCfg) -> (Box<Self>, BootReport) {
-        let mut rig = Rig::new();
+    fn boot_with(seed: u64, store: Store, t: u32, cfg: &BootCfg) -> (Box<Self>, BootReport) {
+        Self::boot_rig(seed, store, t, cfg, Rig::new())
+    }
+
+    /// [`boot_with`](Self::boot_with) on a prepared rig (a board with a reset reason, say).
+    fn boot_rig(
+        seed: u64,
+        mut store: Store,
+        t: u32,
+        cfg: &BootCfg,
+        mut rig: Rig,
+    ) -> (Box<Self>, BootReport) {
         rig.clock.set(t);
         rig.rtc = ManualRtc(T0_RTC);
         rig.rng = XorShiftRng(seed);
@@ -139,6 +162,7 @@ impl Node {
         total.reboot = total.reboot.or(fx.reboot);
         total.power_off |= fx.power_off;
         total.low_battery |= fx.low_battery;
+        total.low_battery_quiet |= fx.low_battery_quiet;
         total.factory_reset |= fx.factory_reset;
         read.is_some()
     }
@@ -1911,6 +1935,7 @@ fn cli_console_output_goes_to_the_console_only() {
             key_export: true,
             key_import: true,
             to_console,
+            vc: &mut n.role.vc,
         };
         host.console_write(b"ACL:\r\n");
     }
@@ -2480,4 +2505,496 @@ fn set_radio_params_takes_the_narrow_bandwidths_and_refuses_others() {
             "{bad} Hz"
         );
     }
+}
+
+// ---- v-contact ---------------------------------------------------------------------------------
+
+use super::vcontact::{VC_CONFIRM_DELAY_MS, VC_SHUTDOWN_GRACE_MS, VContact};
+
+/// A companion with the v-contact on (the default), an app session started and its first message
+/// sync done (so `MSG_WAITING` prompts are no longer held).
+fn vc_node(seed: u64) -> Box<Node> {
+    let mut n = Node::boot_on(seed, vc_store(), 0).0;
+    n.rig.link.connect();
+    n.step();
+    vc_session(&mut n);
+    n
+}
+
+/// `CMD_APP_START`, then a message sync to its end.
+fn vc_session(n: &mut Node) {
+    n.cmd(&[CMD_APP_START, 0, 0, 0, 0, 0, 0, 0, b'a']);
+    while n.cmd(&[CMD_SYNC_NEXT_MESSAGE]) != [vec![RESP_CODE_NO_MORE_MESSAGES]] {}
+}
+
+/// The texts of the queued v-contact messages (v2 layout: the text starts at byte 13), read with
+/// message syncs.
+fn vc_messages(n: &mut Node) -> Vec<std::string::String> {
+    let vk = n.role.vc.pubkey;
+    let mut out = Vec::new();
+    loop {
+        let r = n.cmd(&[CMD_SYNC_NEXT_MESSAGE]);
+        let f = r.last().expect("a reply");
+        if f[0] == RESP_CODE_NO_MORE_MESSAGES {
+            return out;
+        }
+        assert_eq!(f[0], RESP_CODE_CONTACT_MSG_RECV);
+        assert_eq!(&f[1..7], &vk[..6], "from the v-contact");
+        assert_eq!((f[7], f[8]), (0xFF, TXT_TYPE_PLAIN));
+        out.push(std::string::String::from_utf8(f[13..].to_vec()).expect("text"));
+    }
+}
+
+/// `SEND_TXT_MSG` to the v-contact.
+fn vc_chat(n: &Node, attempt: u8, ts: u32, text: &[u8]) -> Vec<u8> {
+    let mut f = send_txt(&n.role.vc.pubkey, TXT_TYPE_PLAIN, ts, text);
+    f[2] = attempt;
+    f
+}
+
+fn sent_frame(tag: u32) -> Vec<u8> {
+    let mut f = vec![RESP_CODE_SENT, 0];
+    f.extend_from_slice(&tag.to_le_bytes());
+    f.extend_from_slice(&3000u32.to_le_bytes());
+    f
+}
+
+fn confirm_frame(ack: u32) -> Vec<u8> {
+    let mut f = vec![PUSH_CODE_SEND_CONFIRMED];
+    f.extend_from_slice(&ack.to_le_bytes());
+    f.extend_from_slice(&[0; 4]);
+    f
+}
+
+/// Runs `n` for `ms` in 10 ms steps and returns what reached the app.
+fn vc_run(n: &mut Node, ms: u32) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for _ in 0..ms / 10 {
+        n.t += 10;
+        n.step();
+        out.extend(n.drain());
+    }
+    out
+}
+
+#[test]
+fn vcontact_key_is_derived_from_the_identity() {
+    let n = vc_node(60);
+    assert_eq!(
+        n.role.vc.pubkey,
+        VContact::derive_key(n.role.mesh.self_id())
+    );
+    assert_ne!(n.role.vc.pubkey, n.pub_key());
+    assert_eq!(
+        n.role.vc.lastmod, T0_RTC,
+        "stamped at boot: the clock was valid"
+    );
+}
+
+#[test]
+fn vcontact_frames_are_answered_and_never_reach_the_radio() {
+    let mut n = vc_node(61);
+    let vk = n.role.vc.pubkey;
+    let ts = T0_RTC + 5;
+
+    // Chat: SENT with the app's ack, MSG_WAITING for the reply, the confirm 300 ms later.
+    let ack = VContact::delivery_ack(ts.to_le_bytes(), 0, b"ver", &n.pub_key());
+    let r = n.cmd(&vc_chat(&n, 0, ts, b"ver"));
+    assert_eq!(r, [sent_frame(ack), vec![PUSH_CODE_MSG_WAITING]]);
+
+    // Lookup by key, advert path (direct, lastmod), reset path, flags, telemetry.
+    let r = n.one(&key_cmd(CMD_GET_CONTACT_BY_KEY, &vk));
+    let c = ContactFrame::decode_update(&r, 0, 0, 0).expect("contact");
+    assert_eq!(
+        (c.code, c.pub_key, c.out_path_len),
+        (RESP_CODE_CONTACT, vk, 0)
+    );
+    assert_eq!(c.name[0], b'v');
+    assert_eq!(&c.name[1..9], &n.role.prefs().node_name[..8]);
+    let mut ap = vec![CMD_GET_ADVERT_PATH, 0];
+    ap.extend_from_slice(&vk[..7]);
+    let mut want = vec![RESP_CODE_ADVERT_PATH];
+    want.extend_from_slice(&T0_RTC.to_le_bytes());
+    want.push(0);
+    assert_eq!(n.one(&ap), want);
+    assert_eq!(n.one(&key_cmd(CMD_RESET_PATH, &vk)), [RESP_CODE_OK]);
+    let mut tel = vec![CMD_SEND_TELEMETRY_REQ, 0, 0, 0];
+    tel.extend_from_slice(&vk);
+    let r = n.cmd(&tel);
+    assert_eq!(r.len(), 2);
+    assert_eq!((r[0][0], r[0][1], r[0].len()), (RESP_CODE_SENT, 0, 10));
+    assert_ne!(&r[0][2..6], &[0; 4], "a tag, never 0");
+    assert_eq!(r[1][0], PUSH_CODE_TELEMETRY_RESPONSE);
+    assert_eq!(&r[1][2..8], &vk[..6]);
+    assert_eq!(&r[1][8..12], &[1, 0x74, 0x01, 0x90], "LPP voltage 4.00 V");
+
+    // Nothing was ever queued for the radio, and nothing goes out later.
+    vc_run(&mut n, 5000);
+    let now = n.t;
+    assert!(n.radio().tx_log.is_empty());
+    assert_eq!(n.role.mesh.dispatcher().pool().outbound_count(now), 0);
+    // The same frames for a key that is no contact fail the normal way.
+    let other = some_key(5);
+    assert_eq!(
+        n.one(&send_txt(&other, TXT_TYPE_PLAIN, ts, b"ver")),
+        [RESP_CODE_ERR, ERR_CODE_NOT_FOUND]
+    );
+    assert_eq!(
+        n.one(&key_cmd(CMD_GET_CONTACT_BY_KEY, &other)),
+        [RESP_CODE_ERR, ERR_CODE_NOT_FOUND]
+    );
+}
+
+#[test]
+fn vcontact_confirm_is_held_300_ms_and_flushed_by_the_next_send() {
+    let mut n = vc_node(62);
+    let ts = T0_RTC + 7;
+    let ack = VContact::delivery_ack(ts.to_le_bytes(), 1, b"get role", &n.pub_key());
+    let sent_at = n.t;
+    n.cmd(&vc_chat(&n, 1, ts, b"get role"));
+    // The loop wakes for it.
+    let wake = crate::role::Role::next_deadline(&n.role, n.t).expect("a deadline");
+    assert!(wake.wrapping_sub(n.t) <= VC_CONFIRM_DELAY_MS);
+    assert_eq!(n.role.vc.confirm_due(), Some(sent_at + VC_CONFIRM_DELAY_MS));
+    n.t = sent_at + VC_CONFIRM_DELAY_MS - 1;
+    n.step();
+    assert!(n.drain().is_empty(), "not before 300 ms");
+    n.t += 1;
+    n.step();
+    assert_eq!(n.drain(), [confirm_frame(ack)]);
+
+    // A second send flushes the first confirm right after its own SENT.
+    let (t1, t2) = (ts + 1, ts + 2);
+    let a1 = VContact::delivery_ack(t1.to_le_bytes(), 0, b"ver", &n.pub_key());
+    let a2 = VContact::delivery_ack(t2.to_le_bytes(), 0, b"ver", &n.pub_key());
+    n.cmd(&vc_chat(&n, 0, t1, b"ver"));
+    let r = n.cmd(&vc_chat(&n, 0, t2, b"ver"));
+    assert_eq!(&r[..2], &[sent_frame(a2), confirm_frame(a1)]);
+
+    // APP_START drops a held confirm.
+    let r = n.cmd(&[CMD_APP_START, 0, 0, 0, 0, 0, 0, 0, b'a']);
+    assert_eq!(r.len(), 1);
+    assert!(!n.role.vc.confirm_pending());
+    assert!(
+        vc_run(&mut n, 1000)
+            .iter()
+            .all(|f| f[0] != PUSH_CODE_SEND_CONFIRMED)
+    );
+}
+
+#[test]
+fn vcontact_chat_runs_the_cli_once_per_timestamp() {
+    let mut n = vc_node(63);
+    let ts = T0_RTC + 9;
+    // The first character is lower-cased (a phone's capital); the ack covers the text as sent.
+    let ack = VContact::delivery_ack(ts.to_le_bytes(), 0, b"Get role", &n.pub_key());
+    assert_eq!(n.cmd(&vc_chat(&n, 0, ts, b"Get role"))[0], sent_frame(ack));
+    // A resend (same timestamp, any attempt or text): acked again (the first confirm, still
+    // held, goes first), not run again.
+    let ack2 = VContact::delivery_ack(ts.to_le_bytes(), 1, b"ver", &n.pub_key());
+    assert_eq!(
+        n.cmd(&vc_chat(&n, 1, ts, b"ver")),
+        [sent_frame(ack2), confirm_frame(ack)]
+    );
+    // Timestamp 0 is never remembered: both run.
+    n.cmd(&vc_chat(&n, 0, 0, b"get role"));
+    n.cmd(&vc_chat(&n, 0, 0, b"get role"));
+    assert_eq!(
+        vc_messages(&mut n),
+        ["> companion", "> companion", "> companion"]
+    );
+    // An unknown command is answered as the CLI answers it.
+    n.cmd(&vc_chat(&n, 0, ts + 1, b"nonsense"));
+    assert_eq!(vc_messages(&mut n), ["Unknown command"]);
+
+    // CLI data and CLI command types are taken; signed plain is not.
+    for (ty, want) in [
+        (meshcore::txt::TXT_TYPE_CLI_DATA, RESP_CODE_SENT),
+        (3, RESP_CODE_SENT),
+    ] {
+        let mut f = vc_chat(&n, 0, ts + 10 + u32::from(ty), b"get role");
+        f[1] = ty;
+        assert_eq!(n.cmd(&f)[0][0], want);
+    }
+    let mut f = vc_chat(&n, 0, ts + 20, b"get role");
+    f[1] = 2;
+    assert_eq!(n.cmd(&f), [vec![RESP_CODE_ERR, ERR_CODE_UNSUPPORTED_CMD]]);
+    // A frame without text is not the v-contact's: the normal handler refuses it.
+    assert_eq!(
+        n.one(&vc_chat(&n, 0, ts + 21, b"")),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+}
+
+#[test]
+fn vcontact_flags_are_kept_in_the_prefs_only() {
+    let mut n = vc_node(64);
+    let vk = n.role.vc.pubkey;
+    let mut f = contact_bytes(vk, b"ignored", None);
+    f[34] = 0x01;
+    n.drain();
+    assert!(n.rig.link.push_rx(&f));
+    let fx = n.step();
+    assert_eq!(n.drain(), [vec![RESP_CODE_OK]]);
+    assert!(fx.save.contains(SaveMask::PREFS));
+    assert_eq!(n.role.prefs().v_contact_flags, 1);
+    assert_eq!(n.role.num_contacts(), 0, "never into the table");
+    // 33 and 34 bytes: OK, nothing changes.
+    assert_eq!(n.one(&f[..33]), [RESP_CODE_OK]);
+    assert_eq!(n.one(&f[..34]), [RESP_CODE_OK]);
+    assert_eq!(n.role.prefs().v_contact_flags, 1);
+    let r = n.one(&key_cmd(CMD_GET_CONTACT_BY_KEY, &vk));
+    assert_eq!(r[34], 1, "the flags byte of the contact frame");
+}
+
+#[test]
+fn vcontact_remove_hides_it_for_the_session() {
+    let mut n = vc_node(65);
+    let vk = n.role.vc.pubkey;
+    let dump = |n: &mut Node| n.cmd(&[CMD_GET_CONTACTS]);
+    let r = dump(&mut n);
+    assert_eq!(r[0], [RESP_CODE_CONTACTS_START, 1, 0, 0, 0]);
+    assert_eq!(&r[1][1..33], &vk);
+    assert_eq!(r[2][0], RESP_CODE_END_OF_CONTACTS);
+
+    assert_eq!(n.one(&key_cmd(CMD_REMOVE_CONTACT, &vk)), [RESP_CODE_OK]);
+    assert_eq!(
+        dump(&mut n),
+        [
+            vec![RESP_CODE_CONTACTS_START, 0, 0, 0, 0],
+            vec![RESP_CODE_END_OF_CONTACTS, 0, 0, 0, 0]
+        ]
+    );
+    // Chat still works; its reply is queued without a prompt.
+    let r = n.cmd(&vc_chat(&n, 0, T0_RTC + 3, b"get role"));
+    assert_eq!(r.len(), 1, "SENT only, no MSG_WAITING: {r:02x?}");
+    assert_eq!(n.role.handler().offline_queue_len(), 1);
+    // The next session brings it back.
+    vc_session(&mut n);
+    assert_eq!(dump(&mut n)[0], [RESP_CODE_CONTACTS_START, 1, 0, 0, 0]);
+}
+
+#[test]
+fn vcontact_off_is_not_intercepted_and_set_pushes_delete_and_advert() {
+    let mut n = vc_node(66);
+    let vk = n.role.vc.pubkey;
+    let cli = |n: &mut Node, line: &[u8]| {
+        let mut f = vec![CMD_RUN_CLI_COMMAND];
+        f.extend_from_slice(line);
+        n.cmd(&f)
+    };
+    n.role.h().prefs.v_contact_flags = 3;
+    let r = cli(&mut n, b"set v.contact off");
+    let mut del = vec![PUSH_CODE_CONTACT_DELETED];
+    del.extend_from_slice(&vk);
+    assert_eq!(r[0], del);
+    assert_eq!(n.role.prefs().v_contact_flags, 0, "the app dropped them");
+    assert_eq!(
+        n.one(&key_cmd(CMD_GET_CONTACT_BY_KEY, &vk)),
+        [RESP_CODE_ERR, ERR_CODE_NOT_FOUND]
+    );
+    assert_eq!(
+        n.cmd(&[CMD_GET_CONTACTS])[0],
+        [RESP_CODE_CONTACTS_START, 0, 0, 0, 0]
+    );
+    // The same state again pushes nothing.
+    assert_eq!(cli(&mut n, b"set v.contact off").len(), 1);
+    let r = cli(&mut n, b"set v.contact on");
+    assert_eq!((r[0][0], &r[0][1..33]), (PUSH_CODE_NEW_ADVERT, &vk[..]));
+    assert_eq!(r[0][34], 0, "flags 0");
+}
+
+#[test]
+fn vcontact_rename_pushes_an_advert_before_the_ok() {
+    let mut n = vc_node(67);
+    n.rig.rtc = ManualRtc(T0_RTC + 50);
+    let mut f = vec![CMD_SET_ADVERT_NAME];
+    f.extend_from_slice(b"Renamed");
+    let r = n.cmd(&f);
+    assert_eq!(r.len(), 2);
+    assert_eq!(r[0][0], PUSH_CODE_NEW_ADVERT);
+    assert_eq!(&r[0][100..109], b"vRenamed\0");
+    assert_eq!(r[1], [RESP_CODE_OK]);
+    assert_eq!(n.role.vc.lastmod, T0_RTC + 50);
+}
+
+#[test]
+fn vcontact_is_rekeyed_on_private_key_import() {
+    let mut n = vc_node(68);
+    let old = n.role.vc.pubkey;
+    n.role.h().prefs.v_contact_flags = 1;
+    // A key that passes validation (as in `private_key_export_import`).
+    let other = LocalIdentity::generate(&mut TestCrypto(XorShiftRng(77)));
+    let mut f = vec![CMD_IMPORT_PRIVATE_KEY];
+    f.extend_from_slice(&other.export()[..64]);
+    n.drain();
+    assert!(n.rig.link.push_rx(&f));
+    let fx = n.step();
+    let r = n.drain();
+    let new = VContact::derive_key(&other);
+    assert_ne!(new, old);
+    assert_eq!(n.pub_key(), other.identity().pub_key, "{r:02x?}");
+    assert_eq!(n.role.vc.pubkey, new);
+    let mut del = vec![PUSH_CODE_CONTACT_DELETED];
+    del.extend_from_slice(&old);
+    assert_eq!(r.len(), 3);
+    assert_eq!(r[0], del, "the old key first");
+    assert_eq!((r[1][0], &r[1][1..33]), (PUSH_CODE_NEW_ADVERT, &new[..]));
+    assert_eq!(r[1][34], 0, "flags cleared");
+    assert_eq!(r[2], [RESP_CODE_OK]);
+    assert_eq!(n.role.prefs().v_contact_flags, 0);
+    assert!(fx.save.contains(SaveMask::PREFS | SaveMask::IDENTITY));
+}
+
+#[test]
+fn vcontact_waits_for_a_valid_clock_and_holds_notices() {
+    let mut rig = Rig::new();
+    rig.board.reset_reason = "PIN";
+    let cfg = BootCfg {
+        build_epoch: T0_RTC + 1000,
+        ..cfg()
+    };
+    let mut n = Node::boot_rig(69, vc_store(), 0, &cfg, rig).0;
+    n.rig.link.connect();
+    n.step();
+    vc_session(&mut n);
+    // Not activated: no stamp, absent from the dump, the notice held.
+    assert_eq!(n.role.vc.lastmod, 0);
+    assert_eq!(n.role.vc.pending_len(), 1);
+    assert_eq!(
+        n.cmd(&[CMD_GET_CONTACTS])[0],
+        [RESP_CODE_CONTACTS_START, 0, 0, 0, 0]
+    );
+    // Chat works meanwhile (its replies are not held).
+    n.cmd(&vc_chat(&n, 0, 5, b"get role"));
+    assert_eq!(vc_messages(&mut n), ["> companion"]);
+
+    // The app sets the time: activated with an advert, the notice queued.
+    let mut f = vec![CMD_SET_DEVICE_TIME];
+    f.extend_from_slice(&(T0_RTC + 2000).to_le_bytes());
+    let r = n.cmd(&f);
+    assert_eq!(r[0], [RESP_CODE_OK]);
+    assert_eq!(r[1][0], PUSH_CODE_NEW_ADVERT);
+    assert_eq!(r[2], [PUSH_CODE_MSG_WAITING]);
+    assert_eq!(n.role.vc.lastmod, T0_RTC + 2000);
+    assert_eq!(vc_messages(&mut n), ["Restarted: PIN(reset button)"]);
+}
+
+#[test]
+fn vcontact_boot_notice_reports_a_low_battery_shutdown() {
+    let mut rig = Rig::new();
+    rig.board.reset_reason = "LOWPOWER";
+    rig.board.shutdown_reason = "Low Voltage";
+    let mut n = Node::boot_rig(70, vc_store(), 0, &cfg(), rig).0;
+    n.rig.link.connect();
+    n.step();
+    n.cmd(&[CMD_APP_START, 0, 0, 0, 0, 0, 0, 0, b'a']);
+    assert_eq!(vc_messages(&mut n), ["Last shutdown: low battery"]);
+    // A quiet cause alone says nothing.
+    let mut rig = Rig::new();
+    rig.board.reset_reason = "LOWPOWER";
+    let n = Node::boot_rig(70, vc_store(), 0, &cfg(), rig).0;
+    assert_eq!(n.role.handler().offline_queue_len(), 0);
+}
+
+#[test]
+fn vcontact_messages_count_as_unread_but_not_as_new_mail() {
+    use crate::role::Role;
+    use crate::ui::UiSnap;
+    let mut n = vc_node(71);
+    n.cmd(&vc_chat(&n, 0, T0_RTC + 1, b"get role"));
+    let mut snap = UiSnap::default();
+    n.role.ui_snapshot(&mut snap, T0_RTC);
+    assert_eq!((snap.unread, snap.queued_total), (1, 0));
+}
+
+#[test]
+fn battery_alert_goes_through_the_vcontact_only_when_it_is_on() {
+    for on in [true, false] {
+        let mut n = vc_node(72);
+        n.role.h().prefs.v_contact_enabled = u8::from(on);
+        n.role.h().prefs.auto_shutdown_mv = 0;
+        n.role.h().prefs.v_battery_alert_mv = 3500;
+        n.rig.board.battery_mv = Some(3400);
+        n.rig.board.external_powered = Some(false);
+        let fx = low_battery_steps(&mut n, 30_000, 3);
+        assert!(fx.iter().all(|f| !f.low_battery));
+        let want: &[&str] = if on {
+            &["Battery low: 3400 mV (alert at 3500 mV)"]
+        } else {
+            &[]
+        };
+        n.role.h().prefs.v_contact_enabled = 1;
+        assert_eq!(vc_messages(&mut n), want, "v-contact on: {on}");
+    }
+}
+
+#[test]
+fn low_battery_with_the_app_connected_says_so_then_powers_off_quietly() {
+    let mut n = vc_node(73);
+    n.rig.board.battery_mv = Some(3100);
+    n.rig.board.external_powered = Some(false);
+    let fx = low_battery_steps(&mut n, 30_000, 3);
+    assert!(fx.iter().all(|f| !f.low_battery), "the grace runs first");
+    assert!(n.drain().contains(&vec![PUSH_CODE_MSG_WAITING]));
+    let decided = n.t;
+    assert_eq!(
+        crate::role::Role::next_deadline(&n.role, decided)
+            .map(|t| t <= decided + VC_SHUTDOWN_GRACE_MS),
+        Some(true)
+    );
+    // The app fetches the notices during the grace (the default alert is at cutoff + 200 mV).
+    assert_eq!(
+        vc_messages(&mut n),
+        [
+            "Battery low: 3100 mV (alert at 3400 mV)",
+            "Powering off: low battery"
+        ]
+    );
+    n.t = decided + VC_SHUTDOWN_GRACE_MS - 1;
+    assert!(!n.step().low_battery);
+    n.t += 1;
+    let fx = n.step();
+    assert!(fx.low_battery && fx.low_battery_quiet);
+    assert!(n.role.halt_pending);
+
+    // Without an app: at once, and the reason is saved.
+    let mut n = vc_node(74);
+    n.rig.link.disconnect();
+    n.rig.board.battery_mv = Some(3100);
+    n.rig.board.external_powered = Some(false);
+    let fx = low_battery_steps(&mut n, 30_000, 3);
+    assert!(fx[2].low_battery && !fx[2].low_battery_quiet);
+}
+
+/// A `reboot` sent through the v-contact: its confirm reaches the app before the halt.
+#[test]
+fn vcontact_reboot_confirms_before_the_halt() {
+    big_stack(|| {
+        let n = vc_node(75);
+        let ts = T0_RTC + 11;
+        let ack = VContact::delivery_ack(ts.to_le_bytes(), 0, b"reboot", &n.pub_key());
+        let f = vc_chat(&n, 0, ts, b"reboot");
+        let Node {
+            role, mut rig, t, ..
+        } = *n;
+        let mut drv = Box::new(Driver::new(role));
+        assert!(rig.link.push_rx(&f));
+        rig.clock.set(t);
+        assert_eq!(drv.step(MeshEvent::LINK_RX, &mut rig.sys()).halt, None);
+        let mut confirmed = false;
+        let mut at = t;
+        loop {
+            while let Some(fr) = rig.link.pop_tx() {
+                confirmed |= fr[..] == confirm_frame(ack)[..];
+            }
+            at = drv.next_wake(at).expect("a deadline");
+            rig.clock.set(at);
+            if drv.step(MeshEvent::TIMER, &mut rig.sys()).halt.is_some() {
+                break;
+            }
+        }
+        assert!(confirmed, "confirm sent before the halt");
+        assert!(at >= t + crate::role::REBOOT_DELAY_MS);
+    });
 }

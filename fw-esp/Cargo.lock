@@ -1241,6 +1241,7 @@ version = "0.1.0"
 dependencies = [
  "ember-meshcore",
  "heapless 0.9.4",
+ "sha2",
  "zeroize",
 ]
 
