@@ -552,6 +552,29 @@ fn dfu_and_ota() {
             "Error starting OTA: -5",
             None,
         ),
+        // The uplink images (station only): the reply names the settings it needs.
+        (
+            Some(OtaStart::WifiStationOff),
+            "Error starting OTA: WiFi is off - set uplink.wifi.ssid, uplink.wifi.psk, \
+             uplink.enable on, then reboot",
+            None,
+        ),
+        (
+            Some(OtaStart::WifiNoAddress),
+            "Error starting OTA: WiFi not connected - check uplink.wifi.ssid, uplink.wifi.psk \
+             and get uplink.status",
+            None,
+        ),
+        (
+            Some(OtaStart::WifiStarted {
+                addr: [192, 168, 1, 23],
+                reboot: false,
+                wpa2_key: None,
+                unsigned: false,
+            }),
+            "Started: http://192.168.1.23/update",
+            None,
+        ),
         (
             Some(OtaStart::BleOpened(600)),
             "BLE OTA open for 600 s",
@@ -606,12 +629,13 @@ fn ota_key_is_hidden_from_debug() {
     assert!(text.contains("OtaApKey(..)"), "{text}");
 }
 
-/// `ota.ap`, this port's own pref: the ESP32-S3 repeater and room server only.
+/// `ota.ap`, this port's own pref: the ESP32-S3 repeater and room server with the hotspot only.
 #[test]
 fn ota_ap_pref() {
     for mk in [Mock::repeater as fn() -> Mock, Mock::room] {
         let mut m = mk();
         m.caps.dfu = DfuSupport::Esp32S3;
+        m.caps.ota_hotspot = true;
         eq(&mut m, "get ota.ap", "> open");
         eq(&mut m, "set ota.ap wpa", "Error: must be open or password");
         eq(&mut m, "set ota.ap ", "Error: must be open or password");
@@ -638,8 +662,24 @@ fn ota_ap_pref() {
     let mut nrf = Mock::repeater();
     eq(&mut nrf, "get ota.ap", "??: ota.ap");
     eq(&mut nrf, "set ota.ap open", "unknown config: ota.ap open");
+    // The uplink images update over their WiFi station: no hotspot, no `ota.ap`, as on the
+    // observer. The stored pref is left alone.
+    for mk in [Mock::repeater as fn() -> Mock, Mock::room] {
+        let mut up = mk();
+        up.caps.dfu = DfuSupport::Esp32S3;
+        up.prefs.ota_ap = 1;
+        eq(&mut up, "get ota.ap", "??: ota.ap");
+        eq(&mut up, "set ota.ap open", "unknown config: ota.ap open");
+        eq(
+            &mut up,
+            "set ota.ap password",
+            "unknown config: ota.ap password",
+        );
+        assert_eq!(up.prefs.ota_ap, 1);
+    }
     let mut comp = Mock::companion();
     comp.caps.dfu = DfuSupport::Esp32S3;
+    comp.caps.ota_hotspot = true;
     eq(&mut comp, "get ota.ap", "??: ota.ap");
     eq(&mut comp, "set ota.ap open", "unknown config: ota.ap open");
     let mut sensor = Mock::new(Role::Sensor);

@@ -65,11 +65,13 @@ fn bw_range_str(cx: &Cx<'_>) -> &'static str {
     }
 }
 
-/// `ota.ap` exists (this port's own pref): on the ESP32-S3 repeater and room server, whose OTA
-/// hotspot is open or WPA2 with a fresh key per `start ota`. Elsewhere the key is unknown, as in
-/// ZephCore.
+/// `ota.ap` exists (this port's own pref): on the ESP32-S3 repeater and room server with the OTA
+/// hotspot, which is open or WPA2 with a fresh key per `start ota`. Elsewhere the key is unknown,
+/// as in ZephCore; so it is on the uplink images, which update over their WiFi station.
 fn ota_ap_supported(caps: &super::host::CliCaps) -> bool {
-    caps.dfu == DfuSupport::Esp32S3 && matches!(caps.role, Role::Repeater | Role::RoomServer)
+    caps.dfu == DfuSupport::Esp32S3
+        && caps.ota_hotspot
+        && matches!(caps.role, Role::Repeater | Role::RoomServer)
 }
 
 /// The `ota.ap` values, indexed by the pref.

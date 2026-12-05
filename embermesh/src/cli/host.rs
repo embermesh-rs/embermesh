@@ -83,6 +83,9 @@ pub struct CliCaps {
     pub hb_led: bool,
     /// `start dfu` behaviour.
     pub dfu: DfuSupport,
+    /// ESP32-S3 repeater and room server: the image has the WiFi OTA hotspot, so `ota.ap`
+    /// exists. The uplink images update over their WiFi station and have none.
+    pub ota_hotspot: bool,
     /// `powersaving` behaviour.
     pub power_saving: PowerSaving,
     /// nRF52: `get pwrmgt.*` are supported (VBUS detection, boot voltage).
@@ -110,6 +113,7 @@ impl CliCaps {
             radio_led: true,
             hb_led: true,
             dfu: DfuSupport::Nrf52,
+            ota_hotspot: false,
             power_saving: PowerSaving::Stored,
             pwrmgt: true,
             auto_shutdown: true,
@@ -350,6 +354,14 @@ impl core::fmt::Display for OtaReply {
                 .fmt(f),
                 OtaStart::WifiAlready => f.write_str("OTA already active"),
                 OtaStart::WifiError(e) => write!(f, "Error starting OTA: {e}"),
+                OtaStart::WifiStationOff => f.write_str(
+                    "Error starting OTA: WiFi is off - set uplink.wifi.ssid, uplink.wifi.psk, \
+                     uplink.enable on, then reboot",
+                ),
+                OtaStart::WifiNoAddress => f.write_str(
+                    "Error starting OTA: WiFi not connected - check uplink.wifi.ssid, \
+                     uplink.wifi.psk and get uplink.status",
+                ),
                 OtaStart::BleOpened(s) => write!(f, "BLE OTA open for {s} s"),
                 OtaStart::BleAlready(s) => write!(f, "BLE OTA already open ({s} s left)"),
                 OtaStart::BleError(e) => write!(f, "Error starting BLE OTA: {e}"),
@@ -390,6 +402,12 @@ pub enum OtaStart {
     BleAlready(u32),
     /// Starting the WiFi OTA server failed with this errno.
     WifiError(i32),
+    /// ESP32 uplink images, which update over the WiFi station only: the station does not run
+    /// this boot (the uplink is off, or was turned on without a reboot).
+    WifiStationOff,
+    /// ESP32 uplink images: the WiFi station has no network address (not joined yet, or wrong
+    /// credentials).
+    WifiNoAddress,
     /// Opening the BLE OTA window failed with this errno.
     BleError(i32),
     /// No OTA path in this build; nothing reboots.

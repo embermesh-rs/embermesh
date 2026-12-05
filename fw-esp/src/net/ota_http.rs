@@ -21,13 +21,13 @@
 //! upload runs.
 //!
 //! [`OTA`] holds the server's state: listening or not (always on in the OTA mode of the access
-//! point roles; switched by `start ota`/`stop ota` on the observer), when it started listening,
-//! the time of the last upload progress, whether an update was installed, and the reboot
-//! request the mesh task's hooks take. The window ends ([`window_end`]) after [`IDLE_WINDOW_S`]
+//! point roles; switched by `start ota`/`stop ota` on the observer and the uplink images), when
+//! it started listening, the time of the last upload progress, whether an update was installed,
+//! and the reboot request the mesh task's hooks take. The window ends ([`window_end`]) after [`IDLE_WINDOW_S`]
 //! without upload progress (at least [`PROGRESS_BYTES`] written; connections, page loads and
 //! joining stations do not count), and in any case [`OTA_LIMIT_S`] after it opened, whatever
 //! happens. One upload may take [`upload_budget_s`] at most. The access point roles then reboot
-//! to normal operation; the observer stops listening.
+//! to normal operation; the station roles (the observer, the uplink images) stop listening.
 //!
 //! The decision about a request head ([`route`]) and the page text are hardware-free and tested
 //! on the host.
@@ -35,7 +35,7 @@
 use crate::pure::http::{Head, Method};
 
 /// The OTA window: with no upload progress for this long the access point roles reboot to normal
-/// operation and the observer stops listening.
+/// operation and the station roles stop listening.
 pub const IDLE_WINDOW_S: u32 = 600;
 /// The longest the OTA window stays open, from when it opened; nothing extends it.
 pub const OTA_LIMIT_S: u32 = 20 * 60;
@@ -415,7 +415,7 @@ mod hw {
         tx: &'static mut [u8],
     }
 
-    /// The listeners' buffers. The observer keeps them in `.bss` (its heap is for TLS); the
+    /// The listeners' buffers. The station roles keep them in `.bss` (their heap is for TLS); the
     /// access point roles take them from the heap when the OTA mode starts, so a normal boot
     /// (BLE on the companion) does not pay for them. With the bench feature `ota-rx` every role
     /// takes them from the heap at start-up (the coex spike's first heap region is PSRAM).
@@ -450,7 +450,7 @@ mod hw {
     }
 
     /// Spawns the two listener tasks on `stack` and the idle-window task. `reboot_when_idle`:
-    /// the access point roles reboot when the window ends; the observer stops listening.
+    /// the access point roles reboot when the window ends; the station roles stop listening.
     /// The listeners accept connections only while [`OTA`] is enabled.
     ///
     /// # Errors

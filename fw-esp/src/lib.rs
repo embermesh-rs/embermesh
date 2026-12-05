@@ -15,19 +15,21 @@
 //! from here on), (4) the entropy source and its confirmation, (5) the stores, (6) the radio, (7)
 //! the retained wall clock, (8) the role boot, (9) the radio service on its interrupt executor,
 //! (10) BLE (companion), the OTA hotspot (companion, repeater, room server in their OTA mode,
-//! feature `ota`) or the broker uplink on its own thread (observer; repeater and room server
+//! feature `ota-ap`) or the broker uplink on its own thread (observer; repeater and room server
 //! with `uplink.enable on`; feature `wifi`; see [`net_wanted`]), (11) the board task (takes the
 //! watchdog over, gated on the mesh loop; healthy-run mark) and the LED task, (12) the mesh loop.
 //!
 //! # OTA mode
 //!
-//! `start ota` on the companion, repeater and room server replies with the hotspot's address
-//! and reboots with the retained OTA request set. The next boot (only that one: the request is
-//! taken at boot) skips BLE and starts the access point, its DHCP server and the upload page
-//! instead (`net::softap`, `net::ota_http`); the mesh runs as usual. It ends with a reboot to
-//! normal operation: after a good upload (into the new image), on `stop ota`, or after
+//! `start ota` on the companion and the plain repeater and room server replies with the
+//! hotspot's address and reboots with the retained OTA request set. The next boot (only that one:
+//! the request is taken at boot) skips BLE and starts the access point, its DHCP server and the
+//! upload page instead (`net::softap`, `net::ota_http`); the mesh runs as usual. It ends with a
+//! reboot to normal operation: after a good upload (into the new image), on `stop ota`, or after
 //! `net::ota_http::IDLE_WINDOW_S` without activity. BLE and WiFi are linked into one image but
-//! never run together (no coexistence).
+//! never run together (no coexistence). The uplink images (repeater and room server with
+//! `wifi`) have no hotspot and no OTA mode: `start ota` opens the upload page on their WiFi
+//! station, as on the observer.
 
 #![no_std]
 #![deny(unsafe_code)]
@@ -773,6 +775,8 @@ fn cli_caps(kind: RoleKind, spec: &BoardSpec) -> CliCaps {
             RoleKind::KissModem => CliRole::Repeater,
         },
         dfu: DfuSupport::Esp32S3,
+        // `ota.ap` only where the hotspot exists (not on the uplink images).
+        ota_hotspot: board::ota_ap_role(kind),
         power_saving: PowerSaving::Stored,
         pwrmgt: false,
         auto_shutdown: false,
@@ -1090,6 +1094,7 @@ where
     // starts once per boot either way. Failure leaves the node running without it.
     #[cfg(feature = "wifi-station")]
     if let Some(wifi) = wifi.filter(|_| net_wanted(Ro::KIND, driver.role().uplink_enabled())) {
+        board::note_station_on();
         start_net(net::NetParts { wifi, sha, rsa }, spec, kind);
         feed(&mut dog);
     } else if net_wanted(Ro::KIND, true) {
@@ -1247,10 +1252,10 @@ pub fn tls_limit() -> usize {
 }
 
 /// Starts the broker uplink on its own thread (see [`net::start`]): the WiFi station, TCP/IP,
-/// TLS, one MQTT session per enabled slot up to [`broker_limit`], the clock task and, on the
-/// observer, the upload page (closed until `start ota`). The repeater and room server take
-/// updates through their hotspot (a reboot into the OTA mode), so they get no page on the
-/// station (an image without `ota-ap` has no WiFi OTA on them at all). Logs the outcome; the mesh runs on either way.
+/// TLS, one MQTT session per enabled slot up to [`broker_limit`], the clock task and the
+/// upload page (closed until `start ota`) where the role updates over the station
+/// ([`board::ota_sta_role`]): the observer, and the repeater and room server of the uplink
+/// images, which have no hotspot. Logs the outcome; the mesh runs on either way.
 #[cfg(feature = "wifi-station")]
 fn start_net(parts: net::NetParts, spec: &BoardSpec, kind: RoleKind) {
     let page = board::ota_sta_role(kind).then(|| page_names(spec, kind));

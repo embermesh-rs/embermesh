@@ -316,11 +316,11 @@ pub enum Feature {
     /// On-target P-256 known-answer test.
     P256Selftest,
     /// The WiFi station, TCP/IP, SNTP and TLS of `fw-esp` (the broker uplink of the observer
-    /// and the `*-uplink` images; implies `ota` there).
+    /// and the `*-uplink` images; implies `ota` there: their upload page runs on the station).
     Wifi,
     /// WiFi OTA updates of `fw-esp` through its hotspot, `fw-esp` feature `ota-ap` (the
-    /// companion, repeater and room-server images and their `*-uplink` variants; not the
-    /// observer, whose upload page runs on its station: [`Feature::Wifi`] alone has that).
+    /// companion, repeater and room-server images; not the observer and the `*-uplink` images,
+    /// whose upload page runs on their station: [`Feature::Wifi`] alone has that).
     Ota,
     /// The LR2021 radio driver in place of the SX126x one (`fw-nrf`, nRF54L15 only: the AB Labs
     /// XIAO LR2021 carrier).
@@ -444,8 +444,10 @@ const ESP_OTA_TARGET: u32 = 838;
 /// abort and certificate-only check, `mqtt0.enable`): measured 1358 to 1359 KiB, which left under
 /// 1 KiB for review fixes. Lowered from 1376 to 1133 KiB with the from-C MbedTLS profile
 /// (`tls-min`, 245 KiB smaller than the prebuilt `tls`): measured 1126 to 1129 KiB. Lowered from
-/// 1133 to 1112 KiB with opt-level "z" for most crates: measured 1106 to 1109 KiB.
-const ESP_UPLINK_TARGET: u32 = 1112;
+/// 1133 to 1112 KiB with opt-level "z" for most crates: measured 1106 to 1109 KiB. Lowered from
+/// 1112 to 1094 KiB without the OTA hotspot (the images update over their station): measured 1087
+/// to 1090 KiB.
+const ESP_UPLINK_TARGET: u32 = 1094;
 /// Warn target (KiB) of the ESP32-S3 sensor and KISS modem (no WiFi): 291 to 414 KiB, the OTA
 /// boot check and confirmation (linked into every image) included. Lowered from 436 to 418 KiB
 /// with opt-level "z" for most crates (the sensor was 421 KiB).
@@ -771,7 +773,7 @@ pub const IMAGES: [Image; 54] = [
         XiaoEsp32s3,
         RepeaterUplink,
         "xiao_esp32s3_repeater_uplink",
-        &[Feature::Wifi, Feature::Ota],
+        &[Feature::Wifi],
         ESP_BASE,
         ESP_UPLINK_TARGET,
     ),
@@ -779,7 +781,7 @@ pub const IMAGES: [Image; 54] = [
         XiaoEsp32s3,
         RoomServerUplink,
         "xiao_esp32s3_room_server_uplink",
-        &[Feature::Wifi, Feature::Ota],
+        &[Feature::Wifi],
         ESP_BASE,
         ESP_UPLINK_TARGET,
     ),
@@ -829,7 +831,7 @@ pub const IMAGES: [Image; 54] = [
         Rak3112,
         RepeaterUplink,
         "rak3112_repeater_uplink",
-        &[Feature::Wifi, Feature::Ota],
+        &[Feature::Wifi],
         ESP_BASE,
         ESP_UPLINK_TARGET,
     ),
@@ -837,7 +839,7 @@ pub const IMAGES: [Image; 54] = [
         Rak3112,
         RoomServerUplink,
         "rak3112_room_server_uplink",
-        &[Feature::Wifi, Feature::Ota],
+        &[Feature::Wifi],
         ESP_BASE,
         ESP_UPLINK_TARGET,
     ),
@@ -1023,9 +1025,9 @@ mod tests {
             ) {
                 assert_eq!(i.chip, Chip::Esp32s3, "{}", i.bin);
             }
-            // The OTA hotspot (`ota-ap`) on the companion, repeater, room server, the RS-232
-            // bridge and the uplink variants (the ESP-NOW bridge has it through
-            // `espnow-bridge`); not the observer (its upload page runs on its station), the
+            // The OTA hotspot (`ota-ap`) on the companion, repeater, room server and the RS-232
+            // bridge (the ESP-NOW bridge has it through `espnow-bridge`); not the observer and the
+            // uplink images (their upload page runs on their station), the
             // sensor or the KISS modem.
             assert_eq!(
                 i.features.contains(&Feature::Ota),
@@ -1036,8 +1038,6 @@ mod tests {
                             | Role::Repeater
                             | Role::RoomServer
                             | Role::RepeaterBridgeRs232
-                            | Role::RepeaterUplink
-                            | Role::RoomServerUplink
                     ),
                 "{}",
                 i.bin
@@ -1192,8 +1192,8 @@ mod tests {
         for i in &esp {
             assert!(i.shipped && i.base == 0x10000, "{}", i.bin);
             let want: &[Feature] = match i.role {
-                Role::Observer => &[Feature::Wifi],
-                Role::RepeaterUplink | Role::RoomServerUplink => &[Feature::Wifi, Feature::Ota],
+                // The station images: the upload page runs on the station, no hotspot.
+                Role::Observer | Role::RepeaterUplink | Role::RoomServerUplink => &[Feature::Wifi],
                 Role::Companion | Role::Repeater | Role::RoomServer => &[Feature::Ota],
                 Role::RepeaterBridgeRs232 => &[Feature::Ota, Feature::Rs232Bridge],
                 Role::RepeaterBridgeEspnow => &[Feature::EspnowBridge],

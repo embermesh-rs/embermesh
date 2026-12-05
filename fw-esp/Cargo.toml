@@ -256,13 +256,13 @@ bringup-rak3112 = []
 # The WiFi driver and the TCP/IP stack, shared by the OTA hotspot and the observer's station.
 net = ["esp-radio/wifi", "dep:embassy-net"]
 # WiFi OTA updates (`start ota`): the upload page and the slot writer. The hotspot under it on the
-# companion, repeater and room-server images is `ota-ap`; the observer serves the page on its
-# station. Not for an image by itself (it has no hotspot and no station to serve the page): use
+# companion, repeater and room-server images is `ota-ap`; the observer and the uplink images serve
+# the page on their station. Not for an image by itself (it has no hotspot and no station to serve the page): use
 # `ota-ap` or `wifi`.
 ota = ["net"]
 # The OTA hotspot (access point, DHCP server, the WPA2 session key) for `start ota` on the
-# companion, repeater and room-server images and their uplink variants. The observer has none
-# (its upload page runs on its station), which saves about 19 KiB there.
+# companion, repeater and room-server images. The observer and the uplink images have none (their
+# upload page runs on their station), which saves about 19 KiB in each.
 ota-ap = ["ota"]
 # The octal PSRAM (8 MB on both boards) as the first heap region, so the broker sessions' TLS
 # state and buffers go there; internal RAM stays for the WiFi driver. A board without PSRAM boots
