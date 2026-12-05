@@ -257,7 +257,8 @@ bringup-rak3112 = []
 net = ["esp-radio/wifi", "dep:embassy-net"]
 # WiFi OTA updates (`start ota`): the upload page and the slot writer. The hotspot under it on the
 # companion, repeater and room-server images is `ota-ap`; the observer serves the page on its
-# station.
+# station. Not for an image by itself (it has no hotspot and no station to serve the page): use
+# `ota-ap` or `wifi`.
 ota = ["net"]
 # The OTA hotspot (access point, DHCP server, the WPA2 session key) for `start ota` on the
 # companion, repeater and room-server images and their uplink variants. The observer has none

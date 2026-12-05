@@ -286,7 +286,11 @@ the two in place. It is released for the XIAO ESP32-S3 (the RAK3112 one is dev a
 2. **The banner title is `EmberMesh Observer`**, and its help lists TLS mode 2, `mqtt.ca` and
    `help brokers`.
 3. **`set mqtt.tls 2`** is TLS with the broker's certificate checked against a stored CA. Any other
-   nonzero value is 1. New: `set mqtt.ca begin|clear` and `get mqtt.ca`.
+   nonzero value is 1. New: `set mqtt.ca begin|clear` and `get mqtt.ca`. Broker TLS is TLS 1.2 only, with the
+   four ECDHE-ECDSA and ECDHE-RSA AES-GCM suites (AES-128 and AES-256): the library is a minimal
+   build that keeps these images about 245 KiB smaller. A broker that needs another suite or only
+   TLS 1.3 cannot connect, and a CA chain signed with SHA-1 or RSA-PSS, or using P-521, no longer
+   verifies.
 4. **Typed secrets echo as `*`** (`set wifi.psk`, `set mqtt.password`, `set mqttN.password`,
    `password`, `set guest.password`, `set prv.key`, also behind a leading `xx|` tag).
    ZephCore echoes them.
