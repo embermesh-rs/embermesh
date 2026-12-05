@@ -16,7 +16,9 @@ use meshcore::time::{ClockError, TimeSource};
 use super::offgrid::OffgridResult;
 use super::region::RegionState;
 use crate::effects::ModemConfig;
+use crate::ext::flood_retry::FloodRetryStats;
 use crate::prefs::{BuildDefaults, NodePrefs};
+use crate::roles::repeater::flood_filter::FloodDropStats;
 use crate::tx_guard::TxGate;
 
 /// Which firmware role is running the CLI.
@@ -564,6 +566,15 @@ pub trait CliHost {
     /// `get mac.throttled`: datagrams not decrypted because their source hash spent its
     /// failure budget, since boot. `None` (no budget in this role) answers as an unknown key.
     fn mac_throttled(&self) -> Option<u32> {
+        None
+    }
+    /// `get flood.retry.stats`: the flood resend counters. `None` answers as an unknown key.
+    fn flood_retry_stats(&self) -> Option<FloodRetryStats> {
+        None
+    }
+    /// `get flood.drop.stats`: floods the repeater did not forward. `None` (no forwarding in
+    /// this role) answers as an unknown key.
+    fn flood_drop_stats(&self) -> Option<FloodDropStats> {
         None
     }
     /// The transmit gate (see [`crate::tx_guard`]). The default is open.

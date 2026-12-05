@@ -15,6 +15,7 @@ use crate::cli::{
     CliCaps, CliHost, CoreStats, OtaStart, OtaStop, PacketStats, RadioActive, RadioStats,
 };
 use crate::effects::SaveMask;
+use crate::ext::flood_retry::FloodRetryStats;
 use crate::policy::ZcPolicy;
 use crate::prefs::NodePrefs;
 use crate::role::{BootCfg, RoleKind, Sys};
@@ -178,6 +179,10 @@ impl<R: Radio, const C: usize, const CH: usize> CliHost for Host<'_, '_, '_, R, 
     }
     fn clear_stats(&mut self) {
         self.mesh.reset_stats();
+        self.zc.flood_retry_mut().reset_stats();
+    }
+    fn flood_retry_stats(&self) -> Option<FloodRetryStats> {
+        Some(self.zc.flood_retry().stats())
     }
     fn core_stats(&mut self) -> Option<CoreStats> {
         let now = self.sys.env.ms.millis();

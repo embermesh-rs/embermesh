@@ -7,11 +7,13 @@ use meshcore::mesh::Mesh;
 use meshcore::radio::Radio;
 use meshcore::time::{ClockError, TimeSource};
 
+use super::flood_filter::FloodDropStats;
 use super::handler::RepeaterMesh;
 use crate::cli::{
     CliCaps, CliHost, CoreStats, Neighbor, OtaStart, OtaStop, PacketStats, RadioActive, RadioStats,
     RegionState,
 };
+use crate::ext::flood_retry::FloodRetryStats;
 use crate::policy::ZcPolicy;
 use crate::prefs::NodePrefs;
 use crate::role::RoleKind;
@@ -187,6 +189,14 @@ impl<R: Radio, A: UplinkHook> CliHost for Host<'_, '_, R, A> {
     fn clear_stats(&mut self) {
         self.mesh.reset_stats();
         self.mesh.tables_mut().reset_stats();
+        self.zc.flood_retry_mut().reset_stats();
+        self.zc.inner_mut().flood_filter.reset_stats();
+    }
+    fn flood_retry_stats(&self) -> Option<FloodRetryStats> {
+        Some(self.zc.flood_retry().stats())
+    }
+    fn flood_drop_stats(&self) -> Option<FloodDropStats> {
+        Some(self.zc.inner().flood_filter.stats())
     }
     fn core_stats(&mut self) -> Option<CoreStats> {
         let s = gather_stats(self.mesh, self.sys, self.uptime_secs);

@@ -14,6 +14,7 @@ use meshcore::rng::Rng;
 
 use crate::ext::MAINTENANCE_IDLE;
 use crate::ext::contention::{ContentionTracker, flood_jitter_max_ms, packet_hash32};
+use crate::ext::flood_retry::FloodRetry;
 use crate::prefs::NodePrefs;
 
 /// The prefs-derived values the policy reads on every hook call.
@@ -26,6 +27,10 @@ pub struct ZcPolicyConfig {
     /// Inclusive range of the initial flood jitter in ms: companion `Some((20, 150))`, servers
     /// `None`.
     pub initial_flood_jitter: Option<(u32, u32)>,
+    /// Resends of a sent packet that no neighbour was heard repeating (0 off).
+    pub flood_retry: u8,
+    /// Wait before such a resend, in ms; 0 derives it from the packet's airtime.
+    pub flood_retry_wait_ms: u16,
 }
 
 impl ZcPolicyConfig {
@@ -35,6 +40,8 @@ impl ZcPolicyConfig {
             duty_pct: (100.0 / (p.airtime_factor + 1.0) + 0.5) as u8,
             interference_threshold: i16::from(p.interference_threshold),
             initial_flood_jitter,
+            flood_retry: p.flood_retry,
+            flood_retry_wait_ms: p.flood_retry_wait,
         }
     }
 }
@@ -62,6 +69,8 @@ pub struct ZcPolicy<H> {
     /// The dispatcher reported TX starvation (an LBT refusal streak); the role relaxes CAD one
     /// step on its next step ([`take_cad_relax`](Self::take_cad_relax)).
     cad_relax_pending: bool,
+    /// Resends of sent packets that were not heard repeated.
+    retry: FloodRetry,
 }
 
 impl<H: MeshHandler + ZcConfigSource> ZcPolicy<H> {
@@ -71,6 +80,7 @@ impl<H: MeshHandler + ZcConfigSource> ZcPolicy<H> {
             inner,
             contention: ContentionTracker::new(),
             cad_relax_pending: false,
+            retry: FloodRetry::new(),
         }
     }
 
@@ -82,6 +92,7 @@ impl<H: MeshHandler + ZcConfigSource> ZcPolicy<H> {
             inner,
             contention: ContentionTracker::blank(),
             cad_relax_pending: false,
+            retry: FloodRetry::new(),
         }
     }
 
@@ -100,6 +111,16 @@ impl<H: MeshHandler + ZcConfigSource> ZcPolicy<H> {
     /// is dropped by the dispatcher and never counts toward a streak.
     pub fn take_cad_relax(&mut self) -> bool {
         core::mem::take(&mut self.cad_relax_pending)
+    }
+
+    /// The flood resend tracker (its counters back `get flood.retry.stats`).
+    pub fn flood_retry(&self) -> &FloodRetry {
+        &self.retry
+    }
+
+    /// The flood resend tracker, mutably (`clear stats` resets its counters).
+    pub fn flood_retry_mut(&mut self) -> &mut FloodRetry {
+        &mut self.retry
     }
 
     /// The contention tracker.
@@ -132,6 +153,37 @@ impl<H: MeshHandler + ZcConfigSource> ZcPolicy<H> {
                 self.contention.add_reactive_extension(hash32, delay);
                 break;
             }
+        }
+    }
+
+    /// Drives the resend tracker: arms new entries, withdraws queued resends whose echo was
+    /// heard, and queues the resends that are due.
+    fn flood_retry_maintenance(&mut self, ctx: &mut MeshCtx<'_>) {
+        let now = ctx.millis();
+        let wait = self.inner.zc_config().flood_retry_wait_ms;
+        self.retry.arm(now, wait, &|len| ctx.airtime_ms(len));
+        self.retry.take_cancels(&mut |p| {
+            let found =
+                (0..ctx.outbound_total()).find(|&i| ctx.outbound_packet(i).is_some_and(|q| q == p));
+            if let Some(i) = found {
+                ctx.remove_outbound(i);
+            }
+        });
+        while let Some(p) = self.retry.take_due(now, ctx.outbound_total()) {
+            let Some(h) = ctx.obtain_new_packet() else {
+                // No free packet: drop this resend (counted as skipped).
+                self.retry.on_tx_fail(&p);
+                break;
+            };
+            ctx.packet_mut(&h).clone_from(&p);
+            let airtime = ctx.airtime_ms(p.raw_len());
+            let prio = if p.is_route_flood() {
+                p.path_hash_count().max(1)
+            } else {
+                0
+            };
+            let delay = 20 + ctx.rng().next_int(0, airtime.saturating_add(1));
+            ctx.send_packet(h, prio, delay);
         }
     }
 }
@@ -236,7 +288,13 @@ impl<H: MeshHandler + ZcConfigSource> MeshHandler for ZcPolicy<H> {
     }
     fn ms_until_maintenance(&self, now: u32) -> Option<u32> {
         let t = self.contention.ms_until_next_tick(now);
-        let own = (t != MAINTENANCE_IDLE).then_some(t);
+        let own = match (
+            (t != MAINTENANCE_IDLE).then_some(t),
+            self.retry.ms_until_due(now),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         match (own, self.inner.ms_until_maintenance(now)) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -244,6 +302,7 @@ impl<H: MeshHandler + ZcConfigSource> MeshHandler for ZcPolicy<H> {
     }
     fn on_maintenance(&mut self, ctx: &mut MeshCtx<'_>) {
         self.contention.tick(ctx.millis());
+        self.flood_retry_maintenance(ctx);
         self.inner.on_maintenance(ctx);
     }
 
@@ -345,12 +404,15 @@ impl<H: MeshHandler + ZcConfigSource> MeshHandler for ZcPolicy<H> {
         self.inner.log_rx_raw(snr, rssi, raw);
     }
     fn log_rx(&mut self, p: &Packet, len: usize, score: f32) {
+        self.retry.on_rx(p);
         self.inner.log_rx(p, len, score);
     }
     fn log_tx(&mut self, p: &Packet, len: usize) {
+        self.retry.on_tx(p, self.inner.zc_config().flood_retry);
         self.inner.log_tx(p, len);
     }
     fn log_tx_fail(&mut self, p: &Packet, len: usize) {
+        self.retry.on_tx_fail(p);
         self.inner.log_tx_fail(p, len);
     }
 }
@@ -415,6 +477,8 @@ mod tests {
                 duty_pct: 10,
                 interference_threshold: 3,
                 initial_flood_jitter: None,
+                flood_retry: 0,
+                flood_retry_wait_ms: 0,
             })
         }
     }
@@ -476,6 +540,8 @@ mod tests {
             duty_pct: 50,
             interference_threshold: -90,
             initial_flood_jitter: None,
+            flood_retry: 0,
+            flood_retry_wait_ms: 0,
         });
         assert_eq!(zc.interference_threshold(), -90);
         assert!(!zc.take_cad_relax(), "nothing reported yet");
@@ -503,6 +569,8 @@ mod tests {
                 duty_pct: 10,
                 interference_threshold: 0,
                 initial_flood_jitter: Some((20, 150)),
+                flood_retry: 0,
+                flood_retry_wait_ms: 0,
             }),
             ..Probe::default()
         });
@@ -552,5 +620,131 @@ mod tests {
                 assert!((20..=20 + 20).contains(&d), "{d}");
             }
         });
+    }
+
+    fn retry_cfg(count: u8, wait_ms: u16) -> Option<ZcPolicyConfig> {
+        Some(ZcPolicyConfig {
+            duty_pct: 100,
+            interference_threshold: 0,
+            initial_flood_jitter: None,
+            flood_retry: count,
+            flood_retry_wait_ms: wait_ms,
+        })
+    }
+
+    fn with_hops(mut p: Packet, hops: u8) -> Packet {
+        p.path_len = hops;
+        p
+    }
+
+    #[test]
+    fn config_carries_the_flood_retry_prefs() {
+        let p = NodePrefs {
+            flood_retry: 2,
+            flood_retry_wait: 1500,
+            ..NodePrefs::default()
+        };
+        let c = ZcPolicyConfig::from_prefs(&p, None);
+        assert_eq!((c.flood_retry, c.flood_retry_wait_ms), (2, 1500));
+    }
+
+    #[test]
+    fn unechoed_flood_is_resent_once_after_the_wait() {
+        let mut zc = ZcPolicy::new(Probe {
+            cfg: retry_cfg(1, 1000),
+            ..Probe::default()
+        });
+        let mut rig = Rig::new();
+        let mut mesh =
+            Mesh::<QueueRadio<4>>::new(QueueRadio::new(), LocalIdentity::from_seed(&[1; 32]), 0);
+        let p = flood_packet(7);
+        zc.log_tx(&p, p.raw_len());
+        // Arming is asked for at once.
+        assert_eq!(zc.ms_until_maintenance(0), Some(0));
+        {
+            let mut sys = rig.sys();
+            mesh.with_ctx(&mut zc, &mut sys.env, |zc, ctx| zc.on_maintenance(ctx));
+        }
+        let t0 = rig.clock.0.get();
+        assert_eq!(zc.ms_until_maintenance(t0), Some(1000));
+        rig.clock.advance(999);
+        {
+            let mut sys = rig.sys();
+            mesh.with_ctx(&mut zc, &mut sys.env, |zc, ctx| {
+                zc.on_maintenance(ctx);
+                assert_eq!(ctx.outbound_total(), 0, "not due yet");
+            });
+        }
+        rig.clock.advance(1);
+        {
+            let mut sys = rig.sys();
+            mesh.with_ctx(&mut zc, &mut sys.env, |zc, ctx| {
+                zc.on_maintenance(ctx);
+                assert_eq!(ctx.outbound_total(), 1);
+                assert_eq!(ctx.outbound_packet(0), Some(&p));
+            });
+        }
+        assert_eq!(zc.flood_retry().stats().resent, 1);
+        // The resend went out: the last watch, then nothing more.
+        zc.log_tx(&p, p.raw_len());
+        assert_eq!(zc.flood_retry().stats().tracked, 1);
+        // The inner handler still sees every maintenance pass.
+        assert_eq!(zc.inner().calls, ["maintenance"; 3]);
+    }
+
+    #[test]
+    fn echo_heard_while_the_resend_is_queued_withdraws_it() {
+        let mut zc = ZcPolicy::new(Probe {
+            cfg: retry_cfg(1, 500),
+            ..Probe::default()
+        });
+        let mut rig = Rig::new();
+        let mut mesh =
+            Mesh::<QueueRadio<4>>::new(QueueRadio::new(), LocalIdentity::from_seed(&[1; 32]), 0);
+        let p = flood_packet(3);
+        zc.log_tx(&p, p.raw_len());
+        let pass = |zc: &mut ZcPolicy<Probe>, rig: &mut Rig, mesh: &mut Mesh<QueueRadio<4>>| {
+            let mut sys = rig.sys();
+            mesh.with_ctx(zc, &mut sys.env, |zc, ctx| {
+                zc.on_maintenance(ctx);
+                ctx.outbound_total()
+            })
+        };
+        assert_eq!(pass(&mut zc, &mut rig, &mut mesh), 0);
+        rig.clock.advance(500);
+        assert_eq!(pass(&mut zc, &mut rig, &mut mesh), 1, "resend queued");
+        // A neighbour repeats the original (one more hop) before the resend leaves.
+        zc.log_rx(&with_hops(p.clone(), 1), 0, 0.0);
+        assert_eq!(zc.ms_until_maintenance(rig.clock.0.get()), Some(0));
+        assert_eq!(pass(&mut zc, &mut rig, &mut mesh), 0, "resend withdrawn");
+        let s = zc.flood_retry().stats();
+        assert_eq!((s.resent, s.rescued, s.echoed), (1, 1, 0));
+        assert_eq!(zc.ms_until_maintenance(rig.clock.0.get()), None);
+    }
+
+    #[test]
+    fn echo_before_the_wait_and_retry_off_send_nothing() {
+        let mut zc = ZcPolicy::new(Probe {
+            cfg: retry_cfg(3, 0),
+            ..Probe::default()
+        });
+        let p = flood_packet(4);
+        zc.log_tx(&p, p.raw_len());
+        // Same hop count is not an echo; one more is.
+        zc.log_rx(&p, 0, 0.0);
+        assert_eq!(zc.flood_retry().stats().echoed, 0);
+        zc.log_rx(&with_hops(p.clone(), 2), 0, 0.0);
+        assert_eq!(zc.flood_retry().stats().echoed, 1);
+        assert_eq!(zc.ms_until_maintenance(0), None);
+        // A failed TX of an untracked packet changes nothing.
+        zc.log_tx_fail(&p, p.raw_len());
+        assert_eq!(zc.flood_retry().stats().skipped, 0);
+
+        zc.inner_mut().cfg = retry_cfg(0, 0);
+        zc.log_tx(&flood_packet(5), 10);
+        assert_eq!(zc.flood_retry().stats().tracked, 1, "off tracks nothing");
+        assert_eq!(zc.ms_until_maintenance(0), None);
+        zc.flood_retry_mut().reset_stats();
+        assert_eq!(zc.flood_retry().stats(), Default::default());
     }
 }

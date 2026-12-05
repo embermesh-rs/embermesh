@@ -57,6 +57,8 @@ struct Mock {
     ota_stop: OtaStop,
     key_export: bool,
     key_import: bool,
+    retry_stats: Option<crate::ext::flood_retry::FloodRetryStats>,
+    drop_stats: Option<crate::roles::repeater::flood_filter::FloodDropStats>,
 }
 
 fn seed_id() -> LocalIdentity {
@@ -111,6 +113,8 @@ impl Mock {
             ota_stop: OtaStop::NotSupported,
             key_export: true,
             key_import: true,
+            retry_stats: None,
+            drop_stats: None,
         }
     }
     fn repeater() -> Self {
@@ -233,6 +237,12 @@ impl CliHost for Mock {
             direct_rx: 7,
             recv_errors: 1,
         })
+    }
+    fn flood_retry_stats(&self) -> Option<crate::ext::flood_retry::FloodRetryStats> {
+        self.retry_stats
+    }
+    fn flood_drop_stats(&self) -> Option<crate::roles::repeater::flood_filter::FloodDropStats> {
+        self.drop_stats
     }
     fn neighbors(&self) -> Option<&[Neighbor]> {
         self.neighbors.as_deref()
@@ -2823,4 +2833,150 @@ fn every_reply_that_would_run_as_a_state_change_is_flagged() {
             );
         }
     }
+}
+
+// ---- Flood resend and spam filter ----------------------------------------------------------
+
+#[test]
+fn flood_retry_get_set_and_errors() {
+    use crate::ext::flood_retry::FloodRetryStats;
+    let mut m = Mock::repeater();
+    eq(&mut m, "get flood.retry", "> off");
+    eq(&mut m, "get flood.retry.wait", "> auto");
+    // No counters from the host: an unknown key, never the `flood.retry` value.
+    eq(&mut m, "get flood.retry.stats", "??: flood.retry.stats");
+    m.retry_stats = Some(FloodRetryStats {
+        tracked: 5,
+        echoed: 3,
+        resent: 2,
+        rescued: 1,
+        skipped: 4,
+    });
+    eq(
+        &mut m,
+        "get flood.retry.stats",
+        "> tracked=5 echoed=3 resent=2 rescued=1 skipped=4",
+    );
+    for (arg, want, v) in [
+        ("2", "> 2", 2),
+        ("3", "> 3", 3),
+        ("off", "> off", 0),
+        ("1", "> 1", 1),
+        ("0", "> off", 0),
+        ("default", "> off", 0),
+    ] {
+        let (r, fx) = run(&mut m, &std::format!("set flood.retry {arg}"), 0);
+        assert_eq!(r, "OK", "{arg}");
+        assert!(saved(&fx));
+        assert_eq!(m.prefs.flood_retry, v);
+        eq(&mut m, "get flood.retry", want);
+    }
+    for bad in ["4", "-1", "x", "", "1 2", "offx"] {
+        let (r, fx) = run(&mut m, &std::format!("set flood.retry {bad}"), 0);
+        assert_eq!(r, "Error: range 0-3, off, or default", "{bad}");
+        assert!(!saved(&fx));
+    }
+    // `flood.retry.wait` is matched before `flood.retry`.
+    for (arg, want, v) in [
+        ("500", "> 500", 500),
+        ("30000", "> 30000", 30_000),
+        ("auto", "> auto", 0),
+        ("1200", "> 1200", 1200),
+        ("default", "> auto", 0),
+    ] {
+        eq(&mut m, &std::format!("set flood.retry.wait {arg}"), "OK");
+        assert_eq!(m.prefs.flood_retry_wait, v);
+        eq(&mut m, "get flood.retry.wait", want);
+    }
+    for bad in ["499", "30001", "0", "-5", "x", "off"] {
+        eq(
+            &mut m,
+            &std::format!("set flood.retry.wait {bad}"),
+            "Error: range 500-30000, auto, or default",
+        );
+    }
+    assert_eq!(m.prefs.flood_retry, 0, "the wait never touches the count");
+    // The stats key has no setter.
+    eq(
+        &mut m,
+        "set flood.retry.stats 1",
+        "unknown config: flood.retry.stats 1",
+    );
+}
+
+#[test]
+fn flood_spam_filter_get_set_and_errors() {
+    use crate::roles::repeater::flood_filter::FloodDropStats;
+    let mut m = Mock::repeater();
+    eq(&mut m, "get flood.advert.gap", "> off");
+    eq(&mut m, "get flood.rate", "> off");
+    eq(&mut m, "get flood.drop.stats", "??: flood.drop.stats");
+    m.drop_stats = Some(FloodDropStats {
+        hops: 1,
+        loops: 2,
+        advert: 3,
+        rate: 4,
+    });
+    eq(
+        &mut m,
+        "get flood.drop.stats",
+        "> hops=1 loop=2 advert=3 rate=4",
+    );
+    eq(&mut m, "set flood.advert.gap 10", "OK");
+    assert_eq!(m.prefs.flood_advert_gap, 10);
+    eq(&mut m, "get flood.advert.gap", "> 10");
+    eq(&mut m, "set flood.advert.gap 1440", "OK");
+    eq(&mut m, "get flood.advert.gap", "> 1440");
+    eq(&mut m, "set flood.advert.gap off", "OK");
+    eq(&mut m, "get flood.advert.gap", "> off");
+    eq(&mut m, "set flood.advert.gap 5", "OK");
+    eq(&mut m, "set flood.advert.gap default", "OK");
+    eq(&mut m, "get flood.advert.gap", "> off");
+    for bad in ["1441", "-1", "x"] {
+        eq(
+            &mut m,
+            &std::format!("set flood.advert.gap {bad}"),
+            "Error: range 0-1440, off, or default",
+        );
+    }
+    eq(&mut m, "set flood.rate 3", "OK");
+    assert_eq!(m.prefs.flood_rate, 3);
+    eq(&mut m, "get flood.rate", "> 3");
+    eq(&mut m, "set flood.rate 255", "OK");
+    eq(&mut m, "get flood.rate", "> 255");
+    eq(&mut m, "set flood.rate off", "OK");
+    eq(&mut m, "get flood.rate", "> off");
+    eq(&mut m, "set flood.rate 0", "OK");
+    eq(&mut m, "set flood.rate default", "OK");
+    for bad in ["256", "-1", "x"] {
+        eq(
+            &mut m,
+            &std::format!("set flood.rate {bad}"),
+            "Error: range 0-255, off, or default",
+        );
+    }
+    // The older keys are unchanged.
+    eq(&mut m, "get flood.max", "> 64");
+    let want = std::format!("> {}", m.prefs.flood_advert_interval);
+    eq(&mut m, "get flood.advert.interval", &want);
+}
+
+#[test]
+fn flood_keys_on_a_companion() {
+    let mut m = Mock::companion();
+    eq(&mut m, "get flood.retry", "> 1");
+    eq(&mut m, "set flood.retry off", "OK");
+    eq(&mut m, "get flood.retry", "> off");
+    eq(&mut m, "set flood.retry default", "OK");
+    eq(&mut m, "get flood.retry", "> 1");
+    eq(&mut m, "set flood.retry.wait 2000", "OK");
+    eq(&mut m, "get flood.retry.wait", "> 2000");
+    for cmd in ["set flood.advert.gap 10", "set flood.rate 3"] {
+        let (r, fx) = run(&mut m, cmd, 0);
+        assert_eq!(r, "Error: not supported on companion", "{cmd}");
+        assert!(!saved(&fx));
+    }
+    assert_eq!((m.prefs.flood_advert_gap, m.prefs.flood_rate), (0, 0));
+    eq(&mut m, "get flood.advert.gap", "> off");
+    eq(&mut m, "get flood.drop.stats", "??: flood.drop.stats");
 }

@@ -20,9 +20,11 @@ use crate::effects::{
 };
 use crate::prefs::{
     ADVERT_LOC_NONE, ADVERT_LOC_PREFS, AIRTIME_FACTOR_MAX, CAD_OFFSET_MAX, CAD_OFFSET_MIN,
-    EXTRA_SF_MAX, GPS_INTERVAL_MAX_SEC, GPS_STANDBY_MAX_DEFAULT_SEC, LOOP_DETECT_MINIMAL,
-    LOOP_DETECT_MODERATE, LOOP_DETECT_STRICT, NodePrefs, RADIO_FREQ_MAX_MHZ, RADIO_FREQ_MIN_MHZ,
-    clamp_gps_interval, radio_bw_valid, tz_offset_minutes, tz_offset_sanitize,
+    EXTRA_SF_MAX, FLOOD_ADVERT_GAP_MAX_MIN, FLOOD_RETRY_COMPANION, FLOOD_RETRY_MAX,
+    FLOOD_RETRY_WAIT_MAX_MS, FLOOD_RETRY_WAIT_MIN_MS, GPS_INTERVAL_MAX_SEC,
+    GPS_STANDBY_MAX_DEFAULT_SEC, LOOP_DETECT_MINIMAL, LOOP_DETECT_MODERATE, LOOP_DETECT_STRICT,
+    NodePrefs, RADIO_FREQ_MAX_MHZ, RADIO_FREQ_MIN_MHZ, clamp_gps_interval, radio_bw_valid,
+    tz_offset_minutes, tz_offset_sanitize,
 };
 use meshcore::txt::{strip_trailing_zeros, strncpy, strzcpy};
 
@@ -1279,6 +1281,44 @@ pub(crate) fn handle_get_cmd(cx: &mut Cx<'_>, config: &[u8]) {
         reply!(cx, "> {}", cx.host.prefs().flood_max_unscoped);
     } else if config.starts_with(b"flood.max") {
         reply!(cx, "> {}", cx.host.prefs().flood_max);
+    } else if let Some(s) = config
+        .starts_with(b"flood.retry.stats")
+        .then(|| cx.host.flood_retry_stats())
+        .flatten()
+    {
+        reply!(
+            cx,
+            "> tracked={} echoed={} resent={} rescued={} skipped={}",
+            s.tracked,
+            s.echoed,
+            s.resent,
+            s.rescued,
+            s.skipped
+        );
+    } else if config.starts_with(b"flood.retry.wait") {
+        match cx.host.prefs().flood_retry_wait {
+            0 => say!(cx, "> auto"),
+            ms => reply!(cx, "> {ms}"),
+        }
+    } else if config.starts_with(b"flood.retry") && !config.starts_with(b"flood.retry.stats") {
+        say_off_or(cx, u32::from(cx.host.prefs().flood_retry));
+    } else if config.starts_with(b"flood.advert.gap") {
+        say_off_or(cx, u32::from(cx.host.prefs().flood_advert_gap));
+    } else if config.starts_with(b"flood.rate") {
+        say_off_or(cx, u32::from(cx.host.prefs().flood_rate));
+    } else if let Some(s) = config
+        .starts_with(b"flood.drop.stats")
+        .then(|| cx.host.flood_drop_stats())
+        .flatten()
+    {
+        reply!(
+            cx,
+            "> hops={} loop={} advert={} rate={}",
+            s.hops,
+            s.loops,
+            s.advert,
+            s.rate
+        );
     } else if config.starts_with(b"backoff.multiplier") {
         say_fixed(cx, "> ", f64::from(cx.host.prefs().backoff_multiplier), 2);
     } else if config.starts_with(b"owner.info") {
@@ -1795,6 +1835,59 @@ pub(crate) fn handle_set_cmd(cx: &mut Cx<'_>, config: &[u8]) {
         set_flood_max(cx, arg, 1);
     } else if let Some(arg) = config.strip_prefix(b"flood.max ") {
         set_flood_max(cx, arg, 2);
+    } else if let Some(arg) = config.strip_prefix(b"flood.retry.wait ") {
+        let v = if is_word(arg, b"auto") || is_default(arg) {
+            Some(0)
+        } else {
+            cli_num(arg, 0).filter(|v| {
+                (i64::from(FLOOD_RETRY_WAIT_MIN_MS)..=i64::from(FLOOD_RETRY_WAIT_MAX_MS))
+                    .contains(v)
+            })
+        };
+        match v {
+            Some(ms) => {
+                cx.host.prefs_mut().flood_retry_wait = ms as u16;
+                cx.save_prefs();
+                say!(cx, "OK");
+            }
+            None => say!(cx, "Error: range 500-30000, auto, or default"),
+        }
+    } else if let Some(arg) = config.strip_prefix(b"flood.retry ") {
+        let def = if companion { FLOOD_RETRY_COMPANION } else { 0 };
+        match off_or_num(arg, def.into(), FLOOD_RETRY_MAX.into()) {
+            Some(n) => {
+                cx.host.prefs_mut().flood_retry = n as u8;
+                cx.save_prefs();
+                say!(cx, "OK");
+            }
+            None => say!(cx, "Error: range 0-3, off, or default"),
+        }
+    } else if let Some(arg) = config.strip_prefix(b"flood.advert.gap ") {
+        if companion {
+            say!(cx, "Error: not supported on companion");
+        } else {
+            match off_or_num(arg, 0, FLOOD_ADVERT_GAP_MAX_MIN.into()) {
+                Some(n) => {
+                    cx.host.prefs_mut().flood_advert_gap = n as u16;
+                    cx.save_prefs();
+                    say!(cx, "OK");
+                }
+                None => say!(cx, "Error: range 0-1440, off, or default"),
+            }
+        }
+    } else if let Some(arg) = config.strip_prefix(b"flood.rate ") {
+        if companion {
+            say!(cx, "Error: not supported on companion");
+        } else {
+            match off_or_num(arg, 0, u8::MAX.into()) {
+                Some(n) => {
+                    cx.host.prefs_mut().flood_rate = n as u8;
+                    cx.save_prefs();
+                    say!(cx, "OK");
+                }
+                None => say!(cx, "Error: range 0-255, off, or default"),
+            }
+        }
     } else if let Some(arg) = config.strip_prefix(b"backoff.multiplier ") {
         if companion {
             say!(cx, "Error: not supported on companion");
@@ -2087,6 +2180,29 @@ fn calibrate(cx: &mut Cx<'_>, cur_mv: u16, target_mv: u16) {
     } else {
         cx.host.prefs_mut().adc_multiplier = 0.0;
         say!(cx, "Error: unsupported by this board");
+    }
+}
+
+/// True if `arg` is `word`, with only spaces around it.
+fn is_word(arg: &[u8], word: &[u8]) -> bool {
+    let s = skip_space(arg);
+    s.starts_with(word) && skip_space(&s[word.len()..]).is_empty()
+}
+
+/// `off` (0), `default` (`def`) or a number in `0..=max`.
+fn off_or_num(arg: &[u8], def: i64, max: i64) -> Option<i64> {
+    if is_word(arg, b"off") {
+        return Some(0);
+    }
+    cli_num(arg, def).filter(|v| (0..=max).contains(v))
+}
+
+/// `> off` for 0, else `> <n>`.
+fn say_off_or(cx: &mut Cx<'_>, n: u32) {
+    if n == 0 {
+        say!(cx, "> off");
+    } else {
+        reply!(cx, "> {n}");
     }
 }
 

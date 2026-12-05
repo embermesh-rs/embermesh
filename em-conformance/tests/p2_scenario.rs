@@ -692,6 +692,9 @@ impl ZcConfigSource for Node {
             duty_pct: self.pol.zc_duty_pct,
             interference_threshold: 0,
             initial_flood_jitter: None,
+            // The oracle has no flood resend.
+            flood_retry: 0,
+            flood_retry_wait_ms: 0,
         }
     }
 }

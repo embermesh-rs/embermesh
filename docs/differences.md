@@ -109,6 +109,20 @@ once (see [ota.md](ota.md)).
 Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md).
 
 - `ver` prints `EmberMesh v<MeshCore base>.<revision> (Build: <date>)`.
+- Flood auto-resend and repeater spam rules are new: `get/set flood.retry`, `flood.retry.wait`,
+  `flood.advert.gap` and `flood.rate`, `get flood.retry.stats` and `get flood.drop.stats`. They are
+  EmberMesh additions, not in ZephCore. FluxCore has `flood.retry` with the same command names;
+  EmberMesh's stats reply formats are its own. Keys that used to answer `??: <key>` (`get`) or
+  `unknown config: ...` (`set`) now have replies. Usage: [cli.md](cli.md#flood-resend-and-spam-rules).
+  - **Companion default.** `flood.retry` is 1 on a companion (0 on the other roles). A companion
+    may therefore transmit one more time than ZephCore does, when it hears no repeat of a packet.
+    `set flood.retry off` restores ZephCore's behaviour. A resend is byte-identical, so receivers
+    drop it as a duplicate.
+  - **`prefs.json`.** The keys `f_retry`, `f_retry_w`, `f_adv_gap` and `f_rate` are stored inside
+    `zc{}`. Each is written only when it differs from the role's default, so a node on the
+    defaults keeps ZephCore's bytes. (`f_retry` is written as `0` on a companion set to off.)
+    ZephCore ignores them. `f_adv_gap` and `f_rate` exist on repeater, room server and sensor
+    only.
 - `get mac.throttled` is new (repeater, room server, sensor): datagrams not decrypted because
   their source hash spent its failure budget, since boot.
 - `get radio.active` is new. It also shows the RX duty-cycle state (`dc:on`, `dc:off`,
