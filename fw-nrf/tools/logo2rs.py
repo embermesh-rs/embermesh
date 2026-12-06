@@ -7,10 +7,10 @@ checked-in file differs (the tool tests run the same comparison).
 
 Two images are made, both decoded by fw-nrf/src/pure/logo.rs:
 
-- COLOUR, for the T1's TFT: embermesh-icon-48.png over a black background, at most 16 RGB565
+- COLOUR, for the T1's TFT: embermesh-icon-64.png over a black background, at most 16 RGB565
   colours (black is index 0; the rest by median cut), as a stream of run bytes: palette index in
   the high nibble, run length minus one in the low nibble. Runs carry over from one row to the next.
-- MONO, for the T-Echo's e-paper: embermesh-icon-mono-256.png scaled to 96x96 by area average over
+- MONO, for the T-Echo's e-paper: embermesh-icon-mono-256.png scaled to 128x128 by area average over
   white paper, a pixel is ink when it is darker than halfway between the flame and the paper.
   Stored as run lengths (one byte each) alternating paper and ink, paper first; a run longer than
   255 is 255, 0, rest. Runs carry over from one row to the next.
@@ -29,9 +29,9 @@ from pathlib import Path
 TOOLS = Path(__file__).resolve().parent
 REPO = TOOLS.parent.parent
 PNG_DIR = REPO / "assets" / "logo" / "png"
-COLOUR_PNG = PNG_DIR / "embermesh-icon-48.png"
+COLOUR_PNG = PNG_DIR / "embermesh-icon-64.png"
 MONO_PNG = PNG_DIR / "embermesh-icon-mono-256.png"
-MONO_SIZE = 96
+MONO_SIZE = 128
 OUT = TOOLS.parent / "src" / "pure" / "logo_art.rs"
 PALETTE_MAX = 16
 

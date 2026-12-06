@@ -48,6 +48,7 @@ use crate::pure::logo_art;
 use crate::pure::melody::{self, Note};
 use crate::pure::mono::{FrameBuf, HEIGHT, WIDTH};
 use crate::pure::redraw::Watch;
+use crate::pure::splash;
 use crate::pure::taps::{Btn, Gesture, Pad, Swallow};
 use crate::pure::theme;
 use crate::pure::ui::{self, Confirm, GpsControl, Info, Link, Live, NoGps, Page, RecentRow};
@@ -113,7 +114,7 @@ impl<S: SpiBus, O: embedded_hal::digital::OutputPin> UiPanel for St7735<S, O> {
     async fn draw_logo(&mut self) -> Result<(), Error> {
         let logo = logo_art::COLOUR;
         let mut rows = logo.rows();
-        let (x, y) = LOGO_AT;
+        let (x, y) = splash::LOGO_AT;
         self.draw_window(
             x,
             y,
@@ -551,53 +552,10 @@ async fn play_now(notes: &[Note]) {
 
 // --- drawing ---------------------------------------------------------------------------------
 
-/// Where the splash's logo goes: the T1's 48 px colour icon at the left, beside the text (it is
-/// sent to the panel by [`UiPanel::draw_logo`], not drawn in the frame buffer), or the T-Echo's
-/// 96 px icon centred at the top.
-const LOGO_AT: (usize, usize) = if Lcd::BISTABLE {
-    ((WIDTH - logo_art::MONO.width as usize) / 2, 4)
-} else {
-    (1, 4)
-};
-
-/// Draws the boot splash: the logo (e-paper; on the TFT it is sent after the frame buffer), the
-/// title, then the version, role, name and board.
+/// Draws the boot splash (layout in `pure::splash`); on the TFT the logo is sent to the panel
+/// after the frame buffer.
 fn splash(fb: &mut FrameBuf, s: &Info) {
-    fb.clear();
-    let title = "EmberMesh";
-    if Lcd::BISTABLE {
-        // 200x200: the icon on top, the title at 3x under it, the rest at 2x where it fits (the
-        // name and board at 1x).
-        let (lx, ly) = LOGO_AT;
-        for (x, y, len) in logo_art::MONO.ink_spans() {
-            fb.fill_rect(lx + x, ly + y, len, 1, true);
-        }
-        fb.text(WIDTH.saturating_sub(title.len() * 18) / 2, 104, title, 3);
-        fb.fill_rect(0, 130, WIDTH, 2, true);
-        fb.text(6, 136, s.version, 2);
-        fb.text(6, 156, "Role: ", 2);
-        fb.text(6 + 12 * 6, 156, s.role, 2);
-        fb.text(6, 178, "Name: ", 1);
-        fb.text(6 + 6 * 6, 178, &s.name, 1);
-        fb.text(6, 190, s.board, 1);
-        return;
-    }
-    // Colour (TFT only; the e-paper branch above is mono): the icon at the left (sent later), and
-    // beside it a cyan title, faint rule and white rows; under it the name and the board (dim) at
-    // full width.
-    const TX: usize = 52;
-    fb.pen(theme::INFO);
-    fb.text(TX, 3, title, 2);
-    fb.pen(theme::FAINT);
-    fb.fill_rect(TX, 21, WIDTH - TX, 1, true);
-    fb.pen(theme::WHITE);
-    fb.text(TX, 26, s.version, 1);
-    fb.text(TX, 38, "Role: ", 1);
-    fb.text(TX + 6 * 6, 38, s.role, 1);
-    fb.text(2, 56, "Name: ", 1);
-    fb.text(2 + 6 * 6, 56, &s.name, 1);
-    fb.pen(theme::DIM);
-    fb.text(2, 68, s.board, 1);
+    splash::render(fb, &s.name, s.version);
 }
 
 /// Draws a one-line message in the middle (the DFU and power-off notices).
