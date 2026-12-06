@@ -978,7 +978,10 @@ impl<A: UplinkHook> RoomMesh<A> {
                 4 + b.len()
             }
             REQ_TYPE_GET_ACCESS_LIST if admin => {
-                if payload.get(1) != Some(&0) || payload.get(2) != Some(&0) {
+                // Missing bytes are zero, as a v1 request's padding.
+                if payload.get(1).is_some_and(|&b| b != 0)
+                    || payload.get(2).is_some_and(|&b| b != 0)
+                {
                     return 0;
                 }
                 let mut ofs = 4;
@@ -1218,9 +1221,7 @@ impl<A: UplinkHook> RoomMesh<A> {
     /// A keep-alive: re-syncs the client and, if a path is known, ACKs with the unsynced count.
     fn on_keep_alive(&mut self, ctx: &mut MeshCtx<'_>, idx: usize, data: &[u8]) {
         // The optional `forceSince`; absent bytes are zero, as the ACK hash below needs.
-        let mut head = [0u8; 9];
-        let n = data.len().min(9);
-        head[..n].copy_from_slice(&data[..n]);
+        let head = keep_alive_head(data);
         let force_since = read_u32(&head[5..9]);
         let Some(c) = self.acl.get_by_idx_mut(idx) else {
             return;
@@ -1304,8 +1305,13 @@ impl<A: UplinkHook> RoomMesh<A> {
         // A keep-alive that sets `forceSince` must be strictly newer (EmberMesh): replayed at
         // the mark it would rewind the client's sync point, and the posts since would be pushed
         // again.
-        let force_since = data[4] == REQ_TYPE_KEEP_ALIVE
-            && data.get(5..9).is_some_and(|f| f.iter().any(|&b| b != 0));
+        // Parsed once, zero-extended to 9 bytes like `on_keep_alive`, so a short plaintext
+        // (v2 is unpadded) is judged by the value that will be applied.
+        let is_ka = data[4] == REQ_TYPE_KEEP_ALIVE;
+        if is_ka && data.len() != 5 && data.len() < 9 {
+            return; // neither a bare keep-alive nor one with a whole `forceSince`
+        }
+        let force_since = is_ka && read_u32(&keep_alive_head(data)[5..9]) > 0;
         if ts < newest || (force_since && ts == newest) || own_reply {
             return; // possible replay
         }
@@ -1334,6 +1340,15 @@ impl<A: UplinkHook> RoomMesh<A> {
             let _ = self.jobs.push_back(job);
         }
     }
+}
+
+/// A keep-alive's first 9 bytes (type, `forceSince`), zero-extended when the plaintext is
+/// shorter. The ACK hash covers all 9 bytes, and `forceSince` is read from `[5..9]`.
+pub(super) fn keep_alive_head(data: &[u8]) -> [u8; 9] {
+    let mut head = [0u8; 9];
+    let n = data.len().min(9);
+    head[..n].copy_from_slice(&data[..n]);
+    head
 }
 
 impl<A: UplinkHook> MeshHandler for RoomMesh<A> {

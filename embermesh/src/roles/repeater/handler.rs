@@ -572,7 +572,7 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
 
     // ---- login and requests ------------------------------------------------------------------
 
-    fn handle_login(
+    pub(super) fn handle_login(
         &mut self,
         ctx: &mut MeshCtx<'_>,
         p: &Packet,
@@ -581,6 +581,9 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
         data: &[u8],
         reply: &mut [u8; MAX_PACKET_PAYLOAD],
     ) -> usize {
+        if data.len() < 5 {
+            return 0; // a login is a timestamp and a password (or its NUL)
+        }
         let (sender_ts, text, is_flood) = (read_u32(data), &data[4..], p.is_route_flood());
         let now_rtc = ctx.rtc().now();
         let known = text.first() == Some(&0) && self.acl.get_client(&sender.pub_key).is_some();
@@ -872,7 +875,9 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
                 &(REQ_TYPE_GET_STATUS | REQ_TYPE_GET_TELEMETRY_DATA | REQ_TYPE_GET_OWNER_INFO),
             ) => true,
             Some(&REQ_TYPE_GET_ACCESS_LIST) => {
-                admin && payload.get(1) == Some(&0) && payload.get(2) == Some(&0)
+                admin
+                    && payload.get(1).is_none_or(|&b| b == 0)
+                    && payload.get(2).is_none_or(|&b| b == 0)
             }
             Some(&REQ_TYPE_GET_NEIGHBOURS) => payload.get(1) == Some(&0) && payload.len() >= 7,
             _ => false,
@@ -930,7 +935,10 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
                 4 + b.len()
             }
             REQ_TYPE_GET_ACCESS_LIST if admin => {
-                if payload.get(1) != Some(&0) || payload.get(2) != Some(&0) {
+                // Missing bytes are zero, as a v1 request's padding.
+                if payload.get(1).is_some_and(|&b| b != 0)
+                    || payload.get(2).is_some_and(|&b| b != 0)
+                {
                     return 0;
                 }
                 let mut ofs = 4;

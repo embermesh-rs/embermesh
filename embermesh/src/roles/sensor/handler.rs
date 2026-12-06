@@ -527,7 +527,7 @@ impl SensorMesh {
     /// padded buffers, an empty admin password never matches, no password is compared while the
     /// failed-login limit is spent, and a blank re-login at or below the mark is a replay.
     /// There is no guest access: only the admin password logs in.
-    fn handle_login(
+    pub(super) fn handle_login(
         &mut self,
         ctx: &mut MeshCtx<'_>,
         p: &Packet,
@@ -536,6 +536,9 @@ impl SensorMesh {
         data: &[u8],
         reply: &mut [u8; MAX_PACKET_PAYLOAD],
     ) -> usize {
+        if data.len() < 5 {
+            return 0; // a login is a timestamp and a password (or its NUL)
+        }
         let (sender_ts, text, is_flood) = (read_u32(data), &data[4..], p.is_route_flood());
         let now_rtc = ctx.rtc().now();
         if text.first() == Some(&0) {
