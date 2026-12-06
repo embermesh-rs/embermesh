@@ -276,17 +276,28 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
                 &FlashOpts::default(),
             )
         }
-        Chip::Nrf52840 => flash_uf2(root, &out_dir.join(format!("{stem}.uf2")), img.base, args),
+        Chip::Nrf52840 => {
+            let name = if args.dmg_test {
+                println!(
+                    "    BENCH IMAGE (dmg-test): it corrupts received frames; never flash it to a node in use"
+                );
+                format!("{stem}-dmg-test.uf2")
+            } else {
+                format!("{stem}.uf2")
+            };
+            flash_uf2(root, &out_dir.join(name), img.base, args)
+        }
     }
 }
 
 fn flash_uf2(root: &Path, uf2: &Path, base: u32, args: &FlashArgs) -> Result<()> {
     if !uf2.is_file() {
         return Err(Error::from(format!(
-            "{} not found; run `cargo xtask build {} {}` first",
+            "{} not found; run `cargo xtask build {} {}{}` first",
             uf2.display(),
             args.image.board,
-            args.image.role
+            args.image.role,
+            if args.dmg_test { " --dmg-test" } else { "" }
         )));
     }
     // The same check the build ran: right family, right base, nothing at or above the bond store.
@@ -386,6 +397,7 @@ mod tests {
             serial: serial.map(String::from),
             erase_data: false,
             backup: None,
+            dmg_test: false,
         };
         // Refused before the (missing) image is even looked for.
         let e = flash(
