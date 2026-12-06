@@ -466,6 +466,8 @@ fn wifi_cli(cx: &mut Cx<'_>, command: &[u8]) -> bool {
         strncpy(&mut cx.host.prefs_mut().wifi_pwd, arg);
         cx.fx.save |= SaveMask::PREFS;
         say!(cx, "> wifi.pwd updated (reboot to apply)");
+    } else if command == b"get wifi.pwd" && !cx.host.wifi_password_readable() {
+        say!(cx, crate::cli::WIFI_PWD_REFUSED);
     } else if command == b"get wifi.pwd" {
         cx.r.set_str(cx.base, "> ");
         let s = cx.host.prefs().wifi_pwd;

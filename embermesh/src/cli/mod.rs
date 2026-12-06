@@ -61,6 +61,11 @@ pub const REMOTE_REPLY_MAX: usize = 160;
 /// Reply size of a local command (`CLI_REPLY_SIZE` less the terminator).
 pub const LOCAL_REPLY_MAX: usize = 255;
 
+/// The companion's reply to `get wifi.pwd` from the app's CLI over TCP (WiFi), which has no
+/// authentication: the password is never sent there. An EmberMesh addition; over USB and
+/// Bluetooth the command answers as upstream.
+pub const WIFI_PWD_REFUSED: &str = "> Err - not available over WiFi";
+
 /// One command in flight.
 pub(crate) struct Cx<'a> {
     pub(crate) host: &'a mut dyn CliHost,

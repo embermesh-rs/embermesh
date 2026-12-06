@@ -344,11 +344,14 @@ pub enum Feature {
     EspnowBridge,
     /// The WisBlock environment sensors (`fw-nrf`, `env-sensors`: the RAK4631 images).
     EnvSensors,
+    /// The companion's WiFi station and TCP companion port next to BLE (`fw-esp`
+    /// `companion-wifi`; the XIAO ESP32-S3 companion).
+    CompanionWifi,
 }
 
 impl Feature {
-    /// The `fw-nrf` (or, for [`Feature::Wifi`], [`Feature::Ota`] and
-    /// [`Feature::EspnowBridge`], `fw-esp`) Cargo feature name.
+    /// The `fw-nrf` (or, for [`Feature::Wifi`], [`Feature::Ota`], [`Feature::EspnowBridge`] and
+    /// [`Feature::CompanionWifi`], `fw-esp`) Cargo feature name.
     pub const fn name(self) -> &'static str {
         match self {
             Feature::Qspi => "qspi",
@@ -362,6 +365,7 @@ impl Feature {
             Feature::Rs232Bridge => "rs232-bridge",
             Feature::EspnowBridge => "espnow-bridge",
             Feature::EnvSensors => "env-sensors",
+            Feature::CompanionWifi => "companion-wifi",
         }
     }
 }
@@ -445,8 +449,12 @@ const ESP_BASE: u32 = 0x10000;
 /// recovery and the fast-connection request merged since (about 33 KiB at "s" on their own
 /// branch): measured 1179 KiB with opt-level "z", against 1197 KiB without it. Raised from 1184
 /// to 1186 KiB for MeshCore 1.19 (the UTF-8 text rule, `ble.name`, `gps once|firstfix|fix_stats`
-/// and the other companion CLI forms): measured 1184.5 KiB (1,212,880 bytes).
-const ESP_COMPANION_TARGET: u32 = 1186;
+/// and the other companion CLI forms): measured 1184.5 KiB (1,212,880 bytes). Raised from 1186
+/// to 1228 KiB for the companion's WiFi (feature `companion-wifi`), which belongs in the normal
+/// companion image rather than a separate one: the station loop, the DHCP client, esp-radio's
+/// BLE/WiFi coexistence, the PSRAM driver and the TCP companion port (no TLS). Measured 1226.5 KiB
+/// (1,255,952 bytes) with MeshCore 1.19.
+const ESP_COMPANION_TARGET: u32 = 1228;
 /// Warn target (KiB) of the ESP32-S3 repeater and room server (no uplink): 825 to 827 KiB with
 /// WiFi OTA (the target dates from 866 to 868 KiB). The WiFi driver blobs and the TCP/IP stack add
 /// about 380 KiB, the OTA slot writer, the package and image-key checks and the hotspot's session
@@ -840,7 +848,7 @@ pub const IMAGES: [Image; 65] = [
         XiaoEsp32s3,
         Companion,
         "xiao_esp32s3_companion",
-        &[Feature::Ota],
+        &[Feature::Ota, Feature::CompanionWifi],
         ESP_BASE,
         ESP_COMPANION_TARGET,
     ),
@@ -1137,6 +1145,7 @@ mod tests {
                                 | Feature::Ota
                                 | Feature::Rs232Bridge
                                 | Feature::EspnowBridge
+                                | Feature::CompanionWifi
                         ),
                         "{} has {f}",
                         i.bin
@@ -1191,6 +1200,13 @@ mod tests {
                             | Role::RoomServer
                             | Role::RepeaterBridgeRs232
                     ),
+                "{}",
+                i.bin
+            );
+            // The companion's WiFi exactly on the ESP32-S3 companion (only the XIAO has one).
+            assert_eq!(
+                i.features.contains(&Feature::CompanionWifi),
+                i.chip == Chip::Esp32s3 && i.role == Role::Companion,
                 "{}",
                 i.bin
             );
@@ -1361,7 +1377,8 @@ mod tests {
             let want: &[Feature] = match i.role {
                 // The station images: the upload page runs on the station, no hotspot.
                 Role::Observer | Role::RepeaterUplink | Role::RoomServerUplink => &[Feature::Wifi],
-                Role::Companion | Role::Repeater | Role::RoomServer => &[Feature::Ota],
+                Role::Companion => &[Feature::Ota, Feature::CompanionWifi],
+                Role::Repeater | Role::RoomServer => &[Feature::Ota],
                 Role::RepeaterBridgeRs232 => &[Feature::Ota, Feature::Rs232Bridge],
                 Role::RepeaterBridgeEspnow => &[Feature::EspnowBridge],
                 _ => &[],
@@ -1527,6 +1544,7 @@ mod tests {
             Some(Role::RoomServerUplink)
         );
         assert_eq!(Feature::Wifi.name(), "wifi");
+        assert_eq!(Feature::CompanionWifi.name(), "companion-wifi");
         assert_eq!(Role::parse("nope"), None);
     }
 

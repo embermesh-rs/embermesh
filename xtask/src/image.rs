@@ -1113,7 +1113,7 @@ mod tests {
     fn esp_features_and_partition_tables() {
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::Companion, false, false),
-            "esp32s3,ota-ap,quiet-logs"
+            "esp32s3,ota-ap,companion-wifi,quiet-logs"
         );
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::Repeater, false, false),

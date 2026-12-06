@@ -15,8 +15,10 @@
 //! from here on), (4) the entropy source and its confirmation, (5) the stores, (6) the radio, (7)
 //! the retained wall clock, (8) the role boot, (9) the radio service on its interrupt executor,
 //! (10) BLE (companion), the OTA hotspot (companion, repeater, room server in their OTA mode,
-//! feature `ota-ap`) or the broker uplink on its own thread (observer; repeater and room server
-//! with `uplink.enable on`; feature `wifi`; see [`net_wanted`]), (11) the board task (takes the
+//! feature `ota-ap`), the companion's WiFi station and TCP port after BLE (feature
+//! `companion-wifi`, see [`net::wifi::companion_station_wanted`]) or the broker uplink on its
+//! own thread (observer; repeater and room server with `uplink.enable on`; feature `wifi`; see
+//! [`net_wanted`]), (11) the board task (takes the
 //! watchdog over, gated on the mesh loop; healthy-run mark) and the LED task, (12) the mesh loop.
 //!
 //! # OTA mode
@@ -26,8 +28,9 @@
 //! the request is taken at boot) skips BLE and starts the access point, its DHCP server and the
 //! upload page instead (`net::softap`, `net::ota_http`); the mesh runs as usual. It ends with a
 //! reboot to normal operation: after a good upload (into the new image), on `stop ota`, or after
-//! `net::ota_http::IDLE_WINDOW_S` without activity. BLE and WiFi are linked into one image but
-//! never run together (no coexistence). The uplink images (repeater and room server with
+//! `net::ota_http::IDLE_WINDOW_S` without activity. The hotspot never runs next to BLE; the
+//! companion's WiFi station (feature `companion-wifi`) does, through esp-radio's coexistence,
+//! and is off in the OTA mode. The uplink images (repeater and room server with
 //! `wifi`) have no hotspot and no OTA mode: `start ota` opens the upload page on their WiFi
 //! station, as on the observer.
 
@@ -74,6 +77,20 @@ compile_error!(
 #[cfg(all(feature = "espnow-bridge", feature = "wifi-station"))]
 compile_error!(
     "feature `espnow-bridge` does not go with `wifi`: the station's access point would set the channel"
+);
+// The companion's WiFi has its own station: not with the uplink's (`wifi`, which `coex-spike`
+// includes) or a bridge.
+#[cfg(all(
+    feature = "companion-wifi",
+    any(
+        feature = "wifi-station",
+        feature = "coex-spike",
+        feature = "rs232-bridge",
+        feature = "espnow-bridge"
+    )
+))]
+compile_error!(
+    "feature `companion-wifi` does not go with `wifi`, `coex-spike`, `rs232-bridge` or `espnow-bridge`"
 );
 
 use em_app::ble::{BleParams, BleShared, ble_params};
@@ -305,6 +322,28 @@ impl UplinkGlue for RoomServerRoleT {
 pub static LOG: LogRing = LogRing::new();
 /// BLE state shared with the mesh task (companion).
 pub static BLE: BleShared = BleShared::new();
+/// The TCP companion port's state shared with the mesh task (companion, feature
+/// `companion-wifi`).
+#[cfg(feature = "companion-wifi")]
+pub static TCP: em_app::link::TcpShared = em_app::link::TcpShared::new();
+
+/// The companion's links: USB and BLE, plus the TCP port with feature `companion-wifi`. Every
+/// reply goes to every connected link.
+#[cfg(not(feature = "companion-wifi"))]
+pub type CompanionLinkT = MultiLink<UsbLink, BleLink>;
+/// The companion's links: USB and BLE, plus the TCP port with feature `companion-wifi`. Every
+/// reply goes to every connected link.
+#[cfg(feature = "companion-wifi")]
+pub type CompanionLinkT = MultiLink<MultiLink<UsbLink, BleLink>, em_app::link::TcpLink>;
+
+/// The companion's link of [`firmware!`] (see [`CompanionLinkT`]).
+#[doc(hidden)]
+pub fn companion_link() -> CompanionLinkT {
+    let link = MultiLink::new(UsbLink(&USB), BleLink(&BLE));
+    #[cfg(feature = "companion-wifi")]
+    let link = MultiLink::new(link, em_app::link::TcpLink(&TCP));
+    link
+}
 /// The hardware entropy source in its cell.
 pub(crate) static RNG: RngCell<EspEntropy> = RngCell::new();
 
@@ -316,8 +355,8 @@ pub mod reexport {
     pub use esp_hal;
     pub use esp_rtos;
     pub use static_cell::{ConstStaticCell, StaticCell};
-    // coex-spike: the role goes to the heap (the PSRAM).
-    #[cfg(feature = "coex-spike")]
+    // coex-spike and companion-wifi: the role goes to the heap (the PSRAM).
+    #[cfg(any(feature = "coex-spike", feature = "companion-wifi"))]
     pub extern crate alloc;
 }
 
@@ -786,6 +825,8 @@ fn cli_caps(kind: RoleKind, spec: &BoardSpec) -> CliCaps {
         hb_led: spec.hb_led,
         battery_full_mv: spec.battery_full_mv,
         build: build_defaults(spec),
+        // `wifi.*` on the companion of an image with its WiFi.
+        companion_wifi: cfg!(feature = "companion-wifi") && kind == RoleKind::Companion,
         ..CliCaps::repeater()
     }
 }
@@ -1090,6 +1131,24 @@ where
         }
         other => other,
     };
+    // (10) The companion's WiFi station and TCP port, after BLE (the coexistence wants BLE up
+    // first), with `wifi.enabled` on and an SSID set; never in the OTA mode, which took the WiFi
+    // above. A failure leaves the companion on BLE and USB.
+    #[cfg(feature = "companion-wifi")]
+    let wifi = match wifi {
+        Some(w) if Ro::KIND == RoleKind::Companion => {
+            let p = driver.role().prefs();
+            if net::wifi::companion_station_wanted(p.wifi_enabled, &p.wifi_ssid, ota_mode) {
+                start_companion_wifi(spawner, w, p);
+                feed(&mut dog);
+                None
+            } else {
+                info!("wifi: station off (wifi.enabled 0 or no SSID)");
+                Some(w)
+            }
+        }
+        other => other,
+    };
     // coex-spike: `coex-spike-sta-ota` has no hotspot, so no OTA mode (`ota_mode` is false).
     // (10) The broker uplink, on its own thread: on the observer always, on the repeater and
     // room server when `uplink.enable` is on (read at boot, applied at the next reboot), and on
@@ -1158,6 +1217,35 @@ fn start_ble(
             error!("BLE start failed: {e:?}; BLE is off");
             None
         }
+    }
+}
+
+/// Starts the companion's WiFi station and TCP port (see [`net::tcp_companion::start`]) with
+/// the `wifi.ssid` and `wifi.pwd` of `prefs`. Logs the outcome; BLE and USB carry on either way.
+#[cfg(feature = "companion-wifi")]
+fn start_companion_wifi(
+    spawner: Spawner,
+    wifi: esp_hal::peripherals::WIFI<'static>,
+    prefs: &NodePrefs,
+) {
+    use meshcore::rng::Rng as _;
+    // The stack's TCP sequence numbers and ports.
+    let mut seed = [0u8; 8];
+    RNG.rng().fill_bytes(&mut seed);
+    match net::tcp_companion::start(
+        spawner,
+        wifi,
+        &TCP,
+        &prefs.wifi_ssid,
+        &prefs.wifi_pwd,
+        u64::from_le_bytes(seed),
+    ) {
+        Ok(()) => info!(
+            "wifi: started, heap {} bytes free ({} internal)",
+            esp_alloc::HEAP.free(),
+            esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into())
+        ),
+        Err(e) => error!("wifi: {e}; the companion stays on BLE and USB"),
     }
 }
 
@@ -1288,17 +1376,24 @@ macro_rules! firmware {
             $crate::CompanionRoleT,
             <$crate::CompanionRoleT>::blank($crate::PortRadio),
             $crate::RoleKind::Companion,
-            $crate::MultiLink::new($crate::UsbLink(&$crate::USB), $crate::BleLink(&$crate::BLE)),
+            $crate::companion_link(),
             // BLE controller allocations come from the heap: 72 KiB on top of the reclaimed
             // RAM (35.8 KB in use with BLE up on hardware). With `ota` the WiFi driver's static
             // buffers are linked in as well and leave room for 16 KiB only: 80 KiB in all
-            // (49 KB free with BLE up, 33 KB with the hotspot up, measured; BLE and WiFi never
-            // run together).
+            // (49 KB free with BLE up, 33 KB with the hotspot up, measured; the hotspot never
+            // runs next to BLE). With `companion-wifi` the role moves to the PSRAM, which frees
+            // the internal RAM for BLE and the WiFi station together: 80 KiB more, as the
+            // coexistence trial ran.
             {
                 #[cfg(not(feature = "ota"))]
                 $crate::reexport::esp_alloc::heap_allocator!(size: 72 * 1024);
-                #[cfg(all(feature = "ota", not(feature = "coex-spike")))]
+                #[cfg(all(
+                    feature = "ota",
+                    not(any(feature = "coex-spike", feature = "companion-wifi"))
+                ))]
                 $crate::reexport::esp_alloc::heap_allocator!(size: 16 * 1024);
+                #[cfg(feature = "companion-wifi")]
+                $crate::reexport::esp_alloc::heap_allocator!(size: 80 * 1024);
                 // coex-spike: the role on the PSRAM leaves room for BLE and WiFi together.
                 #[cfg(feature = "coex-spike")]
                 $crate::reexport::esp_alloc::heap_allocator!(
@@ -1390,8 +1485,9 @@ macro_rules! __firmware {
     ($board:ty, $role:ty, $blank:expr, $kind:expr, $link:expr, $extra_heap:block) => {
         $crate::reexport::esp_bootloader_esp_idf::esp_app_desc!();
 
-        // coex-spike: the role is built on the heap (the PSRAM) instead, see below.
-        #[cfg(not(feature = "coex-spike"))]
+        // coex-spike and companion-wifi: the role is built on the heap (the PSRAM) instead, see
+        // below.
+        #[cfg(not(any(feature = "coex-spike", feature = "companion-wifi")))]
         static ROLE: $crate::reexport::ConstStaticCell<$crate::Driver<$role>> =
             $crate::reexport::ConstStaticCell::new($crate::Driver::new($blank));
 
@@ -1417,12 +1513,14 @@ macro_rules! __firmware {
                 );
                 $extra_heap;
             });
-            #[cfg(not(feature = "coex-spike"))]
+            #[cfg(not(any(feature = "coex-spike", feature = "companion-wifi")))]
             let role = ROLE.take();
-            // coex-spike: internal RAM cannot hold the role next to BLE, WiFi and the uplink's
-            // statics, so it is built in place on the heap, whose first region is the PSRAM
-            // (`early_init`). Without PSRAM the allocation fails and the boot panics.
-            #[cfg(feature = "coex-spike")]
+            // coex-spike and companion-wifi: internal RAM cannot hold the role next to BLE and
+            // WiFi, so it is built in place on the heap, whose first region is the PSRAM
+            // (`early_init`). Without PSRAM the allocation fails and the boot panics (the fault
+            // console after repeated panics). The feature is only built into the companion
+            // image; any other binary built with it does the same.
+            #[cfg(any(feature = "coex-spike", feature = "companion-wifi"))]
             let role = {
                 use $crate::reexport::alloc::boxed::Box;
                 const BLANK: $crate::Driver<$role> = $crate::Driver::new($blank);

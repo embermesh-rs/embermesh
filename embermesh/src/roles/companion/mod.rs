@@ -56,7 +56,7 @@ use crate::datastore::{
 use crate::effects::{BlobKey, Effects, ModemConfig, RadioChange, SaveMask};
 use crate::ext::power_policy::{BatterySample, PowerConfig, PowerPolicy};
 use crate::ext::timesync::MeshTimeSync;
-use crate::link::CompanionLink;
+use crate::link::{CompanionLink, LinkTrust};
 use crate::policy::ZcPolicy;
 use crate::prefs::NodePrefs;
 use crate::role::{
@@ -189,6 +189,10 @@ pub struct CompanionRole<
     /// gated.
     key_export: bool,
     key_import: bool,
+    /// The frame being handled came over an untrusted link (TCP, no authentication): the
+    /// private key export and import and `get wifi.pwd` are refused for it, whatever the
+    /// switches above say. Set only while that frame is handled.
+    rx_untrusted: bool,
     /// A new identity (key import, `set prv.key`) waiting for [`SaveMask::IDENTITY`].
     staged_identity: Option<LocalIdentity>,
     console: CliConsole<COMPANION_LINE_BUF_SIZE>,
@@ -326,6 +330,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             sign: SignState::new(),
             key_export: false,
             key_import: false,
+            rx_untrusted: false,
             staged_identity: None,
             console: CliConsole::new(),
             wake: None,
@@ -569,6 +574,8 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             return reply;
         }
         let gated = source != CliSource::Console;
+        // The app's CLI over an untrusted link (TCP) never reaches the key or the WiFi password.
+        let untrusted = source == CliSource::App && self.rx_untrusted;
         let (cfx, host_save) = {
             let mut host = cli_host::Host {
                 mesh: &mut self.mesh,
@@ -578,8 +585,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 caps: self.caps.get(),
                 staged: &mut self.staged_identity,
                 save: SaveMask::NONE,
-                key_export: !gated || self.key_export,
-                key_import: !gated || self.key_import,
+                key_export: !gated || (self.key_export && !untrusted),
+                key_import: !gated || (self.key_import && !untrusted),
+                wifi_pwd_readable: !untrusted,
                 to_console: !gated,
                 vc: &mut self.vc,
             };
@@ -1617,12 +1625,14 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
         // Commands; none is read while an earlier reply still waits for the link or a share
         // or export still waits for its advert (replies stay in command order).
         while self.h().out.is_empty() && self.h().blob_io.op() == BlobOp::None {
-            let Some(mut f) = sys.link.try_recv() else {
+            let Some((mut f, trust)) = sys.link.try_recv_with_trust() else {
                 break;
             };
+            self.rx_untrusted = trust == LinkTrust::Untrusted;
             if !f.is_empty() && !self.handle_frame(&f, sys, &mut fx) {
                 self.h().err(meshcore::companion::ERR_CODE_UNSUPPORTED_CMD);
             }
+            self.rx_untrusted = false;
             f.zeroize();
             self.flush(&mut *sys.link);
         }

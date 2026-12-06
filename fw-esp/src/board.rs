@@ -362,6 +362,22 @@ impl Board for EspBoard {
         STORAGE.lock(Cell::get)
     }
 
+    /// The companion's WiFi station has a lease (feature `companion-wifi`; `get wifi.status`).
+    #[cfg(feature = "companion-wifi")]
+    fn wifi_connected(&self) -> bool {
+        crate::net::link_ready()
+    }
+
+    /// The companion's WiFi station address as `a.b.c.d` (feature `companion-wifi`;
+    /// `get wifi.ip`).
+    #[cfg(feature = "companion-wifi")]
+    fn wifi_ip(&self, out: &mut dyn core::fmt::Write) -> bool {
+        match crate::net::sta_addr() {
+            Some([a, b, c, d]) => write!(out, "{a}.{b}.{c}.{d}").is_ok(),
+            None => false,
+        }
+    }
+
     /// The access point roles reboot into the OTA mode (`WifiStarted` with the hotspot's
     /// address, and its one-session WPA2 key when `ota.ap` is `password`); in that mode
     /// `start ota` says it is already active (it does not extend the mode's time limit). The
