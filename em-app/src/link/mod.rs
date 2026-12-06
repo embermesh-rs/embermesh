@@ -1,7 +1,8 @@
-//! Companion links: USB serial, BLE, and their fan-out.
+//! Companion links: USB serial, BLE, TCP, and their fan-out.
 
 #[cfg(feature = "serial")]
 pub mod serial;
+pub mod tcp;
 pub mod usb;
 pub mod usb_demux;
 
@@ -9,10 +10,69 @@ use embermesh::link::{CompanionLink, Frame, LinkBusy, LinkEvent};
 
 #[cfg(feature = "serial")]
 pub use serial::serial_run;
+pub use tcp::{TcpLink, TcpShared};
 #[cfg(feature = "usb")]
 pub use usb::usb_run;
 pub use usb::{USB, UsbCfg, UsbConsole, UsbLink, UsbShared, UsbSink, log_routed};
 pub use usb_demux::{DemuxSink, UsbDemux, UsbMode};
+
+/// Which transport a received frame came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkKind {
+    /// USB serial.
+    Usb,
+    /// Bluetooth LE.
+    Ble,
+    /// TCP over WiFi (no authentication: the companion refuses key export/import there).
+    Tcp,
+}
+
+/// A [`CompanionLink`] that can say which transport a received frame came from. (A separate
+/// trait, so the core `CompanionLink` is unchanged.)
+pub trait TaggedLink: CompanionLink {
+    /// Like [`CompanionLink::try_recv`], with the transport the frame arrived on.
+    fn try_recv_tagged(&mut self) -> Option<(Frame, LinkKind)>;
+}
+
+impl TaggedLink for UsbLink {
+    fn try_recv_tagged(&mut self) -> Option<(Frame, LinkKind)> {
+        self.try_recv().map(|f| (f, LinkKind::Usb))
+    }
+}
+
+impl TaggedLink for crate::ble::BleLink {
+    fn try_recv_tagged(&mut self) -> Option<(Frame, LinkKind)> {
+        self.try_recv().map(|f| (f, LinkKind::Ble))
+    }
+}
+
+impl<A: TaggedLink, B: TaggedLink> MultiLink<A, B> {
+    /// [`CompanionLink::try_recv`] with the source: same alternation, and the tag of the leaf
+    /// link that produced the frame (nested `MultiLink`s pass it through). Use this instead of
+    /// `try_recv`, not as well as it: both consume frames.
+    pub fn try_recv_tagged(&mut self) -> Option<(Frame, LinkKind)> {
+        let first_b = self.b_first;
+        let got = if first_b {
+            self.b
+                .try_recv_tagged()
+                .or_else(|| self.a.try_recv_tagged())
+        } else {
+            self.a
+                .try_recv_tagged()
+                .or_else(|| self.b.try_recv_tagged())
+        };
+        if got.is_some() {
+            self.b_first = !first_b;
+        }
+        got
+    }
+}
+
+impl<A: TaggedLink, B: TaggedLink> TaggedLink for MultiLink<A, B> {
+    fn try_recv_tagged(&mut self) -> Option<(Frame, LinkKind)> {
+        MultiLink::try_recv_tagged(self)
+    }
+}
 
 /// Fans one companion out to two links (`MultiSerialInterface` semantics): connected if either
 /// is; busy if any connected link is busy; a send goes to every connected link or to none; receive
@@ -132,6 +192,14 @@ mod tests {
         rx: VecDeque<Frame>,
         ev: VecDeque<LinkEvent>,
         synced: u32,
+        kind: Option<LinkKind>,
+    }
+
+    impl TaggedLink for Fake {
+        fn try_recv_tagged(&mut self) -> Option<(Frame, LinkKind)> {
+            let kind = self.kind.unwrap_or(LinkKind::Usb);
+            self.rx.pop_front().map(|f| (f, kind))
+        }
     }
 
     impl CompanionLink for Fake {
@@ -290,5 +358,41 @@ mod tests {
             .extend([LinkEvent::Connected, LinkEvent::Disconnected]);
         assert_eq!(m.take_event(), None);
         assert!(m.a.ev.is_empty());
+    }
+
+    #[test]
+    fn tagged_receive_alternates_like_receive_and_names_the_source() {
+        let mut m = multi();
+        m.a.kind = Some(LinkKind::Usb);
+        m.b.kind = Some(LinkKind::Ble);
+        m.a.rx.extend([fr(1), fr(2)]);
+        m.b.rx.extend([fr(10)]);
+        let got: Vec<(u8, LinkKind)> = core::iter::from_fn(|| m.try_recv_tagged())
+            .map(|(f, k)| (f[0], k))
+            .collect();
+        assert_eq!(
+            got,
+            [(1, LinkKind::Usb), (10, LinkKind::Ble), (2, LinkKind::Usb)]
+        );
+        assert_eq!(m.try_recv_tagged(), None);
+    }
+
+    #[test]
+    fn nested_tagging_passes_the_leaf_kind_through() {
+        let mut m = MultiLink::new(multi(), multi());
+        m.a.a.kind = Some(LinkKind::Usb);
+        m.a.b.kind = Some(LinkKind::Ble);
+        m.b.a.kind = Some(LinkKind::Tcp);
+        m.a.a.rx.push_back(fr(1));
+        m.a.b.rx.push_back(fr(2));
+        m.b.a.rx.push_back(fr(3));
+        let mut got: Vec<(u8, LinkKind)> = core::iter::from_fn(|| m.try_recv_tagged())
+            .map(|(f, k)| (f[0], k))
+            .collect();
+        got.sort_by_key(|g| g.0);
+        assert_eq!(
+            got,
+            [(1, LinkKind::Usb), (2, LinkKind::Ble), (3, LinkKind::Tcp)]
+        );
     }
 }
