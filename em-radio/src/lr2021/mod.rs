@@ -35,6 +35,7 @@ use crate::chip::LoRaChip;
 use crate::timing::cad_timeout_ms;
 use crate::types::{
     CadParams, CadTx, ChipCaps, ChipInfo, Irq, LoraChipKind, LoraHwCaps, ModemConfig, RxMeta,
+    RxRead,
 };
 use regs::*;
 pub use tables::{
@@ -704,6 +705,94 @@ where
         }
         Ok(())
     }
+
+    /// The body of `read_rx` and `read_rx_any`. With `damaged` false a payload CRC error is an
+    /// error; with it true a frame with a payload CRC error and a valid header is read and
+    /// returned as damaged. The RX FIFO is cleared on every error after RX_DONE and after a
+    /// damaged read, so the next frame reads aligned.
+    async fn read_rx_inner(
+        &mut self,
+        buf: &mut [u8; 255],
+        damaged: bool,
+    ) -> Result<RxRead, Error<SPI::Error>> {
+        self.ensure_configured()?;
+        let irq = core::mem::take(&mut self.last_irq);
+        if !irq.contains(Irq::RX_DONE) {
+            return Err(Error::NoFrame);
+        }
+        let read = self.read_fifo_frame(buf, irq, damaged).await;
+        if !matches!(read, Ok(RxRead::Clean(_))) {
+            let cleared = self.command(CLEAR_RX_FIFO, &[]).await;
+            // A failed clear does not hide the reason the frame was rejected, but it does fail a
+            // damaged frame, which is then not delivered.
+            if read.is_ok() {
+                cleared?;
+            }
+        }
+        read
+    }
+
+    /// Reads the announced frame; the caller clears the FIFO on anything but a clean frame.
+    async fn read_fifo_frame(
+        &mut self,
+        buf: &mut [u8; 255],
+        irq: Irq,
+        damaged: bool,
+    ) -> Result<RxRead, Error<SPI::Error>> {
+        let crc_err = irq.contains(Irq::CRC_ERR);
+        if crc_err && !(damaged && !irq.contains(Irq::HEADER_ERR)) {
+            return Err(Error::Crc);
+        }
+        if irq.contains(Irq::HEADER_ERR) {
+            return Err(Error::Header);
+        }
+        let len16 = self.read_u16(GET_RX_PACKET_LENGTH).await?;
+        let len = match u8::try_from(len16) {
+            Ok(n) if n > 0 => n,
+            _ => return Err(Error::InvalidFrameLength(len16)),
+        };
+        let mut st = [0u8; 9];
+        self.read(GET_LORA_PACKET_STATUS, &[], &mut st).await?;
+        if st[0] & (1 << 4) == 0 {
+            return Err(if crc_err {
+                Error::Crc
+            } else {
+                Error::HeaderWithoutCrc
+            });
+        }
+        let frame = &mut buf[..usize::from(len)];
+        frame.fill(0);
+        self.ready().await?;
+        self.spi
+            .transaction(&mut [
+                Operation::Write(&READ_RX_FIFO.to_be_bytes()),
+                Operation::TransferInPlace(frame),
+            ])
+            .await
+            .map_err(Error::Spi)?;
+
+        let snr_raw = i8::from_be_bytes([st[2]]);
+        let rssi_pkt = -i16::from(st[3]);
+        let rssi_signal = -i16::from(st[4]);
+        let snr_db = (i16::from(snr_raw) + 2) >> 2;
+        let rssi_dbm = if snr_db < 0 && rssi_signal > rssi_pkt {
+            rssi_signal
+        } else {
+            rssi_pkt
+        };
+        let off = tables::freq_offset_hz([st[6], st[7], st[8]]);
+        self.freq_offset_hz = (off.abs() <= FREQ_OFFSET_SANE_HZ).then_some(off);
+        let meta = RxMeta {
+            len,
+            snr_q4: snr_raw,
+            rssi_dbm,
+        };
+        Ok(if crc_err {
+            RxRead::Damaged(meta)
+        } else {
+            RxRead::Clean(meta)
+        })
+    }
 }
 
 impl<SPI, BUSY, IRQ, RST, D> LoRaChip for Lr2021<SPI, BUSY, IRQ, RST, D>
@@ -894,57 +983,16 @@ where
     /// and the RX FIFO dropped. Packet RSSI, or the signal RSSI when the SNR
     /// is negative and the signal reads stronger.
     async fn read_rx(&mut self, buf: &mut [u8; 255]) -> Result<RxMeta, Self::Error> {
-        self.ensure_configured()?;
-        let irq = core::mem::take(&mut self.last_irq);
-        if !irq.contains(Irq::RX_DONE) {
-            return Err(Error::NoFrame);
+        match self.read_rx_inner(buf, false).await? {
+            RxRead::Clean(m) | RxRead::Damaged(m) => Ok(m),
         }
-        if irq.intersects(Irq::CRC_ERR | Irq::HEADER_ERR) {
-            self.command(CLEAR_RX_FIFO, &[]).await?;
-            return Err(if irq.contains(Irq::CRC_ERR) {
-                Error::Crc
-            } else {
-                Error::Header
-            });
-        }
-        let len16 = self.read_u16(GET_RX_PACKET_LENGTH).await?;
-        let len = match u8::try_from(len16) {
-            Ok(n) if n > 0 => n,
-            _ => return Err(Error::InvalidFrameLength(len16)),
-        };
-        let mut st = [0u8; 9];
-        self.read(GET_LORA_PACKET_STATUS, &[], &mut st).await?;
-        if st[0] & (1 << 4) == 0 {
-            self.command(CLEAR_RX_FIFO, &[]).await?;
-            return Err(Error::HeaderWithoutCrc);
-        }
-        let frame = &mut buf[..usize::from(len)];
-        frame.fill(0);
-        self.ready().await?;
-        self.spi
-            .transaction(&mut [
-                Operation::Write(&READ_RX_FIFO.to_be_bytes()),
-                Operation::TransferInPlace(frame),
-            ])
-            .await
-            .map_err(Error::Spi)?;
+    }
 
-        let snr_raw = i8::from_be_bytes([st[2]]);
-        let rssi_pkt = -i16::from(st[3]);
-        let rssi_signal = -i16::from(st[4]);
-        let snr_db = (i16::from(snr_raw) + 2) >> 2;
-        let rssi_dbm = if snr_db < 0 && rssi_signal > rssi_pkt {
-            rssi_signal
-        } else {
-            rssi_pkt
-        };
-        let off = tables::freq_offset_hz([st[6], st[7], st[8]]);
-        self.freq_offset_hz = (off.abs() <= FREQ_OFFSET_SANE_HZ).then_some(off);
-        Ok(RxMeta {
-            len,
-            snr_q4: snr_raw,
-            rssi_dbm,
-        })
+    /// As `read_rx`, but a frame with a payload CRC error and a valid header is read out of the
+    /// FIFO and returned as damaged. The FIFO content after a CRC error is not verified on
+    /// silicon yet.
+    async fn read_rx_any(&mut self, buf: &mut [u8; 255]) -> Result<RxRead, Self::Error> {
+        self.read_rx_inner(buf, true).await
     }
 
     /// Port of `lr20xx_lora_cad` / `lr20xx_do_cad` (CAD only, exit to

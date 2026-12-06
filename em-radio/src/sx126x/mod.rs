@@ -27,7 +27,7 @@ use crate::chip::LoRaChip;
 use crate::timing::{cad_timeout_ms, ldro_enabled, ms_to_steps24, tx_timeout_ms};
 use crate::types::{
     CadParams, CadProbe, ChipCaps, ChipInfo, DcWindow, Irq, LoraChipKind, LoraHwCaps, ModemConfig,
-    RxMeta,
+    RxMeta, RxRead,
 };
 use regs::*;
 pub use tables::{
@@ -388,6 +388,62 @@ where
             .transaction(&mut [Operation::Write(&[op, 0x00]), Operation::Read(out)])
             .await
             .map_err(Error::Spi)
+    }
+
+    /// The body of `read_rx` and `read_rx_any`. With `damaged` false a payload CRC error is an
+    /// error; with it true the frame is read when the header was valid, announced a payload CRC
+    /// and the length is non-zero.
+    async fn read_rx_inner(
+        &mut self,
+        buf: &mut [u8; 255],
+        damaged: bool,
+    ) -> Result<RxRead, Error<SPI::Error>> {
+        self.ensure_configured()?;
+        self.dc_wake(false).await?;
+        let irq = core::mem::take(&mut self.last_irq);
+        if !irq.contains(Irq::RX_DONE) {
+            return Err(Error::NoFrame);
+        }
+        let [len, offset] = self.read_checked::<2>(GET_RX_BUFFER_STATUS, false).await?;
+        let ps = self.read_checked::<3>(GET_PACKET_STATUS, len != 0).await?;
+        if len != 0 && ps[0] == 0 {
+            self.rssi_zero = self.rssi_zero.wrapping_add(1);
+        }
+        let crc_err = irq.contains(Irq::CRC_ERR);
+        if crc_err && !(damaged && irq.contains(Irq::HEADER_VALID) && len != 0) {
+            return Err(Error::Crc);
+        }
+        if irq.contains(Irq::HEADER_ERR) && !irq.contains(Irq::HEADER_VALID) {
+            return Err(Error::Header);
+        }
+        if len == 0 {
+            return Err(Error::EmptyFrame);
+        }
+        if self.read_register(REG_LORA_RX_HEADER_CRC).await? & LORA_RX_HEADER_CRC_ON == 0 {
+            return Err(if crc_err {
+                Error::Crc
+            } else {
+                Error::HeaderWithoutCrc
+            });
+        }
+        self.wait_busy().await?;
+        self.spi
+            .transaction(&mut [
+                Operation::Write(&[READ_BUFFER, offset, 0x00]),
+                Operation::Read(&mut buf[..usize::from(len)]),
+            ])
+            .await
+            .map_err(Error::Spi)?;
+        let meta = RxMeta {
+            len,
+            snr_q4: i8::from_be_bytes([ps[1]]),
+            rssi_dbm: -(i16::from(ps[0]) / 2),
+        };
+        Ok(if crc_err {
+            RxRead::Damaged(meta)
+        } else {
+            RxRead::Clean(meta)
+        })
     }
 
     /// `read_command` that also checks the status byte clocked out with the NOP: a read that
@@ -1054,42 +1110,16 @@ where
     }
 
     async fn read_rx(&mut self, buf: &mut [u8; 255]) -> Result<RxMeta, Self::Error> {
-        self.ensure_configured()?;
-        self.dc_wake(false).await?;
-        let irq = core::mem::take(&mut self.last_irq);
-        if !irq.contains(Irq::RX_DONE) {
-            return Err(Error::NoFrame);
+        match self.read_rx_inner(buf, false).await? {
+            RxRead::Clean(m) | RxRead::Damaged(m) => Ok(m),
         }
-        let [len, offset] = self.read_checked::<2>(GET_RX_BUFFER_STATUS, false).await?;
-        let ps = self.read_checked::<3>(GET_PACKET_STATUS, len != 0).await?;
-        if len != 0 && ps[0] == 0 {
-            self.rssi_zero = self.rssi_zero.wrapping_add(1);
-        }
-        if irq.contains(Irq::CRC_ERR) {
-            return Err(Error::Crc);
-        }
-        if irq.contains(Irq::HEADER_ERR) && !irq.contains(Irq::HEADER_VALID) {
-            return Err(Error::Header);
-        }
-        if len == 0 {
-            return Err(Error::EmptyFrame);
-        }
-        if self.read_register(REG_LORA_RX_HEADER_CRC).await? & LORA_RX_HEADER_CRC_ON == 0 {
-            return Err(Error::HeaderWithoutCrc);
-        }
-        self.wait_busy().await?;
-        self.spi
-            .transaction(&mut [
-                Operation::Write(&[READ_BUFFER, offset, 0x00]),
-                Operation::Read(&mut buf[..usize::from(len)]),
-            ])
-            .await
-            .map_err(Error::Spi)?;
-        Ok(RxMeta {
-            len,
-            snr_q4: i8::from_be_bytes([ps[1]]),
-            rssi_dbm: -(i16::from(ps[0]) / 2),
-        })
+    }
+
+    /// As `read_rx`, but a frame whose header was valid and announced a payload CRC, and whose
+    /// payload CRC failed, is read out and returned as damaged. The chip leaves the received
+    /// bytes in its buffer after a CRC mismatch.
+    async fn read_rx_any(&mut self, buf: &mut [u8; 255]) -> Result<RxRead, Self::Error> {
+        self.read_rx_inner(buf, true).await
     }
 
     fn rx_diag(&self) -> (u32, u32) {

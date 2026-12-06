@@ -970,6 +970,87 @@ fn read_rx_rejections() {
     assert_eq!(block_on(d.read_rx(&mut buf)), Err(Error::NoFrame));
 }
 
+/// Arms a frame and reads it with `read_rx_any`; the frame bytes land in `buf`.
+fn read_any(
+    irq: u16,
+    len: u8,
+    crc_reg: u8,
+) -> (Shared, Result<RxRead, Error<Infallible>>, [u8; 255]) {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    block_on(d.start_rx_continuous()).unwrap();
+    arm_frame(&f, irq, len);
+    f.borrow_mut().regs.insert(REG_LORA_RX_HEADER_CRC, crc_reg);
+    block_on(d.take_irq()).unwrap();
+    let mut buf = [0u8; 255];
+    let r = block_on(d.read_rx_any(&mut buf));
+    (f, r, buf)
+}
+
+#[test]
+fn read_rx_any_returns_a_crc_failed_frame_as_damaged() {
+    let (f, r, buf) = read_any(
+        IRQ_RX_DONE | IRQ_CRC_ERR | IRQ_HEADER_VALID,
+        20,
+        LORA_RX_HEADER_CRC_ON,
+    );
+    let meta = RxMeta {
+        len: 20,
+        snr_q4: -10,
+        rssi_dbm: -90,
+    };
+    assert_eq!(r, Ok(RxRead::Damaged(meta)));
+    assert_eq!(&buf[..20], &(0..20).collect::<Vec<u8>>()[..]);
+    assert!(f.borrow().find(READ_BUFFER).is_some());
+}
+
+#[test]
+fn read_rx_any_reads_a_clean_frame_as_clean() {
+    let (_, r, buf) = read_any(IRQ_RX_DONE, 20, LORA_RX_HEADER_CRC_ON);
+    assert_eq!(
+        r.map(|r| matches!(r, RxRead::Clean(m) if m.len == 20)),
+        Ok(true)
+    );
+    assert_eq!(&buf[..20], &(0..20).collect::<Vec<u8>>()[..]);
+}
+
+#[test]
+fn read_rx_any_still_rejects_what_read_rx_rejects() {
+    let on = LORA_RX_HEADER_CRC_ON;
+    let cases: [(u16, u8, u8, Error<Infallible>); 6] = [
+        // CRC error without a valid header.
+        (IRQ_RX_DONE | IRQ_CRC_ERR, 20, on, Error::Crc),
+        // CRC error with a header error.
+        (
+            IRQ_RX_DONE | IRQ_CRC_ERR | IRQ_HEADER_ERR,
+            20,
+            on,
+            Error::Crc,
+        ),
+        // Zero length.
+        (
+            IRQ_RX_DONE | IRQ_CRC_ERR | IRQ_HEADER_VALID,
+            0,
+            on,
+            Error::Crc,
+        ),
+        // The header announces no CRC.
+        (
+            IRQ_RX_DONE | IRQ_CRC_ERR | IRQ_HEADER_VALID,
+            20,
+            0,
+            Error::Crc,
+        ),
+        (IRQ_RX_DONE | IRQ_HEADER_ERR, 20, on, Error::Header),
+        (IRQ_RX_DONE, 20, 0, Error::HeaderWithoutCrc),
+    ];
+    for (irq, len, crc_reg, want) in cases {
+        let (f, r, _) = read_any(irq, len, crc_reg);
+        assert_eq!(r, Err(want), "irq {irq:#x} len {len}");
+        assert!(f.borrow().find(READ_BUFFER).is_none());
+    }
+}
+
 #[test]
 fn header_error_with_valid_header_is_a_crc_path_not_zombie() {
     let f = Fake::sx1262();

@@ -142,6 +142,79 @@ impl Default for RadioBufs {
     }
 }
 
+struct DamagedInner {
+    full: bool,
+    data: [u8; MAX_TRANS_UNIT],
+    meta: RxMeta,
+}
+
+/// A one-frame side slot for frames whose payload CRC failed. A companion attaches one with
+/// [`RadioControl::attach_damaged`] and turns capture on; the frame never enters the RX queue.
+///
+/// One per radio, in a `static`; every byte is zero, so it lives in `.bss`:
+///
+/// ```ignore
+/// static DAMAGED: DamagedSlot = DamagedSlot::new();
+/// ```
+pub struct DamagedSlot {
+    inner: Mutex<Cs, RefCell<DamagedInner>>,
+}
+
+impl DamagedSlot {
+    /// An empty slot. Every byte is zero.
+    pub const fn new() -> Self {
+        Self {
+            inner: Mutex::new(RefCell::new(DamagedInner {
+                full: false,
+                data: [0; MAX_TRANS_UNIT],
+                meta: RxMeta {
+                    len: 0,
+                    snr_q4: 0,
+                    rssi_dbm: 0,
+                },
+            })),
+        }
+    }
+
+    /// Stores a frame; `false` when the slot is still full (the frame is dropped).
+    pub(crate) fn put(&self, data: &[u8; MAX_TRANS_UNIT], meta: RxMeta) -> bool {
+        self.inner.lock(|c| {
+            let mut s = c.borrow_mut();
+            if s.full {
+                return false;
+            }
+            s.data = *data;
+            s.meta = meta;
+            s.full = true;
+            true
+        })
+    }
+
+    fn take(&self, buf: &mut [u8; MAX_TRANS_UNIT]) -> Option<RxMeta> {
+        self.inner.lock(|c| {
+            let mut s = c.borrow_mut();
+            if !s.full {
+                return None;
+            }
+            s.full = false;
+            *buf = s.data;
+            Some(s.meta)
+        })
+    }
+}
+
+impl Default for DamagedSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl core::fmt::Debug for DamagedSlot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DamagedSlot").finish_non_exhaustive()
+    }
+}
+
 /// Why RX duty cycle was wanted but continuous RX is in use (ZephCore logs this once, on
 /// change; the service logs it once and publishes it for `get radio.active`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -269,6 +342,14 @@ pub struct RadioShared {
     pub(crate) recals: AtomicU32,
     /// Recalibration attempts the chip failed.
     pub(crate) recal_failures: AtomicU32,
+    /// The companion's damaged-frame slot, once attached.
+    pub(crate) dmg_slot: Mutex<Cs, Cell<Option<&'static DamagedSlot>>>,
+    /// Capture of payload-CRC-failed frames wanted (needs an attached slot).
+    pub(crate) dmg_capture: AtomicBool,
+    /// Damaged frames stored in the slot.
+    pub(crate) dmg_captured: AtomicU32,
+    /// Damaged frames dropped because the slot was full.
+    pub(crate) dmg_dropped: AtomicU32,
 }
 
 impl RadioShared {
@@ -321,6 +402,10 @@ impl RadioShared {
             last_tx_start_ms: AtomicU32::new(0),
             recals: AtomicU32::new(0),
             recal_failures: AtomicU32::new(0),
+            dmg_slot: Mutex::new(Cell::new(None)),
+            dmg_capture: AtomicBool::new(false),
+            dmg_captured: AtomicU32::new(0),
+            dmg_dropped: AtomicU32::new(0),
         }
     }
 
@@ -848,6 +933,35 @@ impl RadioControl {
     /// continuous RX (a diagnostic).
     pub fn dc_off_pct(&self) -> u8 {
         self.shared.dc_off_pct.load(Ordering::Relaxed)
+    }
+
+    /// Attaches the slot that receives frames whose payload CRC failed. Capture stays off until
+    /// [`set_damaged_capture`](Self::set_damaged_capture).
+    pub fn attach_damaged(&self, slot: &'static DamagedSlot) {
+        self.shared.dmg_slot.lock(|s| s.set(Some(slot)));
+    }
+
+    /// Turns damaged-frame capture on or off. Returns `false` when no slot is attached (nothing
+    /// is captured then).
+    pub fn set_damaged_capture(&self, on: bool) -> bool {
+        let attached = self.shared.dmg_slot.lock(|s| s.get().is_some());
+        self.shared
+            .dmg_capture
+            .store(on && attached, Ordering::Release);
+        attached
+    }
+
+    /// Takes the stored damaged frame, if any, into `buf` (bytes past `len` are not meaningful).
+    pub fn take_damaged(&self, buf: &mut [u8; MAX_TRANS_UNIT]) -> Option<RxMeta> {
+        self.shared.dmg_slot.lock(Cell::get)?.take(buf)
+    }
+
+    /// `(captured, dropped)`: damaged frames stored, and dropped because the slot was full.
+    pub fn damaged_stats(&self) -> (u32, u32) {
+        (
+            self.shared.dmg_captured.load(Ordering::Relaxed),
+            self.shared.dmg_dropped.load(Ordering::Relaxed),
+        )
     }
 }
 
