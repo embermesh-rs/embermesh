@@ -23,7 +23,8 @@ use meshcore::radio::Radio;
 use meshcore::txt::TXT_TYPE_PLAIN;
 
 use super::dmg::{DMG_ALL_MAX_KEYS, Dmg, DmgDelivery, DmgKeys, DmgTarget};
-use super::handler::DMG_INTACT_TEXT;
+use super::find::split_tag;
+use super::handler::{DMG_INTACT_TEXT, cli_line};
 use super::{CliReply, CompanionRole, PUBLIC_PSK};
 use crate::cli::LOCAL_REPLY_MAX;
 use crate::effects::{Effects, SaveMask};
@@ -201,7 +202,7 @@ pub(crate) struct IntactNote {
     pub(crate) text: [u8; DMG_INTACT_TEXT],
 }
 
-/// The `dmg` console lines, after the line is trimmed.
+/// The `dmg` console lines, after the tag is split off and the line is trimmed.
 enum DmgCmd {
     On,
     Off,
@@ -212,9 +213,8 @@ enum DmgCmd {
     SetAll(Option<bool>),
 }
 
-fn parse_cmd(line: &[u8]) -> Option<DmgCmd> {
-    let line = meshcore::txt::c_str(line);
-    let line = line.trim_ascii();
+fn parse_cmd(line: &str) -> Option<DmgCmd> {
+    let line = line.trim_ascii().as_bytes();
     Some(match line {
         b"dmg on" => DmgCmd::On,
         b"dmg off" => DmgCmd::Off,
@@ -361,8 +361,11 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         sys: &mut Sys<'_>,
         fx: &mut Effects,
     ) -> Option<CliReply> {
-        let cmd = parse_cmd(line)?;
+        // An `xx|` tag is echoed in front of the reply, as the CLI and the find-me lines do.
+        let (tag, cmd) = split_tag(cli_line(line));
+        let cmd = parse_cmd(cmd)?;
         let mut reply = CliReply::new();
+        let _ = reply.0.push_str(tag);
         let all = self.dmg.all();
         let on = self.dmg.on();
         let now = sys.env.ms.millis();

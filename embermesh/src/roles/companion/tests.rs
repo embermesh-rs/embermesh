@@ -3797,6 +3797,23 @@ fn dmg_cli_toggles_capture_and_saves_the_prefs() {
 }
 
 #[test]
+fn dmg_lines_take_and_echo_a_cli_tag() {
+    let mut n = Node::new(302);
+    n.rig.radio.supports_damaged = true;
+    assert_eq!(app_cli(&mut n, "ab|get dmg"), "ab|> off");
+    assert_eq!(app_cli(&mut n, "  cd|dmg on"), "cd|OK");
+    assert!(n.rig.radio.damaged_capture);
+    assert_eq!(
+        app_cli(&mut n, "ef|set dmg.all x"),
+        "ef|ERROR: use on|off|1|0"
+    );
+    assert_eq!(app_cli(&mut n, "gh|dmg off"), "gh|OK");
+    assert!(!n.rig.radio.damaged_capture);
+    // A tag needs two characters after it, as the CLI: `ab|x` is not a tagged line.
+    assert_ne!(app_cli(&mut n, "ab|x"), "ab|OK");
+}
+
+#[test]
 fn dmg_is_not_reachable_from_a_remote_contact() {
     let (mut a, mut b) = pair();
     let r = b.one(&key_cmd(CMD_GET_CONTACT_BY_KEY, &a.pub_key()));
@@ -3989,4 +4006,33 @@ fn damaged_dm_is_never_acked_and_a_damaged_cli_command_never_runs() {
     feed_damaged(&mut b, &f);
     assert_eq!(b.role.prefs().node_name, name);
     assert_eq!(b.role.handler().offline.len(), queued, "nothing delivered");
+}
+
+#[test]
+fn a_damaged_find_me_from_a_listed_contact_starts_no_alert() {
+    let (mut a, mut b) = dmg_pair();
+    let a_hex = hex8(&a.pub_key());
+    assert_eq!(cli(&mut b, &std::format!("set find.allow {a_hex}")), "OK");
+    b.drain();
+    let bk = b.pub_key();
+
+    // Long enough (with its tag) to span two cipher blocks, so the damage lands in the second.
+    let ts = DMG_RTC - 30;
+    let line = b"ab|find me 600";
+    let intact = dm_frame(&mut a, &bk, meshcore::txt::TXT_TYPE_CLI_COMMAND, ts, line);
+    let mut f = intact.clone();
+    let ct = ct_offset(&f, true);
+    f[ct + 16 + 2] ^= 0x04;
+    feed_damaged(&mut b, &f);
+    assert_eq!(find_until(&b), 0, "a damaged frame never starts the alert");
+    assert!(
+        cli(&mut b, "get find").starts_with("> off"),
+        "{}",
+        cli(&mut b, "get find")
+    );
+
+    // The same frame intact does start it, so the damaged copy was what was refused.
+    b.radio().push_rx(&intact, 32, -60);
+    idle(&mut b, 4000);
+    assert_ne!(find_until(&b), 0, "the intact frame starts the alert");
 }
