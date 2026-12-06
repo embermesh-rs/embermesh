@@ -180,6 +180,15 @@ pub struct LoraHwCaps {
     pub regulator_dcdc: bool,
 }
 
+/// A frame read from the chip by [`LoRaChip::read_rx_any`](crate::LoRaChip::read_rx_any).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RxRead {
+    /// A frame that passed its CRC.
+    Clean(RxMeta),
+    /// A frame whose header was valid but whose payload CRC failed. The bytes may be damaged.
+    Damaged(RxMeta),
+}
+
 /// Metadata of one received frame: the mesh core's own type, so a frame
 /// passes from [`LoRaChip::read_rx`](crate::LoRaChip::read_rx) to
 /// `meshcore::radio::Radio::recv_raw` unchanged.

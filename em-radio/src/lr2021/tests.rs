@@ -1200,14 +1200,8 @@ fn read_rx_rejections() {
             Error::Crc,
             true,
         ),
-        (IRQ_RX_DONE, 0, 0x11, Error::InvalidFrameLength(0), false),
-        (
-            IRQ_RX_DONE,
-            300,
-            0x11,
-            Error::InvalidFrameLength(300),
-            false,
-        ),
+        (IRQ_RX_DONE, 0, 0x11, Error::InvalidFrameLength(0), true),
+        (IRQ_RX_DONE, 300, 0x11, Error::InvalidFrameLength(300), true),
         (IRQ_RX_DONE, 20, 0x01, Error::HeaderWithoutCrc, true),
     ];
     for (irq, len, st0, want, drops_fifo) in cases {
@@ -1228,6 +1222,82 @@ fn read_rx_rejections() {
     let mut buf = [0u8; 255];
     assert_eq!(block_on(d.read_rx(&mut buf)), Err(Error::NoFrame));
     assert!(f.borrow().log.is_empty());
+}
+
+/// Arms a frame and reads it with `read_rx_any`, returning the result and the FIFO clears it took.
+fn read_any(
+    irq: u32,
+    len: u16,
+    st0: u8,
+) -> (Shared, Result<RxRead, Error<Infallible>>, usize, [u8; 255]) {
+    let f = Fake::lr2021();
+    let mut d = ready(&f);
+    block_on(d.start_rx_continuous()).unwrap();
+    arm_frame(&f, irq, len.min(255), st0);
+    f.borrow_mut().rx_len = len;
+    block_on(d.take_irq()).unwrap();
+    let clears = f.borrow().rx_fifo_clears;
+    let mut buf = [0u8; 255];
+    let r = block_on(d.read_rx_any(&mut buf));
+    let taken = f.borrow().rx_fifo_clears - clears;
+    (f, r, taken, buf)
+}
+
+#[test]
+fn read_rx_any_returns_a_crc_failed_frame_as_damaged_and_clears_the_fifo() {
+    let (f, r, clears, buf) = read_any(IRQ_RX_DONE | IRQ_CRC_ERROR, 20, 0x11);
+    let meta = RxMeta {
+        len: 20,
+        snr_q4: -10,
+        rssi_dbm: -90,
+    };
+    assert_eq!(r, Ok(RxRead::Damaged(meta)));
+    assert_eq!(&buf[..20], &(0..20).collect::<Vec<u8>>()[..]);
+    assert_eq!(f.borrow().count(READ_RX_FIFO), 1);
+    assert_eq!(clears, 1);
+}
+
+#[test]
+fn read_rx_any_reads_a_clean_frame_as_clean_without_clearing() {
+    let (_, r, clears, buf) = read_any(IRQ_RX_DONE, 20, 0x11);
+    assert!(matches!(r, Ok(RxRead::Clean(m)) if m.len == 20));
+    assert_eq!(&buf[..20], &(0..20).collect::<Vec<u8>>()[..]);
+    assert_eq!(clears, 0);
+}
+
+#[test]
+fn read_rx_any_rejections_clear_the_fifo_and_read_nothing() {
+    let cases: [(u32, u16, u8, Error<Infallible>); 6] = [
+        (
+            IRQ_RX_DONE | IRQ_CRC_ERROR | IRQ_LORA_HEADER_ERROR,
+            20,
+            0x11,
+            Error::Crc,
+        ),
+        (IRQ_RX_DONE | IRQ_LORA_HEADER_ERROR, 20, 0x11, Error::Header),
+        // CRC error, length 0 and over 255.
+        (
+            IRQ_RX_DONE | IRQ_CRC_ERROR,
+            0,
+            0x11,
+            Error::InvalidFrameLength(0),
+        ),
+        (
+            IRQ_RX_DONE | IRQ_CRC_ERROR,
+            300,
+            0x11,
+            Error::InvalidFrameLength(300),
+        ),
+        // The header announces no CRC.
+        (IRQ_RX_DONE | IRQ_CRC_ERROR, 20, 0x01, Error::Crc),
+        (IRQ_RX_DONE, 20, 0x01, Error::HeaderWithoutCrc),
+    ];
+    for (irq, len, st0, want) in cases {
+        let (f, r, clears, _) = read_any(irq, len, st0);
+        assert_eq!(r, Err(want), "{want:?}");
+        assert_eq!(f.borrow().count(READ_RX_FIFO), 0, "{want:?}");
+        assert_eq!(clears, 1, "{want:?}");
+    }
 }
 
 // --- CAD ---------------------------------------------------------------

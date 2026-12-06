@@ -2,6 +2,7 @@
 
 use crate::types::{
     CadParams, CadProbe, CadTx, ChipCaps, ChipInfo, DcWindow, Irq, LoraHwCaps, ModemConfig, RxMeta,
+    RxRead,
 };
 
 /// Async LoRa transceiver.
@@ -58,6 +59,14 @@ pub trait LoRaChip {
     /// Read the frame announced by the last RX_DONE from
     /// [`take_irq`](Self::take_irq). Rejects CRC and header errors.
     async fn read_rx(&mut self, buf: &mut [u8; 255]) -> Result<RxMeta, Self::Error>;
+
+    /// As [`read_rx`](Self::read_rx), but a frame that failed only its payload CRC (RX_DONE,
+    /// valid header announcing a CRC, length 1..=255) is read and returned as
+    /// [`RxRead::Damaged`]. Any other error is an error as in `read_rx`. Default: `read_rx`,
+    /// every frame clean.
+    async fn read_rx_any(&mut self, buf: &mut [u8; 255]) -> Result<RxRead, Self::Error> {
+        self.read_rx(buf).await.map(RxRead::Clean)
+    }
 
     /// Run one CAD. `true` means activity (busy). Leaves the chip in standby.
     async fn cad(&mut self, p: &CadParams) -> Result<bool, Self::Error>;

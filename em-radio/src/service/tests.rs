@@ -19,7 +19,7 @@ use meshcore::radio::{Radio, RadioStats, TxStartError};
 
 use super::*;
 use crate::cad::CadConfig;
-use crate::port::{NOISE_FLOOR_INTERVAL_MS, RadioWake};
+use crate::port::{DamagedSlot, NOISE_FLOOR_INTERVAL_MS, RadioWake};
 use crate::timing::preamble_len_for_sf;
 use crate::timing::{dc_window, max_payload_ms};
 use crate::types::{CadProbe, CadTx, ChipCaps, ChipInfo, DcWindow, LoraChipKind};
@@ -96,6 +96,10 @@ struct State {
     image_cal: bool,
     /// `recalibrate` succeeds.
     recal_ok: bool,
+    /// The queued frames are CRC-failed: `read_rx` rejects them, `read_rx_any` returns them damaged.
+    damaged: bool,
+    read_rx_calls: u32,
+    read_any_calls: u32,
 }
 
 impl Default for State {
@@ -135,6 +139,9 @@ impl Default for State {
             rssi_reads: 0,
             image_cal: false,
             recal_ok: true,
+            damaged: false,
+            read_rx_calls: 0,
+            read_any_calls: 0,
         }
     }
 }
@@ -290,9 +297,25 @@ impl LoRaChip for Fake {
         Ok(())
     }
     async fn read_rx(&mut self, buf: &mut [u8; 255]) -> Result<RxMeta, FakeErr> {
-        let (data, meta) = self.st().frames.pop_front().ok_or(FakeErr)??;
+        let mut st = self.st();
+        st.read_rx_calls += 1;
+        let (data, meta) = st.frames.pop_front().ok_or(FakeErr)??;
+        if st.damaged {
+            return Err(FakeErr);
+        }
         buf[..data.len()].copy_from_slice(&data);
         Ok(meta)
+    }
+    async fn read_rx_any(&mut self, buf: &mut [u8; 255]) -> Result<RxRead, FakeErr> {
+        let mut st = self.st();
+        st.read_any_calls += 1;
+        let (data, meta) = st.frames.pop_front().ok_or(FakeErr)??;
+        buf[..data.len()].copy_from_slice(&data);
+        Ok(if st.damaged {
+            RxRead::Damaged(meta)
+        } else {
+            RxRead::Clean(meta)
+        })
     }
     async fn cad(&mut self, p: &CadParams) -> Result<bool, FakeErr> {
         let mut st = self.st();
@@ -1102,6 +1125,194 @@ fn rx_bad_frame_counts_error() {
     assert_eq!(port.stats().recv, 0);
     assert_eq!(wake.take(), RadioEvent::empty());
     assert_eq!(fake.mode(), Mode::Rx);
+}
+
+/// A rig whose chip reports CRC-failed frames, with a slot attached.
+fn damaged_rig() -> (Rig, &'static DamagedSlot) {
+    let rig = rig_with(|st| st.damaged = true);
+    let slot: &'static DamagedSlot = Box::leak(Box::default());
+    rig.port.control().attach_damaged(slot);
+    (rig, slot)
+}
+
+/// `(read_rx, read_rx_any)` call counts.
+fn read_counts(fake: &Fake) -> (u32, u32) {
+    let st = fake.st();
+    (st.read_rx_calls, st.read_any_calls)
+}
+
+fn deliver_crc_failed(fake: &Fake, data: &[u8]) {
+    fake.deliver(data, -90, 12);
+    fake.raise(Irq::CRC_ERR | Irq::HEADER_VALID);
+}
+
+#[test]
+fn damaged_capture_off_uses_read_rx_only() {
+    let _c = clock();
+    let (
+        Rig {
+            fake,
+            wake,
+            service,
+            mut port,
+            ..
+        },
+        slot,
+    ) = damaged_rig();
+    let ctl = port.control();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        // Slot attached but capture off: as without a slot.
+        deliver_crc_failed(&fake, &[7; 20]);
+        until("error", || port.stats().recv_errors == 1).await;
+        fake.st().damaged = false;
+        fake.deliver(&[1; 10], -70, 5);
+        until("rx", || port.stats().recv == 1).await;
+    });
+    assert_eq!(read_counts(&fake), (2, 0));
+    assert_eq!(ctl.damaged_stats(), (0, 0));
+    let mut buf = [0u8; MAX_TRANS_UNIT];
+    assert_eq!(ctl.take_damaged(&mut buf), None);
+    assert_eq!(wake.take(), RadioEvent::RX);
+    assert!(port.recv_raw(&mut buf).is_some());
+    assert_eq!(port.recv_raw(&mut buf), None);
+    let _ = slot;
+}
+
+#[test]
+fn damaged_capture_without_slot_is_refused_and_uses_read_rx() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = rig_with(|st| st.damaged = true);
+    let ctl = port.control();
+    assert!(!ctl.set_damaged_capture(true));
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        deliver_crc_failed(&fake, &[7; 20]);
+        until("error", || port.stats().recv_errors == 1).await;
+    });
+    assert_eq!(read_counts(&fake), (1, 0));
+}
+
+#[test]
+fn damaged_frame_goes_to_the_slot_not_the_queue() {
+    let _c = clock();
+    let (
+        Rig {
+            fake,
+            wake,
+            service,
+            mut port,
+            ..
+        },
+        _slot,
+    ) = damaged_rig();
+    let ctl = port.control();
+    assert!(ctl.set_damaged_capture(true));
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        deliver_crc_failed(&fake, &[9; 33]);
+        until("captured", || ctl.damaged_stats().0 == 1).await;
+    });
+    assert_eq!(fake.st().read_any_calls, 1);
+    assert_eq!(ctl.damaged_stats(), (1, 0));
+    assert_eq!(port.stats().recv, 0);
+    assert_eq!(port.stats().recv_errors, 1);
+    assert_eq!(wake.take(), RadioEvent::RX);
+    let mut buf = [0u8; MAX_TRANS_UNIT];
+    assert_eq!(port.recv_raw(&mut buf), None);
+    let meta = ctl.take_damaged(&mut buf).unwrap();
+    assert_eq!((meta.len, meta.snr_q4, meta.rssi_dbm), (33, 12, -90));
+    assert_eq!(&buf[..33], &[9; 33]);
+    assert_eq!(ctl.take_damaged(&mut buf), None);
+}
+
+#[test]
+fn damaged_frame_with_full_slot_is_dropped_and_counted() {
+    let _c = clock();
+    let (
+        Rig {
+            fake,
+            wake,
+            service,
+            mut port,
+            ..
+        },
+        _slot,
+    ) = damaged_rig();
+    let ctl = port.control();
+    assert!(ctl.set_damaged_capture(true));
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        deliver_crc_failed(&fake, &[1; 8]);
+        until("first", || port.stats().recv_errors == 1).await;
+        let _ = wake.take();
+        deliver_crc_failed(&fake, &[2; 8]);
+        until("second", || port.stats().recv_errors == 2).await;
+    });
+    assert_eq!(ctl.damaged_stats(), (1, 1));
+    assert_eq!(port.stats().recv, 0);
+    // The dropped frame did not wake the mesh task.
+    assert_eq!(wake.take(), RadioEvent::empty());
+    let mut buf = [0u8; MAX_TRANS_UNIT];
+    assert_eq!(port.recv_raw(&mut buf), None);
+    let meta = ctl.take_damaged(&mut buf).unwrap();
+    assert_eq!(meta.len, 8);
+    assert_eq!(buf[0], 1, "the first frame stays in the slot");
+    // The slot is free again.
+    assert_eq!(ctl.take_damaged(&mut buf), None);
+}
+
+#[test]
+fn clean_frames_with_capture_on_take_the_normal_queue() {
+    let _c = clock();
+    let (
+        Rig {
+            fake,
+            service,
+            mut port,
+            ..
+        },
+        _slot,
+    ) = damaged_rig();
+    let ctl = port.control();
+    assert!(ctl.set_damaged_capture(true));
+    fake.st().damaged = false;
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        fake.deliver(&[5; 12], -60, 3);
+        until("rx", || port.stats().recv == 1).await;
+    });
+    assert_eq!(ctl.damaged_stats(), (0, 0));
+    assert_eq!(port.stats().recv_errors, 0);
+    let mut buf = [0u8; MAX_TRANS_UNIT];
+    assert_eq!(port.recv_raw(&mut buf).unwrap().len, 12);
+}
+
+#[test]
+fn capture_can_be_switched_off_again() {
+    let _c = clock();
+    let (rig, _slot) = damaged_rig();
+    let ctl = rig.port.control();
+    assert!(ctl.set_damaged_capture(true));
+    assert!(ctl.set_damaged_capture(false));
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = rig;
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        deliver_crc_failed(&fake, &[3; 9]);
+        until("error", || port.stats().recv_errors == 1).await;
+    });
+    assert_eq!(read_counts(&fake), (1, 0));
+    assert_eq!(ctl.damaged_stats(), (0, 0));
 }
 
 #[test]

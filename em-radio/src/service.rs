@@ -61,7 +61,7 @@ use crate::port::{CadStatus, DcFallback, RadioEvent, RadioPort, RadioShared, Req
 use crate::timing::{
     dc_detect_symbols, dc_off_pct, dc_watchdog_ms, dc_window, max_payload_ms, time_on_air_ms,
 };
-use crate::types::{CadParams, CadProbe, CadTx, DcWindow, Irq, LoraHwCaps, ModemConfig};
+use crate::types::{CadParams, CadProbe, CadTx, DcWindow, Irq, LoraHwCaps, ModemConfig, RxRead};
 
 /// Halve the burst counters together at this many bursts (`RSSI_BURST_STATS_CAP`).
 const RSSI_BURST_STATS_CAP: u32 = 8192;
@@ -470,12 +470,33 @@ impl<C: LoRaChip> RadioService<C> {
             data: [0; MAX_TRANS_UNIT],
             meta: RxMeta::default(),
         };
-        let read = self.chip.read_rx(&mut frame.data).await;
+        // Damaged frames are read only while capture is on and a slot is attached; otherwise
+        // this is the plain `read_rx` path.
+        let slot = if s.dmg_capture.load(Ordering::Acquire) {
+            s.dmg_slot.lock(Cell::get)
+        } else {
+            None
+        };
+        let read = match slot {
+            None => self.chip.read_rx(&mut frame.data).await.map(RxRead::Clean),
+            Some(_) => self.chip.read_rx_any(&mut frame.data).await,
+        };
         let (retries, zero) = self.chip.rx_diag();
         s.pkt_status_retries.store(retries, Ordering::Relaxed);
         s.rssi_zero.store(zero, Ordering::Relaxed);
         match read {
-            Ok(meta) => {
+            Ok(RxRead::Damaged(meta)) => {
+                // The frame failed its CRC: it counts as a receive error as before, never
+                // enters the RX queue, and goes to the side slot if that has room.
+                s.recv_errors.fetch_add(1, Ordering::Relaxed);
+                if slot.is_some_and(|slot| slot.put(&frame.data, meta)) {
+                    s.dmg_captured.fetch_add(1, Ordering::Relaxed);
+                    s.mesh.wake(RadioEvent::RX);
+                } else {
+                    s.dmg_dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Ok(RxRead::Clean(meta)) => {
                 frame.meta = meta;
                 // Full queue: the new frame is dropped (ZephCore's ring keeps
                 // the producer off the consumer's index).

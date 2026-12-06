@@ -31,11 +31,12 @@ mod types;
 pub use busy::{GateVerdict, RxBusyGate};
 pub use chip::LoRaChip;
 pub use port::{
-    CadStatus, DcFallback, RadioBufs, RadioControl, RadioEvent, RadioPort, RadioShared, RadioWake,
+    CadStatus, DamagedSlot, DcFallback, RadioBufs, RadioControl, RadioEvent, RadioPort,
+    RadioShared, RadioWake,
 };
 pub use service::{RadioService, radio_split};
 pub use timing::time_on_air_ms;
 pub use types::{
     CadParams, CadProbe, CadTx, ChipCaps, ChipInfo, DcWindow, Irq, LoraChipKind, LoraHwCaps,
-    ModemConfig, RxMeta, Tcxo,
+    ModemConfig, RxMeta, RxRead, Tcxo,
 };
