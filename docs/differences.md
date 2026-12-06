@@ -339,6 +339,28 @@ Worth knowing, the same as in ZephCore:
   never come before the power-off, with the v-contact hidden by the app it is queued without a
   prompt, and if the app disconnects during the grace it is not fetched.
 
+## Companion WiFi
+
+The XIAO ESP32-S3 companion serves the app over WiFi TCP on port 5000, with upstream's framing, at
+the same time as Bluetooth and USB. Setup and security: [companion-wifi.md](companion-wifi.md).
+What differs from ZephCore:
+
+- **Key export and import are refused over TCP.** `CMD_EXPORT_PRIVATE_KEY` and
+  `CMD_IMPORT_PRIVATE_KEY` reply `RESP_CODE_DISABLED` (upstream's reply without key export), and the
+  app CLI's `get prv.key` and `set prv.key` answer as if compiled out. The TCP port has no
+  authentication, as in ZephCore, so EmberMesh does not let it reach the identity key. Bluetooth and
+  USB are unchanged.
+- **`get wifi.pwd` is refused over TCP.** The app CLI replies `> Err - not available over WiFi`
+  instead of the password. Over Bluetooth, and on the USB console, it replies the password as in
+  ZephCore. `set wifi.pwd` and the other `wifi.*` commands work over TCP.
+- **One client at a time, with a keep-alive.** As in ZephCore, a second client is refused while one
+  is connected. EmberMesh also sends a keep-alive every 10 seconds and drops a client silent for
+  30 seconds. ZephCore has no keep-alive, so a client that vanished can hold its slot there.
+- **The image needs PSRAM.** The XIAO ESP32-S3 has it. The companion's state lives there so that
+  Bluetooth and WiFi fit in internal RAM together.
+- **`set wifi.pwd` echoes as `*` on the USB console** (see the typed-secrets difference under
+  [CLI](#cli)).
+
 ## Observer
 
 The observer (ESP32-S3 only; setup in [observer.md](observer.md)) is compatible with ZephCore's
@@ -356,7 +378,7 @@ the two in place. It is released for the XIAO ESP32-S3 (the RAK3112 one is dev a
    build that keeps these images about 245 KiB smaller. A broker that needs another suite or only
    TLS 1.3 cannot connect, and a certificate chain using P-521 no longer works. Chains signed with
    SHA-1 or RSA-PSS still connect and verify.
-4. **Typed secrets echo as `*`** (`set wifi.psk`, `set mqtt.password`, `set mqttN.password`,
+4. **Typed secrets echo as `*`** (`set wifi.psk`, `set wifi.pwd`, `set mqtt.password`, `set mqttN.password`,
    `password`, `set guest.password`, `set ro.password`, `set prv.key`, also behind a leading `xx|` tag).
    ZephCore echoes them.
 5. **`set lat nan` and `set lon nan` are refused** with ZephCore's range text.
@@ -755,7 +777,7 @@ you move a node.
 | ESP32-S3: companion on RAK3112, light sleep, battery reading | Not yet |
 | Observer role (WiFi, MQTT) | ESP32-S3 only; released for the XIAO ESP32-S3 (RAK3112 test only). See [Observer](#observer). `uplink.*` commands: not available |
 | Over-the-air updates | See [Over-the-air updates](#over-the-air-updates). Not on the ESP32-S3 sensor and KISS modem or the nRF54L15: `start ota` replies `Err: no OTA in this build - flash over USB` |
-| Companion WiFi | Not on any current board |
+| Companion WiFi | XIAO ESP32-S3 only (in the normal companion image); not on the RAK3112, which has no companion. See [Companion WiFi](#companion-wifi) |
 | Companion UI tags, device-UI queued messages | Not ported. ZephCore uses them only on boards with a joystick or keyboard, and EmberMesh has none |
 | LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests, a 24 h soak and the PRAM licence review pass. Other LR2021 boards and other chip families (LR1110, SX127x, STM32WL): not supported |
 | AB Labs XIAO LR2021 carrier | The board reports `AB Labs LLC Xiao-nrf54 LR2021` (the BLE model string is the same, ZephCore's differs). Transmit power is capped at 17 dBm (ZephCore's PA limit; `set tx` above it is clamped). No I2C. The radio interrupt reaches the chip through a hand wire from D8 to D0. The LED stays active low, as on the XIAO nRF54L15 (ZephCore's devicetree says active high). Flashed only with `cargo xtask ... xiao54lr --serial <probe>` |
