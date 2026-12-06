@@ -139,8 +139,8 @@ ESP32-S3 images (19, built last):
 
 The `repeater_bridge_rs232` and `repeater_bridge_espnow` images are the repeater with a bridge to a
 second repeater: see [bridges.md](bridges.md). They are the node role `repeater`, so an OTA moves a
-node between them and the plain repeater. Their warn targets are 872 KiB (RS232) and 880 KiB
-(ESP-NOW). The XIAO nRF52840, RAK3401 and XIAO ESP32-S3 bridge images are released; the RAK3112 ones are dev and test only (`BRIDGE_RELEASED` in `xtask/src/table.rs`).
+node between them and the plain repeater. Their warn targets are 850 KiB (RS232) and 855 KiB
+(ESP-NOW). They keep the OTA hotspot of the plain repeater, and log at WARN like it. The XIAO nRF52840, RAK3401 and XIAO ESP32-S3 bridge images are released; the RAK3112 ones are dev and test only (`BRIDGE_RELEASED` in `xtask/src/table.rs`).
 
 The `repeater` and `room_server` images carry WiFi OTA only (about 825 KiB, warn target 830 KiB). The
 `repeater_uplink` and `room_server_uplink` images are the same roles with the MQTT broker uplink
@@ -173,10 +173,10 @@ either slot. It is measured on the `.bin`. The targets:
 
 | Images | Warn target |
 |---|---|
-| companion | 1150 KiB |
+| companion | 1184 KiB |
 | repeater, room server | 830 KiB |
-| RS232 bridge repeater | 872 KiB |
-| ESP-NOW bridge repeater | 880 KiB |
+| RS232 bridge repeater | 850 KiB |
+| ESP-NOW bridge repeater | 855 KiB |
 | sensor, KISS | 418 KiB |
 | observer | 986 KiB |
 | repeater and room server uplink | 1085 KiB |

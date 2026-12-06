@@ -425,8 +425,10 @@ const ESP_BASE: u32 = 0x10000;
 /// table (Service Changed with its per-bond state, PPCP, Device Information): about 11 KiB, most
 /// of it the larger BLE connection task the Xtensa build inlines. Lowered from 1204 to 1150 KiB
 /// with opt-level "z" for most crates (the BLE host stays at "s", which is smaller for it):
-/// measured 1146 KiB, from 1163 KiB.
-const ESP_COMPANION_TARGET: u32 = 1150;
+/// measured 1146 KiB, from 1163 KiB. Raised from 1150 to 1184 KiB for find me, the damaged-packet
+/// recovery and the fast-connection request merged since (about 33 KiB at "s" on their own
+/// branch): measured 1179 KiB with opt-level "z", against 1197 KiB without it.
+const ESP_COMPANION_TARGET: u32 = 1184;
 /// Warn target (KiB) of the ESP32-S3 repeater and room server (no uplink): 825 to 827 KiB with
 /// WiFi OTA (the target dates from 866 to 868 KiB). The WiFi driver blobs and the TCP/IP stack add
 /// about 380 KiB, the OTA slot writer, the package and image-key checks and the hotspot's session
@@ -475,19 +477,20 @@ const UPLINK_RELEASED: bool = true;
 /// MeshCore bridge nodes) and a soak (the XIAO nRF52840, RAK3401 and XIAO ESP32-S3 ones; the
 /// RAK3112 images stay dev and test only).
 const BRIDGE_RELEASED: bool = true;
-/// Warn target (KiB) of the ESP32-S3 `repeater-bridge-rs232` images: 872 KiB, the plain
-/// repeater's target when they were added. The first builds measured 853 KiB (874,080 to 874,096
-/// bytes), 20 KiB above the plain repeater's 834 KiB: the async UART1 driver and transport task
-/// (about 8 KiB), the bridge logic, its CLI and the `bridge` object of `prefs.json`. Kept at 872 KiB
-/// when the plain repeater's target was lowered for opt-level "z", until the bridge images were
-/// measured with it.
-const ESP_BRIDGE_RS232_TARGET: u32 = 872;
+/// Warn target (KiB) of the ESP32-S3 `repeater-bridge-rs232` images: 850 KiB. The first builds
+/// measured 853 KiB (874,080 to 874,096 bytes), 20 KiB above the plain repeater's 834 KiB: the
+/// async UART1 driver and transport task (about 8 KiB), the bridge logic, its CLI and the
+/// `bridge` object of `prefs.json`; the target was then the plain repeater's 872 KiB. Lowered to
+/// 850 KiB with opt-level "z" for most crates and the WARN log level: measured 846 KiB (862 KiB
+/// before), 19 KiB above the plain repeater.
+const ESP_BRIDGE_RS232_TARGET: u32 = 850;
 /// Warn target (KiB) of the ESP32-S3 `repeater-bridge-espnow` images: 880 KiB. The first builds
 /// measured 860 KiB (880,832 to 881,008 bytes), 27 KiB above the plain repeater: the WiFi
 /// station start without an access point, the ESP-NOW driver and task, the bridge logic, its CLI
 /// and the `bridge` object of `prefs.json`. The WiFi driver blobs are already in the plain
-/// repeater for its OTA hotspot.
-const ESP_BRIDGE_ESPNOW_TARGET: u32 = 880;
+/// repeater for its OTA hotspot. Lowered from 880 to 855 KiB with opt-level "z" for most crates
+/// and the WARN log level: measured 851 KiB (870 KiB before), 24 KiB above the plain repeater.
+const ESP_BRIDGE_ESPNOW_TARGET: u32 = 855;
 
 use Board::{HeltecT1, Rak3112, Rak3401, Techo, Xiao, Xiao54, Xiao54Lr2021, XiaoEsp32s3};
 use Role::{
