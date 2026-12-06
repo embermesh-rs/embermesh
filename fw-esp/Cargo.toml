@@ -406,6 +406,7 @@ embassy-net = { version = "=0.9.1", optional = true, default-features = false, f
     "proto-ipv4",
     "medium-ethernet",
     "tcp",
+    "auto-icmp-echo-reply",
     "udp",
 ] }
 # Feature `wifi`: TLS 1.2 to the MQTT broker. The `tls` profile (feature `wifi` turns it on; the

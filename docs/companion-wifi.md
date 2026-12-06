@@ -79,6 +79,11 @@ Bluetooth and USB carry on as before.
   message cannot be sent for 2 seconds, the node closes the connection.
 - **A frame that is too large closes the connection.**
 - **Losing WiFi drops the client.** Bluetooth and USB are not affected.
+- **Every connected app sees every reply.** As in upstream MeshCore, replies and pushes go to
+  every connected link (USB, Bluetooth and TCP), not only to the app that asked. Replies that hold
+  secrets go only to USB and Bluetooth (see Security).
+- **The node answers ping.** If ping works but port 5000 does not, check the network: client
+  isolation on the access point, or a firewall between VLANs, can drop the node's replies.
 
 ## Security
 
