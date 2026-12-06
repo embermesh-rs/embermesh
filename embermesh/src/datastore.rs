@@ -45,6 +45,8 @@ pub mod paths {
     pub const COMPANION_PREFS_LEGACY: &str = "/new_prefs";
     /// The companion find-me allow list.
     pub const COMPANION_FIND_ACL: &str = "/find_acl";
+    /// The companion crypto policy table (experimental `crypto-v2` feature; an EmberMesh file).
+    pub const COMPANION_CRYPTO_POL: &str = "/crypto_pol";
     /// Contacts, 152-byte records.
     pub const CONTACTS: &str = "/contacts3";
     /// Channels, 68-byte records.
@@ -1028,6 +1030,33 @@ impl<S: Storage> CompanionStore<S> {
     pub async fn save_find_acl(&mut self, data: &[u8]) -> Result<(), StoreError> {
         self.storage
             .write_atomic(paths::COMPANION_FIND_ACL, &mut SliceSource::new(data))
+            .await
+    }
+
+    /// Reads `/crypto_pol` (the crypto policy table) into `buf`; returns the byte count. A
+    /// missing file reads as 0 bytes. A file longer than `buf` fills it, so the caller sees a
+    /// length it does not accept.
+    ///
+    /// # Errors
+    ///
+    /// The storage error.
+    #[cfg(feature = "crypto-v2")]
+    pub async fn load_crypto_pol(&mut self, buf: &mut [u8]) -> Result<usize, StoreError> {
+        match read_file(&mut self.storage, paths::COMPANION_CRYPTO_POL, buf).await {
+            Err(StoreError::NotFound) => Ok(0),
+            r => r,
+        }
+    }
+
+    /// Replaces `/crypto_pol` atomically with `data`.
+    ///
+    /// # Errors
+    ///
+    /// The storage error; the old file is kept.
+    #[cfg(feature = "crypto-v2")]
+    pub async fn save_crypto_pol(&mut self, data: &[u8]) -> Result<(), StoreError> {
+        self.storage
+            .write_atomic(paths::COMPANION_CRYPTO_POL, &mut SliceSource::new(data))
             .await
     }
 

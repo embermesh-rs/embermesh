@@ -141,7 +141,15 @@ pub struct Options {
     /// Bench only: add the radio's `dmg-test` feature and write `<stem>-dmg-test` files. Set
     /// only for one nRF52840 companion (see `cli`); [`features`] never adds it.
     pub dmg_test: bool,
+    /// Experimental: add the `crypto-v2` feature and write `<stem>-cryptov2` files. Set only for
+    /// one nRF52840 companion (see `cli`); [`features`] never adds it.
+    pub crypto_v2: bool,
 }
+
+/// The file-name suffix of an experimental `crypto-v2` image.
+pub const CRYPTO_V2_SUFFIX: &str = "-cryptov2";
+/// Printed whenever a `crypto-v2` image is built or flashed.
+pub const CRYPTO_V2_WARNING: &str = "EXPERIMENTAL IMAGE (crypto-v2): FluxCore-compatible v2 crypto, not reviewed for release; never flash it to a node in use";
 
 /// Outcome of the flash size check.
 #[derive(Debug, PartialEq, Eq)]
@@ -273,6 +281,17 @@ pub fn build(tools: &Tools, img: &Image, dev: bool, opts: &Options) -> Result<Bu
         println!(
             "    BENCH IMAGE (dmg-test): it corrupts received frames; never flash it to a node in use"
         );
+    }
+    if opts.crypto_v2 {
+        if chip != Chip::Nrf52840 || img.role != Role::Companion {
+            return Err(Error::from(format!(
+                "--crypto-v2 only exists for nRF52840 companion images, not {}",
+                img.bin
+            )));
+        }
+        feats.push_str(",crypto-v2");
+        stem.push_str(CRYPTO_V2_SUFFIX);
+        println!("    {CRYPTO_V2_WARNING}");
     }
     match chip {
         Chip::Nrf52840 => println!("==> {} (base {:#x})", stem, img.base),
@@ -990,6 +1009,21 @@ mod tests {
                 for verbose in [false, true] {
                     assert!(
                         !features(&i, dev, verbose).contains(&"dmg-test"),
+                        "{}",
+                        i.bin
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_image_gets_crypto_v2_from_the_table() {
+        for i in table::IMAGES {
+            for dev in [false, true] {
+                for verbose in [false, true] {
+                    assert!(
+                        !features(&i, dev, verbose).contains(&"crypto-v2"),
                         "{}",
                         i.bin
                     );

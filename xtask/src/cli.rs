@@ -125,6 +125,9 @@ pub struct BuildArgs {
     /// Bench only: one nRF52840 companion image with the radio's `dmg-test` feature, written
     /// under a `-dmg-test` name. Never part of `build all`.
     pub dmg_test: bool,
+    /// Experimental: one nRF52840 companion image with the `crypto-v2` feature, written under a
+    /// `-cryptov2` name. Never part of `build all`.
+    pub crypto_v2: bool,
 }
 
 /// Arguments of `flash`.
@@ -142,6 +145,8 @@ pub struct FlashArgs {
     pub backup: Option<std::path::PathBuf>,
     /// Bench only: flash the `-dmg-test` image `build --dmg-test` wrote (nRF52840 companion).
     pub dmg_test: bool,
+    /// Experimental: flash the `-cryptov2` image `build --crypto-v2` wrote (nRF52840 companion).
+    pub crypto_v2: bool,
 }
 
 /// Arguments of `flash <board> --image <file>`.
@@ -226,13 +231,14 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         positional.push(first);
     }
     let (mut dev, mut target_kib, mut fail_kib, mut no_esp) = (false, None, None, false);
-    let mut dmg_test = false;
+    let (mut dmg_test, mut crypto_v2) = (false, false);
     let mut extras = Vec::new();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--dev" => dev = true,
             "--no-esp" => no_esp = true,
             "--dmg-test" => dmg_test = true,
+            "--crypto-v2" => crypto_v2 = true,
             "--target-kib" => target_kib = Some(kib("--target-kib", it.next())?),
             "--fail-kib" => fail_kib = Some(kib("--fail-kib", it.next())?),
             "--bringup" => push_once(&mut extras, extra(Board::Xiao, Role::Bringup)),
@@ -259,6 +265,13 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
                     .into(),
             );
         }
+        if crypto_v2 {
+            return Err(
+                "--crypto-v2 is experimental: it builds one companion image, never \
+                        `build all`"
+                    .into(),
+            );
+        }
         Selection::All
     } else {
         if no_esp {
@@ -281,15 +294,8 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
                 image.bin
             ));
         }
-        if dmg_test
-            && (image.chip != crate::table::Chip::Nrf52840
-                || image.role != crate::table::Role::Companion)
-        {
-            return Err(format!(
-                "--dmg-test only exists for nRF52840 companion images, not {}",
-                image.bin
-            ));
-        }
+        check_nrf52_companion("--dmg-test", dmg_test, image)?;
+        check_nrf52_companion("--crypto-v2", crypto_v2, image)?;
         Selection::One(image, dev)
     };
     Ok(Command::Build(BuildArgs {
@@ -299,6 +305,7 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         fail_kib,
         no_esp,
         dmg_test,
+        crypto_v2,
     }))
 }
 
@@ -335,11 +342,12 @@ fn parse_sign(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
 fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
     let (mut dev, mut serial, mut positional, mut file) = (false, None, Vec::new(), None);
     let (mut erase_data, mut backup) = (false, None);
-    let mut dmg_test = false;
+    let (mut dmg_test, mut crypto_v2) = (false, false);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--dev" => dev = true,
             "--dmg-test" => dmg_test = true,
+            "--crypto-v2" => crypto_v2 = true,
             "--erase-data" => erase_data = true,
             "--backup" => backup = Some(it.next().ok_or("--backup needs a directory")?),
             "--image" => file = Some(it.next().ok_or("--image needs a file")?),
@@ -357,6 +365,9 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         }
         if dmg_test {
             return Err("--dmg-test goes with <board> <role>, not with --image".into());
+        }
+        if crypto_v2 {
+            return Err("--crypto-v2 goes with <board> <role>, not with --image".into());
         }
         if file.starts_with('-') {
             return Err("file name must not start with '-'".into());
@@ -381,15 +392,8 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
             image.bin
         ));
     }
-    if dmg_test
-        && (image.chip != crate::table::Chip::Nrf52840
-            || image.role != crate::table::Role::Companion)
-    {
-        return Err(format!(
-            "--dmg-test only exists for nRF52840 companion images, not {}",
-            image.bin
-        ));
-    }
+    check_nrf52_companion("--dmg-test", dmg_test, image)?;
+    check_nrf52_companion("--crypto-v2", crypto_v2, image)?;
     check_esp_options(image.board, erase_data, backup.as_deref())?;
     Ok(Command::Flash(FlashArgs {
         image,
@@ -398,7 +402,22 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         erase_data,
         backup: backup.map(Into::into),
         dmg_test,
+        crypto_v2,
     }))
+}
+
+/// `flag` (a bench or experimental image option) only goes with an nRF52840 companion.
+fn check_nrf52_companion(flag: &str, set: bool, image: &Image) -> Result<(), String> {
+    if set
+        && (image.chip != crate::table::Chip::Nrf52840
+            || image.role != crate::table::Role::Companion)
+    {
+        return Err(format!(
+            "{flag} only exists for nRF52840 companion images, not {}",
+            image.bin
+        ));
+    }
+    Ok(())
 }
 
 /// `--erase-data` and `--backup` are for the ESP32-S3 boards; `--erase-data` needs `--backup`.
@@ -657,6 +676,53 @@ mod tests {
         }
         // `flash` has no `all`; it wants a board and a role.
         assert!(p("flash all --dmg-test").is_err());
+    }
+
+    #[test]
+    fn crypto_v2_is_an_experimental_option_for_one_nrf52_companion() {
+        for ok in [
+            "build xiao companion --crypto-v2",
+            "build techo companion --crypto-v2 --dmg-test",
+        ] {
+            match p(ok).unwrap() {
+                Command::Build(a) => assert!(a.crypto_v2, "{ok}"),
+                other => panic!("{other:?}"),
+            }
+        }
+        match p("build rak companion").unwrap() {
+            Command::Build(a) => assert!(!a.crypto_v2),
+            other => panic!("{other:?}"),
+        }
+        for bad in [
+            "build all --crypto-v2",
+            "build all --no-esp --crypto-v2",
+            "build rak repeater --crypto-v2",
+            "build xiao54 companion --crypto-v2 --dev",
+            "build xiaos3 companion --crypto-v2",
+        ] {
+            assert!(p(bad).unwrap_err().contains("--crypto-v2"), "{bad}");
+        }
+        for ok in [
+            "flash xiao companion --crypto-v2 --serial S1",
+            "flash rak companion --crypto-v2 --dmg-test --serial S1",
+        ] {
+            match p(ok).unwrap() {
+                Command::Flash(a) => assert!(a.crypto_v2, "{ok}"),
+                other => panic!("{other:?}"),
+            }
+        }
+        match p("flash rak companion --serial S1").unwrap() {
+            Command::Flash(a) => assert!(!a.crypto_v2),
+            other => panic!("{other:?}"),
+        }
+        for bad in [
+            "flash rak repeater --crypto-v2 --serial S1",
+            "flash xiao54 companion --crypto-v2",
+            "flash xiaos3 companion --crypto-v2",
+            "flash rak --image x.elf --crypto-v2",
+        ] {
+            assert!(p(bad).unwrap_err().contains("--crypto-v2"), "{bad}");
+        }
     }
 
     #[test]

@@ -35,6 +35,9 @@ impl SaveMask {
     pub const PKTLOG: Self = Self(1 << 9);
     /// The find-me allow list: write `/find_acl` (companion).
     pub const FIND: Self = Self(1 << 10);
+    /// The crypto policy table: write `/crypto_pol` (companion, experimental `crypto-v2`
+    /// feature only).
+    pub const CRYPTO: Self = Self(1 << 11);
 
     /// Whether every bit of `other` is set.
     pub const fn contains(self, other: Self) -> bool {

@@ -325,6 +325,17 @@ impl<H: MeshHandler + ZcConfigSource> MeshHandler for ZcPolicy<H> {
     fn search_channels_by_hash(&mut self, hash: u8, out: &mut Vec<GroupChannel, MAX_HASH_MATCHES>) {
         self.inner.search_channels_by_hash(hash, out);
     }
+    // The envelope policy is the role's: forwarded only where a role can choose another
+    // envelope (experimental `crypto-v2`). Without it the default here (V1 only) is what every
+    // role answers anyway.
+    #[cfg(feature = "crypto-v2")]
+    fn accept_envelope(
+        &mut self,
+        from: meshcore::mesh::EnvelopePeer<'_>,
+        env: meshcore::envelope::Envelope,
+    ) -> bool {
+        self.inner.accept_envelope(from, env)
+    }
 
     fn on_peer_data_recv(
         &mut self,

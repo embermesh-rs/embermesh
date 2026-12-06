@@ -23,6 +23,10 @@ sha2 = { version = "0.11.1", default-features = false, features = ["zeroize"] }
 ram = []
 # Test doubles (`testkit` module), always available under `cfg(test)`.
 testkit = []
+# Experimental, never in a shipped image: the companion's per-contact and per-channel crypto
+# policy (`/crypto_pol`, `get/set crypto*`) over meshcore's FluxCore-compatible AES-SIV envelope.
+# `cargo xtask build <board> companion --crypto-v2` builds a `-cryptov2` bench image with it.
+crypto-v2 = ["meshcore/crypto-v2"]
 
 [dev-dependencies]
 # The kiss_session vector replay (roles/kiss/tests.rs) reads ember-meshcore/vectors/framing.json.
