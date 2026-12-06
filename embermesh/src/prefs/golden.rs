@@ -145,6 +145,14 @@ pub(crate) fn sample() -> NodePrefs {
     p
 }
 
+/// `sample()` with `zc.dmg` set to `dmg`. Not a ZephCore golden: ZephCore has no such key,
+/// so this only exercises this port's key on top of the companion sample.
+pub(crate) fn sample_with_dmg(dmg: u8) -> NodePrefs {
+    let mut p = sample();
+    p.dmg = dmg;
+    p
+}
+
 /// `sample()` for the server roles, whose `flood_retry` default is 0.
 pub(crate) fn server_sample() -> NodePrefs {
     let mut p = sample();

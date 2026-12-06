@@ -106,6 +106,10 @@ impl ConfigSchema for Zc<'_> {
                 if !saving || p.flood_retry_wait != 0 {
                     v.def_u16("f_retry_w", &mut p.flood_retry_wait);
                 }
+                // Damaged-packet recovery (this port's key): written only while on, always read.
+                if !saving || p.dmg != 0 {
+                    v.def_u8("dmg", &mut p.dmg);
+                }
             }
             ZcKind::Server => {
                 v.def_f32("tz_offset", &mut p.tz_offset);
@@ -425,7 +429,9 @@ mod tests {
     use std::string::String;
 
     use super::*;
-    use crate::prefs::golden::{self, build, companion_text, sample, server_sample, server_text};
+    use crate::prefs::golden::{
+        self, build, companion_text, sample, sample_with_dmg, server_sample, server_text,
+    };
     use crate::prefs::{cstr_bytes, set_cstr};
 
     fn companion_defaults() -> NodePrefs {
@@ -659,6 +665,54 @@ mod tests {
         let mut q = companion_defaults();
         load_companion(&mut q, "{zc:{msg_lt:7}}").unwrap();
         assert_eq!(q.msg_light, 0, "not a boolean: the default");
+    }
+
+    #[test]
+    fn dmg_is_written_only_while_on_and_always_read() {
+        // Off: the companion file is ZephCore's bytes.
+        let p = sample();
+        assert_eq!(p.dmg, 0);
+        assert!(!companion_text(&p).contains("dmg"), "off: ZephCore's bytes");
+        // On, each bit alone and both: the key is written, and reads back.
+        for n in [1u8, 2, 3] {
+            let p = sample_with_dmg(n);
+            let text = companion_text(&p);
+            assert!(text.ends_with(&format!(",dmg:{n}}}}}")), "{text}");
+            let mut q = companion_defaults();
+            load_companion(&mut q, &text).unwrap();
+            assert_eq!(q.dmg, n);
+            assert_eq!(companion_text(&q), text);
+        }
+        // Back to 0: the key leaves the file, and a file without it reads as off.
+        let mut q = sample_with_dmg(3);
+        q.dmg = 0;
+        let off = companion_text(&q);
+        assert!(!off.contains("dmg"), "{off}");
+        load_companion(&mut q, &off).unwrap();
+        assert_eq!(q.dmg, 0);
+        // The server never carries it, and its loader never reads it.
+        assert!(!server_text(&sample_with_dmg(3)).contains("dmg"));
+        let mut s = NodePrefs::repeater(&build());
+        load_server(&mut s, "{zc:{dmg:3}}").unwrap();
+        assert_eq!(s.dmg, 0, "servers do not read zc.dmg");
+        assert_eq!(NodePrefs::BLANK.dmg, 0);
+    }
+
+    #[test]
+    fn dmg_sanitises_to_its_two_bits_on_load() {
+        let mut q = companion_defaults();
+        load_companion(&mut q, "{zc:{dmg:7}}").unwrap();
+        assert_eq!(q.dmg, 3, "bits above 1 are cleared");
+        load_companion(&mut q, "{zc:{dmg:4}}").unwrap();
+        assert_eq!(q.dmg, 0, "only the cleared bits were set");
+        load_companion(&mut q, "{zc:{dmg:255}}").unwrap();
+        assert_eq!(q.dmg, 3);
+        load_companion(&mut q, "{zc:{dmg:2}}").unwrap();
+        assert_eq!(q.dmg, 2, "all without on is kept as read");
+        // A junk value in the struct is cleaned by sanitize as well.
+        let mut p = sample_with_dmg(0xFF);
+        p.sanitize(&build());
+        assert_eq!(p.dmg, 3);
     }
 
     /// UNIT-PJSON-002

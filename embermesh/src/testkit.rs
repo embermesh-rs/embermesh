@@ -423,6 +423,30 @@ pub struct RecordingRadioCtl {
     pub last_tx_ms: Option<u32>,
     /// Every `request_recalibrate` call as `(from_c, to_c)`, oldest first.
     pub recal_requests: Vec<(i16, i16), 4>,
+    /// Whether the fake radio can capture damaged frames; `set_damaged_capture` reports it and
+    /// only then takes the flag.
+    pub supports_damaged: bool,
+    /// The damaged-capture flag, as last set on a radio that supports it.
+    pub damaged_capture: bool,
+    /// Injected damaged frames waiting for `take_damaged`, oldest first. See
+    /// [`RecordingRadioCtl::push_damaged`].
+    pub damaged: Deque<(RawFrame, RxMeta), 2>,
+}
+
+impl RecordingRadioCtl {
+    /// Queues a damaged frame for `take_damaged`. Returns false if the frame is longer than
+    /// [`MAX_TRANS_UNIT`] or the queue is full.
+    pub fn push_damaged(&mut self, frame: &[u8], snr_q4: i8, rssi_dbm: i16) -> bool {
+        let Ok(raw) = RawFrame::from_slice(frame) else {
+            return false;
+        };
+        let meta = RxMeta {
+            len: frame.len() as u8, // At most MAX_TRANS_UNIT (255).
+            snr_q4,
+            rssi_dbm,
+        };
+        self.damaged.push_back((raw, meta)).is_ok()
+    }
 }
 
 impl RadioCtl for RecordingRadioCtl {
@@ -491,6 +515,19 @@ impl RadioCtl for RecordingRadioCtl {
     }
     fn recal_count(&self) -> u32 {
         self.recal_requests.len() as u32
+    }
+    fn set_damaged_capture(&mut self, on: bool) -> bool {
+        if self.supports_damaged {
+            self.damaged_capture = on;
+        }
+        self.supports_damaged
+    }
+    fn take_damaged(&mut self, buf: &mut [u8; MAX_TRANS_UNIT]) -> Option<RxMeta> {
+        // Drains whatever was injected, whatever the capture flag says, so a test need not
+        // order its calls.
+        let (frame, meta) = self.damaged.pop_front()?;
+        buf[..frame.len()].copy_from_slice(&frame);
+        Some(meta)
     }
     fn dc_restarts(&self) -> u32 {
         self.dc_restarts
@@ -736,6 +773,40 @@ mod tests {
         assert_eq!(r.take_send_outcome(), None);
         assert_eq!(r.tx_log.len(), 1);
         assert_eq!(r.est_airtime_ms(10), 50);
+    }
+
+    #[test]
+    fn recording_radio_ctl_damaged_frames() {
+        let mut c = RecordingRadioCtl::default();
+        // A radio without capture refuses the flag and keeps nothing.
+        assert!(!c.set_damaged_capture(true));
+        assert!(!c.damaged_capture);
+        c.supports_damaged = true;
+        assert!(c.set_damaged_capture(true));
+        assert!(c.damaged_capture);
+        assert!(c.set_damaged_capture(false));
+        assert!(!c.damaged_capture);
+
+        let mut buf = [0u8; MAX_TRANS_UNIT];
+        assert_eq!(c.take_damaged(&mut buf), None, "empty queue");
+        assert!(c.push_damaged(&[1, 2, 3], -4, -100));
+        assert!(c.push_damaged(&[9], 0, -60));
+        let m = c.take_damaged(&mut buf).expect("oldest first");
+        assert_eq!((m.len, m.snr_q4, m.rssi_dbm), (3, -4, -100));
+        assert_eq!(&buf[..3], &[1, 2, 3]);
+        let m = c.take_damaged(&mut buf).expect("second frame");
+        assert_eq!((m.len, m.snr_q4, m.rssi_dbm), (1, 0, -60));
+        assert_eq!(buf[0], 9);
+        assert_eq!(c.take_damaged(&mut buf), None);
+
+        // Too long for a frame, and a full queue, are refused.
+        assert!(!c.push_damaged(&[0u8; MAX_TRANS_UNIT + 1], 0, 0));
+        assert!(
+            c.push_damaged(&[0u8; MAX_TRANS_UNIT], 0, 0),
+            "a full-size frame fits"
+        );
+        assert!(c.push_damaged(&[7], 0, 0));
+        assert!(!c.push_damaged(&[7], 0, 0), "queue of 2 is full");
     }
 
     #[test]
