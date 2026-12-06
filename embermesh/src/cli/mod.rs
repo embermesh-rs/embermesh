@@ -66,6 +66,10 @@ pub const LOCAL_REPLY_MAX: usize = 255;
 /// Bluetooth the command answers as upstream.
 pub const WIFI_PWD_REFUSED: &str = "> Err - not available over WiFi";
 
+/// The companion's reply to a CLI command it refuses from the app over TCP (WiFi), which has no
+/// authentication (`set find.allow`).
+pub const REFUSED_OVER_WIFI: &str = "Err - not available over WiFi";
+
 /// One command in flight.
 pub(crate) struct Cx<'a> {
     pub(crate) host: &'a mut dyn CliHost,

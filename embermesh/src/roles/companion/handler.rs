@@ -59,6 +59,14 @@ pub const ACK_TABLE_SIZE: usize = 16;
 pub const ADVERT_PATH_TABLE_SIZE: usize = 16;
 /// Frames waiting for the link (replies held while it is busy, and pushes).
 pub const OUT_QUEUE_SIZE: usize = 8;
+
+/// A frame waiting for the link.
+#[derive(Debug, Clone)]
+pub(crate) struct OutFrame {
+    pub(crate) frame: Frame,
+    /// It carries a secret: trusted links only.
+    pub(crate) secret: bool,
+}
 /// Remote CLI commands queued for the role.
 pub const REMOTE_CLI_QUEUE: usize = 4;
 /// Intact messages noted for damaged-packet recovery between two role steps.
@@ -362,7 +370,7 @@ pub struct CompanionHandler {
     /// A client is connected; pushes are dropped otherwise.
     pub(crate) link_up: bool,
     /// Frames for the link, oldest first.
-    pub(crate) out: Deque<Frame, OUT_QUEUE_SIZE>,
+    pub(crate) out: Deque<OutFrame, OUT_QUEUE_SIZE>,
     pub(crate) offline: OfflineQueue,
     /// The last peeked offline message is not yet acknowledged by the app.
     pub(crate) sync_pending: bool,
@@ -600,11 +608,23 @@ impl CompanionHandler {
     /// Queues a reply (`writeFrame`). False when nobody is connected or the outbox is full; the
     /// caller then retries or gives up as ZephCore does.
     pub(crate) fn reply(&mut self, frame: &[u8]) -> bool {
+        self.queue_out(frame, false)
+    }
+
+    /// Queues a reply that carries a secret (the private key, the WiFi password): it goes to
+    /// trusted links only ([`CompanionLink::try_send_trusted`]), never to a TCP client.
+    ///
+    /// [`CompanionLink::try_send_trusted`]: crate::link::CompanionLink::try_send_trusted
+    pub(crate) fn reply_secret(&mut self, frame: &[u8]) -> bool {
+        self.queue_out(frame, true)
+    }
+
+    fn queue_out(&mut self, frame: &[u8], secret: bool) -> bool {
         if !self.link_up || frame.is_empty() || frame.len() > MAX_FRAME_SIZE {
             return false;
         }
         match Frame::from_slice(frame) {
-            Ok(f) => self.out.push_back(f).is_ok(),
+            Ok(frame) => self.out.push_back(OutFrame { frame, secret }).is_ok(),
             Err(_) => false,
         }
     }
@@ -627,7 +647,7 @@ impl CompanionHandler {
     /// Drops every frame not yet handed to the link, wiping them.
     pub(crate) fn clear_out(&mut self) {
         while let Some(mut f) = self.out.pop_front() {
-            f.zeroize();
+            f.frame.zeroize();
         }
     }
 

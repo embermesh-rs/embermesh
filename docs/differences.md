@@ -353,6 +353,23 @@ What differs from ZephCore:
 - **`get wifi.pwd` is refused over TCP.** The app CLI replies `> Err - not available over WiFi`
   instead of the password. Over Bluetooth, and on the USB console, it replies the password as in
   ZephCore. `set wifi.pwd` and the other `wifi.*` commands work over TCP.
+- **Secret replies never go to TCP.** The private key export, `get prv.key` and `get wifi.pwd`
+  answered over Bluetooth or USB go to Bluetooth and USB only, not to a TCP client connected at the
+  same time (ZephCore and upstream send every reply to every link). With the TCP port in the image,
+  a v-contact CLI command whose reply would carry the key or the WiFi password replies
+  `Err - not available over WiFi`, because the reply becomes a message any app can sync.
+- **No signing, PIN change or PIN read over TCP.** `CMD_SIGN_START`, `CMD_SIGN_DATA`,
+  `CMD_SIGN_FINISH` and `CMD_SET_DEVICE_PIN` reply `RESP_CODE_DISABLED`; `CMD_DEVICE_QUERY` reports
+  the Bluetooth PIN as 0.
+- **No remote powers granted over TCP.** A contact added or updated over TCP never gets the
+  remote-CLI permission (an existing contact keeps its stored one), and the app CLI's
+  `set find.allow` replies `Err - not available over WiFi`.
+- **A remote contact cannot read the WiFi password.** `get wifi.pwd` is not among the commands a
+  remote contact with the remote-CLI permission may run (upstream allows it); it gets
+  `Unknown command`. This holds on every companion with WiFi.
+- **A slow TCP client does not hold up Bluetooth and USB.** Replies that find the TCP queue full
+  are dropped for TCP only, and a queue that stays full for 2 seconds closes the client. In
+  ZephCore a stuck send closes the client after 2 seconds as well.
 - **One client at a time, with a keep-alive.** As in ZephCore, a second client is refused while one
   is connected. EmberMesh also sends a keep-alive every 10 seconds and drops a client silent for
   30 seconds. ZephCore has no keep-alive, so a client that vanished can hold its slot there.

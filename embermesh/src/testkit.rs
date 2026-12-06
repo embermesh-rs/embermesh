@@ -105,6 +105,12 @@ pub struct QueueLink<const N: usize> {
     pub sync_finished: u32,
     /// The trust [`CompanionLink::try_recv_with_trust`] reports (a TCP link is untrusted).
     pub trust: LinkTrust,
+    /// A second, untrusted client on the same fan-out (a TCP app): while true, every frame
+    /// sent with [`CompanionLink::try_send`] is copied to [`tcp_tx`](Self::tcp_tx), and frames
+    /// sent with [`CompanionLink::try_send_trusted`] are not.
+    pub tcp_listening: bool,
+    /// What the untrusted client received.
+    pub tcp_tx: Deque<Frame, N>,
 }
 
 impl<const N: usize> Default for QueueLink<N> {
@@ -123,6 +129,8 @@ impl<const N: usize> QueueLink<N> {
             events: Deque::new(),
             sync_finished: 0,
             trust: LinkTrust::Trusted,
+            tcp_listening: false,
+            tcp_tx: Deque::new(),
         }
     }
 
@@ -160,6 +168,17 @@ impl<const N: usize> CompanionLink for QueueLink<N> {
         !self.connected || self.tx.is_full()
     }
     fn try_send(&mut self, frame: &[u8]) -> Result<(), LinkBusy> {
+        if self.is_write_busy() {
+            return Err(LinkBusy);
+        }
+        let f = Frame::from_slice(frame).map_err(|_| LinkBusy)?;
+        if self.tcp_listening {
+            // The untrusted client drops what it has no room for, as the TCP link does.
+            let _ = self.tcp_tx.push_back(f.clone());
+        }
+        self.tx.push_back(f).map_err(|_| LinkBusy)
+    }
+    fn try_send_trusted(&mut self, frame: &[u8]) -> Result<(), LinkBusy> {
         if self.is_write_busy() {
             return Err(LinkBusy);
         }

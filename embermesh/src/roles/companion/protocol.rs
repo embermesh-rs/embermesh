@@ -4,6 +4,7 @@
 use zeroize::Zeroizing;
 
 use meshcore::advert::ADV_TYPE_NONE;
+use meshcore::chat::contact::CONTACT_FLAG_REMOTE_CLI;
 use meshcore::chat::{
     ChatHandler, ContactInfo, MAX_TEXT_LEN, OUT_PATH_UNKNOWN, REQ_TYPE_GET_STATUS, SendRoute, Sent,
 };
@@ -295,7 +296,8 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                     let mut rsp = Zeroizing::new([0u8; 1 + PRV_KEY_SIZE]);
                     rsp[0] = RESP_CODE_PRIVATE_KEY;
                     rsp[1..].copy_from_slice(&blob[..PRV_KEY_SIZE]);
-                    self.h().reply(&rsp[..]);
+                    // Never to a TCP client, also when the request came over Bluetooth or USB.
+                    self.h().reply_secret(&rsp[..]);
                 } else {
                     self.h().reply(&[RESP_CODE_DISABLED]);
                 }
@@ -329,6 +331,11 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             }
             CMD_GET_CHANNEL => self.cmd_get_channel(d),
             CMD_SET_CHANNEL => self.cmd_set_channel(d, sys),
+            // No signing over an untrusted link (TCP): the node's key would sign for anyone on
+            // the LAN, and the sign buffer is shared with the other links.
+            CMD_SIGN_START | CMD_SIGN_DATA | CMD_SIGN_FINISH if self.rx_untrusted => {
+                self.h().reply(&[RESP_CODE_DISABLED]);
+            }
             CMD_SIGN_START => {
                 self.sign.clear();
                 self.sign.active = true;
@@ -368,6 +375,11 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 }
             }
             CMD_SEND_TRACE_PATH => self.cmd_send_trace(d, sys),
+            // The Bluetooth PIN is not changed over an untrusted link (TCP): it would let someone
+            // on the LAN pair a trusted link.
+            CMD_SET_DEVICE_PIN if self.rx_untrusted => {
+                self.h().reply(&[RESP_CODE_DISABLED]);
+            }
             CMD_SET_DEVICE_PIN => {
                 if d.len() >= 5 {
                     let pin = le32(d, 1);
@@ -540,6 +552,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
 
     fn cmd_device_query(&mut self, d: &[u8]) {
         let cfg = *self.cfg.get();
+        let untrusted = self.rx_untrusted;
         let h = self.h();
         if d.len() < 2 {
             h.err(ERR_CODE_ILLEGAL_ARG);
@@ -551,7 +564,10 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             firmware_ver_code: FIRMWARE_VER_CODE,
             max_contacts_div2: (real / 2).min(255) as u8,
             max_group_channels: CH.min(255) as u8,
-            ble_pin: if h.prefs.ble_pin != 0 {
+            // Not over an untrusted link (TCP): with the PIN, someone on the LAN could pair.
+            ble_pin: if untrusted {
+                0
+            } else if h.prefs.ble_pin != 0 {
                 h.prefs.ble_pin
             } else {
                 DEFAULT_BLE_PIN
@@ -626,6 +642,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         }
         let line = c_str(&d[1..]);
         let mut reply = self.run_cli(line, 0, CliSource::App, sys, fx);
+        let secret = self.cli_secret;
         // `handleCommand` is false for an empty reply; the request tag stays in front.
         let trimmed = &line[line.iter().take_while(|&&b| b == b' ').count()..];
         let tag = if trimmed.len() > 4 && trimmed[2] == b'|' {
@@ -640,7 +657,11 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         rsp[0] = RESP_CODE_CLI_REPLY;
         let n = reply.len().min(MAX_FRAME_SIZE - 1);
         rsp[1..1 + n].copy_from_slice(&reply.as_bytes()[..n]);
-        self.h().reply(&rsp[..1 + n]);
+        if secret {
+            self.h().reply_secret(&rsp[..1 + n]);
+        } else {
+            self.h().reply(&rsp[..1 + n]);
+        }
     }
 
     fn cmd_send_txt_msg(&mut self, d: &[u8], sys: &mut Sys<'_>) {
@@ -818,6 +839,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         let mut i = 1 + PUB_KEY_SIZE;
         c.adv_type = d[i];
         c.flags = d[i + 1];
+        // Over an untrusted link (TCP) the remote-CLI permission cannot be granted: the flag
+        // keeps its stored value (off for a new contact).
+        let keep_remote_cli = self.rx_untrusted;
         c.out_path_len = d[i + 2];
         i += 3;
         c.out_path.copy_from_slice(&d[i..i + MAX_PATH_SIZE]);
@@ -845,11 +869,18 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 // The stored advert timestamp is the replay guard of adverts: the app may raise
                 // it, never lower it.
                 c.last_advert_timestamp = c.last_advert_timestamp.max(e.last_advert_timestamp);
+                if keep_remote_cli {
+                    c.flags =
+                        (c.flags & !CONTACT_FLAG_REMOTE_CLI) | (e.flags & CONTACT_FLAG_REMOTE_CLI);
+                }
                 *e = c;
                 true
             } else if !h.contacts_room(x.tables().num_contacts()) {
                 false // the file could no longer be saved
             } else {
+                if keep_remote_cli {
+                    c.flags &= !CONTACT_FLAG_REMOTE_CLI;
+                }
                 let added = x.add_contact(h, c);
                 h.known_contacts = x.tables().num_contacts();
                 added
@@ -1688,7 +1719,11 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         line[0] = line[0].to_ascii_lowercase();
         let text = c_str(&line[..n]);
         let reply = self.run_cli(text, 0, CliSource::App, sys, fx);
-        if !reply.is_empty() {
+        // The reply becomes a message any connected app can sync: with a TCP port in this image,
+        // one carrying a secret is withheld.
+        if self.cli_secret && self.caps.get().companion_wifi {
+            self.vc_queue_text(crate::cli::REFUSED_OVER_WIFI, sys);
+        } else if !reply.is_empty() {
             self.vc_queue_text(reply.as_str(), sys);
         }
     }

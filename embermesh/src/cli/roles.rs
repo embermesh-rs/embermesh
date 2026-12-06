@@ -187,7 +187,9 @@ fn strtoul_hex(s: &[u8]) -> (u32, bool) {
 
 /// The commands upstream's companion handles; a remote contact reaches nothing else.
 fn is_upstream_companion_command(cmd: &[u8]) -> bool {
-    const EXACT: [&[u8]; 37] = [
+    // `get wifi.pwd` is left out (upstream has it): a remote contact never reads the WiFi
+    // password.
+    const EXACT: [&[u8]; 36] = [
         b"get radio",
         b"get freq",
         b"get af",
@@ -206,7 +208,6 @@ fn is_upstream_companion_command(cmd: &[u8]) -> bool {
         b"poweroff",
         b"shutdown",
         b"get name",
-        b"get wifi.pwd",
         b"set wifi.clear",
         b"get wifi.ssid",
         b"get wifi.enabled",
@@ -469,6 +470,7 @@ fn wifi_cli(cx: &mut Cx<'_>, command: &[u8]) -> bool {
     } else if command == b"get wifi.pwd" && !cx.host.wifi_password_readable() {
         say!(cx, crate::cli::WIFI_PWD_REFUSED);
     } else if command == b"get wifi.pwd" {
+        cx.host.note_secret_reply();
         cx.r.set_str(cx.base, "> ");
         let s = cx.host.prefs().wifi_pwd;
         cx.r.push_bytes(&s);
