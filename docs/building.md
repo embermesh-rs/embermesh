@@ -116,7 +116,7 @@ nRF52840 images (19):
 | RAK3401 + RAK13302 1 W | `rak3401_1w_{repeater,companion}`, `rak3401_1w_repeater_bridge_rs232` | `0x26000` |
 
 The `repeater_bridge_rs232` images are the repeater with an RS232 bridge: see
-[bridges.md](bridges.md). They are built but not released.
+[bridges.md](bridges.md). They are released for the XIAO nRF52840 and the RAK3401.
 
 nRF54L15 images (7, plus a `-dev` copy of each): `xiao_nrf54l15_{repeater,companion,room_server,sensor,kiss}` and, for the
 AB Labs XIAO LR2021 carrier (`xiao54lr`, feature `lr2021`), `ablabs_xiao_nrf54l15_lr2021_{companion,repeater}`. The carrier's
@@ -129,13 +129,13 @@ ESP32-S3 images (19, built last):
 
 | Board | Images | Status |
 |---|---|---|
-| Seeed XIAO ESP32-S3 + Wio-SX1262 (8 MB) | `xiao_esp32s3_{companion,repeater,room_server,sensor,kiss}`, `xiao_esp32s3_{repeater,room_server}_uplink`, `xiao_esp32s3_observer`, `xiao_esp32s3_repeater_bridge_{rs232,espnow}` | The release board. The observer and the `_uplink` images are released. The bridge images are built, not released yet. |
+| Seeed XIAO ESP32-S3 + Wio-SX1262 (8 MB) | `xiao_esp32s3_{companion,repeater,room_server,sensor,kiss}`, `xiao_esp32s3_{repeater,room_server}_uplink`, `xiao_esp32s3_observer`, `xiao_esp32s3_repeater_bridge_{rs232,espnow}` | The release board. The observer, the `_uplink` images and the bridge images are released. |
 | RAK3112 (the ESP32-S3 module on the RAK3312 core, 16 MB) | `rak3112_{repeater,room_server,sensor,kiss}`, `rak3112_{repeater,room_server}_uplink`, `rak3112_observer`, `rak3112_repeater_bridge_{rs232,espnow}` | Development and test only. Built, never released, until it has been soaked. No companion image. |
 
 The `repeater_bridge_rs232` and `repeater_bridge_espnow` images are the repeater with a bridge to a
 second repeater: see [bridges.md](bridges.md). They are the node role `repeater`, so an OTA moves a
 node between them and the plain repeater. Their warn targets are 872 KiB (RS232) and 880 KiB
-(ESP-NOW). The release keeps them out of its assets (`BRIDGE_RELEASED` in `xtask/src/table.rs`).
+(ESP-NOW). The XIAO nRF52840, RAK3401 and XIAO ESP32-S3 bridge images are released; the RAK3112 ones are dev and test only (`BRIDGE_RELEASED` in `xtask/src/table.rs`).
 
 The `repeater` and `room_server` images carry WiFi OTA only (about 830 KiB, warn target 872 KiB). The
 `repeater_uplink` and `room_server_uplink` images are the same roles with the MQTT broker uplink

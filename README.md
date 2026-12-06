@@ -18,7 +18,8 @@ Roles: **companion** (phone app over BLE or USB), **repeater**, **room server**,
 **KISS modem**, and on the ESP32-S3 boards the **observer** (hears the mesh and publishes each
 packet as JSON to an MQTT broker over WiFi; ZephCore-compatible; released for the XIAO ESP32-S3; see
 [docs/observer.md](docs/observer.md)). Separate **bridge repeater** images join two repeaters over
-a serial cable (RS232) or ESP-NOW; they are built, not released yet (see
+a serial cable (RS232) or ESP-NOW. They are released for the XIAO nRF52840, RAK3401 and XIAO
+ESP32-S3; the RAK3112 ones are for development and test only (see
 [docs/bridges.md](docs/bridges.md)).
 
 ## Supported boards

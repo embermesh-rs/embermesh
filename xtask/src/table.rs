@@ -454,9 +454,10 @@ const OBSERVER_RELEASED: bool = true;
 /// the hardware tests and a 24 h soak (the XIAO ones; the RAK3112 images stay dev and test only).
 const UPLINK_RELEASED: bool = true;
 /// Whether the `repeater-bridge-rs232` and `repeater-bridge-espnow` images go into the release
-/// assets. They are built and tested, but not released until they have passed the hardware tests
-/// (two bridged repeaters, interop with upstream MeshCore) and a soak.
-const BRIDGE_RELEASED: bool = false;
+/// assets. They passed the hardware tests (two bridged repeaters, interop with stock upstream
+/// MeshCore bridge nodes) and a soak (the XIAO nRF52840, RAK3401 and XIAO ESP32-S3 ones; the
+/// RAK3112 images stay dev and test only).
+const BRIDGE_RELEASED: bool = true;
 /// Warn target (KiB) of the ESP32-S3 `repeater-bridge-rs232` images: the plain repeater's
 /// target. The first builds measured 853 KiB (874,080 to 874,096 bytes), 20 KiB above the plain
 /// repeater's 834 KiB: the async UART1 driver and transport task (about 8 KiB), the bridge logic,
@@ -614,7 +615,7 @@ pub const IMAGES: [Image; 54] = [
         S140V6_BASE,
         240,
     ),
-    // The repeater with the RS-232 bridge: built, not released until `BRIDGE_RELEASED`. The
+    // The repeater with the RS-232 bridge, released while `BRIDGE_RELEASED` (not on the RAK3112). The
     // role's size target, as the plain repeaters: the first builds measured 274 KiB (XIAO) and
     // 266 KiB (RAK3401), 10 KiB above the plain repeaters, with 5.6 KiB more static RAM (the
     // bridge's seen table, the queues and the UART buffers).
@@ -1386,7 +1387,7 @@ mod tests {
     /// The bridge images: RS-232 on the XIAO nRF52840, the RAK3401 and both ESP32-S3 boards,
     /// ESP-NOW on the ESP32-S3 boards only; none on the T1, the T-Echo or the nRF54L15 boards (no
     /// free UART pins). Each runs the repeater role, so OTA moves a node between it and the plain
-    /// repeater, and none is released until `BRIDGE_RELEASED`.
+    /// repeater, and they are released only while `BRIDGE_RELEASED` (never on the RAK3112).
     #[test]
     fn bridge_rows_are_as_designed() {
         let rows: Vec<_> = IMAGES
