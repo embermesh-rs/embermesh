@@ -3738,16 +3738,74 @@ fn contacts_of(n: &mut Node) -> Vec<meshcore::chat::ContactInfo> {
     n.role.zc.inner_mut().tables().contacts().to_vec()
 }
 
+/// What the mesh keeps about received frames: whether its duplicate table holds `frame`, and
+/// its receive counters (the TX budget, which moves with time, is left out).
+#[derive(Debug, PartialEq)]
+struct MeshView {
+    seen: bool,
+    recv_flood: u32,
+    recv_direct: u32,
+    rx_air_ms: u32,
+    flood_dups: u32,
+    direct_dups: u32,
+}
+
+fn mesh_view(n: &Node, frame: &[u8]) -> MeshView {
+    let mut p = meshcore::packet::Packet::new();
+    let seen = p.read_from(frame).is_ok() && n.role.mesh.tables().contains(&p);
+    let st = n.role.mesh.stats();
+    let t = n.role.mesh.tables();
+    MeshView {
+        seen,
+        recv_flood: st.recv_flood,
+        recv_direct: st.recv_direct,
+        rx_air_ms: st.rx_air_ms,
+        flood_dups: t.num_flood_dups(),
+        direct_dups: t.num_direct_dups(),
+    }
+}
+
 /// Feeds `frame` to B as a damaged frame, runs B past the hold, and checks that B did nothing
-/// a received frame does: no transmission, no contact or path change, no remote CLI job.
+/// a received frame does: no transmission, no contact or path change, no remote CLI job, and
+/// nothing in the mesh's duplicate table or receive counters.
 fn feed_damaged(b: &mut Node, frame: &[u8]) {
     let before = contacts_of(b);
+    let mesh_before = mesh_view(b, frame);
     assert!(b.rig.radio.push_damaged(frame, 20, -90));
-    idle(b, 12_000);
+    idle(b, 20_000);
     assert!(b.rig.radio.damaged.is_empty(), "the frame was taken");
     assert!(b.radio().tx_log.is_empty(), "a damaged frame causes no TX");
     assert_eq!(contacts_of(b), before, "contacts and paths unchanged");
     assert!(b.role.handler().cli_queue.is_empty(), "no CLI job");
+    let mesh_after = mesh_view(b, frame);
+    // Unless an intact copy put it there before (a test of that case), the damaged packet is
+    // not in the seen table.
+    assert!(
+        mesh_before.seen || !mesh_after.seen,
+        "the damaged packet entered the seen table"
+    );
+    assert_eq!(
+        mesh_after, mesh_before,
+        "seen table and receive counters unchanged"
+    );
+}
+
+/// The negative control for `feed_damaged`'s mesh checks: the same bytes received as a clean
+/// frame do enter the seen table and move the receive counters, so the checks can fail.
+#[test]
+fn the_mesh_checks_of_a_damaged_frame_can_fail() {
+    let (mut a, mut b) = dmg_pair();
+    let mut f = grp_frame(&mut a, DMG_RTC - 60, b"hello there, this text spans blocks");
+    let ct = ct_offset(&f, false);
+    f[ct + 16 + 3] ^= 0x10;
+    let before = mesh_view(&b, &f);
+    assert!(!before.seen);
+    assert!(b.radio().push_rx(&f, 20, -90));
+    idle(&mut b, 1000);
+    let after = mesh_view(&b, &f);
+    assert!(after.seen, "a clean receive marks the packet seen");
+    assert_ne!(after, before);
+    assert!(after.recv_flood > before.recv_flood);
 }
 
 #[test]
@@ -3756,15 +3814,22 @@ fn dmg_cli_toggles_capture_and_saves_the_prefs() {
     n.rig.radio.supports_damaged = true;
     assert_eq!(app_cli(&mut n, "get dmg"), "> off");
     n.drain();
+    // On drops a frame left in the radio's slot from before, too.
+    assert!(n.rig.radio.push_damaged(&[1, 2, 3], 0, -90));
     assert!(n.rig.link.push_rx(b"\x42dmg on"));
     let fx = n.step();
     assert!(fx.save.contains(SaveMask::PREFS));
     n.drain();
     assert!(n.rig.radio.damaged_capture);
+    assert!(
+        n.rig.radio.damaged.is_empty(),
+        "the slot was drained on enable"
+    );
     assert_eq!(n.role.prefs().dmg, crate::prefs::DMG_ON);
     assert_eq!(
         app_cli(&mut n, "get dmg"),
-        "> on all=off chan=none crc=0 read=0 shown=0 fixed=0 hidden=0 merged=0 dropped=0"
+        "> on all=off chan=none crc=0 read=0 shown=0 fixed=0 hidden=0 merged=0 dropped=0 \
+         unfinished=0"
     );
     assert_eq!(app_cli(&mut n, "set dmg.all on"), "OK");
     assert_eq!(
@@ -3877,12 +3942,16 @@ fn damaged_channel_message_goes_to_the_damaged_channel_and_changes_nothing() {
     let cm = ChannelMsg::decode(&m).expect("channel message");
     assert_eq!((cm.channel_idx, cm.timestamp), (1, ts));
     assert_eq!(cm.path_len, meshcore::chat::OUT_PATH_UNKNOWN);
-    assert!(cm.text.starts_with(b"dmg"), "{:?}", cm.text);
-    assert!(
-        cm.text.windows(6).any(|w| w == b"Public"),
-        "labelled with the channel"
+    // The one flipped bit is repaired, so the MAC matches: the whole text, verified.
+    let a_name =
+        std::string::String::from_utf8_lossy(meshcore::txt::c_str(&a.role.prefs().node_name))
+            .into_owned();
+    assert_eq!(
+        std::str::from_utf8(cm.text).expect("UTF-8"),
+        std::format!("dmg+ #Public: {a_name}: hello there, this text spans blocks")
     );
-    assert!(app_cli(&mut b, "get dmg").contains(" chan=1 crc=1 read=1 shown=1"));
+    let st = app_cli(&mut b, "get dmg");
+    assert!(st.contains(" chan=1 crc=1 read=1 shown=1 fixed=1 "), "{st}");
     // Quiet: the UI does not count it as new mail.
     assert_eq!(b.role.handler().offline.total(), 0);
 }
@@ -3994,8 +4063,16 @@ fn damaged_dm_is_never_acked_and_a_damaged_cli_command_never_runs() {
     let m = b.one(&[CMD_SYNC_NEXT_MESSAGE]);
     let cm = ChannelMsg::decode(&m).expect("delivered as a channel message");
     assert_eq!((cm.channel_idx, cm.timestamp), (1, ts));
-    assert!(cm.text.starts_with(b"dmg"), "{:?}", cm.text);
-    assert!(cm.text.contains(&b'@'), "labelled with the contact");
+    // Repaired and verified; labelled with the contact's name.
+    let a_name =
+        std::string::String::from_utf8_lossy(meshcore::txt::c_str(&a.role.prefs().node_name))
+            .into_owned();
+    assert_eq!(
+        std::str::from_utf8(cm.text).expect("UTF-8"),
+        std::format!("dmg+ @{a_name}: a direct message to you")
+    );
+    let st = app_cli(&mut b, "get dmg");
+    assert!(st.contains(" shown=1 fixed=1 "), "{st}");
 
     // A CLI command with damage in a later block: nothing runs, nothing is sent back.
     let mut f = dm_frame(&mut a, &bk, 1, ts + 1, b"set name Mallory-the-long");

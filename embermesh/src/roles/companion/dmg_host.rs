@@ -11,7 +11,6 @@
 use core::fmt;
 
 use heapless::Vec;
-use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 use meshcore::chat::{ChatTables, OUT_PATH_UNKNOWN};
@@ -31,13 +30,16 @@ use crate::effects::{Effects, SaveMask};
 use crate::prefs::{DMG_ALL, DMG_ON};
 use crate::role::Sys;
 
-/// Damaged frames taken from the radio per step (its slot holds one; this only bounds a loop).
-const DMG_TAKE_PER_STEP: usize = 4;
 /// Engine steps per role step: each is one MAC check or one repair chunk, so the executor runs
 /// other tasks between chunks. The role's deadline brings it back at once when work is left.
 const DMG_STEPS_PER_EVENT: usize = 2;
 /// The only channel name results are delivered to, matched exactly.
 const DAMAGED_NAME: &[u8] = b"Damaged";
+/// The key of the `#damaged` hashtag channel: the first 16 bytes of `SHA-256("#damaged")`
+/// (a unit test checks it against the hash).
+const DAMAGED_HASHTAG_KEY: [u8; 16] = [
+    0x57, 0x87, 0xE5, 0xB2, 0x86, 0x89, 0xB2, 0x38, 0x4A, 0x2E, 0xB9, 0x42, 0xDC, 0xC2, 0x1C, 0xF6,
+];
 
 /// The node's keys as the engine sees them: the chat tables and the identity.
 pub(super) struct ChatKeys<'a> {
@@ -68,11 +70,7 @@ fn is_damaged_channel(d: &meshcore::chat::ChannelDetails) -> bool {
     }
     let s = &d.channel.secret;
     let short = s[16..].iter().all(|&b| b == 0);
-    if short && s[..16] == PUBLIC_PSK {
-        return false;
-    }
-    let tag = Sha256::digest(b"#damaged");
-    !(short && s[..16] == tag[..16])
+    !(short && (s[..16] == PUBLIC_PSK || s[..16] == DAMAGED_HASHTAG_KEY))
 }
 
 impl DmgKeys for ChatKeys<'_> {
@@ -253,14 +251,6 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         f(&mut self.dmg, &mut keys)
     }
 
-    /// Whether the mesh already holds this frame's packet hash: the payload arrived intact
-    /// (only the header or path was damaged), so the message was handled, or is a replay. A
-    /// read-only lookup; the duplicate table is never written for a damaged frame.
-    fn dmg_already_seen(&self, frame: &[u8]) -> bool {
-        let mut p = Packet::new();
-        p.read_from(frame).is_ok() && self.mesh.tables().contains(&p)
-    }
-
     /// After the mesh poll, while recovery is on: hands the intact notes and the damaged frames
     /// to the engine, then does a bounded amount of its work and queues what it delivers.
     pub(super) fn dmg_poll(&mut self, sys: &mut Sys<'_>) {
@@ -271,25 +261,24 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         let rtc_now = sys.env.rtc.now();
         while let Some(mut n) = self.h().dmg_intact.pop_front() {
             let len = usize::from(n.len).min(DMG_INTACT_TEXT);
-            self.dmg
-                .note_intact(n.target, n.ts, TXT_TYPE_PLAIN, &n.text[..len]);
+            self.dmg.note_intact(n.target, n.ts, &n.text[..len]);
             n.text.zeroize();
         }
-        // A buffer of its own: damaged bytes never share the mesh's receive buffers.
+        // The radio's slot holds one frame. A buffer of its own: damaged bytes never share the
+        // mesh's receive buffers.
         let mut buf = Zeroizing::new([0u8; MAX_TRANS_UNIT]);
-        for _ in 0..DMG_TAKE_PER_STEP {
-            let Some(meta) = sys.radio.take_damaged(&mut buf) else {
-                break;
-            };
+        if let Some(meta) = sys.radio.take_damaged(&mut buf) {
             let len = usize::from(meta.len).min(MAX_TRANS_UNIT);
-            if len == 0 {
-                continue;
+            let mut pkt = Packet::new();
+            let parsed = len > 0 && pkt.read_from(&buf[..len]).is_ok();
+            // A frame whose packet hash the mesh already holds arrived with its payload intact
+            // (only the header or path was damaged): it was handled, or is a replay. A
+            // read-only lookup; the duplicate table is never written for a damaged frame.
+            if len > 0 && !(parsed && self.mesh.tables().contains(&pkt)) {
+                let p = parsed.then_some(&pkt);
+                self.with_dmg(|d, k| d.ingest_packet(p, meta, now, rtc_now, k));
             }
-            let frame = &buf[..len];
-            if self.dmg_already_seen(frame) {
-                continue;
-            }
-            self.with_dmg(|d, k| d.ingest(frame, meta, now, rtc_now, k));
+            pkt.payload.zeroize();
         }
         for _ in 0..DMG_STEPS_PER_EVENT {
             if let Some(d) = self.with_dmg(|e, k| e.step(now, k)) {
@@ -312,9 +301,14 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             text: &d.text,
         };
         let mut frame = Zeroizing::new([0u8; MAX_FRAME_SIZE]);
-        if let Some(n) = msg.encode(&mut frame[..]) {
-            h.offline.push_quiet(&frame[..n], h.sync_pending);
-            h.push_msg_waiting(now);
+        match msg.encode(&mut frame[..]) {
+            Some(n) => {
+                h.offline.push_quiet(&frame[..n], h.sync_pending);
+                h.push_msg_waiting(now);
+            }
+            // Not expected (the text always fits the frame), but if it happens the message was
+            // not shown.
+            None => self.dmg.note_not_shown(),
         }
     }
 
@@ -324,8 +318,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
     }
 
     /// Sets recovery on or off and `dmg.all`; saves the prefs on a change. Capture follows a
-    /// change of the on flag only; off drops the frame waiting in the radio's slot and the
-    /// intact notes.
+    /// change of the on flag only. Either change drops a frame left in the radio's slot and the
+    /// intact notes, so recovery starts and ends empty: on drains before capture starts, off
+    /// after it stops.
     fn dmg_apply(&mut self, on: bool, all: bool, sys: &mut Sys<'_>, fx: &mut Effects) {
         let was_on = self.dmg.on();
         let v = (u8::from(on) * DMG_ON) | (u8::from(all) * DMG_ALL);
@@ -338,18 +333,18 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         if on == was_on {
             return;
         }
-        sys.radio.set_damaged_capture(on);
         if !on {
-            let mut buf = Zeroizing::new([0u8; MAX_TRANS_UNIT]);
-            for _ in 0..DMG_TAKE_PER_STEP {
-                if sys.radio.take_damaged(&mut buf).is_none() {
-                    break;
-                }
-            }
-            let h = self.h();
-            while let Some(mut n) = h.dmg_intact.pop_front() {
-                n.text.zeroize();
-            }
+            sys.radio.set_damaged_capture(false);
+        }
+        // The slot holds one frame.
+        let mut buf = Zeroizing::new([0u8; MAX_TRANS_UNIT]);
+        let _ = sys.radio.take_damaged(&mut buf);
+        let h = self.h();
+        while let Some(mut n) = h.dmg_intact.pop_front() {
+            n.text.zeroize();
+        }
+        if on {
+            sys.radio.set_damaged_capture(true);
         }
     }
 
@@ -397,5 +392,16 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             DmgCmd::GetLog => self.with_dmg(|d, k| d.write_log(out, k, now, LOCAL_REPLY_MAX)),
         };
         Some(reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn hashtag_key_is_the_hash_of_the_name() {
+        assert_eq!(DAMAGED_HASHTAG_KEY[..], Sha256::digest(b"#damaged")[..16]);
     }
 }

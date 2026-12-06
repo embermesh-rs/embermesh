@@ -33,7 +33,7 @@ use heapless::Vec;
 use zeroize::{Zeroize, Zeroizing};
 
 use meshcore::consts::{
-    CIPHER_BLOCK_SIZE, CIPHER_MAC_SIZE, MAX_PACKET_PAYLOAD, PAYLOAD_TYPE_GRP_TXT,
+    CIPHER_BLOCK_SIZE, CIPHER_MAC_SIZE, MAX_FRAME_SIZE, MAX_PACKET_PAYLOAD, PAYLOAD_TYPE_GRP_TXT,
     PAYLOAD_TYPE_TXT_MSG, PAYLOAD_VER_1,
 };
 use meshcore::crypto::{BlockDecryptor, mac_matches};
@@ -45,6 +45,11 @@ use meshcore::txt::{TXT_PADDING_HINT, TXT_TYPE_PLAIN};
 pub const DMG_PENDING: usize = 3;
 /// How long a message is held for more copies (or an intact copy) before it is delivered.
 pub const DMG_HOLD_MS: u32 = 8_000;
+/// The longest hold: a message whose repair search is still running is held up to this long,
+/// so the search can finish. One search takes about 6.6 s of repair budget, so this covers it
+/// even when two held messages share the budget; past it the message is delivered as it is and
+/// counted as `unfinished`.
+pub const DMG_HOLD_MAX_MS: u32 = 2 * DMG_HOLD_MS;
 /// Longest ciphertext handled: 11 blocks.
 pub const DMG_MAX_CT: usize = 176;
 /// Message keys remembered as already seen (intact or shown).
@@ -63,8 +68,12 @@ pub const DMG_MAC_MAX: u8 = 32;
 pub const DMG_ALL_MAX_KEYS: usize = 64;
 /// Deliveries per minute; more are counted as `dropped`.
 pub const DMG_SHOW_PER_MIN: u8 = 6;
-/// Longest delivery text, in bytes.
-pub const DMG_TEXT_MAX: usize = 180;
+/// Longest delivery text, in bytes: what fits in one app frame after the header of a v3
+/// channel message (code, SNR, two reserved bytes, channel, path length, text type and a 4-byte
+/// timestamp). The text is cut at a character boundary to fit, so the app frame never cuts it.
+pub const DMG_TEXT_MAX: usize = MAX_FRAME_SIZE - CHANNEL_MSG_V3_HEADER;
+/// Bytes in front of the text in a v3 channel message (the older layout has 3 fewer).
+const CHANNEL_MSG_V3_HEADER: usize = 11;
 /// Shown in place of each unreadable block.
 pub const DMG_BAR: &str = "\u{2592}\u{2592}\u{2592}\u{2592}";
 
@@ -188,8 +197,12 @@ pub struct DmgStats {
     pub hidden: u32,
     /// Copies merged into a held message.
     pub merged: u32,
-    /// Messages not delivered because of the rate limit.
+    /// Messages not delivered because of the rate limit (or because the app frame could not
+    /// be built).
     pub dropped: u32,
+    /// Messages delivered while the repair search for their one bad block was unfinished
+    /// (the hold, extended up to [`DMG_HOLD_MAX_MS`] for the search, ran out first).
+    pub unfinished: u32,
 }
 
 impl DmgStats {
@@ -201,6 +214,7 @@ impl DmgStats {
         hidden: 0,
         merged: 0,
         dropped: 0,
+        unfinished: 0,
     };
 }
 
@@ -211,6 +225,8 @@ struct Entry {
     /// The MAC was checked with every block good.
     mac_tried: bool,
     verified: bool,
+    /// `mac2` holds a second MAC, from a later copy with the same block 0 ciphertext.
+    has_mac2: bool,
     nblocks: u8,
     mac_checks: u8,
     snr_q4: i8,
@@ -223,6 +239,8 @@ struct Entry {
     ts: u32,
     key: u64,
     mac: [u8; CIPHER_MAC_SIZE],
+    /// The MAC of a later copy that differs from `mac` (one of the two was damaged).
+    mac2: [u8; CIPHER_MAC_SIZE],
     ct: [u8; DMG_MAX_CT],
 }
 
@@ -231,6 +249,7 @@ impl Entry {
         used: false,
         mac_tried: false,
         verified: false,
+        has_mac2: false,
         nblocks: 0,
         mac_checks: 0,
         snr_q4: 0,
@@ -241,8 +260,35 @@ impl Entry {
         ts: 0,
         key: 0,
         mac: [0; CIPHER_MAC_SIZE],
+        mac2: [0; CIPHER_MAC_SIZE],
         ct: [0; DMG_MAX_CT],
     };
+
+    /// Zeroizes the ciphertext and blanks the entry.
+    fn wipe(&mut self) {
+        self.ct.zeroize();
+        *self = Self::BLANK;
+    }
+
+    /// The MACs a candidate may match: the frame's, and a later copy's if it differed.
+    fn macs(&self) -> ([[u8; CIPHER_MAC_SIZE]; 2], usize) {
+        ([self.mac, self.mac2], 1 + usize::from(self.has_mac2))
+    }
+
+    /// Keeps the MAC of a later copy with the same block 0 ciphertext (the same transmission,
+    /// so the same MAC) when it differs from the first one: one of the two was damaged, and
+    /// the checks then try both. Only the first such MAC is kept.
+    fn offer_mac(&mut self, ct: &[u8], mac: [u8; CIPHER_MAC_SIZE]) {
+        if self.verified || self.has_mac2 || mac == self.mac || ct.get(..BLK) != self.ct.get(..BLK)
+        {
+            return;
+        }
+        self.mac2 = mac;
+        self.has_mac2 = true;
+        // Both checks run again with the new MAC.
+        self.mac_tried = false;
+        self.repair = 0;
+    }
 
     fn n(&self) -> usize {
         usize::from(self.nblocks).min(DMG_MAX_CT / BLK)
@@ -273,8 +319,16 @@ impl Entry {
             && self.mac_checks < DMG_MAC_MAX
     }
 
-    fn due_ms(&self) -> u32 {
-        self.first_ms.wrapping_add(DMG_HOLD_MS)
+    /// When the hold ends: [`DMG_HOLD_MS`] after the first copy, or up to
+    /// [`DMG_HOLD_MAX_MS`] while a repair search is still running (`searching`: repairs may
+    /// run, there is a `Damaged` channel).
+    fn due_ms(&self, searching: bool) -> u32 {
+        let hold = if searching && self.needs_repair() {
+            DMG_HOLD_MAX_MS
+        } else {
+            DMG_HOLD_MS
+        };
+        self.first_ms.wrapping_add(hold)
     }
 
     /// Takes the good blocks of `ct` that this entry lacks; `false` if a block good in both
@@ -447,9 +501,7 @@ struct Frame {
 }
 
 impl Frame {
-    fn parse(frame: &[u8], all: bool, keys: &dyn DmgKeys) -> Option<Self> {
-        let mut pkt = Packet::new();
-        pkt.read_from(frame).ok()?;
+    fn parse(pkt: &Packet, all: bool, keys: &dyn DmgKeys) -> Option<Self> {
         if pkt.payload_ver() != PAYLOAD_VER_1 {
             return None;
         }
@@ -551,6 +603,21 @@ impl Dmg {
         rtc_now: u32,
         keys: &mut dyn DmgKeys,
     ) {
+        let mut pkt = Packet::new();
+        let parsed = pkt.read_from(frame).is_ok();
+        self.ingest_packet(parsed.then_some(&pkt), meta, now_ms, rtc_now, keys);
+    }
+
+    /// As [`ingest`](Self::ingest), for a frame the caller has already parsed; `None` for a
+    /// frame that did not parse (counted as `?`).
+    pub fn ingest_packet(
+        &mut self,
+        pkt: Option<&Packet>,
+        meta: RxMeta,
+        now_ms: u32,
+        rtc_now: u32,
+        keys: &mut dyn DmgKeys,
+    ) {
         if !self.on() {
             return;
         }
@@ -560,7 +627,7 @@ impl Dmg {
             self.from_unknown = self.from_unknown.saturating_add(1);
             return;
         }
-        let Some(f) = Frame::parse(frame, self.all(), keys) else {
+        let Some(f) = pkt.and_then(|p| Frame::parse(p, self.all(), keys)) else {
             self.from_unknown = self.from_unknown.saturating_add(1);
             return;
         };
@@ -579,7 +646,7 @@ impl Dmg {
             let Some(ts) = block0_ok(&b0, f.n == 1, f.dm, rtc_now) else {
                 continue;
             };
-            let key = seen_key(t, ts, TXT_TYPE_PLAIN, &b0[TEXT_OFS..]);
+            let key = seen_key(t, ts, &b0[TEXT_OFS..]);
             let good = good_mask(&dec, f.ct(), f.dm) | 1;
             found = Some((t, ts, key, good));
             break;
@@ -610,6 +677,7 @@ impl Dmg {
             .find(|e| e.used && e.target == t && e.n() == n && e.key == key)
             && e.merge(f.ct(), good)
         {
+            e.offer_mac(f.ct(), f.mac);
             e.snr_q4 = e.snr_q4.max(meta.snr_q4);
             self.stats.merged = self.stats.merged.saturating_add(1);
             return;
@@ -623,7 +691,7 @@ impl Dmg {
             }
         };
         let e = &mut self.pending[slot];
-        *e = Entry::BLANK;
+        e.wipe();
         e.used = true;
         e.nblocks = n as u8; // at most DMG_MAX_CT / 16 = 11
         e.snr_q4 = meta.snr_q4;
@@ -636,20 +704,20 @@ impl Dmg {
         e.ct[..n * BLK].copy_from_slice(f.ct());
     }
 
-    /// Notes a message that arrived intact, so damaged copies of it are hidden. `txt_type` is
-    /// 0 for group text; `text` is the text as delivered (for a channel, `Bob: hi`). For a
-    /// plain DM the timestamp is also remembered: damaged DMs from that contact at or before
+    /// Notes a plain-text message (a plain DM or group text) that arrived intact, so damaged
+    /// copies of it are hidden. `text` is the text as delivered (for a channel, `Bob: hi`).
+    /// For a DM the timestamp is also remembered: damaged DMs from that contact at or before
     /// it are refused (a recorded frame replayed).
-    pub fn note_intact(&mut self, t: DmgTarget, ts: u32, txt_type: u8, text: &[u8]) {
+    pub fn note_intact(&mut self, t: DmgTarget, ts: u32, text: &[u8]) {
         if !self.on() {
             return;
         }
-        if let (DmgTarget::Contact(p), TXT_TYPE_PLAIN) = (t, txt_type) {
+        if let DmgTarget::Contact(p) = t {
             self.note_last_ts(p, ts);
         }
-        let key = seen_key(t, ts, txt_type, text);
+        let key = seen_key(t, ts, text);
         for e in self.pending.iter_mut().filter(|e| e.used && e.key == key) {
-            *e = Entry::BLANK;
+            e.wipe();
             self.stats.hidden = self.stats.hidden.saturating_add(1);
         }
         self.remember(key);
@@ -686,8 +754,8 @@ impl Dmg {
             self.repair_chunk(i, keys);
         }
         while let Some(i) = self
-            .oldest()
-            .filter(|&i| is_due(now_ms, self.pending[i].due_ms()))
+            .next_finish()
+            .filter(|&i| is_due(now_ms, self.due_ms(i)))
         {
             if let Some(d) = self.finish(i, now_ms, keys) {
                 return Some(d);
@@ -705,7 +773,7 @@ impl Dmg {
         if self.ready.used || self.pending.iter().any(Entry::needs_mac) {
             return Some(now_ms);
         }
-        let hold = self.oldest().map(|i| self.pending[i].due_ms());
+        let hold = self.next_finish().map(|i| self.due_ms(i));
         if self.no_chan || !self.pending.iter().any(Entry::needs_repair) {
             return hold;
         }
@@ -723,6 +791,8 @@ impl Dmg {
     /// Clears the counters, the log, the source counts, held messages and the seen ring. The
     /// on and all flags stay.
     pub fn reset(&mut self) {
+        // Held text and ciphertext are wiped, not only overwritten by the blank state.
+        self.drop_pending();
         *self = Self {
             flags: self.flags,
             ..Self::new()
@@ -743,8 +813,8 @@ impl Dmg {
         }
         write!(
             out,
-            " crc={} read={} shown={} fixed={} hidden={} merged={} dropped={}",
-            s.crc, s.read, s.shown, s.fixed, s.hidden, s.merged, s.dropped
+            " crc={} read={} shown={} fixed={} hidden={} merged={} dropped={} unfinished={}",
+            s.crc, s.read, s.shown, s.fixed, s.hidden, s.merged, s.dropped, s.unfinished
         )
     }
 
@@ -821,11 +891,34 @@ impl Dmg {
         Ok(())
     }
 
+    /// Counts a delivery from [`step`](Self::step) that the caller could not queue (its app
+    /// frame could not be built) as dropped instead of shown.
+    pub fn note_not_shown(&mut self) {
+        self.stats.shown = self.stats.shown.saturating_sub(1);
+        self.stats.dropped = self.stats.dropped.saturating_add(1);
+    }
+
     // ---- internals ----------------------------------------------------------------------------
 
     fn drop_pending(&mut self) {
-        self.pending = [Entry::BLANK; DMG_PENDING];
+        self.pending.iter_mut().for_each(Entry::wipe);
         self.ready.clear();
+    }
+
+    /// When the hold of entry `i` ends.
+    fn due_ms(&self, i: usize) -> u32 {
+        self.pending[i].due_ms(!self.no_chan)
+    }
+
+    /// The held message whose hold ends first (wrap-aware; ties keep the lower slot).
+    fn next_finish(&self) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        for i in (0..DMG_PENDING).filter(|&i| self.pending[i].used) {
+            if best.is_none_or(|b| (self.due_ms(b).wrapping_sub(self.due_ms(i)) as i32) > 0) {
+                best = Some(i);
+            }
+        }
+        best
     }
 
     /// The held message that started first.
@@ -944,8 +1037,9 @@ impl Dmg {
         if !keys.secret(e.target, &mut secret) {
             return;
         }
-        e.mac_checks = e.mac_checks.saturating_add(1);
-        if mac_matches(&secret, &e.mac, e.ct()) {
+        let (macs, n) = e.macs();
+        let ct = &e.ct[..e.n() * BLK];
+        if macs_match(&mut e.mac_checks, &macs[..n], &secret, ct) {
             e.verified = true;
         }
     }
@@ -969,7 +1063,8 @@ impl Dmg {
         let last = bad + 1 == n;
         let dm = e.target.is_contact();
         let orig = block(e.ct(), bad);
-        let mut ct = e.ct;
+        let (macs, nmacs) = e.macs();
+        let mut ct = Zeroizing::new(e.ct);
         let end = e
             .repair
             .saturating_add(DMG_REPAIR_CHUNK)
@@ -990,10 +1085,9 @@ impl Dmg {
                 e.repair = DMG_REPAIR_MAX;
                 return;
             }
-            e.mac_checks += 1;
             ct[bad * BLK..(bad + 1) * BLK].copy_from_slice(&cand);
-            if mac_matches(&secret, &e.mac, &ct[..n * BLK]) {
-                e.ct = ct;
+            if macs_match(&mut e.mac_checks, &macs[..nmacs], &secret, &ct[..n * BLK]) {
+                e.ct = *ct;
                 e.good |= bit(bad);
                 e.verified = true;
                 e.mac_tried = true;
@@ -1034,6 +1128,10 @@ impl Dmg {
             return None;
         }
         self.stats.shown = self.stats.shown.saturating_add(1);
+        if e.needs_repair() {
+            // The hold ran out before the search did (see `DMG_HOLD_MAX_MS`).
+            self.stats.unfinished = self.stats.unfinished.saturating_add(1);
+        }
         Some(d)
     }
 
@@ -1053,7 +1151,7 @@ impl Dmg {
         r.channel_idx = d.channel_idx;
         r.snr_q4 = d.snr_q4;
         r.timestamp = d.timestamp;
-        r.len = d.text.len() as u8; // at most DMG_TEXT_MAX = 180
+        r.len = d.text.len() as u8; // at most DMG_TEXT_MAX, under 256
         r.text[..d.text.len()].copy_from_slice(&d.text);
         // `d` is dropped here, which zeroizes its text.
     }
@@ -1193,17 +1291,37 @@ fn good_mask(dec: &BlockDecryptor, ct: &[u8], dm: bool) -> u16 {
 }
 
 /// The seen and intact key: FNV-1a 32 over the target and block 0 rebuilt as
-/// `ts(4) | txt_type << 2 | text[..11]` (zero-padded, cut at the first NUL), with the
-/// timestamp in the low half. The attempt bits are left out, so retries share a key.
-fn seen_key(t: DmgTarget, ts: u32, txt_type: u8, text: &[u8]) -> u64 {
+/// `ts(4) | TXT_TYPE_PLAIN << 2 | text[..11]` (zero-padded, cut at the first NUL), with the
+/// timestamp in the low half. The attempt bits are left out, so retries share a key. Only
+/// plain text is recovered or noted, so the type is always plain.
+fn seen_key(t: DmgTarget, ts: u32, text: &[u8]) -> u64 {
     let mut b0 = Zeroizing::new([0u8; BLK]);
     b0[..4].copy_from_slice(&ts.to_le_bytes());
-    b0[4] = txt_type.wrapping_shl(2);
+    b0[4] = TXT_TYPE_PLAIN << 2;
     let text = meshcore::txt::c_str(text);
     let n = text.len().min(BLK - TEXT_OFS);
     b0[TEXT_OFS..TEXT_OFS + n].copy_from_slice(&text[..n]);
     let h = fnv1a(t.fnv(0x811C_9DC5), &b0[..]);
     (u64::from(h) << 32) | u64::from(ts)
+}
+
+/// Checks `ct` against each of `macs` while the per-message cap allows, counting each check.
+fn macs_match(
+    checks: &mut u8,
+    macs: &[[u8; CIPHER_MAC_SIZE]],
+    secret: &[u8; 32],
+    ct: &[u8],
+) -> bool {
+    for m in macs {
+        if *checks >= DMG_MAC_MAX {
+            return false;
+        }
+        *checks += 1;
+        if mac_matches(secret, m, ct) {
+            return true;
+        }
+    }
+    false
 }
 
 fn fnv1a(mut h: u32, bytes: &[u8]) -> u32 {
@@ -2005,27 +2123,27 @@ mod tests {
         let f = grp(&k, PUB, NOW, "Bob: hello there");
         // Before.
         let mut d = on();
-        d.note_intact(PUB, NOW, 0, b"Bob: hello there");
+        d.note_intact(PUB, NOW, b"Bob: hello there");
         assert!(run(&mut d, &mut k, std::slice::from_ref(&f)).is_empty());
         assert_eq!(d.stats().hidden, 1);
         // After.
         let mut d = on();
         d.ingest(&f, meta(0), T0, NOW, &mut k);
-        d.note_intact(PUB, NOW, 0, b"Bob: hello there");
+        d.note_intact(PUB, NOW, b"Bob: hello there");
         assert_eq!(d.next_due_ms(T0), None);
         assert!(drain(&mut d, &mut k, T0 + DMG_HOLD_MS).is_empty());
         assert_eq!(d.stats().hidden, 1);
         // A DM with the attempt bits set still matches its intact copy.
         let mut d = on();
         let g = dm_raw(&k, BOB, SELF_HASH, &plaintext(NOW, 2, b"yo"));
-        d.note_intact(BOB, NOW, 0, b"yo");
+        d.note_intact(BOB, NOW, b"yo");
         assert!(run(&mut d, &mut k, &[g]).is_empty());
         assert_eq!(d.stats().hidden, 1);
         // Another text, another channel, or off: not hidden.
         let mut d = on();
         // The key covers the first 11 text bytes.
-        d.note_intact(PUB, NOW, 0, b"Bob: hellO there");
-        d.note_intact(SECRET_CH, NOW, 0, b"Bob: hello there");
+        d.note_intact(PUB, NOW, b"Bob: hellO there");
+        d.note_intact(SECRET_CH, NOW, b"Bob: hello there");
         assert_eq!(run(&mut d, &mut k, std::slice::from_ref(&f)).len(), 1);
     }
 
@@ -2067,25 +2185,24 @@ mod tests {
     fn dm_at_or_before_the_last_intact_one_is_refused() {
         let mut k = Keys::new();
         let mut d = on();
-        d.note_intact(ALICE, NOW - 10, 0, b"newest intact");
+        d.note_intact(ALICE, NOW - 10, b"newest intact");
         for (ts, shown) in [(NOW - 20, false), (NOW - 10, false), (NOW - 9, true)] {
             let f = dm(&k, ALICE, ts, "an older message");
             let out = run(&mut d, &mut k, &[f]);
             assert_eq!(out.len() == 1, shown, "ts {ts}");
         }
         assert_eq!(d.stats().hidden, 2);
-        // Another contact, a CLI-type intact message, and channels are unaffected.
-        d.note_intact(BOB, NOW, meshcore::txt::TXT_TYPE_CLI_COMMAND, b"cli");
+        // Another contact and channels are unaffected.
         let f = dm(&k, BOB, NOW - 5, "hi bob");
         assert_eq!(run(&mut d, &mut k, &[f]).len(), 1);
-        d.note_intact(PUB, NOW, 0, b"Bob: later");
+        d.note_intact(PUB, NOW, b"Bob: later");
         let f = grp(&k, PUB, NOW - 5, "Bob: x");
         assert_eq!(run(&mut d, &mut k, &[f]).len(), 1);
         // The newest timestamp is kept, and the table is bounded.
-        d.note_intact(ALICE, NOW - 100, 0, b"late arrival");
+        d.note_intact(ALICE, NOW - 100, b"late arrival");
         assert_eq!(d.last_ts(&[0xA1; 8]), Some(NOW - 10));
         for i in 0..2 * LAST_TS as u8 {
-            d.note_intact(DmgTarget::Contact([i; 8]), NOW, 0, b"x");
+            d.note_intact(DmgTarget::Contact([i; 8]), NOW, b"x");
         }
         assert!(d.last.iter().all(|l| l.used));
         assert_eq!(d.last_ts(&[0xA1; 8]), None, "oldest slot reused");
@@ -2344,7 +2461,12 @@ mod tests {
         d.set(true, false);
         assert!(d.pending.iter().all(|e| !e.used));
         assert_eq!(run(&mut d, &mut k, std::slice::from_ref(&f)).len(), 1);
+        // Reset wipes what is held.
+        d.ingest(&grp(&k, PUB, NOW, "Bob: held"), meta(0), T0, NOW, &mut k);
+        assert!(d.pending.iter().any(|e| e.used));
         d.reset();
+        assert!(d.pending.iter().all(|e| !e.used && e.ct == [0; DMG_MAX_CT]));
+        assert!(!d.ready.used && d.ready.text == [0; DMG_TEXT_MAX]);
         assert!(d.on());
         assert_eq!(d.stats(), DmgStats::default());
         assert_eq!(d.seen, [0; DMG_SEEN]);
@@ -2383,7 +2505,8 @@ mod tests {
         d.write_status(&mut s, &k).unwrap();
         assert_eq!(
             s,
-            "> on all=off chan=7 crc=4 read=3 shown=2 fixed=0 hidden=0 merged=1 dropped=0"
+            "> on all=off chan=7 crc=4 read=3 shown=2 fixed=0 hidden=0 merged=1 dropped=0 \
+             unfinished=0"
         );
         let mut s = StdString::new();
         d.write_from(&mut s, &k, 100).unwrap();
@@ -2426,6 +2549,163 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert!(out[0].len() <= DMG_TEXT_MAX);
         assert!(out[0].ends_with('é'));
+    }
+
+    /// An 11-block message of 2- and 3-byte characters: the delivery is cut at a character
+    /// boundary to fit the app frame, so encoding it (either layout) never cuts it again.
+    #[test]
+    fn eleven_block_non_ascii_text_fits_the_app_frame() {
+        use meshcore::companion::ChannelMsg;
+        let text: StdString = "ж€".repeat(34); // 170 bytes: 5 + 170 fills 11 blocks
+        for damage in [None, Some(5usize)] {
+            let mut k = Keys::new();
+            let mut d = on();
+            let mut f = grp(&k, PUB, NOW, &text);
+            assert_eq!((f.len() - GRP_CT) / 16, 11);
+            if let Some(b) = damage {
+                for bit_no in [1u8, 4, 7] {
+                    flip_bit(&mut f, GRP_CT + b * 16 + 3, bit_no);
+                }
+            }
+            d.ingest(&f, meta(0), T0, NOW, &mut k);
+            let x = drain_one(&mut d, &mut k);
+            assert!(x.text.len() <= DMG_TEXT_MAX);
+            let shown = core::str::from_utf8(&x.text).expect("delivery is UTF-8");
+            assert!(shown.starts_with("dmg"));
+            assert_eq!(shown.contains(DMG_BAR), damage.is_some());
+            assert!(
+                shown.len() > DMG_TEXT_MAX - 3,
+                "filled to the last whole character"
+            );
+            for v3 in [true, false] {
+                let msg = ChannelMsg {
+                    v3,
+                    snr_x4: x.snr_q4,
+                    channel_idx: x.channel_idx,
+                    path_len: 0xFF,
+                    txt_type: TXT_TYPE_PLAIN,
+                    timestamp: x.timestamp,
+                    text: &x.text,
+                };
+                let mut frame = [0u8; MAX_FRAME_SIZE];
+                let n = msg.encode(&mut frame).expect("fits");
+                let back = ChannelMsg::decode(&frame[..n]).expect("decodes");
+                assert_eq!(back.text, &x.text[..], "v3={v3}: not cut by the frame");
+            }
+        }
+    }
+
+    #[test]
+    fn a_delivery_not_queued_counts_as_dropped() {
+        let mut k = Keys::new();
+        let mut d = on();
+        let f = grp(&k, PUB, NOW, "Bob: hi");
+        assert_eq!(run(&mut d, &mut k, &[f]).len(), 1);
+        assert_eq!((d.stats().shown, d.stats().dropped), (1, 0));
+        d.note_not_shown();
+        assert_eq!((d.stats().shown, d.stats().dropped), (0, 1));
+    }
+
+    /// Steps from `T0` as the role would (at each `next_due_ms`) until `until`; returns each
+    /// delivery with its time.
+    fn timed(d: &mut Dmg, k: &mut Keys, until: u32) -> StdVec<(u32, StdString)> {
+        let mut out = StdVec::new();
+        let mut now = T0;
+        for _ in 0..1000 {
+            if let Some(x) = d.step(now, k) {
+                let t = StdString::from_utf8(x.text.to_vec()).expect("UTF-8");
+                out.push((now, t));
+                continue;
+            }
+            match d.next_due_ms(now) {
+                Some(t) if is_due(until, t) => now = if is_due(now, t) { now } else { t },
+                _ => break,
+            }
+        }
+        out
+    }
+
+    /// A message whose search starts late (another one used the budget first) is held past
+    /// `DMG_HOLD_MS` until its search finds the fix; one whose search cannot finish by
+    /// `DMG_HOLD_MAX_MS` is delivered then and counted as unfinished.
+    #[test]
+    fn a_running_search_extends_the_hold_up_to_the_cap() {
+        let mut k = Keys::new();
+        let mut d = on();
+        let texts = [
+            "Bob: first message here, long",
+            "Bob: second one is here too!",
+            "Bob: and a third one as well",
+        ];
+        for (i, text) in texts.iter().enumerate() {
+            let mut f = grp(&k, PUB, NOW + i as u32, text);
+            if i == 1 {
+                // Two bits near the end of the candidate order: found late in its search.
+                flip_bit(&mut f, GRP_CT + 16 + 14, 7);
+                flip_bit(&mut f, GRP_CT + 16 + 15, 7);
+            } else {
+                // Three bits: no repair, the whole search runs.
+                for b in [1u8, 4, 7] {
+                    flip_bit(&mut f, GRP_CT + 16 + 3, b);
+                }
+            }
+            d.ingest(&f, meta(0), T0, NOW, &mut k);
+        }
+        let out = timed(&mut d, &mut k, T0 + 2 * DMG_HOLD_MAX_MS);
+        assert_eq!(out.len(), 3, "{out:?}");
+        // The first search ends within the hold: delivered at its end, unrepaired.
+        assert_eq!(out[0].0, T0 + DMG_HOLD_MS);
+        assert!(
+            out[0].1.starts_with("dmg #public: Bob: first"),
+            "{}",
+            out[0].1
+        );
+        // The second is fixed after the 8 s hold, inside the extended one.
+        assert!(out[1].0 > T0 + DMG_HOLD_MS && out[1].0 < T0 + DMG_HOLD_MAX_MS);
+        assert_eq!(out[1].1, std::format!("dmg+ #public: {}", texts[1]));
+        // The third runs out of time at the cap.
+        assert_eq!(out[2].0, T0 + DMG_HOLD_MAX_MS);
+        assert!(
+            out[2].1.starts_with("dmg #public: Bob: and"),
+            "{}",
+            out[2].1
+        );
+        let st = d.stats();
+        assert_eq!((st.shown, st.fixed, st.unfinished), (3, 1, 1));
+    }
+
+    /// A copy whose MAC was damaged takes the MAC of a later copy of the same transmission,
+    /// in either order.
+    #[test]
+    fn a_later_copy_supplies_a_damaged_mac() {
+        for mac_first in [true, false] {
+            let mut k = Keys::new();
+            let mut d = on();
+            let intact = grp(&k, PUB, NOW, LONG);
+            let mut bad_mac = intact.clone();
+            bad_mac[GRP_CT - 2] ^= 0x40;
+            let mut bad_block = intact.clone();
+            for b in [1u8, 4, 7] {
+                flip_bit(&mut bad_block, GRP_CT + 32 + 3, b);
+            }
+            let frames = if mac_first {
+                [bad_mac, bad_block]
+            } else {
+                [bad_block, bad_mac]
+            };
+            let out = run(&mut d, &mut k, &frames);
+            assert_eq!(out, [std::format!("dmg+ #public: {LONG}")], "{mac_first}");
+            assert_eq!(d.stats().merged, 1);
+        }
+        // Alone, the copy with the damaged MAC stays unverified.
+        let mut k = Keys::new();
+        let mut d = on();
+        let mut f = grp(&k, PUB, NOW, LONG);
+        f[GRP_CT - 2] ^= 0x40;
+        assert_eq!(
+            run(&mut d, &mut k, &[f]),
+            [std::format!("dmg #public: {LONG}")]
+        );
     }
 
     /// Random frames and random damage to real frames: never a panic, every delivery valid.
@@ -2477,7 +2757,7 @@ mod tests {
             let rtc = if i % 3 == 0 { 7 } else { NOW };
             d.ingest(frame, meta(rng.next() as i8), now, rtc, &mut k);
             if i % 5 == 0 {
-                d.note_intact(PUB, NOW, 0, &buf[..len.min(20)]);
+                d.note_intact(PUB, NOW, &buf[..len.min(20)]);
             }
             if let Some(x) = d.step(now, &mut k) {
                 assert!(core::str::from_utf8(&x.text).is_ok());

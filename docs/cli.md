@@ -399,7 +399,9 @@ keys it already holds, and shows what it reads in a channel called `Damaged`. It
 default. It never acks, forwards or changes contacts: a damaged frame is not passed to the
 mesh at all. How this differs from FluxCore's `dmg`: [differences.md](differences.md#cli).
 
-Local only, from USB or the app's CLI. Each `dmg on`, `dmg off` and `set dmg.all` is saved.
+Local only, from USB or the app's CLI. Each `dmg on`, `dmg off` and `set dmg.all` is saved, as
+the key `zc.dmg` in `prefs.json`. That key is written whenever its value is not 0, that is while
+`dmg` is on or `dmg.all` is set (even with `dmg` off); with both off it is left out.
 
 > **Warning.** Text in the Damaged channel can be forged or replayed by anyone who recorded
 > earlier messages, even without your keys. Never act on it.
@@ -421,11 +423,11 @@ mail.
 
 | Command | Reply or effect |
 |---|---|
-| `dmg on` | `OK`. Starts keeping damaged frames. Read the warning above first |
-| `dmg off` | `OK`. Stops, and drops held messages. Counters and the log stay |
+| `dmg on` | `OK`. Starts keeping damaged frames (a frame left in the radio from before is dropped first). Read the warning above first |
+| `dmg off` | `OK`. Stops, and drops held messages and a frame waiting in the radio. Counters and the log stay |
 | `dmg reset` | `OK`. Clears the counters, log, source counts, held messages and the list of messages already seen. On or off stays as it was |
 | `set dmg.all on\|off` | `OK`. Also `1` or `0`. Any other value: `ERROR: use on\|off\|1\|0`. Default off. See [dmg.all](#dmgall) |
-| `get dmg` | `> off`, or `> on all=<on\|off> chan=<index\|none> crc=<n> read=<n> shown=<n> fixed=<n> hidden=<n> merged=<n> dropped=<n>` |
+| `get dmg` | `> off`, or `> on all=<on\|off> chan=<index\|none> crc=<n> read=<n> shown=<n> fixed=<n> hidden=<n> merged=<n> dropped=<n> unfinished=<n>` |
 | `get dmg.from` | `> none`, or the sources: `> @Alice=3 #public=5 ?=2`. Up to 8 sources; a long reply is cut with `...` |
 | `get dmg.log` | `> none`, or the last 8 results, newest first: `> 12s #public 4/5 dmg, 40s @Alice 3/3 dmg+`. A long reply is cut with `...` |
 
@@ -443,6 +445,7 @@ A `dmg` line can carry a tag, as other commands do: `ab|get dmg` is answered `ab
 | `hidden` | Copies and messages not shown because an intact copy arrived, or the message was already shown |
 | `merged` | Copies merged into a message being held |
 | `dropped` | Messages not shown because more than 6 came within a minute |
+| `unfinished` | Messages shown before their single-block repair search had finished (the hold ran out, see below) |
 
 `get dmg.from` lists who the text came from: `@<contact>` for a direct message, `#<channel>` for
 channel text, and `?` for frames that could not be read (no key fits, not plain text, a
@@ -458,10 +461,15 @@ holds no message text.
   own block. Each block that reads as text is kept. A block that does not is shown as `▒▒▒▒`.
   Example: `dmg @Alice: hello▒▒▒▒ world`.
 - **Merged copies.** Copies of one message heard through different repeaters are merged block by
-  block. The node holds a message for 8 s to wait for more copies, then shows it.
+  block. The node holds a message for 8 s to wait for more copies, then shows it. If one copy's
+  2-byte message check was damaged, the check of a later copy of the same transmission is tried
+  too.
 - **Rare single-block repairs.** If exactly one block is unreadable, the node tries every 1-bit and
   2-bit change of it and keeps one that also passes the message check. Radio errors often damage
-  several neighbouring bytes, so this seldom succeeds. Merging copies helps more.
+  several neighbouring bytes, so this seldom succeeds. Merging copies helps more. The search is
+  paced (about 6.6 s for one block) so it cannot tie up the node; while it runs, the message is
+  held for up to 16 s instead of 8 s. A message still unrepaired then is shown as it is and
+  counted as `unfinished`.
 
 Each message starts with a label:
 
