@@ -162,6 +162,20 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
     the lost node drops a remote `find me` stamped more than 5 minutes from its clock. Neither
     applies to other remote commands.
   - **Remote CLI.** Other remote commands are unchanged.
+- Damaged-packet recovery is new on the companion: `dmg on|off|reset`, `set dmg.all`,
+  `get dmg`, `get dmg.from` and `get dmg.log`. Usage: [cli.md](cli.md#damaged-packets).
+  - **Not in ZephCore.** These are EmberMesh additions. FluxCore has a similar `dmg` feature;
+    EmberMesh's replies and behaviour are its own, and not compatible with FluxCore's.
+  - **Off by default, and it changes nothing else.** A damaged frame never reaches the mesh: no
+    ack, no forwarding, no path learning, no contact change.
+  - **`prefs.json`.** The key `zc.dmg` is written only while recovery is on (or `dmg.all` is
+    set), so a node with it off keeps ZephCore's bytes. ZephCore ignores it. Other roles do not
+    read it.
+  - **Radio.** While `dmg` is on, the radio keeps frames that failed their payload CRC (with a
+    valid header) in a slot of their own, for the companion only. `recv_errors` counts them as
+    before. With `dmg` off, the radio behaves as it did.
+  - **LR2021.** The radio driver now clears its RX FIFO on every receive error, whether `dmg` is
+    on or not.
 - `get mac.throttled` is new (repeater, room server, sensor): datagrams not decrypted because
   their source hash spent its failure budget, since boot.
 - `get radio.active` is new. It also shows the RX duty-cycle state (`dc:on`, `dc:off`,
