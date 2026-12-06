@@ -177,7 +177,7 @@ either slot. It is measured on the `.bin`. The targets:
 
 | Images | Warn target |
 |---|---|
-| companion | 1186 KiB |
+| companion | 1228 KiB (with the companion WiFi) |
 | repeater, room server | 838 KiB |
 | RS232 bridge repeater | 858 KiB |
 | ESP-NOW bridge repeater | 863 KiB |
@@ -367,6 +367,7 @@ The nRF52-only features (`display`, `epd`, `gps`, `env-sensors`, `button-debug`,
 | `wifi` | The broker uplink: the WiFi station, TCP/IP stack, SNTP, TLS and the PSRAM heap. Implies `ota`, with the upload page on the station. On the repeater and room server the uplink stays off until `uplink.enable on`. | observer, `repeater_uplink`, `room_server_uplink` |
 | `ota` | WiFi OTA updates: the upload page, the signed-package checks and the slot writer. Not for an image by itself. | every image with `ota-ap` or `wifi` |
 | `ota-ap` | The OTA hotspot (access point, DHCP server, WPA2 session key) and the OTA mode. Implies `ota`. | companion, repeater, room server, both bridge repeaters |
+| `companion-wifi` | The companion's WiFi station and TCP port 5000, next to BLE (esp-radio coexistence). Implies `ota-ap`, `psram`, `esp-radio/coex` and DHCP; the companion's state moves to the PSRAM. No TLS. Never with `wifi`, `rs232-bridge` or `espnow-bridge`. See [companion-wifi.md](companion-wifi.md). | XIAO ESP32-S3 companion |
 | `rs232-bridge` | The repeater's RS232 bridge on UART1. Never with `wifi`. | `repeater_bridge_rs232` images |
 | `espnow-bridge` | The repeater's ESP-NOW bridge. Implies `ota-ap` (the OTA hotspot; the OTA mode runs no ESP-NOW). Never with `wifi`. | `repeater_bridge_espnow` images |
 

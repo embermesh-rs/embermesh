@@ -64,8 +64,8 @@ upstream's companion has): `get`/`set radio`, `freq`, `af`, `dutycycle`, `int.th
 with one; `target` and `full` excepted), the [`gps`](#gps) commands except `gps setloc` and
 `gps advert`; `reboot`, `poweroff`, `shutdown`, `board`, `ver`, and **(EM)** the
 [find me](#find-me) commands. Anything else replies `Unknown command`. (Upstream's list also names `set pin` and the
-`wifi.*` commands. EmberMesh passes them through, but it does not implement them, so they reply
-`unknown config: ...`. Change the BLE PIN from the app.)
+`wifi.*` commands. EmberMesh passes them through. `set pin` replies `unknown config: ...`: change
+the BLE PIN from the app. The `wifi.*` commands exist on the XIAO ESP32-S3 companion only.)
 
 ## System
 
@@ -379,7 +379,7 @@ Local only, from USB or the app's CLI. Each `set` is saved.
 | `get v.contact`, `set v.contact <on\|off\|1\|0>` | The virtual contact (v-contact). `v.contact: on` or `v.contact: off`; `OK - v.contact on` or `OK - v.contact off`; any other value: `ERROR: use on\|off\|1\|0`. Default on |
 | `get v.batteryalert`, `set v.batteryalert <mV\|0\|default>` | Low-battery alert threshold. `v.batteryalert: off`, `v.batteryalert: <mV> mV` or `v.batteryalert: default (<mV> mV)`; `set` replies `OK - v.batteryalert off`, `OK - v.batteryalert <mV> mV` or `OK - v.batteryalert default (<mV> mV)`. 1-5000 mV, 0 off; anything else: `ERROR: use 0 (off), 1-5000 mV, or default` |
 | `get autoshutdown`, `set autoshutdown <mV>` | Low-battery power-off threshold. 0 is off. Default 3200 mV on nRF52 boards. Absent on a build without auto-shutdown |
-| `get wifi.*`, `set wifi.*` | Not on any current board. Replies as an unknown config |
+| `get wifi.*`, `set wifi.*` | XIAO ESP32-S3 companion only (see [companion-wifi.md](companion-wifi.md)): `set wifi.ssid`, `set wifi.pwd`, `get wifi.pwd`, `set wifi.clear`, `get`/`set wifi.enabled`, `get wifi.ssid`, `get wifi.status`, `get wifi.ip`. Changes apply at the next reboot. In the app CLI over WiFi (TCP), `get wifi.pwd` replies `> Err - not available over WiFi`. Elsewhere: replies as an unknown config |
 
 ### The v-contact
 
@@ -782,7 +782,7 @@ replies `unknown config: bridge.delay 5` **(EM)**. `set` commands save at once.
 
 - `uplink.*` on every image but the ESP32-S3 `repeater_uplink` and `room_server_uplink`. (The observer role and its WiFi and MQTT commands exist: see [Observer](#observer).)
 - `get loop.wakes` and `get mem` (debug builds of ZephCore).
-- `get`/`set wifi.*` (companion WiFi), because no EmberMesh board has it.
+- `get`/`set wifi.*` (companion WiFi) on every board but the XIAO ESP32-S3 companion.
 - `get freqerr`, `set extra.sf` and the 2.4 GHz and wide-bandwidth settings do exist as commands,
   but only an LR2021 radio acts on them. No shipped board has one.
 
