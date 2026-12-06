@@ -1,7 +1,12 @@
 //! The shared radio channel: directed links, airtime, half-duplex, collisions and loss.
 //!
 //! Everything is deterministic: node and link iteration is ordered, and the only randomness is
-//! the seeded [`SimRng`] used for Bernoulli loss.
+//! the seeded [`SimRng`] used for Bernoulli loss and for payload corruption
+//! ([`Medium::set_corrupt`]).
+//!
+//! A corrupted frame behaves as on a real radio whose payload CRC failed: it counts as a receive
+//! error and never reaches the receive queue. A radio with damaged-frame capture on keeps it in
+//! a one-frame side slot instead ([`RadioCtl::take_damaged`]).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -35,6 +40,21 @@ const SNR_THRESHOLD_DB: [f32; 6] = [-7.5, -10.0, -12.5, -15.0, -17.5, -20.0];
 /// Received frames a radio keeps before it drops new ones.
 const RX_QUEUE_MAX: usize = 32;
 
+/// Bytes in the run a corruption damages.
+const CORRUPT_RUN: usize = 5;
+/// Fewest and most bits a corruption flips.
+const CORRUPT_MIN_BITS: u64 = 4;
+const CORRUPT_MAX_BITS: u64 = 8;
+
+/// How a directed link damages frames (see [`Medium::set_corrupt`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Corruption {
+    /// Probability in `0.0..=1.0` that a delivered frame is damaged.
+    pub prob: f32,
+    /// Where the damaged run starts, in bytes from the end of the frame; `None`: anywhere.
+    pub from_end: Option<usize>,
+}
+
 /// What a directed link does to a frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LinkParams {
@@ -67,6 +87,8 @@ pub enum Fate {
     Collided,
     /// The link's Bernoulli loss dropped it.
     Lost,
+    /// Damaged on the link ([`Medium::set_corrupt`]): a payload CRC error at the listener.
+    Damaged,
 }
 
 /// One transmission on the medium. The bytes are kept for tests; `Debug` prints the length only.
@@ -142,6 +164,13 @@ struct NodeState {
     gate: TxGate,
     /// Frames the closed gate refused.
     blocked: u32,
+    /// Damaged-frame capture is on.
+    dmg_capture: bool,
+    /// The one-frame damaged slot.
+    dmg_slot: Option<(Vec<u8>, RxMeta)>,
+    /// Damaged frames stored in the slot, and dropped because it was full.
+    dmg_captured: u32,
+    dmg_dropped: u32,
 }
 
 impl NodeState {
@@ -162,6 +191,10 @@ impl NodeState {
             last_snr: 0.0,
             gate: TxGate::Unconfigured,
             blocked: 0,
+            dmg_capture: false,
+            dmg_slot: None,
+            dmg_captured: 0,
+            dmg_dropped: 0,
         }
     }
 }
@@ -173,6 +206,8 @@ pub struct Medium {
     rng: SimRng,
     nodes: Vec<NodeState>,
     links: BTreeMap<(NodeId, NodeId), LinkParams>,
+    /// Kept apart from `links`, so existing [`LinkParams`] literals stay valid.
+    corrupt: BTreeMap<(NodeId, NodeId), Corruption>,
     log: Vec<AirFrame>,
     active: Vec<usize>,
     max_air_ms: u64,
@@ -190,6 +225,7 @@ impl Medium {
             rng: SimRng::new(seed),
             nodes: Vec::new(),
             links: BTreeMap::new(),
+            corrupt: BTreeMap::new(),
             log: Vec::new(),
             active: Vec::new(),
             max_air_ms: 0,
@@ -214,6 +250,8 @@ impl Medium {
         if let Some(n) = self.nodes.get_mut(id) {
             n.present = false;
             n.rx.clear();
+            n.dmg_slot = None;
+            n.dmg_capture = false;
             n.outcome = None;
             n.wake = 0;
             // A frame it was sending stays on air until its scheduled end.
@@ -227,6 +265,8 @@ impl Medium {
     pub fn reset_radio(&mut self, id: NodeId) {
         if let Some(n) = self.nodes.get_mut(id) {
             n.rx.clear();
+            n.dmg_slot = None;
+            n.dmg_capture = false;
             n.outcome = None;
             n.pending = None;
             n.wake = 0;
@@ -245,6 +285,53 @@ impl Medium {
     /// Sets (or replaces) the directed link `from -> to`.
     pub fn set_link(&mut self, from: NodeId, to: NodeId, p: LinkParams) {
         self.links.insert((from, to), p);
+    }
+
+    /// Makes the directed link `from -> to` damage a delivered frame with probability `prob`:
+    /// 4 to 8 distinct bits flipped in a run of 5 bytes placed anywhere in the frame. `prob` 0
+    /// removes the corruption.
+    pub fn set_corrupt(&mut self, from: NodeId, to: NodeId, prob: f32) {
+        self.set_corruption(
+            from,
+            to,
+            Corruption {
+                prob,
+                from_end: None,
+            },
+        );
+    }
+
+    /// As [`set_corrupt`](Self::set_corrupt) with the run starting `from_end` bytes before the
+    /// end of the frame (where the ciphertext blocks are), so a test knows which block suffers.
+    pub fn set_corrupt_tail(&mut self, from: NodeId, to: NodeId, prob: f32, from_end: usize) {
+        self.set_corruption(
+            from,
+            to,
+            Corruption {
+                prob,
+                from_end: Some(from_end),
+            },
+        );
+    }
+
+    fn set_corruption(&mut self, from: NodeId, to: NodeId, c: Corruption) {
+        if c.prob > 0.0 {
+            self.corrupt.insert((from, to), c);
+        } else {
+            self.corrupt.remove(&(from, to));
+        }
+    }
+
+    /// The corruption of the link `from -> to`, if any.
+    pub fn corruption(&self, from: NodeId, to: NodeId) -> Option<Corruption> {
+        self.corrupt.get(&(from, to)).copied()
+    }
+
+    /// `(captured, dropped)` damaged frames of a node's slot.
+    pub fn damaged_stats(&self, id: NodeId) -> (u32, u32) {
+        self.nodes
+            .get(id)
+            .map_or((0, 0), |n| (n.dmg_captured, n.dmg_dropped))
     }
 
     /// Removes the directed link `from -> to`.
@@ -367,10 +454,15 @@ impl Medium {
             if !self.audible(src, dst, &cfg) {
                 continue;
             }
-            let fate = self.judge(idx, dst, start, end);
+            let mut fate = self.judge(idx, dst, start, end);
             if fate == Fate::Delivered {
                 let link = self.links[&(src, dst)];
-                self.deliver(dst, &bytes, link);
+                if let Some(bad) = self.damage(src, dst, &bytes) {
+                    self.deliver_damaged(dst, bad, link);
+                    fate = Fate::Damaged;
+                } else {
+                    self.deliver(dst, &bytes, link);
+                }
             }
             heard.push((dst, fate));
         }
@@ -421,6 +513,58 @@ impl Medium {
             return Fate::Lost;
         }
         Fate::Delivered
+    }
+
+    /// A damaged copy of `bytes` if the link `src -> dst` corrupts this frame.
+    fn damage(&mut self, src: NodeId, dst: NodeId, bytes: &[u8]) -> Option<Vec<u8>> {
+        let c = self.corrupt.get(&(src, dst)).copied()?;
+        if bytes.is_empty() || self.rng.next_f32() >= c.prob {
+            return None;
+        }
+        let run = CORRUPT_RUN.min(bytes.len());
+        let last = bytes.len() - run;
+        let start = match c.from_end {
+            Some(t) => bytes.len().saturating_sub(t).min(last),
+            None => (self.rng.next_u64() % (last as u64 + 1)) as usize,
+        };
+        let bits = (run * 8) as u64;
+        let want = (CORRUPT_MIN_BITS
+            + self.rng.next_u64() % (CORRUPT_MAX_BITS - CORRUPT_MIN_BITS + 1))
+            .min(bits);
+        // Distinct bits, so no flip undoes another and the frame really differs.
+        let mut mask = 0u64;
+        while u64::from(mask.count_ones()) < want {
+            mask |= 1 << (self.rng.next_u64() % bits);
+        }
+        let mut out = bytes.to_vec();
+        for b in 0..bits {
+            if mask & (1 << b) != 0 {
+                out[start + (b / 8) as usize] ^= 1 << (b % 8);
+            }
+        }
+        Some(out)
+    }
+
+    /// A frame whose payload CRC failed: a receive error, kept only in the damaged slot of a
+    /// radio that captures (and only while the slot is free).
+    fn deliver_damaged(&mut self, dst: NodeId, bytes: Vec<u8>, link: LinkParams) {
+        let n = &mut self.nodes[dst];
+        n.stats.recv_errors += 1;
+        if !n.dmg_capture {
+            return;
+        }
+        if n.dmg_slot.is_some() {
+            n.dmg_dropped += 1;
+            return;
+        }
+        let meta = RxMeta {
+            len: bytes.len() as u8, // At most MAX_TRANS_UNIT (255).
+            snr_q4: (link.snr_db * 4.0).round().clamp(-128.0, 127.0) as i8,
+            rssi_dbm: link.rssi_dbm,
+        };
+        n.dmg_slot = Some((bytes, meta));
+        n.dmg_captured += 1;
+        n.wake |= WAKE_RX;
     }
 
     fn deliver(&mut self, dst: NodeId, bytes: &[u8], link: LinkParams) {
@@ -619,5 +763,18 @@ impl RadioCtl for SimRadioCtl {
 
     fn tx_blocked(&self) -> u32 {
         self.medium.borrow().nodes[self.id].blocked
+    }
+
+    /// Every simulated radio can capture damaged frames.
+    fn set_damaged_capture(&mut self, on: bool) -> bool {
+        self.medium.borrow_mut().nodes[self.id].dmg_capture = on;
+        true
+    }
+
+    fn take_damaged(&mut self, buf: &mut [u8; MAX_TRANS_UNIT]) -> Option<RxMeta> {
+        let mut m = self.medium.borrow_mut();
+        let (bytes, meta) = m.nodes[self.id].dmg_slot.take()?;
+        buf[..bytes.len()].copy_from_slice(&bytes);
+        Some(meta)
     }
 }

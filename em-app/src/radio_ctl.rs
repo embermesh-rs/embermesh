@@ -7,6 +7,8 @@ use embermesh::effects::ModemConfig;
 use embermesh::prefs::lora_bw_hz;
 use embermesh::radio_ctl::{CadPrefs, CadVisit, RadioCtl};
 use embermesh::tx_guard::TxGate;
+use meshcore::consts::MAX_TRANS_UNIT;
+use meshcore::radio::RxMeta;
 
 /// The LoRa sync word of the MeshCore private network (`cfg.public_network = false`).
 pub const SYNC_WORD: u8 = 0x12;
@@ -230,6 +232,19 @@ impl RadioCtl for RadioCtlAdapter {
 
     fn recal_count(&self) -> u32 {
         self.ctl.recal_count()
+    }
+
+    /// Forwards to the radio service; `false` while no slot is attached (any role but the
+    /// companion). One log line per call (the role calls it only on a toggle, and at boot when
+    /// on); never a frame.
+    fn set_damaged_capture(&mut self, on: bool) -> bool {
+        let ok = self.ctl.set_damaged_capture(on);
+        ::log::info!("dmg: capture {}", if on && ok { "on" } else { "off" });
+        ok
+    }
+
+    fn take_damaged(&mut self, buf: &mut [u8; MAX_TRANS_UNIT]) -> Option<RxMeta> {
+        self.ctl.take_damaged(buf)
     }
 }
 
@@ -489,6 +504,22 @@ mod tests {
         a.cad_reset_stats();
         // Nothing to relax at an unconfigured base.
         let _ = a.cad_relax_on_tx_starvation();
+    }
+
+    #[test]
+    fn damaged_capture_needs_an_attached_slot() {
+        static SLOT: em_radio::DamagedSlot = em_radio::DamagedSlot::new();
+        let Rig { port, .. } = rig();
+        let mut a = RadioCtlAdapter::new(port.control(), hw());
+        let mut buf = [0u8; MAX_TRANS_UNIT];
+        // No slot: refused, and nothing to take.
+        assert!(!a.set_damaged_capture(true));
+        assert_eq!(a.take_damaged(&mut buf), None);
+        port.control().attach_damaged(&SLOT);
+        assert!(a.set_damaged_capture(true));
+        assert!(a.set_damaged_capture(false));
+        assert_eq!(a.take_damaged(&mut buf), None, "the slot is empty");
+        assert_eq!(a.ctl.damaged_stats(), (0, 0));
     }
 
     #[test]

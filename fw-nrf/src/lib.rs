@@ -875,6 +875,8 @@ where
     let ctl = port.control();
     let hooks_ctl = port.control();
     let stats_ctl = port.control();
+    // Companions keep frames that failed only their payload CRC (compiled out elsewhere).
+    em_app::mesh_task::attach_damaged_slot::<Ro>(&ctl);
     install_port(port);
     let mut radio_ctl = RadioCtlAdapter::new(ctl, spec.lora);
 

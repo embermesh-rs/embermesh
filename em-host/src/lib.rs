@@ -17,7 +17,7 @@ pub mod storage;
 
 pub use clock::{SimClock, SimIdRng, SimRng};
 pub use exec::block_now;
-pub use medium::{LinkParams, Medium, SimRadio, SimRadioCtl};
+pub use medium::{Corruption, LinkParams, Medium, SimRadio, SimRadioCtl};
 pub use script::RoleKind;
 pub use sim::{Mode, NodeSpec, Sim, SimConfig, SimError};
 pub use storage::{DirStorage, NodeStorage};

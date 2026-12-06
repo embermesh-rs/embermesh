@@ -79,7 +79,8 @@ fn vc_store() -> Store {
 }
 
 struct Node {
-    role: Comp,
+    /// Boxed and booted in place, so a test's stack holds no copy of the (large) role.
+    role: Box<Comp>,
     rig: Rig,
     store: Store,
     t: u32,
@@ -105,10 +106,10 @@ impl Node {
         rig.clock.set(t);
         rig.rtc = ManualRtc(T0_RTC);
         rig.rng = XorShiftRng(seed);
-        let (role, rep) = {
+        let mut role = Box::new(Comp::blank(QueueRadio::new()));
+        let rep = {
             let mut sys = rig.sys();
-            block_on(Comp::boot(
-                QueueRadio::new(),
+            block_on(role.boot_in_place(
                 &mut store,
                 cfg,
                 &mut sys,
@@ -1504,7 +1505,7 @@ fn reboot_scenario() {
         mut store,
         mut t,
     } = *n;
-    let mut drv = Box::new(Driver::new(role));
+    let mut drv = Box::new(Driver::new(*role));
     let mut saved = SaveMask::NONE;
     let mut halted = false;
     for _ in 0..30 {
@@ -2311,7 +2312,7 @@ fn low_battery_is_a_driver_halt_with_the_low_voltage_reason() {
         let mut n = Node::new(41);
         n.rig.board.battery_mv = Some(3000);
         let Node { role, mut rig, .. } = *n;
-        let mut drv = Box::new(Driver::new(role));
+        let mut drv = Box::new(Driver::new(*role));
         // Sampled at boot (t = 0); readings at 30, 60 and 90 s are the three low ones.
         for t in [30_000, 60_000, 90_000] {
             rig.clock.set(t);
@@ -2657,7 +2658,7 @@ fn vcontact_confirm_is_held_300_ms_and_flushed_by_the_next_send() {
     let sent_at = n.t;
     n.cmd(&vc_chat(&n, 1, ts, b"get role"));
     // The loop wakes for it.
-    let wake = crate::role::Role::next_deadline(&n.role, n.t).expect("a deadline");
+    let wake = crate::role::Role::next_deadline(&*n.role, n.t).expect("a deadline");
     assert!(wake.wrapping_sub(n.t) <= VC_CONFIRM_DELAY_MS);
     assert_eq!(n.role.vc.confirm_due(), Some(sent_at + VC_CONFIRM_DELAY_MS));
     n.t = sent_at + VC_CONFIRM_DELAY_MS - 1;
@@ -2943,7 +2944,7 @@ fn low_battery_with_the_app_connected_says_so_then_powers_off_quietly() {
     assert!(n.drain().contains(&vec![PUSH_CODE_MSG_WAITING]));
     let decided = n.t;
     assert_eq!(
-        crate::role::Role::next_deadline(&n.role, decided)
+        crate::role::Role::next_deadline(&*n.role, decided)
             .map(|t| t <= decided + VC_SHUTDOWN_GRACE_MS),
         Some(true)
     );
@@ -2984,7 +2985,7 @@ fn vcontact_reboot_confirms_before_the_halt() {
         let Node {
             role, mut rig, t, ..
         } = *n;
-        let mut drv = Box::new(Driver::new(role));
+        let mut drv = Box::new(Driver::new(*role));
         assert!(rig.link.push_rx(&f));
         rig.clock.set(t);
         assert_eq!(drv.step(MeshEvent::LINK_RX, &mut rig.sys()).halt, None);
@@ -3014,7 +3015,7 @@ fn notified_low_battery_is_a_driver_halt_without_a_reason() {
         n.rig.board.external_powered = Some(false);
         let t0 = n.t;
         let Node { role, mut rig, .. } = *n;
-        let mut drv = Box::new(Driver::new(role));
+        let mut drv = Box::new(Driver::new(*role));
         let mut at = t0;
         let halt = loop {
             at = drv.next_wake(at).expect("a deadline").max(at + 1);
@@ -3086,7 +3087,7 @@ fn hex8(key: &[u8; 32]) -> std::string::String {
 }
 
 fn find_until(n: &Node) -> u32 {
-    Role::find_until_ms(&n.role)
+    Role::find_until_ms(&*n.role)
 }
 
 /// Every message queued for the app, as (txt_type, text).
@@ -3646,4 +3647,346 @@ fn a_failed_find_acl_save_is_retried() {
     n.step();
     assert!(n.rig.link.push_rx(b"\x13reboot"));
     assert!(n.step().save.contains(SaveMask::FIND));
+}
+
+// ---- damaged-packet recovery ---------------------------------------------------------------
+
+/// A wall clock after 2024, so the recovery engine checks message times against it.
+const DMG_RTC: u32 = 1_750_000_000;
+
+/// Runs an app CLI line and returns the reply text.
+fn app_cli(n: &mut Node, line: &str) -> std::string::String {
+    let mut f = vec![CMD_RUN_CLI_COMMAND];
+    f.extend_from_slice(line.as_bytes());
+    let r = n.one(&f);
+    assert_eq!(r[0], RESP_CODE_CLI_REPLY);
+    std::string::String::from_utf8(r[1..].to_vec()).expect("utf-8 reply")
+}
+
+/// Steps `n` alone for `ms`.
+fn idle(n: &mut Node, ms: u32) {
+    for _ in 0..ms / 10 {
+        n.t += 10;
+        n.step();
+    }
+}
+
+/// Steps `n` alone for `ms` and returns what it transmitted.
+fn transmitted(n: &mut Node, ms: u32) -> Vec<Vec<u8>> {
+    idle(n, ms);
+    let mut out = Vec::new();
+    while let Some(f) = n.radio().tx_log.pop_front() {
+        out.push(f.to_vec());
+    }
+    out
+}
+
+fn set_channel(n: &mut Node, idx: u8, name: &[u8], secret: &[u8; 16]) {
+    let mut f = vec![CMD_SET_CHANNEL, idx];
+    let mut nm = [0u8; 32];
+    nm[..name.len()].copy_from_slice(name);
+    f.extend_from_slice(&nm);
+    f.extend_from_slice(secret);
+    assert_eq!(n.one(&f), [RESP_CODE_OK]);
+}
+
+/// Offset of the ciphertext in an on-air text frame (after the MAC).
+fn ct_offset(frame: &[u8], dm: bool) -> usize {
+    let mut p = meshcore::packet::Packet::new();
+    p.read_from(frame).expect("frame parses");
+    let head = frame.len() - usize::from(p.payload_len);
+    // DM: dest, src, MAC(2); group: channel hash, MAC(2).
+    head + if dm { 4 } else { 3 }
+}
+
+/// A pair where B can capture damaged frames, runs recovery, has a `Damaged` channel at index 1
+/// and a clock after 2024; returns `(a, b)` with every radio log empty.
+fn dmg_pair() -> (Box<Node>, Box<Node>) {
+    let (mut a, mut b) = pair();
+    b.rig.radio.supports_damaged = true;
+    b.rig.rtc = ManualRtc(DMG_RTC);
+    a.rig.rtc = ManualRtc(DMG_RTC);
+    assert_eq!(app_cli(&mut b, "dmg on"), "OK");
+    set_channel(&mut b, 1, b"Damaged", &[9; 16]);
+    a.radio().tx_log.clear();
+    b.radio().tx_log.clear();
+    a.drain();
+    b.drain();
+    (a, b)
+}
+
+/// A's public-channel message `text` stamped `ts`, as it went on air (not delivered to B).
+fn grp_frame(a: &mut Node, ts: u32, text: &[u8]) -> Vec<u8> {
+    let mut f = vec![CMD_SEND_CHANNEL_TXT_MSG, 0, 0];
+    f.extend_from_slice(&ts.to_le_bytes());
+    f.extend_from_slice(text);
+    assert_eq!(a.one(&f), [RESP_CODE_OK]);
+    // The first transmission (a flood resend may follow it).
+    let tx = transmitted(a, 2000);
+    tx.into_iter().next().expect("the channel frame went out")
+}
+
+/// A's DM of `txt_type` to B, as it went on air (the first transmission only).
+fn dm_frame(a: &mut Node, b_key: &[u8; 32], txt_type: u8, ts: u32, text: &[u8]) -> Vec<u8> {
+    a.one(&send_txt(b_key, txt_type, ts, text));
+    let tx = transmitted(a, 2000);
+    tx.into_iter().next().expect("the DM went out")
+}
+
+/// Contacts of `n`, for before/after comparison (the cached secret is not compared).
+fn contacts_of(n: &mut Node) -> Vec<meshcore::chat::ContactInfo> {
+    n.role.zc.inner_mut().tables().contacts().to_vec()
+}
+
+/// Feeds `frame` to B as a damaged frame, runs B past the hold, and checks that B did nothing
+/// a received frame does: no transmission, no contact or path change, no remote CLI job.
+fn feed_damaged(b: &mut Node, frame: &[u8]) {
+    let before = contacts_of(b);
+    assert!(b.rig.radio.push_damaged(frame, 20, -90));
+    idle(b, 12_000);
+    assert!(b.rig.radio.damaged.is_empty(), "the frame was taken");
+    assert!(b.radio().tx_log.is_empty(), "a damaged frame causes no TX");
+    assert_eq!(contacts_of(b), before, "contacts and paths unchanged");
+    assert!(b.role.handler().cli_queue.is_empty(), "no CLI job");
+}
+
+#[test]
+fn dmg_cli_toggles_capture_and_saves_the_prefs() {
+    let mut n = Node::new(301);
+    n.rig.radio.supports_damaged = true;
+    assert_eq!(app_cli(&mut n, "get dmg"), "> off");
+    n.drain();
+    assert!(n.rig.link.push_rx(b"\x42dmg on"));
+    let fx = n.step();
+    assert!(fx.save.contains(SaveMask::PREFS));
+    n.drain();
+    assert!(n.rig.radio.damaged_capture);
+    assert_eq!(n.role.prefs().dmg, crate::prefs::DMG_ON);
+    assert_eq!(
+        app_cli(&mut n, "get dmg"),
+        "> on all=off chan=none crc=0 read=0 shown=0 fixed=0 hidden=0 merged=0 dropped=0"
+    );
+    assert_eq!(app_cli(&mut n, "set dmg.all on"), "OK");
+    assert_eq!(
+        n.role.prefs().dmg,
+        crate::prefs::DMG_ON | crate::prefs::DMG_ALL
+    );
+    assert!(app_cli(&mut n, "get dmg").starts_with("> on all=on chan=none"));
+    assert_eq!(
+        app_cli(&mut n, "set dmg.all maybe"),
+        "ERROR: use on|off|1|0"
+    );
+    assert_eq!(app_cli(&mut n, "get dmg.from"), "> none");
+    assert_eq!(app_cli(&mut n, "get dmg.log"), "> none");
+    assert_eq!(app_cli(&mut n, "dmg reset"), "OK");
+
+    // Off stops capture and drops a frame waiting in the radio's slot.
+    assert!(n.rig.radio.push_damaged(&[1, 2, 3], 0, -90));
+    assert_eq!(app_cli(&mut n, "dmg off"), "OK");
+    assert!(!n.rig.radio.damaged_capture);
+    assert!(n.rig.radio.damaged.is_empty(), "the slot was drained");
+    assert_eq!(app_cli(&mut n, "get dmg"), "> off");
+    assert_eq!(n.role.prefs().dmg, crate::prefs::DMG_ALL);
+    assert_eq!(app_cli(&mut n, "set dmg.all 0"), "OK");
+    assert_eq!(n.role.prefs().dmg, 0);
+
+    // The USB console takes the same lines.
+    n.rig.console.push_input(b"get dmg\r");
+    n.step();
+    assert_eq!(n.rig.console.output_str(), "get dmg\r\n  -> > off\r\n");
+}
+
+#[test]
+fn dmg_is_not_reachable_from_a_remote_contact() {
+    let (mut a, mut b) = pair();
+    let r = b.one(&key_cmd(CMD_GET_CONTACT_BY_KEY, &a.pub_key()));
+    let mut upd = r.clone();
+    upd[0] = CMD_ADD_UPDATE_CONTACT;
+    upd[34] = 0x10;
+    assert_eq!(b.one(&upd), [RESP_CODE_OK]);
+    a.one(&send_txt(&b.pub_key(), 3, 0, b"dmg on"));
+    run(&mut a, &mut b, 4000);
+    a.drain();
+    let m = a.one(&[CMD_SYNC_NEXT_MESSAGE]);
+    assert_eq!(
+        ContactMsg::decode(&m).expect("cli reply").data,
+        b"Unknown command"
+    );
+    assert_eq!(b.role.prefs().dmg, 0);
+}
+
+#[test]
+fn dmg_setting_survives_a_reboot_and_off_leaves_the_radio_alone() {
+    big_stack(dmg_boot_scenario);
+}
+
+fn dmg_boot_scenario() {
+    let mut p = NodePrefs::companion(&BuildDefaults::default());
+    p.v_contact_enabled = 0;
+    p.dmg = crate::prefs::DMG_ON | crate::prefs::DMG_ALL;
+    let mut rig = Rig::new();
+    rig.radio.supports_damaged = true;
+    let (n, _) = Node::boot_rig(302, store_with(&p), 0, &cfg(), rig);
+    assert!(n.rig.radio.damaged_capture, "capture asked for at boot");
+    assert!(n.role.dmg.on() && n.role.dmg.all());
+
+    // Off (the default): capture is never asked for, and nothing is taken from the radio.
+    let mut rig = Rig::new();
+    rig.radio.supports_damaged = true;
+    let (mut n, _) = Node::boot_rig(303, configured_store(), 0, &cfg(), rig);
+    assert!(!n.rig.radio.damaged_capture);
+    assert!(n.rig.radio.push_damaged(&[1, 2, 3], 0, -90));
+    idle(&mut n, 1000);
+    assert_eq!(
+        n.rig.radio.damaged.len(),
+        1,
+        "capture off: today's behaviour"
+    );
+    assert!(n.role.handler().offline.is_empty());
+}
+
+#[test]
+fn damaged_channel_message_goes_to_the_damaged_channel_and_changes_nothing() {
+    let (mut a, mut b) = dmg_pair();
+    let ts = DMG_RTC - 60;
+    let mut f = grp_frame(&mut a, ts, b"hello there, this text spans blocks");
+    // One bit in ciphertext block 1.
+    let ct = ct_offset(&f, false);
+    f[ct + 16 + 3] ^= 0x10;
+    feed_damaged(&mut b, &f);
+    let w = b.drain();
+    assert!(w.iter().any(|f| f == &[PUSH_CODE_MSG_WAITING]), "{w:02x?}");
+    let m = b.one(&[CMD_SYNC_NEXT_MESSAGE]);
+    let cm = ChannelMsg::decode(&m).expect("channel message");
+    assert_eq!((cm.channel_idx, cm.timestamp), (1, ts));
+    assert_eq!(cm.path_len, meshcore::chat::OUT_PATH_UNKNOWN);
+    assert!(cm.text.starts_with(b"dmg"), "{:?}", cm.text);
+    assert!(
+        cm.text.windows(6).any(|w| w == b"Public"),
+        "labelled with the channel"
+    );
+    assert!(app_cli(&mut b, "get dmg").contains(" chan=1 crc=1 read=1 shown=1"));
+    // Quiet: the UI does not count it as new mail.
+    assert_eq!(b.role.handler().offline.total(), 0);
+}
+
+#[test]
+fn without_a_damaged_channel_nothing_is_queued() {
+    let (mut a, mut b) = dmg_pair();
+    // Remove the channel again (an empty slot).
+    set_channel(&mut b, 1, b"", &[0; 16]);
+    let mut f = grp_frame(&mut a, DMG_RTC - 60, b"hello there, this text spans blocks");
+    let ct = ct_offset(&f, false);
+    f[ct + 16 + 3] ^= 0x10;
+    feed_damaged(&mut b, &f);
+    assert!(b.role.handler().offline.is_empty());
+    assert!(app_cli(&mut b, "get dmg").contains(" chan=none crc=1 read=1 shown=0"));
+    assert!(app_cli(&mut b, "get dmg.log").contains("#Public"));
+}
+
+#[test]
+fn damaged_channel_must_be_named_exactly_and_hold_a_private_key() {
+    let (_a, mut b) = dmg_pair();
+    let chan = |b: &mut Node| -> std::string::String {
+        let s = app_cli(b, "get dmg");
+        s.split(' ')
+            .find_map(|w| w.strip_prefix("chan="))
+            .expect("chan field")
+            .into()
+    };
+    assert_eq!(chan(&mut b), "1");
+    let hashtag: [u8; 16] = {
+        use sha2::{Digest, Sha256};
+        let d = Sha256::digest(b"#damaged");
+        let mut k = [0u8; 16];
+        k.copy_from_slice(&d[..16]);
+        k
+    };
+    for (name, key) in [
+        (&b"damaged"[..], [9u8; 16]),
+        (b"DAMAGED", [9; 16]),
+        (b"#damaged", hashtag),
+        (b"Damaged", PUBLIC_PSK),
+        (b"Damaged", hashtag),
+        (b"Damaged ", [9; 16]),
+    ] {
+        set_channel(&mut b, 1, name, &key);
+        assert_eq!(chan(&mut b), "none", "{name:?} refused");
+    }
+    set_channel(&mut b, 2, b"Damaged", &[7; 16]);
+    assert_eq!(chan(&mut b), "2");
+}
+
+#[test]
+fn a_damaged_copy_of_a_frame_already_seen_is_dropped_before_the_engine() {
+    let (mut a, mut b) = dmg_pair();
+    let f = grp_frame(&mut a, DMG_RTC - 60, b"seen before");
+    // The intact copy first: the mesh records its packet hash.
+    assert!(b.radio().push_rx(&f, 32, -60));
+    idle(&mut b, 100);
+    b.drain();
+    while !b.role.handler().offline.is_empty() {
+        b.role.h().offline.confirm();
+    }
+    b.radio().tx_log.clear();
+    // A "damaged" copy with the same payload (only a CRC or path error): never handed in.
+    feed_damaged(&mut b, &f);
+    assert!(b.role.handler().offline.is_empty());
+    assert!(app_cli(&mut b, "get dmg").contains(" crc=0 "));
+}
+
+#[test]
+fn an_intact_copy_hides_the_damaged_one() {
+    let (mut a, mut b) = dmg_pair();
+    let intact = grp_frame(&mut a, DMG_RTC - 60, b"hello there, this text spans blocks");
+    let mut f = intact.clone();
+    let ct = ct_offset(&f, false);
+    f[ct + 16 + 3] ^= 0x10;
+    assert!(b.rig.radio.push_damaged(&f, 20, -90));
+    idle(&mut b, 100);
+    assert!(b.radio().push_rx(&intact, 32, -60));
+    idle(&mut b, 12_000);
+    // Only the intact message is queued.
+    assert_eq!(b.role.handler().offline.len(), 1);
+    let m = b.one(&[CMD_SYNC_NEXT_MESSAGE]);
+    assert_eq!(ChannelMsg::decode(&m).expect("channel").channel_idx, 0);
+    let st = app_cli(&mut b, "get dmg");
+    assert!(
+        st.contains(" shown=0 ") && st.contains(" hidden=1 "),
+        "{st}"
+    );
+}
+
+#[test]
+fn damaged_dm_is_never_acked_and_a_damaged_cli_command_never_runs() {
+    let (mut a, mut b) = dmg_pair();
+    // B lets A run CLI commands.
+    let r = b.one(&key_cmd(CMD_GET_CONTACT_BY_KEY, &a.pub_key()));
+    let mut upd = r.clone();
+    upd[0] = CMD_ADD_UPDATE_CONTACT;
+    upd[34] = 0x10;
+    assert_eq!(b.one(&upd), [RESP_CODE_OK]);
+    b.drain();
+    let bk = b.pub_key();
+
+    let ts = DMG_RTC - 30;
+    let mut f = dm_frame(&mut a, &bk, TXT_TYPE_PLAIN, ts, b"a direct message to you");
+    let ct = ct_offset(&f, true);
+    f[ct + 16 + 2] ^= 0x04;
+    feed_damaged(&mut b, &f);
+    let m = b.one(&[CMD_SYNC_NEXT_MESSAGE]);
+    let cm = ChannelMsg::decode(&m).expect("delivered as a channel message");
+    assert_eq!((cm.channel_idx, cm.timestamp), (1, ts));
+    assert!(cm.text.starts_with(b"dmg"), "{:?}", cm.text);
+    assert!(cm.text.contains(&b'@'), "labelled with the contact");
+
+    // A CLI command with damage in a later block: nothing runs, nothing is sent back.
+    let mut f = dm_frame(&mut a, &bk, 1, ts + 1, b"set name Mallory-the-long");
+    let ct = ct_offset(&f, true);
+    f[ct + 16 + 2] ^= 0x04;
+    let name = b.role.prefs().node_name;
+    let queued = b.role.handler().offline.len();
+    feed_damaged(&mut b, &f);
+    assert_eq!(b.role.prefs().node_name, name);
+    assert_eq!(b.role.handler().offline.len(), queued, "nothing delivered");
 }

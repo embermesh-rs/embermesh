@@ -37,12 +37,14 @@ use meshcore::txt::{
 };
 
 use super::blobs::{BlobIo, PutQueue};
+use super::dmg::DmgTarget;
+use super::dmg_host::IntactNote;
 use super::find::{Find, HOPS_UNKNOWN, RxInfo, parse_find_me, split_tag};
 use crate::cli::offgrid::offgrid_active;
 use crate::ext::timesync::MeshTimeSync;
 use crate::link::Frame;
 use crate::policy::{ZcConfigSource, ZcPolicyConfig};
-use crate::prefs::NodePrefs;
+use crate::prefs::{DMG_ON, NodePrefs};
 
 /// Offline message queue depth (`CONFIG_ZEPHCORE_OFFLINE_QUEUE_SIZE`, Kconfig default 256).
 pub const OFFLINE_QUEUE_SIZE: usize = 256;
@@ -57,6 +59,11 @@ pub const ADVERT_PATH_TABLE_SIZE: usize = 16;
 pub const OUT_QUEUE_SIZE: usize = 8;
 /// Remote CLI commands queued for the role.
 pub const REMOTE_CLI_QUEUE: usize = 4;
+/// Intact messages noted for damaged-packet recovery between two role steps.
+pub const DMG_INTACT_QUEUE: usize = 4;
+/// Text bytes of an intact message the recovery engine compares (plaintext block 0 holds the
+/// timestamp, the flags byte and this much text).
+pub const DMG_INTACT_TEXT: usize = 11;
 /// Contacts whose last remote CLI timestamp is remembered (replay protection, RAM only).
 pub const CLI_REPLAY_SLOTS: usize = 16;
 /// `LAZY_WRITE_DELAY_MS`: a substantive contact or channel change is written this long after
@@ -389,6 +396,9 @@ pub struct CompanionHandler {
     /// A telemetry request that asked for the location wants a fresher fix next time.
     pub(crate) gps_fresh: bool,
     pub(crate) cli_queue: Deque<RemoteCli, REMOTE_CLI_QUEUE>,
+    /// Messages that arrived intact this poll, for damaged-packet recovery to hide its copies.
+    /// Filled only while recovery is on.
+    pub(crate) dmg_intact: Deque<IntactNote, DMG_INTACT_QUEUE>,
     /// Last remote CLI timestamp run per contact: `(key prefix, sender_ts, use stamp)`.
     cli_last_ts: [([u8; 8], u32, u32); CLI_REPLAY_SLOTS],
     cli_clock: u32,
@@ -481,6 +491,7 @@ impl CompanionHandler {
             gps_alt_m: 0.0,
             gps_fresh: false,
             cli_queue: Deque::new(),
+            dmg_intact: Deque::new(),
             cli_last_ts: [([0; 8], 0, 0); CLI_REPLAY_SLOTS],
             cli_clock: 0,
             dirty_contacts: None,
@@ -805,6 +816,31 @@ impl CompanionHandler {
         if let Some(n) = msg.encode(&mut frame) {
             self.offline.push(&frame[..n], self.sync_pending);
         }
+    }
+
+    /// Notes a message that passed its MAC and was queued for the app, so damaged copies of it
+    /// are hidden. Only while recovery is on; the oldest note goes when the queue is full.
+    fn note_intact(&mut self, target: DmgTarget, ts: u32, text: &[u8]) {
+        if self.prefs.dmg & DMG_ON == 0 {
+            return;
+        }
+        if self.dmg_intact.is_full()
+            && let Some(mut old) = self.dmg_intact.pop_front()
+        {
+            old.text.zeroize();
+        }
+        let text = meshcore::txt::c_str(text);
+        let n = text.len().min(DMG_INTACT_TEXT);
+        let mut note = IntactNote {
+            target,
+            ts,
+            len: n as u8, // at most DMG_INTACT_TEXT
+            text: [0; DMG_INTACT_TEXT],
+        };
+        note.text[..n].copy_from_slice(&text[..n]);
+        // Cannot fail: a slot was freed above.
+        let _ = self.dmg_intact.push_back(note);
+        note.text.zeroize();
     }
 
     /// Queues one v-contact message (`queueMessage` with no packet: SNR 0, no path), quietly
@@ -1159,6 +1195,9 @@ impl ChatHandler for CompanionHandler {
         self.queue_message(contact, TXT_TYPE_PLAIN, pkt, sender_timestamp, &[], text);
         let now = ctx.mesh().millis();
         self.push_msg_waiting(now);
+        let mut prefix = [0u8; 8];
+        prefix.copy_from_slice(&contact.id.pub_key[..8]);
+        self.note_intact(DmgTarget::Contact(prefix), sender_timestamp, text);
     }
 
     fn on_command_data_recv(
@@ -1290,6 +1329,9 @@ impl ChatHandler for CompanionHandler {
         }
         let now = ctx.mesh().millis();
         self.push_msg_waiting(now);
+        if idx != 0xFF {
+            self.note_intact(DmgTarget::Channel(idx), timestamp, text);
+        }
     }
 
     fn on_channel_data_recv(
