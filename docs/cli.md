@@ -391,6 +391,103 @@ The same contact delivers the node's own notices:
 Turning `v.contact` off removes the contact from the app. A `get prv.key` run in the v-contact
 chat leaves the key in the message history and the node's offline queue: use USB instead.
 
+## Damaged packets
+
+**(EM)** Companion only. When a radio frame arrives with a failed payload check (CRC), the node
+normally throws it away. With `dmg` on, it tries to read plain text out of such frames, using
+keys it already holds, and shows what it reads in a channel called `Damaged`. It is off by
+default. It never acks, forwards or changes contacts: a damaged frame is not passed to the
+mesh at all. How this differs from FluxCore's `dmg`: [differences.md](differences.md#cli).
+
+Local only, from USB or the app's CLI. Each `dmg on`, `dmg off` and `set dmg.all` is saved.
+
+> **Warning.** Text in the Damaged channel can be forged or replayed by anyone who recorded
+> earlier messages, even without your keys. Never act on it.
+
+### Set up
+
+1. In the phone app, create a channel named exactly `Damaged` (capital D, nothing else) with a
+   private key. Do not use a hashtag channel (`#damaged`) or the public channel: others hold
+   those keys, and a channel with them is refused.
+2. Make sure the node's clock is set (the app sets it when it connects).
+3. Run `dmg on`.
+
+Without a valid `Damaged` channel, `dmg on` still replies `OK`, but results are only counted
+(`get dmg` shows `chan=none`) and logged (`get dmg.log`); nothing is shown in the app and no
+repair is tried. Messages arrive quietly: the T1 and T-Echo screens do not announce them as new
+mail.
+
+### Commands
+
+| Command | Reply or effect |
+|---|---|
+| `dmg on` | `OK`. Starts keeping damaged frames. Read the warning above first |
+| `dmg off` | `OK`. Stops, and drops held messages. Counters and the log stay |
+| `dmg reset` | `OK`. Clears the counters, log, source counts, held messages and the list of messages already seen. On or off stays as it was |
+| `set dmg.all on\|off` | `OK`. Also `1` or `0`. Any other value: `ERROR: use on\|off\|1\|0`. Default off. See [dmg.all](#dmgall) |
+| `get dmg` | `> off`, or `> on all=<on\|off> chan=<index\|none> crc=<n> read=<n> shown=<n> fixed=<n> hidden=<n> merged=<n> dropped=<n>` |
+| `get dmg.from` | `> none`, or the sources: `> @Alice=3 #public=5 ?=2`. Up to 8 sources; a long reply is cut with `...` |
+| `get dmg.log` | `> none`, or the last 8 results, newest first: `> 12s #public 4/5 dmg, 40s @Alice 3/3 dmg+`. A long reply is cut with `...` |
+
+A `dmg` line can carry a tag, as other commands do: `ab|get dmg` is answered `ab|> on ...`.
+
+`get dmg` counters, all since boot or the last `dmg reset`:
+
+| Counter | Meaning |
+|---|---|
+| `chan` | Index of the `Damaged` channel in the app's list, or `none` |
+| `crc` | Damaged frames received |
+| `read` | Frames that read as text under a key the node holds (a copy joined to a held message counts) |
+| `shown` | Messages delivered to the `Damaged` channel |
+| `fixed` | Blocks repaired by the bit-flip search |
+| `hidden` | Copies and messages not shown because an intact copy arrived, or the message was already shown |
+| `merged` | Copies merged into a message being held |
+| `dropped` | Messages not shown because more than 6 came within a minute |
+
+`get dmg.from` lists who the text came from: `@<contact>` for a direct message, `#<channel>` for
+channel text, and `?` for frames that could not be read (no key fits, not plain text, a
+timestamp out of range, or the clock not set). `get dmg.log` shows, for each result, its age,
+the source, how many blocks were readable out of the total (`4/5`), and `dmg` or `dmg+`. It
+holds no message text.
+
+### What is recovered
+
+- **Plain text only.** Direct messages to you, and plain text in a channel. Commands, CLI data
+  and signed messages are skipped.
+- **Readable blocks.** The text is encrypted in 16-byte blocks, and a bit error spoils only its
+  own block. Each block that reads as text is kept. A block that does not is shown as `▒▒▒▒`.
+  Example: `dmg @Alice: hello▒▒▒▒ world`.
+- **Merged copies.** Copies of one message heard through different repeaters are merged block by
+  block. The node holds a message for 8 s to wait for more copies, then shows it.
+- **Rare single-block repairs.** If exactly one block is unreadable, the node tries every 1-bit and
+  2-bit change of it and keeps one that also passes the message check. Radio errors often damage
+  several neighbouring bytes, so this seldom succeeds. Merging copies helps more.
+
+Each message starts with a label:
+
+| Label | Meaning |
+|---|---|
+| `dmg` | Not verified. Some blocks may be missing, and nothing vouches for the text |
+| `dmg+` | The 2-byte message check (the same one a normal message passes) matched. It is still not a full check, and can be a replay of an older message |
+
+### dmg.all
+
+By default the node tries only keys whose one-byte hash matches the frame, and only direct
+messages addressed to it. With `dmg.all` on, it also tries keys whose hash does not match (the
+hash byte itself may be the damaged part), and direct messages with any destination hash. It
+tries every channel and every contact whose shared key is already cached, at most 64 keys for one
+frame. It never computes a new shared key.
+
+### Limits
+
+- The node's clock must be set. With no clock, every damaged frame is counted and none is read.
+- Only messages stamped within the last 24 hours (and up to 1 hour ahead) are read.
+- At most 6 messages are shown a minute. The rest count as `dropped`.
+- A damaged copy is hidden once an intact copy of the message arrives, before or after it. A
+  damaged direct message stamped at or before the newest intact one from that contact is hidden
+  too.
+- Recovery is a best effort. A damaged header, path or hash gives noise, which is not shown.
+
 ## Find me
 
 **(EM)** Companion only. Makes a lost companion beep and flash, and lets a second companion
