@@ -104,6 +104,8 @@ Bluetooth PIN, or grant someone powers over the node:
 | The app CLI's `get prv.key` and `set prv.key` | Answered as if not built in (`??: prv.key`, `unknown config: prv.key`) |
 | The app CLI's `get wifi.pwd` | `> Err - not available over WiFi` |
 | The app CLI's `set find.allow` | `Err - not available over WiFi` |
+| App command `CMD_FACTORY_RESET` | `RESP_CODE_DISABLED` (a reset brings back the default Bluetooth PIN and erases the bonds) |
+| The app CLI's `erase` | `Err - not available over WiFi` |
 
 Replies that carry a secret never go to a TCP client, even when you ask over Bluetooth or USB
 while a TCP client is connected: the private key export, `get prv.key` and `get wifi.pwd` go only
@@ -120,11 +122,18 @@ Bluetooth and USB are otherwise unchanged: they still serve all of the above, as
 
 Everything else the app can do. Someone on your network can, without a password:
 
-- read your contacts, messages and channels, including the channel secrets;
+- read your contacts, messages and channels. `CMD_GET_CHANNEL` returns the channel secrets (PSKs) in
+  clear, as upstream does;
 - send messages and raw packets as your node;
-- factory-reset or reboot the node;
-- change the `wifi.*` settings (but not read the password) and the radio settings;
+- act as your node's identity on the mesh: log in to repeaters and room servers that trust your
+  node's key and run admin commands there. No password is needed once their access list holds your
+  key. The client also sees the replies to your own remote-admin sessions;
+- reboot the node, and repoint `wifi.ssid` and `wifi.pwd` (it cannot read the password) so the node
+  joins another network after a reboot, as well as change the radio settings;
 - see the replies your other apps get over Bluetooth and USB (except the secrets above);
+- disturb the Bluetooth app: each `CMD_APP_START` over TCP restarts the contact sync and the
+  message-wait state, so repeated ones can disrupt the app's sync (they do not touch a signing
+  session or a held v-contact confirmation);
 - hold the one connection slot as long as it answers keep-alives, so your app cannot connect.
 
 The WiFi password is stored in plain text in `prefs.json`, as in upstream and ZephCore. A

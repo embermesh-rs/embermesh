@@ -418,6 +418,11 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 }
             }
             CMD_GET_STATS => self.cmd_get_stats(d, sys),
+            // Not over an untrusted link (TCP): the reset brings back the default Bluetooth PIN
+            // and erases the bonds.
+            CMD_FACTORY_RESET if self.rx_untrusted => {
+                self.h().reply(&[RESP_CODE_DISABLED]);
+            }
             CMD_FACTORY_RESET => {
                 if d.len() >= 6 && &d[1..6] == b"reset" {
                     fx.factory_reset = true;
@@ -590,7 +595,11 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         }
         // The session reset for a transport with no disconnect event.
         self.iter.active = false;
-        self.sign.clear();
+        // The signing state is shared with the other links: a TCP client (which cannot sign)
+        // must not abort a Bluetooth app's signing session, nor drop its held v-contact confirm.
+        if !self.rx_untrusted {
+            self.sign.clear();
+        }
         let now = sys.env.ms.millis();
         let pub_key = self.mesh.self_id().identity().pub_key;
         let h = self.h();
@@ -599,7 +608,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         h.hold_msgwait = true;
         h.hold_expiry = Some(now.wrapping_add(MSGWAIT_HOLD_MAX_MS));
         // A held confirm belongs to the previous session: the new app never sent its message.
-        self.vc.drop_confirm();
+        if !self.rx_untrusted {
+            self.vc.drop_confirm();
+        }
         // An app-side delete hides the v-contact for its session only; this is the boundary.
         self.vc.hidden = false;
         // A time source may already have run: activate and flush for this session.

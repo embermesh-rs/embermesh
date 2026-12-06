@@ -603,6 +603,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 key_export: !gated || (self.key_export && !untrusted),
                 key_import: !gated || (self.key_import && !untrusted),
                 wifi_pwd_readable: source != CliSource::Remote && !untrusted,
+                factory_reset_ok: !untrusted,
                 secret: false,
                 to_console: !gated,
                 vc: &mut self.vc,

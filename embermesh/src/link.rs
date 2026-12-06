@@ -24,8 +24,10 @@ pub enum LinkTrust {
     /// USB (physical access) or Bluetooth (paired): every command is served.
     #[default]
     Trusted,
-    /// TCP over WiFi, which has no authentication (as upstream): the companion refuses the
-    /// private key export and import and `get wifi.pwd` from it.
+    /// TCP over WiFi, which has no authentication (as upstream): the companion refuses from it
+    /// the private key export and import, `get wifi.pwd`, signing, the Bluetooth PIN read and
+    /// set, granting the remote-CLI permission on a contact, `set find.allow`, and factory
+    /// reset (`CMD_FACTORY_RESET` and the CLI `erase`).
     Untrusted,
 }
 
