@@ -53,6 +53,8 @@ pub struct Corruption {
     pub prob: f32,
     /// Where the damaged run starts, in bytes from the end of the frame; `None`: anywhere.
     pub from_end: Option<usize>,
+    /// Exactly this many bits are flipped; `None`: 4 to 8.
+    pub bits: Option<u8>,
 }
 
 /// What a directed link does to a frame.
@@ -297,6 +299,7 @@ impl Medium {
             Corruption {
                 prob,
                 from_end: None,
+                bits: None,
             },
         );
     }
@@ -310,6 +313,29 @@ impl Medium {
             Corruption {
                 prob,
                 from_end: Some(from_end),
+                bits: None,
+            },
+        );
+    }
+
+    /// As [`set_corrupt_tail`](Self::set_corrupt_tail), flipping exactly `bits` distinct bits
+    /// (at most 40) in the run instead of 4 to 8: light damage that a receiver's bit-flip
+    /// repair can undo.
+    pub fn set_corrupt_bits(
+        &mut self,
+        from: NodeId,
+        to: NodeId,
+        prob: f32,
+        from_end: usize,
+        bits: u8,
+    ) {
+        self.set_corruption(
+            from,
+            to,
+            Corruption {
+                prob,
+                from_end: Some(from_end),
+                bits: Some(bits),
             },
         );
     }
@@ -528,9 +554,13 @@ impl Medium {
             None => (self.rng.next_u64() % (last as u64 + 1)) as usize,
         };
         let bits = (run * 8) as u64;
-        let want = (CORRUPT_MIN_BITS
-            + self.rng.next_u64() % (CORRUPT_MAX_BITS - CORRUPT_MIN_BITS + 1))
-            .min(bits);
+        let want = match c.bits {
+            Some(n) => u64::from(n),
+            None => {
+                CORRUPT_MIN_BITS + self.rng.next_u64() % (CORRUPT_MAX_BITS - CORRUPT_MIN_BITS + 1)
+            }
+        }
+        .clamp(1, bits);
         // Distinct bits, so no flip undoes another and the frame really differs.
         let mut mask = 0u64;
         while u64::from(mask.count_ones()) < want {

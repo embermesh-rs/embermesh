@@ -268,3 +268,84 @@ fn with_recovery_off_damaged_copies_are_only_errors() {
         assert_eq!(cli(&mut net, c, "get dmg"), "> off");
     });
 }
+
+/// The node name `n` puts in front of its channel text.
+fn sender_name(net: &mut Net, n: NodeId) -> String {
+    let r = cli(net, n, "get name");
+    r.strip_prefix("> ").unwrap_or(&r).to_string()
+}
+
+/// Light damage (one bit, in the last block) on both repeated copies: the bit-flip search
+/// repairs the block, the MAC then matches, and the whole text is shown as `dmg+`.
+#[test]
+fn a_one_bit_error_is_repaired() {
+    big_stack(|| {
+        let World {
+            mut net,
+            s,
+            r1,
+            r2,
+            c,
+        } = world(54, true);
+        for r in [r1, r2] {
+            net.sim
+                .medium()
+                .borrow_mut()
+                .set_corrupt_bits(r, c, 1.0, 10, 1);
+        }
+        let start = net.air().len();
+        channel_send(&mut net, s, TEXT);
+        net.run(30_000);
+        let air = net.air();
+        assert_eq!(sent_from(&air, start, c), 0, "c forwards and sends nothing");
+        let name = sender_name(&mut net, s);
+        let msgs = messages(&mut net, c);
+        assert_eq!(msgs, vec![(1, format!("dmg+ #Public: {name}: {TEXT}"))]);
+        let st = cli(&mut net, c, "get dmg");
+        assert!(st.contains(" shown=1 fixed=1 "), "{st}");
+        assert!(st.contains(" unfinished=0"), "{st}");
+    });
+}
+
+/// Heavy damage placed anywhere in the frame (header, path, MAC or any block), over several
+/// seeds: whatever is shown is in the Damaged channel, labelled, and made only of pieces of
+/// the real text; nothing reaches the public channel and the companion sends nothing.
+#[test]
+fn damage_anywhere_never_shows_wrong_text() {
+    big_stack(|| {
+        let mut shown = 0;
+        for seed in 60..66 {
+            let World {
+                mut net,
+                s,
+                r1,
+                r2,
+                c,
+            } = world(seed, true);
+            let plain = format!("{}: {TEXT}", sender_name(&mut net, s));
+            for r in [r1, r2] {
+                net.sim.medium().borrow_mut().set_corrupt(r, c, 1.0);
+            }
+            let start = net.air().len();
+            channel_send(&mut net, s, TEXT);
+            net.run(30_000);
+            let air = net.air();
+            assert_eq!(sent_from(&air, start, c), 0, "seed {seed}: c sends nothing");
+            for (idx, text) in messages(&mut net, c) {
+                assert_eq!(idx, 1, "seed {seed}: only the Damaged channel: {text}");
+                let body = text
+                    .strip_prefix("dmg+ #Public: ")
+                    .or_else(|| text.strip_prefix("dmg #Public: "))
+                    .unwrap_or_else(|| panic!("seed {seed}: labelled: {text}"));
+                if text.starts_with("dmg+") {
+                    assert_eq!(body, plain, "seed {seed}: verified means whole");
+                }
+                for piece in body.split('\u{2592}').filter(|p| !p.is_empty()) {
+                    assert!(plain.contains(piece), "seed {seed}: {piece:?} from {text}");
+                }
+                shown += 1;
+            }
+        }
+        assert!(shown > 0, "some damaged copies were recovered");
+    });
+}

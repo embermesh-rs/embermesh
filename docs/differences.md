@@ -168,14 +168,16 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
     EmberMesh's replies and behaviour are its own, and not compatible with FluxCore's.
   - **Off by default, and it changes nothing else.** A damaged frame never reaches the mesh: no
     ack, no forwarding, no path learning, no contact change.
-  - **`prefs.json`.** The key `zc.dmg` is written only while recovery is on (or `dmg.all` is
-    set), so a node with it off keeps ZephCore's bytes. ZephCore ignores it. Other roles do not
-    read it.
+  - **`prefs.json`.** The key `zc.dmg` is written whenever its value is not 0: while recovery
+    is on, or while `dmg.all` is set (even with recovery off). With both off it is left out, so
+    such a node keeps ZephCore's bytes. ZephCore ignores it. Other roles do not read it.
   - **Radio.** While `dmg` is on, the radio keeps frames that failed their payload CRC (with a
     valid header) in a slot of their own, for the companion only. `recv_errors` counts them as
     before. With `dmg` off, the radio behaves as it did.
   - **LR2021.** The radio driver now clears its RX FIFO on every receive error, whether `dmg` is
-    on or not.
+    on or not. With `dmg` off the receive path is otherwise unchanged (same checks, order, SPI
+    reads and errors); the added clears are after a bad frame length and after a failed SPI
+    transfer or busy wait while reading a frame, where it did not clear before.
 - `get mac.throttled` is new (repeater, room server, sensor): datagrams not decrypted because
   their source hash spent its failure budget, since boot.
 - `get radio.active` is new. It also shows the RX duty-cycle state (`dc:on`, `dc:off`,

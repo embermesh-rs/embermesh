@@ -710,6 +710,11 @@ where
     /// error; with it true a frame with a payload CRC error and a valid header is read and
     /// returned as damaged. The RX FIFO is cleared on every error after RX_DONE and after a
     /// damaged read, so the next frame reads aligned.
+    ///
+    /// With `damaged` false this is the earlier `read_rx`: the same checks in the same order,
+    /// the same SPI traffic and the same error values, plus one `CLEAR_RX_FIFO` after a bad
+    /// length or a failed SPI or busy wait while reading the frame, where nothing was cleared
+    /// before (that clear's own failure is ignored, so the error returned is unchanged).
     async fn read_rx_inner(
         &mut self,
         buf: &mut [u8; 255],
@@ -721,12 +726,16 @@ where
             return Err(Error::NoFrame);
         }
         let read = self.read_fifo_frame(buf, irq, damaged).await;
-        if !matches!(read, Ok(RxRead::Clean(_))) {
-            let cleared = self.command(CLEAR_RX_FIFO, &[]).await;
-            // A failed clear does not hide the reason the frame was rejected, but it does fail a
-            // damaged frame, which is then not delivered.
-            if read.is_ok() {
-                cleared?;
+        match read {
+            Ok(RxRead::Clean(_)) => {}
+            // A damaged frame, or a rejection that was always followed by a clear: a failed
+            // clear is the error, as before (a damaged frame is then not delivered).
+            Ok(RxRead::Damaged(_)) | Err(Error::Crc | Error::Header | Error::HeaderWithoutCrc) => {
+                self.command(CLEAR_RX_FIFO, &[]).await?;
+            }
+            // A clear added on these paths; its failure does not hide the first error.
+            Err(_) => {
+                let _ = self.command(CLEAR_RX_FIFO, &[]).await;
             }
         }
         read

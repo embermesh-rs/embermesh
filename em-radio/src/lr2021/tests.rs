@@ -1224,6 +1224,48 @@ fn read_rx_rejections() {
     assert!(f.borrow().log.is_empty());
 }
 
+/// The plain `read_rx` traffic on a rejected frame, command by command: the payload CRC and
+/// header errors clear the FIFO without reading anything, a header without a CRC reads the
+/// length and status first (as before damaged capture existed), and a bad length now clears too.
+#[test]
+fn read_rx_rejection_traffic() {
+    let clear = c(&CLEAR_RX_FIFO.to_be_bytes());
+    let len = c(&GET_RX_PACKET_LENGTH.to_be_bytes());
+    let status = c(&GET_LORA_PACKET_STATUS.to_be_bytes());
+    let cases = [
+        (
+            IRQ_RX_DONE | IRQ_CRC_ERROR,
+            20,
+            0x11,
+            std::vec![clear.clone()],
+        ),
+        (
+            IRQ_RX_DONE | IRQ_LORA_HEADER_ERROR,
+            20,
+            0x11,
+            std::vec![clear.clone()],
+        ),
+        (
+            IRQ_RX_DONE,
+            20,
+            0x01,
+            std::vec![len.clone(), status.clone(), clear.clone()],
+        ),
+        (IRQ_RX_DONE, 0, 0x11, std::vec![len.clone(), clear.clone()]),
+    ];
+    for (irq, n, st0, want) in cases {
+        let f = Fake::lr2021();
+        let mut d = ready(&f);
+        block_on(d.start_rx_continuous()).unwrap();
+        arm_frame(&f, irq, n, st0);
+        block_on(d.take_irq()).unwrap();
+        f.borrow_mut().log.clear();
+        let mut buf = [0u8; 255];
+        assert!(block_on(d.read_rx(&mut buf)).is_err());
+        assert_eq!(f.borrow().seq(), want, "irq {irq:#x} len {n} st0 {st0:#x}");
+    }
+}
+
 /// Arms a frame and reads it with `read_rx_any`, returning the result and the FIFO clears it took.
 fn read_any(
     irq: u32,
