@@ -145,7 +145,7 @@ node between them and the plain repeater. Their warn targets are 850 KiB (RS232)
 The `repeater` and `room_server` images carry WiFi OTA only (about 825 KiB, warn target 830 KiB). The
 `repeater_uplink` and `room_server_uplink` images are the same roles with the MQTT broker uplink
 (feature `wifi`: TLS, the WebSocket client, the PSRAM heap and a network thread), about 1.06 MiB,
-warn target 1085 KiB; the uplink stays off until `uplink.enable on`. They have no OTA hotspot:
+warn target 1096 KiB; the uplink stays off until `uplink.enable on`. They have no OTA hotspot:
 they take updates over the uplink's WiFi station ([ota.md](ota.md#uplink-images)), so OTA needs the
 uplink on. They are built and signed like the plain images, and the XIAO ESP32-S3 ones are released (`UPLINK_RELEASED` in
 `xtask/src/table.rs`; the RAK3112 ones are dev and test only). A node can
@@ -159,7 +159,7 @@ feature set is a further row (and a `[[bin]]` in `fw-esp/Cargo.toml`), not a new
 
 The observer images (see [observer.md](observer.md)) are about 1.0 MB: the WiFi driver, the TCP/IP
 stack and the TLS library dominate them (they have no OTA hotspot: `start ota` opens the upload
-page on the station). Their warn target is 986 KiB, and they need 64 KiB of free
+page on the station). Their warn target is 997 KiB, and they need 64 KiB of free
 RAM.
 
 `xtask` flashes the `.elf` (see [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112)).
@@ -178,8 +178,8 @@ either slot. It is measured on the `.bin`. The targets:
 | RS232 bridge repeater | 850 KiB |
 | ESP-NOW bridge repeater | 855 KiB |
 | sensor, KISS | 418 KiB |
-| observer | 986 KiB |
-| repeater and room server uplink | 1085 KiB |
+| observer | 997 KiB |
+| repeater and room server uplink | 1096 KiB |
 
 The build also fails if an ELF contains the text `fault test`, which marks the bench-only
 `fault-test` feature, and writes no files for it.

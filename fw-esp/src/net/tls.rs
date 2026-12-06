@@ -9,8 +9,8 @@
 //!
 //! The `tls-min` build has exactly four TLS 1.2 suites: ECDHE-ECDSA and ECDHE-RSA with AES-128-GCM
 //! and AES-256-GCM (a superset of what ZephCore restricts itself to); mbedtls-rs does not expose
-//! the suite list for certificate sessions. Chains signed with SHA-1, RSA-PSS or on P-521 do not
-//! verify.
+//! the suite list for certificate sessions. Certificates signed with SHA-1 or RSA-PSS parse and
+//! verify (MbedTLS parses the chain in both modes); chains on P-521 do not.
 //!
 //! The record buffers are MbedTLS's defaults (16 KiB in and out per session, on the heap):
 //! smaller ones need MbedTLS built from source, with a C toolchain at build time.
