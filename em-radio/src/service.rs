@@ -134,6 +134,9 @@ pub fn radio_split<C: LoRaChip>(
         probe_deadline: None,
         recal_pending: false,
         recal_tries: 0,
+        // Seeded from the clock at start (a bench knob, not a security use of randomness).
+        #[cfg(feature = "dmg-test")]
+        dmg_rng: crate::dmg_test::Xorshift32::new(Instant::now().as_ticks() as u32),
     };
     (service, RadioPort::new(shared))
 }
@@ -187,6 +190,9 @@ pub struct RadioService<C: LoRaChip> {
     recal_pending: bool,
     /// Failed attempts of the pending recalibration.
     recal_tries: u8,
+    /// Bench feature `dmg-test`: picks the clean frames to corrupt and the bits to flip.
+    #[cfg(feature = "dmg-test")]
+    dmg_rng: crate::dmg_test::Xorshift32,
 }
 
 /// What a service timer fired for.
@@ -498,6 +504,27 @@ impl<C: LoRaChip> RadioService<C> {
             }
             Ok(RxRead::Clean(meta)) => {
                 frame.meta = meta;
+                // Bench feature `dmg-test`: with capture on, a share of clean frames is
+                // corrupted and diverted as a real CRC failure would be. Counted apart from
+                // `recv_errors`, which stays for real errors.
+                #[cfg(feature = "dmg-test")]
+                if let Some(slot) = slot
+                    && crate::dmg_test::roll(
+                        &mut self.dmg_rng,
+                        s.dmg_test_pct.load(Ordering::Relaxed),
+                    )
+                {
+                    let len = usize::from(meta.len).min(frame.data.len());
+                    crate::dmg_test::corrupt(&mut self.dmg_rng, &mut frame.data[..len]);
+                    s.dmg_test_injected.fetch_add(1, Ordering::Relaxed);
+                    if slot.put(&frame.data, meta) {
+                        s.dmg_captured.fetch_add(1, Ordering::Relaxed);
+                        s.mesh.wake(RadioEvent::RX);
+                    } else {
+                        s.dmg_dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return;
+                }
                 // Full queue: the new frame is dropped (ZephCore's ring keeps
                 // the producer off the consumer's index).
                 let counter = if s.bufs.rx.try_send(frame).is_ok() {

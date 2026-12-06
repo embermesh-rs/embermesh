@@ -186,6 +186,7 @@ nRF52840 (below `0x14A000` on nRF54L15).
 |---|---|
 | `cargo xtask build all [options]` | Every shipped image, as above. |
 | `cargo xtask build <board> <role> [--dev]` | One image. `--dev` is the nRF54L15 `-dev` variant. |
+| `cargo xtask build <board> companion --dmg-test` | Bench only: an nRF52840 companion with the radio's `dmg-test` feature, written as `<image>-dmg-test.uf2` (and `.elf`, `-ota.zip`). Copy the UF2 to the board's bootloader drive by hand; `flash` does not pick it up. Never for a node in use. |
 | `cargo xtask list` | The table: board, role, binary, chip, base, size target, shipped or debug-only, features. |
 | `cargo xtask flash <board> <role> [--dev] [--serial <SERIAL>] [--backup <dir>] [--erase-data]` | Flash one built image (see below). `--backup` and `--erase-data` are for the ESP32-S3 boards. |
 | `cargo xtask sign <file.ota>... [--key-file <path> \| --key-stdin]` | Sign ESP32-S3 OTA packages in place. See [OTA packages](#ota-packages). |
@@ -258,7 +259,7 @@ cargo xtask sign fw-esp/out/xiao_esp32s3_repeater.ota \
 
 Without `EM_OTA_PUBKEY` the image is a **dev build**: it takes unsigned packages from anyone who
 can reach its upload page, and `sign` refuses it. Do not run a dev build on a node in the field.
-`sign` also refuses a bench image (built with `fault-test` or `dev-stats`) and an image built for
+`sign` also refuses a bench image (built with `fault-test`, `dev-stats` or `dmg-test`) and an image built for
 another key. The key file must be outside any git work tree and not readable by group or others.
 Release signing runs in CI, with the key on standard input: see
 [ota.md](ota.md#signing-releases).
@@ -311,6 +312,7 @@ other shipped roles); nothing else adds features. To change what an image carrie
 | `rs232-bridge` | The repeater's RS232 bridge on the board's UART (uses UARTE0, so not with `gps`). | `repeater_bridge_rs232` images (XIAO nRF52840, RAK3401) |
 | `p256-selftest` | On-target P-256 known-answer test image. | never |
 | `dev-stats` | Log stack high-water and free RAM periodically. | never |
+| `dmg-test` | Bench: corrupts a share of clean received frames into the damaged-frame slot while `dmg` is on, to test recovery (`set dmg.test`, see [cli.md](cli.md#damaged-packets)). Only through `cargo xtask build <board> companion --dmg-test` (nRF52840 companions, one image, files named `<image>-dmg-test`); `build all` never builds it. | never |
 | `hfxo-always-held` | Hold the high-frequency crystal for the whole run (fallback). | never |
 | `button-debug` | T1 button trace on a second USB serial port. Implies `display`. | never |
 | `hang-test` | Adds console commands `hang` and `panic` to test boot-loop detection. | nRF54L15 `-dev` images only |
@@ -329,6 +331,7 @@ The nRF52-only features (`display`, `epd`, `gps`, `button-debug`, `off-after-unp
 | `stack-logs`, `quiet-logs`, `info-logs`, `verbose-logs` | The same log sets as on nRF (companions `quiet-logs`; other roles `stack-logs,info-logs`; `VERBOSE=1` gives `verbose-logs`). | by role |
 | `dev-stats` | Logs heap use and dropped USB chunks every 60 s. A companion with it uses its USB port as a console and works over BLE only. | never |
 | `fault-test` | Every boot panics until the fault console runs. | never |
+| `dmg-test` | As on nRF (the radio's `dmg-test`). A bench image: `sign` refuses it. | never |
 | `bringup-rak3112` | `bringup_esp` blinks the RAK3112 TX LED. | never |
 | `radio-test` | Needed by the `radio_test_esp` bin, which also needs `EM_TEST_RADIO` (the test channel, which you supply). | never |
 | `wifi` | The broker uplink: the WiFi station, TCP/IP stack, SNTP, TLS and the PSRAM heap. Implies `ota`. On the repeater and room server the uplink stays off until `uplink.enable on`. | observer, `repeater_uplink`, `room_server_uplink` |
@@ -336,7 +339,7 @@ The nRF52-only features (`display`, `epd`, `gps`, `button-debug`, `off-after-unp
 | `rs232-bridge` | The repeater's RS232 bridge on UART1. Never with `wifi`. | `repeater_bridge_rs232` images |
 | `espnow-bridge` | The repeater's ESP-NOW bridge. Implies `ota`. Never with `wifi`. | `repeater_bridge_espnow` images |
 
-`dev-stats` and `fault-test` are bench features. `cargo xtask` never sets them, and the build
+`dev-stats`, `fault-test` and `dmg-test` are bench features. `cargo xtask` never sets them, and the build
 refuses an ELF that holds the `fault-test` text. Dev-only bins `bringup_esp`, `chiptest_esp` and
 `radio_test_esp` are never shipped.
 

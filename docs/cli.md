@@ -433,6 +433,14 @@ mail.
 
 A `dmg` line can carry a tag, as other commands do: `ab|get dmg` is answered `ab|> on ...`.
 
+**Bench only: `dmg.test`.** On an image built with `cargo xtask build <board> companion --dmg-test`
+(nRF52840 companions only; never released), while `dmg` is on, a share of the clean frames the
+radio receives is corrupted (4 to 8 bits flipped in a run of 5 bytes) and handed to recovery as
+if its CRC had failed, instead of being delivered. This tests recovery on hardware. `set dmg.test
+<0-100>` sets the share in percent (default 33; anything else: `ERROR: use 0-100`; `OK` otherwise),
+and `get dmg.test` answers `> <percent>% corrupted <count>`. Local only. On every other image
+both lines are unknown commands. The count is separate from the radio's receive-error count.
+
 `get dmg` counters, all since boot or the last `dmg reset`:
 
 | Counter | Meaning |

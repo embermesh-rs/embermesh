@@ -350,6 +350,12 @@ pub struct RadioShared {
     pub(crate) dmg_captured: AtomicU32,
     /// Damaged frames dropped because the slot was full.
     pub(crate) dmg_dropped: AtomicU32,
+    /// Percent of clean frames the `dmg-test` bench feature corrupts.
+    #[cfg(feature = "dmg-test")]
+    pub(crate) dmg_test_pct: AtomicU8,
+    /// Clean frames the `dmg-test` bench feature corrupted (not real errors).
+    #[cfg(feature = "dmg-test")]
+    pub(crate) dmg_test_injected: AtomicU32,
 }
 
 impl RadioShared {
@@ -406,6 +412,10 @@ impl RadioShared {
             dmg_capture: AtomicBool::new(false),
             dmg_captured: AtomicU32::new(0),
             dmg_dropped: AtomicU32::new(0),
+            #[cfg(feature = "dmg-test")]
+            dmg_test_pct: AtomicU8::new(crate::dmg_test::DEFAULT_PCT),
+            #[cfg(feature = "dmg-test")]
+            dmg_test_injected: AtomicU32::new(0),
         }
     }
 
@@ -954,6 +964,30 @@ impl RadioControl {
     /// Takes the stored damaged frame, if any, into `buf` (bytes past `len` are not meaningful).
     pub fn take_damaged(&self, buf: &mut [u8; MAX_TRANS_UNIT]) -> Option<RxMeta> {
         self.shared.dmg_slot.lock(Cell::get)?.take(buf)
+    }
+
+    /// Bench feature `dmg-test`: sets the share of clean frames corrupted (percent, capped at
+    /// 100) when `pct` is given, and returns `(percent, frames corrupted so far)`. `None` in an
+    /// image built without the feature.
+    #[must_use]
+    pub fn dmg_test(&self, pct: Option<u8>) -> Option<(u8, u32)> {
+        #[cfg(feature = "dmg-test")]
+        {
+            if let Some(p) = pct {
+                self.shared
+                    .dmg_test_pct
+                    .store(p.min(100), Ordering::Relaxed);
+            }
+            Some((
+                self.shared.dmg_test_pct.load(Ordering::Relaxed),
+                self.shared.dmg_test_injected.load(Ordering::Relaxed),
+            ))
+        }
+        #[cfg(not(feature = "dmg-test"))]
+        {
+            let _ = pct;
+            None
+        }
     }
 
     /// `(captured, dropped)`: damaged frames stored, and dropped because the slot was full.

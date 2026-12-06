@@ -3862,6 +3862,33 @@ fn dmg_cli_toggles_capture_and_saves_the_prefs() {
 }
 
 #[test]
+fn dmg_test_commands_exist_only_with_the_radio_feature() {
+    let mut n = Node::new(303);
+    // A radio without the bench feature: the lines are unknown, as any other.
+    let before = app_cli(&mut n, "get dmg.test");
+    assert!(!before.contains("corrupted"), "{before}");
+    assert!(!app_cli(&mut n, "set dmg.test 10").starts_with("OK"));
+    n.rig.radio.dmg_test = Some((33, 2));
+    assert_eq!(app_cli(&mut n, "get dmg.test"), "> 33% corrupted 2");
+    assert_eq!(app_cli(&mut n, "set dmg.test 100"), "OK");
+    assert_eq!(app_cli(&mut n, "get dmg.test"), "> 100% corrupted 2");
+    assert_eq!(app_cli(&mut n, "set dmg.test 0"), "OK");
+    assert_eq!(app_cli(&mut n, "ab|get dmg.test"), "ab|> 0% corrupted 2");
+    for bad in ["101", "-1", "x"] {
+        assert_eq!(
+            app_cli(&mut n, &std::format!("set dmg.test {bad}")),
+            "ERROR: use 0-100",
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        n.rig.radio.dmg_test,
+        Some((0, 2)),
+        "bad values change nothing"
+    );
+}
+
+#[test]
 fn dmg_lines_take_and_echo_a_cli_tag() {
     let mut n = Node::new(302);
     n.rig.radio.supports_damaged = true;

@@ -147,6 +147,12 @@ pub trait RadioCtl {
     fn take_damaged(&mut self, _buf: &mut [u8; MAX_TRANS_UNIT]) -> Option<RxMeta> {
         None
     }
+    /// Bench feature `dmg-test` of the radio: sets the share of clean frames it corrupts
+    /// (percent) when `pct` is given, and returns `(percent, frames corrupted so far)`. `None`
+    /// when the radio is not built with the feature (the default).
+    fn dmg_test(&mut self, _pct: Option<u8>) -> Option<(u8, u32)> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -171,6 +177,7 @@ mod tests {
         assert!(!r.set_damaged_capture(false));
         let mut buf = [0xAAu8; MAX_TRANS_UNIT];
         assert_eq!(r.take_damaged(&mut buf), None);
+        assert_eq!(r.dmg_test(Some(5)), None);
         assert_eq!(buf[0], 0xAA, "the buffer is untouched");
     }
 }

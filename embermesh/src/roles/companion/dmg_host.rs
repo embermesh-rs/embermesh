@@ -209,6 +209,9 @@ enum DmgCmd {
     GetFrom,
     GetLog,
     SetAll(Option<bool>),
+    /// Bench `dmg.test` (the radio's `dmg-test` feature): `Some(None)` is a bad argument.
+    TestSet(Option<u8>),
+    TestGet,
 }
 
 fn parse_cmd(line: &str) -> Option<DmgCmd> {
@@ -221,6 +224,16 @@ fn parse_cmd(line: &str) -> Option<DmgCmd> {
         b"get dmg.from" => DmgCmd::GetFrom,
         b"get dmg.log" => DmgCmd::GetLog,
         b"get dmg" => DmgCmd::Get,
+        b"get dmg.test" => DmgCmd::TestGet,
+        _ if line.starts_with(b"set dmg.test ") => {
+            let arg = line[b"set dmg.test ".len()..].trim_ascii();
+            DmgCmd::TestSet(
+                core::str::from_utf8(arg)
+                    .ok()
+                    .and_then(|a| a.parse::<u8>().ok())
+                    .filter(|p| *p <= 100),
+            )
+        }
         _ => {
             let arg = line.strip_prefix(b"set dmg.all ")?.trim_ascii();
             DmgCmd::SetAll(match arg {
@@ -359,6 +372,26 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         // An `xx|` tag is echoed in front of the reply, as the CLI and the find-me lines do.
         let (tag, cmd) = split_tag(cli_line(line));
         let cmd = parse_cmd(cmd)?;
+        // The bench `dmg.test` commands exist only on a radio built with its feature; on any
+        // other image the line falls through to the normal CLI and is unknown there.
+        let test = match cmd {
+            DmgCmd::TestSet(p) => Some(sys.radio.dmg_test(p).map(|s| (s, p.is_none()))),
+            DmgCmd::TestGet => Some(sys.radio.dmg_test(None).map(|s| (s, false))),
+            _ => None,
+        };
+        if let Some(t) = test {
+            let ((pct, injected), bad) = t?;
+            let mut reply = CliReply::new();
+            let _ = reply.0.push_str(tag);
+            let _ = if bad {
+                reply.0.push_str("ERROR: use 0-100").map_err(|_| fmt::Error)
+            } else if matches!(cmd, DmgCmd::TestGet) {
+                fmt::Write::write_fmt(&mut reply.0, format_args!("> {pct}% corrupted {injected}"))
+            } else {
+                reply.0.push_str("OK").map_err(|_| fmt::Error)
+            };
+            return Some(reply);
+        }
         let mut reply = CliReply::new();
         let _ = reply.0.push_str(tag);
         let all = self.dmg.all();
@@ -390,6 +423,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             DmgCmd::Get => self.with_dmg(|d, k| d.write_status(out, k)),
             DmgCmd::GetFrom => self.with_dmg(|d, k| d.write_from(out, k, LOCAL_REPLY_MAX)),
             DmgCmd::GetLog => self.with_dmg(|d, k| d.write_log(out, k, now, LOCAL_REPLY_MAX)),
+            DmgCmd::TestSet(_) | DmgCmd::TestGet => Ok(()),
         };
         Some(reply)
     }

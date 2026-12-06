@@ -16,6 +16,11 @@ embedded-hal-async = "1.0"
 log = { version = "0.4.16", default-features = false }
 meshcore = { package = "ember-meshcore", path = "../../ember-meshcore/meshcore", default-features = false }
 
+[features]
+# Bench only, never in a shipped image: a share of clean received frames is corrupted and sent to
+# the damaged-frame slot while capture is on. `cargo xtask build <board> companion --dmg-test`.
+dmg-test = []
+
 [dev-dependencies]
 # Host tests: a std critical section for embassy-sync, and a manually
 # advanced clock with its own timer queue for the RadioService tests.

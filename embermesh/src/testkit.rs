@@ -431,6 +431,9 @@ pub struct RecordingRadioCtl {
     /// Injected damaged frames waiting for `take_damaged`, oldest first. See
     /// [`RecordingRadioCtl::push_damaged`].
     pub damaged: Deque<(RawFrame, RxMeta), 2>,
+    /// The bench `dmg-test` state `(percent, corrupted)` of a radio built with it; `None`
+    /// (the default) is a radio without the feature.
+    pub dmg_test: Option<(u8, u32)>,
 }
 
 impl RecordingRadioCtl {
@@ -528,6 +531,13 @@ impl RadioCtl for RecordingRadioCtl {
         let (frame, meta) = self.damaged.pop_front()?;
         buf[..frame.len()].copy_from_slice(&frame);
         Some(meta)
+    }
+    fn dmg_test(&mut self, pct: Option<u8>) -> Option<(u8, u32)> {
+        let t = self.dmg_test.as_mut()?;
+        if let Some(p) = pct {
+            t.0 = p;
+        }
+        Some(*t)
     }
     fn dc_restarts(&self) -> u32 {
         self.dc_restarts

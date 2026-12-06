@@ -98,6 +98,7 @@ const FLAVOUR_BENCH: u8 = 1;
 /// release.
 const BENCH_FEATURES: &[&str] = &[
     "DEV_STATS",
+    "DMG_TEST",
     "FAULT_TEST",
     "NET_SPIKE",
     "OTA_SPIKE",

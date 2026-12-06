@@ -140,6 +140,7 @@ fn build(args: &BuildArgs) -> Result<()> {
         verbose: std::env::var_os("VERBOSE").is_some_and(|v| !v.is_empty()),
         target_kib: args.target_kib,
         fail_kib: args.fail_kib,
+        dmg_test: args.dmg_test,
     };
     let steps = match &args.selection {
         Selection::All => {

@@ -288,6 +288,10 @@ stack-logs = ["trouble-host/log", "nrf-mpsl/log", "nrf-sdc/log"]
 # external flash: cargo xtask builds them without it, and `Store` then has no `/ext` type at all.
 # On by default so a plain `cargo build` of any board is complete.
 qspi = []
+# Bench only, never in a shipped image (cargo xtask sets it only for `build <board> companion
+# --dmg-test`): with damaged-frame capture on, a share of clean received frames is corrupted and
+# diverted to the damaged-frame slot, to test recovery on hardware.
+dmg-test = ["em-radio/dmg-test"]
 # Dev builds: log the stack high-water mark and free RAM periodically.
 dev-stats = []
 # Debug only, never in a shipped image: a power-off ends in an awake loop with the rails

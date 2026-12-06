@@ -201,8 +201,10 @@ A mistake here can brick a board or flash someone else's.
   chip) needs `--backup <dir>`: a current `cargo xtask backup` of that very node. `--erase-data`
   also needs `--backup`; ask the user before you use it, because it gives the node a new identity.
   Do not work around these checks. Restore with `--clone-identity` only when the user asks for it.
-- Bench features `dev-stats` and `fault-test` of `fw-esp` never go into an image you flash to a node
-  the user uses. The `radio_test_esp` bin needs `--features radio-test` and `EM_TEST_RADIO`, which
+- Bench features `dev-stats`, `fault-test` and `dmg-test` of `fw-esp` never go into an image you flash
+  to a node the user uses. The same goes for `dmg-test` on nRF52840: only
+  `cargo xtask build <board> companion --dmg-test` builds it (a `-dmg-test` image, never in
+  `build all`), for the bench. The `radio_test_esp` bin needs `--features radio-test` and `EM_TEST_RADIO`, which
   the user gives (see Radio testing).
 - RAK3112 images are for development and test. Do not publish them.
 - `start dfu` and the fault console's `dfu` leave an ESP32-S3 in its ROM loader. Press EN/RESET or
@@ -230,7 +232,7 @@ reflash every node in the field.
   repo), built into the test image with `EM_OTA_PUBKEY=<its public key>`. Never test with the
   release key, and never put the release key on a bench.
 - `cargo xtask sign` refuses dev images (no key built in), bench images (`fault-test`,
-  `dev-stats`) and images built for another key. Do not work around this. A dev image accepts
+  `dev-stats`, `dmg-test`) and images built for another key. Do not work around this. A dev image accepts
   unsigned updates from anyone in range: never flash one to a node the user uses.
 - Release signing happens only in the Release workflow, in the protected `release` environment (the
   variable `EM_OTA_PUBKEY`, the secret `EM_OTA_SIGNING_KEY`). Do not move the secret elsewhere, add
