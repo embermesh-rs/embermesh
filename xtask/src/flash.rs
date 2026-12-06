@@ -277,14 +277,18 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
             )
         }
         Chip::Nrf52840 => {
-            let name = if args.dmg_test {
+            let mut name = stem.clone();
+            if args.dmg_test {
                 println!(
                     "    BENCH IMAGE (dmg-test): it corrupts received frames; never flash it to a node in use"
                 );
-                format!("{stem}-dmg-test.uf2")
-            } else {
-                format!("{stem}.uf2")
-            };
+                name.push_str("-dmg-test");
+            }
+            if args.crypto_v2 {
+                println!("    {}", crate::image::CRYPTO_V2_WARNING);
+                name.push_str(crate::image::CRYPTO_V2_SUFFIX);
+            }
+            name.push_str(".uf2");
             flash_uf2(root, &out_dir.join(name), img.base, args)
         }
     }
@@ -297,7 +301,12 @@ fn flash_uf2(root: &Path, uf2: &Path, base: u32, args: &FlashArgs) -> Result<()>
             uf2.display(),
             args.image.board,
             args.image.role,
-            if args.dmg_test { " --dmg-test" } else { "" }
+            match (args.dmg_test, args.crypto_v2) {
+                (false, false) => "",
+                (true, false) => " --dmg-test",
+                (false, true) => " --crypto-v2",
+                (true, true) => " --dmg-test --crypto-v2",
+            }
         )));
     }
     // The same check the build ran: right family, right base, nothing at or above the bond store.
@@ -398,6 +407,7 @@ mod tests {
             erase_data: false,
             backup: None,
             dmg_test: false,
+            crypto_v2: false,
         };
         // Refused before the (missing) image is even looked for.
         let e = flash(

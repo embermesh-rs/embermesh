@@ -36,6 +36,8 @@ usb-trace = ["usb"]
 rtt-log = []
 # Dump frames to the log, redacting key/secret-bearing opcodes. Off in shipped builds.
 frame-hexdump = []
+# Experimental crypto v2 policy (see the `embermesh` feature). Never in a shipped image.
+crypto-v2 = ["embermesh/crypto-v2", "meshcore/crypto-v2"]
 
 [dependencies]
 embermesh = { path = "../embermesh" }

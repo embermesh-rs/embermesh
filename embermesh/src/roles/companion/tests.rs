@@ -4140,3 +4140,599 @@ fn a_damaged_find_me_from_a_listed_contact_starts_no_alert() {
     idle(&mut b, 4000);
     assert_ne!(find_until(&b), 0, "the intact frame starts the alert");
 }
+
+// ---- crypto v2 policy (experimental feature) -------------------------------------------------
+
+#[cfg(feature = "crypto-v2")]
+mod crypto_v2 {
+    use super::super::crypto_pol::{CRYPTO_POL_MAX, CryptoPolTable, PeerKind, Stored, contact_key};
+    use super::*;
+    use meshcore::consts::{PAYLOAD_TYPE_GRP_TXT, PAYLOAD_TYPE_TXT_MSG};
+    use meshcore::envelope::{CryptoPolicy, Envelope, classify};
+    use meshcore::packet::Packet;
+
+    /// The envelope of each text (DM or channel) in `frames`.
+    fn text_envs(frames: &[Vec<u8>]) -> Vec<Envelope> {
+        frames
+            .iter()
+            .filter_map(|f| {
+                let mut p = Packet::new();
+                p.read_from(f).ok()?;
+                let head = match p.payload_type() {
+                    PAYLOAD_TYPE_TXT_MSG => 2,
+                    PAYLOAD_TYPE_GRP_TXT => 1,
+                    _ => return None,
+                };
+                classify(usize::from(p.payload_len) - head)
+            })
+            .collect()
+    }
+
+    /// Steps `n` alone for `ms` and returns what it transmitted, not delivered anywhere.
+    fn capture(n: &mut Node, ms: u32) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for _ in 0..ms / 10 {
+            n.t += 10;
+            n.step();
+            while let Some(f) = n.radio().tx_log.pop_front() {
+                out.push(f.to_vec());
+            }
+        }
+        out
+    }
+
+    fn deliver(to: &mut Node, frames: &[Vec<u8>]) {
+        for f in frames {
+            to.radio().push_rx(f, 32, -60);
+        }
+    }
+
+    /// Every message waiting for `n`'s app.
+    fn inbox(n: &mut Node) -> Vec<Vec<u8>> {
+        n.drain();
+        let mut out = Vec::new();
+        loop {
+            let m = n.one(&[CMD_SYNC_NEXT_MESSAGE]);
+            if m == [RESP_CODE_NO_MORE_MESSAGES] {
+                return out;
+            }
+            out.push(m);
+        }
+    }
+
+    fn policy_of(n: &mut Node, who: &[u8; 32]) -> std::string::String {
+        cli(n, &std::format!("get crypto {}", hex8(who)))
+    }
+
+    fn set_policy(n: &mut Node, who: &[u8; 32], p: &str) {
+        assert_eq!(cli(n, &std::format!("set crypto {} {p}", hex8(who))), "OK");
+    }
+
+    /// A DM from `a` to `b` stamped `ts`; returns `a`'s frames, not delivered.
+    fn dm(a: &mut Node, b: &Node, ts: u32, text: &[u8]) -> Vec<Vec<u8>> {
+        a.one(&send_txt(&b.pub_key(), TXT_TYPE_PLAIN, ts, text));
+        capture(a, 500)
+    }
+
+    fn confirmed(n: &mut Node) -> bool {
+        n.drain().iter().any(|f| f[0] == PUSH_CODE_SEND_CONFIRMED)
+    }
+
+    #[test]
+    fn v2_to_v2_is_delivered_and_acked() {
+        let (mut a, mut b) = pair();
+        set_policy(&mut a, &b.pub_key(), "v2");
+        set_policy(&mut b, &a.pub_key(), "v2");
+        let f = dm(&mut a, &b, T0_RTC, b"over siv");
+        assert_eq!(text_envs(&f), [Envelope::V2Siv]);
+        deliver(&mut b, &f);
+        run(&mut a, &mut b, 3000);
+        assert!(confirmed(&mut a), "the ACK came back");
+        let m = inbox(&mut b);
+        assert_eq!(m.len(), 1);
+        assert_eq!(
+            ContactMsg::decode(&m[0]).expect("message").data,
+            b"over siv"
+        );
+        // The reply goes back under v2 too.
+        let f = dm(&mut b, &a, T0_RTC + 1, b"back");
+        assert_eq!(text_envs(&f), [Envelope::V2Siv]);
+    }
+
+    #[test]
+    fn a_fresh_v2_message_upgrades_a_legacy_contact() {
+        let (mut a, mut b) = pair();
+        set_policy(&mut a, &b.pub_key(), "v2");
+        assert_eq!(policy_of(&mut b, &a.pub_key()), "> legacy");
+        let f = dm(&mut a, &b, T0_RTC, b"hi");
+        deliver(&mut b, &f);
+        let fx = b.step();
+        assert_eq!(inbox(&mut b).len(), 1);
+        assert_eq!(policy_of(&mut b, &a.pub_key()), "> v2");
+        assert!(fx.save.contains(SaveMask::CRYPTO), "the upgrade is saved");
+        let f = dm(&mut b, &a, T0_RTC + 1, b"hello");
+        assert_eq!(text_envs(&f), [Envelope::V2Siv]);
+        // Nothing moves it back down: a v1 message is still accepted, the policy stays.
+        set_policy(&mut a, &b.pub_key(), "legacy");
+        let f = dm(&mut a, &b, T0_RTC + 2, b"old style");
+        assert_eq!(text_envs(&f), [Envelope::V1]);
+        deliver(&mut b, &f);
+        b.step();
+        assert_eq!(inbox(&mut b).len(), 1);
+        assert_eq!(policy_of(&mut b, &a.pub_key()), "> v2");
+    }
+
+    #[test]
+    fn a_replayed_old_v2_message_does_not_upgrade() {
+        let (mut a, mut b) = pair();
+        set_policy(&mut a, &b.pub_key(), "v2");
+        // Recorded on the air, not delivered.
+        let recorded = dm(&mut a, &b, T0_RTC, b"recorded");
+        assert_eq!(text_envs(&recorded), [Envelope::V2Siv]);
+        // A later v1 message reaches b first.
+        set_policy(&mut a, &b.pub_key(), "legacy");
+        let sent = dm(&mut a, &b, T0_RTC + 5, b"later");
+        deliver(&mut b, &sent);
+        b.step();
+        // The recording, replayed: shown (legacy accepts v2), but older than what was accepted.
+        deliver(&mut b, &recorded);
+        b.step();
+        assert_eq!(inbox(&mut b).len(), 2);
+        assert_eq!(policy_of(&mut b, &a.pub_key()), "> legacy");
+        assert_eq!(cli(&mut b, "get crypto"), "> none");
+    }
+
+    #[test]
+    fn a_v2_message_far_from_the_clock_does_not_upgrade() {
+        let (mut a, mut b) = pair();
+        set_policy(&mut a, &b.pub_key(), "v2");
+        for ts in [T0_RTC - 3600, T0_RTC + 3600] {
+            let sent = dm(&mut a, &b, ts, b"stale");
+            deliver(&mut b, &sent);
+            b.step();
+            assert_eq!(policy_of(&mut b, &a.pub_key()), "> legacy", "{ts}");
+        }
+        assert_eq!(inbox(&mut b).len(), 2, "both shown");
+        // And without a valid clock nothing upgrades either.
+        b.role.cfg = Slot::Full(BootCfg {
+            build_epoch: T0_RTC + 10,
+            ..cfg()
+        });
+        b.role.h().timesync = MeshTimeSync::new(true).with_build_epoch(T0_RTC + 10);
+        let sent = dm(&mut a, &b, T0_RTC, b"no clock");
+        deliver(&mut b, &sent);
+        b.step();
+        assert_eq!(policy_of(&mut b, &a.pub_key()), "> legacy");
+    }
+
+    /// The seed of a node whose 1-byte hash equals that of the node of seed 1.
+    fn colliding_seed() -> u64 {
+        let id = |s: u64| {
+            LocalIdentity::generate(&mut TestCrypto(XorShiftRng(s ^ 0x5555)))
+                .identity()
+                .pub_key[0]
+        };
+        let want = id(1);
+        (2..5000)
+            .find(|&s| id(s) == want)
+            .expect("a colliding seed")
+    }
+
+    #[test]
+    fn a_reflected_old_v2_message_does_not_upgrade() {
+        // Two contacts whose 1-byte hashes collide: a payload b sealed for a opens on b as
+        // if a had sent it (the accepted reflection residual).
+        let seed_b = colliding_seed();
+        let mut a = Node::new(1);
+        let mut b = Node::new(seed_b);
+        assert_eq!(a.pub_key()[0], b.pub_key()[0]);
+        for n in [&mut a, &mut b] {
+            n.one(&[CMD_DEVICE_QUERY, 3]);
+            n.cmd(&[CMD_APP_START, 0, 0, 0, 0, 0, 0, 0, b'a']);
+        }
+        a.one(&[CMD_SEND_SELF_ADVERT, 1]);
+        run(&mut a, &mut b, 2000);
+        b.one(&[CMD_SEND_SELF_ADVERT, 1]);
+        run(&mut a, &mut b, 2000);
+        a.drain();
+        b.drain();
+        set_policy(&mut b, &a.pub_key(), "v2");
+        let sent = dm(&mut b, &a, T0_RTC, b"mine");
+        assert_eq!(text_envs(&sent), [Envelope::V2Siv]);
+        // b restarts without its table (it was never saved: every peer legacy, nothing pinned,
+        // and the seen table is empty), and time has moved on.
+        block_on(b.role.save(SaveMask::CONTACTS, &mut b.store)).expect("save");
+        let store = core::mem::take(&mut b.store);
+        let t = b.t;
+        let mut b = Node::boot_on(seed_b, store, t).0;
+        b.rig.link.connect();
+        b.step();
+        b.one(&[CMD_DEVICE_QUERY, 3]);
+        assert_eq!(b.role.h().crypto.entries(), CryptoPolTable::new().entries());
+        b.rig.rtc = crate::testkit::ManualRtc(T0_RTC + 1000);
+        deliver(&mut b, &sent);
+        b.step();
+        let m = inbox(&mut b);
+        assert_eq!(m.len(), 1, "the reflection opened as a message from a");
+        assert_eq!(ContactMsg::decode(&m[0]).expect("message").data, b"mine");
+        assert_eq!(policy_of(&mut b, &a.pub_key()), "> legacy");
+    }
+
+    #[test]
+    fn a_pinned_legacy_contact_never_upgrades() {
+        let (mut a, mut b) = pair();
+        set_policy(&mut b, &a.pub_key(), "legacy");
+        assert_eq!(
+            b.role
+                .h()
+                .crypto
+                .stored(PeerKind::Contact, &contact_key(&a.pub_key())),
+            Some(Stored::LegacyPinned)
+        );
+        set_policy(&mut a, &b.pub_key(), "v2");
+        for i in 0..3 {
+            let sent = dm(&mut a, &b, T0_RTC + i, b"v2 please");
+            deliver(&mut b, &sent);
+            b.step();
+        }
+        assert_eq!(inbox(&mut b).len(), 3, "accepted, as legacy accepts v2");
+        assert_eq!(policy_of(&mut b, &a.pub_key()), "> legacy");
+        let f = dm(&mut b, &a, T0_RTC + 9, b"still v1");
+        assert_eq!(text_envs(&f), [Envelope::V1]);
+    }
+
+    #[test]
+    fn v2only_drops_v1() {
+        let (mut a, mut b) = pair();
+        set_policy(&mut b, &a.pub_key(), "v2only");
+        let f = dm(&mut a, &b, T0_RTC, b"plain v1");
+        assert_eq!(text_envs(&f), [Envelope::V1]);
+        deliver(&mut b, &f);
+        run(&mut a, &mut b, 3000);
+        assert!(inbox(&mut b).is_empty(), "refused");
+        assert!(!confirmed(&mut a), "never ACKed");
+        // v2 from the same contact gets through.
+        set_policy(&mut a, &b.pub_key(), "v2");
+        let sent = dm(&mut a, &b, T0_RTC + 1, b"siv");
+        deliver(&mut b, &sent);
+        run(&mut a, &mut b, 3000);
+        assert_eq!(inbox(&mut b).len(), 1);
+        assert!(confirmed(&mut a));
+    }
+
+    #[test]
+    fn a_full_table_means_no_upgrade() {
+        let (mut a, mut b) = pair();
+        for i in 0..CRYPTO_POL_MAX as u8 {
+            b.role
+                .h()
+                .crypto
+                .set(PeerKind::Channel, &[i; 8], CryptoPolicy::V2)
+                .expect("room");
+        }
+        b.role.h().crypto.take_dirty();
+        set_policy(&mut a, &b.pub_key(), "v2");
+        let sent = dm(&mut a, &b, T0_RTC, b"hi");
+        deliver(&mut b, &sent);
+        let fx = b.step();
+        assert_eq!(inbox(&mut b).len(), 1, "still shown");
+        assert_eq!(policy_of(&mut b, &a.pub_key()), "> legacy");
+        assert!(!fx.save.contains(SaveMask::CRYPTO));
+        assert_eq!(
+            cli(
+                &mut b,
+                &std::format!("set crypto {} v2", hex8(&a.pub_key()))
+            ),
+            "Error: list full"
+        );
+    }
+
+    #[test]
+    fn a_channel_stays_legacy_after_v2_traffic() {
+        let (mut a, mut b) = pair();
+        assert_eq!(cli(&mut a, "set crypto.ch Public v2"), "OK");
+        let mut f = vec![CMD_SEND_CHANNEL_TXT_MSG, 0, 0];
+        f.extend_from_slice(&T0_RTC.to_le_bytes());
+        f.extend_from_slice(b"to all");
+        assert_eq!(a.one(&f), [RESP_CODE_OK]);
+        let air = capture(&mut a, 3000);
+        let envs = text_envs(&air);
+        assert!(
+            !envs.is_empty() && envs.iter().all(|&e| e == Envelope::V2Siv),
+            "{envs:?}"
+        );
+        deliver(&mut b, &air);
+        b.step();
+        let m = inbox(&mut b);
+        assert_eq!(m.len(), 1, "a legacy channel accepts v2");
+        assert!(ChannelMsg::decode(&m[0]).is_some());
+        assert_eq!(cli(&mut b, "get crypto.ch Public"), "> legacy");
+        assert_eq!(cli(&mut b, "get crypto.ch 0"), "> legacy");
+        assert_eq!(cli(&mut b, "get crypto"), "> none");
+        // v2only on a channel refuses v1.
+        assert_eq!(cli(&mut b, "set crypto.ch 0 v2only"), "OK");
+        assert_eq!(cli(&mut a, "set crypto.ch 0 legacy"), "OK");
+        f[3..7].copy_from_slice(&(T0_RTC + 1).to_le_bytes());
+        assert_eq!(a.one(&f), [RESP_CODE_OK]);
+        let air = capture(&mut a, 3000);
+        let envs = text_envs(&air);
+        assert!(
+            !envs.is_empty() && envs.iter().all(|&e| e == Envelope::V1),
+            "{envs:?}"
+        );
+        deliver(&mut b, &air);
+        b.step();
+        assert!(inbox(&mut b).is_empty());
+    }
+
+    #[test]
+    fn cli_replies() {
+        let (mut a, b) = pair();
+        let bk = hex8(&b.pub_key());
+        let name = std::string::String::from_utf8(
+            meshcore::txt::c_str(&b.role.prefs().node_name).to_vec(),
+        )
+        .expect("utf-8 name");
+        assert_eq!(cli(&mut a, "get crypto"), "> none");
+        assert_eq!(cli(&mut a, &std::format!("get crypto {bk}")), "> legacy");
+        assert_eq!(cli(&mut a, &std::format!("get crypto {name}")), "> legacy");
+        for (line, want) in [
+            ("set crypto", "Error: policy is legacy, v2 or v2only"),
+            ("set crypto v2", "Error: policy is legacy, v2 or v2only"),
+            ("set crypto nobody v2", "Error: contact not found"),
+            ("get crypto nobody", "Error: contact not found"),
+            ("get crypto.ch", "Error: channel not found"),
+            ("get crypto.ch nosuch", "Error: channel not found"),
+            ("get crypto.ch 3", "Error: channel not found"),
+            (
+                "get crypto.ch 99999999999999999999",
+                "Error: channel not found",
+            ),
+            (
+                "set crypto.ch Public",
+                "Error: policy is legacy, v2 or v2only",
+            ),
+            (
+                "set crypto.ch Public v3",
+                "Error: policy is legacy, v2 or v2only",
+            ),
+            ("set crypto.ch nosuch v2", "Error: channel not found"),
+        ] {
+            assert_eq!(cli(&mut a, line), want, "{line}");
+        }
+        assert_eq!(
+            cli(&mut a, &std::format!("set crypto {bk} V2")),
+            "Error: policy is legacy, v2 or v2only"
+        );
+        assert_eq!(cli(&mut a, &std::format!("set crypto {name} v2only")), "OK");
+        assert_eq!(cli(&mut a, "set crypto.ch 0 v2"), "OK");
+        assert_eq!(
+            cli(&mut a, "get crypto"),
+            std::format!("> {name}=v2only,#Public=v2")
+        );
+        assert_eq!(cli(&mut a, &std::format!("set crypto {bk} legacy")), "OK");
+        assert_eq!(cli(&mut a, "set crypto.ch Public legacy"), "OK");
+        assert_eq!(cli(&mut a, "get crypto"), std::format!("> {name}=legacy"));
+        // A tag is echoed, as for every CLI line.
+        assert_eq!(cli(&mut a, "ab|get crypto.ch 0"), "ab|> legacy");
+        // The console takes the same commands.
+        a.rig.console.push_input(b"get crypto.ch 0\r");
+        a.step();
+        assert!(
+            a.rig
+                .console
+                .output_str()
+                .ends_with("get crypto.ch 0\r\n  -> > legacy\r\n")
+        );
+    }
+
+    #[test]
+    fn get_crypto_is_cut_to_the_reply() {
+        let mut n = Node::new(90);
+        for i in 0..CRYPTO_POL_MAX as u8 {
+            n.role
+                .h()
+                .crypto
+                .set(PeerKind::Contact, &[i; 8], CryptoPolicy::V2Only)
+                .expect("room");
+        }
+        let r = cli(&mut n, "get crypto");
+        assert!(r.starts_with("> 0000000000000000=v2only,"), "{r}");
+        assert!(r.ends_with(",..."), "{r}");
+        assert!(r.len() < meshcore::consts::MAX_FRAME_SIZE);
+    }
+
+    #[test]
+    fn remote_contacts_never_reach_the_crypto_commands() {
+        let (mut a, mut b) = pair();
+        // B lets A run CLI commands (flag 0x10).
+        let r = b.one(&key_cmd(CMD_GET_CONTACT_BY_KEY, &a.pub_key()));
+        let mut upd = r.clone();
+        upd[0] = CMD_ADD_UPDATE_CONTACT;
+        upd[34] = 0x10;
+        assert_eq!(b.one(&upd), [RESP_CODE_OK]);
+        let line = std::format!("set crypto {} v2only", hex8(&a.pub_key()));
+        a.one(&send_txt(&b.pub_key(), 3, 0, line.as_bytes()));
+        run(&mut a, &mut b, 4000);
+        a.drain();
+        let m = a.one(&[CMD_SYNC_NEXT_MESSAGE]);
+        let reply = ContactMsg::decode(&m).expect("cli reply");
+        assert_ne!(reply.data, b"OK");
+        assert_eq!(policy_of(&mut b, &a.pub_key()), "> legacy");
+        assert_eq!(cli(&mut b, "get crypto"), "> none");
+    }
+
+    /// A contact of type `ty` (2 repeater, 3 room server, 4 sensor) named `name`.
+    fn typed_contact(key: [u8; 32], name: &[u8], ty: u8) -> Vec<u8> {
+        let mut f = contact_bytes(key, name, None);
+        f[33] = ty;
+        f
+    }
+
+    #[test]
+    fn a_server_contact_is_always_legacy() {
+        use meshcore::consts::PAYLOAD_TYPE_ANON_REQ;
+        let mut n = Node::new(91);
+        let room = some_key(910);
+        let rep = some_key(911);
+        assert_eq!(n.one(&typed_contact(room, b"room", 3)), [RESP_CODE_OK]);
+        assert_eq!(n.one(&typed_contact(rep, b"rep", 2)), [RESP_CODE_OK]);
+        n.drain();
+        // The CLI refuses v2 for a server; legacy is OK and stores nothing.
+        for p in ["v2", "v2only"] {
+            for who in ["room", "rep"] {
+                assert_eq!(
+                    cli(&mut n, &std::format!("set crypto {who} {p}")),
+                    "Error: not a chat contact"
+                );
+            }
+        }
+        assert_eq!(cli(&mut n, "set crypto room legacy"), "OK");
+        assert_eq!(cli(&mut n, "get crypto"), "> none");
+
+        // A v2only entry for the room in the file (an older image, or an edited file) is
+        // ignored: its login and its posts are still sealed V1.
+        n.role
+            .h()
+            .crypto
+            .set(PeerKind::Contact, &contact_key(&room), CryptoPolicy::V2Only)
+            .expect("room");
+        block_on(
+            n.role
+                .save(SaveMask::CRYPTO | SaveMask::CONTACTS, &mut n.store),
+        )
+        .expect("save");
+        let store = core::mem::take(&mut n.store);
+        let mut m = Node::boot_on(91, store, 0).0;
+        m.rig.link.connect();
+        m.step();
+        m.one(&[CMD_DEVICE_QUERY, 3]);
+        assert_eq!(
+            m.role
+                .h()
+                .crypto
+                .stored(PeerKind::Contact, &contact_key(&room)),
+            Some(Stored::V2Only)
+        );
+        assert_eq!(cli(&mut m, "get crypto room"), "> legacy");
+        let mut login = key_cmd(CMD_SEND_LOGIN, &room);
+        login.extend_from_slice(b"password");
+        assert_eq!(m.one(&login)[0], RESP_CODE_SENT);
+        let air = capture(&mut m, 500);
+        let anon: Vec<_> = air
+            .iter()
+            .filter_map(|f| {
+                let mut p = Packet::new();
+                p.read_from(f).ok()?;
+                (p.payload_type() == PAYLOAD_TYPE_ANON_REQ)
+                    .then(|| classify(usize::from(p.payload_len) - 33))
+            })
+            .collect();
+        assert_eq!(anon, [Some(Envelope::V1)], "the login is V1");
+        m.one(&send_txt(&room, TXT_TYPE_PLAIN, T0_RTC, b"post"));
+        assert_eq!(text_envs(&capture(&mut m, 500)), [Envelope::V1]);
+        // Removing the stale entry is `set ... legacy`.
+        assert_eq!(cli(&mut m, "set crypto room legacy"), "OK");
+        assert_eq!(cli(&mut m, "get crypto"), "> none");
+
+        // A server is never marked for an upgrade, and v1 from it is never refused.
+        use meshcore::chat::ChatHandler;
+        let snap = m
+            .role
+            .zc
+            .inner_mut()
+            .tables()
+            .contacts()
+            .iter()
+            .find(|c| c.id.pub_key == rep)
+            .expect("rep")
+            .clone();
+        let h = m.role.h();
+        h.crypto
+            .set(PeerKind::Contact, &contact_key(&rep), CryptoPolicy::V2Only)
+            .expect("room");
+        let peer = meshcore::chat::ChatPeer::Contact(&snap);
+        assert!(ChatHandler::accept_envelope(h, peer, Envelope::V1));
+        h.crypto.remove(PeerKind::Contact, &contact_key(&rep));
+        assert!(ChatHandler::accept_envelope(h, peer, Envelope::V2Siv));
+        assert_eq!(h.v2_pending, None);
+    }
+
+    #[test]
+    fn the_table_is_saved_loaded_and_a_damaged_file_reported() {
+        let mut n = Node::new(64);
+        let k = some_key(900);
+        assert_eq!(n.one(&contact_bytes(k, b"pal", None)), [RESP_CODE_OK]);
+        n.drain();
+        assert!(n.rig.link.push_rx(b"\x42set crypto pal v2only"));
+        assert!(n.step().save.contains(SaveMask::CRYPTO));
+        // An unchanged value saves nothing.
+        assert!(n.rig.link.push_rx(b"\x42set crypto pal v2only"));
+        assert!(!n.step().save.contains(SaveMask::CRYPTO));
+        block_on(
+            n.role
+                .save(SaveMask::CRYPTO | SaveMask::CONTACTS, &mut n.store),
+        )
+        .expect("save");
+        let file = n
+            .store
+            .get(crate::datastore::paths::COMPANION_CRYPTO_POL)
+            .expect("file");
+        assert_eq!(&file[..5], b"EMC1\x01");
+        assert_eq!(file[5], 0);
+        assert_eq!(&file[6..14], &k[..8]);
+        assert_eq!(file[14], 2);
+
+        let store = core::mem::take(&mut n.store);
+        let mut m = Node::boot_on(64, store, 0).0;
+        m.rig.link.connect();
+        m.step();
+        assert_eq!(cli(&mut m, "get crypto pal"), "> v2only");
+        assert!(!m.rig.console.output_str().contains("damaged"));
+
+        // A damaged file loads as an empty table and is reported.
+        let mut store = core::mem::take(&mut m.store);
+        block_on(crate::storage::Storage::write_atomic(
+            &mut store,
+            crate::datastore::paths::COMPANION_CRYPTO_POL,
+            &mut crate::storage::SliceSource::new(b"EMC1\x01short"),
+        ))
+        .expect("write");
+        let mut m = Node::boot_on(64, store, 0).0;
+        assert!(
+            m.rig.console.output_str().contains(CRYPTO_POL_DAMAGED),
+            "{}",
+            m.rig.console.output_str()
+        );
+        m.rig.link.connect();
+        m.step();
+        assert_eq!(cli(&mut m, "get crypto"), "> none");
+        assert_eq!(cli(&mut m, "get crypto pal"), "> legacy");
+    }
+
+    #[test]
+    fn a_failed_save_is_retried() {
+        let mut n = Node::new(68);
+        let k = some_key(960);
+        assert_eq!(n.one(&contact_bytes(k, b"pal", None)), [RESP_CODE_OK]);
+        n.drain();
+        assert!(n.rig.link.push_rx(b"\x42set crypto pal v2"));
+        assert!(n.step().save.contains(SaveMask::CRYPTO));
+        n.store.fail_writes = 1;
+        assert!(block_on(n.role.save(SaveMask::CRYPTO, &mut n.store)).is_err());
+        assert_eq!(n.role.h().crypto_retry, Some(CONTACTS_RETRY_MS));
+        assert_eq!(n.role.next_deadline(n.t), Some(n.t));
+        assert!(!n.step().save.contains(SaveMask::CRYPTO));
+        assert_eq!(n.role.h().dirty_crypto, Some(n.t + CONTACTS_RETRY_MS));
+        n.t += CONTACTS_RETRY_MS;
+        assert!(n.step().save.contains(SaveMask::CRYPTO));
+        block_on(n.role.save(SaveMask::CRYPTO, &mut n.store)).expect("save");
+        assert_eq!(n.role.h().crypto_retry, None);
+        // A retry still pending is flushed with a halt.
+        n.store.fail_writes = 1;
+        assert!(block_on(n.role.save(SaveMask::CRYPTO, &mut n.store)).is_err());
+        n.step();
+        assert!(n.rig.link.push_rx(b"\x13reboot"));
+        assert!(n.step().save.contains(SaveMask::CRYPTO));
+    }
+}

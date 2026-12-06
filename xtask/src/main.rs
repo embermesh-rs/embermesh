@@ -141,6 +141,7 @@ fn build(args: &BuildArgs) -> Result<()> {
         target_kib: args.target_kib,
         fail_kib: args.fail_kib,
         dmg_test: args.dmg_test,
+        crypto_v2: args.crypto_v2,
     };
     let steps = match &args.selection {
         Selection::All => {

@@ -292,6 +292,10 @@ qspi = []
 # --dmg-test`): with damaged-frame capture on, a share of clean received frames is corrupted and
 # diverted to the damaged-frame slot, to test recovery on hardware.
 dmg-test = ["em-radio/dmg-test"]
+# Experimental, never in a shipped image (cargo xtask sets it only for `build <board> companion
+# --crypto-v2`, files named `<image>-cryptov2`): the companion's crypto v2 policy over
+# FluxCore-compatible AES-SIV (docs/differences.md).
+crypto-v2 = ["em-app/crypto-v2", "embermesh/crypto-v2", "meshcore/crypto-v2"]
 # Dev builds: log the stack high-water mark and free RAM periodically.
 dev-stats = []
 # Debug only, never in a shipped image: a power-off ends in an awake loop with the rails

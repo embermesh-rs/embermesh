@@ -84,6 +84,10 @@ jobs:
         run: .github/scripts/fetch-zephcore.sh "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: cargo test
         run: cargo test --locked --workspace
+      # The experimental crypto v2 policy (never in a shipped image): its companion and two-node
+      # tests only run with the feature.
+      - name: cargo test (crypto-v2)
+        run: cargo test --locked -p embermesh -p em-host --features embermesh/crypto-v2,em-host/crypto-v2
       # The xtask unit tests ran above (it is a workspace member); this checks the image table loads.
       - name: cargo xtask list
         run: cargo --locked xtask list

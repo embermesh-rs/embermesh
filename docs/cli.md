@@ -654,6 +654,45 @@ metres.
 - Trust RSSI over SNR. SNR stops rising when you are close.
 - Only in free space does 6 dB mean about half or double the distance. Indoors it does not.
 
+## Crypto policy (experimental)
+
+**(EM)** Only on a companion built with `cargo xtask build <board> companion --crypto-v2`, an
+experimental bench image. Every other image, and every other role, answers these lines as unknown
+commands. The console and the app's CLI only: a remote contact never reaches them. What v2 is, and
+what it does and does not protect: [differences.md](differences.md#experimental-crypto-v2-bench-image-only).
+
+Each contact and channel has a policy:
+
+| Policy | Sends | Accepts |
+|---|---|---|
+| `legacy` (default) | v1 | v1 and v2 |
+| `v2` | v2 | v1 and v2 |
+| `v2only` | v2 | v2 only |
+
+| Command | Reply |
+|---|---|
+| `get crypto` | `> none`, or `> <peer>=<policy>,...` for every stored entry. A channel shows as `#<name>`; a key that is no contact or channel any more as 16 hex digits. A long list is cut with `...` |
+| `get crypto <contact>` | `> legacy`, `> v2` or `> v2only` |
+| `set crypto <contact> legacy\|v2\|v2only` | `OK`, or `Error: contact not found`, `Error: ambiguous name`, `Error: not a chat contact`, `Error: list full`, `Error: policy is legacy, v2 or v2only` |
+| `get crypto.ch <channel name\|index>` | `> legacy`, `> v2` or `> v2only` |
+| `set crypto.ch <channel name\|index> legacy\|v2\|v2only` | `OK`, or `Error: channel not found`, `Error: ambiguous name`, `Error: list full`, `Error: policy is legacy, v2 or v2only` |
+
+- A contact is named as for `set find.allow`: its exact name, or a hex prefix of its key (8 to
+  64 digits). A channel by its exact name, else by its index.
+- `set crypto <contact> legacy` pins the contact: it is not upgraded again automatically.
+- Only chat contacts have a policy. A repeater, room server or sensor accepts only v1, so it is
+  always `legacy`: logins, requests and messages to it are sealed v1 whatever the table holds, it
+  is never upgraded, `set crypto <contact> v2|v2only` on it replies `Error: not a chat contact`,
+  and `set crypto <contact> legacy` replies `OK` and stores nothing (it removes an entry left from
+  before). `get crypto <contact>` shows `legacy` for it.
+- A legacy contact moves to `v2` by itself after a fresh direct message from it arrives under v2
+  (stamped within 5 minutes of this node's valid clock, and newer than its last message). A
+  channel never changes by itself. Nothing ever moves a policy down: if a contact goes back to v1
+  firmware, set it to `legacy`.
+- The table holds 32 entries (contacts and channels) and is saved in `/crypto_pol`. If the file
+  is damaged it loads empty, every peer is legacy, and the boot says so on the console and
+  through the v-contact.
+
 ## Observer
 
 The observer (ESP32-S3 only) has its own small console, ported from ZephCore's observer. It does

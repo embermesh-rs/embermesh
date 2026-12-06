@@ -600,6 +600,52 @@ Steps: [flashing.md](flashing.md#nrf52840-backup-restore-and-recover) and
   host runs one CAD, then starts the transmission. Either way the node does not transmit on a busy
   channel.
 
+## Experimental crypto v2 (bench image only)
+
+A companion built with `cargo xtask build <board> companion --crypto-v2` (nRF52840 companions;
+files named `<image>-cryptov2`) can speak FluxCore's "crypto v2": AES-128-SIV with a 16-byte tag,
+compatible with FluxCore (`beala/MeshCore`) nodes. It is experimental: it is not in `build all`,
+in any release or in any signed image, and its crypto has not been reviewed for release. Every
+image you download answers as before; nothing below exists in it. Usage:
+[cli.md](cli.md#crypto-policy-experimental).
+
+- **Per peer, not on the air.** Nothing announces v2. Each contact and channel has a policy:
+  `legacy` (the default: send v1, accept v1 and v2), `v2` (send v2, accept both) or `v2only` (send
+  v2, refuse v1). A v2 send that does not fit fails as too long; it never falls back to v1.
+- **What v2 does not promise.** `v2` still accepts v1, so a forged v1 packet keeps v1's 1 in
+  65,536 chance per try from its 2-byte MAC. Only `v2only` closes that, for that peer. There is no
+  new replay protection: v2 is deterministic (no nonce), so a recorded v2 packet still verifies
+  when it is sent again, and only the message timestamps and the seen-packet table stop it, as for
+  v1. No direction is bound into v2, so between two nodes whose 1-byte hashes collide a packet
+  can be reflected back to its sender and still verify. Channel members can still impersonate
+  each other.
+- **Stricter upgrade rules than FluxCore.** FluxCore moves a contact, and a private channel, to
+  v2 after one verified v2 packet, with no freshness check. EmberMesh:
+  - upgrades **chat contacts only**, from legacy to v2, and only on a direct text message (plain or
+    signed) whose timestamp is within 5 minutes of a valid clock and newer than the last message
+    accepted from that contact. The check runs after the message has been verified and
+    delivered, never on the bare packet, so a recorded or reflected old v2 packet upgrades no one.
+    A node without a valid clock never upgrades; set the policy by hand.
+  - **never upgrades a channel**. A channel accepts v2 under `legacy`, but stays `legacy` until you
+    set it, so one v2 member cannot switch a shared channel and cut off the v1 members.
+  - keeps a contact you set to `legacy` **pinned**: it is never upgraded again automatically.
+  - **never downgrades**. If an upgraded contact goes back to v1 firmware, your messages to it fail
+    silently until you run `set crypto <contact> legacy`.
+  - with the table full (32 entries), nothing upgrades.
+- **`/crypto_pol`.** The table is its own file (magic `EMC1`, up to 32 entries of a kind byte, an
+  8-byte key and the policy; 325 bytes), written atomically and retried until it lands. A contact
+  is keyed by its public key prefix, a channel by `SHA-256("emc-pol" ‖ secret)[..8]`. A file that
+  is damaged or cannot be read loads as an empty table (every peer legacy) and is reported on the
+  console and through the v-contact at boot. ZephCore and the release images ignore the file.
+- **Only the companion, and only chat contacts.** Repeaters, room servers and sensors have no
+  policy: they send v1 and refuse v2, as FluxCore's do. So the companion never seals v2 to a
+  repeater, room server or sensor contact (logins included), whatever `/crypto_pol` holds, never
+  upgrades one, and refuses `set crypto <contact> v2|v2only` for one (`Error: not a chat
+  contact`). Anonymous requests to the companion itself are accepted as v1 only. Damaged-packet recovery skips v2 frames. The app is not told which scheme a
+  message used.
+- **Commands.** `get crypto`, `get/set crypto <contact>`, `get/set crypto.ch <channel>`, on the
+  console and in the app's CLI, never from a remote contact.
+
 ## Not available
 
 These exist in ZephCore or MeshCore but not in EmberMesh yet. Plan for the missing feature before

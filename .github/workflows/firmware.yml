@@ -57,6 +57,9 @@ jobs:
       # The `*_repeater_bridge_rs232` bins need `rs232-bridge` (required-features).
       - name: clippy (lib and bins, rs232-bridge)
         run: cargo clippy --locked --lib --bins --features rs232-bridge -- -D warnings
+      # The experimental `-cryptov2` companion (cargo xtask build <board> companion --crypto-v2).
+      - name: clippy (lib and bins, crypto-v2)
+        run: cargo clippy --locked --lib --bins --features crypto-v2 -- -D warnings
       # nRF54L15: a different chip feature and target (the chips cannot be built together, so there is
       # no --all-features here).
       - name: clippy (nRF54L15, lib and bins)

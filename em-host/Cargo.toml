@@ -9,6 +9,10 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The companion's experimental crypto v2 policy, for the two-node tests in tests/crypto_v2.rs.
+crypto-v2 = ["embermesh/crypto-v2", "meshcore/crypto-v2"]
+
 [dependencies]
 embermesh = { path = "../embermesh", features = ["ram", "testkit"] }
 meshcore = { package = "ember-meshcore", path = "../../ember-meshcore/meshcore" }

@@ -37,6 +37,8 @@ use meshcore::txt::{
 };
 
 use super::blobs::{BlobIo, PutQueue};
+#[cfg(feature = "crypto-v2")]
+use super::crypto_pol::{CryptoPolTable, LastTs};
 use super::dmg::DmgTarget;
 use super::dmg_host::IntactNote;
 use super::find::{Find, HOPS_UNKNOWN, RxInfo, parse_find_me, split_tag};
@@ -440,6 +442,22 @@ pub struct CompanionHandler {
     pub(crate) iter_active: bool,
     /// Find-me: the alert, the allow list and the finder's state.
     pub(crate) find: Find,
+    /// The crypto policy of each contact and channel (`/crypto_pol`).
+    #[cfg(feature = "crypto-v2")]
+    pub(crate) crypto: CryptoPolTable,
+    /// A `/crypto_pol` save failed: re-arm the write after this many ms, and its deadline.
+    #[cfg(feature = "crypto-v2")]
+    pub(crate) crypto_retry: Option<u32>,
+    #[cfg(feature = "crypto-v2")]
+    pub(crate) dirty_crypto: Option<u32>,
+    /// The legacy contact a verified v2 payload has just opened for, until the payload is
+    /// dispatched. Only a fresh text message then upgrades the contact (see
+    /// [`crypto_after_text`](Self::crypto_after_text)); the role clears it after each poll.
+    #[cfg(feature = "crypto-v2")]
+    pub(crate) v2_pending: Option<[u8; 8]>,
+    /// The last message timestamp accepted from recent contacts, for the upgrade check.
+    #[cfg(feature = "crypto-v2")]
+    last_ts: LastTs,
 }
 
 impl fmt::Debug for CompanionHandler {
@@ -516,6 +534,16 @@ impl CompanionHandler {
             hold_expiry: None,
             iter_active: false,
             find: Find::new(),
+            #[cfg(feature = "crypto-v2")]
+            crypto: CryptoPolTable::new(),
+            #[cfg(feature = "crypto-v2")]
+            crypto_retry: None,
+            #[cfg(feature = "crypto-v2")]
+            dirty_crypto: None,
+            #[cfg(feature = "crypto-v2")]
+            v2_pending: None,
+            #[cfg(feature = "crypto-v2")]
+            last_ts: LastTs::new(),
         }
     }
 
@@ -906,6 +934,53 @@ impl CompanionHandler {
     }
 }
 
+/// The crypto policy hooks' helpers (experimental `crypto-v2` feature).
+#[cfg(feature = "crypto-v2")]
+impl CompanionHandler {
+    /// The policy of a contact. Only a chat contact has one: a repeater, room server or sensor
+    /// accepts only v1 (logins included), so it is always legacy, whatever the table holds.
+    pub(crate) fn contact_policy(&self, contact: &ContactInfo) -> meshcore::envelope::CryptoPolicy {
+        use super::crypto_pol::{PeerKind, contact_key};
+        if contact.adv_type != ADV_TYPE_CHAT {
+            return meshcore::envelope::CryptoPolicy::Legacy;
+        }
+        self.crypto
+            .get(PeerKind::Contact, &contact_key(&contact.id.pub_key))
+    }
+
+    /// The policy of a channel.
+    pub(crate) fn channel_policy(&self, ch: &GroupChannel) -> meshcore::envelope::CryptoPolicy {
+        use super::crypto_pol::{PeerKind, channel_key};
+        self.crypto.get(PeerKind::Channel, &channel_key(&ch.secret))
+    }
+
+    /// After a text message from `contact` stamped `ts` was accepted (the chat layer has
+    /// verified and dispatched it): notes its timestamp and, when it arrived under v2 from a
+    /// legacy contact (`v2_pending`), upgrades the contact to v2, but only if the message is
+    /// fresh ([`fresh_for_upgrade`](super::crypto_pol::fresh_for_upgrade)): a valid clock, a
+    /// timestamp near it and newer than the last one accepted from that contact. So a recorded
+    /// v2 packet, replayed or reflected later, does not upgrade anyone.
+    ///
+    /// Only timestamps near a valid clock are noted, so a single message with a far-future
+    /// timestamp cannot block later upgrades.
+    fn crypto_after_text(&mut self, ctx: &mut ChatCtx<'_, '_>, contact: &ContactInfo, ts: u32) {
+        use super::crypto_pol::{UPGRADE_WINDOW_S, contact_key, fresh_for_upgrade};
+        let key = contact_key(&contact.id.pub_key);
+        let pending = self.v2_pending.take() == Some(key);
+        let rtc = ctx.mesh().rtc().now();
+        let clock_valid = rtc >= self.timesync.build_epoch();
+        let newer = self.last_ts.is_newer(&key, ts);
+        let fresh = fresh_for_upgrade(clock_valid, rtc, ts, newer);
+        if clock_valid && rtc.abs_diff(ts) <= UPGRADE_WINDOW_S {
+            self.last_ts.note(&key, ts);
+        }
+        if pending && fresh {
+            // False (no change) for a pinned contact or a full table.
+            self.crypto.auto_upgrade(&key);
+        }
+    }
+}
+
 impl ZcConfigSource for CompanionHandler {
     fn zc_config(&self) -> ZcPolicyConfig {
         ZcPolicyConfig::from_prefs(&self.prefs, Some((20, 150)))
@@ -1198,6 +1273,8 @@ impl ChatHandler for CompanionHandler {
         let mut prefix = [0u8; 8];
         prefix.copy_from_slice(&contact.id.pub_key[..8]);
         self.note_intact(DmgTarget::Contact(prefix), sender_timestamp, text);
+        #[cfg(feature = "crypto-v2")]
+        self.crypto_after_text(ctx, contact, sender_timestamp);
     }
 
     fn on_command_data_recv(
@@ -1285,6 +1362,8 @@ impl ChatHandler for CompanionHandler {
             text,
         );
         self.push_msg_waiting(now);
+        #[cfg(feature = "crypto-v2")]
+        self.crypto_after_text(ctx, contact, sender_timestamp);
     }
 
     fn calc_flood_timeout_millis_for(&self, pkt_airtime_millis: u32) -> u32 {
@@ -1514,6 +1593,49 @@ impl ChatHandler for CompanionHandler {
     fn put_blob_by_key(&mut self, key: &[u8], src: &[u8]) -> bool {
         let now = self.now_secs;
         self.blob_puts.push(key, src, now)
+    }
+
+    /// Sends a contact the envelope its policy names (`legacy`: V1).
+    #[cfg(feature = "crypto-v2")]
+    fn contact_envelope(&self, contact: &ContactInfo) -> meshcore::envelope::Envelope {
+        self.contact_policy(contact).send_envelope()
+    }
+
+    /// Sends a channel the envelope its policy names (`legacy`: V1).
+    #[cfg(feature = "crypto-v2")]
+    fn channel_envelope(&self, channel: &GroupChannel) -> meshcore::envelope::Envelope {
+        self.channel_policy(channel).send_envelope()
+    }
+
+    /// Accepts what the peer's policy accepts (`v2only` refuses V1). An anonymous request is
+    /// accepted only as V1, as before (no policy applies to it). A contact is never upgraded
+    /// here: a verified v2 payload from a legacy contact only marks it pending, and the upgrade
+    /// waits for the message's freshness check (see `crypto_after_text`).
+    #[cfg(feature = "crypto-v2")]
+    fn accept_envelope(
+        &mut self,
+        from: meshcore::chat::ChatPeer<'_>,
+        env: meshcore::envelope::Envelope,
+    ) -> bool {
+        use meshcore::chat::ChatPeer;
+        // Any payload that opens replaces the mark of an earlier one.
+        self.v2_pending = None;
+        match from {
+            ChatPeer::Contact(c) => {
+                let policy = self.contact_policy(c);
+                if !policy.accepts(env) {
+                    return false;
+                }
+                // Only a chat contact is ever upgraded (see `contact_policy`).
+                if c.adv_type == ADV_TYPE_CHAT && policy.upgraded(env).is_some() {
+                    self.v2_pending = Some(super::crypto_pol::contact_key(&c.id.pub_key));
+                }
+                true
+            }
+            // Channels accept v2 but are never upgraded automatically.
+            ChatPeer::Channel(ch) => self.channel_policy(ch).accepts(env),
+            ChatPeer::Anon(_) => env == meshcore::envelope::Envelope::V1,
+        }
     }
 
     fn on_advert_time_sample(&mut self, id: &Identity, timestamp: u32, hops: u8) {

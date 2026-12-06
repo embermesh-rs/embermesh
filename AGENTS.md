@@ -206,7 +206,9 @@ A mistake here can brick a board or flash someone else's.
 - Bench features `dev-stats`, `fault-test` and `dmg-test` of `fw-esp` never go into an image you flash
   to a node the user uses. The same goes for `dmg-test` on nRF52840: only
   `cargo xtask build <board> companion --dmg-test` builds it (a `-dmg-test` image, never in
-  `build all`), for the bench. The `radio_test_esp` bin needs `--features radio-test` and `EM_TEST_RADIO`, which
+  `build all`), for the bench. The experimental `crypto-v2` companion is kept out the same way:
+  only `cargo xtask build <board> companion --crypto-v2` builds it (a `-cryptov2` image, nRF52840
+  companions, never in `build all`, a release or a signed image). The `radio_test_esp` bin needs `--features radio-test` and `EM_TEST_RADIO`, which
   the user gives (see Radio testing).
 - RAK3112 images are for development and test. Do not publish them.
 - `start dfu` and the fault console's `dfu` leave an ESP32-S3 in its ROM loader. Press EN/RESET or

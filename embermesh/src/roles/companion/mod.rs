@@ -19,6 +19,10 @@
 
 mod blobs;
 mod cli_host;
+#[cfg(feature = "crypto-v2")]
+mod crypto_host;
+#[cfg(feature = "crypto-v2")]
+pub mod crypto_pol;
 pub mod dmg;
 mod dmg_host;
 mod find;
@@ -286,6 +290,11 @@ fn generate_identity(rng: &mut dyn CryptoRng) -> Option<LocalIdentity> {
 /// empty.
 pub const FIND_TS_WINDOW_S: u32 = 300;
 
+/// The boot report of a `/crypto_pol` that could not be read or parsed (console and v-contact).
+#[cfg(feature = "crypto-v2")]
+pub const CRYPTO_POL_DAMAGED: &str =
+    "Crypto policy file damaged: every contact and channel is legacy\r\n";
+
 /// Attempts at a usable key before giving up (ZephCore gives up after 100).
 const IDENTITY_ATTEMPTS: u32 = 100;
 
@@ -545,6 +554,14 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             return r;
         }
         let mut reply = CliReply::new();
+        // The crypto policy commands: local only, and only in an image with the feature.
+        #[cfg(feature = "crypto-v2")]
+        if self.crypto_cli(line, source, &mut reply) {
+            if self.h().crypto.take_dirty() {
+                fx.save |= SaveMask::CRYPTO;
+            }
+            return reply;
+        }
         // The find-me lines are the companion's own; every other line is unchanged.
         if self.find_cli(line, source, sys, &mut reply) {
             if self.h().find.take_dirty() {
@@ -778,6 +795,11 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             self.mesh.maintenance(&mut self.zc, &mut sys.env);
             w = self.mesh.poll(&mut self.zc, &mut sys.env);
         }
+        // A v2 mark never outlives the packet it came with.
+        #[cfg(feature = "crypto-v2")]
+        {
+            self.h().v2_pending = None;
+        }
         let now = sys.env.ms.millis();
         self.wake = match w {
             Wake::Now => Some(now),
@@ -840,6 +862,24 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         {
             h.dirty_find = None;
             fx.save |= SaveMask::FIND;
+        }
+        // The crypto policy table: written at once after a change (an upgrade from the mesh
+        // hooks), and retried like the find-me list after a failure.
+        #[cfg(feature = "crypto-v2")]
+        {
+            if let Some(delay) = h.crypto_retry.take() {
+                h.dirty_crypto = Some(now.wrapping_add(delay));
+            }
+            if h.crypto.take_dirty() {
+                h.dirty_crypto = None;
+                fx.save |= SaveMask::CRYPTO;
+            }
+            if let Some(t) = h.dirty_crypto
+                && is_due(now, t)
+            {
+                h.dirty_crypto = None;
+                fx.save |= SaveMask::CRYPTO;
+            }
         }
         if core::mem::take(&mut h.full_notify) {
             h.push(&[PUSH_CODE_CONTACTS_FULL]);
@@ -944,6 +984,10 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         }
         if h.dirty_find.take().is_some() {
             m |= SaveMask::FIND;
+        }
+        #[cfg(feature = "crypto-v2")]
+        if h.dirty_crypto.take().is_some() | h.crypto.take_dirty() {
+            m |= SaveMask::CRYPTO;
         }
         m
     }
@@ -1407,6 +1451,22 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> BootInPlace<S>
         if let Ok(n @ 1..) = store.load_find_acl(&mut acl).await {
             self.h().find.load_file(&acl[..n]);
         }
+        // The crypto policy table. A damaged or unreadable file loads as an empty table (every
+        // peer legacy) and is reported once the role is up.
+        #[cfg(feature = "crypto-v2")]
+        let crypto_damaged = {
+            use crypto_pol::{CRYPTO_POL_FILE_MAX, CryptoPolTable};
+            self.h().crypto = CryptoPolTable::new();
+            self.h().crypto_retry = None;
+            self.h().dirty_crypto = None;
+            self.h().v2_pending = None;
+            let mut buf = [0u8; CRYPTO_POL_FILE_MAX + 1];
+            match store.load_crypto_pol(&mut buf).await {
+                Ok(0) => false,
+                Ok(n) => !self.h().crypto.load_file(&buf[..n]),
+                Err(_) => true,
+            }
+        };
         if added_public {
             // First boot: persist the default channel now, as ZephCore does.
             let t = self.zc.inner_mut().tables();
@@ -1469,6 +1529,11 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> BootInPlace<S>
         let notice = vcontact::boot_notice(sys.board.reset_reason(), sys.board.shutdown_reason());
         if !notice.is_empty() {
             self.vc_notify(&notice, sys);
+        }
+        #[cfg(feature = "crypto-v2")]
+        if crypto_damaged {
+            sys.console.write(CRYPTO_POL_DAMAGED.as_bytes());
+            self.vc_notify(CRYPTO_POL_DAMAGED.trim_end(), sys);
         }
         Ok(BootReport {
             identity: source,
@@ -1664,6 +1729,14 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
         if let Some(t) = h.dirty_find {
             note(t);
         }
+        #[cfg(feature = "crypto-v2")]
+        if let Some(t) = h.dirty_crypto {
+            note(t);
+        }
+        #[cfg(feature = "crypto-v2")]
+        if h.crypto_retry.is_some() {
+            note(now_ms);
+        }
         if !h.cli_queue.is_empty() {
             note(now_ms);
         }
@@ -1840,6 +1913,15 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> Persist<S> for Compa
             // A failed write is retried until it lands: a deny must survive a reboot.
             self.h().find_retry = r.err().map(retry_delay);
             note(SaveMask::FIND, r);
+        }
+        #[cfg(feature = "crypto-v2")]
+        if mask.contains(SaveMask::CRYPTO) {
+            let mut buf = [0u8; crypto_pol::CRYPTO_POL_FILE_MAX];
+            let n = self.zc.inner().handler().crypto.encode_file(&mut buf);
+            let r = store.save_crypto_pol(&buf[..n]).await;
+            // A failed write is retried until it lands: a v2only or a pin must survive a reboot.
+            self.h().crypto_retry = r.err().map(retry_delay);
+            note(SaveMask::CRYPTO, r);
         }
         // Every file shares the volume: re-measure the room after any write.
         if !mask.is_empty() {

@@ -37,6 +37,7 @@ use meshcore::consts::{
     PAYLOAD_TYPE_TXT_MSG, PAYLOAD_VER_1,
 };
 use meshcore::crypto::{BlockDecryptor, mac_matches};
+use meshcore::envelope::{Envelope, classify};
 use meshcore::packet::Packet;
 use meshcore::radio::RxMeta;
 use meshcore::txt::{TXT_PADDING_HINT, TXT_TYPE_PLAIN};
@@ -518,6 +519,11 @@ impl Frame {
             (PAYLOAD_TYPE_GRP_TXT, [ch, rest @ ..]) => (false, *ch, rest),
             _ => return None,
         };
+        // Recovery repairs AES-ECB blocks under a 2-byte MAC: only a V1 envelope. Any other
+        // scheme (by length, as the mesh classifies it) is left alone.
+        if classify(rest.len()) != Some(Envelope::V1) {
+            return None;
+        }
         let [m0, m1, ct_in @ ..] = rest else {
             return None;
         };
@@ -2356,6 +2362,67 @@ mod tests {
         g.extend_from_slice(&[0x41; 192]);
         d.ingest(&g, meta(0), T0, NOW, &mut k);
         assert_eq!((d.stats().crc, d.from_unknown), (1, 1));
+    }
+
+    /// Only a payload whose length is a V1 envelope is taken apart; every other length (a v2
+    /// envelope with the `crypto-v2` feature, or no envelope at all) is refused before any
+    /// block is decrypted.
+    #[test]
+    fn only_v1_envelopes_are_parsed() {
+        let k = Keys::new();
+        for n in 0..=MAX_PACKET_PAYLOAD - 1 {
+            for dm in [false, true] {
+                let mut f = if dm {
+                    vec![
+                        (PAYLOAD_TYPE_TXT_MSG << 2) | ROUTE_TYPE_FLOOD,
+                        0,
+                        SELF_HASH,
+                        0xA1,
+                    ]
+                } else {
+                    vec![(PAYLOAD_TYPE_GRP_TXT << 2) | ROUTE_TYPE_FLOOD, 0, 0x11]
+                };
+                f.extend(core::iter::repeat_n(0x41, n));
+                let mut pkt = Packet::new();
+                if pkt.read_from(&f).is_err() {
+                    continue;
+                }
+                let parsed = Frame::parse(&pkt, false, &k).is_some();
+                let v1 = classify(n) == Some(Envelope::V1) && n - CIPHER_MAC_SIZE <= DMG_MAX_CT;
+                assert_eq!(parsed, v1, "dm {dm}, envelope of {n} bytes");
+            }
+        }
+    }
+
+    /// A real v2 envelope, damaged or not, is never repaired.
+    #[cfg(feature = "crypto-v2")]
+    #[test]
+    fn v2_envelopes_are_skipped() {
+        use meshcore::envelope::{KeyCtx, KeyRole, seal};
+        let mut k = Keys::new();
+        let secret = k.get(PUB).secret;
+        for len in [1usize, 5, 14, 15, 16, 17, 31, 32, 40, 100] {
+            let pt = plaintext(NOW, 0, &vec![b'a'; len]);
+            let mut out = [0u8; 200];
+            let mut key = KeyCtx::new(&secret, KeyRole::Channel);
+            let ad: [&[u8]; 2] = [&[PAYLOAD_TYPE_GRP_TXT], &[0x11]];
+            let n = seal(Envelope::V2Siv, &mut key, &ad, &mut out, &pt).expect("seal");
+            assert_eq!(classify(n), Some(Envelope::V2Siv));
+            let mut f = vec![
+                (PAYLOAD_TYPE_GRP_TXT << 2) | ROUTE_TYPE_FLOOD,
+                2,
+                0xAA,
+                0xBB,
+                0x11,
+            ];
+            f.extend_from_slice(&out[..n]);
+            let mut pkt = Packet::new();
+            pkt.read_from(&f).expect("parses");
+            assert!(Frame::parse(&pkt, false, &k).is_none(), "{len}");
+            let mut d = on();
+            d.ingest(&f, meta(0), T0, NOW, &mut k);
+            assert_eq!(d.from_unknown, 1, "{len}");
+        }
     }
 
     #[test]

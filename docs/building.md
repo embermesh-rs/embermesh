@@ -196,6 +196,7 @@ nRF52840 (below `0x14A000` on nRF54L15).
 | `cargo xtask build all [options]` | Every shipped image, as above. |
 | `cargo xtask build <board> <role> [--dev]` | One image. `--dev` is the nRF54L15 `-dev` variant. |
 | `cargo xtask build <board> companion --dmg-test` | Bench only: an nRF52840 companion with the radio's `dmg-test` feature, written as `<image>-dmg-test.uf2` (and `.elf`, `-ota.zip`). Copy the UF2 to the board's bootloader drive by hand; `flash` does not pick it up. Never for a node in use. |
+| `cargo xtask build <board> companion --crypto-v2` | Experimental: an nRF52840 companion with the `crypto-v2` feature (FluxCore-compatible v2 crypto and the `get/set crypto*` commands, see [differences.md](differences.md#experimental-crypto-v2-bench-image-only)), written as `<image>-cryptov2.uf2` (and `.elf`, `-ota.zip`); with `--dmg-test` too, `<image>-dmg-test-cryptov2`. `cargo xtask flash <board> companion --crypto-v2 --serial <SERIAL>` flashes it. Never in `build all` or a release. Never for a node in use. |
 | `cargo xtask list` | The table: board, role, binary, chip, base, size target, shipped or debug-only, features. |
 | `cargo xtask flash <board> <role> [--dev] [--serial <SERIAL>] [--backup <dir>] [--erase-data]` | Flash one built image (see below). `--backup` and `--erase-data` are for the ESP32-S3 boards. |
 | `cargo xtask sign <file.ota>... [--key-file <path> \| --key-stdin]` | Sign ESP32-S3 OTA packages in place. See [OTA packages](#ota-packages). |
@@ -322,6 +323,7 @@ other shipped roles); nothing else adds features. To change what an image carrie
 | `p256-selftest` | On-target P-256 known-answer test image. | never |
 | `dev-stats` | Log stack high-water and free RAM periodically. | never |
 | `dmg-test` | Bench: corrupts a share of clean received frames into the damaged-frame slot while `dmg` is on, to test recovery (`set dmg.test`, see [cli.md](cli.md#damaged-packets)). Only through `cargo xtask build <board> companion --dmg-test` (nRF52840 companions, one image, files named `<image>-dmg-test`); `build all` never builds it. | never |
+| `crypto-v2` | Experimental: the companion's crypto v2 policy over FluxCore-compatible AES-SIV. Only through `cargo xtask build <board> companion --crypto-v2` (nRF52840 companions, one image, files named `<image>-cryptov2`); `build all` never builds it. | never |
 | `hfxo-always-held` | Hold the high-frequency crystal for the whole run (fallback). | never |
 | `button-debug` | T1 button trace on a second USB serial port. Implies `display`. | never |
 | `hang-test` | Adds console commands `hang` and `panic` to test boot-loop detection. | nRF54L15 `-dev` images only |
