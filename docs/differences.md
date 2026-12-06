@@ -361,6 +361,10 @@ What differs from ZephCore:
 - **No signing, PIN change or PIN read over TCP.** `CMD_SIGN_START`, `CMD_SIGN_DATA`,
   `CMD_SIGN_FINISH` and `CMD_SET_DEVICE_PIN` reply `RESP_CODE_DISABLED`; `CMD_DEVICE_QUERY` reports
   the Bluetooth PIN as 0.
+- **No factory reset over TCP.** `CMD_FACTORY_RESET` replies `RESP_CODE_DISABLED` and the app CLI's
+  `erase` replies `Err - not available over WiFi`: a reset brings back the default Bluetooth PIN and
+  erases the bonds. A TCP `CMD_APP_START` also leaves the shared signing state and a held
+  v-contact confirmation alone.
 - **No remote powers granted over TCP.** A contact added or updated over TCP never gets the
   remote-CLI permission (an existing contact keeps its stored one), and the app CLI's
   `set find.allow` replies `Err - not available over WiFi`.

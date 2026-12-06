@@ -320,6 +320,10 @@ pub(crate) fn handle_command(cx: &mut Cx<'_>, command: &[u8]) {
     } else if command.starts_with(b"set ") {
         handle_set_cmd(cx, &command[4..]);
     } else if ts == 0 && command == b"erase" {
+        if !cx.host.factory_reset_allowed() {
+            say!(cx, crate::cli::REFUSED_OVER_WIFI);
+            return;
+        }
         cx.fx.factory_reset = true;
         cx.fx.reboot = Some(RebootKind::Normal);
         say!(cx, "File system erase: OK - rebooting");

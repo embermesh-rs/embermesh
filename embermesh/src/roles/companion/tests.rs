@@ -1553,6 +1553,49 @@ fn tcp_refuses_signing_pin_and_find_allow() {
     );
 }
 
+/// Over TCP the factory reset (app command and CLI `erase`) is refused and changes nothing;
+/// over a trusted link both still work.
+#[test]
+fn tcp_refuses_factory_reset() {
+    let mut n = wifi_node(37);
+    n.rig.link.trust = crate::link::LinkTrust::Untrusted;
+    assert!(n.rig.link.push_rx(b"\x33reset"));
+    let fx = n.step();
+    assert!(!fx.factory_reset && fx.reboot.is_none());
+    assert_eq!(n.drain(), [vec![RESP_CODE_DISABLED]]);
+    assert!(n.rig.link.push_rx(b"\x42erase"));
+    let fx = n.step();
+    assert!(!fx.factory_reset && fx.reboot.is_none());
+    let r = n.drain();
+    assert_eq!(&r[0][1..], crate::cli::REFUSED_OVER_WIFI.as_bytes());
+    n.rig.link.trust = crate::link::LinkTrust::Trusted;
+    assert!(n.rig.link.push_rx(b"\x42erase"));
+    let fx = n.step();
+    assert!(fx.factory_reset);
+}
+
+/// A TCP `APP_START` leaves a Bluetooth app's signing session and its held v-contact confirm
+/// alone.
+#[test]
+fn tcp_app_start_keeps_signing_session() {
+    let mut n = wifi_node(38);
+    assert_eq!(n.one(&[CMD_SIGN_START])[0], RESP_CODE_SIGN_START);
+    assert_eq!(n.one(&[CMD_SIGN_DATA, 1]), [RESP_CODE_OK]);
+    n.rig.link.trust = crate::link::LinkTrust::Untrusted;
+    let r = n.one(&[CMD_APP_START, 1, 0, 0, 0, 0, 0, 0, b'm', b'c']);
+    assert_eq!(r[0], RESP_CODE_SELF_INFO);
+    n.rig.link.trust = crate::link::LinkTrust::Trusted;
+    assert_eq!(n.one(&[CMD_SIGN_DATA, 2]), [RESP_CODE_OK]);
+    assert_eq!(n.one(&[CMD_SIGN_FINISH])[0], RESP_CODE_SIGNATURE);
+    // A Bluetooth APP_START still resets the session.
+    assert_eq!(n.one(&[CMD_SIGN_START])[0], RESP_CODE_SIGN_START);
+    n.one(&[CMD_APP_START, 1, 0, 0, 0, 0, 0, 0, b'm', b'c']);
+    assert_eq!(
+        n.one(&[CMD_SIGN_FINISH]),
+        [RESP_CODE_ERR, ERR_CODE_BAD_STATE]
+    );
+}
+
 /// The untrusted mark lasts for its frame only: a trusted frame handled in the same step after
 /// a TCP one is served.
 #[test]
@@ -2204,6 +2247,7 @@ fn cli_console_output_goes_to_the_console_only() {
             key_export: true,
             key_import: true,
             wifi_pwd_readable: true,
+            factory_reset_ok: true,
             secret: false,
             to_console,
             vc: &mut n.role.vc,

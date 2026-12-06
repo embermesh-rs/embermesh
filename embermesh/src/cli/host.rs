@@ -837,4 +837,11 @@ pub trait CliHost {
     fn wifi_password_readable(&self) -> bool {
         true
     }
+    /// Whether `erase` (factory reset) may run. False for the app's CLI over TCP, which has no
+    /// authentication; the command then replies [`REFUSED_OVER_WIFI`].
+    ///
+    /// [`REFUSED_OVER_WIFI`]: crate::cli::REFUSED_OVER_WIFI
+    fn factory_reset_allowed(&self) -> bool {
+        true
+    }
 }
