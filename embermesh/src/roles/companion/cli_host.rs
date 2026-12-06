@@ -35,8 +35,10 @@ pub(super) struct Host<'a, 's, 'e, R: Radio, const C: usize, const CH: usize> {
     /// `get prv.key` / `set prv.key` allowed for this caller.
     pub(super) key_export: bool,
     pub(super) key_import: bool,
-    /// `get wifi.pwd` may answer (false for the app's CLI over TCP).
+    /// `get wifi.pwd` may answer (false for the app's CLI over TCP and for remote contacts).
     pub(super) wifi_pwd_readable: bool,
+    /// Set by the CLI when the reply carries a secret (trusted links only).
+    pub(super) secret: bool,
     /// The command came from the USB console, which receives console output. App-link and
     /// remote callers do not (ZephCore prints such output on its serial console).
     pub(super) to_console: bool,
@@ -77,6 +79,9 @@ impl<R: Radio, const C: usize, const CH: usize> CliHost for Host<'_, '_, '_, R, 
     }
     fn wifi_password_readable(&self) -> bool {
         self.wifi_pwd_readable
+    }
+    fn note_secret_reply(&mut self) {
+        self.secret = true;
     }
     fn identity(&self) -> &LocalIdentity {
         self.mesh.self_id()

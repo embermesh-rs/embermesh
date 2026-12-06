@@ -193,6 +193,9 @@ pub struct CompanionRole<
     /// private key export and import and `get wifi.pwd` are refused for it, whatever the
     /// switches above say. Set only while that frame is handled.
     rx_untrusted: bool,
+    /// The last [`run_cli`](Self::run_cli) reply carries a secret (`get prv.key`,
+    /// `get wifi.pwd`): it goes to trusted links only.
+    cli_secret: bool,
     /// A new identity (key import, `set prv.key`) waiting for [`SaveMask::IDENTITY`].
     staged_identity: Option<LocalIdentity>,
     console: CliConsole<COMPANION_LINE_BUF_SIZE>,
@@ -331,6 +334,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             key_export: false,
             key_import: false,
             rx_untrusted: false,
+            cli_secret: false,
             staged_identity: None,
             console: CliConsole::new(),
             wake: None,
@@ -418,11 +422,16 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             return;
         }
         while let Some(f) = h.out.front() {
-            if link.try_send(f).is_err() {
+            let sent = if f.secret {
+                link.try_send_trusted(&f.frame)
+            } else {
+                link.try_send(&f.frame)
+            };
+            if sent.is_err() {
                 break;
             }
             if let Some(mut f) = h.out.pop_front() {
-                f.zeroize();
+                f.frame.zeroize();
             }
         }
     }
@@ -530,6 +539,11 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         }
     }
 
+    /// The command came from the app over an untrusted link (TCP).
+    fn untrusted_app(&self, source: CliSource) -> bool {
+        source == CliSource::App && self.rx_untrusted
+    }
+
     /// Publishes the transmit gate to the radio (see [`crate::tx_guard`]): the companion applies
     /// app presets live, so only a CLI `set radio` leaves a change pending a reboot.
     fn publish_tx_gate(&self, sys: &mut Sys<'_>) {
@@ -550,6 +564,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         sys: &mut Sys<'_>,
         fx: &mut Effects,
     ) -> CliReply {
+        self.cli_secret = false;
         // Damaged-packet recovery: this port's own commands, local only (a remote contact
         // reaches only upstream's companion commands).
         if source != CliSource::Remote
@@ -575,7 +590,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         }
         let gated = source != CliSource::Console;
         // The app's CLI over an untrusted link (TCP) never reaches the key or the WiFi password.
-        let untrusted = source == CliSource::App && self.rx_untrusted;
+        let untrusted = self.untrusted_app(source);
         let (cfx, host_save) = {
             let mut host = cli_host::Host {
                 mesh: &mut self.mesh,
@@ -587,11 +602,13 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 save: SaveMask::NONE,
                 key_export: !gated || (self.key_export && !untrusted),
                 key_import: !gated || (self.key_import && !untrusted),
-                wifi_pwd_readable: !untrusted,
+                wifi_pwd_readable: source != CliSource::Remote && !untrusted,
+                secret: false,
                 to_console: !gated,
                 vc: &mut self.vc,
             };
             let cfx = cli::handle_bytes(line, sender_ts, &mut reply.0, &mut host);
+            self.cli_secret = host.secret;
             (cfx, host.save)
         };
         fx.save |= cfx.save | host_save;
@@ -1240,6 +1257,11 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             let _ = self.h().find.write_status(now, r);
             return true;
         } else if let Some(arg) = find_arg(cmd, "set find.allow") {
+            // The allow list lets a contact start the alert remotely: never granted over TCP.
+            if self.untrusted_app(source) {
+                let _ = r.write_str(cli::REFUSED_OVER_WIFI);
+                return true;
+            }
             match self.find_pick(arg) {
                 Pick::One(k) => match self.h().find.allow(&k) {
                     Ok(()) => "OK",

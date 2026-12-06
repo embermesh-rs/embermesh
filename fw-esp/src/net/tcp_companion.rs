@@ -9,10 +9,12 @@
 //!
 //! As in ZephCore, a second client is refused while one is connected (the one socket is not
 //! listening then), a frame longer than the protocol allows closes the client, and a send that
-//! cannot go out for [`SEND_STALL_MS`] closes it too, so a client that stops reading cannot hold
-//! the other links busy. Keep-alive probes and an idle timeout free the slot of a client that
-//! went away without closing. The port has no authentication, as upstream: the companion
-//! refuses the private key export and import and `get wifi.pwd` over it.
+//! cannot go out for [`SEND_STALL_MS`] closes it too. A client that stops reading never holds
+//! Bluetooth and USB up: the TCP link is never busy, frames that find its queue full are dropped
+//! for it alone, and a queue that stays full for [`SEND_STALL_MS`] closes the client.
+//! Keep-alive probes and an idle timeout free the slot of a client that went away without
+//! closing. The port has no authentication, as upstream: the companion refuses the commands that
+//! reach secrets or grant powers over it, and replies that carry a secret never go to it.
 
 /// The socket's receive buffer.
 pub const TCP_RX_BUF: usize = 1024;
@@ -23,9 +25,11 @@ pub const KEEPALIVE_S: u64 = 10;
 /// Seconds without anything from the client (keep-alive answers count) before the connection
 /// is dropped.
 pub const IDLE_TIMEOUT_S: u64 = 30;
-/// The longest a frame may wait for room in the socket before the client is closed (ZephCore's
-/// `TX_SEND_TIMEOUT`).
+/// The longest a frame may wait for room in the socket, and the longest the frame queue to the
+/// client may stay full, before the client is closed (ZephCore's `TX_SEND_TIMEOUT`).
 pub const SEND_STALL_MS: u64 = 2000;
+/// How often the queue to the client is looked at for [`SEND_STALL_MS`].
+pub const STALL_POLL_MS: u64 = 250;
 
 #[cfg(target_os = "none")]
 pub use hw::start;
@@ -40,10 +44,10 @@ mod hw {
     use em_app::link::tcp::{Deframed, TCP_PORT, TcpDeframer, encode_header};
     use em_app::signals::MESH;
     use embassy_executor::Spawner;
-    use embassy_futures::select::{Either3, select3};
+    use embassy_futures::select::{Either4, select4};
     use embassy_net::tcp::{TcpReader, TcpSocket, TcpWriter};
     use embassy_net::{Config, DhcpConfig, Runner, StackResources};
-    use embassy_time::{Duration, with_timeout};
+    use embassy_time::{Duration, Timer, with_timeout};
     use embedded_io_async::Write as _;
     use embermesh::role::MeshEvent;
     use esp_hal::peripherals::WIFI;
@@ -51,7 +55,9 @@ mod hw {
     use log::{error, info, warn};
     use zeroize::Zeroize as _;
 
-    use super::{IDLE_TIMEOUT_S, KEEPALIVE_S, SEND_STALL_MS, TCP_RX_BUF, TCP_TX_BUF};
+    use super::{
+        IDLE_TIMEOUT_S, KEEPALIVE_S, SEND_STALL_MS, STALL_POLL_MS, TCP_RX_BUF, TCP_TX_BUF,
+    };
     use crate::net::wifi::{companion_wifi_task, field, set_companion_creds};
     use crate::net::{NetStack, StartError, sta_addr_task, try_leak};
 
@@ -145,6 +151,8 @@ mod hw {
         Oversized(u16),
         /// A frame could not be sent within [`SEND_STALL_MS`].
         SendStalled,
+        /// The queue to the client stayed full for [`SEND_STALL_MS`].
+        QueueStalled,
         /// The station lost its address.
         LinkDown,
     }
@@ -173,26 +181,32 @@ mod hw {
             deframer.reset();
             link.on_connect();
             MESH.raise(MeshEvent::LINK_RX);
+            let dropped_before = link.dropped();
             let end = {
                 let (mut r, mut w) = socket.split();
-                match select3(
+                match select4(
                     read_loop(&mut r, link, &mut deframer),
                     write_loop(&mut w, link),
+                    queue_watch(link),
                     stack.wait_config_down(),
                 )
                 .await
                 {
-                    Either3::First(e) | Either3::Second(e) => e,
-                    Either3::Third(()) => End::LinkDown,
+                    Either4::First(e) | Either4::Second(e) | Either4::Third(e) => e,
+                    Either4::Fourth(()) => End::LinkDown,
                 }
             };
             match end {
                 End::Closed => info!("tcp: client gone"),
                 End::Oversized(len) => warn!("tcp: frame of {len} bytes announced, closing"),
-                End::SendStalled => {
+                End::SendStalled | End::QueueStalled => {
                     warn!("tcp: client not reading for {SEND_STALL_MS} ms, closing")
                 }
                 End::LinkDown => info!("tcp: WiFi down, client dropped"),
+            }
+            let dropped = link.dropped().wrapping_sub(dropped_before);
+            if dropped != 0 {
+                warn!("tcp: {dropped} frame(s) dropped for a client that did not read");
             }
             deframer.reset();
             link.on_disconnect();
@@ -245,16 +259,36 @@ mod hw {
     /// handed to the socket within [`SEND_STALL_MS`] ends the session.
     async fn write_loop(w: &mut TcpWriter<'_>, link: &'static TcpShared) -> End {
         loop {
-            let frame = link.tx.receive().await;
+            let mut frame = link.tx.receive().await;
             let sent = with_timeout(Duration::from_millis(SEND_STALL_MS), async {
                 w.write_all(&encode_header(frame.len())).await?;
                 w.write_all(&frame).await
             })
             .await;
+            // The socket keeps its own copy until the client acknowledges it; this one goes now.
+            frame.zeroize();
             match sent {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => return End::Closed,
                 Err(_) => return End::SendStalled,
+            }
+        }
+    }
+
+    /// Ends the session once the frame queue to the client has stayed full for
+    /// [`SEND_STALL_MS`] in a row: the client has stopped reading, and the frames meant for it
+    /// are being dropped.
+    async fn queue_watch(link: &'static TcpShared) -> End {
+        let mut full_ms = 0;
+        loop {
+            Timer::after_millis(STALL_POLL_MS).await;
+            if link.tx.is_full() {
+                full_ms += STALL_POLL_MS;
+                if full_ms >= SEND_STALL_MS {
+                    return End::QueueStalled;
+                }
+            } else {
+                full_ms = 0;
             }
         }
     }

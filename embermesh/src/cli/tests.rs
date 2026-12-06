@@ -2518,6 +2518,11 @@ fn companion_local() {
         "> wifi.pwd updated (reboot to apply)",
     );
     eq(&mut m, "get wifi.pwd", "> s3cret");
+    // A remote contact never reads it (upstream lets one): not among its commands.
+    let (r, _) = run(&mut m, "get wifi.pwd", 1_715_770_400);
+    assert!(!r.contains("s3cret"), "{r}");
+    let (r, _) = run(&mut m, "01|get wifi.pwd", 1_715_770_400);
+    assert!(!r.contains("s3cret"), "{r}");
     eq(&mut m, "get wifi.enabled", "> 1");
     eq(
         &mut m,

@@ -5,11 +5,13 @@
 //! feeds received bytes to a [`TcpDeframer`] and moves frames between the socket and
 //! [`TcpShared`]. [`TcpLink`] is the mesh side. There is no authentication, as upstream.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use embassy_sync::channel::Channel;
 use embermesh::link::{CompanionLink, Frame, LinkBusy, LinkEvent, LinkTrust};
 use meshcore::consts::MAX_FRAME_SIZE;
+
+use zeroize::Zeroize;
 
 use crate::Cs;
 
@@ -82,11 +84,12 @@ impl TcpDeframer {
         }
     }
 
-    /// Forgets any partial frame (a new client).
+    /// Forgets any partial frame (a new client), wiping its bytes.
     pub fn reset(&mut self) {
         self.hdr_n = 0;
         self.remaining = 0;
-        self.buf.clear();
+        self.hdr.zeroize();
+        self.buf.zeroize();
     }
 
     /// Consumes bytes of `input` up to and including at most one completed event. Returns the
@@ -148,6 +151,8 @@ pub struct TcpShared {
     /// by level through `is_connected`.
     pub events: Channel<Cs, LinkEvent, 4>,
     connected: AtomicBool,
+    /// Frames dropped because [`tx`](Self::tx) was full (the client is not reading).
+    dropped: AtomicU32,
 }
 
 impl Default for TcpShared {
@@ -164,6 +169,22 @@ impl TcpShared {
             tx: Channel::new(),
             events: Channel::new(),
             connected: AtomicBool::new(false),
+            dropped: AtomicU32::new(0),
+        }
+    }
+
+    /// Frames dropped so far because the client did not read (see [`TcpLink`]).
+    pub fn dropped(&self) -> u32 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Empties both queues, wiping every frame (they may carry messages and keys).
+    fn purge(&self) {
+        while let Ok(mut f) = self.rx.try_receive() {
+            f.zeroize();
+        }
+        while let Ok(mut f) = self.tx.try_receive() {
+            f.zeroize();
         }
     }
 
@@ -174,8 +195,7 @@ impl TcpShared {
 
     /// Socket side: a client was accepted. Purges both queues and raises `Connected`.
     pub fn on_connect(&self) {
-        self.rx.clear();
-        self.tx.clear();
+        self.purge();
         self.connected.store(true, Ordering::Release);
         let _ = self.events.try_send(LinkEvent::Connected);
     }
@@ -183,8 +203,7 @@ impl TcpShared {
     /// Socket side: the client is gone. Purges both queues; raises `Disconnected` if it was up.
     pub fn on_disconnect(&self) {
         let was_up = self.connected.swap(false, Ordering::AcqRel);
-        self.rx.clear();
-        self.tx.clear();
+        self.purge();
         if was_up {
             let _ = self.events.try_send(LinkEvent::Disconnected);
         }
@@ -192,6 +211,12 @@ impl TcpShared {
 }
 
 /// The mesh side of the TCP companion link.
+///
+/// It is never write-busy: a client that stops reading must not hold up Bluetooth and USB
+/// (`MultiLink` sends all or nothing). When [`TcpShared::tx`] is full the frame is dropped for
+/// this link only and counted; the socket task closes a client whose queue stays full.
+/// It is untrusted: frames from it are [`LinkTrust::Untrusted`], and frames that carry a secret
+/// ([`CompanionLink::try_send_trusted`]) never go to it.
 #[derive(Clone, Copy)]
 pub struct TcpLink(pub &'static TcpShared);
 
@@ -201,10 +226,11 @@ impl CompanionLink for TcpLink {
     }
 
     fn is_write_busy(&self) -> bool {
-        self.is_connected() && self.0.tx.is_full()
+        false
     }
 
-    /// Not connected: `Ok`, the frame is dropped. Queue full: [`LinkBusy`].
+    /// Not connected: `Ok`, the frame is dropped. Queue full: `Ok`, the frame is dropped and
+    /// counted ([`TcpShared::dropped`]). Never [`LinkBusy`].
     fn try_send(&mut self, frame: &[u8]) -> Result<(), LinkBusy> {
         if !self.is_connected() || frame.is_empty() {
             return Ok(());
@@ -214,7 +240,16 @@ impl CompanionLink for TcpLink {
             log::warn!("tcp tx: frame of {} bytes dropped", frame.len());
             return Ok(());
         };
-        self.0.tx.try_send(frame).map_err(|_| LinkBusy)
+        if let Err(embassy_sync::channel::TrySendError::Full(mut f)) = self.0.tx.try_send(frame) {
+            f.zeroize();
+            self.0.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// A frame with a secret never goes to a TCP client: dropped.
+    fn try_send_trusted(&mut self, _frame: &[u8]) -> Result<(), LinkBusy> {
+        Ok(())
     }
 
     fn try_recv(&mut self) -> Option<Frame> {
@@ -410,21 +445,38 @@ mod tests {
     }
 
     #[test]
-    fn link_is_busy_when_tx_is_full_and_recovers() {
+    fn a_full_queue_drops_for_tcp_only_and_is_never_busy() {
         let s = shared();
         let mut l = TcpLink(s);
         s.on_connect();
         for i in 0..TX_FRAMES {
-            assert!(!l.is_write_busy());
             assert_eq!(l.try_send(&[i as u8]), Ok(()));
         }
-        assert!(l.is_write_busy());
-        assert_eq!(l.try_send(&[99]), Err(LinkBusy));
-        assert_eq!(s.tx.try_receive().unwrap().as_slice(), &[0]);
+        assert!(s.tx.is_full());
         assert!(!l.is_write_busy());
+        assert_eq!(s.dropped(), 0);
         assert_eq!(l.try_send(&[99]), Ok(()));
-        // An empty frame writes nothing and is never busy.
+        assert_eq!(s.dropped(), 1);
+        // The queued frames are untouched; the dropped one never arrives.
+        assert_eq!(s.tx.try_receive().unwrap().as_slice(), &[0]);
+        assert_eq!(l.try_send(&[100]), Ok(()));
+        let rest: Vec<u8> = core::iter::from_fn(|| s.tx.try_receive().ok())
+            .map(|f| f[0])
+            .collect();
+        assert_eq!(rest, [1, 2, 3, 4, 5, 6, 7, 100]);
+        // An empty frame writes nothing.
         assert_eq!(l.try_send(&[]), Ok(()));
+        assert!(s.tx.is_empty());
+    }
+
+    #[test]
+    fn secret_frames_never_reach_the_tcp_queue() {
+        let s = shared();
+        let mut l = TcpLink(s);
+        s.on_connect();
+        assert_eq!(l.try_send_trusted(&[5, 1, 2]), Ok(()));
+        assert!(s.tx.is_empty());
+        assert_eq!(s.dropped(), 0);
     }
 
     #[test]
@@ -528,15 +580,16 @@ mod tests {
         assert_eq!(m.a.b.sent.last().unwrap(), &[2]);
         assert_eq!(s.tx.try_receive().unwrap().as_slice(), &[2]);
 
-        // All or nothing: a full TCP queue stops everyone.
+        // A full TCP queue never stops the others: the frame is dropped for TCP only.
         for i in 0..TX_FRAMES {
             assert_eq!(m.try_send(&[i as u8]), Ok(()));
         }
-        let (na, nb) = (m.a.a.sent.len(), m.a.b.sent.len());
-        assert!(m.is_write_busy());
-        assert_eq!(m.try_send(&[50]), Err(LinkBusy));
-        assert_eq!((m.a.a.sent.len(), m.a.b.sent.len()), (na, nb));
-        // A busy inner link also stops the TCP link.
+        assert!(!m.is_write_busy());
+        assert_eq!(m.try_send(&[50]), Ok(()));
+        assert_eq!(m.a.a.sent.last().unwrap(), &[50]);
+        assert_eq!(m.a.b.sent.last().unwrap(), &[50]);
+        assert_eq!(s.dropped(), 1);
+        // A busy inner link still stops everyone, the TCP link included (all or nothing).
         while s.tx.try_receive().is_ok() {}
         m.a.b.busy = true;
         assert_eq!(m.try_send(&[51]), Err(LinkBusy));
@@ -601,6 +654,38 @@ mod tests {
         // It consumes what `try_recv` would.
         assert_eq!(m.try_recv(), None);
         assert_eq!(TcpLink(s).try_recv_with_trust(), None);
+    }
+
+    #[test]
+    fn a_secret_from_bluetooth_reaches_usb_and_ble_but_not_tcp() {
+        let s = shared();
+        s.on_connect();
+        let mut m = MultiLink::new(MultiLink::new(Fake::default(), Fake::default()), TcpLink(s));
+        m.a.a.up = true;
+        m.a.b.up = true;
+        assert_eq!(m.try_send_trusted(&[0x0E, 9, 9]), Ok(()));
+        assert_eq!(m.a.a.sent.last().unwrap(), &[0x0E, 9, 9]);
+        assert_eq!(m.a.b.sent.last().unwrap(), &[0x0E, 9, 9]);
+        assert!(s.tx.is_empty());
+        // Only TCP connected: dropped, not refused (nothing would ever take it).
+        m.a.a.up = false;
+        m.a.b.up = false;
+        assert_eq!(m.try_send_trusted(&[0x0E, 1]), Ok(()));
+        assert!(s.tx.is_empty());
+        // A plain frame still goes everywhere.
+        m.a.b.up = true;
+        assert_eq!(m.try_send(&[1]), Ok(()));
+        assert_eq!(s.tx.try_receive().unwrap().as_slice(), &[1]);
+    }
+
+    #[test]
+    fn reset_wipes_the_partial_frame() {
+        let mut d = TcpDeframer::new();
+        let (_, ev) = d.push(&[b'<', 4, 0, 0xAA, 0xBB]);
+        assert_eq!(ev, None);
+        d.reset();
+        assert!(d.buf.is_empty() && d.hdr == [0; HEADER_LEN]);
+        assert_eq!(run(&mut d, &wire(b'<', &[1]), 2), [frame(&[1])]);
     }
 
     #[test]

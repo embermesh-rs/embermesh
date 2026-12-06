@@ -1431,6 +1431,128 @@ fn tcp_refuses_get_wifi_pwd() {
     assert!(n.rig.console.output_str().contains("> s3cret"));
 }
 
+/// Replies that carry a secret, asked for over Bluetooth or USB, never reach a TCP client
+/// connected at the same time; ordinary replies do (every app sees them, as upstream).
+#[test]
+fn secrets_asked_over_bluetooth_never_reach_tcp() {
+    let mut n = wifi_node(31);
+    n.one(b"\x42set wifi.pwd hunter2");
+    n.rig.link.tcp_listening = true;
+    let r = n.one(&[CMD_EXPORT_PRIVATE_KEY]);
+    assert_eq!(r[0], RESP_CODE_PRIVATE_KEY);
+    assert!(n.rig.link.tcp_tx.is_empty(), "the key went to TCP");
+    let r = n.one(b"\x42get prv.key");
+    assert!(r.len() > 64);
+    assert!(n.rig.link.tcp_tx.is_empty(), "get prv.key went to TCP");
+    assert_eq!(&n.one(b"\x42get wifi.pwd")[1..], b"> hunter2");
+    assert!(
+        n.rig.link.tcp_tx.is_empty(),
+        "the WiFi password went to TCP"
+    );
+    // An ordinary reply goes to both.
+    assert_eq!(&n.one(b"\x42get wifi.status")[1..], b"> disconnected");
+    assert_eq!(n.rig.link.tcp_tx.len(), 1);
+}
+
+/// Over TCP, the remote-CLI permission cannot be granted to a contact: a new contact gets it
+/// cleared, an existing one keeps its stored value whatever the frame says.
+#[test]
+fn tcp_cannot_grant_remote_cli() {
+    use meshcore::chat::contact::CONTACT_FLAG_REMOTE_CLI;
+    fn add(n: &mut Node, key: [u8; 32], flags: u8) {
+        let mut f = vec![CMD_ADD_UPDATE_CONTACT];
+        f.extend_from_slice(&key);
+        f.push(1); // ADV_TYPE_CHAT
+        f.push(flags);
+        f.push(0xFF); // path unknown
+        f.extend_from_slice(&[0u8; meshcore::consts::MAX_PATH_SIZE]);
+        let mut name = [0u8; 32];
+        name[..3].copy_from_slice(b"bob");
+        f.extend_from_slice(&name);
+        f.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(n.one(&f), [RESP_CODE_OK]);
+    }
+    fn flags(n: &mut Node, key: &[u8; 32]) -> u8 {
+        n.role
+            .zc
+            .inner_mut()
+            .tables()
+            .lookup_contact_by_pub_key(key, 32)
+            .map(|c| c.flags)
+            .expect("contact")
+    }
+    let mut n = wifi_node(32);
+    let a = LocalIdentity::generate(&mut TestCrypto(XorShiftRng(33)))
+        .identity()
+        .pub_key;
+    let b = LocalIdentity::generate(&mut TestCrypto(XorShiftRng(34)))
+        .identity()
+        .pub_key;
+    n.rig.link.trust = crate::link::LinkTrust::Untrusted;
+    add(&mut n, a, CONTACT_FLAG_REMOTE_CLI | 0x01);
+    assert_eq!(
+        flags(&mut n, &a),
+        0x01,
+        "new contact got remote CLI over TCP"
+    );
+    add(&mut n, a, CONTACT_FLAG_REMOTE_CLI);
+    assert_eq!(
+        flags(&mut n, &a),
+        0,
+        "existing contact got remote CLI over TCP"
+    );
+    // Granted over Bluetooth, it stays when TCP rewrites the contact.
+    n.rig.link.trust = crate::link::LinkTrust::Trusted;
+    add(&mut n, b, CONTACT_FLAG_REMOTE_CLI);
+    assert_eq!(flags(&mut n, &b), CONTACT_FLAG_REMOTE_CLI);
+    n.rig.link.trust = crate::link::LinkTrust::Untrusted;
+    add(&mut n, b, 0x01);
+    assert_eq!(flags(&mut n, &b), CONTACT_FLAG_REMOTE_CLI | 0x01);
+}
+
+/// Over TCP: no signing, no PIN change, the PIN is not reported, and the find allow list
+/// cannot be extended. Over a trusted link all of them work.
+#[test]
+fn tcp_refuses_signing_pin_and_find_allow() {
+    let mut n = wifi_node(35);
+    n.one(&[CMD_SET_DEVICE_PIN, 0x40, 0xE2, 0x01, 0x00]); // 123456 over a trusted link
+    n.rig.link.trust = crate::link::LinkTrust::Untrusted;
+    for cmd in [
+        vec![CMD_SIGN_START],
+        vec![CMD_SIGN_DATA, 1, 2],
+        vec![CMD_SIGN_FINISH],
+        vec![CMD_SET_DEVICE_PIN, 0x87, 0xD6, 0x12, 0x00], // 1234567: refused before the check
+        vec![CMD_SET_DEVICE_PIN, 0xA0, 0x86, 0x01, 0x00], // 100000
+    ] {
+        assert_eq!(n.one(&cmd), [RESP_CODE_DISABLED], "{cmd:02x?}");
+    }
+    assert_eq!(n.role.prefs().ble_pin, 123_456);
+    let q = n.one(&[CMD_DEVICE_QUERY, 3]);
+    let info = DeviceInfo::decode(&q).expect("device info");
+    assert_eq!(info.ble_pin, 0);
+    let other = LocalIdentity::generate(&mut TestCrypto(XorShiftRng(36)))
+        .identity()
+        .pub_key;
+    let hex: std::string::String = other[..8].iter().map(|b| std::format!("{b:02x}")).collect();
+    let r = n.one(std::format!("\x42set find.allow {hex}").as_bytes());
+    assert_eq!(&r[1..], crate::cli::REFUSED_OVER_WIFI.as_bytes());
+
+    // A signing session started over Bluetooth cannot be fed or finished over TCP.
+    n.rig.link.trust = crate::link::LinkTrust::Trusted;
+    assert_eq!(n.one(&[CMD_SIGN_START])[0], RESP_CODE_SIGN_START);
+    n.rig.link.trust = crate::link::LinkTrust::Untrusted;
+    assert_eq!(n.one(&[CMD_SIGN_DATA, 1]), [RESP_CODE_DISABLED]);
+    assert_eq!(n.one(&[CMD_SIGN_FINISH]), [RESP_CODE_DISABLED]);
+    n.rig.link.trust = crate::link::LinkTrust::Trusted;
+    assert_eq!(n.one(&[CMD_SIGN_DATA, 1]), [RESP_CODE_OK]);
+    assert_eq!(n.one(&[CMD_SIGN_FINISH])[0], RESP_CODE_SIGNATURE);
+    let q = n.one(&[CMD_DEVICE_QUERY, 3]);
+    assert_eq!(
+        DeviceInfo::decode(&q).expect("device info").ble_pin,
+        123_456
+    );
+}
+
 /// The untrusted mark lasts for its frame only: a trusted frame handled in the same step after
 /// a TCP one is served.
 #[test]
@@ -2082,6 +2204,7 @@ fn cli_console_output_goes_to_the_console_only() {
             key_export: true,
             key_import: true,
             wifi_pwd_readable: true,
+            secret: false,
             to_console,
             vc: &mut n.role.vc,
         };
@@ -2925,6 +3048,32 @@ fn vcontact_chat_runs_the_cli_once_per_timestamp() {
         n.one(&vc_chat(&n, 0, ts + 21, b"")),
         [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
     );
+}
+
+/// With a TCP port in the image, a v-contact CLI reply that carries a secret is withheld: it
+/// would become a message any connected app (a TCP client too) can sync.
+#[test]
+fn vcontact_withholds_secrets_in_a_wifi_image() {
+    let mut build = cfg();
+    build.cli_caps.companion_wifi = true;
+    let mut n = Node::boot_with(65, vc_store(), 0, &build).0;
+    n.rig.link.connect();
+    n.step();
+    vc_session(&mut n);
+    n.cmd(&vc_chat(&n, 0, T0_RTC + 5, b"get prv.key"));
+    assert_eq!(vc_messages(&mut n), [crate::cli::REFUSED_OVER_WIFI]);
+    n.cmd(&vc_chat(&n, 0, T0_RTC + 6, b"set wifi.pwd hunter2"));
+    vc_messages(&mut n);
+    n.cmd(&vc_chat(&n, 0, T0_RTC + 7, b"get wifi.pwd"));
+    assert_eq!(vc_messages(&mut n), [crate::cli::REFUSED_OVER_WIFI]);
+    n.cmd(&vc_chat(&n, 0, T0_RTC + 8, b"get role"));
+    assert_eq!(vc_messages(&mut n), ["> companion"]);
+
+    // Without the port the key comes back as before.
+    let mut m = vc_node(66);
+    m.cmd(&vc_chat(&m, 0, T0_RTC + 5, b"get prv.key"));
+    let got = vc_messages(&mut m);
+    assert!(got.len() == 1 && got[0].len() > 64, "{got:?}");
 }
 
 #[test]

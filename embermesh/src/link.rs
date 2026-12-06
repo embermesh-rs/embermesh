@@ -41,6 +41,17 @@ pub trait CompanionLink {
     ///
     /// [`LinkBusy`] when the frame cannot be taken now.
     fn try_send(&mut self, frame: &[u8]) -> Result<(), LinkBusy>;
+    /// Like [`try_send`](Self::try_send), for a frame that carries a secret (the private key, the
+    /// WiFi password): it goes only to [`LinkTrust::Trusted`] links and is dropped for the
+    /// others. Default: [`try_send`](Self::try_send), for a link that is trusted; a link without
+    /// authentication, and a fan-out holding one, must override it.
+    ///
+    /// # Errors
+    ///
+    /// [`LinkBusy`] when the frame cannot be taken now.
+    fn try_send_trusted(&mut self, frame: &[u8]) -> Result<(), LinkBusy> {
+        self.try_send(frame)
+    }
     /// The next received frame, if any.
     fn try_recv(&mut self) -> Option<Frame>;
     /// Like [`try_recv`](Self::try_recv) (it consumes the same frames: call one or the other),

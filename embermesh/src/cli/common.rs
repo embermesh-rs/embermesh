@@ -1401,6 +1401,7 @@ pub(crate) fn handle_get_cmd(cx: &mut Cx<'_>, config: &[u8]) {
         let pw = cx.host.prefs().ro_password;
         cx.r.push_bytes(&pw);
     } else if ts == 0 && config.starts_with(b"prv.key") && cx.host.private_key_export_allowed() {
+        cx.host.note_secret_reply();
         cx.r.set_str(cx.base, "> ");
         let key = cx.host.identity().export();
         write_hex(&mut cx.r, &key[..64]);

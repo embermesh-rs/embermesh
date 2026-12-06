@@ -3,7 +3,7 @@
 The XIAO ESP32-S3 companion can serve the phone app over your WiFi network. The node joins your
 network as a station, and the app connects to it over TCP on port 5000. This runs at the same time
 as Bluetooth and USB. Every connected link gets every reply, as it does with Bluetooth and USB
-together.
+together, except replies that carry a secret (see [Security](#security)).
 
 WiFi is part of the normal `xiao_esp32s3_companion` image. There is no separate image. It stays off
 until you set a network name (SSID). Only the XIAO ESP32-S3 has it: no other board has a companion
@@ -63,7 +63,7 @@ Then, in the app, add a connection by network address: the IP address from `get 
 | `get wifi.enabled` | `> 1` or `> 0` |
 | `set wifi.enabled 0` | WiFi stays off at the next boot, even with an SSID set |
 | `set wifi.clear` | Clears the SSID and the password (`> wifi config cleared (reboot to apply)`) |
-| `get wifi.pwd` | The password, over USB and Bluetooth only. Over WiFi: `> Err - not available over WiFi` |
+| `get wifi.pwd` | The password, over USB and Bluetooth only. Over WiFi: `> Err - not available over WiFi`. Never to a remote contact |
 
 An empty SSID or `wifi.enabled 0` leaves the WiFi radio off. If the WiFi cannot start or join,
 Bluetooth and USB carry on as before.
@@ -74,34 +74,58 @@ Bluetooth and USB carry on as before.
 - **Dead connections free up.** The node sends a keep-alive every 10 seconds. A client that has
   not answered anything for 30 seconds is dropped, so an app that went away without closing frees
   the port within about 30 seconds. ZephCore has no keep-alive.
-- **A client that stops reading is dropped.** If a message cannot be sent for 2 seconds, the node
-  closes the connection, so Bluetooth and USB are not held up.
+- **A client that stops reading never holds up Bluetooth and USB.** Messages that find the TCP
+  queue full are dropped for that client only. If the queue stays full for 2 seconds, or a
+  message cannot be sent for 2 seconds, the node closes the connection.
 - **A frame that is too large closes the connection.**
 - **Losing WiFi drops the client.** Bluetooth and USB are not affected.
 
 ## Security
 
 **The TCP port has no authentication.** This is the same as upstream MeshCore and ZephCore. Anyone
-on the same network who can reach the node's address on port 5000 can connect as the app: they can
-read your messages and contacts, and send messages as you. They can also hold the one connection
-slot, so your app cannot connect.
+on the same network who can reach the node's address on port 5000 can connect as the app.
 
 Use companion WiFi only on a network you trust. Do not use it on a shared, public or guest network,
 and do not forward port 5000 to the internet.
 
-Over a TCP connection, the node refuses what would give away your keys:
+### What a TCP client cannot do
+
+Over a TCP connection, the node refuses what would give away your keys, the WiFi password or the
+Bluetooth PIN, or grant someone powers over the node:
 
 | Over TCP | Reply |
 |---|---|
 | App command `CMD_EXPORT_PRIVATE_KEY` | `RESP_CODE_DISABLED`, as on a build without key export |
 | App command `CMD_IMPORT_PRIVATE_KEY` | `RESP_CODE_DISABLED` |
+| App commands `CMD_SIGN_START`, `CMD_SIGN_DATA`, `CMD_SIGN_FINISH` (signing with the node's key) | `RESP_CODE_DISABLED` |
+| App command `CMD_SET_DEVICE_PIN` | `RESP_CODE_DISABLED` |
+| App command `CMD_DEVICE_QUERY` | Answered, with the Bluetooth PIN reported as 0 |
+| Adding or updating a contact with the remote-CLI permission | The permission is not granted: a new contact gets it off, an existing one keeps what it had |
 | The app CLI's `get prv.key` and `set prv.key` | Answered as if not built in (`??: prv.key`, `unknown config: prv.key`) |
 | The app CLI's `get wifi.pwd` | `> Err - not available over WiFi` |
+| The app CLI's `set find.allow` | `Err - not available over WiFi` |
 
-Bluetooth and USB are unchanged: they still serve all of these, as ZephCore does. To export or
-import the key, or read the WiFi password, use USB or Bluetooth.
+Replies that carry a secret never go to a TCP client, even when you ask over Bluetooth or USB
+while a TCP client is connected: the private key export, `get prv.key` and `get wifi.pwd` go only
+to Bluetooth and USB. A CLI command sent to the node's own contact in the app (the v-contact) that
+would reply with the key or the WiFi password replies `Err - not available over WiFi`, because that
+reply becomes a message any connected app can read. Use the app's CLI or the USB console for those.
 
-Other app commands still work over TCP, including `set wifi.pwd` and the rest of the app CLI.
+A contact on the mesh never reads the WiFi password: `get wifi.pwd` is not among the commands a
+remote contact may run, whatever its permission.
+
+Bluetooth and USB are otherwise unchanged: they still serve all of the above, as ZephCore does.
+
+### What a TCP client can still do
+
+Everything else the app can do. Someone on your network can, without a password:
+
+- read your contacts, messages and channels, including the channel secrets;
+- send messages and raw packets as your node;
+- factory-reset or reboot the node;
+- change the `wifi.*` settings (but not read the password) and the radio settings;
+- see the replies your other apps get over Bluetooth and USB (except the secrets above);
+- hold the one connection slot as long as it answers keep-alives, so your app cannot connect.
 
 The WiFi password is stored in plain text in `prefs.json`, as in upstream and ZephCore. A
 [backup](flashing.md) of the node holds it. Treat the backup like a private key and keep it out of

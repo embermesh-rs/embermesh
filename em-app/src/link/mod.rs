@@ -136,6 +136,27 @@ impl<A: CompanionLink, B: CompanionLink> CompanionLink for MultiLink<A, B> {
         }
     }
 
+    /// As [`try_send`](CompanionLink::try_send), through each link's own trusted send: an
+    /// untrusted link drops the frame.
+    fn try_send_trusted(&mut self, frame: &[u8]) -> Result<(), LinkBusy> {
+        let a = self.a.is_connected();
+        let b = self.b.is_connected();
+        if (a && self.a.is_write_busy()) || (b && self.b.is_write_busy()) {
+            return Err(LinkBusy);
+        }
+        if a {
+            self.a.try_send_trusted(frame)?;
+            if b {
+                let _ = self.b.try_send_trusted(frame);
+            }
+            Ok(())
+        } else if b {
+            self.b.try_send_trusted(frame)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Alternates between the links so neither starves the other.
     fn try_recv(&mut self) -> Option<Frame> {
         let first_b = self.b_first;
