@@ -22,6 +22,7 @@ use meshcore::consts::{
     ROUTE_TYPE_TRANSPORT_FLOOD,
 };
 use meshcore::crypto::sha256_into;
+use meshcore::envelope::Envelope;
 use meshcore::identity::{Identity, LocalIdentity};
 use meshcore::mesh::{MAX_SEARCH_RESULTS, MeshCtx, MeshHandler};
 use meshcore::packet::Packet;
@@ -563,7 +564,13 @@ impl<A: UplinkHook> RoomMesh<A> {
         let mut ack = [0u8; 4];
         sha256_into(&mut ack, &[&buf[..len], &id.pub_key]);
         let now = ctx.millis();
-        let Some(h) = ctx.create_datagram(PAYLOAD_TYPE_TXT_MSG, &id, &secret.0, &buf[..len]) else {
+        let Some(h) = ctx.create_datagram(
+            PAYLOAD_TYPE_TXT_MSG,
+            &id,
+            &secret.0,
+            &buf[..len],
+            Envelope::V1,
+        ) else {
             if let Some(c) = self.acl.get_by_idx_mut(idx) {
                 c.extra.room.pending_ack = 0;
             }
@@ -877,12 +884,17 @@ impl<A: UplinkHook> RoomMesh<A> {
                 p.path_len,
                 PAYLOAD_TYPE_RESPONSE,
                 &reply,
+                Envelope::V1,
             ) {
                 self.send_flood_reply(ctx, h, SERVER_RESPONSE_DELAY_MS, hash_size, &scope);
             }
-        } else if let Some(h) =
-            ctx.create_datagram(PAYLOAD_TYPE_RESPONSE, sender, &csecret.0, &reply)
-        {
+        } else if let Some(h) = ctx.create_datagram(
+            PAYLOAD_TYPE_RESPONSE,
+            sender,
+            &csecret.0,
+            &reply,
+            Envelope::V1,
+        ) {
             self.send_to_client(ctx, h, out, SERVER_RESPONSE_DELAY_MS, hash_size, &scope);
         }
         reply.zeroize();
@@ -1020,12 +1032,17 @@ impl<A: UplinkHook> RoomMesh<A> {
                 job.path_len,
                 PAYLOAD_TYPE_RESPONSE,
                 body,
+                Envelope::V1,
             ) {
                 self.send_flood_reply(ctx, h, SERVER_RESPONSE_DELAY_MS, job.hash_size, &job.scope);
             }
-        } else if let Some(h) =
-            ctx.create_datagram(PAYLOAD_TYPE_RESPONSE, &job.client, &secret.0, body)
-        {
+        } else if let Some(h) = ctx.create_datagram(
+            PAYLOAD_TYPE_RESPONSE,
+            &job.client,
+            &secret.0,
+            body,
+            Envelope::V1,
+        ) {
             self.send_to_client(
                 ctx,
                 h,
@@ -1068,9 +1085,13 @@ impl<A: UplinkHook> RoomMesh<A> {
             self.pending_save |= SaveMask::ACL;
         }
         self.ts_flush.note(ctx.millis());
-        if let Some(h) =
-            ctx.create_datagram(PAYLOAD_TYPE_TXT_MSG, &job.client, &secret.0, &temp[..5 + n])
-        {
+        if let Some(h) = ctx.create_datagram(
+            PAYLOAD_TYPE_TXT_MSG,
+            &job.client,
+            &secret.0,
+            &temp[..5 + n],
+            Envelope::V1,
+        ) {
             self.send_to_client(
                 ctx,
                 h,
