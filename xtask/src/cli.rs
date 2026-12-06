@@ -140,6 +140,8 @@ pub struct FlashArgs {
     pub erase_data: bool,
     /// A verified backup of the node (ESP32-S3).
     pub backup: Option<std::path::PathBuf>,
+    /// Bench only: flash the `-dmg-test` image `build --dmg-test` wrote (nRF52840 companion).
+    pub dmg_test: bool,
 }
 
 /// Arguments of `flash <board> --image <file>`.
@@ -333,9 +335,11 @@ fn parse_sign(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
 fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
     let (mut dev, mut serial, mut positional, mut file) = (false, None, Vec::new(), None);
     let (mut erase_data, mut backup) = (false, None);
+    let mut dmg_test = false;
     while let Some(a) = it.next() {
         match a.as_str() {
             "--dev" => dev = true,
+            "--dmg-test" => dmg_test = true,
             "--erase-data" => erase_data = true,
             "--backup" => backup = Some(it.next().ok_or("--backup needs a directory")?),
             "--image" => file = Some(it.next().ok_or("--image needs a file")?),
@@ -350,6 +354,9 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         };
         if dev {
             return Err("--dev goes with <board> <role>, not with --image".into());
+        }
+        if dmg_test {
+            return Err("--dmg-test goes with <board> <role>, not with --image".into());
         }
         if file.starts_with('-') {
             return Err("file name must not start with '-'".into());
@@ -374,6 +381,15 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
             image.bin
         ));
     }
+    if dmg_test
+        && (image.chip != crate::table::Chip::Nrf52840
+            || image.role != crate::table::Role::Companion)
+    {
+        return Err(format!(
+            "--dmg-test only exists for nRF52840 companion images, not {}",
+            image.bin
+        ));
+    }
     check_esp_options(image.board, erase_data, backup.as_deref())?;
     Ok(Command::Flash(FlashArgs {
         image,
@@ -381,6 +397,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         serial,
         erase_data,
         backup: backup.map(Into::into),
+        dmg_test,
     }))
 }
 
@@ -613,6 +630,33 @@ mod tests {
         ] {
             assert!(p(bad).unwrap_err().contains("--dmg-test"), "{bad}");
         }
+    }
+
+    #[test]
+    fn flash_dmg_test_is_for_one_nrf52_companion() {
+        for ok in [
+            "flash rak companion --dmg-test --serial S1",
+            "flash techo companion --dmg-test --serial S1",
+        ] {
+            match p(ok).unwrap() {
+                Command::Flash(a) => assert!(a.dmg_test, "{ok}"),
+                other => panic!("{other:?}"),
+            }
+        }
+        match p("flash rak companion --serial S1").unwrap() {
+            Command::Flash(a) => assert!(!a.dmg_test),
+            other => panic!("{other:?}"),
+        }
+        for bad in [
+            "flash rak repeater --dmg-test --serial S1",
+            "flash xiao54 companion --dmg-test",
+            "flash xiaos3 companion --dmg-test",
+            "flash rak --image x.elf --dmg-test",
+        ] {
+            assert!(p(bad).unwrap_err().contains("--dmg-test"), "{bad}");
+        }
+        // `flash` has no `all`; it wants a board and a role.
+        assert!(p("flash all --dmg-test").is_err());
     }
 
     #[test]
