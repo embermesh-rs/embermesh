@@ -341,6 +341,13 @@ rs232-bridge = ["em-app/bridge"]
 # With the OTA hotspot (`ota-ap`): the OTA mode's boot gives the WiFi to the hotspot and starts no
 # ESP-NOW, a normal boot the other way round.
 espnow-bridge = ["ota-ap", "em-app/bridge", "esp-radio/esp-now"]
+# The companion's WiFi, in the XIAO ESP32-S3 companion image: a WiFi station (`wifi.ssid`,
+# `wifi.pwd`, `wifi.enabled`) next to BLE through esp-radio's coexistence, serving the companion
+# app on TCP port 5000 (upstream's `SerialWifiInterface` framing). No TLS. The companion role is
+# built on the PSRAM (internal RAM cannot hold it next to BLE and WiFi), so the board needs it.
+# Keeps the OTA hotspot (`start ota` reboots into it with BLE and the station off). Not with
+# `wifi`, `coex-spike` or a bridge.
+companion-wifi = ["ota-ap", "psram", "esp-radio/coex", "embassy-net/dhcpv4"]
 # coex-spike: THROWAWAY RESEARCH SPIKE, never in a release image, never on a node the user uses,
 # never built by `cargo xtask build`. The XIAO ESP32-S3 companion with BLE and the observer's WiFi
 # station, SNTP, TLS and MQTT uplink running at the same time (esp-radio's WiFi/BLE

@@ -287,8 +287,10 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 let n = f.encode(&mut b).unwrap_or(0);
                 self.h().reply(&b[..n]);
             }
+            // Over an untrusted link (TCP) both key commands answer as if compiled out
+            // (`RESP_CODE_DISABLED`, upstream's reply without `ENABLE_PRIVATE_KEY_EXPORT`).
             CMD_EXPORT_PRIVATE_KEY => {
-                if self.key_export {
+                if self.key_export && !self.rx_untrusted {
                     let blob = self.mesh.self_id().export();
                     let mut rsp = Zeroizing::new([0u8; 1 + PRV_KEY_SIZE]);
                     rsp[0] = RESP_CODE_PRIVATE_KEY;
@@ -1128,7 +1130,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
     }
 
     fn cmd_import_private_key(&mut self, d: &[u8], sys: &mut Sys<'_>, fx: &mut Effects) {
-        if !self.key_import {
+        if !self.key_import || self.rx_untrusted {
             self.h().reply(&[RESP_CODE_DISABLED]);
             return;
         }

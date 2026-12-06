@@ -14,7 +14,7 @@ use meshcore::time::{ClockError, MillisClock, RtcClock, TimeSource};
 
 use crate::board::Board;
 use crate::effects::ModemConfig;
-use crate::link::{CompanionLink, Console, Frame, LinkBusy, LinkEvent};
+use crate::link::{CompanionLink, Console, Frame, LinkBusy, LinkEvent, LinkTrust};
 use crate::radio_ctl::{CadPrefs, CadVisit, RadioCtl};
 use crate::role::Sys;
 use crate::tx_guard::TxGate;
@@ -103,6 +103,8 @@ pub struct QueueLink<const N: usize> {
     pub events: Deque<LinkEvent, 4>,
     /// Times the role called [`CompanionLink::sync_finished`].
     pub sync_finished: u32,
+    /// The trust [`CompanionLink::try_recv_with_trust`] reports (a TCP link is untrusted).
+    pub trust: LinkTrust,
 }
 
 impl<const N: usize> Default for QueueLink<N> {
@@ -120,6 +122,7 @@ impl<const N: usize> QueueLink<N> {
             connected: false,
             events: Deque::new(),
             sync_finished: 0,
+            trust: LinkTrust::Trusted,
         }
     }
 
@@ -165,6 +168,9 @@ impl<const N: usize> CompanionLink for QueueLink<N> {
     }
     fn try_recv(&mut self) -> Option<Frame> {
         self.rx.pop_front()
+    }
+    fn try_recv_with_trust(&mut self) -> Option<(Frame, LinkTrust)> {
+        self.rx.pop_front().map(|f| (f, self.trust))
     }
     fn take_event(&mut self) -> Option<LinkEvent> {
         self.events.pop_front()

@@ -10,6 +10,10 @@
 //! mode): the access point ([`softap`]), its DHCP server ([`dhcpd`]) and the upload page
 //! ([`ota_http`]).
 //!
+//! The companion's WiFi (feature `companion-wifi`, next to BLE through esp-radio's coexistence):
+//! the same station loop ([`wifi`]) with the companion's fixed settings, DHCP, and the TCP
+//! companion port ([`tcp_companion`]), on the main executor; no TLS.
+//!
 //! [`start`] runs the uplink on its own executor, on an esp-rtos thread of core 0 below the
 //! mesh: the mesh thread is raised to priority 3, the network thread runs at 1. A TLS handshake
 //! (half a second of software ECC) then only delays other network work; the mesh and the radio
@@ -40,9 +44,11 @@ pub mod sntp;
 // coex-spike: `coex-spike-sta-ota` has no hotspot.
 #[cfg(all(feature = "ota-ap", not(feature = "coex-spike-sta-ota")))]
 pub mod softap;
+#[cfg(feature = "companion-wifi")]
+pub mod tcp_companion;
 #[cfg(feature = "wifi-station")]
 pub mod tls;
-#[cfg(feature = "wifi-station")]
+#[cfg(any(feature = "wifi-station", feature = "companion-wifi"))]
 pub mod wifi;
 
 /// Why bringing the network up failed. The mesh runs on without it in every case.
@@ -118,6 +124,82 @@ pub(crate) fn apply_max_tx_power(ctl: &mut esp_radio::wifi::WifiController<'_>, 
     }
 }
 
+/// The WiFi driver's buffers next to BLE (feature `companion-wifi`): 8 static and 16 dynamic RX
+/// buffers, 16 dynamic TX buffers, A-MPDU on receive and off on transmit. A little more than the
+/// coexistence trial's 6/12/12 (which also had TLS sessions in internal RAM); provisional until
+/// the hardware test measures the internal heap with both radios up.
+#[cfg(all(target_os = "none", feature = "companion-wifi"))]
+pub fn coex_wifi_config(c: esp_radio::wifi::ControllerConfig) -> esp_radio::wifi::ControllerConfig {
+    c.with_static_rx_buf_num(8)
+        .with_dynamic_rx_buf_num(16)
+        .with_dynamic_tx_buf_num(16)
+        .with_ampdu_rx_enable(true)
+        .with_ampdu_tx_enable(false)
+}
+
+/// The station's state as the rest of the firmware sees it: whether the link is up with a
+/// lease, and its address. Shared by the uplink (feature `wifi`) and the companion (feature
+/// `companion-wifi`); neither needs TLS for it.
+#[cfg(all(
+    target_os = "none",
+    any(feature = "wifi-station", feature = "companion-wifi")
+))]
+mod sta {
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    use super::NetStack;
+
+    /// Whether the station is associated and the stack has an address (the WiFi task's view).
+    static LINK_READY: AtomicBool = AtomicBool::new(false);
+
+    /// The station's IPv4 address (big-endian octets in a `u32`; 0 while there is none), kept
+    /// by [`sta_addr_task`].
+    static STA_ADDR: AtomicU32 = AtomicU32::new(0);
+
+    /// Whether the WiFi task has the link up.
+    pub(crate) fn link_ready() -> bool {
+        LINK_READY.load(Ordering::Acquire)
+    }
+
+    /// Records the link going up (a lease) or down.
+    pub(crate) fn set_link_ready(up: bool) {
+        LINK_READY.store(up, Ordering::Release);
+    }
+
+    /// The station's IPv4 address while the link is up with a lease.
+    pub fn sta_addr() -> Option<[u8; 4]> {
+        let a = STA_ADDR.load(Ordering::Acquire);
+        (link_ready() && a != 0).then(|| a.to_be_bytes())
+    }
+
+    /// Keeps the address [`sta_addr`] reads current from the stack's configuration.
+    #[embassy_executor::task]
+    pub(crate) async fn sta_addr_task(stack: NetStack) -> ! {
+        loop {
+            stack.wait_config_up().await;
+            if let Some(v4) = stack.config_v4() {
+                STA_ADDR.store(
+                    u32::from_be_bytes(v4.address.address().octets()),
+                    Ordering::Release,
+                );
+            }
+            stack.wait_config_down().await;
+            STA_ADDR.store(0, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(all(
+    target_os = "none",
+    any(feature = "wifi-station", feature = "companion-wifi")
+))]
+pub use sta::sta_addr;
+#[cfg(all(
+    target_os = "none",
+    any(feature = "wifi-station", feature = "companion-wifi")
+))]
+pub(crate) use sta::{link_ready, set_link_ready, sta_addr_task};
+
 /// The stack handle type the submodules share.
 #[cfg(target_os = "none")]
 pub(crate) type NetStack = embassy_net::Stack<'static>;
@@ -139,7 +221,7 @@ pub(crate) fn try_leak<T>(v: T) -> Option<&'static mut T> {
 }
 
 #[cfg(all(target_os = "none", feature = "wifi-station"))]
-pub use hw::{NetCore, NetParts, TlsRngT, internal_free, sta_addr, start, start_link};
+pub use hw::{NetCore, NetParts, TlsRngT, internal_free, start, start_link};
 
 #[cfg(all(target_os = "none", feature = "wifi-station"))]
 mod hw {
@@ -233,8 +315,6 @@ mod hw {
     /// Wait before a slot tries again to get its buffers from the heap.
     const ALLOC_RETRY_S: u64 = 60;
 
-    /// Whether the station is associated and the stack has an address (the WiFi task's view).
-    static LINK_READY: AtomicBool = AtomicBool::new(false);
     /// Counts address leases: the clock task runs SNTP once per new value.
     static BIND_GEN: AtomicU32 = AtomicU32::new(0);
     /// The lease the clock task last finished its SNTP attempt for.
@@ -251,37 +331,6 @@ mod hw {
     /// The hand-over slot between [`start`] (mesh thread) and the network thread.
     static HANDOVER: Mutex<CriticalSectionRawMutex, RefCell<Option<Handover>>> =
         Mutex::new(RefCell::new(None));
-
-    /// Whether the WiFi task has the link up.
-    pub(crate) fn link_ready() -> bool {
-        LINK_READY.load(Ordering::Acquire)
-    }
-
-    /// The station's IPv4 address (big-endian octets in a `u32`; 0 while there is none), kept by
-    /// [`sta_addr_task`] for the upload page's `start ota` reply.
-    static STA_ADDR: AtomicU32 = AtomicU32::new(0);
-
-    /// The station's IPv4 address while the link is up with a lease.
-    pub fn sta_addr() -> Option<[u8; 4]> {
-        let a = STA_ADDR.load(Ordering::Acquire);
-        (link_ready() && a != 0).then(|| a.to_be_bytes())
-    }
-
-    /// Keeps [`STA_ADDR`] current from the stack's configuration.
-    #[embassy_executor::task]
-    async fn sta_addr_task(stack: NetStack) -> ! {
-        loop {
-            stack.wait_config_up().await;
-            if let Some(v4) = stack.config_v4() {
-                STA_ADDR.store(
-                    u32::from_be_bytes(v4.address.address().octets()),
-                    Ordering::Release,
-                );
-            }
-            stack.wait_config_down().await;
-            STA_ADDR.store(0, Ordering::Release);
-        }
-    }
 
     /// The current lease count.
     pub(crate) fn bind_gen() -> u32 {
@@ -307,9 +356,9 @@ mod hw {
         if up {
             UPLINK.set_wifi_ready(true);
             BIND_GEN.fetch_add(1, Ordering::AcqRel);
-            LINK_READY.store(true, Ordering::Release);
+            super::set_link_ready(true);
         } else {
-            LINK_READY.store(false, Ordering::Release);
+            super::set_link_ready(false);
             UPLINK.set_wifi_ready(false);
         }
     }
@@ -546,7 +595,7 @@ mod hw {
             return Ok(slots);
         };
         // The uplink stays up when the page cannot start; `start ota` then says so.
-        let page = sta_addr_task(core.stack)
+        let page = super::sta_addr_task(core.stack)
             .map(|t| spawner.spawn(t))
             .map_err(|_| StartError::Spawn)
             .and_then(|()| spawn_ota_http(spawner, core.stack, false, names));
@@ -669,4 +718,4 @@ mod hw {
 }
 
 #[cfg(all(target_os = "none", feature = "wifi-station"))]
-pub(crate) use hw::{bind_gen, clock_gen, link_ready, note_heap, set_clock_gen, set_link};
+pub(crate) use hw::{bind_gen, clock_gen, note_heap, set_clock_gen, set_link};

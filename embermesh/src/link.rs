@@ -18,6 +18,17 @@ pub enum LinkEvent {
     Disconnected,
 }
 
+/// How far the companion trusts the link a received frame came over.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LinkTrust {
+    /// USB (physical access) or Bluetooth (paired): every command is served.
+    #[default]
+    Trusted,
+    /// TCP over WiFi, which has no authentication (as upstream): the companion refuses the
+    /// private key export and import and `get wifi.pwd` from it.
+    Untrusted,
+}
+
 /// A framed, non-blocking link to the companion app (`MultiSerialInterface` semantics).
 pub trait CompanionLink {
     /// Whether a client is connected.
@@ -32,6 +43,13 @@ pub trait CompanionLink {
     fn try_send(&mut self, frame: &[u8]) -> Result<(), LinkBusy>;
     /// The next received frame, if any.
     fn try_recv(&mut self) -> Option<Frame>;
+    /// Like [`try_recv`](Self::try_recv) (it consumes the same frames: call one or the other),
+    /// with the trust of the link the frame came over. Default: every frame is
+    /// [`LinkTrust::Trusted`]; a link without authentication, and a fan-out holding one, must
+    /// override it.
+    fn try_recv_with_trust(&mut self) -> Option<(Frame, LinkTrust)> {
+        self.try_recv().map(|f| (f, LinkTrust::Trusted))
+    }
     /// The next connection event. On [`LinkEvent::Disconnected`] the companion cancels
     /// sync-pending, the contact iterator and sign state.
     fn take_event(&mut self) -> Option<LinkEvent>;

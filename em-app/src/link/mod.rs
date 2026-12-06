@@ -6,7 +6,7 @@ pub mod tcp;
 pub mod usb;
 pub mod usb_demux;
 
-use embermesh::link::{CompanionLink, Frame, LinkBusy, LinkEvent};
+use embermesh::link::{CompanionLink, Frame, LinkBusy, LinkEvent, LinkTrust};
 
 #[cfg(feature = "serial")]
 pub use serial::serial_run;
@@ -148,6 +148,25 @@ impl<A: CompanionLink, B: CompanionLink> CompanionLink for MultiLink<A, B> {
             self.b_first = !first_b;
         }
         frame
+    }
+
+    /// [`try_recv`](CompanionLink::try_recv) with the trust of the leaf link the frame came
+    /// over (same alternation), so a TCP link inside a fan-out stays untrusted.
+    fn try_recv_with_trust(&mut self) -> Option<(Frame, LinkTrust)> {
+        let first_b = self.b_first;
+        let got = if first_b {
+            self.b
+                .try_recv_with_trust()
+                .or_else(|| self.a.try_recv_with_trust())
+        } else {
+            self.a
+                .try_recv_with_trust()
+                .or_else(|| self.b.try_recv_with_trust())
+        };
+        if got.is_some() {
+            self.b_first = !first_b;
+        }
+        got
     }
 
     /// Drains the links' own events and reports only the aggregate edge.

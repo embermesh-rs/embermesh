@@ -1,0 +1,261 @@
+//! The companion's WiFi: the station, DHCP and the TCP companion port (feature
+//! `companion-wifi`).
+//!
+//! [`start`] brings the WiFi station up next to BLE (esp-radio's coexistence) with the
+//! companion's `wifi.ssid` and `wifi.pwd`, and serves one app at a time on
+//! [`em_app::link::tcp::TCP_PORT`] with upstream's framing (`'<'` or `'>'`, a little-endian
+//! length, the payload). Everything runs on the main executor: there is no TLS, so no task here
+//! does long work.
+//!
+//! As in ZephCore, a second client is refused while one is connected (the one socket is not
+//! listening then), a frame longer than the protocol allows closes the client, and a send that
+//! cannot go out for [`SEND_STALL_MS`] closes it too, so a client that stops reading cannot hold
+//! the other links busy. Keep-alive probes and an idle timeout free the slot of a client that
+//! went away without closing. The port has no authentication, as upstream: the companion
+//! refuses the private key export and import and `get wifi.pwd` over it.
+
+/// The socket's receive buffer.
+pub const TCP_RX_BUF: usize = 1024;
+/// The socket's transmit buffer (a few whole frames).
+pub const TCP_TX_BUF: usize = 2048;
+/// Seconds between keep-alive probes on an idle connection.
+pub const KEEPALIVE_S: u64 = 10;
+/// Seconds without anything from the client (keep-alive answers count) before the connection
+/// is dropped.
+pub const IDLE_TIMEOUT_S: u64 = 30;
+/// The longest a frame may wait for room in the socket before the client is closed (ZephCore's
+/// `TX_SEND_TIMEOUT`).
+pub const SEND_STALL_MS: u64 = 2000;
+
+#[cfg(target_os = "none")]
+pub use hw::start;
+
+#[cfg(target_os = "none")]
+mod hw {
+    extern crate alloc;
+
+    use alloc::vec::Vec;
+
+    use em_app::link::TcpShared;
+    use em_app::link::tcp::{Deframed, TCP_PORT, TcpDeframer, encode_header};
+    use em_app::signals::MESH;
+    use embassy_executor::Spawner;
+    use embassy_futures::select::{Either3, select3};
+    use embassy_net::tcp::{TcpReader, TcpSocket, TcpWriter};
+    use embassy_net::{Config, DhcpConfig, Runner, StackResources};
+    use embassy_time::{Duration, with_timeout};
+    use embedded_io_async::Write as _;
+    use embermesh::role::MeshEvent;
+    use esp_hal::peripherals::WIFI;
+    use esp_radio::wifi::{ControllerConfig, Interface, PowerSaveMode, WifiController};
+    use log::{error, info, warn};
+    use zeroize::Zeroize as _;
+
+    use super::{IDLE_TIMEOUT_S, KEEPALIVE_S, SEND_STALL_MS, TCP_RX_BUF, TCP_TX_BUF};
+    use crate::net::wifi::{companion_wifi_task, field, set_companion_creds};
+    use crate::net::{NetStack, StartError, sta_addr_task, try_leak};
+
+    /// The stack's sockets: the DHCP client and the companion port, plus one spare.
+    const SOCKETS: usize = 3;
+    /// Bytes read from the socket at a time.
+    const READ_CHUNK: usize = 256;
+
+    /// Brings the companion's WiFi up: copies `ssid` and `psk` (prefs fields, cut at their first
+    /// NUL) into the station's settings, starts the WiFi driver (the coexistence buffers,
+    /// modem sleep, [`crate::net::WIFI_TX_POWER`]) and a DHCP stack seeded with `seed`, and
+    /// spawns the stack, the station loop, the address task and the TCP port, which serves
+    /// `link`. Call once, after BLE has started. Only the lengths of `ssid` and `psk` are logged.
+    ///
+    /// # Errors
+    ///
+    /// [`StartError::Wifi`] when the settings do not fit or the driver refuses them,
+    /// [`StartError::RadioInit`] when the driver does not start, [`StartError::NoMemory`] when
+    /// the heap cannot hold the stack or the socket buffers, [`StartError::Spawn`] on a second
+    /// call. BLE and USB carry on in every case.
+    pub fn start(
+        spawner: Spawner,
+        wifi: WIFI<'static>,
+        link: &'static TcpShared,
+        ssid: &[u8],
+        psk: &[u8],
+        seed: u64,
+    ) -> Result<(), StartError> {
+        if !set_companion_creds(ssid, psk) {
+            error!(
+                "wifi: SSID ({} bytes) or password ({} bytes) too long",
+                field(ssid).len(),
+                field(psk).len()
+            );
+            return Err(StartError::Wifi);
+        }
+        // The heap first: a failure here leaves the WiFi driver unstarted.
+        let resources: &'static mut StackResources<SOCKETS> =
+            try_leak(StackResources::new()).ok_or(StartError::NoMemory)?;
+        let bufs = socket_buffers().ok_or(StartError::NoMemory)?;
+        let config = crate::net::coex_wifi_config(ControllerConfig::default());
+        let mut controller = WifiController::new(wifi, config).map_err(|e| {
+            error!("wifi: init failed: {e:?}");
+            StartError::RadioInit
+        })?;
+        // Modem sleep between beacons, as the uplink's station runs it.
+        controller
+            .set_power_saving(PowerSaveMode::Minimum)
+            .map_err(|_| StartError::Wifi)?;
+        // `new` has started the driver and set esp-radio's 5 dBm; raise it.
+        crate::net::apply_max_tx_power(&mut controller, true);
+        let station = Interface::try_station().ok_or(StartError::Wifi)?;
+        let (stack, runner) = embassy_net::new(
+            station,
+            Config::dhcpv4(DhcpConfig::default()),
+            resources,
+            seed,
+        );
+        spawner.spawn(runner_task(runner).map_err(|_| StartError::Spawn)?);
+        spawner.spawn(companion_wifi_task(controller, stack).map_err(|_| StartError::Spawn)?);
+        spawner.spawn(sta_addr_task(stack).map_err(|_| StartError::Spawn)?);
+        spawner.spawn(tcp_task(stack, link, bufs).map_err(|_| StartError::Spawn)?);
+        info!(
+            "wifi: companion station up ({}-byte SSID), TCP port {TCP_PORT}",
+            field(ssid).len()
+        );
+        Ok(())
+    }
+
+    /// The socket's receive and transmit buffers, from the heap for the rest of the run; `None`
+    /// when it cannot hold them.
+    fn socket_buffers() -> Option<(&'static mut [u8], &'static mut [u8])> {
+        let mut io: Vec<u8> = Vec::new();
+        io.try_reserve_exact(TCP_RX_BUF + TCP_TX_BUF).ok()?;
+        io.resize(TCP_RX_BUF + TCP_TX_BUF, 0);
+        Some(io.leak().split_at_mut(TCP_RX_BUF))
+    }
+
+    /// Runs the TCP/IP stack.
+    #[embassy_executor::task]
+    async fn runner_task(mut runner: Runner<'static, Interface>) -> ! {
+        runner.run().await
+    }
+
+    /// Why a client's session ended.
+    #[derive(Debug)]
+    enum End {
+        /// The client closed, or the connection failed or timed out.
+        Closed,
+        /// The client announced a frame longer than the protocol allows.
+        Oversized(u16),
+        /// A frame could not be sent within [`SEND_STALL_MS`].
+        SendStalled,
+        /// The station lost its address.
+        LinkDown,
+    }
+
+    /// The companion port: one client at a time, for the rest of the run.
+    #[embassy_executor::task]
+    async fn tcp_task(
+        stack: NetStack,
+        link: &'static TcpShared,
+        bufs: (&'static mut [u8], &'static mut [u8]),
+    ) -> ! {
+        let (rx, tx) = bufs;
+        let mut socket = TcpSocket::new(stack, rx, tx);
+        let mut deframer = TcpDeframer::new();
+        loop {
+            stack.wait_config_up().await;
+            socket.set_timeout(Some(Duration::from_secs(IDLE_TIMEOUT_S)));
+            socket.set_keep_alive(Some(Duration::from_secs(KEEPALIVE_S)));
+            if let Err(e) = socket.accept(TCP_PORT).await {
+                warn!("tcp: accept failed: {e:?}");
+                socket.abort();
+                let _ = with_timeout(Duration::from_millis(500), socket.flush()).await;
+                continue;
+            }
+            info!("tcp: client connected");
+            deframer.reset();
+            link.on_connect();
+            MESH.raise(MeshEvent::LINK_RX);
+            let end = {
+                let (mut r, mut w) = socket.split();
+                match select3(
+                    read_loop(&mut r, link, &mut deframer),
+                    write_loop(&mut w, link),
+                    stack.wait_config_down(),
+                )
+                .await
+                {
+                    Either3::First(e) | Either3::Second(e) => e,
+                    Either3::Third(()) => End::LinkDown,
+                }
+            };
+            match end {
+                End::Closed => info!("tcp: client gone"),
+                End::Oversized(len) => warn!("tcp: frame of {len} bytes announced, closing"),
+                End::SendStalled => {
+                    warn!("tcp: client not reading for {SEND_STALL_MS} ms, closing")
+                }
+                End::LinkDown => info!("tcp: WiFi down, client dropped"),
+            }
+            deframer.reset();
+            link.on_disconnect();
+            MESH.raise(MeshEvent::LINK_RX);
+            socket.abort();
+            let _ = with_timeout(Duration::from_millis(500), socket.flush()).await;
+        }
+    }
+
+    /// Reads the client's bytes, deframes them and hands each frame to the mesh loop. Waits for
+    /// room in the receive queue, so a busy mesh loop slows the client down through TCP flow
+    /// control rather than losing frames. The read buffer is wiped after each chunk (frames may
+    /// carry keys and messages).
+    async fn read_loop(
+        r: &mut TcpReader<'_>,
+        link: &'static TcpShared,
+        deframer: &mut TcpDeframer,
+    ) -> End {
+        let mut buf = [0u8; READ_CHUNK];
+        loop {
+            let n = match r.read(&mut buf).await {
+                Ok(0) | Err(_) => return End::Closed,
+                Ok(n) => n,
+            };
+            let mut used = 0;
+            let mut end = None;
+            while used < n {
+                let (k, ev) = deframer.push(&buf[used..n]);
+                used += k;
+                match ev {
+                    Some(Deframed::Frame(f)) => {
+                        link.rx.send(f).await;
+                        MESH.raise(MeshEvent::LINK_RX);
+                    }
+                    Some(Deframed::Oversized(len)) => {
+                        end = Some(End::Oversized(len));
+                        break;
+                    }
+                    Some(Deframed::Skipped { .. }) | None => {}
+                }
+            }
+            buf[..n].zeroize();
+            if let Some(e) = end {
+                return e;
+            }
+        }
+    }
+
+    /// Sends the mesh loop's frames to the client, each with its header. A frame that cannot be
+    /// handed to the socket within [`SEND_STALL_MS`] ends the session.
+    async fn write_loop(w: &mut TcpWriter<'_>, link: &'static TcpShared) -> End {
+        loop {
+            let frame = link.tx.receive().await;
+            let sent = with_timeout(Duration::from_millis(SEND_STALL_MS), async {
+                w.write_all(&encode_header(frame.len())).await?;
+                w.write_all(&frame).await
+            })
+            .await;
+            match sent {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return End::Closed,
+                Err(_) => return End::SendStalled,
+            }
+        }
+    }
+}

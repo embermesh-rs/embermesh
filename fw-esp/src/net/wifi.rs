@@ -1,13 +1,20 @@
-//! The WiFi station task.
+//! The WiFi station loop.
 //!
-//! It waits until the role has configured an SSID, joins with WPA2-PSK when a PSK is set and
+//! It waits until its credentials source has an SSID, joins with WPA2-PSK when a PSK is set and
 //! open otherwise, waits for the DHCP lease, and then marks the network ready. After a failed
 //! join it tries again in 10 s, after a drop in 5 s, as ZephCore's observer does. A new WiFi
-//! generation (the role changed the SSID or PSK) disconnects and joins again 200 ms later.
+//! generation (the settings changed) disconnects and joins again 200 ms later.
 //!
-//! The logs carry the SSID's length at most, never the PSK. The PSK passes through esp-radio's
-//! station configuration, a plain array without zeroize that this task cannot wipe (it sits in
-//! the task's state until the next join replaces it); the driver keeps its own copy as well.
+//! One loop serves two credential sources: the broker uplink's settings (`wifi_task`, the
+//! observer and the uplink images) and the companion's `wifi.ssid` / `wifi.pwd`, fixed at boot
+//! (`companion_wifi_task`, feature `companion-wifi`).
+//!
+//! The logs carry the SSID's length at most, never the SSID or the PSK. The PSK passes through
+//! esp-radio's station configuration, a plain array without zeroize that this task cannot wipe
+//! (it sits in the task's state until the next join replaces it); the driver keeps its own copy
+//! as well. The loop's own copy ([`StaSecret`]) is wiped as soon as the configuration is built.
+
+use zeroize::Zeroize;
 
 /// Wait after a failed join.
 pub const RETRY_AFTER_FAIL_MS: u64 = 10_000;
@@ -21,6 +28,86 @@ pub const DHCP_TIMEOUT_MS: u64 = 30_000;
 /// The part of a NUL-padded creds field before its first NUL (the whole field without one).
 pub fn field(f: &[u8]) -> &[u8] {
     f.iter().position(|&b| b == 0).map_or(f, |n| &f[..n])
+}
+
+/// The capacity of each [`StaSecret`] field: the uplink's SSID and PSK fields (64 bytes each)
+/// fit whole, so the driver, not this copy, decides what is too long.
+pub const SECRET_FIELD: usize = 64;
+
+/// The station's own copy of the SSID and PSK, NUL-padded. Wiped on drop and by
+/// [`Zeroize::zeroize`]; never logged (`Debug` shows the lengths only).
+pub struct StaSecret {
+    /// The network name (NUL-padded; no NUL when it fills the field).
+    pub ssid: [u8; SECRET_FIELD],
+    /// The passphrase or hex key; empty for an open network.
+    pub psk: [u8; SECRET_FIELD],
+}
+
+impl StaSecret {
+    /// Both fields empty.
+    pub const BLANK: Self = Self {
+        ssid: [0; SECRET_FIELD],
+        psk: [0; SECRET_FIELD],
+    };
+
+    /// Copies `ssid` and `psk`, each cut at its first NUL (a prefs field passes as it is). False,
+    /// with both fields left empty, when either does not fit [`SECRET_FIELD`].
+    pub fn set(&mut self, ssid: &[u8], psk: &[u8]) -> bool {
+        self.zeroize();
+        let (ssid, psk) = (field(ssid), field(psk));
+        if ssid.len() > SECRET_FIELD || psk.len() > SECRET_FIELD {
+            return false;
+        }
+        self.ssid[..ssid.len()].copy_from_slice(ssid);
+        self.psk[..psk.len()].copy_from_slice(psk);
+        true
+    }
+
+    /// The SSID, without its padding.
+    pub fn ssid(&self) -> &[u8] {
+        field(&self.ssid)
+    }
+
+    /// The PSK, without its padding (empty for an open network).
+    pub fn psk(&self) -> &[u8] {
+        field(&self.psk)
+    }
+
+    /// Whether an SSID is set.
+    pub fn is_set(&self) -> bool {
+        self.ssid[0] != 0
+    }
+}
+
+impl Zeroize for StaSecret {
+    fn zeroize(&mut self) {
+        self.ssid.zeroize();
+        self.psk.zeroize();
+    }
+}
+
+impl Drop for StaSecret {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl zeroize::ZeroizeOnDrop for StaSecret {}
+
+impl core::fmt::Debug for StaSecret {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StaSecret")
+            .field("ssid_len", &self.ssid().len())
+            .field("psk_len", &self.psk().len())
+            .finish()
+    }
+}
+
+/// Whether the companion starts its WiFi station this boot: `wifi.enabled` is on, an SSID is set
+/// (`ssid` is the NUL-padded prefs field), and this is not the OTA mode's boot (the hotspot has
+/// the WiFi then).
+pub fn companion_station_wanted(enabled: u8, ssid: &[u8], ota_mode: bool) -> bool {
+    enabled != 0 && !field(ssid).is_empty() && !ota_mode
 }
 
 /// How the station authenticates.
@@ -61,8 +148,10 @@ pub const fn pause_ms(p: Pause) -> u64 {
     }
 }
 
-#[cfg(target_os = "none")]
+#[cfg(all(target_os = "none", feature = "wifi-station"))]
 pub(crate) use hw::wifi_task;
+#[cfg(all(target_os = "none", feature = "companion-wifi"))]
+pub(crate) use hw::{companion_wifi_task, set_companion_creds};
 
 /// Bench feature `wifi-link-stats`: raised to log the link quality at once (the OTA timing
 /// probe does it on a socket read stall).
@@ -74,42 +163,53 @@ pub(crate) static PROBE_NOW: embassy_sync::signal::Signal<
 
 #[cfg(target_os = "none")]
 mod hw {
-    use em_app::uplink::UPLINK;
     use embassy_futures::select::{Either, select};
     use embassy_time::{Duration, Timer, with_timeout};
-    use embermesh::uplink::UplinkCommon;
     use esp_radio::wifi::sta::StationConfig;
     use esp_radio::wifi::{AuthenticationMethodConfig, Config, Password, Ssid, WifiController};
     use log::{info, warn};
     use zeroize::Zeroize;
 
-    use super::{Auth, DHCP_TIMEOUT_MS, Pause, auth_for, field, pause_ms};
-    use crate::net::{NetStack, set_link};
+    use super::{Auth, DHCP_TIMEOUT_MS, Pause, StaSecret, auth_for, pause_ms};
+    use crate::net::NetStack;
+
+    /// Where the station loop gets its SSID and PSK, and whom it tells about the link.
+    pub(crate) trait StaCreds {
+        /// The WiFi generation: a change makes the station leave and join again.
+        fn wifi_gen(&self) -> u32;
+        /// Completes on a possible change of the settings (it may wake spuriously).
+        async fn changed(&self);
+        /// Copies the SSID and PSK into `out` and returns the settings generation, 0 while
+        /// nothing is configured (then `out` is left empty).
+        fn snapshot(&self, out: &mut StaSecret) -> u32;
+        /// The link went up (a DHCP lease) or down.
+        fn on_link(&self, up: bool);
+    }
 
     /// Completes once the WiFi generation differs from `wgen`.
-    async fn gen_changed(wgen: u32) {
-        while UPLINK.wifi_gen() == wgen {
-            UPLINK.changed().await;
+    async fn gen_changed(creds: &impl StaCreds, wgen: u32) {
+        while creds.wifi_gen() == wgen {
+            creds.changed().await;
         }
     }
 
     /// Waits `p`'s pause, cut short by a configuration change.
-    async fn pause(p: Pause, wgen: u32) {
+    async fn pause(creds: &impl StaCreds, p: Pause, wgen: u32) {
         let _ = select(
             Timer::after(Duration::from_millis(pause_ms(p))),
-            gen_changed(wgen),
+            gen_changed(creds, wgen),
         )
         .await;
     }
 
-    /// Builds the station configuration from the shared settings; `None` while no SSID is set
-    /// or a field does not fit the driver.
-    fn station_config(creds: &UplinkCommon) -> Option<Config> {
-        let ssid = field(&creds.wifi_ssid);
+    /// Builds the station configuration from the credentials; `None` while no SSID is set or a
+    /// field does not fit the driver.
+    fn station_config(creds: &StaSecret) -> Option<Config> {
+        let ssid = creds.ssid();
         if ssid.is_empty() {
             return None;
         }
-        let psk = field(&creds.wifi_psk);
+        let psk = creds.psk();
         let auth = match auth_for(psk) {
             Auth::Open => AuthenticationMethodConfig::Open,
             Auth::Wpa2 => AuthenticationMethodConfig::Wpa2Personal(Password::try_from(psk).ok()?),
@@ -122,7 +222,7 @@ mod hw {
     }
 
     /// Bench feature `ota-ps-none`: no modem sleep while the upload page is open.
-    #[cfg(feature = "ota-ps-none")]
+    #[cfg(all(feature = "wifi-station", feature = "ota-ps-none"))]
     mod ota_ps {
         use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -132,7 +232,7 @@ mod hw {
         use esp_radio::wifi::{PowerSaveMode, WifiController, WifiError};
         use log::{info, warn};
 
-        use super::gen_changed;
+        use super::{StaCreds, gen_changed};
         use crate::net::ota_http::OTA;
 
         /// `PowerSaveMode::None` is in effect (the driver accepted it).
@@ -193,6 +293,7 @@ mod hw {
         /// be seen only at the next one (acceptable for a bench build).
         pub(super) async fn hold_link(
             ctl: &mut WifiController<'static>,
+            creds: &impl StaCreds,
             wgen: u32,
         ) -> Either<Result<DisconnectedInfo, WifiError>, ()> {
             loop {
@@ -200,7 +301,7 @@ mod hw {
                 let open = OTA.is_enabled();
                 match select3(
                     ctl.wait_for_disconnect_async(),
-                    gen_changed(wgen),
+                    gen_changed(creds, wgen),
                     wake(open),
                 )
                 .await
@@ -218,7 +319,7 @@ mod hw {
     }
 
     /// Bench feature `wifi-link-stats`: the link quality in the log.
-    #[cfg(feature = "wifi-link-stats")]
+    #[cfg(all(feature = "wifi-station", feature = "wifi-link-stats"))]
     mod stats {
         use embassy_futures::select::{Either, select};
         #[cfg(not(feature = "ota-ps-none"))]
@@ -232,7 +333,7 @@ mod hw {
         use log::info;
 
         #[cfg(not(feature = "ota-ps-none"))]
-        use super::gen_changed;
+        use super::{StaCreds, gen_changed};
         use crate::net::wifi::PROBE_NOW;
 
         /// The period of the plain log line.
@@ -272,64 +373,77 @@ mod hw {
         #[cfg(not(feature = "ota-ps-none"))]
         pub(super) async fn hold_link(
             ctl: &mut WifiController<'static>,
+            creds: &impl StaCreds,
             wgen: u32,
         ) -> Either<Result<DisconnectedInfo, WifiError>, ()> {
             loop {
-                let reason =
-                    match select3(ctl.wait_for_disconnect_async(), gen_changed(wgen), tick()).await
-                    {
-                        Either3::First(r) => return Either::First(r),
-                        Either3::Second(()) => return Either::Second(()),
-                        Either3::Third(r) => r,
-                    };
+                let reason = match select3(
+                    ctl.wait_for_disconnect_async(),
+                    gen_changed(creds, wgen),
+                    tick(),
+                )
+                .await
+                {
+                    Either3::First(r) => return Either::First(r),
+                    Either3::Second(()) => return Either::Second(()),
+                    Either3::Third(r) => r,
+                };
                 log_link(ctl, reason);
             }
         }
     }
 
-    /// The station: joins, holds the link, rejoins (see the module docs).
-    #[embassy_executor::task]
-    pub(crate) async fn wifi_task(mut ctl: WifiController<'static>, stack: NetStack) -> ! {
-        let mut cfg = UplinkCommon::BLANK;
+    /// The station: joins, holds the link, rejoins (see the module docs). Shared by the uplink
+    /// and the companion; `creds` decides where the settings come from.
+    async fn station_loop(
+        ctl: &mut WifiController<'static>,
+        stack: NetStack,
+        creds: &impl StaCreds,
+    ) -> ! {
         loop {
-            let wgen = UPLINK.wifi_gen();
-            let cfg_gen = UPLINK.snapshot_common(&mut cfg);
-            let station = if cfg_gen == 0 {
-                None
-            } else {
-                station_config(&cfg)
+            let wgen = creds.wifi_gen();
+            // The secret lives only in this block: wiped (on drop too) before any wait.
+            let (cfg_gen, station, ssid_len) = {
+                let mut secret = StaSecret::BLANK;
+                let cfg_gen = creds.snapshot(&mut secret);
+                let station = if cfg_gen == 0 {
+                    None
+                } else {
+                    station_config(&secret)
+                };
+                let ssid_len = secret.ssid().len();
+                secret.zeroize();
+                (cfg_gen, station, ssid_len)
             };
-            let ssid_len = field(&cfg.wifi_ssid).len();
-            cfg.zeroize();
             let Some(station) = station else {
                 // Not configured yet (or an SSID or PSK the driver cannot take): wait for a
                 // change.
                 if cfg_gen != 0 && ssid_len != 0 {
                     warn!("wifi: the stored SSID or PSK is not usable");
                 }
-                gen_changed(wgen).await;
+                gen_changed(creds, wgen).await;
                 continue;
             };
             if let Err(e) = ctl.set_config(&station) {
                 warn!("wifi: configuration refused: {e:?}");
-                pause(Pause::Failed, wgen).await;
+                pause(creds, Pause::Failed, wgen).await;
                 continue;
             }
             // A refused configuration stops the driver and the next one restarts it, which may
             // reset the power: set it again (harmless when the driver was not restarted).
-            crate::net::apply_max_tx_power(&mut ctl, false);
+            crate::net::apply_max_tx_power(ctl, false);
             info!("wifi: joining ({ssid_len}-byte SSID)");
-            let joined = match select(ctl.connect_async(), gen_changed(wgen)).await {
+            let joined = match select(ctl.connect_async(), gen_changed(creds, wgen)).await {
                 Either::First(r) => r,
                 Either::Second(()) => {
                     let _ = ctl.disconnect_async().await;
-                    pause(Pause::Changed, wgen).await;
+                    pause(creds, Pause::Changed, wgen).await;
                     continue;
                 }
             };
             if let Err(e) = joined {
                 warn!("wifi: join failed: {e:?}");
-                pause(Pause::Failed, wgen).await;
+                pause(creds, Pause::Failed, wgen).await;
                 continue;
             }
             info!("wifi: joined, waiting for DHCP");
@@ -338,7 +452,7 @@ mod hw {
                     Duration::from_millis(DHCP_TIMEOUT_MS),
                     stack.wait_config_up(),
                 ),
-                gen_changed(wgen),
+                gen_changed(creds, wgen),
             )
             .await;
             match leased {
@@ -346,13 +460,14 @@ mod hw {
                     if let Some(v4) = stack.config_v4() {
                         info!("wifi: address {}", v4.address);
                     }
-                    set_link(true);
+                    creds.on_link(true);
                     #[cfg(not(any(feature = "ota-ps-none", feature = "wifi-link-stats")))]
-                    let held = select(ctl.wait_for_disconnect_async(), gen_changed(wgen)).await;
+                    let held =
+                        select(ctl.wait_for_disconnect_async(), gen_changed(creds, wgen)).await;
                     #[cfg(all(feature = "wifi-link-stats", not(feature = "ota-ps-none")))]
-                    let held = stats::hold_link(&mut ctl, wgen).await;
+                    let held = stats::hold_link(ctl, creds, wgen).await;
                     #[cfg(feature = "ota-ps-none")]
-                    let held = ota_ps::hold_link(&mut ctl, wgen).await;
+                    let held = ota_ps::hold_link(ctl, creds, wgen).await;
                     let why = match held {
                         Either::First(r) => {
                             match r {
@@ -363,24 +478,114 @@ mod hw {
                         }
                         Either::Second(()) => Pause::Changed,
                     };
-                    set_link(false);
+                    creds.on_link(false);
                     if why == Pause::Changed {
                         info!("wifi: new configuration, rejoining");
                         let _ = ctl.disconnect_async().await;
                     }
-                    pause(why, wgen).await;
+                    pause(creds, why, wgen).await;
                 }
                 Either::First(Err(_)) => {
                     warn!("wifi: no DHCP lease in {} s", DHCP_TIMEOUT_MS / 1000);
                     let _ = ctl.disconnect_async().await;
-                    pause(Pause::Dropped, wgen).await;
+                    pause(creds, Pause::Dropped, wgen).await;
                 }
                 Either::Second(()) => {
                     let _ = ctl.disconnect_async().await;
-                    pause(Pause::Changed, wgen).await;
+                    pause(creds, Pause::Changed, wgen).await;
                 }
             }
         }
+    }
+
+    /// The broker uplink's settings (`em_app::uplink::UPLINK`), shared with the role; the link
+    /// state goes to the uplink as well ([`crate::net::set_link`]).
+    #[cfg(feature = "wifi-station")]
+    struct UplinkCreds;
+
+    #[cfg(feature = "wifi-station")]
+    impl StaCreds for UplinkCreds {
+        fn wifi_gen(&self) -> u32 {
+            em_app::uplink::UPLINK.wifi_gen()
+        }
+
+        async fn changed(&self) {
+            em_app::uplink::UPLINK.changed().await;
+        }
+
+        fn snapshot(&self, out: &mut StaSecret) -> u32 {
+            let mut common = embermesh::uplink::UplinkCommon::BLANK;
+            let cfg_gen = em_app::uplink::UPLINK.snapshot_common(&mut common);
+            // The fields are the size of the secret's: the copy is whole.
+            out.ssid = common.wifi_ssid;
+            out.psk = common.wifi_psk;
+            common.zeroize();
+            cfg_gen
+        }
+
+        fn on_link(&self, up: bool) {
+            crate::net::set_link(up);
+        }
+    }
+
+    /// The uplink's station (the observer and the uplink images).
+    #[cfg(feature = "wifi-station")]
+    #[embassy_executor::task]
+    pub(crate) async fn wifi_task(mut ctl: WifiController<'static>, stack: NetStack) -> ! {
+        station_loop(&mut ctl, stack, &UplinkCreds).await
+    }
+
+    /// The companion's SSID and PSK, copied from its prefs at boot by [`set_companion_creds`]
+    /// (`wifi.ssid` and `wifi.pwd` apply on reboot, as upstream). All zero until then.
+    #[cfg(feature = "companion-wifi")]
+    static COMPANION_CREDS: embassy_sync::blocking_mutex::Mutex<
+        embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+        core::cell::RefCell<StaSecret>,
+    > = embassy_sync::blocking_mutex::Mutex::new(core::cell::RefCell::new(StaSecret::BLANK));
+
+    /// Sets the companion station's SSID and PSK (each cut at its first NUL); false, with
+    /// nothing set, when either is too long. Call before [`companion_wifi_task`] runs.
+    #[cfg(feature = "companion-wifi")]
+    pub(crate) fn set_companion_creds(ssid: &[u8], psk: &[u8]) -> bool {
+        COMPANION_CREDS.lock(|c| c.borrow_mut().set(ssid, psk))
+    }
+
+    /// The companion's fixed settings: one generation, never changing during the run.
+    #[cfg(feature = "companion-wifi")]
+    struct CompanionCreds;
+
+    #[cfg(feature = "companion-wifi")]
+    impl StaCreds for CompanionCreds {
+        fn wifi_gen(&self) -> u32 {
+            1
+        }
+
+        async fn changed(&self) {
+            core::future::pending::<()>().await;
+        }
+
+        fn snapshot(&self, out: &mut StaSecret) -> u32 {
+            COMPANION_CREDS.lock(|c| {
+                let c = c.borrow();
+                out.ssid = c.ssid;
+                out.psk = c.psk;
+                u32::from(c.is_set())
+            })
+        }
+
+        fn on_link(&self, up: bool) {
+            crate::net::set_link_ready(up);
+        }
+    }
+
+    /// The companion's station (feature `companion-wifi`).
+    #[cfg(feature = "companion-wifi")]
+    #[embassy_executor::task]
+    pub(crate) async fn companion_wifi_task(
+        mut ctl: WifiController<'static>,
+        stack: NetStack,
+    ) -> ! {
+        station_loop(&mut ctl, stack, &CompanionCreds).await
     }
 }
 
@@ -402,6 +607,79 @@ mod tests {
         assert_eq!(auth_for(field(&[0u8; 64])), Auth::Open);
         assert_eq!(auth_for(b""), Auth::Open);
         assert_eq!(auth_for(b"12345678"), Auth::Wpa2);
+    }
+
+    #[test]
+    fn secret_set_trims_at_nul_and_reads_back() {
+        let mut s = StaSecret::BLANK;
+        assert!(!s.is_set());
+        assert!(s.set(b"lab\0junk", b"12345678\0\0"));
+        assert!(s.is_set());
+        assert_eq!(s.ssid(), b"lab");
+        assert_eq!(s.psk(), b"12345678");
+        // Nothing of the old values past the new ones.
+        assert!(s.set(b"x", b""));
+        assert_eq!(s.ssid(), b"x");
+        assert_eq!(s.psk(), b"");
+        assert!(s.ssid[1..].iter().chain(&s.psk).all(|&b| b == 0));
+    }
+
+    #[test]
+    fn secret_takes_whole_fields_and_refuses_longer() {
+        let mut s = StaSecret::BLANK;
+        // The companion's prefs fields (33 and 64 bytes) and the uplink's (64 and 64) fit whole,
+        // also without a terminating NUL.
+        assert!(s.set(&[b'a'; 33], &[b'k'; 64]));
+        assert_eq!((s.ssid().len(), s.psk().len()), (33, 64));
+        assert!(s.set(&[b's'; 64], &[0; 64]));
+        assert_eq!(s.ssid().len(), 64);
+        // One byte more: refused, and nothing is left behind.
+        assert!(!s.set(&[b's'; 65], b"pw"));
+        assert!(!s.is_set() && s.psk().is_empty());
+        assert!(!s.set(b"ok", &[b'k'; 65]));
+        assert!(s.ssid.iter().chain(&s.psk).all(|&b| b == 0));
+        // An empty SSID is accepted but not set.
+        assert!(s.set(b"", b"pw"));
+        assert!(!s.is_set());
+    }
+
+    #[test]
+    fn secret_is_wiped_by_zeroize() {
+        let mut s = StaSecret::BLANK;
+        assert!(s.set(b"net", b"passphrase"));
+        s.zeroize();
+        assert!(s.ssid.iter().chain(&s.psk).all(|&b| b == 0));
+    }
+
+    #[test]
+    fn secret_is_wiped_on_drop() {
+        // Drop runs `zeroize` (tested above); the marker trait says so to `zeroize` users.
+        fn wiped_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        wiped_on_drop::<StaSecret>();
+        assert!(core::mem::needs_drop::<StaSecret>());
+    }
+
+    #[test]
+    fn secret_debug_shows_lengths_only() {
+        let mut s = StaSecret::BLANK;
+        assert!(s.set(b"homenet", b"hunter22"));
+        let d = std::format!("{s:?}");
+        assert!(!d.contains("homenet") && !d.contains("hunter22"), "{d}");
+        assert!(d.contains("ssid_len: 7") && d.contains("psk_len: 8"), "{d}");
+    }
+
+    #[test]
+    fn companion_station_needs_enabled_ssid_and_no_ota_mode() {
+        let mut ssid = [0u8; 33];
+        // The shipped default: enabled, but no SSID yet.
+        assert!(!companion_station_wanted(1, &ssid, false));
+        ssid[..3].copy_from_slice(b"lab");
+        assert!(companion_station_wanted(1, &ssid, false));
+        // Any non-zero value is on, as `set wifi.enabled` stores it.
+        assert!(companion_station_wanted(7, &ssid, false));
+        assert!(!companion_station_wanted(0, &ssid, false));
+        assert!(!companion_station_wanted(1, &ssid, true));
+        assert!(!companion_station_wanted(1, &[], false));
     }
 
     #[test]

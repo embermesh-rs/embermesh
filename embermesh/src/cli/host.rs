@@ -826,4 +826,11 @@ pub trait CliHost {
     fn wifi_connected(&self) -> bool {
         false
     }
+    /// Companion WiFi: whether `get wifi.pwd` may answer. False for the app's CLI over TCP,
+    /// which has no authentication; the command then replies [`WIFI_PWD_REFUSED`].
+    ///
+    /// [`WIFI_PWD_REFUSED`]: crate::cli::WIFI_PWD_REFUSED
+    fn wifi_password_readable(&self) -> bool {
+        true
+    }
 }

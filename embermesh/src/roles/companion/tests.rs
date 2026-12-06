@@ -1363,6 +1363,86 @@ fn console_masks_the_wifi_password_echo_only() {
     assert_eq!(meshcore::txt::c_str(&n.role.prefs().wifi_pwd), b"hunter2");
 }
 
+/// Over TCP (an untrusted link) the key export and import answer `RESP_CODE_DISABLED`, as with
+/// the switches off, and change nothing; the same node over a trusted link still serves them.
+#[test]
+fn tcp_refuses_key_export_and_import() {
+    let mut n = wifi_node(27);
+    n.rig.link.trust = crate::link::LinkTrust::Untrusted;
+    assert_eq!(n.one(&[CMD_EXPORT_PRIVATE_KEY]), [RESP_CODE_DISABLED]);
+    let other = LocalIdentity::generate(&mut TestCrypto(XorShiftRng(28)));
+    let mut imp = vec![CMD_IMPORT_PRIVATE_KEY];
+    imp.extend_from_slice(&other.export()[..64]);
+    let before = n.pub_key();
+    assert_eq!(n.one(&imp), [RESP_CODE_DISABLED]);
+    // A short (invalid) import is refused the same way, before its arguments are looked at.
+    assert_eq!(n.one(&[CMD_IMPORT_PRIVATE_KEY, 1]), [RESP_CODE_DISABLED]);
+    assert_eq!(n.pub_key(), before);
+    // The app CLI's own key commands are gated the same way.
+    assert_eq!(&n.one(b"\x42get prv.key")[1..], b"??: prv.key");
+    let mut hex = std::string::String::new();
+    for b in &other.export()[..64] {
+        hex.push_str(&std::format!("{b:02x}"));
+    }
+    let mut f = b"\x42set prv.key ".to_vec();
+    f.extend_from_slice(hex.as_bytes());
+    let r = n.one(&f);
+    assert!(
+        r[1..].starts_with(b"unknown config: prv.key"),
+        "{:?}",
+        &r[1..]
+    );
+    assert_eq!(n.pub_key(), before);
+
+    // Back on a trusted link (USB or Bluetooth): served again.
+    n.rig.link.trust = crate::link::LinkTrust::Trusted;
+    let r = n.one(&[CMD_EXPORT_PRIVATE_KEY]);
+    assert_eq!(r[0], RESP_CODE_PRIVATE_KEY);
+    assert_eq!(r.len(), 1 + 64);
+}
+
+/// Over TCP the app's CLI refuses `get wifi.pwd`; `set wifi.pwd` and the other WiFi commands
+/// still work, and over a trusted link `get wifi.pwd` answers as upstream.
+#[test]
+fn tcp_refuses_get_wifi_pwd() {
+    let mut n = wifi_node(29);
+    assert_eq!(
+        &n.one(b"\x42set wifi.pwd hunter2")[1..],
+        b"> wifi.pwd updated (reboot to apply)"
+    );
+    n.rig.link.trust = crate::link::LinkTrust::Untrusted;
+    let r = n.one(b"\x42get wifi.pwd");
+    assert_eq!(&r[1..], crate::cli::WIFI_PWD_REFUSED.as_bytes());
+    assert!(!r.windows(7).any(|w| w == b"hunter2"));
+    // Leading spaces and a request tag reach the same command.
+    let r = n.one(b"\x42  01|get wifi.pwd");
+    assert!(!r.windows(7).any(|w| w == b"hunter2"), "{:?}", &r[1..]);
+    assert_eq!(
+        &n.one(b"\x42set wifi.pwd s3cret")[1..],
+        b"> wifi.pwd updated (reboot to apply)"
+    );
+    assert_eq!(&n.one(b"\x42get wifi.status")[1..], b"> disconnected");
+
+    n.rig.link.trust = crate::link::LinkTrust::Trusted;
+    assert_eq!(&n.one(b"\x42get wifi.pwd")[1..], b"> s3cret");
+    // The USB console is physical access: not gated.
+    n.rig.console.push_input(b"get wifi.pwd\r");
+    n.step();
+    assert!(n.rig.console.output_str().contains("> s3cret"));
+}
+
+/// The untrusted mark lasts for its frame only: a trusted frame handled in the same step after
+/// a TCP one is served.
+#[test]
+fn untrusted_mark_does_not_outlive_its_frame() {
+    let mut n = wifi_node(30);
+    n.rig.link.trust = crate::link::LinkTrust::Untrusted;
+    assert_eq!(n.one(&[CMD_EXPORT_PRIVATE_KEY]), [RESP_CODE_DISABLED]);
+    assert!(!n.role.rx_untrusted);
+    n.rig.link.trust = crate::link::LinkTrust::Trusted;
+    assert_eq!(n.one(&[CMD_EXPORT_PRIVATE_KEY])[0], RESP_CODE_PRIVATE_KEY);
+}
+
 /// ZephCore's companion USB text line is 128 bytes (`USB_TEXT_LINE_MAX`): 127 characters are
 /// kept, the rest dropped without echo.
 #[test]
@@ -2001,6 +2081,7 @@ fn cli_console_output_goes_to_the_console_only() {
             save: SaveMask::NONE,
             key_export: true,
             key_import: true,
+            wifi_pwd_readable: true,
             to_console,
             vc: &mut n.role.vc,
         };

@@ -8,7 +8,7 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use embassy_sync::channel::Channel;
-use embermesh::link::{CompanionLink, Frame, LinkBusy, LinkEvent};
+use embermesh::link::{CompanionLink, Frame, LinkBusy, LinkEvent, LinkTrust};
 use meshcore::consts::MAX_FRAME_SIZE;
 
 use crate::Cs;
@@ -219,6 +219,11 @@ impl CompanionLink for TcpLink {
 
     fn try_recv(&mut self) -> Option<Frame> {
         self.0.rx.try_receive().ok()
+    }
+
+    /// Every TCP frame is untrusted: the port has no authentication.
+    fn try_recv_with_trust(&mut self) -> Option<(Frame, LinkTrust)> {
+        self.try_recv().map(|f| (f, LinkTrust::Untrusted))
     }
 
     fn take_event(&mut self) -> Option<LinkEvent> {
@@ -569,5 +574,45 @@ mod tests {
         );
         assert_eq!(m.try_recv_tagged(), Some((fr(5), LinkKind::Tcp)));
         assert_eq!(TaggedLink::try_recv_tagged(&mut m), None);
+    }
+
+    #[test]
+    fn trust_marks_only_tcp_frames_untrusted_through_a_nested_multilink() {
+        let s = shared();
+        s.on_connect();
+        let mut m = MultiLink::new(MultiLink::new(Fake::default(), Fake::default()), TcpLink(s));
+        m.a.a.rx.push_back(fr(1));
+        m.a.b.rx.push_back(fr(2));
+        s.rx.try_send(fr(3)).unwrap();
+        s.rx.try_send(fr(4)).unwrap();
+        let mut got: Vec<(u8, LinkTrust)> = core::iter::from_fn(|| m.try_recv_with_trust())
+            .map(|(f, t)| (f[0], t))
+            .collect();
+        got.sort_by_key(|g| g.0);
+        assert_eq!(
+            got,
+            [
+                (1, LinkTrust::Trusted),
+                (2, LinkTrust::Trusted),
+                (3, LinkTrust::Untrusted),
+                (4, LinkTrust::Untrusted)
+            ]
+        );
+        // It consumes what `try_recv` would.
+        assert_eq!(m.try_recv(), None);
+        assert_eq!(TcpLink(s).try_recv_with_trust(), None);
+    }
+
+    #[test]
+    fn trust_receive_alternates_like_receive() {
+        let s = shared();
+        s.on_connect();
+        let mut m = MultiLink::new(Fake::default(), TcpLink(s));
+        m.a.rx.extend([fr(1), fr(2)]);
+        s.rx.try_send(fr(10)).unwrap();
+        let got: Vec<u8> = core::iter::from_fn(|| m.try_recv_with_trust())
+            .map(|(f, _)| f[0])
+            .collect();
+        assert_eq!(got, [1, 10, 2]);
     }
 }
