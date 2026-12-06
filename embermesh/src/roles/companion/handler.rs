@@ -458,6 +458,11 @@ pub struct CompanionHandler {
     /// The last message timestamp accepted from recent contacts, for the upgrade check.
     #[cfg(feature = "crypto-v2")]
     last_ts: LastTs,
+    /// `/crypto_pol` could not be read at boot. Until the user runs `set crypto reset`, the
+    /// table stays empty and is never saved (so the damaged file, which may hold `v2only`
+    /// entries, is not silently overwritten), and nothing is upgraded.
+    #[cfg(feature = "crypto-v2")]
+    pub(crate) crypto_damaged: bool,
 }
 
 impl fmt::Debug for CompanionHandler {
@@ -544,6 +549,8 @@ impl CompanionHandler {
             v2_pending: None,
             #[cfg(feature = "crypto-v2")]
             last_ts: LastTs::new(),
+            #[cfg(feature = "crypto-v2")]
+            crypto_damaged: false,
         }
     }
 
@@ -974,7 +981,7 @@ impl CompanionHandler {
         if clock_valid && rtc.abs_diff(ts) <= UPGRADE_WINDOW_S {
             self.last_ts.note(&key, ts);
         }
-        if pending && fresh {
+        if pending && fresh && !self.crypto_damaged {
             // False (no change) for a pinned contact or a full table.
             self.crypto.auto_upgrade(&key);
         }
@@ -1114,6 +1121,12 @@ impl ChatHandler for CompanionHandler {
     fn on_contact_overwrite(&mut self, _ctx: &mut ChatCtx<'_, '_>, pub_key: &[u8; PUB_KEY_SIZE]) {
         // `deleteBlobByKey` is a stub in ZephCore: the slot is reused by a later advert.
         self.overwrote = true;
+        // Its crypto policy goes with it, so the slot is free for another peer.
+        #[cfg(feature = "crypto-v2")]
+        self.crypto.remove(
+            super::crypto_pol::PeerKind::Contact,
+            &super::crypto_pol::contact_key(pub_key),
+        );
         let mut buf = [0u8; 1 + PUB_KEY_SIZE];
         buf[0] = PUSH_CODE_CONTACT_DELETED;
         buf[1..].copy_from_slice(pub_key);

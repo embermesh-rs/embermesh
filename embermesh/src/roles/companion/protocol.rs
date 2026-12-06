@@ -913,6 +913,12 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             let h = self.h();
             // `deleteBlobByKey` is a stub in ZephCore: the slot is reused by a later advert.
             h.mark_contacts_dirty(now, true);
+            // Its crypto policy goes with it, so the slot is free for another peer.
+            #[cfg(feature = "crypto-v2")]
+            h.crypto.remove(
+                super::crypto_pol::PeerKind::Contact,
+                &super::crypto_pol::contact_key(&k),
+            );
             h.ok();
         } else {
             self.h().err(ERR_CODE_NOT_FOUND);

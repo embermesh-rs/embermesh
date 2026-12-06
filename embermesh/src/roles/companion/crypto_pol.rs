@@ -22,6 +22,10 @@ use sha2::{Digest, Sha256};
 
 /// Most entries in the table (contacts and channels together).
 pub const CRYPTO_POL_MAX: usize = 32;
+/// Most entries automatic upgrades may hold. The rest of the table is kept for the user's own
+/// settings, so peers that speak v2 cannot crowd them out: an upgrade past this, or into a full
+/// table, evicts the oldest automatic entry, and so does a user setting into a full table.
+pub const CRYPTO_POL_AUTO_MAX: usize = 16;
 /// Key bytes kept per entry.
 pub const CRYPTO_POL_KEY: usize = 8;
 /// First four bytes of `/crypto_pol`.
@@ -69,6 +73,9 @@ pub enum Stored {
     V2Only = 2,
     /// Legacy, set by the user: never upgraded automatically.
     LegacyPinned = 3,
+    /// v2, set by an automatic upgrade (as [`V2`](Self::V2), but it may be evicted to make room:
+    /// see [`CRYPTO_POL_AUTO_MAX`]).
+    AutoV2 = 4,
 }
 
 impl Stored {
@@ -77,6 +84,7 @@ impl Stored {
             1 => Some(Self::V2),
             2 => Some(Self::V2Only),
             3 => Some(Self::LegacyPinned),
+            4 => Some(Self::AutoV2),
             _ => None,
         }
     }
@@ -84,7 +92,7 @@ impl Stored {
     /// The policy this entry applies.
     pub const fn policy(self) -> CryptoPolicy {
         match self {
-            Self::V2 => CryptoPolicy::V2,
+            Self::V2 | Self::AutoV2 => CryptoPolicy::V2,
             Self::V2Only => CryptoPolicy::V2Only,
             Self::LegacyPinned => CryptoPolicy::Legacy,
         }
@@ -189,6 +197,9 @@ impl CryptoPolTable {
             }
             (None, None) => {}
             (None, Some(s)) => {
+                if self.entries.is_full() && !self.evict_oldest_auto() {
+                    return Err(PolFull);
+                }
                 self.entries
                     .push(Entry {
                         kind,
@@ -202,25 +213,74 @@ impl CryptoPolTable {
         Ok(())
     }
 
-    /// Removes a peer's entry, if any (it is then legacy, not pinned).
-    pub fn remove(&mut self, kind: PeerKind, key: &[u8; CRYPTO_POL_KEY]) {
-        if let Some(i) = self.position(kind, key) {
-            self.entries.remove(i);
-            self.dirty = true;
+    /// Removes a peer's entry, if any (it is then legacy, not pinned). Returns whether there was
+    /// one.
+    pub fn remove(&mut self, kind: PeerKind, key: &[u8; CRYPTO_POL_KEY]) -> bool {
+        let Some(i) = self.position(kind, key) else {
+            return false;
+        };
+        self.entries.remove(i);
+        self.dirty = true;
+        true
+    }
+
+    /// Removes every entry of `kind` whose key starts with `prefix` (at least 4 bytes; bytes
+    /// past 8 are ignored). Returns whether any was removed.
+    pub fn remove_prefix(&mut self, kind: PeerKind, prefix: &[u8]) -> bool {
+        if prefix.len() < 4 {
+            return false;
+        }
+        let p = &prefix[..prefix.len().min(CRYPTO_POL_KEY)];
+        let before = self.entries.len();
+        self.entries
+            .retain(|e| e.kind != kind || !e.key.starts_with(p));
+        let removed = self.entries.len() != before;
+        self.dirty |= removed;
+        removed
+    }
+
+    /// Empties the table (every peer legacy) and marks it for saving.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.dirty = true;
+    }
+
+    fn autos(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.stored == Stored::AutoV2)
+            .count()
+    }
+
+    /// Drops the oldest automatic entry; false when there is none.
+    fn evict_oldest_auto(&mut self) -> bool {
+        match self.entries.iter().position(|e| e.stored == Stored::AutoV2) {
+            Some(i) => {
+                self.entries.remove(i);
+                true
+            }
+            None => false,
         }
     }
 
-    /// Upgrades a legacy contact to v2 after a verified, fresh v2 message from it. Only a
-    /// contact without an entry moves: a pinned or already-v2 contact does not, and with the
-    /// table full nothing changes. Returns whether it moved.
+    /// Upgrades a legacy contact to v2 after a verified, fresh v2 message from it, as a
+    /// [`Stored::AutoV2`] entry. Only a contact without an entry moves: a pinned or already-v2
+    /// contact does not. With [`CRYPTO_POL_AUTO_MAX`] automatic entries, or a full table, the
+    /// oldest automatic entry is evicted first; a table full of the user's own entries takes no
+    /// upgrade. Returns whether it moved.
     pub fn auto_upgrade(&mut self, key: &[u8; CRYPTO_POL_KEY]) -> bool {
         if self.position(PeerKind::Contact, key).is_some() {
+            return false;
+        }
+        if (self.autos() >= CRYPTO_POL_AUTO_MAX || self.entries.is_full())
+            && !self.evict_oldest_auto()
+        {
             return false;
         }
         let e = Entry {
             kind: PeerKind::Contact,
             key: *key,
-            stored: Stored::V2,
+            stored: Stored::AutoV2,
         };
         if self.entries.push(e).is_err() {
             return false;
@@ -285,7 +345,9 @@ impl CryptoPolTable {
                 return false;
             };
             // Legacy-pinned means nothing for a channel; such a file was not written by us.
-            if kind == PeerKind::Channel && stored == Stored::LegacyPinned {
+            // Pins and automatic upgrades are for contacts only; such a file was not written by us.
+            if kind == PeerKind::Channel && matches!(stored, Stored::LegacyPinned | Stored::AutoV2)
+            {
                 return false;
             }
             let mut key = [0u8; CRYPTO_POL_KEY];
@@ -411,8 +473,12 @@ mod tests {
         let mut t = CryptoPolTable::new();
         assert!(t.auto_upgrade(&A));
         assert!(t.take_dirty());
-        assert_eq!(t.stored(PeerKind::Contact, &A), Some(Stored::V2));
+        assert_eq!(t.stored(PeerKind::Contact, &A), Some(Stored::AutoV2));
+        assert_eq!(t.get(PeerKind::Contact, &A), CryptoPolicy::V2);
         assert!(!t.auto_upgrade(&A), "already v2");
+        // The user's own v2 makes it a user entry.
+        t.set(PeerKind::Contact, &A, CryptoPolicy::V2).unwrap();
+        assert_eq!(t.stored(PeerKind::Contact, &A), Some(Stored::V2));
         t.set(PeerKind::Contact, &B, CryptoPolicy::Legacy).unwrap();
         t.take_dirty();
         assert!(!t.auto_upgrade(&B), "pinned");
@@ -445,6 +511,74 @@ mod tests {
         t.set(PeerKind::Contact, &[3; 8], CryptoPolicy::V2Only)
             .unwrap();
         assert_eq!(t.get(PeerKind::Contact, &[3; 8]), CryptoPolicy::V2Only);
+    }
+
+    #[test]
+    fn automatic_upgrades_use_at_most_their_share() {
+        let mut t = CryptoPolTable::new();
+        // Outsiders speaking v2: only CRYPTO_POL_AUTO_MAX entries, the oldest evicted.
+        for i in 0..40u8 {
+            assert!(t.auto_upgrade(&[i; 8]));
+        }
+        let autos: std::vec::Vec<u8> = t.entries().iter().map(|e| e.key[0]).collect();
+        assert_eq!(autos.len(), CRYPTO_POL_AUTO_MAX);
+        assert_eq!(
+            autos[0],
+            40 - CRYPTO_POL_AUTO_MAX as u8,
+            "oldest evicted first"
+        );
+        // The user's entries still fit: the other half is theirs, and past it they evict
+        // automatic entries.
+        for i in 0..CRYPTO_POL_MAX as u8 {
+            t.set(PeerKind::Channel, &[i; 8], CryptoPolicy::V2Only)
+                .unwrap();
+        }
+        assert_eq!(t.entries().len(), CRYPTO_POL_MAX);
+        assert!(t.entries().iter().all(|e| e.stored == Stored::V2Only));
+        // A table full of user entries takes no upgrade and no further user entry.
+        assert!(!t.auto_upgrade(&[0xEE; 8]));
+        assert_eq!(
+            t.set(PeerKind::Contact, &[0xEE; 8], CryptoPolicy::V2),
+            Err(PolFull)
+        );
+        // An upgrade into a full table with automatic entries evicts the oldest of them.
+        let mut t = CryptoPolTable::new();
+        for i in 0..(CRYPTO_POL_MAX - 2) as u8 {
+            t.set(PeerKind::Channel, &[i; 8], CryptoPolicy::V2).unwrap();
+        }
+        assert!(t.auto_upgrade(&[0xA0; 8]) && t.auto_upgrade(&[0xA1; 8]));
+        assert!(t.auto_upgrade(&[0xA2; 8]));
+        assert_eq!(t.stored(PeerKind::Contact, &[0xA0; 8]), None);
+        assert_eq!(
+            t.stored(PeerKind::Contact, &[0xA2; 8]),
+            Some(Stored::AutoV2)
+        );
+    }
+
+    #[test]
+    fn remove_by_prefix_and_clear() {
+        let mut t = CryptoPolTable::new();
+        t.set(
+            PeerKind::Contact,
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            CryptoPolicy::V2,
+        )
+        .unwrap();
+        t.set(
+            PeerKind::Channel,
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            CryptoPolicy::V2,
+        )
+        .unwrap();
+        t.take_dirty();
+        assert!(!t.remove_prefix(PeerKind::Contact, &[1, 2, 3]), "too short");
+        assert!(!t.remove_prefix(PeerKind::Contact, &[1, 2, 3, 5]));
+        assert!(!t.take_dirty());
+        assert!(t.remove_prefix(PeerKind::Contact, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 9]));
+        assert!(t.take_dirty());
+        assert_eq!(t.entries().len(), 1, "the channel stays");
+        t.clear();
+        assert!(t.take_dirty() && t.entries().is_empty());
     }
 
     #[test]
@@ -510,7 +644,7 @@ mod tests {
         dup.extend_from_slice(&good[5..15]);
         let mut too_long = good.to_vec();
         too_long.push(0);
-        let cases: [&[u8]; 15] = [
+        let cases: [&[u8]; 16] = [
             &edit(0, b'X'),
             &edit(3, b'2'),
             &edit(4, 33),
@@ -518,8 +652,9 @@ mod tests {
             &edit(4, 0),
             &edit(5, 2),  // unknown kind
             &edit(14, 0), // policy 0 (legacy is implied, never stored)
-            &edit(14, 4), // unknown policy
+            &edit(14, 5), // unknown policy
             &edit(24, 3), // a pinned channel
+            &edit(24, 4), // an automatically upgraded channel
             &dup,         // the same peer twice
             &too_long,
             &good[..n - 1],

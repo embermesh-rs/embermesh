@@ -21,11 +21,17 @@ use meshcore::radio::Radio;
 
 use super::crypto_pol::{PeerKind, PolFull, channel_key, contact_key};
 use super::find::FIND_KEY_PREFIX;
-use super::{CliReply, CliSource, CompanionRole, Pick, cli_line, find_arg, split_tag};
+use super::{CliReply, CliSource, CompanionRole, Pick, cli_line, find_arg, hex_prefix, split_tag};
 use crate::cli::{self, LOCAL_REPLY_MAX};
 
 /// The reply to a policy argument that is none of the three.
 const BAD_POLICY: &str = "Error: policy is legacy, v2 or v2only";
+/// `get crypto` while the file is damaged.
+const DAMAGED: &str = "> damaged file: set crypto reset starts empty";
+/// Any `set crypto*` but `reset` while the file is damaged.
+const DAMAGED_SET: &str = "Error: policy file damaged, set crypto reset first";
+/// `clear` for a peer without an entry.
+const NOT_LISTED: &str = "Error: not in list";
 /// The reply to `v2` or `v2only` for a repeater, room server or sensor.
 const NOT_CHAT: &str = "Error: not a chat contact";
 /// The reply when no channel has that name or index.
@@ -56,6 +62,19 @@ fn policy_reply(p: CryptoPolicy) -> &'static str {
     }
 }
 
+/// Writes `tag` and `text` into `reply`; true (the line was handled).
+fn crypto_reply(reply: &mut CliReply, tag: &str, text: &str) -> bool {
+    let _ = reply.0.push_str(tag);
+    let _ = reply.0.push_str(text);
+    true
+}
+
+/// `<peer> clear`: the peer.
+fn strip_clear(arg: &str) -> Option<&str> {
+    let (peer, w) = arg.rsplit_once(' ')?;
+    (w == "clear").then(|| peer.trim_end())
+}
+
 /// Splits `<peer> <policy>` at the last space (a contact or channel name can hold spaces).
 fn split_policy(arg: &str) -> Option<(&str, CryptoPolicy)> {
     let (peer, p) = arg.rsplit_once(' ')?;
@@ -80,17 +99,33 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             CliSource::App => meshcore::consts::MAX_FRAME_SIZE - 1,
             _ => LOCAL_REPLY_MAX,
         };
+        let damaged = self.h().crypto_damaged;
         let text = if cmd == "get crypto" {
             let r = &mut reply.0;
             let _ = r.push_str(tag);
-            self.crypto_write_all(r, cap);
+            if damaged {
+                let _ = r.push_str(DAMAGED);
+            } else {
+                self.crypto_write_all(r, cap);
+            }
             return true;
+        } else if cmd == "set crypto reset" {
+            // Every entry goes; a damaged file is replaced by an empty one at the next save.
+            let h = self.h();
+            h.crypto.clear();
+            h.crypto_damaged = false;
+            "OK"
+        } else if damaged && (cmd.starts_with("set crypto ") || cmd.starts_with("set crypto.ch ")) {
+            DAMAGED_SET
         } else if let Some(arg) = find_arg(cmd, "get crypto.ch") {
             match self.crypto_channel(arg) {
                 Ok(k) => policy_reply(self.h().crypto.get(PeerKind::Channel, &k)),
                 Err(e) => e,
             }
         } else if let Some(arg) = find_arg(cmd, "set crypto.ch") {
+            if let Some(ch) = strip_clear(arg) {
+                return crypto_reply(reply, tag, self.crypto_clear_channel(ch));
+            }
             match split_policy(arg) {
                 None => BAD_POLICY,
                 Some((ch, p)) => match self.crypto_channel(ch) {
@@ -109,6 +144,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 p => p.error(),
             }
         } else if let Some(arg) = find_arg(cmd, "set crypto") {
+            if let Some(who) = strip_clear(arg) {
+                return crypto_reply(reply, tag, self.crypto_clear_contact(who));
+            }
             match split_policy(arg) {
                 None => BAD_POLICY,
                 Some((name, p)) => match self.find_pick(name) {
@@ -128,9 +166,47 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         } else {
             return false;
         };
-        let _ = reply.0.push_str(tag);
-        let _ = reply.0.push_str(text);
-        true
+        crypto_reply(reply, tag, text)
+    }
+
+    /// `set crypto <contact|hex> clear`: drops the contact's entry (it is then legacy, not
+    /// pinned). A hex key prefix (8 to 64 digits) that names no contact drops the entries whose
+    /// key starts with it, so an entry whose contact was deleted can still go.
+    fn crypto_clear_contact(&mut self, who: &str) -> &'static str {
+        match self.find_pick(who) {
+            Pick::One(k) => {
+                self.h().crypto.remove(PeerKind::Contact, &contact_key(&k));
+                return "OK";
+            }
+            Pick::Ambiguous => return Pick::Ambiguous.error(),
+            Pick::NotFound => {}
+        }
+        match hex_prefix(who) {
+            Some(p) if self.h().crypto.remove_prefix(PeerKind::Contact, &p) => "OK",
+            _ => NOT_LISTED,
+        }
+    }
+
+    /// `set crypto.ch <channel|#hex> clear`: drops a channel's entry; `#` and the 16 hex digits
+    /// `get crypto` shows drop an entry whose channel was deleted.
+    fn crypto_clear_channel(&mut self, ch: &str) -> &'static str {
+        if let Ok(k) = self.crypto_channel(ch) {
+            self.h().crypto.remove(PeerKind::Channel, &k);
+            return "OK";
+        }
+        let hex = ch.strip_prefix('#').unwrap_or(ch);
+        match hex_prefix(hex) {
+            Some(p) if p.len() == 8 => {
+                let mut k = [0u8; 8];
+                k.copy_from_slice(&p);
+                if self.h().crypto.remove(PeerKind::Channel, &k) {
+                    "OK"
+                } else {
+                    NOT_LISTED
+                }
+            }
+            _ => NO_CHANNEL,
+        }
     }
 
     /// Whether the live contact with this key is a chat contact (not a server or sensor).

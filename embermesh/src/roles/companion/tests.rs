@@ -4706,8 +4706,205 @@ mod crypto_v2 {
         );
         m.rig.link.connect();
         m.step();
-        assert_eq!(cli(&mut m, "get crypto"), "> none");
+        assert_eq!(
+            cli(&mut m, "get crypto"),
+            "> damaged file: set crypto reset starts empty"
+        );
         assert_eq!(cli(&mut m, "get crypto pal"), "> legacy");
+    }
+
+    #[test]
+    fn a_remote_cli_reply_uses_the_contacts_envelope() {
+        let (mut a, mut b) = pair();
+        // B lets A run CLI commands (flag 0x10), and talks to A only in v2.
+        let r = b.one(&key_cmd(CMD_GET_CONTACT_BY_KEY, &a.pub_key()));
+        let mut upd = r.clone();
+        upd[0] = CMD_ADD_UPDATE_CONTACT;
+        upd[34] = 0x10;
+        assert_eq!(b.one(&upd), [RESP_CODE_OK]);
+        set_policy(&mut b, &a.pub_key(), "v2only");
+        set_policy(&mut a, &b.pub_key(), "v2");
+        a.one(&send_txt(&b.pub_key(), 3, 0, b"ver"));
+        let cmd = capture(&mut a, 500);
+        assert_eq!(text_envs(&cmd), [Envelope::V2Siv]);
+        deliver(&mut b, &cmd);
+        let reply = capture(&mut b, 3000);
+        let envs = text_envs(&reply);
+        assert!(!envs.is_empty(), "a reply was sent");
+        assert!(envs.iter().all(|&e| e == Envelope::V2Siv), "{envs:?}");
+        deliver(&mut a, &reply);
+        a.step();
+        let m = inbox(&mut a);
+        assert_eq!(m.len(), 1);
+        assert!(
+            ContactMsg::decode(&m[0])
+                .expect("cli reply")
+                .data
+                .starts_with(b"v1.18.2-zephcore")
+        );
+    }
+
+    #[test]
+    fn deleting_a_contact_frees_its_entry_and_clear_drops_one() {
+        let (mut a, b) = pair();
+        let bk = b.pub_key();
+        set_policy(&mut a, &bk, "v2only");
+        assert_eq!(a.one(&key_cmd(CMD_REMOVE_CONTACT, &bk)), [RESP_CODE_OK]);
+        assert_eq!(cli(&mut a, "get crypto"), "> none");
+
+        // An entry whose contact is gone (an older file, say) is dropped by its hex prefix.
+        let gone = some_key(4242);
+        a.role
+            .h()
+            .crypto
+            .set(PeerKind::Contact, &contact_key(&gone), CryptoPolicy::V2)
+            .expect("room");
+        let hex = hex8(&gone);
+        assert_eq!(cli(&mut a, &std::format!("set crypto {hex} clear")), "OK");
+        assert_eq!(
+            cli(&mut a, &std::format!("set crypto {hex} clear")),
+            "Error: not in list"
+        );
+        assert_eq!(cli(&mut a, "set crypto ABCD clear"), "Error: not in list");
+        // A live contact: `clear` removes even a pin (it is then plain legacy again).
+        let ak = a.pub_key();
+        let mut b = b;
+        set_policy(&mut b, &ak, "legacy");
+        assert_eq!(
+            cli(&mut b, &std::format!("set crypto {} clear", hex8(&ak))),
+            "OK"
+        );
+        assert_eq!(
+            b.role
+                .h()
+                .crypto
+                .stored(PeerKind::Contact, &contact_key(&ak)),
+            None
+        );
+        // Channels: by name, and by the key `get crypto` shows once the channel is gone.
+        assert_eq!(cli(&mut a, "set crypto.ch Public v2"), "OK");
+        assert_eq!(cli(&mut a, "set crypto.ch Public clear"), "OK");
+        assert_eq!(cli(&mut a, "get crypto"), "> none");
+        a.role
+            .h()
+            .crypto
+            .set(PeerKind::Channel, &[0x5A; 8], CryptoPolicy::V2Only)
+            .expect("room");
+        assert_eq!(cli(&mut a, "get crypto"), "> #5A5A5A5A5A5A5A5A=v2only");
+        assert_eq!(cli(&mut a, "set crypto.ch #5A5A5A5A5A5A5A5A clear"), "OK");
+        assert_eq!(
+            cli(&mut a, "set crypto.ch #5A5A5A5A5A5A5A5A clear"),
+            "Error: not in list"
+        );
+        assert_eq!(
+            cli(&mut a, "set crypto.ch nosuch clear"),
+            "Error: channel not found"
+        );
+    }
+
+    #[test]
+    fn automatic_upgrades_leave_room_for_the_users_entries() {
+        let (mut a, mut b) = pair();
+        // B's table holds only automatic upgrades from strangers.
+        for i in 0..CRYPTO_POL_MAX as u8 {
+            b.role.h().crypto.auto_upgrade(&[i; 8]);
+        }
+        assert_eq!(
+            b.role.h().crypto.entries().len(),
+            super::super::crypto_pol::CRYPTO_POL_AUTO_MAX
+        );
+        // A real contact's upgrade still lands (the oldest automatic entry goes) ...
+        set_policy(&mut a, &b.pub_key(), "v2");
+        let sent = dm(&mut a, &b, T0_RTC, b"hi");
+        deliver(&mut b, &sent);
+        b.step();
+        assert_eq!(policy_of(&mut b, &a.pub_key()), "> v2");
+        assert_eq!(b.role.h().crypto.stored(PeerKind::Contact, &[0; 8]), None);
+        // ... and so does every setting of the user's.
+        for i in 0..CRYPTO_POL_MAX as u8 {
+            b.role
+                .h()
+                .crypto
+                .set(PeerKind::Channel, &[i; 8], CryptoPolicy::V2)
+                .expect("the user's half is free");
+        }
+    }
+
+    #[test]
+    fn a_damaged_file_is_kept_until_the_user_resets() {
+        let mut n = Node::new(66);
+        let k = some_key(901);
+        assert_eq!(n.one(&contact_bytes(k, b"pal", None)), [RESP_CODE_OK]);
+        n.drain();
+        block_on(n.role.save(SaveMask::CONTACTS, &mut n.store)).expect("save");
+        let mut store = core::mem::take(&mut n.store);
+        let bad: &[u8] = b"EMC1\x01damaged!";
+        block_on(crate::storage::Storage::write_atomic(
+            &mut store,
+            crate::datastore::paths::COMPANION_CRYPTO_POL,
+            &mut crate::storage::SliceSource::new(bad),
+        ))
+        .expect("write");
+        let mut m = Node::boot_on(66, store, 0).0;
+        m.rig.link.connect();
+        m.step();
+        assert_eq!(
+            cli(&mut m, "get crypto"),
+            "> damaged file: set crypto reset starts empty"
+        );
+        for line in [
+            "set crypto pal v2",
+            "set crypto.ch 0 v2only",
+            "set crypto pal clear",
+        ] {
+            assert_eq!(
+                cli(&mut m, line),
+                "Error: policy file damaged, set crypto reset first",
+                "{line}"
+            );
+        }
+        assert_eq!(cli(&mut m, "get crypto pal"), "> legacy");
+        // A save asked for anyway leaves the file alone.
+        block_on(m.role.save(SaveMask::CRYPTO, &mut m.store)).expect("save");
+        assert_eq!(
+            m.store.get(crate::datastore::paths::COMPANION_CRYPTO_POL),
+            Some(bad)
+        );
+        // The user starts over: an empty table, saved.
+        assert!(m.rig.link.push_rx(b"\x42set crypto reset"));
+        assert!(m.step().save.contains(SaveMask::CRYPTO));
+        block_on(m.role.save(SaveMask::CRYPTO, &mut m.store)).expect("save");
+        assert_eq!(
+            m.store.get(crate::datastore::paths::COMPANION_CRYPTO_POL),
+            Some(&b"EMC1\0"[..])
+        );
+        assert_eq!(cli(&mut m, "get crypto"), "> none");
+        assert_eq!(cli(&mut m, "set crypto pal v2"), "OK");
+    }
+
+    #[test]
+    fn damaged_packet_recovery_skips_v2only_peers() {
+        use super::super::dmg::{DMG_ALL_MAX_KEYS, DmgKeys, DmgTarget};
+        let (mut a, b) = pair();
+        let bk = b.pub_key();
+        let lists = |a: &mut Node| {
+            a.role.with_dmg(|_, keys| {
+                let mut dm = heapless::Vec::<DmgTarget, DMG_ALL_MAX_KEYS>::new();
+                let mut ch = heapless::Vec::<DmgTarget, DMG_ALL_MAX_KEYS>::new();
+                keys.candidates(false, None, &mut ch);
+                // Last: a hash-matched list lets the secret be computed.
+                keys.candidates(true, Some(bk[0]), &mut dm);
+                let mut s = [0u8; 32];
+                let read = keys.secret(DmgTarget::Contact(contact_key(&bk)), &mut s);
+                (dm.len(), ch.len(), read)
+            })
+        };
+        assert_eq!(lists(&mut a), (1, 1, true));
+        set_policy(&mut a, &bk, "v2");
+        assert_eq!(lists(&mut a), (1, 1, true), "v2 still accepts v1");
+        set_policy(&mut a, &bk, "v2only");
+        assert_eq!(cli(&mut a, "set crypto.ch Public v2only"), "OK");
+        assert_eq!(lists(&mut a), (0, 0, false));
     }
 
     #[test]
