@@ -283,9 +283,14 @@ wifi = ["wifi-station", "tls-min"]
 # CMake and libclang too). A TLS 1.2 client with SNI, ECDHE-ECDSA and ECDHE-RSA with AES-GCM,
 # SHA-256 and SHA-384, P-256 and P-384, X.509/PEM parsing and RSA/ECDSA certificate checks.
 # Against the prebuilt `tls` profile (about 245 KiB smaller) it drops all but four cipher suites
-# (ECDHE-ECDSA and ECDHE-RSA with AES-128/256-GCM), TLS 1.3, and RSA-PSS, SHA-1 and P-521
-# certificate chains. mbedtls-rs itself always adds the TLS 1.3 and server code, HKDF, CTR-DRBG,
-# entropy and base64. Not for an image by itself: use `wifi`.
+# (ECDHE-ECDSA and ECDHE-RSA with AES-128/256-GCM), TLS 1.3, and P-521 certificate chains.
+# mbedtls-rs itself always adds the TLS 1.3 and server code, HKDF, CTR-DRBG, entropy and base64.
+# Not for an image by itself: use `wifi`.
+#
+# SHA-1 and RSA-PSS (`alg-sha1`, `alg-rsa-pss`) are only for certificates: MbedTLS parses the
+# broker's chain even when it does not check it (`mqtt.tls 1`), and without them a chain signed
+# with SHA-1 or RSA-PSS fails to parse (no session in either mode). No suite or TLS signature
+# algorithm uses them: the ClientHello stays the same.
 tls-min = [
     "mbedtls-rs/use-gcc",
     "mbedtls-rs/tls-client",
@@ -300,6 +305,8 @@ tls-min = [
     "mbedtls-rs/alg-gcm",
     "mbedtls-rs/alg-sha256",
     "mbedtls-rs/alg-sha512",
+    "mbedtls-rs/alg-sha1",
+    "mbedtls-rs/alg-rsa-pss",
     "mbedtls-rs/alg-ecdsa",
     "mbedtls-rs/alg-ecdh",
     "mbedtls-rs/alg-ecp",

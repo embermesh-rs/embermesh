@@ -450,8 +450,10 @@ const ESP_OTA_TARGET: u32 = 830;
 /// 1133 to 1112 KiB with opt-level "z" for most crates: measured 1106 to 1109 KiB. Lowered from
 /// 1112 to 1094 KiB without the OTA hotspot (the images update over their station): measured 1087
 /// to 1090 KiB. Lowered from 1094 to 1085 KiB with the WARN log level (`warn-logs`): measured
-/// 1078 to 1081 KiB.
-const ESP_UPLINK_TARGET: u32 = 1085;
+/// 1078 to 1081 KiB. Raised from 1085 to 1096 KiB for SHA-1 and RSA-PSS certificates in MbedTLS
+/// (`alg-sha1`, `alg-rsa-pss`; without them a broker chain signed with either does not even parse,
+/// in either TLS mode): measured 1090 to 1093 KiB.
+const ESP_UPLINK_TARGET: u32 = 1096;
 /// Warn target (KiB) of the ESP32-S3 sensor and KISS modem (no WiFi): 291 to 414 KiB, the OTA
 /// boot check and confirmation (linked into every image) included. Lowered from 436 to 418 KiB
 /// with opt-level "z" for most crates (the sensor was 421 KiB). The KISS modem builds with the
@@ -464,8 +466,10 @@ const ESP_TARGET: u32 = 418;
 /// WebSocket client and the signed auth tokens; the role static is all zero and in `.bss`. The WiFi
 /// driver blobs, the TCP/IP stack and MbedTLS dominate them. ZephCore ships no XIAO ESP32-S3
 /// observer. Lowered from 1008 to 994 KiB with opt-level "z" for most crates: measured 990 KiB.
-/// Lowered from 994 to 986 KiB with the WARN log level (`warn-logs`): measured 982 KiB.
-const ESP_OBSERVER_TARGET: u32 = 986;
+/// Lowered from 994 to 986 KiB with the WARN log level (`warn-logs`): measured 982 KiB. Raised
+/// from 986 to 997 KiB for SHA-1 and RSA-PSS certificates in MbedTLS (as the uplink images):
+/// measured 993 KiB.
+const ESP_OBSERVER_TARGET: u32 = 997;
 /// Whether the observer images go into the release assets. They passed the hardware tests and a
 /// 24 h soak (the XIAO one; the RAK3112 observer stays dev and test only).
 const OBSERVER_RELEASED: bool = true;
