@@ -44,7 +44,8 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   in `xtask/src/table.rs`), the RAK3112 one is dev and test only; about 1.2 MB), and the bridge repeaters
   `repeater-bridge-rs232` (XIAO nRF52840, RAK3401, XIAO ESP32-S3, RAK3112; feature `rs232-bridge`)
   and `repeater-bridge-espnow` (ESP32-S3 boards; feature `espnow-bridge`), the same node role as
-  `repeater`, built but not released (`BRIDGE_RELEASED` in `xtask/src/table.rs`); `bringup` and
+  `repeater`, released on the XIAO nRF52840, RAK3401 and XIAO ESP32-S3 (`BRIDGE_RELEASED` in
+  `xtask/src/table.rs`); the RAK3112 ones are dev and test only; `bringup` and
   `p256-selftest` are debug-only and never shipped.
 - Output goes to `fw-nrf/out/` (ESP32-S3: `fw-esp/out/`). Details: `docs/building.md`,
   `docs/flashing.md`.

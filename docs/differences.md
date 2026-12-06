@@ -225,7 +225,7 @@ Worth knowing, the same as in ZephCore:
 
 The observer (ESP32-S3 only; setup in [observer.md](observer.md)) is compatible with ZephCore's
 observer: the same topics, JSON and credentials file (`/repeater/obs_creds`). A node moves between
-the two in place. It is not released yet. Deliberate differences:
+the two in place. It is released for the XIAO ESP32-S3 (the RAK3112 one is dev and test only). Deliberate differences:
 
 1. **The node name is JSON-escaped** in `origin`: `"`, `\`, control bytes, and bytes that are not
    UTF-8 (as `\u00XX`). ZephCore copies it raw and can publish invalid JSON. Other text is copied
@@ -541,7 +541,6 @@ you move a node.
 | ESP32-S3: companion on RAK3112, light sleep, battery reading | Not yet |
 | Observer role (WiFi, MQTT) | ESP32-S3 only; released for the XIAO ESP32-S3 (RAK3112 test only). See [Observer](#observer). `uplink.*` commands: not available |
 | Over-the-air updates | See [Over-the-air updates](#over-the-air-updates). Not on the ESP32-S3 sensor and KISS modem or the nRF54L15: `start ota` replies `Err: no OTA in this build - flash over USB` |
-| Bridges (ESP-NOW, RS232) | Separate repeater images, built but not released yet; see [Repeater bridges](#repeater-bridges) and [bridges.md](bridges.md). The other images have no `bridge.*` commands |
 | Companion WiFi | Not on any current board |
 | Companion UI tags, device-UI queued messages | Not ported. ZephCore uses them only on boards with a joystick or keyboard, and EmberMesh has none |
 | LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests, a 24 h soak and the PRAM licence review pass. Other LR2021 boards and other chip families (LR1110, SX127x, STM32WL): not supported |
