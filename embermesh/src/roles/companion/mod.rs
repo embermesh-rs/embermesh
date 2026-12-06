@@ -19,6 +19,7 @@
 
 mod blobs;
 mod cli_host;
+pub mod dmg;
 mod find;
 mod handler;
 mod protocol;
