@@ -671,11 +671,14 @@ Each contact and channel has a policy:
 
 | Command | Reply |
 |---|---|
-| `get crypto` | `> none`, or `> <peer>=<policy>,...` for every stored entry. A channel shows as `#<name>`; a key that is no contact or channel any more as 16 hex digits. A long list is cut with `...` |
+| `get crypto` | `> none`, or `> <peer>=<policy>,...` for every stored entry. A channel shows as `#<name>`; a key that is no contact or channel any more as 16 hex digits (a channel as `#` and 16 hex digits). A long list is cut with `...`. While the file is damaged: `> damaged file: set crypto reset starts empty` |
 | `get crypto <contact>` | `> legacy`, `> v2` or `> v2only` |
 | `set crypto <contact> legacy\|v2\|v2only` | `OK`, or `Error: contact not found`, `Error: ambiguous name`, `Error: not a chat contact`, `Error: list full`, `Error: policy is legacy, v2 or v2only` |
 | `get crypto.ch <channel name\|index>` | `> legacy`, `> v2` or `> v2only` |
 | `set crypto.ch <channel name\|index> legacy\|v2\|v2only` | `OK`, or `Error: channel not found`, `Error: ambiguous name`, `Error: list full`, `Error: policy is legacy, v2 or v2only` |
+| `set crypto <contact\|hex> clear` | `OK`, or `Error: not in list`, `Error: ambiguous name`. Drops the entry (the contact is then legacy, not pinned). A hex key prefix (8 to 64 digits) that names no contact drops the entries starting with it |
+| `set crypto.ch <channel name\|index\|#hex> clear` | `OK`, or `Error: not in list`, `Error: channel not found`. `#` and the 16 hex digits `get crypto` shows drop the entry of a deleted channel |
+| `set crypto reset` | `OK`. Empties the table (every peer legacy) and saves it. The only way out of a damaged file |
 
 - A contact is named as for `set find.allow`: its exact name, or a hex prefix of its key (8 to
   64 digits). A channel by its exact name, else by its index.
@@ -689,9 +692,14 @@ Each contact and channel has a policy:
   (stamped within 5 minutes of this node's valid clock, and newer than its last message). A
   channel never changes by itself. Nothing ever moves a policy down: if a contact goes back to v1
   firmware, set it to `legacy`.
-- The table holds 32 entries (contacts and channels) and is saved in `/crypto_pol`. If the file
-  is damaged it loads empty, every peer is legacy, and the boot says so on the console and
-  through the v-contact.
+- The table holds 32 entries (contacts and channels). Automatic upgrades take at most 16 of them:
+  a new one evicts the oldest automatic entry, and so does a setting of yours when the table is
+  full. Deleting a contact removes its entry.
+- The table is saved in `/crypto_pol`. If the file is damaged it loads empty, every peer is legacy
+  (a `v2only` peer accepts v1 again), and the boot says so on the console and through the
+  v-contact. The damaged file is not overwritten: every `set crypto` but `set crypto reset` replies
+  `Error: policy file damaged, set crypto reset first`, and nothing is upgraded, until you run
+  `set crypto reset`.
 
 ## Observer
 

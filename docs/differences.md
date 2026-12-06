@@ -625,26 +625,40 @@ image you download answers as before; nothing below exists in it. Usage:
     signed) whose timestamp is within 5 minutes of a valid clock and newer than the last message
     accepted from that contact. The check runs after the message has been verified and
     delivered, never on the bare packet, so a recorded or reflected old v2 packet upgrades no one.
-    A node without a valid clock never upgrades; set the policy by hand.
+    A node without a valid clock never upgrades; set the policy by hand. The record of the last
+    accepted timestamps is kept in RAM only: after a reboot, a recorded authentic v2 text replayed
+    while its timestamp is still within 5 minutes of the clock can upgrade its sender. That is
+    accepted: the peer has spoken v2.
   - **never upgrades a channel**. A channel accepts v2 under `legacy`, but stays `legacy` until you
     set it, so one v2 member cannot switch a shared channel and cut off the v1 members.
   - keeps a contact you set to `legacy` **pinned**: it is never upgraded again automatically.
   - **never downgrades**. If an upgraded contact goes back to v1 firmware, your messages to it fail
     silently until you run `set crypto <contact> legacy`.
-  - with the table full (32 entries), nothing upgrades.
+  - lets automatic upgrades hold at most 16 of the 32 entries: past that, or in a full table, an
+    upgrade evicts the oldest automatic one, so peers that speak v2 cannot crowd out what you set.
+    A setting of yours into a full table also evicts the oldest automatic entry; a table full of
+    your own settings takes no upgrade.
 - **`/crypto_pol`.** The table is its own file (magic `EMC1`, up to 32 entries of a kind byte, an
   8-byte key and the policy; 325 bytes), written atomically and retried until it lands. A contact
   is keyed by its public key prefix, a channel by `SHA-256("emc-pol" ‖ secret)[..8]`. A file that
-  is damaged or cannot be read loads as an empty table (every peer legacy) and is reported on the
-  console and through the v-contact at boot. ZephCore and the release images ignore the file.
+  is damaged or cannot be read loads as an empty table and is reported on the console and through
+  the v-contact at boot. **This is a downgrade:** until you act, every peer is legacy, so a
+  `v2only` contact or channel accepts v1 again and nothing is sent in v2. The damaged file is
+  kept (no upgrade and no setting is saved over it) until `set crypto reset` starts an empty
+  table. Deleting a contact, or a full contact table overwriting it, removes its entry. ZephCore
+  and the release images ignore the file.
 - **Only the companion, and only chat contacts.** Repeaters, room servers and sensors have no
   policy: they send v1 and refuse v2, as FluxCore's do. So the companion never seals v2 to a
   repeater, room server or sensor contact (logins included), whatever `/crypto_pol` holds, never
   upgrades one, and refuses `set crypto <contact> v2|v2only` for one (`Error: not a chat
-  contact`). Anonymous requests to the companion itself are accepted as v1 only. Damaged-packet recovery skips v2 frames. The app is not told which scheme a
-  message used.
-- **Commands.** `get crypto`, `get/set crypto <contact>`, `get/set crypto.ch <channel>`, on the
-  console and in the app's CLI, never from a remote contact.
+  contact`). Anonymous requests to the companion itself are accepted as v1 only.
+- **Everything to a contact follows its policy,** remote CLI and find-me replies included; a reply
+  too long for v2 is dropped, never sent in v1. Damaged-packet recovery skips v2 frames and never
+  uses the key of a `v2only` contact or channel (it repairs v1 frames, which those refuse). The
+  app is not told which scheme a message used.
+- **Commands.** `get crypto`, `get/set crypto <contact>`, `get/set crypto.ch <channel>`,
+  `set crypto ... clear`, `set crypto reset`, on the console and in the app's CLI, never from a
+  remote contact.
 
 ## Not available
 

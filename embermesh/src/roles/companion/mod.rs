@@ -42,7 +42,6 @@ use meshcore::chat::{ChannelDetails, ChatCtx, ChatMesh, ContactInfo, MAX_ANON_CO
 use meshcore::companion::PUSH_CODE_CONTACTS_FULL;
 use meshcore::consts::PRV_KEY_SIZE;
 use meshcore::dispatcher::Wake;
-use meshcore::envelope::Envelope;
 use meshcore::identity::{GroupChannel, Identity, LocalIdentity};
 use meshcore::mesh::Mesh;
 use meshcore::radio::Radio;
@@ -293,7 +292,7 @@ pub const FIND_TS_WINDOW_S: u32 = 300;
 /// The boot report of a `/crypto_pol` that could not be read or parsed (console and v-contact).
 #[cfg(feature = "crypto-v2")]
 pub const CRYPTO_POL_DAMAGED: &str =
-    "Crypto policy file damaged: every contact and channel is legacy\r\n";
+    "Crypto policy file damaged: every contact and channel is legacy until set crypto reset\r\n";
 
 /// Attempts at a usable key before giving up (ZephCore gives up after 100).
 const IDENTITY_ATTEMPTS: u32 = 100;
@@ -684,17 +683,20 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             temp[..4].copy_from_slice(&ts.to_le_bytes());
             temp[4] = TXT_TYPE_CLI_DATA << 2;
             temp[5..5 + n].copy_from_slice(&reply[..n]);
+            use meshcore::chat::ChatHandler;
+            // The contact's envelope, as for every other message to it. A reply too long for
+            // it is dropped, never sent in a weaker one.
+            let env = h.contact_envelope(&contact);
             let Some(pkt) = c.mesh().create_datagram(
                 PAYLOAD_TYPE_TXT_MSG,
                 &contact.id,
                 secret.as_bytes(),
                 &temp[..5 + n],
-                Envelope::V1,
+                env,
             ) else {
                 return;
             };
             if contact.out_path_len == OUT_PATH_UNKNOWN {
-                use meshcore::chat::ChatHandler;
                 h.send_flood_scoped_contact(c.mesh(), &contact, pkt, CLI_REPLY_DELAY_MS);
             } else {
                 c.mesh().send_direct(
@@ -1461,11 +1463,13 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> BootInPlace<S>
             self.h().dirty_crypto = None;
             self.h().v2_pending = None;
             let mut buf = [0u8; CRYPTO_POL_FILE_MAX + 1];
-            match store.load_crypto_pol(&mut buf).await {
+            let damaged = match store.load_crypto_pol(&mut buf).await {
                 Ok(0) => false,
                 Ok(n) => !self.h().crypto.load_file(&buf[..n]),
                 Err(_) => true,
-            }
+            };
+            self.h().crypto_damaged = damaged;
+            damaged
         };
         if added_public {
             // First boot: persist the default channel now, as ZephCore does.
@@ -1915,7 +1919,7 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> Persist<S> for Compa
             note(SaveMask::FIND, r);
         }
         #[cfg(feature = "crypto-v2")]
-        if mask.contains(SaveMask::CRYPTO) {
+        if mask.contains(SaveMask::CRYPTO) && !self.zc.inner().handler().crypto_damaged {
             let mut buf = [0u8; crypto_pol::CRYPTO_POL_FILE_MAX];
             let n = self.zc.inner().handler().crypto.encode_file(&mut buf);
             let r = store.save_crypto_pol(&buf[..n]).await;

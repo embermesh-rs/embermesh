@@ -49,6 +49,10 @@ pub(super) struct ChatKeys<'a> {
     /// computed (as the mesh would for an intact frame). Under `dmg.all` only cached secrets are
     /// listed or read: no X25519 runs.
     compute: bool,
+    /// Peers on `v2only` (experimental `crypto-v2`): recovery repairs v1 frames, which they
+    /// refuse, so their keys are never offered.
+    #[cfg(feature = "crypto-v2")]
+    skip: Vec<DmgTarget, { super::crypto_pol::CRYPTO_POL_MAX }>,
 }
 
 impl<'a> ChatKeys<'a> {
@@ -57,8 +61,60 @@ impl<'a> ChatKeys<'a> {
             tables,
             self_id,
             compute: false,
+            #[cfg(feature = "crypto-v2")]
+            skip: Vec::new(),
         }
     }
+
+    /// Whether `t` is a peer recovery must leave alone.
+    fn skipped(&self, t: DmgTarget) -> bool {
+        #[cfg(feature = "crypto-v2")]
+        if self.skip.contains(&t) {
+            return true;
+        }
+        let _ = t;
+        false
+    }
+}
+
+/// The `v2only` peers as recovery targets: chat contacts by key prefix, channels by slot.
+#[cfg(feature = "crypto-v2")]
+fn v2only_targets(
+    entries: &[super::crypto_pol::Entry],
+    tables: &mut ChatTables<'_>,
+) -> Vec<DmgTarget, { super::crypto_pol::CRYPTO_POL_MAX }> {
+    use super::crypto_pol::{PeerKind, Stored, channel_key};
+    use meshcore::advert::ADV_TYPE_CHAT;
+    let mut out = Vec::new();
+    let v2only = |k: PeerKind| {
+        entries
+            .iter()
+            .filter(move |e| e.kind == k && e.stored == Stored::V2Only)
+    };
+    for e in v2only(PeerKind::Contact) {
+        // Only a chat contact has a policy (a server is always legacy).
+        let chat = tables
+            .contacts()
+            .iter()
+            .any(|c| c.id.pub_key.starts_with(&e.key) && c.adv_type == ADV_TYPE_CHAT);
+        if chat {
+            let _ = out.push(DmgTarget::Contact(e.key));
+        }
+    }
+    if v2only(PeerKind::Channel).next().is_some() {
+        for (i, d) in tables.channels().iter().enumerate() {
+            if d.is_empty_slot() {
+                continue;
+            }
+            let k = channel_key(&d.channel.secret);
+            if v2only(PeerKind::Channel).any(|e| e.key == k)
+                && let Ok(i) = u8::try_from(i)
+            {
+                let _ = out.push(DmgTarget::Channel(i));
+            }
+        }
+    }
+    out
 }
 
 /// Whether channel slot `d` may receive recovered text: named exactly `Damaged`, with a key
@@ -99,6 +155,9 @@ impl DmgKeys for ChatKeys<'_> {
                 }
                 let mut p = [0u8; 8];
                 p.copy_from_slice(&c.id.pub_key[..8]);
+                if self.skipped(DmgTarget::Contact(p)) {
+                    continue;
+                }
                 if out.push(DmgTarget::Contact(p)).is_err() {
                     break;
                 }
@@ -109,6 +168,9 @@ impl DmgKeys for ChatKeys<'_> {
                     continue;
                 }
                 let Ok(i) = u8::try_from(i) else { break };
+                if self.skipped(DmgTarget::Channel(i)) {
+                    continue;
+                }
                 if out.push(DmgTarget::Channel(i)).is_err() {
                     break;
                 }
@@ -117,6 +179,9 @@ impl DmgKeys for ChatKeys<'_> {
     }
 
     fn secret(&mut self, t: DmgTarget, out: &mut [u8; 32]) -> bool {
+        if self.skipped(t) {
+            return false;
+        }
         match t {
             DmgTarget::Contact(p) => {
                 let Some(i) = self.tables.contact_index(&p, p.len()) else {
@@ -258,9 +323,26 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
     }
 
     /// Runs `f` with the engine and the keys.
-    fn with_dmg<T>(&mut self, f: impl FnOnce(&mut Dmg, &mut ChatKeys<'_>) -> T) -> T {
+    pub(super) fn with_dmg<T>(&mut self, f: impl FnOnce(&mut Dmg, &mut ChatKeys<'_>) -> T) -> T {
         let self_id = self.mesh.self_id();
+        #[cfg(feature = "crypto-v2")]
+        let skip = {
+            let entries: Vec<_, { super::crypto_pol::CRYPTO_POL_MAX }> = self
+                .zc
+                .inner()
+                .handler()
+                .crypto
+                .entries()
+                .iter()
+                .copied()
+                .collect();
+            v2only_targets(&entries, &mut self.zc.inner_mut().tables())
+        };
         let mut keys = ChatKeys::new(self.zc.inner_mut().tables(), self_id);
+        #[cfg(feature = "crypto-v2")]
+        {
+            keys.skip = skip;
+        }
         f(&mut self.dmg, &mut keys)
     }
 
