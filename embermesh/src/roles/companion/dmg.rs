@@ -74,10 +74,15 @@ const TEXT_OFS: usize = 5;
 const FLAG_ON: u8 = 1;
 const FLAG_ALL: u8 = 2;
 const RATE_WINDOW_MS: u32 = 60_000;
-/// 2024-01-01T00:00:00Z: a clock at or after this is taken as set.
+/// 2024-01-01T00:00:00Z: a clock at or after this is taken as set. Before the clock is set no
+/// frame is read, since no timestamp could then be told from a replay.
 const EPOCH_2024: u32 = 1_704_067_200;
-/// 2100-01-01T00:00:00Z.
-const EPOCH_2100: u32 = 4_102_444_800;
+/// Repair chunks allowed per [`REPAIR_WINDOW_MS`], over all held messages: caps the CPU an
+/// attacker can make the node spend (the full search of one block is 33 chunks).
+const REPAIR_CHUNKS_PER_WINDOW: u8 = 5;
+const REPAIR_WINDOW_MS: u32 = 1_000;
+/// Contacts whose last intact message timestamp is remembered (to refuse older damaged DMs).
+const LAST_TS: usize = 8;
 const TS_PAST_S: u32 = 24 * 3600;
 const TS_FUTURE_S: u32 = 3600;
 /// Widest spread of 2-byte lead bytes (0xC2 aside) in one text block.
@@ -128,11 +133,16 @@ pub trait DmgKeys {
     fn secret(&mut self, t: DmgTarget, out: &mut [u8; 32]) -> bool;
     /// Writes `@Alice` or `#public`; `false` if the target is gone.
     fn label(&self, t: DmgTarget, out: &mut dyn fmt::Write) -> bool;
-    /// Index of the channel named `Damaged`, if the user created one.
+    /// Index of the channel named exactly `Damaged`, if the user created one with a private
+    /// secret. Must be `None` for a hashtag channel (`#damaged`) or the public channel, whose
+    /// keys others hold: recovered text would otherwise be readable on air if relayed. Without
+    /// it, results are counted and logged only and no repair runs.
     fn damaged_channel(&self) -> Option<u8>;
 }
 
 /// A recovered message, to be queued as a channel message in the `Damaged` channel.
+///
+/// The text is zeroized on drop, so fields cannot be moved out: borrow `text` instead.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DmgDelivery {
     /// The `Damaged` channel's index.
@@ -143,6 +153,12 @@ pub struct DmgDelivery {
     pub snr_q4: i8,
     /// `dmg @Alice: text` or `dmg+ #public: Bob: text`, valid UTF-8.
     pub text: Vec<u8, DMG_TEXT_MAX>,
+}
+
+impl Drop for DmgDelivery {
+    fn drop(&mut self) {
+        self.text.zeroize();
+    }
 }
 
 impl fmt::Debug for DmgDelivery {
@@ -275,13 +291,17 @@ impl Entry {
         }
         let new = good & !self.good & full_mask(n);
         if new != 0 {
+            let bad_before = self.single_bad();
             for (i, (src, dst)) in blocks(ct).zip(self.ct.as_chunks_mut::<BLK>().0).enumerate() {
                 if new & bit(i) != 0 {
                     dst.copy_from_slice(src);
                 }
             }
             self.good |= new;
-            self.repair = 0;
+            // The search restarts only for another block; a search under way keeps its place.
+            if self.single_bad() != bad_before {
+                self.repair = 0;
+            }
         }
         true
     }
@@ -335,6 +355,22 @@ impl FromEntry {
     };
 }
 
+/// The newest timestamp of an intact plain DM from a contact.
+#[derive(Clone, Copy, Debug)]
+struct LastTs {
+    used: bool,
+    prefix: [u8; 8],
+    ts: u32,
+}
+
+impl LastTs {
+    const BLANK: Self = Self {
+        used: false,
+        prefix: [0; 8],
+        ts: 0,
+    };
+}
+
 /// A delivery rendered early (a full table evicted its oldest message during `ingest`).
 #[derive(Clone)]
 struct Ready {
@@ -369,12 +405,18 @@ pub struct Dmg {
     log_next: u8,
     rate_count: u8,
     rate_start_ms: u32,
+    /// `damaged_channel()` was `None` at the last ingest or step: no repair runs.
+    no_chan: bool,
+    repair_used: u8,
+    last_next: u8,
+    repair_start_ms: u32,
     from_unknown: u32,
     stats: DmgStats,
     seen: [u64; DMG_SEEN],
     pending: [Entry; DMG_PENDING],
     log: [LogEntry; DMG_LOG],
     from: [FromEntry; DMG_FROM],
+    last: [LastTs; LAST_TS],
     ready: Ready,
 }
 
@@ -455,12 +497,17 @@ impl Dmg {
             log_next: 0,
             rate_count: 0,
             rate_start_ms: 0,
+            no_chan: false,
+            repair_used: 0,
+            last_next: 0,
+            repair_start_ms: 0,
             from_unknown: 0,
             stats: DmgStats::ZERO,
             seen: [0; DMG_SEEN],
             pending: [Entry::BLANK; DMG_PENDING],
             log: [LogEntry::BLANK; DMG_LOG],
             from: [FromEntry::BLANK; DMG_FROM],
+            last: [LastTs::BLANK; LAST_TS],
             ready: Ready::BLANK,
         }
     }
@@ -490,9 +537,12 @@ impl Dmg {
 
     /// Takes one damaged frame. Does nothing while off.
     ///
-    /// `now_ms` is the monotonic clock, `rtc_now` the wall clock in Unix seconds (used for the
-    /// timestamp window). If every slot is held, the oldest message is rendered now and
-    /// returned by the next [`step`](Self::step).
+    /// `now_ms` is the monotonic clock, `rtc_now` the wall clock in Unix seconds. Block 0's
+    /// timestamp must lie in `[rtc_now - 24 h, rtc_now + 1 h]`; while the clock is not set
+    /// (before 2024) every frame is refused and counted as `?`, since a replay of anything
+    /// ever recorded would otherwise pass. A DM at or before the newest intact message from
+    /// that contact ([`note_intact`](Self::note_intact)) is hidden. If every slot is held, the
+    /// oldest message is rendered now and returned by the next [`step`](Self::step).
     pub fn ingest(
         &mut self,
         frame: &[u8],
@@ -505,6 +555,11 @@ impl Dmg {
             return;
         }
         self.stats.crc = self.stats.crc.saturating_add(1);
+        self.no_chan = keys.damaged_channel().is_none();
+        if rtc_now < EPOCH_2024 {
+            self.from_unknown = self.from_unknown.saturating_add(1);
+            return;
+        }
         let Some(f) = Frame::parse(frame, self.all(), keys) else {
             self.from_unknown = self.from_unknown.saturating_add(1);
             return;
@@ -540,7 +595,11 @@ impl Dmg {
         };
         self.stats.read = self.stats.read.saturating_add(1);
         self.count_from(t);
-        if self.seen.contains(&key) {
+        let older = match t {
+            DmgTarget::Contact(p) => self.last_ts(&p).is_some_and(|last| ts <= last),
+            DmgTarget::Channel(_) => false,
+        };
+        if older || self.seen.contains(&key) {
             self.stats.hidden = self.stats.hidden.saturating_add(1);
             return;
         }
@@ -578,10 +637,15 @@ impl Dmg {
     }
 
     /// Notes a message that arrived intact, so damaged copies of it are hidden. `txt_type` is
-    /// 0 for group text; `text` is the text as delivered (for a channel, `Bob: hi`).
+    /// 0 for group text; `text` is the text as delivered (for a channel, `Bob: hi`). For a
+    /// plain DM the timestamp is also remembered: damaged DMs from that contact at or before
+    /// it are refused (a recorded frame replayed).
     pub fn note_intact(&mut self, t: DmgTarget, ts: u32, txt_type: u8, text: &[u8]) {
         if !self.on() {
             return;
+        }
+        if let (DmgTarget::Contact(p), TXT_TYPE_PLAIN) = (t, txt_type) {
+            self.note_last_ts(p, ts);
         }
         let key = seen_key(t, ts, txt_type, text);
         for e in self.pending.iter_mut().filter(|e| e.used && e.key == key) {
@@ -612,9 +676,13 @@ impl Dmg {
             self.ready.clear();
             return Some(d);
         }
+        self.no_chan = keys.damaged_channel().is_none();
         if let Some(i) = self.pending.iter().position(Entry::needs_mac) {
             self.check_mac(i, keys);
-        } else if let Some(i) = self.pending.iter().position(Entry::needs_repair) {
+        } else if !self.no_chan
+            && let Some(i) = self.pending.iter().position(Entry::needs_repair)
+            && self.take_repair_budget(now_ms)
+        {
             self.repair_chunk(i, keys);
         }
         while let Some(i) = self
@@ -628,21 +696,28 @@ impl Dmg {
         None
     }
 
-    /// When [`step`](Self::step) next has work: `now_ms` if it has some now, else the end of
-    /// the earliest hold; `None` when nothing is held.
+    /// When [`step`](Self::step) next has work: `now_ms` if it has some now, else the earlier
+    /// of the next repair budget and the end of the earliest hold; `None` when nothing is held.
     pub fn next_due_ms(&self, now_ms: u32) -> Option<u32> {
         if !self.on() {
             return None;
         }
-        if self.ready.used
-            || self
-                .pending
-                .iter()
-                .any(|e| e.needs_mac() || e.needs_repair())
-        {
+        if self.ready.used || self.pending.iter().any(Entry::needs_mac) {
             return Some(now_ms);
         }
-        self.oldest().map(|i| self.pending[i].due_ms())
+        let hold = self.oldest().map(|i| self.pending[i].due_ms());
+        if self.no_chan || !self.pending.iter().any(Entry::needs_repair) {
+            return hold;
+        }
+        let budget = if self.repair_budget_spent(now_ms) {
+            self.repair_start_ms.wrapping_add(REPAIR_WINDOW_MS)
+        } else {
+            now_ms
+        };
+        Some(match hold {
+            Some(h) if (h.wrapping_sub(budget) as i32) < 0 => h,
+            _ => budget,
+        })
     }
 
     /// Clears the counters, the log, the source counts, held messages and the seen ring. The
@@ -763,6 +838,47 @@ impl Dmg {
             }
         }
         best
+    }
+
+    fn repair_budget_spent(&self, now_ms: u32) -> bool {
+        self.repair_used >= REPAIR_CHUNKS_PER_WINDOW
+            && now_ms.wrapping_sub(self.repair_start_ms) < REPAIR_WINDOW_MS
+    }
+
+    /// Takes one repair chunk from the budget; `false` if it is spent for this window.
+    fn take_repair_budget(&mut self, now_ms: u32) -> bool {
+        if self.repair_used == 0 || now_ms.wrapping_sub(self.repair_start_ms) >= REPAIR_WINDOW_MS {
+            self.repair_start_ms = now_ms;
+            self.repair_used = 0;
+        }
+        if self.repair_used >= REPAIR_CHUNKS_PER_WINDOW {
+            return false;
+        }
+        self.repair_used += 1;
+        true
+    }
+
+    fn last_ts(&self, prefix: &[u8; 8]) -> Option<u32> {
+        self.last
+            .iter()
+            .find(|l| l.used && l.prefix == *prefix)
+            .map(|l| l.ts)
+    }
+
+    /// Remembers the newest intact DM timestamp per contact; the oldest-written slot goes
+    /// when the table is full.
+    fn note_last_ts(&mut self, prefix: [u8; 8], ts: u32) {
+        if let Some(l) = self.last.iter_mut().find(|l| l.used && l.prefix == prefix) {
+            l.ts = l.ts.max(ts);
+            return;
+        }
+        let i = usize::from(self.last_next) % LAST_TS;
+        self.last[i] = LastTs {
+            used: true,
+            prefix,
+            ts,
+        };
+        self.last_next = ((i + 1) % LAST_TS) as u8;
     }
 
     fn remember(&mut self, key: u64) {
@@ -939,6 +1055,7 @@ impl Dmg {
         r.timestamp = d.timestamp;
         r.len = d.text.len() as u8; // at most DMG_TEXT_MAX = 180
         r.text[..d.text.len()].copy_from_slice(&d.text);
+        // `d` is dropped here, which zeroizes its text.
     }
 
     fn rate_ok(&mut self, now_ms: u32) -> bool {
@@ -1053,12 +1170,11 @@ fn block0_ok(b: &[u8; 16], last: bool, dm: bool, rtc_now: u32) -> Option<u32> {
     ok.then_some(ts)
 }
 
+/// The window around a set clock; never true while the clock is not set.
 fn ts_ok(ts: u32, rtc_now: u32) -> bool {
-    if rtc_now >= EPOCH_2024 {
-        ts >= rtc_now.saturating_sub(TS_PAST_S) && ts <= rtc_now.saturating_add(TS_FUTURE_S)
-    } else {
-        (EPOCH_2024..EPOCH_2100).contains(&ts)
-    }
+    rtc_now >= EPOCH_2024
+        && ts >= rtc_now.saturating_sub(TS_PAST_S)
+        && ts <= rtc_now.saturating_add(TS_FUTURE_S)
 }
 
 /// Bit `i` set when ciphertext block `i` (1 and up) decrypts to text.
@@ -1080,13 +1196,13 @@ fn good_mask(dec: &BlockDecryptor, ct: &[u8], dm: bool) -> u16 {
 /// `ts(4) | txt_type << 2 | text[..11]` (zero-padded, cut at the first NUL), with the
 /// timestamp in the low half. The attempt bits are left out, so retries share a key.
 fn seen_key(t: DmgTarget, ts: u32, txt_type: u8, text: &[u8]) -> u64 {
-    let mut b0 = [0u8; BLK];
+    let mut b0 = Zeroizing::new([0u8; BLK]);
     b0[..4].copy_from_slice(&ts.to_le_bytes());
     b0[4] = txt_type.wrapping_shl(2);
     let text = meshcore::txt::c_str(text);
     let n = text.len().min(BLK - TEXT_OFS);
     b0[TEXT_OFS..TEXT_OFS + n].copy_from_slice(&text[..n]);
-    let h = fnv1a(t.fnv(0x811C_9DC5), &b0);
+    let h = fnv1a(t.fnv(0x811C_9DC5), &b0[..]);
     (u64::from(h) << 32) | u64::from(ts)
 }
 
@@ -1129,30 +1245,31 @@ fn render(e: &Entry, chan: u8, keys: &mut dyn DmgKeys) -> Option<DmgDelivery> {
         raw.get_mut(rn..end)?.copy_from_slice(part);
         rn = end;
     }
-    let mut text = Vec::<u8, DMG_TEXT_MAX>::new();
+    // Built in place, so an early return drops (and zeroizes) the partial text.
+    let mut d = DmgDelivery {
+        channel_idx: chan,
+        timestamp: e.ts,
+        snr_q4: e.snr_q4,
+        text: Vec::new(),
+    };
     let prefix: &[u8] = if e.verified { b"dmg+ " } else { b"dmg " };
-    text.extend_from_slice(prefix).ok()?;
-    if !keys.label(e.target, &mut VecWriter(&mut text)) {
+    d.text.extend_from_slice(prefix).ok()?;
+    if !keys.label(e.target, &mut VecWriter(&mut d.text)) {
         return None;
     }
-    let _ = text.extend_from_slice(b": ");
+    let _ = d.text.extend_from_slice(b": ");
+    let mut buf = Zeroizing::new([0u8; 4]);
     'chunks: for chunk in raw[..rn].utf8_chunks() {
         for ch in chunk.valid().chars() {
-            let mut buf = [0u8; 4];
-            if text
-                .extend_from_slice(ch.encode_utf8(&mut buf).as_bytes())
+            if d.text
+                .extend_from_slice(ch.encode_utf8(&mut buf[..]).as_bytes())
                 .is_err()
             {
                 break 'chunks;
             }
         }
     }
-    Some(DmgDelivery {
-        channel_idx: chan,
-        timestamp: e.ts,
-        snr_q4: e.snr_q4,
-        text,
-    })
+    Some(d)
 }
 
 /// Repair candidate `c` as bit flips: 0..128 flip one bit, the rest every pair `a < b`.
@@ -1581,15 +1698,17 @@ mod tests {
         const N: u32 = 1_000_000;
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
         let mut b = [0u8; 16];
-        for last in [false, true] {
+        // (last, dm): a middle block, a group text's last block, and a DM's last block (which
+        // may carry the attempt number and padding hint after its NUL).
+        for (last, dm) in [(false, false), (true, false), (true, true)] {
             let mut hits = 0u32;
             for _ in 0..N {
                 rng.fill(&mut b);
-                if is_text_block(&b, last) {
+                if text_ok(&b, true, last, dm) {
                     hits += 1;
                 }
             }
-            std::println!("is_text_block(last={last}): {hits} of {N} random blocks pass");
+            std::println!("text check (last={last}, dm={dm}): {hits} of {N} random blocks pass");
             // < 1e-5
             assert!(
                 hits * 100_000 < N,
@@ -1735,14 +1854,28 @@ mod tests {
         }
         d.ingest(&f, meta(0), T0, NOW, &mut k);
         let chunks = DMG_REPAIR_MAX.div_ceil(DMG_REPAIR_CHUNK);
+        let per = u16::from(REPAIR_CHUNKS_PER_WINDOW);
+        let mut now = T0;
         for i in 0..chunks {
-            assert_eq!(d.next_due_ms(T0), Some(T0), "chunk {i} still due");
+            // The budget allows `per` chunks a window; then the next window is due.
+            if i > 0 && i % per == 0 {
+                assert_eq!(
+                    d.next_due_ms(now),
+                    Some(now + REPAIR_WINDOW_MS),
+                    "chunk {i}"
+                );
+                assert_eq!(d.step(now, &mut k), None);
+                assert_eq!(d.pending[0].repair, i * DMG_REPAIR_CHUNK, "budget spent");
+                now += REPAIR_WINDOW_MS;
+            }
+            assert_eq!(d.next_due_ms(now), Some(now), "chunk {i} still due");
             assert_eq!(d.pending[0].repair, i * DMG_REPAIR_CHUNK);
-            assert_eq!(d.step(T0, &mut k), None);
+            assert_eq!(d.step(now, &mut k), None);
         }
+        assert!(now < T0 + DMG_HOLD_MS, "the search ends within the hold");
         assert_eq!(d.pending[0].repair, DMG_REPAIR_MAX);
         assert!(d.pending[0].mac_checks <= DMG_MAC_MAX);
-        assert_eq!(d.next_due_ms(T0), Some(T0 + DMG_HOLD_MS), "no more work");
+        assert_eq!(d.next_due_ms(now), Some(T0 + DMG_HOLD_MS), "no more work");
         assert_eq!(d.stats().fixed, 0);
         let out = drain(&mut d, &mut k, T0 + DMG_HOLD_MS);
         assert_eq!(out.len(), 1);
@@ -1914,17 +2047,129 @@ mod tests {
             (NOW, NOW - 24 * 3600 - 1, false),
             (NOW, NOW + 3600, true),
             (NOW, NOW + 3601, false),
-            (5_000, EPOCH_2024, true), // clock not set
-            (5_000, EPOCH_2024 - 1, false),
-            (5_000, EPOCH_2100 - 1, true),
-            (5_000, EPOCH_2100, false),
-            (5_000, 0, false),
+            // Clock not set: nothing is read, whatever the timestamp.
+            (5_000, 5_000, false),
+            (5_000, EPOCH_2024, false),
+            (5_000, NOW, false),
+            (EPOCH_2024 - 1, EPOCH_2024 - 1, false),
+            (EPOCH_2024, EPOCH_2024, true),
         ];
         for (rtc, ts, ok) in cases {
             let mut d = on();
             d.ingest(&grp(&k, PUB, ts, "Bob: hi"), meta(0), T0, rtc, &mut k);
             assert_eq!(d.stats().read == 1, ok, "rtc {rtc} ts {ts}");
+            assert_eq!(d.stats().crc, 1);
+            assert_eq!(d.from_unknown, u32::from(!ok), "counted as ?");
         }
+    }
+
+    #[test]
+    fn dm_at_or_before_the_last_intact_one_is_refused() {
+        let mut k = Keys::new();
+        let mut d = on();
+        d.note_intact(ALICE, NOW - 10, 0, b"newest intact");
+        for (ts, shown) in [(NOW - 20, false), (NOW - 10, false), (NOW - 9, true)] {
+            let f = dm(&k, ALICE, ts, "an older message");
+            let out = run(&mut d, &mut k, &[f]);
+            assert_eq!(out.len() == 1, shown, "ts {ts}");
+        }
+        assert_eq!(d.stats().hidden, 2);
+        // Another contact, a CLI-type intact message, and channels are unaffected.
+        d.note_intact(BOB, NOW, meshcore::txt::TXT_TYPE_CLI_COMMAND, b"cli");
+        let f = dm(&k, BOB, NOW - 5, "hi bob");
+        assert_eq!(run(&mut d, &mut k, &[f]).len(), 1);
+        d.note_intact(PUB, NOW, 0, b"Bob: later");
+        let f = grp(&k, PUB, NOW - 5, "Bob: x");
+        assert_eq!(run(&mut d, &mut k, &[f]).len(), 1);
+        // The newest timestamp is kept, and the table is bounded.
+        d.note_intact(ALICE, NOW - 100, 0, b"late arrival");
+        assert_eq!(d.last_ts(&[0xA1; 8]), Some(NOW - 10));
+        for i in 0..2 * LAST_TS as u8 {
+            d.note_intact(DmgTarget::Contact([i; 8]), NOW, 0, b"x");
+        }
+        assert!(d.last.iter().all(|l| l.used));
+        assert_eq!(d.last_ts(&[0xA1; 8]), None, "oldest slot reused");
+    }
+
+    #[test]
+    fn repair_budget_is_shared_by_all_held_messages() {
+        let mut k = Keys::new();
+        let mut d = on();
+        for (i, text) in [
+            "Bob: first message here, long",
+            "Bob: second one is here too",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut f = grp(&k, PUB, NOW + i as u32, text);
+            for b in [1u8, 4, 7] {
+                flip_bit(&mut f, GRP_CT + 16 + 3, b);
+            }
+            d.ingest(&f, meta(0), T0, NOW, &mut k);
+        }
+        let mut chunks = 0;
+        for _ in 0..20 {
+            let before: u16 = d.pending.iter().map(|e| e.repair / DMG_REPAIR_CHUNK).sum();
+            let _ = d.step(T0 + 500, &mut k);
+            let after: u16 = d.pending.iter().map(|e| e.repair / DMG_REPAIR_CHUNK).sum();
+            chunks += after - before;
+        }
+        assert_eq!(chunks, u16::from(REPAIR_CHUNKS_PER_WINDOW));
+        assert_eq!(d.next_due_ms(T0 + 500), Some(T0 + 500 + REPAIR_WINDOW_MS));
+    }
+
+    #[test]
+    fn no_damaged_channel_means_no_repair() {
+        let mut k = Keys::new();
+        k.damaged = None;
+        let mut d = on();
+        let mut f = grp(&k, PUB, NOW, LONG);
+        flip_bit(&mut f, GRP_CT + 40, 2);
+        d.ingest(&f, meta(0), T0, NOW, &mut k);
+        assert_eq!(d.next_due_ms(T0), Some(T0 + DMG_HOLD_MS), "no repair work");
+        assert_eq!(d.step(T0, &mut k), None);
+        assert_eq!(d.pending[0].repair, 0);
+        assert!(drain(&mut d, &mut k, T0 + DMG_HOLD_MS).is_empty());
+        assert_eq!((d.stats().fixed, d.stats().shown), (0, 0));
+    }
+
+    #[test]
+    fn merge_keeps_the_search_unless_the_bad_block_changes() {
+        let mut k = Keys::new();
+        let mut d = on();
+        let f = grp(&k, PUB, NOW, LONG);
+        let damage = |blocks: &[usize]| {
+            let mut g = f.clone();
+            for &b in blocks {
+                for x in [1u8, 4, 7] {
+                    flip_bit(&mut g, GRP_CT + 16 * b + 3, x);
+                }
+            }
+            g
+        };
+        d.ingest(&damage(&[2]), meta(0), T0, NOW, &mut k);
+        let _ = d.step(T0, &mut k);
+        assert_eq!(d.pending[0].repair, DMG_REPAIR_CHUNK);
+        // Same bad block, nothing new: the search keeps its place.
+        d.ingest(&damage(&[2]), meta(0), T0, NOW, &mut k);
+        assert_eq!(d.pending[0].repair, DMG_REPAIR_CHUNK);
+        // A copy bad in blocks 2 and 3 adds nothing either.
+        d.ingest(&damage(&[2, 3]), meta(0), T0, NOW, &mut k);
+        assert_eq!(d.pending[0].repair, DMG_REPAIR_CHUNK);
+        // A copy that fills block 2: no bad block left, so nothing to search.
+        d.ingest(&damage(&[4]), meta(0), T0, NOW, &mut k);
+        assert!(d.pending[0].all_good());
+        assert_eq!(d.stats().merged, 3);
+
+        // A new entry bad in 2 and 3; a copy bad only in 3 leaves block 3 as the one bad
+        // block: the search starts.
+        let mut d = on();
+        d.ingest(&damage(&[2, 3]), meta(0), T0, NOW, &mut k);
+        assert!(!d.pending[0].needs_repair());
+        d.ingest(&damage(&[3]), meta(0), T0, NOW, &mut k);
+        assert_eq!(d.pending[0].single_bad(), Some(3));
+        assert_eq!(d.pending[0].repair, 0);
     }
 
     #[test]
