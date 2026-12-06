@@ -20,6 +20,7 @@
 mod blobs;
 mod cli_host;
 pub mod dmg;
+mod dmg_host;
 mod find;
 mod handler;
 mod protocol;
@@ -205,6 +206,8 @@ pub struct CompanionRole<
     /// A low-battery power-off told to the app: power off (without saving the reason) at this
     /// time, once the notice had time to reach the app.
     shutdown_at: Option<u32>,
+    /// Damaged-packet recovery (see `dmg_host.rs`); off unless the prefs turn it on.
+    dmg: dmg::Dmg,
 }
 
 impl<R: Radio, const C: usize, const CH: usize> fmt::Debug for CompanionRole<R, C, CH> {
@@ -325,6 +328,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             power: PowerPolicy::new(),
             vc: VContact::new(),
             shutdown_at: None,
+            dmg: dmg::Dmg::new(),
         }
     }
 
@@ -532,6 +536,13 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         sys: &mut Sys<'_>,
         fx: &mut Effects,
     ) -> CliReply {
+        // Damaged-packet recovery: this port's own commands, local only (a remote contact
+        // reaches only upstream's companion commands).
+        if source != CliSource::Remote
+            && let Some(r) = self.dmg_cli(line, sys, fx)
+        {
+            return r;
+        }
         let mut reply = CliReply::new();
         // The find-me lines are the companion's own; every other line is unchanged.
         if self.find_cli(line, source, sys, &mut reply) {
@@ -1421,6 +1432,7 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> BootInPlace<S>
             &mut *sys.radio,
         );
         self.publish_tx_gate(sys);
+        self.dmg_boot(sys);
 
         let mut caps = cfg.cli_caps;
         caps.role = CliRole::Companion;
@@ -1544,6 +1556,7 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
         if self.run_remote_cli(sys, &mut fx) {
             self.poll_mesh(sys);
         }
+        self.dmg_poll(sys);
         let now = sys.env.ms.millis();
         self.time_sync_tick(sys);
         self.cad_step(sys, &mut fx);
@@ -1688,6 +1701,9 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
             t => note(t),
         }
         if let Some(t) = h.find.owner_hold_until() {
+            note(t);
+        }
+        if let Some(t) = self.dmg_deadline(now_ms) {
             note(t);
         }
         best

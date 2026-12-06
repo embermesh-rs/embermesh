@@ -1,5 +1,6 @@
 //! The mesh loop: boot a role in place, then step it forever.
 
+use em_radio::{DamagedSlot, RadioControl};
 use embassy_futures::select::{Either, select};
 use embassy_futures::yield_now;
 use embassy_time::Timer;
@@ -15,7 +16,7 @@ use embermesh::prefs::NodePrefs;
 use embermesh::radio_ctl::RadioCtl;
 use embermesh::role::{
     BootCfg, BootInPlace, BootReport, Driver, DumpSink, Halt, MeshEvent, PerformReport, Persist,
-    Role, RoleInfo, Sys, perform_with_console,
+    Role, RoleInfo, RoleKind, Sys, perform_with_console,
 };
 use embermesh::storage::{Storage, StorageUsage, StoreError};
 use embermesh::ui::UiSnap;
@@ -123,6 +124,23 @@ pub trait MeshHooks {
 
     /// Acts on a halt (reboot, bootloader, power off); never returns.
     fn halt(&mut self, h: Halt) -> !;
+}
+
+/// Gives the radio a slot for frames whose payload CRC failed, when `Ro` is a companion (the
+/// only role that recovers text from them). Call once, before the role boots.
+///
+/// The test on [`RoleInfo::KIND`] is a constant, so on every other role the branch and the
+/// slot's static are compiled out: the radio then has no slot and never captures.
+pub fn attach_damaged_slot<Ro: RoleInfo>(ctl: &RadioControl) {
+    if Ro::KIND == RoleKind::Companion {
+        ctl.attach_damaged(damaged_slot());
+    }
+}
+
+/// The one damaged-frame slot (260 bytes of `.bss`), linked only when a companion uses it.
+fn damaged_slot() -> &'static DamagedSlot {
+    static SLOT: DamagedSlot = DamagedSlot::new();
+    &SLOT
 }
 
 /// Boots the role inside `d` (a blank in `.bss`) from `s`.
@@ -539,6 +557,33 @@ mod tests {
         fn prefs(&self) -> &NodePrefs {
             &self.prefs
         }
+    }
+
+    /// [`Fake`] under the companion's kind, for the damaged-slot test.
+    struct FakeCompanion(Fake);
+
+    impl RoleInfo for FakeCompanion {
+        const KIND: embermesh::role::RoleKind = embermesh::role::RoleKind::Companion;
+        fn identity(&self) -> &Identity {
+            &self.0.identity
+        }
+        fn prefs(&self) -> &NodePrefs {
+            &self.0.prefs
+        }
+    }
+
+    #[test]
+    fn only_a_companion_gets_a_damaged_slot() {
+        let crate::port_radio::testchip::Rig { port, .. } = crate::port_radio::testchip::rig();
+        let ctl = port.control();
+        attach_damaged_slot::<Fake>(&ctl);
+        assert!(!ctl.set_damaged_capture(true), "a repeater has no slot");
+        let crate::port_radio::testchip::Rig { port, .. } = crate::port_radio::testchip::rig();
+        let ctl = port.control();
+        attach_damaged_slot::<FakeCompanion>(&ctl);
+        assert!(ctl.set_damaged_capture(true), "a companion has one");
+        assert!(ctl.set_damaged_capture(false));
+        let _ = FakeCompanion(Fake::new()).identity();
     }
 
     #[derive(Default)]
