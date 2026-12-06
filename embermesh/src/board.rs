@@ -3,6 +3,8 @@
 //! The `Board` is split: this is the sync info part. Reboot, power-off and bootloader
 //! entry stay with the platform and are reached only through [`crate::role::Halt`].
 
+use core::fmt;
+
 use meshcore::lpp::CayenneLpp;
 
 use crate::cli::{OtaStart, OtaStop};
@@ -61,5 +63,14 @@ pub trait Board {
     /// `stop ota`.
     fn ota_stop(&mut self) -> OtaStop {
         OtaStop::NotSupported
+    }
+    /// Companion WiFi: the station has a DHCP lease (`get wifi.status`).
+    fn wifi_connected(&self) -> bool {
+        false
+    }
+    /// Companion WiFi: writes the station's IPv4 address as `a.b.c.d`; false without one
+    /// (`get wifi.ip`).
+    fn wifi_ip(&self, _out: &mut dyn fmt::Write) -> bool {
+        false
     }
 }

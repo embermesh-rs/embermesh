@@ -31,8 +31,9 @@ pub const COMPANION_LINE_BUF_SIZE: usize = 128;
 
 /// Commands whose value is a secret: the console echoes `*` for each character typed after
 /// them. `set mqtt<N>.password ` is one too (see [`is_secret_entry`]).
-const SECRET_PREFIXES: [&[u8]; 8] = [
+const SECRET_PREFIXES: [&[u8]; 9] = [
     b"set wifi.psk ",
+    b"set wifi.pwd ",
     b"set mqtt.password ",
     b"set uplink.wifi.psk ",
     b"set uplink.mqtt.password ",
@@ -43,9 +44,9 @@ const SECRET_PREFIXES: [&[u8]; 8] = [
 ];
 
 /// Whether the next character typed into `line` is part of a secret: the line so far starts
-/// (after leading spaces) with `set wifi.psk `, `set mqtt.password `, `set uplink.wifi.psk `,
-/// `set uplink.mqtt.password `, `set mqtt<digits>.password `, `password `, `set guest.password `,
-/// `set ro.password ` or `set prv.key `. A leading `xx|` tag (three bytes, `|` at index 2, as
+/// (after leading spaces) with `set wifi.psk `, `set wifi.pwd `, `set mqtt.password `,
+/// `set uplink.wifi.psk `, `set uplink.mqtt.password `, `set mqtt<digits>.password `, `password `,
+/// `set guest.password `, `set ro.password ` or `set prv.key `. A leading `xx|` tag (three bytes, `|` at index 2, as
 /// `server_uplink::command` strips it) is skipped first. The observer's console and
 /// [`CliConsole`] both mask with it.
 pub fn is_secret_entry(line: &[u8]) -> bool {
@@ -292,6 +293,8 @@ mod tests {
             ("set mqtt.password pw", "set mqtt.password **"),
             ("set mqtt3.password pw", "set mqtt3.password **"),
             ("set wifi.psk pw", "set wifi.psk **"),
+            ("set wifi.pwd pw", "set wifi.pwd **"),
+            ("set wifi.ssid pw", "set wifi.ssid pw"),
             ("  set mqtt.password pw", "  set mqtt.password **"),
             // Not secrets.
             ("set uplink.mqtt.user pw", "set uplink.mqtt.user pw"),
