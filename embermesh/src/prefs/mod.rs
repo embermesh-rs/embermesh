@@ -300,7 +300,16 @@ pub struct NodePrefs {
     /// `bridge.secret` (upstream `bridge_secret`): the ESP-NOW XOR key, at most 15 characters and
     /// NUL-terminated, default `LVSITANOS`.
     pub bridge_secret: [u8; 16],
+    /// Damaged-packet recovery (companion only): bit [`DMG_ON`] keeps frames whose payload CRC
+    /// failed, bit [`DMG_ALL`] also tries every known key. Other bits are cleared on load.
+    /// This port's own key `zc.dmg`, written only while it is not 0.
+    pub dmg: u8,
 }
+
+/// Bit 0 of [`NodePrefs::dmg`]: damaged-packet recovery is on.
+pub const DMG_ON: u8 = 1;
+/// Bit 1 of [`NodePrefs::dmg`]: also try keys whose 1-byte hash does not match.
+pub const DMG_ALL: u8 = 2;
 
 /// Upper bound of [`NodePrefs::flood_retry`].
 pub const FLOOD_RETRY_MAX: u8 = 3;
@@ -497,6 +506,7 @@ impl NodePrefs {
         bridge_baud: 0,
         bridge_channel: 0,
         bridge_secret: [0; 16],
+        dmg: 0,
     };
 
     /// `initNodePrefs()`: every field at ZephCore's default for `build`.
@@ -595,6 +605,7 @@ impl NodePrefs {
             bridge_baud: BRIDGE_DEFAULT_BAUD,
             bridge_channel: BRIDGE_DEFAULT_CHANNEL,
             bridge_secret: [0; 16],
+            dmg: 0,
         };
         set_cstr(&mut p.password, build.admin_password);
         set_cstr(&mut p.guest_password, build.guest_password);
@@ -769,6 +780,7 @@ impl NodePrefs {
         self.wake_on_msg = sane_bool(self.wake_on_msg, 1);
         self.msg_light = sane_bool(self.msg_light, 0);
         self.ota_ap = sane_bool(self.ota_ap, 0);
+        self.dmg &= DMG_ON | DMG_ALL;
         self.flood_retry = self.flood_retry.min(FLOOD_RETRY_MAX);
         if self.flood_retry_wait != 0
             && !(FLOOD_RETRY_WAIT_MIN_MS..=FLOOD_RETRY_WAIT_MAX_MS).contains(&self.flood_retry_wait)

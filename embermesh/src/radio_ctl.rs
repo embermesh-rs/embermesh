@@ -3,6 +3,9 @@
 //! embermesh stays free of the radio driver crate: the application adapts its radio control to
 //! this trait, and the host simulation implements it on the simulated radio.
 
+use meshcore::consts::MAX_TRANS_UNIT;
+use meshcore::radio::RxMeta;
+
 use crate::effects::ModemConfig;
 use crate::prefs::NodePrefs;
 use crate::tx_guard::TxGate;
@@ -132,5 +135,42 @@ pub trait RadioCtl {
     /// Recalibrations the radio has run since boot.
     fn recal_count(&self) -> u32 {
         0
+    }
+    /// Turns capture of damaged frames on or off: frames whose payload CRC failed but whose
+    /// header was valid are kept for [`RadioCtl::take_damaged`] instead of being dropped.
+    /// Returns whether the radio can capture them (false: no capture, nothing is kept).
+    fn set_damaged_capture(&mut self, _on: bool) -> bool {
+        false
+    }
+    /// Takes the oldest captured damaged frame into `buf` and returns its metadata; `None` when
+    /// none is waiting. Damaged frames never reach the normal receive path.
+    fn take_damaged(&mut self, _buf: &mut [u8; MAX_TRANS_UNIT]) -> Option<RxMeta> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A radio that implements only the required methods, so every default applies.
+    struct Plain;
+
+    impl RadioCtl for Plain {
+        fn set_modem(&mut self, _cfg: ModemConfig) {}
+        fn set_tx_power(&mut self, _dbm: i8) {}
+        fn modem(&self) -> Option<(ModemConfig, i8)> {
+            None
+        }
+    }
+
+    #[test]
+    fn damaged_capture_defaults_refuse_and_take_nothing() {
+        let mut r = Plain;
+        assert!(!r.set_damaged_capture(true));
+        assert!(!r.set_damaged_capture(false));
+        let mut buf = [0xAAu8; MAX_TRANS_UNIT];
+        assert_eq!(r.take_damaged(&mut buf), None);
+        assert_eq!(buf[0], 0xAA, "the buffer is untouched");
     }
 }
