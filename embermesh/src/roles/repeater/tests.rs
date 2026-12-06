@@ -11,7 +11,9 @@ use meshcore::acl::{PERM_ACL_ADMIN, PERM_ACL_GUEST};
 use meshcore::advert::{ADV_TYPE_REPEATER, AdvertDataBuilder};
 use meshcore::consts::*;
 use meshcore::crypto::{encrypt_then_mac, mac_then_decrypt};
+use meshcore::dispatcher::Env;
 use meshcore::identity::{Identity, LocalIdentity};
+use meshcore::mesh::MeshHandler;
 use meshcore::packet::Packet;
 use meshcore::rng::{CryptoRng, Rng};
 use meshcore::transport_key::TransportKey;
@@ -112,6 +114,52 @@ impl Node {
 
     fn pub_key(&self) -> Identity {
         *self.role.identity()
+    }
+
+    /// Hands the handler an exactly-sized decrypted plaintext from `c`, as a v2 envelope would
+    /// (the v1 cipher always pads to 16 bytes, so only this reaches shorter ones).
+    fn deliver(&mut self, ty: u8, c: &Client, data: &[u8]) {
+        let rep = self.pub_key();
+        let pk = c.pubk();
+        let secret = c.secret(&rep);
+        let idx = self
+            .role
+            .zc
+            .inner_mut()
+            .acl
+            .iter()
+            .position(|e| e.id.pub_key == pk)
+            .expect("logged in");
+        let mut p = Packet::new();
+        p.header = ROUTE_TYPE_DIRECT | (ty << PH_TYPE_SHIFT);
+        let role = &mut self.role;
+        let mut env = Env {
+            ms: &self.rig.clock,
+            rtc: &mut self.rig.rtc,
+            rng: &mut self.rig.rng,
+        };
+        role.mesh.with_ctx(role.zc.inner_mut(), &mut env, |h, ctx| {
+            h.on_peer_data_recv(ctx, &p, ty, idx as u16, &secret, data);
+        });
+    }
+
+    /// Calls `handle_login` with `data` as the whole plaintext; returns the reply length.
+    fn login_with(&mut self, c: &Client, data: &[u8]) -> usize {
+        let rep = self.pub_key();
+        let secret = c.secret(&rep);
+        let sender = &c.id.identity();
+        let mut p = Packet::new();
+        p.header = ROUTE_TYPE_DIRECT | (PAYLOAD_TYPE_ANON_REQ << PH_TYPE_SHIFT);
+        let mut reply = [0u8; MAX_PACKET_PAYLOAD];
+        let role = &mut self.role;
+        let mut env = Env {
+            ms: &self.rig.clock,
+            rtc: &mut self.rig.rtc,
+            rng: &mut self.rig.rng,
+        };
+        role.mesh.with_ctx(role.zc.inner_mut(), &mut env, |h, ctx| {
+            h.handle_login(ctx, &p, sender, &secret, data, &mut reply)
+        })
     }
 
     fn radio(&mut self) -> &mut Rd {
@@ -2466,3 +2514,41 @@ fn remote_log_never_dumps() {
 /// The repeater with a bridge.
 #[path = "tests_bridge.rs"]
 mod bridged;
+
+// ---------------------------------------------------------------------------------------------
+// Short (unpadded) plaintexts
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn handle_login_refuses_a_plaintext_shorter_than_five_bytes() {
+    let (mut w, c) = world_with_client();
+    admin_login(&mut w, 0, &c, 100);
+    for len in 0..5 {
+        let data = [1u8, 2, 3, 4][..len.min(4)].to_vec();
+        assert_eq!(w.nodes[0].login_with(&c, &data), 0, "len {len}");
+    }
+}
+
+#[test]
+fn access_list_treats_missing_reserved_bytes_as_zero() {
+    let (mut w, c) = world_with_client();
+    admin_login(&mut w, 0, &c, 100);
+    for (ts, body) in [
+        (300u32, &[0x05u8][..]),
+        (301, &[0x05, 0]),
+        (302, &[0x05, 0, 0]),
+    ] {
+        let t = w.t;
+        let mut d = ts.to_le_bytes().to_vec();
+        d.extend_from_slice(body);
+        w.nodes[0].deliver(PAYLOAD_TYPE_REQ, &c, &d);
+        w.run(800);
+        assert_eq!(replies_to(&w, 0, &c, t).len(), 1, "{body:?}");
+    }
+    let t = w.t;
+    let mut d = 303u32.to_le_bytes().to_vec();
+    d.extend_from_slice(&[0x05, 0, 1]);
+    w.nodes[0].deliver(PAYLOAD_TYPE_REQ, &c, &d);
+    w.run(800);
+    assert!(replies_to(&w, 0, &c, t).is_empty());
+}

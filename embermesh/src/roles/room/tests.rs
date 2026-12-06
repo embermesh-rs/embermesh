@@ -11,10 +11,12 @@ use meshcore::consts::*;
 use meshcore::crypto::{encrypt_then_mac, mac_then_decrypt, sha256_into};
 use meshcore::dispatcher::Env;
 use meshcore::identity::{Identity, LocalIdentity};
+use meshcore::mesh::MeshHandler;
 use meshcore::packet::Packet;
 use meshcore::rng::{CryptoRng, Rng};
 use meshcore::txt::{TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, TXT_TYPE_SIGNED_PLAIN};
 
+use super::handler::keep_alive_head;
 use super::*;
 use crate::board::{Board, TelemetryLpp};
 use crate::cli::CliCaps;
@@ -168,6 +170,30 @@ impl Room {
         for _ in 0..ms {
             self.tick();
         }
+    }
+
+    /// Hands the handler an exactly-sized decrypted plaintext from `c`, as a v2 envelope would
+    /// (the v1 cipher always pads to 16 bytes, so only this reaches shorter ones).
+    fn deliver(&mut self, ty: u8, c: &Client, data: &[u8]) {
+        let pk = c.pubk();
+        let idx = self
+            .handler()
+            .acl()
+            .iter()
+            .position(|e| e.id.pub_key == pk)
+            .expect("logged in");
+        let mut p = Packet::new();
+        p.header = ROUTE_TYPE_DIRECT | (ty << PH_TYPE_SHIFT);
+        let secret = [0u8; 32];
+        let role = &mut self.role;
+        let mut env = Env {
+            ms: &self.rig.clock,
+            rtc: &mut self.rig.rtc,
+            rng: &mut self.rig.rng,
+        };
+        role.mesh.with_ctx(role.zc.inner_mut(), &mut env, |h, ctx| {
+            h.on_peer_data_recv(ctx, &p, ty, idx as u16, &secret, data);
+        });
     }
 
     fn inject(&mut self, frame: &[u8]) {
@@ -2046,4 +2072,98 @@ fn a_post_with_garbage_after_its_text_is_dropped() {
         1_000,
     );
     assert_eq!(r.handler().num_posted(), before + 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Short (unpadded) plaintexts
+// ---------------------------------------------------------------------------------------------
+
+/// `[ts][0x02][extra]`, exactly as long as `total` (zero-filled past `extra`).
+fn keep_alive_plain(ts: u32, force: u32, total: usize) -> Vec<u8> {
+    let mut d = ts.to_le_bytes().to_vec();
+    d.push(0x02);
+    d.extend_from_slice(&force.to_le_bytes());
+    d.resize(total, 0);
+    d.truncate(total);
+    d
+}
+
+fn client_state(r: &mut Room, c: &Client) -> (u32, u32) {
+    let e = r.handler().acl().get_client(&c.pubk()).unwrap();
+    (e.last_req_timestamp, e.extra.room.sync_since)
+}
+
+#[test]
+fn keep_alive_head_zero_extends_to_nine_bytes() {
+    assert_eq!(
+        keep_alive_head(&[1, 2, 3, 4, 2]),
+        [1, 2, 3, 4, 2, 0, 0, 0, 0]
+    );
+    assert_eq!(
+        keep_alive_head(&[1, 2, 3, 4, 2, 9, 8]),
+        [1, 2, 3, 4, 2, 9, 8, 0, 0]
+    );
+    assert_eq!(
+        keep_alive_head(&[1, 2, 3, 4, 2, 9, 8, 7, 6, 5, 5]),
+        [1, 2, 3, 4, 2, 9, 8, 7, 6]
+    );
+}
+
+#[test]
+fn short_keep_alives_are_judged_by_the_value_they_apply() {
+    let (mut r, a) = room_with_admin();
+    let ty = PAYLOAD_TYPE_REQ;
+    // 9 bytes: a fresh forceSince applies, and a replay at the mark is refused.
+    r.deliver(ty, &a, &keep_alive_plain(300, 1_234, 9));
+    assert_eq!(client_state(&mut r, &a), (300, 1_234));
+    r.handler()
+        .acl
+        .get_client_mut(&a.pubk())
+        .unwrap()
+        .extra
+        .room
+        .sync_since = 7;
+    r.deliver(ty, &a, &keep_alive_plain(300, 1_234, 9));
+    assert_eq!(client_state(&mut r, &a), (300, 7), "replay at the mark");
+    r.deliver(ty, &a, &keep_alive_plain(301, 1_234, 9));
+    assert_eq!(client_state(&mut r, &a), (301, 1_234));
+
+    // 6 and 8 bytes (v2 only; a half forceSince): refused, nothing moves.
+    for len in [6, 7, 8] {
+        r.deliver(ty, &a, &keep_alive_plain(400, 0x0100_0000, len));
+        assert_eq!(client_state(&mut r, &a), (301, 1_234), "len {len}");
+    }
+
+    // 5 bytes: no forceSince; allowed at the mark (ZephCore), sync point kept.
+    r.deliver(ty, &a, &keep_alive_plain(301, 0, 5));
+    assert_eq!(client_state(&mut r, &a), (301, 1_234));
+    r.deliver(ty, &a, &keep_alive_plain(302, 0, 5));
+    assert_eq!(client_state(&mut r, &a), (302, 1_234));
+
+    // 9 bytes with a zero forceSince is not a rewind either: accepted at the mark.
+    r.deliver(ty, &a, &keep_alive_plain(302, 0, 9));
+    assert_eq!(client_state(&mut r, &a), (302, 1_234));
+}
+
+#[test]
+fn access_list_treats_missing_reserved_bytes_as_zero() {
+    let (mut r, a, _b) = room_with_two();
+    for (ts, body) in [
+        (300u32, &[0x05u8][..]),
+        (301, &[0x05, 0]),
+        (302, &[0x05, 0, 0]),
+    ] {
+        let t = r.t;
+        let mut d = ts.to_le_bytes().to_vec();
+        d.extend_from_slice(body);
+        r.deliver(PAYLOAD_TYPE_REQ, &a, &d);
+        r.run(800);
+        assert_eq!(r.replies_to(&a, t).len(), 1, "{body:?}");
+    }
+    let t = r.t;
+    let mut d = 303u32.to_le_bytes().to_vec();
+    d.extend_from_slice(&[0x05, 0, 1]);
+    r.deliver(PAYLOAD_TYPE_REQ, &a, &d);
+    r.run(800);
+    assert!(r.replies_to(&a, t).is_empty());
 }
