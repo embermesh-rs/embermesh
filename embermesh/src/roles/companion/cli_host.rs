@@ -98,6 +98,12 @@ impl<R: Radio, const C: usize, const CH: usize> CliHost for Host<'_, '_, '_, R, 
     fn ota_stop(&mut self) -> OtaStop {
         self.sys.board.ota_stop()
     }
+    fn wifi_connected(&self) -> bool {
+        self.sys.board.wifi_connected()
+    }
+    fn wifi_ip(&self, out: &mut dyn fmt::Write) -> bool {
+        self.sys.board.wifi_ip(out)
+    }
 
     fn clock_now(&self) -> u32 {
         self.sys.env.rtc.now()

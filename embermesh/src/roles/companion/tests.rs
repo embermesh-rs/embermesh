@@ -1318,6 +1318,51 @@ fn bootreason_reports_the_board_shutdown_reason() {
     );
 }
 
+/// A companion with `CliCaps::companion_wifi` reads the station state from the board.
+fn wifi_node(seed: u64) -> Box<Node> {
+    let mut build = cfg();
+    build.cli_caps.companion_wifi = true;
+    let mut n = Node::boot_with(seed, configured_store(), 0, &build).0;
+    n.rig.link.connect();
+    n.step();
+    n
+}
+
+#[test]
+fn wifi_status_and_ip_come_from_the_board() {
+    let mut n = wifi_node(24);
+    assert_eq!(&n.one(b"\x42get wifi.status")[1..], b"> disconnected");
+    assert_eq!(&n.one(b"\x42get wifi.ip")[1..], b"> (not connected)");
+    n.rig.board.wifi_ip = Some([192, 168, 1, 9]);
+    assert_eq!(&n.one(b"\x42get wifi.status")[1..], b"> connected");
+    assert_eq!(&n.one(b"\x42get wifi.ip")[1..], b"> 192.168.1.9");
+    n.rig.board.wifi_ip = Some([10, 0, 0, 255]);
+    assert_eq!(&n.one(b"\x42get wifi.ip")[1..], b"> 10.0.0.255");
+}
+
+#[test]
+fn wifi_commands_are_unknown_without_the_cap() {
+    let mut n = Node::new(25);
+    n.rig.board.wifi_ip = Some([192, 168, 1, 9]);
+    let r = n.one(b"\x42get wifi.status");
+    assert_ne!(&r[1..], b"> connected");
+    assert_ne!(&r[1..], b"> disconnected");
+}
+
+#[test]
+fn console_masks_the_wifi_password_echo_only() {
+    let mut n = wifi_node(26);
+    n.rig.console.push_input(b"set wifi.pwd hunter2\r");
+    n.step();
+    let out = n.rig.console.output_str();
+    assert_eq!(
+        out,
+        "set wifi.pwd *******\r\n  -> > wifi.pwd updated (reboot to apply)\r\n"
+    );
+    assert!(!out.contains("hunter2"));
+    assert_eq!(meshcore::txt::c_str(&n.role.prefs().wifi_pwd), b"hunter2");
+}
+
 /// ZephCore's companion USB text line is 128 bytes (`USB_TEXT_LINE_MAX`): 127 characters are
 /// kept, the rest dropped without echo.
 #[test]

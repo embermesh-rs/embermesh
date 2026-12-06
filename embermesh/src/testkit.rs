@@ -358,6 +358,8 @@ pub struct FakeBoard {
     pub env: Option<crate::environment::EnvSnapshot>,
     /// The clock (ms since boot) the environment readings are judged against.
     pub env_now_ms: u64,
+    /// The companion WiFi station's IPv4 address, when it has a lease.
+    pub wifi_ip: Option<[u8; 4]>,
 }
 
 impl Default for FakeBoard {
@@ -375,6 +377,7 @@ impl Default for FakeBoard {
             location: None,
             env: None,
             env_now_ms: 0,
+            wifi_ip: None,
         }
     }
 }
@@ -416,6 +419,15 @@ impl Board for FakeBoard {
             any |= crate::environment::append_environment(env, perm_mask, self.env_now_ms, out);
         }
         any
+    }
+    fn wifi_connected(&self) -> bool {
+        self.wifi_ip.is_some()
+    }
+    fn wifi_ip(&self, out: &mut dyn core::fmt::Write) -> bool {
+        match self.wifi_ip {
+            Some([a, b, c, d]) => write!(out, "{a}.{b}.{c}.{d}").is_ok(),
+            None => false,
+        }
     }
 }
 
