@@ -24,6 +24,7 @@ use meshcore::consts::{
     ROUTE_TYPE_TRANSPORT_FLOOD,
 };
 use meshcore::crypto::sha256_into;
+use meshcore::envelope::Envelope;
 use meshcore::identity::{Identity, LocalIdentity};
 use meshcore::lpp::CayenneLpp;
 use meshcore::mesh::{MAX_SEARCH_RESULTS, MeshCtx, MeshHandler};
@@ -820,6 +821,7 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
                     p.path_len,
                     PAYLOAD_TYPE_RESPONSE,
                     &reply[..len],
+                    Envelope::V1,
                 ) {
                     self.send_flood_reply(ctx, h, SERVER_RESPONSE_DELAY_MS, hash_size, &scope);
                 }
@@ -830,9 +832,13 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
                     ReplyRoute::DirectOutPath => out_path,
                     _ => None,
                 };
-                if let Some(h) =
-                    ctx.create_datagram(PAYLOAD_TYPE_RESPONSE, sender, secret, &reply[..len])
-                {
+                if let Some(h) = ctx.create_datagram(
+                    PAYLOAD_TYPE_RESPONSE,
+                    sender,
+                    secret,
+                    &reply[..len],
+                    Envelope::V1,
+                ) {
                     self.send_to_client(ctx, h, path, SERVER_RESPONSE_DELAY_MS, hash_size, &scope);
                 }
             }
@@ -1046,12 +1052,17 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
                 job.path_len,
                 PAYLOAD_TYPE_RESPONSE,
                 body,
+                Envelope::V1,
             ) {
                 self.send_flood_reply(ctx, h, SERVER_RESPONSE_DELAY_MS, job.hash_size, &job.scope);
             }
-        } else if let Some(h) =
-            ctx.create_datagram(PAYLOAD_TYPE_RESPONSE, &job.client, &secret.0, body)
-        {
+        } else if let Some(h) = ctx.create_datagram(
+            PAYLOAD_TYPE_RESPONSE,
+            &job.client,
+            &secret.0,
+            body,
+            Envelope::V1,
+        ) {
             self.send_to_client(
                 ctx,
                 h,
@@ -1093,9 +1104,13 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
             self.pending_save |= SaveMask::ACL;
         }
         self.ts_flush.note(ctx.millis());
-        if let Some(h) =
-            ctx.create_datagram(PAYLOAD_TYPE_TXT_MSG, &job.client, &secret.0, &temp[..5 + n])
-        {
+        if let Some(h) = ctx.create_datagram(
+            PAYLOAD_TYPE_TXT_MSG,
+            &job.client,
+            &secret.0,
+            &temp[..5 + n],
+            Envelope::V1,
+        ) {
             self.send_to_client(ctx, h, out, CLI_REPLY_DELAY_MS, job.hash_size, &job.scope);
         }
         temp.zeroize();

@@ -36,6 +36,7 @@ use embermesh::ext::contention::{ContentionTracker, flood_jitter_max_ms, packet_
 use embermesh::policy::{ZcConfigSource, ZcPolicy, ZcPolicyConfig};
 use meshcore::consts::MAX_TRANS_UNIT;
 use meshcore::dispatcher::{AirtimeAccounting, DutyCycle, Env, LbtRefusal};
+use meshcore::envelope::Envelope;
 use meshcore::identity::{GroupChannel, Identity, LocalIdentity};
 use meshcore::mesh::{MAX_HASH_MATCHES, MAX_SEARCH_RESULTS, Mesh, MeshCtx, MeshHandler};
 use meshcore::packet::Packet;
@@ -755,14 +756,16 @@ fn send<H: Driven>(
                 &Identity::new(peers[a1 as usize]),
                 &secret_for(a1),
                 &data,
+                Envelope::V1,
             ),
             2 => ctx.create_anon_datagram(
                 a0 as u8,
                 &Identity::new(peers[a1 as usize]),
                 &secret_for(a1),
                 &data,
+                Envelope::V1,
             ),
-            3 => ctx.create_group_datagram(a0 as u8, &chans[a1 as usize], &data),
+            3 => ctx.create_group_datagram(a0 as u8, &chans[a1 as usize], &data, Envelope::V1),
             4 => ctx.create_ack(a0 as u32),
             5 => ctx.create_multi_ack(a0 as u32, a1 as u8),
             6 => ctx.create_path_return(
@@ -772,6 +775,7 @@ fn send<H: Driven>(
                 rpath_len,
                 a0 as u8,
                 &data,
+                Envelope::V1,
             ),
             7 => ctx.create_raw_data(&data),
             8 => ctx.create_trace(a0 as u32, a1 as u32, a2 as u8),

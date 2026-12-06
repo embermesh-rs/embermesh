@@ -38,6 +38,7 @@ use meshcore::chat::{ChannelDetails, ChatCtx, ChatMesh, ContactInfo, MAX_ANON_CO
 use meshcore::companion::PUSH_CODE_CONTACTS_FULL;
 use meshcore::consts::PRV_KEY_SIZE;
 use meshcore::dispatcher::Wake;
+use meshcore::envelope::Envelope;
 use meshcore::identity::{GroupChannel, Identity, LocalIdentity};
 use meshcore::mesh::Mesh;
 use meshcore::radio::Radio;
@@ -671,6 +672,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 &contact.id,
                 secret.as_bytes(),
                 &temp[..5 + n],
+                Envelope::V1,
             ) else {
                 return;
             };
