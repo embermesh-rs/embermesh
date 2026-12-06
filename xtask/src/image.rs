@@ -138,6 +138,9 @@ pub struct Options {
     pub target_kib: Option<u32>,
     /// Replaces the fail gate (KiB).
     pub fail_kib: Option<u32>,
+    /// Bench only: add the radio's `dmg-test` feature and write `<stem>-dmg-test` files. Set
+    /// only for one nRF52840 companion (see `cli`); [`features`] never adds it.
+    pub dmg_test: bool,
 }
 
 /// Outcome of the flash size check.
@@ -232,8 +235,21 @@ fn kib(n: u32) -> u32 {
 /// Builds one image and writes its files to `out`. A failed gate is an `Err`.
 pub fn build(tools: &Tools, img: &Image, dev: bool, opts: &Options) -> Result<Built> {
     let chip = img.chip;
-    let stem = img.stem(dev);
-    let feats = features(img, dev, opts.verbose).join(",");
+    let mut stem = img.stem(dev);
+    let mut feats = features(img, dev, opts.verbose).join(",");
+    if opts.dmg_test {
+        if chip != Chip::Nrf52840 || img.role != Role::Companion {
+            return Err(Error::from(format!(
+                "--dmg-test only exists for nRF52840 companion images, not {}",
+                img.bin
+            )));
+        }
+        feats.push_str(",dmg-test");
+        stem.push_str("-dmg-test");
+        println!(
+            "    BENCH IMAGE (dmg-test): it corrupts received frames; never flash it to a node in use"
+        );
+    }
     match chip {
         Chip::Nrf52840 => println!("==> {} (base {:#x})", stem, img.base),
         Chip::Nrf54l15 => println!("==> {stem} (nRF54L15, RRAM 0)"),
@@ -944,6 +960,21 @@ mod tests {
     }
 
     #[test]
+    fn no_image_gets_dmg_test_from_the_table() {
+        for i in table::IMAGES {
+            for dev in [false, true] {
+                for verbose in [false, true] {
+                    assert!(
+                        !features(&i, dev, verbose).contains(&"dmg-test"),
+                        "{}",
+                        i.bin
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn no_esp_image_gets_a_bench_only_feature() {
         for i in table::IMAGES
             .iter()
@@ -952,7 +983,7 @@ mod tests {
             for dev in [false, true] {
                 for verbose in [false, true] {
                     let f = features(i, dev, verbose);
-                    for bad in ["fault-test", "dev-stats"] {
+                    for bad in ["fault-test", "dev-stats", "dmg-test"] {
                         assert!(
                             !f.contains(&bad),
                             "{} (dev {dev}, verbose {verbose}): {f:?}",

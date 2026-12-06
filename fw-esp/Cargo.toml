@@ -247,6 +247,10 @@ coex-ble-off = []
 # Bench only, never in a release image: every boot panics until the fault console runs (the
 # hardware test of the fault console and its `erase`).
 fault-test = []
+# Bench only, never in a release image (the build marks it a bench image, which `cargo xtask sign`
+# refuses): with damaged-frame capture on, a share of clean received frames is corrupted and
+# diverted to the damaged-frame slot, to test recovery on hardware.
+dmg-test = ["em-radio/dmg-test"]
 # `bringup_esp` only: blink the RAK3112 TX LED (GPIO46). Never in a node image.
 bringup-rak3112 = []
 # The WiFi driver and the TCP/IP stack, shared by the OTA hotspot and the observer's station.

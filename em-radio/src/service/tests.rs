@@ -1281,6 +1281,8 @@ fn clean_frames_with_capture_on_take_the_normal_queue() {
     ) = damaged_rig();
     let ctl = port.control();
     assert!(ctl.set_damaged_capture(true));
+    // With the bench feature on, a share of clean frames would be diverted: none here.
+    let _ = ctl.dmg_test(Some(0));
     fake.st().damaged = false;
     drive(service, async {
         until("ready", || port.is_radio_ready()).await;
@@ -3404,4 +3406,120 @@ fn last_tx_start_is_stamped() {
         fake.raise(Irq::TX_DONE);
         until("tx end", || !port.is_tx_active()).await;
     });
+}
+
+#[cfg(feature = "dmg-test")]
+mod dmg_test {
+    use super::*;
+
+    const FRAME: [u8; 40] = [0x33; 40];
+
+    fn clean_rig(capture: bool, pct: u8) -> (Rig, crate::port::RadioControl) {
+        let (rig, _slot) = damaged_rig();
+        fake_clean(&rig);
+        let ctl = rig.port.control();
+        assert!(ctl.set_damaged_capture(capture));
+        assert_eq!(ctl.dmg_test(Some(pct)).map(|t| t.0), Some(pct));
+        (rig, ctl)
+    }
+
+    fn fake_clean(rig: &Rig) {
+        rig.fake.st().damaged = false;
+    }
+
+    #[test]
+    fn a_clean_frame_is_corrupted_into_the_slot_when_chosen() {
+        let _c = clock();
+        let (
+            Rig {
+                fake,
+                wake,
+                service,
+                mut port,
+                ..
+            },
+            ctl,
+        ) = clean_rig(true, 100);
+        drive(service, async {
+            until("ready", || port.is_radio_ready()).await;
+            fake.deliver(&FRAME, -70, 8);
+            until("captured", || ctl.damaged_stats().0 == 1).await;
+        });
+        assert_eq!(ctl.dmg_test(None), Some((100, 1)));
+        assert_eq!(port.stats().recv, 0);
+        assert_eq!(port.stats().recv_errors, 0, "real errors only");
+        assert_eq!(wake.take(), RadioEvent::RX);
+        let mut buf = [0u8; MAX_TRANS_UNIT];
+        assert_eq!(port.recv_raw(&mut buf), None);
+        let meta = ctl.take_damaged(&mut buf).unwrap();
+        assert_eq!((meta.len, meta.snr_q4, meta.rssi_dbm), (40, 8, -70));
+        let bits: u32 = buf[..40]
+            .iter()
+            .zip(&FRAME)
+            .map(|(a, b)| (a ^ b).count_ones())
+            .sum();
+        assert!((4..=8).contains(&bits), "{bits}");
+    }
+
+    #[test]
+    fn nothing_is_corrupted_with_capture_off() {
+        let _c = clock();
+        let (
+            Rig {
+                fake,
+                service,
+                mut port,
+                ..
+            },
+            ctl,
+        ) = clean_rig(false, 100);
+        drive(service, async {
+            until("ready", || port.is_radio_ready()).await;
+            for n in 1..=5 {
+                fake.deliver(&FRAME, -70, 8);
+                until("rx", || port.stats().recv == n).await;
+            }
+        });
+        assert_eq!(ctl.dmg_test(None), Some((100, 0)));
+        assert_eq!(ctl.damaged_stats(), (0, 0));
+        let mut buf = [0u8; MAX_TRANS_UNIT];
+        assert_eq!(ctl.take_damaged(&mut buf), None);
+        assert_eq!(port.recv_raw(&mut buf).map(|m| m.len), Some(40));
+        assert_eq!(&buf[..40], &FRAME, "delivered intact");
+    }
+
+    #[test]
+    fn a_share_of_clean_frames_is_diverted_and_the_rest_delivered() {
+        let _c = clock();
+        let (
+            Rig {
+                fake,
+                service,
+                mut port,
+                ..
+            },
+            ctl,
+        ) = clean_rig(true, 50);
+        let mut buf = [0u8; MAX_TRANS_UNIT];
+        drive(service, async {
+            until("ready", || port.is_radio_ready()).await;
+            for n in 1..=100u32 {
+                fake.deliver(&FRAME, -70, 8);
+                until("handled", || port.stats().recv + ctl.damaged_stats().0 == n).await;
+                // Empty both so neither the slot nor the queue fills.
+                let _ = ctl.take_damaged(&mut buf);
+                let _ = port.recv_raw(&mut buf);
+            }
+        });
+        let (_, injected) = ctl.dmg_test(None).unwrap();
+        assert!((25..=75).contains(&injected), "{injected}");
+        assert_eq!(port.stats().recv + injected, 100);
+        assert_eq!(port.stats().recv_errors, 0);
+    }
+
+    #[test]
+    fn the_share_is_capped_at_100_percent() {
+        let (_rig, ctl) = clean_rig(true, 0);
+        assert_eq!(ctl.dmg_test(Some(200)), Some((100, 0)));
+    }
 }

@@ -122,6 +122,9 @@ pub struct BuildArgs {
     pub fail_kib: Option<u32>,
     /// `build all` leaves out the ESP32-S3 images.
     pub no_esp: bool,
+    /// Bench only: one nRF52840 companion image with the radio's `dmg-test` feature, written
+    /// under a `-dmg-test` name. Never part of `build all`.
+    pub dmg_test: bool,
 }
 
 /// Arguments of `flash`.
@@ -221,11 +224,13 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         positional.push(first);
     }
     let (mut dev, mut target_kib, mut fail_kib, mut no_esp) = (false, None, None, false);
+    let mut dmg_test = false;
     let mut extras = Vec::new();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--dev" => dev = true,
             "--no-esp" => no_esp = true,
+            "--dmg-test" => dmg_test = true,
             "--target-kib" => target_kib = Some(kib("--target-kib", it.next())?),
             "--fail-kib" => fail_kib = Some(kib("--fail-kib", it.next())?),
             "--bringup" => push_once(&mut extras, extra(Board::Xiao, Role::Bringup)),
@@ -244,6 +249,13 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         }
         if dev {
             return Err("`build all` already builds the nRF54L15 -dev variants".into());
+        }
+        if dmg_test {
+            return Err(
+                "--dmg-test is a bench option: it builds one companion image, never \
+                        `build all`"
+                    .into(),
+            );
         }
         Selection::All
     } else {
@@ -267,6 +279,15 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
                 image.bin
             ));
         }
+        if dmg_test
+            && (image.chip != crate::table::Chip::Nrf52840
+                || image.role != crate::table::Role::Companion)
+        {
+            return Err(format!(
+                "--dmg-test only exists for nRF52840 companion images, not {}",
+                image.bin
+            ));
+        }
         Selection::One(image, dev)
     };
     Ok(Command::Build(BuildArgs {
@@ -275,6 +296,7 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         target_kib,
         fail_kib,
         no_esp,
+        dmg_test,
     }))
 }
 
@@ -566,6 +588,31 @@ mod tests {
         assert_eq!(img.bin, "rak3401_1w_companion");
         assert_eq!(p("build rak companion"), p("build rak3401-1w companion"));
         assert_eq!(p("build xiao room_server"), p("build xiao room-server"));
+    }
+
+    #[test]
+    fn dmg_test_is_a_bench_option_for_one_nrf52_companion() {
+        for ok in [
+            "build rak companion --dmg-test",
+            "build techo companion --dmg-test",
+        ] {
+            match p(ok).unwrap() {
+                Command::Build(a) => assert!(a.dmg_test, "{ok}"),
+                other => panic!("{other:?}"),
+            }
+        }
+        match p("build rak companion").unwrap() {
+            Command::Build(a) => assert!(!a.dmg_test),
+            other => panic!("{other:?}"),
+        }
+        for bad in [
+            "build all --dmg-test",
+            "build rak repeater --dmg-test",
+            "build xiao54 companion --dmg-test --dev",
+            "build xiaos3 companion --dmg-test",
+        ] {
+            assert!(p(bad).unwrap_err().contains("--dmg-test"), "{bad}");
+        }
     }
 
     #[test]

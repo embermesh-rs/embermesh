@@ -246,6 +246,10 @@ impl RadioCtl for RadioCtlAdapter {
     fn take_damaged(&mut self, buf: &mut [u8; MAX_TRANS_UNIT]) -> Option<RxMeta> {
         self.ctl.take_damaged(buf)
     }
+
+    fn dmg_test(&mut self, pct: Option<u8>) -> Option<(u8, u32)> {
+        self.ctl.dmg_test(pct)
+    }
 }
 
 #[cfg(test)]
