@@ -34,7 +34,7 @@ use embermesh::ui::{
 };
 use heapless::{String, Vec};
 
-use em_app::signals::{FIND_UI, find_left_ms, publish_find};
+use em_app::signals::{FIND_UI, FIND_UNTIL, find_left_ms};
 
 use crate::board::{DisplayHw, DisplaySpec};
 #[cfg(feature = "epd")]
@@ -42,6 +42,7 @@ use crate::chip::ssd1681::Ssd1681;
 use crate::chip::st7735::{Error, St7735};
 use crate::pure::blink::msg_flash_allowed;
 use crate::pure::epd_sched::FullSchedule;
+use crate::pure::find_silence::FindSilence;
 use crate::pure::light::{Cause, Light};
 use crate::pure::logo_art;
 use crate::pure::melody::{self, Note};
@@ -458,7 +459,10 @@ static MELODY: Signal<CriticalSectionRawMutex, &'static [Note]> = Signal::new();
 /// Starts a melody and returns at once: the buzzer task plays it, so the UI keeps sampling the
 /// buttons (a melody blocking the UI task lost short presses).
 async fn play(notes: &'static [Note]) {
-    MELODY.signal(notes);
+    // The alarm owns the buzzer while it sounds; a melody would play stale after it.
+    if !ALARM_ON.load(Ordering::Acquire) {
+        MELODY.signal(notes);
+    }
 }
 
 /// The find-me alarm is sounding: the buzzer task repeats [`melody::FIND_ALARM`], muted or not,
@@ -483,13 +487,19 @@ fn set_alarm(on: bool) {
 /// for the alert.
 #[embassy_executor::task]
 pub async fn buzzer_task() {
+    // Whether the last pass sounded the alarm: its exit drops any melody asked for meanwhile.
+    let mut alarmed = false;
     loop {
         if ALARM_ON.load(Ordering::Acquire) {
+            if !alarmed {
+                // A signal from before this start must not cancel the first cycle.
+                ALARM_CHANGED.reset();
+                alarmed = true;
+            }
             let left = em_app::signals::find_left_ms(Instant::now().as_millis() as u32);
             if left == 0 {
                 // Timed out without the UI having stopped it yet.
                 ALARM_ON.store(false, Ordering::Release);
-                MELODY.reset();
                 continue;
             }
             // One cycle, cut short by a stop or by the alert's end.
@@ -502,10 +512,16 @@ pub async fn buzzer_task() {
             embassy_nrf::pac::P0.outclr().write(|w| w.0 = BUZZER_PIN);
             continue;
         }
+        if alarmed {
+            alarmed = false;
+            MELODY.reset();
+        }
         match select(MELODY.wait(), ALARM_CHANGED.wait()).await {
             Either::First(notes) => {
                 crate::btrace!("MELODY start {} notes", notes.len());
-                play_now(notes).await;
+                // The alarm starting cuts the melody short.
+                let _ = select(play_now(notes), ALARM_CHANGED.wait()).await;
+                embassy_nrf::pac::P0.outclr().write(|w| w.0 = BUZZER_PIN);
                 crate::btrace!("MELODY end");
             }
             Either::Second(()) => {}
@@ -891,9 +907,19 @@ pub async fn display_task(
     let mut find_on = false;
     let mut light_before_find = false;
     let mut find_secs_shown = u32::MAX;
+    // A press silenced the alert here (the alarm and the overlay) for this `FIND_UNTIL`. The role
+    // is the only one that clears `FIND_UNTIL`; if its stop does not show within about 2 s the
+    // device stays quiet and the buttons stop being used up.
+    let mut find_silence = FindSilence::new();
     loop {
         let now = Instant::now();
-        let find_left = find_left_ms(ms());
+        let until = FIND_UNTIL.load(Ordering::Acquire);
+        find_silence.sync(until);
+        let find_left = if find_silence.silenced() {
+            0
+        } else {
+            find_left_ms(ms())
+        };
         if find_left > 0 {
             if !find_on {
                 find_on = true;
@@ -1036,8 +1062,8 @@ pub async fn display_task(
                 let _ = batch.push(ev);
             }
             Either5::Fourth(()) => {
+                // The role stops the alert on low battery; the alarm goes quiet here too.
                 set_alarm(false);
-                publish_find(0);
                 low_battery(
                     &mut u,
                     &mut Screen {
@@ -1097,11 +1123,16 @@ pub async fn display_task(
                 u8::from(u.light.lit())
             );
             // The alert: any press stops it and is used up, with the gesture it starts.
-            if find_on {
+            if find_on || find_silence.swallowing(ms()) {
                 if let BtnEvent::Press(b) = ev {
                     u.swallow.arm(b, ms());
                 }
+                // Ask the role to stop it, and silence it here at once in case the event is lost.
                 request(EV_FIND_STOP);
+                set_alarm(false);
+                if find_on {
+                    find_silence.silence(FIND_UNTIL.load(Ordering::Acquire), ms());
+                }
                 continue;
             }
             let mut gesture = None;
