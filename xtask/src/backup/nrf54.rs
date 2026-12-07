@@ -320,6 +320,128 @@ pub(super) fn restore(l: &'static Layout, probe: &Probe, dir: &Path, wait_s: u64
     Ok(())
 }
 
+/// The download format of a foreign image of `format`, and the file name of its private copy.
+fn foreign_format(format: em_flashrules::Format) -> Result<(Format, &'static str)> {
+    match format {
+        em_flashrules::Format::IntelHex => Ok((Format::Hex, "foreign.hex")),
+        em_flashrules::Format::Elf => Ok((Format::Elf, "foreign.elf")),
+        em_flashrules::Format::RawBin => Ok((Format::Bin(0), "foreign.bin")),
+        other => Err(Error::from(format!(
+            "{other} is not a format the nRF54L15 takes"
+        ))),
+    }
+}
+
+/// Flashes a foreign image (`flash <board> --foreign <file>`), which `em-flashrules` has
+/// accepted: Intel HEX, ELF or a raw binary from 0.
+///
+/// The order: the backup is copied privately and verified, and must hold `full.bin`, `bond.bin`
+/// and `lfs.bin`; the image is copied privately and, if HEX or ELF, checked by `elf-guard.py`;
+/// the probe must be there once; the node's bond store and `/lfs` must be what the backup holds
+/// (a backup older than the node, or of another node, is refused); `before_write` runs and may
+/// refuse. Only then is the private copy downloaded (read-back verify, sector erase only), the
+/// boot marker cleared, the target reset and the attach check run.
+///
+/// # Errors
+///
+/// Any check failing (nothing is written then), or the download or the reset failing (the error
+/// names the restore command). An attach check that fails after a verified download is only a
+/// warning: the other firmware may keep SWD unreachable.
+pub(super) fn flash_foreign(
+    l: &'static Layout,
+    probe: &Probe,
+    root: &Path,
+    image: &super::ForeignImage<'_>,
+    backup: &Path,
+    wait_s: u64,
+    before_write: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    let (fmt, name) = foreign_format(image.format)?;
+    let tmp = private_verified_copy(l, backup)?;
+    for f in ["full.bin", "bond.bin", "lfs.bin"] {
+        if !lists(tmp.path(), l, f)? {
+            return Err(Error::from(format!(
+                "--backup {}: {f} is not in the manifest; nothing was touched",
+                backup.display()
+            )));
+        }
+    }
+    // The file that is checked is the file that is written.
+    let copy = tmp.path().join(name);
+    write_private(&copy, image.bytes)?;
+    if matches!(fmt, Format::Elf | Format::Hex) {
+        guard(root, fmt == Format::Hex, &copy)
+            .map_err(|e| Error::from(format!("elf-guard refused the image: {e}")))?;
+    }
+    probe.check()?;
+    for f in ["bond.bin", "lfs.bin"] {
+        let now = probe.read_words(addr(l, f), size(l, f) / 4)?;
+        if now != read_regular(&tmp.path().join(f))? {
+            return Err(Error::from(format!(
+                "{f}: the node's data differs from the backup (the backup is older than the \
+                 node, or of another node); run cargo xtask backup again. Nothing was written"
+            )));
+        }
+    }
+    before_write()?;
+    let restore = format!(
+        "Put EmberMesh back with `cargo xtask restore {} --serial {} {}`",
+        l.board,
+        probe.selector(),
+        backup.display()
+    );
+    probe.download(fmt, &copy).map_err(|e| {
+        Error::from(format!(
+            "flash --foreign: the download failed ({e}). {restore}"
+        ))
+    })?;
+    clear_boot_marker(probe)
+        .and_then(|()| probe.reset())
+        .map_err(|e| {
+            Error::from(format!(
+                "flash --foreign: the image is written and verified, but clearing the boot marker \
+                 or the reset failed ({e}). {restore}"
+            ))
+        })?;
+    // The download was verified. The other firmware may keep SWD unreachable while it runs (it
+    // may sleep or reuse the pins), so an attach failure here is not an error of the flash.
+    match attach_check(probe, wait_s, "flashed") {
+        Ok(()) => eprintln!("flash --foreign ok, attach ok after {wait_s}s"),
+        Err(e) => eprintln!(
+            "warning: {e}. The image was written and verified; the other firmware may keep SWD \
+             unreachable. {restore}"
+        ),
+    }
+    Ok(())
+}
+
+/// Flashes a foreign image to the nRF54L15 `board` on the probe `serial`; see [`flash_foreign`].
+///
+/// # Errors
+///
+/// See [`flash_foreign`]; also a probe selector that is missing or refused for the board.
+pub fn run_flash_foreign(
+    root: &Path,
+    board: Board,
+    serial: &str,
+    image: &super::ForeignImage<'_>,
+    backup: &Path,
+    before_write: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    let probe = probe_for(board, Some(serial))?;
+    announce(board, &probe, "flash --foreign");
+    let wait = attach_wait(std::env::var("NRF54_ATTACH_WAIT_S").ok().as_deref())?;
+    flash_foreign(
+        layout(board),
+        &probe,
+        root,
+        image,
+        backup,
+        wait,
+        before_write,
+    )
+}
+
 /// One step of `recover`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {

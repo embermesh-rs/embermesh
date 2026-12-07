@@ -12,6 +12,8 @@ usage: cargo xtask <command>
   list
   flash <board> <role> [--dev] [--serial <SERIAL>] [--erase-data --backup <dir> | --backup <dir>]
   flash <board> --image <elf> [--serial <SERIAL>] [--erase-data] [--backup <dir>]
+  flash <board> --foreign <file> --image-for <board> --serial <SERIAL> --backup <dir>
+        [--replace-bootloader]
   backup <board> [--serial <SERIAL>] <dir>
   restore <board> [--serial <SERIAL>] <dir> [--app backup|none|<role> | --image <file>]
           [--data-only] [--safety-backup <dir>] [--clone-identity]
@@ -50,6 +52,14 @@ VID:PID:SERIAL (required for xiao54lr: no default probe); for the ESP32-S3 board
 node that runs another image (no ESP-IDF partition table, or other bond and /lfs windows) is
 flashed only with --backup <dir>, a verified backup of that very node. --erase-data erases
 the bond store and /lfs first (also needs --backup).
+flash --foreign writes firmware not built here (for example a MeshCore release file), checked
+against the board first. ESP32-S3: an app `.bin`, written to the app slot of the node's own
+partition table, or a `-merged.bin` from 0x0, which also needs --replace-bootloader. nRF52840: a
+`.uf2` inside the app area (DFU `.zip` packages are refused). nRF54L15: Intel HEX, ELF or raw
+`.bin` below the bond store. xtask cannot check which board a file was built for, so
+--image-for <board> is your statement of it; it must be the board flashed. --serial and --backup <dir>, a current
+`cargo xtask backup` of this node, are required. Go back with `cargo xtask restore`. It takes no role, --image, --dev,
+--dmg-test, --crypto-v2 or --erase-data.
 backup, restore, recover: the nRF54L15 (xiao54), the nRF52840 and the ESP32-S3 boards work.
 For xiao54, --serial is the probe selector VID:PID:SERIAL (default: NRF54_PROBE); xiao54lr
 (its LR2021 images differ from the default probe's SX1262 board) requires --serial, with no
@@ -81,6 +91,8 @@ pub enum Command {
     Flash(FlashArgs),
     /// Flash an ELF given by path.
     FlashImage(FlashImageArgs),
+    /// Flash firmware that was not built here, after checking it against the board.
+    FlashForeign(FlashForeignArgs),
     /// Back up, restore or recover a board.
     Backup(crate::backup::args::BackupCommand),
     /// Sign ESP32-S3 OTA packages in place.
@@ -147,6 +159,24 @@ pub struct FlashArgs {
     pub dmg_test: bool,
     /// Experimental: flash the `-cryptov2` image `build --crypto-v2` wrote (nRF52840 companion).
     pub crypto_v2: bool,
+}
+
+/// Arguments of `flash <board> --foreign <file>`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FlashForeignArgs {
+    /// The board.
+    pub board: Board,
+    /// The firmware file to write.
+    pub file: std::path::PathBuf,
+    /// Board serial (nRF52840), probe selector (nRF54L15) or MAC (ESP32-S3).
+    pub serial: String,
+    /// A current backup of the node.
+    pub backup: std::path::PathBuf,
+    /// Also replace the ESP32-S3 bootloader and partition table (a merged image).
+    pub replace_bootloader: bool,
+    /// The board the user says the image was built for (`--image-for`); flashing goes ahead only
+    /// when it is `board`.
+    pub image_for: Board,
 }
 
 /// Arguments of `flash <board> --image <file>`.
@@ -343,8 +373,28 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
     let (mut dev, mut serial, mut positional, mut file) = (false, None, Vec::new(), None);
     let (mut erase_data, mut backup) = (false, None);
     let (mut dmg_test, mut crypto_v2) = (false, false);
+    let (mut foreign, mut replace_bootloader, mut built_for) = (None, false, None);
+    // Flags the --foreign path refuses to see twice (the other paths keep the last value).
+    const ONCE: [&str; 5] = [
+        "--foreign",
+        "--image-for",
+        "--backup",
+        "--serial",
+        "--replace-bootloader",
+    ];
+    let mut twice = None;
+    let mut seen: Vec<&str> = Vec::new();
     while let Some(a) = it.next() {
+        if let Some(f) = ONCE.iter().find(|f| **f == a) {
+            if seen.contains(f) {
+                twice = twice.or(Some(*f));
+            }
+            seen.push(f);
+        }
         match a.as_str() {
+            "--foreign" => foreign = Some(it.next().ok_or("--foreign needs a file")?),
+            "--replace-bootloader" => replace_bootloader = true,
+            "--image-for" => built_for = Some(it.next().ok_or("--image-for needs a board")?),
             "--dev" => dev = true,
             "--dmg-test" => dmg_test = true,
             "--crypto-v2" => crypto_v2 = true,
@@ -355,6 +405,42 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
             s if s.starts_with("--") => return Err(format!("unknown option `{s}`")),
             _ => positional.push(a),
         }
+    }
+    if let Some(foreign) = foreign {
+        if let Some(flag) = twice {
+            return Err(format!("{flag} given twice"));
+        }
+        let refused = [
+            (file.is_some(), "--image"),
+            (dev, "--dev"),
+            (dmg_test, "--dmg-test"),
+            (crypto_v2, "--crypto-v2"),
+            (erase_data, "--erase-data"),
+        ];
+        if let Some((_, flag)) = refused.iter().find(|(set, _)| *set) {
+            return Err(format!("--foreign cannot be combined with {flag}"));
+        }
+        let [board] = positional.as_slice() else {
+            return Err(
+                "usage: flash <board> --foreign <file> --image-for <board> --serial <SERIAL> \
+                 --backup <dir> [--replace-bootloader] (no role)"
+                    .into(),
+            );
+        };
+        return parse_foreign(
+            board,
+            foreign,
+            serial,
+            backup,
+            replace_bootloader,
+            built_for,
+        );
+    }
+    if replace_bootloader {
+        return Err("--replace-bootloader only goes with --foreign".into());
+    }
+    if built_for.is_some() {
+        return Err("--image-for only goes with --foreign".into());
     }
     if let Some(file) = file {
         let [board] = positional.as_slice() else {
@@ -403,6 +489,63 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         backup: backup.map(Into::into),
         dmg_test,
         crypto_v2,
+    }))
+}
+
+/// The `flash <board> --foreign <file>` arguments. Unlike the other flash paths, `--serial` and
+/// `--backup` are required on every chip, and `--backup` is not an ESP32-S3-only option here.
+fn parse_foreign(
+    board: &str,
+    file: String,
+    serial: Option<String>,
+    backup: Option<String>,
+    replace_bootloader: bool,
+    image_for: Option<String>,
+) -> Result<Command, String> {
+    use crate::backup::esp32s3::espflash::mac_arg;
+    use crate::flash::{valid_probe, valid_serial};
+    if file.is_empty() || file.starts_with('-') {
+        return Err("file name must not start with '-'".into());
+    }
+    let board = Board::parse(board).ok_or_else(|| format!("unknown board `{board}`"))?;
+    let image_for = image_for.ok_or(
+        "flash --foreign needs --image-for <board>: xtask cannot check which board the file was \
+         built for, so you state it",
+    )?;
+    let image_for = Board::parse(&image_for)
+        .ok_or_else(|| format!("--image-for: unknown board `{image_for}`"))?;
+    let serial = serial.ok_or("flash --foreign needs --serial <SERIAL>")?;
+    let backup = backup.ok_or(
+        "flash --foreign needs --backup <dir>, a current `cargo xtask backup` of this node",
+    )?;
+    if backup.is_empty() || backup.starts_with('-') {
+        return Err("--backup needs a directory name that does not start with '-'".into());
+    }
+    match board {
+        Board::XiaoEsp32s3 | Board::Rak3112 => {
+            mac_arg(&serial).map_err(|e| e.to_string())?;
+        }
+        Board::Xiao54 | Board::Xiao54Lr2021 => {
+            if !valid_probe(&serial) {
+                return Err(format!(
+                    "--serial for {board} is a probe selector VID:PID:SERIAL, not `{serial}`"
+                ));
+            }
+            crate::backup::require_probe_serial(board, Some(&serial)).map_err(|e| e.to_string())?;
+        }
+        Board::Xiao | Board::HeltecT1 | Board::Rak3401 | Board::Techo => {
+            if !valid_serial(&serial) {
+                return Err(format!("--serial `{serial}` is not a board serial"));
+            }
+        }
+    }
+    Ok(Command::FlashForeign(FlashForeignArgs {
+        board,
+        file: file.into(),
+        serial,
+        backup: backup.into(),
+        replace_bootloader,
+        image_for,
     }))
 }
 
@@ -772,6 +915,152 @@ mod tests {
         let err = p("build all --fail-kib 4194304").unwrap_err();
         assert!(err.contains("too large"), "{err}");
         assert!(p("build rak companion --target-kib 99999999999").is_err());
+    }
+
+    #[test]
+    fn foreign_flash_parses_on_every_chip() {
+        for (b, serial) in [
+            ("xiaos3", "AA:BB:CC:DD:EE:FF"),
+            ("rak3112", "aabbccddeeff"),
+            ("xiao", "0123456789ABCDEF"),
+            ("rak", "0123456789ABCDEF"),
+            ("xiao54", "2886:0066:0123ABCD"),
+            ("xiao54lr", "2886:0066:0123ABCD"),
+        ] {
+            let Ok(Command::FlashForeign(f)) = p(&format!(
+                "flash {b} --foreign f.bin --image-for {b} --serial {serial} --backup /d"
+            )) else {
+                panic!("{b}: parse failed")
+            };
+            assert_eq!(f.board, Board::parse(b).unwrap());
+            assert_eq!(f.file, std::path::Path::new("f.bin"));
+            assert_eq!(f.serial, serial);
+            assert_eq!(f.backup, std::path::Path::new("/d"));
+            assert!(!f.replace_bootloader);
+            assert_eq!(f.image_for, f.board);
+        }
+        // --image-for takes a canonical name or an alias, and may name another board: the
+        // dispatcher refuses that, with both names.
+        let Ok(Command::FlashForeign(f)) = p(
+            "flash xiao54lr --foreign z.hex --image-for xiao-nrf54l15 --serial 2886:0066:0123ABCD \
+             --backup d",
+        ) else {
+            panic!("parse failed")
+        };
+        assert_eq!((f.board, f.image_for), (Board::Xiao54Lr2021, Board::Xiao54));
+        let Ok(Command::FlashForeign(f)) = p(
+            "flash --replace-bootloader xiaos3 --foreign m.bin --image-for xiaos3 --serial \
+             AA:BB:CC:DD:EE:FF --backup d",
+        ) else {
+            panic!("parse failed")
+        };
+        assert!(f.replace_bootloader);
+    }
+
+    #[test]
+    fn foreign_flash_refusals() {
+        let ok = "--image-for xiaos3 --serial AA:BB:CC:DD:EE:FF --backup d";
+        for (s, want) in [
+            ("flash xiaos3 repeater --foreign f.bin", "role"),
+            ("flash xiaos3 --foreign f.bin --image a.elf", "--image"),
+            ("flash xiao54 --foreign f.bin --dev", "--dev"),
+            ("flash xiao --foreign f.bin --dmg-test", "--dmg-test"),
+            ("flash xiao --foreign f.bin --crypto-v2", "--crypto-v2"),
+            ("flash xiaos3 --foreign f.bin --erase-data", "--erase-data"),
+            ("flash xiaos3 --foreign -x", "'-'"),
+            ("flash bogus --foreign f.bin", "unknown board"),
+            ("flash --foreign f.bin", "usage:"),
+        ] {
+            let e = p(&format!("{s} {ok}")).unwrap_err();
+            assert!(e.contains(want), "{s}: {e}");
+        }
+        assert!(
+            p("flash xiaos3 --foreign")
+                .unwrap_err()
+                .contains("needs a file")
+        );
+        // --serial and --backup are required on every chip.
+        for b in ["xiaos3", "xiao", "xiao54", "xiao54lr"] {
+            let e = p(&format!("flash {b} --foreign f --image-for {b} --backup d")).unwrap_err();
+            assert!(e.contains("--serial"), "{b}: {e}");
+            let e = p(&format!("flash {b} --foreign f --image-for {b} --serial x")).unwrap_err();
+            assert!(e.contains("--backup"), "{b}: {e}");
+            // --image-for is required too, and must name a board.
+            let e = p(&format!("flash {b} --foreign f --serial x --backup d")).unwrap_err();
+            assert!(e.contains("needs --image-for <board>"), "{b}: {e}");
+            let e = p(&format!(
+                "flash {b} --foreign f --image-for bogus --serial x --backup d"
+            ))
+            .unwrap_err();
+            assert!(e.contains("--image-for: unknown board `bogus`"), "{b}: {e}");
+        }
+        assert!(
+            p("flash xiaos3 --foreign f --image-for")
+                .unwrap_err()
+                .contains("needs a board")
+        );
+        assert!(p("flash xiaos3 --foreign f --image-for xiaos3 --serial AA:BB:CC:DD:EE:FF --backup --dev").is_err());
+        assert!(
+            p("flash xiaos3 --foreign f --image-for xiaos3 --serial AA:BB:CC:DD:EE:FF --backup")
+                .is_err()
+        );
+        // Board-appropriate serial validation.
+        assert!(
+            p("flash xiaos3 --foreign f --image-for xiaos3 --serial 0123456789ABCDEF --backup d")
+                .is_err()
+        );
+        assert!(p("flash xiao --foreign f --image-for xiao --serial a/b --backup d").is_err());
+        assert!(
+            p("flash xiao --foreign f --image-for xiao --serial 2886:0066:AB --backup d").is_err()
+        );
+        assert!(
+            p("flash xiao54 --foreign f --image-for xiao54 --serial 0123ABCD --backup d").is_err()
+        );
+        let e = p(&format!(
+            "flash xiao54lr --foreign f --image-for xiao54lr --serial {} --backup d",
+            "2886:0066:69C403A1" // the xiao54 default probe
+        ))
+        .unwrap_err();
+        assert!(e.contains("default probe"), "{e}");
+    }
+
+    #[test]
+    fn foreign_flags_given_twice_are_refused() {
+        let base =
+            "flash xiaos3 --foreign f --image-for xiaos3 --serial AA:BB:CC:DD:EE:FF --backup d";
+        for (extra, flag) in [
+            ("--foreign g", "--foreign"),
+            ("--image-for rak3112", "--image-for"),
+            ("--backup e", "--backup"),
+            ("--serial AA:BB:CC:DD:EE:00", "--serial"),
+            (
+                "--replace-bootloader --replace-bootloader",
+                "--replace-bootloader",
+            ),
+        ] {
+            let e = p(&format!("{base} {extra}")).unwrap_err();
+            assert_eq!(e, format!("{flag} given twice"), "{extra}");
+        }
+        // The other flash paths are unchanged: the last --serial wins there.
+        let Ok(Command::Flash(f)) =
+            p("flash rak companion --serial 0123456789ABCDEF --serial FEDCBA9876543210")
+        else {
+            panic!("parse failed")
+        };
+        assert_eq!(f.serial.as_deref(), Some("FEDCBA9876543210"));
+    }
+
+    #[test]
+    fn replace_bootloader_needs_foreign() {
+        for s in [
+            "flash xiaos3 repeater --replace-bootloader --serial AA:BB:CC:DD:EE:FF",
+            "flash xiaos3 --image a.elf --replace-bootloader",
+            "flash xiaos3 repeater --image-for xiaos3 --serial AA:BB:CC:DD:EE:FF",
+            "flash xiaos3 --image a.elf --image-for xiaos3",
+        ] {
+            let e = p(s).unwrap_err();
+            assert!(e.contains("only goes with --foreign"), "{s}: {e}");
+        }
     }
 
     #[test]

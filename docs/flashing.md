@@ -26,8 +26,10 @@ EmberMesh without a cable, see [ota.md](ota.md).
   repeaters over a wire or ESP-NOW. They are released for the XIAO nRF52840, RAK3401 and XIAO
   ESP32-S3; the RAK3112 ones are dev and test only ([bridges.md](bridges.md)).
 - Do not erase the whole chip. The firmware keeps its identity, settings, contacts and BLE bonds in
-  flash outside the app area, and a UF2 flash leaves them alone. A whole-chip erase loses them. On
-  the ESP32-S3 boards only `recover` erases the whole flash.
+  flash outside the app area, and a UF2 flash of an EmberMesh image leaves them alone. Another
+  firmware's UF2 may not: it can erase or reformat them, so use [`flash --foreign`](#flashing-other-firmware-foreign-images)
+  with a backup. A whole-chip erase loses them. On the ESP32-S3 boards only `recover` erases the
+  whole flash.
 - Coming from MeshCore on a XIAO nRF52840? MeshCore's "format" UF2 does not reset an EmberMesh
   node's BLE bond store (the bonds live outside what that UF2 touches). Before you pair a phone
   that has forgotten the node, use the CLI `erase` (a factory reset: it formats `/lfs` and erases
@@ -745,6 +747,152 @@ BOOT while you plug it in, then run the command.
 After a refusal or a failure, xtask resets the board so the firmware runs again. If the message
 says the board was left in its ROM loader, or that the reset failed, press EN/RESET or unplug it
 and plug it in again. A read, write or erase that overruns its time limit is stopped.
+
+## Flashing other firmware (foreign images)
+
+A foreign image is firmware this project did not build, for example a MeshCore or ZephCore
+release file. Use `cargo xtask flash --foreign` to try one, with a backup so you can go back. The
+command checks the file against the board first, shows a warning, and only then writes. It works
+on every board in the table at the top of this page.
+
+```text
+cargo xtask flash <board> --foreign <file> --image-for <board> --serial <SERIAL> --backup <dir>
+                  [--replace-bootloader]
+```
+
+| Option | Meaning |
+|---|---|
+| `<board>` | The board you are flashing, with no role |
+| `--foreign <file>` | The firmware file |
+| `--image-for <board>` | The board the file was built for. xtask cannot tell from the file, so you state it. It must be the same board as `<board>`, or nothing is written |
+| `--serial <SERIAL>` | Required: the MAC on the ESP32-S3 boards, the board serial on the nRF52840 boards, the probe selector `VID:PID:SERIAL` on the nRF54L15 boards |
+| `--backup <dir>` | Required: a current `cargo xtask backup` of this node |
+| `--replace-bootloader` | ESP32-S3 only: allow a merged image, which also replaces the bootloader and partition table |
+
+Each of `--foreign`, `--image-for`, `--backup`, `--serial` and `--replace-bootloader` may be given
+only once. The command takes no role, `--image`, `--dev` or `--erase-data`.
+
+### Take a backup first
+
+Run `cargo xtask backup` on this node, with the firmware it runs now, right before you flash. See
+the backup section for your chip: [nRF52840](#back-up-an-nrf52840-board),
+[nRF54L15](#1-back-up) or [ESP32-S3](#back-up). The backup is what lets you go back, and it
+holds the node's identity.
+
+xtask checks the backup against the node before it writes, and refuses a backup that does not
+match. On the nRF52840 boards it compares only the app with the backup: the bond store and `/lfs`
+cannot be read without the `maint` image. A backup taken earlier may then hold stale data, so take
+a new one right before each flash.
+
+### Which file to use
+
+Use a file from the MeshCore or ZephCore release page for your exact board. xtask checks the chip
+and the layout, not the board model, so a file for another board of the same chip can pass.
+
+| Chip | File | Notes |
+|---|---|---|
+| ESP32-S3 | The `-merged.bin`, with `--replace-bootloader` | Written from address 0. It replaces the bootloader and partition table |
+| ESP32-S3 | The app `.bin` | Only when the node already runs a non-EmberMesh partition table, for example stock MeshCore. It goes into the app slot of the node's own table. On a node with EmberMesh's table, or no valid table, it is refused (`E_ESP_NODE_TABLE`): use the `-merged.bin` |
+| nRF52840 | The `.uf2` | Never the DFU `.zip`; it is refused (`E_DFU_ZIP`). The file must lie in the app area of the board |
+| nRF54L15 | Intel HEX (`.hex`), ELF, or a raw `.bin` | For example a ZephCore `.hex`. It must lie below the bond store |
+
+Examples checked on hardware: on a RAK3112, MeshCore 1.19.0
+`RAK_3112_repeater-*.bin` (the app alone, over the node's stock table) and
+`RAK_3112_companion_radio_usb-*-merged.bin`; on a XIAO nRF54L15, ZephCore
+`xiao_nrf54l15-nrf54l15-cpuapp-repeater-*.hex`. The nRF52840 path has been tested in the simulator
+only, not on a board.
+
+```sh
+# RAK3112, app only (the node runs stock MeshCore)
+cargo xtask backup rak3112 --serial AA:BB:CC:DD:EE:FF ~/em-backup/rak3112
+cargo xtask flash rak3112 --foreign ~/Downloads/RAK_3112_repeater-v1.19.0-a292187.bin \
+  --image-for rak3112 --serial AA:BB:CC:DD:EE:FF --backup ~/em-backup/rak3112
+
+# RAK3112, merged image
+cargo xtask flash rak3112 --foreign ~/Downloads/RAK_3112_companion_radio_usb-v1.19.0-a292187-merged.bin \
+  --image-for rak3112 --serial AA:BB:CC:DD:EE:FF --backup ~/em-backup/rak3112 --replace-bootloader
+
+# XIAO nRF54L15 (the serial is the probe selector from `probe-rs list`)
+cargo xtask flash xiao54 --foreign ~/Downloads/xiao_nrf54l15-nrf54l15-cpuapp-repeater-c6e4958.hex \
+  --image-for xiao54 --serial 2886:0066:ABC12345 --backup ~/em-backup/xiao54
+```
+
+These are MeshCore 1.19.0 and ZephCore 1.18.3 release files; these three runs were tested on
+hardware and then undone with `cargo xtask restore`. Use the names of the files you downloaded.
+
+### What the warning says
+
+After the checks pass and before the first write, the command prints a warning on standard error.
+It has this shape (the details differ by chip):
+
+```text
+FOREIGN IMAGE <file> (<format>, <n> bytes, sha256 <first 16 digits>)
+  board <board> (<chip>), node <MAC> | probe <probe> | node <serial>
+  writes <address range> <what>
+  This replaces EmberMesh. The other firmware may erase, reformat or misread the node's
+  identity, settings, contacts and BLE bonds. They are in the backup <dir>.
+  W_IDENTITY_AT_RISK: ...
+  (more warnings, each with its code)
+  To go back: cargo xtask restore <board> --serial <SERIAL> <dir>
+```
+
+On the nRF52840 boards it adds a line saying that only the app was compared with the backup, so
+take the backup right before flashing. Read the address ranges and the sha256 before you let the
+write go on. The last line is the command that puts the node back.
+
+### Refusals and warnings
+
+A refusal (`E_*`) stops the command with nothing written. A warning (`W_*`) is printed and the
+write goes on. Do not look for a way around a refusal; get the right file instead.
+
+| Code | Meaning |
+|---|---|
+| `E_EMPTY` | The file has no bytes |
+| `E_FORMAT_UNKNOWN` | The content is none of UF2, an ESP-IDF image, Intel HEX, ELF or a raw Cortex-M binary. xtask reads the content, not the file name |
+| `E_TOO_BIG` | The file is larger than the flash, or than 48 MiB |
+| `E_WRONG_CHIP` | The file is for another chip, for example a UF2 on an ESP32-S3 |
+| `E_WRONG_FORMAT` | Right chip, wrong kind of file for it, for example a `.hex` on an nRF52840, which takes a `.uf2` |
+| `E_DFU_ZIP` | A DFU `.zip` package. Use the `.uf2` of the same release |
+| `E_ESP_CHIP_ID` | The ESP image header is not for an ESP32-S3 |
+| `E_ESP_FLASH_SIZE` | The image asks for more flash than the board has |
+| `E_ESP_TABLE` | The partition table of a merged image is invalid, or its app slot holds no ESP32-S3 app |
+| `E_ESP_IMAGE_CORRUPT` | An ESP image whose segments, checksum or SHA-256 do not fit: a cut-off download or a damaged file |
+| `E_ESP_APP_HEADER` | An ESP image that is neither a merged image nor an app |
+| `E_ESP_NODE_TABLE` | An app `.bin`, but the node's partition table is missing, invalid or EmberMesh's own, so there is no slot for it. Use the `-merged.bin` |
+| `E_ESP_APP_SLOT_SIZE` | The app is larger than its slot |
+| `E_UF2_MALFORMED` | A bad UF2 file (magic, block size, alignment, numbering or duplicate blocks) |
+| `E_UF2_FAMILY` | A UF2 block that is not for the nRF52840 |
+| `E_UF2_BASE` | The lowest address is not the board's app base. The file is for another bootloader layout or board |
+| `E_UF2_RANGE` | Data at or above the end of the app area (`0xD0000`) |
+| `E_HEX_MALFORMED` | An Intel HEX file that does not parse |
+| `E_ELF_MALFORMED` | An ELF file that is not a well-formed 32-bit little-endian image with loadable data |
+| `E_NRF54_RANGE` | Data outside the nRF54L15 app area, `0x0` to `0x14A000` |
+| `W_IDENTITY_AT_RISK` | Always given. The other firmware may erase, reformat or misread the data in EmberMesh's windows |
+| `W_OVERWRITES_DATA` | The write covers one of EmberMesh's data windows (the bond store or `/lfs`) |
+| `W_ESP_FLASH_SMALLER` | The ESP image header names less flash than the board has |
+| `W_REPLACES_BOOTLOADER` | A merged image replaces the bootloader and partition table |
+| `W_DATA_UNDER_PARTITION` | A partition of the new table covers an EmberMesh data window, so the other firmware may write there later |
+| `W_BOARD_NOT_IN_IMAGE` | The file does not say which board it was built for. This is why `--image-for` is required |
+
+Two more stops are not codes. A merged image without `--replace-bootloader` stops with a message
+that asks for it. `--image-for` naming another board than `<board>` stops with both names.
+
+### Go back
+
+`cargo xtask restore` puts the backup back, with the firmware and data you had. The warning's last
+line gives the exact command:
+
+```sh
+cargo xtask restore rak3112 --serial AA:BB:CC:DD:EE:FF ~/em-backup/rak3112
+```
+
+Both the RAK3112 and the XIAO nRF54L15 examples above were restored this way on hardware. For the
+chip-specific restore steps and options see the backup sections above.
+
+### Same rules in a crate
+
+The checks live in the `em-flashrules` crate, not in xtask. It does no I/O, is `no_std`, and builds
+for WebAssembly, so the planned web flasher can apply the same rules.
 
 ## After flashing
 

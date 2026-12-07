@@ -105,6 +105,7 @@ out next to it (`../ember-meshcore`), see [docs/building.md](docs/building.md).
 | `em-app/` | Storage, BLE, USB and companion link, clock |
 | `em-host/` | Host simulator and test scenarios |
 | `em-conformance/` | Replays the `ember-meshcore` golden vectors into the roles, CLI and prefs |
+| `em-flashrules/` | The checks `cargo xtask flash --foreign` applies to firmware not built here (`no_std`, no I/O) |
 | `fw-nrf/` | nRF52840 and nRF54L15 firmware (separate workspace, pinned nightly) |
 | `fw-esp/` | ESP32-S3 firmware (separate workspace, Espressif `esp` toolchain) |
 | `vendor/` | Vendored and patched crates, and MeshCore's `uf2conv.py` (`vendor/meshcore/`) |

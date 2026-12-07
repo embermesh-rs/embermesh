@@ -13,6 +13,8 @@ workspace = true
 [dependencies]
 ctrlc = { version = "3.5.3", features = ["termination"] }
 em-maint = { path = "../em-maint" }
+# The rules for foreign (non-EmberMesh) images: what `flash --foreign` may write, and where.
+em-flashrules = { path = "../em-flashrules" }
 # The ESP OTA package format (`embermesh::ota_image`), shared with the firmware.
 embermesh = { path = "../embermesh" }
 # Signs ESP OTA packages (`cargo xtask sign`); the version the firmware's verifier is tested against.

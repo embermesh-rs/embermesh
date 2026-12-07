@@ -386,6 +386,221 @@ fn flash_uf2(root: &Path, uf2: &Path, base: u32, args: &FlashArgs) -> Result<()>
     Ok(())
 }
 
+/// The rules of `board` in `em-flashrules`.
+fn foreign_spec(board: crate::table::Board) -> Result<&'static em_flashrules::BoardSpec> {
+    em_flashrules::board(board.name())
+        .ok_or_else(|| Error::from(format!("flash --foreign does not know {board}")))
+}
+
+/// The confirmations the command line gives for `flash --foreign`: `--replace-bootloader` gives
+/// [`em_flashrules::Confirm::ReplaceBootloader`], and `--image-for` naming the board that is
+/// flashed gives [`em_flashrules::Confirm::BoardUnverified`]. No image says which board it was
+/// built for, and an image for another board can drive pins against another radio's outputs.
+///
+/// # Errors
+///
+/// `--image-for` names another board than the one flashed.
+fn given_confirms(args: &crate::cli::FlashForeignArgs) -> Result<Vec<em_flashrules::Confirm>> {
+    if args.image_for != args.board {
+        return Err(Error::from(format!(
+            "the image is for {} but you are flashing {}; nothing was written",
+            args.image_for, args.board
+        )));
+    }
+    let mut given = vec![em_flashrules::Confirm::BoardUnverified];
+    if args.replace_bootloader {
+        given.push(em_flashrules::Confirm::ReplaceBootloader);
+    }
+    Ok(given)
+}
+
+/// What a missing confirmation needs from the user.
+fn confirm_hint(c: em_flashrules::Confirm) -> &'static str {
+    match c {
+        em_flashrules::Confirm::ReplaceBootloader => {
+            "this image replaces the bootloader and the partition table (a merged image from \
+             0x0): run again with --replace-bootloader to allow that"
+        }
+        em_flashrules::Confirm::BoardUnverified => {
+            "xtask cannot tell from the file which board it was built for: state it with \
+             --image-for <board>"
+        }
+    }
+}
+
+/// Refuses a verdict that must not run: any refusal, a confirmation that was not `given`, or
+/// (`final_`) no plan to run. Before the node is read, an ESP32-S3 app image may still wait for
+/// the node's partition table.
+fn foreign_gate(
+    v: &em_flashrules::Verdict,
+    given: &[em_flashrules::Confirm],
+    final_: bool,
+) -> Result<()> {
+    if !v.refusals.is_empty() {
+        let lines: Vec<String> = v.refusals.iter().map(|f| format!("  {f}")).collect();
+        return Err(Error::from(format!(
+            "flash --foreign refused this image; nothing was written:\n{}",
+            lines.join("\n")
+        )));
+    }
+    if let Some(c) = v.confirm.iter().find(|c| !given.contains(c)) {
+        return Err(Error::from(format!(
+            "{}; nothing was written",
+            confirm_hint(*c)
+        )));
+    }
+    let pending = !final_ && v.needs_node_table && v.plan.is_none();
+    if !(v.is_allowed(given) || pending) {
+        return Err(Error::from(
+            "flash --foreign has no write plan for this image; nothing was written",
+        ));
+    }
+    Ok(())
+}
+
+/// What the warning names, besides the verdict.
+struct ForeignReport<'a> {
+    file: &'a Path,
+    image: &'a [u8],
+    spec: &'static em_flashrules::BoardSpec,
+    /// The node as the user named it, normalised (MAC, board serial or probe).
+    node: String,
+    /// The `--serial` value for the restore command.
+    serial: &'a str,
+    backup: &'a Path,
+}
+
+impl ForeignReport<'_> {
+    /// The warning printed after the checks pass and before any write.
+    fn render(&self, v: &em_flashrules::Verdict) -> String {
+        use em_flashrules::{Format, Region, Step};
+        use std::fmt::Write as _;
+        let sha = crate::backup::hash::sha256_hex(self.image);
+        let format = v.format.map_or("unknown format", Format::as_str);
+        let mut s = String::new();
+        let _ = writeln!(
+            s,
+            "FOREIGN IMAGE {} ({format}, {} bytes, sha256 {})",
+            self.file.display(),
+            self.image.len(),
+            &sha[..16]
+        );
+        let _ = writeln!(
+            s,
+            "  board {} ({}), {}",
+            self.spec.name, self.spec.chip, self.node
+        );
+        for step in v.plan.iter().flat_map(|p| &p.steps) {
+            match step {
+                Step::WriteBytes { addr, len, .. } => {
+                    let what = if v.format == Some(Format::EspMerged) {
+                        "the merged image: bootloader, partition table and app"
+                    } else {
+                        "the app, in the node's app slot"
+                    };
+                    let _ = writeln!(s, "  writes {} {what}", Region::new(*addr, *len));
+                }
+                Step::EraseOtadata { addr, len } => {
+                    let _ = writeln!(
+                        s,
+                        "  writes {} otadata, erased so the bootloader starts the new app",
+                        Region::new(*addr, *len)
+                    );
+                }
+                Step::Program { format, spans } => {
+                    for r in spans {
+                        let _ = writeln!(s, "  writes {r} {format} data");
+                    }
+                }
+            }
+        }
+        let _ = writeln!(
+            s,
+            "  This replaces EmberMesh. The other firmware may erase, reformat or misread the \
+             node's\n  identity, settings, contacts and BLE bonds. They are in the backup {}.",
+            self.backup.display()
+        );
+        if self.spec.chip == em_flashrules::Chip::Nrf52840 {
+            // The nRF52840 has no way to read its bond store and /lfs without the maint image,
+            // so only the app was compared with the backup.
+            let _ = writeln!(
+                s,
+                "  Only the app was compared with the backup, not the bond store and /lfs: take \
+                 the backup\n  right before flashing."
+            );
+        }
+        for w in &v.warnings {
+            let _ = writeln!(s, "  {w}");
+        }
+        let _ = write!(
+            s,
+            "  To go back: cargo xtask restore {} --serial {} {}",
+            self.spec.name,
+            self.serial,
+            self.backup.display()
+        );
+        s
+    }
+}
+
+/// Flashes firmware that was not built here (`flash <board> --foreign <file>`), after checking
+/// it against the board.
+///
+/// The file is read once (a regular file, at most [`em_flashrules::MAX_IMAGE_LEN`] bytes) and
+/// judged by `em-flashrules`. An `--image-for` that is not the board, any refusal, or a
+/// confirmation not given (a merged ESP32-S3 image without `--replace-bootloader`) stops here, before the board is looked for. The chip backend then
+/// checks the backup against the node; the warning (board, node, what is written, the warnings,
+/// how to go back) is printed after those checks and before the first write.
+///
+/// # Errors
+///
+/// The file cannot be read, the image is refused, or the backend refuses or fails.
+pub fn flash_foreign(root: &Path, args: &crate::cli::FlashForeignArgs) -> Result<()> {
+    let spec = foreign_spec(args.board)?;
+    let given = given_confirms(args)?;
+    let image =
+        crate::backup::safety::read_regular_max(&args.file, em_flashrules::MAX_IMAGE_LEN as u64)?;
+    let first = em_flashrules::check(spec, &image, &em_flashrules::NodeFacts::default());
+    // The final gate runs here, before the board is touched, unless the plan still needs the
+    // node's partition table (an ESP32-S3 app alone); it runs again on the final verdict.
+    foreign_gate(&first, &given, !first.needs_node_table)?;
+    let format = first
+        .format
+        .ok_or("flash --foreign: no format detected; nothing was written")?;
+    let node = match spec.chip {
+        em_flashrules::Chip::Esp32s3 => {
+            let mac = crate::backup::esp32s3::mac_arg(&args.serial)?;
+            format!("node {}", crate::backup::esp32s3::mac_colon(&mac))
+        }
+        em_flashrules::Chip::Nrf52840 => format!("node {}", args.serial.to_ascii_uppercase()),
+        em_flashrules::Chip::Nrf54l15 => format!("probe {}", args.serial),
+    };
+    let report = ForeignReport {
+        file: &args.file,
+        image: &image,
+        spec,
+        node,
+        serial: &args.serial,
+        backup: &args.backup,
+    };
+    let f = crate::backup::Foreign {
+        board: args.board,
+        serial: &args.serial,
+        spec,
+        image: crate::backup::ForeignImage {
+            bytes: &image,
+            format,
+        },
+        backup: &args.backup,
+        given: &given,
+    };
+    crate::backup::flash_foreign(root, &f, &first, &mut |v| {
+        foreign_gate(v, &given, true)?;
+        eprintln!("{}", report.render(v));
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,5 +777,278 @@ mod tests {
         assert!(!valid_probe("zz86:0066:AB"));
         assert!(!valid_probe("-r:0066:AB"));
         assert!(!valid_probe("288:00660:AB"));
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // flash --foreign
+
+    use crate::cli::FlashForeignArgs;
+
+    fn foreign_args(board: Board, image_for: Board, file: &Path, rb: bool) -> FlashForeignArgs {
+        FlashForeignArgs {
+            board,
+            file: file.to_path_buf(),
+            serial: "AA:BB:CC:DD:EE:FF".into(),
+            backup: PathBuf::from("/nonexistent-backup"),
+            replace_bootloader: rb,
+            image_for,
+        }
+    }
+
+    /// A merged ESP32-S3 image with Arduino's `default_8MB` table and an app.
+    fn merged() -> Vec<u8> {
+        crate::backup::esp32s3::fixtures::merged_image()
+    }
+
+    fn tmp_file(tag: &str, data: &[u8]) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("xtask-ff-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let p = d.join("image.bin");
+        fs::write(&p, data).unwrap();
+        p
+    }
+
+    #[test]
+    fn an_image_for_another_board_is_refused_before_the_file_is_read() {
+        let e = flash_foreign(
+            Path::new("/nonexistent-root"),
+            &foreign_args(
+                Board::Xiao54Lr2021,
+                Board::Xiao54,
+                Path::new("/nonexistent/image.hex"),
+                false,
+            ),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            e,
+            "the image is for xiao-nrf54l15 but you are flashing ablabs-xiao-nrf54l15-lr2021; \
+             nothing was written"
+        );
+        let a = foreign_args(Board::XiaoEsp32s3, Board::XiaoEsp32s3, Path::new("x"), true);
+        assert_eq!(
+            given_confirms(&a).unwrap(),
+            [
+                em_flashrules::Confirm::BoardUnverified,
+                em_flashrules::Confirm::ReplaceBootloader
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unconfirmed_merged_image_is_refused_before_the_board_is_looked_for() {
+        let file = tmp_file("merged", &merged());
+        let a = foreign_args(Board::XiaoEsp32s3, Board::XiaoEsp32s3, &file, false);
+        let e = flash_foreign(Path::new("/nonexistent-root"), &a)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("--replace-bootloader") && e.contains("nothing was written"),
+            "{e}"
+        );
+        // Confirmed, it gets as far as looking for the board's port, which no test machine has
+        // for a placeholder MAC.
+        let a = foreign_args(Board::XiaoEsp32s3, Board::XiaoEsp32s3, &file, true);
+        let e = flash_foreign(Path::new("/nonexistent-root"), &a)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("no USB-Serial-JTAG port"), "{e}");
+        // The wrong chip is refused with its code.
+        let a = foreign_args(Board::Xiao, Board::Xiao, &file, true);
+        let e = flash_foreign(Path::new("/nonexistent-root"), &a)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("E_WRONG_CHIP"), "{e}");
+        let _ = fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn the_gate_refuses_codes_missing_confirmations_and_no_plan() {
+        let spec = foreign_spec(Board::XiaoEsp32s3).unwrap();
+        let v = em_flashrules::check(spec, &merged(), &em_flashrules::NodeFacts::default());
+        use em_flashrules::Confirm::{BoardUnverified, ReplaceBootloader};
+        let e = foreign_gate(&v, &[BoardUnverified], true)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("--replace-bootloader"), "{e}");
+        let e = foreign_gate(&v, &[ReplaceBootloader], true)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("--image-for"), "{e}");
+        foreign_gate(&v, &[BoardUnverified, ReplaceBootloader], true).unwrap();
+        // An app alone waits for the node's table before the node is read, never after.
+        let app = crate::backup::esp32s3::fixtures::esp_image(3, 0x2000, true);
+        let v = em_flashrules::check(spec, &app, &em_flashrules::NodeFacts::default());
+        assert!(v.needs_node_table);
+        foreign_gate(&v, &[BoardUnverified], false).unwrap();
+        assert!(foreign_gate(&v, &[BoardUnverified], true).is_err());
+        // A refusal lists its code.
+        let v = em_flashrules::check(spec, b"PK\x03\x04zip", &em_flashrules::NodeFacts::default());
+        let e = foreign_gate(&v, &[BoardUnverified], false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("E_DFU_ZIP"), "{e}");
+    }
+
+    #[test]
+    fn the_warning_names_the_image_board_node_writes_and_the_way_back() {
+        let spec = foreign_spec(Board::XiaoEsp32s3).unwrap();
+        let image = merged();
+        let v = em_flashrules::check(spec, &image, &em_flashrules::NodeFacts::default());
+        let report = ForeignReport {
+            file: Path::new("Xiao_S3_companion-merged.bin"),
+            image: &image,
+            spec,
+            node: "node AA:BB:CC:DD:EE:FF".into(),
+            serial: "AA:BB:CC:DD:EE:FF",
+            backup: Path::new("bk"),
+        };
+        let text = report.render(&v);
+        println!("{text}");
+        let sha = crate::backup::hash::sha256_hex(&image);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[0],
+            format!(
+                "FOREIGN IMAGE Xiao_S3_companion-merged.bin (ESP-IDF merged image, {} bytes, \
+                 sha256 {})",
+                image.len(),
+                &sha[..16]
+            )
+        );
+        assert_eq!(
+            lines[1],
+            "  board xiao-esp32s3 (ESP32-S3), node AA:BB:CC:DD:EE:FF"
+        );
+        assert_eq!(
+            lines[2],
+            format!(
+                "  writes 0x0..{:#x} the merged image: bootloader, partition table and app",
+                image.len()
+            )
+        );
+        assert!(text.contains("This replaces EmberMesh."));
+        assert!(text.contains("They are in the backup bk."));
+        for w in &v.warnings {
+            assert!(text.contains(&format!("  {}: ", w.code)), "{w}");
+        }
+        assert!(text.contains("W_REPLACES_BOOTLOADER") && text.contains("W_IDENTITY_AT_RISK"));
+        assert_eq!(
+            lines.last().unwrap(),
+            &"  To go back: cargo xtask restore xiao-esp32s3 --serial AA:BB:CC:DD:EE:FF bk"
+        );
+    }
+
+    #[test]
+    fn flashrules_boards_agree_with_the_table_and_the_layouts() {
+        use crate::backup::layout::{Space, layout};
+        assert_eq!(em_flashrules::BOARDS.len(), Board::ALL.len());
+        for b in Board::ALL {
+            let spec = foreign_spec(b).unwrap();
+            let l = layout(b);
+            assert_eq!(spec.name, b.name());
+            assert_eq!(Board::parse(spec.alias), Some(b), "{b}");
+            assert_eq!(em_flashrules::board(spec.alias), Some(spec));
+            assert_eq!(spec.chip.as_str(), l.chip, "{b}");
+            // The data windows are the layout's bond store, then /lfs.
+            let win = |name: &str| {
+                let f = l.file(name).unwrap();
+                em_flashrules::Region::new(f.addr, f.size.unwrap())
+            };
+            assert_eq!(spec.data, [win("bond.bin"), win("lfs.bin")], "{b}");
+            match spec.chip {
+                em_flashrules::Chip::Nrf52840 => {
+                    // The app area is the layout's app.bin, and every image of the board links
+                    // at its base.
+                    assert_eq!(spec.app, win("app.bin"), "{b}");
+                    assert_eq!(spec.app.end(), u64::from(spec.data[0].addr));
+                    for i in crate::table::IMAGES.iter().filter(|i| i.board == b) {
+                        assert_eq!(i.base, spec.app.addr, "{b} {}", i.bin);
+                    }
+                    assert_eq!(l.file("app.bin").unwrap().space, Space::Flash);
+                }
+                em_flashrules::Chip::Nrf54l15 => {
+                    // Below the bond store, inside full.bin, which ends with /lfs.
+                    assert_eq!(spec.app.addr, 0);
+                    assert_eq!(spec.app.end(), u64::from(spec.data[0].addr), "{b}");
+                    assert_eq!(win("full.bin").end(), spec.data[1].end(), "{b}");
+                    assert!(u64::from(spec.flash_size) >= win("full.bin").end());
+                }
+                em_flashrules::Chip::Esp32s3 => {
+                    assert_eq!(spec.app, win("full.bin"), "{b}");
+                    assert_eq!(spec.flash_size, win("full.bin").len, "{b}");
+                }
+            }
+        }
+    }
+
+    /// A one-block nRF52840 UF2 at `addr`.
+    fn uf2_block(addr: u32) -> Vec<u8> {
+        let mut b = vec![0u8; 512];
+        let words = [
+            0x0A32_4655,
+            0x9E5D_5157,
+            0x2000,
+            addr,
+            256,
+            0,
+            1,
+            0xADA5_2840u32,
+        ];
+        for (i, w) in words.iter().enumerate() {
+            b[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        b[508..].copy_from_slice(&0x0AB1_6F30u32.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn nrf52_verdicts_pass_the_final_gate_before_the_board_and_say_what_was_compared() {
+        use em_flashrules::Confirm::BoardUnverified;
+        let spec = foreign_spec(Board::Xiao).unwrap();
+        let image = uf2_block(0x27000);
+        let v = em_flashrules::check(spec, &image, &em_flashrules::NodeFacts::default());
+        assert!(!v.needs_node_table);
+        // The dispatcher's early gate is the final one here: the missing board confirmation
+        // stops it before the board is looked for.
+        let e = foreign_gate(&v, &[], !v.needs_node_table)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("cannot tell from the file") && e.contains("--image-for"),
+            "{e}"
+        );
+        foreign_gate(&v, &[BoardUnverified], true).unwrap();
+        let report = ForeignReport {
+            file: Path::new("f.uf2"),
+            image: &image,
+            spec,
+            node: "node 0123456789ABCDEF".into(),
+            serial: "0123456789ABCDEF",
+            backup: Path::new("bk"),
+        };
+        let text = report.render(&v);
+        assert!(
+            text.contains(
+                "  Only the app was compared with the backup, not the bond store and /lfs"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("  writes 0x27000..0x27100 UF2 data"),
+            "{text}"
+        );
+        // The other chips compare their data windows, so they do not say so.
+        let esp = foreign_spec(Board::XiaoEsp32s3).unwrap();
+        let m = merged();
+        let v = em_flashrules::check(esp, &m, &em_flashrules::NodeFacts::default());
+        let report = ForeignReport {
+            spec: esp,
+            image: &m,
+            ..report
+        };
+        assert!(!report.render(&v).contains("Only the app was compared"));
     }
 }
