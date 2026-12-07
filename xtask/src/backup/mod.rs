@@ -8,7 +8,7 @@ pub mod args;
 #[cfg(test)]
 mod e2e;
 pub mod esp32s3;
-mod hash;
+pub(crate) mod hash;
 pub mod layout;
 mod manifest;
 mod nrf52;
@@ -115,6 +115,78 @@ pub fn flash_elf(
         layout::ESP32S3 => esp32s3::flash(root, board, elf, serial, esp),
         _ => Err(Error::from(format!(
             "flash --image for {board} is not implemented yet"
+        ))),
+    }
+}
+
+/// A foreign image for the nRF54L15: its bytes and the format `em-flashrules` detected.
+#[derive(Debug, Clone, Copy)]
+pub struct ForeignImage<'a> {
+    /// The image bytes, as read once from the file.
+    pub bytes: &'a [u8],
+    /// The detected format.
+    pub format: em_flashrules::Format,
+}
+
+/// What `flash --foreign` hands the chip backends.
+#[derive(Debug, Clone, Copy)]
+pub struct Foreign<'a> {
+    /// The board.
+    pub board: Board,
+    /// Board serial (nRF52840), probe selector (nRF54L15) or MAC (ESP32-S3).
+    pub serial: &'a str,
+    /// The board's rules.
+    pub spec: &'static em_flashrules::BoardSpec,
+    /// The image, already judged once without node facts.
+    pub image: ForeignImage<'a>,
+    /// `--backup <dir>`.
+    pub backup: &'a Path,
+    /// The confirmations the user gave (`--replace-bootloader`, ...).
+    pub given: &'a [em_flashrules::Confirm],
+}
+
+/// Flashes a foreign image through the board's backend (`flash <board> --foreign <file>`). Each
+/// backend checks the backup and that it is as current as the node, then calls `announce` with
+/// the final verdict (on the ESP32-S3, the one judged with the node's partition table; on the
+/// nRF chips, `first`) before it writes anything; an error from `announce` stops the run.
+///
+/// # Errors
+///
+/// See the backends' `flash_foreign`.
+pub fn flash_foreign(
+    root: &Path,
+    f: &Foreign<'_>,
+    first: &em_flashrules::Verdict,
+    announce: &mut dyn FnMut(&em_flashrules::Verdict) -> Result<()>,
+) -> Result<()> {
+    match layout(f.board).chip {
+        layout::NRF54L15 => {
+            nrf54::require_serial(f.board, Some(f.serial))?;
+            safety::install_signal_cleanup()?;
+            nrf54::run_flash_foreign(root, f.board, f.serial, &f.image, f.backup, &mut || {
+                announce(first)
+            })
+        }
+        layout::NRF52840 => nrf52::run_flash_foreign(
+            root,
+            f.board,
+            f.serial,
+            f.image.bytes,
+            f.backup,
+            &mut || announce(first),
+        ),
+        layout::ESP32S3 => {
+            let run = esp32s3::ForeignRun {
+                spec: f.spec,
+                image: f.image.bytes,
+                given: f.given,
+                backup: f.backup,
+            };
+            esp32s3::flash_foreign(f.board, f.serial, &run, announce)
+        }
+        chip => Err(Error::from(format!(
+            "flash --foreign for {} ({chip}) has no backend",
+            f.board
         ))),
     }
 }

@@ -985,3 +985,124 @@ fn a_backup_that_does_not_verify_is_removed() {
     assert!(e.contains("does not verify"), "{e}");
     assert!(!out.exists(), "no key file and no manifest left behind");
 }
+
+// ---------------------------------------------------------------------------------------------
+// flash --foreign
+
+impl Rig {
+    /// `flash --foreign` of the UF2 `image` with the backup `dir`; returns how often the warning
+    /// was announced, and checks that no UF2 had been flashed by then.
+    fn foreign(&self, image: &[u8], dir: &Path) -> (crate::Result<()>, usize) {
+        let mut announced = 0;
+        let before = lock(&self.sim).flashed.len();
+        let sim = self.sim.clone();
+        let r = super::flash_foreign(
+            &mut self.st(),
+            &self.root,
+            self.board,
+            &self.serial,
+            image,
+            dir,
+            &mut || {
+                assert_eq!(
+                    lock(&sim).flashed.len(),
+                    before,
+                    "a UF2 went out before the warning"
+                );
+                announced += 1;
+                Ok(())
+            },
+        );
+        (r, announced)
+    }
+}
+
+#[test]
+fn foreign_uf2_goes_into_the_app_area_only() {
+    let rig = Rig::new("foreign", Board::Xiao);
+    let dir = rig.backup("b").unwrap();
+    let base = rig.base();
+    let before = rig.flash();
+    let flashed = lock(&rig.sim).flashed.len();
+    // A short foreign app: the old app was longer, so its tail pages are erased too.
+    let data = noise(77, 0x1100);
+    let (r, announced) = rig.foreign(&image_uf2(base, &data), &dir);
+    r.unwrap();
+    assert_eq!(announced, 1);
+    let s = lock(&rig.sim);
+    assert_eq!(s.flashed.len(), flashed + 1, "one UF2: the foreign app");
+    let (lo, hi) = s.flashed[flashed];
+    assert!(lo == base && hi <= APP_LIMIT, "{lo:#x}..{hi:#x}");
+    let b = base as usize;
+    assert!(s.flash[b..b + data.len()] == data[..]);
+    assert!(
+        s.flash[b + data.len()..APP_LIMIT as usize]
+            .iter()
+            .all(|x| *x == 0xFF)
+    );
+    // Nothing below the app (SoftDevice) or from the bond store up changed.
+    assert!(s.flash[..b] == before[..b]);
+    assert!(s.flash[BOND..] == before[BOND..]);
+    assert_eq!(s.mode, Mode::App);
+}
+
+#[test]
+fn foreign_uf2_is_refused_when_the_backup_app_differs_from_the_node() {
+    let rig = Rig::new("foreign-stale", Board::Xiao);
+    let dir = rig.backup("b").unwrap();
+    // The node's app changes after the backup.
+    let base = rig.base() as usize;
+    lock(&rig.sim).flash[base + 10] ^= 0xFF;
+    let before = rig.flash();
+    let flashed = lock(&rig.sim).flashed.len();
+    let (r, announced) = rig.foreign(&image_uf2(rig.base(), &noise(77, 0x1100)), &dir);
+    let e = err(r);
+    assert!(
+        e.contains("backup is older than the node") && e.contains("Nothing was written"),
+        "{e}"
+    );
+    assert_eq!(announced, 0);
+    assert_eq!(lock(&rig.sim).flashed.len(), flashed);
+    assert!(rig.flash() == before);
+}
+
+#[test]
+fn foreign_uf2_checks_come_before_the_board_is_touched() {
+    let rig = Rig::new("foreign-gate", Board::Xiao);
+    let dir = rig.backup("b").unwrap();
+    let flashed = lock(&rig.sim).flashed.len();
+    // Another board's base (an S140 v6 image on a v7 bootloader), a missing backup, another
+    // node's backup.
+    let (r, _) = rig.foreign(&image_uf2(0x26000, &noise(1, 0x2000)), &dir);
+    assert!(err(r).contains("want 0x27000"));
+    let (r, _) = rig.foreign(&image_uf2(rig.base(), &noise(1, 0x2000)), &rig.dir("none"));
+    assert!(err(r).contains("--backup"));
+    let other = Rig::with_serial("foreign-other", Board::Xiao, "FEDCBA9876543210");
+    let (r, _) = other.foreign(&image_uf2(other.base(), &noise(1, 0x2000)), &dir);
+    assert!(err(r).contains("not a backup of FEDCBA9876543210"));
+    assert_eq!(lock(&rig.sim).flashed.len(), flashed);
+    assert!(lock(&other.sim).flashed.is_empty());
+    assert_eq!(
+        lock(&rig.sim).mode,
+        Mode::App,
+        "never touched into the bootloader"
+    );
+}
+
+#[test]
+fn a_failed_foreign_write_names_the_restore() {
+    let rig = Rig::new("foreign-lost", Board::Xiao);
+    let dir = rig.backup("b").unwrap();
+    lock(&rig.sim).lose_app_write = true;
+    let (r, announced) = rig.foreign(&image_uf2(rig.base(), &noise(77, 0x1100)), &dir);
+    let e = err(r);
+    assert_eq!(announced, 1);
+    assert!(e.contains("the app write failed"), "{e}");
+    assert!(
+        e.contains(&format!(
+            "cargo xtask restore xiao-nrf52840 --serial {SERIAL} {}",
+            dir.display()
+        )),
+        "{e}"
+    );
+}

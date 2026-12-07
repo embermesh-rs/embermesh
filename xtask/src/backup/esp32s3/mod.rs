@@ -35,7 +35,7 @@ use super::nrf52::utc_stamp;
 use super::safety::check_device as safety_check_device;
 use super::safety::{
     OutDir, PrivateDir, TEXT_MAX, allow_no_git_from_env, copy_verified, install_signal_cleanup,
-    private_in, read_regular_max, safety_dir_for,
+    private_in, read_regular_max, safety_dir_for, write_private,
 };
 use crate::table::Board;
 use crate::{Error, Result};
@@ -457,6 +457,47 @@ pub fn recover(tool: &dyn EspTool, l: &Layout, mac: &[u8; 6], run: &RecoverRun<'
     Ok(())
 }
 
+/// A window of the flash that [`check_current`] compares: a name for messages, address, length.
+type Window = (&'static str, u32, u32);
+
+/// The window of the backup file `name` (`bond.bin`, `lfs.bin`) as a [`Window`].
+fn data_window(l: &Layout, name: &'static str) -> Result<Window> {
+    let (addr, len) = window(l, name)?;
+    Ok((name, addr, len))
+}
+
+/// Checks that the backup is as current as the node: each window of the flash must hold what
+/// the backup's `full.bin` holds there. Returns what was read, in the order of `windows`. `what`
+/// completes the refusal ("Nothing was erased", "Nothing was written").
+///
+/// # Errors
+///
+/// A read fails, a window is outside `full.bin`, or the node holds something else than the
+/// backup in a window.
+fn check_current(
+    tool: &dyn EspTool,
+    full: &[u8],
+    scratch: &Path,
+    windows: &[Window],
+    what: &str,
+) -> Result<Vec<Vec<u8>>> {
+    let mut read = Vec::with_capacity(windows.len());
+    for &(name, addr, len) in windows {
+        let then = full
+            .get(addr as usize..addr as usize + len as usize)
+            .ok_or_else(|| Error::from(format!("{name}: outside the backup's full.bin")))?;
+        let now = read_window(tool, scratch, name, addr, len)?;
+        if sha256_hex(&now) != sha256_hex(then) {
+            return Err(Error::from(format!(
+                "{name}: the backup is older than the node's data; run cargo xtask backup \
+                 again. Nothing was {what}"
+            )));
+        }
+        read.push(now);
+    }
+    Ok(read)
+}
+
 /// Erases the bond store and `/lfs` (and checks they read back erased), for `flash --erase-data`:
 /// a first install over a firmware whose data does not fit, or a fresh identity. `backup` must be
 /// a verified full backup of this node ([`check_backup_for`]), and as current as the node: the
@@ -479,16 +520,8 @@ fn erase_data_of(tool: &dyn EspTool, l: &Layout, v: &Verified, backup: &Path) ->
     let full = v.read(l, "full.bin")?;
     let scratch = private_in(backup)?;
     // Nothing is erased unless the backup holds what is about to be erased.
-    for name in ["bond.bin", "lfs.bin"] {
-        let (addr, len) = window(l, name)?;
-        let now = read_window(tool, scratch.path(), name, addr, len)?;
-        if sha256_hex(&now) != sha256_hex(cut(l, &full, name)?) {
-            return Err(Error::from(format!(
-                "{name}: the backup is older than the node's data; run cargo xtask backup \
-                 again. Nothing was erased"
-            )));
-        }
-    }
+    let data = [data_window(l, "bond.bin")?, data_window(l, "lfs.bin")?];
+    check_current(tool, &full, scratch.path(), &data, "erased")?;
     for name in ["bond.bin", "lfs.bin"] {
         let (addr, len) = window(l, name)?;
         tool.erase_region(addr, len)?;
@@ -853,6 +886,215 @@ pub fn flash(
 }
 
 // ---------------------------------------------------------------------------------------------
+// flash --foreign
+
+/// A foreign image to flash (`flash <board> --foreign <file>`), already judged once by
+/// [`em_flashrules::check`] without node facts.
+#[derive(Debug, Clone, Copy)]
+pub struct ForeignRun<'a> {
+    /// The board's rules.
+    pub spec: &'static em_flashrules::BoardSpec,
+    /// The image bytes, as read once from the file.
+    pub image: &'a [u8],
+    /// The confirmations the user gave (`--replace-bootloader`, ...).
+    pub given: &'a [em_flashrules::Confirm],
+    /// `--backup <dir>`: a verified, current backup of this node.
+    pub backup: &'a Path,
+}
+
+/// The flash sector `espflash write-bin` erases in: a write erases every sector it touches.
+const SECTOR: u32 = 0x1000;
+
+/// The plan of the final verdict, checked once more here: nothing refused or pending, the
+/// merged image only with `--replace-bootloader`, and every write starting on a sector whose
+/// erase (rounded up to whole sectors) reaches no EmberMesh data window the write itself does not.
+fn foreign_plan(v: &em_flashrules::Verdict, run: &ForeignRun<'_>) -> Result<em_flashrules::Plan> {
+    use em_flashrules::{Confirm, Format, Region, Step};
+    if let Some(f) = v.refusals.first() {
+        return Err(Error::from(format!("refused: {f}; nothing was written")));
+    }
+    // `is_allowed` also holds every confirmation the verdict asks for to those given.
+    let plan = match &v.plan {
+        Some(p) if v.is_allowed(run.given) => p.clone(),
+        _ => {
+            return Err(Error::from(
+                "no write plan for this image, or a confirmation it needs was not given; \
+                 nothing was written",
+            ));
+        }
+    };
+    let merged = plan.format == Format::EspMerged;
+    if merged && !run.given.contains(&Confirm::ReplaceBootloader) {
+        return Err(Error::from(
+            "this image replaces the bootloader and the partition table: it needs \
+             --replace-bootloader; nothing was written",
+        ));
+    }
+    for step in &plan.steps {
+        match *step {
+            Step::WriteBytes { addr, len, .. } => {
+                let erased_end = (u64::from(addr) + u64::from(len)).next_multiple_of(SECTOR.into());
+                let exact = Region::new(addr, len);
+                let erased = u32::try_from(erased_end - u64::from(addr))
+                    .ok()
+                    .map(|n| Region::new(addr, n));
+                let bad = match erased {
+                    Some(e)
+                        if addr.is_multiple_of(SECTOR) && e.end() <= run.spec.flash_size.into() =>
+                    {
+                        run.spec
+                            .data
+                            .iter()
+                            .any(|w| e.overlaps(w) && !exact.overlaps(w))
+                    }
+                    _ => true,
+                };
+                if bad {
+                    return Err(Error::from(format!(
+                        "the write at {exact} would erase sectors outside the image or the \
+                         flash; nothing was written"
+                    )));
+                }
+            }
+            Step::EraseOtadata { .. } => {}
+            Step::Program { .. } => {
+                return Err(Error::from(
+                    "the plan has a step the ESP32-S3 cannot run; nothing was written",
+                ));
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// Runs the steps of a checked plan: each write goes through a private file, is read back and
+/// compared by SHA-256; each `otadata` erase is bounded and read back blank.
+fn run_foreign_plan(
+    tool: &dyn EspTool,
+    plan: &em_flashrules::Plan,
+    image: &[u8],
+    scratch: &Path,
+) -> Result<()> {
+    use em_flashrules::Step;
+    for (i, step) in plan.steps.iter().enumerate() {
+        match *step {
+            Step::WriteBytes { addr, from, len } => {
+                let data = image
+                    .get(from as usize..from as usize + len as usize)
+                    .ok_or_else(|| Error::from("a write of the plan is outside the image"))?;
+                let tag = format!("foreign-{i}");
+                let file = scratch.join(format!("{tag}.bin"));
+                write_private(&file, data)?;
+                let written = tool.write_bin(addr, &file);
+                let _ = fs::remove_file(&file);
+                written?;
+                let back = read_window(tool, scratch, &tag, addr, len)?;
+                if sha256_hex(&back) != sha256_hex(data) {
+                    return Err(Error::from(format!(
+                        "{:#x}..{:#x} reads back differently from the image",
+                        addr,
+                        u64::from(addr) + u64::from(len)
+                    )));
+                }
+                eprintln!(
+                    "{:#x}..{:#x}: written, read back, SHA-256 matches",
+                    addr,
+                    u64::from(addr) + u64::from(len)
+                );
+            }
+            Step::EraseOtadata { addr, len } => blank_otadata(tool, addr, len)?,
+            Step::Program { .. } => {
+                return Err(Error::from("the plan has a step the ESP32-S3 cannot run"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Flashes a foreign image (`flash <board> --foreign <file>`) to the ESP32-S3 with layout `l`.
+///
+/// The order: the backup must be a verified full backup of this node; the board must be the one
+/// asked for; the node's partition table, bond store and `/lfs` must be what the backup holds (a
+/// backup older than the node is refused); the image is judged again with the node's partition
+/// table (an app alone goes to its slot); `announce` sees the final verdict and may refuse. Only
+/// then is anything written: each write is read back and compared, `otadata` is erased for an
+/// app-only plan, and the board is reset. A failure resets the board.
+///
+/// # Errors
+///
+/// Any check failing (nothing is written then), or a write, read-back or erase failing (the
+/// error names the restore command).
+pub fn flash_foreign_with(
+    tool: &dyn EspTool,
+    l: &Layout,
+    mac: &[u8; 6],
+    run: &ForeignRun<'_>,
+    announce: &mut dyn FnMut(&em_flashrules::Verdict) -> Result<()>,
+) -> Result<()> {
+    let v = check_backup_for(l, run.backup, mac)?;
+    check_target(tool, l, mac)?;
+    let (plan, scratch) = contacting(tool, || {
+        let full = v.read(l, "full.bin")?;
+        let scratch = private_in(run.backup)?;
+        let windows = [
+            ("partition-table", TABLE_ADDR, TABLE_LEN),
+            data_window(l, "bond.bin")?,
+            data_window(l, "lfs.bin")?,
+        ];
+        let now = check_current(tool, &full, scratch.path(), &windows, "written")?;
+        let node = em_flashrules::NodeFacts {
+            esp_table: Some(&now[0]),
+        };
+        let verdict = em_flashrules::check(run.spec, run.image, &node);
+        let plan = foreign_plan(&verdict, run)?;
+        announce(&verdict)?;
+        Ok((plan, scratch))
+    })?;
+    run_foreign_plan(tool, &plan, run.image, scratch.path()).map_err(|e| {
+        reset_after(
+            tool,
+            Error::from(format!(
+                "flash --foreign stopped part-way: {e}. The node may not start. Put EmberMesh \
+                 back with `cargo xtask restore {} --serial {} {}`",
+                l.board,
+                mac_colon(mac),
+                run.backup.display()
+            )),
+        )
+    })?;
+    tool.hard_reset().map_err(|e| {
+        Error::from(format!(
+            "the image is written and verified, but the reset failed ({e}): press the reset \
+             button"
+        ))
+    })?;
+    eprintln!("flash --foreign ok");
+    Ok(())
+}
+
+/// Flashes a foreign image to the ESP32-S3 `board` at the MAC `serial`, over `espflash`.
+///
+/// # Errors
+///
+/// See [`flash_foreign_with`]; also a bad MAC, no port for it, or no usable `espflash`.
+pub fn flash_foreign(
+    board: Board,
+    serial: &str,
+    run: &ForeignRun<'_>,
+    announce: &mut dyn FnMut(&em_flashrules::Verdict) -> Result<()>,
+) -> Result<()> {
+    let l = super::layout::layout(board);
+    if l.chip != ESP32S3 {
+        return Err(Error::from(format!("{board} is not an ESP32-S3 board")));
+    }
+    let mac = mac_arg(serial)?;
+    let tool = Espflash::new(port_for(&mac)?, l)?;
+    tool.check_version()?;
+    install_signal_cleanup()?;
+    flash_foreign_with(&tool, l, &mac, run, announce)
+}
+
+// ---------------------------------------------------------------------------------------------
 // the command line
 
 /// Refuses the options that are for other chips, before anything else happens.
@@ -966,6 +1208,81 @@ pub fn run(_root: &Path, l: &'static Layout, cmd: &BackupCommand) -> Result<()> 
         }
     }
     Ok(())
+}
+
+/// Well-formed ESP-IDF images and partition tables for the tests (`flash --foreign`).
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use super::sim::noise;
+    use super::{ENTRY_LEN, ENTRY_MAGIC, TABLE_LEN};
+    use sha2::{Digest, Sha256};
+
+    /// A partition table with typed rows `(type, subtype, offset, size, label)`.
+    pub fn typed_table(rows: &[(u8, u8, u32, u32, &str)]) -> Vec<u8> {
+        let mut t = vec![0xFFu8; TABLE_LEN as usize];
+        for (i, (ty, sub, off, size, label)) in rows.iter().enumerate() {
+            let e = &mut t[i * ENTRY_LEN..(i + 1) * ENTRY_LEN];
+            e.fill(0);
+            e[..2].copy_from_slice(&ENTRY_MAGIC);
+            e[2] = *ty;
+            e[3] = *sub;
+            e[4..8].copy_from_slice(&off.to_le_bytes());
+            e[8..12].copy_from_slice(&size.to_le_bytes());
+            e[12..12 + label.len()].copy_from_slice(label.as_bytes());
+        }
+        t
+    }
+
+    /// Arduino's `default_8MB` table, as the stock MeshCore files carry it.
+    pub fn stock_table() -> Vec<u8> {
+        typed_table(&[
+            (1, 0x02, 0x9000, 0x5000, "nvs"),
+            (1, 0x00, 0xE000, 0x2000, "otadata"),
+            (0, 0x10, 0x10000, 0x33_0000, "app0"),
+            (0, 0x11, 0x34_0000, 0x33_0000, "app1"),
+            (1, 0x82, 0x67_0000, 0x18_0000, "spiffs"),
+            (1, 0x03, 0x7F_0000, 0x1_0000, "coredump"),
+        ])
+    }
+
+    /// A well-formed ESP32-S3 image (8 MB header) with one segment of `data_len` bytes of filler
+    /// (rounded up to 4), its checksum and appended SHA-256. `app` puts the app descriptor at the
+    /// start of the segment, where ESP-IDF has it (0x20).
+    pub fn esp_image(seed: u64, data_len: usize, app: bool) -> Vec<u8> {
+        let data_len = data_len.next_multiple_of(4);
+        let mut v = vec![0u8; 24];
+        v[0] = 0xE9;
+        v[1] = 1;
+        v[2] = 2;
+        v[3] = 0x3F;
+        v[4..8].copy_from_slice(&0x4037_5000u32.to_le_bytes());
+        v[12..14].copy_from_slice(&9u16.to_le_bytes());
+        v[23] = 1;
+        v.extend_from_slice(&0x3C00_0020u32.to_le_bytes());
+        v.extend_from_slice(&u32::try_from(data_len).unwrap().to_le_bytes());
+        let mut data = noise(seed, data_len);
+        let desc = if app { 0xABCD_5432u32 } else { 0 };
+        data[..4].copy_from_slice(&desc.to_le_bytes());
+        let sum = data.iter().fold(0xEFu8, |s, b| s ^ b);
+        v.extend_from_slice(&data);
+        while v.len() % 16 != 15 {
+            v.push(0);
+        }
+        v.push(sum);
+        let digest = Sha256::digest(&v);
+        v.extend_from_slice(&digest);
+        v
+    }
+
+    /// A merged image: a bootloader at 0, the stock table at 0x8000, an app at 0x10000.
+    pub fn merged_image() -> Vec<u8> {
+        let mut v = esp_image(5, 0x4000, false);
+        v.resize(0x8000, 0xFF);
+        v.extend_from_slice(&stock_table());
+        v.resize(0x10000, 0xFF);
+        v.extend_from_slice(&esp_image(6, 0x2345, true));
+        v
+    }
 }
 
 #[cfg(test)]
@@ -2378,5 +2695,259 @@ mod tests {
         // The directory goes away with the tool.
         drop(t);
         assert!(!Path::new(cwds[0]).exists());
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // flash --foreign
+
+    use em_flashrules::Confirm;
+
+    use fixtures::{esp_image, merged_image, stock_table};
+
+    /// What `announce` saw: how often it ran, and the calls the board had had by then.
+    #[derive(Default)]
+    struct Seen {
+        runs: usize,
+        calls: Vec<Call>,
+    }
+
+    fn foreign_run(rig: &Rig, image: &[u8], dir: &Path, given: &[Confirm]) -> (Result<()>, Seen) {
+        let run = ForeignRun {
+            spec: em_flashrules::board(rig.l.board.name()).unwrap(),
+            image,
+            given,
+            backup: dir,
+        };
+        let mut seen = Seen::default();
+        let r = flash_foreign_with(&rig.sim, rig.l, &rig.mac, &run, &mut |_| {
+            seen.runs += 1;
+            seen.calls = rig.sim.calls();
+            Ok(())
+        });
+        (r, seen)
+    }
+
+    const BOARD_ONLY: &[Confirm] = &[Confirm::BoardUnverified];
+    const BOTH: &[Confirm] = &[Confirm::BoardUnverified, Confirm::ReplaceBootloader];
+
+    fn writes(calls: &[Call]) -> Vec<Call> {
+        calls
+            .iter()
+            .copied()
+            .filter(|c| {
+                matches!(
+                    c,
+                    Call::Write(..)
+                        | Call::EraseFlash
+                        | Call::EraseRegion(..)
+                        | Call::EraseOtadata(..)
+                        | Call::FlashElf
+                )
+            })
+            .collect()
+    }
+
+    /// A XIAO running a stock image (Arduino's table), backed up.
+    fn stock_rig(tag: &str) -> (Rig, PathBuf) {
+        let rig = Rig::new(tag, &XIAO_S3, MAC);
+        rig.sim.state().flash[0x8000..0x9000].copy_from_slice(&stock_table());
+        let dir = rig.backup("b").unwrap();
+        rig.sim.state().calls.clear();
+        (rig, dir)
+    }
+
+    #[test]
+    fn a_foreign_app_goes_to_the_slot_then_otadata_is_erased() {
+        let (rig, dir) = stock_rig("ffapp");
+        let before = rig.flash();
+        let app = esp_image(9, 0x1_2345, true);
+        let (r, seen) = foreign_run(&rig, &app, &dir, BOARD_ONLY);
+        r.unwrap();
+        assert_eq!(seen.runs, 1);
+        assert!(writes(&seen.calls).is_empty(), "{:?}", seen.calls);
+        let calls = rig.sim.calls();
+        assert_eq!(
+            writes(&calls),
+            [
+                Call::Write(0x10000, app.len() as u32),
+                Call::EraseOtadata(0xE000, 0x2000)
+            ]
+        );
+        // Each write and the erase are read back; the board is reset last.
+        let w = calls
+            .iter()
+            .position(|c| *c == Call::Write(0x10000, app.len() as u32))
+            .unwrap();
+        assert_eq!(calls[w + 1], Call::Read(0x10000, app.len() as u32));
+        assert_eq!(calls.last(), Some(&Call::Reset));
+        let now = rig.flash();
+        assert!(now[0x10000..0x10000 + app.len()] == app[..]);
+        assert!(now[0xE000..0x10000].iter().all(|b| *b == 0xFF));
+        assert!(now[..0xE000] == before[..0xE000]);
+        assert!(now[0x10000 + app.len()..] == before[0x10000 + app.len()..]);
+    }
+
+    #[test]
+    fn nothing_is_written_before_the_backup_and_the_node_agree() {
+        let (rig, dir) = stock_rig("ffgate");
+        let app = esp_image(9, 0x1_2345, true);
+        // No backup, or another node's: the board is not even asked.
+        let (r, seen) = foreign_run(&rig, &app, &rig.dir("none"), BOARD_ONLY);
+        assert!(err(r).contains("not a directory"));
+        let other = Rig::new("ffgate2", &XIAO_S3, OTHER);
+        let (r, _) = foreign_run(&other, &app, &dir, BOARD_ONLY);
+        assert!(err(r).contains("not a backup of 02:00:00:00:00:02"));
+        assert!(rig.sim.calls().is_empty() && other.sim.calls().is_empty());
+        assert_eq!(seen.runs, 0);
+        // The node's /lfs, bond store or partition table changed after the backup.
+        for (what, at) in [
+            ("lfs.bin", rig.win("lfs.bin").start + 7),
+            ("bond.bin", rig.win("bond.bin").start + 7),
+            ("partition-table", 0x8000 + 0x1F0),
+        ] {
+            rig.sim.state().flash[at] ^= 0xFF;
+            rig.sim.state().calls.clear();
+            let (r, seen) = foreign_run(&rig, &app, &dir, BOARD_ONLY);
+            let e = err(r);
+            assert!(
+                e.contains(what) && e.contains("older than") && e.contains("Nothing was written"),
+                "{e}"
+            );
+            assert_eq!(seen.runs, 0);
+            rig.no_writes();
+            assert_eq!(rig.sim.calls().last(), Some(&Call::Reset));
+            rig.sim.state().flash[at] ^= 0xFF;
+        }
+        // An app over an EmberMesh table has no slot to go to.
+        let ours = Rig::new("ffours", &XIAO_S3, MAC);
+        let mine = ours.backup("b").unwrap();
+        ours.sim.state().calls.clear();
+        let (r, seen) = foreign_run(&ours, &app, &mine, BOARD_ONLY);
+        assert!(err(r).contains("E_ESP_NODE_TABLE"));
+        assert_eq!(seen.runs, 0);
+        ours.no_writes();
+    }
+
+    #[test]
+    fn a_foreign_write_that_reads_back_wrong_stops_the_run() {
+        let (rig, dir) = stock_rig("ffbad");
+        rig.sim.state().corrupt_writes = true;
+        let app = esp_image(9, 0x1_2345, true);
+        let (r, seen) = foreign_run(&rig, &app, &dir, BOARD_ONLY);
+        let e = err(r);
+        assert!(e.contains("reads back differently"), "{e}");
+        assert!(
+            e.contains("cargo xtask restore xiao-esp32s3 --serial 02:00:00:00:00:01"),
+            "{e}"
+        );
+        assert_eq!(seen.runs, 1);
+        // Stopped at the bad write: otadata was not erased, and the board was reset.
+        let calls = rig.sim.calls();
+        assert_eq!(writes(&calls), [Call::Write(0x10000, app.len() as u32)]);
+        assert_eq!(calls.last(), Some(&Call::Reset));
+    }
+
+    #[test]
+    fn a_merged_image_needs_the_bootloader_confirmation() {
+        let (rig, dir) = stock_rig("ffmerged");
+        let image = merged_image();
+        let (r, seen) = foreign_run(&rig, &image, &dir, BOARD_ONLY);
+        assert!(
+            err(r).contains("confirmation"),
+            "refused without --replace-bootloader"
+        );
+        assert_eq!(seen.runs, 0);
+        rig.no_writes();
+        // Nor without the board confirmation.
+        rig.sim.state().calls.clear();
+        let (r, _) = foreign_run(&rig, &image, &dir, &[Confirm::ReplaceBootloader]);
+        assert!(err(r).contains("confirmation"));
+        rig.no_writes();
+        // With both, the image goes on from 0 and reads back.
+        rig.sim.state().calls.clear();
+        let (r, seen) = foreign_run(&rig, &image, &dir, BOTH);
+        r.unwrap();
+        assert_eq!(seen.runs, 1);
+        let w = writes(&rig.sim.calls());
+        assert_eq!(w[0], Call::Write(0, image.len() as u32));
+        assert!(
+            w[1..].iter().all(|c| matches!(c, Call::EraseOtadata(..))),
+            "{w:?}"
+        );
+        assert!(rig.flash()[..image.len()] == image[..]);
+    }
+
+    #[test]
+    fn an_announce_that_refuses_writes_nothing() {
+        let (rig, dir) = stock_rig("ffann");
+        let run = ForeignRun {
+            spec: em_flashrules::board("xiaos3").unwrap(),
+            image: &esp_image(9, 0x1000, true),
+            given: BOARD_ONLY,
+            backup: &dir,
+        };
+        let e = err(flash_foreign_with(&rig.sim, rig.l, &MAC, &run, &mut |_| {
+            Err(Error::from("no"))
+        }));
+        assert!(e.starts_with("no"), "{e}");
+        rig.no_writes();
+        assert_eq!(rig.sim.calls().last(), Some(&Call::Reset));
+    }
+
+    /// An app-only verdict with one write, for `foreign_plan`.
+    fn one_write(addr: u32, len: u32) -> em_flashrules::Verdict {
+        use em_flashrules::{Format, Plan, Region, Step, Verdict};
+        Verdict {
+            format: Some(Format::EspApp),
+            plan: Some(Plan {
+                format: Format::EspApp,
+                steps: vec![Step::WriteBytes { addr, from: 0, len }],
+                touches: vec![Region::new(addr, len)],
+            }),
+            needs_node_table: false,
+            confirm: vec![],
+            warnings: vec![],
+            refusals: vec![],
+        }
+    }
+
+    #[test]
+    fn the_sector_erase_of_a_write_stays_where_the_write_is() {
+        use em_flashrules::{BoardSpec, Region};
+        let xiao = em_flashrules::board("xiaos3").unwrap();
+        // A made-up board whose data window and flash end are not sector aligned, so that a
+        // write's sector erase can reach where the write itself does not.
+        let odd: &'static BoardSpec = Box::leak(Box::new(BoardSpec {
+            flash_size: 0x2_0800,
+            app: Region::new(0, 0x2_0800),
+            data: Box::leak(Box::new([Region::new(0x1_0800, 0x800)])),
+            ..*xiao
+        }));
+        let run = |spec: &'static BoardSpec| ForeignRun {
+            spec,
+            image: &[],
+            given: BOARD_ONLY,
+            backup: Path::new("/"),
+        };
+        let refused = |spec, addr, len| {
+            let e = err(foreign_plan(&one_write(addr, len), &run(spec)));
+            assert!(
+                e.contains("would erase sectors outside"),
+                "{addr:#x}+{len:#x}: {e}"
+            );
+        };
+        // A write that does not start on a sector.
+        refused(xiao, 0x1_0100, 0x100);
+        // The erase of the last sector reaches the data window the write stops short of.
+        refused(odd, 0x1_0000, 0x400);
+        // The erase runs past the end of the flash.
+        refused(odd, 0x2_0000, 0x400);
+        // Aligned writes whose erase stays in their own sectors pass, also one that ends inside a
+        // sector, on a real board.
+        foreign_plan(&one_write(0x1_0000, 0x1234), &run(xiao)).unwrap();
+        foreign_plan(&one_write(0x1_1000, 0x800), &run(odd)).unwrap();
+        // The write itself over the window is the rules' business (W_OVERWRITES_DATA), not this
+        // check's.
+        foreign_plan(&one_write(0x1_0000, 0x1000), &run(odd)).unwrap();
     }
 }

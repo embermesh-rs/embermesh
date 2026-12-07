@@ -274,6 +274,7 @@ fn dispatch() -> Result<()> {
             };
             backup::flash_elf(&root(), a.board, &a.elf, a.serial.as_deref(), &esp)?;
         }
+        cli::Command::FlashForeign(a) => flash::flash_foreign(&root(), &a)?,
         cli::Command::Backup(cmd) => backup::run(&root(), &cmd)?,
         cli::Command::Sign(a) => ota::sign_files(&a.files, &a.key)?,
         cli::Command::OtaKeygen(dir) => {

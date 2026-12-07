@@ -8,7 +8,9 @@ not obvious.
 
 - Check out `ember-meshcore` beside this repo: `<workspace>/embermesh` and `<workspace>/ember-meshcore`.
   The crates depend on `../../ember-meshcore`. CI uses the ref in `.github/ember-meshcore-ref`.
-- Root workspace (stable Rust): `embermesh`, `em-radio`, `em-app`, `em-host`, `em-conformance`, `xtask`.
+- Root workspace (stable Rust): `embermesh`, `em-radio`, `em-app`, `em-host`, `em-conformance`, `em-maint`, `em-flashrules`, `xtask`.
+  `em-flashrules` (the rules for flashing foreign images) must stay `no_std` and do no I/O, so it
+  can build for the web flasher (`wasm32-unknown-unknown`, built in CI).
 - `fw-nrf/` is a separate workspace on the nightly pinned in `fw-nrf/rust-toolchain.toml`. Run
   firmware `cargo` commands from `fw-nrf/`, host commands from the repo root. Reason: `fw-nrf/.cargo`
   sets the thumb target and nightly flags, so a host `cargo test` there fails.
@@ -76,6 +78,7 @@ cargo test --locked --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64
 cargo test --locked --manifest-path fw-nrf/tools/p256-vectors/Cargo.toml --target x86_64-unknown-linux-gnu
 cargo test --locked --manifest-path fw-esp/host-tests/Cargo.toml
 python3 -I fw-nrf/tools/tests/test_tools.py
+cargo build --locked -p em-flashrules --target wasm32-unknown-unknown
 cargo xtask build all 2>&1 | tee /tmp/xtask.log; ! grep WARN /tmp/xtask.log
 ```
 
@@ -203,6 +206,13 @@ A mistake here can brick a board or flash someone else's.
   chip) needs `--backup <dir>`: a current `cargo xtask backup` of that very node. `--erase-data`
   also needs `--backup`; ask the user before you use it, because it gives the node a new identity.
   Do not work around these checks. Restore with `--clone-identity` only when the user asks for it.
+- Flash firmware that is not EmberMesh (a MeshCore or ZephCore release file) only with
+  `cargo xtask flash <board> --foreign <file> --image-for <board> --serial <SERIAL> --backup <dir>`,
+  on every chip. The backup must be current, taken from that node right before. Ask the user
+  before you use `--replace-bootloader` (an ESP32-S3 merged image replaces the bootloader and
+  partition table). Never work around a refusal code (`E_*`): get the right file, or stop and
+  report. Do not copy a foreign UF2 to a drive, or write one with `espflash`, `probe-rs` or
+  `nrfutil`, by hand. The rules are in the `em-flashrules` crate; see `docs/flashing.md`.
 - Bench features `dev-stats`, `fault-test` and `dmg-test` of `fw-esp` never go into an image you flash
   to a node the user uses. The same goes for `dmg-test` on nRF52840: only
   `cargo xtask build <board> companion --dmg-test` builds it (a `-dmg-test` image, never in
@@ -288,5 +298,5 @@ WiFi network and a broker, and they handle secrets.
 
 ## Review
 
-Crypto, pairing, the RNG, and flash tooling (`xtask/src/flash.rs`, `fw-nrf/tools/`) need a review
+Crypto, pairing, the RNG, and flash tooling (`xtask/src/flash.rs`, `em-flashrules/`, `fw-nrf/tools/`) need a review
 before merge. Say so in the PR and do not self-merge.

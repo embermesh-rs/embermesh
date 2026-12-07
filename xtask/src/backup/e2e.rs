@@ -52,6 +52,10 @@ impl Rig {
             r#"#!/bin/bash
 log='{}'
 echo "$*" >> "$log"
+# Injected failures: `$log.fail.<sub>` fails that subcommand; `$log.fail.attach` fails a read
+# after a reset (the attach check).
+[ -f "$log.fail.$1" ] && exit 1
+if [ "$1" = read ] && [ -f "$log.fail.attach" ] && grep -q '^reset' "$log"; then exit 1; fi
 case "$1" in
 list)
     if [ -f "$log.list" ]; then cat "$log.list"; else
@@ -522,4 +526,176 @@ fn flash_refuses_an_elf_outside_the_app_window_before_any_probe_command() {
     let missing = rig.dir.join("none.elf");
     assert!(err(flash(&rig.probe, root, missing.as_path(), 0)).contains("no such file"));
     assert!(rig.calls().is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// flash --foreign
+
+/// A verified backup whose bond store and `/lfs` are what the stub reads (`node_bond`: else the
+/// bond store differs from the node's).
+fn foreign_backup(rig: &Rig, node_bond: bool, node_lfs: bool) -> PathBuf {
+    let d = rig.dir.join("fbk");
+    fs::create_dir_all(&d).unwrap();
+    let pick = |ok: bool, size: u32| {
+        if ok {
+            pattern(size / 4)
+        } else {
+            vec![9; size as usize]
+        }
+    };
+    write_private(&d.join("lfs.bin"), &pick(node_lfs, LFS_SIZE)).unwrap();
+    write_private(&d.join("bond.bin"), &pick(node_bond, BOND_SIZE)).unwrap();
+    let full: Vec<u8> = (0..FULL_SIZE).map(|i| (i % 251) as u8).collect();
+    write_private(&d.join("full.bin"), &full).unwrap();
+    make_manifest(&d, xl(), &["lfs.bin", "bond.bin", "full.bin"]).unwrap();
+    d
+}
+
+/// A raw Cortex-M image from 0: stack pointer at the top of RAM, reset vector in the app area.
+fn raw_image() -> Vec<u8> {
+    let mut v = vec![0u8; 0x400];
+    v[..4].copy_from_slice(&0x2004_0000u32.to_le_bytes());
+    v[4..8].copy_from_slice(&0x0000_0101u32.to_le_bytes());
+    v
+}
+
+fn run_foreign(
+    rig: &Rig,
+    bk: &Path,
+    bytes: &[u8],
+    format: em_flashrules::Format,
+) -> (Result<()>, usize) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let image = super::ForeignImage { bytes, format };
+    let mut announced = 0;
+    let r = super::nrf54::flash_foreign(xl(), &rig.probe, root, &image, bk, 0, &mut || {
+        // Nothing has been downloaded or written when the warning is printed.
+        assert!(
+            rig.kinds().iter().all(|k| k == "list" || k == "read"),
+            "{:?}",
+            rig.kinds()
+        );
+        announced += 1;
+        Ok(())
+    });
+    (r, announced)
+}
+
+#[test]
+fn foreign_nrf54_image_is_downloaded_after_the_data_checks() {
+    let rig = Rig::new("foreign-ok");
+    let bk = foreign_backup(&rig, true, true);
+    let img = raw_image();
+    let (r, announced) = run_foreign(&rig, &bk, &img, em_flashrules::Format::RawBin);
+    r.unwrap();
+    assert_eq!(announced, 1);
+    assert_eq!(
+        rig.kinds(),
+        [
+            "list", "read", "read", "download", "write", "write", "reset", "read"
+        ]
+    );
+    let calls = rig.calls();
+    let dl = calls[3].join(" ");
+    assert!(
+        dl.contains("--binary-format bin --base-address 0x0 --verify "),
+        "{dl}"
+    );
+    assert_eq!(rig.downloaded("foreign.bin"), img);
+    assert!(calls.iter().all(|c| c[0] != "erase"));
+
+    // HEX goes through elf-guard and downloads as HEX.
+    let hex = Rig::new("foreign-hex");
+    let bk = foreign_backup(&hex, true, true);
+    let text = b":0400000001020304F2\n:00000001FF\n";
+    let (r, _) = run_foreign(&hex, &bk, text, em_flashrules::Format::IntelHex);
+    r.unwrap();
+    assert!(
+        hex.calls()[3]
+            .join(" ")
+            .contains("--binary-format hex --verify")
+    );
+    assert_eq!(hex.downloaded("foreign.hex"), text);
+}
+
+#[test]
+fn foreign_nrf54_refuses_when_bond_or_lfs_differ_from_the_backup() {
+    for (tag, bond, lfs, want) in [
+        ("foreign-bond", false, true, "bond.bin"),
+        ("foreign-lfs", true, false, "lfs.bin"),
+    ] {
+        let rig = Rig::new(tag);
+        let bk = foreign_backup(&rig, bond, lfs);
+        let (r, announced) = run_foreign(&rig, &bk, &raw_image(), em_flashrules::Format::RawBin);
+        let e = err(r);
+        assert!(
+            e.contains(want)
+                && e.contains("differs from the backup")
+                && e.contains("Nothing was written"),
+            "{e}"
+        );
+        assert_eq!(announced, 0);
+        assert!(
+            rig.kinds().iter().all(|k| k == "list" || k == "read"),
+            "{:?}",
+            rig.kinds()
+        );
+    }
+}
+
+#[test]
+fn foreign_nrf54_checks_the_backup_and_image_before_the_probe() {
+    let rig = Rig::new("foreign-gate");
+    let no_probe_call = |what: &str| assert!(rig.calls().is_empty(), "{what}: {:?}", rig.calls());
+    // No backup, a backup without bond.bin, and a HEX that elf-guard refuses (data in UICR).
+    let raw = em_flashrules::Format::RawBin;
+    let (r, _) = run_foreign(&rig, &rig.dir.join("none"), &raw_image(), raw);
+    assert!(err(r).contains("not a directory"));
+    no_probe_call("no backup");
+    let d = rig.backup_dir(true, false);
+    fs::remove_file(d.join("bond.bin")).unwrap();
+    make_manifest(&d, xl(), &["lfs.bin", "full.bin"]).unwrap();
+    let (r, _) = run_foreign(&rig, &d, &raw_image(), raw);
+    assert!(err(r).contains("bond.bin is not in the manifest"));
+    no_probe_call("no bond.bin");
+    let ok = foreign_backup(&rig, true, true);
+    let bad = b":0200000400FFFB\n:04D000000102030422\n:00000001FF\n";
+    let (r, _) = run_foreign(&rig, &ok, bad, em_flashrules::Format::IntelHex);
+    assert!(err(r).contains("elf-guard refused"));
+    no_probe_call("elf-guard");
+    // Neither UF2 nor ESP formats are for this chip.
+    let (r, _) = run_foreign(&rig, &ok, b"x", em_flashrules::Format::Uf2);
+    assert!(err(r).contains("not a format the nRF54L15 takes"));
+    no_probe_call("UF2");
+}
+
+#[test]
+fn foreign_nrf54_failures_from_the_download_on_name_the_restore() {
+    let restore = "cargo xtask restore xiao-nrf54l15 --serial 2886:0066:0123ABCD";
+    for (tag, fail, want) in [
+        ("foreign-dl", "download", "the download failed"),
+        ("foreign-reset", "reset", "the reset failed"),
+        ("foreign-marker", "write", "the reset failed"),
+    ] {
+        let rig = Rig::new(tag);
+        let bk = foreign_backup(&rig, true, true);
+        fs::write(rig.dir.join(format!("calls.log.fail.{fail}")), "").unwrap();
+        let (r, announced) = run_foreign(&rig, &bk, &raw_image(), em_flashrules::Format::RawBin);
+        let e = err(r);
+        assert!(e.contains(want) && e.contains(restore), "{tag}: {e}");
+        assert_eq!(announced, 1);
+    }
+    // A verified download whose target cannot be attached afterwards (the foreign firmware may
+    // keep SWD off) is a warning, not a failure.
+    let rig = Rig::new("foreign-attach");
+    let bk = foreign_backup(&rig, true, true);
+    fs::write(rig.dir.join("calls.log.fail.attach"), "").unwrap();
+    let (r, _) = run_foreign(&rig, &bk, &raw_image(), em_flashrules::Format::RawBin);
+    r.unwrap();
+    assert_eq!(
+        rig.kinds(),
+        [
+            "list", "read", "read", "download", "write", "write", "reset", "read"
+        ]
+    );
 }

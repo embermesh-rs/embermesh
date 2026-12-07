@@ -957,6 +957,108 @@ pub fn restore(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------------------------
+// flash --foreign
+
+/// Flashes a foreign UF2 (`flash <board> --foreign <file>`), which `em-flashrules` has accepted.
+///
+/// The order: the image is re-encoded as an app of this board's app area (refused if it is not
+/// one); the backup must be a verified backup of this node with an `app.bin`; the board is
+/// touched into its bootloader, whose drive serial and Board-ID are checked; the app on the board
+/// must be the backup's `app.bin` (a backup older than the node is refused); `announce` runs and
+/// may refuse. Only then is the image written, re-encoded so that every block lies in
+/// `[base, 0xD0000)` and the pages of the old app past the new one are erased too. The bond
+/// store, `/lfs` and the SoftDevice are never written.
+///
+/// # Errors
+///
+/// Any check failing (nothing is written then; the board may wait in its bootloader), or the
+/// write failing.
+pub fn flash_foreign(
+    st: &mut dyn Station,
+    root: &Path,
+    board: Board,
+    serial: &str,
+    image: &[u8],
+    backup: &Path,
+    announce: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    device_of(serial)?;
+    let l = layout(board);
+    let base = app_base(l);
+    // The same normalisation as `restore --image`: every gap filled, nothing outside the area.
+    check_app(image, base, APP_LIMIT).map_err(|e| Error::from(format!("the image: {e}")))?;
+    let new = app_from_current(image, base, APP_LIMIT, false)?;
+    if new.is_empty() {
+        return Err(Error::from("the image is empty; nothing was written"));
+    }
+    let saved = load_verified(backup, l)
+        .map_err(|e| Error::from(format!("--backup {}: {e}", backup.display())))?;
+    // The backup must be of this very node: there is no identity clone on this path.
+    if saved.device.as_deref() != Some(serial.to_ascii_uppercase().as_str()) {
+        return Err(Error::from(format!(
+            "--backup {}: not a backup of {serial}; nothing was touched",
+            backup.display()
+        )));
+    }
+    let saved_app = saved.files.get("app.bin").ok_or_else(|| {
+        Error::from(format!(
+            "--backup {}: has no app.bin; nothing was touched",
+            backup.display()
+        ))
+    })?;
+    let mut job = Job::new(st, root, board, serial, false)?;
+    let stale = |what: &str| {
+        Error::from(format!(
+            "the backup is older than the node ({what}); run cargo xtask backup again. Nothing \
+             was written; the board waits in its bootloader (press reset to start its app)"
+        ))
+    };
+    job.enter_bootloader(false)?;
+    let current = match job.snapshot()? {
+        AppState::Present(a) if a.bytes == *saved_app => a,
+        AppState::Present(_) => return Err(stale("the app on the board is not its app.bin")),
+        AppState::Empty => return Err(stale("the board has no app")),
+        AppState::Maint(_) => return Err(stale("the board runs the maint tool image")),
+    };
+    announce()?;
+    let uf2 = app_to_uf2(&new, current.end_addr())?;
+    // The writer bounds every block; check the file that goes out the same way, once more.
+    check_app(&uf2, base, APP_LIMIT)?;
+    job.put_app(&uf2).map_err(|e| {
+        Error::from(format!(
+            "flash --foreign failed: {e}. Put EmberMesh back with `cargo xtask restore {board} \
+             --serial {serial} {}`",
+            backup.display()
+        ))
+    })?;
+    eprintln!("flash --foreign ok");
+    Ok(())
+}
+
+/// Flashes a foreign UF2 to the nRF52840 `board` with USB serial `serial`; see
+/// [`flash_foreign`].
+///
+/// # Errors
+///
+/// See [`flash_foreign`]; also a serial that is not a device serial.
+pub fn run_flash_foreign(
+    root: &Path,
+    board: Board,
+    serial: &str,
+    image: &[u8],
+    backup: &Path,
+    announce: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    if !valid_serial(serial) {
+        return Err(Error::from(format!("`{serial}` is not a board serial")));
+    }
+    let serial = device_of(serial)?;
+    install_signal_cleanup()?;
+    let mut st = drive::UsbStation::new(&serial);
+    flash_foreign(&mut st, root, board, &serial, image, backup, announce)
+}
+
 /// The device id `board.txt` records for `serial`: the 16 hex digits of the chip's device id,
 /// which is also the serial its bootloader drive and maint report. Any other serial is refused
 /// before the board is touched, so a backup is never left without its node.
