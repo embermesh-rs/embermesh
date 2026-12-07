@@ -235,6 +235,12 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
     file that never set a different period is ZephCore's byte for byte; a file with
     `gps.period` (MeshCore 1.19's) runs on it. Stock 1.19 reads a file without it as continuous.
   - The GPS guard (`gps guard`, `gps fence`, `gps ref`) is not ported.
+  - On a board without a GPS, `gps period` answers its stored value (`> 300`), where `gps`,
+    `gps fix` and `gps period <s>` say `Error, gps provider not found`. Stock 1.19 reports the
+    missing provider for all of them.
+- An unknown `get <key>` or `set <key> ...` on the companion's local console answers `??: <key>`
+  or `unknown config: <key> ...`, as ZephCore does. Stock MeshCore 1.19 answers `Unknown command`.
+  A remote contact still gets `Unknown command` for anything outside upstream's companion set.
 - The companion's `set tz.offset <f>` takes any number from -12 to 14 and replies `OK`, as
   MeshCore 1.19 does (ZephCore refuses what is not a whole quarter hour). The value is kept as
   given for `get tz.offset` (`> 5.3`, `> 5.75`), also after a reboot (the prefs file is read
@@ -303,7 +309,7 @@ Steps and limits: [ota.md](ota.md). What differs from ZephCore:
 | KISS modem | Own identity. `KEY_EXCHANGE` with an invalid peer key answers `INVALID_PARAM`. `SET_TX_POWER` also applies to the radio at once. `ENCRYPT_DATA` takes up to 184 bytes of plaintext, as ZephCore 1.18.3 (upstream MeshCore takes more). Protocol version 2 in MeshCore 1.19's form: `GetCapabilities`, the AGC reset interval (4 s steps, 0 to 1020 s, 32 s at power-on; a reset waits for a transmission and for host output, and the radio skips it while a frame arrives and on a chip that needs none), the FEM state (no current board has a switchable FEM, so the capability bits are clear, `GetFemState` is `0 0` and a change answers `Unsupported`) and the boosted RX gain. ZephCore 1.18.3 answers the AGC commands with `Unsupported`. `SetRxBoostedGain` answers `TxBusy` while host output waits, as upstream, but this modem reads no host input while its output queue is full, so the request usually waits instead. The boosted-gain state reported is the last one set, not read back from the chip. |
 | Sensor | Never forwards. Compares passwords in constant time and, as the EmberMesh repeater and room server, compares none while the failed-login limit is spent, keeps separate request and blank re-login marks, refuses its own CLI replies sent back as commands or requests and drops texts that are not valid UTF-8 text then zero padding (see [Security and access](#security-and-access)). Refuses an empty admin password. No voltage field if the board has no battery reading. Boot advert about 10.5 s after boot. A telemetry subscription is capped at 1 h, as on the MeshCore 1.19 repeater (upstream's sensor grants any `u16` timeout, about 18 h), and at most 4 shared logins hold one at once. A new subscribe keeps the snapshot of the last push, as upstream. |
 | Observer | Listen only; never transmits. See [Observer](#observer) |
-| Room server | Request dropped before the replay window advances when the job queue is busy, so a client retry works. A request at the same timestamp as the last one is accepted, as ZephCore. Can have the MQTT uplink (ZephCore's room server has none). See [Repeater and room server uplink](#repeater-and-room-server-uplink) |
+| Room server | The login reply sends `FIRMWARE_VER_LEVEL` 2, as ZephCore (stock MeshCore 1.19 sends 1). Request dropped before the replay window advances when the job queue is busy, so a client retry works. A request at the same timestamp as the last one is accepted, as ZephCore. Can have the MQTT uplink (ZephCore's room server has none). See [Repeater and room server uplink](#repeater-and-room-server-uplink) |
 
 ## Companion v-contact
 
