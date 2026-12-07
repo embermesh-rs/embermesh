@@ -48,7 +48,9 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   and `repeater-bridge-espnow` (ESP32-S3 boards; feature `espnow-bridge`), the same node role as
   `repeater`, released on the XIAO nRF52840, RAK3401 and XIAO ESP32-S3 (`BRIDGE_RELEASED` in
   `xtask/src/table.rs`); the RAK3112 ones are dev and test only; `bringup` and
-  `p256-selftest` are debug-only and never shipped.
+  `p256-selftest` are debug-only and never shipped. `maint` and `wipe` are nRF52840 tool images (never
+  nodes, published only in the tools bundle); `wipe` erases identity, contacts and bonds on boot, so
+  never flash it to a node that was not backed up (`xtask flash` refuses it).
 - Output goes to `fw-nrf/out/` (ESP32-S3: `fw-esp/out/`). Details: `docs/building.md`,
   `docs/flashing.md`.
 - On the ESP32-S3 boards, `--serial` is required and is the board's MAC (`AA:BB:CC:DD:EE:FF`).

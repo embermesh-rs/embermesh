@@ -81,6 +81,7 @@ pub fn package_names(img: &Image) -> Option<(&'static str, &'static str)> {
         Role::Observer => RoleKind::Observer,
         // `base` never returns an uplink or bridge role.
         Role::Maint
+        | Role::Wipe
         | Role::Bringup
         | Role::P256Selftest
         | Role::RepeaterUplink

@@ -207,6 +207,16 @@ Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `rak3401-1w` (`rak`), `lil
 `repeater-bridge-rs232` (XIAO nRF52840, RAK3401, both ESP32-S3 boards) and `repeater-bridge-espnow`
 (ESP32-S3 boards only), and the debug-only `bringup` and `p256-selftest`.
 
+Two tool images exist per nRF52840 board and are never nodes: `maint` (the backup and restore
+server) and `wipe`. The `wipe` image erases `/lfs` (identity and contacts), then the bond store and,
+on the XIAO and the T-Echo, the external flash (only if it answers with the board's JEDEC id), reads
+every byte back, and resets into the UF2 bootloader; it does this on every boot, so it only ever
+leaves a blank node. `build <board> wipe` writes `<image>.uf2`, `-ota.zip` and
+`<board>_WIPE-identity-and-contacts.uf2`. `cargo xtask flash` refuses it: the web flasher puts it on
+a node after a backup. Both tool images, and the OTAFIX bootloader updaters pinned in
+`.github/otafix.lock` (fetched, sha256-checked and repackaged by `.github/scripts/otafix.sh` with
+`cargo xtask otafix-pack`), are published only inside `embermesh-tools-<tag>.tar.gz`.
+
 `flash` on an nRF52840 board finds the board by its USB serial (under `/dev/serial/by-id`), does the
 1200-baud touch, waits for its UF2 drive (`/dev/disk/by-id/usb-Adafruit_nRF_UF2_<SERIAL>-0:0`), checks
 the drive reports the same serial, mounts it with `udisksctl` if needed and copies the UF2. It writes

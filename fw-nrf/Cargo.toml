@@ -185,6 +185,38 @@ test = false
 bench = false
 required-features = ["nrf52840"]
 
+# Tool image, not a node: the wipe image for the XIAO nRF52840 (with the external flash).
+[[bin]]
+name = "xiao_nrf52840_wipe"
+path = "src/bin/xiao_nrf52840_wipe.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+# Tool image, not a node: the wipe image for the Heltec Mesh Node T1 (no external flash).
+[[bin]]
+name = "heltec_t1_wipe"
+path = "src/bin/heltec_t1_wipe.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+# Tool image, not a node: the wipe image for the RAK3401 1 W (no external flash).
+[[bin]]
+name = "rak3401_1w_wipe"
+path = "src/bin/rak3401_1w_wipe.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+# Tool image, not a node: the wipe image for the LilyGo T-Echo (with the external flash).
+[[bin]]
+name = "lilygo_techo_wipe"
+path = "src/bin/lilygo_techo_wipe.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
 # Dev only, not shipped: hardware bring-up.
 [[bin]]
 name = "bringup"

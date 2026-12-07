@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Print the release manifest.json for the files collect-assets.sh put in a dist directory.
 
-    python3 -I .github/scripts/release-manifest.py <dist dir> <tag> > dist/manifest.json
+    python3 -I .github/scripts/release-manifest.py <dist dir> <tag> <otafix.lock> > dist/manifest.json
 
 An explicit name table, like collect-assets.sh: a file in the table that is missing is an error,
 and a file not in the table is not listed. Size and sha256 are of the file as published; the
 tools/ entries are those of the files inside embermesh-tools-<tag>.tar.gz (which must hold exactly
-the expected ones: the four maint packages and tools/em-web.tar.gz, kind "em-web" with board and
-role null). The nRF52 DFU entries carry sdReq, read from the zip's own manifest.json.
+the expected ones: per nRF52 board the maint package (kind "maint-dfu"), the wipe package
+("wipe-dfu") and the wipe UF2 ("wipe-uf2"); the OTAFIX bootloader updater packages the lock names
+("otafix-dfu", with a `bootloader` object made from the lock); and tools/em-web.tar.gz, kind "em-web";
+board and role are null where they do not apply). The nRF52 DFU entries carry sdReq, read from the
+zip's own manifest.json (for an OTAFIX package it must be the one SoftDevice the lock names).
 
 Environment: GITHUB_SHA (40 hex, the commit), EM_OTA_PUBKEY (64 hex, the ESP OTA key the images
 were built with), SOURCE_DATE_EPOCH (optional, the "created" time; otherwise now).
@@ -17,6 +20,8 @@ sign-manifest); this script never sees a key.
 
 import datetime
 import hashlib
+import importlib.util
+import io
 import json
 import os
 import re
@@ -26,6 +31,7 @@ import zipfile
 
 MAX_SIZE = 64 * 1024 * 1024  # the site refuses larger files
 MAINT_PROTOCOL = 1  # em-maint PROTOCOL_VERSION
+WIPE_UF2 = "{prefix}_WIPE-identity-and-contacts.uf2"
 TAG_RE = re.compile(r"^v([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)(-rc\.[0-9]+)?$")
 
 # file-name prefix -> manifest board name
@@ -70,10 +76,24 @@ def table():
         yield f"xiao_esp32s3_{r}.ota", "esp-ota", "xiao-esp32s3", ROLE[r]
 
 
-def maint_table():
-    """Yield (name inside the tools bundle, board) for the tool images."""
+def tool_table():
+    """Yield (name inside the tools bundle, kind, board) for the tool images."""
     for prefix, board in NRF52_BOARDS.items():
-        yield f"tools/{prefix}_maint-ota.zip", board
+        yield f"tools/{prefix}_maint-ota.zip", "maint-dfu", board
+        yield f"tools/{prefix}_wipe-ota.zip", "wipe-dfu", board
+        yield "tools/" + WIPE_UF2.format(prefix=prefix), "wipe-uf2", board
+
+
+def load_lock(path):
+    """The checked OTAFIX lock (otafix_lock.py, next to this script)."""
+    spec = importlib.util.spec_from_file_location(
+        "otafix_lock", os.path.join(os.path.dirname(os.path.abspath(__file__)), "otafix_lock.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    try:
+        return mod.load(path)
+    except mod.LockError as e:
+        die(f"otafix.lock: {e}")
 
 
 EM_WEB = "tools/em-web.tar.gz"  # the web flasher's wasm package, in the tools bundle
@@ -83,12 +103,13 @@ def die(msg):
     sys.exit(f"release-manifest: {msg}")
 
 
-def sd_req(path):
-    """The SoftDevice ids a DFU zip requires, from its own manifest.json."""
+def sd_req(path, data=None, image="application"):
+    """The SoftDevice ids a DFU zip requires, from its own manifest.json (the `image` entry).
+    `data` is the zip's bytes if it is not a file."""
     try:
-        with zipfile.ZipFile(path) as z:
+        with zipfile.ZipFile(io.BytesIO(data) if data is not None else path) as z:
             m = json.loads(z.read("manifest.json"))
-        ids = m["manifest"]["application"]["init_packet_data"]["softdevice_req"]
+        ids = m["manifest"][image]["init_packet_data"]["softdevice_req"]
     except (OSError, KeyError, TypeError, ValueError, zipfile.BadZipFile) as e:
         die(f"{path}: no softdevice_req in the DFU manifest ({e!r})")
     if not (isinstance(ids, list) and ids and all(type(i) is int and 0 <= i <= 0xFFFF for i in ids)):
@@ -104,9 +125,10 @@ def entry(path, data, kind, board, role):
 
 
 def main():
-    if len(sys.argv) != 3:
-        die("usage: release-manifest.py <dist dir> <tag>")
-    dist, tag = sys.argv[1:]
+    if len(sys.argv) != 4:
+        die("usage: release-manifest.py <dist dir> <tag> <otafix.lock>")
+    dist, tag, lock_path = sys.argv[1:]
+    lock = load_lock(lock_path)
     m = TAG_RE.match(tag)
     if not m:
         die(f"tag {tag!r} is not v<a.b.c.d>[-rc.<n>]")
@@ -133,10 +155,13 @@ def main():
             e["dfu"] = {"sdReq": sd_req(path)}
         files.append(e)
 
-    # The tool images and em-web, from inside the tools bundle: exactly the expected members.
+    # The tool images, the OTAFIX updaters and em-web, from inside the tools bundle: exactly the
+    # expected members.
     bundle = os.path.join(dist, f"embermesh-tools-{tag}.tar.gz")
-    expected = dict(maint_table())
-    expected[EM_WEB] = None
+    expected = {name: (kind, board, None) for name, kind, board in tool_table()}
+    for e in lock["entries"]:
+        expected[f"tools/{e['package']}"] = ("otafix-dfu", e["board"], e)
+    expected[EM_WEB] = ("em-web", None, None)
     try:
         with tarfile.open(bundle, "r:gz") as t:
             members = t.getmembers()
@@ -145,11 +170,21 @@ def main():
                 die(f"{bundle} must hold exactly {sorted(expected)} as regular files, has {sorted(names)}")
             for x in sorted(members, key=lambda x: x.name):
                 data = t.extractfile(x).read(MAX_SIZE + 1)
-                if x.name == EM_WEB:
-                    e = entry(x.name, data, "em-web", None, None)
-                else:
-                    e = entry(x.name, data, "maint-dfu", expected[x.name], None)
+                kind, board, pin = expected[x.name]
+                e = entry(x.name, data, kind, board, None)
+                if kind == "maint-dfu":
                     e["maintProtocol"] = MAINT_PROTOCOL
+                elif kind == "wipe-dfu":
+                    e["dfu"] = {"sdReq": sd_req(x.name, data)}
+                elif kind == "otafix-dfu":
+                    ids = sd_req(x.name, data, "bootloader")
+                    if ids != [pin["sd_req"]]:
+                        die(f"{x.name}: sdReq {ids} is not the {pin['softdevice']} id {pin['sd_req']} the lock pins")
+                    e["dfu"] = {"sdReq": ids}
+                    e["bootloader"] = {"name": lock["name"], "version": lock["version"],
+                                       "boardId": pin["board_id"], "softdevice": pin["softdevice"],
+                                       "upstreamUrl": pin["url"], "upstreamSha256": pin["sha256"],
+                                       "replacesBoardIds": pin["replaces_board_ids"]}
                 files.append(e)
     except (OSError, tarfile.TarError) as e:
         die(f"{bundle}: {e}")

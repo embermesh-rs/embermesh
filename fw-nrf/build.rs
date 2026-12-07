@@ -81,7 +81,7 @@ const RETAINED_BYTES: u32 = 32;
 
 /// Binary name, chip and application start address. Only the bins of the chip feature that is on
 /// get a `memory.x`.
-const BINS: [(&str, Chip, u32); 35] = [
+const BINS: [(&str, Chip, u32); 39] = [
     ("xiao_nrf52840_repeater", Chip::Nrf52, 0x0002_7000),
     ("xiao_nrf52840_companion", Chip::Nrf52, 0x0002_7000),
     ("heltec_t1_repeater", Chip::Nrf52, 0x0002_6000),
@@ -110,6 +110,11 @@ const BINS: [(&str, Chip, u32); 35] = [
     ("heltec_t1_maint", Chip::Nrf52, 0x0002_6000),
     ("rak3401_1w_maint", Chip::Nrf52, 0x0002_6000),
     ("lilygo_techo_maint", Chip::Nrf52, 0x0002_6000),
+    // The wipe images, one per nRF52840 board (same app bases as maint).
+    ("xiao_nrf52840_wipe", Chip::Nrf52, 0x0002_7000),
+    ("heltec_t1_wipe", Chip::Nrf52, 0x0002_6000),
+    ("rak3401_1w_wipe", Chip::Nrf52, 0x0002_6000),
+    ("lilygo_techo_wipe", Chip::Nrf52, 0x0002_6000),
     ("bringup", Chip::Nrf52, 0x0002_7000),
     // Dev only, never shipped: the on-target P-256 self-test (Heltec T1 layout).
     ("p256_selftest", Chip::Nrf52, 0x0002_6000),

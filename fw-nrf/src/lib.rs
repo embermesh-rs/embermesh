@@ -55,6 +55,8 @@ pub mod maint;
 #[cfg(feature = "dev-stats")]
 mod power_stats;
 pub mod pure;
+#[cfg(feature = "nrf52840")]
+pub mod wipe;
 
 use em_app::ble::{BleParams, BleShared, ble_params};
 use em_app::clock::MIN_VALID_TIME;

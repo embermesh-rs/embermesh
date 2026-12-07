@@ -1,0 +1,58 @@
+{
+  "format": 1,
+  "name": "OTAFIX",
+  "upstream": "https://github.com/oltaco/Adafruit_nRF52_Bootloader_OTAFIX",
+  "version": "0.9.2-OTAFIX2.3-BP1.4",
+  "entries": [
+    {
+      "file": "xiao_nrf52840",
+      "board": "xiao-nrf52840",
+      "board_id": "nRF52840-SeeedXiao-v1",
+      "replaces_board_ids": [],
+      "softdevice": "S140 7.3.0",
+      "url": "https://github.com/oltaco/Adafruit_nRF52_Bootloader_OTAFIX/releases/download/0.9.2-OTAFIX2.3-BP1.4/update-xiao_nrf52840_ble_bootloader-0.9.2-OTAFIX2.3-BP1.4_nosd.uf2",
+      "sha256": "97677d7815d7fe1f2600ff5c39f04c9d72bfc03e7f33e587e21b1bf7b30d04fa",
+      "size": 74240
+    },
+    {
+      "file": "xiao_nrf52840_sense",
+      "board": "xiao-nrf52840",
+      "board_id": "nRF52840-SeeedXiaoSense-v1",
+      "replaces_board_ids": ["Seeed_XIAO_nRF52840_Sense"],
+      "softdevice": "S140 7.3.0",
+      "url": "https://github.com/oltaco/Adafruit_nRF52_Bootloader_OTAFIX/releases/download/0.9.2-OTAFIX2.3-BP1.4/update-xiao_nrf52840_ble_sense_bootloader-0.9.2-OTAFIX2.3-BP1.4_nosd.uf2",
+      "sha256": "5aa99201f3adcc128e1ebdc7ea4b4ba8e370ededda13ad94942059da5a1617c4",
+      "size": 74240
+    },
+    {
+      "file": "heltec_t1",
+      "board": "heltec-t1",
+      "board_id": "Heltec-T1",
+      "replaces_board_ids": ["mesh-node-t1"],
+      "softdevice": "S140 6.1.1",
+      "url": "https://github.com/oltaco/Adafruit_nRF52_Bootloader_OTAFIX/releases/download/0.9.2-OTAFIX2.3-BP1.4/update-heltec_t1_bootloader-0.9.2-OTAFIX2.3-BP1.4_nosd.uf2",
+      "sha256": "bab08d20022ed01d36e9aecf63bf8aa77d9f9dd45bd2904a837c473d17b0a807",
+      "size": 78336
+    },
+    {
+      "file": "lilygo_techo",
+      "board": "lilygo-techo",
+      "board_id": "nRF52840-TEcho-v1",
+      "replaces_board_ids": [],
+      "softdevice": "S140 6.1.1",
+      "url": "https://github.com/oltaco/Adafruit_nRF52_Bootloader_OTAFIX/releases/download/0.9.2-OTAFIX2.3-BP1.4/update-lilygo_techo_bootloader-0.9.2-OTAFIX2.3-BP1.4_nosd.uf2",
+      "sha256": "4a0435291eb058abf7dd266e6f39d476a8ebf9968b8aa5d9d4234a00f246815d",
+      "size": 74240
+    },
+    {
+      "file": "rak3401_1w",
+      "board": "rak3401-1w",
+      "board_id": "WisBlock-RAK3401-Board",
+      "replaces_board_ids": ["WisBlock-RAK4631-Board"],
+      "softdevice": "S140 6.1.1",
+      "url": "https://github.com/oltaco/Adafruit_nRF52_Bootloader_OTAFIX/releases/download/0.9.2-OTAFIX2.3-BP1.4/update-wiscore_rak3401_bootloader-0.9.2-OTAFIX2.3-BP1.4_nosd.uf2",
+      "sha256": "33be1c0d7d28205a7d4609ccb8968a9a9408ed6dbec9ef745ded6e61397f28ea",
+      "size": 74240
+    }
+  ]
+}

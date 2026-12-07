@@ -27,12 +27,14 @@ usage: cargo xtask <command>
   ota-keygen <dir>
   sign-manifest <file> (--key-file <path> | --key-stdin)
   verify-manifest --pubkey <64 hex> <file>
+  otafix-pack --board <board> --uf2 <update.uf2> --out <package.zip> --version <v>
+              --board-id <id> --softdevice <text>
 
 boards: xiao-nrf52840 (xiao), heltec-t1 (t1), rak3401-1w (rak), lilygo-techo (techo),
         xiao-nrf54l15 (xiao54), ablabs-xiao-nrf54l15-lr2021 (xiao54lr), xiao-esp32s3 (xiaos3),
         rak3112
 roles:  companion repeater room-server repeater-uplink room-server-uplink repeater-bridge-rs232
-        repeater-bridge-espnow sensor kiss observer maint bringup p256-selftest
+        repeater-bridge-espnow sensor kiss observer maint wipe bringup p256-selftest
 (room-uplink is a short name of room-server-uplink)
 
 build writes fw-nrf/out/<bin>.{elf,bin,uf2} (nRF52840) or <bin>.{elf,hex} (nRF54L15), and
@@ -52,6 +54,9 @@ neither is given, is for CI only. It refuses dev images and images built for ano
 ota-keygen writes a new signing key to <dir> (outside any git work tree) and prints its public key.
 sign-manifest signs a release manifest.json with the manifest key (a separate key from the OTA key,
 made with ota-keygen) and writes <file>.sig; verify-manifest checks <file>.sig against a public key.
+otafix-pack turns an OTAFIX bootloader updater (`update-*_nosd.uf2`, pinned in .github/otafix.lock)
+into a legacy DFU bootloader package for the web flasher. It checks the UF2, that the image says the
+given version, Board-ID and SoftDevice (which must be the board's), and does not overwrite <package.zip>.
 --dev builds the nRF54L15 `-dev` variant (uart-companion, debug-awake, rtt,
 hang-test; a companion also keeps its logs at DEBUG, as with VERBOSE=1).
 --target-kib and --fail-kib replace the warn and fail size gates of every image built.
@@ -118,6 +123,8 @@ pub enum Command {
     SignManifest(SignManifestArgs),
     /// Verify the signature of a release manifest.
     VerifyManifest(VerifyManifestArgs),
+    /// Package an OTAFIX bootloader updater as a DFU zip.
+    OtafixPack(OtafixPackArgs),
     /// Print usage.
     Help,
 }
@@ -151,6 +158,23 @@ pub struct SignManifestArgs {
     pub file: std::path::PathBuf,
     /// Where the key comes from (a file or standard input, never the environment).
     pub key: crate::ota::KeySource,
+}
+
+/// Arguments of `otafix-pack`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct OtafixPackArgs {
+    /// The board the package is for.
+    pub board: Board,
+    /// The updater UF2.
+    pub uf2: std::path::PathBuf,
+    /// The new package; it must not exist.
+    pub out: std::path::PathBuf,
+    /// The bootloader version after the update.
+    pub version: String,
+    /// The Board-ID after the update.
+    pub board_id: String,
+    /// The SoftDevice the build is for (`S140 6.1.1`).
+    pub softdevice: String,
 }
 
 /// Arguments of `verify-manifest`.
@@ -311,6 +335,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
         }
         "sign-manifest" => parse_sign_manifest(it),
         "verify-manifest" => parse_verify_manifest(it),
+        "otafix-pack" => parse_otafix_pack(it),
         other => Err(format!("unknown command `{other}`")),
     }
 }
@@ -399,6 +424,66 @@ fn parse_verify_manifest(mut it: impl Iterator<Item = String>) -> Result<Command
     match (file, pubkey) {
         (Some(file), Some(pubkey)) => {
             Ok(Command::VerifyManifest(VerifyManifestArgs { file, pubkey }))
+        }
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn parse_otafix_pack(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
+    const USAGE: &str = "usage: otafix-pack --board <board> --uf2 <file> --out <zip> \
+                         --version <v> --board-id <id> --softdevice <text>";
+    let (mut board, mut uf2, mut out) = (None, None, None);
+    let (mut version, mut board_id, mut softdevice) = (None, None, None);
+    while let Some(a) = it.next() {
+        let name = a.clone();
+        let mut value = || it.next().ok_or(format!("{name} needs a value"));
+        let dup = |name: &str| format!("{name} given twice");
+        match a.as_str() {
+            "--board" => {
+                let v = value()?;
+                let b = Board::parse(&v).ok_or(format!("unknown board `{v}`"))?;
+                if board.replace(b).is_some() {
+                    return Err(dup("--board"));
+                }
+            }
+            "--uf2" => {
+                if uf2.replace(std::path::PathBuf::from(value()?)).is_some() {
+                    return Err(dup("--uf2"));
+                }
+            }
+            "--out" => {
+                if out.replace(std::path::PathBuf::from(value()?)).is_some() {
+                    return Err(dup("--out"));
+                }
+            }
+            "--version" => {
+                if version.replace(value()?).is_some() {
+                    return Err(dup("--version"));
+                }
+            }
+            "--board-id" => {
+                if board_id.replace(value()?).is_some() {
+                    return Err(dup("--board-id"));
+                }
+            }
+            "--softdevice" => {
+                if softdevice.replace(value()?).is_some() {
+                    return Err(dup("--softdevice"));
+                }
+            }
+            s => return Err(format!("unknown argument `{s}`\n{USAGE}")),
+        }
+    }
+    match (board, uf2, out, version, board_id, softdevice) {
+        (Some(board), Some(uf2), Some(out), Some(version), Some(board_id), Some(softdevice)) => {
+            Ok(Command::OtafixPack(OtafixPackArgs {
+                board,
+                uf2,
+                out,
+                version,
+                board_id,
+                softdevice,
+            }))
         }
         _ => Err(USAGE.into()),
     }
@@ -1318,6 +1403,33 @@ mod tests {
         assert!(p("ota-keygen").unwrap_err().starts_with("usage:"));
         assert!(p("ota-keygen -d").is_err());
         assert!(p("ota-keygen a b").is_err());
+    }
+
+    #[test]
+    fn otafix_pack_command() {
+        let ok = "otafix-pack --board t1 --uf2 u.uf2 --out o.zip --version 0.9.2 \
+                  --board-id X --softdevice s140";
+        assert_eq!(
+            p(ok),
+            Ok(Command::OtafixPack(OtafixPackArgs {
+                board: Board::HeltecT1,
+                uf2: "u.uf2".into(),
+                out: "o.zip".into(),
+                version: "0.9.2".into(),
+                board_id: "X".into(),
+                softdevice: "s140".into(),
+            }))
+        );
+        for bad in [
+            "otafix-pack",
+            "otafix-pack --board t1 --uf2 u --out o --version v --board-id i",
+            "otafix-pack --board nope --uf2 u --out o --version v --board-id i --softdevice s",
+            "otafix-pack --board t1 --board t1 --uf2 u --out o --version v --board-id i --softdevice s",
+            "otafix-pack --board t1 --uf2 u --out o --version v --board-id i --softdevice",
+            "otafix-pack --board t1 --uf2 u --out o --version v --board-id i --softdevice s extra",
+        ] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

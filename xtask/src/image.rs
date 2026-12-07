@@ -250,6 +250,16 @@ pub struct Built {
     pub row: Option<Row54>,
 }
 
+/// The file name the wipe image's UF2 is also published under, `<board>_WIPE-identity-and-contacts.uf2`
+/// (`<board>` is the bin name without `_wipe`); `None` for any other image.
+pub fn wipe_uf2_name(img: &Image) -> Option<String> {
+    if img.role != Role::Wipe {
+        return None;
+    }
+    let board = img.bin.strip_suffix("_wipe")?;
+    Some(format!("{board}_WIPE-identity-and-contacts.uf2"))
+}
+
 /// KiB to bytes; an error when the size does not fit in 32 bits.
 pub fn kib_bytes(flag: &str, k: u32) -> Result<u32> {
     k.checked_mul(KIB).ok_or_else(|| {
@@ -408,6 +418,11 @@ pub fn build(tools: &Tools, img: &Image, dev: bool, opts: &Options) -> Result<Bu
                 .arg(out("uf2"))
                 .arg(format!("{:#x}", img.base)))?;
             crate::dfu_pkg::write_for_image(img, &stem, &tools.out)?;
+            if let Some(name) = wipe_uf2_name(img) {
+                // The file a person drags onto the bootloader drive: the name says what it does.
+                std::fs::copy(out("uf2"), tools.out.join(&name))?;
+                println!("    wipe UF2: {}", tools.out.join(&name).display());
+            }
             Ok(Built { warned, row: None })
         }
         Chip::Nrf54l15 => {
@@ -798,6 +813,22 @@ pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built>
 mod tests {
     use super::*;
     use crate::table::{self, Board};
+
+    #[test]
+    fn the_wipe_uf2_is_published_under_a_telling_name() {
+        let names: Vec<_> = table::IMAGES.iter().filter_map(wipe_uf2_name).collect();
+        assert_eq!(
+            names,
+            [
+                "xiao_nrf52840_WIPE-identity-and-contacts.uf2",
+                "heltec_t1_WIPE-identity-and-contacts.uf2",
+                "rak3401_1w_WIPE-identity-and-contacts.uf2",
+                "lilygo_techo_WIPE-identity-and-contacts.uf2",
+            ]
+        );
+        let maint = table::find(Board::Xiao, Role::Maint).unwrap();
+        assert_eq!(wipe_uf2_name(maint), None);
+    }
 
     #[test]
     fn flash_gate_thresholds() {
