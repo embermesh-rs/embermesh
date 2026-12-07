@@ -245,10 +245,12 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
 - The companion's `get/set buzzer` has MeshCore 1.19's replies (`> on`, `> off`, `OK`,
   `Error: state must be on or off`). The ZephCore modes stay: `set buzzer 0|1|2|3|vibrate|sound|
   default` and the mode in `get buzzer mode`. `get buzzer` says `on` when the buzzer sounds
-  (sound, or sound and vibration).
+  (sound, or sound and vibration). A remote contact (the companion's remote CLI) reaches only
+  `set buzzer on|off`; its other forms answer `Error: state must be on or off`, as upstream.
 - The companion's `get/set adc.multiplier` has MeshCore 1.19's replies and range (`> 2.500`,
   `OK - multiplier set to 2.500`, `Error, must be from 0 to 10`, `Error: unsupported`), not
-  ZephCore's 100-30000 and trailing text. `set adc.multiplier target|full` stay. The pref is
+  ZephCore's 100-30000 and trailing text. `set adc.multiplier target|full` stay, on the local
+  console only: a remote contact gets `Unknown command` for them. The pref is
   written as `zc.adc_mult` as before and also read from `comp.adc_mult`. No board here applies
   a multiplier, so the answer today is `Error: unsupported`.
 - `get/set ble.name` on the companion is MeshCore 1.19's: the Bluetooth name is advertised as

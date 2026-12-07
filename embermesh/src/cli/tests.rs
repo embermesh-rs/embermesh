@@ -3736,3 +3736,38 @@ fn remote_companion_reaches_the_1_19_commands() {
     eq_remote(&mut m, "gps setloc", "Unknown command");
     eq_remote(&mut m, "set gps duty 100", "Unknown command");
 }
+
+#[test]
+fn remote_companion_reaches_only_the_upstream_buzzer_and_adc_forms() {
+    let mut m = Mock::companion();
+    m.caps.buzzer = true;
+    m.vibrate = true;
+    m.adc_ok = true;
+    // The buzzer: `on` and `off` only; this port's modes get upstream's error and change
+    // nothing.
+    eq_remote(&mut m, "set buzzer off", "OK");
+    for c in [
+        "set buzzer vibrate",
+        "set buzzer sound",
+        "set buzzer 1",
+        "set buzzer default",
+        "set buzzer onx",
+    ] {
+        eq_remote(&mut m, c, "Error: state must be on or off");
+        assert_eq!(m.prefs.buzzer_quiet, 1, "{c}");
+    }
+    eq(&mut m, "set buzzer vibrate", "OK"); // locally they stay
+    // A board without a buzzer has no `set buzzer` at all, as upstream.
+    let mut n = Mock::companion();
+    eq_remote(&mut n, "set buzzer vibrate", "Unknown command");
+    // The ADC multiplier: a number, not this port's calibration forms.
+    eq_remote(
+        &mut m,
+        "set adc.multiplier 2.5",
+        "OK - multiplier set to 2.500",
+    );
+    for c in ["set adc.multiplier target 4.1", "set adc.multiplier full"] {
+        eq_remote(&mut m, c, "Unknown command");
+        assert_eq!(m.prefs.adc_multiplier, 2.5, "{c}");
+    }
+}

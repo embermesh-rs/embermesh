@@ -228,7 +228,7 @@ fn is_upstream_companion_command(cmd: &[u8]) -> bool {
         b"gps fix_stats",
         b"gps diag",
     ];
-    const PREFIX: [&[u8]; 29] = [
+    const PREFIX: [&[u8]; 27] = [
         b"set radio ",
         b"set af ",
         b"set dutycycle ",
@@ -250,8 +250,7 @@ fn is_upstream_companion_command(cmd: &[u8]) -> bool {
         b"set wifi.enabled ",
         b"set tz.offset ",
         b"set ble.name ",
-        b"set adc.multiplier ",
-        b"set buzzer ",
+        // Upstream matches these three by prefix too (`memcmp`), so any tail is its form.
         b"gps once",
         b"gps on",
         b"gps off",
@@ -259,6 +258,14 @@ fn is_upstream_companion_command(cmd: &[u8]) -> bool {
         b"gps firstfix ",
         b"gps sync",
     ];
+    if let Some(arg) = cmd.strip_prefix(b"set adc.multiplier ") {
+        // Upstream reads a number; the calibration forms are this port's.
+        return !(arg.starts_with(b"target") || arg.starts_with(b"full"));
+    }
+    if let Some(arg) = cmd.strip_prefix(b"set buzzer ") {
+        // Upstream takes `on` and `off` only; the modes are this port's (see `companion`).
+        return arg == b"on" || arg == b"off";
+    }
     EXACT.contains(&cmd) || PREFIX.iter().any(|p| cmd.starts_with(p))
 }
 
@@ -269,7 +276,14 @@ pub(crate) fn companion(cx: &mut Cx<'_>, command: &[u8]) {
     cx.set_tag(tag);
     let remote = cx.sender_ts != 0;
 
-    if remote && !is_upstream_companion_command(command) {
+    if remote
+        && cx.host.caps().buzzer
+        && command.starts_with(b"set buzzer ")
+        && !is_upstream_companion_command(command)
+    {
+        // Upstream's reply to any other `set buzzer` form; this port's modes stay local.
+        say!(cx, "Error: state must be on or off");
+    } else if remote && !is_upstream_companion_command(command) {
         // The caller appends `Unknown command` to whatever (the reflected tag) is there.
     } else if !companion_extras(cx, command) {
         handle_command(cx, command);
