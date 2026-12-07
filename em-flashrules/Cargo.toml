@@ -1,0 +1,12 @@
+[package]
+name = "em-flashrules"
+description = "Decides whether a foreign (non-EmberMesh) firmware image may be flashed to a board, and how (no_std, no dependencies)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
