@@ -23,6 +23,8 @@ usage: cargo xtask <command>
           (--clone-identity is an nRF52840 and ESP32-S3 option; --stock-hex is for xiao54)
   sign <file.ota>... [--key-file <path> | --key-stdin]
   ota-keygen <dir>
+  sign-manifest <file> (--key-file <path> | --key-stdin)
+  verify-manifest --pubkey <64 hex> <file>
 
 boards: xiao-nrf52840 (xiao), heltec-t1 (t1), rak3401-1w (rak), lilygo-techo (techo),
         xiao-nrf54l15 (xiao54), ablabs-xiao-nrf54l15-lr2021 (xiao54lr), xiao-esp32s3 (xiaos3),
@@ -41,6 +43,8 @@ sign signs .ota packages in place with --key-file <path> (mode 600, outside any 
 or --key-stdin (64 hex digits on standard input; what CI uses); EM_OTA_SIGNING_KEY, read when
 neither is given, is for CI only. It refuses dev images and images built for another key.
 ota-keygen writes a new signing key to <dir> (outside any git work tree) and prints its public key.
+sign-manifest signs a release manifest.json with the manifest key (a separate key from the OTA key,
+made with ota-keygen) and writes <file>.sig; verify-manifest checks <file>.sig against a public key.
 --dev builds the nRF54L15 `-dev` variant (uart-companion, debug-awake, rtt,
 hang-test; a companion also keeps its logs at DEBUG, as with VERBOSE=1).
 --target-kib and --fail-kib replace the warn and fail size gates of every image built.
@@ -99,8 +103,30 @@ pub enum Command {
     Sign(SignArgs),
     /// Generate an OTA signing key in a directory.
     OtaKeygen(std::path::PathBuf),
+    /// Sign a release manifest.
+    SignManifest(SignManifestArgs),
+    /// Verify the signature of a release manifest.
+    VerifyManifest(VerifyManifestArgs),
     /// Print usage.
     Help,
+}
+
+/// Arguments of `sign-manifest`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SignManifestArgs {
+    /// The manifest; the signature goes to `<file>.sig`.
+    pub file: std::path::PathBuf,
+    /// Where the key comes from (a file or standard input, never the environment).
+    pub key: crate::ota::KeySource,
+}
+
+/// Arguments of `verify-manifest`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct VerifyManifestArgs {
+    /// The manifest; the signature is read from `<file>.sig`.
+    pub file: std::path::PathBuf,
+    /// The public key, 64 hex digits.
+    pub pubkey: String,
 }
 
 /// Arguments of `sign`.
@@ -249,7 +275,67 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
                 Some(a) => Err(format!("ota-keygen takes one directory, got also `{a}`")),
             }
         }
+        "sign-manifest" => parse_sign_manifest(it),
+        "verify-manifest" => parse_verify_manifest(it),
         other => Err(format!("unknown command `{other}`")),
+    }
+}
+
+fn parse_sign_manifest(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
+    const USAGE: &str = "usage: sign-manifest <file> (--key-file <path> | --key-stdin)";
+    let (mut file, mut key) = (None, None);
+    while let Some(a) = it.next() {
+        let k = match a.as_str() {
+            "--key-stdin" => crate::ota::KeySource::Stdin,
+            "--key-file" => {
+                let k = it.next().ok_or("--key-file needs a path")?;
+                if k.starts_with('-') || k.is_empty() {
+                    return Err("--key-file needs a path that does not start with '-'".into());
+                }
+                crate::ota::KeySource::File(k.into())
+            }
+            s if s.starts_with('-') => return Err(format!("unknown option `{s}`")),
+            _ => {
+                if file.replace(std::path::PathBuf::from(a)).is_some() {
+                    return Err("sign-manifest takes one file".into());
+                }
+                continue;
+            }
+        };
+        if key.replace(k).is_some() {
+            return Err("give one of --key-file and --key-stdin, once".into());
+        }
+    }
+    match (file, key) {
+        (Some(file), Some(key)) => Ok(Command::SignManifest(SignManifestArgs { file, key })),
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn parse_verify_manifest(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
+    const USAGE: &str = "usage: verify-manifest --pubkey <64 hex> <file>";
+    let (mut file, mut pubkey) = (None, None);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--pubkey" => {
+                let k = it.next().ok_or("--pubkey needs a value")?;
+                if pubkey.replace(k).is_some() {
+                    return Err("--pubkey given twice".into());
+                }
+            }
+            s if s.starts_with('-') => return Err(format!("unknown option `{s}`")),
+            _ => {
+                if file.replace(std::path::PathBuf::from(a)).is_some() {
+                    return Err("verify-manifest takes one file".into());
+                }
+            }
+        }
+    }
+    match (file, pubkey) {
+        (Some(file), Some(pubkey)) => {
+            Ok(Command::VerifyManifest(VerifyManifestArgs { file, pubkey }))
+        }
+        _ => Err(USAGE.into()),
     }
 }
 
@@ -1132,6 +1218,53 @@ mod tests {
         assert!(p("ota-keygen").unwrap_err().starts_with("usage:"));
         assert!(p("ota-keygen -d").is_err());
         assert!(p("ota-keygen a b").is_err());
+    }
+
+    #[test]
+    fn manifest_commands() {
+        assert_eq!(
+            p("sign-manifest m.json --key-stdin"),
+            Ok(Command::SignManifest(SignManifestArgs {
+                file: "m.json".into(),
+                key: crate::ota::KeySource::Stdin,
+            }))
+        );
+        assert_eq!(
+            p("sign-manifest --key-file /k m.json"),
+            Ok(Command::SignManifest(SignManifestArgs {
+                file: "m.json".into(),
+                key: crate::ota::KeySource::File("/k".into()),
+            }))
+        );
+        for bad in [
+            "sign-manifest",
+            "sign-manifest m.json",
+            "sign-manifest --key-stdin",
+            "sign-manifest a b --key-stdin",
+            "sign-manifest a --key-stdin --key-file k",
+            "sign-manifest a --key-stdin --key-stdin",
+            "sign-manifest a --key-file -x",
+            "sign-manifest a --nope",
+        ] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            p("verify-manifest --pubkey ab m.json"),
+            Ok(Command::VerifyManifest(VerifyManifestArgs {
+                file: "m.json".into(),
+                pubkey: "ab".into(),
+            }))
+        );
+        for bad in [
+            "verify-manifest m.json",
+            "verify-manifest --pubkey ab",
+            "verify-manifest --pubkey",
+            "verify-manifest --pubkey a --pubkey b m",
+            "verify-manifest --pubkey a m n",
+            "verify-manifest --pubkey a m --x",
+        ] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

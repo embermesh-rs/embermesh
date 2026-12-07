@@ -10,6 +10,7 @@ mod elf;
 mod flash;
 mod image;
 mod ota;
+mod sign_manifest;
 mod table;
 
 use std::fmt;
@@ -277,6 +278,17 @@ fn dispatch() -> Result<()> {
         cli::Command::FlashForeign(a) => flash::flash_foreign(&root(), &a)?,
         cli::Command::Backup(cmd) => backup::run(&root(), &cmd)?,
         cli::Command::Sign(a) => ota::sign_files(&a.files, &a.key)?,
+        cli::Command::SignManifest(a) => {
+            let sig = sign_manifest::sign_file(&a.file, &a.key)?;
+            write_text(
+                std::io::stdout().lock(),
+                &format!("wrote {}\n", sig.display()),
+            )?;
+        }
+        cli::Command::VerifyManifest(a) => {
+            sign_manifest::verify_file(&a.pubkey, &a.file)?;
+            write_text(std::io::stdout().lock(), "manifest signature ok\n")?;
+        }
         cli::Command::OtaKeygen(dir) => {
             let (path, public) = ota::keygen(&dir)?;
             write_text(

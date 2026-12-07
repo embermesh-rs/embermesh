@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Print the release manifest.json for the files collect-assets.sh put in a dist directory.
+
+    python3 -I .github/scripts/release-manifest.py <dist dir> <tag> > dist/manifest.json
+
+An explicit name table, like collect-assets.sh: a file in the table that is missing is an error,
+and a file not in the table is not listed. Size and sha256 are of the file as published; the
+tools/ entries are those of the files inside embermesh-tools-<tag>.tar.gz (which must hold exactly
+the expected ones). The nRF52 DFU entries carry sdReq, read from the zip's own manifest.json.
+
+Environment: GITHUB_SHA (40 hex, the commit), EM_OTA_PUBKEY (64 hex, the ESP OTA key the images
+were built with), SOURCE_DATE_EPOCH (optional, the "created" time; otherwise now).
+Standard library only. The signature is made over the exact bytes of the output (xtask
+sign-manifest); this script never sees a key.
+"""
+
+import datetime
+import hashlib
+import json
+import os
+import re
+import sys
+import tarfile
+import zipfile
+
+MAX_SIZE = 64 * 1024 * 1024  # the site refuses larger files
+MAINT_PROTOCOL = 1  # em-maint PROTOCOL_VERSION
+TAG_RE = re.compile(r"^v([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)(-rc\.[0-9]+)?$")
+
+# file-name prefix -> manifest board name
+NRF52_BOARDS = {
+    "xiao_nrf52840": "xiao-nrf52840",
+    "heltec_t1": "heltec-t1",
+    "lilygo_techo": "lilygo-techo",
+    "rak3401_1w": "rak3401-1w",
+}
+# file-name role -> manifest role (the names `cargo xtask` uses)
+ROLE = {
+    "repeater": "repeater",
+    "companion": "companion",
+    "room_server": "room-server",
+    "sensor": "sensor",
+    "kiss": "kiss",
+    "repeater_uplink": "repeater-uplink",
+    "room_server_uplink": "room-server-uplink",
+    "observer": "observer",
+}
+NRF52_ROLES = ["repeater", "companion", "room_server", "sensor", "kiss"]
+RAK_ROLES = ["repeater", "companion"]
+NRF54_ROLES = ["repeater", "companion", "room_server", "sensor", "kiss"]
+ESP_MERGED = ["companion", "repeater", "room_server", "repeater_uplink",
+              "room_server_uplink", "sensor", "kiss", "observer"]
+ESP_OTA = ["companion", "repeater", "room_server", "repeater_uplink",
+           "room_server_uplink", "observer"]
+
+
+def table():
+    """Yield (path, kind, board, role) for every release file, in a fixed order."""
+    for prefix, board in NRF52_BOARDS.items():
+        roles = RAK_ROLES if prefix == "rak3401_1w" else NRF52_ROLES
+        for r in roles:
+            yield f"{prefix}_{r}.uf2", "nrf-uf2", board, ROLE[r]
+            yield f"{prefix}_{r}-ota.zip", "nrf-dfu", board, ROLE[r]
+    for r in NRF54_ROLES:
+        yield f"xiao_nrf54l15_{r}.hex", "nrf54-hex", "xiao-nrf54l15", ROLE[r]
+    for r in ESP_MERGED:
+        yield f"xiao_esp32s3_{r}-merged.bin", "esp-merged", "xiao-esp32s3", ROLE[r]
+    for r in ESP_OTA:
+        yield f"xiao_esp32s3_{r}.ota", "esp-ota", "xiao-esp32s3", ROLE[r]
+
+
+def maint_table():
+    """Yield (name inside the tools bundle, board) for the tool images."""
+    for prefix, board in NRF52_BOARDS.items():
+        yield f"tools/{prefix}_maint-ota.zip", board
+
+
+def die(msg):
+    sys.exit(f"release-manifest: {msg}")
+
+
+def sd_req(path):
+    """The SoftDevice ids a DFU zip requires, from its own manifest.json."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            m = json.loads(z.read("manifest.json"))
+        ids = m["manifest"]["application"]["init_packet_data"]["softdevice_req"]
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile) as e:
+        die(f"{path}: no softdevice_req in the DFU manifest ({e!r})")
+    if not (isinstance(ids, list) and ids and all(type(i) is int and 0 <= i <= 0xFFFF for i in ids)):
+        die(f"{path}: softdevice_req is not a list of 16-bit ids")
+    return ids
+
+
+def entry(path, data, kind, board, role):
+    if not 0 < len(data) <= MAX_SIZE:
+        die(f"{path}: size {len(data)} is not in 1..{MAX_SIZE}")
+    return {"path": path, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+            "kind": kind, "board": board, "role": role}
+
+
+def main():
+    if len(sys.argv) != 3:
+        die("usage: release-manifest.py <dist dir> <tag>")
+    dist, tag = sys.argv[1:]
+    m = TAG_RE.match(tag)
+    if not m:
+        die(f"tag {tag!r} is not v<a.b.c.d>[-rc.<n>]")
+    commit = os.environ.get("GITHUB_SHA", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        die("GITHUB_SHA is not 40 lowercase hex digits")
+    ota_key = os.environ.get("EM_OTA_PUBKEY", "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", ota_key):
+        die("EM_OTA_PUBKEY is not 64 hex digits")
+    epoch = os.environ.get("SOURCE_DATE_EPOCH")
+    when = (datetime.datetime.fromtimestamp(int(epoch), datetime.timezone.utc) if epoch
+            else datetime.datetime.now(datetime.timezone.utc))
+
+    files = []
+    for name, kind, board, role in table():
+        path = os.path.join(dist, name)
+        try:
+            with open(path, "rb") as f:
+                data = f.read(MAX_SIZE + 1)
+        except OSError as e:
+            die(f"{name}: {e.strerror}")
+        e = entry(name, data, kind, board, role)
+        if kind == "nrf-dfu":
+            e["dfu"] = {"sdReq": sd_req(path)}
+        files.append(e)
+
+    # The tool images, from inside the tools bundle: exactly the expected members.
+    bundle = os.path.join(dist, f"embermesh-tools-{tag}.tar.gz")
+    expected = dict(maint_table())
+    try:
+        with tarfile.open(bundle, "r:gz") as t:
+            members = t.getmembers()
+            names = [x.name for x in members]
+            if sorted(names) != sorted(expected) or not all(x.isreg() for x in members):
+                die(f"{bundle} must hold exactly {sorted(expected)} as regular files, has {sorted(names)}")
+            for x in sorted(members, key=lambda x: x.name):
+                data = t.extractfile(x).read(MAX_SIZE + 1)
+                e = entry(x.name, data, "maint-dfu", expected[x.name], None)
+                e["maintProtocol"] = MAINT_PROTOCOL
+                files.append(e)
+    except (OSError, tarfile.TarError) as e:
+        die(f"{bundle}: {e}")
+
+    paths = [f["path"] for f in files]
+    if len(set(paths)) != len(paths):
+        die("duplicate path")
+    if not all(re.fullmatch(r"(tools/)?[A-Za-z0-9._-]+", p) for p in paths):
+        die("a path does not match the site's rule")
+
+    manifest = {"format": 1, "tag": tag, "version": m.group(1), "prerelease": m.group(2) is not None,
+                "commit": commit, "created": when.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "otaKey": ota_key, "files": files}
+    sys.stdout.write(json.dumps(manifest, indent=1) + "\n")
+
+
+main()
