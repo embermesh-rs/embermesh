@@ -3,7 +3,8 @@ name: Release
 # Pushing a pre-release tag (v1.19.0.1-rc.1) builds every image and makes a GitHub pre-release with
 # the nRF52840 UF2 images and OTA packages (*-ota.zip), the nRF54L15 hex and ELF images, the
 # XIAO ESP32-S3 signed OTA packages (.ota) and merged images (-merged.bin), the nRF54 flashing
-# tools, the nRF52 maint tools bundle (embermesh-tools-<tag>.tar.gz), SHA256SUMS and the signed
+# tools, the tools bundle (embermesh-tools-<tag>.tar.gz: the nRF52 maint tools and em-web.tar.gz, the
+# web flasher's wasm package), SHA256SUMS and the signed
 # manifest.json (+ manifest.json.sig), with notes generated from the commits since the previous tag. The Prerelease
 # workflow starts it by hand on the tag it makes (Run workflow, on a tag, does the same as pushing
 # that tag). Only -rc.<n> tags are accepted: a final release is a decision for a later change here.
@@ -163,9 +164,57 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The web flasher's wasm package (em-web: the flashing rules, backup format, maint codec and
+  # signature checks as one wasm-bindgen module), built from this tag and packed as em-web.tar.gz.
+  # It goes into the tools bundle and the manifest lists it (kind "em-web"). Public code only: no
+  # secret and no environment here.
+  em-web:
+    name: em-web (wasm)
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+    defaults:
+      run:
+        working-directory: embermesh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: embermesh
+          persist-credentials: false
+      - uses: ./embermesh/.github/actions/ember-meshcore
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-em-web-${{ hashFiles('embermesh/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-em-web-
+      - name: Install the stable host toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Build em-web
+        run: .github/scripts/build-em-web.sh
+      - name: Pack em-web.tar.gz
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/em-web"
+          tar --owner=0 --group=0 --numeric-owner --sort=name --mtime=@0 -C em-web/pkg \
+            -cf - em_web.js em_web_bg.wasm em_web.d.ts em_web_bg.wasm.d.ts \
+            | gzip -n > "$RUNNER_TEMP/em-web/em-web.tar.gz"
+          tar -tzf "$RUNNER_TEMP/em-web/em-web.tar.gz"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: em-web-tools
+          path: ${{ runner.temp }}/em-web/em-web.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
   release:
     name: GitHub pre-release
-    needs: [build, esp]
+    needs: [build, esp, em-web]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -193,12 +242,16 @@ jobs:
       - name: Download the signed ESP32-S3 images
         run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name firmware-images-esp-release --dir images-esp
 
+      # The web flasher's wasm package, packed by the em-web job, for the tools bundle.
+      - name: Download em-web
+        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name em-web-tools --dir images-em-web
+
       - name: Collect the files to publish
-        run: .github/scripts/collect-assets.sh images fw-nrf/tools "$TAG" dist images-esp images-tools
+        run: .github/scripts/collect-assets.sh images fw-nrf/tools "$TAG" dist images-esp images-tools images-em-web
 
       # Tool images (*_maint*) are published only inside embermesh-tools-<tag>.tar.gz. The collect
       # script lists the release files by name; this refuses one that slips into dist or SHA256SUMS
-      # on its own, and checks that the bundle holds exactly the four maint packages.
+      # on its own, and checks that the bundle holds exactly the four maint packages and em-web.tar.gz.
       - name: Tool images only inside the tools bundle
         run: |
           set -euo pipefail
@@ -210,10 +263,10 @@ jobs:
             echo "::error::maint tool images must not be in SHA256SUMS"
             exit 1
           fi
-          expected="$(printf 'tools/%s_maint-ota.zip\n' heltec_t1 lilygo_techo rak3401_1w xiao_nrf52840)"
+          expected="$({ printf 'tools/%s_maint-ota.zip\n' heltec_t1 lilygo_techo rak3401_1w xiao_nrf52840; echo tools/em-web.tar.gz; } | LC_ALL=C sort)"
           actual="$(tar -tzf "dist/embermesh-tools-$TAG.tar.gz" | LC_ALL=C sort)"
           if [ "$actual" != "$expected" ]; then
-            echo "::error::embermesh-tools-$TAG.tar.gz must hold exactly the four maint packages, has: $actual"
+            echo "::error::embermesh-tools-$TAG.tar.gz must hold exactly the four maint packages and em-web.tar.gz, has: $actual"
             exit 1
           fi
 
