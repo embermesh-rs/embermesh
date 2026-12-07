@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use crate::backup::esp32s3::FlashOpts;
 use crate::backup::safety::Tracked;
 use crate::cli::FlashArgs;
-use crate::table::Chip;
+use crate::table::{Chip, Role};
 use crate::{Error, Result, run};
 
 pub(crate) const SERIAL_DIR: &str = "/dev/serial/by-id";
@@ -236,6 +236,15 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
         backup: args.backup.as_deref(),
     };
     esp.check_board(img.board)?;
+    if img.role == Role::Wipe {
+        // The wipe image erases the node's identity, contacts and bonds the moment it boots, with
+        // no backup and no question. It is for the web flasher, which takes a backup first.
+        return Err(Error::from(format!(
+            "{} erases the node's identity, contacts and bonds when it boots; xtask does not flash it. \
+             Take a `cargo xtask backup` first and use the web flasher's wipe",
+            img.bin
+        )));
+    }
     match img.chip {
         Chip::Esp32s3 => {
             let elf = root.join("fw-esp/out").join(format!("{stem}.elf"));
@@ -611,6 +620,26 @@ mod tests {
             .iter()
             .map(|s| (s.to_string(), format!("/dev/serial/by-id/x_{s}-if00")))
             .collect()
+    }
+
+    #[test]
+    fn the_wipe_image_is_never_flashed_by_xtask() {
+        for board in [Board::Xiao, Board::HeltecT1, Board::Rak3401, Board::Techo] {
+            let args = FlashArgs {
+                image: crate::table::find(board, crate::table::Role::Wipe).unwrap(),
+                dev: false,
+                serial: Some("ABC".into()),
+                erase_data: false,
+                backup: None,
+                dmg_test: false,
+                crypto_v2: false,
+            };
+            // Refused before the (missing) image or the serial is looked at.
+            let e = flash(Path::new("/nonexistent-root"), &args)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("erases the node's identity"), "{e}");
+        }
     }
 
     #[test]

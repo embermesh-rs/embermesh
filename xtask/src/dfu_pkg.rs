@@ -1,5 +1,7 @@
 //! The nRF52 legacy DFU package (`<stem>-ota.zip`) for the Adafruit bootloader, byte-compatible
-//! with `adafruit-nrfutil dfu genpkg --dev-type 0x0052 --sd-req <id> --application <bin>`.
+//! with `adafruit-nrfutil dfu genpkg --dev-type 0x0052 --sd-req <id> --application <bin>`. The
+//! same writer makes a bootloader-only package ([`Kind::Bootloader`], the OTAFIX updaters; see
+//! `otafix.rs`).
 //!
 //! The package is a stored (uncompressed) zip with a fixed timestamp, so the same input always
 //! gives the same file. Its members are `manifest.json`, `<stem>.dat` (the init packet) and
@@ -12,10 +14,41 @@ use crate::{Error, Result};
 
 /// Device type of the nRF52 family in the init packet.
 const DEV_TYPE: u16 = 0x0052;
-/// Device revision: any.
+/// Device revision of an application package: any.
 const DEV_REV: u16 = 0xFFFF;
+/// Device revision of a bootloader package. The Adafruit bootloader takes a bootloader or
+/// SoftDevice update only with this "unlock" revision (`ADAFRUIT_DEV_REV` for the nRF52840 in
+/// its `dfu_init.c`).
+const BOOTLOADER_DEV_REV: u16 = 52840;
 /// Application version: unset.
 const APP_VER: u32 = 0xFFFF_FFFF;
+
+/// What a DFU package carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// An application, flashed at the board's application base.
+    Application,
+    /// A bootloader image only (no SoftDevice), copied into place by the MBR after the transfer.
+    Bootloader,
+}
+
+impl Kind {
+    /// The key of the image in `manifest.json`.
+    const fn key(self) -> &'static str {
+        match self {
+            Kind::Application => "application",
+            Kind::Bootloader => "bootloader",
+        }
+    }
+
+    /// The device revision of the init packet.
+    const fn dev_rev(self) -> u16 {
+        match self {
+            Kind::Application => DEV_REV,
+            Kind::Bootloader => BOOTLOADER_DEV_REV,
+        }
+    }
+}
 
 /// CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF, no reflection, no final xor).
 pub fn crc16(data: &[u8]) -> u16 {
@@ -51,10 +84,16 @@ fn crc32(data: &[u8]) -> u32 {
 
 /// The 14-byte legacy init packet: device type, revision, application version, the SoftDevice
 /// count (1) and ID, and the CRC-16 of the application; all little-endian.
+#[cfg(test)]
 pub fn init_packet(sd_req: u16, app: &[u8]) -> [u8; 14] {
+    init_packet_for(Kind::Application, sd_req, app)
+}
+
+/// The init packet of an image of `kind`.
+pub fn init_packet_for(kind: Kind, sd_req: u16, app: &[u8]) -> [u8; 14] {
     let mut p = [0u8; 14];
     p[0..2].copy_from_slice(&DEV_TYPE.to_le_bytes());
-    p[2..4].copy_from_slice(&DEV_REV.to_le_bytes());
+    p[2..4].copy_from_slice(&kind.dev_rev().to_le_bytes());
     p[4..8].copy_from_slice(&APP_VER.to_le_bytes());
     p[8..10].copy_from_slice(&1u16.to_le_bytes());
     p[10..12].copy_from_slice(&sd_req.to_le_bytes());
@@ -63,16 +102,23 @@ pub fn init_packet(sd_req: u16, app: &[u8]) -> [u8; 14] {
 }
 
 /// `manifest.json` as `adafruit-nrfutil` writes it (4-space indent, no trailing newline).
+#[cfg(test)]
 pub fn manifest(stem: &str, sd_req: u16, app: &[u8]) -> String {
+    manifest_for(Kind::Application, stem, sd_req, app)
+}
+
+/// The `manifest.json` of an image of `kind`.
+pub fn manifest_for(kind: Kind, stem: &str, sd_req: u16, app: &[u8]) -> String {
+    let (key, dev_rev) = (kind.key(), kind.dev_rev());
     format!(
         r#"{{
     "manifest": {{
-        "application": {{
+        "{key}": {{
             "bin_file": "{stem}.bin",
             "dat_file": "{stem}.dat",
             "init_packet_data": {{
                 "application_version": {APP_VER},
-                "device_revision": {DEV_REV},
+                "device_revision": {dev_rev},
                 "device_type": {DEV_TYPE},
                 "firmware_crc16": {},
                 "softdevice_req": [
@@ -144,8 +190,14 @@ fn zip_stored(files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
 
 /// Builds the DFU package for the application `app` (the flat image from the application base).
 pub fn genpkg(stem: &str, sd_req: u16, app: &[u8]) -> Result<Vec<u8>> {
-    let manifest = manifest(stem, sd_req, app);
-    let dat = init_packet(sd_req, app);
+    genpkg_for(Kind::Application, stem, sd_req, app)
+}
+
+/// Builds the DFU package for the image `app` of `kind`. `sd_req` is the one SoftDevice the
+/// bootloader must find installed.
+pub fn genpkg_for(kind: Kind, stem: &str, sd_req: u16, app: &[u8]) -> Result<Vec<u8>> {
+    let manifest = manifest_for(kind, stem, sd_req, app);
+    let dat = init_packet_for(kind, sd_req, app);
     let (bin_name, dat_name) = (format!("{stem}.bin"), format!("{stem}.dat"));
     zip_stored(&[
         ("manifest.json", manifest.as_bytes()),
@@ -154,11 +206,11 @@ pub fn genpkg(stem: &str, sd_req: u16, app: &[u8]) -> Result<Vec<u8>> {
     ])
 }
 
-/// Writes `<out>/<stem>-ota.zip` from `<out>/<stem>.bin` for an nRF52 node image. Images of
-/// boards without a SoftDevice ID, tool images (`maint`) and debug-only images (`bringup`,
-/// `p256-selftest`) get no package: they are never updated over the air.
+/// Writes `<out>/<stem>-ota.zip` from `<out>/<stem>.bin` for an nRF52 node or tool image (the
+/// `maint` and `wipe` images, which the web flasher puts on a node over DFU). Images of boards
+/// without a SoftDevice ID and debug-only images (`bringup`, `p256-selftest`) get no package.
 pub fn write_for_image(img: &Image, stem: &str, out: &Path) -> Result<()> {
-    if img.role.is_tool() || img.role.is_dev() {
+    if img.role.is_dev() {
         return Ok(());
     }
     let Some(sd_req) = img.board.sd_fwid() else {
@@ -275,11 +327,9 @@ mod tests {
     }
 
     #[test]
-    fn tool_and_debug_images_get_no_package() {
+    fn debug_images_get_no_package() {
         use crate::table::{Board, Role, find};
         for (b, r) in [
-            (Board::Rak3401, Role::Maint),
-            (Board::Xiao, Role::Maint),
             (Board::Xiao, Role::Bringup),
             (Board::HeltecT1, Role::P256Selftest),
         ] {
@@ -288,7 +338,52 @@ mod tests {
             // Nothing is read, so a missing directory is fine.
             write_for_image(img, "x", Path::new("/nonexistent")).unwrap();
         }
-        let node = find(Board::Rak3401, Role::Companion).unwrap();
-        assert!(write_for_image(node, "x", Path::new("/nonexistent")).is_err());
+        // A node image and the tool images are packaged (so their .bin is read).
+        for (b, r) in [
+            (Board::Rak3401, Role::Companion),
+            (Board::Rak3401, Role::Maint),
+            (Board::Xiao, Role::Wipe),
+        ] {
+            let img = find(b, r).unwrap();
+            assert!(write_for_image(img, "x", Path::new("/nonexistent")).is_err());
+        }
+    }
+
+    #[test]
+    fn tool_images_get_a_package() {
+        use crate::table::{Board, Role, find};
+        let dir = std::env::temp_dir().join(format!("xtask-dfu-tool-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("t_wipe.bin"), APP).unwrap();
+        let img = find(Board::Xiao, Role::Wipe).unwrap();
+        write_for_image(img, "t_wipe", &dir).unwrap();
+        let zip = std::fs::read(dir.join("t_wipe-ota.zip")).unwrap();
+        assert_eq!(zip, genpkg("t_wipe", 0x0123, APP).unwrap());
+        // An empty image is refused.
+        std::fs::write(dir.join("e_wipe.bin"), b"").unwrap();
+        assert!(write_for_image(img, "e_wipe", &dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_bootloader_package_has_the_unlock_revision_and_its_own_key() {
+        let bl = b"bootloader bytes";
+        let p = init_packet_for(Kind::Bootloader, 0x0123, bl);
+        assert_eq!(&p[2..4], &52840u16.to_le_bytes());
+        assert_eq!(p[..2], [0x52, 0]);
+        assert_eq!(&p[10..12], &[0x23, 0x01]);
+        let m = manifest_for(Kind::Bootloader, "b", 0x0123, bl);
+        assert!(m.contains("\"bootloader\": {") && !m.contains("\"application\""));
+        assert!(m.contains("\"device_revision\": 52840"));
+        let z = members(&genpkg_for(Kind::Bootloader, "b", 0x0123, bl).unwrap());
+        let names: Vec<_> = z.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["manifest.json", "b.dat", "b.bin"]);
+        assert_eq!(z[1].1, p);
+        assert_eq!(z[2].1, bl);
+        // The application package is unchanged by the generalisation.
+        assert_eq!(
+            init_packet(0x0123, bl),
+            init_packet_for(Kind::Application, 0x0123, bl)
+        );
     }
 }

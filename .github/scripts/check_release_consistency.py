@@ -4,7 +4,8 @@
     python3 -I .github/scripts/check_release_consistency.py
 
 Runs collect-assets.sh over stub files shaped like the release inputs (an xtask output directory,
-the nRF54 tools, the signed ESP32-S3 files, the maint packages and em-web.tar.gz), then
+the nRF54 tools, the signed ESP32-S3 files, the maint and wipe packages, the OTAFIX updater
+packages the lock names and em-web.tar.gz), then
 release-manifest.py over what it collected, and checks that
   - every collected file is listed in the manifest, or is on the short list below of files that
     are published but deliberately not listed;
@@ -30,6 +31,8 @@ TAG = "v9.9.9.9-rc.9"
 NOT_LISTED = ["*.elf", "embermesh-nrf54-tools-*.tar.gz", f"embermesh-tools-{TAG}.tar.gz", "SHA256SUMS"]
 
 ROLES = ["repeater", "companion", "room_server", "sensor", "kiss"]
+LOCK = os.path.join(HERE, "..", "otafix.lock")
+SD_REQ = {"S140 6.1.1": 0x00B6, "S140 7.3.0": 0x0123}
 
 
 def put(path, data=None):
@@ -38,27 +41,36 @@ def put(path, data=None):
         f.write(os.path.basename(path).encode() if data is None else data)
 
 
-def dfu(path):
-    manifest = {"manifest": {"application": {"init_packet_data": {"softdevice_req": [182]}}}}
+def dfu(path, image="application", sd_req=182):
+    manifest = {"manifest": {image: {"init_packet_data": {"softdevice_req": [sd_req]}}}}
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with zipfile.ZipFile(path, "w") as z:
         z.writestr("manifest.json", json.dumps(manifest))
 
 
 def stub_inputs(root):
-    out, tools, esp, maint, emweb = (os.path.join(root, d) for d in
-                                     ("out", "fw-nrf/tools", "esp", "maint", "emweb"))
+    out, tools, esp, maint, emweb, otafix = (os.path.join(root, d) for d in
+                                             ("out", "fw-nrf/tools", "esp", "maint", "emweb", "otafix"))
     for board in ("xiao_nrf52840", "heltec_t1", "lilygo_techo", "rak3401_1w"):
         for role in ROLES:
             put(os.path.join(out, f"{board}_{role}.uf2"))
             dfu(os.path.join(out, f"{board}_{role}-ota.zip"))
         dfu(os.path.join(maint, f"{board}_maint-ota.zip"))
+        dfu(os.path.join(maint, f"{board}_wipe-ota.zip"))
+        put(os.path.join(maint, f"{board}_WIPE-identity-and-contacts.uf2"))
+    with open(LOCK, encoding="utf-8") as f:
+        lock = json.load(f)
+    for e in lock["entries"]:
+        dfu(os.path.join(otafix, f"{e['file']}_update-otafix-{lock['version']}.zip"), "bootloader",
+            SD_REQ[e["softdevice"]])
     for role in ROLES:
         for ext in ("hex", "elf"):
             put(os.path.join(out, f"xiao_nrf54l15_{role}.{ext}"))
     # Files that must never be published: collect-assets.sh must not pick them up.
     for name in ("xiao_nrf54l15_companion-dev.hex", "p256_selftest.uf2", "bringup.uf2",
-                 "xiao_nrf52840_maint.uf2", "xiao_nrf52840_companion-dmg-test.uf2"):
+                 "xiao_nrf52840_maint.uf2", "xiao_nrf52840_companion-dmg-test.uf2",
+                 "xiao_nrf52840_wipe.uf2", "xiao_nrf52840_wipe-ota.zip",
+                 "xiao_nrf52840_WIPE-identity-and-contacts.uf2"):
         put(os.path.join(out, name))
     for role in ("companion", "repeater", "room_server", "repeater_uplink", "room_server_uplink",
                  "sensor", "kiss", "observer"):
@@ -70,19 +82,19 @@ def stub_inputs(root):
                  "elf-guard.py", "words2bin.py"):
         put(os.path.join(tools, name))
     put(os.path.join(emweb, "em-web.tar.gz"))
-    return out, tools, esp, maint, emweb
+    return out, tools, esp, maint, emweb, otafix
 
 
 def main():
     failures = []
     with tempfile.TemporaryDirectory() as root:
-        out, tools, esp, maint, emweb = stub_inputs(root)
+        out, tools, esp, maint, emweb, otafix = stub_inputs(root)
         dist = os.path.join(root, "dist")
         subprocess.run(["bash", "--noprofile", "--norc", os.path.join(HERE, "collect-assets.sh"),
-                        out, tools, TAG, dist, esp, maint, emweb], check=True)
+                        out, tools, TAG, dist, esp, maint, emweb, otafix, LOCK], check=True)
         env = {"PATH": os.environ.get("PATH", ""), "GITHUB_SHA": "c" * 40,
                "EM_OTA_PUBKEY": "d" * 64, "SOURCE_DATE_EPOCH": "0"}
-        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "release-manifest.py"), dist, TAG],
+        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "release-manifest.py"), dist, TAG, LOCK],
                            env=env, capture_output=True, text=True, check=False)
         if r.returncode != 0:
             sys.exit(f"release-manifest.py failed over the collected files:\n{r.stderr}")
@@ -110,7 +122,8 @@ def main():
         if sums != {c for c in collected if c != "SHA256SUMS"}:
             failures.append("SHA256SUMS does not list exactly the collected files")
         for c in collected:
-            if any(bad in c for bad in ("rak3112", "_bridge_", "_maint", "-dev", "selftest", "bringup", "dmg")):
+            if any(bad in c for bad in ("rak3112", "_bridge_", "_maint", "_wipe", "_WIPE", "update-otafix", "-dev", "selftest",
+                                "bringup", "dmg")):
                 failures.append(f"a file that must not be published was collected: {c}")
 
         print(f"collected {len(collected)} files, the manifest lists {len(listed)}")

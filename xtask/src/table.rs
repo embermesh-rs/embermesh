@@ -172,8 +172,8 @@ impl fmt::Display for Board {
     }
 }
 
-/// What an image does. The first eight are shipped roles; `Maint` is a tool image; the last two
-/// are bring-up tests.
+/// What an image does. The first eight are shipped roles; `Maint` and `Wipe` are tool images;
+/// the last two are bring-up tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
     /// Companion radio.
@@ -201,6 +201,9 @@ pub enum Role {
     Observer,
     /// The backup and restore server: a tool image flashed in place of a node, never a node.
     Maint,
+    /// The wipe image: a tool image flashed in place of a node that erases its identity,
+    /// contacts and bonds, then drops to the UF2 bootloader. Never a node.
+    Wipe,
     /// Hardware bring-up image.
     Bringup,
     /// On-target P-256 known-answer test.
@@ -208,7 +211,7 @@ pub enum Role {
 }
 
 impl Role {
-    const ALL: [Role; 13] = [
+    const ALL: [Role; 14] = [
         Role::Companion,
         Role::Repeater,
         Role::RoomServer,
@@ -220,6 +223,7 @@ impl Role {
         Role::Kiss,
         Role::Observer,
         Role::Maint,
+        Role::Wipe,
         Role::Bringup,
         Role::P256Selftest,
     ];
@@ -238,6 +242,7 @@ impl Role {
             Role::Kiss => "kiss",
             Role::Observer => "observer",
             Role::Maint => "maint",
+            Role::Wipe => "wipe",
             Role::Bringup => "bringup",
             Role::P256Selftest => "p256-selftest",
         }
@@ -281,7 +286,7 @@ impl Role {
     /// Tool images are built with the nRF52840 set but are not node firmware: they are never
     /// counted as shipped nodes, and the flash tooling names them as tools.
     pub const fn is_tool(self) -> bool {
-        matches!(self, Role::Maint)
+        matches!(self, Role::Maint | Role::Wipe)
     }
 
     /// Free RAM (KiB) wanted between the statics and the stack; 0 for none.
@@ -522,7 +527,7 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 866;
 use Board::{HeltecT1, Rak3112, Rak3401, Techo, Xiao, Xiao54, Xiao54Lr2021, XiaoEsp32s3};
 use Role::{
     Bringup, Companion, Kiss, Maint, Observer, P256Selftest, Repeater, RepeaterBridgeEspnow,
-    RepeaterBridgeRs232, RepeaterUplink, RoomServer, RoomServerUplink, Sensor,
+    RepeaterBridgeRs232, RepeaterUplink, RoomServer, RoomServerUplink, Sensor, Wipe,
 };
 
 const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::Epd, Feature::Gps];
@@ -534,7 +539,7 @@ const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::
 /// (as `repeater-uplink` is the `repeater` with feature `wifi`): add a [`Role`] (whose
 /// [`Role::base`] is the node role it runs, so OTA packages stay interchangeable), a `fw-esp`
 /// binary with its `[[bin]]` entry, and the row's size target.
-pub const IMAGES: [Image; 54] = [
+pub const IMAGES: [Image; 58] = [
     img(
         Xiao,
         Repeater,
@@ -699,6 +704,26 @@ pub const IMAGES: [Image; 54] = [
         Techo,
         Maint,
         "lilygo_techo_maint",
+        &[Feature::Qspi],
+        S140V6_BASE,
+        48,
+    ),
+    // Tool images: the wipe image, one per nRF52840 board. Warn-only size gate. The XIAO and the
+    // T-Echo carry the external flash driver (the wipe clears it when its JEDEC id matches).
+    img(
+        Xiao,
+        Wipe,
+        "xiao_nrf52840_wipe",
+        &[Feature::Qspi],
+        XIAO_BASE,
+        48,
+    ),
+    img(HeltecT1, Wipe, "heltec_t1_wipe", &[], S140V6_BASE, 48),
+    img(Rak3401, Wipe, "rak3401_1w_wipe", &[], S140V6_BASE, 48),
+    img(
+        Techo,
+        Wipe,
+        "lilygo_techo_wipe",
         &[Feature::Qspi],
         S140V6_BASE,
         48,
@@ -1126,6 +1151,21 @@ mod tests {
     }
 
     #[test]
+    fn every_nrf52_board_has_a_wipe_tool_image() {
+        for b in [Board::Xiao, Board::HeltecT1, Board::Rak3401, Board::Techo] {
+            let i = find(b, Role::Wipe).unwrap_or_else(|| panic!("{b} has no wipe image"));
+            let m = find(b, Role::Maint).unwrap();
+            assert!(!i.shipped && i.chip == Chip::Nrf52840, "{}", i.bin);
+            assert!(i.bin.ends_with("_wipe"), "{}", i.bin);
+            // Same app base and external flash driver as the maint image of the board.
+            assert_eq!((i.base, i.features), (m.base, m.features), "{}", i.bin);
+        }
+        assert!(find(Board::Xiao54, Role::Wipe).is_none());
+        assert_eq!(Role::parse("wipe"), Some(Role::Wipe));
+        assert!(Role::Wipe.is_tool() && !Role::Wipe.is_dev());
+    }
+
+    #[test]
     fn every_nrf52_board_has_a_maint_tool_image() {
         for b in [Board::Xiao, Board::HeltecT1, Board::Rak3401, Board::Techo] {
             let i = find(b, Role::Maint).unwrap_or_else(|| panic!("{b} has no maint image"));
@@ -1146,7 +1186,7 @@ mod tests {
                 Role::Repeater | Role::RepeaterBridgeRs232 => 450,
                 Role::RoomServer | Role::Sensor => 360,
                 Role::Kiss => 240,
-                Role::Maint => 48,
+                Role::Maint | Role::Wipe => 48,
                 Role::Bringup | Role::P256Selftest => 0,
                 Role::Observer
                 | Role::RepeaterUplink
@@ -1176,7 +1216,7 @@ mod tests {
                 Role::Repeater | Role::RepeaterBridgeRs232 => (450, 64),
                 Role::RoomServer | Role::Sensor => (360, 64),
                 Role::Kiss => (240, 64),
-                Role::Maint => (48, 64),
+                Role::Maint | Role::Wipe => (48, 64),
                 Role::Bringup | Role::P256Selftest => (0, 0),
                 Role::Observer
                 | Role::RepeaterUplink

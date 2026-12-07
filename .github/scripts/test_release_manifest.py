@@ -17,6 +17,7 @@ import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "release-manifest.py")
+LOCK = os.path.join(HERE, "..", "otafix.lock")
 
 spec = importlib.util.spec_from_file_location("release_manifest", SCRIPT)
 rm = importlib.util.module_from_spec(spec)
@@ -27,11 +28,39 @@ COMMIT = "a" * 40
 KEY = "b" * 64
 
 
-def dfu_zip(path, manifest=None):
+def dfu_zip(path, manifest=None, image="application", sd_req=182):
     if manifest is None:
-        manifest = {"manifest": {"application": {"init_packet_data": {"softdevice_req": [182]}}}}
+        manifest = {"manifest": {image: {"init_packet_data": {"softdevice_req": [sd_req]}}}}
     with zipfile.ZipFile(path, "w") as z:
         z.writestr("manifest.json", json.dumps(manifest))
+
+
+def dfu_bytes(image="application", sd_req=182):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("manifest.json", json.dumps(
+            {"manifest": {image: {"init_packet_data": {"softdevice_req": [sd_req]}}}}))
+    return buf.getvalue()
+
+
+def tool_members(lock=None):
+    """Member name -> bytes of a correct tools bundle."""
+    lock = lock or rm.load_lock(LOCK)
+    members = {}
+    for name, kind, _board in rm.tool_table():
+        members[name] = dfu_bytes() if kind == "wipe-dfu" else name.encode()
+    for e in lock["entries"]:
+        members[f"tools/{e['package']}"] = dfu_bytes("bootloader", e["sd_req"])
+    members[rm.EM_WEB] = rm.EM_WEB.encode()
+    return members
+
+
+def write_bundle(dist, members, tag=TAG):
+    with tarfile.open(os.path.join(dist, f"embermesh-tools-{tag}.tar.gz"), "w:gz") as t:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            t.addfile(info, io.BytesIO(data))
 
 
 def make_dist(dist, tag=TAG):
@@ -43,18 +72,13 @@ def make_dist(dist, tag=TAG):
         else:
             with open(path, "wb") as f:
                 f.write(name.encode())
-    with tarfile.open(os.path.join(dist, f"embermesh-tools-{tag}.tar.gz"), "w:gz") as t:
-        for name in [n for n, _ in rm.maint_table()] + [rm.EM_WEB]:
-            data = name.encode()
-            info = tarfile.TarInfo(name)
-            info.size = len(data)
-            t.addfile(info, io.BytesIO(data))
+    write_bundle(dist, tool_members(), tag)
 
 
-def run(dist, tag=TAG, **env):
+def run(dist, tag=TAG, lock=LOCK, **env):
     e = {"PATH": os.environ.get("PATH", ""), "GITHUB_SHA": COMMIT, "EM_OTA_PUBKEY": KEY}
     e.update(env)
-    return subprocess.run([sys.executable, "-I", SCRIPT, dist, tag], env=e,
+    return subprocess.run([sys.executable, "-I", SCRIPT, dist, tag, lock], env=e,
                           capture_output=True, text=True, check=False)
 
 
@@ -97,7 +121,8 @@ class Entry(unittest.TestCase):
 
 class Table(unittest.TestCase):
     def test_paths_unique_and_valid(self):
-        paths = [t[0] for t in rm.table()] + [p for p, _ in rm.maint_table()] + [rm.EM_WEB]
+        paths = ([t[0] for t in rm.table()] + [p for p, _, _ in rm.tool_table()] + [rm.EM_WEB]
+                 + [f"tools/{e['package']}" for e in rm.load_lock(LOCK)["entries"]])
         self.assertEqual(len(paths), len(set(paths)))
         for p in paths:
             self.assertRegex(p, r"^(tools/)?[A-Za-z0-9._-]+$")
@@ -127,9 +152,27 @@ class Main(unittest.TestCase):
         self.assertEqual(m["created"], "1970-01-01T00:00:00Z")
         self.assertEqual(m["otaKey"], KEY)
         listed = sorted(f["path"] for f in m["files"])
-        want = sorted([t[0] for t in rm.table()] + [p for p, _ in rm.maint_table()] + [rm.EM_WEB])
+        lock = rm.load_lock(LOCK)
+        want = sorted([t[0] for t in rm.table()] + [p for p, _, _ in rm.tool_table()] + [rm.EM_WEB]
+                      + [f"tools/{e['package']}" for e in lock["entries"]])
         self.assertEqual(listed, want)
+        kinds = {f["kind"] for f in m["files"]}
+        self.assertTrue({"maint-dfu", "wipe-dfu", "wipe-uf2", "otafix-dfu", "em-web"} <= kinds)
         for f in m["files"]:
+            if f["kind"] == "wipe-dfu":
+                self.assertEqual(f["dfu"], {"sdReq": [182]})
+                self.assertIsNone(f["role"])
+            if f["kind"] == "wipe-uf2":
+                self.assertTrue(f["path"].endswith("_WIPE-identity-and-contacts.uf2"))
+            if f["kind"] == "otafix-dfu":
+                pin = next(e for e in lock["entries"] if f["path"] == f"tools/{e['package']}")
+                self.assertEqual(f["board"], pin["board"])
+                self.assertIsNone(f["role"])
+                self.assertEqual(f["dfu"], {"sdReq": [pin["sd_req"]]})
+                self.assertEqual(f["bootloader"], {
+                    "name": "OTAFIX", "version": lock["version"], "boardId": pin["board_id"],
+                    "softdevice": pin["softdevice"], "upstreamUrl": pin["url"],
+                    "upstreamSha256": pin["sha256"], "replacesBoardIds": pin["replaces_board_ids"]})
             if f["kind"] == "nrf-dfu":
                 self.assertEqual(f["dfu"], {"sdReq": [182]})
             if f["kind"] == "maint-dfu":
@@ -157,17 +200,113 @@ class Main(unittest.TestCase):
         self.assertNotIn("extra.bin", r.stdout)
 
     def test_bundle_with_extra_member_fails(self):
-        with tarfile.open(os.path.join(self.dist, f"embermesh-tools-{TAG}.tar.gz"), "w:gz") as t:
-            for name in [n for n, _ in rm.maint_table()] + [rm.EM_WEB, "tools/extra.bin"]:
-                info = tarfile.TarInfo(name)
-                info.size = 1
-                t.addfile(info, io.BytesIO(b"x"))
+        members = tool_members()
+        members["tools/extra.bin"] = b"x"
+        write_bundle(self.dist, members)
         self.assertNotEqual(run(self.dist).returncode, 0)
+
+    def test_bundle_missing_an_otafix_package_fails(self):
+        members = tool_members()
+        del members[next(n for n in members if "update-otafix" in n)]
+        write_bundle(self.dist, members)
+        r = run(self.dist)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("must hold exactly", r.stderr)
+
+    def test_otafix_package_for_another_softdevice_fails(self):
+        members = tool_members()
+        name = next(n for n in members if "heltec_t1_update-otafix" in n)
+        members[name] = dfu_bytes("bootloader", 0x0123)  # the lock pins S140 6.1.1 (0xB6)
+        write_bundle(self.dist, members)
+        r = run(self.dist)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("lock pins", r.stderr)
+
+    def test_otafix_package_that_is_an_application_fails(self):
+        members = tool_members()
+        name = next(n for n in members if "rak3401_1w_update-otafix" in n)
+        members[name] = dfu_bytes("application", 0x00B6)
+        write_bundle(self.dist, members)
+        self.assertNotEqual(run(self.dist).returncode, 0)
+
+    def test_a_bad_lock_fails(self):
+        bad = os.path.join(self.dist, "bad.lock")
+        with open(bad, "w", encoding="utf-8") as f:
+            f.write("{}")
+        r = run(self.dist, lock=bad)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("otafix.lock:", r.stderr)
 
     def test_bad_inputs_fail(self):
         self.assertNotEqual(run(self.dist, tag="v1.19.0").returncode, 0)
         self.assertNotEqual(run(self.dist, GITHUB_SHA="xyz").returncode, 0)
         self.assertNotEqual(run(self.dist, EM_OTA_PUBKEY="12").returncode, 0)
+
+
+class Lock(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        with open(LOCK, encoding="utf-8") as f:
+            self.good = json.load(f)
+
+    def load(self, lock):
+        path = os.path.join(self.tmp.name, "otafix.lock")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(lock, f)
+        return rm.load_lock(path)
+
+    def test_the_checked_in_lock_is_valid(self):
+        lock = rm.load_lock(LOCK)
+        by_file = {e["file"]: e for e in lock["entries"]}
+        self.assertEqual(sorted(e["board"] for e in lock["entries"]),
+                         ["heltec-t1", "lilygo-techo", "rak3401-1w", "xiao-nrf52840", "xiao-nrf52840"])
+        # The SoftDevice is the one the board's images are built for (xtask/src/table.rs).
+        self.assertEqual(by_file["heltec_t1"]["sd_req"], 0x00B6)
+        self.assertEqual(by_file["xiao_nrf52840"]["sd_req"], 0x0123)
+        self.assertEqual(by_file["xiao_nrf52840_sense"]["sd_req"], 0x0123)
+
+    def refused(self, mutate):
+        lock = json.loads(json.dumps(self.good))
+        mutate(lock)
+        with self.assertRaises(SystemExit) as cm:
+            self.load(lock)
+        self.assertIn("otafix.lock:", str(cm.exception.code))
+
+    def test_bad_locks_are_refused(self):
+        self.refused(lambda l: l.update(format=2))
+        self.refused(lambda l: l.update(extra=1))
+        self.refused(lambda l: l.update(entries=[]))
+        self.refused(lambda l: l.update(version="1 2"))
+        self.refused(lambda l: l["entries"][0].update(sha256="A" * 64))
+        self.refused(lambda l: l["entries"][0].update(sha256="a" * 63))
+        self.refused(lambda l: l["entries"][0].update(size=1000))
+        self.refused(lambda l: l["entries"][0].update(size=True))
+        self.refused(lambda l: l["entries"][0].update(board="rak3112"))
+        self.refused(lambda l: l["entries"][0].update(board_id="a b"))
+        self.refused(lambda l: l["entries"][0].update(replaces_board_ids="x"))
+        self.refused(lambda l: l["entries"][0].update(extra=1))
+        # The wrong SoftDevice for the board (the XIAO is S140 7.3.0).
+        self.refused(lambda l: l["entries"][0].update(softdevice="S140 6.1.1"))
+        # URLs outside the upstream releases, not https, or not a UF2.
+        for url in ("http://github.com/oltaco/Adafruit_nRF52_Bootloader_OTAFIX/releases/download/x/a.uf2",
+                    "https://example.com/oltaco/Adafruit_nRF52_Bootloader_OTAFIX/releases/download/x/a.uf2",
+                    "https://github.com/oltaco/Adafruit_nRF52_Bootloader_OTAFIX/releases/download/x/a.zip",
+                    "https://github.com/oltaco/Adafruit_nRF52_Bootloader_OTAFIX/releases/download/../a.uf2",
+                    "https://github.com/oltaco/Adafruit_nRF52_Bootloader_OTAFIX/releases/download/x/a b.uf2"):
+            self.refused(lambda l, u=url: l["entries"][0].update(url=u))
+        # Duplicates.
+        self.refused(lambda l: l["entries"][1].update(file=l["entries"][0]["file"]))
+        self.refused(lambda l: l["entries"][1].update(board_id=l["entries"][0]["board_id"]))
+
+    def test_not_json_or_missing(self):
+        with self.assertRaises(SystemExit):
+            rm.load_lock(os.path.join(self.tmp.name, "missing"))
+        path = os.path.join(self.tmp.name, "junk")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("not json")
+        with self.assertRaises(SystemExit):
+            rm.load_lock(path)
 
 
 if __name__ == "__main__":

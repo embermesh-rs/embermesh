@@ -33,4 +33,5 @@ pub mod ui;
 pub mod uicr;
 pub mod usb_power;
 pub mod window;
+pub mod wipe;
 pub mod xtal;

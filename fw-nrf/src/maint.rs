@@ -58,7 +58,7 @@ const PACKET: usize = 64;
 const GAP_MS: u64 = 50;
 /// The shortest running watchdog timeout that still allows writes: an NVMC page erase takes up to
 /// 85 ms between feeds; this leaves a margin.
-const MIN_WDT_MS: u32 = 200;
+pub(crate) const MIN_WDT_MS: u32 = 200;
 /// A half frame held this long with no more bytes is dropped.
 const IDLE_MS: u64 = 500;
 /// The host gets this long to take the reply before TO_BOOTLOADER resets.
@@ -68,10 +68,10 @@ const TOUCH_BAUD: u32 = 1200;
 
 /// Bytes of the external flash offered as `Region::Ext` (the whole part).
 #[cfg(feature = "qspi")]
-const EXT_LEN: u32 = crate::chip::qspi::CAPACITY;
+pub(crate) const EXT_LEN: u32 = crate::chip::qspi::CAPACITY;
 /// No external flash driver in this image.
 #[cfg(not(feature = "qspi"))]
-const EXT_LEN: u32 = 0;
+pub(crate) const EXT_LEN: u32 = 0;
 
 // The windows are the layout of the stores, nothing else. The numbers are the protocol's
 // contract with the host; the constants come from the layout the node images use.
@@ -86,9 +86,9 @@ const _: () = assert!(
 const _: () = assert!((EXT_LEN as usize).is_multiple_of(SECTOR_LEN));
 
 /// The flash behind the regions: the NVMC for the internal ones, QSPI for `/ext`.
-struct Hw {
-    nvmc: RawFlash,
-    ext: Option<ExtStore>,
+pub(crate) struct Hw {
+    pub(crate) nvmc: RawFlash,
+    pub(crate) ext: Option<ExtStore>,
 }
 
 impl Hw {
@@ -157,14 +157,14 @@ impl Flash for Hw {
 /// Opens the external flash if the board has one, the driver is in this image and the part
 /// answers with one of the board's JEDEC ids. Anything else leaves `/ext` out.
 #[cfg(feature = "qspi")]
-fn open_ext(parts: Option<ExtParts>) -> Option<ExtStore> {
+pub(crate) fn open_ext(parts: Option<ExtParts>) -> Option<ExtStore> {
     let mut q = ExtStore::new(parts?, Irqs).ok()?;
     q.set_kick(kick);
     Some(q)
 }
 
 #[cfg(not(feature = "qspi"))]
-fn open_ext(_parts: Option<ExtParts>) -> Option<ExtStore> {
+pub(crate) fn open_ext(_parts: Option<ExtParts>) -> Option<ExtStore> {
     None
 }
 
@@ -176,7 +176,7 @@ fn device_id() -> [u8; 8] {
 }
 
 /// Whether a watchdog is running (the bootloader may have started one; it cannot be stopped).
-fn wdt_running() -> bool {
+pub(crate) fn wdt_running() -> bool {
     WDT_REGS.runstatus().read().runstatus()
 }
 
@@ -196,7 +196,7 @@ async fn wdt_task(period_ms: u64) -> ! {
 }
 
 /// The running watchdog's timeout in milliseconds (`CRV` counts 32768 Hz ticks).
-fn wdt_timeout_ms() -> u32 {
+pub(crate) fn wdt_timeout_ms() -> u32 {
     let ticks = u64::from(WDT_REGS.crv().read());
     u32::try_from(ticks * 1000 / 32_768).unwrap_or(u32::MAX)
 }
@@ -218,7 +218,7 @@ fn scrub_and_reset(
 }
 
 /// Resets into the UF2 bootloader.
-fn to_bootloader() -> ! {
+pub(crate) fn to_bootloader() -> ! {
     soc::arm_boot_request(BootRequest::Uf2);
     cortex_m::peripheral::SCB::sys_reset()
 }
