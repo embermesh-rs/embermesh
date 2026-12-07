@@ -22,6 +22,10 @@ a serial cable (RS232) or ESP-NOW. They are released for the XIAO nRF52840, RAK3
 ESP32-S3; the RAK3112 ones are for development and test only (see
 [docs/bridges.md](docs/bridges.md)).
 
+> [!NOTE]
+> This firmware is written mostly by AI (Claude, from Anthropic) and heavily directed by a human, who
+> decides what gets built, reviews the result and tests it on real radios.
+
 ## Supported boards
 
 | Board | Chip | Radio | Roles | Flash with |
