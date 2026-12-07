@@ -139,13 +139,13 @@ ESP32-S3 images (19, built last):
 
 The `repeater_bridge_rs232` and `repeater_bridge_espnow` images are the repeater with a bridge to a
 second repeater: see [bridges.md](bridges.md). They are the node role `repeater`, so an OTA moves a
-node between them and the plain repeater. Their warn targets are 850 KiB (RS232) and 855 KiB
+node between them and the plain repeater. Their warn targets are 858 KiB (RS232) and 863 KiB
 (ESP-NOW). They keep the OTA hotspot of the plain repeater, and log at WARN like it. The XIAO nRF52840, RAK3401 and XIAO ESP32-S3 bridge images are released; the RAK3112 ones are dev and test only (`BRIDGE_RELEASED` in `xtask/src/table.rs`).
 
-The `repeater` and `room_server` images carry WiFi OTA only (about 825 KiB, warn target 832 KiB). The
+The `repeater` and `room_server` images carry WiFi OTA only (about 835 KiB, warn target 838 KiB). The
 `repeater_uplink` and `room_server_uplink` images are the same roles with the MQTT broker uplink
 (feature `wifi`: TLS, the WebSocket client, the PSRAM heap and a network thread), about 1.06 MiB,
-warn target 1098 KiB; the uplink stays off until `uplink.enable on`. They have no OTA hotspot:
+warn target 1105 KiB; the uplink stays off until `uplink.enable on`. They have no OTA hotspot:
 they take updates over the uplink's WiFi station ([ota.md](ota.md#uplink-images)), so OTA needs the
 uplink on. They are built and signed like the plain images, and the XIAO ESP32-S3 ones are released (`UPLINK_RELEASED` in
 `xtask/src/table.rs`; the RAK3112 ones are dev and test only). A node can
@@ -173,13 +173,13 @@ either slot. It is measured on the `.bin`. The targets:
 
 | Images | Warn target |
 |---|---|
-| companion | 1184 KiB |
-| repeater, room server | 832 KiB |
-| RS232 bridge repeater | 850 KiB |
-| ESP-NOW bridge repeater | 855 KiB |
-| sensor, KISS | 420 KiB |
+| companion | 1186 KiB |
+| repeater, room server | 838 KiB |
+| RS232 bridge repeater | 858 KiB |
+| ESP-NOW bridge repeater | 863 KiB |
+| sensor, KISS | 424 KiB |
 | observer | 997 KiB |
-| repeater and room server uplink | 1098 KiB |
+| repeater and room server uplink | 1105 KiB |
 
 The build also fails if an ELF contains the text `fault test`, which marks the bench-only
 `fault-test` feature, and writes no files for it.

@@ -427,19 +427,22 @@ const ESP_BASE: u32 = 0x10000;
 /// with opt-level "z" for most crates (the BLE host stays at "s", which is smaller for it):
 /// measured 1146 KiB, from 1163 KiB. Raised from 1150 to 1184 KiB for find me, the damaged-packet
 /// recovery and the fast-connection request merged since (about 33 KiB at "s" on their own
-/// branch): measured 1179 KiB with opt-level "z", against 1197 KiB without it.
-const ESP_COMPANION_TARGET: u32 = 1184;
+/// branch): measured 1179 KiB with opt-level "z", against 1197 KiB without it. Raised from 1184
+/// to 1186 KiB for MeshCore 1.19 (the UTF-8 text rule, `ble.name`, `gps once|firstfix|fix_stats`
+/// and the other companion CLI forms): measured 1184.5 KiB (1,212,880 bytes).
+const ESP_COMPANION_TARGET: u32 = 1186;
 /// Warn target (KiB) of the ESP32-S3 repeater and room server (no uplink): 825 to 827 KiB with
 /// WiFi OTA (the target dates from 866 to 868 KiB). The WiFi driver blobs and the TCP/IP stack add
 /// about 380 KiB, the OTA slot writer, the package and image-key checks and the hotspot's session
 /// key about 18 KiB. ZephCore's XIAO ESP32-S3 repeater with WiFi OTA is about 778 KiB. Lowered
 /// from 872 to 838 KiB with opt-level "z" for most crates: measured 830 to 834 KiB, from 841 to
 /// 843 KiB. Lowered from 838 to 830 KiB with the WARN log level (`warn-logs`): measured 823 to
-/// 826 KiB. Raised from 830 to 836 KiB for the MeshCore 1.19 server work (the read-only password
-/// and shared logins, the repeater's telemetry subscriptions and pushes, GPS movement alerts,
-/// the UTF-8 text rule): the repeater measured 833 KiB (853,536 bytes, from 847,344), the room
-/// server 827 KiB.
-const ESP_OTA_TARGET: u32 = 836;
+/// 826 KiB. Raised from 830 to 838 KiB for MeshCore 1.19: the server work (the read-only
+/// password and shared logins, the repeater's telemetry subscriptions and pushes, GPS movement
+/// alerts, the UTF-8 text rule) and the gps and companion CLI forms (`gps once|firstfix|fix_stats`,
+/// after outlining took 1.5 KiB back). Measured: the repeater 837.0 KiB (857,056 bytes on the
+/// RAK3112, 856,944 on the XIAO, from 847,344), the room server 829.7 KiB.
+const ESP_OTA_TARGET: u32 = 838;
 /// Warn target (KiB) of the ESP32-S3 `*-uplink` repeater and room server: 1355 to 1356 KiB with
 /// the broker uplink (feature `wifi`, which includes WiFi OTA), up from 866 to 868 KiB with WiFi
 /// OTA alone. The WiFi station with DHCP and DNS, MbedTLS, the MQTT and WebSocket clients, the
@@ -455,17 +458,18 @@ const ESP_OTA_TARGET: u32 = 836;
 /// to 1090 KiB. Lowered from 1094 to 1085 KiB with the WARN log level (`warn-logs`): measured
 /// 1078 to 1081 KiB. Raised from 1085 to 1096 KiB for SHA-1 and RSA-PSS certificates in MbedTLS
 /// (`alg-sha1`, `alg-rsa-pss`; without them a broker chain signed with either does not even parse,
-/// in either TLS mode): measured 1090 to 1093 KiB. Raised from 1096 to 1102 KiB for the
-/// MeshCore 1.19 server work (as the plain repeater): the repeater measured 1100 KiB (1,126,544
-/// bytes, from 1,119,264), the room server 1093 KiB.
-const ESP_UPLINK_TARGET: u32 = 1102;
+/// in either TLS mode): measured 1090 to 1093 KiB. Raised from 1096 to 1105 KiB for MeshCore
+/// 1.19's server work and gps and companion CLI forms (as the plain repeater): the repeater
+/// measured 1103.4 KiB (1,129,872 bytes, from 1,119,264).
+const ESP_UPLINK_TARGET: u32 = 1105;
 /// Warn target (KiB) of the ESP32-S3 sensor and KISS modem (no WiFi): 291 to 414 KiB, the OTA
 /// boot check and confirmation (linked into every image) included. Lowered from 436 to 418 KiB
 /// with opt-level "z" for most crates (the sensor was 421 KiB). The KISS modem builds with the
 /// WARN log level (288 KiB); the sensor keeps INFO (413 KiB), which this target is set by.
-/// Raised from 418 to 421 KiB for the MeshCore 1.19 sensor logins (guest and read-only, the
-/// location rules) and GPS movement alerts: measured 419 KiB (429,408 bytes, from 425,232).
-const ESP_TARGET: u32 = 421;
+/// Raised from 418 to 424 KiB for MeshCore 1.19: the sensor logins (guest and read-only, the
+/// location rules), GPS movement alerts, the gps and companion CLI forms and the sensor's `io`
+/// writes. The sensor measured 422.9 KiB (433,056 bytes, from 425,232).
+const ESP_TARGET: u32 = 424;
 /// Warn target (KiB) of the ESP32-S3 observers: 1004 KiB (XIAO and RAK3112; they were 1266 KiB
 /// before the from-C MbedTLS profile, `tls-min`, and the removal of the OTA hotspot, which the
 /// observer does not use: its upload page runs on its station). Up from 1241 KiB at that time with
@@ -493,18 +497,19 @@ const BRIDGE_RELEASED: bool = true;
 /// async UART1 driver and transport task (about 8 KiB), the bridge logic, its CLI and the
 /// `bridge` object of `prefs.json`; the target was then the plain repeater's 872 KiB. Lowered to
 /// 850 KiB with opt-level "z" for most crates and the WARN log level: measured 846 KiB (862 KiB
-/// before), 19 KiB above the plain repeater. Raised from 850 to 856 KiB for the MeshCore 1.19
-/// server work (as the plain repeater): measured 853 KiB.
-const ESP_BRIDGE_RS232_TARGET: u32 = 856;
+/// before), 19 KiB above the plain repeater. Raised from 850 to 858 KiB for MeshCore 1.19's
+/// server work and gps and companion CLI forms (as the plain repeater): measured 856.4 KiB
+/// (876,992 bytes).
+const ESP_BRIDGE_RS232_TARGET: u32 = 858;
 /// Warn target (KiB) of the ESP32-S3 `repeater-bridge-espnow` images: 880 KiB. The first builds
 /// measured 860 KiB (880,832 to 881,008 bytes), 27 KiB above the plain repeater: the WiFi
 /// station start without an access point, the ESP-NOW driver and task, the bridge logic, its CLI
 /// and the `bridge` object of `prefs.json`. The WiFi driver blobs are already in the plain
 /// repeater for its OTA hotspot. Lowered from 880 to 855 KiB with opt-level "z" for most crates
 /// and the WARN log level: measured 851 KiB (870 KiB before), 24 KiB above the plain repeater.
-/// Raised from 855 to 861 KiB for the MeshCore 1.19 server work (as the plain repeater):
-/// measured 858 KiB.
-const ESP_BRIDGE_ESPNOW_TARGET: u32 = 861;
+/// Raised from 855 to 863 KiB for MeshCore 1.19's server work and gps and companion CLI forms
+/// (as the plain repeater): measured 861.5 KiB (882,176 bytes).
+const ESP_BRIDGE_ESPNOW_TARGET: u32 = 863;
 
 use Board::{HeltecT1, Rak3112, Rak3401, Techo, Xiao, Xiao54, Xiao54Lr2021, XiaoEsp32s3};
 use Role::{
