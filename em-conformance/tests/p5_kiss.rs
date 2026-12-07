@@ -49,12 +49,6 @@ const PWR: &str =
 
 const ALLOW: &[Allow] = &[
     Allow {
-        case: "framing/kiss/10-info",
-        oracle: "upstream",
-        why: KISS_V2,
-        check: version_two,
-    },
-    Allow {
         case: "kiss/04-encrypt-478-upstream-only",
         oracle: "upstream",
         why: ENC,
@@ -128,25 +122,9 @@ const ALLOW: &[Allow] = &[
     },
 ];
 
-/// The pinned upstream oracle (MeshCore 1.18) predates KISS protocol version 2; ZephCore 1.18.3
-/// and MeshCore 1.19 report 2, as the Rust modem does. Goes stale (and the test says so) when
-/// the oracle moves to 1.19.
-const KISS_V2: &str =
-    "KISS protocol version 2 (ZephCore 1.18.3, MeshCore 1.19): the pinned MeshCore 1.18 reports 1";
 /// Rust follows ZephCore 1.18.3's encrypt bound.
 const ENC: &str = "ENCRYPT_DATA takes at most a packet payload (184 bytes) of plaintext, as ZephCore \
                    1.18.3; upstream encrypts more";
-
-/// The only difference is the protocol version byte of GET_VERSION: 2 (Rust, and ZephCore's
-/// half of the pair) against the 1.18 oracle's 1.
-fn version_two(s: &Session, d: &Diff) -> Result<(), String> {
-    let zc = serial_bytes(&zc_at(s, d.t)?);
-    (serial_bytes(&d.rust) == [0xc0, 0x06, 0x91, 0x02, 0x00, 0xc0]
-        && serial_bytes(&d.expect) == [0xc0, 0x06, 0x91, 0x01, 0x00, 0xc0]
-        && zc == serial_bytes(&d.rust))
-    .then_some(())
-    .ok_or_else(|| "not the version byte alone".into())
-}
 
 /// Rust answers ENCRYPT_FAILED where upstream encrypts a plaintext over 184 bytes, as ZephCore
 /// 1.18.3 does.
