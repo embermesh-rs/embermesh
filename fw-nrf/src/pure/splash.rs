@@ -139,7 +139,7 @@ mod tests {
 
     fn drawn(name: &str) -> FrameBuf {
         let mut fb = FrameBuf::new();
-        render(&mut fb, name, "v1.18.0.1");
+        render(&mut fb, name, "v1.19.0.1");
         fb
     }
 
@@ -154,13 +154,13 @@ mod tests {
     #[test]
     fn version_sits_in_the_bottom_right() {
         let fb = drawn("Ember");
-        let (vx, vy, vs) = version_at("v1.18.0.1");
+        let (vx, vy, vs) = version_at("v1.19.0.1");
         let w = 9 * CELL_W * vs;
         // The right edge is within the margin, the text is in the bottom fifth.
         assert!(vx + w <= WIDTH && WIDTH - (vx + w) <= MARGIN);
         assert!(vy >= HEIGHT * 4 / 5 - 10 && vy + 8 * vs <= HEIGHT);
         // Everything drawn in that rectangle is exactly the version text.
-        let expect = only_text(vx, vy, "v1.18.0.1", vs);
+        let expect = only_text(vx, vy, "v1.19.0.1", vs);
         let want = bbox(&expect, 0, 0, WIDTH, HEIGHT).expect("version has ink");
         let got = bbox(&fb, vx.saturating_sub(2), vy, WIDTH, HEIGHT).expect("version drawn");
         assert_eq!(got, want);
@@ -219,7 +219,7 @@ mod tests {
             // The TFT's logo is sent separately: the text column starts right of it, and the
             // logo does not reach the version row.
             assert!(lx + w < TX);
-            assert!(ly + h <= version_at("v1.18.0.1").1);
+            assert!(ly + h <= version_at("v1.19.0.1").1);
         }
     }
 

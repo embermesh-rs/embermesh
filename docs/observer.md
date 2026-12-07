@@ -223,7 +223,7 @@ messages wait in a queue for the broker. When the queue is full, new messages ar
 `.../status` carries the observer's state:
 
 ```json
-{"status":"online","timestamp":"2026-11-30T12:00:00.000000","origin":"Roof Observer","origin_id":"<64 hex>","radio":"<freq>,<bw>,<sf>,<cr>","model":"XIAO ESP32-S3","firmware_version":"EmberMesh v1.18.0.1","client_version":"zephcoretomqtt/1.1","repeat":"off","stats":{"battery_mv":0,"uptime_secs":3600,"debug_flags":0,"queue_len":0,"noise_floor":-110,"tx_air_secs":0,"rx_air_secs":42,"recv_errors":0,"packets_recv":310,"packets_sent":0}}
+{"status":"online","timestamp":"2026-11-30T12:00:00.000000","origin":"Roof Observer","origin_id":"<64 hex>","radio":"<freq>,<bw>,<sf>,<cr>","model":"XIAO ESP32-S3","firmware_version":"EmberMesh v1.19.0.1","client_version":"zephcoretomqtt/1.1","repeat":"off","stats":{"battery_mv":0,"uptime_secs":3600,"debug_flags":0,"queue_len":0,"noise_floor":-110,"tx_air_secs":0,"rx_air_secs":42,"recv_errors":0,"packets_recv":310,"packets_sent":0}}
 ```
 
 `battery_mv`, `debug_flags`, `queue_len`, `tx_air_secs` and `packets_sent` are always 0, and `repeat`

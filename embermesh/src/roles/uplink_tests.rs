@@ -45,7 +45,7 @@ impl CryptoRng for TestCrypto {}
 
 fn cfg() -> BootCfg {
     BootCfg {
-        firmware_version: "1.18.0.1",
+        firmware_version: "1.19.0.1",
         build_date: "t",
         manufacturer: "Test Board",
         build: BuildDefaults::default(),
@@ -457,7 +457,7 @@ fn the_repeater_status_follows_disable_fwd() {
         "{s}"
     );
     assert!(s.contains("\"model\":\"Test Board\""), "{s}");
-    assert!(s.contains("\"firmware_version\":\"1.18.0.1\""), "{s}");
+    assert!(s.contains("\"firmware_version\":\"1.19.0.1\""), "{s}");
 
     assert_eq!(n.d.role().prefs().disable_fwd, 0);
     n.say("set repeat off");

@@ -132,7 +132,7 @@ cargo build --locked --release
 - Work on `dev`. `main` holds releases.
 - Pre-releases run from `dev`: Actions, Prerelease, Run workflow. It tags `v<version>-rc.<n>`; the
   Release workflow then builds and publishes a GitHub pre-release. Do not create release tags by hand.
-- Firmware version: `<upstream MeshCore version>.<EmberMesh revision>`, for example `1.18.0.1`,
+- Firmware version: `<upstream MeshCore version>.<EmberMesh revision>`, for example `1.19.0.1`,
   defined once in `embermesh/src/version.rs`. Bump it there only. The tag must match it.
 - The Release workflow builds the XIAO ESP32-S3 images with the repository variable
   `EM_OTA_PUBKEY`, signs the `.ota` packages in the protected `release` environment, and checks that

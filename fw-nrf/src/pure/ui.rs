@@ -227,7 +227,7 @@ pub struct Info {
     pub role: &'static str,
     /// Board label.
     pub board: &'static str,
-    /// Firmware version, `v1.18.0.1`.
+    /// Firmware version, `v1.19.0.1`.
     pub version: &'static str,
 }
 
@@ -1002,7 +1002,7 @@ mod tests {
             name: String::try_from("Node-Test").unwrap(),
             role: "Companion",
             board: "Heltec Mesh Node T1",
-            version: "v1.18.0.1",
+            version: "v1.19.0.1",
         }
     }
 

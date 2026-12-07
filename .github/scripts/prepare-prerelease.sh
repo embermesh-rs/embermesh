@@ -2,7 +2,7 @@
 # Get the checkout ready to tag as a pre-release, and print its tag: v<version>-rc.<n>.
 #
 # <version> is the four-part firmware version (MeshCore base + EmberMesh revision, for example
-# 1.18.0.1). It must be the one in embermesh/src/version.rs: the firmware reports that, so a tag
+# 1.19.0.1). It must be the one in embermesh/src/version.rs: the firmware reports that, so a tag
 # for another version would name a build that says something else. Giving it is a check, not a
 # choice. <n> counts that version's pre-releases (from the tags). With an ember-meshcore ref, it
 # is written to .github/ember-meshcore-ref (the commit the workflow makes holds it).
@@ -16,7 +16,7 @@ version="${1:-}"
 version="${version#v}"
 version="${version:-$current}"
 if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "::error::$version isn't a version (like 1.18.0.1)" >&2
+  echo "::error::$version isn't a version (like 1.19.0.1)" >&2
   exit 1
 fi
 if [ "$version" != "$current" ]; then

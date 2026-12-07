@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Firmware version, like 1.18.0.1 (empty for the one in embermesh/src/version.rs; anything else is refused)
+        description: Firmware version, like 1.19.0.1 (empty for the one in embermesh/src/version.rs; anything else is refused)
         type: string
         default: ""
       ember_meshcore_ref:

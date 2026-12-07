@@ -420,7 +420,7 @@ mod tests {
             flags: 0,
             board: text_field(BOARD).unwrap(),
             role: text_field(ROLE).unwrap(),
-            version: text_field("v1.18.0.1").unwrap(),
+            version: text_field("v1.19.0.1").unwrap(),
             image_len,
             image_sha256: core::array::from_fn(|i| i as u8),
             signature: [0; 64],
@@ -459,7 +459,7 @@ mod tests {
         assert_eq!(&raw[12..24], BOARD.as_bytes());
         assert_eq!(&raw[24..28], &[0; 4]);
         assert_eq!(&raw[28..36], b"repeater");
-        assert_eq!(&raw[44..53], b"v1.18.0.1");
+        assert_eq!(&raw[44..53], b"v1.19.0.1");
         assert_eq!(&raw[60..64], &[0x78, 0x56, 0x34, 0x12]);
         assert_eq!(&raw[64..96], &h.image_sha256);
         assert_eq!(&raw[96..160], &h.signature);
@@ -467,7 +467,7 @@ mod tests {
         assert_eq!(OtaHeader::signed_bytes(&raw), &raw[..96]);
         assert_eq!(h.board_str(), Some(BOARD));
         assert_eq!(h.role_str(), Some("repeater"));
-        assert_eq!(h.version_str(), Some("v1.18.0.1"));
+        assert_eq!(h.version_str(), Some("v1.19.0.1"));
     }
 
     #[test]

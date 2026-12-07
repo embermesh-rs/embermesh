@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Print the firmware version from embermesh/src/version.rs: <MeshCore base>.<EmberMesh revision>,
-# for example 1.18.0.1. (The Cargo package versions stay at three parts and are not used.)
+# for example 1.19.0.1. (The Cargo package versions stay at three parts and are not used.)
 #
 #   .github/scripts/version.sh
 set -euo pipefail

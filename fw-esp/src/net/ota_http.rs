@@ -1184,11 +1184,11 @@ mod tests {
 
     #[test]
     fn the_page_names_the_build_and_echoes_nothing() {
-        let parts = page("xiao-esp32s3", "repeater", "1.18.0.1");
+        let parts = page("xiao-esp32s3", "repeater", "1.19.0.1");
         let html: String = parts.concat();
         assert!(html.contains("<td>xiao-esp32s3</td>"));
         assert!(html.contains("<td>repeater</td>"));
-        assert!(html.contains("<td>1.18.0.1</td>"));
+        assert!(html.contains("<td>1.19.0.1</td>"));
         assert!(html.contains("fetch('/upload',{method:'POST',body:f})"));
         assert!(html.len() < 2600, "{}", html.len());
         // Anything that would need escaping is left out.
@@ -1338,7 +1338,7 @@ mod tests {
     fn page_safe_names() {
         assert!(page_safe("rak3112"));
         assert!(page_safe("room-server"));
-        assert!(page_safe("1.18.0.1"));
+        assert!(page_safe("1.19.0.1"));
         assert!(page_safe(""));
         assert!(!page_safe("a<b"));
         assert!(!page_safe("é"));

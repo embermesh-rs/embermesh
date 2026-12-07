@@ -737,7 +737,7 @@ mod tests {
     }
 
     fn pkg(app: &[u8]) -> Vec<u8> {
-        package_unsigned(app, BOARD, "repeater", "v1.18.0.1").unwrap()
+        package_unsigned(app, BOARD, "repeater", "v1.19.0.1").unwrap()
     }
 
     fn header_of(p: &[u8]) -> ([u8; HEADER_LEN], OtaHeader) {
@@ -792,7 +792,7 @@ mod tests {
         assert_eq!(h.signature, [0; 64]);
         assert_eq!(h.board_str(), Some(BOARD));
         assert_eq!(h.role_str(), Some("repeater"));
-        assert_eq!(h.version_str(), Some("v1.18.0.1"));
+        assert_eq!(h.version_str(), Some("v1.19.0.1"));
         assert_eq!(h.image_len as usize, a.len());
         assert_eq!(h.image_sha256, sha256(&a));
         assert_eq!(
@@ -814,7 +814,7 @@ mod tests {
         for (b, r, v) in [
             ("", "repeater", "v1"),
             (BOARD, "", "v1"),
-            (BOARD, "repeater", "v1.18.0.1-too-long"),
+            (BOARD, "repeater", "v1.19.0.1-too-long"),
             ("xiao\u{e9}", "repeater", "v1"),
             (BOARD, "rep\nter", "v1"),
         ] {

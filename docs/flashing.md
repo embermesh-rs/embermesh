@@ -115,7 +115,7 @@ sensor prints the text CLI. Type `ver`:
 
 ```text
 ver
-EmberMesh v1.18.0.1 (Build: 27 Nov 2026)
+EmberMesh v1.19.0.1 (Build: 7 Dec 2026)
 ```
 
 A companion talks the companion protocol on the port and in BLE. A KISS image speaks raw KISS
@@ -618,7 +618,7 @@ BLE. Open the port and press Enter, then type `ver`:
 
 ```text
 ver
-EmberMesh v1.18.0.1 (Build: 27 Nov 2026)
+EmberMesh v1.19.0.1 (Build: 7 Dec 2026)
 ```
 
 - With no program reading the port, the node drops its output. It never blocks.

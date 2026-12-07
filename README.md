@@ -135,4 +135,4 @@ MIT. See [LICENSE](LICENSE).
 
 ## Versioning
 
-The firmware version is `<upstream MeshCore version>.<EmberMesh revision>`, currently v1.18.0.1 (MeshCore 1.18.0, revision 1). It is defined once in `embermesh/src/version.rs`. Cargo package versions stay at semver 0.1.0.
+The firmware version is `<upstream MeshCore version>.<EmberMesh revision>`, currently v1.19.0.1 (MeshCore 1.19.0, revision 1). It is defined once in `embermesh/src/version.rs`. Cargo package versions stay at semver 0.1.0.

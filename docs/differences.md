@@ -5,6 +5,9 @@ protocol, files and CLI replies. This page is the short list of what you can obs
 different. The full table, with a row for every difference and every hardening change, is
 kept by the maintainers.
 
+This page is for EmberMesh 1.19.0.1: based on MeshCore 1.19.0, and compared with ZephCore 1.18.3.
+Where the two disagree, the rows below say which one EmberMesh follows.
+
 Many differences only reject malformed or hostile input that honest nodes never send. They are not
 listed here.
 
@@ -81,7 +84,7 @@ differs:
 |---|---|---|
 | Device Information, Manufacturer Name | `ZephCore` | `EmberMesh` |
 | Device Information, Software Revision | `Zephyr` | `Embassy` |
-| Device Information, Firmware Revision | ZephCore's version, e.g. `1.18.3-zephcore` | EmberMesh's version, e.g. `EmberMesh v1.18.0.1` (what the app's device query shows, in both) |
+| Device Information, Firmware Revision | ZephCore's version, e.g. `1.18.3-zephcore` | EmberMesh's version, e.g. `EmberMesh v1.19.0.1` (what the app's device query shows, in both) |
 | Device Information, Model Number | A separate model string per board | The board name `ver` reports. The same on the T1, T-Echo, XIAO nRF54L15 and XIAO ESP32-S3; ZephCore says `Seeed XIAO nRF52840` (EmberMesh `XIAO nRF52840`) and `RAK3401 1W` (EmberMesh `RAK 3401`) |
 | A phone writes the GAP Device Name (encrypted link) | Becomes the Bluetooth name until the next name change | Answered as accepted, not applied: the name follows the node name |
 | When Service Changed is sent | Bonded, subscribed phone, when ZephCore's layout version number is newer than the one the phone saw | Bonded, subscribed phone, when the table's database hash differs from the one the phone saw |

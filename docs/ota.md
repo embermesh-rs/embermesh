@@ -187,7 +187,7 @@ You need:
 
    ```text
    ver
-   EmberMesh v1.18.0.1 (Build: 27 Nov 2026)
+   EmberMesh v1.19.0.1 (Build: 7 Dec 2026)
    ```
 
 The upload page shows the board, the role and the firmware version the node runs now. Use it to

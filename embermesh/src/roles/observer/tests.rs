@@ -255,7 +255,7 @@ const T0: u32 = 1_800_000_000;
 
 fn cfg() -> BootCfg {
     BootCfg {
-        firmware_version: "1.18.0.1",
+        firmware_version: "1.19.0.1",
         build_date: "2026 Nov 30",
         manufacturer: "XIAO ESP32S3",
         build: BuildDefaults::default(),
@@ -543,7 +543,7 @@ fn status_json_matches_the_c_format() {
         sf: 7,
         cr: 5,
         model: "XIAO ESP32S3",
-        firmware_version: "1.18.0.1",
+        firmware_version: "1.19.0.1",
         battery_mv: 0,
         uptime_secs: 3723,
         debug_flags: 0,
@@ -560,7 +560,7 @@ fn status_json_matches_the_c_format() {
     let n = write_status_json(&mut out, &s).unwrap();
     let want = "{\"status\":\"online\",\"timestamp\":\"2027-01-15T08:00:00.000000\",\
         \"origin\":\"Alpha\",\"origin_id\":\"0A1B\",\"radio\":\"869.618,62.5,7,5\",\
-        \"model\":\"XIAO ESP32S3\",\"firmware_version\":\"1.18.0.1\",\
+        \"model\":\"XIAO ESP32S3\",\"firmware_version\":\"1.19.0.1\",\
         \"client_version\":\"zephcoretomqtt/1.1\",\"repeat\":\"off\",\"stats\":{\
         \"battery_mv\":0,\"uptime_secs\":3723,\"debug_flags\":0,\"queue_len\":0,\
         \"noise_floor\":-112,\"tx_air_secs\":11,\"rx_air_secs\":22,\"recv_errors\":9,\
@@ -882,7 +882,7 @@ fn every_get_on_a_fresh_node() {
         ("get name", format!("Observer-{}", &hex[..8])),
         ("get public.key", hex.clone()),
         ("get board", "XIAO ESP32S3".into()),
-        ("get version", "1.18.0.1 (2026 Nov 30)".into()),
+        ("get version", "1.19.0.1 (2026 Nov 30)".into()),
         ("get radio", "freq=869.618 bw=62.5 sf=7 cr=5 tx=0dBm".into()),
         ("get wifi.ssid", "(not set)".into()),
         ("get wifi.status", "disconnected".into()),
@@ -1482,7 +1482,7 @@ fn status_is_published_only_while_connected() {
             .contains("\"recv_errors\":9,\"packets_recv\":44,\"packets_sent\":0}")
     );
     assert!(msgs[0].1.contains("\"tx_air_secs\":0,\"rx_air_secs\":"));
-    assert!(msgs[0].1.contains("\"radio\":\"869.618,62.5,7,5\",\"model\":\"XIAO ESP32S3\",\"firmware_version\":\"1.18.0.1\""));
+    assert!(msgs[0].1.contains("\"radio\":\"869.618,62.5,7,5\",\"model\":\"XIAO ESP32S3\",\"firmware_version\":\"1.19.0.1\""));
     assert_eq!(
         n.role.next_deadline(n.clock.0.get()),
         Some(5_000 + 3 * STATUS_PERIOD_MS)
