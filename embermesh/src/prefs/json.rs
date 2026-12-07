@@ -7,7 +7,7 @@
 
 use meshcore::config::{self, ConfigError, ConfigSchema, ConfigVisitor, ConfigWrite};
 
-use super::{BuildDefaults, FLOOD_RETRY_COMPANION, NodePrefs};
+use super::{BuildDefaults, FLOOD_RETRY_COMPANION, GPS_PERIOD_NOT_IN_FILE, NodePrefs};
 
 /// Upper bound for a serialised `prefs.json` (the worst case with every string at full length
 /// and every character escaped is below this; a test pins it).
@@ -36,14 +36,21 @@ impl ConfigSchema for Radio<'_> {
     }
 }
 
-/// `gps{}`.
-struct Gps<'a>(&'a mut NodePrefs);
+/// `gps{}`. The flag says the schema writes the file.
+struct Gps<'a>(&'a mut NodePrefs, bool);
 
 impl ConfigSchema for Gps<'_> {
     fn structure(&mut self, v: &mut dyn ConfigVisitor) {
+        let saving = self.1;
         let p = &mut *self.0;
         v.def_u8("en", &mut p.gps_enabled);
         v.def_u32("int", &mut p.gps_interval);
+        // MeshCore 1.19's `gps.period` (this port keeps it beside ZephCore's `gps.int`): written
+        // only when it is not simply `int` (see `NodePrefs::gps_period`), so a file without a
+        // separate period is byte-identical to ZephCore's; always read.
+        if !saving || p.gps_period_set != 0 {
+            v.def_u32("period", &mut p.gps_period);
+        }
         v.def_u8("adv_loc", &mut p.advert_loc_policy);
         v.def_i32("ffix", &mut p.gps_first_fix);
     }
@@ -149,8 +156,8 @@ impl ConfigSchema for RepeatDisable<'_> {
     }
 }
 
-/// Companion `comp{}`.
-struct Comp<'a>(&'a mut NodePrefs);
+/// Companion `comp{}`. The flag says the schema writes the file.
+struct Comp<'a>(&'a mut NodePrefs, bool);
 
 impl ConfigSchema for Comp<'_> {
     fn structure(&mut self, v: &mut dyn ConfigVisitor) {
@@ -167,6 +174,11 @@ impl ConfigSchema for Comp<'_> {
         v.def_u8("tel_loc", &mut p.telemetry_mode_loc);
         v.def_u8("tel_env", &mut p.telemetry_mode_env);
         v.def_f32("tz_offset", &mut p.tz_offset);
+        // MeshCore 1.19 keeps the ADC multiplier here; ZephCore keeps it in `zc{}`, which is
+        // read after this object and wins. Read only, so the file stays ZephCore's.
+        if !self.1 {
+            v.def_f32("adc_mult", &mut p.adc_multiplier);
+        }
     }
 }
 
@@ -197,9 +209,9 @@ impl ConfigSchema for Companion<'_> {
         v.def_f64("lat", &mut p.node_lat);
         v.def_f64("lon", &mut p.node_lon);
         v.def_object("radio", &mut Radio(&mut *p));
-        v.def_object("gps", &mut Gps(&mut *p));
+        v.def_object("gps", &mut Gps(&mut *p, self.saving));
         v.def_object("repeat", &mut RepeatDisable(&mut self.repeat_disable));
-        v.def_object("comp", &mut Comp(&mut *p));
+        v.def_object("comp", &mut Comp(&mut *p, self.saving));
         v.def_object("wifi", &mut Wifi(&mut *p));
         v.def_object("zc", &mut Zc(&mut *p, ZcKind::Companion, self.saving));
     }
@@ -301,7 +313,7 @@ impl ConfigSchema for Server<'_> {
         if !self.saving || self.bridge {
             v.def_object("bridge", &mut Bridge(&mut *p));
         }
-        v.def_object("gps", &mut Gps(&mut *p));
+        v.def_object("gps", &mut Gps(&mut *p, self.saving));
         v.def_object("repeat", &mut Repeat(&mut *p));
         v.def_object("room", &mut Room(&mut *p));
         v.def_object("power", &mut Power(&mut *p));
@@ -371,6 +383,7 @@ pub fn companion_from_json(
     // Clear the markers first so a file from before they existed is recognised.
     t.auto_shutdown_set = 0;
     t.powersaving_set = 0;
+    t.gps_period = GPS_PERIOD_NOT_IN_FILE;
     let mut schema = Companion {
         repeat_disable: u8::from(t.client_repeat == 0),
         p: &mut t,
@@ -379,6 +392,7 @@ pub fn companion_from_json(
     config::load(&mut schema, &mut data)?;
     let repeat_disable = schema.repeat_disable;
     t.client_repeat = u8::from(repeat_disable == 0);
+    t.settle_gps_period();
     t.auto_shutdown_upgrade(build);
     t.powersaving_upgrade(build);
     t.fix_radio(build);
@@ -403,6 +417,7 @@ pub fn server_from_json(
     let mut t = p.clone();
     t.gps_enabled_set = 0;
     t.powersaving_set = 0;
+    t.gps_period = GPS_PERIOD_NOT_IN_FILE;
     config::load(
         &mut Server {
             p: &mut t,
@@ -415,6 +430,7 @@ pub fn server_from_json(
         t.gps_enabled = 1;
         t.gps_enabled_set = 1;
     }
+    t.settle_gps_period();
     t.powersaving_upgrade(build);
     t.fix_radio(build);
     t.sanitize(build);
@@ -665,6 +681,62 @@ mod tests {
         let mut q = companion_defaults();
         load_companion(&mut q, "{zc:{msg_lt:7}}").unwrap();
         assert_eq!(q.msg_light, 0, "not a boolean: the default");
+    }
+
+    #[test]
+    fn gps_period_follows_gps_int_unless_the_file_says_otherwise() {
+        // No `period`: ZephCore's file. The receiver and the period are `int`.
+        let mut p = companion_defaults();
+        load_companion(&mut p, "{gps:{en:1,int:600}}").unwrap();
+        assert_eq!((p.gps_interval, p.gps_period_secs()), (600, 600));
+        assert!(!companion_text(&p).contains("period"), "ZephCore's bytes");
+        // MeshCore 1.19's file: `period` drives the receiver, `int` is not consulted.
+        let mut p = companion_defaults();
+        load_companion(&mut p, "{gps:{en:1,int:0,period:3600}}").unwrap();
+        assert_eq!((p.gps_interval, p.gps_period_secs()), (3600, 3600));
+        assert!(!companion_text(&p).contains("period"));
+        load_companion(&mut p, "{gps:{period:0}}").unwrap();
+        assert_eq!((p.gps_interval, p.gps_period_secs()), (0, 0));
+        // A period the interval cannot hold (under 10 s) is kept, written and read back.
+        let mut p = companion_defaults();
+        p.set_gps_period(3);
+        assert_eq!((p.gps_interval, p.gps_period_secs()), (10, 3));
+        let text = companion_text(&p);
+        assert!(
+            text.contains("gps:{en:0,int:10,period:3,adv_loc:"),
+            "{text}"
+        );
+        let mut q = companion_defaults();
+        load_companion(&mut q, &text).unwrap();
+        assert_eq!((q.gps_interval, q.gps_period_secs()), (10, 3));
+        // The servers read and write it too.
+        let mut s = NodePrefs::repeater(&build());
+        s.set_gps_period(0);
+        assert!(!server_text(&s).contains("period"));
+        s.set_gps_period(3);
+        let text = server_text(&s);
+        assert!(text.contains(",period:3,"), "{text}");
+        let mut t = NodePrefs::repeater(&build());
+        load_server(&mut t, &text).unwrap();
+        assert_eq!(t.gps_period_secs(), 3);
+        load_server(&mut t, "{gps:{period:7200}}").unwrap();
+        assert_eq!((t.gps_interval, t.gps_period_secs()), (7200, 7200));
+        // A file that fails to load leaves the period alone.
+        assert!(load_server(&mut t, "{gps:{period:").is_err());
+        assert_eq!(t.gps_period_secs(), 7200);
+    }
+
+    #[test]
+    fn adc_multiplier_is_also_read_from_comp() {
+        // MeshCore 1.19 keeps it in `comp`; ZephCore's `zc.adc_mult` is read after and wins.
+        let mut p = companion_defaults();
+        load_companion(&mut p, "{comp:{adc_mult:2.5000}}").unwrap();
+        assert_eq!(p.adc_multiplier, 2.5);
+        load_companion(&mut p, "{comp:{adc_mult:3.0000},zc:{adc_mult:1.2500}}").unwrap();
+        assert_eq!(p.adc_multiplier, 1.25);
+        // Written only under `zc`, as before.
+        let text = companion_text(&p);
+        assert_eq!(text.matches("adc_mult").count(), 1, "{text}");
     }
 
     #[test]
