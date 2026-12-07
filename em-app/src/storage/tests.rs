@@ -304,6 +304,136 @@ fn write_at_patches_in_place_without_truncating() {
 }
 
 #[test]
+fn patch_file_applies_every_piece_in_one_pass() {
+    use embermesh::storage::Patch;
+    let (mut s, _) = open_both();
+    let none: [Patch<'_>; 0] = [];
+    assert_eq!(
+        block_on(s.patch_file(
+            "/adv_blobs",
+            &[Patch {
+                offset: 0,
+                data: b"x"
+            }]
+        )),
+        Err(StoreError::NotFound)
+    );
+    // Several pieces, one of them across the 128-byte copy window and one at the very end.
+    let base: Vec<u8> = (0..3600u32).map(|i| (i % 251) as u8).collect();
+    put_file(&mut s, "/adv_blobs", &base);
+    let (a, b, c) = ([1u8; 180], [2u8; 180], [3u8; 7]);
+    let patches = [
+        Patch {
+            offset: 0,
+            data: &a,
+        },
+        Patch {
+            offset: 100,
+            data: &[],
+        },
+        Patch {
+            offset: 1170,
+            data: &b,
+        },
+        Patch {
+            offset: 3593,
+            data: &c,
+        },
+    ];
+    block_on(s.patch_file("/adv_blobs", &patches)).unwrap();
+    let mut want = base.clone();
+    want[..180].copy_from_slice(&a);
+    want[1170..1350].copy_from_slice(&b);
+    want[3593..].copy_from_slice(&c);
+    assert_eq!(get_file(&mut s, "/adv_blobs").unwrap(), want);
+    // A piece past the end is refused and the file stays as it was, with no temporary behind.
+    let tail = [9u8; 10];
+    let patches = [
+        Patch {
+            offset: 0,
+            data: &tail,
+        },
+        Patch {
+            offset: 3595,
+            data: &tail,
+        },
+    ];
+    assert!(block_on(s.patch_file("/adv_blobs", &patches)).is_err());
+    assert_eq!(get_file(&mut s, "/adv_blobs").unwrap(), want);
+    assert_eq!(block_on(s.len("/adv_blobs.tmp")), Err(StoreError::NotFound));
+    // The same rule for one piece, and an empty list is nothing to do.
+    assert_eq!(
+        block_on(s.patch_file(
+            "/adv_blobs",
+            &[Patch {
+                offset: 3599,
+                data: &[1, 1]
+            }]
+        )),
+        Err(StoreError::NoSpace)
+    );
+    assert_eq!(block_on(s.patch_file("/adv_blobs", &none)), Ok(()));
+    assert_eq!(get_file(&mut s, "/adv_blobs").unwrap(), want);
+    // One piece is a plain write_at.
+    block_on(s.patch_file(
+        "/adv_blobs",
+        &[Patch {
+            offset: 0,
+            data: &[5, 5],
+        }],
+    ))
+    .unwrap();
+    assert_eq!(&get_file(&mut s, "/adv_blobs").unwrap()[..3], &[5, 5, 1]);
+}
+
+/// Block erases of the `/ext` device while `f` runs.
+fn ext_erases(s: &mut Store, f: impl FnOnce(&mut Store)) -> u32 {
+    let before = s.ext_mut().expect("ext").erases;
+    f(s);
+    s.ext_mut().expect("ext").erases - before
+}
+
+/// The reason `patch_file` exists: twelve changed records of `adv_blobs` cost twelve rewrites
+/// as separate `write_at` calls and one rewrite as one pass, for the 20-slot file (one littlefs
+/// block) and the 100-slot file (five).
+#[test]
+fn patch_file_is_one_rewrite_where_write_at_is_one_per_piece() {
+    use embermesh::storage::Patch;
+    for slots in [20usize, 100] {
+        let (mut s, _) = open_both();
+        put_file(&mut s, "/adv_blobs", &vec![0u8; slots * 180]);
+        let recs: Vec<[u8; 180]> = (0..12).map(|i| [i as u8 + 1; 180]).collect();
+        let at = |i: usize| (i * slots / 12 * 180) as u32;
+        let separate = ext_erases(&mut s, |s| {
+            for (i, r) in recs.iter().enumerate() {
+                block_on(s.write_at("/adv_blobs", at(i), r)).unwrap();
+            }
+        });
+        let patches: Vec<Patch<'_>> = recs
+            .iter()
+            .enumerate()
+            .map(|(i, r)| Patch {
+                offset: at(i),
+                data: r,
+            })
+            .collect();
+        let together = ext_erases(&mut s, |s| {
+            block_on(s.patch_file("/adv_blobs", &patches)).unwrap()
+        });
+        std::println!(
+            "{slots} slots: 12 write_at = {separate} erases, one patch_file = {together}"
+        );
+        assert!(together * 3 <= separate, "{together} vs {separate}");
+        let f = get_file(&mut s, "/adv_blobs").unwrap();
+        assert_eq!(f.len(), slots * 180);
+        for (i, r) in recs.iter().enumerate() {
+            let o = at(i) as usize;
+            assert_eq!(&f[o..o + 180], r);
+        }
+    }
+}
+
+#[test]
 fn bad_paths_are_refused() {
     let (mut s, _) = open_both();
     assert_eq!(block_on(s.len("relative")), Err(StoreError::Io));

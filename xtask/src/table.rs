@@ -453,8 +453,9 @@ const ESP_BASE: u32 = 0x10000;
 /// to 1228 KiB for the companion's WiFi (feature `companion-wifi`), which belongs in the normal
 /// companion image rather than a separate one: the station loop, the DHCP client, esp-radio's
 /// BLE/WiFi coexistence, the PSRAM driver and the TCP companion port (no TLS). Measured 1226.5 KiB
-/// (1,255,952 bytes) with MeshCore 1.19.
-const ESP_COMPANION_TARGET: u32 = 1228;
+/// (1,255,952 bytes) with MeshCore 1.19. Raised from 1228 to 1232 KiB for the batched `adv_blobs`
+/// writes (the changed-record set, its one-pass write and the flush before a halt): about 3.1 KB.
+const ESP_COMPANION_TARGET: u32 = 1232;
 /// Warn target (KiB) of the ESP32-S3 repeater and room server (no uplink): 825 to 827 KiB with
 /// WiFi OTA (the target dates from 866 to 868 KiB). The WiFi driver blobs and the TCP/IP stack add
 /// about 380 KiB, the OTA slot writer, the package and image-key checks and the hotspot's session

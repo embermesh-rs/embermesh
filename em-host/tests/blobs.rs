@@ -54,9 +54,8 @@ fn scenario(net: &mut Net, a: usize, b: usize) {
     assert_eq!(before[0], RESP_CODE_EXPORT_CONTACT);
     let file = net.sim.read_file(a, "/adv_blobs").expect("adv_blobs");
     assert_eq!(file.len(), 20 * BLOB_REC, "ZephCore's internal-volume size");
-    let (ts, advert) = slot_of(&file, &kb).expect("b's advert is stored");
-    assert!(ts >= em_host::sim::DEFAULT_EPOCH);
-    assert_eq!(advert, &before[1..]);
+    // The export came from RAM: the advert is written to the file in a batch, later.
+    assert!(slot_of(&file, &kb).is_none(), "not written yet");
 
     // The contact list is written lazily; run past the delay, then reboot.
     net.run(8_000);
@@ -67,6 +66,12 @@ fn scenario(net: &mut Net, a: usize, b: usize) {
     );
     net.disconnect(a);
     net.sim.reboot(a).expect("reboot");
+    // The reboot wrote the batch: the advert is in the file, as ZephCore would have it.
+    let file = net.sim.read_file(a, "/adv_blobs").expect("adv_blobs");
+    assert_eq!(file.len(), 20 * BLOB_REC);
+    let (ts, advert) = slot_of(&file, &kb).expect("b's advert is stored");
+    assert!(ts >= em_host::sim::DEFAULT_EPOCH);
+    assert_eq!(advert, &before[1..]);
     net.run(1_000);
     net.connect(a);
 
@@ -145,6 +150,8 @@ fn a_migrated_file_keeps_its_slot_count() {
         net.connect(a);
         net.connect(b);
         exchange_adverts(&mut net, &[a, b]);
+        // The batch is written 15 minutes after the first advert.
+        net.run(15 * 60 * 1000);
         let file = net.sim.read_file(a, "/adv_blobs").expect("file");
         assert_eq!(file.len(), 100 * BLOB_REC, "the file's length decides");
         assert!(slot_of(&file, &net.key(b)).is_some());

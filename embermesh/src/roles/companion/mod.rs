@@ -876,6 +876,18 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         if let Some(delay) = h.prefs_retry.take() {
             h.dirty_prefs = Some(now.wrapping_add(delay));
         }
+        // A failed write of the saved adverts is tried again later (and not before), the
+        // records staying in RAM. Otherwise the batch goes out when its time is up.
+        if let Some(no_space) = h.blobs.take_failed() {
+            let e = if no_space {
+                StoreError::NoSpace
+            } else {
+                StoreError::Io
+            };
+            h.blobs.retry_at(now, retry_delay(e));
+        } else if h.blobs.take_due(now) {
+            fx.save |= SaveMask::BLOBS;
+        }
         if let Some(t) = h.dirty_prefs
             && is_due(now, t)
         {
@@ -1016,6 +1028,12 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         #[cfg(feature = "crypto-v2")]
         if h.dirty_crypto.take().is_some() | h.crypto.take_dirty() {
             m |= SaveMask::CRYPTO;
+        }
+        // The saved adverts wait up to BLOB_FLUSH_MS in RAM: a halt writes them now. Not inside
+        // a failed write's backoff (that would retry on every step); the platform's final
+        // `flush_pending` (run_mesh, the sim) forces one last try, so change neither alone.
+        if h.blobs.request_flush(false) {
+            m |= SaveMask::BLOBS;
         }
         m
     }
@@ -1678,7 +1696,12 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
         let stalled = sys.link.is_connected() && (!self.h().out.is_empty() || self.iter.active);
         self.retry_at = stalled.then(|| now.wrapping_add(LINK_RETRY_MS));
 
-        if !self.h().blob_puts.is_empty() {
+        // A factory reset erases the volume after this step's saves: what the file would get
+        // is not written (and nothing may bring the file back before the halt).
+        if fx.factory_reset {
+            self.h().blobs.discard();
+        }
+        if self.h().blobs.has_queued() {
             fx.save |= SaveMask::BLOBS;
         }
 
@@ -1791,10 +1814,14 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
             || h.prefs_retry.is_some()
             || h.find_retry.is_some()
             || h.full_notify
+            || h.blobs.failed()
         {
             note(now_ms);
         }
         if let Some(t) = h.blob_io.deadline(now_ms) {
+            note(t);
+        }
+        if let Some(t) = h.blobs.deadline() {
             note(t);
         }
         if let Some(t) = self.time_sync_deadline(now_ms) {
@@ -1935,8 +1962,8 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> Persist<S> for Compa
                 .zc
                 .inner_mut()
                 .handler_mut()
-                .blob_puts
-                .flush(store.storage(), slots)
+                .blobs
+                .save(store.storage(), slots)
                 .await;
             note(SaveMask::BLOBS, r);
         }
@@ -1976,6 +2003,20 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> Persist<S> for Compa
         }
     }
 
+    /// What a halt flushes (`flushPendingWrites`): the lazy writes and the saved adverts. A
+    /// failed write of the adverts is tried once here even inside its backoff: it is the last
+    /// chance.
+    async fn flush_pending(&mut self, storage: &mut S) -> Result<(), SaveFailed> {
+        let mut mask = self.take_dirty();
+        if self.h().blobs.request_flush(true) {
+            mask |= SaveMask::BLOBS;
+        }
+        if mask.is_empty() {
+            return Ok(());
+        }
+        self.save(mask, storage).await
+    }
+
     async fn prime_storage(&mut self, storage: &mut S) {
         self.refresh_contacts_room(storage).await;
     }
@@ -1983,7 +2024,8 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> Persist<S> for Compa
     /// Reads the stored advert the pending share/export needs and hands it to the handler; the
     /// command completes on the next step. A missing file is "no advert", not an error.
     async fn load_blob(&mut self, key: BlobKey, storage: &mut S) -> Result<(), StoreError> {
-        let found = blobs::get(storage, &key).await;
+        // The records not yet in the file are newer than it: a reader must see them.
+        let found = blobs::get(storage, &key, self.h().blobs.dirty()).await;
         let io = &mut self.h().blob_io;
         match &found {
             Ok(rec) => io.finish_read(&key, rec.as_ref()),

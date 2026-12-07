@@ -36,7 +36,7 @@ use meshcore::txt::{
     TXT_TYPE_CLI_COMMAND, TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, TXT_TYPE_SIGNED_PLAIN,
 };
 
-use super::blobs::{BlobIo, PutQueue};
+use super::blobs::{AdvBlobs, BlobIo};
 #[cfg(feature = "crypto-v2")]
 use super::crypto_pol::{CryptoPolTable, LastTs};
 use super::dmg::DmgTarget;
@@ -376,8 +376,9 @@ pub struct CompanionHandler {
     pub(crate) sync_pending: bool,
     acks: [AckEntry; ACK_TABLE_SIZE],
     pub(crate) advert_paths: [AdvertPathEntry; ADVERT_PATH_TABLE_SIZE],
-    /// `adv_blobs` puts waiting for [`SaveMask::BLOBS`](crate::effects::SaveMask::BLOBS) .
-    pub(crate) blob_puts: PutQueue,
+    /// `adv_blobs`: puts waiting for [`SaveMask::BLOBS`](crate::effects::SaveMask::BLOBS) and
+    /// the records changed since the file was last written.
+    pub(crate) blobs: AdvBlobs,
     /// The pending share/export and the advert read for it.
     pub(crate) blob_io: BlobIo,
     /// Wall-clock seconds at the start of the current step (the timestamp of a blob put).
@@ -506,7 +507,7 @@ impl CompanionHandler {
             sync_pending: false,
             acks: [AckEntry::EMPTY; ACK_TABLE_SIZE],
             advert_paths: [AdvertPathEntry::EMPTY; ADVERT_PATH_TABLE_SIZE],
-            blob_puts: PutQueue::new(),
+            blobs: AdvBlobs::new(),
             blob_io: BlobIo::new(),
             now_secs: 0,
             // All zero; the role's boot makes it forward-only (companion) and sets the epoch.
@@ -1653,10 +1654,11 @@ impl ChatHandler for CompanionHandler {
         self.blob_io.serve(key, dest)
     }
 
-    /// Queues the advert for the next [`SaveMask::BLOBS`](crate::effects::SaveMask::BLOBS) write (`putBlobByKey`), stamped now.
+    /// Queues the advert for the next [`SaveMask::BLOBS`](crate::effects::SaveMask::BLOBS) save
+    /// (`putBlobByKey`), stamped now. The file is written later, in a batch.
     fn put_blob_by_key(&mut self, key: &[u8], src: &[u8]) -> bool {
-        let now = self.now_secs;
-        self.blob_puts.push(key, src, now)
+        let (secs, ms) = (self.now_secs, self.now_ms);
+        self.blobs.push(key, src, secs, ms)
     }
 
     /// Sends a contact the envelope its policy names (`legacy`: V1).

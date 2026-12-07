@@ -276,6 +276,20 @@ pub trait Persist<S: Storage> {
     /// [`SaveFailed`] if any store could not be written.
     async fn save(&mut self, mask: SaveMask, storage: &mut S) -> Result<(), SaveFailed>;
 
+    /// Writes now everything the role holds back for later (lazy writes, batched files). The
+    /// platform calls it once, right before it halts (reboot, bootloader, power-off), so a halt
+    /// it asked for itself (the UI's power-off, a phone's DFU request) loses nothing a halt the
+    /// role asked for would not. Never after a factory reset ([`Driver::is_formatted`]).
+    /// Roles that hold nothing back keep the default.
+    ///
+    /// # Errors
+    ///
+    /// [`SaveFailed`] if a store could not be written.
+    async fn flush_pending(&mut self, storage: &mut S) -> Result<(), SaveFailed> {
+        let _ = storage;
+        Ok(())
+    }
+
     /// Measures the free space the role's files need to be rewritten (once at boot; roles
     /// refresh it themselves after a save). Roles without a limit keep the default.
     async fn prime_storage(&mut self, storage: &mut S) {
@@ -437,6 +451,11 @@ impl<Ro: Role> Driver<Ro> {
             cal_armed: false,
             cal_last_tx: 0,
         }
+    }
+
+    /// The volume was erased (a factory reset): nothing may be written to it any more.
+    pub fn is_formatted(&self) -> bool {
+        self.formatted
     }
 
     /// The role.
