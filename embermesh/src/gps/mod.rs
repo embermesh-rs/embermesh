@@ -79,6 +79,17 @@ pub trait GpsLink {
     fn request_fresh_fix(&self);
     /// The duty interval in force, seconds (0 = always on).
     fn poll_interval_s(&self) -> u32;
+    /// Starts one acquisition (`gps once`): switches a receiver that is off on until its next
+    /// fix or the end of the window, wakes one in standby. False if it cannot.
+    fn start_once(&self) -> bool {
+        false
+    }
+    /// Sets the first-fix window, seconds, 0 = no limit.
+    fn set_first_fix_timeout_s(&self, _sec: u32) {}
+    /// The fix statistics for `gps fix_stats`.
+    fn fix_stats(&self) -> crate::cli::GpsFixStats {
+        crate::cli::GpsFixStats::default()
+    }
     /// Applies a duty interval live (the caller has clamped it).
     fn set_poll_interval_s(&self, sec: u32);
     /// Sets the longest standby that keeps the module's state; a longer one is a full power-off.
@@ -211,6 +222,20 @@ macro_rules! gps_cli_host {
             if let Some(g) = self.sys.board.gps() {
                 g.request_fresh_fix();
             }
+        }
+        fn gps_start_once(&mut self) -> bool {
+            self.sys.board.gps().is_some_and(|g| g.start_once())
+        }
+        fn gps_set_first_fix_timeout_sec(&mut self, sec: u32) {
+            if let Some(g) = self.sys.board.gps() {
+                g.set_first_fix_timeout_s(sec);
+            }
+        }
+        fn gps_fix_stats(&self) -> $crate::cli::GpsFixStats {
+            self.sys
+                .board
+                .gps()
+                .map_or_else(Default::default, |g| g.fix_stats())
         }
         fn gps_format_diagnostics(&mut self, out: &mut dyn ::core::fmt::Write, _cap: usize) {
             let now = ::meshcore::time::MillisClock::millis(self.sys.env.ms);

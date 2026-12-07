@@ -260,6 +260,20 @@ pub struct GpsInfo {
     pub position_ndeg: Option<(i64, i64)>,
 }
 
+/// What `gps fix_stats` reports: how long fixes take and how many windows in a row did or did
+/// not end in one (upstream `LocationProvider::FixStats`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpsFixStats {
+    /// Time to first fix of the last window that got one, milliseconds.
+    pub last_ttff_ms: u32,
+    /// The longest time to first fix since boot, milliseconds; 0 until there has been a fix.
+    pub max_ttff_ms: u32,
+    /// Consecutive windows that ended in a fix.
+    pub consecutive_fixes: u32,
+    /// Consecutive windows that ended without one.
+    pub consecutive_misses: u32,
+}
+
 /// Characters of the WPA2 key of the ESP32-S3 OTA hotspot (`ota.ap password`).
 pub const OTA_AP_KEY_LEN: usize = 16;
 
@@ -680,12 +694,25 @@ pub trait CliHost {
         (0.0, 0.0)
     }
     /// The board's GPIO word (`io` on a sensor, `MainBoard::getGpio`); 0 where there is none.
-    /// Writes are not supported.
     fn gpio(&mut self) -> u32 {
         0
     }
+    /// Writes the board's GPIO word (`io <hex>`, `MainBoard::setGpio`); ignored where there is
+    /// none.
+    fn set_gpio(&mut self, _v: u32) {}
     /// Wakes the GPS or extends its window (`gps sync`).
     fn gps_request_fresh_fix(&mut self) {}
+    /// Starts one acquisition, switching the GPS on if it is off (`gps once`); false when this
+    /// board's GPS cannot.
+    fn gps_start_once(&mut self) -> bool {
+        false
+    }
+    /// Applies the first-fix (cold start) window live, seconds, 0 = no limit (`gps firstfix`).
+    fn gps_set_first_fix_timeout_sec(&mut self, _sec: u32) {}
+    /// The fix statistics (`gps fix_stats`).
+    fn gps_fix_stats(&self) -> GpsFixStats {
+        GpsFixStats::default()
+    }
     /// Receiver liveness after `req:<n> ` (`gps diag`), within `cap` bytes.
     fn gps_format_diagnostics(&mut self, _out: &mut dyn fmt::Write, _cap: usize) {}
     /// The module-configuration report after `> ` (`get gps diag`), within `cap` bytes.

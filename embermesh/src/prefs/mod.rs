@@ -229,6 +229,15 @@ pub struct NodePrefs {
     pub gps_enabled: u8,
     pub gps_enabled_set: u8,
     pub gps_interval: u32,
+    /// `gps.period` (MeshCore 1.19 `gps period`), seconds as set, 0 = continuous. Only meaningful
+    /// while [`gps_period_set`](Self::gps_period_set) is non-zero: otherwise the period is
+    /// [`gps_interval`](Self::gps_interval), which is what drives the receiver (the period
+    /// clamped). Read it with [`gps_period_secs`](Self::gps_period_secs), set it with
+    /// [`set_gps_period`](Self::set_gps_period). Saved as `gps.period` only while it is set, so a
+    /// file that never set a period the interval cannot hold is ZephCore's byte for byte.
+    pub gps_period: u32,
+    /// `gps_period` holds a period that is not `gps_interval`.
+    pub gps_period_set: u8,
     pub gps_standby_max: u32,
     pub advert_loc_policy: u8,
     pub discovery_mod_timestamp: u32,
@@ -393,6 +402,12 @@ fn sane_enum(v: u8, max: u8) -> u8 {
     if v <= max { v } else { 0 }
 }
 
+/// The `gps_period` a loader starts from: still this afterwards means the file had no `gps.period`.
+pub(crate) const GPS_PERIOD_NOT_IN_FILE: u32 = u32::MAX;
+
+/// `BLE_NAME_PREFIX`: what the Bluetooth name starts with when no `ble.name` is set.
+pub const BLE_NAME_PREFIX: &str = "MeshCore-";
+
 /// `clampGpsInterval`: 0 = always on, else 10 s to one week.
 pub fn clamp_gps_interval(sec: u32) -> u32 {
     if sec == 0 {
@@ -455,6 +470,8 @@ impl NodePrefs {
         gps_enabled: 0,
         gps_enabled_set: 0,
         gps_interval: 0,
+        gps_period: 0,
+        gps_period_set: 0,
         gps_standby_max: 0,
         advert_loc_policy: 0,
         discovery_mod_timestamp: 0,
@@ -555,6 +572,8 @@ impl NodePrefs {
             gps_enabled: 0,
             gps_enabled_set: 0,
             gps_interval: 300,
+            gps_period: 0,
+            gps_period_set: 0,
             gps_standby_max: GPS_STANDBY_MAX_DEFAULT_SEC,
             advert_loc_policy: ADVERT_LOC_NONE,
             discovery_mod_timestamp: 0,
@@ -617,6 +636,37 @@ impl NodePrefs {
         set_cstr(&mut p.guest_password, build.guest_password);
         set_cstr(&mut p.bridge_secret, BRIDGE_DEFAULT_SECRET);
         p
+    }
+
+    /// The GPS period in seconds, 0 = continuous.
+    pub fn gps_period_secs(&self) -> u32 {
+        if self.gps_period_set == 0 {
+            self.gps_interval
+        } else {
+            self.gps_period
+        }
+    }
+
+    /// Sets the GPS period as `gps period` does: `gps_interval`, which the receiver runs with, is
+    /// it clamped (0 = continuous, else 10 s to a week); `gps_period` keeps it only if clamping
+    /// changed it.
+    pub fn set_gps_period(&mut self, secs: u32) {
+        self.gps_interval = clamp_gps_interval(secs);
+        let differs = self.gps_interval != secs;
+        self.gps_period = if differs { secs } else { 0 };
+        self.gps_period_set = u8::from(differs);
+    }
+
+    /// After a `prefs.json` load that started from [`GPS_PERIOD_NOT_IN_FILE`]: a `gps.period` in
+    /// the file runs the receiver (MeshCore 1.19's file); without one it is `gps.int`
+    /// (ZephCore's).
+    pub(crate) fn settle_gps_period(&mut self) {
+        if self.gps_period == GPS_PERIOD_NOT_IN_FILE {
+            self.gps_period = 0;
+            self.gps_period_set = 0;
+        } else {
+            self.set_gps_period(self.gps_period);
+        }
     }
 
     /// Companion defaults (`main_companion.cpp`: `initNodePrefs` plus the Kconfig GPS duty).

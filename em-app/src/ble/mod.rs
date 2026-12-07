@@ -36,7 +36,7 @@ use crate::signals::MESH;
 /// Longest advertised name in bytes (ZephCore `DEVICE_NAME_MAX` 29 minus the NUL).
 pub const DEVICE_NAME_MAX: usize = 28;
 /// Prefix the MeshCore apps filter on.
-pub const NAME_PREFIX: &str = "MeshCore-";
+pub const NAME_PREFIX: &str = embermesh::prefs::BLE_NAME_PREFIX;
 /// The name when the node name is empty.
 const FALLBACK_NAME: &str = "MeshCore";
 /// The static passkey when the prefs hold none (upstream `BLE_PIN_CODE`, ZephCore's default).
@@ -341,12 +341,21 @@ impl DeviceName {
     /// terminating NUL). The prefix and name are cut at [`DEVICE_NAME_MAX`] bytes first, then
     /// sanitised, as ZephCore does; an empty node name gives plain `"MeshCore"`.
     pub fn new(node_name: &[u8]) -> Self {
-        let mut raw = [0u8; DEVICE_NAME_MAX];
-        let parts: [&[u8]; 2] = if node_name.is_empty() {
-            [FALLBACK_NAME.as_bytes(), &[]]
+        if node_name.is_empty() {
+            Self::from_parts([FALLBACK_NAME.as_bytes(), &[]])
         } else {
-            [NAME_PREFIX.as_bytes(), node_name]
-        };
+            Self::from_parts([NAME_PREFIX.as_bytes(), node_name])
+        }
+    }
+
+    /// The advertised name for a `ble.name` the user set: used as given, with no prefix, cut and
+    /// sanitised like [`new`](Self::new).
+    pub fn custom(ble_name: &[u8]) -> Self {
+        Self::from_parts([ble_name, &[]])
+    }
+
+    fn from_parts(parts: [&[u8]; 2]) -> Self {
+        let mut raw = [0u8; DEVICE_NAME_MAX];
         let mut raw_len = 0;
         for (slot, &b) in raw.iter_mut().zip(parts.iter().flat_map(|p| p.iter())) {
             *slot = b;
@@ -964,8 +973,8 @@ impl fmt::Debug for BleParams {
     }
 }
 
-/// Derives [`BleParams`] from the prefs: PIN 0 means 123456; name `"MeshCore-"` + node name with
-/// `:` and `;` replaced by `-` and non-ASCII dropped.
+/// Derives [`BleParams`] from the prefs: PIN 0 means 123456; the name is `ble.name` as set, else
+/// `"MeshCore-"` + node name, with `:` and `;` replaced by `-` and non-ASCII dropped.
 ///
 /// A PIN that is not six digits (see [`pin_is_valid`]) cannot be a passkey (a short one would be
 /// trivially guessable); it also gives 123456, as ZephCore's default.
@@ -976,9 +985,16 @@ pub fn ble_params(prefs: &NodePrefs) -> BleParams {
     };
     let node = &prefs.node_name;
     let end = node.iter().position(|&b| b == 0).unwrap_or(node.len());
+    let custom = &prefs.ble_name;
+    let custom_end = custom.iter().position(|&b| b == 0).unwrap_or(custom.len());
     BleParams {
         passkey,
-        name: DeviceName::new(&node[..end]),
+        // `ble.name` wins, with no prefix (MeshCore 1.19).
+        name: if custom_end > 0 {
+            DeviceName::custom(&custom[..custom_end])
+        } else {
+            DeviceName::new(&node[..end])
+        },
     }
 }
 
@@ -1504,6 +1520,20 @@ mod tests {
         assert_eq!(p.passkey, 123_456);
         assert_eq!(p.name.as_str(), "MeshCore-Node");
         assert_eq!(ble_params(&prefs(b"", 0)).name.as_str(), "MeshCore");
+    }
+
+    #[test]
+    fn a_custom_ble_name_is_advertised_without_the_prefix() {
+        let mut p = prefs(b"Node", 0);
+        p.ble_name[..8].copy_from_slice(b"My:Radio");
+        assert_eq!(ble_params(&p).name.as_str(), "My-Radio");
+        assert_eq!(DeviceName::custom(b"x").as_str(), "x");
+        // Longer than the advertised name: cut, as the default name is.
+        let long = DeviceName::custom(&[b'a'; 31]);
+        assert_eq!(long.as_bytes().len(), DEVICE_NAME_MAX);
+        // Cleared: back to the prefix and the node name.
+        p.ble_name = [0; 32];
+        assert_eq!(ble_params(&p).name.as_str(), "MeshCore-Node");
     }
 
     #[test]

@@ -1675,14 +1675,21 @@ fn find_telem_value_scans_by_channel_and_type() {
 fn console_commands_follow_the_upstream_sensor_front_end() {
     let (mut w, _) = world_with_client();
     assert!(console(&mut w, 0, "get role").contains("sensor"));
-    // `io` reads the GPIO word in hex; writes are not passed to the board.
+    // `io` reads the GPIO word in hex; `io <hex>` and `io s|r|t <hex>` write it.
     w.nodes[0].board.gpio = 0x1f;
     assert!(console(&mut w, 0, "io").contains("-> 1f"));
-    let out = console(&mut w, 0, "io 5");
-    assert!(out.contains("-> 1f"), "{out:?}");
-    let out = console(&mut w, 0, "io s 80");
-    assert!(out.contains("-> 1f"), "{out:?}");
     assert_eq!(w.nodes[0].board.gpio_writes, 0);
+    let out = console(&mut w, 0, "io 5");
+    assert!(out.contains("-> 5"), "{out:?}");
+    let out = console(&mut w, 0, "io s 80");
+    assert!(out.contains("-> 85"), "{out:?}");
+    assert_eq!(w.nodes[0].board.gpio_writes, 2);
+    // Bad hex writes nothing; `iox` is not `io`.
+    let out = console(&mut w, 0, "io zz");
+    assert!(out.contains("Err - bad params"), "{out:?}");
+    let out = console(&mut w, 0, "iox");
+    assert!(out.contains("Unknown command"), "{out:?}");
+    assert_eq!(w.nodes[0].board.gpio_writes, 2);
     // There is no example "magic" command.
     let out = console(&mut w, 0, "magic");
     assert!(!out.contains("Magic"), "{out:?}");

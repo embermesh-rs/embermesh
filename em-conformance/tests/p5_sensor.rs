@@ -449,27 +449,6 @@ const ALLOW: &[Allow] = &[
     Allow {
         case: "sensor/cli-local",
         kind: "cli",
-        what: "io 5",
-        why: "`io` reads Board::gpio, writes ignored",
-        check: io_ignored,
-    },
-    Allow {
-        case: "sensor/cli-local",
-        kind: "cli",
-        what: "io s 2",
-        why: "`io` reads Board::gpio, writes ignored",
-        check: io_ignored,
-    },
-    Allow {
-        case: "sensor/cli-local",
-        kind: "cli",
-        what: "io",
-        why: "`io` reads Board::gpio, writes ignored",
-        check: io_ignored,
-    },
-    Allow {
-        case: "sensor/cli-local",
-        kind: "cli",
         what: "magic",
         why: "no `magic` custom command",
         check: no_magic,
@@ -832,13 +811,6 @@ fn float_format(_c: &Case, d: &Diff) -> Result<(), String> {
         && r.split('.').nth(1).is_some_and(|x| x.len() == 6))
     .then_some(())
     .ok_or_else(|| format!("{o:?} / {r:?}"))
-}
-fn io_ignored(_c: &Case, d: &Diff) -> Result<(), String> {
-    let (o, r) = sole(d);
-    // The oracle echoes the GPIO word it holds; Rust's board (gpio 0) ignores writes.
-    (r == "0" && o != "0" && u32::from_str_radix(o, 16).is_ok())
-        .then_some(())
-        .ok_or_else(|| format!("{o:?} / {r:?}"))
 }
 fn no_magic(_c: &Case, d: &Diff) -> Result<(), String> {
     let (o, r) = sole(d);

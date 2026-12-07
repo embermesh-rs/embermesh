@@ -60,8 +60,10 @@ commands. Guests get login and telemetry only.
 On a companion, a contact with the remote-CLI permission reaches only these commands (the set
 upstream's companion has): `get`/`set radio`, `freq`, `af`, `dutycycle`, `int.thresh`, `cad`,
 `radio.rxgain`, `tx`, `rxdelay`, `txdelay`, `direct.txdelay`, `agc.reset.interval`,
-`path.hash.mode`, `multi.acks`, `name`, `tz.offset`; `reboot`, `poweroff`, `shutdown`, `board`,
-`ver`, and **(EM)** the [find me](#find-me) commands. Anything else replies `Unknown command`. (Upstream's list also names `set pin` and the
+`path.hash.mode`, `multi.acks`, `name`, `tz.offset`, `ble.name`, `adc.multiplier`, `buzzer` (boards
+with one; `target` and `full` excepted), the [`gps`](#gps) commands except `gps setloc` and
+`gps advert`; `reboot`, `poweroff`, `shutdown`, `board`, `ver`, and **(EM)** the
+[find me](#find-me) commands. Anything else replies `Unknown command`. (Upstream's list also names `set pin` and the
 `wifi.*` commands. EmberMesh passes them through, but it does not implement them, so they reply
 `unknown config: ...`. Change the BLE PIN from the app.)
 
@@ -105,7 +107,7 @@ upstream's companion has): `get`/`set radio`, `freq`, `af`, `dutycycle`, `int.th
 | `setperm <pubkey hex> <perms dec>` | Same, Arduino format |
 | `get acl` | **Local only.** Repeater, room server, sensor. `ACL:` then one `<perms hex> <pubkey hex>` line per entry. Guest entries (permissions 0) are skipped |
 | `room.post <message>` | Room server. Post as the server: `OK`, or `Err - empty message` |
-| `io` | Sensor. Replies the board's GPIO word in hex. **(EM: read only; ZephCore and upstream also write)** |
+| `io`, `io <hex>`, `io r\|s\|t <hex>` | Sensor. Reads the board's GPIO word in hex, or writes it, or resets, sets or toggles the given bits, and replies the word read back. Whole word only: `iox` is not `io`. Unreadable hex: `Err - bad params`. **(EM: no board here has GPIO; it reads 0 and ignores writes)** |
 
 ## Radio
 
@@ -297,7 +299,7 @@ Repeater, room server and sensor roles with a region table.
 | `get ro.password`, `set ro.password <pw>`, `set ro.password` | Read-only password (repeater and sensor logins get the read-only role; the room server keeps it unused). `> <pw>`; `OK`. With no value it is cleared (read-only logins off). A non-empty one equal to the admin or guest password replies `Error, must differ from admin and guest passwords` |
 | `get owner.info`, `set owner.info <text>` | Use `\|` for a newline |
 | `get allow.read.only`, `set allow.read.only <on\|off>` | Room server only |
-| `get tz.offset`, `set tz.offset <-12..14>` | Display time zone in hours, in quarter hours (`5.75`). Display only; the clock stays UTC |
+| `get tz.offset`, `set tz.offset <-12..14>` | Display time zone in hours. Companion: any number in range, `OK`, else `Error, must be from -12 to +14`; shown as set (`> 5.3`, `> 5.75`). Other roles: whole quarter hours (`5.75`), `OK - tz.offset=5.75`. Display only; the clock stays UTC |
 | `get bootloader.ver` | The bootloader's version, or `> unknown` |
 | `get ota.ap`, `set ota.ap <open\|password>` | **(EM)** ESP32-S3 repeater and room server with the hotspot only; elsewhere, also on the `repeater_uplink` and `room_server_uplink` images (no hotspot), `??: ota.ap` and `unknown config: ota.ap ...`. Whether the OTA hotspot is open (default) or WPA2 with a new key for each `start ota`, shown in its reply. `> open` or `> password`; `OK - ota.ap=<value>`; any other value: `Error: must be open or password`. See [ota.md](ota.md#protect-the-hotspot) |
 
@@ -309,7 +311,7 @@ Repeater, room server and sensor roles with a region table.
 | `get pwrmgt.source` | `> external` or `> battery` |
 | `get pwrmgt.bootmv` | `> <mV> mV` |
 | `get pwrmgt.bootreason` | `> Reset: <cause>; Shutdown: <reason>`. A release panic shows as `SOFTWARE (panic: fault)`; the MPSL assert, SDC fault, bond erase and entropy failure have their own labels **(EM)** |
-| `get adc.multiplier`, `set adc.multiplier <0\|100-30000>` | Battery ADC multiplier. `0` uses the board default |
+| `get adc.multiplier`, `set adc.multiplier <0\|100-30000>` | Battery ADC multiplier. `0` uses the board default. **Companion** (MeshCore 1.19): `> <x.xxx>`, `set adc.multiplier <0-10>` replies `OK - multiplier set to <x.xxx>`, `OK - using default board multiplier`, `Error, must be from 0 to 10` or `Error: unsupported` |
 | `set adc.multiplier target <mV>` | Calibrate against a voltage you measured, 3000-4400 mV |
 | `set adc.multiplier full` | Calibrate against the 100% point on a full charge |
 
@@ -332,17 +334,20 @@ writes no log file)**
 ## GPS
 
 On boards with a GPS (Heltec T1, LilyGo T-Echo). Without one: `Error, gps provider not found` and
-similar. The replies are MeshCore 1.18's, as in ZephCore 1.18.3. **(EM: `gps once`, `gps firstfix`
-and `gps fix_stats` are not there)**
+similar. The replies are MeshCore 1.19's. **(EM: the GPS guard (`gps guard`, `gps fence`) is not
+there; see [differences.md](differences.md) for what the receiver driver approximates)**
 
 | Command | Reply or effect |
 |---|---|
 | `gps` | `> on, <active\|waiting\|inactive>, <n> sats <age> ago\|no fix, periodic (<s>s)\|continuous`, or `> off, <mode>` |
 | `gps fix` | `> Fix (<n> sat): <lat>, <lon>` for a live fix, `> Fix <age> ago (<n> sat)[, acq <t>]: <lat>, <lon>`, or `> No fix[, acq <t>]` |
-| `gps period`, `gps period <n>[s\|m\|h\|d]` | The duty interval of `set gps duty`: `> <s>` or `> 0 (continuous)`. Setting it also turns the GPS on; `Error, invalid gps period` |
+| `gps once`, `gps once -s` | One acquisition, whatever the GPS was doing: `OK - turning on and acquiring`, `OK - waking gps`, `OK - gps already on`, or `Error, gps once not supported` |
+| `gps period`, `gps period <n>[s\|m\|h\|d]` | Seconds between fixes (a pref of its own, `gps.period`; `set gps duty` sets the same interval): `> <s>` or `> 0 (continuous)`. Setting it also turns the GPS on; `Error, invalid gps period` |
+| `gps firstfix`, `gps firstfix <n>[s\|m\|h\|d]` | How long a cold start may search (at most a day): `> <s>`, `> 0 (no limit)`; `OK`, `Error, invalid first fix timeout`. Saved |
+| `gps fix_stats` | `> ttf:<last>/<longest> ok:<n> miss:<n>`: times to first fix (`-/-` before the first) and the windows in a row with and without a fix |
 | `get gps` | `> on state=<..> sats=<n> fix=<n>s ago lat=<..> lon=<..>`, `> off`, `> not found` |
 | `gps on`, `gps off` | Switch the receiver. Saved. `OK`, or `Error, gps toggle not found` |
-| `gps sync` | Take a fresh fix now. `OK`, `Error, gps is off` |
+| `gps sync` | Take a fresh fix now if the GPS is on. `OK`, also with the GPS off |
 | `gps setloc` | Store the last fix as the node position. `OK` |
 | `gps advert [none\|share\|prefs]`, `get advert.loc`, `set advert.loc <none\|share\|prefs>` | What position adverts carry. `OK`, `Error, invalid policy` |
 | `gps diag`, `get gps diag`, `set gps diag <0\|1\|on\|off>` | Receiver diagnostics. `set` is not saved |
@@ -358,7 +363,9 @@ and `gps fix_stats` are not there)**
 | `get leds.radio`, `set leds.radio <tx\|rx\|all\|off>` | Radio activity LED. Adds `(no radio LED on this board)` where it does not exist |
 | `get leds.hb`, `set leds.hb <all\|hb\|unread\|off>` | Heartbeat LED. Adds `(no heartbeat LED on this board)` |
 | `get leds.brightness`, `set leds.brightness <0-100>` | Percent; `%` accepted |
-| `get buzzer`, `set buzzer <0\|1\|2\|3\|off\|on\|vibrate\|sound>` | On boards with a buzzer. Modes 2 and 3 need a vibration motor; the T1 has none: `Error: no vibration motor on this board - use 0 or 1` |
+| `get buzzer`, `set buzzer <on\|off>` | On boards with a buzzer. Companion (MeshCore 1.19): `> on`, `> off`; `OK`, `Error: state must be on or off` |
+| `get buzzer mode`, `set buzzer <0\|1\|2\|3\|vibrate\|sound\|default>` | **(EM)** Four modes: 0 silent, 1 sound and vibration, 2 vibration, 3 sound; `> <n> (<name>)`. Modes 2 and 3 need a vibration motor; the T1 has none: `Error: no vibration motor on this board - use 0 or 1` |
+| `get ble.name`, `set ble.name [<name>]` | Companion. The Bluetooth name: `> <name>`, or `> MeshCore-<node name>` when none is set. `set` replies `> BLE name is now <name> (reboot to apply)`; with no name `> BLE name reset to MeshCore-<node name> (reboot to apply)`; `Error, bad chars` for `[ ] \\ : , ? *`. Advertised as set, with no prefix |
 | `get display.rotate`, `set display.rotate <0\|1>` | Panel rotation, applied live. `Error: no display` and `Error: this panel cannot rotate` where it does not apply |
 | `get input.rotate`, `set input.rotate <0\|1>` | Swap button/joystick axes |
 
