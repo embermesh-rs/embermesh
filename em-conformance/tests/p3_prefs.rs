@@ -22,6 +22,11 @@ const ALLOW: &[(&str, &str)] = &[
         "prefs/load/room/srv-backoff",
         "integer loads use 32-bit `long` atol (ARM); the host oracle's 64-bit atol loads u32 4294967295",
     ),
+    (
+        "prefs/load/companion/tz-bad",
+        "a tz_offset in range loads as written (0.3), as MeshCore 1.19; ZephCore rounds it to the \
+         quarter hour (0.25). docs/differences.md, companion `set tz.offset`",
+    ),
 ];
 
 /// Integer tokens of an input text.
@@ -134,8 +139,10 @@ fn prefs_vectors() {
     assert!(fails.is_empty(), "{} prefs divergences", fails.len());
 }
 
-/// Re-proves each allow-list reason from the data: the input holds an integer above `i32::MAX`
-/// (where a 32-bit and a 64-bit `long` atol differ) and the oracle text carries it unsaturated.
+/// Re-proves each allow-list reason from the data. For the `atol` entries: the input holds an
+/// integer above `i32::MAX` (where a 32-bit and a 64-bit `long` atol differ) and the oracle text
+/// carries it unsaturated. For the time zone entry: the input holds an offset that is not a
+/// whole quarter hour and the oracle text has it rounded.
 #[test]
 fn allow_list_rationales_hold() {
     let doc = load("prefs.json");
@@ -147,6 +154,12 @@ fn allow_list_rationales_hold() {
             .find(|c| c["id"] == *id)
             .unwrap();
         let input = String::from_utf8(unhex(c["input"]["text"].as_str().unwrap())).unwrap();
+        if *id == "prefs/load/companion/tz-bad" {
+            let out = String::from_utf8(unhex(c["expect"]["text"].as_str().unwrap())).unwrap();
+            assert!(input.contains("comp:{tz_offset:0.3}"), "{id}: input");
+            assert!(out.contains("tz_offset:0.2500"), "{id}: oracle rounds");
+            continue;
+        }
         let big: Vec<i128> = int_tokens(&input)
             .into_iter()
             .filter(|&n| n > i128::from(i32::MAX))

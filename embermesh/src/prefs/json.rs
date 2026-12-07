@@ -981,11 +981,23 @@ mod tests {
         let mut q = companion_defaults();
         load_companion(&mut q, "{comp:{tz_offset:5.5000}}").unwrap();
         assert_eq!(q.tz_offset, 5.5);
-        // Out of range and non-quarter values are sanitised.
+        // Out of range and NaN values become 0. A value that is not a whole quarter hour is
+        // kept as MeshCore 1.19 keeps it (ZephCore rounds it); the clock rounds it.
         load_companion(&mut q, "{comp:{tz_offset:20}}").unwrap();
         assert_eq!(q.tz_offset, 0.0);
+        load_companion(&mut q, "{comp:{tz_offset:-12.5}}").unwrap();
+        assert_eq!(q.tz_offset, 0.0);
         load_companion(&mut q, "{comp:{tz_offset:1.1}}").unwrap();
-        assert_eq!(q.tz_offset, 1.0);
+        assert_eq!(q.tz_offset, 1.1);
+        assert_eq!(crate::prefs::tz_offset_minutes(q.tz_offset), 60);
+        q.tz_offset = f32::NAN;
+        q.sanitize(&crate::prefs::BuildDefaults::default());
+        assert_eq!(q.tz_offset, 0.0);
+        // `set tz.offset 5.3` on the companion survives a save and a load.
+        p.tz_offset = 5.3;
+        let mut q = companion_defaults();
+        load_companion(&mut q, &companion_text(&p)).unwrap();
+        assert_eq!(q.tz_offset, 5.3);
     }
 
     #[test]

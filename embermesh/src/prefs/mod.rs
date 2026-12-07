@@ -876,7 +876,11 @@ impl NodePrefs {
         if !(CAD_OFFSET_MIN..=CAD_OFFSET_MAX).contains(&self.cad_offset) {
             self.cad_offset = 0;
         }
-        self.tz_offset = tz_offset_sanitize(self.tz_offset);
+        // Only the range: a value set from the companion (`5.3`) is kept as given, and the
+        // clock rounds it to the quarter hour (`tz_offset_minutes`).
+        if self.tz_offset.is_nan() || !(-12.0..=14.0).contains(&self.tz_offset) {
+            self.tz_offset = 0.0;
+        }
         if self.probe_interval != 0 && self.probe_interval < 10 {
             self.probe_interval = 10;
         }

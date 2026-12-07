@@ -237,8 +237,10 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
   - The GPS guard (`gps guard`, `gps fence`, `gps ref`) is not ported.
 - The companion's `set tz.offset <f>` takes any number from -12 to 14 and replies `OK`, as
   MeshCore 1.19 does (ZephCore refuses what is not a whole quarter hour). The value is kept as
-  given for `get tz.offset` (`> 5.3`, `> 5.75`), the clock uses the nearest quarter hour, and the
-  prefs file rounds it to a quarter hour as before, so `5.3` reads back `5.25` after a reboot.
+  given for `get tz.offset` (`> 5.3`, `> 5.75`), also after a reboot (the prefs file is read
+  back as written, as MeshCore 1.19; ZephCore rounds it to a quarter hour when it loads), and the
+  clock uses the nearest quarter hour. A value outside -12 to 14 (or not a number) in the file
+  loads as 0.
   Text that is not a number sets 0, as upstream's `atof` does. `default` is still accepted.
 - The companion's `get/set buzzer` has MeshCore 1.19's replies (`> on`, `> off`, `OK`,
   `Error: state must be on or off`). The ZephCore modes stay: `set buzzer 0|1|2|3|vibrate|sound|
