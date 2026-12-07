@@ -109,6 +109,7 @@ export interface BootInfo {
   version: string;
   model: string;
   boardId: string;
+  softdevice?: string | null;
 }
 
 export interface OtafixPinned {
@@ -408,6 +409,10 @@ fn boot_info_to_js(i: &BootInfo) -> Object {
     set(&o, "version", i.version.as_str());
     set(&o, "model", i.model.as_str());
     set(&o, "boardId", i.board_id.as_str());
+    match &i.softdevice {
+        Some(sd) => set(&o, "softdevice", sd.as_str()),
+        None => set(&o, "softdevice", JsValue::NULL),
+    }
     o
 }
 
@@ -423,6 +428,7 @@ pub fn check_boot_info_js(
         version: get_string(info, "version")?,
         model: get_string(info, "model")?,
         board_id: get_string(info, "boardId")?,
+        softdevice: None,
     };
     Ok(if check_boot_info(&info, layout.board)? {
         "match"
@@ -869,6 +875,7 @@ mod tests {
             version: "UF2 Bootloader 0.6.1".into(),
             model: "m".into(),
             board_id: "stock".into(),
+            softdevice: None,
         };
         for b in em_flashrules::BOARDS
             .iter()

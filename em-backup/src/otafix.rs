@@ -9,6 +9,14 @@
 //! `E_OTAFIX_BOARD`, `E_OTAFIX_VERSION`, `E_OTAFIX_NOT_NEWER`, `E_OTAFIX_SD`,
 //! `E_OTAFIX_NOT_APPLIED`; an unknown or non-nRF52840 board is `E_LAYOUT`.
 //!
+//! The SoftDevice installed on the node. The OTAFIX updaters are `_nosd` (bootloader only), so
+//! the SoftDevice already on the board stays. When the bootloader's `INFO_UF2.TXT` prints a
+//! `SoftDevice:` line, the update is allowed only if it names the pinned SoftDevice
+//! (`S140 version 7.3.0` and `S140 7.3.0` are the same): a bootloader built for S140 7.3.0 on
+//! a board that holds S140 6.1.1 would not boot. A bootloader that prints no such line (the
+//! stock Heltec 0.9.0) leaves the SoftDevice unknown, and then only the app-base rule below
+//! applies.
+//!
 //! SoftDevice to app base (the first flash address above the SoftDevice, which is where the
 //! board's `app.bin` starts): S140 6.1.1 is 0x26000 (152 KiB; Nordic's S140 v6.1.1 release
 //! notes and the Adafruit nRF52 bootloader's `linker/nrf52840.ld`, `FLASH ORIGIN = 0x26000`
@@ -130,6 +138,20 @@ pub fn softdevice_app_base(softdevice: &str) -> Option<u32> {
     }
 }
 
+/// A SoftDevice name in one form for comparing: lower case, words separated by one space, the
+/// word `version` and a `v` before the number dropped (`S140 version 7.3.0` is `s140 7.3.0`).
+fn normalize_softdevice(s: &str) -> String {
+    let words: Vec<&str> = s
+        .split_whitespace()
+        .filter(|w| !w.eq_ignore_ascii_case("version"))
+        .map(|w| match w.strip_prefix(['v', 'V']) {
+            Some(r) if r.starts_with(|c: char| c.is_ascii_digit()) => r,
+            _ => w,
+        })
+        .collect();
+    words.join(" ").to_ascii_lowercase()
+}
+
 fn err(kind: ErrorKind, msg: impl Into<String>) -> Error {
     Error::new(kind, msg)
 }
@@ -177,7 +199,8 @@ fn check_pinned(p: &Pinned) -> Result<Version> {
 /// - [`ErrorKind::OtafixVersion`]: the installed version cannot be read and the Board-ID is not
 ///   a stock one.
 /// - [`ErrorKind::OtafixNotNewer`]: the installed version is equal to or newer than the pin.
-/// - [`ErrorKind::OtafixSd`]: the pinned SoftDevice's app base is not the board's.
+/// - [`ErrorKind::OtafixSd`]: the pinned SoftDevice's app base is not the board's, or the
+///   SoftDevice installed on the node (when the bootloader reports it) is not the pinned one.
 pub fn otafix_check(board: &str, info: &BootInfo, pinned: &Pinned) -> Result<OtafixPlan> {
     let l = layout(board)
         .filter(|l| l.chip == NRF52840)
@@ -247,6 +270,20 @@ pub fn otafix_check(board: &str, info: &BootInfo, pinned: &Pinned) -> Result<Ota
             ),
         ));
     }
+    if let Some(have) = info.softdevice.as_deref()
+        && normalize_softdevice(have) != normalize_softdevice(&pinned.softdevice)
+    {
+        return Err(err(
+            ErrorKind::OtafixSd,
+            format!(
+                "this board's SoftDevice ({}) doesn't match the {} build ({}); updating would \
+                 leave it unbootable",
+                clean_name(have),
+                clean_name(&pinned.name),
+                clean_name(&pinned.softdevice)
+            ),
+        ));
+    }
     Ok(OtafixPlan {
         stock,
         from: info.version.clone(),
@@ -291,6 +328,7 @@ pub fn otafix_after_check(info: &BootInfo, pinned: &Pinned) -> Result<()> {
 mod tests {
     use super::*;
     use crate::drive::parse_boot_info;
+    use alloc::string::ToString;
 
     const VER: &str = "0.9.2-OTAFIX2.3-BP1.4";
 
@@ -487,6 +525,62 @@ mod tests {
         }
         assert_eq!(softdevice_app_base("s140 v7.3.0"), Some(0x27000));
         assert_eq!(softdevice_app_base(" S140 6.1.1 "), Some(0x26000));
+    }
+
+    /// The real INFO_UF2.TXT of a stock XIAO with S140 7.3.0 (backup A81F).
+    const XIAO_730: &str = "UF2 Bootloader 0.6.1 lib/nrfx (v2.0.0) lib/tinyusb (0.10.1-293-gaf8e5a90) lib/uf2 (remotes/origin/configupdate-9-gadbb8c7)\nModel: Seeed XIAO nRF52840\nBoard-ID: Seeed_XIAO_nRF52840_Sense\nSoftDevice: S140 version 7.3.0\nDate: Nov 12 2021\n";
+
+    #[test]
+    fn installed_softdevice_must_be_the_pinned_one() {
+        // A stock Seeed Sense on S140 6.1.1 must not get the S140 7.3.0 bootloader.
+        let p = pin(&LOCK[1]);
+        let sense = info(
+            "UF2 Bootloader 0.6.1 lib/nrfx (v2.0.0)\nModel: Seeed XIAO nRF52840 Sense\nBoard-ID: Seeed_XIAO_nRF52840_Sense\nSoftDevice: S140 version 6.1.1\nDate: Sep  2 2020\n",
+        );
+        let e = otafix_check("xiao-nrf52840", &sense, &p).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::OtafixSd);
+        assert_eq!(e.kind().code(), "E_OTAFIX_SD");
+        assert!(e.to_string().contains("S140 version 6.1.1"), "{e}");
+        // A stock bootloader that already carries S140 7.3.0 is fine, in either spelling.
+        let ok = info(
+            "UF2 Bootloader 0.6.1\nModel: x\nBoard-ID: Seeed_XIAO_nRF52840_Sense\nSoftDevice: S140 version 7.3.0\n",
+        );
+        assert!(otafix_check("xiao-nrf52840", &ok, &p).is_ok());
+        let ok = info(
+            "UF2 Bootloader 0.6.1\nModel: x\nBoard-ID: Seeed_XIAO_nRF52840_Sense\nSoftDevice: s140 V7.3.0\n",
+        );
+        assert!(otafix_check("xiao-nrf52840", &ok, &p).is_ok());
+        // An unreadable or other SoftDevice name is a mismatch.
+        for sd in ["S132 7.3.0", "S140 7.3.1", "garbage", "S140 version 6.1.1"] {
+            let i = info(&format!(
+                "UF2 Bootloader 0.6.1\nModel: x\nBoard-ID: Seeed_XIAO_nRF52840_Sense\nSoftDevice: {sd}\n"
+            ));
+            assert_eq!(
+                kind(otafix_check("xiao-nrf52840", &i, &p)),
+                ErrorKind::OtafixSd,
+                "{sd}"
+            );
+        }
+        // The real stock XIAO bootloader with S140 7.3.0 may be updated.
+        let real = info(XIAO_730);
+        let plan = otafix_check("xiao-nrf52840", &real, &p).unwrap();
+        assert!(plan.stock);
+        assert_eq!(plan.app_base, 0x27000);
+        // Unknown SoftDevice (no line): as before.
+        let t1 = info(
+            "UF2 Bootloader 0.9.0-2-g836c8dc-dirty\nModel: mesh-node-t1\nBoard-ID: mesh-node-t1\n",
+        );
+        assert_eq!(t1.softdevice, None);
+        assert!(otafix_check("heltec-t1", &t1, &pin(&LOCK[2])).is_ok());
+        // Every lock entry accepts a stock bootloader that reports its pinned SoftDevice.
+        for e in &LOCK {
+            let id = e.2.first().copied().unwrap_or(e.1);
+            let i = info(&format!(
+                "UF2 Bootloader 0.6.1\nModel: m\nBoard-ID: {id}\nSoftDevice: {}\n",
+                e.3
+            ));
+            assert!(otafix_check(e.0, &i, &pin(e)).is_ok(), "{}", e.1);
+        }
     }
 
     #[test]
