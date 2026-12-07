@@ -50,9 +50,9 @@ function keyPair(seedByte) {
 }
 
 // ---- boards ----
-test("boards: the eight boards with their windows and backup files", () => {
+test("boards: the nine boards with their windows and backup files", () => {
   const list = em.boards();
-  assert.equal(list.length, 8);
+  assert.equal(list.length, 9);
   const xiao = list.find((b) => b.name === "xiao-nrf52840");
   assert.equal(xiao.alias, "xiao");
   assert.equal(xiao.chip, "nRF52840");
@@ -72,6 +72,13 @@ test("boards: the eight boards with their windows and backup files", () => {
     ],
   );
   assert.equal(list.find((b) => b.name === "heltec-t1").ext, null);
+  // The RAK4631 shares the RAK3401's windows and backup files (same bootloader and layout).
+  const rak4631 = list.find((b) => b.name === "rak4631");
+  const rak3401 = list.find((b) => b.name === "rak3401-1w");
+  assert.equal(rak4631.chip, "nRF52840");
+  assert.deepEqual(rak4631.app, rak3401.app);
+  assert.deepEqual(rak4631.data, rak3401.data);
+  assert.deepEqual(rak4631.backupFiles, rak3401.backupFiles);
   const s3 = list.find((b) => b.name === "xiao-esp32s3");
   assert.equal(s3.chip, "ESP32-S3");
   assert.equal(s3.backupFiles.find((f) => f.name === "full.bin").space, "esp-flash");
