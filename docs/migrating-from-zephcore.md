@@ -211,7 +211,7 @@ After the downgrade:
   own bond area at `0xD0000`; whether ZephCore's old bonds still work after a round trip has not
   been checked on hardware, so expect to pair again.
 - Anything EmberMesh adds beside ZephCore's files (for example the transmit-guard marker, the
-  replay-protection file `repeater/acl_ts`, `/kiss/_main.id`) is ignored by ZephCore.
+  replay-protection files `repeater/acl_ts`, `repeater/acl_mk` and `repeater/acl_sh`, `/kiss/_main.id`) is ignored by ZephCore.
 - Do not switch between ZephCore and an Arduino-core firmware (MeshCore for Arduino, Meshtastic)
   without erasing in both directions. That is true of ZephCore itself, not only EmberMesh.
 
