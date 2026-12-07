@@ -14,6 +14,18 @@ EmberMesh without a cable, see [ota.md](ota.md).
 | Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | `cargo xtask flash` over USB (`espflash`) | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
 | RAK3112 (the ESP32-S3 module on the RAK3312 core) | ESP32-S3 | `cargo xtask flash` over USB. Development and test only; not released | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
 
+## Web flasher
+
+You can also install, back up, restore, erase and update the bootloader of a node from a web page,
+with no tools to install. It runs in desktop Chrome or Edge, and nothing leaves your browser. It
+lists the XIAO ESP32-S3, XIAO nRF52840, Heltec Mesh Node T1, LilyGo T-Echo, RAK3401 and XIAO
+nRF54L15. The RAK3112 and the AB Labs LR2021 carrier are not listed. Its backup files are the
+`.embackup` files that `cargo xtask backup-open` reads (see
+[Encrypted backup files](#encrypted-backup-files-backup-seal-backup-open)).
+
+The flasher's own docs are in the `flasher` repository: `README.md`, `docs/using.md` (how to use
+it), `docs/security.md` and `docs/maintaining.md` (for maintainers).
+
 ## Before you start
 
 - Pick the image that matches your board and the role you want. Roles: `companion` (phone app over

@@ -425,13 +425,27 @@ Rules:
 
 ### Release flow
 
-The Release workflow builds the nRF images, then, in the `release` environment, builds the XIAO
-ESP32-S3 images with `EM_OTA_PUBKEY`, signs the `.ota` files in the same job, and checks that each
-published ESP32-S3 file carries the release key (`.github/scripts/verify-esp-key.py`). The signing
-key is available to one step only, on standard input. The build fails if the variable is empty.
-The workflow accepts pre-release tags only (`v<version>-rc.<n>`).
-A release publishes the signed `.ota` files for the companion, repeater and room server, and
-`-merged.bin` for every XIAO ESP32-S3 role. See the comments in
+The Release workflow accepts pre-release tags only (`v<version>-rc.<n>`). Jobs that run build code
+(cargo build scripts, proc-macros) have no secret and no environment. Only the two signing jobs run
+in the protected `release` environment, and they run no repository code and no cargo. The jobs:
+
+| Job | Environment | What it does |
+|---|---|---|
+| `signer` | none | Builds `xtask`, which the signing jobs run. |
+| `scripts` | none | Uploads the release scripts and `.github/otafix.lock` for the signing jobs. |
+| `build` | none | Builds the nRF images and the maint and wipe tools. |
+| `esp-build` | none | Builds the XIAO ESP32-S3 images with `EM_OTA_PUBKEY`. The `.ota` files leave it unsigned. It fails if the variable is not 64 hex digits. |
+| `esp-sign` | `release` | Signs the `.ota` files with `EM_OTA_SIGNING_KEY` (one step, on standard input) and checks that each published ESP32-S3 file carries the release key (`.github/scripts/verify-esp-key.py`). |
+| `em-web` | none | Builds the web flasher's wasm package, `em-web.tar.gz`. |
+| `otafix` | none | Fetches the OTAFIX bootloader updaters pinned in `.github/otafix.lock`, checks their SHA-256 and repackages them as DFU packages. |
+| `assemble` | none | Collects the files to publish, checks them, writes the tools bundle `embermesh-tools-<tag>.tar.gz`. |
+| `manifest-sign` | `release` | Makes `manifest.json` and signs it with `EM_MANIFEST_SIGNING_KEY`. It checks the signature against `EM_MANIFEST_PUBKEY`. |
+| `publish` | none | Creates a draft release with every file and the signed manifest, then publishes it. |
+
+A release publishes the signed `.ota` files for the companion, repeater and room server, `-merged.bin` for every XIAO ESP32-S3 role, and the
+manifest and its signature for the [web flasher](flashing.md#web-flasher). The manifest key is a
+second key, separate from the OTA key: the variable `EM_MANIFEST_PUBKEY` and the secret
+`EM_MANIFEST_SIGNING_KEY` (also in the `release` environment). See the comments in
 `.github/workflows/release.yml`.
 
 ### Sign by hand
