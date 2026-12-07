@@ -21,7 +21,7 @@ use super::offgrid::OffgridResult;
 use super::region::RegionState;
 use super::*;
 use crate::effects::{AdvertRequest, ModemConfig, RadioChange, RebootKind, SaveMask};
-use crate::prefs::{NodePrefs, set_cstr};
+use crate::prefs::{NodePrefs, cstr_bytes, set_cstr};
 
 struct Mock {
     caps: CliCaps,
@@ -848,6 +848,90 @@ fn discover_neighbors() {
 }
 
 // ---- Security --------------------------------------------------------------------------
+
+/// MeshCore 1.19 `CommonCLI`: `get/set ro.password` and the rule that the admin, guest and
+/// read-only passwords differ (replies from `CommonCLI.cpp` 1.19).
+#[test]
+fn ro_password_and_distinct_passwords() {
+    for mut m in [Mock::repeater(), Mock::room(), Mock::new(Role::Sensor)] {
+        eq(&mut m, "get ro.password", "> ");
+        let (r, fx) = run(&mut m, "set ro.password reader", 0);
+        assert_eq!(r, "OK");
+        assert!(saved(&fx));
+        eq(&mut m, "get ro.password", "> reader");
+        assert_eq!(cstr_bytes(&m.prefs.ro_password), b"reader");
+        // Prefix match, as `memcmp(config, "ro.password", 11)`.
+        eq(&mut m, "get ro.passwordX", "> reader");
+
+        // The admin password must differ from the guest and a set read-only password.
+        set_cstr(&mut m.prefs.password, "admin1");
+        let (r, fx) = run(&mut m, "password reader", 0);
+        assert_eq!(r, "Error, must differ from guest and ro passwords");
+        assert!(fx.save.is_empty());
+        assert_eq!(cstr_bytes(&m.prefs.password), b"admin1");
+        eq(&mut m, "set guest.password guest1", "OK");
+        eq(
+            &mut m,
+            "password guest1",
+            "Error, must differ from guest and ro passwords",
+        );
+        // Compared after the cut to 15 bytes, as the stored copy.
+        eq(&mut m, "set guest.password 0123456789abcde", "OK");
+        eq(
+            &mut m,
+            "password 0123456789abcdeXYZ",
+            "Error, must differ from guest and ro passwords",
+        );
+        eq(&mut m, "password admin2", "password now: admin2");
+
+        // A set guest password must differ from the admin and read-only ones; empty is legal.
+        let (r, fx) = run(&mut m, "set guest.password admin2", 0);
+        assert_eq!(r, "Error, must differ from admin and ro passwords");
+        assert!(fx.save.is_empty());
+        eq(
+            &mut m,
+            "set guest.password reader",
+            "Error, must differ from admin and ro passwords",
+        );
+        eq(&mut m, "get guest.password", "> 0123456789abcde");
+        eq(&mut m, "set guest.password ", "OK");
+        eq(&mut m, "get guest.password", "> ");
+
+        // A set read-only password must differ from the admin and guest ones.
+        eq(
+            &mut m,
+            "set ro.password admin2",
+            "Error, must differ from admin and guest passwords",
+        );
+        eq(&mut m, "set guest.password g", "OK");
+        eq(
+            &mut m,
+            "set ro.password g",
+            "Error, must differ from admin and guest passwords",
+        );
+        eq(&mut m, "get ro.password", "> reader");
+        // No value (with or without the space) clears it: read-only logins off.
+        let (r, fx) = run(&mut m, "set ro.password", 0);
+        assert_eq!(r, "OK");
+        assert!(saved(&fx));
+        assert_eq!(m.prefs.ro_password, [0; 16]);
+        eq(&mut m, "set ro.password x", "OK");
+        eq(&mut m, "set ro.password ", "OK");
+        eq(&mut m, "get ro.password", "> ");
+        // With no read-only password the admin password may be anything but the guest one.
+        eq(&mut m, "password reader", "password now: reader");
+        // `ro.passwordX` is not the key.
+        eq(
+            &mut m,
+            "set ro.passwordX y",
+            "unknown config: ro.passwordX y",
+        );
+    }
+    // With an empty guest password, an empty admin password is still refused first
+    // (EmberMesh's own check, ahead of 1.19's guest comparison).
+    let mut m = Mock::repeater();
+    eq(&mut m, "password ", "Error: empty admin password");
+}
 
 #[test]
 fn password_and_setperm() {

@@ -120,6 +120,10 @@ protocol. It applies to the nRF52840, nRF54L15 and ESP32-S3 companions.
   to the app, instead of losing them silently.
 - **KISS has its own identity** (`/kiss/_main.id`) instead of sharing the server one.
 - **Old prefs files** (`new_prefs`, `repeater/prefs`) are read only if `prefs.json` is unusable.
+- **`ro_pass` (the read-only password, MeshCore 1.19) is written to `prefs.json` only when it is
+  set**, right after `guest`. MeshCore 1.19 always writes it (`ro_pass:""` when empty); a node
+  without one keeps ZephCore's bytes. ZephCore ignores the key, and an absent key reads as no
+  read-only password.
 
 ## CLI
 
@@ -299,7 +303,7 @@ the two in place. It is released for the XIAO ESP32-S3 (the RAK3112 one is dev a
    TLS 1.3 cannot connect, and a certificate chain using P-521 no longer works. Chains signed with
    SHA-1 or RSA-PSS still connect and verify.
 4. **Typed secrets echo as `*`** (`set wifi.psk`, `set mqtt.password`, `set mqttN.password`,
-   `password`, `set guest.password`, `set prv.key`, also behind a leading `xx|` tag).
+   `password`, `set guest.password`, `set ro.password`, `set prv.key`, also behind a leading `xx|` tag).
    ZephCore echoes them.
 5. **`set lat nan` and `set lon nan` are refused** with ZephCore's range text.
 6. **Numbers saturate at 32 bits** (`atoi`), and an out-of-range value is refused.
@@ -431,7 +435,7 @@ Deliberate differences:
     `get uplink.heap` with `unknown config: uplink.heap`.
 12. **Typed secrets echo as `*`** on the USB console: the value after `set uplink.wifi.psk `,
     `set uplink.mqtt.password `, `set mqtt.password `, `set mqttN.password `, `password `,
-    `set guest.password ` and `set prv.key `, also behind a leading `xx|` tag. ZephCore's
+    `set guest.password `, `set ro.password ` and `set prv.key `, also behind a leading `xx|` tag. ZephCore's
     console echoes every character. The replies are unchanged.
 13. **`set mqtt0.enable off`** turns the main broker off while the other brokers run, as on the
     observer (item 19 there). ZephCore's `uplink.enable` still turns the whole uplink on or off;

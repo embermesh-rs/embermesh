@@ -292,6 +292,11 @@ impl ConfigSchema for Server<'_> {
         v.def_str("name", &mut p.node_name);
         v.def_str("pass", &mut p.password);
         v.def_str("guest", &mut p.guest_password);
+        // MeshCore 1.19 writes `ro_pass` always; EmberMesh only when it is set, so a node
+        // without one keeps ZephCore's bytes. An absent key reads as no read-only password.
+        if !self.saving || p.ro_password[0] != 0 {
+            v.def_str("ro_pass", &mut p.ro_password);
+        }
         v.def_str("owner", &mut p.owner_info);
         v.def_u8("adv_int", &mut p.advert_interval);
         v.def_u8("f_adv_int", &mut p.flood_advert_interval);
@@ -967,6 +972,7 @@ mod tests {
             &mut p.node_name[..],
             &mut p.password,
             &mut p.guest_password,
+            &mut p.ro_password,
             &mut p.owner_info,
             &mut p.default_scope_name,
             &mut p.wifi_ssid,
@@ -1014,6 +1020,33 @@ mod tests {
 
     const BRIDGE_DEFAULT_OBJ: &str =
         "bridge:{en:1,delay:500,src:0,baud:115200,ch:1,secret:\"LVSITANOS\"},";
+
+    /// `ro_pass` (MeshCore 1.19): written after `guest` only when set, so the defaults keep
+    /// ZephCore's bytes; read back; absent reads as no read-only password.
+    #[test]
+    fn ro_pass_written_only_when_set_and_read_back() {
+        let mut p = NodePrefs::repeater(&build());
+        assert_eq!(p.ro_password, [0; 16]);
+        assert!(!server_text(&p).contains("ro_pass"));
+        set_cstr(&mut p.ro_password, "ro\"pw");
+        let text = server_text(&p);
+        assert!(
+            text.contains(",guest:\"\",ro_pass:\"ro\\\"pw\",owner:"),
+            "{text}"
+        );
+        let mut q = NodePrefs::repeater(&build());
+        load_server(&mut q, &text).unwrap();
+        assert_eq!(cstr_bytes(&q.ro_password), b"ro\"pw");
+        // Stock 1.19 writes an empty one; ZephCore none: both leave it empty.
+        let mut q = NodePrefs::repeater(&build());
+        load_server(&mut q, "{ro_pass:\"\"}").unwrap();
+        assert_eq!(q.ro_password, [0; 16]);
+        load_server(&mut q, golden::REPEATER_DEFAULT).unwrap();
+        assert_eq!(q.ro_password, [0; 16]);
+        // Longer than 15 bytes is cut and stays NUL-terminated.
+        load_server(&mut q, "{ro_pass:\"0123456789abcdefXYZ\"}").unwrap();
+        assert_eq!(cstr_bytes(&q.ro_password), b"0123456789abcde");
+    }
 
     #[test]
     fn bridge_defaults_are_upstreams() {

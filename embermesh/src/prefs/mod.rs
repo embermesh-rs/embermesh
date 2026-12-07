@@ -192,6 +192,10 @@ pub struct NodePrefs {
     pub rx_delay_base: f32,
     pub tx_delay_factor: f32,
     pub guest_password: [u8; 16],
+    /// `ro_pass` (MeshCore 1.19 `ro_password`): the read-only password of the repeater and the
+    /// sensor, "" for none (read-only logins disabled). The room server keeps it but does not use
+    /// it, as upstream.
+    pub ro_password: [u8; 16],
     pub direct_tx_delay_factor: f32,
     pub backoff_multiplier: f32,
     /// `gps.ffix` (ZephCore 1.18.3 `gps firstfix`): the first-fix timeout in seconds, -1 for
@@ -426,6 +430,7 @@ impl NodePrefs {
         rx_delay_base: 0.0,
         tx_delay_factor: 0.0,
         guest_password: [0; 16],
+        ro_password: [0; 16],
         direct_tx_delay_factor: 0.0,
         backoff_multiplier: 0.0,
         gps_first_fix: 0,
@@ -525,6 +530,7 @@ impl NodePrefs {
             rx_delay_base: 0.0,
             tx_delay_factor: 0.5,
             guest_password: [0; 16],
+            ro_password: [0; 16],
             direct_tx_delay_factor: 0.3,
             backoff_multiplier: 0.2,
             gps_first_fix: -1,
@@ -714,6 +720,7 @@ impl NodePrefs {
             &mut self.node_name[..],
             &mut self.password,
             &mut self.guest_password,
+            &mut self.ro_password,
             &mut self.owner_info,
             &mut self.default_scope_name,
             &mut self.wifi_ssid,

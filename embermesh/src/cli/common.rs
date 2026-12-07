@@ -42,6 +42,19 @@ const CLKREBOOT_TIME: u32 = 1_715_770_351;
 const LEDS_RADIO_NAMES: [&str; 4] = ["tx", "rx", "all", "off"];
 const LEDS_HB_NAMES: [&str; 4] = ["all", "hb", "unread", "off"];
 
+/// `src` (to its first NUL) in a zero-padded 16-byte password buffer, cut to 15 bytes
+/// (`StrHelper::strncpy`), wiped on drop.
+fn pw_buf(src: &[u8]) -> zeroize::Zeroizing<[u8; 16]> {
+    let mut b = zeroize::Zeroizing::new([0u8; 16]);
+    strzcpy(&mut b[..], src);
+    b
+}
+
+/// `strcmp` of two NUL-terminated password buffers.
+fn pw_eq(a: &[u8], b: &[u8]) -> bool {
+    crate::prefs::cstr_bytes(a) == crate::prefs::cstr_bytes(b)
+}
+
 /// `cliDefaults()`: the prefs of a factory-fresh node.
 fn defaults(cx: &Cx<'_>) -> NodePrefs {
     NodePrefs::new(&cx.host.caps().build)
@@ -255,12 +268,22 @@ pub(crate) fn handle_command(cx: &mut Cx<'_>, command: &[u8]) {
         // Only spaces are refused here too.
         say!(cx, "Error: empty admin password");
     } else if command.starts_with(b"password ") {
-        strzcpy(&mut cx.host.prefs_mut().password, &command[9..]);
-        cx.save_prefs();
-        cx.r.truncate(cx.base);
-        cx.r.push_str("password now: ");
-        let pw = cx.host.prefs().password;
-        cx.r.push_bytes(&pw);
+        // MeshCore 1.19: the admin password must differ from the guest password and from a
+        // set read-only password, or a login could not tell the roles apart.
+        let pw = pw_buf(&command[9..]);
+        let p = cx.host.prefs();
+        if pw_eq(&pw[..], &p.guest_password)
+            || (p.ro_password[0] != 0 && pw_eq(&pw[..], &p.ro_password))
+        {
+            say!(cx, "Error, must differ from guest and ro passwords");
+        } else {
+            cx.host.prefs_mut().password = *pw;
+            cx.save_prefs();
+            cx.r.truncate(cx.base);
+            cx.r.push_str("password now: ");
+            let pw = cx.host.prefs().password;
+            cx.r.push_bytes(&pw);
+        }
     } else if command.starts_with(b"clear stats") {
         cx.host.clear_stats();
         say!(cx, "(OK - stats reset)");
@@ -1258,6 +1281,11 @@ pub(crate) fn handle_get_cmd(cx: &mut Cx<'_>, config: &[u8]) {
         cx.r.set_str(cx.base, "> ");
         let pw = cx.host.prefs().guest_password;
         cx.r.push_bytes(&pw);
+    } else if caps.role != Role::Companion && config.starts_with(b"ro.password") {
+        // MeshCore 1.19 (`memcmp(config, "ro.password", 11)`).
+        cx.r.set_str(cx.base, "> ");
+        let pw = cx.host.prefs().ro_password;
+        cx.r.push_bytes(&pw);
     } else if ts == 0 && config.starts_with(b"prv.key") && cx.host.private_key_export_allowed() {
         cx.r.set_str(cx.base, "> ");
         let key = cx.host.identity().export();
@@ -1785,9 +1813,31 @@ pub(crate) fn handle_set_cmd(cx: &mut Cx<'_>, config: &[u8]) {
             }
         }
     } else if let Some(arg) = config.strip_prefix(b"guest.password ") {
-        strzcpy(&mut cx.host.prefs_mut().guest_password, arg);
-        cx.save_prefs();
-        say!(cx, "OK");
+        // MeshCore 1.19: a set guest password must differ from the admin and read-only ones.
+        let pw = pw_buf(arg);
+        let p = cx.host.prefs();
+        if pw[0] != 0 && (pw_eq(&pw[..], &p.password) || pw_eq(&pw[..], &p.ro_password)) {
+            say!(cx, "Error, must differ from admin and ro passwords");
+        } else {
+            cx.host.prefs_mut().guest_password = *pw;
+            cx.save_prefs();
+            say!(cx, "OK");
+        }
+    } else if caps.role != Role::Companion
+        && config.starts_with(b"ro.password")
+        && matches!(config.get(11), None | Some(&b' '))
+    {
+        // MeshCore 1.19: `set ro.password` with no value clears it (read-only logins off); a
+        // set one must differ from the admin and guest passwords.
+        let pw = pw_buf(config.get(12..).unwrap_or_default());
+        let p = cx.host.prefs();
+        if pw[0] != 0 && (pw_eq(&pw[..], &p.password) || pw_eq(&pw[..], &p.guest_password)) {
+            say!(cx, "Error, must differ from admin and guest passwords");
+        } else {
+            cx.host.prefs_mut().ro_password = *pw;
+            cx.save_prefs();
+            say!(cx, "OK");
+        }
     } else if let (true, Some(arg)) = (
         cx.host.private_key_import_allowed(),
         config.strip_prefix(b"prv.key "),

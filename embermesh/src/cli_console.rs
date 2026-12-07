@@ -31,20 +31,21 @@ pub const COMPANION_LINE_BUF_SIZE: usize = 128;
 
 /// Commands whose value is a secret: the console echoes `*` for each character typed after
 /// them. `set mqtt<N>.password ` is one too (see [`is_secret_entry`]).
-const SECRET_PREFIXES: [&[u8]; 7] = [
+const SECRET_PREFIXES: [&[u8]; 8] = [
     b"set wifi.psk ",
     b"set mqtt.password ",
     b"set uplink.wifi.psk ",
     b"set uplink.mqtt.password ",
     b"password ",
     b"set guest.password ",
+    b"set ro.password ",
     b"set prv.key ",
 ];
 
 /// Whether the next character typed into `line` is part of a secret: the line so far starts
 /// (after leading spaces) with `set wifi.psk `, `set mqtt.password `, `set uplink.wifi.psk `,
-/// `set uplink.mqtt.password `, `set mqtt<digits>.password `, `password `, `set guest.password `
-/// or `set prv.key `. A leading `xx|` tag (three bytes, `|` at index 2, as
+/// `set uplink.mqtt.password `, `set mqtt<digits>.password `, `password `, `set guest.password `,
+/// `set ro.password ` or `set prv.key `. A leading `xx|` tag (three bytes, `|` at index 2, as
 /// `server_uplink::command` strips it) is skipped first. The observer's console and
 /// [`CliConsole`] both mask with it.
 pub fn is_secret_entry(line: &[u8]) -> bool {
@@ -330,6 +331,7 @@ mod tests {
         assert!(!is_secret_entry(b"abc|set uplink.wifi.psk x"));
         assert!(is_secret_entry(b"password hunter2"));
         assert!(is_secret_entry(b"set guest.password x"));
+        assert!(is_secret_entry(b"set ro.password x"));
         assert!(is_secret_entry(b"set prv.key ab"));
         assert!(!is_secret_entry(b"password"));
         assert!(!is_secret_entry(b"set prv.key"));

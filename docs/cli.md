@@ -100,7 +100,7 @@ upstream's companion has): `get`/`set radio`, `freq`, `af`, `dutycycle`, `int.th
 | `neighbors` | One `<4-byte key hex>:<age s>:<SNR>` line per neighbour, newest first, or `-none-`. Sensor and room server reply `not supported` |
 | `neighbor.remove <pubkey hex>` | `OK`, or `ERR: bad pubkey`. A key prefix matches |
 | `discover.neighbors` | Repeater only. `OK - Discover sent`; anything after the command gives `Err - discover.neighbors has no options`. EM refusals as for `advert` |
-| `password <new>` | Set the admin password (up to 15 characters). `password now: <new>`. An empty password replies `Error: empty admin password` **(EM: so does one of only spaces)** |
+| `password <new>` | Set the admin password (up to 15 characters). `password now: <new>`. An empty password replies `Error: empty admin password` **(EM: so does one of only spaces)**. One equal to the guest password, or to a set read-only password, replies `Error, must differ from guest and ro passwords` |
 | `setperm <perms hex> <pubkey hex>` | Repeater, room server, sensor. App format. `OK`, `Err - bad params`, `Err - bad pubkey`, `Err - invalid params`. Saved at once **(EM)** |
 | `setperm <pubkey hex> <perms dec>` | Same, Arduino format |
 | `get acl` | **Local only.** Repeater, room server, sensor. `ACL:` then one `<perms hex> <pubkey hex>` line per entry. Guest entries (permissions 0) are skipped |
@@ -293,7 +293,8 @@ Repeater, room server and sensor roles with a region table.
 | `get prv.key` | **Local only.** The private key, 128 hex characters. Treat the output as a secret |
 | `set prv.key <128 hex>` | Replace the identity. `OK, reboot to apply! New pubkey: <hex>` or `Error, bad key`. EmberMesh checks that the public half matches **(EM)** |
 | `get lat`, `get lon`, `set lat <deg>`, `set lon <deg>` | Stored position |
-| `get guest.password`, `set guest.password <pw>` | Guest password |
+| `get guest.password`, `set guest.password <pw>` | Guest password. A non-empty one equal to the admin or read-only password replies `Error, must differ from admin and ro passwords` |
+| `get ro.password`, `set ro.password <pw>`, `set ro.password` | Read-only password (repeater and sensor logins get the read-only role; the room server keeps it unused). `> <pw>`; `OK`. With no value it is cleared (read-only logins off). A non-empty one equal to the admin or guest password replies `Error, must differ from admin and guest passwords` |
 | `get owner.info`, `set owner.info <text>` | Use `\|` for a newline |
 | `get allow.read.only`, `set allow.read.only <on\|off>` | Room server only |
 | `get tz.offset`, `set tz.offset <-12..14>` | Display time zone in hours, in quarter hours (`5.75`). Display only; the clock stays UTC |
@@ -790,7 +791,8 @@ companion's [find me](#find-me) commands.
 | Radio preset (not applied until you set one) | 869.618 MHz, 62.5 kHz, SF 7, CR 5 |
 | TX power | 22 dBm |
 | Admin password | a known default; the console warns while it is set. Change it |
-| Guest password | empty. On a repeater, empty means open guest access; on a room server, empty disables guests |
+| Guest password | empty. On a repeater, empty means open guest access; on a room server and a sensor, empty disables guests |
+| Read-only password | empty (read-only logins off) |
 | BLE PIN | 123456 |
 | Node name | `Repeater`, `Room` or `Sensor` for those roles |
 | Room server forwarding | off |
