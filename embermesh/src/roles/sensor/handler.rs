@@ -9,8 +9,8 @@
 
 use heapless::{Deque, Vec};
 use meshcore::acl::{
-    ClientAcl, OUT_PATH_UNKNOWN, PERM_ACL_ADMIN, PERM_ACL_READ_ONLY, PERM_ACL_ROLE_MASK,
-    PERM_RECV_ALERTS_HI, PERM_RECV_ALERTS_LO, SensorExtra,
+    ClientAcl, OUT_PATH_UNKNOWN, PERM_ACL_ADMIN, PERM_ACL_GUEST, PERM_ACL_READ_ONLY,
+    PERM_ACL_ROLE_MASK, PERM_RECV_ALERTS_HI, PERM_RECV_ALERTS_LO, SensorExtra,
 };
 use meshcore::advert::{ADV_TYPE_SENSOR, AdvertDataBuilder};
 use meshcore::consts::{
@@ -21,7 +21,7 @@ use meshcore::consts::{
 use meshcore::crypto::sha256_into;
 use meshcore::envelope::Envelope;
 use meshcore::identity::{Identity, LocalIdentity};
-use meshcore::lpp::{LPP_VOLTAGE, LppData};
+use meshcore::lpp::{LPP_GPS, LPP_VOLTAGE, LppData};
 use meshcore::mesh::{MAX_SEARCH_RESULTS, MeshCtx, MeshHandler};
 use meshcore::packet::Packet;
 use meshcore::pool::PacketHandle;
@@ -41,12 +41,13 @@ use crate::effects::{ModemConfig, SaveMask};
 use crate::ext::contention::flood_jitter_max_ms;
 use crate::ext::rate_limiter::RateLimiter;
 use crate::ext::timesync::MeshTimeSync;
+use crate::gps::TELEM_PERM_LOCATION;
 use crate::policy::{ZcConfigSource, ZcPolicyConfig};
 use crate::prefs::{NodePrefs, cstr_bytes};
 use crate::role::Slot;
 use crate::roles::server::{
     ClockAnchor, PwMatch, ReplyEchoGuard, ReplyScope, ScopeChoice, Secret, TsFlush, admin_last,
-    choose_reply_scope, copy_path, is_due, is_own_reply, is_unscoped_flood, match_password,
+    choose_reply_scope, copy_path, is_due, is_own_reply, is_unscoped_flood, match_server_password,
     note_reply, read_u32,
 };
 
@@ -523,10 +524,15 @@ impl SensorMesh {
 
     // ---- login ---------------------------------------------------------------------------
 
-    /// `handleLoginReq`, hardened as the ZephCore servers: a constant-time compare over zero
-    /// padded buffers, an empty admin password never matches, no password is compared while the
-    /// failed-login limit is spent, and a blank re-login at or below the mark is a replay.
-    /// There is no guest access: only the admin password logs in.
+    /// `handleLoginReq` of MeshCore 1.19, hardened as the ZephCore servers: a constant-time
+    /// compare over zero padded buffers, an empty admin password never matches, no password is
+    /// compared while the failed-login limit is spent, and a blank re-login at or below the
+    /// mark is a replay.
+    ///
+    /// The admin password gives an admin (a new or unsaved entry also gets both alert
+    /// permissions); the read-only password (when set) role 1; the guest password (when set: a
+    /// blank one disables guests) role 0. Read-only and guest logins are shared logins: RAM-only,
+    /// never saved, they never change a saved entry's role and never evict a saved entry.
     pub(super) fn handle_login(
         &mut self,
         ctx: &mut MeshCtx<'_>,
@@ -578,51 +584,82 @@ impl SensorMesh {
                 self.login_rate_limited = self.login_rate_limited.saturating_add(1);
                 return 0;
             }
-            let mut admin_pw = [0u8; 16];
-            let a = cstr_bytes(&self.prefs.password);
-            admin_pw[..a.len().min(15)].copy_from_slice(&a[..a.len().min(15)]);
-            // The guest slot is an impossible password: this role has no guests.
-            let no_guest = [0xFFu8; 16];
-            let matched = match_password(c_str(text), &admin_pw, &no_guest);
-            admin_pw.zeroize();
-            if matched != PwMatch::Admin {
-                // A wrong password counts against the limit; once it is spent, `blocked` above
-                // refuses every password until the window ends.
-                if !self.login_fail_limiter.allow(now_rtc) {
-                    self.login_rate_limited = self.login_rate_limited.saturating_add(1);
-                }
-                return 0;
-            }
-            // Check the replay window before adding the sender, so a refused login leaves no
-            // entry (upstream would keep one with the alert permissions and no secret).
-            let last = admin_last(
-                self.acl
-                    .get_client(&sender.pub_key)
-                    .map_or(0, |c| c.last_timestamp),
-                self.anchor.floor(now_rtc, ctx.millis()),
+            let matched = match_server_password(
+                c_str(text),
+                &self.prefs.password,
+                &self.prefs.ro_password,
+                &self.prefs.guest_password,
+                true,
             );
-            if sender_ts <= last {
+            let perms = match matched {
+                PwMatch::Admin => PERM_ACL_ADMIN,
+                PwMatch::ReadOnly => PERM_ACL_READ_ONLY,
+                PwMatch::Guest => PERM_ACL_GUEST,
+                PwMatch::None => {
+                    // A wrong password counts against the limit; once it is spent, `blocked`
+                    // above refuses every password until the window ends.
+                    if !self.login_fail_limiter.allow(now_rtc) {
+                        self.login_rate_limited = self.login_rate_limited.saturating_add(1);
+                    }
+                    return 0;
+                }
+            };
+            let shared = perms != PERM_ACL_ADMIN;
+            // Check the replay window before adding the sender, so a refused login leaves no
+            // entry (upstream would keep one with the alert permissions and no secret). An
+            // admin login (the admin password, or an entry that is already admin) must also
+            // beat the trusted clock floor; shared logins only their own last timestamp.
+            let existing = self
+                .acl
+                .get_client(&sender.pub_key)
+                .map(|c| (c.last_timestamp, c.is_admin()));
+            let last = existing.map_or(0, |e| e.0);
+            let newest = if !shared || existing.is_some_and(|e| e.1) {
+                admin_last(last, self.anchor.floor(now_rtc, ctx.millis()))
+            } else {
+                last
+            };
+            if sender_ts <= newest {
                 return 0; // possible replay
             }
-            let Some(client) = self
-                .acl
-                .put_client(sender, PERM_RECV_ALERTS_HI | PERM_RECV_ALERTS_LO)
-            else {
+            let entry = if shared {
+                self.acl.put_shared_client(sender, 0)
+            } else {
+                self.acl
+                    .put_client(sender, PERM_RECV_ALERTS_HI | PERM_RECV_ALERTS_LO)
+            };
+            let Some(client) = entry else {
                 return 0;
             };
             client.advance_timestamp(sender_ts);
             // A password login clears a forged request mark.
             client.last_req_timestamp = sender_ts;
-            client.last_activity = now_rtc;
-            client.permissions |= PERM_ACL_ADMIN;
+            let saved = client.is_saved();
+            if !shared {
+                if !saved {
+                    // The same defaults as a new admin.
+                    client.permissions |= PERM_RECV_ALERTS_HI | PERM_RECV_ALERTS_LO;
+                }
+                client.permissions |= PERM_ACL_ADMIN;
+                client.shared_login = false;
+            } else if !saved {
+                // A shared password sets the role of an unsaved entry only.
+                client.permissions = perms;
+                client.shared_login = true;
+            }
             client.shared_secret = *secret;
             let now = ctx.millis();
             self.ts_flush.note(now);
-            self.arm_acl_save(now);
+            if !shared {
+                self.arm_acl_save(now);
+            }
         }
         let Some(client) = self.acl.get_client_mut(&sender.pub_key) else {
             return 0;
         };
+        // Every accepted login, a blank re-login included, marks the client active (MeshCore
+        // 1.19).
+        client.last_activity = now_rtc;
         if is_flood {
             client.out_path_len = OUT_PATH_UNKNOWN; // need to rediscover the out path
         }
@@ -692,10 +729,22 @@ impl SensorMesh {
     // ---- requests ------------------------------------------------------------------------
 
     /// The telemetry mask of a telemetry job (`~payload[0]`: the sender sends the permissions
-    /// to leave out), or `None` for another job.
-    pub(crate) fn telemetry_mask(job: &Job) -> Option<u8> {
-        (job.kind == JobKind::Req && job.data.first() == Some(&REQ_TYPE_GET_TELEMETRY_DATA))
-            .then(|| !at(&job.data, 1))
+    /// to leave out), or `None` for another job or an unknown client. MeshCore 1.19: a guest
+    /// gets the base telemetry only (mask 0), a shared (read-only) login no location.
+    pub(crate) fn telemetry_mask(&self, job: &Job) -> Option<u8> {
+        if job.kind != JobKind::Req || job.data.first() != Some(&REQ_TYPE_GET_TELEMETRY_DATA) {
+            return None;
+        }
+        let c = self.acl.get_client(&job.client.pub_key)?;
+        let perms = if c.is_admin() { 0xFF } else { c.permissions };
+        let mask = !at(&job.data, 1);
+        Some(if perms & PERM_ACL_ROLE_MASK == PERM_ACL_GUEST {
+            0
+        } else if c.shared_login {
+            mask & !TELEM_PERM_LOCATION
+        } else {
+            mask
+        })
     }
 
     /// Whether `handleRequest` has a reply for this request. `data` is the request type then
@@ -820,14 +869,16 @@ impl SensorMesh {
             return 0;
         };
         c.extra.sensor.push_tag = push_tag;
+        // No movement alerts without location access (MeshCore 1.19).
+        let given = payload.get(8..).unwrap_or_default();
+        let gps_refused = c.shared_login && has_gps_delta(&given[..given.len().min(n)]);
         match region {
-            Some(r) if (3..=c.extra.sensor.min_deltas.len()).contains(&n) => {
+            Some(r) if (3..=c.extra.sensor.min_deltas.len()).contains(&n) && !gps_refused => {
                 let s = &mut c.extra.sensor;
                 s.scope_region_id = r.id;
                 s.min_deltas_len = n as u8;
                 s.min_deltas = [0; 14];
                 // A short request keeps zeros for what it left out.
-                let given = payload.get(8..).unwrap_or_default();
                 let k = given.len().min(n);
                 s.min_deltas[..k].copy_from_slice(&given[..k]);
                 s.prev_telem = [0; 14];
@@ -1079,7 +1130,7 @@ impl SensorMesh {
             if !telem_has_changed(&mut c.extra.sensor, self.telemetry.as_bytes()) {
                 continue;
             }
-            let (id, push_tag) = (c.id, c.extra.sensor.push_tag);
+            let (id, push_tag, shared) = (c.id, c.extra.sensor.push_tag, c.shared_login);
             let secret = Secret(c.shared_secret);
             let out = (c.out_path_len != OUT_PATH_UNKNOWN).then_some((c.out_path, c.out_path_len));
             let mut k = [TransportKey::default(); 1];
@@ -1088,17 +1139,23 @@ impl SensorMesh {
             {
                 continue;
             }
-            let t = self.telemetry.as_bytes();
             let mut buf = [0u8; 8 + MAX_PACKET_PAYLOAD];
             buf[..4].copy_from_slice(&push_tag.to_le_bytes());
             let ts = self.unique.next(&*ctx.rtc());
             buf[4..8].copy_from_slice(&ts.to_le_bytes());
-            buf[8..8 + t.len()].copy_from_slice(t);
+            let t = self.telemetry.as_bytes();
+            // A shared read-only login gets no location (MeshCore 1.19).
+            let tlen = if shared {
+                copy_telem_without_gps(&mut buf[8..], t)
+            } else {
+                buf[8..8 + t.len()].copy_from_slice(t);
+                t.len()
+            };
             if let Some(h) = ctx.create_datagram(
                 PAYLOAD_TYPE_RESPONSE,
                 &id,
                 &secret.0,
-                &buf[..8 + t.len()],
+                &buf[..8 + tlen],
                 Envelope::V1,
             ) {
                 match out {
@@ -1229,6 +1286,36 @@ fn write_min_max_avg(dest: &mut [u8], d: &MinMaxAvg) -> usize {
         ofs += put_rounded(&mut dest[ofs..], v, d.lpp_type);
     }
     ofs
+}
+
+/// `copyTelemWithoutGPS` (MeshCore 1.19): copies the LPP records of `lpp` but the `LPP_GPS`
+/// ones into `dest`; returns the bytes written. A truncated last record ends the copy.
+pub(crate) fn copy_telem_without_gps(dest: &mut [u8], lpp: &[u8]) -> usize {
+    let (mut i, mut n) = (0, 0);
+    while i + 2 < lpp.len() {
+        let sz = 2 + LppData::data_size(lpp[i + 1]);
+        if i + sz > lpp.len() || n + sz > dest.len() {
+            break; // truncated record (or no room, which a packet-sized buffer never hits)
+        }
+        if lpp[i + 1] != LPP_GPS {
+            dest[n..n + sz].copy_from_slice(&lpp[i..i + sz]);
+            n += sz;
+        }
+        i += sz;
+    }
+    n
+}
+
+/// `hasGPSDelta` (MeshCore 1.19): whether a subscription's min-delta list watches `LPP_GPS`.
+pub(crate) fn has_gps_delta(deltas: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 2 < deltas.len() {
+        if deltas[i + 1] == LPP_GPS {
+            return true;
+        }
+        i += 2 + LppData::data_size(deltas[i + 1]);
+    }
+    false
 }
 
 /// `findTelemValue`: the first value of `channel` and `ty` in an LPP buffer.

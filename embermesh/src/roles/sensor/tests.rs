@@ -8,15 +8,15 @@ use std::vec;
 use std::vec::Vec;
 
 use meshcore::acl::{
-    OUT_PATH_UNKNOWN, PERM_ACL_ADMIN, PERM_ACL_READ_ONLY, PERM_RECV_ALERTS_HI, PERM_RECV_ALERTS_LO,
-    SensorExtra,
+    OUT_PATH_UNKNOWN, PERM_ACL_ADMIN, PERM_ACL_GUEST, PERM_ACL_READ_ONLY, PERM_RECV_ALERTS_HI,
+    PERM_RECV_ALERTS_LO, SensorExtra,
 };
 use meshcore::advert::{ADV_TYPE_SENSOR, AdvertDataBuilder, AdvertDataParser};
 use meshcore::consts::*;
 use meshcore::crypto::{encrypt_then_mac, mac_then_decrypt, sha256_into};
 use meshcore::dispatcher::Env;
 use meshcore::identity::{Identity, LocalIdentity};
-use meshcore::lpp::{LPP_RELATIVE_HUMIDITY, LPP_TEMPERATURE, LPP_VOLTAGE};
+use meshcore::lpp::{LPP_GPS, LPP_RELATIVE_HUMIDITY, LPP_TEMPERATURE, LPP_VOLTAGE};
 use meshcore::mesh::MeshHandler;
 use meshcore::packet::Packet;
 use meshcore::rng::{CryptoRng, Rng};
@@ -24,10 +24,10 @@ use meshcore::transport_key::TransportKey;
 use meshcore::txt::{TXT_TYPE_CLI_COMMAND, TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, c_str};
 
 use super::alerts::{CRITICAL, LOW};
-use super::handler::{find_telem_value, telem_has_changed};
+use super::handler::{copy_telem_without_gps, find_telem_value, has_gps_delta, telem_has_changed};
 use super::*;
 use crate::cli::CliCaps;
-use crate::prefs::BuildDefaults;
+use crate::prefs::{BuildDefaults, set_cstr};
 use crate::role::{IdentitySource, Step, perform};
 use crate::storage::ram::{RamStorage, block_on};
 use crate::testkit::{ManualRtc, QueueRadio, Rig, XorShiftRng};
@@ -68,6 +68,8 @@ struct TBoard {
     gpio: u32,
     gpio_writes: u32,
     gps: Option<crate::testkit::FakeGps>,
+    /// Adds a GPS record (lat, lon, alt) on channel 1 when the mask allows the location bit.
+    location: Option<(f32, f32, f32)>,
 }
 
 impl Default for TBoard {
@@ -80,6 +82,7 @@ impl Default for TBoard {
             gpio: 0,
             gpio_writes: 0,
             gps: None,
+            location: None,
         }
     }
 }
@@ -102,11 +105,18 @@ impl crate::board::Board for TBoard {
     }
     fn query_sensors(&mut self, perm_mask: u8, out: &mut crate::board::TelemetryLpp) -> bool {
         self.seen_masks.push(perm_mask);
+        let mut any = false;
+        if let Some((lat, lon, alt)) = self.location
+            && perm_mask & crate::gps::TELEM_PERM_LOCATION != 0
+        {
+            let _ = out.add_gps(1, lat, lon, alt);
+            any = true;
+        }
         if self.humidity && perm_mask & 0x04 != 0 {
             let _ = out.add_relative_humidity(2, 50.0);
-            return true;
+            any = true;
         }
-        false
+        any
     }
     fn gpio(&mut self) -> u32 {
         self.gpio
@@ -678,7 +688,7 @@ fn a_refused_replay_leaves_no_acl_entry() {
 }
 
 #[test]
-fn empty_admin_password_is_refused_and_there_is_no_guest() {
+fn empty_admin_password_is_refused_and_a_blank_guest_password_disables_guests() {
     let (mut w, c) = world_with_client();
     w.nodes[0].h().prefs.password = [0; 16];
     let rep = w.nodes[0].pub_key();
@@ -689,12 +699,13 @@ fn empty_admin_password_is_refused_and_there_is_no_guest() {
         assert!(replies_to(&w, 0, &c, t).is_empty(), "pw {pw:?}");
     }
     assert_eq!(w.nodes[0].role.handler().acl().len(), 0);
-    // A set guest password does not log in either.
+    // A set guest password logs in a guest (MeshCore 1.19), never an admin.
     w.nodes[0].h().prefs.guest_password = *b"guest\0\0\0\0\0\0\0\0\0\0\0";
     let t = w.t;
     w.inject(0, &c.login(&rep, 4, b"guest", ROUTE_TYPE_DIRECT));
     w.run(500);
-    assert!(replies_to(&w, 0, &c, t).is_empty());
+    let r = replies_to(&w, 0, &c, t);
+    assert_eq!((r[0].1[6], r[0].1[7]), (0, 0), "guest, no permissions");
 }
 
 #[test]
@@ -2279,4 +2290,247 @@ fn access_list_treats_missing_reserved_bytes_as_zero() {
     w.nodes[0].deliver(PAYLOAD_TYPE_REQ, &c, &d);
     w.run(800);
     assert!(replies_to(&w, 0, &c, t).is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// MeshCore 1.19: read-only and guest logins, location withholding
+// ---------------------------------------------------------------------------------------------
+
+/// Logs `c` in with `pw` at `ts`; the reply's `(is_admin, permissions)`, or `None`.
+fn login_as(w: &mut World, c: &Client, ts: u32, pw: &[u8]) -> Option<(u8, u8)> {
+    let rep = w.nodes[0].pub_key();
+    let t = w.t;
+    w.inject(0, &c.login(&rep, ts, pw, ROUTE_TYPE_DIRECT));
+    w.run(400);
+    replies_to(w, 0, c, t).first().map(|(_, b)| (b[6], b[7]))
+}
+
+/// A sensor with `g` as guest and `r` as read-only password, a GPS position and humidity.
+fn sensor_with_shared_passwords() -> World {
+    let (mut w, _) = world_with_client();
+    set_cstr(&mut w.nodes[0].h().prefs.guest_password, "g");
+    set_cstr(&mut w.nodes[0].h().prefs.ro_password, "r");
+    w.nodes[0].board.location = Some((47.5, 19.04, 120.0));
+    w.nodes[0].board.humidity = true;
+    w
+}
+
+/// The LPP record types of a buffer, in order.
+fn lpp_types(b: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    let mut i = 0;
+    while i + 2 < b.len() && b[i] != 0 {
+        v.push(b[i + 1]);
+        i += 2 + meshcore::lpp::LppData::data_size(b[i + 1]);
+    }
+    v
+}
+
+/// The telemetry reply to `c` for a request asking for everything.
+fn telemetry_of(w: &mut World, c: &Client, ts: u32) -> Option<Vec<u8>> {
+    let rep = w.nodes[0].pub_key();
+    let t = w.t;
+    w.inject(0, &c.req(&rep, ts, &[0x03, 0x00]));
+    w.run(500);
+    replies_to(w, 0, c, t).first().map(|r| r.1[4..].to_vec())
+}
+
+#[test]
+fn guest_and_read_only_logins_are_shared_and_never_saved() {
+    let mut w = sensor_with_shared_passwords();
+    let (g, r) = (Client::new(60), Client::new(61));
+    assert_eq!(login_as(&mut w, &g, 10, b"g"), Some((0, PERM_ACL_GUEST)));
+    assert_eq!(
+        login_as(&mut w, &r, 10, b"r"),
+        Some((0, PERM_ACL_READ_ONLY))
+    );
+    for c in [&g, &r] {
+        let e = w.nodes[0]
+            .role
+            .handler()
+            .acl()
+            .get_client(&c.pubk())
+            .unwrap();
+        assert!(e.shared_login && !e.is_saved());
+        assert_eq!(
+            e.permissions & (PERM_RECV_ALERTS_HI | PERM_RECV_ALERTS_LO),
+            0
+        );
+    }
+    w.run(6_000);
+    assert!(
+        !w.saved().contains(SaveMask::ACL),
+        "a shared login arms no ACL write"
+    );
+    let mut buf = [0u8; 32 * meshcore::acl::ACL_RECORD_SIZE];
+    assert_eq!(
+        w.nodes[0].role.handler().acl().save(&mut buf, |_| true),
+        Ok(0)
+    );
+    // The admin password turns the shared entry into a saved admin with the alert bits.
+    let all = PERM_ACL_ADMIN | PERM_RECV_ALERTS_HI | PERM_RECV_ALERTS_LO;
+    assert_eq!(login_as(&mut w, &r, 11, b"password"), Some((1, all)));
+    let e = w.nodes[0]
+        .role
+        .handler()
+        .acl()
+        .get_client(&r.pubk())
+        .unwrap();
+    assert!(!e.shared_login && e.is_saved());
+    // A saved admin logging in with a shared password keeps its role and bits.
+    assert_eq!(login_as(&mut w, &r, 12, b"g"), Some((1, all)));
+    assert_eq!(login_as(&mut w, &r, 13, b"r"), Some((1, all)));
+    // A saved read-only entry (setperm) keeps it too, and is not made shared.
+    let s = Client::new(62);
+    let _ = console(&mut w, 0, &std::format!("setperm {} 1", s.hex()));
+    assert_eq!(
+        login_as(&mut w, &s, 10, b"g"),
+        Some((0, PERM_ACL_READ_ONLY))
+    );
+    assert!(
+        !w.nodes[0]
+            .role
+            .handler()
+            .acl()
+            .get_client(&s.pubk())
+            .unwrap()
+            .shared_login
+    );
+}
+
+#[test]
+fn guest_gets_base_telemetry_and_a_shared_read_only_login_no_location() {
+    let mut w = sensor_with_shared_passwords();
+    let (a, g, r) = (Client::new(50), Client::new(60), Client::new(61));
+    admin_login(&mut w, 0, &a, 100);
+    login_as(&mut w, &g, 10, b"g").expect("guest");
+    login_as(&mut w, &r, 10, b"r").expect("read-only");
+
+    let b = telemetry_of(&mut w, &a, 200).expect("admin");
+    assert_eq!(*w.nodes[0].board.seen_masks.last().unwrap(), 0xFF);
+    assert_eq!(
+        lpp_types(&b),
+        [LPP_VOLTAGE, LPP_GPS, LPP_RELATIVE_HUMIDITY, LPP_TEMPERATURE]
+    );
+    // Guest: base telemetry only (the board is asked with mask 0).
+    let b = telemetry_of(&mut w, &g, 20).expect("guest");
+    assert_eq!(*w.nodes[0].board.seen_masks.last().unwrap(), 0);
+    assert_eq!(lpp_types(&b), [LPP_VOLTAGE, LPP_TEMPERATURE]);
+    // Shared read-only: everything but the location.
+    let b = telemetry_of(&mut w, &r, 20).expect("read-only");
+    assert_eq!(*w.nodes[0].board.seen_masks.last().unwrap(), 0xFD);
+    assert_eq!(
+        lpp_types(&b),
+        [LPP_VOLTAGE, LPP_RELATIVE_HUMIDITY, LPP_TEMPERATURE]
+    );
+    // A saved read-only entry (setperm) is not a shared login: it sees the location.
+    let s = Client::new(63);
+    let _ = console(&mut w, 0, &std::format!("setperm {} 1", s.hex()));
+    login_as(&mut w, &s, 10, b"").expect("blank re-login of a known client");
+    let b = telemetry_of(&mut w, &s, 20).expect("saved read-only");
+    assert!(lpp_types(&b).contains(&LPP_GPS));
+
+    // A guest gets telemetry only: no series and no subscription.
+    let rep = w.nodes[0].pub_key();
+    for (ts, body) in [
+        (21u32, vec![0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        (22, subscribe_body(1, 60, &VOLT_DELTA)),
+    ] {
+        let t = w.t;
+        w.inject(0, &g.req(&rep, ts, &body));
+        w.run(500);
+        assert!(replies_to(&w, 0, &g, t).is_empty(), "{body:?}");
+    }
+    // The read-only login gets the series.
+    let t = w.t;
+    w.inject(0, &r.req(&rep, 21, &[0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    w.run(500);
+    assert_eq!(replies_to(&w, 0, &r, t).len(), 1);
+}
+
+#[test]
+fn shared_read_only_subscriptions_get_no_location() {
+    let mut w = sensor_with_shared_passwords();
+    let (a, r) = (Client::new(50), Client::new(61));
+    admin_login(&mut w, 0, &a, 100);
+    login_as(&mut w, &r, 10, b"r").expect("read-only");
+    let _ = console(&mut w, 0, "region default #team");
+    let rep = w.nodes[0].pub_key();
+    // A GPS movement delta (LPP_GPS record: a distance in the first 4 of its 9 bytes).
+    let gps_delta = [1, LPP_GPS, 0, 0, 0x27, 0x10, 0, 0, 0, 0, 0];
+    let t = w.t;
+    w.inject(0, &r.req(&rep, 20, &subscribe_body(7, 600, &gps_delta)));
+    w.run(500);
+    let b = &replies_to(&w, 0, &r, t)[0].1;
+    assert_eq!(&b[4..8], &[0, 0, 0, 0], "refused: expiry 0");
+    // Mixed with another delta (a digital input, 1 byte; 14 bytes in all) it is refused too.
+    let mixed = [&[2u8, 0, 1][..], &gps_delta[..]].concat();
+    let t = w.t;
+    w.inject(0, &r.req(&rep, 21, &subscribe_body(7, 600, &mixed)));
+    w.run(500);
+    assert_eq!(&replies_to(&w, 0, &r, t)[0].1[4..8], &[0, 0, 0, 0]);
+    // The admin may watch the GPS.
+    let t = w.t;
+    w.inject(0, &a.req(&rep, 200, &subscribe_body(8, 600, &mixed)));
+    w.run(500);
+    assert_eq!(&replies_to(&w, 0, &a, t)[0].1[4..6], &600u16.to_le_bytes());
+    // A voltage subscription is granted, and its pushes carry no GPS record.
+    let t = w.t;
+    w.inject(0, &r.req(&rep, 22, &subscribe_body(7, 600, &VOLT_DELTA)));
+    w.run(500);
+    assert_eq!(&replies_to(&w, 0, &r, t)[0].1[4..6], &600u16.to_le_bytes());
+    let t = w.t;
+    w.nodes[0].rig.rtc.0 += 60;
+    w.run(100);
+    let pr = pushes(&w, &r, 7, t);
+    assert_eq!(pr.len(), 1);
+    assert_eq!(
+        lpp_types(&pr[0].1[8..]),
+        [LPP_VOLTAGE, LPP_RELATIVE_HUMIDITY, LPP_TEMPERATURE]
+    );
+}
+
+#[test]
+fn copy_without_gps_and_gps_delta_scan() {
+    let mut lpp = crate::board::TelemetryLpp::new();
+    let _ = lpp.add_voltage(1, 4.0);
+    let _ = lpp.add_gps(1, 1.0, 2.0, 3.0);
+    let _ = lpp.add_temperature(1, 20.0);
+    let b = lpp.as_bytes();
+    let mut out = [0u8; 64];
+    let n = copy_telem_without_gps(&mut out, b);
+    assert_eq!(lpp_types(&out[..n]), [LPP_VOLTAGE, LPP_TEMPERATURE]);
+    assert_eq!(n, b.len() - 11);
+    // A truncated last record ends the copy.
+    let n = copy_telem_without_gps(&mut out, &b[..b.len() - 1]);
+    assert_eq!(lpp_types(&out[..n]), [LPP_VOLTAGE]);
+    assert_eq!(copy_telem_without_gps(&mut out, &[]), 0);
+    // The delta list is walked by each type's size.
+    assert!(!has_gps_delta(&VOLT_DELTA));
+    assert!(has_gps_delta(&[1, LPP_GPS, 0, 0, 0]));
+    assert!(has_gps_delta(&[1, LPP_VOLTAGE, 0, 5, 2, LPP_GPS, 0, 0]));
+    assert!(
+        !has_gps_delta(&[1, LPP_VOLTAGE, 0, LPP_GPS]),
+        "a value byte"
+    );
+    assert!(!has_gps_delta(&[]));
+}
+
+#[test]
+fn blank_relogin_refreshes_last_activity() {
+    let (mut w, c) = world_with_client();
+    admin_login(&mut w, 0, &c, 100);
+    let act = |w: &World| {
+        w.nodes[0]
+            .role
+            .handler()
+            .acl()
+            .get_client(&c.pubk())
+            .unwrap()
+            .last_activity
+    };
+    assert_eq!(act(&w), T0_RTC);
+    w.nodes[0].rig.rtc.0 += 3600;
+    assert!(login_as(&mut w, &c, 101, b"").is_some());
+    assert_eq!(act(&w), T0_RTC + 3600);
 }

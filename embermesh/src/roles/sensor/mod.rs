@@ -390,7 +390,7 @@ impl<R: Radio> SensorRole<R> {
                     let mut entropy = [0u8; 2];
                     sys.env.rng.fill_bytes(&mut entropy);
                     let mut telemetry = None;
-                    if let Some(mask) = SensorMesh::telemetry_mask(&job) {
+                    if let Some(mask) = self.zc.inner().telemetry_mask(&job) {
                         let mut lpp = TelemetryLpp::new();
                         build_telemetry(&mut *sys.board, mask, &mut lpp);
                         telemetry = Some(lpp);
