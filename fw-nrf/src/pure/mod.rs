@@ -6,6 +6,7 @@
 pub mod battery;
 pub mod blink;
 pub mod bond_erase;
+pub mod cli_caps;
 pub mod epd_sched;
 pub mod fault_guard;
 pub mod find_silence;

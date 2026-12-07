@@ -16,6 +16,7 @@ epd = []
 
 [dependencies]
 em-app = { path = "../../em-app" }
+embermesh = { path = "../../embermesh" }
 em-maint = { path = "../../em-maint" }
 heapless = "0.9"
 

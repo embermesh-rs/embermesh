@@ -717,7 +717,7 @@ fn build_defaults(spec: &BoardSpec) -> BuildDefaults {
 
 /// The CLI facts of this build.
 fn cli_caps(kind: RoleKind, spec: &BoardSpec) -> CliCaps {
-    CliCaps {
+    let caps = CliCaps {
         role: match kind {
             RoleKind::Repeater => CliRole::Repeater,
             RoleKind::Companion => CliRole::Companion,
@@ -735,7 +735,9 @@ fn cli_caps(kind: RoleKind, spec: &BoardSpec) -> CliCaps {
         battery_full_mv: spec.battery_full_mv,
         build: build_defaults(spec),
         ..CliCaps::repeater()
-    }
+    };
+    // The panel and the buzzer: without them `get buzzer` is `??: buzzer`.
+    pure::cli_caps::with_display(caps, spec.display.as_ref().map(|d| d.buzzer))
 }
 
 /// Runs the firmware from step 5 of the boot on: never returns. `link` is the companion link
