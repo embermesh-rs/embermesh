@@ -1805,3 +1805,211 @@ fn dc_fs_status_without_a_terminal_irq_is_not_trusted() {
     assert!(block_on(d.take_irq()).unwrap().is_empty());
     assert_eq!(d.mode(), Mode::Rx);
 }
+
+/// Services `first` as its own `take_irq`, optionally re-enters RX, then arms a frame with
+/// `second` and services that too. Returns the device and the shared fake for reads.
+fn two_step(first: u16, rearm: bool, second: u16) -> (Dut, Shared) {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    block_on(d.start_rx_continuous()).unwrap();
+    f.borrow_mut().irq = first;
+    block_on(d.take_irq()).unwrap();
+    if rearm {
+        block_on(d.start_rx_continuous()).unwrap();
+    }
+    arm_frame(&f, second, 20);
+    f.borrow_mut()
+        .regs
+        .insert(REG_LORA_RX_HEADER_CRC, LORA_RX_HEADER_CRC_ON);
+    block_on(d.take_irq()).unwrap();
+    (d, f)
+}
+
+#[test]
+fn header_valid_in_an_earlier_take_irq_still_gives_a_damaged_read() {
+    let (mut d, _) = two_step(IRQ_HEADER_VALID, false, IRQ_RX_DONE | IRQ_CRC_ERR);
+    let mut buf = [0u8; 255];
+    let r = block_on(d.read_rx_any(&mut buf));
+    assert!(matches!(r, Ok(RxRead::Damaged(m)) if m.len == 20), "{r:?}");
+    assert_eq!(&buf[..20], &(0..20).collect::<Vec<u8>>()[..]);
+    // The latch is spent with the frame.
+    assert_eq!(block_on(d.read_rx_any(&mut buf)), Err(Error::NoFrame));
+}
+
+#[test]
+fn read_rx_keeps_rejecting_a_crc_failure_after_an_earlier_header() {
+    let (mut d, _) = two_step(IRQ_HEADER_VALID, false, IRQ_RX_DONE | IRQ_CRC_ERR);
+    let mut buf = [0u8; 255];
+    assert_eq!(block_on(d.read_rx(&mut buf)), Err(Error::Crc));
+}
+
+#[test]
+fn header_error_alone_never_becomes_damaged() {
+    let (mut d, _) = two_step(IRQ_HEADER_ERR, false, IRQ_RX_DONE | IRQ_CRC_ERR);
+    let mut buf = [0u8; 255];
+    assert_eq!(block_on(d.read_rx_any(&mut buf)), Err(Error::Crc));
+}
+
+#[test]
+fn header_memory_is_dropped_on_timeout_and_rx_reentry() {
+    let mut buf = [0u8; 255];
+    let (mut d, _) = two_step(
+        IRQ_HEADER_VALID | IRQ_TIMEOUT,
+        false,
+        IRQ_RX_DONE | IRQ_CRC_ERR,
+    );
+    assert_eq!(block_on(d.read_rx_any(&mut buf)), Err(Error::Crc));
+    let (mut d, _) = two_step(IRQ_HEADER_VALID, true, IRQ_RX_DONE | IRQ_CRC_ERR);
+    assert_eq!(block_on(d.read_rx_any(&mut buf)), Err(Error::Crc));
+}
+
+/// Services a HEADER_VALID on its own, as the radio service does at the header interrupt.
+fn latch_header(d: &mut Dut, f: &Shared) {
+    f.borrow_mut().irq = IRQ_HEADER_VALID;
+    block_on(d.take_irq()).unwrap();
+}
+
+/// A frame whose payload CRC failed and whose header interrupt was never seen: services it and
+/// reads it with `read_rx_any`. FS status with a terminal IRQ is what a duty-cycled chip shows.
+fn crc_only_read(d: &mut Dut, f: &Shared) -> Result<RxRead, Error<Infallible>> {
+    arm_frame(f, IRQ_RX_DONE | IRQ_CRC_ERR, 20);
+    f.borrow_mut().status = 0xC4;
+    block_on(d.take_irq()).unwrap();
+    let mut buf = [0u8; 255];
+    block_on(d.read_rx_any(&mut buf))
+}
+
+/// Latches a header on a chip in continuous RX, runs `path`, then checks that a CRC-only frame
+/// is not captured as damaged.
+fn latch_then_path_drops_it(path: impl FnOnce(&mut Dut, &Shared)) {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    block_on(d.start_rx_continuous()).unwrap();
+    latch_header(&mut d, &f);
+    path(&mut d, &f);
+    assert_eq!(crc_only_read(&mut d, &f), Err(Error::Crc));
+}
+
+#[test]
+fn header_memory_is_dropped_by_standby() {
+    latch_then_path_drops_it(|d, _| block_on(d.standby()).unwrap());
+}
+
+#[test]
+fn header_memory_is_dropped_by_sleep() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    block_on(d.start_rx_continuous()).unwrap();
+    latch_header(&mut d, &f);
+    block_on(d.sleep()).unwrap();
+    // Bring the chip back without any call that resets the IRQ state itself.
+    block_on(d.probe()).unwrap();
+    block_on(d.init(&HW)).unwrap();
+    block_on(d.configure(&modem())).unwrap();
+    assert_eq!(crc_only_read(&mut d, &f), Err(Error::Crc));
+}
+
+#[test]
+fn header_memory_is_dropped_by_agc_reset() {
+    latch_then_path_drops_it(|d, _| block_on(d.agc_reset()).unwrap());
+}
+
+#[test]
+fn header_memory_is_dropped_by_start_rx_duty_cycle() {
+    latch_then_path_drops_it(|d, _| assert_eq!(block_on(d.start_rx_duty_cycle(&WIN)), Ok(true)));
+}
+
+#[test]
+fn header_memory_is_dropped_by_start_tx() {
+    latch_then_path_drops_it(|d, _| block_on(d.start_tx(&[1, 2, 3])).unwrap());
+}
+
+#[test]
+fn header_memory_is_dropped_by_cad_probe() {
+    for det in [false, true] {
+        latch_then_path_drops_it(|d, f| {
+            f.borrow_mut().cad_result = Some(det);
+            block_on(d.cad_probe(&cad_params_for(&modem()), 2000)).unwrap();
+        });
+    }
+}
+
+#[test]
+fn header_memory_is_dropped_by_cad() {
+    latch_then_path_drops_it(|d, f| {
+        f.borrow_mut().cad_result = Some(false);
+        block_on(d.cad(&cad_params_for(&modem()))).unwrap();
+    });
+}
+
+#[test]
+fn header_memory_is_dropped_by_the_duty_cycle_heal() {
+    let f = Fake::sx1262();
+    let mut d = cycling(&f);
+    f.borrow_mut().irq = IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID;
+    assert!(!block_on(d.take_irq()).unwrap().is_empty());
+    // STBY_RC with nothing terminal: a command beat the chip into sleep; the cycle restarts.
+    f.borrow_mut().irq = 0;
+    f.borrow_mut().status = 0x22;
+    assert!(block_on(d.take_irq()).unwrap().is_empty());
+    assert_eq!(d.dc_heals(), 1);
+    assert_eq!(crc_only_read(&mut d, &f), Err(Error::Crc));
+}
+
+#[test]
+fn header_memory_is_dropped_by_dc_rearm_after_a_read_wake() {
+    let f = Fake::sx1262();
+    let mut d = cycling(&f);
+    f.borrow_mut().irq = IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID;
+    assert!(!block_on(d.take_irq()).unwrap().is_empty());
+    // A sleeping chip read through `rssi_inst` is woken and its cycle restarted.
+    f.borrow_mut().busy_high = true;
+    block_on(d.rssi_inst()).unwrap();
+    assert_eq!(crc_only_read(&mut d, &f), Err(Error::Crc));
+}
+
+#[test]
+fn damaged_capture_works_with_the_header_taken_in_duty_cycle_mode() {
+    let f = Fake::sx1262();
+    let mut d = cycling(&f);
+    f.borrow_mut()
+        .regs
+        .insert(REG_LORA_RX_HEADER_CRC, LORA_RX_HEADER_CRC_ON);
+    // Chip awake in RX with a valid header: read through dc_irq_read and dc_settle.
+    f.borrow_mut().irq = IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID;
+    let irq = block_on(d.take_irq()).unwrap();
+    assert!(irq.contains(Irq::HEADER_VALID));
+    assert_eq!(f.borrow().irq & IRQ_HEADER_VALID, 0);
+    let r = crc_only_read(&mut d, &f);
+    assert!(matches!(r, Ok(RxRead::Damaged(m)) if m.len == 20), "{r:?}");
+}
+
+#[test]
+fn a_plain_read_rx_spends_the_header_memory() {
+    let (mut d, f) = two_step(IRQ_HEADER_VALID, false, IRQ_RX_DONE | IRQ_CRC_ERR);
+    let mut buf = [0u8; 255];
+    assert_eq!(block_on(d.read_rx(&mut buf)), Err(Error::Crc));
+    // A second CRC-failed frame with no header interrupt of its own, no re-arm in between.
+    assert_eq!(crc_only_read(&mut d, &f), Err(Error::Crc));
+}
+
+#[test]
+fn damaged_read_of_an_empty_frame_after_a_latched_header_is_not_damaged() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    block_on(d.start_rx_continuous()).unwrap();
+    latch_header(&mut d, &f);
+    arm_frame(&f, IRQ_RX_DONE | IRQ_CRC_ERR, 0);
+    block_on(d.take_irq()).unwrap();
+    let mut buf = [0u8; 255];
+    assert_eq!(block_on(d.read_rx_any(&mut buf)), Err(Error::Crc));
+}
+
+#[test]
+fn clean_frame_after_an_earlier_header_is_unchanged() {
+    let (mut d, _) = two_step(IRQ_HEADER_VALID, false, IRQ_RX_DONE);
+    let mut buf = [0u8; 255];
+    let r = block_on(d.read_rx_any(&mut buf));
+    assert!(matches!(r, Ok(RxRead::Clean(m)) if m.len == 20), "{r:?}");
+    assert_eq!(&buf[..20], &(0..20).collect::<Vec<u8>>()[..]);
+}
