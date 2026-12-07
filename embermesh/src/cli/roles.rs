@@ -108,55 +108,26 @@ pub(crate) fn server(cx: &mut Cx<'_>, command: &[u8], role: Role) {
 fn sensor_io(cx: &mut Cx<'_>, command: &[u8]) {
     if let Some(args) = command.strip_prefix(b"io ") {
         let g = cx.host.gpio();
-        let parsed = match args.first() {
-            Some(b'r') => scanf_hex(&args[1..]).map(|v| g & !v),
-            Some(b's') => scanf_hex(&args[1..]).map(|v| v | g),
-            Some(b't') => scanf_hex(&args[1..]).map(|v| v ^ g),
-            _ => scanf_hex(args),
+        let op = args.first().copied().unwrap_or(0);
+        let bits = if matches!(op, b'r' | b's' | b't') {
+            &args[1..]
+        } else {
+            args
         };
-        let Some(v) = parsed else {
+        let (v, ok) = strtoul_hex(bits);
+        if !ok {
             say!(cx, "Err - bad params");
             return;
-        };
-        cx.host.set_gpio(v);
+        }
+        cx.host.set_gpio(match op {
+            b'r' => g & !v,
+            b's' => v | g,
+            b't' => v ^ g,
+            _ => v,
+        });
     }
     let g = cx.host.gpio();
     reply!(cx, "{g:x}");
-}
-
-/// `sscanf(s, "%x", &v) == 1`: leading white space, an optional sign and `0x`, then at least one
-/// hex digit; the rest of the text is ignored. A value over 32 bits keeps its low bits.
-fn scanf_hex(s: &[u8]) -> Option<u32> {
-    let s = s.split(|&b| b == 0).next().unwrap_or_default();
-    let mut i = s
-        .iter()
-        .take_while(|b| matches!(**b, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r'))
-        .count();
-    let neg = match s.get(i) {
-        Some(b'-') => {
-            i += 1;
-            true
-        }
-        Some(b'+') => {
-            i += 1;
-            false
-        }
-        _ => false,
-    };
-    if s.get(i) == Some(&b'0')
-        && matches!(s.get(i + 1), Some(b'x' | b'X'))
-        && s.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
-    {
-        i += 2;
-    }
-    let mut v: u32 = 0;
-    let mut digits = 0;
-    while let Some(d) = s.get(i).and_then(|&b| char::from(b).to_digit(16)) {
-        v = v.wrapping_mul(16).wrapping_add(d);
-        digits += 1;
-        i += 1;
-    }
-    (digits > 0).then(|| if neg { v.wrapping_neg() } else { v })
 }
 
 /// `setperm <perms hex> <pubkey hex>` (app) or `setperm <pubkey hex> <perms decimal>` (Arduino).
@@ -168,7 +139,7 @@ fn setperm(cx: &mut Cx<'_>, args: &[u8]) {
     let (first, second) = (&args[..sp], &args[sp + 1..]);
     // A first part of one or two characters is the permissions.
     let (hex, perms) = if first.len() <= 2 {
-        (second, strtol_hex(first) as u8)
+        (second, strtoul_hex(first).0 as u8)
     } else {
         (first, atoi(second) as u8)
     };
@@ -187,20 +158,17 @@ fn setperm(cx: &mut Cx<'_>, args: &[u8]) {
     }
 }
 
-/// `strtol(s, nullptr, 16)` for the short permission field.
-fn strtol_hex(s: &[u8]) -> i64 {
+/// `strtoul(s, nullptr, 16)` and whether it read a digit, so that `sscanf(s, "%x") == 1` is the
+/// flag: leading white space, an optional sign and `0x`, then hex digits; the rest is ignored.
+/// A value over 32 bits saturates; a minus sign negates.
+fn strtoul_hex(s: &[u8]) -> (u32, bool) {
     let mut i = s
         .iter()
         .take_while(|b| matches!(**b, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r'))
         .count();
-    let mut neg = false;
-    match s.get(i) {
-        Some(b'-') => {
-            neg = true;
-            i += 1;
-        }
-        Some(b'+') => i += 1,
-        _ => {}
+    let neg = s.get(i) == Some(&b'-');
+    if matches!(s.get(i), Some(b'-' | b'+')) {
+        i += 1;
     }
     if s.get(i) == Some(&b'0')
         && matches!(s.get(i + 1), Some(b'x' | b'X'))
@@ -208,12 +176,13 @@ fn strtol_hex(s: &[u8]) -> i64 {
     {
         i += 2;
     }
-    let mut v: i64 = 0;
+    let start = i;
+    let mut v: u32 = 0;
     while let Some(d) = s.get(i).and_then(|&b| char::from(b).to_digit(16)) {
-        v = (v * 16 + i64::from(d)).min(i64::from(i32::MAX));
+        v = v.saturating_mul(16).saturating_add(d);
         i += 1;
     }
-    if neg { -v } else { v }
+    (if neg { v.wrapping_neg() } else { v }, i > start)
 }
 
 /// The commands upstream's companion handles; a remote contact reaches nothing else.

@@ -3604,6 +3604,11 @@ fn sensor_io_reads_and_writes_whole_words_only() {
     eq(&mut m, "io t 3", "82");
     eq(&mut m, "io r 0", "82");
     assert_eq!(m.gpio_writes, [5, 0xa0, 0, 0x81, 0x82, 0x82]);
+    // A whole 32-bit word; more digits saturate, as `strtoul` does.
+    eq(&mut m, "io ffffffff", "ffffffff");
+    eq(&mut m, "io 123456789", "ffffffff");
+    eq(&mut m, "io r 0xf0", "ffffff0f");
+    m.gpio_writes.truncate(6);
     // Unreadable hex is refused and writes nothing.
     for bad in ["io zz", "io ", "io r", "io s zz", "io t", "io x"] {
         eq(&mut m, bad, "Err - bad params");

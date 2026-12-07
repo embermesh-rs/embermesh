@@ -560,6 +560,7 @@ const ADVERT_LOC_SHARE: u8 = 1;
 /// `set gps duty`. Approximate against upstream: `gps once -s` and `gps sync` do not set a flag
 /// to take the next fix's time (every validated fix sets the clock here already), and there is
 /// no hardware enable switch to report as `Error, gps hw switch off`.
+#[inline(never)]
 fn gps_command(cx: &mut Cx<'_>, command: &[u8]) -> bool {
     let found = cx.host.gps_detected();
     if command == b"gps" || command == b"gps fix" {
@@ -680,6 +681,7 @@ fn first_fix_secs(pref: i32) -> u32 {
 }
 
 /// `gps once [-s]`: one acquisition, whatever the GPS was doing.
+#[inline(never)]
 fn gps_once(cx: &mut Cx<'_>, found: bool) {
     if !found {
         say!(cx, "Error, gps provider not found");
@@ -700,6 +702,7 @@ fn gps_once(cx: &mut Cx<'_>, found: bool) {
 }
 
 /// `gps fix_stats`: `> ttf:<last>/<max> ok:<n> miss:<n>`, `-` for the times before any fix.
+#[inline(never)]
 fn gps_fix_stats(cx: &mut Cx<'_>) {
     let s = cx.host.gps_fix_stats();
     cx.r.truncate(cx.base);
@@ -720,17 +723,14 @@ fn gps_fix_stats(cx: &mut Cx<'_>) {
 
 /// `gps_cli_parse_period`: digits, then an optional `s`, `m`, `h` or `d`. Saturates at
 /// `u32::MAX` seconds; `None` for anything else (empty, a sign, a fraction, junk).
+#[inline(never)]
 fn parse_gps_period(arg: &[u8]) -> Option<u32> {
     let digits = arg.iter().take_while(|b| b.is_ascii_digit()).count();
     if digits == 0 {
         return None;
     }
-    let value = arg[..digits].iter().fold(0u64, |v, &d| {
-        if v <= u64::from(u32::MAX) {
-            v * 10 + u64::from(d - b'0')
-        } else {
-            v
-        }
+    let value = arg[..digits].iter().fold(0u32, |v, &d| {
+        v.saturating_mul(10).saturating_add(u32::from(d - b'0'))
     });
     let mult = match &arg[digits..] {
         b"" | b"s" => 1,
@@ -739,10 +739,12 @@ fn parse_gps_period(arg: &[u8]) -> Option<u32> {
         b"d" => 86_400,
         _ => return None,
     };
-    Some(u32::try_from(value.saturating_mul(mult)).unwrap_or(u32::MAX))
+    Some(value.saturating_mul(mult))
 }
 
-/// `gps_cli_duration`: one unit, rounded down (`45s`, `12m`, `3h`).
+/// `gps_cli_duration`: one unit, rounded down (`45s`, `12m`, `3h`). Not inlined: it is called
+/// from several replies and each copy costs flash.
+#[inline(never)]
 fn write_gps_duration(out: &mut impl Write, secs: u32) {
     let _ = if secs < 60 {
         write!(out, "{secs}s")
@@ -1629,6 +1631,7 @@ fn get_gps(cx: &mut Cx<'_>) {
 /// Bluetooth name, the buzzer state, the time zone and the ADC multiplier. True if `config` was
 /// one of them; the ZephCore forms and extras behind them (`get buzzer mode`, ...) are reached
 /// through the common handler.
+#[inline(never)]
 fn companion_get(cx: &mut Cx<'_>, config: &[u8]) -> bool {
     match config {
         b"ble.name" => {
@@ -1668,6 +1671,7 @@ fn companion_get(cx: &mut Cx<'_>, config: &[u8]) -> bool {
 }
 
 /// `set` commands in the form of MeshCore 1.19's companion; see [`companion_get`].
+#[inline(never)]
 fn companion_set(cx: &mut Cx<'_>, config: &[u8]) -> bool {
     if config == b"ble.name" {
         cx.host.prefs_mut().ble_name[0] = 0;
@@ -1692,7 +1696,7 @@ fn companion_set(cx: &mut Cx<'_>, config: &[u8]) -> bool {
         // `atof`: text that is no number is 0; `default` is this port's extra. Any float in
         // range is kept as given; the clock rounds it to the quarter hour.
         let tz = if is_default(arg) {
-            defaults(cx).tz_offset
+            0.0
         } else {
             atof(arg) as f32
         };
