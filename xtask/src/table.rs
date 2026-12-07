@@ -435,8 +435,10 @@ const ESP_COMPANION_TARGET: u32 = 1184;
 /// key about 18 KiB. ZephCore's XIAO ESP32-S3 repeater with WiFi OTA is about 778 KiB. Lowered
 /// from 872 to 838 KiB with opt-level "z" for most crates: measured 830 to 834 KiB, from 841 to
 /// 843 KiB. Lowered from 838 to 830 KiB with the WARN log level (`warn-logs`): measured 823 to
-/// 826 KiB.
-const ESP_OTA_TARGET: u32 = 830;
+/// 826 KiB. Raised from 830 to 832 KiB for MeshCore 1.19's `gps once|firstfix|fix_stats` and the
+/// companion and sensor CLI forms (about 3 KiB, after outlining them took 1.5 KiB back): measured
+/// 830.6 KiB.
+const ESP_OTA_TARGET: u32 = 832;
 /// Warn target (KiB) of the ESP32-S3 `*-uplink` repeater and room server: 1355 to 1356 KiB with
 /// the broker uplink (feature `wifi`, which includes WiFi OTA), up from 866 to 868 KiB with WiFi
 /// OTA alone. The WiFi station with DHCP and DNS, MbedTLS, the MQTT and WebSocket clients, the
@@ -452,13 +454,16 @@ const ESP_OTA_TARGET: u32 = 830;
 /// to 1090 KiB. Lowered from 1094 to 1085 KiB with the WARN log level (`warn-logs`): measured
 /// 1078 to 1081 KiB. Raised from 1085 to 1096 KiB for SHA-1 and RSA-PSS certificates in MbedTLS
 /// (`alg-sha1`, `alg-rsa-pss`; without them a broker chain signed with either does not even parse,
-/// in either TLS mode): measured 1090 to 1093 KiB.
-const ESP_UPLINK_TARGET: u32 = 1096;
+/// in either TLS mode): measured 1090 to 1093 KiB. Raised from 1096 to 1098 KiB for MeshCore
+/// 1.19's gps and companion CLI forms (as the plain repeater): measured 1096.1 KiB.
+const ESP_UPLINK_TARGET: u32 = 1098;
 /// Warn target (KiB) of the ESP32-S3 sensor and KISS modem (no WiFi): 291 to 414 KiB, the OTA
 /// boot check and confirmation (linked into every image) included. Lowered from 436 to 418 KiB
 /// with opt-level "z" for most crates (the sensor was 421 KiB). The KISS modem builds with the
-/// WARN log level (288 KiB); the sensor keeps INFO (413 KiB), which this target is set by.
-const ESP_TARGET: u32 = 418;
+/// WARN log level (288 KiB); the sensor keeps INFO (413 KiB), which this target is set by. Raised
+/// from 418 to 420 KiB for MeshCore 1.19's gps and companion CLI forms and the sensor's `io`
+/// writes (as the plain repeater): measured 418.6 KiB.
+const ESP_TARGET: u32 = 420;
 /// Warn target (KiB) of the ESP32-S3 observers: 1004 KiB (XIAO and RAK3112; they were 1266 KiB
 /// before the from-C MbedTLS profile, `tls-min`, and the removal of the OTA hotspot, which the
 /// observer does not use: its upload page runs on its station). Up from 1241 KiB at that time with
