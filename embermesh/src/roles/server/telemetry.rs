@@ -102,51 +102,44 @@ fn read_gps(b: &[u8]) -> (f32, f32) {
 }
 
 /// Earth radius of `GPSLocHelper::calcGreatArcMeters`, metres.
-const EARTH_RADIUS_M: f64 = 6_371e3;
+const EARTH_RADIUS_M: f32 = 6_371e3;
 
 /// `sin` for any `x` (radians), without `libm`: reduced to `[-pi/2, pi/2]`, then the Taylor
-/// series to `x^17` (error below 1e-11 there). Only the movement test below uses it.
-fn sin(x: f64) -> f64 {
-    use core::f64::consts::{FRAC_PI_2, PI, TAU};
+/// series to `x^11` (error below 1e-7 there, under the `f32` step). `f32`, as the hardware FPUs
+/// of the boards (and upstream's `float` inputs). Only the movement test below uses it.
+fn sin(x: f32) -> f32 {
+    use core::f32::consts::{FRAC_PI_2, PI, TAU};
     let k = x / TAU;
     // Nearest whole turn (`as` truncates toward zero and saturates; inputs here are small).
     let k = if k >= 0.0 {
-        (k + 0.5) as i64
+        (k + 0.5) as i32
     } else {
-        (k - 0.5) as i64
+        (k - 0.5) as i32
     };
-    let mut r = x - k as f64 * TAU; // now in [-pi, pi]
+    let mut r = x - k as f32 * TAU; // now in [-pi, pi]
     if r > FRAC_PI_2 {
         r = PI - r;
     } else if r < -FRAC_PI_2 {
         r = -PI - r;
     }
     let r2 = r * r;
-    // Horner over 1 - r^2/(2*3) (1 - r^2/(4*5) (1 - ...)).
-    let mut acc = 1.0;
-    let mut n = 16.0;
-    while n >= 2.0 {
-        acc = 1.0 - r2 / (n * (n + 1.0)) * acc;
-        n -= 2.0;
-    }
-    r * acc
+    r * (1.0
+        - r2 / 6.0 * (1.0 - r2 / 20.0 * (1.0 - r2 / 42.0 * (1.0 - r2 / 72.0 * (1.0 - r2 / 110.0)))))
 }
 
 /// Whether the great-circle distance between two positions (degrees) is more than `min_m`
 /// metres (`GPSLocHelper::calcGreatArcMeters(...) > min_distance`). The haversine term is
 /// compared with the one of `min_m` instead of taking `asin` and `sqrt`, which `core` lacks:
-/// both are increasing, so the result is the same.
+/// both are increasing, so the result is the same up to rounding. The differences are taken in
+/// degrees first, as upstream, so close positions keep their precision.
 pub(crate) fn moved_more_than(prev: (f32, f32), curr: (f32, f32), min_m: f32) -> bool {
-    let rad = |deg: f32| f64::from(deg).to_radians();
-    let (lat1, lon1) = (rad(prev.0), rad(prev.1));
-    let (lat2, lon2) = (rad(curr.0), rad(curr.1));
-    let half_dlat = sin((lat1 - lat2) / 2.0);
-    let half_dlon = sin((lon1 - lon2) / 2.0);
-    let cos = |x: f64| sin(x + core::f64::consts::FRAC_PI_2);
-    let a = half_dlat * half_dlat + half_dlon * half_dlon * cos(lat1) * cos(lat2);
+    let half_dlat = sin((prev.0 - curr.0).to_radians() / 2.0);
+    let half_dlon = sin((prev.1 - curr.1).to_radians() / 2.0);
+    let cos = |deg: f32| sin(deg.to_radians() + core::f32::consts::FRAC_PI_2);
+    let a = half_dlat * half_dlat + half_dlon * half_dlon * cos(prev.0) * cos(curr.0);
     // The longest arc is half the circumference: no larger minimum is ever exceeded.
-    let half_angle = f64::from(min_m) / (2.0 * EARTH_RADIUS_M);
-    if half_angle.is_nan() || half_angle >= core::f64::consts::FRAC_PI_2 {
+    let half_angle = min_m / (2.0 * EARTH_RADIUS_M);
+    if half_angle.is_nan() || half_angle >= core::f32::consts::FRAC_PI_2 {
         return false;
     }
     if half_angle < 0.0 {
@@ -243,9 +236,9 @@ mod tests {
 
     #[test]
     fn sin_matches_std_over_several_turns() {
-        let mut x = -20.0f64;
+        let mut x = -20.0f32;
         while x < 20.0 {
-            assert!((sin(x) - x.sin()).abs() < 1e-10, "{x}");
+            assert!((sin(x) - x.sin()).abs() < 1e-5, "{x}");
             x += 0.0137;
         }
         assert_eq!(sin(0.0), 0.0);
@@ -256,7 +249,7 @@ mod tests {
         let r = |d: f32| f64::from(d).to_radians();
         let (dl, dn) = (r(a.0 - b.0), r(a.1 - b.1));
         let h = (dl / 2.0).sin().powi(2) + (dn / 2.0).sin().powi(2) * r(b.0).cos() * r(a.0).cos();
-        EARTH_RADIUS_M * 2.0 * h.sqrt().asin()
+        f64::from(EARTH_RADIUS_M) * 2.0 * h.sqrt().asin()
     }
 
     #[test]
@@ -271,7 +264,8 @@ mod tests {
         ];
         for (a, b) in cases {
             let d = arc_m(a, b);
-            for f in [0.5, 0.9, 0.999, 1.001, 1.1, 2.0] {
+            // Within 1 % of the arc the f32 rounding may decide either way, as upstream's.
+            for f in [0.5, 0.9, 0.99, 1.01, 1.1, 2.0] {
                 let min = (d * f) as f32;
                 assert_eq!(
                     moved_more_than(a, b, min),

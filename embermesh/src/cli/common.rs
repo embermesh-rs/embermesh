@@ -42,17 +42,33 @@ const CLKREBOOT_TIME: u32 = 1_715_770_351;
 const LEDS_RADIO_NAMES: [&str; 4] = ["tx", "rx", "all", "off"];
 const LEDS_HB_NAMES: [&str; 4] = ["all", "hb", "unread", "off"];
 
-/// `src` (to its first NUL) in a zero-padded 16-byte password buffer, cut to 15 bytes
-/// (`StrHelper::strncpy`), wiped on drop.
-fn pw_buf(src: &[u8]) -> zeroize::Zeroizing<[u8; 16]> {
-    let mut b = zeroize::Zeroizing::new([0u8; 16]);
-    strzcpy(&mut b[..], src);
-    b
-}
+/// The admin, guest and read-only passwords, in that order (the `which` of
+/// [`store_password`]).
+const PW_ADMIN: usize = 0;
+const PW_GUEST: usize = 1;
+const PW_RO: usize = 2;
 
-/// `strcmp` of two NUL-terminated password buffers.
-fn pw_eq(a: &[u8], b: &[u8]) -> bool {
-    crate::prefs::cstr_bytes(a) == crate::prefs::cstr_bytes(b)
+/// MeshCore 1.19: stores `arg` (cut to 15 bytes, as `StrHelper::strncpy`) as password `which`
+/// and saves the prefs, unless it is non-empty and equal to one of the other two, which replies
+/// `err` and changes nothing. Returns whether it was stored.
+fn store_password(cx: &mut Cx<'_>, which: usize, arg: &[u8], err: &str) -> bool {
+    let mut pw = zeroize::Zeroizing::new([0u8; 16]);
+    strzcpy(&mut pw[..], arg);
+    let p = cx.host.prefs();
+    let mine = crate::prefs::cstr_bytes(&pw[..]);
+    let clash = !mine.is_empty()
+        && [&p.password, &p.guest_password, &p.ro_password]
+            .iter()
+            .enumerate()
+            .any(|(i, o)| i != which && crate::prefs::cstr_bytes(&o[..]) == mine);
+    if clash {
+        say!(cx, err);
+        return false;
+    }
+    let p = cx.host.prefs_mut();
+    *[&mut p.password, &mut p.guest_password, &mut p.ro_password][which] = *pw;
+    cx.save_prefs();
+    true
 }
 
 /// `cliDefaults()`: the prefs of a factory-fresh node.
@@ -269,16 +285,10 @@ pub(crate) fn handle_command(cx: &mut Cx<'_>, command: &[u8]) {
         say!(cx, "Error: empty admin password");
     } else if command.starts_with(b"password ") {
         // MeshCore 1.19: the admin password must differ from the guest password and from a
-        // set read-only password, or a login could not tell the roles apart.
-        let pw = pw_buf(&command[9..]);
-        let p = cx.host.prefs();
-        if pw_eq(&pw[..], &p.guest_password)
-            || (p.ro_password[0] != 0 && pw_eq(&pw[..], &p.ro_password))
-        {
-            say!(cx, "Error, must differ from guest and ro passwords");
-        } else {
-            cx.host.prefs_mut().password = *pw;
-            cx.save_prefs();
+        // set read-only password, or a login could not tell the roles apart. (It is not empty
+        // here, so an empty one of the others never matches.)
+        let err = "Error, must differ from guest and ro passwords";
+        if store_password(cx, PW_ADMIN, &command[9..], err) {
             cx.r.truncate(cx.base);
             cx.r.push_str("password now: ");
             let pw = cx.host.prefs().password;
@@ -1814,13 +1824,12 @@ pub(crate) fn handle_set_cmd(cx: &mut Cx<'_>, config: &[u8]) {
         }
     } else if let Some(arg) = config.strip_prefix(b"guest.password ") {
         // MeshCore 1.19: a set guest password must differ from the admin and read-only ones.
-        let pw = pw_buf(arg);
-        let p = cx.host.prefs();
-        if pw[0] != 0 && (pw_eq(&pw[..], &p.password) || pw_eq(&pw[..], &p.ro_password)) {
-            say!(cx, "Error, must differ from admin and ro passwords");
-        } else {
-            cx.host.prefs_mut().guest_password = *pw;
-            cx.save_prefs();
+        if store_password(
+            cx,
+            PW_GUEST,
+            arg,
+            "Error, must differ from admin and ro passwords",
+        ) {
             say!(cx, "OK");
         }
     } else if caps.role != Role::Companion
@@ -1829,13 +1838,13 @@ pub(crate) fn handle_set_cmd(cx: &mut Cx<'_>, config: &[u8]) {
     {
         // MeshCore 1.19: `set ro.password` with no value clears it (read-only logins off); a
         // set one must differ from the admin and guest passwords.
-        let pw = pw_buf(config.get(12..).unwrap_or_default());
-        let p = cx.host.prefs();
-        if pw[0] != 0 && (pw_eq(&pw[..], &p.password) || pw_eq(&pw[..], &p.guest_password)) {
-            say!(cx, "Error, must differ from admin and guest passwords");
-        } else {
-            cx.host.prefs_mut().ro_password = *pw;
-            cx.save_prefs();
+        let arg = config.get(12..).unwrap_or_default();
+        if store_password(
+            cx,
+            PW_RO,
+            arg,
+            "Error, must differ from admin and guest passwords",
+        ) {
             say!(cx, "OK");
         }
     } else if let (true, Some(arg)) = (

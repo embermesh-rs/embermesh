@@ -1202,11 +1202,18 @@ impl<C: LoRaChip> RadioService<C> {
         {
             return;
         }
+        self.reset_agc_and_rearm(Instant::now()).await;
+    }
+
+    /// Resets the AGC and re-enters RX; `now` counts as activity. Shared by the idle reset and
+    /// the requested one, so the chip sequence is compiled once.
+    #[inline(never)]
+    async fn reset_agc_and_rearm(&mut self, now: Instant) {
         self.leave_rx();
         // Leaves the chip out of RX by contract; re-entered whatever the result.
         let _ = self.chip.agc_reset().await;
         self.enter_rx().await;
-        self.agc.last_activity = Some(Instant::now());
+        self.agc.last_activity = Some(now);
     }
 
     /// ZephCore `radioMaintenance` / `agcIdleMaintenance`.
@@ -1230,12 +1237,7 @@ impl<C: LoRaChip> RadioService<C> {
                 if silent >= Duration::from_millis(AGC_IDLE_RESET_MS)
                     && self.agc.frozen >= AGC_STUCK_RSSI_SAMPLES
                 {
-                    self.leave_rx();
-                    // Leaves the chip out of RX by contract; re-entered below
-                    // whatever the result.
-                    let _ = self.chip.agc_reset().await;
-                    self.enter_rx().await;
-                    self.agc.last_activity = Some(now);
+                    self.reset_agc_and_rearm(now).await;
                 }
             }
             _ => {
