@@ -654,6 +654,27 @@ const ALLOW: &[(&str, &[usize], &str, &str, Check)] = &[
         earlier_time_refused,
     ),
     (
+        "companion/session/short",
+        &[4],
+        "app",
+        "channel text frame under 7 bytes: ERR_CODE_UNSUPPORTED_CMD (MeshCore 1.19)",
+        short_channel_text,
+    ),
+    (
+        "companion/session/short",
+        &[71],
+        "app",
+        "channel text frame under 7 bytes: ERR_CODE_UNSUPPORTED_CMD (MeshCore 1.19)",
+        short_channel_text,
+    ),
+    (
+        "companion/session/send",
+        &[18],
+        "app",
+        "channel text frame under 7 bytes: ERR_CODE_UNSUPPORTED_CMD (MeshCore 1.19)",
+        short_channel_text,
+    ),
+    (
         "companion/session/info",
         &[10],
         "app",
@@ -725,6 +746,22 @@ fn earlier_time_refused(_c: &Value, d: &Diff) -> Result<(), String> {
     (o == [0x00] && r == [0x01, 0x06])
         .then_some(())
         .ok_or_else(|| format!("not OK against ERR_CODE_ILLEGAL_ARG: {o:02x?} / {r:02x?}"))
+}
+
+/// `CMD_SEND_CHANNEL_TXT_MSG` under 7 bytes: ZephCore 1.18.3 answers `ERR_CODE_ILLEGAL_ARG` (6),
+/// MeshCore 1.19 lets the frame fall through to `ERR_CODE_UNSUPPORTED_CMD` (1), which EmberMesh
+/// follows. Accepted only for that command byte and those two answers.
+fn short_channel_text(c: &Value, d: &Diff) -> Result<(), String> {
+    let (o, r) = (one(&d.oracle)?, one(&d.rust)?);
+    let steps = c["input"]["steps"].as_array().ok_or("no steps")?;
+    let input = unhex(
+        steps[d.steps[0] - 1]["frame"]
+            .as_str()
+            .ok_or("no input frame")?,
+    );
+    (input.first() == Some(&0x03) && input.len() < 7 && o == [0x01, 0x06] && r == [0x01, 0x01])
+        .then_some(())
+        .ok_or_else(|| format!("not a short channel text: {input:02x?} {o:02x?} / {r:02x?}"))
 }
 
 /// `RESP_CODE_BATT_AND_STORAGE`: battery equal, the Rust storage used/total both 0, ZephCore's not.

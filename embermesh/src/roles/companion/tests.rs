@@ -681,13 +681,30 @@ fn channel_message_reaches_the_other_node() {
     want.extend_from_slice(b": to all");
     assert_eq!(cm.text, &want[..]);
 
-    // Unsupported type, missing channel, short frame.
+    // Unsupported type, missing channel.
     f[1] = 1;
     assert_eq!(a.one(&f), [RESP_CODE_ERR, ERR_CODE_UNSUPPORTED_CMD]);
     f[1] = 0;
     f[2] = 9;
     assert_eq!(a.one(&f), [RESP_CODE_ERR, ERR_CODE_NOT_FOUND]);
-    assert_eq!(a.one(&f[..7]), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
+}
+
+#[test]
+fn channel_message_frame_lengths_follow_1_19() {
+    let (mut a, _b) = pair();
+    let mut f = vec![CMD_SEND_CHANNEL_TXT_MSG, 0, 0];
+    f.extend_from_slice(&(T0_RTC + 5).to_le_bytes());
+    // Seven bytes: an empty text is sent and answered OK.
+    assert_eq!(f.len(), 7);
+    assert_eq!(a.one(&f), [RESP_CODE_OK]);
+    let tx = transmitted(&mut a, 2000);
+    assert!(!tx.is_empty(), "the empty channel text went out");
+    // Under seven: not this command at all.
+    assert_eq!(a.one(&f[..6]), [RESP_CODE_ERR, ERR_CODE_UNSUPPORTED_CMD]);
+    assert_eq!(a.one(&f[..1]), [RESP_CODE_ERR, ERR_CODE_UNSUPPORTED_CMD]);
+    // A missing channel answers NOT_FOUND, as a failed send does.
+    f[2] = 9;
+    assert_eq!(a.one(&f), [RESP_CODE_ERR, ERR_CODE_NOT_FOUND]);
 }
 
 #[test]

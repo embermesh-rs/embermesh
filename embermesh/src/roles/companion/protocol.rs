@@ -682,8 +682,10 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
     }
 
     fn cmd_send_channel_txt(&mut self, d: &[u8], sys: &mut Sys<'_>) {
-        if d.len() < 8 {
-            self.h().err(ERR_CODE_ILLEGAL_ARG);
+        // MeshCore 1.19: 7 bytes is code, type, channel and timestamp with an empty text, which
+        // is sent; a shorter frame is no command of this kind at all.
+        if d.len() < 7 {
+            self.h().err(ERR_CODE_UNSUPPORTED_CMD);
             return;
         }
         let (txt_type, idx, ts, text) = (d[1], usize::from(d[2]), le32(d, 3), &d[7..]);
@@ -700,7 +702,8 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             if c.send_group_message(h, ts, &ch, &name, text).is_ok() {
                 h.ok();
             } else {
-                h.err(ERR_CODE_BAD_STATE);
+                // As upstream: a bad channel and a failed send answer alike.
+                h.err(ERR_CODE_NOT_FOUND);
             }
         });
     }
@@ -1538,7 +1541,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             b"gps_interval" => {
                 let v = atoi(val) as i32 as u32;
                 if v > 0 && v <= 86_400 {
-                    h.prefs.gps_interval = clamp_gps_interval(v);
+                    h.prefs.set_gps_period(clamp_gps_interval(v));
                     if let Some(g) = gps {
                         g.set_poll_interval_s(h.prefs.gps_interval);
                     }
