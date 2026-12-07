@@ -89,7 +89,7 @@ def sd_req(path):
         with zipfile.ZipFile(path) as z:
             m = json.loads(z.read("manifest.json"))
         ids = m["manifest"]["application"]["init_packet_data"]["softdevice_req"]
-    except (OSError, KeyError, ValueError, zipfile.BadZipFile) as e:
+    except (OSError, KeyError, TypeError, ValueError, zipfile.BadZipFile) as e:
         die(f"{path}: no softdevice_req in the DFU manifest ({e!r})")
     if not (isinstance(ids, list) and ids and all(type(i) is int and 0 <= i <= 0xFFFF for i in ids)):
         die(f"{path}: softdevice_req is not a list of 16-bit ids")
@@ -166,4 +166,5 @@ def main():
     sys.stdout.write(json.dumps(manifest, indent=1) + "\n")
 
 
-main()
+if __name__ == "__main__":
+    main()
