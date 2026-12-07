@@ -268,8 +268,10 @@ test("parseBootInfo and checkBootInfo", () => {
     version: "UF2 Bootloader 0.6.1",
     model: "Seeed XIAO nRF52840 Sense",
     boardId: "Seeed_XIAO_nRF52840_Sense",
+    softdevice: "S140 version 6.1.1",
   });
   assert.equal(em.checkBootInfo("xiao-nrf52840", i), "match");
+  assert.equal(em.parseBootInfo("UF2 Bootloader 0.9.0\nModel: mesh-node-t1\nBoard-ID: mesh-node-t1\n").softdevice, null);
   assert.equal(em.checkBootInfo("lilygo-techo", { version: "v", model: "?", boardId: "Mystery" }), "unknown");
   throwsCode(() => em.checkBootInfo("rak3401-1w", i), "E_BOOT_OTHER_BOARD");
   // Hostile text: empty, not a bootloader, too long, control characters.
@@ -356,8 +358,12 @@ test("bondFromCurrentUf2: the bond window, any single family", () => {
 const T1_STOCK =
   "UF2 Bootloader 0.9.0-2-g836c8dc-dirty lib/nrfx (v2.0.0) lib/tinyusb (0.10.1-293-gaf8e5a90)\nModel: mesh-node-t1\nBoard-ID: mesh-node-t1\nDate: Jan  1 2025\nSoftDevice: S140 version 6.1.1\n";
 const OTAFIX_VERSION = "0.9.2-OTAFIX2.3-BP1.4";
-const info = (version, id) =>
-  `UF2 Bootloader ${version} lib/nrfx (v2.0.0)\nModel: m\nBoard-ID: ${id}\nSoftDevice: S140 version 6.1.1\n`;
+const info = (version, id, sd = "S140 version 6.1.1") =>
+  `UF2 Bootloader ${version} lib/nrfx (v2.0.0)\nModel: m\nBoard-ID: ${id}\n${sd ? `SoftDevice: ${sd}\n` : ""}`;
+const SEEED_SENSE_STOCK_611 =
+  "UF2 Bootloader 0.6.1 lib/nrfx (v2.0.0)\nModel: Seeed XIAO nRF52840 Sense\nBoard-ID: Seeed_XIAO_nRF52840_Sense\nSoftDevice: S140 version 6.1.1\nDate: Sep  2 2020\n";
+const XIAO_STOCK_730 =
+  "UF2 Bootloader 0.6.1 lib/nrfx (v2.0.0) lib/tinyusb (0.10.1-293-gaf8e5a90) lib/uf2 (remotes/origin/configupdate-9-gadbb8c7)\nModel: Seeed XIAO nRF52840\nBoard-ID: Seeed_XIAO_nRF52840_Sense\nSoftDevice: S140 version 7.3.0\nDate: Nov 12 2021\n";
 // The entries of .github/otafix.lock, as the manifest's `bootloader` object has them.
 const LOCK = [
   ["xiao-nrf52840", "nRF52840-SeeedXiao-v1", [], "S140 7.3.0"],
@@ -382,7 +388,7 @@ test("otafixCheck and otafixAfterCheck: every lock entry", () => {
   for (const { board, pinned } of LOCK) {
     const json = JSON.stringify(pinned);
     const stockId = pinned.replacesBoardIds[0] ?? pinned.boardId;
-    const plan = em.otafixCheck(board, info("0.6.1", stockId), json);
+    const plan = em.otafixCheck(board, info("0.6.1", stockId, pinned.softdevice), json);
     assert.deepEqual(plan, {
       stock: pinned.replacesBoardIds.length > 0,
       from: "UF2 Bootloader 0.6.1",
@@ -397,6 +403,21 @@ test("otafixCheck and otafixAfterCheck: every lock entry", () => {
     // The pinned SoftDevice of another family is refused on this board.
     const swapped = { ...pinned, softdevice: pinned.softdevice === "S140 7.3.0" ? "S140 6.1.1" : "S140 7.3.0" };
     throwsCode(() => em.otafixCheck(board, info("0.6.1", stockId), JSON.stringify(swapped)), "E_OTAFIX_SD");
+  }
+});
+
+test("otafixCheck: the installed SoftDevice must be the pinned one", () => {
+  const sense = JSON.stringify(LOCK[1].pinned);
+  throwsCode(() => em.otafixCheck("xiao-nrf52840", SEEED_SENSE_STOCK_611, sense), "E_OTAFIX_SD");
+  assert.equal(em.otafixCheck("xiao-nrf52840", XIAO_STOCK_730, sense).appBase, 0x27000);
+  // Unknown SoftDevice (no line, as the stock T1 prints): allowed as before.
+  const t1 = "UF2 Bootloader 0.9.0-2-g836c8dc-dirty\nModel: mesh-node-t1\nBoard-ID: mesh-node-t1\n";
+  assert.equal(em.parseBootInfo(t1).softdevice, null);
+  em.otafixCheck("heltec-t1", t1, JSON.stringify(LOCK[2].pinned));
+  // RAK and T-Echo with a matching SoftDevice.
+  for (const i of [3, 4]) {
+    const { board, pinned } = LOCK[i];
+    em.otafixCheck(board, info("0.6.1", pinned.replacesBoardIds[0] ?? pinned.boardId, "S140 version 6.1.1"), JSON.stringify(pinned));
   }
 });
 

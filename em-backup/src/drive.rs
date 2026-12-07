@@ -34,6 +34,9 @@ pub struct BootInfo {
     pub model: String,
     /// The `Board-ID:` line.
     pub board_id: String,
+    /// The `SoftDevice:` line (for example `S140 version 6.1.1`), when the bootloader prints
+    /// one; some do not.
+    pub softdevice: Option<String>,
 }
 
 impl BootInfo {
@@ -62,6 +65,7 @@ pub fn parse_boot_info(text: &str) -> Result<BootInfo> {
             .map(|v| clean_name(v.trim()))
             .unwrap_or_default()
     };
+    let softdevice = Some(value("SoftDevice:")).filter(|v| !v.is_empty());
     let version = text
         .lines()
         .next()
@@ -72,6 +76,7 @@ pub fn parse_boot_info(text: &str) -> Result<BootInfo> {
         version,
         model: value("Model:"),
         board_id: value("Board-ID:"),
+        softdevice,
     };
     if info.model.is_empty() && info.board_id.is_empty() {
         return Err(Error::new(
@@ -305,6 +310,7 @@ mod tests {
         let i = parse_boot_info(bootloader_text()).unwrap();
         assert_eq!(i.version, "UF2 Bootloader 0.6.1");
         assert_eq!(i.board_id, "Seeed_XIAO_nRF52840_Sense");
+        assert_eq!(i.softdevice.as_deref(), Some("S140 version 6.1.1"));
         assert!(check_boot_info(&i, XIAO).unwrap());
         let e = check_boot_info(&i, "rak3401-1w").unwrap_err();
         assert_eq!(e.kind(), ErrorKind::OtherBoard);
@@ -328,6 +334,12 @@ mod tests {
         let i = parse_boot_info("UF2\nModel:\u{ff}\u{e9}\r\n").unwrap();
         assert_eq!(i.model, "??");
         assert!(parse_boot_info("Model:   \nBoard-ID:\n").is_err());
+        // An absent or empty SoftDevice line is `None`; control characters are cleaned.
+        assert_eq!(parse_boot_info("UF2\nModel: x\n").unwrap().softdevice, None);
+        let e = parse_boot_info("UF2\nModel: x\nSoftDevice:  \n").unwrap();
+        assert_eq!(e.softdevice, None);
+        let c = parse_boot_info("UF2\nModel: x\nSoftDevice: S1\u{1b}40\n").unwrap();
+        assert_eq!(c.softdevice.as_deref(), Some("S1?40"));
     }
 
     #[test]
@@ -340,6 +352,7 @@ mod tests {
             version: "UF2 Bootloader 1".into(),
             model: "Tracker 9000".into(),
             board_id: "Tracker-9000".into(),
+            softdevice: None,
         };
         assert!(!check_boot_info(&info, "lilygo-techo").unwrap());
         assert!(!check_boot_info(&info, "rak3401-1w").unwrap());
@@ -354,6 +367,7 @@ mod tests {
             version: "UF2 Bootloader 0.6.1".into(),
             model: "WisBlock RAK4631".into(),
             board_id: "WisBlock-RAK4631-Board".into(),
+            softdevice: None,
         };
         assert!(check_boot_info(&rak, "rak3401-1w").unwrap());
         assert!(check_boot_info(&rak, "rak4631").unwrap());
@@ -372,6 +386,7 @@ mod tests {
             version: "UF2 Bootloader 1".into(),
             model: "Tracker 9000".into(),
             board_id: "Tracker-9000".into(),
+            softdevice: None,
         };
         assert!(!check_boot_info(&other, "rak4631").unwrap());
     }
@@ -389,6 +404,7 @@ mod tests {
                 version: "UF2 Bootloader 0.6.1".into(),
                 model: String::new(),
                 board_id: id.into(),
+                softdevice: None,
             };
             for (target, _) in ids {
                 let r = check_boot_info(&info, target);

@@ -1176,6 +1176,7 @@ mod tests {
             version: "UF2 Bootloader 1".into(),
             model: "Tracker 9000".into(),
             board_id: "Tracker-9000".into(),
+            softdevice: None,
         };
         // Not a RAK because of "tracker": unknown, which the caller refuses by default.
         assert!(!check_boot_info(&info, Board::Techo).unwrap());
@@ -1195,6 +1196,7 @@ mod tests {
                 version: "UF2 Bootloader 0.6.1".into(),
                 model: String::new(),
                 board_id: id.into(),
+                softdevice: None,
             };
             for (target, _) in ids {
                 let r = check_boot_info(&info, target);
