@@ -3,7 +3,9 @@
 use meshcore::consts::{
     MAX_PATH_SIZE, PAYLOAD_TYPE_ADVERT, ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD,
 };
+use meshcore::mesh::MeshCtx;
 use meshcore::packet::Packet;
+use meshcore::pool::PacketHandle;
 use meshcore::transport_key::TransportKey;
 
 /// An un-scoped flood: a plain flood, or a transport flood whose first code is 0
@@ -104,4 +106,21 @@ pub(crate) struct ReplyScope {
     pub(crate) key: Option<TransportKey>,
     /// The request was an un-scoped flood.
     pub(crate) unscoped_flood: bool,
+}
+
+/// `sendFloodScoped`: a flood with the transport code of `scope`, or a plain flood when the
+/// scope is the null key.
+pub(crate) fn send_flood_scoped(
+    ctx: &mut MeshCtx<'_>,
+    scope: &TransportKey,
+    h: PacketHandle,
+    delay: u32,
+    hash_size: u8,
+) {
+    if scope.is_null() {
+        ctx.send_flood(h, None, delay, hash_size);
+    } else {
+        let code = scope.calc_packet_code(ctx.packet(&h));
+        ctx.send_flood(h, Some([code, 0]), delay, hash_size);
+    }
 }

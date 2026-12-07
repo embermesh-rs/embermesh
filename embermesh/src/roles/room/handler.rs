@@ -53,6 +53,7 @@ use crate::prefs::{NodePrefs, cstr_bytes};
 use crate::role::Slot;
 use crate::roles::repeater::{SERVER_RESPONSE_DELAY_MS, TXT_ACK_DELAY_MS};
 use crate::roles::server::pktlog::PacketLog;
+use crate::roles::server::scope::send_flood_scoped;
 use crate::roles::server::{
     ClockAnchor, PwMatch, ReplyEchoGuard, ReplyScope, ScopeChoice, Secret, StatsInput, TsFlush,
     admin_last, choose_reply_scope, copy_path, is_due, is_own_reply, is_unscoped_flood,
@@ -401,22 +402,6 @@ impl<A: UplinkHook> RoomMesh<A> {
         }
     }
 
-    /// `sendFloodScoped`.
-    fn send_flood_scoped(
-        ctx: &mut MeshCtx<'_>,
-        scope: &TransportKey,
-        h: PacketHandle,
-        delay: u32,
-        hash_size: u8,
-    ) {
-        if scope.is_null() {
-            ctx.send_flood(h, None, delay, hash_size);
-        } else {
-            let code = scope.calc_packet_code(ctx.packet(&h));
-            ctx.send_flood(h, Some([code, 0]), delay, hash_size);
-        }
-    }
-
     /// `sendFloodReply`, with `chooseReplyScope`.
     fn send_flood_reply(
         &self,
@@ -435,7 +420,7 @@ impl<A: UplinkHook> RoomMesh<A> {
             ScopeChoice::Default => self.default_scope,
             ScopeChoice::None => TransportKey::default(),
         };
-        Self::send_flood_scoped(ctx, &key, h, delay, hash_size);
+        send_flood_scoped(ctx, &key, h, delay, hash_size);
     }
 
     /// Sends `h` along the stored path, else as a scoped flood.
@@ -478,7 +463,7 @@ impl<A: UplinkHook> RoomMesh<A> {
         };
         if flood {
             let scope = self.default_scope;
-            Self::send_flood_scoped(
+            send_flood_scoped(
                 ctx,
                 &scope,
                 h,
@@ -580,13 +565,7 @@ impl<A: UplinkHook> RoomMesh<A> {
         let timeout = match out {
             None => {
                 let scope = self.default_scope;
-                Self::send_flood_scoped(
-                    ctx,
-                    &scope,
-                    h,
-                    0,
-                    self.prefs.path_hash_mode.wrapping_add(1),
-                );
+                send_flood_scoped(ctx, &scope, h, 0, self.prefs.path_hash_mode.wrapping_add(1));
                 PUSH_ACK_TIMEOUT_FLOOD_MS
             }
             Some((path, path_len)) => {
@@ -754,11 +733,12 @@ impl<A: UplinkHook> RoomMesh<A> {
             };
 
             // The replay check comes before the entry is added, so a refused login evicts
-            // nobody. An admin login must also beat the trusted clock floor.
-            let last = self
-                .acl
-                .get_client(&sender.pub_key)
-                .map_or(0, |c| c.last_timestamp);
+            // nobody. An admin login must also beat the trusted clock floor. A key with no
+            // entry is held to the marks it left when it was evicted.
+            let last = self.acl.get_client(&sender.pub_key).map_or_else(
+                || self.acl.forgotten_timestamp(&sender.pub_key),
+                |c| c.last_timestamp,
+            );
             let is_admin_login = perms == PERM_ACL_ADMIN
                 || self
                     .acl

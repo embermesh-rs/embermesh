@@ -637,6 +637,9 @@ pub trait CliHost {
     fn apply_permissions(&mut self, _pubkey: &[u8], _perms: u8) -> bool {
         false
     }
+    /// Ends every shared (guest or read-only password) login of `role` in the ACL: its
+    /// password changed.
+    fn end_shared_logins(&mut self, _role: u8) {}
     /// Calls `f(permissions, public key)` for every ACL entry, in order.
     fn for_each_acl(&self, _f: &mut dyn FnMut(u8, &[u8; 32])) {}
     /// Writes exactly these bytes straight to the console, bypassing the reply (`get acl`). The CLI

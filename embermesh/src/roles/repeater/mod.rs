@@ -542,8 +542,9 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
     /// [`SENSOR_READ_INTERVAL_SECS`] of the RTC while a subscription is active: builds the
     /// telemetry (battery, the board's sensors, MCU temperature) and pushes it to the
     /// subscribers it moved for. With no active subscription nothing is read (upstream reads
-    /// anyway, which on a GPS board asks for a fix every minute) and the interval restarts, so
-    /// the first reading comes one interval after a subscription, as upstream's at most.
+    /// anyway, which on a GPS board asks for a fix every minute) and the interval restarts at
+    /// the last pass without one, so the first reading comes at most one interval after a
+    /// subscription, as upstream's.
     fn telemetry_read(&mut self, sys: &mut Sys<'_>) {
         let curr = sys.env.rtc.now();
         let now_ms = sys.env.ms.millis();
@@ -577,6 +578,9 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
                     let rtc = sys.env.rtc.now();
                     let mut entropy = [0u8; 2];
                     sys.env.rng.fill_bytes(&mut entropy);
+                    if let Some(mask) = self.zc.inner().telemetry_mask(&job) {
+                        build_telemetry(&mut *sys.board, mask, &mut self.zc.inner_mut().telemetry);
+                    }
                     let mut reply = Zeroizing::new([0u8; meshcore::consts::MAX_PACKET_PAYLOAD]);
                     let n = self
                         .zc
@@ -739,12 +743,13 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> Role for RepeaterRole<R, A, B> {
         self.poll(sys);
         self.run_timers(sys);
         self.publish_tx_gate(sys);
-        self.telemetry_read(sys);
         let now = sys.env.ms.millis();
         if self.mesh.ms_until_maintenance(&self.zc, now) == Some(0) {
             self.mesh.maintenance(&mut self.zc, &mut sys.env);
         }
         self.run_jobs(sys);
+        // After the jobs, so a subscription granted in this pass arms its reading now.
+        self.telemetry_read(sys);
         self.service_uplink(sys);
         self.time_sync_tick(sys);
         // Start what the timers and replies queued.

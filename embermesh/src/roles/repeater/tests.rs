@@ -2762,11 +2762,74 @@ fn shared_login_never_evicts_a_saved_entry() {
         login_as(&mut w, &s1, 10, b"reader"),
         Some((0, PERM_ACL_READ_ONLY))
     );
+    // A guest login may not evict the read-only one; another read-only login may.
     let s2 = Client::new(63);
-    assert_eq!(login_as(&mut w, &s2, 10, b""), Some((0, PERM_ACL_GUEST)));
+    assert_eq!(login_as(&mut w, &s2, 10, b""), None);
+    assert_eq!(
+        login_as(&mut w, &s2, 11, b"reader"),
+        Some((0, PERM_ACL_READ_ONLY))
+    );
     assert!(entry(&w, &s1).is_none(), "the unsaved entry went");
     assert!(members[2..].iter().all(|m| entry(&w, m).is_some()));
     assert!(entry(&w, &a).unwrap().is_admin());
+}
+
+/// Fills the access list with guest logins from fresh keys `from..`, until it is full.
+fn fill_with_guests(w: &mut World, from: u8) {
+    let mut k = from;
+    while w.nodes[0].role.handler().acl().len() < meshcore::acl::MAX_CLIENTS {
+        login_as(w, &Client::new(k), 1, b"").expect("guest");
+        k += 1;
+    }
+}
+
+#[test]
+fn guests_cannot_evict_read_only_sessions_and_an_evicted_one_cannot_be_replayed() {
+    let (mut w, _c) = world_with_client();
+    w.run(2);
+    set_cstr(
+        &mut w.nodes[0].role.zc.inner_mut().prefs.ro_password,
+        "reader",
+    );
+    // A read-only session, the first entry and as active as the guests that follow.
+    let r = Client::new(60);
+    assert_eq!(
+        login_as(&mut w, &r, 10, b"reader"),
+        Some((0, PERM_ACL_READ_ONLY))
+    );
+    fill_with_guests(&mut w, 100);
+    // An outsider with the (blank) guest password logs in from fresh keys: only guests go.
+    for k in 200..240 {
+        login_as(&mut w, &Client::new(k), 1, b"").expect("evicts a guest");
+        assert!(
+            entry(&w, &r).is_some(),
+            "guest {k} evicted the read-only session"
+        );
+    }
+    // Another read-only login evicts it (the least active unsaved entry)...
+    w.nodes[0]
+        .role
+        .zc
+        .inner_mut()
+        .acl
+        .get_client_mut(&r.pubk())
+        .unwrap()
+        .last_activity = 0;
+    assert_eq!(
+        login_as(&mut w, &Client::new(61), 5, b"reader"),
+        Some((0, PERM_ACL_READ_ONLY))
+    );
+    assert!(entry(&w, &r).is_none());
+    // ...and its recorded login cannot re-create it: the marks it left are kept.
+    assert_eq!(login_as(&mut w, &r, 10, b"reader"), None);
+    assert_eq!(login_as(&mut w, &r, 9, b"reader"), None);
+    assert!(entry(&w, &r).is_none());
+    // A fresh login from it works, and starts from its old marks.
+    assert_eq!(
+        login_as(&mut w, &r, 11, b"reader"),
+        Some((0, PERM_ACL_READ_ONLY))
+    );
+    assert_eq!(entry(&w, &r).unwrap().last_timestamp, 11);
 }
 
 #[test]
@@ -3075,4 +3138,206 @@ fn subscribers_get_pushes_on_change_and_read_only_ones_no_location() {
     assert!(pushes(&w, &a, 0xA, t).is_empty());
     assert!(pushes(&w, &r, 0xB, t).is_empty());
     assert!(w.nodes[0].role.handler().next_read_ms.is_none());
+}
+
+#[test]
+fn a_new_shared_password_ends_the_sessions_it_opened() {
+    let (mut w, _c) = world_with_client();
+    w.run(2);
+    let _ = console(&mut w, 0, "set ro.password reader");
+    let (r, g, m) = (Client::new(70), Client::new(71), Client::new(72));
+    assert_eq!(
+        login_as(&mut w, &r, 10, b"reader"),
+        Some((0, PERM_ACL_READ_ONLY))
+    );
+    assert_eq!(login_as(&mut w, &g, 10, b""), Some((0, PERM_ACL_GUEST)));
+    setperm(&mut w, &m, PERM_ACL_READ_ONLY);
+    assert_eq!(
+        login_as(&mut w, &m, 10, b"reader"),
+        Some((0, PERM_ACL_READ_ONLY))
+    );
+    // The same password again changes nothing.
+    assert!(console(&mut w, 0, "set ro.password reader").contains("OK"));
+    assert!(entry(&w, &r).is_some());
+    // A new read-only password ends the shared read-only session only: a blank re-login
+    // cannot keep it alive.
+    assert!(console(&mut w, 0, "set ro.password other").contains("OK"));
+    assert!(entry(&w, &r).is_none());
+    // (A blank login is now only a guest login: the guest password is still blank.)
+    assert_eq!(login_as(&mut w, &r, 11, b""), Some((0, PERM_ACL_GUEST)));
+    assert!(entry(&w, &g).is_some());
+    assert!(entry(&w, &m).is_some(), "a saved read-only member stays");
+    // A new guest password ends the guest sessions.
+    let out = console(&mut w, 0, "set guest.password visitor");
+    assert!(out.contains("OK"), "{out}");
+    assert_eq!(
+        crate::prefs::cstr_bytes(&w.nodes[0].role.zc.inner().prefs.guest_password),
+        b"visitor"
+    );
+    assert!(entry(&w, &g).is_none());
+    assert_eq!(login_as(&mut w, &g, 11, b""), None);
+    assert!(entry(&w, &m).is_some());
+    // The old passwords no longer work; the new ones do.
+    assert_eq!(login_as(&mut w, &r, 12, b"reader"), None);
+    assert_eq!(
+        login_as(&mut w, &r, 13, b"other"),
+        Some((0, PERM_ACL_READ_ONLY))
+    );
+}
+
+#[test]
+fn telemetry_requests_query_the_sensors_with_the_permission_mask() {
+    use meshcore::lpp::{LPP_GPS, LPP_TEMPERATURE, LPP_VOLTAGE};
+    let (mut w, a) = world_with_client();
+    w.run(2);
+    let _ = console(&mut w, 0, "set ro.password reader");
+    w.nodes[0].rig.board.location = Some((47.5, 19.04, 120.0));
+    let (g, r) = (Client::new(70), Client::new(71));
+    admin_login(&mut w, 0, &a, 100);
+    login_as(&mut w, &g, 1, b"").expect("guest");
+    login_as(&mut w, &r, 1, b"reader").expect("read-only");
+    // An admin gets the board's sensors, the location included...
+    let b = request(&mut w, &a, 200, &[0x03, 0x00]).expect("admin");
+    assert_eq!(lpp_types(&b[4..]), [LPP_VOLTAGE, LPP_GPS, LPP_TEMPERATURE]);
+    assert_eq!(&b[4..8], &[1, LPP_VOLTAGE, 0x01, 0x90]);
+    // ...unless the request leaves the location out (the inverse mask byte).
+    let b = request(&mut w, &a, 201, &[0x03, 0x02]).expect("admin");
+    assert_eq!(lpp_types(&b[4..]), [LPP_VOLTAGE, LPP_TEMPERATURE]);
+    // A guest gets the base telemetry only, a shared read-only login no location.
+    let b = request(&mut w, &g, 2, &[0x03, 0x00]).expect("guest");
+    assert_eq!(lpp_types(&b[4..]), [LPP_VOLTAGE, LPP_TEMPERATURE]);
+    let b = request(&mut w, &r, 2, &[0x03, 0x00]).expect("read-only");
+    assert_eq!(lpp_types(&b[4..]), [LPP_VOLTAGE, LPP_TEMPERATURE]);
+    // A saved read-only member (setperm) sees the location.
+    let m = Client::new(72);
+    setperm(&mut w, &m, PERM_ACL_READ_ONLY);
+    let b = request(&mut w, &m, 2, &[0x03, 0x00]).expect("member");
+    assert_eq!(lpp_types(&b[4..]), [LPP_VOLTAGE, LPP_GPS, LPP_TEMPERATURE]);
+}
+
+#[test]
+fn a_new_subscribe_keeps_the_snapshot_of_the_last_push() {
+    let (mut w, a) = world_with_client();
+    w.run(2);
+    admin_login(&mut w, 0, &a, 100);
+    let _ = console(&mut w, 0, "region default #team");
+    request(&mut w, &a, 200, &subscribe_body(0xA, 600, &VOLT_DELTA)).expect("subscribe");
+    let t = next_reading(&mut w);
+    assert_eq!(pushes(&w, &a, 0xA, t).len(), 1, "the first reading");
+    // Subscribing again (a renewal) keeps the snapshot, as upstream: an unchanged reading
+    // pushes nothing.
+    request(&mut w, &a, 201, &subscribe_body(0xA, 600, &VOLT_DELTA)).expect("renew");
+    assert_eq!(
+        &entry(&w, &a).unwrap().extra.sensor.prev_telem[..4],
+        &[1, meshcore::lpp::LPP_VOLTAGE, 0x01, 0x90]
+    );
+    let t = next_reading(&mut w);
+    assert!(pushes(&w, &a, 0xA, t).is_empty());
+}
+
+#[test]
+fn shared_logins_hold_at_most_four_subscriptions() {
+    let (mut w, a) = world_with_client();
+    w.run(2);
+    let _ = console(&mut w, 0, "set ro.password reader");
+    let _ = console(&mut w, 0, "region default #team");
+    admin_login(&mut w, 0, &a, 100);
+    let rs: Vec<Client> = (80..86).map(Client::new).collect();
+    for r in &rs {
+        login_as(&mut w, r, 1, b"reader").expect("read-only");
+    }
+    let cap = crate::roles::server::telemetry::MAX_SHARED_SUBSCRIPTIONS;
+    for (i, r) in rs.iter().enumerate() {
+        let b = request(&mut w, r, 2, &subscribe_body(1, 600, &VOLT_DELTA)).expect("reply");
+        let granted = b[4..6] != [0, 0];
+        assert_eq!(granted, i < cap, "shared subscriber {i}");
+    }
+    // A subscriber may renew its own; an admin is not counted or held to the cap.
+    let b = request(&mut w, &rs[0], 3, &subscribe_body(1, 600, &VOLT_DELTA)).expect("reply");
+    assert_ne!(&b[4..6], &[0, 0]);
+    let b = request(&mut w, &a, 200, &subscribe_body(1, 600, &VOLT_DELTA)).expect("reply");
+    assert_ne!(&b[4..6], &[0, 0]);
+    // One unsubscribes (or expires): another shared login may take the place.
+    request(&mut w, &rs[1], 4, &[0x09]).expect("unsubscribe");
+    let b = request(&mut w, &rs[5], 3, &subscribe_body(1, 600, &VOLT_DELTA)).expect("reply");
+    assert_ne!(&b[4..6], &[0, 0]);
+    w.nodes[0].rig.rtc.0 += 601;
+    let b = request(&mut w, &rs[4], 3, &subscribe_body(1, 600, &VOLT_DELTA)).expect("reply");
+    assert_ne!(&b[4..6], &[0, 0], "the others expired");
+}
+
+#[test]
+fn a_short_delta_list_is_checked_for_gps_as_stored() {
+    let (mut w, _a) = world_with_client();
+    w.run(2);
+    let _ = console(&mut w, 0, "set ro.password reader");
+    let _ = console(&mut w, 0, "region default #team");
+    let r = Client::new(71);
+    login_as(&mut w, &r, 1, b"reader").expect("read-only");
+    // An exact plaintext (as a v2 envelope carries) that claims 11 delta bytes but sends only
+    // the GPS record's channel and type: the stored, zero-padded list watches the position.
+    let mut d = 2u32.to_le_bytes().to_vec();
+    d.extend_from_slice(&subscribe_body(1, 600, &[1, meshcore::lpp::LPP_GPS]));
+    let n = d.len();
+    d[n - 3] = 11; // min_deltas_len
+    let t = w.t;
+    w.nodes[0].deliver(PAYLOAD_TYPE_REQ, &r, &d);
+    w.run(800);
+    let b = &replies_to(&w, 0, &r, t)[0].1;
+    assert_eq!(&b[4..8], &[0, 0, 0, 0], "refused");
+    assert_eq!(entry(&w, &r).unwrap().extra.sensor.min_deltas_len, 0);
+}
+
+#[test]
+fn an_idle_repeater_pushes_within_a_reading_interval_of_a_subscribe() {
+    let (mut w, a) = world_with_client();
+    w.run(2);
+    admin_login(&mut w, 0, &a, 100);
+    let _ = console(&mut w, 0, "region default #team");
+    let rep = w.nodes[0].pub_key();
+    // Drive the node as the firmware does: wake only when it asks to, the RTC following the
+    // monotonic clock, and no other traffic.
+    let node = &mut w.nodes[0];
+    let mut now = w.t + 1_000;
+    node.rig.rtc.0 += 1;
+    let _ = node.radio().push_rx(
+        &a.req(&rep, 200, &subscribe_body(0xA, 600, &VOLT_DELTA)),
+        32,
+        -70,
+    );
+    let start_rtc = node.rig.rtc.0;
+    let start = now;
+    // The pass that grants the subscription also arms the reading: it does not rely on a later
+    // wake (the reply's transmission) to notice the subscription.
+    let _ = node.step(now);
+    assert!(node.role.handler().has_subscribers(start_rtc));
+    assert!(node.role.handler().next_read_ms.is_some());
+    let mut pushed_at = None;
+    for _ in 0..200 {
+        let _ = node.step(now);
+        let mut frames = Vec::new();
+        while let Some(f) = node.radio().tx_log.pop_front() {
+            frames.push(f.to_vec());
+        }
+        if frames.iter().any(|f| {
+            World::type_of(f) == PAYLOAD_TYPE_RESPONSE
+                && a.open(&rep, f)
+                    .is_some_and(|d| d[..4] == 0xAu32.to_le_bytes())
+        }) {
+            pushed_at = Some(now);
+            break;
+        }
+        let Some(next) = node.role.next_deadline(now) else {
+            break; // asleep with nothing to wake for: the reading never comes
+        };
+        let next = next.max(now + 1);
+        node.rig.rtc.0 = start_rtc + (next - start) / 1000;
+        now = next;
+    }
+    let at = pushed_at.expect("a push with no other traffic");
+    assert!(
+        at - start <= 61_000,
+        "first push {} ms after the subscribe",
+        at - start
+    );
 }

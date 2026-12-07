@@ -24,11 +24,13 @@ use meshcore::transport_key::TransportKey;
 use meshcore::txt::{TXT_TYPE_CLI_COMMAND, TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, c_str};
 
 use super::alerts::{CRITICAL, LOW};
-use super::handler::{copy_telem_without_gps, find_telem_value, has_gps_delta, telem_has_changed};
 use super::*;
 use crate::cli::CliCaps;
 use crate::prefs::{BuildDefaults, set_cstr};
 use crate::role::{IdentitySource, Step, perform};
+use crate::roles::server::telemetry::{
+    copy_telem_without_gps, find_telem_value, has_gps_delta, telem_has_changed,
+};
 use crate::storage::ram::{RamStorage, block_on};
 use crate::testkit::{ManualRtc, QueueRadio, Rig, XorShiftRng};
 
@@ -2609,4 +2611,55 @@ fn a_gps_subscription_pushes_on_movement() {
     assert_eq!(step(&mut w, 47.5003), 0, "about 33 m");
     assert_eq!(step(&mut w, 47.5006), 1, "about 67 m from the last push");
     assert_eq!(step(&mut w, 47.5006), 0);
+}
+
+/// The reply body to a request `body` from `c` at `ts`, if any.
+fn request(w: &mut World, c: &Client, ts: u32, body: &[u8]) -> Option<Vec<u8>> {
+    let rep = w.nodes[0].pub_key();
+    let t = w.t;
+    w.inject(0, &c.req(&rep, ts, body));
+    w.run(500);
+    replies_to(w, 0, c, t).into_iter().next().map(|r| r.1)
+}
+
+#[test]
+fn subscriptions_are_capped_at_an_hour_and_four_shared_logins() {
+    let mut w = sensor_with_shared_passwords();
+    let a = Client::new(50);
+    admin_login(&mut w, 0, &a, 100);
+    let _ = console(&mut w, 0, "region default #team");
+    // Unlike upstream's sensor, the timeout is capped as on the repeater.
+    let b = request(&mut w, &a, 200, &subscribe_body(1, 5000, &VOLT_DELTA)).expect("reply");
+    assert_eq!(&b[4..6], &3600u16.to_le_bytes());
+    let e = w.nodes[0].h().acl.get_client(&a.pubk()).unwrap().clone();
+    assert_eq!(e.sensor_expiry(), T0_RTC + 3600);
+    // At most four shared logins hold a subscription at once.
+    let rs: Vec<Client> = (80..85).map(Client::new).collect();
+    for (i, r) in rs.iter().enumerate() {
+        login_as(&mut w, r, 10, b"r").expect("read-only");
+        let b = request(&mut w, r, 11, &subscribe_body(1, 600, &VOLT_DELTA)).expect("reply");
+        assert_eq!(b[4..6] != [0, 0], i < 4, "shared subscriber {i}");
+    }
+}
+
+#[test]
+fn a_new_read_only_password_ends_the_shared_read_only_sessions() {
+    let mut w = sensor_with_shared_passwords();
+    let (g, r) = (Client::new(60), Client::new(61));
+    login_as(&mut w, &g, 10, b"g").expect("guest");
+    login_as(&mut w, &r, 10, b"r").expect("read-only");
+    let _ = console(&mut w, 0, "set ro.password other");
+    let acl = w.nodes[0].role.handler().acl();
+    assert!(acl.get_client(&r.pubk()).is_none());
+    assert!(acl.get_client(&g.pubk()).is_some());
+    assert_eq!(login_as(&mut w, &r, 11, b""), None, "no blank re-login");
+    let _ = console(&mut w, 0, "set guest.password h");
+    assert!(
+        w.nodes[0]
+            .role
+            .handler()
+            .acl()
+            .get_client(&g.pubk())
+            .is_none()
+    );
 }

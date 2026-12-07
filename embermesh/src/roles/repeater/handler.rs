@@ -28,7 +28,6 @@ use meshcore::crypto::sha256_into;
 use meshcore::dispatcher::ERR_EVENT_DIAG1;
 use meshcore::envelope::Envelope;
 use meshcore::identity::{Identity, LocalIdentity};
-use meshcore::lpp::CayenneLpp;
 use meshcore::mesh::{MAX_SEARCH_RESULTS, MeshCtx, MeshHandler};
 use meshcore::packet::Packet;
 use meshcore::pool::PacketHandle;
@@ -54,7 +53,9 @@ use crate::policy::{ZcConfigSource, ZcPolicyConfig};
 use crate::prefs::{LOOP_DETECT_MINIMAL, LOOP_DETECT_MODERATE, NodePrefs, cstr_bytes};
 use crate::role::Slot;
 use crate::roles::server::pktlog::PacketLog;
-use crate::roles::server::telemetry::{copy_telem_without_gps, has_gps_delta, telem_has_changed};
+use crate::roles::server::scope::send_flood_scoped;
+use crate::roles::server::telemetry;
+pub use crate::roles::server::telemetry::TELEM_SUBSCRIBE_MAX_SECS;
 use crate::roles::server::{
     ClockAnchor, PwMatch, ReplyEchoGuard, ReplyRoute, ReplyScope, ScopeChoice, Secret, StatsInput,
     TsFlush, admin_last, choose_reply_route, choose_reply_scope, copy_path, hop_limit_exceeded,
@@ -88,8 +89,6 @@ const REQ_TYPE_UNSUBSCRIBE: u8 = 0x09;
 /// Seconds between the sensor readings that feed subscriber pushes
 /// (`SENSOR_READ_INTERVAL_SECS`).
 pub const SENSOR_READ_INTERVAL_SECS: u32 = 60;
-/// Longest subscription a SUBSCRIBE is granted, seconds (`TELEM_SUBSCRIBE_MAX_SECS`).
-pub const TELEM_SUBSCRIBE_MAX_SECS: u16 = 3600;
 
 const ANON_REQ_TYPE_REGIONS: u8 = 0x01;
 const ANON_REQ_TYPE_OWNER: u8 = 0x02;
@@ -98,7 +97,6 @@ const ANON_REQ_TYPE_BASIC: u8 = 0x03;
 const CTL_TYPE_NODE_DISCOVER_REQ: u8 = 0x80;
 const CTL_TYPE_NODE_DISCOVER_RESP: u8 = 0x90;
 
-const TELEM_CHANNEL_SELF: u8 = 1;
 /// `sizeof(RepeaterStats)`.
 const STATS_LEN: usize = 56;
 
@@ -201,7 +199,8 @@ pub struct RepeaterMesh<A = NoUplink, B = NoBridge> {
     pub(crate) uplink: A,
     /// The bridge: the packets sent or received are offered to it.
     pub(crate) bridge: B,
-    /// The telemetry of the last reading for subscriber pushes (MeshCore 1.19).
+    /// The telemetry last built: the reading for subscriber pushes (MeshCore 1.19), or the
+    /// masked reading for a telemetry request. Each user builds it right before reading it.
     pub(crate) telemetry: TelemetryLpp,
     /// RTC second of the last reading (or of the last pass with no subscriber).
     pub(crate) last_read_rtc: u32,
@@ -491,22 +490,6 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
         )
     }
 
-    /// `sendFloodScoped`.
-    fn send_flood_scoped(
-        ctx: &mut MeshCtx<'_>,
-        scope: &TransportKey,
-        h: PacketHandle,
-        delay: u32,
-        hash_size: u8,
-    ) {
-        if scope.is_null() {
-            ctx.send_flood(h, None, delay, hash_size);
-        } else {
-            let code = scope.calc_packet_code(ctx.packet(&h));
-            ctx.send_flood(h, Some([code, 0]), delay, hash_size);
-        }
-    }
-
     /// `sendFloodReply`, with `chooseReplyScope`.
     fn send_flood_reply(
         &self,
@@ -525,7 +508,7 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
             ScopeChoice::Default => self.default_scope,
             ScopeChoice::None => TransportKey::default(),
         };
-        Self::send_flood_scoped(ctx, &key, h, delay, hash_size);
+        send_flood_scoped(ctx, &key, h, delay, hash_size);
     }
 
     /// Sends `h` along the stored path, else as a scoped flood.
@@ -568,7 +551,7 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
         };
         if flood {
             let scope = self.default_scope;
-            Self::send_flood_scoped(
+            send_flood_scoped(
                 ctx,
                 &scope,
                 h,
@@ -675,7 +658,10 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
                 .acl
                 .get_client(&sender.pub_key)
                 .map(|c| (c.last_timestamp, c.is_admin()));
-            let last = existing.map_or(0, |e| e.0);
+            // A key with no entry is held to the marks it left when it was evicted, so a
+            // recorded login cannot re-create an evicted shared entry from 0.
+            let last =
+                existing.map_or_else(|| self.acl.forgotten_timestamp(&sender.pub_key), |e| e.0);
             let newest = if perms == PERM_ACL_ADMIN || existing.is_some_and(|e| e.1) {
                 admin_last(last, self.anchor.floor(now_rtc, ctx.millis()))
             } else {
@@ -687,7 +673,7 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
             // A shared login only evicts an unsaved entry, and is refused when there is none;
             // an admin login evicts unsaved entries first, never an admin.
             let entry = if shared {
-                self.acl.put_shared_client(sender, 0)
+                self.acl.put_shared_client(sender, perms)
             } else {
                 self.acl.put_client(sender, 0)
             };
@@ -900,6 +886,18 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
         reply.zeroize();
     }
 
+    /// The telemetry mask of a telemetry job (MeshCore 1.19 `handleRequest` with
+    /// `querySensors(perm_mask)`; see [`telemetry::telemetry_mask`]), or `None` for another job
+    /// or an unknown client. The role then builds the reading into
+    /// [`telemetry`](Self::telemetry) before it runs the job.
+    pub(crate) fn telemetry_mask(&self, job: &Job) -> Option<u8> {
+        if job.kind != JobKind::Req || job.data.first() != Some(&REQ_TYPE_GET_TELEMETRY_DATA) {
+            return None;
+        }
+        let c = self.acl.get_client(&job.client.pub_key)?;
+        Some(telemetry::telemetry_mask(c, &job.data))
+    }
+
     /// Runs a REQ job's checks and builds the reply body into `reply[4..]`; returns the reply
     /// length (0 = nothing to send). `entropy` is two random bytes for an unsubscribe reply.
     pub(crate) fn handle_req_job(
@@ -990,13 +988,9 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
                 4 + STATS_LEN
             }
             REQ_TYPE_GET_TELEMETRY_DATA => {
-                let mut lpp =
-                    CayenneLpp::<{ MAX_PACKET_PAYLOAD - 4 }>::with_max(MAX_PACKET_PAYLOAD - 4);
-                let _ = lpp.add_voltage(TELEM_CHANNEL_SELF, f32::from(st.battery_mv) / 1000.0);
-                if let Some(t) = st.temperature_c.filter(|t| !t.is_nan()) {
-                    let _ = lpp.add_temperature(TELEM_CHANNEL_SELF, t);
-                }
-                let b = lpp.as_bytes();
+                // The role built it into `telemetry` with this request's mask
+                // ([`telemetry_mask`](Self::telemetry_mask)).
+                let b = self.telemetry.as_bytes();
                 reply[4..4 + b.len()].copy_from_slice(b);
                 4 + b.len()
             }
@@ -1054,12 +1048,9 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
         }
     }
 
-    /// `REQ_TYPE_SUBSCRIBE` (MeshCore 1.19, from the sensor):
-    /// `[push_tag u32][timeout u16][res][min_deltas_len][min_deltas..]`. The timeout is capped
-    /// at [`TELEM_SUBSCRIBE_MAX_SECS`]; the scope is the request's region, else the default
-    /// region. The reply is `[timeout u16][0 0][scope name]`, or `[0 0 0 0]` when refused (no
-    /// scope, a delta list outside 3..=14 bytes, or, unlike upstream, a shared read-only login
-    /// that watches `LPP_GPS`: such a login gets no location, as on the sensor).
+    /// `REQ_TYPE_SUBSCRIBE` (MeshCore 1.19): see [`telemetry::subscribe`]. The scope is the
+    /// request's region, else the default region; the timeout is capped at
+    /// [`TELEM_SUBSCRIBE_MAX_SECS`].
     fn subscribe(
         &mut self,
         job: &Job,
@@ -1067,128 +1058,44 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
         payload: &[u8],
         reply: &mut [u8; MAX_PACKET_PAYLOAD],
     ) -> usize {
-        let at = |i: usize| payload.get(i).copied().unwrap_or(0);
-        let push_tag = read_u32(payload);
-        let timeout = u16::from_le_bytes([at(4), at(5)]).min(TELEM_SUBSCRIBE_MAX_SECS);
-        let n = usize::from(at(7));
         let region = if job.region_id != 0 {
             self.regions.map.find_by_id(job.region_id).copied()
         } else {
             self.regions.map.default_region().copied()
         };
-        let Some(c) = self.acl.get_client_mut(&job.client.pub_key) else {
-            return 0;
-        };
-        c.extra.sensor.push_tag = push_tag;
-        let given = payload.get(8..).unwrap_or_default();
-        let gps_refused = c.shared_login && has_gps_delta(&given[..given.len().min(n)]);
-        match region {
-            Some(r) if (3..=c.extra.sensor.min_deltas.len()).contains(&n) && !gps_refused => {
-                let s = &mut c.extra.sensor;
-                s.scope_region_id = r.id;
-                s.min_deltas_len = n as u8;
-                s.min_deltas = [0; 14];
-                // A short request keeps zeros for what it left out.
-                let k = given.len().min(n);
-                s.min_deltas[..k].copy_from_slice(&given[..k]);
-                s.prev_telem = [0; 14];
-                c.set_sensor_expiry(rtc_now.wrapping_add(u32::from(timeout)));
-                reply[4..6].copy_from_slice(&timeout.to_le_bytes());
-                reply[6..8].fill(0);
-                let name = r.name_bytes();
-                reply[8..8 + name.len()].copy_from_slice(name);
-                8 + name.len()
-            }
-            _ => {
-                reply[4..8].fill(0); // expiry seconds, 0 for an error
-                8
-            }
-        }
+        telemetry::subscribe(
+            &mut self.acl,
+            &job.client,
+            region,
+            rtc_now,
+            payload,
+            TELEM_SUBSCRIBE_MAX_SECS,
+            reply,
+        )
     }
 
     /// Whether a client holds a subscription that has not expired at `curr` (the reading and
     /// its pushes run only then).
     pub(crate) fn has_subscribers(&self, curr: u32) -> bool {
-        self.acl.iter().any(|c| {
-            c.permissions != 0
-                && c.extra.sensor.scope_region_id != 0
-                && c.extra.sensor.min_deltas_len != 0
-                && curr <= c.sensor_expiry()
-        })
+        telemetry::has_subscribers(&self.acl, curr)
     }
 
-    /// The pushes of `MyMesh::loop` (MeshCore 1.19): to every subscriber whose watched values
-    /// moved by more than their minimum delta since its last push, a RESPONSE
-    /// `[push_tag][timestamp][telemetry]`, direct when a path is known, else a flood in the
-    /// subscription's scope. Unlike upstream, a shared read-only subscriber gets the telemetry
-    /// without its `LPP_GPS` records, as on the sensor.
+    /// The pushes of `loop` (MeshCore 1.19) for the last reading: see
+    /// [`telemetry::push_subscriptions`].
     pub(crate) fn push_subscriptions(&mut self, ctx: &mut MeshCtx<'_>, curr: u32) {
-        for i in 0..self.acl.len() {
-            let Some(c) = self.acl.get_by_idx(i) else {
-                break;
-            };
-            if c.permissions == 0
-                || c.extra.sensor.scope_region_id == 0
-                || c.extra.sensor.min_deltas_len == 0
-            {
-                continue; // deleted, or not subscribed to deltas
-            }
-            let Some(r) = self
-                .regions
-                .map
-                .find_by_id(c.extra.sensor.scope_region_id)
-                .copied()
-            else {
-                continue; // unknown region scope
-            };
-            if curr > c.sensor_expiry() {
-                continue; // subscription expired
-            }
-            let Some(c) = self.acl.get_by_idx_mut(i) else {
-                break;
-            };
-            if !telem_has_changed(&mut c.extra.sensor, self.telemetry.as_bytes()) {
-                continue;
-            }
-            let (id, push_tag, shared) = (c.id, c.extra.sensor.push_tag, c.shared_login);
-            let secret = Secret(c.shared_secret);
-            let out = (c.out_path_len != OUT_PATH_UNKNOWN).then_some((c.out_path, c.out_path_len));
-            let mut k = [TransportKey::default(); 1];
-            if RegionMap::<MAX_REGION_ENTRIES>::transport_keys_for(&mut self.key_store, &r, &mut k)
-                == 0
-            {
-                continue;
-            }
-            let mut buf = [0u8; 8 + MAX_PACKET_PAYLOAD];
-            buf[..4].copy_from_slice(&push_tag.to_le_bytes());
-            let ts = self.unique.next(&*ctx.rtc());
-            buf[4..8].copy_from_slice(&ts.to_le_bytes());
-            let t = self.telemetry.as_bytes();
-            let tlen = if shared {
-                copy_telem_without_gps(&mut buf[8..], t)
-            } else {
-                buf[8..8 + t.len()].copy_from_slice(t);
-                t.len()
-            };
-            if let Some(h) = ctx.create_datagram(
-                PAYLOAD_TYPE_RESPONSE,
-                &id,
-                &secret.0,
-                &buf[..8 + tlen],
-                Envelope::V1,
-            ) {
-                match out {
-                    Some((path, len)) => ctx.send_direct(h, &path, len, 0),
-                    None => Self::send_flood_scoped(
-                        ctx,
-                        &k[0],
-                        h,
-                        0,
-                        self.prefs.path_hash_mode.wrapping_add(1),
-                    ),
-                }
-            }
-        }
+        let subs = telemetry::Subscribers {
+            acl: &mut self.acl,
+            regions: &self.regions.map,
+            key_store: &mut self.key_store,
+            unique: &mut self.unique,
+        };
+        telemetry::push_subscriptions(
+            ctx,
+            subs,
+            self.telemetry.as_bytes(),
+            self.prefs.path_hash_mode.wrapping_add(1),
+            curr,
+        );
     }
 
     fn neighbours_reply(

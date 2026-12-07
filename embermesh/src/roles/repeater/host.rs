@@ -269,6 +269,10 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> CliHost for Host<'_, '_, R, A, B> {
             .acl
             .apply_permissions(self.mesh.self_id(), pubkey, perms)
     }
+    fn end_shared_logins(&mut self, role: u8) {
+        // Shared logins are never saved, so no ACL write is needed.
+        self.zc.inner_mut().acl.remove_shared(role);
+    }
     fn for_each_acl(&self, f: &mut dyn FnMut(u8, &[u8; 32])) {
         for c in self.inner().acl.iter() {
             f(c.permissions, &c.id.pub_key);

@@ -1,12 +1,193 @@
-//! Telemetry shared by the sensor and the repeater: the reading both build, the subscriber
-//! delta test of their pushes (`telemHasChanged`), and the MeshCore 1.19 location rules for
-//! shared (read-only) logins.
+//! Telemetry shared by the sensor and the repeater: the reading both build, the telemetry
+//! request mask, the subscriptions (`REQ_TYPE_SUBSCRIBE` and the pushes of `loop`), the
+//! subscriber delta test of the pushes (`telemHasChanged`), and the MeshCore 1.19 location rules
+//! for shared (read-only) logins.
 
-use meshcore::acl::SensorExtra;
+use meshcore::acl::{
+    ClientAcl, ClientInfo, OUT_PATH_UNKNOWN, PERM_ACL_GUEST, PERM_ACL_ROLE_MASK, SensorExtra,
+};
+use meshcore::consts::{MAX_PACKET_PAYLOAD, PAYLOAD_TYPE_RESPONSE};
+use meshcore::envelope::Envelope;
+use meshcore::identity::Identity;
 use meshcore::lpp::{LPP_DISTANCE, LPP_GPS, LppData};
+use meshcore::mesh::MeshCtx;
+use meshcore::region::{MAX_REGION_ENTRIES, RegionEntry, RegionMap};
+use meshcore::time::UniqueTime;
+use meshcore::transport_key::{TransportKey, TransportKeyStore};
 
+use super::login::{Secret, read_u32};
+use super::scope::send_flood_scoped;
 use crate::board::{Board, TelemetryLpp};
+use crate::gps::TELEM_PERM_LOCATION;
 use crate::roles::sensor::{TELEM_CHANNEL_SELF, put_rounded};
+
+/// Longest subscription a SUBSCRIBE is granted, seconds (`TELEM_SUBSCRIBE_MAX_SECS` of the
+/// MeshCore 1.19 repeater; the sensor is held to it too).
+pub const TELEM_SUBSCRIBE_MAX_SECS: u16 = 3600;
+
+/// Most active subscriptions that shared (read-only) logins may hold at once. Every push to a
+/// client without a known path is a flood, so the shared password must not let any number of
+/// keys subscribe.
+pub(crate) const MAX_SHARED_SUBSCRIPTIONS: usize = 4;
+
+/// The telemetry mask of a `REQ_TYPE_GET_TELEMETRY_DATA` request `req` (the type byte, then the
+/// inverse permission mask) from `c` (MeshCore 1.19 `SensorMesh::handleRequest`): a guest gets
+/// the base telemetry only (mask 0), a shared (read-only) login no location.
+pub(crate) fn telemetry_mask(c: &ClientInfo, req: &[u8]) -> u8 {
+    let perms = if c.is_admin() { 0xFF } else { c.permissions };
+    let mask = !req.get(1).copied().unwrap_or(0);
+    if perms & PERM_ACL_ROLE_MASK == PERM_ACL_GUEST {
+        0
+    } else if c.shared_login {
+        mask & !TELEM_PERM_LOCATION
+    } else {
+        mask
+    }
+}
+
+/// Whether `c` holds a subscription that has not expired at `curr`.
+pub(crate) fn is_subscribed(c: &ClientInfo, curr: u32) -> bool {
+    c.permissions != 0
+        && c.extra.sensor.scope_region_id != 0
+        && c.extra.sensor.min_deltas_len != 0
+        && curr <= c.sensor_expiry()
+}
+
+/// Whether any client holds a subscription that has not expired at `curr`.
+pub(crate) fn has_subscribers(acl: &ClientAcl, curr: u32) -> bool {
+    acl.iter().any(|c| is_subscribed(c, curr))
+}
+
+/// `REQ_TYPE_SUBSCRIBE` (MeshCore 1.19): `payload` is
+/// `[push_tag u32][timeout u16][res][min_deltas_len][min_deltas..]` from `client`, `region` the
+/// request's region, else the default region. The timeout is capped at `max_timeout`. The reply
+/// (into `reply[4..]`) is `[timeout u16][0 0][scope name]`, or `[0 0 0 0]` when refused: no
+/// scope, a delta list outside 3..=14 bytes, a shared read-only login that watches `LPP_GPS`
+/// (such a login gets no location), or, unlike upstream, a shared login while
+/// [`MAX_SHARED_SUBSCRIPTIONS`] other shared logins hold one. A delta list shorter than
+/// `min_deltas_len` is padded with zeros, and the `LPP_GPS` test reads the padded list. The
+/// snapshot of the last push is kept, as upstream. Returns the reply length, 0 for an unknown
+/// client.
+pub(crate) fn subscribe(
+    acl: &mut ClientAcl,
+    client: &Identity,
+    region: Option<RegionEntry>,
+    rtc_now: u32,
+    payload: &[u8],
+    max_timeout: u16,
+    reply: &mut [u8; MAX_PACKET_PAYLOAD],
+) -> usize {
+    let at = |i: usize| payload.get(i).copied().unwrap_or(0);
+    let push_tag = read_u32(payload);
+    let timeout = u16::from_le_bytes([at(4), at(5)]).min(max_timeout);
+    let n = usize::from(at(7));
+    let others_shared = acl
+        .iter()
+        .filter(|c| c.shared_login && c.id != *client && is_subscribed(c, rtc_now))
+        .count();
+    let Some(c) = acl.get_client_mut(&client.pub_key) else {
+        return 0;
+    };
+    c.extra.sensor.push_tag = push_tag;
+    // A short request keeps zeros for what it left out.
+    let mut deltas = [0u8; 14];
+    let given = payload.get(8..).unwrap_or_default();
+    let k = given.len().min(n).min(deltas.len());
+    deltas[..k].copy_from_slice(&given[..k]);
+    let valid = (3..=deltas.len()).contains(&n);
+    // No movement alerts without location access (MeshCore 1.19), judged on the list stored.
+    let refused = c.shared_login
+        && (has_gps_delta(&deltas[..n.min(deltas.len())])
+            || others_shared >= MAX_SHARED_SUBSCRIPTIONS);
+    match region {
+        Some(r) if valid && !refused => {
+            let s = &mut c.extra.sensor;
+            s.scope_region_id = r.id;
+            s.min_deltas_len = n as u8;
+            s.min_deltas = deltas;
+            c.set_sensor_expiry(rtc_now.wrapping_add(u32::from(timeout)));
+            reply[4..6].copy_from_slice(&timeout.to_le_bytes());
+            reply[6..8].fill(0);
+            let name = r.name_bytes();
+            reply[8..8 + name.len()].copy_from_slice(name);
+            8 + name.len()
+        }
+        _ => {
+            reply[4..8].fill(0); // expiry seconds, 0 for an error
+            8
+        }
+    }
+}
+
+/// What [`push_subscriptions`] reads and updates of a server role.
+pub(crate) struct Subscribers<'a> {
+    pub(crate) acl: &'a mut ClientAcl,
+    pub(crate) regions: &'a RegionMap,
+    pub(crate) key_store: &'a mut TransportKeyStore,
+    pub(crate) unique: &'a mut UniqueTime,
+}
+
+/// The pushes of `loop` (MeshCore 1.19): to every subscriber whose watched values in
+/// `telemetry` moved by more than their minimum delta since its last push, a RESPONSE
+/// `[push_tag][timestamp][telemetry]`, direct when a path is known, else a flood in the
+/// subscription's scope with hash size `flood_hash_size`. A shared read-only subscriber gets the
+/// telemetry without its `LPP_GPS` records.
+pub(crate) fn push_subscriptions(
+    ctx: &mut MeshCtx<'_>,
+    s: Subscribers<'_>,
+    telemetry: &[u8],
+    flood_hash_size: u8,
+    curr: u32,
+) {
+    for i in 0..s.acl.len() {
+        let Some(c) = s.acl.get_by_idx_mut(i) else {
+            break;
+        };
+        if !is_subscribed(c, curr) {
+            continue; // deleted, not subscribed to deltas, or expired
+        }
+        let Some(r) = s
+            .regions
+            .find_by_id(c.extra.sensor.scope_region_id)
+            .copied()
+        else {
+            continue; // unknown region scope
+        };
+        if !telem_has_changed(&mut c.extra.sensor, telemetry) {
+            continue;
+        }
+        let (id, push_tag, shared) = (c.id, c.extra.sensor.push_tag, c.shared_login);
+        let secret = Secret(c.shared_secret);
+        let out = (c.out_path_len != OUT_PATH_UNKNOWN).then_some((c.out_path, c.out_path_len));
+        let mut k = [TransportKey::default(); 1];
+        if RegionMap::<MAX_REGION_ENTRIES>::transport_keys_for(s.key_store, &r, &mut k) == 0 {
+            continue;
+        }
+        let mut buf = [0u8; 8 + MAX_PACKET_PAYLOAD];
+        buf[..4].copy_from_slice(&push_tag.to_le_bytes());
+        let ts = s.unique.next(&*ctx.rtc());
+        buf[4..8].copy_from_slice(&ts.to_le_bytes());
+        let tlen = if shared {
+            copy_telem_without_gps(&mut buf[8..], telemetry)
+        } else {
+            let n = telemetry.len().min(MAX_PACKET_PAYLOAD);
+            buf[8..8 + n].copy_from_slice(&telemetry[..n]);
+            n
+        };
+        if let Some(h) = ctx.create_datagram(
+            PAYLOAD_TYPE_RESPONSE,
+            &id,
+            &secret.0,
+            &buf[..8 + tlen],
+            Envelope::V1,
+        ) {
+            match out {
+                Some((path, len)) => ctx.send_direct(h, &path, len, 0),
+                None => send_flood_scoped(ctx, &k[0], h, 0, flood_hash_size),
+            }
+        }
+    }
+}
 
 /// The telemetry of `SensorMesh::handleRequest` and `loop` (and of the repeater pushes): the battery voltage on channel 1
 /// (when the board can measure it), the board's sensors allowed by `perm_mask`, then the MCU

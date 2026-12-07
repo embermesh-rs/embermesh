@@ -5,6 +5,7 @@
 
 use core::fmt::Write;
 
+use meshcore::acl::{PERM_ACL_GUEST, PERM_ACL_READ_ONLY};
 use meshcore::identity::LocalIdentity;
 use meshcore::time::TimeSource;
 
@@ -51,6 +52,10 @@ const PW_RO: usize = 2;
 /// MeshCore 1.19: stores `arg` (cut to 15 bytes, as `StrHelper::strncpy`) as password `which`
 /// and saves the prefs, unless it is non-empty and equal to one of the other two, which replies
 /// `err` and changes nothing. Returns whether it was stored.
+///
+/// A new guest or read-only password also ends the shared logins of that role (unlike
+/// upstream, which keeps them until they are evicted), so whoever learnt the old password loses
+/// the session it opened.
 fn store_password(cx: &mut Cx<'_>, which: usize, arg: &[u8], err: &str) -> bool {
     let mut pw = zeroize::Zeroizing::new([0u8; 16]);
     strzcpy(&mut pw[..], arg);
@@ -66,8 +71,21 @@ fn store_password(cx: &mut Cx<'_>, which: usize, arg: &[u8], err: &str) -> bool 
         return false;
     }
     let p = cx.host.prefs_mut();
-    *[&mut p.password, &mut p.guest_password, &mut p.ro_password][which] = *pw;
+    let slot = match which {
+        PW_ADMIN => &mut p.password,
+        PW_GUEST => &mut p.guest_password,
+        _ => &mut p.ro_password,
+    };
+    let changed = *slot != *pw;
+    *slot = *pw;
     cx.save_prefs();
+    if changed {
+        match which {
+            PW_GUEST => cx.host.end_shared_logins(PERM_ACL_GUEST),
+            PW_RO => cx.host.end_shared_logins(PERM_ACL_READ_ONLY),
+            _ => {}
+        }
+    }
     true
 }
 
