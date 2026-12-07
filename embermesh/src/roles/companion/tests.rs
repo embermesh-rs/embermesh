@@ -2293,6 +2293,59 @@ fn gps_position_in_self_telemetry_only_with_a_fix_and_permission() {
     assert!(!r[8..].windows(2).any(|w| w == [1, 136]));
 }
 
+#[test]
+fn environment_records_sit_between_gps_and_mcu_temperature_with_the_permission_bit() {
+    use crate::cli::{GpsInfo, GpsState};
+    use crate::environment::{EnvReading, EnvSlot, TELEM_PERM_ENVIRONMENT};
+    let mut n = Node::new(44);
+    let g = fake_gps(&mut n);
+    g.available.set(true);
+    g.enabled.set(true);
+    g.info.set(Some(GpsInfo {
+        state: GpsState::Standby,
+        satellites: 8,
+        last_fix_age_s: 5,
+        next_search_s: 100,
+        acquiring_s: 0,
+        fix_live: false,
+        position_ndeg: Some((48_117_300_000, 11_516_666_667)),
+    }));
+    n.rig.board.env = Some([
+        EnvSlot {
+            present: true,
+            last: Some((
+                EnvReading {
+                    temperature_c: Some(20.0),
+                    humidity_pct: Some(50.0),
+                    ..Default::default()
+                },
+                0,
+            )),
+        },
+        EnvSlot::EMPTY,
+    ]);
+    n.step();
+    let r = n.one(&[CMD_SEND_TELEMETRY_REQ, 0, 0, 0]);
+    // Voltage (4), GPS (11) on channel 1, then channel 2 temperature and humidity, then the MCU
+    // temperature on channel 1: the GPS record is not doubled.
+    assert_eq!(&r[8..12], &[1, 116, 0x01, 0x90], "{r:02x?}");
+    assert_eq!(&r[12..14], &[1, 136]);
+    assert_eq!(&r[23..27], &[2, 103, 0, 200]);
+    assert_eq!(&r[27..30], &[2, 104, 100]);
+    assert_eq!(&r[30..34], &[1, 103, 0, 250]);
+    assert_eq!(r.len(), 34, "{r:02x?}");
+    // Without the environment bit nothing of the sensors shows.
+    let mut buf = [0u8; 200];
+    let k = n
+        .role
+        .h()
+        .self_telemetry(crate::roles::companion::handler::TELEM_PERM_BASE, &mut buf);
+    assert!(!buf[..k].windows(2).any(|w| w == [2, 103]));
+    assert_eq!(k, 8);
+    let k = n.role.h().self_telemetry(TELEM_PERM_ENVIRONMENT, &mut buf);
+    assert_eq!(k, 4 + 4 + 3 + 4);
+}
+
 // ---- low battery (app/PowerPolicy.cpp) ---------------------------------------------------------
 
 /// Steps a node at 30 s intervals from `from`, `n` times; the effects of each step.

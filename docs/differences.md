@@ -562,6 +562,32 @@ differences:
   applied yet, so receive sensitivity may be slightly lower. GPS, WisBlock sensors and a display
   are not wired. System OFF draws about 249 uA, where ZephCore leaves the PA rails on (about
   9.7 mA).
+- **RAK4631 WisBlock core** (nRF52840 and SX1262): untested on hardware, built but not released
+  (development and test only). ZephCore releases it as companion and repeater only; EmberMesh
+  builds all five roles. The RAK1910 GPS and an OLED display are not supported yet. The TCXO runs
+  at 3.3 V, as ZephCore does (MeshCore uses a lower voltage). The stock RAK bootloader reports the
+  same identity as a RAK3401, so only the board name and `--serial` tell them apart. The firmware
+  never writes UICR `NFCPINS`; the user button on P0.09 works only when the NFC pins are already
+  GPIOs. Environment
+  sensors (feature `env-sensors`, RAK4631 images only), a RAK1901 (SHTC3) and a RAK1906 (BME680),
+  are untested on hardware too. Telemetry follows ZephCore: only for requesters with the
+  environment permission; channels 2, 3... in probe order SHTC3, then BME680 (a sensor missing at
+  boot takes no channel; one whose read fails keeps its channel and reports nothing). SHTC3:
+  temperature and humidity. BME680: temperature, humidity, pressure and altitude (from pressure).
+  There is no Bosch BSEC, so no IAQ score. Differences from ZephCore:
+  - **Gas resistance.** The BME680 also reports gas resistance in ohms, as an LPP generic-sensor
+    record. MeshCore's plain path has it; ZephCore does not. EmberMesh adds it only when the gas
+    reading is valid and the heater stable.
+  - **Cached readings.** The sensors are read every 60 s and a reading is reported for up to 180 s
+    after it was taken. ZephCore reads the sensor on every query.
+  - **BME680 address.** Probed at 0x76, then 0x77. ZephCore probes 0x76 only.
+  - **Only two sensors.** Only the SHTC3 and the BME680 are driven. ZephCore also probes the
+    LPS22HB (RAK1902) and other parts (AHT20, SHT4x, SHT3x) that would take channels before the
+    BME680, so channel numbers can differ on a node that has such a sensor.
+  - **Compensation.** The BME680 values are computed with Bosch's BME68x Sensor API (BSD-3), not
+    Zephyr's `bme680` driver, so numbers can differ slightly. One deliberate change: the pressure
+    `par_p10` term is computed in 64 bits, because Bosch's 32-bit code overflows above about
+    1065 hPa.
 - **Heltec T1**: wake from power-off with the bottom button (ZephCore's top button is read by the
   bootloader as "enter DFU"). The UI has 13 pages (no WiFi page), shows the BLE PIN full-screen
   only while pairing, wakes the screen on a new message, shows UTC, and has no vibrate mode. A first long press on the Advert page sends zero-hop, and a second
@@ -605,7 +631,7 @@ differences:
 
 ZephCore has no backup or restore tool. To change its firmware you copy a UF2 or flash over SWD,
 and nothing saves the node's identity first. EmberMesh adds `cargo xtask backup`, `restore` and
-`recover` for the XIAO nRF52840, Heltec T1, RAK3401, LilyGo T-Echo, XIAO nRF54L15, XIAO ESP32-S3
+`recover` for the XIAO nRF52840, Heltec T1, RAK3401, RAK4631, LilyGo T-Echo, XIAO nRF54L15, XIAO ESP32-S3
 and RAK3112. How they differ from a plain flash:
 
 - **They save the data, not only the app.** A backup holds the identity, settings, BLE bonds and
@@ -733,7 +759,7 @@ you move a node.
 | Companion UI tags, device-UI queued messages | Not ported. ZephCore uses them only on boards with a joystick or keyboard, and EmberMesh has none |
 | LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests, a 24 h soak and the PRAM licence review pass. Other LR2021 boards and other chip families (LR1110, SX127x, STM32WL): not supported |
 | AB Labs XIAO LR2021 carrier | The board reports `AB Labs LLC Xiao-nrf54 LR2021` (the BLE model string is the same, ZephCore's differs). Transmit power is capped at 17 dBm (ZephCore's PA limit; `set tx` above it is clamped). No I2C. The radio interrupt reaches the chip through a hand wire from D8 to D0. The LED stays active low, as on the XIAO nRF54L15 (ZephCore's devicetree says active high). Flashed only with `cargo xtask ... xiao54lr --serial <probe>` |
-| Boards beyond XIAO nRF52840, Heltec T1, RAK3401 1 W, LilyGo T-Echo, XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3 and RAK3112 | Not supported |
+| Boards beyond XIAO nRF52840, Heltec T1, RAK3401 1 W, LilyGo T-Echo, RAK4631 (development and test only), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3 and RAK3112 | Not supported |
 | Native Linux target | Out of scope |
 
 ## Not yet ported from ZephCore 1.18.3

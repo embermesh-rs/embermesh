@@ -612,6 +612,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "em-sensors"
+version = "0.1.0"
+dependencies = [
+ "embassy-futures",
+ "embedded-hal-async",
+]
+
+[[package]]
 name = "em-web"
 version = "0.1.0"
 dependencies = [

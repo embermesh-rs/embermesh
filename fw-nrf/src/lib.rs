@@ -669,7 +669,9 @@ impl Hooks {
         for &(port, pin, level) in self.spec.off_pins {
             board::park_raw(port, pin, level);
         }
-        if let Some(w) = self.spec.wake_button {
+        // A button on an NFC pin still in NFC mode is left out (`usable_wake_button`).
+        let wake = board::usable_wake_button(self.spec);
+        if let Some(w) = wake {
             boot::wait_released(w, 5000);
         }
         // `debug-awake`: stay on instead of System OFF, so a probe can attach after a
@@ -693,7 +695,7 @@ impl Hooks {
             embassy_time::block_for(Duration::from_millis(2000));
         }
         #[cfg(not(feature = "debug-awake"))]
-        boot::system_off(self.spec.wake_button)
+        boot::system_off(wake)
     }
 }
 
@@ -774,6 +776,8 @@ where
         gps,
         #[cfg(feature = "rs232-bridge")]
         bridge_uart,
+        #[cfg(all(feature = "env-sensors", feature = "nrf52840"))]
+        env_i2c,
     } = board;
     const { ext_flash_needs_qspi::<B>() };
     let ChipParts {
@@ -972,6 +976,14 @@ where
     match radio_task(service) {
         Ok(token) => radio_spawner.spawn(token),
         Err(e) => error!("cannot spawn the radio task: {e:?}"),
+    }
+
+    // The environment sensors (feature `env-sensors`, a board with the bus). Spawned for every
+    // role, the KISS modem included: the task only fills the cache `query_sensors` reads, at a
+    // few bus operations a minute.
+    #[cfg(all(feature = "env-sensors", feature = "nrf52840"))]
+    if let Some(hw) = env_i2c {
+        spawn!(spawner, "env sensors", chip::env_i2c::env_task(hw));
     }
 
     // The GPS (feature `gps`, a board with a receiver): its settings come from the prefs the role

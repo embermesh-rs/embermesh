@@ -15,6 +15,7 @@ pub mod cli_console;
 pub mod clock;
 pub mod datastore;
 pub mod effects;
+pub mod environment;
 pub mod ext;
 pub mod gps;
 pub mod link;

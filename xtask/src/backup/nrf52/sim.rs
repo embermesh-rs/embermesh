@@ -134,6 +134,8 @@ impl Sim {
             Board::Xiao => ("Seeed XIAO nRF52840 Sense", "Seeed_XIAO_nRF52840_Sense"),
             Board::HeltecT1 => ("Heltec Mesh Node T1", "Heltec_T1_nRF52840"),
             Board::Rak3401 => ("RAK3401 WisBlock", "RAK3401_nRF52840"),
+            // The stock RAK bootloader names the RAK4631 for both RAK boards.
+            Board::Rak4631 => ("RAK4631 WisBlock", "RAK4631_nRF52840"),
             Board::Techo => ("LilyGo T-Echo", "LilyGo_T-Echo_nRF52840"),
             Board::Xiao54 | Board::Xiao54Lr2021 | Board::XiaoEsp32s3 | Board::Rak3112 => {
                 unreachable!("not an nRF52840 board")

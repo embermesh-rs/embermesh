@@ -77,7 +77,7 @@ pub use handler::{
     CompanionHandler, LAZY_WRITE_DELAY_MS, LAZY_WRITE_LIVENESS_MS, OFFLINE_QUEUE_SIZE,
     OUT_QUEUE_SIZE, REMOTE_CLI_QUEUE,
 };
-use handler::{cli_line, is_due};
+use handler::{TELEM_PERM_ENVIRONMENT, cli_line, is_due};
 use vcontact::{VC_CONFIRM_DELAY_MS, VC_SHUTDOWN_GRACE_MS, VContact};
 
 /// Contact slots of the default build: ZephCore's `CONFIG_ZEPHCORE_MAX_CONTACTS` (350) plus
@@ -1593,6 +1593,12 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
             h.link_up = link_up;
             h.battery_mv = battery;
             h.temperature_c = temp;
+            // Environment records only: the GPS record is the handler's own (`gps_step`).
+            let mut env = crate::board::TelemetryLpp::new();
+            sys.board.query_sensors(TELEM_PERM_ENVIRONMENT, &mut env);
+            h.env_lpp.clear();
+            // Same capacity as the encoder, so the copy always fits.
+            let _ = h.env_lpp.extend_from_slice(env.as_bytes());
         }
         // The held v-contact confirm, before this step's commands (a command may arm a new one).
         if let Some(t) = self.vc.confirm_due()

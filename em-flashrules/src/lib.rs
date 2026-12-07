@@ -227,6 +227,8 @@ pub const BOARDS: &[BoardSpec] = &[
         ],
         ext: None,
     },
+    // The RAK4631 WisBlock core: the RAK3401's layout. No short alias: `rak` is the RAK3401's.
+    nrf52("rak4631", "rak4631", 0x2_6000),
 ];
 
 /// The board with canonical name or alias `name`.
@@ -821,13 +823,39 @@ mod tests {
                 assert!(d.end() <= u64::from(b.flash_size), "{}", b.name);
             }
         }
-        assert_eq!(BOARDS.len(), 8);
+        assert_eq!(BOARDS.len(), 9);
         for b in BOARDS {
             let want = matches!(b.name, "xiao-nrf52840" | "lilygo-techo");
             assert_eq!(b.ext, want.then(|| Region::new(0, 0x20_0000)), "{}", b.name);
         }
         assert_eq!(board("nope"), None);
         assert_eq!(board(""), None);
+    }
+
+    #[test]
+    fn the_rak4631_is_the_rak3401_with_no_short_alias() {
+        let r4631 = board("rak4631").unwrap();
+        let r3401 = board("rak3401-1w").unwrap();
+        assert_eq!(board("rak"), Some(r3401));
+        assert_eq!(r4631.alias, "rak4631");
+        assert_ne!(r4631, r3401);
+        assert_eq!(
+            (
+                r4631.chip,
+                r4631.flash_size,
+                r4631.app,
+                r4631.data,
+                r4631.ext
+            ),
+            (
+                r3401.chip,
+                r3401.flash_size,
+                r3401.app,
+                r3401.data,
+                r3401.ext
+            )
+        );
+        assert_eq!(r4631.app.addr, 0x2_6000);
     }
 
     #[test]

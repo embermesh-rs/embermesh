@@ -75,6 +75,15 @@ const TECHO: Layout = Layout {
     implemented: true,
 };
 
+/// The RAK4631 WisBlock core: the RAK3401's layout (the T1's: S140 v6 base 0x26000, no external
+/// flash).
+const RAK4631: Layout = Layout {
+    board: Board::Rak4631,
+    chip: NRF52840,
+    files: em_backup::layout::RAK4631_FILES,
+    implemented: true,
+};
+
 /// The XIAO ESP32-S3 (8 MB flash). The bond store and `/lfs` sit where ZephCore keeps its
 /// settings partition and `/lfs`, so an in-place upgrade keeps `/lfs`.
 pub const XIAO_S3: Layout = Layout {
@@ -103,6 +112,7 @@ pub const fn layout(board: Board) -> &'static Layout {
         Board::Xiao54Lr2021 => &XIAO54_LR2021,
         Board::XiaoEsp32s3 => &XIAO_S3,
         Board::Rak3112 => &RAK3112,
+        Board::Rak4631 => &RAK4631,
     }
 }
 
@@ -205,7 +215,13 @@ mod tests {
 
     #[test]
     fn nrf52_apps_start_at_the_table_base_and_end_at_the_bond_store() {
-        for board in [Board::Xiao, Board::HeltecT1, Board::Rak3401, Board::Techo] {
+        for board in [
+            Board::Xiao,
+            Board::HeltecT1,
+            Board::Rak3401,
+            Board::Rak4631,
+            Board::Techo,
+        ] {
             let l = layout(board);
             assert!(l.implemented, "{board}");
             let app = l.file("app.bin").unwrap();

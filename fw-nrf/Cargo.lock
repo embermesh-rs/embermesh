@@ -552,6 +552,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "em-sensors"
+version = "0.1.0"
+dependencies = [
+ "embedded-hal-async",
+]
+
+[[package]]
 name = "embassy-embedded-hal"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -957,6 +964,7 @@ dependencies = [
  "em-app",
  "em-maint",
  "em-radio",
+ "em-sensors",
  "embassy-executor",
  "embassy-futures",
  "embassy-nrf",

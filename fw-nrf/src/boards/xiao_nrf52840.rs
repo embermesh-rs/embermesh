@@ -153,6 +153,9 @@ impl BoardDef for XiaoNrf52840 {
                 rx: p.P1_12.into(),
                 rx_raw: (1, 12),
             }),
+            // No environment-sensor bus.
+            #[cfg(all(feature = "env-sensors", feature = "nrf52840"))]
+            env_i2c: None,
         };
         (
             board,

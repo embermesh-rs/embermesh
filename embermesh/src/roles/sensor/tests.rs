@@ -66,6 +66,8 @@ struct TBoard {
     temp: Option<f32>,
     /// Adds a humidity reading on channel 2 when the mask allows the environment bit.
     humidity: bool,
+    /// Environment sensor slots, appended after the GPS with the environment bit.
+    env: Option<crate::environment::EnvSnapshot>,
     seen_masks: Vec<u8>,
     gpio: u32,
     gpio_writes: u32,
@@ -80,6 +82,7 @@ impl Default for TBoard {
             battery_mv: Some(4000),
             temp: Some(25.0),
             humidity: false,
+            env: None,
             seen_masks: Vec::new(),
             gpio: 0,
             gpio_writes: 0,
@@ -117,6 +120,9 @@ impl crate::board::Board for TBoard {
         if self.humidity && perm_mask & 0x04 != 0 {
             let _ = out.add_relative_humidity(2, 50.0);
             any = true;
+        }
+        if let Some(env) = &self.env {
+            any |= crate::environment::append_environment(env, perm_mask, 0, out);
         }
         any
     }
@@ -920,6 +926,44 @@ fn telemetry_mask_reaches_the_board_and_sensors_land_between() {
     w.run(500);
     assert_eq!(*w.nodes[0].board.seen_masks.last().unwrap(), 0x04);
     assert!(replies_to(&w, 0, &c, t).len() == 1);
+}
+
+#[test]
+fn environment_sensors_land_on_channels_two_and_up_only_with_the_bit() {
+    use crate::environment::{EnvReading, EnvSlot};
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    let slot = |t: f32, h: f32| EnvSlot {
+        present: true,
+        last: Some((
+            EnvReading {
+                temperature_c: Some(t),
+                humidity_pct: Some(h),
+                ..Default::default()
+            },
+            0,
+        )),
+    };
+    w.nodes[0].board.env = Some([slot(20.0, 50.0), slot(21.0, 40.0)]);
+    admin_login(&mut w, 0, &c, 100);
+    let t = w.t;
+    w.inject(0, &c.req(&rep, 200, &[0x03, 0x00]));
+    w.run(500);
+    let b = &replies_to(&w, 0, &c, t)[0].1;
+    assert_eq!(&b[4..8], &lpp_voltage(4000));
+    assert_eq!(&b[8..12], &[2, LPP_TEMPERATURE, 0, 200]);
+    assert_eq!(&b[12..15], &[2, LPP_RELATIVE_HUMIDITY, 100]);
+    assert_eq!(&b[15..19], &[3, LPP_TEMPERATURE, 0, 210]);
+    assert_eq!(&b[19..22], &[3, LPP_RELATIVE_HUMIDITY, 80]);
+    assert_eq!(&b[22..26], &[1, LPP_TEMPERATURE, 0x00, 0xFA]);
+    // 0x04 clears the environment bit.
+    let t = w.t;
+    w.inject(0, &c.req(&rep, 201, &[0x03, 0x04]));
+    w.run(500);
+    let b = &replies_to(&w, 0, &c, t)[0].1;
+    // Voltage, then the MCU temperature straight after (the rest is cipher padding).
+    assert_eq!(&b[4..8], &lpp_voltage(4000), "{b:02x?}");
+    assert_eq!(&b[8..12], &[1, LPP_TEMPERATURE, 0x00, 0xFA]);
 }
 
 #[test]

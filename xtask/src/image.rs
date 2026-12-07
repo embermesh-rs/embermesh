@@ -823,6 +823,7 @@ mod tests {
                 "xiao_nrf52840_WIPE-identity-and-contacts.uf2",
                 "heltec_t1_WIPE-identity-and-contacts.uf2",
                 "rak3401_1w_WIPE-identity-and-contacts.uf2",
+                "rak4631_WIPE-identity-and-contacts.uf2",
                 "lilygo_techo_WIPE-identity-and-contacts.uf2",
             ]
         );
@@ -897,6 +898,27 @@ mod tests {
         assert_eq!(
             feats(Board::Rak3401, Role::Companion, false, true),
             "nrf52840,verbose-logs,stack-logs"
+        );
+    }
+
+    #[test]
+    fn rak4631_images_carry_env_sensors() {
+        assert_eq!(
+            feats(Board::Rak4631, Role::Companion, false, false),
+            "nrf52840,env-sensors,quiet-logs"
+        );
+        assert_eq!(
+            feats(Board::Rak4631, Role::Repeater, false, false),
+            "nrf52840,env-sensors,stack-logs,info-logs"
+        );
+        // The tool images take no extra feature.
+        assert_eq!(
+            feats(Board::Rak4631, Role::Maint, false, false),
+            feats(Board::Rak3401, Role::Maint, false, false)
+        );
+        assert_eq!(
+            feats(Board::Rak4631, Role::Wipe, false, false),
+            feats(Board::Rak3401, Role::Wipe, false, false)
         );
     }
 

@@ -10,6 +10,7 @@ EmberMesh without a cable, see [ota.md](ota.md).
 | Heltec Mesh Node T1 | nRF52840 | UF2 drive | [nRF52840 boards](#nrf52840-boards-uf2) |
 | RAK3401 + RAK13302 1 W | nRF52840 | UF2 drive (serial DFU if the factory app is still on) | [RAK3401](#rak3401-with-the-factory-app) |
 | LilyGo T-Echo | nRF52840 | UF2 drive | [nRF52840 boards](#nrf52840-boards-uf2) |
+| RAK4631 WisBlock core | nRF52840 | UF2 drive. Untested on hardware; development and test only, not released | [RAK4631](#rak4631-untested) |
 | Seeed XIAO nRF54L15 | nRF54L15 | SWD with the tools in `fw-nrf/tools/` | [nRF54L15](#xiao-nrf54l15-swd) |
 | Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | `cargo xtask flash` over USB (`espflash`) | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
 | RAK3112 (the ESP32-S3 module on the RAK3312 core) | ESP32-S3 | `cargo xtask flash` over USB. Development and test only; not released | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
@@ -33,7 +34,7 @@ it), `docs/security.md` and `docs/maintaining.md` (for maintainers).
   `observer` (hears the mesh and publishes to MQTT over WiFi; see [observer.md](observer.md)),
   `repeater-uplink` and `room-server-uplink` (the repeater and room server with the MQTT broker
   uplink; the plain `repeater` and `room_server` have none). The
-  RAK3401 has only `companion` and `repeater`. The bridge repeaters `repeater-bridge-rs232` (XIAO
+  RAK3401 has only `companion` and `repeater`; the RAK4631 has the five node roles. The bridge repeaters `repeater-bridge-rs232` (XIAO
   nRF52840, RAK3401, both ESP32-S3 boards) and `repeater-bridge-espnow` (ESP32-S3 boards) join two
   repeaters over a wire or ESP-NOW. They are released for the XIAO nRF52840, RAK3401 and XIAO
   ESP32-S3; the RAK3112 ones are dev and test only ([bridges.md](bridges.md)).
@@ -74,7 +75,9 @@ cargo xtask flash xiao repeater --serial <SERIAL>
 
 `--serial` is required, and the command never picks a board for you: the board type cannot be read
 from USB, and several boards share one flash base, so an image for the wrong board would pass every
-check. Without `--serial` it lists the attached serials and stops. The serial is the one in the
+check. The stock RAK bootloader reports the same identity on a RAK3401 and a RAK4631, so for those
+two the board name and `--serial` are the only guard: `rak` is the RAK3401, and the RAK4631 is
+`rak4631`. Without `--serial` it lists the attached serials and stops. The serial is the one in the
 board's `/dev/serial/by-id/usb-EmberMesh_*_<SERIAL>-if00` name (or in its UF2 drive name,
 `/dev/disk/by-id/usb-Adafruit_nRF_UF2_<SERIAL>-0:0`, if it is already in the bootloader).
 
@@ -322,6 +325,27 @@ Once EmberMesh is running, later updates use the normal UF2 drive.
 
 The RAK3401 needs UICR `NFCPINS` set so that P0.09 and P0.10 work as GPIO. The firmware sets it
 once on first boot if needed, without an erase, which costs one extra reset.
+
+## RAK4631 (untested)
+
+No one has run the RAK4631 images on hardware. They are for development and test: `cargo xtask build`
+makes them, and releases never include them. Flash one as any nRF52840 board, with the full board
+name (the app base is `0x26000`):
+
+```sh
+cargo xtask build rak4631 sensor
+cargo xtask flash rak4631 sensor --serial <SERIAL>
+```
+
+- **Same bootloader identity as the RAK3401.** Check `--serial` against the board you mean to flash.
+- **The radio may not start.** The TCXO is driven at 3.3 V, as ZephCore does; MeshCore uses a lower
+  voltage. If the radio does not work on hardware, suspect this first.
+- **UICR.** The user button is on P0.09, an NFC pin. Unlike the RAK3401 (whose radio sits on the
+  NFC pins), the RAK4631 firmware never writes UICR `NFCPINS`. It only uses the button when the
+  pins are already GPIOs (stock RAK and MeshCore images usually leave them that way). Otherwise the
+  node has no button, and after `poweroff` only a reset or power cycle wakes it.
+- **Sensors.** RAK1901 and RAK1906 modules in the WisBlock sensor slots are found at boot; see
+  [differences.md](differences.md#boards).
 
 ## Heltec T1 and T-Echo notes
 

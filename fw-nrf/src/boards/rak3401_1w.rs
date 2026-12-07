@@ -172,6 +172,9 @@ impl BoardDef for Rak3401OneWatt {
                 rx: p.P0_15.into(),
                 rx_raw: (0, 15),
             }),
+            // No environment-sensor bus.
+            #[cfg(all(feature = "env-sensors", feature = "nrf52840"))]
+            env_i2c: None,
         };
         // QSPI stays unclaimed: its pins are the LoRa bus.
         (board, chip_parts!(p, None, WiredParts { usbd: p.USBD }))

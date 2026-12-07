@@ -243,6 +243,9 @@ impl BoardDef for LilygoTecho {
             // No free UART pins: UARTE0 is the GPS.
             #[cfg(all(feature = "rs232-bridge", feature = "nrf52840"))]
             bridge_uart: None,
+            // No environment-sensor bus.
+            #[cfg(all(feature = "env-sensors", feature = "nrf52840"))]
+            env_i2c: None,
         };
         (
             board,
