@@ -8,6 +8,7 @@ pub(crate) mod pktlog;
 pub(crate) mod replay;
 pub(crate) mod scope;
 pub(crate) mod stats;
+pub(crate) mod telemetry;
 pub(crate) mod uplink;
 
 // Not every item has a second user until the room, sensor and KISS roles land.

@@ -2880,3 +2880,199 @@ fn an_admin_text_that_is_not_utf8_is_dropped_and_raises_diag1() {
         "from the 0xFF text only"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// MeshCore 1.19: telemetry subscriptions
+// ---------------------------------------------------------------------------------------------
+
+fn subscribe_body(tag: u32, timeout: u16, deltas: &[u8]) -> Vec<u8> {
+    let mut body = vec![0x08];
+    body.extend_from_slice(&tag.to_le_bytes());
+    body.extend_from_slice(&timeout.to_le_bytes());
+    body.push(0);
+    body.push(deltas.len() as u8);
+    body.extend_from_slice(deltas);
+    body
+}
+
+/// Pushes (RESPONSE frames starting with `tag`) node 0 sent to `c` since `t`.
+fn pushes(w: &World, c: &Client, tag: u32, t: u32) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let rep = w.nodes[0].pub_key();
+    w.frames_from(0, t)
+        .into_iter()
+        .filter(|a| World::type_of(&a.2) == PAYLOAD_TYPE_RESPONSE)
+        .filter_map(|a| c.open(&rep, &a.2).map(|d| (a.2.clone(), d)))
+        .filter(|(_, d)| d[..4] == tag.to_le_bytes())
+        .collect()
+}
+
+/// The reply body to a request `body` from `c` at `ts`, if any.
+fn request(w: &mut World, c: &Client, ts: u32, body: &[u8]) -> Option<Vec<u8>> {
+    let rep = w.nodes[0].pub_key();
+    let t = w.t;
+    w.inject(0, &c.req(&rep, ts, body));
+    w.run(500);
+    replies_to(w, 0, c, t).into_iter().next().map(|r| r.1)
+}
+
+/// LPP record types of a buffer.
+fn lpp_types(b: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    let mut i = 0;
+    while i + 2 < b.len() && b[i] != 0 {
+        v.push(b[i + 1]);
+        i += 2 + meshcore::lpp::LppData::data_size(b[i + 1]);
+    }
+    v
+}
+
+/// Channel 1 voltage, minimum delta 0.05 V.
+const VOLT_DELTA: [u8; 4] = [1, meshcore::lpp::LPP_VOLTAGE, 0, 5];
+
+/// One reading interval later.
+fn next_reading(w: &mut World) -> u32 {
+    let t = w.t;
+    w.nodes[0].rig.rtc.0 += SENSOR_READ_INTERVAL_SECS;
+    w.run(100);
+    t
+}
+
+#[test]
+fn subscribe_needs_read_only_and_answers_with_the_capped_timeout_and_scope() {
+    let (mut w, a) = world_with_client();
+    w.run(2);
+    set_cstr(
+        &mut w.nodes[0].role.zc.inner_mut().prefs.ro_password,
+        "reader",
+    );
+    let (g, r) = (Client::new(70), Client::new(71));
+    login_as(&mut w, &g, 1, b"").expect("guest");
+    login_as(&mut w, &r, 1, b"reader").expect("read-only");
+    admin_login(&mut w, 0, &a, 100);
+    // No scope yet (no request region, no default region): refused, expiry 0.
+    let b = request(&mut w, &r, 2, &subscribe_body(9, 600, &VOLT_DELTA)).expect("reply");
+    assert_eq!(&b[..8], &[2, 0, 0, 0, 0, 0, 0, 0]);
+    let _ = console(&mut w, 0, "region default #team");
+    // A guest gets no reply (it is not answerable, so the mark does not move either).
+    assert!(request(&mut w, &g, 3, &subscribe_body(9, 600, &VOLT_DELTA)).is_none());
+    assert!(request(&mut w, &g, 4, &[0x09]).is_none());
+    // Read-only: granted, with the timeout capped at an hour and the scope's name.
+    let b = request(&mut w, &r, 3, &subscribe_body(9, 5000, &VOLT_DELTA)).expect("reply");
+    assert_eq!(&b[4..6], &TELEM_SUBSCRIBE_MAX_SECS.to_le_bytes());
+    assert_eq!(&b[6..8], &[0, 0]);
+    assert_eq!(&b[8..13], b"#team");
+    let e = entry(&w, &r).unwrap();
+    assert_eq!(e.sensor_expiry(), T0_RTC + 3600);
+    assert_eq!(e.extra.sensor.push_tag, 9);
+    // A delta list outside 3..=14 bytes is refused.
+    for bad in [&[1u8, 2][..], &[0u8; 15][..]] {
+        let b = request(
+            &mut w,
+            &a,
+            101 + bad.len() as u32,
+            &subscribe_body(1, 60, bad),
+        )
+        .expect("reply");
+        assert_eq!(&b[4..8], &[0, 0, 0, 0], "{} bytes", bad.len());
+    }
+    // A subscribe shorter than its 8-byte header (an exact plaintext, as a v2 envelope can
+    // carry) is not answered.
+    let t = w.t;
+    let mut d = 120u32.to_le_bytes().to_vec();
+    d.extend_from_slice(&[0x08, 1, 2, 3, 4, 5, 6, 7]);
+    w.nodes[0].deliver(PAYLOAD_TYPE_REQ, &a, &d);
+    w.run(800);
+    assert!(replies_to(&w, 0, &a, t).is_empty());
+    // Unsubscribe clears it; the reply is 8 zero bytes and 2 random ones.
+    let b = request(&mut w, &r, 5, &[0x09]).expect("reply");
+    assert!(b.len() >= 14);
+    assert_eq!(&b[4..12], &[0; 8]);
+    let e = entry(&w, &r).unwrap();
+    assert_eq!(
+        (e.extra.sensor, e.sensor_expiry()),
+        (meshcore::acl::SensorExtra::default(), 0)
+    );
+}
+
+#[test]
+fn subscribers_get_pushes_on_change_and_read_only_ones_no_location() {
+    let (mut w, a) = world_with_client();
+    w.run(2);
+    set_cstr(
+        &mut w.nodes[0].role.zc.inner_mut().prefs.ro_password,
+        "reader",
+    );
+    w.nodes[0].rig.board.location = Some((47.5, 19.04, 120.0));
+    let r = Client::new(71);
+    admin_login(&mut w, 0, &a, 100);
+    login_as(&mut w, &r, 1, b"reader").expect("read-only");
+    let _ = console(&mut w, 0, "region default #team");
+    let team = TransportKey::from_name(b"#team");
+    // No subscriber: nothing is read (no GPS query every minute).
+    w.nodes[0].rig.board.temp_reads = 0;
+    next_reading(&mut w);
+    assert!(w.nodes[0].role.handler().next_read_ms.is_none());
+
+    request(&mut w, &a, 200, &subscribe_body(0xA, 600, &VOLT_DELTA)).expect("admin");
+    request(&mut w, &r, 2, &subscribe_body(0xB, 600, &VOLT_DELTA)).expect("read-only");
+    // A shared read-only login may not watch the position (unlike upstream, as the sensor).
+    let gps = [1, meshcore::lpp::LPP_GPS, 0, 0, 0x27, 0x10, 0, 0, 0, 0, 0];
+    let b = request(&mut w, &r, 3, &subscribe_body(0xC, 600, &gps)).expect("reply");
+    assert_eq!(&b[4..8], &[0, 0, 0, 0]);
+    request(&mut w, &r, 4, &subscribe_body(0xB, 600, &VOLT_DELTA)).expect("read-only again");
+    assert!(w.nodes[0].role.handler().next_read_ms.is_some());
+
+    // The first reading pushes to both (nothing snapshotted yet), as a flood in the scope.
+    let t = next_reading(&mut w);
+    let pa = pushes(&w, &a, 0xA, t);
+    let pr = pushes(&w, &r, 0xB, t);
+    assert_eq!((pa.len(), pr.len()), (1, 1));
+    let pkt = parse(&pa[0].0);
+    assert_eq!(pkt.route_type(), ROUTE_TYPE_TRANSPORT_FLOOD);
+    assert_eq!(pkt.transport_codes[0], team.calc_packet_code(&pkt));
+    use meshcore::lpp::{LPP_GPS, LPP_TEMPERATURE, LPP_VOLTAGE};
+    assert_eq!(
+        lpp_types(&pa[0].1[8..]),
+        [LPP_VOLTAGE, LPP_GPS, LPP_TEMPERATURE]
+    );
+    assert_eq!(
+        lpp_types(&pr[0].1[8..]),
+        [LPP_VOLTAGE, LPP_TEMPERATURE],
+        "no location for a shared read-only login"
+    );
+    assert_eq!(&pa[0].1[8..12], &[1, LPP_VOLTAGE, 0x01, 0x90]);
+
+    // Under the delta: nothing; over it: a push with the new reading.
+    w.nodes[0].rig.board.battery_mv = Some(3960);
+    let t = next_reading(&mut w);
+    assert!(pushes(&w, &a, 0xA, t).is_empty());
+    w.nodes[0].rig.board.battery_mv = Some(3900);
+    let t = next_reading(&mut w);
+    let pa = pushes(&w, &a, 0xA, t);
+    assert_eq!(pa.len(), 1);
+    assert_eq!(&pa[0].1[8..12], &[1, LPP_VOLTAGE, 0x01, 0x86]);
+    // A known path: direct.
+    {
+        let e = w.nodes[0]
+            .role
+            .zc
+            .inner_mut()
+            .acl
+            .get_client_mut(&a.pubk())
+            .unwrap();
+        e.out_path[0] = 0x55;
+        e.out_path_len = 1;
+    }
+    w.nodes[0].rig.board.battery_mv = Some(3800);
+    let t = next_reading(&mut w);
+    let pa = pushes(&w, &a, 0xA, t);
+    assert!(parse(&pa[0].0).is_route_direct());
+    // Unsubscribed and expired subscriptions get nothing.
+    request(&mut w, &a, 201, &[0x09]).expect("unsubscribe");
+    w.nodes[0].rig.board.battery_mv = Some(3500);
+    w.nodes[0].rig.rtc.0 += 600;
+    let t = next_reading(&mut w);
+    assert!(pushes(&w, &a, 0xA, t).is_empty());
+    assert!(pushes(&w, &r, 0xB, t).is_empty());
+    assert!(w.nodes[0].role.handler().next_read_ms.is_none());
+}

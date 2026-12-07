@@ -39,9 +39,10 @@ use meshcore::rng::CryptoRng;
 use meshcore::time::TimeSource;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::roles::server::telemetry::build_telemetry;
 pub use handler::{
-    CLI_REPLY_DELAY_MS, JOB_QUEUE_DEPTH, MAX_NEIGHBOURS, RepeaterMesh, SERVER_RESPONSE_DELAY_MS,
-    TXT_ACK_DELAY_MS,
+    CLI_REPLY_DELAY_MS, JOB_QUEUE_DEPTH, MAX_NEIGHBOURS, RepeaterMesh, SENSOR_READ_INTERVAL_SECS,
+    SERVER_RESPONSE_DELAY_MS, TELEM_SUBSCRIBE_MAX_SECS, TXT_ACK_DELAY_MS,
 };
 
 use self::handler::JobKind;
@@ -537,6 +538,36 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
         }
     }
 
+    /// The sensor reading of `MyMesh::loop` (MeshCore 1.19), once per
+    /// [`SENSOR_READ_INTERVAL_SECS`] of the RTC while a subscription is active: builds the
+    /// telemetry (battery, the board's sensors, MCU temperature) and pushes it to the
+    /// subscribers it moved for. With no active subscription nothing is read (upstream reads
+    /// anyway, which on a GPS board asks for a fix every minute) and the interval restarts, so
+    /// the first reading comes one interval after a subscription, as upstream's at most.
+    fn telemetry_read(&mut self, sys: &mut Sys<'_>) {
+        let curr = sys.env.rtc.now();
+        let now_ms = sys.env.ms.millis();
+        let h = self.zc.inner_mut();
+        if !h.has_subscribers(curr) {
+            h.last_read_rtc = curr;
+            h.next_read_ms = None;
+            return;
+        }
+        let due_rtc = h.last_read_rtc.wrapping_add(SENSOR_READ_INTERVAL_SECS);
+        if curr < due_rtc {
+            // At most one interval away, so a clock set backwards cannot park the reading.
+            let wait = (due_rtc - curr).min(SENSOR_READ_INTERVAL_SECS);
+            h.next_read_ms = Some(now_ms.wrapping_add(wait * 1000));
+            return;
+        }
+        h.next_read_ms = Some(now_ms.wrapping_add(SENSOR_READ_INTERVAL_SECS * 1000));
+        build_telemetry(&mut *sys.board, 0xFF, &mut h.telemetry);
+        self.mesh.with_ctx(&mut self.zc, &mut sys.env, |zc, ctx| {
+            zc.inner_mut().push_subscriptions(ctx, curr);
+        });
+        self.zc.inner_mut().last_read_rtc = curr;
+    }
+
     fn run_jobs(&mut self, sys: &mut Sys<'_>) {
         while let Some(job) = self.zc.inner_mut().jobs.pop_front() {
             match job.kind {
@@ -544,11 +575,13 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
                     let uptime = self.uptime_secs();
                     let st = gather_stats(&mut self.mesh, sys, uptime);
                     let rtc = sys.env.rtc.now();
+                    let mut entropy = [0u8; 2];
+                    sys.env.rng.fill_bytes(&mut entropy);
                     let mut reply = Zeroizing::new([0u8; meshcore::consts::MAX_PACKET_PAYLOAD]);
                     let n = self
                         .zc
                         .inner_mut()
-                        .handle_req_job(&job, rtc, &st, &mut reply);
+                        .handle_req_job(&job, rtc, &st, entropy, &mut reply);
                     if n > 0 {
                         self.mesh.with_ctx(&mut self.zc, &mut sys.env, |zc, ctx| {
                             zc.inner_mut().send_req_reply(ctx, &job, &reply[..n]);
@@ -706,6 +739,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> Role for RepeaterRole<R, A, B> {
         self.poll(sys);
         self.run_timers(sys);
         self.publish_tx_gate(sys);
+        self.telemetry_read(sys);
         let now = sys.env.ms.millis();
         if self.mesh.ms_until_maintenance(&self.zc, now) == Some(0) {
             self.mesh.maintenance(&mut self.zc, &mut sys.env);
@@ -784,6 +818,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> Role for RepeaterRole<R, A, B> {
             h.ts_flush.deadline(),
             h.pktlog.next_deadline(),
             h.uplink.next_service_at(),
+            h.next_read_ms,
         ]
         .into_iter()
         .flatten()

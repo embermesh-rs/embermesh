@@ -334,6 +334,9 @@ pub struct FakeBoard {
     pub shutdown_reason: &'static str,
     /// The GPS receiver, if the board has one.
     pub gps: Option<FakeGps>,
+    /// A position (lat, lon, alt) `query_sensors` adds on channel 1 for a mask with
+    /// `TELEM_PERM_LOCATION`; `None` adds nothing.
+    pub location: Option<(f32, f32, f32)>,
 }
 
 impl Default for FakeBoard {
@@ -348,6 +351,7 @@ impl Default for FakeBoard {
             boot_voltage_mv: 4000,
             shutdown_reason: "None",
             gps: None,
+            location: None,
         }
     }
 }
@@ -377,6 +381,14 @@ impl Board for FakeBoard {
     }
     fn gps(&self) -> Option<&dyn crate::gps::GpsLink> {
         self.gps.as_ref().map(|g| g as &dyn crate::gps::GpsLink)
+    }
+    fn query_sensors(&mut self, perm_mask: u8, out: &mut crate::board::TelemetryLpp) -> bool {
+        match self.location {
+            Some((lat, lon, alt)) if perm_mask & crate::gps::TELEM_PERM_LOCATION != 0 => {
+                out.add_gps(1, lat, lon, alt).is_ok()
+            }
+            _ => false,
+        }
     }
 }
 

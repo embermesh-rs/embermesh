@@ -17,6 +17,8 @@ mod alerts;
 mod handler;
 mod host;
 mod series;
+
+pub(crate) use series::put_rounded;
 #[cfg(test)]
 mod tests;
 
@@ -39,7 +41,7 @@ pub use series::{MinMaxAvg, TimeSeries};
 
 use self::handler::JobKind;
 use self::host::Host;
-use crate::board::{Board, TelemetryLpp};
+use crate::board::TelemetryLpp;
 use crate::cli::{self, Role as CliRole};
 use crate::cli_console::{CliConsole, begin_reply, finish_reply};
 use crate::datastore::ServerStore;
@@ -52,6 +54,7 @@ use crate::role::{
     Slot, Sys,
 };
 use crate::roles::radio_glue::{CadSync, boot_radio_policy};
+use crate::roles::server::telemetry::build_telemetry;
 use crate::roles::server::{
     boot_server_identity, boot_server_prefs, boot_tx_guard, clear_stale_marker, is_due,
     publish_tx_gate, warn_default_password,
@@ -100,22 +103,6 @@ fn modem_of(p: &NodePrefs) -> ModemConfig {
         bw_khz: p.bw,
         sf: p.sf,
         cr: p.cr,
-    }
-}
-
-/// The telemetry of `SensorMesh::handleRequest` and `loop`: the battery voltage on channel 1
-/// (when the board can measure it), the board's sensors allowed by `perm_mask`, then the MCU
-/// temperature on channel 1. A full buffer drops what does not fit.
-pub(crate) fn build_telemetry(board: &mut dyn Board, perm_mask: u8, out: &mut TelemetryLpp) {
-    out.reset();
-    if let Some(mv) = board.battery_mv() {
-        let _ = out.add_voltage(TELEM_CHANNEL_SELF, f32::from(mv) / 1000.0);
-    }
-    board.query_sensors(perm_mask, out);
-    // The MCU temperature is overridden by an external sensor on the same channel (the app
-    // reads the first value).
-    if let Some(t) = board.mcu_temperature_c().filter(|t| !t.is_nan()) {
-        let _ = out.add_temperature(TELEM_CHANNEL_SELF, t);
     }
 }
 

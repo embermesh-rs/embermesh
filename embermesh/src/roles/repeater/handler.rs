@@ -16,7 +16,7 @@
 use heapless::{Deque, Vec};
 use meshcore::acl::{
     ClientAcl, OUT_PATH_UNKNOWN, PERM_ACL_ADMIN, PERM_ACL_GUEST, PERM_ACL_READ_ONLY,
-    PERM_ACL_ROLE_MASK,
+    PERM_ACL_ROLE_MASK, SensorExtra,
 };
 use meshcore::advert::{ADV_TYPE_REPEATER, AdvertDataBuilder, AdvertDataParser};
 use meshcore::consts::{
@@ -43,6 +43,7 @@ use meshcore::txt::{
 use zeroize::Zeroize;
 
 use super::flood_filter::{FloodFilter, Verdict};
+use crate::board::TelemetryLpp;
 use crate::bridge::{BridgeHook, BridgeSrc, NoBridge};
 use crate::cli::{CliCaps, Neighbor, RegionState};
 use crate::effects::{ModemConfig, SaveMask};
@@ -53,6 +54,7 @@ use crate::policy::{ZcConfigSource, ZcPolicyConfig};
 use crate::prefs::{LOOP_DETECT_MINIMAL, LOOP_DETECT_MODERATE, NodePrefs, cstr_bytes};
 use crate::role::Slot;
 use crate::roles::server::pktlog::PacketLog;
+use crate::roles::server::telemetry::{copy_telem_without_gps, has_gps_delta, telem_has_changed};
 use crate::roles::server::{
     ClockAnchor, PwMatch, ReplyEchoGuard, ReplyRoute, ReplyScope, ScopeChoice, Secret, StatsInput,
     TsFlush, admin_last, choose_reply_route, choose_reply_scope, copy_path, hop_limit_exceeded,
@@ -78,6 +80,16 @@ const REQ_TYPE_GET_TELEMETRY_DATA: u8 = 0x03;
 const REQ_TYPE_GET_ACCESS_LIST: u8 = 0x05;
 const REQ_TYPE_GET_NEIGHBOURS: u8 = 0x06;
 const REQ_TYPE_GET_OWNER_INFO: u8 = 0x07;
+/// `REQ_TYPE_SUBSCRIBE` (MeshCore 1.19): telemetry pushes on change.
+const REQ_TYPE_SUBSCRIBE: u8 = 0x08;
+/// `REQ_TYPE_UNSUBSCRIBE` (MeshCore 1.19).
+const REQ_TYPE_UNSUBSCRIBE: u8 = 0x09;
+
+/// Seconds between the sensor readings that feed subscriber pushes
+/// (`SENSOR_READ_INTERVAL_SECS`).
+pub const SENSOR_READ_INTERVAL_SECS: u32 = 60;
+/// Longest subscription a SUBSCRIBE is granted, seconds (`TELEM_SUBSCRIBE_MAX_SECS`).
+pub const TELEM_SUBSCRIBE_MAX_SECS: u16 = 3600;
 
 const ANON_REQ_TYPE_REGIONS: u8 = 0x01;
 const ANON_REQ_TYPE_OWNER: u8 = 0x02;
@@ -116,6 +128,8 @@ pub(crate) struct Job {
     pub(crate) path: [u8; MAX_PATH_SIZE],
     pub(crate) path_len: u8,
     pub(crate) scope: ReplyScope,
+    /// The id of the request's region when it arrived in a non-wildcard one, else 0.
+    pub(crate) region_id: u16,
     /// REQ: the payload after the timestamp. CLI: the command text.
     pub(crate) data: Vec<u8, MAX_PACKET_PAYLOAD>,
 }
@@ -187,6 +201,12 @@ pub struct RepeaterMesh<A = NoUplink, B = NoBridge> {
     pub(crate) uplink: A,
     /// The bridge: the packets sent or received are offered to it.
     pub(crate) bridge: B,
+    /// The telemetry of the last reading for subscriber pushes (MeshCore 1.19).
+    pub(crate) telemetry: TelemetryLpp,
+    /// RTC second of the last reading (or of the last pass with no subscriber).
+    pub(crate) last_read_rtc: u32,
+    /// Monotonic time the role wakes for the next reading while a subscription is active.
+    pub(crate) next_read_ms: Option<u32>,
 }
 
 impl<A, B> ZcConfigSource for RepeaterMesh<A, B> {
@@ -244,6 +264,9 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
             flood_filter: FloodFilter::new(),
             uplink,
             bridge,
+            telemetry: TelemetryLpp::with_max(0),
+            last_read_rtc: 0,
+            next_read_ms: None,
         }
     }
 
@@ -266,6 +289,7 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
         self.anon_limiter = RateLimiter::new(4, 180);
         self.login_fail_limiter = RateLimiter::new(4, 180);
         self.flood_factor = 0.5;
+        self.telemetry = TelemetryLpp::new();
     }
 
     /// Moves the wall-clock-anchored bookkeeping by a clock step of `delta` seconds
@@ -290,7 +314,14 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
             if c.last_activity != 0 {
                 c.last_activity = shift(c.last_activity);
             }
+            if c.sensor_expiry() != 0 {
+                let e = shift(c.sensor_expiry());
+                c.set_sensor_expiry(e);
+            }
             i += 1;
+        }
+        if self.last_read_rtc != 0 {
+            self.last_read_rtc = shift(self.last_read_rtc);
         }
         // A backward step would otherwise wedge these shut until the wall clock catches up.
         self.discover_limiter.reset();
@@ -439,22 +470,25 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
     }
 
     fn reply_scope(&mut self, p: &Packet) -> ReplyScope {
-        let key = self
-            .recv_region(p)
-            .filter(|r| !r.is_wildcard())
-            .and_then(|r| {
-                let mut k = [TransportKey::default(); 1];
-                (RegionMap::<MAX_REGION_ENTRIES>::transport_keys_for(
-                    &mut self.key_store,
-                    &r,
-                    &mut k,
-                ) > 0)
-                    .then_some(k[0])
-            });
-        ReplyScope {
-            key,
-            unscoped_flood: is_unscoped_flood(p),
-        }
+        self.reply_scope_and_region(p).0
+    }
+
+    /// The reply scope of `p`, and the id of its region when it is not the wildcard (else 0).
+    fn reply_scope_and_region(&mut self, p: &Packet) -> (ReplyScope, u16) {
+        let region = self.recv_region(p).filter(|r| !r.is_wildcard());
+        let key = region.and_then(|r| {
+            let mut k = [TransportKey::default(); 1];
+            (RegionMap::<MAX_REGION_ENTRIES>::transport_keys_for(&mut self.key_store, &r, &mut k)
+                > 0)
+            .then_some(k[0])
+        });
+        (
+            ReplyScope {
+                key,
+                unscoped_flood: is_unscoped_flood(p),
+            },
+            region.map_or(0, |r| r.id),
+        )
     }
 
     /// `sendFloodScoped`.
@@ -867,50 +901,65 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
     }
 
     /// Runs a REQ job's checks and builds the reply body into `reply[4..]`; returns the reply
-    /// length (0 = nothing to send).
+    /// length (0 = nothing to send). `entropy` is two random bytes for an unsubscribe reply.
     pub(crate) fn handle_req_job(
         &mut self,
         job: &Job,
         rtc_now: u32,
         stats: &StatsInput,
+        entropy: [u8; 2],
         reply: &mut [u8; MAX_PACKET_PAYLOAD],
     ) -> usize {
         let Some(client) = self.acl.get_client(&job.client.pub_key) else {
             return 0;
         };
         // The replay window was checked and advanced when the request arrived.
-        let admin = client.is_admin();
-        self.handle_request(admin, job.ts, &job.data, rtc_now, stats, reply)
+        let perms = if client.is_admin() {
+            0xFF
+        } else {
+            client.permissions
+        };
+        if !Self::req_answerable(perms, &job.data) {
+            return 0; // the role changed while the job waited
+        }
+        self.handle_request(perms, job, rtc_now, stats, entropy, reply)
     }
 
     /// Whether [`handle_request`](Self::handle_request) answers `payload` (the request after the
-    /// timestamp) from a client that is `admin` or not. Only such a request moves the client's
-    /// request mark, as ZephCore, which advances it only for a request it answers.
-    fn req_answerable(admin: bool, payload: &[u8]) -> bool {
+    /// timestamp) from a client with `perms` (`0xFF` for an admin). Only such a request moves the
+    /// client's request mark, as ZephCore, which advances it only for a request it answers.
+    fn req_answerable(perms: u8, payload: &[u8]) -> bool {
+        let role = perms & PERM_ACL_ROLE_MASK;
         match payload.first() {
             Some(
                 &(REQ_TYPE_GET_STATUS | REQ_TYPE_GET_TELEMETRY_DATA | REQ_TYPE_GET_OWNER_INFO),
             ) => true,
             Some(&REQ_TYPE_GET_ACCESS_LIST) => {
-                admin
+                role == PERM_ACL_ADMIN
                     && payload.get(1).is_none_or(|&b| b == 0)
                     && payload.get(2).is_none_or(|&b| b == 0)
             }
             Some(&REQ_TYPE_GET_NEIGHBOURS) => payload.get(1) == Some(&0) && payload.len() >= 7,
+            // MeshCore 1.19: read-only and above; a subscribe has at least its 8-byte header.
+            Some(&REQ_TYPE_SUBSCRIBE) => role >= PERM_ACL_READ_ONLY && payload.len() > 8,
+            Some(&REQ_TYPE_UNSUBSCRIBE) => role >= PERM_ACL_READ_ONLY,
             _ => false,
         }
     }
 
-    /// `handleRequest`; `payload` is the request after the timestamp.
+    /// `handleRequest`; `job.data` is the request after the timestamp, from a client with
+    /// `perms` (`0xFF` for an admin).
     fn handle_request(
         &mut self,
-        admin: bool,
-        ts: u32,
-        payload: &[u8],
+        perms: u8,
+        job: &Job,
         rtc_now: u32,
         st: &StatsInput,
+        entropy: [u8; 2],
         reply: &mut [u8; MAX_PACKET_PAYLOAD],
     ) -> usize {
+        let (ts, payload) = (job.ts, &job.data[..]);
+        let admin = perms & PERM_ACL_ROLE_MASK == PERM_ACL_ADMIN;
         reply[..4].copy_from_slice(&ts.to_le_bytes());
         let Some(&kind) = payload.first() else {
             return 0;
@@ -990,7 +1039,155 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
                 }
                 n
             }
+            REQ_TYPE_SUBSCRIBE => self.subscribe(job, rtc_now, &payload[1..], reply),
+            REQ_TYPE_UNSUBSCRIBE => {
+                if let Some(c) = self.acl.get_client_mut(&job.client.pub_key) {
+                    c.extra.sensor = SensorExtra::default();
+                    c.set_sensor_expiry(0);
+                }
+                reply[4..12].fill(0); // success
+                // Entropy for a more unique packet hash.
+                reply[12..14].copy_from_slice(&entropy);
+                14
+            }
             _ => 0,
+        }
+    }
+
+    /// `REQ_TYPE_SUBSCRIBE` (MeshCore 1.19, from the sensor):
+    /// `[push_tag u32][timeout u16][res][min_deltas_len][min_deltas..]`. The timeout is capped
+    /// at [`TELEM_SUBSCRIBE_MAX_SECS`]; the scope is the request's region, else the default
+    /// region. The reply is `[timeout u16][0 0][scope name]`, or `[0 0 0 0]` when refused (no
+    /// scope, a delta list outside 3..=14 bytes, or, unlike upstream, a shared read-only login
+    /// that watches `LPP_GPS`: such a login gets no location, as on the sensor).
+    fn subscribe(
+        &mut self,
+        job: &Job,
+        rtc_now: u32,
+        payload: &[u8],
+        reply: &mut [u8; MAX_PACKET_PAYLOAD],
+    ) -> usize {
+        let at = |i: usize| payload.get(i).copied().unwrap_or(0);
+        let push_tag = read_u32(payload);
+        let timeout = u16::from_le_bytes([at(4), at(5)]).min(TELEM_SUBSCRIBE_MAX_SECS);
+        let n = usize::from(at(7));
+        let region = if job.region_id != 0 {
+            self.regions.map.find_by_id(job.region_id).copied()
+        } else {
+            self.regions.map.default_region().copied()
+        };
+        let Some(c) = self.acl.get_client_mut(&job.client.pub_key) else {
+            return 0;
+        };
+        c.extra.sensor.push_tag = push_tag;
+        let given = payload.get(8..).unwrap_or_default();
+        let gps_refused = c.shared_login && has_gps_delta(&given[..given.len().min(n)]);
+        match region {
+            Some(r) if (3..=c.extra.sensor.min_deltas.len()).contains(&n) && !gps_refused => {
+                let s = &mut c.extra.sensor;
+                s.scope_region_id = r.id;
+                s.min_deltas_len = n as u8;
+                s.min_deltas = [0; 14];
+                // A short request keeps zeros for what it left out.
+                let k = given.len().min(n);
+                s.min_deltas[..k].copy_from_slice(&given[..k]);
+                s.prev_telem = [0; 14];
+                c.set_sensor_expiry(rtc_now.wrapping_add(u32::from(timeout)));
+                reply[4..6].copy_from_slice(&timeout.to_le_bytes());
+                reply[6..8].fill(0);
+                let name = r.name_bytes();
+                reply[8..8 + name.len()].copy_from_slice(name);
+                8 + name.len()
+            }
+            _ => {
+                reply[4..8].fill(0); // expiry seconds, 0 for an error
+                8
+            }
+        }
+    }
+
+    /// Whether a client holds a subscription that has not expired at `curr` (the reading and
+    /// its pushes run only then).
+    pub(crate) fn has_subscribers(&self, curr: u32) -> bool {
+        self.acl.iter().any(|c| {
+            c.permissions != 0
+                && c.extra.sensor.scope_region_id != 0
+                && c.extra.sensor.min_deltas_len != 0
+                && curr <= c.sensor_expiry()
+        })
+    }
+
+    /// The pushes of `MyMesh::loop` (MeshCore 1.19): to every subscriber whose watched values
+    /// moved by more than their minimum delta since its last push, a RESPONSE
+    /// `[push_tag][timestamp][telemetry]`, direct when a path is known, else a flood in the
+    /// subscription's scope. Unlike upstream, a shared read-only subscriber gets the telemetry
+    /// without its `LPP_GPS` records, as on the sensor.
+    pub(crate) fn push_subscriptions(&mut self, ctx: &mut MeshCtx<'_>, curr: u32) {
+        for i in 0..self.acl.len() {
+            let Some(c) = self.acl.get_by_idx(i) else {
+                break;
+            };
+            if c.permissions == 0
+                || c.extra.sensor.scope_region_id == 0
+                || c.extra.sensor.min_deltas_len == 0
+            {
+                continue; // deleted, or not subscribed to deltas
+            }
+            let Some(r) = self
+                .regions
+                .map
+                .find_by_id(c.extra.sensor.scope_region_id)
+                .copied()
+            else {
+                continue; // unknown region scope
+            };
+            if curr > c.sensor_expiry() {
+                continue; // subscription expired
+            }
+            let Some(c) = self.acl.get_by_idx_mut(i) else {
+                break;
+            };
+            if !telem_has_changed(&mut c.extra.sensor, self.telemetry.as_bytes()) {
+                continue;
+            }
+            let (id, push_tag, shared) = (c.id, c.extra.sensor.push_tag, c.shared_login);
+            let secret = Secret(c.shared_secret);
+            let out = (c.out_path_len != OUT_PATH_UNKNOWN).then_some((c.out_path, c.out_path_len));
+            let mut k = [TransportKey::default(); 1];
+            if RegionMap::<MAX_REGION_ENTRIES>::transport_keys_for(&mut self.key_store, &r, &mut k)
+                == 0
+            {
+                continue;
+            }
+            let mut buf = [0u8; 8 + MAX_PACKET_PAYLOAD];
+            buf[..4].copy_from_slice(&push_tag.to_le_bytes());
+            let ts = self.unique.next(&*ctx.rtc());
+            buf[4..8].copy_from_slice(&ts.to_le_bytes());
+            let t = self.telemetry.as_bytes();
+            let tlen = if shared {
+                copy_telem_without_gps(&mut buf[8..], t)
+            } else {
+                buf[8..8 + t.len()].copy_from_slice(t);
+                t.len()
+            };
+            if let Some(h) = ctx.create_datagram(
+                PAYLOAD_TYPE_RESPONSE,
+                &id,
+                &secret.0,
+                &buf[..8 + tlen],
+                Envelope::V1,
+            ) {
+                match out {
+                    Some((path, len)) => ctx.send_direct(h, &path, len, 0),
+                    None => Self::send_flood_scoped(
+                        ctx,
+                        &k[0],
+                        h,
+                        0,
+                        self.prefs.path_hash_mode.wrapping_add(1),
+                    ),
+                }
+            }
         }
     }
 
@@ -1156,6 +1353,7 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
         };
         let id = client.id;
         let admin = client.is_admin();
+        let perms = if admin { 0xFF } else { client.permissions };
         let now_rtc = ctx.rtc().now();
         // Admin messages must also beat the clock floor; a client of another role is held to its
         // own last timestamp only. Requests keep their own mark, so a request (perhaps forged,
@@ -1177,6 +1375,7 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
             return; // full queue: the sender retries with the same timestamp
         }
         let ts = read_u32(data);
+        let (scope, region_id) = self.reply_scope_and_region(p);
         let mut job = Job {
             kind: JobKind::Req,
             client: id,
@@ -1185,7 +1384,8 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
             hash_size: p.path_hash_size(),
             path: [0; MAX_PATH_SIZE],
             path_len: p.path_len,
-            scope: self.reply_scope(p),
+            scope,
+            region_id,
             data: Vec::new(),
         };
         let pl = p.path_byte_len().min(MAX_PATH_SIZE);
@@ -1195,7 +1395,7 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
             // Replay check and mark update happen here, in arrival order. Only a request the
             // repeater answers moves the request mark, as ZephCore.
             // One of our own CLI replies relabelled as a request is refused too.
-            if ts <= last_req || !Self::req_answerable(admin, &data[4..]) || own_reply {
+            if ts <= last_req || !Self::req_answerable(perms, &data[4..]) || own_reply {
                 return;
             }
             if let Some(c) = self.acl.get_by_idx_mut(usize::from(sender)) {
