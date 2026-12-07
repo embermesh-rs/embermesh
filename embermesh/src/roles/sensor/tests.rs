@@ -2572,3 +2572,34 @@ fn an_admin_text_that_is_not_utf8_is_dropped_and_raises_diag1() {
     assert_eq!(replies_to(&w, 0, &c, t).len(), 1);
     assert!(errors(&mut w).contains("\"errors\":0"));
 }
+
+/// MeshCore 1.19 movement alerts: an `LPP_GPS` min-delta is a distance (`LPP_DISTANCE`
+/// encoding, metres) and fires on great-circle movement.
+#[test]
+fn a_gps_subscription_pushes_on_movement() {
+    let (mut w, a) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    w.nodes[0].board.location = Some((47.5, 19.04, 120.0));
+    admin_login(&mut w, 0, &a, 100);
+    let _ = console(&mut w, 0, "region default #team");
+    // 50 m (50 000 in 0.001 m), in the 9 bytes of the GPS record.
+    let gps_delta = [1, LPP_GPS, 0, 0, 0xC3, 0x50, 0, 0, 0, 0, 0];
+    let t = w.t;
+    w.inject(0, &a.req(&rep, 200, &subscribe_body(5, 3000, &gps_delta)));
+    w.run(500);
+    assert_eq!(&replies_to(&w, 0, &a, t)[0].1[4..6], &3000u16.to_le_bytes());
+    let step = |w: &mut World, lat: f32| {
+        w.nodes[0].board.location = Some((lat, 19.04, 120.0));
+        // The battery moving does not matter: only the position is watched.
+        w.nodes[0].board.battery_mv = Some(3000 + (lat * 10_000.0) as u16 % 500);
+        let t = w.t;
+        w.nodes[0].rig.rtc.0 += 60;
+        w.run(100);
+        pushes(w, &a, 5, t).len()
+    };
+    assert_eq!(step(&mut w, 47.5), 1, "first reading: moved from 0, 0");
+    assert_eq!(step(&mut w, 47.5), 0, "still");
+    assert_eq!(step(&mut w, 47.5003), 0, "about 33 m");
+    assert_eq!(step(&mut w, 47.5006), 1, "about 67 m from the last push");
+    assert_eq!(step(&mut w, 47.5006), 0);
+}
