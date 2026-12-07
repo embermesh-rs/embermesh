@@ -358,6 +358,9 @@ pub enum Code {
     EspImageCorrupt,
     /// `E_ESP_APP_HEADER`: an ESP image that is neither merged nor an app (no app descriptor).
     EspAppHeader,
+    /// `E_ESP_SECURE_BOOT`: the app of a merged image carries a secure-boot signature block,
+    /// which the release layout would cut off; EmberMesh's releases are unsigned.
+    EspSecureBoot,
     /// `E_ESP_NODE_TABLE`: the node's partition table is missing, invalid or EmberMesh's own, so
     /// an app alone has no slot to go to; use the `-merged.bin`.
     EspNodeTable,
@@ -409,6 +412,7 @@ impl Code {
         Code::EspTable,
         Code::EspImageCorrupt,
         Code::EspAppHeader,
+        Code::EspSecureBoot,
         Code::EspNodeTable,
         Code::EspAppSlotSize,
         Code::Uf2Malformed,
@@ -440,6 +444,7 @@ impl Code {
             Code::EspTable => "E_ESP_TABLE",
             Code::EspImageCorrupt => "E_ESP_IMAGE_CORRUPT",
             Code::EspAppHeader => "E_ESP_APP_HEADER",
+            Code::EspSecureBoot => "E_ESP_SECURE_BOOT",
             Code::EspNodeTable => "E_ESP_NODE_TABLE",
             Code::EspAppSlotSize => "E_ESP_APP_SLOT_SIZE",
             Code::Uf2Malformed => "E_UF2_MALFORMED",
@@ -473,6 +478,7 @@ impl Code {
                 | Code::EspTable
                 | Code::EspImageCorrupt
                 | Code::EspAppHeader
+                | Code::EspSecureBoot
                 | Code::EspNodeTable
                 | Code::EspAppSlotSize
                 | Code::Uf2Malformed

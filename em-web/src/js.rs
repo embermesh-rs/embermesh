@@ -3,6 +3,7 @@
 
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use wasm_bindgen::{JsCast, JsValue};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::WebError;
 
@@ -58,15 +59,32 @@ pub fn get_number(o: &JsValue, key: &str) -> Result<f64, WebError> {
         .ok_or_else(|| WebError::input(format!("{key} must be a number")))
 }
 
-/// A `Uint8Array` value as bytes.
-pub fn to_bytes(v: &JsValue, what: &str) -> Result<Vec<u8>, WebError> {
-    v.dyn_ref::<Uint8Array>()
-        .map(Uint8Array::to_vec)
-        .ok_or_else(|| WebError::input(format!("{what} must be a Uint8Array")))
+/// A `Uint8Array` value as bytes, in a buffer that is zeroed when dropped (the callers hold
+/// backup files, which hold private keys). The allocation is checked: a buffer that does not fit
+/// is `E_NO_MEMORY`, not a trap.
+pub fn to_bytes(v: &JsValue, what: &str) -> Result<Zeroizing<Vec<u8>>, WebError> {
+    let arr = v
+        .dyn_ref::<Uint8Array>()
+        .ok_or_else(|| WebError::input(format!("{what} must be a Uint8Array")))?;
+    let len = arr.length() as usize;
+    // One exact reservation, so the buffer never grows (and never leaves an unzeroed copy).
+    let mut buf = Zeroizing::new(Vec::new());
+    buf.try_reserve_exact(len)
+        .map_err(|_| WebError::no_memory())?;
+    buf.resize(len, 0);
+    arr.copy_to(&mut buf);
+    Ok(buf)
+}
+
+/// A `Uint8Array` that holds a copy of `b`, then zeroes `b`.
+pub fn take_bytes(mut b: Zeroizing<Vec<u8>>) -> Uint8Array {
+    let out = Uint8Array::from(b.as_slice());
+    b.zeroize();
+    out
 }
 
 /// `o[key]` as bytes.
-pub fn get_bytes(o: &JsValue, key: &str) -> Result<Vec<u8>, WebError> {
+pub fn get_bytes(o: &JsValue, key: &str) -> Result<Zeroizing<Vec<u8>>, WebError> {
     to_bytes(&get(o, key)?, key)
 }
 

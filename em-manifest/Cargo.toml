@@ -1,0 +1,18 @@
+[package]
+name = "em-manifest"
+description = "The signed release manifest: domain string, .sig parser and Ed25519 verification, shared by cargo xtask and the web flasher (em-web)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+# The version the firmware's verifier and xtask sign-manifest use.
+ed25519-dalek = { version = "=3.0.0", default-features = false }
+
+[dev-dependencies]
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["zeroize"] }
+
+[lints]
+workspace = true

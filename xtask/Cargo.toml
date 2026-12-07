@@ -17,6 +17,8 @@ em-maint = { path = "../em-maint" }
 em-flashrules = { path = "../em-flashrules" }
 # The backup format (layouts, .crc, board.txt, UF2 drive files), shared with the web flasher.
 em-backup = { path = "../em-backup" }
+# The manifest signature check, shared with the web flasher (em-web).
+em-manifest = { path = "../em-manifest" }
 # The ESP OTA package format (`embermesh::ota_image`), shared with the firmware.
 embermesh = { path = "../embermesh" }
 # Signs ESP OTA packages (`cargo xtask sign`); the version the firmware's verifier is tested against.
@@ -25,3 +27,17 @@ ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["zer
 sha2 = "0.11.1"
 # Wipes the signing key seed from memory after use.
 zeroize = "1.9"
+# `backup-seal` and `backup-open`: the encrypted backup file (`*.embackup`). Argon2id v1.3 turns
+# the passphrase into the key, AES-256-GCM encrypts the tar; em-backup holds the 48-byte header.
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
+# The passphrase is hashed as NFC UTF-8, so a Mac and a PC type the same key.
+unicode-normalization = "0.1"
+# Fresh salt and IV from the operating system's random source, on every seal.
+getrandom = "0.4"
+# The passphrase prompt on the terminal (no echo).
+rpassword = "7.5"
+
+[dev-dependencies]
+# Cross-check: the browser's manifest check accepts what `sign-manifest` signs.
+em-web = { path = "../em-web" }

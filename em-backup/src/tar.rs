@@ -7,6 +7,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use zeroize::Zeroizing;
+
 use crate::{Error, ErrorKind, Result};
 
 /// Bytes of one tar block.
@@ -57,17 +59,31 @@ fn put_octal(field: &mut [u8], v: u64) {
     field[n] = 0;
 }
 
+/// A zeroed buffer of exactly `len` bytes, or [`ErrorKind::NoMemory`] if it cannot be had.
+/// `Vec` growth would abort (the web build is `panic=abort`), so every large buffer of this
+/// crate is made here, once, at its final size.
+pub(crate) fn zeroed(len: usize) -> Result<Zeroizing<Vec<u8>>> {
+    let mut buf = Zeroizing::new(Vec::new());
+    buf.try_reserve_exact(len)
+        .map_err(|_| Error::new(ErrorKind::NoMemory, "out of memory"))?;
+    buf.resize(len, 0);
+    Ok(buf)
+}
+
 /// Builds a tar of regular files (mode 0600, uid/gid 0, mtime 0), ended by two zero blocks.
+///
+/// The buffer is allocated once, at its final size, and zeroed if the call fails half way.
 ///
 /// # Errors
 ///
-/// A name that is not [`valid_name`] or is repeated, more than [`MAX_ENTRIES`] files, or a file
-/// over [`MAX_ENTRY`].
+/// A name that is not [`valid_name`] or is repeated, more than [`MAX_ENTRIES`] files, a file
+/// over [`MAX_ENTRY`], a tar over [`MAX_TAR`] (one that [`unpack`] would refuse), or
+/// [`ErrorKind::NoMemory`] when the buffer cannot be allocated.
 pub fn pack(files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
     if files.len() > MAX_ENTRIES {
         return Err(err("too many files"));
     }
-    let mut out = Vec::new();
+    let mut total = 2 * BLOCK;
     for (i, (name, data)) in files.iter().enumerate() {
         if !valid_name(name) {
             return Err(err(format!("bad file name {name:?}")));
@@ -78,7 +94,17 @@ pub fn pack(files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
         if data.len() > MAX_ENTRY {
             return Err(err(format!("{name} is too big")));
         }
-        let mut h = [0u8; BLOCK];
+        // At most 32 entries of at most 32 MiB each: no overflow.
+        total += BLOCK + data.len().next_multiple_of(BLOCK);
+    }
+    if total > MAX_TAR {
+        return Err(err("the tar would be too big"));
+    }
+    // Zero blocks are the padding and the end marker, so only headers and data are written.
+    let mut out = zeroed(total)?;
+    let mut pos = 0;
+    for (name, data) in files {
+        let h = &mut out[pos..pos + BLOCK];
         h[..name.len()].copy_from_slice(name.as_bytes());
         put_octal(&mut h[100..108], 0o600);
         put_octal(&mut h[108..116], 0);
@@ -94,12 +120,11 @@ pub fn pack(files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
         let sum: u32 = h.iter().map(|b| u32::from(*b)).sum();
         put_octal(&mut h[148..155], u64::from(sum));
         h[155] = b' ';
-        out.extend_from_slice(&h);
-        out.extend_from_slice(data);
-        out.resize(out.len().next_multiple_of(BLOCK), 0);
+        pos += BLOCK;
+        out[pos..pos + data.len()].copy_from_slice(data);
+        pos += data.len().next_multiple_of(BLOCK);
     }
-    out.resize(out.len() + 2 * BLOCK, 0);
-    Ok(out)
+    Ok(core::mem::take(&mut *out))
 }
 
 /// Reads an octal number field (digits, then NULs or spaces).
@@ -173,6 +198,10 @@ pub fn unpack(tar: &[u8]) -> Result<Vec<Entry<'_>>> {
             .iter()
             .position(|b| *b == 0)
             .unwrap_or(MAX_NAME);
+        // Strict: after the name the field is all NULs (no hidden bytes behind the first NUL).
+        if h[name_end..MAX_NAME].iter().any(|b| *b != 0) {
+            return Err(err("the name field has bytes after its NUL"));
+        }
         let name = core::str::from_utf8(&h[..name_end])
             .ok()
             .filter(|n| valid_name(n))
@@ -293,6 +322,58 @@ mod tests {
         t[0] = 0xFF;
         fix_sum(&mut t);
         assert!(unpack(&t).is_err());
+    }
+
+    #[test]
+    fn the_name_field_is_all_nul_after_the_name() {
+        let mut t = one("ok", b"");
+        t[50] = b'x';
+        fix_sum(&mut t);
+        assert!(msg(&t).contains("after its NUL"));
+        // The last byte of the field too; a clean field is fine.
+        let mut t = one("ok", b"");
+        t[99] = 1;
+        fix_sum(&mut t);
+        assert!(msg(&t).contains("after its NUL"));
+        assert!(unpack(&one("ok", b"")).is_ok());
+        // A name that fills the field has no padding to check.
+        let full = "n".repeat(MAX_NAME);
+        assert_eq!(unpack(&one(&full, b"x")).unwrap()[0].name, full);
+    }
+
+    #[test]
+    fn allocation_failure_is_an_error_not_an_abort() {
+        // More than a Vec can ever hold: try_reserve_exact says no instead of aborting.
+        let e = zeroed(isize::MAX as usize).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NoMemory);
+        assert_eq!(e.kind().code(), "E_NO_MEMORY");
+        assert_eq!(zeroed(0).unwrap().len(), 0);
+        assert_eq!(zeroed(1000).unwrap().len(), 1000);
+    }
+
+    #[test]
+    fn pack_at_the_caps() {
+        // One entry at the cap packs and unpacks; one byte over does not.
+        let big = vec![0xA5u8; MAX_ENTRY];
+        let t = pack(&[("big", &big)]).unwrap();
+        assert_eq!(t.len(), BLOCK + MAX_ENTRY + 2 * BLOCK);
+        assert_eq!(unpack(&t).unwrap()[0].data.len(), MAX_ENTRY);
+        let over = vec![0u8; MAX_ENTRY + 1];
+        assert!(
+            pack(&[("big", &over)])
+                .unwrap_err()
+                .to_string()
+                .contains("too big")
+        );
+        // Two at the cap are a tar that unpack refuses, so pack refuses them first.
+        let e = pack(&[("a", &big), ("b", &big)]).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Tar);
+        assert!(e.to_string().contains("would be too big"));
+        // The entry count cap.
+        let names: Vec<String> = (0..=MAX_ENTRIES).map(|i| i.to_string()).collect();
+        let many: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b""[..])).collect();
+        assert!(pack(&many).is_err());
+        assert!(pack(&many[..MAX_ENTRIES]).is_ok());
     }
 
     #[test]

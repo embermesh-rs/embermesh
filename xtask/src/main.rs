@@ -277,6 +277,8 @@ fn dispatch() -> Result<()> {
         }
         cli::Command::FlashForeign(a) => flash::flash_foreign(&root(), &a)?,
         cli::Command::Backup(cmd) => backup::run(&root(), &cmd)?,
+        cli::Command::BackupSeal(a) => backup::sealed::run_seal(&a.dir, &a.file, a.pass)?,
+        cli::Command::BackupOpen(a) => backup::sealed::run_open(&a.file, &a.dir, a.pass)?,
         cli::Command::Sign(a) => ota::sign_files(&a.files, &a.key)?,
         cli::Command::SignManifest(a) => {
             let sig = sign_manifest::sign_file(&a.file, &a.key)?;
