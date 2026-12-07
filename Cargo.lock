@@ -518,6 +518,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "em-flashrules"
+version = "0.1.0"
+
+[[package]]
 name = "em-host"
 version = "0.1.0"
 dependencies = [
@@ -1585,6 +1589,7 @@ version = "0.1.0"
 dependencies = [
  "ctrlc",
  "ed25519-dalek",
+ "em-flashrules",
  "em-maint",
  "embermesh",
  "sha2",
