@@ -10,6 +10,7 @@
 //! - [`uf2`]: UF2 files of the nRF52840 bootloader.
 //! - [`drive`]: `INFO_UF2.TXT`, `CURRENT.UF2` to `app.bin`, and what an app is.
 //! - [`maint`]: the INFO reply of the maint tool image, checked against a board's layout.
+//! - [`otafix`]: whether an OTAFIX bootloader update may go ahead, and whether it took.
 //! - [`tar`] and [`archive`]: the ustar container and the backup inside it.
 //! - [`envelope`]: the 48-byte header of an encrypted backup file.
 
@@ -27,6 +28,7 @@ mod error;
 pub mod layout;
 pub mod maint;
 pub mod manifest;
+pub mod otafix;
 pub mod sha256;
 pub mod tar;
 pub mod uf2;

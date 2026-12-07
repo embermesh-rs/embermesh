@@ -15,11 +15,13 @@
 
 use em_backup::archive::{pack_archive, unpack_archive};
 use em_backup::drive::{
-    AppKind, BootInfo, Known, app_from_current_uf2, check_boot_info, classify_app, parse_boot_info,
+    AppKind, BootInfo, Known, app_from_current_uf2, bond_from_current_uf2, check_boot_info,
+    classify_app, parse_boot_info,
 };
 use em_backup::envelope::{EnvelopeParams, HEADER_LEN, envelope_header, envelope_parse};
 use em_backup::layout::Space;
 use em_backup::manifest::board_text as make_board_text;
+use em_backup::otafix::{Pinned, otafix_after_check, otafix_check};
 use em_flashrules::{
     Code, Confirm, Finding, Format, NodeFacts, Step, TableKind, Verdict, check, esp_release_layout,
     esp_table_kind,
@@ -107,6 +109,21 @@ export interface BootInfo {
   version: string;
   model: string;
   boardId: string;
+}
+
+export interface OtafixPinned {
+  name: string;
+  version: string;
+  boardId: string;
+  replacesBoardIds?: string[];
+  softdevice: string;
+}
+
+export interface OtafixPlan {
+  stock: boolean;
+  from: string;
+  to: string;
+  appBase: number;
 }
 
 export type MaintCmd = 1 | 2 | 3 | 4 | 5;
@@ -423,6 +440,82 @@ pub fn app_from_current_uf2_js(
 ) -> Out<Vec<u8>> {
     let layout = canonical_layout(board)?;
     Ok(app_from_current_uf2(layout.board, current)?)
+}
+
+/// The board's `bond.bin` (exact size) out of the bootloader's `CURRENT.UF2`; `E_UF2` when the
+/// file does not cover the whole bond window.
+#[wasm_bindgen(js_name = bondFromCurrentUf2)]
+pub fn bond_from_current_uf2_js(
+    board: &str,
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] current: &[u8],
+) -> Out<Vec<u8>> {
+    let layout = canonical_layout(board)?;
+    Ok(bond_from_current_uf2(layout.board, current)?)
+}
+
+/// The most bytes of pinned JSON that are read.
+const PINNED_MAX: usize = 16 * 1024;
+
+/// The `bootloader` object of the release manifest, as JSON text.
+fn pinned_from_json(text: &str) -> Out<Pinned> {
+    if text.len() > PINNED_MAX {
+        return Err(WebError::input("the pinned bootloader JSON is too long"));
+    }
+    let v = js_sys::JSON::parse(text)
+        .map_err(|_| WebError::input("the pinned bootloader is not valid JSON"))?;
+    let replaces = Reflect::get(&v, &JsValue::from_str("replacesBoardIds"))
+        .ok()
+        .filter(|r| !r.is_undefined() && !r.is_null());
+    let replaces_board_ids = match replaces {
+        None => Vec::new(),
+        Some(r) => {
+            let a = r
+                .dyn_ref::<js_sys::Array>()
+                .ok_or_else(|| WebError::input("replacesBoardIds must be an array"))?;
+            // Bounded before it is copied; `otafix_check` refuses a list that is too long.
+            a.iter()
+                .take(64)
+                .map(|e| {
+                    e.as_string()
+                        .ok_or_else(|| WebError::input("replacesBoardIds must hold strings"))
+                })
+                .collect::<Out<Vec<String>>>()?
+        }
+    };
+    Ok(Pinned {
+        name: get_string(&v, "name")?,
+        version: get_string(&v, "version")?,
+        board_id: get_string(&v, "boardId")?,
+        replaces_board_ids,
+        softdevice: get_string(&v, "softdevice")?,
+    })
+}
+
+/// Decides whether the pinned OTAFIX bootloader (`pinnedJson`: the manifest's `bootloader`
+/// object) may be installed on `board` over the one `infoText` (`INFO_UF2.TXT`) describes.
+/// Throws `E_OTAFIX_BOARD`, `E_OTAFIX_VERSION`, `E_OTAFIX_NOT_NEWER`, `E_OTAFIX_SD`,
+/// `E_OTAFIX_INPUT`, or `E_BOOT_INFO` / `E_LAYOUT`.
+#[wasm_bindgen(js_name = otafixCheck, unchecked_return_type = "OtafixPlan")]
+pub fn otafix_check_js(board: &str, infoText: &str, pinnedJson: &str) -> Out<JsValue> {
+    let layout = canonical_layout(board)?;
+    let info = parse_boot_info(infoText)?;
+    let pinned = pinned_from_json(pinnedJson)?;
+    let plan = otafix_check(layout.board, &info, &pinned)?;
+    let o = obj();
+    set(&o, "stock", plan.stock);
+    set(&o, "from", plan.from.as_str());
+    set(&o, "to", plan.to.as_str());
+    set(&o, "appBase", plan.app_base);
+    Ok(o.into())
+}
+
+/// Checks the `INFO_UF2.TXT` read after the update: it must show the pinned version and
+/// Board-ID, else `E_OTAFIX_NOT_APPLIED`.
+#[wasm_bindgen(js_name = otafixAfterCheck)]
+pub fn otafix_after_check_js(infoText: &str, pinnedJson: &str) -> Out<()> {
+    let info = parse_boot_info(infoText)?;
+    let pinned = pinned_from_json(pinnedJson)?;
+    Ok(otafix_after_check(&info, &pinned)?)
 }
 
 /// What an `app.bin` is. Without the tool images to compare against, only `"blank"` (erased) and
@@ -766,6 +859,34 @@ mod tests {
             );
             assert_eq!((b.data[1].addr, Some(b.data[1].len)), (lfs.addr, lfs.size));
             assert_eq!(b.ext.is_some(), l.file("ext.bin").is_some(), "{}", b.name);
+        }
+    }
+
+    #[test]
+    fn otafix_app_base_equals_the_boards_app_base() {
+        // `otafix_check` reads the base from the backup layout; it must be em-flashrules' one.
+        let i = em_backup::drive::BootInfo {
+            version: "UF2 Bootloader 0.6.1".into(),
+            model: "m".into(),
+            board_id: "stock".into(),
+        };
+        for b in em_flashrules::BOARDS
+            .iter()
+            .filter(|b| b.chip == em_flashrules::Chip::Nrf52840)
+        {
+            let sd = if b.app.addr == 0x26000 {
+                "S140 6.1.1"
+            } else {
+                "S140 7.3.0"
+            };
+            let p = Pinned {
+                name: "OTAFIX".into(),
+                version: "0.9.2-OTAFIX2.3".into(),
+                board_id: "new".into(),
+                replaces_board_ids: vec!["stock".into()],
+                softdevice: sd.into(),
+            };
+            assert_eq!(otafix_check(b.name, &i, &p).unwrap().app_base, b.app.addr);
         }
     }
 

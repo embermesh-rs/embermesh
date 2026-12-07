@@ -278,7 +278,7 @@ test("parseBootInfo and checkBootInfo", () => {
   throwsCode(() => em.checkBootInfo("xiao", i), "E_BOARD_UNKNOWN");
 });
 
-function uf2(base, limit, fill = (n) => (n * 7) & 0xff) {
+function uf2(base, limit, fill = (n) => (n * 7) & 0xff, family = 0xada52840) {
   const blocks = (limit - base) / 256;
   const out = Buffer.alloc(blocks * 512);
   for (let n = 0; n < blocks; n++) {
@@ -290,7 +290,7 @@ function uf2(base, limit, fill = (n) => (n * 7) & 0xff) {
     b.writeUInt32LE(256, 16);
     b.writeUInt32LE(n, 20);
     b.writeUInt32LE(blocks, 24);
-    b.writeUInt32LE(0xada52840, 28);
+    b.writeUInt32LE(family, 28);
     b.fill(fill(n), 32, 288);
     b.writeUInt32LE(0x0ab16f30, 508);
   }
@@ -315,6 +315,126 @@ test("appFromCurrentUf2 and classifyApp", () => {
   throwsCode(() => em.appFromCurrentUf2("xiao-nrf54l15", u8(cur)), "E_LAYOUT");
   const big = new Uint8Array(9 * 1024 * 1024);
   throwsCode(() => em.appFromCurrentUf2("xiao-nrf52840", big), "E_UF2");
+});
+
+test("bondFromCurrentUf2: the bond window, any single family", () => {
+  // The whole flash from 0x1000 up to the end of /lfs, in the stock T1 bootloader's family.
+  const cur = uf2(0x1000, 0xf4000, (n) => (n * 3) & 0xff, 0x239a0071);
+  const bond = em.bondFromCurrentUf2("heltec-t1", u8(cur));
+  assert.equal(bond.length, 0x4000);
+  const at = (0xd0000 - 0x1000) / 256;
+  assert.equal(bond[0], (at * 3) & 0xff);
+  assert.equal(bond[0x3f00], ((at + 63) * 3) & 0xff);
+  // The usual family too, and the same window on the other nRF52840 boards.
+  const own = uf2(0xd0000, 0xd4000);
+  assert.equal(em.bondFromCurrentUf2("xiao-nrf52840", u8(own)).length, 0x4000);
+  assert.equal(em.bondFromCurrentUf2("lilygo-techo", u8(own))[256], 7);
+  // Does not cover the window: short at either end, absent, empty.
+  throwsCode(() => em.bondFromCurrentUf2("heltec-t1", u8(uf2(0xd0000, 0xd3f00))), "E_UF2");
+  throwsCode(() => em.bondFromCurrentUf2("heltec-t1", u8(uf2(0xd0100, 0xd4000))), "E_UF2");
+  throwsCode(() => em.bondFromCurrentUf2("heltec-t1", u8(uf2(0x26000, 0xd0000))), "E_UF2");
+  throwsCode(() => em.bondFromCurrentUf2("heltec-t1", new Uint8Array(0)), "E_UF2");
+  throwsCode(() => em.bondFromCurrentUf2("heltec-t1", cur.subarray(0, 511)), "E_UF2");
+  throwsCode(() => em.bondFromCurrentUf2("heltec-t1", randomBytes(512 * 4)), "E_UF2");
+  const mixed = Buffer.from(own);
+  mixed.writeUInt32LE(0x239a0071, 512 * 5 + 28);
+  throwsCode(() => em.bondFromCurrentUf2("heltec-t1", u8(mixed)), "E_UF2");
+  throwsCode(() => em.bondFromCurrentUf2("xiao-nrf54l15", u8(own)), "E_LAYOUT");
+  throwsCode(() => em.bondFromCurrentUf2("xiao-esp32s3", u8(own)), "E_LAYOUT");
+  throwsCode(() => em.bondFromCurrentUf2("xiao", u8(own)), "E_BOARD_UNKNOWN");
+  throwsCode(() => em.bondFromCurrentUf2("heltec-t1", new Uint8Array(9 * 1024 * 1024)), "E_UF2");
+});
+
+// ---- OTAFIX ----
+const T1_STOCK =
+  "UF2 Bootloader 0.9.0-2-g836c8dc-dirty lib/nrfx (v2.0.0) lib/tinyusb (0.10.1-293-gaf8e5a90)\nModel: mesh-node-t1\nBoard-ID: mesh-node-t1\nDate: Jan  1 2025\nSoftDevice: S140 version 6.1.1\n";
+const OTAFIX_VERSION = "0.9.2-OTAFIX2.3-BP1.4";
+const info = (version, id) =>
+  `UF2 Bootloader ${version} lib/nrfx (v2.0.0)\nModel: m\nBoard-ID: ${id}\nSoftDevice: S140 version 6.1.1\n`;
+// The entries of .github/otafix.lock, as the manifest's `bootloader` object has them.
+const LOCK = [
+  ["xiao-nrf52840", "nRF52840-SeeedXiao-v1", [], "S140 7.3.0"],
+  ["xiao-nrf52840", "nRF52840-SeeedXiaoSense-v1", ["Seeed_XIAO_nRF52840_Sense"], "S140 7.3.0"],
+  ["heltec-t1", "Heltec-T1", ["mesh-node-t1"], "S140 6.1.1"],
+  ["lilygo-techo", "nRF52840-TEcho-v1", [], "S140 6.1.1"],
+  ["rak3401-1w", "WisBlock-RAK3401-Board", ["WisBlock-RAK4631-Board"], "S140 6.1.1"],
+].map(([board, boardId, replacesBoardIds, softdevice]) => ({
+  board,
+  pinned: {
+    name: "OTAFIX",
+    version: OTAFIX_VERSION,
+    boardId,
+    softdevice,
+    replacesBoardIds,
+    upstreamUrl: "https://example.invalid/x.uf2",
+    upstreamSha256: "00",
+  },
+}));
+
+test("otafixCheck and otafixAfterCheck: every lock entry", () => {
+  for (const { board, pinned } of LOCK) {
+    const json = JSON.stringify(pinned);
+    const stockId = pinned.replacesBoardIds[0] ?? pinned.boardId;
+    const plan = em.otafixCheck(board, info("0.6.1", stockId), json);
+    assert.deepEqual(plan, {
+      stock: pinned.replacesBoardIds.length > 0,
+      from: "UF2 Bootloader 0.6.1",
+      to: OTAFIX_VERSION,
+      appBase: pinned.softdevice === "S140 7.3.0" ? 0x27000 : 0x26000,
+    });
+    const after = info(OTAFIX_VERSION, pinned.boardId);
+    em.otafixAfterCheck(after, json);
+    throwsCode(() => em.otafixCheck(board, after, json), "E_OTAFIX_NOT_NEWER");
+    // The old text after the update means it did not take.
+    throwsCode(() => em.otafixAfterCheck(info("0.6.1", stockId), json), "E_OTAFIX_NOT_APPLIED");
+    // The pinned SoftDevice of another family is refused on this board.
+    const swapped = { ...pinned, softdevice: pinned.softdevice === "S140 7.3.0" ? "S140 6.1.1" : "S140 7.3.0" };
+    throwsCode(() => em.otafixCheck(board, info("0.6.1", stockId), JSON.stringify(swapped)), "E_OTAFIX_SD");
+  }
+});
+
+test("otafixCheck: the stock T1 and the refusals", () => {
+  const t1 = JSON.stringify(LOCK[2].pinned);
+  const plan = em.otafixCheck("heltec-t1", T1_STOCK, t1);
+  assert.equal(plan.stock, true);
+  assert.equal(plan.appBase, 0x26000);
+  // replacesBoardIds is optional.
+  const { replacesBoardIds, ...noReplaces } = LOCK[2].pinned;
+  throwsCode(() => em.otafixCheck("heltec-t1", T1_STOCK, JSON.stringify(noReplaces)), "E_OTAFIX_BOARD");
+  throwsCode(() => em.otafixCheck("heltec-t1", info("0.9.0", "nRF52840-TEcho-v1"), t1), "E_OTAFIX_BOARD");
+  for (const v of [OTAFIX_VERSION, "0.9.2-OTAFIX2.4-BP1.0", "0.9.3", "1.0.0"]) {
+    throwsCode(() => em.otafixCheck("heltec-t1", info(v, "Heltec-T1"), t1), "E_OTAFIX_NOT_NEWER", v);
+  }
+  for (const v of ["0.9.2", "0.9.2-OTAFIX2.2-BP1.4", "0.9.1"]) {
+    em.otafixCheck("heltec-t1", info(v, "Heltec-T1"), t1);
+  }
+  // An unreadable version: only from a stock Board-ID.
+  throwsCode(() => em.otafixCheck("heltec-t1", "UF2 Bootloader\nModel: m\nBoard-ID: Heltec-T1\n", t1), "E_OTAFIX_VERSION");
+  em.otafixCheck("heltec-t1", "UF2 Bootloader\nModel: m\nBoard-ID: mesh-node-t1\n", t1);
+  // Boards that are not nRF52840, unknown names, hostile info text and pins.
+  throwsCode(() => em.otafixCheck("xiao-esp32s3", T1_STOCK, t1), "E_LAYOUT");
+  throwsCode(() => em.otafixCheck("t1", T1_STOCK, t1), "E_BOARD_UNKNOWN");
+  throwsCode(() => em.otafixCheck("heltec-t1", "", t1), "E_BOOT_INFO");
+  throwsCode(() => em.otafixAfterCheck("", t1), "E_BOOT_INFO");
+  for (const bad of [
+    "",
+    "{",
+    "null",
+    "5",
+    "[]",
+    "{}",
+    JSON.stringify({ ...LOCK[2].pinned, version: 5 }),
+    JSON.stringify({ ...LOCK[2].pinned, version: "latest" }),
+    JSON.stringify({ ...LOCK[2].pinned, boardId: "" }),
+    JSON.stringify({ ...LOCK[2].pinned, replacesBoardIds: "mesh-node-t1" }),
+    JSON.stringify({ ...LOCK[2].pinned, replacesBoardIds: [1] }),
+    JSON.stringify({ ...LOCK[2].pinned, softdevice: "x".repeat(300) }),
+    "x".repeat(20000),
+  ]) {
+    throwsEm(() => em.otafixCheck("heltec-t1", T1_STOCK, bad), bad.slice(0, 40));
+    throwsEm(() => em.otafixAfterCheck(info(OTAFIX_VERSION, "Heltec-T1"), bad), bad.slice(0, 40));
+  }
+  throwsCode(() => em.otafixCheck("heltec-t1", T1_STOCK, "x".repeat(20000)), "E_INPUT");
 });
 
 // ---- maint ----
@@ -574,6 +694,9 @@ test("no export panics on random or mutated input (a panic is a RuntimeError, no
     (b) => em.verifyManifest(kp.pub, b, b.subarray(0, 64)),
     (b) => em.parseBootInfo(Buffer.from(b).toString("latin1")),
     (b) => em.appFromCurrentUf2("xiao-nrf52840", b),
+    (b) => em.bondFromCurrentUf2("xiao-nrf52840", b),
+    (b) => em.otafixCheck("heltec-t1", Buffer.from(b).toString("latin1"), Buffer.from(b).toString("latin1")),
+    (b) => em.otafixAfterCheck(Buffer.from(b).toString("latin1"), Buffer.from(b).toString("latin1")),
     (b) => em.classifyApp("xiao-nrf52840", b),
     (b) => em.maintCheckInfo("xiao-nrf52840", b, null),
     (b) => em.unpackArchive("xiao-nrf52840", b),
