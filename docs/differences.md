@@ -186,7 +186,8 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
 - `set tx` refuses a value above the board's ceiling (22 dBm on the boards today).
 - `erase` and `region save` always reply `OK`, even if the write fails.
 - `rxduty` is honoured only by the companion and the sensor.
-- `io` on the sensor reads only.
+- `io` on the sensor writes through the board's GPIO word, but no board here has one: it reads 0
+  and ignores writes, as MeshCore's base board does.
 - Packet logging (`log start`, `log stop`, `log erase`, `log`) works on the repeater and the room
   server, in MeshCore's line format (time, length, type, route, payload length, SNR, RSSI, score,
   and for path, request, response and text packets the two one-byte hashes). ZephCore writes no
@@ -203,9 +204,43 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
   instead of written, so prefs and the ACL can always be saved. After a reboot the newer segment
   is found from a closing empty line the old one gets when it is left, not from the clock.
   The companion and sensor roles keep the old replies and write nothing.
-- `gps` has MeshCore 1.18's replies (`> on, active, 7 sats 3m ago, periodic (300s)`, `gps fix`,
-  `gps period`, `OK` / `Error, ...`) as ZephCore 1.18.3, but not `gps once`, `gps firstfix` or
-  `gps fix_stats` (they answer `Unknown command`).
+- `gps` has MeshCore 1.19's commands and replies (`> on, active, 7 sats 3m ago, periodic (300s)`,
+  `gps fix`, `gps once [-s]`, `gps period`, `gps firstfix`, `gps fix_stats`, `OK` / `Error, ...`),
+  with these approximations of the receiver driver:
+  - `gps once` switches a receiver that is off on for one acquisition window and off again after
+    its fix or the end of the window; on a periodic receiver in standby it wakes it. There is no
+    hardware enable switch, so `Error, gps hw switch off` never appears. `-s` and `gps sync`
+    set no flag to take the next fix's time: every validated fix sets the clock here already.
+    `gps sync` replies `OK` with the GPS off and does nothing then.
+  - `gps firstfix` is the cold-start window (300 s by default, 0 = no limit). A repeater, room
+    server or sensor keeps its fixed five-minute time-sync window whatever it says.
+  - `gps fix_stats` counts a window as a miss when it ends without a validated fix. Times to
+    first fix are measured from the start of the window and count only the first fix of a window,
+    so an always-on receiver reports one per boot or switch-on.
+  - `gps period` is its own pref (`gps.period`), kept with the duty interval `gps.int` that
+    `set gps duty` sets and the receiver runs on (10 s to a week; a period outside that is kept as
+    given and run clamped). The file carries `gps.period` only when it is not `gps.int`, so a
+    file that never set a different period is ZephCore's byte for byte; a file with
+    `gps.period` (MeshCore 1.19's) runs on it. Stock 1.19 reads a file without it as continuous.
+  - The GPS guard (`gps guard`, `gps fence`, `gps ref`) is not ported.
+- The companion's `set tz.offset <f>` takes any number from -12 to 14 and replies `OK`, as
+  MeshCore 1.19 does (ZephCore refuses what is not a whole quarter hour). The value is kept as
+  given for `get tz.offset` (`> 5.3`, `> 5.75`), the clock uses the nearest quarter hour, and the
+  prefs file rounds it to a quarter hour as before, so `5.3` reads back `5.25` after a reboot.
+  Text that is not a number sets 0, as upstream's `atof` does. `default` is still accepted.
+- The companion's `get/set buzzer` has MeshCore 1.19's replies (`> on`, `> off`, `OK`,
+  `Error: state must be on or off`). The ZephCore modes stay: `set buzzer 0|1|2|3|vibrate|sound|
+  default` and the mode in `get buzzer mode`. `get buzzer` says `on` when the buzzer sounds
+  (sound, or sound and vibration).
+- The companion's `get/set adc.multiplier` has MeshCore 1.19's replies and range (`> 2.500`,
+  `OK - multiplier set to 2.500`, `Error, must be from 0 to 10`, `Error: unsupported`), not
+  ZephCore's 100-30000 and trailing text. `set adc.multiplier target|full` stay. The pref is
+  written as `zc.adc_mult` as before and also read from `comp.adc_mult`. No board here applies
+  a multiplier, so the answer today is `Error: unsupported`.
+- `get/set ble.name` on the companion is MeshCore 1.19's: the Bluetooth name is advertised as
+  set, with no `MeshCore-` prefix; without it, `MeshCore-` and the node name. Names are cut to
+  28 characters, as the default name is, and `:` and `;` become `-`. A change applies at the next
+  advertising restart, not only after a reboot.
 - `tempradio` takes 1 to 35000 minutes and, as `set radio`, the app and the prefs loader, only a
   LoRa bandwidth of the radio (ZephCore 1.18.3); a typed `7.8`, `10.4`, `15.6`, `20.8`, `31.25`,
   `41.7` or `62.5` runs as the chip's bandwidth, as in ZephCore.
@@ -681,8 +716,7 @@ you move a node.
 ## Not yet ported from ZephCore 1.18.3
 
 EmberMesh follows ZephCore 1.18.3 (its conformance oracle) except for these, which are planned.
-Settings a ZephCore 1.18.3 file holds for them (`zc.cad_ceil`, `zc.twin`, `comp.ble_name`,
-`gps.ffix`) are kept and saved, so a node moved from ZephCore and back loses none; EmberMesh does
+Settings a ZephCore 1.18.3 file holds for them (`zc.cad_ceil`, `zc.twin`) are kept and saved, so a node moved from ZephCore and back loses none; EmberMesh does
 not act on them.
 
 | ZephCore 1.18.3 | EmberMesh |
@@ -693,9 +727,7 @@ not act on them.
 | Twin guard (`get/set twin.guard`): a repeater does not re-flood a damaged copy of a flood it forwarded | Not available |
 | Clock slew: `time`, `clock sync`, the app and GPS may set an earlier time, which is slewed back (`OK - clock slewing back <n> s`) | An earlier time is refused (`(ERR: clock cannot go backwards)`, `ERR: clock cannot go backwards`; the app's set-time gets `ERR_CODE_ILLEGAL_ARG`) |
 | Replay marks start at the boot clock less 10 s on every boot | Marks persist across reboots, and admin traffic must be within an hour of trusted time (see [Security and access](#security-and-access)) |
-| `get/set ble.name` on the companion | Not available: the Bluetooth name follows the node name |
-| `gps once`, `gps firstfix`, `gps fix_stats`, the GPS guard (`gps guard`, `gps fence`) | Not available (`Unknown command`) |
-| Remote CLI on a companion: the gps commands, `adc.multiplier`, `ble.name`, `buzzer` | The 1.18.2 list |
+| The GPS guard (`gps guard`, `gps fence`, `gps ref`) | Not available (`Unknown command`) |
 | KISS protocol version 2 (`GetCapabilities`, boosted gain and FEM commands, AGC interval `HW_ERR_UNSUPPORTED`) | Version 1 |
 | Forwarder role (two radios), repeater flood blacklists (`filter`) | Not available |
 | T-Echo e-paper controller sleeps while the screen is off | The controller stays awake |

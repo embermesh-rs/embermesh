@@ -79,7 +79,7 @@ pub(crate) fn server(cx: &mut Cx<'_>, command: &[u8], role: Role) {
         } else {
             say!(cx, "Err - discover.neighbors has no options");
         }
-    } else if role == Role::Sensor && command.starts_with(b"io") {
+    } else if role == Role::Sensor && (command == b"io" || command.starts_with(b"io ")) {
         sensor_io(cx, command);
     } else if matches!(role, Role::Sensor | Role::RoomServer) && command.starts_with(b"neighbors") {
         // `SensorMesh::formatNeighborsReply` / ZephCore `RoomServerMesh::formatNeighborsReply`
@@ -101,13 +101,62 @@ pub(crate) fn server(cx: &mut Cx<'_>, command: &[u8], role: Role) {
     }
 }
 
-/// The sensor's `io`: replies the board's GPIO word in hex. Upstream also writes it
-/// (`io <hex>`, `io r|s|t <hex>`); writes are not supported here, so the argument
-/// is ignored and only the read is answered. Like upstream, any command starting with `io` is
-/// taken (it compares two bytes).
-fn sensor_io(cx: &mut Cx<'_>, _command: &[u8]) {
+/// The sensor's `io` (MeshCore 1.19: the whole word, `io` or `io <args>`): `io` replies the
+/// board's GPIO word in hex; `io <hex>` writes it, `io r|s|t <hex>` resets, sets or toggles the
+/// given bits; all reply the word read back. Unreadable hex is `Err - bad params`. A board
+/// without GPIO ignores writes and reads 0, as upstream's base class does.
+fn sensor_io(cx: &mut Cx<'_>, command: &[u8]) {
+    if let Some(args) = command.strip_prefix(b"io ") {
+        let g = cx.host.gpio();
+        let parsed = match args.first() {
+            Some(b'r') => scanf_hex(&args[1..]).map(|v| g & !v),
+            Some(b's') => scanf_hex(&args[1..]).map(|v| v | g),
+            Some(b't') => scanf_hex(&args[1..]).map(|v| v ^ g),
+            _ => scanf_hex(args),
+        };
+        let Some(v) = parsed else {
+            say!(cx, "Err - bad params");
+            return;
+        };
+        cx.host.set_gpio(v);
+    }
     let g = cx.host.gpio();
     reply!(cx, "{g:x}");
+}
+
+/// `sscanf(s, "%x", &v) == 1`: leading white space, an optional sign and `0x`, then at least one
+/// hex digit; the rest of the text is ignored. A value over 32 bits keeps its low bits.
+fn scanf_hex(s: &[u8]) -> Option<u32> {
+    let s = s.split(|&b| b == 0).next().unwrap_or_default();
+    let mut i = s
+        .iter()
+        .take_while(|b| matches!(**b, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r'))
+        .count();
+    let neg = match s.get(i) {
+        Some(b'-') => {
+            i += 1;
+            true
+        }
+        Some(b'+') => {
+            i += 1;
+            false
+        }
+        _ => false,
+    };
+    if s.get(i) == Some(&b'0')
+        && matches!(s.get(i + 1), Some(b'x' | b'X'))
+        && s.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
+    {
+        i += 2;
+    }
+    let mut v: u32 = 0;
+    let mut digits = 0;
+    while let Some(d) = s.get(i).and_then(|&b| char::from(b).to_digit(16)) {
+        v = v.wrapping_mul(16).wrapping_add(d);
+        digits += 1;
+        i += 1;
+    }
+    (digits > 0).then(|| if neg { v.wrapping_neg() } else { v })
 }
 
 /// `setperm <perms hex> <pubkey hex>` (app) or `setperm <pubkey hex> <perms decimal>` (Arduino).
@@ -169,7 +218,7 @@ fn strtol_hex(s: &[u8]) -> i64 {
 
 /// The commands upstream's companion handles; a remote contact reaches nothing else.
 fn is_upstream_companion_command(cmd: &[u8]) -> bool {
-    const EXACT: [&[u8]; 27] = [
+    const EXACT: [&[u8]; 37] = [
         b"get radio",
         b"get freq",
         b"get af",
@@ -197,8 +246,20 @@ fn is_upstream_companion_command(cmd: &[u8]) -> bool {
         b"board",
         b"ver",
         b"get tz.offset",
+        // MeshCore 1.19 also reaches the Bluetooth name, the ADC multiplier, the buzzer (boards
+        // without one answer `Unknown command`) and the gps commands.
+        b"get ble.name",
+        b"set ble.name",
+        b"get adc.multiplier",
+        b"get buzzer",
+        b"gps",
+        b"gps fix",
+        b"gps period",
+        b"gps firstfix",
+        b"gps fix_stats",
+        b"gps diag",
     ];
-    const PREFIX: [&[u8]; 20] = [
+    const PREFIX: [&[u8]; 29] = [
         b"set radio ",
         b"set af ",
         b"set dutycycle ",
@@ -219,6 +280,15 @@ fn is_upstream_companion_command(cmd: &[u8]) -> bool {
         b"set wifi.pwd ",
         b"set wifi.enabled ",
         b"set tz.offset ",
+        b"set ble.name ",
+        b"set adc.multiplier ",
+        b"set buzzer ",
+        b"gps once",
+        b"gps on",
+        b"gps off",
+        b"gps period ",
+        b"gps firstfix ",
+        b"gps sync",
     ];
     EXACT.contains(&cmd) || PREFIX.iter().any(|p| cmd.starts_with(p))
 }

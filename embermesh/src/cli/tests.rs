@@ -39,6 +39,13 @@ struct Mock {
     gps_detected: bool,
     gps_on: bool,
     gps: Option<GpsInfo>,
+    gps_once_ok: bool,
+    gps_once: u32,
+    gps_first_fix: Option<u32>,
+    gps_fresh: u32,
+    gps_stats: GpsFixStats,
+    gpio: u32,
+    gpio_writes: Vec<u32>,
     battery: u16,
     adc: f32,
     adc_ok: bool,
@@ -95,6 +102,13 @@ impl Mock {
             gps_detected: false,
             gps_on: false,
             gps: None,
+            gps_once_ok: false,
+            gps_once: 0,
+            gps_first_fix: None,
+            gps_fresh: 0,
+            gps_stats: GpsFixStats::default(),
+            gpio: 0,
+            gpio_writes: Vec::new(),
             battery: 3900,
             adc: 0.0,
             adc_ok: false,
@@ -318,6 +332,26 @@ impl CliHost for Mock {
     }
     fn gps_poll_interval_sec(&self) -> u32 {
         self.prefs.gps_interval
+    }
+    fn gps_start_once(&mut self) -> bool {
+        self.gps_once += 1;
+        self.gps_once_ok
+    }
+    fn gps_set_first_fix_timeout_sec(&mut self, sec: u32) {
+        self.gps_first_fix = Some(sec);
+    }
+    fn gps_request_fresh_fix(&mut self) {
+        self.gps_fresh += 1;
+    }
+    fn gps_fix_stats(&self) -> GpsFixStats {
+        self.gps_stats
+    }
+    fn gpio(&mut self) -> u32 {
+        self.gpio
+    }
+    fn set_gpio(&mut self, v: u32) {
+        self.gpio = v;
+        self.gpio_writes.push(v);
     }
     fn ota_start(&mut self) -> OtaStart {
         self.ota.unwrap_or(OtaStart::Unavailable)
@@ -1107,11 +1141,17 @@ fn gps_commands() {
     m.gps_detected = true;
     m.sensors = std::vec![("gps".to_string(), "0".to_string())];
     eq(&mut m, "gps", "> off, periodic (300s)");
-    eq(&mut m, "gps sync", "Error, gps is off");
+    // MeshCore 1.19: `gps sync` says OK with the GPS off, and does not wake it.
+    eq(&mut m, "gps sync", "OK");
+    assert_eq!(m.gps_fresh, 0);
     eq(&mut m, "get gps", "> off");
-    // `gps once` is not ported, and never taken for `gps on`.
-    eq(&mut m, "gps once", "Unknown command");
-    assert_eq!(m.sensors[0].1, "0");
+    // `gps once` is its own command, never taken for `gps on`.
+    eq(&mut m, "gps once", "Error, gps once not supported");
+    assert_eq!((m.gps_once, m.sensors[0].1.as_str()), (1, "0"));
+    m.gps_once_ok = true;
+    eq(&mut m, "gps once", "OK - turning on and acquiring");
+    eq(&mut m, "gps once -s", "OK - turning on and acquiring");
+    assert_eq!((m.gps_once, m.sensors[0].1.as_str()), (3, "0"));
     let (r, fx) = run(&mut m, "gps on", 0);
     assert_eq!(r, "OK");
     assert!(saved(&fx) && m.prefs.gps_enabled == 1);
@@ -1187,11 +1227,13 @@ fn gps_commands() {
     eq(&mut m, "gps diag", "> req:1 en:1 ok:5");
     eq(&mut m, "get gps diag", "> diag=on cfg=uart");
     eq(&mut m, "gps sync", "OK");
-    // `gps period`: the duty interval of `set gps duty`.
+    assert_eq!(m.gps_fresh, 1);
+    // `gps period`: its own pref, driving the duty interval.
     eq(&mut m, "gps period", "> 300");
     let (r, fx) = run(&mut m, "gps period 2h", 0);
     assert_eq!(r, "OK");
     assert!(saved(&fx) && m.prefs.gps_interval == 7200 && m.prefs.gps_enabled == 1);
+    assert_eq!(m.prefs.gps_period_secs(), 7200);
     eq(&mut m, "gps period", "> 7200");
     eq(&mut m, "gps period 0", "OK");
     eq(&mut m, "gps period", "> 0 (continuous)");
@@ -1867,11 +1909,7 @@ fn leds_and_display() {
     eq(&mut r, "get buzzer", "> 2 (vibrate)");
     eq(&mut r, "set buzzer sound", "OK");
     eq(&mut r, "get buzzer", "> 3 (sound)");
-    eq(
-        &mut r,
-        "set buzzer loud",
-        "Error: 0 (silent), 1 (sound+vib), 2 (vibrate), 3 (sound) or default",
-    );
+    eq(&mut r, "set buzzer loud", "Error: state must be on or off");
     // display.rotate
     eq(
         &mut m,
@@ -3281,4 +3319,331 @@ fn hotspot_image_keeps_ota_ap_and_reboot() {
         assert_eq!(r, "Started: http://192.168.100.1/update");
         assert_eq!(fx.reboot, Some(RebootKind::WifiOta));
     }
+}
+
+// ---- MeshCore 1.19 companion and GPS commands -----------------------------------------------------
+
+fn gps_mock(role: Role) -> Mock {
+    let mut m = Mock::new(role);
+    m.gps_detected = true;
+    m.sensors = std::vec![("gps".to_string(), "0".to_string())];
+    m
+}
+
+#[test]
+fn gps_once_replies_by_state() {
+    let mut m = gps_mock(Role::Companion);
+    m.gps_once_ok = true;
+    eq(&mut m, "gps once", "OK - turning on and acquiring");
+    eq(&mut m, "gps once -s", "OK - turning on and acquiring");
+    assert_eq!(m.gps_once, 2);
+    // On and acquiring: already on. Periodic and asleep between windows: wake it.
+    m.gps_on = true;
+    m.gps = Some(GpsInfo {
+        state: GpsState::Acquiring,
+        satellites: 0,
+        last_fix_age_s: u32::MAX,
+        next_search_s: 0,
+        acquiring_s: 0,
+        fix_live: false,
+        position_ndeg: None,
+    });
+    m.prefs.set_gps_period(0);
+    eq(&mut m, "gps once", "OK - gps already on");
+    m.prefs.set_gps_period(300);
+    eq(&mut m, "gps once", "OK - gps already on");
+    m.gps.as_mut().unwrap().state = GpsState::Standby;
+    eq(&mut m, "gps once", "OK - waking gps");
+    m.prefs.set_gps_period(0);
+    eq(&mut m, "gps once", "OK - gps already on");
+    // No provider, then a GPS that cannot do it.
+    m.gps_once_ok = false;
+    eq(&mut m, "gps once", "Error, gps once not supported");
+    m.gps_detected = false;
+    eq(&mut m, "gps once", "Error, gps provider not found");
+}
+
+#[test]
+fn gps_firstfix_reads_and_sets_the_window() {
+    let mut m = gps_mock(Role::Companion);
+    // The pref -1 is the build default, 300 s.
+    eq(&mut m, "gps firstfix", "> 300");
+    let (r, fx) = run(&mut m, "gps firstfix 90", 0);
+    assert_eq!(r, "OK");
+    assert!(saved(&fx));
+    assert_eq!((m.prefs.gps_first_fix, m.gps_first_fix), (90, Some(90)));
+    eq(&mut m, "gps firstfix", "> 90");
+    eq(&mut m, "gps firstfix 5m", "OK");
+    eq(&mut m, "gps firstfix", "> 300");
+    eq(&mut m, "gps firstfix 0", "OK");
+    eq(&mut m, "gps firstfix", "> 0 (no limit)");
+    eq(&mut m, "gps firstfix 1d", "OK");
+    assert_eq!(m.prefs.gps_first_fix, 86_400);
+    for bad in [
+        "gps firstfix 86401",
+        "gps firstfix 2d",
+        "gps firstfix x",
+        "gps firstfix -1",
+    ] {
+        eq(&mut m, bad, "Error, invalid first fix timeout");
+    }
+    assert_eq!(m.prefs.gps_first_fix, 86_400);
+    m.gps_detected = false;
+    eq(&mut m, "gps firstfix", "Error, gps provider not found");
+    eq(&mut m, "gps firstfix 10", "Error, gps provider not found");
+}
+
+#[test]
+fn gps_fix_stats_text() {
+    let mut m = gps_mock(Role::Companion);
+    eq(&mut m, "gps fix_stats", "> ttf:-/- ok:0 miss:0");
+    m.gps_stats = GpsFixStats {
+        last_ttff_ms: 44_400,
+        max_ttff_ms: 150_000,
+        consecutive_fixes: 3,
+        consecutive_misses: 0,
+    };
+    // Rounded to the second, one unit rounded down.
+    eq(&mut m, "gps fix_stats", "> ttf:44s/2m ok:3 miss:0");
+    m.gps_stats = GpsFixStats {
+        last_ttff_ms: 3_599_600,
+        max_ttff_ms: 7_300_000,
+        consecutive_fixes: 0,
+        consecutive_misses: 12,
+    };
+    eq(&mut m, "gps fix_stats", "> ttf:1h/2h ok:0 miss:12");
+    m.gps_detected = false;
+    eq(&mut m, "gps fix_stats", "Error, gps provider not found");
+}
+
+#[test]
+fn gps_sync_is_ok_with_the_gps_off() {
+    let mut m = gps_mock(Role::Companion);
+    eq(&mut m, "gps sync", "OK");
+    assert_eq!(m.gps_fresh, 0);
+    m.gps_on = true;
+    eq(&mut m, "gps sync", "OK");
+    assert_eq!(m.gps_fresh, 1);
+    m.gps_detected = false;
+    eq(&mut m, "gps sync", "Error, gps provider not found");
+}
+
+#[test]
+fn gps_period_is_its_own_pref() {
+    let mut m = gps_mock(Role::Companion);
+    eq(&mut m, "gps period 3s", "OK");
+    // Kept as given; the receiver runs on the clamped interval.
+    assert_eq!((m.prefs.gps_period, m.prefs.gps_interval), (3, 10));
+    eq(&mut m, "gps period", "> 3");
+    eq(&mut m, "gps period 1h", "OK");
+    assert_eq!(m.prefs.gps_interval, 3600);
+    // `gps duty` sets the same interval and the period follows it.
+    eq(&mut m, "set gps duty 120", "OK - gps duty=120 s");
+    eq(&mut m, "gps period", "> 120");
+    eq(&mut m, "gps period 0", "OK");
+    eq(&mut m, "gps period", "> 0 (continuous)");
+    assert_eq!(m.prefs.gps_interval, 0);
+}
+
+#[test]
+fn companion_ble_name() {
+    let mut m = Mock::companion();
+    set_cstr(&mut m.prefs.node_name, "Alice");
+    eq(&mut m, "get ble.name", "> MeshCore-Alice");
+    let (r, fx) = run(&mut m, "set ble.name My Radio", 0);
+    assert_eq!(r, "> BLE name is now My Radio (reboot to apply)");
+    assert!(saved(&fx));
+    eq(&mut m, "get ble.name", "> My Radio");
+    eq(
+        &mut m,
+        "set ble.name",
+        "> BLE name reset to MeshCore-Alice (reboot to apply)",
+    );
+    assert_eq!(m.prefs.ble_name[0], 0);
+    eq(&mut m, "get ble.name", "> MeshCore-Alice");
+    for bad in [
+        "set ble.name a:b",
+        "set ble.name [x]",
+        "set ble.name a,b",
+        "set ble.name a?",
+        "set ble.name a*",
+        "set ble.name a\\b",
+    ] {
+        eq(&mut m, bad, "Error, bad chars");
+    }
+    assert_eq!(m.prefs.ble_name[0], 0);
+    // 31 characters fit, the rest is cut.
+    let long = "n".repeat(40);
+    let (r, _) = run(&mut m, &std::format!("set ble.name {long}"), 0);
+    assert_eq!(
+        r,
+        std::format!("> BLE name is now {} (reboot to apply)", "n".repeat(31))
+    );
+    // Servers have no Bluetooth.
+    let mut r = Mock::repeater();
+    assert_eq!(say(&mut r, "get ble.name"), "??: ble.name");
+}
+
+#[test]
+fn companion_tz_offset_follows_1_19() {
+    let mut m = Mock::companion();
+    eq(&mut m, "get tz.offset", "> 0.0");
+    // Any float in range is accepted with a bare OK, quarter hour or not.
+    for (set, get) in [
+        ("5.3", "> 5.3"),
+        ("5.75", "> 5.75"),
+        ("-3.5", "> -3.5"),
+        ("2", "> 2.0"),
+        ("-12", "> -12.0"),
+        ("14", "> 14.0"),
+        ("-5.25", "> -5.25"),
+        ("0.25", "> 0.25"),
+        ("5.5", "> 5.5"),
+    ] {
+        let (r, fx) = run(&mut m, &std::format!("set tz.offset {set}"), 0);
+        assert_eq!(r, "OK", "{set}");
+        assert!(saved(&fx));
+        eq(&mut m, "get tz.offset", get);
+    }
+    for bad in ["14.5", "-12.5", "15", "-13", "1e30", "-1e30"] {
+        eq(
+            &mut m,
+            &std::format!("set tz.offset {bad}"),
+            "Error, must be from -12 to +14",
+        );
+    }
+    eq(&mut m, "get tz.offset", "> 5.5");
+    // Text that is no number reads as 0, as `atof` does.
+    eq(&mut m, "set tz.offset x", "OK");
+    eq(&mut m, "get tz.offset", "> 0.0");
+    // The clock uses the nearest quarter hour of what was set.
+    eq(&mut m, "set tz.offset 5.3", "OK");
+    assert_eq!(crate::prefs::tz_offset_minutes(m.prefs.tz_offset), 315);
+    // This port's `default` stays.
+    eq(&mut m, "set tz.offset default", "OK");
+    eq(&mut m, "get tz.offset", "> 0.0");
+}
+
+#[test]
+fn companion_buzzer_follows_1_19() {
+    let mut m = Mock::companion();
+    m.caps.buzzer = true;
+    eq(&mut m, "get buzzer", "> on");
+    let (r, fx) = run(&mut m, "set buzzer off", 0);
+    assert_eq!(r, "OK");
+    assert!(saved(&fx));
+    eq(&mut m, "get buzzer", "> off");
+    assert_eq!(m.prefs.buzzer_quiet, 1);
+    eq(&mut m, "set buzzer on", "OK");
+    eq(&mut m, "get buzzer", "> on");
+    assert_eq!(m.prefs.buzzer_quiet, 0);
+    for bad in [
+        "set buzzer onx",
+        "set buzzer offf",
+        "set buzzer ON",
+        "set buzzer loud",
+    ] {
+        eq(&mut m, bad, "Error: state must be on or off");
+    }
+    eq(&mut m, "get buzzer", "> on");
+    // The four-mode extras still work; only sound counts as on.
+    m.vibrate = true;
+    eq(&mut m, "set buzzer vibrate", "OK");
+    eq(&mut m, "get buzzer", "> off");
+    eq(&mut m, "get buzzer mode", "> 2 (vibrate)");
+    eq(&mut m, "set buzzer sound", "OK");
+    eq(&mut m, "get buzzer", "> on");
+    eq(&mut m, "get buzzer mode", "> 3 (sound)");
+    // A board without a buzzer has neither command.
+    let mut n = Mock::companion();
+    assert_eq!(say(&mut n, "get buzzer"), "??: buzzer");
+}
+
+#[test]
+fn companion_adc_multiplier_follows_1_19() {
+    let mut m = Mock::companion();
+    eq(&mut m, "get adc.multiplier", "Error: unsupported");
+    eq(&mut m, "set adc.multiplier 2", "Error: unsupported");
+    assert_eq!(m.prefs.adc_multiplier, 0.0);
+    for bad in ["-0.5", "10.5", "100", "1500"] {
+        eq(
+            &mut m,
+            &std::format!("set adc.multiplier {bad}"),
+            "Error, must be from 0 to 10",
+        );
+    }
+    m.adc_ok = true;
+    let (r, fx) = run(&mut m, "set adc.multiplier 2.5", 0);
+    assert_eq!(r, "OK - multiplier set to 2.500");
+    assert!(saved(&fx));
+    assert_eq!(m.prefs.adc_multiplier, 2.5);
+    eq(&mut m, "get adc.multiplier", "> 2.500");
+    eq(
+        &mut m,
+        "set adc.multiplier 10",
+        "OK - multiplier set to 10.000",
+    );
+    eq(
+        &mut m,
+        "set adc.multiplier 0",
+        "OK - using default board multiplier",
+    );
+    assert_eq!(m.prefs.adc_multiplier, 0.0);
+}
+
+#[test]
+fn sensor_io_reads_and_writes_whole_words_only() {
+    let mut m = Mock::new(Role::Sensor);
+    m.gpio = 0x1f;
+    eq(&mut m, "io", "1f");
+    assert!(m.gpio_writes.is_empty());
+    eq(&mut m, "io 5", "5");
+    eq(&mut m, "io 0xA0", "a0");
+    eq(&mut m, "io r a0", "0");
+    eq(&mut m, "io s 81", "81");
+    eq(&mut m, "io t 3", "82");
+    eq(&mut m, "io r 0", "82");
+    assert_eq!(m.gpio_writes, [5, 0xa0, 0, 0x81, 0x82, 0x82]);
+    // Unreadable hex is refused and writes nothing.
+    for bad in ["io zz", "io ", "io r", "io s zz", "io t", "io x"] {
+        eq(&mut m, bad, "Err - bad params");
+    }
+    assert_eq!(m.gpio_writes.len(), 6);
+    // Not the whole word: the common CLI answers.
+    eq(&mut m, "iox", "Unknown command");
+    eq(&mut m, "io5", "Unknown command");
+    assert_eq!(m.gpio_writes.len(), 6);
+}
+
+#[test]
+fn remote_companion_reaches_the_1_19_commands() {
+    let mut m = Mock::companion();
+    m.caps.buzzer = true;
+    set_cstr(&mut m.prefs.node_name, "Bob");
+    eq_remote(&mut m, "get ble.name", "> MeshCore-Bob");
+    eq_remote(
+        &mut m,
+        "set ble.name Zed",
+        "> BLE name is now Zed (reboot to apply)",
+    );
+    eq_remote(&mut m, "get buzzer", "> on");
+    eq_remote(&mut m, "set buzzer off", "OK");
+    eq_remote(&mut m, "get adc.multiplier", "Error: unsupported");
+    eq_remote(&mut m, "set adc.multiplier 2", "Error: unsupported");
+    eq_remote(&mut m, "get tz.offset", "> 0.0");
+    eq_remote(&mut m, "set tz.offset 5.3", "OK");
+    m.gps_detected = true;
+    m.sensors = std::vec![("gps".to_string(), "0".to_string())];
+    m.gps_once_ok = true;
+    eq_remote(&mut m, "gps", "> off, periodic (300s)");
+    eq_remote(&mut m, "gps once", "OK - turning on and acquiring");
+    eq_remote(&mut m, "gps sync", "OK");
+    eq_remote(&mut m, "gps firstfix", "> 300");
+    eq_remote(&mut m, "gps firstfix 60", "OK");
+    eq_remote(&mut m, "gps fix_stats", "> ttf:-/- ok:0 miss:0");
+    eq_remote(&mut m, "gps period 10m", "OK");
+    eq_remote(&mut m, "gps off", "OK");
+    // Still not reachable remotely: other commands.
+    eq_remote(&mut m, "gps setloc", "Unknown command");
+    eq_remote(&mut m, "set gps duty 100", "Unknown command");
 }

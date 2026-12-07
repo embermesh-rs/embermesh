@@ -19,8 +19,8 @@ use crate::effects::{
     AdvertRequest, ModemConfig, RadioChange, RebootKind, SaveMask, TEMPRADIO_MAX_MINS,
 };
 use crate::prefs::{
-    ADVERT_LOC_NONE, ADVERT_LOC_PREFS, AIRTIME_FACTOR_MAX, CAD_OFFSET_MAX, CAD_OFFSET_MIN,
-    EXTRA_SF_MAX, FLOOD_ADVERT_GAP_MAX_MIN, FLOOD_RETRY_COMPANION, FLOOD_RETRY_MAX,
+    ADVERT_LOC_NONE, ADVERT_LOC_PREFS, AIRTIME_FACTOR_MAX, BLE_NAME_PREFIX, CAD_OFFSET_MAX,
+    CAD_OFFSET_MIN, EXTRA_SF_MAX, FLOOD_ADVERT_GAP_MAX_MIN, FLOOD_RETRY_COMPANION, FLOOD_RETRY_MAX,
     FLOOD_RETRY_WAIT_MAX_MS, FLOOD_RETRY_WAIT_MIN_MS, GPS_INTERVAL_MAX_SEC,
     GPS_STANDBY_MAX_DEFAULT_SEC, LOOP_DETECT_MINIMAL, LOOP_DETECT_MODERATE, LOOP_DETECT_STRICT,
     NodePrefs, RADIO_FREQ_MAX_MHZ, RADIO_FREQ_MIN_MHZ, clamp_gps_interval, radio_bw_valid,
@@ -556,8 +556,10 @@ const ADVERT_LOC_SHARE: u8 = 1;
 
 /// The `gps` commands in MeshCore 1.18's form (ZephCore `handleGpsCmd`, upstream
 /// `CommonGpsPrefs`). False: not one of them (`gps setloc`, `gps advert` and anything else go
-/// on). `gps period` is the duty interval of `set gps duty`. Not ported: `gps once`,
-/// `gps firstfix` and `gps fix_stats`, which need receiver state this GPS manager does not keep.
+/// on). `gps period` is its own pref (`gps.period`), kept with the duty interval of
+/// `set gps duty`. Approximate against upstream: `gps once -s` and `gps sync` do not set a flag
+/// to take the next fix's time (every validated fix sets the clock here already), and there is
+/// no hardware enable switch to report as `Error, gps hw switch off`.
 fn gps_command(cx: &mut Cx<'_>, command: &[u8]) -> bool {
     let found = cx.host.gps_detected();
     if command == b"gps" || command == b"gps fix" {
@@ -567,15 +569,15 @@ fn gps_command(cx: &mut Cx<'_>, command: &[u8]) -> bool {
         }
         let g = gps_info(cx);
         let on = cx.host.gps_enabled();
-        let period = cx.host.gps_poll_interval_sec();
+        let period = cx.host.prefs().gps_period_secs();
         if command.len() == 3 {
             gps_status_text(cx, on, &g, period);
         } else {
             gps_fix_text(cx, on, &g);
         }
     } else if command.starts_with(b"gps once") {
-        // Not ported; never read as `gps on`.
-        return false;
+        // Before `gps on`, as upstream.
+        gps_once(cx, found);
     } else if command.starts_with(b"gps on") || command.starts_with(b"gps off") {
         let on = command[5] == b'n';
         if cx
@@ -589,7 +591,7 @@ fn gps_command(cx: &mut Cx<'_>, command: &[u8]) -> bool {
             say!(cx, "Error, gps toggle not found");
         }
     } else if command == b"gps period" {
-        match cx.host.gps_poll_interval_sec() {
+        match cx.host.prefs().gps_period_secs() {
             0 => say!(cx, "> 0 (continuous)"),
             s => reply!(cx, "> {s}"),
         }
@@ -598,9 +600,10 @@ fn gps_command(cx: &mut Cx<'_>, command: &[u8]) -> bool {
             None => say!(cx, "Error, invalid gps period"),
             Some(_) if !found => say!(cx, "Error, gps provider not found"),
             Some(secs) => {
-                // As upstream: a period also turns the GPS on. Clamped as `set gps duty`.
-                let val = clamp_gps_interval(secs);
-                cx.host.prefs_mut().gps_interval = val;
+                // As upstream: a period also turns the GPS on. The receiver runs with it
+                // clamped, as `set gps duty` does; `gps period` reads back what was given.
+                cx.host.prefs_mut().set_gps_period(secs);
+                let val = cx.host.prefs().gps_interval;
                 cx.host.gps_set_poll_interval_sec(val);
                 cx.host.sensor_set_setting("gps", "1");
                 cx.host.prefs_mut().gps_enabled = 1;
@@ -608,14 +611,43 @@ fn gps_command(cx: &mut Cx<'_>, command: &[u8]) -> bool {
                 say!(cx, "OK");
             }
         }
+    } else if command == b"gps firstfix" {
+        if !found {
+            say!(cx, "Error, gps provider not found");
+        } else {
+            match first_fix_secs(cx.host.prefs().gps_first_fix) {
+                0 => say!(cx, "> 0 (no limit)"),
+                s => reply!(cx, "> {s}"),
+            }
+        }
+    } else if let Some(arg) = command.strip_prefix(b"gps firstfix ") {
+        match parse_gps_period(arg) {
+            _ if !found => say!(cx, "Error, gps provider not found"),
+            Some(secs) if secs <= GPS_FIRST_FIX_MAX_S => {
+                // At most a day: the pref is an `i32`, -1 is the build default.
+                cx.host.prefs_mut().gps_first_fix = secs as i32;
+                cx.host.gps_set_first_fix_timeout_sec(secs);
+                cx.save_prefs();
+                say!(cx, "OK");
+            }
+            _ => say!(cx, "Error, invalid first fix timeout"),
+        }
     } else if command.starts_with(b"gps sync") {
         if !found {
             say!(cx, "Error, gps provider not found");
-        } else if !cx.host.gps_enabled() {
-            say!(cx, "Error, gps is off");
         } else {
-            cx.host.gps_request_fresh_fix();
+            // Upstream flags the next fix's time to be applied, and says `OK` with the GPS off
+            // too. Here every validated fix sets the clock; a GPS that is on is woken for one.
+            if cx.host.gps_enabled() {
+                cx.host.gps_request_fresh_fix();
+            }
             say!(cx, "OK");
+        }
+    } else if command == b"gps fix_stats" {
+        if !found {
+            say!(cx, "Error, gps provider not found");
+        } else {
+            gps_fix_stats(cx);
         }
     } else if command == b"gps diag" {
         if found {
@@ -635,6 +667,55 @@ fn gps_command(cx: &mut Cx<'_>, command: &[u8]) -> bool {
         return false;
     }
     true
+}
+
+/// The first-fix window when the pref holds -1 (`CONFIG_ZEPHCORE_GPS_FIRST_FIX_TIMEOUT_SEC`).
+const GPS_FIRST_FIX_DEFAULT_S: u32 = 300;
+/// The longest `gps firstfix` accepts: a day.
+const GPS_FIRST_FIX_MAX_S: u32 = 86_400;
+
+/// The first-fix window in seconds for the pref `gps.ffix` (-1: the build default).
+fn first_fix_secs(pref: i32) -> u32 {
+    u32::try_from(pref).unwrap_or(GPS_FIRST_FIX_DEFAULT_S)
+}
+
+/// `gps once [-s]`: one acquisition, whatever the GPS was doing.
+fn gps_once(cx: &mut Cx<'_>, found: bool) {
+    if !found {
+        say!(cx, "Error, gps provider not found");
+        return;
+    }
+    let state = if !cx.host.gps_enabled() {
+        "turning on and acquiring"
+    } else if cx.host.prefs().gps_period_secs() > 0 && gps_info(cx).state != GpsState::Acquiring {
+        "waking gps"
+    } else {
+        "gps already on"
+    };
+    if cx.host.gps_start_once() {
+        reply!(cx, "OK - {state}");
+    } else {
+        say!(cx, "Error, gps once not supported");
+    }
+}
+
+/// `gps fix_stats`: `> ttf:<last>/<max> ok:<n> miss:<n>`, `-` for the times before any fix.
+fn gps_fix_stats(cx: &mut Cx<'_>) {
+    let s = cx.host.gps_fix_stats();
+    cx.r.truncate(cx.base);
+    cx.r.push_str("> ttf:");
+    if s.max_ttff_ms > 0 {
+        write_gps_duration(&mut cx.r, s.last_ttff_ms.saturating_add(500) / 1000);
+        cx.r.push_str("/");
+        write_gps_duration(&mut cx.r, s.max_ttff_ms.saturating_add(500) / 1000);
+    } else {
+        cx.r.push_str("-/-");
+    }
+    let _ = write!(
+        cx.r,
+        " ok:{} miss:{}",
+        s.consecutive_fixes, s.consecutive_misses
+    );
 }
 
 /// `gps_cli_parse_period`: digits, then an optional `s`, `m`, `h` or `d`. Saturates at
@@ -1205,6 +1286,9 @@ fn mode_value(names: &[&str; 4], arg: &[u8], def: u8) -> Option<u8> {
 pub(crate) fn handle_get_cmd(cx: &mut Cx<'_>, config: &[u8]) {
     let ts = cx.sender_ts;
     let caps = *cx.host.caps();
+    if caps.role == Role::Companion && companion_get(cx, config) {
+        return;
+    }
     if config == b"pm" {
         let cap = 256;
         cx.r.truncate(cx.base);
@@ -1541,6 +1625,113 @@ fn get_gps(cx: &mut Cx<'_>) {
     }
 }
 
+/// `get` commands in the form of MeshCore 1.19's companion (`MyMesh::handleCommand`): the
+/// Bluetooth name, the buzzer state, the time zone and the ADC multiplier. True if `config` was
+/// one of them; the ZephCore forms and extras behind them (`get buzzer mode`, ...) are reached
+/// through the common handler.
+fn companion_get(cx: &mut Cx<'_>, config: &[u8]) -> bool {
+    match config {
+        b"ble.name" => {
+            let custom = cx.host.prefs().ble_name;
+            cx.r.set_str(cx.base, "> ");
+            if c_str(&custom).is_empty() {
+                cx.r.push_str(BLE_NAME_PREFIX);
+                let node = cx.host.prefs().node_name;
+                cx.r.push_bytes(&node);
+            } else {
+                cx.r.push_bytes(&custom);
+            }
+        }
+        b"buzzer" if cx.host.caps().buzzer => {
+            // `> on` while it sounds (the sound-only mode counts), `> off` otherwise.
+            let sounds = matches!(buzzer_mode_from_prefs(cx.host.prefs().buzzer_quiet), 1 | 3);
+            say!(cx, if sounds { "> on" } else { "> off" });
+        }
+        b"tz.offset" => {
+            // Two decimals for an odd quarter hour (5.75), else one.
+            let tz = cx.host.prefs().tz_offset;
+            let q = tz * 4.0;
+            let odd_quarter = q == (q as i32) as f32 && (q as i32) & 1 != 0;
+            say_fixed(cx, "> ", f64::from(tz), if odd_quarter { 2 } else { 1 });
+        }
+        b"adc.multiplier" => {
+            let mult = cx.host.adc_multiplier();
+            if mult == 0.0 {
+                say!(cx, "Error: unsupported");
+            } else {
+                say_fixed(cx, "> ", f64::from(mult), 3);
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// `set` commands in the form of MeshCore 1.19's companion; see [`companion_get`].
+fn companion_set(cx: &mut Cx<'_>, config: &[u8]) -> bool {
+    if config == b"ble.name" {
+        cx.host.prefs_mut().ble_name[0] = 0;
+        cx.save_prefs();
+        cx.r.set_str(cx.base, "> BLE name reset to ");
+        cx.r.push_str(BLE_NAME_PREFIX);
+        let node = cx.host.prefs().node_name;
+        cx.r.push_bytes(&node);
+        cx.r.push_str(" (reboot to apply)");
+    } else if let Some(name) = config.strip_prefix(b"ble.name ") {
+        if is_valid_name(c_str(name)) {
+            strzcpy(&mut cx.host.prefs_mut().ble_name, name);
+            cx.save_prefs();
+            let now = cx.host.prefs().ble_name;
+            cx.r.set_str(cx.base, "> BLE name is now ");
+            cx.r.push_bytes(&now);
+            cx.r.push_str(" (reboot to apply)");
+        } else {
+            say!(cx, "Error, bad chars");
+        }
+    } else if let Some(arg) = config.strip_prefix(b"tz.offset ") {
+        // `atof`: text that is no number is 0; `default` is this port's extra. Any float in
+        // range is kept as given; the clock rounds it to the quarter hour.
+        let tz = if is_default(arg) {
+            defaults(cx).tz_offset
+        } else {
+            atof(arg) as f32
+        };
+        if tz.is_nan() || tz < TZ_MIN as f32 || tz > TZ_MAX as f32 {
+            say!(cx, "Error, must be from -12 to +14");
+        } else {
+            cx.host.prefs_mut().tz_offset = tz;
+            cx.save_prefs();
+            say!(cx, "OK");
+        }
+    } else if let Some(arg) = config.strip_prefix(b"adc.multiplier ") {
+        // The calibration forms (`target`, `full`) are this port's; the rest is 1.19's.
+        if arg.starts_with(b"target") || arg.starts_with(b"full") {
+            return false;
+        }
+        let mult = if is_default(arg) {
+            0.0
+        } else {
+            atof(arg) as f32
+        };
+        if mult.is_nan() || !(0.0..=10.0).contains(&mult) {
+            say!(cx, "Error, must be from 0 to 10");
+        } else if cx.host.set_adc_multiplier(mult) {
+            cx.host.prefs_mut().adc_multiplier = mult;
+            cx.save_prefs();
+            if mult == 0.0 {
+                say!(cx, "OK - using default board multiplier");
+            } else {
+                say_fixed(cx, "OK - multiplier set to ", f64::from(mult), 3);
+            }
+        } else {
+            say!(cx, "Error: unsupported");
+        }
+    } else {
+        return false;
+    }
+    true
+}
+
 fn buzzer_mode_from_prefs(b: u8) -> u8 {
     match b {
         0 => 1,
@@ -1600,6 +1791,9 @@ pub(crate) fn handle_set_cmd(cx: &mut Cx<'_>, config: &[u8]) {
     let ts = cx.sender_ts;
     let caps = *cx.host.caps();
     let companion = caps.role == Role::Companion;
+    if companion && companion_set(cx, config) {
+        return;
+    }
     if let Some(arg) = config.strip_prefix(b"leds.radio ") {
         let d = defaults(cx);
         match mode_value(&LEDS_RADIO_NAMES, arg, d.leds_radio_mode) {
@@ -2119,7 +2313,7 @@ pub(crate) fn handle_set_cmd(cx: &mut Cx<'_>, config: &[u8]) {
             );
         } else {
             let val = clamp_gps_interval(val);
-            cx.host.prefs_mut().gps_interval = val;
+            cx.host.prefs_mut().set_gps_period(val);
             cx.host.gps_set_poll_interval_sec(val);
             cx.save_prefs();
             if val == 0 {
@@ -2284,9 +2478,10 @@ fn set_buzzer(cx: &mut Cx<'_>, val: &[u8]) {
         Some(2)
     } else if val.starts_with(b"sound") || first == Some(b'3') {
         Some(3)
-    } else if val.starts_with(b"on") || first == Some(b'1') {
+    } else if val == b"on" || first == Some(b'1') {
+        // `on` and `off` are MeshCore 1.19's, whole words; the numbers are this port's.
         Some(1)
-    } else if val.starts_with(b"off") || first == Some(b'0') {
+    } else if val == b"off" || first == Some(b'0') {
         Some(0)
     } else if is_default(val) {
         Some(buzzer_mode_from_prefs(d.buzzer_quiet))
@@ -2294,10 +2489,7 @@ fn set_buzzer(cx: &mut Cx<'_>, val: &[u8]) {
         None
     };
     match mode {
-        None => say!(
-            cx,
-            "Error: 0 (silent), 1 (sound+vib), 2 (vibrate), 3 (sound) or default"
-        ),
+        None => say!(cx, "Error: state must be on or off"),
         Some(m @ (2 | 3)) if !cx.host.buzzer_has_vibrate() => {
             let _ = m;
             say!(cx, "Error: no vibration motor on this board - use 0 or 1")
