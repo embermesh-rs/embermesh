@@ -21,6 +21,8 @@ usage: cargo xtask <command>
           --clone-identity are nRF52840 and ESP32-S3 options)
   recover <board> [--serial <SERIAL>] <dir> [--restore-full | --stock-hex] [--clone-identity]
           (--clone-identity is an nRF52840 and ESP32-S3 option; --stock-hex is for xiao54)
+  backup-seal <dir> <file.embackup> [--passphrase-stdin]
+  backup-open <file.embackup> <dir> [--passphrase-stdin]
   sign <file.ota>... [--key-file <path> | --key-stdin]
   ota-keygen <dir>
   sign-manifest <file> (--key-file <path> | --key-stdin)
@@ -39,6 +41,11 @@ docs/building.md). The RAK3112 and xiao54lr images are for development and test,
 ESP32-S3 companion, repeater, room-server, their -uplink images and observer builds also write fw-esp/out/<bin>.ota,
 an unsigned OTA package. EM_OTA_PUBKEY (64 hex digits) builds the OTA public key into the
 ESP32-S3 images (a release build); unset, they are dev builds that accept unsigned packages.
+backup-seal encrypts a backup directory into one .embackup file, the file the web flasher writes
+(Argon2id m=64 MiB t=3 p=1, AES-256-GCM); the passphrase has at least 10 characters and is typed
+twice. backup-open decrypts a .embackup (from here or from the browser) into a new, empty or absent
+directory that `restore` reads. Both take the passphrase from the terminal, or from one line of
+standard input with --passphrase-stdin. Neither overwrites a file or a non-empty directory.
 sign signs .ota packages in place with --key-file <path> (mode 600, outside any git work tree)
 or --key-stdin (64 hex digits on standard input; what CI uses); EM_OTA_SIGNING_KEY, read when
 neither is given, is for CI only. It refuses dev images and images built for another key.
@@ -99,6 +106,10 @@ pub enum Command {
     FlashForeign(FlashForeignArgs),
     /// Back up, restore or recover a board.
     Backup(crate::backup::args::BackupCommand),
+    /// Encrypt a backup directory into a `.embackup` file.
+    BackupSeal(SealArgs),
+    /// Decrypt a `.embackup` file into a backup directory.
+    BackupOpen(OpenArgs),
     /// Sign ESP32-S3 OTA packages in place.
     Sign(SignArgs),
     /// Generate an OTA signing key in a directory.
@@ -109,6 +120,28 @@ pub enum Command {
     VerifyManifest(VerifyManifestArgs),
     /// Print usage.
     Help,
+}
+
+/// Arguments of `backup-seal`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SealArgs {
+    /// The backup directory.
+    pub dir: std::path::PathBuf,
+    /// The new `.embackup` file.
+    pub file: std::path::PathBuf,
+    /// Where the passphrase comes from.
+    pub pass: crate::backup::sealed::PassSource,
+}
+
+/// Arguments of `backup-open`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct OpenArgs {
+    /// The `.embackup` file.
+    pub file: std::path::PathBuf,
+    /// The new (or empty) directory.
+    pub dir: std::path::PathBuf,
+    /// Where the passphrase comes from.
+    pub pass: crate::backup::sealed::PassSource,
 }
 
 /// Arguments of `sign-manifest`.
@@ -262,6 +295,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
         sub @ ("backup" | "restore" | "recover") => {
             crate::backup::args::parse(sub, it).map(Command::Backup)
         }
+        sub @ ("backup-seal" | "backup-open") => parse_sealed(sub, it),
         "sign" => parse_sign(it),
         "ota-keygen" => {
             let dir = it.next().ok_or("usage: ota-keygen <dir>")?;
@@ -279,6 +313,37 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
         "verify-manifest" => parse_verify_manifest(it),
         other => Err(format!("unknown command `{other}`")),
     }
+}
+
+fn parse_sealed(sub: &str, it: impl Iterator<Item = String>) -> Result<Command, String> {
+    use crate::backup::sealed::PassSource;
+    let usage = if sub == "backup-seal" {
+        "usage: backup-seal <dir> <file.embackup> [--passphrase-stdin]"
+    } else {
+        "usage: backup-open <file.embackup> <dir> [--passphrase-stdin]"
+    };
+    let (mut paths, mut pass) = (Vec::new(), PassSource::Tty);
+    for a in it {
+        match a.as_str() {
+            "--passphrase-stdin" => pass = PassSource::Stdin,
+            s if s.starts_with('-') => return Err(format!("unknown option `{s}`; {usage}")),
+            _ => paths.push(std::path::PathBuf::from(a)),
+        }
+    }
+    let [first, second] = <[std::path::PathBuf; 2]>::try_from(paths).map_err(|_| usage)?;
+    Ok(if sub == "backup-seal" {
+        Command::BackupSeal(SealArgs {
+            dir: first,
+            file: second,
+            pass,
+        })
+    } else {
+        Command::BackupOpen(OpenArgs {
+            file: first,
+            dir: second,
+            pass,
+        })
+    })
 }
 
 fn parse_sign_manifest(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
@@ -668,6 +733,41 @@ mod tests {
 
     fn p(s: &str) -> Result<Command, String> {
         parse(s.split_whitespace().map(String::from))
+    }
+
+    #[test]
+    fn backup_seal_and_open_take_two_paths_and_one_option() {
+        use crate::backup::sealed::PassSource::{Stdin, Tty};
+        let seal = |dir: &str, file: &str, pass| {
+            Ok(Command::BackupSeal(SealArgs {
+                dir: dir.into(),
+                file: file.into(),
+                pass,
+            }))
+        };
+        assert_eq!(p("backup-seal d f.embackup"), seal("d", "f.embackup", Tty));
+        assert_eq!(
+            p("backup-seal --passphrase-stdin d f.embackup"),
+            seal("d", "f.embackup", Stdin)
+        );
+        assert_eq!(
+            p("backup-open f.embackup d --passphrase-stdin"),
+            Ok(Command::BackupOpen(OpenArgs {
+                file: "f.embackup".into(),
+                dir: "d".into(),
+                pass: Stdin,
+            }))
+        );
+        for bad in [
+            "backup-seal",
+            "backup-seal d",
+            "backup-seal d f g",
+            "backup-open f",
+            "backup-open f d --nope",
+            "backup-open f d -x",
+        ] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

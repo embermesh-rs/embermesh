@@ -21,8 +21,10 @@ em-backup = { path = "../em-backup" }
 em-maint = { path = "../em-maint" }
 # `ota_image`: the OTA package header check, the one the firmware runs. Builds for wasm32.
 embermesh = { path = "../embermesh" }
-# Manifest signatures: the version the firmware's verifier and xtask sign-manifest use.
-ed25519-dalek = { version = "=3.0.0", default-features = false }
+# The manifest signature check, one copy shared with `cargo xtask sign-manifest`.
+em-manifest = { path = "../em-manifest" }
+# Wipes the backup buffers (they hold private keys) before they are freed.
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["zeroize"] }

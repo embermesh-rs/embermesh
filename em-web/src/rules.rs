@@ -1,7 +1,6 @@
 //! The pure-Rust part of the exports: checks and encoders with no JS values, so `cargo test`
 //! covers them on the host.
 
-use ed25519_dalek::{Signature, VerifyingKey};
 use em_backup::sha256::sha256;
 use em_maint::args::{ReadArgs, ShaArgs, WriteArgs};
 use em_maint::{Cmd, MAX_DATA, MAX_FRAME, MAX_PAYLOAD, Region, SECTOR_LEN};
@@ -13,10 +12,8 @@ use embermesh::role::RoleKind;
 
 use crate::error::WebError;
 
-/// Prefix of every signed manifest (the one `cargo xtask sign-manifest` uses).
-pub const MANIFEST_DOMAIN: &[u8] = b"EMBERMESH-MANIFEST-1\0";
 /// The largest manifest looked at (the limit of `cargo xtask sign-manifest`).
-pub const MANIFEST_MAX: usize = 16 * 1024 * 1024;
+pub const MANIFEST_MAX: usize = em_manifest::MAX_MANIFEST;
 /// The largest OTA package looked at.
 pub const OTA_MAX: usize = em_flashrules::MAX_IMAGE_LEN + HEADER_LEN;
 
@@ -59,13 +56,14 @@ pub fn canonical_layout(name: &str) -> Result<&'static em_backup::layout::Layout
 
 // ---- manifest signature ----
 
-/// Whether `sig` is a valid Ed25519 signature of `MANIFEST_DOMAIN || manifest` under `pubkey`.
-/// A key that is not a usable (non-weak) Ed25519 key never verifies.
+/// Whether `sig` is a valid Ed25519 signature of the manifest under `pubkey` (the check of
+/// [`em_manifest::verify`], the one `cargo xtask verify-manifest` runs). A key that is not a
+/// usable (non-weak) Ed25519 key never verifies.
 ///
 /// # Errors
 ///
 /// `E_INPUT` for a key that is not 32 bytes, a signature that is not 64, or a manifest over
-/// [`MANIFEST_MAX`].
+/// [`MANIFEST_MAX`]; `E_NO_MEMORY` if the signed message cannot be allocated.
 pub fn verify_manifest(pubkey: &[u8], manifest: &[u8], sig: &[u8]) -> Result<bool, WebError> {
     let key: &[u8; 32] = pubkey
         .try_into()
@@ -76,13 +74,22 @@ pub fn verify_manifest(pubkey: &[u8], manifest: &[u8], sig: &[u8]) -> Result<boo
     if manifest.len() > MANIFEST_MAX {
         return Err(WebError::input("the manifest is too large"));
     }
-    let Some(key) = VerifyingKey::from_bytes(key).ok().filter(|k| !k.is_weak()) else {
-        return Ok(false);
-    };
-    let mut msg = Vec::with_capacity(MANIFEST_DOMAIN.len() + manifest.len());
-    msg.extend_from_slice(MANIFEST_DOMAIN);
-    msg.extend_from_slice(manifest);
-    Ok(key.verify_strict(&msg, &Signature::from_bytes(sig)).is_ok())
+    match em_manifest::verify(key, manifest, sig) {
+        Ok(()) => Ok(true),
+        Err(em_manifest::VerifyError::NoMemory) => Err(WebError::no_memory()),
+        Err(_) => Ok(false),
+    }
+}
+
+/// The 64 signature bytes in the text of a `.sig` file.
+///
+/// # Errors
+///
+/// `E_SIG` unless the text is exactly 128 lowercase hex digits and at most one final `\n`.
+pub fn parse_manifest_sig(text: &str) -> Result<Vec<u8>, WebError> {
+    em_manifest::parse_sig(text.as_bytes())
+        .map(|s| s.to_vec())
+        .map_err(|e| WebError::new("E_SIG", e.to_string()))
 }
 
 // ---- OTA package ----
@@ -331,7 +338,7 @@ mod tests {
     }
 
     fn sign_manifest(k: &SigningKey, m: &[u8]) -> [u8; 64] {
-        let mut msg = MANIFEST_DOMAIN.to_vec();
+        let mut msg = em_manifest::DOMAIN.to_vec();
         msg.extend_from_slice(m);
         k.sign(&msg).to_bytes()
     }
@@ -387,6 +394,34 @@ mod tests {
             verify_manifest(&pk, &big, &sig).unwrap_err().code,
             "E_INPUT"
         );
+    }
+
+    #[test]
+    fn manifest_sig_text_is_strict_and_throws_e_sig() {
+        let hex = "ab".repeat(64);
+        assert_eq!(parse_manifest_sig(&hex).unwrap(), vec![0xAB; 64]);
+        assert_eq!(
+            parse_manifest_sig(&format!("{hex}\n")).unwrap(),
+            vec![0xAB; 64]
+        );
+        for bad in [
+            format!("{hex}\n\n"),
+            format!("{hex}\r\n"),
+            format!(" {hex}"),
+            hex.to_uppercase(),
+            hex[..126].to_owned(),
+            format!("{hex}ab"),
+            format!("{}zz", &hex[..126]),
+            "\u{e9}".repeat(64),
+            String::new(),
+            "\n".to_owned(),
+        ] {
+            assert_eq!(
+                parse_manifest_sig(&bad).unwrap_err().code,
+                "E_SIG",
+                "{bad:?}"
+            );
+        }
     }
 
     /// A signed package for `board`/`role` with a body of `body`.

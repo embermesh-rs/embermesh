@@ -1,6 +1,6 @@
 //! EmberMesh's backup format, shared by `cargo xtask` and the web flasher (through WASM).
 //!
-//! `no_std` plus `alloc`, no dependencies besides `em-maint`, no I/O, no `unsafe`. Everything here parses untrusted
+//! `no_std` plus `alloc`, no dependencies besides `em-maint` and `zeroize`, no I/O, no `unsafe`. Everything here parses untrusted
 //! input (a tar, an envelope header, `INFO_UF2.TXT`, `CURRENT.UF2`), so every length is bounded
 //! and every arithmetic step is checked; nothing panics on bad input. Encryption is not here:
 //! only the envelope header is.

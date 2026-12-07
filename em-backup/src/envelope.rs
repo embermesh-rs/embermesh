@@ -15,11 +15,14 @@ use crate::{Error, ErrorKind, Result};
 pub const HEADER_LEN: usize = 48;
 /// Length of the GCM tag at the end of the file.
 pub const TAG_LEN: usize = 16;
-/// The most memory the decoder accepts, in KiB.
+/// The most memory the decoder accepts, in KiB (256 MiB). Part of the envelope format, not a
+/// tuning knob: the header is untrusted input, and these three caps bound the work and the
+/// memory a hostile file can make the opener spend. A file over a cap is refused whoever wrote
+/// it, so every implementation (xtask, the web flasher) must use the same numbers.
 pub const MAX_M_KIB: u32 = 262_144;
-/// The most passes the decoder accepts.
+/// The most passes the decoder accepts. Part of the envelope format, see [`MAX_M_KIB`].
 pub const MAX_T: u32 = 16;
-/// The most lanes the decoder accepts.
+/// The most lanes the decoder accepts. Part of the envelope format, see [`MAX_M_KIB`].
 pub const MAX_P: u32 = 4;
 /// The least memory version 1 allows, in KiB.
 pub const MIN_M_KIB: u32 = 65_536;
@@ -150,7 +153,6 @@ pub fn envelope_parse(file: &[u8]) -> Result<EnvelopeParams> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
     use alloc::vec::Vec;
 
     fn params() -> EnvelopeParams {
@@ -278,7 +280,6 @@ mod tests {
         assert!(bad(262_145, 3, 1));
         assert!(bad(0, 0, 0));
         assert!(!bad(262_144, 16, 4));
-        let _ = vec![0u8; 0];
     }
 
     #[test]

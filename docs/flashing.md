@@ -651,6 +651,23 @@ and broker settings; a repeater keeps its identity.
 - `poweroff` is deep sleep. The XIAO wakes on its user button. The RAK3112 has no button, so it
   needs EN/RESET or a power cycle to wake.
 
+## Encrypted backup files (`backup-seal`, `backup-open`)
+
+The web flasher saves a backup as one encrypted `.embackup` file. `cargo xtask` converts both ways:
+
+```sh
+cargo xtask backup-seal <dir> <file.embackup>     # a backup directory to an encrypted file
+cargo xtask backup-open <file.embackup> <dir>     # an encrypted file to a directory `restore` reads
+```
+
+The passphrase has at least 10 characters (Unicode code points, after NFC normalisation) and is
+typed twice to seal, once to open; `--passphrase-stdin` reads one line of standard input instead.
+The key is Argon2id (64 MiB, 3 passes, 1 lane) of the passphrase, the file is AES-256-GCM, and
+every seal uses a fresh salt and IV. Neither command overwrites a file or writes into a
+non-empty directory; the files they write are mode 0600. A wrong passphrase and a changed file
+give the same message, and nothing is written. The backup holds private keys: keep the
+passphrase apart from the file. Test vectors: `em-backup/vectors/`.
+
 ## ESP32-S3 backup, restore and recover
 
 ```text
@@ -858,6 +875,7 @@ write goes on. Do not look for a way around a refusal; get the right file instea
 | `E_ESP_TABLE` | The partition table of a merged image is invalid, or its app slot holds no ESP32-S3 app |
 | `E_ESP_IMAGE_CORRUPT` | An ESP image whose segments, checksum or SHA-256 do not fit: a cut-off download or a damaged file |
 | `E_ESP_APP_HEADER` | An ESP image that is neither a merged image nor an app |
+| `E_ESP_SECURE_BOOT` | The app of a merged image carries a secure-boot signature block. EmberMesh's releases are not signed, so the layout of the web flasher refuses it instead of cutting the signature off |
 | `E_ESP_NODE_TABLE` | An app `.bin`, but the node's partition table is missing, invalid or EmberMesh's own, so there is no slot for it. Use the `-merged.bin` |
 | `E_ESP_APP_SLOT_SIZE` | The app is larger than its slot |
 | `E_UF2_MALFORMED` | A bad UF2 file (magic, block size, alignment, numbering or duplicate blocks) |

@@ -15,6 +15,7 @@ mod nrf52;
 mod nrf54;
 mod probe;
 pub(crate) mod safety;
+pub mod sealed;
 
 use std::path::Path;
 

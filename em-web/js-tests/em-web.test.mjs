@@ -455,6 +455,24 @@ function backupFiles(board = "xiao-nrf52840") {
   };
 }
 
+test("parseManifestSig: 128 lowercase hex and at most one newline, else E_SIG", () => {
+  const hex = "0123456789abcdef".repeat(8);
+  assert.deepEqual(Buffer.from(em.parseManifestSig(hex)), Buffer.from(hex, "hex"));
+  assert.deepEqual(Buffer.from(em.parseManifestSig(hex + "\n")), Buffer.from(hex, "hex"));
+  for (const bad of [hex + "\n\n", hex + "\r\n", " " + hex, hex.toUpperCase(), hex.slice(1), hex + "0", hex.slice(1) + "g", "é".repeat(64), "", "\n"]) {
+    throwsCode(() => em.parseManifestSig(bad), "E_SIG");
+  }
+});
+
+test("unpackArchive leaves the caller's tar alone (its copy is wiped, not the original)", () => {
+  const tar = em.packArchive("xiao-nrf52840", backupFiles());
+  const before = Buffer.from(tar);
+  em.unpackArchive("xiao-nrf52840", tar);
+  assert.deepEqual(Buffer.from(tar), before);
+  assert.ok(Buffer.from(em.unpackArchive("xiao-nrf52840", tar).files["lfs.bin"]).length > 0);
+  throwsCode(() => em.unpackArchive("xiao-nrf52840", tar.subarray(0, 700)), "E_TAR");
+});
+
 test("boardText, packArchive, unpackArchive round trip", () => {
   assert.equal(
     em.boardText("xiao-nrf52840", "a\nb", "0123456789ABCDEF"),

@@ -138,6 +138,35 @@ fn a_release_has_its_layout_padded_or_not() {
 }
 
 #[test]
+fn a_secure_boot_signed_app_is_refused_not_truncated() {
+    let xiao = b("xiaos3");
+    let plain = xiao_merged();
+    let end = 0x10000 + APP_LEN;
+    // The v2 block at the 4 KiB boundary after the image, and right at its end.
+    for at in [end.next_multiple_of(0x1000), end] {
+        let mut img = padded(plain.clone(), 0x10000 + 0x4000, 0xFF);
+        img[at..at + 4].copy_from_slice(&[0xE7, 2, 0, 0]);
+        assert_eq!(
+            esp_release_layout(xiao, &img),
+            Err(Code::EspSecureBoot),
+            "{at:#x}"
+        );
+        assert_eq!(Code::EspSecureBoot.as_str(), "E_ESP_SECURE_BOOT");
+    }
+    // Other bytes after the image are padding, not a signature.
+    for junk in [
+        [0xE7, 1, 0, 0],
+        [0xE7, 2, 1, 0],
+        [0xE6, 2, 0, 0],
+        [0, 0, 0, 0],
+    ] {
+        let mut img = padded(plain.clone(), 0x10000 + 0x4000, 0xFF);
+        img[end.next_multiple_of(0x1000)..][..4].copy_from_slice(&junk);
+        assert_eq!(esp_release_layout(xiao, &img), Ok(want_xiao()), "{junk:?}");
+    }
+}
+
+#[test]
 fn the_rak3112_release_has_its_layout() {
     let img = merged(&rak_rows(), 4, 0x10000, APP_LEN);
     let want = EspReleaseLayout {

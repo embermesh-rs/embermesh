@@ -9,62 +9,31 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey};
+use em_manifest::{VerifyError, from_hex_lower, message, parse_sig};
 
 use crate::ota::{KeySource, load_key, to_hex};
 use crate::{Error, Result};
 
-/// Prefix of every signed message; a manifest signature cannot be replayed as anything else.
-pub const DOMAIN: &[u8] = b"EMBERMESH-MANIFEST-1\0";
 /// The largest manifest read.
-const MANIFEST_MAX: u64 = 16 * 1024 * 1024;
+const MANIFEST_MAX: u64 = em_manifest::MAX_MANIFEST as u64;
 
 /// The signature of `manifest` under `seed`.
-pub fn sign_bytes(seed: &[u8; 32], manifest: &[u8]) -> [u8; 64] {
-    let mut msg = Vec::with_capacity(DOMAIN.len() + manifest.len());
-    msg.extend_from_slice(DOMAIN);
-    msg.extend_from_slice(manifest);
-    SigningKey::from_bytes(seed).sign(&msg).to_bytes()
+pub fn sign_bytes(seed: &[u8; 32], manifest: &[u8]) -> Result<[u8; 64]> {
+    let msg = message(manifest).map_err(|_| Error::from("out of memory"))?;
+    Ok(SigningKey::from_bytes(seed).sign(&msg).to_bytes())
 }
 
-/// Checks `sig` over `manifest` against the 32-byte public key `pubkey`.
+/// Checks `sig` over `manifest` against the 32-byte public key `pubkey` (the check `em-web`
+/// runs in the browser: both call [`em_manifest::verify`]).
 ///
 /// # Errors
 ///
 /// The key is not a usable (non-weak) Ed25519 key, or the signature does not match.
 pub fn verify_bytes(pubkey: &[u8; 32], manifest: &[u8], sig: &[u8; 64]) -> Result<()> {
-    let key = VerifyingKey::from_bytes(pubkey)
-        .ok()
-        .filter(|k| !k.is_weak())
-        .ok_or("the public key is not a valid Ed25519 key")?;
-    let mut msg = Vec::with_capacity(DOMAIN.len() + manifest.len());
-    msg.extend_from_slice(DOMAIN);
-    msg.extend_from_slice(manifest);
-    key.verify_strict(&msg, &Signature::from_bytes(sig))
-        .map_err(|_| Error::from("the manifest signature does not match"))
-}
-
-fn from_hex<const N: usize>(text: &[u8]) -> Option<[u8; N]> {
-    if text.len() != 2 * N {
-        return None;
-    }
-    let nib = |c: u8| match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        _ => None,
-    };
-    let mut out = [0u8; N];
-    for (b, pair) in out.iter_mut().zip(text.as_chunks::<2>().0) {
-        *b = (nib(pair[0])? << 4) | nib(pair[1])?;
-    }
-    Some(out)
-}
-
-/// The contents of a `.sig` file: exactly 128 lowercase hex digits and at most one final newline.
-fn parse_sig(text: &[u8]) -> Result<[u8; 64]> {
-    let digits = text.strip_suffix(b"\n").unwrap_or(text);
-    from_hex::<64>(digits).ok_or_else(|| {
-        Error::from("the .sig file is not 128 lowercase hex digits and an optional newline")
+    em_manifest::verify(pubkey, manifest, sig).map_err(|e| match e {
+        VerifyError::BadKey => Error::from("the public key is not a valid Ed25519 key"),
+        e => Error::from(e.to_string()),
     })
 }
 
@@ -98,7 +67,7 @@ fn sig_path(file: &Path) -> PathBuf {
 pub fn sign_file(file: &Path, key: &KeySource) -> Result<PathBuf> {
     let seed = load_key(key)?;
     let manifest = read_limited(file, MANIFEST_MAX)?;
-    let sig = sign_bytes(&seed, &manifest);
+    let sig = sign_bytes(&seed, &manifest)?;
     let out = sig_path(file);
     fs::write(&out, format!("{}\n", to_hex(&sig)))
         .map_err(|e| Error::from(format!("{}: {e}", out.display())))?;
@@ -111,10 +80,11 @@ pub fn sign_file(file: &Path, key: &KeySource) -> Result<PathBuf> {
 ///
 /// The key or the `.sig` is malformed, a file cannot be read, or the signature does not match.
 pub fn verify_file(pubkey_hex: &str, file: &Path) -> Result<()> {
-    let pubkey = from_hex::<32>(pubkey_hex.trim().to_ascii_lowercase().as_bytes())
+    let pubkey = from_hex_lower::<32>(pubkey_hex.trim().to_ascii_lowercase().as_bytes())
         .ok_or("the public key is not 64 hex digits")?;
     let manifest = read_limited(file, MANIFEST_MAX)?;
-    let sig = parse_sig(&read_limited(&sig_path(file), 1024)?)?;
+    let sig = parse_sig(&read_limited(&sig_path(file), 1024)?)
+        .map_err(|e| Error::from(format!("the .sig file: {e}")))?;
     verify_bytes(&pubkey, &manifest, &sig)
 }
 
@@ -141,7 +111,7 @@ mod tests {
 
     #[test]
     fn round_trip_and_tamper() {
-        let sig = sign_bytes(&SEED, MANIFEST);
+        let sig = sign_bytes(&SEED, MANIFEST).unwrap();
         verify_bytes(&public(), MANIFEST, &sig).unwrap();
         for i in 0..MANIFEST.len() {
             let mut m = MANIFEST.to_vec();
@@ -175,7 +145,7 @@ mod tests {
 
     #[test]
     fn sig_file_format() {
-        let sig = sign_bytes(&SEED, MANIFEST);
+        let sig = sign_bytes(&SEED, MANIFEST).unwrap();
         let text = format!("{}\n", to_hex(&sig));
         assert_eq!(text.len(), 129);
         assert_eq!(parse_sig(text.as_bytes()).unwrap(), sig);
@@ -190,6 +160,36 @@ mod tests {
         ] {
             assert!(parse_sig(bad.as_bytes()).is_err(), "{bad:?}");
         }
+    }
+
+    /// What xtask signs, the browser's path (`em-web`) accepts: the same `.sig` text, the same
+    /// domain, and a tampered manifest or `.sig` fails there too.
+    #[test]
+    fn em_web_verifies_what_xtask_signs() {
+        let sig = sign_bytes(&SEED, MANIFEST).unwrap();
+        let text = format!("{}\n", to_hex(&sig));
+        let parsed = em_web::parse_manifest_sig(&text).unwrap();
+        assert_eq!(parsed, sig);
+        assert!(em_web::verify_manifest(&public(), MANIFEST, &parsed).unwrap());
+        let mut t = MANIFEST.to_vec();
+        t[2] ^= 1;
+        assert!(!em_web::verify_manifest(&public(), &t, &parsed).unwrap());
+        assert!(!em_web::verify_manifest(&[7; 32], MANIFEST, &parsed).unwrap());
+        // The same strictness on the text.
+        for bad in [
+            text.to_uppercase(),
+            format!("{text}\n"),
+            text.replace('\n', "\r\n"),
+        ] {
+            assert_eq!(
+                em_web::parse_manifest_sig(&bad).unwrap_err().code,
+                "E_SIG",
+                "{bad:?}"
+            );
+            assert!(parse_sig(bad.as_bytes()).is_err());
+        }
+        // And the other way: what em-web would accept is what verify_bytes accepts.
+        assert!(verify_bytes(&public(), MANIFEST, &sig).is_ok());
     }
 
     #[test]
@@ -224,7 +224,7 @@ mod tests {
         ] {
             fs::write(&sigfile, &bad).unwrap();
             let e = verify_file(&pk, &m).unwrap_err().to_string();
-            assert!(e.contains(".sig file"), "{bad:?}: {e}");
+            assert!(e.contains(".sig"), "{bad:?}: {e}");
         }
         fs::write(&sigfile, good.trim_end()).unwrap();
         verify_file(&pk, &m).unwrap();

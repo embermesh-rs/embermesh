@@ -414,9 +414,15 @@ pub struct EspReleaseLayout {
 /// [`TableKind::Ours`] for the board ([`Code::EspTable`]), the bootloader and the app verify
 /// ([`Code::EspImageCorrupt`]) and the table has an `ota_0` and an `otadata` row. Other refusals:
 /// [`Code::WrongChip`] (the board is not an ESP32-S3), [`Code::Empty`], [`Code::TooBig`] (longer
-/// than the flash), [`Code::EspAppHeader`] (no app at `ota_0`, or a cut-off header) and
-/// [`Code::EspChipId`]. The result does not depend on trailing bytes after the app (padding, so
+/// than the flash), [`Code::EspAppHeader`] (no app at `ota_0`, or a cut-off header),
+/// [`Code::EspChipId`] and [`Code::EspSecureBoot`] (the app carries a secure-boot signature
+/// block). The result does not depend on trailing bytes after the app (padding, so
 /// a merged file of the flash size and a trimmed one give the same layout). Never panics.
+///
+/// The app extent ends where [`verify_image`] says the image ends (after the appended SHA-256),
+/// so a secure-boot-signed app, whose signature sector follows the image, would be cut short and
+/// fail to boot. EmberMesh's releases are not signed; an image that carries a signature block
+/// (a secure-boot v2 block: `0xE7`, version 2 or 3, two zero bytes, at the image end or the next 4 KiB boundary) is refused rather than truncated.
 pub fn esp_release_layout(board: &BoardSpec, merged: &[u8]) -> Result<EspReleaseLayout, Code> {
     if board.chip != Chip::Esp32s3 {
         return Err(Code::WrongChip);
@@ -461,6 +467,9 @@ pub fn esp_release_layout(board: &BoardSpec, merged: &[u8]) -> Result<EspRelease
         .get(..app.len().min(idx(slot.len).unwrap_or(0)))
         .unwrap_or(&[]);
     let app_len = verify_image(in_slot).map_err(|_| Code::EspImageCorrupt)?;
+    if has_signature_block(in_slot, app_len) {
+        return Err(Code::EspSecureBoot);
+    }
     let app_len = u32::try_from(app_len).map_err(|_| Code::EspImageCorrupt)?;
     Ok(EspReleaseLayout {
         boot: Region::new(0, ROWS_FROM),
@@ -468,6 +477,25 @@ pub fn esp_release_layout(board: &BoardSpec, merged: &[u8]) -> Result<EspRelease
         app_in_merged: Region::new(slot.addr, app_len),
         otadata,
     })
+}
+
+/// First byte of a secure-boot v2 signature block.
+const SIG_BLOCK_MAGIC: u8 = 0xE7;
+/// Secure-boot v2 signature blocks sit at the next 4 KiB boundary after the image.
+const SIG_BLOCK_ALIGN: usize = 0x1000;
+
+/// Whether the bytes after the image (it ends at `image_len` in `img`) start a secure-boot v2
+/// signature block: the magic `0xE7`, a version of 2 or 3 and two zero bytes, either right at the
+/// end of the image or at the next 4 KiB boundary, where the ESP-IDF signing tool puts it. Padding
+/// of a merged file is `0xFF` or `0x00`, never this. Best effort: it recognises the v2 block,
+/// which is what the ESP32-S3 uses.
+fn has_signature_block(img: &[u8], image_len: usize) -> bool {
+    [image_len, image_len.next_multiple_of(SIG_BLOCK_ALIGN)]
+        .iter()
+        .any(|at| {
+            img.get(*at..at.saturating_add(4))
+                .is_some_and(|b| matches!(b, [SIG_BLOCK_MAGIC, 2 | 3, 0, 0]))
+        })
 }
 
 /// The slot the bootloader starts when `otadata` is blank: `factory`, else `ota_0`.
@@ -487,7 +515,6 @@ fn otadata_row(rows: &[Row<'_>]) -> Option<Region> {
         .map(|r| r.region)
 }
 
-/// Whether a `bonds` or `lfs` row sits exactly at one of the board's data windows.
 /// Whether the table looks like one of EmberMesh's, wherever its windows are (an older or the
 /// other board's layout counts too): a row labelled `bonds` or `lfs`, or a data `undefined` row
 /// directly below a data `littlefs` row, the shape of EmberMesh's bond store and `/lfs`. Either

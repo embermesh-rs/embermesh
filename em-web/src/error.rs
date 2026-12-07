@@ -28,6 +28,13 @@ impl WebError {
         WebError::new("E_INPUT", message)
     }
 
+    /// A buffer that could not be allocated (`E_NO_MEMORY`). Throwing beats a wasm trap: the
+    /// module is built with `panic=abort`, so an allocation failure in `Vec` growth would kill
+    /// the instance.
+    pub fn no_memory() -> WebError {
+        WebError::new("E_NO_MEMORY", "out of memory")
+    }
+
     /// A board name that is not a canonical board name (`E_BOARD_UNKNOWN`).
     pub fn board(name: &str) -> WebError {
         // The name is the caller's own string, but keep control characters out of the message.

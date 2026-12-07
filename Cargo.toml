@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["embermesh", "em-radio", "em-app", "em-host", "em-conformance", "em-maint", "em-flashrules", "em-backup", "em-web", "xtask"]
+members = ["embermesh", "em-radio", "em-app", "em-host", "em-conformance", "em-maint", "em-flashrules", "em-backup", "em-web", "em-manifest", "xtask"]
 # fw-nrf and fw-esp are separate firmware workspaces (different targets and,
 # for fw-esp, a different toolchain), so they are not members here.
 exclude = ["fw-nrf", "fw-esp"]
@@ -28,3 +28,9 @@ missing_docs = "warn"
 
 [workspace.lints.clippy]
 all = "warn"
+
+# The tests of `cargo xtask backup-seal` run Argon2id with 64 MiB; unoptimised it takes seconds.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

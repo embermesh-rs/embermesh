@@ -10,5 +10,8 @@ rust-version.workspace = true
 # The INFO reply of the maint tool image, checked against a layout (`maint`). no_std, no dependencies.
 em-maint = { path = "../em-maint" }
 
+# Wipes the packed tar (it holds private keys) if `tar::pack` fails half way.
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
+
 [lints]
 workspace = true

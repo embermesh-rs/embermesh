@@ -29,6 +29,8 @@ pub enum ErrorKind {
     Envelope,
     /// The maint tool image's INFO reply does not fit the board.
     Maint,
+    /// A buffer could not be allocated (`E_NO_MEMORY`).
+    NoMemory,
 }
 
 impl ErrorKind {
@@ -46,6 +48,7 @@ impl ErrorKind {
             ErrorKind::Archive => "E_ARCHIVE",
             ErrorKind::Envelope => "E_ENVELOPE",
             ErrorKind::Maint => "E_MAINT",
+            ErrorKind::NoMemory => "E_NO_MEMORY",
         }
     }
 }

@@ -26,15 +26,18 @@ use em_flashrules::{
 };
 use em_maint::Receiver;
 use em_maint::args::Info;
-use js_sys::{Object, Reflect};
+use js_sys::{Object, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
+use zeroize::Zeroizing;
 
 mod error;
 mod js;
 mod rules;
 
 pub use error::WebError;
-use js::{array, bytes, get_bytes, get_number, get_string, number, obj, region, set, to_bytes};
+use js::{
+    array, bytes, get_bytes, get_number, get_string, number, obj, region, set, take_bytes, to_bytes,
+};
 use rules::{canonical_board, canonical_layout, uint};
 
 #[wasm_bindgen(typescript_custom_section)]
@@ -366,6 +369,14 @@ pub fn verify_manifest(
     rules::verify_manifest(pubkey, manifest, sig)
 }
 
+/// The 64 signature bytes in the text of a `.sig` file (what `cargo xtask sign-manifest`
+/// writes): exactly 128 lowercase hex digits and at most one final `\n`. Throws `E_SIG` on
+/// anything else.
+#[wasm_bindgen(js_name = parseManifestSig)]
+pub fn parse_manifest_sig(text: &str) -> Out<Vec<u8>> {
+    rules::parse_manifest_sig(text)
+}
+
 // ---- nRF52 bootloader drive ----
 
 /// Parses the text of `INFO_UF2.TXT`.
@@ -597,12 +608,14 @@ pub fn board_text(
 }
 
 /// Packs a backup: `files` maps file names (`board.txt` and the board's files) to bytes. Adds
-/// `.crc`, and checks names, sizes and `board.txt`.
+/// `.crc`, and checks names, sizes and `board.txt`. The copies of the files and the tar held in
+/// this module's memory are zeroed before they are freed; a buffer that cannot be allocated
+/// throws `E_NO_MEMORY`.
 #[wasm_bindgen(js_name = packArchive)]
 pub fn pack_archive_js(
     board: &str,
     #[wasm_bindgen(unchecked_param_type = "Record<string, Uint8Array>")] files: &JsValue,
-) -> Out<Vec<u8>> {
+) -> Out<Uint8Array> {
     let layout = canonical_layout(board)?;
     if !files.is_object() {
         return Err(WebError::input("files must be an object"));
@@ -612,7 +625,10 @@ pub fn pack_archive_js(
     if keys.length() > em_backup::tar::MAX_ENTRIES as u32 {
         return Err(WebError::input("too many files"));
     }
-    let mut owned: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut owned: Vec<(String, Zeroizing<Vec<u8>>)> = Vec::new();
+    owned
+        .try_reserve_exact(keys.length() as usize)
+        .map_err(|_| WebError::no_memory())?;
     for k in keys.iter() {
         let name = k
             .as_string()
@@ -624,17 +640,21 @@ pub fn pack_archive_js(
         .iter()
         .map(|(n, d)| (n.as_str(), d.as_slice()))
         .collect();
-    Ok(pack_archive(layout, &refs)?)
+    let tar = Zeroizing::new(pack_archive(layout, &refs)?);
+    Ok(take_bytes(tar))
 }
 
-/// Reads and checks a backup archive (a ustar tar) for the board.
+/// Reads and checks a backup archive (a ustar tar) for the board. The tar is taken by value
+/// and zeroed before it is freed, so the files (private keys) do not stay in this module's
+/// memory.
 #[wasm_bindgen(js_name = unpackArchive, unchecked_return_type = "{ meta: BackupMeta; files: Record<string, Uint8Array> }")]
 pub fn unpack_archive_js(
     board: &str,
-    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] tar: &[u8],
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] tar: Vec<u8>,
 ) -> Out<JsValue> {
+    let tar = Zeroizing::new(tar);
     let layout = canonical_layout(board)?;
-    let u = unpack_archive(layout, tar)?;
+    let u = unpack_archive(layout, &tar)?;
     let meta = obj();
     set(&meta, "board", u.meta.board.as_str());
     set(&meta, "chip", u.meta.chip.as_str());
@@ -682,9 +702,11 @@ pub fn envelope_header_js(
     }
     let max = u64::from(u32::MAX);
     let salt: [u8; 16] = get_bytes(p, "salt")?
+        .as_slice()
         .try_into()
         .map_err(|_| WebError::input("salt must be 16 bytes"))?;
     let iv: [u8; 12] = get_bytes(p, "iv")?
+        .as_slice()
         .try_into()
         .map_err(|_| WebError::input("iv must be 12 bytes"))?;
     let params = EnvelopeParams {
