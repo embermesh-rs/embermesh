@@ -175,6 +175,33 @@ pub fn app_from_current_uf2(board: &str, current: &[u8]) -> Result<Vec<u8>> {
     Ok(uf2::app_from_current(current, base, limit, true)?.bytes)
 }
 
+/// The board's `bond.bin` out of the bootloader's `CURRENT.UF2`: exactly the bond store window
+/// of the layout, erased flash as 0xFF. The file must hold every block of the window, and takes
+/// the same rules as [`app_from_current_uf2`] (one family id per file, whichever it is).
+///
+/// # Errors
+///
+/// Not an nRF52840 board, [`ErrorKind::Uf2`] when the file is malformed or does not cover the
+/// window, or any other error of [`uf2::app_from_current`].
+pub fn bond_from_current_uf2(board: &str, current: &[u8]) -> Result<Vec<u8>> {
+    let l = layout(board)
+        .filter(|l| l.chip == NRF52840)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::Layout,
+                format!("{} is not an nRF52840 board", clean_name(board)),
+            )
+        })?;
+    let f = l
+        .file("bond.bin")
+        .ok_or_else(|| Error::new(ErrorKind::Layout, "the board has no bond.bin"))?;
+    let limit = f
+        .size
+        .and_then(|size| f.addr.checked_add(size))
+        .ok_or_else(|| Error::new(ErrorKind::Layout, "bond.bin has no fixed window"))?;
+    Ok(uf2::app_from_current(current, f.addr, limit, true)?.bytes)
+}
+
 /// What an app image is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppKind {
@@ -388,6 +415,60 @@ mod tests {
                 .to_string()
                 .contains("short")
         );
+    }
+
+    #[test]
+    fn bond_window_from_current_uf2() {
+        const BOND: u32 = 0xD_0000;
+        let list = |ranges: &[(u32, u32)]| -> Vec<(u32, [u8; PAYLOAD])> {
+            ranges
+                .iter()
+                .flat_map(|(lo, hi)| (*lo..*hi).step_by(PAYLOAD))
+                .map(|a| (a, [(a >> 8) as u8; PAYLOAD]))
+                .collect()
+        };
+        let blocks = |lo: u32, hi: u32, fam: u32| uf2::encode(&list(&[(lo, hi)]), fam);
+        // A stock bootloader's family id works; blocks around the window are dropped.
+        let cur = uf2::encode(
+            &list(&[(0x1000, 0x2000), (BOND - 0x1000, BOND + 0x4000 + 0x1000)]),
+            0x239a_0071,
+        );
+        let bond = bond_from_current_uf2("heltec-t1", &cur).unwrap();
+        assert_eq!(bond.len(), 0x4000);
+        assert_eq!(bond[0], (BOND >> 8) as u8);
+        assert_eq!(bond[PAYLOAD], ((BOND + 256) >> 8) as u8);
+        // Every nRF52840 board has the same window.
+        for b in ["xiao-nrf52840", "rak3401-1w", "lilygo-techo"] {
+            assert_eq!(bond_from_current_uf2(b, &cur).unwrap(), bond);
+        }
+        // Short, absent, mixed families, nothing, junk, wrong board.
+        let short = blocks(BOND, BOND + 0x4000 - 0x100, 1);
+        assert_eq!(
+            bond_from_current_uf2("heltec-t1", &short)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Uf2
+        );
+        let app_only = blocks(0x26000, BOND, 1);
+        assert_eq!(
+            bond_from_current_uf2("heltec-t1", &app_only)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Uf2
+        );
+        let mut mixed = blocks(BOND, BOND + 0x4000, 1);
+        // Change the family of the last block (offset 28 of the block).
+        let at = mixed.len() - 512 + 28;
+        mixed[at] ^= 1;
+        assert!(bond_from_current_uf2("heltec-t1", &mixed).is_err());
+        assert!(bond_from_current_uf2("heltec-t1", &[]).is_err());
+        assert!(bond_from_current_uf2("heltec-t1", b"junk").is_err());
+        for b in ["xiao-nrf54l15", "xiao-esp32s3", "nope"] {
+            assert_eq!(
+                bond_from_current_uf2(b, &cur).unwrap_err().kind(),
+                ErrorKind::Layout
+            );
+        }
     }
 
     #[test]

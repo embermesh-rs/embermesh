@@ -31,6 +31,20 @@ pub enum ErrorKind {
     Maint,
     /// A buffer could not be allocated (`E_NO_MEMORY`).
     NoMemory,
+    /// The pinned OTAFIX bootloader of the manifest is not usable (`E_OTAFIX_INPUT`).
+    OtafixInput,
+    /// The installed bootloader's Board-ID is not the pinned one's or a stock one it replaces
+    /// (`E_OTAFIX_BOARD`).
+    OtafixBoard,
+    /// The installed bootloader's version cannot be read and is not from a stock bootloader
+    /// (`E_OTAFIX_VERSION`).
+    OtafixVersion,
+    /// The installed bootloader is the pinned version or newer (`E_OTAFIX_NOT_NEWER`).
+    OtafixNotNewer,
+    /// The pinned SoftDevice does not fit the board's app base (`E_OTAFIX_SD`).
+    OtafixSd,
+    /// After the update the drive does not show the pinned bootloader (`E_OTAFIX_NOT_APPLIED`).
+    OtafixNotApplied,
 }
 
 impl ErrorKind {
@@ -49,6 +63,12 @@ impl ErrorKind {
             ErrorKind::Envelope => "E_ENVELOPE",
             ErrorKind::Maint => "E_MAINT",
             ErrorKind::NoMemory => "E_NO_MEMORY",
+            ErrorKind::OtafixInput => "E_OTAFIX_INPUT",
+            ErrorKind::OtafixBoard => "E_OTAFIX_BOARD",
+            ErrorKind::OtafixVersion => "E_OTAFIX_VERSION",
+            ErrorKind::OtafixNotNewer => "E_OTAFIX_NOT_NEWER",
+            ErrorKind::OtafixSd => "E_OTAFIX_SD",
+            ErrorKind::OtafixNotApplied => "E_OTAFIX_NOT_APPLIED",
         }
     }
 }
