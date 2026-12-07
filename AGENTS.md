@@ -8,7 +8,7 @@ not obvious.
 
 - Check out `ember-meshcore` beside this repo: `<workspace>/embermesh` and `<workspace>/ember-meshcore`.
   The crates depend on `../../ember-meshcore`. CI uses the ref in `.github/ember-meshcore-ref`.
-- Root workspace (stable Rust): `embermesh`, `em-radio`, `em-app`, `em-host`, `em-conformance`, `em-maint`, `em-flashrules`, `xtask`.
+- Root workspace (stable Rust): `embermesh`, `em-radio`, `em-app`, `em-host`, `em-conformance`, `em-maint`, `em-flashrules`, `em-backup`, `em-web`, `xtask`.
   `em-flashrules` (the rules for flashing foreign images) must stay `no_std` and do no I/O, so it
   can build for the web flasher (`wasm32-unknown-unknown`, built in CI).
 - `fw-nrf/` is a separate workspace on the nightly pinned in `fw-nrf/rust-toolchain.toml`. Run

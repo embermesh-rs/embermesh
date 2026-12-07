@@ -12,14 +12,12 @@ use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use em_maint::args::{FLAG_WRITE_DISABLED, Info, ReadArgs, ShaArgs, WriteArgs};
+use em_maint::args::{Info, ReadArgs, ShaArgs, WriteArgs};
 use em_maint::frame::encode_request;
-use em_maint::{
-    Cmd, DecodeError, MAX_DATA, MAX_FRAME, PROTOCOL_VERSION, Receiver, Region, SECTOR_LEN, Status,
-};
+use em_maint::{Cmd, DecodeError, MAX_DATA, MAX_FRAME, Receiver, Region, SECTOR_LEN, Status};
 
 use crate::backup::hash::sha256_hex;
-use crate::backup::layout::{Layout, Space};
+use crate::backup::layout::Layout;
 use crate::flash::run_bounded;
 use crate::{Error, Result};
 
@@ -364,35 +362,12 @@ impl<L: Link> Client<L> {
     }
 }
 
-/// Removes control characters (and anything not printable ASCII) from a name the device sent, so
-/// it cannot reach the terminal.
-pub fn clean_name(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            if c.is_ascii_graphic() || c == ' ' {
-                c
-            } else {
-                '?'
-            }
-        })
-        .collect()
-}
-
-/// What INFO told, after it was checked.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Checked {
-    /// The board name, cleaned.
-    pub board: String,
-    /// Whether WRITE_SECTOR is refused (a short watchdog).
-    pub write_disabled: bool,
-    /// The running watchdog's timeout, 0 if none.
-    pub wdt_ms: u32,
-    /// Whether `/ext` is offered.
-    pub has_ext: bool,
-}
+pub use em_backup::drive::clean_name;
+pub use em_backup::maint::Checked;
 
 /// Checks an INFO reply against the host's layout of `serial`'s board. Nothing in INFO sizes
-/// anything: the regions on offer must equal the layout exactly.
+/// anything: the regions on offer must equal the layout exactly. The check itself is
+/// `em_backup::maint::check_info`, shared with the web flasher.
 ///
 /// # Errors
 ///
@@ -400,67 +375,8 @@ pub struct Checked {
 /// length differs from the layout, a region the layout does not have, or a missing `/ext` on a
 /// board that has one.
 pub fn check_info(info: &Info, layout: &Layout, serial: &str) -> Result<Checked> {
-    if info.protocol != PROTOCOL_VERSION {
-        return Err(Error::from(format!(
-            "the device speaks maint protocol {}, this tool speaks {PROTOCOL_VERSION}",
-            info.protocol
-        )));
-    }
-    let id = hex(&info.device_id).to_ascii_uppercase();
-    if !id.eq_ignore_ascii_case(serial) {
-        return Err(Error::from(format!(
-            "the maint image reports device id {id}, not {serial}; refusing"
-        )));
-    }
-    let board = clean_name(info.board());
-    let expect = [
-        (Region::Bond, "bond.bin"),
-        (Region::Lfs, "lfs.bin"),
-        (Region::Ext, "ext.bin"),
-    ];
-    let mut has_ext = false;
-    for (region, file) in expect {
-        let want = layout.file(file);
-        let got = info.region(region);
-        match (want, got) {
-            (Some(w), Some(g)) => {
-                let (base, len) = (w.addr, w.size.unwrap_or(0));
-                if (g.base, g.len) != (base, len) {
-                    return Err(Error::from(format!(
-                        "the device offers {region} at {:#x} (+{:#x}), {} expects {base:#x} (+{len:#x}); \
-                         refusing",
-                        g.base, g.len, layout.board
-                    )));
-                }
-                has_ext |= region == Region::Ext;
-            }
-            (Some(_), None) if region == Region::Ext => {
-                return Err(Error::from(format!(
-                    "{} has an external flash but the device does not offer it (its JEDEC id did \
-                     not match); refusing",
-                    layout.board
-                )));
-            }
-            (Some(_), None) => {
-                return Err(Error::from(format!("the device does not offer {region}")));
-            }
-            (None, Some(_)) => {
-                return Err(Error::from(format!(
-                    "the device offers {region}, which {} does not have: wrong maint image? refusing",
-                    layout.board
-                )));
-            }
-            (None, None) => {}
-        }
-    }
-    // Every file the layout reads from the board must map to a region above.
-    debug_assert!(layout.regions().all(|f| f.space != Space::Qspi || has_ext));
-    Ok(Checked {
-        board,
-        write_disabled: info.flags & FLAG_WRITE_DISABLED != 0,
-        wdt_ms: info.wdt_ms,
-        has_ext,
-    })
+    em_backup::maint::check_info(info, layout.board.name(), layout.files, Some(serial))
+        .map_err(|e| Error::from(e.message()))
 }
 
 /// The refusal for a device that will not write.
@@ -558,7 +474,7 @@ impl Link for SerialLink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use em_maint::args::RegionInfo;
+    use em_maint::args::{FLAG_WRITE_DISABLED, RegionInfo};
 
     use crate::backup::layout::layout;
     use crate::table::Board;

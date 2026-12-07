@@ -1,0 +1,595 @@
+// Exercises every export of the built em-web package (em-web/pkg), with a hostile input per
+// parser. Run: .github/scripts/build-em-web.sh && node --test em-web/js-tests/
+import assert from "node:assert/strict";
+import {
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  randomBytes,
+  sign,
+} from "node:crypto";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { crc32 } from "node:zlib";
+
+import * as em from "../pkg/em_web.js";
+
+em.initSync({ module: readFileSync(new URL("../pkg/em_web_bg.wasm", import.meta.url)) });
+
+const sha256 = (b) => createHash("sha256").update(b).digest();
+const cat = (...parts) => Buffer.concat(parts.map((p) => Buffer.from(p)));
+const u8 = (b) => new Uint8Array(b);
+
+/** Asserts that `fn` throws an EmError (an Error with a `code`) whose code is `code`. */
+function throwsCode(fn, code, why = "") {
+  assert.throws(fn, (e) => {
+    assert.ok(e instanceof Error, `${why}: not an Error: ${e}`);
+    assert.equal(typeof e.code, "string");
+    assert.equal(typeof e.message, "string");
+    assert.equal(e.code, code, `${why}: ${e.code} ${e.message}`);
+    return true;
+  });
+}
+
+/** Asserts that `fn` throws an EmError with any `E_*` code. */
+function throwsEm(fn, why = "") {
+  assert.throws(fn, (e) => {
+    assert.ok(e instanceof Error, `${why}: not an Error: ${e}`);
+    assert.match(e.code, /^E_[A-Z0-9_]+$/, `${why}: ${e.code} ${e.message}`);
+    return true;
+  });
+}
+
+// ---- Ed25519 keys from a seed, for the signature tests ----
+function keyPair(seedByte) {
+  const seed = Buffer.alloc(32, seedByte);
+  const pkcs8 = cat([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20], seed);
+  const priv = createPrivateKey({ key: pkcs8, format: "der", type: "pkcs8" });
+  const spki = createPublicKey(priv).export({ format: "der", type: "spki" });
+  return { priv, pub: u8(spki.subarray(spki.length - 32)) };
+}
+
+// ---- boards ----
+test("boards: the eight boards with their windows and backup files", () => {
+  const list = em.boards();
+  assert.equal(list.length, 8);
+  const xiao = list.find((b) => b.name === "xiao-nrf52840");
+  assert.equal(xiao.alias, "xiao");
+  assert.equal(xiao.chip, "nRF52840");
+  assert.deepEqual(xiao.app, { addr: 0x27000, len: 0xd0000 - 0x27000 });
+  assert.deepEqual(xiao.data, [
+    { addr: 0xd0000, len: 0x4000 },
+    { addr: 0xd4000, len: 0x20000 },
+  ]);
+  assert.deepEqual(xiao.ext, { addr: 0, len: 0x200000 });
+  assert.deepEqual(
+    xiao.backupFiles.map((f) => [f.name, f.space]),
+    [
+      ["lfs.bin", "flash"],
+      ["bond.bin", "flash"],
+      ["app.bin", "flash"],
+      ["ext.bin", "qspi"],
+    ],
+  );
+  assert.equal(list.find((b) => b.name === "heltec-t1").ext, null);
+  const s3 = list.find((b) => b.name === "xiao-esp32s3");
+  assert.equal(s3.chip, "ESP32-S3");
+  assert.equal(s3.backupFiles.find((f) => f.name === "full.bin").space, "esp-flash");
+  assert.equal(list.find((b) => b.name === "xiao-nrf54l15").backupFiles[0].space, "rram");
+});
+
+test("errors are Errors with a code; boards are canonical names only", () => {
+  throwsCode(() => em.classifyApp("xiao", new Uint8Array(1)), "E_BOARD_UNKNOWN");
+  throwsCode(() => em.checkForeign("nope", new Uint8Array(1)), "E_BOARD_UNKNOWN");
+  throwsCode(() => em.boardText("", "x", null), "E_BOARD_UNKNOWN");
+});
+
+// ---- ESP32-S3 images, built here ----
+function espImage(chip = 9, descriptor = true) {
+  // header(24) + one segment (8 + 16 data) + padding + checksum, no appended hash.
+  const data = Buffer.alloc(16);
+  if (descriptor) data.writeUInt32LE(0xabcd5432, 0); // the app descriptor magic, at 0x20
+  const img = Buffer.alloc(24);
+  img[0] = 0xe9;
+  img[1] = 1;
+  img.writeUInt16LE(chip, 12);
+  const seg = Buffer.alloc(8);
+  seg.writeUInt32LE(0x42000000, 0);
+  seg.writeUInt32LE(data.length, 4);
+  let body = cat(img, seg, data);
+  let sum = 0xef;
+  for (const b of data) sum ^= b;
+  while (body.length % 16 !== 15) body = cat(body, [0]);
+  return cat(body, [sum]);
+}
+function row(ty, sub, addr, len, label) {
+  const e = Buffer.alloc(32);
+  e[0] = 0xaa;
+  e[1] = 0x50;
+  e[2] = ty;
+  e[3] = sub;
+  e.writeUInt32LE(addr, 4);
+  e.writeUInt32LE(len, 8);
+  e.write(label, 12, "latin1");
+  return e;
+}
+function espTable(good = true) {
+  const t = Buffer.alloc(0x1000, 0xff);
+  const rows = [
+    row(1, 0x00, 0xd000, 0x2000, "otadata"),
+    row(0, 0x10, 0x10000, 0x100000, "ota_0"),
+    row(1, 0x06, good ? 0x39c000 : 0x39d000, 0x4000, "bonds"),
+    row(1, 0x83, 0x3a0000, 0x60000, "lfs"),
+  ];
+  rows.forEach((r, i) => r.copy(t, i * 32));
+  return t;
+}
+function merged(good = true) {
+  const m = Buffer.alloc(0x10000 + 0x100, 0xff);
+  espImage(9, false).copy(m, 0); // the bootloader: no app descriptor
+  espTable(good).copy(m, 0x8000);
+  const app = espImage();
+  app.copy(m, 0x10000);
+  return { m, appLen: app.length };
+}
+
+test("espTableKind: ours, blank, foreign, hostile", () => {
+  assert.deepEqual(em.espTableKind("xiao-esp32s3", espTable()), { kind: "ours" });
+  assert.deepEqual(em.espTableKind("xiao-esp32s3", new Uint8Array(0x1000).fill(0xff)), { kind: "blank" });
+  assert.equal(em.espTableKind("xiao-esp32s3", espTable(false)).kind, "foreign");
+  assert.equal(em.espTableKind("xiao-esp32s3", randomBytes(0x1000)).kind, "foreign");
+  assert.equal(em.espTableKind("xiao-esp32s3", new Uint8Array(0)).kind, "foreign");
+  assert.equal(em.espTableKind("xiao-nrf52840", espTable()).kind, "foreign");
+});
+
+test("espReleaseLayout: a merged EmberMesh image, and refusals", () => {
+  const { m, appLen } = merged();
+  const l = em.espReleaseLayout("xiao-esp32s3", m);
+  assert.deepEqual(l.boot, { addr: 0, len: 0x9000 });
+  assert.deepEqual(l.appSlot, { addr: 0x10000, len: 0x100000 });
+  assert.deepEqual(l.appInMerged, { addr: 0x10000, len: appLen });
+  assert.deepEqual(l.otadata, { addr: 0xd000, len: 0x2000 });
+  throwsCode(() => em.espReleaseLayout("xiao-esp32s3", new Uint8Array(0)), "E_EMPTY");
+  throwsCode(() => em.espReleaseLayout("xiao-esp32s3", randomBytes(0x20000)), "E_ESP_APP_HEADER");
+  throwsCode(() => em.espReleaseLayout("xiao-esp32s3", merged(false).m), "E_ESP_TABLE");
+  throwsCode(() => em.espReleaseLayout("xiao-esp32s3", m.subarray(0, 0x8800)), "E_ESP_TABLE");
+  const cut = Buffer.from(m);
+  cut[0x10000 + 40] ^= 1; // a data byte of the app: the checksum fails
+  throwsCode(() => em.espReleaseLayout("xiao-esp32s3", cut), "E_ESP_IMAGE_CORRUPT");
+  throwsCode(() => em.espReleaseLayout("xiao-nrf52840", m), "E_WRONG_CHIP");
+});
+
+test("checkForeign: a verdict, refusals, hostile input", () => {
+  const v = em.checkForeign("xiao-esp32s3", merged().m, undefined);
+  assert.equal(v.format, "EspMerged");
+  assert.equal(Array.isArray(v.warnings), true);
+  assert.ok(v.warnings.every((w) => /^W_/.test(w.code) && typeof w.detail === "string"));
+  // An ESP app image alone wants the node's table.
+  const app = em.checkForeign("xiao-esp32s3", espImage());
+  assert.equal(typeof v.needsNodeTable, "boolean");
+  assert.ok(app.format === "EspApp" || app.refusals.length > 0);
+  const withTable = em.checkForeign("xiao-esp32s3", espImage(), espTable());
+  assert.ok(Array.isArray(withTable.confirm));
+  // Hostile: empty, garbage, truncated, wrong family.
+  assert.equal(em.checkForeign("xiao-nrf52840", new Uint8Array(0)).refusals[0].code, "E_EMPTY");
+  const g = em.checkForeign("xiao-nrf52840", randomBytes(5000));
+  assert.equal(g.plan, null);
+  assert.ok(g.refusals.length > 0 && g.refusals.every((r) => /^E_/.test(r.code)));
+  assert.equal(em.checkForeign("xiao-nrf52840", new Uint8Array([0xe9])).plan, null);
+  assert.equal(em.checkForeign("xiao-nrf54l15", new TextEncoder().encode(":00000001FF\n")).format, "IntelHex");
+  for (const bad of [new Uint8Array(512).fill(0x55), cat("UF2\n", randomBytes(508))]) {
+    assert.equal(em.checkForeign("heltec-t1", bad).plan, null);
+  }
+});
+
+// ---- OTA package and manifest ----
+function otaPackage(kp, { board = "xiao-esp32s3", role = "repeater", body } = {}) {
+  body ??= (() => {
+    const b = Buffer.alloc(64);
+    b[0] = 0xe9;
+    b.writeUInt16LE(9, 12);
+    return b;
+  })();
+  const h = Buffer.alloc(160);
+  h.write("EMBEROTA", 0, "latin1");
+  h.writeUInt16LE(1, 8);
+  h.write(board, 12, "latin1");
+  h.write(role, 28, "latin1");
+  h.write("1.19.0.2", 44, "latin1");
+  h.writeUInt32LE(body.length, 60);
+  sha256(body).copy(h, 64);
+  sign(null, h.subarray(0, 96), kp.priv).copy(h, 96);
+  return cat(h, body);
+}
+
+test("verifyOta: a signed package, and every refusal", () => {
+  const kp = keyPair(7);
+  const pkg = otaPackage(kp);
+  assert.deepEqual(em.verifyOta(pkg, "xiao-esp32s3", "repeater", kp.pub), {
+    board: "xiao-esp32s3",
+    role: "repeater",
+    version: "1.19.0.2",
+    bodyOffset: 160,
+    bodyLen: 64,
+  });
+  assert.equal(em.verifyOta(pkg, "xiao-esp32s3", "repeater-uplink", kp.pub).role, "repeater");
+  throwsCode(() => em.verifyOta(pkg, "xiao-esp32s3", "sensor", kp.pub), "E_OTA_ROLE");
+  throwsCode(() => em.verifyOta(pkg, "rak3112", "repeater", kp.pub), "E_OTA_BOARD");
+  throwsCode(() => em.verifyOta(pkg, "xiao-esp32s3", "repeater", keyPair(8).pub), "E_OTA_SIGNATURE");
+  throwsCode(() => em.verifyOta(pkg, "xiao-esp32s3", "repeater", kp.pub.subarray(1)), "E_INPUT");
+  throwsCode(() => em.verifyOta(pkg, "xiao-esp32s3", "bringup", kp.pub), "E_INPUT");
+  // Hostile packages.
+  throwsCode(() => em.verifyOta(new Uint8Array(0), "xiao-esp32s3", "repeater", kp.pub), "E_OTA_MAGIC");
+  throwsCode(() => em.verifyOta(pkg.subarray(0, 159), "xiao-esp32s3", "repeater", kp.pub), "E_OTA_MAGIC");
+  throwsCode(() => em.verifyOta(pkg.subarray(0, 200), "xiao-esp32s3", "repeater", kp.pub), "E_OTA_LENGTH");
+  throwsCode(() => em.verifyOta(randomBytes(4096), "xiao-esp32s3", "repeater", kp.pub), "E_OTA_MAGIC");
+  const flipped = Buffer.from(pkg);
+  flipped[flipped.length - 1] ^= 1;
+  throwsCode(() => em.verifyOta(flipped, "xiao-esp32s3", "repeater", kp.pub), "E_OTA_HASH");
+  const unsigned = Buffer.from(pkg);
+  unsigned[10] |= 1;
+  throwsCode(() => em.verifyOta(unsigned, "xiao-esp32s3", "repeater", kp.pub), "E_OTA_UNSIGNED");
+  const notApp = otaPackage(kp, { body: Buffer.alloc(64) });
+  throwsCode(() => em.verifyOta(notApp, "xiao-esp32s3", "repeater", kp.pub), "E_OTA_NOT_APP");
+  const text = Buffer.from(pkg);
+  text[12 + 13] = 0x01; // a control character in the board field
+  throwsEm(() => em.verifyOta(text, "xiao-esp32s3", "repeater", kp.pub));
+});
+
+test("verifyManifest: one key per call, domain separated, strict lengths", () => {
+  const kp = keyPair(3);
+  const manifest = new TextEncoder().encode('{"format":1}');
+  const sig = sign(null, cat("EMBERMESH-MANIFEST-1\0", manifest), kp.priv);
+  assert.equal(em.verifyManifest(kp.pub, manifest, u8(sig)), true);
+  assert.equal(em.verifyManifest(kp.pub, new TextEncoder().encode('{"format":2}'), u8(sig)), false);
+  assert.equal(em.verifyManifest(keyPair(4).pub, manifest, u8(sig)), false);
+  assert.equal(em.verifyManifest(kp.pub, manifest, u8(sign(null, manifest, kp.priv))), false);
+  assert.equal(em.verifyManifest(new Uint8Array(32), manifest, u8(sig)), false);
+  assert.equal(em.verifyManifest(new Uint8Array(32).fill(0xff), manifest, u8(sig)), false);
+  assert.equal(em.verifyManifest(kp.pub, new Uint8Array(0), randomBytes(64)), false);
+  throwsCode(() => em.verifyManifest(kp.pub, manifest, u8(sig).subarray(1)), "E_INPUT");
+  throwsCode(() => em.verifyManifest(kp.pub.subarray(1), manifest, u8(sig)), "E_INPUT");
+});
+
+// ---- nRF52 bootloader drive ----
+const INFO =
+  "UF2 Bootloader 0.6.1 lib/nrfx (v2.0.0) lib/tinyusb\nModel: Seeed XIAO nRF52840 Sense\nBoard-ID: Seeed_XIAO_nRF52840_Sense\nSoftDevice: S140 version 6.1.1\n";
+
+test("parseBootInfo and checkBootInfo", () => {
+  const i = em.parseBootInfo(INFO);
+  assert.deepEqual(i, {
+    version: "UF2 Bootloader 0.6.1",
+    model: "Seeed XIAO nRF52840 Sense",
+    boardId: "Seeed_XIAO_nRF52840_Sense",
+  });
+  assert.equal(em.checkBootInfo("xiao-nrf52840", i), "match");
+  assert.equal(em.checkBootInfo("lilygo-techo", { version: "v", model: "?", boardId: "Mystery" }), "unknown");
+  throwsCode(() => em.checkBootInfo("rak3401-1w", i), "E_BOOT_OTHER_BOARD");
+  // Hostile text: empty, not a bootloader, too long, control characters.
+  throwsCode(() => em.parseBootInfo(""), "E_BOOT_INFO");
+  throwsCode(() => em.parseBootInfo("hello\nworld\n"), "E_BOOT_INFO");
+  throwsCode(() => em.parseBootInfo("Model: x\n".repeat(20000)), "E_BOOT_INFO");
+  const ctl = em.parseBootInfo("UF2\nBoard-ID: a\u001b[2Jb\n\ud800");
+  assert.ok(!/[\u0000-\u001f]/.test(ctl.boardId));
+  // Hostile objects.
+  throwsCode(() => em.checkBootInfo("xiao-nrf52840", null), "E_INPUT");
+  throwsCode(() => em.checkBootInfo("xiao-nrf52840", { version: 1, model: "", boardId: "" }), "E_INPUT");
+  throwsCode(() => em.checkBootInfo("xiao-nrf52840", {}), "E_INPUT");
+  throwsCode(() => em.checkBootInfo("xiao", i), "E_BOARD_UNKNOWN");
+});
+
+function uf2(base, limit, fill = (n) => (n * 7) & 0xff) {
+  const blocks = (limit - base) / 256;
+  const out = Buffer.alloc(blocks * 512);
+  for (let n = 0; n < blocks; n++) {
+    const b = out.subarray(n * 512, (n + 1) * 512);
+    b.writeUInt32LE(0x0a324655, 0);
+    b.writeUInt32LE(0x9e5d5157, 4);
+    b.writeUInt32LE(0x2000, 8);
+    b.writeUInt32LE(base + n * 256, 12);
+    b.writeUInt32LE(256, 16);
+    b.writeUInt32LE(n, 20);
+    b.writeUInt32LE(blocks, 24);
+    b.writeUInt32LE(0xada52840, 28);
+    b.fill(fill(n), 32, 288);
+    b.writeUInt32LE(0x0ab16f30, 508);
+  }
+  return out;
+}
+
+test("appFromCurrentUf2 and classifyApp", () => {
+  const cur = uf2(0x27000, 0xd0000);
+  const app = em.appFromCurrentUf2("xiao-nrf52840", u8(cur));
+  assert.equal(app.length, 0xd0000 - 0x27000);
+  assert.equal(app[256], (1 * 7) & 0xff);
+  assert.equal(em.classifyApp("xiao-nrf52840", app), "foreign");
+  assert.equal(em.classifyApp("xiao-nrf52840", new Uint8Array(app.length).fill(0xff)), "blank");
+  throwsCode(() => em.classifyApp("xiao-nrf52840", app.subarray(1)), "E_SIZE");
+  throwsCode(() => em.classifyApp("xiao-esp32s3", app), "E_LAYOUT");
+  // Hostile UF2: empty, odd size, random, short (missing blocks), wrong magic, wrong board.
+  throwsCode(() => em.appFromCurrentUf2("xiao-nrf52840", new Uint8Array(0)), "E_UF2");
+  throwsCode(() => em.appFromCurrentUf2("xiao-nrf52840", cur.subarray(0, 511)), "E_UF2");
+  throwsCode(() => em.appFromCurrentUf2("xiao-nrf52840", randomBytes(512 * 4)), "E_UF2");
+  throwsCode(() => em.appFromCurrentUf2("xiao-nrf52840", u8(uf2(0x27000, 0x28000))), "E_UF2");
+  throwsCode(() => em.appFromCurrentUf2("heltec-t1", u8(uf2(0x27000, 0xd0000))), "E_UF2");
+  throwsCode(() => em.appFromCurrentUf2("xiao-nrf54l15", u8(cur)), "E_LAYOUT");
+  const big = new Uint8Array(9 * 1024 * 1024);
+  throwsCode(() => em.appFromCurrentUf2("xiao-nrf52840", big), "E_UF2");
+});
+
+// ---- maint ----
+function response(status, seq, payload) {
+  const head = Buffer.from([0x5a, status, seq, payload.length & 0xff, payload.length >> 8]);
+  const body = cat(head, payload);
+  const c = Buffer.alloc(4);
+  c.writeUInt32LE(crc32(body));
+  return cat(body, c);
+}
+
+test("maint: encode, args and the receiver", () => {
+  const f = em.maintEncode(1, 9, new Uint8Array(0));
+  assert.deepEqual([...f.subarray(0, 5)], [0xa5, 1, 9, 0, 0]);
+  assert.equal(f.length, 9);
+  assert.equal(Buffer.from(f).readUInt32LE(5), crc32(f.subarray(0, 5)));
+  assert.equal(em.maintReadArgs(2, 0x1000, 4096).length, 7);
+  assert.equal(em.maintShaArgs(3, 0, 0x200000).length, 9);
+  const sector = new Uint8Array(4096).fill(0xab);
+  const w = em.maintWriteArgs(2, 0x1000, sector);
+  assert.equal(w.length, 5 + 4096);
+  assert.equal(em.maintEncode(3, 0, w).length, 9 + w.length);
+  // Strict numbers and sizes.
+  for (const bad of [0, 6, 1.5, -1, NaN, Infinity, "1"]) throwsCode(() => em.maintEncode(bad, 0, new Uint8Array(0)), "E_INPUT", `cmd ${bad}`);
+  throwsCode(() => em.maintEncode(1, 256, new Uint8Array(0)), "E_INPUT");
+  throwsCode(() => em.maintEncode(1, 0, new Uint8Array(5000)), "E_INPUT");
+  throwsCode(() => em.maintReadArgs(2, 0, 4097), "E_INPUT");
+  throwsCode(() => em.maintReadArgs(4, 0, 1), "E_INPUT");
+  throwsCode(() => em.maintReadArgs(2, 2 ** 32, 1), "E_INPUT");
+  throwsCode(() => em.maintShaArgs(1, 4294967295, 2), "E_INPUT");
+  throwsCode(() => em.maintWriteArgs(2, 1, sector), "E_INPUT");
+  throwsCode(() => em.maintWriteArgs(2, 0, sector.subarray(1)), "E_INPUT");
+
+  const rx = new em.MaintReceiver();
+  assert.equal(rx.next(), null);
+  const r1 = response(0, 9, Buffer.from("hello"));
+  assert.equal(rx.push(r1.subarray(0, 4)), 4);
+  assert.equal(rx.next(), null);
+  assert.equal(rx.push(r1.subarray(4)), r1.length - 4);
+  const got = rx.next();
+  assert.deepEqual({ status: got.status, seq: got.seq, payload: Buffer.from(got.payload).toString() }, { status: 0, seq: 9, payload: "hello" });
+  assert.equal(rx.next(), null);
+  rx.clear();
+  // Hostile: a bad CRC throws and the receiver then drops input until the gap.
+  const bad = Buffer.from(r1);
+  bad[bad.length - 1] ^= 1;
+  rx.push(bad);
+  throwsCode(() => rx.next(), "E_MAINT_CRC");
+  assert.equal(rx.push(r1), r1.length);
+  assert.equal(rx.next(), null);
+  rx.gap();
+  rx.push(r1);
+  assert.equal(rx.next().seq, 9);
+  // A request magic, an oversize length, an unknown status, random bytes.
+  rx.clear();
+  rx.push(Uint8Array.of(0xa5, 1, 0, 0, 0));
+  throwsCode(() => rx.next(), "E_MAINT_MAGIC");
+  rx.clear();
+  rx.push(Uint8Array.of(0x5a, 0, 0, 0xff, 0xff));
+  throwsCode(() => rx.next(), "E_MAINT_OVERSIZE");
+  rx.clear();
+  rx.push(response(99, 1, Buffer.alloc(0)));
+  throwsCode(() => rx.next(), "E_MAINT_UNKNOWN");
+  for (let i = 0; i < 200; i++) {
+    rx.clear();
+    rx.push(randomBytes(1 + (i % 64) * 70));
+    try {
+      rx.next();
+    } catch (e) {
+      assert.match(e.code, /^E_MAINT_/);
+    }
+  }
+  // More than a frame at once: the rest is left for the caller.
+  rx.clear();
+  assert.equal(rx.push(new Uint8Array(100000)), 4110);
+  rx.free();
+});
+
+function infoPayload({ protocol = 1, flags = 0, id = [1, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef], wdt = 0, regions, name = "test board" }) {
+  const head = Buffer.alloc(18);
+  head[0] = protocol;
+  head[1] = flags;
+  Buffer.from(id).copy(head, 2);
+  head.writeUInt32LE(wdt, 13);
+  head[17] = regions.length;
+  const parts = [head];
+  for (const [r, base, len] of regions) {
+    const e = Buffer.alloc(9);
+    e[0] = r;
+    e.writeUInt32LE(base, 1);
+    e.writeUInt32LE(len, 5);
+    parts.push(e);
+  }
+  parts.push([name.length], Buffer.from(name));
+  return u8(cat(...parts));
+}
+
+test("maintCheckInfo: the INFO reply against the layout", () => {
+  const regions = [
+    [1, 0xd0000, 0x4000],
+    [2, 0xd4000, 0x20000],
+    [3, 0, 0x200000],
+  ];
+  const ok = em.maintCheckInfo("xiao-nrf52840", infoPayload({ regions, wdt: 100, flags: 2 }), "0123456789abcdef");
+  assert.deepEqual(ok, {
+    deviceId: "0123456789ABCDEF",
+    board: "test board",
+    files: [
+      { file: "bond.bin", region: 1, len: 0x4000 },
+      { file: "lfs.bin", region: 2, len: 0x20000 },
+      { file: "ext.bin", region: 3, len: 0x200000 },
+    ],
+    writeDisabled: true,
+    wdtMs: 100,
+  });
+  assert.equal(em.maintCheckInfo("xiao-nrf52840", infoPayload({ regions }), null).deviceId, "0123456789ABCDEF");
+  throwsCode(() => em.maintCheckInfo("xiao-nrf52840", infoPayload({ regions }), "FEDCBA9876543210"), "E_MAINT");
+  throwsCode(() => em.maintCheckInfo("heltec-t1", infoPayload({ regions }), null), "E_MAINT");
+  throwsCode(() => em.maintCheckInfo("xiao-nrf52840", infoPayload({ regions: regions.slice(0, 2) }), null), "E_MAINT");
+  throwsCode(() => em.maintCheckInfo("xiao-nrf52840", infoPayload({ regions, protocol: 2 }), null), "E_MAINT");
+  throwsCode(() => em.maintCheckInfo("xiao-nrf52840", infoPayload({ regions: [[1, 0xd0000, 0x8000], regions[1], regions[2]] }), null), "E_MAINT");
+  // Hostile: empty, truncated, random, bad region code, a bad expectDevice.
+  throwsCode(() => em.maintCheckInfo("xiao-nrf52840", new Uint8Array(0), null), "E_MAINT_INFO");
+  throwsCode(() => em.maintCheckInfo("xiao-nrf52840", infoPayload({ regions }).subarray(0, 30), null), "E_MAINT_INFO");
+  throwsCode(() => em.maintCheckInfo("xiao-nrf52840", infoPayload({ regions: [[9, 0, 1]] }), null), "E_MAINT_INFO");
+  throwsCode(() => em.maintCheckInfo("xiao-nrf52840", randomBytes(60), null), "E_MAINT_INFO");
+  throwsCode(() => em.maintCheckInfo("xiao-nrf52840", infoPayload({ regions }), "xyz"), "E_INPUT");
+  const ctl = em.maintCheckInfo("rak3401-1w", infoPayload({ regions: regions.slice(0, 2), name: "a\u001b[2Jb" }), null);
+  assert.ok(!/[\u0000-\u001f]/.test(ctl.board));
+});
+
+// ---- backup archive and envelope ----
+function backupFiles(board = "xiao-nrf52840") {
+  return {
+    "board.txt": new TextEncoder().encode(em.boardText(board, "test", "0123456789ABCDEF")),
+    "lfs.bin": new Uint8Array(0x20000).fill(0x11),
+    "bond.bin": new Uint8Array(0x4000).fill(0x22),
+  };
+}
+
+test("boardText, packArchive, unpackArchive round trip", () => {
+  assert.equal(
+    em.boardText("xiao-nrf52840", "a\nb", "0123456789ABCDEF"),
+    "format=1\nboard=xiao-nrf52840\nchip=nRF52840\nsource=a?b\ndevice=0123456789ABCDEF\n",
+  );
+  assert.ok(!em.boardText("xiao-nrf52840", "x", "nope").includes("device="));
+  const files = backupFiles();
+  const tar = em.packArchive("xiao-nrf52840", files);
+  assert.equal(tar.length % 512, 0);
+  const u = em.unpackArchive("xiao-nrf52840", tar);
+  assert.deepEqual(u.meta, {
+    board: "xiao-nrf52840",
+    chip: "nRF52840",
+    source: "test",
+    device: "0123456789ABCDEF",
+    files: ["lfs.bin", "bond.bin"],
+  });
+  assert.deepEqual(Object.keys(u.files).sort(), ["board.txt", "bond.bin", "lfs.bin"].sort());
+  assert.deepEqual(Buffer.from(u.files["lfs.bin"]), Buffer.from(files["lfs.bin"]));
+});
+
+test("packArchive and unpackArchive refuse hostile input", () => {
+  const files = backupFiles();
+  throwsCode(() => em.packArchive("xiao-nrf52840", { ...files, "evil.bin": new Uint8Array(4) }), "E_ARCHIVE");
+  throwsCode(() => em.packArchive("xiao-nrf52840", { ...files, "../lfs.bin": new Uint8Array(4) }), "E_ARCHIVE");
+  throwsCode(() => em.packArchive("xiao-nrf52840", { ...files, ".crc": new Uint8Array(4) }), "E_ARCHIVE");
+  throwsCode(() => em.packArchive("xiao-nrf52840", { ...files, "lfs.bin": new Uint8Array(5) }), "E_MANIFEST");
+  throwsCode(() => em.packArchive("xiao-nrf52840", { "lfs.bin": files["lfs.bin"] }), "E_ARCHIVE");
+  throwsCode(() => em.packArchive("heltec-t1", files), "E_BOARD_TXT");
+  throwsCode(() => em.packArchive("xiao-nrf52840", { ...files, "lfs.bin": "text" }), "E_INPUT");
+  throwsCode(() => em.packArchive("xiao-nrf52840", { ...files, "lfs.bin": [1, 2] }), "E_INPUT");
+  throwsCode(() => em.packArchive("xiao-nrf52840", null), "E_INPUT");
+  throwsCode(() => em.packArchive("xiao-nrf52840", Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`f${i}`, new Uint8Array(1)]))), "E_INPUT");
+
+  const tar = Buffer.from(em.packArchive("xiao-nrf52840", files));
+  throwsCode(() => em.unpackArchive("xiao-nrf52840", new Uint8Array(0)), "E_ARCHIVE");
+  throwsCode(() => em.unpackArchive("xiao-nrf52840", u8(tar.subarray(0, 700))), "E_TAR");
+  throwsCode(() => em.unpackArchive("xiao-nrf52840", u8(tar.subarray(0, 512))), "E_TAR");
+  throwsEm(() => em.unpackArchive("xiao-nrf52840", randomBytes(4096)));
+  throwsEm(() => em.unpackArchive("xiao-nrf52840", new Uint8Array(1024).fill(0xff)));
+  const flipped = Buffer.from(tar);
+  flipped[512 + 5] ^= 1; // a data byte of the first file
+  throwsEm(() => em.unpackArchive("xiao-nrf52840", u8(flipped)));
+  throwsEm(() => em.unpackArchive("heltec-t1", u8(tar)));
+  const header = Buffer.from(tar);
+  header[100] = 0x31; // the mode field: the header checksum no longer matches
+  throwsCode(() => em.unpackArchive("xiao-nrf52840", u8(header)), "E_TAR");
+  throwsCode(() => em.unpackArchive("xiao-nrf52840", new Uint8Array(65 * 1024 * 1024)), "E_TAR");
+});
+
+test("envelopeHeader and envelopeParse", () => {
+  const params = { kdf: 1, mKib: 65536, t: 3, p: 1, salt: u8(randomBytes(16)), iv: u8(randomBytes(12)) };
+  const h = em.envelopeHeader(params);
+  assert.equal(h.length, 48);
+  assert.equal(Buffer.from(h.subarray(0, 4)).toString(), "EMBK");
+  const file = cat(h, randomBytes(64));
+  const back = em.envelopeParse(u8(file));
+  assert.deepEqual({ ...back, salt: [...back.salt], iv: [...back.iv] }, { ...params, salt: [...params.salt], iv: [...params.iv], ciphertextOffset: 48 });
+  // Hostile parameters.
+  throwsCode(() => em.envelopeHeader({ ...params, kdf: 2 }), "E_INPUT");
+  throwsCode(() => em.envelopeHeader({ ...params, mKib: 1024 }), "E_ENVELOPE");
+  throwsCode(() => em.envelopeHeader({ ...params, t: 2 }), "E_ENVELOPE");
+  throwsCode(() => em.envelopeHeader({ ...params, p: 5 }), "E_ENVELOPE");
+  throwsCode(() => em.envelopeHeader({ ...params, mKib: 2 ** 32 }), "E_INPUT");
+  throwsCode(() => em.envelopeHeader({ ...params, t: 1.5 }), "E_INPUT");
+  throwsCode(() => em.envelopeHeader({ ...params, salt: new Uint8Array(15) }), "E_INPUT");
+  throwsCode(() => em.envelopeHeader({ ...params, iv: [1] }), "E_INPUT");
+  throwsCode(() => em.envelopeHeader(undefined), "E_INPUT");
+  // Hostile files.
+  throwsCode(() => em.envelopeParse(new Uint8Array(0)), "E_ENVELOPE");
+  throwsCode(() => em.envelopeParse(u8(file.subarray(0, 47))), "E_ENVELOPE");
+  throwsCode(() => em.envelopeParse(u8(file.subarray(0, 60))), "E_ENVELOPE");
+  throwsCode(() => em.envelopeParse(randomBytes(200)), "E_ENVELOPE");
+  for (const [at, v] of [[4, 2], [5, 2], [6, 1], [7, 1], [11, 0xff], [15, 0xff], [19, 0xff]]) {
+    const m = Buffer.from(file);
+    m[at] = v;
+    throwsCode(() => em.envelopeParse(u8(m)), "E_ENVELOPE", `byte ${at}`);
+  }
+});
+
+test("no export panics on random or mutated input (a panic is a RuntimeError, not an EmError)", () => {
+  const seeds = [
+    em.packArchive("xiao-nrf52840", backupFiles()),
+    otaPackage(keyPair(1)),
+    merged().m,
+    uf2(0x27000, 0x28000),
+    em.envelopeHeader({ kdf: 1, mKib: 65536, t: 3, p: 1, salt: new Uint8Array(16), iv: new Uint8Array(12) }),
+    response(0, 1, Buffer.from("x")),
+    infoPayload({ regions: [[1, 0xd0000, 0x4000], [2, 0xd4000, 0x20000]] }),
+  ];
+  const kp = keyPair(1);
+  const calls = [
+    (b) => em.checkForeign("xiao-esp32s3", b, b.subarray(0, 0x1000)),
+    (b) => em.checkForeign("xiao-nrf52840", b),
+    (b) => em.checkForeign("xiao-nrf54l15", b),
+    (b) => em.espTableKind("xiao-esp32s3", b),
+    (b) => em.espReleaseLayout("xiao-esp32s3", b),
+    (b) => em.verifyOta(b, "xiao-esp32s3", "repeater", kp.pub),
+    (b) => em.verifyManifest(kp.pub, b, b.subarray(0, 64)),
+    (b) => em.parseBootInfo(Buffer.from(b).toString("latin1")),
+    (b) => em.appFromCurrentUf2("xiao-nrf52840", b),
+    (b) => em.classifyApp("xiao-nrf52840", b),
+    (b) => em.maintCheckInfo("xiao-nrf52840", b, null),
+    (b) => em.unpackArchive("xiao-nrf52840", b),
+    (b) => em.envelopeParse(b),
+    (b) => {
+      const rx = new em.MaintReceiver();
+      try {
+        for (let i = 0; i < 4; i++) {
+          rx.push(b);
+          rx.next();
+        }
+      } finally {
+        rx.free();
+      }
+    },
+  ];
+  const rnd = (n) => u8(randomBytes(n));
+  const inputs = [];
+  for (let i = 0; i < 40; i++) inputs.push(rnd(i * 37));
+  for (const seed of seeds) {
+    inputs.push(u8(seed));
+    for (let i = 0; i < 40; i++) {
+      const m = Buffer.from(seed);
+      for (let k = 0; k < 1 + (i % 4); k++) m[randomBytes(4).readUInt32LE() % m.length] = randomBytes(1)[0];
+      inputs.push(u8(i % 5 === 0 ? m.subarray(0, randomBytes(4).readUInt32LE() % m.length) : m));
+    }
+  }
+  for (const input of inputs) {
+    for (const call of calls) {
+      try {
+        call(input);
+      } catch (e) {
+        assert.ok(e instanceof Error && /^E_[A-Z0-9_]+$/.test(e.code), `not an EmError: ${e?.constructor?.name} ${e}`);
+      }
+    }
+  }
+});

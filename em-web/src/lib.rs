@@ -1,0 +1,754 @@
+//! JS bindings of EmberMesh's safety-critical Rust, for the web flasher.
+//!
+//! The browser runs the same code as the firmware and `cargo xtask`: the foreign-image rules
+//! (`em-flashrules`), the backup format (`em-backup`), the maint codec (`em-maint`), the OTA
+//! package check (`embermesh::ota_image`) and the manifest signature. The TypeScript types are
+//! in the custom section below and equal `flasher/src/wasm/types.ts`.
+//!
+//! Every input is untrusted. No export panics on any input: sizes are bounded by the crates
+//! underneath, numbers are checked to be integers in range, and a failure throws
+//! `{ code, message }` (an `Error` with a `code`), where `code` is a stable `E_*` string.
+
+// The parameters of the exports are named as in the TypeScript declarations (camelCase), because
+// wasm-bindgen copies the Rust names into the generated .d.ts.
+#![allow(non_snake_case)]
+
+use em_backup::archive::{pack_archive, unpack_archive};
+use em_backup::drive::{
+    AppKind, BootInfo, Known, app_from_current_uf2, check_boot_info, classify_app, parse_boot_info,
+};
+use em_backup::envelope::{EnvelopeParams, HEADER_LEN, envelope_header, envelope_parse};
+use em_backup::layout::Space;
+use em_backup::manifest::board_text as make_board_text;
+use em_flashrules::{
+    Code, Confirm, Finding, Format, NodeFacts, Step, TableKind, Verdict, check, esp_release_layout,
+    esp_table_kind,
+};
+use em_maint::Receiver;
+use em_maint::args::Info;
+use js_sys::{Object, Reflect};
+use wasm_bindgen::prelude::*;
+
+mod error;
+mod js;
+mod rules;
+
+pub use error::WebError;
+use js::{array, bytes, get_bytes, get_number, get_string, number, obj, region, set, to_bytes};
+use rules::{canonical_board, canonical_layout, uint};
+
+#[wasm_bindgen(typescript_custom_section)]
+const TYPES: &str = r#"
+export interface EmError {
+  code: string;
+  message: string;
+}
+
+export type Chip = "ESP32-S3" | "nRF52840" | "nRF54L15";
+export interface Region {
+  addr: number;
+  len: number;
+}
+export type BackupFileName = "lfs.bin" | "bond.bin" | "app.bin" | "ext.bin" | "full.bin";
+export interface BackupFile {
+  name: BackupFileName;
+  space: "flash" | "qspi" | "esp-flash" | "rram";
+  addr: number;
+  size: number;
+}
+export interface BoardInfo {
+  name: string;
+  alias: string;
+  chip: Chip;
+  flashSize: number;
+  app: Region;
+  data: Region[];
+  ext: Region | null;
+  backupFiles: BackupFile[];
+}
+
+export type Format = "EspMerged" | "EspApp" | "Uf2" | "IntelHex" | "Elf" | "RawBin";
+export type Step =
+  | { kind: "write"; addr: number; from: number; len: number }
+  | { kind: "eraseOtadata"; addr: number; len: number }
+  | { kind: "program"; format: Format; spans: Region[] };
+export interface Finding {
+  code: string;
+  detail: string;
+}
+export interface Verdict {
+  format: Format | null;
+  plan: { format: Format; steps: Step[]; touches: Region[] } | null;
+  needsNodeTable: boolean;
+  confirm: ("ReplaceBootloader" | "BoardUnverified")[];
+  warnings: Finding[];
+  refusals: Finding[];
+}
+export type TableKind = { kind: "ours" } | { kind: "foreign"; why: string } | { kind: "blank" };
+export interface EspReleaseLayout {
+  boot: Region;
+  appSlot: Region;
+  appInMerged: Region;
+  otadata: Region;
+}
+
+export interface OtaInfo {
+  board: string;
+  role: string;
+  version: string;
+  bodyOffset: 160;
+  bodyLen: number;
+}
+
+export interface BootInfo {
+  version: string;
+  model: string;
+  boardId: string;
+}
+
+export type MaintCmd = 1 | 2 | 3 | 4 | 5;
+export type MaintRegion = 1 | 2 | 3;
+export interface MaintChecked {
+  deviceId: string;
+  board: string;
+  files: { file: BackupFileName; region: MaintRegion; len: number }[];
+  writeDisabled: boolean;
+  wdtMs: number;
+}
+
+export interface BackupMeta {
+  board: string;
+  chip: Chip;
+  source: string;
+  device: string | null;
+  files: BackupFileName[];
+}
+export interface EnvelopeParams {
+  kdf: 1;
+  mKib: number;
+  t: number;
+  p: number;
+  salt: Uint8Array;
+  iv: Uint8Array;
+}
+"#;
+
+type Out<T> = Result<T, WebError>;
+
+// ---- boards ----
+
+fn space_name(s: Space) -> &'static str {
+    match s {
+        Space::Rram => "rram",
+        Space::Flash => "flash",
+        Space::Qspi => "qspi",
+        Space::EspFlash => "esp-flash",
+        // A stock image is not read from the board: it is not a backup file.
+        Space::Stock => "stock",
+    }
+}
+
+/// Every board: name, alias, chip, flash size, app window, data windows, external flash and the
+/// files a backup of it holds. The single source of the site's board layouts.
+#[wasm_bindgen(unchecked_return_type = "BoardInfo[]")]
+pub fn boards() -> JsValue {
+    let list = em_flashrules::BOARDS.iter().map(|b| {
+        let o = obj();
+        set(&o, "name", b.name);
+        set(&o, "alias", b.alias);
+        set(&o, "chip", b.chip.as_str());
+        set(&o, "flashSize", b.flash_size);
+        set(&o, "app", region(b.app.addr, b.app.len));
+        set(
+            &o,
+            "data",
+            array(b.data.iter().map(|r| region(r.addr, r.len))),
+        );
+        set(
+            &o,
+            "ext",
+            b.ext
+                .map_or(JsValue::NULL, |r| region(r.addr, r.len).into()),
+        );
+        let files = em_backup::layout::layout(b.name)
+            .into_iter()
+            .flat_map(|l| l.regions())
+            .filter_map(|f| {
+                let size = f.size?;
+                let o = obj();
+                set(&o, "name", f.name);
+                set(&o, "space", space_name(f.space));
+                set(&o, "addr", f.addr);
+                set(&o, "size", size);
+                Some(o)
+            });
+        set(&o, "backupFiles", array(files));
+        o
+    });
+    array(list).into()
+}
+
+// ---- em-flashrules ----
+
+fn format_name(f: Format) -> &'static str {
+    match f {
+        Format::EspMerged => "EspMerged",
+        Format::EspApp => "EspApp",
+        Format::Uf2 => "Uf2",
+        Format::IntelHex => "IntelHex",
+        Format::Elf => "Elf",
+        Format::RawBin => "RawBin",
+    }
+}
+
+fn finding(f: &Finding) -> Object {
+    let o = obj();
+    set(&o, "code", f.code.as_str());
+    set(&o, "detail", f.detail.as_str());
+    o
+}
+
+fn step(s: &Step) -> Object {
+    let o = obj();
+    match s {
+        Step::WriteBytes { addr, from, len } => {
+            set(&o, "kind", "write");
+            set(&o, "addr", *addr);
+            set(&o, "from", *from);
+            set(&o, "len", *len);
+        }
+        Step::EraseOtadata { addr, len } => {
+            set(&o, "kind", "eraseOtadata");
+            set(&o, "addr", *addr);
+            set(&o, "len", *len);
+        }
+        Step::Program { format, spans } => {
+            set(&o, "kind", "program");
+            set(&o, "format", format_name(*format));
+            set(
+                &o,
+                "spans",
+                array(spans.iter().map(|r| region(r.addr, r.len))),
+            );
+        }
+    }
+    o
+}
+
+fn verdict(v: &Verdict) -> Object {
+    let o = obj();
+    set(
+        &o,
+        "format",
+        v.format.map_or(JsValue::NULL, |f| format_name(f).into()),
+    );
+    let plan = v.plan.as_ref().map_or(JsValue::NULL, |p| {
+        let o = obj();
+        set(&o, "format", format_name(p.format));
+        set(&o, "steps", array(p.steps.iter().map(step)));
+        set(
+            &o,
+            "touches",
+            array(p.touches.iter().map(|r| region(r.addr, r.len))),
+        );
+        o.into()
+    });
+    set(&o, "plan", plan);
+    set(&o, "needsNodeTable", v.needs_node_table);
+    set(
+        &o,
+        "confirm",
+        array(v.confirm.iter().map(|c| match c {
+            Confirm::ReplaceBootloader => "ReplaceBootloader",
+            Confirm::BoardUnverified => "BoardUnverified",
+        })),
+    );
+    set(&o, "warnings", array(v.warnings.iter().map(finding)));
+    set(&o, "refusals", array(v.refusals.iter().map(finding)));
+    o
+}
+
+/// Judges a foreign image for a board (`cargo xtask flash --foreign` rules). `espTable` is the
+/// node's 0x1000 bytes at 0x8000, for an ESP32-S3 app image.
+#[wasm_bindgen(js_name = checkForeign, unchecked_return_type = "Verdict")]
+pub fn check_foreign(
+    board: &str,
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] image: &[u8],
+    espTable: Option<js_sys::Uint8Array>,
+) -> Out<JsValue> {
+    let spec = canonical_board(board)?;
+    let table = espTable.map(|t| t.to_vec());
+    let facts = NodeFacts {
+        esp_table: table.as_deref(),
+    };
+    Ok(verdict(&check(spec, image, &facts)).into())
+}
+
+/// Whether an ESP32-S3 partition table (0x1000 bytes at 0x8000) is EmberMesh's own for the board.
+#[wasm_bindgen(js_name = espTableKind, unchecked_return_type = "TableKind")]
+pub fn esp_table_kind_js(
+    board: &str,
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] table: &[u8],
+) -> Out<JsValue> {
+    let spec = canonical_board(board)?;
+    let o = obj();
+    match esp_table_kind(spec, table) {
+        TableKind::Ours => set(&o, "kind", "ours"),
+        TableKind::Blank => set(&o, "kind", "blank"),
+        TableKind::Foreign(why) => {
+            set(&o, "kind", "foreign");
+            set(&o, "why", why);
+        }
+    }
+    Ok(o.into())
+}
+
+/// Where the parts of a merged ESP32-S3 release go on the flash. Throws unless the image's
+/// partition table is EmberMesh's own for the board.
+#[wasm_bindgen(js_name = espReleaseLayout, unchecked_return_type = "EspReleaseLayout")]
+pub fn esp_release_layout_js(
+    board: &str,
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] merged: &[u8],
+) -> Out<JsValue> {
+    let spec = canonical_board(board)?;
+    let l = esp_release_layout(spec, merged).map_err(|c: Code| {
+        WebError::new(
+            c.as_str(),
+            format!("not a merged EmberMesh release for {board}"),
+        )
+    })?;
+    let o = obj();
+    set(&o, "boot", region(l.boot.addr, l.boot.len));
+    set(&o, "appSlot", region(l.app_slot.addr, l.app_slot.len));
+    set(
+        &o,
+        "appInMerged",
+        region(l.app_in_merged.addr, l.app_in_merged.len),
+    );
+    set(&o, "otadata", region(l.otadata.addr, l.otadata.len));
+    Ok(o.into())
+}
+
+// ---- OTA package and manifest ----
+
+/// Checks an ESP32-S3 OTA package as the device does, under the OTA public key. `role` is the
+/// xtask role name.
+#[wasm_bindgen(js_name = verifyOta, unchecked_return_type = "OtaInfo")]
+pub fn verify_ota(
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] pkg: &[u8],
+    board: &str,
+    role: &str,
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] otaPubkey: &[u8],
+) -> Out<JsValue> {
+    let c = rules::verify_ota(pkg, board, role, otaPubkey)?;
+    let o = obj();
+    set(&o, "board", c.board);
+    set(&o, "role", c.role);
+    set(&o, "version", c.version);
+    set(&o, "bodyOffset", ota_image_header_len());
+    set(&o, "bodyLen", c.body_len);
+    Ok(o.into())
+}
+
+const fn ota_image_header_len() -> u32 {
+    embermesh::ota_image::HEADER_LEN as u32
+}
+
+/// Whether `sig` (64 bytes) is `pubkey`'s Ed25519 signature of the manifest bytes under the
+/// manifest domain. A key that cannot verify gives `false`; wrong lengths throw. The site calls
+/// it once per key of its key set.
+#[wasm_bindgen(js_name = verifyManifest)]
+pub fn verify_manifest(
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] pubkey: &[u8],
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] manifest: &[u8],
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] sig: &[u8],
+) -> Out<bool> {
+    rules::verify_manifest(pubkey, manifest, sig)
+}
+
+// ---- nRF52 bootloader drive ----
+
+/// Parses the text of `INFO_UF2.TXT`.
+#[wasm_bindgen(js_name = parseBootInfo, unchecked_return_type = "BootInfo")]
+pub fn parse_boot_info_js(text: &str) -> Out<JsValue> {
+    let i = parse_boot_info(text)?;
+    Ok(boot_info_to_js(&i).into())
+}
+
+fn boot_info_to_js(i: &BootInfo) -> Object {
+    let o = obj();
+    set(&o, "version", i.version.as_str());
+    set(&o, "model", i.model.as_str());
+    set(&o, "boardId", i.board_id.as_str());
+    o
+}
+
+/// Checks the bootloader's description against the board: `"match"`, `"unknown"` (a Board-ID
+/// this tool does not know), or throws `E_BOOT_OTHER_BOARD`.
+#[wasm_bindgen(js_name = checkBootInfo, unchecked_return_type = "\"match\" | \"unknown\"")]
+pub fn check_boot_info_js(
+    board: &str,
+    #[wasm_bindgen(unchecked_param_type = "BootInfo")] info: &JsValue,
+) -> Out<String> {
+    let layout = canonical_layout(board)?;
+    let info = BootInfo {
+        version: get_string(info, "version")?,
+        model: get_string(info, "model")?,
+        board_id: get_string(info, "boardId")?,
+    };
+    Ok(if check_boot_info(&info, layout.board)? {
+        "match"
+    } else {
+        "unknown"
+    }
+    .to_owned())
+}
+
+/// The board's `app.bin` (exact size) out of the bootloader's `CURRENT.UF2`.
+#[wasm_bindgen(js_name = appFromCurrentUf2)]
+pub fn app_from_current_uf2_js(
+    board: &str,
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] current: &[u8],
+) -> Out<Vec<u8>> {
+    let layout = canonical_layout(board)?;
+    Ok(app_from_current_uf2(layout.board, current)?)
+}
+
+/// What an `app.bin` is. Without the tool images to compare against, only `"blank"` (erased) and
+/// `"foreign"` come out of the bytes; the driver decides `"embermesh"` from the USB identity.
+#[wasm_bindgen(js_name = classifyApp, unchecked_return_type = "\"embermesh\" | \"maint\" | \"wipe\" | \"foreign\" | \"blank\"")]
+pub fn classify_app_js(
+    board: &str,
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] app: &[u8],
+) -> Out<String> {
+    let layout = canonical_layout(board)?;
+    let kind = classify_app(layout.board, app, &Known::default())?;
+    Ok(match kind {
+        AppKind::Embermesh => "embermesh",
+        AppKind::Maint => "maint",
+        AppKind::Wipe => "wipe",
+        AppKind::Foreign => "foreign",
+        AppKind::Blank => "blank",
+    }
+    .to_owned())
+}
+
+// ---- maint codec ----
+
+/// A request frame of the maint protocol.
+#[wasm_bindgen(js_name = maintEncode)]
+pub fn maint_encode(
+    #[wasm_bindgen(unchecked_param_type = "MaintCmd")] cmd: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] seq: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] payload: &[u8],
+) -> Out<Vec<u8>> {
+    rules::maint_encode(number("cmd", cmd)?, number("seq", seq)?, payload)
+}
+
+/// The payload of a READ request.
+#[wasm_bindgen(js_name = maintReadArgs)]
+pub fn maint_read_args(
+    #[wasm_bindgen(unchecked_param_type = "MaintRegion")] r: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] offset: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] len: &JsValue,
+) -> Out<Vec<u8>> {
+    rules::maint_read_args(
+        number("r", r)?,
+        number("offset", offset)?,
+        number("len", len)?,
+    )
+}
+
+/// The payload of a WRITE_SECTOR request.
+#[wasm_bindgen(js_name = maintWriteArgs)]
+pub fn maint_write_args(
+    #[wasm_bindgen(unchecked_param_type = "MaintRegion")] r: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] offset: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] sector: &[u8],
+) -> Out<Vec<u8>> {
+    rules::maint_write_args(number("r", r)?, number("offset", offset)?, sector)
+}
+
+/// The payload of a SHA256 request.
+#[wasm_bindgen(js_name = maintShaArgs)]
+pub fn maint_sha_args(
+    #[wasm_bindgen(unchecked_param_type = "MaintRegion")] r: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] offset: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] len: &JsValue,
+) -> Out<Vec<u8>> {
+    rules::maint_sha_args(
+        number("r", r)?,
+        number("offset", offset)?,
+        number("len", len)?,
+    )
+}
+
+/// Collects the bytes of the device's replies and yields the frames in them.
+#[wasm_bindgen]
+pub struct MaintReceiver {
+    inner: Box<Receiver>,
+}
+
+impl Default for MaintReceiver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[wasm_bindgen]
+impl MaintReceiver {
+    /// An empty receiver.
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> MaintReceiver {
+        MaintReceiver {
+            inner: Box::new(Receiver::new()),
+        }
+    }
+
+    /// Adds bytes; returns how many were taken (all of them while a bad frame is being
+    /// discarded). Call `next` until it returns `null`, then push the rest.
+    pub fn push(&mut self, #[wasm_bindgen(unchecked_param_type = "Uint8Array")] b: &[u8]) -> u32 {
+        // At most MAX_FRAME (4110), so it fits.
+        self.inner.push(b) as u32
+    }
+
+    /// The line was idle for the recovery gap: ends the discarding a bad frame began.
+    pub fn gap(&mut self) {
+        self.inner.gap();
+    }
+
+    /// Forgets everything held and wipes the buffer.
+    pub fn clear(&mut self) {
+        self.inner.clear();
+        self.inner.wipe();
+    }
+
+    /// The next reply: `null` when more bytes are needed. Throws `E_MAINT_*` for a bad frame
+    /// (the receiver then drops input until `gap`).
+    #[wasm_bindgen(
+        js_name = next,
+        unchecked_return_type = "{ status: number; seq: number; payload: Uint8Array } | null"
+    )]
+    pub fn next_reply(&mut self) -> Out<JsValue> {
+        match self.inner.next_response() {
+            None => Ok(JsValue::NULL),
+            Some(Err(e)) => Err(rules::maint_decode_error(e)),
+            Some(Ok(r)) => {
+                let o = obj();
+                set(&o, "status", u32::from(r.status.code()));
+                set(&o, "seq", u32::from(r.seq));
+                set(&o, "payload", bytes(r.payload));
+                Ok(o.into())
+            }
+        }
+    }
+}
+
+/// Checks the payload of a maint INFO reply against the board's layout. If `expectDevice` is
+/// given (16 hex digits) the device id must equal it.
+#[wasm_bindgen(js_name = maintCheckInfo, unchecked_return_type = "MaintChecked")]
+pub fn maint_check_info(
+    board: &str,
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] infoPayload: &[u8],
+    #[wasm_bindgen(unchecked_param_type = "string | null")] expectDevice: Option<String>,
+) -> Out<JsValue> {
+    let layout = canonical_layout(board)?;
+    if let Some(d) = &expectDevice
+        && !(d.len() == 16 && d.bytes().all(|c| c.is_ascii_hexdigit()))
+    {
+        return Err(WebError::input(
+            "expectDevice must be 16 hex digits or null",
+        ));
+    }
+    let info = Info::decode(infoPayload)
+        .map_err(|e| WebError::new("E_MAINT_INFO", format!("INFO reply: {e}")))?;
+    let c =
+        em_backup::maint::check_info(&info, layout.board, layout.files, expectDevice.as_deref())?;
+    let o = obj();
+    set(&o, "deviceId", c.device_id);
+    set(&o, "board", c.board);
+    set(
+        &o,
+        "files",
+        array(c.files.iter().map(|f| {
+            let o = obj();
+            set(&o, "file", f.file);
+            set(&o, "region", u32::from(f.region.code()));
+            set(&o, "len", f.len);
+            o
+        })),
+    );
+    set(&o, "writeDisabled", c.write_disabled);
+    set(&o, "wdtMs", c.wdt_ms);
+    Ok(o.into())
+}
+
+// ---- backup archive ----
+
+/// The text of `board.txt` for a backup.
+#[wasm_bindgen(js_name = boardText)]
+pub fn board_text(
+    board: &str,
+    source: &str,
+    #[wasm_bindgen(unchecked_param_type = "string | null")] device: Option<String>,
+) -> Out<String> {
+    let layout = canonical_layout(board)?;
+    Ok(make_board_text(layout, source, device.as_deref()))
+}
+
+/// Packs a backup: `files` maps file names (`board.txt` and the board's files) to bytes. Adds
+/// `.crc`, and checks names, sizes and `board.txt`.
+#[wasm_bindgen(js_name = packArchive)]
+pub fn pack_archive_js(
+    board: &str,
+    #[wasm_bindgen(unchecked_param_type = "Record<string, Uint8Array>")] files: &JsValue,
+) -> Out<Vec<u8>> {
+    let layout = canonical_layout(board)?;
+    if !files.is_object() {
+        return Err(WebError::input("files must be an object"));
+    }
+    let keys = Object::keys(&Object::from(files.clone()));
+    // A backup has a handful of files; the tar caps entries at 32 anyway.
+    if keys.length() > em_backup::tar::MAX_ENTRIES as u32 {
+        return Err(WebError::input("too many files"));
+    }
+    let mut owned: Vec<(String, Vec<u8>)> = Vec::new();
+    for k in keys.iter() {
+        let name = k
+            .as_string()
+            .ok_or_else(|| WebError::input("a file name is not a string"))?;
+        let v = Reflect::get(files, &k).map_err(|_| WebError::input("cannot read a file"))?;
+        owned.push((name.clone(), to_bytes(&v, &format!("file {name}"))?));
+    }
+    let refs: Vec<(&str, &[u8])> = owned
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice()))
+        .collect();
+    Ok(pack_archive(layout, &refs)?)
+}
+
+/// Reads and checks a backup archive (a ustar tar) for the board.
+#[wasm_bindgen(js_name = unpackArchive, unchecked_return_type = "{ meta: BackupMeta; files: Record<string, Uint8Array> }")]
+pub fn unpack_archive_js(
+    board: &str,
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] tar: &[u8],
+) -> Out<JsValue> {
+    let layout = canonical_layout(board)?;
+    let u = unpack_archive(layout, tar)?;
+    let meta = obj();
+    set(&meta, "board", u.meta.board.as_str());
+    set(&meta, "chip", u.meta.chip.as_str());
+    set(&meta, "source", u.meta.source.as_str());
+    set(
+        &meta,
+        "device",
+        u.meta
+            .device
+            .as_deref()
+            .map_or(JsValue::NULL, JsValue::from_str),
+    );
+    // `files` of BackupMeta names the backup files; board.txt and a stock image are not.
+    const NAMES: [&str; 5] = ["lfs.bin", "bond.bin", "app.bin", "ext.bin", "full.bin"];
+    set(
+        &meta,
+        "files",
+        array(
+            u.meta
+                .files
+                .iter()
+                .filter(|f| NAMES.contains(&f.as_str()))
+                .map(String::as_str),
+        ),
+    );
+    let files = obj();
+    for (name, data) in &u.files {
+        set(&files, name, bytes(data));
+    }
+    let o = obj();
+    set(&o, "meta", meta);
+    set(&o, "files", files);
+    Ok(o.into())
+}
+
+// ---- envelope ----
+
+/// The 48 bytes of an envelope header (also the AAD of the encryption) for `p`.
+#[wasm_bindgen(js_name = envelopeHeader)]
+pub fn envelope_header_js(
+    #[wasm_bindgen(unchecked_param_type = "EnvelopeParams")] p: &JsValue,
+) -> Out<Vec<u8>> {
+    if get_number(p, "kdf")? != 1.0 {
+        return Err(WebError::input("kdf must be 1"));
+    }
+    let max = u64::from(u32::MAX);
+    let salt: [u8; 16] = get_bytes(p, "salt")?
+        .try_into()
+        .map_err(|_| WebError::input("salt must be 16 bytes"))?;
+    let iv: [u8; 12] = get_bytes(p, "iv")?
+        .try_into()
+        .map_err(|_| WebError::input("iv must be 12 bytes"))?;
+    let params = EnvelopeParams {
+        m_kib: uint("mKib", get_number(p, "mKib")?, max)? as u32,
+        t: uint("t", get_number(p, "t")?, max)? as u32,
+        p: uint("p", get_number(p, "p")?, max)? as u32,
+        salt,
+        iv,
+    };
+    Ok(envelope_header(&params)?.to_vec())
+}
+
+/// The parameters in the header of an envelope file; the ciphertext starts at
+/// `ciphertextOffset` (48).
+#[wasm_bindgen(js_name = envelopeParse, unchecked_return_type = "EnvelopeParams & { ciphertextOffset: 48 }")]
+pub fn envelope_parse_js(
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] file: &[u8],
+) -> Out<JsValue> {
+    let p = envelope_parse(file)?;
+    let o = obj();
+    set(&o, "kdf", 1u32);
+    set(&o, "mKib", p.m_kib);
+    set(&o, "t", p.t);
+    set(&o, "p", p.p);
+    set(&o, "salt", bytes(&p.salt));
+    set(&o, "iv", bytes(&p.iv));
+    set(&o, "ciphertextOffset", HEADER_LEN as u32);
+    Ok(o.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_board_has_a_backup_layout_with_the_same_chip() {
+        for b in em_flashrules::BOARDS {
+            let l = em_backup::layout::layout(b.name)
+                .unwrap_or_else(|| panic!("{} has no backup layout", b.name));
+            assert_eq!(l.chip, b.chip.as_str(), "{}", b.name);
+        }
+        assert_eq!(
+            em_flashrules::BOARDS.len(),
+            em_backup::layout::LAYOUTS.len()
+        );
+    }
+
+    #[test]
+    fn data_windows_equal_the_backup_files() {
+        for b in em_flashrules::BOARDS {
+            let l = em_backup::layout::layout(b.name).unwrap();
+            let bond = l.file("bond.bin").unwrap();
+            let lfs = l.file("lfs.bin").unwrap();
+            assert_eq!(
+                (b.data[0].addr, Some(b.data[0].len)),
+                (bond.addr, bond.size)
+            );
+            assert_eq!((b.data[1].addr, Some(b.data[1].len)), (lfs.addr, lfs.size));
+            assert_eq!(b.ext.is_some(), l.file("ext.bin").is_some(), "{}", b.name);
+        }
+    }
+
+    #[test]
+    fn ota_header_offset_is_160() {
+        assert_eq!(ota_image_header_len(), 160);
+    }
+}

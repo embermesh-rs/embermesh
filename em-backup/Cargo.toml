@@ -1,12 +1,14 @@
 [package]
 name = "em-backup"
-description = "EmberMesh's backup format: file layouts, .crc and board.txt, bootloader-drive UF2, ustar archive, envelope header (no_std, no dependencies)"
+description = "EmberMesh's backup format: file layouts, .crc and board.txt, bootloader-drive UF2, ustar archive, envelope header (no_std)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+# The INFO reply of the maint tool image, checked against a layout (`maint`). no_std, no dependencies.
+em-maint = { path = "../em-maint" }
 
 [lints]
 workspace = true

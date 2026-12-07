@@ -6,7 +6,8 @@
 An explicit name table, like collect-assets.sh: a file in the table that is missing is an error,
 and a file not in the table is not listed. Size and sha256 are of the file as published; the
 tools/ entries are those of the files inside embermesh-tools-<tag>.tar.gz (which must hold exactly
-the expected ones). The nRF52 DFU entries carry sdReq, read from the zip's own manifest.json.
+the expected ones: the four maint packages and tools/em-web.tar.gz, kind "em-web" with board and
+role null). The nRF52 DFU entries carry sdReq, read from the zip's own manifest.json.
 
 Environment: GITHUB_SHA (40 hex, the commit), EM_OTA_PUBKEY (64 hex, the ESP OTA key the images
 were built with), SOURCE_DATE_EPOCH (optional, the "created" time; otherwise now).
@@ -75,6 +76,9 @@ def maint_table():
         yield f"tools/{prefix}_maint-ota.zip", board
 
 
+EM_WEB = "tools/em-web.tar.gz"  # the web flasher's wasm package, in the tools bundle
+
+
 def die(msg):
     sys.exit(f"release-manifest: {msg}")
 
@@ -129,9 +133,10 @@ def main():
             e["dfu"] = {"sdReq": sd_req(path)}
         files.append(e)
 
-    # The tool images, from inside the tools bundle: exactly the expected members.
+    # The tool images and em-web, from inside the tools bundle: exactly the expected members.
     bundle = os.path.join(dist, f"embermesh-tools-{tag}.tar.gz")
     expected = dict(maint_table())
+    expected[EM_WEB] = None
     try:
         with tarfile.open(bundle, "r:gz") as t:
             members = t.getmembers()
@@ -140,8 +145,11 @@ def main():
                 die(f"{bundle} must hold exactly {sorted(expected)} as regular files, has {sorted(names)}")
             for x in sorted(members, key=lambda x: x.name):
                 data = t.extractfile(x).read(MAX_SIZE + 1)
-                e = entry(x.name, data, "maint-dfu", expected[x.name], None)
-                e["maintProtocol"] = MAINT_PROTOCOL
+                if x.name == EM_WEB:
+                    e = entry(x.name, data, "em-web", None, None)
+                else:
+                    e = entry(x.name, data, "maint-dfu", expected[x.name], None)
+                    e["maintProtocol"] = MAINT_PROTOCOL
                 files.append(e)
     except (OSError, tarfile.TarError) as e:
         die(f"{bundle}: {e}")

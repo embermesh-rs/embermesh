@@ -96,6 +96,37 @@ jobs:
       - name: cargo xtask list
         run: cargo --locked xtask list
 
+  em-web:
+    name: em-web (wasm build and Node tests)
+    needs: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: embermesh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: embermesh
+          persist-credentials: false
+      - uses: ./embermesh/.github/actions/ember-meshcore
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-em-web-${{ hashFiles('embermesh/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-em-web-
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      # The script installs the wasm-bindgen CLI of the version in Cargo.lock (into target/).
+      - name: Build em-web (wasm32 and wasm-bindgen)
+        run: .github/scripts/build-em-web.sh
+      # Every export once, plus hostile input per parser, against the built package.
+      - name: Node tests of em-web
+        run: node --test em-web/js-tests/*.test.mjs
+
   thumb:
     name: no_std build (thumbv8m.main-none-eabihf)
     needs: lint

@@ -27,6 +27,27 @@ pub enum ErrorKind {
     Archive,
     /// The 48-byte envelope header.
     Envelope,
+    /// The maint tool image's INFO reply does not fit the board.
+    Maint,
+}
+
+impl ErrorKind {
+    /// The stable code of the kind, as the web flasher reports it (`E_BOOT_OTHER_BOARD`, ...).
+    pub const fn code(self) -> &'static str {
+        match self {
+            ErrorKind::Layout => "E_LAYOUT",
+            ErrorKind::Manifest => "E_MANIFEST",
+            ErrorKind::BoardTxt => "E_BOARD_TXT",
+            ErrorKind::Uf2 => "E_UF2",
+            ErrorKind::BootInfo => "E_BOOT_INFO",
+            ErrorKind::OtherBoard => "E_BOOT_OTHER_BOARD",
+            ErrorKind::Size => "E_SIZE",
+            ErrorKind::Tar => "E_TAR",
+            ErrorKind::Archive => "E_ARCHIVE",
+            ErrorKind::Envelope => "E_ENVELOPE",
+            ErrorKind::Maint => "E_MAINT",
+        }
+    }
 }
 
 /// An error of this crate: a kind and a one-line message that never holds file contents.
