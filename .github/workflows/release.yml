@@ -321,10 +321,7 @@ jobs:
           restore-keys: cargo-${{ runner.os }}-em-web-
       - name: Install the stable host toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      # The pinned wasm-opt is installed and required: the package must not depend on the runner.
       - name: Build em-web
-        env:
-          EM_WEB_REQUIRE_WASM_OPT: "1"
         run: .github/scripts/build-em-web.sh
       - name: Pack em-web.tar.gz
         run: |

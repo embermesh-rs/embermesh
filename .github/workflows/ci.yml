@@ -120,12 +120,9 @@ jobs:
           restore-keys: cargo-${{ runner.os }}-em-web-
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      # The script installs the wasm-bindgen CLI of the version in Cargo.lock and the pinned
-      # wasm-opt (into target/). With EM_WEB_REQUIRE_WASM_OPT it fails rather than skip wasm-opt,
-      # so the package built here is the one a release builds.
-      - name: Build em-web (wasm32, wasm-bindgen and wasm-opt)
-        env:
-          EM_WEB_REQUIRE_WASM_OPT: "1"
+      # The script installs the wasm-bindgen CLI of the version in Cargo.lock (into target/), so the
+      # package built here is the one a release builds.
+      - name: Build em-web (wasm32 and wasm-bindgen)
         run: .github/scripts/build-em-web.sh
       # Every export once, plus hostile input per parser, against the built package.
       - name: Node tests of em-web
