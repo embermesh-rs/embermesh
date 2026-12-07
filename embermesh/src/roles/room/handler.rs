@@ -847,6 +847,10 @@ impl<A: UplinkHook> RoomMesh<A> {
         let Some(client) = self.acl.get_client_mut(&sender.pub_key) else {
             return;
         };
+        // Every accepted login, a blank re-login included, marks the client active (MeshCore
+        // 1.19): pushes skip a client never active, so after a reboot a blank re-login resumes
+        // them at once.
+        client.last_activity = now_rtc;
         if is_flood {
             client.out_path_len = OUT_PATH_UNKNOWN; // need to rediscover the path
         }

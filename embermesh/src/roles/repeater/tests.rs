@@ -7,7 +7,7 @@ use std::boxed::Box;
 use std::vec;
 use std::vec::Vec;
 
-use meshcore::acl::{PERM_ACL_ADMIN, PERM_ACL_GUEST};
+use meshcore::acl::{PERM_ACL_ADMIN, PERM_ACL_GUEST, PERM_ACL_READ_ONLY, PERM_ACL_READ_WRITE};
 use meshcore::advert::{ADV_TYPE_REPEATER, AdvertDataBuilder};
 use meshcore::consts::*;
 use meshcore::crypto::{encrypt_then_mac, mac_then_decrypt};
@@ -23,7 +23,7 @@ use super::flood_filter::FloodDropStats;
 use super::*;
 use crate::cli::CliCaps;
 use crate::ext::contention::flood_jitter_max_ms;
-use crate::prefs::BuildDefaults;
+use crate::prefs::{BuildDefaults, set_cstr};
 use crate::role::{Driver, IdentitySource, Step, perform};
 use crate::roles::server::{
     ReplyEchoGuard, ReplyRoute, ScopeChoice, choose_reply_route, choose_reply_scope,
@@ -2551,4 +2551,235 @@ fn access_list_treats_missing_reserved_bytes_as_zero() {
     w.nodes[0].deliver(PAYLOAD_TYPE_REQ, &c, &d);
     w.run(800);
     assert!(replies_to(&w, 0, &c, t).is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// MeshCore 1.19: read-only password, shared logins, blank re-login activity
+// ---------------------------------------------------------------------------------------------
+
+/// Logs `c` in with `pw` at `ts` and returns the login reply's `(is_admin, permissions)`, or
+/// `None` without a reply.
+fn login_as(w: &mut World, c: &Client, ts: u32, pw: &[u8]) -> Option<(u8, u8)> {
+    let rep = w.nodes[0].pub_key();
+    let t = w.t;
+    w.inject(0, &c.login(&rep, ts, pw, ROUTE_TYPE_DIRECT));
+    w.run(400);
+    let r = replies_to(w, 0, c, t);
+    assert!(r.len() <= 1);
+    r.first().map(|(_, b)| (b[6], b[7]))
+}
+
+fn entry(w: &World, c: &Client) -> Option<meshcore::acl::ClientInfo> {
+    w.nodes[0]
+        .role
+        .handler()
+        .acl()
+        .get_client(&c.pubk())
+        .cloned()
+}
+
+/// Gives `c` a saved role, as `setperm` does.
+fn setperm(w: &mut World, c: &Client, perms: u8) {
+    let role = &mut w.nodes[0].role;
+    let me = role.mesh.self_id();
+    assert!(
+        role.zc
+            .inner_mut()
+            .acl
+            .apply_permissions(me, &c.pubk(), perms)
+    );
+}
+
+fn acl_saved_bytes(w: &World) -> usize {
+    let mut buf = [0u8; 32 * meshcore::acl::ACL_RECORD_SIZE];
+    w.nodes[0]
+        .role
+        .handler()
+        .acl()
+        .save(&mut buf, |_| true)
+        .expect("fits")
+}
+
+#[test]
+fn read_only_login_gets_role_one_and_is_not_saved() {
+    let (mut w, c) = world_with_client();
+    w.run(2);
+    // No read-only password: the read-only login is a wrong password.
+    assert_eq!(login_as(&mut w, &c, 10, b"reader"), None);
+    set_cstr(
+        &mut w.nodes[0].role.zc.inner_mut().prefs.ro_password,
+        "reader",
+    );
+    set_cstr(
+        &mut w.nodes[0].role.zc.inner_mut().prefs.guest_password,
+        "visitor",
+    );
+    let fx_before = w.fx.len();
+    assert_eq!(
+        login_as(&mut w, &c, 11, b"reader"),
+        Some((0, PERM_ACL_READ_ONLY))
+    );
+    let e = entry(&w, &c).expect("in the ACL");
+    assert!(e.shared_login && !e.is_saved());
+    assert_eq!(e.permissions, PERM_ACL_READ_ONLY);
+    assert_eq!(acl_saved_bytes(&w), 0, "a shared login is never saved");
+    assert!(
+        !w.fx[fx_before..]
+            .iter()
+            .any(|f| f.1.save.contains(SaveMask::ACL)),
+        "no ACL write for a shared login"
+    );
+    // The guest password gives a shared guest entry; a later read-only login of the same
+    // unsaved entry changes its role, as upstream.
+    let g = Client::new(52);
+    assert_eq!(
+        login_as(&mut w, &g, 1, b"visitor"),
+        Some((0, PERM_ACL_GUEST))
+    );
+    assert!(entry(&w, &g).unwrap().shared_login);
+    assert_eq!(
+        login_as(&mut w, &g, 2, b"reader"),
+        Some((0, PERM_ACL_READ_ONLY))
+    );
+    // The admin password still wins over an equal read-only password (the CLI forbids it).
+    set_cstr(
+        &mut w.nodes[0].role.zc.inner_mut().prefs.ro_password,
+        "password",
+    );
+    let a = Client::new(53);
+    assert_eq!(
+        login_as(&mut w, &a, 1, b"password"),
+        Some((1, PERM_ACL_ADMIN))
+    );
+}
+
+#[test]
+fn shared_login_never_changes_a_saved_role_and_admin_login_clears_shared() {
+    let (mut w, c) = world_with_client();
+    w.run(2);
+    set_cstr(
+        &mut w.nodes[0].role.zc.inner_mut().prefs.ro_password,
+        "reader",
+    );
+    set_cstr(
+        &mut w.nodes[0].role.zc.inner_mut().prefs.guest_password,
+        "visitor",
+    );
+    // A saved read-write member logging in with a shared password keeps its role.
+    setperm(&mut w, &c, PERM_ACL_READ_WRITE);
+    for (ts, pw) in [(10, &b"visitor"[..]), (11, b"reader")] {
+        assert_eq!(login_as(&mut w, &c, ts, pw), Some((0, PERM_ACL_READ_WRITE)));
+        let e = entry(&w, &c).unwrap();
+        assert!(e.is_saved() && !e.shared_login, "{pw:?}");
+    }
+    // An admin stays admin.
+    let a = Client::new(54);
+    assert_eq!(
+        login_as(&mut w, &a, 10, b"password"),
+        Some((1, PERM_ACL_ADMIN))
+    );
+    assert_eq!(
+        login_as(&mut w, &a, 11, b"visitor"),
+        Some((1, PERM_ACL_ADMIN))
+    );
+    assert_eq!(
+        login_as(&mut w, &a, 12, b"reader"),
+        Some((1, PERM_ACL_ADMIN))
+    );
+    assert!(entry(&w, &a).unwrap().is_saved());
+    // A shared read-only entry logging in with the admin password becomes a saved admin.
+    let r = Client::new(55);
+    assert_eq!(
+        login_as(&mut w, &r, 10, b"reader"),
+        Some((0, PERM_ACL_READ_ONLY))
+    );
+    let before = acl_saved_bytes(&w);
+    let fx_before = w.fx.len();
+    assert_eq!(
+        login_as(&mut w, &r, 11, b"password"),
+        Some((1, PERM_ACL_ADMIN))
+    );
+    let e = entry(&w, &r).unwrap();
+    assert!(!e.shared_login && e.is_saved() && e.is_admin());
+    assert_eq!(acl_saved_bytes(&w), before + meshcore::acl::ACL_RECORD_SIZE);
+    assert!(
+        w.fx[fx_before..]
+            .iter()
+            .any(|f| f.1.save.contains(SaveMask::ACL)),
+        "the new admin is written at once"
+    );
+}
+
+#[test]
+fn shared_login_never_evicts_a_saved_entry() {
+    let (mut w, _c) = world_with_client();
+    w.run(2);
+    set_cstr(
+        &mut w.nodes[0].role.zc.inner_mut().prefs.ro_password,
+        "reader",
+    );
+    // A full table of saved members.
+    let members: Vec<Client> = (100..132).map(Client::new).collect();
+    for m in &members {
+        setperm(&mut w, m, PERM_ACL_READ_WRITE);
+    }
+    assert_eq!(w.nodes[0].role.handler().acl().len(), 32);
+    // Neither a read-only nor a guest login gets in: no unsaved entry to evict.
+    let r = Client::new(60);
+    assert_eq!(login_as(&mut w, &r, 10, b"reader"), None);
+    assert_eq!(login_as(&mut w, &r, 11, b""), None);
+    assert!(entry(&w, &r).is_none());
+    assert!(members.iter().all(|m| entry(&w, m).is_some()));
+    // The admin password evicts the least active saved member (none is unsaved).
+    w.nodes[0]
+        .role
+        .zc
+        .inner_mut()
+        .acl
+        .get_client_mut(&members[0].pubk())
+        .unwrap()
+        .last_activity = 5;
+    for m in &members[1..] {
+        w.nodes[0]
+            .role
+            .zc
+            .inner_mut()
+            .acl
+            .get_client_mut(&m.pubk())
+            .unwrap()
+            .last_activity = 50;
+    }
+    let a = Client::new(61);
+    assert_eq!(
+        login_as(&mut w, &a, 10, b"password"),
+        Some((1, PERM_ACL_ADMIN))
+    );
+    assert!(entry(&w, &members[0]).is_none());
+    // Make room with one shared entry: a later shared login evicts it, never a member.
+    setperm(&mut w, &members[1], 0); // removes it
+    let s1 = Client::new(62);
+    assert_eq!(
+        login_as(&mut w, &s1, 10, b"reader"),
+        Some((0, PERM_ACL_READ_ONLY))
+    );
+    let s2 = Client::new(63);
+    assert_eq!(login_as(&mut w, &s2, 10, b""), Some((0, PERM_ACL_GUEST)));
+    assert!(entry(&w, &s1).is_none(), "the unsaved entry went");
+    assert!(members[2..].iter().all(|m| entry(&w, m).is_some()));
+    assert!(entry(&w, &a).unwrap().is_admin());
+}
+
+#[test]
+fn blank_relogin_refreshes_last_activity() {
+    let (mut w, c) = world_with_client();
+    w.run(2);
+    admin_login(&mut w, 0, &c, 100);
+    assert_eq!(entry(&w, &c).unwrap().last_activity, T0_RTC);
+    w.nodes[0].rig.rtc.0 += 3600;
+    assert_eq!(login_as(&mut w, &c, 101, b""), Some((1, PERM_ACL_ADMIN)));
+    assert_eq!(entry(&w, &c).unwrap().last_activity, T0_RTC + 3600);
+    // A replayed blank re-login is refused and does not move it.
+    w.nodes[0].rig.rtc.0 += 10;
+    assert_eq!(login_as(&mut w, &c, 101, b""), None);
+    assert_eq!(entry(&w, &c).unwrap().last_activity, T0_RTC + 3600);
 }

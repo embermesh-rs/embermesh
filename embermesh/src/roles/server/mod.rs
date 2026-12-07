@@ -17,7 +17,9 @@ pub(crate) use boot::{
     warn_default_password,
 };
 #[allow(unused_imports)]
-pub(crate) use login::{PwMatch, Secret, ct_eq, is_due, match_password, read_u32};
+pub(crate) use login::{
+    PwMatch, Secret, ct_eq, is_due, match_password, match_server_password, read_u32,
+};
 #[allow(unused_imports)]
 pub(crate) use replay::{
     ClockAnchor, ReplyEchoGuard, TsFlush, admin_last, echo_plain, is_own_reply, note_reply,

@@ -61,7 +61,10 @@ illegal where you are, so it listens but does not transmit.
 | Time to type the BLE PIN | 15 s from connect | 15 s to start pairing, then 60 s from passkey entry |
 | Bonded link below authenticated level | Kept | Disconnected |
 | `setperm` | Saved later | Saved at once |
-| Room guest login when the access list is full | Evicts the least-active user | Evicts guests only; refused if none; admins are never evicted |
+| Room guest login when the access list is full | Evicts the least-active user. MeshCore 1.19 evicts an unsaved entry (a guest) first, else the least-active saved non-admin | Evicts guests only; refused if none; admins are never evicted |
+| Read-only password (`set ro.password`, MeshCore 1.19) | Not in ZephCore 1.18.3. MeshCore 1.19: the repeater gives role read-only (1) | The same on the repeater. The room server keeps the password and does not use it, as MeshCore |
+| Shared (guest and read-only) logins, MeshCore 1.19 | Not in ZephCore 1.18.3. MeshCore 1.19: kept in RAM only, never saved; a shared login never changes a saved entry's role and never evicts a saved entry (refused when the list holds no unsaved one); the admin password clears the flag; an admin login evicts unsaved entries first | The same, compared in constant time, and the replay check comes before the entry is added, so a refused login evicts nobody |
+| Blank re-login and activity | MeshCore 1.19 marks the client active (ZephCore 1.18.3 does not) | Marks it active, as MeshCore 1.19, on the repeater, room server and sensor |
 
 ## Bluetooth services
 

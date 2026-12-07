@@ -34,6 +34,8 @@ pub(crate) fn is_due(now: u32, deadline: u32) -> bool {
 pub(crate) enum PwMatch {
     /// The admin password.
     Admin,
+    /// The read-only password ([`match_server_password`] only).
+    ReadOnly,
     /// The guest password.
     Guest,
     /// Neither.
@@ -57,6 +59,51 @@ pub(crate) fn match_password(rx: &[u8], admin: &[u8; 16], guest: &[u8; 16]) -> P
     received.zeroize();
     if admin_match {
         PwMatch::Admin
+    } else if guest_match {
+        PwMatch::Guest
+    } else {
+        PwMatch::None
+    }
+}
+
+/// A stored password (a NUL-terminated prefs buffer) zero-padded to 16 bytes, cut to 15 as
+/// `strnlen` does; wiped on drop.
+pub(crate) fn padded_password(stored: &[u8]) -> zeroize::Zeroizing<[u8; 16]> {
+    let mut b = zeroize::Zeroizing::new([0u8; 16]);
+    let s = stored.split(|&c| c == 0).next().unwrap_or_default();
+    let n = s.len().min(15);
+    b[..n].copy_from_slice(&s[..n]);
+    b
+}
+
+/// The MeshCore 1.19 server password check of the repeater and the sensor (`handleLoginReq`):
+/// admin, then read-only (`ro_password[0] && strcmp(...)`), then guest; all compared in constant
+/// time over 16 bytes, as [`match_password`]. An empty admin or read-only password never
+/// matches. An empty guest password matches an empty request (the repeater's rule) unless
+/// `guest_blank_disables` (the sensor's: a blank guest password disables guests).
+pub(crate) fn match_server_password(
+    rx: &[u8],
+    admin: &[u8],
+    ro: &[u8],
+    guest: &[u8],
+    guest_blank_disables: bool,
+) -> PwMatch {
+    let (admin, ro, guest) = (
+        padded_password(admin),
+        padded_password(ro),
+        padded_password(guest),
+    );
+    let mut received = [0u8; 16];
+    let n = rx.len().min(15);
+    received[..n].copy_from_slice(&rx[..n]);
+    let admin_match = ct_eq(&received, &admin[..]) & (admin[0] != 0);
+    let ro_match = ct_eq(&received, &ro[..]) & (ro[0] != 0);
+    let guest_match = ct_eq(&received, &guest[..]) & (guest[0] != 0 || !guest_blank_disables);
+    received.zeroize();
+    if admin_match {
+        PwMatch::Admin
+    } else if ro_match {
+        PwMatch::ReadOnly
     } else if guest_match {
         PwMatch::Guest
     } else {
@@ -95,6 +142,38 @@ mod tests {
             match_password(b"0123456789abcdefXYZ", &pw(b"0123456789abcde"), &g),
             PwMatch::Admin
         );
+    }
+
+    #[test]
+    fn match_server_password_cases() {
+        let m = |rx: &[u8], a: &[u8], r: &[u8], g: &[u8], off: bool| {
+            match_server_password(rx, a, r, g, off)
+        };
+        assert_eq!(m(b"adm", b"adm", b"ro", b"gst", false), PwMatch::Admin);
+        assert_eq!(m(b"ro", b"adm", b"ro", b"gst", false), PwMatch::ReadOnly);
+        assert_eq!(m(b"gst", b"adm", b"ro", b"gst", false), PwMatch::Guest);
+        assert_eq!(m(b"x", b"adm", b"ro", b"gst", false), PwMatch::None);
+        // Order: admin, read-only, guest (upstream's if-chain).
+        assert_eq!(m(b"s", b"s", b"s", b"s", false), PwMatch::Admin);
+        assert_eq!(m(b"s", b"a", b"s", b"s", false), PwMatch::ReadOnly);
+        // An empty read-only password is off; an empty admin password never matches.
+        assert_eq!(m(b"", b"adm", b"", b"g", false), PwMatch::None);
+        assert_eq!(m(b"", b"", b"", b"g", true), PwMatch::None);
+        // Repeater: an empty guest password matches an empty request; sensor: it is off.
+        assert_eq!(m(b"", b"adm", b"", b"", false), PwMatch::Guest);
+        assert_eq!(m(b"", b"adm", b"", b"", true), PwMatch::None);
+        // NUL-terminated stored buffers, cut to 15 bytes.
+        assert_eq!(
+            m(
+                b"0123456789abcdefX",
+                b"a",
+                b"0123456789abcdef\0",
+                b"g",
+                true
+            ),
+            PwMatch::ReadOnly
+        );
+        assert_eq!(m(b"ro", b"a", b"ro\0junk", b"g", true), PwMatch::ReadOnly);
     }
 
     #[test]

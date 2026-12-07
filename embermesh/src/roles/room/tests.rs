@@ -2167,3 +2167,41 @@ fn access_list_treats_missing_reserved_bytes_as_zero() {
     r.run(800);
     assert!(r.replies_to(&a, t).is_empty());
 }
+
+/// MeshCore 1.19: a blank re-login marks the client active, so after a reboot (activity is not
+/// saved) its pushes resume at once instead of after its next keep-alive or request.
+#[test]
+fn blank_relogin_after_a_reboot_resumes_pushes_at_once() {
+    let (r, a) = room_with_admin();
+    let mut r = reboot(r, 0);
+    assert_eq!(
+        r.handler()
+            .acl()
+            .get_client(&a.pubk())
+            .unwrap()
+            .last_activity,
+        0,
+        "activity is not saved"
+    );
+    let rep = r.rep();
+    let t = r.t;
+    r.send(&a.login(&rep, 101, 0, b"", ROUTE_TYPE_DIRECT), 400);
+    assert_eq!(r.replies_to(&a, t).len(), 1, "blank re-login answered");
+    assert_eq!(
+        r.handler()
+            .acl()
+            .get_client(&a.pubk())
+            .unwrap()
+            .last_activity,
+        T0_RTC
+    );
+    set_guest_password(&mut r, "club");
+    let b = Client::new(20);
+    login(&mut r, &b, 100, 0, b"club");
+    r.send(&b.txt(&rep, 200, TXT_TYPE_PLAIN, "after reboot"), 100);
+    r.rig.rtc.0 = T0_RTC + 10;
+    let d = r
+        .next_push_to(&a, 4_000)
+        .expect("pushed without a keep-alive");
+    assert_eq!(&d[9..21], b"after reboot");
+}

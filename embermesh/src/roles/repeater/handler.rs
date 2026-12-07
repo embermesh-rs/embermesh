@@ -15,7 +15,8 @@
 
 use heapless::{Deque, Vec};
 use meshcore::acl::{
-    ClientAcl, OUT_PATH_UNKNOWN, PERM_ACL_ADMIN, PERM_ACL_GUEST, PERM_ACL_ROLE_MASK,
+    ClientAcl, OUT_PATH_UNKNOWN, PERM_ACL_ADMIN, PERM_ACL_GUEST, PERM_ACL_READ_ONLY,
+    PERM_ACL_ROLE_MASK,
 };
 use meshcore::advert::{ADV_TYPE_REPEATER, AdvertDataBuilder, AdvertDataParser};
 use meshcore::consts::{
@@ -53,7 +54,7 @@ use crate::roles::server::pktlog::PacketLog;
 use crate::roles::server::{
     ClockAnchor, PwMatch, ReplyEchoGuard, ReplyRoute, ReplyScope, ScopeChoice, Secret, StatsInput,
     TsFlush, admin_last, choose_reply_route, choose_reply_scope, copy_path, hop_limit_exceeded,
-    is_due, is_own_reply, is_unscoped_flood, match_password, note_reply, read_u32,
+    is_due, is_own_reply, is_unscoped_flood, match_server_password, note_reply, read_u32,
 };
 use crate::uplink::addon::{NoUplink, UplinkHook};
 
@@ -602,29 +603,33 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
                 self.login_rate_limited = self.login_rate_limited.saturating_add(1);
                 return 0;
             }
-            // Zero-padded, full-width constant-time compare (strnlen caps at 15).
-            let mut admin_pw = [0u8; 16];
-            let mut guest_pw = [0u8; 16];
-            let a = cstr_bytes(&self.prefs.password);
-            admin_pw[..a.len().min(15)].copy_from_slice(&a[..a.len().min(15)]);
-            let g = cstr_bytes(&self.prefs.guest_password);
-            guest_pw[..g.len().min(15)].copy_from_slice(&g[..g.len().min(15)]);
-            // An empty admin password disables admin login (it would match an empty request).
-            let matched = match_password(c_str(text), &admin_pw, &guest_pw);
-            admin_pw.zeroize();
-            guest_pw.zeroize();
-            let perms = if matched == PwMatch::Admin {
-                PERM_ACL_ADMIN
-            } else if matched == PwMatch::Guest {
-                PERM_ACL_GUEST
-            } else {
-                // A wrong password counts against the limit; once it is spent, `blocked` above
-                // refuses every password until the window ends.
-                if !self.login_fail_limiter.allow(now_rtc) {
-                    self.login_rate_limited = self.login_rate_limited.saturating_add(1);
+            // Zero-padded, full-width constant-time compare (strnlen caps at 15): admin, then
+            // the read-only password (MeshCore 1.19; empty = off), then guest. An empty admin
+            // password disables admin login (it would match an empty request); an empty guest
+            // password matches an empty request, as upstream.
+            let matched = match_server_password(
+                c_str(text),
+                &self.prefs.password,
+                &self.prefs.ro_password,
+                &self.prefs.guest_password,
+                false,
+            );
+            let perms = match matched {
+                PwMatch::Admin => PERM_ACL_ADMIN,
+                PwMatch::ReadOnly => PERM_ACL_READ_ONLY,
+                PwMatch::Guest => PERM_ACL_GUEST,
+                PwMatch::None => {
+                    // A wrong password counts against the limit; once it is spent, `blocked`
+                    // above refuses every password until the window ends.
+                    if !self.login_fail_limiter.allow(now_rtc) {
+                        self.login_rate_limited = self.login_rate_limited.saturating_add(1);
+                    }
+                    return 0;
                 }
-                return 0;
             };
+            // The guest and read-only passwords are shared: such a login is RAM-only, never
+            // saved, and never changes a saved entry's role (MeshCore 1.19 `shared_login`).
+            let shared = perms != PERM_ACL_ADMIN;
 
             // The replay check comes before the entry is added, so a refused login evicts
             // nobody. An admin login (the admin password, or an entry that is already admin)
@@ -643,9 +648,10 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
             if sender_ts <= newest {
                 return 0; // possible replay
             }
-            // A guest login may only evict another guest.
-            let entry = if perms == PERM_ACL_GUEST {
-                self.acl.put_guest_client(sender)
+            // A shared login only evicts an unsaved entry, and is refused when there is none;
+            // an admin login evicts unsaved entries first, never an admin.
+            let entry = if shared {
+                self.acl.put_shared_client(sender, 0)
             } else {
                 self.acl.put_client(sender, 0)
             };
@@ -658,11 +664,17 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
             // A password login clears a forged request mark.
             client.last_req_timestamp = sender_ts;
             self.ts_flush.note(ctx.millis());
-            client.last_activity = now_rtc;
-            // The role only ever escalates; revoking admin is for the CLI.
-            if !client.is_admin() {
+            if !shared {
+                // The admin password makes the entry a saved admin.
+                client.permissions &= !PERM_ACL_ROLE_MASK;
+                client.permissions |= PERM_ACL_ADMIN;
+                client.shared_login = false;
+            } else if !client.is_saved() {
+                // A shared password sets the role of an unsaved entry only: a saved one (an
+                // admin, or a `setperm` role) keeps its role and stays saved.
                 client.permissions &= !PERM_ACL_ROLE_MASK;
                 client.permissions |= perms;
+                client.shared_login = true;
             }
             client.shared_secret = *secret;
             if client.is_admin() && (client.permissions != prev_perms || secret_changed) {
@@ -697,6 +709,9 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
         let Some(client) = self.acl.get_client_mut(&sender.pub_key) else {
             return 0;
         };
+        // Every accepted login, a blank re-login included, marks the client active (MeshCore
+        // 1.19), so an active client is not the first evicted.
+        client.last_activity = now_rtc;
         if is_flood {
             client.out_path_len = OUT_PATH_UNKNOWN;
         }
