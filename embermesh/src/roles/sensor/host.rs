@@ -255,9 +255,12 @@ impl<R: Radio> CliHost for Host<'_, '_, R> {
     fn console_write(&mut self, bytes: &[u8]) {
         self.sys.console.write(bytes);
     }
-    /// `io`: the board's GPIO word. Writes are not passed on.
+    /// `io`: the board's GPIO word.
     fn gpio(&mut self) -> u32 {
         self.sys.board.gpio()
+    }
+    fn set_gpio(&mut self, v: u32) {
+        self.sys.board.set_gpio(v);
     }
 
     fn update_advert_timer(&mut self) {

@@ -256,6 +256,12 @@ pub struct FakeGps {
     pub state: core::cell::Cell<crate::gps::GpsState>,
     /// `request_fresh_fix` calls.
     pub fresh: core::cell::Cell<u32>,
+    /// `start_once` calls.
+    pub once: core::cell::Cell<u32>,
+    /// The first-fix window last set, seconds.
+    pub first_fix: core::cell::Cell<u32>,
+    /// What `fix_stats` reports.
+    pub stats: core::cell::Cell<crate::cli::GpsFixStats>,
 }
 
 impl crate::gps::GpsLink for FakeGps {
@@ -284,6 +290,16 @@ impl crate::gps::GpsLink for FakeGps {
     }
     fn request_fresh_fix(&self) {
         self.fresh.set(self.fresh.get() + 1);
+    }
+    fn start_once(&self) -> bool {
+        self.once.set(self.once.get() + 1);
+        true
+    }
+    fn set_first_fix_timeout_s(&self, sec: u32) {
+        self.first_fix.set(sec);
+    }
+    fn fix_stats(&self) -> crate::cli::GpsFixStats {
+        self.stats.get()
     }
     fn poll_interval_s(&self) -> u32 {
         self.interval.get()

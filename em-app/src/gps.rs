@@ -19,7 +19,7 @@ use embassy_futures::select::{Either3, select3};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
-use embermesh::cli::{GpsInfo, GpsState as Duty};
+use embermesh::cli::{GpsFixStats, GpsInfo, GpsState as Duty};
 use embermesh::gps::nmea::{Nmea, Solution, Solver};
 pub use embermesh::gps::{GpsFix, GpsLink, GpsState, MIN_GPS_UTC};
 use embermesh::role::MeshEvent;
@@ -94,6 +94,11 @@ pub(crate) struct Shared {
     server: bool,
     fresh: bool,
     ui_toggle: Option<bool>,
+    /// `gps once` switched the receiver on for one window: switch it off again after a fix or
+    /// a window without one.
+    once_off: bool,
+    /// The cold-start window in milliseconds (`gps firstfix`); 0 = no limit.
+    first_fix_ms: u32,
     // Published by the core.
     available: bool,
     duty: Duty,
@@ -108,6 +113,14 @@ pub(crate) struct Shared {
     next_wake_ms: u32,
     /// When the current acquire window began.
     acq_since_ms: u32,
+    /// The current window has validated a fix already (time to first fix is taken once).
+    window_fixed: bool,
+    /// `gps fix_stats`: the last and the longest time to first fix (ms), and the runs of
+    /// windows with and without a fix.
+    ttff_last_ms: u32,
+    ttff_max_ms: u32,
+    fix_run: u32,
+    miss_run: u32,
     synced_at: Option<u32>,
     pending: Option<GpsFix>,
     ok: u32,
@@ -125,6 +138,8 @@ impl Shared {
             server: false,
             fresh: false,
             ui_toggle: None,
+            once_off: false,
+            first_fix_ms: COLD_MS,
             available: false,
             duty: Duty::Off,
             sats: 0,
@@ -137,6 +152,11 @@ impl Shared {
             last_fix_ms: None,
             next_wake_ms: 0,
             acq_since_ms: 0,
+            window_fixed: false,
+            ttff_last_ms: 0,
+            ttff_max_ms: 0,
+            fix_run: 0,
+            miss_run: 0,
             synced_at: None,
             pending: None,
             ok: 0,
@@ -208,17 +228,21 @@ impl Core {
         }
     }
 
-    fn window_ms(&self, sh: &Shared) -> u32 {
-        if sh.server || self.standby_off || (!self.first_fix && !self.first_used) {
-            COLD_MS
+    /// The acquire window; `None` is no limit (`gps firstfix 0`, cold windows only).
+    fn window_ms(&self, sh: &Shared) -> Option<u32> {
+        if sh.server {
+            Some(COLD_MS)
+        } else if self.standby_off || (!self.first_fix && !self.first_used) {
+            (sh.first_fix_ms != 0).then_some(sh.first_fix_ms)
         } else {
-            ACQUIRE_MS
+            Some(ACQUIRE_MS)
         }
     }
 
     fn start_acquiring(&mut self, sh: &mut Shared, now: u32) -> Hw {
         sh.duty = Duty::Acquiring;
         sh.acq_since_ms = now;
+        sh.window_fixed = false;
         self.good = 0;
         self.nmea.reset_line();
         self.solver.clear();
@@ -227,7 +251,10 @@ impl Core {
             self.probe_base = self.nmea.accepted();
             self.probe_at = Some(now.wrapping_add(PROBE_MS));
         }
-        self.deadline = (self.interval_s != 0).then(|| now.wrapping_add(self.window_ms(sh)));
+        self.deadline = self
+            .window_ms(sh)
+            .filter(|_| self.interval_s != 0)
+            .map(|w| now.wrapping_add(w));
         sh.power_on += 1;
         Hw::On
     }
@@ -288,7 +315,7 @@ impl Core {
                 Duty::Acquiring if self.interval_s == 0 => self.deadline = None,
                 Duty::Acquiring => {
                     if self.deadline.is_none() {
-                        self.deadline = Some(now.wrapping_add(self.window_ms(sh)));
+                        self.deadline = self.window_ms(sh).map(|w| now.wrapping_add(w));
                     }
                 }
                 Duty::Standby if self.interval_s == 0 => {
@@ -306,7 +333,7 @@ impl Core {
             match sh.duty {
                 Duty::Standby => return Some(self.start_acquiring(sh, now)),
                 Duty::Acquiring if self.interval_s != 0 => {
-                    self.deadline = Some(now.wrapping_add(self.window_ms(sh)));
+                    self.deadline = self.window_ms(sh).map(|w| now.wrapping_add(w));
                 }
                 _ => {}
             }
@@ -323,7 +350,18 @@ impl Core {
             self.deadline = None;
             return match sh.duty {
                 Duty::Standby => Some(self.start_acquiring(sh, now)),
-                Duty::Acquiring => Some(self.go_standby(sh, now)),
+                Duty::Acquiring => {
+                    // A window with no validated fix.
+                    if !sh.window_fixed {
+                        sh.fix_run = 0;
+                        sh.miss_run = sh.miss_run.saturating_add(1);
+                    }
+                    // `gps once` is over, fix or not.
+                    if core::mem::take(&mut sh.once_off) {
+                        sh.want_on = false;
+                    }
+                    Some(self.go_standby(sh, now))
+                }
                 _ => None,
             };
         }
@@ -383,6 +421,16 @@ impl Core {
             return (None, false);
         }
         // Validated.
+        if !sh.window_fixed {
+            sh.window_fixed = true;
+            let ttff = now.wrapping_sub(sh.acq_since_ms);
+            sh.ttff_last_ms = ttff;
+            sh.ttff_max_ms = sh.ttff_max_ms.max(ttff);
+            sh.fix_run = sh.fix_run.saturating_add(1);
+            sh.miss_run = 0;
+        }
+        // `gps once`: the one fix is in; the service call after this switches the receiver off.
+        sh.want_on &= !core::mem::take(&mut sh.once_off);
         let first_ever = !self.first_fix;
         self.first_fix = true;
         self.good = 0;
@@ -480,8 +528,40 @@ impl GpsLink for GpsHandle {
         with(|s| s.want_on)
     }
     fn set_enabled(&self, on: bool) {
-        with(|s| s.want_on = on);
+        with(|s| {
+            s.want_on = on;
+            s.once_off = false;
+        });
         WAKE.signal(());
+    }
+    fn start_once(&self) -> bool {
+        let started = with(|s| {
+            if !s.available {
+                return false;
+            }
+            if s.want_on {
+                // Already on: wake it or extend the window.
+                s.fresh = true;
+            } else {
+                s.want_on = true;
+                s.once_off = true;
+            }
+            true
+        });
+        WAKE.signal(());
+        started
+    }
+    fn set_first_fix_timeout_s(&self, sec: u32) {
+        with(|s| s.first_fix_ms = sec.saturating_mul(1000));
+        WAKE.signal(());
+    }
+    fn fix_stats(&self) -> GpsFixStats {
+        with(|s| GpsFixStats {
+            last_ttff_ms: s.ttff_last_ms,
+            max_ttff_ms: s.ttff_max_ms,
+            consecutive_fixes: s.fix_run,
+            consecutive_misses: s.miss_run,
+        })
     }
     fn state(&self) -> GpsState {
         state()
@@ -751,6 +831,92 @@ mod tests {
         assert_eq!(r.advance(299_000), []);
         assert_eq!(r.advance(1_000), [Hw::On]);
         assert!(r.sh.have_pos);
+    }
+
+    #[test]
+    fn gps_once_switches_off_after_the_fix() {
+        let mut r = Rig::new(T1);
+        // As `start_once` does with the receiver off.
+        r.sh.want_on = true;
+        r.sh.once_off = true;
+        assert_eq!(r.service(), [Hw::On]);
+        let (hw, posted) = r.feed(5, 1, 8, "251126");
+        assert_eq!(hw, [Hw::Off]);
+        assert!(posted);
+        // The request is spent and so is the switch; the service call powers the module down.
+        assert!(!r.sh.once_off && !r.sh.want_on);
+        assert_eq!(r.service(), [Hw::Off]);
+        assert_eq!(r.sh.duty, Duty::Off);
+        assert!(r.sh.have_pos, "the position stays known");
+    }
+
+    #[test]
+    fn gps_once_switches_off_after_a_window_without_a_fix() {
+        let mut r = Rig::new(T1);
+        r.sh.want_on = true;
+        r.sh.once_off = true;
+        assert_eq!(r.service(), [Hw::On]);
+        assert_eq!(r.advance(300_000), [Hw::Off, Hw::Off]);
+        assert!(!r.sh.once_off && !r.sh.want_on);
+        assert_eq!(r.sh.duty, Duty::Off);
+        // A receiver the user switched on stays on after its windows.
+        let mut r = Rig::new(T1);
+        r.on();
+        assert_eq!(r.advance(300_000), [Hw::Off]);
+        assert!(r.sh.want_on && r.sh.duty == Duty::Standby);
+    }
+
+    #[test]
+    fn fix_stats_count_windows_and_times_to_first_fix() {
+        let mut r = Rig::new(T1);
+        r.on();
+        assert_eq!((r.sh.ttff_max_ms, r.sh.fix_run, r.sh.miss_run), (0, 0, 0));
+        // A window with no fix.
+        assert_eq!(r.advance(300_000), [Hw::Off]);
+        assert_eq!((r.sh.fix_run, r.sh.miss_run), (0, 1));
+        // The next one finds a fix after about five seconds.
+        assert_eq!(r.advance(300_000), [Hw::On]);
+        let (hw, _) = r.feed(5, 1, 8, "251126");
+        assert_eq!(hw, [Hw::Off]);
+        assert_eq!((r.sh.fix_run, r.sh.miss_run), (1, 0));
+        assert_eq!(r.sh.ttff_last_ms, 5000);
+        assert_eq!(r.sh.ttff_max_ms, 5000);
+        // Then a miss again; the times stay, the runs restart.
+        assert_eq!(r.advance(300_000), [Hw::On]);
+        assert_eq!(r.advance(300_000), [Hw::Off]);
+        assert_eq!((r.sh.fix_run, r.sh.miss_run), (0, 1));
+        assert_eq!((r.sh.ttff_last_ms, r.sh.ttff_max_ms), (5000, 5000));
+        // A slower fix raises the maximum only.
+        assert_eq!(r.advance(300_000), [Hw::On]);
+        r.feed(10, 0, 0, "251126");
+        let (hw, _) = r.feed(5, 1, 8, "251126");
+        assert_eq!(hw, [Hw::Off]);
+        assert_eq!((r.sh.ttff_last_ms, r.sh.ttff_max_ms), (15_000, 15_000));
+        assert_eq!(r.sh.fix_run, 1);
+    }
+
+    #[test]
+    fn first_fix_timeout_sets_the_cold_window() {
+        let mut r = Rig::new(T1);
+        r.sh.first_fix_ms = 60_000;
+        r.on();
+        assert_eq!(r.advance(59_999), []);
+        assert_eq!(r.advance(1), [Hw::Off]);
+        // No limit: it acquires until it has a fix.
+        let mut r = Rig::new(T1);
+        r.sh.first_fix_ms = 0;
+        r.on();
+        assert_eq!(r.advance(3_600_000), []);
+        assert_eq!(r.sh.duty, Duty::Acquiring);
+        let (hw, _) = r.feed(5, 1, 8, "251126");
+        assert_eq!(hw, [Hw::Off]);
+        // A server keeps its fixed time-sync window.
+        let mut r = Rig::new(T1);
+        r.sh.server = true;
+        r.sh.first_fix_ms = 0;
+        r.on();
+        assert_eq!(r.advance(299_999), []);
+        assert_eq!(r.advance(1), [Hw::Off]);
     }
 
     #[test]

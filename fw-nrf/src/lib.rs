@@ -986,6 +986,10 @@ where
                 Ro::KIND != RoleKind::Companion,
                 p.gps_enabled != 0,
             );
+            // `gps firstfix`: -1 keeps the built-in cold-start window.
+            if let Ok(first_fix) = u32::try_from(p.gps_first_fix) {
+                em_app::gps::GpsHandle.set_first_fix_timeout_s(first_fix);
+            }
             spawn!(spawner, "gps", chip::gps::gps_task(hw));
         }
     }
