@@ -173,7 +173,13 @@ mod tests {
 
     #[test]
     fn a_matching_info_passes() {
-        for b in ["xiao-nrf52840", "heltec-t1", "rak3401-1w", "lilygo-techo"] {
+        for b in [
+            "xiao-nrf52840",
+            "heltec-t1",
+            "rak3401-1w",
+            "rak4631",
+            "lilygo-techo",
+        ] {
             let c = check(&good(b), b, Some(SERIAL)).unwrap();
             assert_eq!(c.has_ext, b == "xiao-nrf52840" || b == "lilygo-techo");
             assert_eq!(c.files.len(), 2 + usize::from(c.has_ext));

@@ -353,6 +353,11 @@ pub struct FakeBoard {
     /// A position (lat, lon, alt) `query_sensors` adds on channel 1 for a mask with
     /// `TELEM_PERM_LOCATION`; `None` adds nothing.
     pub location: Option<(f32, f32, f32)>,
+    /// Environment sensor readings `query_sensors` adds after the GPS record for a mask with
+    /// `TELEM_PERM_ENVIRONMENT`; `None` adds nothing.
+    pub env: Option<crate::environment::EnvSnapshot>,
+    /// The clock (ms since boot) the environment readings are judged against.
+    pub env_now_ms: u64,
 }
 
 impl Default for FakeBoard {
@@ -368,6 +373,8 @@ impl Default for FakeBoard {
             shutdown_reason: "None",
             gps: None,
             location: None,
+            env: None,
+            env_now_ms: 0,
         }
     }
 }
@@ -399,12 +406,16 @@ impl Board for FakeBoard {
         self.gps.as_ref().map(|g| g as &dyn crate::gps::GpsLink)
     }
     fn query_sensors(&mut self, perm_mask: u8, out: &mut crate::board::TelemetryLpp) -> bool {
-        match self.location {
-            Some((lat, lon, alt)) if perm_mask & crate::gps::TELEM_PERM_LOCATION != 0 => {
-                out.add_gps(1, lat, lon, alt).is_ok()
-            }
-            _ => false,
+        let mut any = false;
+        if let Some((lat, lon, alt)) = self.location
+            && perm_mask & crate::gps::TELEM_PERM_LOCATION != 0
+        {
+            any |= out.add_gps(1, lat, lon, alt).is_ok();
         }
+        if let Some(env) = &self.env {
+            any |= crate::environment::append_environment(env, perm_mask, self.env_now_ms, out);
+        }
+        any
     }
 }
 

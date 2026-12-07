@@ -60,6 +60,12 @@ jobs:
       # The experimental `-cryptov2` companion (cargo xtask build <board> companion --crypto-v2).
       - name: clippy (lib and bins, crypto-v2)
         run: cargo clippy --locked --lib --bins --features crypto-v2 -- -D warnings
+      # The RAK4631 images carry the WisBlock environment sensors (`env-sensors`); with `gps` too, the
+      # two arms of `query_sensors` together.
+      - name: clippy (lib and bins, env-sensors)
+        run: cargo clippy --locked --lib --bins --features env-sensors -- -D warnings
+      - name: clippy (lib and bins, gps and env-sensors)
+        run: cargo clippy --locked --lib --bins --features gps,env-sensors -- -D warnings
       # nRF54L15: a different chip feature and target (the chips cannot be built together, so there is
       # no --all-features here).
       - name: clippy (nRF54L15, lib and bins)

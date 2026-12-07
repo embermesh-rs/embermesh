@@ -86,7 +86,7 @@ pub const TELEM_PERM_BASE: u8 = 0x01;
 /// `TELEM_PERM_LOCATION`.
 pub const TELEM_PERM_LOCATION: u8 = crate::gps::TELEM_PERM_LOCATION;
 /// `TELEM_PERM_ENVIRONMENT`.
-pub const TELEM_PERM_ENVIRONMENT: u8 = 0x04;
+pub const TELEM_PERM_ENVIRONMENT: u8 = crate::environment::TELEM_PERM_ENVIRONMENT;
 /// `TELEM_MODE_ALLOW_FLAGS`.
 const TELEM_MODE_ALLOW_FLAGS: u8 = 1;
 /// `TELEM_MODE_ALLOW_ALL`.
@@ -397,6 +397,11 @@ pub struct CompanionHandler {
     pub(crate) gps_alt_m: f32,
     /// A telemetry request that asked for the location wants a fresher fix next time.
     pub(crate) gps_fresh: bool,
+    /// The board's environment records (`query_sensors` with only `TELEM_PERM_ENVIRONMENT`, so
+    /// no GPS record), taken at the start of each step, for telemetry. Raw CayenneLPP bytes in a
+    /// `Vec`, not a `TelemetryLpp`: the role's blank must be all zero (`.bss.em_role`), and
+    /// `CayenneLpp::new` sets its byte limit.
+    pub(crate) env_lpp: Vec<u8, { MAX_PACKET_PAYLOAD - 4 }>,
     pub(crate) cli_queue: Deque<RemoteCli, REMOTE_CLI_QUEUE>,
     /// Messages that arrived intact this poll, for damaged-packet recovery to hide its copies.
     /// Filled only while recovery is on.
@@ -513,6 +518,7 @@ impl CompanionHandler {
             gps_lon: 0.0,
             gps_alt_m: 0.0,
             gps_fresh: false,
+            env_lpp: Vec::new(),
             cli_queue: Deque::new(),
             dmg_intact: Deque::new(),
             cli_last_ts: [([0; 8], 0, 0); CLI_REPLAY_SLOTS],
@@ -899,7 +905,8 @@ impl CompanionHandler {
     }
 
     /// `appendSelfTelemetry`: battery, the GPS position (a real fix only, with
-    /// `TELEM_PERM_LOCATION`), then the MCU temperature. A location request also asks for a
+    /// `TELEM_PERM_LOCATION`), the board's environment sensors (with `TELEM_PERM_ENVIRONMENT`),
+    /// then the MCU temperature. A location request also asks for a
     /// fresher fix, so the next one is current.
     pub(crate) fn self_telemetry(&mut self, permissions: u8, out: &mut [u8]) -> usize {
         let mut lpp = CayenneLpp::<{ MAX_PACKET_PAYLOAD - 4 }>::new();
@@ -915,14 +922,38 @@ impl CompanionHandler {
             }
             self.gps_fresh = true;
         }
+        // The telemetry so far, then the board's sensors (`sensors.querySensors`) after the GPS
+        // record. The cache holds the environment records only, so the GPS is not added twice.
+        // `CayenneLpp` has no raw append, so the records are copied whole into `buf`.
+        const CAP: usize = MAX_PACKET_PAYLOAD - 4;
+        let mut buf = [0u8; CAP];
+        let head = lpp.as_bytes();
+        let mut n = head.len();
+        buf[..n].copy_from_slice(head);
+        if permissions & TELEM_PERM_ENVIRONMENT != 0 {
+            let src = &self.env_lpp[..];
+            let mut i = 0;
+            while i + 2 <= src.len() {
+                let end = i + 2 + meshcore::lpp::LppData::data_size(src[i + 1]);
+                if end > src.len() || n + (end - i) > CAP {
+                    break;
+                }
+                buf[n..n + end - i].copy_from_slice(&src[i..end]);
+                n += end - i;
+                i = end;
+            }
+        }
         if let Some(t) = self.temperature_c
             && !t.is_nan()
         {
-            let _ = lpp.add_temperature(TELEM_CHANNEL_SELF, t);
+            let mut tl = CayenneLpp::<4>::new();
+            if tl.add_temperature(TELEM_CHANNEL_SELF, t).is_ok() && n + tl.len() <= CAP {
+                buf[n..n + tl.len()].copy_from_slice(tl.as_bytes());
+                n += tl.len();
+            }
         }
-        let b = lpp.as_bytes();
-        let n = b.len().min(out.len());
-        out[..n].copy_from_slice(&b[..n]);
+        let n = n.min(out.len());
+        out[..n].copy_from_slice(&buf[..n]);
         n
     }
 

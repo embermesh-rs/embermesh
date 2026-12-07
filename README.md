@@ -34,9 +34,16 @@ ESP32-S3; the RAK3112 ones are for development and test only (see
 | Heltec Mesh Node T1 | nRF52840 | SX1262 | all five | UF2 |
 | LilyGo T-Echo | nRF52840 | SX1262 | all five | UF2 |
 | RAK3401 + RAK13302 1 W | nRF52840 | SX1262 | companion, repeater | UF2 |
+| RAK4631 WisBlock core | nRF52840 | SX1262 | all five, with RAK1901 and RAK1906 sensor support | UF2. Untested on hardware: development and test only, built but not released |
 | Seeed XIAO nRF54L15 + Wio-SX1262 | nRF54L15 | SX1262 | all five | SWD (`probe-rs` and the scripts in `fw-nrf/tools/`) |
 | Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | SX1262 | all five, the observer, and repeater and room server with the MQTT uplink | `cargo xtask flash` over USB (`espflash`) |
 | RAK3112 (ESP32-S3 module of the RAK3312 core) | ESP32-S3 | SX1262 | repeater, room server, sensor, KISS, observer | Development and test only: built, not released |
+
+The RAK4631 images read WisBlock environment sensors: a RAK1901 (SHTC3: temperature, humidity) and
+a RAK1906 (BME680: temperature, humidity, pressure, altitude, gas resistance), as telemetry for
+requesters with the environment permission. Neither sensor has run on hardware. The RAK4631 and
+RAK3401 report the same identity to the stock bootloader: use the full board name `rak4631` (`rak`
+is the RAK3401) and check `--serial`.
 
 The nRF54L15 and ESP32-S3 ports are the newest. Back up the node before you flash it, and read the
 status note in [docs/flashing.md](docs/flashing.md#xiao-nrf54l15-swd) and the
@@ -106,6 +113,7 @@ out next to it (`../ember-meshcore`), see [docs/building.md](docs/building.md).
 |---|---|
 | `embermesh/` | Roles, CLI, prefs and the transmit guard (no hardware access) |
 | `em-radio/` | Radio drivers |
+| `em-sensors/` | I2C environment sensor drivers (SHTC3 and BME680) |
 | `em-app/` | Storage, BLE, USB and companion link, clock |
 | `em-host/` | Host simulator and test scenarios |
 | `em-conformance/` | Replays the `ember-meshcore` golden vectors into the roles, CLI and prefs |

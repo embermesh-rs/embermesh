@@ -8,7 +8,7 @@ not obvious.
 
 - Check out `ember-meshcore` beside this repo: `<workspace>/embermesh` and `<workspace>/ember-meshcore`.
   The crates depend on `../../ember-meshcore`. CI uses the ref in `.github/ember-meshcore-ref`.
-- Root workspace (stable Rust): `embermesh`, `em-radio`, `em-app`, `em-host`, `em-conformance`, `em-maint`, `em-flashrules`, `em-backup`, `em-web`, `xtask`.
+- Root workspace (stable Rust): `embermesh`, `em-radio`, `em-app`, `em-host`, `em-conformance`, `em-maint`, `em-flashrules`, `em-backup`, `em-web`, `em-sensors`, `xtask`.
   `em-flashrules` (the rules for flashing foreign images) must stay `no_std` and do no I/O, so it
   can build for the web flasher (`wasm32-unknown-unknown`, built in CI).
 - `fw-nrf/` is a separate workspace on the nightly pinned in `fw-nrf/rust-toolchain.toml`. Run
@@ -34,11 +34,12 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
 
 - Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `rak3401-1w` (`rak`), `lilygo-techo`
   (`techo`), `xiao-nrf54l15` (`xiao54`), `ablabs-xiao-nrf54l15-lr2021` (`xiao54lr`),
-  `xiao-esp32s3` (`xiaos3`), `rak3112`. The RAK3112 (the
-  module on the RAK3312 core) and the AB Labs XIAO LR2021 carrier (`xiao54lr`: a XIAO nRF54L15
+  `xiao-esp32s3` (`xiaos3`), `rak3112`, `rak4631` (no alias: `rak` is the RAK3401). The RAK3112 (the
+  module on the RAK3312 core), the RAK4631 (WisBlock core, nRF52840; all five roles with feature
+  `env-sensors`, untested on hardware) and the AB Labs XIAO LR2021 carrier (`xiao54lr`: a XIAO nRF54L15
   with an LR2021 radio, feature `lr2021`; roles `companion` and `repeater`, plus the
   `bringup_nrf54_lr2021` dev image) are for development and test: their images are built, never
-  released, until soaked (and, for the LR2021, until the PRAM licence review is done). Roles: `companion`, `repeater`, `room-server`, `sensor`,
+  released (`release.yml` refuses `rak4631_*` files), until soaked (and, for the LR2021, until the PRAM licence review is done). Roles: `companion`, `repeater`, `room-server`, `sensor`,
   `kiss`, the uplink images `repeater-uplink` and `room-server-uplink` (ESP32-S3 boards only,
   feature `wifi`, about 1.1 MB; the same node role as `repeater` and `room-server`, so an OTA moves
   a node between them; released on the XIAO ESP32-S3 (`UPLINK_RELEASED` in
@@ -62,7 +63,9 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   ~/export-esp.sh`). xtask removes the Espressif environment before it builds `fw-nrf`, so sourcing
   the file does no harm to nRF builds.
 - On nRF52840, `--serial` is required. Never guess the board: several boards share one flash base,
-  so an image for the wrong board passes every check. Ask which board and serial.
+  so an image for the wrong board passes every check. Ask which board and serial. The stock RAK
+  bootloader reports the same identity on a RAK3401 and a RAK4631, so the explicit board name
+  (`rak` or `rak4631`) and `--serial` are the only guard between them.
 - On nRF54L15, `--serial` is an optional probe selector (`VID:PID:SERIAL`), except on `xiao54lr`:
   there it is required, and the xiao54 default probe is refused (see "Flash safety" below).
 - Host crates build on stable. Firmware builds on the pinned nightly. Do not change the pin
@@ -91,6 +94,8 @@ cd fw-nrf
 cargo clippy --locked --lib --bins -- -D warnings
 cargo clippy --locked --lib --bins --features p256-selftest -- -D warnings
 cargo clippy --locked --lib --bins --features rs232-bridge -- -D warnings
+cargo clippy --locked --lib --bins --features env-sensors -- -D warnings
+cargo clippy --locked --lib --bins --features gps,env-sensors -- -D warnings
 cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
   --features nrf54l15,uart-companion,debug-awake -- -D warnings
 cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
@@ -222,7 +227,7 @@ A mistake here can brick a board or flash someone else's.
   only `cargo xtask build <board> companion --crypto-v2` builds it (a `-cryptov2` image, nRF52840
   companions, never in `build all`, a release or a signed image). The `radio_test_esp` bin needs `--features radio-test` and `EM_TEST_RADIO`, which
   the user gives (see Radio testing).
-- RAK3112 images are for development and test. Do not publish them.
+- RAK3112 and RAK4631 images are for development and test. Do not publish them.
 - `start dfu` and the fault console's `dfu` leave an ESP32-S3 in its ROM loader. Press EN/RESET or
   power-cycle the board, or run an xtask flash or reset, which clears it. `poweroff` on the RAK3112
   (no button) also needs EN/RESET or a power cycle to wake.

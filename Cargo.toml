@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["embermesh", "em-radio", "em-app", "em-host", "em-conformance", "em-maint", "em-flashrules", "em-backup", "em-web", "em-manifest", "xtask"]
+members = ["embermesh", "em-radio", "em-app", "em-host", "em-conformance", "em-maint", "em-flashrules", "em-backup", "em-web", "em-manifest", "em-sensors", "xtask"]
 # fw-nrf and fw-esp are separate firmware workspaces (different targets and,
 # for fw-esp, a different toolchain), so they are not members here.
 exclude = ["fw-nrf", "fw-esp"]

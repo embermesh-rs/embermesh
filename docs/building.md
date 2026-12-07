@@ -111,7 +111,7 @@ This builds every shipped image, one `cargo build --release` per image, and writ
 | nRF54L15 | `<name>.elf`, `<name>.hex` (no UF2) | `cargo xtask flash` (or `tools/nrf54-flash.sh`) over SWD |
 | ESP32-S3 | `<name>.elf`, `<name>.bin`, `<name>-merged.bin`, in `fw-esp/out/`; also `<name>.ota` for the companion, repeater, room server, their `_uplink` images, the bridge repeaters and the observer | `cargo xtask flash` over USB. The `.ota` is for [OTA updates](ota.md#esp32-s3-boards-wifi-hotspot) |
 
-nRF52840 images (19):
+nRF52840 images (24):
 
 | Board | Images | App base |
 |---|---|---|
@@ -119,6 +119,10 @@ nRF52840 images (19):
 | Heltec Mesh Node T1 | `heltec_t1_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
 | LilyGo T-Echo | `lilygo_techo_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
 | RAK3401 + RAK13302 1 W | `rak3401_1w_{repeater,companion}`, `rak3401_1w_repeater_bridge_rs232` | `0x26000` |
+| RAK4631 WisBlock core (untested; development and test only) | `rak4631_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
+
+The RAK4631 images are built (also by `build all`) and never released. They carry the
+`env-sensors` feature.
 
 The `repeater_bridge_rs232` images are the repeater with an RS232 bridge: see
 [bridges.md](bridges.md). They are released for the XIAO nRF52840 and the RAK3401.
@@ -202,10 +206,13 @@ nRF52840 (below `0x14A000` on nRF54L15).
 | `cargo xtask sign <file.ota>... [--key-file <path> \| --key-stdin]` | Sign ESP32-S3 OTA packages in place. See [OTA packages](#ota-packages). |
 | `cargo xtask ota-keygen <dir>` | Make an OTA signing key in `<dir>` and print its public key. |
 
-Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `rak3401-1w` (`rak`), `lilygo-techo` (`techo`),
+Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `rak3401-1w` (`rak`), `rak4631` (no alias: `rak` is the RAK3401), `lilygo-techo` (`techo`),
 `xiao-nrf54l15` (`xiao54`), `ablabs-xiao-nrf54l15-lr2021` (`xiao54lr`), `xiao-esp32s3` (`xiaos3`), `rak3112`. Roles: `companion`, `repeater`, `room-server`, `sensor`, `kiss`, `observer` and the uplink images `repeater-uplink` and `room-server-uplink` (short name `room-uplink`) (ESP32-S3 boards only), the bridge repeaters
 `repeater-bridge-rs232` (XIAO nRF52840, RAK3401, both ESP32-S3 boards) and `repeater-bridge-espnow`
 (ESP32-S3 boards only), and the debug-only `bringup` and `p256-selftest`.
+
+The RAK3401 and the RAK4631 look the same to the stock RAK bootloader, so the board name you give
+and `--serial` are the only guard between them.
 
 Two tool images exist per nRF52840 board and are never nodes: `maint` (the backup and restore
 server) and `wipe`. The `wipe` image erases `/lfs` (identity and contacts), then the bond store and,
@@ -329,6 +336,7 @@ other shipped roles); nothing else adds features. To change what an image carrie
 | `uart-companion` | nRF54L15 only: the companion also answers on the UART. | `-dev` images only |
 | `debug-awake` | A power-off ends in an awake loop so a probe can attach. | `-dev` images only |
 | `rtt` | nRF54L15 only: mirrors the log and the panic cause to RTT. | `-dev` images only |
+| `env-sensors` | WisBlock environment sensors on I2C (TWIM0): RAK1901 SHTC3 and RAK1906 BME680, sampled every 60 s. nRF52840 only. | the five `rak4631_*` role images (never released) |
 | `rs232-bridge` | The repeater's RS232 bridge on the board's UART (uses UARTE0, so not with `gps`). | `repeater_bridge_rs232` images (XIAO nRF52840, RAK3401) |
 | `p256-selftest` | On-target P-256 known-answer test image. | never |
 | `dev-stats` | Log stack high-water and free RAM periodically. | never |
@@ -339,7 +347,7 @@ other shipped roles); nothing else adds features. To change what an image carrie
 | `hang-test` | Adds console commands `hang` and `panic` to test boot-loop detection. | nRF54L15 `-dev` images only |
 | `off-after-unplug` | Bench use: power-off waits for the USB cable to be pulled. | never |
 
-The nRF52-only features (`display`, `epd`, `gps`, `button-debug`, `off-after-unplug`, `qspi`,
+The nRF52-only features (`display`, `epd`, `gps`, `env-sensors`, `button-debug`, `off-after-unplug`, `qspi`,
 `dev-stats`) are compile errors with `nrf54l15`.
 
 ### ESP32-S3 features (`fw-esp`)

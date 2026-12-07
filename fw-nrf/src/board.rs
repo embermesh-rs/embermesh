@@ -289,6 +289,10 @@ pub struct BoardParts {
     /// feature is on.
     #[cfg(all(feature = "rs232-bridge", feature = "nrf52840"))]
     pub bridge_uart: Option<crate::chip::bridge_uart::BridgeUartHw>,
+    /// The environment sensors' I2C bus (SHTC3, BME680), on a board with one, when the
+    /// `env-sensors` feature is on.
+    #[cfg(all(feature = "env-sensors", feature = "nrf52840"))]
+    pub env_i2c: Option<crate::chip::env_i2c::EnvI2cHw>,
 }
 
 impl core::fmt::Debug for LoraPins {
@@ -340,6 +344,22 @@ pub fn park(parked: &mut Parked, pin: Peri<'static, AnyPin>, level: Level) {
         // Leak rather than release the pin: the level must stay.
         core::mem::forget(out);
     }
+}
+
+/// The board's wake button as it can be used on this chip now: `None` when it is one of the
+/// nRF52840's NFC pins (P0.09, P0.10) and `UICR.NFCPINS` still gives those to the NFC antenna,
+/// where the pin can neither be read nor wake the chip. Only reads the UICR: the firmware never
+/// programs `NFCPINS` for a button (the RAK3401's radio is the one board that needs it written).
+pub fn usable_wake_button(spec: &BoardSpec) -> Option<WakePin> {
+    let w = spec.wake_button?;
+    #[cfg(feature = "nrf52840")]
+    if w.port == 0
+        && (w.pin == 9 || w.pin == 10)
+        && crate::chip::uicr::nfc_pins_now() != crate::pure::uicr::NfcPins::Gpio
+    {
+        return None;
+    }
+    Some(w)
 }
 
 /// Drives a pin that `embassy-nrf` does not expose to `level` through the registers (the NFC
@@ -480,12 +500,29 @@ impl Board for NrfBoard {
         self.gps.as_ref().map(|g| g as &dyn embermesh::gps::GpsLink)
     }
 
-    /// The GPS position for a requester with `TELEM_PERM_LOCATION`.
-    #[cfg(feature = "gps")]
+    /// The GPS position for a requester with `TELEM_PERM_LOCATION` (feature `gps`), then the
+    /// cached environment-sensor readings for one with `TELEM_PERM_ENVIRONMENT` (feature
+    /// `env-sensors`). Never touches a bus: the sensor task keeps the readings current.
+    #[cfg(any(feature = "gps", all(feature = "env-sensors", feature = "nrf52840")))]
     fn query_sensors(&mut self, perm_mask: u8, out: &mut embermesh::board::TelemetryLpp) -> bool {
-        self.gps
-            .as_ref()
-            .is_some_and(|g| embermesh::gps::append_location(g, perm_mask, out))
+        let mut added = false;
+        #[cfg(feature = "gps")]
+        {
+            added |= self
+                .gps
+                .as_ref()
+                .is_some_and(|g| embermesh::gps::append_location(g, perm_mask, out));
+        }
+        #[cfg(all(feature = "env-sensors", feature = "nrf52840"))]
+        {
+            added |= embermesh::environment::append_environment(
+                &crate::chip::env_i2c::snapshot(),
+                perm_mask,
+                Instant::now().as_millis(),
+                out,
+            );
+        }
+        added
     }
 
     fn storage_kb(&self) -> Option<StorageUsage> {

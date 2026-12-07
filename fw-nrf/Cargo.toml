@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.97"
 license = "MIT"
 publish = false
-description = "EmberMesh firmware for the nRF52840 boards (XIAO nRF52840, Heltec Mesh Node T1, RAK3401 1 W, LilyGo T-Echo); nRF54L15 in progress"
+description = "EmberMesh firmware for the nRF52840 boards (XIAO nRF52840, Heltec Mesh Node T1, RAK3401 1 W, LilyGo T-Echo, RAK4631 WisBlock); nRF54L15 in progress"
 autobins = false
 
 # Separate firmware workspace: not a member of the embermesh workspace.
@@ -137,6 +137,43 @@ test = false
 bench = false
 required-features = ["nrf52840"]
 
+# The RAK4631 WisBlock core (dev and test only; cargo xtask builds the node images with
+# `env-sensors`).
+[[bin]]
+name = "rak4631_companion"
+path = "src/bin/rak4631_companion.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "rak4631_repeater"
+path = "src/bin/rak4631_repeater.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "rak4631_room_server"
+path = "src/bin/rak4631_room_server.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "rak4631_sensor"
+path = "src/bin/rak4631_sensor.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "rak4631_kiss"
+path = "src/bin/rak4631_kiss.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
 # The repeater with the RS-232 bridge (feature `rs232-bridge`): the `repeater` role, whose type
 # follows the feature, so these bins hold the same `firmware!` line as the plain repeaters.
 [[bin]]
@@ -213,6 +250,22 @@ required-features = ["nrf52840"]
 [[bin]]
 name = "lilygo_techo_wipe"
 path = "src/bin/lilygo_techo_wipe.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+# Tool image, not a node: the backup and restore server for the RAK4631 (no external flash used).
+[[bin]]
+name = "rak4631_maint"
+path = "src/bin/rak4631_maint.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+# Tool image, not a node: the wipe image for the RAK4631 (no external flash used).
+[[bin]]
+name = "rak4631_wipe"
+path = "src/bin/rak4631_wipe.rs"
 test = false
 bench = false
 required-features = ["nrf52840"]
@@ -369,6 +422,10 @@ gps = []
 # not with `gps` (the same UARTE) and nRF52840 only. cargo xtask enables it for the
 # `repeater-bridge-rs232` images.
 rs232-bridge = ["em-app/bridge"]
+# The WisBlock environment sensors (RAK1901 SHTC3, RAK1906 BME680) on the I2C bus (TWIM0): a task
+# samples them every minute and the roles' telemetry reports the cached readings. nRF52840 only
+# (the RAK4631 images; cargo xtask enables it for their node roles).
+env-sensors = ["dep:em-sensors"]
 # The T-Echo's SSD1681 e-paper (200x200, 1 bpp) in place of the T1's TFT: the UI draws into a 200x200
 # frame buffer, refreshes are partial with a periodic full one. Implies `display`.
 epd = ["display"]
@@ -414,6 +471,7 @@ rtt = ["dep:rtt-target"]
 [dependencies]
 em-app = { path = "../em-app", features = ["ble"] }
 em-maint = { path = "../em-maint" }
+em-sensors = { path = "../em-sensors", optional = true }
 em-radio = { path = "../em-radio" }
 embermesh = { path = "../embermesh" }
 meshcore = { package = "ember-meshcore", path = "../../ember-meshcore/meshcore", default-features = false }

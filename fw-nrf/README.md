@@ -1,6 +1,6 @@
 # fw-nrf
 
-EmberMesh firmware for the nRF52840 boards (Seeed XIAO nRF52840 + Wio-SX1262, Heltec Mesh Node T1, RAK3401 + RAK13302 1 W booster, LilyGo T-Echo) and the Seeed XIAO nRF54L15.
+EmberMesh firmware for the nRF52840 boards (Seeed XIAO nRF52840 + Wio-SX1262, Heltec Mesh Node T1, RAK3401 + RAK13302 1 W booster, LilyGo T-Echo, RAK4631 WisBlock core, untested on hardware) and the Seeed XIAO nRF54L15.
 A separate firmware workspace (targets `thumbv7em-none-eabihf` for the nRF52840, `thumbv8m.main-none-eabihf` for the nRF54L15), excluded from the embermesh
 workspace.
 
@@ -9,9 +9,9 @@ workspace.
 | `src/lib.rs` | `early_init`, `run` (the boot order), the `firmware!` macro, board and fault-console tasks |
 | `src/chip/` | The chip facade (`mod.rs`) and the code shared by every chip: flash bridge and regions, retained RAM, panic and halts, WDT, radio and BLE bring-up. `src/chip/nrf52/` is the nRF52840 half (interrupts, `soc` registers, MPSL/SDC parts, RNG, SAADC, MPU guard, USB `wired`, QSPI `ext`, GPS, displays, `layout`); `src/chip/nrf54l/` is the nRF54L15 half; exactly one chip feature (`nrf52840` or `nrf54l15`) must be on |
 | `src/pure/` | hardware-free logic (panic marker, reset text, battery math, flash windows, blink phase) |
-| `src/board.rs`, `src/boards/` | `BoardSpec`, `BoardDef`, `NrfBoard`, LED task; one module per board (`xiao_nrf52840`, `heltec_t1`, `rak3401_1w`, `lilygo_techo`, `xiao_nrf54l15`; pins checked against the ZephCore devicetrees) |
+| `src/board.rs`, `src/boards/` | `BoardSpec`, `BoardDef`, `NrfBoard`, LED task; one module per board (`xiao_nrf52840`, `heltec_t1`, `rak3401_1w`, `lilygo_techo`, `rak4631`, `xiao_nrf54l15`; pins checked against the ZephCore devicetrees) |
 | `src/bin/` | one binary per board and role, plus `bringup` (dev only) |
-| `build.rs` | per-binary `memory.x` (app start 0x27000 XIAO, 0x26000 T1 and RAK3401 1 W, end 0xD0000; 24 KB stack at the top of RAM), version, build date and epoch |
+| `build.rs` | per-binary `memory.x` (app start 0x27000 XIAO, 0x26000 T1, RAK3401 1 W, T-Echo and RAK4631, end 0xD0000; 24 KB stack at the top of RAM), version, build date and epoch |
 | `../xtask/` | `cargo xtask` (run from the repo root): the board and role table, builds `out/<bin>.{elf,bin,uf2}` for the nRF52840 images and `out/<bin>.{elf,hex}` for the nRF54L15 images, checks the load range, prints the size report, flashes |
 | `tools/` | nRF54L15 SWD tools (`nrf54-{backup,flash,recover}.sh`, `elf-guard.py`, `words2bin.py`) and their tests; see `docs/flashing.md`. Also `check_uf2.py` (UF2 family, base and limit; run by `cargo xtask`), `size_report.py <elf>` (largest flash and RAM contributors) and `profile_variants.sh` |
 | `host-tests/` | host-side unit tests of `src/pure` |
@@ -32,6 +32,8 @@ cargo clippy --lib --bins -- -D warnings                                   # nRF
 cargo clippy --lib --bins --features p256-selftest -- -D warnings
 cargo clippy --lib --bins --features display,gps,button-debug,dev-stats -- -D warnings   # T1 extras
 cargo clippy --lib --bins --features epd,dev-stats -- -D warnings                          # T-Echo extras
+cargo clippy --lib --bins --features env-sensors -- -D warnings                            # RAK4631 sensors
+cargo clippy --lib --bins --features gps,env-sensors -- -D warnings                        # GPS and sensors
 cargo clippy --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
     --features nrf54l15,uart-companion,debug-awake -- -D warnings        # nRF54L15
 cargo clippy --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
@@ -49,7 +51,9 @@ erase and a failed entropy source record their own label first (`embermesh_fault
 builds keep the panic message. The host crates stay on stable.
 
 Cargo features: exactly one chip feature, `nrf52840` (default) or `nrf54l15`, and `dev-stats`
-(periodic stack high-water log line). `display` (enabled by `cargo xtask` for the T1 companion and the
+(periodic stack high-water log line). `env-sensors` (nRF52840 only; enabled by `cargo xtask` for the
+five `rak4631` role images) adds the WisBlock I2C sensor task (TWIM0, P0.13 SDA, P0.14 SCL; RAK1901
+SHTC3 and RAK1906 BME680, drivers in `em-sensors/`). `display` (enabled by `cargo xtask` for the T1 companion and the
 T-Echo) adds the display driver and UI. The full list is in `docs/building.md`.
 `button-debug` (implies `display`; never in shipped images) logs raw button edges and gestures and
 streams a trace on a second USB CDC port. `p256-selftest` is built only by

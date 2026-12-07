@@ -15,6 +15,8 @@ pub use wired::WiredParts;
 
 #[cfg(feature = "rs232-bridge")]
 pub mod bridge_uart;
+#[cfg(feature = "env-sensors")]
+pub mod env_i2c;
 pub mod ext;
 #[cfg(feature = "gps")]
 pub mod gps;

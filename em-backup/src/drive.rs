@@ -83,14 +83,24 @@ pub fn parse_boot_info(text: &str) -> Result<BootInfo> {
 }
 
 /// The nRF52840 boards that have a UF2 bootloader drive.
-const NRF52_BOARDS: [&str; 4] = ["xiao-nrf52840", "heltec-t1", "rak3401-1w", "lilygo-techo"];
+///
+/// `rak3401-1w` and `rak4631` share one bootloader identity (the stock RAK bootloader reports
+/// WisBlock RAK4631 on both), so a drive can never tell them apart: they have the same family
+/// words, and the caller's explicit board name and `--serial` are the only guard between them.
+const NRF52_BOARDS: [&str; 5] = [
+    "xiao-nrf52840",
+    "heltec-t1",
+    "rak3401-1w",
+    "rak4631",
+    "lilygo-techo",
+];
 
 /// The words that put a Model or Board-ID in a board's family.
 fn family_words(board: &str) -> &'static [&'static str] {
     match board {
         "xiao-nrf52840" => &["xiao", "seeed"],
         "heltec-t1" => &["heltec", "mesh-node-t1"],
-        "rak3401-1w" => &["rak"],
+        "rak3401-1w" | "rak4631" => &["rak"],
         "lilygo-techo" => &["techo", "t-echo", "t_echo", "lilygo"],
         _ => &[],
     }
@@ -336,6 +346,37 @@ mod tests {
     }
 
     #[test]
+    fn the_two_rak_boards_share_one_bootloader_identity() {
+        // The stock RAK bootloader names the RAK4631 on both the RAK3401 and the RAK4631, so
+        // a drive cannot tell them apart: each board accepts the other's id (the caller's
+        // explicit board name and `--serial` are the guard), and no other family is accepted.
+        let rak = BootInfo {
+            version: "UF2 Bootloader 0.6.1".into(),
+            model: "WisBlock RAK4631".into(),
+            board_id: "WisBlock-RAK4631-Board".into(),
+        };
+        assert!(check_boot_info(&rak, "rak3401-1w").unwrap());
+        assert!(check_boot_info(&rak, "rak4631").unwrap());
+        for other in ["xiao-nrf52840", "heltec-t1", "lilygo-techo"] {
+            let e = check_boot_info(&rak, other).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::OtherBoard, "{other}");
+        }
+        // The same layout, so the same app window.
+        assert_eq!(
+            app_area("rak4631").unwrap(),
+            app_area("rak3401-1w").unwrap()
+        );
+        assert_eq!(app_area("rak4631").unwrap().0, 0x26000);
+        // An unknown id is accepted but not recognised, as for the other boards.
+        let other = BootInfo {
+            version: "UF2 Bootloader 1".into(),
+            model: "Tracker 9000".into(),
+            board_id: "Tracker-9000".into(),
+        };
+        assert!(!check_boot_info(&other, "rak4631").unwrap());
+    }
+
+    #[test]
     fn other_families_are_refused_for_every_board() {
         let ids = [
             ("xiao-nrf52840", "Seeed_XIAO_nRF52840_Sense"),
@@ -438,7 +479,7 @@ mod tests {
         assert_eq!(bond[0], (BOND >> 8) as u8);
         assert_eq!(bond[PAYLOAD], ((BOND + 256) >> 8) as u8);
         // Every nRF52840 board has the same window.
-        for b in ["xiao-nrf52840", "rak3401-1w", "lilygo-techo"] {
+        for b in ["xiao-nrf52840", "rak3401-1w", "rak4631", "lilygo-techo"] {
             assert_eq!(bond_from_current_uf2(b, &cur).unwrap(), bond);
         }
         // Short, absent, mixed families, nothing, junk, wrong board.

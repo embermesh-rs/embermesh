@@ -114,6 +114,8 @@ pub const T1_FILES: &[FileSpec] = &[
 ];
 /// Files of the RAK3401 1 W.
 pub const RAK_FILES: &[FileSpec] = T1_FILES;
+/// Files of the RAK4631 WisBlock core: the RAK3401's (S140 v6 base 0x26000, no external flash).
+pub const RAK4631_FILES: &[FileSpec] = RAK_FILES;
 /// Files of the LilyGo T-Echo.
 pub const TECHO_FILES: &[FileSpec] = &[
     spec("lfs.bin", Space::Flash, LFS52, LFS52_LEN),
@@ -137,7 +139,7 @@ pub const RAK3112_FILES: &[FileSpec] = &[
 ];
 
 /// Every board, in the order of `xtask`'s `Board::ALL`.
-pub static LAYOUTS: [Layout; 8] = [
+pub static LAYOUTS: [Layout; 9] = [
     Layout {
         board: "xiao-nrf52840",
         chip: NRF52840,
@@ -178,6 +180,11 @@ pub static LAYOUTS: [Layout; 8] = [
         chip: ESP32S3,
         files: RAK3112_FILES,
     },
+    Layout {
+        board: "rak4631",
+        chip: NRF52840,
+        files: RAK4631_FILES,
+    },
 ];
 
 /// The layout of the board called `name`, if there is one.
@@ -202,6 +209,13 @@ mod tests {
         assert!(layout("../rak3112").is_none());
         assert!(app_window("rak3112").is_none());
         assert_eq!(app_window("heltec-t1").unwrap().addr, 0x26000);
+        // The RAK4631 has the RAK3401's layout.
+        assert_eq!(app_window("rak4631"), app_window("rak3401-1w"));
+        assert_eq!(
+            layout("rak4631").unwrap().files,
+            layout("rak3401-1w").unwrap().files
+        );
+        assert!(layout("rak").is_none());
     }
 
     #[test]

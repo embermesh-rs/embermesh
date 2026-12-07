@@ -45,6 +45,10 @@ compile_error!(
 );
 #[cfg(all(feature = "gps", feature = "rs232-bridge"))]
 compile_error!("features `gps` and `rs232-bridge` do not go together: both use UARTE0");
+#[cfg(all(feature = "nrf54l15", feature = "env-sensors"))]
+compile_error!(
+    "feature `env-sensors` needs the nRF52840 (the sensor task runs on TWIM0 of the WisBlock core)"
+);
 #[cfg(all(feature = "nrf52840", feature = "rtt"))]
 compile_error!("feature `rtt` needs the nRF54L15 (the nRF52 images log over USB)");
 

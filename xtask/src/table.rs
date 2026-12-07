@@ -94,11 +94,15 @@ pub enum Board {
     XiaoEsp32s3,
     /// RAK3112 (ESP32-S3R8, 16 MB flash). Its images are for development and test until soaked.
     Rak3112,
+    /// RAK4631 WisBlock core (nRF52840, SX1262; the RAK4631 module on a WisBlock base). Its
+    /// images are for development and test until soaked. Its stock bootloader reports the same
+    /// board identity as the RAK3401's, so a bootloader cannot tell the two apart.
+    Rak4631,
 }
 
 impl Board {
     /// Every board, in table order.
-    pub const ALL: [Board; 8] = [
+    pub const ALL: [Board; 9] = [
         Board::Xiao,
         Board::HeltecT1,
         Board::Rak3401,
@@ -107,6 +111,7 @@ impl Board {
         Board::Xiao54Lr2021,
         Board::XiaoEsp32s3,
         Board::Rak3112,
+        Board::Rak4631,
     ];
 
     /// Canonical command-line name.
@@ -120,6 +125,7 @@ impl Board {
             Board::Xiao54Lr2021 => "ablabs-xiao-nrf54l15-lr2021",
             Board::XiaoEsp32s3 => "xiao-esp32s3",
             Board::Rak3112 => "rak3112",
+            Board::Rak4631 => "rak4631",
         }
     }
 
@@ -128,7 +134,7 @@ impl Board {
     pub const fn sd_fwid(self) -> Option<u16> {
         match self {
             // s140 6.1.1
-            Board::Rak3401 | Board::HeltecT1 | Board::Techo => Some(0x00B6),
+            Board::Rak3401 | Board::Rak4631 | Board::HeltecT1 | Board::Techo => Some(0x00B6),
             // s140 7.3.0
             Board::Xiao => Some(0x0123),
             Board::Xiao54 | Board::Xiao54Lr2021 | Board::XiaoEsp32s3 | Board::Rak3112 => None,
@@ -144,7 +150,9 @@ impl Board {
             Board::Xiao54 => "xiao54",
             Board::Xiao54Lr2021 => "xiao54lr",
             Board::XiaoEsp32s3 => "xiaos3",
+            // No short alias: `rak` is the RAK3401's, and the two share a bootloader identity.
             Board::Rak3112 => "rak3112",
+            Board::Rak4631 => "rak4631",
         }
     }
 
@@ -334,6 +342,8 @@ pub enum Feature {
     Rs232Bridge,
     /// The repeater's ESP-NOW bridge (`fw-esp`; implies `ota-ap`, the hotspot, there).
     EspnowBridge,
+    /// The WisBlock environment sensors (`fw-nrf`, `env-sensors`: the RAK4631 images).
+    EnvSensors,
 }
 
 impl Feature {
@@ -351,6 +361,7 @@ impl Feature {
             Feature::Lr2021 => "lr2021",
             Feature::Rs232Bridge => "rs232-bridge",
             Feature::EspnowBridge => "espnow-bridge",
+            Feature::EnvSensors => "env-sensors",
         }
     }
 }
@@ -407,12 +418,12 @@ const fn img(
         base,
         target_kib,
         shipped: !role.is_dev() && !role.is_tool(),
-        // RAK3112 and LR2021-carrier images are dev and test only until they have been soaked; so
+        // RAK3112, RAK4631 and LR2021-carrier images are dev and test only until they have been soaked; so
         // are the observer images until `OBSERVER_RELEASED`, the `*-uplink` images until
         // `UPLINK_RELEASED` and the `repeater-bridge-*` images until `BRIDGE_RELEASED`.
         release: !role.is_dev()
             && !role.is_tool()
-            && !matches!(board, Board::Rak3112 | Board::Xiao54Lr2021)
+            && !matches!(board, Board::Rak3112 | Board::Rak4631 | Board::Xiao54Lr2021)
             && (OBSERVER_RELEASED || !matches!(role, Role::Observer))
             && (UPLINK_RELEASED || !matches!(role, Role::RepeaterUplink | Role::RoomServerUplink))
             && (BRIDGE_RELEASED || !role.is_bridge()),
@@ -524,7 +535,7 @@ const ESP_BRIDGE_RS232_TARGET: u32 = 861;
 /// measured 864.3 KiB (885,088 bytes).
 const ESP_BRIDGE_ESPNOW_TARGET: u32 = 866;
 
-use Board::{HeltecT1, Rak3112, Rak3401, Techo, Xiao, Xiao54, Xiao54Lr2021, XiaoEsp32s3};
+use Board::{HeltecT1, Rak3112, Rak3401, Rak4631, Techo, Xiao, Xiao54, Xiao54Lr2021, XiaoEsp32s3};
 use Role::{
     Bringup, Companion, Kiss, Maint, Observer, P256Selftest, Repeater, RepeaterBridgeEspnow,
     RepeaterBridgeRs232, RepeaterUplink, RoomServer, RoomServerUplink, Sensor, Wipe,
@@ -539,7 +550,7 @@ const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::
 /// (as `repeater-uplink` is the `repeater` with feature `wifi`): add a [`Role`] (whose
 /// [`Role::base`] is the node role it runs, so OTA packages stay interchangeable), a `fw-esp`
 /// binary with its `[[bin]]` entry, and the row's size target.
-pub const IMAGES: [Image; 58] = [
+pub const IMAGES: [Image; 65] = [
     img(
         Xiao,
         Repeater,
@@ -689,6 +700,49 @@ pub const IMAGES: [Image; 58] = [
         S140V6_BASE,
         450,
     ),
+    // The RAK4631 WisBlock core: built, never released (dev and test only until soaked). Its
+    // images carry the WisBlock environment sensors (`env-sensors`); size targets are the
+    // role targets, as the RAK3401's and the T1's.
+    img(
+        Rak4631,
+        Companion,
+        "rak4631_companion",
+        &[Feature::EnvSensors],
+        S140V6_BASE,
+        560,
+    ),
+    img(
+        Rak4631,
+        Repeater,
+        "rak4631_repeater",
+        &[Feature::EnvSensors],
+        S140V6_BASE,
+        450,
+    ),
+    img(
+        Rak4631,
+        RoomServer,
+        "rak4631_room_server",
+        &[Feature::EnvSensors],
+        S140V6_BASE,
+        360,
+    ),
+    img(
+        Rak4631,
+        Sensor,
+        "rak4631_sensor",
+        &[Feature::EnvSensors],
+        S140V6_BASE,
+        360,
+    ),
+    img(
+        Rak4631,
+        Kiss,
+        "rak4631_kiss",
+        &[Feature::EnvSensors],
+        S140V6_BASE,
+        240,
+    ),
     // Tool images: the backup and restore server, one per nRF52840 board. Warn-only size gate.
     img(
         Xiao,
@@ -700,6 +754,7 @@ pub const IMAGES: [Image; 58] = [
     ),
     img(HeltecT1, Maint, "heltec_t1_maint", &[], S140V6_BASE, 48),
     img(Rak3401, Maint, "rak3401_1w_maint", &[], S140V6_BASE, 48),
+    img(Rak4631, Maint, "rak4631_maint", &[], S140V6_BASE, 48),
     img(
         Techo,
         Maint,
@@ -720,6 +775,7 @@ pub const IMAGES: [Image; 58] = [
     ),
     img(HeltecT1, Wipe, "heltec_t1_wipe", &[], S140V6_BASE, 48),
     img(Rak3401, Wipe, "rak3401_1w_wipe", &[], S140V6_BASE, 48),
+    img(Rak4631, Wipe, "rak4631_wipe", &[], S140V6_BASE, 48),
     img(
         Techo,
         Wipe,
@@ -960,7 +1016,7 @@ mod tests {
                 count(Chip::Nrf54l15),
                 count(Chip::Esp32s3)
             ),
-            (19, 7, 19)
+            (24, 7, 19)
         );
     }
 
@@ -1006,9 +1062,46 @@ mod tests {
                 Board::Xiao54Lr2021 => "ablabs_xiao_nrf54l15_lr2021",
                 Board::XiaoEsp32s3 => "xiao_esp32s3",
                 Board::Rak3112 => "rak3112",
+                Board::Rak4631 => "rak4631",
             };
             let want = format!("{prefix}_{}", i.role.name().replace('-', "_"));
             assert_eq!(i.bin, want);
+        }
+    }
+
+    #[test]
+    fn rak4631_rows_are_built_never_released() {
+        let want = [
+            (Role::Companion, "rak4631_companion", 560, true),
+            (Role::Repeater, "rak4631_repeater", 450, true),
+            (Role::RoomServer, "rak4631_room_server", 360, true),
+            (Role::Sensor, "rak4631_sensor", 360, true),
+            (Role::Kiss, "rak4631_kiss", 240, true),
+            (Role::Maint, "rak4631_maint", 48, false),
+            (Role::Wipe, "rak4631_wipe", 48, false),
+        ];
+        let rows: Vec<_> = IMAGES
+            .iter()
+            .filter(|i| i.board == Board::Rak4631)
+            .collect();
+        assert_eq!(rows.len(), want.len());
+        for (role, bin, kib, sensors) in want {
+            let i = find(Board::Rak4631, role).unwrap();
+            assert_eq!((i.bin, i.target_kib, i.base), (bin, kib, 0x26000));
+            assert_eq!(i.chip, Chip::Nrf52840);
+            assert!(!i.release, "{bin}");
+            assert_eq!(i.shipped, sensors, "{bin}");
+            // `env-sensors` on the node images, nothing on the tool images.
+            let feats: &[Feature] = if sensors { &[Feature::EnvSensors] } else { &[] };
+            assert_eq!(i.features, feats, "{bin}");
+        }
+        assert_eq!(Feature::EnvSensors.name(), "env-sensors");
+        assert_eq!(Board::Rak4631.sd_fwid(), Board::Rak3401.sd_fwid());
+        assert_eq!(Board::Rak4631.sd_fwid(), Some(0x00B6));
+        assert!(!Board::Rak4631.requires_probe_serial());
+        // The env-sensors feature is on no other board's images.
+        for i in IMAGES.iter().filter(|i| i.board != Board::Rak4631) {
+            assert!(!i.features.contains(&Feature::EnvSensors), "{}", i.bin);
         }
     }
 
@@ -1335,6 +1428,7 @@ mod tests {
             Board::Techo,
             Board::Xiao54,
             Board::Xiao54Lr2021,
+            Board::Rak4631,
         ] {
             assert!(find(b, Role::Observer).is_none(), "{b}");
         }
@@ -1342,7 +1436,7 @@ mod tests {
         // (built, never released until the hardware tests, the soak and the PRAM licence review)
         // and the bridge images (until `BRIDGE_RELEASED`).
         for i in IMAGES.iter().filter(|i| i.chip != Chip::Esp32s3) {
-            if i.board == Board::Xiao54Lr2021 {
+            if matches!(i.board, Board::Xiao54Lr2021 | Board::Rak4631) {
                 assert!(!i.release, "{}", i.bin);
             } else if i.role.is_bridge() {
                 assert_eq!(i.release, i.shipped && BRIDGE_RELEASED, "{}", i.bin);
@@ -1350,8 +1444,11 @@ mod tests {
                 assert_eq!(i.release, i.shipped, "{}", i.bin);
             }
         }
-        // `rak` stays the RAK3401.
+        // `rak` stays the RAK3401; the RAK4631 has no short alias.
         assert_eq!(Board::parse("rak"), Some(Board::Rak3401));
+        assert_eq!(Board::parse("rak4631"), Some(Board::Rak4631));
+        assert_eq!(Board::Rak4631.name(), "rak4631");
+        assert_eq!(Board::Rak4631.alias(), "rak4631");
         assert_eq!(Chip::Esp32s3.limit() - 0x10000, Chip::Esp32s3.fail_bytes());
     }
 

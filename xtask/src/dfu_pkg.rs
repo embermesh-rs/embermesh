@@ -342,6 +342,8 @@ mod tests {
         for (b, r) in [
             (Board::Rak3401, Role::Companion),
             (Board::Rak3401, Role::Maint),
+            (Board::Rak4631, Role::Companion),
+            (Board::Rak4631, Role::Wipe),
             (Board::Xiao, Role::Wipe),
         ] {
             let img = find(b, r).unwrap();
