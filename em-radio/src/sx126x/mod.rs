@@ -194,6 +194,11 @@ pub struct Sx126x<SPI, BUSY, DIO1, RST, RXEN, TXEN, D> {
     rx_boosted: bool,
     sensi_adjust: u8,
     last_irq: Irq,
+    /// A `take_irq` read saw HEADER_VALID for the frame in flight. The service takes the
+    /// header interrupt on its own (DIO1 rises there and the read clears the flag), so the
+    /// frame's RX_DONE|CRC_ERR read no longer carries it; `read_rx_any` folds this back in.
+    /// Cleared when the frame ends and wherever `last_irq` is reset.
+    header_seen: bool,
     packet_len: Option<u8>,
     /// Packet-status reads redone after a bad status byte or a zero RSSI.
     pkt_status_retries: u32,
@@ -266,6 +271,7 @@ where
             rx_boosted: true,
             sensi_adjust: tables::agc_band_cal(0xFFFF_FFFF).sensi_adjust,
             last_irq: Irq::empty(),
+            header_seen: false,
             packet_len: None,
             pkt_status_retries: 0,
             rssi_zero: 0,
@@ -400,9 +406,14 @@ where
     ) -> Result<RxRead, Error<SPI::Error>> {
         self.ensure_configured()?;
         self.dc_wake(false).await?;
-        let irq = core::mem::take(&mut self.last_irq);
+        let mut irq = core::mem::take(&mut self.last_irq);
         if !irq.contains(Irq::RX_DONE) {
             return Err(Error::NoFrame);
+        }
+        // The frame ends here: its header memory does not carry over to the next one. Only the
+        // damaged-capable read uses it, so `read_rx` sees exactly what `take_irq` returned.
+        if core::mem::take(&mut self.header_seen) && damaged {
+            irq |= Irq::HEADER_VALID;
         }
         let [len, offset] = self.read_checked::<2>(GET_RX_BUFFER_STATUS, false).await?;
         let ps = self.read_checked::<3>(GET_PACKET_STATUS, len != 0).await?;
@@ -630,7 +641,7 @@ where
     /// and SetRxDutyCycle again.
     async fn dc_rearm(&mut self, args: [u8; 6]) -> Res<(), SPI::Error> {
         self.clear_irq_raw(IRQ_ALL).await?;
-        self.last_irq = Irq::empty();
+        self.reset_irq_state();
         self.command(SET_STOP_RX_TIMER_ON_PREAMBLE, &[0x01]).await?;
         self.command(SET_RX_DUTY_CYCLE, &args).await?;
         self.mode = Mode::Rx;
@@ -686,8 +697,15 @@ where
 
     // --- chip operations -------------------------------------------------
 
+    /// Forget the IRQs of the frame in flight, including a remembered valid header.
+    fn reset_irq_state(&mut self) {
+        self.last_irq = Irq::empty();
+        self.header_seen = false;
+    }
+
     async fn standby_rc(&mut self) -> Res<(), SPI::Error> {
         self.command(SET_STANDBY, &[STANDBY_RC]).await?;
+        self.header_seen = false;
         self.mode = Mode::Standby;
         Ok(())
     }
@@ -857,7 +875,7 @@ where
         }
         self.apply_tx_modulation_workaround(cfg.bw_hz).await?;
         self.clear_irq_raw(IRQ_ALL).await?;
-        self.last_irq = Irq::empty();
+        self.reset_irq_state();
         self.set_rf_path(RfPath::Tx)?;
         let steps = ms_to_steps24(tx_timeout_ms(&cfg, data.len()));
         let [_, t2, t1, t0] = steps.to_be_bytes();
@@ -1034,7 +1052,7 @@ where
             self.set_packet_params(cfg.preamble_len, 0xFF).await?;
         }
         self.clear_irq_raw(IRQ_ALL).await?;
-        self.last_irq = Irq::empty();
+        self.reset_irq_state();
         self.set_rf_path(RfPath::Rx)?;
         let [_, t2, t1, t0] = RX_CONTINUOUS.to_be_bytes();
         self.command(SET_RX, &[t2, t1, t0]).await?;
@@ -1079,6 +1097,13 @@ where
             _ => {}
         }
         self.last_irq = irq;
+        // Remember a valid header across the reads that precede the frame's terminal event.
+        // HEADER_ERR alone never sets it. A TIMEOUT ends the frame without a read.
+        if irq.contains(Irq::TIMEOUT) {
+            self.header_seen = false;
+        } else if irq.contains(Irq::HEADER_VALID) {
+            self.header_seen = true;
+        }
         Ok(irq)
     }
 
@@ -1150,7 +1175,7 @@ where
         }
         // CAD_ONLY left the chip in standby: arm the follow-on single RX ourselves, so a
         // terminal IRQ (RX_DONE, CRC_ERR or TIMEOUT) is guaranteed.
-        self.last_irq = Irq::empty();
+        self.reset_irq_state();
         self.set_rf_path(RfPath::Rx)?;
         // StopTimerOnPreamble (set by a duty-cycle entry) would stop this timeout on a false
         // preamble; 0 steps would mean no timeout at all.
@@ -1171,7 +1196,7 @@ where
             self.set_packet_params(cfg.preamble_len, 0xFF).await?;
         }
         self.clear_irq_raw(IRQ_ALL).await?;
-        self.last_irq = Irq::empty();
+        self.reset_irq_state();
         self.set_rf_path(RfPath::Rx)?;
         // The gain goes in before the cycle starts (ZephCore). The retention list that keeps it
         // across the chip-internal sleep->RX wakes was installed by `init` and survives them.
@@ -1241,6 +1266,7 @@ where
             .map_err(Error::Spi)?;
         self.wait_busy().await?;
         self.mode = Mode::Standby;
+        self.header_seen = false;
         self.calibrate_all().await?;
         if let Some(cfg) = self.cfg {
             self.calibrate_image(cfg.freq_hz).await?;
@@ -1268,6 +1294,7 @@ where
         self.dc_wake(true).await?;
         self.set_rf_path(RfPath::Off)?;
         self.command(SET_SLEEP, &[SLEEP_COLD_START]).await?;
+        self.header_seen = false;
         self.mode = Mode::Unknown;
         self.hw = None;
         self.cfg = None;
