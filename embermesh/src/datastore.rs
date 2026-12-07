@@ -17,7 +17,8 @@ use core::marker::PhantomData;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use meshcore::acl::{
-    ACL_MARKS_FILE_MAX, ACL_RECORD_SIZE, ACL_TS_FILE_MAX, ClientAcl, ClientInfo, MAX_CLIENTS,
+    ACL_MARKS_FILE_MAX, ACL_RECORD_SIZE, ACL_SHARED_FILE_MAX, ACL_TS_FILE_MAX, ClientAcl,
+    ClientInfo, MAX_CLIENTS,
 };
 
 use meshcore::config::{ConfigError, SliceWriter};
@@ -68,6 +69,11 @@ pub mod paths {
     /// own replay state, a second sidecar (`EMM2`; the first format `EMM1` is still read; see
     /// [`ClientAcl::save_marks`]). Apart from [`ACL_TS`] so an older image still reads that one.
     pub const ACL_MARKS: &str = "/repeater/acl_mk";
+    /// The replay marks of the read-only shared logins (RAM-only entries) and of evicted
+    /// non-guest entries, a third sidecar (`EMS1`, see [`ClientAcl::save_shared_marks`]), so a
+    /// recorded read-only login cannot come back after a reboot. Absent while there is nothing
+    /// to keep.
+    pub const ACL_SHARED: &str = "/repeater/acl_sh";
     /// Region map.
     pub const REGIONS: &str = "/repeater/regions2";
     /// Marker: this volume booted without any prefs and no radio preset was set since. Next to
@@ -202,8 +208,12 @@ pub fn max_saveable_contacts(free: u32, block_size: u32) -> usize {
 pub const CHANNEL_RECORD_SIZE: usize = 68;
 /// Size of the largest `acl` file.
 pub const ACL_FILE_MAX: usize = MAX_CLIENTS * ACL_RECORD_SIZE;
-// The ACL buffer also carries the two sidecars (`load_acl_with`, `save_acl_with`).
-const _: () = assert!(ACL_FILE_MAX >= ACL_TS_FILE_MAX && ACL_FILE_MAX >= ACL_MARKS_FILE_MAX);
+// The ACL buffer also carries the three sidecars (`load_acl_with`, `save_acl_with`).
+const _: () = assert!(
+    ACL_FILE_MAX >= ACL_TS_FILE_MAX
+        && ACL_FILE_MAX >= ACL_MARKS_FILE_MAX
+        && ACL_FILE_MAX >= ACL_SHARED_FILE_MAX
+);
 /// Size of the largest `regions2` file that is read.
 pub const REGIONS_FILE_MAX: usize = REGIONS_HEADER_SIZE + MAX_REGION_ENTRIES * REGION_RECORD_SIZE;
 
@@ -1317,6 +1327,12 @@ impl<S: Storage, J: ServerJsonOpts> ServerStore<S, J> {
             dst.copy_from_slice(t);
             got = Some(t.len());
         }
+        // The shared logins' marks, kept as if those entries had been evicted at the reboot.
+        buf.fill(0);
+        let sh = &mut buf[..ACL_SHARED_FILE_MAX];
+        if let Ok(n) = read_file(&mut self.storage, paths::ACL_SHARED, sh).await {
+            acl.load_shared_marks(&buf[..n]);
+        }
         Ok((loaded, got))
     }
 
@@ -1353,26 +1369,33 @@ impl<S: Storage, J: ServerJsonOpts> ServerStore<S, J> {
     ) -> Result<(), StoreError> {
         let mut filter = filter;
         let mut buf = Zeroizing::new([0u8; ACL_FILE_MAX]);
-        let n = acl
-            .save(&mut buf[..], &mut filter)
+        // The ACL, then the three sidecars, through one buffer, one after another (see
+        // `load_acl_with`); one loop, so the code that writes a file is there once.
+        for path in [
+            paths::ACL,
+            paths::ACL_TS,
+            paths::ACL_MARKS,
+            paths::ACL_SHARED,
+        ] {
+            buf.fill(0);
+            let len = match path {
+                paths::ACL => acl.save(&mut buf[..], &mut filter),
+                paths::ACL_TS => acl.save_timestamps(&mut buf[..ACL_TS_FILE_MAX], &mut filter),
+                paths::ACL_MARKS => {
+                    acl.save_marks(&mut buf[..ACL_MARKS_FILE_MAX], trailer, &mut filter)
+                }
+                _ => acl.save_shared_marks(&mut buf[..ACL_SHARED_FILE_MAX]),
+            }
             .map_err(|_| StoreError::NoSpace)?;
-        if !file_equals(&mut self.storage, paths::ACL, &buf[..n]).await {
-            self.replace_unlinked(paths::ACL, &buf[..n]).await?;
-        }
-        // The same buffer for the sidecars, one after another (see `load_acl_with`).
-        buf.fill(0);
-        let m = acl
-            .save_timestamps(&mut buf[..ACL_TS_FILE_MAX], &mut filter)
-            .map_err(|_| StoreError::NoSpace)?;
-        if !file_equals(&mut self.storage, paths::ACL_TS, &buf[..m]).await {
-            self.replace_unlinked(paths::ACL_TS, &buf[..m]).await?;
-        }
-        buf.fill(0);
-        let k = acl
-            .save_marks(&mut buf[..ACL_MARKS_FILE_MAX], trailer, &mut filter)
-            .map_err(|_| StoreError::NoSpace)?;
-        if !file_equals(&mut self.storage, paths::ACL_MARKS, &buf[..k]).await {
-            self.replace_unlinked(paths::ACL_MARKS, &buf[..k]).await?;
+            if path == paths::ACL_SHARED && len == 0 {
+                // The shared logins' marks: a file only while there are some.
+                match self.storage.remove(path).await {
+                    Ok(()) | Err(StoreError::NotFound) => {}
+                    Err(e) => return Err(e),
+                }
+            } else if !file_equals(&mut self.storage, path, &buf[..len]).await {
+                self.replace_unlinked(path, &buf[..len]).await?;
+            }
         }
         Ok(())
     }
@@ -1383,7 +1406,12 @@ impl<S: Storage, J: ServerJsonOpts> ServerStore<S, J> {
     ///
     /// A device error.
     pub async fn remove_acl(&mut self) -> Result<(), StoreError> {
-        for path in [paths::ACL_MARKS, paths::ACL_TS, paths::ACL] {
+        for path in [
+            paths::ACL_SHARED,
+            paths::ACL_MARKS,
+            paths::ACL_TS,
+            paths::ACL,
+        ] {
             match self.storage.remove(path).await {
                 Ok(()) | Err(StoreError::NotFound) => {}
                 Err(e) => return Err(e),
@@ -2315,6 +2343,45 @@ mod tests {
             block_on(s.load_acl_with(&mut ClientAcl::new(), &me, &mut t)),
             Ok((1, None))
         );
+    }
+
+    #[test]
+    fn shared_marks_sidecar_exists_only_while_there_are_read_only_marks() {
+        let me = id(1);
+        let mut s = server();
+        let mut acl = ClientAcl::new();
+        // A guest login only: no file.
+        acl.put_shared_client(id(3).identity(), 0)
+            .unwrap()
+            .last_timestamp = 5;
+        block_on(s.save_acl(&acl, |_| true)).unwrap();
+        assert_eq!(s.storage().get(paths::ACL_SHARED), None);
+        // A read-only shared login: written, and an unchanged save leaves the file alone.
+        acl.put_shared_client(id(2).identity(), 1)
+            .unwrap()
+            .last_timestamp = 100;
+        block_on(s.save_acl(&acl, |_| true)).unwrap();
+        assert_eq!(&s.storage().get(paths::ACL_SHARED).unwrap()[..4], b"EMS1");
+        let writes = s.storage().writes;
+        block_on(s.save_acl(&acl, |_| true)).unwrap();
+        assert_eq!(s.storage().writes, writes, "no rewrite");
+        // Loaded, even with no ACL file: the marks are back, as for an evicted entry.
+        let mut back = ClientAcl::new();
+        assert_eq!(block_on(s.load_acl(&mut back, &me)), Ok(0));
+        assert_eq!(back.forgotten_timestamp(&id(2).identity().pub_key), 100);
+        assert_eq!(back.forgotten_timestamp(&id(3).identity().pub_key), 0);
+        // A damaged file is ignored.
+        s.storage().put(paths::ACL_SHARED, b"junk").unwrap();
+        let mut back = ClientAcl::new();
+        assert_eq!(block_on(s.load_acl(&mut back, &me)), Ok(0));
+        assert_eq!(back.forgotten_timestamp(&id(2).identity().pub_key), 0);
+        // Cleared (nothing left to keep), the file goes; `remove_acl` removes it too.
+        acl.clear();
+        block_on(s.save_acl(&acl, |_| true)).unwrap();
+        assert_eq!(s.storage().get(paths::ACL_SHARED), None);
+        s.storage().put(paths::ACL_SHARED, b"x").unwrap();
+        block_on(s.remove_acl()).unwrap();
+        assert_eq!(s.storage().get(paths::ACL_SHARED), None);
     }
 
     #[test]

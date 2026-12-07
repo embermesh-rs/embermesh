@@ -2820,6 +2820,11 @@ fn guests_cannot_evict_read_only_sessions_and_an_evicted_one_cannot_be_replayed(
         Some((0, PERM_ACL_READ_ONLY))
     );
     assert!(entry(&w, &r).is_none());
+    // Guests churning through the full table, more of them than the ring has slots, cannot
+    // push the read-only marks out of it.
+    for k in 100..240 {
+        login_as(&mut w, &Client::new(k), 2, b"").expect("evicts a guest");
+    }
     // ...and its recorded login cannot re-create it: the marks it left are kept.
     assert_eq!(login_as(&mut w, &r, 10, b"reader"), None);
     assert_eq!(login_as(&mut w, &r, 9, b"reader"), None);
@@ -2830,6 +2835,51 @@ fn guests_cannot_evict_read_only_sessions_and_an_evicted_one_cannot_be_replayed(
         Some((0, PERM_ACL_READ_ONLY))
     );
     assert_eq!(entry(&w, &r).unwrap().last_timestamp, 11);
+}
+
+#[test]
+fn a_recorded_read_only_login_and_request_are_refused_after_a_reboot() {
+    let (mut w, _) = world_epoch(EPOCH_OK);
+    let set_ro = |w: &mut World| {
+        set_cstr(
+            &mut w.nodes[0].role.zc.inner_mut().prefs.ro_password,
+            "reader",
+        );
+    };
+    set_ro(&mut w);
+    let r = Client::new(60);
+    let rep = w.nodes[0].pub_key();
+    // No read-only login yet: no shared marks file.
+    let mut w = reboot(w, EPOCH_OK);
+    assert!(w.nodes[0].store.get("/repeater/acl_sh").is_none());
+    set_ro(&mut w);
+    let login = r.login(&rep, T0_RTC - 100, b"reader", ROUTE_TYPE_DIRECT);
+    let t = w.t;
+    w.inject(0, &login);
+    w.run(400);
+    assert_eq!(replies_to(&w, 0, &r, t).len(), 1, "logged in");
+    assert!(answered(&mut w, &r, T0_RTC - 50));
+
+    let mut w2 = reboot(w, EPOCH_OK);
+    assert_eq!(
+        &w2.nodes[0].store.get("/repeater/acl_sh").expect("written")[..4],
+        b"EMS1"
+    );
+    set_ro(&mut w2);
+    // The attacker replays the recorded login, then the recorded request: both refused (a
+    // read-only login is not held to the clock floor, only to its own marks).
+    let t = w2.t;
+    w2.inject(0, &login);
+    w2.run(400);
+    assert!(replies_to(&w2, 0, &r, t).is_empty(), "replayed login");
+    assert!(entry(&w2, &r).is_none());
+    assert!(!answered(&mut w2, &r, T0_RTC - 50), "replayed request");
+    // The user's next login and request work.
+    assert_eq!(
+        login_as(&mut w2, &r, T0_RTC - 40, b"reader"),
+        Some((0, PERM_ACL_READ_ONLY))
+    );
+    assert!(answered(&mut w2, &r, T0_RTC - 30));
 }
 
 #[test]
