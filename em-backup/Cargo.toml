@@ -1,0 +1,12 @@
+[package]
+name = "em-backup"
+description = "EmberMesh's backup format: file layouts, .crc and board.txt, bootloader-drive UF2, ustar archive, envelope header (no_std, no dependencies)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
