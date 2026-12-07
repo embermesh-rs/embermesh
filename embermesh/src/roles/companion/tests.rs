@@ -877,6 +877,10 @@ fn share_and_export_after_reboot_scenario() {
     assert_eq!(before[0], RESP_CODE_EXPORT_CONTACT);
     // The file is ZephCore's: 20 slots of 180 bytes, the heard advert stamped at its arrival.
     assert_eq!(a.store.get("/adv_blobs").map(<[u8]>::len), Some(20 * 180));
+    // The advert is held in RAM until the halt (or the 15 minutes) writes it; the export above
+    // already saw it.
+    assert!(stored_blob(&a.store, &b.pub_key()).is_none());
+    block_on(a.role.flush_pending(&mut a.store)).expect("flush before the reboot");
     let rec = stored_blob(&a.store, &b.pub_key()).expect("stored");
     assert_eq!(rec.timestamp, T0_RTC);
     assert_eq!(&rec.data[..usize::from(rec.len)], &before[1..]);
@@ -971,13 +975,179 @@ fn export_waits_for_the_blob_read_and_times_out_without_one() {
 fn blob_write_failure_is_reported_and_the_put_dropped() {
     let mut n = Node::new(81);
     let key = some_key(9);
-    assert!(n.role.h().blob_puts.push(&key, &[7; 120], 5));
+    assert!(n.role.h().blobs.push(&key, &[7; 120], 5, 0));
     n.store.fail_writes = 1;
     let e = block_on(n.role.save(SaveMask::BLOBS, &mut n.store)).expect_err("fails");
     assert_eq!((e.failed, e.error), (SaveMask::BLOBS, StoreError::Io));
-    assert!(n.role.h().blob_puts.is_empty());
+    assert!(!n.role.h().blobs.has_queued());
     assert_eq!(block_on(n.role.save(SaveMask::BLOBS, &mut n.store)), Ok(()));
     assert!(stored_blob(&n.store, &key).is_none());
+}
+
+/// The slots of `adv_blobs` holding a record, as keys' first bytes.
+fn stored_keys(store: &Store) -> Vec<u8> {
+    use super::blobs::{BLOB_REC_SIZE, BlobRec};
+    store.get("/adv_blobs").map_or_else(Vec::new, |f| {
+        f.as_chunks::<BLOB_REC_SIZE>()
+            .0
+            .iter()
+            .map(BlobRec::from_bytes)
+            .filter(|r| r.len != 0)
+            .map(|r| r.key[0])
+            .collect()
+    })
+}
+
+/// A put the way the advert hook makes it: a 120-byte packet of `tag`, key `[tag; 7]`.
+fn put_advert(n: &mut Node, tag: u8) {
+    let ms = n.t;
+    assert!(
+        n.role
+            .h()
+            .blobs
+            .push(&[tag; 32], &[tag; 120], 1000 + u32::from(tag), ms)
+    );
+}
+
+/// One step at `t` ms; the blob save the driver would do for it.
+fn step_blobs_at(n: &mut Node, t: u32) -> Effects {
+    n.t = t;
+    n.step()
+}
+
+/// Saved adverts reach the file in one write, [`BLOB_FLUSH_MS`] after the first of them and not
+/// before, however many came meanwhile.
+#[test]
+fn adverts_are_written_in_one_batch_at_the_flush_time() {
+    use super::blobs::BLOB_FLUSH_MS;
+    let mut n = Node::new(90);
+    n.t = 10_000;
+    for tag in 1..=3 {
+        put_advert(&mut n, tag);
+        step_blobs_at(&mut n, 10_000 + u32::from(tag) * 1000);
+    }
+    let writes = n.store.writes;
+    assert!(stored_keys(&n.store).is_empty(), "in RAM, not in the file");
+    // The time runs from the first put (t = 10 s).
+    assert_eq!(n.role.h().blobs.deadline(), Some(10_000 + BLOB_FLUSH_MS));
+    let fx = step_blobs_at(&mut n, 10_000 + BLOB_FLUSH_MS - 1);
+    assert!(!fx.save.contains(SaveMask::BLOBS));
+    assert!(stored_keys(&n.store).is_empty());
+    let fx = step_blobs_at(&mut n, 10_000 + BLOB_FLUSH_MS);
+    assert!(fx.save.contains(SaveMask::BLOBS));
+    assert_eq!(stored_keys(&n.store), [1, 2, 3]);
+    assert_eq!(n.store.writes, writes + 1, "one write for the three");
+    // Idle afterwards: nothing is scheduled and nothing is written again.
+    assert_eq!(n.role.h().blobs.deadline(), None);
+    let fx = step_blobs_at(&mut n, 10_000 + 3 * BLOB_FLUSH_MS);
+    assert!(!fx.save.contains(SaveMask::BLOBS));
+    assert_eq!(n.store.writes, writes + 1);
+    // The next put starts the next interval.
+    put_advert(&mut n, 4);
+    step_blobs_at(&mut n, 10_000 + 3 * BLOB_FLUSH_MS + 1);
+    assert_eq!(stored_keys(&n.store), [1, 2, 3]);
+    assert_eq!(
+        n.role.h().blobs.deadline(),
+        Some(10_000 + 3 * BLOB_FLUSH_MS + BLOB_FLUSH_MS)
+    );
+}
+
+/// A reboot command writes the saved adverts with the other lazy writes, at once.
+#[test]
+fn the_reboot_command_flushes_the_saved_adverts() {
+    let mut n = Node::new(91);
+    put_advert(&mut n, 1);
+    put_advert(&mut n, 2);
+    n.step();
+    assert!(stored_keys(&n.store).is_empty());
+    assert_eq!(
+        n.one(&[CMD_REBOOT, b'r', b'e', b'b', b'o', b'o', b't']),
+        [RESP_CODE_OK]
+    );
+    assert_eq!(stored_keys(&n.store), [1, 2]);
+    assert!(!n.role.h().blobs.is_pending());
+}
+
+/// Any halt flushes: a role-asked power-off (here the low battery) and, through
+/// `flush_pending`, one the platform asked for. A node with nothing held back writes nothing.
+#[test]
+fn power_off_and_the_platform_hook_flush_the_saved_adverts() {
+    let mut n = Node::new(92);
+    put_advert(&mut n, 1);
+    n.step();
+    n.rig.board.battery_mv = Some(3100);
+    n.rig.board.external_powered = Some(false);
+    let fx = low_battery_steps(&mut n, 30_000, 3);
+    assert!(fx[2].low_battery);
+    assert!(fx[2].save.contains(SaveMask::BLOBS));
+    // `Node::event` performs the BLOBS save of each step.
+    assert_eq!(stored_keys(&n.store), [1]);
+
+    let mut n = Node::new(93);
+    put_advert(&mut n, 7);
+    n.step();
+    assert!(stored_keys(&n.store).is_empty());
+    block_on(n.role.flush_pending(&mut n.store)).expect("flush");
+    assert_eq!(stored_keys(&n.store), [7]);
+    let writes = n.store.writes;
+    block_on(n.role.flush_pending(&mut n.store)).expect("nothing to flush");
+    assert_eq!(n.store.writes, writes);
+}
+
+/// A factory reset drops the saved adverts: nothing is written to the volume that is about to
+/// be erased, and nothing puts the file back before the halt.
+#[test]
+fn a_factory_reset_drops_the_saved_adverts() {
+    let mut n = Node::new(94);
+    put_advert(&mut n, 1);
+    n.step();
+    put_advert(&mut n, 2); // still queued
+    let writes = n.store.writes;
+    let reply = n.cmd(&[CMD_FACTORY_RESET, b'r', b'e', b's', b'e', b't']);
+    assert_eq!(reply, [[RESP_CODE_OK]]);
+    assert!(!n.role.h().blobs.is_pending());
+    assert!(stored_keys(&n.store).is_empty());
+    assert_eq!(n.store.writes, writes, "no write on the way to the erase");
+}
+
+/// A failed write keeps the records and tries again after a backoff, once, not on every step;
+/// then it lands.
+#[test]
+fn a_failed_batch_write_is_retried_after_a_backoff() {
+    use super::blobs::BLOB_FLUSH_MS;
+    use super::handler::CONTACTS_RETRY_MS;
+    let mut n = Node::new(95);
+    put_advert(&mut n, 1);
+    put_advert(&mut n, 2);
+    let due = n.t + BLOB_FLUSH_MS;
+    step_blobs_at(&mut n, 1000);
+    n.store.fail_writes = 1;
+    n.t = due;
+    n.rig.clock.set(n.t);
+    let fx = {
+        let mut sys = n.rig.sys();
+        n.role.on_event(MeshEvent::TIMER, &mut sys)
+    };
+    assert!(fx.save.contains(SaveMask::BLOBS));
+    let e = block_on(n.role.save(SaveMask::BLOBS, &mut n.store)).expect_err("write fails");
+    assert_eq!((e.failed, e.error), (SaveMask::BLOBS, StoreError::Io));
+    assert!(n.role.h().blobs.is_pending(), "records kept");
+    assert!(stored_keys(&n.store).is_empty());
+    // The role wants one step to schedule the retry; that step does not write.
+    assert_eq!(n.role.next_deadline(n.t), Some(n.t));
+    let fx = n.step();
+    assert!(!fx.save.contains(SaveMask::BLOBS));
+    assert_eq!(n.role.h().blobs.deadline(), Some(n.t + CONTACTS_RETRY_MS));
+    // Steps meanwhile (a hot loop would write on each) do nothing.
+    for k in 1..10 {
+        let fx = step_blobs_at(&mut n, due + k * 5_000);
+        assert!(!fx.save.contains(SaveMask::BLOBS), "step {k}");
+    }
+    assert!(stored_keys(&n.store).is_empty());
+    let fx = step_blobs_at(&mut n, due + CONTACTS_RETRY_MS);
+    assert!(fx.save.contains(SaveMask::BLOBS));
+    assert_eq!(stored_keys(&n.store), [1, 2]);
+    assert!(!n.role.h().blobs.is_pending());
 }
 
 #[test]

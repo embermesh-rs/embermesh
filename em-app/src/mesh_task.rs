@@ -188,6 +188,13 @@ pub async fn run_mesh<Ro: Role + Persist<S> + RoleInfo, S: Storage + PrepareHalt
     prime_caches(d, s, hooks).await;
     loop {
         if let Some(h) = mesh_iteration(d, s, io, hooks, &MESH).await {
+            // A halt the platform asked for (the UI's power-off, a phone's DFU request) did not
+            // go through the role's own halt path: write what the role still holds back.
+            if !d.is_formatted()
+                && let Err(e) = d.role_mut().flush_pending(s).await
+            {
+                ::log::warn!("halt: pending writes failed: {}", e.error);
+            }
             record_halt_reason(s, h).await;
             let hold = hooks.announce_halt(h);
             if hold > 0 {
@@ -362,10 +369,12 @@ async fn wait_for_work<Ro: Role>(d: &Driver<Ro>, now: u32, sig: &MeshSignals) ->
     }
 }
 
-/// The stores a failed save is re-armed for (by the companion role).
+/// The stores a failed save is re-armed for (by the companion role). A failed `adv_blobs` write
+/// keeps its records in RAM for the retry; a failed put (no room in the file) is dropped.
 const RETRIED: SaveMask = SaveMask::PREFS
     .union(SaveMask::CONTACTS)
-    .union(SaveMask::CHANNELS);
+    .union(SaveMask::CHANNELS)
+    .union(SaveMask::BLOBS);
 
 /// Logs what `perform` did. Failures are warnings; nothing here depends on file content.
 fn log_report(rep: &PerformReport) {
@@ -373,7 +382,7 @@ fn log_report(rep: &PerformReport) {
         Ok(()) => ::log::debug!("saved"),
         Err(e) => {
             // Name each failed store and whether the role re-arms it (the companion does for
-            // contacts, channels and prefs; the other stores are not retried).
+            // contacts, channels, prefs and the saved adverts; the other stores are not retried).
             for (bit, name) in [
                 (SaveMask::PREFS, "prefs"),
                 (SaveMask::CONTACTS, "contacts"),

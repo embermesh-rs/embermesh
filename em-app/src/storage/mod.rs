@@ -14,7 +14,7 @@ pub mod device;
 mod superblock;
 pub mod volume;
 
-use embermesh::storage::{FreeBlocks, Storage, StorageUsage, StoreError, WriteSource};
+use embermesh::storage::{FreeBlocks, Patch, Storage, StorageUsage, StoreError, WriteSource};
 use littlefs2::fs::{File, Filesystem};
 use littlefs2::io::{Error as LfsError, SeekFrom};
 use littlefs2::path::{Path, PathBuf};
@@ -142,6 +142,39 @@ fn put<S: littlefs2::driver::Storage>(
     Ok(())
 }
 
+/// Copies `old` to `new` with `patches` (ascending, not overlapping) laid over it. A piece that
+/// reaches past the end of `old` is refused.
+fn copy_patched<S: littlefs2::driver::Storage>(
+    old: &File<'_, '_, S>,
+    new: &File<'_, '_, S>,
+    patches: &[Patch<'_>],
+) -> littlefs2::io::Result<()> {
+    let len = old.len()?;
+    if patches
+        .iter()
+        .any(|p| (p.offset as usize).saturating_add(p.data.len()) > len)
+    {
+        return Err(LfsError::INVALID);
+    }
+    let mut buf = [0u8; 128];
+    let mut pos = 0usize;
+    loop {
+        let n = old.read(&mut buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        for p in patches {
+            let start = p.offset as usize;
+            let (lo, hi) = (start.max(pos), (start + p.data.len()).min(pos + n));
+            if lo < hi {
+                buf[lo - pos..hi - pos].copy_from_slice(&p.data[lo - start..hi - start]);
+            }
+        }
+        put(new, &buf[..n])?;
+        pos += n;
+    }
+}
+
 /// Streams `src` into `file`, then zeroizes the staging buffer.
 fn drain<S: littlefs2::driver::Storage, W: WriteSource>(
     file: &File<'_, '_, S>,
@@ -161,6 +194,45 @@ fn drain<S: littlefs2::driver::Storage, W: WriteSource>(
     };
     buf.zeroize();
     r
+}
+
+/// What goes into the temporary file of [`Slot::replace_file`].
+trait Fill {
+    /// Writes the new contents to `new`; `fs` is the mounted volume.
+    fn run<S: littlefs2::driver::Storage>(
+        self,
+        fs: &Filesystem<'_, S>,
+        new: &File<'_, '_, S>,
+    ) -> littlefs2::io::Result<()>;
+}
+
+/// Everything `src` yields.
+struct FromSource<'a, W: WriteSource>(&'a mut W);
+
+impl<W: WriteSource> Fill for FromSource<'_, W> {
+    fn run<S: littlefs2::driver::Storage>(
+        self,
+        _fs: &Filesystem<'_, S>,
+        new: &File<'_, '_, S>,
+    ) -> littlefs2::io::Result<()> {
+        drain(new, self.0).map(|_| ())
+    }
+}
+
+/// The file at `path` with `patches` laid over it.
+struct Patched<'a, 'b> {
+    path: &'a Path,
+    patches: &'a [Patch<'b>],
+}
+
+impl Fill for Patched<'_, '_> {
+    fn run<S: littlefs2::driver::Storage>(
+        self,
+        fs: &Filesystem<'_, S>,
+        new: &File<'_, '_, S>,
+    ) -> littlefs2::io::Result<()> {
+        fs.open_file_and_then(self.path, |old| copy_patched(old, new, self.patches))
+    }
 }
 
 /// One volume with its health.
@@ -254,17 +326,32 @@ impl<D: BlockDevice> Slot<D> {
     }
 
     fn write_atomic<S: WriteSource>(&mut self, path: &str, src: &mut S) -> Result<(), StoreError> {
+        self.replace_file("atomic write", path, true, FromSource(src))
+    }
+
+    /// Replaces `path` with the file `fill` writes into a temporary one: sync, then rename. On
+    /// any error the old file is kept and the partial copy removed. `parents` creates the
+    /// missing directories first.
+    fn replace_file(
+        &mut self,
+        what: &str,
+        path: &str,
+        parents: bool,
+        fill: impl Fill,
+    ) -> Result<(), StoreError> {
         if !self.usable() {
-            self.discard("atomic write", path);
+            self.discard(what, path);
             return Ok(());
         }
         let p = lfs_path(path)?;
         let tmp = tmp_path(path)?;
         self.vol
             .with_fs(|fs| {
-                make_parents(fs, path)?;
+                if parents {
+                    make_parents(fs, path)?;
+                }
                 let r = fs.create_file_and_then(&tmp, |file| {
-                    drain(file, src)?;
+                    fill.run(fs, file)?;
                     file.sync()
                 });
                 match r.and_then(|()| fs.rename(&tmp, &p)) {
@@ -336,6 +423,35 @@ impl<D: BlockDevice> Slot<D> {
                 )
             })
             .map_err(store_error)
+    }
+
+    /// Several pieces of an existing file, inside its length, in one pass. One piece is a plain
+    /// `write_at`. More
+    /// are applied while the file is copied to a temporary one that then replaces it: littlefs
+    /// rewrites every block from the first changed one to the end for each separate write, so
+    /// this costs one rewrite of the file (one block for the 20-slot `adv_blobs`) and a power
+    /// cut leaves the old or the new file whole.
+    fn patch_file(&mut self, path: &str, patches: &[Patch<'_>]) -> Result<(), StoreError> {
+        if patches.is_empty() {
+            return Ok(());
+        }
+        if !self.usable() {
+            self.discard("patch", path);
+            return Ok(());
+        }
+        // One rule for one piece or many: a piece must lie inside the file.
+        let len = self.len(path)? as usize;
+        if patches
+            .iter()
+            .any(|p| (p.offset as usize).saturating_add(p.data.len()) > len)
+        {
+            return Err(StoreError::NoSpace);
+        }
+        if let [one] = patches {
+            return self.write_at(path, one.offset, one.data);
+        }
+        let p = lfs_path(path)?;
+        self.replace_file("patch", path, false, Patched { path: &p, patches })
     }
 
     fn remove(&mut self, path: &str) -> Result<(), StoreError> {
@@ -596,6 +712,10 @@ impl<I: BlockDevice, E: BlockDevice> Storage for LfsStore<I, E> {
 
     async fn write_at(&mut self, path: &str, offset: u32, data: &[u8]) -> Result<(), StoreError> {
         on_slot!(self, path, s => s.write_at(path, offset, data))
+    }
+
+    async fn patch_file(&mut self, path: &str, patches: &[Patch<'_>]) -> Result<(), StoreError> {
+        on_slot!(self, path, s => s.patch_file(path, patches))
     }
 
     /// True only for the paths held on `/ext` (ZephCore writes `contacts3` atomically only

@@ -6,7 +6,7 @@ use core::task::{Context, Poll, Waker};
 
 use zeroize::Zeroize;
 
-use super::{Storage, StorageUsage, StoreError, WriteSource};
+use super::{Patch, Storage, StorageUsage, StoreError, WriteSource};
 
 /// Longest path a [`RamStorage`] file can have.
 pub const RAM_PATH_MAX: usize = 40;
@@ -261,6 +261,29 @@ impl<const FILES: usize, const CAP: usize> Storage for RamStorage<FILES, CAP> {
         }
         s.data[start..end].copy_from_slice(data);
         s.len = s.len.max(end);
+        self.writes += 1;
+        Ok(())
+    }
+
+    /// All pieces or none (one failure injection, one count in `writes`), like a backend that
+    /// writes a new copy and swaps it in.
+    async fn patch_file(&mut self, path: &str, patches: &[Patch<'_>]) -> Result<(), StoreError> {
+        if self.fail_writes > 0 {
+            self.fail_writes -= 1;
+            return Err(StoreError::Io);
+        }
+        let idx = self.find(path).ok_or(StoreError::NotFound)?;
+        let s = &mut self.slots[idx];
+        for p in patches {
+            let stop = (p.offset as usize).checked_add(p.data.len());
+            if stop.is_none_or(|e| e > s.len) {
+                return Err(StoreError::NoSpace);
+            }
+        }
+        for p in patches {
+            let start = p.offset as usize; // checked above
+            s.data[start..start + p.data.len()].copy_from_slice(p.data);
+        }
         self.writes += 1;
         Ok(())
     }

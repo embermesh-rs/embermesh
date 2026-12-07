@@ -122,6 +122,15 @@ impl<const N: usize, F: FnMut() -> Option<[u8; N]>> Drop for RecordSource<N, F> 
     }
 }
 
+/// One piece of a file to overwrite: `data` goes at `offset`. See [`Storage::patch_file`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Patch<'a> {
+    /// Where in the file the bytes start.
+    pub offset: u32,
+    /// The bytes.
+    pub data: &'a [u8],
+}
+
 /// How full the volume is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StorageUsage {
@@ -196,6 +205,27 @@ pub trait Storage {
     /// would not fit, [`StoreError::Io`] on device errors.
     async fn write_at(&mut self, path: &str, offset: u32, data: &[u8]) -> Result<(), StoreError>;
 
+    /// Overwrites several pieces of an existing file in one pass. The file keeps its length: a
+    /// piece must lie inside it (a backend may refuse one that does not, or extend the file).
+    /// `patches` are in ascending offset order and do not overlap.
+    ///
+    /// A copy-on-write file system rewrites every block from the first changed one to the end of
+    /// the file for each separate write, so one pass costs one rewrite where a
+    /// [`Storage::write_at`] per piece costs one each. The default writes the pieces one by one;
+    /// a backend with a cheaper way overrides it. Whether a failure part-way leaves some pieces
+    /// written is up to the backend: the caller writes all of them again.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] if the file does not exist, [`StoreError::NoSpace`] if the
+    /// result would not fit, [`StoreError::Io`] on device errors.
+    async fn patch_file(&mut self, path: &str, patches: &[Patch<'_>]) -> Result<(), StoreError> {
+        for p in patches {
+            self.write_at(path, p.offset, p.data).await?;
+        }
+        Ok(())
+    }
+
     /// Whether the volume holding `path` can hold two copies of it, so an atomic replace is
     /// preferred over [`Storage::write_in_place`] (ZephCore: atomic contacts3 only on `/ext`).
     fn atomic_replace_preferred(&self, _path: &str) -> bool {
@@ -268,6 +298,10 @@ impl<T: Storage> Storage for &mut T {
 
     async fn write_at(&mut self, path: &str, offset: u32, data: &[u8]) -> Result<(), StoreError> {
         (**self).write_at(path, offset, data).await
+    }
+
+    async fn patch_file(&mut self, path: &str, patches: &[Patch<'_>]) -> Result<(), StoreError> {
+        (**self).patch_file(path, patches).await
     }
 
     fn atomic_replace_preferred(&self, path: &str) -> bool {

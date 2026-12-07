@@ -126,6 +126,15 @@ protocol. It applies to the nRF52840, nRF54L15 and ESP32-S3 companions.
 - **Failed saves are retried** (60 s, or 10 min on a full volume). ZephCore loses them at reboot.
 - **A full volume refuses new contacts** with `ERR_CODE_TABLE_FULL` and sends `PUSH_CODE_CONTACTS_FULL`
   to the app, instead of losing them silently.
+- **Saved adverts are written to flash in batches** (companion, `adv_blobs`). ZephCore writes
+  each advert at once. EmberMesh keeps newly heard adverts in RAM and writes them together within
+  15 minutes of the first new advert (sooner when 16 changed records are held), and at once before
+  a reboot, a power-off (user or low battery) or a switch to firmware-update mode (`start dfu`,
+  `start ota`, BLE DFU, the ESP32-S3 WiFi OTA reboot). Share and export contact see them at once. The file keeps
+  ZephCore's format. A power cut, a crash or the USB 1200-baud bootloader touch can lose up to 15
+  minutes of newly heard adverts (the next advert of each contact stores it again). The reason
+  is flash wear: with more contacts than slots, every advert was a block erase on the internal
+  flash of a board without external flash.
 - **KISS has its own identity** (`/kiss/_main.id`) instead of sharing the server one.
 - **Old prefs files** (`new_prefs`, `repeater/prefs`) are read only if `prefs.json` is unusable.
 - **`ro_pass` (the read-only password, MeshCore 1.19) is written to `prefs.json` only when it is

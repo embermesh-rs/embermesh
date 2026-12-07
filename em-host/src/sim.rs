@@ -22,7 +22,7 @@ use embermesh::prefs::{BuildDefaults, NodePrefs};
 use embermesh::radio_ctl::RadioCtl;
 use embermesh::role::{
     BootCfg, BootInPlace, BootReport, Driver, Halt, IdentitySource, MeshEvent, PerformReport,
-    RoleInfo, Step, Sys, perform_with_console,
+    Persist, RoleInfo, Step, Sys, perform_with_console,
 };
 use embermesh::roles::companion::CompanionRole;
 use embermesh::roles::kiss::KissRole;
@@ -340,6 +340,18 @@ impl AnyDriver {
         console: &mut impl FnMut(&[u8]),
     ) -> PerformReport {
         driver!(self, d => block_now(perform_with_console(d.role_mut(), step, storage, console)))
+    }
+
+    /// [`Persist::flush_pending`], unless the volume was erased.
+    fn flush_pending(
+        &mut self,
+        storage: &mut NodeStorage,
+    ) -> Result<(), embermesh::role::SaveFailed> {
+        driver!(self, d => if d.is_formatted() {
+            Ok(())
+        } else {
+            block_now(d.role_mut().flush_pending(storage))
+        })
     }
 
     fn public_key(&self) -> Option<[u8; 32]> {
@@ -1102,7 +1114,21 @@ impl Sim {
     /// [`SimError`] if the node does not exist or its boot fails.
     pub fn reboot(&mut self, node: NodeId) -> Result<(), SimError> {
         self.node(node)?;
+        self.flush_before_halt(node);
         self.restart(node)
+    }
+
+    /// What the platform loop does before any halt: the role writes what it holds back.
+    fn flush_before_halt(&mut self, id: NodeId) {
+        let n = &mut self.nodes[id];
+        let Some(role) = n.role.as_mut() else { return };
+        if let Err(e) = role.flush_pending(&mut n.storage) {
+            let name = n.name.clone();
+            self.say(format!(
+                "{name}: pending writes failed {:?}: {}",
+                e.failed, e.error
+            ));
+        }
     }
 
     fn restart(&mut self, id: NodeId) -> Result<(), SimError> {
@@ -1352,6 +1378,7 @@ impl Sim {
     }
 
     fn halt(&mut self, id: NodeId, h: Halt) {
+        self.flush_before_halt(id);
         let name = self.nodes[id].name.clone();
         let t = self.now_ms();
         match h {
