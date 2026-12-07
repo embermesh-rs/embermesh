@@ -341,6 +341,9 @@ impl<C: LoRaChip> RadioService<C> {
             self.cad_decay();
             self.maintenance().await;
         }
+        if req.contains(Request::AGC_RESET) {
+            self.requested_agc_reset().await;
+        }
         if req.contains(Request::RECALIBRATE) {
             self.recal_pending = true;
         }
@@ -1187,6 +1190,23 @@ impl<C: LoRaChip> RadioService<C> {
                 Some(_) => {}
             }
         });
+    }
+
+    /// An AGC reset the port asked for ([`RadioControl::reset_agc`](crate::RadioControl::reset_agc)): skipped unless the radio
+    /// is configured, the chip needs AGC resets and no frame is arriving. Counts as activity, so
+    /// the idle reset below waits its full silence again.
+    async fn requested_agc_reset(&mut self) {
+        if self.stage != Stage::Configured
+            || !self.chip.caps().needs_agc_reset
+            || self.receiving_now().await
+        {
+            return;
+        }
+        self.leave_rx();
+        // Leaves the chip out of RX by contract; re-entered whatever the result.
+        let _ = self.chip.agc_reset().await;
+        self.enter_rx().await;
+        self.agc.last_activity = Some(Instant::now());
     }
 
     /// ZephCore `radioMaintenance` / `agcIdleMaintenance`.

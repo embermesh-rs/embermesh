@@ -446,6 +446,14 @@ pub struct RecordingRadioCtl {
     /// The bench `dmg-test` state `(percent, corrupted)` of a radio built with it; `None`
     /// (the default) is a radio without the feature.
     pub dmg_test: Option<(u8, u32)>,
+    /// `reset_agc` calls.
+    pub agc_resets: u32,
+    /// The FEM gains the fake board can switch (`HW_FEM_*` bits); 0 is no FEM.
+    pub fem_caps: u8,
+    /// The FEM gains that are on.
+    pub fem_values: u8,
+    /// Every `set_fem_gain` the board applied, `(bit, on)`, oldest first.
+    pub fem_sets: Vec<(u8, bool), 8>,
 }
 
 impl RecordingRadioCtl {
@@ -482,6 +490,25 @@ impl RadioCtl for RecordingRadioCtl {
             self.boosted = on;
         }
         self.supports_boost
+    }
+    fn rx_boosted_gain_supported(&self) -> bool {
+        self.supports_boost
+    }
+    fn reset_agc(&mut self) {
+        self.agc_resets += 1;
+    }
+    fn fem_state(&mut self) -> (u8, u8) {
+        (self.fem_caps, self.fem_values & self.fem_caps)
+    }
+    fn set_fem_gain(&mut self, bit: u8, on: bool) {
+        if self.fem_caps & bit != 0 {
+            let _ = self.fem_sets.push((bit, on));
+            if on {
+                self.fem_values |= bit;
+            } else {
+                self.fem_values &= !bit;
+            }
+        }
     }
     fn set_tx_gate(&mut self, gate: TxGate) {
         self.gate = gate;

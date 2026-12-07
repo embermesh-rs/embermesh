@@ -247,6 +247,9 @@ impl<R: Radio> Role for KissRole<R> {
         if let Some(ms) = self.radio.ms_until_maintenance(now_ms) {
             consider(ms);
         }
+        if let Some(ms) = self.modem.ms_until_agc_reset(now_ms) {
+            consider(ms);
+        }
         if self.modem.host_output_backed_up() {
             consider(10);
         }

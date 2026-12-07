@@ -695,7 +695,8 @@ fn signal_report_toggle_and_unknown_command() {
         (hw_resp(HW_CMD_GET_SIGNAL_REPORT), vec![1])
     );
     f.expect_err(HW_CMD_SET_SIGNAL_REPORT, &[], HW_ERR_INVALID_LENGTH);
-    f.expect_err(0x1B, &[], HW_ERR_UNKNOWN_CMD);
+    // 0x1B..=0x21 are protocol v2; the first code past them is unknown.
+    f.expect_err(0x22, &[], HW_ERR_UNKNOWN_CMD);
     f.expect_err(0x00, &[], HW_ERR_UNKNOWN_CMD);
     f.expect_err(0xFF, &[1, 2], HW_ERR_UNKNOWN_CMD);
     // A SetHardware frame with no sub-command is ignored.
@@ -1344,10 +1345,20 @@ fn rx_stays_in_the_radio_while_output_is_backed_up() {
 }
 
 #[test]
-fn next_deadline_is_none_when_idle() {
+fn next_deadline_when_idle_is_the_agc_reset() {
     let mut store = Store::new();
-    let (role, _, _) = boot(&mut store, 1);
-    assert_eq!(role.next_deadline(123), None);
+    let (mut role, mut rig, _) = boot(&mut store, 1);
+    // Before the first pass the reset is not armed yet: the role wakes to arm it.
+    assert_eq!(role.next_deadline(123), Some(123));
+    rig.clock.set(1000);
+    role.on_event(MeshEvent::TIMER, &mut rig.sys());
+    assert_eq!(role.next_deadline(1000), Some(1000 + 32_000));
+    assert_eq!(role.next_deadline(20_000), Some(33_000));
+    // An interval of 0 turns it off: nothing is left to wake for.
+    rig.console
+        .push_input(&hw(HW_CMD_SET_AGC_RESET_INTERVAL, &[0, 0]));
+    role.on_event(MeshEvent::LINK_RX, &mut rig.sys());
+    assert_eq!(role.next_deadline(1000), None);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1617,15 +1628,290 @@ fn kiss_session_vectors() {
             // modem answers INVALID_PARAM.
             want[0]["bytes"] = json!(hex(&hw(HW_RESP_ERROR, &[HW_ERR_INVALID_PARAM])));
         }
-        if id.ends_with("10-info@zephcore") {
-            // Not yet ported: ZephCore 1.18.3's KISS protocol version 2 (capabilities, boosted
-            // gain and FEM commands). This modem reports version 1.
-            assert_eq!(want[0]["bytes"], json!("c006910200c0"), "{id}");
-            want[0]["bytes"] = json!("c006910100c0");
-        }
         assert_eq!(got, want, "{id}");
         ran += 1;
     }
     std::println!("kiss_session: {ran} replayed, skipped: {skipped:#?}");
     assert!(ran >= 24, "only {ran} sessions replayed");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Protocol version 2 (MeshCore 1.19 `KissModem`)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn v2_version_and_capabilities() {
+    let mut f = fix();
+    assert_eq!(
+        f.reply(HW_CMD_GET_VERSION, &[]),
+        (hw_resp(HW_CMD_GET_VERSION), vec![KISS_PROTOCOL_V2, 0])
+    );
+    // A radio with neither FEM nor boosted gain: the AGC reset only.
+    assert_eq!(
+        f.reply(HW_CMD_GET_CAPABILITIES, &[]),
+        (hw_resp(HW_CMD_GET_CAPABILITIES), vec![1, 0, 0, 0])
+    );
+    // Extra bytes are ignored, as upstream.
+    assert_eq!(f.reply(HW_CMD_GET_CAPABILITIES, &[9, 9]).1, [1, 0, 0, 0]);
+    f.ctl.supports_boost = true;
+    f.ctl.fem_caps = HW_FEM_RX_GAIN;
+    assert_eq!(f.reply(HW_CMD_GET_CAPABILITIES, &[]).1, [0x0B, 0, 0, 0]);
+    f.ctl.fem_caps = HW_FEM_RX_GAIN | HW_FEM_TX_GAIN;
+    assert_eq!(f.reply(HW_CMD_GET_CAPABILITIES, &[]).1, [0x0F, 0, 0, 0]);
+    // 0x9C, 0x9E and 0xA0 are never sent: each Set answers with its Get response.
+    for sub in [0x1C, 0x1E, 0x20] {
+        assert_ne!(f.ask(sub, &[0, 0])[0].1[0], hw_resp(sub), "{sub:#x}");
+    }
+}
+
+#[test]
+fn v2_agc_reset_interval_rounds_caps_and_resets_the_radio() {
+    let mut f = fix();
+    let get = |f: &mut QFix| f.reply(HW_CMD_GET_AGC_RESET_INTERVAL, &[]);
+    assert_eq!(
+        get(&mut f),
+        (hw_resp(HW_CMD_GET_AGC_RESET_INTERVAL), vec![32, 0])
+    );
+    for (ask, got) in [(31u16, 28u16), (4, 4), (3, 0), (1020, 1020), (0, 0), (8, 8)] {
+        assert_eq!(
+            f.reply(HW_CMD_SET_AGC_RESET_INTERVAL, &ask.to_le_bytes()),
+            (
+                hw_resp(HW_CMD_GET_AGC_RESET_INTERVAL),
+                got.to_le_bytes().to_vec()
+            ),
+            "{ask}"
+        );
+    }
+    f.expect_err(
+        HW_CMD_SET_AGC_RESET_INTERVAL,
+        &1021u16.to_le_bytes(),
+        HW_ERR_INVALID_PARAM,
+    );
+    f.expect_err(HW_CMD_SET_AGC_RESET_INTERVAL, &[8], HW_ERR_INVALID_LENGTH);
+    f.expect_err(HW_CMD_SET_AGC_RESET_INTERVAL, &[], HW_ERR_INVALID_LENGTH);
+    assert_eq!(get(&mut f).1, [8, 0], "a refused set changes nothing");
+    assert_eq!(f.modem.agc_reset_interval_secs(), 8);
+
+    // Set at t=0 with 8 s: the reset comes at 8 s, then every 8 s.
+    assert_eq!(f.ctl.agc_resets, 0);
+    f.now = 7_990;
+    f.service();
+    assert_eq!(f.ctl.agc_resets, 0);
+    assert_eq!(f.modem.ms_until_agc_reset(f.now), Some(10));
+    f.now = 8_000;
+    f.service();
+    assert_eq!(f.ctl.agc_resets, 1);
+    assert_eq!(f.modem.ms_until_agc_reset(f.now), Some(8_000));
+    f.now = 16_000;
+    f.service();
+    assert_eq!(f.ctl.agc_resets, 2);
+    // Held back while a frame waits for transmission, then done once it is idle again.
+    f.rng.bytes = vec![0; 8];
+    f.send(&frame(CMD_DATA, &[1, 2, 3]));
+    f.now = 24_000;
+    f.service();
+    assert_eq!(f.ctl.agc_resets, 2, "not while transmitting");
+    assert_eq!(f.modem.ms_until_agc_reset(f.now), None);
+    let out = run_until(&mut f, 25_000);
+    assert_eq!(out, [(CMD_SETHARDWARE, vec![HW_RESP_TX_DONE, 1])]);
+    assert_eq!(f.ctl.agc_resets, 3, "right after the transmission");
+    // 0 turns it off.
+    f.reply(HW_CMD_SET_AGC_RESET_INTERVAL, &[0, 0]);
+    f.now = 100_000;
+    f.service();
+    assert_eq!(f.ctl.agc_resets, 3);
+    assert_eq!(f.modem.ms_until_agc_reset(f.now), None);
+}
+
+#[test]
+fn v2_the_agc_reset_is_armed_one_interval_after_power_on() {
+    let mut f = fix();
+    f.now = 5_000;
+    f.service();
+    assert_eq!(f.modem.ms_until_agc_reset(f.now), Some(32_000));
+    f.now = 36_999;
+    f.service();
+    assert_eq!(f.ctl.agc_resets, 0);
+    f.now = 37_000;
+    f.service();
+    assert_eq!(f.ctl.agc_resets, 1);
+}
+
+#[test]
+fn v2_boosted_gain_is_unsupported_without_the_radio_feature() {
+    let mut f = fix();
+    f.expect_err(HW_CMD_GET_RX_BOOSTED_GAIN, &[], HW_ERR_UNSUPPORTED);
+    f.expect_err(HW_CMD_SET_RX_BOOSTED_GAIN, &[1], HW_ERR_UNSUPPORTED);
+    f.expect_err(HW_CMD_SET_RX_BOOSTED_GAIN, &[], HW_ERR_INVALID_LENGTH);
+    assert!(!f.ctl.boosted);
+}
+
+#[test]
+fn v2_boosted_gain_set_and_get() {
+    let mut f = fix();
+    f.ctl.supports_boost = true;
+    f.prefs.rx_boost = 1;
+    assert_eq!(
+        f.reply(HW_CMD_GET_RX_BOOSTED_GAIN, &[]),
+        (hw_resp(HW_CMD_GET_RX_BOOSTED_GAIN), vec![1])
+    );
+    assert_eq!(
+        f.reply(HW_CMD_SET_RX_BOOSTED_GAIN, &[0]),
+        (hw_resp(HW_CMD_GET_RX_BOOSTED_GAIN), vec![0])
+    );
+    assert!(!f.ctl.boosted);
+    assert_eq!(f.prefs.rx_boost, 0);
+    assert_eq!(f.reply(HW_CMD_GET_RX_BOOSTED_GAIN, &[]).1, [0]);
+    // Any non-zero byte enables.
+    assert_eq!(f.reply(HW_CMD_SET_RX_BOOSTED_GAIN, &[0x40]).1, [1]);
+    assert!(f.ctl.boosted);
+    // Not while a frame is on the air.
+    f.rng.bytes = vec![0; 8];
+    f.send(&frame(CMD_DATA, &[7; 20]));
+    while !f.modem.is_actually_transmitting() {
+        f.service();
+        f.now += 10;
+    }
+    f.expect_err(HW_CMD_SET_RX_BOOSTED_GAIN, &[0], HW_ERR_TX_BUSY);
+    assert!(f.ctl.boosted, "unchanged");
+    // A Get is fine meanwhile (the same pass ends the transmission).
+    assert_eq!(
+        f.ask(HW_CMD_GET_RX_BOOSTED_GAIN, &[]),
+        [
+            (
+                CMD_SETHARDWARE,
+                vec![hw_resp(HW_CMD_GET_RX_BOOSTED_GAIN), 1]
+            ),
+            (CMD_SETHARDWARE, vec![HW_RESP_TX_DONE, 1]),
+        ]
+    );
+}
+
+#[test]
+fn v2_boosted_gain_waits_for_backed_up_host_output() {
+    let mut f = fix();
+    f.ctl.supports_boost = true;
+    // Signal report off, so a received packet is one frame and the input is still read.
+    f.reply(HW_CMD_SET_SIGNAL_REPORT, &[0]);
+    // No room at the host: a received packet is waiting in the output queue.
+    f.host.room = 0;
+    {
+        let (m, mut io) = f.io();
+        m.on_packet_received(4, -60, &[1, 2, 3], &mut io);
+    }
+    assert!(f.modem.host_output_backed_up());
+    f.send(&hw(HW_CMD_SET_RX_BOOSTED_GAIN, &[1]));
+    f.service();
+    assert!(!f.ctl.boosted, "nothing changed");
+    f.host.room = 1 << 20;
+    f.service();
+    let out = decode(&core::mem::take(&mut f.host.out));
+    assert_eq!(
+        out.last().unwrap(),
+        &(CMD_SETHARDWARE, vec![HW_RESP_ERROR, HW_ERR_TX_BUSY])
+    );
+}
+
+#[test]
+fn v2_fem_without_a_fem_reports_nothing_and_refuses_changes() {
+    let mut f = fix();
+    assert_eq!(
+        f.reply(HW_CMD_GET_FEM_STATE, &[]),
+        (hw_resp(HW_CMD_GET_FEM_STATE), vec![0, 0])
+    );
+    f.expect_err(
+        HW_CMD_SET_FEM_STATE,
+        &[HW_FEM_RX_GAIN, HW_FEM_RX_GAIN],
+        HW_ERR_UNSUPPORTED,
+    );
+    f.expect_err(
+        HW_CMD_SET_FEM_STATE,
+        &[HW_FEM_TX_GAIN, 0],
+        HW_ERR_UNSUPPORTED,
+    );
+    // Nothing to apply: the state.
+    assert_eq!(f.reply(HW_CMD_SET_FEM_STATE, &[0, 3]).1, [0, 0]);
+    f.expect_err(HW_CMD_SET_FEM_STATE, &[1], HW_ERR_INVALID_LENGTH);
+    f.expect_err(HW_CMD_SET_FEM_STATE, &[], HW_ERR_INVALID_LENGTH);
+    assert!(f.ctl.fem_sets.is_empty());
+}
+
+#[test]
+fn v2_fem_set_is_all_or_nothing_and_replies_with_the_state_read_back() {
+    let mut f = fix();
+    f.ctl.fem_caps = HW_FEM_RX_GAIN;
+    assert_eq!(
+        f.reply(HW_CMD_SET_FEM_STATE, &[HW_FEM_RX_GAIN, HW_FEM_RX_GAIN]),
+        (
+            hw_resp(HW_CMD_GET_FEM_STATE),
+            vec![HW_FEM_RX_GAIN, HW_FEM_RX_GAIN]
+        )
+    );
+    assert_eq!(f.ctl.fem_sets.as_slice(), [(HW_FEM_RX_GAIN, true)]);
+    // The TX gain cannot be switched: the whole request is refused, the RX gain too.
+    f.expect_err(
+        HW_CMD_SET_FEM_STATE,
+        &[HW_FEM_RX_GAIN | HW_FEM_TX_GAIN, 0],
+        HW_ERR_UNSUPPORTED,
+    );
+    assert_eq!(f.ctl.fem_sets.len(), 1);
+    assert_eq!(
+        f.reply(HW_CMD_GET_FEM_STATE, &[]).1,
+        [HW_FEM_RX_GAIN, HW_FEM_RX_GAIN]
+    );
+    // A value bit outside the apply mask is left alone.
+    f.ctl.fem_caps = HW_FEM_RX_GAIN | HW_FEM_TX_GAIN;
+    assert_eq!(
+        f.reply(HW_CMD_SET_FEM_STATE, &[HW_FEM_TX_GAIN, HW_FEM_TX_GAIN])
+            .1,
+        [3, 3]
+    );
+    assert_eq!(
+        f.reply(HW_CMD_SET_FEM_STATE, &[HW_FEM_RX_GAIN, 0]).1,
+        [3, HW_FEM_TX_GAIN]
+    );
+}
+
+#[test]
+fn v2_fem_requests_wait_behind_a_transmission_in_order() {
+    let mut f = fix();
+    f.ctl.fem_caps = HW_FEM_RX_GAIN;
+    f.rng.bytes = vec![0; 8];
+    f.send(&frame(CMD_DATA, &[7; 20]));
+    while !f.modem.is_actually_transmitting() {
+        f.service();
+        f.now += 10;
+    }
+    assert!(decode(&core::mem::take(&mut f.host.out)).is_empty());
+    // A Set, a Get and a short Set wait; a fifth request finds the queue full at once.
+    f.send(&hw(HW_CMD_SET_FEM_STATE, &[HW_FEM_RX_GAIN, HW_FEM_RX_GAIN]));
+    f.send(&hw(HW_CMD_GET_FEM_STATE, &[]));
+    f.send(&hw(HW_CMD_SET_FEM_STATE, &[1]));
+    f.send(&hw(HW_CMD_GET_FEM_STATE, &[]));
+    f.send(&hw(HW_CMD_GET_FEM_STATE, &[]));
+    f.service();
+    assert_eq!(
+        decode(&core::mem::take(&mut f.host.out)),
+        [(CMD_SETHARDWARE, vec![HW_RESP_ERROR, HW_ERR_TX_BUSY])],
+        "only the overflow is answered during the transmission"
+    );
+    assert!(f.ctl.fem_sets.is_empty(), "no FEM change on the air");
+    let until = f.now + 2_000;
+    let out = run_until(&mut f, until);
+    let rx = vec![
+        hw_resp(HW_CMD_GET_FEM_STATE),
+        HW_FEM_RX_GAIN,
+        HW_FEM_RX_GAIN,
+    ];
+    assert_eq!(
+        out,
+        [
+            (CMD_SETHARDWARE, vec![HW_RESP_TX_DONE, 1]),
+            (CMD_SETHARDWARE, rx.clone()),
+            (CMD_SETHARDWARE, rx.clone()),
+            (CMD_SETHARDWARE, vec![HW_RESP_ERROR, HW_ERR_INVALID_LENGTH]),
+            (CMD_SETHARDWARE, rx),
+        ]
+    );
+    assert_eq!(f.ctl.fem_sets.as_slice(), [(HW_FEM_RX_GAIN, true)]);
 }

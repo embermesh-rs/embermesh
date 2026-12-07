@@ -204,7 +204,27 @@ fn k1_every_hardware_command_and_its_error_paths() {
         );
         assert_eq!(k.reply(HW_CMD_SET_SIGNAL_REPORT, &[7]).1, [1]);
         k.err(HW_CMD_SET_SIGNAL_REPORT, &[], HW_ERR_INVALID_LENGTH);
-        k.err(0x1B, &[], HW_ERR_UNKNOWN_CMD);
+        // Protocol v2: the simulated radio has no FEM and no boosted gain, so the AGC reset is
+        // the only capability; the first code past v2 is unknown.
+        assert_eq!(
+            k.reply(HW_CMD_GET_CAPABILITIES, &[]),
+            (
+                hw_resp(HW_CMD_GET_CAPABILITIES),
+                HW_CAP_AGC_RESET.to_le_bytes().to_vec()
+            )
+        );
+        assert_eq!(
+            k.reply(HW_CMD_SET_AGC_RESET_INTERVAL, &[61, 0]),
+            (hw_resp(HW_CMD_GET_AGC_RESET_INTERVAL), vec![60, 0])
+        );
+        assert_eq!(k.reply(HW_CMD_GET_FEM_STATE, &[]).1, [0, 0]);
+        k.err(
+            HW_CMD_SET_FEM_STATE,
+            &[HW_FEM_RX_GAIN, 0],
+            HW_ERR_UNSUPPORTED,
+        );
+        k.err(HW_CMD_GET_RX_BOOSTED_GAIN, &[], HW_ERR_UNSUPPORTED);
+        k.err(0x22, &[], HW_ERR_UNKNOWN_CMD);
         k.err(0x00, &[], HW_ERR_UNKNOWN_CMD);
         k.sim.kiss_send(k.k, CMD_SETHARDWARE, &[]).expect("send");
         k.sim.run_for(50);

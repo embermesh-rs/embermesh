@@ -94,6 +94,7 @@ bitflags! {
         const RX_GAIN = 1 << 7;
         const SLEEP = 1 << 8;
         const RECALIBRATE = 1 << 9;
+        const AGC_RESET = 1 << 10;
     }
 }
 
@@ -903,6 +904,14 @@ impl RadioControl {
     /// frame, and keeps it pending until then.
     pub fn recalibrate(&self) {
         self.shared.request(Request::RECALIBRATE);
+    }
+
+    /// Asks for one AGC reset now (the KISS modem's periodic reset, MeshCore 1.19
+    /// `resetAGC`). The service runs it on a chip that needs AGC resets, once configured and
+    /// not while a frame is arriving (then it is dropped: the next period asks again), and
+    /// re-enters RX.
+    pub fn reset_agc(&self) {
+        self.shared.request(Request::AGC_RESET);
     }
 
     /// The millisecond stamp (wrapping) of the last TX start; `None` before the first.

@@ -3523,3 +3523,46 @@ mod dmg_test {
         assert_eq!(ctl.dmg_test(Some(200)), Some((100, 0)));
     }
 }
+
+#[test]
+fn a_requested_agc_reset_runs_and_returns_to_rx() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        let ctl = port.control();
+        ctl.reset_agc();
+        until("reset", || fake.count("agc_reset") == 1).await;
+        until("rx", || port.is_in_recv_mode()).await;
+        ctl.reset_agc();
+        until("again", || fake.count("agc_reset") == 2).await;
+    });
+    assert_eq!(fake.mode(), Mode::Rx);
+    let calls = fake.st().calls.clone();
+    let at = calls.iter().position(|c| *c == "agc_reset").unwrap();
+    assert_eq!(calls[at + 1], "start_rx");
+}
+
+#[test]
+fn a_requested_agc_reset_is_dropped_while_a_frame_arrives() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        fake.raise(Irq::HEADER_VALID);
+        until("latched", || port.is_receiving()).await;
+        port.control().reset_agc();
+        settle().await;
+        assert_eq!(fake.count("agc_reset"), 0);
+    });
+}

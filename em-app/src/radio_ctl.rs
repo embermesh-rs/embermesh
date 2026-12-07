@@ -154,6 +154,15 @@ impl RadioCtl for RadioCtlAdapter {
         true
     }
 
+    fn rx_boosted_gain_supported(&self) -> bool {
+        true
+    }
+
+    /// The radio service runs it on a chip that needs AGC resets (the SX126x), else ignores it.
+    fn reset_agc(&mut self) {
+        self.ctl.reset_agc();
+    }
+
     /// The radio service's latest instantaneous RSSI sample (taken for the noise floor).
     fn current_rssi(&mut self) -> Option<i16> {
         self.ctl.last_rssi_inst()

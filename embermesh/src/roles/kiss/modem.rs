@@ -4,7 +4,11 @@
 //! output queue, decode every host byte, take one TX state step, flush, send a pending busy
 //! error. The role calls it twice per wake, as `main_kiss_modem.cpp` does.
 //!
-//! The command set is exactly ZephCore's: nothing is added. The crypto commands use the modem's
+//! The command set is ZephCore's, plus protocol version 2 in MeshCore 1.19's form:
+//! `GetCapabilities`, the AGC reset interval (a periodic `RadioCtl::reset_agc`, 4 s steps, 0 to
+//! 1020 s, 32 s at power-on), the FEM gains (through `RadioCtl::fem_state`; no current board has
+//! a switchable FEM, so a request to change one answers `Unsupported`) and the boosted RX gain.
+//! ZephCore 1.18.3 answers the AGC commands with `Unsupported`. The crypto commands use the modem's
 //! own identity and are a signing/ECDH oracle for whoever holds the serial port (a
 //! deliberate exposure, kept as in ZephCore). What is wiped: the output queue slots once flushed, the receive
 //! decoder's buffer after each SETHARDWARE frame, the host read chunk, and the scratch buffers of the crypto
@@ -36,6 +40,13 @@ use meshcore::kiss::{
     HW_RESP_OK, HW_RESP_RX_META, HW_RESP_TX_DONE, KISS_FIRMWARE_VERSION,
     KISS_MAX_ENCODED_FRAME_SIZE, KISS_MAX_FRAME_SIZE, KISS_MAX_PACKET_SIZE, KissDecoder, encode,
     encode_hardware, hw_resp,
+};
+use meshcore::kiss::{
+    HW_CAP_AGC_RESET, HW_CAP_FEM_RX_GAIN, HW_CAP_FEM_TX_GAIN, HW_CAP_RX_BOOSTED_GAIN,
+    HW_CMD_GET_AGC_RESET_INTERVAL, HW_CMD_GET_CAPABILITIES, HW_CMD_GET_FEM_STATE,
+    HW_CMD_GET_RX_BOOSTED_GAIN, HW_CMD_SET_AGC_RESET_INTERVAL, HW_CMD_SET_FEM_STATE,
+    HW_CMD_SET_RX_BOOSTED_GAIN, HW_ERR_UNSUPPORTED, HW_FEM_RX_GAIN, HW_FEM_TX_GAIN,
+    KISS_AGC_RESET_DEFAULT_SEC, KISS_FEM_OP_QUEUE_DEPTH, agc_reset_interval,
 };
 use meshcore::radio::{Radio, TxOutcome, TxStartError};
 use zeroize::{Zeroize, Zeroizing};
@@ -69,6 +80,37 @@ enum TxState {
     Delay,
     Sending,
     DonePending,
+}
+
+/// A FEM request waiting for its reply (`FemOp`): FEM replies leave in request order, and a
+/// Set waits for a transmission to end. All-zero is a Set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum FemOpKind {
+    Set = 0,
+    Get,
+    /// An error reply; the code is in `value`.
+    Error,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FemOp {
+    kind: FemOpKind,
+    /// Set: the gains to change.
+    apply: u8,
+    /// Set: their new values. Error: the error code.
+    value: u8,
+    /// Set: the gains were changed, the reply is still to be queued.
+    applied: bool,
+}
+
+impl FemOp {
+    const EMPTY: Self = Self {
+        kind: FemOpKind::Set,
+        apply: 0,
+        value: 0,
+        applied: false,
+    };
 }
 
 /// What the host last set with SET_RADIO / SET_TX_POWER (`_config`); zeros until set.
@@ -132,6 +174,14 @@ struct Core {
     reboot_requested: bool,
     /// The last pass stopped at [`MAX_READS_PER_PASS`] with input possibly left.
     more_input: bool,
+    /// The AGC reset interval in seconds (`_agc_reset_interval_sec`); 0 is off.
+    agc_interval_s: u16,
+    /// When the next AGC reset is due; `None` until the first pass arms it.
+    next_agc_ms: Option<u32>,
+    /// FEM requests waiting for their reply, a ring from `fem_head`.
+    fem_ops: [FemOp; KISS_FEM_OP_QUEUE_DEPTH],
+    fem_head: u8,
+    fem_count: u8,
 }
 
 /// The KISS modem state: decoder, pending TX, parameters, TX state machine and the output
@@ -191,6 +241,11 @@ impl KissModem {
                 tx_done_result: 0,
                 reboot_requested: false,
                 more_input: false,
+                agc_interval_s: 0,
+                next_agc_ms: None,
+                fem_ops: [FemOp::EMPTY; KISS_FEM_OP_QUEUE_DEPTH],
+                fem_head: 0,
+                fem_count: 0,
             },
         }
     }
@@ -212,6 +267,7 @@ impl KissModem {
         c.bw_max_khz = bw_max_khz;
         c.lr2021 = lr2021;
         c.reboot_requested = false;
+        c.agc_interval_s = KISS_AGC_RESET_DEFAULT_SEC;
         self.reset();
     }
 
@@ -221,6 +277,10 @@ impl KissModem {
         let c = &mut self.core;
         c.has_pending_tx = false;
         c.tx_state = TxState::Idle;
+        c.fem_head = 0;
+        c.fem_count = 0;
+        // The first pass arms the next AGC reset one interval ahead (`begin()`).
+        c.next_agc_ms = None;
         c.reset_output_queue();
     }
 
@@ -254,6 +314,8 @@ impl KissModem {
         }
         buf.zeroize();
         self.core.process_tx(io);
+        self.core.process_fem_ops(io);
+        self.core.maybe_reset_agc(io);
         self.core.try_flush(&mut *io.host);
         self.core.queue_pending_busy_error(&mut *io.host);
     }
@@ -275,8 +337,24 @@ impl KissModem {
 
     /// Whether the host output queue is full (stop reading the radio).
     pub fn host_output_backed_up(&self) -> bool {
+        self.core.backed_up()
+    }
+
+    /// Ms until the next AGC reset, `Some(0)` when due (or not yet armed); `None` while it is
+    /// off, or held back by a transmission or by host output (their own events wake the role).
+    pub fn ms_until_agc_reset(&self, now_ms: u32) -> Option<u32> {
         let c = &self.core;
-        c.out_count > 0 || c.busy_error_pending || c.tx_done_pending
+        if c.agc_interval_s == 0 || c.tx_state != TxState::Idle || c.backed_up() {
+            return None;
+        }
+        Some(c.next_agc_ms.map_or(0, |t| {
+            u32::try_from(t.wrapping_sub(now_ms).cast_signed().max(0)).unwrap_or(0)
+        }))
+    }
+
+    /// The AGC reset interval in seconds (0 is off).
+    pub fn agc_reset_interval_secs(&self) -> u16 {
+        self.core.agc_interval_s
     }
 
     /// Whether the last [`service`](Self::service) pass stopped at its read cap, so host input
@@ -352,6 +430,86 @@ fn timeout_of(est_ms: u32) -> u32 {
 }
 
 impl Core {
+    /// `isHostOutputBackedUp`.
+    fn backed_up(&self) -> bool {
+        self.out_count > 0 || self.busy_error_pending || self.tx_done_pending
+    }
+
+    /// `maybeResetAgc`: once the interval has passed, with no transmission and no host output
+    /// waiting, asks the radio for an AGC reset.
+    fn maybe_reset_agc<R: Radio>(&mut self, io: &mut KissIo<'_, R>) {
+        if self.agc_interval_s == 0 || self.tx_state != TxState::Idle || self.backed_up() {
+            return;
+        }
+        let period = u32::from(self.agc_interval_s) * 1000;
+        let now = io.now_ms;
+        let next = *self.next_agc_ms.get_or_insert(now.wrapping_add(period));
+        if now.wrapping_sub(next).cast_signed() >= 0 {
+            io.ctl.reset_agc();
+            self.next_agc_ms = Some(now.wrapping_add(period));
+        }
+    }
+
+    /// `enqueueFemOp`: more than [`KISS_FEM_OP_QUEUE_DEPTH`] waiting answers `TxBusy` at once.
+    fn enqueue_fem<R: Radio>(&mut self, io: &mut KissIo<'_, R>, op: FemOp) {
+        if usize::from(self.fem_count) >= KISS_FEM_OP_QUEUE_DEPTH {
+            return self.error(&mut *io.host, HW_ERR_TX_BUSY);
+        }
+        let at =
+            (usize::from(self.fem_head) + usize::from(self.fem_count)) % KISS_FEM_OP_QUEUE_DEPTH;
+        self.fem_ops[at] = op;
+        self.fem_count += 1;
+        self.process_fem_ops(io);
+    }
+
+    /// `processFemOps`: answers the FEM requests in order. A Set waits until a transmission
+    /// has ended (and its TX_DONE is queued); it is all or nothing, so a gain the board cannot
+    /// switch answers `Unsupported` and changes nothing. A reply that finds no room in the
+    /// output queue waits for the next pass.
+    fn process_fem_ops<R: Radio>(&mut self, io: &mut KissIo<'_, R>) {
+        while self.fem_count > 0 {
+            let head = usize::from(self.fem_head);
+            let mut op = self.fem_ops[head];
+            if op.kind == FemOpKind::Error {
+                if !self.hw(&mut *io.host, HW_RESP_ERROR, &[op.value], false) {
+                    return;
+                }
+            } else {
+                if op.kind == FemOpKind::Set && !op.applied {
+                    if matches!(self.tx_state, TxState::Sending | TxState::DonePending) {
+                        return;
+                    }
+                    let (caps, _) = io.ctl.fem_state();
+                    if op.apply & !caps != 0 {
+                        op.kind = FemOpKind::Error;
+                        op.value = HW_ERR_UNSUPPORTED;
+                        self.fem_ops[head] = op;
+                        continue;
+                    }
+                    for bit in [HW_FEM_RX_GAIN, HW_FEM_TX_GAIN] {
+                        if op.apply & bit != 0 {
+                            io.ctl.set_fem_gain(bit, op.value & bit != 0);
+                        }
+                    }
+                    op.applied = true;
+                    self.fem_ops[head] = op;
+                }
+                // The state read back, so a gain that failed to change shows its real value.
+                let (caps, values) = io.ctl.fem_state();
+                if !self.hw(
+                    &mut *io.host,
+                    hw_resp(HW_CMD_GET_FEM_STATE),
+                    &[caps, values],
+                    false,
+                ) {
+                    return;
+                }
+            }
+            self.fem_head = ((head + 1) % KISS_FEM_OP_QUEUE_DEPTH) as u8;
+            self.fem_count -= 1;
+        }
+    }
+
     fn reset_output_queue(&mut self) {
         // Frames may hold secrets: wipe, not just forget.
         for slot in &mut self.out {
@@ -721,6 +879,84 @@ impl Core {
             }
             HW_CMD_GET_SIGNAL_REPORT => {
                 let on = u8::from(self.signal_report);
+                self.reply(&mut *io.host, hw_resp(sub), &[on]);
+            }
+            HW_CMD_GET_CAPABILITIES => {
+                let (fem, _) = io.ctl.fem_state();
+                let mut caps = HW_CAP_AGC_RESET;
+                if fem & HW_FEM_RX_GAIN != 0 {
+                    caps |= HW_CAP_FEM_RX_GAIN;
+                }
+                if fem & HW_FEM_TX_GAIN != 0 {
+                    caps |= HW_CAP_FEM_TX_GAIN;
+                }
+                if io.ctl.rx_boosted_gain_supported() {
+                    caps |= HW_CAP_RX_BOOSTED_GAIN;
+                }
+                self.reply(&mut *io.host, hw_resp(sub), &caps.to_le_bytes());
+            }
+            HW_CMD_SET_AGC_RESET_INTERVAL => {
+                let [lo, hi, ..] = *data else {
+                    return self.error(&mut *io.host, HW_ERR_INVALID_LENGTH);
+                };
+                let Some(secs) = agc_reset_interval(u16::from_le_bytes([lo, hi])) else {
+                    return self.error(&mut *io.host, HW_ERR_INVALID_PARAM);
+                };
+                self.agc_interval_s = secs;
+                self.next_agc_ms = Some(io.now_ms.wrapping_add(u32::from(secs) * 1000));
+                let resp = hw_resp(HW_CMD_GET_AGC_RESET_INTERVAL);
+                self.reply(&mut *io.host, resp, &secs.to_le_bytes());
+            }
+            HW_CMD_GET_AGC_RESET_INTERVAL => {
+                let secs = self.agc_interval_s;
+                self.reply(&mut *io.host, hw_resp(sub), &secs.to_le_bytes());
+            }
+            HW_CMD_SET_FEM_STATE => {
+                let op = match *data {
+                    [apply, value, ..] => FemOp {
+                        kind: FemOpKind::Set,
+                        apply,
+                        value,
+                        applied: false,
+                    },
+                    _ => FemOp {
+                        kind: FemOpKind::Error,
+                        value: HW_ERR_INVALID_LENGTH,
+                        ..FemOp::EMPTY
+                    },
+                };
+                self.enqueue_fem(io, op);
+            }
+            HW_CMD_GET_FEM_STATE => {
+                let op = FemOp {
+                    kind: FemOpKind::Get,
+                    ..FemOp::EMPTY
+                };
+                self.enqueue_fem(io, op);
+            }
+            HW_CMD_SET_RX_BOOSTED_GAIN => {
+                let Some(&v) = data.first() else {
+                    return self.error(&mut *io.host, HW_ERR_INVALID_LENGTH);
+                };
+                if !io.ctl.rx_boosted_gain_supported() {
+                    return self.error(&mut *io.host, HW_ERR_UNSUPPORTED);
+                }
+                // Some radios restart the receiver to apply it: never during a transmission,
+                // nor while received frames wait for the host.
+                if self.tx_state == TxState::Sending || self.backed_up() {
+                    return self.error(&mut *io.host, HW_ERR_TX_BUSY);
+                }
+                let on = v != 0;
+                io.ctl.set_rx_boosted_gain(on);
+                io.prefs.rx_boost = u8::from(on);
+                let resp = hw_resp(HW_CMD_GET_RX_BOOSTED_GAIN);
+                self.reply(&mut *io.host, resp, &[u8::from(on)]);
+            }
+            HW_CMD_GET_RX_BOOSTED_GAIN => {
+                if !io.ctl.rx_boosted_gain_supported() {
+                    return self.error(&mut *io.host, HW_ERR_UNSUPPORTED);
+                }
+                let on = u8::from(io.prefs.rx_boost != 0);
                 self.reply(&mut *io.host, hw_resp(sub), &[on]);
             }
             _ => self.error(&mut *io.host, HW_ERR_UNKNOWN_CMD),

@@ -63,6 +63,23 @@ pub trait RadioCtl {
     fn set_rx_boosted_gain(&mut self, _on: bool) -> bool {
         false
     }
+    /// Whether [`set_rx_boosted_gain`](Self::set_rx_boosted_gain) is supported, without
+    /// changing anything (the KISS `GetCapabilities` bit).
+    fn rx_boosted_gain_supported(&self) -> bool {
+        false
+    }
+    /// Asks the radio for one AGC reset (the KISS modem's periodic reset, MeshCore 1.19
+    /// `resetAGC`); the radio runs it when it can, after any frame. Default: nothing.
+    fn reset_agc(&mut self) {}
+    /// The external front-end module's gains as `(capabilities, values)`, both masks of
+    /// `meshcore::kiss::HW_FEM_*` bits: which gains the board can switch, and which are on.
+    /// `(0, 0)` (the default) is a board without a controllable FEM.
+    fn fem_state(&mut self) -> (u8, u8) {
+        (0, 0)
+    }
+    /// Switches the FEM gain `bit` (one `HW_FEM_*` bit) on or off; nothing for a bit the board
+    /// cannot switch. The caller reads the result back with [`fem_state`](Self::fem_state).
+    fn set_fem_gain(&mut self, _bit: u8, _on: bool) {}
     /// Writes the CAD status text (at most `cap` bytes) for the CLI; returns whether the radio
     /// has one.
     fn format_cad_status(&mut self, _out: &mut dyn core::fmt::Write, _cap: usize) -> bool {
