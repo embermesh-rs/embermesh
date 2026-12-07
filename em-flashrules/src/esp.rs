@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 use crate::bytes::{idx, le16, le32, slice};
 use crate::sha256::sha256;
-use crate::{BoardSpec, Code, Confirm, Format, NodeFacts, Plan, Region, Step, Verdict};
+use crate::{BoardSpec, Chip, Code, Confirm, Format, NodeFacts, Plan, Region, Step, Verdict};
 
 /// First byte of an ESP-IDF image.
 pub(crate) const MAGIC: u8 = 0xE9;
@@ -340,6 +340,133 @@ fn app(
         format: Format::EspApp,
         steps,
         touches,
+    })
+}
+
+/// What a partition table read from a node (or found in a merged image) is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TableKind {
+    /// EmberMesh's own table for this board: the rows parse, and the `bonds` and `lfs` rows sit
+    /// exactly at the board's data windows, so the node's data survives an EmberMesh flash.
+    Ours,
+    /// Anything else that holds bytes: another firmware's table, EmberMesh's table of another
+    /// board or layout, or garbage. The text says why (offsets and sizes only).
+    Foreign(String),
+    /// Erased flash: every byte is 0xFF.
+    Blank,
+}
+
+/// Classifies the partition table `table` (the 0x1000 bytes at 0x8000 of the flash) for `board`.
+/// Only the first 0x1000 bytes are looked at. An empty slice, a non-ESP32-S3 board and any table
+/// that does not parse are [`TableKind::Foreign`]; this never panics.
+pub fn esp_table_kind(board: &BoardSpec, table: &[u8]) -> TableKind {
+    if board.chip != Chip::Esp32s3 {
+        return TableKind::Foreign(format!("{} is not an ESP32-S3 board", board.name));
+    }
+    let table = table.get(..TABLE_LEN).unwrap_or(table);
+    if table.is_empty() {
+        return TableKind::Foreign("no partition table bytes".into());
+    }
+    if table.iter().all(|b| *b == 0xFF) {
+        return TableKind::Blank;
+    }
+    let rows = match parse_table(table, board.flash_size) {
+        Ok(r) => r,
+        Err(d) => return TableKind::Foreign(d),
+    };
+    let window = |ty, sub, label: &[u8], at: Option<&Region>| {
+        at.is_some_and(|w| {
+            rows.iter()
+                .any(|r| r.ty == ty && r.sub == sub && r.label == label && r.region == *w)
+        })
+    };
+    let bonds = window(TYPE_DATA, SUB_UNDEFINED, b"bonds", board.data.first());
+    let lfs = window(TYPE_DATA, SUB_LITTLEFS, b"lfs", board.data.get(1));
+    if bonds && lfs {
+        TableKind::Ours
+    } else if is_embermesh(&rows) {
+        TableKind::Foreign(format!(
+            "EmberMesh-shaped, but its bonds and lfs rows are not at the data windows of {}",
+            board.name
+        ))
+    } else {
+        TableKind::Foreign("no bonds and lfs rows at the data windows of the board".into())
+    }
+}
+
+/// Where the parts of an EmberMesh ESP32-S3 release (`-merged.bin`) go on the flash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EspReleaseLayout {
+    /// The bootloader and the partition table, `[0, 0x9000)`; written from the merged image.
+    pub boot: Region,
+    /// The `ota_0` partition of the table in the merged image: where the app goes.
+    pub app_slot: Region,
+    /// Where the app image sits in the merged image: it starts at `app_slot.addr` and ends where
+    /// the app image ends (its checksum and SHA-256), not at the end of the file, so padding to
+    /// the flash size does not change it.
+    pub app_in_merged: Region,
+    /// The `otadata` partition: blank it so the bootloader starts the new app.
+    pub otadata: Region,
+}
+
+/// Finds the parts of the merged ESP32-S3 release image `merged` for `board`. It refuses
+/// (returns the [`Code`]) unless the partition table at 0x8000 of the image is
+/// [`TableKind::Ours`] for the board ([`Code::EspTable`]), the bootloader and the app verify
+/// ([`Code::EspImageCorrupt`]) and the table has an `ota_0` and an `otadata` row. Other refusals:
+/// [`Code::WrongChip`] (the board is not an ESP32-S3), [`Code::Empty`], [`Code::TooBig`] (longer
+/// than the flash), [`Code::EspAppHeader`] (no app at `ota_0`, or a cut-off header) and
+/// [`Code::EspChipId`]. The result does not depend on trailing bytes after the app (padding, so
+/// a merged file of the flash size and a trimmed one give the same layout). Never panics.
+pub fn esp_release_layout(board: &BoardSpec, merged: &[u8]) -> Result<EspReleaseLayout, Code> {
+    if board.chip != Chip::Esp32s3 {
+        return Err(Code::WrongChip);
+    }
+    if merged.is_empty() {
+        return Err(Code::Empty);
+    }
+    if idx(board.flash_size).is_none_or(|flash| merged.len() > flash) {
+        return Err(Code::TooBig);
+    }
+    if merged.first() != Some(&MAGIC) || merged.len() < HEADER_LEN {
+        return Err(Code::EspAppHeader);
+    }
+    if le16(merged, CHIP_ID_AT) != Some(CHIP_ESP32S3) {
+        return Err(Code::EspChipId);
+    }
+    let table = slice(merged, TABLE_ADDR, TABLE_LEN).ok_or(Code::EspTable)?;
+    if esp_table_kind(board, table) != TableKind::Ours {
+        return Err(Code::EspTable);
+    }
+    let rows = parse_table(table, board.flash_size).map_err(|_| Code::EspTable)?;
+    let slot = rows
+        .iter()
+        .find(|r| r.ty == TYPE_APP && r.sub == SUB_OTA_0)
+        .map(|r| r.region)
+        .ok_or(Code::EspTable)?;
+    let otadata = otadata_row(&rows)
+        .filter(|o| OTADATA_AREA.contains(o))
+        .ok_or(Code::EspTable)?;
+    let boot = merged.get(..TABLE_ADDR).ok_or(Code::EspTable)?;
+    verify_image(boot).map_err(|_| Code::EspImageCorrupt)?;
+    let app = idx(slot.addr)
+        .and_then(|at| merged.get(at..))
+        .ok_or(Code::EspAppHeader)?;
+    let is_app = app.first() == Some(&MAGIC)
+        && le16(app, CHIP_ID_AT) == Some(CHIP_ESP32S3)
+        && le32(app, APP_DESC_AT) == Some(APP_DESC_MAGIC);
+    if !is_app {
+        return Err(Code::EspAppHeader);
+    }
+    let in_slot = app
+        .get(..app.len().min(idx(slot.len).unwrap_or(0)))
+        .unwrap_or(&[]);
+    let app_len = verify_image(in_slot).map_err(|_| Code::EspImageCorrupt)?;
+    let app_len = u32::try_from(app_len).map_err(|_| Code::EspImageCorrupt)?;
+    Ok(EspReleaseLayout {
+        boot: Region::new(0, ROWS_FROM),
+        app_slot: slot,
+        app_in_merged: Region::new(slot.addr, app_len),
+        otadata,
     })
 }
 

@@ -35,6 +35,8 @@ mod ihex;
 mod sha256;
 mod uf2;
 
+pub use esp::{EspReleaseLayout, TableKind, esp_release_layout, esp_table_kind};
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -135,6 +137,9 @@ pub struct BoardSpec {
     pub app: Region,
     /// EmberMesh's data windows on this board: the bond store, then `/lfs`.
     pub data: &'static [Region],
+    /// The external QSPI flash (2 MiB, on the XIAO nRF52840 and the T-Echo), which holds `/ext`;
+    /// `None` on boards without one. The addresses are in the part's own space, from 0.
+    pub ext: Option<Region>,
 }
 
 /// nRF52840: the bond store, below `/lfs`.
@@ -153,6 +158,9 @@ const NRF54_DATA: &[Region] = &[
 /// nRF54L15 RRAM: 1524 KiB.
 const NRF54_FLASH: u32 = 0x17_D000;
 const NRF54_APP: Region = Region::new(0, 0x14_A000);
+/// The QSPI flash of the XIAO nRF52840 and the T-Echo: 2 MiB (`CAPACITY` in
+/// `fw-nrf/src/chip/nrf52/qspi.rs`, `EXT_LEN` in `xtask/src/backup/layout.rs`).
+const EXT_QSPI: Region = Region::new(0, 0x20_0000);
 
 const fn nrf52(name: &'static str, alias: &'static str, base: u32) -> BoardSpec {
     BoardSpec {
@@ -162,6 +170,7 @@ const fn nrf52(name: &'static str, alias: &'static str, base: u32) -> BoardSpec 
         flash_size: NRF52_FLASH,
         app: Region::new(base, NRF52_APP_END - base),
         data: NRF52_DATA,
+        ext: None,
     }
 }
 
@@ -173,6 +182,7 @@ const fn nrf54(name: &'static str, alias: &'static str) -> BoardSpec {
         flash_size: NRF54_FLASH,
         app: NRF54_APP,
         data: NRF54_DATA,
+        ext: None,
     }
 }
 
@@ -180,11 +190,17 @@ const fn nrf54(name: &'static str, alias: &'static str) -> BoardSpec {
 /// `xtask/src/table.rs` and the data windows `xtask/src/backup/layout.rs`.
 pub const BOARDS: &[BoardSpec] = &[
     // SoftDevice S140 7.3.0: the app starts at 0x27000.
-    nrf52("xiao-nrf52840", "xiao", 0x2_7000),
+    BoardSpec {
+        ext: Some(EXT_QSPI),
+        ..nrf52("xiao-nrf52840", "xiao", 0x2_7000)
+    },
     // SoftDevice S140 6.1.1: the app starts at 0x26000.
     nrf52("heltec-t1", "t1", 0x2_6000),
     nrf52("rak3401-1w", "rak", 0x2_6000),
-    nrf52("lilygo-techo", "techo", 0x2_6000),
+    BoardSpec {
+        ext: Some(EXT_QSPI),
+        ..nrf52("lilygo-techo", "techo", 0x2_6000)
+    },
     nrf54("xiao-nrf54l15", "xiao54"),
     nrf54("ablabs-xiao-nrf54l15-lr2021", "xiao54lr"),
     BoardSpec {
@@ -197,6 +213,7 @@ pub const BOARDS: &[BoardSpec] = &[
             Region::new(0x39_C000, 0x4000),
             Region::new(0x3A_0000, 0x6_0000),
         ],
+        ext: None,
     },
     BoardSpec {
         name: "rak3112",
@@ -208,6 +225,7 @@ pub const BOARDS: &[BoardSpec] = &[
             Region::new(0xF9_C000, 0x4000),
             Region::new(0xFA_0000, 0x6_0000),
         ],
+        ext: None,
     },
 ];
 
@@ -798,6 +816,10 @@ mod tests {
             }
         }
         assert_eq!(BOARDS.len(), 8);
+        for b in BOARDS {
+            let want = matches!(b.name, "xiao-nrf52840" | "lilygo-techo");
+            assert_eq!(b.ext, want.then(|| Region::new(0, 0x20_0000)), "{}", b.name);
+        }
         assert_eq!(board("nope"), None);
         assert_eq!(board(""), None);
     }
