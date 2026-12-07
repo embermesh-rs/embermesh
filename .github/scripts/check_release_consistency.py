@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Pin release-manifest.py to collect-assets.sh.
+
+    python3 -I .github/scripts/check_release_consistency.py
+
+Runs collect-assets.sh over stub files shaped like the release inputs (an xtask output directory,
+the nRF54 tools, the signed ESP32-S3 files, the maint packages and em-web.tar.gz), then
+release-manifest.py over what it collected, and checks that
+  - every collected file is listed in the manifest, or is on the short list below of files that
+    are published but deliberately not listed;
+  - every listed file exists: directly in dist, or as a member of the tools bundle;
+  - the manifest and SHA256SUMS cover the same files.
+A file that collect-assets.sh starts to publish, or that the manifest table starts to list, without
+the other side changing makes this fail. Standard library only; no key, no network.
+"""
+
+import fnmatch
+import json
+import os
+import subprocess
+import sys
+import tarfile
+import tempfile
+import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TAG = "v9.9.9.9-rc.9"
+# Published, but not a flashable image: the nRF54 .elf files (debug symbols), the nRF54 flashing
+# tools, the tools bundle (its members are listed one by one) and the checksums.
+NOT_LISTED = ["*.elf", "embermesh-nrf54-tools-*.tar.gz", f"embermesh-tools-{TAG}.tar.gz", "SHA256SUMS"]
+
+ROLES = ["repeater", "companion", "room_server", "sensor", "kiss"]
+
+
+def put(path, data=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(os.path.basename(path).encode() if data is None else data)
+
+
+def dfu(path):
+    manifest = {"manifest": {"application": {"init_packet_data": {"softdevice_req": [182]}}}}
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("manifest.json", json.dumps(manifest))
+
+
+def stub_inputs(root):
+    out, tools, esp, maint, emweb = (os.path.join(root, d) for d in
+                                     ("out", "fw-nrf/tools", "esp", "maint", "emweb"))
+    for board in ("xiao_nrf52840", "heltec_t1", "lilygo_techo", "rak3401_1w"):
+        for role in ROLES:
+            put(os.path.join(out, f"{board}_{role}.uf2"))
+            dfu(os.path.join(out, f"{board}_{role}-ota.zip"))
+        dfu(os.path.join(maint, f"{board}_maint-ota.zip"))
+    for role in ROLES:
+        for ext in ("hex", "elf"):
+            put(os.path.join(out, f"xiao_nrf54l15_{role}.{ext}"))
+    # Files that must never be published: collect-assets.sh must not pick them up.
+    for name in ("xiao_nrf54l15_companion-dev.hex", "p256_selftest.uf2", "bringup.uf2",
+                 "xiao_nrf52840_maint.uf2", "xiao_nrf52840_companion-dmg-test.uf2"):
+        put(os.path.join(out, name))
+    for role in ("companion", "repeater", "room_server", "repeater_uplink", "room_server_uplink",
+                 "sensor", "kiss", "observer"):
+        put(os.path.join(esp, f"xiao_esp32s3_{role}-merged.bin"))
+        put(os.path.join(esp, f"xiao_esp32s3_{role}.ota"))
+    put(os.path.join(esp, "rak3112_repeater-merged.bin"))
+    put(os.path.join(esp, "xiao_esp32s3_repeater_bridge_rs232-merged.bin"))
+    for name in ("nrf54-backup.sh", "nrf54-common.sh", "nrf54-flash.sh", "nrf54-recover.sh",
+                 "elf-guard.py", "words2bin.py"):
+        put(os.path.join(tools, name))
+    put(os.path.join(emweb, "em-web.tar.gz"))
+    return out, tools, esp, maint, emweb
+
+
+def main():
+    failures = []
+    with tempfile.TemporaryDirectory() as root:
+        out, tools, esp, maint, emweb = stub_inputs(root)
+        dist = os.path.join(root, "dist")
+        subprocess.run(["bash", "--noprofile", "--norc", os.path.join(HERE, "collect-assets.sh"),
+                        out, tools, TAG, dist, esp, maint, emweb], check=True)
+        env = {"PATH": os.environ.get("PATH", ""), "GITHUB_SHA": "c" * 40,
+               "EM_OTA_PUBKEY": "d" * 64, "SOURCE_DATE_EPOCH": "0"}
+        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "release-manifest.py"), dist, TAG],
+                           env=env, capture_output=True, text=True, check=False)
+        if r.returncode != 0:
+            sys.exit(f"release-manifest.py failed over the collected files:\n{r.stderr}")
+        listed = {f["path"] for f in json.loads(r.stdout)["files"]}
+
+        collected = sorted(os.path.relpath(os.path.join(d, n), dist)
+                           for d, _, names in os.walk(dist) for n in names)
+        with tarfile.open(os.path.join(dist, f"embermesh-tools-{TAG}.tar.gz")) as t:
+            members = {m.name for m in t.getmembers()}
+
+        for c in collected:
+            if c not in listed and not any(fnmatch.fnmatchcase(c, p) for p in NOT_LISTED):
+                failures.append(f"collected but not in the manifest: {c}")
+        for p in sorted(listed):
+            if p.startswith("tools/"):
+                if p not in members:
+                    failures.append(f"listed but not in the tools bundle: {p}")
+            elif p not in collected:
+                failures.append(f"listed but not collected: {p}")
+        for p in NOT_LISTED:
+            if not any(fnmatch.fnmatchcase(c, p) for c in collected):
+                failures.append(f"on the not-listed list but not collected (stale entry): {p}")
+        sums = {line.split(None, 1)[1].strip() for line in
+                open(os.path.join(dist, "SHA256SUMS"), encoding="utf-8")}
+        if sums != {c for c in collected if c != "SHA256SUMS"}:
+            failures.append("SHA256SUMS does not list exactly the collected files")
+        for c in collected:
+            if any(bad in c for bad in ("rak3112", "_bridge_", "_maint", "-dev", "selftest", "bringup", "dmg")):
+                failures.append(f"a file that must not be published was collected: {c}")
+
+        print(f"collected {len(collected)} files, the manifest lists {len(listed)}")
+    if failures:
+        sys.exit("\n".join(["release consistency check failed:"] + failures))
+    print("collect-assets.sh and release-manifest.py agree")
+
+
+main()

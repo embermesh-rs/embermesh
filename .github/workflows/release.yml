@@ -9,22 +9,32 @@ name: Release
 # workflow starts it by hand on the tag it makes (Run workflow, on a tag, does the same as pushing
 # that tag). Only -rc.<n> tags are accepted: a final release is a decision for a later change here.
 #
-# ESP32-S3 OTA signing. The maintainer generates the release key once, offline, with
-# `cargo xtask ota-keygen <dir>` (the dir outside any git work tree), keeps the seed offline, and
-# stores the PUBLIC key as the repository variable EM_OTA_PUBKEY (64 hex digits) and the SIGNING
-# key as the secret EM_OTA_SIGNING_KEY of the protected environment `release` (set required
-# reviewers and a tag-only deployment rule on it). The `esp` job below builds the ESP images with
-# EM_OTA_PUBKEY (the build fails if it is empty), signs the .ota packages in the same job, with the
-# secret on that one step only, and checks that every published ESP file carries the release key.
-# Never set EM_OTA_PUBKEY to a node identity key.
+# Signing keys. Two keys, both made offline with `cargo xtask ota-keygen <dir>` (the dir outside any
+# git work tree), the seeds kept offline:
+#   - the ESP32-S3 OTA key: the PUBLIC key is the repository variable EM_OTA_PUBKEY (64 hex digits;
+#     never a node identity key), the SIGNING key the secret EM_OTA_SIGNING_KEY;
+#   - the manifest key, SEPARATE from the OTA key: the PUBLIC key is the repository variable
+#     EM_MANIFEST_PUBKEY, the SIGNING key the secret EM_MANIFEST_SIGNING_KEY.
+# Both secrets belong to the protected environment `release` (set required reviewers and a
+# tag-only deployment rule on it).
 #
-# Manifest signing. The web flasher verifies every file against manifest.json, which is signed
-# with a SEPARATE Ed25519 key (never the OTA key). The maintainer makes it with
-# `cargo xtask ota-keygen <other dir>` (outside any git work tree), stores the PUBLIC key as the
-# repository variable EM_MANIFEST_PUBKEY (64 hex digits) and the SIGNING key as the secret
-# EM_MANIFEST_SIGNING_KEY of the protected environment `release`. The `manifest` job below is the
-# only job that holds it, on one step; it checks the signature against EM_MANIFEST_PUBKEY before
-# uploading manifest.json and manifest.json.sig to the release.
+# Trust boundary. Code that runs third-party build code (cargo build scripts and proc-macros, the
+# ember-meshcore checkout) never runs in a job that has a secret or the `release` environment, and
+# the jobs that have one run no repository code but a few scripts and no cargo:
+#   - build jobs (build, esp-build, em-web, signer, scripts): no environment, no secret, read-only
+#     token. They upload artifacts.
+#   - signing jobs (esp-sign, manifest-sign): environment `release`, token {contents: read,
+#     actions: read}, no checkout, no cargo, no composite action. They download artifacts (the
+#     signer binary built by `signer`, and two scripts uploaded by `scripts` from a checkout of
+#     this commit that ran nothing else), then generate, sign and verify. The signing key is in the
+#     environment of one step each; GH_TOKEN only in the steps that run `gh`.
+#   - assemble: no environment; collects and checks the files, no key.
+#   - publish: contents: write, no environment, no secret; creates a DRAFT release with every file
+#     and the signed manifest, and publishes it last, so a published release always has its
+#     manifest. If the job dies between the draft and the publish step, a draft is left: delete
+#     it (and its tag stays) before re-running. Nothing is deployed anywhere.
+# The signer binary is built by a job without the environment, so what the signing jobs run is only
+# as trustworthy as that build; the key still never meets a build script or proc-macro.
 on:
   push:
     tags: ["v*"]
@@ -73,17 +83,81 @@ jobs:
       esp: false
       retention-days: 7
 
-  # Build, sign and check the ESP32-S3 images in ONE job: only files built here are signed. Runs on
-  # a tag only, in the protected `release` environment (its approval gate and its secret). No step
-  # but "Sign the OTA packages" sees the signing key; the build steps, which run the repository's
-  # code, have only the public key.
-  esp:
-    name: ESP32-S3 images, signed
+  # The signer: the xtask, built here with no environment and no secret, uploaded as an artifact
+  # for the signing jobs to run (`xtask sign`, `sign-manifest`, `verify-manifest`). The signing jobs
+  # build nothing, so no build script or proc-macro runs where a key is.
+  signer:
+    name: Build the signer (xtask)
+    needs: check
+    if: ${{ github.ref_type == 'tag' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+    defaults:
+      run:
+        working-directory: embermesh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: embermesh
+          persist-credentials: false
+      - uses: ./embermesh/.github/actions/ember-meshcore
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-root-${{ hashFiles('embermesh/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-root-
+      - name: Install the stable host toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Build the xtask
+        run: cargo build --locked -p xtask --release
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: xtask-signer
+          path: embermesh/target/release/xtask
+          if-no-files-found: error
+          retention-days: 1
+
+  # The scripts the signing jobs run, copied out of a checkout of this commit by a job that runs
+  # nothing else (no cargo, no ember-meshcore), so they cannot have been changed by a build. An
+  # artifact, not a checkout in the signing jobs, which have no checkout step at all.
+  scripts:
+    name: Release scripts for the signing jobs
+    needs: check
+    if: ${{ github.ref_type == 'tag' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-scripts
+          path: |
+            .github/scripts/release-manifest.py
+            .github/scripts/verify-esp-key.py
+          if-no-files-found: error
+          retention-days: 1
+
+  # Build the ESP32-S3 images with the release PUBLIC key. No environment and no secret: the build
+  # runs the repository's and its dependencies' code. The .ota packages leave here unsigned; the
+  # esp-sign job signs them.
+  esp-build:
+    name: ESP32-S3 images (unsigned)
     needs: check
     if: ${{ github.ref_type == 'tag' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    environment: release
     permissions:
       contents: read
     env:
@@ -118,7 +192,7 @@ jobs:
       - name: Install the stable host toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: ./embermesh/.github/actions/esp-toolchain
-      # The xtask is built here, with no secret in the environment, and run as a binary below.
+      # The xtask that drives the build (the signer is built by its own job).
       - name: Build the xtask
         run: cargo build --locked -p xtask --release
       # Only the images the release publishes (not the RAK3112 or the `_bridge_` images). A size-gate WARN fails the build, as in build.yml.
@@ -140,27 +214,69 @@ jobs:
           for role in companion repeater room_server; do
             test -s "fw-esp/out/xiao_esp32s3_${role}.ota" || { echo "::error::missing xiao_esp32s3_${role}.ota"; exit 1; }
           done
-      # The only step with the signing key: on stdin, out of the environment of the xtask, and no
-      # core dump. xtask sign refuses dev and bench images and images built for another key.
+      # The app and merged images carry the release key. (The .ota files are checked by esp-sign,
+      # after they are signed, with the merged images again.)
+      - name: Every ESP32-S3 image carries the release key
+        run: python3 -I .github/scripts/verify-esp-key.py "$EM_OTA_PUBKEY" fw-esp/out/xiao_esp32s3_*.bin
+      # The published ones only: the OTA packages (unsigned here) and the merged images.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: firmware-images-esp-unsigned
+          path: |
+            embermesh/fw-esp/out/xiao_esp32s3_*.ota
+            embermesh/fw-esp/out/xiao_esp32s3_*-merged.bin
+          if-no-files-found: error
+          retention-days: 1
+
+  # Sign the ESP32-S3 OTA packages. Runs in the protected `release` environment and runs no
+  # repository or build code: no checkout, no cargo, no composite action; it downloads the unsigned
+  # images, the signer binary and the check script, signs, and checks. Only "Sign the OTA packages"
+  # sees the signing key; GH_TOKEN is only in the download step. xtask sign refuses dev and bench
+  # images and images built for another key.
+  esp-sign:
+    name: ESP32-S3 OTA packages, signed
+    needs: [esp-build, signer, scripts]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+      actions: read
+    env:
+      EM_OTA_PUBKEY: ${{ vars.EM_OTA_PUBKEY }}
+    steps:
+      - name: The release public key is set
+        run: |
+          if ! [[ "$EM_OTA_PUBKEY" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::the variable EM_OTA_PUBKEY is empty or not 64 hex digits (see the comment at the top of release.yml)"
+            exit 1
+          fi
+      # With gh, not an action: it takes this run's artifacts by run id.
+      - name: Download the unsigned images, the signer and the scripts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name firmware-images-esp-unsigned --dir images
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name xtask-signer --dir signer
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-scripts --dir scripts
+          chmod 0755 signer/xtask
+      # The only step with the signing key: on stdin, out of the environment of the xtask, and no core dump.
       - name: Sign the OTA packages
         env:
           EM_OTA_SIGNING_KEY: ${{ secrets.EM_OTA_SIGNING_KEY }}
         run: |
           set -euo pipefail
           ulimit -c 0
-          printf '%s\n' "$EM_OTA_SIGNING_KEY" | env -u EM_OTA_SIGNING_KEY target/release/xtask sign --key-stdin fw-esp/out/xiao_esp32s3_*.ota
+          printf '%s\n' "$EM_OTA_SIGNING_KEY" | env -u EM_OTA_SIGNING_KEY signer/xtask sign --key-stdin images/xiao_esp32s3_*.ota
       - name: Every ESP32-S3 file carries the release key
-        run: |
-          set -euo pipefail
-          python3 -I .github/scripts/verify-esp-key.py "$EM_OTA_PUBKEY" \
-            fw-esp/out/xiao_esp32s3_*.bin fw-esp/out/xiao_esp32s3_*.ota
-      # The published ones only: the OTA packages and the merged images.
+        run: python3 -I scripts/verify-esp-key.py "$EM_OTA_PUBKEY" images/xiao_esp32s3_*.ota images/xiao_esp32s3_*-merged.bin
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: firmware-images-esp-release
           path: |
-            embermesh/fw-esp/out/xiao_esp32s3_*.ota
-            embermesh/fw-esp/out/xiao_esp32s3_*-merged.bin
+            images/xiao_esp32s3_*.ota
+            images/xiao_esp32s3_*-merged.bin
           if-no-files-found: error
           retention-days: 7
 
@@ -195,7 +311,10 @@ jobs:
           restore-keys: cargo-${{ runner.os }}-em-web-
       - name: Install the stable host toolchain from rust-toolchain.toml
         run: rustup toolchain install
+      # The pinned wasm-opt is installed and required: the package must not depend on the runner.
       - name: Build em-web
+        env:
+          EM_WEB_REQUIRE_WASM_OPT: "1"
         run: .github/scripts/build-em-web.sh
       - name: Pack em-web.tar.gz
         run: |
@@ -212,16 +331,18 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  release:
-    name: GitHub pre-release
-    needs: [build, esp, em-web]
+  # Collect and check the files to publish. No environment, no key, no write access: it uploads
+  # dist/ (every published file) and the notes as artifacts, which the manifest is made from and
+  # the publish job publishes.
+  assemble:
+    name: Collect the release files
+    needs: [build, esp-sign, em-web]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
-      contents: write
+      contents: read
       actions: read
     env:
-      GH_TOKEN: ${{ github.token }}
       TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -230,21 +351,20 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # With gh, not an action: it takes this run's artifact by run id.
-      - name: Download the images
-        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name firmware-images --dir images
-
-      # The nRF52 maint tool packages, for the tools bundle (never released one by one).
-      - name: Download the maint tool packages
-        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name firmware-tools --dir images-tools
-
-      # The signed ESP32-S3 files, built and checked by the esp job (not firmware-images-esp).
-      - name: Download the signed ESP32-S3 images
-        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name firmware-images-esp-release --dir images-esp
-
-      # The web flasher's wasm package, packed by the em-web job, for the tools bundle.
-      - name: Download em-web
-        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name em-web-tools --dir images-em-web
+      # With gh, not an action: it takes this run's artifacts by run id. firmware-images and
+      # firmware-tools (the nRF52 maint packages, for the tools bundle, never released one by one)
+      # come from build; firmware-images-esp-release (signed and checked by esp-sign, not
+      # firmware-images-esp) from esp-sign; em-web-tools (the web flasher's wasm package, for the
+      # tools bundle) from em-web.
+      - name: Download the build artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name firmware-images --dir images
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name firmware-tools --dir images-tools
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name firmware-images-esp-release --dir images-esp
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name em-web-tools --dir images-em-web
 
       - name: Collect the files to publish
         run: .github/scripts/collect-assets.sh images fw-nrf/tools "$TAG" dist images-esp images-tools images-em-web
@@ -286,57 +406,42 @@ jobs:
           fi
 
       - name: Release notes
-        run: .github/scripts/release-notes.sh "$TAG" > notes.md
+        run: .github/scripts/release-notes.sh "$TAG" > "$RUNNER_TEMP/notes.md"
 
-      # The manifest job signs exactly these files.
+      # The manifest-sign job signs exactly these files, and publish uploads exactly these.
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-dist
           path: dist/
           if-no-files-found: error
           retention-days: 7
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/notes.md
+          if-no-files-found: error
+          retention-days: 7
 
-      - name: Publish
-        run: |
-          gh release create "$TAG" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --verify-tag \
-            --prerelease \
-            --title "EmberMesh $TAG" \
-            --notes-file notes.md
-          {
-            echo "### $TAG"
-            echo "Published as a pre-release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
-            echo '```'
-            cat dist/SHA256SUMS
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  # The signed manifest of the published files, for the web flasher. In the protected `release`
-  # environment, after `release` has collected and published dist/. Only "Sign the manifest" sees the
-  # key; the xtask is built and the manifest is made by steps that have only public values. No deploy.
-  manifest:
+  # Make and sign manifest.json for the web flasher. Runs in the protected `release` environment and
+  # runs no repository or build code: no checkout, no cargo, no composite action. It downloads
+  # dist/ (from assemble), the signer binary and the manifest script, then generates, signs and
+  # verifies. Only "Sign the manifest" sees the key; GH_TOKEN is only in the download step. The
+  # signed manifest leaves as an artifact; the publish job uploads it.
+  manifest-sign:
     name: Signed manifest
-    needs: release
+    needs: [assemble, signer, scripts]
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
     environment: release
     permissions:
-      contents: write
+      contents: read
       actions: read
     env:
-      GH_TOKEN: ${{ github.token }}
       TAG: ${{ github.ref_name }}
       EM_OTA_PUBKEY: ${{ vars.EM_OTA_PUBKEY }}
       EM_MANIFEST_PUBKEY: ${{ vars.EM_MANIFEST_PUBKEY }}
-      CARGO_TERM_COLOR: always
-      CARGO_INCREMENTAL: "0"
-    defaults:
-      run:
-        working-directory: embermesh
     steps:
       - name: The public keys are set
-        working-directory: .
         run: |
           for v in EM_OTA_PUBKEY EM_MANIFEST_PUBKEY; do
             if ! [[ "${!v}" =~ ^[0-9a-fA-F]{64}$ ]]; then
@@ -348,21 +453,22 @@ jobs:
             echo "::error::EM_MANIFEST_PUBKEY must not be the OTA key"
             exit 1
           fi
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: embermesh
-          persist-credentials: false
-      - uses: ./embermesh/.github/actions/ember-meshcore
-      - name: Install the stable host toolchain from rust-toolchain.toml
-        run: rustup toolchain install
-      - name: Build the xtask
-        run: cargo build --locked -p xtask --release
-      - name: Download the published files
-        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-dist --dir dist
+      - name: Download the published files, the signer and the scripts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-dist --dir dist
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name xtask-signer --dir signer
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-scripts --dir scripts
+          chmod 0755 signer/xtask
       - name: Make manifest.json
-        run: python3 -I .github/scripts/release-manifest.py dist "$TAG" > dist/manifest.json
         env:
           GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mkdir manifest
+          python3 -I scripts/release-manifest.py dist "$TAG" > manifest/manifest.json
       # The only step with the signing key: on stdin, out of the environment of the xtask, and no core dump.
       - name: Sign the manifest
         env:
@@ -370,15 +476,68 @@ jobs:
         run: |
           set -euo pipefail
           ulimit -c 0
-          printf '%s\n' "$EM_MANIFEST_SIGNING_KEY" | env -u EM_MANIFEST_SIGNING_KEY target/release/xtask sign-manifest --key-stdin dist/manifest.json
+          printf '%s\n' "$EM_MANIFEST_SIGNING_KEY" | env -u EM_MANIFEST_SIGNING_KEY signer/xtask sign-manifest --key-stdin manifest/manifest.json
       - name: Verify the signature against EM_MANIFEST_PUBKEY
-        run: target/release/xtask verify-manifest --pubkey "$EM_MANIFEST_PUBKEY" dist/manifest.json
-      - name: Upload manifest.json and manifest.json.sig
+        run: signer/xtask verify-manifest --pubkey "$EM_MANIFEST_PUBKEY" manifest/manifest.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-manifest
+          path: |
+            manifest/manifest.json
+            manifest/manifest.json.sig
+          if-no-files-found: error
+          retention-days: 7
+
+  # Publish. The only job that writes to the repository, and it has no environment, no secret, no
+  # checkout and runs no repository code. The release is created as a DRAFT with every file and the
+  # signed manifest, then published as the last step, so a published release always has its
+  # manifest. A failure between the two leaves a draft, not a release without a manifest.
+  publish:
+    name: GitHub pre-release
+    needs: [assemble, manifest-sign]
+    if: ${{ github.ref_type == 'tag' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Download the files, the notes and the signed manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload "$TAG" dist/manifest.json dist/manifest.json.sig --repo "$GITHUB_REPOSITORY"
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-dist --dir dist
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-notes --dir notes
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-manifest --dir manifest
+      - name: The files match their checksums
+        run: cd dist && sha256sum --check --strict SHA256SUMS
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" dist/* manifest/manifest.json manifest/manifest.json.sig \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --draft \
+            --prerelease \
+            --title "EmberMesh $TAG" \
+            --notes-file notes/notes.md
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease
           {
-            echo "### $TAG manifest"
+            echo "### $TAG"
+            echo "Published as a pre-release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
             echo '```'
-            sha256sum dist/manifest.json dist/manifest.json.sig
+            cat dist/SHA256SUMS
+            echo
+            sha256sum manifest/manifest.json manifest/manifest.json.sig
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
