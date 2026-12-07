@@ -25,6 +25,7 @@ use meshcore::consts::{
     ROUTE_TYPE_TRANSPORT_FLOOD,
 };
 use meshcore::crypto::sha256_into;
+use meshcore::dispatcher::ERR_EVENT_DIAG1;
 use meshcore::envelope::Envelope;
 use meshcore::identity::{Identity, LocalIdentity};
 use meshcore::lpp::CayenneLpp;
@@ -37,6 +38,7 @@ use meshcore::transport_key::TransportKeyStore;
 use meshcore::transport_key::{TRANSPORT_KEY_SIZE, TransportKey};
 use meshcore::txt::{
     TXT_TYPE_CLI_COMMAND, TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, c_str, is_text_then_padding,
+    is_valid_utf8_text_and_padding,
 };
 use zeroize::Zeroize;
 
@@ -1211,9 +1213,12 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
             ) {
                 return;
             }
-            // A command is text, then zero padding (a plain text may carry its attempt number
-            // and padding hint); anything else is dropped before it can move the mark.
-            if !is_text_then_padding(&data[5..], flags == TXT_TYPE_PLAIN) {
+            // A command is valid UTF-8 text, then zero padding (MeshCore 1.19; the byte after
+            // the NUL may be the attempt number, and a plain text may carry ZephCore's padding
+            // hint); anything else is dropped before it can move the mark, and raises
+            // ERR_EVENT_DIAG1 for the next status reply.
+            if !is_valid_utf8_text_and_padding(&data[5..], flags == TXT_TYPE_PLAIN) {
+                ctx.add_err_flags(ERR_EVENT_DIAG1);
                 return;
             }
             if own_reply {

@@ -2205,3 +2205,40 @@ fn blank_relogin_after_a_reboot_resumes_pushes_at_once() {
         .expect("pushed without a keep-alive");
     assert_eq!(&d[9..21], b"after reboot");
 }
+
+/// MeshCore 1.19: a post or command that is not valid UTF-8 text then padding is dropped (no
+/// post, no ACK) and raises ERR_EVENT_DIAG1, from any client.
+#[test]
+fn a_text_that_is_not_utf8_is_dropped_and_raises_diag1() {
+    let (mut r, a, b) = room_with_two();
+    let rep = r.rep();
+    let raw = |c: &Client, ts: u32, flags: u8, text: &[u8]| {
+        let mut plain = ts.to_le_bytes().to_vec();
+        plain.push(flags << 2);
+        plain.extend_from_slice(text);
+        c.datagram(&rep, PAYLOAD_TYPE_TXT_MSG, &plain, ROUTE_TYPE_DIRECT)
+    };
+    let status = |r: &mut Room, ts: u32| {
+        let t = r.t;
+        r.send(&a.req(&rep, ts, &[0x01]), 800);
+        let d = r.replies_to(&a, t);
+        u16::from_le_bytes([d[0].1[44], d[0].1[45]])
+    };
+    assert_eq!(status(&mut r, 150), 0);
+    let posts = r.handler().posts.len();
+    let t = r.t;
+    r.send(&raw(&b, 200, TXT_TYPE_PLAIN, b"hi\xE2\x82\0"), 800);
+    assert!(r.replies_to(&b, t).is_empty(), "no ACK");
+    assert_eq!(r.handler().posts.len(), posts, "no post");
+    assert_eq!(status(&mut r, 151), 0x0100);
+    let out = r.console("stats-core");
+    assert!(out.contains("\"errors\":256"), "{out}");
+    // Valid UTF-8 posts, with the attempt byte after the NUL, still land.
+    r.role.mesh.reset_stats();
+    r.send(
+        &raw(&b, 201, TXT_TYPE_PLAIN, "h\u{e9}llo\0\x04".as_bytes()),
+        800,
+    );
+    assert_eq!(r.handler().posts.len(), posts + 1);
+    assert_eq!(status(&mut r, 152), 0);
+}

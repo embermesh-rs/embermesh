@@ -2783,3 +2783,100 @@ fn blank_relogin_refreshes_last_activity() {
     assert_eq!(login_as(&mut w, &c, 101, b""), None);
     assert_eq!(entry(&w, &c).unwrap().last_activity, T0_RTC + 3600);
 }
+
+// ---------------------------------------------------------------------------------------------
+// MeshCore 1.19: the UTF-8 text rule and ERR_EVENT_DIAG1
+// ---------------------------------------------------------------------------------------------
+
+/// A text datagram with raw text bytes (no NUL added).
+fn raw_txt(c: &Client, rep: &Identity, ts: u32, flags: u8, text: &[u8]) -> Vec<u8> {
+    let mut plain = ts.to_le_bytes().to_vec();
+    plain.push(flags << 2);
+    plain.extend_from_slice(text);
+    c.datagram(rep, PAYLOAD_TYPE_TXT_MSG, &plain, ROUTE_TYPE_DIRECT)
+}
+
+/// `err_events` of a GET_STATUS reply to `c` (offset 40 of the stats block).
+fn err_events(w: &mut World, c: &Client, ts: u32) -> u16 {
+    let rep = w.nodes[0].pub_key();
+    let t = w.t;
+    w.inject(0, &c.req(&rep, ts, &[0x01]));
+    w.run(500);
+    let b = &replies_to(w, 0, c, t)[0].1;
+    u16::from_le_bytes([b[44], b[45]])
+}
+
+#[test]
+fn an_admin_text_that_is_not_utf8_is_dropped_and_raises_diag1() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    w.run(2);
+    admin_login(&mut w, 0, &c, 100);
+    assert_eq!(err_events(&mut w, &c, 101), 0);
+    // A guest's bad text is not looked at (the text branch is admin only, as upstream).
+    let g = Client::new(51);
+    w.inject(0, &g.login(&rep, 1, b"", ROUTE_TYPE_DIRECT));
+    w.run(400);
+    w.inject(0, &raw_txt(&g, &rep, 2, TXT_TYPE_CLI_DATA, b"\x80ver\0"));
+    w.run(1_000);
+    assert_eq!(err_events(&mut w, &c, 102), 0);
+    // A lone continuation byte, a cut sequence, a C0 control, a second byte after the NUL.
+    for (i, bad) in [
+        &b"\x80ver\0"[..],
+        b"ver\xC3",
+        b"v\x01er\0",
+        b"ver\0\x05\x05",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        w.nodes[0].role.mesh.reset_stats();
+        let t = w.t;
+        w.inject(
+            0,
+            &raw_txt(&c, &rep, 200 + i as u32, TXT_TYPE_CLI_DATA, bad),
+        );
+        w.run(1_500);
+        assert!(replies_to(&w, 0, &c, t).is_empty(), "{bad:?}: no CLI reply");
+        assert_eq!(
+            w.nodes[0]
+                .role
+                .handler()
+                .acl()
+                .get_client(&c.pubk())
+                .unwrap()
+                .last_timestamp,
+            100,
+            "{bad:?}: the mark did not move"
+        );
+        assert_eq!(err_events(&mut w, &c, 300 + i as u32), 0x0100, "{bad:?}");
+    }
+    // Serial stats show it too.
+    let out = console(&mut w, 0, "stats-core");
+    assert!(out.contains("\"errors\":256"), "{out}");
+    // A plain legacy command with no ACK either; valid UTF-8 (and the attempt byte) still runs.
+    w.nodes[0].role.mesh.reset_stats();
+    let t = w.t;
+    w.inject(0, &raw_txt(&c, &rep, 400, TXT_TYPE_PLAIN, b"ver\xFF\0"));
+    w.run(1_500);
+    assert!(replies_to(&w, 0, &c, t).is_empty());
+    let t = w.t;
+    w.inject(
+        0,
+        &raw_txt(&c, &rep, 401, TXT_TYPE_CLI_DATA, "v\u{e9}r\0".as_bytes()),
+    );
+    w.run(1_500);
+    assert_eq!(replies_to(&w, 0, &c, t).len(), 1, "valid UTF-8 runs");
+    let t = w.t;
+    w.inject(0, &raw_txt(&c, &rep, 402, TXT_TYPE_PLAIN, b"ver\0\x05"));
+    w.run(1_500);
+    assert!(
+        !replies_to(&w, 0, &c, t).is_empty(),
+        "attempt byte after the NUL"
+    );
+    assert_eq!(
+        err_events(&mut w, &c, 403),
+        0x0100,
+        "from the 0xFF text only"
+    );
+}

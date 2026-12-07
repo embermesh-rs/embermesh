@@ -19,6 +19,7 @@ use meshcore::consts::{
     ROUTE_TYPE_TRANSPORT_FLOOD,
 };
 use meshcore::crypto::sha256_into;
+use meshcore::dispatcher::ERR_EVENT_DIAG1;
 use meshcore::envelope::Envelope;
 use meshcore::identity::{Identity, LocalIdentity};
 use meshcore::lpp::{LPP_GPS, LPP_VOLTAGE, LppData};
@@ -30,6 +31,7 @@ use meshcore::time::UniqueTime;
 use meshcore::transport_key::{TRANSPORT_KEY_SIZE, TransportKey, TransportKeyStore};
 use meshcore::txt::{
     TXT_TYPE_CLI_COMMAND, TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, c_str, is_text_then_padding,
+    is_valid_utf8_text_and_padding,
 };
 use zeroize::Zeroize;
 
@@ -1027,14 +1029,21 @@ impl SensorMesh {
             }
             JobKind::Req
         } else if ty == PAYLOAD_TYPE_TXT_MSG && data.len() > 5 && admin {
+            let flags = data[4] >> 2;
+            // Any text from an admin is valid UTF-8 text, then zero padding (MeshCore 1.19,
+            // checked before the type as upstream); anything else is dropped and raises
+            // ERR_EVENT_DIAG1.
+            if !is_valid_utf8_text_and_padding(&data[5..], flags == TXT_TYPE_PLAIN) {
+                ctx.add_err_flags(ERR_EVENT_DIAG1);
+                return;
+            }
             // A plain text goes to `handleIncomingMsg`, which the sensor leaves unhandled: no
             // ACK, and the window does not move.
-            let flags = data[4] >> 2;
             if flags != TXT_TYPE_CLI_DATA && flags != TXT_TYPE_CLI_COMMAND {
                 return;
             }
-            // A command is text, then zero padding, and not one of our own replies.
-            if !is_text_then_padding(&data[5..], false) || own_reply || ts <= last_ts {
+            // A command is not one of our own replies, and newer than the last.
+            if own_reply || ts <= last_ts {
                 return;
             }
             JobKind::Cli

@@ -2534,3 +2534,41 @@ fn blank_relogin_refreshes_last_activity() {
     assert!(login_as(&mut w, &c, 101, b"").is_some());
     assert_eq!(act(&w), T0_RTC + 3600);
 }
+
+/// MeshCore 1.19: an admin text that is not valid UTF-8 text then padding is dropped and
+/// raises ERR_EVENT_DIAG1, whatever its type (checked first, as upstream).
+#[test]
+fn an_admin_text_that_is_not_utf8_is_dropped_and_raises_diag1() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    admin_login(&mut w, 0, &c, 100);
+    let errors = |w: &mut World| console(w, 0, "stats-core");
+    assert!(errors(&mut w).contains("\"errors\":0"));
+    for (i, (flags, bad)) in [
+        (TXT_TYPE_CLI_DATA, &b"\xC0\x80board\0"[..]),
+        (TXT_TYPE_PLAIN, b"x\x1B\0"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        w.nodes[0].role.mesh_mut().reset_stats();
+        let mut plain = (200 + i as u32).to_le_bytes().to_vec();
+        plain.push(flags << 2);
+        plain.extend_from_slice(bad);
+        let t = w.t;
+        w.inject(
+            0,
+            &c.datagram(&rep, PAYLOAD_TYPE_TXT_MSG, &plain, ROUTE_TYPE_DIRECT),
+        );
+        w.run(2_000);
+        assert!(replies_to(&w, 0, &c, t).is_empty(), "{bad:?}");
+        assert!(errors(&mut w).contains("\"errors\":256"), "{bad:?}");
+    }
+    // A valid command still runs.
+    w.nodes[0].role.mesh_mut().reset_stats();
+    let t = w.t;
+    w.inject(0, &c.txt(&rep, 300, TXT_TYPE_CLI_DATA, "board"));
+    w.run(2_000);
+    assert_eq!(replies_to(&w, 0, &c, t).len(), 1);
+    assert!(errors(&mut w).contains("\"errors\":0"));
+}
