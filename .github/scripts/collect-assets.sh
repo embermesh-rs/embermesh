@@ -3,11 +3,14 @@
 # nRF54 tools) in a directory. An explicit list, no globs: a missing image is an error, and a
 # debug-only image (bring-up, p256_selftest, -dev) can never be published by accident.
 #
-#   .github/scripts/collect-assets.sh <out dir> <tools dir> <tag> <dist dir> <esp dir>
+#   .github/scripts/collect-assets.sh <out dir> <tools dir> <tag> <dist dir> <esp dir> <maint dir>
 #
 # <esp dir> holds the signed XIAO ESP32-S3 files the release workflow's esp job built and checked.
+# <maint dir> holds the nRF52840 maint tool packages (*_maint-ota.zip); they are published only
+# inside embermesh-tools-<tag>.tar.gz, as tools/<file>, and listed one by one in manifest.json.
 set -euo pipefail
 out="${1:?out dir}" tools="${2:?tools dir}" tag="${3:?tag}" dist="${4:?dist dir}" esp="${5:?esp dir}"
+maint="${6:?maint dir}"
 mkdir -p "$dist"
 
 roles=(repeater companion room_server sensor kiss)
@@ -41,6 +44,18 @@ tar --owner=0 --group=0 --numeric-owner --sort=name --mtime=@0 \
   "$(basename -- "$tools")/nrf54-backup.sh" "$(basename -- "$tools")/nrf54-common.sh" \
   "$(basename -- "$tools")/nrf54-flash.sh" "$(basename -- "$tools")/nrf54-recover.sh" \
   "$(basename -- "$tools")/elf-guard.py" "$(basename -- "$tools")/words2bin.py"
+
+# The nRF52 maint tool images, in their own bundle (the only place a *_maint file is published).
+stage="$(mktemp -d)"
+trap 'rm -rf -- "$stage"' EXIT
+mkdir "$stage/tools"
+maint_files=()
+for board in xiao_nrf52840 heltec_t1 lilygo_techo rak3401_1w; do
+  install -m 644 "$maint/${board}_maint-ota.zip" "$stage/tools/"
+  maint_files+=("tools/${board}_maint-ota.zip")
+done
+tar --owner=0 --group=0 --numeric-owner --sort=name --mtime=@0 \
+  -C "$stage" -czf "$dist/embermesh-tools-$tag.tar.gz" "${maint_files[@]}"
 
 # Checksums last, over everything above.
 (cd "$dist" && find . -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum > SHA256SUMS)
