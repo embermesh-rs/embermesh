@@ -1,86 +1,37 @@
 //! The backup manifest `.crc` (lines `<sha256> <size> <name>`) and the little-endian word images
-//! `probe-rs read --format simple-hex b32` prints. Port of `words2bin.py`.
+//! `probe-rs read --format simple-hex b32` prints. Port of `words2bin.py`. The text formats are
+//! `em-backup`'s; this file reads and writes them on disk.
 
 use std::fs;
 use std::path::Path;
 
-use super::hash::{crc32, sha256_hex};
-use super::layout::{ESP32S3, Layout};
+use super::hash::crc32;
+use super::layout::Layout;
 use super::safety::{read_regular, write_private};
 use crate::{Error, Result};
 
-/// Name of the manifest file.
-pub const MANIFEST: &str = ".crc";
-/// The file every manifest must list.
-pub const REQUIRED: &str = "lfs.bin";
-/// The file that names the board a backup was made for.
-pub const BOARD_FILE: &str = "board.txt";
-
-/// The exact size of a file a manifest may list for this layout (`None`: any size), or `None` in
-/// the outer option if the name is not allowed. `board.txt` is allowed everywhere.
-fn known_size(layout: &Layout, name: &str) -> Option<Option<u32>> {
-    if name == BOARD_FILE {
-        return Some(None);
-    }
-    layout.file(name).map(|f| f.size)
-}
+pub use em_backup::manifest::{BOARD_FILE, MANIFEST, REQUIRED, valid_device};
 
 /// One manifest line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Entry {
-    /// Lowercase SHA-256 hex.
-    pub sha: String,
-    /// Size in bytes.
-    pub size: u64,
-    /// File name.
-    pub name: String,
+pub type Entry = em_backup::manifest::Entry;
+
+fn ours(l: &Layout) -> &'static em_backup::layout::Layout {
+    em_backup::layout::layout(l.board.name()).expect("em-backup has every board of xtask")
+}
+
+fn conv(e: em_backup::Error) -> Error {
+    Error::from(e.to_string())
+}
+
+/// Whether `d` is a device id of the kind `layout`'s chip has: a 12-digit MAC on the ESP32-S3,
+/// a 16-digit device id elsewhere.
+pub fn device_fits(layout: &Layout, d: &str) -> bool {
+    em_backup::manifest::device_fits(ours(layout), d)
 }
 
 /// Parses manifest text; only known names, each once, with their window sizes.
 pub fn parse_manifest(text: &str, layout: &Layout) -> Result<Vec<Entry>> {
-    let mut entries: Vec<Entry> = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        let n = i + 1;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        let [sha, size_s, name] = parts.as_slice() else {
-            return Err(Error::from(format!(
-                "{MANIFEST} line {n}: expected '<sha256> <size> <name>'"
-            )));
-        };
-        let sha_ok = sha.len() == 64 && sha.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
-        let size = size_s
-            .bytes()
-            .all(|c| c.is_ascii_digit())
-            .then(|| size_s.parse::<u64>().ok())
-            .flatten();
-        let (true, Some(size)) = (sha_ok, size) else {
-            return Err(Error::from(format!(
-                "{MANIFEST} line {n}: bad digest or size"
-            )));
-        };
-        let known = known_size(layout, name);
-        if known.is_none() || entries.iter().any(|e| e.name == *name) {
-            return Err(Error::from(format!(
-                "{MANIFEST} line {n}: bad or repeated file name"
-            )));
-        }
-        if let Some(Some(want)) = known
-            && size != u64::from(want)
-        {
-            return Err(Error::from(format!(
-                "{MANIFEST} line {n}: {name} must be {want} bytes"
-            )));
-        }
-        entries.push(Entry {
-            sha: (*sha).to_owned(),
-            size,
-            name: (*name).to_owned(),
-        });
-    }
-    Ok(entries)
+    em_backup::manifest::parse_manifest(text, ours(layout)).map_err(conv)
 }
 
 /// Checks `dir/.crc` and every file it lists.
@@ -96,18 +47,7 @@ pub fn verify_manifest(dir: &Path, layout: &Layout) -> Result<()> {
         return Err(Error::from(format!("{MANIFEST} has no {REQUIRED} entry")));
     }
     for e in &entries {
-        let data = read_regular(&dir.join(&e.name))?;
-        if data.len() as u64 != e.size {
-            return Err(Error::from(format!(
-                "{}: size {}, manifest says {}",
-                e.name,
-                data.len(),
-                e.size
-            )));
-        }
-        if sha256_hex(&data) != e.sha {
-            return Err(Error::from(format!("{}: SHA-256 mismatch", e.name)));
-        }
+        e.check(&read_regular(&dir.join(&e.name))?).map_err(conv)?;
     }
     Ok(())
 }
@@ -125,22 +65,20 @@ pub fn make_manifest(dir: &Path, layout: &Layout, names: &[&str]) -> Result<()> 
     if !names.contains(&REQUIRED) {
         return Err(Error::from(format!("{REQUIRED} must be listed")));
     }
-    let mut text = String::new();
+    // Names are checked before any file is read, as the text is made from the contents.
+    let mut contents = Vec::with_capacity(names.len());
     for name in names {
-        let Some(want) = known_size(layout, name) else {
+        if name != &BOARD_FILE && layout.file(name).is_none() {
             return Err(Error::from(format!("{name}: not a manifest file name")));
-        };
-        let data = read_regular(&dir.join(name))?;
-        if let Some(want) = want
-            && data.len() != want as usize
-        {
-            return Err(Error::from(format!(
-                "{name}: must be {want} bytes, is {}",
-                data.len()
-            )));
         }
-        text.push_str(&format!("{} {} {name}\n", sha256_hex(&data), data.len()));
+        contents.push(read_regular(&dir.join(name))?);
     }
+    let files: Vec<(&str, &[u8])> = names
+        .iter()
+        .copied()
+        .zip(contents.iter().map(Vec::as_slice))
+        .collect();
+    let text = em_backup::manifest::make_manifest(ours(layout), &files).map_err(conv)?;
     let tmp = dir.join(format!("{MANIFEST}.new"));
     match fs::remove_file(&tmp) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -161,39 +99,7 @@ pub fn board_text(layout: &Layout) -> String {
 /// The text of `board.txt` with a given `source` line (what made the backup, and for the
 /// nRF52840 what the bootloader said it was). The source is cut to one line of printable ASCII.
 pub fn board_text_from(layout: &Layout, source: &str, device: Option<&str>) -> String {
-    let source: String = source
-        .chars()
-        .map(|c| {
-            if c.is_ascii_graphic() || c == ' ' {
-                c
-            } else {
-                '?'
-            }
-        })
-        .take(200)
-        .collect();
-    // The node a backup was read from (see `device_fits`). Callers that make a backup check the
-    // id first, so a backup is never silently unbound from its node.
-    let device = device
-        .filter(|d| device_fits(layout, d))
-        .map_or_else(String::new, |d| format!("device={d}\n"));
-    format!(
-        "format=1\nboard={}\nchip={}\nsource={source}\n{device}",
-        layout.board, layout.chip
-    )
-}
-
-/// Whether `d` is a device id as `board.txt` records it: uppercase hex digits, 16 for an nRF
-/// chip's device id, 12 for an ESP32-S3 MAC address.
-pub fn valid_device(d: &str) -> bool {
-    matches!(d.len(), 12 | 16) && d.bytes().all(|c| matches!(c, b'0'..=b'9' | b'A'..=b'F'))
-}
-
-/// Whether `d` is a device id of the kind `layout`'s chip has: a 12-digit MAC on the ESP32-S3,
-/// a 16-digit device id elsewhere.
-pub fn device_fits(layout: &Layout, d: &str) -> bool {
-    let want = if layout.chip == ESP32S3 { 12 } else { 16 };
-    d.len() == want && valid_device(d)
+    em_backup::manifest::board_text(ours(layout), source, device)
 }
 
 /// Checks which board a verified backup in `dir` was made for. The manifest must already verify.
@@ -226,40 +132,9 @@ pub fn check_board(dir: &Path, layout: &Layout) -> Result<Option<String>> {
         .ok()
         .filter(|t| t.is_ascii())
         .ok_or_else(|| Error::from(format!("{BOARD_FILE}: not ASCII")))?;
-    let (mut format, mut board, mut chip, mut source, mut device) = (None, None, None, None, None);
-    for line in text.lines().filter(|l| !l.is_empty()) {
-        let bad = || Error::from(format!("{BOARD_FILE}: bad line"));
-        let (k, v) = line.split_once('=').ok_or_else(bad)?;
-        let slot = match k {
-            "format" => &mut format,
-            "board" => &mut board,
-            "chip" => &mut chip,
-            "source" => &mut source,
-            "device" => &mut device,
-            _ => return Err(bad()),
-        };
-        if slot.replace(v).is_some() {
-            return Err(Error::from(format!("{BOARD_FILE}: repeated key {k}")));
-        }
-    }
-    if format != Some("1") {
-        return Err(Error::from(format!("{BOARD_FILE}: unsupported format")));
-    }
-    let (Some(board), Some(chip), Some(_)) = (board, chip, source) else {
-        return Err(Error::from(format!("{BOARD_FILE}: missing key")));
-    };
-    if board != layout.board.name() || chip != layout.chip {
-        return Err(Error::from(format!(
-            "backup is for board {board:?} ({chip:?}), not {}; refusing",
-            layout.board
-        )));
-    }
-    if let Some(d) = device
-        && !device_fits(layout, d)
-    {
-        return Err(Error::from(format!("{BOARD_FILE}: bad device id")));
-    }
-    Ok(device.map(str::to_owned))
+    em_backup::manifest::check_board_text(&text, ours(layout))
+        .map(|info| info.device)
+        .map_err(conv)
 }
 
 /// Parses exactly `expected` 32-bit hex words (`DEADBEEF` or `0xDEADBEEF`) into little-endian
@@ -295,6 +170,7 @@ pub fn crc_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backup::hash::sha256_hex;
     use crate::backup::layout::layout;
     use crate::table::Board;
     use std::os::unix::fs::MetadataExt;

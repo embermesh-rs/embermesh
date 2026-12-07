@@ -508,6 +508,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "em-backup"
+version = "0.1.0"
+
+[[package]]
 name = "em-conformance"
 version = "0.1.0"
 dependencies = [
@@ -1589,6 +1593,7 @@ version = "0.1.0"
 dependencies = [
  "ctrlc",
  "ed25519-dalek",
+ "em-backup",
  "em-flashrules",
  "em-maint",
  "embermesh",

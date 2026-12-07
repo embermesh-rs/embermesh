@@ -1,0 +1,225 @@
+//! What each board keeps in its flash, and which files a backup of it holds.
+//!
+//! The windows are fixed per board. A manifest, a backup and a restore all take their file names
+//! and sizes from here, so a restore can never reach outside them (and never UICR).
+
+/// Where a file's bytes live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Space {
+    /// The nRF54L15 RRAM.
+    Rram,
+    /// The internal flash of an nRF52840.
+    Flash,
+    /// The external QSPI flash.
+    Qspi,
+    /// The SPI flash of an ESP32-S3, from address 0.
+    EspFlash,
+    /// A user-supplied image; it is not read from the board.
+    Stock,
+}
+
+/// One file of a backup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileSpec {
+    /// File name in the backup directory.
+    pub name: &'static str,
+    /// Where the bytes live.
+    pub space: Space,
+    /// Base address in that space (0 for `Stock`).
+    pub addr: u32,
+    /// Exact size in bytes; `None`: any size (up to [`MAX_STOCK`]).
+    pub size: Option<u32>,
+}
+
+/// The chip name of the nRF54L15 boards, in `board.txt`.
+pub const NRF54L15: &str = "nRF54L15";
+/// The chip name of the nRF52840 boards.
+pub const NRF52840: &str = "nRF52840";
+/// The chip name of the ESP32-S3 boards, in `board.txt`.
+pub const ESP32S3: &str = "ESP32-S3";
+
+/// The most bytes a file of unspecified size (a `stock.*` image) may have in an archive.
+pub const MAX_STOCK: u32 = 16 * 1024 * 1024;
+
+/// The backup layout of one board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    /// The board name (`xiao-nrf52840`, ...).
+    pub board: &'static str,
+    /// The chip name as written in `board.txt`.
+    pub chip: &'static str,
+    /// The files a manifest may list, apart from `board.txt`.
+    pub files: &'static [FileSpec],
+}
+
+impl Layout {
+    /// The spec of a file name, if this board has such a file.
+    pub fn file(&self, name: &str) -> Option<&'static FileSpec> {
+        self.files.iter().find(|f| f.name == name)
+    }
+
+    /// The files that are read from the board, in backup order.
+    pub fn regions(&self) -> impl Iterator<Item = &'static FileSpec> {
+        self.files.iter().filter(|f| f.space != Space::Stock)
+    }
+}
+
+const fn spec(name: &'static str, space: Space, addr: u32, size: u32) -> FileSpec {
+    FileSpec {
+        name,
+        space,
+        addr,
+        size: Some(size),
+    }
+}
+
+const fn stock(name: &'static str) -> FileSpec {
+    FileSpec {
+        name,
+        space: Space::Stock,
+        addr: 0,
+        size: None,
+    }
+}
+
+/// The bond store of an nRF52840, below `/lfs`.
+const BOND52: u32 = 0xD_0000;
+const BOND52_LEN: u32 = 0x4000;
+const LFS52: u32 = 0xD_4000;
+const LFS52_LEN: u32 = 0x2_0000;
+/// Size of the QSPI flash of the boards that have one.
+const EXT_LEN: u32 = 0x20_0000;
+
+/// Files of the XIAO nRF54L15 and the LR2021 carrier.
+pub const XIAO54_FILES: &[FileSpec] = &[
+    spec("lfs.bin", Space::Rram, 0x14E000, 0x17000),
+    spec("bond.bin", Space::Rram, 0x14A000, 0x4000),
+    spec("full.bin", Space::Rram, 0x0, 0x165000),
+    stock("stock.hex"),
+];
+/// Files of the XIAO nRF52840.
+pub const XIAO52_FILES: &[FileSpec] = &[
+    spec("lfs.bin", Space::Flash, LFS52, LFS52_LEN),
+    spec("bond.bin", Space::Flash, BOND52, BOND52_LEN),
+    spec("app.bin", Space::Flash, 0x27000, BOND52 - 0x27000),
+    spec("ext.bin", Space::Qspi, 0, EXT_LEN),
+    stock("stock.uf2"),
+];
+/// Files of the Heltec T1.
+pub const T1_FILES: &[FileSpec] = &[
+    spec("lfs.bin", Space::Flash, LFS52, LFS52_LEN),
+    spec("bond.bin", Space::Flash, BOND52, BOND52_LEN),
+    spec("app.bin", Space::Flash, 0x26000, BOND52 - 0x26000),
+    stock("stock.uf2"),
+];
+/// Files of the RAK3401 1 W.
+pub const RAK_FILES: &[FileSpec] = T1_FILES;
+/// Files of the LilyGo T-Echo.
+pub const TECHO_FILES: &[FileSpec] = &[
+    spec("lfs.bin", Space::Flash, LFS52, LFS52_LEN),
+    spec("bond.bin", Space::Flash, BOND52, BOND52_LEN),
+    spec("app.bin", Space::Flash, 0x26000, BOND52 - 0x26000),
+    spec("ext.bin", Space::Qspi, 0, EXT_LEN),
+    stock("stock.uf2"),
+];
+/// Files of the XIAO ESP32-S3 (8 MB flash). The bond store and `/lfs` sit where ZephCore keeps
+/// its settings partition and `/lfs`.
+pub const XIAO_S3_FILES: &[FileSpec] = &[
+    spec("lfs.bin", Space::EspFlash, 0x3A_0000, 0x6_0000),
+    spec("bond.bin", Space::EspFlash, 0x39_C000, 0x4000),
+    spec("full.bin", Space::EspFlash, 0x0, 0x80_0000),
+];
+/// Files of the RAK3112 (16 MB flash).
+pub const RAK3112_FILES: &[FileSpec] = &[
+    spec("lfs.bin", Space::EspFlash, 0xFA_0000, 0x6_0000),
+    spec("bond.bin", Space::EspFlash, 0xF9_C000, 0x4000),
+    spec("full.bin", Space::EspFlash, 0x0, 0x100_0000),
+];
+
+/// Every board, in the order of `xtask`'s `Board::ALL`.
+pub static LAYOUTS: [Layout; 8] = [
+    Layout {
+        board: "xiao-nrf52840",
+        chip: NRF52840,
+        files: XIAO52_FILES,
+    },
+    Layout {
+        board: "heltec-t1",
+        chip: NRF52840,
+        files: T1_FILES,
+    },
+    Layout {
+        board: "rak3401-1w",
+        chip: NRF52840,
+        files: RAK_FILES,
+    },
+    Layout {
+        board: "lilygo-techo",
+        chip: NRF52840,
+        files: TECHO_FILES,
+    },
+    Layout {
+        board: "xiao-nrf54l15",
+        chip: NRF54L15,
+        files: XIAO54_FILES,
+    },
+    Layout {
+        board: "ablabs-xiao-nrf54l15-lr2021",
+        chip: NRF54L15,
+        files: XIAO54_FILES,
+    },
+    Layout {
+        board: "xiao-esp32s3",
+        chip: ESP32S3,
+        files: XIAO_S3_FILES,
+    },
+    Layout {
+        board: "rak3112",
+        chip: ESP32S3,
+        files: RAK3112_FILES,
+    },
+];
+
+/// The layout of the board called `name`, if there is one.
+pub fn layout(name: &str) -> Option<&'static Layout> {
+    LAYOUTS.iter().find(|l| l.board == name)
+}
+
+/// The first address of an nRF52840 board's app (`app.bin`), if the board has one.
+pub fn app_window(name: &str) -> Option<&'static FileSpec> {
+    layout(name).and_then(|l| l.file("app.bin"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup() {
+        assert_eq!(layout("xiao-esp32s3").unwrap().chip, ESP32S3);
+        assert!(layout("").is_none());
+        assert!(layout("xiao").is_none());
+        assert!(layout("../rak3112").is_none());
+        assert!(app_window("rak3112").is_none());
+        assert_eq!(app_window("heltec-t1").unwrap().addr, 0x26000);
+    }
+
+    #[test]
+    fn windows_stay_inside_the_chip_and_off_uicr() {
+        for l in &LAYOUTS {
+            assert!(l.file("lfs.bin").is_some(), "{}", l.board);
+            let mut names: alloc::vec::Vec<_> = l.files.iter().map(|f| f.name).collect();
+            names.sort_unstable();
+            names.dedup();
+            assert_eq!(names.len(), l.files.len(), "{}", l.board);
+            for f in l.regions() {
+                let end = f.addr.checked_add(f.size.unwrap()).unwrap();
+                match l.chip {
+                    NRF54L15 => assert!(end < 0x00FF_D000, "{}", l.board),
+                    NRF52840 if f.space == Space::Flash => assert!(end <= 0xF4000),
+                    _ => {}
+                }
+            }
+        }
+    }
+}

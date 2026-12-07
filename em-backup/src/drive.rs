@@ -1,0 +1,448 @@
+//! The nRF52840 UF2 bootloader drive: `INFO_UF2.TXT`, `CURRENT.UF2` as an `app.bin`, and what
+//! an app image is.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::layout::{NRF52840, layout};
+use crate::uf2::{self, APP_LIMIT, PAYLOAD};
+use crate::{Error, ErrorKind, Result};
+
+/// The most bytes of `INFO_UF2.TXT` that are read.
+pub const MAX_INFO: usize = 16 * 1024;
+
+/// Replaces everything but printable ASCII with `?`.
+pub fn clean_name(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
+/// What `INFO_UF2.TXT` says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootInfo {
+    /// The bootloader version line, for example `UF2 Bootloader 0.6.1`.
+    pub version: String,
+    /// The `Model:` line.
+    pub model: String,
+    /// The `Board-ID:` line.
+    pub board_id: String,
+}
+
+impl BootInfo {
+    /// The `source` line of `board.txt`.
+    pub fn source(&self, what: &str) -> String {
+        format!(
+            "{what}; bootloader={}; board-id={}; model={}",
+            self.version, self.board_id, self.model
+        )
+    }
+}
+
+/// Parses `INFO_UF2.TXT`. Everything is cleaned of control characters.
+///
+/// # Errors
+///
+/// The text is over [`MAX_INFO`], or has neither a Model nor a Board-ID line, so it is not a
+/// bootloader's description.
+pub fn parse_boot_info(text: &str) -> Result<BootInfo> {
+    if text.len() > MAX_INFO {
+        return Err(Error::new(ErrorKind::BootInfo, "INFO_UF2.TXT is too long"));
+    }
+    let value = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key))
+            .map(|v| clean_name(v.trim()))
+            .unwrap_or_default()
+    };
+    let version = text
+        .lines()
+        .next()
+        .map(|l| l.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
+        .map(|l| clean_name(&l))
+        .unwrap_or_default();
+    let info = BootInfo {
+        version,
+        model: value("Model:"),
+        board_id: value("Board-ID:"),
+    };
+    if info.model.is_empty() && info.board_id.is_empty() {
+        return Err(Error::new(
+            ErrorKind::BootInfo,
+            "INFO_UF2.TXT has no Model or Board-ID line: not an Adafruit UF2 bootloader drive",
+        ));
+    }
+    Ok(info)
+}
+
+/// The nRF52840 boards that have a UF2 bootloader drive.
+const NRF52_BOARDS: [&str; 4] = ["xiao-nrf52840", "heltec-t1", "rak3401-1w", "lilygo-techo"];
+
+/// The words that put a Model or Board-ID in a board's family.
+fn family_words(board: &str) -> &'static [&'static str] {
+    match board {
+        "xiao-nrf52840" => &["xiao", "seeed"],
+        "heltec-t1" => &["heltec", "mesh-node-t1"],
+        "rak3401-1w" => &["rak"],
+        "lilygo-techo" => &["techo", "t-echo", "t_echo", "lilygo"],
+        _ => &[],
+    }
+}
+
+/// Whether `w` occurs in `text` at the start of a word (`rak` is in `rak4631`, not in `tracker`).
+fn has_word(text: &str, w: &str) -> bool {
+    text.match_indices(w).any(|(i, _)| {
+        text[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric())
+    })
+}
+
+/// Checks the bootloader's Model and Board-ID against the board. Vendor builds differ, so an
+/// unknown ID is accepted (the caller records it); one that clearly belongs to another nRF52840
+/// board family is refused. Returns whether the ID was recognised as this board's.
+///
+/// # Errors
+///
+/// `board` is not a known board, or the Model or Board-ID names another board
+/// ([`ErrorKind::OtherBoard`]).
+pub fn check_boot_info(info: &BootInfo, board: &str) -> Result<bool> {
+    if layout(board).is_none() {
+        return Err(Error::new(
+            ErrorKind::Layout,
+            format!("unknown board {}", clean_name(board)),
+        ));
+    }
+    let text = format!("{} {}", info.model, info.board_id).to_ascii_lowercase();
+    let hits = |b: &str| family_words(b).iter().any(|w| has_word(&text, w));
+    if hits(board) {
+        return Ok(true);
+    }
+    let other = NRF52_BOARDS.into_iter().find(|b| *b != board && hits(b));
+    match other {
+        Some(b) => Err(Error::new(
+            ErrorKind::OtherBoard,
+            format!(
+                "the bootloader says Model `{}`, Board-ID `{}`: that is a {b}, not a {board}; \
+                 nothing was written",
+                info.model, info.board_id
+            ),
+        )),
+        None => Ok(false),
+    }
+}
+
+/// The `[base, limit)` window of an nRF52840 board's `app.bin`.
+fn app_area(board: &str) -> Result<(u32, u32)> {
+    let l = layout(board)
+        .filter(|l| l.chip == NRF52840)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::Layout,
+                format!("{} is not an nRF52840 board", clean_name(board)),
+            )
+        })?;
+    let f = l
+        .file("app.bin")
+        .ok_or_else(|| Error::new(ErrorKind::Layout, "the board has no app.bin"))?;
+    let size = f
+        .size
+        .ok_or_else(|| Error::new(ErrorKind::Layout, "app.bin has no fixed size"))?;
+    let limit = f
+        .addr
+        .checked_add(size)
+        .filter(|l| *l == APP_LIMIT)
+        .ok_or_else(|| Error::new(ErrorKind::Layout, "app.bin does not end at the bond store"))?;
+    Ok((f.addr, limit))
+}
+
+/// The board's `app.bin` out of the bootloader's `CURRENT.UF2`: exactly the size the layout
+/// says, erased flash as 0xFF. The file must hold every block of the app area.
+///
+/// # Errors
+///
+/// Not an nRF52840 board, or any error of [`uf2::app_from_current`].
+pub fn app_from_current_uf2(board: &str, current: &[u8]) -> Result<Vec<u8>> {
+    let (base, limit) = app_area(board)?;
+    Ok(uf2::app_from_current(current, base, limit, true)?.bytes)
+}
+
+/// What an app image is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppKind {
+    /// Carries the EmberMesh marker the caller supplied.
+    Embermesh,
+    /// The maint tool image.
+    Maint,
+    /// The wipe tool image.
+    Wipe,
+    /// Anything else.
+    Foreign,
+    /// Erased flash.
+    Blank,
+}
+
+/// What [`classify_app`] compares an app with. All parts are optional.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Known<'a> {
+    /// The board's maint tool image, as a UF2 file.
+    pub maint: Option<&'a [u8]>,
+    /// The board's wipe tool image, as a UF2 file.
+    pub wipe: Option<&'a [u8]>,
+    /// Bytes that occur in every EmberMesh image and in no other (a version string). Without
+    /// it no app is called [`AppKind::Embermesh`].
+    pub marker: Option<&'a [u8]>,
+}
+
+/// Whether `app` (an image of `base`) holds every block of the UF2 file `tool`.
+fn holds(app: &[u8], base: u32, tool: &[u8]) -> Result<bool> {
+    let blocks = uf2::parse(tool)?;
+    Ok(blocks.iter().all(|b| {
+        b.addr
+            .checked_sub(base)
+            .map(|at| at as usize)
+            .and_then(|at| app.get(at..at.checked_add(PAYLOAD)?))
+            == Some(&b.data[..])
+    }))
+}
+
+/// Classifies the `app.bin` of `board`: blank, a tool image, an EmberMesh image or foreign.
+/// Erased flash wins, then maint, then wipe, then the marker.
+///
+/// # Errors
+///
+/// Not an nRF52840 board, `app` is not the layout's size, or a tool image is not a valid UF2.
+pub fn classify_app(board: &str, app: &[u8], known: &Known<'_>) -> Result<AppKind> {
+    let (base, limit) = app_area(board)?;
+    if app.len() != (limit - base) as usize {
+        return Err(Error::new(
+            ErrorKind::Size,
+            format!("app.bin must be {} bytes, is {}", limit - base, app.len()),
+        ));
+    }
+    if app.iter().all(|b| *b == 0xFF) {
+        return Ok(AppKind::Blank);
+    }
+    if let Some(t) = known.maint
+        && holds(app, base, t)?
+    {
+        return Ok(AppKind::Maint);
+    }
+    if let Some(t) = known.wipe
+        && holds(app, base, t)?
+    {
+        return Ok(AppKind::Wipe);
+    }
+    if let Some(m) = known.marker
+        && !m.is_empty()
+        && app.windows(m.len()).any(|w| w == m)
+    {
+        return Ok(AppKind::Embermesh);
+    }
+    Ok(AppKind::Foreign)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::ToString;
+    use alloc::vec;
+
+    const XIAO: &str = "xiao-nrf52840";
+    const BASE: u32 = 0x27000;
+
+    fn bootloader_text() -> &'static str {
+        "UF2 Bootloader 0.6.1 lib/nrfx (v2.0.0) lib/tinyusb\nModel: Seeed XIAO nRF52840 Sense\nBoard-ID: Seeed_XIAO_nRF52840_Sense\nSoftDevice: S140 version 6.1.1\nDate: Sep  2 2020\n"
+    }
+
+    #[test]
+    fn bootloader_text_parses_and_checks() {
+        let i = parse_boot_info(bootloader_text()).unwrap();
+        assert_eq!(i.version, "UF2 Bootloader 0.6.1");
+        assert_eq!(i.board_id, "Seeed_XIAO_nRF52840_Sense");
+        assert!(check_boot_info(&i, XIAO).unwrap());
+        let e = check_boot_info(&i, "rak3401-1w").unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::OtherBoard);
+        assert!(e.to_string().contains("not a rak3401-1w"), "{e}");
+        assert!(parse_boot_info("").is_err());
+        assert!(parse_boot_info("UF2 Bootloader 0.6.1\nDate: x\n").is_err());
+        let u = parse_boot_info("UF2 Bootloader 1\nBoard-ID: Mystery\u{1b}[2J-v9\n").unwrap();
+        assert!(!check_boot_info(&u, "lilygo-techo").unwrap());
+        assert!(!u.board_id.chars().any(char::is_control));
+        assert!(u.source("x").contains("board-id=Mystery"));
+        assert_eq!(
+            check_boot_info(&u, "nope").unwrap_err().kind(),
+            ErrorKind::Layout
+        );
+    }
+
+    #[test]
+    fn oversized_and_odd_info_text_is_refused_without_panic() {
+        let big = "Model: x\n".repeat(MAX_INFO);
+        assert!(parse_boot_info(&big).is_err());
+        let i = parse_boot_info("UF2\nModel:\u{ff}\u{e9}\r\n").unwrap();
+        assert_eq!(i.model, "??");
+        assert!(parse_boot_info("Model:   \nBoard-ID:\n").is_err());
+    }
+
+    #[test]
+    fn family_words_match_whole_words_only() {
+        assert!(has_word("wisblock rak4631 board", "rak"));
+        assert!(has_word("seeed_xiao_nrf52840", "xiao"));
+        assert!(!has_word("gps tracker 9000", "rak"));
+        assert!(!has_word("breakout", "rak"));
+        let info = BootInfo {
+            version: "UF2 Bootloader 1".into(),
+            model: "Tracker 9000".into(),
+            board_id: "Tracker-9000".into(),
+        };
+        assert!(!check_boot_info(&info, "lilygo-techo").unwrap());
+        assert!(!check_boot_info(&info, "rak3401-1w").unwrap());
+    }
+
+    #[test]
+    fn other_families_are_refused_for_every_board() {
+        let ids = [
+            ("xiao-nrf52840", "Seeed_XIAO_nRF52840_Sense"),
+            ("heltec-t1", "mesh-node-t1"),
+            ("rak3401-1w", "RAK4631-R"),
+            ("lilygo-techo", "LilyGo-T-Echo-v1"),
+        ];
+        for (own, id) in ids {
+            let info = BootInfo {
+                version: "UF2 Bootloader 0.6.1".into(),
+                model: String::new(),
+                board_id: id.into(),
+            };
+            for (target, _) in ids {
+                let r = check_boot_info(&info, target);
+                if target == own {
+                    assert!(r.unwrap(), "{own} as {target}");
+                } else {
+                    assert!(r.is_err(), "{own} id as {target}");
+                }
+            }
+        }
+    }
+
+    fn app(len: usize) -> Vec<u8> {
+        let size = (APP_LIMIT - BASE) as usize;
+        (0..size)
+            .map(|i| if i < len { (i % 251) as u8 } else { 0xFF })
+            .collect()
+    }
+
+    fn current_of(app: &[u8], base: u32) -> Vec<u8> {
+        let mut blocks: Vec<(u32, [u8; PAYLOAD])> = Vec::new();
+        for a in (0x1000..0xEA000u32).step_by(PAYLOAD) {
+            let mut d = [0xFFu8; PAYLOAD];
+            if a >= base && a < APP_LIMIT {
+                let at = (a - base) as usize;
+                d.copy_from_slice(&app[at..at + PAYLOAD]);
+            } else {
+                d[0] = 1;
+            }
+            blocks.push((a, d));
+        }
+        uf2::encode(&blocks, 0x239A_0029)
+    }
+
+    #[test]
+    fn current_uf2_gives_an_exact_size_app_bin() {
+        let a = app(5000);
+        let got = app_from_current_uf2(XIAO, &current_of(&a, BASE)).unwrap();
+        assert_eq!(got.len(), (APP_LIMIT - BASE) as usize);
+        assert_eq!(got, a);
+        // Heltec's app starts one page lower.
+        let t1 = app_from_current_uf2("heltec-t1", &current_of(&app(10), BASE)).unwrap();
+        assert_eq!(t1.len(), (APP_LIMIT - 0x26000) as usize);
+        assert_eq!(t1[0x1000..], app(10)[..]);
+    }
+
+    #[test]
+    fn current_uf2_refuses_bad_boards_and_short_files() {
+        let a = app(10);
+        let cur = current_of(&a, BASE);
+        for b in ["rak3112", "xiao-nrf54l15", "", "nope"] {
+            assert_eq!(
+                app_from_current_uf2(b, &cur).unwrap_err().kind(),
+                ErrorKind::Layout
+            );
+        }
+        assert!(app_from_current_uf2(XIAO, &cur[..cur.len() - 512]).is_err());
+        assert!(app_from_current_uf2(XIAO, &[]).is_err());
+        assert!(app_from_current_uf2(XIAO, b"not a uf2 file").is_err());
+        // Missing blocks inside the app area.
+        let one = uf2::encode(&[(BASE, [1; PAYLOAD])], 1);
+        assert!(
+            app_from_current_uf2(XIAO, &one)
+                .unwrap_err()
+                .to_string()
+                .contains("short")
+        );
+    }
+
+    #[test]
+    fn classification() {
+        let mut maint = app(0);
+        maint[..PAYLOAD].fill(7);
+        let maint_uf2 = uf2::encode(&[(BASE, [7; PAYLOAD])], uf2::FAMILY);
+        let wipe_uf2 = uf2::encode(&[(BASE, [9; PAYLOAD])], uf2::FAMILY);
+        let known = Known {
+            maint: Some(&maint_uf2),
+            wipe: Some(&wipe_uf2),
+            marker: Some(b"EmberMesh"),
+        };
+        let c = |a: &[u8]| classify_app(XIAO, a, &known).unwrap();
+        assert_eq!(c(&app(0)), AppKind::Blank);
+        assert_eq!(c(&maint), AppKind::Maint);
+        let mut wipe = app(0);
+        wipe[..PAYLOAD].fill(9);
+        assert_eq!(c(&wipe), AppKind::Wipe);
+        let mut em = app(100);
+        em[300..309].copy_from_slice(b"EmberMesh");
+        assert_eq!(c(&em), AppKind::Embermesh);
+        assert_eq!(c(&app(100)), AppKind::Foreign);
+        // Nothing is called EmberMesh without a marker.
+        assert_eq!(
+            classify_app(XIAO, &em, &Known::default()).unwrap(),
+            AppKind::Foreign
+        );
+        // An empty marker matches nothing.
+        let k = Known {
+            marker: Some(b""),
+            ..Known::default()
+        };
+        assert_eq!(classify_app(XIAO, &em, &k).unwrap(), AppKind::Foreign);
+    }
+
+    #[test]
+    fn classification_refuses_wrong_sizes_boards_and_tools() {
+        let known = Known::default();
+        let e = classify_app(XIAO, &[0xFF; 10], &known).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Size);
+        assert!(classify_app(XIAO, &[], &known).is_err());
+        assert!(classify_app("rak3112", &app(1), &known).is_err());
+        let bad = Known {
+            maint: Some(b"junk"),
+            ..Known::default()
+        };
+        assert!(classify_app(XIAO, &app(1), &bad).is_err());
+        // A tool block outside the app area is not "held".
+        let high = uf2::encode(&[(0x1000, [1; PAYLOAD])], uf2::FAMILY);
+        let k = Known {
+            maint: Some(&high),
+            ..Known::default()
+        };
+        assert_eq!(classify_app(XIAO, &app(1), &k).unwrap(), AppKind::Foreign);
+        let _ = vec![0u8; 0];
+    }
+}

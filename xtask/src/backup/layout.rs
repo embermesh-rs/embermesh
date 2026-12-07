@@ -6,40 +6,7 @@
 use crate::table::Board;
 use crate::{Error, Result};
 
-/// Where a file's bytes live.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Space {
-    /// The nRF54L15 RRAM.
-    Rram,
-    /// The internal flash of an nRF52840.
-    Flash,
-    /// The external QSPI flash.
-    Qspi,
-    /// The SPI flash of an ESP32-S3, from address 0.
-    EspFlash,
-    /// A user-supplied image; it is not read from the board.
-    Stock,
-}
-
-/// One file of a backup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FileSpec {
-    /// File name in the backup directory.
-    pub name: &'static str,
-    /// Where the bytes live.
-    pub space: Space,
-    /// Base address in that space (0 for `Stock`).
-    pub addr: u32,
-    /// Exact size in bytes; `None`: any size.
-    pub size: Option<u32>,
-}
-
-/// The chip name of the nRF54L15 boards, in `board.txt` and for probe-rs.
-pub const NRF54L15: &str = "nRF54L15";
-/// The chip name of the nRF52840 boards.
-pub const NRF52840: &str = "nRF52840";
-/// The chip name of the ESP32-S3 boards, in `board.txt`.
-pub const ESP32S3: &str = "ESP32-S3";
+pub use em_backup::layout::{ESP32S3, FileSpec, NRF54L15, NRF52840, Space};
 
 /// The backup layout of one board.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,41 +33,10 @@ impl Layout {
     }
 }
 
-const fn spec(name: &'static str, space: Space, addr: u32, size: u32) -> FileSpec {
-    FileSpec {
-        name,
-        space,
-        addr,
-        size: Some(size),
-    }
-}
-
-const fn stock(name: &'static str) -> FileSpec {
-    FileSpec {
-        name,
-        space: Space::Stock,
-        addr: 0,
-        size: None,
-    }
-}
-
-/// The bond store of an nRF52840, below `/lfs`.
-const BOND52: u32 = 0xD_0000;
-const BOND52_LEN: u32 = 0x4000;
-const LFS52: u32 = 0xD_4000;
-const LFS52_LEN: u32 = 0x2_0000;
-/// Size of the QSPI flash of the boards that have one.
-const EXT_LEN: u32 = 0x20_0000;
-
 const XIAO54: Layout = Layout {
     board: Board::Xiao54,
     chip: NRF54L15,
-    files: &[
-        spec("lfs.bin", Space::Rram, 0x14E000, 0x17000),
-        spec("bond.bin", Space::Rram, 0x14A000, 0x4000),
-        spec("full.bin", Space::Rram, 0x0, 0x165000),
-        stock("stock.hex"),
-    ],
+    files: em_backup::layout::XIAO54_FILES,
     implemented: true,
 };
 
@@ -114,50 +50,28 @@ const XIAO54_LR2021: Layout = Layout {
 const XIAO52: Layout = Layout {
     board: Board::Xiao,
     chip: NRF52840,
-    files: &[
-        spec("lfs.bin", Space::Flash, LFS52, LFS52_LEN),
-        spec("bond.bin", Space::Flash, BOND52, BOND52_LEN),
-        spec("app.bin", Space::Flash, 0x27000, BOND52 - 0x27000),
-        spec("ext.bin", Space::Qspi, 0, EXT_LEN),
-        stock("stock.uf2"),
-    ],
+    files: em_backup::layout::XIAO52_FILES,
     implemented: true,
 };
 
 const T1: Layout = Layout {
     board: Board::HeltecT1,
     chip: NRF52840,
-    files: &[
-        spec("lfs.bin", Space::Flash, LFS52, LFS52_LEN),
-        spec("bond.bin", Space::Flash, BOND52, BOND52_LEN),
-        spec("app.bin", Space::Flash, 0x26000, BOND52 - 0x26000),
-        stock("stock.uf2"),
-    ],
+    files: em_backup::layout::T1_FILES,
     implemented: true,
 };
 
 const RAK: Layout = Layout {
     board: Board::Rak3401,
     chip: NRF52840,
-    files: &[
-        spec("lfs.bin", Space::Flash, LFS52, LFS52_LEN),
-        spec("bond.bin", Space::Flash, BOND52, BOND52_LEN),
-        spec("app.bin", Space::Flash, 0x26000, BOND52 - 0x26000),
-        stock("stock.uf2"),
-    ],
+    files: em_backup::layout::RAK_FILES,
     implemented: true,
 };
 
 const TECHO: Layout = Layout {
     board: Board::Techo,
     chip: NRF52840,
-    files: &[
-        spec("lfs.bin", Space::Flash, LFS52, LFS52_LEN),
-        spec("bond.bin", Space::Flash, BOND52, BOND52_LEN),
-        spec("app.bin", Space::Flash, 0x26000, BOND52 - 0x26000),
-        spec("ext.bin", Space::Qspi, 0, EXT_LEN),
-        stock("stock.uf2"),
-    ],
+    files: em_backup::layout::TECHO_FILES,
     implemented: true,
 };
 
@@ -166,11 +80,7 @@ const TECHO: Layout = Layout {
 pub const XIAO_S3: Layout = Layout {
     board: Board::XiaoEsp32s3,
     chip: ESP32S3,
-    files: &[
-        spec("lfs.bin", Space::EspFlash, 0x3A_0000, 0x6_0000),
-        spec("bond.bin", Space::EspFlash, 0x39_C000, 0x4000),
-        spec("full.bin", Space::EspFlash, 0x0, 0x80_0000),
-    ],
+    files: em_backup::layout::XIAO_S3_FILES,
     implemented: true,
 };
 
@@ -178,11 +88,7 @@ pub const XIAO_S3: Layout = Layout {
 pub const RAK3112: Layout = Layout {
     board: Board::Rak3112,
     chip: ESP32S3,
-    files: &[
-        spec("lfs.bin", Space::EspFlash, 0xFA_0000, 0x6_0000),
-        spec("bond.bin", Space::EspFlash, 0xF9_C000, 0x4000),
-        spec("full.bin", Space::EspFlash, 0x0, 0x100_0000),
-    ],
+    files: em_backup::layout::RAK3112_FILES,
     implemented: true,
 };
 
@@ -322,6 +228,20 @@ mod tests {
             assert_eq!(l.file("stock.uf2").unwrap().size, None);
             assert_eq!(l.chip, "nRF52840");
         }
+    }
+
+    #[test]
+    fn the_tables_are_em_backups() {
+        // xtask's layouts and em-backup's (the web flasher's) must be one table.
+        for b in Board::ALL {
+            let (x, e) = (layout(b), em_backup::layout::layout(b.name()).unwrap());
+            assert_eq!(
+                (x.board.name(), x.chip, x.files),
+                (e.board, e.chip, e.files)
+            );
+            assert!(x.files.iter().zip(e.files).all(|(a, b)| a == b));
+        }
+        assert_eq!(em_backup::layout::LAYOUTS.len(), Board::ALL.len());
     }
 
     #[test]

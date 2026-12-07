@@ -108,15 +108,7 @@ pub trait Station {
 // INFO_UF2.TXT
 
 /// What `INFO_UF2.TXT` says.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BootInfo {
-    /// The bootloader version line, for example `UF2 Bootloader 0.6.1`.
-    pub version: String,
-    /// The `Model:` line.
-    pub model: String,
-    /// The `Board-ID:` line.
-    pub board_id: String,
-}
+pub use em_backup::drive::BootInfo;
 
 /// Parses `INFO_UF2.TXT`. Everything is cleaned of control characters.
 ///
@@ -124,50 +116,7 @@ pub struct BootInfo {
 ///
 /// The text has neither a Model nor a Board-ID line, so it is not a bootloader's description.
 pub fn parse_boot_info(text: &str) -> Result<BootInfo> {
-    let value = |key: &str| {
-        text.lines()
-            .find_map(|l| l.strip_prefix(key))
-            .map(|v| clean_name(v.trim()))
-            .unwrap_or_default()
-    };
-    let version = text
-        .lines()
-        .next()
-        .map(|l| l.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
-        .map(|l| clean_name(&l))
-        .unwrap_or_default();
-    let info = BootInfo {
-        version,
-        model: value("Model:"),
-        board_id: value("Board-ID:"),
-    };
-    if info.model.is_empty() && info.board_id.is_empty() {
-        return Err(Error::from(
-            "INFO_UF2.TXT has no Model or Board-ID line: not an Adafruit UF2 bootloader drive",
-        ));
-    }
-    Ok(info)
-}
-
-/// The words that put a Model or Board-ID in a board's family.
-fn family_words(board: Board) -> &'static [&'static str] {
-    match board {
-        Board::Xiao => &["xiao", "seeed"],
-        Board::HeltecT1 => &["heltec", "mesh-node-t1"],
-        Board::Rak3401 => &["rak"],
-        Board::Techo => &["techo", "t-echo", "t_echo", "lilygo"],
-        Board::Xiao54 | Board::Xiao54Lr2021 | Board::XiaoEsp32s3 | Board::Rak3112 => &[],
-    }
-}
-
-/// Whether `w` occurs in `text` at the start of a word (`rak` is in `rak4631`, not in `tracker`).
-fn has_word(text: &str, w: &str) -> bool {
-    text.match_indices(w).any(|(i, _)| {
-        text[..i]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_ascii_alphanumeric())
-    })
+    em_backup::drive::parse_boot_info(text).map_err(|e| Error::from(e.to_string()))
 }
 
 /// Checks the bootloader's Model and Board-ID against the board. Vendor builds differ, so an
@@ -178,32 +127,7 @@ fn has_word(text: &str, w: &str) -> bool {
 ///
 /// The Model or Board-ID names another board.
 pub fn check_boot_info(info: &BootInfo, board: Board) -> Result<bool> {
-    let text = format!("{} {}", info.model, info.board_id).to_ascii_lowercase();
-    let hits = |b: Board| family_words(b).iter().any(|w| has_word(&text, w));
-    if hits(board) {
-        return Ok(true);
-    }
-    let other = [Board::Xiao, Board::HeltecT1, Board::Rak3401, Board::Techo]
-        .into_iter()
-        .find(|b| *b != board && hits(*b));
-    match other {
-        Some(b) => Err(Error::from(format!(
-            "the bootloader says Model `{}`, Board-ID `{}`: that is a {b}, not a {board}; \
-             nothing was written",
-            info.model, info.board_id
-        ))),
-        None => Ok(false),
-    }
-}
-
-impl BootInfo {
-    /// The `source` line of `board.txt`.
-    fn source(&self, what: &str) -> String {
-        format!(
-            "{what}; bootloader={}; board-id={}; model={}",
-            self.version, self.board_id, self.model
-        )
-    }
+    em_backup::drive::check_boot_info(info, board.name()).map_err(|e| Error::from(e.to_string()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1248,10 +1172,6 @@ mod tests {
 
     #[test]
     fn family_words_match_whole_words_only() {
-        assert!(has_word("wisblock rak4631 board", "rak"));
-        assert!(has_word("seeed_xiao_nrf52840", "xiao"));
-        assert!(!has_word("gps tracker 9000", "rak"));
-        assert!(!has_word("breakout", "rak"));
         let info = BootInfo {
             version: "UF2 Bootloader 1".into(),
             model: "Tracker 9000".into(),
