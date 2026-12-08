@@ -819,6 +819,8 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             lastmod: 0,
             since,
             vc,
+            // Set by the receive loop, which knows the link.
+            client: None,
         };
         self.h().iter_active = true;
     }

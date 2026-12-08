@@ -212,9 +212,9 @@ impl TcpShared {
 
 /// The mesh side of the TCP companion link.
 ///
-/// It is never write-busy: a client that stops reading must not hold up Bluetooth and USB
-/// (`MultiLink` sends all or nothing). When [`TcpShared::tx`] is full the frame is dropped for
-/// this link only and counted; the socket task closes a client whose queue stays full.
+/// It is never write-busy: a client that stops reading must not hold up Bluetooth and USB, even
+/// when it is the one that asked. When [`TcpShared::tx`] is full the frame is dropped for this
+/// link only and counted; the socket task closes a client whose queue stays full.
 /// It is untrusted: frames from it are [`LinkTrust::Untrusted`], and frames that carry a secret
 /// ([`CompanionLink::try_send_trusted`]) never go to it.
 #[derive(Clone, Copy)]
@@ -546,7 +546,11 @@ mod tests {
         fn is_write_busy(&self) -> bool {
             self.busy
         }
+        /// Refuses while busy, as the real links do.
         fn try_send(&mut self, frame: &[u8]) -> Result<(), LinkBusy> {
+            if self.busy {
+                return Err(LinkBusy);
+            }
             self.sent.push(frame.to_vec());
             Ok(())
         }
@@ -589,10 +593,32 @@ mod tests {
         assert_eq!(m.a.a.sent.last().unwrap(), &[50]);
         assert_eq!(m.a.b.sent.last().unwrap(), &[50]);
         assert_eq!(s.dropped(), 1);
-        // A busy inner link still stops everyone, the TCP link included (all or nothing).
+        // A busy inner link no longer stops the others: a push reaches every link with room.
         while s.tx.try_receive().is_ok() {}
         m.a.b.busy = true;
-        assert_eq!(m.try_send(&[51]), Err(LinkBusy));
+        assert_eq!(m.try_send(&[0x83]), Ok(()));
+        assert_eq!(m.a.a.sent.last().unwrap(), &[0x83]);
+        assert_ne!(m.a.b.sent.last().unwrap(), &[0x83]);
+        assert_eq!(s.tx.try_receive().unwrap().as_slice(), &[0x83]);
+        m.a.b.busy = false;
+
+        // A reply to a TCP command goes to TCP, and USB and Bluetooth get copies; a busy
+        // Bluetooth link holds up nobody.
+        s.rx.try_send(fr(0x0A)).unwrap();
+        assert_eq!(m.try_recv(), Some(fr(0x0A)));
+        m.a.b.busy = true;
+        assert!(!m.is_write_busy());
+        assert_eq!(m.try_send(&[0x03, 1]), Ok(()));
+        assert_eq!(s.tx.try_receive().unwrap().as_slice(), &[0x03, 1]);
+        assert_eq!(m.a.a.sent.last().unwrap(), &[0x03, 1]);
+        assert_ne!(m.a.b.sent.last().unwrap(), &[0x03, 1]);
+        m.a.b.busy = false;
+        // A reply to a Bluetooth command waits for Bluetooth; TCP gets no copy before it.
+        m.a.b.rx.push_back(fr(0x0A));
+        assert_eq!(m.try_recv(), Some(fr(0x0A)));
+        m.a.b.busy = true;
+        assert!(m.is_write_busy());
+        assert_eq!(m.try_send(&[0x03, 2]), Err(LinkBusy));
         assert!(s.tx.try_receive().is_err());
         m.a.b.busy = false;
 
@@ -657,17 +683,29 @@ mod tests {
     }
 
     #[test]
-    fn a_secret_from_bluetooth_reaches_usb_and_ble_but_not_tcp() {
+    fn a_secret_from_bluetooth_reaches_only_bluetooth() {
         let s = shared();
         s.on_connect();
         let mut m = MultiLink::new(MultiLink::new(Fake::default(), Fake::default()), TcpLink(s));
         m.a.a.up = true;
         m.a.b.up = true;
+        m.a.b.rx.push_back(fr(0x17));
+        assert_eq!(m.try_recv(), Some(fr(0x17)));
         assert_eq!(m.try_send_trusted(&[0x0E, 9, 9]), Ok(()));
-        assert_eq!(m.a.a.sent.last().unwrap(), &[0x0E, 9, 9]);
         assert_eq!(m.a.b.sent.last().unwrap(), &[0x0E, 9, 9]);
+        assert!(
+            m.a.a.sent.is_empty(),
+            "USB did not ask: no copy of a secret"
+        );
         assert!(s.tx.is_empty());
-        // Only TCP connected: dropped, not refused (nothing would ever take it).
+        // Asked over TCP: dropped, not refused (nothing would ever take it), and never copied.
+        s.rx.try_send(fr(0x17)).unwrap();
+        assert_eq!(m.try_recv(), Some(fr(0x17)));
+        assert_eq!(m.try_send_trusted(&[0x0E, 1]), Ok(()));
+        assert!(s.tx.is_empty());
+        assert!(m.a.a.sent.is_empty());
+        assert_eq!(m.a.b.sent.len(), 1);
+        // Only TCP connected: dropped.
         m.a.a.up = false;
         m.a.b.up = false;
         assert_eq!(m.try_send_trusted(&[0x0E, 1]), Ok(()));

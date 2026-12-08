@@ -29,6 +29,8 @@ mod find;
 mod handler;
 mod protocol;
 #[cfg(test)]
+mod routing_tests;
+#[cfg(test)]
 mod tests;
 mod timesync;
 pub mod vcontact;
@@ -56,7 +58,7 @@ use crate::datastore::{
 use crate::effects::{BlobKey, Effects, ModemConfig, RadioChange, SaveMask};
 use crate::ext::power_policy::{BatterySample, PowerConfig, PowerPolicy};
 use crate::ext::timesync::MeshTimeSync;
-use crate::link::{CompanionLink, LinkTrust};
+use crate::link::{ClientId, CompanionLink, LinkTrust};
 use crate::policy::ZcPolicy;
 use crate::prefs::NodePrefs;
 use crate::role::{
@@ -132,6 +134,9 @@ struct ContactIter {
     since: u32,
     /// The v-contact follows the table as a virtual last entry (`_contact_iter_vc`).
     vc: bool,
+    /// The client that asked for the dump: every frame of it goes there, even when another
+    /// client sends a command meanwhile.
+    client: Option<ClientId>,
 }
 
 impl ContactIter {
@@ -142,6 +147,7 @@ impl ContactIter {
         lastmod: 0,
         since: 0,
         vc: false,
+        client: None,
     };
 }
 
@@ -747,18 +753,33 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         }
     }
 
-    /// Streams the contact dump while the link has room (`continueContactIteration`).
+    /// Streams the contact dump while the client that asked for it has room
+    /// (`continueContactIteration`).
+    ///
+    /// Each dump frame goes straight to the link with the reply target pinned to that client,
+    /// and the target the commands left is put back afterwards, so a command from another client
+    /// in between neither gets the dump nor loses its own replies. A frame the link refuses is
+    /// built again next time (the position does not advance).
     fn continue_iteration(&mut self, link: &mut dyn CompanionLink) {
+        if !self.iter.active {
+            return;
+        }
+        // Replies to the last command go first, to the client that sent it.
+        self.flush(link);
+        if !self.h().out.is_empty() {
+            return;
+        }
+        let commands_client = link.reply_target();
+        link.set_reply_target(self.iter.client);
+        self.stream_contacts(link);
+        link.set_reply_target(commands_client);
+    }
+
+    fn stream_contacts(&mut self, link: &mut dyn CompanionLink) {
         use handler::contact_frame;
         use meshcore::advert::ADV_TYPE_NONE;
         use meshcore::companion::{ContactFrame, EndOfContacts, RESP_CODE_CONTACT};
         while self.iter.active && link.is_connected() && !link.is_write_busy() {
-            if !self.h().out.is_empty() {
-                self.flush(link);
-                if !self.h().out.is_empty() {
-                    return;
-                }
-            }
             let it = self.iter;
             if it.idx < it.num {
                 let frame = self
@@ -775,7 +796,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                     }
                     let mut buf = [0u8; ContactFrame::LEN];
                     let n = f.encode(&mut buf).unwrap_or(0);
-                    if !self.h().reply(&buf[..n]) {
+                    if link.try_send(&buf[..n]).is_err() {
                         return;
                     }
                 }
@@ -790,7 +811,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                     let f = contact_frame(RESP_CODE_CONTACT, &self.vc.contact(self.prefs()));
                     let mut buf = [0u8; ContactFrame::LEN];
                     let n = f.encode(&mut buf).unwrap_or(0);
-                    if !self.h().reply(&buf[..n]) {
+                    if link.try_send(&buf[..n]).is_err() {
                         return;
                     }
                 }
@@ -802,13 +823,12 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 }
                 .encode(&mut buf)
                 .unwrap_or(0);
-                if !self.h().reply(&buf[..n]) {
+                if link.try_send(&buf[..n]).is_err() {
                     return;
                 }
                 self.iter.active = false;
                 self.h().iter_active = false;
             }
-            self.flush(link);
         }
     }
 
@@ -1670,8 +1690,13 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
                 break;
             };
             self.rx_untrusted = trust == LinkTrust::Untrusted;
+            let dumping = self.iter.active;
             if !f.is_empty() && !self.handle_frame(&f, sys, &mut fx) {
                 self.h().err(meshcore::companion::ERR_CODE_UNSUPPORTED_CMD);
+            }
+            if self.iter.active && !dumping {
+                // This command started the contact dump: it streams to this client.
+                self.iter.client = sys.link.reply_target();
             }
             self.rx_untrusted = false;
             f.zeroize();

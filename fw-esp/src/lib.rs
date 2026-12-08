@@ -328,11 +328,11 @@ pub static BLE: BleShared = BleShared::new();
 pub static TCP: em_app::link::TcpShared = em_app::link::TcpShared::new();
 
 /// The companion's links: USB and BLE, plus the TCP port with feature `companion-wifi`. Every
-/// reply goes to every connected link.
+/// reply goes to the app that asked, with copies to the others where they fit ([`MultiLink`]).
 #[cfg(not(feature = "companion-wifi"))]
 pub type CompanionLinkT = MultiLink<UsbLink, BleLink>;
 /// The companion's links: USB and BLE, plus the TCP port with feature `companion-wifi`. Every
-/// reply goes to every connected link.
+/// reply goes to the app that asked, with copies to the others where they fit ([`MultiLink`]).
 #[cfg(feature = "companion-wifi")]
 pub type CompanionLinkT = MultiLink<MultiLink<UsbLink, BleLink>, em_app::link::TcpLink>;
 

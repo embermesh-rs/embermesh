@@ -348,6 +348,29 @@ Worth knowing, the same as in ZephCore:
   never come before the power-off, with the v-contact hidden by the app it is queued without a
   prompt, and if the app disconnects during the grace it is not fetched.
 
+## Companion links
+
+A companion serves the app over USB and Bluetooth (and WiFi TCP on the XIAO ESP32-S3) at the same
+time. As ZephCore 1.19.0, a reply (codes below 0x80) goes to the app whose command it answers, in
+order, waiting while that app's link is full; every other connected app gets a copy only if its
+link has room at that moment, so an app that stops reading (a program holding the USB port open)
+holds up nobody. Copies are whole frames, but an app that is short of room can miss some frames
+of a multi-frame reply, as in ZephCore. Pushes (0x80 and up: new messages, `MSG_WAITING`, adverts)
+go to every connected app. What differs from ZephCore:
+
+- **The contact dump stays with the app that asked.** A command from another app while the dump
+  streams is answered to that app, and the dump goes on to the app that asked for it, paced by that
+  app's link. In ZephCore the rest of the dump follows the last command, to the other app.
+- **A push no app can take waits.** ZephCore drops a push for every app whose link is full. EmberMesh
+  sends it to every app with room, and waits only while no connected app has room, so a lone app
+  loses no push. An app that is short of room while another takes the push misses it, as in
+  ZephCore.
+- **A reply whose app left goes out as a push.** When the asking app disconnects mid-reply, the rest
+  goes to the apps that have room, and waits while none has (ZephCore drops what does not fit).
+- **A secret reply goes to the asking app only.** The private key export, `get prv.key` and
+  `get wifi.pwd` are never copied to another app (ZephCore copies every reply), and never go to a
+  TCP client (see [Companion WiFi](#companion-wifi)). If the asking app left, the reply is dropped.
+
 ## Companion WiFi
 
 The XIAO ESP32-S3 companion serves the app over WiFi TCP on port 5000, with upstream's framing, at
@@ -363,8 +386,8 @@ What differs from ZephCore:
   instead of the password. Over Bluetooth, and on the USB console, it replies the password as in
   ZephCore. `set wifi.pwd` and the other `wifi.*` commands work over TCP.
 - **Secret replies never go to TCP.** The private key export, `get prv.key` and `get wifi.pwd`
-  answered over Bluetooth or USB go to Bluetooth and USB only, not to a TCP client connected at the
-  same time (ZephCore and upstream send every reply to every link). With the TCP port in the image,
+  answered over Bluetooth or USB go only to the app that asked, never as a copy to another app
+  (see [Companion links](#companion-links)), and never to a TCP client. With the TCP port in the image,
   a v-contact CLI command whose reply would carry the key or the WiFi password replies
   `Err - not available over WiFi`, because the reply becomes a message any app can sync.
 - **No signing, PIN change or PIN read over TCP.** `CMD_SIGN_START`, `CMD_SIGN_DATA`,

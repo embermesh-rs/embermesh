@@ -1,0 +1,252 @@
+//! Companion over a link with two apps (a fan-out such as USB plus Bluetooth): the contact dump
+//! streams to the app that asked for it, while another app's commands are answered to that app.
+//!
+//! The link here models only the reply target of `em-app`'s `MultiLink` (a reply goes to the
+//! target, a push to every app); its copies to the other app are tested in `em-app`.
+
+use std::boxed::Box;
+use std::collections::VecDeque;
+use std::vec::Vec;
+
+use meshcore::companion::*;
+use meshcore::identity::LocalIdentity;
+use meshcore::rng::{CryptoRng, Rng};
+
+use super::*;
+use crate::cli::CliCaps;
+use crate::link::{ClientId, Frame, LinkBusy, LinkEvent};
+use crate::prefs::BuildDefaults;
+use crate::storage::ram::{RamStorage, block_on};
+use crate::testkit::{ManualRtc, QueueRadio, Rig, XorShiftRng};
+
+type Comp = CompanionRole<QueueRadio<32>, 24, 4>;
+type Store = RamStorage<12, 6144>;
+
+struct TestCrypto(XorShiftRng);
+impl Rng for TestCrypto {
+    fn fill_bytes(&mut self, d: &mut [u8]) {
+        self.0.fill_bytes(d);
+    }
+}
+impl CryptoRng for TestCrypto {}
+
+/// One app: what it sent, what it got, and how many more frames its transport takes.
+#[derive(Default)]
+struct App {
+    rx: VecDeque<Frame>,
+    got: Vec<Vec<u8>>,
+    room: usize,
+}
+
+/// Two apps behind one link, routed by the reply target.
+#[derive(Default)]
+struct TwoApps {
+    apps: [App; 2],
+    target: Option<usize>,
+    events: VecDeque<LinkEvent>,
+}
+
+impl TwoApps {
+    fn take(&mut self, i: usize, frame: &[u8]) -> Result<(), LinkBusy> {
+        let app = &mut self.apps[i];
+        if app.room == 0 {
+            return Err(LinkBusy);
+        }
+        app.room -= 1;
+        app.got.push(frame.to_vec());
+        Ok(())
+    }
+}
+
+impl CompanionLink for TwoApps {
+    fn is_connected(&self) -> bool {
+        true
+    }
+    fn is_write_busy(&self) -> bool {
+        match self.target {
+            Some(i) => self.apps[i].room == 0,
+            None => self.apps.iter().all(|a| a.room == 0),
+        }
+    }
+    fn try_send(&mut self, frame: &[u8]) -> Result<(), LinkBusy> {
+        match self.target {
+            Some(i) if frame.first().is_some_and(|&c| c < 0x80) => self.take(i, frame),
+            _ => {
+                let a = self.take(0, frame);
+                let b = self.take(1, frame);
+                a.or(b)
+            }
+        }
+    }
+    fn reply_target(&self) -> Option<ClientId> {
+        self.target.map(|i| ClientId::default().via(i == 1))
+    }
+    fn set_reply_target(&mut self, to: Option<ClientId>) {
+        self.target = to.map(|c| usize::from(c.split().0));
+    }
+    fn try_recv(&mut self) -> Option<Frame> {
+        let (i, f) = (0..2).find_map(|i| self.apps[i].rx.pop_front().map(|f| (i, f)))?;
+        self.target = Some(i);
+        Some(f)
+    }
+    fn take_event(&mut self) -> Option<LinkEvent> {
+        self.events.pop_front()
+    }
+}
+
+struct Node {
+    role: Box<Comp>,
+    rig: Rig,
+    link: TwoApps,
+    t: u32,
+}
+
+impl Node {
+    fn new() -> Box<Self> {
+        let b = BuildDefaults::default();
+        let mut prefs = NodePrefs::companion(&b);
+        prefs.v_contact_enabled = 0;
+        let mut store = Store::new();
+        block_on(crate::datastore::CompanionStore::new(&mut store, b).save_prefs(&prefs))
+            .expect("seed prefs");
+        let cfg = BootCfg {
+            firmware_version: "v1.19.0-zephcore",
+            build_date: "7 Dec 2026",
+            manufacturer: "test",
+            build: b,
+            cli_caps: CliCaps::repeater(),
+            build_epoch: 0,
+            adv_blob_slots: 20,
+        };
+        let mut rig = Rig::new();
+        rig.rtc = ManualRtc(1_700_000_000);
+        rig.rng = XorShiftRng(9);
+        let mut link = TwoApps::default();
+        let mut role = Box::new(Comp::blank(QueueRadio::new()));
+        {
+            let mut sys = rig.sys();
+            sys.link = &mut link;
+            block_on(role.boot_in_place(
+                &mut store,
+                &cfg,
+                &mut sys,
+                &mut TestCrypto(XorShiftRng(9 ^ 0x5555)),
+            ))
+            .expect("boot");
+        }
+        link.apps[0].room = usize::MAX;
+        link.apps[1].room = usize::MAX;
+        link.events.push_back(LinkEvent::Connected);
+        let mut n = Box::new(Self {
+            role,
+            rig,
+            link,
+            t: 0,
+        });
+        n.step();
+        n
+    }
+
+    fn step(&mut self) {
+        self.rig.clock.set(self.t);
+        for ev in [MeshEvent::LINK_RX, MeshEvent::TIMER] {
+            let mut sys = self.rig.sys();
+            sys.link = &mut self.link;
+            self.role.on_event(ev, &mut sys);
+        }
+    }
+
+    /// App `i` sends `frame`; one step.
+    fn send(&mut self, i: usize, frame: &[u8]) {
+        let f = Frame::from_slice(frame).expect("frame fits");
+        self.link.apps[i].rx.push_back(f);
+        self.step();
+    }
+
+    fn take_got(&mut self, i: usize) -> Vec<Vec<u8>> {
+        core::mem::take(&mut self.link.apps[i].got)
+    }
+}
+
+fn add_contact(seed: u64) -> Vec<u8> {
+    let key = LocalIdentity::generate(&mut TestCrypto(XorShiftRng(seed)))
+        .identity()
+        .pub_key;
+    let mut f = std::vec![CMD_ADD_UPDATE_CONTACT];
+    f.extend_from_slice(&key);
+    f.extend_from_slice(&[1, 0, 0xFF]);
+    f.extend_from_slice(&[0; 64]);
+    f.extend_from_slice(&[b'c'; 32]);
+    f.extend_from_slice(&5u32.to_le_bytes());
+    f
+}
+
+fn codes(frames: &[Vec<u8>]) -> Vec<u8> {
+    frames.iter().map(|f| f[0]).collect()
+}
+
+#[test]
+fn the_contact_dump_streams_to_the_app_that_asked_while_another_app_is_answered() {
+    let mut n = Node::new();
+    for i in 0..6 {
+        n.send(0, &add_contact(700 + i));
+    }
+    assert_eq!(n.take_got(0), std::vec![std::vec![RESP_CODE_OK]; 6]);
+
+    // App 0 asks for the dump but its transport takes only 3 frames for now.
+    n.link.apps[0].room = 3;
+    n.send(0, &[CMD_GET_CONTACTS]);
+    assert_eq!(
+        codes(&n.take_got(0)),
+        [
+            RESP_CODE_CONTACTS_START,
+            RESP_CODE_CONTACT,
+            RESP_CODE_CONTACT
+        ]
+    );
+    assert!(n.role.iter.active);
+
+    // App 1 sends a command mid-dump: its reply goes to it, and no dump frame does.
+    n.send(1, &[CMD_DEVICE_QUERY, 3]);
+    let got1 = n.take_got(1);
+    assert_eq!(codes(&got1), [RESP_CODE_DEVICE_INFO]);
+    // The commands' target is back after the dump's turn.
+    assert_eq!(n.link.target, Some(1));
+
+    // App 0 reads again: the rest of the dump reaches it, in order, and only it.
+    n.link.apps[0].room = usize::MAX;
+    for _ in 0..3 {
+        n.t += LINK_RETRY_MS;
+        n.step();
+    }
+    let rest = n.take_got(0);
+    assert_eq!(codes(&rest[..4]), [RESP_CODE_CONTACT; 4]);
+    assert_eq!(rest.last().map(|f| f[0]), Some(RESP_CODE_END_OF_CONTACTS));
+    assert_eq!(rest.len(), 5);
+    assert!(!n.role.iter.active);
+    assert!(
+        n.take_got(1)
+            .iter()
+            .all(|f| f[0] != RESP_CODE_CONTACT && f[0] != RESP_CODE_END_OF_CONTACTS)
+    );
+    assert_eq!(n.link.target, Some(1));
+}
+
+#[test]
+fn a_stalled_dump_app_does_not_hold_up_another_apps_commands() {
+    let mut n = Node::new();
+    for i in 0..3 {
+        n.send(0, &add_contact(800 + i));
+    }
+    n.take_got(0);
+    n.link.apps[0].room = 1;
+    n.send(0, &[CMD_GET_CONTACTS]);
+    assert_eq!(codes(&n.take_got(0)), [RESP_CODE_CONTACTS_START]);
+    // App 0 never reads again; app 1 is answered every time.
+    for _ in 0..3 {
+        n.send(1, &[CMD_DEVICE_QUERY, 3]);
+        assert_eq!(codes(&n.take_got(1)), [RESP_CODE_DEVICE_INFO]);
+    }
+    assert!(n.role.iter.active);
+    assert!(n.take_got(0).is_empty());
+}
