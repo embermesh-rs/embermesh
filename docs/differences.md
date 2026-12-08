@@ -17,8 +17,10 @@ listed here.
 2. **Empty admin passwords are refused**, as in ZephCore 1.18.3 (`Error: empty admin password`);
    EmberMesh also refuses one of only spaces. MeshCore and ZephCore before 1.18.3 accept them,
    which gives admin to anyone. Set a real password on every repeater, room server and sensor.
-3. **Remote CLI with timestamp 0 is remote.** In ZephCore and MeshCore it counts as local and can
-   run `get prv.key` and `get acl`.
+3. **Remote CLI with timestamp 0 is remote.** Only the USB console (and the companion app's own CLI
+   command) is local. In ZephCore and MeshCore a remote command with timestamp 0 cannot run the
+   local-only commands either, but only by accident of the replay check (see
+   [Misconceptions](#misconceptions)); EmberMesh refuses them by design.
 4. **BLE bonds are not carried over from ZephCore.** Re-pair your phone after the upgrade. A
    factory reset erases bonds too.
 5. **BLE pairing is LESC only.** Hosts that cannot do LESC will not pair.
@@ -50,7 +52,7 @@ illegal where you are, so it listens but does not transmit.
 | Behaviour | ZephCore | EmberMesh |
 |---|---|---|
 | Empty admin password | Refused since 1.18.3 (`Error: empty admin password`) | Refused with the same reply, and a password of only spaces too; the default password prints a boot warning |
-| Remote CLI with timestamp 0 | Runs as local | Runs as remote |
+| Remote CLI with timestamp 0 | Never reaches the command handler on a repeater, room server or sensor (replay check; see [Misconceptions](#misconceptions)) | Runs as remote: the local-only commands answer as to any remote admin |
 | Remote CLI replay (same or older timestamp, per contact) | Not checked | Refused |
 | Admin traffic when the client's clock is over 1 h behind the node | Accepted | Refused until the clock syncs (repeater, room server, sensor) |
 | Replay after a reboot | Marks restart at the boot clock less 10 s | Last-seen times persist: the login and CLI mark in `repeater/acl_ts` (unchanged, so an older EmberMesh still reads it), and the request mark, the blank re-login mark, each client's recent replies and the reply guard in `repeater/acl_mk` (format `EMM2`; the earlier `EMM1` is still read, and an image that knows only `EMM1` ignores the file). Without `acl_mk` the request mark starts at the login mark. The marks of read-only shared logins (RAM-only entries) and of evicted non-guest entries are in `repeater/acl_sh` (format `EMS1`, at most 40 keys, present only while there is one, written at the same 10-minute flush), so a recorded read-only login and the requests after it are refused after a reboot too; guest marks are not kept. A reply that would change state if sent back (`password now: ...`, see below) is written at once, not at the 10-minute flush |
@@ -841,6 +843,29 @@ image you download answers as before; nothing below exists in it. Usage:
 - **Commands.** `get crypto`, `get/set crypto <contact>`, `get/set crypto.ch <channel>`,
   `set crypto ... clear`, `set crypto reset`, on the console and in the app's CLI, never from a
   remote contact.
+
+## Misconceptions
+
+Claims about ZephCore and MeshCore that look true from reading one function and are not.
+
+- **"A remote admin can read the private key by sending `get prv.key` with timestamp 0."** Not on
+  MeshCore 1.19.0 or ZephCore 1.19.0. `get prv.key`, `erase`, `log`, `stats-*` and `set freq` run
+  only when the sender timestamp is 0 (`CommonCLI.cpp`), but a remote command only reaches
+  `handleCommand` through the repeater's or room server's text handler, which first needs
+  `sender_timestamp >= last_timestamp` and then skips the command when the two are equal
+  (`is_retry`; MeshCore `examples/simple_repeater/MyMesh.cpp` lines 842-874 and
+  `examples/simple_room_server/MyMesh.cpp` lines 457-481, ZephCore `app/RepeaterMesh.cpp` lines
+  969-1000). A timestamp of 0 is therefore either older than the client's mark (refused) or equal
+  to a mark of 0 (a retry, answered with nothing). The mark is never below 0, and a login, which a
+  client needs before it is an admin, needs a timestamp above the mark, so the mark of a client
+  that has logged in this boot is above 0. On MeshCore the mark is RAM only and is 0 for every
+  client after a reboot, and a timestamp of 0 is then a retry. ZephCore 1.19.0 starts every mark at
+  the boot clock less 10 s, so a timestamp of 0 is refused outright. The sensor accepts only a
+  strictly newer timestamp. `set prv.key <hex>` has no timestamp gate and runs remotely on all
+  three firmwares. A companion has no replay check on remote CLI, but its remote command set does
+  not include `get prv.key`, `erase`, `log` or `stats-*`. EmberMesh does not rely on this: it runs
+  every remote command as remote (with a timestamp of at least 1), so the local-only commands are
+  refused to a remote sender even if the replay check let a timestamp of 0 through.
 
 ## Not available
 
