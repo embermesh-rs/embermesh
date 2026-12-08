@@ -745,7 +745,26 @@ where
 
     async fn install_retention_list(&mut self) -> Res<(), SPI::Error> {
         self.retain_register(REG_RX_GAIN).await?;
-        self.retain_register(REG_TX_MODULATION).await
+        self.retain_register(REG_TX_MODULATION).await?;
+        if self.expected == LoraChipKind::Sx1262 {
+            // Kept across warm sleep like the gain, then set again: the retention list
+            // restores it on wake, but a fresh chip or a calibration leaves it clear.
+            self.retain_register(REG_RX_STRONG_SIGNAL).await?;
+            self.apply_rx_strong_signal_fix().await?;
+        }
+        Ok(())
+    }
+
+    /// SX1262 receive fix for strong nearby signals: set bit 0 of the undocumented register
+    /// 0x08B5, other bits untouched (ZephCore 1.19.0, upstream MeshCore `SX126X_REGISTER_PATCH`).
+    /// Applied with the retention list at init and after the AGC reset's calibration, and at
+    /// the end of `configure`, while awake and before the warm sleep.
+    async fn apply_rx_strong_signal_fix(&mut self) -> Res<(), SPI::Error> {
+        if self.expected != LoraChipKind::Sx1262 {
+            return Ok(());
+        }
+        self.update_register(REG_RX_STRONG_SIGNAL, 0, RX_STRONG_SIGNAL_FIX)
+            .await
     }
 
     async fn apply_agc_band_cal(&mut self, freq_hz: u32) -> Res<(), SPI::Error> {
@@ -1038,6 +1057,7 @@ where
         self.update_register(REG_IQ_POLARITY, 0, 0x04).await?;
         self.apply_pa(info.kind, cfg.tx_power_dbm).await?;
         self.write_rx_gain().await?;
+        self.apply_rx_strong_signal_fix().await?;
         self.cfg = Some(*cfg);
         Ok(())
     }
