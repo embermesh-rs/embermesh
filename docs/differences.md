@@ -5,7 +5,7 @@ protocol, files and CLI replies. This page is the short list of what you can obs
 different. The full table, with a row for every difference and every hardening change, is
 kept by the maintainers.
 
-This page is for EmberMesh 1.19.0.1: based on MeshCore 1.19.0, and compared with ZephCore 1.18.3.
+This page is for EmberMesh 1.19.0.1: based on MeshCore 1.19.0, and compared with ZephCore 1.19.0 (its conformance oracle) and, where a row says so, 1.18.3.
 Where the two disagree, the rows below say which one EmberMesh follows.
 
 Many differences only reject malformed or hostile input that honest nodes never send. They are not
@@ -139,8 +139,9 @@ protocol. It applies to the nRF52840, nRF54L15 and ESP32-S3 companions.
 - **Old prefs files** (`new_prefs`, `repeater/prefs`) are read only if `prefs.json` is unusable.
 - **`ro_pass` (the read-only password, MeshCore 1.19) is written to `prefs.json` only when it is
   set**, right after `guest`. MeshCore 1.19 always writes it (`ro_pass:""` when empty); a node
-  without one keeps ZephCore's bytes. ZephCore ignores the key, and an absent key reads as no
-  read-only password.
+  without one keeps the bytes of ZephCore 1.18.3, which ignored the key. ZephCore 1.19.0 writes it
+  as MeshCore does, so `p3_prefs` and `p3_cli` drop an empty `ro_pass:""` from the oracle text
+  before comparing (nothing else is normalized). An absent key reads as no read-only password.
 
 ## CLI
 
@@ -835,6 +836,21 @@ you move a node.
 | AB Labs XIAO LR2021 carrier | The board reports `AB Labs LLC Xiao-nrf54 LR2021` (the BLE model string is the same, ZephCore's differs). Transmit power is capped at 17 dBm (ZephCore's PA limit; `set tx` above it is clamped). No I2C. The radio interrupt reaches the chip through a hand wire from D8 to D0. The LED stays active low, as on the XIAO nRF54L15 (ZephCore's devicetree says active high). Flashed only with `cargo xtask ... xiao54lr --serial <probe>` |
 | Boards beyond XIAO nRF52840, Heltec T1, RAK3401 1 W, LilyGo T-Echo, RAK4631 (development and test only), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3 and RAK3112 | Not supported |
 | Native Linux target | Out of scope |
+
+## Not yet ported from ZephCore 1.19.0
+
+EmberMesh 1.19.0.1 takes these ZephCore 1.19.0 changes: flooded ACK and PATH packets sent at priority 0
+on a re-flood, the TRACE visit cap above 4, the companion flood timeout of 500 ms plus 24 times the
+airtime, a room server that refuses a request at the same timestamp as the last one, the SX1262
+register 0x08B5 fix, and companion replies routed to the app that asked. These ZephCore 1.19.0 changes
+are planned and not ported. The conformance transcripts do not exercise them, so no allow-list entry
+covers them yet; one is added with the port if a transcript starts to differ.
+
+| ZephCore 1.19.0 | EmberMesh |
+|---|---|
+| Route hold (`RouteHold.h`): a companion keeps an ACKed route for the 8 most recently messaged contacts when a later reply brings another route; let go after two unacknowledged direct messages, a path reset, or a contact that missed our ACK | Every new route replaces the last one |
+| Flood the ACK for a repeated direct message (`TextRepeats`): when the sender repeats a DM because our ACK was lost, the companion floods the ACK once per message instead of using the route that lost it | The ACK goes back the way the message came, as in 1.18.3 |
+| GDFU `start ota` (nRF52 with the GDFU bootloader replies `OK: 0x<target id>` and reboots into its radio update mode) | `start ota` is the Adafruit BLE OTA DFU reply only |
 
 ## Not yet ported from ZephCore 1.18.3
 

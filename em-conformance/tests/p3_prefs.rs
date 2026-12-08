@@ -29,6 +29,21 @@ const ALLOW: &[(&str, &str)] = &[
     ),
 ];
 
+/// `ro_pass:""` as ZephCore 1.19.0 / MeshCore 1.19 write it (always, right after `guest`).
+const RO_PASS_EMPTY: &str = "ro_pass:\"\",";
+
+/// The oracle text with an empty `ro_pass` removed when EmberMesh's text has no `ro_pass` key.
+/// Deliberate difference (docs/differences.md, Prefs file: `ro_pass` is written only when set, so a
+/// node without a read-only password keeps ZephCore 1.18's bytes). Nothing else is normalized: a
+/// non-empty `ro_pass`, or any other byte, still has to match.
+fn without_empty_ro_pass(oracle: &str, ours: &str) -> String {
+    if ours.contains("ro_pass:") {
+        oracle.to_string()
+    } else {
+        oracle.replacen(RO_PASS_EMPTY, "", 1)
+    }
+}
+
 /// Integer tokens of an input text.
 fn int_tokens(t: &str) -> Vec<i128> {
     t.split([',', '{', '}', ':'])
@@ -95,6 +110,11 @@ fn prefs_vectors() {
         let input = i.get("text").map(|t| unhex(t.as_str().unwrap()));
         let (ok, text) = run(role, input.as_deref());
         let want = unhex(e["text"].as_str().unwrap());
+        let want = if role == "companion" {
+            want
+        } else {
+            without_empty_ro_pass(&lossy(&want), &lossy(&text)).into_bytes()
+        };
         if let Some(lo) = e.get("load_ok")
             && lo.as_bool().unwrap() != ok
         {
@@ -146,6 +166,28 @@ fn prefs_vectors() {
 #[test]
 fn allow_list_rationales_hold() {
     let doc = load("prefs.json");
+    // The `ro_pass` normalization: ZephCore 1.19.0 writes `ro_pass:""` right after `guest` in
+    // the repeater and room defaults, EmberMesh (nothing set) writes no such key.
+    for id in ["prefs/default/repeater", "prefs/default/room"] {
+        let c = doc["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .unwrap();
+        let out = String::from_utf8(unhex(c["expect"]["text"].as_str().unwrap())).unwrap();
+        assert!(
+            out.contains(",guest:\"\",ro_pass:\"\",owner:"),
+            "{id}: oracle ro_pass"
+        );
+        let (_, ours) = run(id.rsplit('/').next().unwrap(), None);
+        let ours = String::from_utf8(ours).unwrap();
+        assert!(
+            !ours.contains("ro_pass"),
+            "{id}: EmberMesh omits an empty ro_pass"
+        );
+        assert_eq!(without_empty_ro_pass(&out, &ours), ours, "{id}");
+    }
     for (id, _) in ALLOW {
         let c = doc["cases"]
             .as_array()
