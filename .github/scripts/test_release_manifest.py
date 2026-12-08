@@ -129,7 +129,7 @@ class Table(unittest.TestCase):
 
     def test_no_dev_or_unreleased_images(self):
         for p, *_ in rm.table():
-            for bad in ("rak3112", "rak4631", "_bridge_", "_maint", "-dev", "selftest"):
+            for bad in ("rak3112", "rak4631", "heltec_t096", "_bridge_", "_maint", "-dev", "selftest"):
                 self.assertNotIn(bad, p)
 
 

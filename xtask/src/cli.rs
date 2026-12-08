@@ -32,14 +32,14 @@ usage: cargo xtask <command>
 
 boards: xiao-nrf52840 (xiao), heltec-t1 (t1), rak3401-1w (rak), lilygo-techo (techo),
         xiao-nrf54l15 (xiao54), ablabs-xiao-nrf54l15-lr2021 (xiao54lr), xiao-esp32s3 (xiaos3),
-        rak3112, rak4631
+        rak3112, rak4631, heltec-t096 (t096)
 roles:  companion repeater room-server repeater-uplink room-server-uplink repeater-bridge-rs232
         repeater-bridge-espnow sensor kiss observer maint wipe bringup p256-selftest
 (room-uplink is a short name of room-server-uplink)
 
 build writes fw-nrf/out/<bin>.{elf,bin,uf2} (nRF52840) or <bin>.{elf,hex} (nRF54L15), and
 fw-esp/out/<bin>.{elf,bin} and <bin>-merged.bin (ESP32-S3; needs the Espressif toolchain, see
-docs/building.md). The RAK3112, rak4631 and xiao54lr images are for development and test, not released.
+docs/building.md). The RAK3112, rak4631, t096 and xiao54lr images are for development and test, not released.
 ESP32-S3 companion, repeater, room-server, their -uplink images and observer builds also write fw-esp/out/<bin>.ota,
 an unsigned OTA package. EM_OTA_PUBKEY (64 hex digits) builds the OTA public key into the
 ESP32-S3 images (a release build); unset, they are dev builds that accept unsigned packages.
@@ -769,7 +769,12 @@ fn parse_foreign(
             }
             crate::backup::require_probe_serial(board, Some(&serial)).map_err(|e| e.to_string())?;
         }
-        Board::Xiao | Board::HeltecT1 | Board::Rak3401 | Board::Rak4631 | Board::Techo => {
+        Board::Xiao
+        | Board::HeltecT1
+        | Board::HeltecT096
+        | Board::Rak3401
+        | Board::Rak4631
+        | Board::Techo => {
             if !valid_serial(&serial) {
                 return Err(format!("--serial `{serial}` is not a board serial"));
             }

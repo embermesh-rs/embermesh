@@ -113,7 +113,7 @@ async fn lr2021_checks(chip: &mut BoardChip, spec: &BoardSpec) {
     }
     info!("LR2021 init: OK");
 
-    let cfg = default_modem(&spec.lora);
+    let cfg = default_modem(spec);
     if let Err(e) = chip.configure(&cfg).await {
         return report("LR2021 configure", &e);
     }

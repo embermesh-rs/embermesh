@@ -50,9 +50,9 @@ function keyPair(seedByte) {
 }
 
 // ---- boards ----
-test("boards: the nine boards with their windows and backup files", () => {
+test("boards: the ten boards with their windows and backup files", () => {
   const list = em.boards();
-  assert.equal(list.length, 9);
+  assert.equal(list.length, 10);
   const xiao = list.find((b) => b.name === "xiao-nrf52840");
   assert.equal(xiao.alias, "xiao");
   assert.equal(xiao.chip, "nRF52840");
@@ -79,6 +79,15 @@ test("boards: the nine boards with their windows and backup files", () => {
   assert.deepEqual(rak4631.app, rak3401.app);
   assert.deepEqual(rak4631.data, rak3401.data);
   assert.deepEqual(rak4631.backupFiles, rak3401.backupFiles);
+  // The Heltec T096 shares the T1's windows and backup files (same SoftDevice and layout).
+  const t096 = list.find((b) => b.name === "heltec-t096");
+  const t1 = list.find((b) => b.name === "heltec-t1");
+  assert.equal(t096.alias, "t096");
+  assert.equal(t096.chip, "nRF52840");
+  assert.deepEqual(t096.app, t1.app);
+  assert.deepEqual(t096.data, t1.data);
+  assert.equal(t096.ext, null);
+  assert.deepEqual(t096.backupFiles, t1.backupFiles);
   const s3 = list.find((b) => b.name === "xiao-esp32s3");
   assert.equal(s3.chip, "ESP32-S3");
   assert.equal(s3.backupFiles.find((f) => f.name === "full.bin").space, "esp-flash");

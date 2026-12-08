@@ -824,6 +824,7 @@ mod tests {
                 "heltec_t1_WIPE-identity-and-contacts.uf2",
                 "rak3401_1w_WIPE-identity-and-contacts.uf2",
                 "rak4631_WIPE-identity-and-contacts.uf2",
+                "heltec_t096_WIPE-identity-and-contacts.uf2",
                 "lilygo_techo_WIPE-identity-and-contacts.uf2",
             ]
         );

@@ -103,6 +103,9 @@ pub static SPEC: BoardSpec = BoardSpec {
         (1, 15, Level::Low),
         (0, 1, Level::Low),
     ],
+    // ZephCore's default TX power, under the carrier's 17 dBm cap (no
+    // `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` in `board.conf`).
+    default_tx_dbm: None,
     // irq-dio = <8>, rx-boosted, no rfswitch-* properties.
     lr2021: Some(Lr2021Config {
         irq_dio: 8,
@@ -145,6 +148,7 @@ impl BoardDef for AblabsXiaoNrf54l15Lr2021 {
             busy: p.P1_05.into(),
             dio1: p.P1_04.into(),
             rx_en: None,
+            tx_en: None,
         };
         let battery = BatteryHw {
             spec: SPEC.battery.expect("the XIAO measures its battery"),

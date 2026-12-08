@@ -11,6 +11,7 @@ EmberMesh without a cable, see [ota.md](ota.md).
 | RAK3401 + RAK13302 1 W | nRF52840 | UF2 drive (serial DFU if the factory app is still on) | [RAK3401](#rak3401-with-the-factory-app) |
 | LilyGo T-Echo | nRF52840 | UF2 drive | [nRF52840 boards](#nrf52840-boards-uf2) |
 | RAK4631 WisBlock core | nRF52840 | UF2 drive. Untested on hardware; development and test only, not released | [RAK4631](#rak4631-untested) |
+| Heltec Mesh Node T096 | nRF52840 | UF2 drive. Untested on hardware; development and test only, not released | [Heltec T096](#heltec-t096-untested) |
 | Seeed XIAO nRF54L15 | nRF54L15 | SWD with the tools in `fw-nrf/tools/` | [nRF54L15](#xiao-nrf54l15-swd) |
 | Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | `cargo xtask flash` over USB (`espflash`) | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
 | RAK3112 (the ESP32-S3 module on the RAK3312 core) | ESP32-S3 | `cargo xtask flash` over USB. Development and test only; not released | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
@@ -34,7 +35,7 @@ it), `docs/security.md` and `docs/maintaining.md` (for maintainers).
   `observer` (hears the mesh and publishes to MQTT over WiFi; see [observer.md](observer.md)),
   `repeater-uplink` and `room-server-uplink` (the repeater and room server with the MQTT broker
   uplink; the plain `repeater` and `room_server` have none). The
-  RAK3401 has only `companion` and `repeater`; the RAK4631 has the five node roles. The bridge repeaters `repeater-bridge-rs232` (XIAO
+  RAK3401 has only `companion` and `repeater`; the RAK4631 and the Heltec T096 have the five node roles. The bridge repeaters `repeater-bridge-rs232` (XIAO
   nRF52840, RAK3401, both ESP32-S3 boards) and `repeater-bridge-espnow` (ESP32-S3 boards) join two
   repeaters over a wire or ESP-NOW. They are released for the XIAO nRF52840, RAK3401 and XIAO
   ESP32-S3; the RAK3112 ones are dev and test only ([bridges.md](bridges.md)).
@@ -77,7 +78,9 @@ cargo xtask flash xiao repeater --serial <SERIAL>
 from USB, and several boards share one flash base, so an image for the wrong board would pass every
 check. The stock RAK bootloader reports the same identity on a RAK3401 and a RAK4631, so for those
 two the board name and `--serial` are the only guard: `rak` is the RAK3401, and the RAK4631 is
-`rak4631`. Without `--serial` it lists the attached serials and stops. The serial is the one in the
+`rak4631`. For the Heltec T1 (`t1`) and T096 (`t096`) a bootloader that names its board is
+checked (a T1 id is refused for the T096 and the other way round), but one that only says
+"Heltec" is accepted for both. Without `--serial` it lists the attached serials and stops. The serial is the one in the
 board's `/dev/serial/by-id/usb-EmberMesh_*_<SERIAL>-if00` name (or in its UF2 drive name,
 `/dev/disk/by-id/usb-Adafruit_nRF_UF2_<SERIAL>-0:0`, if it is already in the bootloader).
 
@@ -361,6 +364,35 @@ cargo xtask flash rak4631 sensor --serial <SERIAL>
   node has no button, and after `poweroff` only a reset or power cycle wakes it.
 - **Sensors.** RAK1901 and RAK1906 modules in the WisBlock sensor slots are found at boot; see
   [differences.md](differences.md#boards).
+
+## Heltec T096 (untested)
+
+No one has run the Heltec Mesh Node T096 images on hardware. They are for development and test:
+`cargo xtask build` makes them, and releases never include them. The board has the T1's
+bootloader layout (SoftDevice S140 6.1.1, app base `0x26000`). Flash one as any nRF52840 board,
+with its own board name:
+
+```sh
+cargo xtask build t096 companion
+cargo xtask flash t096 companion --serial <SERIAL>
+```
+
+- **Bootloader check.** No T096 bootloader has been seen yet. The tools refuse a bootloader that
+  names the T1 (`Heltec-T1`, `mesh-node-t1`) and accept one that names the T096 or only says
+  "Heltec", so check the board name and `--serial`. A T1 image on a T096 (or the other way round)
+  drives the wrong pins.
+- **Transmit power.** The KCT8103L front end adds about 13 dB to the radio's setting. A new node
+  starts at 9 dBm (about 22 dBm out); `set tx` stops at 22 dBm (about 28 dBm out, the board's
+  rated maximum). Test at low power first, and keep to your region's limit, which may be far
+  below the board's maximum.
+- **Check first on hardware:** the radio starts (TCXO 1.8 V), receive works (the front end's
+  LNA path: P1.09 low in receive), a low-power transmit reaches another node, the screen shows the
+  picture the right way round and not shifted (MADCTL 0xA8, offsets 0 and 24, from ZephCore's
+  untested devicetree), the battery reading, and the GPS.
+- **Button.** The one button pages forward (one tap) and back (two taps); three taps toggle the
+  LEDs. A power-off wakes on this button, as in ZephCore. On the T1 the bootloader reads that
+  button held at reset as "enter DFU"; if the T096's does too, a wake from power-off lands in BLE
+  OTA: press reset to leave it.
 
 ## Heltec T1 and T-Echo notes
 

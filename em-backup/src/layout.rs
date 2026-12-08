@@ -116,6 +116,8 @@ pub const T1_FILES: &[FileSpec] = &[
 pub const RAK_FILES: &[FileSpec] = T1_FILES;
 /// Files of the RAK4631 WisBlock core: the RAK3401's (S140 v6 base 0x26000, no external flash).
 pub const RAK4631_FILES: &[FileSpec] = RAK_FILES;
+/// Files of the Heltec Mesh Node T096: the T1's (S140 v6 base 0x26000, no external flash).
+pub const T096_FILES: &[FileSpec] = T1_FILES;
 /// Files of the LilyGo T-Echo.
 pub const TECHO_FILES: &[FileSpec] = &[
     spec("lfs.bin", Space::Flash, LFS52, LFS52_LEN),
@@ -139,7 +141,7 @@ pub const RAK3112_FILES: &[FileSpec] = &[
 ];
 
 /// Every board, in the order of `xtask`'s `Board::ALL`.
-pub static LAYOUTS: [Layout; 9] = [
+pub static LAYOUTS: [Layout; 10] = [
     Layout {
         board: "xiao-nrf52840",
         chip: NRF52840,
@@ -185,6 +187,11 @@ pub static LAYOUTS: [Layout; 9] = [
         chip: NRF52840,
         files: RAK4631_FILES,
     },
+    Layout {
+        board: "heltec-t096",
+        chip: NRF52840,
+        files: T096_FILES,
+    },
 ];
 
 /// The layout of the board called `name`, if there is one.
@@ -216,6 +223,13 @@ mod tests {
             layout("rak3401-1w").unwrap().files
         );
         assert!(layout("rak").is_none());
+        // The T096 has the T1's layout; its short alias is not a layout name.
+        assert_eq!(app_window("heltec-t096"), app_window("heltec-t1"));
+        assert_eq!(
+            layout("heltec-t096").unwrap().files,
+            layout("heltec-t1").unwrap().files
+        );
+        assert!(layout("t096").is_none());
     }
 
     #[test]
