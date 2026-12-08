@@ -134,6 +134,7 @@ fn read_into(
     source: &str,
 ) -> Result<PathBuf> {
     let full = read_twice(tool, l, dir.scratch())?;
+    check_label(l, &full, mac)?;
     for name in FILES {
         let data = cut(l, &full, name)?;
         dir.stage(name, data)?;
@@ -634,14 +635,15 @@ fn bin_prefix(board: Board) -> &'static str {
     match board {
         Board::XiaoEsp32s3 => "xiao_esp32s3",
         Board::Rak3112 => "rak3112",
+        Board::LilygoTdeck => "lilygo_tdeck",
         _ => "",
     }
 }
 
 /// Checks that `elf` is an ELF for the Xtensa and that it was built for `board`: its file name
-/// starts with the board's image prefix (`xiao_esp32s3_`, `rak3112_`; `bringup_esp` is for
-/// either). An image for the other board would pass every other check, since both have an
-/// ESP32-S3.
+/// starts with the board's image prefix (`xiao_esp32s3_`, `rak3112_`, `lilygo_tdeck_`;
+/// `bringup_esp` is for any). An image for another board would pass every other check, since
+/// all have an ESP32-S3.
 ///
 /// # Errors
 ///
@@ -717,6 +719,255 @@ fn otadata_window(l: &Layout, text: &str) -> Result<Option<(u32, u32)>> {
     Ok(found)
 }
 
+/// The project name the T-Deck images carry in their app descriptor (`fw-esp`'s `__firmware!`).
+/// The RAK3112 has the same partition table, so the table check cannot tell the two boards apart;
+/// this name can.
+pub const TDECK_PROJECT: &str = "lilygo-tdeck";
+/// The ESP-IDF app descriptor's magic word.
+const APP_DESC_MAGIC: u32 = 0xABCD_5432;
+/// Where the app descriptor sits in an app image: after the 24-byte image header and the first
+/// segment's 8-byte header.
+const APP_DESC_AT: usize = 0x20;
+/// Where the descriptor's 32-byte project name sits in the image (magic, secure version, two
+/// reserved words, the 32-byte version, then the name).
+const PROJECT_AT: usize = APP_DESC_AT + 0x30;
+/// How much of an app slot is read to see its descriptor.
+const APP_HEAD_LEN: u32 = (PROJECT_AT + 32) as u32;
+
+/// What an app slot holds, by its descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotApp {
+    /// No app descriptor (an empty or erased slot, or no ESP-IDF image).
+    None,
+    /// An app whose project name is not [`TDECK_PROJECT`] (every other EmberMesh image).
+    Other,
+    /// A T-Deck image.
+    Tdeck,
+}
+
+/// Reads the first bytes of an app slot (`head`, at least [`APP_HEAD_LEN`] long).
+pub fn slot_app(head: &[u8]) -> SlotApp {
+    let magic = head
+        .get(APP_DESC_AT..APP_DESC_AT + 4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    if magic != Some(APP_DESC_MAGIC) {
+        return SlotApp::None;
+    }
+    let Some(name) = head.get(PROJECT_AT..PROJECT_AT + 32) else {
+        return SlotApp::None;
+    };
+    let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
+    if &name[..end] == TDECK_PROJECT.as_bytes() {
+        SlotApp::Tdeck
+    } else {
+        SlotApp::Other
+    }
+}
+
+/// Whether `board` has the same partition table as another board, so that only the app's own
+/// descriptor tells which board a node of ours is (the RAK3112 and the LilyGo T-Deck).
+fn shares_table(board: Board) -> bool {
+    matches!(board, Board::Rak3112 | Board::LilygoTdeck)
+}
+
+/// One row of a binary ESP-IDF partition table: type, subtype, offset, size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TableRow {
+    kind: u8,
+    sub: u8,
+    addr: u32,
+    len: u32,
+}
+
+/// The rows of the binary partition table `table`, up to the first entry without the magic.
+fn table_rows(table: &[u8]) -> Vec<TableRow> {
+    table
+        .as_chunks::<ENTRY_LEN>()
+        .0
+        .iter()
+        .take_while(|e| e[..2] == ENTRY_MAGIC)
+        .map(|e| {
+            let word = |i: usize| u32::from_le_bytes([e[i], e[i + 1], e[i + 2], e[i + 3]]);
+            TableRow {
+                kind: e[2],
+                sub: e[3],
+                addr: word(4),
+                len: word(8),
+            }
+        })
+        .collect()
+}
+
+/// The `otadata` row (`data`, subtype `ota`) of `rows`.
+fn otadata_row(rows: &[TableRow]) -> Option<TableRow> {
+    rows.iter().copied().find(|r| r.kind == 1 && r.sub == 0)
+}
+
+/// The OTA app slots (`app`, subtypes `ota_0`, `ota_1`, ...) of `rows`, in slot order.
+fn ota_slots(rows: &[TableRow]) -> Vec<TableRow> {
+    let mut slots: Vec<TableRow> = rows
+        .iter()
+        .copied()
+        .filter(|r| r.kind == 0 && (0x10..0x20).contains(&r.sub))
+        .collect();
+    slots.sort_by_key(|r| r.sub);
+    slots
+}
+
+/// The CRC the ESP-IDF bootloader keeps over an `otadata` entry's sequence number: CRC-32
+/// (reflected, polynomial 0xEDB88320) with initial value 0 and the result inverted, as the ROM's
+/// `crc32_le(u32::MAX, ..)`.
+fn otadata_crc(seq: u32) -> u32 {
+    let mut crc = 0u32;
+    for b in seq.to_le_bytes() {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// The sequence number of the usable `otadata` entry with the highest one, or `None` if neither
+/// entry is usable (blank, a wrong CRC, or an image the bootloader marked invalid or aborted).
+/// The entries are 32 bytes at the start of each of the two 4 KiB sectors of `otadata`.
+pub fn otadata_seq(otadata: &[u8]) -> Option<u32> {
+    [0usize, 0x1000]
+        .into_iter()
+        .filter_map(|at| otadata.get(at..at + 32))
+        .filter_map(|e| {
+            let word = |i: usize| u32::from_le_bytes([e[i], e[i + 1], e[i + 2], e[i + 3]]);
+            let (seq, state, crc) = (word(0), word(24), word(28));
+            // ESP_OTA_IMG_INVALID (3) and ESP_OTA_IMG_ABORTED (4) are never booted.
+            let usable = seq != u32::MAX && !matches!(state, 3 | 4) && crc == otadata_crc(seq);
+            usable.then_some(seq)
+        })
+        .max()
+}
+
+/// The address of the app the bootloader starts, from the binary partition table `table` and
+/// the `otadata` bytes (`None` when the table has no `otadata`): the OTA slot the highest usable
+/// sequence number selects; with none, a `factory` app if there is one, else `ota_0`. `None` if
+/// the table has no app at all.
+fn active_app(table: &[u8], otadata: Option<&[u8]>) -> Option<u32> {
+    let rows = table_rows(table);
+    let slots = ota_slots(&rows);
+    if let (Some(seq), false) = (otadata.and_then(otadata_seq), slots.is_empty()) {
+        let i = (seq.wrapping_sub(1) as usize) % slots.len();
+        return Some(slots[i].addr);
+    }
+    rows.iter()
+        .find(|r| r.kind == 0 && r.sub == 0)
+        .or(slots.first())
+        .map(|r| r.addr)
+}
+
+/// The descriptor of the app a node starts: reads `otadata` (if the table has one) and the first
+/// bytes of the active slot. `SlotApp::None` if the table has no app.
+fn node_app(tool: &dyn EspTool, scratch: &Path, table: &[u8]) -> Result<SlotApp> {
+    let otadata = match otadata_row(&table_rows(table)) {
+        Some(r) => Some(read_window(tool, scratch, "otadata", r.addr, r.len)?),
+        None => None,
+    };
+    let Some(addr) = active_app(table, otadata.as_deref()) else {
+        return Ok(SlotApp::None);
+    };
+    let head = read_window(tool, scratch, "app", addr, APP_HEAD_LEN)?;
+    Ok(slot_app(&head))
+}
+
+/// The T-Deck's manufacturer string, which every T-Deck image carries (from before the board
+/// marker too) and a RAK3112 image does not.
+const TDECK_NAME_IN_IMAGE: &[u8] = b"LilyGo T-Deck";
+
+/// The board label check of a backup or a restore's safety backup on a board that shares its
+/// table: `full` is the node's whole flash, `l` the board it is read as. A node of ours whose
+/// active app says `lilygo-tdeck` is a T-Deck; an unmarked one is a T-Deck only if its app holds
+/// the T-Deck's manufacturer string (an image from before the marker). A foreign node (another
+/// table) is read as asked: nothing on it says which board it is.
+///
+/// # Errors
+///
+/// A T-Deck read as another board, or a node of ours that is not a T-Deck read as one.
+pub fn check_label(l: &Layout, full: &[u8], mac: &[u8; 6]) -> Result<()> {
+    if !shares_table(l.board) {
+        return Ok(());
+    }
+    let (ta, tl) = (TABLE_ADDR as usize, TABLE_LEN as usize);
+    let Some(table) = full.get(ta..ta + tl) else {
+        return Ok(());
+    };
+    if check_table(l, table) != TableVerdict::Ours {
+        return Ok(());
+    }
+    let otadata = otadata_row(&table_rows(table))
+        .and_then(|r| full.get(r.addr as usize..(r.addr + r.len) as usize));
+    let Some(addr) = active_app(table, otadata) else {
+        return Ok(());
+    };
+    let a = addr as usize;
+    let head = full.get(a..a + APP_HEAD_LEN as usize).unwrap_or(&[]);
+    let app = slot_app(head);
+    let slot_len = table_rows(table)
+        .iter()
+        .find(|r| r.addr == addr)
+        .map_or(0, |r| r.len as usize);
+    let image = full.get(a..(a + slot_len).min(full.len())).unwrap_or(&[]);
+    let names_tdeck = image
+        .windows(TDECK_NAME_IN_IMAGE.len())
+        .any(|w| w == TDECK_NAME_IN_IMAGE);
+    match (l.board == Board::LilygoTdeck, app) {
+        (false, SlotApp::Tdeck) => Err(Error::from(format!(
+            "the node {} runs a LilyGo T-Deck image (app descriptor `{TDECK_PROJECT}`): read it \
+             as `lilygo-tdeck`, not {}. Nothing was kept",
+            mac_colon(mac),
+            l.board
+        ))),
+        (true, SlotApp::Other) if !names_tdeck => Err(Error::from(format!(
+            "the node {} runs an EmberMesh image that is not a T-Deck's (no board marker, no \
+             T-Deck name in it; a RAK3112 has the same partition table): read it as its own \
+             board. Nothing was kept",
+            mac_colon(mac)
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// What the board gate says about flashing an image for `board` onto a node of ours whose active
+/// app is `node`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoardGate {
+    /// Nothing more to check.
+    Pass,
+    /// The node runs an image of ours that is not marked for this board: go on only with a
+    /// current backup of it, as for a foreign image.
+    NeedsBackup,
+}
+
+/// The board gate for an image for `board` onto a node of ours (the table check said so) whose
+/// active app is `node`. Only for boards that share their table ([`shares_table`]).
+///
+/// # Errors
+///
+/// A node with a T-Deck image gets an image for another board: refused, backup or not.
+pub fn board_gate(board: Board, node: SlotApp, mac: &[u8; 6]) -> Result<BoardGate> {
+    let node_tdeck = node == SlotApp::Tdeck;
+    match (board == Board::LilygoTdeck, node_tdeck) {
+        (false, true) => Err(Error::from(format!(
+            "the node {} runs a LilyGo T-Deck image (app descriptor `{TDECK_PROJECT}`): an image \
+             for {board} has another pin map and would drive the T-Deck's bus wrongly. Nothing \
+             was touched. Flash it with `cargo xtask flash lilygo-tdeck ...`",
+            mac_colon(mac)
+        ))),
+        (true, false) => Ok(BoardGate::NeedsBackup),
+        _ => Ok(BoardGate::Pass),
+    }
+}
+
 /// Blanks `otadata` (every byte 0xFF) after the image was flashed, so the bootloader starts
 /// `ota_0`, where `espflash` wrote the image, whatever slot the node ran last or whatever an old
 /// image left in `otadata`; then reads it back. The chip stays in its ROM loader.
@@ -771,10 +1022,32 @@ pub fn flash_with(
         };
         let table = read_window(tool, scratch.path(), "table", TABLE_ADDR, TABLE_LEN)?;
         let verdict = check_table(l, &table);
-        if !opts.erase_data && verdict == TableVerdict::Ours {
+        // Boards with one partition table between them: the app's descriptor says which board a
+        // node of ours is.
+        // Only the app the bootloader starts counts: a stale image in the other slot neither
+        // refuses nor passes the flash.
+        let mut gate = BoardGate::Pass;
+        if verdict == TableVerdict::Ours && shares_table(l.board) {
+            let app = node_app(tool, scratch.path(), &table)?;
+            gate = board_gate(l.board, app, mac)?;
+        }
+        let needs_backup = gate == BoardGate::NeedsBackup;
+        if !opts.erase_data && verdict == TableVerdict::Ours && !needs_backup {
             return Ok(false);
         }
         let Some(dir) = opts.backup else {
+            if needs_backup {
+                return Err(Error::from(format!(
+                    "the node {} runs an EmberMesh image that is not marked as a LilyGo T-Deck \
+                     image (a RAK3112's has the same partition table, as had T-Deck images built \
+                     before the marker): flashing a T-Deck image onto a RAK3112 would drive its \
+                     pins wrongly. Nothing was touched. If this is a T-Deck, back it up with \
+                     `cargo xtask backup {} --serial {} <dir>`, then flash again with --backup <dir>",
+                    mac_colon(mac),
+                    l.board,
+                    mac_colon(mac)
+                )));
+            }
             let TableVerdict::Foreign(why) = verdict else {
                 unreachable!("--erase-data has a backup")
             };
@@ -794,7 +1067,7 @@ pub fn flash_with(
             );
         }
         let v = check_backup_for(l, dir, mac)?;
-        if matches!(verdict, TableVerdict::Foreign(_)) {
+        if matches!(verdict, TableVerdict::Foreign(_)) || needs_backup {
             // The backup must be of the node as it is now, not of an earlier image.
             let (a, n) = (TABLE_ADDR as usize, TABLE_LEN as usize);
             if v.read(l, "full.bin")?.get(a..a + n) != Some(&table[..]) {
@@ -1292,7 +1565,7 @@ mod tests {
     use super::sim::{Call, SimEsp, noise};
     use super::*;
     use crate::backup::args;
-    use crate::backup::layout::{RAK3112, XIAO_S3};
+    use crate::backup::layout::{LILYGO_TDECK, RAK3112, XIAO_S3};
     use crate::backup::manifest::{board_text_from, make_manifest, verify_manifest};
     use crate::backup::safety::cleanup_under;
 
@@ -1837,6 +2110,19 @@ mod tests {
             let e = &mut t[i * ENTRY_LEN..(i + 1) * ENTRY_LEN];
             e.fill(0);
             e[..2].copy_from_slice(&ENTRY_MAGIC);
+            // The type and subtype the firmware's tables give each row.
+            let (ty, sub) = match *label {
+                "nvs" => (1, 2),
+                "otadata" => (1, 0),
+                "phy_init" => (1, 1),
+                "ota_0" => (0, 0x10),
+                "ota_1" => (0, 0x11),
+                "factory" => (0, 0),
+                "lfs" => (1, 0x83),
+                _ => (1, 6),
+            };
+            e[2] = ty;
+            e[3] = sub;
             e[4..8].copy_from_slice(&off.to_le_bytes());
             e[8..12].copy_from_slice(&size.to_le_bytes());
             e[12..12 + label.len()].copy_from_slice(label.as_bytes());
@@ -1848,7 +2134,7 @@ mod tests {
     fn our_table(l: &Layout) -> Vec<u8> {
         let (ba, bl) = window(l, "bond.bin").unwrap();
         let (la, ll) = window(l, "lfs.bin").unwrap();
-        let (s0, s1) = if l.board == Board::Rak3112 {
+        let (s0, s1) = if shares_table(l.board) {
             ((0x10000, 0x7C_6000), (0x7E_0000, 0x7B_C000))
         } else {
             ((0x10000, 0x1C_6000), (0x1E_0000, 0x1B_C000))
@@ -2281,6 +2567,323 @@ mod tests {
         );
         assert!(!calls.contains(&Call::EraseFlash));
         assert_eq!(calls.last(), Some(&Call::Reset));
+    }
+
+    /// The RAK3112's and the T-Deck's partition table (one file for both).
+    const SIXTEEN_MB_CSV: &str = include_str!("../../../../fw-esp/partitions/rak3112.csv");
+    /// Where that table puts `otadata`, `ota_0` and `ota_1`.
+    const OTADATA: usize = 0xD000;
+    const OTA0: usize = 0x1_0000;
+    const OTA1: usize = 0x7E_0000;
+
+    /// The first bytes of an app slot whose descriptor names `project`.
+    fn app_head(project: &str) -> Vec<u8> {
+        let mut h = vec![0u8; APP_HEAD_LEN as usize];
+        h[APP_DESC_AT..APP_DESC_AT + 4].copy_from_slice(&APP_DESC_MAGIC.to_le_bytes());
+        h[PROJECT_AT..PROJECT_AT + project.len()].copy_from_slice(project.as_bytes());
+        h
+    }
+
+    /// One 32-byte `otadata` entry: `seq`, state `state`, and a right or wrong CRC.
+    fn ota_entry(seq: u32, state: u32, good_crc: bool) -> [u8; 32] {
+        let mut e = [0xFFu8; 32];
+        e[..4].copy_from_slice(&seq.to_le_bytes());
+        e[24..28].copy_from_slice(&state.to_le_bytes());
+        let crc = otadata_crc(seq) ^ u32::from(!good_crc);
+        e[28..32].copy_from_slice(&crc.to_le_bytes());
+        e
+    }
+
+    /// `otadata` (two sectors) with `first` and `second` as its entries (`None`: blank).
+    fn otadata_of(first: Option<[u8; 32]>, second: Option<[u8; 32]>) -> Vec<u8> {
+        let mut d = vec![0xFFu8; 0x2000];
+        if let Some(e) = first {
+            d[..32].copy_from_slice(&e);
+        }
+        if let Some(e) = second {
+            d[0x1000..0x1020].copy_from_slice(&e);
+        }
+        d
+    }
+
+    /// A node of ours on a 16 MB board with layout `l`: `ota_0` holds an app named `ota0` and
+    /// `ota_1` one named `ota1` (or nothing), `otadata` is blank (so `ota_0` runs), and an ELF named
+    /// `elf` to flash with the 16 MB table.
+    fn rig16(
+        tag: &str,
+        l: &'static Layout,
+        elf: &str,
+        ota0: Option<&str>,
+        ota1: Option<&str>,
+    ) -> FlashRig {
+        let rig = Rig::new(tag, l, MAC);
+        {
+            let mut s = rig.sim.state();
+            let n = APP_HEAD_LEN as usize;
+            for (at, app) in [(OTA0, ota0), (OTA1, ota1)] {
+                match app {
+                    Some(p) => s.flash[at..at + n].copy_from_slice(&app_head(p)),
+                    None => s.flash[at..at + n].fill(0xFF),
+                }
+            }
+            s.flash[OTADATA..OTADATA + 0x2000].fill(0xFF);
+        }
+        let elf = rig.elf_in(elf);
+        let csv = rig.dir("t.csv");
+        fs::write(&csv, SIXTEEN_MB_CSV).unwrap();
+        FlashRig { rig, elf, csv }
+    }
+
+    impl FlashRig {
+        /// Makes `otadata` select slot `seq`'s (a valid entry with that sequence number).
+        fn select(&self, seq: u32) {
+            let d = otadata_of(Some(ota_entry(seq, 2, true)), None);
+            self.rig.sim.state().flash[OTADATA..OTADATA + 0x2000].copy_from_slice(&d);
+        }
+
+        /// Writes the T-Deck's manufacturer string into `ota_0`'s image (as every T-Deck image,
+        /// from before the board marker too, carries it).
+        fn name_tdeck_in_ota0(&self) {
+            let at = OTA0 + 0x1000;
+            self.rig.sim.state().flash[at..at + TDECK_NAME_IN_IMAGE.len()]
+                .copy_from_slice(TDECK_NAME_IN_IMAGE);
+        }
+    }
+
+    #[test]
+    fn slot_descriptors_are_read_by_magic_and_project_name() {
+        assert_eq!(slot_app(&app_head(TDECK_PROJECT)), SlotApp::Tdeck);
+        assert_eq!(slot_app(&app_head("fw-esp")), SlotApp::Other);
+        // A longer name that starts with the T-Deck's is another app.
+        assert_eq!(slot_app(&app_head("lilygo-tdeck2")), SlotApp::Other);
+        assert_eq!(slot_app(&[0xFF; APP_HEAD_LEN as usize]), SlotApp::None);
+        let mut h = app_head(TDECK_PROJECT);
+        h[APP_DESC_AT] ^= 1;
+        assert_eq!(slot_app(&h), SlotApp::None);
+        // Too short to hold the name.
+        assert_eq!(
+            slot_app(&app_head(TDECK_PROJECT)[..PROJECT_AT]),
+            SlotApp::None
+        );
+        assert!(shares_table(Board::Rak3112) && shares_table(Board::LilygoTdeck));
+        assert!(!shares_table(Board::XiaoEsp32s3));
+    }
+
+    #[test]
+    fn otadata_picks_the_highest_usable_sequence() {
+        // The CRC is the ROM's crc32_le(u32::MAX, ..) over the sequence number (as Python's
+        // zlib.crc32(data, 0xFFFFFFFF)).
+        assert_eq!(otadata_crc(1), 0x4743_989A);
+        assert_eq!(otadata_crc(2), 0x55F6_3774);
+        assert_eq!(otadata_seq(&otadata_of(None, None)), None);
+        assert_eq!(
+            otadata_seq(&otadata_of(Some(ota_entry(1, 2, true)), None)),
+            Some(1)
+        );
+        assert_eq!(
+            otadata_seq(&otadata_of(None, Some(ota_entry(2, 2, true)))),
+            Some(2)
+        );
+        let both = otadata_of(Some(ota_entry(3, 2, true)), Some(ota_entry(4, 0, true)));
+        assert_eq!(otadata_seq(&both), Some(4));
+        // A wrong CRC, an invalid or aborted image: not usable.
+        let bad = otadata_of(Some(ota_entry(3, 2, true)), Some(ota_entry(4, 2, false)));
+        assert_eq!(otadata_seq(&bad), Some(3));
+        for state in [3, 4] {
+            let d = otadata_of(Some(ota_entry(1, 2, true)), Some(ota_entry(2, state, true)));
+            assert_eq!(otadata_seq(&d), Some(1), "state {state}");
+        }
+        // The slot: sequence 1 is ota_0, 2 is ota_1, 3 is ota_0 again; none: ota_0.
+        let t = our_table(&RAK3112);
+        let pick = |d: Option<&[u8]>| active_app(&t, d);
+        assert_eq!(pick(None), Some(OTA0 as u32));
+        assert_eq!(pick(Some(&otadata_of(None, None))), Some(OTA0 as u32));
+        for (seq, want) in [(1, OTA0), (2, OTA1), (3, OTA0)] {
+            let d = otadata_of(Some(ota_entry(seq, 2, true)), None);
+            assert_eq!(pick(Some(&d)), Some(want as u32), "seq {seq}");
+        }
+    }
+
+    #[test]
+    fn an_image_for_another_board_is_refused_on_a_tdeck() {
+        // A RAK3112 image onto a node whose running app says T-Deck: refused.
+        let f = rig16(
+            "tdk-rak",
+            &RAK3112,
+            "rak3112_repeater.elf",
+            Some(TDECK_PROJECT),
+            None,
+        );
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(
+            e.contains("LilyGo T-Deck image") && e.contains("lilygo-tdeck"),
+            "{e}"
+        );
+        f.rig.no_writes();
+        // ... and it cannot be backed up as a RAK3112 either (so no backup lets the flash by).
+        let e = err(f.rig.backup("mine"));
+        assert!(e.contains("read it") && e.contains("lilygo-tdeck"), "{e}");
+        // When otadata selects the T-Deck image in ota_1, the same.
+        let f = rig16(
+            "tdk-rak1",
+            &RAK3112,
+            "rak3112_repeater.elf",
+            Some("fw-esp"),
+            Some(TDECK_PROJECT),
+        );
+        f.select(2);
+        assert!(err(f.run(&FlashOpts::default())).contains("LilyGo T-Deck image"));
+        f.rig.no_writes();
+        // A stale T-Deck image in the slot that does not run does not refuse the flash.
+        let f = rig16(
+            "tdk-rak2",
+            &RAK3112,
+            "rak3112_repeater.elf",
+            Some("fw-esp"),
+            Some(TDECK_PROJECT),
+        );
+        f.run(&FlashOpts::default()).unwrap();
+        assert_eq!(f.rig.sim.calls().last(), Some(&Call::Reset));
+    }
+
+    #[test]
+    fn a_tdeck_image_onto_an_unmarked_node_needs_its_backup() {
+        // A T-Deck image onto a node of ours whose running app is not marked (a T-Deck image
+        // from before the marker here): only with a current backup of that node.
+        let f = rig16(
+            "rak-tdk",
+            &LILYGO_TDECK,
+            "lilygo_tdeck_companion.elf",
+            Some("fw-esp"),
+            None,
+        );
+        f.name_tdeck_in_ota0();
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(e.contains("not marked") && e.contains("--backup"), "{e}");
+        f.rig.no_writes();
+        // A backup of another node does not do.
+        let other = Rig::new("rak-tdk-o", &LILYGO_TDECK, OTHER);
+        let theirs = other.backup("b").unwrap();
+        let e = err(f.run(&FlashOpts {
+            erase_data: false,
+            backup: Some(&theirs),
+        }));
+        assert!(e.contains("not a backup of"), "{e}");
+        f.rig.no_writes();
+        let mine = f.rig.backup("mine").unwrap();
+        f.run(&FlashOpts {
+            erase_data: false,
+            backup: Some(&mine),
+        })
+        .unwrap();
+        assert_eq!(f.rig.sim.calls().last(), Some(&Call::Reset));
+        // A marked T-Deck image in the slot that does not run does not count.
+        let f = rig16(
+            "rak-tdk-s",
+            &LILYGO_TDECK,
+            "lilygo_tdeck_companion.elf",
+            Some("fw-esp"),
+            Some(TDECK_PROJECT),
+        );
+        assert!(err(f.run(&FlashOpts::default())).contains("not marked"));
+        f.rig.no_writes();
+        // An empty node of ours (no app descriptor) is not marked either.
+        let f = rig16(
+            "rak-tdk-e",
+            &LILYGO_TDECK,
+            "lilygo_tdeck_companion.elf",
+            None,
+            None,
+        );
+        assert!(err(f.run(&FlashOpts::default())).contains("not marked"));
+        f.rig.no_writes();
+    }
+
+    #[test]
+    fn a_rak3112_cannot_be_backed_up_as_a_tdeck() {
+        // An unmarked node of ours without the T-Deck's name in its image is a RAK3112.
+        let f = rig16(
+            "bk-rak",
+            &LILYGO_TDECK,
+            "lilygo_tdeck_companion.elf",
+            Some("fw-esp"),
+            None,
+        );
+        let e = err(f.rig.backup("b"));
+        assert!(
+            e.contains("not a T-Deck") && e.contains("Nothing was kept"),
+            "{e}"
+        );
+        assert!(!f.rig.dir("b").join("full.bin").exists());
+        // The same node read as a RAK3112 is fine.
+        let r = rig16(
+            "bk-rak2",
+            &RAK3112,
+            "rak3112_repeater.elf",
+            Some("fw-esp"),
+            None,
+        );
+        r.rig.backup("b").unwrap();
+        // A pre-marker T-Deck image (the T-Deck name in it) may be read as a T-Deck.
+        f.name_tdeck_in_ota0();
+        f.rig.backup("b2").unwrap();
+        // A foreign node (another table) is read as asked.
+        let g = rig16(
+            "bk-foreign",
+            &LILYGO_TDECK,
+            "lilygo_tdeck_companion.elf",
+            Some("fw-esp"),
+            None,
+        );
+        g.rig.sim.state().flash[0x8000..0x9000].fill(0xFF);
+        g.rig.backup("b").unwrap();
+    }
+
+    #[test]
+    fn matching_boards_flash_as_before() {
+        // A T-Deck image onto a T-Deck: no backup needed. Only the running slot is read.
+        let f = rig16(
+            "tdk-tdk",
+            &LILYGO_TDECK,
+            "lilygo_tdeck_companion.elf",
+            Some(TDECK_PROJECT),
+            None,
+        );
+        f.run(&FlashOpts::default()).unwrap();
+        let calls = f.rig.sim.calls();
+        assert_eq!(
+            calls[..4],
+            [
+                Call::BoardInfo,
+                Call::Read(0x8000, 0x1000),
+                Call::Read(OTADATA as u32, 0x2000),
+                Call::Read(OTA0 as u32, APP_HEAD_LEN),
+            ],
+            "{calls:?}"
+        );
+        assert_eq!(calls.last(), Some(&Call::Reset));
+        // After an OTA into ota_1, that slot is the one read.
+        let f = rig16(
+            "tdk-tdk1",
+            &LILYGO_TDECK,
+            "lilygo_tdeck_companion.elf",
+            None,
+            Some(TDECK_PROJECT),
+        );
+        f.select(2);
+        f.run(&FlashOpts::default()).unwrap();
+        assert!(
+            f.rig
+                .sim
+                .calls()
+                .contains(&Call::Read(OTA1 as u32, APP_HEAD_LEN))
+        );
+        // A RAK3112 image onto a RAK3112 (an app that is not a T-Deck's, or none).
+        for ota0 in [Some("fw-esp"), None] {
+            let f = rig16("rak-rak", &RAK3112, "rak3112_repeater.elf", ota0, None);
+            f.run(&FlashOpts::default()).unwrap();
+            assert_eq!(f.rig.sim.calls().last(), Some(&Call::Reset));
+        }
     }
 
     #[test]

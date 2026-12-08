@@ -6,6 +6,7 @@ EmberMesh firmware for the ESP32-S3 boards:
 |---|---|---|
 | Seeed XIAO ESP32-S3 with the Wio-SX1262 | 8 MB | `xiao_esp32s3_{companion,repeater,room_server,sensor,kiss}` |
 | RAK3112 | 16 MB | `rak3112_{repeater,room_server,sensor,kiss}` |
+| LilyGo T-Deck (development and test only) | 16 MB | `lilygo_tdeck_companion` (feature `tdeck-ui`) |
 
 Each role behaves as the nRF build of the same role: the same CLI, prefs, on-flash files and
 companion protocol (crates `embermesh`, `em-app`, `em-radio`). What is specific to the ESP32-S3:
@@ -15,7 +16,11 @@ companion protocol (crates `embermesh`, `em-app`, `em-radio`). What is specific 
   the node); see `src/chip/wired.rs`.
 - The companion also runs BLE (esp-radio's controller under the vendored TrouBLE host). The
   RAK3112 has no companion image.
-- No battery reading on either board, no light sleep: the CPU idles between events. Power-off
+- The T-Deck companion (feature `tdeck-ui`) has an on-device UI: the ST7789 display shares SPI2
+  with the radio (`src/chip/shared_spi.rs`; the radio has priority, the display sends DMA strips),
+  the keyboard (I2C) and trackball drive it (`src/tdeck/`), and em-app's UI bridge feeds it from
+  the companion role. It has no WiFi and no OTA hotspot.
+- No battery reading on any board, no light sleep: the CPU idles between events. Power-off
   (`poweroff`) is deep sleep; the XIAO wakes on its button, the RAK3112 (no button) on a reset.
 - `start dfu` reboots into the ROM download mode, which stays until a reset by EN/RESET, a power
   cycle, or a flashing tool clears it (as the nRF UF2 bootloader also waits for a reset).

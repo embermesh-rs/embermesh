@@ -98,11 +98,14 @@ pub enum Board {
     /// images are for development and test until soaked. Its stock bootloader reports the same
     /// board identity as the RAK3401's, so a bootloader cannot tell the two apart.
     Rak4631,
+    /// LilyGo T-Deck (ESP32-S3, SX1262, ST7789 display, keyboard and trackball; 16 MB flash).
+    /// Its companion image, with the display, is for development and test only.
+    LilygoTdeck,
 }
 
 impl Board {
     /// Every board, in table order.
-    pub const ALL: [Board; 9] = [
+    pub const ALL: [Board; 10] = [
         Board::Xiao,
         Board::HeltecT1,
         Board::Rak3401,
@@ -112,6 +115,7 @@ impl Board {
         Board::XiaoEsp32s3,
         Board::Rak3112,
         Board::Rak4631,
+        Board::LilygoTdeck,
     ];
 
     /// Canonical command-line name.
@@ -126,6 +130,7 @@ impl Board {
             Board::XiaoEsp32s3 => "xiao-esp32s3",
             Board::Rak3112 => "rak3112",
             Board::Rak4631 => "rak4631",
+            Board::LilygoTdeck => "lilygo-tdeck",
         }
     }
 
@@ -137,7 +142,11 @@ impl Board {
             Board::Rak3401 | Board::Rak4631 | Board::HeltecT1 | Board::Techo => Some(0x00B6),
             // s140 7.3.0
             Board::Xiao => Some(0x0123),
-            Board::Xiao54 | Board::Xiao54Lr2021 | Board::XiaoEsp32s3 | Board::Rak3112 => None,
+            Board::Xiao54
+            | Board::Xiao54Lr2021
+            | Board::XiaoEsp32s3
+            | Board::Rak3112
+            | Board::LilygoTdeck => None,
         }
     }
 
@@ -153,6 +162,7 @@ impl Board {
             // No short alias: `rak` is the RAK3401's, and the two share a bootloader identity.
             Board::Rak3112 => "rak3112",
             Board::Rak4631 => "rak4631",
+            Board::LilygoTdeck => "tdeck",
         }
     }
 
@@ -347,6 +357,13 @@ pub enum Feature {
     /// The companion's WiFi station and TCP companion port next to BLE (`fw-esp`
     /// `companion-wifi`; the XIAO ESP32-S3 companion).
     CompanionWifi,
+    /// The T-Deck's display, keyboard and trackball, and the SPI bus the display shares with the
+    /// radio (`fw-esp` `tdeck-ui`; the T-Deck companion only).
+    TdeckUi,
+    /// Bench only: the T-Deck UI redrawing the whole screen without pause (`fw-esp` `ui-stress`,
+    /// which includes `tdeck-ui`, `dev-stats` and `verbose-logs`). Only the debug-only
+    /// `lilygo_tdeck_ui_stress` row has it: never shipped, released or signed.
+    UiStress,
 }
 
 impl Feature {
@@ -366,6 +383,8 @@ impl Feature {
             Feature::EspnowBridge => "espnow-bridge",
             Feature::EnvSensors => "env-sensors",
             Feature::CompanionWifi => "companion-wifi",
+            Feature::TdeckUi => "tdeck-ui",
+            Feature::UiStress => "ui-stress",
         }
     }
 }
@@ -410,7 +429,7 @@ const fn img(
 ) -> Image {
     let chip = match board {
         Board::Xiao54 | Board::Xiao54Lr2021 => Chip::Nrf54l15,
-        Board::XiaoEsp32s3 | Board::Rak3112 => Chip::Esp32s3,
+        Board::XiaoEsp32s3 | Board::Rak3112 | Board::LilygoTdeck => Chip::Esp32s3,
         _ => Chip::Nrf52840,
     };
     Image {
@@ -422,12 +441,15 @@ const fn img(
         base,
         target_kib,
         shipped: !role.is_dev() && !role.is_tool(),
-        // RAK3112, RAK4631 and LR2021-carrier images are dev and test only until they have been soaked; so
+        // RAK3112, RAK4631, T-Deck and LR2021-carrier images are dev and test only until they have been soaked; so
         // are the observer images until `OBSERVER_RELEASED`, the `*-uplink` images until
         // `UPLINK_RELEASED` and the `repeater-bridge-*` images until `BRIDGE_RELEASED`.
         release: !role.is_dev()
             && !role.is_tool()
-            && !matches!(board, Board::Rak3112 | Board::Rak4631 | Board::Xiao54Lr2021)
+            && !matches!(
+                board,
+                Board::Rak3112 | Board::Rak4631 | Board::Xiao54Lr2021 | Board::LilygoTdeck
+            )
             && (OBSERVER_RELEASED || !matches!(role, Role::Observer))
             && (UPLINK_RELEASED || !matches!(role, Role::RepeaterUplink | Role::RoomServerUplink))
             && (BRIDGE_RELEASED || !role.is_bridge()),
@@ -557,8 +579,19 @@ const ESP_BRIDGE_RS232_TARGET: u32 = 863;
 /// the SX1262 0x08B5 receive fix (+0.6 KiB) measured with an OTA key built in, as CI and the
 /// release measure: the RAK3112 ESP-NOW bridge 866.2 KiB (886,976 bytes).
 const ESP_BRIDGE_ESPNOW_TARGET: u32 = 868;
+/// Warn target (KiB) of the T-Deck companion (feature `tdeck-ui`, no OTA hotspot, no WiFi): the
+/// first build measured 863.6 KiB (884,352 bytes): the companion without the WiFi driver blobs
+/// (about 380 KiB less than the XIAO companion), plus the PSRAM heap, the shared SPI bus, the
+/// ST7789 driver with its boot test picture, and the keyboard and trackball. Raised from 866 to
+/// 1058 KiB for the on-device UI: em-ui (screens, widgets, text layout and its font tables) and
+/// em-app's UI bridge with the companion's UI tap: measured 1054.4 KiB (1,079,680 bytes), about
+/// 191 KiB more.
+const ESP_TDECK_TARGET: u32 = 1058;
 
-use Board::{HeltecT1, Rak3112, Rak3401, Rak4631, Techo, Xiao, Xiao54, Xiao54Lr2021, XiaoEsp32s3};
+use Board::{
+    HeltecT1, LilygoTdeck, Rak3112, Rak3401, Rak4631, Techo, Xiao, Xiao54, Xiao54Lr2021,
+    XiaoEsp32s3,
+};
 use Role::{
     Bringup, Companion, Kiss, Maint, Observer, P256Selftest, Repeater, RepeaterBridgeEspnow,
     RepeaterBridgeRs232, RepeaterUplink, RoomServer, RoomServerUplink, Sensor, Wipe,
@@ -573,7 +606,7 @@ const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::
 /// (as `repeater-uplink` is the `repeater` with feature `wifi`): add a [`Role`] (whose
 /// [`Role::base`] is the node role it runs, so OTA packages stay interchangeable), a `fw-esp`
 /// binary with its `[[bin]]` entry, and the row's size target.
-pub const IMAGES: [Image; 65] = [
+pub const IMAGES: [Image; 67] = [
     img(
         Xiao,
         Repeater,
@@ -997,6 +1030,26 @@ pub const IMAGES: [Image; 65] = [
         ESP_BASE,
         ESP_BRIDGE_ESPNOW_TARGET,
     ),
+    // The T-Deck: the companion only, with the display; never released.
+    img(
+        LilygoTdeck,
+        Companion,
+        "lilygo_tdeck_companion",
+        &[Feature::TdeckUi],
+        ESP_BASE,
+        ESP_TDECK_TARGET,
+    ),
+    // Bench only: the T-Deck companion with the UI under continuous full redraws, for the
+    // shared-bus contention test (`cargo xtask build lilygo-tdeck bringup`). Debug-only: never
+    // in `build all`, a release or a signed image (`ui-stress` includes `dev-stats`).
+    img(
+        LilygoTdeck,
+        Bringup,
+        "lilygo_tdeck_ui_stress",
+        &[Feature::UiStress],
+        ESP_BASE,
+        0,
+    ),
 ];
 
 /// Finds the image for a board and role.
@@ -1039,7 +1092,7 @@ mod tests {
                 count(Chip::Nrf54l15),
                 count(Chip::Esp32s3)
             ),
-            (24, 7, 19)
+            (24, 7, 20)
         );
     }
 
@@ -1065,7 +1118,7 @@ mod tests {
             let want = match i.board {
                 Board::Xiao => 0x27000,
                 Board::Xiao54 | Board::Xiao54Lr2021 => 0,
-                Board::XiaoEsp32s3 | Board::Rak3112 => 0x10000,
+                Board::XiaoEsp32s3 | Board::Rak3112 | Board::LilygoTdeck => 0x10000,
                 _ => 0x26000,
             };
             assert_eq!(i.base, want, "{}", i.bin);
@@ -1086,6 +1139,7 @@ mod tests {
                 Board::XiaoEsp32s3 => "xiao_esp32s3",
                 Board::Rak3112 => "rak3112",
                 Board::Rak4631 => "rak4631",
+                Board::LilygoTdeck => "lilygo_tdeck",
             };
             let want = format!("{prefix}_{}", i.role.name().replace('-', "_"));
             assert_eq!(i.bin, want);
@@ -1161,6 +1215,8 @@ mod tests {
                                 | Feature::Rs232Bridge
                                 | Feature::EspnowBridge
                                 | Feature::CompanionWifi
+                                | Feature::TdeckUi
+                                | Feature::UiStress
                         ),
                         "{} has {f}",
                         i.bin
@@ -1204,10 +1260,11 @@ mod tests {
             // The OTA hotspot (`ota-ap`) on the companion, repeater, room server and the RS-232
             // bridge (the ESP-NOW bridge has it through `espnow-bridge`); not the observer and the
             // uplink images (their upload page runs on their station), the
-            // sensor or the KISS modem.
+            // sensor, the KISS modem or the T-Deck companion (no WiFi on it).
             assert_eq!(
                 i.features.contains(&Feature::Ota),
                 i.chip == Chip::Esp32s3
+                    && i.board != Board::LilygoTdeck
                     && matches!(
                         i.role,
                         Role::Companion
@@ -1218,10 +1275,25 @@ mod tests {
                 "{}",
                 i.bin
             );
-            // The companion's WiFi exactly on the ESP32-S3 companion (only the XIAO has one).
+            // The companion's WiFi exactly on the XIAO ESP32-S3 companion (the RAK3112 has no
+            // companion, the T-Deck's has no WiFi).
             assert_eq!(
                 i.features.contains(&Feature::CompanionWifi),
-                i.chip == Chip::Esp32s3 && i.role == Role::Companion,
+                i.board == Board::XiaoEsp32s3 && i.role == Role::Companion,
+                "{}",
+                i.bin
+            );
+            // The T-Deck UI exactly on the T-Deck companion, and its stress bench feature exactly
+            // on the T-Deck's debug-only row.
+            assert_eq!(
+                i.features.contains(&Feature::TdeckUi),
+                i.board == Board::LilygoTdeck && i.role == Role::Companion,
+                "{}",
+                i.bin
+            );
+            assert_eq!(
+                i.features.contains(&Feature::UiStress),
+                i.board == Board::LilygoTdeck && i.role == Role::Bringup,
                 "{}",
                 i.bin
             );
@@ -1323,6 +1395,35 @@ mod tests {
         }
     }
 
+    /// The T-Deck has one image, the companion with the display UI: built by `build all`, never
+    /// released, and the only image with `tdeck-ui`.
+    #[test]
+    fn the_tdeck_companion_is_built_never_released() {
+        let rows: Vec<_> = IMAGES
+            .iter()
+            .filter(|i| i.board == Board::LilygoTdeck && i.shipped)
+            .collect();
+        assert_eq!(rows.len(), 1);
+        let t = rows[0];
+        assert_eq!(
+            (t.bin, t.role, t.chip, t.base),
+            (
+                "lilygo_tdeck_companion",
+                Role::Companion,
+                Chip::Esp32s3,
+                ESP_BASE
+            )
+        );
+        assert!(t.shipped && !t.release);
+        assert_eq!(t.features, &[Feature::TdeckUi]);
+        assert!(t.target_kib > 0 && t.target_kib * 1024 < Chip::Esp32s3.fail_bytes());
+        for i in IMAGES.iter().filter(|i| i.board != Board::LilygoTdeck) {
+            assert!(!i.features.contains(&Feature::TdeckUi), "{}", i.bin);
+        }
+        assert_eq!(Board::parse("tdeck"), Some(Board::LilygoTdeck));
+        assert_eq!(Board::LilygoTdeck.sd_fwid(), None);
+    }
+
     /// The limits and targets the retired `build-uf2.sh` used: `report()` (role targets and free-RAM
     /// minimums), its `image_target_kib` overrides, `limit`, `fail_bytes` and `ram_start`.
     #[test]
@@ -1376,6 +1477,8 @@ mod tests {
             ("xiao-esp32s3", Board::XiaoEsp32s3),
             ("xiaos3", Board::XiaoEsp32s3),
             ("rak3112", Board::Rak3112),
+            ("lilygo-tdeck", Board::LilygoTdeck),
+            ("tdeck", Board::LilygoTdeck),
         ] {
             assert_eq!(Board::parse(s), Some(b), "{s}");
         }
@@ -1385,11 +1488,32 @@ mod tests {
 
     #[test]
     fn esp32s3_rows_and_the_release_set() {
-        let esp: Vec<_> = IMAGES.iter().filter(|i| i.chip == Chip::Esp32s3).collect();
-        assert_eq!(esp.len(), 19);
+        let esp: Vec<_> = IMAGES
+            .iter()
+            .filter(|i| i.chip == Chip::Esp32s3 && i.shipped)
+            .collect();
+        assert_eq!(esp.len(), 20);
+        // The one debug-only ESP32-S3 row: the T-Deck UI stress bench image.
+        let bench: Vec<_> = IMAGES
+            .iter()
+            .filter(|i| i.chip == Chip::Esp32s3 && !i.shipped)
+            .map(|i| (i.board, i.role, i.bin, i.features, i.release))
+            .collect();
+        assert_eq!(
+            bench,
+            [(
+                Board::LilygoTdeck,
+                Role::Bringup,
+                "lilygo_tdeck_ui_stress",
+                &[Feature::UiStress][..],
+                false
+            )]
+        );
         for i in &esp {
             assert!(i.shipped && i.base == 0x10000, "{}", i.bin);
             let want: &[Feature] = match i.role {
+                // The T-Deck companion: the display UI, no OTA hotspot.
+                Role::Companion if i.board == Board::LilygoTdeck => &[Feature::TdeckUi],
                 // The station images: the upload page runs on the station, no hotspot.
                 Role::Observer | Role::RepeaterUplink | Role::RoomServerUplink => &[Feature::Wifi],
                 Role::Companion => &[Feature::Ota, Feature::CompanionWifi],
@@ -1491,7 +1615,7 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fw-esp/partitions");
         let num = |s: &str| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).unwrap();
         let mut smallest = u32::MAX;
-        for file in ["xiao_esp32s3.csv", "rak3112.csv"] {
+        for file in ["xiao_esp32s3.csv", "rak3112.csv", "lilygo_tdeck.csv"] {
             let text = std::fs::read_to_string(dir.join(file)).unwrap();
             let mut slots = 0;
             for line in text.lines() {

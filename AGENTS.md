@@ -34,7 +34,9 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
 
 - Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `rak3401-1w` (`rak`), `lilygo-techo`
   (`techo`), `xiao-nrf54l15` (`xiao54`), `ablabs-xiao-nrf54l15-lr2021` (`xiao54lr`),
-  `xiao-esp32s3` (`xiaos3`), `rak3112`, `rak4631` (no alias: `rak` is the RAK3401). The RAK3112 (the
+  `xiao-esp32s3` (`xiaos3`), `rak3112`, `rak4631` (no alias: `rak` is the RAK3401), `lilygo-tdeck`
+  (`tdeck`; companion only, with the on-device UI, feature `tdeck-ui`; development and test only,
+  `release.yml` refuses `lilygo_tdeck_*` files). The RAK3112 (the
   module on the RAK3312 core), the RAK4631 (WisBlock core, nRF52840; all five roles with feature
   `env-sensors`, untested on hardware) and the AB Labs XIAO LR2021 carrier (`xiao54lr`: a XIAO nRF54L15
   with an LR2021 radio, feature `lr2021`; roles `companion` and `repeater`, plus the
@@ -125,6 +127,8 @@ cargo clippy --locked --release --bins --features ota-ap -- -D warnings
 cargo clippy --locked --release --bins --features wifi,ota-ap -- -D warnings
 cargo clippy --locked --release --bins --features ota-ap,rs232-bridge -- -D warnings
 cargo clippy --locked --release --bins --features espnow-bridge -- -D warnings
+cargo clippy --locked --release --bin lilygo_tdeck_companion --features tdeck-ui -- -D warnings
+cargo clippy --locked --release --bin lilygo_tdeck_ui_stress --features ui-stress -- -D warnings
 cargo build --locked --release
 ```
 
@@ -234,7 +238,9 @@ A mistake here can brick a board or flash someone else's.
   only `cargo xtask build <board> companion --crypto-v2` builds it (a `-cryptov2` image, nRF52840
   companions, never in `build all`, a release or a signed image). The `radio_test_esp` bin needs `--features radio-test` and `EM_TEST_RADIO`, which
   the user gives (see Radio testing).
-- RAK3112 and RAK4631 images are for development and test. Do not publish them.
+- RAK3112, RAK4631 and LilyGo T-Deck images are for development and test. Do not publish them.
+  The T-Deck bench image `lilygo_tdeck_ui_stress` (`cargo xtask build lilygo-tdeck bringup`,
+  feature `ui-stress`) never goes on a node the user uses.
 - `start dfu` and the fault console's `dfu` leave an ESP32-S3 in its ROM loader. Press EN/RESET or
   power-cycle the board, or run an xtask flash or reset, which clears it. `poweroff` on the RAK3112
   (no button) also needs EN/RESET or a power cycle to wake.

@@ -349,6 +349,19 @@ Worth knowing, the same as in ZephCore:
   never come before the power-off, with the v-contact hidden by the app it is queued without a
   prompt, and if the app disconnects during the grace it is not fetched.
 
+## T-Deck on-device UI
+
+The LilyGo T-Deck companion has its own chat screens (a development and test image). ZephCore
+and upstream MeshCore have no such UI for this board in their companion firmware, so these follow
+from it:
+
+- A direct message sent from the T-Deck's screen waits for its ACK like one from the app. When the
+  ACK comes back, a connected phone app may get `SEND_CONFIRMED` for a tag it never saw (apps
+  ignore an unknown tag). Messages sent from the screen are not shown in the app.
+- The device's message history is kept in RAM only and is lost on reboot. Its unread counts are
+  the device's own: reading on the screen does not mark anything read in the app, and the app
+  draining its offline queue does not clear them.
+
 ## Companion links
 
 A companion serves the app over USB and Bluetooth (and WiFi TCP on the XIAO ESP32-S3) at the same

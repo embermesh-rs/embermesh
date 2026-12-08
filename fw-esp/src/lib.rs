@@ -21,6 +21,10 @@
 //! [`net_wanted`]), (11) the board task (takes the
 //! watchdog over, gated on the mesh loop; healthy-run mark) and the LED task, (12) the mesh loop.
 //!
+//! With feature `tdeck-ui` (the LilyGo T-Deck companion) the radio shares SPI2 with the display
+//! (`chip::shared_spi`); step (9) first waits until the peripheral rail has been up for
+//! `tdeck::POWER_SETTLE_MS`, and the display and input tasks start right after the radio service.
+//!
 //! # OTA mode
 //!
 //! `start ota` on the companion and the plain repeater and room server replies with the
@@ -56,6 +60,23 @@ pub mod pure;
 // coex-spike: the throwaway BLE + WiFi coexistence spike.
 #[cfg(feature = "coex-spike")]
 pub mod spike;
+#[cfg(feature = "tdeck-ui")]
+pub mod tdeck;
+// The T-Deck companion: no OTA hotspot (the design keeps WiFi off it), no WiFi station, no bridge.
+#[cfg(all(
+    feature = "tdeck-ui",
+    any(
+        feature = "ota-ap",
+        feature = "wifi-station",
+        feature = "companion-wifi",
+        feature = "coex-spike",
+        feature = "rs232-bridge",
+        feature = "espnow-bridge"
+    )
+))]
+compile_error!(
+    "feature `tdeck-ui` does not go with `ota-ap`, `wifi`, `companion-wifi`, `coex-spike` or a bridge"
+);
 // coex-spike: the MbedTLS profile is chosen by exactly one feature (see Cargo.toml).
 #[cfg(all(
     feature = "coex-spike",
@@ -141,6 +162,30 @@ pub use embermesh::roles::observer::ObserverRole;
 pub use embermesh::roles::repeater::RepeaterRole;
 pub use embermesh::roles::room::RoomServerRole;
 pub use embermesh::roles::sensor::SensorRole;
+
+/// The board the `tdeck-ui` images are for: their app descriptor names it, so only a T-Deck
+/// binary may be built with the feature (checked in [`firmware!`]).
+#[cfg(feature = "tdeck-ui")]
+#[doc(hidden)]
+pub const TDECK_BOARD_NAME: &str = embermesh::ota_image::BOARD_LILYGO_TDECK;
+
+/// Whether `a` and `b` are the same string, at compile time (for the check above).
+#[cfg(feature = "tdeck-ui")]
+#[doc(hidden)]
+pub const fn same_str(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 
 /// Firmware version string reported by `ver`.
 pub const FIRMWARE_VERSION: &str = embermesh::version::FIRMWARE_VERSION;
@@ -355,8 +400,12 @@ pub mod reexport {
     pub use esp_hal;
     pub use esp_rtos;
     pub use static_cell::{ConstStaticCell, StaticCell};
-    // coex-spike and companion-wifi: the role goes to the heap (the PSRAM).
-    #[cfg(any(feature = "coex-spike", feature = "companion-wifi"))]
+    // coex-spike, companion-wifi and tdeck-ui: the role goes to the heap (the PSRAM).
+    #[cfg(any(
+        feature = "coex-spike",
+        feature = "companion-wifi",
+        feature = "tdeck-ui"
+    ))]
     pub extern crate alloc;
 }
 
@@ -512,9 +561,13 @@ pub fn usb_mode(kind: RoleKind) -> UsbMode {
 
 /// The mode the wired link runs in: [`usb_mode`], except that a `dev-stats` (or `coex-spike`)
 /// companion runs its USB as a console so its log (the heap lines) can be read; it is then
-/// reachable over BLE only.
+/// reachable over BLE only. So does a T-Deck companion built with `verbose-logs` (the bench build,
+/// `VERBOSE=1 cargo xtask build`), so its display and input lines can be read.
 fn link_mode(kind: RoleKind) -> UsbMode {
-    if (cfg!(feature = "dev-stats") || cfg!(feature = "coex-spike")) && kind == RoleKind::Companion
+    if (cfg!(feature = "dev-stats")
+        || cfg!(feature = "coex-spike")
+        || cfg!(all(feature = "tdeck-ui", feature = "verbose-logs")))
+        && kind == RoleKind::Companion
     {
         UsbMode::Console
     } else {
@@ -707,6 +760,32 @@ impl MeshHooks for Hooks {
         board::note_ota_prefs(prefs);
     }
 
+    /// The T-Deck's on-device UI: hands the companion's UI side to the bridge with what the
+    /// platform knows (version, Bluetooth state; no battery reading).
+    #[cfg(feature = "tdeck-ui")]
+    fn ui_exchange(
+        &mut self,
+        role: &mut dyn embermesh::ui_tap::UiRole,
+        sys: &mut embermesh::role::Sys<'_>,
+    ) {
+        use embermesh::link::CompanionLink as _;
+        let ble = em_ui::model::BleInfo {
+            enabled: self.ble.is_some_and(|b| b.is_enabled()),
+            connected: self.ble.is_some_and(|b| BleLink(b).is_connected()),
+            bonded: None,
+            // Filled from the node's stored PIN by the bridge.
+            pin: None,
+        };
+        let facts = em_app::ui_bridge::PlatformFacts {
+            firmware: FIRMWARE_VERSION,
+            build: BUILD_DATE,
+            battery: None,
+            ble,
+            radio_state: None,
+        };
+        em_app::ui_bridge::UI_BRIDGE.exchange(role, sys, &facts);
+    }
+
     /// The upload server's reboot: after a good upload (into the new image), or when the OTA
     /// mode's idle window ends.
     fn take_halt(&mut self) -> Option<Halt> {
@@ -878,6 +957,8 @@ where
         lpwr: _lpwr,
         // Taken by `early_init` in the `psram` builds.
         psram: _,
+        #[cfg(feature = "tdeck-ui")]
+        dma_ch0,
     } = chip;
 
     // (2) The flash windows (checked against the partition table; a mismatch leaves every
@@ -981,7 +1062,10 @@ where
     feed(&mut dog);
 
     // (6) The radio: pins to chip, service and port; the role talks to the port.
+    #[cfg(not(feature = "tdeck-ui"))]
     let (service, port) = radio::build(lora, spec.lora);
+    #[cfg(feature = "tdeck-ui")]
+    let (service, port) = radio::build(lora, spec.lora, dma_ch0);
     let ctl = port.control();
     let hooks_ctl = port.control();
     // Companions keep frames that failed only their payload CRC (compiled out elsewhere).
@@ -1088,9 +1172,17 @@ where
         }
     };
 
-    // (9) The radio service on the radio executor.
+    // (9) The radio service on the radio executor. On the T-Deck, only once the peripheral rail
+    // has settled; the display and the input start right after it.
+    #[cfg(feature = "tdeck-ui")]
+    {
+        tdeck::power_settled().await;
+        feed(&mut dog);
+    }
     let radio_spawner = radio::start_radio_executor(sw_int1);
     spawn!(radio_spawner, "the radio task", radio_task(service));
+    #[cfg(feature = "tdeck-ui")]
+    tdeck::start(spawner);
     // The RS-232 bridge's UART on the radio executor: the main executor can stall for tens of
     // milliseconds (flash writes, the mesh step), longer than the UART's 128-byte receive FIFO
     // lasts at 115200 baud. Reading and deframing a chunk takes microseconds, so the radio
@@ -1483,11 +1575,37 @@ macro_rules! firmware {
 #[macro_export]
 macro_rules! __firmware {
     ($board:ty, $role:ty, $blank:expr, $kind:expr, $link:expr, $extra_heap:block) => {
+        #[cfg(not(feature = "tdeck-ui"))]
         $crate::reexport::esp_bootloader_esp_idf::esp_app_desc!();
+        // The T-Deck images name the board in the app descriptor's project name: the RAK3112 has
+        // the same partition table, so `cargo xtask flash` tells the two apart by it
+        // (`TDECK_PROJECT` in xtask). Every other field is the default's.
+        // The marker follows the feature, so the feature builds the T-Deck alone: another board's
+        // binary built with it fails here instead of carrying the T-Deck's name.
+        #[cfg(feature = "tdeck-ui")]
+        const _: () = assert!(
+            $crate::same_str(
+                <$board as $crate::board::BoardDef>::SPEC.board_name,
+                $crate::TDECK_BOARD_NAME
+            ),
+            "feature `tdeck-ui` builds only the LilyGo T-Deck: its app descriptor names that board"
+        );
+        #[cfg(feature = "tdeck-ui")]
+        $crate::reexport::esp_bootloader_esp_idf::esp_app_desc!(
+            env!("CARGO_PKG_VERSION"),
+            "lilygo-tdeck",
+            $crate::reexport::esp_bootloader_esp_idf::BUILD_TIME,
+            $crate::reexport::esp_bootloader_esp_idf::BUILD_DATE,
+            $crate::reexport::esp_bootloader_esp_idf::ESP_IDF_COMPATIBLE_VERSION,
+            $crate::reexport::esp_bootloader_esp_idf::MMU_PAGE_SIZE,
+            0,
+            u16::MAX,
+            $crate::reexport::esp_bootloader_esp_idf::SECURE_VERSION
+        );
 
-        // coex-spike and companion-wifi: the role is built on the heap (the PSRAM) instead, see
-        // below.
-        #[cfg(not(any(feature = "coex-spike", feature = "companion-wifi")))]
+        // coex-spike, companion-wifi and tdeck-ui: the role is built on the heap (the PSRAM)
+        // instead, see below.
+        #[cfg(not(any(feature = "coex-spike", feature = "companion-wifi", feature = "tdeck-ui")))]
         static ROLE: $crate::reexport::ConstStaticCell<$crate::Driver<$role>> =
             $crate::reexport::ConstStaticCell::new($crate::Driver::new($blank));
 
@@ -1513,14 +1631,14 @@ macro_rules! __firmware {
                 );
                 $extra_heap;
             });
-            #[cfg(not(any(feature = "coex-spike", feature = "companion-wifi")))]
+            #[cfg(not(any(feature = "coex-spike", feature = "companion-wifi", feature = "tdeck-ui")))]
             let role = ROLE.take();
             // coex-spike and companion-wifi: internal RAM cannot hold the role next to BLE and
-            // WiFi, so it is built in place on the heap, whose first region is the PSRAM
+            // WiFi (tdeck-ui: next to BLE and the display strips), so it is built in place on the heap, whose first region is the PSRAM
             // (`early_init`). Without PSRAM the allocation fails and the boot panics (the fault
             // console after repeated panics). The feature is only built into the companion
             // image; any other binary built with it does the same.
-            #[cfg(any(feature = "coex-spike", feature = "companion-wifi"))]
+            #[cfg(any(feature = "coex-spike", feature = "companion-wifi", feature = "tdeck-ui"))]
             let role = {
                 use $crate::reexport::alloc::boxed::Box;
                 const BLANK: $crate::Driver<$role> = $crate::Driver::new($blank);

@@ -440,10 +440,11 @@ jobs:
             exit 1
           fi
 
-      # RAK3112 images are for development and test until soaked, and RAK4631 images until the
-      # board is tested on hardware (`release: false` in xtask/src/table.rs), and the `repeater_bridge_*` images stay unpublished (BRIDGE_RELEASED
+      # RAK3112 images are for development and test until soaked, RAK4631 images until the
+      # board is tested on hardware, and the T-Deck companion while its display UI is a prototype
+      # (`release: false` in xtask/src/table.rs), and the `repeater_bridge_*` images stay unpublished (BRIDGE_RELEASED
       # there). They are not in the collect script's list; this refuses one that slips in.
-      - name: No RAK3112, RAK4631 or bridge images in the release
+      - name: No RAK3112, RAK4631, T-Deck or bridge images in the release
         run: |
           set -euo pipefail
           if find dist -name 'rak3112_*' | grep -q . || grep -q 'rak3112_' dist/SHA256SUMS; then
@@ -452,6 +453,10 @@ jobs:
           fi
           if find dist -name 'rak4631_*' | grep -q . || grep -q 'rak4631_' dist/SHA256SUMS; then
             echo "::error::RAK4631 images are untested on hardware and must not be published"
+            exit 1
+          fi
+          if find dist -name 'lilygo_tdeck_*' | grep -q . || grep -q 'lilygo_tdeck_' dist/SHA256SUMS; then
+            echo "::error::T-Deck images are dev and test only and must not be published"
             exit 1
           fi
           if find dist -name '*_bridge_*' | grep -q . || grep -q '_bridge_' dist/SHA256SUMS; then

@@ -133,6 +133,15 @@ jobs:
         run: cargo clippy --locked --release --bins --features ota-ap,rs232-bridge -- -D warnings
       - name: clippy (bins with espnow-bridge, for the ESP-NOW bridge images)
         run: cargo clippy --locked --release --bins --features espnow-bridge -- -D warnings
+      # The T-Deck companion bin needs `tdeck-ui` (required-features): the display, keyboard and
+      # trackball, and the SPI bus the display shares with the radio. Only the T-Deck's bins build
+      # with it (the feature puts the T-Deck's name in the image, so another board's bin refuses
+      # to compile with it).
+      - name: clippy (the T-Deck companion, tdeck-ui)
+        run: cargo clippy --locked --release --bin lilygo_tdeck_companion --features tdeck-ui -- -D warnings
+      # The T-Deck UI stress bench bin needs `ui-stress` (bench only, never shipped).
+      - name: clippy (the T-Deck UI stress bench image, ui-stress)
+        run: cargo clippy --locked --release --bin lilygo_tdeck_ui_stress --features ui-stress -- -D warnings
       - name: Build every binary
         run: cargo build --locked --release
 
