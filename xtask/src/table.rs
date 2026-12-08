@@ -522,7 +522,10 @@ const ESP_UPLINK_TARGET: u32 = 1108;
 /// ring and the `acl_sh` sidecar): measured 426.1 KiB (436,336 bytes, from 433,488). Raised from 427 to 428 KiB for
 /// the SX1262 0x08B5 receive fix (+0.6 KiB) measured with an OTA key built in, as CI and the
 /// release measure: the RAK3112 sensor 427.2 KiB (437,440 bytes).
-const ESP_TARGET: u32 = 428;
+/// Raised from 428 to 429 KiB for the FEM receive-gain plumbing (`radio.fem.rxgain`: the radio
+/// request, the role CLI and KISS paths, compiled into every SX126x image): measured with the
+/// CI stand-in key, the RAK3112 sensor 428.1 KiB (438,416 bytes).
+const ESP_TARGET: u32 = 429;
 /// Warn target (KiB) of the ESP32-S3 observers: 1004 KiB (XIAO and RAK3112; they were 1266 KiB
 /// before the from-C MbedTLS profile, `tls-min`, and the removal of the OTA hotspot, which the
 /// observer does not use: its upload page runs on its station). Up from 1241 KiB at that time with
