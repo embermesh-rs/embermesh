@@ -596,3 +596,43 @@ jobs:
             sha256sum manifest/manifest.json manifest/manifest.json.sig
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Tell the web flasher a release exists, so it mirrors it without waiting for its hourly poll.
+  # Best effort: no environment, no checkout, no repository token (permissions: {}) and no repository
+  # code. The only secret is FLASHER_DISPATCH_TOKEN, a fine-grained token limited to
+  # embermesh-rs/flasher with the repository permission "Contents: Read and write" (the minimum GitHub
+  # documents for creating a repository_dispatch event; Metadata: read is added automatically). The
+  # flasher ignores the payload and re-lists and re-verifies the releases itself, so this carries no
+  # trust. Without the secret, or if the call fails, the job still succeeds: the flasher's hourly poll
+  # finds the release anyway, and a published release must never turn red because of this.
+  notify-flasher:
+    name: Notify the web flasher
+    needs: publish
+    if: ${{ github.ref_type == 'tag' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Send repository_dispatch to embermesh-rs/flasher
+        env:
+          FLASHER_DISPATCH_TOKEN: ${{ secrets.FLASHER_DISPATCH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$FLASHER_DISPATCH_TOKEN" ]; then
+            echo "::notice::FLASHER_DISPATCH_TOKEN is not set; skipping. The web flasher's hourly poll will pick up $TAG."
+            exit 0
+          fi
+          body="$(jq -nc --arg tag "$TAG" '{event_type: "embermesh-release", client_payload: {tag: $tag}}')"
+          if curl --silent --show-error --fail --max-time 30 \
+            --request POST \
+            --header "Accept: application/vnd.github+json" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            --header "Authorization: Bearer $FLASHER_DISPATCH_TOKEN" \
+            --data "$body" \
+            "https://api.github.com/repos/embermesh-rs/flasher/dispatches"; then
+            echo "Notified embermesh-rs/flasher of $TAG."
+          else
+            echo "::warning::Could not notify embermesh-rs/flasher; its hourly poll will pick up $TAG."
+          fi
