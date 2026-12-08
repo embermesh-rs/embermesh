@@ -11,7 +11,7 @@ use crate::geom::Rect;
 use crate::model::{ConvId, Delivery, Message, Name};
 use crate::paint::Paint;
 use crate::text::{self, Face};
-use crate::theme::{BG, CHANNELS, ERROR, SURFACE, TABS, TABS_HIT, TEXT, TEXT2};
+use crate::theme::{BG, CHANNELS, ERROR, HEADER, SURFACE, TEXT, TEXT2};
 use crate::widgets::{self, rect};
 
 /// The message area between the header and the compose field.
@@ -21,7 +21,7 @@ pub const COMPOSE: Rect = Rect::new(8, 210, 304, 26);
 /// The compose strip's touch target: from the message area down to the panel edge palm margin.
 pub const COMPOSE_HIT: Rect = Rect::new(0, VIEW.y + VIEW.h, 320, 32);
 /// The back arrow's touch target in the header.
-pub const BACK_HIT: Rect = Rect::new(0, TABS_HIT.y, 80, TABS_HIT.h);
+pub const BACK_HIT: Rect = crate::theme::BACK_HIT;
 /// Rows are 14 to 24 px tall; a drag moves the history by this many pixels per row.
 pub const DRAG_ROW_H: i32 = 16;
 /// The "N new" pill is this far above the bottom of the message area ...
@@ -514,22 +514,25 @@ fn draw_compose(c: &mut Canvas<'_>, chat: &Chat) {
 pub fn paint(p: &mut Paint<'_, '_>, chat: &Chat) {
     // Header.
     p.cell(
-        TABS,
+        HEADER,
         |h| {
             h.str(&chat.title).str(&chat.route);
         },
         |c| {
-            c.fill_rect(TABS, SURFACE);
-            let f = Face::Body.font();
-            let base = text::baseline_in(&f, TABS.y as i32, TABS.h as i32);
-            text::draw(c, &f, 8, base, "\u{2190}", chat.accent);
+            c.fill_rect(HEADER, SURFACE);
+            crate::screens::section::chevron(
+                c,
+                8,
+                HEADER.y as i32 + (HEADER.h as i32 - 2) / 2,
+                chat.accent,
+            );
             let rw = text::width(&Face::Small.font(), &chat.route) as i32;
             widgets::label(
                 c,
                 Face::BodyBold,
                 28,
-                TABS.y as i32,
-                TABS.h as i32,
+                HEADER.y as i32,
+                HEADER.h as i32 - 2,
                 320 - 28 - 12 - rw - 8,
                 &chat.title,
                 TEXT,
@@ -538,12 +541,13 @@ pub fn paint(p: &mut Paint<'_, '_>, chat: &Chat) {
                 c,
                 Face::Small,
                 312,
-                TABS.y as i32,
-                TABS.h as i32,
+                HEADER.y as i32,
+                HEADER.h as i32 - 2,
                 200,
                 &chat.route,
                 TEXT2,
             );
+            c.fill_rect(Rect::new(0, HEADER.y + HEADER.h - 2, 320, 2), chat.accent);
         },
     );
     // Messages: hash only what is visible.

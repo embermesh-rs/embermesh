@@ -299,6 +299,10 @@ pub struct Revisions {
     pub channels: u32,
     /// [`UiNode::messages`].
     pub messages: u32,
+    /// [`UiNode::storage`] and [`UiNode::take_backup_passphrase`].
+    pub storage: u32,
+    /// [`UiNode::for_each_packet`]. A node without a packet log leaves it at 0.
+    pub packets: u32,
 }
 
 /// Why a send or an advert did not go out.
@@ -348,6 +352,269 @@ pub enum NodeEvent {
     AdvertDone(Result<(), SendError>),
     /// Bluetooth state changed.
     BleChanged,
+    /// The storage state changed, or a backup passphrase is ready to be taken.
+    Storage,
+}
+
+/// Payload type of a received packet, as the Radio packet log names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PacketKind {
+    /// A request (`REQ`).
+    Request,
+    /// A response (`RESPONSE`).
+    Response,
+    /// A direct text message (`TXT_MSG`).
+    Text,
+    /// An acknowledgement (`ACK`).
+    Ack,
+    /// A node advert (`ADVERT`).
+    Advert,
+    /// A channel text message (`GRP_TXT`).
+    GroupText,
+    /// Channel data (`GRP_DATA`).
+    GroupData,
+    /// An anonymous request (`ANON_REQ`).
+    AnonRequest,
+    /// A returned path (`PATH`).
+    Path,
+    /// A trace (`TRACE`).
+    Trace,
+    /// Several packets in one (`MULTIPART`).
+    Multipart,
+    /// A control packet (`CONTROL`).
+    Control,
+    /// Raw custom data (`RAW_CUSTOM`).
+    RawCustom,
+    /// Any other payload type, with its number.
+    Other(u8),
+}
+
+impl PacketKind {
+    /// The MeshCore payload type number (the `PAYLOAD_TYPE_*` value) as a kind.
+    pub fn from_payload_type(t: u8) -> Self {
+        match t {
+            0x00 => PacketKind::Request,
+            0x01 => PacketKind::Response,
+            0x02 => PacketKind::Text,
+            0x03 => PacketKind::Ack,
+            0x04 => PacketKind::Advert,
+            0x05 => PacketKind::GroupText,
+            0x06 => PacketKind::GroupData,
+            0x07 => PacketKind::AnonRequest,
+            0x08 => PacketKind::Path,
+            0x09 => PacketKind::Trace,
+            0x0A => PacketKind::Multipart,
+            0x0B => PacketKind::Control,
+            0x0F => PacketKind::RawCustom,
+            t => PacketKind::Other(t),
+        }
+    }
+}
+
+/// One received packet in the Radio packet log.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PacketInfo {
+    /// When it was received: unix seconds, or `None` while the node has no clock.
+    pub time: Option<u32>,
+    /// Payload type.
+    pub kind: PacketKind,
+    /// Who sent it, when the node can tell (a contact name, or a hex key prefix); empty otherwise.
+    pub from: Name,
+    /// Hops it travelled (the path length); 0 for a direct packet.
+    pub hops: u8,
+    /// Receive SNR in quarter dB.
+    pub snr_x4: Option<i8>,
+    /// Receive RSSI in dBm.
+    pub rssi_dbm: Option<i16>,
+}
+
+/// Why a card cannot be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotReadable {
+    /// The card is not FAT32.
+    NotFat,
+    /// The card did not answer or reported errors.
+    CardError,
+    /// The EmberMesh folder on the card is damaged.
+    HeaderDamaged,
+    /// The card holds older data than this node last saw; the user decides whether to go on.
+    RolledBack,
+}
+
+/// What the storage task is busy with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageJob {
+    /// Opening the card.
+    Opening,
+    /// Writing a backup.
+    Backup,
+    /// Deleting the folders of other identities.
+    DeleteOld,
+}
+
+/// State of the card store.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StorageState {
+    /// No card in the slot.
+    #[default]
+    NoCard,
+    /// A card was found and is being read.
+    Starting,
+    /// The card has no folder for this node: the user is asked once whether to use it.
+    NeedsConsent,
+    /// In use.
+    Ready,
+    /// The card stopped answering; the node keeps retrying.
+    Lost,
+    /// The card cannot be used.
+    NotReadable(NotReadable),
+    /// A long job is running.
+    Working {
+        /// The job.
+        what: StorageJob,
+        /// Progress, 0..=100.
+        pct: u8,
+    },
+}
+
+/// What the UI shows about the card.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StorageStatus {
+    /// State.
+    pub state: StorageState,
+    /// Card size in MB (meaningful while the card is in use).
+    pub total_mb: u32,
+    /// Free space in MB.
+    pub free_mb: u32,
+    /// Messages stored on the card.
+    pub messages: u32,
+    /// Unix seconds of the newest backup.
+    pub last_backup: Option<u32>,
+    /// Backups on the card; a change after a job means it wrote one.
+    pub backups: u16,
+    /// The card is 80% full or more.
+    pub warn: bool,
+    /// Folders of other identities on the card (unreadable with this node's key).
+    pub other_ids: u8,
+    /// "Keep extra contacts on the card" is on (a setting of the node, off by default). It takes
+    /// effect at once, with no restart. The bridge reports it; the storage task does not.
+    pub overflow: bool,
+    /// Some stored data is damaged (the node skipped it).
+    pub damaged: bool,
+    /// The card's index was rebuilt; with `RolledBack` the card may be older than expected.
+    pub rebuilt: bool,
+}
+
+/// A request from the UI to the storage task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageCommand {
+    /// Create this node's folder on the card and start using it.
+    UseCard,
+    /// Go on although the card is older than expected.
+    AcceptRollback,
+    /// Write a backup. The passphrase comes back through [`UiNode::take_backup_passphrase`].
+    Backup {
+        /// Also store the node's private key.
+        include_identity: bool,
+    },
+    /// Delete the backup whose passphrase the user did not save (cancels it if still running).
+    DeleteBackup,
+    /// Delete the folders of other identities.
+    DeleteOtherIds,
+    /// Turn "Keep extra contacts on the card" on or off. The node applies it (the storage task
+    /// never sees this command); it is accepted in every card state.
+    SetOverflow(bool),
+}
+
+/// Why a storage command was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageError {
+    /// A job is running; try again.
+    Busy,
+    /// No storage, or not in a state that takes this command.
+    Unavailable,
+}
+
+/// Longest passphrase, in bytes: 8 words of at most 8 letters and 7 dashes use 71.
+pub const PASSPHRASE_MAX: usize = 96;
+
+/// A backup passphrase: lowercase words joined with `-`, in a fixed buffer that is wiped on drop.
+///
+/// Not `Clone` and not `PartialEq`, so copies are not made by accident; `Debug` prints nothing
+/// of the contents.
+pub struct Passphrase {
+    buf: zeroize::Zeroizing<[u8; PASSPHRASE_MAX]>,
+    len: u8,
+}
+
+impl Passphrase {
+    /// An empty passphrase.
+    pub fn new() -> Self {
+        Passphrase {
+            buf: zeroize::Zeroizing::new([0; PASSPHRASE_MAX]),
+            len: 0,
+        }
+    }
+
+    /// Replaces the contents. Returns false (and leaves it empty) when `s` is longer than
+    /// [`PASSPHRASE_MAX`].
+    pub fn set(&mut self, s: &[u8]) -> bool {
+        self.clear();
+        if s.len() > PASSPHRASE_MAX {
+            return false;
+        }
+        self.buf[..s.len()].copy_from_slice(s);
+        self.len = s.len() as u8;
+        true
+    }
+
+    /// Wipes the contents.
+    pub fn clear(&mut self) {
+        zeroize::Zeroize::zeroize(&mut *self.buf);
+        self.len = 0;
+    }
+
+    /// Length in bytes.
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    /// True when empty.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len as usize]
+    }
+
+    /// Word `i` (0 based) of the `-` separated passphrase.
+    pub fn word(&self, i: usize) -> Option<&[u8]> {
+        self.as_bytes().split(|&b| b == b'-').nth(i)
+    }
+
+    /// Test hook: every byte of the buffer is zero.
+    #[cfg(test)]
+    pub(crate) fn is_wiped(&self) -> bool {
+        self.len == 0 && self.buf.iter().all(|&b| b == 0)
+    }
+}
+
+impl Default for Passphrase {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// The words must not reach logs through `{:?}`.
+impl core::fmt::Debug for Passphrase {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Passphrase")
+            .field("len", &self.len)
+            .field("words", &format_args!("<redacted>"))
+            .finish()
+    }
 }
 
 /// What the UI needs from the node.
@@ -387,6 +654,25 @@ pub trait UiNode {
     fn mark_read(&mut self, conv: ConvId);
     /// Sends an advert; the result arrives as [`NodeEvent::AdvertDone`].
     fn send_advert(&mut self, kind: AdvertKind);
+    /// State of the microSD card store. The default is "no card", so a node without storage
+    /// needs no code.
+    fn storage(&self) -> StorageStatus {
+        StorageStatus::default()
+    }
+    /// Asks the storage task to do something; progress arrives through [`UiNode::storage`].
+    /// The default refuses every command.
+    fn storage_command(&mut self, _cmd: StorageCommand) -> Result<(), StorageError> {
+        Err(StorageError::Unavailable)
+    }
+    /// One-shot: moves the passphrase of the backup being written into `out` and forgets its own
+    /// copy. Returns false when none is waiting. The default has none.
+    fn take_backup_passphrase(&mut self, _out: &mut Passphrase) -> bool {
+        false
+    }
+    /// Recently received packets, newest first, for the Radio packet log. The UI reads them again
+    /// when [`Revisions::packets`] moves and keeps at most the first `max`; the node may stop
+    /// early. The default has none, so a node without a packet log needs no code.
+    fn for_each_packet(&self, _max: usize, _f: &mut dyn FnMut(&PacketInfo)) {}
 }
 
 #[cfg(test)]
@@ -406,5 +692,23 @@ mod tests {
         assert!(s.contains("<set>") && !s.contains("123456"), "{s}");
         let b = BleInfo { pin: None, ..b };
         assert!(format!("{b:?}").contains("pin: None"));
+    }
+
+    #[test]
+    fn passphrase_debug_is_redacted_and_clear_wipes() {
+        let mut p = Passphrase::new();
+        assert!(p.set(b"alpha-bravo-charlie"));
+        let s = format!("{p:?}");
+        assert!(
+            !s.contains("alpha") && !s.contains("bravo") && s.contains("redacted"),
+            "{s}"
+        );
+        assert_eq!(p.word(1), Some(&b"bravo"[..]));
+        assert_eq!(p.word(3), None);
+        p.clear();
+        assert!(p.is_wiped());
+        assert!(!p.set(&[b'a'; PASSPHRASE_MAX + 1]));
+        assert!(p.is_empty());
+        assert!(p.set(&[b'a'; PASSPHRASE_MAX]));
     }
 }

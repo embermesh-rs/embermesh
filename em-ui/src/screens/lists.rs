@@ -1,11 +1,15 @@
-//! The Chats, Contacts and Channels lists: one row layout, three data sources.
+//! The Chats and Contacts sections of the COARSE UI: one row layout, two data sources.
+//!
+//! Chats merges the conversations and the channels (a channel with no messages yet is listed
+//! after the conversations), with an All / DMs / Channels filter in the header. Contacts has an
+//! All / Rpt / Comp / Room filter. Typing narrows either list by name.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use heapless::String as HString;
 
-use crate::app::{Tab, Ui};
+use crate::app::{Section, Ui};
 use crate::format::{self, fmt};
 use crate::geom::Rect;
 use crate::model::{
@@ -25,8 +29,13 @@ pub struct ListState {
     pub top: usize,
     /// Filter text typed so far.
     pub filter: String,
-    /// Indices into the data of the items passing the filter, in order.
+    /// Indices into the data of the items passing the filter, in order. For Chats an index past
+    /// the conversations is a channel: `convs.len() + i` is `channels[i]`.
     pub visible: Vec<u16>,
+    /// The chosen header filter pill (0 = All).
+    pub kind: usize,
+    /// The keyboard focus is on the header pills instead of the rows.
+    pub on_pills: bool,
 }
 
 impl ListState {
@@ -119,7 +128,7 @@ struct RowView {
     unread: u16,
 }
 
-fn contact_kind_word(k: ContactKind) -> &'static str {
+pub(crate) fn contact_kind_word(k: ContactKind) -> &'static str {
     match k {
         ContactKind::Companion => "Companion",
         ContactKind::Repeater => "Repeater",
@@ -186,32 +195,62 @@ fn contact_row(c: &ContactSummary, age_s: Option<u32>) -> RowView {
     }
 }
 
-fn channel_row(c: &ChannelSummary, now: Option<u32>) -> RowView {
-    let t = c.last_time.map(|t| format::list_time(now, t));
-    let line2 = match t.as_ref().filter(|t| !t.is_empty()) {
-        Some(t) => fmt!(64, "{} \u{b7} {}", channel_kind_word(c.kind), t),
-        None => fmt!(64, "{}", channel_kind_word(c.kind)),
-    };
+/// A channel without messages yet, listed in Chats after the conversations.
+fn channel_row(c: &ChannelSummary) -> RowView {
     RowView {
         title: fmt!(40, "{}", c.name),
-        tag: HString::new(),
+        tag: fmt!(12, "{}", channel_kind_word(c.kind)),
         right: HString::new(),
-        line2,
+        line2: fmt!(64, "No messages yet"),
         unread: c.unread,
     }
 }
 
-fn row_view(ui: &Ui, tab: Tab, data_idx: usize) -> Option<RowView> {
+/// Labels of the Chats filter pills.
+pub const CHAT_KINDS: [&str; 3] = ["All", "DMs", "Channels"];
+/// Labels of the Contacts filter pills.
+pub const CONTACT_KINDS: [&str; 4] = ["All", "Rpt", "Comp", "Room"];
+
+/// The filter pill labels of a list section.
+pub fn kinds(section: Section) -> &'static [&'static str] {
+    match section {
+        Section::Contacts => &CONTACT_KINDS,
+        _ => &CHAT_KINDS,
+    }
+}
+
+/// True when a conversation passes Chats filter pill `kind`.
+pub fn chat_kind_matches(id: crate::model::ConvId, kind: usize) -> bool {
+    match kind {
+        1 => matches!(id, crate::model::ConvId::Dm(_)),
+        2 => matches!(id, crate::model::ConvId::Channel(_)),
+        _ => true,
+    }
+}
+
+/// True when a contact passes Contacts filter pill `kind`.
+pub fn contact_kind_matches(k: ContactKind, kind: usize) -> bool {
+    match kind {
+        1 => k == ContactKind::Repeater,
+        2 => k == ContactKind::Companion,
+        3 => k == ContactKind::Room,
+        _ => true,
+    }
+}
+
+fn row_view(ui: &Ui, section: Section, data_idx: usize) -> Option<RowView> {
     let now = ui.now_unix();
-    match tab {
-        Tab::Chats => ui.convs.get(data_idx).map(|c| chat_row(c, now)),
-        Tab::Contacts => ui.contacts.get(data_idx).map(|c| {
+    match section {
+        Section::Chats => match ui.convs.get(data_idx) {
+            Some(c) => Some(chat_row(c, now)),
+            None => ui.channels.get(data_idx - ui.convs.len()).map(channel_row),
+        },
+        Section::Contacts => ui.contacts.get(data_idx).map(|c| {
             let age = c
                 .last_heard_age_s
                 .map(|a| a.saturating_add(ui.now_ms.wrapping_sub(ui.contacts_at_ms) / 1000));
             contact_row(c, age)
         }),
-        Tab::Channels => ui.channels.get(data_idx).map(|c| channel_row(c, now)),
         _ => None,
     }
 }
@@ -269,26 +308,29 @@ fn draw_row(
 }
 
 /// What the empty list says.
-fn empty_text(tab: Tab, filter: &str) -> String {
+fn empty_text(section: Section, filter: &str, kind: usize) -> String {
+    let what = match section {
+        Section::Chats => "chats",
+        _ => "contacts",
+    };
     if !filter.is_empty() {
-        let what = match tab {
-            Tab::Chats => "chats",
-            Tab::Contacts => "contacts",
-            _ => "channels",
-        };
         return alloc::format!("No {what} match '{filter}'. Backspace clears.");
     }
-    String::from(match tab {
-        Tab::Chats => "No conversations yet. Open Contacts and press Enter on a name to start one.",
-        Tab::Contacts => "No contacts yet. Send an advert from Home and wait for others to answer.",
-        _ => "No channels. Join one from the phone app.",
+    if kind > 0 {
+        return alloc::format!("No {what} of this kind. Press , or . to change the filter.");
+    }
+    String::from(match section {
+        Section::Chats => {
+            "No conversations yet. Open Contacts and press Enter on a name to start one."
+        }
+        _ => "No contacts yet. Send an advert from Radio and wait for others to answer.",
     })
 }
 
-/// Paints one list tab.
-pub fn paint(ui: &Ui, p: &mut Paint<'_, '_>, tab: Tab) {
-    let ls = &ui.lists[tab.list_index()];
-    let accent = tab.accent();
+/// Paints a list section's content (the header is painted by the caller).
+pub fn paint(ui: &Ui, p: &mut Paint<'_, '_>, section: Section) {
+    let ls = &ui.lists[section.list_index()];
+    let accent = section.accent();
     if !ui.loaded {
         for i in 0..3u16 {
             let r = Rect::new(0, CONTENT.y + i * ROW_H, 317, ROW_H);
@@ -307,7 +349,7 @@ pub fn paint(ui: &Ui, p: &mut Paint<'_, '_>, tab: Tab) {
         return;
     }
     if ls.is_empty() {
-        let msg = empty_text(tab, &ls.filter);
+        let msg = empty_text(section, &ls.filter, ls.kind);
         p.cell(
             CONTENT,
             |h| {
@@ -325,10 +367,10 @@ pub fn paint(ui: &Ui, p: &mut Paint<'_, '_>, tab: Tab) {
         let Some(&di) = ls.visible.get(pos) else {
             break;
         };
-        let Some(v) = row_view(ui, tab, di as usize) else {
+        let Some(v) = row_view(ui, section, di as usize) else {
             continue;
         };
-        let focused = pos == ls.sel;
+        let focused = pos == ls.sel && !ls.on_pills;
         let r = row_rect(row);
         p.cell(
             r,

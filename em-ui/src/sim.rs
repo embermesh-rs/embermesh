@@ -71,8 +71,22 @@ pub struct FakeNode {
     pub sent: Vec<String>,
     /// Adverts requested.
     pub adverts: Vec<AdvertKind>,
+    /// Card state; edit through [`FakeNode::set_storage`] so the revision moves.
+    pub storage: StorageStatus,
+    /// Storage commands received, oldest first.
+    pub storage_cmds: Vec<StorageCommand>,
+    /// Refuses every storage command with this error, when set.
+    pub storage_error: Option<StorageError>,
+    /// The passphrase of the backup in progress, until the UI takes it.
+    pub pending_passphrase: Option<Passphrase>,
+    /// The packet log, newest first; edit through [`FakeNode::log_packet`].
+    pub packets: Vec<PacketInfo>,
     next_id: u32,
 }
+
+/// The words of the fake backup passphrase (eight letters in several, to test the widths).
+pub const SAMPLE_PASSPHRASE: &str =
+    "mushroom-shuffle-umbrella-whisper-tomorrow-zebra-orphan-cabbage";
 
 impl FakeNode {
     fn base_status() -> NodeStatus {
@@ -130,6 +144,11 @@ impl FakeNode {
             send_error: None,
             sent: Vec::new(),
             adverts: Vec::new(),
+            storage: StorageStatus::default(),
+            storage_cmds: Vec::new(),
+            storage_error: None,
+            pending_passphrase: None,
+            packets: Vec::new(),
             next_id: 1,
         };
         n.status.last_heard = None;
@@ -343,6 +362,34 @@ impl FakeNode {
         );
 
         n.rebuild_convs(&[amelie, public, hopper, trail, longname, ops]);
+        for (ago, kind, from, hops, snr, rssi) in [
+            (
+                4_000u32,
+                0x04u8,
+                "Fern Hill Lookout",
+                2u8,
+                Some(-40i8),
+                Some(-118i16),
+            ),
+            (3_000, 0x05, "", 3, Some(-12), Some(-104)),
+            (1_500, 0x03, "", 0, Some(30), Some(-71)),
+            (900, 0x08, "Bj\u{f6}rn", 1, Some(6), Some(-95)),
+            (600, 0x04, "Am\u{e9}lie", 2, Some(18), Some(-88)),
+            (420, 0x02, "Am\u{e9}lie", 2, Some(10), Some(-90)),
+            (360, 0x02, "Am\u{e9}lie", 2, Some(10), Some(-91)),
+            (200, 0x09, "", 1, None, Some(-99)),
+            (125, 0x04, "Hopper-rpt", 0, Some(-32), Some(-108)),
+            (40, 0x0E, "", 0, Some(-60), Some(-121)),
+        ] {
+            n.log_packet(PacketInfo {
+                time: Some(SAMPLE_NOW - ago),
+                kind: PacketKind::from_payload_type(kind),
+                from: name(from),
+                hops,
+                snr_x4: snr,
+                rssi_dbm: rssi,
+            });
+        }
         for c in &mut n.convs {
             c.unread = match c.id {
                 x if x == amelie => 2,
@@ -452,6 +499,40 @@ impl FakeNode {
             c.unread = u;
         }
         self.refresh_counts();
+    }
+
+    /// A sample node with a card in use: 15 GB, a fifth full, two backups.
+    pub fn with_card() -> Self {
+        let mut n = Self::sample();
+        n.set_storage(|s| {
+            *s = StorageStatus {
+                state: StorageState::Ready,
+                total_mb: 15_193,
+                free_mb: 12_410,
+                messages: 18_342,
+                last_backup: Some(SAMPLE_NOW - 3 * 86_400 - 5_000),
+                backups: 2,
+                warn: false,
+                other_ids: 0,
+                overflow: false,
+                damaged: false,
+                rebuilt: false,
+            };
+        });
+        n
+    }
+
+    /// Edits the card state, moves the storage revision and queues the event.
+    pub fn set_storage(&mut self, f: impl FnOnce(&mut StorageStatus)) {
+        f(&mut self.storage);
+        self.revs.storage += 1;
+        self.events.push_back(NodeEvent::Storage);
+    }
+
+    /// Logs a received packet (it becomes the newest) and moves the packet revision.
+    pub fn log_packet(&mut self, p: PacketInfo) {
+        self.packets.insert(0, p);
+        self.revs.packets += 1;
     }
 
     /// Bumps the status revision after editing [`FakeNode::status`].
@@ -663,6 +744,51 @@ impl UiNode for FakeNode {
         self.adverts.push(kind);
         self.events.push_back(NodeEvent::AdvertDone(Ok(())));
     }
+
+    fn storage(&self) -> StorageStatus {
+        self.storage
+    }
+
+    fn storage_command(&mut self, cmd: StorageCommand) -> Result<(), StorageError> {
+        if let Some(e) = self.storage_error {
+            return Err(e);
+        }
+        self.storage_cmds.push(cmd);
+        match cmd {
+            StorageCommand::UseCard | StorageCommand::AcceptRollback => {
+                self.set_storage(|s| s.state = StorageState::Ready);
+            }
+            StorageCommand::Backup { .. } => {
+                let mut p = Passphrase::new();
+                p.set(SAMPLE_PASSPHRASE.as_bytes());
+                self.pending_passphrase = Some(p);
+                self.set_storage(|s| {
+                    s.state = StorageState::Working {
+                        what: StorageJob::Backup,
+                        pct: 0,
+                    }
+                });
+            }
+            StorageCommand::DeleteBackup => {
+                self.set_storage(|s| s.state = StorageState::Ready);
+            }
+            StorageCommand::DeleteOtherIds => self.set_storage(|s| s.other_ids = 0),
+            StorageCommand::SetOverflow(on) => self.set_storage(|s| s.overflow = on),
+        }
+        Ok(())
+    }
+
+    fn take_backup_passphrase(&mut self, out: &mut Passphrase) -> bool {
+        match self.pending_passphrase.take() {
+            // The taken copy drops (and wipes) here.
+            Some(p) => out.set(p.as_bytes()),
+            None => false,
+        }
+    }
+
+    fn for_each_packet(&self, max: usize, f: &mut dyn FnMut(&PacketInfo)) {
+        self.packets.iter().take(max).for_each(f);
+    }
 }
 
 // ---- rendering -----------------------------------------------------------------------------
@@ -802,35 +928,59 @@ pub fn drag(ui: &mut Ui, node: &mut FakeNode, from: (u16, u16), to: (u16, u16), 
     }
 }
 
-/// A synced UI over a node: the starting point of most scenarios.
+/// A synced UI over a node with the boot splash already gone: the starting point of most
+/// scenarios.
 pub fn booted(node: &mut FakeNode) -> Ui {
     let mut ui = Ui::new();
     ui.sync(node, 1000);
+    ui.skip_splash();
     ui
 }
 
-/// Every named screen state, built by driving the UI like a user would.
+/// Every named screen state of the COARSE UI, built by driving the UI like a user would.
 pub fn scenarios() -> Vec<(&'static str, Ui)> {
     let mut out: Vec<(&'static str, Ui)> = Vec::new();
     let t = 2000;
 
+    // The boot splash, with the version the node reported.
+    out.push(("splash", {
+        let mut n = FakeNode::starting();
+        let mut ui = Ui::new();
+        ui.sync(&mut n, 10);
+        ui
+    }));
     // Loading: nothing synced yet.
     out.push(("chats-loading", {
         let mut ui = Ui::new();
+        ui.skip_splash();
         ui.input(InputEvent::Key(Key::Char(b'c')), &mut FakeNode::empty(), 10);
         ui
     }));
 
+    // Home.
     let mut n = FakeNode::sample();
     out.push(("home", booted(&mut n)));
     {
         let mut ui = booted(&mut n);
-        key(&mut ui, &mut n, b'a', t);
-        out.push(("home-advert-sheet", ui));
+        ball(&mut ui, &mut n, 1, 0, t);
+        ball(&mut ui, &mut n, 0, 1, t);
+        out.push(("home-focus-storage", ui));
         let mut ui = booted(&mut n);
         ball(&mut ui, &mut n, 0, 1, t);
         ball(&mut ui, &mut n, 0, 1, t);
-        out.push(("home-focus-advert", ui));
+        out.push(("home-focus-strip", ui));
+        let mut ui = booted(&mut n);
+        ball(&mut ui, &mut n, 0, 1, t);
+        ball(&mut ui, &mut n, 0, 1, t);
+        ball(&mut ui, &mut n, 0, 1, t);
+        ball(&mut ui, &mut n, 0, 1, t);
+        out.push(("home-focus-strip-channel", ui));
+        let mut ui = booted(&mut n);
+        ball(&mut ui, &mut n, 0, 1, t);
+        ball(&mut ui, &mut n, 0, 1, t);
+        ball(&mut ui, &mut n, 0, 1, t);
+        type_str(&mut ui, &mut n, "On my way, save me a seat", t);
+        out.push(("home-quick-reply", ui));
     }
     let mut ns = FakeNode::starting();
     out.push(("home-radio-starting", booted(&mut ns)));
@@ -856,6 +1006,15 @@ pub fn scenarios() -> Vec<(&'static str, Ui)> {
     key(&mut ui, &mut n, b'c', t);
     type_str(&mut ui, &mut n, "zzz", t);
     out.push(("chats-filter-no-match", ui));
+    let mut ui = booted(&mut n);
+    key(&mut ui, &mut n, b'c', t);
+    type_str(&mut ui, &mut n, "..", t);
+    out.push(("chats-channels", ui));
+    let mut ui = booted(&mut n);
+    key(&mut ui, &mut n, b'c', t);
+    ball(&mut ui, &mut n, 0, -1, t);
+    ball(&mut ui, &mut n, 1, 0, t);
+    out.push(("chats-pills-focus", ui));
     let mut ui = booted(&mut ne);
     key(&mut ui, &mut ne, b'c', t);
     out.push(("chats-empty", ui));
@@ -872,37 +1031,66 @@ pub fn scenarios() -> Vec<(&'static str, Ui)> {
     out.push(("contacts-scrolled", ui));
     let mut ui = booted(&mut n);
     key(&mut ui, &mut n, b'o', t);
+    key(&mut ui, &mut n, b'.', t);
+    out.push(("contacts-repeaters", ui));
+    let mut ui = booted(&mut n);
+    key(&mut ui, &mut n, b'o', t);
     key(&mut ui, &mut n, 13, t); // Hopper-rpt: a repeater, so details
     out.push(("contacts-details-sheet", ui));
     let mut ui = booted(&mut ne);
     key(&mut ui, &mut ne, b'o', t);
     out.push(("contacts-empty", ui));
 
-    // Channels.
+    // Apps.
     let mut ui = booted(&mut n);
-    key(&mut ui, &mut n, b'h', t);
-    out.push(("channels", ui));
-    let mut ui = booted(&mut ne);
-    key(&mut ui, &mut ne, b'h', t);
-    out.push(("channels-empty", ui));
+    key(&mut ui, &mut n, b'a', t);
+    out.push(("apps", ui));
 
-    // Info.
+    // Radio.
     let mut ui = booted(&mut n);
-    key(&mut ui, &mut n, b'i', t);
-    out.push(("info", ui));
+    key(&mut ui, &mut n, b'r', t);
+    out.push(("radio", ui));
     let mut ui = booted(&mut n);
-    key(&mut ui, &mut n, b'i', t);
-    for _ in 0..12 {
-        ball(&mut ui, &mut n, 0, 1, t);
-    }
-    out.push(("info-scrolled", ui));
-    let mut ui = booted(&mut n);
-    key(&mut ui, &mut n, b'i', t);
+    key(&mut ui, &mut n, b'r', t);
     key(&mut ui, &mut n, 13, t);
-    for _ in 0..8 {
-        ball(&mut ui, &mut n, 0, 1, t);
+    out.push(("radio-advert-sheet", ui));
+    let mut ui = booted(&mut n);
+    key(&mut ui, &mut n, b'r', t);
+    key(&mut ui, &mut n, b'p', t);
+    out.push(("radio-packets", ui));
+    let mut ui = booted(&mut ne);
+    key(&mut ui, &mut ne, b'r', t);
+    key(&mut ui, &mut ne, b'p', t);
+    out.push(("radio-packets-empty", ui));
+    let mut ui = booted(&mut ns);
+    key(&mut ui, &mut ns, b'r', t);
+    out.push(("radio-starting", ui));
+
+    // Settings.
+    let mut ui = booted(&mut n);
+    key(&mut ui, &mut n, b'e', t);
+    out.push(("settings", ui));
+    for (name, downs) in [
+        ("settings-device", 0),
+        ("settings-radio", 1),
+        ("settings-bluetooth", 2),
+        ("settings-keys", 4),
+    ] {
+        let mut ui = booted(&mut n);
+        key(&mut ui, &mut n, b'e', t);
+        for _ in 0..downs {
+            ball(&mut ui, &mut n, 0, 1, t);
+        }
+        key(&mut ui, &mut n, 13, t);
+        out.push((name, ui));
     }
-    out.push(("info-pin-revealed", ui));
+    let mut ui = booted(&mut n);
+    key(&mut ui, &mut n, b'e', t);
+    ball(&mut ui, &mut n, 0, 1, t);
+    ball(&mut ui, &mut n, 0, 1, t);
+    key(&mut ui, &mut n, 13, t);
+    key(&mut ui, &mut n, 13, t);
+    out.push(("settings-bluetooth-pin-revealed", ui));
 
     // Chats opened.
     let mut ui = booted(&mut n);
@@ -980,7 +1168,185 @@ pub fn scenarios() -> Vec<(&'static str, Ui)> {
     );
     ui.sync(&mut n4, t);
     out.push(("home-toast", ui));
+    storage_scenarios(&mut out);
     out
+}
+
+/// A synced UI on the Storage screen of a node whose card is in `state` (the node's other
+/// storage numbers are those of [`FakeNode::with_card`]).
+pub fn storage_screen(
+    state: StorageState,
+    edit: impl FnOnce(&mut StorageStatus),
+) -> (FakeNode, Ui) {
+    let mut n = FakeNode::with_card();
+    n.set_storage(|s| s.state = StorageState::NoCard);
+    let mut ui = booted(&mut n);
+    key(&mut ui, &mut n, b's', 2000);
+    n.set_storage(|s| {
+        s.state = state;
+        edit(s);
+    });
+    ui.sync(&mut n, 2100);
+    (n, ui)
+}
+
+/// A UI showing the passphrase page of a backup that was just started.
+pub fn passphrase_page() -> (FakeNode, Ui) {
+    let (mut n, mut ui) = storage_screen(StorageState::Ready, |_| {});
+    key(&mut ui, &mut n, 13, 3000); // Back up now
+    (n, ui)
+}
+
+fn storage_scenarios(out: &mut Vec<(&'static str, Ui)>) {
+    let t = 2000;
+    // The Storage tile follows the card.
+    let mut n = FakeNode::with_card();
+    n.set_storage(|s| {
+        s.warn = true;
+        s.free_mb = 2_900;
+    });
+    out.push(("home-storage-warn", booted(&mut n)));
+    let mut n = FakeNode::with_card();
+    n.set_storage(|s| s.damaged = true);
+    out.push(("home-storage-damaged", booted(&mut n)));
+    let mut n = FakeNode::with_card();
+    n.set_storage(|s| {
+        s.state = StorageState::Working {
+            what: StorageJob::Backup,
+            pct: 42,
+        }
+    });
+    out.push(("home-storage-working", booted(&mut n)));
+
+    // The Storage screen in each state.
+    let screens: [(&'static str, StorageState); 9] = [
+        ("storage-no-card", StorageState::NoCard),
+        ("storage-starting", StorageState::Starting),
+        ("storage-first-use", StorageState::NeedsConsent),
+        ("storage-ready", StorageState::Ready),
+        ("storage-lost", StorageState::Lost),
+        (
+            "storage-not-fat",
+            StorageState::NotReadable(NotReadable::NotFat),
+        ),
+        (
+            "storage-card-error",
+            StorageState::NotReadable(NotReadable::CardError),
+        ),
+        (
+            "storage-header-damaged",
+            StorageState::NotReadable(NotReadable::HeaderDamaged),
+        ),
+        (
+            "storage-rolled-back",
+            StorageState::NotReadable(NotReadable::RolledBack),
+        ),
+    ];
+    for (name, state) in screens {
+        out.push((name, storage_screen(state, |_| {}).1));
+    }
+    out.push((
+        "storage-working",
+        storage_screen(
+            StorageState::Working {
+                what: StorageJob::Backup,
+                pct: 63,
+            },
+            |_| {},
+        )
+        .1,
+    ));
+    out.push((
+        "storage-warn-full",
+        storage_screen(StorageState::Ready, |s| {
+            s.warn = true;
+            s.free_mb = 2_900;
+        })
+        .1,
+    ));
+    out.push((
+        "storage-damaged",
+        storage_screen(StorageState::Ready, |s| s.damaged = true).1,
+    ));
+    out.push((
+        "storage-rolled-back-rebuilt",
+        storage_screen(StorageState::NotReadable(NotReadable::RolledBack), |s| {
+            s.rebuilt = true
+        })
+        .1,
+    ));
+    let (mut n, mut ui) = storage_screen(StorageState::Ready, |_| {});
+    ball(&mut ui, &mut n, 0, 1, t);
+    key(&mut ui, &mut n, 13, t); // Include node key
+    out.push(("storage-include-key", ui));
+    let (mut n, mut ui) = storage_screen(StorageState::Ready, |s| s.other_ids = 2);
+    ball(&mut ui, &mut n, 0, 1, t);
+    key(&mut ui, &mut n, 13, t);
+    ball(&mut ui, &mut n, 0, 1, t);
+    ball(&mut ui, &mut n, 0, 1, t);
+    out.push(("storage-other-identities", ui));
+    let (mut n, mut ui) = storage_screen(StorageState::Ready, |s| s.other_ids = 2);
+    ball(&mut ui, &mut n, 0, 1, t);
+    ball(&mut ui, &mut n, 0, 1, t);
+    ball(&mut ui, &mut n, 0, 1, t);
+    key(&mut ui, &mut n, 13, t);
+    out.push(("storage-delete-old-dialog", ui));
+    // The overflow setting on, the row focused.
+    let (mut n, mut ui) = storage_screen(StorageState::Ready, |_| {});
+    ball(&mut ui, &mut n, 0, 1, t);
+    ball(&mut ui, &mut n, 0, 1, t);
+    key(&mut ui, &mut n, 13, t);
+    out.push(("storage-overflow-on", ui));
+
+    // Dialogs over Home.
+    let dialogs: [(&'static str, StorageState); 4] = [
+        ("dialog-first-use", StorageState::NeedsConsent),
+        (
+            "dialog-rolled-back",
+            StorageState::NotReadable(NotReadable::RolledBack),
+        ),
+        (
+            "dialog-not-fat",
+            StorageState::NotReadable(NotReadable::NotFat),
+        ),
+        ("dialog-card-lost", StorageState::Lost),
+    ];
+    for (name, state) in dialogs {
+        let mut n = FakeNode::with_card();
+        let mut ui = booted(&mut n);
+        n.set_storage(|s| s.state = state);
+        ui.sync(&mut n, t);
+        out.push((name, ui));
+    }
+    let mut n = FakeNode::with_card();
+    let mut ui = booted(&mut n);
+    n.set_storage(|s| {
+        s.state = StorageState::NotReadable(NotReadable::RolledBack);
+        s.rebuilt = true;
+    });
+    ui.sync(&mut n, t);
+    out.push(("dialog-rolled-back-rebuilt", ui));
+
+    // The passphrase page.
+    let (_n, ui) = passphrase_page();
+    out.push(("passphrase-show", ui));
+    let (mut n, mut ui) = passphrase_page();
+    key(&mut ui, &mut n, 13, 4000);
+    type_str(&mut ui, &mut n, "umbr", 4000);
+    out.push(("passphrase-confirm-word-3", ui));
+    let (mut n, mut ui) = passphrase_page();
+    key(&mut ui, &mut n, 13, 4000);
+    type_str(&mut ui, &mut n, "wrong", 4000);
+    key(&mut ui, &mut n, 13, 4000);
+    out.push(("passphrase-confirm-wrong", ui));
+    let (mut n, mut ui) = passphrase_page();
+    key(&mut ui, &mut n, 13, 4000);
+    type_str(&mut ui, &mut n, "umbrella", 4000);
+    key(&mut ui, &mut n, 13, 4000);
+    out.push(("passphrase-confirm-word-7", ui));
+    let (mut n, mut ui) = passphrase_page();
+    key(&mut ui, &mut n, 8, 4000); // Back: the abort question
+    out.push(("passphrase-abort-dialog", ui));
 }
 
 /// Renders every scenario into `dir` as `<name>.png` (1x) and `<name>@3x.png` when `big`.

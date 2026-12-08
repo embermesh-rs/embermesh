@@ -12,12 +12,15 @@ default = []
 sim = ["dep:png"]
 # Host-only: the font generator binary and its regeneration test (fontdue 0.9.5; never a firmware dependency).
 fontgen = ["dep:fontdue"]
+# Host-only: the boot splash logo generator binary and its regeneration test (reads PNGs with png).
+logogen = ["dep:png"]
 
 [dependencies]
 embedded-graphics-core = { version = "0.4", default-features = false }
 heapless = "0.9"
 fontdue = { version = "=0.9.5", optional = true }
 png = { version = "0.17", optional = true }
+zeroize = { version = "1.9", default-features = false }
 
 [dev-dependencies]
 png = "0.17"
@@ -26,6 +29,11 @@ png = "0.17"
 name = "fontgen"
 path = "src/bin/fontgen.rs"
 required-features = ["fontgen"]
+
+[[bin]]
+name = "logogen"
+path = "src/bin/logogen.rs"
+required-features = ["logogen"]
 
 [[example]]
 name = "render_all"

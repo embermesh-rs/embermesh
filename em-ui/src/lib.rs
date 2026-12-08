@@ -1,9 +1,12 @@
-//! T-Deck UI: node contract, retained widgets, screens, font tables, dirty-rect planner and a
-//! PNG simulator. `no_std` + `alloc`; std only under `cfg(test)` and the `sim` / `fontgen` features.
+//! T-Deck UI, the "COARSE UI": a home of six tiles (Chats, Contacts, Apps / Radio, Storage,
+//! Settings, whose hotkeys spell C-O-A-R-S-E) over a strip of recent traffic with quick reply,
+//! plus the node contract, retained widgets, screens, font tables, the boot splash logo, a
+//! dirty-rect planner and a PNG simulator. `no_std` + `alloc`; std only under `cfg(test)` and the
+//! `sim` / `fontgen` / `logogen` features.
 #![no_std]
 
 extern crate alloc;
-#[cfg(any(test, feature = "sim", feature = "fontgen"))]
+#[cfg(any(test, feature = "sim", feature = "fontgen", feature = "logogen"))]
 extern crate std;
 
 pub mod app;
@@ -15,11 +18,16 @@ pub mod fontgen;
 pub mod format;
 pub mod geom;
 pub mod input;
+pub mod logo;
+#[cfg(feature = "logogen")]
+pub mod logogen;
 pub mod model;
 pub mod paint;
 pub mod screens;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim;
+#[cfg(test)]
+mod storage_tests;
 #[cfg(test)]
 mod tests;
 pub mod text;

@@ -8,21 +8,30 @@
 //!
 //! Gestures:
 //! - tap: `Up` within [`TAP_SLOP_PX`] of `Down`, within [`TAP_MAX_MS`], on the same target;
-//! - vertical drag on a scrollable surface (lists, Info, chat history): the content follows the
-//!   finger in whole rows, no inertia; a drag is never a tap;
+//! - vertical drag on a scrollable surface (lists, Settings pages, the packet log, chat
+//!   history): the content follows the finger in whole rows, no inertia; a drag is never a tap;
 //! - anything else (horizontal movement, a big jump, an overlay appearing or going away under
 //!   the finger, a key event) cancels the gesture.
+//!
+//! Targets of the COARSE UI: the six Home tiles and the strip rows (while a quick reply is typed,
+//! only the row it answers, which opens the full chat with the draft); in a section the
+//! "‹ Home" back target, the header filter pills and the rows. A touch during the boot splash
+//! only ends it.
 
 use crate::input::{InputEvent, Key, TouchPhase};
-use crate::model::{MsgId, UiNode};
-use crate::screens::chat::{BACK_HIT, COMPOSE_HIT, DRAG_ROW_H, Focus, VIEW};
-use crate::screens::home::{self, ADVERT_HIT};
-use crate::screens::info;
+use crate::model::{ConvId, MsgId, UiNode};
+use crate::screens::chat::{COMPOSE_HIT, DRAG_ROW_H, Focus, VIEW};
+use crate::screens::home;
 use crate::screens::lists;
 use crate::screens::overlay::{Sheet, SheetHit, TOAST_GUARD_MS, TOAST_HIT, TOAST_MS};
-use crate::theme::{CONTENT, ROW_H, ROWS, TAB_W, TABS_HIT};
+use crate::screens::passphrase;
+use crate::screens::radio;
+use crate::screens::section;
+use crate::screens::settings;
+use crate::screens::storage;
+use crate::theme::{BACK_HIT, CONTENT, ROW_H, ROWS};
 
-use super::{Tab, Ui};
+use super::{Screen, Section, Ui};
 
 /// A tap ends within this many pixels (Euclidean) of where it began; more is a drag or a cancel.
 pub const TAP_SLOP_PX: i32 = 10;
@@ -44,17 +53,27 @@ pub const EDGE_RIGHT_X: u16 = 317;
 pub(crate) enum Target {
     /// Nothing: the touch is ignored (it may still scroll).
     Inert,
-    /// Tab `i` of the strip.
-    Tab(usize),
-    /// Home item 0 (Chats) or 1 (Contacts).
-    HomeRow(usize),
-    /// The Home "Send advert" button.
-    Advert,
+    /// Home tile `i`.
+    Tile(usize),
+    /// Home strip row `k`.
+    StripRow(usize),
+    /// The strip row a quick reply answers: opens the full chat with the draft.
+    QuickRow,
+    /// Filter pill `i` in a list section's header.
+    FilterPill(usize),
     /// The list row at this position among the visible items.
     ListRow(usize),
-    /// The Info PIN row.
+    /// Settings menu row `i`.
+    SettingsRow(usize),
+    /// The PIN row of the Bluetooth page.
     InfoPin,
-    /// The chat back arrow.
+    /// Radio action row `i`.
+    RadioAction(usize),
+    /// Row `i` of the Storage screen.
+    StorageRow(usize),
+    /// The button of the passphrase page.
+    PassButton,
+    /// The back target of a section, a page or a chat.
     Back,
     /// A message in the chat history.
     Message(MsgId),
@@ -75,6 +94,7 @@ pub(crate) enum Target {
 enum Surface {
     List,
     Info,
+    Packets,
     Chat,
 }
 
@@ -102,6 +122,8 @@ pub(crate) struct Gesture {
     /// Cancelled or swallowed: nothing happens until the finger lifts.
     dead: bool,
     overlays: Overlays,
+    /// The strip item under the finger at Down (strip rows only): the strip can re-sort before Up.
+    strip_key: Option<ConvId>,
 }
 
 /// Squared distance, widened so wild coordinates cannot overflow.
@@ -119,6 +141,15 @@ impl Ui {
 
     /// Entry point for [`InputEvent::Touch`]. The caller has already settled time and expiry.
     pub(super) fn touch_input(&mut self, x: u16, y: u16, phase: TouchPhase, node: &mut dyn UiNode) {
+        if self.splash {
+            // A touch ends the splash early; the whole gesture is swallowed.
+            if phase == TouchPhase::Down && self.screen_on {
+                self.last_input_ms = self.now_ms;
+                self.end_splash();
+            }
+            self.gesture = None;
+            return;
+        }
         match phase {
             TouchPhase::Down => self.touch_down(x, y, node),
             TouchPhase::Move => self.touch_move(x, y, node, false),
@@ -166,12 +197,25 @@ impl Ui {
         };
         // Pressed look: the keyboard focus follows the finger down.
         match target {
-            Target::HomeRow(i) => self.home_sel = i,
-            Target::Advert => self.home_sel = home::ITEMS - 1,
-            Target::ListRow(pos) => self.lists[self.tab.list_index()].sel = pos,
+            Target::Tile(i) => self.focus_tile(i),
+            Target::StripRow(k) => self.set_strip_focus(k),
+            Target::ListRow(pos) => {
+                if let Some(s) = self.section() {
+                    let ls = &mut self.lists[s.list_index()];
+                    ls.sel = pos;
+                    ls.on_pills = false;
+                }
+            }
+            Target::SettingsRow(i) => self.settings_sel = i,
+            Target::RadioAction(i) => self.radio.sel = i,
             Target::SheetButton(i) => {
                 if let Some(s) = self.sheet.as_mut() {
                     s.set_sel(i);
+                }
+            }
+            Target::StorageRow(i) => {
+                if let Some(v) = self.storage_view.as_mut() {
+                    v.sel = i;
                 }
             }
             _ => {}
@@ -188,6 +232,11 @@ impl Ui {
             dragging: false,
             dead,
             overlays: self.overlays(),
+            strip_key: if let Target::StripRow(_) = target {
+                self.strip_key
+            } else {
+                None
+            },
         });
     }
 
@@ -218,6 +267,13 @@ impl Ui {
         }
         // Up must still be on what Down latched.
         if self.hit(g.x as u16, g.y as u16) != g.target {
+            return;
+        }
+        // A strip row is the same item only if its identity matches: the strip may have
+        // re-sorted under the finger.
+        if let Target::StripRow(k) = g.target
+            && home::strip_items(self).get(k).and_then(home::item_key) != g.strip_key
+        {
             return;
         }
         self.tap(g.target, node);
@@ -254,7 +310,8 @@ impl Ui {
     fn drag(&mut self, g: &mut Gesture, dy: i32, node: &mut dyn UiNode) {
         let row_h = match g.surface {
             Some(Surface::List) => ROW_H as i32,
-            Some(Surface::Info) => info::ROW_H as i32,
+            Some(Surface::Info) => settings::ROW_H as i32,
+            Some(Surface::Packets) => radio::PACKET_ROW_H as i32,
             Some(Surface::Chat) => DRAG_ROW_H,
             None => return,
         };
@@ -266,10 +323,20 @@ impl Ui {
         g.applied_rows = rows;
         match g.surface {
             Some(Surface::List) => {
-                self.lists[self.tab.list_index()].scroll_top(-delta as isize);
+                if let Some(s) = self.section() {
+                    self.lists[s.list_index()].scroll_top(-delta as isize);
+                }
+            }
+            Some(Surface::Packets) => {
+                let max = self.packets.len().saturating_sub(radio::PACKET_ROWS);
+                self.radio.top = self
+                    .radio
+                    .top
+                    .saturating_add_signed(-delta as isize)
+                    .min(max);
             }
             Some(Surface::Info) => {
-                let max = self.info_rows.len().saturating_sub(info::VISIBLE);
+                let max = self.info_rows.len().saturating_sub(settings::VISIBLE);
                 self.info_top = self
                     .info_top
                     .saturating_add_signed(-delta as isize)
@@ -308,25 +375,33 @@ impl Ui {
     fn tap(&mut self, target: Target, node: &mut dyn UiNode) {
         match target {
             Target::Inert => {}
-            Target::Tab(i) => {
-                if let Some(&t) = Tab::ALL.get(i) {
-                    self.set_tab(t);
+            Target::Tile(i) => {
+                if let Some(&s) = Section::ALL.get(i) {
+                    self.open_section(s);
                 }
             }
-            Target::HomeRow(i) => {
-                self.home_sel = i;
-                self.activate(node);
+            Target::StripRow(k) => {
+                self.set_strip_focus(k);
+                self.open_strip_item(k, node);
             }
-            Target::Advert => {
-                self.home_sel = home::ITEMS - 1;
-                self.activate(node);
+            Target::QuickRow => self.quick_to_chat(node),
+            Target::FilterPill(i) => {
+                if let Some(s) = self.section() {
+                    self.set_list_kind(s, i);
+                }
             }
             Target::ListRow(pos) => {
-                self.lists[self.tab.list_index()].sel = pos;
-                self.activate(node);
+                if let Some(s) = self.section() {
+                    self.lists[s.list_index()].sel = pos;
+                    self.activate_list(s, node);
+                }
             }
-            Target::InfoPin => self.activate(node),
-            Target::Back => self.close_chat(),
+            Target::SettingsRow(i) => self.settings_open(i),
+            Target::InfoPin => self.reveal_pin(),
+            Target::RadioAction(i) => self.radio_activate(i),
+            Target::StorageRow(i) => self.storage_activate(i, node),
+            Target::PassButton => self.pass_button(),
+            Target::Back => self.go_back(),
             Target::Message(id) => {
                 if let Some(chat) = self.chat.as_mut()
                     && let Some(m) = chat.msgs.iter().find(|m| m.id == id)
@@ -368,7 +443,8 @@ impl Ui {
     /// What a touch at (`x`, `y`) would act on right now.
     fn hit(&self, x: u16, y: u16) -> Target {
         let (xi, yi) = (x as i32, y as i32);
-        if self.toast.is_some() && TOAST_HIT.contains(xi, yi) {
+        // While a quick reply is typed the toast must not take the user away from it.
+        if self.toast.is_some() && self.quick.is_none() && TOAST_HIT.contains(xi, yi) {
             return Target::Toast;
         }
         if let Some(sheet) = &self.sheet {
@@ -377,6 +453,15 @@ impl Ui {
                 SheetHit::Body => Target::Inert,
                 SheetHit::Button(i) => Target::SheetButton(i),
             };
+        }
+        if self.pass.active {
+            if BACK_HIT.contains(xi, yi) {
+                return Target::Back;
+            }
+            if passphrase::BUTTON.contains(xi, yi) {
+                return Target::PassButton;
+            }
+            return Target::Inert;
         }
         if let Some(chat) = &self.chat {
             if BACK_HIT.contains(xi, yi) {
@@ -395,37 +480,29 @@ impl Ui {
             }
             return Target::Inert;
         }
-        if TABS_HIT.contains(xi, yi) {
-            let i = (x / TAB_W) as usize;
-            return if i < Tab::ALL.len() {
-                Target::Tab(i)
-            } else {
-                Target::Inert
-            };
+        let s = match self.screen {
+            Screen::Home => return self.home_hit(xi, yi),
+            Screen::Section(s) => s,
+        };
+        if BACK_HIT.contains(xi, yi) {
+            return Target::Back;
         }
-        match self.tab {
-            Tab::Home => {
-                if self.status.is_some() {
-                    if let Some(i) =
-                        (0..home::ITEMS - 1).find(|&i| home::item_rect(i).contains(xi, yi))
-                    {
-                        return Target::HomeRow(i);
-                    }
-                    if self.status.as_ref().is_some_and(home::advert_available)
-                        && ADVERT_HIT.contains(xi, yi)
-                    {
-                        return Target::Advert;
-                    }
+        match s {
+            Section::Storage => {
+                if let Some(view) = &self.storage_view {
+                    let l = storage::layout(&self.storage, view.include_identity, view.sel);
+                    return storage::row_at(&l, x, y).map_or(Target::Inert, Target::StorageRow);
                 }
             }
-            Tab::Info => {
-                if info::pin_row_hit(&self.info_rows, self.info_top, x, y) {
-                    return Target::InfoPin;
+            Section::Chats | Section::Contacts => {
+                let labels = lists::kinds(s);
+                if let Some(i) = (0..labels.len())
+                    .find(|&i| section::pill_hit(labels, i).is_some_and(|r| r.contains(xi, yi)))
+                {
+                    return Target::FilterPill(i);
                 }
-            }
-            t => {
                 if self.loaded {
-                    let ls = &self.lists[t.list_index()];
+                    let ls = &self.lists[s.list_index()];
                     if let Some(pos) = (0..ROWS)
                         .find(|&r| lists::row_hit(r).contains(xi, yi))
                         .and_then(|r| ls.pos_at_row(r))
@@ -434,14 +511,60 @@ impl Ui {
                     }
                 }
             }
+            Section::Radio => {
+                if !self.radio.packets
+                    && let Some(st) = &self.status
+                {
+                    let first = if radio::advert_available(st) { 0 } else { 1 };
+                    if let Some(i) =
+                        (first..radio::ACTIONS).find(|&i| radio::action_rect(i).contains(xi, yi))
+                    {
+                        return Target::RadioAction(i);
+                    }
+                }
+            }
+            Section::Settings => match self.settings_page {
+                None if self.status.is_some() => {
+                    if let Some(i) = (0..settings::Entry::ALL.len())
+                        .find(|&i| settings::menu_row(i).contains(xi, yi))
+                    {
+                        return Target::SettingsRow(i);
+                    }
+                }
+                Some(settings::Entry::Bluetooth)
+                    if settings::pin_row_hit(&self.info_rows, self.info_top, x, y) =>
+                {
+                    return Target::InfoPin;
+                }
+                _ => {}
+            },
+            Section::Apps => {}
         }
         Target::Inert
+    }
+
+    /// What a touch on Home hits.
+    fn home_hit(&self, xi: i32, yi: i32) -> Target {
+        if self.quick.is_some() {
+            return if home::strip_row_rect(0).contains(xi, yi) {
+                Target::QuickRow
+            } else {
+                Target::Inert
+            };
+        }
+        if let Some(i) = (0..Section::ALL.len()).find(|&i| home::tile_rect(i).contains(xi, yi)) {
+            return Target::Tile(i);
+        }
+        let n = home::strip_items(self).len();
+        (0..n)
+            .find(|&k| home::strip_row_rect(k).contains(xi, yi))
+            .map_or(Target::Inert, Target::StripRow)
     }
 
     /// The surface a drag starting at (`x`, `y`) would scroll, if any.
     fn surface_at(&self, x: u16, y: u16) -> Option<Surface> {
         let (xi, yi) = (x as i32, y as i32);
-        if self.sheet.is_some() {
+        if self.sheet.is_some() || self.pass.active {
             return None;
         }
         if self.chat.is_some() {
@@ -450,10 +573,13 @@ impl Ui {
         if !CONTENT.contains(xi, yi) {
             return None;
         }
-        match self.tab {
-            Tab::Home => None,
-            Tab::Info => Some(Surface::Info),
-            _ => self.loaded.then_some(Surface::List),
+        match self.screen {
+            Screen::Section(Section::Chats | Section::Contacts) => {
+                self.loaded.then_some(Surface::List)
+            }
+            Screen::Section(Section::Settings) => self.settings_page.map(|_| Surface::Info),
+            Screen::Section(Section::Radio) => self.radio.packets.then_some(Surface::Packets),
+            _ => None,
         }
     }
 }
