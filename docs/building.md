@@ -183,7 +183,7 @@ either slot. It is measured on the `.bin`. The targets:
 | ESP-NOW bridge repeater | 863 KiB |
 | sensor, KISS | 424 KiB |
 | observer | 997 KiB |
-| repeater and room server uplink | 1105 KiB |
+| repeater and room server uplink | 1108 KiB |
 
 The build also fails if an ELF contains the text `fault test`, which marks the bench-only
 `fault-test` feature, and writes no files for it.
