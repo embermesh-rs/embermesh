@@ -2703,6 +2703,49 @@ fn gps_fix_sets_clock_position_and_blocks_phone_time() {
 }
 
 #[test]
+fn gps_fix_reaches_the_app_in_self_info_and_self_telemetry() {
+    use crate::cli::{GpsInfo, GpsState};
+    use crate::gps::GpsFix;
+    let mut n = Node::new(44);
+    let t = n.t;
+    let g = fake_gps(&mut n);
+    g.available.set(true);
+    g.enabled.set(true);
+    // The receiver's validated fix: Sydney, -33.8688 / 151.2093.
+    let (lat_ndeg, lon_ndeg) = (-33_868_800_000_i64, 151_209_300_000_i64);
+    g.info.set(Some(GpsInfo {
+        state: GpsState::Standby,
+        satellites: 8,
+        last_fix_age_s: 5,
+        next_search_s: 100,
+        acquiring_s: 0,
+        fix_live: false,
+        position_ndeg: Some((lat_ndeg, lon_ndeg)),
+    }));
+    g.fix.set(Some(GpsFix {
+        lat_ndeg,
+        lon_ndeg,
+        sats: 8,
+        at_ms: t,
+        ..GpsFix::default()
+    }));
+    n.step();
+    // APP_START: the live fix, in micro-degrees.
+    let r = n.one(&[CMD_APP_START, 1, 0, 0, 0, 0, 0, 0, b'm', b'c']);
+    let s = SelfInfo::decode(&r).expect("self info");
+    assert_eq!(
+        (s.lat, s.lon),
+        (-33_868_800, 151_209_300),
+        "SELF_INFO position"
+    );
+    // Self telemetry with every permission: the GPS record, 0.0001 deg in 3 bytes each.
+    let r = n.one(&[CMD_SEND_TELEMETRY_REQ, 0, 0, 0]);
+    assert_eq!(&r[12..14], &[1, 136], "{r:02x?}");
+    assert_eq!(&r[14..17], &[0xFA, 0xD5, 0x00], "lat -338688");
+    assert_eq!(&r[17..20], &[0x17, 0x12, 0x9D], "lon 1512093");
+}
+
+#[test]
 fn gps_device_switch_is_saved_in_the_prefs() {
     let mut n = Node::new(42);
     fake_gps(&mut n).toggle.set(Some(false));
