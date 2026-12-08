@@ -336,6 +336,10 @@ impl DelayNs for NoDelay {
 type Dut = Sx126x<Spi, Busy, Dio1, Out, Out, NoPin, NoDelay>;
 
 fn dut(f: &Shared) -> Dut {
+    dut_for(f, LoraChipKind::Sx1262)
+}
+
+fn dut_for(f: &Shared, kind: LoraChipKind) -> Dut {
     Sx126x::new(
         Spi(f.clone()),
         Sx126xPins {
@@ -346,7 +350,7 @@ fn dut(f: &Shared) -> Dut {
             tx_en: None,
         },
         NoDelay,
-        LoraChipKind::Sx1262,
+        kind,
     )
 }
 
@@ -507,16 +511,13 @@ fn init_sequence() {
     assert_eq!(u16::from_be_bytes([irq[3], irq[4]]), DIO1_MASK);
     assert_eq!(DIO1_MASK & (IRQ_PREAMBLE_DETECTED | IRQ_HEADER_ERR), 0);
     assert_eq!(fk.reg(REG_OCP), OCP_SX1262);
-    // Retention list: two entries, 0x08AC then 0x0889.
-    assert_eq!(fk.reg(REG_RETENTION_LIST), 2);
+    // Retention list: three entries, 0x08AC, 0x0889 then 0x08B5 (SX1262 only).
+    assert_eq!(fk.reg(REG_RETENTION_LIST), 3);
     assert_eq!(
-        [
-            fk.reg(REG_RETENTION_LIST + 1),
-            fk.reg(REG_RETENTION_LIST + 2),
-            fk.reg(REG_RETENTION_LIST + 3),
-            fk.reg(REG_RETENTION_LIST + 4)
-        ],
-        [0x08, 0xAC, 0x08, 0x89]
+        (1..=6)
+            .map(|i| fk.reg(REG_RETENTION_LIST + i))
+            .collect::<Vec<_>>(),
+        [0x08, 0xAC, 0x08, 0x89, 0x08, 0xB5]
     );
 }
 
@@ -527,7 +528,7 @@ fn init_is_idempotent_on_retention_list() {
     block_on(d.probe()).unwrap();
     block_on(d.init(&HW)).unwrap();
     block_on(d.init(&HW)).unwrap();
-    assert_eq!(f.borrow().reg(REG_RETENTION_LIST), 2);
+    assert_eq!(f.borrow().reg(REG_RETENTION_LIST), 3);
 }
 
 #[test]
@@ -537,7 +538,87 @@ fn retention_list_corrupt_count_is_reset() {
     let mut d = dut(&f);
     block_on(d.probe()).unwrap();
     block_on(d.init(&HW)).unwrap();
-    assert_eq!(f.borrow().reg(REG_RETENTION_LIST), 2);
+    assert_eq!(f.borrow().reg(REG_RETENTION_LIST), 3);
+}
+
+/// The 0x08B5 accesses in the SPI log, in order: `true` for a write.
+fn strong_signal_accesses(fk: &Fake) -> Vec<(bool, Vec<u8>)> {
+    fk.log
+        .iter()
+        .filter(|w| (w[0] == READ_REGISTER || w[0] == WRITE_REGISTER) && w[1..3] == [0x08, 0xB5])
+        .map(|w| (w[0] == WRITE_REGISTER, w[3..].to_vec()))
+        .collect()
+}
+
+#[test]
+fn init_sets_the_strong_signal_bit_and_keeps_the_others() {
+    let f = Fake::sx1262();
+    f.borrow_mut().regs.insert(REG_RX_STRONG_SIGNAL, 0xA0);
+    let mut d = dut(&f);
+    block_on(d.probe()).unwrap();
+    block_on(d.init(&HW)).unwrap();
+    let fk = f.borrow();
+    assert_eq!(fk.reg(REG_RX_STRONG_SIGNAL), 0xA1);
+    // One read then one write of the byte read with bit 0 set; the retention list entry is a
+    // write to 0x029F, not to the register.
+    let acc = strong_signal_accesses(&fk);
+    assert_eq!(acc.len(), 2, "{acc:?}");
+    assert!(!acc[0].0 && acc[1] == (true, std::vec![0xA1]));
+}
+
+#[test]
+fn configure_applies_the_strong_signal_bit_last() {
+    let f = Fake::sx1262();
+    let mut d = dut(&f);
+    block_on(d.probe()).unwrap();
+    block_on(d.init(&HW)).unwrap();
+    // Something cleared it since init (a cold chip, a calibration).
+    f.borrow_mut().regs.insert(REG_RX_STRONG_SIGNAL, 0x40);
+    f.borrow_mut().log.clear();
+    block_on(d.configure(&modem())).unwrap();
+    let fk = f.borrow();
+    assert_eq!(fk.reg(REG_RX_STRONG_SIGNAL), 0x41);
+    let acc = strong_signal_accesses(&fk);
+    assert_eq!(acc.len(), 2, "{acc:?}");
+    assert!(!acc[0].0 && acc[1] == (true, std::vec![0x41]));
+    // After the RX gain, so before the sleep that follows configuration.
+    let last_write = fk.log.iter().rposition(|w| w[0] == WRITE_REGISTER).unwrap();
+    assert_eq!(fk.log[last_write][1..3], [0x08, 0xB5]);
+}
+
+#[test]
+fn agc_reset_reapplies_the_strong_signal_bit_after_calibration() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    f.borrow_mut().regs.insert(REG_RX_STRONG_SIGNAL, 0x00);
+    block_on(d.agc_reset()).unwrap();
+    let fk = f.borrow();
+    assert_eq!(fk.reg(REG_RX_STRONG_SIGNAL), 0x01);
+    let cal = fk.log.iter().position(|w| w[0] == CALIBRATE).unwrap();
+    let wr = fk
+        .log
+        .iter()
+        .position(|w| w[0] == WRITE_REGISTER && w[1..3] == [0x08, 0xB5])
+        .unwrap();
+    assert!(cal < wr);
+    assert_eq!(strong_signal_accesses(&fk).len(), 2);
+}
+
+#[test]
+fn other_chips_leave_the_strong_signal_register_alone() {
+    let f = Fake::sx1262();
+    f.borrow_mut().regs.insert(REG_RX_STRONG_SIGNAL, 0x20);
+    let mut d = dut_for(&f, LoraChipKind::Sx1261);
+    let hw = LoraHwCaps {
+        chip: LoraChipKind::Sx1261,
+        ..HW
+    };
+    block_on(d.probe()).unwrap();
+    block_on(d.init(&hw)).unwrap();
+    block_on(d.agc_reset()).unwrap();
+    let fk = f.borrow();
+    assert!(strong_signal_accesses(&fk).is_empty());
+    assert_eq!(fk.reg(REG_RETENTION_LIST), 2);
 }
 
 #[test]
@@ -1315,7 +1396,7 @@ fn dc_start_sequence() {
     assert!(!ops.contains(&SET_RX), "no continuous SetRx");
     assert_eq!(d.mode(), Mode::Rx);
     // The retention list installed by init keeps the RX gain across the cycle's sleeps.
-    assert_eq!(fk.reg(REG_RETENTION_LIST), 2);
+    assert_eq!(fk.reg(REG_RETENTION_LIST), 3);
     assert_eq!(
         [
             fk.reg(REG_RETENTION_LIST + 1),

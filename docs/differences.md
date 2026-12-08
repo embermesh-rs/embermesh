@@ -610,8 +610,7 @@ differences:
 
 ## Boards
 
-- **RAK3401 + RAK13302 1 W**: the SX126x RX register patch for the SKY66122 front end is not
-  applied yet, so receive sensitivity may be slightly lower. GPS, WisBlock sensors and a display
+- **RAK3401 + RAK13302 1 W**: GPS, WisBlock sensors and a display
   are not wired. System OFF draws about 249 uA, where ZephCore leaves the PA rails on (about
   9.7 mA).
 - **RAK4631 WisBlock core** (nRF52840 and SX1262): untested on hardware, built but not released
@@ -831,7 +830,7 @@ not act on them.
 | The GPS guard (`gps guard`, `gps fence`, `gps ref`) | Not available (`Unknown command`) |
 | Forwarder role (two radios), repeater flood blacklists (`filter`) | Not available |
 | T-Echo e-paper controller sleeps while the screen is off | The controller stays awake |
-| Heltec `0x08B5` RX workaround kept across warm sleep; RAK3401 image on a RAK4631 core puts the unused SX1262 to sleep | Not applied |
+| RAK3401 image on a RAK4631 core puts the unused SX1262 to sleep | Not applied |
 | LR2021 SDK v2.1.0 (PRAM 0x16, new PA tables) | The older PRAM and tables |
 | Observer: RX watchdog and temperature recalibration, raw console line; WiFi reconnect pauses grow | Not checked against EmberMesh's own loops |
 

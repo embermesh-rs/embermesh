@@ -71,6 +71,9 @@ pub const REG_TX_MODULATION: u16 = 0x0889;
 pub const REG_AGC_RSSI_MEAS_CAL_H: u16 = 0x089C;
 pub const REG_AGC_RSSI_MEAS_CAL_L: u16 = 0x089D;
 pub const REG_RX_GAIN: u16 = 0x08AC;
+/// Undocumented receive register; bit 0 is the strong-signal fix (see `RX_STRONG_SIGNAL_FIX`).
+pub const REG_RX_STRONG_SIGNAL: u16 = 0x08B5;
+pub const RX_STRONG_SIGNAL_FIX: u8 = 0x01;
 pub const REG_AGC_GFORST_POWTHR: u16 = 0x08B9;
 pub const REG_TX_CLAMP_CFG: u16 = 0x08D8;
 pub const REG_OCP: u16 = 0x08E7;
