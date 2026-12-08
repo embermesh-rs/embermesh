@@ -323,6 +323,21 @@ show no UF2 drive. In that case flash over serial DFU instead:
 
 Once EmberMesh is running, later updates use the normal UF2 drive.
 
+The same applies to any nRF52840 board coming back from stock MeshCore (or another app on
+Adafruit's nRF52 Arduino core): its 1200-baud touch opens the bootloader's serial-only DFU mode,
+with no UF2 drive, so `cargo xtask flash`, `backup` and `restore` time out waiting for the drive.
+Double-tap reset to get the drive; if that does not take, flash EmberMesh's own DFU package over
+serial:
+
+```sh
+cargo xtask build techo companion          # writes fw-nrf/out/lilygo_techo_companion-ota.zip
+adafruit-nrfutil dfu serial --package fw-nrf/out/lilygo_techo_companion-ota.zip \
+  -p /dev/serial/by-id/<the bootloader's port> -b 115200
+```
+
+Then `cargo xtask restore <board> --serial <SERIAL> <backup> --data-only` puts the node's saved
+data back if it needs it.
+
 The RAK3401 needs UICR `NFCPINS` set so that P0.09 and P0.10 work as GPIO. The firmware sets it
 once on first boot if needed, without an erase, which costs one extra reset.
 

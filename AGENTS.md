@@ -227,6 +227,16 @@ A mistake here can brick a board or flash someone else's.
   partition table). Never work around a refusal code (`E_*`): get the right file, or stop and
   report. Do not copy a foreign UF2 to a drive, or write one with `espflash`, `probe-rs` or
   `nrfutil`, by hand. The rules are in the `em-flashrules` crate; see `docs/flashing.md`.
+- Serial DFU is allowed when an nRF52840 board will not enter its UF2 drive for flashing,
+  especially after non-EmberMesh firmware: stock MeshCore and other Adafruit-core apps answer the
+  1200-baud touch with the bootloader's serial-only DFU mode (USB `239a:002a`, or a CDC port with no
+  drive), and a double-tap reset does not always take. Then flash EmberMesh's own DFU package for
+  that board (`fw-nrf/out/<board>_<role>-ota.zip`, built by `cargo xtask build`) with
+  `adafruit-nrfutil dfu serial --package <zip> -p /dev/serial/by-id/<the bootloader's port> -b 115200`
+  (PlatformIO ships it as `tool-adafruit-nrfutil`). Take a `cargo xtask backup` first whenever the
+  board can still be backed up, check the by-id serial is that board's, and once EmberMesh runs,
+  use `cargo xtask restore --data-only` if its data needs putting back. Only EmberMesh packages
+  go this way; foreign images still go through `flash --foreign`.
 - Bench features `dev-stats`, `fault-test` and `dmg-test` of `fw-esp` never go into an image you flash
   to a node the user uses. The same goes for `dmg-test` on nRF52840: only
   `cargo xtask build <board> companion --dmg-test` builds it (a `-dmg-test` image, never in
