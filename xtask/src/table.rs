@@ -488,8 +488,11 @@ const ESP_OTA_TARGET: u32 = 841;
 /// (`alg-sha1`, `alg-rsa-pss`; without them a broker chain signed with either does not even parse,
 /// in either TLS mode): measured 1090 to 1093 KiB. Raised from 1096 to 1105 KiB for MeshCore
 /// 1.19's server work and gps and companion CLI forms (as the plain repeater): the repeater
-/// measured 1103.4 KiB (1,129,872 bytes, from 1,119,264).
-const ESP_UPLINK_TARGET: u32 = 1105;
+/// measured 1103.4 KiB (1,129,872 bytes, from 1,119,264). Raised from 1105 to 1108 KiB because
+/// the release build, with `EM_OTA_PUBKEY` built in, is about 0.6 KiB larger than the dev build
+/// that local and CI builds measure: the repeater uplink was 1,131,296 bytes as a dev build and
+/// 1,131,936 bytes (1105.4 KiB) in the release job, which failed the gate.
+const ESP_UPLINK_TARGET: u32 = 1108;
 /// Warn target (KiB) of the ESP32-S3 sensor and KISS modem (no WiFi): 291 to 414 KiB, the OTA
 /// boot check and confirmation (linked into every image) included. Lowered from 436 to 418 KiB
 /// with opt-level "z" for most crates (the sensor was 421 KiB). The KISS modem builds with the
