@@ -340,13 +340,14 @@ mod tests {
         );
         assert_eq!(steps[17].0.bin, "xiao_nrf52840_repeater_bridge_rs232");
         assert_eq!(steps[18].0.bin, "rak3401_1w_repeater_bridge_rs232");
-        // The RAK4631 and Heltec T096 images (built, never released) follow, then the tool
-        // images.
+        // The RAK4631 images (built, never released) and the Heltec T096 images (released)
+        // follow, then the tool images.
         assert_eq!(steps[19].0.bin, "rak4631_companion");
         assert_eq!(steps[23].0.bin, "rak4631_kiss");
+        assert!(steps[19..24].iter().all(|(i, _)| i.shipped && !i.release));
         assert_eq!(steps[24].0.bin, "heltec_t096_companion");
         assert_eq!(steps[28].0.bin, "heltec_t096_kiss");
-        assert!(steps[19..29].iter().all(|(i, _)| i.shipped && !i.release));
+        assert!(steps[24..29].iter().all(|(i, _)| i.shipped && i.release));
         // The six maint and the six wipe tool images follow the shipped nRF52840 images.
         assert!(
             steps[29..35]

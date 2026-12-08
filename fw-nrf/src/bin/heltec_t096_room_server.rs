@@ -1,4 +1,4 @@
-//! heltec_t096, room server role (development and test only: untested on hardware).
+//! heltec_t096, room server role.
 #![no_std]
 #![no_main]
 

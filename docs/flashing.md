@@ -11,7 +11,7 @@ EmberMesh without a cable, see [ota.md](ota.md).
 | RAK3401 + RAK13302 1 W | nRF52840 | UF2 drive (serial DFU if the factory app is still on) | [RAK3401](#rak3401-with-the-factory-app) |
 | LilyGo T-Echo | nRF52840 | UF2 drive | [nRF52840 boards](#nrf52840-boards-uf2) |
 | RAK4631 WisBlock core | nRF52840 | UF2 drive. Untested on hardware; development and test only, not released | [RAK4631](#rak4631-untested) |
-| Heltec Mesh Node T096 | nRF52840 | UF2 drive. Untested on hardware; development and test only, not released | [Heltec T096](#heltec-t096-untested) |
+| Heltec Mesh Node T096 | nRF52840 | UF2 drive | [Heltec T096](#heltec-t096) |
 | Seeed XIAO nRF54L15 | nRF54L15 | SWD with the tools in `fw-nrf/tools/` | [nRF54L15](#xiao-nrf54l15-swd) |
 | Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | `cargo xtask flash` over USB (`espflash`) | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
 | RAK3112 (the ESP32-S3 module on the RAK3312 core) | ESP32-S3 | `cargo xtask flash` over USB. Development and test only; not released | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
@@ -20,7 +20,7 @@ EmberMesh without a cable, see [ota.md](ota.md).
 
 You can also install, back up, restore, erase and update the bootloader of a node from a web page,
 with no tools to install. It runs in desktop Chrome or Edge, and nothing leaves your browser. It
-lists the XIAO ESP32-S3, XIAO nRF52840, Heltec Mesh Node T1, LilyGo T-Echo, RAK3401 and XIAO
+lists the XIAO ESP32-S3, XIAO nRF52840, Heltec Mesh Node T1, Heltec Mesh Node T096, LilyGo T-Echo, RAK3401 and XIAO
 nRF54L15. The RAK3112 and the AB Labs LR2021 carrier are not listed. Its backup files are the
 `.embackup` files that `cargo xtask backup-open` reads (see
 [Encrypted backup files](#encrypted-backup-files-backup-seal-backup-open)).
@@ -350,35 +350,30 @@ cargo xtask flash rak4631 sensor --serial <SERIAL>
 - **Sensors.** RAK1901 and RAK1906 modules in the WisBlock sensor slots are found at boot; see
   [differences.md](differences.md#boards).
 
-## Heltec T096 (untested)
+## Heltec T096
 
-No one has run the Heltec Mesh Node T096 images on hardware. They are for development and test:
-`cargo xtask build` makes them, and releases never include them. The board has the T1's
-bootloader layout (SoftDevice S140 6.1.1, app base `0x26000`). Flash one as any nRF52840 board,
-with its own board name:
+The Heltec Mesh Node T096 has the T1's bootloader layout (SoftDevice S140 6.1.1, app base
+`0x26000`). Flash it as any nRF52840 board, with its own board name:
 
 ```sh
 cargo xtask build t096 companion
 cargo xtask flash t096 companion --serial <SERIAL>
 ```
 
-- **Bootloader check.** No T096 bootloader has been seen yet. The tools refuse a bootloader that
-  names the T1 (`Heltec-T1`, `mesh-node-t1`) and accept one that names the T096 or only says
-  "Heltec", so check the board name and `--serial`. A T1 image on a T096 (or the other way round)
+- **Bootloader check.** The tools refuse a bootloader that names the T1 (`Heltec-T1`,
+  `mesh-node-t1`) and accept one that names the T096 or only says "Heltec", so check the board
+  name and `--serial`. A T1 image on a T096 (or the other way round)
   drives the wrong pins.
 - **Transmit power.** The KCT8103L front end adds about 13 dB to the radio's setting. A new node
   starts at 9 dBm (about 22 dBm out); `set tx` stops at 22 dBm (about 28 dBm out, the board's
   rated maximum). Test at low power first, and keep to your region's limit, which may be far
   below the board's maximum.
-- **Check first on hardware:** the radio starts (TCXO 1.8 V), receive works (the front end's
-  LNA path: P1.09 low in receive), `set radio.fem.rxgain off` lowers the received signal by about
-  17 dB (P1.09 high) and `on` brings it back, a low-power transmit reaches another node, the screen shows the
-  picture the right way round and not shifted (MADCTL 0xA8, offsets 0 and 24, from ZephCore's
-  untested devicetree), the battery reading, and the GPS.
+- **Receive gain.** `set radio.fem.rxgain off` takes the front end's LNA out of the receive path
+  (about 17 dB less sensitive, less current); `on`, the default, puts it back.
 - **Button.** The one button pages forward (one tap) and back (two taps); three taps toggle the
-  LEDs. A power-off wakes on this button, as in ZephCore. On the T1 the bootloader reads that
-  button held at reset as "enter DFU"; if the T096's does too, a wake from power-off lands in BLE
-  OTA: press reset to leave it.
+  LEDs. A power-off wakes on this button, as in ZephCore. If a wake from power-off lands in the
+  bootloader's BLE OTA mode (the T1's bootloader reads that button held at reset as "enter DFU"),
+  press reset to leave it.
 
 ## Heltec T1 and T-Echo notes
 

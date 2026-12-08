@@ -98,8 +98,7 @@ pub enum Board {
     /// images are for development and test until soaked. Its stock bootloader reports the same
     /// board identity as the RAK3401's, so a bootloader cannot tell the two apart.
     Rak4631,
-    /// Heltec Mesh Node T096 (nRF52840, SX1262 behind a KCT8103L PA/LNA). Its images are for
-    /// development and test until tested on hardware.
+    /// Heltec Mesh Node T096 (nRF52840, SX1262 behind a KCT8103L PA/LNA). Released, as the T1.
     HeltecT096,
 }
 
@@ -432,15 +431,12 @@ const fn img(
         base,
         target_kib,
         shipped: !role.is_dev() && !role.is_tool(),
-        // RAK3112, RAK4631, Heltec T096 and LR2021-carrier images are dev and test only until they have been soaked; so
+        // RAK3112, RAK4631 and LR2021-carrier images are dev and test only until they have been soaked; so
         // are the observer images until `OBSERVER_RELEASED`, the `*-uplink` images until
         // `UPLINK_RELEASED` and the `repeater-bridge-*` images until `BRIDGE_RELEASED`.
         release: !role.is_dev()
             && !role.is_tool()
-            && !matches!(
-                board,
-                Board::Rak3112 | Board::Rak4631 | Board::HeltecT096 | Board::Xiao54Lr2021
-            )
+            && !matches!(board, Board::Rak3112 | Board::Rak4631 | Board::Xiao54Lr2021)
             && (OBSERVER_RELEASED || !matches!(role, Role::Observer))
             && (UPLINK_RELEASED || !matches!(role, Role::RepeaterUplink | Role::RoomServerUplink))
             && (BRIDGE_RELEASED || !role.is_bridge()),
@@ -784,9 +780,8 @@ pub const IMAGES: [Image; 72] = [
         S140V6_BASE,
         240,
     ),
-    // The Heltec Mesh Node T096: built, never released (dev and test only until tested on
-    // hardware). The T1's feature sets (the companion with the TFT UI, GPS on every role but
-    // KISS) and size targets.
+    // The Heltec Mesh Node T096: released, as the T1, with the T1's feature sets (the companion
+    // with the TFT UI, GPS on every role but KISS) and size targets.
     img(
         HeltecT096,
         Companion,
@@ -1186,7 +1181,7 @@ mod tests {
     }
 
     #[test]
-    fn heltec_t096_rows_are_built_never_released() {
+    fn heltec_t096_rows_are_released_as_the_t1s() {
         let gps: &[Feature] = &[Feature::Gps];
         let want: [(Role, &str, u32, &[Feature]); 7] = [
             (
@@ -1211,12 +1206,16 @@ mod tests {
             let i = find(Board::HeltecT096, role).unwrap();
             assert_eq!((i.bin, i.target_kib, i.base), (bin, kib, 0x26000));
             assert_eq!(i.chip, Chip::Nrf52840);
-            assert!(!i.release, "{bin}");
+            // Node images released, tool images (maint, wipe) in the tools bundle only.
+            assert_eq!(i.release, !role.is_tool(), "{bin}");
             assert_eq!(i.shipped, !role.is_tool(), "{bin}");
             assert_eq!(i.features, feats, "{bin}");
-            // The same features and size target as the T1's image of the role.
+            // The same features, size target and release status as the T1's image of the role.
             let t1 = find(Board::HeltecT1, role).unwrap();
-            assert_eq!((i.features, i.target_kib), (t1.features, t1.target_kib));
+            assert_eq!(
+                (i.features, i.target_kib, i.release, i.shipped),
+                (t1.features, t1.target_kib, t1.release, t1.shipped)
+            );
         }
         // The T1's SoftDevice, so the T1's legacy DFU packages and app base.
         assert_eq!(Board::HeltecT096.sd_fwid(), Board::HeltecT1.sd_fwid());
@@ -1584,14 +1583,12 @@ mod tests {
         ] {
             assert!(find(b, Role::Observer).is_none(), "{b}");
         }
-        // Every nRF image is released exactly when it is shipped, except the LR2021 carrier's
-        // (built, never released until the hardware tests, the soak and the PRAM licence review)
-        // and the bridge images (until `BRIDGE_RELEASED`).
+        // Every nRF image is released exactly when it is shipped (the Heltec T096's too), except
+        // the LR2021 carrier's (built, never released until the hardware tests, the soak and the
+        // PRAM licence review), the RAK4631's (untested) and the bridge images (until
+        // `BRIDGE_RELEASED`).
         for i in IMAGES.iter().filter(|i| i.chip != Chip::Esp32s3) {
-            if matches!(
-                i.board,
-                Board::Xiao54Lr2021 | Board::Rak4631 | Board::HeltecT096
-            ) {
+            if matches!(i.board, Board::Xiao54Lr2021 | Board::Rak4631) {
                 assert!(!i.release, "{}", i.bin);
             } else if i.role.is_bridge() {
                 assert_eq!(i.release, i.shipped && BRIDGE_RELEASED, "{}", i.bin);

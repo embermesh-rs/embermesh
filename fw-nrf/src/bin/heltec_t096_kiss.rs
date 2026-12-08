@@ -1,4 +1,4 @@
-//! heltec_t096, KISS modem role (development and test only: untested on hardware).
+//! heltec_t096, KISS modem role.
 #![no_std]
 #![no_main]
 

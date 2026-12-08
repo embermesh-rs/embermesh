@@ -1,7 +1,7 @@
 //! Heltec Mesh Node T096 (nRF52840, SX1262 behind a KCT8103L PA/LNA, UC6580 GNSS, ST7735S TFT,
 //! no external flash).
 //!
-//! **Untested on hardware.** Every value is taken from ZephCore's `boards/nrf52840/heltec_t096`
+//! Every value is taken from ZephCore's `boards/nrf52840/heltec_t096`
 //! (`heltec_t096_nrf52840.dts`, `-pinctrl.dtsi`, `board.conf`, `README.md`, which checks the pins
 //! against Heltec's Mesh_Node_T096_V0.2 schematic) and upstream MeshCore's `variants/heltec_t096`
 //! (`platformio.ini`, `LoRaFEMControl.cpp`):

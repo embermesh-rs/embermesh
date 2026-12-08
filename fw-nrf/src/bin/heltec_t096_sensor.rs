@@ -1,4 +1,4 @@
-//! heltec_t096, sensor role (development and test only: untested on hardware).
+//! heltec_t096, sensor role.
 #![no_std]
 #![no_main]
 

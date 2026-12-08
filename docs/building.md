@@ -120,12 +120,11 @@ nRF52840 images (29):
 | LilyGo T-Echo | `lilygo_techo_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
 | RAK3401 + RAK13302 1 W | `rak3401_1w_{repeater,companion}`, `rak3401_1w_repeater_bridge_rs232` | `0x26000` |
 | RAK4631 WisBlock core (untested; development and test only) | `rak4631_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
-| Heltec Mesh Node T096 (untested; development and test only) | `heltec_t096_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
+| Heltec Mesh Node T096 | `heltec_t096_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
 
 The RAK4631 images are built (also by `build all`) and never released. They carry the
-`env-sensors` feature. The Heltec T096 images are built and never released either, until they
-have run on a T096; they have the T1's features (`display` on the companion, `gps` on every role
-but KISS) and size targets.
+`env-sensors` feature. The Heltec T096 images have the T1's features (`display` on the companion,
+`gps` on every role but KISS) and size targets.
 
 The `repeater_bridge_rs232` images are the repeater with an RS232 bridge: see
 [bridges.md](bridges.md). They are released for the XIAO nRF52840 and the RAK3401.
@@ -287,7 +286,7 @@ Two kinds of update package come out of a build. How to use them is in [ota.md](
 - **nRF52840: `<name>-ota.zip`.** A BLE DFU package for the Adafruit bootloader, made for every
   shipped nRF52840 image. It holds the application at the board's app base and the SoftDevice ID
   of the board's bootloader: `0x0123` (S140 7.3.0) on the XIAO, `0x00B6` (S140 6.1.1) on the Heltec T1,
-  T-Echo and RAK3401. The same input gives the same file.
+  Heltec T096, T-Echo and RAK3401. The same input gives the same file.
 - **ESP32-S3: `<name>.ota`.** A 160-byte header plus the app image, for the companion, repeater,
   room server and observer images. `build` writes it **unsigned**. A node built with a key refuses
   an unsigned package; sign it with `cargo xtask sign`.

@@ -22,7 +22,7 @@ here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 mkdir -p "$dist"
 
 roles=(repeater companion room_server sensor kiss)
-for board in xiao_nrf52840 heltec_t1 lilygo_techo; do
+for board in xiao_nrf52840 heltec_t1 heltec_t096 lilygo_techo; do
   for role in "${roles[@]}"; do
     install -m 644 "$out/${board}_${role}.uf2" "$out/${board}_${role}-ota.zip" "$dist/"
   done
@@ -59,7 +59,7 @@ stage="$(mktemp -d)"
 trap 'rm -rf -- "$stage"' EXIT
 mkdir "$stage/tools"
 maint_files=()
-for board in xiao_nrf52840 heltec_t1 lilygo_techo rak3401_1w; do
+for board in xiao_nrf52840 heltec_t1 heltec_t096 lilygo_techo rak3401_1w; do
   for f in "${board}_maint-ota.zip" "${board}_wipe-ota.zip" "${board}_WIPE-identity-and-contacts.uf2"; do
     install -m 644 "$maint/$f" "$stage/tools/"
     maint_files+=("tools/$f")
