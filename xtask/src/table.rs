@@ -472,8 +472,10 @@ const ESP_COMPANION_TARGET: u32 = 1236;
 /// RAK3112, 856,944 on the XIAO, from 847,344), the room server 829.7 KiB. Raised from 838 to
 /// 841 KiB for the read-only replay marks that survive guest churn and reboots (the 40-key
 /// ring and the `acl_sh` sidecar): measured 839.7 KiB (859,872 bytes on the RAK3112, from about
-/// 857,600).
-const ESP_OTA_TARGET: u32 = 841;
+/// 857,600). Raised from 841 to 843 KiB for
+/// the SX1262 0x08B5 receive fix (+0.6 KiB) measured with an OTA key built in, as CI and the
+/// release measure: the RAK3112 repeater 841.6 KiB (861,824 bytes).
+const ESP_OTA_TARGET: u32 = 843;
 /// Warn target (KiB) of the ESP32-S3 `*-uplink` repeater and room server: 1355 to 1356 KiB with
 /// the broker uplink (feature `wifi`, which includes WiFi OTA), up from 866 to 868 KiB with WiFi
 /// OTA alone. The WiFi station with DHCP and DNS, MbedTLS, the MQTT and WebSocket clients, the
@@ -504,8 +506,10 @@ const ESP_UPLINK_TARGET: u32 = 1108;
 /// location rules), GPS movement alerts, the gps and companion CLI forms and the sensor's `io`
 /// writes. The sensor measured 422.9 KiB (433,056 bytes, from 425,232). Raised from 424 to
 /// 427 KiB for the read-only replay marks that survive guest churn and reboots (the 40-key
-/// ring and the `acl_sh` sidecar): measured 426.1 KiB (436,336 bytes, from 433,488).
-const ESP_TARGET: u32 = 427;
+/// ring and the `acl_sh` sidecar): measured 426.1 KiB (436,336 bytes, from 433,488). Raised from 427 to 428 KiB for
+/// the SX1262 0x08B5 receive fix (+0.6 KiB) measured with an OTA key built in, as CI and the
+/// release measure: the RAK3112 sensor 427.2 KiB (437,440 bytes).
+const ESP_TARGET: u32 = 428;
 /// Warn target (KiB) of the ESP32-S3 observers: 1004 KiB (XIAO and RAK3112; they were 1266 KiB
 /// before the from-C MbedTLS profile, `tls-min`, and the removal of the OTA hotspot, which the
 /// observer does not use: its upload page runs on its station). Up from 1241 KiB at that time with
@@ -536,8 +540,10 @@ const BRIDGE_RELEASED: bool = true;
 /// before), 19 KiB above the plain repeater. Raised from 850 to 858 KiB for MeshCore 1.19's
 /// server work and gps and companion CLI forms (as the plain repeater): measured 856.4 KiB
 /// (876,992 bytes). Raised from 858 to 861 KiB for the read-only replay marks that survive guest
-/// churn and reboots, as the plain repeater: measured 859.2 KiB (879,792 bytes).
-const ESP_BRIDGE_RS232_TARGET: u32 = 861;
+/// churn and reboots, as the plain repeater: measured 859.2 KiB (879,792 bytes). Raised from 861 to 863 KiB for
+/// the SX1262 0x08B5 receive fix (+0.6 KiB) measured with an OTA key built in, as CI and the
+/// release measure: the RAK3112 RS232 bridge 860.9 KiB (881,568 bytes).
+const ESP_BRIDGE_RS232_TARGET: u32 = 863;
 /// Warn target (KiB) of the ESP32-S3 `repeater-bridge-espnow` images: 880 KiB. The first builds
 /// measured 860 KiB (880,832 to 881,008 bytes), 27 KiB above the plain repeater: the WiFi
 /// station start without an access point, the ESP-NOW driver and task, the bridge logic, its CLI
@@ -547,8 +553,10 @@ const ESP_BRIDGE_RS232_TARGET: u32 = 861;
 /// Raised from 855 to 863 KiB for MeshCore 1.19's server work and gps and companion CLI forms
 /// (as the plain repeater): measured 861.5 KiB (882,176 bytes). Raised from 863 to 866 KiB for
 /// the read-only replay marks that survive guest churn and reboots, as the plain repeater:
-/// measured 864.3 KiB (885,088 bytes).
-const ESP_BRIDGE_ESPNOW_TARGET: u32 = 866;
+/// measured 864.3 KiB (885,088 bytes). Raised from 866 to 868 KiB for
+/// the SX1262 0x08B5 receive fix (+0.6 KiB) measured with an OTA key built in, as CI and the
+/// release measure: the RAK3112 ESP-NOW bridge 866.2 KiB (886,976 bytes).
+const ESP_BRIDGE_ESPNOW_TARGET: u32 = 868;
 
 use Board::{HeltecT1, Rak3112, Rak3401, Rak4631, Techo, Xiao, Xiao54, Xiao54Lr2021, XiaoEsp32s3};
 use Role::{

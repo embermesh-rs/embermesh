@@ -177,11 +177,11 @@ either slot. It is measured on the `.bin`. The targets:
 
 | Images | Warn target |
 |---|---|
-| companion | 1232 KiB (with the companion WiFi) |
-| repeater, room server | 838 KiB |
-| RS232 bridge repeater | 858 KiB |
-| ESP-NOW bridge repeater | 863 KiB |
-| sensor, KISS | 424 KiB |
+| companion | 1236 KiB (with the companion WiFi) |
+| repeater, room server | 843 KiB |
+| RS232 bridge repeater | 863 KiB |
+| ESP-NOW bridge repeater | 868 KiB |
+| sensor, KISS | 428 KiB |
 | observer | 997 KiB |
 | repeater and room server uplink | 1108 KiB |
 
