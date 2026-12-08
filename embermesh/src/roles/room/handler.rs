@@ -1290,17 +1290,16 @@ impl<A: UplinkHook> RoomMesh<A> {
         } else {
             last_req
         };
-        // A keep-alive that sets `forceSince` must be strictly newer (EmberMesh): replayed at
-        // the mark it would rewind the client's sync point, and the posts since would be pushed
-        // again.
+        // A request must be strictly newer than the mark (ZephCore 1.19.0: a repeated one was
+        // taken twice before, so it is now answered once). That also keeps a replayed keep-alive
+        // with `forceSince` from rewinding the client's sync point.
         // Parsed once, zero-extended to 9 bytes like `on_keep_alive`, so a short plaintext
         // (v2 is unpadded) is judged by the value that will be applied.
         let is_ka = data[4] == REQ_TYPE_KEEP_ALIVE;
         if is_ka && data.len() != 5 && data.len() < 9 {
             return; // neither a bare keep-alive nor one with a whole `forceSince`
         }
-        let force_since = is_ka && read_u32(&keep_alive_head(data)[5..9]) > 0;
-        if ts < newest || (force_since && ts == newest) || own_reply {
+        if ts <= newest || own_reply {
             return; // possible replay
         }
         // A keep-alive is 9 bytes, then zero padding; anything else is dropped before it can

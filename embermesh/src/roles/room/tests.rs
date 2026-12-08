@@ -1373,10 +1373,10 @@ fn owner_info_and_replay_window_for_requests() {
     let text = core::str::from_utf8(&d[4..end]).unwrap();
     assert!(text.starts_with("1.18.2-zephcore\nRoom-"), "{text:?}");
     assert!(text.ends_with('\n'), "empty owner info: {text:?}");
-    // The same timestamp is accepted (ZephCore: only an older one is a replay).
+    // The same timestamp is a replay and is not answered again (ZephCore 1.19.0).
     let t = r.t;
     r.send(&a.req_via(&rep, 300, &[0x07, 1], ROUTE_TYPE_FLOOD), 800);
-    assert!(!r.replies_to(&a, t).is_empty());
+    assert!(r.replies_to(&a, t).is_empty());
     let t = r.t;
     r.send(&a.req(&rep, 299, &[0x07, 1]), 800);
     assert!(r.replies_to(&a, t).is_empty());
@@ -1728,13 +1728,13 @@ fn requests_and_keep_alives_need_a_timestamp_not_older_than_the_last() {
         (777, 101, 100)
     );
     // Back-to-back requests keep working (the mark advances on arrival); the same timestamp
-    // is accepted (ZephCore), an older one is not.
+    // is a replay (ZephCore 1.19.0), and so is an older one.
     assert!(answered(&mut r, &a, 102));
     assert!(answered(&mut r, &a, 103));
     // (Another request body: the same packet again would be a seen duplicate.)
     let t = r.t;
     r.send(&a.req(&rep, 103, &[0x07, 1]), 800);
-    assert!(!r.replies_to(&a, t).is_empty(), "same timestamp");
+    assert!(r.replies_to(&a, t).is_empty(), "same timestamp");
     let t = r.t;
     r.send(&a.req(&rep, 102, &[0x07, 2]), 800);
     assert!(r.replies_to(&a, t).is_empty(), "older");
@@ -2003,7 +2003,7 @@ fn a_password_reply_is_written_at_once_even_with_a_lazy_write_pending() {
 }
 
 #[test]
-fn a_keep_alive_with_force_since_must_be_strictly_newer() {
+fn a_keep_alive_at_the_mark_is_a_replay_and_cannot_rewind_the_sync_point() {
     let (mut r, a) = room_with_admin();
     let rep = r.rep();
     {
@@ -2039,11 +2039,11 @@ fn a_keep_alive_with_force_since_must_be_strictly_newer() {
     r.send(&a.req(&rep, 300, &other), 800);
     assert_eq!(sync(&mut r), 5_000, "refused at the mark");
     assert!(r.acks_since(t).is_empty());
-    // Without forceSince the same timestamp is still accepted (ZephCore), and a newer one with
-    // forceSince is too.
+    // Without forceSince the same timestamp is a replay too (ZephCore 1.19.0), and a newer
+    // one with forceSince is accepted.
     let t = r.t;
     r.send(&a.req(&rep, 300, &[0x02]), 800);
-    assert_eq!(r.acks_since(t).len(), 1);
+    assert!(r.acks_since(t).is_empty());
     r.send(&a.req(&rep, 301, &other), 800);
     assert_eq!(sync(&mut r), 1_000);
 }
@@ -2134,13 +2134,13 @@ fn short_keep_alives_are_judged_by_the_value_they_apply() {
         assert_eq!(client_state(&mut r, &a), (301, 1_234), "len {len}");
     }
 
-    // 5 bytes: no forceSince; allowed at the mark (ZephCore), sync point kept.
+    // 5 bytes: no forceSince; refused at the mark (ZephCore 1.19.0), sync point kept.
     r.deliver(ty, &a, &keep_alive_plain(301, 0, 5));
     assert_eq!(client_state(&mut r, &a), (301, 1_234));
     r.deliver(ty, &a, &keep_alive_plain(302, 0, 5));
     assert_eq!(client_state(&mut r, &a), (302, 1_234));
 
-    // 9 bytes with a zero forceSince is not a rewind either: accepted at the mark.
+    // 9 bytes with a zero forceSince at the mark: a replay, refused; nothing moves.
     r.deliver(ty, &a, &keep_alive_plain(302, 0, 9));
     assert_eq!(client_state(&mut r, &a), (302, 1_234));
 }
