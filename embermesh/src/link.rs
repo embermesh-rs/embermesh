@@ -82,6 +82,18 @@ pub trait CompanionLink {
     fn try_send_trusted(&mut self, frame: &[u8]) -> Result<(), LinkBusy> {
         self.try_send(frame)
     }
+    /// Like [`try_send`](Self::try_send), for a reply meant for the asking client alone (the
+    /// contact dump): a fan-out sends it to the [reply target](Self::reply_target) only, never
+    /// a copy to another client, and drops it when no target is connected. Unlike
+    /// [`try_send_trusted`](Self::try_send_trusted) an untrusted target gets it. Default:
+    /// [`try_send`](Self::try_send) (a plain link has one client).
+    ///
+    /// # Errors
+    ///
+    /// [`LinkBusy`] when the frame cannot be taken now.
+    fn try_send_private(&mut self, frame: &[u8]) -> Result<(), LinkBusy> {
+        self.try_send(frame)
+    }
     /// Sends a copy of `frame` where it fits now and drops it where it does not: never
     /// [`LinkBusy`], never waits. A fan-out sends it to each of its connected links this way.
     /// Default: [`try_send`](Self::try_send) when connected and not write-busy.
@@ -91,8 +103,10 @@ pub trait CompanionLink {
         }
     }
     /// The client replies go to now: the one the last frame was received from, unless
-    /// [`set_reply_target`](Self::set_reply_target) chose another. `None` before any frame.
-    /// Default: the one client of a plain link.
+    /// [`set_reply_target`](Self::set_reply_target) chose another. `None` before any frame, and
+    /// once that client has left: for a fan-out, once the leaf link it names is gone, even while
+    /// another link is up. Default: the one client of a plain link (gone when
+    /// [`is_connected`](Self::is_connected) is false).
     fn reply_target(&self) -> Option<ClientId> {
         Some(ClientId::default())
     }
@@ -179,6 +193,7 @@ mod tests {
         assert_eq!(l.reply_target(), Some(ClientId::default()));
         l.set_reply_target(None);
         l.send_copy(&[1]);
+        assert_eq!(l.try_send_private(&[1]), Ok(()));
     }
 
     #[test]

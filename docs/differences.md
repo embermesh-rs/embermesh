@@ -354,23 +354,45 @@ Worth knowing, the same as in ZephCore:
 A companion serves the app over USB and Bluetooth (and WiFi TCP on the XIAO ESP32-S3) at the same
 time. As ZephCore 1.19.0, a reply (codes below 0x80) goes to the app whose command it answers, in
 order, waiting while that app's link is full; every other connected app gets a copy only if its
-link has room at that moment, so an app that stops reading (a program holding the USB port open)
-holds up nobody. Copies are whole frames, but an app that is short of room can miss some frames
-of a multi-frame reply, as in ZephCore. Pushes (0x80 and up: new messages, `MSG_WAITING`, adverts)
-go to every connected app. What differs from ZephCore:
+link has room at that moment, and a copy never waits. Copies are whole frames, but an app that is
+short of room can miss some frames of a multi-frame reply, as in ZephCore. Pushes (0x80 and up:
+new messages, `MSG_WAITING`, adverts) go to every connected app.
 
-- **The contact dump stays with the app that asked.** A command from another app while the dump
-  streams is answered to that app, and the dump goes on to the app that asked for it, paced by that
-  app's link. In ZephCore the rest of the dump follows the last command, to the other app.
+An app that stops reading while it is the one that asked (a program that sends a command over USB
+and then holds the port open without reading) holds up every app, as in ZephCore: its reply waits
+for it, and no app's command is read until the reply goes out or that app disconnects. An app
+that stops reading without having asked holds up nobody: it only misses copies and pushes. A TCP
+client cannot do this: its link drops what does not fit and closes after 2 seconds full (see
+[Companion WiFi](#companion-wifi)).
+
+What differs from ZephCore:
+
+- **The contact dump goes to the app that asked, and only to it.** A command from another app while
+  the dump streams is answered to that app, and the dump goes on to the app that asked for it, paced
+  by that app's link. The dump (`CONTACTS_START`, each `CONTACT`, `END_OF_CONTACTS`) is never copied
+  to another app, so it does not interleave with that app's own replies. In ZephCore the dump is
+  copied to every app, and its rest follows the last command, to the other app.
+- **The dump ends when its app leaves.** If the app that asked for the contact dump disconnects
+  while another app stays connected, the dump stops there. ZephCore goes on sending it to the
+  other apps, and ends it only when the last app leaves.
+- **A TCP `CMD_APP_START` leaves the other apps' session alone.** Over TCP it ends a contact dump
+  only if the TCP client asked for it, and it leaves the message-sync state (`MSG_WAITING` hold,
+  the pending sync) and the signing session as they are. In ZephCore any app's `CMD_APP_START`
+  resets them for every app. Over USB and Bluetooth it resets them as in ZephCore.
 - **A push no app can take waits.** ZephCore drops a push for every app whose link is full. EmberMesh
   sends it to every app with room, and waits only while no connected app has room, so a lone app
   loses no push. An app that is short of room while another takes the push misses it, as in
   ZephCore.
 - **A reply whose app left goes out as a push.** When the asking app disconnects mid-reply, the rest
   goes to the apps that have room, and waits while none has (ZephCore drops what does not fit).
-- **A secret reply goes to the asking app only.** The private key export, `get prv.key` and
-  `get wifi.pwd` are never copied to another app (ZephCore copies every reply), and never go to a
-  TCP client (see [Companion WiFi](#companion-wifi)). If the asking app left, the reply is dropped.
+  Behind the XIAO ESP32-S3's nested fan-out (USB and Bluetooth, then TCP), "the asking app" is the
+  link it asked over: when it leaves, a reply does not wait on the other of USB and Bluetooth.
+- **Replies that hold a secret go to the asking app only.** The private key export, `get prv.key`,
+  `get wifi.pwd`, `CMD_DEVICE_QUERY`'s reply with the Bluetooth PIN, and the signing replies
+  (`CMD_SIGN_START`, `CMD_SIGN_DATA`, `CMD_SIGN_FINISH`) are never copied to another app (ZephCore
+  copies every reply, so a TCP client connected at the same time received the PIN), and never go
+  to a TCP client (see [Companion WiFi](#companion-wifi)). If the asking app left, the reply is
+  dropped. Every app gets its own `CMD_DEVICE_QUERY` reply when it asks; over TCP the PIN in it is 0.
 
 ## Companion WiFi
 
@@ -386,9 +408,10 @@ What differs from ZephCore:
 - **`get wifi.pwd` is refused over TCP.** The app CLI replies `> Err - not available over WiFi`
   instead of the password. Over Bluetooth, and on the USB console, it replies the password as in
   ZephCore. `set wifi.pwd` and the other `wifi.*` commands work over TCP.
-- **Secret replies never go to TCP.** The private key export, `get prv.key` and `get wifi.pwd`
-  answered over Bluetooth or USB go only to the app that asked, never as a copy to another app
-  (see [Companion links](#companion-links)), and never to a TCP client. With the TCP port in the image,
+- **Secret replies never go to TCP.** The private key export, `get prv.key`, `get wifi.pwd`, the
+  Bluetooth PIN in `CMD_DEVICE_QUERY`'s reply and the signing replies, answered over Bluetooth or
+  USB, go only to the app that asked, never as a copy to another app (see
+  [Companion links](#companion-links)), and never to a TCP client. With the TCP port in the image,
   a v-contact CLI command whose reply would carry the key or the WiFi password replies
   `Err - not available over WiFi`, because the reply becomes a message any app can sync.
 - **No signing, PIN change or PIN read over TCP.** `CMD_SIGN_START`, `CMD_SIGN_DATA`,

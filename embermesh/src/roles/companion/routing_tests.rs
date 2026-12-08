@@ -14,7 +14,7 @@ use meshcore::rng::{CryptoRng, Rng};
 
 use super::*;
 use crate::cli::CliCaps;
-use crate::link::{ClientId, Frame, LinkBusy, LinkEvent};
+use crate::link::{ClientId, Frame, LinkBusy, LinkEvent, LinkTrust};
 use crate::prefs::BuildDefaults;
 use crate::storage::ram::{RamStorage, block_on};
 use crate::testkit::{ManualRtc, QueueRadio, Rig, XorShiftRng};
@@ -44,6 +44,8 @@ struct TwoApps {
     apps: [App; 2],
     target: Option<usize>,
     events: VecDeque<LinkEvent>,
+    /// App 1 is a TCP client.
+    untrusted_1: bool,
 }
 
 impl TwoApps {
@@ -78,6 +80,12 @@ impl CompanionLink for TwoApps {
             }
         }
     }
+    fn try_send_private(&mut self, frame: &[u8]) -> Result<(), LinkBusy> {
+        match self.target {
+            Some(i) => self.take(i, frame),
+            None => Ok(()),
+        }
+    }
     fn reply_target(&self) -> Option<ClientId> {
         self.target.map(|i| ClientId::default().via(i == 1))
     }
@@ -85,9 +93,18 @@ impl CompanionLink for TwoApps {
         self.target = to.map(|c| usize::from(c.split().0));
     }
     fn try_recv(&mut self) -> Option<Frame> {
+        self.try_recv_with_trust().map(|(f, _)| f)
+    }
+    /// App 1 is untrusted when `untrusted_1` is set (a TCP client).
+    fn try_recv_with_trust(&mut self) -> Option<(Frame, LinkTrust)> {
         let (i, f) = (0..2).find_map(|i| self.apps[i].rx.pop_front().map(|f| (i, f)))?;
         self.target = Some(i);
-        Some(f)
+        let trust = if i == 1 && self.untrusted_1 {
+            LinkTrust::Untrusted
+        } else {
+            LinkTrust::Trusted
+        };
+        Some((f, trust))
     }
     fn take_event(&mut self) -> Option<LinkEvent> {
         self.events.pop_front()
@@ -249,4 +266,76 @@ fn a_stalled_dump_app_does_not_hold_up_another_apps_commands() {
     }
     assert!(n.role.iter.active);
     assert!(n.take_got(0).is_empty());
+}
+
+const APP_START: &[u8] = &[CMD_APP_START, 0, 0, 0, 0, 0, 0, 0, b't'];
+
+#[test]
+fn a_tcp_app_start_leaves_another_apps_dump_and_sync_alone() {
+    let mut n = Node::new();
+    n.link.untrusted_1 = true;
+    for i in 0..4 {
+        n.send(0, &add_contact(820 + i));
+    }
+    n.take_got(0);
+    // App 0 (Bluetooth) is mid-dump and mid-sync.
+    n.link.apps[0].room = 2;
+    n.send(0, &[CMD_GET_CONTACTS]);
+    assert!(n.role.iter.active);
+    n.role.h().sync_pending = true;
+    n.role.h().hold_msgwait = false;
+    // The TCP client starts its session.
+    n.send(1, APP_START);
+    assert!(n.role.iter.active, "the Bluetooth app's dump goes on");
+    assert!(n.role.h().sync_pending);
+    assert!(!n.role.h().hold_msgwait);
+    n.take_got(1);
+    // The dump completes to app 0.
+    n.take_got(0);
+    n.link.apps[0].room = usize::MAX;
+    n.t += LINK_RETRY_MS;
+    n.step();
+    assert_eq!(
+        n.take_got(0).last().map(|f| f[0]),
+        Some(RESP_CODE_END_OF_CONTACTS)
+    );
+    assert!(n.take_got(1).iter().all(|f| f[0] != RESP_CODE_CONTACT));
+}
+
+#[test]
+fn a_tcp_app_start_ends_the_dump_it_asked_for() {
+    let mut n = Node::new();
+    n.link.untrusted_1 = true;
+    for i in 0..4 {
+        n.send(0, &add_contact(840 + i));
+    }
+    n.link.apps[1].room = 2;
+    n.send(1, &[CMD_GET_CONTACTS]);
+    assert!(n.role.iter.active);
+    n.link.apps[1].room = usize::MAX;
+    n.link.apps[1]
+        .rx
+        .push_back(Frame::from_slice(APP_START).expect("fits"));
+    n.step();
+    assert!(!n.role.iter.active);
+    assert!(
+        n.take_got(1)
+            .iter()
+            .all(|f| f[0] != RESP_CODE_END_OF_CONTACTS)
+    );
+}
+
+#[test]
+fn a_trusted_app_start_still_resets_the_session() {
+    let mut n = Node::new();
+    for i in 0..4 {
+        n.send(0, &add_contact(860 + i));
+    }
+    n.link.apps[0].room = 2;
+    n.send(0, &[CMD_GET_CONTACTS]);
+    n.role.h().sync_pending = true;
+    n.send(1, APP_START);
+    assert!(!n.role.iter.active);
+    assert!(!n.role.h().sync_pending);
+    assert!(n.role.h().hold_msgwait);
 }

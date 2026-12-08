@@ -64,8 +64,22 @@ pub const OUT_QUEUE_SIZE: usize = 8;
 #[derive(Debug, Clone)]
 pub(crate) struct OutFrame {
     pub(crate) frame: Frame,
-    /// It carries a secret: trusted links only.
-    pub(crate) secret: bool,
+    /// Which apps it goes to.
+    pub(crate) to: OutTo,
+}
+
+/// Which apps a queued frame goes to, on a link that serves several at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutTo {
+    /// A reply to the app that asked, with copies to the others where they fit; a push to every
+    /// app ([`CompanionLink::try_send`](crate::link::CompanionLink::try_send)).
+    All,
+    /// The app that asked only, whatever its trust
+    /// ([`CompanionLink::try_send_private`](crate::link::CompanionLink::try_send_private)).
+    Asker,
+    /// The app that asked only, and only over a trusted link: it carries a secret
+    /// ([`CompanionLink::try_send_trusted`](crate::link::CompanionLink::try_send_trusted)).
+    TrustedAsker,
 }
 /// Remote CLI commands queued for the role.
 pub const REMOTE_CLI_QUEUE: usize = 4;
@@ -609,23 +623,32 @@ impl CompanionHandler {
     /// Queues a reply (`writeFrame`). False when nobody is connected or the outbox is full; the
     /// caller then retries or gives up as ZephCore does.
     pub(crate) fn reply(&mut self, frame: &[u8]) -> bool {
-        self.queue_out(frame, false)
+        self.queue_out(frame, OutTo::All)
     }
 
-    /// Queues a reply that carries a secret (the private key, the WiFi password): it goes to
-    /// trusted links only ([`CompanionLink::try_send_trusted`]), never to a TCP client.
+    /// Queues a reply that carries a secret (the private key, the WiFi password, the Bluetooth
+    /// PIN, a signature): it goes to the asking app only, and only over a trusted link
+    /// ([`CompanionLink::try_send_trusted`]); never a copy to another app, never to a TCP client.
     ///
     /// [`CompanionLink::try_send_trusted`]: crate::link::CompanionLink::try_send_trusted
     pub(crate) fn reply_secret(&mut self, frame: &[u8]) -> bool {
-        self.queue_out(frame, true)
+        self.queue_out(frame, OutTo::TrustedAsker)
     }
 
-    fn queue_out(&mut self, frame: &[u8], secret: bool) -> bool {
+    /// Queues a reply for the asking app alone, whatever its trust (the start of the contact
+    /// dump): never a copy to another app ([`CompanionLink::try_send_private`]).
+    ///
+    /// [`CompanionLink::try_send_private`]: crate::link::CompanionLink::try_send_private
+    pub(crate) fn reply_private(&mut self, frame: &[u8]) -> bool {
+        self.queue_out(frame, OutTo::Asker)
+    }
+
+    fn queue_out(&mut self, frame: &[u8], to: OutTo) -> bool {
         if !self.link_up || frame.is_empty() || frame.len() > MAX_FRAME_SIZE {
             return false;
         }
         match Frame::from_slice(frame) {
-            Ok(frame) => self.out.push_back(OutFrame { frame, secret }).is_ok(),
+            Ok(frame) => self.out.push_back(OutFrame { frame, to }).is_ok(),
             Err(_) => false,
         }
     }

@@ -89,6 +89,11 @@ fn is_reply(frame: &[u8]) -> bool {
 ///   it; refused only when none does (so with one link connected it is retried, never lost).
 /// - A frame with a secret ([`try_send_trusted`](CompanionLink::try_send_trusted)) goes to the
 ///   reply target only, through its own trusted send; with no target connected it is dropped.
+/// - A private reply ([`try_send_private`](CompanionLink::try_send_private), the contact dump)
+///   goes to the reply target only, whatever its trust; with no target connected it is dropped.
+///
+/// "Connected" for the reply target means its leaf link: in a nested fan-out, a target whose
+/// leaf left counts as gone even while a sibling link of that leaf is up.
 #[derive(Debug)]
 pub struct MultiLink<A: CompanionLink, B: CompanionLink> {
     /// The first link.
@@ -115,11 +120,19 @@ impl<A: CompanionLink, B: CompanionLink> MultiLink<A, B> {
         }
     }
 
-    fn connected(&self, s: Side) -> bool {
+    /// Whether side `s` still holds the asking client: for a nested fan-out, its target leaf,
+    /// not just any of its links.
+    fn side_has_asker(&self, s: Side) -> bool {
         match s {
-            Side::A => self.a.is_connected(),
-            Side::B => self.b.is_connected(),
+            Side::A => self.a.is_connected() && self.a.reply_target().is_some(),
+            Side::B => self.b.is_connected() && self.b.reply_target().is_some(),
         }
+    }
+
+    /// Whether the asking client is still connected (its leaf link, for a nested fan-out).
+    #[cfg(test)]
+    fn has_asker(&self) -> bool {
+        self.asker().is_some()
     }
 
     fn busy(&self, s: Side) -> bool {
@@ -129,9 +142,11 @@ impl<A: CompanionLink, B: CompanionLink> MultiLink<A, B> {
         }
     }
 
-    /// The reply target, while it is connected.
+    /// The side of the reply target, while the target leaf is connected. A nested fan-out whose
+    /// asking leaf left counts as no target, even with a sibling link still up, so it behaves
+    /// as a flat fan-out would.
     fn asker(&self) -> Option<Side> {
-        self.target.filter(|&s| self.connected(s))
+        self.target.filter(|&s| self.side_has_asker(s))
     }
 
     /// Receives from either link (alternating) with `fa` / `fb`; the link that produced the
@@ -237,6 +252,16 @@ impl<A: CompanionLink, B: CompanionLink> CompanionLink for MultiLink<A, B> {
         }
     }
 
+    /// To the reply target only, whatever its trust; never a copy to the other link. Dropped
+    /// (`Ok`) when no target is connected.
+    fn try_send_private(&mut self, frame: &[u8]) -> Result<(), LinkBusy> {
+        match self.asker() {
+            Some(Side::A) => self.a.try_send_private(frame),
+            Some(Side::B) => self.b.try_send_private(frame),
+            None => Ok(()),
+        }
+    }
+
     /// A copy to each connected link where it fits.
     fn send_copy(&mut self, frame: &[u8]) {
         if self.a.is_connected() {
@@ -247,8 +272,9 @@ impl<A: CompanionLink, B: CompanionLink> CompanionLink for MultiLink<A, B> {
         }
     }
 
+    /// `None` once the asking leaf has left (see [`asker`](Self::asker)).
     fn reply_target(&self) -> Option<ClientId> {
-        match self.target? {
+        match self.asker()? {
             Side::A => self.a.reply_target().map(|c| c.via(false)),
             Side::B => self.b.reply_target().map(|c| c.via(true)),
         }
@@ -563,6 +589,51 @@ mod tests {
         m.b.up = false;
         assert_eq!(m.try_send_trusted(REPLY_A), Ok(()));
         assert!(m.a.sent.is_empty());
+    }
+
+    #[test]
+    fn a_private_reply_goes_to_the_asker_only_whatever_its_trust() {
+        let mut m = asked_by(true);
+        m.b.untrusted = true;
+        m.try_send_private(REPLY_A).unwrap();
+        assert_eq!(m.b.sent, [REPLY_A], "an untrusted asker gets it");
+        assert!(m.a.sent.is_empty(), "never a copy");
+        m.b.busy = true;
+        assert_eq!(m.try_send_private(REPLY_B), Err(LinkBusy));
+        assert!(m.a.sent.is_empty());
+        // The asker gone: dropped, not sent to the other link.
+        m.b.up = false;
+        assert!(!m.has_asker());
+        assert_eq!(m.try_send_private(REPLY_B), Ok(()));
+        assert!(m.a.sent.is_empty());
+    }
+
+    #[test]
+    fn a_nested_asker_whose_leaf_left_counts_as_gone_even_with_its_sibling_up() {
+        let mut m = MultiLink::new(multi(), multi());
+        for l in [&mut m.a.a, &mut m.a.b, &mut m.b.a] {
+            l.up = true;
+        }
+        // USB (a.a) asks, then leaves; Bluetooth (a.b, its sibling) stays, busy.
+        m.a.a.rx.push_back(fr(0x0A));
+        assert_eq!(m.try_recv(), Some(fr(0x0A)));
+        assert!(m.has_asker());
+        m.a.a.up = false;
+        m.a.b.busy = true;
+        assert!(!m.has_asker());
+        assert!(!m.a.has_asker());
+        // As in a flat fan-out: not busy while another link has room, and the reply goes to
+        // whoever takes it instead of waiting on the busy sibling.
+        assert!(!m.is_write_busy());
+        assert_eq!(m.try_send(REPLY_A), Ok(()));
+        assert_eq!(m.b.a.sent, [REPLY_A]);
+        assert!(m.a.b.sent.is_empty());
+        // Secrets and private replies are dropped, not sent to the sibling or TCP.
+        m.a.b.busy = false;
+        assert_eq!(m.try_send_trusted(REPLY_B), Ok(()));
+        assert_eq!(m.try_send_private(REPLY_B), Ok(()));
+        assert!(m.a.b.sent.is_empty());
+        assert_eq!(m.b.a.sent, [REPLY_A]);
     }
 
     #[test]
