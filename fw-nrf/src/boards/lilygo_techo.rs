@@ -211,7 +211,7 @@ impl BoardDef for LilygoTecho {
             busy: p.P0_17.into(),
             dio1: p.P0_20.into(),
             rx_en: None,
-            tx_en: None,
+            lna_bypass: None,
         };
         let battery = BatteryHw {
             spec: SPEC.battery.expect("the T-Echo measures its battery"),

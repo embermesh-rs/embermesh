@@ -2,7 +2,7 @@
 //! executor and the `RadioPort` the mesh task uses.
 //!
 //! Embassy tasks cannot be generic, so the chip is one concrete [`BoardChip`] per image: an
-//! `Sx126x` (`rx_en` and `tx_en`: `Option<Output>`), or an `Lr2021` with feature `lr2021`. The
+//! `Sx126x` (`rx_en` and `lna_bypass`: `Option<Output>`), or an `Lr2021` with feature `lr2021`. The
 //! radio service never touches storage or the RNG.
 
 use em_app::MESH;
@@ -21,9 +21,9 @@ use super::spi::ExclusiveSpi;
 use crate::board::{BoardSpec, LoraPins};
 use crate::pure::radio_limits::default_tx_power_dbm;
 
-/// The SX126x as wired on every SX126x board: NSS through the SPI device, RXEN and TXEN optional
-/// (on most boards the TX side of the RF switch follows DIO2 and there is no TXEN; the Heltec
-/// T096 uses it for its FEM's CTX line, high only while transmitting).
+/// The SX126x as wired on every SX126x board: NSS through the SPI device, RXEN optional, no TXEN
+/// (the TX side of the RF switch follows DIO2), and an optional FEM receive-path select, which
+/// shares the TXEN pin type (the Heltec T096's CTX line).
 #[cfg(not(feature = "lr2021"))]
 pub type BoardChip = Sx126x<
     ExclusiveSpi,
@@ -104,7 +104,8 @@ pub fn build_chip(pins: LoraPins, spec: &'static BoardSpec) -> BoardChip {
         rx_en: pins
             .rx_en
             .map(|p| Output::new(p, Level::Low, OutputDrive::Standard)),
-        tx_en: pins.tx_en,
+        tx_en: None,
+        lna_bypass: pins.lna_bypass,
     };
     Sx126x::new(
         spi_bus(pins.spi, pins.sck, pins.miso, pins.mosi, pins.nss),

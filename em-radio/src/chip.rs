@@ -92,6 +92,19 @@ pub trait LoRaChip {
         Ok(())
     }
 
+    /// Whether the board wires an external FEM's receive-path select (ZephCore's
+    /// `lna-bypass-gpios`), so [`set_fem_rx_gain`](Self::set_fem_rx_gain) can act. Default: no.
+    fn fem_rx_gain_supported(&self) -> bool {
+        false
+    }
+
+    /// Routes receive through the external FEM's LNA (`true`) or its bypass path (`false`);
+    /// returns whether the board can (ZephCore's `setFemRxEnable`). Transmit is unaffected.
+    /// Default: nothing, `false`.
+    fn set_fem_rx_gain(&mut self, _on: bool) -> bool {
+        false
+    }
+
     /// Enter the lowest-power sleep for power-off: no retention, no wake
     /// source but a reset. The chip must not be used afterwards without
     /// `probe` and `init`. Default: nothing.

@@ -127,7 +127,7 @@ impl BoardDef for XiaoNrf54l15 {
             busy: p.P1_07.into(),
             dio1: p.P1_05.into(),
             rx_en: Some(p.P1_11.into()),
-            tx_en: None,
+            lna_bypass: None,
         };
         let battery = BatteryHw {
             spec: SPEC.battery.expect("the XIAO measures its battery"),

@@ -56,6 +56,8 @@ struct Fake {
     cad_stray_irq: u16,
     reset_log: Vec<bool>,
     rx_en_log: Vec<bool>,
+    /// Levels written to the FEM's receive-path select (`lna_bypass`).
+    lna_log: Vec<bool>,
 }
 
 /// Opcodes that only read: the set allowed before identification.
@@ -348,10 +350,58 @@ fn dut_for(f: &Shared, kind: LoraChipKind) -> Dut {
             reset: Out(f.clone(), true),
             rx_en: Some(Out(f.clone(), false)),
             tx_en: None,
+            lna_bypass: None,
         },
         NoDelay,
         kind,
     )
+}
+
+/// A receive-path select line of an external FEM, logging to `lna_log`.
+struct Lna(Shared);
+
+impl embedded_hal::digital::ErrorType for Lna {
+    type Error = Infallible;
+}
+
+impl OutputPin for Lna {
+    fn set_low(&mut self) -> Result<(), Infallible> {
+        self.0.borrow_mut().lna_log.push(false);
+        Ok(())
+    }
+    fn set_high(&mut self) -> Result<(), Infallible> {
+        self.0.borrow_mut().lna_log.push(true);
+        Ok(())
+    }
+}
+
+/// A board with an FEM receive-path select (the Heltec T096's CTX) and no RX/TX enables.
+type FemDut = Sx126x<Spi, Busy, Dio1, Out, NoPin, Lna, NoDelay>;
+
+fn fem_ready(f: &Shared) -> FemDut {
+    let mut d = Sx126x::new(
+        Spi(f.clone()),
+        Sx126xPins {
+            busy: Busy(f.clone()),
+            dio1: Dio1(f.clone()),
+            reset: Out(f.clone(), true),
+            rx_en: None,
+            tx_en: None,
+            lna_bypass: Some(Lna(f.clone())),
+        },
+        NoDelay,
+        LoraChipKind::Sx1262,
+    );
+    block_on(d.probe()).unwrap();
+    block_on(d.init(&HW)).unwrap();
+    block_on(d.configure(&modem())).unwrap();
+    f.borrow_mut().lna_log.clear();
+    d
+}
+
+/// The level last written to the FEM's receive-path select.
+fn lna(f: &Shared) -> Option<bool> {
+    f.borrow().lna_log.last().copied()
 }
 
 const HW: LoraHwCaps = LoraHwCaps {
@@ -455,6 +505,7 @@ fn probe_unsupported_kind() {
             reset: Out(f.clone(), true),
             rx_en: None,
             tx_en: None,
+            lna_bypass: None,
         },
         NoDelay,
         LoraChipKind::Lr2021,
@@ -2093,4 +2144,84 @@ fn clean_frame_after_an_earlier_header_is_unchanged() {
     let r = block_on(d.read_rx_any(&mut buf));
     assert!(matches!(r, Ok(RxRead::Clean(m)) if m.len == 20), "{r:?}");
     assert_eq!(&buf[..20], &(0..20).collect::<Vec<u8>>()[..]);
+}
+
+#[test]
+fn fem_rx_gain_is_unsupported_without_the_line() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    assert!(!d.fem_rx_gain_supported());
+    assert!(!LoRaChip::fem_rx_gain_supported(&d));
+    // Refused, but the choice is kept (ZephCore records it too).
+    assert!(!d.set_fem_rx_gain(false));
+    assert!(!d.fem_rx_gain());
+    assert!(!LoRaChip::set_fem_rx_gain(&mut d, true));
+    assert!(d.fem_rx_gain());
+    // RX and TX are unchanged by it.
+    block_on(d.start_rx_continuous()).unwrap();
+    assert_eq!(f.borrow().rx_en_log.last(), Some(&true));
+}
+
+#[test]
+fn fem_line_is_low_in_rx_and_high_in_tx_with_the_lna_on() {
+    let f = Fake::sx1262();
+    let mut d = fem_ready(&f);
+    assert!(d.fem_rx_gain_supported() && d.fem_rx_gain());
+    block_on(d.start_rx_continuous()).unwrap();
+    assert_eq!(lna(&f), Some(false));
+    block_on(d.start_tx(&[1, 2, 3])).unwrap();
+    assert_eq!(lna(&f), Some(true));
+    block_on(d.standby()).unwrap();
+    assert_eq!(lna(&f), Some(false));
+    block_on(d.start_rx_continuous()).unwrap();
+    assert_eq!(lna(&f), Some(false));
+}
+
+#[test]
+fn fem_bypass_holds_the_line_high_outside_tx_too() {
+    let f = Fake::sx1262();
+    let mut d = fem_ready(&f);
+    block_on(d.start_rx_continuous()).unwrap();
+    // Applied at once while receiving.
+    assert!(d.set_fem_rx_gain(false));
+    assert_eq!(lna(&f), Some(true));
+    assert!(!d.fem_rx_gain());
+    // TX: high either way.
+    block_on(d.start_tx(&[1])).unwrap();
+    assert_eq!(lna(&f), Some(true));
+    // Standby and RX keep the bypass (`tx || fem_rx_off`).
+    block_on(d.standby()).unwrap();
+    assert_eq!(lna(&f), Some(true));
+    block_on(d.start_rx_continuous()).unwrap();
+    assert_eq!(lna(&f), Some(true));
+    // Back on: low at once in RX.
+    assert!(d.set_fem_rx_gain(true));
+    assert_eq!(lna(&f), Some(false));
+}
+
+#[test]
+fn fem_change_outside_rx_waits_for_the_next_path_change() {
+    let f = Fake::sx1262();
+    let mut d = fem_ready(&f);
+    block_on(d.start_tx(&[1])).unwrap();
+    assert_eq!(lna(&f), Some(true));
+    let n = f.borrow().lna_log.len();
+    // In TX the line is not touched: the transmission keeps the LNA bypassed.
+    assert!(d.set_fem_rx_gain(false));
+    assert!(d.set_fem_rx_gain(true));
+    assert_eq!(f.borrow().lna_log.len(), n);
+    assert!(d.set_fem_rx_gain(false));
+    block_on(d.start_rx_continuous()).unwrap();
+    assert_eq!(lna(&f), Some(true));
+    // Sleep parks it where the choice says, as ZephCore.
+    block_on(d.sleep()).unwrap();
+    assert_eq!(lna(&f), Some(true));
+}
+
+#[test]
+fn release_returns_the_fem_line() {
+    let f = Fake::sx1262();
+    let d = fem_ready(&f);
+    let (_, pins, _) = d.release();
+    assert!(pins.lna_bypass.is_some() && pins.tx_en.is_none());
 }

@@ -128,7 +128,7 @@ then, `get radio` shows the saved preset and `get radio.active` shows the one th
 | `get multi.acks`, `set multi.acks <0\|1>` | Extra ACK sends |
 | `get path.hash.mode`, `set path.hash.mode <0\|1\|2>` | Path hash size mode. Default 1 |
 | `get radio.rxgain`, `set radio.rxgain <on\|off\|0\|1>` | RX gain boost, applied live. `Error: unsupported` where the radio has none |
-| `get radio.fem.rxgain`, `set radio.fem.rxgain <..>` | External front-end LNA in the RX path. `Error: unsupported` on boards without a switchable LNA |
+| `get radio.fem.rxgain`, `set radio.fem.rxgain <..>` | External front-end LNA in the RX path: `on` (default) receives through the LNA, `off` bypasses it (about 17 dB less sensitive, less current). Applied at once and saved; transmit is unaffected. Only the Heltec T096 can switch it; every other board answers `Error: unsupported` and the setting is saved anyway |
 | `get rxduty`, `set rxduty <0\|1\|on\|off>` | RX duty cycle. `OK - rxduty=<n> (reboot to apply)`. **(EM: only the companion and sensor honour it; a repeater, room server or KISS modem always listens continuously, and `get radio.active` shows `dc:forced-off`)** |
 | `get txdelay`, `get rxdelay`, `get direct.txdelay` | `> adaptive (...)`. The delays are adaptive; `get txdelay` shows `> adaptive (est=<n> flood=<n>)` |
 | `set txdelay`, `set rxdelay`, `set direct.txdelay` | Accepted and ignored: `OK (ignored: ... is now adaptive)` |

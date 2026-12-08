@@ -8,6 +8,7 @@ use embermesh::prefs::lora_bw_hz;
 use embermesh::radio_ctl::{CadPrefs, CadVisit, RadioCtl};
 use embermesh::tx_guard::TxGate;
 use meshcore::consts::MAX_TRANS_UNIT;
+use meshcore::kiss::HW_FEM_RX_GAIN;
 use meshcore::radio::RxMeta;
 
 /// The LoRa sync word of the MeshCore private network (`cfg.public_network = false`).
@@ -156,6 +157,25 @@ impl RadioCtl for RadioCtlAdapter {
 
     fn rx_boosted_gain_supported(&self) -> bool {
         true
+    }
+
+    /// Only where the chip's board wires the FEM's receive-path select (the Heltec T096).
+    fn set_fem_rx_gain(&mut self, on: bool) -> bool {
+        self.ctl.set_fem_rx_gain(on)
+    }
+
+    /// RX gain only, and only on such a board (ZephCore exposes no FEM TX gain anywhere).
+    fn fem_state(&mut self) -> (u8, u8) {
+        match self.ctl.fem_rx_gain() {
+            Some(on) => (HW_FEM_RX_GAIN, if on { HW_FEM_RX_GAIN } else { 0 }),
+            None => (0, 0),
+        }
+    }
+
+    fn set_fem_gain(&mut self, bit: u8, on: bool) {
+        if bit == HW_FEM_RX_GAIN {
+            self.ctl.set_fem_rx_gain(on);
+        }
     }
 
     /// The radio service runs it on a chip that needs AGC resets (the SX126x), else ignores it.
@@ -441,6 +461,40 @@ mod tests {
             fake.until("boost", |s| s.boosts == [false]).await;
             assert!(a.set_rx_boosted_gain(true));
             fake.until("boost", |s| s.boosts == [false, true]).await;
+        });
+    }
+
+    #[test]
+    fn fem_rx_gain_is_unsupported_on_a_board_without_the_line() {
+        let Rig { fake, port, .. } = rig();
+        let mut a = RadioCtlAdapter::new(port.control(), hw());
+        assert!(!a.set_fem_rx_gain(false));
+        assert_eq!(a.fem_state(), (0, 0));
+        a.set_fem_gain(HW_FEM_RX_GAIN, false);
+        assert_eq!(a.fem_state(), (0, 0));
+        assert!(fake.st().fems.is_empty());
+    }
+
+    #[test]
+    fn fem_rx_gain_reaches_the_chip_and_reads_back() {
+        let Rig {
+            fake,
+            service,
+            port,
+            ..
+        } = crate::port_radio::testchip::rig_fem();
+        let mut a = RadioCtlAdapter::new(port.control(), hw());
+        crate::port_radio::testchip::drive(service, async {
+            // On at power-on: the LNA in the receive path.
+            assert_eq!(a.fem_state(), (HW_FEM_RX_GAIN, HW_FEM_RX_GAIN));
+            assert!(a.set_fem_rx_gain(false));
+            assert_eq!(a.fem_state(), (HW_FEM_RX_GAIN, 0));
+            fake.until("fem off", |s| s.fems == [false]).await;
+            // The KISS path: only the RX gain bit acts.
+            a.set_fem_gain(1 << 1, true);
+            a.set_fem_gain(HW_FEM_RX_GAIN, true);
+            assert_eq!(a.fem_state(), (HW_FEM_RX_GAIN, HW_FEM_RX_GAIN));
+            fake.until("fem on", |s| s.fems == [false, true]).await;
         });
     }
 

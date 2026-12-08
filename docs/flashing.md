@@ -371,7 +371,8 @@ cargo xtask flash t096 companion --serial <SERIAL>
   rated maximum). Test at low power first, and keep to your region's limit, which may be far
   below the board's maximum.
 - **Check first on hardware:** the radio starts (TCXO 1.8 V), receive works (the front end's
-  LNA path: P1.09 low in receive), a low-power transmit reaches another node, the screen shows the
+  LNA path: P1.09 low in receive), `set radio.fem.rxgain off` lowers the received signal by about
+  17 dB (P1.09 high) and `on` brings it back, a low-power transmit reaches another node, the screen shows the
   picture the right way round and not shifted (MADCTL 0xA8, offsets 0 and 24, from ZephCore's
   untested devicetree), the battery reading, and the GPS.
 - **Button.** The one button pages forward (one tap) and back (two taps); three taps toggle the
