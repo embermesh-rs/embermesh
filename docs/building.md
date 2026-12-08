@@ -185,6 +185,17 @@ either slot. It is measured on the `.bin`. The targets:
 | observer | 997 KiB |
 | repeater and room server uplink | 1108 KiB |
 
+A build with an OTA public key (`EM_OTA_PUBKEY`, what the release ships) is 0.05 to 0.75 KiB larger (the uplink and observer images most)
+than a keyless dev build, so a keyless build can pass a target the release build misses. CI
+therefore builds the ESP32-S3 images with a fixed stand-in public key, so its size gates measure
+the release sizes. The key is CI-only: nobody holds its private half, so those images accept no
+update from anyone, and they must never be published or flashed to a node in use. Plain
+`cargo xtask build all` stays keyless. To see the sizes CI sees:
+
+```sh
+EM_OTA_PUBKEY=c48354bcc834b69c9ed0748cadb776d869687660b9cd0950dd0924c19e9610e0 cargo xtask build all
+```
+
 The build also fails if an ELF contains the text `fault test`, which marks the bench-only
 `fault-test` feature, and writes no files for it.
 
