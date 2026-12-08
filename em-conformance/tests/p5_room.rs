@@ -351,13 +351,6 @@ const ALLOW: &[Allow] = &[
         check: owner_info_name,
     },
     Allow {
-        case: "room/r6",
-        kind: "o_only",
-        what: "",
-        why: "a keep-alive that sets forceSince must be strictly newer",
-        check: same_ts_force_since_keep_alive,
-    },
-    Allow {
         case: "room/r1",
         kind: "r_only",
         what: "",
@@ -497,50 +490,6 @@ fn owner_info_name(c: &Case, d: &Diff) -> Result<(), String> {
     (r == want || r == want2)
         .then_some(())
         .ok_or_else(|| format!("{o:?} / {r:?}"))
-}
-
-/// The oracle's ACK of a keep-alive (REQ type 2) with a non-zero forceSince whose timestamp
-/// equals an earlier request's from the same client; EmberMesh sends nothing.
-fn same_ts_force_since_keep_alive(c: &Case, d: &Diff) -> Result<(), String> {
-    let o = match (d.o.as_slice(), d.r.as_slice()) {
-        ([o], []) => o,
-        _ => return Err("not a sole oracle frame".into()),
-    };
-    if o.ptype != 3 {
-        return Err("not an ACK".into());
-    }
-    // The requests before the ACK, decrypted: (source hash, timestamp, type, forceSince).
-    let mut reqs = vec![];
-    for e in c.input()["events"].as_array().unwrap() {
-        if e["ev"] != "rx" || e["t"].as_u64().unwrap() >= o.t {
-            continue;
-        }
-        let f = unhex(&e["frame"]);
-        if (f[0] >> 2) & 15 != 0 {
-            continue;
-        }
-        let at = 2 + usize::from(f[1] & 63);
-        let src = f[at + 1];
-        let Some(peer) = c.peers.iter().find(|p| p[0] == src) else {
-            continue;
-        };
-        let secret = *c.me.shared_secret(peer).ok_or("secret")?.as_bytes();
-        let ct = &f[at + 2..];
-        let mut plain = vec![0u8; ct.len()];
-        if meshcore::crypto::mac_then_decrypt(&secret, &mut plain, ct).is_none() {
-            continue;
-        }
-        let ts = u32::from_le_bytes([plain[0], plain[1], plain[2], plain[3]]);
-        let since = u32::from_le_bytes([plain[5], plain[6], plain[7], plain[8]]);
-        reqs.push((src, ts, plain[4], since));
-    }
-    let (src, ts, ty, since) = *reqs.last().ok_or("no request before the ACK")?;
-    let earlier = reqs[..reqs.len() - 1]
-        .iter()
-        .any(|r| r.0 == src && r.1 == ts);
-    (ty == 2 && since != 0 && earlier)
-        .then_some(())
-        .ok_or_else(|| format!("request type {ty}, forceSince {since}, same ts before: {earlier}"))
 }
 
 /// A sole admin login reply the oracle does not send: an admin's password login after at least

@@ -87,6 +87,21 @@ const LBT: &str = "Not yet ported (docs/differences.md): ZephCore 1.18.3's LBT r
                    `backoff.multiplier` and reports `get txdelay` as LBT slots; EmberMesh keeps \
                    the 1.18.2 adaptive delays and their setting";
 
+/// `ro_pass:""` as ZephCore 1.19.0 / MeshCore 1.19 write it (always, right after `guest`).
+const RO_PASS_EMPTY: &str = "ro_pass:\"\",";
+
+/// The oracle text with an empty `ro_pass` removed when EmberMesh's text has no `ro_pass` key.
+/// Deliberate difference (docs/differences.md, Prefs file: `ro_pass` is written only when set, so a
+/// node without a read-only password keeps ZephCore 1.18's bytes). Nothing else is normalized: a
+/// non-empty `ro_pass`, or any other byte, still has to match.
+fn without_empty_ro_pass(oracle: &str, ours: &str) -> String {
+    if ours.contains("ro_pass:") {
+        oracle.to_string()
+    } else {
+        oracle.replacen(RO_PASS_EMPTY, "", 1)
+    }
+}
+
 /// Cases from whose step on the saved prefs may differ only in `zc.backoff` (a
 /// `set backoff.multiplier` that ZephCore 1.18.3 refuses as an unknown key; see [`LBT`]).
 const PREFS_BACKOFF_FROM: &[(&str, usize)] = &[("cli/repeater/set-routing", 13)];
@@ -369,11 +384,14 @@ fn cli_vectors() {
             for (field, exp, act) in [
                 ("reply", txt(&want["reply"]), reply.as_str().to_string()),
                 ("console", txt(&want["console"]), h.console.clone()),
-                (
-                    "prefs",
-                    txt(&want["prefs"]),
-                    String::from_utf8_lossy(&prefs).into_owned(),
-                ),
+                {
+                    let act = String::from_utf8_lossy(&prefs).into_owned();
+                    (
+                        "prefs",
+                        without_empty_ro_pass(&txt(&want["prefs"]), &act),
+                        act,
+                    )
+                },
             ] {
                 if exp == act {
                     continue;
