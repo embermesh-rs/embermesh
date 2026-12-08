@@ -7,7 +7,7 @@ use std::vec::Vec;
 use crate::app::{PIN_REVEAL_MS, SCREEN_TIMEOUT_MS, Tab, Ui};
 use crate::dirty::{DirtyList, StripPlan};
 use crate::geom::Rect;
-use crate::input::{InputEvent, Key};
+use crate::input::{InputEvent, Key, TouchPhase};
 use crate::model::*;
 use crate::screens::chat::COMPOSE;
 use crate::sim::*;
@@ -668,6 +668,27 @@ fn random_input_never_panics_and_strips_always_match() {
     ui.sync(&mut n, now);
     for step in 0..4000 {
         now = now.wrapping_add(next() % 900);
+        if next() % 4 == 0 {
+            // A touch burst: a tap, a drag or a messy sequence of samples (some out of range).
+            let (x, y) = ((next() % 330) as u16, (next() % 250) as u16);
+            let phases = [TouchPhase::Down, TouchPhase::Move, TouchPhase::Up];
+            for k in 0..(next() % 5) {
+                let phase = match (k, next() % 4) {
+                    (0, _) => TouchPhase::Down,
+                    (_, 0) => phases[(next() % 3) as usize],
+                    (_, 1) => TouchPhase::Move,
+                    _ => TouchPhase::Up,
+                };
+                let jitter = |v: u16, r: u32| v.wrapping_add((r % 90) as u16).wrapping_sub(30);
+                let ev = InputEvent::Touch {
+                    x: jitter(x, next()),
+                    y: jitter(y, next()),
+                    phase,
+                };
+                now = now.wrapping_add(next() % 400);
+                ui.input(ev, &mut n, now);
+            }
+        }
         let ev = match next() % 10 {
             0..=3 => {
                 InputEvent::Key(Key::from_keyboard_byte((next() % 256) as u8).unwrap_or(Key::Enter))

@@ -24,13 +24,15 @@ pub mod sim;
 mod tests;
 pub mod text;
 pub mod theme;
+#[cfg(test)]
+mod touch_tests;
 pub mod widgets;
 
 pub use app::Ui;
 pub use canvas::Canvas;
 pub use dirty::{DirtyList, StripPlan};
 pub use geom::Rect;
-pub use input::{InputEvent, Key};
+pub use input::{InputEvent, Key, TouchPhase};
 
 /// Pixels per DMA strip the firmware renders at a time (7680 bytes of RGB565).
 pub const STRIP_PIXELS: usize = 3840;

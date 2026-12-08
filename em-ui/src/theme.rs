@@ -42,6 +42,13 @@ pub const TABS: Rect = Rect::new(0, 20, 320, 24);
 pub const CONTENT: Rect = Rect::new(0, 44, 320, 180);
 /// Hint bar band.
 pub const HINT: Rect = Rect::new(0, 224, 320, 16);
+/// Width of one tab in the strip.
+pub const TAB_W: u16 = 64;
+/// How far a tab or header touch target grows up into the status bar (the drawn strip is only
+/// 24 px tall, under the 28 px minimum).
+pub const TAB_HIT_GROW: u16 = 4;
+/// Touch target of the tab strip (and of the chat header): the strip grown into the status bar.
+pub const TABS_HIT: Rect = Rect::new(0, TABS.y - TAB_HIT_GROW, 320, TABS.h + TAB_HIT_GROW);
 /// Height of a list row.
 pub const ROW_H: u16 = 36;
 /// Rows visible in a list.

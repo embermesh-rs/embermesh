@@ -9,7 +9,7 @@ use crate::app::Ui;
 use crate::canvas::Canvas;
 use crate::dirty::{DirtyList, StripPlan};
 use crate::geom::{HEIGHT, Rect, WIDTH};
-use crate::input::{InputEvent, Key};
+use crate::input::{InputEvent, Key, TouchPhase};
 use crate::model::*;
 
 /// Wall clock of the sample data: 2026-12-08 12:41:07 UTC.
@@ -761,6 +761,45 @@ pub fn type_str(ui: &mut Ui, node: &mut FakeNode, s: &str, now: u32) {
 /// Moves the trackball by whole steps.
 pub fn ball(ui: &mut Ui, node: &mut FakeNode, dx: i8, dy: i8, now: u32) {
     ui.input(InputEvent::Ball { dx, dy }, node, now);
+}
+
+/// Sends one touch sample.
+pub fn touch(ui: &mut Ui, node: &mut FakeNode, x: u16, y: u16, phase: TouchPhase, now: u32) {
+    ui.input(InputEvent::Touch { x, y, phase }, node, now);
+}
+
+/// A tap: `Down` at `now`, `Up` `hold_ms` later at the same point.
+pub fn tap_for(ui: &mut Ui, node: &mut FakeNode, x: u16, y: u16, now: u32, hold_ms: u32) {
+    touch(ui, node, x, y, TouchPhase::Down, now);
+    touch(ui, node, x, y, TouchPhase::Up, now + hold_ms);
+}
+
+/// A quick tap (80 ms).
+pub fn tap(ui: &mut Ui, node: &mut FakeNode, x: u16, y: u16, now: u32) {
+    tap_for(ui, node, x, y, now, 80);
+}
+
+/// A drag from `from` to `to` over `ms`: `Down`, `Move`s of at most 24 px each, then `Up` at `to`.
+pub fn drag(ui: &mut Ui, node: &mut FakeNode, from: (u16, u16), to: (u16, u16), now: u32, ms: u32) {
+    touch(ui, node, from.0, from.1, TouchPhase::Down, now);
+    let (dx, dy) = (to.0 as i32 - from.0 as i32, to.1 as i32 - from.1 as i32);
+    let steps = (dx.abs().max(dy.abs()) as u32).div_ceil(24).max(1);
+    for i in 1..=steps {
+        let f = |a: u16, d: i32| (a as i32 + d * i as i32 / steps as i32) as u16;
+        let phase = if i == steps {
+            TouchPhase::Up
+        } else {
+            TouchPhase::Move
+        };
+        touch(
+            ui,
+            node,
+            f(from.0, dx),
+            f(from.1, dy),
+            phase,
+            now + ms * i / steps,
+        );
+    }
 }
 
 /// A synced UI over a node: the starting point of most scenarios.

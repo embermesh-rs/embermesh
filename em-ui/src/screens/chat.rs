@@ -11,13 +11,25 @@ use crate::geom::Rect;
 use crate::model::{ConvId, Delivery, Message, Name};
 use crate::paint::Paint;
 use crate::text::{self, Face};
-use crate::theme::{BG, CHANNELS, ERROR, SURFACE, TABS, TEXT, TEXT2};
+use crate::theme::{BG, CHANNELS, ERROR, SURFACE, TABS, TABS_HIT, TEXT, TEXT2};
 use crate::widgets::{self, rect};
 
 /// The message area between the header and the compose field.
 pub const VIEW: Rect = Rect::new(0, 44, 320, 162);
 /// The compose field.
 pub const COMPOSE: Rect = Rect::new(8, 210, 304, 26);
+/// The compose strip's touch target: from the message area down to the panel edge palm margin.
+pub const COMPOSE_HIT: Rect = Rect::new(0, VIEW.y + VIEW.h, 320, 32);
+/// The back arrow's touch target in the header.
+pub const BACK_HIT: Rect = Rect::new(0, TABS_HIT.y, 80, TABS_HIT.h);
+/// Rows are 14 to 24 px tall; a drag moves the history by this many pixels per row.
+pub const DRAG_ROW_H: i32 = 16;
+/// The "N new" pill is this far above the bottom of the message area ...
+const PILL_BOTTOM_GAP: i32 = 24;
+/// ... this tall ...
+const PILL_H: i32 = 18;
+/// ... and its touch target grows by this much above and below.
+const PILL_HIT_GROW: i32 = 5;
 /// Height of a meta row.
 const META_H: u8 = 16;
 /// Height of a text row.
@@ -247,6 +259,58 @@ impl Chat {
         Some((first, last, VIEW.bottom() as i32 - used))
     }
 
+    /// The index into [`Chat::msgs`] of the message drawn at screen row `y`, if any: all rows of a
+    /// message (meta, text, notes and the gap below) count. The gap above the oldest visible
+    /// row belongs to no message.
+    pub fn message_at(&self, y: u16) -> Option<usize> {
+        let (first, last, mut top) = self.visible()?;
+        let y = y as i32;
+        for row in &self.rows[first..=last] {
+            let bottom = top + row.h as i32;
+            if y >= top && y < bottom {
+                return Some(row.msg as usize);
+            }
+            top = bottom;
+        }
+        None
+    }
+
+    /// The "N new" pill: its drawn rectangle and text, while it is shown.
+    pub fn pill(&self) -> Option<(Rect, heapless::String<32>)> {
+        if self.msgs.is_empty()
+            || self.visible().is_none()
+            || self.new_count == 0
+            || self.scroll == 0
+        {
+            return None;
+        }
+        let s = if self.new_count == 1 {
+            fmt!(32, "\u{2193} 1 new message")
+        } else {
+            fmt!(32, "\u{2193} {} new messages", self.new_count)
+        };
+        let w = text::width(&Face::Small.font(), &s) as i32 + 20;
+        let r = rect(
+            (320 - w) / 2,
+            VIEW.bottom() as i32 - PILL_BOTTOM_GAP,
+            w,
+            PILL_H,
+        );
+        Some((r, s))
+    }
+
+    /// True when (`x`, `y`) is on the pill or within its touch margin above and below.
+    pub fn pill_hit(&self, x: u16, y: u16) -> bool {
+        self.pill().is_some_and(|(r, _)| {
+            let top = r.y as i32 - PILL_HIT_GROW;
+            let (x, y) = (x as i32, y as i32);
+            x >= r.x as i32
+                && x < r.right() as i32
+                && y >= top
+                && y < r.bottom() as i32 + PILL_HIT_GROW
+        })
+    }
+
     /// The message the click action applies to: the one at the bottom of the viewport.
     pub fn selected(&self) -> Option<&Message> {
         let (_, last, _) = self.visible()?;
@@ -383,14 +447,7 @@ fn draw_messages(c: &mut Canvas<'_>, chat: &Chat, focused_zone: bool) {
         }
         y += row.h as i32;
     }
-    if chat.new_count > 0 && chat.scroll > 0 {
-        let s = if chat.new_count == 1 {
-            fmt!(32, "\u{2193} 1 new message")
-        } else {
-            fmt!(32, "\u{2193} {} new messages", chat.new_count)
-        };
-        let w = text::width(&small, &s) as i32 + 20;
-        let r = rect((320 - w) / 2, VIEW.bottom() as i32 - 24, w, 18);
+    if let Some((r, s)) = chat.pill() {
         c.fill_rect(r, chat.accent);
         widgets::label_center(c, Face::Small, r, &s, BG);
     }

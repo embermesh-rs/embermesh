@@ -13,7 +13,7 @@
 //! | SD card CS | 39, parked high (the card is not used) |
 //! | keyboard (ESP32-C3, I2C 0x55) | I2C0: SDA 18, SCL 8 |
 //! | trackball up / down / left / right / click | 3 / 15 / 1 / 2 / 0 (active low) |
-//! | touch INT | 16, parked as an input (the touch panel is not used) |
+//! | touch INT | 16, an input for the GT911 driver (`tdeck::touch`; polled, INT only logged) |
 //! | battery | GPIO4 / ADC1: not measured (ADC1 is held by the entropy source) |
 //!
 //! The power rail, the SD card's and the display's chip selects are driven before anything else

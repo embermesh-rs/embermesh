@@ -25,3 +25,4 @@ pub mod partition;
 #[path = "../../../fw-nrf/src/pure/reset.rs"]
 pub mod reset;
 pub mod sntp_retry;
+pub mod touch;

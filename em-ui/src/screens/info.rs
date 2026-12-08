@@ -171,6 +171,28 @@ pub fn build(s: &NodeStatus, reveal: bool) -> Vec<InfoRow> {
     v
 }
 
+/// The touch target of the PIN row when it is visible at screen row `i`: the 20 px row grown by
+/// 4 px each way to the 28 px minimum.
+fn pin_hit_rect(i: usize) -> Rect {
+    Rect::new(
+        0,
+        CONTENT.y + i as u16 * ROW_H - PIN_HIT_GROW,
+        320,
+        ROW_H + 2 * PIN_HIT_GROW,
+    )
+}
+
+/// Vertical growth of the PIN row touch target.
+const PIN_HIT_GROW: u16 = 4;
+
+/// True when (`x`, `y`) hits the visible PIN row of a list scrolled to `top`.
+pub fn pin_row_hit(rows: &[InfoRow], top: usize, x: u16, y: u16) -> bool {
+    (0..VISIBLE).any(|i| {
+        rows.get(top + i).is_some_and(|r| r.label == "PIN")
+            && pin_hit_rect(i).contains(x as i32, y as i32)
+    })
+}
+
 /// Paints the Info content area.
 pub fn paint(ui: &Ui, p: &mut Paint<'_, '_>) {
     let accent = theme::INFO;

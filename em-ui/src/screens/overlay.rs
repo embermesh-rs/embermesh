@@ -12,11 +12,47 @@ use crate::model::{ContactKind, ContactSummary, ConvId, Delivery, Message, Name,
 use crate::paint::Paint;
 use crate::screens::lists::path_word;
 use crate::text::{self, Face};
-use crate::theme::{self, CONTENT, ERROR, FOCUS, SURFACE, TABS, TEXT, TEXT2};
+use crate::theme::{self, CONTENT, ERROR, FOCUS, SURFACE, TAB_HIT_GROW, TABS, TEXT, TEXT2};
 use crate::widgets::{self, rect};
 
 /// How long a toast stays, in ms.
 pub const TOAST_MS: u32 = 4000;
+
+/// Sheet width.
+const SHEET_W: i32 = 264;
+/// Space above the title.
+const SHEET_PAD_TOP: i32 = 8;
+/// Height of the title band.
+const TITLE_H: i32 = 26;
+/// Height of a detail line and of the note.
+const LINE_H: i32 = 18;
+/// Gap before the buttons and after the last one.
+const BTN_GAP: i32 = 6;
+/// Distance from one button to the next; also the height of its touch target.
+const BTN_PITCH: i32 = 28;
+/// Height of a drawn button.
+const BTN_H: i32 = 24;
+/// Inset of the title, lines and buttons from the sheet edge.
+const SHEET_INSET: i32 = 12;
+
+/// The toast band.
+pub const TOAST: Rect = Rect::new(0, TABS.y, 320, 28);
+/// Touch target of the toast: the band grown up into the status bar.
+pub const TOAST_HIT: Rect = Rect::new(0, TOAST.y - TAB_HIT_GROW, 320, TOAST.h + TAB_HIT_GROW);
+/// Touches this soon after a toast appeared are swallowed, so a tap meant for what was under it
+/// does not hit the toast.
+pub const TOAST_GUARD_MS: u32 = 300;
+
+/// Where a touch landed relative to a sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SheetHit {
+    /// Outside the sheet.
+    Outside,
+    /// On the sheet but not on a button.
+    Body,
+    /// On button `i`.
+    Button(usize),
+}
 
 /// A modal sheet over the current screen.
 #[derive(Clone, Debug)]
@@ -209,17 +245,49 @@ impl Sheet {
         }
     }
 
+    /// Top of the first button for a sheet of the given contents whose top edge is `sheet_y`.
+    fn buttons_top(v: &View, sheet_y: i32) -> i32 {
+        sheet_y
+            + SHEET_PAD_TOP
+            + TITLE_H
+            + v.lines.len() as i32 * LINE_H
+            + if v.note.is_some() { LINE_H } else { 0 }
+            + BTN_GAP
+    }
+
     fn rect_for(v: &View) -> Rect {
-        let h = 8
-            + 26
-            + v.lines.len() as i32 * 18
-            + if v.note.is_some() { 18 } else { 0 }
-            + 6
-            + v.buttons.len() as i32 * 28
-            + 6;
-        let w = 264;
+        let h = Self::buttons_top(v, 0) + v.buttons.len() as i32 * BTN_PITCH + BTN_GAP;
         let y = CONTENT.y as i32 + (CONTENT.h as i32 - h) / 2;
-        rect((320 - w) / 2, y, w, h)
+        rect((320 - SHEET_W) / 2, y, SHEET_W, h)
+    }
+
+    /// Moves the highlight to button `i` (clamped to the buttons that exist).
+    pub fn set_sel(&mut self, i: usize) {
+        let n = self.view_buttons();
+        match self {
+            Sheet::Advert { sel } | Sheet::Message { sel, .. } => {
+                *sel = i.min(n.saturating_sub(1));
+            }
+            Sheet::Contact { .. } => {}
+        }
+    }
+
+    /// What a touch at (`x`, `y`) lands on. A button touch target is its full 28 px pitch across
+    /// the whole sheet width.
+    pub fn hit(&self, x: u16, y: u16) -> SheetHit {
+        let v = self.view();
+        let r = Self::rect_for(&v);
+        if !r.contains(x as i32, y as i32) {
+            return SheetHit::Outside;
+        }
+        let rel = y as i32 - Self::buttons_top(&v, r.y as i32);
+        if rel >= 0 {
+            let i = (rel / BTN_PITCH) as usize;
+            if i < v.buttons.len() {
+                return SheetHit::Button(i);
+            }
+        }
+        SheetHit::Body
     }
 }
 
@@ -241,33 +309,34 @@ pub fn paint_sheet(p: &mut Paint<'_, '_>, sheet: &Sheet) {
         |c| {
             c.fill_rect(r, SURFACE);
             widgets::outline(c, r, v.accent);
-            let (x, mut y) = (r.x as i32 + 12, r.y as i32 + 8);
-            widgets::label(c, Face::BodyBold, x, y, 26, r.w as i32 - 24, &v.title, TEXT);
-            y += 26;
+            let (x, mut y) = (r.x as i32 + SHEET_INSET, r.y as i32 + SHEET_PAD_TOP);
+            let inner = r.w as i32 - 2 * SHEET_INSET;
+            widgets::label(c, Face::BodyBold, x, y, TITLE_H, inner, &v.title, TEXT);
+            y += TITLE_H;
             for (k, val) in &v.lines {
-                widgets::label(c, Face::Small, x, y, 18, 52, k, TEXT2);
+                widgets::label(c, Face::Small, x, y, LINE_H, 52, k, TEXT2);
                 let mono = *k == "Key";
                 widgets::label(
                     c,
                     if mono { Face::Mono } else { Face::Body },
                     x + 56,
                     y,
-                    18,
-                    r.w as i32 - 24 - 56,
+                    LINE_H,
+                    inner - 56,
                     val,
                     TEXT,
                 );
-                y += 18;
+                y += LINE_H;
             }
             if let Some(n) = v.note {
-                widgets::label(c, Face::Small, x, y, 18, r.w as i32 - 24, n, TEXT2);
-                y += 18;
+                widgets::label(c, Face::Small, x, y, LINE_H, inner, n, TEXT2);
+                y += LINE_H;
             }
-            y += 6;
+            y += BTN_GAP;
             for (i, b) in v.buttons.iter().enumerate() {
-                let br = rect(x, y, r.w as i32 - 24, 24);
+                let br = rect(x, y, inner, BTN_H);
                 widgets::button(c, br, b.label, i == v.sel, true, v.accent);
-                y += 28;
+                y += BTN_PITCH;
             }
         },
     );
@@ -290,7 +359,7 @@ pub struct Toast {
 
 /// Paints the toast.
 pub fn paint_toast(p: &mut Paint<'_, '_>, t: &Toast) {
-    let r = Rect::new(0, TABS.y, 320, 28);
+    let r = TOAST;
     p.cell(
         r,
         |h| {

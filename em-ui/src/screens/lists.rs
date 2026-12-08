@@ -63,6 +63,22 @@ impl ListState {
         self.clamp();
     }
 
+    /// Scrolls the window by `d` rows (positive = later items) without moving past either end,
+    /// and pulls the selection into the window, so the clamp invariant holds.
+    pub fn scroll_top(&mut self, d: isize) {
+        let max = self.len().saturating_sub(ROWS);
+        self.top = self.top.saturating_add_signed(d).min(max);
+        self.sel = self.sel.clamp(self.top, self.top + ROWS - 1);
+        self.clamp();
+    }
+
+    /// The position (among the visible items) of the row under screen row `row` (0-based from the
+    /// top of the list area), when one is drawn there.
+    pub fn pos_at_row(&self, row: usize) -> Option<usize> {
+        let pos = self.top + row;
+        (row < ROWS && pos < self.len()).then_some(pos)
+    }
+
     /// Pages down by one screen, stopping at the last item.
     pub fn page_down(&mut self) {
         self.step(ROWS as isize);
@@ -72,6 +88,16 @@ impl ListState {
     pub fn selected(&self) -> Option<usize> {
         self.visible.get(self.sel).map(|&i| i as usize)
     }
+}
+
+/// The drawn rectangle of list row `row` (0-based from the top of the list area).
+pub fn row_rect(row: usize) -> Rect {
+    Rect::new(0, CONTENT.y + row as u16 * ROW_H, 317, ROW_H)
+}
+
+/// The touch target of a list row: the full width, so the scrollbar column counts too.
+pub fn row_hit(row: usize) -> Rect {
+    Rect::new(0, CONTENT.y + row as u16 * ROW_H, 320, ROW_H)
 }
 
 /// ASCII case-insensitive substring match; an empty filter matches everything.
@@ -303,7 +329,7 @@ pub fn paint(ui: &Ui, p: &mut Paint<'_, '_>, tab: Tab) {
             continue;
         };
         let focused = pos == ls.sel;
-        let r = Rect::new(0, CONTENT.y + row as u16 * ROW_H, 317, ROW_H);
+        let r = row_rect(row);
         p.cell(
             r,
             |h| {
@@ -369,6 +395,35 @@ mod tests {
         l.clamp();
         l.step(1);
         assert_eq!((l.sel, l.top, l.selected()), (0, 0, None));
+    }
+
+    #[test]
+    fn scroll_top_clamps_and_keeps_the_selection_inside() {
+        let mut l = state(12);
+        l.step(100);
+        assert_eq!((l.sel, l.top), (11, 7));
+        l.scroll_top(-5);
+        assert_eq!((l.sel, l.top), (6, 2), "selection pulled into top..top+4");
+        l.scroll_top(-100);
+        assert_eq!((l.sel, l.top), (4, 0));
+        l.scroll_top(100);
+        assert_eq!((l.sel, l.top), (7, 7));
+        assert!(l.sel >= l.top && l.sel < l.top + ROWS);
+        let mut short = state(3);
+        short.scroll_top(4);
+        assert_eq!((short.sel, short.top), (0, 0));
+        let mut empty = state(0);
+        empty.scroll_top(-3);
+        empty.scroll_top(3);
+        assert_eq!((empty.sel, empty.top), (0, 0));
+    }
+
+    #[test]
+    fn pos_at_row_needs_a_drawn_row() {
+        let l = state(3);
+        assert_eq!(l.pos_at_row(2), Some(2));
+        assert_eq!(l.pos_at_row(3), None);
+        assert_eq!(l.pos_at_row(ROWS), None);
     }
 
     #[test]

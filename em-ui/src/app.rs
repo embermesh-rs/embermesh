@@ -26,7 +26,7 @@ use crate::screens::info::{self, InfoRow};
 use crate::screens::lists::{self, ListState};
 use crate::screens::overlay::{self, Action, Sheet, TOAST_MS, Toast};
 use crate::text::{self, Face};
-use crate::theme::{self, BG, DIM, ERROR, HINT, STATUS, SURFACE, TABS, TEXT, TEXT2};
+use crate::theme::{self, BG, DIM, ERROR, HINT, STATUS, SURFACE, TAB_W, TABS, TEXT, TEXT2};
 use crate::widgets;
 
 /// Idle time before the backlight goes off.
@@ -52,7 +52,7 @@ pub enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 5] = [
+    pub(crate) const ALL: [Tab; 5] = [
         Tab::Home,
         Tab::Chats,
         Tab::Contacts,
@@ -98,6 +98,8 @@ impl Tab {
     }
 }
 
+pub mod touch;
+
 /// The user interface state.
 pub struct Ui {
     pub(crate) now_ms: u32,
@@ -121,6 +123,8 @@ pub struct Ui {
     chat: Option<Chat>,
     sheet: Option<Sheet>,
     toast: Option<Toast>,
+    gesture: Option<touch::Gesture>,
+    last_key_ms: Option<u32>,
     cells: Vec<Cell>,
     dirty: DirtyList,
     force_full: bool,
@@ -196,6 +200,8 @@ impl Ui {
             chat: None,
             sheet: None,
             toast: None,
+            gesture: None,
+            last_key_ms: None,
             cells: Vec::new(),
             dirty: DirtyList::full(),
             force_full: true,
@@ -239,29 +245,41 @@ impl Ui {
         self.refresh();
     }
 
-    /// Handles one key, trackball or click event.
+    /// Handles one key, trackball, click or touch event.
     pub fn input(&mut self, ev: InputEvent, node: &mut dyn UiNode, now_ms: u32) {
         self.set_now(now_ms);
         self.expire();
+        if let InputEvent::Touch { x, y, phase } = ev {
+            self.touch_input(x, y, phase, node);
+            self.refresh();
+            return;
+        }
+        // A key or trackball event cancels a gesture and starts the palm lockout.
+        self.last_key_ms = Some(now_ms);
+        self.gesture = None;
         if !self.screen_on {
-            // The first input after the timeout only wakes the screen.
-            self.screen_on = true;
-            self.last_input_ms = now_ms;
-            self.force_full = true;
-            // Messages that arrived while dark stay unread; the reader is looking now.
-            if let Some(chat) = self.chat.as_mut()
-                && chat.pinned()
-                && chat.new_count > 0
-            {
-                chat.new_count = 0;
-                node.mark_read(chat.conv);
-            }
+            self.wake(node);
             self.refresh();
             return;
         }
         self.last_input_ms = now_ms;
         self.dispatch(ev, node);
         self.refresh();
+    }
+
+    /// Turns the screen back on after the idle timeout; the waking input is otherwise swallowed.
+    fn wake(&mut self, node: &mut dyn UiNode) {
+        self.screen_on = true;
+        self.last_input_ms = self.now_ms;
+        self.force_full = true;
+        // Messages that arrived while dark stay unread; the reader is looking now.
+        if let Some(chat) = self.chat.as_mut()
+            && chat.pinned()
+            && chat.new_count > 0
+        {
+            chat.new_count = 0;
+            node.mark_read(chat.conv);
+        }
     }
 
     /// Runs time-based changes: toast expiry, PIN hiding, the minute clock, the screen timeout.
@@ -331,6 +349,24 @@ impl Ui {
     /// True while a toast is showing.
     pub fn toast_open(&self) -> bool {
         self.toast.is_some()
+    }
+
+    /// Test hook: the open chat.
+    #[cfg(test)]
+    pub(crate) fn chat_ref(&self) -> Option<&Chat> {
+        self.chat.as_ref()
+    }
+
+    /// Test hook: the open chat, mutably.
+    #[cfg(test)]
+    pub(crate) fn chat_mut(&mut self) -> Option<&mut Chat> {
+        self.chat.as_mut()
+    }
+
+    /// Test hook: the open sheet.
+    #[cfg(test)]
+    pub(crate) fn sheet_ref(&self) -> Option<&Sheet> {
+        self.sheet.as_ref()
     }
 
     /// Test hook: messages loaded in the open chat and its scroll offset.
@@ -647,7 +683,7 @@ impl Ui {
                     return;
                 }
                 InputEvent::Key(_) => self.toast = None,
-                InputEvent::Ball { .. } => {}
+                InputEvent::Ball { .. } | InputEvent::Touch { .. } => {}
             }
         }
         if self.sheet.is_some() {
@@ -729,7 +765,7 @@ impl Ui {
                 }
             }
             InputEvent::Key(Key::Char(b)) => self.char_input(b),
-            InputEvent::Key(Key::Other(_)) => {}
+            InputEvent::Key(Key::Other(_)) | InputEvent::Touch { .. } => {}
         }
     }
 
@@ -910,7 +946,7 @@ impl Ui {
                     chat.focus = Focus::Compose;
                     chat.insert(b);
                 }
-                InputEvent::Key(Key::Other(_)) => {}
+                InputEvent::Key(Key::Other(_)) | InputEvent::Touch { .. } => {}
             },
             Focus::Compose => match ev {
                 InputEvent::Ball { dx, dy } => {
@@ -930,7 +966,7 @@ impl Ui {
                 InputEvent::Key(Key::Char(b)) => {
                     chat.insert(b);
                 }
-                InputEvent::Key(Key::Other(_)) => {}
+                InputEvent::Key(Key::Other(_)) | InputEvent::Touch { .. } => {}
             },
         }
     }
@@ -1143,7 +1179,7 @@ impl Ui {
                 Tab::Channels => channels_badge,
                 _ => 0,
             };
-            let r = Rect::new(i as u16 * 64, TABS.y, 64, TABS.h);
+            let r = Rect::new(i as u16 * TAB_W, TABS.y, TAB_W, TABS.h);
             p.cell(
                 r,
                 |h| {
@@ -1160,7 +1196,7 @@ impl Ui {
                         0
                     };
                     let total = lw + bw;
-                    let x = (r.x as i32 + (64 - total) / 2).max(r.x as i32 + 1);
+                    let x = (r.x as i32 + (TAB_W as i32 - total) / 2).max(r.x as i32 + 1);
                     let base = text::baseline_in(&f, r.y as i32, r.h as i32 - 2);
                     text::draw(
                         c,

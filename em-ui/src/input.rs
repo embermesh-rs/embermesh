@@ -1,4 +1,4 @@
-//! Input events: keyboard keys, trackball motion and click.
+//! Input events: keyboard keys, trackball motion and click, and the touchscreen.
 
 /// A key press from the T-Deck keyboard (the keyboard sends one ASCII byte per press).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +27,17 @@ impl Key {
     }
 }
 
+/// The phase of a touch sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchPhase {
+    /// A finger touched the screen.
+    Down,
+    /// The finger moved while down.
+    Move,
+    /// The finger lifted; the event carries the last position.
+    Up,
+}
+
 /// One input event for [`crate::Ui::input`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputEvent {
@@ -41,6 +52,16 @@ pub enum InputEvent {
     },
     /// Trackball click.
     Click,
+    /// One touch sample (single point). Screen coordinates: `x` 0..320 left to right, `y` 0..240
+    /// top to bottom. [`TouchPhase::Up`] carries the last position.
+    Touch {
+        /// Horizontal position in pixels.
+        x: u16,
+        /// Vertical position in pixels.
+        y: u16,
+        /// Down, move or up.
+        phase: TouchPhase,
+    },
 }
 
 #[cfg(test)]

@@ -6,6 +6,8 @@
 //! direction and every [`BALL_EDGES_PER_STEP`] of them make one step. The click (GPIO0) is
 //! debounced for [`CLICK_DEBOUNCE_MS`].
 //!
+//! The touch controller on the same bus is read on the same tick ([`super::touch`]).
+//!
 //! The events go to the UI task through [`INPUT`] (dropped when it is full). Key bytes are
 //! message text, so only the codes of non-printable keys are logged (at INFO, to map the keyboard);
 //! trackball steps and clicks at DEBUG. I2C errors are logged at DEBUG and the poll goes on.
@@ -23,6 +25,8 @@ use esp_hal::i2c::master::{Config as I2cConfig, I2c};
 use esp_hal::peripherals::I2C0;
 use esp_hal::time::Rate;
 use log::{debug, error, info, warn};
+
+use super::touch::{self, Touch};
 
 /// The keyboard's I2C address.
 pub const KEYBOARD_ADDR: u8 = 0x55;
@@ -48,6 +52,8 @@ pub struct InputParts {
     pub ball: [AnyPin<'static>; 4],
     /// Trackball click.
     pub click: AnyPin<'static>,
+    /// The touch controller's interrupt line (GPIO16), handed to [`super::touch::Touch`].
+    pub touch_int: Input<'static>,
 }
 
 impl core::fmt::Debug for InputParts {
@@ -74,6 +80,7 @@ fn emit(ev: InputEvent) {
         InputEvent::Key(_) => {}
         InputEvent::Ball { dx, dy } => debug!("input: ball dx={dx} dy={dy}"),
         InputEvent::Click => debug!("input: click"),
+        InputEvent::Touch { x, y, phase } => debug!("input: touch {phase:?} x={x} y={y}"),
     }
     if INPUT.try_send(ev).is_err() {
         debug!("input: queue full, event dropped");
@@ -130,6 +137,7 @@ pub fn start(spawner: Spawner, parts: InputParts) {
         scl,
         ball,
         click,
+        touch_int,
     } = parts;
     let up = |p: AnyPin<'static>| Input::new(p, InputConfig::default().with_pull(Pull::Up));
     let [u, d, l, r] = ball;
@@ -145,7 +153,7 @@ pub fn start(spawner: Spawner, parts: InputParts) {
     }
     let cfg = I2cConfig::default().with_frequency(Rate::from_khz(100));
     match I2c::new(i2c, cfg) {
-        Ok(bus) => match keyboard_task(bus.with_sda(sda).with_scl(scl)) {
+        Ok(bus) => match keyboard_task(bus.with_sda(sda).with_scl(scl), touch_int) {
             Ok(t) => spawner.spawn(t),
             Err(e) => error!("cannot spawn the keyboard task: {e:?}"),
         },
@@ -178,10 +186,12 @@ async fn click_task(mut pin: Input<'static>) -> ! {
 
 /// Polls the keyboard every [`POLL_MS`] and turns the trackball edges into steps.
 #[embassy_executor::task]
-async fn keyboard_task(mut bus: I2c<'static, Blocking>) -> ! {
+async fn keyboard_task(mut bus: I2c<'static, Blocking>, touch_int: Input<'static>) -> ! {
     info!(
         "input: polling the keyboard at 0x{KEYBOARD_ADDR:02x} every {POLL_MS} ms, trackball {BALL_EDGES_PER_STEP} edges per step"
     );
+    // The touch controller shares the bus: looked for (and re-probed while absent), then read on the same tick.
+    let mut touch = Touch::new(touch_int, embassy_time::Instant::now().as_millis());
     let mut ticker = Ticker::every(Duration::from_millis(POLL_MS));
     let mut ball = BallSteps::default();
     let (mut ok, mut errors) = (false, 0u32);
@@ -208,6 +218,9 @@ async fn keyboard_task(mut bus: I2c<'static, Blocking>) -> ! {
                     debug!("input: keyboard read failed: {e:?}");
                 }
             }
+        }
+        if let Some(ev) = touch.poll(&mut bus, embassy_time::Instant::now().as_millis()) {
+            touch::emit(ev).await;
         }
         let edges = core::array::from_fn(|i| BALL_EDGES[i].load(Ordering::Relaxed));
         let (dx, dy) = ball.update(edges, embassy_time::Instant::now().as_millis());

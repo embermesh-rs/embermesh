@@ -1,6 +1,6 @@
 //! The T-Deck's own hardware (feature `tdeck-ui`): the ST7789 display on the SPI2 it shares with
 //! the radio ([`st7789`], `chip::shared_spi`) running the on-device UI ([`ui_task`]), the keyboard
-//! and trackball ([`input`]), and the bench builds' test picture with its redraw timings
+//! and trackball ([`input`]), the touch panel ([`touch`]), and the bench builds' test picture with its redraw timings
 //! ([`bench`]).
 //!
 //! The board module hands the pins over through [`provide_hw`] when it takes them, and [`start`]
@@ -10,6 +10,7 @@
 pub mod bench;
 pub mod input;
 pub mod st7789;
+pub mod touch;
 pub mod ui_task;
 
 use core::cell::RefCell;
@@ -33,7 +34,7 @@ pub struct TdeckHw {
     pub power: Output<'static>,
     /// The display backlight (GPIO42), off until the first frame is drawn.
     pub backlight: Output<'static>,
-    /// The touch controller's interrupt line (GPIO16), parked as an input.
+    /// The touch controller's interrupt line (GPIO16), an input handed to the touch driver.
     pub touch_int: Input<'static>,
     /// The display's chip select (GPIO12), driven high from the board's start: the radio uses
     /// the shared bus before the display task runs.
@@ -102,10 +103,9 @@ pub fn start(spawner: Spawner) {
         ball_right,
         click,
     } = hw;
-    // The rail and the parked touch line stay driven for the whole run: their drivers are kept
-    // here, never dropped.
-    static KEEP: StaticCell<(Output<'static>, Input<'static>)> = StaticCell::new();
-    if KEEP.try_init((power, touch_int)).is_none() {
+    // The rail stays driven for the whole run: its driver is kept here, never dropped.
+    static KEEP: StaticCell<Output<'static>> = StaticCell::new();
+    if KEEP.try_init(power).is_none() {
         // `start` runs once; a second call would have found no hardware above.
         error!("tdeck: started twice");
     }
@@ -124,6 +124,7 @@ pub fn start(spawner: Spawner) {
         scl,
         ball: [ball_up, ball_down, ball_left, ball_right],
         click,
+        touch_int,
     };
     input::start(spawner, inputs);
     match crate::chip::shared_spi::bus_stats_task() {

@@ -6,14 +6,29 @@ use crate::geom::Rect;
 use crate::model::{NodeStatus, RadioState};
 use crate::paint::Paint;
 use crate::text::Face;
-use crate::theme::{self, BG, DIM, ERROR, HOME, TEXT, TEXT2};
+use crate::theme::{self, BG, DIM, ERROR, HOME, ROW_H, TEXT, TEXT2};
 use crate::widgets::{self, rect};
 
 /// Number of focusable items: Chats, Contacts, Send advert.
 pub const ITEMS: usize = 3;
 
 /// Y of the first item row.
-const ITEM_Y: u16 = 96;
+pub const ITEM_Y: u16 = 96;
+/// The drawn "Send advert" button.
+pub const ADVERT_BTN: Rect = Rect::new(80, 198, 160, 24);
+/// The touch target of the advert button: 28 px tall and wider than the drawn button.
+pub const ADVERT_HIT: Rect = Rect::new(
+    ADVERT_BTN.x - ADVERT_HIT_PAD_X,
+    ADVERT_BTN.y - 2,
+    ADVERT_BTN.w + 2 * ADVERT_HIT_PAD_X,
+    ADVERT_BTN.h + 4,
+);
+const ADVERT_HIT_PAD_X: u16 = 40;
+
+/// The rectangle of Chats (0) or Contacts (1): also their touch target.
+pub fn item_rect(i: usize) -> Rect {
+    Rect::new(0, ITEM_Y + i as u16 * ROW_H, 320, ROW_H)
+}
 
 /// True when the Send advert button is shown.
 pub fn advert_available(s: &NodeStatus) -> bool {
@@ -108,7 +123,7 @@ pub fn paint(ui: &Ui, p: &mut Paint<'_, '_>) {
     ];
     for (i, (name, right, accent)) in items.into_iter().enumerate() {
         let focused = ui.home_sel == i;
-        let r = Rect::new(0, ITEM_Y + i as u16 * 36, 320, 36);
+        let r = item_rect(i);
         p.cell(
             r,
             |h| {
@@ -196,14 +211,7 @@ pub fn paint(ui: &Ui, p: &mut Paint<'_, '_>) {
             },
             |c| {
                 c.fill_rect(r, BG);
-                widgets::button(
-                    c,
-                    Rect::new(80, 198, 160, 24),
-                    "Send advert",
-                    focused,
-                    true,
-                    HOME,
-                );
+                widgets::button(c, ADVERT_BTN, "Send advert", focused, true, HOME);
             },
         );
     }
