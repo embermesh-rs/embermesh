@@ -1280,8 +1280,8 @@ impl<A: UplinkHook> RoomMesh<A> {
             return;
         }
         let ts = job.ts;
-        // A request or keep-alive must not be older than the last request (ZephCore: the same
-        // timestamp is accepted). Requests keep their own mark, so a request (perhaps forged,
+        // A request or keep-alive must be newer than the last request (see below). Requests
+        // keep their own mark, so a request (perhaps forged,
         // by guessing the 16-bit MAC) cannot lock a member out of posting, login or CLI. An
         // admin's must also beat the clock floor. One of our own CLI replies relabelled as a
         // request is refused.
@@ -1293,8 +1293,8 @@ impl<A: UplinkHook> RoomMesh<A> {
         // A request must be strictly newer than the mark (ZephCore 1.19.0: a repeated one was
         // taken twice before, so it is now answered once). That also keeps a replayed keep-alive
         // with `forceSince` from rewinding the client's sync point.
-        // Parsed once, zero-extended to 9 bytes like `on_keep_alive`, so a short plaintext
-        // (v2 is unpadded) is judged by the value that will be applied.
+        // A keep-alive of 6 to 8 bytes (a cut `forceSince`) is refused before the mark moves:
+        // only a bare 5-byte one or one with the whole 4-byte value is taken.
         let is_ka = data[4] == REQ_TYPE_KEEP_ALIVE;
         if is_ka && data.len() != 5 && data.len() < 9 {
             return; // neither a bare keep-alive nor one with a whole `forceSince`
