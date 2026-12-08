@@ -336,6 +336,8 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             CMD_SIGN_START | CMD_SIGN_DATA | CMD_SIGN_FINISH if self.rx_untrusted => {
                 self.h().reply(&[RESP_CODE_DISABLED]);
             }
+            // Signing replies go to the asking (trusted) app only: another app, a TCP client
+            // above all, never sees a signature or the signing session's progress.
             CMD_SIGN_START => {
                 self.sign.clear();
                 self.sign.active = true;
@@ -345,7 +347,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 };
                 let mut b = [0u8; SignStart::LEN];
                 let n = f.encode(&mut b).unwrap_or(0);
-                self.h().reply(&b[..n]);
+                self.h().reply_secret(&b[..n]);
             }
             CMD_SIGN_DATA => {
                 if self.sign.active && d.len() > 1 {
@@ -354,12 +356,12 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                     if at + chunk.len() <= MAX_SIGN_DATA_LEN {
                         self.sign.buf[at..at + chunk.len()].copy_from_slice(chunk);
                         self.sign.len += chunk.len();
-                        self.h().ok();
+                        self.h().reply_secret(&[RESP_CODE_OK]);
                     } else {
-                        self.h().err(ERR_CODE_TABLE_FULL);
+                        self.h().reply_secret(&[RESP_CODE_ERR, ERR_CODE_TABLE_FULL]);
                     }
                 } else {
-                    self.h().err(ERR_CODE_BAD_STATE);
+                    self.h().reply_secret(&[RESP_CODE_ERR, ERR_CODE_BAD_STATE]);
                 }
             }
             CMD_SIGN_FINISH => {
@@ -368,10 +370,10 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                     let mut rsp = [0u8; 65];
                     rsp[0] = RESP_CODE_SIGNATURE;
                     rsp[1..].copy_from_slice(&sig);
-                    self.h().reply(&rsp);
+                    self.h().reply_secret(&rsp);
                     self.sign.clear();
                 } else {
-                    self.h().err(ERR_CODE_BAD_STATE);
+                    self.h().reply_secret(&[RESP_CODE_ERR, ERR_CODE_BAD_STATE]);
                 }
             }
             CMD_SEND_TRACE_PATH => self.cmd_send_trace(d, sys),
@@ -585,7 +587,16 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         };
         let mut b = [0u8; DeviceInfo::LEN];
         let n = f.encode(&mut b).unwrap_or(0);
-        h.reply(&b[..n]);
+        if untrusted {
+            // The PIN is zeroed: a copy to the other apps gives nothing away.
+            h.reply(&b[..n]);
+        } else {
+            // It holds the PIN: to the asking (trusted) app only, never a copy to another app
+            // (a TCP client on the LAN could pair with it). Each app gets its own answer when it
+            // sends `CMD_DEVICE_QUERY`, so the others lose nothing.
+            h.reply_secret(&b[..n]);
+        }
+        zeroize::Zeroize::zeroize(&mut b);
     }
 
     fn cmd_app_start(&mut self, d: &[u8], sys: &mut Sys<'_>) {
@@ -593,20 +604,23 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             self.h().err(ERR_CODE_ILLEGAL_ARG);
             return;
         }
-        // The session reset for a transport with no disconnect event.
-        self.iter.active = false;
-        // The signing state is shared with the other links: a TCP client (which cannot sign)
-        // must not abort a Bluetooth app's signing session, nor drop its held v-contact confirm.
-        if !self.rx_untrusted {
-            self.sign.clear();
+        // The session reset for a transport with no disconnect event. The contact dump, the
+        // message sync and the signing state are shared with the other links: a TCP client
+        // (which cannot sign) ends only a dump it asked for itself, and must not abort a
+        // Bluetooth app's dump, sync or signing session, nor drop its held v-contact confirm.
+        let untrusted = self.rx_untrusted;
+        if !untrusted || self.iter.client == sys.link.reply_target() {
+            self.end_iteration();
         }
-        let now = sys.env.ms.millis();
+        if !untrusted {
+            self.sign.clear();
+            let now = sys.env.ms.millis();
+            let h = self.h();
+            h.sync_pending = false;
+            h.hold_msgwait = true;
+            h.hold_expiry = Some(now.wrapping_add(MSGWAIT_HOLD_MAX_MS));
+        }
         let pub_key = self.mesh.self_id().identity().pub_key;
-        let h = self.h();
-        h.iter_active = false;
-        h.sync_pending = false;
-        h.hold_msgwait = true;
-        h.hold_expiry = Some(now.wrapping_add(MSGWAIT_HOLD_MAX_MS));
         // A held confirm belongs to the previous session: the new app never sent its message.
         if !self.rx_untrusted {
             self.vc.drop_confirm();
@@ -811,7 +825,8 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         }
         .encode(&mut b)
         .unwrap_or(0);
-        self.h().reply(&b[..n]);
+        // The dump is for the asking app alone: another app never sees part of it.
+        self.h().reply_private(&b[..n]);
         self.iter = super::ContactIter {
             active: true,
             idx: 0,

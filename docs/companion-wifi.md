@@ -82,10 +82,15 @@ Bluetooth and USB carry on as before.
 - **Losing WiFi drops the client.** Bluetooth and USB are not affected.
 - **Replies go to the app that asked.** As in ZephCore 1.19, a reply goes to the app whose command
   it answers (USB, Bluetooth or TCP), and the other connected apps get a copy when they have room
-  at that moment, so an app that stops reading holds up nobody. A contact list stays with the app
-  that asked for it, even if another app sends a command meanwhile. Pushes (new messages, adverts)
-  go to every connected app. Replies that hold secrets go only to the app that asked, and never to
-  TCP (see Security).
+  at that moment; a copy never waits. The contact list goes only to the app that asked for it,
+  even if another app sends a command meanwhile, and stops if that app disconnects. Pushes (new
+  messages, adverts) go to every connected app. Replies that hold secrets (keys, the WiFi
+  password, the Bluetooth PIN, signatures) go only to the app that asked, and never to TCP (see
+  Security).
+- **An app that asks and then stops reading holds up the others.** As in ZephCore, its reply waits
+  for it, and no app's commands are answered until it reads or disconnects. This can happen with
+  a program that keeps the USB port open without reading; close it or unplug USB. A TCP client
+  cannot cause it: a full TCP queue drops frames and closes the client after 2 seconds.
 - **The node answers ping.** If ping works but port 5000 does not, check the network: client
   isolation on the access point, or a firewall between VLANs, can drop the node's replies.
 

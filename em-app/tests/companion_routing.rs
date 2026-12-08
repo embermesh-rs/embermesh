@@ -1,0 +1,365 @@
+//! The companion role over the firmware's real fan-out, `MultiLink<MultiLink<USB, BLE>, TCP>`
+//! with the real `TcpLink`, as on the XIAO ESP32-S3 WiFi companion: replies that carry the
+//! Bluetooth PIN, signing replies and the contact dump go to the asking app only; a TCP client
+//! cannot abort another app's dump or sync; the dump ends when its app leaves.
+
+use std::boxed::Box;
+use std::collections::VecDeque;
+use std::vec::Vec;
+
+use em_app::link::{MultiLink, TcpLink, TcpShared};
+use embermesh::cli::CliCaps;
+use embermesh::datastore::CompanionStore;
+use embermesh::link::{CompanionLink, Frame, LinkBusy, LinkEvent};
+use embermesh::prefs::{BuildDefaults, NodePrefs};
+use embermesh::role::{BootCfg, BootInPlace, MeshEvent, Role};
+use embermesh::roles::companion::CompanionRole;
+use embermesh::storage::ram::{RamStorage, block_on};
+use embermesh::testkit::{ManualRtc, QueueRadio, Rig, XorShiftRng};
+use meshcore::companion::*;
+use meshcore::identity::LocalIdentity;
+use meshcore::rng::{CryptoRng, Rng};
+
+type Comp = CompanionRole<QueueRadio<32>, 24, 4>;
+type Store = RamStorage<12, 6144>;
+type Links = MultiLink<MultiLink<Leaf, Leaf>, TcpLink>;
+
+/// A Bluetooth PIN that is not the default, so its bytes are easy to look for.
+const PIN: u32 = 654_321;
+
+struct TestCrypto(XorShiftRng);
+impl Rng for TestCrypto {
+    fn fill_bytes(&mut self, d: &mut [u8]) {
+        self.0.fill_bytes(d);
+    }
+}
+impl CryptoRng for TestCrypto {}
+
+/// A USB or Bluetooth link: trusted, takes `room` more frames.
+#[derive(Default)]
+struct Leaf {
+    up: bool,
+    room: usize,
+    rx: VecDeque<Frame>,
+    got: Vec<Vec<u8>>,
+    events: VecDeque<LinkEvent>,
+}
+
+impl Leaf {
+    fn connect(&mut self) {
+        self.up = true;
+        self.room = usize::MAX;
+        self.events.push_back(LinkEvent::Connected);
+    }
+}
+
+impl CompanionLink for Leaf {
+    fn is_connected(&self) -> bool {
+        self.up
+    }
+    fn is_write_busy(&self) -> bool {
+        self.up && self.room == 0
+    }
+    fn try_send(&mut self, frame: &[u8]) -> Result<(), LinkBusy> {
+        if !self.up {
+            return Ok(());
+        }
+        if self.room == 0 {
+            return Err(LinkBusy);
+        }
+        self.room -= 1;
+        self.got.push(frame.to_vec());
+        Ok(())
+    }
+    fn try_recv(&mut self) -> Option<Frame> {
+        self.rx.pop_front()
+    }
+    fn take_event(&mut self) -> Option<LinkEvent> {
+        self.events.pop_front()
+    }
+}
+
+/// Which app sends a command.
+#[derive(Clone, Copy)]
+enum App {
+    Usb,
+    Ble,
+    Tcp,
+}
+
+struct Node {
+    role: Box<Comp>,
+    rig: Rig,
+    link: Links,
+    tcp: &'static TcpShared,
+    t: u32,
+}
+
+impl Node {
+    /// USB, Bluetooth and TCP all connected.
+    fn new() -> Box<Self> {
+        let b = BuildDefaults::default();
+        let mut prefs = NodePrefs::companion(&b);
+        prefs.v_contact_enabled = 0;
+        prefs.ble_pin = PIN;
+        let mut store = Store::new();
+        block_on(CompanionStore::new(&mut store, b).save_prefs(&prefs)).expect("seed prefs");
+        let cfg = BootCfg {
+            firmware_version: "v1.19.0-zephcore",
+            build_date: "7 Dec 2026",
+            manufacturer: "test",
+            build: b,
+            cli_caps: CliCaps::repeater(),
+            build_epoch: 0,
+            adv_blob_slots: 20,
+        };
+        let mut rig = Rig::new();
+        rig.rtc = ManualRtc(1_700_000_000);
+        rig.rng = XorShiftRng(9);
+        let tcp: &'static TcpShared = Box::leak(Box::new(TcpShared::new()));
+        let mut link = MultiLink::new(
+            MultiLink::new(Leaf::default(), Leaf::default()),
+            TcpLink(tcp),
+        );
+        let mut role = Box::new(Comp::blank(QueueRadio::new()));
+        {
+            let mut sys = rig.sys();
+            sys.link = &mut link;
+            block_on(role.boot_in_place(
+                &mut store,
+                &cfg,
+                &mut sys,
+                &mut TestCrypto(XorShiftRng(9 ^ 0x5555)),
+            ))
+            .expect("boot");
+        }
+        link.a.a.connect();
+        link.a.b.connect();
+        tcp.on_connect();
+        let mut n = Box::new(Self {
+            role,
+            rig,
+            link,
+            tcp,
+            t: 0,
+        });
+        n.step();
+        n
+    }
+
+    fn step(&mut self) {
+        self.rig.clock.set(self.t);
+        for ev in [MeshEvent::LINK_RX, MeshEvent::TIMER] {
+            let mut sys = self.rig.sys();
+            sys.link = &mut self.link;
+            self.role.on_event(ev, &mut sys);
+        }
+    }
+
+    /// `app` sends `frame`; one step.
+    fn send(&mut self, app: App, frame: &[u8]) {
+        let f = Frame::from_slice(frame).expect("frame fits");
+        match app {
+            App::Usb => self.link.a.a.rx.push_back(f),
+            App::Ble => self.link.a.b.rx.push_back(f),
+            App::Tcp => self.tcp.rx.try_send(f).expect("tcp rx room"),
+        }
+        self.step();
+    }
+
+    /// What `app` received since the last call.
+    fn got(&mut self, app: App) -> Vec<Vec<u8>> {
+        match app {
+            App::Usb => core::mem::take(&mut self.link.a.a.got),
+            App::Ble => core::mem::take(&mut self.link.a.b.got),
+            App::Tcp => core::iter::from_fn(|| self.tcp.tx.try_receive().ok())
+                .map(|f| f.to_vec())
+                .collect(),
+        }
+    }
+
+    fn clear(&mut self) {
+        for a in [App::Usb, App::Ble, App::Tcp] {
+            self.got(a);
+        }
+    }
+}
+
+fn codes(frames: &[Vec<u8>]) -> Vec<u8> {
+    frames.iter().map(|f| f[0]).collect()
+}
+
+/// Whether the PIN's bytes (as `DeviceInfo` carries it) appear in any frame.
+fn holds_pin(frames: &[Vec<u8>]) -> bool {
+    let pin = PIN.to_le_bytes();
+    frames.iter().any(|f| f.windows(4).any(|w| w == pin))
+}
+
+fn add_contact(seed: u64) -> Vec<u8> {
+    let key = LocalIdentity::generate(&mut TestCrypto(XorShiftRng(seed)))
+        .identity()
+        .pub_key;
+    let mut f = vec![CMD_ADD_UPDATE_CONTACT];
+    f.extend_from_slice(&key);
+    f.extend_from_slice(&[1, 0, 0xFF]);
+    f.extend_from_slice(&[0; 64]);
+    f.extend_from_slice(&[b'c'; 32]);
+    f.extend_from_slice(&5u32.to_le_bytes());
+    f
+}
+
+fn with_contacts(n: &mut Node, count: u64) {
+    for i in 0..count {
+        n.send(App::Usb, &add_contact(900 + i));
+    }
+    n.clear();
+}
+
+#[test]
+fn the_bluetooth_pin_reaches_only_the_trusted_app_that_asked() {
+    let mut n = Node::new();
+    n.clear();
+    for asker in [App::Ble, App::Usb] {
+        n.send(asker, &[CMD_DEVICE_QUERY, 3]);
+        let mine = n.got(asker);
+        assert_eq!(codes(&mine), [RESP_CODE_DEVICE_INFO]);
+        let d = DeviceInfo::decode(&mine[0]).expect("device info");
+        assert_eq!(d.ble_pin, PIN, "the asking app gets the PIN");
+        for other in [App::Usb, App::Ble, App::Tcp] {
+            if !matches!((asker, other), (App::Ble, App::Ble) | (App::Usb, App::Usb)) {
+                assert!(
+                    n.got(other).is_empty(),
+                    "no copy of DEVICE_INFO with the PIN"
+                );
+            }
+        }
+    }
+    // Asked over TCP: the PIN is zeroed, and the copies (zeroed too) give nothing away.
+    n.send(App::Tcp, &[CMD_DEVICE_QUERY, 3]);
+    let tcp = n.got(App::Tcp);
+    assert_eq!(codes(&tcp), [RESP_CODE_DEVICE_INFO]);
+    assert_eq!(DeviceInfo::decode(&tcp[0]).expect("device info").ble_pin, 0);
+    let (usb, ble) = (n.got(App::Usb), n.got(App::Ble));
+    assert!(!holds_pin(&tcp) && !holds_pin(&usb) && !holds_pin(&ble));
+}
+
+#[test]
+fn signing_replies_are_never_copied_to_another_app() {
+    let mut n = Node::new();
+    n.clear();
+    n.send(App::Ble, &[CMD_SIGN_START]);
+    n.send(App::Ble, &[CMD_SIGN_DATA, 1, 2, 3]);
+    n.send(App::Ble, &[CMD_SIGN_FINISH]);
+    assert_eq!(
+        codes(&n.got(App::Ble)),
+        [RESP_CODE_SIGN_START, RESP_CODE_OK, RESP_CODE_SIGNATURE]
+    );
+    assert!(n.got(App::Tcp).is_empty());
+    assert!(n.got(App::Usb).is_empty());
+    // An error in the session is not copied either.
+    n.send(App::Usb, &[CMD_SIGN_FINISH]);
+    assert_eq!(n.got(App::Usb), [vec![RESP_CODE_ERR, ERR_CODE_BAD_STATE]]);
+    assert!(n.got(App::Tcp).is_empty() && n.got(App::Ble).is_empty());
+    // Over TCP signing is refused, as before.
+    n.send(App::Tcp, &[CMD_SIGN_START]);
+    assert_eq!(codes(&n.got(App::Tcp)), [RESP_CODE_DISABLED]);
+}
+
+#[test]
+fn the_contact_dump_goes_to_its_app_only_while_others_are_answered() {
+    let mut n = Node::new();
+    with_contacts(&mut n, 6);
+    // Bluetooth asks; its link takes 3 frames for now.
+    n.link.a.b.room = 3;
+    n.send(App::Ble, &[CMD_GET_CONTACTS]);
+    assert_eq!(
+        codes(&n.got(App::Ble)),
+        [
+            RESP_CODE_CONTACTS_START,
+            RESP_CODE_CONTACT,
+            RESP_CODE_CONTACT
+        ]
+    );
+    // TCP and USB send commands mid-dump: each gets its own reply, no dump frame.
+    n.send(App::Tcp, &[CMD_GET_BATT_AND_STORAGE]);
+    n.send(App::Usb, &[CMD_GET_BATT_AND_STORAGE]);
+    let (tcp, usb) = (n.got(App::Tcp), n.got(App::Usb));
+    let dump = [
+        RESP_CODE_CONTACTS_START,
+        RESP_CODE_CONTACT,
+        RESP_CODE_END_OF_CONTACTS,
+    ];
+    assert!(codes(&tcp).iter().all(|c| !dump.contains(c)), "{tcp:02x?}");
+    assert!(codes(&usb).iter().all(|c| !dump.contains(c)), "{usb:02x?}");
+    assert!(codes(&tcp).contains(&RESP_CODE_BATT_AND_STORAGE));
+    // A TCP APP_START does not abort the Bluetooth app's dump.
+    n.send(App::Tcp, &[CMD_APP_START, 0, 0, 0, 0, 0, 0, 0, b't']);
+    n.clear_tcp_and_usb();
+    // Bluetooth reads again: the rest of the dump, in order, to it only.
+    n.link.a.b.room = usize::MAX;
+    for _ in 0..4 {
+        n.t += 20;
+        n.step();
+    }
+    let rest = n.got(App::Ble);
+    assert_eq!(codes(&rest[..4]), [RESP_CODE_CONTACT; 4]);
+    assert_eq!(rest.last().map(|f| f[0]), Some(RESP_CODE_END_OF_CONTACTS));
+    let (tcp, usb) = (n.got(App::Tcp), n.got(App::Usb));
+    assert!(codes(&tcp).iter().all(|c| !dump.contains(c)), "{tcp:02x?}");
+    assert!(codes(&usb).iter().all(|c| !dump.contains(c)), "{usb:02x?}");
+}
+
+#[test]
+fn a_dump_tcp_asked_for_goes_to_tcp_only() {
+    let mut n = Node::new();
+    with_contacts(&mut n, 3);
+    n.send(App::Tcp, &[CMD_GET_CONTACTS]);
+    assert_eq!(
+        codes(&n.got(App::Tcp)),
+        [
+            RESP_CODE_CONTACTS_START,
+            RESP_CODE_CONTACT,
+            RESP_CODE_CONTACT,
+            RESP_CODE_CONTACT,
+            RESP_CODE_END_OF_CONTACTS
+        ]
+    );
+    assert!(n.got(App::Ble).is_empty() && n.got(App::Usb).is_empty());
+}
+
+#[test]
+fn the_dump_ends_when_its_app_leaves_while_another_stays() {
+    let mut n = Node::new();
+    with_contacts(&mut n, 6);
+    n.link.a.b.room = 2;
+    n.send(App::Ble, &[CMD_GET_CONTACTS]);
+    assert_eq!(n.got(App::Ble).len(), 2);
+    // Bluetooth drops; USB and TCP stay.
+    n.link.a.b.up = false;
+    n.link.a.b.events.push_back(LinkEvent::Disconnected);
+    for _ in 0..4 {
+        n.t += 20;
+        n.step();
+    }
+    for app in [App::Usb, App::Tcp] {
+        let got = n.got(app);
+        assert!(
+            codes(&got)
+                .iter()
+                .all(|&c| c != RESP_CODE_CONTACT && c != RESP_CODE_END_OF_CONTACTS),
+            "{got:02x?}"
+        );
+    }
+    // The dump is over: USB may start its own.
+    n.send(App::Usb, &[CMD_GET_CONTACTS]);
+    let usb = n.got(App::Usb);
+    assert_eq!(usb[0][0], RESP_CODE_CONTACTS_START);
+    assert_eq!(usb.last().map(|f| f[0]), Some(RESP_CODE_END_OF_CONTACTS));
+}
+
+impl Node {
+    fn clear_tcp_and_usb(&mut self) {
+        self.got(App::Tcp);
+        self.got(App::Usb);
+    }
+}

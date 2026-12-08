@@ -428,10 +428,10 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             return;
         }
         while let Some(f) = h.out.front() {
-            let sent = if f.secret {
-                link.try_send_trusted(&f.frame)
-            } else {
-                link.try_send(&f.frame)
+            let sent = match f.to {
+                handler::OutTo::All => link.try_send(&f.frame),
+                handler::OutTo::Asker => link.try_send_private(&f.frame),
+                handler::OutTo::TrustedAsker => link.try_send_trusted(&f.frame),
             };
             if sent.is_err() {
                 break;
@@ -757,9 +757,11 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
     /// (`continueContactIteration`).
     ///
     /// Each dump frame goes straight to the link with the reply target pinned to that client,
-    /// and the target the commands left is put back afterwards, so a command from another client
-    /// in between neither gets the dump nor loses its own replies. A frame the link refuses is
-    /// built again next time (the position does not advance).
+    /// to that client only (never a copy to another app), and the target the commands left is
+    /// put back afterwards, so a command from another client in between neither gets the dump
+    /// nor loses its own replies. A frame the link refuses is built again next time (the
+    /// position does not advance). The dump ends when its client has left, even while another
+    /// app stays connected.
     fn continue_iteration(&mut self, link: &mut dyn CompanionLink) {
         if !self.iter.active {
             return;
@@ -771,8 +773,19 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         }
         let commands_client = link.reply_target();
         link.set_reply_target(self.iter.client);
-        self.stream_contacts(link);
+        // `reply_target` is `None` once the pinned client has left.
+        if link.is_connected() && link.reply_target().is_some() {
+            self.stream_contacts(link);
+        } else {
+            self.end_iteration();
+        }
         link.set_reply_target(commands_client);
+    }
+
+    /// Ends the contact dump without its last frame (its client is gone, or asked anew).
+    fn end_iteration(&mut self) {
+        self.iter.active = false;
+        self.h().iter_active = false;
     }
 
     fn stream_contacts(&mut self, link: &mut dyn CompanionLink) {
@@ -796,7 +809,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                     }
                     let mut buf = [0u8; ContactFrame::LEN];
                     let n = f.encode(&mut buf).unwrap_or(0);
-                    if link.try_send(&buf[..n]).is_err() {
+                    if link.try_send_private(&buf[..n]).is_err() {
                         return;
                     }
                 }
@@ -811,7 +824,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                     let f = contact_frame(RESP_CODE_CONTACT, &self.vc.contact(self.prefs()));
                     let mut buf = [0u8; ContactFrame::LEN];
                     let n = f.encode(&mut buf).unwrap_or(0);
-                    if link.try_send(&buf[..n]).is_err() {
+                    if link.try_send_private(&buf[..n]).is_err() {
                         return;
                     }
                 }
@@ -823,7 +836,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 }
                 .encode(&mut buf)
                 .unwrap_or(0);
-                if link.try_send(&buf[..n]).is_err() {
+                if link.try_send_private(&buf[..n]).is_err() {
                     return;
                 }
                 self.iter.active = false;
