@@ -6,7 +6,7 @@ pub mod tcp;
 pub mod usb;
 pub mod usb_demux;
 
-use embermesh::link::{CompanionLink, Frame, LinkBusy, LinkEvent, LinkTrust};
+use embermesh::link::{ClientId, CompanionLink, Frame, LinkBusy, LinkEvent, LinkTrust};
 
 #[cfg(feature = "serial")]
 pub use serial::serial_run;
@@ -49,22 +49,9 @@ impl TaggedLink for crate::ble::BleLink {
 impl<A: TaggedLink, B: TaggedLink> MultiLink<A, B> {
     /// [`CompanionLink::try_recv`] with the source: same alternation, and the tag of the leaf
     /// link that produced the frame (nested `MultiLink`s pass it through). Use this instead of
-    /// `try_recv`, not as well as it: both consume frames.
+    /// `try_recv`, not as well as it: both consume frames. The source becomes the reply target.
     pub fn try_recv_tagged(&mut self) -> Option<(Frame, LinkKind)> {
-        let first_b = self.b_first;
-        let got = if first_b {
-            self.b
-                .try_recv_tagged()
-                .or_else(|| self.a.try_recv_tagged())
-        } else {
-            self.a
-                .try_recv_tagged()
-                .or_else(|| self.b.try_recv_tagged())
-        };
-        if got.is_some() {
-            self.b_first = !first_b;
-        }
-        got
+        self.recv_with(A::try_recv_tagged, B::try_recv_tagged)
     }
 }
 
@@ -74,9 +61,34 @@ impl<A: TaggedLink, B: TaggedLink> TaggedLink for MultiLink<A, B> {
     }
 }
 
-/// Fans one companion out to two links (`MultiSerialInterface` semantics): connected if either
-/// is; busy if any connected link is busy; a send goes to every connected link or to none; receive
-/// alternates; the aggregate event is `Connected` on 0 to 1 links and `Disconnected` on 1 to 0.
+/// One of the two links of a [`MultiLink`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    A,
+    B,
+}
+
+/// A reply in ZephCore's split (`CompanionSerial`): response codes are below 0x80, pushes 0x80
+/// and up.
+fn is_reply(frame: &[u8]) -> bool {
+    frame.first().is_some_and(|&c| c < 0x80)
+}
+
+/// Fans one companion out to two links, as ZephCore 1.19's `CompanionSerial` over its
+/// `MultiSerialInterface`: connected if either is; receive alternates, and the link a frame came
+/// from becomes the reply target; the aggregate event is `Connected` on 0 to 1 links and
+/// `Disconnected` on 1 to 0.
+///
+/// Sending, with only connected links counted:
+/// - A reply (code below 0x80) goes to the reply target, in order: it is refused
+///   ([`LinkBusy`], the caller retries) while the target is busy. Once the target took it, the
+///   other link gets a [copy](CompanionLink::send_copy) only if it has room now, so a client that
+///   stops reading never holds up the one that asked. Copies are whole frames, but a busy client
+///   can miss some frames of a multi-frame reply.
+/// - A push (0x80 and up), or a reply with no target connected, goes to every link that takes
+///   it; refused only when none does (so with one link connected it is retried, never lost).
+/// - A frame with a secret ([`try_send_trusted`](CompanionLink::try_send_trusted)) goes to the
+///   reply target only, through its own trusted send; with no target connected it is dropped.
 #[derive(Debug)]
 pub struct MultiLink<A: CompanionLink, B: CompanionLink> {
     /// The first link.
@@ -87,6 +99,8 @@ pub struct MultiLink<A: CompanionLink, B: CompanionLink> {
     up: bool,
     /// The next receive tries `b` first.
     b_first: bool,
+    /// The link replies go to (the one the last frame came from, unless set).
+    target: Option<Side>,
 }
 
 impl<A: CompanionLink, B: CompanionLink> MultiLink<A, B> {
@@ -97,6 +111,80 @@ impl<A: CompanionLink, B: CompanionLink> MultiLink<A, B> {
             b,
             up: false,
             b_first: false,
+            target: None,
+        }
+    }
+
+    fn connected(&self, s: Side) -> bool {
+        match s {
+            Side::A => self.a.is_connected(),
+            Side::B => self.b.is_connected(),
+        }
+    }
+
+    fn busy(&self, s: Side) -> bool {
+        match s {
+            Side::A => self.a.is_write_busy(),
+            Side::B => self.b.is_write_busy(),
+        }
+    }
+
+    /// The reply target, while it is connected.
+    fn asker(&self) -> Option<Side> {
+        self.target.filter(|&s| self.connected(s))
+    }
+
+    /// Receives from either link (alternating) with `fa` / `fb`; the link that produced the
+    /// frame becomes the reply target, and the other link forgets its own.
+    fn recv_with<T>(
+        &mut self,
+        fa: impl FnOnce(&mut A) -> Option<T>,
+        fb: impl FnOnce(&mut B) -> Option<T>,
+    ) -> Option<T> {
+        let first_b = self.b_first;
+        let got = if first_b {
+            match fb(&mut self.b) {
+                Some(t) => Some((t, Side::B)),
+                None => fa(&mut self.a).map(|t| (t, Side::A)),
+            }
+        } else {
+            match fa(&mut self.a) {
+                Some(t) => Some((t, Side::A)),
+                None => fb(&mut self.b).map(|t| (t, Side::B)),
+            }
+        };
+        let (t, side) = got?;
+        self.b_first = !first_b;
+        self.target = Some(side);
+        // Only one client in the whole tree is the asker.
+        match side {
+            Side::A => self.b.set_reply_target(None),
+            Side::B => self.a.set_reply_target(None),
+        }
+        Some(t)
+    }
+
+    /// Sends to every connected link that takes the frame. `Err` only when a connected link
+    /// refused and none took it (nothing was sent anywhere then).
+    fn send_each(&mut self, frame: &[u8]) -> Result<(), LinkBusy> {
+        let mut took = false;
+        let mut refused = false;
+        if self.a.is_connected() {
+            match self.a.try_send(frame) {
+                Ok(()) => took = true,
+                Err(LinkBusy) => refused = true,
+            }
+        }
+        if self.b.is_connected() {
+            match self.b.try_send(frame) {
+                Ok(()) => took = true,
+                Err(LinkBusy) => refused = true,
+            }
+        }
+        if refused && !took {
+            Err(LinkBusy)
+        } else {
+            Ok(())
         }
     }
 }
@@ -106,88 +194,95 @@ impl<A: CompanionLink, B: CompanionLink> CompanionLink for MultiLink<A, B> {
         self.a.is_connected() || self.b.is_connected()
     }
 
-    /// Only a connected link can be busy (a link that is not connected is not asked).
+    /// As busy as the reply target; with no target connected, busy only when every connected
+    /// link is (a link that is not connected is not asked).
     fn is_write_busy(&self) -> bool {
-        (self.a.is_connected() && self.a.is_write_busy())
-            || (self.b.is_connected() && self.b.is_write_busy())
+        if let Some(s) = self.asker() {
+            return self.busy(s);
+        }
+        let a = self.a.is_connected();
+        let b = self.b.is_connected();
+        (a || b) && (!a || self.a.is_write_busy()) && (!b || self.b.is_write_busy())
     }
 
-    /// Sends to every connected link, or to none when one of them is busy (so a retry never
-    /// duplicates a frame on the other link). `Ok` when nobody is connected.
+    /// See the routing rules on [`MultiLink`]. `Ok` when nobody is connected.
     fn try_send(&mut self, frame: &[u8]) -> Result<(), LinkBusy> {
-        let a = self.a.is_connected();
-        let b = self.b.is_connected();
-        if (a && self.a.is_write_busy()) || (b && self.b.is_write_busy()) {
-            return Err(LinkBusy);
-        }
-        // The first link decides: if it refuses, nothing was sent. The second then cannot
-        // refuse after its own busy check; if it does, the frame is lost on that link only and
-        // never repeated on the first.
-        if a {
-            self.a.try_send(frame)?;
-            if b {
-                let _ = self.b.try_send(frame);
+        if is_reply(frame)
+            && let Some(s) = self.asker()
+        {
+            // The target first: if it refuses, nobody got a copy, so the retry duplicates
+            // nothing.
+            match s {
+                Side::A => {
+                    self.a.try_send(frame)?;
+                    self.b.send_copy(frame);
+                }
+                Side::B => {
+                    self.b.try_send(frame)?;
+                    self.a.send_copy(frame);
+                }
             }
-            Ok(())
-        } else if b {
-            self.b.try_send(frame)
-        } else {
-            Ok(())
+            return Ok(());
+        }
+        self.send_each(frame)
+    }
+
+    /// To the reply target only, through its own trusted send (an untrusted link drops it);
+    /// never a copy to the other link. Dropped (`Ok`) when no target is connected.
+    fn try_send_trusted(&mut self, frame: &[u8]) -> Result<(), LinkBusy> {
+        match self.asker() {
+            Some(Side::A) => self.a.try_send_trusted(frame),
+            Some(Side::B) => self.b.try_send_trusted(frame),
+            None => Ok(()),
         }
     }
 
-    /// As [`try_send`](CompanionLink::try_send), through each link's own trusted send: an
-    /// untrusted link drops the frame.
-    fn try_send_trusted(&mut self, frame: &[u8]) -> Result<(), LinkBusy> {
-        let a = self.a.is_connected();
-        let b = self.b.is_connected();
-        if (a && self.a.is_write_busy()) || (b && self.b.is_write_busy()) {
-            return Err(LinkBusy);
+    /// A copy to each connected link where it fits.
+    fn send_copy(&mut self, frame: &[u8]) {
+        if self.a.is_connected() {
+            self.a.send_copy(frame);
         }
-        if a {
-            self.a.try_send_trusted(frame)?;
-            if b {
-                let _ = self.b.try_send_trusted(frame);
+        if self.b.is_connected() {
+            self.b.send_copy(frame);
+        }
+    }
+
+    fn reply_target(&self) -> Option<ClientId> {
+        match self.target? {
+            Side::A => self.a.reply_target().map(|c| c.via(false)),
+            Side::B => self.b.reply_target().map(|c| c.via(true)),
+        }
+    }
+
+    fn set_reply_target(&mut self, to: Option<ClientId>) {
+        match to.map(ClientId::split) {
+            Some((false, inner)) => {
+                self.target = Some(Side::A);
+                self.a.set_reply_target(Some(inner));
+                self.b.set_reply_target(None);
             }
-            Ok(())
-        } else if b {
-            self.b.try_send_trusted(frame)
-        } else {
-            Ok(())
+            Some((true, inner)) => {
+                self.target = Some(Side::B);
+                self.b.set_reply_target(Some(inner));
+                self.a.set_reply_target(None);
+            }
+            None => {
+                self.target = None;
+                self.a.set_reply_target(None);
+                self.b.set_reply_target(None);
+            }
         }
     }
 
     /// Alternates between the links so neither starves the other.
     fn try_recv(&mut self) -> Option<Frame> {
-        let first_b = self.b_first;
-        let frame = if first_b {
-            self.b.try_recv().or_else(|| self.a.try_recv())
-        } else {
-            self.a.try_recv().or_else(|| self.b.try_recv())
-        };
-        if frame.is_some() {
-            self.b_first = !first_b;
-        }
-        frame
+        self.recv_with(A::try_recv, B::try_recv)
     }
 
     /// [`try_recv`](CompanionLink::try_recv) with the trust of the leaf link the frame came
     /// over (same alternation), so a TCP link inside a fan-out stays untrusted.
     fn try_recv_with_trust(&mut self) -> Option<(Frame, LinkTrust)> {
-        let first_b = self.b_first;
-        let got = if first_b {
-            self.b
-                .try_recv_with_trust()
-                .or_else(|| self.a.try_recv_with_trust())
-        } else {
-            self.a
-                .try_recv_with_trust()
-                .or_else(|| self.b.try_recv_with_trust())
-        };
-        if got.is_some() {
-            self.b_first = !first_b;
-        }
-        got
+        self.recv_with(A::try_recv_with_trust, B::try_recv_with_trust)
     }
 
     /// Drains the links' own events and reports only the aggregate edge.
@@ -228,6 +323,7 @@ mod tests {
         up: bool,
         busy: bool,
         refuse: bool,
+        untrusted: bool,
         sent: Vec<Vec<u8>>,
         rx: VecDeque<Frame>,
         ev: VecDeque<LinkEvent>,
@@ -249,12 +345,20 @@ mod tests {
         fn is_write_busy(&self) -> bool {
             self.busy
         }
+        /// Refuses while busy, as the real links do.
         fn try_send(&mut self, frame: &[u8]) -> Result<(), LinkBusy> {
-            if self.refuse {
+            if self.refuse || self.busy {
                 return Err(LinkBusy);
             }
             self.sent.push(frame.to_vec());
             Ok(())
+        }
+        /// An untrusted fake drops secrets, as the TCP link does.
+        fn try_send_trusted(&mut self, frame: &[u8]) -> Result<(), LinkBusy> {
+            if self.untrusted {
+                return Ok(());
+            }
+            self.try_send(frame)
         }
         fn try_recv(&mut self) -> Option<Frame> {
             self.rx.pop_front()
@@ -286,18 +390,207 @@ mod tests {
         assert!(m.is_connected());
     }
 
+    /// Reply codes (below 0x80) and a push (0x80 and up), as the companion sends them.
+    const REPLY_A: &[u8] = &[0x03, b'a'];
+    const REPLY_B: &[u8] = &[0x03, b'b'];
+    const PUSH: &[u8] = &[0x83, 7];
+
+    /// `m` with both links connected and `side` (false: `a`, true: `b`) the asker.
+    fn asked_by(second: bool) -> MultiLink<Fake, Fake> {
+        let mut m = multi();
+        m.a.up = true;
+        m.b.up = true;
+        if second {
+            m.b.rx.push_back(fr(0x0A));
+        } else {
+            m.a.rx.push_back(fr(0x0A));
+        }
+        assert_eq!(m.try_recv(), Some(fr(0x0A)));
+        m
+    }
+
     #[test]
-    fn busy_only_if_a_connected_link_is_busy() {
+    fn without_an_asker_busy_only_when_every_connected_link_is() {
         let mut m = multi();
         m.a.busy = true;
         assert!(!m.is_write_busy());
         m.a.up = true;
         assert!(m.is_write_busy());
-        m.a.busy = false;
-        m.b.busy = true;
-        assert!(!m.is_write_busy());
         m.b.up = true;
+        assert!(!m.is_write_busy(), "b has room");
+        m.b.busy = true;
         assert!(m.is_write_busy());
+    }
+
+    #[test]
+    fn with_an_asker_busy_follows_the_asker_only() {
+        let mut m = asked_by(true);
+        m.a.busy = true;
+        assert!(!m.is_write_busy(), "a stalled other link holds up nobody");
+        m.b.busy = true;
+        assert!(m.is_write_busy());
+        m.a.busy = false;
+        assert!(m.is_write_busy());
+        // The asker leaves: the rule without an asker applies.
+        m.b.up = false;
+        assert!(!m.is_write_busy());
+    }
+
+    #[test]
+    fn a_reply_goes_to_the_asker_and_a_copy_to_the_other_link() {
+        let mut m = asked_by(false);
+        assert_eq!(m.reply_target(), Some(ClientId::default().via(false)));
+        m.try_send(REPLY_A).unwrap();
+        assert_eq!(m.a.sent, [REPLY_A]);
+        assert_eq!(m.b.sent, [REPLY_A]);
+        // A command from the other link moves the target.
+        m.b.rx.push_back(fr(0x0A));
+        assert_eq!(m.try_recv(), Some(fr(0x0A)));
+        m.b.busy = true;
+        assert_eq!(m.try_send(REPLY_B), Err(LinkBusy));
+        assert_eq!(m.a.sent, [REPLY_A], "no copy before the asker took it");
+    }
+
+    #[test]
+    fn a_stalled_other_link_never_blocks_or_reorders_the_askers_stream() {
+        let mut m = asked_by(true);
+        m.a.busy = true; // a program holding the USB port open without reading
+        let stream: Vec<Vec<u8>> = (0..20u8).map(|i| std::vec![0x03, i]).collect();
+        for f in &stream {
+            assert_eq!(m.try_send(f), Ok(()));
+        }
+        assert_eq!(m.b.sent, stream);
+        assert!(m.a.sent.is_empty());
+        // It frees up mid-stream: it gets whole copies of what follows, the asker is unchanged.
+        m.a.busy = false;
+        m.try_send(&[0x04, 1]).unwrap();
+        assert_eq!(m.a.sent, [std::vec![0x04, 1]]);
+        assert_eq!(m.b.sent.len(), 21);
+    }
+
+    #[test]
+    fn a_reply_refused_by_the_asker_is_retried_without_duplicates() {
+        let mut m = asked_by(false);
+        m.a.busy = true;
+        assert_eq!(m.try_send(REPLY_A), Err(LinkBusy));
+        assert_eq!(m.try_send(REPLY_A), Err(LinkBusy));
+        assert!(m.b.sent.is_empty());
+        m.a.busy = false;
+        m.try_send(REPLY_A).unwrap();
+        assert_eq!((m.a.sent.len(), m.b.sent.len()), (1, 1));
+    }
+
+    #[test]
+    fn a_push_goes_to_every_link_that_takes_it() {
+        let mut m = asked_by(false);
+        m.try_send(PUSH).unwrap();
+        assert_eq!((m.a.sent.len(), m.b.sent.len()), (1, 1));
+        // The asker busy: the push still reaches the other link, and is not refused.
+        m.a.busy = true;
+        m.try_send(PUSH).unwrap();
+        assert_eq!((m.a.sent.len(), m.b.sent.len()), (1, 2));
+        // Every connected link busy: refused, nothing sent, the caller retries.
+        m.b.busy = true;
+        assert_eq!(m.try_send(PUSH), Err(LinkBusy));
+        assert_eq!((m.a.sent.len(), m.b.sent.len()), (1, 2));
+        // A busy link that is not connected does not count.
+        m.b.up = false;
+        m.a.busy = false;
+        m.try_send(PUSH).unwrap();
+        assert_eq!((m.a.sent.len(), m.b.sent.len()), (2, 2));
+    }
+
+    #[test]
+    fn a_reply_without_a_connected_asker_goes_out_as_a_push() {
+        // No frame received yet.
+        let mut m = multi();
+        m.a.up = true;
+        m.b.up = true;
+        assert_eq!(m.reply_target(), None);
+        m.a.busy = true;
+        m.try_send(REPLY_A).unwrap();
+        assert_eq!((m.a.sent.len(), m.b.sent.len()), (0, 1));
+        // The asker disconnects mid-reply: the rest goes to whoever takes it.
+        let mut m = asked_by(true);
+        m.try_send(REPLY_A).unwrap();
+        m.b.up = false;
+        m.try_send(REPLY_B).unwrap();
+        assert_eq!(m.a.sent, [REPLY_A, REPLY_B]);
+        assert_eq!(m.b.sent, [REPLY_A]);
+        // With one link left, it is retried rather than lost.
+        m.a.busy = true;
+        assert_eq!(m.try_send(REPLY_B), Err(LinkBusy));
+    }
+
+    #[test]
+    fn a_pinned_reply_target_survives_commands_from_the_other_link() {
+        let mut m = asked_by(false);
+        let dump_client = m.reply_target();
+        // The other link sends a command; its reply goes to it.
+        m.b.rx.push_back(fr(0x0A));
+        assert_eq!(m.try_recv(), Some(fr(0x0A)));
+        let cmd_client = m.reply_target();
+        assert_ne!(dump_client, cmd_client);
+        // The dump pins its client back.
+        m.set_reply_target(dump_client);
+        m.b.busy = true;
+        m.try_send(REPLY_A).unwrap();
+        assert_eq!(m.a.sent, [REPLY_A]);
+        assert!(!m.is_write_busy());
+        m.set_reply_target(cmd_client);
+        assert!(m.is_write_busy());
+        m.set_reply_target(None);
+        assert_eq!(m.reply_target(), None);
+    }
+
+    #[test]
+    fn a_secret_goes_to_the_asker_only() {
+        let mut m = asked_by(false);
+        m.try_send_trusted(REPLY_A).unwrap();
+        assert_eq!(m.a.sent, [REPLY_A]);
+        assert!(m.b.sent.is_empty(), "never a copy");
+        // A busy asker refuses it (retried); nothing reaches the other link.
+        m.a.busy = true;
+        assert_eq!(m.try_send_trusted(REPLY_B), Err(LinkBusy));
+        assert!(m.b.sent.is_empty());
+        // An untrusted asker drops it.
+        let mut m = asked_by(true);
+        m.b.untrusted = true;
+        assert_eq!(m.try_send_trusted(REPLY_A), Ok(()));
+        assert!(m.a.sent.is_empty() && m.b.sent.is_empty());
+        // No connected asker: dropped, not sent to anyone.
+        let mut m = asked_by(true);
+        m.b.up = false;
+        assert_eq!(m.try_send_trusted(REPLY_A), Ok(()));
+        assert!(m.a.sent.is_empty());
+    }
+
+    #[test]
+    fn nested_fan_outs_route_to_the_leaf_that_asked() {
+        let mut m = MultiLink::new(multi(), multi());
+        for l in [&mut m.a.a, &mut m.a.b, &mut m.b.a, &mut m.b.b] {
+            l.up = true;
+        }
+        m.a.b.rx.push_back(fr(0x0A));
+        assert_eq!(m.try_recv(), Some(fr(0x0A)));
+        let asker = m.reply_target();
+        m.a.a.busy = true;
+        m.try_send(REPLY_A).unwrap();
+        assert_eq!(m.a.b.sent, [REPLY_A]);
+        assert!(m.a.a.sent.is_empty());
+        assert_eq!((m.b.a.sent.len(), m.b.b.sent.len()), (1, 1));
+        // A command on the other branch clears the first branch's target.
+        m.b.b.rx.push_back(fr(0x0A));
+        assert_eq!(m.try_recv(), Some(fr(0x0A)));
+        assert_eq!(m.a.reply_target(), None);
+        m.try_send_trusted(REPLY_B).unwrap();
+        assert_eq!(m.b.b.sent.last().unwrap(), REPLY_B);
+        assert_eq!(m.a.b.sent.len(), 1);
+        // Pinning the first asker again reaches the same leaf.
+        m.set_reply_target(asker);
+        m.try_send_trusted(REPLY_B).unwrap();
+        assert_eq!(m.a.b.sent.last().unwrap(), REPLY_B);
+        assert_eq!(m.b.b.sent.iter().filter(|f| f == &REPLY_B).count(), 1);
     }
 
     #[test]
@@ -319,35 +612,18 @@ mod tests {
     }
 
     #[test]
-    fn send_is_all_or_nothing_when_one_connected_link_is_busy() {
-        let mut m = multi();
-        m.a.up = true;
-        m.b.up = true;
-        m.b.busy = true;
-        assert_eq!(m.try_send(&[1]), Err(LinkBusy));
-        assert!(m.a.sent.is_empty() && m.b.sent.is_empty());
-        // A busy link that is not connected does not block.
-        m.b.up = false;
-        assert_eq!(m.try_send(&[1]), Ok(()));
-        assert_eq!(m.a.sent.len(), 1);
-    }
-
-    #[test]
-    fn a_refusing_first_link_leaves_the_second_untouched() {
-        let mut m = multi();
-        m.a.up = true;
-        m.b.up = true;
-        m.a.refuse = true;
-        assert_eq!(m.try_send(&[1]), Err(LinkBusy));
-        assert!(m.b.sent.is_empty());
-        // The second refusing after the first took it is not repeated on the first.
-        m.a.refuse = false;
+    fn a_link_refusing_despite_room_loses_only_its_own_copy() {
+        let mut m = asked_by(false);
+        // The other link refuses its copy: the asker keeps the reply, nothing is repeated.
         m.b.refuse = true;
-        assert_eq!(m.try_send(&[1]), Ok(()));
-        assert_eq!(m.a.sent.len(), 1);
-        // With only the second connected its refusal is reported.
+        assert_eq!(m.try_send(REPLY_A), Ok(()));
+        assert_eq!((m.a.sent.len(), m.b.sent.len()), (1, 0));
+        // A push one link refuses still reaches the other.
+        assert_eq!(m.try_send(PUSH), Ok(()));
+        assert_eq!(m.a.sent.len(), 2);
+        // With only the refusing link connected its refusal is reported.
         m.a.up = false;
-        assert_eq!(m.try_send(&[1]), Err(LinkBusy));
+        assert_eq!(m.try_send(PUSH), Err(LinkBusy));
     }
 
     #[test]

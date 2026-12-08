@@ -31,7 +31,34 @@ pub enum LinkTrust {
     Untrusted,
 }
 
+/// One client of a companion link: a path through nested fan-outs (`MultiLink`) to the leaf link
+/// (USB, Bluetooth, TCP) a frame came from. Opaque to the companion, which only hands back what
+/// [`CompanionLink::reply_target`] gave it. A plain link has one client, the default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ClientId(u16);
+
+impl ClientId {
+    /// This client seen one fan-out up, on the fan-out's `second` branch or its first. Paths
+    /// deeper than 16 fan-outs lose their outermost branches.
+    #[must_use]
+    pub const fn via(self, second: bool) -> Self {
+        Self((self.0 << 1) | second as u16)
+    }
+
+    /// The inverse of [`via`](Self::via): the branch of the outermost fan-out and the path below
+    /// it.
+    #[must_use]
+    pub const fn split(self) -> (bool, Self) {
+        (self.0 & 1 != 0, Self(self.0 >> 1))
+    }
+}
+
 /// A framed, non-blocking link to the companion app (`MultiSerialInterface` semantics).
+///
+/// A fan-out over several links (`MultiLink`) routes as ZephCore 1.19's `CompanionSerial`: a
+/// reply (code below 0x80) goes to the [reply target](Self::reply_target), by default the client
+/// the last frame was received from, and the others get a [copy](Self::send_copy) only where it
+/// fits; a push (0x80 and up) goes to every client.
 pub trait CompanionLink {
     /// Whether a client is connected.
     fn is_connected(&self) -> bool;
@@ -45,7 +72,8 @@ pub trait CompanionLink {
     fn try_send(&mut self, frame: &[u8]) -> Result<(), LinkBusy>;
     /// Like [`try_send`](Self::try_send), for a frame that carries a secret (the private key, the
     /// WiFi password): it goes only to [`LinkTrust::Trusted`] links and is dropped for the
-    /// others. Default: [`try_send`](Self::try_send), for a link that is trusted; a link without
+    /// others. A fan-out sends it to the reply target only, never as a copy to another client.
+    /// Default: [`try_send`](Self::try_send), for a link that is trusted; a link without
     /// authentication, and a fan-out holding one, must override it.
     ///
     /// # Errors
@@ -54,6 +82,24 @@ pub trait CompanionLink {
     fn try_send_trusted(&mut self, frame: &[u8]) -> Result<(), LinkBusy> {
         self.try_send(frame)
     }
+    /// Sends a copy of `frame` where it fits now and drops it where it does not: never
+    /// [`LinkBusy`], never waits. A fan-out sends it to each of its connected links this way.
+    /// Default: [`try_send`](Self::try_send) when connected and not write-busy.
+    fn send_copy(&mut self, frame: &[u8]) {
+        if self.is_connected() && !self.is_write_busy() {
+            let _ = self.try_send(frame);
+        }
+    }
+    /// The client replies go to now: the one the last frame was received from, unless
+    /// [`set_reply_target`](Self::set_reply_target) chose another. `None` before any frame.
+    /// Default: the one client of a plain link.
+    fn reply_target(&self) -> Option<ClientId> {
+        Some(ClientId::default())
+    }
+    /// Sends the following replies to `to` (a value [`reply_target`](Self::reply_target) gave),
+    /// until the next received frame or call. `None`: no client asked, so a reply goes to every
+    /// client as a push does. Default: nothing (a plain link has one client).
+    fn set_reply_target(&mut self, _to: Option<ClientId>) {}
     /// The next received frame, if any.
     fn try_recv(&mut self) -> Option<Frame>;
     /// Like [`try_recv`](Self::try_recv) (it consumes the same frames: call one or the other),
@@ -130,6 +176,18 @@ mod tests {
         assert_eq!(l.try_send(&[1, 2]), Ok(()));
         assert_eq!(l.try_recv(), None);
         assert_eq!(l.take_event(), None);
+        assert_eq!(l.reply_target(), Some(ClientId::default()));
+        l.set_reply_target(None);
+        l.send_copy(&[1]);
+    }
+
+    #[test]
+    fn client_id_paths_round_trip_through_nested_fan_outs() {
+        let leaf = ClientId::default();
+        let id = leaf.via(true).via(false);
+        assert_eq!(id.split(), (false, leaf.via(true)));
+        assert_eq!(id.split().1.split(), (true, leaf));
+        assert_ne!(leaf.via(true), leaf.via(false));
     }
 
     #[test]

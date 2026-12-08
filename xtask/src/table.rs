@@ -455,7 +455,10 @@ const ESP_BASE: u32 = 0x10000;
 /// BLE/WiFi coexistence, the PSRAM driver and the TCP companion port (no TLS). Measured 1226.5 KiB
 /// (1,255,952 bytes) with MeshCore 1.19. Raised from 1228 to 1232 KiB for the batched `adv_blobs`
 /// writes (the changed-record set, its one-pass write and the flush before a halt): about 3.1 KB.
-const ESP_COMPANION_TARGET: u32 = 1232;
+/// Raised from 1232 to 1236 KiB for replies routed to the app that asked (ZephCore 1.19: the reply
+/// target through the nested USB/BLE/TCP fan-out, copies where they fit, the pinned contact
+/// dump): 1,680 bytes, measured 1,262,688 bytes against 1,261,008 before.
+const ESP_COMPANION_TARGET: u32 = 1236;
 /// Warn target (KiB) of the ESP32-S3 repeater and room server (no uplink): 825 to 827 KiB with
 /// WiFi OTA (the target dates from 866 to 868 KiB). The WiFi driver blobs and the TCP/IP stack add
 /// about 380 KiB, the OTA slot writer, the package and image-key checks and the hotspot's session

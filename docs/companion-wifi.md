@@ -2,8 +2,9 @@
 
 The XIAO ESP32-S3 companion can serve the phone app over your WiFi network. The node joins your
 network as a station, and the app connects to it over TCP on port 5000. This runs at the same time
-as Bluetooth and USB. Every connected link gets every reply, as it does with Bluetooth and USB
-together, except replies that carry a secret (see [Security](#security)).
+as Bluetooth and USB. A reply goes to the app that asked, and the other connected apps get a copy
+when they have room, as with Bluetooth and USB together, except replies that carry a secret (see
+[Security](#security)).
 
 WiFi is part of the normal `xiao_esp32s3_companion` image. There is no separate image. It stays off
 until you set a network name (SSID). Only the XIAO ESP32-S3 has it: no other board has a companion
@@ -79,9 +80,12 @@ Bluetooth and USB carry on as before.
   message cannot be sent for 2 seconds, the node closes the connection.
 - **A frame that is too large closes the connection.**
 - **Losing WiFi drops the client.** Bluetooth and USB are not affected.
-- **Every connected app sees every reply.** As in upstream MeshCore, replies and pushes go to
-  every connected link (USB, Bluetooth and TCP), not only to the app that asked. Replies that hold
-  secrets go only to USB and Bluetooth (see Security).
+- **Replies go to the app that asked.** As in ZephCore 1.19, a reply goes to the app whose command
+  it answers (USB, Bluetooth or TCP), and the other connected apps get a copy when they have room
+  at that moment, so an app that stops reading holds up nobody. A contact list stays with the app
+  that asked for it, even if another app sends a command meanwhile. Pushes (new messages, adverts)
+  go to every connected app. Replies that hold secrets go only to the app that asked, and never to
+  TCP (see Security).
 - **The node answers ping.** If ping works but port 5000 does not, check the network: client
   isolation on the access point, or a firewall between VLANs, can drop the node's replies.
 
