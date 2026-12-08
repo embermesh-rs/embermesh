@@ -109,7 +109,7 @@ impl BoardDef for XiaoNrf52840 {
             busy: p.P0_29.into(),
             dio1: p.P0_03.into(),
             rx_en: Some(p.P0_05.into()),
-            tx_en: None,
+            lna_bypass: None,
         };
         let battery = BatteryHw {
             spec: SPEC.battery.expect("the XIAO measures its battery"),

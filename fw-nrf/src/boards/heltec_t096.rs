@@ -12,7 +12,7 @@
 //! | NSS / NRESET / BUSY / DIO1 | P0.05 / P0.16 / P0.19 / P0.21 (DIO1 pulled down) |
 //! | FEM TX/RX path (KCT8103L CPS) | SX1262 DIO2 (no MCU line) |
 //! | FEM chip enable (CSD) | P0.12, held high while the node runs |
-//! | FEM receive path (CTX) | P1.09: high while transmitting, low otherwise (RX through the LNA) |
+//! | FEM receive path (CTX) | P1.09: high while transmitting; otherwise low (RX through the LNA), or high with `radio.fem.rxgain off` (LNA bypassed) |
 //! | FEM rail (VFEM_Ctrl) | P0.30, active high, held on while the node runs |
 //! | battery | AIN1 = P0.03, divider enable P1.15 (high during a read), `mV = raw * 17728 / 4096` |
 //! | LED (active high) | white P0.28 = `led0` = `lora-tx-led` |
@@ -33,11 +33,12 @@
 //! [`DEFAULT_TX_DBM`] (9 dBm), and [`MAX_TX_DBM`] (22 dBm, the board's rated maximum output) caps
 //! `set tx`, the companion's set-tx-power and the driver.
 //!
-//! The FEM lines follow MeshCore's `LoRaFEMControl` for the T096 with the LNA on (its default, and
-//! ZephCore's): VFEM on, 1 ms, then CSD high; CTX high in TX and low in RX. ZephCore drops CSD in
-//! the radio's sleep; here it stays high while the node runs (the radio only sleeps on the way to
-//! System OFF, where `off_pins` drops it). The LNA bypass knob (`radio.fem.rxgain`) is not wired:
-//! the CLI answers it as on a board without a switchable FEM.
+//! The FEM lines follow MeshCore's `LoRaFEMControl` for the T096: VFEM on, 1 ms, then CSD high;
+//! CTX high in TX, and outside TX low with the LNA on (the default) or high with it bypassed.
+//! `radio.fem.rxgain` drives CTX through the radio driver's `lna_bypass` line as ZephCore drives
+//! its `lna-bypass-gpios`, `tx || fem_rx_off`; CSD is never the knob. ZephCore drops CSD in the
+//! radio's sleep; here it stays high while the node runs (the radio only sleeps on the way to
+//! System OFF, where `off_pins` drops it).
 //!
 //! # Display
 //!
@@ -94,7 +95,7 @@ pub static SPEC: BoardSpec = BoardSpec {
         }),
         // dio2-tx-enable: DIO2 drives the KCT8103L CPS.
         dio2_rf_switch: true,
-        // The FEM's CTX on P1.09 (`LoraPins::tx_en`).
+        // The FEM's CTX on P1.09 (`LoraPins::lna_bypass`).
         rx_tx_enable_pins: true,
         max_power_dbm: MAX_TX_DBM,
         // No `regulator-ldo` property: Zephyr's sx126x driver uses the DC-DC.
@@ -182,8 +183,9 @@ impl BoardDef for HeltecT096 {
         let white = Output::new(p.P0_28, Level::Low, OutputDrive::Standard);
 
         // The FEM's CTX (PA_CTX, P1.09) low before its rail and enable come up, and driven from
-        // here on: the radio driver takes this output (`tx_en`) and raises it only to transmit;
-        // the images that never build the radio (maint, wipe, the fault console) keep it low.
+        // here on: the radio driver takes this output (`lna_bypass`) and raises it to transmit
+        // or to bypass the LNA; the images that never build the radio (maint, wipe, the fault
+        // console) keep it low.
         let ctx = Output::new(p.P1_09, Level::Low, OutputDrive::Standard);
 
         let mut parked = Vec::new();
@@ -258,8 +260,9 @@ impl BoardDef for HeltecT096 {
             busy: p.P0_19.into(),
             dio1: p.P0_21.into(),
             rx_en: None,
-            // PA_CTX: high in TX (MeshCore `setTxModeEnable`), low in RX (the LNA on).
-            tx_en: Some(ctx),
+            // PA_CTX: high in TX (MeshCore `setTxModeEnable`); in RX low with the LNA on, high
+            // with it bypassed (`setRxModeEnable`).
+            lna_bypass: Some(ctx),
         };
         let battery = BatteryHw {
             spec: SPEC.battery.expect("the T096 measures its battery"),

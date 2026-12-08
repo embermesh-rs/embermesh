@@ -203,11 +203,13 @@ pub struct LoraPins {
     pub dio1: Peri<'static, AnyPin>,
     /// RF switch RX enable, if the board has one.
     pub rx_en: Option<Peri<'static, AnyPin>>,
-    /// A line the radio driver holds high while it transmits and low otherwise (SX126x only), if
-    /// the board has one: the Heltec T096's FEM CTX (LNA bypass in TX, LNA in RX). Already an
-    /// output driven low: the board drives it from `take`, so it never floats, not before the
-    /// radio is built and not in the images that never build it (maint, wipe, fault console).
-    pub tx_en: Option<Output<'static>>,
+    /// An external FEM's receive-path select (SX126x only; ZephCore's `lna-bypass-gpios`), if the
+    /// board has one: the Heltec T096's KCT8103L CTX. The driver holds it high in TX and, while
+    /// `radio.fem.rxgain` is off, in every other state; low routes receive through the LNA.
+    /// Already an output driven low: the board drives it from `take`, so it never floats, not
+    /// before the radio is built and not in the images that never build it (maint, wipe, the
+    /// fault console).
+    pub lna_bypass: Option<Output<'static>>,
 }
 
 /// The page buttons, both pulled up (low when pressed).
@@ -312,7 +314,7 @@ impl core::fmt::Debug for LoraPins {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("LoraPins")
             .field("rx_en", &self.rx_en.is_some())
-            .field("tx_en", &self.tx_en.is_some())
+            .field("lna_bypass", &self.lna_bypass.is_some())
             .finish_non_exhaustive()
     }
 }

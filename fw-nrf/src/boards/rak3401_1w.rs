@@ -140,7 +140,7 @@ impl BoardDef for Rak3401OneWatt {
             busy,
             dio1,
             rx_en: None,
-            tx_en: None,
+            lna_bypass: None,
         };
         let battery = BatteryHw {
             spec: SPEC.battery.expect("the RAK3401 measures its battery"),

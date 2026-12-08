@@ -154,6 +154,9 @@ impl<R: Radio> CliHost for Host<'_, '_, R> {
     fn set_rx_boosted_gain(&mut self, on: bool) -> bool {
         self.sys.radio.set_rx_boosted_gain(on)
     }
+    fn set_fem_rx_gain(&mut self, on: bool) -> bool {
+        self.sys.radio.set_fem_rx_gain(on)
+    }
     fn contention_estimate(&self) -> f32 {
         self.zc.contention().contention_estimate()
     }

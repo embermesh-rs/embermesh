@@ -148,7 +148,7 @@ impl BoardDef for AblabsXiaoNrf54l15Lr2021 {
             busy: p.P1_05.into(),
             dio1: p.P1_04.into(),
             rx_en: None,
-            tx_en: None,
+            lna_bypass: None,
         };
         let battery = BatteryHw {
             spec: SPEC.battery.expect("the XIAO measures its battery"),

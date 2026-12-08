@@ -85,6 +85,7 @@ pub fn build_chip(pins: LoraPins) -> BoardChip {
             .rx_en
             .map(|p| Output::new(p, Level::Low, OutputConfig::default())),
         tx_en: None::<NoPin>,
+        lna_bypass: None,
     };
     Sx126x::new(
         ExclusiveSpi::new(bus, nss),

@@ -197,7 +197,7 @@ impl BoardDef for HeltecT1 {
             busy: p.P0_29.into(),
             dio1: p.P0_31.into(),
             rx_en: None,
-            tx_en: None,
+            lna_bypass: None,
         };
         let battery = BatteryHw {
             spec: SPEC.battery.expect("the T1 measures its battery"),

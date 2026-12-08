@@ -29,8 +29,11 @@ pub(crate) fn apply_duty_cycle(prefs: &NodePrefs, kind: RoleKind, radio: &mut dy
     radio.set_rx_duty_cycle(duty_cycle_wanted(prefs, kind));
 }
 
-/// Boot: both of the above.
+/// Boot: the FEM's RX gain (ZephCore `apply_radio_prefs`, and the KISS modem's boot:
+/// `setFemRxEnable(prefs.fem_rxgain != 0)`), then both of the above. A board without a
+/// switchable FEM receive path ignores the first.
 pub(crate) fn boot_radio_policy(prefs: &mut NodePrefs, kind: RoleKind, radio: &mut dyn RadioCtl) {
+    radio.set_fem_rx_gain(prefs.fem_rxgain != 0);
     apply_cad_prefs(prefs, radio);
     apply_duty_cycle(prefs, kind, radio);
 }

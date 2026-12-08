@@ -239,6 +239,7 @@ fn ready(f: &Shared) -> Dut {
             reset: Out,
             rx_en: None,
             tx_en: None,
+            lna_bypass: None,
         },
         NoDelay,
         LoraChipKind::Sx1262,
