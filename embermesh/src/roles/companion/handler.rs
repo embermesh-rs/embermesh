@@ -1432,7 +1432,7 @@ impl ChatHandler for CompanionHandler {
     }
 
     fn calc_flood_timeout_millis_for(&self, pkt_airtime_millis: u32) -> u32 {
-        500 + (16.0f32 * pkt_airtime_millis as f32) as u32
+        500 + (24.0f32 * pkt_airtime_millis as f32) as u32
     }
 
     fn calc_direct_timeout_millis_for(&self, pkt_airtime_millis: u32, path_len: u8) -> u32 {

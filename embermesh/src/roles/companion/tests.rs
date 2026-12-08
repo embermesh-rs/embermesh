@@ -2079,7 +2079,7 @@ fn offline_queue_drops_channel_messages_first() {
 fn timeouts_follow_zephcore() {
     use meshcore::chat::ChatHandler;
     let h = super::handler::CompanionHandler::new(NodePrefs::default());
-    assert_eq!(h.calc_flood_timeout_millis_for(100), 500 + 1600);
+    assert_eq!(h.calc_flood_timeout_millis_for(100), 500 + 2400);
     assert_eq!(h.calc_direct_timeout_millis_for(100, 2), 500 + 850 * 3);
     // The path-hash size bits are masked off.
     assert_eq!(h.calc_direct_timeout_millis_for(100, 0x42), 500 + 850 * 3);
