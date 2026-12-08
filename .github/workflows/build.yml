@@ -34,6 +34,14 @@ jobs:
     name: cargo xtask build all (nRF52840, nRF54L15, ESP32-S3)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      # A CI-ONLY stand-in OTA public key (the generated private half was deleted unread; nobody
+      # can sign for it), built into the ESP32-S3 images so the size gates measure the images
+      # the release ships: a keyed image is ~0.3-0.6 KiB larger than a keyless dev build. The
+      # release key is the repository variable EM_OTA_PUBKEY, used only by release.yml. These CI
+      # images take no update from anyone, and must never be published or flashed to a user's
+      # node (the "firmware-images-esp" artifact is not released).
+      CI_SIZE_GATE_OTA_PUBKEY: c48354bcc834b69c9ed0748cadb776d869687660b9cd0950dd0924c19e9610e0
     defaults:
       run:
         working-directory: embermesh
@@ -81,7 +89,11 @@ jobs:
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           export SOURCE_DATE_EPOCH
           args=()
-          if [ "$WITH_ESP" != "true" ]; then args+=(--no-esp); fi
+          if [ "$WITH_ESP" != "true" ]; then
+            args+=(--no-esp)
+          else
+            export EM_OTA_PUBKEY="$CI_SIZE_GATE_OTA_PUBKEY"
+          fi
           cargo --locked xtask build all "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/xtask-build.log"
           if grep -q 'WARN' "$RUNNER_TEMP/xtask-build.log"; then
             echo "::error::cargo xtask build all reported size-gate warnings"
@@ -140,6 +152,7 @@ jobs:
           set -euo pipefail
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           export SOURCE_DATE_EPOCH
+          export EM_OTA_PUBKEY="$CI_SIZE_GATE_OTA_PUBKEY"
           cargo --locked xtask build all --p256-selftest 2>&1 | tee "$RUNNER_TEMP/xtask-selftest.log"
           if grep -q 'WARN' "$RUNNER_TEMP/xtask-selftest.log"; then
             echo "::error::cargo xtask build all --p256-selftest reported size-gate warnings"
@@ -175,7 +188,9 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ inputs.retention-days }}
       # The ESP32-S3 images are an artifact only; Release does not download this one (it builds,
-      # signs and publishes its own), and the RAK3112 images in it must never be published.
+      # signs and publishes its own), and the RAK3112 images in it must never be published. They
+      # carry the CI-only stand-in key (only .bin and .elf are uploaded: no .ota packages, never signed): not
+      # releasable, not for any node in use.
       - if: ${{ inputs.esp }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

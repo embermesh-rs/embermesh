@@ -87,6 +87,13 @@ cargo build --locked -p em-flashrules --target wasm32-unknown-unknown
 cargo xtask build all 2>&1 | tee /tmp/xtask.log; ! grep WARN /tmp/xtask.log
 ```
 
+CI builds the ESP32-S3 images with a fixed CI-only stand-in OTA public key (`CI_SIZE_GATE_OTA_PUBKEY`
+in `.github/workflows/build.yml`; nobody holds its private half), because the release builds them
+with the release key, which makes them 0.05 to 0.75 KiB larger than the keyless images of the
+plain command above. To reproduce the CI sizes locally, run
+`EM_OTA_PUBKEY=c48354bcc834b69c9ed0748cadb776d869687660b9cd0950dd0924c19e9610e0 cargo xtask build all`. Those images are for size
+measurement only: never publish or flash one to a node in use.
+
 When you touch `fw-nrf/`, also run clippy there, once per chip (CI: `.github/workflows/firmware.yml`):
 
 ```sh
