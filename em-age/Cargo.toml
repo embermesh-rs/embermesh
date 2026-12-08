@@ -1,0 +1,28 @@
+[package]
+name = "em-age"
+description = "age v1 (C2SP) passphrase files: streaming scrypt writer and decoder (no_std + alloc)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# Stanza body and payload chunks. `zeroize`: the cipher wipes its key on drop.
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
+# File key to header MAC key and payload key.
+hkdf = { version = "0.13", default-features = false }
+# Header MAC; `verify_slice` compares in constant time. `zeroize`: keyed state wiped on drop.
+hmac = { version = "0.13", default-features = false, features = ["zeroize"] }
+sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
+# Passphrase to wrap key (N = 2^logN, r = 8, p = 1).
+scrypt = { version = "0.12", default-features = false }
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
+# The RNG the writer takes (file key, salt, payload nonce). 0.10, as in fw-esp.
+rand_core = { version = "0.10.1", default-features = false }
+
+[dev-dependencies]
+# Some C2SP testkit vectors are zlib-compressed.
+miniz_oxide = "0.8"
+
+[lints]
+workspace = true

@@ -17,6 +17,7 @@ its changes in its own `PATCHES.md`. The `.cargo_vcs_info.json`/`.cargo-ok` regi
 | `nrf-mpsl` | nrf-mpsl 0.4.0 | crates.io (embassy-rs/nrf-sdc) | see its PATCHES.md | MIT OR Apache-2.0 | yes |
 | `nrf-sdc` | nrf-sdc 0.4.0 | crates.io (embassy-rs/nrf-sdc) | `Cargo.lock` of the registry copy (not recorded for a path dependency); see its PATCHES.md | MIT OR Apache-2.0 | yes: `fault-hook` feature |
 | `littlefs2` | littlefs2 0.8.1 | crates.io | see the workspace `Cargo.toml` | MIT OR Apache-2.0 | yes |
+| `embedded-sdmmc` | embedded-sdmmc 0.10.0 | crates.io, https://github.com/rust-embedded-community/embedded-sdmmc-rs | `3fc3ac32bcb461732f1cbc1f199ae3c09f150b18ac6f48a560bef91e0d73ca30` | MIT OR Apache-2.0 | yes, see its PATCHES.md: cluster numbers from the card range-checked (`next_cluster` no longer panics, `cluster_to_block` returns an error instead of wrapping), chain walks bounded (a looped chain is an error), boot sector sizes checked; wired in the workspace (em-sdstore) and fw-esp |
 | `embassy-nrf` | embassy-nrf 0.11.0 | crates.io, https://github.com/embassy-rs/embassy | `82051f67e8a06a8faebd183f62cfade184c96be68126c5f064abb8223a591ff1` | MIT OR Apache-2.0 | yes: `time_driver.rs` GRTC compare channel 0 (not 11, shared with MPSL); nRF54L `buffered_uarte/v2.rs` drops and counts instead of panicking; `cracen.rs` bounded waits, error state, ENABLE read-modify-write; see its PATCHES.md; wired in fw-nrf only |
 
 To verify an unpatched crate: `cargo download`/`cargo vendor` the same version and diff the tree.

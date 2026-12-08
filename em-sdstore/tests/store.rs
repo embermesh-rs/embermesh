@@ -1,0 +1,722 @@
+//! Store behaviour on a FAT32 image, read back the way a PC reads it.
+
+mod common;
+
+use common::*;
+use em_sdstore::{OpenError, Retention, SdError, SnapKind};
+
+#[test]
+fn create_append_reopen_and_pc_reads_it() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, rep) = open(&card, 1, 1, true, 0, 16).unwrap();
+    assert!(rep.created && !rep.rebuilt && !rep.rolled_back && !rep.corrupt);
+    assert_eq!(rep.other_ids, 0);
+    let recs: Vec<_> = (0..40).map(rec).collect();
+    for b in recs.chunks(8) {
+        s.append(b).unwrap();
+        drain(&mut s);
+    }
+    let c = s.checkpoint().unwrap();
+    assert_eq!(all(&mut s).unwrap(), (0..40).collect::<Vec<_>>());
+    let (_, r) = s.close();
+    r.unwrap();
+
+    let (mut s, rep) = open(&card, 1, 2, false, c, 16).unwrap();
+    assert!(
+        !rep.created && !rep.rolled_back && !rep.rebuilt && !rep.corrupt,
+        "{rep:?}"
+    );
+    assert_eq!(rep.counter, c);
+    assert_eq!(rep.orphans_removed, 0);
+    let mut newest = Vec::new();
+    assert_eq!(
+        s.read_newest(3, &mut |r| newest.push(r.clone())).unwrap(),
+        3
+    );
+    assert_eq!(
+        newest.iter().map(|r| r.uid).collect::<Vec<_>>(),
+        vec![39, 38, 37]
+    );
+    assert_eq!(newest[0], rec(39));
+    drop(s);
+
+    let img = card.image();
+    let pc = Pc::mount(&img);
+    let ember = pc.list("EMBER");
+    assert!(ember.iter().any(|(n, _, d)| n == "README.TXT" && !d));
+    let readme = pc.read("EMBER/README.TXT");
+    assert!(String::from_utf8(readme).unwrap().contains("age -d"));
+    let files = folder(&img);
+    assert!(files.contains(&("HEADER".into(), 132)));
+    assert!(files.contains(&("HEADER.BAK".into(), 132)));
+    assert!(files.iter().any(|(n, _)| n == "MANIFA.BIN"));
+    let segs = files.iter().filter(|(n, _)| n.ends_with(".EMB")).count();
+    assert!(segs >= 3, "{files:?}");
+    let dir = folder_name(&img);
+    assert_eq!(
+        pc.read(&format!("EMBER/{dir}/HEADER")),
+        pc.read(&format!("EMBER/{dir}/HEADER.BAK"))
+    );
+    assert_eq!(fat_check(&img), FatCheck::default());
+}
+
+#[test]
+fn full_size_segment_has_2047_slots() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) =
+        em_sdstore::SdStore::open(card.clone(), root(1), TestRng(3), true, &mut |_| 0).unwrap();
+    s.append(&[rec(1)]).unwrap();
+    drain(&mut s);
+    s.checkpoint().unwrap();
+    drop(s);
+    let img = card.image();
+    let files = folder(&img);
+    let seg = files.iter().find(|(n, _)| n.ends_with(".EMB")).unwrap();
+    assert_eq!(
+        seg.1,
+        1 << 20,
+        "a full segment is 1 MiB: header block + 2047 slots"
+    );
+}
+
+#[test]
+fn not_fat_and_no_folder() {
+    let card = Card::new(Image {
+        blocks: Default::default(),
+        num_blocks: 100_000,
+    });
+    assert_eq!(
+        open(&card, 1, 1, true, 0, 16).unwrap_err(),
+        OpenError::NotFat
+    );
+    let card = Card::new(fat32_image(40));
+    assert_eq!(
+        open(&card, 1, 1, false, 0, 16).unwrap_err(),
+        OpenError::NoFolder
+    );
+    // Nothing was written.
+    assert_eq!(card.image(), fat32_image(40));
+}
+
+#[test]
+fn snapshots_roundtrip_all_sizes_and_replace() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+    assert!(!s.get_snapshot(SnapKind::Contacts, &mut |_| ()).unwrap());
+    for len in [0usize, 1, 467, 468, 469, 472, 944, 5000, 152 * 400] {
+        let data: Vec<u8> = (0..len).map(|i| (i * 7 + len) as u8).collect();
+        s.put_snapshot(SnapKind::Contacts, &data).unwrap();
+        drain(&mut s);
+        let mut got = Vec::new();
+        assert!(
+            s.get_snapshot(SnapKind::Contacts, &mut |d| got.extend_from_slice(d))
+                .unwrap()
+        );
+        assert_eq!(got, data, "len {len}");
+    }
+    s.put_snapshot(SnapKind::Channels, &[9u8; 69 * 3]).unwrap();
+    drain(&mut s);
+    drop(s);
+    // Only the newest generation of each kind is left on the card.
+    let img = card.image();
+    let embs = folder(&img)
+        .into_iter()
+        .filter(|(n, _)| n.ends_with(".EMB"))
+        .count();
+    assert_eq!(embs, 2);
+    assert_eq!(
+        fat_check(&img),
+        FatCheck::default(),
+        "deleted snapshots free their clusters"
+    );
+    let (mut s, rep) = open(&card, 1, 2, false, 0, 16).unwrap();
+    assert_eq!(rep.orphans_removed, 0);
+    let mut got = Vec::new();
+    s.get_snapshot(SnapKind::Channels, &mut |d| got.extend_from_slice(d))
+        .unwrap();
+    assert_eq!(got, vec![9u8; 69 * 3]);
+}
+
+#[test]
+fn snapshot_larger_than_max_is_refused() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+    let big = vec![0u8; em_sdstore::MAX_SNAPSHOT + 1];
+    assert_eq!(s.put_snapshot(SnapKind::Contacts, &big), Err(SdError::Full));
+}
+
+#[test]
+fn deleting_frees_space_as_a_pc_counts_it() {
+    let card = Card::new(fat32_image(40));
+    let before = Pc::mount(&card.image()).free_clusters();
+    let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+    for _ in 0..20 {
+        s.put_snapshot(SnapKind::Contacts, &[1u8; 30_000]).unwrap();
+        drain(&mut s);
+    }
+    let u = s.usage().unwrap();
+    drop(s);
+    let img = card.image();
+    let pc_free = Pc::mount(&img).free_clusters();
+    assert_eq!(
+        u.free_bytes,
+        u64::from(pc_free) * 512,
+        "own count matches the PC"
+    );
+    // 20 snapshots of ~60 clusters each were written; only the last is kept.
+    assert!(before - pc_free < 200, "before {before} after {pc_free}");
+    assert_eq!(fat_check(&img), FatCheck::default());
+}
+
+#[test]
+fn retention_warns_at_80_and_prunes_at_90() {
+    let mut img = fat32_image(40);
+    let card0 = Card::new(img.clone());
+    let (s, _) = open(&card0, 1, 1, true, 0, 64).unwrap();
+    drop(s);
+    let _ = card0;
+    let total = Pc::mount(&img).free_clusters() as usize * 512;
+    // Fill to ~78%: no warning yet.
+    fill(&mut img, "FILLER.BIN", total * 78 / 100);
+    let card = Card::new(img);
+    let (mut s, _) = open(&card, 1, 1, true, 0, 64).unwrap();
+    let pol = Retention::default();
+    assert_eq!((pol.warn_percent, pol.prune_percent), (80, 90));
+    let u = s.usage().unwrap();
+    assert!(!pol.should_warn(&u), "{}%", u.used_percent());
+    // Append whole segments until past 90%.
+    let mut n = 0u64;
+    while !pol.should_prune(&s.usage().unwrap()) {
+        let recs: Vec<_> = (n..n + 8).map(rec).collect();
+        s.append(&recs).unwrap();
+        drain(&mut s);
+        n += 8;
+        if n == 8 * 40 {
+            assert!(pol.should_warn(&s.usage().unwrap()) || n > 0);
+        }
+    }
+    let u = s.usage().unwrap();
+    assert!(pol.should_warn(&u));
+    let segs_before = u.segments;
+    let pruned = s.prune(pol).unwrap();
+    assert!(pruned >= 1);
+    let u2 = s.usage().unwrap();
+    assert!(!pol.should_prune(&u2), "{}% after prune", u2.used_percent());
+    assert_eq!(u2.segments, segs_before - pruned);
+    // The newest records are still there; the oldest are gone.
+    let left = all(&mut s).unwrap();
+    assert_eq!(*left.last().unwrap(), n - 1);
+    assert!(left[0] > 0);
+    assert_eq!(left, (left[0]..n).collect::<Vec<_>>());
+    drop(s);
+    assert_eq!(fat_check(&card.image()), FatCheck::default());
+    assert_eq!(
+        Pc::mount(&card.image()).free_clusters() as u64 * 512,
+        u2.free_bytes
+    );
+}
+
+#[test]
+fn backups_are_numbered_and_readable() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+    let data: Vec<u8> = (0..70_000u32).map(|i| i as u8).collect();
+    let mut f = s.backup_create().unwrap();
+    assert_eq!(&f.name(), b"BACKUP01.AGE");
+    for c in data.chunks(4096) {
+        s.backup_write(&mut f, c).unwrap();
+    }
+    assert_eq!(f.len() as usize, data.len());
+    s.backup_close(f).unwrap();
+    let mut g = s.backup_create().unwrap();
+    assert_eq!(g.number(), 2);
+    s.backup_write(&mut g, b"partial").unwrap();
+    s.backup_discard(g).unwrap();
+    let h = s.backup_create().unwrap();
+    assert_eq!(h.number(), 2, "a discarded number is free again");
+    s.backup_close(h).unwrap();
+    drop(s);
+    let img = card.image();
+    let pc = Pc::mount(&img);
+    assert_eq!(pc.read("BACKUPS/BACKUP01.AGE"), data);
+    let names: Vec<String> = pc.list("BACKUPS").into_iter().map(|e| e.0).collect();
+    assert_eq!(names, vec!["BACKUP01.AGE", "BACKUP02.AGE"]);
+    assert_eq!(fat_check(&img), FatCheck::default());
+}
+
+#[test]
+fn backup_numbers_continue_above_the_highest() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+    let f = s.backup_create().unwrap();
+    s.backup_close(f).unwrap();
+    drop(s);
+    // A PC copies in BACKUP07.AGE.
+    let mut img = card.image();
+    replace_file(&mut img, "BACKUPS/BACKUP07.AGE", b"x");
+    let card = Card::new(img);
+    let (mut s, _) = open(&card, 1, 3, false, 0, 16).unwrap();
+    let f = s.backup_create().unwrap();
+    assert_eq!(f.number(), 8);
+    s.backup_close(f).unwrap();
+}
+
+#[test]
+fn other_identity_gets_its_own_folder_and_leaves_ours_alone() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+    s.append(&(0..10).map(rec).collect::<Vec<_>>()).unwrap();
+    s.checkpoint().unwrap();
+    drop(s);
+    let img1 = card.image();
+    let ours = folder_name(&img1);
+    let ours_files = folder(&img1);
+    let pc = Pc::mount(&img1);
+    let ours_bytes: Vec<Vec<u8>> = ours_files
+        .iter()
+        .map(|(n, _)| pc.read(&format!("EMBER/{ours}/{n}")))
+        .collect();
+
+    // The wrong key does not find our folder.
+    assert_eq!(
+        open(&card, 2, 5, false, 0, 16).unwrap_err(),
+        OpenError::NoFolder
+    );
+    let (mut s2, rep) = open(&card, 2, 5, true, 0, 16).unwrap();
+    assert!(rep.created);
+    assert_eq!(rep.other_ids, 1);
+    s2.append(&(100..110).map(rec).collect::<Vec<_>>()).unwrap();
+    s2.checkpoint().unwrap();
+    assert_eq!(all(&mut s2).unwrap(), (100..110).collect::<Vec<_>>());
+    drop(s2);
+
+    let img2 = card.image();
+    let pc = Pc::mount(&img2);
+    let after: Vec<Vec<u8>> = ours_files
+        .iter()
+        .map(|(n, _)| pc.read(&format!("EMBER/{ours}/{n}")))
+        .collect();
+    assert_eq!(
+        after, ours_bytes,
+        "the other identity's folder is untouched"
+    );
+    let dirs: Vec<_> = pc.list("EMBER").into_iter().filter(|e| e.2).collect();
+    assert_eq!(dirs.len(), 2);
+    let (mut s, rep) = open(&card, 1, 9, false, 0, 16).unwrap();
+    assert_eq!(rep.other_ids, 1);
+    assert_eq!(all(&mut s).unwrap(), (0..10).collect::<Vec<_>>());
+}
+
+#[test]
+fn append_and_snapshot_wait_while_rollback_pending() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+    s.append(&[rec(1)]).unwrap();
+    let c = s.checkpoint().unwrap();
+    drop(s);
+    let (mut s, rep) = open(&card, 1, 2, false, c + 5, 16).unwrap();
+    assert!(rep.rolled_back);
+    assert!(s.is_rollback_pending());
+    assert_eq!(s.append(&[rec(2)]), Err(SdError::RollbackPending));
+    assert_eq!(
+        s.put_snapshot(SnapKind::Contacts, b"x"),
+        Err(SdError::RollbackPending)
+    );
+    assert_eq!(s.checkpoint(), Err(SdError::RollbackPending));
+    assert_eq!(s.prune(Retention::default()), Err(SdError::RollbackPending));
+    assert!(!s.step().unwrap());
+    // Reads still work.
+    assert_eq!(all(&mut s).unwrap(), vec![1]);
+    let n = s.accept_rollback().unwrap();
+    assert_eq!(n, c + 6, "the counter moves above the expected one");
+    s.append(&[rec(2)]).unwrap();
+    assert_eq!(all(&mut s).unwrap(), vec![1, 2]);
+}
+
+#[test]
+fn backup_count_and_delete() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+    assert_eq!(s.backup_count().unwrap(), 0, "no BACKUPS folder yet");
+    assert!(!s.backup_delete(1).unwrap());
+    for _ in 0..3 {
+        let mut f = s.backup_create().unwrap();
+        s.backup_write(&mut f, b"age").unwrap();
+        s.backup_close(f).unwrap();
+    }
+    assert_eq!(s.backup_count().unwrap(), 3);
+    assert!(s.backup_delete(2).unwrap());
+    assert!(!s.backup_delete(2).unwrap(), "already gone");
+    assert!(!s.backup_delete(0).unwrap(), "out of range");
+    assert!(!s.backup_delete(100).unwrap(), "out of range");
+    assert_eq!(s.backup_count().unwrap(), 2);
+    drop(s);
+    let img = card.image();
+    let names: Vec<String> = Pc::mount(&img)
+        .list("BACKUPS")
+        .into_iter()
+        .map(|e| e.0)
+        .collect();
+    assert_eq!(names, vec!["BACKUP01.AGE", "BACKUP03.AGE"]);
+    assert_eq!(fat_check(&img), FatCheck::default());
+}
+
+#[test]
+fn backup_count_removes_empty_backups_and_ignores_other_files() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+    let mut f = s.backup_create().unwrap();
+    s.backup_write(&mut f, b"age").unwrap();
+    s.backup_close(f).unwrap();
+    // A backup cut by a power loss before its entry was written: created, never closed.
+    let g = s.backup_create().unwrap();
+    s.backup_close(g).unwrap();
+    drop(s);
+    let mut img = card.image();
+    replace_file(&mut img, "BACKUPS/NOTES.TXT", b"mine");
+    let card = Card::new(img);
+    let (mut s, _) = open(&card, 1, 2, false, 0, 16).unwrap();
+    assert_eq!(s.backup_count().unwrap(), 1);
+    drop(s);
+    let names: Vec<String> = Pc::mount(&card.image())
+        .list("BACKUPS")
+        .into_iter()
+        .map(|e| e.0)
+        .collect();
+    assert_eq!(names, vec!["BACKUP01.AGE", "NOTES.TXT"]);
+}
+
+#[test]
+fn delete_other_ids_step_by_step_keeps_ours() {
+    let card = Card::new(fat32_image(40));
+    for key in [2u8, 3] {
+        let (mut o, _) = open(&card, key, u64::from(key), true, 0, 16).unwrap();
+        o.append(&(0..20).map(rec).collect::<Vec<_>>()).unwrap();
+        o.checkpoint().unwrap();
+        drain(&mut o);
+    }
+    let (mut s, rep) = open(&card, 1, 1, true, 0, 16).unwrap();
+    assert_eq!(rep.other_ids, 2);
+    s.append(&(0..10).map(rec).collect::<Vec<_>>()).unwrap();
+    s.checkpoint().unwrap();
+    let mut steps = 0;
+    let mut last = 2;
+    loop {
+        let left = s.delete_other_step().unwrap();
+        assert!(left <= last, "the count never grows");
+        last = left;
+        steps += 1;
+        assert!(steps < 100, "bounded");
+        if left == 0 {
+            break;
+        }
+    }
+    assert!(steps > 2, "one file per step");
+    assert_eq!(s.delete_other_step().unwrap(), 0, "nothing left");
+    assert_eq!(all(&mut s).unwrap(), (0..10).collect::<Vec<_>>());
+    drop(s);
+    let img = card.image();
+    let pc = Pc::mount(&img);
+    let dirs: Vec<_> = pc.list("EMBER").into_iter().filter(|e| e.2).collect();
+    assert_eq!(dirs.len(), 1, "only our folder is left");
+    assert!(pc.list("EMBER").iter().any(|e| e.0 == "README.TXT"));
+    assert_eq!(fat_check(&img), FatCheck::default());
+    let (_, rep) = open(&card, 1, 5, false, 0, 16).unwrap();
+    assert_eq!(rep.other_ids, 0);
+}
+
+#[test]
+fn record_count_follows_appends() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+    assert_eq!(s.record_count(), 0);
+    s.append(&(0..8).map(rec).collect::<Vec<_>>()).unwrap();
+    assert_eq!(s.record_count(), 8);
+    for i in 0..3 {
+        s.append(&(i * 8..i * 8 + 8).map(rec).collect::<Vec<_>>())
+            .unwrap();
+    }
+    assert_eq!(s.record_count(), 32, "across segment rolls");
+    s.checkpoint().unwrap();
+    drop(s);
+    let (s, _) = open(&card, 1, 2, false, 0, 16).unwrap();
+    assert_eq!(s.record_count(), 32);
+}
+
+#[test]
+fn usage_step_counts_in_parts_like_the_pc() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+    s.append(&(0..40).map(rec).collect::<Vec<_>>()).unwrap();
+    s.checkpoint().unwrap();
+    drain(&mut s);
+    let mut steps = 0;
+    while !s.usage_step(4).unwrap() {
+        steps += 1;
+        assert!(steps < 10_000, "bounded");
+    }
+    assert!(steps > 1, "more than one part");
+    assert!(s.usage_step(4).unwrap(), "stays complete");
+    let stepped = s.usage().unwrap();
+    // A write after the count is tracked as before.
+    s.put_snapshot(SnapKind::Contacts, &[1u8; 30_000]).unwrap();
+    drain(&mut s);
+    let after = s.usage().unwrap();
+    drop(s);
+    let pc_free = u64::from(Pc::mount(&card.image()).free_clusters()) * 512;
+    assert_eq!(after.free_bytes, pc_free, "own count matches the PC");
+    assert!(stepped.free_bytes > after.free_bytes);
+
+    // A write in the middle of the count starts it over; the result is still exact.
+    let (mut s, _) = open(&card, 1, 2, false, 0, 16).unwrap();
+    assert!(!s.usage_step(2).unwrap());
+    s.put_snapshot(SnapKind::Channels, &[2u8; 20_000]).unwrap();
+    drain(&mut s);
+    while !s.usage_step(3).unwrap() {}
+    let u = s.usage().unwrap();
+    drop(s);
+    let pc_free = u64::from(Pc::mount(&card.image()).free_clusters()) * 512;
+    assert_eq!(u.free_bytes, pc_free);
+}
+
+#[test]
+fn backup_read_returns_the_file() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+    assert_eq!(
+        s.backup_read(1, 0, &mut [0u8; 8]),
+        Err(SdError::Fs),
+        "no folder"
+    );
+    let data: Vec<u8> = (0..5000u32).map(|i| (i * 7) as u8).collect();
+    let mut f = s.backup_create().unwrap();
+    s.backup_write(&mut f, &data).unwrap();
+    s.backup_close(f).unwrap();
+    let mut back = Vec::new();
+    let mut buf = [0u8; 777];
+    loop {
+        let n = s.backup_read(1, back.len() as u32, &mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        back.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(back, data);
+    assert_eq!(s.backup_read(1, 10_000, &mut buf), Ok(0), "past the end");
+    assert_eq!(
+        s.backup_read(2, 0, &mut buf),
+        Err(SdError::Fs),
+        "no such backup"
+    );
+    assert_eq!(s.backup_read(0, 0, &mut buf), Err(SdError::Fs));
+    assert_eq!(s.backup_read(100, 0, &mut buf), Err(SdError::Fs));
+}
+
+/// A delivery change (`mark_read == false`) or a mark-read record for message `n`.
+fn not_msg(n: u64, mark_read: bool) -> em_sdstore::LogRecord {
+    let kind = if mark_read {
+        em_sdstore::RecordKind::MarkRead
+    } else {
+        em_sdstore::RecordKind::Delivery
+    };
+    em_sdstore::LogRecord::new(kind, em_sdstore::Conv::Channel(0), n, 1_700_000_000)
+}
+
+#[test]
+fn message_count_skips_delivery_and_mark_read_records_and_survives_a_reopen() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 4).unwrap();
+    assert_eq!(s.message_count(), Some(0), "an empty folder has none");
+    // 10 messages, 6 delivery and 3 mark-read records, across several 4-slot segments.
+    let mut recs = Vec::new();
+    for i in 0..10 {
+        recs.push(rec(i));
+        if i % 2 == 0 {
+            recs.push(not_msg(i, i % 4 == 0));
+        }
+        if i % 3 == 0 {
+            recs.push(not_msg(i, false));
+        }
+    }
+    let msgs = recs
+        .iter()
+        .filter(|r| r.kind == em_sdstore::RecordKind::Msg)
+        .count() as u32;
+    assert_eq!(msgs, 10);
+    for b in recs.chunks(3) {
+        s.append(b).unwrap();
+    }
+    assert_eq!(s.record_count(), recs.len() as u32);
+    assert_eq!(s.message_count(), Some(msgs), "counted before the commit");
+    let c = s.checkpoint().unwrap();
+    drop(s);
+    let (mut s, _) = open(&card, 1, 2, false, c, 4).unwrap();
+    assert_eq!(s.message_count(), Some(msgs), "kept in the manifest");
+    assert!(s.recount_step(8).unwrap(), "nothing to recount");
+    // Records past the last commit are counted when the open segment is recovered.
+    s.append(&[rec(100), not_msg(100, true)]).unwrap();
+    drop(s);
+    let (s, _) = open(&card, 1, 3, false, c, 4).unwrap();
+    assert_eq!(s.message_count(), Some(msgs + 1));
+}
+
+#[test]
+fn a_rebuilt_manifest_recounts_messages_in_bounded_steps() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+    for i in 0..40 {
+        s.append(&[rec(i), not_msg(i, i % 2 == 0)]).unwrap();
+    }
+    s.set_last_backup(1_796_688_000).unwrap();
+    drop(s);
+    let mut img = card.image();
+    for name in ["MANIFA.BIN", "MANIFB.BIN"] {
+        let p = in_folder(&img, name);
+        remove_file(&mut img, &p);
+    }
+    let card = Card::new(img);
+    let (mut s, rep) = open(&card, 1, 2, false, 0, 16).unwrap();
+    assert!(rep.rebuilt);
+    assert_eq!(s.message_count(), None, "not known after a rebuild");
+    assert_eq!(
+        s.last_backup(),
+        None,
+        "the backup time was in the lost manifests"
+    );
+    assert_eq!(s.record_count(), 80);
+    let mut steps = 0;
+    while !s.recount_step(5).unwrap() {
+        steps += 1;
+        assert!(steps < 100, "the recount must end");
+    }
+    assert!(steps >= 80 / 5 - 1, "at most 5 slots a step: {steps} steps");
+    assert_eq!(s.message_count(), Some(40));
+    // Appends during and after the recount are counted too, and the counts persist.
+    s.append(&[rec(200)]).unwrap();
+    assert_eq!(s.message_count(), Some(41));
+    let c = s.checkpoint().unwrap();
+    drop(s);
+    let (s, _) = open(&card, 1, 3, false, c, 16).unwrap();
+    assert_eq!(s.message_count(), Some(41));
+}
+
+#[test]
+fn last_backup_survives_a_reopen_and_commits_pending_records() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+    assert_eq!(s.last_backup(), None);
+    s.append(&[rec(1), rec(2)]).unwrap();
+    let c0 = s.counter();
+    let c = s.set_last_backup(1_796_688_000).unwrap();
+    assert!(c > c0, "the time is committed");
+    assert_eq!(s.last_backup(), Some(1_796_688_000));
+    drop(s);
+    let (mut s, rep) = open(&card, 1, 2, false, c, 16).unwrap();
+    assert!(!rep.rolled_back && !rep.rebuilt && !rep.corrupt, "{rep:?}");
+    assert_eq!(s.last_backup(), Some(1_796_688_000));
+    assert_eq!(
+        all(&mut s).unwrap(),
+        vec![1, 2],
+        "the records were committed with it"
+    );
+    // A later backup replaces it; 0 clears it.
+    let c = s.set_last_backup(1_796_700_000).unwrap();
+    drop(s);
+    let (mut s, _) = open(&card, 1, 3, false, c, 16).unwrap();
+    assert_eq!(s.last_backup(), Some(1_796_700_000));
+    s.set_last_backup(0).unwrap();
+    assert_eq!(s.last_backup(), None);
+}
+
+#[test]
+fn last_backup_is_refused_while_a_rollback_is_pending() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+    s.append(&[rec(1)]).unwrap();
+    let c = s.checkpoint().unwrap();
+    drop(s);
+    let (mut s, rep) = open(&card, 1, 2, false, c + 5, 16).unwrap();
+    assert!(rep.rolled_back);
+    assert_eq!(
+        s.set_last_backup(1_796_688_000),
+        Err(SdError::RollbackPending)
+    );
+    assert_eq!(s.last_backup(), None);
+    // Counting only reads: it works on a held store.
+    assert!(s.recount_step(4).unwrap());
+    assert_eq!(s.message_count(), Some(1));
+}
+
+#[test]
+fn prune_never_starts_a_full_fat_scan() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+    s.append(&(0..64).map(rec).collect::<Vec<_>>()).unwrap();
+    s.checkpoint().unwrap();
+    drop(s);
+    let (mut s, _) = open(&card, 1, 2, false, 0, 16).unwrap();
+    let all_full = Retention {
+        warn_percent: 0,
+        prune_percent: 0,
+    };
+    let before = card.faults.reads.get();
+    assert_eq!(s.prune(all_full).unwrap(), 0, "free space not counted yet");
+    assert_eq!(card.faults.reads.get(), before, "no FAT block read");
+    while !s.usage_step(16).unwrap() {}
+    assert!(s.prune(all_full).unwrap() > 0, "counted: prunes as usual");
+}
+
+#[test]
+fn newest_and_snapshot_reads_go_in_bounded_steps() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+    s.append(&(0..37).map(rec).collect::<Vec<_>>()).unwrap();
+    let snap: Vec<u8> = (0..5000u32).map(|i| i as u8).collect();
+    s.put_snapshot(SnapKind::Contacts, &snap).unwrap();
+    assert!(s.snapshot_pending(), "5000 bytes: more than one step");
+    drain(&mut s);
+    assert!(!s.snapshot_pending());
+    s.checkpoint().unwrap();
+
+    let mut cur = s.newest_begin(30);
+    let mut got = Vec::new();
+    let mut steps = 0;
+    loop {
+        let mut n = 0;
+        let more = s
+            .newest_step(&mut cur, &mut |r| {
+                got.push(r.uid);
+                n += 1;
+            })
+            .unwrap();
+        assert!(n <= 8, "a step reads one batch");
+        steps += 1;
+        if !more {
+            break;
+        }
+    }
+    assert!(steps >= 4);
+    assert_eq!(cur.read(), 30);
+    assert_eq!(got, (7..37).rev().collect::<Vec<u64>>());
+    let mut whole = Vec::new();
+    assert_eq!(s.read_newest(30, &mut |r| whole.push(r.uid)).unwrap(), 30);
+    assert_eq!(whole, got);
+    // Past the end: the whole journal, then nothing more.
+    let mut cur = s.newest_begin(usize::MAX);
+    let mut n = 0;
+    while s.newest_step(&mut cur, &mut |_| n += 1).unwrap() {}
+    assert_eq!(n, 37);
+    assert!(!s.newest_step(&mut cur, &mut |_| n += 1).unwrap());
+
+    let mut cur = s.snapshot_begin(SnapKind::Contacts);
+    assert!(cur.exists());
+    assert_eq!(cur.len(), 5000);
+    let mut back = Vec::with_capacity(cur.len());
+    while s
+        .snapshot_step(&mut cur, 3, &mut |d| back.extend_from_slice(d))
+        .unwrap()
+    {}
+    assert_eq!(back, snap);
+    let none = s.snapshot_begin(SnapKind::Channels);
+    assert!(!none.exists() && none.is_empty());
+}

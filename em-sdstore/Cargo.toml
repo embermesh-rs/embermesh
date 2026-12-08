@@ -1,0 +1,30 @@
+[package]
+name = "em-sdstore"
+description = "T-Deck microSD storage format: encrypted message journal, snapshots, A/B manifest, recovery, backup export and passphrases (no_std + alloc)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# FAT on top of the card (the SD-over-SPI driver comes later, as a BlockDevice). No logging.
+embedded-sdmmc = { version = "0.10", default-features = false }
+# Sealed blocks and the DEK wrap; "zeroize" wipes the copied key when the cipher drops.
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
+# Key derivation from the root key the role hands over (HKDF-Expand only).
+hkdf = { version = "0.13", default-features = false }
+sha2 = { version = "0.11.1", default-features = false, features = ["zeroize"] }
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
+# The RNG trait `SdStore` and `passphrase` take (the rand_core of fw-esp's TlsRng adapter).
+rand_core = { version = "0.10.1", default-features = false }
+
+[dev-dependencies]
+# Builds the FAT32 test images and reads them back as a PC would.
+fatfs = { version = "0.3", default-features = false, features = ["std", "alloc"] }
+# Checks that every backup export line is valid JSON.
+serde_json = "1"
+# Checks the HKDF-Expand output against RFC 5869 by hand.
+hmac = "0.13"
+
+[lints]
+workspace = true
