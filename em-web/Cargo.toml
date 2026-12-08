@@ -19,6 +19,8 @@ js-sys = "=0.3.107"
 em-flashrules = { path = "../em-flashrules" }
 em-backup = { path = "../em-backup" }
 em-maint = { path = "../em-maint" }
+# Opens a T-Deck backup file (age, scrypt passphrase) in the browser.
+em-age = { path = "../em-age" }
 # `ota_image`: the OTA package header check, the one the firmware runs. Builds for wasm32.
 embermesh = { path = "../embermesh" }
 # The manifest signature check, one copy shared with `cargo xtask sign-manifest`.

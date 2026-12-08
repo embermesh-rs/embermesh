@@ -358,9 +358,88 @@ from it:
 - A direct message sent from the T-Deck's screen waits for its ACK like one from the app. When the
   ACK comes back, a connected phone app may get `SEND_CONFIRMED` for a tag it never saw (apps
   ignore an unknown tag). Messages sent from the screen are not shown in the app.
-- The device's message history is kept in RAM only and is lost on reboot. Its unread counts are
-  the device's own: reading on the screen does not mark anything read in the app, and the app
-  draining its offline queue does not clear them.
+- Without a microSD card, the device's message history is kept in RAM only and is lost on reboot.
+  With a card in use, the history is kept in an encrypted journal on the card instead, and its
+  newest 1000 messages come back on the screen after a reboot (see below). Either way its unread
+  counts are the device's own: reading on the screen does not mark anything read in the app, and
+  the app draining its offline queue does not clear them.
+- The Radio section of the screen (the COARSE UI) has a packet log: the last 64 packets the node
+  received, newest first, with their type, sender (the hex key prefix or hash the packet shows
+  in the clear; a matching contact only as a guess beside it, such as `b0 (Bob?)`, because the
+  packet is logged before it is verified and a one-byte hash is shared by many keys), hops, SNR,
+  RSSI and time. It is kept in RAM
+  only, holds no packet contents, and is separate from the repeater's `log` command and the app's
+  `LOG_RX_DATA` pushes, which are unchanged.
+
+### The microSD card
+
+The T-Deck companion keeps an encrypted store on a FAT32 microSD card (`EMBER/` at the card
+root, one folder per node identity), after you allow it once on the device. ZephCore and
+MeshCore do not use the card. What this changes:
+
+- **The message history, contacts and channels go to the card**, encrypted with a key derived
+  from the node's private key (only this node can read them). The internal flash keeps what it
+  always kept (`contacts3`, `channels2`, `prefs.json`), unchanged.
+- **Up to 2 seconds of journal can be lost** on a power cut (records are written in batches of up
+  to 8, after 2 s at most, sooner when the screen is idle). The manifest is committed every 5
+  minutes while messages come in and before every reboot or power-off; records written after the
+  last commit are recovered at the next start.
+- **A rollback counter file, `/sd_ctr`**, is kept on the internal flash (an EmberMesh-only file,
+  like `/find_acl`): for up to 8 cards, the highest store counter this node saw committed on
+  each. A card whose store is older (an old copy put back) is held read-only until you accept it
+  on the device; so is a card whose store index had to be rebuilt (both index files damaged),
+  because its age cannot be checked then. Limits, by design (the file is small and the internal
+  flash is written rarely):
+  - **8 cards.** A ninth card pushes out the one used least recently; a copy of that card put
+    back later is not recognised as older.
+  - **A 10 to 15 minute window.** The file is written at most every 10 minutes, and the store
+    commits every 5 minutes while messages come in, so a copy of the card taken within the last
+    10 to 15 minutes before it is swapped back may not be noticed. A reboot or power-off from
+    the device commits first, but the file itself may still be up to 10 minutes old.
+  - A factory reset removes it with the rest of the volume.
+- **Damaged data is skipped, not fatal.** Data on the card that fails to authenticate (damage,
+  or a change made on a computer) is left out of the history and of backups; the Storage screen
+  says some stored data is damaged, and a backup records each skipped range as a `damaged` line
+  (see [flashing.md](flashing.md#the-t-decks-microsd-card)).
+- **A reboot or power-off from the device writes the latest contacts and channels to the card**
+  (it waits up to 4 seconds for that, less when the list is short), after the waiting messages
+  and a commit. A backup that is running then is stopped and deleted.
+- **Backups** are `BACKUPS/BACKUPnn.AGE` at the card root: age files (passphrase recipient) that
+  hold one JSON Lines export of the node's contacts, channels and messages (and, only when you
+  ask for it, its private key). The device shows the 8-word passphrase once. The time of the
+  newest backup is kept in the card's encrypted manifest, so the Storage screen still shows it
+  after a restart (the manifest format went to version 2 for it and for the message counts;
+  version 1 folders are still read and are rewritten as version 2 at the next commit). **No way
+  back:** firmware built before version 2 cannot read a version 2 manifest. It treats both
+  manifests as damaged and rebuilds the index from the files (the history and snapshots stay,
+  the backup time and the message counts are lost, and the card is held as possibly older until
+  you accept it). See [flashing.md](flashing.md#the-t-decks-microsd-card).
+- The message count on the Storage screen counts messages only, not the delivery and mark-read
+  records the journal also holds.
+- The card's FAT timestamps are fixed at 2000-01-01 (the node has no reliable calendar).
+
+### Keeping extra contacts on the card (opt-in, off by default)
+
+With a microSD card, the T-Deck companion can keep the contacts that do not fit its internal
+table on the card. This is off until you turn it on, from the Storage screen ("Keep extra
+contacts on the card"), or with `set contacts.overflow on` (`get contacts.overflow`; see
+[cli.md](cli.md)). It takes effect at once, with no restart, and is saved as `zc.ovf:1` in
+`prefs.json` (written only while on, so a file with it off is byte-identical to ZephCore's;
+ZephCore ignores the key, and a file without it reads as off).
+
+- **Off:** the node behaves as MeshCore does. The "overwrite oldest" auto-add option is
+  honoured, a full table drops what it overwrites, and nothing is brought back from the card.
+  The card still gets a copy of the contacts for backups. Contacts that only the card holds
+  (from an earlier time with the setting on) are not deleted: they are loaded at boot and
+  written back untouched with every snapshot, so turning the setting on again restores them.
+  If such a contact is heard while the setting is off and the table has room, it is added to
+  the table as any new contact would be.
+- **On:** a full table always makes room for a new contact, whatever "overwrite oldest" says: the
+  least recently heard non-favourite contact moves to the card instead of being lost. A contact
+  that only the card holds returns to the table when its next advert is heard (it is not
+  recalled in any other way), with its stored path and flags.
+
+The internal table, `contacts3` on flash and the phone app's view are unchanged either way.
 
 ## Companion links
 

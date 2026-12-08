@@ -147,8 +147,17 @@ image runs the role on the PSRAM. `VERBOSE=1 cargo xtask build lilygo-tdeck comp
 with every log record and its USB as a console (BLE only for the app); it also shows a test
 picture at boot and logs the display's redraw timings. `cargo xtask build lilygo-tdeck bringup`
 builds the bench-only `lilygo_tdeck_ui_stress` image (feature `ui-stress`: full-screen redraws
-without pause, for the bus contention test); it is never in `build all`, a release or a signed
-image. Flash it with `cargo xtask flash lilygo-tdeck --image fw-esp/out/lilygo_tdeck_ui_stress.elf
+without pause, for the bus contention test; with `sd-bench` it logs every backup passphrase and
+takes `sd dump <n>` and `sd rm <n>` on its console); it is never in `build all`, a release or a
+signed image, and never goes on a node in use; `sd-bench` cannot be built without `ui-stress`
+(a `compile_error!`), and the image warns at boot that it logs passphrases. The verbose and
+bench builds also take `sd status`, `sd use`, `sd accept`, `sd backup`, `sd backup id`,
+`sd delete-backup` and `sd delete-old` on the USB console, the Storage screen's actions. **These
+console commands are for development only:** they act at once, without the confirmations the
+Storage screen asks for, and anyone with the USB cable can use them: `sd backup id` writes a
+backup that holds the node's private key (its passphrase shows on the screen) and `sd delete-old`
+deletes the card folders of other identities. Never leave a verbose image on a node in use. The
+microSD card is described in [flashing.md](flashing.md#the-t-decks-microsd-card). Flash it with `cargo xtask flash lilygo-tdeck --image fw-esp/out/lilygo_tdeck_ui_stress.elf
 --serial <MAC>`.
 
 The `repeater_bridge_rs232` and `repeater_bridge_espnow` images are the repeater with a bridge to a
@@ -384,8 +393,9 @@ The nRF52-only features (`display`, `epd`, `gps`, `env-sensors`, `button-debug`,
 | `fault-test` | Every boot panics until the fault console runs. | never |
 | `dmg-test` | As on nRF (the radio's `dmg-test`). A bench image: `sign` refuses it. | never |
 | `bringup-rak3112` | `bringup_esp` blinks the RAK3112 TX LED. | never |
-| `tdeck-ui` | The T-Deck: SPI2 shared by the radio and the ST7789 display, the on-device UI (em-ui and em-app's UI bridge), the keyboard and trackball; the role on the PSRAM. Not with `ota-ap`, `wifi`, `companion-wifi` or a bridge. | `lilygo_tdeck_companion` (never released) |
-| `ui-stress` | Bench only: the T-Deck UI redraws the whole screen without pause and walks through its screens. Includes `tdeck-ui`, `dev-stats` and `verbose-logs`. | never |
+| `tdeck-ui` | The T-Deck: SPI2 shared by the radio, the ST7789 display and the microSD card, the on-device UI (em-ui and em-app's UI bridge), the keyboard and trackball, the encrypted card store (em-sdstore) and its age backups (em-age); the role on the PSRAM. Not with `ota-ap`, `wifi`, `companion-wifi` or a bridge. | `lilygo_tdeck_companion` (never released) |
+| `ui-stress` | Bench only: the T-Deck UI redraws the whole screen without pause and walks through its screens. Includes `tdeck-ui`, `dev-stats`, `verbose-logs` and `sd-bench`. | never |
+| `sd-bench` | Bench only: the T-Deck card store logs every backup passphrase and can hex-dump or delete a backup from the USB console. | never (part of `ui-stress`) |
 | `radio-test` | Needed by the `radio_test_esp` bin, which also needs `EM_TEST_RADIO` (the test channel, which you supply). | never |
 | `wifi` | The broker uplink: the WiFi station, TCP/IP stack, SNTP, TLS and the PSRAM heap. Implies `ota`, with the upload page on the station. On the repeater and room server the uplink stays off until `uplink.enable on`. | observer, `repeater_uplink`, `room_server_uplink` |
 | `ota` | WiFi OTA updates: the upload page, the signed-package checks and the slot writer. Not for an image by itself. | every image with `ota-ap` or `wifi` |

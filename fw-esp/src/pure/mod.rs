@@ -24,5 +24,9 @@ pub mod panic_mark;
 pub mod partition;
 #[path = "../../../fw-nrf/src/pure/reset.rs"]
 pub mod reset;
+// The T-Deck card store's policy, only in the T-Deck build and the host tests: compiled into the
+// other images, even unused, it changed their code (they stay byte-identical without it).
+#[cfg(any(feature = "tdeck-ui", not(target_os = "none")))]
+pub mod sd_policy;
 pub mod sntp_retry;
 pub mod touch;

@@ -585,8 +585,22 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 868;
 /// ST7789 driver with its boot test picture, and the keyboard and trackball. Raised from 866 to
 /// 1058 KiB for the on-device UI: em-ui (screens, widgets, text layout and its font tables) and
 /// em-app's UI bridge with the companion's UI tap: measured 1054.4 KiB (1,079,680 bytes), about
-/// 191 KiB more.
-const ESP_TDECK_TARGET: u32 = 1058;
+/// 191 KiB more. Raised from 1058 to 1236 KiB for the microSD card store: the SD-over-SPI driver,
+/// embedded-sdmmc, the encrypted journal, snapshots, manifests and recovery (em-sdstore, about
+/// 60 KiB), the storage task with its backup and rollback-counter logic (about 32 KiB), the age
+/// writer with scrypt, XChaCha20-Poly1305, HKDF and HMAC (about 11 KiB), the 2048-word passphrase
+/// list, and the bridge's journal, snapshot and contact-overflow side: measured 1231.6 KiB
+/// (1,261,184 bytes), about 174 KiB more. Raised from 1236 to 1268 KiB for the COARSE UI (the
+/// tile home with its traffic strip and quick reply, the six sections, the Settings pages, the
+/// Radio packet log and the boot splash with its logo bitmaps) and the bridge's 64-packet log,
+/// the companion's packet tap and the card's message recount: measured 1266.0 KiB (1,296,368
+/// bytes), about 34 KiB more. Raised from 1268 to 1280 KiB for the storage review fixes: the
+/// hardened FAT code (range-checked clusters and bounded chain walks in the vendored
+/// embedded-sdmmc, the geometry checks), the stepped history and snapshot reads, the backup export
+/// that skips damaged data with `damaged` lines, the final snapshot at a halt and the rebuilt-card
+/// hold: measured 1274.8 KiB (1,305,392 bytes, with the em-ui work of the same day), about 9 KiB
+/// more.
+const ESP_TDECK_TARGET: u32 = 1280;
 
 use Board::{
     HeltecT1, LilygoTdeck, Rak3112, Rak3401, Rak4631, Techo, Xiao, Xiao54, Xiao54Lr2021,
@@ -1077,6 +1091,39 @@ impl Image {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    /// `sd-bench` (every T-Deck backup passphrase in the log) comes only through `ui-stress`, and
+    /// only on the debug-only T-Deck bench row: never in `build all`, a release or a signed
+    /// image. (fw-esp also refuses to compile `sd-bench` without `ui-stress`.)
+    #[test]
+    fn sd_bench_is_only_in_the_bench_row() {
+        for i in IMAGES {
+            for f in i.features {
+                assert_ne!(
+                    f.name(),
+                    "sd-bench",
+                    "{}: never a feature of its own",
+                    i.bin
+                );
+            }
+            if i.features.contains(&Feature::UiStress) {
+                assert_eq!(
+                    (i.board, i.role),
+                    (Board::LilygoTdeck, Role::Bringup),
+                    "{}",
+                    i.bin
+                );
+                assert!(!i.shipped && !i.release, "{}", i.bin);
+            }
+        }
+        assert_eq!(
+            IMAGES
+                .iter()
+                .filter(|i| i.features.contains(&Feature::UiStress))
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn counts_match_the_shipped_set() {

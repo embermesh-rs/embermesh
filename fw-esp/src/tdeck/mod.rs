@@ -1,23 +1,33 @@
 //! The T-Deck's own hardware (feature `tdeck-ui`): the ST7789 display on the SPI2 it shares with
 //! the radio ([`st7789`], `chip::shared_spi`) running the on-device UI ([`ui_task`]), the keyboard
-//! and trackball ([`input`]), the touch panel ([`touch`]), and the bench builds' test picture with its redraw timings
-//! ([`bench`]).
+//! and trackball ([`input`]), the touch panel ([`touch`]), the microSD card store ([`sd_task`];
+//! [`sd_console`] adds `sd ...` commands to the USB console of the dev and bench builds), and the
+//! bench builds' test picture with its redraw timings ([`bench`]).
 //!
-//! The board module hands the pins over through [`provide_hw`] when it takes them, and [`start`]
-//! takes them back once the boot has waited [`POWER_SETTLE_MS`] after the power rail came up. On a
-//! board that handed nothing over (any other board in a `tdeck-ui` build) [`start`] does nothing.
+//! The board module hands the pins over through [`provide_hw`] when it takes them. The boot calls
+//! [`start_display`] as soon as the shared bus is set up (with the radio's build, before the role
+//! boots), so the boot splash shows early: the display task waits until the power rail has been
+//! up for [`POWER_SETTLE_MS`], puts the SD card into SPI mode ([`wake_card_once`]) and draws the
+//! first frame. [`start`] starts the rest (input, bus statistics, storage) with the radio
+//! service. On a board that handed nothing over (any other board in a `tdeck-ui` build) both do
+//! nothing.
 
 pub mod bench;
 pub mod input;
+#[cfg(any(feature = "verbose-logs", feature = "sd-bench"))]
+pub mod sd_console;
+pub mod sd_task;
 pub mod st7789;
 pub mod touch;
 pub mod ui_task;
 
 use core::cell::RefCell;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use embassy_executor::Spawner;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
 use embassy_time::{Instant, Timer};
 use esp_hal::gpio::{AnyPin, Input, Output};
 use esp_hal::peripherals::I2C0;
@@ -65,9 +75,84 @@ impl core::fmt::Debug for TdeckHw {
     }
 }
 
-/// The hardware from the board module, until [`start`] takes it.
+/// When the UI last had input (ms clock), for the storage task's idle check.
+static LAST_INPUT_MS: AtomicU32 = AtomicU32::new(0);
+
+/// Records an input event at `now_ms` (the UI task).
+pub fn note_input(now_ms: u32) {
+    LAST_INPUT_MS.store(now_ms, Ordering::Relaxed);
+}
+
+/// When the UI last had input (ms clock; 0 before the first).
+pub fn last_input_ms() -> u32 {
+    LAST_INPUT_MS.load(Ordering::Relaxed)
+}
+
+/// The hardware from the board module, until [`start_display`] takes it.
 static HW: Mutex<CriticalSectionRawMutex, RefCell<Option<TdeckHw>>> =
     Mutex::new(RefCell::new(None));
+
+/// The input hardware, from [`start_display`] until [`start`] takes it.
+static INPUT_HW: Mutex<CriticalSectionRawMutex, RefCell<Option<input::InputParts>>> =
+    Mutex::new(RefCell::new(None));
+
+/// The SD card was put into SPI mode (or found absent) once.
+static CARD_WOKEN: AtomicBool = AtomicBool::new(false);
+
+/// Raised by the display task once the first frame (the boot splash) is lit, or once it gave up
+/// on the panel.
+static FIRST_FRAME: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// The longest the boot waits for the first frame (a panel that never answers must not hold the
+/// node back long).
+pub const FIRST_FRAME_WAIT_MS: u64 = 1500;
+
+/// Says the first frame is up (or will never be): the boot goes on.
+pub fn first_frame_done() {
+    FIRST_FRAME.signal(());
+}
+
+/// Waits until the display task has lit the first frame, at most [`FIRST_FRAME_WAIT_MS`]. The
+/// boot calls it before the role boots: the role's boot reads the flash in long stretches
+/// without yielding, and a splash drawn meanwhile would come up strip by strip, slowly. On a
+/// board without a display, and in the bench builds (which show their test picture for tens of
+/// seconds first), it returns at once.
+pub async fn first_frame() {
+    if !DISPLAY_STARTED.load(Ordering::Relaxed)
+        || cfg!(any(feature = "verbose-logs", feature = "ui-stress"))
+    {
+        return;
+    }
+    let t0 = Instant::now();
+    if embassy_time::with_timeout(
+        embassy_time::Duration::from_millis(FIRST_FRAME_WAIT_MS),
+        FIRST_FRAME.wait(),
+    )
+    .await
+    .is_err()
+    {
+        log::warn!("tdeck: no first frame after {FIRST_FRAME_WAIT_MS} ms; booting on");
+    } else {
+        info!(
+            "tdeck: boot waited {} ms for the splash",
+            t0.elapsed().as_millis()
+        );
+    }
+}
+
+/// [`start_display`] spawned the display task.
+static DISPLAY_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Puts the SD card into SPI mode the first time it is called, and does nothing after that.
+/// Whoever uses the shared bus first calls it, after [`power_settled`]: the display task before
+/// its panel init, the boot before the radio service starts. Both run on the thread executor,
+/// and the first caller does it before it puts any other traffic on the bus, so the card never
+/// sees the radio's or the display's traffic while still in SD mode.
+pub fn wake_card_once() {
+    if !CARD_WOKEN.swap(true, Ordering::Relaxed) {
+        crate::chip::shared_spi::sd_wake();
+    }
+}
 
 /// Hands the T-Deck hardware over (the board module's `take`).
 pub fn provide_hw(hw: TdeckHw) {
@@ -81,9 +166,11 @@ pub async fn power_settled() {
     Timer::at(Instant::from_millis(POWER_SETTLE_MS)).await;
 }
 
-/// Starts the UI on the display, the input task and the bus statistics. Call after [`power_settled`] and after the radio service has started. On a board
-/// that provided no hardware, logs and does nothing.
-pub fn start(spawner: Spawner) {
+/// Starts the display task, which shows the boot splash as early as it can (see the module
+/// documentation). Call once the shared bus is set up (the radio's build) and before the role
+/// boots; [`start`] follows with the rest. On a board that provided no hardware, logs and does
+/// nothing.
+pub fn start_display(spawner: Spawner) {
     let Some(hw) = HW.lock(|c| c.borrow_mut().take()) else {
         info!("tdeck: no display or input on this board");
         return;
@@ -115,7 +202,10 @@ pub fn start(spawner: Spawner) {
         backlight,
     };
     match ui_task::ui_task(display) {
-        Ok(t) => spawner.spawn(t),
+        Ok(t) => {
+            spawner.spawn(t);
+            DISPLAY_STARTED.store(true, Ordering::Relaxed);
+        }
         Err(e) => error!("cannot spawn the UI task: {e:?}"),
     }
     let inputs = input::InputParts {
@@ -126,9 +216,23 @@ pub fn start(spawner: Spawner) {
         click,
         touch_int,
     };
+    INPUT_HW.lock(|c| *c.borrow_mut() = Some(inputs));
+}
+
+/// Starts the input task, the storage task and the bus statistics. Call after [`power_settled`]
+/// and [`wake_card_once`], with the radio service. Does nothing when [`start_display`] found no
+/// hardware.
+pub fn start(spawner: Spawner) {
+    let Some(inputs) = INPUT_HW.lock(|c| c.borrow_mut().take()) else {
+        return;
+    };
     input::start(spawner, inputs);
     match crate::chip::shared_spi::bus_stats_task() {
         Ok(t) => spawner.spawn(t),
         Err(e) => error!("cannot spawn the bus stats task: {e:?}"),
+    }
+    match sd_task::sd_task() {
+        Ok(t) => spawner.spawn(t),
+        Err(e) => error!("cannot spawn the storage task: {e:?}"),
     }
 }

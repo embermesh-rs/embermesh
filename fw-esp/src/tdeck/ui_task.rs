@@ -2,19 +2,30 @@
 //! node bridge (`em_app::ui_bridge::UI_BRIDGE`) and its own deadlines, drawn on the ST7789 in DMA
 //! strips.
 //!
+//! The task starts while the node still boots ([`super::start_display`]): it brings the panel up,
+//! draws the first frame (the COARSE UI's boot splash) and only then turns the backlight on, so
+//! no uninitialised panel memory is ever lit. The splash's timer starts at that first frame
+//! ([`Ui::tick`], which reads nothing from the node). The bridge is read ([`Ui::sync`]) only once
+//! the mesh loop's first exchange has built the node status ([`UiBridge::is_ready`]): the
+//! firmware version then appears on the splash.
+//!
 //! Each turn waits for whichever comes first: an input event, a change in the bridge, or the UI's
-//! next deadline (toast end, minute clock, screen timeout). It then feeds the UI and draws the
+//! next deadline (splash end, toast end, minute clock, screen timeout). It then feeds the UI and draws the
 //! dirty rectangles strip by strip: each strip is rendered into the DMA buffer first, with the bus
 //! free, then sent ([`DisplaySpi::write_window`](crate::chip::shared_spi::DisplaySpi::write_window)
 //! holds the bus only for the window commands and the DMA), and the task yields between strips. The backlight follows `Ui::screen_on`; with the screen off
 //! nothing is drawn (the UI repaints everything when it wakes).
+//!
+//! When the backup passphrase page closes, the strip buffer is wiped: its last strip may still
+//! hold the words' pixels. Input times go to [`super::note_input`] (the storage task writes its
+//! journal when the UI is idle).
 //!
 //! The bench builds (`verbose-logs`, `ui-stress`) first show the test picture and log the redraw
 //! timings ([`super::bench`]). With `ui-stress` (bench only, never in an image for use) the loop
 //! redraws the whole screen without pause and walks through the screens on a fixed script, to
 //! load the bus the display shares with the radio.
 
-use em_app::ui_bridge::{UI_BRIDGE, UiHandle};
+use em_app::ui_bridge::{UI_BRIDGE, UiBridge, UiHandle};
 use em_ui::{Canvas, DirtyList, Rect, STRIP_PIXELS, StripPlan, Ui};
 use embassy_time::Instant;
 use esp_hal::dma::DmaTxBuf;
@@ -83,6 +94,16 @@ async fn paint(lcd: &mut St7789, ui: &Ui, mut buf: DmaTxBuf, dirty: &DirtyList) 
     (buf, failed)
 }
 
+/// Reads the node into the UI once the bridge is ready; before that only runs the UI's timers
+/// (the splash must not show the empty node the bridge reports until its first exchange).
+fn sync_or_tick(ui: &mut Ui, node: &mut UiHandle, bridge: &UiBridge, now: u32) {
+    if bridge.is_ready() {
+        ui.sync(node, now);
+    } else {
+        ui.tick(node, now);
+    }
+}
+
 /// Brings the panel up and runs the UI. A panel that does not take its init is logged; the task
 /// then ends with the backlight off, and the radio and BLE carry on.
 #[embassy_executor::task]
@@ -92,13 +113,19 @@ pub async fn ui_task(parts: DisplayParts) {
         dc,
         mut backlight,
     } = parts;
+    // The panel and the card share the rail and the bus: wait for the rail, and put the card
+    // into SPI mode before the panel's first command.
+    super::power_settled().await;
+    super::wake_card_once();
     let mut lcd = St7789::new(DisplaySpi::new(cs, dc));
     if let Err(e) = lcd.init().await {
         error!("display: init failed: {e:?}; no display");
+        super::first_frame_done();
         return;
     }
     let Ok(mut buf) = esp_hal::dma_tx_buffer!(STRIP_BYTES) else {
         error!("display: no DMA strip buffer; no display");
+        super::first_frame_done();
         return;
     };
     if cfg!(any(feature = "verbose-logs", feature = "ui-stress")) {
@@ -106,12 +133,20 @@ pub async fn ui_task(parts: DisplayParts) {
         buf = super::bench::run(&mut lcd, buf).await;
     }
     let mut node: UiHandle = UI_BRIDGE.handle();
+    // A new UI shows the splash; it needs no node data to draw.
     let mut ui = Ui::new();
-    ui.sync(&mut node, now_ms());
     let _ = ui.take_dirty();
     let (strips, failed) = paint(&mut lcd, &ui, buf, &DirtyList::full()).await;
+    // Light only a drawn picture.
     backlight.set_high();
-    info!("ui: started ({failed} strips failed)");
+    // The splash's timer starts now that it can be seen. `tick` reads nothing from the node.
+    ui.tick(&mut node, now_ms());
+    let _ = ui.take_dirty();
+    super::first_frame_done();
+    info!(
+        "ui: splash at {} ms after boot ({failed} strips failed)",
+        Instant::now().as_millis()
+    );
 
     #[cfg(feature = "ui-stress")]
     stress::run(&mut lcd, &mut ui, &mut node, strips, &mut backlight).await;
@@ -137,6 +172,7 @@ mod normal {
         mut strips: DmaTxBuf,
         backlight: &mut Output<'static>,
     ) -> ! {
+        let mut pass_open = false;
         loop {
             // A deadline that passed while the last frame was drawn is due now (the wrapping
             // difference is then "negative").
@@ -155,11 +191,15 @@ mod normal {
             )
             .await
             {
-                Either3::First(ev) => ui.input(ev, node, now_ms()),
-                Either3::Second(()) => ui.sync(node, now_ms()),
+                Either3::First(ev) => {
+                    super::super::note_input(now_ms());
+                    ui.input(ev, node, now_ms());
+                }
+                Either3::Second(()) => sync_or_tick(ui, node, &UI_BRIDGE, now_ms()),
                 Either3::Third(()) => ui.tick(node, now_ms()),
             }
             while let Ok(ev) = INPUT.try_receive() {
+                super::super::note_input(now_ms());
                 ui.input(ev, node, now_ms());
             }
             let dirty = ui.take_dirty();
@@ -177,8 +217,23 @@ mod normal {
             } else {
                 backlight.set_low();
             }
+            // The passphrase page just closed (and the screen behind it was drawn, if on): no
+            // passphrase pixels may stay in the strip buffer.
+            let open = ui.passphrase_open();
+            if pass_open && !open {
+                wipe(&mut strips);
+            }
+            pass_open = open;
         }
     }
+}
+
+/// Overwrites the whole strip buffer with zeros.
+fn wipe(buf: &mut DmaTxBuf) {
+    let b = buf.as_mut_slice();
+    b.fill(0);
+    // The DMA buffer is not read again before the next render: keep the stores.
+    core::hint::black_box(b);
 }
 
 /// The `ui-stress` bench loop: full-screen redraws without pause, and a fixed walk through the
@@ -189,15 +244,69 @@ mod stress {
 
     use super::*;
 
-    /// The walk: how long to stay, then the event that moves on, and where that leads.
-    const SCRIPT: [(u32, InputEvent, &str); 7] = [
-        (10_000, InputEvent::Ball { dx: 1, dy: 0 }, "chats"),
-        (6_000, InputEvent::Click, "chat view (first conversation)"),
-        (8_000, InputEvent::Key(Key::Backspace), "chats"),
-        (2_000, InputEvent::Ball { dx: 1, dy: 0 }, "contacts"),
-        (10_000, InputEvent::Ball { dx: 1, dy: 0 }, "channels"),
-        (10_000, InputEvent::Ball { dx: 1, dy: 0 }, "info"),
-        (10_000, InputEvent::Ball { dx: 1, dy: 0 }, "home"),
+    const LEFT: InputEvent = InputEvent::Ball { dx: -1, dy: 0 };
+    const RIGHT: InputEvent = InputEvent::Ball { dx: 1, dy: 0 };
+    const DOWN: InputEvent = InputEvent::Ball { dx: 0, dy: 1 };
+    const fn key(b: u8) -> InputEvent {
+        InputEvent::Key(Key::Char(b))
+    }
+
+    /// The walk through the COARSE UI: how long to stay, then the event that moves on, and
+    /// where that leads. It opens every tile by its hotkey (C O A R S E) from Home and goes back
+    /// with the trackball, switches the list pills, opens a chat, the packet log and every
+    /// Settings page but Storage (the Storage section is opened from its tile), moves into the
+    /// traffic strip and starts and cancels a quick reply there. It never sends Enter or a click
+    /// where it could send or confirm anything, and it never reveals the PIN. Where a list is
+    /// empty a step does nothing, and the log shows where the walk really is.
+    const SCRIPT: [(u32, InputEvent, &str); 39] = [
+        (8_000, key(b'c'), "chats"),
+        (5_000, key(b'.'), "chats: channels"),
+        (5_000, key(b','), "chats: conversations"),
+        (3_000, InputEvent::Click, "chat view (first conversation)"),
+        (6_000, InputEvent::Key(Key::Backspace), "chats"),
+        (2_000, LEFT, "home"),
+        (3_000, key(b'o'), "contacts"),
+        (5_000, key(b'.'), "contacts: next kind"),
+        (5_000, key(b','), "contacts: all"),
+        (3_000, LEFT, "home"),
+        (3_000, key(b'a'), "apps"),
+        (5_000, LEFT, "home"),
+        (3_000, key(b'r'), "radio"),
+        (5_000, key(b'p'), "radio: packet log"),
+        (8_000, DOWN, "radio: packet log, scrolled"),
+        (4_000, LEFT, "radio"),
+        (2_000, LEFT, "home"),
+        (3_000, key(b's'), "storage"),
+        (8_000, LEFT, "home"),
+        (3_000, key(b'e'), "settings"),
+        (3_000, RIGHT, "settings: device"),
+        (5_000, LEFT, "settings"),
+        (1_000, DOWN, "settings: radio selected"),
+        (1_000, RIGHT, "settings: radio"),
+        (5_000, LEFT, "settings"),
+        (1_000, DOWN, "settings: bluetooth selected"),
+        (1_000, RIGHT, "settings: bluetooth (PIN hidden)"),
+        (5_000, LEFT, "settings"),
+        (1_000, DOWN, "settings: storage selected"),
+        (1_000, DOWN, "settings: keys selected"),
+        (1_000, RIGHT, "settings: keys"),
+        (5_000, LEFT, "settings"),
+        (2_000, LEFT, "home (settings tile)"),
+        (3_000, DOWN, "strip: newest"),
+        (3_000, DOWN, "strip: second"),
+        (3_000, key(b'h'), "strip: quick reply"),
+        (
+            4_000,
+            InputEvent::Key(Key::Backspace),
+            "strip: quick reply erased",
+        ),
+        (
+            2_000,
+            InputEvent::Key(Key::Backspace),
+            "strip (quick reply cancelled)",
+        ),
+        // Back on the tiles, so the next round's hotkeys open sections, not a quick reply.
+        (2_000, InputEvent::Key(Key::Backspace), "home"),
     ];
     /// How often the frame rate is logged.
     const RATE_MS: u32 = 10_000;
@@ -210,21 +319,31 @@ mod stress {
         backlight: &mut Output<'static>,
     ) -> ! {
         info!("ui-stress: full redraws without pause; screen walk starts at home");
+
         let (mut step, mut step_at) = (0usize, now_ms());
         let (mut frames, mut failed, mut rate_at) = (0u32, 0u32, now_ms());
+        let mut pass_open = false;
         loop {
             let now = now_ms();
-            ui.sync(node, now);
+            sync_or_tick(ui, node, &UI_BRIDGE, now);
             while let Ok(ev) = INPUT.try_receive() {
+                super::super::note_input(now);
                 ui.input(ev, node, now);
             }
             let (dwell, ev, next) = SCRIPT[step];
-            if now.wrapping_sub(step_at) >= dwell {
+            // The walk waits through the splash, and while a sheet (a storage dialog, an
+            // advert sheet) or a backup passphrase is up, so its scripted keys never answer one.
+            if ui.splash_open() || ui.sheet_open() || ui.passphrase_open() {
+                step_at = now;
+            } else if now.wrapping_sub(step_at) >= dwell {
                 ui.input(ev, node, now);
                 info!(
-                    "ui-stress: step to {next}: tab {:?}, chat open {}, toast {}, screen on {}",
-                    ui.tab(),
+                    "ui-stress: step to {next}: screen {:?}, focus {:?}, chat open {}, storage {}, quick reply {}, toast {}, screen on {}",
+                    ui.screen(),
+                    ui.home_focus(),
                     ui.open_conversation().is_some(),
+                    ui.storage_open(),
+                    ui.quick_reply_target().is_some(),
                     ui.toast_open(),
                     ui.screen_on()
                 );
@@ -236,6 +355,11 @@ mod stress {
             backlight.set_high();
             let (s, f) = paint(lcd, ui, strips, &DirtyList::full()).await;
             strips = s;
+            let open = ui.passphrase_open();
+            if pass_open && !open {
+                wipe(&mut strips);
+            }
+            pass_open = open;
             frames += 1;
             failed += f;
             let since = now_ms().wrapping_sub(rate_at);

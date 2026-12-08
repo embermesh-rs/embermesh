@@ -231,8 +231,9 @@ A mistake here can brick a board or flash someone else's.
   partition table). Never work around a refusal code (`E_*`): get the right file, or stop and
   report. Do not copy a foreign UF2 to a drive, or write one with `espflash`, `probe-rs` or
   `nrfutil`, by hand. The rules are in the `em-flashrules` crate; see `docs/flashing.md`.
-- Bench features `dev-stats`, `fault-test` and `dmg-test` of `fw-esp` never go into an image you flash
-  to a node the user uses. The same goes for `dmg-test` on nRF52840: only
+- Bench features `dev-stats`, `fault-test`, `dmg-test` and `sd-bench` of `fw-esp` never go into an
+  image you flash to a node the user uses (`sd-bench` logs every T-Deck backup passphrase; it
+  compiles only together with `ui-stress`). The same goes for `dmg-test` on nRF52840: only
   `cargo xtask build <board> companion --dmg-test` builds it (a `-dmg-test` image, never in
   `build all`), for the bench. The experimental `crypto-v2` companion is kept out the same way:
   only `cargo xtask build <board> companion --crypto-v2` builds it (a `-cryptov2` image, nRF52840

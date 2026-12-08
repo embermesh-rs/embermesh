@@ -7,10 +7,10 @@
 //! | function | GPIO |
 //! |---|---|
 //! | peripheral power (keyboard, trackball, I2C, SPI2 devices) | 10, active high |
-//! | SPI2 (radio 8 MHz, display 40 MHz) | SCK 40, MOSI 41, MISO 38 (pulled up) |
+//! | SPI2 (radio 8 MHz, display 40 MHz, SD card 20 MHz) | SCK 40, MOSI 41, MISO 38 (pulled up) |
 //! | LoRa NSS / NRESET / BUSY / DIO1 | 9 / 17 / 13 / 45 (no RXEN: DIO2 drives the RF switch) |
 //! | display CS / DC / backlight | 12 / 11 / 42 (no reset line: SWRESET) |
-//! | SD card CS | 39, parked high (the card is not used) |
+//! | SD card CS | 39, driven high from the start (`chip::shared_spi::SdSpi`) |
 //! | keyboard (ESP32-C3, I2C 0x55) | I2C0: SDA 18, SCL 8 |
 //! | trackball up / down / left / right / click | 3 / 15 / 1 / 2 / 0 (active low) |
 //! | touch INT | 16, an input for the GT911 driver (`tdeck::touch`; polled, INT only logged) |
@@ -19,7 +19,8 @@
 //! The power rail, the SD card's and the display's chip selects are driven before anything else
 //! and their drivers kept; the radio's NSS goes high when the shared bus is set up, before any
 //! traffic on it. The radio, the display and the keyboard are used only 600 ms later
-//! (`tdeck::POWER_SETTLE_MS`).
+//! (`tdeck::POWER_SETTLE_MS`); in the SD test build the SD card is put into SPI mode then,
+//! before the radio's first command (`chip::shared_spi::sd_wake`).
 //! No deep-sleep wake source (the trackball click is GPIO0, a strapping pin): a power-off sleeps
 //! until reset, with the peripheral rail and the backlight off.
 
@@ -28,8 +29,8 @@ use embermesh::ext::battery_curve::OCV_GENERIC;
 use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig};
 use heapless::Vec;
 
-use crate::board::{BoardDef, BoardParts, BoardSpec, Leds, LoraPins, park, set_leds_active_high};
-use crate::chip::{ChipParts, chip_parts};
+use crate::board::{BoardDef, BoardParts, BoardSpec, Leds, LoraPins, set_leds_active_high};
+use crate::chip::{ChipParts, chip_parts, shared_spi};
 use crate::pure::partition::{LILYGO_TDECK_BONDS, LILYGO_TDECK_LFS, LILYGO_TDECK_OTA};
 use crate::tdeck::{self, TdeckHw};
 
@@ -81,8 +82,10 @@ impl BoardDef for LilygoTdeck {
         // Power first, then every chip select on SPI2 high and MISO pulled up, so no device
         // drives the shared lines while the rail comes up.
         let power = Output::new(p.GPIO10, Level::High, OutputConfig::default());
-        let mut parked = Vec::new();
-        park(&mut parked, p.GPIO39.into(), Level::High);
+        let parked = Vec::new();
+        // The SD card's chip select: driven high from here; the shared bus keeps the driver for
+        // the card's user (`shared_spi::SdSpi`).
+        shared_spi::provide_sd_cs(Output::new(p.GPIO39, Level::High, OutputConfig::default()));
         // The display's chip select: driven high from here for the whole run (the display task
         // takes the driver over). The radio's NSS and the MISO pull-up are set where the shared
         // bus is set up (`chip::shared_spi::init`, at the radio's build), before any SPI traffic.

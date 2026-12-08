@@ -1,9 +1,11 @@
-//! SPI2 shared between the SX1262 and the T-Deck's ST7789 display (feature `tdeck-ui`).
+//! SPI2 shared between the SX1262, the T-Deck's ST7789 display and its microSD card (feature
+//! `tdeck-ui`).
 //!
 //! One blocking-mode [`SpiDma`] sits in an async mutex. The radio talks to it through
 //! [`RadioSpi`] (an `embedded_hal_async` `SpiDevice` at 8 MHz, from the radio's interrupt
-//! executor) and the display through [`DisplaySpi`] (40 MHz, from the thread executor). Each user
-//! owns its chip select; the bus clock is switched when the other user had the bus last.
+//! executor), the display through [`DisplaySpi`] (40 MHz, from the thread executor) and the SD
+//! card through [`SdSpi`] (400 kHz while the card starts, then 20 MHz, from the thread executor).
+//! Each user owns its chip select; the bus clock is switched when another user had the bus last.
 //!
 //! The radio has priority. It raises [`RADIO_WANTS_BUS`] before it waits for the lock, and the
 //! display does not take the lock while the flag is up. The display holds the lock for one strip
@@ -16,14 +18,26 @@
 //! drivers are bound to the context that creates them, and the radio service is built on the
 //! thread executor and then moved to the radio's interrupt executor.
 //!
+//! The SD card takes the lock the way the display does (not while the radio wants it), but
+//! blocking: [`SdSpi::session`] spins on the lock, so it can run from code that cannot await (a
+//! FAT layer's block device). One session is one command, or one command and one 512-byte block.
+//! While the card programs a written block it is polled in short sessions with the bus released
+//! in between ([`SdSpi::wait_ready`]), so the radio can use the bus during the card's write time.
+//!
+//! The boot puts the card into SPI mode with [`sd_wake`] before any other traffic on the bus: a
+//! card still in SD mode could answer the radio's or the display's traffic on its data line. The
+//! storage task (`tdeck::sd_task`) then runs em-sdstore's card driver through [`SdPort`].
+//!
 //! [`bus_stats_task`] logs the longest lock hold of each user and the radio's longest wait for
 //! the bus every 60 s at INFO.
 
+use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::mutex::Mutex;
-use embassy_time::{Instant, Timer};
+use embassy_sync::mutex::{Mutex, MutexGuard};
+use embassy_time::{Duration, Instant, Timer};
 use embedded_hal::spi::SpiBus;
 use embedded_hal_async::spi::{ErrorType, Operation, SpiDevice};
 use esp_hal::Blocking;
@@ -38,6 +52,11 @@ use log::{error, info};
 pub const RADIO_MHZ: u32 = 8;
 /// The display's SPI clock.
 pub const DISPLAY_MHZ: u32 = 40;
+/// The SD card's clock while it starts (the SD specification allows at most 400 kHz until the
+/// card has left its idle state).
+pub const SD_INIT_KHZ: u32 = 400;
+/// The SD card's clock once it has started (a default-speed card takes up to 25 MHz).
+pub const SD_MHZ: u32 = 20;
 /// Pixels in one display strip: 6 full-width rows of the 320-pixel landscape panel. Half of
 /// em-ui's 3840: one strip's DMA is about 0.8 ms at 40 MHz, which keeps the display's hold of
 /// the bus (window commands plus DMA, plus whatever interrupts it) near 2 ms.
@@ -57,6 +76,22 @@ pub static RADIO_WANTS_BUS: AtomicBool = AtomicBool::new(false);
 enum Owner {
     Radio,
     Display,
+    /// The SD card at [`SD_INIT_KHZ`].
+    SdInit,
+    /// The SD card at [`SD_MHZ`].
+    Sd,
+}
+
+impl Owner {
+    fn config(self) -> SpiConfig {
+        let rate = match self {
+            Owner::Radio => Rate::from_mhz(RADIO_MHZ),
+            Owner::Display => Rate::from_mhz(DISPLAY_MHZ),
+            Owner::SdInit => Rate::from_khz(SD_INIT_KHZ),
+            Owner::Sd => Rate::from_mhz(SD_MHZ),
+        };
+        SpiConfig::default().with_frequency(rate)
+    }
 }
 
 /// The bus: the DMA driver (out of its slot only while a display strip is in flight) and the
@@ -80,6 +115,15 @@ static RADIO_WAIT_US: Stat = Stat::new();
 /// Display hold parts: lock to DMA start (clock switch, CASET/RASET/RAMWR), and the DMA itself.
 static DISPLAY_HEAD_US: Stat = Stat::new();
 static DISPLAY_DMA_US: Stat = Stat::new();
+/// Longest SD lock hold (one session), microseconds.
+static SD_HOLD_US: Stat = Stat::new();
+/// Longest time the SD card took to program a written block, microseconds (with the bus released
+/// between polls).
+static SD_BUSY_US: Stat = Stat::new();
+/// SD sessions since boot, and those that held the lock longer than 1 ms and 2 ms.
+static SD_SESSIONS: AtomicU32 = AtomicU32::new(0);
+static SD_OVER_1MS: AtomicU32 = AtomicU32::new(0);
+static SD_OVER_2MS: AtomicU32 = AtomicU32::new(0);
 
 /// A maximum over the current stats window and over the whole run.
 struct Stat {
@@ -108,10 +152,6 @@ impl Stat {
             self.run.load(Ordering::Relaxed),
         )
     }
-}
-
-fn config(mhz: u32) -> SpiConfig {
-    SpiConfig::default().with_frequency(Rate::from_mhz(mhz))
 }
 
 /// Why the shared bus could not be set up.
@@ -143,7 +183,7 @@ pub fn init(
     // The pull-up stays: the input signal handed to the SPI is frozen, so the SPI does not
     // reconfigure the pad, and the driver that set it is kept in the bus state.
     let miso = Input::new(miso, InputConfig::default().with_pull(Pull::Up));
-    let bus = Spi::new(spi, config(RADIO_MHZ))
+    let bus = Spi::new(spi, Owner::Radio.config())
         .map_err(|_| InitError::Config)?
         .with_sck(sck)
         .with_mosi(mosi)
@@ -174,12 +214,8 @@ fn claim(
         return Err(esp_hal::spi::Error::Unsupported);
     };
     if bus.owner != owner {
-        let mhz = match owner {
-            Owner::Radio => RADIO_MHZ,
-            Owner::Display => DISPLAY_MHZ,
-        };
-        // Both clocks are valid SPI2 configurations; a refusal would leave the old clock.
-        if spi.apply_config(&config(mhz)).is_err() {
+        // Every clock is a valid SPI2 configuration; a refusal would leave the old clock.
+        if spi.apply_config(&owner.config()).is_err() {
             return Err(esp_hal::spi::Error::Unsupported);
         }
         bus.owner = owner;
@@ -459,11 +495,482 @@ impl DisplaySpi {
     }
 }
 
+// --- the SD card -------------------------------------------------------------------------------
+
+/// The SD card's clock for one session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SdSpeed {
+    /// [`SD_INIT_KHZ`], until the card has left its idle state.
+    Init400k,
+    /// [`SD_MHZ`].
+    Fast20M,
+}
+
+impl SdSpeed {
+    const fn owner(self) -> Owner {
+        match self {
+            SdSpeed::Init400k => Owner::SdInit,
+            SdSpeed::Fast20M => Owner::Sd,
+        }
+    }
+}
+
+/// Why an SD session could not run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkError {
+    /// The shared bus was never set up ([`init`] failed or did not run).
+    NoBus,
+    /// The bus stayed taken for [`SD_LOCK_TIMEOUT_MS`].
+    Busy,
+    /// The SPI driver refused a transfer.
+    Spi(esp_hal::spi::Error),
+}
+
+impl From<esp_hal::spi::Error> for LinkError {
+    fn from(e: esp_hal::spi::Error) -> Self {
+        LinkError::Spi(e)
+    }
+}
+
+impl core::fmt::Display for LinkError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            LinkError::NoBus => f.write_str("the shared SPI bus is not set up"),
+            LinkError::Busy => f.write_str("the shared SPI bus stayed taken"),
+            LinkError::Spi(e) => write!(f, "SPI transfer failed: {e:?}"),
+        }
+    }
+}
+
+impl core::error::Error for LinkError {}
+
+/// How long [`SdSpi::session`] waits for the bus before it gives up. The radio and the display
+/// hold it for a few milliseconds at most, so this is only reached when something is stuck.
+pub const SD_LOCK_TIMEOUT_MS: u64 = 50;
+
+/// The SD card's chip select until [`SdSpi::take`] (driven high from the board's start).
+static SD_CS: BlockingMutex<CriticalSectionRawMutex, Cell<Option<Output<'static>>>> =
+    BlockingMutex::new(Cell::new(None));
+
+/// Hands the SD card's chip select over (the board module's `take`). `cs` must already be driven
+/// high.
+pub fn provide_sd_cs(cs: Output<'static>) {
+    SD_CS.lock(|c| c.set(Some(cs)));
+}
+
+/// Takes the bus lock for the SD card, blocking: waits while the radio wants the bus, then spins
+/// on the lock. Called from the thread executor only, where the display never holds the lock
+/// across a yield; the radio's executor preempts the spin.
+fn sd_lock() -> Result<MutexGuard<'static, CriticalSectionRawMutex, Option<Bus>>, LinkError> {
+    let deadline = Instant::now() + Duration::from_millis(SD_LOCK_TIMEOUT_MS);
+    loop {
+        if !RADIO_WANTS_BUS.load(Ordering::Acquire)
+            && let Ok(guard) = BUS.try_lock()
+        {
+            // The radio may have raised the flag between the check and the lock: let it go first.
+            if !RADIO_WANTS_BUS.load(Ordering::Acquire) {
+                return Ok(guard);
+            }
+            drop(guard);
+        }
+        if Instant::now() >= deadline {
+            return Err(LinkError::Busy);
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// The SD card's transfers inside one [`SdSpi::session`], with the card selected.
+pub struct SdIo<'a> {
+    spi: &'a mut SpiDma<'static, Blocking>,
+}
+
+impl core::fmt::Debug for SdIo<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SdIo").finish_non_exhaustive()
+    }
+}
+
+impl SdIo<'_> {
+    /// Sends `bytes`; what the card sends back is dropped.
+    ///
+    /// # Errors
+    ///
+    /// The SPI driver's error.
+    pub fn write(&mut self, bytes: &[u8]) -> Result<(), LinkError> {
+        SpiBus::write(self.spi, bytes)?;
+        Ok(())
+    }
+
+    /// Reads `buf.len()` bytes while sending 0xFF (the card needs its data-in line high while it
+    /// answers).
+    ///
+    /// # Errors
+    ///
+    /// The SPI driver's error.
+    pub fn read(&mut self, buf: &mut [u8]) -> Result<(), LinkError> {
+        buf.fill(0xFF);
+        SpiBus::transfer_in_place(self.spi, buf)?;
+        Ok(())
+    }
+
+    /// Reads one byte while sending 0xFF.
+    ///
+    /// # Errors
+    ///
+    /// The SPI driver's error.
+    pub fn byte(&mut self) -> Result<u8, LinkError> {
+        let mut b = [0xFF];
+        SpiBus::transfer_in_place(self.spi, &mut b)?;
+        Ok(b[0])
+    }
+}
+
+/// 0xFF bytes for the clocks sent with every chip select high.
+const IDLE: [u8; 16] = [0xFF; 16];
+
+/// The SD card's side of the shared bus: its chip select. All of it is blocking (see the module
+/// documentation); use it from the thread executor only.
+pub struct SdSpi {
+    cs: Output<'static>,
+}
+
+impl core::fmt::Debug for SdSpi {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SdSpi").finish_non_exhaustive()
+    }
+}
+
+impl SdSpi {
+    /// Takes the SD card's chip select from the board. `None` on a board that has no card slot,
+    /// or once it has been taken.
+    pub fn take() -> Option<Self> {
+        SD_CS.lock(Cell::take).map(|cs| Self { cs })
+    }
+
+    /// Gives the chip select back (still driven high), for a later [`SdSpi::take`].
+    pub fn give_back(self) {
+        provide_sd_cs(self.cs);
+    }
+
+    /// Runs `f` with the card selected at `speed`: takes the bus (not while the radio wants it),
+    /// switches the clock, drives the chip select low, runs `f`, drives it high, sends one more
+    /// byte of clocks so the card lets go of its data-out line, and releases the bus. Keep `f` to
+    /// one command, or one command and one 512-byte block: the radio waits for the whole session.
+    ///
+    /// # Errors
+    ///
+    /// [`LinkError`] when the bus could not be had (converted into `E`), or `f`'s error.
+    pub fn session<R, E: From<LinkError>>(
+        &mut self,
+        speed: SdSpeed,
+        f: impl FnOnce(&mut SdIo<'_>) -> Result<R, E>,
+    ) -> Result<R, E> {
+        let mut guard = sd_lock()?;
+        let start = Instant::now();
+        let result = match guard.as_mut() {
+            None => Err(LinkError::NoBus.into()),
+            Some(bus) => match claim(bus, speed.owner()) {
+                Err(e) => Err(LinkError::from(e).into()),
+                Ok(spi) => {
+                    self.cs.set_low();
+                    let result = {
+                        let _cs = CsGuard(&mut self.cs);
+                        f(&mut SdIo { spi: &mut *spi })
+                    };
+                    // With the chip select high again: the card frees its data-out line on the
+                    // next clock edge, before the radio reads its own answers on that line.
+                    match (SpiBus::write(spi, &IDLE[..1]), result) {
+                        (Ok(()), result) | (Err(_), result @ Err(_)) => result,
+                        (Err(e), Ok(_)) => Err(LinkError::from(e).into()),
+                    }
+                }
+            },
+        };
+        drop(guard);
+        record_sd_hold(start.elapsed().as_micros());
+        result
+    }
+
+    /// Sends `bytes` bytes of 0xFF at `speed` with every chip select on the bus high (the card's
+    /// power-up clocks: at least 74 clocks before its first command).
+    ///
+    /// # Errors
+    ///
+    /// [`LinkError`].
+    pub fn idle_clocks(&mut self, speed: SdSpeed, bytes: usize) -> Result<(), LinkError> {
+        let mut guard = sd_lock()?;
+        let start = Instant::now();
+        let result = match guard.as_mut() {
+            None => Err(LinkError::NoBus),
+            Some(bus) => claim(bus, speed.owner())
+                .map_err(LinkError::from)
+                .and_then(|spi| {
+                    let mut left = bytes;
+                    while left > 0 {
+                        let n = left.min(IDLE.len());
+                        SpiBus::write(spi, &IDLE[..n])?;
+                        left -= n;
+                    }
+                    Ok(())
+                }),
+        };
+        drop(guard);
+        record_sd_hold(start.elapsed().as_micros());
+        result
+    }
+
+    /// Busy-waits `us` microseconds without the bus (the radio runs meanwhile; the thread
+    /// executor does not).
+    pub fn delay_us(&mut self, us: u32) {
+        esp_hal::delay::Delay::new().delay_micros(us);
+    }
+
+    /// Waits until the card has finished programming a written block: polls its data-out line in
+    /// short sessions (high = ready), with the bus released for `poll_us` between them, for at
+    /// most `timeout_ms`. Records the wait in the bus statistics. Returns whether the card got
+    /// ready in time.
+    ///
+    /// # Errors
+    ///
+    /// [`LinkError`].
+    pub fn wait_ready(&mut self, poll_us: u32, timeout_ms: u64) -> Result<bool, LinkError> {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(timeout_ms);
+        let ready = loop {
+            // The first byte after the chip select goes low may still show the line floating
+            // up; the card drives it low again within a byte while it is busy.
+            let ready = self.session(SdSpeed::Fast20M, |io| {
+                let mut b = [0xFF; 2];
+                io.read(&mut b)?;
+                Ok::<_, LinkError>(b[1] == 0xFF)
+            })?;
+            if ready {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            self.delay_us(poll_us);
+        };
+        SD_BUSY_US.record(start.elapsed().as_micros());
+        Ok(ready)
+    }
+}
+
+/// The card's side of the bus for em-sdstore's driver ([`em_sdstore::SdCard`]): a handle that
+/// borrows the card's chip select from the bus state for each session and puts it back after, so
+/// a dropped driver (a store that failed to open, a card that was lost) loses nothing and the
+/// next [`SdPort`] works again. Blocking, thread executor only (see the module documentation).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SdPort;
+
+impl SdPort {
+    /// Runs `f` with the chip select borrowed as an [`SdSpi`].
+    fn with_spi<R>(f: impl FnOnce(&mut SdSpi) -> R) -> Result<R, em_sdstore::LinkError> {
+        let mut spi = SdSpi::take().ok_or(em_sdstore::LinkError::NoBus)?;
+        let r = f(&mut spi);
+        spi.give_back();
+        Ok(r)
+    }
+}
+
+impl From<em_sdstore::Speed> for SdSpeed {
+    fn from(s: em_sdstore::Speed) -> Self {
+        match s {
+            em_sdstore::Speed::Init400k => SdSpeed::Init400k,
+            em_sdstore::Speed::Fast20M => SdSpeed::Fast20M,
+        }
+    }
+}
+
+impl From<LinkError> for em_sdstore::LinkError {
+    fn from(e: LinkError) -> Self {
+        match e {
+            LinkError::NoBus => em_sdstore::LinkError::NoBus,
+            LinkError::Busy => em_sdstore::LinkError::Busy,
+            LinkError::Spi(_) => em_sdstore::LinkError::Transfer,
+        }
+    }
+}
+
+/// A monotonic microsecond clock (the time driver's).
+fn now_us() -> u64 {
+    Instant::now().as_micros()
+}
+
+impl em_sdstore::SdIo for SdIo<'_> {
+    fn write(&mut self, bytes: &[u8]) -> Result<(), em_sdstore::LinkError> {
+        SdIo::write(self, bytes).map_err(Into::into)
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> Result<(), em_sdstore::LinkError> {
+        SdIo::read(self, buf).map_err(Into::into)
+    }
+
+    fn now_us(&self) -> u64 {
+        now_us()
+    }
+}
+
+impl em_sdstore::SdLink for SdPort {
+    fn session<R>(
+        &mut self,
+        speed: em_sdstore::Speed,
+        f: &mut dyn FnMut(&mut dyn em_sdstore::SdIo) -> R,
+    ) -> Result<R, em_sdstore::LinkError> {
+        Self::with_spi(|spi| spi.session(speed.into(), |io| Ok::<_, LinkError>(f(io))))?
+            .map_err(Into::into)
+    }
+
+    fn idle_clocks(
+        &mut self,
+        speed: em_sdstore::Speed,
+        bytes: usize,
+    ) -> Result<(), em_sdstore::LinkError> {
+        Self::with_spi(|spi| spi.idle_clocks(speed.into(), bytes))?.map_err(Into::into)
+    }
+
+    fn delay_us(&mut self, us: u32) {
+        esp_hal::delay::Delay::new().delay_micros(us);
+    }
+
+    fn now_us(&self) -> u64 {
+        now_us()
+    }
+
+    fn wait_ready(&mut self, poll_us: u32, timeout_ms: u32) -> Result<bool, em_sdstore::LinkError> {
+        Self::with_spi(|spi| spi.wait_ready(poll_us, u64::from(timeout_ms)))?.map_err(Into::into)
+    }
+}
+
+fn record_sd_hold(us: u64) {
+    SD_HOLD_US.record(us);
+    SD_SESSIONS.fetch_add(1, Ordering::Relaxed);
+    if us > 1000 {
+        SD_OVER_1MS.fetch_add(1, Ordering::Relaxed);
+    }
+    if us > 2000 {
+        SD_OVER_2MS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// CMD0 (GO_IDLE_STATE) with its CRC, preceded by one byte of clocks.
+const CMD0: [u8; 7] = [0xFF, 0x40, 0, 0, 0, 0, 0x95];
+/// R1 "in idle state".
+const R1_IDLE: u8 = 0x01;
+/// CMD0 tries before [`sd_wake`] gives up.
+const WAKE_TRIES: u32 = 3;
+
+/// [`sd_wake`]'s bus traffic: the power-up clocks with the card deselected, then CMD0 until the
+/// card answers "idle". Returns the last R1 (0xFF: no answer).
+fn wake_card(bus: &mut Bus, cs: &mut Output<'static>) -> u8 {
+    let Ok(spi) = claim(bus, Owner::SdInit) else {
+        return 0xFF;
+    };
+    if SpiBus::write(spi, &IDLE[..10]).is_err() {
+        return 0xFF;
+    }
+    let mut r1 = 0xFF;
+    for _ in 0..WAKE_TRIES {
+        cs.set_low();
+        r1 = cmd0(spi);
+        cs.set_high();
+        // One byte of clocks with the card deselected, so it lets go of its data-out line.
+        let _ = SpiBus::write(spi, &IDLE[..1]);
+        if r1 == R1_IDLE {
+            break;
+        }
+    }
+    r1
+}
+
+/// Sends CMD0 and returns its R1, which comes within 8 bytes after it (0xFF: none). One
+/// transfer: the command, then 8 bytes of 0xFF during which the card answers.
+fn cmd0(spi: &mut SpiDma<'static, Blocking>) -> u8 {
+    let mut buf = [0xFF; CMD0.len() + 8];
+    buf[..CMD0.len()].copy_from_slice(&CMD0);
+    if SpiBus::transfer_in_place(spi, &mut buf).is_err() {
+        return 0xFF;
+    }
+    buf[CMD0.len()..]
+        .iter()
+        .copied()
+        .find(|b| b & 0x80 == 0)
+        .unwrap_or(0xFF)
+}
+
+/// Puts the SD card into SPI mode, so that it ignores the radio's and the display's traffic:
+/// 80 clocks at 400 kHz with every chip select high, then CMD0 until the card answers "idle"
+/// (three tries, a few milliseconds in all). Call once the peripheral rail has settled and before
+/// anything else uses the bus (before the radio's executor starts). The card is started fully
+/// later, by its own user. Without a card it costs about 2 ms and logs that nothing answered.
+/// Returns whether a card answered "idle".
+///
+/// It runs before any other bus user, so it uses the bus directly rather than through
+/// [`SdSpi::session`] (which keeps the session code out of images that only wake the card).
+pub fn sd_wake() -> bool {
+    // No chip select: a board without a card slot.
+    let Some(mut cs) = SD_CS.lock(Cell::take) else {
+        return false;
+    };
+    // 0xFF: nothing drove the data line (no card), or the bus was not there.
+    let r1 = match BUS.try_lock() {
+        Ok(mut guard) => guard.as_mut().map_or(0xFF, |bus| wake_card(bus, &mut cs)),
+        Err(_) => 0xFF,
+    };
+    provide_sd_cs(cs);
+    let idle = r1 == R1_IDLE;
+    if idle {
+        info!("sd: card in SPI mode");
+    } else {
+        info!("sd: no card answered");
+    }
+    idle
+}
+
+/// The bus figures since boot, for a bench report: maxima in microseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BusPeaks {
+    /// Longest display lock hold.
+    pub display_hold_us: u32,
+    /// Longest radio lock hold.
+    pub radio_hold_us: u32,
+    /// Longest radio wait for the lock.
+    pub radio_wait_us: u32,
+    /// Longest SD lock hold (one session).
+    pub sd_hold_us: u32,
+    /// Longest SD write-busy time (bus released between polls).
+    pub sd_busy_us: u32,
+    /// SD sessions, and those over 1 ms and 2 ms.
+    pub sd_sessions: u32,
+    /// SD sessions that held the bus longer than 1 ms.
+    pub sd_over_1ms: u32,
+    /// SD sessions that held the bus longer than 2 ms.
+    pub sd_over_2ms: u32,
+}
+
+/// The bus figures since boot.
+pub fn bus_peaks() -> BusPeaks {
+    BusPeaks {
+        display_hold_us: DISPLAY_HOLD_US.run.load(Ordering::Relaxed),
+        radio_hold_us: RADIO_HOLD_US.run.load(Ordering::Relaxed),
+        radio_wait_us: RADIO_WAIT_US.run.load(Ordering::Relaxed),
+        sd_hold_us: SD_HOLD_US.run.load(Ordering::Relaxed),
+        sd_busy_us: SD_BUSY_US.run.load(Ordering::Relaxed),
+        sd_sessions: SD_SESSIONS.load(Ordering::Relaxed),
+        sd_over_1ms: SD_OVER_1MS.load(Ordering::Relaxed),
+        sd_over_2ms: SD_OVER_2MS.load(Ordering::Relaxed),
+    }
+}
+
 /// How often [`bus_stats_task`] logs.
 const STATS_PERIOD_S: u64 = 60;
 
 /// Logs the bus figures every 60 s at INFO: the longest display and radio lock holds and the
-/// radio's longest wait for the lock, over the last period and since boot, in microseconds.
+/// radio's longest wait for the lock, over the last period and since boot, in microseconds; the
+/// SD card's longest hold and write-busy time and how many SD sessions held the bus over 1 and
+/// 2 ms.
 #[embassy_executor::task]
 pub async fn bus_stats_task() -> ! {
     loop {
@@ -477,6 +984,14 @@ pub async fn bus_stats_task() -> ! {
             "spi2: max us last {STATS_PERIOD_S} s / since boot: display hold {dh}/{dh_run}, radio hold {rh}/{rh_run}, radio wait {rw}/{rw_run}"
         );
         info!("spi2: display hold parts, max us last period: header {head}, dma {dma}");
+        let (sh, sh_run) = SD_HOLD_US.take();
+        let (sb, sb_run) = SD_BUSY_US.take();
+        info!(
+            "spi2: sd hold {sh}/{sh_run}, sd write busy {sb}/{sb_run}; sd sessions since boot {}, over 1 ms {}, over 2 ms {}",
+            SD_SESSIONS.load(Ordering::Relaxed),
+            SD_OVER_1MS.load(Ordering::Relaxed),
+            SD_OVER_2MS.load(Ordering::Relaxed)
+        );
     }
 }
 

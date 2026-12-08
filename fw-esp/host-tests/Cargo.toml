@@ -22,7 +22,7 @@ zeroize = { version = "1.9", default-features = false }
 unsafe_op_in_unsafe_fn = "deny"
 # The fw-esp features the shared modules test with `cfg` (never set here).
 unexpected_cfgs = { level = "warn", check-cfg = [
-    'cfg(feature, values("coex-spike-sta-ota", "companion-wifi", "ota-erase-ahead", "ota-ap", "wifi-link-stats", "wifi-station"))',
+    'cfg(feature, values("coex-spike-sta-ota", "companion-wifi", "ota-erase-ahead", "ota-ap", "tdeck-ui", "wifi-link-stats", "wifi-station"))',
 ] }
 missing_docs = "warn"
 

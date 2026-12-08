@@ -645,6 +645,54 @@ the descriptor of the app the bootloader starts (the slot `otadata` selects, or 
   carries the T-Deck's name (`LilyGo T-Deck`, in every T-Deck image), else it is a RAK3112. A node
   with a foreign image is read as the board you name.
 
+#### The T-Deck's microSD card
+
+The T-Deck companion keeps its message history, contacts and channels on a microSD card, if one
+is in the slot and you allow it.
+
+- **FAT32 only** (FAT16 also works). exFAT, the format of most cards over 32 GB, is not read: the
+  device says the card is not FAT32. Format such a card as FAT32 on a computer (on Windows over
+  32 GB this needs a FAT32 tool). The device never formats a card.
+- **Put the card in with the power off.** The card is looked for at boot (and every 10 s while
+  the slot is empty); a card that stops answering is looked for every 2 s.
+- **First use:** the device asks once ("Use this card?"). Only then does it create `EMBER/` (a
+  `README.TXT` and one folder per node identity). It never touches other files on the card,
+  except `BACKUPS/` at the root.
+- **Key loss:** the folder is encrypted with a key that comes from the node's private key. If the
+  node is reset (`erase`, `--erase-data`) or gets another identity, the folder can never be read
+  again, by anyone. Make backups. A folder from another identity is left alone; the Storage screen
+  offers to delete such folders.
+- **Card almost full:** the device warns at 80% full and deletes its oldest message history (in
+  1 MiB pieces) at 90%.
+
+**Backups.** Storage screen, "Back up now" (the node key is included only if you switch "Include
+node key" on). The device shows an 8-word passphrase once and asks for words 3 and 7; it is not
+stored anywhere, so write it down. The backup is `BACKUPS/BACKUPnn.AGE` at the card root, an
+[age](https://age-encryption.org) file. On a computer, with the card in a reader:
+
+```sh
+age -d -o backup.jsonl BACKUP01.AGE     # or: rage -d -o backup.jsonl BACKUP01.AGE
+```
+
+Both ask for the passphrase (the words joined with `-`, as shown). `backup.jsonl` has one JSON
+object per line: `meta` (node name, public key, firmware), `identity` (only if you included the
+node key: its 64-byte private key in hex, the value `set prv.key` takes), then every `contact`,
+`channel` (with its secret), `message`, `delivery` and `read` line. A backup with the node key
+or with channels holds secrets: keep the decrypted file private.
+
+Data on the card that fails to authenticate (damaged, or changed on a computer) does not stop a
+backup. It is left out, and a `damaged` line says what was skipped, where it would have been:
+
+```json
+{"type":"damaged","what":"contacts","from":3,"to":4}
+{"type":"damaged","what":"messages","segment":7,"from":120,"to":122}
+```
+
+`what` is `contacts`, `channels` or `messages`. For contacts and channels, `from` and `to` (not
+included) count 472-byte pieces of that list; contacts or channels that lie partly in a skipped
+piece are left out. For messages they count journal entries in the journal file numbered
+`segment`. The Storage screen also says that some stored data is damaged.
+
 **The transition.** A T-Deck that runs a T-Deck image built before the marker reads as unmarked:
 back it up (`cargo xtask backup lilygo-tdeck ...`; its image carries the T-Deck's name), then flash
 with `--backup` once. From then on its app is marked. If a gate stops a board you cannot otherwise

@@ -50,9 +50,9 @@ function keyPair(seedByte) {
 }
 
 // ---- boards ----
-test("boards: the nine boards with their windows and backup files", () => {
+test("boards: the ten boards with their windows and backup files", () => {
   const list = em.boards();
-  assert.equal(list.length, 9);
+  assert.equal(list.length, 10);
   const xiao = list.find((b) => b.name === "xiao-nrf52840");
   assert.equal(xiao.alias, "xiao");
   assert.equal(xiao.chip, "nRF52840");
@@ -83,12 +83,33 @@ test("boards: the nine boards with their windows and backup files", () => {
   assert.equal(s3.chip, "ESP32-S3");
   assert.equal(s3.backupFiles.find((f) => f.name === "full.bin").space, "esp-flash");
   assert.equal(list.find((b) => b.name === "xiao-nrf54l15").backupFiles[0].space, "rram");
+  // The LilyGo T-Deck (development and test only): an ESP32-S3 with 16 MB flash and the
+  // RAK3112's data windows (the app descriptor tells the two apart, not the layout).
+  const tdeck = list.find((b) => b.name === "lilygo-tdeck");
+  assert.equal(tdeck.alias, "tdeck");
+  assert.equal(tdeck.chip, "ESP32-S3");
+  assert.equal(tdeck.flashSize, 16 * 1024 * 1024);
+  assert.deepEqual(tdeck.data, list.find((b) => b.name === "rak3112").data);
+  assert.deepEqual(
+    tdeck.backupFiles.map((f) => f.name),
+    ["lfs.bin", "bond.bin", "full.bin"],
+  );
 });
 
 test("errors are Errors with a code; boards are canonical names only", () => {
   throwsCode(() => em.classifyApp("xiao", new Uint8Array(1)), "E_BOARD_UNKNOWN");
   throwsCode(() => em.checkForeign("nope", new Uint8Array(1)), "E_BOARD_UNKNOWN");
   throwsCode(() => em.boardText("", "x", null), "E_BOARD_UNKNOWN");
+});
+
+test("decryptBackup: opens an age passphrase file; every failure has a code", () => {
+  const file = readFileSync(new URL("../../em-age/tests/fixtures/age-go-logn10.age", import.meta.url));
+  const plain = em.decryptBackup(u8(file), "em-age-fixture-passphrase");
+  assert.ok(Buffer.from(plain).toString().startsWith("em-age interop fixture\n"));
+  throwsCode(() => em.decryptBackup(u8(file), "wrong"), "E_AGE_BAD_PASSPHRASE");
+  throwsCode(() => em.decryptBackup(u8(file.subarray(0, 40)), "x"), "E_AGE_FORMAT");
+  throwsCode(() => em.decryptBackup(new Uint8Array(0), "x"), "E_AGE_FORMAT");
+  throwsCode(() => em.decryptBackup(u8(file.subarray(0, file.length - 3)), "em-age-fixture-passphrase"), "E_AGE_CORRUPT");
 });
 
 // ---- ESP32-S3 images, built here ----

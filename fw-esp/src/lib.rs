@@ -22,8 +22,14 @@
 //! watchdog over, gated on the mesh loop; healthy-run mark) and the LED task, (12) the mesh loop.
 //!
 //! With feature `tdeck-ui` (the LilyGo T-Deck companion) the radio shares SPI2 with the display
-//! (`chip::shared_spi`); step (9) first waits until the peripheral rail has been up for
-//! `tdeck::POWER_SETTLE_MS`, and the display and input tasks start right after the radio service.
+//! (`chip::shared_spi`). The display task starts in step (6), as soon as the radio's build has
+//! set up the shared bus: it waits until the peripheral rail has been up for
+//! `tdeck::POWER_SETTLE_MS`, puts the microSD card into SPI mode (`tdeck::wake_card_once`) and
+//! draws the boot splash; the boot waits for that first frame (at most
+//! `tdeck::FIRST_FRAME_WAIT_MS`) before the role boots, so the splash is drawn at full speed. Step (9) waits the same way (the card is woken
+//! once, by whichever comes first), and the input and storage tasks start right after the radio
+//! service. The storage task reads its rollback counters (`/sd_ctr`) from the store at
+//! step (5); the mesh loop writes them back (`Hooks::take_platform_file`).
 //!
 //! # OTA mode
 //!
@@ -784,6 +790,47 @@ impl MeshHooks for Hooks {
             radio_state: None,
         };
         em_app::ui_bridge::UI_BRIDGE.exchange(role, sys, &facts);
+        // Keys the storage task asked for, handed over from the role here (never logged).
+        tdeck::sd_task::serve_keys(role);
+    }
+
+    /// The T-Deck's card rollback counters (`/sd_ctr`), when the storage task has new ones.
+    #[cfg(feature = "tdeck-ui")]
+    fn take_platform_file(
+        &mut self,
+        buf: &mut [u8; em_app::mesh_task::PLATFORM_FILE_MAX],
+    ) -> Option<(&'static str, usize)> {
+        tdeck::sd_task::take_counters(buf)
+    }
+
+    #[cfg(feature = "tdeck-ui")]
+    fn platform_file_written(&mut self, ok: bool) {
+        tdeck::sd_task::counters_written(ok);
+    }
+
+    /// The T-Deck: one last exchange that produces a snapshot of the contacts and channels, so
+    /// the storage task can write it during the hold.
+    #[cfg(feature = "tdeck-ui")]
+    fn ui_halt_exchange(
+        &mut self,
+        role: &mut dyn embermesh::ui_tap::UiRole,
+        sys: &mut embermesh::role::Sys<'_>,
+    ) {
+        em_app::ui_bridge::SD.request_snapshot();
+        self.ui_exchange(role, sys);
+    }
+
+    /// The T-Deck: the storage task stops a backup, writes its waiting journal records, commits,
+    /// and writes the last snapshot before the halt (at most `HALT_HOLD_MS`).
+    #[cfg(feature = "tdeck-ui")]
+    fn announce_halt(&mut self, _h: Halt) -> u32 {
+        tdeck::sd_task::prepare_halt()
+    }
+
+    /// The T-Deck: the hold ends as soon as the storage task is done.
+    #[cfg(feature = "tdeck-ui")]
+    fn halt_hold_done(&mut self) -> bool {
+        tdeck::sd_task::halt_done()
     }
 
     /// The upload server's reboot: after a good upload (into the new image), or when the OTA
@@ -1028,6 +1075,9 @@ where
     // (5) The store (on the flash windows installed in step 2).
     let (mut store, report) = Store::open(LfsRegion::new(), None::<NoExt>);
     info!("storage: {report}");
+    // The T-Deck's card rollback counters, for the storage task.
+    #[cfg(feature = "tdeck-ui")]
+    tdeck::sd_task::load_counters(&mut store).await;
     feed(&mut dog);
 
     // A factory reset whose bond erase did not finish: retry now, before BLE starts.
@@ -1066,6 +1116,10 @@ where
     let (service, port) = radio::build(lora, spec.lora);
     #[cfg(feature = "tdeck-ui")]
     let (service, port) = radio::build(lora, spec.lora, dma_ch0);
+    // The T-Deck's display task: the bus exists now, so the boot splash can come up while the
+    // role boots.
+    #[cfg(feature = "tdeck-ui")]
+    tdeck::start_display(spawner);
     let ctl = port.control();
     let hooks_ctl = port.control();
     // Companions keep frames that failed only their payload CRC (compiled out elsewhere).
@@ -1099,9 +1153,28 @@ where
         clock_restored = true;
     }
 
+    // The T-Deck's splash comes up before the role boots (bounded wait, see `tdeck::first_frame`).
+    #[cfg(feature = "tdeck-ui")]
+    {
+        tdeck::first_frame().await;
+        feed(&mut dog);
+    }
+
     // (8) The role boots in place.
-    #[cfg(not(feature = "coex-spike"))]
+    #[cfg(not(any(
+        feature = "coex-spike",
+        all(
+            feature = "tdeck-ui",
+            any(feature = "verbose-logs", feature = "sd-bench")
+        )
+    )))]
     let mut console = UsbConsole(&USB);
+    // The T-Deck's dev and bench builds: `sd ...` storage commands in front of the CLI.
+    #[cfg(all(
+        feature = "tdeck-ui",
+        any(feature = "verbose-logs", feature = "sd-bench")
+    ))]
+    let mut console = tdeck::sd_console::SdConsole::new(UsbConsole(&USB));
     // coex-spike: the observer's uplink commands in front of the companion's CLI.
     #[cfg(feature = "coex-spike")]
     let mut console = spike::SpikeConsole::new(UsbConsole(&USB), kind == RoleKind::Companion);
@@ -1173,10 +1246,13 @@ where
     };
 
     // (9) The radio service on the radio executor. On the T-Deck, only once the peripheral rail
-    // has settled; the display and the input start right after it.
+    // has settled, and after the SD card was put into SPI mode so it ignores the radio's
+    // traffic (the display task may have done it already); the input and the storage task start
+    // right after it.
     #[cfg(feature = "tdeck-ui")]
     {
         tdeck::power_settled().await;
+        tdeck::wake_card_once();
         feed(&mut dog);
     }
     let radio_spawner = radio::start_radio_executor(sw_int1);

@@ -381,20 +381,37 @@ coex-spike-tls-min = ["coex-spike", "tls-min"]
 coex-spike-sta-ota = ["coex-spike"]
 # The LilyGo T-Deck companion (`lilygo_tdeck_companion`, development and test only): SPI2 shared
 # between the radio and the ST7789 display (the radio has priority), the display with a boot-time
-# test picture and redraw timings, the keyboard and trackball (logged for now). Every board of a
+# test picture and redraw timings, the keyboard and trackball, and the microSD card store (an
+# encrypted message journal, contact and channel snapshots and age backups: `tdeck::sd_task`,
+# em-sdstore and em-age). Every board of a
 # build with it gets the shared bus (only the T-Deck has a display on it). Not with `ota-ap`,
 # `wifi`, `companion-wifi` or a bridge. Built with `verbose-logs` (`VERBOSE=1 cargo xtask build`),
 # the companion runs its USB as a console so the log can be read; it is then reachable over BLE
 # only. The companion role is built on the PSRAM (internal RAM cannot hold it next to BLE and
 # the display's DMA strips), so the board needs it (the T-Deck has 8 MB).
-tdeck-ui = ["psram", "em-app/ui", "dep:em-ui", "dep:embedded-graphics-core"]
+tdeck-ui = [
+    "psram",
+    "em-app/ui",
+    "em-app/sd",
+    "dep:em-ui",
+    "dep:em-sdstore",
+    "dep:em-age",
+    "dep:rand_core",
+    "dep:embedded-graphics-core",
+]
 # Bench only, never in an image for use (the debug-only `lilygo_tdeck_ui_stress` bin, built by
 # `cargo xtask build lilygo-tdeck bringup`; never in `build all`, a release or a signed image):
 # the T-Deck UI redraws the whole screen without pause and walks through its screens on a fixed
 # script, to load the SPI bus the display shares with the radio. Includes `dev-stats` (which marks
 # the image a bench image and runs the companion's USB as a console, so the log can be read) and
 # `verbose-logs` (every record kept).
-ui-stress = ["tdeck-ui", "dev-stats", "verbose-logs"]
+# The screen walk pauses while the Storage screen or a backup passphrase is open.
+ui-stress = ["tdeck-ui", "dev-stats", "verbose-logs", "sd-bench"]
+# Bench only, never in an image for use (part of `ui-stress`): the SD card store's bench hooks.
+# Every backup passphrase is logged (so a test can decrypt the backup), and the storage task logs
+# its timings. With `verbose-logs` or this feature the USB console also takes `sd ...` commands
+# (`tdeck::sd_console`).
+sd-bench = ["tdeck-ui"]
 # `radio_test_esp` only (needs `EM_TEST_RADIO`): the dev radio bring-up image. Never in a node image.
 radio-test = []
 # `ota_test_esp` only (needs EM_OTA_TEST_PKG_A and EM_OTA_TEST_PKG_B). Never in a node image.
@@ -404,6 +421,10 @@ ota-test = []
 em-app = { path = "../em-app", features = ["ble", "serial"] }
 # Feature `tdeck-ui`: the T-Deck's on-device UI.
 em-ui = { path = "../em-ui", optional = true }
+# Feature `tdeck-ui`: the microSD card store (format, journal, snapshots, backup export) and the
+# age writer for its backups.
+em-sdstore = { path = "../em-sdstore", optional = true }
+em-age = { path = "../em-age", optional = true }
 # Feature `tdeck-ui`: the colour type of em-ui (already in the tree through it), for the bench
 # builds' test picture.
 embedded-graphics-core = { version = "0.4", optional = true, default-features = false }
@@ -455,7 +476,8 @@ embassy-net = { version = "=0.9.1", optional = true, default-features = false, f
 mbedtls-rs = { version = "=0.4.0", optional = true, default-features = false }
 # Feature `wifi`: the SHA and RSA accelerators behind MbedTLS's hooks.
 mbedtls-rs-sys-esp = { version = "=0.1.0", optional = true, features = ["esp32s3", "esp-hal"] }
-# Feature `wifi`: the RNG traits MbedTLS takes (the adapter over the tested TRNG).
+# Features `wifi` and `tdeck-ui`: the RNG traits MbedTLS, the SD store and the age writer take
+# (adapters over the tested TRNG).
 rand_core = { version = "0.10.1", optional = true, default-features = false }
 # The vendored copy. ESP has no P-256 assembly backend, so LESC uses RustCrypto `p256`.
 # `host-rng-seed`: the pairing CSPRNG seed also takes a value from the tested TRNG, not only the
@@ -482,6 +504,9 @@ littlefs2 = { path = "../vendor/littlefs2" }
 curve25519-dalek = { path = "../../ember-meshcore/vendor/curve25519-dalek" }
 # Vendored trouble-host 0.8.0 (LESC secrets wiped). See its PATCHES.md.
 trouble-host = { path = "../vendor/trouble-host" }
+# Vendored embedded-sdmmc 0.10.0 (the T-Deck card): out-of-range clusters and looped chains on an
+# untrusted card are errors, not panics or endless loops. See its PATCHES.md.
+embedded-sdmmc = { path = "../vendor/embedded-sdmmc" }
 
 # Size first: "z" for everything (the role logic, the CLI, the mesh crates, embassy, core), with
 # the exceptions below where speed matters or "s" is not larger. Under fat LTO the level of the

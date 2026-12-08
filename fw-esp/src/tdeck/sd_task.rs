@@ -1,0 +1,1362 @@
+//! The T-Deck's microSD card store: the task that owns the card (em-sdstore over
+//! [`SdPort`](crate::chip::shared_spi::SdPort)) and talks to the UI bridge through
+//! `em_app::ui_bridge::SD`.
+//!
+//! What it does:
+//!
+//! - **Start**: probes the card (em-sdstore's driver on the shared bus) and opens this identity's
+//!   folder without creating it. A card without one asks the user first (`NeedsConsent`); the
+//!   folder is created only after `UseCard`. Once open it hands the card's contacts snapshot to
+//!   the bridge (the contact overflow), preloads the newest journal records into the chat history
+//!   (once per boot) and reports `Ready`. Both reads go in steps of 8 blocks with a yield between
+//!   them, so the UI and the mesh loop keep running while a large card is read.
+//! - **Journal**: takes the bridge's records 8 at a time and appends them, when 8 wait, when the
+//!   oldest has waited 2 s, or when the UI has been idle 300 ms. Each record leaves the task's
+//!   buffer as soon as its slot is written: after a card error the store is reopened, and the
+//!   reopen recovers slots written past the last commit, so a record already on the card must not
+//!   be appended again. The manifest is committed every 5 min while records come in, and before a
+//!   halt.
+//! - **Snapshots**: writes the contacts and channels snapshots the bridge produces, a bounded
+//!   unit at a time.
+//! - **Commands** from the UI: use the card, accept an older card (rollback), back up (with the
+//!   node key only when asked), delete the backup whose passphrase was not saved, delete the
+//!   folders of other identities.
+//! - **Backups**: a fresh 8-word passphrase goes to the UI (never logged, except in the
+//!   `sd-bench` bench build), the export (JSON Lines) is encrypted with em-age's writer and
+//!   written to `BACKUPS/BACKUPnn.AGE` in pieces; a failed backup is deleted.
+//! - **Rollback counters**: the highest committed manifest counter of each card is kept in
+//!   `/sd_ctr` in the internal flash (`pure::sd_policy`), written by the mesh loop
+//!   ([`take_counters`]) at most every 10 min and only with counters already committed on the
+//!   card. A card older than its entry is held read-only until the user accepts it; so is a card
+//!   whose manifests had to be rebuilt while the node has an entry for it (shown as an older card
+//!   with `rebuilt` set: its age cannot be checked). The entry moves only after the user accepts.
+//! - **Damage**: committed data that fails to authenticate (seen at the open, in the history
+//!   preload, the contacts snapshot or a backup) sets `StorageStatus::damaged`; a backup skips it
+//!   with a `damaged` line and goes on.
+//! - **Halt**: an orderly reboot or power-off asks the bridge for a last snapshot (the mesh loop's
+//!   last exchange), then [`prepare_halt`] tells this task, which stops any backup (its file is
+//!   deleted), appends every waiting record, commits, and writes the last contacts and channels
+//!   snapshots within [`HALT_HOLD_MS`]; the mesh loop waits until it reports done
+//!   ([`halt_done`]). Every busy loop here checks for the halt between steps.
+//! - **Lost card**: a card error drops the store; the card is probed again every 2 s and, when it
+//!   answers, opened again in full (with the rollback check). Records wait in the bridge
+//!   meanwhile (up to 256).
+//!
+//! Every store call is blocking and bounded (a command and a few blocks, or one unit of
+//! background work); the task yields between them, and the radio's interrupt executor preempts it.
+//! A block write also waits out the card's programming time inside the call (see em-sdstore's
+//! `sdspi` module: usually under a millisecond, at most 500 ms on a failing card).
+//! Keys come from the role through the mesh task ([`serve_keys`]) and are never logged; a key
+//! request that times out is withdrawn and the hand-over buffers are wiped.
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+use core::cell::RefCell;
+use core::convert::Infallible;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(all(feature = "sd-bench", not(feature = "ui-stress")))]
+compile_error!(
+    "`sd-bench` logs every backup passphrase: it exists only inside the `ui-stress` bench image"
+);
+
+use em_age::{AgeWriter, CHUNK_SIZE, DEFAULT_WRITE_LOG_N};
+use em_app::ui_bridge::{HISTORY_CAP, SD, Snapshot, UI_BRIDGE};
+use em_app::{CryptoHwRng, MESH};
+use em_sdstore::{
+    BackupFile, Export, ExportMeta, LogRecord, OpenError, OpenReport, RecordKind, Retention,
+    SdCard, SdError, SdStore, SnapKind,
+};
+use em_ui::model::{
+    NotReadable, StorageCommand, StorageJob, StorageState, StorageStatus, UiNode as _,
+};
+use embassy_futures::select::{select, select3};
+use embassy_sync::blocking_mutex::Mutex;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
+use embassy_time::{Duration, Instant, Timer, with_timeout};
+use embermesh::role::MeshEvent;
+use embermesh::storage::{Storage, StoreError};
+use embermesh::ui_tap::UiRole;
+use log::{error, info, warn};
+use meshcore::rng::Rng as _;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::chip::rng::EspEntropy;
+use crate::chip::shared_spi::SdPort;
+use crate::pure::sd_policy::{self, CtrTable, FILE_MAX};
+
+type Card = SdCard<SdPort>;
+type Store = SdStore<Card, SdRng>;
+
+/// How often a lost card is probed again.
+const LOST_PROBE: Duration = Duration::from_secs(2);
+/// How often a slot without a card is probed (a card is meant to go in with the power off).
+const NO_CARD_PROBE: Duration = Duration::from_secs(10);
+/// How often a card that cannot be used is looked at again.
+const UNUSABLE_PROBE: Duration = Duration::from_secs(60);
+/// How long the task waits for the mesh task to hand over a key.
+const KEY_WAIT: Duration = Duration::from_secs(15);
+/// How long a backup waits for the bridge's snapshot of the current tables.
+const SNAPSHOT_WAIT: Duration = Duration::from_secs(5);
+/// Plaintext bytes handed to the age writer at a time.
+const EXPORT_PIECE: usize = 2048;
+/// Encrypted bytes written to the backup file per step.
+const BACKUP_WRITE: usize = 4096;
+/// FAT blocks read per step of the free-space count (a 32 GB card has about 8000).
+const FAT_STEP: u32 = 16;
+/// Journal slots read per step of the message recount (a folder written before the card kept
+/// its message counts, or a rebuilt one).
+const RECOUNT_STEP: u16 = 16;
+/// How long a halt waits at most for the task: append and commit the waiting records (well under
+/// a second), then write the last contacts and channels snapshots. A snapshot is about one
+/// block write per 472 bytes: 350 contacts take some 120 blocks, the overflow's cap of 10,000
+/// contacts some 3,200, roughly 1 to 4 s on a typical card. The mesh loop stops waiting as soon
+/// as the task is done, so this bound only matters for a very large list; a snapshot not
+/// finished in time is left unlisted (the card keeps the previous one).
+pub const HALT_HOLD_MS: u32 = 4000;
+/// The part of [`HALT_HOLD_MS`] the snapshots may take (the rest is for the journal and the
+/// commit that comes first, and a margin).
+const HALT_SNAPSHOT_MS: u64 = 3300;
+/// Most steps of `DeleteOtherIds`: each deletes one file or folder; past this the job stops (a
+/// card whose folders never empty).
+const DELETE_OLD_MAX_STEPS: u32 = 20_000;
+/// Snapshot chunks (472 bytes each) read per step at start-up.
+const SNAP_READ_CHUNKS: u32 = 8;
+
+/// The ms clock (wraps after 49 days).
+fn now_ms() -> u32 {
+    Instant::now().as_millis() as u32
+}
+
+// --- the RNG -----------------------------------------------------------------------------------
+
+/// The firmware's key-grade RNG (startup-tested, continuous test on every fill) behind the
+/// `rand_core` traits em-sdstore and em-age take.
+pub struct SdRng(CryptoHwRng<EspEntropy>);
+
+impl core::fmt::Debug for SdRng {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SdRng").finish_non_exhaustive()
+    }
+}
+
+impl SdRng {
+    /// A new handle; `None` if the entropy source fails its startup test.
+    fn new() -> Option<Self> {
+        crate::RNG.confirm().ok().map(Self)
+    }
+}
+
+impl rand_core::TryRng for SdRng {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+        let mut b = [0u8; 4];
+        self.0.fill_bytes(&mut b);
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+        let mut b = [0u8; 8];
+        self.0.fill_bytes(&mut b);
+        Ok(u64::from_le_bytes(b))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
+        self.0.fill_bytes(dst);
+        Ok(())
+    }
+}
+
+// Key-grade only: the wrapped handle is the startup-tested `CryptoHwRng`.
+impl rand_core::TryCryptoRng for SdRng {}
+
+// --- keys from the role ------------------------------------------------------------------------
+
+/// The key hand-over between this task and the mesh task. Fixed buffers, wiped once taken.
+struct Keys {
+    want_root: bool,
+    want_identity: bool,
+    root: [u8; 32],
+    root_ready: bool,
+    identity: [u8; 64],
+    /// `Some(false)`: the role has no key to give.
+    identity_ready: Option<bool>,
+}
+
+static KEYS: Mutex<CriticalSectionRawMutex, RefCell<Keys>> = Mutex::new(RefCell::new(Keys {
+    want_root: false,
+    want_identity: false,
+    root: [0; 32],
+    root_ready: false,
+    identity: [0; 64],
+    identity_ready: None,
+}));
+/// Set while a key is wanted, so the mesh task checks [`KEYS`] only then.
+static KEYS_WANTED: AtomicBool = AtomicBool::new(false);
+static KEYS_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Called by the mesh task after each UI exchange: hands over the keys this task asked for. The
+/// root key (an HKDF of the private key) when opening a card; the private key itself only for a
+/// backup the user asked to include it in. A request the task has withdrawn (it timed out) is
+/// not served: `want_*` is cleared then.
+pub fn serve_keys(role: &mut dyn UiRole) {
+    if !KEYS_WANTED.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    KEYS.lock(|k| {
+        let mut k = k.borrow_mut();
+        if k.want_root {
+            let r = role.sd_root_key();
+            k.root.copy_from_slice(&r[..]);
+            k.root_ready = true;
+            k.want_root = false;
+        }
+        if k.want_identity {
+            match role.sd_identity_key() {
+                Some(key) => {
+                    k.identity.copy_from_slice(&key[..]);
+                    k.identity_ready = Some(true);
+                }
+                None => k.identity_ready = Some(false),
+            }
+            k.want_identity = false;
+        }
+    });
+    KEYS_READY.signal(());
+}
+
+/// Withdraws a key request that timed out: no later [`serve_keys`] fills the buffers, and
+/// whatever it filled meanwhile is wiped.
+fn withdraw_keys() {
+    KEYS.lock(|k| {
+        let mut k = k.borrow_mut();
+        k.want_root = false;
+        k.want_identity = false;
+        k.root.zeroize();
+        k.root_ready = false;
+        k.identity.zeroize();
+        k.identity_ready = None;
+    });
+    KEYS_WANTED.store(false, Ordering::Release);
+}
+
+/// Asks the mesh task for the root key and waits for it.
+async fn fetch_root() -> Option<Zeroizing<[u8; 32]>> {
+    KEYS.lock(|k| k.borrow_mut().want_root = true);
+    KEYS_WANTED.store(true, Ordering::Release);
+    MESH.raise(MeshEvent::TIMER);
+    let got = with_timeout(KEY_WAIT, async {
+        loop {
+            KEYS_READY.wait().await;
+            let mut out = Zeroizing::new([0u8; 32]);
+            let ready = KEYS.lock(|k| {
+                let mut k = k.borrow_mut();
+                if !k.root_ready {
+                    return false;
+                }
+                out.copy_from_slice(&k.root);
+                k.root.zeroize();
+                k.root_ready = false;
+                true
+            });
+            if ready {
+                return out;
+            }
+        }
+    })
+    .await;
+    if got.is_err() {
+        withdraw_keys();
+    }
+    got.ok()
+}
+
+/// Asks the mesh task for the node's private key and waits for it.
+async fn fetch_identity() -> Option<Zeroizing<[u8; 64]>> {
+    KEYS.lock(|k| k.borrow_mut().want_identity = true);
+    KEYS_WANTED.store(true, Ordering::Release);
+    MESH.raise(MeshEvent::TIMER);
+    let got = with_timeout(KEY_WAIT, async {
+        loop {
+            KEYS_READY.wait().await;
+            let mut out = Zeroizing::new([0u8; 64]);
+            let ready = KEYS.lock(|k| {
+                let mut k = k.borrow_mut();
+                let r = k.identity_ready.take()?;
+                if r {
+                    out.copy_from_slice(&k.identity);
+                    k.identity.zeroize();
+                }
+                Some(r)
+            });
+            match ready {
+                Some(true) => return Some(out),
+                Some(false) => return None,
+                None => {}
+            }
+        }
+    })
+    .await;
+    if got.is_err() {
+        withdraw_keys();
+    }
+    got.ok().flatten()
+}
+
+// --- the rollback counters ---------------------------------------------------------------------
+
+struct Counters {
+    table: CtrTable,
+    /// The table changed since it was last handed to the mesh loop.
+    dirty: bool,
+    /// When it was last handed over (this boot).
+    last_write: Option<u32>,
+    /// The file waiting for the mesh loop.
+    pending: Option<([u8; FILE_MAX], usize)>,
+}
+
+static CTR: Mutex<CriticalSectionRawMutex, RefCell<Counters>> =
+    Mutex::new(RefCell::new(Counters {
+        table: CtrTable::new(),
+        dirty: false,
+        last_write: None,
+        pending: None,
+    }));
+
+/// Reads `/sd_ctr` at boot (a missing or damaged file is an empty table).
+pub async fn load_counters<S: Storage>(s: &mut S) {
+    let mut buf = [0u8; FILE_MAX + 1];
+    let mut got = 0;
+    let r = loop {
+        match s.read(sd_policy::PATH, got as u32, &mut buf[got..]).await {
+            Ok(0) => break Ok(()),
+            Ok(n) => {
+                got += n;
+                if got == buf.len() {
+                    break Ok(());
+                }
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    let table = match r {
+        Ok(()) => CtrTable::parse(&buf[..got]),
+        Err(StoreError::NotFound) => CtrTable::new(),
+        Err(e) => {
+            warn!("sd: {} unreadable: {e}", sd_policy::PATH);
+            CtrTable::new()
+        }
+    };
+    info!("sd: rollback counters for {} card(s)", table.len());
+    CTR.lock(|c| c.borrow_mut().table = table);
+}
+
+/// The mesh loop takes the counter file when one waits (see `MeshHooks::take_platform_file`).
+pub fn take_counters(
+    buf: &mut [u8; em_app::mesh_task::PLATFORM_FILE_MAX],
+) -> Option<(&'static str, usize)> {
+    let (b, n) = CTR.lock(|c| c.borrow_mut().pending.take())?;
+    buf[..n].copy_from_slice(&b[..n]);
+    Some((sd_policy::PATH, n))
+}
+
+/// The mesh loop's write result: a failed write is tried again with the next change.
+pub fn counters_written(ok: bool) {
+    if !ok {
+        CTR.lock(|c| c.borrow_mut().dirty = true);
+    }
+}
+
+/// The counter recorded for `card_id`.
+fn min_counter(card_id: &[u8; 16]) -> u64 {
+    CTR.lock(|c| c.borrow().table.get(card_id))
+}
+
+/// Records a committed counter and queues the file when a write is due.
+fn note_counter(card_id: &[u8; 16], counter: u64) {
+    let now = now_ms();
+    CTR.lock(|c| {
+        let mut c = c.borrow_mut();
+        if c.table.note(card_id, counter) {
+            c.dirty = true;
+        }
+        if c.pending.is_none() && sd_policy::ctr_write_due(c.dirty, c.last_write, now) {
+            let mut b = [0u8; FILE_MAX];
+            let n = c.table.encode(&mut b);
+            c.pending = Some((b, n));
+            c.dirty = false;
+            c.last_write = Some(now);
+        }
+    });
+}
+
+// --- halt --------------------------------------------------------------------------------------
+
+static HALT: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// The store is open and in the ready loop (the only place with writes to finish at a halt).
+static STORE_OPEN: AtomicBool = AtomicBool::new(false);
+/// The halt work is done (or there was none).
+static HALT_DONE: AtomicBool = AtomicBool::new(false);
+
+/// The node is about to halt (the mesh loop has just run its last exchange, which produced the
+/// final snapshot): the task stops any backup, writes its waiting records, commits, and writes
+/// the snapshot. Returns how long the mesh loop may give it at most, ms; [`halt_done`] ends the
+/// wait early.
+pub fn prepare_halt() -> u32 {
+    HALT_DONE.store(!STORE_OPEN.load(Ordering::Acquire), Ordering::Release);
+    HALT.signal(());
+    WAKE.signal(());
+    HALT_HOLD_MS
+}
+
+/// Whether the halt work [`prepare_halt`] started is done.
+pub fn halt_done() -> bool {
+    HALT_DONE.load(Ordering::Acquire)
+}
+
+// --- bench hooks (`sd-bench` only) -------------------------------------------------------------
+
+/// A bench request from the USB console (`tdeck::sd_console`).
+#[cfg(feature = "sd-bench")]
+#[derive(Clone, Copy, Debug)]
+pub enum Bench {
+    /// Hex-dump backup `n` to the log, so a test can decrypt it on a computer.
+    Dump(u8),
+    /// Delete backup `n`.
+    Remove(u8),
+}
+
+#[cfg(feature = "sd-bench")]
+static BENCH: Mutex<CriticalSectionRawMutex, RefCell<heapless::Deque<Bench, 64>>> =
+    Mutex::new(RefCell::new(heapless::Deque::new()));
+
+/// Queues a bench request (`sd-bench` only); false when the queue is full.
+#[cfg(feature = "sd-bench")]
+pub fn bench(b: Bench) -> bool {
+    let ok = BENCH.lock(|q| q.borrow_mut().push_back(b).is_ok());
+    WAKE.signal(());
+    ok
+}
+
+/// Wakes the ready loop for a halt or a bench request.
+static WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+// --- the task ----------------------------------------------------------------------------------
+
+/// Why a session with an open store ended.
+enum End {
+    /// A card error: probe again soon.
+    Lost,
+    /// The card cannot be used as it is.
+    Unusable,
+}
+
+/// Maps a store error: card and filesystem errors end the session (the store is reopened).
+fn fatal(e: SdError) -> bool {
+    matches!(e, SdError::Card | SdError::Fs)
+}
+
+struct Task {
+    rng: SdRng,
+    root: Option<Zeroizing<[u8; 32]>>,
+    status: StorageStatus,
+    /// Records taken from the bridge, not yet on the card.
+    pending: heapless::Vec<LogRecord, 8>,
+    /// When records were first seen waiting (for the 2 s rule).
+    waiting_since: Option<u32>,
+    appended: bool,
+    last_checkpoint: u32,
+    preloaded: bool,
+    /// The channels snapshot that waits for the contacts snapshot to be written.
+    channels: Option<Zeroizing<Vec<u8>>>,
+    /// The backup written last this boot (`DeleteBackup` removes it).
+    last_backup_no: Option<u8>,
+    card_id: [u8; 16],
+    /// The card's free space is known (counted in steps after each open).
+    counted: bool,
+    /// When the count started.
+    count_start: Option<Instant>,
+}
+
+/// The storage task.
+#[embassy_executor::task]
+pub async fn sd_task() {
+    #[cfg(feature = "sd-bench")]
+    warn!(
+        "sd-bench: BENCH IMAGE: every backup passphrase is written to this log; never use it on a node in use"
+    );
+    let Some(mut rng) = SdRng::new() else {
+        error!("sd: no key-grade RNG; no card storage");
+        return;
+    };
+    let nonce = {
+        use rand_core::TryRng as _;
+        let Ok(n) = rng.try_next_u32();
+        n
+    };
+    SD.set_boot_nonce(nonce);
+    let mut t = Task {
+        rng,
+        root: None,
+        status: StorageStatus::default(),
+        pending: heapless::Vec::new(),
+        waiting_since: None,
+        appended: false,
+        last_checkpoint: now_ms(),
+        preloaded: false,
+        channels: None,
+        last_backup_no: None,
+        card_id: [0; 16],
+        counted: false,
+        count_start: None,
+    };
+    t.run().await;
+}
+
+impl Task {
+    fn set_state(&mut self, s: StorageState) {
+        self.status.state = s;
+        SD.set_status(self.status);
+    }
+
+    /// Takes commands that make no sense in the current state (no card, card unusable).
+    fn drop_commands(&self) {
+        while let Some(c) = SD.take_command() {
+            info!("sd: command {c:?} ignored in state {:?}", self.status.state);
+        }
+    }
+
+    async fn run(&mut self) -> ! {
+        loop {
+            let wait = match SdCard::init(SdPort) {
+                Ok(card) => {
+                    info!(
+                        "sd: card {:?}, {} MiB",
+                        card.kind(),
+                        card.block_count() / 2048
+                    );
+                    match self.session(card).await {
+                        End::Lost => {
+                            self.status = StorageStatus {
+                                state: StorageState::Lost,
+                                ..StorageStatus::default()
+                            };
+                            SD.set_status(self.status);
+                            LOST_PROBE
+                        }
+                        End::Unusable => UNUSABLE_PROBE,
+                    }
+                }
+                Err((_, e)) => {
+                    if self.status.state == StorageState::Lost {
+                        LOST_PROBE
+                    } else {
+                        if self.status.state != StorageState::NoCard {
+                            info!("sd: no card ({e})");
+                        }
+                        self.status = StorageStatus::default();
+                        SD.set_status(self.status);
+                        NO_CARD_PROBE
+                    }
+                }
+            };
+            if self.status.state != StorageState::Lost {
+                self.drop_commands();
+            }
+            Timer::after(wait).await;
+        }
+    }
+
+    /// Opens the store on `card`, then runs it until it fails.
+    async fn session(&mut self, card: Card) -> End {
+        self.set_state(StorageState::Starting);
+        if self.root.is_none() {
+            self.root = fetch_root().await;
+        }
+        let Some(root) = self.root.clone() else {
+            error!("sd: no key from the role");
+            self.set_state(StorageState::NotReadable(NotReadable::CardError));
+            return End::Unusable;
+        };
+        let mut t0 = Instant::now();
+        let mut opened = open(card, root, false);
+        if matches!(opened, Err(OpenError::NoFolder)) {
+            self.set_state(StorageState::NeedsConsent);
+            info!("sd: no folder for this node on the card; waiting for the user");
+            loop {
+                SD.changed().await;
+                let mut go = false;
+                while let Some(c) = SD.take_command() {
+                    go |= c == StorageCommand::UseCard;
+                }
+                if go {
+                    break;
+                }
+            }
+            self.set_state(StorageState::Starting);
+            let Some(root) = self.root.clone() else {
+                return End::Unusable;
+            };
+            t0 = Instant::now();
+            opened = match SdCard::init(SdPort) {
+                Ok(card) => open(card, root, true),
+                Err(_) => return End::Lost,
+            };
+        }
+        let (mut store, rep) = match opened {
+            Ok(x) => x,
+            Err(e) => {
+                warn!("sd: open failed: {e}");
+                let nr = match e {
+                    OpenError::Card => return End::Lost,
+                    OpenError::NotFat => NotReadable::NotFat,
+                    OpenError::HeaderDamaged => NotReadable::HeaderDamaged,
+                    OpenError::Fs | OpenError::NoFolder => NotReadable::CardError,
+                };
+                self.set_state(StorageState::NotReadable(nr));
+                return End::Unusable;
+            }
+        };
+        info!(
+            "sd: opened in {} ms: created {}, other ids {}, rolled back {}, rebuilt {}, orphans removed {} kept {}, corrupt {}, counter {}",
+            t0.elapsed().as_millis(),
+            rep.created,
+            rep.other_ids,
+            rep.rolled_back,
+            rep.rebuilt,
+            rep.orphans_removed,
+            rep.orphans_kept,
+            rep.corrupt,
+            rep.counter
+        );
+        if rep.corrupt || rep.rebuilt {
+            warn!("sd: stored data was damaged or rebuilt; some history may be missing");
+        }
+        self.card_id = rep.card_id;
+        self.status.other_ids = rep.other_ids;
+        self.status.damaged = rep.corrupt;
+        self.status.rebuilt = rep.rebuilt;
+        if rep.rolled_back {
+            match self.await_rollback(&mut store).await {
+                Ok(()) => {}
+                Err(e) => return self.fail(e),
+            }
+        }
+        note_counter(&self.card_id, store.counter());
+        match self.start(&mut store, &rep).await {
+            Ok(()) => {}
+            Err(e) => return self.fail(e),
+        }
+        match self.ready(&mut store).await {
+            Err(e) => self.fail(e),
+        }
+    }
+
+    fn fail(&mut self, e: SdError) -> End {
+        warn!("sd: store error: {e}");
+        if fatal(e) {
+            End::Lost
+        } else {
+            self.set_state(StorageState::NotReadable(NotReadable::CardError));
+            End::Unusable
+        }
+    }
+
+    /// The card holds older data than this node saw (or its manifests were rebuilt, so its age
+    /// cannot be checked): read-only until the user accepts it. The rollback counter moves only
+    /// then.
+    async fn await_rollback(&mut self, store: &mut Store) -> Result<(), SdError> {
+        if self.status.rebuilt {
+            warn!("sd: the card's index was rebuilt and may be older; waiting for the user");
+        } else {
+            warn!("sd: the card is older than expected; waiting for the user");
+        }
+        self.set_state(StorageState::NotReadable(NotReadable::RolledBack));
+        loop {
+            SD.changed().await;
+            let mut go = false;
+            while let Some(c) = SD.take_command() {
+                go |= c == StorageCommand::AcceptRollback;
+            }
+            if go {
+                break;
+            }
+        }
+        let c = store.accept_rollback()?;
+        info!("sd: older card accepted, counter {c}");
+        // The user chose this card: its counter replaces the higher one remembered.
+        CTR.lock(|t| {
+            let mut t = t.borrow_mut();
+            t.table.set(&self.card_id, c);
+            t.dirty = true;
+        });
+        Ok(())
+    }
+
+    /// After an open: the contacts snapshot to the bridge, the history preload, the status. Both
+    /// reads go in bounded steps with a yield between them.
+    async fn start(&mut self, store: &mut Store, rep: &OpenReport) -> Result<(), SdError> {
+        let t0 = Instant::now();
+        let mut cur = store.snapshot_begin(SnapKind::Contacts);
+        // Reserved once for the whole snapshot: no reallocation leaves copies behind.
+        let mut contacts: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
+        if contacts.try_reserve_exact(cur.len()).is_err() {
+            // Without the card's list the bridge must not produce snapshots (they would replace
+            // the card's full list with the internal table): it is not handed anything.
+            warn!("sd: no memory for the contacts snapshot; contacts stay as they are");
+        } else {
+            loop {
+                match store.snapshot_step(&mut cur, SNAP_READ_CHUNKS, &mut |b| {
+                    contacts.extend_from_slice(b)
+                }) {
+                    Ok(true) => embassy_futures::yield_now().await,
+                    Ok(false) => break,
+                    Err(SdError::Corrupt) => {
+                        warn!("sd: contacts snapshot damaged; not restored");
+                        self.status.damaged = true;
+                        contacts.clear();
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let n = contacts.len() / em_sdstore::CONTACT_RECORD_LEN;
+            SD.restore_contacts(contacts);
+            info!(
+                "sd: {n} contacts from the card handed over in {} ms",
+                t0.elapsed().as_millis()
+            );
+        }
+        embassy_futures::yield_now().await;
+        if !self.preloaded {
+            self.preloaded = true;
+            let t0 = Instant::now();
+            let mut recs: Vec<LogRecord> = Vec::new();
+            if recs.try_reserve_exact(HISTORY_CAP).is_ok() {
+                let mut cur = store.newest_begin(HISTORY_CAP);
+                loop {
+                    match store.newest_step(&mut cur, &mut |r| recs.push(r.clone())) {
+                        Ok(true) => embassy_futures::yield_now().await,
+                        Ok(false) => break,
+                        Err(SdError::Corrupt) => {
+                            warn!("sd: journal damaged; history preloaded up to the damage");
+                            self.status.damaged = true;
+                            break;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                let read_ms = t0.elapsed().as_millis();
+                // The bridge takes them once its history exists (after the first exchange). Only
+                // message records make history: without one there is nothing to wait for.
+                let mut added = 0;
+                if recs.iter().any(|r| r.kind == RecordKind::Msg) {
+                    for _ in 0..10 {
+                        added = SD.preload_older(&recs);
+                        if added > 0 {
+                            break;
+                        }
+                        Timer::after_millis(300).await;
+                    }
+                }
+                info!(
+                    "sd: {} records read in {read_ms} ms, {added} messages preloaded",
+                    recs.len()
+                );
+            } else {
+                warn!("sd: no memory for the history preload");
+            }
+        }
+        self.status.backups = store.backup_count()?;
+        self.status.last_backup = store.last_backup();
+        // The free space is counted in steps by the ready loop (nothing is written until then).
+        self.counted = false;
+        self.count_start = Some(Instant::now());
+        self.refresh(store)?;
+        info!(
+            "sd: ready ({} messages, {} backups){}",
+            self.status.messages,
+            self.status.backups,
+            if rep.created { ", folder created" } else { "" }
+        );
+        self.set_state(StorageState::Ready);
+        Ok(())
+    }
+
+    /// Refreshes the card figures in the status (the state is left as it is).
+    fn refresh(&mut self, store: &mut Store) -> Result<(), SdError> {
+        if self.counted {
+            let u = store.usage()?;
+            self.status.total_mb = sd_policy::mb(u.total_bytes);
+            self.status.free_mb = sd_policy::mb(u.free_bytes);
+            self.status.warn = Retention::default().should_warn(&u);
+        }
+        // Messages only (not delivery or mark-read records). While a count is not known yet the
+        // last figure stays; the recount in `count_step` fills it in.
+        if let Some(n) = store.message_count() {
+            self.status.messages = n;
+        }
+        SD.set_status(self.status);
+        Ok(())
+    }
+
+    /// One step of the free-space count; `true` once it is known.
+    fn count_step(&mut self, store: &mut Store) -> Result<bool, SdError> {
+        if self.counted {
+            return Ok(true);
+        }
+        // First the message counts a folder may lack (no writes happen meanwhile).
+        if store.message_count().is_none() {
+            if store.recount_step(RECOUNT_STEP)? {
+                self.refresh(store)?;
+                info!("sd: {} messages counted", self.status.messages);
+            }
+            return Ok(false);
+        }
+        if store.usage_step(FAT_STEP)? {
+            self.counted = true;
+            self.refresh(store)?;
+            info!(
+                "sd: {} MB free of {} MB, counted in {} ms",
+                self.status.free_mb,
+                self.status.total_mb,
+                self.count_start.map_or(0, |t| t.elapsed().as_millis())
+            );
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Appends waiting records when due (`force`: all of them now).
+    fn flush(&mut self, store: &mut Store, force: bool) -> Result<bool, SdError> {
+        let now = now_ms();
+        let waiting = self.pending.len() + SD.records_waiting();
+        if waiting == 0 {
+            self.waiting_since = None;
+            return Ok(false);
+        }
+        let since = *self.waiting_since.get_or_insert(now);
+        let idle = sd_policy::since(super::last_input_ms(), now);
+        if !force && !sd_policy::flush_due(waiting, sd_policy::since(since, now), idle) {
+            return Ok(false);
+        }
+        SD.take_records(&mut self.pending);
+        // One record per append, dropped from the buffer once on the card: if a later one
+        // fails, the reopened store recovers the slots already written, and they must not be
+        // appended twice.
+        while let Some(r) = self.pending.first() {
+            store.append(core::slice::from_ref(r))?;
+            self.pending.remove(0);
+            self.appended = true;
+        }
+        self.waiting_since = (SD.records_waiting() > 0).then_some(now);
+        let dropped = SD.take_dropped();
+        if dropped > 0 {
+            warn!("sd: {dropped} journal records were dropped while the card was away");
+        }
+        // Only once the free space is counted (the store would otherwise start a full FAT scan,
+        // or rather does nothing: see `SdStore::prune`).
+        if self.counted && store.prune(Retention::default())? > 0 {
+            info!("sd: card over 90% full; oldest journal segments deleted");
+        }
+        Ok(true)
+    }
+
+    /// Commits the manifest and notes the counter.
+    fn checkpoint(&mut self, store: &mut Store) -> Result<(), SdError> {
+        let c = store.checkpoint()?;
+        self.appended = false;
+        self.last_checkpoint = now_ms();
+        note_counter(&self.card_id, c);
+        Ok(())
+    }
+
+    /// How long to sleep before the next flush is due (none waiting: a long time).
+    fn flush_wait(&self) -> u32 {
+        let now = now_ms();
+        let Some(since) = self.waiting_since else {
+            return 60_000;
+        };
+        let age = sd_policy::FLUSH_AGE_MS.saturating_sub(sd_policy::since(since, now));
+        let idle = sd_policy::FLUSH_UI_IDLE_MS
+            .saturating_sub(sd_policy::since(super::last_input_ms(), now));
+        age.min(idle).max(10)
+    }
+
+    /// The open store's loop.
+    async fn ready(&mut self, store: &mut Store) -> Result<core::convert::Infallible, SdError> {
+        STORE_OPEN.store(true, Ordering::Release);
+        let r = self.ready_loop(store).await;
+        STORE_OPEN.store(false, Ordering::Release);
+        r
+    }
+
+    async fn ready_loop(
+        &mut self,
+        store: &mut Store,
+    ) -> Result<core::convert::Infallible, SdError> {
+        let mut busy = false;
+        loop {
+            // A halt beats everything, checked at the top of every pass (busy or not).
+            if HALT.try_take().is_some() {
+                return self.halt(store).await;
+            }
+            // Nothing is written until the free space is known (a write starts the count over).
+            if !self.count_step(store)? {
+                embassy_futures::yield_now().await;
+                continue;
+            }
+            if busy {
+                embassy_futures::yield_now().await;
+            } else {
+                let ckpt = if self.appended {
+                    sd_policy::CHECKPOINT_MS
+                        .saturating_sub(sd_policy::since(self.last_checkpoint, now_ms()))
+                } else {
+                    60_000
+                };
+                let ms = self.flush_wait().min(ckpt).max(10);
+                select3(
+                    SD.changed(),
+                    Timer::after_millis(u64::from(ms)),
+                    WAKE.wait(),
+                )
+                .await;
+                if HALT.signaled() {
+                    continue;
+                }
+            }
+            while let Some(c) = SD.take_command() {
+                self.command(store, c).await?;
+                if HALT.signaled() {
+                    break;
+                }
+            }
+            #[cfg(feature = "sd-bench")]
+            while let Some(b) = BENCH.lock(|q| q.borrow_mut().pop_front()) {
+                self.bench(store, b).await?;
+            }
+            let mut did = self.flush(store, false)?;
+            if let Some(snap) = SD.take_snapshot() {
+                self.put_snapshot(store, snap)?;
+                did = true;
+            }
+            busy = store.step()?;
+            if !busy && let Some(ch) = self.channels.take() {
+                store.put_snapshot(SnapKind::Channels, &ch)?;
+                busy = true;
+            }
+            if sd_policy::checkpoint_due(self.appended, self.last_checkpoint, now_ms()) {
+                self.checkpoint(store)?;
+            } else if busy || did {
+                // Snapshot switches and segment rolls commit on their own.
+                note_counter(&self.card_id, store.counter());
+            }
+            if did || !busy {
+                self.refresh(store)?;
+            }
+        }
+    }
+
+    /// The halt: the journal first (append everything waiting, commit), then the last snapshot
+    /// the mesh loop produced, within [`HALT_SNAPSHOT_MS`]. Reports done and then waits for the
+    /// reset.
+    async fn halt(&mut self, store: &mut Store) -> Result<core::convert::Infallible, SdError> {
+        let t0 = Instant::now();
+        match self.halt_writes(store, t0).await {
+            Ok(()) => info!("sd: halt work done in {} ms", t0.elapsed().as_millis()),
+            Err(e) => warn!("sd: halt work failed: {e}"),
+        }
+        STORE_OPEN.store(false, Ordering::Release);
+        HALT_DONE.store(true, Ordering::Release);
+        loop {
+            Timer::after_secs(3600).await;
+        }
+    }
+
+    async fn halt_writes(&mut self, store: &mut Store, t0: Instant) -> Result<(), SdError> {
+        while self.flush(store, true)? {}
+        match self.checkpoint(store) {
+            Ok(()) => {}
+            // A card held after a rollback takes no writes.
+            Err(SdError::RollbackPending) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        info!("sd: written and committed before the halt");
+        let Some(snap) = SD.take_snapshot() else {
+            info!("sd: no final snapshot to write");
+            return Ok(());
+        };
+        let t1 = Instant::now();
+        self.put_snapshot(store, snap)?;
+        let deadline = t0 + Duration::from_millis(HALT_SNAPSHOT_MS);
+        loop {
+            if !store.snapshot_pending() {
+                match self.channels.take() {
+                    Some(ch) => store.put_snapshot(SnapKind::Channels, &ch)?,
+                    None => break,
+                }
+            }
+            if Instant::now() >= deadline {
+                warn!("sd: final snapshot not finished within the hold; the previous one stays");
+                return Ok(());
+            }
+            store.step()?;
+            embassy_futures::yield_now().await;
+        }
+        info!(
+            "sd: final snapshot written in {} ms",
+            t1.elapsed().as_millis()
+        );
+        Ok(())
+    }
+
+    /// Runs a bench request (`sd-bench` only).
+    #[cfg(feature = "sd-bench")]
+    async fn bench(&mut self, store: &mut Store, b: Bench) -> Result<(), SdError> {
+        match b {
+            Bench::Remove(n) => {
+                let gone = store.backup_delete(n)?;
+                info!("sd-bench: backup {n} deleted: {gone}");
+                self.status.backups = store.backup_count()?;
+                self.refresh(store)?;
+            }
+            Bench::Dump(n) => {
+                let mut off = 0u32;
+                let mut buf = [0u8; 64];
+                loop {
+                    let got = match store.backup_read(n, off, &mut buf) {
+                        Ok(g) => g,
+                        Err(SdError::Fs) => {
+                            warn!("sd-bench: no backup {n}");
+                            return Ok(());
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    if got == 0 {
+                        break;
+                    }
+                    let mut hex = heapless::String::<128>::new();
+                    for b in &buf[..got] {
+                        let _ = core::fmt::Write::write_fmt(&mut hex, format_args!("{b:02x}"));
+                    }
+                    info!("sd-bench: dump {n} {off} {hex}");
+                    off += got as u32;
+                    // Let the log drain.
+                    Timer::after_millis(20).await;
+                }
+                info!("sd-bench: dump {n} end {off}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts writing a snapshot: contacts now (a bounded first unit, the rest in steps), then
+    /// channels once the contacts are on the card.
+    fn put_snapshot(&mut self, store: &mut Store, snap: Snapshot) -> Result<(), SdError> {
+        let Snapshot { contacts, channels } = snap;
+        store.put_snapshot(SnapKind::Contacts, &contacts)?;
+        // A newer one replaces a channels snapshot not yet written (dropping it wipes it).
+        self.channels = Some(channels);
+        Ok(())
+    }
+
+    async fn command(&mut self, store: &mut Store, c: StorageCommand) -> Result<(), SdError> {
+        info!("sd: command {c:?}");
+        match c {
+            // `SetOverflow` is applied by the node and never reaches this task.
+            StorageCommand::UseCard
+            | StorageCommand::AcceptRollback
+            | StorageCommand::SetOverflow(_) => {}
+            StorageCommand::Backup { include_identity } => {
+                self.backup(store, include_identity).await?;
+            }
+            StorageCommand::DeleteBackup => {
+                // The bridge only passes this on after a passphrase was handed out.
+                if let Some(n) = self.last_backup_no.take() {
+                    let gone = store.backup_delete(n)?;
+                    info!("sd: backup {n} deleted: {gone}");
+                    self.status.backups = store.backup_count()?;
+                }
+            }
+            StorageCommand::DeleteOtherIds => {
+                let total = self.status.other_ids.max(1);
+                let mut steps = 0u32;
+                loop {
+                    let left = store.delete_other_step()?;
+                    self.status.other_ids = left;
+                    if left == 0 {
+                        break;
+                    }
+                    steps += 1;
+                    if steps >= DELETE_OLD_MAX_STEPS {
+                        warn!("sd: folders of other identities do not empty; stopped");
+                        break;
+                    }
+                    if HALT.signaled() {
+                        info!("sd: deleting old folders stopped by the halt");
+                        break;
+                    }
+                    let pct = sd_policy::pct(u64::from(total - left.min(total)), u64::from(total));
+                    self.set_state(StorageState::Working {
+                        what: StorageJob::DeleteOld,
+                        pct,
+                    });
+                    embassy_futures::yield_now().await;
+                }
+                info!("sd: deleting folders of other identities ended");
+            }
+        }
+        self.refresh(store)?;
+        self.set_state(StorageState::Ready);
+        Ok(())
+    }
+
+    /// Writes a backup. The passphrase goes to the UI first; a failed backup is deleted.
+    async fn backup(&mut self, store: &mut Store, include_identity: bool) -> Result<(), SdError> {
+        let t0 = Instant::now();
+        self.set_state(StorageState::Working {
+            what: StorageJob::Backup,
+            pct: 0,
+        });
+        // The latest tables first.
+        SD.request_snapshot();
+        let fresh = with_timeout(SNAPSHOT_WAIT, async {
+            loop {
+                if let Some(s) = SD.take_snapshot() {
+                    return Some(s);
+                }
+                if HALT.signaled() {
+                    return None;
+                }
+                select(SD.changed(), WAKE.wait()).await;
+            }
+        })
+        .await;
+        if HALT.signaled() {
+            // The halt writes the snapshot (if any came) itself.
+            info!("sd: backup not started: halting");
+            return Ok(());
+        }
+        if let Ok(Some(snap)) = fresh {
+            self.put_snapshot(store, snap)?;
+        } else {
+            warn!("sd: no fresh snapshot for the backup; the last one is used");
+        }
+        loop {
+            if !store.step()? {
+                match self.channels.take() {
+                    Some(ch) => store.put_snapshot(SnapKind::Channels, &ch)?,
+                    None => break,
+                }
+            }
+            if HALT.signaled() {
+                info!("sd: backup not started: halting");
+                return Ok(());
+            }
+            embassy_futures::yield_now().await;
+        }
+        while self.flush(store, true)? {}
+        self.checkpoint(store)?;
+
+        let identity = if include_identity {
+            let k = fetch_identity().await;
+            if k.is_none() {
+                // No passphrase was made yet: nothing to take back.
+                warn!("sd: the node key is not available; backup not made");
+                return Ok(());
+            }
+            k
+        } else {
+            None
+        };
+        let st = UI_BRIDGE.handle().status();
+        let meta = ExportMeta {
+            node_name: st.name.as_str().into(),
+            public_key: st.pub_key,
+            firmware: st.firmware.into(),
+            created: st.clock.unwrap_or(0),
+            identity,
+        };
+        let estimate = 4096 + u64::from(store.record_count()) * 260;
+
+        let pass = em_sdstore::passphrase(&mut self.rng);
+        if !SD.put_passphrase(&pass) {
+            error!("sd: the passphrase does not fit the UI; backup not made");
+            return Ok(());
+        }
+        #[cfg(feature = "sd-bench")]
+        warn!("sd-bench: backup passphrase {}", pass.as_str());
+
+        let mut file = match store.backup_create() {
+            Ok(f) => f,
+            Err(e) => {
+                SD.discard_passphrase();
+                return Err(e);
+            }
+        };
+        let number = file.number();
+        let mut ex = store.export_begin(meta);
+        let r = self
+            .write_backup(store, &mut file, &mut ex, pass, estimate)
+            .await;
+        if ex.damaged() > 0 {
+            warn!(
+                "sd: backup {number}: {} damaged part(s) skipped",
+                ex.damaged()
+            );
+            self.status.damaged = true;
+        }
+        store.export_end(ex);
+        match r {
+            Ok(true) => {
+                store.backup_close(file)?;
+                self.last_backup_no = Some(number);
+                self.status.backups = store.backup_count()?;
+                // The time goes into the card's manifest, so it is still shown after a
+                // restart. Without a clock there is no time to keep.
+                if let Some(t) = UI_BRIDGE.handle().status().clock {
+                    let c = store.set_last_backup(t)?;
+                    // That commit also took the records appended so far.
+                    self.appended = false;
+                    self.last_checkpoint = now_ms();
+                    note_counter(&self.card_id, c);
+                }
+                self.status.last_backup = store.last_backup();
+                info!(
+                    "sd: backup {number} written in {} ms",
+                    t0.elapsed().as_millis()
+                );
+                Ok(())
+            }
+            Ok(false) => {
+                info!("sd: backup {number} cancelled (by the user or a halt)");
+                SD.discard_passphrase();
+                store.backup_discard(file)
+            }
+            Err(e) => {
+                warn!("sd: backup {number} failed: {e}");
+                SD.discard_passphrase();
+                let d = store.backup_discard(file);
+                if fatal(e) {
+                    return Err(e);
+                }
+                d
+            }
+        }
+    }
+
+    /// Encrypts the export into `file`. `Ok(false)`: cancelled by the user.
+    async fn write_backup(
+        &mut self,
+        store: &mut Store,
+        file: &mut BackupFile,
+        ex: &mut Export,
+        pass: em_sdstore::Passphrase,
+        estimate: u64,
+    ) -> Result<bool, SdError> {
+        let mut out: Vec<u8> = Vec::new();
+        out.try_reserve_exact(CHUNK_SIZE + 512)
+            .map_err(|_| SdError::Full)?;
+        let t0 = Instant::now();
+        let mut w = {
+            let mut emit = |b: &[u8]| {
+                out.extend_from_slice(b);
+                true
+            };
+            AgeWriter::new(
+                pass.as_bytes(),
+                DEFAULT_WRITE_LOG_N,
+                &mut self.rng,
+                &mut emit,
+            )
+            .map_err(|_| SdError::Full)?
+        };
+        // The writer holds only keys derived from it: the passphrase goes now.
+        drop(pass);
+        info!("sd: backup key derived in {} ms", t0.elapsed().as_millis());
+        let mut piece = Zeroizing::new([0u8; EXPORT_PIECE]);
+        let mut done = 0u64;
+        let mut last_pct = 0;
+        loop {
+            if !self.drain(store, file, &mut out).await? {
+                return Ok(false);
+            }
+            if HALT.signaled() {
+                return Ok(false);
+            }
+            let n = store.export_fill(ex, &mut piece[..])?;
+            if n == 0 {
+                break;
+            }
+            done += n as u64;
+            let mut emit = |b: &[u8]| {
+                out.extend_from_slice(b);
+                true
+            };
+            w.push(&piece[..n], &mut emit).map_err(|_| SdError::Full)?;
+            let pct = sd_policy::pct(done, estimate.max(done + 1));
+            if pct != last_pct {
+                last_pct = pct;
+                self.set_state(StorageState::Working {
+                    what: StorageJob::Backup,
+                    pct,
+                });
+            }
+            // Journaling goes on during a long backup.
+            self.flush(store, false)?;
+        }
+        piece.zeroize();
+        {
+            let mut emit = |b: &[u8]| {
+                out.extend_from_slice(b);
+                true
+            };
+            w.finish(&mut emit).map_err(|_| SdError::Full)?;
+        }
+        self.drain(store, file, &mut out).await
+    }
+
+    /// Writes the encrypted bytes waiting in `out` to the backup file, a piece per step.
+    /// `Ok(false)` when the user asked to delete the backup meanwhile, or the node is halting.
+    async fn drain(
+        &mut self,
+        store: &mut Store,
+        file: &mut BackupFile,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, SdError> {
+        let mut at = 0;
+        while at < out.len() {
+            let end = (at + BACKUP_WRITE).min(out.len());
+            store.backup_write(file, &out[at..end])?;
+            at = end;
+            embassy_futures::yield_now().await;
+            if HALT.signaled() {
+                out.clear();
+                return Ok(false);
+            }
+            while let Some(c) = SD.take_command() {
+                if c == StorageCommand::DeleteBackup {
+                    out.clear();
+                    return Ok(false);
+                }
+                info!("sd: command {c:?} ignored during a backup");
+            }
+        }
+        out.clear();
+        Ok(true)
+    }
+}
+
+/// Opens the store on `card` with this task's RNG.
+fn open(
+    card: Card,
+    root: Zeroizing<[u8; 32]>,
+    create: bool,
+) -> Result<(Store, OpenReport), OpenError> {
+    let rng = SdRng::new().ok_or(OpenError::Card)?;
+    SdStore::open(card, root, rng, create, &mut min_counter)
+}

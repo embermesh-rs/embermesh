@@ -13,6 +13,7 @@
 // wasm-bindgen copies the Rust names into the generated .d.ts.
 #![allow(non_snake_case)]
 
+use em_age::{AgeError, DEFAULT_MAX_LOG_N};
 use em_backup::archive::{pack_archive, unpack_archive};
 use em_backup::drive::{
     AppKind, BootInfo, Known, app_from_current_uf2, bond_from_current_uf2, check_boot_info,
@@ -743,6 +744,46 @@ pub fn pack_archive_js(
     Ok(take_bytes(tar))
 }
 
+/// The error of a failed [`decrypt_backup`], with a stable code and a message for the user.
+fn age_error(e: AgeError) -> WebError {
+    match e {
+        AgeError::Format => WebError::new(
+            "E_AGE_FORMAT",
+            "this is not an EmberMesh backup file (an age file encrypted to a passphrase)",
+        ),
+        AgeError::WorkFactor => WebError::new(
+            "E_AGE_WORK_FACTOR",
+            "this file asks for more memory than this page opens (scrypt work factor too high)",
+        ),
+        AgeError::BadPassphrase => WebError::new(
+            "E_AGE_BAD_PASSPHRASE",
+            "wrong passphrase: it does not open this file",
+        ),
+        AgeError::Corrupt => {
+            WebError::new("E_AGE_CORRUPT", "the backup file is damaged or incomplete")
+        }
+        AgeError::Memory => WebError::no_memory(),
+        // The writer's error; the reader never returns it. Not a panic, whatever happens.
+        AgeError::Sink => WebError::new("E_AGE_INTERNAL", "could not read the backup file"),
+    }
+}
+
+/// Opens a T-Deck backup file (age v1, one scrypt passphrase stanza, work factor up to 2^18)
+/// and returns its payload (JSON Lines). The passphrase is taken by value and zeroed, and so
+/// is the plaintext once copied out; the returned array is the caller's to drop.
+/// Throws `E_AGE_FORMAT`, `E_AGE_WORK_FACTOR`, `E_AGE_BAD_PASSPHRASE`, `E_AGE_CORRUPT` or
+/// `E_NO_MEMORY`.
+#[wasm_bindgen(js_name = decryptBackup, unchecked_return_type = "Uint8Array")]
+pub fn decrypt_backup(
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] file: &[u8],
+    passphrase: String,
+) -> Out<Uint8Array> {
+    let passphrase = Zeroizing::new(passphrase);
+    let plain =
+        em_age::decrypt(file, passphrase.as_bytes(), DEFAULT_MAX_LOG_N).map_err(age_error)?;
+    Ok(take_bytes(plain))
+}
+
 /// Reads and checks a backup archive (a ustar tar) for the board. The tar is taken by value
 /// and zeroed before it is freed, so the files (private keys) do not stay in this module's
 /// memory.
@@ -839,6 +880,28 @@ pub fn envelope_parse_js(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decrypt_backup_opens_a_reference_file_and_maps_errors() {
+        let file = include_bytes!("../../em-age/tests/fixtures/age-go-logn10.age");
+        let pass = "em-age-fixture-passphrase";
+        let plain = em_age::decrypt(file, pass.as_bytes(), DEFAULT_MAX_LOG_N).unwrap();
+        assert!(plain.starts_with(b"em-age interop fixture\n"));
+
+        let wrong = em_age::decrypt(file, b"nope", DEFAULT_MAX_LOG_N).unwrap_err();
+        assert_eq!(age_error(wrong).code, "E_AGE_BAD_PASSPHRASE");
+        let junk = em_age::decrypt(b"not age", b"x", DEFAULT_MAX_LOG_N).unwrap_err();
+        assert_eq!(age_error(junk).code, "E_AGE_FORMAT");
+        let mut cut = file.to_vec();
+        cut.truncate(cut.len() - 5);
+        let e = em_age::decrypt(&cut, pass.as_bytes(), DEFAULT_MAX_LOG_N).unwrap_err();
+        assert_eq!(age_error(e).code, "E_AGE_CORRUPT");
+        let big = include_bytes!("../../em-age/tests/fixtures/age-go-logn18.age");
+        let e = em_age::decrypt(big, pass.as_bytes(), 10).unwrap_err();
+        assert_eq!(age_error(e).code, "E_AGE_WORK_FACTOR");
+        assert_eq!(age_error(AgeError::Memory).code, "E_NO_MEMORY");
+        assert_eq!(age_error(AgeError::Sink).code, "E_AGE_INTERNAL");
+    }
 
     #[test]
     fn every_board_has_a_backup_layout_with_the_same_chip() {

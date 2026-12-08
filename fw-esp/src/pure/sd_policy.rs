@@ -1,0 +1,293 @@
+//! The T-Deck storage task's pure parts: the rollback-counter table kept in the node's internal
+//! flash (`/sd_ctr`), and the timing rules for journal flushes, manifest checkpoints and counter
+//! writes.
+//!
+//! `/sd_ctr` is an EmberMesh-only file. It maps a card folder's id (16 bytes, from the folder's
+//! plaintext header) to the highest manifest counter the node has seen committed on that card. A
+//! card whose manifest is older than its entry was rolled back (an older copy put back); the store
+//! then waits for the user. Layout: `"EMC1" | count u8 | count * (card_id[16] | counter u64 LE)`,
+//! the most recently used entry last. A damaged file reads as an empty table.
+
+use heapless::Vec;
+
+/// The file in the node's internal flash.
+pub const PATH: &str = "/sd_ctr";
+/// The file's first four bytes.
+pub const MAGIC: [u8; 4] = *b"EMC1";
+/// Cards remembered; the least recently used one goes when a new card comes.
+pub const ENTRIES: usize = 8;
+/// Bytes of one entry.
+pub const ENTRY_LEN: usize = 24;
+/// Bytes of a full file.
+pub const FILE_MAX: usize = 5 + ENTRIES * ENTRY_LEN;
+
+/// Journal records written in one flush (one store step).
+pub const FLUSH_RECORDS: usize = 8;
+/// The oldest waiting record is written at the latest this long after it was queued, ms.
+pub const FLUSH_AGE_MS: u32 = 2_000;
+/// Waiting records are written once the UI has had no input for this long, ms.
+pub const FLUSH_UI_IDLE_MS: u32 = 300;
+/// While new records come in, the manifest is committed this often, ms.
+pub const CHECKPOINT_MS: u32 = 5 * 60_000;
+/// `/sd_ctr` is written at most this often, ms (each write masks interrupts for tens of ms).
+pub const CTR_WRITE_MS: u32 = 10 * 60_000;
+
+/// One card's counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// The card folder's id.
+    pub card_id: [u8; 16],
+    /// The highest committed manifest counter seen on it.
+    pub counter: u64,
+}
+
+/// The table of `/sd_ctr`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CtrTable {
+    entries: Vec<Entry, ENTRIES>,
+}
+
+impl CtrTable {
+    /// An empty table.
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Reads a file's bytes; anything malformed gives an empty table.
+    pub fn parse(b: &[u8]) -> Self {
+        let mut t = Self::new();
+        if b.len() < 5 || b[..4] != MAGIC {
+            return t;
+        }
+        let n = usize::from(b[4]);
+        if n > ENTRIES || b.len() != 5 + n * ENTRY_LEN {
+            return t;
+        }
+        for e in b[5..].chunks_exact(ENTRY_LEN) {
+            let mut card_id = [0u8; 16];
+            card_id.copy_from_slice(&e[..16]);
+            let mut c = [0u8; 8];
+            c.copy_from_slice(&e[16..]);
+            // Cannot fail: n <= ENTRIES.
+            let _ = t.entries.push(Entry {
+                card_id,
+                counter: u64::from_le_bytes(c),
+            });
+        }
+        t
+    }
+
+    /// Writes the file into `out`; returns its length.
+    pub fn encode(&self, out: &mut [u8; FILE_MAX]) -> usize {
+        out[..4].copy_from_slice(&MAGIC);
+        out[4] = self.entries.len() as u8;
+        let mut at = 5;
+        for e in &self.entries {
+            out[at..at + 16].copy_from_slice(&e.card_id);
+            out[at + 16..at + ENTRY_LEN].copy_from_slice(&e.counter.to_le_bytes());
+            at += ENTRY_LEN;
+        }
+        at
+    }
+
+    /// The counter recorded for `card_id` (0 when unknown).
+    pub fn get(&self, card_id: &[u8; 16]) -> u64 {
+        self.entries
+            .iter()
+            .find(|e| &e.card_id == card_id)
+            .map_or(0, |e| e.counter)
+    }
+
+    /// Records `counter` for `card_id`. A counter never goes down here (only
+    /// [`set`](Self::set) lowers one, after the user accepted an older card). Returns whether
+    /// the table changed.
+    pub fn note(&mut self, card_id: &[u8; 16], counter: u64) -> bool {
+        if self.get(card_id) >= counter && self.entries.iter().any(|e| &e.card_id == card_id) {
+            return false;
+        }
+        self.set(card_id, counter);
+        true
+    }
+
+    /// Sets `card_id`'s counter (also lower than before) and makes it the most recently used
+    /// entry; the least recently used entry goes when the table is full.
+    pub fn set(&mut self, card_id: &[u8; 16], counter: u64) {
+        if let Some(i) = self.entries.iter().position(|e| &e.card_id == card_id) {
+            self.entries.remove(i);
+        } else if self.entries.is_full() {
+            self.entries.remove(0);
+        }
+        // Cannot fail: there is room now.
+        let _ = self.entries.push(Entry {
+            card_id: *card_id,
+            counter,
+        });
+    }
+
+    /// Entries in the table.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// True when the table is empty.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// `b - a` on the wrapping millisecond clock, 0 when `b` is before `a`.
+pub fn since(a: u32, b: u32) -> u32 {
+    let d = b.wrapping_sub(a);
+    if (d as i32) < 0 { 0 } else { d }
+}
+
+/// Whether waiting journal records should be written now: a full batch, the oldest waiting
+/// [`FLUSH_AGE_MS`], or the UI idle for [`FLUSH_UI_IDLE_MS`].
+pub fn flush_due(waiting: usize, oldest_age_ms: u32, ui_idle_ms: u32) -> bool {
+    waiting >= FLUSH_RECORDS
+        || (waiting > 0 && (oldest_age_ms >= FLUSH_AGE_MS || ui_idle_ms >= FLUSH_UI_IDLE_MS))
+}
+
+/// Whether the manifest should be committed: records were appended since the last commit and
+/// [`CHECKPOINT_MS`] passed since it.
+pub fn checkpoint_due(appended: bool, last_ms: u32, now_ms: u32) -> bool {
+    appended && since(last_ms, now_ms) >= CHECKPOINT_MS
+}
+
+/// Whether `/sd_ctr` may be written: the table changed since the last write, and the last write
+/// (if any this boot) is [`CTR_WRITE_MS`] ago.
+pub fn ctr_write_due(changed: bool, last_write_ms: Option<u32>, now_ms: u32) -> bool {
+    changed && last_write_ms.is_none_or(|t| since(t, now_ms) >= CTR_WRITE_MS)
+}
+
+/// Bytes to whole MB (10^6, as card makers count), saturating.
+pub fn mb(bytes: u64) -> u32 {
+    u32::try_from(bytes / 1_000_000).unwrap_or(u32::MAX)
+}
+
+/// Progress in percent of `done` out of an `estimate`, held at 99 until the job ends.
+pub fn pct(done: u64, estimate: u64) -> u8 {
+    if estimate == 0 {
+        return 0;
+    }
+    (done.saturating_mul(100) / estimate).min(99) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(n: u8) -> [u8; 16] {
+        [n; 16]
+    }
+
+    #[test]
+    fn table_roundtrips() {
+        let mut t = CtrTable::new();
+        assert!(t.is_empty());
+        let mut out = [0u8; FILE_MAX];
+        let n = t.encode(&mut out);
+        assert_eq!(n, 5);
+        assert_eq!(CtrTable::parse(&out[..n]), t);
+        t.set(&id(1), 7);
+        t.set(&id(2), u64::MAX);
+        let n = t.encode(&mut out);
+        assert_eq!(n, 5 + 2 * ENTRY_LEN);
+        let back = CtrTable::parse(&out[..n]);
+        assert_eq!(back, t);
+        assert_eq!(back.get(&id(1)), 7);
+        assert_eq!(back.get(&id(2)), u64::MAX);
+        assert_eq!(back.get(&id(3)), 0, "unknown card");
+    }
+
+    #[test]
+    fn damaged_files_read_as_empty() {
+        let mut t = CtrTable::new();
+        t.set(&id(1), 7);
+        let mut out = [0u8; FILE_MAX];
+        let n = t.encode(&mut out);
+        let good = &out[..n];
+        assert_eq!(CtrTable::parse(&[]), CtrTable::new());
+        assert_eq!(CtrTable::parse(&good[..4]), CtrTable::new());
+        assert_eq!(CtrTable::parse(&good[..n - 1]), CtrTable::new(), "short");
+        let mut long = good.to_vec();
+        long.push(0);
+        assert_eq!(CtrTable::parse(&long), CtrTable::new(), "long");
+        let mut bad = good.to_vec();
+        bad[0] = b'X';
+        assert_eq!(CtrTable::parse(&bad), CtrTable::new(), "magic");
+        let mut many = [0u8; 5 + 9 * ENTRY_LEN];
+        many[..4].copy_from_slice(&MAGIC);
+        many[4] = 9;
+        assert_eq!(CtrTable::parse(&many), CtrTable::new(), "too many entries");
+    }
+
+    #[test]
+    fn note_only_raises_and_set_can_lower() {
+        let mut t = CtrTable::new();
+        assert!(t.note(&id(1), 0), "a new card is recorded, even at 0");
+        assert!(!t.note(&id(1), 0));
+        assert!(t.note(&id(1), 5));
+        assert!(!t.note(&id(1), 4), "never lowered by note");
+        assert_eq!(t.get(&id(1)), 5);
+        t.set(&id(1), 2);
+        assert_eq!(t.get(&id(1)), 2, "an accepted rollback lowers it");
+    }
+
+    #[test]
+    fn least_recently_used_card_goes() {
+        let mut t = CtrTable::new();
+        for n in 0..ENTRIES as u8 {
+            t.note(&id(n), u64::from(n) + 1);
+        }
+        assert_eq!(t.len(), ENTRIES);
+        // Card 0 used again: card 1 is now the oldest.
+        t.note(&id(0), 50);
+        t.note(&id(100), 1);
+        assert_eq!(t.len(), ENTRIES);
+        assert_eq!(t.get(&id(0)), 50);
+        assert_eq!(t.get(&id(1)), 0, "evicted");
+        assert_eq!(t.get(&id(100)), 1);
+        let mut out = [0u8; FILE_MAX];
+        let n = t.encode(&mut out);
+        assert_eq!(n, FILE_MAX);
+        assert_eq!(CtrTable::parse(&out[..n]), t);
+    }
+
+    #[test]
+    fn flush_rules() {
+        assert!(!flush_due(0, 99_999, 99_999), "nothing waits");
+        assert!(flush_due(8, 0, 0), "a full batch");
+        assert!(flush_due(9, 0, 0));
+        assert!(!flush_due(7, 1_999, 299));
+        assert!(flush_due(1, 2_000, 0), "the oldest waited 2 s");
+        assert!(flush_due(1, 0, 300), "the UI is idle");
+    }
+
+    #[test]
+    fn checkpoint_and_counter_write_rules() {
+        assert!(!checkpoint_due(false, 0, CHECKPOINT_MS * 3));
+        assert!(!checkpoint_due(true, 1000, 1000 + CHECKPOINT_MS - 1));
+        assert!(checkpoint_due(true, 1000, 1000 + CHECKPOINT_MS));
+        // Across the clock's wrap.
+        assert!(checkpoint_due(true, u32::MAX - 10, CHECKPOINT_MS));
+        assert!(ctr_write_due(true, None, 0), "the first write of a boot");
+        assert!(!ctr_write_due(false, None, 0));
+        assert!(!ctr_write_due(true, Some(5), 5 + CTR_WRITE_MS - 1));
+        assert!(ctr_write_due(true, Some(5), 5 + CTR_WRITE_MS));
+        assert_eq!(since(10, 5), 0, "a time in the future");
+    }
+
+    #[test]
+    fn sizes_and_progress() {
+        assert_eq!(mb(0), 0);
+        assert_eq!(mb(31_914_983_424), 31_914);
+        assert_eq!(mb(u64::MAX), u32::MAX);
+        assert_eq!(pct(0, 0), 0);
+        assert_eq!(pct(50, 100), 50);
+        assert_eq!(pct(100, 100), 99, "held below 100 until the end");
+        assert_eq!(pct(500, 100), 99);
+    }
+}
