@@ -491,6 +491,12 @@ pub struct CompanionHandler {
     /// entries, is not silently overwritten), and nothing is upgraded.
     #[cfg(feature = "crypto-v2")]
     pub(crate) crypto_damaged: bool,
+    /// What the on-device UI has not drained yet: received messages and matched ACKs.
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub(crate) ui_tap: crate::ui_tap::TapRing,
+    /// Moves on every contact or channel table change, so the UI knows to copy them again.
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub(crate) ui_gen: u32,
 }
 
 impl fmt::Debug for CompanionHandler {
@@ -580,6 +586,10 @@ impl CompanionHandler {
             last_ts: LastTs::new(),
             #[cfg(feature = "crypto-v2")]
             crypto_damaged: false,
+            #[cfg(any(test, feature = "ui-tap"))]
+            ui_tap: crate::ui_tap::TapRing::new(),
+            #[cfg(any(test, feature = "ui-tap"))]
+            ui_gen: 0,
         }
     }
 
@@ -703,6 +713,10 @@ impl CompanionHandler {
 
     /// `markContactsDirty`.
     pub(crate) fn mark_contacts_dirty(&mut self, now: u32, substantive: bool) {
+        #[cfg(any(test, feature = "ui-tap"))]
+        {
+            self.ui_gen = self.ui_gen.wrapping_add(1);
+        }
         if substantive {
             self.dirty_contacts = Some(now.wrapping_add(LAZY_WRITE_DELAY_MS));
         } else if self.dirty_contacts.is_none() {
@@ -722,6 +736,10 @@ impl CompanionHandler {
 
     /// `markChannelsDirty`.
     pub(crate) fn mark_channels_dirty(&mut self, now: u32) {
+        #[cfg(any(test, feature = "ui-tap"))]
+        {
+            self.ui_gen = self.ui_gen.wrapping_add(1);
+        }
         self.dirty_channels = Some(now.wrapping_add(LAZY_WRITE_DELAY_MS));
     }
 
@@ -901,6 +919,15 @@ impl CompanionHandler {
         if let Some(n) = msg.encode(&mut frame) {
             self.offline.push(&frame[..n], self.sync_pending);
         }
+        #[cfg(any(test, feature = "ui-tap"))]
+        self.ui_tap.push_msg(
+            crate::ui_tap::TapFrom::Contact(msg.sender_prefix),
+            txt_type,
+            sender_timestamp,
+            msg.path_len,
+            msg.snr_x4,
+            text,
+        );
     }
 
     /// Notes a message that passed its MAC and was queued for the app, so damaged copies of it
@@ -1283,6 +1310,8 @@ impl ChatHandler for CompanionHandler {
             buf[1..5].copy_from_slice(data);
             buf[5..9].copy_from_slice(&now.wrapping_sub(e.sent_time).to_le_bytes());
             self.push(&buf);
+            #[cfg(any(test, feature = "ui-tap"))]
+            self.ui_tap.push_ack(ack, now.wrapping_sub(e.sent_time));
             return ctx.tables().contact_index(&e.pub_key, PUB_KEY_SIZE);
         }
         ctx.check_connections_ack(data)
@@ -1498,6 +1527,17 @@ impl ChatHandler for CompanionHandler {
         self.push_msg_waiting(now);
         if idx != 0xFF {
             self.note_intact(DmgTarget::Channel(idx), timestamp, text);
+        }
+        #[cfg(any(test, feature = "ui-tap"))]
+        if idx != 0xFF {
+            self.ui_tap.push_msg(
+                crate::ui_tap::TapFrom::Channel(idx),
+                msg.txt_type,
+                timestamp,
+                msg.path_len,
+                msg.snr_x4,
+                text,
+            );
         }
     }
 

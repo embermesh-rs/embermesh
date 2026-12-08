@@ -99,6 +99,12 @@ pub trait MeshHooks {
     /// with the wall clock.
     fn on_ui(&mut self, _snap: &UiSnap, _rtc_now: u32) {}
 
+    /// Once per iteration, after the step, with the role's on-device chat UI side (only roles
+    /// that have one): the platform hands it to the UI bridge
+    /// ([`UiBridge::exchange`](crate::ui_bridge::UiBridge::exchange)). Default: nothing.
+    #[cfg(any(test, feature = "ui"))]
+    fn ui_exchange(&mut self, _role: &mut dyn embermesh::ui_tap::UiRole, _sys: &mut Sys<'_>) {}
+
     /// At a factory reset, before the volume is formatted and with the erase-pending marker
     /// set: erase the BLE bonds (the bond region and the stack's copy). A failure must not
     /// return: abort, so the marker stays and the next boot retries.
@@ -265,6 +271,10 @@ async fn mesh_iteration<Ro: Role + Persist<S> + RoleInfo, S: Storage>(
         d.role_mut().ui_snapshot(&mut snap, now);
         snap.tx_off = !io.radio.tx_gate().is_open();
         hooks.on_ui(&snap, now);
+    }
+    #[cfg(any(test, feature = "ui"))]
+    if let Some(u) = d.role_mut().ui_role() {
+        hooks.ui_exchange(u, &mut io.sys());
     }
     if !step.save.is_empty() || step.blob_read.is_some() || step.factory_reset || step.dump_log {
         if step.factory_reset {

@@ -14,12 +14,16 @@
 //!   frame helpers.
 //! - `rtt-log`: RTT log sink (dev only).
 //! - `frame-hexdump`: dump frames to the log, redacting secret-bearing opcodes (off).
+//! - `ui`: the on-device chat UI bridge (`ui_bridge`) over the companion's UI tap; needs a heap.
 
 #![no_std]
 #![deny(unsafe_code)]
 
 #[cfg(test)]
 extern crate std;
+// The UI bridge keeps its history on the heap.
+#[cfg(any(test, feature = "ui"))]
+extern crate alloc;
 
 // Dependencies the skeleton does not call yet (later modules use them).
 use rand_core as _;
@@ -40,6 +44,8 @@ pub mod signals;
 pub mod storage;
 #[cfg(feature = "usb-trace")]
 pub mod trace;
+#[cfg(any(test, feature = "ui"))]
+pub mod ui_bridge;
 pub mod uplink;
 
 pub use clock::RetainedSink;

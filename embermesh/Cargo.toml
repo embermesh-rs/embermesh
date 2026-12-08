@@ -27,6 +27,10 @@ testkit = []
 # policy (`/crypto_pol`, `get/set crypto*`) over meshcore's FluxCore-compatible AES-SIV envelope.
 # `cargo xtask build <board> companion --crypto-v2` builds a `-cryptov2` bench image with it.
 crypto-v2 = ["meshcore/crypto-v2"]
+# The on-device chat UI tap of the companion role (`ui_tap`): received messages and matched ACKs
+# in a small ring, UI commands through the role's send paths, read-only table views. Only the
+# T-Deck image enables it (through em-app's `ui`); the unit tests always build it.
+ui-tap = []
 
 [dev-dependencies]
 # The kiss_session vector replay (roles/kiss/tests.rs) reads ember-meshcore/vectors/framing.json.

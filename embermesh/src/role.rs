@@ -119,6 +119,12 @@ pub trait Role {
     /// it must not change what the role does. The default fills nothing.
     fn ui_snapshot(&mut self, _out: &mut crate::ui::UiSnap, _rtc_now: u32) {}
 
+    /// The role's on-device chat UI side, if it has one (the companion). The default has none.
+    #[cfg(any(test, feature = "ui-tap"))]
+    fn ui_role(&mut self) -> Option<&mut dyn crate::ui_tap::UiRole> {
+        None
+    }
+
     /// When the find-me alert ends on the role's ms clock (bit 0 forced set); 0 = none.
     fn find_until_ms(&self) -> u32 {
         0

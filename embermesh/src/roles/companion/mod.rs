@@ -33,6 +33,8 @@ mod routing_tests;
 #[cfg(test)]
 mod tests;
 mod timesync;
+#[cfg(any(test, feature = "ui-tap"))]
+mod ui_host;
 pub mod vcontact;
 
 use core::fmt;
@@ -1760,6 +1762,11 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
 
     fn find_until_ms(&self) -> u32 {
         self.zc.inner().handler().find.until_ms()
+    }
+
+    #[cfg(any(test, feature = "ui-tap"))]
+    fn ui_role(&mut self) -> Option<&mut dyn crate::ui_tap::UiRole> {
+        Some(self)
     }
 
     fn ui_snapshot(&mut self, out: &mut crate::ui::UiSnap, rtc_now: u32) {
