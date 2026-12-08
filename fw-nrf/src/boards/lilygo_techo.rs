@@ -108,6 +108,8 @@ pub static SPEC: BoardSpec = BoardSpec {
         prev_wakes_only: true,
         // No buzzer on the T-Echo (ZephCore board.conf: "no buzzer, e-ink device").
         buzzer: false,
+        // Two buttons: the user button and the touch pad.
+        single_button: false,
         // Messages redraw the e-paper without lighting it; the touch pad lights it.
         manual_light: true,
     }),
@@ -124,6 +126,8 @@ pub static SPEC: BoardSpec = BoardSpec {
     // rails as well saves current is a System OFF measurement, not a ZephCore fact.
     off_pins: &[(1, 11, Level::Low)],
     // An SX1262 board.
+    // ZephCore's default TX power (no `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` in `board.conf`).
+    default_tx_dbm: None,
     lr2021: None,
 };
 
@@ -188,7 +192,7 @@ impl BoardDef for LilygoTecho {
             // sw0 = user_button (P1.10: next page, taps and holds) and the touch pad (P0.11).
             buttons: Some(DisplayButtons {
                 next: GpioInput::new(p.P1_10, Pull::Up),
-                prev: GpioInput::new(p.P0_11, Pull::Up),
+                prev: Some(GpioInput::new(p.P0_11, Pull::Up)),
             }),
         });
         #[cfg(not(feature = "display"))]
@@ -207,6 +211,7 @@ impl BoardDef for LilygoTecho {
             busy: p.P0_17.into(),
             dio1: p.P0_20.into(),
             rx_en: None,
+            tx_en: None,
         };
         let battery = BatteryHw {
             spec: SPEC.battery.expect("the T-Echo measures its battery"),

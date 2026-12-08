@@ -92,12 +92,16 @@ pub fn parse_boot_info(text: &str) -> Result<BootInfo> {
 /// `rak3401-1w` and `rak4631` share one bootloader identity (the stock RAK bootloader reports
 /// WisBlock RAK4631 on both), so a drive can never tell them apart: they have the same family
 /// words, and the caller's explicit board name and `--serial` are the only guard between them.
-const NRF52_BOARDS: [&str; 5] = [
+/// `heltec-t1` and `heltec-t096` share the family word `heltec` (no T096 bootloader has been seen,
+/// so a plain Heltec id is accepted for both), but an id that names one of them is refused for
+/// the other ([`sibling_words`]).
+const NRF52_BOARDS: [&str; 6] = [
     "xiao-nrf52840",
     "heltec-t1",
     "rak3401-1w",
     "rak4631",
     "lilygo-techo",
+    "heltec-t096",
 ];
 
 /// The words that put a Model or Board-ID in a board's family.
@@ -105,9 +109,30 @@ fn family_words(board: &str) -> &'static [&'static str] {
     match board {
         "xiao-nrf52840" => &["xiao", "seeed"],
         "heltec-t1" => &["heltec", "mesh-node-t1"],
+        "heltec-t096" => &["heltec", "t096"],
         "rak3401-1w" | "rak4631" => &["rak"],
         "lilygo-techo" => &["techo", "t-echo", "t_echo", "lilygo"],
         _ => &[],
+    }
+}
+
+/// The words that put a Model or Board-ID on a board's sibling, which shares its family words, and
+/// that sibling's name. Checked before the family words: a T1 id (`Heltec-T1`, the OTAFIX
+/// bootloader's, or `mesh-node-t1`) is refused for the T096, and a T096 id for the T1.
+fn sibling_words(board: &str) -> Option<(&'static [&'static str], &'static str)> {
+    match board {
+        "heltec-t096" => Some((
+            &[
+                "heltec-t1",
+                "heltec_t1",
+                "heltec t1",
+                "mesh-node-t1",
+                "mesh node t1",
+            ],
+            "heltec-t1",
+        )),
+        "heltec-t1" => Some((&["t096"], "heltec-t096")),
+        _ => None,
     }
 }
 
@@ -138,10 +163,14 @@ pub fn check_boot_info(info: &BootInfo, board: &str) -> Result<bool> {
     }
     let text = format!("{} {}", info.model, info.board_id).to_ascii_lowercase();
     let hits = |b: &str| family_words(b).iter().any(|w| has_word(&text, w));
-    if hits(board) {
-        return Ok(true);
-    }
-    let other = NRF52_BOARDS.into_iter().find(|b| *b != board && hits(b));
+    let sibling = sibling_words(board)
+        .filter(|(words, _)| words.iter().any(|w| has_word(&text, w)))
+        .map(|(_, b)| b);
+    let other = match sibling {
+        Some(b) => Some(b),
+        None if hits(board) => return Ok(true),
+        None => NRF52_BOARDS.into_iter().find(|b| *b != board && hits(b)),
+    };
     match other {
         Some(b) => Err(Error::new(
             ErrorKind::OtherBoard,
@@ -392,6 +421,64 @@ mod tests {
     }
 
     #[test]
+    fn the_two_heltec_boards_share_a_family_but_not_their_own_ids() {
+        let info = |model: &str, id: &str| BootInfo {
+            version: "UF2 Bootloader 0.6.1".into(),
+            model: model.into(),
+            board_id: id.into(),
+            softdevice: None,
+        };
+        // No T096 bootloader has been seen: a plain Heltec id is accepted for both Heltec boards
+        // (the explicit board name and `--serial` are the guard), and the other families refuse it.
+        let plain = info("", "Heltec nRF52840");
+        assert!(check_boot_info(&plain, "heltec-t096").unwrap());
+        assert!(check_boot_info(&plain, "heltec-t1").unwrap());
+        // A T096 id is the T096's and refused for the T1.
+        for t096 in [
+            info("", "Heltec_T096_nRF52840"),
+            info("Heltec Mesh Node T096", ""),
+        ] {
+            assert!(check_boot_info(&t096, "heltec-t096").unwrap());
+            let e = check_boot_info(&t096, "heltec-t1").unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::OtherBoard);
+            assert!(e.to_string().contains("heltec-t096"), "{e}");
+        }
+        // A T1 id (the stock one, the OTAFIX bootloader's `Heltec-T1`, `mesh-node-t1`, the
+        // model line) is the T1's and refused for the T096.
+        for t1 in [
+            info("", "Heltec_T1_nRF52840"),
+            info("m", "Heltec-T1"),
+            info("", "mesh-node-t1"),
+            info("Heltec Mesh Node T1", ""),
+        ] {
+            assert!(check_boot_info(&t1, "heltec-t1").unwrap(), "{t1:?}");
+            let e = check_boot_info(&t1, "heltec-t096").unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::OtherBoard, "{t1:?}");
+            assert!(e.to_string().contains("heltec-t1,"), "{e}");
+        }
+        for id in [
+            "Heltec_T096_nRF52840",
+            "Heltec_T1_nRF52840",
+            "Heltec nRF52840",
+        ] {
+            for other in ["xiao-nrf52840", "rak3401-1w", "rak4631", "lilygo-techo"] {
+                let e = check_boot_info(&info("", id), other).unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::OtherBoard, "{id} as {other}");
+            }
+        }
+        // A RAK id is refused for the T096.
+        let rak = info("WisBlock RAK4631", "WisBlock-RAK4631-Board");
+        let e = check_boot_info(&rak, "heltec-t096").unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::OtherBoard);
+        // The same layout as the T1, so the same app window.
+        assert_eq!(
+            app_area("heltec-t096").unwrap(),
+            app_area("heltec-t1").unwrap()
+        );
+        assert_eq!(app_area("heltec-t096").unwrap().0, 0x26000);
+    }
+
+    #[test]
     fn other_families_are_refused_for_every_board() {
         let ids = [
             ("xiao-nrf52840", "Seeed_XIAO_nRF52840_Sense"),
@@ -495,7 +582,13 @@ mod tests {
         assert_eq!(bond[0], (BOND >> 8) as u8);
         assert_eq!(bond[PAYLOAD], ((BOND + 256) >> 8) as u8);
         // Every nRF52840 board has the same window.
-        for b in ["xiao-nrf52840", "rak3401-1w", "rak4631", "lilygo-techo"] {
+        for b in [
+            "xiao-nrf52840",
+            "rak3401-1w",
+            "rak4631",
+            "lilygo-techo",
+            "heltec-t096",
+        ] {
             assert_eq!(bond_from_current_uf2(b, &cur).unwrap(), bond);
         }
         // Short, absent, mixed families, nothing, junk, wrong board.

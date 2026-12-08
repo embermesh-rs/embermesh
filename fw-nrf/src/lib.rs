@@ -708,7 +708,10 @@ impl Hooks {
 fn build_defaults(spec: &BoardSpec) -> BuildDefaults {
     let lr2021 = spec.lora.chip == em_radio::LoraChipKind::Lr2021;
     BuildDefaults {
-        tx_power_dbm: pure::radio_limits::default_tx_power_dbm(spec.lora.max_power_dbm),
+        tx_power_dbm: pure::radio_limits::default_tx_power_dbm(
+            spec.default_tx_dbm,
+            spec.lora.max_power_dbm,
+        ),
         max_tx_power_dbm: Some(spec.lora.max_power_dbm),
         bw_max_khz: pure::radio_limits::bw_max_khz(
             lr2021,

@@ -98,6 +98,8 @@ pub static SPEC: BoardSpec = BoardSpec {
     // 9.73 mA with them on and about 249 uA with them off (2026-11-26). Boot sets both high again.
     off_pins: &[(0, 21, Level::Low), (1, 2, Level::Low)],
     // An SX1262 board.
+    // ZephCore's default TX power (no `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` in `board.conf`).
+    default_tx_dbm: None,
     lr2021: None,
 };
 
@@ -138,6 +140,7 @@ impl BoardDef for Rak3401OneWatt {
             busy,
             dio1,
             rx_en: None,
+            tx_en: None,
         };
         let battery = BatteryHw {
             spec: SPEC.battery.expect("the RAK3401 measures its battery"),

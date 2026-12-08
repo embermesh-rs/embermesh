@@ -392,9 +392,87 @@ impl Swallow {
     }
 }
 
+/// What a count of taps on the next-page button does (ZephCore's `ui_task.c` actions, in the
+/// order of the board's `zephcore,input-multi-tap` tap codes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TapAction {
+    /// The next page (`KEY_1`).
+    NextPage,
+    /// The previous page (`KEY_LEFT`): only on a board with one button.
+    PrevPage,
+    /// The LED heartbeat on or off (`KEY_B`).
+    Leds,
+    /// Sound on or off (`KEY_D`): only on a board with a buzzer.
+    Buzzer,
+    /// The GPS on or off (`KEY_C`).
+    Gps,
+    /// A flood advert (`KEY_E`).
+    FloodAdvert,
+}
+
+/// The action of `taps` taps. Two buttons (the T1): 1 next page, 2 LEDs, 3 sound (only with a
+/// buzzer), 4 GPS, 5 flood advert. One button (the T096, which has no previous-page button and no
+/// buzzer): ZephCore's T096 ladder puts the previous page on 2 taps and moves the LED toggle to
+/// 3, so 1 next page, 2 previous page, 3 LEDs, 4 GPS, 5 flood advert. Any other count does
+/// nothing.
+pub fn tap_action(taps: u8, single_button: bool, buzzer: bool) -> Option<TapAction> {
+    match (taps, single_button) {
+        (1, _) => Some(TapAction::NextPage),
+        (2, true) => Some(TapAction::PrevPage),
+        (2, false) | (3, true) => Some(TapAction::Leds),
+        (3, false) => buzzer.then_some(TapAction::Buzzer),
+        (4, _) => Some(TapAction::Gps),
+        (5, _) => Some(TapAction::FloodAdvert),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_button_ladder_is_the_t1_one() {
+        use TapAction::*;
+        let got: [_; 7] = core::array::from_fn(|n| tap_action(n as u8, false, true));
+        assert_eq!(
+            got,
+            [
+                None,
+                Some(NextPage),
+                Some(Leds),
+                Some(Buzzer),
+                Some(Gps),
+                Some(FloodAdvert),
+                None
+            ]
+        );
+        // Without a buzzer the three-tap slot is dead.
+        assert_eq!(tap_action(3, false, false), None);
+        assert_eq!(tap_action(2, false, false), Some(Leds));
+    }
+
+    #[test]
+    fn one_button_ladder_is_zephcores_t096_one() {
+        use TapAction::*;
+        for buzzer in [false, true] {
+            let got: [_; 7] = core::array::from_fn(|n| tap_action(n as u8, true, buzzer));
+            assert_eq!(
+                got,
+                [
+                    None,
+                    Some(NextPage),
+                    Some(PrevPage),
+                    Some(Leds),
+                    Some(Gps),
+                    Some(FloodAdvert),
+                    None
+                ]
+            );
+        }
+        assert_eq!(tap_action(u8::MAX, true, false), None);
+        assert_eq!(tap_action(MAX_TAPS + 1, false, true), None);
+    }
 
     /// One tap of 80 ms at `at`, polled until it settles; the gesture that came out, if any.
     fn tap(t: &mut Taps, at: u32) -> Option<Gesture> {

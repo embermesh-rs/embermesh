@@ -118,6 +118,9 @@ pub struct DisplaySpec {
     /// The board has a buzzer: without one the Buzzer page, the three-tap shortcut and the
     /// melodies are left out.
     pub buzzer: bool,
+    /// The board has one button (the T096): two taps are the previous page and the LED toggle
+    /// moves to three taps, as ZephCore's T096 (`pure::taps::tap_action`).
+    pub single_button: bool,
     /// The front light is manual (a bistable panel): only the second button (the touch pad)
     /// lights it, a message does so only if the user enabled "light on message" (a long press of
     /// the second button toggles that), and boot does not. Otherwise the light follows every
@@ -167,6 +170,10 @@ pub struct BoardSpec {
     /// levels persist in System OFF, so a rail left on keeps drawing). The GPS rail has its own
     /// path ([`crate::chip::gps::shutdown`]) and the LoRa NRESET is held by the radio's sleep.
     pub off_pins: &'static [(u8, u8, Level)],
+    /// The TX power a fresh node starts with, dBm, when the board sets one (ZephCore's
+    /// `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` in its `board.conf`); `None` is the SX1262's
+    /// 22 dBm. Either way never above `lora.max_power_dbm`.
+    pub default_tx_dbm: Option<i8>,
     /// The LR2021 wiring beyond [`LoraHwCaps`] (the chip DIO that is the IRQ, the RF-switch DIOs,
     /// RX boost), on a board whose radio is an LR2021; `None` on an SX126x board. An image built
     /// with feature `lr2021` needs it.
@@ -196,6 +203,11 @@ pub struct LoraPins {
     pub dio1: Peri<'static, AnyPin>,
     /// RF switch RX enable, if the board has one.
     pub rx_en: Option<Peri<'static, AnyPin>>,
+    /// A line the radio driver holds high while it transmits and low otherwise (SX126x only), if
+    /// the board has one: the Heltec T096's FEM CTX (LNA bypass in TX, LNA in RX). Already an
+    /// output driven low: the board drives it from `take`, so it never floats, not before the
+    /// radio is built and not in the images that never build it (maint, wipe, fault console).
+    pub tx_en: Option<Output<'static>>,
 }
 
 /// The page buttons, both pulled up (low when pressed).
@@ -203,8 +215,9 @@ pub struct LoraPins {
 pub struct DisplayButtons {
     /// Next page (the user button).
     pub next: Input<'static>,
-    /// Previous page (the function button; the touch pad on the T-Echo).
-    pub prev: Input<'static>,
+    /// Previous page (the function button; the touch pad on the T-Echo); `None` on a board with
+    /// one button (the T096), which pages back with two taps instead.
+    pub prev: Option<Input<'static>>,
 }
 
 /// The display's SPIM and pins, taken by a board that has a TFT (feature `display`). The control
@@ -299,6 +312,7 @@ impl core::fmt::Debug for LoraPins {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("LoraPins")
             .field("rx_en", &self.rx_en.is_some())
+            .field("tx_en", &self.tx_en.is_some())
             .finish_non_exhaustive()
     }
 }

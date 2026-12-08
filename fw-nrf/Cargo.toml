@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.97"
 license = "MIT"
 publish = false
-description = "EmberMesh firmware for the nRF52840 boards (XIAO nRF52840, Heltec Mesh Node T1, RAK3401 1 W, LilyGo T-Echo, RAK4631 WisBlock); nRF54L15 in progress"
+description = "EmberMesh firmware for the nRF52840 boards (XIAO nRF52840, Heltec Mesh Node T1, RAK3401 1 W, LilyGo T-Echo, RAK4631 WisBlock, Heltec Mesh Node T096); nRF54L15 in progress"
 autobins = false
 
 # Separate firmware workspace: not a member of the embermesh workspace.
@@ -174,6 +174,43 @@ test = false
 bench = false
 required-features = ["nrf52840"]
 
+# The Heltec Mesh Node T096 (dev and test only: untested on hardware). cargo xtask builds the
+# companion with `display` and `gps`, the other roles but KISS with `gps`.
+[[bin]]
+name = "heltec_t096_companion"
+path = "src/bin/heltec_t096_companion.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "heltec_t096_repeater"
+path = "src/bin/heltec_t096_repeater.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "heltec_t096_room_server"
+path = "src/bin/heltec_t096_room_server.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "heltec_t096_sensor"
+path = "src/bin/heltec_t096_sensor.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "heltec_t096_kiss"
+path = "src/bin/heltec_t096_kiss.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
 # The repeater with the RS-232 bridge (feature `rs232-bridge`): the `repeater` role, whose type
 # follows the feature, so these bins hold the same `firmware!` line as the plain repeaters.
 [[bin]]
@@ -266,6 +303,22 @@ required-features = ["nrf52840"]
 [[bin]]
 name = "rak4631_wipe"
 path = "src/bin/rak4631_wipe.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+# Tool image, not a node: the backup and restore server for the Heltec Mesh Node T096 (no external flash).
+[[bin]]
+name = "heltec_t096_maint"
+path = "src/bin/heltec_t096_maint.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+# Tool image, not a node: the wipe image for the Heltec Mesh Node T096 (no external flash).
+[[bin]]
+name = "heltec_t096_wipe"
+path = "src/bin/heltec_t096_wipe.rs"
 test = false
 bench = false
 required-features = ["nrf52840"]
@@ -407,15 +460,16 @@ verbose-logs = []
 # `panic`, to prove boot-loop detection on hardware. cargo xtask enables it only in the nRF54L15 `-dev` images.
 hang-test = []
 # The TFT driver and boot splash (Heltec T1 companion). Without it the T1 holds the panel supply and
-# backlight off and the image carries no display code. cargo xtask enables it for heltec_t1_companion.
+# backlight off and the image carries no display code. cargo xtask enables it for heltec_t1_companion
+# and heltec_t096_companion.
 display = []
 # Debug only: a text trace of the buttons, the UI and what can stall them (flash, radio TX, LED,
 # display flushes, melodies), streamed on a second USB CDC ACM interface; the first keeps the
 # companion protocol.
 button-debug = ["display", "em-app/usb-trace"]
 # The GPS receiver (UARTE0 + a rail and reset pin, NMEA) and its duty cycle, on a board that has one
-# (Heltec T1). Without it the T1 holds the GNSS rail off and the image carries no GPS code.
-# cargo xtask enables it for the heltec_t1 images that run a role (all but KISS).
+# (Heltec T1 and T096). Without it the board holds the GNSS rail off and the image carries no GPS
+# code. cargo xtask enables it for the heltec_t1 and heltec_t096 images that run a role (all but KISS).
 gps = []
 # The repeater's RS-232 bridge (upstream MeshCore's `RS232Bridge`): a 3.3 V TTL UART on UARTE0
 # (XIAO nRF52840: D6/D7; RAK3401: the WisBlock UART) carrying bridge frames. Repeater images only;

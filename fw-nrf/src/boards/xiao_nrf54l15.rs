@@ -97,6 +97,8 @@ pub static SPEC: BoardSpec = BoardSpec {
         (0, 1, Level::Low),
     ],
     // An SX1262 board.
+    // ZephCore's default TX power (no `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` in `board.conf`).
+    default_tx_dbm: None,
     lr2021: None,
 };
 
@@ -125,6 +127,7 @@ impl BoardDef for XiaoNrf54l15 {
             busy: p.P1_07.into(),
             dio1: p.P1_05.into(),
             rx_en: Some(p.P1_11.into()),
+            tx_en: None,
         };
         let battery = BatteryHw {
             spec: SPEC.battery.expect("the XIAO measures its battery"),

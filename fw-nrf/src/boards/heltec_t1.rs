@@ -97,6 +97,7 @@ pub static SPEC: BoardSpec = BoardSpec {
         quarter_turn: false,
         prev_wakes_only: false,
         buzzer: true,
+        single_button: false,
         manual_light: false,
     }),
     // `&reg1 { regulator-initial-mode = <NRF5X_REG_MODE_DCDC>; }` (heltec_t1_nrf52840.dts).
@@ -116,6 +117,8 @@ pub static SPEC: BoardSpec = BoardSpec {
         (0, 9, Level::Low),
     ],
     // An SX1262 board.
+    // ZephCore's default TX power (no `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` in `board.conf`).
+    default_tx_dbm: None,
     lr2021: None,
 };
 
@@ -172,7 +175,7 @@ impl BoardDef for HeltecT1 {
             // sw0 = user_button (P1.10, KEY_0: next page) and page_prev_button (P0.14, KEY_LEFT).
             buttons: Some(DisplayButtons {
                 next: GpioInput::new(p.P1_10, Pull::Up),
-                prev: GpioInput::new(p.P0_14, Pull::Up),
+                prev: Some(GpioInput::new(p.P0_14, Pull::Up)),
             }),
         });
         #[cfg(not(feature = "display"))]
@@ -194,6 +197,7 @@ impl BoardDef for HeltecT1 {
             busy: p.P0_29.into(),
             dio1: p.P0_31.into(),
             rx_en: None,
+            tx_en: None,
         };
         let battery = BatteryHw {
             spec: SPEC.battery.expect("the T1 measures its battery"),

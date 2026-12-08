@@ -107,6 +107,8 @@ pub static SPEC: BoardSpec = BoardSpec {
     // or the GPIO latch keeps them on through System OFF.
     off_pins: &[(1, 5, Level::Low), (1, 2, Level::Low)],
     // An SX1262 board.
+    // ZephCore's default TX power (no `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` in `board.conf`).
+    default_tx_dbm: None,
     lr2021: None,
 };
 
@@ -140,6 +142,7 @@ impl BoardDef for Rak4631 {
             busy: p.P1_14.into(),
             dio1: p.P1_15.into(),
             rx_en: None,
+            tx_en: None,
         };
         let battery = BatteryHw {
             spec: SPEC.battery.expect("the RAK4631 measures its battery"),

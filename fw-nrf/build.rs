@@ -11,6 +11,7 @@
 //! | RAK3401 1 W     | S140 v6.1.1 | 0x26000   | 0xD0000 |
 //! | LilyGo T-Echo   | S140 v6.1.1 | 0x26000   | 0xD0000 |
 //! | RAK4631         | S140 v6.1.1 | 0x26000   | 0xD0000 |
+//! | Heltec T096     | S140 v6.1.1 | 0x26000   | 0xD0000 |
 //!
 //! RAM starts at 0x20000008: the MBR keeps 8 bytes at the bottom of RAM.
 //!
@@ -82,7 +83,7 @@ const RETAINED_BYTES: u32 = 32;
 
 /// Binary name, chip and application start address. Only the bins of the chip feature that is on
 /// get a `memory.x`.
-const BINS: [(&str, Chip, u32); 46] = [
+const BINS: [(&str, Chip, u32); 53] = [
     ("xiao_nrf52840_repeater", Chip::Nrf52, 0x0002_7000),
     ("xiao_nrf52840_companion", Chip::Nrf52, 0x0002_7000),
     ("heltec_t1_repeater", Chip::Nrf52, 0x0002_6000),
@@ -111,18 +112,25 @@ const BINS: [(&str, Chip, u32); 46] = [
     ("rak4631_room_server", Chip::Nrf52, 0x0002_6000),
     ("rak4631_sensor", Chip::Nrf52, 0x0002_6000),
     ("rak4631_kiss", Chip::Nrf52, 0x0002_6000),
+    ("heltec_t096_companion", Chip::Nrf52, 0x0002_6000),
+    ("heltec_t096_repeater", Chip::Nrf52, 0x0002_6000),
+    ("heltec_t096_room_server", Chip::Nrf52, 0x0002_6000),
+    ("heltec_t096_sensor", Chip::Nrf52, 0x0002_6000),
+    ("heltec_t096_kiss", Chip::Nrf52, 0x0002_6000),
     // Tool images (backup and restore server), one per nRF52840 board.
     ("xiao_nrf52840_maint", Chip::Nrf52, 0x0002_7000),
     ("heltec_t1_maint", Chip::Nrf52, 0x0002_6000),
     ("rak3401_1w_maint", Chip::Nrf52, 0x0002_6000),
     ("lilygo_techo_maint", Chip::Nrf52, 0x0002_6000),
     ("rak4631_maint", Chip::Nrf52, 0x0002_6000),
+    ("heltec_t096_maint", Chip::Nrf52, 0x0002_6000),
     // The wipe images, one per nRF52840 board (same app bases as maint).
     ("xiao_nrf52840_wipe", Chip::Nrf52, 0x0002_7000),
     ("heltec_t1_wipe", Chip::Nrf52, 0x0002_6000),
     ("rak3401_1w_wipe", Chip::Nrf52, 0x0002_6000),
     ("lilygo_techo_wipe", Chip::Nrf52, 0x0002_6000),
     ("rak4631_wipe", Chip::Nrf52, 0x0002_6000),
+    ("heltec_t096_wipe", Chip::Nrf52, 0x0002_6000),
     ("bringup", Chip::Nrf52, 0x0002_7000),
     // Dev only, never shipped: the on-target P-256 self-test (Heltec T1 layout).
     ("p256_selftest", Chip::Nrf52, 0x0002_6000),

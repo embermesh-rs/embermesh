@@ -229,6 +229,8 @@ pub const BOARDS: &[BoardSpec] = &[
     },
     // The RAK4631 WisBlock core: the RAK3401's layout. No short alias: `rak` is the RAK3401's.
     nrf52("rak4631", "rak4631", 0x2_6000),
+    // The Heltec Mesh Node T096: the T1's layout (S140 6.1.1, app at 0x26000, no external flash).
+    nrf52("heltec-t096", "t096", 0x2_6000),
 ];
 
 /// The board with canonical name or alias `name`.
@@ -823,7 +825,7 @@ mod tests {
                 assert!(d.end() <= u64::from(b.flash_size), "{}", b.name);
             }
         }
-        assert_eq!(BOARDS.len(), 9);
+        assert_eq!(BOARDS.len(), 10);
         for b in BOARDS {
             let want = matches!(b.name, "xiao-nrf52840" | "lilygo-techo");
             assert_eq!(b.ext, want.then(|| Region::new(0, 0x20_0000)), "{}", b.name);
@@ -856,6 +858,21 @@ mod tests {
             )
         );
         assert_eq!(r4631.app.addr, 0x2_6000);
+    }
+
+    #[test]
+    fn the_t096_has_the_t1_layout_under_its_own_names() {
+        let t096 = board("heltec-t096").unwrap();
+        let t1 = board("heltec-t1").unwrap();
+        assert_eq!(board("t096"), Some(t096));
+        assert_eq!(board("t1"), Some(t1));
+        assert_ne!(t096, t1);
+        assert_eq!(
+            (t096.chip, t096.flash_size, t096.app, t096.data, t096.ext),
+            (t1.chip, t1.flash_size, t1.app, t1.data, t1.ext)
+        );
+        assert_eq!(t096.app.addr, 0x2_6000);
+        assert_eq!(board("t96"), None);
     }
 
     #[test]

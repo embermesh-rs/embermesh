@@ -81,6 +81,8 @@ pub static SPEC: BoardSpec = BoardSpec {
     // No switched rail: ZephCore's power-off only holds the LoRa NRESET low.
     off_pins: &[],
     // An SX1262 board.
+    // ZephCore's default TX power (no `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` in `board.conf`).
+    default_tx_dbm: None,
     lr2021: None,
 };
 
@@ -107,6 +109,7 @@ impl BoardDef for XiaoNrf52840 {
             busy: p.P0_29.into(),
             dio1: p.P0_03.into(),
             rx_en: Some(p.P0_05.into()),
+            tx_en: None,
         };
         let battery = BatteryHw {
             spec: SPEC.battery.expect("the XIAO measures its battery"),
