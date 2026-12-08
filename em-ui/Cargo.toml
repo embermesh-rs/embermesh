@@ -1,0 +1,35 @@
+[package]
+name = "em-ui"
+description = "T-Deck UI: node contract, retained widgets, screens, font tables, dirty-rect planner and a PNG simulator (no_std + alloc)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# Host-only: the PNG simulator and the FakeNode (std).
+sim = ["dep:png"]
+# Host-only: the font generator binary and its regeneration test (fontdue 0.9.5; never a firmware dependency).
+fontgen = ["dep:fontdue"]
+
+[dependencies]
+embedded-graphics-core = { version = "0.4", default-features = false }
+heapless = "0.9"
+fontdue = { version = "=0.9.5", optional = true }
+png = { version = "0.17", optional = true }
+
+[dev-dependencies]
+png = "0.17"
+
+[[bin]]
+name = "fontgen"
+path = "src/bin/fontgen.rs"
+required-features = ["fontgen"]
+
+[[example]]
+name = "render_all"
+required-features = ["sim"]
+
+[lints]
+workspace = true

@@ -331,7 +331,7 @@ mod tests {
     #[test]
     fn plan_all_is_the_shipped_set_in_order() {
         let steps = plan(&[], &[]).unwrap();
-        assert_eq!(steps.len(), 24 + 10 + 7 + 7 + 19);
+        assert_eq!(steps.len(), 24 + 10 + 7 + 7 + 20);
         assert_eq!(steps[0].0.bin, "xiao_nrf52840_repeater");
         assert!(
             steps[..24]
@@ -386,7 +386,7 @@ mod tests {
             table::find(Board::Xiao54, Role::Bringup).unwrap(),
         ];
         let steps = plan(&extras, &[]).unwrap();
-        assert_eq!(steps.len(), 24 + 10 + 1 + 7 + 7 + 2 + 19);
+        assert_eq!(steps.len(), 24 + 10 + 1 + 7 + 7 + 2 + 20);
         assert_eq!(steps[34].0.bin, "p256_selftest");
         assert_eq!(steps[34].0.chip, Chip::Nrf52840);
         let tail: Vec<_> = steps[49..51].iter().map(|(i, d)| (i.bin, *d)).collect();

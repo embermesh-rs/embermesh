@@ -229,6 +229,19 @@ pub const BOARDS: &[BoardSpec] = &[
     },
     // The RAK4631 WisBlock core: the RAK3401's layout. No short alias: `rak` is the RAK3401's.
     nrf52("rak4631", "rak4631", 0x2_6000),
+    // The LilyGo T-Deck: the RAK3112's 16 MB partition table.
+    BoardSpec {
+        name: "lilygo-tdeck",
+        alias: "tdeck",
+        chip: Chip::Esp32s3,
+        flash_size: 0x100_0000,
+        app: Region::new(0, 0x100_0000),
+        data: &[
+            Region::new(0xF9_C000, 0x4000),
+            Region::new(0xFA_0000, 0x6_0000),
+        ],
+        ext: None,
+    },
 ];
 
 /// The board with canonical name or alias `name`.
@@ -823,7 +836,7 @@ mod tests {
                 assert!(d.end() <= u64::from(b.flash_size), "{}", b.name);
             }
         }
-        assert_eq!(BOARDS.len(), 9);
+        assert_eq!(BOARDS.len(), 10);
         for b in BOARDS {
             let want = matches!(b.name, "xiao-nrf52840" | "lilygo-techo");
             assert_eq!(b.ext, want.then(|| Region::new(0, 0x20_0000)), "{}", b.name);

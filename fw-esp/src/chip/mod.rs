@@ -3,7 +3,8 @@
 //! `ble` (the TrouBLE host over esp-radio's controller), `boot` (reset reason, panic marker,
 //! halts), `flash` (the bond and `/lfs` windows and the inactive OTA slot on esp-storage), `ota`
 //! (the OTA slot writer, activation, boot check and confirmation), `radio` and `spi` (the SX126x on
-//! SPI2 and its interrupt executor), `retained` (RTC RAM clock, marker and OTA request), `rng` (the TRNG
+//! SPI2 and its interrupt executor; with feature `tdeck-ui`, `shared_spi`: SPI2 shared with the
+//! T-Deck's display), `retained` (RTC RAM clock, marker and OTA request), `rng` (the TRNG
 //! entropy source), `temp` (MCU temperature), `wdt` (TIMG1 watchdog) and `wired` (the
 //! USB-Serial-JTAG link).
 //!
@@ -23,6 +24,8 @@ pub mod psram;
 pub mod radio;
 pub mod retained;
 pub mod rng;
+#[cfg(feature = "tdeck-ui")]
+pub mod shared_spi;
 pub mod spi;
 pub mod temp;
 pub mod wdt;
@@ -67,6 +70,9 @@ pub struct ChipParts {
     /// The PSRAM. [`crate::early_init`] takes it for the heap in the `psram` builds (`None`
     /// afterwards).
     pub psram: Option<PSRAM<'static>>,
+    /// DMA channel 0: the shared SPI2 of the `tdeck-ui` builds (`chip::shared_spi`).
+    #[cfg(feature = "tdeck-ui")]
+    pub dma_ch0: esp_hal::peripherals::DMA_CH0<'static>,
 }
 
 impl core::fmt::Debug for ChipParts {
@@ -94,6 +100,8 @@ macro_rules! chip_parts {
             sw_int1: $p.FROM_CPU_INTR1,
             lpwr: $p.LPWR,
             psram: Some($p.PSRAM),
+            #[cfg(feature = "tdeck-ui")]
+            dma_ch0: $p.DMA_CH0,
         }
     };
 }

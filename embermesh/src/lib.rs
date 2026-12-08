@@ -30,5 +30,7 @@ pub mod storage;
 pub mod testkit;
 pub mod tx_guard;
 pub mod ui;
+#[cfg(any(test, feature = "ui-tap"))]
+pub mod ui_tap;
 pub mod uplink;
 pub mod version;

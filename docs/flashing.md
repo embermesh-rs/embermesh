@@ -14,6 +14,7 @@ EmberMesh without a cable, see [ota.md](ota.md).
 | Seeed XIAO nRF54L15 | nRF54L15 | SWD with the tools in `fw-nrf/tools/` | [nRF54L15](#xiao-nrf54l15-swd) |
 | Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | `cargo xtask flash` over USB (`espflash`) | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
 | RAK3112 (the ESP32-S3 module on the RAK3312 core) | ESP32-S3 | `cargo xtask flash` over USB. Development and test only; not released | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
+| LilyGo T-Deck | ESP32-S3 | `cargo xtask flash` over USB. Development and test only; not released | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
 
 ## Web flasher
 
@@ -552,7 +553,7 @@ A locked SWD port needs a power cycle before an erase-all works.
 
 ## ESP32-S3 (XIAO ESP32-S3 and RAK3112)
 
-Two boards, one tool. You flash over the chip's USB-Serial-JTAG port with `espflash`, through
+Three boards, one tool (the T-Deck is listed below with them). You flash over the chip's USB-Serial-JTAG port with `espflash`, through
 `cargo xtask`. Nothing needs a debug probe or a bootloader drive.
 
 - **Seeed XIAO ESP32-S3 + Wio-SX1262** (8 MB flash) is the release board. Roles: `companion`,
@@ -564,6 +565,10 @@ Two boards, one tool. You flash over the chip's USB-Serial-JTAG port with `espfl
 - **RAK3112** (16 MB flash; it is the module on the RAK3312 core) has `repeater`, `room_server`,
   `sensor`, `kiss`, the two uplink images, the two bridge images and `observer`, and no companion. Its images are for development and test. They are built but
   never released until they have been soaked. Do not put them on a node you rely on.
+- **LilyGo T-Deck** (`lilygo-tdeck`, alias `tdeck`; 16 MB flash, the RAK3112's partition table)
+  has one image, `companion` (`lilygo_tdeck_companion`), with the on-device UI. It is for
+  development and test, built but never released. It has no WiFi, so no WiFi OTA: update it over
+  USB.
 
 A release publishes, for the XIAO ESP32-S3, a `xiao_esp32s3_<role>-merged.bin` for every role (the
 whole flash, for a USB flash) and a signed `xiao_esp32s3_<role>.ota` for the companion, repeater,
@@ -613,7 +618,7 @@ cargo xtask flash xiaos3 repeater --serial AA:BB:CC:DD:EE:FF
 `cargo xtask flash xiaos3 --image <elf> --serial <MAC>`. Before it writes, xtask checks that:
 
 - the file is an Xtensa ELF and its name starts with the board's prefix (`xiao_esp32s3_` or
-  `rak3112_`), so an image for the other board is refused;
+  `rak3112_`, `lilygo_tdeck_`), so an image for another board is refused;
 - the partition CSV puts the bond store and `/lfs` where the board's backup layout has them;
 - the board is the one `--serial` names (see above);
 - the node already runs an image of this layout, or you gave `--backup`.
@@ -625,6 +630,41 @@ It ends with `flash ok`, and the node restarts into the new firmware.
 image into `ota_0`. The first USB flash of a node that has the older, one-slot table installs the
 new table and blanks `otadata`; the node's `/lfs` and BLE bonds are not touched. After that the node
 can take [OTA updates](ota.md), which write into the slot that is not running.
+
+**The T-Deck's first flash.** A T-Deck as shipped runs LilyGo's Launcher (or another firmware it
+started), which keeps its own data where EmberMesh puts the bond store and `/lfs`. Back it up,
+then flash with that backup and `--erase-data` (which gives the node a new identity):
+
+```sh
+cargo xtask backup lilygo-tdeck --serial AA:BB:CC:DD:EE:FF tdeck-backup
+cargo xtask build lilygo-tdeck companion
+cargo xtask flash lilygo-tdeck companion --serial AA:BB:CC:DD:EE:FF --erase-data --backup tdeck-backup
+```
+
+The node then boots with no radio preset and does not transmit until you `set radio` and reboot.
+To put the old firmware back, `cargo xtask restore lilygo-tdeck --serial AA:BB:CC:DD:EE:FF
+tdeck-backup` writes the backup's whole flash. The display shares the SPI bus with the radio,
+so an image for another board must never run on it (the name check above refuses one).
+
+**T-Deck or RAK3112?** The two boards have the same flash size and partition table, so the table
+check cannot tell their nodes apart. The T-Deck images name the board in their app descriptor
+(project name `lilygo-tdeck`). On a node of either board that runs an EmberMesh image, xtask reads
+the descriptor of the app the bootloader starts (the slot `otadata` selects, or `ota_0` when
+`otadata` is blank); an image in the other slot does not count.
+
+- `flash`: an image for another board onto a node whose app says `lilygo-tdeck` is refused, with
+  or without `--backup`. A T-Deck image onto a node of ours whose app is not marked needs
+  `--backup`, a current backup of that node, as for a foreign image.
+- `backup` (and the safety backup `restore` takes): a node whose app says `lilygo-tdeck` is read
+  only as `lilygo-tdeck`. An unmarked node of ours is read as `lilygo-tdeck` only if its app
+  carries the T-Deck's name (`LilyGo T-Deck`, in every T-Deck image), else it is a RAK3112. A node
+  with a foreign image is read as the board you name.
+
+**The transition.** A T-Deck that runs a T-Deck image built before the marker reads as unmarked:
+back it up (`cargo xtask backup lilygo-tdeck ...`; its image carries the T-Deck's name), then flash
+with `--backup` once. From then on its app is marked. If a gate stops a board you cannot otherwise
+flash, `cargo xtask recover <board> --serial <MAC> <backup>` writes a verified backup of that
+very node back, whole.
 
 **A node that runs another image needs a backup.** If the node has no EmberMesh partition table, or
 its bond store and `/lfs` sit elsewhere, it runs a "foreign" image: stock ZephCore, Arduino

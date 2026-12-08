@@ -1,13 +1,14 @@
 //! The partition tables in `fw-esp/partitions/` against the windows the firmware is built with.
 
 use crate::pure::partition::{
-    APP_ALIGN, BONDS_LEN, Entry, LFS_LEN, OtaParts, Part, RAK3112_BONDS, RAK3112_LFS, RAK3112_OTA,
-    Row, SECTOR, XIAO_ESP32S3_BONDS, XIAO_ESP32S3_LFS, XIAO_ESP32S3_OTA, check_layout,
-    check_ota_layout, find, rows,
+    APP_ALIGN, BONDS_LEN, Entry, LFS_LEN, LILYGO_TDECK_BONDS, LILYGO_TDECK_LFS, LILYGO_TDECK_OTA,
+    OtaParts, Part, RAK3112_BONDS, RAK3112_LFS, RAK3112_OTA, Row, SECTOR, XIAO_ESP32S3_BONDS,
+    XIAO_ESP32S3_LFS, XIAO_ESP32S3_OTA, check_layout, check_ota_layout, find, rows,
 };
 
 const XIAO: &str = include_str!("../../partitions/xiao_esp32s3.csv");
 const RAK: &str = include_str!("../../partitions/rak3112.csv");
+const TDECK: &str = include_str!("../../partitions/lilygo_tdeck.csv");
 
 /// The bootloader's partition table sits at 0x8000; the first partition starts after it.
 const TABLE_END: u32 = 0x9000;
@@ -106,6 +107,20 @@ fn rak3112_windows_match_the_table() {
     );
     let app = row(RAK, "ota_1");
     assert_eq!((app.offset, app.len), (0x7E_0000, 0x7B_C000));
+}
+
+#[test]
+fn the_tdeck_table_is_the_rak3112_table() {
+    // The T-Deck runs ZephCore's 16 MB map, byte for byte the RAK3112's file.
+    assert_eq!(TDECK, RAK);
+    check_window(TDECK, LILYGO_TDECK_BONDS);
+    check_window(TDECK, LILYGO_TDECK_LFS);
+    check_table(TDECK, 0x100_0000);
+    check_ota_rows(TDECK, &LILYGO_TDECK_OTA);
+    assert_eq!(
+        (LILYGO_TDECK_BONDS, LILYGO_TDECK_LFS, LILYGO_TDECK_OTA),
+        (RAK3112_BONDS, RAK3112_LFS, RAK3112_OTA)
+    );
 }
 
 #[test]

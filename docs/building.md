@@ -134,12 +134,22 @@ The app starts at address 0. Do not flash the `-dev` copies on a node you use: t
 `uart-companion`, `debug-awake`, `rtt` and `hang-test` (the `hang` and `panic` console commands), and the
 companion keeps its log records at the DEBUG level, for hardware testing (log over RTT: [`rtt.md`](rtt.md)).
 
-ESP32-S3 images (19, built last):
+ESP32-S3 images (20, built last):
 
 | Board | Images | Status |
 |---|---|---|
 | Seeed XIAO ESP32-S3 + Wio-SX1262 (8 MB) | `xiao_esp32s3_{companion,repeater,room_server,sensor,kiss}`, `xiao_esp32s3_{repeater,room_server}_uplink`, `xiao_esp32s3_observer`, `xiao_esp32s3_repeater_bridge_{rs232,espnow}` | The release board. The observer, the `_uplink` images and the bridge images are released. |
 | RAK3112 (the ESP32-S3 module on the RAK3312 core, 16 MB) | `rak3112_{repeater,room_server,sensor,kiss}`, `rak3112_{repeater,room_server}_uplink`, `rak3112_observer`, `rak3112_repeater_bridge_{rs232,espnow}` | Development and test only. Built, never released, until it has been soaked. No companion image. |
+| LilyGo T-Deck (16 MB, 8 MB PSRAM) | `lilygo_tdeck_companion` | Development and test only. Built, never released. The companion with the on-device UI on the display, keyboard and trackball (feature `tdeck-ui`); no WiFi and no OTA hotspot. |
+
+The T-Deck's display shares the SPI bus with the radio; the radio has priority. Its companion
+image runs the role on the PSRAM. `VERBOSE=1 cargo xtask build lilygo-tdeck companion` builds it
+with every log record and its USB as a console (BLE only for the app); it also shows a test
+picture at boot and logs the display's redraw timings. `cargo xtask build lilygo-tdeck bringup`
+builds the bench-only `lilygo_tdeck_ui_stress` image (feature `ui-stress`: full-screen redraws
+without pause, for the bus contention test); it is never in `build all`, a release or a signed
+image. Flash it with `cargo xtask flash lilygo-tdeck --image fw-esp/out/lilygo_tdeck_ui_stress.elf
+--serial <MAC>`.
 
 The `repeater_bridge_rs232` and `repeater_bridge_espnow` images are the repeater with a bridge to a
 second repeater: see [bridges.md](bridges.md). They are the node role `repeater`, so an OTA moves a
@@ -218,7 +228,7 @@ nRF52840 (below `0x14A000` on nRF54L15).
 | `cargo xtask ota-keygen <dir>` | Make an OTA signing key in `<dir>` and print its public key. |
 
 Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `rak3401-1w` (`rak`), `rak4631` (no alias: `rak` is the RAK3401), `lilygo-techo` (`techo`),
-`xiao-nrf54l15` (`xiao54`), `ablabs-xiao-nrf54l15-lr2021` (`xiao54lr`), `xiao-esp32s3` (`xiaos3`), `rak3112`. Roles: `companion`, `repeater`, `room-server`, `sensor`, `kiss`, `observer` and the uplink images `repeater-uplink` and `room-server-uplink` (short name `room-uplink`) (ESP32-S3 boards only), the bridge repeaters
+`xiao-nrf54l15` (`xiao54`), `ablabs-xiao-nrf54l15-lr2021` (`xiao54lr`), `xiao-esp32s3` (`xiaos3`), `rak3112`, `lilygo-tdeck` (`tdeck`). Roles: `companion`, `repeater`, `room-server`, `sensor`, `kiss`, `observer` and the uplink images `repeater-uplink` and `room-server-uplink` (short name `room-uplink`) (ESP32-S3 boards only), the bridge repeaters
 `repeater-bridge-rs232` (XIAO nRF52840, RAK3401, both ESP32-S3 boards) and `repeater-bridge-espnow`
 (ESP32-S3 boards only), and the debug-only `bringup` and `p256-selftest`.
 
@@ -374,6 +384,8 @@ The nRF52-only features (`display`, `epd`, `gps`, `env-sensors`, `button-debug`,
 | `fault-test` | Every boot panics until the fault console runs. | never |
 | `dmg-test` | As on nRF (the radio's `dmg-test`). A bench image: `sign` refuses it. | never |
 | `bringup-rak3112` | `bringup_esp` blinks the RAK3112 TX LED. | never |
+| `tdeck-ui` | The T-Deck: SPI2 shared by the radio and the ST7789 display, the on-device UI (em-ui and em-app's UI bridge), the keyboard and trackball; the role on the PSRAM. Not with `ota-ap`, `wifi`, `companion-wifi` or a bridge. | `lilygo_tdeck_companion` (never released) |
+| `ui-stress` | Bench only: the T-Deck UI redraws the whole screen without pause and walks through its screens. Includes `tdeck-ui`, `dev-stats` and `verbose-logs`. | never |
 | `radio-test` | Needed by the `radio_test_esp` bin, which also needs `EM_TEST_RADIO` (the test channel, which you supply). | never |
 | `wifi` | The broker uplink: the WiFi station, TCP/IP stack, SNTP, TLS and the PSRAM heap. Implies `ota`, with the upload page on the station. On the repeater and room server the uplink stays off until `uplink.enable on`. | observer, `repeater_uplink`, `room_server_uplink` |
 | `ota` | WiFi OTA updates: the upload page, the signed-package checks and the slot writer. Not for an image by itself. | every image with `ota-ap` or `wifi` |

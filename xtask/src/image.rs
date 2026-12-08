@@ -704,6 +704,7 @@ pub fn partition_csv(fw: &Path, board: Board) -> Result<PathBuf> {
     let name = match board {
         Board::XiaoEsp32s3 => "xiao_esp32s3.csv",
         Board::Rak3112 => "rak3112.csv",
+        Board::LilygoTdeck => "lilygo_tdeck.csv",
         b => return Err(Error::from(format!("{b} is not an ESP32-S3 board"))),
     };
     let p = fw.join("partitions").join(name);

@@ -73,8 +73,10 @@ pub const FLAVOUR_BENCH: u8 = 1;
 pub const BOARD_XIAO_ESP32S3: &str = "xiao-esp32s3";
 /// The board field of a package for the RAK3112.
 pub const BOARD_RAK3112: &str = "rak3112";
+/// The board field of a package for the LilyGo T-Deck.
+pub const BOARD_LILYGO_TDECK: &str = "lilygo-tdeck";
 /// Every board an OTA package may name.
-pub const ESP_BOARDS: [&str; 2] = [BOARD_XIAO_ESP32S3, BOARD_RAK3112];
+pub const ESP_BOARDS: [&str; 3] = [BOARD_XIAO_ESP32S3, BOARD_RAK3112, BOARD_LILYGO_TDECK];
 
 /// The role field of a package for an image of role `kind` (its `cargo xtask` role name). The
 /// firmware compares a package against it, and `cargo xtask` writes it.

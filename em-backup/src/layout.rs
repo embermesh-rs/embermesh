@@ -138,8 +138,11 @@ pub const RAK3112_FILES: &[FileSpec] = &[
     spec("full.bin", Space::EspFlash, 0x0, 0x100_0000),
 ];
 
+/// Files of the LilyGo T-Deck: the RAK3112's (the same 16 MB partition table).
+pub const LILYGO_TDECK_FILES: &[FileSpec] = RAK3112_FILES;
+
 /// Every board, in the order of `xtask`'s `Board::ALL`.
-pub static LAYOUTS: [Layout; 9] = [
+pub static LAYOUTS: [Layout; 10] = [
     Layout {
         board: "xiao-nrf52840",
         chip: NRF52840,
@@ -184,6 +187,11 @@ pub static LAYOUTS: [Layout; 9] = [
         board: "rak4631",
         chip: NRF52840,
         files: RAK4631_FILES,
+    },
+    Layout {
+        board: "lilygo-tdeck",
+        chip: ESP32S3,
+        files: LILYGO_TDECK_FILES,
     },
 ];
 

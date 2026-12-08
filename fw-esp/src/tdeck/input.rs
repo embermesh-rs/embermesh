@@ -1,0 +1,231 @@
+//! The T-Deck keyboard and trackball.
+//!
+//! The keyboard is an ESP32-C3 on I2C0 at address 0x55 (100 kHz): each read returns one byte, the
+//! code of the last key pressed, or 0 when there was none. It is polled every [`POLL_MS`]. The
+//! trackball's four direction lines pulse low as the ball rolls: falling edges are counted per
+//! direction and every [`BALL_EDGES_PER_STEP`] of them make one step. The click (GPIO0) is
+//! debounced for [`CLICK_DEBOUNCE_MS`].
+//!
+//! The touch controller on the same bus is read on the same tick ([`super::touch`]).
+//!
+//! The events go to the UI task through [`INPUT`] (dropped when it is full). Key bytes are
+//! message text, so only the codes of non-printable keys are logged (at INFO, to map the keyboard);
+//! trackball steps and clicks at DEBUG. I2C errors are logged at DEBUG and the poll goes on.
+
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use em_ui::{InputEvent, Key};
+use embassy_executor::Spawner;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::channel::Channel;
+use embassy_time::{Duration, Ticker, Timer};
+use esp_hal::Blocking;
+use esp_hal::gpio::{AnyPin, Input, InputConfig, Pull};
+use esp_hal::i2c::master::{Config as I2cConfig, I2c};
+use esp_hal::peripherals::I2C0;
+use esp_hal::time::Rate;
+use log::{debug, error, info, warn};
+
+use super::touch::{self, Touch};
+
+/// The keyboard's I2C address.
+pub const KEYBOARD_ADDR: u8 = 0x55;
+/// How often the keyboard is read.
+pub const POLL_MS: u64 = 15;
+/// Falling edges on one direction line that make one trackball step.
+pub const BALL_EDGES_PER_STEP: u32 = 3;
+/// How long the click must stay low to count.
+pub const CLICK_DEBOUNCE_MS: u64 = 8;
+
+/// The input events for the UI task.
+pub static INPUT: Channel<CriticalSectionRawMutex, InputEvent, 32> = Channel::new();
+
+/// The keyboard and trackball pins, from [`super::start`].
+pub struct InputParts {
+    /// The keyboard's I2C controller.
+    pub i2c: I2C0<'static>,
+    /// I2C SDA.
+    pub sda: AnyPin<'static>,
+    /// I2C SCL.
+    pub scl: AnyPin<'static>,
+    /// Trackball direction lines: up, down, left, right.
+    pub ball: [AnyPin<'static>; 4],
+    /// Trackball click.
+    pub click: AnyPin<'static>,
+    /// The touch controller's interrupt line (GPIO16), handed to [`super::touch::Touch`].
+    pub touch_int: Input<'static>,
+}
+
+impl core::fmt::Debug for InputParts {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("InputParts").finish_non_exhaustive()
+    }
+}
+
+/// Falling edges seen on each direction line (up, down, left, right), wrapping.
+static BALL_EDGES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+/// Index of each direction in [`BALL_EDGES`].
+const UP: usize = 0;
+const DOWN: usize = 1;
+const LEFT: usize = 2;
+const RIGHT: usize = 3;
+
+/// Hands an event to the UI task; a full queue drops it (the user presses again).
+fn emit(ev: InputEvent) {
+    match ev {
+        // Printable keys are message text: never logged. Other codes only at DEBUG (bytes from
+        // 0x80 up could be text too).
+        InputEvent::Key(Key::Other(b)) => debug!("input: key 0x{b:02x}"),
+        InputEvent::Key(_) => {}
+        InputEvent::Ball { dx, dy } => debug!("input: ball dx={dx} dy={dy}"),
+        InputEvent::Click => debug!("input: click"),
+        InputEvent::Touch { x, y, phase } => debug!("input: touch {phase:?} x={x} y={y}"),
+    }
+    if INPUT.try_send(ev).is_err() {
+        debug!("input: queue full, event dropped");
+    }
+}
+
+/// How long a direction's left-over edges (fewer than a step) are kept without a new edge: a
+/// slow nudge long ago must not add to the next roll.
+const BALL_REMAINDER_MS: u64 = 300;
+
+/// Turns edge counts into whole steps, keeping the remainder per direction for a short while.
+#[derive(Debug, Default)]
+struct BallSteps {
+    seen: [u32; 4],
+    left_over: [u32; 4],
+    /// When each direction last had a new edge (milliseconds).
+    last_edge_ms: [u64; 4],
+}
+
+impl BallSteps {
+    /// Steps since the last call from the edge counters `now` (wrapping counts) at time `now_ms`,
+    /// as `(dx, dy)`. A remainder older than [`BALL_REMAINDER_MS`] is dropped.
+    fn update(&mut self, now: [u32; 4], now_ms: u64) -> (i8, i8) {
+        let mut steps = [0u32; 4];
+        for i in 0..4 {
+            let new = now[i].wrapping_sub(self.seen[i]);
+            self.seen[i] = now[i];
+            if new > 0 {
+                self.last_edge_ms[i] = now_ms;
+            } else if now_ms.saturating_sub(self.last_edge_ms[i]) > BALL_REMAINDER_MS {
+                self.left_over[i] = 0;
+            }
+            let edges = new + self.left_over[i];
+            steps[i] = edges / BALL_EDGES_PER_STEP;
+            self.left_over[i] = edges % BALL_EDGES_PER_STEP;
+        }
+        let axis = |pos: u32, neg: u32| -> i8 {
+            let d = i64::from(pos) - i64::from(neg);
+            // Clamped into i8; more steps than that in one poll are not a real roll.
+            d.clamp(i64::from(i8::MIN), i64::from(i8::MAX)) as i8
+        };
+        (
+            axis(steps[RIGHT], steps[LEFT]),
+            axis(steps[DOWN], steps[UP]),
+        )
+    }
+}
+
+/// Starts the keyboard poll, the four edge counters and the click watcher.
+pub fn start(spawner: Spawner, parts: InputParts) {
+    let InputParts {
+        i2c,
+        sda,
+        scl,
+        ball,
+        click,
+        touch_int,
+    } = parts;
+    let up = |p: AnyPin<'static>| Input::new(p, InputConfig::default().with_pull(Pull::Up));
+    let [u, d, l, r] = ball;
+    for (i, pin) in [(UP, u), (DOWN, d), (LEFT, l), (RIGHT, r)] {
+        match ball_edge_task(up(pin), i) {
+            Ok(t) => spawner.spawn(t),
+            Err(e) => error!("cannot spawn a trackball task: {e:?}"),
+        }
+    }
+    match click_task(up(click)) {
+        Ok(t) => spawner.spawn(t),
+        Err(e) => error!("cannot spawn the click task: {e:?}"),
+    }
+    let cfg = I2cConfig::default().with_frequency(Rate::from_khz(100));
+    match I2c::new(i2c, cfg) {
+        Ok(bus) => match keyboard_task(bus.with_sda(sda).with_scl(scl), touch_int) {
+            Ok(t) => spawner.spawn(t),
+            Err(e) => error!("cannot spawn the keyboard task: {e:?}"),
+        },
+        Err(e) => error!("keyboard: I2C0 refused its configuration: {e:?}"),
+    }
+}
+
+/// Counts the falling edges of one trackball direction line.
+#[embassy_executor::task(pool_size = 4)]
+async fn ball_edge_task(mut pin: Input<'static>, dir: usize) -> ! {
+    loop {
+        pin.wait_for_falling_edge().await;
+        BALL_EDGES[dir].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Watches the click: low for [`CLICK_DEBOUNCE_MS`] is one click; then waits for the release.
+#[embassy_executor::task]
+async fn click_task(mut pin: Input<'static>) -> ! {
+    loop {
+        pin.wait_for_falling_edge().await;
+        Timer::after_millis(CLICK_DEBOUNCE_MS).await;
+        if pin.is_low() {
+            emit(InputEvent::Click);
+            pin.wait_for_high().await;
+            Timer::after_millis(CLICK_DEBOUNCE_MS).await;
+        }
+    }
+}
+
+/// Polls the keyboard every [`POLL_MS`] and turns the trackball edges into steps.
+#[embassy_executor::task]
+async fn keyboard_task(mut bus: I2c<'static, Blocking>, touch_int: Input<'static>) -> ! {
+    info!(
+        "input: polling the keyboard at 0x{KEYBOARD_ADDR:02x} every {POLL_MS} ms, trackball {BALL_EDGES_PER_STEP} edges per step"
+    );
+    // The touch controller shares the bus: looked for (and re-probed while absent), then read on the same tick.
+    let mut touch = Touch::new(touch_int, embassy_time::Instant::now().as_millis());
+    let mut ticker = Ticker::every(Duration::from_millis(POLL_MS));
+    let mut ball = BallSteps::default();
+    let (mut ok, mut errors) = (false, 0u32);
+    loop {
+        ticker.next().await;
+        let mut byte = [0u8; 1];
+        match bus.read(KEYBOARD_ADDR, &mut byte) {
+            Ok(()) => {
+                if !ok {
+                    ok = true;
+                    info!("input: keyboard answers");
+                }
+                if let Some(key) = Key::from_keyboard_byte(byte[0]) {
+                    emit(InputEvent::Key(key));
+                }
+            }
+            Err(e) => {
+                errors = errors.wrapping_add(1);
+                // The first failure is worth seeing (no keyboard, or not powered yet); later ones
+                // only at DEBUG.
+                if errors == 1 {
+                    warn!("input: keyboard read failed: {e:?}; retrying");
+                } else {
+                    debug!("input: keyboard read failed: {e:?}");
+                }
+            }
+        }
+        if let Some(ev) = touch.poll(&mut bus, embassy_time::Instant::now().as_millis()) {
+            touch::emit(ev).await;
+        }
+        let edges = core::array::from_fn(|i| BALL_EDGES[i].load(Ordering::Relaxed));
+        let (dx, dy) = ball.update(edges, embassy_time::Instant::now().as_millis());
+        if dx != 0 || dy != 0 {
+            emit(InputEvent::Ball { dx, dy });
+        }
+    }
+}

@@ -119,6 +119,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "az"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b7e4c2464d97fe331d41de9d5db0def0a96f4d823b8b32a2efd503578988973"
+
+[[package]]
 name = "base16ct"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -906,6 +912,7 @@ version = "0.1.0"
 dependencies = [
  "bt-hci 0.10.1",
  "em-radio",
+ "em-ui",
  "embassy-futures",
  "embassy-sync 0.8.0",
  "embassy-time",
@@ -935,6 +942,14 @@ dependencies = [
  "embedded-hal-async",
  "ember-meshcore",
  "log",
+]
+
+[[package]]
+name = "em-ui"
+version = "0.1.0"
+dependencies = [
+ "embedded-graphics-core",
+ "heapless 0.9.4",
 ]
 
 [[package]]
@@ -1130,6 +1145,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e9d2e857f87ac832df68fa498d18ddc679175cf3d2e4aa893988e5601baf9438"
 dependencies = [
  "nb 1.1.0",
+]
+
+[[package]]
+name = "embedded-graphics-core"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95743bef3ff70fcba3930246c4e6872882bbea0dcc6da2ca860112e0cd4bd09f"
+dependencies = [
+ "az",
+ "byteorder",
 ]
 
 [[package]]
@@ -1912,11 +1937,13 @@ dependencies = [
  "ed25519-dalek",
  "em-app",
  "em-radio",
+ "em-ui",
  "embassy-executor",
  "embassy-futures",
  "embassy-net",
  "embassy-sync 0.8.0",
  "embassy-time",
+ "embedded-graphics-core",
  "embedded-hal 1.0.0",
  "embedded-hal-async",
  "embedded-io-async 0.7.0",

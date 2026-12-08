@@ -58,6 +58,10 @@ pub const RAK3112_LFS: Part = Part {
     offset: 0xFA_0000,
     len: LFS_LEN,
 };
+/// The LilyGo T-Deck bond window: its table is the RAK3112's (ZephCore's 16 MB map).
+pub const LILYGO_TDECK_BONDS: Part = RAK3112_BONDS;
+/// The LilyGo T-Deck littlefs window: the RAK3112's.
+pub const LILYGO_TDECK_LFS: Part = RAK3112_LFS;
 
 /// One row of a partition table CSV.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -317,6 +321,9 @@ pub const RAK3112_OTA: OtaParts = OtaParts {
         len: 0x7B_C000,
     },
 };
+
+/// The LilyGo T-Deck OTA windows: the RAK3112's (the same partition table).
+pub const LILYGO_TDECK_OTA: OtaParts = RAK3112_OTA;
 
 /// Checks the table `entries` against the OTA windows `o` of a board with `flash_size` bytes of
 /// flash.

@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.97"
 license = "MIT"
 publish = false
-description = "EmberMesh firmware for the ESP32-S3 boards (XIAO ESP32-S3 with the Wio-SX1262, RAK3112)"
+description = "EmberMesh firmware for the ESP32-S3 boards (XIAO ESP32-S3 with the Wio-SX1262, RAK3112, LilyGo T-Deck)"
 autobins = false
 
 # Separate firmware workspace: not a member of the embermesh workspace.
@@ -140,6 +140,24 @@ path = "src/bin/rak3112_room_server_uplink.rs"
 test = false
 bench = false
 required-features = ["esp32s3", "wifi"]
+
+# The LilyGo T-Deck companion with its display, keyboard and trackball (feature `tdeck-ui`).
+# Development and test only, never released.
+[[bin]]
+name = "lilygo_tdeck_companion"
+path = "src/bin/lilygo_tdeck_companion.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "tdeck-ui"]
+
+# Bench only, never shipped (`cargo xtask build lilygo-tdeck bringup`): the T-Deck companion with
+# the UI under continuous full redraws (feature `ui-stress`), for the shared-bus contention test.
+[[bin]]
+name = "lilygo_tdeck_ui_stress"
+path = "src/bin/lilygo_tdeck_ui_stress.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "ui-stress"]
 
 # The observer images need the WiFi station and the TCP/IP stack (feature `wifi`).
 [[bin]]
@@ -361,6 +379,22 @@ coex-spike-tls-min = ["coex-spike", "tls-min"]
 # coex-spike: no OTA hotspot (access point and DHCP server). `start ota` on the companion opens
 # the upload page on the WiFi station's address instead, as on the observer.
 coex-spike-sta-ota = ["coex-spike"]
+# The LilyGo T-Deck companion (`lilygo_tdeck_companion`, development and test only): SPI2 shared
+# between the radio and the ST7789 display (the radio has priority), the display with a boot-time
+# test picture and redraw timings, the keyboard and trackball (logged for now). Every board of a
+# build with it gets the shared bus (only the T-Deck has a display on it). Not with `ota-ap`,
+# `wifi`, `companion-wifi` or a bridge. Built with `verbose-logs` (`VERBOSE=1 cargo xtask build`),
+# the companion runs its USB as a console so the log can be read; it is then reachable over BLE
+# only. The companion role is built on the PSRAM (internal RAM cannot hold it next to BLE and
+# the display's DMA strips), so the board needs it (the T-Deck has 8 MB).
+tdeck-ui = ["psram", "em-app/ui", "dep:em-ui", "dep:embedded-graphics-core"]
+# Bench only, never in an image for use (the debug-only `lilygo_tdeck_ui_stress` bin, built by
+# `cargo xtask build lilygo-tdeck bringup`; never in `build all`, a release or a signed image):
+# the T-Deck UI redraws the whole screen without pause and walks through its screens on a fixed
+# script, to load the SPI bus the display shares with the radio. Includes `dev-stats` (which marks
+# the image a bench image and runs the companion's USB as a console, so the log can be read) and
+# `verbose-logs` (every record kept).
+ui-stress = ["tdeck-ui", "dev-stats", "verbose-logs"]
 # `radio_test_esp` only (needs `EM_TEST_RADIO`): the dev radio bring-up image. Never in a node image.
 radio-test = []
 # `ota_test_esp` only (needs EM_OTA_TEST_PKG_A and EM_OTA_TEST_PKG_B). Never in a node image.
@@ -368,6 +402,11 @@ ota-test = []
 
 [dependencies]
 em-app = { path = "../em-app", features = ["ble", "serial"] }
+# Feature `tdeck-ui`: the T-Deck's on-device UI.
+em-ui = { path = "../em-ui", optional = true }
+# Feature `tdeck-ui`: the colour type of em-ui (already in the tree through it), for the bench
+# builds' test picture.
+embedded-graphics-core = { version = "0.4", optional = true, default-features = false }
 em-radio = { path = "../em-radio" }
 embermesh = { path = "../embermesh" }
 meshcore = { package = "ember-meshcore", path = "../../ember-meshcore/meshcore", default-features = false }

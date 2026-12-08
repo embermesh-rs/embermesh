@@ -137,7 +137,11 @@ impl Sim {
             // The stock RAK bootloader names the RAK4631 for both RAK boards.
             Board::Rak4631 => ("RAK4631 WisBlock", "RAK4631_nRF52840"),
             Board::Techo => ("LilyGo T-Echo", "LilyGo_T-Echo_nRF52840"),
-            Board::Xiao54 | Board::Xiao54Lr2021 | Board::XiaoEsp32s3 | Board::Rak3112 => {
+            Board::Xiao54
+            | Board::Xiao54Lr2021
+            | Board::XiaoEsp32s3
+            | Board::Rak3112
+            | Board::LilygoTdeck => {
                 unreachable!("not an nRF52840 board")
             }
         };

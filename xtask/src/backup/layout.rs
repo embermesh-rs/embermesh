@@ -101,6 +101,15 @@ pub const RAK3112: Layout = Layout {
     implemented: true,
 };
 
+/// The LilyGo T-Deck (16 MB flash): the RAK3112's partition table (ZephCore's 16 MB map), so
+/// the same files at the same addresses, under its own board name.
+pub const LILYGO_TDECK: Layout = Layout {
+    board: Board::LilygoTdeck,
+    chip: ESP32S3,
+    files: em_backup::layout::LILYGO_TDECK_FILES,
+    implemented: true,
+};
+
 /// The layout of `board`.
 pub const fn layout(board: Board) -> &'static Layout {
     match board {
@@ -113,6 +122,7 @@ pub const fn layout(board: Board) -> &'static Layout {
         Board::XiaoEsp32s3 => &XIAO_S3,
         Board::Rak3112 => &RAK3112,
         Board::Rak4631 => &RAK4631,
+        Board::LilygoTdeck => &LILYGO_TDECK,
     }
 }
 
@@ -367,7 +377,11 @@ mod tests {
     fn the_layouts_match_the_firmware_partition_tables() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fw-esp/partitions");
         assert!(dir.is_dir(), "{} is missing", dir.display());
-        for (l, file) in [(&XIAO_S3, "xiao_esp32s3.csv"), (&RAK3112, "rak3112.csv")] {
+        for (l, file) in [
+            (&XIAO_S3, "xiao_esp32s3.csv"),
+            (&RAK3112, "rak3112.csv"),
+            (&LILYGO_TDECK, "lilygo_tdeck.csv"),
+        ] {
             let text = std::fs::read_to_string(dir.join(file)).unwrap();
             check(l, &text);
         }
@@ -379,7 +393,11 @@ mod tests {
         // area below the slots and does not touch the bond store or /lfs.
         use super::super::esp32s3::espflash::OTADATA_AREA;
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fw-esp/partitions");
-        for (l, file) in [(&XIAO_S3, "xiao_esp32s3.csv"), (&RAK3112, "rak3112.csv")] {
+        for (l, file) in [
+            (&XIAO_S3, "xiao_esp32s3.csv"),
+            (&RAK3112, "rak3112.csv"),
+            (&LILYGO_TDECK, "lilygo_tdeck.csv"),
+        ] {
             let text = std::fs::read_to_string(dir.join(file)).unwrap();
             let row = |name: &str| -> (u32, u32) {
                 let line = text
