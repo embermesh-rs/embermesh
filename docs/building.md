@@ -184,7 +184,7 @@ either slot. It is measured on the `.bin`. The targets:
 | repeater, room server | 843 KiB |
 | RS232 bridge repeater | 863 KiB |
 | ESP-NOW bridge repeater | 868 KiB |
-| sensor, KISS | 428 KiB |
+| sensor, KISS | 429 KiB |
 | observer | 997 KiB |
 | repeater and room server uplink | 1108 KiB |
 
