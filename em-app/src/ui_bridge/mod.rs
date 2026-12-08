@@ -11,6 +11,10 @@
 //!   [`UiBridge::changed`] when anything moved.
 //! - The UI task reads and commands through a [`UiHandle`] ([`UiBridge::handle`]).
 //!
+//! The bridge also keeps the Radio packet log: the last [`PACKET_LOG`] received packets the tap
+//! reported (type, sender, hops, SNR, RSSI, time; never a payload), newest first, with the
+//! sender resolved to a contact name, else a hex key prefix or hash, at drain time.
+//!
 //! The state lives behind a critical-section mutex (the mesh task and the UI task may run on
 //! different executors, and the radio's interrupt executor must not wait long), so every lock is
 //! short and bounded:
@@ -34,6 +38,11 @@
 
 mod convert;
 mod history;
+#[cfg(any(test, feature = "sd"))]
+pub mod sd;
+
+#[cfg(any(test, feature = "sd"))]
+pub use sd::{SD, SdShared, Snapshot};
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -41,14 +50,16 @@ use core::cell::RefCell;
 
 use em_ui::model::{
     AdvertKind, Battery, BleInfo, ChannelKind, ChannelSummary, ContactKind, ContactSummary, ConvId,
-    ConvKind, ConvSummary, Delivery, Heard, Message, MsgId, Name, NodeEvent, NodeStatus, PathInfo,
-    RadioInfo, RadioState, Revisions, SendError, TEXT_MAX, UiNode,
+    ConvKind, ConvSummary, Delivery, Heard, Message, MsgId, Name, NodeEvent, NodeStatus,
+    PacketInfo, PacketKind, PathInfo, RadioInfo, RadioState, Revisions, SendError, TEXT_MAX,
+    UiNode,
 };
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embermesh::role::{MeshEvent, Sys};
 use embermesh::ui_tap::{
-    NodeFacts, TapFrom, TapMsg, TapSink, UiCommand, UiRefusal, UiReply, UiRole,
+    NodeFacts, TapFrom, TapMsg, TapPacket, TapPktFrom, TapSink, UiCommand, UiRefusal, UiReply,
+    UiRole,
 };
 use meshcore::chat::MAX_TEXT_LEN;
 use meshcore::txt::{TXT_TYPE_PLAIN, TXT_TYPE_SIGNED_PLAIN};
@@ -76,6 +87,10 @@ pub const READ_BATCH: usize = 8;
 pub const SCAN_CHUNK: usize = 64;
 /// Newest history entries checked for a peer's retry of a direct message already shown.
 pub const DEDUP_SCAN: usize = 32;
+/// Received packets the packet log keeps; the oldest goes first.
+pub const PACKET_LOG: usize = 64;
+/// Bytes of a sender key shown in hex when no contact has it.
+const KEY_HEX: usize = 4;
 
 /// What the platform knows that the role does not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,6 +179,13 @@ struct State {
     /// The ms clock at the last exchange and the uptime counted so far (the ms clock wraps).
     last_ms: Option<u32>,
     uptime_ms: u64,
+    /// The packet log: a ring of up to [`PACKET_LOG`] packets in memory reserved up front.
+    pkts: Vec<PacketInfo>,
+    /// Index of the newest packet in `pkts`.
+    pkt_newest: usize,
+    /// Journal records for the card (feature `sd`).
+    #[cfg(any(test, feature = "sd"))]
+    journal: sd::Journal,
 }
 
 fn bump(r: &mut u32) {
@@ -172,9 +194,11 @@ fn bump(r: &mut u32) {
 
 impl State {
     fn try_new(cap: usize) -> Option<Self> {
-        let hist = History::try_new(cap)?;
+        let hist = History::try_new_at(cap, history::LIVE_BASE)?;
         let mut convs = Vec::new();
         convs.try_reserve_exact(CONVS_CAP).ok()?;
+        let mut pkts = Vec::new();
+        pkts.try_reserve_exact(PACKET_LOG).ok()?;
         Some(Self {
             hist,
             convs,
@@ -192,6 +216,10 @@ impl State {
             own_name_len: 0,
             last_ms: None,
             uptime_ms: 0,
+            pkts,
+            pkt_newest: 0,
+            #[cfg(any(test, feature = "sd"))]
+            journal: sd::Journal::try_new()?,
         })
     }
 
@@ -296,6 +324,8 @@ impl State {
             e.delivery = Some(d);
             bump(&mut self.revs.messages);
             self.event(NodeEvent::Delivery { id, state: d });
+            #[cfg(any(test, feature = "sd"))]
+            self.journal_delivery(id);
         }
     }
 
@@ -335,8 +365,61 @@ impl State {
             snr_x4: Some(m.snr_x4),
         });
         text.zeroize();
+        #[cfg(any(test, feature = "sd"))]
+        self.journal_msg(id);
         self.touch(conv, id, m.sender_ts, true);
         self.event(NodeEvent::NewMessage { conv, id });
+    }
+
+    /// A received packet from the tap: into the packet log, its sender named from the
+    /// contact copy. Writes only into memory reserved up front (it runs under the lock).
+    ///
+    /// The sender is never shown as a plain contact name: the tap records a packet before it is
+    /// verified, and a one-byte hash is shared by many keys, so anyone can make a packet look
+    /// like it came from a contact. A match shows as a guess beside the bytes the packet carries,
+    /// e.g. `b0 (Bob?)` for a hash or `c1c2c3c4 (Bob?)` for an advert's key.
+    fn on_packet(&mut self, p: &TapPacket) {
+        let from = match p.from {
+            TapPktFrom::Unknown => Name::new(),
+            TapPktFrom::Key(k) => {
+                let hex = convert::hex_name(&k[..KEY_HEX]);
+                match self.contact(&k) {
+                    Some(c) => convert::guessed_name(&hex, &c.name),
+                    None => hex,
+                }
+            }
+            TapPktFrom::Hash(h) => {
+                // A one-byte hash names a contact only when exactly one has it.
+                let hex = convert::hex_name(&[h]);
+                let mut it = self.contacts.iter().filter(|c| c.prefix[0] == h);
+                match (it.next(), it.next()) {
+                    (Some(c), None) => convert::guessed_name(&hex, &c.name),
+                    _ => hex,
+                }
+            }
+        };
+        let info = PacketInfo {
+            time: p.time,
+            kind: PacketKind::from_payload_type(p.payload_type),
+            from,
+            hops: p.hops,
+            snr_x4: Some(p.snr_x4),
+            rssi_dbm: Some(p.rssi_dbm),
+        };
+        if self.pkts.len() < self.pkts.capacity().min(PACKET_LOG) {
+            self.pkts.push(info);
+            self.pkt_newest = self.pkts.len() - 1;
+        } else if !self.pkts.is_empty() {
+            self.pkt_newest = (self.pkt_newest + 1) % self.pkts.len();
+            self.pkts[self.pkt_newest] = info;
+        }
+        bump(&mut self.revs.packets);
+    }
+
+    /// The `i`-th newest packet of the log (`i < pkts.len()`).
+    fn packet(&self, i: usize) -> &PacketInfo {
+        let n = self.pkts.len();
+        &self.pkts[(self.pkt_newest + n - i) % n]
     }
 
     /// A matched ACK from the tap.
@@ -585,6 +668,12 @@ pub struct UiBridge {
     cap: usize,
     /// A failed history allocation was logged (it is retried on every exchange, logged once).
     alloc_warned: core::sync::atomic::AtomicBool,
+    /// The card side (feature `sd`): status, commands, passphrase and snapshot hand-offs.
+    #[cfg(any(test, feature = "sd"))]
+    sd: Mutex<Cs, RefCell<sd::SdSmall>>,
+    /// Wakes the storage task.
+    #[cfg(any(test, feature = "sd"))]
+    sd_wake: Signal<Cs, ()>,
 }
 
 impl core::fmt::Debug for UiBridge {
@@ -613,6 +702,10 @@ impl UiBridge {
             mesh,
             cap,
             alloc_warned: core::sync::atomic::AtomicBool::new(false),
+            #[cfg(any(test, feature = "sd"))]
+            sd: Mutex::new(RefCell::new(sd::SdSmall::new())),
+            #[cfg(any(test, feature = "sd"))]
+            sd_wake: Signal::new(),
         }
     }
 
@@ -633,6 +726,15 @@ impl UiBridge {
     /// Waits until an exchange moved a revision or queued an event.
     pub async fn changed(&self) {
         self.changed.wait().await;
+    }
+
+    /// Whether an exchange has built the node status: before that a [`UiHandle`] reads an empty
+    /// "starting" node (no name, no version), which a UI should not show as the node.
+    pub fn is_ready(&self) -> bool {
+        self.state.lock(|c| {
+            c.try_borrow()
+                .is_ok_and(|g| g.as_ref().is_some_and(|s| s.status.is_some()))
+        })
     }
 
     /// Once per mesh iteration, on the mesh task: allocates the state on the first call, copies
@@ -742,6 +844,9 @@ impl UiBridge {
             });
         }
 
+        #[cfg(any(test, feature = "sd"))]
+        self.sd_exchange(role, now);
+
         let moved = self
             .with(|s| s.revs != revs0 || s.events_pushed != events0)
             .unwrap_or(false);
@@ -816,6 +921,9 @@ impl TapSink for Sink<'_> {
     }
     fn dropped(&mut self, n: u16) {
         ::log::warn!("ui: {n} tap entries lost (ring full)");
+    }
+    fn packet(&mut self, p: &TapPacket) {
+        self.0.with(|s| s.on_packet(p));
     }
 }
 
@@ -926,6 +1034,8 @@ impl UiHandle {
                     route: em_ui::model::Route::Unknown,
                     snr_x4: None,
                 });
+                #[cfg(any(test, feature = "sd"))]
+                s.journal_msg(id);
                 let pending = match pending {
                     Pending::Dm {
                         to, attempt, ts, ..
@@ -945,6 +1055,8 @@ impl UiHandle {
             .unwrap_or(Err(SendError::Busy));
         if r.is_ok() {
             self.0.mesh.raise(MeshEvent::TIMER);
+            #[cfg(any(test, feature = "sd"))]
+            self.0.sd_poke();
         }
         r
     }
@@ -952,7 +1064,13 @@ impl UiHandle {
 
 impl UiNode for UiHandle {
     fn revisions(&self) -> Revisions {
-        self.0.with(|s| s.revs).unwrap_or_default()
+        let r = self.0.with(|s| s.revs).unwrap_or_default();
+        #[cfg(any(test, feature = "sd"))]
+        let r = Revisions {
+            storage: self.0.sd_rev(),
+            ..r
+        };
+        r
     }
 
     fn status(&self) -> NodeStatus {
@@ -1004,6 +1122,10 @@ impl UiNode for UiHandle {
             },
             f,
         );
+    }
+
+    fn for_each_packet(&self, max: usize, f: &mut dyn FnMut(&PacketInfo)) {
+        self.batched(|s| s.pkts.len().min(max), |s, i| s.packet(i).clone(), f);
     }
 
     fn messages(
@@ -1113,18 +1235,45 @@ impl UiNode for UiHandle {
     }
 
     fn mark_read(&mut self, conv: ConvId) {
-        self.0.with(|s| {
+        let _read = self.0.with(|s| {
             if let Some(c) = s.convs.iter_mut().find(|c| c.id == conv)
                 && c.unread != 0
             {
                 c.unread = 0;
+                let _last = c.last;
                 bump(&mut s.revs.convs);
                 bump(&mut s.revs.status);
                 if matches!(conv, ConvId::Channel(_)) {
                     bump(&mut s.revs.channels);
                 }
+                #[cfg(any(test, feature = "sd"))]
+                s.journal_read(conv, _last);
+                return true;
             }
+            false
         });
+        #[cfg(any(test, feature = "sd"))]
+        if _read == Some(true) {
+            self.0.sd_poke();
+        }
+    }
+
+    #[cfg(any(test, feature = "sd"))]
+    fn storage(&self) -> em_ui::model::StorageStatus {
+        self.0.sd_status()
+    }
+
+    #[cfg(any(test, feature = "sd"))]
+    fn storage_command(
+        &mut self,
+        cmd: em_ui::model::StorageCommand,
+    ) -> Result<(), em_ui::model::StorageError> {
+        self.0.sd_command(cmd)
+    }
+
+    #[cfg(any(test, feature = "sd"))]
+    fn take_backup_passphrase(&mut self, out: &mut em_ui::model::Passphrase) -> bool {
+        self.0.sd_take_passphrase(out)
     }
 
     fn send_advert(&mut self, kind: AdvertKind) {
@@ -1175,6 +1324,10 @@ mod tests {
         ran: Vec<(&'static str, u8, Option<u32>, Vec<u8>)>,
         copies: u32,
         name: &'static [u8],
+        /// Contacts snapshots handed to `ui_overflow_restore`.
+        restored: Vec<Vec<u8>>,
+        /// The overflow setting.
+        overflow_on: bool,
     }
 
     impl Fake {
@@ -1198,6 +1351,8 @@ mod tests {
                 ran: Vec::new(),
                 copies: 0,
                 name: b"Node",
+                restored: Vec::new(),
+                overflow_on: false,
             }
         }
     }
@@ -1240,6 +1395,23 @@ mod tests {
             out.freq_khz = 869_618;
             out.clock_valid = true;
             out.contacts = self.contacts.len() as u16;
+        }
+        fn sd_root_key(&self) -> zeroize::Zeroizing<[u8; 32]> {
+            zeroize::Zeroizing::new([0x5D; 32])
+        }
+        fn ui_overflow_restore(&mut self, records: &[u8]) -> usize {
+            self.restored.push(records.to_vec());
+            self.table_gen += 1;
+            records.len() / embermesh::ui_tap::CONTACT_RECORD_SIZE
+        }
+        fn ui_overflow_active(&self) -> bool {
+            !self.restored.is_empty() && self.overflow_on
+        }
+        fn ui_overflow_enabled(&self) -> bool {
+            self.overflow_on
+        }
+        fn ui_set_overflow(&mut self, on: bool) {
+            self.overflow_on = on;
         }
     }
 
@@ -1363,6 +1535,122 @@ mod tests {
         ui.for_each_conversation(&mut |_| n += 1);
         assert_eq!(n, 0);
         assert!(ui.take_event().is_none());
+        assert!(!b.is_ready(), "no status before the first exchange");
+        ui.for_each_packet(64, &mut |_| n += 1);
+        assert_eq!(n, 0);
+    }
+
+    fn tap_pkt(t: u8, from: TapPktFrom, hops: u8) -> TapPacket {
+        TapPacket {
+            payload_type: t,
+            from,
+            hops,
+            snr_x4: -6,
+            rssi_dbm: -97,
+            time: Some(RTC - 3),
+        }
+    }
+
+    fn packets(t: &T, max: usize) -> Vec<PacketInfo> {
+        let mut v = Vec::new();
+        t.ui.for_each_packet(max, &mut |p| v.push(p.clone()));
+        v
+    }
+
+    #[test]
+    fn packet_log_names_senders_and_keeps_the_newest_first() {
+        let mut t = T::new();
+        assert!(t.bridge.is_ready());
+        assert!(packets(&t, 64).is_empty());
+        let rev0 = t.ui.revisions().packets;
+        let mut stranger = [0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6];
+        t.role
+            .tap
+            .push_packet(tap_pkt(0x04, TapPktFrom::Key(BOB), 0));
+        t.role
+            .tap
+            .push_packet(tap_pkt(0x04, TapPktFrom::Key(stranger), 2));
+        t.role
+            .tap
+            .push_packet(tap_pkt(0x02, TapPktFrom::Hash(BOB[0]), 1));
+        t.role
+            .tap
+            .push_packet(tap_pkt(0x02, TapPktFrom::Hash(0x7A), 1));
+        let mut no_clock = tap_pkt(0x05, TapPktFrom::Unknown, 3);
+        no_clock.time = None;
+        t.role.tap.push_packet(no_clock);
+        t.x();
+        assert_eq!(t.ui.revisions().packets, rev0.wrapping_add(5));
+        let v = packets(&t, 64);
+        let from: Vec<&str> = v.iter().map(|p| p.from.as_str()).collect();
+        assert_eq!(
+            from,
+            ["", "7a", "b0 (Bob?)", "c1c2c3c4", "b0010203 (Bob?)"],
+            "newest first; a match is only a guess"
+        );
+        assert_eq!(v[0].kind, PacketKind::GroupText);
+        assert_eq!((v[0].time, v[0].hops), (None, 3));
+        assert_eq!(v[1].kind, PacketKind::Text);
+        assert_eq!(v[4].kind, PacketKind::Advert);
+        assert_eq!(
+            (v[4].snr_x4, v[4].rssi_dbm, v[4].time),
+            (Some(-6), Some(-97), Some(RTC - 3))
+        );
+        // `max` bounds the read.
+        assert_eq!(packets(&t, 2).len(), 2);
+        assert!(packets(&t, 0).is_empty());
+        // A hash two contacts share names neither.
+        let mut key = [0u8; 32];
+        key[0] = BOB[0];
+        key[1] = 0x99;
+        let mut twin = ContactInfo::new(Identity::new(key));
+        twin.name[..4].copy_from_slice(b"Twin");
+        t.role.contacts.push(twin);
+        t.role.table_gen += 1;
+        t.role
+            .tap
+            .push_packet(tap_pkt(0x00, TapPktFrom::Hash(BOB[0]), 0));
+        t.x();
+        assert_eq!(packets(&t, 1)[0].from.as_str(), "b0");
+        assert_eq!(packets(&t, 1)[0].kind, PacketKind::Request);
+        // Past the cap the oldest go; the newest stays first.
+        for i in 0..(PACKET_LOG as u8 + 10) {
+            stranger[0] = i;
+            t.role
+                .tap
+                .push_packet(tap_pkt(0x04, TapPktFrom::Key(stranger), i % 8));
+            if i % 7 == 0 {
+                t.x();
+            }
+        }
+        t.x();
+        let v = packets(&t, usize::MAX);
+        assert_eq!(v.len(), PACKET_LOG);
+        let last = PACKET_LOG as u8 + 9;
+        assert_eq!(v[0].from.as_str(), std::format!("{last:02x}c2c3c4"));
+        let oldest = last - PACKET_LOG as u8 + 1;
+        assert_eq!(
+            v[PACKET_LOG - 1].from.as_str(),
+            std::format!("{oldest:02x}c2c3c4")
+        );
+        t.assert_monotonic();
+    }
+
+    #[test]
+    fn packet_log_is_dropped_while_the_bridge_has_no_state() {
+        // A history too large to allocate: the tap is still emptied, nothing is kept.
+        let mesh: &'static MeshSignals = Box::leak(Box::new(MeshSignals::new()));
+        let b: &'static UiBridge =
+            Box::leak(Box::new(UiBridge::with_capacity(mesh, usize::MAX / 2)));
+        let mut role = Fake::new();
+        role.tap.push_packet(tap_pkt(0x04, TapPktFrom::Key(BOB), 0));
+        let mut rig = Rig::new();
+        b.exchange(&mut role, &mut rig.sys(), &FACTS);
+        assert!(role.tap.is_empty(), "the tap was emptied");
+        let mut n = 0;
+        b.handle().for_each_packet(64, &mut |_| n += 1);
+        assert_eq!(n, 0);
+        assert!(!b.is_ready());
     }
 
     #[test]
@@ -2161,6 +2449,583 @@ mod tests {
                 got.push(m.clone())
             });
             assert_eq!(got.last().map(|m| m.text.as_str()), Some("hi from a"));
+        }
+    }
+
+    /// The card side of the bridge (`sd`).
+    mod sd_bridge {
+        use std::boxed::Box;
+        use std::vec;
+        use std::vec::Vec;
+
+        use em_sdstore::{Conv as JConv, Delivery as JDelivery, LogRecord, RecordKind};
+        use em_ui::model::{
+            NotReadable, Route, StorageCommand, StorageError, StorageJob, StorageState,
+            StorageStatus,
+        };
+
+        use super::*;
+        use crate::ui_bridge::history::LIVE_BASE;
+        use crate::ui_bridge::sd::{OUTBOX_CAP, SNAPSHOT_DELAY_MS, SNAPSHOT_MIN_INTERVAL_MS};
+
+        const NONCE: u32 = 0xA1B2_C3D4;
+        const OLD: u32 = 0x1111_2222;
+
+        /// A deterministic RNG for passphrases (not for keys).
+        struct TestRng(u64);
+        impl rand_core_010::TryRng for TestRng {
+            type Error = core::convert::Infallible;
+            fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+                self.try_next_u64().map(|v| (v >> 32) as u32)
+            }
+            fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                Ok(x)
+            }
+            fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+                for chunk in dst.chunks_mut(8) {
+                    let v = self.try_next_u64()?.to_le_bytes();
+                    chunk.copy_from_slice(&v[..chunk.len()]);
+                }
+                Ok(())
+            }
+        }
+        impl rand_core_010::TryCryptoRng for TestRng {}
+
+        fn status(state: StorageState) -> StorageStatus {
+            StorageStatus {
+                state,
+                ..StorageStatus::default()
+            }
+        }
+
+        fn ready(t: &T) -> SdShared {
+            let s = SdShared::new(t.bridge);
+            s.set_boot_nonce(NONCE);
+            s.set_status(status(StorageState::Ready));
+            s
+        }
+
+        fn take_all(s: &SdShared) -> Vec<LogRecord> {
+            let mut v = Vec::new();
+            loop {
+                let mut b: heapless::Vec<LogRecord, 8> = heapless::Vec::new();
+                if s.take_records(&mut b) == 0 {
+                    return v;
+                }
+                v.extend(b);
+            }
+        }
+
+        fn uid(nonce: u32, id: u32) -> u64 {
+            (u64::from(nonce) << 32) | u64::from(id)
+        }
+
+        fn newest(t: &T, conv: ConvId) -> MsgId {
+            let mut id = None;
+            t.ui.messages(conv, None, 1, &mut |m| id = Some(m.id));
+            id.expect("a message")
+        }
+
+        fn convs(t: &T) -> Vec<(ConvId, u16)> {
+            let mut v = Vec::new();
+            t.ui.for_each_conversation(&mut |c| v.push((c.id, c.unread)));
+            v
+        }
+
+        #[test]
+        fn without_a_card_nothing_is_journaled_and_commands_are_refused() {
+            let mut t = T::new();
+            let s = SdShared::new(t.bridge);
+            t.rx_dm(b"hi");
+            t.x();
+            t.ui.send_text(ConvId::Dm(BOB), "yo").expect("queued");
+            t.ui.mark_read(ConvId::Dm(BOB));
+            t.x();
+            assert_eq!(s.records_waiting(), 0);
+            assert_eq!(t.ui.storage(), StorageStatus::default());
+            assert_eq!(t.ui.revisions().storage, 0);
+            assert_eq!(
+                t.ui.storage_command(StorageCommand::UseCard),
+                Err(StorageError::Unavailable)
+            );
+            let mut p = em_ui::model::Passphrase::new();
+            assert!(!t.ui.take_backup_passphrase(&mut p));
+            // Without a restored contacts snapshot no snapshot is ever produced.
+            t.role.table_gen += 1;
+            for _ in 0..3 {
+                t.t += SNAPSHOT_DELAY_MS;
+                t.x();
+            }
+            assert!(s.take_snapshot().is_none());
+            assert!(t.role.restored.is_empty());
+            // The ids of this boot start at the live base.
+            assert!(newest(&t, ConvId::Dm(BOB)).0 >= LIVE_BASE);
+        }
+
+        #[test]
+        fn messages_deliveries_and_reads_are_journaled() {
+            let mut t = T::new();
+            let s = ready(&t);
+            t.rx_dm(b"hi there");
+            t.x();
+            let rx = newest(&t, ConvId::Dm(BOB));
+            let id = t.ui.send_text(ConvId::Dm(BOB), "hello").expect("queued");
+            t.role.replies.push_back(sent(42, RTC + 1, 5000));
+            t.x();
+            t.role.tap.push_ack(42, 800);
+            t.t += 1000;
+            t.x();
+            t.ui.mark_read(ConvId::Dm(BOB));
+            let r = take_all(&s);
+            assert_eq!(r.len(), 5, "{r:?}");
+            let kinds: Vec<_> = r.iter().map(|x| (x.kind, x.outgoing, x.delivery)).collect();
+            assert_eq!(
+                kinds,
+                [
+                    (RecordKind::Msg, false, JDelivery::None),
+                    (RecordKind::Msg, true, JDelivery::Sending),
+                    (RecordKind::Delivery, true, JDelivery::Sent),
+                    (RecordKind::Delivery, true, JDelivery::Acked),
+                    (RecordKind::MarkRead, false, JDelivery::None),
+                ]
+            );
+            assert_eq!(r[0].conv, JConv::Dm(BOB));
+            assert_eq!(r[0].uid, uid(NONCE, rx.0));
+            assert_eq!((r[0].time, r[0].route, r[0].snr_x4), (RTC - 5, 0xFE, 8));
+            assert_eq!(
+                (r[0].sender(), r[0].text()),
+                (&b"Bob"[..], &b"hi there"[..])
+            );
+            assert_eq!((r[1].uid, r[1].text()), (uid(NONCE, id.0), &b"hello"[..]));
+            assert!(r[2].sent_as_flood && r[2].uid == uid(NONCE, id.0));
+            assert_eq!(r[3].uid, uid(NONCE, id.0));
+            assert_eq!((r[4].conv, r[4].uid), (JConv::Dm(BOB), uid(NONCE, id.0)));
+            assert_eq!(s.take_dropped(), 0);
+            assert_eq!(s.records_waiting(), 0);
+        }
+
+        #[test]
+        fn the_outbox_keeps_the_newest_and_follows_the_card_state() {
+            let mut t = T::new();
+            let s = ready(&t);
+            let n = OUTBOX_CAP as u32 + 44;
+            for i in 0..n {
+                let text = std::format!("bob: m{i}");
+                t.role.tap.push_msg(
+                    TapFrom::Channel(0),
+                    TXT_TYPE_PLAIN,
+                    RTC + i,
+                    2,
+                    0,
+                    text.as_bytes(),
+                );
+                if i % 8 == 7 {
+                    t.x();
+                }
+            }
+            t.x();
+            assert_eq!(s.records_waiting(), OUTBOX_CAP);
+            assert_eq!(s.take_dropped(), 44);
+            assert_eq!(s.take_dropped(), 0, "reported once");
+            // A lost card keeps what waits; no card forgets it and stops journaling.
+            s.set_status(status(StorageState::Lost));
+            assert_eq!(s.records_waiting(), OUTBOX_CAP);
+            let mut b: heapless::Vec<LogRecord, 8> = heapless::Vec::new();
+            assert_eq!(s.take_records(&mut b), 8);
+            assert_eq!(b[0].text(), b"m44", "the oldest went first");
+            s.set_status(status(StorageState::NotReadable(NotReadable::NotFat)));
+            assert_eq!(s.records_waiting(), 0);
+            t.rx_ch(b"bob: later");
+            t.x();
+            assert_eq!(s.records_waiting(), 0);
+            // A card that may still be used journals.
+            s.set_status(status(StorageState::NotReadable(NotReadable::RolledBack)));
+            t.rx_dm(b"again");
+            t.x();
+            assert_eq!(s.records_waiting(), 1);
+        }
+
+        #[test]
+        fn status_changes_move_the_revision_and_queue_an_event() {
+            let mut t = T::new();
+            let s = SdShared::new(t.bridge);
+            t.events();
+            s.set_status(status(StorageState::Starting));
+            let r1 = t.ui.revisions().storage;
+            assert!(r1 > 0);
+            assert_eq!(t.events(), [NodeEvent::Storage]);
+            s.set_status(status(StorageState::Starting));
+            assert_eq!(t.ui.revisions().storage, r1, "no change, no move");
+            assert!(t.events().is_empty());
+            let st = StorageStatus {
+                state: StorageState::Ready,
+                total_mb: 30_000,
+                free_mb: 29_000,
+                ..StorageStatus::default()
+            };
+            s.set_status(st);
+            assert_eq!(t.ui.storage(), st);
+            assert_eq!(s.status(), st);
+            assert!(t.ui.revisions().storage > r1);
+            t.assert_monotonic();
+        }
+
+        #[test]
+        fn status_before_the_first_exchange_is_kept() {
+            let mesh: &'static MeshSignals = Box::leak(Box::new(MeshSignals::new()));
+            let b: &'static UiBridge = Box::leak(Box::new(UiBridge::new(mesh)));
+            let s = SdShared::new(b);
+            s.set_boot_nonce(NONCE);
+            s.set_status(status(StorageState::Ready));
+            assert_eq!(b.handle().storage().state, StorageState::Ready);
+            assert_eq!(s.preload_older(&[]), 0, "no history yet");
+        }
+
+        #[test]
+        fn commands_queue_in_order_and_busy_states_refuse() {
+            let mut t = T::new();
+            let s = ready(&t);
+            let backup = StorageCommand::Backup {
+                include_identity: false,
+            };
+            for _ in 0..4 {
+                assert_eq!(t.ui.storage_command(backup), Ok(()));
+            }
+            assert_eq!(
+                t.ui.storage_command(StorageCommand::UseCard),
+                Err(StorageError::Busy)
+            );
+            for _ in 0..4 {
+                assert_eq!(s.take_command(), Some(backup));
+            }
+            assert_eq!(s.take_command(), None);
+            s.set_status(status(StorageState::Working {
+                what: StorageJob::Backup,
+                pct: 10,
+            }));
+            assert_eq!(t.ui.storage_command(backup), Err(StorageError::Busy));
+            // No passphrase handed out yet: nothing to delete.
+            assert_eq!(
+                t.ui.storage_command(StorageCommand::DeleteBackup),
+                Err(StorageError::Unavailable)
+            );
+            assert!(s.put_passphrase(&em_sdstore::passphrase(&mut TestRng(3))));
+            assert_eq!(t.ui.storage_command(StorageCommand::DeleteBackup), Ok(()));
+            assert_eq!(s.take_command(), Some(StorageCommand::DeleteBackup));
+            // Once per backup.
+            assert_eq!(
+                t.ui.storage_command(StorageCommand::DeleteBackup),
+                Err(StorageError::Unavailable)
+            );
+            // A failed backup (its file removed by the task) has nothing to delete either.
+            assert!(s.put_passphrase(&em_sdstore::passphrase(&mut TestRng(4))));
+            s.discard_passphrase();
+            assert_eq!(
+                t.ui.storage_command(StorageCommand::DeleteBackup),
+                Err(StorageError::Unavailable)
+            );
+        }
+
+        #[test]
+        fn the_overflow_setting_goes_to_the_role_and_shows_in_the_status() {
+            let mut t = T::new();
+            let s = ready(&t);
+            t.events();
+            assert!(!t.ui.storage().overflow, "off by default");
+            let r0 = t.ui.revisions().storage;
+            assert_eq!(
+                t.ui.storage_command(StorageCommand::SetOverflow(true)),
+                Ok(())
+            );
+            assert!(t.ui.storage().overflow, "shown at once");
+            assert!(t.ui.revisions().storage > r0);
+            assert!(
+                !t.role.overflow_on,
+                "the role takes it at the next exchange"
+            );
+            assert_eq!(s.take_command(), None, "the storage task never sees it");
+            t.x();
+            assert!(t.role.overflow_on && t.ui.storage().overflow);
+            assert_eq!(t.events(), [NodeEvent::Storage]);
+            // The task's own status updates keep the setting.
+            s.set_status(StorageStatus {
+                free_mb: 5,
+                ..status(StorageState::Ready)
+            });
+            assert!(t.ui.storage().overflow && s.status().overflow);
+            assert_eq!(
+                t.ui.storage_command(StorageCommand::SetOverflow(false)),
+                Ok(())
+            );
+            t.x();
+            assert!(!t.role.overflow_on && !t.ui.storage().overflow);
+        }
+
+        #[test]
+        fn the_setting_is_accepted_without_a_card_and_while_a_job_runs() {
+            let mut t = T::new();
+            assert_eq!(
+                t.ui.storage_command(StorageCommand::SetOverflow(true)),
+                Ok(())
+            );
+            t.x();
+            assert!(t.role.overflow_on);
+            let s = ready(&t);
+            s.set_status(status(StorageState::Working {
+                what: StorageJob::Backup,
+                pct: 10,
+            }));
+            assert_eq!(
+                t.ui.storage_command(StorageCommand::SetOverflow(false)),
+                Ok(())
+            );
+            t.x();
+            assert!(!t.role.overflow_on);
+        }
+
+        #[test]
+        fn a_setting_from_the_prefs_shows_in_the_status_at_boot() {
+            let mut t = T::new();
+            t.role.overflow_on = true;
+            t.x();
+            assert!(t.ui.storage().overflow);
+        }
+
+        #[test]
+        fn the_passphrase_is_handed_over_once() {
+            let mut t = T::new();
+            let s = ready(&t);
+            t.events();
+            let p = em_sdstore::passphrase(&mut TestRng(7));
+            let r0 = t.ui.revisions().storage;
+            assert!(s.put_passphrase(&p));
+            assert!(s.passphrase_waiting());
+            assert!(t.ui.revisions().storage > r0);
+            assert_eq!(t.events(), [NodeEvent::Storage]);
+            let mut out = em_ui::model::Passphrase::new();
+            assert!(t.ui.take_backup_passphrase(&mut out));
+            assert_eq!(out.as_bytes(), p.as_bytes());
+            assert_eq!(out.word(2), p.word(2).map(str::as_bytes));
+            let mut again = em_ui::model::Passphrase::new();
+            assert!(!t.ui.take_backup_passphrase(&mut again), "one-shot");
+            assert!(again.is_empty());
+            assert!(!s.passphrase_waiting());
+            // A failed backup wipes one not taken.
+            assert!(s.put_passphrase(&em_sdstore::passphrase(&mut TestRng(8))));
+            s.discard_passphrase();
+            assert!(!s.passphrase_waiting());
+            assert!(!t.ui.take_backup_passphrase(&mut again));
+            // A newer one replaces one not taken.
+            let a = em_sdstore::passphrase(&mut TestRng(9));
+            let b = em_sdstore::passphrase(&mut TestRng(10));
+            assert!(s.put_passphrase(&a) && s.put_passphrase(&b));
+            assert!(t.ui.take_backup_passphrase(&mut again));
+            assert_eq!(again.as_bytes(), b.as_bytes());
+        }
+
+        #[test]
+        fn the_contacts_restore_goes_to_the_role_and_snapshots_follow_the_tables() {
+            let mut t = T::new();
+            let s = ready(&t);
+            let card = vec![7u8; 2 * embermesh::ui_tap::CONTACT_RECORD_SIZE];
+            s.restore_contacts(zeroize::Zeroizing::new(card.clone()));
+            t.x();
+            assert_eq!(t.role.restored, [card]);
+            assert!(s.take_snapshot().is_none(), "not before the delay");
+            t.t += SNAPSHOT_DELAY_MS - 1;
+            t.x();
+            assert!(s.take_snapshot().is_none());
+            t.t += 1;
+            t.x();
+            let snap = s.take_snapshot().expect("due");
+            assert_eq!(snap.contacts[..], t.role.contacts[0].to_record());
+            assert_eq!(snap.channels.len(), em_sdstore::CHANNEL_ENTRY_LEN);
+            assert_eq!(snap.channels[0], 0, "channel index");
+            assert_eq!(&snap.channels[5..11], b"Public");
+            assert_eq!(snap.channels[37], 1, "the secret follows the name");
+            assert!(!std::format!("{snap:?}").contains("Public"));
+            let first = t.t;
+            // No change, no snapshot.
+            for _ in 0..3 {
+                t.t += SNAPSHOT_DELAY_MS;
+                t.x();
+            }
+            assert!(s.take_snapshot().is_none());
+            // Changes: the next snapshot waits for 15 minutes since the last one, and covers
+            // every change made meanwhile.
+            t.role.table_gen += 1;
+            t.x();
+            t.t += SNAPSHOT_DELAY_MS;
+            t.x();
+            assert!(
+                s.take_snapshot().is_none(),
+                "the 60 s debounce alone is not enough"
+            );
+            t.role.table_gen += 1;
+            t.x();
+            t.t = first + SNAPSHOT_MIN_INTERVAL_MS - 1;
+            t.x();
+            assert!(s.take_snapshot().is_none());
+            t.t = first + SNAPSHOT_MIN_INTERVAL_MS;
+            t.x();
+            assert!(s.take_snapshot().is_some());
+            assert!(s.take_snapshot().is_none(), "one snapshot for both changes");
+            // A change after a quiet spell longer than 15 minutes: 60 s is enough.
+            t.t += 2 * SNAPSHOT_MIN_INTERVAL_MS;
+            t.x();
+            t.role.table_gen += 1;
+            t.x();
+            t.t += SNAPSHOT_DELAY_MS;
+            t.x();
+            assert!(s.take_snapshot().is_some());
+        }
+
+        #[test]
+        fn a_requested_snapshot_comes_at_once_but_only_after_the_restore() {
+            let mut t = T::new();
+            let s = ready(&t);
+            // Before the restore the request waits.
+            s.request_snapshot();
+            t.x();
+            t.t += SNAPSHOT_MIN_INTERVAL_MS;
+            t.x();
+            assert!(s.take_snapshot().is_none());
+            s.restore_contacts(zeroize::Zeroizing::new(Vec::new()));
+            t.x();
+            assert!(
+                s.take_snapshot().is_some(),
+                "served right after the restore"
+            );
+            // Unchanged tables, inside the 15 minutes: a request still produces one.
+            t.t += 1000;
+            t.x();
+            assert!(s.take_snapshot().is_none());
+            let at = t.t;
+            s.request_snapshot();
+            t.x();
+            let snap = s.take_snapshot().expect("on request");
+            assert_eq!(snap.contacts[..], t.role.contacts[0].to_record());
+            // Served once.
+            t.t += SNAPSHOT_DELAY_MS;
+            t.x();
+            assert!(s.take_snapshot().is_none());
+            // A change after a request waits for 15 minutes since that snapshot.
+            t.role.table_gen += 1;
+            t.x();
+            t.t = at + SNAPSHOT_MIN_INTERVAL_MS - 1;
+            t.x();
+            assert!(s.take_snapshot().is_none());
+            t.t = at + SNAPSHOT_MIN_INTERVAL_MS;
+            t.x();
+            assert!(s.take_snapshot().is_some());
+        }
+
+        /// Journal records of an earlier boot, oldest first.
+        fn old_boot() -> Vec<LogRecord> {
+            let msg = |n: u32, conv: JConv, out: bool, text: &[u8]| {
+                let mut r = LogRecord::new(RecordKind::Msg, conv, uid(OLD, n), 100 + n);
+                r.outgoing = out;
+                r.route = if out { 0xFF } else { 3 };
+                r.snr_x4 = -6;
+                r.delivery = if out {
+                    JDelivery::Sending
+                } else {
+                    JDelivery::None
+                };
+                r.set_sender(if out { b"" } else { b"Bob" }).expect("fits");
+                r.set_text(text).expect("fits");
+                r
+            };
+            let mut acked = LogRecord::new(RecordKind::Delivery, JConv::Dm(BOB), uid(OLD, 2), 0);
+            acked.delivery = JDelivery::Acked;
+            vec![
+                msg(1, JConv::Dm(BOB), false, b"old1"),
+                msg(2, JConv::Dm(BOB), true, b"old2"),
+                acked,
+                LogRecord::new(RecordKind::MarkRead, JConv::Dm(BOB), uid(OLD, 2), 0),
+                msg(3, JConv::Channel(0), false, b"chan"),
+                msg(4, JConv::Dm(BOB), true, b"old4"),
+            ]
+        }
+
+        #[test]
+        fn older_messages_are_preloaded_below_the_live_ones() {
+            let mut t = T::new();
+            let s = ready(&t);
+            t.rx_dm(b"live");
+            t.x();
+            take_all(&s);
+            let mut recs = old_boot();
+            recs.reverse(); // as read_newest hands them over
+            let r0 = t.ui.revisions();
+            assert_eq!(s.preload_older(&recs), 4);
+            assert!(t.ui.revisions().messages > r0.messages);
+            let mut got = Vec::new();
+            t.ui.messages(ConvId::Dm(BOB), None, 10, &mut |m| got.push(m.clone()));
+            let texts: Vec<&str> = got.iter().map(|m| m.text.as_str()).collect();
+            assert_eq!(texts, ["old1", "old2", "old4", "live"]);
+            assert!(got.windows(2).all(|w| w[0].id < w[1].id));
+            assert!(got[..3].iter().all(|m| m.id.0 < LIVE_BASE));
+            assert_eq!(got[3].id.0, LIVE_BASE);
+            assert_eq!(got[0].sender.as_str(), "Bob");
+            assert_eq!(got[0].route, Route::Flood { hops: 3 });
+            assert_eq!(got[1].delivery, Some(Delivery::Acked));
+            assert_eq!(got[2].delivery, Some(Delivery::Failed), "never finished");
+            // Paging back from the live message reaches the preloaded ones.
+            let mut page = Vec::new();
+            t.ui.messages(ConvId::Dm(BOB), Some(got[3].id), 2, &mut |m| {
+                page.push(m.text.clone())
+            });
+            assert_eq!(page, ["old2", "old4"]);
+            // Unread: the live one, and the channel message after no mark-read.
+            let c = convs(&t);
+            assert!(c.contains(&(ConvId::Dm(BOB), 1)), "{c:?}");
+            assert!(c.contains(&(ConvId::Channel(0), 1)), "{c:?}");
+            // No journal records for what was preloaded, and only one preload.
+            assert_eq!(s.records_waiting(), 0);
+            assert_eq!(s.preload_older(&recs), 0);
+            // A retry of an old failed message journals under its old uid.
+            t.ui.retry(got[2].id).expect("retry");
+            let r = take_all(&s);
+            assert_eq!(r.len(), 1);
+            assert_eq!((r[0].kind, r[0].uid), (RecordKind::Delivery, uid(OLD, 4)));
+            // Reading the channel journals the old uid of its newest message.
+            t.ui.mark_read(ConvId::Channel(0));
+            let r = take_all(&s);
+            assert_eq!((r[0].kind, r[0].uid), (RecordKind::MarkRead, uid(OLD, 3)));
+        }
+
+        #[test]
+        fn a_preload_takes_the_newest_that_fit() {
+            let mut t = T::with_cap(4);
+            let s = ready(&t);
+            t.rx_dm(b"live");
+            t.x();
+            let mut recs = old_boot();
+            recs.reverse();
+            assert_eq!(s.preload_older(&recs), 3);
+            let mut texts = Vec::new();
+            for conv in [ConvId::Dm(BOB), ConvId::Channel(0)] {
+                t.ui.messages(conv, None, 10, &mut |m| texts.push(m.text.clone()));
+            }
+            assert_eq!(texts, ["old2", "old4", "live", "chan"]);
+            // The live messages go on evicting the oldest as before.
+            t.rx_dm(b"live2");
+            t.x();
+            let mut n = 0;
+            t.ui.messages(ConvId::Dm(BOB), None, 10, &mut |_| n += 1);
+            assert_eq!(n, 3);
+            // A full history of live messages takes nothing.
+            let mut full = T::with_cap(2);
+            full.rx_dm(b"a");
+            full.rx_dm(b"b");
+            full.x();
+            assert_eq!(full.bridge.preload_older(&recs), 0);
         }
     }
 }

@@ -131,9 +131,41 @@ pub(crate) fn hex_name(p: &[u8]) -> Name {
     s
 }
 
+/// `<hex> (<name>?)`: a contact name the packet only suggests (an unverified key or a shared
+/// hash), beside the bytes it carries. The name is cut at a character boundary to fit.
+pub(crate) fn guessed_name(hex: &Name, name: &Name) -> Name {
+    let mut s = hex.clone();
+    if name.is_empty() || s.push_str(" (").is_err() {
+        return hex.clone();
+    }
+    for ch in name.chars() {
+        // Room for the character and the closing "?)".
+        if s.len() + ch.len_utf8() + 2 > s.capacity() {
+            break;
+        }
+        let _ = s.push(ch);
+    }
+    let _ = s.push_str("?)");
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guessed_names_fit_and_cut_at_a_character() {
+        let n = |t: &str| Name::try_from(t).unwrap();
+        assert_eq!(guessed_name(&n("b0"), &n("Bob")).as_str(), "b0 (Bob?)");
+        assert_eq!(guessed_name(&n("b0"), &n("")).as_str(), "b0");
+        let long = n("abcdefghijklmnopqrstuvwxyz\u{e9}12");
+        let g = guessed_name(&n("c1c2c3c4"), &long);
+        assert!(g.len() <= 32 && g.ends_with("?)"), "{g}");
+        assert!(g.starts_with("c1c2c3c4 (abcdefghijklmnopqrst"), "{g}");
+        let wide = n("\u{1F600}\u{1F600}\u{1F600}\u{1F600}\u{1F600}\u{1F600}\u{1F600}");
+        let g = guessed_name(&n("b0"), &wide);
+        assert!(g.len() <= 32 && g.ends_with("?)"), "{g}");
+    }
 
     /// A small deterministic byte generator for the fuzz-style tests.
     struct Lcg(u64);

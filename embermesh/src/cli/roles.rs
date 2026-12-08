@@ -357,6 +357,12 @@ fn vcontact_cli(cx: &mut Cx<'_>, line: &[u8]) -> bool {
         );
         return true;
     }
+    // The contact overflow exists only on the on-device UI build (the T-Deck); elsewhere these
+    // are unknown commands, as on ZephCore. The pref itself is read and written everywhere.
+    #[cfg(any(test, feature = "ui-tap"))]
+    if overflow_cli(cx, line) {
+        return true;
+    }
     if line == b"get v.batteryalert" {
         let pref = cx.host.prefs().v_battery_alert_mv;
         if pref == 0 {
@@ -396,6 +402,45 @@ fn vcontact_cli(cx: &mut Cx<'_>, line: &[u8]) -> bool {
         } else {
             reply!(cx, "OK - v.batteryalert {v} mV");
         }
+        return true;
+    }
+    false
+}
+
+/// `get`/`set contacts.overflow` (on-device UI builds only). Returns whether `line` was one.
+#[cfg(any(test, feature = "ui-tap"))]
+fn overflow_cli(cx: &mut Cx<'_>, line: &[u8]) -> bool {
+    if line == b"get contacts.overflow" {
+        let on = cx.host.prefs().contact_overflow != 0;
+        say!(
+            cx,
+            if on {
+                "contacts.overflow: on"
+            } else {
+                "contacts.overflow: off"
+            }
+        );
+        return true;
+    }
+    if let Some(arg) = line.strip_prefix(b"set contacts.overflow ") {
+        let en = match skip_space(arg) {
+            b"on" | b"1" => true,
+            b"off" | b"0" => false,
+            _ => {
+                say!(cx, "ERROR: use on|off|1|0");
+                return true;
+            }
+        };
+        cx.host.prefs_mut().contact_overflow = u8::from(en);
+        cx.fx.save |= SaveMask::PREFS;
+        say!(
+            cx,
+            if en {
+                "OK - contacts.overflow on"
+            } else {
+                "OK - contacts.overflow off"
+            }
+        );
         return true;
     }
     false

@@ -41,10 +41,15 @@ crypto-v2 = ["embermesh/crypto-v2", "meshcore/crypto-v2"]
 # The on-device chat UI bridge (`ui_bridge`): a heap message history over the companion's UI tap,
 # implementing em-ui's `UiNode`. Needs a global allocator from the firmware (the T-Deck image).
 ui = ["dep:em-ui", "embermesh/ui-tap"]
+# The microSD card side of the UI bridge (`ui_bridge::sd`): the message journal outbox, the contacts
+# and channels snapshots, the contact overflow restore, status, commands and the backup passphrase
+# hand-off for the firmware storage task. Only the T-Deck image enables it.
+sd = ["ui", "dep:em-sdstore", "zeroize/alloc"]
 
 [dependencies]
 embermesh = { path = "../embermesh" }
 em-ui = { path = "../em-ui", optional = true }
+em-sdstore = { path = "../em-sdstore", optional = true }
 em-radio = { path = "../em-radio" }
 meshcore = { package = "ember-meshcore", path = "../../ember-meshcore/meshcore", default-features = false }
 embassy-futures = { version = "0.1.2", default-features = false }
@@ -86,6 +91,11 @@ critical-section = { version = "1.2", features = ["std"] }
 embermesh = { path = "../embermesh", features = ["testkit", "ram", "ui-tap"] }
 # The UI bridge is always unit tested.
 em-ui = { path = "../em-ui" }
+# The card side of the bridge (`ui_bridge::sd`) is always unit tested.
+em-sdstore = { path = "../em-sdstore" }
+# The RNG trait of `em_sdstore::passphrase`, for a deterministic test RNG (already in the tree
+# through em-sdstore).
+rand_core_010 = { package = "rand_core", version = "0.10.1", default-features = false }
 embassy-time = { version = "0.5.1", features = ["mock-driver", "generic-queue-8"] }
 # The vendored trouble-host needs a P-256 backend with `security`; the firmware picks its own
 # (fw-nrf the Cortex-M4 assembly, fw-esp RustCrypto), host builds take RustCrypto.

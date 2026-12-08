@@ -17,6 +17,8 @@ zeroize = { version = "1.9", default-features = false, features = ["derive"] }
 # already depends on it with the same features).
 sha2 = { version = "0.11.1", default-features = false, features = ["zeroize"] }
 
+# The T-Deck SD storage root key (`UiRole::sd_root_key`): HKDF-Extract over the identity key.
+hkdf = { version = "0.13", default-features = false, optional = true }
 
 [features]
 # In-memory `RamStorage` for host builds (always available under `cfg(test)`).
@@ -30,9 +32,11 @@ crypto-v2 = ["meshcore/crypto-v2"]
 # The on-device chat UI tap of the companion role (`ui_tap`): received messages and matched ACKs
 # in a small ring, UI commands through the role's send paths, read-only table views. Only the
 # T-Deck image enables it (through em-app's `ui`); the unit tests always build it.
-ui-tap = []
+ui-tap = ["dep:hkdf"]
 
 [dev-dependencies]
+# The unit tests always build `ui_tap`, which needs hkdf without the feature.
+hkdf = { version = "0.13", default-features = false }
 # The kiss_session vector replay (roles/kiss/tests.rs) reads ember-meshcore/vectors/framing.json.
 serde_json = "1"
 # Cross-check: packages signed by a standard RFC 8032 signer (as xtask signs) verify on device.

@@ -117,6 +117,11 @@ impl ConfigSchema for Zc<'_> {
                 if !saving || p.dmg != 0 {
                     v.def_u8("dmg", &mut p.dmg);
                 }
+                // Contact overflow onto the card (this port's key): written only while on,
+                // always read; a file without it reads as off.
+                if !saving || p.contact_overflow != 0 {
+                    v.def_u8("ovf", &mut p.contact_overflow);
+                }
             }
             ZcKind::Server => {
                 v.def_f32("tz_offset", &mut p.tz_offset);
@@ -742,6 +747,39 @@ mod tests {
         // Written only under `zc`, as before.
         let text = companion_text(&p);
         assert_eq!(text.matches("adc_mult").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn contact_overflow_is_written_only_while_on_and_always_read() {
+        let mut p = sample();
+        assert_eq!(p.contact_overflow, 0, "off by default");
+        assert_eq!(NodePrefs::BLANK.contact_overflow, 0);
+        assert!(!companion_text(&p).contains("ovf"), "off: ZephCore's bytes");
+        p.contact_overflow = 1;
+        let text = companion_text(&p);
+        assert!(text.ends_with(",ovf:1}}"), "{text}");
+        let mut q = companion_defaults();
+        load_companion(&mut q, &text).unwrap();
+        assert_eq!(q.contact_overflow, 1);
+        assert_eq!(companion_text(&q), text);
+        q.contact_overflow = 0;
+        let off = companion_text(&q);
+        assert!(!off.contains("ovf"));
+        // Servers never carry it.
+        assert!(!server_text(&p).contains("ovf"));
+    }
+
+    #[test]
+    fn prefs_files_without_the_overflow_key_load_as_off() {
+        // ZephCore's own files, and a file with junk in the key.
+        for text in [golden::COMPANION_DEFAULT, golden::COMPANION_SAMPLE] {
+            let mut q = companion_defaults();
+            load_companion(&mut q, text).unwrap();
+            assert_eq!(q.contact_overflow, 0);
+        }
+        let mut q = companion_defaults();
+        load_companion(&mut q, "{zc:{ovf:7}}").unwrap();
+        assert_eq!(q.contact_overflow, 0, "not a boolean: off");
     }
 
     #[test]

@@ -497,6 +497,24 @@ pub struct CompanionHandler {
     /// Moves on every contact or channel table change, so the UI knows to copy them again.
     #[cfg(any(test, feature = "ui-tap"))]
     pub(crate) ui_gen: u32,
+    /// Contacts evicted from the full table while a card holds the full list (see
+    /// [`overflow`](super::overflow)). Inactive and empty unless the platform turned it on.
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub(crate) ov: super::overflow::Overflow,
+    /// Key and timestamp of the verified advert being handled (from the time-sample hook, the
+    /// only one that sees the key before the table decides), while the overflow is active.
+    #[cfg(any(test, feature = "ui-tap"))]
+    ov_seen: Option<([u8; PUB_KEY_SIZE], u32)>,
+    /// The advert being handled is from this overflow contact: it is swapped back in.
+    #[cfg(any(test, feature = "ui-tap"))]
+    ov_swap: core::cell::Cell<Option<[u8; PUB_KEY_SIZE]>>,
+    /// The advert being handled is a replay of an overflow contact's: ignored, as a replay of a
+    /// table contact is.
+    #[cfg(any(test, feature = "ui-tap"))]
+    ov_replay: core::cell::Cell<bool>,
+    /// The UI changed the overflow preference: the prefs file is saved at the next step.
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub(crate) ov_save: bool,
 }
 
 impl fmt::Debug for CompanionHandler {
@@ -590,6 +608,16 @@ impl CompanionHandler {
             ui_tap: crate::ui_tap::TapRing::new(),
             #[cfg(any(test, feature = "ui-tap"))]
             ui_gen: 0,
+            #[cfg(any(test, feature = "ui-tap"))]
+            ov: super::overflow::Overflow::new(0),
+            #[cfg(any(test, feature = "ui-tap"))]
+            ov_seen: None,
+            #[cfg(any(test, feature = "ui-tap"))]
+            ov_swap: core::cell::Cell::new(None),
+            #[cfg(any(test, feature = "ui-tap"))]
+            ov_replay: core::cell::Cell::new(false),
+            #[cfg(any(test, feature = "ui-tap"))]
+            ov_save: false,
         }
     }
 
@@ -732,6 +760,59 @@ impl CompanionHandler {
     /// Whether the contacts file could still be saved with `count + 1` contacts.
     pub(crate) fn contacts_room(&self, count: usize) -> bool {
         self.contacts_max.is_none_or(|m| count < m)
+    }
+
+    /// Whether the contact overflow works: the preference is on and the card's contacts were
+    /// loaded. With the preference off the loaded contacts stay as they are (they are still
+    /// listed in the card snapshot) and every hook behaves as MeshCore's does.
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub(crate) fn ov_on(&self) -> bool {
+        self.prefs.contact_overflow != 0 && self.ov.is_active()
+    }
+
+    /// The overflow's say on the advert being handled: `Some(true)` swaps a known overflow
+    /// contact back in (whatever the auto-add filter), `Some(false)` refuses it (a replayed
+    /// advert, or no room in the contacts file), `None` leaves it to the normal rules.
+    #[cfg(any(test, feature = "ui-tap"))]
+    fn overflow_advert(&self) -> Option<bool> {
+        if !self.ov_on() {
+            return None;
+        }
+        let (key, ts) = self.ov_seen?;
+        let r = self.ov.get(&key)?;
+        let at = super::overflow::rec::LAST_ADVERT;
+        let last = u32::from_le_bytes([r[at], r[at + 1], r[at + 2], r[at + 3]]);
+        if ts <= last {
+            self.ov_replay.set(true);
+            return Some(false);
+        }
+        if !self.contacts_room(self.known_contacts) {
+            self.full_pending.set(true);
+            return Some(false);
+        }
+        self.ov_swap.set(Some(key));
+        Some(true)
+    }
+
+    /// The overflow contact `key` was just added back to the table from its advert: takes its
+    /// record out of the overflow and restores what the advert does not carry (flags, path,
+    /// sync watermark).
+    #[cfg(any(test, feature = "ui-tap"))]
+    fn overflow_swap_in(&mut self, ctx: &mut ChatCtx<'_, '_>, key: &[u8; PUB_KEY_SIZE]) {
+        use super::overflow::rec;
+        let Some(r) = self.ov.take(key) else { return };
+        let Some(c) = ctx.tables().lookup_contact_by_pub_key(key, PUB_KEY_SIZE) else {
+            // Not in the table after all: keep it in the overflow.
+            self.ov.insert(r);
+            return;
+        };
+        c.flags = r[rec::FLAGS];
+        let s = rec::SYNC_SINCE;
+        c.sync_since = u32::from_le_bytes([r[s], r[s + 1], r[s + 2], r[s + 3]]);
+        c.out_path_len = r[rec::OUT_PATH_LEN];
+        let n = c.out_path.len();
+        c.out_path
+            .copy_from_slice(&r[rec::OUT_PATH..rec::OUT_PATH + n]);
     }
 
     /// `markChannelsDirty`.
@@ -1097,6 +1178,26 @@ impl ZcConfigSource for CompanionHandler {
 }
 
 impl MeshHandler for CompanionHandler {
+    /// Every received packet comes through here before it is handled: the advert key noted for
+    /// the overflow belongs to one advert only, so it is forgotten here. The packet's header
+    /// facts (no payload) go to the on-device UI's packet log; `log_rx_raw` ran just before
+    /// with the same frame, so `last_rssi` is this packet's.
+    #[cfg(any(test, feature = "ui-tap"))]
+    fn log_rx(&mut self, p: &Packet, _len: usize, _score: f32) {
+        self.ov_seen = None;
+        let t = p.payload_type();
+        let n = usize::from(p.payload_len).min(p.payload.len());
+        self.ui_tap.push_packet(crate::ui_tap::TapPacket {
+            payload_type: t,
+            from: crate::ui_tap::TapPacket::sender_of(t, &p.payload[..n]),
+            hops: p.path_hash_count(),
+            snr_x4: p.snr_q4,
+            // A float-to-int `as` saturates; RSSI is far inside i16.
+            rssi_dbm: self.last_rssi as i16,
+            time: (self.now_secs >= self.timesync.build_epoch()).then_some(self.now_secs),
+        });
+    }
+
     fn allow_packet_forward(&mut self, _ctx: &mut MeshCtx<'_>, _p: &Packet) -> bool {
         offgrid_active(&self.prefs)
     }
@@ -1187,6 +1288,10 @@ impl ChatHandler for CompanionHandler {
     }
 
     fn should_auto_add_contact_type(&self, adv_type: u8) -> bool {
+        #[cfg(any(test, feature = "ui-tap"))]
+        if let Some(swap) = self.overflow_advert() {
+            return swap;
+        }
         let wanted = if self.prefs.manual_add_contacts & 1 == 0 {
             true
         } else {
@@ -1213,14 +1318,35 @@ impl ChatHandler for CompanionHandler {
     }
 
     fn should_overwrite_when_full(&self) -> bool {
+        // With the overflow on an evicted contact is kept (on the card), so a full table
+        // always makes room, whatever the "overwrite oldest" preference says.
+        #[cfg(any(test, feature = "ui-tap"))]
+        if self.ov_on() {
+            return true;
+        }
         self.prefs.autoadd_config & AUTO_ADD_OVERWRITE_OLDEST != 0
     }
 
     fn auto_add_max_hops(&self) -> u8 {
+        // A known contact coming back from the overflow is not a new one: no hop limit.
+        #[cfg(any(test, feature = "ui-tap"))]
+        if self.ov_swap.get().is_some() {
+            return 0;
+        }
         self.prefs.autoadd_max_hops
     }
 
-    fn on_contact_overwrite(&mut self, _ctx: &mut ChatCtx<'_, '_>, pub_key: &[u8; PUB_KEY_SIZE]) {
+    fn on_contact_overwrite(&mut self, ctx: &mut ChatCtx<'_, '_>, pub_key: &[u8; PUB_KEY_SIZE]) {
+        // The evicted contact goes to the overflow (the card) instead of being lost.
+        #[cfg(any(test, feature = "ui-tap"))]
+        if self.ov_on()
+            && let Some(i) = ctx.tables().contact_index(pub_key, PUB_KEY_SIZE)
+        {
+            let r = ctx.contacts()[i].to_record();
+            self.ov.insert(r);
+        }
+        #[cfg(not(any(test, feature = "ui-tap")))]
+        let _ = ctx;
         // `deleteBlobByKey` is a stub in ZephCore: the slot is reused by a later advert.
         self.overwrote = true;
         // Its crypto policy goes with it, so the slot is free for another peer.
@@ -1245,6 +1371,20 @@ impl ChatHandler for CompanionHandler {
         path_len: u8,
         path: &[u8],
     ) {
+        #[cfg(any(test, feature = "ui-tap"))]
+        {
+            let swap = self.ov_swap.take();
+            self.ov_seen = None;
+            if self.ov_replay.take() {
+                return;
+            }
+            if let Some(k) = swap
+                && !not_added
+                && contact.id.pub_key == k
+            {
+                self.overflow_swap_in(ctx, &k);
+            }
+        }
         // The refusal flag belongs to this one advert: taken here whatever the outcome, so it
         // cannot fire for a later one.
         let refused_for_room = self.full_pending.take();
@@ -1768,6 +1908,10 @@ impl ChatHandler for CompanionHandler {
     }
 
     fn on_advert_time_sample(&mut self, id: &Identity, timestamp: u32, hops: u8) {
+        #[cfg(any(test, feature = "ui-tap"))]
+        if self.ov_on() {
+            self.ov_seen = Some((id.pub_key, timestamp));
+        }
         let now = self.now_ms;
         self.timesync.note_advert(&id.pub_key, timestamp, hops, now);
     }

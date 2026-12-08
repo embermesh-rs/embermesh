@@ -9,9 +9,16 @@ use meshcore::advert::ADV_TYPE_NONE;
 use meshcore::chat::{ChannelDetails, ContactInfo, MAX_TEXT_LEN, SendError, SendRoute};
 use meshcore::radio::Radio;
 
+use hkdf::Hkdf;
+use meshcore::identity::LocalIdentity;
+use sha2::Sha256;
+use zeroize::Zeroizing;
+
 use super::CompanionRole;
 use crate::role::{Role, Sys};
-use crate::ui_tap::{NodeFacts, TapSink, UiCommand, UiRefusal, UiReply, UiRole};
+use crate::ui_tap::{
+    CONTACT_RECORD_SIZE, NodeFacts, TapSink, UiCommand, UiRefusal, UiReply, UiRole,
+};
 
 /// The role's send errors as the UI's refusals.
 fn refusal(e: SendError) -> UiRefusal {
@@ -83,6 +90,29 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             }
         })
     }
+}
+
+/// The HKDF salt of the SD storage root key.
+const SD_ROOT_SALT: &[u8] = b"embermesh/sd/v1";
+
+/// `HKDF-Extract(SD_ROOT_SALT, prv[64])` of `id`. The private key is copied once into a
+/// `Zeroizing` buffer that is wiped before returning.
+///
+/// `extract` also returns an `Hkdf` holding the HMAC keyed with the PRK (its inner and outer
+/// SHA-256 states, which are as good as the key). It is dropped here on purpose, at once: with
+/// the `zeroize` feature of `sha2` (enabled in this crate's manifest) each SHA-256 core wipes its
+/// state when dropped, and the block buffers wipe through `digest/zeroize`, so nothing of the
+/// key stays in it. Moves of that value before the drop (out of `extract`) may leave unwiped
+/// stack copies, as for any Rust move; they are overwritten as the stack is reused.
+fn sd_root_of(id: &LocalIdentity) -> Zeroizing<[u8; 32]> {
+    let blob = id.to_storage();
+    let (mut prk, hk) = Hkdf::<Sha256>::extract(Some(SD_ROOT_SALT), &blob[32..]);
+    drop(hk);
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&prk);
+    // The PRK is the root key: do not leave a copy in the temporary.
+    zeroize::Zeroize::zeroize(prk.as_mut_slice());
+    out
 }
 
 impl<R: Radio, const C: usize, const CH: usize> UiRole for CompanionRole<R, C, CH> {
@@ -158,6 +188,87 @@ impl<R: Radio, const C: usize, const CH: usize> UiRole for CompanionRole<R, C, C
             .count();
         out.contacts = u16::try_from(n).unwrap_or(u16::MAX);
     }
+
+    /// Uses all 64 bytes of the stored private key (not only the seed half), so an import with
+    /// the same public key but a different second half yields a different root.
+    fn sd_root_key(&self) -> Zeroizing<[u8; 32]> {
+        sd_root_of(self.mesh.self_id())
+    }
+
+    fn sd_identity_key(&self) -> Option<Zeroizing<[u8; 64]>> {
+        let blob = self.mesh.self_id().to_storage();
+        let mut out = Zeroizing::new([0u8; 64]);
+        out.copy_from_slice(&blob[32..]);
+        Some(out)
+    }
+
+    fn ui_overflow_restore(&mut self, records: &[u8]) -> usize {
+        let keys = self.table_keys();
+        let h = self.h();
+        let n = h.ov.restore(records, |k| keys.binary_search(k).is_ok());
+        h.ui_gen = h.ui_gen.wrapping_add(1);
+        n
+    }
+
+    fn ui_overflow_active(&self) -> bool {
+        self.handler().ov_on()
+    }
+
+    fn ui_overflow_enabled(&self) -> bool {
+        self.handler().prefs.contact_overflow != 0
+    }
+
+    fn ui_set_overflow(&mut self, on: bool) {
+        let h = self.h();
+        if (h.prefs.contact_overflow != 0) != on {
+            h.prefs.contact_overflow = u8::from(on);
+            h.ov_save = true;
+        }
+    }
+
+    fn ui_overflow_len(&self) -> usize {
+        self.handler().ov.len()
+    }
+
+    fn ui_for_each_contact_record(&mut self, f: &mut dyn FnMut(&[u8; CONTACT_RECORD_SIZE])) {
+        let t = self.zc.inner_mut().tables();
+        for c in t
+            .contacts()
+            .iter()
+            .filter(|c| !c.is_empty_slot() && c.adv_type != ADV_TYPE_NONE)
+        {
+            f(&c.to_record());
+        }
+        if self.handler().ov.is_empty() {
+            return;
+        }
+        // A contact added back by other means (the app, an import) may still sit in the
+        // overflow: the table's copy wins and the overflow forgets its own.
+        let keys = self.table_keys();
+        let ov = &mut self.h().ov;
+        ov.remove_where(|k| keys.binary_search(k).is_ok());
+        ov.iter().for_each(f);
+    }
+}
+
+impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
+    /// The keys of the internal table (empty and transient slots skipped), sorted. Empty when
+    /// the heap cannot hold them (then nothing is recognised as a table contact).
+    fn table_keys(&mut self) -> alloc::vec::Vec<[u8; 32]> {
+        let t = self.zc.inner_mut().tables();
+        let mut keys = alloc::vec::Vec::new();
+        if keys.try_reserve_exact(t.contacts().len()).is_err() {
+            return keys;
+        }
+        keys.extend(
+            t.contacts()
+                .iter()
+                .filter(|c| !c.is_empty_slot() && c.adv_type != ADV_TYPE_NONE)
+                .map(|c| c.id.pub_key),
+        );
+        keys.sort_unstable();
+        keys
+    }
 }
 
 #[cfg(test)]
@@ -179,7 +290,7 @@ mod tests {
     use crate::storage::ram::{RamStorage, block_on};
     use crate::testkit::{ManualRtc, QueueRadio, Rig, XorShiftRng};
     use crate::tx_guard::TxGate;
-    use crate::ui_tap::{TapFrom, TapMsg};
+    use crate::ui_tap::{TapFrom, TapMsg, TapPacket, TapPktFrom};
 
     type Comp = CompanionRole<QueueRadio<32>, 24, 4>;
     const T0_RTC: u32 = 1_700_000_000;
@@ -304,6 +415,7 @@ mod tests {
     struct Rec {
         msgs: Vec<(TapFrom, u8, u32, Vec<u8>)>,
         acks: Vec<u32>,
+        pkts: Vec<TapPacket>,
     }
 
     impl TapSink for Rec {
@@ -315,6 +427,57 @@ mod tests {
             self.acks.push(ack);
         }
         fn dropped(&mut self, _n: u16) {}
+        fn packet(&mut self, p: &TapPacket) {
+            self.pkts.push(*p);
+        }
+    }
+
+    #[test]
+    fn every_received_packet_is_tapped_without_its_payload() {
+        use meshcore::consts::{PAYLOAD_TYPE_ADVERT, PAYLOAD_TYPE_GRP_TXT, PAYLOAD_TYPE_TXT_MSG};
+        let (mut a, mut b) = pair();
+        // The pairing adverts went through the tap: one carries b's key prefix.
+        let r = a.drain();
+        let adv = r
+            .pkts
+            .iter()
+            .find(|p| p.payload_type == PAYLOAD_TYPE_ADVERT)
+            .expect("advert tapped");
+        assert_eq!(adv.from, TapPktFrom::Key(b.prefix()));
+        assert_eq!((adv.hops, adv.snr_x4, adv.rssi_dbm), (0, 32, -60));
+        // The test boots with build epoch 0, so the clock counts as set.
+        assert!(adv.time.is_some_and(|t| t >= T0_RTC));
+        let mut f = vec![CMD_SEND_TXT_MSG, TXT_TYPE_PLAIN, 0];
+        f.extend_from_slice(&(T0_RTC + 3).to_le_bytes());
+        f.extend_from_slice(&a.key()[..6]);
+        f.extend_from_slice(b"secret words");
+        b.cmd(&f);
+        let mut g = vec![CMD_SEND_CHANNEL_TXT_MSG, 0, 0];
+        g.extend_from_slice(&(T0_RTC + 4).to_le_bytes());
+        g.extend_from_slice(b"to all");
+        b.cmd(&g);
+        run(&mut a, &mut b, 3000);
+        let r = a.drain();
+        let dm = r
+            .pkts
+            .iter()
+            .find(|p| p.payload_type == PAYLOAD_TYPE_TXT_MSG)
+            .expect("direct text tapped");
+        assert_eq!(dm.from, TapPktFrom::Hash(b.key()[0]), "the source hash");
+        let ch = r
+            .pkts
+            .iter()
+            .find(|p| p.payload_type == PAYLOAD_TYPE_GRP_TXT)
+            .expect("channel text tapped");
+        assert_eq!(
+            ch.from,
+            TapPktFrom::Unknown,
+            "a channel message names no sender"
+        );
+        // b heard a's ACK of the DM.
+        assert!(!b.drain().pkts.is_empty());
+        // Drained: nothing waits.
+        assert!(a.drain().pkts.is_empty());
     }
 
     #[test]
@@ -481,5 +644,380 @@ mod tests {
         assert!(f.freq_khz > 100_000 && f.bw_hz > 1000 && f.sf >= 5);
         assert_eq!(f.snap.recent_count, 1);
         assert!(a.role.ui_role().is_some(), "the companion offers a UI side");
+    }
+
+    /// A fixed identity from a seed byte (the key is the clamped SHA-512 expansion).
+    fn fixed_id(seed_byte: u8) -> LocalIdentity {
+        LocalIdentity::from_seed(&[seed_byte; 32])
+    }
+
+    fn hex(b: &[u8]) -> std::string::String {
+        use core::fmt::Write;
+        b.iter().fold(std::string::String::new(), |mut s, x| {
+            write!(s, "{x:02x}").expect("write to String");
+            s
+        })
+    }
+
+    #[test]
+    fn sd_root_known_answer() {
+        let id = fixed_id(7);
+        let blob = id.to_storage();
+        // Independent derivation straight from hkdf over the 64 stored private key bytes.
+        let (prk, _) = Hkdf::<Sha256>::extract(Some(b"embermesh/sd/v1"), &blob[32..]);
+        let root = sd_root_of(&id);
+        assert_eq!(root[..], prk[..]);
+        assert_eq!(
+            hex(&root[..]),
+            "42ec19e095f597343f9017ade081de1a8323765dfc902723fb56154f94f5f0a9",
+            "the SD root key derivation changed: existing cards would not open"
+        );
+    }
+
+    #[test]
+    fn sd_root_differs_per_key_and_uses_all_64_bytes() {
+        assert_ne!(sd_root_of(&fixed_id(7))[..], sd_root_of(&fixed_id(8))[..]);
+        // Same public key (it comes from the first half), different second half.
+        let a = fixed_id(7);
+        let mut raw = Zeroizing::new([0u8; 64]);
+        raw.copy_from_slice(&a.to_storage()[32..]);
+        raw[63] ^= 0x01;
+        let b = LocalIdentity::import(&raw[..]).expect("import");
+        assert_eq!(a.identity().pub_key, b.identity().pub_key);
+        assert_ne!(sd_root_of(&a)[..], sd_root_of(&b)[..]);
+    }
+
+    #[test]
+    fn sd_root_of_the_role_matches_its_identity_and_no_debug_shows_keys() {
+        let n = Node::new(3);
+        let root = n.role.sd_root_key();
+        assert_eq!(root[..], sd_root_of(n.role.mesh.self_id())[..]);
+        let key = n
+            .role
+            .sd_identity_key()
+            .expect("the companion exports its key");
+        assert_eq!(key[..], n.role.mesh.self_id().to_storage()[32..]);
+        assert_ne!(*root, [0u8; 32]);
+        let prv = n.role.mesh.self_id().to_storage();
+        let dbg = std::format!("{:?} {:?}", n.role, n.role.mesh.self_id());
+        for secret in [&prv[32..], &root[..]] {
+            assert!(!dbg.contains(&hex(secret)));
+            assert!(!dbg.contains(&std::format!("{secret:?}")));
+        }
+    }
+
+    // ---- contact overflow ------------------------------------------------------------------
+
+    /// Real (non-transient) contact slots of the test build.
+    const REAL: usize = 24 - meshcore::chat::MAX_ANON_CONTACTS;
+
+    /// A peer identity from a seed number (never 0: Node::new uses small seeds for itself).
+    fn peer(n: u16) -> LocalIdentity {
+        let mut seed = [0xA5u8; 32];
+        seed[..2].copy_from_slice(&n.to_le_bytes());
+        LocalIdentity::from_seed(&seed)
+    }
+
+    /// The raw frame of a signed zero-hop flood advert of `id` (a chat node) at `ts`.
+    fn advert_frame(id: &LocalIdentity, ts: u32) -> Vec<u8> {
+        use meshcore::advert::{ADV_TYPE_CHAT, AdvertDataBuilder};
+        use meshcore::consts::MAX_ADVERT_DATA_SIZE;
+        use meshcore::consts::{PAYLOAD_TYPE_ADVERT, PH_TYPE_SHIFT, ROUTE_TYPE_FLOOD};
+        use meshcore::packet::Packet;
+        let mut app = [0u8; MAX_ADVERT_DATA_SIZE];
+        let n = AdvertDataBuilder::new(ADV_TYPE_CHAT)
+            .name(b"peer")
+            .encode_to(&mut app);
+        let key = id.identity().pub_key;
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&key);
+        msg.extend_from_slice(&ts.to_le_bytes());
+        msg.extend_from_slice(&app[..n]);
+        let sig = id.sign(&msg);
+        let mut p = Packet::new();
+        p.header = (PAYLOAD_TYPE_ADVERT << PH_TYPE_SHIFT) | ROUTE_TYPE_FLOOD;
+        let mut pl = Vec::new();
+        pl.extend_from_slice(&key);
+        pl.extend_from_slice(&ts.to_le_bytes());
+        pl.extend_from_slice(&sig);
+        pl.extend_from_slice(&app[..n]);
+        p.payload[..pl.len()].copy_from_slice(&pl);
+        p.payload_len = pl.len() as u8;
+        let mut raw = [0u8; meshcore::consts::MAX_TRANS_UNIT];
+        let len = p.write_to(&mut raw);
+        raw[..len].to_vec()
+    }
+
+    impl Node {
+        /// Hears `id`'s advert at `ts`, with the wall clock at `rtc` (the contact's `lastmod`).
+        fn hear(&mut self, id: &LocalIdentity, ts: u32, rtc: u32) {
+            self.rig.rtc = ManualRtc(rtc);
+            let f = advert_frame(id, ts);
+            assert!(self.role.mesh.radio().push_rx(&f, 32, -60));
+            for _ in 0..100 {
+                self.t += 20;
+                self.step();
+            }
+        }
+
+        fn in_table(&mut self, id: &LocalIdentity) -> bool {
+            let key = id.identity().pub_key;
+            self.role
+                .zc
+                .inner_mut()
+                .tables()
+                .contact_index(&key, 32)
+                .is_some()
+        }
+
+        fn in_overflow(&self, id: &LocalIdentity) -> bool {
+            self.role.handler().ov.get(&id.identity().pub_key).is_some()
+        }
+
+        fn real_contacts(&mut self) -> usize {
+            let mut n = 0;
+            self.role.ui_for_each_contact(&mut |_| n += 1);
+            n
+        }
+
+        fn snapshot(&mut self) -> Vec<[u8; CONTACT_RECORD_SIZE]> {
+            let mut v = Vec::new();
+            self.role.ui_for_each_contact_record(&mut |r| v.push(*r));
+            v
+        }
+
+        /// Fills the table with peers 1..=REAL, heard one second apart.
+        fn fill(&mut self) {
+            for i in 1..=REAL as u16 {
+                self.hear(&peer(i), T0_RTC, T0_RTC + u32::from(i));
+            }
+            assert_eq!(self.real_contacts(), REAL);
+        }
+    }
+
+    #[test]
+    fn without_a_card_a_full_table_refuses_new_contacts_as_before() {
+        let mut n = Node::new(41);
+        n.fill();
+        assert!(!n.role.ui_overflow_active());
+        n.hear(&peer(100), T0_RTC, T0_RTC + 100);
+        assert!(
+            !n.in_table(&peer(100)),
+            "the 'overwrite oldest' pref is off"
+        );
+        assert_eq!(n.real_contacts(), REAL);
+        assert_eq!(n.role.ui_overflow_len(), 0);
+        assert!(n.in_table(&peer(1)));
+        // The snapshot is the table alone.
+        assert_eq!(n.snapshot().len(), REAL);
+    }
+
+    #[test]
+    fn a_full_table_moves_the_least_recently_heard_to_the_overflow() {
+        let mut n = Node::new(42);
+        let g0 = n.role.ui_tables_gen();
+        n.role.ui_set_overflow(true);
+        assert_eq!(n.role.ui_overflow_restore(&[]), 0);
+        assert!(n.role.ui_overflow_active());
+        assert_ne!(
+            n.role.ui_tables_gen(),
+            g0,
+            "a restore asks for a new snapshot"
+        );
+        n.fill();
+        // Peer 1 is the least recently heard; give it a path and a flag to keep.
+        {
+            let key = peer(1).identity().pub_key;
+            let mut t = n.role.zc.inner_mut().tables();
+            let c = t.lookup_contact_by_pub_key(&key, 32).expect("peer 1");
+            c.out_path_len = 2;
+            c.out_path[..2].copy_from_slice(&[0x11, 0x22]);
+            c.flags = 0b100;
+            c.sync_since = 77;
+        }
+        n.hear(&peer(100), T0_RTC, T0_RTC + 100);
+        assert!(n.in_table(&peer(100)));
+        assert!(!n.in_table(&peer(1)) && n.in_overflow(&peer(1)));
+        assert_eq!(n.real_contacts(), REAL, "the internal cap holds");
+        assert_eq!(n.role.ui_overflow_len(), 1);
+
+        // Peer 1 is heard again: it swaps back in with its path and flags, and the next least
+        // recently heard (peer 2) moves out.
+        n.hear(&peer(1), T0_RTC + 5, T0_RTC + 200);
+        assert!(n.in_table(&peer(1)) && !n.in_overflow(&peer(1)));
+        assert!(!n.in_table(&peer(2)) && n.in_overflow(&peer(2)));
+        assert_eq!(n.real_contacts(), REAL);
+        let key = peer(1).identity().pub_key;
+        let mut t = n.role.zc.inner_mut().tables();
+        let c = t.lookup_contact_by_pub_key(&key, 32).expect("peer 1 back");
+        assert_eq!((c.out_path_len, &c.out_path[..2]), (2, &[0x11, 0x22][..]));
+        assert_eq!((c.flags, c.sync_since), (0b100, 77));
+        assert_eq!(c.last_advert_timestamp, T0_RTC + 5);
+        assert_eq!(c.lastmod, T0_RTC + 200);
+    }
+
+    #[test]
+    fn a_replayed_advert_of_an_overflow_contact_changes_nothing() {
+        let mut n = Node::new(43);
+        n.role.ui_set_overflow(true);
+        n.role.ui_overflow_restore(&[]);
+        n.fill();
+        n.hear(&peer(100), T0_RTC, T0_RTC + 100);
+        assert!(n.in_overflow(&peer(1)));
+        // The same advert again (timestamp not newer than the stored one).
+        n.hear(&peer(1), T0_RTC, T0_RTC + 300);
+        assert!(n.in_overflow(&peer(1)) && !n.in_table(&peer(1)));
+        assert!(n.in_table(&peer(2)), "nobody was evicted");
+    }
+
+    #[test]
+    fn favourites_are_never_moved_to_the_overflow() {
+        let mut n = Node::new(44);
+        n.role.ui_set_overflow(true);
+        n.role.ui_overflow_restore(&[]);
+        n.fill();
+        for i in [1u16, 2] {
+            let key = peer(i).identity().pub_key;
+            let mut t = n.role.zc.inner_mut().tables();
+            t.lookup_contact_by_pub_key(&key, 32).expect("peer").flags |= 1;
+        }
+        for i in 0..4u16 {
+            n.hear(&peer(200 + i), T0_RTC, T0_RTC + 300 + u32::from(i));
+        }
+        assert!(n.in_table(&peer(1)) && n.in_table(&peer(2)));
+        for i in 3..=6u16 {
+            assert!(n.in_overflow(&peer(i)), "peer {i}");
+        }
+        assert_eq!(n.real_contacts(), REAL);
+    }
+
+    #[test]
+    fn the_snapshot_is_the_full_list_once_and_restores_at_boot() {
+        let mut n = Node::new(45);
+        n.role.ui_set_overflow(true);
+        n.role.ui_overflow_restore(&[]);
+        n.fill();
+        for i in 0..3u16 {
+            n.hear(&peer(100 + i), T0_RTC, T0_RTC + 100 + u32::from(i));
+        }
+        assert_eq!(n.role.ui_overflow_len(), 3);
+        // A table contact also left in the overflow (added back by the app, say) is listed once.
+        let dup = n.snapshot()[0];
+        assert!(n.role.h().ov.insert(dup));
+        assert_eq!(n.role.ui_overflow_len(), 4);
+        let snap = n.snapshot();
+        assert_eq!(snap.len(), REAL + 3);
+        let mut keys: Vec<[u8; 32]> = snap
+            .iter()
+            .map(|r| *r.first_chunk::<32>().expect("key"))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), REAL + 3, "each contact once");
+        assert_eq!(n.role.ui_overflow_len(), 3, "the duplicate was forgotten");
+
+        // Boot again: the table comes back from flash, the overflow from the card snapshot.
+        let bytes: Vec<u8> = snap.iter().flatten().copied().collect();
+        n.role.h().ov = super::super::overflow::Overflow::new(super::super::overflow::OVERFLOW_CAP);
+        assert!(!n.role.ui_overflow_active());
+        assert_eq!(n.role.ui_overflow_restore(&bytes), 3);
+        for i in 1..=3u16 {
+            assert!(n.in_overflow(&peer(i)), "peer {i}");
+        }
+        assert!(
+            !n.in_overflow(&peer(100)),
+            "table contacts stay out of the overflow"
+        );
+        // A restored contact swaps in when heard, as one evicted this boot does.
+        n.hear(&peer(2), T0_RTC + 9, T0_RTC + 900);
+        assert!(n.in_table(&peer(2)) && !n.in_overflow(&peer(2)));
+        assert_eq!(n.real_contacts(), REAL);
+    }
+
+    #[test]
+    fn the_overflow_is_off_by_default_even_with_a_card() {
+        let mut n = Node::new(46);
+        assert!(!n.role.ui_overflow_enabled());
+        // A card was read (empty list), the setting is off: the table refuses, as before.
+        n.role.ui_overflow_restore(&[]);
+        assert!(!n.role.ui_overflow_active());
+        n.fill();
+        n.hear(&peer(100), T0_RTC, T0_RTC + 100);
+        assert!(!n.in_table(&peer(100)), "overwrite-oldest pref is off");
+        assert_eq!(n.role.ui_overflow_len(), 0);
+        assert_eq!(n.snapshot().len(), REAL, "the card still gets a copy");
+    }
+
+    #[test]
+    fn off_respects_the_overwrite_oldest_pref_and_keeps_nothing() {
+        let mut n = Node::new(47);
+        n.role.ui_overflow_restore(&[]);
+        n.role.h().prefs.autoadd_config |= meshcore::companion::AUTO_ADD_OVERWRITE_OLDEST;
+        n.fill();
+        n.hear(&peer(100), T0_RTC, T0_RTC + 100);
+        assert!(n.in_table(&peer(100)) && !n.in_table(&peer(1)));
+        assert!(!n.in_overflow(&peer(1)), "no eviction to the overflow");
+        assert_eq!(n.role.ui_overflow_len(), 0);
+        // Heard again: no swap-in, it is a new contact that evicts another.
+        n.hear(&peer(1), T0_RTC + 5, T0_RTC + 200);
+        assert!(n.in_table(&peer(1)));
+        assert!(!n.in_table(&peer(2)) && !n.in_overflow(&peer(2)));
+    }
+
+    #[test]
+    fn off_keeps_card_only_contacts_in_the_snapshot_until_turned_on() {
+        // An earlier ON session: three contacts only the card holds.
+        let mut n = Node::new(48);
+        n.role.ui_set_overflow(true);
+        n.role.ui_overflow_restore(&[]);
+        n.fill();
+        for i in 0..3u16 {
+            n.hear(&peer(100 + i), T0_RTC, T0_RTC + 100 + u32::from(i));
+        }
+        let bytes: Vec<u8> = n.snapshot().iter().flatten().copied().collect();
+        assert_eq!(bytes.len(), (REAL + 3) * CONTACT_RECORD_SIZE);
+
+        // Boot with the setting off and the same table: the card's extras are loaded, frozen.
+        let mut m = Node::new(48);
+        m.fill();
+        assert!(!m.role.ui_overflow_enabled());
+        assert_eq!(m.role.ui_overflow_restore(&bytes), 3);
+        assert!(!m.role.ui_overflow_active());
+        assert_eq!(m.snapshot().len(), REAL + 3, "nothing was dropped");
+        m.hear(&peer(100), T0_RTC + 9, T0_RTC + 900);
+        assert!(
+            m.in_overflow(&peer(100)) && !m.in_table(&peer(100)),
+            "refused, still held"
+        );
+        let before = m.snapshot().len();
+        assert_eq!(
+            before,
+            REAL + 3,
+            "an advert off does not lose a card contact"
+        );
+        // Turned on without a restart: a frozen contact swaps in when heard again.
+        m.role.ui_set_overflow(true);
+        assert!(m.role.ui_overflow_active());
+        let card_only = (0..3u16)
+            .map(|i| peer(100 + i))
+            .find(|p| m.in_overflow(p))
+            .expect("a card-only contact");
+        m.hear(&card_only, T0_RTC + 50, T0_RTC + 1000);
+        assert!(m.in_table(&card_only) && !m.in_overflow(&card_only));
+        assert_eq!(m.snapshot().len(), REAL + 3);
+    }
+
+    #[test]
+    fn the_setting_is_saved_by_the_next_step_and_ignored_when_unchanged() {
+        let mut n = Node::new(49);
+        n.role.ui_set_overflow(false);
+        assert!(!n.role.h().ov_save, "no change, nothing to save");
+        n.role.ui_set_overflow(true);
+        assert!(n.role.ui_overflow_enabled() && n.role.h().prefs.contact_overflow == 1);
+        assert!(n.step().save.contains(crate::effects::SaveMask::PREFS));
+        assert!(!n.step().save.contains(crate::effects::SaveMask::PREFS));
+        n.role.ui_set_overflow(false);
+        assert!(!n.role.ui_overflow_enabled());
+        assert!(n.step().save.contains(crate::effects::SaveMask::PREFS));
     }
 }

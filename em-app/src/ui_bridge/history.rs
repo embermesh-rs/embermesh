@@ -35,6 +35,10 @@ pub(crate) struct Entry {
     /// an attempt two or more retries back is not recognised.
     pub(crate) ack: u32,
     pub(crate) prev_ack: u32,
+    /// The journal uid of a message preloaded from the card (an earlier boot's); `None` for a
+    /// message of this boot, whose uid is the boot nonce and its id.
+    #[cfg(any(test, feature = "sd"))]
+    pub(crate) old_uid: Option<u64>,
 }
 
 /// What a new entry is made of; the id is assigned by [`History::push`].
@@ -67,6 +71,32 @@ impl Entry {
         self.len = 0;
     }
 
+    /// A copy of this entry; this slot's text is wiped (moving it to another ring leaves no
+    /// text behind in the old one).
+    #[cfg(any(test, feature = "sd"))]
+    fn take(&mut self) -> Entry {
+        let e = Entry {
+            id: self.id,
+            conv: self.conv,
+            outgoing: self.outgoing,
+            sender: self.sender.clone(),
+            time: self.time,
+            len: self.len,
+            text: self.text,
+            delivery: self.delivery,
+            route: self.route,
+            snr_x4: self.snr_x4,
+            sent_as_flood: self.sent_as_flood,
+            attempt: self.attempt,
+            ts_known: self.ts_known,
+            ack: self.ack,
+            prev_ack: self.prev_ack,
+            old_uid: self.old_uid,
+        };
+        self.wipe();
+        e
+    }
+
     /// The UI's copy.
     pub(crate) fn to_message(&self) -> Message {
         Message {
@@ -84,6 +114,14 @@ impl Entry {
     }
 }
 
+/// The id of the first message of a boot. With card storage, messages preloaded from the card
+/// take the ids just below it, so every id of this boot is above every preloaded one.
+#[cfg(any(test, feature = "sd"))]
+pub(crate) const LIVE_BASE: u32 = 1 << 20;
+/// The id of the first message of a boot.
+#[cfg(not(any(test, feature = "sd")))]
+pub(crate) const LIVE_BASE: u32 = 1;
+
 /// The ring.
 pub(crate) struct History {
     entries: Vec<Entry>,
@@ -95,9 +133,15 @@ pub(crate) struct History {
 }
 
 impl History {
-    /// An empty ring of `cap` messages, its memory reserved now; `None` if the heap cannot
-    /// give it (or `cap` is 0).
+    /// An empty ring of `cap` messages whose first message gets id 1.
+    #[cfg(test)]
     pub(crate) fn try_new(cap: usize) -> Option<Self> {
+        Self::try_new_at(cap, 1)
+    }
+
+    /// An empty ring of `cap` messages whose first message gets id `first_id`, its memory
+    /// reserved now; `None` if the heap cannot give it (or `cap` is 0).
+    pub(crate) fn try_new_at(cap: usize, first_id: u32) -> Option<Self> {
         if cap == 0 {
             return None;
         }
@@ -107,14 +151,42 @@ impl History {
             entries,
             cap,
             head: 0,
-            next_id: 1,
+            next_id: first_id,
         })
     }
 
     /// Messages held.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "sd"))]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Messages the ring holds at most.
+    #[cfg(any(test, feature = "sd"))]
+    pub(crate) fn cap(&self) -> usize {
+        self.cap
+    }
+
+    /// Moves every message of `live` (in order) behind the messages of this ring. This ring
+    /// must end right before `live` starts, hold both within its reserved capacity, and neither
+    /// ring may have wrapped. `live` is left empty, each of its slots wiped in place. Never
+    /// allocates or frees. False (nothing moved) when a condition does not hold.
+    #[cfg(any(test, feature = "sd"))]
+    pub(crate) fn adopt(&mut self, live: &mut History) -> bool {
+        let fits = self.entries.len() + live.entries.len() <= self.cap
+            && live.entries.len() < live.cap
+            && self.next_id == live.first_id();
+        if !fits {
+            return false;
+        }
+        // Neither ring has wrapped: physical order is logical order.
+        for e in &mut live.entries {
+            self.entries.push(e.take());
+        }
+        self.next_id = live.next_id;
+        // The moved-out slots were wiped in place; forget them (no deallocation here).
+        live.entries.clear();
+        true
     }
 
     /// Physical index of logical position `i` (0 = oldest).
@@ -127,7 +199,7 @@ impl History {
     }
 
     /// The id of the oldest message held.
-    fn first_id(&self) -> u32 {
+    pub(crate) fn first_id(&self) -> u32 {
         self.next_id.wrapping_sub(self.entries.len() as u32)
     }
 
@@ -158,6 +230,8 @@ impl History {
             ts_known: false,
             ack: 0,
             prev_ack: 0,
+            #[cfg(any(test, feature = "sd"))]
+            old_uid: None,
         };
         // Straight from the caller's text (no temporary copy), cut at a character boundary.
         let mut len = n.text.len().min(TEXT_MAX);
@@ -441,6 +515,44 @@ mod tests {
         assert_eq!(texts(&h, A, Some(ids[0]), 5), Vec::<String>::new());
         assert_eq!(texts(&h, A, None, 0), Vec::<String>::new());
         assert_eq!(texts(&h, A, Some(MsgId(10_000)), 1), ["5"], "a future id");
+    }
+
+    #[test]
+    fn adopt_moves_live_messages_behind_older_ones_and_wipes_their_slots() {
+        let mut live = History::try_new_at(4, 10).expect("alloc");
+        live.push(rx(A, "live one"));
+        live.push(rx(B, "live two"));
+        let mut gap = History::try_new_at(4, 5).expect("alloc");
+        assert!(!gap.adopt(&mut live), "must end where the live ids start");
+        let mut older = History::try_new_at(4, 8).expect("alloc");
+        older.push(rx(A, "o1"));
+        older.push(rx(B, "o2"));
+        assert!(older.adopt(&mut live));
+        assert_eq!((older.len(), live.len()), (4, 0));
+        assert_eq!(older.first_id(), 8);
+        assert_eq!(older.get(MsgId(10)).map(Entry::text), Some("live one"));
+        assert_eq!(texts(&older, B, None, 10), ["o2", "live two"]);
+        // The next message follows the live ones, and the ring evicts as before.
+        let (id, ev) = older.push(rx(A, "next"));
+        assert_eq!((id, ev), (MsgId(12), Some((MsgId(8), A))));
+        // Too many to fit together.
+        let mut small = History::try_new_at(2, 1).expect("alloc");
+        small.push(rx(A, "x"));
+        let mut more = History::try_new_at(2, 2).expect("alloc");
+        more.push(rx(A, "y"));
+        more.push(rx(A, "z"));
+        assert!(!small.adopt(&mut more));
+        assert_eq!(more.len(), 2, "nothing moved");
+    }
+
+    #[test]
+    fn take_copies_an_entry_and_wipes_its_slot() {
+        let mut h = History::try_new(2).expect("alloc");
+        let (id, _) = h.push(rx(A, "private words"));
+        let e = h.entries[0].take();
+        assert_eq!((e.id, e.text()), (id, "private words"));
+        assert!(h.raw_text(0).iter().all(|&b| b == 0));
+        assert_eq!(h.get(id).map(Entry::text_len), Some(0));
     }
 
     #[test]

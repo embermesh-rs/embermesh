@@ -2,7 +2,8 @@
 //! give it, and the read-only views of its tables (feature `ui-tap`).
 //!
 //! The companion records each received direct message, channel message and matched ACK in a
-//! small owned ring ([`TapRing`]). The platform drains it once per mesh iteration through
+//! small owned ring ([`TapRing`]), and a few facts of every received packet (type, sender key
+//! or hash, hops, SNR, RSSI, time; no payload) for the on-screen packet log. The platform drains it once per mesh iteration through
 //! [`UiRole::ui_drain`] into its own (larger) history. Commands ([`UiCommand`]) run on the mesh
 //! task between role steps and reuse the role's own send paths, so a message sent from the
 //! screen is the same packet the phone app would have produced.
@@ -23,6 +24,9 @@ use crate::ui::UiSnap;
 pub const TAP_MSGS: usize = 8;
 /// ACKs the ring holds between two drains.
 pub const TAP_ACKS: usize = 8;
+/// Received packets the ring holds between two drains; when full the oldest goes (uncounted:
+/// the packet log is a view, not a record).
+pub const TAP_PKTS: usize = 16;
 
 /// The PSK of the first-boot "Public" channel (`izOH6cXN6mrJ5e26oRXNcg==`).
 const PUBLIC_PSK: [u8; 16] = [
@@ -56,6 +60,64 @@ pub struct TapMsg<'a> {
     pub text: &'a [u8],
 }
 
+/// Who sent a received packet, as far as its unencrypted bytes tell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TapPktFrom {
+    /// Not in the packet (an ACK, a channel message, a trace, ...).
+    #[default]
+    Unknown,
+    /// The one-byte source hash of a request, response, direct text or returned path.
+    Hash(u8),
+    /// The first six bytes of the sender's public key (an advert, an anonymous request).
+    Key([u8; 6]),
+}
+
+/// A received packet for the packet log: header facts only, never the payload.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TapPacket {
+    /// The `PAYLOAD_TYPE_*` from the header.
+    pub payload_type: u8,
+    /// The sender, as far as the packet shows it.
+    pub from: TapPktFrom,
+    /// Hops in its path (the path hash count).
+    pub hops: u8,
+    /// Receive SNR in quarter dB.
+    pub snr_x4: i8,
+    /// Receive RSSI in dBm.
+    pub rssi_dbm: i16,
+    /// When it was received, UNIX seconds; `None` while the node's clock is not set.
+    pub time: Option<u32>,
+}
+
+impl TapPacket {
+    /// The sender facts of a packet of `payload_type` with `payload` (the payload bytes that
+    /// are present). Plaintext fields only: the source hash of a request, response, direct
+    /// text or path (the byte after the destination hash), the key of an advert (its first
+    /// bytes) or of an anonymous request (after the destination hash).
+    pub fn sender_of(payload_type: u8, payload: &[u8]) -> TapPktFrom {
+        use meshcore::consts::{
+            PAYLOAD_TYPE_ADVERT, PAYLOAD_TYPE_ANON_REQ, PAYLOAD_TYPE_PATH, PAYLOAD_TYPE_REQ,
+            PAYLOAD_TYPE_RESPONSE, PAYLOAD_TYPE_TXT_MSG,
+        };
+        let key = |at: usize| {
+            payload
+                .get(at..at + 6)
+                .and_then(|k| <[u8; 6]>::try_from(k).ok())
+                .map_or(TapPktFrom::Unknown, TapPktFrom::Key)
+        };
+        match payload_type {
+            PAYLOAD_TYPE_REQ | PAYLOAD_TYPE_RESPONSE | PAYLOAD_TYPE_TXT_MSG | PAYLOAD_TYPE_PATH => {
+                payload
+                    .get(1)
+                    .map_or(TapPktFrom::Unknown, |&h| TapPktFrom::Hash(h))
+            }
+            PAYLOAD_TYPE_ADVERT => key(0),
+            PAYLOAD_TYPE_ANON_REQ => key(1),
+            _ => TapPktFrom::Unknown,
+        }
+    }
+}
+
 /// Takes what the ring recorded.
 pub trait TapSink {
     /// A received message. The text is wiped from the ring after this returns.
@@ -64,6 +126,10 @@ pub trait TapSink {
     fn acked(&mut self, ack: u32, rtt_ms: u32);
     /// `n` entries (messages or ACKs) were lost because the ring was full.
     fn dropped(&mut self, n: u16);
+    /// A received packet, for the packet log. The default ignores it.
+    fn packet(&mut self, p: &TapPacket) {
+        let _ = p;
+    }
 }
 
 /// One recorded message, stored as plain bytes so an empty slot is all zero. The text is wiped
@@ -117,6 +183,7 @@ pub struct TapRing {
     head: u8,
     len: u8,
     acks: Deque<(u32, u32), TAP_ACKS>,
+    pkts: Deque<TapPacket, TAP_PKTS>,
     dropped: u16,
 }
 
@@ -126,6 +193,7 @@ impl core::fmt::Debug for TapRing {
         f.debug_struct("TapRing")
             .field("msgs", &self.len)
             .field("acks", &self.acks.len())
+            .field("pkts", &self.pkts.len())
             .field("dropped", &self.dropped)
             .finish()
     }
@@ -145,6 +213,7 @@ impl TapRing {
             head: 0,
             len: 0,
             acks: Deque::new(),
+            pkts: Deque::new(),
             dropped: 0,
         }
     }
@@ -200,8 +269,17 @@ impl TapRing {
         let _ = self.acks.push_back((ack, rtt_ms));
     }
 
-    /// Hands everything recorded to `sink` (messages, then ACKs, then the drop count) and
-    /// empties the ring, wiping each text in its slot.
+    /// Records a received packet; when full the oldest goes.
+    pub fn push_packet(&mut self, p: TapPacket) {
+        if self.pkts.is_full() {
+            self.pkts.pop_front();
+        }
+        // Cannot fail: a slot was freed above.
+        let _ = self.pkts.push_back(p);
+    }
+
+    /// Hands everything recorded to `sink` (messages, then ACKs, then packets, oldest first,
+    /// then the drop count) and empties the ring, wiping each text in its slot.
     pub fn drain(&mut self, sink: &mut dyn TapSink) {
         while self.len > 0 {
             let s = &self.slots[usize::from(self.head)];
@@ -218,6 +296,9 @@ impl TapRing {
         while let Some((ack, rtt)) = self.acks.pop_front() {
             sink.acked(ack, rtt);
         }
+        while let Some(p) = self.pkts.pop_front() {
+            sink.packet(&p);
+        }
         if self.dropped != 0 {
             sink.dropped(core::mem::take(&mut self.dropped));
         }
@@ -225,7 +306,7 @@ impl TapRing {
 
     /// Whether nothing is waiting.
     pub fn is_empty(&self) -> bool {
-        self.len == 0 && self.acks.is_empty() && self.dropped == 0
+        self.len == 0 && self.acks.is_empty() && self.pkts.is_empty() && self.dropped == 0
     }
 }
 
@@ -382,7 +463,76 @@ pub trait UiRole {
 
     /// Fills `out` (`rtc_now`: the wall clock, UNIX seconds).
     fn ui_facts(&mut self, out: &mut NodeFacts, rtc_now: u32);
+
+    /// The SD storage root key: `HKDF-Extract(salt = b"embermesh/sd/v1", ikm = the 64-byte
+    /// stored private key)`. The private key itself never leaves the role.
+    ///
+    /// All 64 bytes of the expanded private key go in, not only the seed half: an import with
+    /// the same public key but a different second half yields a different root.
+    ///
+    /// Takes `&self`: it only reads the identity.
+    fn sd_root_key(&self) -> zeroize::Zeroizing<[u8; 32]>;
+
+    /// The 64-byte stored private key, for a card backup the user asked to include the node
+    /// key in (and only then). Wiped on drop; never log it. The default (a role without an
+    /// identity to export) is `None`.
+    fn sd_identity_key(&self) -> Option<zeroize::Zeroizing<[u8; 64]>> {
+        None
+    }
+
+    // ---- contact overflow (a card holds the full contact list) ------------------------------
+    //
+    // Without a card none of these is called and the role behaves as it always did. With one,
+    // the platform calls `ui_overflow_restore` once with the card's contacts snapshot (it loads
+    // the contacts that only the card holds; they stay in later snapshots whatever the setting).
+    // While the setting is on, from then on a full internal table moves its least recently heard non-favourite contact into an
+    // in-RAM overflow instead of losing it, an advert from an overflow contact swaps it back
+    // in, and `ui_for_each_contact_record` lists the table plus the overflow for the next
+    // snapshot. The internal table, its cap, `contacts3` and the phone app's view are unchanged.
+
+    /// Turns the contact overflow on and loads the contacts of `records` (a card contacts
+    /// snapshot: concatenated [`CONTACT_RECORD_SIZE`]-byte `contacts3` records; empty for a card
+    /// without one) that are not in the internal table. Moves [`ui_tables_gen`](Self::ui_tables_gen).
+    /// Returns the contacts the overflow holds. The default (a role without an overflow) ignores
+    /// it and returns 0.
+    fn ui_overflow_restore(&mut self, records: &[u8]) -> usize {
+        let _ = records;
+        0
+    }
+
+    /// Whether the overflow works now: the setting is on and the card's contacts were loaded.
+    fn ui_overflow_active(&self) -> bool {
+        false
+    }
+
+    /// The contact overflow setting (`contacts.overflow`, off by default). Off, contacts that
+    /// only the card holds stay in the snapshot untouched (frozen) and the role behaves as
+    /// MeshCore does.
+    fn ui_overflow_enabled(&self) -> bool {
+        false
+    }
+
+    /// Sets the contact overflow setting; takes effect at once (no restart) and is saved with
+    /// the prefs at the next step. The default (a role without an overflow) ignores it.
+    fn ui_set_overflow(&mut self, on: bool) {
+        let _ = on;
+    }
+
+    /// Contacts held in the overflow (not in the internal table).
+    fn ui_overflow_len(&self) -> usize {
+        0
+    }
+
+    /// Every contact for the card snapshot, as a `contacts3` record: the internal table (empty
+    /// and transient slots skipped), then the overflow, each key once (the table's copy wins).
+    /// The default lists the internal table only.
+    fn ui_for_each_contact_record(&mut self, f: &mut dyn FnMut(&[u8; CONTACT_RECORD_SIZE])) {
+        self.ui_for_each_contact(&mut |c| f(&c.to_record()));
+    }
 }
+
+/// Bytes of one contact record in a card snapshot (the `contacts3` layout).
+pub use meshcore::chat::CONTACT_RECORD_SIZE;
 
 #[cfg(test)]
 mod tests {
@@ -394,6 +544,7 @@ mod tests {
     struct Rec {
         msgs: Vec<(TapFrom, u32, Vec<u8>)>,
         acks: Vec<(u32, u32)>,
+        pkts: Vec<TapPacket>,
         dropped: u32,
     }
 
@@ -407,6 +558,108 @@ mod tests {
         fn dropped(&mut self, n: u16) {
             self.dropped += u32::from(n);
         }
+        fn packet(&mut self, p: &TapPacket) {
+            self.pkts.push(*p);
+        }
+    }
+
+    fn pkt(n: u8) -> TapPacket {
+        TapPacket {
+            payload_type: n % 16,
+            from: TapPktFrom::Hash(n),
+            hops: n % 4,
+            snr_x4: -(n as i8),
+            rssi_dbm: -100 - i16::from(n),
+            time: n.is_multiple_of(2).then_some(1_796_688_000 + u32::from(n)),
+        }
+    }
+
+    #[test]
+    fn packets_drain_oldest_first_and_the_oldest_go_uncounted() {
+        let mut r = TapRing::new();
+        r.push_packet(pkt(1));
+        assert!(!r.is_empty());
+        let mut s = Rec::default();
+        r.drain(&mut s);
+        assert_eq!(s.pkts, [pkt(1)]);
+        assert!(r.is_empty());
+        for n in 0..(TAP_PKTS as u8 + 4) {
+            r.push_packet(pkt(n));
+        }
+        let mut s = Rec::default();
+        r.drain(&mut s);
+        assert_eq!(s.pkts.len(), TAP_PKTS);
+        assert_eq!(s.pkts[0], pkt(4), "the four oldest went");
+        assert_eq!(s.pkts[TAP_PKTS - 1], pkt(TAP_PKTS as u8 + 3));
+        assert_eq!(s.dropped, 0, "packet log overflow is not a lost message");
+        // A sink without a packet hook ignores them.
+        struct Old;
+        impl TapSink for Old {
+            fn message(&mut self, _m: &TapMsg<'_>) {}
+            fn acked(&mut self, _ack: u32, _rtt_ms: u32) {}
+            fn dropped(&mut self, _n: u16) {}
+        }
+        r.push_packet(pkt(9));
+        r.drain(&mut Old);
+        assert!(r.is_empty());
+    }
+
+    #[test]
+    fn sender_comes_from_the_plaintext_fields_only() {
+        use meshcore::consts::*;
+        let mut p = [0u8; 40];
+        for (i, b) in p.iter_mut().enumerate() {
+            *b = i as u8 + 0x10;
+        }
+        for t in [
+            PAYLOAD_TYPE_REQ,
+            PAYLOAD_TYPE_RESPONSE,
+            PAYLOAD_TYPE_TXT_MSG,
+            PAYLOAD_TYPE_PATH,
+        ] {
+            assert_eq!(
+                TapPacket::sender_of(t, &p),
+                TapPktFrom::Hash(0x11),
+                "type {t}"
+            );
+            assert_eq!(
+                TapPacket::sender_of(t, &p[..1]),
+                TapPktFrom::Unknown,
+                "cut short"
+            );
+        }
+        assert_eq!(
+            TapPacket::sender_of(PAYLOAD_TYPE_ADVERT, &p),
+            TapPktFrom::Key([0x10, 0x11, 0x12, 0x13, 0x14, 0x15])
+        );
+        assert_eq!(
+            TapPacket::sender_of(PAYLOAD_TYPE_ANON_REQ, &p),
+            TapPktFrom::Key([0x11, 0x12, 0x13, 0x14, 0x15, 0x16])
+        );
+        assert_eq!(
+            TapPacket::sender_of(PAYLOAD_TYPE_ADVERT, &p[..5]),
+            TapPktFrom::Unknown
+        );
+        assert_eq!(
+            TapPacket::sender_of(PAYLOAD_TYPE_ANON_REQ, &p[..6]),
+            TapPktFrom::Unknown
+        );
+        for t in [
+            PAYLOAD_TYPE_ACK,
+            PAYLOAD_TYPE_GRP_TXT,
+            PAYLOAD_TYPE_GRP_DATA,
+            PAYLOAD_TYPE_TRACE,
+            PAYLOAD_TYPE_MULTIPART,
+            PAYLOAD_TYPE_CONTROL,
+            PAYLOAD_TYPE_RAW_CUSTOM,
+            0x0E,
+        ] {
+            assert_eq!(TapPacket::sender_of(t, &p), TapPktFrom::Unknown, "type {t}");
+        }
+        assert_eq!(
+            TapPacket::sender_of(PAYLOAD_TYPE_TXT_MSG, &[]),
+            TapPktFrom::Unknown
+        );
     }
 
     #[test]

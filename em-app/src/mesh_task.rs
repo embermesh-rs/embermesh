@@ -84,6 +84,10 @@ impl<I: BlockDevice, E: BlockDevice> PrepareHalt for LfsStore<I, E> {
     }
 }
 
+/// Largest file [`MeshHooks::take_platform_file`] can hand over.
+#[cfg(any(test, feature = "sd"))]
+pub const PLATFORM_FILE_MAX: usize = 256;
+
 /// Platform actions around the loop.
 pub trait MeshHooks {
     /// After every step: publish a changed BLE name, beat the heartbeat, store the retained
@@ -105,6 +109,29 @@ pub trait MeshHooks {
     #[cfg(any(test, feature = "ui"))]
     fn ui_exchange(&mut self, _role: &mut dyn embermesh::ui_tap::UiRole, _sys: &mut Sys<'_>) {}
 
+    /// Once at a halt, before [`announce_halt`](Self::announce_halt), with the role's on-device
+    /// UI side: one last exchange, so the platform can take the final state (the T-Deck asks
+    /// for a last contacts and channels snapshot here, which its storage task then writes during
+    /// the hold). Default: nothing.
+    #[cfg(any(test, feature = "ui"))]
+    fn ui_halt_exchange(&mut self, _role: &mut dyn embermesh::ui_tap::UiRole, _sys: &mut Sys<'_>) {}
+
+    /// After the step and the UI exchange: a small platform-owned file to write now (the
+    /// T-Deck's SD rollback counters). The hook fills `buf` and returns the path and length;
+    /// the loop replaces the file atomically in the node's store and reports the result with
+    /// [`platform_file_written`](Self::platform_file_written). Default: none.
+    #[cfg(any(test, feature = "sd"))]
+    fn take_platform_file(
+        &mut self,
+        _buf: &mut [u8; PLATFORM_FILE_MAX],
+    ) -> Option<(&'static str, usize)> {
+        None
+    }
+
+    /// The outcome of the write [`take_platform_file`](Self::take_platform_file) asked for.
+    #[cfg(any(test, feature = "sd"))]
+    fn platform_file_written(&mut self, _ok: bool) {}
+
     /// At a factory reset, before the volume is formatted and with the erase-pending marker
     /// set: erase the BLE bonds (the bond region and the stack's copy). A failure must not
     /// return: abort, so the marker stays and the next boot retries.
@@ -123,9 +150,18 @@ pub trait MeshHooks {
 
     /// Called once with the halt that is about to run, before [`halt`](Self::halt), while the
     /// executor still runs: start whatever needs the other tasks (a low-battery screen the display
-    /// task draws). Returns how long, in ms, the loop should keep running for it; default 0.
+    /// task draws). Returns how long, in ms, the loop should keep running for it at most; default
+    /// 0. With the card store (feature `sd`) the loop stops waiting early once
+    /// `halt_hold_done` says so.
     fn announce_halt(&mut self, _h: Halt) -> u32 {
         0
+    }
+
+    /// Polled while the loop holds for [`announce_halt`](Self::announce_halt): `true` ends the
+    /// hold early (the work it waited for is done). Default `false`: the full hold.
+    #[cfg(any(test, feature = "sd"))]
+    fn halt_hold_done(&mut self) -> bool {
+        false
     }
 
     /// Acts on a halt (reboot, bootloader, power off); never returns.
@@ -202,7 +238,14 @@ pub async fn run_mesh<Ro: Role + Persist<S> + RoleInfo, S: Storage + PrepareHalt
                 ::log::warn!("halt: pending writes failed: {}", e.error);
             }
             record_halt_reason(s, h).await;
+            #[cfg(any(test, feature = "ui"))]
+            if let Some(u) = d.role_mut().ui_role() {
+                hooks.ui_halt_exchange(u, &mut io.sys());
+            }
             let hold = hooks.announce_halt(h);
+            #[cfg(any(test, feature = "sd"))]
+            hold_for(hooks, hold).await;
+            #[cfg(not(any(test, feature = "sd")))]
             if hold > 0 {
                 Timer::after_millis(u64::from(hold)).await;
             }
@@ -210,6 +253,22 @@ pub async fn run_mesh<Ro: Role + Persist<S> + RoleInfo, S: Storage + PrepareHalt
             hooks.halt(h);
         }
         yield_now().await;
+    }
+}
+
+/// How often [`hold_for`] asks whether the hold may end.
+#[cfg(any(test, feature = "sd"))]
+const HOLD_POLL_MS: u32 = 20;
+
+/// Waits up to `ms` for [`MeshHooks::announce_halt`], ending early once
+/// [`MeshHooks::halt_hold_done`] says so.
+#[cfg(any(test, feature = "sd"))]
+async fn hold_for(hooks: &mut dyn MeshHooks, ms: u32) {
+    let mut left = ms;
+    while left > 0 && !hooks.halt_hold_done() {
+        let step = left.min(HOLD_POLL_MS);
+        Timer::after_millis(u64::from(step)).await;
+        left -= step;
     }
 }
 
@@ -276,6 +335,8 @@ async fn mesh_iteration<Ro: Role + Persist<S> + RoleInfo, S: Storage>(
     if let Some(u) = d.role_mut().ui_role() {
         hooks.ui_exchange(u, &mut io.sys());
     }
+    #[cfg(any(test, feature = "sd"))]
+    write_platform_file(s, hooks).await;
     if !step.save.is_empty() || step.blob_read.is_some() || step.factory_reset || step.dump_log {
         if step.factory_reset {
             erase_bonds(s, hooks).await;
@@ -293,6 +354,25 @@ async fn mesh_iteration<Ro: Role + Persist<S> + RoleInfo, S: Storage>(
         }
     }
     merge_halt(step.halt, hooks.take_halt())
+}
+
+/// Writes the file the platform hands over, if any (see [`MeshHooks::take_platform_file`]).
+#[cfg(any(test, feature = "sd"))]
+async fn write_platform_file<S: Storage>(s: &mut S, hooks: &mut dyn MeshHooks) {
+    let mut buf = [0u8; PLATFORM_FILE_MAX];
+    let Some((path, n)) = hooks.take_platform_file(&mut buf) else {
+        return;
+    };
+    let r = s
+        .write_atomic(
+            path,
+            &mut embermesh::storage::SliceSource::new(&buf[..n.min(PLATFORM_FILE_MAX)]),
+        )
+        .await;
+    if let Err(e) = &r {
+        ::log::warn!("{path} not saved: {e}");
+    }
+    hooks.platform_file_written(r.is_ok());
 }
 
 /// How long a packet-log dump waits for the console to drain before it gives up.
@@ -614,6 +694,9 @@ mod tests {
         ui_halt: Option<Halt>,
         /// Makes the hook abort, as a failed bond erase does on the chip.
         abort_erase: bool,
+        /// The platform file handed out next, and the write outcomes reported back.
+        file: Option<(&'static str, Vec<u8>)>,
+        written: Vec<bool>,
     }
 
     impl MeshHooks for Hooks {
@@ -631,6 +714,17 @@ mod tests {
         }
         fn take_halt(&mut self) -> Option<Halt> {
             self.ui_halt.take()
+        }
+        fn take_platform_file(
+            &mut self,
+            buf: &mut [u8; PLATFORM_FILE_MAX],
+        ) -> Option<(&'static str, usize)> {
+            let (path, data) = self.file.take()?;
+            buf[..data.len()].copy_from_slice(&data);
+            Some((path, data.len()))
+        }
+        fn platform_file_written(&mut self, ok: bool) {
+            self.written.push(ok);
         }
         fn halt(&mut self, h: Halt) -> ! {
             panic!("halt {h:?}");
@@ -968,6 +1062,46 @@ mod tests {
     }
 
     #[test]
+    fn the_halt_hold_ends_early_once_done_and_never_runs_past_its_bound() {
+        struct H(Option<u32>);
+        impl MeshHooks for H {
+            fn after_step(&mut self, _prefs: &NodePrefs, _now_secs: u32) {}
+            fn halt_hold_done(&mut self) -> bool {
+                self.0.is_some_and(|at| now_ms() >= at)
+            }
+            fn halt(&mut self, _h: Halt) -> ! {
+                unreachable!()
+            }
+        }
+        let _g = CLOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        MockDriver::get().reset();
+        // Done after 100 ms of a 4 s hold.
+        let mut h = H(Some(now_ms() + 100));
+        let mut f = pin!(hold_for(&mut h, 4_000));
+        let mut waited = 0;
+        while poll_once(&mut f).is_pending() {
+            advance(u64::from(HOLD_POLL_MS));
+            waited += HOLD_POLL_MS;
+            assert!(waited <= 4_000);
+        }
+        assert_eq!(waited, 100);
+        // Never done: the full hold, no more.
+        let mut never = H(None);
+        let mut f = pin!(hold_for(&mut never, 130));
+        let mut waited = 0;
+        while poll_once(&mut f).is_pending() {
+            advance(10);
+            waited += 10;
+            assert!(waited <= 1_000);
+        }
+        assert_eq!(waited, 130);
+        // No hold at all.
+        let mut h = H(None);
+        let mut f = pin!(hold_for(&mut h, 0));
+        assert!(poll_once(&mut f).is_ready());
+    }
+
+    #[test]
     fn reboot_halts_after_the_delay_and_power_off_wins() {
         let mut w = world();
         w.d.role_mut().effects.push_back(Effects {
@@ -1020,6 +1154,22 @@ mod tests {
         w.sig.raise(MeshEvent::LINK_RX);
         assert_eq!(w.pass(), Some(Halt::Reboot(RebootKind::BleOta)));
         assert_eq!(w.d.role().calls, [Call::Save(SaveMask::PREFS)]);
+    }
+
+    #[test]
+    fn a_platform_file_is_written_once_and_reported() {
+        let mut w = world();
+        w.hooks.file = Some(("/sd_ctr", b"counters".to_vec()));
+        w.sig.raise(MeshEvent::LINK_RX);
+        assert_eq!(w.pass(), None);
+        assert_eq!(w.hooks.written, [true]);
+        let mut buf = [0u8; 16];
+        let n = embermesh::storage::ram::block_on(w.s.read("/sd_ctr", 0, &mut buf)).unwrap();
+        assert_eq!(&buf[..n], b"counters");
+        // Nothing handed over: nothing written, nothing reported.
+        w.sig.raise(MeshEvent::LINK_RX);
+        assert_eq!(w.pass(), None);
+        assert_eq!(w.hooks.written, [true]);
     }
 
     #[test]

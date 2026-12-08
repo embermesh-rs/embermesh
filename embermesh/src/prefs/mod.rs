@@ -317,6 +317,11 @@ pub struct NodePrefs {
     /// failed, bit [`DMG_ALL`] also tries every known key. Other bits are cleared on load.
     /// This port's own key `zc.dmg`, written only while it is not 0.
     pub dmg: u8,
+    /// Contact overflow (companion with a card, on-device UI builds): a full contact table
+    /// moves its oldest contact to the card instead of dropping it, and an advert brings a card
+    /// contact back. 0 off (the default), 1 on. This port's own key `zc.ovf`, written only
+    /// while it is 1.
+    pub contact_overflow: u8,
 }
 
 /// Bit 0 of [`NodePrefs::dmg`]: damaged-packet recovery is on.
@@ -529,6 +534,7 @@ impl NodePrefs {
         bridge_channel: 0,
         bridge_secret: [0; 16],
         dmg: 0,
+        contact_overflow: 0,
     };
 
     /// `initNodePrefs()`: every field at ZephCore's default for `build`.
@@ -631,6 +637,7 @@ impl NodePrefs {
             bridge_channel: BRIDGE_DEFAULT_CHANNEL,
             bridge_secret: [0; 16],
             dmg: 0,
+            contact_overflow: 0,
         };
         set_cstr(&mut p.password, build.admin_password);
         set_cstr(&mut p.guest_password, build.guest_password);
@@ -838,6 +845,7 @@ impl NodePrefs {
         self.msg_light = sane_bool(self.msg_light, 0);
         self.ota_ap = sane_bool(self.ota_ap, 0);
         self.dmg &= DMG_ON | DMG_ALL;
+        self.contact_overflow = sane_bool(self.contact_overflow, 0);
         self.flood_retry = self.flood_retry.min(FLOOD_RETRY_MAX);
         if self.flood_retry_wait != 0
             && !(FLOOD_RETRY_WAIT_MIN_MS..=FLOOD_RETRY_WAIT_MAX_MS).contains(&self.flood_retry_wait)

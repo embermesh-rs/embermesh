@@ -27,6 +27,8 @@ pub mod dmg;
 mod dmg_host;
 mod find;
 mod handler;
+#[cfg(any(test, feature = "ui-tap"))]
+pub mod overflow;
 mod protocol;
 #[cfg(test)]
 mod routing_tests;
@@ -1664,6 +1666,10 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
             self.send_self_advert(false, sys);
         }
         self.ui_requests(ev, sys, &mut fx);
+        #[cfg(any(test, feature = "ui-tap"))]
+        if core::mem::take(&mut self.h().ov_save) {
+            fx.save |= SaveMask::PREFS;
+        }
         // Any press on the device ends the find-me alert (and holds off remote restarts).
         if ev.contains(crate::ui::EV_FIND_STOP) {
             let now = sys.env.ms.millis();

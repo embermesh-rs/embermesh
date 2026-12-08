@@ -2435,6 +2435,25 @@ fn companion_local() {
     assert_eq!(m.calls.len(), 1, "no change, no notification");
     eq(&mut m, "set v.contact 1", "OK - v.contact on");
     eq(&mut m, "set v.contact maybe", "ERROR: use on|off|1|0");
+    // contacts.overflow (off by default)
+    eq(&mut m, "get contacts.overflow", "contacts.overflow: off");
+    let (r, fx) = run(&mut m, "set contacts.overflow on", 0);
+    assert_eq!(r, "OK - contacts.overflow on");
+    assert!(saved(&fx));
+    assert_eq!(m.prefs.contact_overflow, 1);
+    eq(&mut m, "get contacts.overflow", "contacts.overflow: on");
+    eq(
+        &mut m,
+        "set contacts.overflow maybe",
+        "ERROR: use on|off|1|0",
+    );
+    assert_eq!(m.prefs.contact_overflow, 1, "a bad value changes nothing");
+    eq(
+        &mut m,
+        "set contacts.overflow 0",
+        "OK - contacts.overflow off",
+    );
+    assert_eq!(m.prefs.contact_overflow, 0);
     // v.batteryalert
     eq(
         &mut m,

@@ -7,6 +7,9 @@
 
 #[cfg(test)]
 extern crate std;
+// The contact overflow of the on-device UI build keeps its records on the heap.
+#[cfg(any(test, feature = "ui-tap"))]
+extern crate alloc;
 
 pub mod board;
 pub mod bridge;

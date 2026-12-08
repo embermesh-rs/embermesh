@@ -15,6 +15,7 @@
 //! - `rtt-log`: RTT log sink (dev only).
 //! - `frame-hexdump`: dump frames to the log, redacting secret-bearing opcodes (off).
 //! - `ui`: the on-device chat UI bridge (`ui_bridge`) over the companion's UI tap; needs a heap.
+//! - `sd`: the microSD card side of the UI bridge (`ui_bridge::sd`) for the firmware storage task.
 
 #![no_std]
 #![deny(unsafe_code)]
