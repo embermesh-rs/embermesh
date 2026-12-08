@@ -35,7 +35,7 @@ ESP32-S3; the RAK3112 ones are for development and test only (see
 | LilyGo T-Echo | nRF52840 | SX1262 | all five | UF2 |
 | RAK3401 + RAK13302 1 W | nRF52840 | SX1262 | companion, repeater | UF2 |
 | RAK4631 WisBlock core | nRF52840 | SX1262 | all five, with RAK1901 and RAK1906 sensor support | UF2. Untested on hardware: development and test only, built but not released |
-| Heltec Mesh Node T096 | nRF52840 | SX1262 + KCT8103L PA/LNA | all five | UF2. Untested on hardware: development and test only, built but not released |
+| Heltec Mesh Node T096 | nRF52840 | SX1262 + KCT8103L PA/LNA | all five | UF2 |
 | Seeed XIAO nRF54L15 + Wio-SX1262 | nRF54L15 | SX1262 | all five | SWD (`probe-rs` and the scripts in `fw-nrf/tools/`) |
 | Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | SX1262 | all five, the observer, and repeater and room server with the MQTT uplink | `cargo xtask flash` over USB (`espflash`) |
 | RAK3112 (ESP32-S3 module of the RAK3312 core) | ESP32-S3 | SX1262 | repeater, room server, sensor, KISS, observer | Development and test only: built, not released |
@@ -48,8 +48,8 @@ is the RAK3401) and check `--serial`.
 
 The Heltec Mesh Node T096 images use the T1's screen UI (one button, no buzzer) and GPS. Its front
 end adds gain to the radio's setting: a new node starts at 9 dBm, and `set tx` stops at 22 dBm
-(about 28 dBm out), as in ZephCore and MeshCore. No one has run them on a T096 yet; see
-[docs/flashing.md](docs/flashing.md#heltec-t096-untested).
+(about 28 dBm out), as in ZephCore and MeshCore; see
+[docs/flashing.md](docs/flashing.md#heltec-t096).
 
 The nRF54L15 and ESP32-S3 ports are the newest. Back up the node before you flash it, and read the
 status note in [docs/flashing.md](docs/flashing.md#xiao-nrf54l15-swd) and the

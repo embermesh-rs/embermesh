@@ -688,9 +688,8 @@ differences:
     Zephyr's `bme680` driver, so numbers can differ slightly. One deliberate change: the pressure
     `par_p10` term is computed in 64 bits, because Bosch's 32-bit code overflows above about
     1065 hPa.
-- **Heltec Mesh Node T096** (nRF52840, SX1262 behind a KCT8103L PA/LNA): untested on hardware,
-  built but not released (development and test only). ZephCore releases it as companion and
-  repeater only; EmberMesh builds all five roles. Transmit power as ZephCore and MeshCore: 9 dBm
+- **Heltec Mesh Node T096** (nRF52840, SX1262 behind a KCT8103L PA/LNA). ZephCore releases it as
+  companion and repeater only; EmberMesh releases all five roles. Transmit power as ZephCore and MeshCore: 9 dBm
   for a new node, `set tx` capped at 22 dBm. Differences from ZephCore's board:
   - **FEM enable.** The front end's chip enable (CSD, P0.12) stays high while the node runs;
     ZephCore drops it while the radio sleeps. The receive path select (CTX, P1.09) follows
@@ -703,8 +702,7 @@ differences:
     previous page, three the LEDs, four the GPS, five a flood advert, as ZephCore's T096.
   - **I2C header not wired.** ZephCore enables the header's I2C bus (P0.07 SDA, P0.08 SCL) and
     probes its usual environment sensors there; EmberMesh does not drive it yet, so sensors on it
-    report nothing. The unidentified SPI flash footprint is unused, as in ZephCore. The SX1262
-    `0x08B5` RX patch is not in this build yet (see below).
+    report nothing. The unidentified SPI flash footprint is unused, as in ZephCore.
 - **Heltec T1**: wake from power-off with the bottom button (ZephCore's top button is read by the
   bootloader as "enter DFU"). The UI has 13 pages (no WiFi page), shows the BLE PIN full-screen
   only while pairing, wakes the screen on a new message, shows UTC, and has no vibrate mode. A first long press on the Advert page sends zero-hop, and a second
@@ -748,7 +746,7 @@ differences:
 
 ZephCore has no backup or restore tool. To change its firmware you copy a UF2 or flash over SWD,
 and nothing saves the node's identity first. EmberMesh adds `cargo xtask backup`, `restore` and
-`recover` for the XIAO nRF52840, Heltec T1, RAK3401, RAK4631, LilyGo T-Echo, XIAO nRF54L15, XIAO ESP32-S3
+`recover` for the XIAO nRF52840, Heltec T1, Heltec T096, RAK3401, RAK4631, LilyGo T-Echo, XIAO nRF54L15, XIAO ESP32-S3
 and RAK3112. How they differ from a plain flash:
 
 - **They save the data, not only the app.** A backup holds the identity, settings, BLE bonds and
@@ -899,7 +897,7 @@ you move a node.
 | Companion UI tags, device-UI queued messages | Not ported. ZephCore uses them only on boards with a joystick or keyboard, and EmberMesh has none |
 | LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests, a 24 h soak and the PRAM licence review pass. Other LR2021 boards and other chip families (LR1110, SX127x, STM32WL): not supported |
 | AB Labs XIAO LR2021 carrier | The board reports `AB Labs LLC Xiao-nrf54 LR2021` (the BLE model string is the same, ZephCore's differs). Transmit power is capped at 17 dBm (ZephCore's PA limit; `set tx` above it is clamped). No I2C. The radio interrupt reaches the chip through a hand wire from D8 to D0. The LED stays active low, as on the XIAO nRF54L15 (ZephCore's devicetree says active high). Flashed only with `cargo xtask ... xiao54lr --serial <probe>` |
-| Boards beyond XIAO nRF52840, Heltec T1, RAK3401 1 W, LilyGo T-Echo, RAK4631 and Heltec T096 (development and test only), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3 and RAK3112 | Not supported |
+| Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631 (development and test only), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3 and RAK3112 | Not supported |
 | Native Linux target | Out of scope |
 
 ## Not yet ported from ZephCore 1.19.0

@@ -1,4 +1,4 @@
-//! heltec_t096, repeater role (development and test only: untested on hardware).
+//! heltec_t096, repeater role.
 #![no_std]
 #![no_main]
 

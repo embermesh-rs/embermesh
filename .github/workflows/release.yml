@@ -428,9 +428,9 @@ jobs:
             exit 1
           fi
           expected="$({
-            printf 'tools/%s_maint-ota.zip\n' heltec_t1 lilygo_techo rak3401_1w xiao_nrf52840
-            printf 'tools/%s_wipe-ota.zip\n' heltec_t1 lilygo_techo rak3401_1w xiao_nrf52840
-            printf 'tools/%s_WIPE-identity-and-contacts.uf2\n' heltec_t1 lilygo_techo rak3401_1w xiao_nrf52840
+            printf 'tools/%s_maint-ota.zip\n' heltec_t1 heltec_t096 lilygo_techo rak3401_1w xiao_nrf52840
+            printf 'tools/%s_wipe-ota.zip\n' heltec_t1 heltec_t096 lilygo_techo rak3401_1w xiao_nrf52840
+            printf 'tools/%s_WIPE-identity-and-contacts.uf2\n' heltec_t1 heltec_t096 lilygo_techo rak3401_1w xiao_nrf52840
             python3 -I .github/scripts/otafix_lock.py --names .github/otafix.lock | sed 's|^|tools/|'
             echo tools/em-web.tar.gz
           } | LC_ALL=C sort)"
@@ -440,10 +440,10 @@ jobs:
             exit 1
           fi
 
-      # RAK3112 images are for development and test until soaked, and RAK4631 and Heltec T096
-      # images until the board is tested on hardware (`release: false` in xtask/src/table.rs), and the `repeater_bridge_*` images stay unpublished (BRIDGE_RELEASED
+      # RAK3112 images are for development and test until soaked, and RAK4631 images until the
+      # board is tested on hardware (`release: false` in xtask/src/table.rs), and the `repeater_bridge_*` images stay unpublished (BRIDGE_RELEASED
       # there). They are not in the collect script's list; this refuses one that slips in.
-      - name: No RAK3112, RAK4631, Heltec T096 or bridge images in the release
+      - name: No RAK3112, RAK4631 or bridge images in the release
         run: |
           set -euo pipefail
           if find dist -name 'rak3112_*' | grep -q . || grep -q 'rak3112_' dist/SHA256SUMS; then
@@ -452,10 +452,6 @@ jobs:
           fi
           if find dist -name 'rak4631_*' | grep -q . || grep -q 'rak4631_' dist/SHA256SUMS; then
             echo "::error::RAK4631 images are untested on hardware and must not be published"
-            exit 1
-          fi
-          if find dist -name 'heltec_t096_*' | grep -q . || grep -q 'heltec_t096_' dist/SHA256SUMS; then
-            echo "::error::Heltec T096 images are untested on hardware and must not be published"
             exit 1
           fi
           if find dist -name '*_bridge_*' | grep -q . || grep -q '_bridge_' dist/SHA256SUMS; then

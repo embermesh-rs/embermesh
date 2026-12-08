@@ -38,7 +38,7 @@ shows a new public key to its host after the upgrade.
 
 1. **Back up.** Nothing here is meant to lose data, but it is a firmware swap.
    - XIAO nRF54L15: run `cargo xtask backup xiao54 <dir>` (or `tools/nrf54-backup.sh`). See [flashing.md](flashing.md#1-back-up).
-   - nRF52840 boards (XIAO nRF52840, Heltec T1, RAK3401, LilyGo T-Echo): build the `maint` tool
+   - nRF52840 boards (XIAO nRF52840, Heltec T1, Heltec T096, RAK3401, LilyGo T-Echo): build the `maint` tool
      image, then back up the node while it still runs ZephCore. `<board>` is `xiao`, `t1`, `rak` or
      `techo`, and `<SERIAL>` is in the board's `/dev/serial/by-id/` name (see
      [flashing.md](flashing.md#the-quick-way-cargo-xtask-flash)):

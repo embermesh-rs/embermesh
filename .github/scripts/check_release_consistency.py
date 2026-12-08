@@ -51,7 +51,7 @@ def dfu(path, image="application", sd_req=182):
 def stub_inputs(root):
     out, tools, esp, maint, emweb, otafix = (os.path.join(root, d) for d in
                                              ("out", "fw-nrf/tools", "esp", "maint", "emweb", "otafix"))
-    for board in ("xiao_nrf52840", "heltec_t1", "lilygo_techo", "rak3401_1w"):
+    for board in ("xiao_nrf52840", "heltec_t1", "heltec_t096", "lilygo_techo", "rak3401_1w"):
         for role in ROLES:
             put(os.path.join(out, f"{board}_{role}.uf2"))
             dfu(os.path.join(out, f"{board}_{role}-ota.zip"))
@@ -122,7 +122,7 @@ def main():
         if sums != {c for c in collected if c != "SHA256SUMS"}:
             failures.append("SHA256SUMS does not list exactly the collected files")
         for c in collected:
-            if any(bad in c for bad in ("rak3112", "rak4631", "heltec_t096", "_bridge_", "_maint", "_wipe", "_WIPE", "update-otafix", "-dev", "selftest",
+            if any(bad in c for bad in ("rak3112", "rak4631", "_bridge_", "_maint", "_wipe", "_WIPE", "update-otafix", "-dev", "selftest",
                                 "bringup", "dmg")):
                 failures.append(f"a file that must not be published was collected: {c}")
 

@@ -333,7 +333,7 @@ writes no log file)**
 
 ## GPS
 
-On boards with a GPS (Heltec T1, LilyGo T-Echo). Without one: `Error, gps provider not found` and
+On boards with a GPS (Heltec T1, Heltec T096, LilyGo T-Echo). Without one: `Error, gps provider not found` and
 similar. The replies are MeshCore 1.19's. **(EM: the GPS guard (`gps guard`, `gps fence`) is not
 there; see [differences.md](differences.md) for what the receiver driver approximates)**
 

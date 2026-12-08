@@ -174,7 +174,7 @@ test = false
 bench = false
 required-features = ["nrf52840"]
 
-# The Heltec Mesh Node T096 (dev and test only: untested on hardware). cargo xtask builds the
+# The Heltec Mesh Node T096. cargo xtask builds the
 # companion with `display` and `gps`, the other roles but KISS with `gps`.
 [[bin]]
 name = "heltec_t096_companion"
