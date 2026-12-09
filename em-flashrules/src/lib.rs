@@ -231,6 +231,8 @@ pub const BOARDS: &[BoardSpec] = &[
     nrf52("rak4631", "rak4631", 0x2_6000),
     // The Heltec Mesh Node T096: the T1's layout (S140 6.1.1, app at 0x26000, no external flash).
     nrf52("heltec-t096", "t096", 0x2_6000),
+    // The Seeed T1000-E: the XIAO nRF52840's app base (S140 7.3.0, 0x27000), no external flash.
+    nrf52("seeed-t1000e", "t1000e", 0x2_7000),
 ];
 
 /// The board with canonical name or alias `name`.
@@ -825,7 +827,7 @@ mod tests {
                 assert!(d.end() <= u64::from(b.flash_size), "{}", b.name);
             }
         }
-        assert_eq!(BOARDS.len(), 10);
+        assert_eq!(BOARDS.len(), 11);
         for b in BOARDS {
             let want = matches!(b.name, "xiao-nrf52840" | "lilygo-techo");
             assert_eq!(b.ext, want.then(|| Region::new(0, 0x20_0000)), "{}", b.name);
@@ -873,6 +875,21 @@ mod tests {
         );
         assert_eq!(t096.app.addr, 0x2_6000);
         assert_eq!(board("t96"), None);
+    }
+
+    #[test]
+    fn the_t1000e_has_the_xiao_app_base_and_no_external_flash() {
+        let t = board("seeed-t1000e").unwrap();
+        let x = board("xiao-nrf52840").unwrap();
+        assert_eq!(board("t1000e"), Some(t));
+        assert_ne!(t, x);
+        assert_eq!(t.alias, "t1000e");
+        assert_eq!((t.chip, t.flash_size, t.app), (x.chip, x.flash_size, x.app));
+        assert_eq!(t.app.addr, 0x2_7000);
+        assert_eq!(t.data, x.data);
+        assert_eq!(t.ext, None);
+        assert_eq!(board("t1000"), None);
+        assert_eq!(board("seeed"), None);
     }
 
     #[test]

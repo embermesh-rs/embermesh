@@ -180,6 +180,7 @@ mod tests {
             "rak4631",
             "lilygo-techo",
             "heltec-t096",
+            "seeed-t1000e",
         ] {
             let c = check(&good(b), b, Some(SERIAL)).unwrap();
             assert_eq!(c.has_ext, b == "xiao-nrf52840" || b == "lilygo-techo");

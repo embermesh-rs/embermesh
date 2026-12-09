@@ -100,11 +100,17 @@ pub enum Board {
     Rak4631,
     /// Heltec Mesh Node T096 (nRF52840, SX1262 behind a KCT8103L PA/LNA). Released, as the T1.
     HeltecT096,
+    /// Seeed SenseCAP T1000-E tracker (nRF52840, LR1110 radio with GNSS and WiFi scanning; S140
+    /// 7.3.0 and a UF2 bootloader with the app at 0x27000, no external flash). Its images are for
+    /// development and test until soaked. Its bootloader names the board `T1000-E` but also says
+    /// `Seeed`, like the XIAO nRF52840's, at the same flash base: the flash rules tell them apart
+    /// by the word `t1000` (`em-backup`'s family words).
+    SeeedT1000e,
 }
 
 impl Board {
     /// Every board, in table order.
-    pub const ALL: [Board; 10] = [
+    pub const ALL: [Board; 11] = [
         Board::Xiao,
         Board::HeltecT1,
         Board::Rak3401,
@@ -115,6 +121,7 @@ impl Board {
         Board::Rak3112,
         Board::Rak4631,
         Board::HeltecT096,
+        Board::SeeedT1000e,
     ];
 
     /// Canonical command-line name.
@@ -130,6 +137,7 @@ impl Board {
             Board::Rak3112 => "rak3112",
             Board::Rak4631 => "rak4631",
             Board::HeltecT096 => "heltec-t096",
+            Board::SeeedT1000e => "seeed-t1000e",
         }
     }
 
@@ -144,7 +152,7 @@ impl Board {
             | Board::HeltecT096
             | Board::Techo => Some(0x00B6),
             // s140 7.3.0
-            Board::Xiao => Some(0x0123),
+            Board::Xiao | Board::SeeedT1000e => Some(0x0123),
             Board::Xiao54 | Board::Xiao54Lr2021 | Board::XiaoEsp32s3 | Board::Rak3112 => None,
         }
     }
@@ -162,6 +170,7 @@ impl Board {
             Board::Rak3112 => "rak3112",
             Board::Rak4631 => "rak4631",
             Board::HeltecT096 => "t096",
+            Board::SeeedT1000e => "t1000e",
         }
     }
 
@@ -353,6 +362,9 @@ pub enum Feature {
     EspnowBridge,
     /// The WisBlock environment sensors (`fw-nrf`, `env-sensors`: the RAK4631 images).
     EnvSensors,
+    /// The LR1110 radio driver in place of the SX126x one (`fw-nrf`, nRF52840: the Seeed
+    /// T1000-E).
+    Lr1110,
     /// The companion's WiFi station and TCP companion port next to BLE (`fw-esp`
     /// `companion-wifi`; the XIAO ESP32-S3 companion).
     CompanionWifi,
@@ -374,6 +386,7 @@ impl Feature {
             Feature::Rs232Bridge => "rs232-bridge",
             Feature::EspnowBridge => "espnow-bridge",
             Feature::EnvSensors => "env-sensors",
+            Feature::Lr1110 => "lr1110",
             Feature::CompanionWifi => "companion-wifi",
         }
     }
@@ -431,12 +444,15 @@ const fn img(
         base,
         target_kib,
         shipped: !role.is_dev() && !role.is_tool(),
-        // RAK3112, RAK4631 and LR2021-carrier images are dev and test only until they have been soaked; so
+        // RAK3112, RAK4631, T1000-E and LR2021-carrier images are dev and test only until they have been soaked; so
         // are the observer images until `OBSERVER_RELEASED`, the `*-uplink` images until
         // `UPLINK_RELEASED` and the `repeater-bridge-*` images until `BRIDGE_RELEASED`.
         release: !role.is_dev()
             && !role.is_tool()
-            && !matches!(board, Board::Rak3112 | Board::Rak4631 | Board::Xiao54Lr2021)
+            && !matches!(
+                board,
+                Board::Rak3112 | Board::Rak4631 | Board::SeeedT1000e | Board::Xiao54Lr2021
+            )
             && (OBSERVER_RELEASED || !matches!(role, Role::Observer))
             && (UPLINK_RELEASED || !matches!(role, Role::RepeaterUplink | Role::RoomServerUplink))
             && (BRIDGE_RELEASED || !role.is_bridge()),
@@ -571,7 +587,8 @@ const ESP_BRIDGE_RS232_TARGET: u32 = 863;
 const ESP_BRIDGE_ESPNOW_TARGET: u32 = 868;
 
 use Board::{
-    HeltecT1, HeltecT096, Rak3112, Rak3401, Rak4631, Techo, Xiao, Xiao54, Xiao54Lr2021, XiaoEsp32s3,
+    HeltecT1, HeltecT096, Rak3112, Rak3401, Rak4631, SeeedT1000e, Techo, Xiao, Xiao54,
+    Xiao54Lr2021, XiaoEsp32s3,
 };
 use Role::{
     Bringup, Companion, Kiss, Maint, Observer, P256Selftest, Repeater, RepeaterBridgeEspnow,
@@ -587,7 +604,7 @@ const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::
 /// (as `repeater-uplink` is the `repeater` with feature `wifi`): add a [`Role`] (whose
 /// [`Role::base`] is the node role it runs, so OTA packages stay interchangeable), a `fw-esp`
 /// binary with its `[[bin]]` entry, and the row's size target.
-pub const IMAGES: [Image; 72] = [
+pub const IMAGES: [Image; 76] = [
     img(
         Xiao,
         Repeater,
@@ -815,6 +832,24 @@ pub const IMAGES: [Image; 72] = [
         360,
     ),
     img(HeltecT096, Kiss, "heltec_t096_kiss", &[], S140V6_BASE, 240),
+    // The Seeed T1000-E tracker (LR1110): built, never released (dev and test only until soaked).
+    // S140 7.3.0 like the XIAO nRF52840, so the app starts at 0x27000. Companion and repeater only.
+    img(
+        SeeedT1000e,
+        Companion,
+        "seeed_t1000e_companion",
+        &[Feature::Lr1110, Feature::Gps],
+        XIAO_BASE,
+        560,
+    ),
+    img(
+        SeeedT1000e,
+        Repeater,
+        "seeed_t1000e_repeater",
+        &[Feature::Lr1110, Feature::Gps],
+        XIAO_BASE,
+        450,
+    ),
     // Tool images: the backup and restore server, one per nRF52840 board. Warn-only size gate.
     img(
         Xiao,
@@ -828,6 +863,7 @@ pub const IMAGES: [Image; 72] = [
     img(Rak3401, Maint, "rak3401_1w_maint", &[], S140V6_BASE, 48),
     img(Rak4631, Maint, "rak4631_maint", &[], S140V6_BASE, 48),
     img(HeltecT096, Maint, "heltec_t096_maint", &[], S140V6_BASE, 48),
+    img(SeeedT1000e, Maint, "seeed_t1000e_maint", &[], XIAO_BASE, 48),
     img(
         Techo,
         Maint,
@@ -850,6 +886,7 @@ pub const IMAGES: [Image; 72] = [
     img(Rak3401, Wipe, "rak3401_1w_wipe", &[], S140V6_BASE, 48),
     img(Rak4631, Wipe, "rak4631_wipe", &[], S140V6_BASE, 48),
     img(HeltecT096, Wipe, "heltec_t096_wipe", &[], S140V6_BASE, 48),
+    img(SeeedT1000e, Wipe, "seeed_t1000e_wipe", &[], XIAO_BASE, 48),
     img(
         Techo,
         Wipe,
@@ -1090,7 +1127,7 @@ mod tests {
                 count(Chip::Nrf54l15),
                 count(Chip::Esp32s3)
             ),
-            (29, 7, 19)
+            (31, 7, 19)
         );
     }
 
@@ -1114,7 +1151,7 @@ mod tests {
     fn bases_follow_the_softdevice_layout() {
         for i in &IMAGES {
             let want = match i.board {
-                Board::Xiao => 0x27000,
+                Board::Xiao | Board::SeeedT1000e => 0x27000,
                 Board::Xiao54 | Board::Xiao54Lr2021 => 0,
                 Board::XiaoEsp32s3 | Board::Rak3112 => 0x10000,
                 _ => 0x26000,
@@ -1138,6 +1175,7 @@ mod tests {
                 Board::Rak3112 => "rak3112",
                 Board::Rak4631 => "rak4631",
                 Board::HeltecT096 => "heltec_t096",
+                Board::SeeedT1000e => "seeed_t1000e",
             };
             let want = format!("{prefix}_{}", i.role.name().replace('-', "_"));
             assert_eq!(i.bin, want);
@@ -1226,6 +1264,49 @@ mod tests {
         assert_eq!(Board::parse("t1"), Some(Board::HeltecT1));
         for near in ["t96", "t0", "heltec-t96", "heltec_t096", "T096"] {
             assert_eq!(Board::parse(near), None, "{near}");
+        }
+    }
+
+    #[test]
+    fn seeed_t1000e_rows_are_built_never_released() {
+        let want = [
+            (Role::Companion, "seeed_t1000e_companion", 560, true),
+            (Role::Repeater, "seeed_t1000e_repeater", 450, true),
+            (Role::Maint, "seeed_t1000e_maint", 48, false),
+            (Role::Wipe, "seeed_t1000e_wipe", 48, false),
+        ];
+        let rows = IMAGES
+            .iter()
+            .filter(|i| i.board == Board::SeeedT1000e)
+            .count();
+        assert_eq!(rows, want.len());
+        for (role, bin, kib, node) in want {
+            let i = find(Board::SeeedT1000e, role).unwrap();
+            assert_eq!((i.bin, i.target_kib, i.base), (bin, kib, 0x27000));
+            assert_eq!(i.chip, Chip::Nrf52840);
+            assert!(!i.release, "{bin}");
+            assert_eq!(i.shipped, node, "{bin}");
+            let feats: &[Feature] = if node {
+                &[Feature::Lr1110, Feature::Gps]
+            } else {
+                &[]
+            };
+            assert_eq!(i.features, feats, "{bin}");
+        }
+        assert_eq!(Feature::Lr1110.name(), "lr1110");
+        // The XIAO's SoftDevice (S140 7.3.0) and app base, so its legacy DFU packages.
+        assert_eq!(Board::SeeedT1000e.sd_fwid(), Some(0x0123));
+        assert_eq!(Board::SeeedT1000e.sd_fwid(), Board::Xiao.sd_fwid());
+        assert!(!Board::SeeedT1000e.requires_probe_serial());
+        assert_eq!(Board::parse("seeed-t1000e"), Some(Board::SeeedT1000e));
+        assert_eq!(Board::parse("t1000e"), Some(Board::SeeedT1000e));
+        assert_eq!(Board::parse("xiao"), Some(Board::Xiao));
+        for near in ["t1000", "seeed", "t1000-e", "seeed_t1000e", "T1000E"] {
+            assert_eq!(Board::parse(near), None, "{near}");
+        }
+        // The LR1110 driver is on the T1000-E's node images and nowhere else.
+        for i in IMAGES.iter().filter(|i| i.board != Board::SeeedT1000e) {
+            assert!(!i.features.contains(&Feature::Lr1110), "{}", i.bin);
         }
     }
 
@@ -1384,6 +1465,7 @@ mod tests {
             Board::Techo,
             Board::Rak4631,
             Board::HeltecT096,
+            Board::SeeedT1000e,
         ] {
             let i = find(b, Role::Wipe).unwrap_or_else(|| panic!("{b} has no wipe image"));
             let m = find(b, Role::Maint).unwrap();
@@ -1406,6 +1488,7 @@ mod tests {
             Board::Techo,
             Board::Rak4631,
             Board::HeltecT096,
+            Board::SeeedT1000e,
         ] {
             let i = find(b, Role::Maint).unwrap_or_else(|| panic!("{b} has no maint image"));
             assert!(!i.shipped && i.chip == Chip::Nrf52840, "{}", i.bin);
@@ -1494,6 +1577,8 @@ mod tests {
             ("rak4631", Board::Rak4631),
             ("heltec-t096", Board::HeltecT096),
             ("t096", Board::HeltecT096),
+            ("seeed-t1000e", Board::SeeedT1000e),
+            ("t1000e", Board::SeeedT1000e),
         ] {
             assert_eq!(Board::parse(s), Some(b), "{s}");
         }
@@ -1580,6 +1665,7 @@ mod tests {
             Board::Xiao54Lr2021,
             Board::Rak4631,
             Board::HeltecT096,
+            Board::SeeedT1000e,
         ] {
             assert!(find(b, Role::Observer).is_none(), "{b}");
         }
@@ -1588,7 +1674,10 @@ mod tests {
         // PRAM licence review), the RAK4631's (untested) and the bridge images (until
         // `BRIDGE_RELEASED`).
         for i in IMAGES.iter().filter(|i| i.chip != Chip::Esp32s3) {
-            if matches!(i.board, Board::Xiao54Lr2021 | Board::Rak4631) {
+            if matches!(
+                i.board,
+                Board::Xiao54Lr2021 | Board::Rak4631 | Board::SeeedT1000e
+            ) {
                 assert!(!i.release, "{}", i.bin);
             } else if i.role.is_bridge() {
                 assert_eq!(i.release, i.shipped && BRIDGE_RELEASED, "{}", i.bin);

@@ -331,10 +331,10 @@ mod tests {
     #[test]
     fn plan_all_is_the_shipped_set_in_order() {
         let steps = plan(&[], &[]).unwrap();
-        assert_eq!(steps.len(), 29 + 12 + 7 + 7 + 19);
+        assert_eq!(steps.len(), 31 + 14 + 7 + 7 + 19);
         assert_eq!(steps[0].0.bin, "xiao_nrf52840_repeater");
         assert!(
-            steps[..29]
+            steps[..31]
                 .iter()
                 .all(|(i, d)| i.chip == Chip::Nrf52840 && i.shipped && !d)
         );
@@ -348,38 +348,42 @@ mod tests {
         assert_eq!(steps[24].0.bin, "heltec_t096_companion");
         assert_eq!(steps[28].0.bin, "heltec_t096_kiss");
         assert!(steps[24..29].iter().all(|(i, _)| i.shipped && i.release));
-        // The six maint and the six wipe tool images follow the shipped nRF52840 images.
+        // The Seeed T1000-E images (built, never released) come after them.
+        assert_eq!(steps[29].0.bin, "seeed_t1000e_companion");
+        assert_eq!(steps[30].0.bin, "seeed_t1000e_repeater");
+        assert!(steps[29..31].iter().all(|(i, _)| i.shipped && !i.release));
+        // The seven maint and the seven wipe tool images follow the shipped nRF52840 images.
         assert!(
-            steps[29..35]
+            steps[31..38]
                 .iter()
                 .all(|(i, d)| i.chip == Chip::Nrf52840 && i.role == table::Role::Maint && !d)
         );
         assert!(
-            steps[35..41]
+            steps[38..45]
                 .iter()
                 .all(|(i, d)| i.chip == Chip::Nrf52840 && i.role == table::Role::Wipe && !d)
         );
         assert!(
-            steps[41..48]
+            steps[45..52]
                 .iter()
                 .all(|(i, d)| i.chip == Chip::Nrf54l15 && !d)
         );
-        assert!(steps[48..55].iter().all(|(_, d)| *d));
+        assert!(steps[52..59].iter().all(|(_, d)| *d));
         // The ESP32-S3 images come last, XIAO first.
         assert!(
-            steps[55..]
+            steps[59..]
                 .iter()
                 .all(|(i, d)| i.chip == Chip::Esp32s3 && !d)
         );
-        assert_eq!(steps[55].0.bin, "xiao_esp32s3_companion");
-        assert_eq!(steps[60].0.bin, "xiao_esp32s3_observer");
-        assert_eq!(steps[61].0.bin, "xiao_esp32s3_repeater_uplink");
-        assert_eq!(steps[62].0.bin, "xiao_esp32s3_room_server_uplink");
-        assert_eq!(steps[63].0.bin, "xiao_esp32s3_repeater_bridge_rs232");
-        assert_eq!(steps[64].0.bin, "xiao_esp32s3_repeater_bridge_espnow");
-        assert_eq!(steps[68].0.bin, "rak3112_kiss");
-        assert_eq!(steps[69].0.bin, "rak3112_observer");
-        assert_eq!(steps[73].0.bin, "rak3112_repeater_bridge_espnow");
+        assert_eq!(steps[59].0.bin, "xiao_esp32s3_companion");
+        assert_eq!(steps[64].0.bin, "xiao_esp32s3_observer");
+        assert_eq!(steps[65].0.bin, "xiao_esp32s3_repeater_uplink");
+        assert_eq!(steps[66].0.bin, "xiao_esp32s3_room_server_uplink");
+        assert_eq!(steps[67].0.bin, "xiao_esp32s3_repeater_bridge_rs232");
+        assert_eq!(steps[68].0.bin, "xiao_esp32s3_repeater_bridge_espnow");
+        assert_eq!(steps[72].0.bin, "rak3112_kiss");
+        assert_eq!(steps[73].0.bin, "rak3112_observer");
+        assert_eq!(steps[77].0.bin, "rak3112_repeater_bridge_espnow");
     }
 
     #[test]
@@ -390,10 +394,10 @@ mod tests {
             table::find(Board::Xiao54, Role::Bringup).unwrap(),
         ];
         let steps = plan(&extras, &[]).unwrap();
-        assert_eq!(steps.len(), 29 + 12 + 1 + 7 + 7 + 2 + 19);
-        assert_eq!(steps[41].0.bin, "p256_selftest");
-        assert_eq!(steps[41].0.chip, Chip::Nrf52840);
-        let tail: Vec<_> = steps[56..58].iter().map(|(i, d)| (i.bin, *d)).collect();
+        assert_eq!(steps.len(), 31 + 14 + 1 + 7 + 7 + 2 + 19);
+        assert_eq!(steps[45].0.bin, "p256_selftest");
+        assert_eq!(steps[45].0.chip, Chip::Nrf52840);
+        let tail: Vec<_> = steps[60..62].iter().map(|(i, d)| (i.bin, *d)).collect();
         assert_eq!(tail, [("bringup_nrf54", true), ("p256_selftest", true)]);
     }
 

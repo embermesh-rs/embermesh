@@ -50,9 +50,9 @@ function keyPair(seedByte) {
 }
 
 // ---- boards ----
-test("boards: the ten boards with their windows and backup files", () => {
+test("boards: the eleven boards with their windows and backup files", () => {
   const list = em.boards();
-  assert.equal(list.length, 10);
+  assert.equal(list.length, 11);
   const xiao = list.find((b) => b.name === "xiao-nrf52840");
   assert.equal(xiao.alias, "xiao");
   assert.equal(xiao.chip, "nRF52840");
@@ -88,6 +88,13 @@ test("boards: the ten boards with their windows and backup files", () => {
   assert.deepEqual(t096.data, t1.data);
   assert.equal(t096.ext, null);
   assert.deepEqual(t096.backupFiles, t1.backupFiles);
+  // The Seeed T1000-E has the XIAO nRF52840's app base (0x27000) and no external flash.
+  const t1000e = list.find((b) => b.name === "seeed-t1000e");
+  assert.equal(t1000e.alias, "t1000e");
+  assert.equal(t1000e.chip, "nRF52840");
+  assert.deepEqual(t1000e.app, xiao.app);
+  assert.equal(t1000e.ext, null);
+  assert.equal(t1000e.backupFiles.some((f) => f.name === "ext.bin"), false);
   const s3 = list.find((b) => b.name === "xiao-esp32s3");
   assert.equal(s3.chip, "ESP32-S3");
   assert.equal(s3.backupFiles.find((f) => f.name === "full.bin").space, "esp-flash");

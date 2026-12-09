@@ -825,6 +825,7 @@ mod tests {
                 "rak3401_1w_WIPE-identity-and-contacts.uf2",
                 "rak4631_WIPE-identity-and-contacts.uf2",
                 "heltec_t096_WIPE-identity-and-contacts.uf2",
+                "seeed_t1000e_WIPE-identity-and-contacts.uf2",
                 "lilygo_techo_WIPE-identity-and-contacts.uf2",
             ]
         );
@@ -899,6 +900,27 @@ mod tests {
         assert_eq!(
             feats(Board::Rak3401, Role::Companion, false, true),
             "nrf52840,verbose-logs,stack-logs"
+        );
+    }
+
+    #[test]
+    fn seeed_t1000e_images_carry_the_lr1110_driver_and_gps() {
+        assert_eq!(
+            feats(Board::SeeedT1000e, Role::Companion, false, false),
+            "nrf52840,lr1110,gps,quiet-logs"
+        );
+        assert_eq!(
+            feats(Board::SeeedT1000e, Role::Repeater, false, false),
+            "nrf52840,lr1110,gps,stack-logs,info-logs"
+        );
+        // The tool images take no extra feature.
+        assert_eq!(
+            feats(Board::SeeedT1000e, Role::Maint, false, false),
+            "nrf52840,quiet-logs"
+        );
+        assert_eq!(
+            feats(Board::SeeedT1000e, Role::Wipe, false, false),
+            "nrf52840,quiet-logs"
         );
     }
 

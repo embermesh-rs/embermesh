@@ -118,6 +118,14 @@ pub const RAK_FILES: &[FileSpec] = T1_FILES;
 pub const RAK4631_FILES: &[FileSpec] = RAK_FILES;
 /// Files of the Heltec Mesh Node T096: the T1's (S140 v6 base 0x26000, no external flash).
 pub const T096_FILES: &[FileSpec] = T1_FILES;
+/// Files of the Seeed T1000-E: the XIAO nRF52840's flash map (S140 7.3.0, app base 0x27000) without
+/// its external flash.
+pub const T1000E_FILES: &[FileSpec] = &[
+    spec("lfs.bin", Space::Flash, LFS52, LFS52_LEN),
+    spec("bond.bin", Space::Flash, BOND52, BOND52_LEN),
+    spec("app.bin", Space::Flash, 0x27000, BOND52 - 0x27000),
+    stock("stock.uf2"),
+];
 /// Files of the LilyGo T-Echo.
 pub const TECHO_FILES: &[FileSpec] = &[
     spec("lfs.bin", Space::Flash, LFS52, LFS52_LEN),
@@ -141,7 +149,7 @@ pub const RAK3112_FILES: &[FileSpec] = &[
 ];
 
 /// Every board, in the order of `xtask`'s `Board::ALL`.
-pub static LAYOUTS: [Layout; 10] = [
+pub static LAYOUTS: [Layout; 11] = [
     Layout {
         board: "xiao-nrf52840",
         chip: NRF52840,
@@ -192,6 +200,11 @@ pub static LAYOUTS: [Layout; 10] = [
         chip: NRF52840,
         files: T096_FILES,
     },
+    Layout {
+        board: "seeed-t1000e",
+        chip: NRF52840,
+        files: T1000E_FILES,
+    },
 ];
 
 /// The layout of the board called `name`, if there is one.
@@ -230,6 +243,18 @@ mod tests {
             layout("heltec-t1").unwrap().files
         );
         assert!(layout("t096").is_none());
+        // The T1000-E has the XIAO nRF52840's app window, without its external flash; its alias
+        // is not a layout name.
+        assert_eq!(app_window("seeed-t1000e"), app_window("xiao-nrf52840"));
+        assert_eq!(app_window("seeed-t1000e").unwrap().addr, 0x27000);
+        let t1000e = layout("seeed-t1000e").unwrap();
+        assert_eq!(t1000e.chip, NRF52840);
+        assert!(t1000e.file("ext.bin").is_none());
+        assert_eq!(
+            t1000e.file("bond.bin"),
+            layout("xiao-nrf52840").unwrap().file("bond.bin")
+        );
+        assert!(layout("t1000e").is_none());
     }
 
     #[test]
