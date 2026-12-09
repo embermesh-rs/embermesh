@@ -527,7 +527,8 @@ em-app = { path = "../em-app", features = ["ble"] }
 em-maint = { path = "../em-maint" }
 em-sensors = { path = "../em-sensors", optional = true }
 em-radio = { path = "../em-radio" }
-embermesh = { path = "../embermesh" }
+# The split contacts layout: the T1, T096 and RAK3401 keep contacts on the 128 KB internal volume.
+embermesh = { path = "../embermesh", features = ["contacts-split"] }
 meshcore = { package = "ember-meshcore", path = "../../ember-meshcore/meshcore", default-features = false }
 cortex-m = "0.7.7"
 # set-vtor: point VTOR at our own vector table so interrupts do not go through the resident

@@ -223,6 +223,14 @@ const _: () = assert!(CONTACTS_CHUNK_SLOTS * CONTACT_RECORD_SIZE <= 4096);
 const _: () = assert!(CONTACT_FILES <= 64);
 const _: () = assert!(CONTACTS_HEAD_SLOTS <= u16::MAX as usize);
 
+/// Whether this build has the split contacts layout (feature `contacts-split`, and every unit
+/// test of this crate). Without it the split and migration code is compiled out and contacts
+/// stay in one `/contacts3`, as before the split layout existed: a callback of
+/// [`CompanionStore::load_contacts`] never sees a key twice, and
+/// [`ContactsLayout`] stays empty.
+pub const CONTACTS_SPLIT: bool = cfg!(any(test, feature = "contacts-split"));
+
+#[cfg(any(test, feature = "contacts-split"))]
 /// Records the migration copies per read (a stack buffer).
 const MIGRATE_BATCH: usize = 4;
 
@@ -238,6 +246,7 @@ pub fn contacts_chunk_path(j: u8) -> heapless::String<16> {
     s
 }
 
+#[cfg(any(test, feature = "contacts-split"))]
 /// Records contacts file `f` holds at most in the split layout.
 const fn contact_file_capacity(f: usize) -> usize {
     if f == 0 {
@@ -247,6 +256,7 @@ const fn contact_file_capacity(f: usize) -> usize {
     }
 }
 
+#[cfg(any(test, feature = "contacts-split"))]
 /// Bit of file `f` in a set of contacts files.
 const fn file_bit(f: usize) -> u64 {
     1 << f
@@ -357,9 +367,13 @@ impl ContactsLayout {
     /// Whether a save of the same contacts would pack the files tighter than they are (a
     /// migration to finish, or an overflow file numbered above the last one the records
     /// need): a role saves once after boot then, so files left by a power cut, a migration or
-    /// a downgrade do not accumulate.
+    /// a downgrade do not accumulate. Never without the split layout (feature
+    /// `contacts-split`): contacts are in one file there.
     #[must_use]
     pub fn needs_compaction(&self) -> bool {
+        if !CONTACTS_SPLIT {
+            return false;
+        }
         let total: usize = self.records.iter().map(|&n| usize::from(n)).sum();
         let needed = total
             .saturating_sub(CONTACTS_HEAD_SLOTS)
@@ -373,6 +387,7 @@ impl ContactsLayout {
     }
 
     /// Lowers [`Self::keep_from`] to `f`.
+    #[cfg(any(test, feature = "contacts-split"))]
     fn keep(&mut self, f: usize) {
         // `f < CONTACT_FILES <= 64` fits a byte.
         let f = f as u8;
@@ -415,8 +430,14 @@ pub fn contacts_peak_blocks(real: usize, block_size: u32) -> u32 {
 /// The count is of table slots packed from 0: a transient contact (never saved) takes a slot
 /// too and pushes the saved ones behind it into later files, so a caller subtracts the
 /// transient slots it holds from the result.
+///
+/// Without the split layout (feature `contacts-split`) every contact is in `/contacts3`: see
+/// [`max_saveable_contacts_one_file`].
 #[must_use]
 pub fn max_saveable_contacts(free: u32, block_size: u32, layout: &ContactsLayout) -> usize {
+    if !CONTACTS_SPLIT {
+        return max_saveable_contacts_one_file(free, block_size);
+    }
     let fits = |n: usize| {
         let (mut grow, mut big) = (0u32, 0u32);
         for (f, &records) in layout.records.iter().enumerate() {
@@ -443,13 +464,26 @@ pub fn max_saveable_contacts(free: u32, block_size: u32, layout: &ContactsLayout
     lo
 }
 
+/// The most contacts one `/contacts3` file can hold and still be rewritten on a volume with
+/// `free` blocks of `block_size` bytes: the new file's blocks plus [`LFS_SPARE_BLOCKS`] must be
+/// free while the old file is held (littlefs copy-on-write), so `blocks(n * 152) + 1 <= free`.
+/// A block holds `block_size - LFS_CTZ_POINTER_ALLOWANCE` bytes of file data.
+#[must_use]
+pub fn max_saveable_contacts_one_file(free: u32, block_size: u32) -> usize {
+    let payload = (block_size as usize).saturating_sub(LFS_CTZ_POINTER_ALLOWANCE);
+    (free.saturating_sub(LFS_SPARE_BLOCKS) as usize).saturating_mul(payload) / CONTACT_RECORD_SIZE
+}
+
+#[cfg(any(test, feature = "contacts-split"))]
 /// CRC-32 (IEEE 802.3, reflected, as zlib), four bits at a time from a 16-entry table.
 #[derive(Clone, Copy)]
 struct Crc32(u32);
 
+#[cfg(any(test, feature = "contacts-split"))]
 /// The CRC-32 of no bytes.
 const EMPTY_CRC: u32 = 0;
 
+#[cfg(any(test, feature = "contacts-split"))]
 impl Crc32 {
     const TABLE: [u32; 16] = {
         let mut t = [0u32; 16];
@@ -818,6 +852,7 @@ async fn read_at<S: Storage>(
     Ok(got)
 }
 
+#[cfg(any(test, feature = "contacts-split"))]
 /// Removes `path`; a file that is not there is not an error.
 async fn remove_if_present<S: Storage>(s: &mut S, path: &str) -> Result<(), StoreError> {
     match s.remove(path).await {
@@ -826,6 +861,7 @@ async fn remove_if_present<S: Storage>(s: &mut S, path: &str) -> Result<(), Stor
     }
 }
 
+#[cfg(any(test, feature = "contacts-split"))]
 /// Byte offset of record `k` of a contacts file.
 fn file_offset(k: usize) -> Result<u32, StoreError> {
     k.checked_mul(CONTACT_RECORD_SIZE)
@@ -833,6 +869,7 @@ fn file_offset(k: usize) -> Result<u32, StoreError> {
         .ok_or(StoreError::Corrupt)
 }
 
+#[cfg(any(test, feature = "contacts-split"))]
 /// A migration in progress, as [`paths::CONTACTS_MIG`] records it (11 bytes, inline in the
 /// directory entry): the file being split, its record count when the move began, and the
 /// overflow files its extra records go to, one piece of [`CONTACTS_CHUNK_SLOTS`] each in
@@ -844,15 +881,18 @@ struct MigMarker {
     targets: u64,
 }
 
+#[cfg(any(test, feature = "contacts-split"))]
 /// Bytes of a [`MigMarker`] on flash: file, record count (LE), target set (LE).
 const MARKER_LEN: usize = 11;
 
+#[cfg(any(test, feature = "contacts-split"))]
 /// The overflow files a split of file `f` may write: numbers above `f`.
 const fn targets_allowed(f: usize) -> u64 {
     let all = (1u64 << CONTACT_FILES) - 2; // overflow files 1..=MAX_CONTACT_CHUNKS
     all & !((2u64 << f) - 1)
 }
 
+#[cfg(any(test, feature = "contacts-split"))]
 impl MigMarker {
     fn to_bytes(self) -> [u8; MARKER_LEN] {
         let mut b = [0u8; MARKER_LEN];
@@ -907,6 +947,7 @@ impl MigMarker {
     }
 }
 
+#[cfg(any(test, feature = "contacts-split"))]
 /// What [`paths::CONTACTS_MIG`] holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Marker {
@@ -916,6 +957,7 @@ enum Marker {
     Present(Option<MigMarker>),
 }
 
+#[cfg(any(test, feature = "contacts-split"))]
 async fn read_contacts_marker<S: Storage>(s: &mut S) -> Result<Marker, StoreError> {
     let mut b = [0u8; MARKER_LEN + 1];
     match read_file(s, paths::CONTACTS_MIG, &mut b).await {
@@ -931,11 +973,13 @@ async fn read_contacts_marker<S: Storage>(s: &mut S) -> Result<Marker, StoreErro
     }
 }
 
+#[cfg(any(test, feature = "contacts-split"))]
 /// The length of every contacts file (`None`: no such file).
 struct ContactFiles {
     len: [Option<u32>; CONTACT_FILES],
 }
 
+#[cfg(any(test, feature = "contacts-split"))]
 impl ContactFiles {
     async fn scan<S: Storage>(s: &mut S) -> Result<Self, StoreError> {
         let mut len = [None; CONTACT_FILES];
@@ -961,6 +1005,7 @@ impl ContactFiles {
     }
 }
 
+#[cfg(any(test, feature = "contacts-split"))]
 /// How the records of oversized files (more records than their slots) are, or will be, split
 /// into free overflow files, in the order a migration does it: the one in progress first,
 /// then the others by file number, each taking the lowest free numbers above it.
@@ -973,6 +1018,7 @@ struct SplitPlan {
     blocked: u64,
 }
 
+#[cfg(any(test, feature = "contacts-split"))]
 impl SplitPlan {
     fn new(files: &ContactFiles, active: Option<MigMarker>) -> Self {
         let mut p = Self {
@@ -1037,6 +1083,7 @@ impl SplitPlan {
     }
 }
 
+#[cfg(any(test, feature = "contacts-split"))]
 /// Whether marker `m` describes the volume as an interrupted split left it, so resuming it
 /// overwrites nothing but its own copies. A split moves the last piece first and truncates
 /// the source below each piece once it is copied, so at any stop: every piece past the
@@ -1106,6 +1153,7 @@ async fn marker_fits<S: Storage>(
     Ok(true)
 }
 
+#[cfg(any(test, feature = "contacts-split"))]
 /// The marker of a split to resume, if one is there and fits the volume.
 async fn active_split<S: Storage>(
     s: &mut S,
@@ -1119,6 +1167,7 @@ async fn active_split<S: Storage>(
     Ok((marker, active))
 }
 
+#[cfg(any(test, feature = "contacts-split"))]
 /// Where [`stream_contacts`] delivers records.
 struct Sink<'a, F: FnMut(ContactRecord) -> bool> {
     on_contact: &'a mut F,
@@ -1127,6 +1176,7 @@ struct Sink<'a, F: FnMut(ContactRecord) -> bool> {
     undelivered: Option<usize>,
 }
 
+#[cfg(any(test, feature = "contacts-split"))]
 /// Per-file CRC state while loading: the CRC so far and the next record expected, so a file
 /// read in several ranges gets a CRC only if they were contiguous and in order.
 #[derive(Clone, Copy)]
@@ -1136,6 +1186,7 @@ struct FileCrc {
     ok: bool,
 }
 
+#[cfg(any(test, feature = "contacts-split"))]
 /// Reads whole records `from..to` of contacts file `f` into its CRC and, with `deliver`, into
 /// `sink`. Stops early at the end of the file. A record the sink does not take is counted
 /// against file `home`: where it will be when a save writes (its source, or the target of a
@@ -1177,6 +1228,7 @@ async fn stream_contacts<S: Storage, F: FnMut(ContactRecord) -> bool>(
     Ok(())
 }
 
+#[cfg(any(test, feature = "contacts-split"))]
 /// CRC-32 and number of the records to save in slots `lo..hi` of `next`, and whether `next`
 /// ended there.
 fn scan_contacts(
@@ -1581,7 +1633,8 @@ impl<S: Storage> CompanionStore<S> {
     /// rounds without a single contacts save in between.
     ///
     /// On a volume that holds two copies ([`Storage::atomic_replace_preferred`]) the head
-    /// keeps every record and nothing moves; a stale marker is removed.
+    /// keeps every record and nothing moves; a stale marker is removed. Without the split
+    /// layout ([`CONTACTS_SPLIT`] false) nothing is done.
     ///
     /// # Errors
     ///
@@ -1595,6 +1648,16 @@ impl<S: Storage> CompanionStore<S> {
         r
     }
 
+    /// Without the split layout no file is ever split.
+    #[cfg(not(any(test, feature = "contacts-split")))]
+    async fn migrate_contacts_inner(
+        &mut self,
+        _layout: &mut ContactsLayout,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "contacts-split"))]
     async fn migrate_contacts_inner(
         &mut self,
         layout: &mut ContactsLayout,
@@ -1686,6 +1749,7 @@ impl<S: Storage> CompanionStore<S> {
     /// # Errors
     ///
     /// A device error while reading; `layout` is then only partly filled.
+    #[cfg(any(test, feature = "contacts-split"))]
     pub async fn load_contacts(
         &mut self,
         layout: &mut ContactsLayout,
@@ -1793,6 +1857,7 @@ impl<S: Storage> CompanionStore<S> {
     /// The first storage error; the save stops there and the files already written stay.
     /// [`StoreError::NoSpace`] without writing anything if a record lies beyond
     /// [`MAX_CONTACT_SLOTS`] on a volume without atomic replace.
+    #[cfg(any(test, feature = "contacts-split"))]
     pub async fn save_contacts(
         &mut self,
         layout: &mut ContactsLayout,
@@ -1871,6 +1936,7 @@ impl<S: Storage> CompanionStore<S> {
     }
 
     /// [`save_contacts`](Self::save_contacts) on a volume that holds two copies.
+    #[cfg(any(test, feature = "contacts-split"))]
     async fn save_contacts_atomic(
         &mut self,
         layout: &mut ContactsLayout,
@@ -1929,6 +1995,108 @@ impl<S: Storage> CompanionStore<S> {
         }
         layout.migration_pending = false;
         Ok(count)
+    }
+
+    /// Offers the contacts in `/contacts3` to `on_contact`, in order, until it returns false
+    /// or the file ends: a build without the split layout ([`CONTACTS_SPLIT`] false), where
+    /// contacts are in that one file. `layout` is reset and stays empty. A partial trailing
+    /// record is ignored and reported; a missing file is an empty list.
+    ///
+    /// # Errors
+    ///
+    /// A device error while reading.
+    #[cfg(not(any(test, feature = "contacts-split")))]
+    pub async fn load_contacts(
+        &mut self,
+        layout: &mut ContactsLayout,
+        on_contact: impl FnMut(ContactRecord) -> bool,
+    ) -> Result<ListLoad, StoreError> {
+        *layout = ContactsLayout::default();
+        self.load_contacts_head(on_contact).await
+    }
+
+    /// Saves the contacts `next(0)`, `next(1)`, ... (table slots, until it returns `None`)
+    /// into `/contacts3` alone (`saveContacts`): a build without the split layout
+    /// ([`CONTACTS_SPLIT`] false). Records of type `ADV_TYPE_NONE` are skipped. Returns the
+    /// number of records saved. `layout` is not used.
+    ///
+    /// # Errors
+    ///
+    /// The storage error.
+    #[cfg(not(any(test, feature = "contacts-split")))]
+    pub async fn save_contacts(
+        &mut self,
+        layout: &mut ContactsLayout,
+        next: impl FnMut(u32) -> Option<ContactRecord>,
+    ) -> Result<u32, StoreError> {
+        layout.unsaved = false;
+        self.save_contacts_head(next).await
+    }
+
+    /// [`load_contacts`](Self::load_contacts) in a build without the split layout: streams
+    /// `/contacts3` alone until `on_contact` refuses a contact or the file ends; `layout`
+    /// stays empty. Overflow files are not read: only the split layout writes them, and no
+    /// tool moves a volume between boards (a backup is restored onto its own board).
+    #[cfg(any(test, not(feature = "contacts-split")))]
+    async fn load_contacts_head(
+        &mut self,
+        mut on_contact: impl FnMut(ContactRecord) -> bool,
+    ) -> Result<ListLoad, StoreError> {
+        let mut out = ListLoad::default();
+        let mut rec = [0u8; CONTACT_RECORD_SIZE];
+        let mut off = 0u32;
+        loop {
+            let n = match read_at(&mut self.storage, paths::CONTACTS, off, &mut rec).await {
+                Ok(n) => n,
+                Err(StoreError::NotFound) => return Ok(out),
+                Err(e) => return Err(e),
+            };
+            if n == 0 {
+                return Ok(out);
+            }
+            if n != CONTACT_RECORD_SIZE {
+                out.truncated = true;
+                return Ok(out);
+            }
+            if !on_contact(ContactRecord::from_bytes(&rec)) {
+                return Ok(out);
+            }
+            out.count += 1;
+            off = off
+                .checked_add(CONTACT_RECORD_SIZE as u32)
+                .ok_or(StoreError::Corrupt)?;
+        }
+    }
+
+    /// [`save_contacts`](Self::save_contacts) in a build without the split layout: rewrites
+    /// `/contacts3` with every contact, replaced atomically where the volume holds two copies
+    /// and in place elsewhere (as ZephCore).
+    #[cfg(any(test, not(feature = "contacts-split")))]
+    async fn save_contacts_head(
+        &mut self,
+        mut next: impl FnMut(u32) -> Option<ContactRecord>,
+    ) -> Result<u32, StoreError> {
+        let mut idx = 0u32;
+        let mut written = 0u32;
+        let mut src = RecordSource::new(|| {
+            loop {
+                let c = next(idx)?;
+                idx += 1;
+                if c.kind != ADV_TYPE_NONE {
+                    written += 1;
+                    return Some(c.to_bytes());
+                }
+            }
+        });
+        if self.storage.atomic_replace_preferred(paths::CONTACTS) {
+            self.storage.write_atomic(paths::CONTACTS, &mut src).await?;
+        } else {
+            self.storage
+                .write_in_place(paths::CONTACTS, &mut src)
+                .await?;
+        }
+        drop(src);
+        Ok(written)
     }
 
     /// Streams `channels2` to `on_channel(index, record)` until it returns false or the file
@@ -3131,6 +3299,96 @@ mod tests {
             })),
             Err(StoreError::Io)
         );
+    }
+
+    // ---- contacts in one file (builds without `contacts-split`) -------------------------------
+
+    #[test]
+    fn head_only_save_writes_one_file_in_place_or_atomically() {
+        let mut s = companion();
+        s.storage().put(paths::CONTACTS, &[9; 3 * 152]).unwrap();
+        s.storage().put(&contacts_chunk_path(1), &[8; 152]).unwrap();
+        // In place where the volume cannot hold two copies (the in-place fault applies).
+        s.storage().fail_in_place_after = Some(10);
+        assert_eq!(
+            block_on(s.save_contacts_head(|i| (i < 4).then(|| contact(1)))),
+            Err(StoreError::Io)
+        );
+        let five = |i: u32| {
+            (i < 5).then(|| {
+                let mut c = contact(u8::try_from(i).unwrap() + 1);
+                if i == 2 {
+                    c.kind = ADV_TYPE_NONE; // transient: not saved
+                }
+                c
+            })
+        };
+        assert_eq!(block_on(s.save_contacts_head(five)), Ok(4));
+        let head = s.storage().get(paths::CONTACTS).unwrap().to_vec();
+        assert_eq!(head.len(), 4 * 152);
+        assert_eq!(&head[2 * 152..3 * 152], &contact(4).to_bytes()[..]);
+        // Overflow files are never touched.
+        assert_eq!(
+            s.storage().get(&contacts_chunk_path(1)),
+            Some(&[8; 152][..])
+        );
+        // Atomically where it prefers that: a failed replace keeps the old file whole.
+        s.storage().atomic_preferred = Some(paths::CONTACTS);
+        s.storage().fail_writes = 1;
+        assert_eq!(
+            block_on(s.save_contacts_head(|i| (i < 1).then(|| contact(7)))),
+            Err(StoreError::Io)
+        );
+        assert_eq!(s.storage().get(paths::CONTACTS), Some(&head[..]));
+        s.storage().fail_in_place_after = Some(0);
+        assert_eq!(block_on(s.save_contacts_head(|_| None)), Ok(0));
+        assert_eq!(s.storage().get(paths::CONTACTS), Some(&[][..]));
+    }
+
+    #[test]
+    fn head_only_load_streams_contacts3_alone() {
+        let mut s = companion();
+        // No file: an empty list.
+        assert_eq!(
+            block_on(s.load_contacts_head(|_| true)),
+            Ok(ListLoad::default())
+        );
+        let mut file: Vec<u8> = (1..=3).flat_map(|n| contact(n).to_bytes()).collect();
+        file.extend_from_slice(&[0; 10]); // a partial trailing record
+        s.storage().put(paths::CONTACTS, &file).unwrap();
+        s.storage()
+            .put(&contacts_chunk_path(1), &contact(9).to_bytes())
+            .unwrap();
+        let mut keys = Vec::new();
+        let out = block_on(s.load_contacts_head(|c| {
+            keys.push(c.pub_key[0]);
+            true
+        }))
+        .unwrap();
+        assert_eq!((out.count, out.truncated), (3, true));
+        assert_eq!(keys, [1, 2, 3]);
+        // A refused contact stops the load.
+        let out = block_on(s.load_contacts_head(|c| c.pub_key[0] < 2)).unwrap();
+        assert_eq!((out.count, out.truncated), (1, false));
+        // A device error is passed on.
+        s.storage().fail_reads = true;
+        assert_eq!(
+            block_on(s.load_contacts_head(|_| true)),
+            Err(StoreError::Io)
+        );
+    }
+
+    #[test]
+    fn one_file_room_counts_a_second_copy_of_the_whole_file() {
+        assert_eq!(max_saveable_contacts_one_file(0, 4096), 0);
+        assert_eq!(max_saveable_contacts_one_file(1, 4096), 0);
+        // One data block beside the spare: 4072 bytes, 26 records.
+        assert_eq!(max_saveable_contacts_one_file(2, 4096), 26);
+        // 15 free blocks: 14 data blocks, 375 records (a 350-contact file fits).
+        assert_eq!(max_saveable_contacts_one_file(15, 4096), 375);
+        // Blocks no bigger than the pointer allowance hold nothing; huge counts do not overflow.
+        assert_eq!(max_saveable_contacts_one_file(100, 24), 0);
+        assert!(max_saveable_contacts_one_file(u32::MAX, u32::MAX) > 0);
     }
 
     #[test]

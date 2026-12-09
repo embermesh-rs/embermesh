@@ -78,8 +78,9 @@ littlefs2-sys = { version = "=0.4.1", features = ["tinyrlibc"] }
 [dev-dependencies]
 # Host tests: a std critical section for embassy-sync and a mock time driver.
 critical-section = { version = "1.2", features = ["std"] }
-# Test doubles and the in-memory storage for the mesh loop tests.
-embermesh = { path = "../embermesh", features = ["testkit", "ram"] }
+# Test doubles and the in-memory storage for the mesh loop tests; the split contacts layout for
+# the littlefs contacts tests.
+embermesh = { path = "../embermesh", features = ["testkit", "ram", "contacts-split"] }
 embassy-time = { version = "0.5.1", features = ["mock-driver", "generic-queue-8"] }
 # The vendored trouble-host needs a P-256 backend with `security`; the firmware picks its own
 # (fw-nrf the Cortex-M4 assembly, fw-esp RustCrypto), host builds take RustCrypto.
