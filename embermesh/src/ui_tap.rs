@@ -387,6 +387,46 @@ pub enum UiReply {
     Refused(UiRefusal),
 }
 
+/// A settings change from the on-screen UI, which the user confirmed there. The role applies it
+/// exactly as its CLI applies the same command, through the same code: `set name`, `set radio`,
+/// `set tx` and `reboot` (the same checks, the same saving, the same restart rule).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiSetting<'a> {
+    /// `set name <name>` (printable text; a control byte is refused before the CLI).
+    Name(&'a [u8]),
+    /// `set radio <MHz>,<kHz>,<sf>,<cr>`.
+    Radio {
+        /// Frequency, kHz.
+        freq_khz: u32,
+        /// Bandwidth, Hz.
+        bw_hz: u32,
+        /// Spreading factor.
+        sf: u8,
+        /// Coding rate (5..=8).
+        cr: u8,
+    },
+    /// `set tx <dBm>`.
+    TxPower(i8),
+    /// `reboot`.
+    Restart,
+}
+
+/// What a [`UiSetting`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiSettingReply {
+    /// Saved and in effect.
+    Saved,
+    /// Saved; in effect after a restart (the companion applies `set radio` and `set tx` at the
+    /// next boot).
+    RestartNeeded,
+    /// The node restarts.
+    Restarting,
+    /// The CLI refused it (the value is not valid); nothing changed.
+    Refused,
+    /// This role has no settings for the screen.
+    Unsupported,
+}
+
 /// Node facts for the UI's status page, filled by [`UiRole::ui_facts`]. `Debug` hides the PIN.
 #[derive(Clone, Default, PartialEq)]
 pub struct NodeFacts {
@@ -412,6 +452,12 @@ pub struct NodeFacts {
     pub contacts: u16,
     /// The wall clock was set (it is past the firmware build time).
     pub clock_valid: bool,
+    /// The role takes [`UiRole::ui_setting`] (false: the screen's settings stay read-only).
+    pub settings: bool,
+    /// The lowest TX power `set tx` takes, dBm.
+    pub tx_min_dbm: i8,
+    /// The highest TX power `set tx` takes on this board, dBm.
+    pub tx_max_dbm: i8,
     /// The role's UI snapshot (recent contacts, counters). `tx_off` is left to the platform.
     pub snap: UiSnap,
 }
@@ -433,6 +479,9 @@ impl core::fmt::Debug for NodeFacts {
             .field("ble_disabled", &self.ble_disabled)
             .field("contacts", &self.contacts)
             .field("clock_valid", &self.clock_valid)
+            .field("settings", &self.settings)
+            .field("tx_min_dbm", &self.tx_min_dbm)
+            .field("tx_max_dbm", &self.tx_max_dbm)
             .finish_non_exhaustive()
     }
 }
@@ -451,6 +500,15 @@ pub trait UiRole {
     /// [`UiRefusal::TxOff`] while the transmit gate is closed. Queued packets go out on the
     /// role's next step.
     fn ui_command(&mut self, cmd: &UiCommand<'_>, sys: &mut Sys<'_>) -> UiReply;
+
+    /// Applies a settings change the user confirmed on the screen, as the role's CLI would.
+    /// What it saves is written at the role's next step (the platform wakes it); a restart goes
+    /// through the role's next step too, like the CLI's. The default (a role without settings
+    /// for the screen) refuses with [`UiSettingReply::Unsupported`].
+    fn ui_setting(&mut self, setting: &UiSetting<'_>, sys: &mut Sys<'_>) -> UiSettingReply {
+        let _ = (setting, sys);
+        UiSettingReply::Unsupported
+    }
 
     /// A counter that moves whenever the contact or channel table may have changed.
     fn ui_tables_gen(&self) -> u32;

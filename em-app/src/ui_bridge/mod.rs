@@ -15,6 +15,11 @@
 //! reported (type, sender, hops, SNR, RSSI, time; never a payload), newest first, with the
 //! sender resolved to a contact name, else a hex key prefix or hash, at drain time.
 //!
+//! Settings changes from the screen (name, radio preset, TX power, restart) wait in a single slot
+//! until the next exchange hands them to the role ([`UiRole::ui_setting`], which runs them as its
+//! CLI would); the result comes back to the UI as a [`NodeEvent::Settings`]. The status names the
+//! radio preset when the settings match one of em-ui's presets.
+//!
 //! The state lives behind a critical-section mutex (the mesh task and the UI task may run on
 //! different executors, and the radio's interrupt executor must not wait long), so every lock is
 //! short and bounded:
@@ -50,16 +55,16 @@ use core::cell::RefCell;
 
 use em_ui::model::{
     AdvertKind, Battery, BleInfo, ChannelKind, ChannelSummary, ContactKind, ContactSummary, ConvId,
-    ConvKind, ConvSummary, Delivery, Heard, Message, MsgId, Name, NodeEvent, NodeStatus,
-    PacketInfo, PacketKind, PathInfo, RadioInfo, RadioState, Revisions, SendError, TEXT_MAX,
-    UiNode,
+    ConvKind, ConvSummary, Delivery, GpsStatus, Heard, Message, MsgId, Name, NodeEvent, NodeStatus,
+    PacketInfo, PacketKind, PathInfo, RadioInfo, RadioParams, RadioState, Revisions, SendError,
+    SettingsCommand, SettingsError, SettingsLimits, SettingsOutcome, TEXT_MAX, UiNode,
 };
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embermesh::role::{MeshEvent, Sys};
 use embermesh::ui_tap::{
     NodeFacts, TapFrom, TapMsg, TapPacket, TapPktFrom, TapSink, UiCommand, UiRefusal, UiReply,
-    UiRole,
+    UiRole, UiSetting, UiSettingReply,
 };
 use meshcore::chat::MAX_TEXT_LEN;
 use meshcore::txt::{TXT_TYPE_PLAIN, TXT_TYPE_SIGNED_PLAIN};
@@ -101,6 +106,8 @@ pub struct PlatformFacts {
     pub build: &'static str,
     /// Battery reading, when the board has one.
     pub battery: Option<Battery>,
+    /// The GPS receiver, when the board has one ([`gps_status`]).
+    pub gps: Option<GpsStatus>,
     /// Bluetooth state. A `None` PIN is filled from the node's stored PIN when one is set.
     pub ble: BleInfo,
     /// The radio state; `None`: derived from the transmit gate (open: `Ok`, closed: `TxOff`).
@@ -186,6 +193,10 @@ struct State {
     /// Journal records for the card (feature `sd`).
     #[cfg(any(test, feature = "sd"))]
     journal: sd::Journal,
+    /// What the screen may edit, from the role's facts (`None`: nothing, or not read yet).
+    limits: Option<SettingsLimits>,
+    /// A settings change waiting for the next exchange (one at a time).
+    setting: Option<SettingsCommand>,
 }
 
 fn bump(r: &mut u32) {
@@ -220,6 +231,8 @@ impl State {
             pkt_newest: 0,
             #[cfg(any(test, feature = "sd"))]
             journal: sd::Journal::try_new()?,
+            limits: None,
+            setting: None,
         })
     }
 
@@ -582,6 +595,21 @@ fn refusal(r: UiRefusal) -> SendError {
     }
 }
 
+/// The receiver as the screen shows it, from `available` (a module answered, or was not
+/// switched on yet: [`GpsLink::available`](embermesh::gps::GpsLink::available)) and the GPS
+/// snapshot. The position is only there after a real fix (a receiver reports 0, 0 before one).
+pub fn gps_status(available: bool, s: &embermesh::gps::GpsState) -> GpsStatus {
+    let known = s.lat_e6 != 0 || s.lon_e6 != 0;
+    GpsStatus {
+        found: available,
+        on: available && s.on,
+        fix: s.fix,
+        sats: s.sats,
+        position_e6: known.then_some((s.lat_e6, s.lon_e6)),
+        alt_m: known.then_some(s.alt_cm / 100),
+    }
+}
+
 /// The status a UI sees before the first exchange.
 fn empty_status() -> NodeStatus {
     NodeStatus {
@@ -592,6 +620,7 @@ fn empty_status() -> NodeStatus {
         uptime_s: 0,
         clock: None,
         battery: None,
+        gps: None,
         radio: RadioInfo {
             state: RadioState::Starting,
             freq_khz: 0,
@@ -644,6 +673,7 @@ fn build_status(
         uptime_s,
         clock: nf.clock_valid.then_some(rtc_now),
         battery: pf.battery,
+        gps: pf.gps,
         radio: RadioInfo {
             state: pf.radio_state.unwrap_or(derived),
             freq_khz: nf.freq_khz,
@@ -651,7 +681,12 @@ fn build_status(
             sf: nf.sf,
             cr: nf.cr,
             tx_dbm: nf.tx_dbm,
-            preset: None,
+            preset: em_ui::presets::label(&RadioParams {
+                freq_khz: nf.freq_khz,
+                bw_hz: nf.bw_hz,
+                sf: nf.sf,
+                cr: nf.cr,
+            }),
         },
         last_heard,
         ble,
@@ -815,8 +850,18 @@ impl UiBridge {
             self.with(|s| s.apply(p, r, now));
             ran = true;
         }
+        if let Some(cmd) = self.with(|s| s.setting.take()).flatten() {
+            let r = run_setting(role, sys, &cmd);
+            self.with(|s| {
+                s.event(NodeEvent::Settings(r));
+                // Show the new value at once, not at the next periodic refresh.
+                s.last_status_ms = None;
+            });
+            ran = true;
+        }
         if ran {
-            // The packets are queued in the role; its next step sends them.
+            // The packets are queued in the role (and a setting's save or restart waits there);
+            // its next step does them.
             self.mesh.raise(MeshEvent::TIMER);
         }
 
@@ -833,6 +878,14 @@ impl UiBridge {
             let tx_open = sys.radio.tx_gate().is_open();
             let name_len = convert::c_str(&nf.name).len();
             self.with(|s| {
+                let limits = nf.settings.then_some(SettingsLimits {
+                    tx_min_dbm: nf.tx_min_dbm,
+                    tx_max_dbm: nf.tx_max_dbm,
+                });
+                if s.limits != limits {
+                    s.limits = limits;
+                    bump(&mut s.revs.status);
+                }
                 let up = u32::try_from(s.uptime_ms / 1000).unwrap_or(u32::MAX);
                 let st = build_status(&nf, facts, rtc, tx_open, up);
                 s.last_status_ms = Some(now);
@@ -906,6 +959,33 @@ impl UiBridge {
         });
         // The old lists are freed here, outside the lock.
         drop(old);
+    }
+}
+
+/// Hands a settings change to the role (outside the bridge's lock) and turns its reply into the
+/// UI's result.
+fn run_setting(
+    role: &mut dyn UiRole,
+    sys: &mut Sys<'_>,
+    cmd: &SettingsCommand,
+) -> Result<SettingsOutcome, SettingsError> {
+    let setting = match cmd {
+        SettingsCommand::SetName(n) => UiSetting::Name(n.as_bytes()),
+        SettingsCommand::SetRadio(r) => UiSetting::Radio {
+            freq_khz: r.freq_khz,
+            bw_hz: r.bw_hz,
+            sf: r.sf,
+            cr: r.cr,
+        },
+        SettingsCommand::SetTxPower(d) => UiSetting::TxPower(*d),
+        SettingsCommand::Restart => UiSetting::Restart,
+    };
+    match role.ui_setting(&setting, sys) {
+        UiSettingReply::Saved => Ok(SettingsOutcome::Saved),
+        UiSettingReply::RestartNeeded => Ok(SettingsOutcome::RestartNeeded),
+        UiSettingReply::Restarting => Ok(SettingsOutcome::Restarting),
+        UiSettingReply::Refused => Err(SettingsError::Refused),
+        UiSettingReply::Unsupported => Err(SettingsError::Unavailable),
     }
 }
 
@@ -1276,6 +1356,32 @@ impl UiNode for UiHandle {
         self.0.sd_take_passphrase(out)
     }
 
+    fn settings_limits(&self) -> Option<SettingsLimits> {
+        self.0.with(|s| s.limits).flatten()
+    }
+
+    /// Queues the change for the mesh task. Refused at once when the node offers no editing
+    /// (or has not reported yet) or another change is still waiting.
+    fn settings_command(&mut self, cmd: &SettingsCommand) -> Result<(), SettingsError> {
+        let r = self
+            .0
+            .with(|s| {
+                if s.limits.is_none() {
+                    return Err(SettingsError::Unavailable);
+                }
+                if s.setting.is_some() {
+                    return Err(SettingsError::Busy);
+                }
+                s.setting = Some(cmd.clone());
+                Ok(())
+            })
+            .unwrap_or(Err(SettingsError::Unavailable));
+        if r.is_ok() {
+            self.0.mesh.raise(MeshEvent::TIMER);
+        }
+        r
+    }
+
     fn send_advert(&mut self, kind: AdvertKind) {
         let flood = kind == AdvertKind::Flood;
         let queued = self.0.with(|s| match s.queue(Pending::Advert { flood }) {
@@ -1328,6 +1434,14 @@ mod tests {
         restored: Vec<Vec<u8>>,
         /// The overflow setting.
         overflow_on: bool,
+        /// The role takes settings from the screen.
+        settings_on: bool,
+        /// What `ui_setting` answers.
+        setting_reply: UiSettingReply,
+        /// The settings it was given, as text.
+        settings_ran: Vec<String>,
+        /// The radio the facts report: (kHz, Hz, sf, cr).
+        radio: (u32, u32, u8, u8),
     }
 
     impl Fake {
@@ -1353,6 +1467,10 @@ mod tests {
                 name: b"Node",
                 restored: Vec::new(),
                 overflow_on: false,
+                settings_on: false,
+                setting_reply: UiSettingReply::Saved,
+                settings_ran: Vec::new(),
+                radio: (869_618, 0, 0, 0),
             }
         }
     }
@@ -1390,9 +1508,16 @@ mod tests {
                 f(*i, d);
             }
         }
+        fn ui_setting(&mut self, s: &UiSetting<'_>, _sys: &mut Sys<'_>) -> UiSettingReply {
+            self.settings_ran.push(std::format!("{s:?}"));
+            self.setting_reply
+        }
         fn ui_facts(&mut self, out: &mut NodeFacts, _rtc_now: u32) {
             out.name[..self.name.len()].copy_from_slice(self.name);
-            out.freq_khz = 869_618;
+            (out.freq_khz, out.bw_hz, out.sf, out.cr) = self.radio;
+            out.settings = self.settings_on;
+            out.tx_min_dbm = -9;
+            out.tx_max_dbm = 22;
             out.clock_valid = true;
             out.contacts = self.contacts.len() as u16;
         }
@@ -1419,6 +1544,7 @@ mod tests {
         firmware: "fw",
         build: "b",
         battery: None,
+        gps: None,
         ble: BleInfo {
             enabled: true,
             connected: false,
@@ -1520,6 +1646,82 @@ mod tests {
             flood: true,
             timeout_ms,
         }
+    }
+
+    #[test]
+    fn gps_status_shows_a_position_only_after_a_fix() {
+        use embermesh::gps::GpsState;
+        // Never switched on yet: found (no probe ran), off, nothing known.
+        let g = gps_status(true, &GpsState::default());
+        assert_eq!(
+            g,
+            GpsStatus {
+                found: true,
+                ..GpsStatus::default()
+            }
+        );
+        // Searching: satellites but no fix, the receiver's 0, 0 is not a position.
+        let s = GpsState {
+            on: true,
+            sats: 3,
+            alt_cm: 999,
+            ..GpsState::default()
+        };
+        let g = gps_status(true, &s);
+        assert!(g.on && !g.fix && g.sats == 3);
+        assert_eq!((g.position_e6, g.alt_m), (None, None));
+        // A fix: position and altitude in metres (truncated).
+        let s = GpsState {
+            on: true,
+            fix: true,
+            sats: 9,
+            lat_e6: -33_854_667,
+            lon_e6: 151_209_300,
+            alt_cm: 1_299,
+            utc: 7,
+        };
+        let g = gps_status(true, &s);
+        assert_eq!(g.position_e6, Some((-33_854_667, 151_209_300)));
+        assert_eq!(g.alt_m, Some(12));
+        // On the equator or the prime meridian a position is still a position.
+        let g = gps_status(true, &GpsState { lat_e6: 0, ..s });
+        assert_eq!(g.position_e6, Some((0, 151_209_300)));
+        // No module answered: not found, and never "on", whatever the switch says.
+        let g = gps_status(false, &s);
+        assert!(!g.found && !g.on);
+        // The platform facts carry the position; their Debug does not print it.
+        let facts = PlatformFacts {
+            gps: Some(gps_status(true, &s)),
+            ..FACTS
+        };
+        let d = alloc::format!("{facts:?}");
+        assert!(
+            d.contains("position: <set>") && !d.contains("33854667") && !d.contains("151209300"),
+            "{d}"
+        );
+    }
+
+    #[test]
+    fn the_status_carries_the_platform_gps_and_moves_when_it_changes() {
+        let mut t = T::new();
+        assert_eq!(t.ui.status().gps, None);
+        let gps = GpsStatus {
+            found: true,
+            on: true,
+            sats: 4,
+            ..GpsStatus::default()
+        };
+        let facts = PlatformFacts {
+            gps: Some(gps),
+            ..FACTS
+        };
+        let rev = t.ui.revisions().status;
+        t.t += STATUS_PERIOD_MS;
+        t.rig.clock.set(t.t);
+        let mut sys = t.rig.sys();
+        t.bridge.exchange(&mut t.role, &mut sys, &facts);
+        assert_eq!(t.ui.status().gps, Some(gps));
+        assert!(t.ui.revisions().status > rev);
     }
 
     #[test]
@@ -2042,6 +2244,112 @@ mod tests {
     }
 
     #[test]
+    fn settings_are_refused_until_the_role_offers_them() {
+        let mut t = T::new();
+        assert_eq!(t.ui.settings_limits(), None);
+        assert_eq!(
+            t.ui.settings_command(&SettingsCommand::Restart),
+            Err(SettingsError::Unavailable)
+        );
+        t.role.settings_on = true;
+        let before = t.ui.revisions().status;
+        t.t += STATUS_PERIOD_MS;
+        t.x();
+        assert!(
+            t.ui.revisions().status > before,
+            "the UI re-reads the limits"
+        );
+        assert_eq!(
+            t.ui.settings_limits(),
+            Some(SettingsLimits {
+                tx_min_dbm: -9,
+                tx_max_dbm: 22
+            })
+        );
+    }
+
+    #[test]
+    fn a_setting_runs_once_on_the_mesh_task_and_its_result_comes_back() {
+        let mut t = T::new();
+        t.role.settings_on = true;
+        t.t += STATUS_PERIOD_MS;
+        t.x();
+        let _ = t.events();
+        let mut name = Name::new();
+        let _ = name.push_str("Trail");
+        assert_eq!(
+            t.ui.settings_command(&SettingsCommand::SetName(name.clone())),
+            Ok(())
+        );
+        assert_eq!(
+            t.ui.settings_command(&SettingsCommand::Restart),
+            Err(SettingsError::Busy),
+            "one at a time"
+        );
+        assert!(
+            t.role.settings_ran.is_empty(),
+            "nothing runs on the UI's side"
+        );
+        t.x();
+        assert_eq!(t.role.settings_ran, ["Name([84, 114, 97, 105, 108])"]);
+        assert_eq!(
+            t.events(),
+            [NodeEvent::Settings(Ok(SettingsOutcome::Saved))]
+        );
+        t.x();
+        assert_eq!(t.role.settings_ran.len(), 1, "not run again");
+        // Each reply maps to the UI's result.
+        for (reply, want) in [
+            (
+                UiSettingReply::RestartNeeded,
+                Ok(SettingsOutcome::RestartNeeded),
+            ),
+            (UiSettingReply::Restarting, Ok(SettingsOutcome::Restarting)),
+            (UiSettingReply::Refused, Err(SettingsError::Refused)),
+            (UiSettingReply::Unsupported, Err(SettingsError::Unavailable)),
+        ] {
+            t.role.setting_reply = reply;
+            let r = RadioParams {
+                freq_khz: 910_525,
+                bw_hz: 62_500,
+                sf: 7,
+                cr: 5,
+            };
+            assert_eq!(t.ui.settings_command(&SettingsCommand::SetRadio(r)), Ok(()));
+            t.x();
+            assert_eq!(t.events(), [NodeEvent::Settings(want)]);
+        }
+        assert_eq!(
+            t.role.settings_ran.last().map(String::as_str),
+            Some("Radio { freq_khz: 910525, bw_hz: 62500, sf: 7, cr: 5 }")
+        );
+        t.role.setting_reply = UiSettingReply::RestartNeeded;
+        assert_eq!(
+            t.ui.settings_command(&SettingsCommand::SetTxPower(-9)),
+            Ok(())
+        );
+        t.x();
+        assert_eq!(
+            t.role.settings_ran.last().map(String::as_str),
+            Some("TxPower(-9)")
+        );
+    }
+
+    #[test]
+    fn the_status_names_the_preset() {
+        let mut t = T::new();
+        assert_eq!(
+            t.ui.status().radio.preset,
+            None,
+            "no preset has these settings"
+        );
+        t.role.radio = (910_525, 62_500, 7, 5);
+        t.t += STATUS_PERIOD_MS;
+        t.x();
+        assert_eq!(t.ui.status().radio.preset.as_deref(), Some("Canada / USA"));
+    }
+
+    #[test]
     fn exchange_signals_changes_and_queued_sends_wake_the_mesh() {
         let mut t = T::new();
         // Nothing moved: no signal.
@@ -2547,7 +2855,8 @@ mod tests {
             t.ui.mark_read(ConvId::Dm(BOB));
             t.x();
             assert_eq!(s.records_waiting(), 0);
-            assert_eq!(t.ui.storage(), StorageStatus::default());
+            // Before the storage task's first report the card counts as being probed.
+            assert_eq!(t.ui.storage().state, StorageState::Starting);
             assert_eq!(t.ui.revisions().storage, 0);
             assert_eq!(
                 t.ui.storage_command(StorageCommand::UseCard),
@@ -2555,6 +2864,9 @@ mod tests {
             );
             let mut p = em_ui::model::Passphrase::new();
             assert!(!t.ui.take_backup_passphrase(&mut p));
+            // The task's report of no card is what the UI then sees.
+            s.set_status(StorageStatus::default());
+            assert_eq!(t.ui.storage(), StorageStatus::default());
             // Without a restored contacts snapshot no snapshot is ever produced.
             t.role.table_gen += 1;
             for _ in 0..3 {

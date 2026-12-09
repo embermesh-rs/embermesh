@@ -515,6 +515,14 @@ pub struct CompanionHandler {
     /// The UI changed the overflow preference: the prefs file is saved at the next step.
     #[cfg(any(test, feature = "ui-tap"))]
     pub(crate) ov_save: bool,
+    /// What a settings change from the screen left to do (`ui_setting` runs between steps): the
+    /// saves its CLI command asked for, done at the next step.
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub(crate) ui_save: crate::effects::SaveMask,
+    /// The screen's `reboot` asked for a restart, done at the next step (a plain flag, not an
+    /// `Option<RebootKind>`, so a blank role stays all zero; `reboot` is always a normal one).
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub(crate) ui_reboot: bool,
 }
 
 impl fmt::Debug for CompanionHandler {
@@ -618,6 +626,10 @@ impl CompanionHandler {
             ov_replay: core::cell::Cell::new(false),
             #[cfg(any(test, feature = "ui-tap"))]
             ov_save: false,
+            #[cfg(any(test, feature = "ui-tap"))]
+            ui_save: crate::effects::SaveMask::NONE,
+            #[cfg(any(test, feature = "ui-tap"))]
+            ui_reboot: false,
         }
     }
 

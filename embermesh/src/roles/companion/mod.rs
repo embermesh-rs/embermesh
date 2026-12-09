@@ -1667,8 +1667,15 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
         }
         self.ui_requests(ev, sys, &mut fx);
         #[cfg(any(test, feature = "ui-tap"))]
-        if core::mem::take(&mut self.h().ov_save) {
-            fx.save |= SaveMask::PREFS;
+        {
+            if core::mem::take(&mut self.h().ov_save) {
+                fx.save |= SaveMask::PREFS;
+            }
+            // A settings change from the screen: its saves and its restart, as the CLI's.
+            fx.save |= core::mem::replace(&mut self.h().ui_save, SaveMask::NONE);
+            if core::mem::take(&mut self.h().ui_reboot) {
+                fx.reboot = fx.reboot.or(Some(crate::effects::RebootKind::Normal));
+            }
         }
         // Any press on the device ends the find-me alert (and holds off remote restarts).
         if ev.contains(crate::ui::EV_FIND_STOP) {

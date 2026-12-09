@@ -2702,6 +2702,54 @@ fn gps_fix_sets_clock_position_and_blocks_phone_time() {
     }
 }
 
+/// The GPS position goes into the self advert only when the location policy says so: with the
+/// default prefs (`advert.loc none`) a fix moves `node_lat`/`node_lon` but no advert carries it.
+#[test]
+fn a_gps_fix_stays_out_of_the_advert_unless_the_policy_shares_it() {
+    use crate::gps::GpsFix;
+    use meshcore::advert::AdvertDataParser;
+    fn self_advert(n: &mut Node) -> AdvertDataParser<'static> {
+        n.radio().tx_log.clear();
+        assert_eq!(n.one(&[CMD_SEND_SELF_ADVERT, 0]), [RESP_CODE_OK]);
+        n.t += 10;
+        n.step();
+        let sent = n.radio().tx_log.pop_front().expect("advert on air");
+        let mut p = meshcore::packet::Packet::new();
+        p.read_from(&sent).expect("packet");
+        assert_eq!(p.payload_type(), meshcore::consts::PAYLOAD_TYPE_ADVERT);
+        // Public key, timestamp and signature, then the app data.
+        let app = p.payload[100..usize::from(p.payload_len)].to_vec();
+        AdvertDataParser::parse(Vec::leak(app)).expect("app data")
+    }
+    let mut n = Node::new(44);
+    assert_eq!(
+        n.role.h().prefs.advert_loc_policy,
+        crate::prefs::ADVERT_LOC_NONE
+    );
+    fake_gps(&mut n).available.set(true);
+    fake_gps(&mut n).enabled.set(true);
+    let at_ms = n.t;
+    fake_gps(&mut n).fix.set(Some(GpsFix {
+        lat_ndeg: 48_117_300_000,
+        lon_ndeg: 11_516_666_667,
+        sats: 8,
+        at_ms,
+        ..GpsFix::default()
+    }));
+    n.step();
+    assert!((n.role.h().prefs.node_lat - 48.1173).abs() < 1e-9);
+    let a = self_advert(&mut n);
+    assert!(
+        !a.has_lat_lon(),
+        "location in an advert with advert.loc none"
+    );
+    // With the policy set to share it, the same position goes out.
+    n.role.h().prefs.advert_loc_policy = crate::prefs::ADVERT_LOC_PREFS;
+    let a = self_advert(&mut n);
+    assert!(a.has_lat_lon());
+    assert_eq!(a.lat_e6(), 48_117_300);
+}
+
 #[test]
 fn gps_device_switch_is_saved_in_the_prefs() {
     let mut n = Node::new(42);

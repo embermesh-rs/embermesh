@@ -328,13 +328,19 @@ impl UiBridge {
         self.with_sd(|d| d.rev).unwrap_or(0)
     }
 
-    /// The card state the UI sees.
+    /// The card state the UI sees. Before the storage task's first report it is `Starting`: the
+    /// card is still being probed (the boot splash waits for it rather than let Home be drawn
+    /// while the card holds the shared bus).
     pub(super) fn sd_status(&self) -> StorageStatus {
+        let unreported = StorageStatus {
+            state: StorageState::Starting,
+            ..StorageStatus::default()
+        };
         self.with_sd(|d| StorageStatus {
             overflow: d.overflow,
-            ..d.status.unwrap_or_default()
+            ..d.status.unwrap_or(unreported)
         })
-        .unwrap_or_default()
+        .unwrap_or(unreported)
     }
 
     /// The UI asks the storage task to do something.

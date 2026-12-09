@@ -4,6 +4,11 @@
 //! A DM sent from the screen is registered in the ACK table like one from the app, so the app
 //! may get a `SEND_CONFIRMED` for a tag it never saw; apps ignore unknown tags. Nothing here
 //! logs: the commands carry message text.
+//!
+//! A settings change from the screen ([`UiSetting`]) is run as the CLI line it stands for, through
+//! the role's own CLI path (`run_cli`, as from the USB console: the screen is physical access).
+//! So the checks, the saving and the restart rule are the CLI's, with no second copy here; the
+//! effects the CLI asks for (saves, a reboot) are done at the role's next step.
 
 use meshcore::advert::ADV_TYPE_NONE;
 use meshcore::chat::{ChannelDetails, ContactInfo, MAX_TEXT_LEN, SendError, SendRoute};
@@ -14,11 +19,58 @@ use meshcore::identity::LocalIdentity;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+use super::CliSource;
 use super::CompanionRole;
+use crate::effects::Effects;
 use crate::role::{Role, Sys};
 use crate::ui_tap::{
-    CONTACT_RECORD_SIZE, NodeFacts, TapSink, UiCommand, UiRefusal, UiReply, UiRole,
+    CONTACT_RECORD_SIZE, NodeFacts, TapSink, UiCommand, UiRefusal, UiReply, UiRole, UiSetting,
+    UiSettingReply,
 };
+
+/// The lowest power `set tx` takes (its range is -9 dBm to the board's cap); for the screen's
+/// stepper only: the CLI checks the value again.
+const TX_MIN_DBM: i8 = -9;
+/// `set tx`'s top without a board cap.
+const TX_MAX_DEFAULT_DBM: i8 = 30;
+/// Longest CLI line a setting makes (`set name ` and a 31-byte name fit with room).
+const SETTING_LINE_MAX: usize = 64;
+
+/// The CLI line for `s`, or `None` for a name the line cannot carry (empty, a control byte that
+/// would end or split the line, or too long for the buffer).
+fn setting_line(s: &UiSetting<'_>) -> Option<heapless::Vec<u8, SETTING_LINE_MAX>> {
+    use core::fmt::Write as _;
+    let mut text: heapless::String<SETTING_LINE_MAX> = heapless::String::new();
+    let mut line = heapless::Vec::new();
+    match *s {
+        UiSetting::Name(n) => {
+            if n.is_empty() || n.iter().any(|&b| b < 0x20 || b == 0x7F) {
+                return None;
+            }
+            line.extend_from_slice(b"set name ").ok()?;
+            line.extend_from_slice(n).ok()?;
+            return Some(line);
+        }
+        UiSetting::Radio {
+            freq_khz,
+            bw_hz,
+            sf,
+            cr,
+        } => write!(
+            text,
+            "set radio {}.{:03},{}.{:03},{sf},{cr}",
+            freq_khz / 1000,
+            freq_khz % 1000,
+            bw_hz / 1000,
+            bw_hz % 1000
+        )
+        .ok()?,
+        UiSetting::TxPower(dbm) => write!(text, "set tx {dbm}").ok()?,
+        UiSetting::Restart => text.push_str("reboot").ok()?,
+    }
+    line.extend_from_slice(text.as_bytes()).ok()?;
+    Some(line)
+}
 
 /// The role's send errors as the UI's refusals.
 fn refusal(e: SendError) -> UiRefusal {
@@ -143,6 +195,29 @@ impl<R: Radio, const C: usize, const CH: usize> UiRole for CompanionRole<R, C, C
         }
     }
 
+    fn ui_setting(&mut self, setting: &UiSetting<'_>, sys: &mut Sys<'_>) -> UiSettingReply {
+        let Some(line) = setting_line(setting) else {
+            return UiSettingReply::Refused;
+        };
+        let mut fx = Effects::NONE;
+        // Sender timestamp 0: a local command, as typed on the USB console.
+        let reply = self.run_cli(&line, 0, CliSource::Console, sys, &mut fx);
+        // Only saves and a (normal) reboot can come of these four commands; both wait for the
+        // next step.
+        let h = self.h();
+        h.ui_save |= fx.save;
+        h.ui_reboot |= fx.reboot.is_some();
+        if !reply.as_bytes().starts_with(b"OK") {
+            return UiSettingReply::Refused;
+        }
+        match setting {
+            UiSetting::Name(_) => UiSettingReply::Saved,
+            // ZephCore's companion applies neither live: both wait for the next boot.
+            UiSetting::Radio { .. } | UiSetting::TxPower(_) => UiSettingReply::RestartNeeded,
+            UiSetting::Restart => UiSettingReply::Restarting,
+        }
+    }
+
     fn ui_tables_gen(&self) -> u32 {
         self.handler().ui_gen
     }
@@ -170,6 +245,14 @@ impl<R: Radio, const C: usize, const CH: usize> UiRole for CompanionRole<R, C, C
         out.snap = crate::ui::UiSnap::default();
         Role::ui_snapshot(self, &mut out.snap, rtc_now);
         out.clock_valid = self.clock_valid(rtc_now);
+        out.settings = true;
+        out.tx_min_dbm = TX_MIN_DBM;
+        out.tx_max_dbm = self
+            .caps
+            .get()
+            .build
+            .max_tx_power_dbm
+            .unwrap_or(TX_MAX_DEFAULT_DBM);
         out.pub_key = self.identity().pub_key;
         let p = self.prefs();
         out.name = p.node_name;
@@ -284,7 +367,7 @@ mod tests {
     use super::*;
     use crate::cli::CliCaps;
     use crate::datastore::CompanionStore;
-    use crate::effects::Effects;
+    use crate::effects::{Effects, SaveMask};
     use crate::prefs::{BuildDefaults, NodePrefs};
     use crate::role::{BootCfg, BootInPlace, MeshEvent};
     use crate::storage::ram::{RamStorage, block_on};
@@ -1005,6 +1088,190 @@ mod tests {
         m.hear(&card_only, T0_RTC + 50, T0_RTC + 1000);
         assert!(m.in_table(&card_only) && !m.in_overflow(&card_only));
         assert_eq!(m.snapshot().len(), REAL + 3);
+    }
+
+    impl Node {
+        fn set(&mut self, s: &UiSetting<'_>) -> UiSettingReply {
+            self.rig.clock.set(self.t);
+            let mut sys = self.rig.sys();
+            self.role.ui_setting(s, &mut sys)
+        }
+
+        /// Runs a CLI line as the USB console does.
+        fn console(&mut self, line: &[u8]) -> std::string::String {
+            self.rig.clock.set(self.t);
+            let mut sys = self.rig.sys();
+            let mut fx = Effects::NONE;
+            let r = self
+                .role
+                .run_cli(line, 0, super::CliSource::Console, &mut sys, &mut fx);
+            let h = self.role.h();
+            h.ui_save |= fx.save;
+            std::string::String::from_utf8_lossy(r.as_bytes()).into_owned()
+        }
+
+        fn facts(&mut self) -> NodeFacts {
+            let mut f = NodeFacts::default();
+            self.role.ui_facts(&mut f, T0_RTC);
+            f
+        }
+    }
+
+    fn name_of(n: &Node) -> &[u8] {
+        meshcore::txt::c_str(&n.role.handler().prefs.node_name)
+    }
+
+    #[test]
+    fn a_name_from_the_screen_is_saved_like_set_name() {
+        let mut n = Node::new(60);
+        assert_eq!(
+            n.set(&UiSetting::Name(b"Trail Deck")),
+            UiSettingReply::Saved
+        );
+        assert_eq!(name_of(&n), b"Trail Deck");
+        assert!(
+            n.step().save.contains(SaveMask::PREFS),
+            "saved at the next step"
+        );
+        assert!(!n.step().save.contains(SaveMask::PREFS));
+        // The same as the CLI's result for the same line.
+        let mut m = Node::new(60);
+        assert_eq!(m.console(b"set name Trail Deck"), "OK");
+        assert_eq!(name_of(&m), name_of(&n));
+        // A name longer than the field is cut by the CLI, as from the console.
+        assert_eq!(n.set(&UiSetting::Name(&[b'x'; 40])), UiSettingReply::Saved);
+        assert_eq!(name_of(&n).len(), 31);
+    }
+
+    #[test]
+    fn a_name_the_cli_refuses_changes_nothing() {
+        let mut n = Node::new(61);
+        let before = name_of(&n).to_vec();
+        for bad in [&b"a:b"[..], b"[x]", b"a,b", b"q?", b"st*r", b"back\\slash"] {
+            assert_eq!(n.set(&UiSetting::Name(bad)), UiSettingReply::Refused);
+        }
+        // Bytes a CLI line cannot carry are refused before it.
+        for bad in [&b""[..], b"a\nb", b"a\rb", b"\x7f"] {
+            assert_eq!(n.set(&UiSetting::Name(bad)), UiSettingReply::Refused);
+        }
+        assert_eq!(name_of(&n), &before[..]);
+        assert!(!n.step().save.contains(SaveMask::PREFS));
+    }
+
+    #[test]
+    fn a_preset_from_the_screen_waits_for_the_restart_like_set_radio() {
+        let mut n = Node::new(62);
+        let running = n.rig.radio.modem_cfg;
+        assert!(n.rig.radio.gate.is_open());
+        let r = n.set(&UiSetting::Radio {
+            freq_khz: 910_525,
+            bw_hz: 62_500,
+            sf: 7,
+            cr: 5,
+        });
+        assert_eq!(r, UiSettingReply::RestartNeeded);
+        let p = &n.role.handler().prefs;
+        assert_eq!((p.freq, p.bw, p.sf, p.cr), (910.525, 62.5, 7, 5));
+        assert_eq!(
+            n.rig.radio.modem_cfg, running,
+            "the radio keeps running as it was"
+        );
+        assert!(!n.rig.radio.gate.is_open(), "no transmit until the restart");
+        assert!(n.step().save.contains(SaveMask::PREFS));
+        // The CLI line gives the same prefs.
+        let mut m = Node::new(62);
+        assert!(
+            m.console(b"set radio 910.525,62.5,7,5")
+                .starts_with("OK - reboot to apply")
+        );
+        let q = &m.role.handler().prefs;
+        assert_eq!((q.freq, q.bw, q.sf, q.cr), (910.525, 62.5, 7, 5));
+        assert_eq!(q.cad_offset, n.role.handler().prefs.cad_offset);
+        // Values the CLI refuses stay refused.
+        for (freq_khz, bw_hz, sf, cr) in [
+            (910_525, 62_500, 13, 5),
+            (910_525, 62_500, 7, 9),
+            (100_000, 62_500, 7, 5),
+            (910_525, 600_000, 7, 5),
+        ] {
+            assert_eq!(
+                n.set(&UiSetting::Radio {
+                    freq_khz,
+                    bw_hz,
+                    sf,
+                    cr
+                }),
+                UiSettingReply::Refused
+            );
+        }
+        let p = &n.role.handler().prefs;
+        assert_eq!((p.freq, p.bw, p.sf, p.cr), (910.525, 62.5, 7, 5));
+    }
+
+    #[test]
+    fn the_tx_power_respects_the_board_cap_and_waits_for_the_restart() {
+        let mut n = Node::new(63);
+        let mut caps = *n.role.caps.get();
+        caps.build.max_tx_power_dbm = Some(22);
+        n.role.caps = crate::role::Slot::Full(caps);
+        let f = n.facts();
+        assert!(f.settings);
+        assert_eq!((f.tx_min_dbm, f.tx_max_dbm), (-9, 22));
+        assert_eq!(
+            n.set(&UiSetting::TxPower(22)),
+            UiSettingReply::RestartNeeded
+        );
+        assert_eq!(n.role.handler().prefs.tx_power_dbm, 22);
+        assert!(
+            n.rig.radio.gate.is_open(),
+            "a power change leaves transmit on"
+        );
+        for bad in [23, -10, i8::MAX, i8::MIN] {
+            assert_eq!(n.set(&UiSetting::TxPower(bad)), UiSettingReply::Refused);
+        }
+        assert_eq!(
+            n.set(&UiSetting::TxPower(-9)),
+            UiSettingReply::RestartNeeded
+        );
+        assert_eq!(n.role.handler().prefs.tx_power_dbm, -9);
+        // Without a board cap the CLI's own top applies.
+        let mut m = Node::new(64);
+        assert_eq!(m.facts().tx_max_dbm, 30);
+    }
+
+    #[test]
+    fn a_restart_from_the_screen_goes_through_the_next_step() {
+        let mut n = Node::new(65);
+        assert_eq!(n.set(&UiSetting::Restart), UiSettingReply::Restarting);
+        assert_eq!(n.step().reboot, Some(crate::effects::RebootKind::Normal));
+        assert_eq!(n.step().reboot, None, "once");
+    }
+
+    #[test]
+    fn a_role_without_screen_settings_says_so() {
+        struct Nothing;
+        impl UiRole for Nothing {
+            fn ui_drain(&mut self, _: &mut dyn TapSink) {}
+            fn ui_command(&mut self, _: &UiCommand<'_>, _: &mut Sys<'_>) -> UiReply {
+                UiReply::Refused(UiRefusal::NotFound)
+            }
+            fn ui_tables_gen(&self) -> u32 {
+                0
+            }
+            fn ui_for_each_contact(&mut self, _: &mut dyn FnMut(&ContactInfo)) {}
+            fn ui_for_each_channel(&mut self, _: &mut dyn FnMut(u8, &ChannelDetails)) {}
+            fn ui_facts(&mut self, _: &mut NodeFacts, _: u32) {}
+            fn sd_root_key(&self) -> Zeroizing<[u8; 32]> {
+                Zeroizing::new([0; 32])
+            }
+        }
+        let mut rig = Rig::new();
+        let mut sys = rig.sys();
+        assert_eq!(
+            Nothing.ui_setting(&UiSetting::Restart, &mut sys),
+            UiSettingReply::Unsupported
+        );
+        assert!(!NodeFacts::default().settings);
     }
 
     #[test]
