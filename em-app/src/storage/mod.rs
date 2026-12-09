@@ -454,6 +454,34 @@ impl<D: BlockDevice> Slot<D> {
         self.replace_file("patch", path, false, Patched { path: &p, patches })
     }
 
+    /// Shrinks an existing file: littlefs points the file at the block holding the new last
+    /// byte and commits that at `sync`, so no block is copied and no free block is needed
+    /// (tested); a power cut keeps the old length or the new one.
+    fn truncate(&mut self, path: &str, len: u32) -> Result<(), StoreError> {
+        if !self.usable() {
+            self.discard("truncate", path);
+            return Ok(());
+        }
+        let p = lfs_path(path)?;
+        let len = usize::try_from(len).map_err(|_| StoreError::Io)?;
+        self.vol
+            .with_fs(|fs| {
+                fs.open_file_with_options_and_then(
+                    |o| o.write(true),
+                    &p,
+                    |file| {
+                        // Growing would write zeros (copying the last block): refused.
+                        if len > file.len()? {
+                            return Err(LfsError::INVALID);
+                        }
+                        file.set_len(len)?;
+                        file.sync()
+                    },
+                )
+            })
+            .map_err(store_error)
+    }
+
     fn remove(&mut self, path: &str) -> Result<(), StoreError> {
         if !self.usable() {
             self.discard("remove", path);
@@ -716,6 +744,10 @@ impl<I: BlockDevice, E: BlockDevice> Storage for LfsStore<I, E> {
 
     async fn patch_file(&mut self, path: &str, patches: &[Patch<'_>]) -> Result<(), StoreError> {
         on_slot!(self, path, s => s.patch_file(path, patches))
+    }
+
+    async fn truncate(&mut self, path: &str, len: u32) -> Result<(), StoreError> {
+        on_slot!(self, path, s => s.truncate(path, len))
     }
 
     /// True only for the paths held on `/ext` (ZephCore writes `contacts3` atomically only
