@@ -11,6 +11,7 @@ use crate::dirty::{DirtyList, StripPlan};
 use crate::geom::{HEIGHT, Rect, WIDTH};
 use crate::input::{InputEvent, Key, TouchPhase};
 use crate::model::*;
+use crate::screens::settings::{Entry, Kind, Page};
 
 /// Wall clock of the sample data: 2026-12-08 12:41:07 UTC.
 pub const SAMPLE_NOW: u32 = 1_796_733_667;
@@ -87,6 +88,27 @@ pub struct FakeNode {
     pub settings_cmds: Vec<SettingsCommand>,
     /// Refuses every settings command at once with this error, when set.
     pub settings_error: Option<SettingsError>,
+    /// Offers the generic settings ([`UiNode::setting`]); false: only the older
+    /// [`UiNode::settings_command`].
+    pub generic: bool,
+    /// The generic settings' values (the name, radio and TX power come from `status`).
+    pub values: Vec<(SettingId, SettingValue)>,
+    /// Values saved for the next restart.
+    pub pending: Vec<(SettingId, SettingValue)>,
+    /// Settings this node does not have (their rows are hidden).
+    pub missing: Vec<SettingId>,
+    /// The node refuses changes of this setting with these words.
+    pub refuse: Option<(SettingId, &'static str)>,
+    /// Every accepted generic change, oldest first.
+    pub set_log: Vec<(SettingId, SettingValue)>,
+    /// List changes received: (added, key).
+    pub list_log: Vec<(bool, KeyPrefix)>,
+    /// Results waiting for the UI.
+    pub setting_results: VecDeque<SettingResult>,
+    /// [`UiNode::settings_rev`].
+    pub settings_rev: u32,
+    /// [`UiNode::preview_brightness`] calls, oldest first.
+    pub previews: Vec<Option<u8>>,
     next_id: u32,
 }
 
@@ -165,6 +187,16 @@ impl FakeNode {
             limits: Some(SAMPLE_LIMITS),
             settings_cmds: Vec::new(),
             settings_error: None,
+            generic: true,
+            values: sample_values(),
+            pending: Vec::new(),
+            missing: alloc_missing(),
+            refuse: None,
+            set_log: Vec::new(),
+            list_log: Vec::new(),
+            setting_results: VecDeque::new(),
+            settings_rev: 1,
+            previews: Vec::new(),
             next_id: 1,
         };
         n.status.last_heard = None;
@@ -556,6 +588,75 @@ impl FakeNode {
         self.revs.status += 1;
     }
 
+    /// The value of a generic setting as the node holds it now.
+    pub fn value_of(&self, id: SettingId) -> Option<SettingValue> {
+        match id {
+            SettingId::Name => Some(SettingValue::Text(self.status.name.clone())),
+            SettingId::Radio => Some(SettingValue::Radio(RadioParams {
+                freq_khz: self.status.radio.freq_khz,
+                bw_hz: self.status.radio.bw_hz,
+                sf: self.status.radio.sf,
+                cr: self.status.radio.cr,
+            })),
+            SettingId::TxPower => Some(SettingValue::Int(i32::from(self.status.radio.tx_dbm))),
+            SettingId::BlePin => Some(SettingValue::Pin(self.status.ble.pin.unwrap_or(0))),
+            _ => self
+                .values
+                .iter()
+                .find(|(i, _)| *i == id)
+                .map(|(_, v)| v.clone()),
+        }
+    }
+
+    /// Sets a generic setting's value directly (as the phone app or the CLI would) and moves the
+    /// settings revision.
+    pub fn put(&mut self, id: SettingId, v: SettingValue) {
+        match self.values.iter_mut().find(|(i, _)| *i == id) {
+            Some(e) => e.1 = v,
+            None => self.values.push((id, v)),
+        }
+        self.settings_rev += 1;
+    }
+
+    /// The pending value of `id`, if one waits for a restart.
+    pub fn pending_of(&self, id: SettingId) -> Option<&SettingValue> {
+        self.pending.iter().find(|(i, _)| *i == id).map(|(_, v)| v)
+    }
+
+    fn desc_of(&self, id: SettingId) -> SettingDesc {
+        let mut d = id.base_desc();
+        if id == SettingId::TxPower {
+            d.kind = SettingKind::Int(IntSpec {
+                min: i32::from(SAMPLE_LIMITS.tx_min_dbm),
+                max: i32::from(SAMPLE_LIMITS.tx_max_dbm),
+                step: 1,
+                coarse: 0,
+                unit: "dBm",
+                special: &[],
+                log_steps: &[],
+            });
+        }
+        d
+    }
+
+    fn int_of(&self, id: SettingId) -> i32 {
+        match self.value_of(id) {
+            Some(SettingValue::Int(v)) => v,
+            _ => 0,
+        }
+    }
+
+    fn display_of(&self) -> DisplayPrefs {
+        DisplayPrefs {
+            screen_off_s: self.int_of(SettingId::ScreenTimeout).clamp(5, 300) as u16,
+            brightness_pct: self.int_of(SettingId::Brightness).clamp(10, 100) as u8,
+            wake_on_message: !matches!(
+                self.value_of(SettingId::WakeOnMessage),
+                Some(SettingValue::Bool(false))
+            ),
+        }
+    }
+
     fn conv_kind(&self, conv: ConvId) -> (Name, ConvKind) {
         match conv {
             ConvId::Dm(p) => match self.contacts.iter().find(|c| c.prefix == p) {
@@ -621,6 +722,86 @@ impl FakeNode {
         self.revs.channels += 1;
         self.revs.convs += 1;
     }
+}
+
+/// Settings the sample board lacks: no switchable front end, so no FEM gain row.
+fn alloc_missing() -> Vec<SettingId> {
+    std::vec![SettingId::FemRxGain]
+}
+
+fn txt(s: &str) -> SettingValue {
+    SettingValue::Text(name(s))
+}
+
+/// The sample node's generic settings (the name, radio and TX power live in the status).
+fn sample_values() -> Vec<(SettingId, SettingValue)> {
+    use SettingId::*;
+    use SettingValue::{Action, Bits, Bool, Int};
+    let mut allow = KeyList::new();
+    let _ = allow.push(key8(2));
+    let _ = allow.push([0xC0, 0xFF, 0xEE, 1, 2, 3, 4, 5]);
+    std::vec![
+        (BatteryAlert, Int(-1)),
+        (AirtimeFactor, Int(1)),
+        (PathHashMode, Int(1)),
+        (MultiAcks, Bool(false)),
+        (RxGainBoost, Bool(true)),
+        (FemRxGain, Bool(false)),
+        (RxDutyCycle, Bool(false)),
+        (CadAuto, Bool(true)),
+        (CadOffset, Int(0)),
+        (CadProbeInterval, Int(0)),
+        (CadBusyCap, Int(0)),
+        (ClientRepeat, Bool(false)),
+        (Bluetooth, Bool(true)),
+        (BleName, txt("ZDeck01")),
+        (ManualAdd, Bool(false)),
+        (AutoAddTypes, Bits(AUTO_ADD_CHAT | AUTO_ADD_REPEATER)),
+        (OverwriteOldest, Bool(true)),
+        (AutoAddMaxHops, Int(0)),
+        (FindAllow, SettingValue::List(allow)),
+        (ContactNotices, Bool(false)),
+        (FloodRetries, Int(0)),
+        (FloodRetryWait, Int(0)),
+        (DefaultFloodScope, txt("#hikers")),
+        (DataMessages, Int(1)),
+        (MeshTimeSync, Bool(true)),
+        (TimeZone, Int(60)),
+        (AdvertLocation, Int(0)),
+        (FixedLat, txt("-33.8547")),
+        (FixedLon, txt("151.2093")),
+        (SetLocationFromGps, Action),
+        (TelemetryBase, Int(1)),
+        (TelemetryLocation, Int(0)),
+        (TelemetryEnvironment, Int(2)),
+        (Gps, Bool(true)),
+        (GpsInterval, Int(300)),
+        (GpsFirstFix, Int(120)),
+        (GpsStandby, Int(0)),
+        (ScreenTimeout, Int(60)),
+        (Brightness, Int(100)),
+        (WakeOnMessage, Bool(true)),
+        (ContactOverflow, Bool(false)),
+        (Restart, Action),
+        (PowerOff, Action),
+        (FactoryReset, Action),
+    ]
+}
+
+/// The 8-byte key prefix of sample contact `seed` (1 based, as [`FakeNode::sample`] numbers
+/// them).
+pub fn key8(seed: u8) -> KeyPrefix {
+    let p = prefix(seed);
+    [
+        p[0],
+        p[1],
+        p[2],
+        p[3],
+        p[4],
+        p[5],
+        0xC0,
+        seed.wrapping_sub(1),
+    ]
 }
 
 fn alloc_channels() -> Vec<ChannelSummary> {
@@ -850,6 +1031,154 @@ impl UiNode for FakeNode {
         };
         self.revs.status += 1;
         self.events.push_back(NodeEvent::Settings(r));
+        Ok(())
+    }
+
+    fn setting(&self, id: SettingId) -> Option<SettingState> {
+        if !self.generic || self.missing.contains(&id) {
+            return None;
+        }
+        Some(SettingState {
+            desc: self.desc_of(id),
+            value: self.value_of(id)?,
+            pending: self.pending_of(id).cloned(),
+        })
+    }
+
+    /// Acts like the node: one change at a time; a refusal in the node's words; restart settings
+    /// saved as pending (a radio change closes the transmit gate until the restart).
+    fn setting_set(&mut self, id: SettingId, value: &SettingValue) -> Result<(), SetError> {
+        let Some(st) = self.setting(id) else {
+            return Err(SetError::Unavailable);
+        };
+        if !self.setting_results.is_empty() {
+            return Err(SetError::Busy);
+        }
+        st.desc.check(value)?;
+        let result = if let Some((rid, why)) = self.refuse.filter(|(r, _)| *r == id) {
+            let _ = rid;
+            Err(SetError::Refused(Reason::from_str_lossy(why)))
+        } else {
+            self.set_log.push((id, value.clone()));
+            match (id, value) {
+                (SettingId::Name, SettingValue::Text(n)) => {
+                    self.settings_cmds.push(SettingsCommand::SetName(n.clone()));
+                    self.status.name = n.clone();
+                    self.revs.status += 1;
+                    Ok(SetOutcome::Applied)
+                }
+                (SettingId::Restart, _) => {
+                    self.settings_cmds.push(SettingsCommand::Restart);
+                    Ok(SetOutcome::Restarting)
+                }
+                (SettingId::FactoryReset, _) => Ok(SetOutcome::Restarting),
+                (SettingId::PowerOff, _) => Ok(SetOutcome::PoweringOff),
+                (SettingId::SetLocationFromGps, _) => {
+                    let pos = self.status.gps.and_then(|g| g.position_e6);
+                    match pos {
+                        Some((lat, lon)) => {
+                            let f = |e6: i32| SettingValue::Text(name(&crate::format::degrees(e6)));
+                            self.put(SettingId::FixedLat, f(lat));
+                            self.put(SettingId::FixedLon, f(lon));
+                            Ok(SetOutcome::Applied)
+                        }
+                        None => Err(SetError::Refused(Reason::from_str_lossy(
+                            "No GPS fix yet. Try outdoors.",
+                        ))),
+                    }
+                }
+                _ if st.desc.restart => {
+                    match (id, value) {
+                        (SettingId::Radio, SettingValue::Radio(r)) => {
+                            self.settings_cmds.push(SettingsCommand::SetRadio(*r));
+                            self.status.radio.state = RadioState::TxOff;
+                            self.revs.status += 1;
+                        }
+                        (SettingId::TxPower, SettingValue::Int(d)) => {
+                            self.settings_cmds
+                                .push(SettingsCommand::SetTxPower(*d as i8));
+                        }
+                        _ => {}
+                    }
+                    self.pending.retain(|(i, _)| *i != id);
+                    if self.value_of(id).as_ref() != Some(value) {
+                        self.pending.push((id, value.clone()));
+                    }
+                    Ok(SetOutcome::RestartPending)
+                }
+                _ => {
+                    self.put(id, value.clone());
+                    Ok(SetOutcome::Applied)
+                }
+            }
+        };
+        self.settings_rev += 1;
+        self.setting_results.push_back(SettingResult { id, result });
+        Ok(())
+    }
+
+    fn setting_list_add(&mut self, id: SettingId, key: KeyPrefix) -> Result<(), SetError> {
+        self.list_change(id, key, true)
+    }
+
+    fn setting_list_remove(&mut self, id: SettingId, key: KeyPrefix) -> Result<(), SetError> {
+        self.list_change(id, key, false)
+    }
+
+    fn take_setting_result(&mut self) -> Option<SettingResult> {
+        self.setting_results.pop_front()
+    }
+
+    fn settings_rev(&self) -> u32 {
+        self.settings_rev
+    }
+
+    fn restart_pending(&self) -> bool {
+        self.generic && !self.pending.is_empty()
+    }
+
+    fn display_prefs(&self) -> DisplayPrefs {
+        if self.generic {
+            self.display_of()
+        } else {
+            DisplayPrefs::default()
+        }
+    }
+
+    fn preview_brightness(&mut self, pct: Option<u8>) {
+        self.previews.push(pct);
+    }
+}
+
+impl FakeNode {
+    fn list_change(&mut self, id: SettingId, key: KeyPrefix, add: bool) -> Result<(), SetError> {
+        if self.setting(id).is_none() {
+            return Err(SetError::Unavailable);
+        }
+        if !self.setting_results.is_empty() {
+            return Err(SetError::Busy);
+        }
+        let mut keys = match self.value_of(id) {
+            Some(SettingValue::List(k)) => k,
+            _ => KeyList::new(),
+        };
+        let result = if add {
+            if keys.contains(&key) {
+                Ok(SetOutcome::Applied)
+            } else if keys.push(key).is_err() {
+                Err(SetError::Refused(Reason::from_str_lossy("List full (8)")))
+            } else {
+                Ok(SetOutcome::Applied)
+            }
+        } else {
+            keys.retain(|k| *k != key);
+            Ok(SetOutcome::Applied)
+        };
+        if result.is_ok() {
+            self.list_log.push((add, key));
+            self.put(id, SettingValue::List(keys));
+        }
+        self.setting_results.push_back(SettingResult { id, result });
         Ok(())
     }
 }
@@ -1212,72 +1541,10 @@ pub fn scenarios() -> Vec<(&'static str, Ui)> {
     key(&mut ui, &mut ns, b'r', t);
     out.push(("radio-starting", ui));
 
-    // Settings.
+    // Settings: the menu, then each page, editor and sheet.
     let mut ui = booted(&mut n);
     key(&mut ui, &mut n, b'e', t);
     out.push(("settings", ui));
-    for (name, downs) in [
-        ("settings-device", 0),
-        ("settings-radio", 1),
-        ("settings-bluetooth", 2),
-        ("settings-keys", 4),
-    ] {
-        let mut ui = booted(&mut n);
-        key(&mut ui, &mut n, b'e', t);
-        for _ in 0..downs {
-            ball(&mut ui, &mut n, 0, 1, t);
-        }
-        key(&mut ui, &mut n, 13, t);
-        out.push((name, ui));
-    }
-    let mut ui = booted(&mut n);
-    key(&mut ui, &mut n, b'e', t);
-    ball(&mut ui, &mut n, 0, 1, t);
-    ball(&mut ui, &mut n, 0, 1, t);
-    key(&mut ui, &mut n, 13, t);
-    key(&mut ui, &mut n, 13, t);
-    out.push(("settings-bluetooth-pin-revealed", ui));
-    // The GPS rows of the Device page: a fix (at the NMEA 0183 example position, not anyone's
-    // real place), searching after a fix, off, and no module found.
-    for (name, gps) in [
-        (
-            "settings-device-gps-fix",
-            GpsStatus {
-                found: true,
-                on: true,
-                fix: true,
-                sats: 9,
-                position_e6: Some((48_117_300, 11_516_667)),
-                alt_m: Some(545),
-            },
-        ),
-        (
-            "settings-device-gps-searching",
-            GpsStatus {
-                found: true,
-                on: true,
-                fix: false,
-                sats: 3,
-                position_e6: Some((-33_854_667, 151_209_300)),
-                alt_m: Some(12),
-            },
-        ),
-        (
-            "settings-device-gps-off",
-            GpsStatus {
-                found: true,
-                ..GpsStatus::default()
-            },
-        ),
-        ("settings-device-gps-not-found", GpsStatus::default()),
-    ] {
-        let mut ng = FakeNode::sample();
-        ng.status.gps = Some(gps);
-        let mut ui = booted(&mut ng);
-        key(&mut ui, &mut ng, b'e', t);
-        key(&mut ui, &mut ng, 13, t);
-        out.push((name, ui));
-    }
     settings_scenarios(&mut out);
 
     // Chats opened.
@@ -1389,40 +1656,219 @@ pub fn scenarios() -> Vec<(&'static str, Ui)> {
     out
 }
 
-/// The settings editors, their confirmation sheets, the restart question and a refusal.
+/// A GPS with a fix (at the NMEA 0183 example position, not anyone's real place).
+pub const SAMPLE_GPS_FIX: GpsStatus = GpsStatus {
+    found: true,
+    on: true,
+    fix: true,
+    sats: 9,
+    position_e6: Some((48_117_300, 11_516_667)),
+    alt_m: Some(545),
+};
+
+/// A synced UI on the Settings page `page` of `n` (Advanced through the Radio page's link).
+pub fn open_page(n: &mut FakeNode, page: Page, now: u32) -> Ui {
+    let mut ui = booted(n);
+    key(&mut ui, n, b'e', now);
+    let target = if page == Page::RadioAdvanced {
+        Page::Radio
+    } else {
+        page
+    };
+    for _ in 0..16 {
+        if ui.menu.get(ui.settings_sel) == Some(&Entry::Page(target)) {
+            break;
+        }
+        ball(&mut ui, n, 0, 1, now);
+    }
+    key(&mut ui, n, 13, now);
+    if page == Page::RadioAdvanced {
+        assert!(focus_row(&mut ui, n, Kind::Link(Page::RadioAdvanced), now));
+        key(&mut ui, n, 13, now);
+    }
+    ui
+}
+
+/// Moves the focus of the open page to the row of `kind`; false when there is none.
+pub fn focus_row(ui: &mut Ui, n: &mut FakeNode, kind: Kind, now: u32) -> bool {
+    for dy in [1i8, -1] {
+        for _ in 0..40 {
+            if ui.info_rows.get(ui.info_sel).map(|r| r.kind) == Some(kind) {
+                return true;
+            }
+            let before = ui.info_sel;
+            ball(ui, n, 0, dy, now);
+            if ui.info_sel == before {
+                break;
+            }
+        }
+    }
+    false
+}
+
+/// A UI with the editor of `id` open (from its page).
+pub fn open_setting(n: &mut FakeNode, page: Page, id: SettingId, now: u32) -> Ui {
+    let mut ui = open_page(n, page, now);
+    assert!(
+        focus_row(&mut ui, n, Kind::Setting(id), now),
+        "{id:?} on {page:?}"
+    );
+    key(&mut ui, n, 13, now);
+    ui
+}
+
+/// The settings pages, editors, sheets and states.
 fn settings_scenarios(out: &mut Vec<(&'static str, Ui)>) {
     let t = 2000;
-    // The name editor, then its sheet.
+    // The menu scrolled to its end, and with saved changes waiting for a restart.
     let mut n = FakeNode::sample();
-    let mut ui = settings_page(&mut n, 0, t);
+    let mut ui = booted(&mut n);
+    key(&mut ui, &mut n, b'e', t);
+    for _ in 0..12 {
+        ball(&mut ui, &mut n, 0, 1, t);
+    }
+    out.push(("settings-menu-scrolled", ui));
+    let mut n = FakeNode::sample();
+    n.pending.push((SettingId::TxPower, SettingValue::Int(17)));
+    n.pending
+        .push((SettingId::Bluetooth, SettingValue::Bool(false)));
+    let mut ui = booted(&mut n);
+    key(&mut ui, &mut n, b'e', t);
+    out.push(("settings-menu-restart-pending", ui));
+
+    // Every page.
+    for (name, page) in [
+        ("settings-device", Page::Device),
+        ("settings-radio", Page::Radio),
+        ("settings-radio-advanced", Page::RadioAdvanced),
+        ("settings-bluetooth", Page::Bluetooth),
+        ("settings-mesh", Page::Mesh),
+        ("settings-display", Page::Display),
+        ("settings-keys", Page::Keys),
+        ("settings-danger", Page::Danger),
+    ] {
+        let mut n = FakeNode::sample();
+        out.push((name, open_page(&mut n, page, t)));
+    }
+    // The Mesh page further down, the retry wait greyed while flood retries are Off.
+    let mut n = FakeNode::sample();
+    let mut ui = open_page(&mut n, Page::Mesh, t);
+    focus_row(&mut ui, &mut n, Kind::Setting(SettingId::FloodRetryWait), t);
+    out.push(("settings-mesh-retry-wait-greyed", ui));
+    let mut n = FakeNode::sample();
+    let mut ui = open_page(&mut n, Page::Mesh, t);
+    focus_row(&mut ui, &mut n, Kind::Setting(SettingId::TimeZone), t);
+    out.push(("settings-mesh-scrolled", ui));
+    // The advanced page at its end (client repeat).
+    let mut n = FakeNode::sample();
+    let mut ui = open_page(&mut n, Page::RadioAdvanced, t);
+    focus_row(&mut ui, &mut n, Kind::Setting(SettingId::ClientRepeat), t);
+    out.push(("settings-radio-advanced-scrolled", ui));
+    // Location: no GPS (sharing and telemetry only), a GPS with a fix, Fixed with its fields.
+    let mut n = FakeNode::sample();
+    out.push((
+        "settings-location-no-gps",
+        open_page(&mut n, Page::Location, t),
+    ));
+    let mut n = FakeNode::sample();
+    n.status.gps = Some(SAMPLE_GPS_FIX);
+    let mut ui = open_page(&mut n, Page::Location, t);
+    out.push(("settings-location", {
+        let mut u = open_page(&mut n, Page::Location, t);
+        focus_row(&mut u, &mut n, Kind::Setting(SettingId::GpsStandby), t);
+        u
+    }));
+    focus_row(
+        &mut ui,
+        &mut n,
+        Kind::Setting(SettingId::SetLocationFromGps),
+        t,
+    );
+    out.push(("settings-location-gps-fix", ui));
+    let mut n = FakeNode::sample();
+    n.status.gps = Some(GpsStatus {
+        fix: false,
+        sats: 2,
+        ..SAMPLE_GPS_FIX
+    });
+    n.put(SettingId::AdvertLocation, SettingValue::Int(2));
+    let mut ui = open_page(&mut n, Page::Location, t);
+    focus_row(
+        &mut ui,
+        &mut n,
+        Kind::Setting(SettingId::SetLocationFromGps),
+        t,
+    );
+    out.push(("settings-location-fixed-no-fix", ui));
+    let mut n = FakeNode::sample();
+    n.status.gps = Some(GpsStatus {
+        on: false,
+        ..SAMPLE_GPS_FIX
+    });
+    n.put(SettingId::Gps, SettingValue::Bool(false));
+    let mut ui = open_page(&mut n, Page::Location, t);
+    focus_row(&mut ui, &mut n, Kind::Setting(SettingId::GpsInterval), t);
+    out.push(("settings-location-gps-off", ui));
+
+    // The PIN shown for ten seconds.
+    let mut n = FakeNode::sample();
+    let mut ui = open_page(&mut n, Page::Bluetooth, t);
+    focus_row(&mut ui, &mut n, Kind::ShowPin, t);
     key(&mut ui, &mut n, 13, t);
+    out.push(("settings-bluetooth-pin-revealed", ui));
+    // The GPS rows of the Device page: a fix, searching after a fix, off, and no module.
+    for (name, gps) in [
+        ("settings-device-gps-fix", SAMPLE_GPS_FIX),
+        (
+            "settings-device-gps-searching",
+            GpsStatus {
+                found: true,
+                on: true,
+                fix: false,
+                sats: 3,
+                position_e6: Some((-33_854_667, 151_209_300)),
+                alt_m: Some(12),
+            },
+        ),
+        (
+            "settings-device-gps-off",
+            GpsStatus {
+                found: true,
+                ..GpsStatus::default()
+            },
+        ),
+        ("settings-device-gps-not-found", GpsStatus::default()),
+    ] {
+        let mut ng = FakeNode::sample();
+        ng.status.gps = Some(gps);
+        out.push((name, open_page(&mut ng, Page::Device, t)));
+    }
+
+    // The name editor, its sheet, a refusal, a name with untypeable characters.
+    let mut n = FakeNode::sample();
+    let mut ui = open_setting(&mut n, Page::Device, SettingId::Name, t);
     for _ in 0..7 {
         key(&mut ui, &mut n, 8, t);
     }
     type_str(&mut ui, &mut n, "Trail Deck", t);
     out.push(("settings-name-editor", ui));
-    let mut ui = settings_page(&mut n, 0, t);
-    key(&mut ui, &mut n, 13, t);
+    let mut ui = open_setting(&mut n, Page::Device, SettingId::Name, t);
     type_str(&mut ui, &mut n, "-2", t);
     key(&mut ui, &mut n, 13, t);
     out.push(("settings-name-confirm", ui));
-    // A name the node refuses.
-    let mut ui = settings_page(&mut n, 0, t);
-    key(&mut ui, &mut n, 13, t);
+    let mut ui = open_setting(&mut n, Page::Device, SettingId::Name, t);
     type_str(&mut ui, &mut n, ":x", t);
     key(&mut ui, &mut n, 13, t);
-    key(&mut ui, &mut n, 13, t);
-    ui.sync(&mut n, t + 10);
     out.push(("settings-name-refused", ui));
-    // A name with a character the keyboard cannot type: the editor says it will be dropped.
     let mut n2 = FakeNode::sample();
     n2.status.name = Name::new();
     let _ = n2.status.name.push_str("Zo\u{eb} Deck");
-    let mut ui = settings_page(&mut n2, 0, t);
-    key(&mut ui, &mut n2, 13, t);
-    out.push(("settings-name-untypeable", ui));
-    // The preset list, then its sheet (on Cancel, the default), the restart question once the
-    // node saved it for the next boot, and the Radio page after "Later".
+    out.push((
+        "settings-name-untypeable",
+        open_setting(&mut n2, Page::Device, SettingId::Name, t),
+    ));
+    // The preset list, its sheet (Cancel, the default), the restart question once the node
+    // saved it for the next boot, and the Radio page after "Later" (pending tags).
     for (name, stage) in [
         ("settings-preset-list", 1),
         ("settings-preset-confirm", 2),
@@ -1430,7 +1876,7 @@ fn settings_scenarios(out: &mut Vec<(&'static str, Ui)>) {
         ("settings-radio-restart-pending", 4),
     ] {
         let mut n = FakeNode::sample();
-        let mut ui = settings_page(&mut n, 1, t);
+        let mut ui = open_page(&mut n, Page::Radio, t);
         if stage >= 1 {
             key(&mut ui, &mut n, 13, t);
         }
@@ -1446,21 +1892,18 @@ fn settings_scenarios(out: &mut Vec<(&'static str, Ui)>) {
         if stage >= 4 {
             ball(&mut ui, &mut n, 0, 1, t + 20);
             key(&mut ui, &mut n, 13, t + 20);
+            ui.sync(&mut n, t + 30);
         }
         out.push((name, ui));
     }
     // The TX power stepper and its sheet.
     let mut n = FakeNode::sample();
-    let mut ui = settings_page(&mut n, 1, t);
-    ball(&mut ui, &mut n, 0, 1, t);
-    key(&mut ui, &mut n, 13, t);
+    let mut ui = open_setting(&mut n, Page::Radio, SettingId::TxPower, t);
     for _ in 0..5 {
         ball(&mut ui, &mut n, 0, 1, t);
     }
     out.push(("settings-tx-editor", ui));
-    let mut ui = settings_page(&mut n, 1, t);
-    ball(&mut ui, &mut n, 0, 1, t);
-    key(&mut ui, &mut n, 13, t);
+    let mut ui = open_setting(&mut n, Page::Radio, SettingId::TxPower, t);
     for _ in 0..5 {
         ball(&mut ui, &mut n, 0, 1, t);
     }
@@ -1468,8 +1911,255 @@ fn settings_scenarios(out: &mut Vec<(&'static str, Ui)>) {
     out.push(("settings-tx-confirm", ui));
     // A node that does not allow editing keeps the read-only pages.
     let mut n = FakeNode::sample();
+    n.generic = false;
     n.limits = None;
-    out.push(("settings-radio-read-only", settings_page(&mut n, 1, t)));
+    out.push((
+        "settings-radio-read-only",
+        open_page(&mut n, Page::Radio, t),
+    ));
+
+    // The numeric stepper: coarse buttons, typing, out of range, specials, log steps, preview.
+    let mut n = FakeNode::sample();
+    let mut ui = open_setting(&mut n, Page::Display, SettingId::ScreenTimeout, t);
+    ball(&mut ui, &mut n, 0, -1, t);
+    out.push(("settings-number-coarse", ui));
+    let mut ui = open_setting(&mut n, Page::Display, SettingId::ScreenTimeout, t);
+    type_str(&mut ui, &mut n, "12", t);
+    out.push(("settings-number-typing", ui));
+    let mut ui = open_setting(&mut n, Page::Display, SettingId::ScreenTimeout, t);
+    type_str(&mut ui, &mut n, "400", t);
+    out.push(("settings-number-out-of-range", ui));
+    let ui = open_setting(&mut n, Page::Mesh, SettingId::FloodRetries, t);
+    out.push(("settings-number-special", ui));
+    let mut n = FakeNode::sample();
+    n.put(SettingId::FloodRetries, SettingValue::Int(2));
+    out.push((
+        "settings-number-retry-wait-auto",
+        open_setting(&mut n, Page::Mesh, SettingId::FloodRetryWait, t),
+    ));
+    let mut n = FakeNode::sample();
+    out.push((
+        "settings-number-battery-two-specials",
+        open_setting(&mut n, Page::Device, SettingId::BatteryAlert, t),
+    ));
+    let mut n = FakeNode::sample();
+    n.status.gps = Some(SAMPLE_GPS_FIX);
+    let mut ui = open_setting(&mut n, Page::Location, SettingId::GpsInterval, t);
+    ball(&mut ui, &mut n, 0, -1, t);
+    out.push(("settings-number-log-steps", ui));
+    let mut n = FakeNode::sample();
+    out.push((
+        "settings-number-time-zone",
+        open_setting(&mut n, Page::Mesh, SettingId::TimeZone, t),
+    ));
+    let mut ui = open_setting(&mut n, Page::Display, SettingId::Brightness, t);
+    for _ in 0..4 {
+        ball(&mut ui, &mut n, 0, 1, t);
+    }
+    out.push(("settings-brightness-preview", ui));
+
+    // Pickers: an enum, the multi-select (and with nothing ticked).
+    let mut n = FakeNode::sample();
+    out.push((
+        "settings-enum-picker",
+        open_setting(&mut n, Page::Mesh, SettingId::DataMessages, t),
+    ));
+    let mut n = FakeNode::sample();
+    let mut ui = open_setting(&mut n, Page::Mesh, SettingId::AutoAddTypes, t);
+    ball(&mut ui, &mut n, 0, 1, t);
+    ball(&mut ui, &mut n, 0, 1, t);
+    key(&mut ui, &mut n, 13, t);
+    out.push(("settings-bits-editor", ui));
+    let mut n = FakeNode::sample();
+    n.put(SettingId::AutoAddTypes, SettingValue::Bits(0));
+    out.push((
+        "settings-bits-none",
+        open_setting(&mut n, Page::Mesh, SettingId::AutoAddTypes, t),
+    ));
+
+    // The list editor, an entry marked removed, its picker, the touch mini-sheet, a full list.
+    let mut n = FakeNode::sample();
+    let mut ui = open_setting(&mut n, Page::Mesh, SettingId::FindAllow, t);
+    ball(&mut ui, &mut n, 0, 1, t);
+    ball(&mut ui, &mut n, 0, 1, t);
+    key(&mut ui, &mut n, 8, t);
+    out.push(("settings-list-editor", ui));
+    let mut ui = open_setting(&mut n, Page::Mesh, SettingId::FindAllow, t);
+    key(&mut ui, &mut n, 13, t);
+    out.push(("settings-list-picker", ui));
+    let mut ui = open_setting(&mut n, Page::Mesh, SettingId::FindAllow, t);
+    key(&mut ui, &mut n, 13, t);
+    type_str(&mut ui, &mut n, "ho", t);
+    out.push(("settings-list-picker-filtered", ui));
+    let mut ui = open_setting(&mut n, Page::Mesh, SettingId::FindAllow, t);
+    tap(
+        &mut ui,
+        &mut n,
+        100,
+        crate::theme::CONTENT.y + 28 + 14,
+        3000,
+    );
+    out.push(("settings-list-mini-sheet", ui));
+    let mut n = FakeNode::sample();
+    let mut full = KeyList::new();
+    for i in 1..=8u8 {
+        let _ = full.push(key8(i));
+    }
+    n.put(SettingId::FindAllow, SettingValue::List(full));
+    out.push((
+        "settings-list-full",
+        open_setting(&mut n, Page::Mesh, SettingId::FindAllow, t),
+    ));
+
+    // The PIN editor: masked, shown, mismatched, its sheet.
+    let mut n = FakeNode::sample();
+    let mut ui = open_setting(&mut n, Page::Bluetooth, SettingId::BlePin, t);
+    type_str(&mut ui, &mut n, "654321", t);
+    key(&mut ui, &mut n, 13, t);
+    type_str(&mut ui, &mut n, "65", t);
+    out.push(("settings-pin-editor", ui));
+    let mut ui = open_setting(&mut n, Page::Bluetooth, SettingId::BlePin, t);
+    type_str(&mut ui, &mut n, "654321", t);
+    key(&mut ui, &mut n, 9, t);
+    out.push(("settings-pin-shown", ui));
+    let mut ui = open_setting(&mut n, Page::Bluetooth, SettingId::BlePin, t);
+    type_str(&mut ui, &mut n, "654321", t);
+    key(&mut ui, &mut n, 13, t);
+    type_str(&mut ui, &mut n, "654322", t);
+    out.push(("settings-pin-mismatch", ui));
+    let mut ui = open_setting(&mut n, Page::Bluetooth, SettingId::BlePin, t);
+    type_str(&mut ui, &mut n, "012345", t);
+    out.push(("settings-pin-leading-zero", ui));
+    let mut ui = open_setting(&mut n, Page::Bluetooth, SettingId::BlePin, t);
+    type_str(&mut ui, &mut n, "654321", t);
+    key(&mut ui, &mut n, 13, t);
+    type_str(&mut ui, &mut n, "654321", t);
+    key(&mut ui, &mut n, 13, t);
+    out.push(("settings-pin-confirm", ui));
+    let mut n = FakeNode::sample();
+    let mut ui = open_setting(&mut n, Page::Bluetooth, SettingId::BleName, t);
+    type_str(&mut ui, &mut n, "-ble", t);
+    out.push(("settings-ble-name-editor", ui));
+
+    // The custom radio editor: as opened, edited, an invalid frequency, a refusal, its sheet.
+    let mut n = FakeNode::sample();
+    let mut ui = open_page(&mut n, Page::Radio, t);
+    focus_row(&mut ui, &mut n, Kind::CustomRadio, t);
+    key(&mut ui, &mut n, 13, t);
+    out.push(("settings-custom-radio", ui));
+    let custom = |n: &mut FakeNode| {
+        let mut ui = open_page(n, Page::Radio, t);
+        focus_row(&mut ui, n, Kind::CustomRadio, t);
+        key(&mut ui, n, 13, t);
+        type_str(&mut ui, n, "906.875", t);
+        ball(&mut ui, n, 0, 1, t);
+        key(&mut ui, n, b'+', t);
+        key(&mut ui, n, b'+', t);
+        ball(&mut ui, n, 0, 1, t);
+        key(&mut ui, n, b'+', t);
+        key(&mut ui, n, b'+', t);
+        ui
+    };
+    out.push(("settings-custom-radio-edited", custom(&mut n)));
+    let mut ui = open_page(&mut n, Page::Radio, t);
+    focus_row(&mut ui, &mut n, Kind::CustomRadio, t);
+    key(&mut ui, &mut n, 13, t);
+    type_str(&mut ui, &mut n, "3000", t);
+    out.push(("settings-custom-radio-invalid", ui));
+    let mut ui = custom(&mut n);
+    key(&mut ui, &mut n, 13, t);
+    out.push(("settings-custom-radio-confirm", ui));
+    let mut n = FakeNode::sample();
+    n.refuse = Some((SettingId::Radio, "Error: unsupported radio params"));
+    let mut ui = custom(&mut n);
+    key(&mut ui, &mut n, 13, t);
+    ball(&mut ui, &mut n, 0, -1, t);
+    key(&mut ui, &mut n, 13, t);
+    ui.sync(&mut n, t + 10);
+    out.push(("settings-custom-radio-refused", ui));
+
+    // Toggles: saved (the hint bar says so), refused in the node's words, a confirm toggle.
+    let mut n = FakeNode::sample();
+    let mut ui = open_page(&mut n, Page::RadioAdvanced, t);
+    focus_row(&mut ui, &mut n, Kind::Setting(SettingId::MultiAcks), t);
+    key(&mut ui, &mut n, 13, t);
+    ui.sync(&mut n, t + 10);
+    out.push(("settings-toggle-saved", ui));
+    let mut n = FakeNode::sample();
+    n.refuse = Some((SettingId::MultiAcks, "Error: not now"));
+    let mut ui = open_page(&mut n, Page::RadioAdvanced, t);
+    focus_row(&mut ui, &mut n, Kind::Setting(SettingId::MultiAcks), t);
+    key(&mut ui, &mut n, 13, t);
+    ui.sync(&mut n, t + 10);
+    out.push(("settings-toggle-refused", ui));
+    let mut n = FakeNode::sample();
+    let mut ui = open_page(&mut n, Page::Bluetooth, t);
+    key(&mut ui, &mut n, 13, t);
+    out.push(("settings-ble-off-confirm", ui));
+    let mut n = FakeNode::sample();
+    let mut ui = open_page(&mut n, Page::RadioAdvanced, t);
+    focus_row(&mut ui, &mut n, Kind::Setting(SettingId::ClientRepeat), t);
+    key(&mut ui, &mut n, 13, t);
+    out.push(("settings-repeat-confirm", ui));
+    // The fixed latitude editor (a decimal field).
+    let mut n = FakeNode::sample();
+    n.put(SettingId::AdvertLocation, SettingValue::Int(2));
+    let mut ui = open_setting(&mut n, Page::Location, SettingId::FixedLat, t);
+    key(&mut ui, &mut n, 8, t);
+    key(&mut ui, &mut n, 8, t);
+    out.push(("settings-decimal-editor", ui));
+    let mut n = FakeNode::sample();
+    n.status.gps = Some(SAMPLE_GPS_FIX);
+    let mut ui = open_page(&mut n, Page::Location, t);
+    focus_row(
+        &mut ui,
+        &mut n,
+        Kind::Setting(SettingId::SetLocationFromGps),
+        t,
+    );
+    key(&mut ui, &mut n, 13, t);
+    out.push(("settings-set-location-confirm", ui));
+
+    // The Danger zone: restart, power off, and the factory reset's two steps.
+    let mut n = FakeNode::sample();
+    let mut ui = open_page(&mut n, Page::Danger, t);
+    key(&mut ui, &mut n, 13, t);
+    out.push(("settings-danger-restart", ui));
+    let mut ui = open_page(&mut n, Page::Danger, t);
+    focus_row(&mut ui, &mut n, Kind::Setting(SettingId::PowerOff), t);
+    key(&mut ui, &mut n, 13, t);
+    out.push(("settings-danger-power-off", ui));
+    let reset = |n: &mut FakeNode| {
+        let mut ui = open_page(n, Page::Danger, t);
+        focus_row(&mut ui, n, Kind::Setting(SettingId::FactoryReset), t);
+        key(&mut ui, n, 13, t);
+        ui
+    };
+    out.push(("settings-reset-sheet", reset(&mut n)));
+    let mut ui = reset(&mut n);
+    ball(&mut ui, &mut n, 0, -1, t);
+    key(&mut ui, &mut n, 13, t);
+    type_str(&mut ui, &mut n, "zdeck", t);
+    out.push(("settings-reset-typing", ui));
+    let mut ui = reset(&mut n);
+    ball(&mut ui, &mut n, 0, -1, t);
+    key(&mut ui, &mut n, 13, t);
+    type_str(&mut ui, &mut n, "ZDeck01", t);
+    out.push(("settings-reset-match", ui));
+    let mut ui = reset(&mut n);
+    ball(&mut ui, &mut n, 0, -1, t);
+    key(&mut ui, &mut n, 13, t);
+    type_str(&mut ui, &mut n, "ZDeck01", t);
+    key(&mut ui, &mut n, 13, t);
+    out.push(("settings-reset-erasing", ui));
+    let mut n2 = FakeNode::sample();
+    n2.status.name = Name::new();
+    let _ = n2.status.name.push_str("Zo\u{eb} Deck");
+    let mut ui = reset(&mut n2);
+    ball(&mut ui, &mut n2, 0, -1, t);
+    key(&mut ui, &mut n2, 13, t);
+    type_str(&mut ui, &mut n2, "ERA", t);
+    out.push(("settings-reset-erase-fallback", ui));
 }
 
 /// A synced UI on the Storage screen of a node whose card is in `state` (the node's other

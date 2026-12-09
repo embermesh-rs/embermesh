@@ -206,6 +206,32 @@ pub fn button(
     label_center(c, Face::Body, r, text_s, if enabled { TEXT } else { DIM });
 }
 
+/// A chip: a small toggle-like button. `on` fills it with the accent; `focused` outlines it.
+pub fn chip(c: &mut Canvas<'_>, r: Rect, text_s: &str, on: bool, focused: bool, accent: Rgb565) {
+    c.fill_rect(r, if on { accent } else { SURFACE });
+    outline(
+        c,
+        r,
+        if focused {
+            TEXT
+        } else if on {
+            accent
+        } else {
+            FOCUS
+        },
+    );
+    label_center(c, Face::Body, r, text_s, if on { BG } else { TEXT });
+}
+
+/// A 12 px check box at (`x`, `y`), ticked with a filled square.
+pub fn checkbox(c: &mut Canvas<'_>, x: i32, y: i32, ticked: bool, accent: Rgb565) {
+    outline(c, rect(x, y, 12, 12), if ticked { accent } else { TEXT2 });
+    c.fill_rect(rect(x + 1, y + 1, 10, 10), BG);
+    if ticked {
+        c.fill_rect(rect(x + 3, y + 3, 6, 6), accent);
+    }
+}
+
 /// Draws a 1 px outline.
 pub fn outline(c: &mut Canvas<'_>, r: Rect, color: Rgb565) {
     if r.w < 2 || r.h < 2 {

@@ -89,7 +89,13 @@ fn the_storage_tile_and_the_settings_row_follow_the_card() {
     assert_eq!(tile_line(&ui), "SD ok");
     let st = ui.status.clone().expect("status");
     assert_eq!(
-        settings::entry_summary(settings::Entry::Storage, &st, &ui.storage).as_str(),
+        settings::entry_summary(
+            settings::Entry::Page(settings::Page::Storage),
+            &st,
+            &ui.storage,
+            &ui.settings_states
+        )
+        .as_str(),
         "Ready"
     );
     // 2900 of 15193 MB free: 80% used, rounded down.
@@ -109,7 +115,13 @@ fn the_storage_tile_and_the_settings_row_follow_the_card() {
     assert_eq!(tile_line(&ui), "Backup 42%");
     let st = ui.status.clone().expect("status");
     assert_eq!(
-        settings::entry_summary(settings::Entry::Storage, &st, &ui.storage).as_str(),
+        settings::entry_summary(
+            settings::Entry::Page(settings::Page::Storage),
+            &st,
+            &ui.storage,
+            &ui.settings_states
+        )
+        .as_str(),
         "Backing up 42%"
     );
     // A card of size zero cannot divide by zero.
@@ -139,9 +151,13 @@ fn s_opens_storage_from_home_and_settings_and_back_returns_there() {
     assert!(ui.storage_open());
     ball(&mut ui, &mut n, -1, 0, T);
     assert_eq!(ui.section(), Some(Section::Settings));
-    for _ in 0..3 {
+    for _ in 0..6 {
         ball(&mut ui, &mut n, 0, 1, T);
     }
+    assert_eq!(
+        ui.menu.get(ui.settings_sel),
+        Some(&settings::Entry::Page(settings::Page::Storage))
+    );
     ui.input(InputEvent::Click, &mut n, T);
     assert!(ui.storage_open());
     key(&mut ui, &mut n, 8, T);
@@ -166,7 +182,9 @@ fn tapping_the_storage_tile_or_the_settings_row_opens_storage() {
     assert!(!ui.storage_open());
     assert_eq!(ui.screen(), Screen::Home);
     key(&mut ui, &mut n, b'e', T0 + 2000);
-    let (x, y) = center(settings::menu_row(3));
+    let (x, y) = center(settings::menu_row(5));
+    drag(&mut ui, &mut n, (160, 200), (160, 170), T0 + 2500, 100);
+    assert_eq!(ui.menu_top, 1);
     tap(&mut ui, &mut n, x, y, T0 + 3000);
     assert!(ui.storage_open());
     tap(&mut ui, &mut n, 20, 18, T0 + 4000); // the target reaches into the status bar

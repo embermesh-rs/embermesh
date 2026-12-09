@@ -15,13 +15,16 @@
 //!
 //! Targets of the COARSE UI: the six Home tiles and the strip rows (while a quick reply is typed,
 //! only the row it answers, which opens the full chat with the draft); in a section the
-//! "‹ Home" back target, the header filter pills and the rows; in a settings editor its buttons
-//! (Save, Cancel, - and +) and the preset rows (a tap asks to confirm that preset; a drag
-//! scrolls the list). A touch during the boot splash only ends it.
+//! "‹ Home" back target, the header filter pills and the rows; in a settings editor its buttons,
+//! chips, fields and rows ([`crate::screens::editor::Hit`]; a drag scrolls a picker or a list).
+//! The stepper buttons repeat while held: the one timer of touch input, run by [`Ui::tick`] at
+//! the deadline [`Ui::next_deadline`] offers; a hold that repeated is not also a tap. A touch
+//! during the boot splash only ends it.
 
 use crate::input::{InputEvent, Key, TouchPhase};
 use crate::model::{ConvId, MsgId, UiNode};
 use crate::screens::chat::{COMPOSE_HIT, DRAG_ROW_H, Focus, VIEW};
+use crate::screens::editor::{Ctx, Hit};
 use crate::screens::home;
 use crate::screens::lists;
 use crate::screens::overlay::{Sheet, SheetHit, TOAST_GUARD_MS, TOAST_HIT, TOAST_MS};
@@ -64,16 +67,12 @@ pub(crate) enum Target {
     FilterPill(usize),
     /// The list row at this position among the visible items.
     ListRow(usize),
-    /// Settings menu row `i`.
+    /// Settings menu entry `i`.
     SettingsRow(usize),
-    /// The PIN row of the Bluetooth page.
-    InfoPin,
-    /// The editable row `i` of a Settings page.
+    /// The focusable row `i` of a Settings page.
     InfoEdit(usize),
-    /// A button of the open settings editor.
-    EditButton(crate::screens::edit::Button),
-    /// Preset `i` in the preset editor.
-    PresetRow(usize),
+    /// A touch target of the open settings editor.
+    EditHit(Hit),
     /// Radio action row `i`.
     RadioAction(usize),
     /// Row `i` of the Storage screen.
@@ -103,7 +102,8 @@ enum Surface {
     Info,
     Packets,
     Chat,
-    Presets,
+    Menu,
+    Editor,
 }
 
 /// The overlays at the start of a gesture; any change cancels it.
@@ -168,6 +168,7 @@ impl Ui {
     fn touch_down(&mut self, x: u16, y: u16, node: &mut dyn UiNode) {
         // A second Down while one is active replaces the gesture (also when it is rejected).
         self.gesture = None;
+        self.hold = None;
         if y >= EDGE_BOTTOM_Y || !(EDGE_LEFT_X..=EDGE_RIGHT_X).contains(&x) {
             return;
         }
@@ -216,10 +217,13 @@ impl Ui {
             }
             Target::SettingsRow(i) => self.settings_sel = i,
             Target::InfoEdit(i) => self.info_sel = i,
-            Target::PresetRow(i) => {
-                if let Some(crate::screens::edit::Editor::Preset { sel, .. }) = self.edit.as_mut() {
-                    *sel = i;
-                }
+            Target::EditHit(h) if h.repeats() => {
+                self.hold = Some(super::Hold {
+                    hit: h,
+                    down_ms: now,
+                    next_ms: now.wrapping_add(super::HOLD_DELAY_MS),
+                    fired: 0,
+                });
             }
             Target::RadioAction(i) => self.radio.sel = i,
             Target::SheetButton(i) => {
@@ -261,6 +265,7 @@ impl Ui {
             return;
         }
         let Some(mut g) = self.gesture.take() else {
+            self.hold = None;
             return;
         };
         if !up {
@@ -269,8 +274,15 @@ impl Ui {
         if (x as i32, y as i32) != (g.x, g.y) || !up {
             self.advance(&mut g, x as i32, y as i32, node);
         }
+        if g.dead || g.dragging {
+            self.hold = None;
+        }
         if !up {
             self.gesture = Some(g);
+            return;
+        }
+        // A held button that repeated has done its work: the lift is not also a tap.
+        if self.hold.take().is_some_and(|h| h.fired > 0) {
             return;
         }
         if g.dead || g.dragging || g.overlays != self.overlays() {
@@ -324,10 +336,14 @@ impl Ui {
     fn drag(&mut self, g: &mut Gesture, dy: i32, node: &mut dyn UiNode) {
         let row_h = match g.surface {
             Some(Surface::List) => ROW_H as i32,
-            Some(Surface::Info) => settings::ROW_H as i32,
+            Some(Surface::Info) => settings::DRAG_ROW_H as i32,
+            Some(Surface::Menu) => settings::MENU_ROW_H as i32,
             Some(Surface::Packets) => radio::PACKET_ROW_H as i32,
             Some(Surface::Chat) => DRAG_ROW_H,
-            Some(Surface::Presets) => crate::screens::edit::PRESET_ROW_H as i32,
+            Some(Surface::Editor) => match self.edit.as_ref().and_then(|e| e.scroll_row_h()) {
+                Some(h) => h as i32,
+                None => return,
+            },
             None => return,
         };
         let rows = dy / row_h;
@@ -351,16 +367,28 @@ impl Ui {
                     .min(max);
             }
             Some(Surface::Info) => {
-                let max = self.info_rows.len().saturating_sub(settings::VISIBLE);
-                self.info_top = self
-                    .info_top
+                if let Some(page) = self.settings_page {
+                    let max = settings::max_top(&self.info_rows, settings::rows_area(page));
+                    self.info_top = self
+                        .info_top
+                        .saturating_add_signed(-delta as isize)
+                        .min(max);
+                }
+            }
+            Some(Surface::Menu) => {
+                let max = self.menu.len().saturating_sub(settings::MENU_ROWS);
+                self.menu_top = self
+                    .menu_top
                     .saturating_add_signed(-delta as isize)
                     .min(max);
             }
             Some(Surface::Chat) => self.drag_chat(delta, node),
-            Some(Surface::Presets) => {
+            Some(Surface::Editor) => {
                 if let Some(ed) = self.edit.as_mut() {
-                    ed.scroll(-delta as isize);
+                    let ctx = Ctx {
+                        contacts: &self.contacts,
+                    };
+                    ed.scroll(-delta as isize, ctx);
                 }
             }
             None => {}
@@ -417,13 +445,11 @@ impl Ui {
                 }
             }
             Target::SettingsRow(i) => self.settings_open(i),
-            Target::InfoPin => self.reveal_pin(),
             Target::InfoEdit(i) => {
                 self.info_sel = i;
-                self.page_enter();
+                self.page_enter(node);
             }
-            Target::EditButton(b) => self.editor_button(b),
-            Target::PresetRow(i) => self.editor_pick(i),
+            Target::EditHit(h) => self.editor_tap(h, node),
             Target::RadioAction(i) => self.radio_activate(i),
             Target::StorageRow(i) => self.storage_activate(i, node),
             Target::PassButton => self.pass_button(),
@@ -551,32 +577,29 @@ impl Ui {
             }
             Section::Settings if self.edit.is_some() => {
                 if let Some(ed) = &self.edit {
-                    if let Some(b) = ed.button_at(x, y) {
-                        return Target::EditButton(b);
-                    }
-                    if let Some(i) = ed.preset_at(y) {
-                        return Target::PresetRow(i);
+                    let ctx = Ctx {
+                        contacts: &self.contacts,
+                    };
+                    if let Some(h) = ed.hit(x, y, ctx) {
+                        return Target::EditHit(h);
                     }
                 }
             }
             Section::Settings => match self.settings_page {
                 None if self.status.is_some() => {
-                    if let Some(i) = (0..settings::Entry::ALL.len())
+                    if let Some(i) = (0..settings::MENU_ROWS)
                         .find(|&i| settings::menu_row(i).contains(xi, yi))
+                        .map(|i| self.menu_top + i)
+                        .filter(|&i| i < self.menu.len())
                     {
                         return Target::SettingsRow(i);
                     }
                 }
-                Some(_)
-                    if let Some(i) =
-                        settings::edit_row_at(&self.info_rows, self.info_top, x, y) =>
-                {
-                    return Target::InfoEdit(i);
-                }
-                Some(settings::Entry::Bluetooth)
-                    if settings::pin_row_hit(&self.info_rows, self.info_top, x, y) =>
-                {
-                    return Target::InfoPin;
+                Some(page) => {
+                    let area = settings::rows_area(page);
+                    if let Some(i) = settings::row_at(&self.info_rows, self.info_top, area, x, y) {
+                        return Target::InfoEdit(i);
+                    }
                 }
                 _ => {}
             },
@@ -620,9 +643,9 @@ impl Ui {
                 self.loaded.then_some(Surface::List)
             }
             Screen::Section(Section::Settings) => match &self.edit {
-                Some(crate::screens::edit::Editor::Preset { .. }) => Some(Surface::Presets),
-                Some(_) => None,
-                None => self.settings_page.map(|_| Surface::Info),
+                Some(e) => e.scroll_row_h().map(|_| Surface::Editor),
+                None if self.settings_page.is_some() => Some(Surface::Info),
+                None => Some(Surface::Menu),
             },
             Screen::Section(Section::Radio) => self.radio.packets.then_some(Surface::Packets),
             _ => None,

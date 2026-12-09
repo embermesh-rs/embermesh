@@ -16,7 +16,7 @@ use crate::screens::chat::{COMPOSE, Focus};
 use crate::screens::home::{self, QUICK_FIELD, StripKind};
 use crate::screens::overlay::{Sheet, TOAST};
 use crate::screens::radio;
-use crate::screens::settings::{self, Entry};
+use crate::screens::settings::{self, Entry, Kind, Page};
 use crate::sim::*;
 use crate::{STRIP_PIXELS, theme};
 
@@ -322,6 +322,7 @@ fn next_deadline_reports_the_earliest_timer() {
     let mut ui = settled(&mut n);
     assert_eq!(ui.next_deadline(), Some(1000 + SCREEN_TIMEOUT_MS));
     open_bluetooth(&mut ui, &mut n, 3000);
+    focus_show_pin(&mut ui, &mut n, 3500);
     key(&mut ui, &mut n, 13, 4000);
     assert_eq!(ui.next_deadline(), Some(4000 + PIN_REVEAL_MS));
     ui.tick(&mut n, 4000 + PIN_REVEAL_MS);
@@ -335,7 +336,18 @@ fn open_bluetooth(ui: &mut Ui, n: &mut FakeNode, now: u32) {
     ball(ui, n, 0, 1, now);
     ball(ui, n, 0, 1, now);
     key(ui, n, 13, now);
-    assert_eq!(ui.settings_page, Some(Entry::Bluetooth));
+    assert_eq!(ui.settings_page, Some(Page::Bluetooth));
+}
+
+/// Moves the focus of the Bluetooth page to its Show PIN row.
+fn focus_show_pin(ui: &mut Ui, n: &mut FakeNode, now: u32) {
+    for _ in 0..10 {
+        if ui.info_rows.get(ui.info_sel).map(|r| r.kind) == Some(Kind::ShowPin) {
+            return;
+        }
+        ball(ui, n, 0, 1, now);
+    }
+    panic!("no Show PIN row");
 }
 
 #[test]
@@ -343,6 +355,7 @@ fn pin_is_masked_until_enter_and_hides_after_ten_seconds() {
     let mut n = FakeNode::sample();
     let mut ui = settled(&mut n);
     open_bluetooth(&mut ui, &mut n, T);
+    focus_show_pin(&mut ui, &mut n, T);
     let pin = |ui: &Ui| {
         ui.info_rows
             .iter()
@@ -374,8 +387,7 @@ fn pin_is_masked_until_enter_and_hides_after_ten_seconds() {
     ball(&mut ui, &mut n, 0, -1, 20_002);
     ball(&mut ui, &mut n, 0, -1, 20_002);
     key(&mut ui, &mut n, 13, 20_002); // Device page
-    assert_eq!(ui.settings_page, Some(Entry::Device));
-    key(&mut ui, &mut n, 13, 20_003);
+    assert_eq!(ui.settings_page, Some(Page::Device));
     assert!(pin(&ui).is_none());
 }
 
@@ -936,12 +948,12 @@ fn sub_pages_go_back_one_step() {
     // Settings page -> menu -> Home.
     key(&mut ui, &mut n, b'e', T);
     key(&mut ui, &mut n, 13, T);
-    assert_eq!(ui.settings_page, Some(Entry::Device));
+    assert_eq!(ui.settings_page, Some(Page::Device));
     ball(&mut ui, &mut n, -1, 0, T);
     assert_eq!(ui.settings_page, None);
     assert_eq!(ui.section(), Some(Section::Settings));
     ball(&mut ui, &mut n, 1, 0, T);
-    assert_eq!(ui.settings_page, Some(Entry::Device), "right opens too");
+    assert_eq!(ui.settings_page, Some(Page::Device), "right opens too");
     key(&mut ui, &mut n, 8, T);
     key(&mut ui, &mut n, 8, T);
     assert_eq!(ui.screen(), Screen::Home);
@@ -966,45 +978,53 @@ fn settings_is_split_into_pages() {
     let mut ui = settled(&mut n);
     key(&mut ui, &mut n, b'e', T);
     assert!(ui.info_rows.is_empty(), "the menu has no fact rows");
+    assert_eq!(
+        ui.menu,
+        Page::MENU.map(Entry::Page).to_vec(),
+        "every page, in order, and no restart row"
+    );
     let labels = |ui: &Ui| -> Vec<&'static str> { ui.info_rows.iter().map(|r| r.label).collect() };
     let mut seen = Vec::new();
-    for (i, e) in Entry::ALL.into_iter().enumerate() {
-        if e == Entry::Storage {
+    for i in 0..ui.menu.len() {
+        let Entry::Page(p) = ui.menu[i] else {
+            unreachable!()
+        };
+        if p == Page::Storage {
             continue;
         }
         ui.settings_open(i);
-        assert_eq!(ui.settings_page, Some(e));
+        assert_eq!(ui.settings_page, Some(p));
         let l = labels(&ui);
-        assert!(!l.is_empty(), "{e:?}");
-        assert!(l.len() <= 13, "{e:?}: a page is short, not one long list");
-        seen.push((e, l));
+        assert!(!l.is_empty(), "{p:?}");
+        assert!(l.len() <= 18, "{p:?}: a page is short, not one long list");
+        seen.push((p, l));
         key(&mut ui, &mut n, 8, T);
     }
-    let has = |e: Entry, label: &str| {
+    let has = |e: Page, label: &str| {
         seen.iter()
             .find(|(p, _)| *p == e)
             .is_some_and(|(_, l)| l.contains(&label))
     };
-    assert!(has(Entry::Device, "Name") && has(Entry::Device, "Public key"));
-    assert!(has(Entry::Device, "Battery"));
-    assert!(has(Entry::Radio, "Frequency") && has(Entry::Radio, "Coding rate"));
-    assert!(has(Entry::Bluetooth, "PIN") && has(Entry::Bluetooth, "Link"));
-    assert!(!has(Entry::Device, "PIN") && !has(Entry::Radio, "PIN"));
-    // Enter reveals the PIN only on the Bluetooth page.
+    assert!(has(Page::Device, "Name") && has(Page::Device, "Public key"));
+    assert!(has(Page::Device, "Battery") && has(Page::Device, "Low battery alert"));
+    assert!(has(Page::Radio, "Frequency") && has(Page::Radio, "Coding rate"));
+    assert!(has(Page::Radio, "Custom radio") && has(Page::Radio, "Advanced..."));
+    assert!(has(Page::Bluetooth, "PIN") && has(Page::Bluetooth, "Link"));
+    assert!(has(Page::Mesh, "Flood retries") && has(Page::Display, "Brightness"));
+    assert!(has(Page::Danger, "Factory reset"));
+    assert!(!has(Page::Device, "PIN") && !has(Page::Radio, "PIN"));
+    // Enter on the Device page edits the name; the PIN shows only on the Bluetooth page.
     ui.settings_open(0);
-    key(&mut ui, &mut n, 13, T);
     assert_ne!(ui.next_deadline(), Some(T + PIN_REVEAL_MS));
     assert!(ui.info_rows.iter().all(|r| r.value.as_str() != "123456"));
     // Each menu row has its summary.
     let st = ui.status.clone().expect("status");
-    assert_eq!(
-        settings::entry_summary(Entry::Device, &st, &ui.storage).as_str(),
-        "ZDeck01 \u{b7} v1.19.0.1"
-    );
-    assert_eq!(
-        settings::entry_summary(Entry::Bluetooth, &st, &ui.storage).as_str(),
-        "Connected \u{b7} Paired"
-    );
+    let sum =
+        |e: Page| settings::entry_summary(Entry::Page(e), &st, &ui.storage, &ui.settings_states);
+    assert_eq!(sum(Page::Device).as_str(), "ZDeck01 \u{b7} v1.19.0.1");
+    assert_eq!(sum(Page::Bluetooth).as_str(), "Connected \u{b7} Paired");
+    assert_eq!(sum(Page::Display).as_str(), "60 s \u{b7} 100 %");
+    assert_eq!(sum(Page::Mesh).as_str(), "Auto-add: Chat, Repeater");
 }
 
 #[test]
@@ -1012,8 +1032,13 @@ fn settings_pages_scroll_without_overshooting() {
     let mut n = FakeNode::sample();
     let mut ui = settled(&mut n);
     key(&mut ui, &mut n, b'e', T);
-    ui.settings_open(4); // Keys
-    let max = ui.info_rows.len().saturating_sub(settings::VISIBLE);
+    let keys = ui
+        .menu
+        .iter()
+        .position(|e| *e == Entry::Page(Page::Keys))
+        .expect("Keys");
+    ui.settings_open(keys);
+    let max = settings::max_top(&ui.info_rows, settings::rows_area(Page::Keys));
     assert!(max > 0, "the help scrolls");
     for _ in 0..200 {
         ball(&mut ui, &mut n, 0, 1, T);
@@ -1023,6 +1048,7 @@ fn settings_pages_scroll_without_overshooting() {
         ball(&mut ui, &mut n, 0, -1, T);
     }
     assert_eq!(ui.info_top, 0);
+    key(&mut ui, &mut n, b' ', T);
     key(&mut ui, &mut n, b' ', T);
     key(&mut ui, &mut n, b' ', T);
     assert_eq!(ui.info_top, max);

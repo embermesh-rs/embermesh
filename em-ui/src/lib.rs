@@ -27,6 +27,9 @@ pub mod paint;
 mod polish_tests;
 pub mod presets;
 pub mod screens;
+pub mod setting;
+#[cfg(test)]
+mod settings_tests;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim;
 #[cfg(test)]

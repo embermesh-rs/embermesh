@@ -2,6 +2,7 @@
 
 pub mod chat;
 pub mod edit;
+pub mod editor;
 pub mod home;
 pub mod lists;
 pub mod overlay;

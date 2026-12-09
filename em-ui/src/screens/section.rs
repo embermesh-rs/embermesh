@@ -104,17 +104,18 @@ pub fn paint_header(p: &mut Paint<'_, '_>, h: &Header<'_>) {
 fn draw_header(c: &mut Canvas<'_>, h: &Header<'_>) {
     c.fill_rect(HEADER, SURFACE);
     let (y, hh) = (HEADER.y as i32, HEADER.h as i32 - 2);
-    chevron(c, 8, y + hh / 2, h.accent);
-    widgets::label(
-        c,
-        Face::Body,
-        18,
-        y,
-        hh,
-        BACK_HIT.w as i32 - 22,
-        h.back,
-        TEXT2,
-    );
+    // No back target (a screen nothing may leave): no chevron either.
+    if !h.back.is_empty() {
+        chevron(c, 8, y + hh / 2, h.accent);
+    }
+    // A page name too long for the back target ("Danger zone") reads "Back" rather than cut.
+    let room = BACK_HIT.w as i32 - 22;
+    let back = if crate::text::width(&Face::Body.font(), h.back) as i32 > room {
+        "Back"
+    } else {
+        h.back
+    };
+    widgets::label(c, Face::Body, 18, y, hh, room, back, TEXT2);
     // A hairline between the back target and the title.
     c.fill_rect(rect(BACK_HIT.w as i32, y + 5, 1, hh - 10), FOCUS);
     let right_w = match h.pills {

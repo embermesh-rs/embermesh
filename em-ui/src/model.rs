@@ -1,4 +1,7 @@
 //! The UI <-> node contract: plain data types and the [`UiNode`] trait the UI drives.
+//!
+//! Settings: one generic API for every row of the Settings pages; see [`SettingId`] and the
+//! notes above it.
 
 /// Longest stored name, in bytes.
 pub const NAME_MAX: usize = 32;
@@ -719,6 +722,987 @@ impl core::fmt::Debug for Passphrase {
     }
 }
 
+// ---- generic settings ---------------------------------------------------------------------------
+//
+// Every setting the Settings pages can edit, behind one small API. For the UI:
+//
+// - Each row is a [`SettingId`]. [`SettingId::ALL`] lists them in menu order and
+//   [`SettingId::page`] says which page each belongs to.
+// - [`UiNode::setting`] returns a [`SettingState`]: the descriptor ([`SettingDesc`]: what editor
+//   to use ([`SettingKind`]), whether a restart is needed, which confirm sheet to show
+//   ([`ConfirmClass`]), whether the node supports it and why not, read-only, and when the row is
+//   greyed ([`SettingDesc::enabled_when`])), the value in effect, and the saved value waiting
+//   for a restart (`pending`). `None`: the node has no settings API (the default) or does not
+//   know this setting; hide the row.
+// - Before Save, [`UiNode::setting_check`] validates a value with no side effect (the default
+//   runs [`SettingDesc::check`]: ranges, lengths, charsets, the PIN rule). The node checks again
+//   when it applies it; its word is final.
+// - [`UiNode::setting_set`] queues the change (one at a time: a second one while the first
+//   waits answers [`SetError::Busy`]). The result comes back from
+//   [`UiNode::take_setting_result`] (poll it on every sync; the node also signals a change). A
+//   refusal carries the node's own message ([`SetError::Refused`], show it as
+//   "Not saved: <reason>"). Actions ([`SettingKind::Action`]: restart, power off, factory reset,
+//   set fixed location from GPS) take [`SettingValue::Action`].
+// - Lists ([`SettingKind::List`], the find-me allow list) change with
+//   [`UiNode::setting_list_add`] and [`UiNode::setting_list_remove`], one entry per call, by the
+//   contact's 8-byte key prefix ([`ContactSummary::key_prefix8`]).
+// - [`UiNode::settings_rev`] moves whenever any value (or `pending`) may have changed, from the
+//   screen or from the phone app or the CLI: read the visible rows again then.
+//   [`UiNode::restart_pending`] is true while any saved value waits for a restart (the menu's
+//   "Restart to apply" row).
+// - Display prefs: [`UiNode::display_prefs`] gives the screen timeout, brightness and
+//   wake-on-message the UI must apply ([`DisplayPrefs`]); they are also ordinary settings
+//   ([`SettingId::ScreenTimeout`], [`SettingId::Brightness`], [`SettingId::WakeOnMessage`]).
+//   [`UiNode::preview_brightness`] lights the panel at a value while its editor is open
+//   (`None` ends the preview and goes back to the saved value).
+//
+// The older name/radio/TX/restart calls ([`SettingsCommand`], [`UiNode::settings_command`],
+// [`NodeEvent::Settings`]) keep working; the same settings are also reachable here.
+
+/// The rule a time zone off the quarter hour breaks.
+pub const TZ_STEP_RULE: &str = "Time zone must be in 15-minute steps";
+
+/// Longest message a refusal carries, in bytes (a longer node reply is cut at a character
+/// boundary).
+pub const REASON_MAX: usize = 64;
+/// Most entries a list setting holds.
+pub const SETTING_LIST_MAX: usize = 8;
+/// A list entry: the first 8 bytes of a contact's public key.
+pub type KeyPrefix = [u8; 8];
+/// The entries of a list setting.
+pub type KeyList = heapless::Vec<KeyPrefix, SETTING_LIST_MAX>;
+
+/// One row of the Settings pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SettingId {
+    // Device
+    /// Node name (`set name`).
+    Name,
+    /// Low battery alert, mV (`set v.batteryalert`): Off, Default or 1-5000.
+    BatteryAlert,
+    // Radio
+    /// Frequency, bandwidth, SF and CR together (`set radio`); presets and the custom editor.
+    Radio,
+    /// Transmit power, dBm (`set tx`).
+    TxPower,
+    /// Airtime factor 0-9 (`set af`).
+    AirtimeFactor,
+    /// Path hash size: bytes of each repeater ID in a route, 1-3 (`set path.hash.mode` 0-2).
+    PathHashMode,
+    /// Extra acknowledgements for direct messages (`set multi.acks`).
+    MultiAcks,
+    /// RX boosted gain (`set radio.rxgain`).
+    RxGainBoost,
+    /// FEM RX gain (`set radio.fem.rxgain`); unsupported where the board has no switchable FEM.
+    FemRxGain,
+    /// RX duty cycle (`set rxduty`), after a restart.
+    RxDutyCycle,
+    /// Adaptive CAD (`set cad.auto`).
+    CadAuto,
+    /// CAD detection offset (`set cad.offset`).
+    CadOffset,
+    /// CAD probe interval, s; 0 = off (`set probe.interval`).
+    CadProbeInterval,
+    /// CAD busy cap, %; 0 = off (`set cad.busycap`).
+    CadBusyCap,
+    /// Client repeat, off-grid (`set repeat`).
+    ClientRepeat,
+    // Bluetooth
+    /// Bluetooth on or off (after a restart).
+    Bluetooth,
+    /// Bluetooth name (`set ble.name`), after a restart.
+    BleName,
+    /// Pairing PIN (the app's `SET_DEVICE_PIN`), after a restart. Never logged.
+    BlePin,
+    // Mesh
+    /// New contacts wait to be added by hand (the app's manual-add switch).
+    ManualAdd,
+    /// Contact types added automatically: bits [`AUTO_ADD_CHAT`], [`AUTO_ADD_REPEATER`],
+    /// [`AUTO_ADD_ROOM`], [`AUTO_ADD_SENSOR`].
+    AutoAddTypes,
+    /// A full contact table replaces its oldest contact.
+    OverwriteOldest,
+    /// Furthest a contact may be to be added automatically, hops; 0 = any distance.
+    AutoAddMaxHops,
+    /// Contacts allowed to start this node's find-me alert (`set find.allow` / `find.deny`).
+    FindAllow,
+    /// The app's notice contact for node events (`set v.contact`).
+    ContactNotices,
+    /// Flood retries for an unacknowledged direct message; 0 = off (`set flood.retry`).
+    FloodRetries,
+    /// Wait before a flood retry, ms; 0 = auto (`set flood.retry.wait`).
+    FloodRetryWait,
+    /// The default flood scope's name, read-only (the phone app sets it).
+    DefaultFloodScope,
+    /// Damaged-packet recovery: 0 off, 1 on, 2 on for all keys (`dmg on|off`, `set dmg.all`).
+    DataMessages,
+    /// Set the clock from mesh traffic (`set meshtimesync`).
+    MeshTimeSync,
+    /// Time zone offset, minutes (`set tz.offset`, which takes hours).
+    TimeZone,
+    // Location
+    /// Advert location: 0 none, 1 share GPS, 2 fixed (`set advert.loc`).
+    AdvertLocation,
+    /// Fixed latitude, decimal degrees (`set lat`).
+    FixedLat,
+    /// Fixed longitude, decimal degrees (`set lon`).
+    FixedLon,
+    /// Copy the GPS position to the fixed one (`gps setloc`).
+    SetLocationFromGps,
+    /// Telemetry, base: 0 deny, 1 per contact, 2 allow.
+    TelemetryBase,
+    /// Telemetry, location: 0 deny, 1 per contact, 2 allow.
+    TelemetryLocation,
+    /// Telemetry, environment: 0 deny, 1 per contact, 2 allow.
+    TelemetryEnvironment,
+    /// GPS receiver on or off (`gps on|off`).
+    Gps,
+    /// GPS update interval, s; 0 = always on (`set gps duty`).
+    GpsInterval,
+    /// First-fix timeout, s; 0 = no limit (`gps firstfix`).
+    GpsFirstFix,
+    /// Longest GPS standby between fixes, s; 0 = power off between fixes (`set gps standby`).
+    GpsStandby,
+    // Display
+    /// Screen timeout, s.
+    ScreenTimeout,
+    /// Backlight brightness, %.
+    Brightness,
+    /// Wake the screen when a message arrives (while no phone app is connected).
+    WakeOnMessage,
+    // Storage
+    /// Keep extra contacts on the card (`set contacts.overflow`).
+    ContactOverflow,
+    // Danger zone
+    /// Restart now (`reboot`).
+    Restart,
+    /// Power off (`poweroff`).
+    PowerOff,
+    /// Erase identity, contacts, channels, settings and pairings (`erase`).
+    FactoryReset,
+}
+
+/// The Settings page a row belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsPage {
+    /// Device.
+    Device,
+    /// Radio.
+    Radio,
+    /// Radio, Advanced.
+    RadioAdvanced,
+    /// Bluetooth.
+    Bluetooth,
+    /// Mesh.
+    Mesh,
+    /// Location.
+    Location,
+    /// Display.
+    Display,
+    /// Storage.
+    Storage,
+    /// Danger zone.
+    Danger,
+}
+
+/// Auto-add type bit: chat nodes (MeshCore `AUTO_ADD_CHAT`).
+pub const AUTO_ADD_CHAT: u8 = 1 << 1;
+/// Auto-add type bit: repeaters.
+pub const AUTO_ADD_REPEATER: u8 = 1 << 2;
+/// Auto-add type bit: room servers.
+pub const AUTO_ADD_ROOM: u8 = 1 << 3;
+/// Auto-add type bit: sensors.
+pub const AUTO_ADD_SENSOR: u8 = 1 << 4;
+
+/// Characters a text setting accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextCharset {
+    /// Printable UTF-8 without `[ ] \ : , ? *` (the CLI's name rule).
+    Name,
+    /// A signed decimal number: digits, one `.`, a leading `-`.
+    Decimal,
+}
+
+/// A numeric setting's editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntSpec {
+    /// Lowest ordinary value.
+    pub min: i32,
+    /// Highest ordinary value.
+    pub max: i32,
+    /// Up/Down step.
+    pub step: i32,
+    /// The big step of `[-10]`/`[+10]` (0: none).
+    pub coarse: i32,
+    /// Unit shown after the value ("s", "%", "dBm", ...; may be empty).
+    pub unit: &'static str,
+    /// Values outside `min..=max` with a name ("Off", "Auto", "Any", "Default"), shown as a chip
+    /// below `min`. Typing 0 selects the one whose value is 0.
+    pub special: &'static [(i32, &'static str)],
+    /// Log-step mode: Up/Down walk these values instead of `step` (empty: linear).
+    pub log_steps: &'static [i32],
+}
+
+impl IntSpec {
+    /// Whether `v` is in range or one of the special values.
+    pub fn accepts(&self, v: i32) -> bool {
+        (self.min..=self.max).contains(&v) || self.special.iter().any(|&(s, _)| s == v)
+    }
+}
+
+/// One choice of an enum setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnumOption {
+    /// The value ([`SettingValue::Int`]).
+    pub value: i32,
+    /// Label.
+    pub label: &'static str,
+    /// One-line description.
+    pub desc: &'static str,
+}
+
+/// What editor a setting uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingKind {
+    /// On/off ([`SettingValue::Bool`]).
+    Toggle,
+    /// A number ([`SettingValue::Int`]).
+    Int(IntSpec),
+    /// One of a few choices ([`SettingValue::Int`] holding the option's value).
+    Enum(&'static [EnumOption]),
+    /// Several named bits ([`SettingValue::Bits`]): `(mask, label)`.
+    Bits(&'static [(u8, &'static str)]),
+    /// Text ([`SettingValue::Text`]) of at most `max` bytes.
+    Text {
+        /// Longest, in bytes.
+        max: u8,
+        /// Accepted characters.
+        charset: TextCharset,
+    },
+    /// A pairing PIN ([`SettingValue::Pin`]): 0 (the default PIN) or 100000-999999.
+    Pin,
+    /// A list of contacts ([`SettingValue::List`]) of at most `max` entries.
+    List {
+        /// Most entries.
+        max: u8,
+    },
+    /// Frequency, bandwidth, SF and CR ([`SettingValue::Radio`]).
+    Radio,
+    /// A button ([`SettingValue::Action`]).
+    Action,
+}
+
+/// The confirm sheet a change needs before it is sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmClass {
+    /// None: the change applies at once.
+    None,
+    /// Radio change warning; Cancel is the default.
+    Radio,
+    /// Bluetooth on/off warning; Cancel is the default.
+    Ble,
+    /// PIN change warning; Cancel is the default.
+    Pin,
+    /// Client repeat warning; Cancel is the default.
+    Repeat,
+    /// Plain confirmation; Save is the default (set fixed location from GPS).
+    Save,
+    /// Restart now; Restart is the default.
+    Restart,
+    /// Power off warning; Cancel is the default.
+    PowerOff,
+    /// Factory reset: the two-step sheet and typed-name screen.
+    Erase,
+}
+
+/// When a row is usable: another setting's value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Condition {
+    /// The other setting is on, or not 0.
+    NonZero,
+    /// The other setting holds exactly this value.
+    Equals(i32),
+}
+
+/// A setting's descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettingDesc {
+    /// Which setting.
+    pub id: SettingId,
+    /// Editor.
+    pub kind: SettingKind,
+    /// A change applies after a restart (the row shows a "restart" tag).
+    pub restart: bool,
+    /// Confirm sheet.
+    pub confirm: ConfirmClass,
+    /// The node supports it now (false: grey the row and show `reason`).
+    pub supported: bool,
+    /// Why not, when not supported (empty otherwise).
+    pub reason: &'static str,
+    /// Shown, not editable.
+    pub read_only: bool,
+    /// The row is greyed unless this other setting meets the condition.
+    pub enabled_when: Option<(SettingId, Condition)>,
+}
+
+/// A setting's value.
+///
+/// `Debug` never prints a PIN.
+#[derive(Clone, PartialEq, Eq)]
+pub enum SettingValue {
+    /// [`SettingKind::Toggle`].
+    Bool(bool),
+    /// [`SettingKind::Int`] and [`SettingKind::Enum`].
+    Int(i32),
+    /// [`SettingKind::Bits`].
+    Bits(u8),
+    /// [`SettingKind::Text`].
+    Text(Name),
+    /// [`SettingKind::Pin`].
+    Pin(u32),
+    /// [`SettingKind::List`].
+    List(KeyList),
+    /// [`SettingKind::Radio`].
+    Radio(RadioParams),
+    /// [`SettingKind::Action`]: run it.
+    Action,
+}
+
+impl core::fmt::Debug for SettingValue {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            SettingValue::Bool(b) => f.debug_tuple("Bool").field(b).finish(),
+            SettingValue::Int(v) => f.debug_tuple("Int").field(v).finish(),
+            SettingValue::Bits(v) => f.debug_tuple("Bits").field(v).finish(),
+            SettingValue::Text(t) => f.debug_tuple("Text").field(t).finish(),
+            SettingValue::Pin(_) => f.write_str("Pin(<redacted>)"),
+            SettingValue::List(l) => f.debug_tuple("List").field(&l.len()).finish(),
+            SettingValue::Radio(r) => f.debug_tuple("Radio").field(r).finish(),
+            SettingValue::Action => f.write_str("Action"),
+        }
+    }
+}
+
+/// A setting as the node reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingState {
+    /// Descriptor.
+    pub desc: SettingDesc,
+    /// The value in effect.
+    pub value: SettingValue,
+    /// The saved value waiting for a restart, when it differs from `value`.
+    pub pending: Option<SettingValue>,
+}
+
+/// A bounded message: a node's refusal, or the rule a value broke.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Reason {
+    buf: [u8; REASON_MAX],
+    len: u8,
+}
+
+impl Reason {
+    /// An empty message.
+    pub const fn new() -> Self {
+        Reason {
+            buf: [0; REASON_MAX],
+            len: 0,
+        }
+    }
+
+    /// `s`, cut to [`REASON_MAX`] bytes at a character boundary.
+    pub fn from_str_lossy(s: &str) -> Self {
+        let mut n = s.len().min(REASON_MAX);
+        while !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        let mut r = Reason::new();
+        r.buf[..n].copy_from_slice(&s.as_bytes()[..n]);
+        r.len = n as u8; // at most REASON_MAX (64)
+        r
+    }
+
+    /// Bytes that may not be UTF-8 (a node reply), lossily: invalid sequences end the text,
+    /// control bytes become spaces.
+    pub fn from_bytes_lossy(b: &[u8]) -> Self {
+        let valid = match core::str::from_utf8(b) {
+            Ok(s) => s,
+            // The prefix up to the error is valid UTF-8.
+            Err(e) => core::str::from_utf8(&b[..e.valid_up_to()]).unwrap_or_default(),
+        };
+        let mut r = Self::from_str_lossy(valid);
+        for c in &mut r.buf[..usize::from(r.len)] {
+            if *c < 0x20 || *c == 0x7F {
+                *c = b' ';
+            }
+        }
+        r
+    }
+
+    /// The text.
+    pub fn as_str(&self) -> &str {
+        // Only whole UTF-8 characters are ever stored.
+        core::str::from_utf8(&self.buf[..usize::from(self.len)]).unwrap_or_default()
+    }
+}
+
+impl Default for Reason {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl core::fmt::Debug for Reason {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl core::fmt::Display for Reason {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// What a setting change did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetOutcome {
+    /// Saved and in effect.
+    Applied,
+    /// Saved; in effect after a restart.
+    RestartPending,
+    /// The node is restarting (restart, factory reset).
+    Restarting,
+    /// The node is powering off.
+    PoweringOff,
+}
+
+/// Why a setting change was not made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetError {
+    /// Another change is still being applied; try again.
+    Busy,
+    /// Not on this node, not supported now, or read-only.
+    Unavailable,
+    /// The value breaks the descriptor's rule (the UI's check, before the node saw it).
+    Invalid(Reason),
+    /// The node refused it; its own message.
+    Refused(Reason),
+}
+
+/// The result of a [`UiNode::setting_set`] (or a list change).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettingResult {
+    /// Which setting.
+    pub id: SettingId,
+    /// What came of it.
+    pub result: Result<SetOutcome, SetError>,
+}
+
+/// The display preferences the UI applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayPrefs {
+    /// Idle time before the screen goes off, s (5-300).
+    pub screen_off_s: u16,
+    /// Backlight, % (10-100).
+    pub brightness_pct: u8,
+    /// Wake the screen when a message arrives and no phone app is connected.
+    pub wake_on_message: bool,
+}
+
+impl DisplayPrefs {
+    /// The screen timeout in ms.
+    pub fn screen_off_ms(&self) -> u32 {
+        u32::from(self.screen_off_s) * 1000
+    }
+}
+
+impl Default for DisplayPrefs {
+    /// 60 s, full brightness, wake on message (the prefs' defaults).
+    fn default() -> Self {
+        DisplayPrefs {
+            screen_off_s: 60,
+            brightness_pct: 100,
+            wake_on_message: true,
+        }
+    }
+}
+
+const NO_SPECIAL: &[(i32, &str)] = &[];
+const LINEAR: &[i32] = &[];
+
+const fn int(min: i32, max: i32, step: i32, coarse: i32, unit: &'static str) -> SettingKind {
+    SettingKind::Int(IntSpec {
+        min,
+        max,
+        step,
+        coarse,
+        unit,
+        special: NO_SPECIAL,
+        log_steps: LINEAR,
+    })
+}
+
+const fn int_sp(
+    min: i32,
+    max: i32,
+    step: i32,
+    coarse: i32,
+    unit: &'static str,
+    special: &'static [(i32, &'static str)],
+) -> SettingKind {
+    SettingKind::Int(IntSpec {
+        min,
+        max,
+        step,
+        coarse,
+        unit,
+        special,
+        log_steps: LINEAR,
+    })
+}
+
+/// The log steps of the GPS intervals, s.
+pub const GPS_LOG_STEPS: &[i32] = &[10, 30, 60, 300, 900, 3600, 21_600, 86_400, 604_800];
+
+const TELEMETRY: &[EnumOption] = &[
+    EnumOption {
+        value: 0,
+        label: "Deny",
+        desc: "Nobody may request it.",
+    },
+    EnumOption {
+        value: 1,
+        label: "Per contact",
+        desc: "Only contacts you allowed in the phone app.",
+    },
+    EnumOption {
+        value: 2,
+        label: "Allow",
+        desc: "Anyone may request it.",
+    },
+];
+
+const PATH_HASH: &[EnumOption] = &[
+    EnumOption {
+        value: 0,
+        label: "1 byte",
+        desc: "Shortest routes; fine for small meshes.",
+    },
+    EnumOption {
+        value: 1,
+        label: "2 bytes",
+        desc: "The default.",
+    },
+    EnumOption {
+        value: 2,
+        label: "3 bytes",
+        desc: "Safest in very large meshes.",
+    },
+];
+
+const DMG: &[EnumOption] = &[
+    EnumOption {
+        value: 0,
+        label: "Off",
+        desc: "Damaged packets are dropped.",
+    },
+    EnumOption {
+        value: 1,
+        label: "On",
+        desc: "Recover damaged messages from contacts.",
+    },
+    EnumOption {
+        value: 2,
+        label: "All",
+        desc: "Also try keys whose hash does not match.",
+    },
+];
+
+const ADVERT_LOC: &[EnumOption] = &[
+    EnumOption {
+        value: 0,
+        label: "None",
+        desc: "Adverts carry no location.",
+    },
+    EnumOption {
+        value: 1,
+        label: "Share GPS",
+        desc: "Adverts carry the GPS position.",
+    },
+    EnumOption {
+        value: 2,
+        label: "Fixed",
+        desc: "Adverts carry the fixed position below.",
+    },
+];
+
+const AUTO_ADD_BITS: &[(u8, &str)] = &[
+    (AUTO_ADD_CHAT, "Chat"),
+    (AUTO_ADD_REPEATER, "Repeater"),
+    (AUTO_ADD_ROOM, "Room"),
+    (AUTO_ADD_SENSOR, "Sensor"),
+];
+
+impl SettingId {
+    /// Every setting, in menu order.
+    pub const ALL: &'static [SettingId] = &[
+        SettingId::Name,
+        SettingId::BatteryAlert,
+        SettingId::Radio,
+        SettingId::TxPower,
+        SettingId::AirtimeFactor,
+        SettingId::PathHashMode,
+        SettingId::MultiAcks,
+        SettingId::RxGainBoost,
+        SettingId::FemRxGain,
+        SettingId::RxDutyCycle,
+        SettingId::CadAuto,
+        SettingId::CadOffset,
+        SettingId::CadProbeInterval,
+        SettingId::CadBusyCap,
+        SettingId::ClientRepeat,
+        SettingId::Bluetooth,
+        SettingId::BleName,
+        SettingId::BlePin,
+        SettingId::ManualAdd,
+        SettingId::AutoAddTypes,
+        SettingId::OverwriteOldest,
+        SettingId::AutoAddMaxHops,
+        SettingId::FindAllow,
+        SettingId::ContactNotices,
+        SettingId::FloodRetries,
+        SettingId::FloodRetryWait,
+        SettingId::DefaultFloodScope,
+        SettingId::DataMessages,
+        SettingId::MeshTimeSync,
+        SettingId::TimeZone,
+        SettingId::AdvertLocation,
+        SettingId::FixedLat,
+        SettingId::FixedLon,
+        SettingId::SetLocationFromGps,
+        SettingId::TelemetryBase,
+        SettingId::TelemetryLocation,
+        SettingId::TelemetryEnvironment,
+        SettingId::Gps,
+        SettingId::GpsInterval,
+        SettingId::GpsFirstFix,
+        SettingId::GpsStandby,
+        SettingId::ScreenTimeout,
+        SettingId::Brightness,
+        SettingId::WakeOnMessage,
+        SettingId::ContactOverflow,
+        SettingId::Restart,
+        SettingId::PowerOff,
+        SettingId::FactoryReset,
+    ];
+
+    /// The page the row is on.
+    pub fn page(self) -> SettingsPage {
+        use SettingId::*;
+        match self {
+            Name | BatteryAlert => SettingsPage::Device,
+            Radio | TxPower => SettingsPage::Radio,
+            AirtimeFactor | PathHashMode | MultiAcks | RxGainBoost | FemRxGain | RxDutyCycle
+            | CadAuto | CadOffset | CadProbeInterval | CadBusyCap | ClientRepeat => {
+                SettingsPage::RadioAdvanced
+            }
+            Bluetooth | BleName | BlePin => SettingsPage::Bluetooth,
+            ManualAdd | AutoAddTypes | OverwriteOldest | AutoAddMaxHops | FindAllow
+            | ContactNotices | FloodRetries | FloodRetryWait | DefaultFloodScope | DataMessages
+            | MeshTimeSync | TimeZone => SettingsPage::Mesh,
+            AdvertLocation | FixedLat | FixedLon | SetLocationFromGps | TelemetryBase
+            | TelemetryLocation | TelemetryEnvironment | Gps | GpsInterval | GpsFirstFix
+            | GpsStandby => SettingsPage::Location,
+            ScreenTimeout | Brightness | WakeOnMessage => SettingsPage::Display,
+            ContactOverflow => SettingsPage::Storage,
+            Restart | PowerOff | FactoryReset => SettingsPage::Danger,
+        }
+    }
+
+    /// The descriptor as far as it is fixed: what a node reports unless it knows better (it
+    /// fills `supported` and `reason`, and the TX power range from its board).
+    pub fn base_desc(self) -> SettingDesc {
+        use SettingId::*;
+        let (kind, restart, confirm) = match self {
+            Name => (
+                SettingKind::Text {
+                    max: NODE_NAME_MAX as u8,
+                    charset: TextCharset::Name,
+                },
+                false,
+                ConfirmClass::None,
+            ),
+            BatteryAlert => (
+                int_sp(1, 5000, 50, 500, "mV", &[(0, "Off"), (-1, "Default")]),
+                false,
+                ConfirmClass::None,
+            ),
+            Radio => (SettingKind::Radio, true, ConfirmClass::Radio),
+            TxPower => (int(-9, 30, 1, 0, "dBm"), true, ConfirmClass::Radio),
+            AirtimeFactor => (int(0, 9, 1, 0, ""), false, ConfirmClass::None),
+            PathHashMode => (SettingKind::Enum(PATH_HASH), false, ConfirmClass::None),
+            MultiAcks | RxGainBoost | FemRxGain | CadAuto | ManualAdd | OverwriteOldest
+            | ContactNotices | MeshTimeSync | Gps | WakeOnMessage | ContactOverflow => {
+                (SettingKind::Toggle, false, ConfirmClass::None)
+            }
+            RxDutyCycle => (SettingKind::Toggle, true, ConfirmClass::None),
+            CadOffset => (int(-8, 12, 1, 0, ""), false, ConfirmClass::None),
+            CadProbeInterval => (
+                int_sp(10, 255, 5, 30, "s", &[(0, "Off")]),
+                false,
+                ConfirmClass::None,
+            ),
+            CadBusyCap => (
+                int_sp(10, 90, 5, 0, "%", &[(0, "Off")]),
+                false,
+                ConfirmClass::None,
+            ),
+            ClientRepeat => (SettingKind::Toggle, false, ConfirmClass::Repeat),
+            Bluetooth => (SettingKind::Toggle, true, ConfirmClass::Ble),
+            BleName => (
+                SettingKind::Text {
+                    max: NODE_NAME_MAX as u8,
+                    charset: TextCharset::Name,
+                },
+                true,
+                ConfirmClass::None,
+            ),
+            BlePin => (SettingKind::Pin, true, ConfirmClass::Pin),
+            AutoAddTypes => (SettingKind::Bits(AUTO_ADD_BITS), false, ConfirmClass::None),
+            AutoAddMaxHops => (
+                int_sp(1, 64, 1, 10, "hops", &[(0, "Any")]),
+                false,
+                ConfirmClass::None,
+            ),
+            FindAllow => (
+                SettingKind::List {
+                    max: SETTING_LIST_MAX as u8,
+                },
+                false,
+                ConfirmClass::None,
+            ),
+            FloodRetries => (
+                int_sp(1, 3, 1, 0, "", &[(0, "Off")]),
+                false,
+                ConfirmClass::None,
+            ),
+            FloodRetryWait => (
+                int_sp(500, 30_000, 500, 5000, "ms", &[(0, "Auto")]),
+                false,
+                ConfirmClass::None,
+            ),
+            DefaultFloodScope => (
+                SettingKind::Text {
+                    max: 30,
+                    charset: TextCharset::Name,
+                },
+                false,
+                ConfirmClass::None,
+            ),
+            DataMessages => (SettingKind::Enum(DMG), false, ConfirmClass::None),
+            TimeZone => (int(-720, 840, 15, 60, "min"), false, ConfirmClass::None),
+            AdvertLocation => (SettingKind::Enum(ADVERT_LOC), false, ConfirmClass::None),
+            FixedLat | FixedLon => (
+                SettingKind::Text {
+                    max: 12,
+                    charset: TextCharset::Decimal,
+                },
+                false,
+                ConfirmClass::None,
+            ),
+            SetLocationFromGps => (SettingKind::Action, false, ConfirmClass::Save),
+            TelemetryBase | TelemetryLocation | TelemetryEnvironment => {
+                (SettingKind::Enum(TELEMETRY), false, ConfirmClass::None)
+            }
+            GpsInterval => (
+                SettingKind::Int(IntSpec {
+                    min: 10,
+                    max: 604_800,
+                    step: 10,
+                    coarse: 0,
+                    unit: "s",
+                    special: &[(0, "Always on")],
+                    log_steps: GPS_LOG_STEPS,
+                }),
+                false,
+                ConfirmClass::None,
+            ),
+            GpsFirstFix => (
+                SettingKind::Int(IntSpec {
+                    min: 1,
+                    max: 86_400,
+                    step: 10,
+                    coarse: 0,
+                    unit: "s",
+                    special: &[(0, "No limit")],
+                    log_steps: GPS_LOG_STEPS,
+                }),
+                false,
+                ConfirmClass::None,
+            ),
+            GpsStandby => (
+                SettingKind::Int(IntSpec {
+                    min: 1,
+                    max: 604_800,
+                    step: 10,
+                    coarse: 0,
+                    unit: "s",
+                    special: &[(0, "Power off")],
+                    log_steps: GPS_LOG_STEPS,
+                }),
+                false,
+                ConfirmClass::None,
+            ),
+            ScreenTimeout => (int(5, 300, 5, 30, "s"), false, ConfirmClass::None),
+            Brightness => (int(10, 100, 10, 0, "%"), false, ConfirmClass::None),
+            Restart => (SettingKind::Action, false, ConfirmClass::Restart),
+            PowerOff => (SettingKind::Action, false, ConfirmClass::PowerOff),
+            FactoryReset => (SettingKind::Action, false, ConfirmClass::Erase),
+        };
+        let enabled_when = match self {
+            FloodRetryWait => Some((FloodRetries, Condition::NonZero)),
+            FixedLat | FixedLon => Some((AdvertLocation, Condition::Equals(2))),
+            GpsInterval | GpsFirstFix | GpsStandby => Some((Gps, Condition::NonZero)),
+            _ => None,
+        };
+        SettingDesc {
+            id: self,
+            kind,
+            restart,
+            confirm,
+            supported: true,
+            reason: "",
+            read_only: matches!(self, DefaultFloodScope),
+            enabled_when,
+        }
+    }
+}
+
+/// `{}` into a [`Reason`].
+fn reason_fmt(args: core::fmt::Arguments<'_>) -> Reason {
+    let mut s: heapless::String<REASON_MAX> = heapless::String::new();
+    // A longer text is cut: `write_fmt` stops at the first piece that does not fit.
+    let _ = core::fmt::Write::write_fmt(&mut s, args);
+    Reason::from_str_lossy(&s)
+}
+
+/// Whether `t` is a signed decimal number (`-12.5`, `7`, `.5`).
+fn is_decimal(t: &str) -> bool {
+    let body = t.strip_prefix('-').unwrap_or(t);
+    let mut dots = 0;
+    let mut digits = 0;
+    for c in body.chars() {
+        match c {
+            '0'..='9' => digits += 1,
+            '.' => dots += 1,
+            _ => return false,
+        }
+    }
+    digits > 0 && dots <= 1
+}
+
+impl SettingDesc {
+    /// Checks `v` against the descriptor (no side effect): the value's type fits the kind, a
+    /// number is in range or special, text fits its length and charset, a PIN is 0 or
+    /// 100000-999999, a radio is 150-2500 MHz, SF 5-12, CR 5-8. The node checks again.
+    pub fn check(&self, v: &SettingValue) -> Result<(), SetError> {
+        if !self.supported || self.read_only {
+            return Err(SetError::Unavailable);
+        }
+        let bad = |s: &str| Err(SetError::Invalid(Reason::from_str_lossy(s)));
+        match (&self.kind, v) {
+            (SettingKind::Toggle, SettingValue::Bool(_)) => Ok(()),
+            (SettingKind::Int(spec), SettingValue::Int(x)) => {
+                if self.id == SettingId::TimeZone && x % 15 != 0 {
+                    // The clock keeps the offset in quarter hours.
+                    bad(TZ_STEP_RULE)
+                } else if spec.accepts(*x) {
+                    Ok(())
+                } else {
+                    Err(SetError::Invalid(reason_fmt(format_args!(
+                        "Must be {} to {}{}{}",
+                        spec.min,
+                        spec.max,
+                        if spec.unit.is_empty() { "" } else { " " },
+                        spec.unit
+                    ))))
+                }
+            }
+            (SettingKind::Enum(opts), SettingValue::Int(x)) => {
+                if opts.iter().any(|o| o.value == *x) {
+                    Ok(())
+                } else {
+                    bad("Not one of the choices")
+                }
+            }
+            (SettingKind::Bits(names), SettingValue::Bits(b)) => {
+                let all = names.iter().fold(0u8, |a, &(m, _)| a | m);
+                if b & !all == 0 {
+                    Ok(())
+                } else {
+                    bad("Unknown choice")
+                }
+            }
+            (SettingKind::Text { max, charset }, SettingValue::Text(t)) => {
+                if t.is_empty() {
+                    return bad("Must not be empty");
+                }
+                if t.len() > usize::from(*max) {
+                    return Err(SetError::Invalid(reason_fmt(format_args!(
+                        "At most {max} bytes"
+                    ))));
+                }
+                if t.chars().any(char::is_control) {
+                    return bad("No control characters");
+                }
+                match charset {
+                    TextCharset::Name
+                        if t.bytes().any(|b| {
+                            matches!(b, b'[' | b']' | b'\\' | b':' | b',' | b'?' | b'*')
+                        }) =>
+                    {
+                        bad("Cannot contain [ ] \\ : , ? *")
+                    }
+                    TextCharset::Decimal if !is_decimal(t) => bad("Must be a decimal number"),
+                    _ => Ok(()),
+                }
+            }
+            (SettingKind::Pin, SettingValue::Pin(p)) => {
+                if *p == 0 || (100_000..=999_999).contains(p) {
+                    Ok(())
+                } else {
+                    bad("PIN must be 6 digits, not starting with 0, or 0")
+                }
+            }
+            (SettingKind::List { max }, SettingValue::List(l)) => {
+                if l.len() <= usize::from(*max) {
+                    Ok(())
+                } else {
+                    Err(SetError::Invalid(reason_fmt(format_args!(
+                        "List full ({max})"
+                    ))))
+                }
+            }
+            (SettingKind::Radio, SettingValue::Radio(r)) => {
+                if !(150_000..=2_500_000).contains(&r.freq_khz) {
+                    bad("Frequency must be 150 to 2500 MHz")
+                } else if !(5..=12).contains(&r.sf) {
+                    bad("SF must be 5 to 12")
+                } else if !(5..=8).contains(&r.cr) {
+                    bad("CR must be 4/5 to 4/8")
+                } else if r.bw_hz == 0 {
+                    bad("Pick a bandwidth")
+                } else {
+                    Ok(())
+                }
+            }
+            (SettingKind::Action, SettingValue::Action) => Ok(()),
+            _ => bad("Wrong kind of value"),
+        }
+    }
+}
+
 /// What the UI needs from the node.
 ///
 /// Read methods copy out under a short lock: closures must be quick and must not block.
@@ -785,6 +1769,56 @@ pub trait UiNode {
     fn settings_command(&mut self, _cmd: &SettingsCommand) -> Result<(), SettingsError> {
         Err(SettingsError::Unavailable)
     }
+
+    // ---- generic settings (see the notes above [`SettingId`]) -------------------------------
+
+    /// One setting: descriptor, value in effect, and the saved value waiting for a restart.
+    /// `None` (the default): this node has no such setting; hide the row.
+    fn setting(&self, _id: SettingId) -> Option<SettingState> {
+        None
+    }
+    /// Validates `value` for `id` with no side effect. The default checks it against the
+    /// node's descriptor ([`SettingDesc::check`]).
+    fn setting_check(&self, id: SettingId, value: &SettingValue) -> Result<(), SetError> {
+        match self.setting(id) {
+            Some(s) => s.desc.check(value),
+            None => Err(SetError::Unavailable),
+        }
+    }
+    /// Queues a change (or runs an action with [`SettingValue::Action`]). `Ok` means queued:
+    /// the outcome arrives through [`UiNode::take_setting_result`]. The default refuses.
+    fn setting_set(&mut self, _id: SettingId, _value: &SettingValue) -> Result<(), SetError> {
+        Err(SetError::Unavailable)
+    }
+    /// Queues adding the contact with key prefix `key` to the list setting `id`; the outcome
+    /// arrives through [`UiNode::take_setting_result`]. The default refuses.
+    fn setting_list_add(&mut self, _id: SettingId, _key: KeyPrefix) -> Result<(), SetError> {
+        Err(SetError::Unavailable)
+    }
+    /// Queues removing `key` from the list setting `id`, as [`UiNode::setting_list_add`].
+    fn setting_list_remove(&mut self, _id: SettingId, _key: KeyPrefix) -> Result<(), SetError> {
+        Err(SetError::Unavailable)
+    }
+    /// The outcome of the last queued change, once (`None` while it waits, or when nothing was
+    /// queued). The node signals a change when one is ready.
+    fn take_setting_result(&mut self) -> Option<SettingResult> {
+        None
+    }
+    /// A counter that moves whenever a setting value (or its pending value) may have changed.
+    fn settings_rev(&self) -> u32 {
+        0
+    }
+    /// Some saved setting waits for a restart.
+    fn restart_pending(&self) -> bool {
+        false
+    }
+    /// The display preferences to apply (the default: 60 s, 100 %, wake on message).
+    fn display_prefs(&self) -> DisplayPrefs {
+        DisplayPrefs::default()
+    }
+    /// Lights the screen at `pct` % while the brightness editor is open; `None` goes back to the
+    /// saved brightness. The default does nothing.
+    fn preview_brightness(&mut self, _pct: Option<u8>) {}
 }
 
 #[cfg(test)]
@@ -860,5 +1894,210 @@ mod tests {
         assert!(!p.set(&[b'a'; PASSPHRASE_MAX + 1]));
         assert!(p.is_empty());
         assert!(p.set(&[b'a'; PASSPHRASE_MAX]));
+    }
+
+    #[test]
+    fn setting_value_debug_never_prints_the_pin() {
+        let v = SettingValue::Pin(654_321);
+        let s = format!("{v:?} {v:#?}");
+        assert!(!s.contains("654321") && s.contains("redacted"), "{s}");
+        let st = SettingState {
+            desc: SettingId::BlePin.base_desc(),
+            value: SettingValue::Pin(123_456),
+            pending: Some(SettingValue::Pin(654_321)),
+        };
+        let s = format!("{st:?}");
+        assert!(!s.contains("123456") && !s.contains("654321"), "{s}");
+        assert_eq!(format!("{:?}", SettingValue::Int(-7)), "Int(-7)");
+    }
+
+    #[test]
+    fn every_setting_is_listed_once_with_a_descriptor() {
+        let mut seen = alloc::vec::Vec::new();
+        for &id in SettingId::ALL {
+            assert!(!seen.contains(&id), "{id:?} twice");
+            seen.push(id);
+            let d = id.base_desc();
+            assert_eq!(d.id, id);
+            assert!(d.supported && d.reason.is_empty());
+            if let SettingKind::Int(s) = d.kind {
+                assert!(s.min <= s.max && s.step > 0, "{id:?}");
+                for &(v, _) in s.special {
+                    assert!(!(s.min..=s.max).contains(&v), "{id:?}: special in range");
+                }
+                for w in s.log_steps.windows(2) {
+                    assert!(w[0] < w[1]);
+                }
+            }
+            if let Some((other, _)) = d.enabled_when {
+                assert_ne!(other, id);
+            }
+            let _ = id.page();
+        }
+        // The last variant is the last of ALL: a new variant must be added to the list.
+        assert_eq!(SettingId::ALL.last(), Some(&SettingId::FactoryReset));
+        assert_eq!(SettingId::ALL.len(), SettingId::FactoryReset as usize + 1);
+        assert!(SettingId::DefaultFloodScope.base_desc().read_only);
+        // Every enum option fits a picker row.
+        for &id in SettingId::ALL {
+            if let SettingKind::Enum(opts) = id.base_desc().kind {
+                for o in opts {
+                    assert!(o.desc.len() <= 45, "{id:?} {}: {}", o.label, o.desc);
+                }
+            }
+        }
+    }
+
+    fn text(s: &str) -> SettingValue {
+        SettingValue::Text(Name::try_from(s).expect("fits"))
+    }
+
+    #[test]
+    fn check_applies_each_kind_rule() {
+        let d = |id: SettingId| id.base_desc();
+        let invalid = |r: Result<(), SetError>| matches!(r, Err(SetError::Invalid(_)));
+        // Numbers: range, specials, both ends.
+        let st = d(SettingId::ScreenTimeout);
+        assert!(st.check(&SettingValue::Int(5)).is_ok());
+        assert!(st.check(&SettingValue::Int(300)).is_ok());
+        for bad in [4, 301, 0, -5, i32::MIN, i32::MAX] {
+            let r = st.check(&SettingValue::Int(bad));
+            assert_eq!(
+                r,
+                Err(SetError::Invalid(Reason::from_str_lossy(
+                    "Must be 5 to 300 s"
+                )))
+            );
+        }
+        let wait = d(SettingId::FloodRetryWait);
+        assert!(wait.check(&SettingValue::Int(0)).is_ok(), "Auto");
+        assert!(invalid(wait.check(&SettingValue::Int(499))));
+        let alert = d(SettingId::BatteryAlert);
+        for ok in [0, -1, 1, 5000] {
+            assert!(alert.check(&SettingValue::Int(ok)).is_ok(), "{ok}");
+        }
+        assert!(invalid(alert.check(&SettingValue::Int(5001))));
+        assert!(invalid(alert.check(&SettingValue::Int(-2))));
+        // Enum and bits.
+        let e = d(SettingId::DataMessages);
+        assert!(e.check(&SettingValue::Int(2)).is_ok());
+        assert!(invalid(e.check(&SettingValue::Int(3))));
+        let b = d(SettingId::AutoAddTypes);
+        assert!(
+            b.check(&SettingValue::Bits(AUTO_ADD_CHAT | AUTO_ADD_SENSOR))
+                .is_ok()
+        );
+        assert!(b.check(&SettingValue::Bits(0)).is_ok(), "none selected");
+        assert!(
+            invalid(b.check(&SettingValue::Bits(1))),
+            "overwrite is its own row"
+        );
+        // Text: empty, length, control bytes, charset.
+        let n = d(SettingId::Name);
+        assert!(n.check(&text("Trail Deck")).is_ok());
+        assert!(n.check(&text(&"x".repeat(31))).is_ok());
+        for bad in [
+            "", "a:b", "[x]", "a,b", "q?", "st*r", "a\\b", "a\nb", "\u{7f}",
+        ] {
+            assert!(invalid(n.check(&text(bad))), "{bad:?}");
+        }
+        assert!(invalid(n.check(&text(&"x".repeat(32)))));
+        let tz = d(SettingId::TimeZone);
+        for ok in [-720, -570, 0, 345, 840] {
+            assert!(tz.check(&SettingValue::Int(ok)).is_ok(), "{ok}");
+        }
+        for bad in [1, 20, -571, 839] {
+            assert_eq!(
+                tz.check(&SettingValue::Int(bad)),
+                Err(SetError::Invalid(Reason::from_str_lossy(TZ_STEP_RULE))),
+                "{bad}"
+            );
+        }
+        let lat = d(SettingId::FixedLat);
+        for ok in ["-33.8547", "151", ".5", "0"] {
+            assert!(lat.check(&text(ok)).is_ok(), "{ok}");
+        }
+        for bad in ["1e5", "--1", "1.2.3", "-", "12a", " 1"] {
+            assert!(invalid(lat.check(&text(bad))), "{bad}");
+        }
+        // PIN.
+        let p = d(SettingId::BlePin);
+        for ok in [0, 100_000, 999_999] {
+            assert!(p.check(&SettingValue::Pin(ok)).is_ok());
+        }
+        for bad in [1, 99_999, 1_000_000, u32::MAX] {
+            assert!(invalid(p.check(&SettingValue::Pin(bad))));
+        }
+        // Radio.
+        let r = d(SettingId::Radio);
+        let ok = RadioParams {
+            freq_khz: 906_000,
+            bw_hz: 250_000,
+            sf: 11,
+            cr: 5,
+        };
+        assert!(r.check(&SettingValue::Radio(ok)).is_ok());
+        for bad in [
+            RadioParams {
+                freq_khz: 149_999,
+                ..ok
+            },
+            RadioParams {
+                freq_khz: 2_500_001,
+                ..ok
+            },
+            RadioParams { sf: 4, ..ok },
+            RadioParams { sf: 13, ..ok },
+            RadioParams { cr: 9, ..ok },
+            RadioParams { bw_hz: 0, ..ok },
+        ] {
+            assert!(invalid(r.check(&SettingValue::Radio(bad))), "{bad:?}");
+        }
+        // Wrong value type, actions, read-only and unsupported rows.
+        assert!(invalid(n.check(&SettingValue::Int(1))));
+        assert!(d(SettingId::Restart).check(&SettingValue::Action).is_ok());
+        assert_eq!(
+            d(SettingId::DefaultFloodScope).check(&text("x")),
+            Err(SetError::Unavailable)
+        );
+        let off = SettingDesc {
+            supported: false,
+            reason: "No FEM",
+            ..d(SettingId::FemRxGain)
+        };
+        assert_eq!(
+            off.check(&SettingValue::Bool(true)),
+            Err(SetError::Unavailable)
+        );
+        // List size.
+        let l = d(SettingId::FindAllow);
+        let mut keys = KeyList::new();
+        for i in 0..SETTING_LIST_MAX as u8 {
+            keys.push([i; 8]).expect("room");
+        }
+        assert!(l.check(&SettingValue::List(keys)).is_ok());
+    }
+
+    #[test]
+    fn reasons_are_cut_at_a_character_boundary_and_cleaned() {
+        let long = "é".repeat(40); // 80 bytes
+        let r = Reason::from_str_lossy(&long);
+        assert_eq!(r.as_str().len(), REASON_MAX);
+        let r = Reason::from_str_lossy(&format!("a{long}"));
+        assert_eq!(r.as_str().len(), REASON_MAX - 1, "never half a character");
+        let r = Reason::from_bytes_lossy(b"Error:\r\nbad\xff tail");
+        assert_eq!(r.as_str(), "Error:  bad");
+        assert_eq!(Reason::default().as_str(), "");
+        assert_eq!(format!("{}", Reason::from_str_lossy("x")), "x");
+    }
+
+    #[test]
+    fn display_prefs_default_to_the_prefs_defaults() {
+        let d = DisplayPrefs::default();
+        assert_eq!(
+            (d.screen_off_s, d.brightness_pct, d.wake_on_message),
+            (60, 100, true)
+        );
+        assert_eq!(d.screen_off_ms(), 60_000);
     }
 }

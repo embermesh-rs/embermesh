@@ -16,9 +16,13 @@
 //! - each tile opens a full-screen section with a "‹ Home" back target. Trackball left, or
 //!   Backspace with nothing to erase, goes one step back; at a section root that is Home;
 //! - a chat opens over whatever screen it was opened from and returns there;
-//! - on a node that allows it, Settings edits the node name, the radio preset and the TX power:
-//!   each change is confirmed on a sheet, then the node applies it as its CLI would, and a change
-//!   that waits for a restart offers "Restart now".
+//! - Settings is a scrolling menu of pages built from the node's settings
+//!   ([`UiNode::setting`]): every setting the node offers has a row, an editor
+//!   ([`crate::screens::editor`]) or a toggle, and the confirm sheet its class asks for. The node
+//!   checks and applies each change as its CLI would; a refusal shows the node's own words, and a
+//!   change that waits for a restart offers "Restart now" (or "Later", which leaves the menu's
+//!   "Restart to apply" row). The screen timeout and the brightness come from the node's display
+//!   preferences ([`UiNode::display_prefs`]).
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -32,29 +36,43 @@ use crate::format::{self, fmt};
 use crate::geom::Rect;
 use crate::input::{InputEvent, Key};
 use crate::model::{
-    AdvertKind, ChannelKind, ContactSummary, ConvId, Message, Name, NodeEvent, NodeStatus,
-    NotReadable, PacketInfo, RadioState, Revisions, SendError, SettingsCommand, SettingsError,
-    SettingsLimits, SettingsOutcome, StorageCommand, StorageError, StorageJob, StorageState,
-    StorageStatus, UiNode,
+    AdvertKind, ChannelKind, ConfirmClass, ContactSummary, ConvId, DisplayPrefs, IntSpec, Message,
+    Name, NodeEvent, NodeStatus, NotReadable, PacketInfo, RadioState, Reason, Revisions, SendError,
+    SetError, SetOutcome, SettingId, SettingKind, SettingState, SettingValue, SettingsCommand,
+    SettingsError, SettingsLimits, SettingsOutcome, StorageCommand, StorageError, StorageJob,
+    StorageState, StorageStatus, UiNode,
 };
 use crate::paint::{self, Cell, Paint};
 use crate::screens::chat::{self, Chat, Focus};
-use crate::screens::edit::{self, Change, Editor};
+use crate::screens::edit::{self, Change};
+use crate::screens::editor::{self, Ctx, Ed, Editor, Hit, In, Out};
 use crate::screens::home::{self, QuickReply, StripKind};
 use crate::screens::lists::{self, ListState};
 use crate::screens::overlay::{self, Action, DialogKind, Sheet, TOAST_MS, Toast};
 use crate::screens::passphrase::{self, PassFlow, Stage, Submit};
 use crate::screens::radio::{self, RadioView};
 use crate::screens::section::{self, Header};
-use crate::screens::settings::{self, Editing, Entry, Field, InfoRow};
+use crate::screens::settings::{self, Entry, InfoRow, Kind, Page, PageCtx};
 use crate::screens::splash;
 use crate::screens::storage::{self, RowAction, StorageView};
 use crate::text::Face;
 use crate::theme::{self, BG, DIM, ERROR, HINT, STATUS, SURFACE, TEXT, TEXT2};
 use crate::widgets;
 
-/// Idle time before the backlight goes off.
+/// Idle time before the backlight goes off, until the node's display preferences say otherwise.
 pub const SCREEN_TIMEOUT_MS: u32 = 60_000;
+/// Shortest and longest screen timeout the UI applies, whatever the preferences say.
+pub const SCREEN_TIMEOUT_RANGE_MS: (u32, u32) = (5_000, 300_000);
+/// How long "Saved" stays in the hint bar.
+pub const SAVED_FLASH_MS: u32 = 1_500;
+/// How long a refusal stays in the hint bar.
+pub const REFUSED_FLASH_MS: u32 = 4_000;
+/// A held stepper button starts repeating after this long.
+pub const HOLD_DELAY_MS: u32 = 500;
+/// Then it repeats this often (8 per second).
+pub const HOLD_EVERY_MS: u32 = 125;
+/// After this long held, each repeat is five steps.
+pub const HOLD_FAST_MS: u32 = 2_000;
 /// How long the PIN stays visible after Enter.
 pub const PIN_REVEAL_MS: u32 = 10_000;
 /// The boot splash stays at least this long, even when the node is ready at once.
@@ -209,20 +227,46 @@ pub struct Ui {
     pub(crate) quick: Option<QuickReply>,
     pub(crate) lists: [ListState; 2],
     pub(crate) radio: RadioView,
+    /// The focused menu entry (an index into `menu`).
     pub(crate) settings_sel: usize,
-    pub(crate) settings_page: Option<Entry>,
+    /// The first visible menu entry.
+    pub(crate) menu_top: usize,
+    /// The menu entries for this node.
+    pub(crate) menu: Vec<Entry>,
+    pub(crate) settings_page: Option<Page>,
     pub(crate) info_rows: Vec<InfoRow>,
     pub(crate) info_top: usize,
-    /// The focused editable row of the open page (an index into `info_rows`).
+    /// The focused row of the open page (an index into `info_rows`).
     pub(crate) info_sel: usize,
     /// The open settings editor.
     pub(crate) edit: Option<Editor>,
-    /// What the node lets the screen edit (`None`: nothing).
-    limits: Option<SettingsLimits>,
-    /// A saved change waits for a restart; `Some(true)` when it is a radio change.
-    restart_needed: Option<bool>,
-    /// The change the node is applying, until its result arrives.
-    settings_wait: Option<Change>,
+    /// Every setting the node offers, as last read.
+    pub(crate) settings_states: settings::States,
+    /// [`UiNode::settings_rev`] when the settings were read.
+    settings_rev: Option<u32>,
+    /// Read the settings again at the next sync.
+    settings_dirty: bool,
+    /// The node has no generic settings: the name, radio, TX power and restart go through
+    /// [`UiNode::settings_command`].
+    legacy: bool,
+    /// Legacy nodes: a saved change waits for a restart; `Some(true)` for a radio change.
+    legacy_restart: Option<bool>,
+    /// Saved settings wait for a restart.
+    restart_pending: bool,
+    /// How many settings show a pending value.
+    pending_count: u8,
+    /// The setting whose change the node is applying, until its result arrives.
+    settings_wait: Option<SettingId>,
+    /// List changes still to send, one per call (the find allow list).
+    list_queue: Vec<(bool, crate::model::KeyPrefix)>,
+    /// The node's display preferences.
+    display: DisplayPrefs,
+    /// The brightness preview last sent to the node.
+    preview_sent: Option<u8>,
+    /// A held stepper button.
+    hold: Option<Hold>,
+    /// A short message in the hint bar: text, error, until.
+    flash: Option<(heapless::String<80>, bool, u32)>,
     reveal_until: Option<u32>,
     chat: Option<Chat>,
     sheet: Option<Sheet>,
@@ -284,6 +328,104 @@ fn deadline_passed(now: u32, d: u32) -> bool {
     (now.wrapping_sub(d) as i32) >= 0
 }
 
+/// A stepper button held down on the touchscreen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Hold {
+    /// The button.
+    pub(crate) hit: Hit,
+    /// When the finger went down.
+    pub(crate) down_ms: u32,
+    /// When it repeats next.
+    pub(crate) next_ms: u32,
+    /// Repeats so far (a hold that repeated is not also a tap).
+    pub(crate) fired: u32,
+}
+
+/// The settings a node without the generic settings lets the screen edit: the name, the radio,
+/// the TX power in the board's range, and restart.
+fn legacy_states(s: &NodeStatus, lim: SettingsLimits) -> settings::States {
+    let mk = |id: SettingId, kind: Option<SettingKind>, value: SettingValue| {
+        let mut desc = id.base_desc();
+        if let Some(k) = kind {
+            desc.kind = k;
+        }
+        (
+            id,
+            SettingState {
+                desc,
+                value,
+                pending: None,
+            },
+        )
+    };
+    let tx = SettingKind::Int(IntSpec {
+        min: i32::from(lim.tx_min_dbm),
+        max: i32::from(lim.tx_max_dbm.max(lim.tx_min_dbm)),
+        step: 1,
+        coarse: 0,
+        unit: "dBm",
+        special: &[],
+        log_steps: &[],
+    });
+    alloc::vec![
+        mk(SettingId::Name, None, SettingValue::Text(s.name.clone())),
+        mk(
+            SettingId::Radio,
+            None,
+            SettingValue::Radio(edit::params_of(s))
+        ),
+        mk(
+            SettingId::TxPower,
+            Some(tx),
+            SettingValue::Int(i32::from(s.radio.tx_dbm))
+        ),
+        mk(SettingId::Restart, None, SettingValue::Action),
+    ]
+}
+
+/// The older settings command for a change, on a node without the generic settings.
+fn legacy_command(id: SettingId, v: &SettingValue) -> Option<SettingsCommand> {
+    Some(match (id, v) {
+        (SettingId::Name, SettingValue::Text(n)) => SettingsCommand::SetName(n.clone()),
+        (SettingId::Radio, SettingValue::Radio(r)) => SettingsCommand::SetRadio(*r),
+        (SettingId::TxPower, SettingValue::Int(d)) => {
+            SettingsCommand::SetTxPower((*d).clamp(i8::MIN as i32, i8::MAX as i32) as i8)
+        }
+        (SettingId::Restart, SettingValue::Action) => SettingsCommand::Restart,
+        _ => return None,
+    })
+}
+
+/// An older settings result in the generic terms.
+fn legacy_result(
+    id: SettingId,
+    r: Result<SettingsOutcome, SettingsError>,
+) -> Result<SetOutcome, SetError> {
+    match r {
+        Ok(SettingsOutcome::Saved) => Ok(SetOutcome::Applied),
+        Ok(SettingsOutcome::RestartNeeded) => Ok(SetOutcome::RestartPending),
+        Ok(SettingsOutcome::Restarting) => Ok(SetOutcome::Restarting),
+        Err(SettingsError::Busy) => Err(SetError::Busy),
+        Err(SettingsError::Unavailable) => Err(SetError::Unavailable),
+        Err(SettingsError::Refused) => Err(SetError::Refused(Reason::from_str_lossy(
+            if id == SettingId::Name {
+                editor::NAME_RULE
+            } else {
+                "The node refused the value."
+            },
+        ))),
+    }
+}
+
+/// The words of a failed change.
+fn set_error_reason(e: &SetError) -> Reason {
+    match e {
+        SetError::Busy => Reason::from_str_lossy("Busy. Try again."),
+        SetError::Unavailable => Reason::from_str_lossy("Not available now."),
+        SetError::Invalid(r) | SetError::Refused(r) => *r,
+    }
+}
+
 impl Ui {
     /// A UI that has read nothing yet: it shows the boot splash, then loading placeholders until
     /// the first [`Ui::sync`].
@@ -314,14 +456,26 @@ impl Ui {
             lists: Default::default(),
             radio: RadioView::default(),
             settings_sel: 0,
+            menu_top: 0,
+            menu: Vec::new(),
             settings_page: None,
             info_rows: Vec::new(),
             info_top: 0,
             info_sel: 0,
             edit: None,
-            limits: None,
-            restart_needed: None,
+            settings_states: Vec::new(),
+            settings_rev: None,
+            settings_dirty: false,
+            legacy: true,
+            legacy_restart: None,
+            restart_pending: false,
+            pending_count: 0,
             settings_wait: None,
+            list_queue: Vec::new(),
+            display: DisplayPrefs::default(),
+            preview_sent: None,
+            hold: None,
+            flash: None,
             reveal_until: None,
             chat: None,
             sheet: None,
@@ -370,6 +524,16 @@ impl Ui {
         if changed(|r| r.packets) {
             self.reload_packets(node);
         }
+        // Settings: the outcome of a change first (it may close an editor), then the values.
+        while let Some(r) = node.take_setting_result() {
+            self.setting_result(node, r.id, r.result);
+        }
+        if changed(|r| r.status)
+            || self.settings_dirty
+            || self.settings_rev != Some(node.settings_rev())
+        {
+            self.reload_settings(node);
+        }
         // Message history is re-read only when the open conversation itself changed (its summary
         // in `reload_convs`, or a NewMessage / Delivery event for it): the messages revision is
         // global, so other conversations' traffic must not reload the open one.
@@ -378,7 +542,11 @@ impl Ui {
         while let Some(ev) = node.take_event() {
             self.on_event(node, ev);
         }
+        if self.settings_dirty {
+            self.reload_settings(node);
+        }
         self.expire();
+        self.sync_preview(node);
         self.refresh();
     }
 
@@ -388,6 +556,10 @@ impl Ui {
         self.expire();
         if let InputEvent::Touch { x, y, phase } = ev {
             self.touch_input(x, y, phase, node);
+            if self.settings_dirty {
+                self.reload_settings(node);
+            }
+            self.sync_preview(node);
             self.refresh();
             return;
         }
@@ -407,6 +579,10 @@ impl Ui {
             return;
         }
         self.dispatch(ev, node);
+        if self.settings_dirty {
+            self.reload_settings(node);
+        }
+        self.sync_preview(node);
         self.refresh();
     }
 
@@ -427,9 +603,11 @@ impl Ui {
 
     /// Runs time-based changes: the splash, toast expiry, PIN hiding, the minute clock, the
     /// screen timeout.
-    pub fn tick(&mut self, _node: &mut dyn UiNode, now_ms: u32) {
+    pub fn tick(&mut self, node: &mut dyn UiNode, now_ms: u32) {
         self.set_now(now_ms);
         self.expire();
+        self.run_hold();
+        self.sync_preview(node);
         self.refresh();
     }
 
@@ -459,8 +637,14 @@ impl Ui {
         if let Some(r) = self.reveal_until {
             offer(r);
         }
+        if let Some((_, _, until)) = &self.flash {
+            offer(*until);
+        }
+        if let Some(h) = &self.hold {
+            offer(h.next_ms);
+        }
         if self.screen_on {
-            offer(self.last_input_ms.wrapping_add(SCREEN_TIMEOUT_MS));
+            offer(self.last_input_ms.wrapping_add(self.screen_timeout_ms()));
             if let Some((unix, at)) = self.clock {
                 let t = unix as u64 * 1000 + now.wrapping_sub(at) as u64;
                 let next = (t / 60_000 + 1) * 60_000;
@@ -567,27 +751,38 @@ impl Ui {
         self.edit.as_ref()
     }
 
+    /// The open Settings page, if any.
+    pub fn settings_page(&self) -> Option<Page> {
+        self.settings_page
+    }
+
+    /// Test hook: the open settings editor, mutably.
+    #[cfg(test)]
+    pub(crate) fn editor_mut(&mut self) -> Option<&mut Editor> {
+        self.edit.as_mut()
+    }
+
+    /// Test hook: the hint bar's message, if one shows.
+    #[cfg(test)]
+    pub(crate) fn flash_ref(&self) -> Option<(&str, bool)> {
+        self.flash.as_ref().map(|f| (f.0.as_str(), f.1))
+    }
+
+    /// Test hook: the hint bar text.
+    #[cfg(test)]
+    pub(crate) fn hint_for_test(&self) -> heapless::String<80> {
+        self.hint_text()
+    }
+
+    /// Test hook: the hold-repeat state.
+    #[cfg(test)]
+    pub(crate) fn hold_ref(&self) -> Option<Hold> {
+        self.hold
+    }
+
     /// The node status the screen shows, once read.
     pub fn node_status(&self) -> Option<&NodeStatus> {
         self.status.as_ref()
-    }
-
-    /// Test hook: the rows of the open Settings page.
-    #[cfg(test)]
-    pub(crate) fn info_rows_ref(&self) -> &[InfoRow] {
-        &self.info_rows
-    }
-
-    /// Test hook: the focused row of the open Settings page.
-    #[cfg(test)]
-    pub(crate) fn info_sel_ref(&self) -> usize {
-        self.info_sel
-    }
-
-    /// Test hook: the toast.
-    #[cfg(test)]
-    pub(crate) fn toast_ref(&self) -> Option<&Toast> {
-        self.toast.as_ref()
     }
 
     /// Test hook: the passphrase flow.
@@ -675,10 +870,34 @@ impl Ui {
             self.reveal_until = None;
             self.rebuild_info();
         }
+        if self
+            .flash
+            .as_ref()
+            .is_some_and(|f| deadline_passed(now, f.2))
+        {
+            self.flash = None;
+        }
+        // A held button keeps the screen awake.
+        if self.hold.is_some() {
+            self.last_input_ms = now;
+        }
         if self.screen_on
-            && deadline_passed(now, self.last_input_ms.wrapping_add(SCREEN_TIMEOUT_MS))
+            && deadline_passed(
+                now,
+                self.last_input_ms.wrapping_add(self.screen_timeout_ms()),
+            )
         {
             self.screen_on = false;
+            self.hold = None;
+            // A brightness preview ends with the screen: the editor closes unsaved, as Cancel
+            // does, and the next preview sync goes back to the saved brightness.
+            if self
+                .edit
+                .as_ref()
+                .is_some_and(|e| e.id == SettingId::Brightness)
+            {
+                self.edit = None;
+            }
         }
     }
 
@@ -690,10 +909,6 @@ impl Ui {
         self.status_at_ms = self.now_ms;
         let advert = radio::advert_available(&s);
         self.status = Some(s);
-        self.limits = node.settings_limits();
-        if self.limits.is_none() {
-            self.edit = None;
-        }
         if !advert {
             self.radio.sel = 1;
         }
@@ -902,29 +1117,72 @@ impl Ui {
         ls.clamp();
     }
 
-    /// Rebuilds the rows of the open Settings page (none while the menu shows).
+    /// Rebuilds the menu and the rows of the open Settings page (none while the menu shows).
     fn rebuild_info(&mut self) {
         // Overwrite a PIN that was shown before the rows are replaced.
         settings::wipe_pin(&mut self.info_rows);
-        let editing = Editing {
-            enabled: self.limits.is_some(),
-            restart: self.restart_needed.is_some(),
+        let old = self.menu.get(self.settings_sel).copied();
+        let built = self.status.as_ref().map(|status| {
+            let cx = PageCtx {
+                status,
+                states: &self.settings_states,
+                reveal: self.reveal_until.is_some(),
+                restart_pending: self.restart_pending,
+            };
+            let menu = settings::menu(&cx, self.pending_count);
+            let rows = match self.settings_page {
+                Some(p) => settings::build(p, &cx),
+                None => Vec::new(),
+            };
+            (menu, rows)
+        });
+        let Some((menu, rows)) = built else {
+            self.info_rows = Vec::new();
+            self.menu = Vec::new();
+            return;
         };
-        self.info_rows = match (&self.status, self.settings_page) {
-            (Some(s), Some(page)) => settings::build(page, s, self.reveal_until.is_some(), editing),
-            _ => Vec::new(),
+        self.menu = menu;
+        self.info_rows = rows;
+        // Keep the focus on the same entry when the restart row comes or goes.
+        if let Some(i) = old.and_then(|o| {
+            self.menu
+                .iter()
+                .position(|e| *e == o || matches!((e, o), (Entry::Restart(_), Entry::Restart(_))))
+        }) {
+            self.settings_sel = i;
+        }
+        self.settings_sel = self.settings_sel.min(self.menu.len().saturating_sub(1));
+        self.menu_keep_visible();
+        let Some(page) = self.settings_page else {
+            return;
         };
-        self.info_top = self
-            .info_top
-            .min(self.info_rows.len().saturating_sub(settings::VISIBLE));
-        // Keep the focus on an editable row (the same one when it is still there).
-        let on_edit = self
+        let area = settings::rows_area(page);
+        let on_focus = self
             .info_rows
             .get(self.info_sel)
-            .is_some_and(|r| matches!(r.kind, settings::Kind::Edit(_)));
-        if !on_edit {
-            self.info_sel = settings::first_edit(&self.info_rows).unwrap_or(0);
+            .is_some_and(|r| r.kind.focusable());
+        if !on_focus {
+            self.info_sel = settings::first_focus(&self.info_rows).unwrap_or(0);
         }
+        let max = settings::max_top(&self.info_rows, area);
+        self.info_top = self.info_top.min(max);
+        if self
+            .info_rows
+            .get(self.info_sel)
+            .is_some_and(|r| r.kind.focusable())
+        {
+            self.info_top = settings::top_for(&self.info_rows, self.info_top, self.info_sel, area);
+        }
+    }
+
+    fn menu_keep_visible(&mut self) {
+        let max = self.menu.len().saturating_sub(settings::MENU_ROWS);
+        if self.settings_sel < self.menu_top {
+            self.menu_top = self.settings_sel;
+        } else if self.settings_sel >= self.menu_top + settings::MENU_ROWS {
+            self.menu_top = self.settings_sel + 1 - settings::MENU_ROWS;
+        }
+        self.menu_top = self.menu_top.min(max);
     }
 
     /// Route / kind text in the chat header.
@@ -980,85 +1238,34 @@ impl Ui {
             }
             NodeEvent::BleChanged => self.reload_status(node),
             NodeEvent::Storage => self.reload_storage(node),
-            NodeEvent::Settings(r) => self.on_settings(r),
+            NodeEvent::Settings(r) => self.on_legacy_settings(node, r),
         }
     }
 
-    /// The node finished the change it was applying (an event: only these end the wait).
-    fn on_settings(&mut self, r: Result<SettingsOutcome, SettingsError>) {
-        let change = self.settings_wait.take();
-        self.settings_done(r, change);
-    }
-
-    /// Shows the outcome of `change` (`None`: not known which).
-    fn settings_done(&mut self, r: Result<SettingsOutcome, SettingsError>, change: Option<Change>) {
-        if r.is_ok() {
-            self.edit = None;
-        }
-        match r {
-            Ok(SettingsOutcome::Saved) => {
-                let what = match change {
-                    Some(Change::Name(_)) => "The node has its new name.",
-                    _ => "",
-                };
-                self.show_toast(None, "Saved", what, false);
-            }
-            Ok(SettingsOutcome::RestartNeeded) => {
-                let radio =
-                    self.restart_needed == Some(true) || matches!(change, Some(Change::Preset(_)));
-                self.restart_needed = Some(radio);
-                self.rebuild_info();
-                let change = Change::Restart { radio };
-                if self.sheet.is_none() && !self.pass.active {
-                    self.sheet = Some(Sheet::Confirm {
-                        sel: change.default_sel(),
-                        change,
-                    });
-                } else {
-                    self.show_toast(None, "Saved", "Applies after a restart.", false);
-                }
-            }
-            Ok(SettingsOutcome::Restarting) => {
-                self.show_toast(None, "Restarting", "", false);
-            }
-            Err(e) => {
-                let why = match (e, &change) {
-                    (SettingsError::Refused, Some(Change::Name(_))) => edit::NAME_RULE,
-                    (SettingsError::Refused, _) => "The node refused the value.",
-                    (SettingsError::Busy, _) => "Busy. Try again.",
-                    (SettingsError::Unavailable, _) => "Not available now.",
-                };
-                self.show_toast(None, "Not saved", why, true);
-            }
-        }
-    }
-
-    /// Asks the node to do a confirmed change; a refusal at once shows a toast. While an earlier
-    /// change still waits for the node's answer, a new one is refused here ("Busy"), so the
-    /// answer that comes is matched with the change it belongs to.
-    fn apply_change(&mut self, change: Change, node: &mut dyn UiNode) {
-        if self.settings_wait.is_some() {
-            self.settings_done(Err(SettingsError::Busy), Some(change));
+    /// A node without the generic settings finished the change it was applying.
+    fn on_legacy_settings(
+        &mut self,
+        node: &mut dyn UiNode,
+        r: Result<SettingsOutcome, SettingsError>,
+    ) {
+        if !self.legacy {
             return;
         }
-        let cmd = match &change {
-            Change::Name(n) => SettingsCommand::SetName(n.clone()),
-            Change::Preset(i) => match crate::presets::PRESETS.get(*i) {
-                Some(p) => SettingsCommand::SetRadio(p.radio),
-                None => return,
-            },
-            Change::TxPower(d) => SettingsCommand::SetTxPower(*d),
-            Change::Restart { .. } => SettingsCommand::Restart,
+        let Some(id) = self.settings_wait else {
+            return;
         };
-        // The editor stays open until the node answers: a refused value can be corrected.
-        match node.settings_command(&cmd) {
-            Ok(()) => self.settings_wait = Some(change),
-            // Refused at once: no event follows, and the wait (none) stays as it is.
-            Err(e) => self.settings_done(Err(e), Some(change)),
-        }
+        self.setting_result(node, id, legacy_result(id, r));
     }
 
     fn on_new_message(&mut self, node: &mut dyn UiNode, conv: ConvId, id: crate::model::MsgId) {
+        // Wake on message: only while no phone app is connected (it shows the message itself).
+        if !self.screen_on
+            && self.display.wake_on_message
+            && self.status.as_ref().is_some_and(|s| !s.ble.connected)
+            && node.message(id).is_some_and(|m| !m.outgoing)
+        {
+            self.light_up();
+        }
         if self.chat.as_ref().is_some_and(|c| c.conv == conv) {
             self.reload_chat(node);
             if let Some(chat) = self.chat.as_mut() {
@@ -1310,8 +1517,10 @@ impl Ui {
             });
         } else if self.chat.is_some() {
             self.close_chat();
+        } else if self.edit.as_ref().is_some_and(Editor::locked) {
+            // Erasing: nothing leaves the screen.
         } else if self.edit.is_some() {
-            self.edit = None;
+            self.close_editor();
         } else {
             match self.screen {
                 Screen::Home => {}
@@ -1456,8 +1665,10 @@ impl Ui {
                 return;
             }
             Section::Settings => {
+                self.close_editor();
                 self.settings_page = None;
                 self.settings_sel = 0;
+                self.menu_top = 0;
                 self.rebuild_info();
             }
             Section::Radio => {
@@ -1487,9 +1698,11 @@ impl Ui {
                     self.rebuild_visible(s);
                 }
             }
-            if s == Section::Settings && self.settings_page.is_some() {
-                self.edit = None;
-                self.close_settings_page();
+            if s == Section::Settings {
+                self.close_editor();
+                self.reveal_until = None;
+                self.settings_page = None;
+                self.rebuild_info();
             }
             if s == Section::Storage {
                 self.storage_view = None;
@@ -1871,34 +2084,401 @@ impl Ui {
         }
     }
 
-    /// Opens Settings menu entry `i`: a page, or the Storage section.
-    pub(crate) fn settings_open(&mut self, i: usize) {
-        let Some(&e) = Entry::ALL.get(i) else {
-            return;
-        };
-        self.settings_sel = i;
-        if e == Entry::Storage {
-            self.open_storage();
-            return;
+    // ---- settings -------------------------------------------------------------------------------
+
+    /// The screen timeout in ms, from the display preferences (kept within 5 to 300 s).
+    pub fn screen_timeout_ms(&self) -> u32 {
+        self.display
+            .screen_off_ms()
+            .clamp(SCREEN_TIMEOUT_RANGE_MS.0, SCREEN_TIMEOUT_RANGE_MS.1)
+    }
+
+    /// The display preferences the UI applies, as last read from the node.
+    pub fn display_prefs(&self) -> DisplayPrefs {
+        self.display
+    }
+
+    /// Turns the screen on for a message (wake on message); unlike a key, it marks nothing read.
+    fn light_up(&mut self) {
+        self.screen_on = true;
+        self.last_input_ms = self.now_ms;
+        self.force_full = true;
+    }
+
+    /// Tells the node the brightness to preview while the brightness editor is open, and ends
+    /// the preview when it closes.
+    fn sync_preview(&mut self, node: &mut dyn UiNode) {
+        let want = self.edit.as_ref().and_then(Editor::preview);
+        if want != self.preview_sent {
+            node.preview_brightness(want);
+            self.preview_sent = want;
         }
-        self.settings_page = Some(e);
-        self.info_top = 0;
-        self.info_sel = 0;
+    }
+
+    /// Repeats a held stepper button: after [`HOLD_DELAY_MS`], every [`HOLD_EVERY_MS`], five
+    /// steps at a time once held for [`HOLD_FAST_MS`].
+    fn run_hold(&mut self) {
+        let now = self.now_ms;
+        for _ in 0..64 {
+            let Some(mut h) = self.hold else {
+                return;
+            };
+            if !deadline_passed(now, h.next_ms) {
+                return;
+            }
+            let Some(ed) = self.edit.as_mut() else {
+                self.hold = None;
+                return;
+            };
+            let n = if now.wrapping_sub(h.down_ms) >= HOLD_FAST_MS {
+                5
+            } else {
+                1
+            };
+            let ctx = Ctx {
+                contacts: &self.contacts,
+            };
+            for _ in 0..n {
+                let _ = ed.tap(h.hit, ctx);
+            }
+            h.fired += 1;
+            h.next_ms = h.next_ms.wrapping_add(HOLD_EVERY_MS);
+            self.hold = Some(h);
+            self.last_input_ms = now;
+        }
+    }
+
+    /// Re-reads every setting the node offers (or, from a node without the generic settings,
+    /// the name, radio and TX power it lets the screen edit), the restart state and the display
+    /// preferences.
+    fn reload_settings(&mut self, node: &dyn UiNode) {
+        self.settings_dirty = false;
+        let mut v: settings::States = Vec::with_capacity(self.settings_states.len().max(8));
+        for &id in SettingId::ALL {
+            if let Some(st) = node.setting(id) {
+                v.push((id, st));
+            }
+        }
+        self.legacy = v.is_empty();
+        if self.legacy {
+            if let (Some(lim), Some(st)) = (node.settings_limits(), self.status.as_ref()) {
+                v = legacy_states(st, lim);
+            }
+            self.restart_pending = self.legacy_restart.is_some();
+        } else {
+            self.restart_pending = node.restart_pending();
+        }
+        self.pending_count = v
+            .iter()
+            .filter(|(_, st)| st.pending.is_some())
+            .count()
+            .min(99) as u8;
+        self.settings_states = v;
+        self.display = node.display_prefs();
+        self.settings_rev = Some(node.settings_rev());
+        // An editor whose setting went away (the node stopped offering it) closes.
+        if let Some(id) = self.edit.as_ref().map(|e| e.id)
+            && settings::state(&self.settings_states, id).is_none()
+            && id != SettingId::FactoryReset
+        {
+            self.close_editor();
+        }
         self.rebuild_info();
     }
 
-    /// Back from a Settings page to the menu; a shown PIN is hidden and wiped.
-    fn close_settings_page(&mut self) {
+    /// A radio change waits for the restart (the restart sheet says the node does not transmit).
+    fn radio_pending(&self) -> bool {
+        self.legacy_restart == Some(true)
+            || settings::state(&self.settings_states, SettingId::Radio)
+                .is_some_and(|s| s.pending.is_some())
+    }
+
+    /// Leaves the editor; a PIN being typed is wiped.
+    pub(crate) fn close_editor(&mut self) {
+        if let Some(Editor { ed: Ed::Pin(p), .. }) = self.edit.as_mut() {
+            p.wipe();
+        }
         self.edit = None;
-        self.reveal_until = None;
-        self.settings_page = None;
+        self.hold = None;
+    }
+
+    /// A short message in the hint bar.
+    fn flash_msg(&mut self, text: &str, error: bool, ms: u32) {
+        let mut t = heapless::String::<80>::new();
+        for ch in text.chars() {
+            if t.push(ch).is_err() {
+                break;
+            }
+        }
+        self.flash = Some((t, error, self.now_ms.wrapping_add(ms)));
+    }
+
+    /// Asks the node whether it would take `v` (no side effect).
+    fn check(&self, node: &dyn UiNode, id: SettingId, v: &SettingValue) -> Result<(), SetError> {
+        if self.legacy {
+            match settings::state(&self.settings_states, id) {
+                Some(st) => st.desc.check(v),
+                None => Err(SetError::Unavailable),
+            }
+        } else {
+            node.setting_check(id, v)
+        }
+    }
+
+    /// A value from an editor or a flipped toggle: checked by the node, confirmed on a sheet when
+    /// its class asks for one, then sent.
+    fn propose(&mut self, node: &mut dyn UiNode, id: SettingId, value: SettingValue) {
+        if let Err(e) = self.check(node, id, &value) {
+            self.show_refusal(id, &e);
+            return;
+        }
+        let class = settings::state(&self.settings_states, id)
+            .map_or(ConfirmClass::None, |s| s.desc.confirm);
+        // The node name keeps its "Save name?" sheet.
+        let class = match (id, class) {
+            (SettingId::Name, ConfirmClass::None) => ConfirmClass::Save,
+            (_, c) => c,
+        };
+        if class == ConfirmClass::None {
+            self.submit(node, id, value);
+        } else {
+            let change = Change::Set {
+                id,
+                value,
+                confirm: class,
+            };
+            self.sheet = Some(Sheet::Confirm {
+                sel: change.default_sel(),
+                change,
+            });
+        }
+    }
+
+    /// Shows why a change was not made: in the editor of that setting, else in the hint bar.
+    fn show_refusal(&mut self, id: SettingId, e: &SetError) {
+        let why = set_error_reason(e);
+        match self.edit.as_mut() {
+            Some(ed) if ed.id == id => {
+                if let Ed::Reset(r) = &mut ed.ed {
+                    r.erasing = false;
+                }
+                ed.refusal = Some(why);
+            }
+            _ => {
+                let t = fmt!(80, "Not saved: {}", why.as_str());
+                self.flash_msg(&t, true, REFUSED_FLASH_MS);
+            }
+        }
+    }
+
+    /// Sends a change to the node. While an earlier change still waits for the node's answer, a
+    /// new one is refused here ("Busy"), so each answer is matched with its change. A list is
+    /// sent one entry at a time.
+    fn submit(&mut self, node: &mut dyn UiNode, id: SettingId, value: SettingValue) {
+        if self.settings_wait.is_some() {
+            self.show_refusal(id, &SetError::Busy);
+            return;
+        }
+        if let SettingValue::List(new) = &value {
+            let old = match settings::state(&self.settings_states, id).map(|s| &s.value) {
+                Some(SettingValue::List(k)) => k.clone(),
+                _ => crate::model::KeyList::new(),
+            };
+            self.list_queue.clear();
+            for k in old.iter().filter(|k| !new.contains(k)) {
+                self.list_queue.push((false, *k));
+            }
+            for k in new.iter().filter(|k| !old.contains(k)) {
+                self.list_queue.push((true, *k));
+            }
+            self.send_list_op(node, id);
+            return;
+        }
+        let r = if self.legacy {
+            match legacy_command(id, &value) {
+                Some(cmd) => node
+                    .settings_command(&cmd)
+                    .map_err(|e| legacy_result(id, Err(e)).unwrap_err()),
+                None => Err(SetError::Unavailable),
+            }
+        } else {
+            node.setting_set(id, &value)
+        };
+        match r {
+            Ok(()) => self.settings_wait = Some(id),
+            Err(e) => self.show_refusal(id, &e),
+        }
+    }
+
+    /// Sends the next queued list change; with none left, the list is done.
+    fn send_list_op(&mut self, node: &mut dyn UiNode, id: SettingId) {
+        if self.list_queue.is_empty() {
+            self.settings_wait = None;
+            self.setting_done(id, Ok(SetOutcome::Applied));
+            return;
+        }
+        let (add, key) = self.list_queue.remove(0);
+        let r = if add {
+            node.setting_list_add(id, key)
+        } else {
+            node.setting_list_remove(id, key)
+        };
+        match r {
+            Ok(()) => self.settings_wait = Some(id),
+            Err(e) => {
+                self.list_queue.clear();
+                self.settings_dirty = true;
+                self.show_refusal(id, &e);
+            }
+        }
+    }
+
+    /// The node answered a change of `id`.
+    fn setting_result(
+        &mut self,
+        node: &mut dyn UiNode,
+        id: SettingId,
+        r: Result<SetOutcome, SetError>,
+    ) {
+        if self.settings_wait == Some(id) {
+            self.settings_wait = None;
+        }
+        if r.is_ok() && !self.list_queue.is_empty() {
+            self.send_list_op(node, id);
+            return;
+        }
+        if r.is_err() {
+            self.list_queue.clear();
+        }
+        self.setting_done(id, r);
+    }
+
+    /// Shows the outcome of a change of `id`.
+    fn setting_done(&mut self, id: SettingId, r: Result<SetOutcome, SetError>) {
+        self.settings_dirty = true;
+        let editing = self.edit.as_ref().is_some_and(|e| e.id == id);
+        match r {
+            Ok(SetOutcome::Applied) => {
+                if editing {
+                    self.close_editor();
+                }
+                let what = if id == SettingId::Name {
+                    "Saved. The node has its new name."
+                } else {
+                    "Saved"
+                };
+                self.flash_msg(what, false, SAVED_FLASH_MS);
+            }
+            Ok(SetOutcome::RestartPending) => {
+                if editing {
+                    self.close_editor();
+                }
+                let radio = id == SettingId::Radio;
+                if self.legacy {
+                    self.legacy_restart = Some(self.legacy_restart == Some(true) || radio);
+                }
+                self.restart_pending = true;
+                let change = Change::Restart {
+                    radio: radio || self.radio_pending(),
+                };
+                if self.sheet.is_none() && !self.pass.active {
+                    self.sheet = Some(Sheet::Confirm {
+                        sel: change.default_sel(),
+                        change,
+                    });
+                } else {
+                    self.flash_msg("Saved. Applies after a restart.", false, SAVED_FLASH_MS);
+                }
+            }
+            Ok(SetOutcome::Restarting) => {
+                if !(editing && id == SettingId::FactoryReset) {
+                    self.close_editor();
+                }
+                self.show_toast(None, "Restarting", "", false);
+            }
+            Ok(SetOutcome::PoweringOff) => {
+                self.close_editor();
+                self.show_toast(None, "Powering off", "", false);
+            }
+            Err(e) => self.show_refusal(id, &e),
+        }
+    }
+
+    /// Does a confirmed change.
+    fn apply_change(&mut self, change: Change, node: &mut dyn UiNode) {
+        match change {
+            Change::Set { id, value, .. } => self.submit(node, id, value),
+            Change::Action {
+                id: SettingId::FactoryReset,
+                ..
+            } => {
+                let name = self.status.as_ref().map_or("", |s| s.name.as_str());
+                self.edit = Some(Editor::factory_reset(name));
+            }
+            Change::Action { id, .. } => self.submit(node, id, SettingValue::Action),
+            Change::Restart { .. } => self.submit(node, SettingId::Restart, SettingValue::Action),
+        }
+    }
+
+    /// Opens Settings menu entry `i`: a page, the Storage section, or the restart question.
+    pub(crate) fn settings_open(&mut self, i: usize) {
+        let Some(&e) = self.menu.get(i) else {
+            return;
+        };
+        self.settings_sel = i;
+        match e {
+            Entry::Restart(_) => self.ask_restart(),
+            Entry::Page(Page::Storage) => self.open_storage(),
+            Entry::Page(p) => self.open_page(p),
+        }
+    }
+
+    fn ask_restart(&mut self) {
+        let change = Change::Restart {
+            radio: self.radio_pending(),
+        };
+        self.sheet = Some(Sheet::Confirm {
+            sel: change.default_sel(),
+            change,
+        });
+    }
+
+    /// Opens a Settings page with the focus on its first focusable row.
+    pub(crate) fn open_page(&mut self, p: Page) {
+        self.settings_page = Some(p);
         self.info_top = 0;
+        self.info_sel = usize::MAX;
         self.rebuild_info();
+    }
+
+    /// Back from a Settings page: to the page it was opened from, or the menu. A shown PIN is
+    /// hidden and wiped.
+    fn close_settings_page(&mut self) {
+        self.close_editor();
+        self.reveal_until = None;
+        let from = self.settings_page.take();
+        match from.and_then(Page::parent) {
+            Some(parent) => {
+                self.open_page(parent);
+                if let Some(i) = self
+                    .info_rows
+                    .iter()
+                    .position(|r| from.is_some_and(|f| r.kind == Kind::Link(f)))
+                {
+                    self.info_sel = i;
+                    self.rebuild_info();
+                }
+            }
+            None => {
+                self.info_top = 0;
+                self.rebuild_info();
+            }
+        }
     }
 
     /// Shows the PIN for [`PIN_REVEAL_MS`] (Bluetooth page only).
     pub(crate) fn reveal_pin(&mut self) {
-        if self.settings_page == Some(Entry::Bluetooth)
+        if self.settings_page == Some(Page::Bluetooth)
             && self.status.as_ref().is_some_and(settings::has_pin)
         {
             self.reveal_until = Some(self.now_ms.wrapping_add(PIN_REVEAL_MS));
@@ -1906,147 +2486,185 @@ impl Ui {
         }
     }
 
-    /// Opens the editor of `field` (or, for Restart, its question).
-    pub(crate) fn open_editor(&mut self, field: Field) {
-        let (Some(s), Some(lim)) = (self.status.as_ref(), self.limits) else {
+    /// Enter on the open page: the focused row's editor, toggle, action or link.
+    pub(crate) fn page_enter(&mut self, node: &mut dyn UiNode) {
+        let Some(row) = self.info_rows.get(self.info_sel).cloned() else {
             return;
         };
-        self.edit = match field {
-            Field::Name => Some(Editor::name(&s.name)),
-            Field::Preset => Some(Editor::preset(&edit::params_of(s))),
-            Field::TxPower => Some(Editor::tx_power(s.radio.tx_dbm, lim)),
-            Field::Restart => {
-                let change = Change::Restart {
-                    radio: self.restart_needed == Some(true),
-                };
-                self.sheet = Some(Sheet::Confirm {
-                    sel: change.default_sel(),
-                    change,
-                });
-                None
-            }
-        };
-    }
-
-    /// Enter on the open editor: the confirmation sheet, or leaving it when nothing changed.
-    pub(crate) fn editor_save(&mut self) {
-        let (Some(ed), Some(s)) = (self.edit.as_ref(), self.status.as_ref()) else {
+        if !row.kind.focusable() {
             return;
-        };
-        match ed.change(s) {
-            Some(change) => {
-                self.sheet = Some(Sheet::Confirm {
-                    sel: change.default_sel(),
-                    change,
-                });
-            }
-            // An empty name stays open; an unchanged value just closes.
-            None if matches!(ed, Editor::Name { text } if text.is_empty()) => {}
-            None => self.edit = None,
         }
-    }
-
-    fn editor_input(&mut self, ev: InputEvent) {
-        let Some(ed) = self.edit.as_mut() else {
+        if let Some(why) = row.disabled {
+            self.flash_msg(why, true, REFUSED_FLASH_MS);
             return;
-        };
-        match (ev, &*ed) {
-            (InputEvent::Ball { dx, .. }, _) if dx < 0 => self.edit = None,
-            (InputEvent::Key(Key::Enter) | InputEvent::Click, _) => self.editor_save(),
-            (InputEvent::Ball { dx, .. }, Editor::Preset { .. }) if dx > 0 => self.editor_save(),
-            (InputEvent::Ball { dy, .. }, Editor::Preset { .. }) if dy != 0 => {
-                ed.step(dy.signum() as isize);
+        }
+        let back = self.settings_page.map_or("Settings", Page::title);
+        match row.kind {
+            Kind::Setting(id) => self.activate_setting(node, id, back),
+            Kind::CustomRadio => {
+                let current = match settings::state(&self.settings_states, SettingId::Radio)
+                    .map(|s| s.pending.as_ref().unwrap_or(&s.value))
+                {
+                    Some(SettingValue::Radio(r)) => *r,
+                    _ => match self.status.as_ref() {
+                        Some(s) => edit::params_of(s),
+                        None => return,
+                    },
+                };
+                self.edit = Some(Editor::custom_radio(&current, back));
             }
-            // Up is more power.
-            (InputEvent::Ball { dy, .. }, Editor::TxPower { .. }) if dy != 0 => {
-                ed.step(-dy.signum() as isize);
-            }
-            (InputEvent::Key(Key::Char(b'+')), Editor::TxPower { .. }) => ed.step(1),
-            (InputEvent::Key(Key::Char(b'-')), Editor::TxPower { .. }) => ed.step(-1),
-            (InputEvent::Key(Key::Char(b' ')), Editor::Preset { .. }) => ed.page(),
-            (InputEvent::Key(Key::Char(b)), Editor::Preset { .. }) => ed.jump(b),
-            (InputEvent::Key(Key::Char(b)), Editor::Name { .. }) => {
-                ed.type_byte(b);
-            }
-            (InputEvent::Key(Key::Backspace), Editor::Name { .. }) => {
-                if !ed.erase() {
-                    self.edit = None;
-                }
-            }
-            (InputEvent::Key(Key::Backspace), _) => self.edit = None,
+            Kind::Link(Page::Storage) => self.open_storage(),
+            Kind::Link(p) => self.open_page(p),
+            Kind::ShowPin => self.reveal_pin(),
+            Kind::RestartApply => self.ask_restart(),
             _ => {}
         }
     }
 
-    /// A tap on an editor button.
-    pub(crate) fn editor_button(&mut self, b: edit::Button) {
-        match b {
-            edit::Button::Save => self.editor_save(),
-            edit::Button::Cancel => self.edit = None,
-            edit::Button::Minus | edit::Button::Plus => {
-                if let Some(ed) = self.edit.as_mut() {
-                    ed.step(if b == edit::Button::Plus { 1 } else { -1 });
+    fn activate_setting(&mut self, node: &mut dyn UiNode, id: SettingId, back: &'static str) {
+        let Some(st) = settings::state(&self.settings_states, id).cloned() else {
+            return;
+        };
+        let shown = st.pending.clone().unwrap_or_else(|| st.value.clone());
+        match (st.desc.kind, shown) {
+            (SettingKind::Toggle, SettingValue::Bool(b)) => {
+                self.propose(node, id, SettingValue::Bool(!b));
+            }
+            (SettingKind::Action, _) => match st.desc.confirm {
+                ConfirmClass::None => self.submit(node, id, SettingValue::Action),
+                confirm => {
+                    let change = Change::Action { id, confirm };
+                    self.sheet = Some(Sheet::Confirm {
+                        sel: change.default_sel(),
+                        change,
+                    });
                 }
+            },
+            _ => {
+                let ctx = Ctx {
+                    contacts: &self.contacts,
+                };
+                self.edit = Editor::open(id, &st, back, ctx);
             }
         }
     }
 
-    /// A tap on preset `i`: highlights it and asks to confirm it.
-    pub(crate) fn editor_pick(&mut self, i: usize) {
-        if let Some(Editor::Preset { sel, .. }) = self.edit.as_mut() {
-            *sel = i;
-            self.editor_save();
-        }
-    }
-
-    /// Enter on the open page: edits the focused row, or shows the PIN.
-    pub(crate) fn page_enter(&mut self) {
-        match self.info_rows.get(self.info_sel).map(|r| r.kind) {
-            Some(settings::Kind::Edit(f)) => self.open_editor(f),
-            _ => self.reveal_pin(),
-        }
-    }
-
-    /// Up/Down on the open page: to the next editable row that way, else scroll.
+    /// Up/Down on the open page: to the next focusable row that way, else scroll.
     fn page_step(&mut self, d: isize) {
-        let max = self.info_rows.len().saturating_sub(settings::VISIBLE);
-        let on_edit = self
+        let Some(page) = self.settings_page else {
+            return;
+        };
+        let area = settings::rows_area(page);
+        let max = settings::max_top(&self.info_rows, area);
+        let on_focus = self
             .info_rows
             .get(self.info_sel)
-            .is_some_and(|r| matches!(r.kind, settings::Kind::Edit(_)));
-        match settings::next_edit(&self.info_rows, self.info_sel, d).filter(|_| on_edit) {
+            .is_some_and(|r| r.kind.focusable());
+        match settings::next_focus(&self.info_rows, self.info_sel, d).filter(|_| on_focus) {
             Some(i) => {
                 self.info_sel = i;
-                if i < self.info_top {
-                    self.info_top = i;
-                } else if i >= self.info_top + settings::VISIBLE {
-                    self.info_top = (i + 1 - settings::VISIBLE).min(max);
-                }
+                self.info_top = settings::top_for(&self.info_rows, self.info_top, i, area);
             }
             None => self.info_top = self.info_top.saturating_add_signed(d).min(max),
         }
     }
 
-    fn settings_input(&mut self, ev: InputEvent, node: &mut dyn UiNode) {
-        let _ = node;
-        if self.edit.is_some() {
-            self.editor_input(ev);
+    /// One key or trackball event for the open editor.
+    fn editor_input(&mut self, ev: InputEvent, node: &mut dyn UiNode) {
+        let Some(ed) = self.edit.as_mut() else {
+            return;
+        };
+        if ed.locked() {
             return;
         }
-        if self.settings_page.is_some() {
-            let max = self.info_rows.len().saturating_sub(settings::VISIBLE);
-            let on_edit = self
-                .info_rows
-                .get(self.info_sel)
-                .is_some_and(|r| matches!(r.kind, settings::Kind::Edit(_)));
+        let i = match ev {
+            InputEvent::Ball { dx, .. } if dx < 0 => {
+                self.close_editor();
+                return;
+            }
+            InputEvent::Ball { dx, .. } if dx > 0 => In::Right,
+            InputEvent::Ball { dy, .. } if dy < 0 => In::Up,
+            InputEvent::Ball { dy, .. } if dy > 0 => In::Down,
+            InputEvent::Click | InputEvent::Key(Key::Enter) => In::Enter,
+            InputEvent::Key(Key::Backspace) => In::Back,
+            InputEvent::Key(Key::Other(0x09)) => In::Tab,
+            InputEvent::Key(Key::Char(b)) => In::Char(b),
+            _ => return,
+        };
+        let ctx = Ctx {
+            contacts: &self.contacts,
+        };
+        let out = ed.input(i, ctx);
+        self.editor_out(out, node);
+    }
+
+    /// A tap on an editor's touch target.
+    pub(crate) fn editor_tap(&mut self, h: Hit, node: &mut dyn UiNode) {
+        let Some(ed) = self.edit.as_mut() else {
+            return;
+        };
+        let ctx = Ctx {
+            contacts: &self.contacts,
+        };
+        let out = ed.tap(h, ctx);
+        self.editor_out(out, node);
+    }
+
+    fn editor_out(&mut self, out: Out, node: &mut dyn UiNode) {
+        match out {
+            Out::Stay => {}
+            Out::Cancel => self.close_editor(),
+            Out::Save(v) => {
+                if let Some(id) = self.edit.as_ref().map(|e| e.id) {
+                    self.propose(node, id, v);
+                }
+            }
+            Out::Erase => {
+                if let Some(Editor {
+                    ed: Ed::Reset(r), ..
+                }) = self.edit.as_mut()
+                {
+                    r.erasing = true;
+                }
+                self.submit(node, SettingId::FactoryReset, SettingValue::Action);
+            }
+        }
+    }
+
+    fn settings_input(&mut self, ev: InputEvent, node: &mut dyn UiNode) {
+        if self.edit.is_some() {
+            self.editor_input(ev, node);
+            return;
+        }
+        if let Some(page) = self.settings_page {
+            let area = settings::rows_area(page);
+            let max = settings::max_top(&self.info_rows, area);
+            // Right opens a row, but never flips a toggle or runs an action.
+            let on_focus = self.info_rows.get(self.info_sel).is_some_and(|r| {
+                r.kind.focusable()
+                    && r.toggle.is_none()
+                    && !matches!(
+                        r.kind,
+                        Kind::Setting(id) if settings::state(&self.settings_states, id)
+                            .is_some_and(|s| s.desc.kind == SettingKind::Action)
+                    )
+            });
             match ev {
                 InputEvent::Ball { dx, .. } if dx < 0 => self.close_settings_page(),
                 InputEvent::Key(Key::Backspace) => self.close_settings_page(),
-                InputEvent::Ball { dx, .. } if dx > 0 && on_edit => self.page_enter(),
+                InputEvent::Ball { dx, .. } if dx > 0 && on_focus => self.page_enter(node),
                 InputEvent::Ball { dy, .. } if dy != 0 => self.page_step(dy.signum() as isize),
-                InputEvent::Click | InputEvent::Key(Key::Enter) => self.page_enter(),
+                InputEvent::Click | InputEvent::Key(Key::Enter) => self.page_enter(node),
                 InputEvent::Key(Key::Char(b' ')) => {
-                    self.info_top = (self.info_top + settings::VISIBLE).min(max);
+                    let shown = settings::layout(&self.info_rows, self.info_top, area).len();
+                    self.info_top = (self.info_top + shown.max(1)).min(max);
+                    // The focus follows onto the new screen.
+                    if let Some(&(i, _)) = settings::layout(&self.info_rows, self.info_top, area)
+                        .iter()
+                        .find(|&&(i, _)| self.info_rows[i].kind.focusable())
+                    {
+                        self.info_sel = i;
+                    }
                 }
                 _ => {}
             }
@@ -2060,7 +2678,8 @@ impl Ui {
                 self.settings_sel = self
                     .settings_sel
                     .saturating_add_signed(dy.signum() as isize)
-                    .min(Entry::ALL.len() - 1);
+                    .min(self.menu.len().saturating_sub(1));
+                self.menu_keep_visible();
             }
             InputEvent::Click | InputEvent::Key(Key::Enter) => {
                 self.settings_open(self.settings_sel)
@@ -2265,8 +2884,11 @@ impl Ui {
         let mut right: heapless::String<24> = heapless::String::new();
         let (back, title) = match s {
             Section::Settings => match (&self.edit, self.settings_page) {
-                (Some(ed), _) => (ed.back(), ed.title()),
-                (None, Some(e)) => ("Settings", e.title()),
+                (Some(ed), _) => {
+                    right = ed.header_right();
+                    (if ed.locked() { "" } else { ed.back }, ed.title())
+                }
+                (None, Some(p)) => (p.parent().map_or("Settings", Page::title), p.title()),
                 (None, None) => ("Home", s.title()),
             },
             Section::Radio if self.radio.packets => {
@@ -2303,10 +2925,16 @@ impl Ui {
             Section::Radio if self.radio.packets => radio::paint_packets(self, p),
             Section::Radio => radio::paint(self, p),
             Section::Storage => storage::paint(self, p),
-            Section::Settings => match (&self.edit, &self.status, self.settings_page) {
-                (Some(ed), Some(st), _) => edit::paint(p, ed, st),
-                (_, _, Some(_)) => settings::paint_page(self, p),
-                (_, _, None) => settings::paint_menu(self, p, self.settings_sel),
+            Section::Settings => match (&self.edit, self.settings_page) {
+                (Some(ed), _) => editor::paint(
+                    p,
+                    ed,
+                    Ctx {
+                        contacts: &self.contacts,
+                    },
+                ),
+                (None, Some(page)) => settings::paint_page(self, p, page),
+                (None, None) => settings::paint_menu(self, p),
             },
         }
     }
@@ -2435,7 +3063,19 @@ impl Ui {
         );
     }
 
-    fn hint_text(&self) -> heapless::String<64> {
+    fn hint_text(&self) -> heapless::String<80> {
+        if let Some((t, _, _)) = &self.flash
+            && self.sheet.is_none()
+        {
+            return t.clone();
+        }
+        let s = self.hint_base();
+        let mut out = heapless::String::new();
+        let _ = out.push_str(&s);
+        out
+    }
+
+    fn hint_base(&self) -> heapless::String<64> {
         if self.sheet.is_some() {
             return fmt!(64, "Up/Down move   Enter choose   Bksp cancel");
         }
@@ -2497,13 +3137,26 @@ impl Ui {
             }
             Screen::Section(Section::Settings) => match (&self.edit, self.settings_page) {
                 (Some(ed), _) => fmt!(64, "{}", ed.hint()),
-                (None, Some(Entry::Bluetooth)) => {
-                    fmt!(64, "Enter: PIN   Up/Down: scroll   Bksp: back")
-                }
-                (None, Some(_)) if settings::first_edit(&self.info_rows).is_some() => {
-                    fmt!(64, "Enter: change   Up/Down: move   Bksp: back")
-                }
-                (None, Some(_)) => fmt!(64, "Up/Down: scroll   Bksp: back"),
+                (None, Some(_)) => match self.info_rows.get(self.info_sel) {
+                    Some(r) if !r.kind.focusable() => fmt!(64, "Up/Down: scroll   Bksp: back"),
+                    Some(r) if r.disabled.is_some() => {
+                        fmt!(64, "Greyed: see why below   Up/Down: move")
+                    }
+                    Some(r) if r.toggle.is_some() => {
+                        fmt!(64, "Enter: switch   Up/Down: move   Bksp: back")
+                    }
+                    Some(_) if self.settings_page == Some(Page::Danger) => {
+                        fmt!(64, "Enter: choose   Up/Down: move   Bksp: back")
+                    }
+                    Some(r) if matches!(r.kind, Kind::Link(_)) => {
+                        fmt!(64, "Enter: open   Up/Down: move   Bksp: back")
+                    }
+                    Some(r) if r.kind == Kind::ShowPin => {
+                        fmt!(64, "Enter: show PIN   Up/Down: move   Bksp: back")
+                    }
+                    Some(_) => fmt!(64, "Enter: change   Up/Down: move   Bksp: back"),
+                    None => fmt!(64, "Bksp: back"),
+                },
                 (None, None) => fmt!(64, "Enter open   S storage   Bksp home"),
             },
             Screen::Section(_) => fmt!(64, "Bksp home"),
@@ -2512,7 +3165,12 @@ impl Ui {
 
     fn paint_hint(&self, p: &mut Paint<'_, '_>) {
         let hint = self.hint_text();
-        let accent = match self.screen {
+        let flash = self
+            .flash
+            .as_ref()
+            .filter(|_| self.sheet.is_none())
+            .map(|f| if f.1 { ERROR } else { theme::CHANNELS });
+        let accent = flash.or(match self.screen {
             Screen::Section(s)
                 if s.is_list()
                     && !self.lists[s.list_index()].filter.is_empty()
@@ -2521,7 +3179,7 @@ impl Ui {
                 Some(s.accent())
             }
             _ => None,
-        };
+        });
         p.cell(
             HINT,
             |h| {

@@ -503,32 +503,48 @@ fn the_toast_opens_its_chat_or_dismisses_and_guards_against_stray_taps() {
 
 // 17
 #[test]
-fn only_the_pin_row_reveals_the_pin_and_pages_drag_by_20_px() {
+fn only_the_show_pin_row_reveals_the_pin_and_pages_drag_by_20_px() {
     let (mut n, mut ui) = setup(b"e");
     let (x, y) = center(settings::menu_row(2));
     tap(&mut ui, &mut n, x, y, T0);
-    assert_eq!(ui.settings_page, Some(settings::Entry::Bluetooth));
-    let pin = ui
-        .info_rows
-        .iter()
-        .position(|r| r.label == "PIN")
-        .expect("PIN row");
-    assert_eq!(pin, 0);
-    let row_y = |i: usize| 44 + i as u16 * 20 + 10;
-    // The next row (further than 4 px from the PIN row) never reveals.
-    tap(&mut ui, &mut n, 100, row_y(1) + 5, T0 + 1000);
+    assert_eq!(ui.settings_page, Some(settings::Page::Bluetooth));
+    let area = settings::rows_area(settings::Page::Bluetooth);
+    let rect_of = |ui: &Ui, kind: settings::Kind| {
+        settings::layout(&ui.info_rows, ui.info_top, area)
+            .into_iter()
+            .find(|&(i, _)| ui.info_rows[i].kind == kind)
+            .map(|(_, r)| r)
+            .expect("row on screen")
+    };
+    let show = rect_of(&ui, settings::Kind::ShowPin);
+    assert!(show.h >= 28, "a 28 px target");
+    // The PIN row opens the PIN editor, not the reveal.
+    let pin = rect_of(&ui, settings::Kind::Setting(SettingId::BlePin));
+    let (px, py) = center(pin);
+    tap(&mut ui, &mut n, px, py, T0 + 1000);
     assert_ne!(ui.next_deadline(), Some(T0 + 1080 + PIN_REVEAL_MS));
-    // The PIN row does, and 4 px outside it still counts.
-    tap(&mut ui, &mut n, 100, row_y(0), T0 + 2000);
+    assert!(ui.editor().is_some());
+    tap(&mut ui, &mut n, 30, 30, T0 + 1500);
+    assert!(ui.editor().is_none());
+    // Show PIN does, from its top to its bottom pixel.
+    tap(&mut ui, &mut n, 100, show.y, T0 + 2000);
     assert_eq!(ui.next_deadline(), Some(T0 + 2080 + PIN_REVEAL_MS));
     ui.tick(&mut n, T0 + 2080 + PIN_REVEAL_MS);
-    tap(&mut ui, &mut n, 100, row_y(0) + 10 + 3, T0 + 20_000);
+    tap(&mut ui, &mut n, 100, show.y + show.h - 1, T0 + 20_000);
     assert_eq!(ui.next_deadline(), Some(T0 + 20_080 + PIN_REVEAL_MS));
     // Drag: one row per 20 px, on a page long enough to scroll (Keys).
     tap(&mut ui, &mut n, 30, 30, T0 + 30_000);
-    let (x, y) = center(settings::menu_row(4));
+    let keys = ui
+        .menu
+        .iter()
+        .position(|e| *e == settings::Entry::Page(settings::Page::Keys))
+        .expect("Keys");
+    while keys >= ui.menu_top + settings::MENU_ROWS {
+        drag(&mut ui, &mut n, (160, 200), (160, 170), T0 + 30_500, 100);
+    }
+    let (x, y) = center(settings::menu_row(keys - ui.menu_top));
     tap(&mut ui, &mut n, x, y, T0 + 31_000);
-    assert_eq!(ui.settings_page, Some(settings::Entry::Keys));
+    assert_eq!(ui.settings_page, Some(settings::Page::Keys));
     drag(&mut ui, &mut n, (100, 150), (100, 130), T0 + 40_000, 100);
     assert_eq!(ui.info_top, 1);
     drag(&mut ui, &mut n, (100, 130), (100, 170), T0 + 41_000, 100);
@@ -862,13 +878,25 @@ fn a_strip_tap_is_cancelled_when_the_strip_re_sorts_under_the_finger() {
 #[test]
 fn tapping_settings_rows_and_radio_actions() {
     let (mut n, mut ui) = setup(b"e");
-    for (i, e) in settings::Entry::ALL.into_iter().enumerate() {
-        let (x, y) = center(settings::menu_row(i));
-        tap(&mut ui, &mut n, x, y, T0 + i as u32 * 2000);
-        if e == settings::Entry::Storage {
-            assert!(ui.storage_open());
-        } else {
-            assert_eq!(ui.settings_page, Some(e));
+    let entries = ui.menu.clone();
+    for (i, e) in entries.into_iter().enumerate() {
+        // Scroll the menu so the entry is on screen (drag up a row at a time).
+        while i >= ui.menu_top + settings::MENU_ROWS {
+            drag(
+                &mut ui,
+                &mut n,
+                (160, 200),
+                (160, 170),
+                T0 + i as u32 * 2000,
+                100,
+            );
+        }
+        let (x, y) = center(settings::menu_row(i - ui.menu_top));
+        tap(&mut ui, &mut n, x, y, T0 + i as u32 * 2000 + 500);
+        match e {
+            settings::Entry::Page(settings::Page::Storage) => assert!(ui.storage_open()),
+            settings::Entry::Page(p) => assert_eq!(ui.settings_page, Some(p)),
+            settings::Entry::Restart(_) => unreachable!(),
         }
         tap(&mut ui, &mut n, 30, 30, T0 + i as u32 * 2000 + 1000);
         assert_eq!(ui.section(), Some(Section::Settings));
