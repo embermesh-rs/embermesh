@@ -604,7 +604,7 @@ const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::
 /// (as `repeater-uplink` is the `repeater` with feature `wifi`): add a [`Role`] (whose
 /// [`Role::base`] is the node role it runs, so OTA packages stay interchangeable), a `fw-esp`
 /// binary with its `[[bin]]` entry, and the row's size target.
-pub const IMAGES: [Image; 76] = [
+pub const IMAGES: [Image; 77] = [
     img(
         Xiao,
         Repeater,
@@ -849,6 +849,15 @@ pub const IMAGES: [Image; 76] = [
         &[Feature::Lr1110, Feature::Gps],
         XIAO_BASE,
         450,
+    ),
+    // Dev only, never shipped: the T1000-E bring-up (radio, battery, GPS, button; never transmits).
+    img(
+        SeeedT1000e,
+        Bringup,
+        "bringup_t1000e",
+        &[Feature::Lr1110, Feature::Gps],
+        XIAO_BASE,
+        0,
     ),
     // Tool images: the backup and restore server, one per nRF52840 board. Warn-only size gate.
     img(
@@ -1274,6 +1283,7 @@ mod tests {
             (Role::Repeater, "seeed_t1000e_repeater", 450, true),
             (Role::Maint, "seeed_t1000e_maint", 48, false),
             (Role::Wipe, "seeed_t1000e_wipe", 48, false),
+            (Role::Bringup, "bringup_t1000e", 0, false),
         ];
         let rows = IMAGES
             .iter()
@@ -1286,7 +1296,7 @@ mod tests {
             assert_eq!(i.chip, Chip::Nrf52840);
             assert!(!i.release, "{bin}");
             assert_eq!(i.shipped, node, "{bin}");
-            let feats: &[Feature] = if node {
+            let feats: &[Feature] = if node || role == Role::Bringup {
                 &[Feature::Lr1110, Feature::Gps]
             } else {
                 &[]

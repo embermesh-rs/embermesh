@@ -84,7 +84,7 @@ const RETAINED_BYTES: u32 = 32;
 
 /// Binary name, chip and application start address. Only the bins of the chip feature that is on
 /// get a `memory.x`.
-const BINS: [(&str, Chip, u32); 57] = [
+const BINS: [(&str, Chip, u32); 58] = [
     ("xiao_nrf52840_repeater", Chip::Nrf52, 0x0002_7000),
     ("xiao_nrf52840_companion", Chip::Nrf52, 0x0002_7000),
     ("heltec_t1_repeater", Chip::Nrf52, 0x0002_6000),
@@ -136,6 +136,7 @@ const BINS: [(&str, Chip, u32); 57] = [
     ("seeed_t1000e_repeater", Chip::Nrf52, 0x0002_7000),
     ("seeed_t1000e_maint", Chip::Nrf52, 0x0002_7000),
     ("seeed_t1000e_wipe", Chip::Nrf52, 0x0002_7000),
+    ("bringup_t1000e", Chip::Nrf52, 0x0002_7000),
     ("bringup", Chip::Nrf52, 0x0002_7000),
     // Dev only, never shipped: the on-target P-256 self-test (Heltec T1 layout).
     ("p256_selftest", Chip::Nrf52, 0x0002_6000),

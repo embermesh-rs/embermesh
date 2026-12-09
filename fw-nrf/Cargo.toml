@@ -323,6 +323,14 @@ test = false
 bench = false
 required-features = ["nrf52840", "lr1110", "gps"]
 
+# Dev only, not shipped: T1000-E bring-up (LR1110 probe, battery, GPS bytes, button). Never transmits.
+[[bin]]
+name = "bringup_t1000e"
+path = "src/bin/bringup_t1000e.rs"
+test = false
+bench = false
+required-features = ["nrf52840", "lr1110", "gps"]
+
 # Tool image, not a node: the backup and restore server for the Seeed T1000-E (no external flash).
 [[bin]]
 name = "seeed_t1000e_maint"
