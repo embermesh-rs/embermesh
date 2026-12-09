@@ -212,9 +212,6 @@ After the downgrade:
   been checked on hardware, so expect to pair again.
 - Anything EmberMesh adds beside ZephCore's files (for example the transmit-guard marker, the
   replay-protection files `repeater/acl_ts`, `repeater/acl_mk` and `repeater/acl_sh`, `/kiss/_main.id`) is ignored by ZephCore.
-- A companion holds two more contacts than ZephCore (352, or 452 on the nRF54L15) so that a full
-  backup restores beside the v-contact. With more than 350 (450) contacts, ZephCore does not
-  load the ones past its limit: remove a few first, or restore them from a backup.
 - Do not switch between ZephCore and an Arduino-core firmware (MeshCore for Arduino, Meshtastic)
   without erasing in both directions. That is true of ZephCore itself, not only EmberMesh.
 

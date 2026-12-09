@@ -130,15 +130,11 @@ pub(crate) const fn parse_u32(s: &str) -> u32 {
 #[cfg(feature = "nrf52840")]
 pub type CompanionRoleT = CompanionRole<PortRadio>;
 /// The companion role of the nRF54L15 binaries: ZephCore's `CONFIG_ZEPHCORE_MAX_CONTACTS=450` for
-/// this board, so a ZephCore `contacts3` imports untruncated, plus the v-contact headroom
-/// ([`embermesh::roles::companion::VCONTACT_HEADROOM`]) so a full backup restores.
+/// this board, so a ZephCore `contacts3` imports untruncated.
 #[cfg(feature = "nrf54l15")]
 pub type CompanionRoleT = CompanionRole<
     PortRadio,
-    {
-        450 + embermesh::roles::companion::VCONTACT_HEADROOM
-            + meshcore::chat::MAX_ANON_CONTACTS
-    },
+    { 450 + meshcore::chat::MAX_ANON_CONTACTS },
     { embermesh::roles::companion::DEFAULT_MAX_CHANNELS },
 >;
 /// The repeater role of the shipped binaries.

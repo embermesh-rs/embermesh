@@ -153,6 +153,14 @@ impl VContact {
         c
     }
 
+    /// Whether a contact record looks like a v-contact (a chat contact named `"v"` plus text):
+    /// another node's v-contact, which the MeshCore app's export saves as an ordinary contact.
+    /// Its key belongs to that node, so nothing on the record proves it is one; the name is
+    /// the only sign.
+    pub fn looks_like(c: &ContactInfo) -> bool {
+        c.adv_type == ADV_TYPE_CHAT && c.name[0] == b'v' && c.name[1] != 0
+    }
+
     /// The delivery ack the app expects for a message (as `composeMsgPacket` computes it): the
     /// first 4 bytes of `SHA256(ts_le || attempt & 3 || text || self_pub)`, read little-endian;
     /// 0 becomes 1. `text` is the message as sent, before any case folding.

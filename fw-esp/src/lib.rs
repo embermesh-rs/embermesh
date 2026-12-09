@@ -164,8 +164,7 @@ const fn parse_u32(s: &str) -> u32 {
     v
 }
 
-/// The companion role of the ESP32-S3 binaries: 352 contacts, ZephCore's default 350 plus the
-/// v-contact headroom.
+/// The companion role of the ESP32-S3 binaries: 350 contacts, ZephCore's default.
 pub type CompanionRoleT = CompanionRole<PortRadio>;
 /// The repeater role. With feature `wifi` it carries the broker uplink (off until
 /// `uplink.enable on` and a reboot).
