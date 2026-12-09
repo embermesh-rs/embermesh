@@ -1,7 +1,13 @@
 //! The Settings section of the COARSE UI: a short menu (Device, Radio, Bluetooth, Storage,
-//! Keys) whose entries open read-only pages of facts in scrolling 20 px rows. Storage is a link
-//! to the Storage section. The Bluetooth page shows the pairing PIN masked until Enter (or a tap
-//! on its row), then hides it again after [`crate::app::PIN_REVEAL_MS`].
+//! Keys) whose entries open pages of facts in scrolling 20 px rows. Storage is a link to the
+//! Storage section. The Bluetooth page shows the pairing PIN masked until Enter (or a tap on its
+//! row), then hides it again after [`crate::app::PIN_REVEAL_MS`].
+//!
+//! On a node that allows it ([`crate::model::UiNode::settings_limits`]), the Device page's Name
+//! and the Radio page's Preset and TX power are editable rows ([`Kind::Edit`]) at the top of the
+//! page: Up/Down moves between them, Enter, a click or a tap opens the editor
+//! ([`crate::screens::edit`]). After a change that waits for a restart the Radio page also offers
+//! "Restart now".
 
 use alloc::vec::Vec;
 
@@ -10,10 +16,10 @@ use heapless::String as HString;
 use crate::app::Ui;
 use crate::format::{self, fmt};
 use crate::geom::Rect;
-use crate::model::{NodeStatus, RadioState, StorageJob, StorageState, StorageStatus};
+use crate::model::{GpsStatus, NodeStatus, RadioState, StorageJob, StorageState, StorageStatus};
 use crate::paint::Paint;
 use crate::text::Face;
-use crate::theme::{self, BG, CONTACTS, CONTENT, DIM, ROW_H as MENU_ROW_H, TEXT, TEXT2};
+use crate::theme::{self, BG, CONTACTS, CONTENT, DIM, FOCUS, ROW_H as MENU_ROW_H, TEXT, TEXT2};
 use crate::widgets;
 
 /// Height of one row of a page.
@@ -24,7 +30,7 @@ pub const VISIBLE: usize = (CONTENT.h / ROW_H) as usize;
 /// An entry of the Settings menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Entry {
-    /// Name, firmware, key, power.
+    /// Name, firmware, key, power, GPS.
     Device,
     /// Radio settings.
     Radio,
@@ -69,6 +75,21 @@ pub enum Kind {
     Note,
     /// A warning line (amber).
     Warn,
+    /// A label and a value that Enter opens for editing.
+    Edit(Field),
+}
+
+/// An editable setting of a page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    /// The node name (Device page).
+    Name,
+    /// The radio preset (Radio page).
+    Preset,
+    /// The TX power (Radio page).
+    TxPower,
+    /// Restart the node to apply waiting changes (Radio page).
+    Restart,
 }
 
 /// One row of a Settings page.
@@ -162,7 +183,7 @@ fn radio_state_word(s: RadioState) -> &'static str {
 /// The one-line summary of a menu entry.
 pub fn entry_summary(e: Entry, s: &NodeStatus, st: &StorageStatus) -> HString<48> {
     match e {
-        Entry::Device => fmt!(48, "{} \u{b7} v{}", s.name, s.firmware),
+        Entry::Device => fmt!(48, "{} \u{b7} {}", s.name, format::version(s.firmware)),
         Entry::Radio => fmt!(
             48,
             "{} MHz \u{b7} SF{} \u{b7} BW {}",
@@ -188,13 +209,80 @@ pub fn entry_summary(e: Entry, s: &NodeStatus, st: &StorageStatus) -> HString<48
     }
 }
 
+fn edit(field: Field, label: &'static str, value: HString<48>) -> InfoRow {
+    InfoRow {
+        kind: Kind::Edit(field),
+        label,
+        value,
+        mono: false,
+    }
+}
+
+/// What a page can edit, passed to [`build`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Editing {
+    /// The node allows editing from the screen.
+    pub enabled: bool,
+    /// A change waits for a restart: offer "Restart now".
+    pub restart: bool,
+}
+
+/// The index of the first editable row, if the page has one.
+pub fn first_edit(rows: &[InfoRow]) -> Option<usize> {
+    rows.iter().position(|r| matches!(r.kind, Kind::Edit(_)))
+}
+
+/// The editable row after (`d` > 0) or before (`d` < 0) row `from`, if any.
+pub fn next_edit(rows: &[InfoRow], from: usize, d: isize) -> Option<usize> {
+    if d > 0 {
+        (from + 1..rows.len()).find(|&i| matches!(rows[i].kind, Kind::Edit(_)))
+    } else {
+        (0..from.min(rows.len()))
+            .rev()
+            .find(|&i| matches!(rows[i].kind, Kind::Edit(_)))
+    }
+}
+
+/// The GPS rows of the Device page: the state, and the last position once there has been a
+/// fix. Two rows at most, so they stay on the page's first screen under the Name editor.
+fn gps_rows(g: &GpsStatus, v: &mut Vec<InfoRow>) {
+    let live = g.on && g.fix;
+    v.push(pair(
+        "GPS",
+        if !g.found {
+            fmt!(48, "Not found")
+        } else if !g.on {
+            fmt!(48, "Off")
+        } else if live {
+            fmt!(48, "Fix \u{b7} {} satellites", g.sats)
+        } else if g.sats > 0 {
+            fmt!(48, "Searching \u{b7} {} satellites", g.sats)
+        } else {
+            fmt!(48, "Searching")
+        },
+    ));
+    if !g.found {
+        return;
+    }
+    if let Some((lat, lon)) = g.position_e6 {
+        v.push(pair(
+            if live { "Position" } else { "Last position" },
+            fmt!(48, "{}, {}", format::degrees(lat), format::degrees(lon)),
+        ));
+    }
+}
+
 /// Builds the rows of a page from a status. The PIN shows as bullets unless `reveal`.
 /// [`Entry::Storage`] is a link, not a page: it has no rows.
-pub fn build(page: Entry, s: &NodeStatus, reveal: bool) -> Vec<InfoRow> {
+pub fn build(page: Entry, s: &NodeStatus, reveal: bool, editing: Editing) -> Vec<InfoRow> {
     let mut v = Vec::with_capacity(12);
     match page {
         Entry::Device => {
-            v.push(pair("Name", fmt!(48, "{}", s.name)));
+            if editing.enabled {
+                v.push(edit(Field::Name, "Name", fmt!(48, "{}", s.name)));
+            } else {
+                v.push(pair("Name", fmt!(48, "{}", s.name)));
+            }
             v.push(pair("Firmware", fmt!(48, "{}", s.firmware)));
             v.push(pair("Build", fmt!(48, "{}", s.build)));
             let mut key = pair("Public key", format::hex_groups::<48>(&s.pub_key[..8]));
@@ -215,8 +303,30 @@ pub fn build(page: Entry, s: &NodeStatus, reveal: bool) -> Vec<InfoRow> {
                 }
                 None => v.push(pair("Battery", fmt!(48, "Not available"))),
             }
+            if let Some(g) = &s.gps {
+                gps_rows(g, &mut v);
+            }
         }
         Entry::Radio => {
+            if editing.enabled {
+                v.push(edit(
+                    Field::Preset,
+                    "Preset",
+                    fmt!(48, "{}", crate::screens::edit::preset_word(s)),
+                ));
+                v.push(edit(
+                    Field::TxPower,
+                    "TX power",
+                    fmt!(48, "{} dBm", s.radio.tx_dbm),
+                ));
+                if editing.restart {
+                    v.push(edit(
+                        Field::Restart,
+                        "Restart",
+                        fmt!(48, "Apply the changes now"),
+                    ));
+                }
+            }
             v.push(pair(
                 "State",
                 fmt!(48, "{}", radio_state_word(s.radio.state)),
@@ -231,9 +341,11 @@ pub fn build(page: Entry, s: &NodeStatus, reveal: bool) -> Vec<InfoRow> {
                 fmt!(48, "{} kHz", format::bw_khz(s.radio.bw_hz)),
             ));
             v.push(pair("Coding rate", fmt!(48, "4/{}", s.radio.cr)));
-            v.push(pair("TX power", fmt!(48, "{} dBm", s.radio.tx_dbm)));
-            if let Some(p) = &s.radio.preset {
-                v.push(pair("Preset", fmt!(48, "{p}")));
+            if !editing.enabled {
+                v.push(pair("TX power", fmt!(48, "{} dBm", s.radio.tx_dbm)));
+                if let Some(p) = &s.radio.preset {
+                    v.push(pair("Preset", fmt!(48, "{p}")));
+                }
             }
         }
         Entry::Bluetooth => {
@@ -300,6 +412,15 @@ fn pin_hit_rect(i: usize) -> Rect {
 /// Vertical growth of the PIN row touch target.
 const PIN_HIT_GROW: u16 = 4;
 
+/// The editable row under (`x`, `y`) on a page scrolled to `top`: the 20 px row grown by 4 px
+/// each way, as the PIN row's.
+pub fn edit_row_at(rows: &[InfoRow], top: usize, x: u16, y: u16) -> Option<usize> {
+    (0..VISIBLE).map(|i| top + i).find(|&i| {
+        rows.get(i).is_some_and(|r| matches!(r.kind, Kind::Edit(_)))
+            && pin_hit_rect(i - top).contains(x as i32, y as i32)
+    })
+}
+
 /// True when (`x`, `y`) hits the visible PIN row of a page scrolled to `top`.
 pub fn pin_row_hit(rows: &[InfoRow], top: usize, x: u16, y: u16) -> bool {
     (0..VISIBLE).any(|i| {
@@ -347,6 +468,16 @@ pub fn paint_menu(ui: &Ui, p: &mut Paint<'_, '_>, sel: usize) {
     }
 }
 
+fn kind_code(k: Kind) -> u8 {
+    match k {
+        Kind::Header => 0,
+        Kind::Pair => 1,
+        Kind::Note => 2,
+        Kind::Warn => 3,
+        Kind::Edit(f) => 4 + f as u8,
+    }
+}
+
 /// Paints the rows of the open page.
 pub fn paint_page(ui: &Ui, p: &mut Paint<'_, '_>) {
     let accent = theme::SETTINGS;
@@ -356,13 +487,15 @@ pub fn paint_page(ui: &Ui, p: &mut Paint<'_, '_>) {
             break;
         };
         let r = Rect::new(0, CONTENT.y + i as u16 * ROW_H, 317, ROW_H);
+        let focused = matches!(row.kind, Kind::Edit(_)) && ui.info_sel == top + i;
         p.cell(
             r,
             |h| {
-                h.u8(row.kind as u8)
+                h.u8(kind_code(row.kind))
                     .str(row.label)
                     .str(&row.value)
-                    .bool(row.mono);
+                    .bool(row.mono)
+                    .bool(focused);
             },
             |c| {
                 c.fill_rect(r, BG);
@@ -390,6 +523,24 @@ pub fn paint_page(ui: &Ui, p: &mut Paint<'_, '_>) {
                     }
                     Kind::Warn => {
                         widgets::label(c, Face::Body, 8, y, ROW_H as i32, 300, row.label, CONTACTS);
+                    }
+                    Kind::Edit(_) => {
+                        if focused {
+                            c.fill_rect(r, FOCUS);
+                            c.fill_rect(Rect::new(0, r.y, 3, r.h), theme::HOME);
+                        }
+                        widgets::label(c, Face::Body, 8, y, ROW_H as i32, 96, row.label, TEXT2);
+                        widgets::label(c, Face::Body, 108, y, ROW_H as i32, 190, &row.value, TEXT);
+                        widgets::label_right(
+                            c,
+                            Face::Body,
+                            312,
+                            y,
+                            ROW_H as i32,
+                            12,
+                            ">",
+                            if focused { TEXT } else { DIM },
+                        );
                     }
                 }
             },

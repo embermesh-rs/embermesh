@@ -12,6 +12,7 @@ use crate::model::{
     ContactKind, ContactSummary, ConvId, Delivery, Message, Name, NotReadable, Route,
 };
 use crate::paint::Paint;
+use crate::screens::edit::Change;
 use crate::screens::lists::path_word;
 use crate::text::{self, Face};
 use crate::theme::{self, CONTENT, ERROR, FOCUS, HEADER, HEADER_HIT_GROW, SURFACE, TEXT, TEXT2};
@@ -84,6 +85,13 @@ pub enum Sheet {
     Dialog {
         /// Which one.
         kind: DialogKind,
+        /// Highlighted button.
+        sel: usize,
+    },
+    /// A settings change to confirm, or the restart question after one.
+    Confirm {
+        /// The change.
+        change: Change,
         /// Highlighted button.
         sel: usize,
     },
@@ -216,6 +224,8 @@ pub enum Action {
     DeleteBackup,
     /// Keep that backup and leave the passphrase page.
     KeepBackup,
+    /// Do the settings change of a [`Sheet::Confirm`].
+    Confirm,
 }
 
 struct Button {
@@ -263,7 +273,10 @@ impl Sheet {
     /// Highlighted button index.
     pub fn sel(&self) -> usize {
         match self {
-            Sheet::Advert { sel } | Sheet::Message { sel, .. } | Sheet::Dialog { sel, .. } => *sel,
+            Sheet::Advert { sel }
+            | Sheet::Message { sel, .. }
+            | Sheet::Dialog { sel, .. }
+            | Sheet::Confirm { sel, .. } => *sel,
             Sheet::Contact { .. } => 0,
         }
     }
@@ -272,7 +285,10 @@ impl Sheet {
     pub fn step(&mut self, d: isize) {
         let n = self.view_buttons();
         match self {
-            Sheet::Advert { sel } | Sheet::Message { sel, .. } | Sheet::Dialog { sel, .. } => {
+            Sheet::Advert { sel }
+            | Sheet::Message { sel, .. }
+            | Sheet::Dialog { sel, .. }
+            | Sheet::Confirm { sel, .. } => {
                 *sel = sel.saturating_add_signed(d).min(n.saturating_sub(1));
             }
             Sheet::Contact { .. } => {}
@@ -285,6 +301,7 @@ impl Sheet {
             Sheet::Message { msg, .. } => 1 + usize::from(Sheet::can_retry(msg)),
             Sheet::Contact { .. } => 1,
             Sheet::Dialog { kind, .. } => kind.buttons().len(),
+            Sheet::Confirm { change, .. } => change.buttons().len(),
         }
     }
 
@@ -305,6 +322,8 @@ impl Sheet {
             }
             Sheet::Contact { .. } => Action::Close,
             Sheet::Dialog { kind, sel } => kind.action(*sel),
+            Sheet::Confirm { sel: 0, .. } => Action::Confirm,
+            Sheet::Confirm { .. } => Action::Close,
         }
     }
 
@@ -416,6 +435,29 @@ impl Sheet {
                     },
                 }
             }
+            Sheet::Confirm { change, sel } => {
+                let body = change.body();
+                let f = Face::Small.font();
+                let mut n = 0;
+                if let Some(b) = body {
+                    text::wrap(&f, b, (DIALOG_W - 2 * SHEET_INSET) as u32, &mut |_| n += 1);
+                }
+                View {
+                    w: DIALOG_W,
+                    body,
+                    body_h: n * BODY_LH,
+                    title: fmt!(32, "{}", change.title()),
+                    lines: change.lines().into_iter().collect(),
+                    note: None,
+                    buttons: change
+                        .buttons()
+                        .iter()
+                        .map(|&label| Button { label })
+                        .collect(),
+                    sel: *sel,
+                    accent: theme::INFO,
+                }
+            }
         }
     }
 
@@ -440,7 +482,10 @@ impl Sheet {
     pub fn set_sel(&mut self, i: usize) {
         let n = self.view_buttons();
         match self {
-            Sheet::Advert { sel } | Sheet::Message { sel, .. } | Sheet::Dialog { sel, .. } => {
+            Sheet::Advert { sel }
+            | Sheet::Message { sel, .. }
+            | Sheet::Dialog { sel, .. }
+            | Sheet::Confirm { sel, .. } => {
                 *sel = i.min(n.saturating_sub(1));
             }
             Sheet::Contact { .. } => {}

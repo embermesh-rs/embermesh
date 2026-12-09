@@ -23,6 +23,9 @@ pub mod logo;
 pub mod logogen;
 pub mod model;
 pub mod paint;
+#[cfg(test)]
+mod polish_tests;
+pub mod presets;
 pub mod screens;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim;

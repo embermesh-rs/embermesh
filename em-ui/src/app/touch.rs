@@ -15,8 +15,9 @@
 //!
 //! Targets of the COARSE UI: the six Home tiles and the strip rows (while a quick reply is typed,
 //! only the row it answers, which opens the full chat with the draft); in a section the
-//! "‹ Home" back target, the header filter pills and the rows. A touch during the boot splash
-//! only ends it.
+//! "‹ Home" back target, the header filter pills and the rows; in a settings editor its buttons
+//! (Save, Cancel, - and +) and the preset rows (a tap asks to confirm that preset; a drag
+//! scrolls the list). A touch during the boot splash only ends it.
 
 use crate::input::{InputEvent, Key, TouchPhase};
 use crate::model::{ConvId, MsgId, UiNode};
@@ -67,6 +68,12 @@ pub(crate) enum Target {
     SettingsRow(usize),
     /// The PIN row of the Bluetooth page.
     InfoPin,
+    /// The editable row `i` of a Settings page.
+    InfoEdit(usize),
+    /// A button of the open settings editor.
+    EditButton(crate::screens::edit::Button),
+    /// Preset `i` in the preset editor.
+    PresetRow(usize),
     /// Radio action row `i`.
     RadioAction(usize),
     /// Row `i` of the Storage screen.
@@ -96,6 +103,7 @@ enum Surface {
     Info,
     Packets,
     Chat,
+    Presets,
 }
 
 /// The overlays at the start of a gesture; any change cancels it.
@@ -207,6 +215,12 @@ impl Ui {
                 }
             }
             Target::SettingsRow(i) => self.settings_sel = i,
+            Target::InfoEdit(i) => self.info_sel = i,
+            Target::PresetRow(i) => {
+                if let Some(crate::screens::edit::Editor::Preset { sel, .. }) = self.edit.as_mut() {
+                    *sel = i;
+                }
+            }
             Target::RadioAction(i) => self.radio.sel = i,
             Target::SheetButton(i) => {
                 if let Some(s) = self.sheet.as_mut() {
@@ -313,6 +327,7 @@ impl Ui {
             Some(Surface::Info) => settings::ROW_H as i32,
             Some(Surface::Packets) => radio::PACKET_ROW_H as i32,
             Some(Surface::Chat) => DRAG_ROW_H,
+            Some(Surface::Presets) => crate::screens::edit::PRESET_ROW_H as i32,
             None => return,
         };
         let rows = dy / row_h;
@@ -343,6 +358,11 @@ impl Ui {
                     .min(max);
             }
             Some(Surface::Chat) => self.drag_chat(delta, node),
+            Some(Surface::Presets) => {
+                if let Some(ed) = self.edit.as_mut() {
+                    ed.scroll(-delta as isize);
+                }
+            }
             None => {}
         }
     }
@@ -398,6 +418,12 @@ impl Ui {
             }
             Target::SettingsRow(i) => self.settings_open(i),
             Target::InfoPin => self.reveal_pin(),
+            Target::InfoEdit(i) => {
+                self.info_sel = i;
+                self.page_enter();
+            }
+            Target::EditButton(b) => self.editor_button(b),
+            Target::PresetRow(i) => self.editor_pick(i),
             Target::RadioAction(i) => self.radio_activate(i),
             Target::StorageRow(i) => self.storage_activate(i, node),
             Target::PassButton => self.pass_button(),
@@ -523,6 +549,16 @@ impl Ui {
                     }
                 }
             }
+            Section::Settings if self.edit.is_some() => {
+                if let Some(ed) = &self.edit {
+                    if let Some(b) = ed.button_at(x, y) {
+                        return Target::EditButton(b);
+                    }
+                    if let Some(i) = ed.preset_at(y) {
+                        return Target::PresetRow(i);
+                    }
+                }
+            }
             Section::Settings => match self.settings_page {
                 None if self.status.is_some() => {
                     if let Some(i) = (0..settings::Entry::ALL.len())
@@ -530,6 +566,12 @@ impl Ui {
                     {
                         return Target::SettingsRow(i);
                     }
+                }
+                Some(_)
+                    if let Some(i) =
+                        settings::edit_row_at(&self.info_rows, self.info_top, x, y) =>
+                {
+                    return Target::InfoEdit(i);
                 }
                 Some(settings::Entry::Bluetooth)
                     if settings::pin_row_hit(&self.info_rows, self.info_top, x, y) =>
@@ -577,7 +619,11 @@ impl Ui {
             Screen::Section(Section::Chats | Section::Contacts) => {
                 self.loaded.then_some(Surface::List)
             }
-            Screen::Section(Section::Settings) => self.settings_page.map(|_| Surface::Info),
+            Screen::Section(Section::Settings) => match &self.edit {
+                Some(crate::screens::edit::Editor::Preset { .. }) => Some(Surface::Presets),
+                Some(_) => None,
+                None => self.settings_page.map(|_| Surface::Info),
+            },
             Screen::Section(Section::Radio) => self.radio.packets.then_some(Surface::Packets),
             _ => None,
         }

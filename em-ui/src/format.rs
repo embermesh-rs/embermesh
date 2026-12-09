@@ -74,6 +74,60 @@ pub fn weekday_name(wd: u8) -> &'static str {
     D.get(wd as usize).copied().unwrap_or("???")
 }
 
+/// Full weekday name (0 = Sunday).
+pub fn weekday_full(wd: u8) -> &'static str {
+    const D: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    D.get(wd as usize).copied().unwrap_or("???")
+}
+
+/// The day number of a unix time (days since 1970-01-01, UTC like every time on this screen).
+pub fn day_of(unix: u32) -> u32 {
+    unix / 86_400
+}
+
+/// Label of a chat day divider for a message sent on `t`, seen on `now` (both unix seconds,
+/// UTC): `Today`, `Yesterday`, the weekday within the last week (`Monday`), else the date
+/// (`5 Dec`), with the year when it is not this year (`5 Dec 2025`). A time in the future
+/// shows its date.
+pub fn day_label(now: u32, t: u32) -> String<16> {
+    let (dn, dt) = (day_of(now), day_of(t));
+    if dt == dn {
+        return fmt!(16, "Today");
+    }
+    if dt < dn {
+        if dn - dt == 1 {
+            return fmt!(16, "Yesterday");
+        }
+        if dn - dt < 7 {
+            return fmt!(16, "{}", weekday_full(civil(t).weekday));
+        }
+    }
+    let (c, cn) = (civil(t), civil(now));
+    if c.year == cn.year {
+        fmt!(16, "{} {}", c.day, month_name(c.month))
+    } else {
+        fmt!(16, "{} {} {}", c.day, month_name(c.month), c.year)
+    }
+}
+
+/// The firmware version for display: `v1.19.0.1` for a bare number, unchanged when the node
+/// already names it (`EmberMesh v1.19.0.1`).
+pub fn version(fw: &str) -> String<40> {
+    if fw.starts_with(|c: char| c.is_ascii_digit()) {
+        fmt!(40, "v{fw}")
+    } else {
+        fmt!(40, "{fw}")
+    }
+}
+
 /// `HH:MM`.
 pub fn hhmm(unix: u32) -> String<8> {
     let c = civil(unix);
@@ -149,6 +203,14 @@ pub fn db_x4(v: i8) -> String<12> {
     fmt!(12, "{sign}{}.{}", t.abs() / 10, t.abs() % 10)
 }
 
+/// Micro-degrees as degrees with five decimals (about 1 m), truncated toward zero:
+/// 48_117_300 -> `48.11730`, -500_000 -> `-0.50000`.
+pub fn degrees(e6: i32) -> String<16> {
+    let sign = if e6 < 0 { "-" } else { "" };
+    let a = e6.unsigned_abs();
+    fmt!(16, "{sign}{}.{:05}", a / 1_000_000, a % 1_000_000 / 10)
+}
+
 /// Uppercase hex of `b`, grouped in pairs of bytes: `A1B2 C3D4`.
 pub fn hex_groups<const N: usize>(b: &[u8]) -> String<N> {
     let mut s = String::new();
@@ -167,6 +229,18 @@ mod tests {
 
     // 2026-12-08 12:41:07 UTC
     const T: u32 = 1_796_733_667;
+
+    #[test]
+    fn degrees_keep_the_sign_below_one_degree() {
+        assert_eq!(degrees(48_117_300).as_str(), "48.11730");
+        assert_eq!(degrees(-33_854_667).as_str(), "-33.85466");
+        assert_eq!(degrees(-500_000).as_str(), "-0.50000");
+        assert_eq!(degrees(9).as_str(), "0.00000");
+        assert_eq!(degrees(0).as_str(), "0.00000");
+        assert_eq!(degrees(180_000_000).as_str(), "180.00000");
+        assert_eq!(degrees(i32::MIN).as_str(), "-2147.48364");
+        assert_eq!(degrees(i32::MAX).as_str(), "2147.48364");
+    }
 
     #[test]
     fn civil_known_dates() {
@@ -194,6 +268,38 @@ mod tests {
         assert_eq!(list_time(Some(T), 0).as_str(), "");
         // A time in the future shows its date, not a weekday.
         assert_eq!(list_time(Some(T), T + 3 * 86_400).as_str(), "11 Dec");
+    }
+
+    #[test]
+    fn versions_get_one_v() {
+        assert_eq!(version("1.19.0.1").as_str(), "v1.19.0.1");
+        assert_eq!(
+            version("EmberMesh v1.19.0.1").as_str(),
+            "EmberMesh v1.19.0.1"
+        );
+        assert_eq!(version("").as_str(), "");
+    }
+
+    #[test]
+    fn day_labels() {
+        // T is Tuesday 2026-12-08 12:41 UTC.
+        assert_eq!(day_label(T, T).as_str(), "Today");
+        // The day starts at 00:00 UTC, not 24 hours back.
+        assert_eq!(day_label(T, T - 12 * 3600 - 41 * 60 - 7).as_str(), "Today");
+        assert_eq!(
+            day_label(T, T - 12 * 3600 - 41 * 60 - 8).as_str(),
+            "Yesterday"
+        );
+        assert_eq!(day_label(T, T - 86_400).as_str(), "Yesterday");
+        assert_eq!(day_label(T, T - 2 * 86_400).as_str(), "Sunday");
+        assert_eq!(day_label(T, T - 6 * 86_400).as_str(), "Wednesday");
+        // A week back is a date, not the same weekday name again.
+        assert_eq!(day_label(T, T - 7 * 86_400).as_str(), "1 Dec");
+        assert_eq!(day_label(T, T - 20 * 86_400).as_str(), "18 Nov");
+        assert_eq!(day_label(T, T - 365 * 86_400).as_str(), "8 Dec 2025");
+        assert_eq!(day_label(T, T + 86_400).as_str(), "9 Dec");
+        assert_eq!(day_label(T, 0).as_str(), "1 Jan 1970");
+        assert_eq!(weekday_full(7), "???");
     }
 
     #[test]

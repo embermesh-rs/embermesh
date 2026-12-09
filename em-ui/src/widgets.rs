@@ -233,7 +233,8 @@ pub fn battery_icon(c: &mut Canvas<'_>, x: i32, y: i32, percent: u8, fill: Rgb56
     let body = rect(x, y, 18, 9);
     outline(c, body, TEXT2);
     c.fill_rect(rect(x + 18, y + 3, 2, 3), TEXT2);
-    let inner = 14 * percent.min(100) as i32 / 100;
+    // At least one column for any charge, so a low battery still shows its (red) fill.
+    let inner = (14 * percent.min(100) as i32 / 100).max(i32::from(percent > 0));
     c.fill_rect(rect(x + 2, y + 2, 14, 5), BG);
     if inner > 0 {
         c.fill_rect(rect(x + 2, y + 2, inner.max(1), 5), fill);

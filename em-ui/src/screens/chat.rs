@@ -1,4 +1,11 @@
 //! The chat view: header, message history, compose field.
+//!
+//! While the node's clock is valid, a day divider ("Today", "Yesterday", a weekday within the
+//! last week, else the date; UTC, like every time on this screen) sits above the first message
+//! of each day. A divider is one more row of the history: it scrolls with the messages and is
+//! drawn inside the same message-area cell, so it adds no redraws of its own. It trails the
+//! message above it (it is the last row of that message), so the reader's place, the selection
+//! and the touch targets stay on real messages.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -6,12 +13,13 @@ use alloc::vec::Vec;
 use embedded_graphics_core::pixelcolor::Rgb565;
 
 use crate::canvas::Canvas;
+use crate::font::Font;
 use crate::format::{self, fmt};
 use crate::geom::Rect;
 use crate::model::{ConvId, Delivery, Message, Name};
 use crate::paint::Paint;
 use crate::text::{self, Face};
-use crate::theme::{BG, CHANNELS, ERROR, HEADER, SURFACE, TEXT, TEXT2};
+use crate::theme::{BG, CHANNELS, ERROR, FOCUS, HEADER, SURFACE, TEXT, TEXT2};
 use crate::widgets::{self, rect};
 
 /// The message area between the header and the compose field.
@@ -36,6 +44,8 @@ const META_H: u8 = 16;
 const TEXT_H: u8 = 18;
 /// Height of a note row.
 const NOTE_H: u8 = 14;
+/// Height of a day divider row.
+const DAY_H: u8 = 20;
 /// Space after the last row of a message.
 const GAP: u8 = 6;
 /// Text wrap width.
@@ -59,9 +69,14 @@ pub enum Focus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RowKind {
     Meta,
-    Text { start: u16, end: u16 },
+    Text {
+        start: u16,
+        end: u16,
+    },
     NoPath,
     FailedHint,
+    /// A day divider above the next message: that message's day number (days since 1970, UTC).
+    Day(u32),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -99,6 +114,8 @@ pub struct Chat {
     pub new_count: u16,
     /// No older messages exist.
     pub exhausted: bool,
+    /// Today's day number (UTC) while the node's clock is valid; `None` draws no dividers.
+    today: Option<u32>,
 }
 
 impl Chat {
@@ -118,15 +135,75 @@ impl Chat {
             max_text,
             new_count: 0,
             exhausted: false,
+            today: None,
         }
+    }
+
+    /// Test hook: the number of day divider rows.
+    #[cfg(test)]
+    pub(crate) fn day_rows(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|r| matches!(r.kind, RowKind::Day(_)))
+            .count()
+    }
+
+    /// Test hook: the day numbers of the divider rows, top to bottom.
+    #[cfg(test)]
+    pub(crate) fn divider_days(&self) -> Vec<u32> {
+        self.rows
+            .iter()
+            .filter_map(|r| match r.kind {
+                RowKind::Day(d) => Some(d),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Today's day number while the clock is valid (`None`: no clock, no day dividers).
+    pub fn today(&self) -> Option<u32> {
+        self.today
+    }
+
+    /// Sets today's day number (from the node's clock; `None` without one). The rows are laid
+    /// out again only when the day changed, keeping the reader's place.
+    pub fn set_today(&mut self, today: Option<u32>) {
+        if self.today == today {
+            return;
+        }
+        let anchor = self.anchor();
+        self.today = today;
+        self.relayout();
+        self.restore_anchor(anchor);
     }
 
     /// Rebuilds the row list from the messages.
     fn relayout(&mut self) {
         self.rows.clear();
         let body = Face::Body.font();
+        // The latest day shown so far.
+        let mut prev_day: Option<u32> = None;
         for (mi, m) in self.msgs.iter().enumerate() {
             let mi16 = mi.min(u16::MAX as usize) as u16;
+            // A divider where the day moves forward; a message without a time (0) starts no new
+            // day. Messages come in arrival order with their senders' times: one from a sender
+            // whose clock is wrong (a day in 2023 between two of today) gets no divider, so the
+            // list does not read "Today", "2023", "Today". A day after today (a clock ahead)
+            // starts none either: it would hold back the dividers of every later message.
+            if let Some(today) = self.today
+                && m.time != 0
+            {
+                let day = format::day_of(m.time);
+                if day <= today && prev_day.is_none_or(|p| day > p) {
+                    // It trails the message above (the first loaded message has none: its own).
+                    self.rows.push(Row {
+                        msg: mi16.saturating_sub(1),
+                        kind: RowKind::Day(day),
+                        h: DAY_H,
+                    });
+                    prev_day = Some(day);
+                }
+            }
             self.rows.push(Row {
                 msg: mi16,
                 kind: RowKind::Meta,
@@ -169,6 +246,11 @@ impl Chat {
         let anchor = self.anchor();
         self.msgs = msgs;
         self.relayout();
+        self.restore_anchor(anchor);
+    }
+
+    /// Scrolls back to `anchor` (taken by [`Chat::anchor`] before a relayout) when scrolled up.
+    fn restore_anchor(&mut self, anchor: Option<(crate::model::MsgId, usize)>) {
         if self.scroll > 0 {
             self.scroll = match anchor.and_then(|(id, off)| self.find_row(id, off)) {
                 Some(row) => self.rows.len() - 1 - row,
@@ -224,9 +306,13 @@ impl Chat {
             return;
         }
         let mi = self.msgs.len() - unread;
-        let Some(first) = self.rows.iter().position(|r| r.msg as usize == mi) else {
+        let Some(mut first) = self.rows.iter().position(|r| r.msg as usize == mi) else {
             return;
         };
+        // Show the day divider above it too.
+        if first > 0 && matches!(self.rows[first - 1].kind, RowKind::Day(_)) {
+            first -= 1;
+        }
         // Last row that still fits when `first` is the top row.
         let mut used = 0u32;
         let mut last = first;
@@ -268,7 +354,8 @@ impl Chat {
         for row in &self.rows[first..=last] {
             let bottom = top + row.h as i32;
             if y >= top && y < bottom {
-                return Some(row.msg as usize);
+                // A day divider is no message.
+                return (!matches!(row.kind, RowKind::Day(_))).then_some(row.msg as usize);
             }
             top = bottom;
         }
@@ -399,10 +486,11 @@ fn draw_messages(c: &mut Canvas<'_>, chat: &Chat, focused_zone: bool) {
             y += row.h as i32;
             continue;
         };
-        if focused_zone && row.msg == selected_msg {
+        if focused_zone && row.msg == selected_msg && !matches!(row.kind, RowKind::Day(_)) {
             c.fill_rect(rect(0, y, 2, row.h as i32), chat.accent);
         }
         match row.kind {
+            RowKind::Day(day) => draw_day(c, &small, y, day, chat.today),
             RowKind::Meta => {
                 let base = text::baseline_in(&small, y, META_H as i32);
                 let left = if m.outgoing {
@@ -451,6 +539,21 @@ fn draw_messages(c: &mut Canvas<'_>, chat: &Chat, focused_zone: bool) {
         c.fill_rect(r, chat.accent);
         widgets::label_center(c, Face::Small, r, &s, BG);
     }
+}
+
+/// A day divider: the label centred between two hairlines.
+fn draw_day(c: &mut Canvas<'_>, small: &Font<'_>, y: i32, day: u32, today: Option<u32>) {
+    let Some(today) = today else {
+        return;
+    };
+    let label = format::day_label(today.saturating_mul(86_400), day.saturating_mul(86_400));
+    let w = text::width(small, &label) as i32;
+    let x = (320 - w) / 2;
+    let mid = y + (DAY_H as i32 - 2) / 2;
+    c.fill_rect(rect(8, mid, (x - 16).max(0), 1), FOCUS);
+    c.fill_rect(rect(x + w + 8, mid, (304 - x - w).max(0), 1), FOCUS);
+    let base = text::baseline_in(small, y, DAY_H as i32 - 2);
+    text::draw(c, small, x, base, &label, TEXT2);
 }
 
 fn draw_compose(c: &mut Canvas<'_>, chat: &Chat) {
@@ -556,6 +659,7 @@ pub fn paint(p: &mut Paint<'_, '_>, chat: &Chat) {
         VIEW,
         |h| {
             h.usize(chat.scroll)
+                .u32(chat.today.unwrap_or(u32::MAX))
                 .u16(chat.new_count)
                 .bool(zone)
                 .usize(chat.msgs.len());

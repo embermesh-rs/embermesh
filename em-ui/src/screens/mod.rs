@@ -1,6 +1,7 @@
 //! The screens of the COARSE UI. Each paints itself as a list of cells (see [`crate::paint`]).
 
 pub mod chat;
+pub mod edit;
 pub mod home;
 pub mod lists;
 pub mod overlay;

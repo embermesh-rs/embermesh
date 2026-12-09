@@ -6,14 +6,19 @@
 //!
 //! Navigation of the COARSE UI:
 //! - a boot splash shows from the first frame until the node is ready (at least
-//!   [`SPLASH_MIN_MS`], at most [`SPLASH_MAX_MS`]; a key or touch ends it early);
+//!   [`SPLASH_MIN_MS`], at most [`SPLASH_MAX_MS`]; a key or touch ends it early). Ready means the
+//!   node reported its status and the card is not being opened: the boot's card work holds the
+//!   shared bus, and Home drawn meanwhile would come up in visible pieces;
 //! - Home is a 2 x 3 grid of tiles (Chats, Contacts, Apps / Radio, Storage, Settings) over a
 //!   strip of the three newest messages and adverts. The trackball moves in two dimensions over
 //!   the tiles and down into the strip; Enter or a click opens; the letters C, O, A, R, S and E
 //!   open the tiles. Typing on a strip item starts a quick reply to it; right opens its chat;
 //! - each tile opens a full-screen section with a "‹ Home" back target. Trackball left, or
 //!   Backspace with nothing to erase, goes one step back; at a section root that is Home;
-//! - a chat opens over whatever screen it was opened from and returns there.
+//! - a chat opens over whatever screen it was opened from and returns there;
+//! - on a node that allows it, Settings edits the node name, the radio preset and the TX power:
+//!   each change is confirmed on a sheet, then the node applies it as its CLI would, and a change
+//!   that waits for a restart offers "Restart now".
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -28,18 +33,20 @@ use crate::geom::Rect;
 use crate::input::{InputEvent, Key};
 use crate::model::{
     AdvertKind, ChannelKind, ContactSummary, ConvId, Message, Name, NodeEvent, NodeStatus,
-    NotReadable, PacketInfo, RadioState, Revisions, SendError, StorageCommand, StorageError,
-    StorageJob, StorageState, StorageStatus, UiNode,
+    NotReadable, PacketInfo, RadioState, Revisions, SendError, SettingsCommand, SettingsError,
+    SettingsLimits, SettingsOutcome, StorageCommand, StorageError, StorageJob, StorageState,
+    StorageStatus, UiNode,
 };
 use crate::paint::{self, Cell, Paint};
 use crate::screens::chat::{self, Chat, Focus};
+use crate::screens::edit::{self, Change, Editor};
 use crate::screens::home::{self, QuickReply, StripKind};
 use crate::screens::lists::{self, ListState};
 use crate::screens::overlay::{self, Action, DialogKind, Sheet, TOAST_MS, Toast};
 use crate::screens::passphrase::{self, PassFlow, Stage, Submit};
 use crate::screens::radio::{self, RadioView};
 use crate::screens::section::{self, Header};
-use crate::screens::settings::{self, Entry, InfoRow};
+use crate::screens::settings::{self, Editing, Entry, Field, InfoRow};
 use crate::screens::splash;
 use crate::screens::storage::{self, RowAction, StorageView};
 use crate::text::Face;
@@ -54,6 +61,9 @@ pub const PIN_REVEAL_MS: u32 = 10_000;
 pub const SPLASH_MIN_MS: u32 = 2_000;
 /// The boot splash goes after this long, ready or not.
 pub const SPLASH_MAX_MS: u32 = 3_000;
+/// Width of the battery percentage in the status bar: "100%" in the small face fits (32 px), right
+/// of the icon (262..282).
+pub const BATT_LABEL_W: i32 = 34;
 /// Longest filter text.
 const FILTER_MAX: usize = 24;
 
@@ -203,6 +213,16 @@ pub struct Ui {
     pub(crate) settings_page: Option<Entry>,
     pub(crate) info_rows: Vec<InfoRow>,
     pub(crate) info_top: usize,
+    /// The focused editable row of the open page (an index into `info_rows`).
+    pub(crate) info_sel: usize,
+    /// The open settings editor.
+    pub(crate) edit: Option<Editor>,
+    /// What the node lets the screen edit (`None`: nothing).
+    limits: Option<SettingsLimits>,
+    /// A saved change waits for a restart; `Some(true)` when it is a radio change.
+    restart_needed: Option<bool>,
+    /// The change the node is applying, until its result arrives.
+    settings_wait: Option<Change>,
     reveal_until: Option<u32>,
     chat: Option<Chat>,
     sheet: Option<Sheet>,
@@ -297,6 +317,11 @@ impl Ui {
             settings_page: None,
             info_rows: Vec::new(),
             info_top: 0,
+            info_sel: 0,
+            edit: None,
+            limits: None,
+            restart_needed: None,
+            settings_wait: None,
             reveal_until: None,
             chat: None,
             sheet: None,
@@ -537,6 +562,34 @@ impl Ui {
         self.chat.as_mut()
     }
 
+    /// The open settings editor, if any.
+    pub fn editor(&self) -> Option<&Editor> {
+        self.edit.as_ref()
+    }
+
+    /// The node status the screen shows, once read.
+    pub fn node_status(&self) -> Option<&NodeStatus> {
+        self.status.as_ref()
+    }
+
+    /// Test hook: the rows of the open Settings page.
+    #[cfg(test)]
+    pub(crate) fn info_rows_ref(&self) -> &[InfoRow] {
+        &self.info_rows
+    }
+
+    /// Test hook: the focused row of the open Settings page.
+    #[cfg(test)]
+    pub(crate) fn info_sel_ref(&self) -> usize {
+        self.info_sel
+    }
+
+    /// Test hook: the toast.
+    #[cfg(test)]
+    pub(crate) fn toast_ref(&self) -> Option<&Toast> {
+        self.toast.as_ref()
+    }
+
     /// Test hook: the passphrase flow.
     #[cfg(test)]
     pub(crate) fn pass_ref(&self) -> &PassFlow {
@@ -592,10 +645,21 @@ impl Ui {
             && let Some(from) = self.splash_from
         {
             let shown = now.wrapping_sub(from);
-            let ready = self
-                .status
-                .as_ref()
-                .is_some_and(|s| s.radio.state != RadioState::Starting);
+            // The card being opened holds the shared bus in long stretches: Home would come up
+            // in pieces, so the splash stays (until SPLASH_MAX_MS at most).
+            let card_busy = matches!(
+                self.storage.state,
+                StorageState::Starting
+                    | StorageState::Working {
+                        what: StorageJob::Opening,
+                        ..
+                    }
+            );
+            let ready = !card_busy
+                && self
+                    .status
+                    .as_ref()
+                    .is_some_and(|s| s.radio.state != RadioState::Starting);
             if shown >= SPLASH_MAX_MS || (ready && shown >= SPLASH_MIN_MS) {
                 self.end_splash();
             }
@@ -626,6 +690,10 @@ impl Ui {
         self.status_at_ms = self.now_ms;
         let advert = radio::advert_available(&s);
         self.status = Some(s);
+        self.limits = node.settings_limits();
+        if self.limits.is_none() {
+            self.edit = None;
+        }
         if !advert {
             self.radio.sel = 1;
         }
@@ -838,13 +906,25 @@ impl Ui {
     fn rebuild_info(&mut self) {
         // Overwrite a PIN that was shown before the rows are replaced.
         settings::wipe_pin(&mut self.info_rows);
+        let editing = Editing {
+            enabled: self.limits.is_some(),
+            restart: self.restart_needed.is_some(),
+        };
         self.info_rows = match (&self.status, self.settings_page) {
-            (Some(s), Some(page)) => settings::build(page, s, self.reveal_until.is_some()),
+            (Some(s), Some(page)) => settings::build(page, s, self.reveal_until.is_some(), editing),
             _ => Vec::new(),
         };
         self.info_top = self
             .info_top
             .min(self.info_rows.len().saturating_sub(settings::VISIBLE));
+        // Keep the focus on an editable row (the same one when it is still there).
+        let on_edit = self
+            .info_rows
+            .get(self.info_sel)
+            .is_some_and(|r| matches!(r.kind, settings::Kind::Edit(_)));
+        if !on_edit {
+            self.info_sel = settings::first_edit(&self.info_rows).unwrap_or(0);
+        }
     }
 
     /// Route / kind text in the chat header.
@@ -900,6 +980,81 @@ impl Ui {
             }
             NodeEvent::BleChanged => self.reload_status(node),
             NodeEvent::Storage => self.reload_storage(node),
+            NodeEvent::Settings(r) => self.on_settings(r),
+        }
+    }
+
+    /// The node finished the change it was applying (an event: only these end the wait).
+    fn on_settings(&mut self, r: Result<SettingsOutcome, SettingsError>) {
+        let change = self.settings_wait.take();
+        self.settings_done(r, change);
+    }
+
+    /// Shows the outcome of `change` (`None`: not known which).
+    fn settings_done(&mut self, r: Result<SettingsOutcome, SettingsError>, change: Option<Change>) {
+        if r.is_ok() {
+            self.edit = None;
+        }
+        match r {
+            Ok(SettingsOutcome::Saved) => {
+                let what = match change {
+                    Some(Change::Name(_)) => "The node has its new name.",
+                    _ => "",
+                };
+                self.show_toast(None, "Saved", what, false);
+            }
+            Ok(SettingsOutcome::RestartNeeded) => {
+                let radio =
+                    self.restart_needed == Some(true) || matches!(change, Some(Change::Preset(_)));
+                self.restart_needed = Some(radio);
+                self.rebuild_info();
+                let change = Change::Restart { radio };
+                if self.sheet.is_none() && !self.pass.active {
+                    self.sheet = Some(Sheet::Confirm {
+                        sel: change.default_sel(),
+                        change,
+                    });
+                } else {
+                    self.show_toast(None, "Saved", "Applies after a restart.", false);
+                }
+            }
+            Ok(SettingsOutcome::Restarting) => {
+                self.show_toast(None, "Restarting", "", false);
+            }
+            Err(e) => {
+                let why = match (e, &change) {
+                    (SettingsError::Refused, Some(Change::Name(_))) => edit::NAME_RULE,
+                    (SettingsError::Refused, _) => "The node refused the value.",
+                    (SettingsError::Busy, _) => "Busy. Try again.",
+                    (SettingsError::Unavailable, _) => "Not available now.",
+                };
+                self.show_toast(None, "Not saved", why, true);
+            }
+        }
+    }
+
+    /// Asks the node to do a confirmed change; a refusal at once shows a toast. While an earlier
+    /// change still waits for the node's answer, a new one is refused here ("Busy"), so the
+    /// answer that comes is matched with the change it belongs to.
+    fn apply_change(&mut self, change: Change, node: &mut dyn UiNode) {
+        if self.settings_wait.is_some() {
+            self.settings_done(Err(SettingsError::Busy), Some(change));
+            return;
+        }
+        let cmd = match &change {
+            Change::Name(n) => SettingsCommand::SetName(n.clone()),
+            Change::Preset(i) => match crate::presets::PRESETS.get(*i) {
+                Some(p) => SettingsCommand::SetRadio(p.radio),
+                None => return,
+            },
+            Change::TxPower(d) => SettingsCommand::SetTxPower(*d),
+            Change::Restart { .. } => SettingsCommand::Restart,
+        };
+        // The editor stays open until the node answers: a refused value can be corrected.
+        match node.settings_command(&cmd) {
+            Ok(()) => self.settings_wait = Some(change),
+            // Refused at once: no event follows, and the wait (none) stays as it is.
+            Err(e) => self.settings_done(Err(e), Some(change)),
         }
     }
 
@@ -1031,7 +1186,7 @@ impl Ui {
                 Screen::Section(Section::Storage) => self.storage_input(ev, node),
                 Screen::Section(s) if s.is_list() => self.list_input(s, ev, node),
                 Screen::Section(Section::Radio) => self.radio_input(ev),
-                Screen::Section(Section::Settings) => self.settings_input(ev),
+                Screen::Section(Section::Settings) => self.settings_input(ev, node),
                 Screen::Section(_) => self.apps_input(ev),
             }
         }
@@ -1080,6 +1235,11 @@ impl Ui {
                     Action::KeepBackup => {
                         self.pass.wipe();
                         self.show_toast(None, "Backup kept", "No passphrase saved.", true);
+                    }
+                    Action::Confirm => {
+                        if let Sheet::Confirm { change, .. } = sheet {
+                            self.apply_change(change, node);
+                        }
                     }
                     Action::Close => {}
                 }
@@ -1150,6 +1310,8 @@ impl Ui {
             });
         } else if self.chat.is_some() {
             self.close_chat();
+        } else if self.edit.is_some() {
+            self.edit = None;
         } else {
             match self.screen {
                 Screen::Home => {}
@@ -1326,6 +1488,7 @@ impl Ui {
                 }
             }
             if s == Section::Settings && self.settings_page.is_some() {
+                self.edit = None;
                 self.close_settings_page();
             }
             if s == Section::Storage {
@@ -1720,11 +1883,13 @@ impl Ui {
         }
         self.settings_page = Some(e);
         self.info_top = 0;
+        self.info_sel = 0;
         self.rebuild_info();
     }
 
     /// Back from a Settings page to the menu; a shown PIN is hidden and wiped.
     fn close_settings_page(&mut self) {
+        self.edit = None;
         self.reveal_until = None;
         self.settings_page = None;
         self.info_top = 0;
@@ -1741,19 +1906,145 @@ impl Ui {
         }
     }
 
-    fn settings_input(&mut self, ev: InputEvent) {
+    /// Opens the editor of `field` (or, for Restart, its question).
+    pub(crate) fn open_editor(&mut self, field: Field) {
+        let (Some(s), Some(lim)) = (self.status.as_ref(), self.limits) else {
+            return;
+        };
+        self.edit = match field {
+            Field::Name => Some(Editor::name(&s.name)),
+            Field::Preset => Some(Editor::preset(&edit::params_of(s))),
+            Field::TxPower => Some(Editor::tx_power(s.radio.tx_dbm, lim)),
+            Field::Restart => {
+                let change = Change::Restart {
+                    radio: self.restart_needed == Some(true),
+                };
+                self.sheet = Some(Sheet::Confirm {
+                    sel: change.default_sel(),
+                    change,
+                });
+                None
+            }
+        };
+    }
+
+    /// Enter on the open editor: the confirmation sheet, or leaving it when nothing changed.
+    pub(crate) fn editor_save(&mut self) {
+        let (Some(ed), Some(s)) = (self.edit.as_ref(), self.status.as_ref()) else {
+            return;
+        };
+        match ed.change(s) {
+            Some(change) => {
+                self.sheet = Some(Sheet::Confirm {
+                    sel: change.default_sel(),
+                    change,
+                });
+            }
+            // An empty name stays open; an unchanged value just closes.
+            None if matches!(ed, Editor::Name { text } if text.is_empty()) => {}
+            None => self.edit = None,
+        }
+    }
+
+    fn editor_input(&mut self, ev: InputEvent) {
+        let Some(ed) = self.edit.as_mut() else {
+            return;
+        };
+        match (ev, &*ed) {
+            (InputEvent::Ball { dx, .. }, _) if dx < 0 => self.edit = None,
+            (InputEvent::Key(Key::Enter) | InputEvent::Click, _) => self.editor_save(),
+            (InputEvent::Ball { dx, .. }, Editor::Preset { .. }) if dx > 0 => self.editor_save(),
+            (InputEvent::Ball { dy, .. }, Editor::Preset { .. }) if dy != 0 => {
+                ed.step(dy.signum() as isize);
+            }
+            // Up is more power.
+            (InputEvent::Ball { dy, .. }, Editor::TxPower { .. }) if dy != 0 => {
+                ed.step(-dy.signum() as isize);
+            }
+            (InputEvent::Key(Key::Char(b'+')), Editor::TxPower { .. }) => ed.step(1),
+            (InputEvent::Key(Key::Char(b'-')), Editor::TxPower { .. }) => ed.step(-1),
+            (InputEvent::Key(Key::Char(b' ')), Editor::Preset { .. }) => ed.page(),
+            (InputEvent::Key(Key::Char(b)), Editor::Preset { .. }) => ed.jump(b),
+            (InputEvent::Key(Key::Char(b)), Editor::Name { .. }) => {
+                ed.type_byte(b);
+            }
+            (InputEvent::Key(Key::Backspace), Editor::Name { .. }) => {
+                if !ed.erase() {
+                    self.edit = None;
+                }
+            }
+            (InputEvent::Key(Key::Backspace), _) => self.edit = None,
+            _ => {}
+        }
+    }
+
+    /// A tap on an editor button.
+    pub(crate) fn editor_button(&mut self, b: edit::Button) {
+        match b {
+            edit::Button::Save => self.editor_save(),
+            edit::Button::Cancel => self.edit = None,
+            edit::Button::Minus | edit::Button::Plus => {
+                if let Some(ed) = self.edit.as_mut() {
+                    ed.step(if b == edit::Button::Plus { 1 } else { -1 });
+                }
+            }
+        }
+    }
+
+    /// A tap on preset `i`: highlights it and asks to confirm it.
+    pub(crate) fn editor_pick(&mut self, i: usize) {
+        if let Some(Editor::Preset { sel, .. }) = self.edit.as_mut() {
+            *sel = i;
+            self.editor_save();
+        }
+    }
+
+    /// Enter on the open page: edits the focused row, or shows the PIN.
+    pub(crate) fn page_enter(&mut self) {
+        match self.info_rows.get(self.info_sel).map(|r| r.kind) {
+            Some(settings::Kind::Edit(f)) => self.open_editor(f),
+            _ => self.reveal_pin(),
+        }
+    }
+
+    /// Up/Down on the open page: to the next editable row that way, else scroll.
+    fn page_step(&mut self, d: isize) {
+        let max = self.info_rows.len().saturating_sub(settings::VISIBLE);
+        let on_edit = self
+            .info_rows
+            .get(self.info_sel)
+            .is_some_and(|r| matches!(r.kind, settings::Kind::Edit(_)));
+        match settings::next_edit(&self.info_rows, self.info_sel, d).filter(|_| on_edit) {
+            Some(i) => {
+                self.info_sel = i;
+                if i < self.info_top {
+                    self.info_top = i;
+                } else if i >= self.info_top + settings::VISIBLE {
+                    self.info_top = (i + 1 - settings::VISIBLE).min(max);
+                }
+            }
+            None => self.info_top = self.info_top.saturating_add_signed(d).min(max),
+        }
+    }
+
+    fn settings_input(&mut self, ev: InputEvent, node: &mut dyn UiNode) {
+        let _ = node;
+        if self.edit.is_some() {
+            self.editor_input(ev);
+            return;
+        }
         if self.settings_page.is_some() {
             let max = self.info_rows.len().saturating_sub(settings::VISIBLE);
+            let on_edit = self
+                .info_rows
+                .get(self.info_sel)
+                .is_some_and(|r| matches!(r.kind, settings::Kind::Edit(_)));
             match ev {
                 InputEvent::Ball { dx, .. } if dx < 0 => self.close_settings_page(),
                 InputEvent::Key(Key::Backspace) => self.close_settings_page(),
-                InputEvent::Ball { dy, .. } if dy != 0 => {
-                    self.info_top = self
-                        .info_top
-                        .saturating_add_signed(dy.signum() as isize)
-                        .min(max);
-                }
-                InputEvent::Click | InputEvent::Key(Key::Enter) => self.reveal_pin(),
+                InputEvent::Ball { dx, .. } if dx > 0 && on_edit => self.page_enter(),
+                InputEvent::Ball { dy, .. } if dy != 0 => self.page_step(dy.signum() as isize),
+                InputEvent::Click | InputEvent::Key(Key::Enter) => self.page_enter(),
                 InputEvent::Key(Key::Char(b' ')) => {
                     self.info_top = (self.info_top + settings::VISIBLE).min(max);
                 }
@@ -1800,6 +2091,7 @@ impl Ui {
         let mut v = Vec::new();
         let got = node.messages(conv, None, chat::PAGE, &mut |m| v.push(m.clone()));
         chat.exhausted = got < chat::PAGE;
+        chat.set_today(self.today());
         chat.set_messages(v);
         chat.scroll_to_first_unread(unread);
         self.quick = None;
@@ -1912,7 +2204,18 @@ impl Ui {
 
     // ---- painting -------------------------------------------------------------------------------
 
+    /// Today's day number while the node's clock is valid (the day dividers of a chat).
+    fn today(&self) -> Option<u32> {
+        self.now_unix().map(format::day_of)
+    }
+
     fn refresh(&mut self) {
+        // The day dividers follow the clock: set, lost, or a new day (the minute tick passes
+        // midnight).
+        let today = self.today();
+        if let Some(chat) = self.chat.as_mut() {
+            chat.set_today(today);
+        }
         self.clamp_home_focus();
         self.open_pending_dialog();
         let mut new = Vec::with_capacity(self.cells.len() + 4);
@@ -1961,9 +2264,10 @@ impl Ui {
     fn paint_section(&self, p: &mut Paint<'_, '_>, s: Section) {
         let mut right: heapless::String<24> = heapless::String::new();
         let (back, title) = match s {
-            Section::Settings => match self.settings_page {
-                Some(e) => ("Settings", e.title()),
-                None => ("Home", s.title()),
+            Section::Settings => match (&self.edit, self.settings_page) {
+                (Some(ed), _) => (ed.back(), ed.title()),
+                (None, Some(e)) => ("Settings", e.title()),
+                (None, None) => ("Home", s.title()),
             },
             Section::Radio if self.radio.packets => {
                 right = fmt!(24, "{} packets", self.packets.len());
@@ -1999,9 +2303,10 @@ impl Ui {
             Section::Radio if self.radio.packets => radio::paint_packets(self, p),
             Section::Radio => radio::paint(self, p),
             Section::Storage => storage::paint(self, p),
-            Section::Settings => match self.settings_page {
-                Some(_) => settings::paint_page(self, p),
-                None => settings::paint_menu(self, p, self.settings_sel),
+            Section::Settings => match (&self.edit, &self.status, self.settings_page) {
+                (Some(ed), Some(st), _) => edit::paint(p, ed, st),
+                (_, _, Some(_)) => settings::paint_page(self, p),
+                (_, _, None) => settings::paint_menu(self, p, self.settings_sel),
             },
         }
     }
@@ -2118,11 +2423,13 @@ impl Ui {
                         } else {
                             TEXT
                         };
-                        widgets::battery_icon(c, 264, 5, b.percent, fill);
+                        widgets::battery_icon(c, 262, 5, b.percent, fill);
                         let t = fmt!(8, "{}%", b.percent);
-                        widgets::label_right(c, Face::Small, 316, 0, 20, 30, &t, TEXT2);
+                        widgets::label_right(c, Face::Small, 318, 0, 20, BATT_LABEL_W, &t, TEXT2);
                     }
-                    None => widgets::label_right(c, Face::Small, 316, 0, 20, 30, "--", DIM),
+                    None => {
+                        widgets::label_right(c, Face::Small, 318, 0, 20, BATT_LABEL_W, "--", DIM)
+                    }
                 }
             },
         );
@@ -2188,12 +2495,16 @@ impl Ui {
             Screen::Section(Section::Radio) => {
                 fmt!(64, "Enter choose   A advert   P packets   Bksp home")
             }
-            Screen::Section(Section::Settings) => match self.settings_page {
-                Some(Entry::Bluetooth) => {
+            Screen::Section(Section::Settings) => match (&self.edit, self.settings_page) {
+                (Some(ed), _) => fmt!(64, "{}", ed.hint()),
+                (None, Some(Entry::Bluetooth)) => {
                     fmt!(64, "Enter: PIN   Up/Down: scroll   Bksp: back")
                 }
-                Some(_) => fmt!(64, "Up/Down: scroll   Bksp: back"),
-                None => fmt!(64, "Enter open   S storage   Bksp home"),
+                (None, Some(_)) if settings::first_edit(&self.info_rows).is_some() => {
+                    fmt!(64, "Enter: change   Up/Down: move   Bksp: back")
+                }
+                (None, Some(_)) => fmt!(64, "Up/Down: scroll   Bksp: back"),
+                (None, None) => fmt!(64, "Enter open   S storage   Bksp home"),
             },
             Screen::Section(_) => fmt!(64, "Bksp home"),
         }

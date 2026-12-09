@@ -21,7 +21,7 @@ pub const VERSION: Rect = Rect::new(0, 178, 320, 20);
 /// reported it.
 pub fn paint(p: &mut Paint<'_, '_>, status: Option<&NodeStatus>) {
     let (icon, word) = (logo::icon(), logo::wordmark());
-    let version = status.map(|s| crate::format::fmt!(32, "v{}", s.firmware));
+    let version = status.map(|s| crate::format::version(s.firmware));
     p.cell(
         Rect::SCREEN,
         |h| {

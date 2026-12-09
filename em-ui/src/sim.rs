@@ -81,8 +81,20 @@ pub struct FakeNode {
     pub pending_passphrase: Option<Passphrase>,
     /// The packet log, newest first; edit through [`FakeNode::log_packet`].
     pub packets: Vec<PacketInfo>,
+    /// What the screen may edit (`None`: read-only pages).
+    pub limits: Option<SettingsLimits>,
+    /// Settings commands received, oldest first.
+    pub settings_cmds: Vec<SettingsCommand>,
+    /// Refuses every settings command at once with this error, when set.
+    pub settings_error: Option<SettingsError>,
     next_id: u32,
 }
+
+/// The TX power range of the sample node (an SX1262 board).
+pub const SAMPLE_LIMITS: SettingsLimits = SettingsLimits {
+    tx_min_dbm: -9,
+    tx_max_dbm: 22,
+};
 
 /// The words of the fake backup passphrase (eight letters in several, to test the widths).
 pub const SAMPLE_PASSPHRASE: &str =
@@ -106,6 +118,7 @@ impl FakeNode {
                 percent: 87,
                 charging: Some(false),
             }),
+            gps: None,
             radio: RadioInfo {
                 state: RadioState::Ok,
                 freq_khz: 910_525,
@@ -149,6 +162,9 @@ impl FakeNode {
             storage_error: None,
             pending_passphrase: None,
             packets: Vec::new(),
+            limits: Some(SAMPLE_LIMITS),
+            settings_cmds: Vec::new(),
+            settings_error: None,
             next_id: 1,
         };
         n.status.last_heard = None;
@@ -789,6 +805,53 @@ impl UiNode for FakeNode {
     fn for_each_packet(&self, max: usize, f: &mut dyn FnMut(&PacketInfo)) {
         self.packets.iter().take(max).for_each(f);
     }
+
+    fn settings_limits(&self) -> Option<SettingsLimits> {
+        self.limits
+    }
+
+    /// Acts like the node's CLI: `set name` refuses the characters `[ ] \ : , ? *`, `set radio`
+    /// and `set tx` save for the next boot (a radio change closes the transmit gate until then),
+    /// `reboot` restarts. The result arrives as an event.
+    fn settings_command(&mut self, cmd: &SettingsCommand) -> Result<(), SettingsError> {
+        if self.limits.is_none() {
+            return Err(SettingsError::Unavailable);
+        }
+        if let Some(e) = self.settings_error {
+            return Err(e);
+        }
+        self.settings_cmds.push(cmd.clone());
+        let r = match cmd {
+            SettingsCommand::SetName(n) => {
+                if n.bytes().any(|b| b"[]\\:,?*".contains(&b)) {
+                    Err(SettingsError::Refused)
+                } else {
+                    self.status.name = n.clone();
+                    Ok(SettingsOutcome::Saved)
+                }
+            }
+            SettingsCommand::SetRadio(r) => {
+                self.status.radio.freq_khz = r.freq_khz;
+                self.status.radio.bw_hz = r.bw_hz;
+                self.status.radio.sf = r.sf;
+                self.status.radio.cr = r.cr;
+                self.status.radio.state = RadioState::TxOff;
+                Ok(SettingsOutcome::RestartNeeded)
+            }
+            SettingsCommand::SetTxPower(d) => {
+                if !(SAMPLE_LIMITS.tx_min_dbm..=SAMPLE_LIMITS.tx_max_dbm).contains(d) {
+                    Err(SettingsError::Refused)
+                } else {
+                    self.status.radio.tx_dbm = *d;
+                    Ok(SettingsOutcome::RestartNeeded)
+                }
+            }
+            SettingsCommand::Restart => Ok(SettingsOutcome::Restarting),
+        };
+        self.revs.status += 1;
+        self.events.push_back(NodeEvent::Settings(r));
+        Ok(())
+    }
 }
 
 // ---- rendering -----------------------------------------------------------------------------
@@ -926,6 +989,89 @@ pub fn drag(ui: &mut Ui, node: &mut FakeNode, from: (u16, u16), to: (u16, u16), 
             now + ms * i / steps,
         );
     }
+}
+
+/// The sample node with a chat with Bj\u{f6}rn that spans ten days (a message 9 days ago, two 3
+/// days ago, yesterday's, and two today), for the day dividers.
+pub fn multi_day_node() -> FakeNode {
+    let mut n = FakeNode::sample();
+    let bjorn = ConvId::Dm(prefix(3));
+    let day = 86_400;
+    let hop = Route::Flood { hops: 1 };
+    n.push_in(
+        bjorn,
+        "Bj\u{f6}rn",
+        "Back from the coast.",
+        SAMPLE_NOW - 9 * day,
+        hop,
+        Some(4),
+    );
+    n.push_out(
+        bjorn,
+        "Welcome back!",
+        SAMPLE_NOW - 9 * day + 300,
+        Delivery::Acked,
+        false,
+    );
+    n.push_in(
+        bjorn,
+        "Bj\u{f6}rn",
+        "Ridge walk Saturday?",
+        SAMPLE_NOW - 3 * day,
+        hop,
+        Some(6),
+    );
+    n.push_out(
+        bjorn,
+        "Count me in",
+        SAMPLE_NOW - 3 * day + 60,
+        Delivery::Acked,
+        false,
+    );
+    n.push_in(
+        bjorn,
+        "Bj\u{f6}rn",
+        "Meet at the gate at 8.",
+        SAMPLE_NOW - day,
+        hop,
+        Some(5),
+    );
+    n.push_out(
+        bjorn,
+        "See you there",
+        SAMPLE_NOW - 600,
+        Delivery::Sent,
+        false,
+    );
+    n.push_in(
+        bjorn,
+        "Bj\u{f6}rn",
+        "Bring water.",
+        SAMPLE_NOW - 300,
+        hop,
+        Some(5),
+    );
+    n.refresh_for_test();
+    n
+}
+
+/// Opens the chat with Bj\u{f6}rn from the Contacts list (third contact).
+pub fn open_bjorn(ui: &mut Ui, n: &mut FakeNode, now: u32) {
+    key(ui, n, b'o', now);
+    ball(ui, n, 0, 1, now);
+    ball(ui, n, 0, 1, now);
+    key(ui, n, 13, now);
+}
+
+/// The Settings page `downs` rows down the menu (0 Device, 1 Radio), opened.
+pub fn settings_page(n: &mut FakeNode, downs: usize, now: u32) -> Ui {
+    let mut ui = booted(n);
+    key(&mut ui, n, b'e', now);
+    for _ in 0..downs {
+        ball(&mut ui, n, 0, 1, now);
+    }
+    key(&mut ui, n, 13, now);
+    ui
 }
 
 /// A synced UI over a node with the boot splash already gone: the starting point of most
@@ -1091,6 +1237,48 @@ pub fn scenarios() -> Vec<(&'static str, Ui)> {
     key(&mut ui, &mut n, 13, t);
     key(&mut ui, &mut n, 13, t);
     out.push(("settings-bluetooth-pin-revealed", ui));
+    // The GPS rows of the Device page: a fix (at the NMEA 0183 example position, not anyone's
+    // real place), searching after a fix, off, and no module found.
+    for (name, gps) in [
+        (
+            "settings-device-gps-fix",
+            GpsStatus {
+                found: true,
+                on: true,
+                fix: true,
+                sats: 9,
+                position_e6: Some((48_117_300, 11_516_667)),
+                alt_m: Some(545),
+            },
+        ),
+        (
+            "settings-device-gps-searching",
+            GpsStatus {
+                found: true,
+                on: true,
+                fix: false,
+                sats: 3,
+                position_e6: Some((-33_854_667, 151_209_300)),
+                alt_m: Some(12),
+            },
+        ),
+        (
+            "settings-device-gps-off",
+            GpsStatus {
+                found: true,
+                ..GpsStatus::default()
+            },
+        ),
+        ("settings-device-gps-not-found", GpsStatus::default()),
+    ] {
+        let mut ng = FakeNode::sample();
+        ng.status.gps = Some(gps);
+        let mut ui = booted(&mut ng);
+        key(&mut ui, &mut ng, b'e', t);
+        key(&mut ui, &mut ng, 13, t);
+        out.push((name, ui));
+    }
+    settings_scenarios(&mut out);
 
     // Chats opened.
     let mut ui = booted(&mut n);
@@ -1156,7 +1344,36 @@ pub fn scenarios() -> Vec<(&'static str, Ui)> {
     }
     key(&mut ui, &mut n3, 13, t); // Renee: companion without history
     out.push(("chat-empty", ui));
+    // Day dividers: a chat over ten days, with and without a clock.
+    let mut nd = multi_day_node();
+    let mut ui = booted(&mut nd);
+    open_bjorn(&mut ui, &mut nd, t);
+    out.push(("chat-day-dividers", ui));
+    let mut ui = booted(&mut nd);
+    open_bjorn(&mut ui, &mut nd, t);
+    for _ in 0..8 {
+        ball(&mut ui, &mut nd, 0, -1, t);
+    }
+    out.push(("chat-day-dividers-scrolled", ui));
+    let mut nd = multi_day_node();
+    nd.status.clock = None;
+    let mut ui = booted(&mut nd);
+    open_bjorn(&mut ui, &mut nd, t);
+    out.push(("chat-day-dividers-no-clock", ui));
 
+    // The battery field at 100 % (charging) and at a low value.
+    for (name, mv, percent, charging) in [
+        ("home-battery-full", 4_180, 100, Some(true)),
+        ("home-battery-low", 3_420, 7, Some(false)),
+    ] {
+        let mut nb = FakeNode::sample();
+        nb.status.battery = Some(Battery {
+            mv,
+            percent,
+            charging,
+        });
+        out.push((name, booted(&mut nb)));
+    }
     // Toast while on Home.
     let mut n4 = FakeNode::sample();
     let mut ui = booted(&mut n4);
@@ -1170,6 +1387,89 @@ pub fn scenarios() -> Vec<(&'static str, Ui)> {
     out.push(("home-toast", ui));
     storage_scenarios(&mut out);
     out
+}
+
+/// The settings editors, their confirmation sheets, the restart question and a refusal.
+fn settings_scenarios(out: &mut Vec<(&'static str, Ui)>) {
+    let t = 2000;
+    // The name editor, then its sheet.
+    let mut n = FakeNode::sample();
+    let mut ui = settings_page(&mut n, 0, t);
+    key(&mut ui, &mut n, 13, t);
+    for _ in 0..7 {
+        key(&mut ui, &mut n, 8, t);
+    }
+    type_str(&mut ui, &mut n, "Trail Deck", t);
+    out.push(("settings-name-editor", ui));
+    let mut ui = settings_page(&mut n, 0, t);
+    key(&mut ui, &mut n, 13, t);
+    type_str(&mut ui, &mut n, "-2", t);
+    key(&mut ui, &mut n, 13, t);
+    out.push(("settings-name-confirm", ui));
+    // A name the node refuses.
+    let mut ui = settings_page(&mut n, 0, t);
+    key(&mut ui, &mut n, 13, t);
+    type_str(&mut ui, &mut n, ":x", t);
+    key(&mut ui, &mut n, 13, t);
+    key(&mut ui, &mut n, 13, t);
+    ui.sync(&mut n, t + 10);
+    out.push(("settings-name-refused", ui));
+    // A name with a character the keyboard cannot type: the editor says it will be dropped.
+    let mut n2 = FakeNode::sample();
+    n2.status.name = Name::new();
+    let _ = n2.status.name.push_str("Zo\u{eb} Deck");
+    let mut ui = settings_page(&mut n2, 0, t);
+    key(&mut ui, &mut n2, 13, t);
+    out.push(("settings-name-untypeable", ui));
+    // The preset list, then its sheet (on Cancel, the default), the restart question once the
+    // node saved it for the next boot, and the Radio page after "Later".
+    for (name, stage) in [
+        ("settings-preset-list", 1),
+        ("settings-preset-confirm", 2),
+        ("settings-restart-sheet", 3),
+        ("settings-radio-restart-pending", 4),
+    ] {
+        let mut n = FakeNode::sample();
+        let mut ui = settings_page(&mut n, 1, t);
+        if stage >= 1 {
+            key(&mut ui, &mut n, 13, t);
+        }
+        if stage >= 2 {
+            key(&mut ui, &mut n, b'e', t);
+            key(&mut ui, &mut n, 13, t);
+        }
+        if stage >= 3 {
+            ball(&mut ui, &mut n, 0, -1, t);
+            key(&mut ui, &mut n, 13, t);
+            ui.sync(&mut n, t + 10);
+        }
+        if stage >= 4 {
+            ball(&mut ui, &mut n, 0, 1, t + 20);
+            key(&mut ui, &mut n, 13, t + 20);
+        }
+        out.push((name, ui));
+    }
+    // The TX power stepper and its sheet.
+    let mut n = FakeNode::sample();
+    let mut ui = settings_page(&mut n, 1, t);
+    ball(&mut ui, &mut n, 0, 1, t);
+    key(&mut ui, &mut n, 13, t);
+    for _ in 0..5 {
+        ball(&mut ui, &mut n, 0, 1, t);
+    }
+    out.push(("settings-tx-editor", ui));
+    let mut ui = settings_page(&mut n, 1, t);
+    ball(&mut ui, &mut n, 0, 1, t);
+    key(&mut ui, &mut n, 13, t);
+    for _ in 0..5 {
+        ball(&mut ui, &mut n, 0, 1, t);
+    }
+    key(&mut ui, &mut n, 13, t);
+    out.push(("settings-tx-confirm", ui));
+    // A node that does not allow editing keeps the read-only pages.
+    let mut n = FakeNode::sample();
+    n.limits = None;
+    out.push(("settings-radio-read-only", settings_page(&mut n, 1, t)));
 }
 
 /// A synced UI on the Storage screen of a node whose card is in `state` (the node's other

@@ -2,6 +2,9 @@
 
 /// Longest stored name, in bytes.
 pub const NAME_MAX: usize = 32;
+/// Longest node name, in bytes: the node keeps it in a 32-byte field with a closing NUL (the CLI's
+/// `set name` cuts a longer one).
+pub const NODE_NAME_MAX: usize = NAME_MAX - 1;
 /// Longest message text, in bytes (MeshCore `MAX_TEXT_LEN`).
 pub const TEXT_MAX: usize = 160;
 /// A contact, channel or node name.
@@ -218,6 +221,42 @@ pub struct Battery {
     pub charging: Option<bool>,
 }
 
+/// The GPS receiver, on a node that has one.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct GpsStatus {
+    /// The receiver answered (false: no sentences came when it was switched on).
+    pub found: bool,
+    /// Switched on (searching, or asleep between fixes of its duty cycle).
+    pub on: bool,
+    /// The last solution was a satellite fix.
+    pub fix: bool,
+    /// Satellites used in the last solution.
+    pub sats: u8,
+    /// The last known position, micro-degrees (latitude, longitude); `None` before the first fix.
+    pub position_e6: Option<(i32, i32)>,
+    /// Altitude of the last fix, metres.
+    pub alt_m: Option<i32>,
+}
+
+// The position must not reach logs through `{:?}` (of this, or of a `NodeStatus` or the
+// platform facts that carry it), so Debug only says whether one is known.
+impl core::fmt::Debug for GpsStatus {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let set = |known: bool| if known { "<set>" } else { "<none>" };
+        f.debug_struct("GpsStatus")
+            .field("found", &self.found)
+            .field("on", &self.on)
+            .field("fix", &self.fix)
+            .field("sats", &self.sats)
+            .field(
+                "position",
+                &format_args!("{}", set(self.position_e6.is_some())),
+            )
+            .field("alt", &format_args!("{}", set(self.alt_m.is_some())))
+            .finish()
+    }
+}
+
 /// Bluetooth state.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct BleInfo {
@@ -274,6 +313,8 @@ pub struct NodeStatus {
     pub clock: Option<u32>,
     /// Battery.
     pub battery: Option<Battery>,
+    /// The GPS receiver; `None` on a node without one.
+    pub gps: Option<GpsStatus>,
     /// Radio.
     pub radio: RadioInfo,
     /// Last node heard.
@@ -354,6 +395,67 @@ pub enum NodeEvent {
     BleChanged,
     /// The storage state changed, or a backup passphrase is ready to be taken.
     Storage,
+    /// The node finished a [`SettingsCommand`]: what came of it.
+    Settings(Result<SettingsOutcome, SettingsError>),
+}
+
+/// Radio settings: one of the presets the UI offers ([`crate::presets`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RadioParams {
+    /// Frequency in kHz.
+    pub freq_khz: u32,
+    /// Bandwidth in Hz.
+    pub bw_hz: u32,
+    /// Spreading factor.
+    pub sf: u8,
+    /// Coding rate denominator (5..=8).
+    pub cr: u8,
+}
+
+/// A settings change the user confirmed on the device. The node applies it exactly as its CLI
+/// would (`set name`, `set radio`, `set tx`, `reboot`): same checks, same saving, same restart
+/// rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettingsCommand {
+    /// A new node name.
+    SetName(Name),
+    /// A new radio preset (applies after a restart).
+    SetRadio(RadioParams),
+    /// A new transmit power in dBm (applies after a restart).
+    SetTxPower(i8),
+    /// Restart the node now.
+    Restart,
+}
+
+/// What a [`SettingsCommand`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsOutcome {
+    /// Saved and in effect.
+    Saved,
+    /// Saved; takes effect after a restart.
+    RestartNeeded,
+    /// The node is restarting.
+    Restarting,
+}
+
+/// Why a [`SettingsCommand`] was not done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsError {
+    /// Another change is still being applied; try again.
+    Busy,
+    /// This node cannot change settings from the screen.
+    Unavailable,
+    /// The node refused the value (its CLI said no).
+    Refused,
+}
+
+/// What the device may offer for editing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettingsLimits {
+    /// Lowest transmit power, dBm.
+    pub tx_min_dbm: i8,
+    /// Highest transmit power the board allows, dBm.
+    pub tx_max_dbm: i8,
 }
 
 /// Payload type of a received packet, as the Radio packet log names it.
@@ -673,6 +775,16 @@ pub trait UiNode {
     /// when [`Revisions::packets`] moves and keeps at most the first `max`; the node may stop
     /// early. The default has none, so a node without a packet log needs no code.
     fn for_each_packet(&self, _max: usize, _f: &mut dyn FnMut(&PacketInfo)) {}
+    /// Whether the name, the radio preset and the TX power can be changed from the screen, and
+    /// the TX power range. The default (`None`) keeps the Settings pages read-only.
+    fn settings_limits(&self) -> Option<SettingsLimits> {
+        None
+    }
+    /// Queues a settings change; the result arrives as [`NodeEvent::Settings`]. The default
+    /// refuses every change.
+    fn settings_command(&mut self, _cmd: &SettingsCommand) -> Result<(), SettingsError> {
+        Err(SettingsError::Unavailable)
+    }
 }
 
 #[cfg(test)]
@@ -692,6 +804,44 @@ mod tests {
         assert!(s.contains("<set>") && !s.contains("123456"), "{s}");
         let b = BleInfo { pin: None, ..b };
         assert!(format!("{b:?}").contains("pin: None"));
+    }
+
+    #[test]
+    fn debug_never_prints_the_position() {
+        let g = GpsStatus {
+            found: true,
+            on: true,
+            fix: true,
+            sats: 9,
+            position_e6: Some((-33_854_667, 151_209_300)),
+            alt_m: Some(-1_234),
+        };
+        let s = format!("{g:?}");
+        assert_eq!(
+            s,
+            "GpsStatus { found: true, on: true, fix: true, sats: 9, position: <set>, alt: <set> }"
+        );
+        for digits in ["33854667", "33", "151209300", "151", "1234"] {
+            assert!(!s.contains(digits), "{s}");
+        }
+        // Pretty-printed too.
+        let p = format!("{g:#?}");
+        assert!(p.contains("position: <set>") && !p.contains("151"), "{p}");
+        let none = format!("{:?}", GpsStatus::default());
+        assert!(
+            none.contains("position: <none>") && none.contains("alt: <none>"),
+            "{none}"
+        );
+        // A status that carries it (as the UI and the platform facts do) prints no position.
+        let n = NodeStatus {
+            gps: Some(g),
+            ..crate::sim::FakeNode::sample().status
+        };
+        let s = format!("{n:?}");
+        assert!(
+            s.contains("position: <set>") && !s.contains("151209"),
+            "{s}"
+        );
     }
 
     #[test]
