@@ -1,33 +1,55 @@
 //! Semtech LR1110 driver (sub-GHz LoRa only; the GNSS and Wi-Fi scanners are not used).
 //!
-//! This is the public surface of the driver; the command layer is not written yet, so every
-//! method that needs the chip stops at `todo!()`. The constants, the plain data types and
-//! [`cad_det_peak`]'s signature are final.
+//! Command bytes are Semtech's lr11xx_driver (SWDR001); behaviour follows
+//! ZephCore's Zephyr driver (`drivers/lora/lr11xx/lr11xx_lora.c`) and its HAL
+//! (`lr11xx_hal_zephyr.c`): reads as two NSS windows with a BUSY wait between
+//! them and a retry while the answer is not CMD_DATA, GetStatus as a bare
+//! six-byte read, ClearIrq always with the full mask (a partial mask raises
+//! CMD_ERROR on every LR1110 firmware), the "high ACP" register write before
+//! every SetRx, SetTx and SetCad, the full modem programme on every RX and TX
+//! entry, true continuous RX checked with GetStatus after entry, RX boost
+//! applied only once the frequency is set, and the RX-buffer errata (a header
+//! error drifts the buffer start until a standby; the buffer is cleared after
+//! every frame).
+//!
+//! Every byte the host clocks while reading is 0x00: the driver reads with
+//! `TransferInPlace` over zeroed buffers, never `Read`, whose MOSI value is
+//! implementation-defined.
 //!
 //! The board wires the IRQ to chip DIO9. The RF switch is driven from the chip DIO5..DIO8
 //! ([`RfSwitchConfig`]); MCU-driven RX/TX enable lines are not supported.
 
+mod regs;
+mod tables;
+#[cfg(test)]
+mod tests;
+
 use core::ops::RangeInclusive;
 
+use embassy_futures::select::{Either, select};
 use embedded_hal::digital::OutputPin;
 use embedded_hal_async::delay::DelayNs;
 use embedded_hal_async::digital::Wait;
-use embedded_hal_async::spi::SpiDevice;
+use embedded_hal_async::spi::{Operation, SpiDevice};
 
 use crate::chip::LoRaChip;
+use crate::timing::cad_timeout_ms;
 use crate::types::{
-    CadParams, ChipCaps, ChipInfo, Irq, LoraChipKind, LoraHwCaps, ModemConfig, RxMeta,
+    CadParams, CadProbe, ChipCaps, ChipInfo, Irq, LoraChipKind, LoraHwCaps, ModemConfig, RxMeta,
 };
+use regs::*;
 
 /// Bound on any single BUSY wait, as ZephCore's HAL: covers the post-reset
 /// firmware boot. BUSY stuck high fails the operation with
 /// [`Error::BusyTimeout`].
 pub const BUSY_TIMEOUT_MS: u32 = 3000;
 
-/// NRESET low time, in microseconds.
-pub const RESET_PULSE_US: u32 = 1000;
+/// NRESET low time, in microseconds: 10 ms, as ZephCore's `lr11xx_hal_reset`
+/// and RadioLib (the datasheet minimum is 100 µs).
+pub const RESET_PULSE_US: u32 = 10_000;
 
-/// Wait after the NRESET release before the first command, in milliseconds.
+/// Wait after the NRESET release before the first command, in milliseconds
+/// (firmware boot is up to 273 ms).
 pub const BOOT_WAIT_MS: u32 = 300;
 
 /// Oldest firmware that accepts the LoRa sync-word command.
@@ -63,6 +85,34 @@ pub const BANDWIDTHS: [(u32, u8); 9] = [
 
 /// Carrier frequencies the sub-GHz front end accepts, in Hz.
 pub const FREQ_RANGE_HZ: RangeInclusive<u32> = 150_000_000..=960_000_000;
+
+/// Lowest TX power of the high-power PA, dBm.
+const MIN_POWER_DBM: i8 = -9;
+/// Highest TX power of the high-power PA, dBm.
+const MAX_POWER_DBM: i8 = 22;
+
+/// NSS low time that wakes the chip from sleep, and the wait after SetSleep
+/// (sleep entry takes up to 500 µs).
+const SLEEP_WAKE_US: u32 = 1000;
+
+/// Wait in warm sleep before the wake in [`LoRaChip::recalibrate`].
+const RECAL_SLEEP_US: u32 = 500;
+
+/// Settle after the recalibration, before the chip is handed back: a command
+/// into a still-calibrating chip can be dropped.
+const RECAL_SETTLE_MS: u32 = 10;
+
+/// Attempts at a two-window read before the answer is taken as it is.
+const READ_ATTEMPTS: usize = 3;
+
+/// Image calibration margin around the carrier at configure time, MHz.
+const IMAGE_CAL_MARGIN_MHZ: u32 = 2;
+
+/// Image calibration margin in [`LoRaChip::recalibrate`], MHz.
+const RECAL_IMAGE_MARGIN_MHZ: u32 = 4;
+
+/// The chip's RX buffer, bytes.
+const RX_BUFFER_LEN: usize = 256;
 
 /// Which parameter was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,6 +242,30 @@ pub struct Lr1110Version {
     pub fw: u16,
 }
 
+/// What the driver believes the chip is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Not probed, or asleep.
+    Unknown,
+    /// Standby RC (also the RX/TX/CAD fallback).
+    Standby,
+    /// Receiving.
+    Rx,
+    /// Transmitting.
+    Tx,
+    /// CAD running.
+    Cad,
+}
+
+/// GetStatus, decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Status {
+    /// Stat2 byte.
+    stat2: u8,
+    /// Raw IRQ word.
+    irq: u32,
+}
+
 /// LR1110 driver. See the module docs.
 #[derive(Debug)]
 pub struct Lr1110<SPI, BUSY, IRQ, RST, D> {
@@ -203,13 +277,28 @@ pub struct Lr1110<SPI, BUSY, IRQ, RST, D> {
     board: Lr1110Config,
     version: Option<Lr1110Version>,
     last_errors: u16,
+    hw: Option<LoraHwCaps>,
+    cfg: Option<ModemConfig>,
+    mode: Mode,
+    sleeping: bool,
+    /// RX boost the layer above asked for.
+    boost_wanted: bool,
+    /// RX boost as last written to the chip (off after a reset).
+    boost_chip: bool,
+    /// The IRQs the last `take_irq` reported, for `read_rx`.
+    last_irq: Irq,
+    /// The raw IRQ word the last `take_irq` read, before filtering.
+    last_raw: u32,
 }
 
+type Res<T, S> = Result<T, Error<S>>;
+
 /// CAD detection peak for a spreading factor, bandwidth and symbol count (port of ZephCore's
-/// `lr11xx_cad_detect_peak`).
+/// `lr11xx_cad_detect_peak`): Semtech's per-bandwidth table for 125 kHz and up, ZephCore's
+/// measured row below, one count off for 4..=7 symbols and two for 8 or more. An SF outside
+/// 5..=12 reads as SF9.
 pub fn cad_det_peak(sf: u8, bw_hz: u32, symbols: u8) -> u8 {
-    let _ = (sf, bw_hz, symbols);
-    todo!("LR1110 CAD peak table")
+    tables::cad_det_peak(sf, bw_hz, symbols)
 }
 
 impl<SPI, BUSY, IRQ, RST, D> Lr1110<SPI, BUSY, IRQ, RST, D>
@@ -232,6 +321,14 @@ where
             board,
             version: None,
             last_errors: 0,
+            hw: None,
+            cfg: None,
+            mode: Mode::Unknown,
+            sleeping: false,
+            boost_wanted: board.rx_boosted,
+            boost_chip: false,
+            last_irq: Irq::empty(),
+            last_raw: 0,
         }
     }
 
@@ -240,15 +337,19 @@ where
         self.version
     }
 
-    /// The error word the last [`errors`](Self::errors) call read.
+    /// The error word last read from the chip: by [`errors`](Self::errors), at the end of
+    /// [`init`](LoRaChip::init) (the errors init itself raised), or when an IRQ reported ERROR.
     pub fn last_errors(&self) -> u16 {
         self.last_errors
     }
 
     /// Reads and clears the chip's error word (GetErrors, ClearErrors).
     pub async fn errors(&mut self) -> Result<u16, Error<SPI::Error>> {
-        let _ = (&mut self.spi, &mut self.busy, &mut self.delay, self.board);
-        todo!("LR1110 GetErrors")
+        self.ensure_probed()?;
+        let e = self.get_errors().await?;
+        self.clear_errors().await?;
+        self.last_errors = e;
+        Ok(e)
     }
 
     /// Give the bus and pins back.
@@ -263,6 +364,370 @@ where
             self.delay,
         )
     }
+
+    // --- preconditions -------------------------------------------------
+
+    fn ensure_probed(&self) -> Res<Lr1110Version, SPI::Error> {
+        self.version.ok_or(Error::NotProbed)
+    }
+
+    fn ensure_init(&self) -> Res<LoraHwCaps, SPI::Error> {
+        self.ensure_probed()?;
+        self.hw.ok_or(Error::NotInitialized)
+    }
+
+    fn ensure_configured(&self) -> Res<(LoraHwCaps, ModemConfig), SPI::Error> {
+        let hw = self.ensure_init()?;
+        let cfg = self.cfg.ok_or(Error::NotConfigured)?;
+        Ok((hw, cfg))
+    }
+
+    // --- bus primitives --------------------------------------------------
+
+    async fn wait_busy(&mut self) -> Res<(), SPI::Error> {
+        match select(
+            self.busy.wait_for_low(),
+            self.delay.delay_ms(BUSY_TIMEOUT_MS),
+        )
+        .await
+        {
+            Either::First(r) => r.map_err(|_| Error::Pin),
+            Either::Second(()) => Err(Error::BusyTimeout),
+        }
+    }
+
+    /// Wake a sleeping chip with a clockless NSS pulse, then wait for BUSY.
+    async fn ready(&mut self) -> Res<(), SPI::Error> {
+        if self.sleeping {
+            self.spi
+                .transaction(&mut [Operation::DelayNs(SLEEP_WAKE_US * 1000)])
+                .await
+                .map_err(Error::Spi)?;
+            self.sleeping = false;
+        }
+        self.wait_busy().await
+    }
+
+    /// One command in one NSS window: opcode, then `args`.
+    async fn command(&mut self, op: u16, args: &[u8]) -> Res<(), SPI::Error> {
+        self.ready().await?;
+        self.spi
+            .transaction(&mut [Operation::Write(&op.to_be_bytes()), Operation::Write(args)])
+            .await
+            .map_err(Error::Spi)
+    }
+
+    /// Command in one NSS window; after BUSY, the answer in a second: one
+    /// stat1 byte, then `out`. Re-issued while stat1 does not report CMD_DATA
+    /// (BUSY sampled before it rose, so the window carried the status stream),
+    /// then taken as it is. Returns the last stat1.
+    async fn read(&mut self, op: u16, args: &[u8], out: &mut [u8]) -> Res<u8, SPI::Error> {
+        let mut stat1 = [0u8; 1];
+        for _ in 0..READ_ATTEMPTS {
+            self.command(op, args).await?;
+            self.wait_busy().await?;
+            stat1 = [0];
+            out.fill(0);
+            self.spi
+                .transaction(&mut [
+                    Operation::TransferInPlace(&mut stat1),
+                    Operation::TransferInPlace(out),
+                ])
+                .await
+                .map_err(Error::Spi)?;
+            if tables::cmd_status(stat1[0]) == CMD_STATUS_DATA {
+                break;
+            }
+        }
+        Ok(stat1[0])
+    }
+
+    /// GetStatus: a bare six-byte read (stat1, stat2, IRQ word), no opcode
+    /// (`lr11xx_system_get_status`).
+    async fn get_status(&mut self) -> Res<Status, SPI::Error> {
+        self.ready().await?;
+        let mut b = [0u8; 6];
+        self.spi
+            .transaction(&mut [Operation::TransferInPlace(&mut b)])
+            .await
+            .map_err(Error::Spi)?;
+        Ok(Status {
+            stat2: b[1],
+            irq: u32::from_be_bytes([b[2], b[3], b[4], b[5]]),
+        })
+    }
+
+    async fn get_errors(&mut self) -> Res<u16, SPI::Error> {
+        let mut b = [0u8; 2];
+        self.read(GET_ERRORS, &[], &mut b).await?;
+        Ok(u16::from_be_bytes(b))
+    }
+
+    async fn clear_errors(&mut self) -> Res<(), SPI::Error> {
+        self.command(CLEAR_ERRORS, &[]).await
+    }
+
+    async fn clear_irq_raw(&mut self, raw: u32) -> Res<(), SPI::Error> {
+        self.command(CLEAR_IRQ, &raw.to_be_bytes()).await
+    }
+
+    async fn standby_rc(&mut self) -> Res<(), SPI::Error> {
+        self.command(SET_STANDBY, &[STANDBY_RC]).await?;
+        self.mode = Mode::Standby;
+        Ok(())
+    }
+
+    /// SetSleep. The chip does not drive BUSY low in sleep: no BUSY wait, the
+    /// next command wakes it with an NSS pulse first.
+    async fn set_sleep(&mut self, warm: bool) -> Res<(), SPI::Error> {
+        self.command(SET_SLEEP, &tables::sleep_args(warm)).await?;
+        self.sleeping = true;
+        self.mode = Mode::Unknown;
+        self.delay.delay_us(SLEEP_WAKE_US).await;
+        Ok(())
+    }
+
+    /// The high-ACP errata write: clear bit 30 of register 0x00F30054.
+    async fn high_acp_workaround(&mut self) -> Res<(), SPI::Error> {
+        self.command(WRITE_REGMEM32_MASK, &tables::high_acp_args())
+            .await
+    }
+
+    /// SetRx with the errata write before it, as Semtech's
+    /// `lr11xx_radio_set_rx_with_timeout_in_rtc_step`.
+    async fn set_rx(&mut self, steps: u32) -> Res<(), SPI::Error> {
+        self.high_acp_workaround().await?;
+        self.command(SET_RX, &tables::be24(steps)).await?;
+        self.mode = Mode::Rx;
+        Ok(())
+    }
+
+    async fn set_packet_params(&mut self, preamble: u16, len: u8) -> Res<(), SPI::Error> {
+        self.command(SET_PACKET_PARAMS, &tables::packet_args(preamble, len))
+            .await
+    }
+
+    async fn set_rx_boosted_raw(&mut self, on: bool) -> Res<(), SPI::Error> {
+        self.command(SET_RX_BOOSTED, &[u8::from(on)]).await?;
+        self.boost_chip = on;
+        Ok(())
+    }
+
+    /// NRESET pulse, firmware boot wait, BUSY.
+    async fn reset_pulse(&mut self) -> Res<(), SPI::Error> {
+        self.mode = Mode::Unknown;
+        self.reset.set_low().map_err(|_| Error::Pin)?;
+        self.delay.delay_us(RESET_PULSE_US).await;
+        self.reset.set_high().map_err(|_| Error::Pin)?;
+        self.sleeping = false;
+        self.delay.delay_ms(BOOT_WAIT_MS).await;
+        self.wait_busy().await
+    }
+
+    // --- chip operations -------------------------------------------------
+
+    /// Reset, then GetVersion twice (the second answer is kept: the first
+    /// after a reset may be stale) and GetStatus for the from-flash bit. Reads
+    /// only.
+    async fn identify(&mut self) -> Res<Lr1110Version, SPI::Error> {
+        self.reset_pulse().await?;
+        let mut version = [0u8; 4];
+        self.read(GET_VERSION, &[], &mut version).await?;
+        let stat1 = self.read(GET_VERSION, &[], &mut version).await?;
+        let status = self.get_status().await?;
+        if tables::cmd_status(stat1) != CMD_STATUS_DATA {
+            return Err(Error::NotFound { stat1, version });
+        }
+        if version[1] == TYPE_BOOTLOADER || !tables::runs_from_flash(status.stat2) {
+            return Err(Error::Bootloader { version });
+        }
+        if version[1] != TYPE_LR1110 {
+            return Err(Error::NotFound { stat1, version });
+        }
+        self.mode = Mode::Standby;
+        Ok(Lr1110Version {
+            hw: version[0],
+            use_case: version[1],
+            fw: u16::from_be_bytes([version[2], version[3]]),
+        })
+    }
+
+    /// The chip setup after a reset (ZephCore `lr11xx_hw_init` without its
+    /// reset): errors latched at reset cleared, TCXO, regulator, RF switch,
+    /// DIO drive in sleep where the firmware has it, full calibration, STDBY_RC
+    /// fallback, LoRa, init errors read and cleared, IRQs cleared. RX boost is
+    /// not written here: SetRxBoosted before a frequency raises CMD_ERROR.
+    async fn init_chip(&mut self, hw: &LoraHwCaps) -> Res<(), SPI::Error> {
+        let fw = self.ensure_probed()?.fw;
+        // A TCXO board latches HF_XOSC_START at reset, before it knows of the
+        // TCXO; cleared so the check below sees only this init's errors.
+        self.get_errors().await?;
+        self.clear_errors().await?;
+        if let Some(t) = hw.tcxo {
+            self.command(SET_TCXO_MODE, &tables::tcxo_args(t.mv, t.startup_us))
+                .await?;
+        }
+        let reg = if hw.regulator_dcdc {
+            REG_MODE_DCDC
+        } else {
+            REG_MODE_LDO
+        };
+        self.command(SET_REG_MODE, &[reg]).await?;
+        self.command(
+            SET_DIO_AS_RF_SWITCH,
+            &tables::rf_switch_args(&self.board.rf_switch),
+        )
+        .await?;
+        if fw >= MIN_FW_DRIVE_DIO {
+            self.command(DRIVE_DIO_IN_SLEEP_MODE, &[0x01]).await?;
+        }
+        self.command(CALIBRATE, &[CALIBRATE_ALL]).await?;
+        self.command(SET_RX_TX_FALLBACK_MODE, &[FALLBACK_STDBY_RC])
+            .await?;
+        self.command(SET_PACKET_TYPE, &[PACKET_TYPE_LORA]).await?;
+        self.last_errors = self.get_errors().await?;
+        self.clear_errors().await?;
+        self.clear_irq_raw(IRQ_ALL).await?;
+        self.boost_chip = false;
+        self.mode = Mode::Standby;
+        self.last_irq = Irq::empty();
+        self.last_raw = 0;
+        Ok(())
+    }
+
+    /// Hardware restore of a chip whose BUSY stuck (ZephCore
+    /// `lr11xx_hardware_reset`): reset, identify, the init sequence.
+    async fn restore(&mut self, hw: &LoraHwCaps) -> Res<(), SPI::Error> {
+        let v = self.identify().await?;
+        self.version = Some(v);
+        self.init_chip(hw).await
+    }
+
+    /// The modem programme ZephCore issues on every RX and TX entry
+    /// (`lr11xx_apply_modem_config`); payload length 255. With `tx`, the PA
+    /// before the power (the power is read against the selected PA).
+    async fn apply_modem(&mut self, cfg: &ModemConfig, tx: bool) -> Res<(), SPI::Error> {
+        let bw = tables::bw_code(cfg.bw_hz).ok_or(Error::InvalidConfig(ConfigError::Bandwidth))?;
+        self.command(SET_RF_FREQUENCY, &cfg.freq_hz.to_be_bytes())
+            .await?;
+        self.command(SET_MODULATION_PARAMS, &tables::modulation_args(cfg, bw))
+            .await?;
+        self.set_packet_params(cfg.preamble_len, 0xFF).await?;
+        self.command(SET_LORA_SYNC_WORD, &[cfg.sync_word]).await?;
+        if tx {
+            let pa = tables::pa_config_args(self.board.pa_duty_cycle, self.board.pa_hp_sel);
+            self.command(SET_PA_CONFIG, &pa).await?;
+            self.command(SET_TX_PARAMS, &tables::tx_params_args(cfg.tx_power_dbm))
+                .await?;
+        }
+        let [a, b, c, d] = DIO_IRQ_MASK.to_be_bytes();
+        self.command(SET_DIO_IRQ_PARAMS, &[a, b, c, d, 0, 0, 0, 0])
+            .await
+    }
+
+    /// Continuous RX from a configured chip (ZephCore `lr11xx_rx_start`):
+    /// clear IRQs, SetRx 0xFFFFFF, then GetStatus; a chip not in RX gets one
+    /// full re-entry (standby, modem programme, clear, SetRx).
+    async fn restart_rx(&mut self, cfg: &ModemConfig) -> Res<(), SPI::Error> {
+        self.clear_irq_raw(IRQ_ALL).await?;
+        self.set_rx(RX_CONTINUOUS).await?;
+        let st = self.get_status().await?;
+        if tables::chip_mode(st.stat2) != CHIP_MODE_RX {
+            self.standby_rc().await?;
+            self.apply_modem(cfg, false).await?;
+            self.clear_irq_raw(IRQ_ALL).await?;
+            self.set_rx(RX_CONTINUOUS).await?;
+        }
+        Ok(())
+    }
+
+    /// After a frame or a reception error (ZephCore `lr11xx_rx_read` tail):
+    /// a standby when the raw IRQ had a header error (it drifts the buffer
+    /// start until one), the RX buffer cleared (its base shifts per frame
+    /// otherwise), back to RX.
+    async fn after_frame(&mut self, cfg: &ModemConfig) -> Res<(), SPI::Error> {
+        if self.last_raw & IRQ_HEADER_ERROR != 0 {
+            self.standby_rc().await?;
+        }
+        self.command(CLEAR_RX_BUFFER, &[]).await?;
+        self.restart_rx(cfg).await
+    }
+
+    /// Reads the frame behind the last RX_DONE. Lengths and offsets from the
+    /// chip are bounds-checked: the length must be 1..=255 and the frame must
+    /// lie inside the 256-byte RX buffer, else [`Error::InvalidFrameLength`].
+    async fn read_frame(&mut self, buf: &mut [u8; 255], irq: Irq) -> Res<RxMeta, SPI::Error> {
+        if irq.contains(Irq::CRC_ERR) {
+            return Err(Error::Crc);
+        }
+        if irq.contains(Irq::HEADER_ERR) {
+            return Err(Error::Header);
+        }
+        let mut info = [0u8; 1];
+        self.read(GET_LORA_RX_HEADER_INFOS, &[], &mut info).await?;
+        if info[0] & RX_HEADER_CRC_ON == 0 {
+            return Err(Error::HeaderWithoutCrc);
+        }
+        let mut bs = [0u8; 2];
+        let stat1 = self.read(GET_RX_BUFFER_STATUS, &[], &mut bs).await?;
+        let [len, start] = bs;
+        // An answer that is not CMD_DATA carries the status stream, not the
+        // length and offset: never read the buffer on it.
+        if tables::cmd_status(stat1) != CMD_STATUS_DATA
+            || len == 0
+            || usize::from(start) + usize::from(len) > RX_BUFFER_LEN
+        {
+            return Err(Error::InvalidFrameLength(len));
+        }
+        let mut ps = [0u8; 3];
+        self.read(GET_PACKET_STATUS, &[], &mut ps).await?;
+        let (rssi_dbm, snr_q4) = tables::packet_status(ps);
+        let frame = &mut buf[..usize::from(len)];
+        let stat1 = self.read(READ_BUFFER8, &[start, len], frame).await?;
+        if tables::cmd_status(stat1) != CMD_STATUS_DATA {
+            return Err(Error::InvalidFrameLength(len));
+        }
+        Ok(RxMeta {
+            len,
+            snr_q4,
+            rssi_dbm,
+        })
+    }
+
+    fn validate(hw: &LoraHwCaps, cfg: &ModemConfig) -> Result<(), ConfigError> {
+        if !FREQ_RANGE_HZ.contains(&cfg.freq_hz) {
+            return Err(ConfigError::Frequency);
+        }
+        if tables::bw_code(cfg.bw_hz).is_none() {
+            return Err(ConfigError::Bandwidth);
+        }
+        if !(5..=12).contains(&cfg.sf) {
+            return Err(ConfigError::SpreadingFactor);
+        }
+        if !(5..=8).contains(&cfg.cr) {
+            return Err(ConfigError::CodingRate);
+        }
+        if cfg.tx_power_dbm < MIN_POWER_DBM
+            || cfg.tx_power_dbm > MAX_POWER_DBM.min(hw.max_power_dbm)
+        {
+            return Err(ConfigError::TxPower);
+        }
+        if cfg.preamble_len == 0 {
+            return Err(ConfigError::Preamble);
+        }
+        Ok(())
+    }
+
+    /// Standby, image calibration ±2 MHz around the carrier, RX modem
+    /// programme.
+    async fn configure_chip(&mut self, cfg: &ModemConfig) -> Res<(), SPI::Error> {
+        self.command(
+            CALIBRATE_IMAGE,
+            &tables::calib_image_args(cfg.freq_hz, IMAGE_CAL_MARGIN_MHZ),
+        )
+        .await?;
+        self.apply_modem(cfg, false).await
+    }
 }
 
 impl<SPI, BUSY, IRQ, RST, D> LoRaChip for Lr1110<SPI, BUSY, IRQ, RST, D>
@@ -275,63 +740,324 @@ where
 {
     type Error = Error<SPI::Error>;
 
+    /// Reset pulse (a GPIO, not a bus write), then GetVersion twice and
+    /// GetStatus, reads only. [`Error::NotFound`] unless the answer reports
+    /// CMD_DATA and the LR1110 type; [`Error::Bootloader`] for a chip in its
+    /// bootloader (type 0xDF, or stat2 not running from flash). Any
+    /// application firmware is accepted; below [`MIN_FW_SYNC_WORD`] the
+    /// chip cannot take the private sync word (logged by the caller).
     async fn probe(&mut self) -> Result<ChipInfo, Self::Error> {
-        todo!("LR1110 probe")
+        self.version = None;
+        self.hw = None;
+        self.cfg = None;
+        let v = self.identify().await?;
+        self.version = Some(v);
+        Ok(ChipInfo {
+            kind: LoraChipKind::Lr1110,
+            version: v.fw,
+        })
     }
 
-    async fn init(&mut self, _hw: &LoraHwCaps) -> Result<(), Self::Error> {
-        todo!("LR1110 init")
+    /// The init sequence of ZephCore `lr11xx_hw_init` on the probed chip (no
+    /// second reset). [`last_errors`](Lr1110::last_errors) holds the errors the
+    /// calibration raised.
+    async fn init(&mut self, hw: &LoraHwCaps) -> Result<(), Self::Error> {
+        self.ensure_probed()?;
+        if hw.chip != LoraChipKind::Lr1110 {
+            return Err(Error::WrongChip(hw.chip));
+        }
+        if hw.rx_tx_enable_pins {
+            return Err(Error::InvalidConfig(ConfigError::RxTxEnablePins));
+        }
+        self.hw = None;
+        self.cfg = None;
+        self.init_chip(hw).await?;
+        self.boost_wanted = self.board.rx_boosted;
+        self.hw = Some(*hw);
+        Ok(())
     }
 
-    async fn configure(&mut self, _cfg: &ModemConfig) -> Result<(), Self::Error> {
-        todo!("LR1110 configure")
+    /// Validates, then standby, image calibration ±2 MHz and the RX modem
+    /// programme (so CAD works before the first RX). A chip whose BUSY is
+    /// stuck at the first command gets one hardware restore (reset and the
+    /// init sequence), then the configuration again. An invalid configuration
+    /// sends nothing and keeps the previous one.
+    async fn configure(&mut self, cfg: &ModemConfig) -> Result<(), Self::Error> {
+        let hw = self.ensure_init()?;
+        Self::validate(&hw, cfg).map_err(Error::InvalidConfig)?;
+        self.cfg = None;
+        match self.standby_rc().await {
+            Err(Error::BusyTimeout) => {
+                self.restore(&hw).await?;
+                self.standby_rc().await?;
+            }
+            r => r?,
+        }
+        self.configure_chip(cfg).await?;
+        self.cfg = Some(*cfg);
+        Ok(())
     }
 
+    /// ZephCore `lr11xx_rx_prepare` then `lr11xx_rx_start`: standby, clear
+    /// IRQs, the RX modem programme, RX boost if the chip's setting differs
+    /// from the wanted one, then clear, SetRx 0xFFFFFF and the GetStatus check.
     async fn start_rx_continuous(&mut self) -> Result<(), Self::Error> {
-        todo!("LR1110 start_rx_continuous")
+        let (_, cfg) = self.ensure_configured()?;
+        if self.mode != Mode::Standby {
+            self.standby_rc().await?;
+        }
+        self.clear_irq_raw(IRQ_ALL).await?;
+        self.apply_modem(&cfg, false).await?;
+        if self.boost_chip != self.boost_wanted {
+            self.set_rx_boosted_raw(self.boost_wanted).await?;
+        }
+        self.last_irq = Irq::empty();
+        self.last_raw = 0;
+        self.restart_rx(&cfg).await
     }
 
     async fn wait_dio1(&mut self) -> Result<(), Self::Error> {
-        todo!("LR1110 wait_dio1")
+        self.irq.wait_for_high().await.map_err(|_| Error::Pin)
     }
 
+    /// GetStatus, then ClearIrq with the full mask whatever was read
+    /// (ZephCore `lr11xx_irq_get`). ERROR reads the error word into
+    /// [`last_errors`](Lr1110::last_errors) and clears it; CMD_ERROR is
+    /// ignored. A header error with a valid header latched is dropped. In RX,
+    /// a CRC or header error without RX_DONE clears the RX buffer and re-enters
+    /// RX.
     async fn take_irq(&mut self) -> Result<Irq, Self::Error> {
-        todo!("LR1110 take_irq")
+        self.ensure_probed()?;
+        let st = self.get_status().await;
+        self.clear_irq_raw(IRQ_ALL).await?;
+        let raw = st?.irq;
+        if raw & IRQ_ERROR != 0 {
+            self.last_errors = self.get_errors().await?;
+            self.clear_errors().await?;
+        }
+        let irq = tables::irq_from_raw(tables::suppress_header_error(raw));
+        self.last_raw = raw;
+        self.last_irq = irq;
+        match self.mode {
+            Mode::Tx if irq.intersects(Irq::TX_DONE | Irq::TIMEOUT) => self.mode = Mode::Standby,
+            Mode::Cad if irq.contains(Irq::CAD_DONE) => self.mode = Mode::Standby,
+            // Only a single RX (after a CAD probe) times out.
+            Mode::Rx if irq.contains(Irq::TIMEOUT) => self.mode = Mode::Standby,
+            Mode::Rx
+                if irq.intersects(Irq::CRC_ERR | Irq::HEADER_ERR)
+                    && !irq.contains(Irq::RX_DONE) =>
+            {
+                if let Some(cfg) = self.cfg {
+                    self.after_frame(&cfg).await?;
+                }
+            }
+            _ => {}
+        }
+        Ok(irq)
     }
 
+    /// The raw IRQ word from GetStatus, nothing cleared.
     async fn irq_status(&mut self) -> Result<Irq, Self::Error> {
-        todo!("LR1110 irq_status")
+        self.ensure_probed()?;
+        Ok(tables::irq_from_raw(self.get_status().await?.irq))
     }
 
-    async fn clear_irq(&mut self, _irq: Irq) -> Result<(), Self::Error> {
-        todo!("LR1110 clear_irq")
+    /// ClearIrq of the given bits, CMD_ERROR included (a mask without it
+    /// raises it).
+    async fn clear_irq(&mut self, irq: Irq) -> Result<(), Self::Error> {
+        self.ensure_probed()?;
+        if irq.is_empty() {
+            return Ok(());
+        }
+        self.clear_irq_raw(tables::irq_to_raw(irq) | IRQ_CMD_ERROR)
+            .await
     }
 
-    async fn read_rx(&mut self, _buf: &mut [u8; 255]) -> Result<RxMeta, Self::Error> {
-        todo!("LR1110 read_rx")
+    /// Port of ZephCore `lr11xx_rx_read`: CRC and header errors rejected, a
+    /// header without the CRC flag rejected, then length and start offset
+    /// (checked), packet status (packet RSSI, SNR in quarter dB) and the
+    /// payload. Whatever the outcome: a standby after a header error, the RX
+    /// buffer cleared, back to continuous RX.
+    async fn read_rx(&mut self, buf: &mut [u8; 255]) -> Result<RxMeta, Self::Error> {
+        let (_, cfg) = self.ensure_configured()?;
+        let irq = core::mem::take(&mut self.last_irq);
+        if !irq.contains(Irq::RX_DONE) {
+            return Err(Error::NoFrame);
+        }
+        let read = self.read_frame(buf, irq).await;
+        let cleanup = self.after_frame(&cfg).await;
+        let meta = read?;
+        cleanup?;
+        Ok(meta)
     }
 
-    async fn cad(&mut self, _p: &CadParams) -> Result<bool, Self::Error> {
-        todo!("LR1110 cad")
+    /// Port of ZephCore `lr11xx_cad_start` (CAD only, exit to STDBY_RC; the
+    /// chip's CAD-to-RX exit left it deaf in the field). `det_peak` 0 selects
+    /// [`cad_det_peak`], `det_min` 0 selects [`DEFAULT_CAD_DET_MIN`].
+    async fn cad(&mut self, p: &CadParams) -> Result<bool, Self::Error> {
+        let (_, cfg) = self.ensure_configured()?;
+        if ![1, 2, 4, 8, 16].contains(&p.symbols) {
+            return Err(Error::InvalidConfig(ConfigError::CadSymbols));
+        }
+        let peak = if p.det_peak == 0 {
+            cad_det_peak(cfg.sf, cfg.bw_hz, p.symbols)
+        } else {
+            p.det_peak
+        };
+        let min = if p.det_min == 0 {
+            DEFAULT_CAD_DET_MIN
+        } else {
+            p.det_min
+        };
+        let timeout = cad_timeout_ms(cfg.sf, cfg.bw_hz, p.symbols);
+        self.standby_rc().await?;
+        self.command(
+            SET_CAD_PARAMS,
+            &tables::cad_params_args(p.symbols, peak, min),
+        )
+        .await?;
+        self.clear_irq_raw(IRQ_ALL).await?;
+        self.high_acp_workaround().await?;
+        self.command(SET_CAD, &[]).await?;
+        self.mode = Mode::Cad;
+
+        // A status without CAD_DONE is re-waited, a bounded number of times.
+        for _ in 0..3 {
+            match select(self.irq.wait_for_high(), self.delay.delay_ms(timeout)).await {
+                Either::First(r) => r.map_err(|_| Error::Pin)?,
+                Either::Second(()) => break,
+            }
+            let irq = self.take_irq().await?;
+            if irq.contains(Irq::CAD_DONE) {
+                return Ok(irq.contains(Irq::CAD_DETECTED));
+            }
+        }
+        self.standby_rc().await?;
+        Err(Error::CadTimeout)
     }
 
-    async fn start_tx(&mut self, _data: &[u8]) -> Result<(), Self::Error> {
-        todo!("LR1110 start_tx")
+    /// One CAD; on detection a single RX of `rx_timeout_ms` (payload length
+    /// back to 255), armed with a plain SetRx as ZephCore's
+    /// `lr11xx_zc_cad_rx_arm`.
+    async fn cad_probe(
+        &mut self,
+        p: &CadParams,
+        rx_timeout_ms: u32,
+    ) -> Result<CadProbe, Self::Error> {
+        let (_, cfg) = self.ensure_configured()?;
+        if !self.cad(p).await? {
+            return Ok(CadProbe::Free);
+        }
+        self.set_packet_params(cfg.preamble_len, 0xFF).await?;
+        self.clear_irq_raw(IRQ_ALL).await?;
+        self.last_irq = Irq::empty();
+        self.last_raw = 0;
+        // 0 would be a single RX without timeout, 0xFFFFFF continuous RX.
+        let steps = tables::ms_to_rtc_steps24(rx_timeout_ms).clamp(1, RX_CONTINUOUS - 1);
+        self.set_rx(steps).await?;
+        Ok(CadProbe::Busy)
+    }
+
+    /// Port of ZephCore `lr11xx_tx_start`: standby, the TX modem programme,
+    /// packet length, payload, clear IRQs, SetTx with airtime +25% +500 ms (at
+    /// least 10 s).
+    async fn start_tx(&mut self, data: &[u8]) -> Result<(), Self::Error> {
+        let (_, cfg) = self.ensure_configured()?;
+        let len = match u8::try_from(data.len()) {
+            Ok(n) if n > 0 => n,
+            _ => return Err(Error::InvalidLength(data.len())),
+        };
+        self.standby_rc().await?;
+        self.apply_modem(&cfg, true).await?;
+        self.set_packet_params(cfg.preamble_len, len).await?;
+        self.ready().await?;
+        self.spi
+            .transaction(&mut [
+                Operation::Write(&WRITE_BUFFER8.to_be_bytes()),
+                Operation::Write(data),
+            ])
+            .await
+            .map_err(Error::Spi)?;
+        self.clear_irq_raw(IRQ_ALL).await?;
+        self.last_irq = Irq::empty();
+        self.last_raw = 0;
+        self.high_acp_workaround().await?;
+        let steps = tables::tx_timeout_steps(&cfg, data.len());
+        self.command(SET_TX, &tables::be24(steps)).await?;
+        self.mode = Mode::Tx;
+        Ok(())
     }
 
     async fn standby(&mut self) -> Result<(), Self::Error> {
-        todo!("LR1110 standby")
+        self.ensure_probed()?;
+        self.standby_rc().await
     }
 
     async fn rssi_inst(&mut self) -> Result<i16, Self::Error> {
-        todo!("LR1110 rssi_inst")
+        self.ensure_probed()?;
+        let mut b = [0u8; 1];
+        self.read(GET_RSSI_INST, &[], &mut b).await?;
+        Ok(tables::rssi_dbm(b[0]))
     }
 
+    /// While receiving, SetRxBoosted at once, then ClearIrq (the command
+    /// raises a spurious CMD_ERROR); otherwise on the next RX entry, where the
+    /// frequency is set (ZephCore `lr11xx_set_rx_boost`).
+    async fn set_rx_boosted(&mut self, on: bool) -> Result<(), Self::Error> {
+        self.boost_wanted = on;
+        if self.mode == Mode::Rx && self.boost_chip != on {
+            self.set_rx_boosted_raw(on).await?;
+            self.clear_irq_raw(IRQ_ALL).await?;
+        }
+        Ok(())
+    }
+
+    /// SetSleep, cold start: only a reset or an NSS wake (which finds an
+    /// unconfigured chip) leaves it. The driver forgets `init` and `configure`.
+    async fn sleep(&mut self) -> Result<(), Self::Error> {
+        self.ensure_probed()?;
+        self.set_sleep(false).await?;
+        self.hw = None;
+        self.cfg = None;
+        Ok(())
+    }
+
+    /// Port of ZephCore `lr11xx_recalibrate_locked`: warm sleep, wake,
+    /// standby, full calibration (which resets the image calibration), image
+    /// calibration ±4 MHz around the carrier, a settle, RX boost re-applied if
+    /// wanted, IRQs cleared. Leaves the chip in standby.
+    async fn recalibrate(&mut self) -> Result<(), Self::Error> {
+        let (_, cfg) = self.ensure_configured()?;
+        self.set_sleep(true).await?;
+        self.delay.delay_us(RECAL_SLEEP_US).await;
+        self.standby_rc().await?;
+        self.command(CALIBRATE, &[CALIBRATE_ALL]).await?;
+        self.command(
+            CALIBRATE_IMAGE,
+            &tables::calib_image_args(cfg.freq_hz, RECAL_IMAGE_MARGIN_MHZ),
+        )
+        .await?;
+        self.delay.delay_ms(RECAL_SETTLE_MS).await;
+        if self.boost_wanted {
+            self.set_rx_boosted_raw(true).await?;
+        }
+        self.clear_irq_raw(IRQ_ALL).await?;
+        self.mode = Mode::Standby;
+        Ok(())
+    }
+
+    /// No jammed-AGC fault on this part; drift is handled by
+    /// [`recalibrate`](LoRaChip::recalibrate). No RX duty cycle.
     fn caps(&self) -> ChipCaps {
         ChipCaps {
+            needs_agc_reset: false,
+            image_cal_on_temp: true,
+            cad_base_peak: self.cfg.map_or(0, |c| {
+                cad_det_peak(c.sf, c.bw_hz, tables::DEFAULT_CAD_SYMBOLS)
+            }),
             cad_peak_min: CAD_PEAK_MIN,
             cad_peak_max: CAD_PEAK_MAX,
-            ..ChipCaps::default()
+            dc_wake_us: 0,
         }
     }
 }
