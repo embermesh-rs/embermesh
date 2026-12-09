@@ -133,7 +133,8 @@ protocol. It applies to the nRF52840, nRF54L15 and ESP32-S3 companions.
   contacts in `/contacts3`, in ZephCore's format, and the rest in `/contacts3.1` to `/contacts3.48`.
   It holds 350 contacts there. ZephCore's single file cannot be saved past about 323 contacts on
   these boards, and its saves then fail silently. An oversize `/contacts3` is split on the first
-  boot. The XIAO nRF52840 keeps one file on `/ext`, as before.
+  boot. The XIAO nRF52840 keeps one file on `/ext`, and the ESP32-S3 boards one file on their
+  384 KB volume, as before.
 - **Saved adverts are written to flash in batches** (companion, `adv_blobs`). ZephCore writes
   each advert at once. EmberMesh keeps newly heard adverts in RAM and writes them together within
   15 minutes of the first new advert (sooner when 16 changed records are held), and at once before

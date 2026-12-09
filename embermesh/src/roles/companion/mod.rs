@@ -53,7 +53,7 @@ use crate::cli::offgrid::offgrid_normalize;
 use crate::cli::{self, CliCaps, LOCAL_REPLY_MAX, Role as CliRole};
 use crate::cli_console::{COMPANION_LINE_BUF_SIZE, CliConsole};
 use crate::datastore::{
-    ChannelRecord, CompanionStore, ContactRecord, ContactsLayout, IdentityLoad,
+    CONTACTS_SPLIT, ChannelRecord, CompanionStore, ContactRecord, ContactsLayout, IdentityLoad,
     max_saveable_contacts,
 };
 use crate::effects::{BlobKey, Effects, ModemConfig, RadioChange, SaveMask};
@@ -1528,9 +1528,11 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> BootInPlace<S>
             store
                 .load_contacts(&mut layout, |rec| {
                     // A power cut during a save can leave a contact in two files; the first
-                    // copy is the newer one, so a key already held is skipped.
-                    if t.lookup_contact_by_pub_key(&rec.pub_key, PUB_KEY_SIZE)
-                        .is_some()
+                    // copy is the newer one, so a key already held is skipped. (One file
+                    // without the split layout: no key comes twice.)
+                    if CONTACTS_SPLIT
+                        && t.lookup_contact_by_pub_key(&rec.pub_key, PUB_KEY_SIZE)
+                            .is_some()
                     {
                         return true;
                     }
@@ -1538,9 +1540,10 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> BootInPlace<S>
                         && t.load_contact(ContactInfo::from_record(&rec.to_bytes()))
                 })
                 .await?;
-            if layout.migration_blocked {
+            // (Without the split layout the load leaves the layout empty.)
+            if CONTACTS_SPLIT && layout.migration_blocked {
                 sys.console.write(CONTACTS_SPLIT_BLOCKED.as_bytes());
-            } else if layout.keep_from.is_some() {
+            } else if CONTACTS_SPLIT && layout.keep_from.is_some() {
                 sys.console.write(CONTACTS_OVER_CAPACITY.as_bytes());
             }
             store
@@ -1638,7 +1641,9 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> BootInPlace<S>
         // Forward-only, as ZephCore's companion; wall times before the build time count as a dead clock.
         self.h().timesync = MeshTimeSync::new(true).with_build_epoch(cfg.build_epoch);
         self.h().known_contacts = self.zc.inner_mut().tables().num_contacts();
-        self.h().contacts_layout = layout;
+        if CONTACTS_SPLIT {
+            self.h().contacts_layout = layout;
+        }
         // Files left by a migration, a power cut or a downgrade are packed by one save soon
         // after boot, so they do not pile up over several downgrade rounds.
         if layout.needs_compaction() && layout.keep_from.is_none() {
@@ -1781,7 +1786,9 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
         if fx.factory_reset {
             self.h().blobs.discard();
             // The volume is about to be erased: what the contacts files held is no longer known.
-            self.h().contacts_layout = ContactsLayout::new();
+            if CONTACTS_SPLIT {
+                self.h().contacts_layout = ContactsLayout::new();
+            }
         }
         if self.h().blobs.has_queued() {
             fx.save |= SaveMask::BLOBS;
@@ -1952,15 +1959,19 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
     /// accept contacts the file can no longer hold) until the next successful measurement.
     async fn refresh_contacts_room<S: Storage>(&mut self, storage: &mut S) {
         let r = storage.free_blocks(crate::datastore::paths::CONTACTS).await;
-        // `ADV_TYPE_NONE`: a transient contact, never saved.
-        let transient = self
-            .zc
-            .inner_mut()
-            .tables()
-            .contacts()
-            .iter()
-            .filter(|c| c.adv_type == 0)
-            .count();
+        // `ADV_TYPE_NONE`: a transient contact, never saved. It takes no room in one file
+        // (without the split layout).
+        let transient = if CONTACTS_SPLIT {
+            self.zc
+                .inner_mut()
+                .tables()
+                .contacts()
+                .iter()
+                .filter(|c| c.adv_type == 0)
+                .count()
+        } else {
+            0
+        };
         let h = self.h();
         // While files are kept, only the slots below them can be saved: refuse contacts past
         // that, so the app gets "table full" instead of losing them at the next reboot.
@@ -2038,7 +2049,9 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> Persist<S> for Compa
                     Some(ContactRecord::from_bytes(&c.to_record()))
                 })
                 .await;
-            self.h().contacts_layout = layout;
+            if CONTACTS_SPLIT {
+                self.h().contacts_layout = layout;
+            }
             // A change left unwritten because it falls in the kept files (contacts stored
             // beyond the table, reported once at boot) is `Ok` with `layout.unsaved`: there is
             // nothing to retry. The room check stops new contacts landing there.

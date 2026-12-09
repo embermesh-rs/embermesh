@@ -23,6 +23,13 @@ sha2 = { version = "0.11.1", default-features = false, features = ["zeroize"] }
 ram = []
 # Test doubles (`testkit` module), always available under `cfg(test)`.
 testkit = []
+# The split contacts layout: on a volume that cannot hold two copies of `/contacts3`, the
+# companion keeps contacts past the first 107 in one-block overflow files `/contacts3.1..`, and
+# splits an oversized `/contacts3` on boot. For the nRF firmware, whose contacts can share the
+# 128 KB internal volume. Without it (the ESP32-S3 images, whose 384 KB volume holds two copies)
+# the split and migration code is compiled out and contacts stay in `/contacts3` alone; overflow
+# files are not read (only this layout writes them, and a backup is restored onto its own board).
+contacts-split = []
 # Experimental, never in a shipped image: the companion's per-contact and per-channel crypto
 # policy (`/crypto_pol`, `get/set crypto*`) over meshcore's FluxCore-compatible AES-SIV envelope.
 # `cargo xtask build <board> companion --crypto-v2` builds a `-cryptov2` bench image with it.
