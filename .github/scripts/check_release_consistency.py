@@ -122,7 +122,7 @@ def main():
         if sums != {c for c in collected if c != "SHA256SUMS"}:
             failures.append("SHA256SUMS does not list exactly the collected files")
         for c in collected:
-            if any(bad in c for bad in ("rak3112", "rak4631", "_bridge_", "_maint", "_wipe", "_WIPE", "update-otafix", "-dev", "selftest",
+            if any(bad in c for bad in ("rak3112", "rak4631", "seeed_t1000e", "_bridge_", "_maint", "_wipe", "_WIPE", "update-otafix", "-dev", "selftest",
                                 "bringup", "dmg")):
                 failures.append(f"a file that must not be published was collected: {c}")
 
