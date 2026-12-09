@@ -92,6 +92,28 @@ const DATASTORE_FILES: [&str; 5] = [
 ];
 const DATASTORE_DIRS: [&str; 3] = ["repeater", "kiss", "probe"];
 
+/// Whether `name` (a file in the volume root) belongs to the datastore: the fixed files, the
+/// identities, and the contacts overflow files and migration marker.
+fn is_datastore_file(name: &str) -> bool {
+    use embermesh::datastore::{MAX_CONTACT_CHUNKS, contacts_chunk_path, paths};
+    let root = |p: &str| p.trim_start_matches('/').to_owned();
+    name.starts_with("_main.id")
+        || DATASTORE_FILES.contains(&name)
+        || name == root(paths::CONTACTS_MIG)
+        || (1..=MAX_CONTACT_CHUNKS)
+            .any(|j| u8::try_from(j).is_ok_and(|j| name == root(&contacts_chunk_path(j))))
+}
+
+/// Shrinks `f` to `len` bytes; growth is refused (see [`Storage::truncate`]).
+fn shrink(f: &mut Vec<u8>, len: u32) -> Result<(), StoreError> {
+    let len = usize::try_from(len).map_err(|_| StoreError::Io)?;
+    if len > f.len() {
+        return Err(StoreError::Io);
+    }
+    f.truncate(len);
+    Ok(())
+}
+
 fn make_dirs(p: &Path) -> std::io::Result<()> {
     let mut b = fs::DirBuilder::new();
     b.recursive(true);
@@ -261,6 +283,21 @@ impl Storage for DirStorage {
         res.map_err(|e| io_err(&e))
     }
 
+    async fn truncate(&mut self, path: &str, len: u32) -> Result<(), StoreError> {
+        let dst = self.path(path)?;
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(&dst)
+            .map_err(|e| io_err(&e))?;
+        let cur = f.metadata().map_err(|e| io_err(&e))?.len();
+        if u64::from(len) > cur {
+            return Err(StoreError::Io);
+        }
+        f.set_len(u64::from(len))
+            .and_then(|()| f.sync_all())
+            .map_err(|e| io_err(&e))
+    }
+
     fn atomic_replace_preferred(&self, _path: &str) -> bool {
         self.atomic_preferred
     }
@@ -305,7 +342,7 @@ impl Storage for DirStorage {
             let p = entry.path();
             // `file_type` does not follow links: a link is removed itself, never entered.
             let ft = entry.file_type().map_err(|e| io_err(&e))?;
-            let res = if name.starts_with("_main.id") || DATASTORE_FILES.contains(&name) {
+            let res = if is_datastore_file(name) {
                 fs::remove_file(&p)
             } else if DATASTORE_DIRS.contains(&name) {
                 if ft.is_dir() {
@@ -324,8 +361,9 @@ impl Storage for DirStorage {
 
 /// Largest file a [`RamVolume`] holds (a full companion `contacts3` is 350 x 152 = 53,200 B).
 pub const RAM_FILE_MAX: usize = 64 * 1024;
-/// Most files a [`RamVolume`] holds (companion and repeater layouts plus adv blobs).
-pub const RAM_FILES_MAX: usize = 256;
+/// Most files a [`RamVolume`] holds (companion and repeater layouts plus adv blobs, and the 48
+/// contacts overflow files and their migration marker).
+pub const RAM_FILES_MAX: usize = 320;
 
 /// The simulator's RAM volume: files on the heap in a sorted map, so a node costs only what it
 /// stores. Writes are staged and applied whole, so a refused write keeps the old file.
@@ -410,6 +448,9 @@ impl Storage for RamVolume {
         f[start..end].copy_from_slice(data);
         Ok(())
     }
+    async fn truncate(&mut self, path: &str, len: u32) -> Result<(), StoreError> {
+        shrink(self.files.get_mut(path).ok_or(StoreError::NotFound)?, len)
+    }
     fn atomic_replace_preferred(&self, _path: &str) -> bool {
         self.atomic_preferred
     }
@@ -482,6 +523,9 @@ impl Storage for NodeStorage {
     async fn write_at(&mut self, path: &str, offset: u32, data: &[u8]) -> Result<(), StoreError> {
         each!(self, s => s.write_at(path, offset, data).await)
     }
+    async fn truncate(&mut self, path: &str, len: u32) -> Result<(), StoreError> {
+        each!(self, s => s.truncate(path, len).await)
+    }
     fn atomic_replace_preferred(&self, path: &str) -> bool {
         each!(self, s => s.atomic_replace_preferred(path))
     }
@@ -512,5 +556,61 @@ mod tests {
         assert_eq!(resolve(root, ""), Err(PathError::Empty));
         assert_eq!(resolve(root, "/a\\b"), Err(PathError::Escape));
         assert_eq!(resolve(root, "/a\0b"), Err(PathError::Escape));
+    }
+
+    fn block_on<F: core::future::Future>(f: F) -> F::Output {
+        embermesh::storage::ram::block_on(f)
+    }
+
+    fn truncate_contract(s: &mut NodeStorage) {
+        use embermesh::storage::SliceSource;
+        assert_eq!(block_on(s.truncate("/a", 0)), Err(StoreError::NotFound));
+        block_on(s.write_atomic("/a", &mut SliceSource::new(b"abcdef"))).unwrap();
+        block_on(s.truncate("/a", 6)).unwrap();
+        assert_eq!(block_on(s.len("/a")), Ok(6));
+        block_on(s.truncate("/a", 2)).unwrap();
+        assert_eq!(block_on(s.len("/a")), Ok(2));
+        assert_eq!(block_on(s.truncate("/a", 3)), Err(StoreError::Io));
+        let mut b = [0u8; 8];
+        assert_eq!(block_on(s.read("/a", 0, &mut b)), Ok(2));
+        assert_eq!(&b[..2], b"ab");
+        block_on(s.truncate("/a", 0)).unwrap();
+        assert_eq!(block_on(s.len("/a")), Ok(0));
+    }
+
+    #[test]
+    fn truncate_shrinks_and_refuses_growth_on_every_backend() {
+        truncate_contract(&mut NodeStorage::ram());
+        let dir = std::env::temp_dir().join(format!("em-host-trunc-{}", std::process::id()));
+        truncate_contract(&mut NodeStorage::Dir(DirStorage::new(&dir).unwrap()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_removes_the_contacts_overflow_files_and_marker() {
+        use embermesh::storage::SliceSource;
+        let dir = std::env::temp_dir().join(format!("em-host-fmt-{}", std::process::id()));
+        let mut s = DirStorage::new(&dir).unwrap();
+        for p in [
+            "/contacts3",
+            "/contacts3.1",
+            "/contacts3.48",
+            "/contacts3.mig",
+            "/keep",
+        ] {
+            block_on(s.write_atomic(p, &mut SliceSource::new(b"x"))).unwrap();
+        }
+        block_on(s.format()).unwrap();
+        for p in [
+            "/contacts3",
+            "/contacts3.1",
+            "/contacts3.48",
+            "/contacts3.mig",
+        ] {
+            assert_eq!(block_on(s.len(p)), Err(StoreError::NotFound), "{p}");
+        }
+        assert_eq!(block_on(s.len("/keep")), Ok(1), "not a datastore file");
+        assert!(!is_datastore_file("contacts3.49") && !is_datastore_file("contacts3.0"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

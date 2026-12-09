@@ -128,6 +128,13 @@ protocol. It applies to the nRF52840, nRF54L15 and ESP32-S3 companions.
 - **Failed saves are retried** (60 s, or 10 min on a full volume). ZephCore loses them at reboot.
 - **A full volume refuses new contacts** with `ERR_CODE_TABLE_FULL` and sends `PUSH_CODE_CONTACTS_FULL`
   to the app, instead of losing them silently.
+- **Contacts are split over more files on the Heltec T1, T096 and RAK3401.** Their contacts share
+  the 128 KB internal flash, which cannot hold two copies of one file. EmberMesh keeps the first 107
+  contacts in `/contacts3`, in ZephCore's format, and the rest in `/contacts3.1` to `/contacts3.48`.
+  It holds 350 contacts there. ZephCore's single file cannot be saved past about 323 contacts on
+  these boards, and its saves then fail silently. An oversize `/contacts3` is split on the first
+  boot. The XIAO nRF52840 keeps one file on `/ext`, and the ESP32-S3 boards one file on their
+  384 KB volume, as before.
 - **Saved adverts are written to flash in batches** (companion, `adv_blobs`). ZephCore writes
   each advert at once. EmberMesh keeps newly heard adverts in RAM and writes them together within
   15 minutes of the first new advert (sooner when 16 changed records are held), and at once before

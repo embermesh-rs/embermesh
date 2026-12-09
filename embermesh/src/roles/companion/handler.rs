@@ -43,6 +43,7 @@ use super::dmg::DmgTarget;
 use super::dmg_host::IntactNote;
 use super::find::{Find, HOPS_UNKNOWN, RxInfo, parse_find_me, split_tag};
 use crate::cli::offgrid::offgrid_active;
+use crate::datastore::ContactsLayout;
 use crate::ext::timesync::MeshTimeSync;
 use crate::link::Frame;
 use crate::policy::{ZcConfigSource, ZcPolicyConfig};
@@ -447,8 +448,11 @@ pub struct CompanionHandler {
     /// must not be lost across a reboot.
     pub(crate) find_retry: Option<u32>,
     pub(crate) dirty_find: Option<u32>,
-    /// Most contacts the contacts file can still be rewritten with (`None`: no limit known).
+    /// Most contacts the contacts files can still be rewritten with (`None`: no limit known).
     pub(crate) contacts_max: Option<usize>,
+    /// What the contacts files hold, kept from the boot load across saves, so a save writes
+    /// only the files that changed and the room check knows what is already allocated.
+    pub(crate) contacts_layout: ContactsLayout,
     /// A `contacts3` save failed: re-arm the lazy write after this many ms.
     pub(crate) contacts_retry: Option<u32>,
     /// Send `PUSH_CODE_CONTACTS_FULL` on the next step (a save failed with no space).
@@ -548,6 +552,7 @@ impl CompanionHandler {
             cli_clock: 0,
             dirty_contacts: None,
             contacts_max: None,
+            contacts_layout: ContactsLayout::new(),
             contacts_retry: None,
             full_notify: false,
             full_notified: false,

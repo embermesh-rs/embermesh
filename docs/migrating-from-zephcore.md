@@ -16,7 +16,7 @@ same files in place.
 |---|---|
 | Identity (`_main.id`) | Same public key, so your contacts still know the node |
 | Settings (`prefs.json`) | Same format. The older `new_prefs` and `repeater/prefs` files are read only if `prefs.json` is unusable, and are never rewritten |
-| Contacts (`contacts3`), channels (`channels2`) | On the XIAO nRF52840 these live on the external QSPI flash (`/ext`); EmberMesh uses it the same way |
+| Contacts (`contacts3`), channels (`channels2`) | On the XIAO nRF52840 these live on the external QSPI flash (`/ext`); EmberMesh uses it the same way. On the Heltec T1, T096 and RAK3401, contacts past the first 107 move to `/contacts3.1` and up on the first boot (see [Go back to ZephCore](#go-back-to-zephcore)) |
 | Each contact's last advert (`adv_blobs`) | Needed to share or export a contact |
 | Repeater, room server and sensor files (`repeater/*`) | Including the access list (`acl`) and regions |
 | The radio preset | A saved preset counts as configured, so an upgraded node keeps transmitting at once |
@@ -207,11 +207,16 @@ After the downgrade:
 
 - Pair the phone again. Forget the node on the phone first. On the XIAO ESP32-S3 the BLE address
   differs between the two firmwares anyway (see [differences.md](differences.md#boards)).
+- **Contacts on the Heltec T1, T096 and RAK3401.** ZephCore reads only `/contacts3`, which holds the
+  first 107 contacts. The others stay in `/contacts3.1` to `/contacts3.48` and come back when you
+  upgrade again. A contact you edited under ZephCore that is also in one of those files keeps its
+  older copy there, and a contact you deleted under ZephCore can come back.
 - The BLE bonds ZephCore stored are untouched on the nRF54L15. On the nRF52840, EmberMesh uses its
   own bond area at `0xD0000`; whether ZephCore's old bonds still work after a round trip has not
   been checked on hardware, so expect to pair again.
 - Anything EmberMesh adds beside ZephCore's files (for example the transmit-guard marker, the
-  replay-protection files `repeater/acl_ts`, `repeater/acl_mk` and `repeater/acl_sh`, `/kiss/_main.id`) is ignored by ZephCore.
+  replay-protection files `repeater/acl_ts`, `repeater/acl_mk` and `repeater/acl_sh`, `/kiss/_main.id`, and the contact files `/contacts3.1` to `/contacts3.48` and the
+  marker `/contacts3.mig`) is ignored by ZephCore.
 - Do not switch between ZephCore and an Arduino-core firmware (MeshCore for Arduino, Meshtastic)
   without erasing in both directions. That is true of ZephCore itself, not only EmberMesh.
 

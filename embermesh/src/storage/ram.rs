@@ -47,6 +47,13 @@ pub struct RamStorage<const FILES: usize = 12, const CAP: usize = 6144> {
     pub fail_in_place_after: Option<usize>,
     /// Number of completed [`Storage::write_atomic`] and [`Storage::write_in_place`] calls.
     pub writes: u32,
+    /// Number of mutating calls made so far ([`Storage::write_atomic`],
+    /// [`Storage::write_in_place`], [`Storage::write_at`], [`Storage::patch_file`],
+    /// [`Storage::truncate`], [`Storage::remove`]), refused ones included.
+    pub ops: u32,
+    /// Power-cut model: every mutating call whose index (the value [`Self::ops`] had when it
+    /// started) is at or above this fails with [`StoreError::Io`] and changes nothing.
+    pub cut_at_op: Option<u32>,
     /// Number of times [`Storage::format`] ran.
     pub formats: u32,
     /// Path for which [`Storage::atomic_replace_preferred`] answers true (empty: every path).
@@ -82,9 +89,18 @@ impl<const FILES: usize, const CAP: usize> RamStorage<FILES, CAP> {
             fail_reads: false,
             fail_in_place_after: None,
             writes: 0,
+            ops: 0,
+            cut_at_op: None,
             formats: 0,
             atomic_preferred: None,
         }
+    }
+
+    /// Counts one mutating call; true if the power-cut model refuses it.
+    fn cut(&mut self) -> bool {
+        let op = self.ops;
+        self.ops = self.ops.saturating_add(1);
+        self.cut_at_op.is_some_and(|k| op >= k)
     }
 
     fn find(&self, path: &str) -> Option<usize> {
@@ -151,6 +167,9 @@ impl<const FILES: usize, const CAP: usize> Storage for RamStorage<FILES, CAP> {
         path: &str,
         src: &mut S,
     ) -> Result<(), StoreError> {
+        if self.cut() {
+            return Err(StoreError::Io);
+        }
         if self.fail_writes > 0 {
             self.fail_writes -= 1;
             return Err(StoreError::Io);
@@ -197,6 +216,9 @@ impl<const FILES: usize, const CAP: usize> Storage for RamStorage<FILES, CAP> {
         path: &str,
         src: &mut S,
     ) -> Result<(), StoreError> {
+        if self.cut() {
+            return Err(StoreError::Io);
+        }
         if self.fail_writes > 0 {
             self.fail_writes -= 1;
             return Err(StoreError::Io);
@@ -244,6 +266,9 @@ impl<const FILES: usize, const CAP: usize> Storage for RamStorage<FILES, CAP> {
     }
 
     async fn write_at(&mut self, path: &str, offset: u32, data: &[u8]) -> Result<(), StoreError> {
+        if self.cut() {
+            return Err(StoreError::Io);
+        }
         if self.fail_writes > 0 {
             self.fail_writes -= 1;
             return Err(StoreError::Io);
@@ -268,6 +293,9 @@ impl<const FILES: usize, const CAP: usize> Storage for RamStorage<FILES, CAP> {
     /// All pieces or none (one failure injection, one count in `writes`), like a backend that
     /// writes a new copy and swaps it in.
     async fn patch_file(&mut self, path: &str, patches: &[Patch<'_>]) -> Result<(), StoreError> {
+        if self.cut() {
+            return Err(StoreError::Io);
+        }
         if self.fail_writes > 0 {
             self.fail_writes -= 1;
             return Err(StoreError::Io);
@@ -302,7 +330,33 @@ impl<const FILES: usize, const CAP: usize> Storage for RamStorage<FILES, CAP> {
         })
     }
 
+    /// Counts in [`Self::writes`] and honours [`Self::fail_writes`] like a write.
+    async fn truncate(&mut self, path: &str, len: u32) -> Result<(), StoreError> {
+        if self.cut() {
+            return Err(StoreError::Io);
+        }
+        if self.fail_writes > 0 {
+            self.fail_writes -= 1;
+            return Err(StoreError::Io);
+        }
+        let idx = self.find(path).ok_or(StoreError::NotFound)?;
+        let s = &mut self.slots[idx];
+        let len = usize::try_from(len).map_err(|_| StoreError::Io)?;
+        if len > s.len {
+            return Err(StoreError::Io);
+        }
+        // Wipe the dropped tail: records can carry secrets.
+        s.data[len..s.len].zeroize();
+        s.len = len;
+        self.writes += 1;
+        Ok(())
+    }
+
+    /// Not subject to [`Self::fail_writes`]; the power-cut model applies.
     async fn remove(&mut self, path: &str) -> Result<(), StoreError> {
+        if self.cut() {
+            return Err(StoreError::Io);
+        }
         let idx = self.find(path).ok_or(StoreError::NotFound)?;
         self.slots[idx] = Slot::EMPTY;
         Ok(())
@@ -427,6 +481,55 @@ mod tests {
         s.fail_writes = 1;
         assert_eq!(block_on(s.write_at("/a", 0, b"q")), Err(StoreError::Io));
         assert_eq!(s.get("/a").map(|d| d[0]), Some(b'a'));
+    }
+
+    #[test]
+    fn truncate_shrinks_refuses_growth_and_honours_faults() {
+        let mut s = Ram::new();
+        assert_eq!(block_on(s.truncate("/a", 0)), Err(StoreError::NotFound));
+        s.put("/a", b"abcdef").unwrap();
+        block_on(s.truncate("/a", 6)).unwrap();
+        assert_eq!(s.get("/a"), Some(&b"abcdef"[..]), "same length: unchanged");
+        block_on(s.truncate("/a", 2)).unwrap();
+        assert_eq!(s.get("/a"), Some(&b"ab"[..]));
+        assert_eq!(block_on(s.truncate("/a", 3)), Err(StoreError::Io));
+        assert_eq!(s.get("/a"), Some(&b"ab"[..]), "growth refused");
+        // The dropped tail does not come back through a later extension.
+        block_on(s.write_at("/a", 4, b"z")).unwrap();
+        assert_eq!(s.get("/a"), Some(&b"ab\0\0z"[..]));
+        s.fail_writes = 1;
+        assert_eq!(block_on(s.truncate("/a", 0)), Err(StoreError::Io));
+        assert_eq!(s.get("/a").map(<[u8]>::len), Some(5));
+        block_on(s.truncate("/a", 0)).unwrap();
+        assert_eq!(s.get("/a"), Some(&[][..]));
+    }
+
+    #[test]
+    fn power_cut_refuses_every_mutation_from_the_chosen_op_on() {
+        let mut s = Ram::new();
+        s.put("/a", b"abc").unwrap();
+        s.cut_at_op = Some(1);
+        block_on(s.write_at("/a", 0, b"X")).unwrap();
+        assert_eq!(s.ops, 1);
+        assert_eq!(block_on(s.write_at("/a", 0, b"Y")), Err(StoreError::Io));
+        assert_eq!(
+            block_on(s.write_atomic("/b", &mut SliceSource::new(b"b"))),
+            Err(StoreError::Io)
+        );
+        assert_eq!(
+            block_on(s.write_in_place("/a", &mut SliceSource::new(b"b"))),
+            Err(StoreError::Io)
+        );
+        assert_eq!(block_on(s.patch_file("/a", &[])), Err(StoreError::Io));
+        assert_eq!(block_on(s.truncate("/a", 0)), Err(StoreError::Io));
+        assert_eq!(block_on(s.remove("/a")), Err(StoreError::Io));
+        assert_eq!(s.ops, 7);
+        assert_eq!(s.get("/a"), Some(&b"Xbc"[..]));
+        assert_eq!(s.get("/b"), None);
+        // Reads still work, and clearing the cut restores writes.
+        assert_eq!(block_on(s.len("/a")), Ok(3));
+        s.cut_at_op = None;
+        block_on(s.remove("/a")).unwrap();
     }
 
     #[test]

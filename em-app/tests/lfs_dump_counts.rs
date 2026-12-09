@@ -1,4 +1,6 @@
-//! Host mount test for a real ZephCore `/lfs` dump: prints the length of the three data files.
+//! Host mount test for a real ZephCore or EmberMesh `/lfs` dump: prints the length of the three
+//! data files, the contacts overflow files and migration marker of EmberMesh's split contacts
+//! layout, and the number of contacts in all of them.
 //!
 //! The companion of `lfs_dump.rs`. It never prints file contents. Without `EM_LFS_DUMP` it does
 //! nothing and passes.
@@ -64,4 +66,32 @@ fn zephcore_lfs_dump_file_lengths() {
     for name in ["/prefs.json", "/contacts3", "/channels2"] {
         eprintln!("LEN {name} {:?}", block_on(store.len(name)));
     }
+    contacts_files(&mut store);
+}
+
+/// Prints each contacts overflow file (`/contacts3.1` to `/contacts3.48`) and the migration
+/// marker that exists, with its length (never its contents), and returns the whole records in
+/// `/contacts3` and the overflow files together.
+fn contacts_files<S: Storage>(store: &mut S) -> usize {
+    use embermesh::datastore::{
+        CONTACT_RECORD_SIZE, MAX_CONTACT_CHUNKS, contacts_chunk_path, paths,
+    };
+    let mut records = 0;
+    for j in 0..=MAX_CONTACT_CHUNKS {
+        let path = contacts_chunk_path(u8::try_from(j).expect("chunk index fits a byte"));
+        if let Ok(n) = block_on(store.len(&path)) {
+            if j > 0 {
+                eprintln!("{path} present, {n} bytes");
+            }
+            records += n as usize / CONTACT_RECORD_SIZE;
+        }
+    }
+    if let Ok(n) = block_on(store.len(paths::CONTACTS_MIG)) {
+        eprintln!(
+            "{} present, {n} bytes (a contacts migration did not finish)",
+            paths::CONTACTS_MIG
+        );
+    }
+    eprintln!("contacts in all contacts files: {records}");
+    records
 }

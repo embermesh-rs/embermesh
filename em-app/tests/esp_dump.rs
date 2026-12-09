@@ -8,7 +8,8 @@
 //! over a RAM block device that refuses every write and erase; the window must be byte-identical
 //! afterwards. The test asserts that the volume mounts and that `_main.id` and `prefs.json` exist
 //! (in the root or under `/repeater`), and prints only the names and lengths of `contacts3`,
-//! `channels2` and `adv_blobs` (or that they are absent).
+//! `channels2` and `adv_blobs` (or that they are absent), and of the contacts overflow files and
+//! migration marker of EmberMesh's split contacts layout.
 
 use core::future::Future;
 use core::pin::pin;
@@ -104,6 +105,8 @@ fn mount_and_check(path: std::ffi::OsString) {
             }
         }
     }
+    // EmberMesh's split contacts layout keeps the overflow files beside `/contacts3`.
+    contacts_files(&mut store);
     assert!(
         roots_with_identity > 0,
         "no role root has both _main.id and prefs.json"
@@ -129,4 +132,31 @@ fn zephcore_esp32s3_dump_mounts_with_identity_and_prefs() {
         .expect("spawn")
         .join()
         .unwrap_or_else(|_| panic!("the dump check failed"));
+}
+
+/// Prints each contacts overflow file (`/contacts3.1` to `/contacts3.48`) and the migration
+/// marker that exists, with its length (never its contents), and returns the whole records in
+/// `/contacts3` and the overflow files together.
+fn contacts_files<S: Storage>(store: &mut S) -> usize {
+    use embermesh::datastore::{
+        CONTACT_RECORD_SIZE, MAX_CONTACT_CHUNKS, contacts_chunk_path, paths,
+    };
+    let mut records = 0;
+    for j in 0..=MAX_CONTACT_CHUNKS {
+        let path = contacts_chunk_path(u8::try_from(j).expect("chunk index fits a byte"));
+        if let Ok(n) = block_on(store.len(&path)) {
+            if j > 0 {
+                eprintln!("{path} present, {n} bytes");
+            }
+            records += n as usize / CONTACT_RECORD_SIZE;
+        }
+    }
+    if let Ok(n) = block_on(store.len(paths::CONTACTS_MIG)) {
+        eprintln!(
+            "{} present, {n} bytes (a contacts migration did not finish)",
+            paths::CONTACTS_MIG
+        );
+    }
+    eprintln!("contacts in all contacts files: {records}");
+    records
 }
