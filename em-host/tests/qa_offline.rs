@@ -295,6 +295,60 @@ fn default_ram_volume_keeps_a_full_contact_table_across_reboot() {
     big_stack(|| full_table_survives_reboot(Net::new(51)));
 }
 
+/// A full backup from the MeshCore app restores. The app exports the v-contact as an ordinary
+/// contact and stops a restore at the first refusal, so a full node's backup carries one entry
+/// more than the table holds: the v-contact of the node it was taken on. Restored onto another
+/// node (or after a key change) that entry is a foreign key. With the table full it is accepted
+/// without being stored; while there is room it is stored like any contact.
+#[test]
+fn full_backup_with_a_foreign_vcontact_restores() {
+    big_stack(|| {
+        let mut net = Net::new(54);
+        let c = net.add("c", RoleKind::Companion, 1);
+        net.connect(c);
+        assert_eq!(count_contacts(&mut net, c), 1, "only the v-contact");
+        // While there is room, a "v..." contact is an ordinary contact.
+        let r = net
+            .request(c, &contact_frame(1000, "vEarly"))
+            .expect("reply");
+        assert_eq!(r, [RESP_CODE_OK]);
+        for i in 0..349u32 {
+            let r = net
+                .request(c, &contact_frame(i, &format!("n{i}")))
+                .expect("reply");
+            assert_eq!(r, [RESP_CODE_OK], "contact {i} refused");
+        }
+        assert_eq!(
+            count_contacts(&mut net, c),
+            351,
+            "350 contacts and the v-contact"
+        );
+        // The backup's last entry: another node's v-contact.
+        let r = net
+            .request(c, &contact_frame(2000, "vOther"))
+            .expect("reply");
+        assert_eq!(
+            r,
+            [RESP_CODE_OK],
+            "foreign v-contact refused on a full table"
+        );
+        assert_eq!(count_contacts(&mut net, c), 351, "it was not stored");
+        // Any other new contact is still refused.
+        let r = net.request(c, &contact_frame(2001, "x")).expect("reply");
+        assert_eq!(r, [RESP_CODE_ERR, ERR_CODE_TABLE_FULL]);
+        // With overwrite-oldest on, it still does not push out a real contact.
+        let r = net.request(c, &[CMD_SET_AUTOADD_CONFIG, 1]).expect("reply");
+        assert_eq!(r, [RESP_CODE_OK]);
+        net.take(c);
+        let r = net
+            .request(c, &contact_frame(2002, "vThird"))
+            .expect("reply");
+        assert_eq!(r, [RESP_CODE_OK]);
+        assert!(net.take_code(c, PUSH_CODE_CONTACT_DELETED).is_none());
+        assert_eq!(count_contacts(&mut net, c), 351);
+    });
+}
+
 #[test]
 fn advert_when_table_full_pushes_contacts_full_or_overwrites_when_enabled() {
     big_stack(|| {

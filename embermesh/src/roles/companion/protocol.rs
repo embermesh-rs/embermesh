@@ -889,7 +889,14 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             }
         }
         let now = sys.env.ms.millis();
+        let mut skipped = false;
         let ok = self.chat(sys, |h, x| {
+            let n = x.tables().num_contacts();
+            let full = !h.contacts_room(n)
+                || n >= x
+                    .tables()
+                    .capacity()
+                    .saturating_sub(meshcore::chat::MAX_ANON_CONTACTS);
             if let Some(e) = x
                 .tables()
                 .lookup_contact_by_pub_key(&c.id.pub_key, PUB_KEY_SIZE)
@@ -903,7 +910,15 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 }
                 *e = c;
                 true
-            } else if !h.contacts_room(x.tables().num_contacts()) {
+            } else if full && VContact::looks_like(&c) {
+                // Another node's v-contact from a restored backup: the MeshCore app exports
+                // it as a contact, and a full node's backup has one entry more than the
+                // table holds. The app stops a restore at the first refusal, so a contact
+                // that is never useful here is accepted without being stored (and without
+                // overwriting the oldest contact).
+                skipped = true;
+                true
+            } else if !h.contacts_room(n) {
                 false // the file could no longer be saved
             } else {
                 if keep_remote_cli {
@@ -915,7 +930,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             }
         });
         if ok {
-            self.h().mark_contacts_dirty(now, true);
+            if !skipped {
+                self.h().mark_contacts_dirty(now, true);
+            }
             self.h().ok();
         } else {
             self.h().err(ERR_CODE_TABLE_FULL);
