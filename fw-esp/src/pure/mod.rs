@@ -13,6 +13,9 @@ pub mod bond_erase;
 pub mod build_num;
 pub mod dhcp;
 pub mod esp_reset;
+// The T-Deck GPS probe, only in the T-Deck build and the host tests (as `sd_policy` below).
+#[cfg(any(feature = "tdeck-ui", not(target_os = "none")))]
+pub mod gps_probe;
 #[path = "../../../fw-nrf/src/pure/health.rs"]
 pub mod health;
 pub mod http;

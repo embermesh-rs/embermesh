@@ -137,10 +137,11 @@ impl CtrTable {
     }
 }
 
-/// `b - a` on the wrapping millisecond clock, 0 when `b` is before `a`.
-pub fn since(a: u32, b: u32) -> u32 {
-    let d = b.wrapping_sub(a);
-    if (d as i32) < 0 { 0 } else { d }
+/// Milliseconds from `a` to `b` on the 64-bit millisecond clock (it never wraps): 0 when `b` is
+/// before `a` (a time stored by another task after `b` was read), [`u32::MAX`] when more than
+/// 49 days passed.
+pub fn since(a: u64, b: u64) -> u32 {
+    u32::try_from(b.saturating_sub(a)).unwrap_or(u32::MAX)
 }
 
 /// Whether waiting journal records should be written now: a full batch, the oldest waiting
@@ -152,13 +153,13 @@ pub fn flush_due(waiting: usize, oldest_age_ms: u32, ui_idle_ms: u32) -> bool {
 
 /// Whether the manifest should be committed: records were appended since the last commit and
 /// [`CHECKPOINT_MS`] passed since it.
-pub fn checkpoint_due(appended: bool, last_ms: u32, now_ms: u32) -> bool {
+pub fn checkpoint_due(appended: bool, last_ms: u64, now_ms: u64) -> bool {
     appended && since(last_ms, now_ms) >= CHECKPOINT_MS
 }
 
 /// Whether `/sd_ctr` may be written: the table changed since the last write, and the last write
 /// (if any this boot) is [`CTR_WRITE_MS`] ago.
-pub fn ctr_write_due(changed: bool, last_write_ms: Option<u32>, now_ms: u32) -> bool {
+pub fn ctr_write_due(changed: bool, last_write_ms: Option<u64>, now_ms: u64) -> bool {
     changed && last_write_ms.is_none_or(|t| since(t, now_ms) >= CTR_WRITE_MS)
 }
 
@@ -175,9 +176,41 @@ pub fn pct(done: u64, estimate: u64) -> u8 {
     (done.saturating_mul(100) / estimate).min(99) as u8
 }
 
+/// The display counts as busy for this long after its last strip, ms: the frames of a scroll or a
+/// redraw come closer together than this.
+pub const DISPLAY_QUIET_MS: u32 = 100;
+/// While the display is busy, the free-space count takes one step at most this often, ms.
+pub const COUNT_PACE_MS: u32 = 25;
+
+/// How long the storage task waits before the next step of the free-space count: 0 (a yield)
+/// while the display has been quiet for [`DISPLAY_QUIET_MS`], else [`COUNT_PACE_MS`]. A step
+/// blocks the main executor for a few milliseconds, and the display task yields between the
+/// strips of a frame: stepping on every yield made each one cost a whole step, and a full frame
+/// take about 0.6 s instead of 0.07 s. Paced, a frame loses at most one step per
+/// [`COUNT_PACE_MS`].
+pub fn count_pause_ms(since_display_ms: u32) -> u32 {
+    if since_display_ms < DISPLAY_QUIET_MS {
+        COUNT_PACE_MS
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_count_is_paced_only_while_the_display_draws() {
+        assert_eq!(count_pause_ms(0), COUNT_PACE_MS);
+        assert_eq!(count_pause_ms(DISPLAY_QUIET_MS - 1), COUNT_PACE_MS);
+        assert_eq!(count_pause_ms(DISPLAY_QUIET_MS), 0);
+        assert_eq!(count_pause_ms(u32::MAX), 0);
+        // With the clock's wrap: a strip "in the future" reads as 0 ms ago, so busy.
+        assert_eq!(count_pause_ms(since(1000, 900)), COUNT_PACE_MS);
+        // The pace leaves the display most of the time: a step of a few ms per pace.
+        const { assert!(COUNT_PACE_MS >= 20 && DISPLAY_QUIET_MS > COUNT_PACE_MS) };
+    }
 
     fn id(n: u8) -> [u8; 16] {
         [n; 16]
@@ -268,16 +301,42 @@ mod tests {
 
     #[test]
     fn checkpoint_and_counter_write_rules() {
-        assert!(!checkpoint_due(false, 0, CHECKPOINT_MS * 3));
-        assert!(!checkpoint_due(true, 1000, 1000 + CHECKPOINT_MS - 1));
-        assert!(checkpoint_due(true, 1000, 1000 + CHECKPOINT_MS));
-        // Across the clock's wrap.
-        assert!(checkpoint_due(true, u32::MAX - 10, CHECKPOINT_MS));
+        let ck = u64::from(CHECKPOINT_MS);
+        let cw = u64::from(CTR_WRITE_MS);
+        assert!(!checkpoint_due(false, 0, ck * 3));
+        assert!(!checkpoint_due(true, 1000, 1000 + ck - 1));
+        assert!(checkpoint_due(true, 1000, 1000 + ck));
+        // Past the 32-bit clock's wrap (49.7 days).
+        let wrap = u64::from(u32::MAX);
+        assert!(checkpoint_due(true, wrap - 10, wrap + ck));
+        assert!(!checkpoint_due(true, wrap - 10, wrap + 1));
         assert!(ctr_write_due(true, None, 0), "the first write of a boot");
         assert!(!ctr_write_due(false, None, 0));
-        assert!(!ctr_write_due(true, Some(5), 5 + CTR_WRITE_MS - 1));
-        assert!(ctr_write_due(true, Some(5), 5 + CTR_WRITE_MS));
+        assert!(!ctr_write_due(true, Some(5), 5 + cw - 1));
+        assert!(ctr_write_due(true, Some(5), 5 + cw));
         assert_eq!(since(10, 5), 0, "a time in the future");
+        assert_eq!(since(5, 5), 0);
+        assert_eq!(since(5, 10), 5);
+    }
+
+    #[test]
+    fn a_stamp_older_than_24_8_days_still_reads_as_old() {
+        // The old 32-bit `since` read anything over 2^31 ms (24.8 days) as "in the future", so
+        // 0: an idle UI read as busy and a due checkpoint as not due, for another 24.8 days.
+        let sign = 1u64 << 31;
+        assert_eq!(since(1000, 1000 + sign + 5), (sign + 5) as u32);
+        assert!(checkpoint_due(true, 1000, 1000 + sign + 5));
+        assert!(ctr_write_due(true, Some(1000), 1000 + sign + 5));
+        assert!(flush_due(1, since(1000, 1000 + sign), 0));
+        assert_eq!(
+            count_pause_ms(since(1000, 1000 + sign)),
+            0,
+            "the display is quiet"
+        );
+        // Past 49.7 days the count saturates instead of wrapping to a small number.
+        assert_eq!(since(0, 1u64 << 32), u32::MAX);
+        assert_eq!(since(7, u64::MAX), u32::MAX);
+        assert!(checkpoint_due(true, 0, 1u64 << 40));
     }
 
     #[test]

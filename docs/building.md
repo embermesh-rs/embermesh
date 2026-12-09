@@ -143,11 +143,28 @@ ESP32-S3 images (20, built last):
 | LilyGo T-Deck (16 MB, 8 MB PSRAM) | `lilygo_tdeck_companion` | Development and test only. Built, never released. The companion with the on-device UI on the display, keyboard and trackball (feature `tdeck-ui`); no WiFi and no OTA hotspot. |
 
 The T-Deck's display shares the SPI bus with the radio; the radio has priority. Its companion
-image runs the role on the PSRAM. `VERBOSE=1 cargo xtask build lilygo-tdeck companion` builds it
+image runs the role on the PSRAM.
+
+A GPS module fitted to the T-Deck (an NMEA module on UART1: GPIO43 to the module's RX, GPIO44
+from its TX, as upstream MeshCore wires it) works like the GPS of the T1 and the T-Echo: the same
+`gps` commands, prefs and duty cycle, the GPS clock, the position in telemetry for a requester
+with the location permission, and in adverts only as `gps advert` (`advert.loc`) allows (`none`
+by default). The receiver is off until `gps on` (or the app's GPS switch). At the first switch-on
+the firmware listens at 38400, 115200 and 9600 baud in turn and keeps the first speed that brings
+NMEA until the next restart; if none does, it tries once more at the next switch-on, then counts
+the module as not fitted until a restart (no more probing at each wake). It asks the module for
+its version once (MediaTek, CASIC, Quectel and u-blox queries, none of which changes a setting)
+and logs the identification replies (`TXT` sentences and the version replies); of any other
+proprietary sentence it logs only the name, never the fields, which can hold a position. The T-Deck has no GPS supply switch: the module
+runs whenever the board is on, and `gps off` only stops reading it. Settings, Device shows the
+GPS state and the last position. `VERBOSE=1 cargo xtask build lilygo-tdeck companion` builds it
 with every log record and its USB as a console (BLE only for the app); it also shows a test
 picture at boot and logs the display's redraw timings. `cargo xtask build lilygo-tdeck bringup`
 builds the bench-only `lilygo_tdeck_ui_stress` image (feature `ui-stress`: full-screen redraws
-without pause, for the bus contention test; with `sd-bench` it logs every backup passphrase and
+without pause, for the bus contention test; built with the environment variable
+`EM_UI_STRESS_SETTINGS` set, it first walks once through the settings editors and changes the
+node's name and back, its radio preset to "USA" and its TX power by +1 dB, saved for the next boot:
+set the radio and the power back over the console before it restarts; with `sd-bench` it logs every backup passphrase and
 takes `sd dump <n>` and `sd rm <n>` on its console); it is never in `build all`, a release or a
 signed image, and never goes on a node in use; `sd-bench` cannot be built without `ui-stress`
 (a `compile_error!`), and the image warns at boot that it logs passphrases. The verbose and
@@ -393,7 +410,7 @@ The nRF52-only features (`display`, `epd`, `gps`, `env-sensors`, `button-debug`,
 | `fault-test` | Every boot panics until the fault console runs. | never |
 | `dmg-test` | As on nRF (the radio's `dmg-test`). A bench image: `sign` refuses it. | never |
 | `bringup-rak3112` | `bringup_esp` blinks the RAK3112 TX LED. | never |
-| `tdeck-ui` | The T-Deck: SPI2 shared by the radio, the ST7789 display and the microSD card, the on-device UI (em-ui and em-app's UI bridge), the keyboard and trackball, the encrypted card store (em-sdstore) and its age backups (em-age); the role on the PSRAM. Not with `ota-ap`, `wifi`, `companion-wifi` or a bridge. | `lilygo_tdeck_companion` (never released) |
+| `tdeck-ui` | The T-Deck: SPI2 shared by the radio, the ST7789 display and the microSD card, the on-device UI (em-ui and em-app's UI bridge), the keyboard and trackball, a fitted GPS module on UART1, the encrypted card store (em-sdstore) and its age backups (em-age); the role on the PSRAM. Not with `ota-ap`, `wifi`, `companion-wifi` or a bridge. | `lilygo_tdeck_companion` (never released) |
 | `ui-stress` | Bench only: the T-Deck UI redraws the whole screen without pause and walks through its screens. Includes `tdeck-ui`, `dev-stats`, `verbose-logs` and `sd-bench`. | never |
 | `sd-bench` | Bench only: the T-Deck card store logs every backup passphrase and can hex-dump or delete a backup from the USB console. | never (part of `ui-stress`) |
 | `radio-test` | Needed by the `radio_test_esp` bin, which also needs `EM_TEST_RADIO` (the test channel, which you supply). | never |

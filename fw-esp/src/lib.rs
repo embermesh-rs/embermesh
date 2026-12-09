@@ -767,7 +767,7 @@ impl MeshHooks for Hooks {
     }
 
     /// The T-Deck's on-device UI: hands the companion's UI side to the bridge with what the
-    /// platform knows (version, Bluetooth state; no battery reading).
+    /// platform knows (version, Bluetooth state, the last battery reading, the GPS).
     #[cfg(feature = "tdeck-ui")]
     fn ui_exchange(
         &mut self,
@@ -785,7 +785,8 @@ impl MeshHooks for Hooks {
         let facts = em_app::ui_bridge::PlatformFacts {
             firmware: FIRMWARE_VERSION,
             build: BUILD_DATE,
-            battery: None,
+            battery: tdeck::battery::reading(),
+            gps: tdeck::gps::ui_status(),
             ble,
             radio_state: None,
         };
@@ -1137,6 +1138,11 @@ where
     };
     info!("last shutdown: {shutdown}");
     esp_board.set_shutdown_reason(shutdown);
+    // The T-Deck's GPS receiver: the roles reach it through the board (its task starts below).
+    #[cfg(feature = "tdeck-ui")]
+    if tdeck::gps::wired() && Ro::KIND != RoleKind::KissModem {
+        esp_board.set_gps();
+    }
 
     // (7) The wall clock, restored from the retained block if it is intact.
     let ms = EmbassyMillis;
@@ -1213,6 +1219,26 @@ where
     feed(&mut dog);
     // A node whose identity key is the OTA key must never take updates (see `chip::ota`).
     chip::ota::check_identity(&driver.role().identity().pub_key);
+    // The T-Deck's GPS: its settings come from the prefs the role just loaded, as on the nRF
+    // boards (the task itself starts with the radio executor below).
+    #[cfg(feature = "tdeck-ui")]
+    let gps_hw = if tdeck::gps::wired() && Ro::KIND != RoleKind::KissModem {
+        use embermesh::gps::GpsLink;
+        let p = driver.role().prefs();
+        em_app::gps::GpsHandle.configure(
+            p.gps_interval,
+            p.gps_standby_max,
+            Ro::KIND != RoleKind::Companion,
+            p.gps_enabled != 0,
+        );
+        // `gps firstfix`: -1 keeps the built-in cold-start window.
+        if let Ok(first_fix) = u32::try_from(p.gps_first_fix) {
+            em_app::gps::GpsHandle.set_first_fix_timeout_s(first_fix);
+        }
+        tdeck::gps::take()
+    } else {
+        None
+    };
     if clock_restored {
         use meshcore::time::{MillisClock, RtcClock};
         driver.role_mut().trust_clock(io.wall.now(), ms.millis());
@@ -1259,6 +1285,12 @@ where
     spawn!(radio_spawner, "the radio task", radio_task(service));
     #[cfg(feature = "tdeck-ui")]
     tdeck::start(spawner);
+    // The T-Deck's GPS UART on the radio executor, as the RS-232 bridge's below (the UART's
+    // 128-byte receive FIFO lasts about 33 ms at 38400 baud).
+    #[cfg(feature = "tdeck-ui")]
+    if let Some(hw) = gps_hw {
+        spawn!(radio_spawner, "gps", tdeck::gps::gps_task(hw));
+    }
     // The RS-232 bridge's UART on the radio executor: the main executor can stall for tens of
     // milliseconds (flash writes, the mesh step), longer than the UART's 128-byte receive FIFO
     // lasts at 115200 baud. Reading and deframing a chunk takes microseconds, so the radio

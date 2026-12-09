@@ -14,6 +14,8 @@
 //! (`rng`, and `entropy_probe` in `dev-stats` builds), the PSRAM heap region (`psram`), and
 //! [`hold_pin`], which takes a pin back for the power-off.
 
+#[cfg(feature = "tdeck-ui")]
+pub mod adc1_oneshot;
 pub mod ble;
 pub mod boot;
 #[cfg(feature = "dev-stats")]

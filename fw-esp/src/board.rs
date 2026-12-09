@@ -294,6 +294,9 @@ pub struct EspBoard {
     kind: RoleKind,
     /// This boot runs the OTA mode (the hotspot instead of BLE).
     ota_mode: bool,
+    /// The roles' handle on the GPS task, when the board has a receiver (the T-Deck).
+    #[cfg(feature = "tdeck-ui")]
+    gps: Option<em_app::gps::GpsHandle>,
 }
 
 impl EspBoard {
@@ -312,7 +315,15 @@ impl EspBoard {
             shutdown_reason: "None",
             kind,
             ota_mode,
+            #[cfg(feature = "tdeck-ui")]
+            gps: None,
         }
+    }
+
+    /// The board has a GPS receiver and its task runs: the roles may reach it.
+    #[cfg(feature = "tdeck-ui")]
+    pub fn set_gps(&mut self) {
+        self.gps = Some(em_app::gps::GpsHandle);
     }
 
     /// The role this image runs.
@@ -336,9 +347,13 @@ impl Board for EspBoard {
         self.spec.manufacturer
     }
 
-    /// No board measures its battery yet: the XIAO has no divider, and the RAK3112's is on ADC1,
-    /// which the entropy source holds for the whole run.
+    /// The XIAO has no divider, and the RAK3112's is on ADC1, which the entropy source holds for
+    /// the whole run. The T-Deck (feature `tdeck-ui`) borrows ADC1 for its reading: the last
+    /// one, at most `tdeck::battery::PERIOD_SECS` old.
     fn battery_mv(&mut self) -> Option<u16> {
+        #[cfg(feature = "tdeck-ui")]
+        return crate::tdeck::battery::mv();
+        #[cfg(not(feature = "tdeck-ui"))]
         None
     }
 
@@ -360,6 +375,21 @@ impl Board for EspBoard {
 
     fn storage_kb(&self) -> Option<StorageUsage> {
         STORAGE.lock(Cell::get)
+    }
+
+    /// The T-Deck's receiver (feature `tdeck-ui`), as on the nRF boards with one.
+    #[cfg(feature = "tdeck-ui")]
+    fn gps(&self) -> Option<&dyn embermesh::gps::GpsLink> {
+        self.gps.as_ref().map(|g| g as &dyn embermesh::gps::GpsLink)
+    }
+
+    /// The GPS position for a requester with `TELEM_PERM_LOCATION` (the T-Deck), as on the nRF
+    /// boards with a receiver.
+    #[cfg(feature = "tdeck-ui")]
+    fn query_sensors(&mut self, perm_mask: u8, out: &mut embermesh::board::TelemetryLpp) -> bool {
+        self.gps
+            .as_ref()
+            .is_some_and(|g| embermesh::gps::append_location(g, perm_mask, out))
     }
 
     /// The companion's WiFi station has a lease (feature `companion-wifi`; `get wifi.status`).

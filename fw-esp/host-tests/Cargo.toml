@@ -17,6 +17,8 @@ heapless = "0.9"
 # The TRNG conditioning in `src/chip/rng.rs` (same versions as the firmware).
 sha2 = { version = "0.11.1", default-features = false }
 zeroize = { version = "1.9", default-features = false }
+# The battery curve of the T-Deck battery reading in `src/tdeck/battery.rs`.
+embermesh = { path = "../../embermesh" }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

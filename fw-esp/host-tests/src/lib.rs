@@ -26,11 +26,20 @@ mod ota_path_matrix;
 #[cfg(test)]
 #[path = "../../src/chip"]
 mod chip {
+    pub mod adc1_oneshot;
     pub mod ota;
     pub mod retained;
     pub mod rng;
     pub mod temp;
     pub mod wired;
+}
+
+/// The hardware-free parts of the T-Deck modules (feature `tdeck-ui` in the firmware), for their
+/// unit tests.
+#[cfg(test)]
+#[path = "../../src/tdeck"]
+mod tdeck {
+    pub mod battery;
 }
 
 /// The hardware-free parts of the network modules (features `wifi` and `ota` in the firmware; their

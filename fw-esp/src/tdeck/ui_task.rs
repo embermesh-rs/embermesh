@@ -16,6 +16,11 @@
 //! holds the bus only for the window commands and the DMA), and the task yields between strips. The backlight follows `Ui::screen_on`; with the screen off
 //! nothing is drawn (the UI repaints everything when it wakes).
 //!
+//! When the screen times out the panel goes fully off, not only its backlight: backlight off,
+//! then DISPOFF and SLPIN ([`St7789::sleep`]). On wake: SLPOUT ([`St7789::wake`]), the whole
+//! screen drawn into the panel's memory, DISPON, and only then the backlight, so the old picture
+//! never shows.
+//!
 //! When the backup passphrase page closes, the strip buffer is wiped: its last strip may still
 //! hold the words' pixels. Input times go to [`super::note_input`] (the storage task writes its
 //! journal when the UI is idle).
@@ -23,7 +28,11 @@
 //! The bench builds (`verbose-logs`, `ui-stress`) first show the test picture and log the redraw
 //! timings ([`super::bench`]). With `ui-stress` (bench only, never in an image for use) the loop
 //! redraws the whole screen without pause and walks through the screens on a fixed script, to
-//! load the bus the display shares with the radio.
+//! load the bus the display shares with the radio. A `ui-stress` image built with the
+//! environment variable `EM_UI_STRESS_SETTINGS` set first walks once through the settings
+//! editors and CHANGES the node's settings: the name (and back), the radio preset (to "USA",
+//! saved for the next boot, so the node does not transmit until its radio is set back and it
+//! restarts) and the TX power (+1 dB). Set the radio and power back over the console afterwards.
 
 use em_app::ui_bridge::{UI_BRIDGE, UiBridge, UiHandle};
 use em_ui::{Canvas, DirtyList, Rect, STRIP_PIXELS, StripPlan, Ui};
@@ -77,9 +86,28 @@ fn render(ui: &Ui, r: Rect, buf: &mut DmaTxBuf) {
     }
 }
 
+/// How the strips of a frame are paced.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pace {
+    /// Yield to the other tasks between strips (normal drawing).
+    Yield,
+    /// No yield between strips: the whole frame goes out in one run (about 70 ms for the full
+    /// screen). Only for the first frame after the boot splash, so Home replaces the splash in
+    /// one sweep even while the boot's background work (the card's free-space count, paced while
+    /// the display draws) runs. The bus is still taken per strip, so the radio (on its own
+    /// interrupt executor) is not held off.
+    Burst,
+}
+
 /// Draws the rectangles of `dirty`, strip by strip: each is rendered with the bus free, then sent.
 /// Returns the buffer and the number of strips that failed to send.
-async fn paint(lcd: &mut St7789, ui: &Ui, mut buf: DmaTxBuf, dirty: &DirtyList) -> (DmaTxBuf, u32) {
+async fn paint(
+    lcd: &mut St7789,
+    ui: &Ui,
+    mut buf: DmaTxBuf,
+    dirty: &DirtyList,
+    pace: Pace,
+) -> (DmaTxBuf, u32) {
     let mut failed = 0;
     for strip in StripPlan::new(dirty, BUS_STRIP_PIXELS) {
         render(ui, strip, &mut buf);
@@ -89,6 +117,11 @@ async fn paint(lcd: &mut St7789, ui: &Ui, mut buf: DmaTxBuf, dirty: &DirtyList) 
             failed += 1;
         }
         // The bus is free here: let the other tasks run between strips.
+        if pace == Pace::Yield {
+            embassy_futures::yield_now().await;
+        }
+    }
+    if pace == Pace::Burst {
         embassy_futures::yield_now().await;
     }
     (buf, failed)
@@ -136,7 +169,7 @@ pub async fn ui_task(parts: DisplayParts) {
     // A new UI shows the splash; it needs no node data to draw.
     let mut ui = Ui::new();
     let _ = ui.take_dirty();
-    let (strips, failed) = paint(&mut lcd, &ui, buf, &DirtyList::full()).await;
+    let (strips, failed) = paint(&mut lcd, &ui, buf, &DirtyList::full(), Pace::Yield).await;
     // Light only a drawn picture.
     backlight.set_high();
     // The splash's timer starts now that it can be seen. `tick` reads nothing from the node.
@@ -164,6 +197,23 @@ mod normal {
 
     /// The longest wait without a deadline.
     const IDLE_MS: u32 = 60_000;
+    /// Bench builds log every frame time until this long after the boot.
+    #[cfg(feature = "verbose-logs")]
+    const FRAME_LOG_UNTIL_MS: u64 = 60_000;
+    /// Bench builds log a frame slower than this at any time, ms.
+    #[cfg(feature = "verbose-logs")]
+    const SLOW_FRAME_MS: u64 = 150;
+
+    /// Bench builds only (`verbose-logs`, built with the environment variable
+    /// `EM_UI_SLEEP_PROBE` set): this long after the panel went to sleep a synthetic key wakes
+    /// it, so the panel's sleep and wake can be watched on the bench without a hand on the
+    /// keyboard. `None` in every other build.
+    const SLEEP_PROBE_MS: Option<u32> =
+        if cfg!(feature = "verbose-logs") && option_env!("EM_UI_SLEEP_PROBE").is_some() {
+            Some(15_000)
+        } else {
+            None
+        };
 
     pub(super) async fn run(
         lcd: &mut St7789,
@@ -173,17 +223,42 @@ mod normal {
         backlight: &mut Output<'static>,
     ) -> ! {
         let mut pass_open = false;
+        // The splash was up at the last frame (the first Home frame goes out in one burst).
+        let mut splash_was_open = ui.splash_open();
+        // When the panel last went to sleep (for the bench's sleep probe).
+        let mut slept_at: Option<u32> = None;
         loop {
+            let mut probed = false;
+            if let (Some(probe), Some(at)) = (SLEEP_PROBE_MS, slept_at)
+                && now_ms().wrapping_sub(at) >= probe
+            {
+                info!("ui: sleep probe: a synthetic key wakes the screen");
+                slept_at = None;
+                probed = true;
+                ui.input(
+                    em_ui::InputEvent::Key(em_ui::Key::Other(0x01)),
+                    node,
+                    now_ms(),
+                );
+            }
             // A deadline that passed while the last frame was drawn is due now (the wrapping
             // difference is then "negative").
-            let wait_ms = ui.next_deadline().map_or(IDLE_MS, |d| {
-                let left = d.wrapping_sub(now_ms());
-                if (left as i32) <= 0 {
-                    0
-                } else {
-                    left.min(IDLE_MS)
-                }
-            });
+            let probe_left = SLEEP_PROBE_MS
+                .zip(slept_at)
+                .map(|(p, at)| p.saturating_sub(now_ms().wrapping_sub(at)));
+            let wait_ms = ui
+                .next_deadline()
+                .map_or(IDLE_MS, |d| {
+                    let left = d.wrapping_sub(now_ms());
+                    if (left as i32) <= 0 {
+                        0
+                    } else {
+                        left.min(IDLE_MS)
+                    }
+                })
+                .min(probe_left.unwrap_or(IDLE_MS));
+            // The probe key is drawn at once, as a real key is.
+            let wait_ms = if probed { 0 } else { wait_ms };
             match select3(
                 INPUT.receive(),
                 UI_BRIDGE.changed(),
@@ -192,30 +267,70 @@ mod normal {
             .await
             {
                 Either3::First(ev) => {
-                    super::super::note_input(now_ms());
+                    super::super::note_input();
                     ui.input(ev, node, now_ms());
                 }
                 Either3::Second(()) => sync_or_tick(ui, node, &UI_BRIDGE, now_ms()),
                 Either3::Third(()) => ui.tick(node, now_ms()),
             }
             while let Ok(ev) = INPUT.try_receive() {
-                super::super::note_input(now_ms());
+                super::super::note_input();
                 ui.input(ev, node, now_ms());
             }
             let dirty = ui.take_dirty();
             if ui.screen_on() {
                 // Paint first, then light: a screen that wakes shows the new picture, not the
                 // one from before it went dark.
+                let waking = lcd.is_asleep();
+                if waking && let Err(e) = lcd.wake().await {
+                    log::warn!("ui: panel did not leave sleep: {e:?}");
+                }
                 if !dirty.is_empty() {
-                    let (s, failed) = paint(lcd, ui, strips, &dirty).await;
+                    let pace = if splash_was_open && !ui.splash_open() {
+                        Pace::Burst
+                    } else {
+                        Pace::Yield
+                    };
+                    let t0 = Instant::now();
+                    let (s, failed) = paint(lcd, ui, strips, &dirty, pace).await;
                     strips = s;
                     if failed > 0 {
                         log::warn!("ui: {failed} strips failed to send");
+                    }
+                    // Bench builds: the frame times, all of them in the first minute after the
+                    // boot (the card's free-space count runs then) and the slow ones after it.
+                    #[cfg(feature = "verbose-logs")]
+                    {
+                        let ms = t0.elapsed().as_millis();
+                        if Instant::now().as_millis() < FRAME_LOG_UNTIL_MS || ms >= SLOW_FRAME_MS {
+                            info!(
+                                "ui: frame of {} px in {ms} ms",
+                                dirty.rects().iter().map(Rect::area).sum::<u32>()
+                            );
+                        }
+                    }
+                    #[cfg(not(feature = "verbose-logs"))]
+                    let _ = t0;
+                }
+                if waking {
+                    match lcd.display_on().await {
+                        Ok(()) => info!("ui: panel on (SLPOUT, full frame, DISPON)"),
+                        Err(e) => log::warn!("ui: panel did not turn on: {e:?}"),
                     }
                 }
                 backlight.set_high();
             } else {
                 backlight.set_low();
+                // Fully off: the panel's own drivers too, not only the backlight.
+                if !lcd.is_asleep() {
+                    match lcd.sleep().await {
+                        Ok(()) => {
+                            info!("ui: panel off (DISPOFF, SLPIN)");
+                            slept_at = Some(now_ms());
+                        }
+                        Err(e) => log::warn!("ui: panel did not go to sleep: {e:?}"),
+                    }
+                }
             }
             // The passphrase page just closed (and the screen behind it was drawn, if on): no
             // passphrase pixels may stay in the strip buffer.
@@ -224,6 +339,9 @@ mod normal {
                 wipe(&mut strips);
             }
             pass_open = open;
+            if ui.screen_on() {
+                splash_was_open = ui.splash_open();
+            }
         }
     }
 }
@@ -247,6 +365,53 @@ mod stress {
     const LEFT: InputEvent = InputEvent::Ball { dx: -1, dy: 0 };
     const RIGHT: InputEvent = InputEvent::Ball { dx: 1, dy: 0 };
     const DOWN: InputEvent = InputEvent::Ball { dx: 0, dy: 1 };
+    const UP: InputEvent = InputEvent::Ball { dx: 0, dy: -1 };
+    const ENTER: InputEvent = InputEvent::Key(Key::Enter);
+    const BKSP: InputEvent = InputEvent::Key(Key::Backspace);
+
+    /// Set at build time: walk the settings editors once first (see the module documentation).
+    const SETTINGS_WALK: bool = option_env!("EM_UI_STRESS_SETTINGS").is_some();
+
+    /// The settings walk, in the same form as [`SCRIPT`]. It answers the confirmation sheets
+    /// (unlike the main walk) and leaves the radio preset and the TX power changed.
+    const SETTINGS: [(u32, InputEvent, &str); 36] = [
+        (4_000, key(b'e'), "settings"),
+        (2_000, ENTER, "settings: device"),
+        (3_000, ENTER, "device: name editor"),
+        (2_000, key(b'-'), "name: typed -"),
+        (500, key(b'U'), "name: typed U"),
+        (500, key(b'I'), "name: typed I"),
+        (8_000, ENTER, "name: confirmation sheet"),
+        (8_000, ENTER, "name: saved"),
+        (8_000, ENTER, "device: name editor again"),
+        (1_000, BKSP, "name: erased 1"),
+        (500, BKSP, "name: erased 2"),
+        (500, BKSP, "name: erased 3"),
+        (2_000, ENTER, "name: confirmation sheet (old name)"),
+        (3_000, ENTER, "name: saved back"),
+        (5_000, LEFT, "settings"),
+        (1_000, DOWN, "settings: radio selected"),
+        (1_000, ENTER, "settings: radio"),
+        (6_000, ENTER, "radio: preset list"),
+        (3_000, key(b'u'), "preset list: USA"),
+        (8_000, ENTER, "preset: confirmation sheet (on Cancel)"),
+        (6_000, UP, "preset: Change radio highlighted"),
+        (2_000, ENTER, "preset: saved, restart question"),
+        (8_000, DOWN, "restart question: Later highlighted"),
+        (1_000, ENTER, "radio page: restart pending"),
+        (8_000, DOWN, "radio page: TX power"),
+        (1_000, ENTER, "TX power editor"),
+        (2_000, UP, "TX power +1"),
+        (6_000, ENTER, "TX power: confirmation sheet (on Cancel)"),
+        (3_000, UP, "TX power: Save highlighted"),
+        (1_000, ENTER, "TX power: saved, restart question"),
+        (6_000, DOWN, "restart question: Later highlighted"),
+        (1_000, ENTER, "radio page"),
+        (6_000, LEFT, "settings"),
+        (1_000, LEFT, "home"),
+        (1_000, key(b'c'), "chats"),
+        (1_000, LEFT, "home: the settings walk is done"),
+    ];
     const fn key(b: u8) -> InputEvent {
         InputEvent::Key(Key::Char(b))
     }
@@ -321,21 +486,38 @@ mod stress {
         info!("ui-stress: full redraws without pause; screen walk starts at home");
 
         let (mut step, mut step_at) = (0usize, now_ms());
+        // The settings walk first, when built in.
+        let mut pre = if SETTINGS_WALK { 0 } else { SETTINGS.len() };
+        if SETTINGS_WALK {
+            info!("ui-stress: settings walk first (this changes the node's settings)");
+        }
         let (mut frames, mut failed, mut rate_at) = (0u32, 0u32, now_ms());
         let mut pass_open = false;
         loop {
             let now = now_ms();
             sync_or_tick(ui, node, &UI_BRIDGE, now);
             while let Ok(ev) = INPUT.try_receive() {
-                super::super::note_input(now);
+                super::super::note_input();
                 ui.input(ev, node, now);
             }
-            let (dwell, ev, next) = SCRIPT[step];
+            let in_pre = pre < SETTINGS.len();
+            let (dwell, ev, next) = if in_pre { SETTINGS[pre] } else { SCRIPT[step] };
             // The walk waits through the splash, and while a sheet (a storage dialog, an
             // advert sheet) or a backup passphrase is up, so its scripted keys never answer one.
-            if ui.splash_open() || ui.sheet_open() || ui.passphrase_open() {
+            // The settings walk answers its own sheets.
+            if ui.splash_open() || (!in_pre && (ui.sheet_open() || ui.passphrase_open())) {
                 step_at = now;
-            } else if now.wrapping_sub(step_at) >= dwell {
+            } else if in_pre && now.wrapping_sub(step_at) >= dwell {
+                ui.input(ev, node, now);
+                info!(
+                    "ui-stress: settings step to {next}: editor {:?}, sheet {}, toast {}",
+                    ui.editor(),
+                    ui.sheet_open(),
+                    ui.toast_open()
+                );
+                pre += 1;
+                step_at = now;
+            } else if !in_pre && now.wrapping_sub(step_at) >= dwell {
                 ui.input(ev, node, now);
                 info!(
                     "ui-stress: step to {next}: screen {:?}, focus {:?}, chat open {}, storage {}, quick reply {}, toast {}, screen on {}",
@@ -353,7 +535,7 @@ mod stress {
             ui.tick(node, now);
             let _ = ui.take_dirty();
             backlight.set_high();
-            let (s, f) = paint(lcd, ui, strips, &DirtyList::full()).await;
+            let (s, f) = paint(lcd, ui, strips, &DirtyList::full(), Pace::Yield).await;
             strips = s;
             let open = ui.passphrase_open();
             if pass_open && !open {

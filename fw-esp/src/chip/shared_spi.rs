@@ -106,6 +106,19 @@ struct Bus {
 /// The shared bus; `None` until [`init`].
 static BUS: Mutex<CriticalSectionRawMutex, Option<Bus>> = Mutex::new(None);
 
+/// When the display last sent a strip (the 64-bit ms clock since boot, which never wraps), for
+/// [`display_idle_ms`]. A lock, not an atomic: the chip has no 64-bit atomics.
+static DISPLAY_LAST_MS: BlockingMutex<CriticalSectionRawMutex, Cell<u64>> =
+    BlockingMutex::new(Cell::new(0));
+
+/// Milliseconds since the display last sent a strip ([`DisplaySpi::write_window`]), saturating:
+/// the storage task paces its background work while the display draws. A store that raced past
+/// the clock read reads as "just now".
+pub fn display_idle_ms() -> u32 {
+    let last = DISPLAY_LAST_MS.lock(Cell::get);
+    crate::pure::sd_policy::since(last, Instant::now().as_millis())
+}
+
 /// Longest display lock hold, microseconds, since the last stats line and since boot.
 static DISPLAY_HOLD_US: Stat = Stat::new();
 /// Longest radio lock hold, microseconds.
@@ -491,6 +504,8 @@ impl DisplaySpi {
         self.cs.set_high();
         drop(guard);
         DISPLAY_HOLD_US.record(start.elapsed().as_micros());
+        let now = Instant::now().as_millis();
+        DISPLAY_LAST_MS.lock(|t| t.set(now));
         (buf, result)
     }
 }

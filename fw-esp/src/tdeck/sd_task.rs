@@ -10,6 +10,9 @@
 //!   the bridge (the contact overflow), preloads the newest journal records into the chat history
 //!   (once per boot) and reports `Ready`. Both reads go in steps of 8 blocks with a yield between
 //!   them, so the UI and the mesh loop keep running while a large card is read.
+//! - **Free space**: after an open the card's FAT is counted in steps of a few blocks, before
+//!   anything is written. While the display draws, one step at most every 25 ms
+//!   (`pure::sd_policy::count_pause_ms`), so the UI stays at its normal frame time.
 //! - **Journal**: takes the bridge's records 8 at a time and appends them, when 8 wait, when the
 //!   oldest has waited 2 s, or when the UI has been idle 300 ms. Each record leaves the task's
 //!   buffer as soon as its slot is written: after a card error the store is reopened, and the
@@ -104,11 +107,12 @@ const SNAPSHOT_WAIT: Duration = Duration::from_secs(5);
 const EXPORT_PIECE: usize = 2048;
 /// Encrypted bytes written to the backup file per step.
 const BACKUP_WRITE: usize = 4096;
-/// FAT blocks read per step of the free-space count (a 32 GB card has about 8000).
-const FAT_STEP: u32 = 16;
+/// FAT blocks read per step of the free-space count (a 32 GB card has about 8000, at about
+/// 1.7 ms each): a step holds the main executor for about 7 ms.
+const FAT_STEP: u32 = 4;
 /// Journal slots read per step of the message recount (a folder written before the card kept
 /// its message counts, or a rebuilt one).
-const RECOUNT_STEP: u16 = 16;
+const RECOUNT_STEP: u16 = 4;
 /// How long a halt waits at most for the task: append and commit the waiting records (well under
 /// a second), then write the last contacts and channels snapshots. A snapshot is about one
 /// block write per 472 bytes: 350 contacts take some 120 blocks, the overflow's cap of 10,000
@@ -125,9 +129,9 @@ const DELETE_OLD_MAX_STEPS: u32 = 20_000;
 /// Snapshot chunks (472 bytes each) read per step at start-up.
 const SNAP_READ_CHUNKS: u32 = 8;
 
-/// The ms clock (wraps after 49 days).
-fn now_ms() -> u32 {
-    Instant::now().as_millis() as u32
+/// The ms clock since boot (64 bits: it never wraps).
+fn now_ms() -> u64 {
+    Instant::now().as_millis()
 }
 
 // --- the RNG -----------------------------------------------------------------------------------
@@ -313,7 +317,7 @@ struct Counters {
     /// The table changed since it was last handed to the mesh loop.
     dirty: bool,
     /// When it was last handed over (this boot).
-    last_write: Option<u32>,
+    last_write: Option<u64>,
     /// The file waiting for the mesh loop.
     pending: Option<([u8; FILE_MAX], usize)>,
 }
@@ -466,9 +470,9 @@ struct Task {
     /// Records taken from the bridge, not yet on the card.
     pending: heapless::Vec<LogRecord, 8>,
     /// When records were first seen waiting (for the 2 s rule).
-    waiting_since: Option<u32>,
+    waiting_since: Option<u64>,
     appended: bool,
-    last_checkpoint: u32,
+    last_checkpoint: u64,
     preloaded: bool,
     /// The channels snapshot that waits for the contacts snapshot to be written.
     channels: Option<Zeroizing<Vec<u8>>>,
@@ -905,8 +909,14 @@ impl Task {
                 return self.halt(store).await;
             }
             // Nothing is written until the free space is known (a write starts the count over).
+            // While the display draws, the count is paced, so the strips of a frame do not each
+            // wait for a step (`sd_policy::count_pause_ms`).
             if !self.count_step(store)? {
-                embassy_futures::yield_now().await;
+                match sd_policy::count_pause_ms(crate::chip::shared_spi::display_idle_ms()) {
+                    0 => embassy_futures::yield_now().await,
+                    // A halt waits at most this long (it is checked at the top of the loop).
+                    ms => Timer::after_millis(u64::from(ms)).await,
+                }
                 continue;
             }
             if busy {

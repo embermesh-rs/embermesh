@@ -599,8 +599,17 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 868;
 /// embedded-sdmmc, the geometry checks), the stepped history and snapshot reads, the backup export
 /// that skips damaged data with `damaged` lines, the final snapshot at a halt and the rebuilt-card
 /// hold: measured 1274.8 KiB (1,305,392 bytes, with the em-ui work of the same day), about 9 KiB
-/// more.
-const ESP_TDECK_TARGET: u32 = 1280;
+/// more. Raised from 1280 to 1320 KiB (the measured size rounded up to the next 8 KiB) for the
+/// battery reading (ADC1 lent by the entropy source), the polish (the settings editors with their
+/// preset list, chat day dividers, the panel's sleep on screen timeout) and the GPS (em-app's duty
+/// cycle and NMEA reader, the UART1 port with its speed probe and module query, the Device page's
+/// GPS rows, the telemetry location): measured 1318.1 KiB (1,349,744 bytes), about 43 KiB more.
+/// Raised from 1320 to 1336 KiB after the review fixes of that work (the GPS log allow-list and
+/// probe memory, the settings wait, the name editor's note, the 64-bit storage timers): measured
+/// 1319.3 KiB (1,350,960 bytes), so 1320 left under 1 KiB. The T-Deck image is development only
+/// and still growing (GPS, then the apps), and a target within a KiB of the image warns on every
+/// small change; 1336 KiB is the measured size plus 16 KiB, rounded up to the next 8 KiB.
+const ESP_TDECK_TARGET: u32 = 1336;
 
 use Board::{
     HeltecT1, LilygoTdeck, Rak3112, Rak3401, Rak4631, Techo, Xiao, Xiao54, Xiao54Lr2021,

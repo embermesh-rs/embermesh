@@ -14,7 +14,8 @@
 //! | keyboard (ESP32-C3, I2C 0x55) | I2C0: SDA 18, SCL 8 |
 //! | trackball up / down / left / right / click | 3 / 15 / 1 / 2 / 0 (active low) |
 //! | touch INT | 16, an input for the GT911 driver (`tdeck::touch`; polled, INT only logged) |
-//! | battery | GPIO4 / ADC1: not measured (ADC1 is held by the entropy source) |
+//! | battery | GPIO4 = ADC1 channel 3, 100k/100k divider (`tdeck::battery`; ADC1 is borrowed from the entropy source per reading); no charge-status line |
+//! | GPS (a fitted NMEA module) | UART1: TX 43 (to the module's RX), RX 44 (from its TX); no enable or reset line (`tdeck::gps`) |
 //!
 //! The power rail, the SD card's and the display's chip selects are driven before anything else
 //! and their drivers kept; the radio's NSS goes high when the shared bus is set up, before any
@@ -92,6 +93,14 @@ impl BoardDef for LilygoTdeck {
         let tft_cs = Output::new(p.GPIO12, Level::High, OutputConfig::default());
         let backlight = Output::new(p.GPIO42, Level::Low, OutputConfig::default());
         let touch_int = Input::new(p.GPIO16, InputConfig::default());
+        // The battery divider's pad: analog from here on, read by the battery task.
+        tdeck::battery::provide_pin(p.GPIO4);
+        // The GPS module's UART, for the GPS task (started after the role boots).
+        tdeck::gps::provide(tdeck::gps::GpsHw {
+            uart: p.UART1,
+            tx: p.GPIO43.into(),
+            rx: p.GPIO44.into(),
+        });
         tdeck::provide_hw(TdeckHw {
             power,
             backlight,

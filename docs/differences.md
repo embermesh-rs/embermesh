@@ -370,6 +370,20 @@ from it:
   RSSI and time. It is kept in RAM
   only, holds no packet contents, and is separate from the repeater's `log` command and the app's
   `LOG_RX_DATA` pushes, which are unchanged.
+- Settings on the device: the Device page edits the node name, the Radio page the radio preset
+  and the TX power. Each change is confirmed on screen and then runs as the CLI command it stands
+  for (`set name`, `set radio`, `set tx`, `reboot`), with the CLI's checks, saving and restart
+  rule: a name with `[ ] \ : , ? *` is refused, and a radio or power change applies after a
+  restart (a radio change stops transmitting until then, as after `set radio`), which the screen
+  offers. The radio can only be set to one of the MeshCore community's suggested regional
+  presets (the list the MeshCore app shows, without the deprecated ones; no free frequency
+  entry); a preset's path hash size is not set from the screen. The TX power stays within -9 dBm
+  and the board's cap.
+- The chat view puts a day divider ("Today", "Yesterday", a weekday within the last week, else
+  the date) above the first message of each day, while the node's clock is set. Days, like every
+  time on the screen, are UTC.
+- When the screen times out, the panel is turned fully off (its sleep mode), not only its
+  backlight.
 
 ### The microSD card
 
@@ -810,7 +824,18 @@ differences:
   - *Download mode.* `start dfu` reboots into the ROM download mode and stays there until EN/RESET,
     a power cycle, or an xtask flash or reset.
   - *Battery.* The XIAO has no battery divider, so the battery reads 0, as in ZephCore and upstream.
-    The RAK3112 reads no battery either.
+    The RAK3112 reads no battery either. The LilyGo T-Deck reads its battery (the divider on GPIO4)
+    at boot and every 30 s: the ADC that the random number generator uses as its entropy source is
+    borrowed for about 0.2 ms per reading and checked when it is handed back. Random numbers are
+    drawn again only after the generator has run undisturbed for at least 1 ms. If the ADC ever
+    does not come back exactly as it was, the node resets (an entropy fault, as for any failed
+    check of the random number generator) and leaves the battery reading off until the next
+    power-on reset: the power switch, a battery or USB connected to a board without power, or the
+    reset button. The firmware's own power-off (`poweroff`, the low-battery power-off) is a deep
+    sleep, and waking from it keeps the battery reading off. Upstream MeshCore
+    reads the same pin with a fixed 3.3 V scale; EmberMesh uses the chip's eFuse ADC calibration,
+    so the two can differ by a few percent. The T-Deck has no charge-status line, so the screen
+    never shows charging.
   - *BLE address.* The identity address is derived from the chip's MAC and differs from the one
     ZephCore uses, so re-pair the phone (this adds to the bond change above).
   - *RAK3112 images* are for development and test. They are built but not released, and have no

@@ -20,6 +20,15 @@
 //! (`em_app::entropy_fault`: the Rng panic-source marker, then the reset), as a failed CRACEN
 //! fill is on the nRF54L; the bytes already written to the destination are wiped first.
 //!
+//! The T-Deck (feature `tdeck-ui`) borrows ADC1 for its battery reading (`chip::adc1_oneshot`):
+//! in one critical section it saves the registers it changes, converts the battery pad, writes
+//! them back and reads them back, then reports to `LendState` with the time it gave ADC1 back and
+//! how long it had it. The next block draw first waits until at least that long (and at least
+//! `LEND_SETTLE_MIN_US`) has passed since the return, so the source has run undisturbed for as
+//! long as it was disturbed, then reads one raw block and throws it away
+//! (`AfterLend::DiscardFirst`). If the registers did not read back as saved, the draw is an
+//! entropy fault: the node records it and resets (`AfterLend::Fault`).
+//!
 //! Conditioning ([`condition`]): every output block of up to 64 bytes is the SHA-512 of 128 fresh
 //! raw bytes, so at least twice as many raw bytes go in as come out. A short fill costs a whole
 //! block: the key-grade and tested fills of `em_app::RngCell` draw 16 bytes at a time, so they hash
@@ -137,8 +146,93 @@ impl RepetitionCount {
     }
 }
 
+/// The shortest wait after a lend before the next block is drawn, in µs.
+#[cfg(any(test, feature = "tdeck-ui"))]
+pub(crate) const LEND_SETTLE_MIN_US: u64 = 1000;
+
+/// What a block draw does after ADC1 was lent to a one-shot reading (feature `tdeck-ui`,
+/// `chip::adc1_oneshot`).
+#[cfg(any(test, feature = "tdeck-ui"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AfterLend {
+    /// Nothing was lent since the last draw: draw as usual.
+    Draw,
+    /// ADC1 came back too recently: draw nothing yet, wait until this time (µs since boot) and
+    /// ask again.
+    WaitUntil(u64),
+    /// ADC1 came back with the entropy setup verified and the source has run undisturbed for at
+    /// least as long as it was lent: read one raw block and throw it away first.
+    DiscardFirst,
+    /// ADC1 came back with its registers not as they were: the draw fails, which is an entropy
+    /// fault: the node records it and resets (the reading itself resets the node right after its
+    /// critical section, so in practice no draw gets here).
+    Fault,
+}
+
+/// The state between the one-shot readings and the draws. Both sides use it inside their
+/// critical section.
+#[cfg(any(test, feature = "tdeck-ui"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LendState {
+    /// Nothing lent since the last draw.
+    Idle,
+    /// ADC1 came back verified; draws wait until `ready_us` (µs since boot), then discard.
+    Returned {
+        /// When the source has run undisturbed for as long as it was lent.
+        ready_us: u64,
+    },
+    /// ADC1 came back with its registers not as they were. Never left.
+    Broken,
+}
+
+#[cfg(any(test, feature = "tdeck-ui"))]
+impl LendState {
+    /// ADC1 came back from a reading at `now_us` after `lent_us`; `ok`: its registers and the
+    /// entropy setup read back as they were. The wait runs at least `max(lent_us,
+    /// LEND_SETTLE_MIN_US)` from now; a wait still pending is never shortened. A broken state
+    /// stays broken.
+    pub(crate) fn returned(&mut self, ok: bool, now_us: u64, lent_us: u64) {
+        let ready = now_us.saturating_add(lent_us.max(LEND_SETTLE_MIN_US));
+        *self = match (*self, ok) {
+            (Self::Broken, _) | (_, false) => Self::Broken,
+            (Self::Returned { ready_us }, true) => Self::Returned {
+                ready_us: ready_us.max(ready),
+            },
+            (Self::Idle, true) => Self::Returned { ready_us: ready },
+        };
+    }
+
+    /// What the next block draw at `now_us` does; once the wait is over a discard is owed once.
+    pub(crate) fn before_draw(&mut self, now_us: u64) -> AfterLend {
+        match *self {
+            Self::Idle => AfterLend::Draw,
+            Self::Returned { ready_us } if now_us < ready_us => AfterLend::WaitUntil(ready_us),
+            Self::Returned { .. } => {
+                *self = Self::Idle;
+                AfterLend::DiscardFirst
+            }
+            Self::Broken => AfterLend::Fault,
+        }
+    }
+}
+
+/// Whether the entropy setup `after` a lend is `before` in every part [`setup_ok`] checks (and is
+/// still the entropy setup). Bits [`setup_ok`] does not look at may change on their own (other
+/// clock enables in `WIFI_CLK_EN`, the bits above the test switches), so they are not compared.
+#[cfg(any(test, feature = "tdeck-ui"))]
+pub(crate) const fn setup_kept(before: &Setup, after: &Setup) -> bool {
+    setup_ok(after)
+        && before.wifi_clk_en & (1 << 15) == after.wifi_clk_en & (1 << 15)
+        && before.dig_clk8m_en == after.dig_clk8m_en
+        && before.force_xpd_sar == after.force_xpd_sar
+        && before.saradc_timer_en == after.saradc_timer_en
+        && before.sar_test & SAR_TEST_MASK == after.sar_test & SAR_TEST_MASK
+}
+
 #[cfg(target_os = "none")]
 pub use hw::EspEntropy;
+#[cfg(all(target_os = "none", feature = "tdeck-ui"))]
+pub(crate) use hw::{lend, read_setup};
 
 #[cfg(target_os = "none")]
 mod hw {
@@ -162,7 +256,7 @@ mod hw {
 
     /// Reads the entropy setup back from the hardware. Call inside a critical section.
     #[allow(unsafe_code)] // ROM call, see the SAFETY comment.
-    fn read_setup() -> Setup {
+    pub(crate) fn read_setup() -> Setup {
         // SAFETY: the ESP32-S3 ROM routine esp-hal itself uses, with the SAR ADC block, its host
         // id and a register of that block. It only reads; the caller's critical section keeps
         // other users of the bus (the temperature reading, the radio stack) from interleaving.
@@ -179,6 +273,36 @@ mod hw {
             saradc_timer_en: APB_SARADC::regs().ctrl2().read().timer_en().bit_is_set(),
             sar_test,
         }
+    }
+
+    /// ADC1 lent to a one-shot reading and given back (`chip::adc1_oneshot`).
+    #[cfg(feature = "tdeck-ui")]
+    static LEND: embassy_sync::blocking_mutex::Mutex<
+        embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+        core::cell::Cell<super::LendState>,
+    > = embassy_sync::blocking_mutex::Mutex::new(core::cell::Cell::new(super::LendState::Idle));
+
+    /// Microseconds since boot (the clock the lend's wait runs on).
+    #[cfg(feature = "tdeck-ui")]
+    fn now_us() -> u64 {
+        esp_hal::time::Instant::now()
+            .duration_since_epoch()
+            .as_micros()
+    }
+
+    /// Records that ADC1 came back from a one-shot reading after `lent_us`; `ok`: its registers
+    /// and the entropy setup read back as they were. Call inside the reading's critical section,
+    /// after the restore: the next block draw then waits until the source has run undisturbed for
+    /// at least as long, and throws one raw block away first; or (not `ok`) fails, and the node
+    /// resets.
+    #[cfg(feature = "tdeck-ui")]
+    pub(crate) fn lend(ok: bool, lent_us: u64) {
+        let now = now_us();
+        LEND.lock(|c| {
+            let mut s = c.get();
+            s.returned(ok, now, lent_us);
+            c.set(s);
+        });
     }
 
     /// The TRNG and the source that keeps it a true RNG (holds ADC1 for the whole run).
@@ -222,6 +346,7 @@ mod hw {
                 entropy_fault("entropy source lost");
             };
             let rct = &mut self.rct;
+            #[cfg(not(feature = "tdeck-ui"))]
             let drawn = condition(dest, |raw| {
                 CriticalSectionMutex::new(()).lock(|_| {
                     if !TrngSource::is_enabled() || !setup_ok(&read_setup()) {
@@ -230,6 +355,42 @@ mod hw {
                     trng.read(raw);
                     setup_ok(&read_setup()) && rct.feed_block(raw)
                 })
+            });
+            // The T-Deck lends ADC1 to its battery reading: after a lend the draw waits (with
+            // interrupts on) until the source has run undisturbed for as long as it was lent,
+            // then throws one raw block away; the check is repeated inside the critical section,
+            // so a lend that slips in during the wait is waited out too.
+            #[cfg(feature = "tdeck-ui")]
+            let drawn = condition(dest, |raw| {
+                loop {
+                    let step = CriticalSectionMutex::new(()).lock(|_| {
+                        if !TrngSource::is_enabled() || !setup_ok(&read_setup()) {
+                            return Err(false);
+                        }
+                        let after = LEND.lock(|c| {
+                            let mut s = c.get();
+                            let a = s.before_draw(now_us());
+                            c.set(s);
+                            a
+                        });
+                        match after {
+                            super::AfterLend::Draw => {}
+                            super::AfterLend::WaitUntil(t) => return Ok(t),
+                            super::AfterLend::DiscardFirst => trng.read(raw),
+                            super::AfterLend::Fault => return Err(false),
+                        }
+                        trng.read(raw);
+                        Err(setup_ok(&read_setup()) && rct.feed_block(raw))
+                    });
+                    match step {
+                        Err(done) => break done,
+                        Ok(until) => {
+                            while now_us() < until {
+                                core::hint::spin_loop();
+                            }
+                        }
+                    }
+                }
             });
             if drawn.is_err() {
                 entropy_fault("entropy source lost");
@@ -466,6 +627,118 @@ mod tests {
     fn a_stuck_block_fails_the_repetition_count() {
         let mut r = RepetitionCount::new();
         assert!(!r.feed_block(&[0x5A; RAW]));
+    }
+
+    #[test]
+    fn nothing_lent_draws_as_usual() {
+        let mut s = LendState::Idle;
+        assert_eq!(s.before_draw(0), AfterLend::Draw);
+        assert_eq!(s.before_draw(u64::MAX), AfterLend::Draw);
+    }
+
+    #[test]
+    fn a_good_lend_waits_its_own_length_then_discards_once() {
+        let mut s = LendState::Idle;
+        // A 5 ms lend given back at t = 10 s: nothing is drawn before 10.005 s.
+        s.returned(true, 10_000_000, 5_000);
+        assert_eq!(s.before_draw(10_000_000), AfterLend::WaitUntil(10_005_000));
+        assert_eq!(s.before_draw(10_004_999), AfterLend::WaitUntil(10_005_000));
+        assert_eq!(s.before_draw(10_005_000), AfterLend::DiscardFirst);
+        assert_eq!(s.before_draw(10_005_000), AfterLend::Draw);
+    }
+
+    #[test]
+    fn a_short_lend_still_waits_the_minimum() {
+        let mut s = LendState::Idle;
+        // The real lend takes about 210 us; the wait is the 1 ms floor.
+        s.returned(true, 1_000, 210);
+        assert_eq!(
+            s.before_draw(1_000),
+            AfterLend::WaitUntil(1_000 + LEND_SETTLE_MIN_US)
+        );
+        assert_eq!(s.before_draw(1_999), AfterLend::WaitUntil(2_000));
+        assert_eq!(s.before_draw(2_000), AfterLend::DiscardFirst);
+        assert_eq!(s.before_draw(2_000), AfterLend::Draw);
+    }
+
+    #[test]
+    fn a_second_lend_extends_the_wait_and_owes_one_discard() {
+        let mut s = LendState::Idle;
+        s.returned(true, 0, 3_000);
+        s.returned(true, 500, 200);
+        // The later of 0 + 3 ms and 0.5 ms + 1 ms.
+        assert_eq!(s.before_draw(2_999), AfterLend::WaitUntil(3_000));
+        s.returned(true, 2_900, 2_000);
+        assert_eq!(s.before_draw(3_000), AfterLend::WaitUntil(4_900));
+        assert_eq!(s.before_draw(4_900), AfterLend::DiscardFirst);
+        assert_eq!(s.before_draw(4_900), AfterLend::Draw);
+        // A wait still pending is never shortened by a shorter lend.
+        let mut s = LendState::Idle;
+        s.returned(true, 0, 50_000);
+        s.returned(true, 10, 1);
+        assert_eq!(s.before_draw(49_999), AfterLend::WaitUntil(50_000));
+    }
+
+    #[test]
+    fn the_wait_does_not_overflow() {
+        let mut s = LendState::Idle;
+        s.returned(true, u64::MAX - 10, u64::MAX);
+        assert_eq!(s.before_draw(u64::MAX - 1), AfterLend::WaitUntil(u64::MAX));
+        assert_eq!(s.before_draw(u64::MAX), AfterLend::DiscardFirst);
+    }
+
+    #[test]
+    fn a_bad_lend_fails_every_later_draw() {
+        let mut s = LendState::Idle;
+        s.returned(false, 0, 200);
+        for t in [0, 1_000_000, u64::MAX] {
+            assert_eq!(s.before_draw(t), AfterLend::Fault);
+        }
+        // A later good reading does not clear it.
+        s.returned(true, 5, 200);
+        assert_eq!(s.before_draw(u64::MAX), AfterLend::Fault);
+        // Nor does a pending wait protect from it.
+        let mut s = LendState::Idle;
+        s.returned(true, 0, 200);
+        s.returned(false, 10, 200);
+        assert_eq!(s.before_draw(0), AfterLend::Fault);
+    }
+
+    #[test]
+    fn setup_kept_compares_only_what_setup_ok_checks() {
+        assert!(setup_kept(&GOOD, &GOOD));
+        // Other clock enables and the bits above the test switches may differ.
+        let other = Setup {
+            wifi_clk_en: GOOD.wifi_clk_en | 0x0000_00FF,
+            sar_test: GOOD.sar_test | 0xC0,
+            ..GOOD
+        };
+        assert!(setup_kept(&GOOD, &other));
+        // Any checked part that changed, or a broken setup afterwards, is not kept.
+        for bad in [
+            Setup {
+                wifi_clk_en: 0,
+                ..GOOD
+            },
+            Setup {
+                dig_clk8m_en: false,
+                ..GOOD
+            },
+            Setup {
+                force_xpd_sar: 1,
+                ..GOOD
+            },
+            Setup {
+                saradc_timer_en: false,
+                ..GOOD
+            },
+            Setup {
+                sar_test: 0x19,
+                ..GOOD
+            },
+        ] {
+            assert!(!setup_kept(&GOOD, &bad), "{bad:?}");
+        }
     }
 
     #[test]

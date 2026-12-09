@@ -1,6 +1,7 @@
 //! The T-Deck's own hardware (feature `tdeck-ui`): the ST7789 display on the SPI2 it shares with
 //! the radio ([`st7789`], `chip::shared_spi`) running the on-device UI ([`ui_task`]), the keyboard
-//! and trackball ([`input`]), the touch panel ([`touch`]), the microSD card store ([`sd_task`];
+//! and trackball ([`input`]), the touch panel ([`touch`]), the GPS receiver's UART ([`gps`]), the
+//! microSD card store ([`sd_task`];
 //! [`sd_console`] adds `sd ...` commands to the USB console of the dev and bench builds), and the
 //! bench builds' test picture with its redraw timings ([`bench`]).
 //!
@@ -12,7 +13,9 @@
 //! service. On a board that handed nothing over (any other board in a `tdeck-ui` build) both do
 //! nothing.
 
+pub mod battery;
 pub mod bench;
+pub mod gps;
 pub mod input;
 #[cfg(any(feature = "verbose-logs", feature = "sd-bench"))]
 pub mod sd_console;
@@ -22,7 +25,7 @@ pub mod touch;
 pub mod ui_task;
 
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use embassy_executor::Spawner;
 use embassy_sync::blocking_mutex::Mutex;
@@ -75,17 +78,20 @@ impl core::fmt::Debug for TdeckHw {
     }
 }
 
-/// When the UI last had input (ms clock), for the storage task's idle check.
-static LAST_INPUT_MS: AtomicU32 = AtomicU32::new(0);
+/// When the UI last had input (the 64-bit ms clock since boot, which never wraps), for the
+/// storage task's idle check. A lock, not an atomic: the chip has no 64-bit atomics.
+static LAST_INPUT_MS: Mutex<CriticalSectionRawMutex, core::cell::Cell<u64>> =
+    Mutex::new(core::cell::Cell::new(0));
 
-/// Records an input event at `now_ms` (the UI task).
-pub fn note_input(now_ms: u32) {
-    LAST_INPUT_MS.store(now_ms, Ordering::Relaxed);
+/// Records an input event now (the UI task).
+pub fn note_input() {
+    let now = Instant::now().as_millis();
+    LAST_INPUT_MS.lock(|t| t.set(now));
 }
 
-/// When the UI last had input (ms clock; 0 before the first).
-pub fn last_input_ms() -> u32 {
-    LAST_INPUT_MS.load(Ordering::Relaxed)
+/// When the UI last had input (ms since boot; 0 before the first).
+pub fn last_input_ms() -> u64 {
+    LAST_INPUT_MS.lock(core::cell::Cell::get)
 }
 
 /// The hardware from the board module, until [`start_display`] takes it.
@@ -219,7 +225,7 @@ pub fn start_display(spawner: Spawner) {
     INPUT_HW.lock(|c| *c.borrow_mut() = Some(inputs));
 }
 
-/// Starts the input task, the storage task and the bus statistics. Call after [`power_settled`]
+/// Starts the input task, the storage task, the battery task and the bus statistics. Call after [`power_settled`]
 /// and [`wake_card_once`], with the radio service. Does nothing when [`start_display`] found no
 /// hardware.
 pub fn start(spawner: Spawner) {
@@ -234,5 +240,9 @@ pub fn start(spawner: Spawner) {
     match sd_task::sd_task() {
         Ok(t) => spawner.spawn(t),
         Err(e) => error!("cannot spawn the storage task: {e:?}"),
+    }
+    match battery::battery_task() {
+        Ok(t) => spawner.spawn(t),
+        Err(e) => error!("cannot spawn the battery task: {e:?}"),
     }
 }
