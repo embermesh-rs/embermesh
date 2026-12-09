@@ -975,7 +975,7 @@ where
     /// string register only. Fails with [`Error::NotFound`] unless the string
     /// names an SX126x and the status reports a defined chip mode.
     async fn probe(&mut self) -> Result<ChipInfo, Self::Error> {
-        if self.expected == LoraChipKind::Lr2021 {
+        if matches!(self.expected, LoraChipKind::Lr2021 | LoraChipKind::Lr1110) {
             return Err(Error::Unsupported(self.expected));
         }
         self.info = None;

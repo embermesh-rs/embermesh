@@ -120,12 +120,12 @@ pub fn reboot_to_ota() -> ! {
     cortex_m::peripheral::SCB::sys_reset()
 }
 
-/// Waits up to `max_ms` for the (active low) wake pin to be released, feeding the watchdog. Entering
+/// Waits up to `max_ms` for the wake pin to be released (to leave its active level), feeding the watchdog. Entering
 /// System OFF with the button still down would wake the chip at once (DETECT is already asserted),
 /// as ZephCore's power-off notes. Call before [`system_off`], with the executor blocked.
 pub fn wait_released(w: WakePin, max_ms: u32) {
     let mut waited = 0;
-    while waited < max_ms && soc::pin_is_low(w.port, w.pin) {
+    while waited < max_ms && soc::pin_is_low(w.port, w.pin) != w.active_high {
         super::wdt::kick();
         embassy_time::block_for(embassy_time::Duration::from_millis(10));
         waited += 10;
@@ -134,7 +134,8 @@ pub fn wait_released(w: WakePin, max_ms: u32) {
     embassy_time::block_for(embassy_time::Duration::from_millis(50));
 }
 
-/// Enters System OFF; only a reset or the `wake` pin going low gets out (the chip then resets).
+/// Enters System OFF; only a reset or the `wake` pin going to its active level gets out (the chip then
+/// resets): low for an active-low pin, high for an active-high one (`WakePin::active_high`).
 pub fn system_off(wake: Option<WakePin>) -> ! {
     retained::store_estimate();
     clear_marker();

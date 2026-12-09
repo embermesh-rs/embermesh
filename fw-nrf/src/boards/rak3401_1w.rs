@@ -101,6 +101,7 @@ pub static SPEC: BoardSpec = BoardSpec {
     // ZephCore's default TX power (no `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` in `board.conf`).
     default_tx_dbm: None,
     lr2021: None,
+    lr1110: None,
 };
 
 // A board cap above ZephCore's would overdrive the PA: fail the build, not the hardware.

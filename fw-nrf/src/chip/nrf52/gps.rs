@@ -57,6 +57,9 @@ pub struct GpsHw {
     pub reset_active_low: bool,
     /// The reset pin as `(port, pin)`, for [`shutdown`].
     pub reset_raw: Option<(u8, u8)>,
+    /// A wake-up line the module wants pulsed high for 5 ms after the reset is released (the
+    /// AG3335's `GPS_RTC_INT`); `None` on every other module.
+    pub wake_pulse: Option<Output<'static>>,
     /// What the receiver can do.
     pub caps: GpsCaps,
     /// The receiver's UART speed.
@@ -92,7 +95,7 @@ impl GpsRx for UartRx<'_> {
 }
 
 /// The module's rail and reset follow the order of ZephCore's `gps_power_control`: rail on,
-/// 10 ms, reset asserted 10 ms and released; off is reset asserted, then the rail cut.
+/// 10 ms, reset asserted 10 ms and released (then the wake pulse, if the board has one); off is reset asserted, then the rail cut.
 impl UartPort {
     fn rail(&mut self, on: bool) {
         self.hw
@@ -117,6 +120,11 @@ impl GpsPort for UartPort {
         self.reset(true);
         Timer::after(Duration::from_millis(10)).await;
         self.reset(false);
+        if let Some(w) = self.hw.wake_pulse.as_mut() {
+            w.set_high();
+            Timer::after(Duration::from_millis(5)).await;
+            w.set_low();
+        }
         // The crystal runs before the first byte is clocked in, and for as long as the window.
         let hfxo = hfxo::acquire(User::Gps).await;
         let hw = &mut self.hw;

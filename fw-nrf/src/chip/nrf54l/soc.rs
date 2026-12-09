@@ -282,7 +282,7 @@ fn gpio(port: u8) -> pac::gpio::Gpio {
 }
 
 /// Enters System OFF in Zephyr's nRF54L order (`soc/nordic/common/poweroff.c`); only a reset or
-/// the `wake` pin going low gets out (the chip then resets). Interrupts are already off.
+/// the `wake` pin going active (low, or high with `WakePin::active_high`) gets out (the chip then resets). Interrupts are already off.
 ///
 /// GRTC quieted (no GRTC wake), the wake pin armed and its latch cleared, RAM retention off for
 /// every block, the VPR RAM retention off (the FLPR stays in reset on wake), RESETREAS cleared
@@ -294,8 +294,13 @@ pub fn system_off(wake: Option<WakePin>) -> ! {
         port.pin_cnf(usize::from(w.pin)).write(|c| {
             c.set_dir(Dir::Input);
             c.set_input(Input::Connect);
-            c.set_pull(Pull::Pullup);
-            c.set_sense(Sense::Low);
+            if w.active_high {
+                c.set_pull(Pull::Disabled);
+                c.set_sense(Sense::High);
+            } else {
+                c.set_pull(Pull::Pullup);
+                c.set_sense(Sense::Low);
+            }
         });
         // A latch left by an earlier press must not count as a wake.
         port.latch().write(|l| l.0 = 1 << w.pin);

@@ -12,6 +12,7 @@
 //! | LilyGo T-Echo   | S140 v6.1.1 | 0x26000   | 0xD0000 |
 //! | RAK4631         | S140 v6.1.1 | 0x26000   | 0xD0000 |
 //! | Heltec T096     | S140 v6.1.1 | 0x26000   | 0xD0000 |
+//! | Seeed T1000-E   | S140 v7     | 0x27000   | 0xD0000 |
 //!
 //! RAM starts at 0x20000008: the MBR keeps 8 bytes at the bottom of RAM.
 //!
@@ -83,7 +84,7 @@ const RETAINED_BYTES: u32 = 32;
 
 /// Binary name, chip and application start address. Only the bins of the chip feature that is on
 /// get a `memory.x`.
-const BINS: [(&str, Chip, u32); 53] = [
+const BINS: [(&str, Chip, u32); 58] = [
     ("xiao_nrf52840_repeater", Chip::Nrf52, 0x0002_7000),
     ("xiao_nrf52840_companion", Chip::Nrf52, 0x0002_7000),
     ("heltec_t1_repeater", Chip::Nrf52, 0x0002_6000),
@@ -131,6 +132,11 @@ const BINS: [(&str, Chip, u32); 53] = [
     ("lilygo_techo_wipe", Chip::Nrf52, 0x0002_6000),
     ("rak4631_wipe", Chip::Nrf52, 0x0002_6000),
     ("heltec_t096_wipe", Chip::Nrf52, 0x0002_6000),
+    ("seeed_t1000e_companion", Chip::Nrf52, 0x0002_7000),
+    ("seeed_t1000e_repeater", Chip::Nrf52, 0x0002_7000),
+    ("seeed_t1000e_maint", Chip::Nrf52, 0x0002_7000),
+    ("seeed_t1000e_wipe", Chip::Nrf52, 0x0002_7000),
+    ("bringup_t1000e", Chip::Nrf52, 0x0002_7000),
     ("bringup", Chip::Nrf52, 0x0002_7000),
     // Dev only, never shipped: the on-target P-256 self-test (Heltec T1 layout).
     ("p256_selftest", Chip::Nrf52, 0x0002_6000),

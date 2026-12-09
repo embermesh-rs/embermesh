@@ -222,7 +222,7 @@ impl core::fmt::Debug for Early {
 /// Steps 1 to 4 of the boot: the MPU guard, the HAL, the reset reason, the board (rails and LEDs
 /// parked), the logger. Call from `main` before the executor starts.
 pub fn early_init<B: BoardDef>(kind: RoleKind) -> Early {
-    // The radio driver is chosen by feature `lr2021`, the wiring by the board: an image must have
+    // The radio driver is chosen by feature `lr2021` or `lr1110`, the wiring by the board: an image must have
     // both or neither, or it would panic in `radio::build_chip` at boot (or drive an LR2021 with
     // the SX126x driver). Checked when this function is instantiated for a board, so `cargo
     // build` of a mismatched image fails; `cargo check` and clippy do not instantiate it, so a
@@ -231,6 +231,10 @@ pub fn early_init<B: BoardDef>(kind: RoleKind) -> Early {
         assert!(
             B::SPEC.lr2021.is_some() == cfg!(feature = "lr2021"),
             "the board's LR2021 wiring (`BoardSpec::lr2021`) and feature `lr2021` must match"
+        );
+        assert!(
+            B::SPEC.lr1110.is_some() == cfg!(feature = "lr1110"),
+            "the board's LR1110 wiring (`BoardSpec::lr1110`) and feature `lr1110` must match"
         );
     }
     mpu_guard::install();

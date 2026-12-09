@@ -57,6 +57,8 @@ pub enum LoraChipKind {
     Sx1268,
     /// Semtech LR2021 (separate driver).
     Lr2021,
+    /// Semtech LR1110 (separate driver).
+    Lr1110,
 }
 
 bitflags! {

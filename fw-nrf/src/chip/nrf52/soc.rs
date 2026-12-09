@@ -77,15 +77,20 @@ pub fn arm_boot_request(r: BootRequest) {
     pac::POWER.gpregret().write_value(Gpregret(magic));
 }
 
-/// Enters System OFF; only a reset or the `wake` pin going low gets out (the chip then resets).
+/// Enters System OFF; only a reset or the `wake` pin going active (low, or high with `WakePin::active_high`) gets out (the chip then resets).
 pub fn system_off(wake: Option<WakePin>) -> ! {
     if let Some(w) = wake {
         let port = if w.port == 0 { pac::P0 } else { pac::P1 };
         port.pin_cnf(usize::from(w.pin)).write(|c| {
             c.set_dir(Dir::Input);
             c.set_input(Input::Connect);
-            c.set_pull(Pull::Pullup);
-            c.set_sense(Sense::Low);
+            if w.active_high {
+                c.set_pull(Pull::Disabled);
+                c.set_sense(Sense::High);
+            } else {
+                c.set_pull(Pull::Pullup);
+                c.set_sense(Sense::Low);
+            }
         });
         // A latch left by an earlier press (the PORT event used it) must not count as a wake.
         port.latch().write(|l| l.0 = 1 << w.pin);

@@ -22,6 +22,7 @@ pub mod cad;
 mod chip;
 #[cfg(feature = "dmg-test")]
 mod dmg_test;
+pub mod lr1110;
 pub mod lr2021;
 pub mod noise_floor;
 pub mod port;

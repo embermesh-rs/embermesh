@@ -307,6 +307,46 @@ test = false
 bench = false
 required-features = ["nrf52840"]
 
+# The Seeed T1000-E (nRF52840, LR1110, AG3335 GNSS; dev and test only). cargo xtask builds the
+# companion and the repeater with `lr1110` and `gps`.
+[[bin]]
+name = "seeed_t1000e_companion"
+path = "src/bin/seeed_t1000e_companion.rs"
+test = false
+bench = false
+required-features = ["nrf52840", "lr1110", "gps"]
+
+[[bin]]
+name = "seeed_t1000e_repeater"
+path = "src/bin/seeed_t1000e_repeater.rs"
+test = false
+bench = false
+required-features = ["nrf52840", "lr1110", "gps"]
+
+# Dev only, not shipped: T1000-E bring-up (LR1110 probe, battery, GPS bytes, button). Never transmits.
+[[bin]]
+name = "bringup_t1000e"
+path = "src/bin/bringup_t1000e.rs"
+test = false
+bench = false
+required-features = ["nrf52840", "lr1110", "gps"]
+
+# Tool image, not a node: the backup and restore server for the Seeed T1000-E (no external flash).
+[[bin]]
+name = "seeed_t1000e_maint"
+path = "src/bin/seeed_t1000e_maint.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+# Tool image, not a node: the wipe image for the Seeed T1000-E (no external flash).
+[[bin]]
+name = "seeed_t1000e_wipe"
+path = "src/bin/seeed_t1000e_wipe.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
 # Tool image, not a node: the backup and restore server for the Heltec Mesh Node T096 (no external flash).
 [[bin]]
 name = "heltec_t096_maint"
@@ -514,6 +554,9 @@ nrf54l15 = [
 # tasks cannot be generic, so the radio driver type (`chip::radio::BoardChip`) is chosen here, as
 # `epd` chooses the display. The board must declare `BoardSpec::lr2021`. nRF54L15 only for now.
 lr2021 = []
+# The radio is a Semtech LR1110 instead of an SX126x (the Seeed T1000-E). The board must declare
+# `BoardSpec::lr1110`. nRF52840 only.
+lr1110 = []
 # nrf54l15 only: the companion also runs its protocol on the UART bridge. On in dev/HIL
 # images, off in release images (ZephCore parity: BLE only).
 uart-companion = []

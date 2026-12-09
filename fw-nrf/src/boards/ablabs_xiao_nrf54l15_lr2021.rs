@@ -79,7 +79,11 @@ pub static SPEC: BoardSpec = BoardSpec {
     hb_led: true,
     battery_full_mv: OCV_GENERIC[0],
     // sw0, P0.00, pull-up, active low.
-    wake_button: Some(WakePin { port: 0, pin: 0 }),
+    wake_button: Some(WakePin {
+        port: 0,
+        pin: 0,
+        active_high: false,
+    }),
     display: None,
     // Ignored on the nRF54L (embassy-nrf always enables the DC-DC); the DTS sets DCDC mode.
     nrf_dcdc_reg1: true,
@@ -119,6 +123,7 @@ pub static SPEC: BoardSpec = BoardSpec {
         },
         rx_boosted: true,
     }),
+    lr1110: None,
 };
 
 // The power cap is the carrier's PA limit: do not raise it without a supply analysis.

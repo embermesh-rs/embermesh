@@ -65,7 +65,11 @@ pub static SPEC: BoardSpec = BoardSpec {
     // No board battery curve: ZephCore's default, `battery_curve_default.ocv_mv[0]`.
     battery_full_mv: OCV_GENERIC[0],
     // sw0, P0.00, pull-up, active low.
-    wake_button: Some(WakePin { port: 0, pin: 0 }),
+    wake_button: Some(WakePin {
+        port: 0,
+        pin: 0,
+        active_high: false,
+    }),
     display: None,
     // Ignored on the nRF54L: embassy-nrf always enables the DC-DC and the chip falls back to the
     // LDO if it finds no inductor.
@@ -100,6 +104,7 @@ pub static SPEC: BoardSpec = BoardSpec {
     // ZephCore's default TX power (no `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` in `board.conf`).
     default_tx_dbm: None,
     lr2021: None,
+    lr1110: None,
 };
 
 impl BoardDef for XiaoNrf54l15 {

@@ -92,6 +92,15 @@ const T096: Layout = Layout {
     implemented: true,
 };
 
+/// The Seeed T1000-E: the XIAO nRF52840's SoftDevice (S140 7.3.0, app base 0x27000) without its
+/// external flash.
+const T1000E: Layout = Layout {
+    board: Board::SeeedT1000e,
+    chip: NRF52840,
+    files: em_backup::layout::T1000E_FILES,
+    implemented: true,
+};
+
 /// The XIAO ESP32-S3 (8 MB flash). The bond store and `/lfs` sit where ZephCore keeps its
 /// settings partition and `/lfs`, so an in-place upgrade keeps `/lfs`.
 pub const XIAO_S3: Layout = Layout {
@@ -122,6 +131,7 @@ pub const fn layout(board: Board) -> &'static Layout {
         Board::Rak3112 => &RAK3112,
         Board::Rak4631 => &RAK4631,
         Board::HeltecT096 => &T096,
+        Board::SeeedT1000e => &T1000E,
     }
 }
 

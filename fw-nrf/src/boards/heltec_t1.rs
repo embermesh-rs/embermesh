@@ -77,7 +77,11 @@ pub static SPEC: BoardSpec = BoardSpec {
     // (user_button, P1.10) as ZephCore's `zephyr_poweroff.c` does: measured on the T1, the
     // Adafruit bootloader reads P1.10 held at reset as a DFU request, so waking with that button
     // lands in BLE OTA instead of the app.
-    wake_button: Some(WakePin { port: 0, pin: 14 }),
+    wake_button: Some(WakePin {
+        port: 0,
+        pin: 14,
+        active_high: false,
+    }),
     // ZephCore's T1 devicetree: ST7735S panel N096-1608TBBIG09-C08, landscape, MADCTL 0x68 (MX |
     // MV | BGR), no inversion, caset 0..159 and raset 24..103 (so offsets 0 and 24). The mono-tft
     // wrapper writes 0xFFFF for a lit pixel; here the colours come from `pure::theme`.
@@ -120,6 +124,7 @@ pub static SPEC: BoardSpec = BoardSpec {
     // ZephCore's default TX power (no `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` in `board.conf`).
     default_tx_dbm: None,
     lr2021: None,
+    lr1110: None,
 };
 
 impl BoardDef for HeltecT1 {
@@ -152,6 +157,7 @@ impl BoardDef for HeltecT1 {
             reset: Some(Output::new(p.P0_26, Level::Low, OutputDrive::Standard)),
             reset_active_low: true,
             reset_raw: Some((0, 26)),
+            wake_pulse: None,
             // No backup supply or standby pin is wired: every standby is a full power-off.
             caps: GpsCaps {
                 standby_keeps_state: false,

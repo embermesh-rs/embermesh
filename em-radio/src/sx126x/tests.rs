@@ -519,6 +519,30 @@ fn probe_unsupported_kind() {
 }
 
 #[test]
+fn probe_unsupported_kind_lr1110() {
+    let f = Fake::sx1262();
+    let mut d = Sx126x::new(
+        Spi(f.clone()),
+        Sx126xPins::<_, _, _, NoPin, NoPin> {
+            busy: Busy(f.clone()),
+            dio1: Dio1(f.clone()),
+            reset: Out(f.clone(), true),
+            rx_en: None,
+            tx_en: None,
+            lna_bypass: None,
+        },
+        NoDelay,
+        LoraChipKind::Lr1110,
+    );
+    assert_eq!(
+        block_on(d.probe()),
+        Err(Error::Unsupported(LoraChipKind::Lr1110))
+    );
+    assert!(f.borrow().log.is_empty());
+    assert!(f.borrow().reset_log.is_empty());
+}
+
+#[test]
 fn busy_stuck_times_out() {
     let f = Fake::sx1262();
     f.borrow_mut().busy_stuck = true;

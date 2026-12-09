@@ -443,7 +443,7 @@ jobs:
       # RAK3112 images are for development and test until soaked, and RAK4631 images until the
       # board is tested on hardware (`release: false` in xtask/src/table.rs), and the `repeater_bridge_*` images stay unpublished (BRIDGE_RELEASED
       # there). They are not in the collect script's list; this refuses one that slips in.
-      - name: No RAK3112, RAK4631 or bridge images in the release
+      - name: No RAK3112, RAK4631, T1000-E or bridge images in the release
         run: |
           set -euo pipefail
           if find dist -name 'rak3112_*' | grep -q . || grep -q 'rak3112_' dist/SHA256SUMS; then
@@ -452,6 +452,10 @@ jobs:
           fi
           if find dist -name 'rak4631_*' | grep -q . || grep -q 'rak4631_' dist/SHA256SUMS; then
             echo "::error::RAK4631 images are untested on hardware and must not be published"
+            exit 1
+          fi
+          if find dist -name 'seeed_t1000e_*' | grep -q . || grep -q 'seeed_t1000e_' dist/SHA256SUMS; then
+            echo "::error::Seeed T1000-E images are untested on hardware and must not be published"
             exit 1
           fi
           if find dist -name '*_bridge_*' | grep -q . || grep -q '_bridge_' dist/SHA256SUMS; then

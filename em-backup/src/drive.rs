@@ -95,19 +95,26 @@ pub fn parse_boot_info(text: &str) -> Result<BootInfo> {
 /// `heltec-t1` and `heltec-t096` share the family word `heltec` (no T096 bootloader has been seen,
 /// so a plain Heltec id is accepted for both), but an id that names one of them is refused for
 /// the other ([`sibling_words`]).
-const NRF52_BOARDS: [&str; 6] = [
+///
+/// `xiao-nrf52840` and `seeed-t1000e` share the app base 0x27000 and the family word `seeed`: the
+/// Seeed-shipped T1000-E bootloader reads Model `Seeed T1000-E for Meshtastic`, Board-ID
+/// `nRF52840-T1000-E-v1`. So the T1000-E's own word is `t1000`, and each of the two refuses an id
+/// that names the other ([`sibling_words`]).
+const NRF52_BOARDS: [&str; 7] = [
     "xiao-nrf52840",
     "heltec-t1",
     "rak3401-1w",
     "rak4631",
     "lilygo-techo",
     "heltec-t096",
+    "seeed-t1000e",
 ];
 
 /// The words that put a Model or Board-ID in a board's family.
 fn family_words(board: &str) -> &'static [&'static str] {
     match board {
         "xiao-nrf52840" => &["xiao", "seeed"],
+        "seeed-t1000e" => &["t1000"],
         "heltec-t1" => &["heltec", "mesh-node-t1"],
         "heltec-t096" => &["heltec", "t096"],
         "rak3401-1w" | "rak4631" => &["rak"],
@@ -132,6 +139,8 @@ fn sibling_words(board: &str) -> Option<(&'static [&'static str], &'static str)>
             "heltec-t1",
         )),
         "heltec-t1" => Some((&["t096"], "heltec-t096")),
+        "seeed-t1000e" => Some((&["xiao"], "xiao-nrf52840")),
+        "xiao-nrf52840" => Some((&["t1000"], "seeed-t1000e")),
         _ => None,
     }
 }
@@ -461,7 +470,13 @@ mod tests {
             "Heltec_T1_nRF52840",
             "Heltec nRF52840",
         ] {
-            for other in ["xiao-nrf52840", "rak3401-1w", "rak4631", "lilygo-techo"] {
+            for other in [
+                "xiao-nrf52840",
+                "rak3401-1w",
+                "rak4631",
+                "lilygo-techo",
+                "seeed-t1000e",
+            ] {
                 let e = check_boot_info(&info("", id), other).unwrap_err();
                 assert_eq!(e.kind(), ErrorKind::OtherBoard, "{id} as {other}");
             }
@@ -479,12 +494,81 @@ mod tests {
     }
 
     #[test]
+    fn the_xiao_and_the_t1000e_refuse_each_others_bootloader() {
+        let info = |model: &str, id: &str| BootInfo {
+            version: "UF2 Bootloader 0.6.1".into(),
+            model: model.into(),
+            board_id: id.into(),
+            softdevice: None,
+        };
+        // What the Seeed-shipped T1000-E bootloader reports (it also says `Seeed`, which is the
+        // XIAO's family word, at the same app base 0x27000).
+        let t1000e = info("Seeed T1000-E for Meshtastic", "nRF52840-T1000-E-v1");
+        assert!(check_boot_info(&t1000e, "seeed-t1000e").unwrap());
+        let e = check_boot_info(&t1000e, "xiao-nrf52840").unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::OtherBoard);
+        assert!(e.to_string().contains("seeed-t1000e"), "{e}");
+        // Either line alone is enough.
+        for one in [
+            info("Seeed T1000-E for Meshtastic", ""),
+            info("", "nRF52840-T1000-E-v1"),
+            info("", "T1000-E"),
+        ] {
+            assert!(check_boot_info(&one, "seeed-t1000e").unwrap(), "{one:?}");
+            let e = check_boot_info(&one, "xiao-nrf52840").unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::OtherBoard, "{one:?}");
+        }
+        // The XIAO's ids are refused for the T1000-E, `Seeed` and all.
+        for xiao in [
+            info("Seeed XIAO nRF52840 Sense", "Seeed_XIAO_nRF52840_Sense"),
+            info("Seeed XIAO nRF52840", ""),
+            info("", "Seeed_XIAO_nRF52840"),
+        ] {
+            assert!(check_boot_info(&xiao, "xiao-nrf52840").unwrap(), "{xiao:?}");
+            let e = check_boot_info(&xiao, "seeed-t1000e").unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::OtherBoard, "{xiao:?}");
+            assert!(e.to_string().contains("xiao-nrf52840"), "{e}");
+        }
+        // An id that names both is nobody's.
+        let both = info("Seeed XIAO nRF52840", "T1000-E");
+        for b in ["xiao-nrf52840", "seeed-t1000e"] {
+            let e = check_boot_info(&both, b).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::OtherBoard, "{b}");
+        }
+        // Every other family refuses a T1000-E id, and the T1000-E refuses theirs.
+        for other in [
+            "heltec-t1",
+            "heltec-t096",
+            "rak3401-1w",
+            "rak4631",
+            "lilygo-techo",
+        ] {
+            let e = check_boot_info(&t1000e, other).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::OtherBoard, "{other}");
+        }
+        let rak = info("WisBlock RAK4631", "WisBlock-RAK4631-Board");
+        assert_eq!(
+            check_boot_info(&rak, "seeed-t1000e").unwrap_err().kind(),
+            ErrorKind::OtherBoard
+        );
+        // `t1000` is matched at the start of a word only, and an unknown id is not recognised.
+        assert!(!check_boot_info(&info("xt1000", "Tracker"), "seeed-t1000e").unwrap());
+        // The same app window as the XIAO's.
+        assert_eq!(
+            app_area("seeed-t1000e").unwrap(),
+            app_area("xiao-nrf52840").unwrap()
+        );
+        assert_eq!(app_area("seeed-t1000e").unwrap().0, 0x27000);
+    }
+
+    #[test]
     fn other_families_are_refused_for_every_board() {
         let ids = [
             ("xiao-nrf52840", "Seeed_XIAO_nRF52840_Sense"),
             ("heltec-t1", "mesh-node-t1"),
             ("rak3401-1w", "RAK4631-R"),
             ("lilygo-techo", "LilyGo-T-Echo-v1"),
+            ("seeed-t1000e", "nRF52840-T1000-E-v1"),
         ];
         for (own, id) in ids {
             let info = BootInfo {
@@ -588,6 +672,7 @@ mod tests {
             "rak4631",
             "lilygo-techo",
             "heltec-t096",
+            "seeed-t1000e",
         ] {
             assert_eq!(bond_from_current_uf2(b, &cur).unwrap(), bond);
         }
