@@ -70,7 +70,11 @@ pub static SPEC: BoardSpec = BoardSpec {
     // No board battery curve: ZephCore's default, `battery_curve_default.ocv_mv[0]`.
     battery_full_mv: OCV_GENERIC[0],
     // sw0 = user_button, P0.02, pull-up, active low.
-    wake_button: Some(WakePin { port: 0, pin: 2 }),
+    wake_button: Some(WakePin {
+        port: 0,
+        pin: 2,
+        active_high: false,
+    }),
     display: None,
     // `&reg1 { regulator-initial-mode = <NRF5X_REG_MODE_DCDC>; }` (xiao_nrf52840_nrf52840.dts).
     nrf_dcdc_reg1: true,
@@ -84,6 +88,7 @@ pub static SPEC: BoardSpec = BoardSpec {
     // ZephCore's default TX power (no `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` in `board.conf`).
     default_tx_dbm: None,
     lr2021: None,
+    lr1110: None,
 };
 
 impl BoardDef for XiaoNrf52840 {

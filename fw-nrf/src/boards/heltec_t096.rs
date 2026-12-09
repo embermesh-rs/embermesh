@@ -118,7 +118,11 @@ pub static SPEC: BoardSpec = BoardSpec {
     // sw0 = user_button, P1.10 (pull-up, active low), as ZephCore. The only button. On the T1
     // the Adafruit bootloader reads P1.10 held at reset as a DFU request; if the T096's does too,
     // waking with it lands in BLE OTA (see docs/flashing.md).
-    wake_button: Some(WakePin { port: 1, pin: 10 }),
+    wake_button: Some(WakePin {
+        port: 1,
+        pin: 10,
+        active_high: false,
+    }),
     // ZephCore's T096 devicetree: ST7735S 160x80, MADCTL 0xA8 (MY | MV | BGR), no inversion,
     // caset 0..159 and raset 24..103 (offsets 0 and 24, as the T1).
     display: Some(DisplaySpec {
@@ -167,6 +171,7 @@ pub static SPEC: BoardSpec = BoardSpec {
     default_tx_dbm: Some(DEFAULT_TX_DBM),
     // An SX1262 board.
     lr2021: None,
+    lr1110: None,
 };
 
 // A cap above ZephCore's would overdrive the FEM, and a default above 9 dBm would start a fresh
@@ -219,6 +224,7 @@ impl BoardDef for HeltecT096 {
             reset: Some(Output::new(p.P1_14, Level::Low, OutputDrive::Standard)),
             reset_active_low: true,
             reset_raw: Some((1, 14)),
+            wake_pulse: None,
             // No backup supply or standby pin is wired: every standby is a full power-off.
             caps: GpsCaps {
                 standby_keeps_state: false,

@@ -34,13 +34,16 @@ use crate::pure::blink::{
 };
 use crate::pure::reset::REASON_LEN;
 
-/// A GPIO that wakes the chip from System OFF: pulled up, wakes when low.
+/// A GPIO that wakes the chip from System OFF: by default pulled up, waking when low.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WakePin {
     /// GPIO port: 0 or 1 on the nRF52840 (0 to 2 on the nRF54L15).
     pub port: u8,
     /// Pin within the port.
     pub pin: u8,
+    /// `false`: pulled up, active (pressed) and waking when low. `true`: no pull (the board has
+    /// its own), active and waking when high.
+    pub active_high: bool,
 }
 
 /// Crystal load capacitances to program at boot (nRF54L only: the nRF52 boards have `None`).
@@ -178,6 +181,10 @@ pub struct BoardSpec {
     /// RX boost), on a board whose radio is an LR2021; `None` on an SX126x board. An image built
     /// with feature `lr2021` needs it.
     pub lr2021: Option<em_radio::lr2021::Lr2021Config>,
+    /// The LR1110 wiring beyond [`LoraHwCaps`] (the RF-switch DIOs, RX boost, PA setting), on a
+    /// board whose radio is an LR1110; `None` elsewhere. An image built with feature `lr1110`
+    /// needs it.
+    pub lr1110: Option<em_radio::lr1110::Lr1110Config>,
 }
 
 /// The LoRa radio's SPI bus and pins, type-erased so the radio task is one concrete type for
@@ -199,7 +206,7 @@ pub struct LoraPins {
     /// BUSY.
     pub busy: Peri<'static, AnyPin>,
     /// The radio's IRQ line, pulled down: DIO1 on an SX126x, the DIO named by
-    /// [`BoardSpec::lr2021`] (`irq_dio`) on an LR2021.
+    /// [`BoardSpec::lr2021`] (`irq_dio`) on an LR2021, DIO9 on an LR1110.
     pub dio1: Peri<'static, AnyPin>,
     /// RF switch RX enable, if the board has one.
     pub rx_en: Option<Peri<'static, AnyPin>>,

@@ -88,7 +88,11 @@ pub static SPEC: BoardSpec = BoardSpec {
     battery_full_mv: OCV_GENERIC[0],
     // The touch pad, P0.11 (pull-up, active low), not sw0 (P1.10): the Adafruit bootloader reads
     // P1.10 held at reset as a DFU request, as on the T1.
-    wake_button: Some(WakePin { port: 0, pin: 11 }),
+    wake_button: Some(WakePin {
+        port: 0,
+        pin: 11,
+        active_high: false,
+    }),
     // SSD1681 1.54", 200x200, `rotation = <180>`. The ST7735 `panel` is unused by the e-paper
     // driver (no window offsets or MADCTL). The front light goes off after the display
     // auto-off time (ZephCore's UI default).
@@ -129,6 +133,7 @@ pub static SPEC: BoardSpec = BoardSpec {
     // ZephCore's default TX power (no `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` in `board.conf`).
     default_tx_dbm: None,
     lr2021: None,
+    lr1110: None,
 };
 
 impl BoardDef for LilygoTecho {
@@ -166,6 +171,7 @@ impl BoardDef for LilygoTecho {
             reset: None,
             reset_active_low: false,
             reset_raw: None,
+            wake_pulse: None,
             // No standby command is sent: every standby is a full power-off.
             caps: GpsCaps {
                 standby_keeps_state: false,

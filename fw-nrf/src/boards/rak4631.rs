@@ -95,7 +95,11 @@ pub static SPEC: BoardSpec = BoardSpec {
     battery_full_mv: OCV_GENERIC[0],
     // `user_button`: P0.09, GPIO_PULL_UP | GPIO_ACTIVE_LOW (`sw0`, the wake-up source). Used only
     // while `UICR.NFCPINS` has the pin as a GPIO (`board::usable_wake_button`).
-    wake_button: Some(WakePin { port: 0, pin: 9 }),
+    wake_button: Some(WakePin {
+        port: 0,
+        pin: 9,
+        active_high: false,
+    }),
     display: None,
     // `&reg1 { regulator-initial-mode = <NRF5X_REG_MODE_DCDC>; }` (rak4630.dtsi).
     nrf_dcdc_reg1: true,
@@ -110,6 +114,7 @@ pub static SPEC: BoardSpec = BoardSpec {
     // ZephCore's default TX power (no `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` in `board.conf`).
     default_tx_dbm: None,
     lr2021: None,
+    lr1110: None,
 };
 
 // The SX1262's own maximum; anything above is refused by the driver anyway.

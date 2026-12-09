@@ -2,13 +2,15 @@
 //! executor and the `RadioPort` the mesh task uses.
 //!
 //! Embassy tasks cannot be generic, so the chip is one concrete [`BoardChip`] per image: an
-//! `Sx126x` (`rx_en` and `lna_bypass`: `Option<Output>`), or an `Lr2021` with feature `lr2021`. The
+//! `Sx126x` (`rx_en` and `lna_bypass`: `Option<Output>`), an `Lr2021` with feature `lr2021`, or an `Lr1110` with feature `lr1110`. The
 //! radio service never touches storage or the RNG.
 
 use em_app::MESH;
+#[cfg(feature = "lr1110")]
+use em_radio::lr1110::{Lr1110, Lr1110Pins};
 #[cfg(feature = "lr2021")]
 use em_radio::lr2021::{Lr2021, Lr2021Pins};
-#[cfg(not(feature = "lr2021"))]
+#[cfg(not(any(feature = "lr2021", feature = "lr1110")))]
 use em_radio::sx126x::{Sx126x, Sx126xPins};
 use em_radio::timing::preamble_len_for_sf;
 use em_radio::{ModemConfig, RadioBufs, RadioPort, RadioService, RadioShared, radio_split};
@@ -24,7 +26,7 @@ use crate::pure::radio_limits::default_tx_power_dbm;
 /// The SX126x as wired on every SX126x board: NSS through the SPI device, RXEN optional, no TXEN
 /// (the TX side of the RF switch follows DIO2), and an optional FEM receive-path select, which
 /// shares the TXEN pin type (the Heltec T096's CTX line).
-#[cfg(not(feature = "lr2021"))]
+#[cfg(not(any(feature = "lr2021", feature = "lr1110")))]
 pub type BoardChip = Sx126x<
     ExclusiveSpi,
     Input<'static>,
@@ -39,6 +41,11 @@ pub type BoardChip = Sx126x<
 /// switch, if any, is on the chip's own DIOs.
 #[cfg(feature = "lr2021")]
 pub type BoardChip = Lr2021<ExclusiveSpi, Input<'static>, Input<'static>, Output<'static>, Delay>;
+
+/// The LR1110: NSS through the SPI device, BUSY and the IRQ line (DIO9) as inputs, NRESET. The RF
+/// switch is on the chip's own DIOs.
+#[cfg(feature = "lr1110")]
+pub type BoardChip = Lr1110<ExclusiveSpi, Input<'static>, Input<'static>, Output<'static>, Delay>;
 
 /// State shared between the radio service, the port and the control handle. The mesh task's
 /// signals are woken by the radio events.
@@ -95,7 +102,7 @@ fn spi_bus(
 
 /// Builds the SX126x driver from the board's pins without touching the chip. [`build`] wraps
 /// it; a bring-up image can use it to drive the chip without the service.
-#[cfg(not(feature = "lr2021"))]
+#[cfg(not(any(feature = "lr2021", feature = "lr1110")))]
 pub fn build_chip(pins: LoraPins, spec: &'static BoardSpec) -> BoardChip {
     let chip_pins = Sx126xPins {
         busy: Input::new(pins.busy, Pull::None),
@@ -132,6 +139,30 @@ pub fn build_chip(pins: LoraPins, spec: &'static BoardSpec) -> BoardChip {
         reset: Output::new(pins.reset, Level::High, OutputDrive::Standard),
     };
     Lr2021::new(
+        spi_bus(pins.spi, pins.sck, pins.miso, pins.mosi, pins.nss),
+        chip_pins,
+        Delay,
+        board,
+    )
+}
+
+/// Builds the LR1110 driver from the board's pins without touching the chip. [`build`] wraps
+/// it; a bring-up image can use it to drive the chip without the service.
+///
+/// # Panics
+///
+/// If the board declares no LR1110 wiring (`BoardSpec::lr1110` is `None`): a board of another
+/// radio built with feature `lr1110`, which is a build mistake.
+#[cfg(feature = "lr1110")]
+pub fn build_chip(pins: LoraPins, spec: &'static BoardSpec) -> BoardChip {
+    let board = spec.lr1110.expect("board declares no LR1110 wiring");
+    // The LR1110 switches RF from its own DIOs: a board's `rx_en` is `None` and is not used.
+    let chip_pins = Lr1110Pins {
+        busy: Input::new(pins.busy, Pull::None),
+        irq: Input::new(pins.dio1, Pull::Down),
+        reset: Output::new(pins.reset, Level::High, OutputDrive::Standard),
+    };
+    Lr1110::new(
         spi_bus(pins.spi, pins.sck, pins.miso, pins.mosi, pins.nss),
         chip_pins,
         Delay,
