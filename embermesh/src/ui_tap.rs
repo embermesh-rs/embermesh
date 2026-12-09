@@ -427,6 +427,216 @@ pub enum UiSettingReply {
     Unsupported,
 }
 
+/// A setting the on-screen Settings pages read and change through [`UiRole::ui_pref_get`] and
+/// [`UiRole::ui_pref_set`]. Each names the CLI command (or the app command, for the few with no
+/// CLI) that changes it; the role runs exactly that, so the checks and the saving are the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UiPref {
+    /// `set name`.
+    Name,
+    /// `set v.batteryalert`: 0 off, -1 the board default, else mV.
+    BatteryAlert,
+    /// `set radio` ([`UiPrefVal::Radio`]).
+    Radio,
+    /// `set tx`.
+    TxPower,
+    /// `set af` (whole numbers on the screen).
+    AirtimeFactor,
+    /// `set path.hash.mode`.
+    PathHashMode,
+    /// `set multi.acks`.
+    MultiAcks,
+    /// `set radio.rxgain`.
+    RxGainBoost,
+    /// `set radio.fem.rxgain`.
+    FemRxGain,
+    /// `set rxduty` (after a restart).
+    RxDutyCycle,
+    /// `set cad.auto`.
+    CadAuto,
+    /// `set cad.offset`.
+    CadOffset,
+    /// `set probe.interval`.
+    CadProbeInterval,
+    /// `set cad.busycap`.
+    CadBusyCap,
+    /// `set repeat` (off-grid client repeat).
+    ClientRepeat,
+    /// Bluetooth on or off (`ble_off` in the prefs; no CLI), after a restart.
+    Bluetooth,
+    /// `set ble.name`, after a restart.
+    BleName,
+    /// The app's `SET_DEVICE_PIN`, after a restart.
+    BlePin,
+    /// The app's manual-add switch (`SET_OTHER_PARAMS`).
+    ManualAdd,
+    /// The app's auto-add type bits (`SET_AUTOADD_CONFIG`, without the overwrite bit).
+    AutoAddTypes,
+    /// The app's overwrite-oldest bit (`SET_AUTOADD_CONFIG`).
+    OverwriteOldest,
+    /// The app's auto-add hop limit (`SET_AUTOADD_CONFIG`), 0 = any.
+    AutoAddMaxHops,
+    /// The find-me allow list ([`UiRole::ui_pref_list`]: `set find.allow` / `set find.deny`).
+    FindAllow,
+    /// `set v.contact`.
+    ContactNotices,
+    /// `set flood.retry`.
+    FloodRetries,
+    /// `set flood.retry.wait` (0 = auto).
+    FloodRetryWait,
+    /// The default flood scope's name, read-only (the app's `SET_DEFAULT_FLOOD_SCOPE`).
+    DefaultFloodScope,
+    /// `dmg on|off` and `set dmg.all`: 0 off, 1 on, 2 all.
+    DataMessages,
+    /// `set meshtimesync`.
+    MeshTimeSync,
+    /// `set tz.offset`, in minutes on this side.
+    TimeZone,
+    /// `set advert.loc`: 0 none, 1 share, 2 prefs.
+    AdvertLocation,
+    /// `set lat` (decimal text).
+    FixedLat,
+    /// `set lon` (decimal text).
+    FixedLon,
+    /// `gps setloc` (action; refused without a fix).
+    SetLocationFromGps,
+    /// The app's telemetry base mode (`SET_OTHER_PARAMS`).
+    TelemetryBase,
+    /// The app's telemetry location mode.
+    TelemetryLocation,
+    /// The app's telemetry environment mode.
+    TelemetryEnvironment,
+    /// `gps on` / `gps off`.
+    Gps,
+    /// `set gps duty`.
+    GpsInterval,
+    /// `gps firstfix`.
+    GpsFirstFix,
+    /// `set gps standby`.
+    GpsStandby,
+    /// Screen timeout, s (`scr_off` in the prefs; no CLI).
+    ScreenTimeout,
+    /// Backlight, % (`bright` in the prefs; no CLI).
+    Brightness,
+    /// Wake the screen on a message (`wake` in the prefs; no CLI).
+    WakeOnMessage,
+    /// `set contacts.overflow`.
+    ContactOverflow,
+    /// `reboot` (action).
+    Restart,
+    /// `poweroff` (action).
+    PowerOff,
+    /// `erase` (action): the factory reset of the CLI and the app.
+    FactoryReset,
+}
+
+/// Longest text a [`UiPrefVal::Text`] holds, in bytes.
+pub const UI_PREF_TEXT_MAX: usize = 32;
+/// Most entries of a list setting (the find-me allow list).
+pub const UI_PREF_LIST_MAX: usize = 8;
+
+/// A setting's value for the screen. `Debug` never prints a PIN.
+#[derive(Clone, PartialEq, Eq)]
+pub enum UiPrefVal {
+    /// Runs an action.
+    Action,
+    /// On or off.
+    Bool(bool),
+    /// A number, or an enum's value.
+    Int(i32),
+    /// Bits (the auto-add types).
+    Bits(u8),
+    /// Text: untrusted bytes, not necessarily UTF-8 when read.
+    Text(heapless::Vec<u8, UI_PREF_TEXT_MAX>),
+    /// A pairing PIN.
+    Pin(u32),
+    /// A radio preset.
+    Radio {
+        /// Frequency, kHz.
+        freq_khz: u32,
+        /// Bandwidth, Hz.
+        bw_hz: u32,
+        /// Spreading factor.
+        sf: u8,
+        /// Coding rate (5..=8).
+        cr: u8,
+    },
+    /// 8-byte key prefixes.
+    Keys(heapless::Vec<[u8; 8], UI_PREF_LIST_MAX>),
+}
+
+impl core::fmt::Debug for UiPrefVal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            UiPrefVal::Action => f.write_str("Action"),
+            UiPrefVal::Bool(b) => f.debug_tuple("Bool").field(b).finish(),
+            UiPrefVal::Int(v) => f.debug_tuple("Int").field(v).finish(),
+            UiPrefVal::Bits(v) => f.debug_tuple("Bits").field(v).finish(),
+            UiPrefVal::Text(t) => f
+                .debug_tuple("Text")
+                .field(&crate::cli::util::utf8_prefix(t))
+                .finish(),
+            UiPrefVal::Pin(_) => f.write_str("Pin(<redacted>)"),
+            UiPrefVal::Radio {
+                freq_khz,
+                bw_hz,
+                sf,
+                cr,
+            } => write!(f, "Radio({freq_khz} kHz, {bw_hz} Hz, SF{sf}, CR{cr})"),
+            UiPrefVal::Keys(k) => f.debug_tuple("Keys").field(&k.len()).finish(),
+        }
+    }
+}
+
+/// A setting as read by [`UiRole::ui_pref_get`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiPrefRead {
+    /// The saved value.
+    pub value: UiPrefVal,
+    /// The value in effect, when the role knows it differs from `value` (the radio and the TX
+    /// power run what they ran at boot until a restart).
+    pub applied: Option<UiPrefVal>,
+    /// Whether it can be changed on this node now (false: the board lacks it, e.g. a FEM or a
+    /// GPS).
+    pub supported: bool,
+}
+
+/// Longest refusal message of a [`UiPrefReply::Refused`], in bytes.
+pub const UI_PREF_MSG_MAX: usize = 64;
+
+/// What [`UiRole::ui_pref_set`] (or [`UiRole::ui_pref_list`]) did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UiPrefReply {
+    /// Saved and in effect.
+    Saved,
+    /// Saved; in effect after a restart.
+    RestartNeeded,
+    /// The node restarts at its next step (a restart, a factory reset).
+    Restarting,
+    /// The node powers off at its next step.
+    PoweringOff,
+    /// Not done: the node's own words (the CLI's reply, or the rule the value broke).
+    Refused(heapless::String<UI_PREF_MSG_MAX>),
+    /// This role has no such setting.
+    Unsupported,
+}
+
+impl UiPrefReply {
+    /// A refusal with `msg`, cut to [`UI_PREF_MSG_MAX`] bytes at a character boundary.
+    /// Control characters (a CLI reply's line breaks) become spaces.
+    pub fn refused(msg: &str) -> Self {
+        let mut s = heapless::String::new();
+        for c in msg.chars() {
+            let c = if c.is_control() { ' ' } else { c };
+            // Stops at the first character that does not fit: never half a character.
+            if s.push(c).is_err() {
+                break;
+            }
+        }
+        UiPrefReply::Refused(s)
+    }
+}
+
 /// Node facts for the UI's status page, filled by [`UiRole::ui_facts`]. `Debug` hides the PIN.
 #[derive(Clone, Default, PartialEq)]
 pub struct NodeFacts {
@@ -508,6 +718,34 @@ pub trait UiRole {
     fn ui_setting(&mut self, setting: &UiSetting<'_>, sys: &mut Sys<'_>) -> UiSettingReply {
         let _ = (setting, sys);
         UiSettingReply::Unsupported
+    }
+
+    /// Reads one setting for the screen. `None` (the default): the role has no such setting.
+    fn ui_pref_get(&mut self, pref: UiPref, sys: &mut Sys<'_>) -> Option<UiPrefRead> {
+        let _ = (pref, sys);
+        None
+    }
+
+    /// Changes one setting (or runs an action) as its CLI command (or app command) would, after
+    /// checking the value the way that command and the prefs loader do. Saves, a restart or a
+    /// power-off happen at the role's next step. The default refuses with
+    /// [`UiPrefReply::Unsupported`].
+    fn ui_pref_set(&mut self, pref: UiPref, value: &UiPrefVal, sys: &mut Sys<'_>) -> UiPrefReply {
+        let _ = (pref, value, sys);
+        UiPrefReply::Unsupported
+    }
+
+    /// Adds (`add`) or removes the contact with the 8-byte key prefix `key` to or from the list
+    /// setting `pref`. The default refuses with [`UiPrefReply::Unsupported`].
+    fn ui_pref_list(
+        &mut self,
+        pref: UiPref,
+        key: &[u8; 8],
+        add: bool,
+        sys: &mut Sys<'_>,
+    ) -> UiPrefReply {
+        let _ = (pref, key, add, sys);
+        UiPrefReply::Unsupported
     }
 
     /// A counter that moves whenever the contact or channel table may have changed.

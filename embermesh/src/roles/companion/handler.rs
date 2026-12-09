@@ -523,6 +523,12 @@ pub struct CompanionHandler {
     /// `Option<RebootKind>`, so a blank role stays all zero; `reboot` is always a normal one).
     #[cfg(any(test, feature = "ui-tap"))]
     pub(crate) ui_reboot: bool,
+    /// The screen's `poweroff` asked to power off, done at the next step.
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub(crate) ui_power_off: bool,
+    /// The screen's factory reset (`erase`) asked to erase and restart, done at the next step.
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub(crate) ui_factory_reset: bool,
 }
 
 impl fmt::Debug for CompanionHandler {
@@ -630,6 +636,10 @@ impl CompanionHandler {
             ui_save: crate::effects::SaveMask::NONE,
             #[cfg(any(test, feature = "ui-tap"))]
             ui_reboot: false,
+            #[cfg(any(test, feature = "ui-tap"))]
+            ui_power_off: false,
+            #[cfg(any(test, feature = "ui-tap"))]
+            ui_factory_reset: false,
         }
     }
 

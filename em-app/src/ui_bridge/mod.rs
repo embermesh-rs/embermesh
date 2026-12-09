@@ -18,7 +18,9 @@
 //! Settings changes from the screen (name, radio preset, TX power, restart) wait in a single slot
 //! until the next exchange hands them to the role ([`UiRole::ui_setting`], which runs them as its
 //! CLI would); the result comes back to the UI as a [`NodeEvent::Settings`]. The status names the
-//! radio preset when the settings match one of em-ui's presets.
+//! radio preset when the settings match one of em-ui's presets. The generic settings API (every
+//! row of the Settings pages, [`em_ui::model::SettingId`]) is in the `settings` submodule; it
+//! shares that single slot.
 //!
 //! The state lives behind a critical-section mutex (the mesh task and the UI task may run on
 //! different executors, and the radio's interrupt executor must not wait long), so every lock is
@@ -45,6 +47,7 @@ mod convert;
 mod history;
 #[cfg(any(test, feature = "sd"))]
 pub mod sd;
+mod settings;
 
 #[cfg(any(test, feature = "sd"))]
 pub use sd::{SD, SdShared, Snapshot};
@@ -59,6 +62,11 @@ use em_ui::model::{
     PacketInfo, PacketKind, PathInfo, RadioInfo, RadioParams, RadioState, Revisions, SendError,
     SettingsCommand, SettingsError, SettingsLimits, SettingsOutcome, TEXT_MAX, UiNode,
 };
+use em_ui::model::{
+    DisplayPrefs, KeyPrefix, SetError, SettingId, SettingResult, SettingState, SettingValue,
+};
+#[cfg(test)]
+use em_ui::model::{KeyList, Reason, SetOutcome, SettingKind};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embermesh::role::{MeshEvent, Sys};
@@ -197,6 +205,15 @@ struct State {
     limits: Option<SettingsLimits>,
     /// A settings change waiting for the next exchange (one at a time).
     setting: Option<SettingsCommand>,
+    /// Every generic setting as last read from the role, by [`em_ui::model::SettingId`].
+    settings: Vec<settings::Slot>,
+    /// Moves whenever a generic setting (or its pending value) changed.
+    settings_rev: u32,
+    /// A generic settings change waiting for the next exchange (shares the one-at-a-time rule
+    /// with `setting`).
+    pref_job: Option<settings::Job>,
+    /// The result of the last generic change, until the UI takes it.
+    pref_result: Option<em_ui::model::SettingResult>,
 }
 
 fn bump(r: &mut u32) {
@@ -210,6 +227,9 @@ impl State {
         convs.try_reserve_exact(CONVS_CAP).ok()?;
         let mut pkts = Vec::new();
         pkts.try_reserve_exact(PACKET_LOG).ok()?;
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(settings::SETTINGS).ok()?;
+        slots.resize(settings::SETTINGS, settings::Slot::new());
         Some(Self {
             hist,
             convs,
@@ -233,6 +253,10 @@ impl State {
             journal: sd::Journal::try_new()?,
             limits: None,
             setting: None,
+            settings: slots,
+            settings_rev: 0,
+            pref_job: None,
+            pref_result: None,
         })
     }
 
@@ -709,6 +733,8 @@ pub struct UiBridge {
     /// Wakes the storage task.
     #[cfg(any(test, feature = "sd"))]
     sd_wake: Signal<Cs, ()>,
+    /// The brightness preview, % (0: none).
+    preview: core::sync::atomic::AtomicU8,
 }
 
 impl core::fmt::Debug for UiBridge {
@@ -741,6 +767,7 @@ impl UiBridge {
             sd: Mutex::new(RefCell::new(sd::SdSmall::new())),
             #[cfg(any(test, feature = "sd"))]
             sd_wake: Signal::new(),
+            preview: core::sync::atomic::AtomicU8::new(0),
         }
     }
 
@@ -812,10 +839,10 @@ impl UiBridge {
                 }
                 s.last_ms = Some(now);
                 s.rtc_now = rtc;
-                (s.revs, s.events_pushed, s.tables_gen)
+                (s.revs, s.events_pushed, s.tables_gen, s.settings_rev)
             })
         });
-        let Some((revs0, events0, gen0)) = start else {
+        let Some((revs0, events0, gen0, settings0)) = start else {
             // No history: still empty the tap so no text waits in it.
             role.ui_drain(&mut Discard);
             return;
@@ -859,6 +886,7 @@ impl UiBridge {
             });
             ran = true;
         }
+        ran |= self.run_pref_job(role, sys);
         if ran {
             // The packets are queued in the role (and a setting's save or restart waits there);
             // its next step does them.
@@ -895,13 +923,14 @@ impl UiBridge {
                     bump(&mut s.revs.status);
                 }
             });
+            self.refresh_settings(role, sys);
         }
 
         #[cfg(any(test, feature = "sd"))]
         self.sd_exchange(role, now);
 
         let moved = self
-            .with(|s| s.revs != revs0 || s.events_pushed != events0)
+            .with(|s| s.revs != revs0 || s.events_pushed != events0 || s.settings_rev != settings0)
             .unwrap_or(false);
         if moved {
             self.changed.signal(());
@@ -1369,7 +1398,7 @@ impl UiNode for UiHandle {
                 if s.limits.is_none() {
                     return Err(SettingsError::Unavailable);
                 }
-                if s.setting.is_some() {
+                if s.setting.is_some() || s.pref_job.is_some() {
                     return Err(SettingsError::Busy);
                 }
                 s.setting = Some(cmd.clone());
@@ -1380,6 +1409,43 @@ impl UiNode for UiHandle {
             self.0.mesh.raise(MeshEvent::TIMER);
         }
         r
+    }
+
+    fn setting(&self, id: SettingId) -> Option<SettingState> {
+        self.0.with(|s| s.setting_state(id)).flatten()
+    }
+
+    /// Checked against the descriptor at once; then queued for the mesh task.
+    fn setting_set(&mut self, id: SettingId, value: &SettingValue) -> Result<(), SetError> {
+        self.queue_pref(settings::Job::Set(id, value.clone()))
+    }
+
+    fn setting_list_add(&mut self, id: SettingId, key: KeyPrefix) -> Result<(), SetError> {
+        self.queue_pref(settings::Job::List(id, key, true))
+    }
+
+    fn setting_list_remove(&mut self, id: SettingId, key: KeyPrefix) -> Result<(), SetError> {
+        self.queue_pref(settings::Job::List(id, key, false))
+    }
+
+    fn take_setting_result(&mut self) -> Option<SettingResult> {
+        self.0.with(|s| s.pref_result.take()).flatten()
+    }
+
+    fn settings_rev(&self) -> u32 {
+        self.0.with(|s| s.settings_rev).unwrap_or(0)
+    }
+
+    fn restart_pending(&self) -> bool {
+        self.0.with(|s| s.restart_pending()).unwrap_or(false)
+    }
+
+    fn display_prefs(&self) -> DisplayPrefs {
+        self.0.display_prefs()
+    }
+
+    fn preview_brightness(&mut self, pct: Option<u8>) {
+        self.0.set_preview(pct);
     }
 
     fn send_advert(&mut self, kind: AdvertKind) {
@@ -1410,7 +1476,7 @@ mod tests {
 
     use embermesh::testkit::Rig;
     use embermesh::tx_guard::TxGate;
-    use embermesh::ui_tap::TapRing;
+    use embermesh::ui_tap::{TapRing, UiPref, UiPrefRead, UiPrefReply, UiPrefVal};
     use meshcore::chat::{ChannelDetails, ContactInfo};
     use meshcore::identity::Identity;
 
@@ -1442,6 +1508,12 @@ mod tests {
         settings_ran: Vec<String>,
         /// The radio the facts report: (kHz, Hz, sf, cr).
         radio: (u32, u32, u8, u8),
+        /// The generic settings the role reports.
+        prefs: std::collections::HashMap<UiPref, UiPrefRead>,
+        /// What `ui_pref_set` / `ui_pref_list` answer.
+        pref_reply: UiPrefReply,
+        /// The generic changes it was given, as text.
+        prefs_ran: Vec<String>,
     }
 
     impl Fake {
@@ -1471,6 +1543,9 @@ mod tests {
                 setting_reply: UiSettingReply::Saved,
                 settings_ran: Vec::new(),
                 radio: (869_618, 0, 0, 0),
+                prefs: std::collections::HashMap::new(),
+                pref_reply: UiPrefReply::Saved,
+                prefs_ran: Vec::new(),
             }
         }
     }
@@ -1507,6 +1582,30 @@ mod tests {
             for (i, d) in &self.channels {
                 f(*i, d);
             }
+        }
+        fn ui_pref_get(&mut self, p: UiPref, _sys: &mut Sys<'_>) -> Option<UiPrefRead> {
+            self.prefs.get(&p).cloned()
+        }
+        fn ui_pref_set(&mut self, p: UiPref, v: &UiPrefVal, _sys: &mut Sys<'_>) -> UiPrefReply {
+            self.prefs_ran.push(std::format!("{p:?} {v:?}"));
+            if matches!(
+                self.pref_reply,
+                UiPrefReply::Saved | UiPrefReply::RestartNeeded
+            ) && let Some(r) = self.prefs.get_mut(&p)
+            {
+                r.value = v.clone();
+            }
+            self.pref_reply.clone()
+        }
+        fn ui_pref_list(
+            &mut self,
+            p: UiPref,
+            key: &[u8; 8],
+            add: bool,
+            _sys: &mut Sys<'_>,
+        ) -> UiPrefReply {
+            self.prefs_ran.push(std::format!("{p:?} {key:?} {add}"));
+            self.pref_reply.clone()
         }
         fn ui_setting(&mut self, s: &UiSetting<'_>, _sys: &mut Sys<'_>) -> UiSettingReply {
             self.settings_ran.push(std::format!("{s:?}"));
@@ -3338,6 +3437,345 @@ mod tests {
             full.rx_dm(b"b");
             full.x();
             assert_eq!(full.bridge.preload_older(&recs), 0);
+        }
+    }
+
+    // ---- generic settings --------------------------------------------------------------------
+
+    fn read(v: UiPrefVal) -> UiPrefRead {
+        UiPrefRead {
+            value: v,
+            applied: None,
+            supported: true,
+        }
+    }
+
+    /// A bridge whose role offers a few generic settings, read once.
+    fn with_prefs() -> T {
+        let mut t = T::new();
+        t.role.settings_on = true;
+        let p = &mut t.role.prefs;
+        p.insert(
+            UiPref::Name,
+            read(UiPrefVal::Text(
+                heapless::Vec::from_slice(b"Node").expect("fits"),
+            )),
+        );
+        p.insert(UiPref::Brightness, read(UiPrefVal::Int(50)));
+        p.insert(UiPref::ScreenTimeout, read(UiPrefVal::Int(20)));
+        p.insert(UiPref::WakeOnMessage, read(UiPrefVal::Bool(false)));
+        p.insert(
+            UiPref::TxPower,
+            UiPrefRead {
+                applied: Some(UiPrefVal::Int(12)),
+                ..read(UiPrefVal::Int(10))
+            },
+        );
+        p.insert(UiPref::Bluetooth, read(UiPrefVal::Bool(true)));
+        p.insert(UiPref::BlePin, read(UiPrefVal::Pin(0)));
+        p.insert(
+            UiPref::FemRxGain,
+            UiPrefRead {
+                supported: false,
+                ..read(UiPrefVal::Bool(true))
+            },
+        );
+        p.insert(
+            UiPref::FindAllow,
+            read(UiPrefVal::Keys(heapless::Vec::new())),
+        );
+        p.insert(UiPref::Restart, read(UiPrefVal::Action));
+        p.insert(
+            UiPref::DefaultFloodScope,
+            read(UiPrefVal::Text(heapless::Vec::new())),
+        );
+        t.t += STATUS_PERIOD_MS;
+        t.x();
+        t
+    }
+
+    #[test]
+    fn generic_settings_are_read_with_this_nodes_descriptor() {
+        let mut t = T::new();
+        assert_eq!(t.ui.setting(SettingId::Name), None, "nothing offered");
+        assert_eq!(
+            t.ui.setting_set(SettingId::Name, &settings::text("x")),
+            Err(SetError::Unavailable)
+        );
+        assert_eq!(t.ui.display_prefs(), DisplayPrefs::default());
+        assert_eq!(t.bridge.backlight_pct(), 100, "full until read");
+        let rev0 = t.ui.settings_rev();
+        t = with_prefs();
+        assert_ne!(t.ui.settings_rev(), rev0);
+        let name = t.ui.setting(SettingId::Name).expect("offered");
+        assert_eq!(name.value, settings::text("Node"));
+        assert_eq!(name.pending, None);
+        assert_eq!(
+            t.ui.setting(SettingId::Radio),
+            None,
+            "not offered by this role"
+        );
+        // The TX power range is the board's; the power in force is what runs.
+        let tx = t.ui.setting(SettingId::TxPower).expect("tx");
+        let SettingKind::Int(spec) = tx.desc.kind else {
+            panic!("int");
+        };
+        assert_eq!((spec.min, spec.max), (-9, 22));
+        assert_eq!(tx.value, SettingValue::Int(12));
+        assert_eq!(tx.pending, Some(SettingValue::Int(10)));
+        assert!(t.ui.restart_pending());
+        let fem = t.ui.setting(SettingId::FemRxGain).expect("fem");
+        assert!(!fem.desc.supported && !fem.desc.reason.is_empty());
+        assert_eq!(
+            t.ui.setting_set(SettingId::FemRxGain, &SettingValue::Bool(false)),
+            Err(SetError::Unavailable)
+        );
+        assert!(
+            t.ui.setting(SettingId::DefaultFloodScope)
+                .expect("scope")
+                .desc
+                .read_only
+        );
+        // Display prefs and the backlight.
+        let d = t.ui.display_prefs();
+        assert_eq!(
+            (d.screen_off_s, d.brightness_pct, d.wake_on_message),
+            (20, 50, false)
+        );
+        assert_eq!(t.bridge.backlight_pct(), 50);
+        t.ui.preview_brightness(Some(80));
+        assert_eq!(t.bridge.backlight_pct(), 80, "the preview wins");
+        t.ui.preview_brightness(Some(3));
+        assert_eq!(t.bridge.backlight_pct(), 10, "never below the floor");
+        t.ui.preview_brightness(None);
+        assert_eq!(t.bridge.backlight_pct(), 50, "back to the saved value");
+        // Nothing moves without a change.
+        let rev = t.ui.settings_rev();
+        t.t += STATUS_PERIOD_MS;
+        t.x();
+        assert_eq!(t.ui.settings_rev(), rev);
+        // A value changed elsewhere (the phone app, the CLI) shows at the next refresh.
+        t.role
+            .prefs
+            .insert(UiPref::Brightness, read(UiPrefVal::Int(90)));
+        t.t += STATUS_PERIOD_MS;
+        t.x();
+        assert_ne!(t.ui.settings_rev(), rev);
+        assert_eq!(t.bridge.backlight_pct(), 90);
+        // The PIN never shows in debug output.
+        let pin = t.ui.setting(SettingId::BlePin).expect("pin");
+        let shown = std::format!("{pin:?}");
+        assert!(shown.contains("redacted"), "{shown}");
+    }
+
+    #[test]
+    fn a_refusal_never_carries_control_bytes_to_the_screen() {
+        let raw: heapless::String<64> =
+            heapless::String::try_from("Error:\r\nline\x1b[2J").expect("fits");
+        assert_eq!(
+            settings::outcome(&UiPrefReply::Refused(raw)),
+            Err(SetError::Refused(Reason::from_str_lossy(
+                "Error:  line [2J"
+            )))
+        );
+    }
+
+    #[test]
+    fn a_generic_change_is_checked_queued_run_once_and_reported() {
+        let mut t = with_prefs();
+        // Checked at once against the descriptor: nothing queued.
+        assert!(matches!(
+            t.ui.setting_set(SettingId::Brightness, &SettingValue::Int(5)),
+            Err(SetError::Invalid(_))
+        ));
+        assert!(matches!(
+            t.ui.setting_check(SettingId::ScreenTimeout, &SettingValue::Int(301)),
+            Err(SetError::Invalid(_))
+        ));
+        assert_eq!(
+            t.ui.setting_check(SettingId::ScreenTimeout, &SettingValue::Int(300)),
+            Ok(())
+        );
+        assert_eq!(
+            t.ui.setting_set(SettingId::Brightness, &SettingValue::Int(70)),
+            Ok(())
+        );
+        assert_eq!(
+            t.ui.setting_set(SettingId::ScreenTimeout, &SettingValue::Int(30)),
+            Err(SetError::Busy),
+            "one at a time"
+        );
+        assert_eq!(
+            t.ui.settings_command(&SettingsCommand::Restart),
+            Err(SettingsError::Busy),
+            "shared with the older commands"
+        );
+        assert!(t.role.prefs_ran.is_empty(), "nothing runs on the UI's side");
+        assert_eq!(t.ui.take_setting_result(), None, "not yet");
+        t.x();
+        assert_eq!(t.role.prefs_ran, ["Brightness Int(70)"]);
+        assert_eq!(
+            t.ui.take_setting_result(),
+            Some(SettingResult {
+                id: SettingId::Brightness,
+                result: Ok(SetOutcome::Applied)
+            })
+        );
+        assert_eq!(t.ui.take_setting_result(), None, "once");
+        // Read again at once.
+        assert_eq!(
+            t.ui.setting(SettingId::Brightness).map(|s| s.value),
+            Some(SettingValue::Int(70))
+        );
+        assert_eq!(t.bridge.backlight_pct(), 70);
+        t.x();
+        assert_eq!(t.role.prefs_ran.len(), 1, "not run again");
+        // A legacy command now goes through, and a generic one waits behind it.
+        assert_eq!(t.ui.settings_command(&SettingsCommand::Restart), Ok(()));
+        assert_eq!(
+            t.ui.setting_set(SettingId::Brightness, &SettingValue::Int(40)),
+            Err(SetError::Busy)
+        );
+        t.x();
+        let _ = t.events();
+        // Each reply maps to the UI's result; a refusal keeps the node's words.
+        for (reply, want) in [
+            (UiPrefReply::RestartNeeded, Ok(SetOutcome::RestartPending)),
+            (UiPrefReply::Restarting, Ok(SetOutcome::Restarting)),
+            (UiPrefReply::PoweringOff, Ok(SetOutcome::PoweringOff)),
+            (
+                UiPrefReply::refused("Error: af must be 0-9"),
+                Err(SetError::Refused(Reason::from_str_lossy(
+                    "Error: af must be 0-9",
+                ))),
+            ),
+            (UiPrefReply::Unsupported, Err(SetError::Unavailable)),
+        ] {
+            t.role.pref_reply = reply;
+            assert_eq!(
+                t.ui.setting_set(SettingId::Restart, &SettingValue::Action),
+                Ok(())
+            );
+            t.x();
+            assert_eq!(
+                t.ui.take_setting_result(),
+                Some(SettingResult {
+                    id: SettingId::Restart,
+                    result: want
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn restart_settings_show_the_boot_value_and_the_pending_one() {
+        let mut t = with_prefs();
+        let bt = t.ui.setting(SettingId::Bluetooth).expect("bt");
+        assert_eq!((bt.value, bt.pending), (SettingValue::Bool(true), None));
+        t.role.pref_reply = UiPrefReply::RestartNeeded;
+        assert_eq!(
+            t.ui.setting_set(SettingId::Bluetooth, &SettingValue::Bool(false)),
+            Ok(())
+        );
+        t.x();
+        assert_eq!(
+            t.ui.take_setting_result().map(|r| r.result),
+            Some(Ok(SetOutcome::RestartPending))
+        );
+        let bt = t.ui.setting(SettingId::Bluetooth).expect("bt");
+        assert_eq!(
+            bt.value,
+            SettingValue::Bool(true),
+            "still on until the restart"
+        );
+        assert_eq!(bt.pending, Some(SettingValue::Bool(false)));
+        assert!(t.ui.restart_pending());
+        // Set back: nothing pending for it any more (the TX power still is).
+        assert_eq!(
+            t.ui.setting_set(SettingId::Bluetooth, &SettingValue::Bool(true)),
+            Ok(())
+        );
+        t.x();
+        assert_eq!(
+            t.ui.setting(SettingId::Bluetooth).expect("bt").pending,
+            None
+        );
+        t.role.prefs.get_mut(&UiPref::TxPower).expect("tx").applied = None;
+        t.t += STATUS_PERIOD_MS;
+        t.x();
+        assert!(!t.ui.restart_pending());
+    }
+
+    #[test]
+    fn lists_change_one_entry_at_a_time_and_stop_when_full() {
+        let mut t = with_prefs();
+        assert_eq!(
+            t.ui.setting_set(SettingId::FindAllow, &SettingValue::List(KeyList::new())),
+            Err(SetError::Unavailable),
+            "a list is not set whole"
+        );
+        assert_eq!(t.ui.setting_list_add(SettingId::FindAllow, [7; 8]), Ok(()));
+        t.x();
+        assert_eq!(
+            t.role.prefs_ran,
+            ["FindAllow [7, 7, 7, 7, 7, 7, 7, 7] true"]
+        );
+        assert_eq!(
+            t.ui.take_setting_result().map(|r| r.result),
+            Some(Ok(SetOutcome::Applied))
+        );
+        assert_eq!(
+            t.ui.setting_list_remove(SettingId::FindAllow, [7; 8]),
+            Ok(())
+        );
+        t.x();
+        assert!(t.role.prefs_ran[1].ends_with("false"));
+        let _ = t.ui.take_setting_result();
+        // Not a list.
+        assert_eq!(
+            t.ui.setting_list_add(SettingId::Name, [1; 8]),
+            Err(SetError::Unavailable)
+        );
+        // Full: refused at once.
+        let full: heapless::Vec<[u8; 8], 8> = (0..8u8).map(|i| [i; 8]).collect();
+        t.role
+            .prefs
+            .insert(UiPref::FindAllow, read(UiPrefVal::Keys(full)));
+        t.t += STATUS_PERIOD_MS;
+        t.x();
+        assert!(matches!(
+            t.ui.setting_list_add(SettingId::FindAllow, [9; 8]),
+            Err(SetError::Invalid(_))
+        ));
+        assert_eq!(
+            t.ui.setting_list_remove(SettingId::FindAllow, [1; 8]),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn every_setting_maps_to_its_own_role_setting_and_back() {
+        let mut seen = std::collections::HashSet::new();
+        for (i, &id) in SettingId::ALL.iter().enumerate() {
+            assert_eq!(id as usize, i, "slots are indexed by the id");
+            assert!(seen.insert(settings::pref_of(id)), "{id:?}");
+        }
+        for v in [
+            SettingValue::Action,
+            SettingValue::Bool(true),
+            SettingValue::Int(-720),
+            SettingValue::Bits(0x12),
+            settings::text("Trail Deck"),
+            SettingValue::Pin(123_456),
+            SettingValue::Radio(RadioParams {
+                freq_khz: 906_000,
+                bw_hz: 250_000,
+                sf: 11,
+                cr: 5,
+            }),
+            SettingValue::List((0..3u8).map(|i| [i; 8]).collect()),
+        ] {
+            assert_eq!(settings::to_ui(&settings::to_role(&v)), v);
         }
     }
 }

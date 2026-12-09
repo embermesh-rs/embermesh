@@ -24,8 +24,8 @@ use super::CompanionRole;
 use crate::effects::Effects;
 use crate::role::{Role, Sys};
 use crate::ui_tap::{
-    CONTACT_RECORD_SIZE, NodeFacts, TapSink, UiCommand, UiRefusal, UiReply, UiRole, UiSetting,
-    UiSettingReply,
+    CONTACT_RECORD_SIZE, NodeFacts, TapSink, UiCommand, UiPref, UiPrefRead, UiPrefReply, UiPrefVal,
+    UiRefusal, UiReply, UiRole, UiSetting, UiSettingReply,
 };
 
 /// The lowest power `set tx` takes (its range is -9 dBm to the board's cap); for the screen's
@@ -216,6 +216,24 @@ impl<R: Radio, const C: usize, const CH: usize> UiRole for CompanionRole<R, C, C
             UiSetting::Radio { .. } | UiSetting::TxPower(_) => UiSettingReply::RestartNeeded,
             UiSetting::Restart => UiSettingReply::Restarting,
         }
+    }
+
+    fn ui_pref_get(&mut self, pref: UiPref, sys: &mut Sys<'_>) -> Option<UiPrefRead> {
+        self.pref_get(pref, sys)
+    }
+
+    fn ui_pref_set(&mut self, pref: UiPref, value: &UiPrefVal, sys: &mut Sys<'_>) -> UiPrefReply {
+        self.pref_set(pref, value, sys)
+    }
+
+    fn ui_pref_list(
+        &mut self,
+        pref: UiPref,
+        key: &[u8; 8],
+        add: bool,
+        sys: &mut Sys<'_>,
+    ) -> UiPrefReply {
+        self.pref_list(pref, key, add, sys)
     }
 
     fn ui_tables_gen(&self) -> u32 {
@@ -801,15 +819,15 @@ mod tests {
         LocalIdentity::from_seed(&seed)
     }
 
-    /// The raw frame of a signed zero-hop flood advert of `id` (a chat node) at `ts`.
-    fn advert_frame(id: &LocalIdentity, ts: u32) -> Vec<u8> {
+    /// The raw frame of a signed zero-hop flood advert of `id` (a chat node named `name`) at `ts`.
+    fn advert_frame_named(id: &LocalIdentity, ts: u32, name: &[u8]) -> Vec<u8> {
         use meshcore::advert::{ADV_TYPE_CHAT, AdvertDataBuilder};
         use meshcore::consts::MAX_ADVERT_DATA_SIZE;
         use meshcore::consts::{PAYLOAD_TYPE_ADVERT, PH_TYPE_SHIFT, ROUTE_TYPE_FLOOD};
         use meshcore::packet::Packet;
         let mut app = [0u8; MAX_ADVERT_DATA_SIZE];
         let n = AdvertDataBuilder::new(ADV_TYPE_CHAT)
-            .name(b"peer")
+            .name(name)
             .encode_to(&mut app);
         let key = id.identity().pub_key;
         let mut msg = Vec::new();
@@ -834,8 +852,13 @@ mod tests {
     impl Node {
         /// Hears `id`'s advert at `ts`, with the wall clock at `rtc` (the contact's `lastmod`).
         fn hear(&mut self, id: &LocalIdentity, ts: u32, rtc: u32) {
+            self.hear_named(id, ts, rtc, b"peer");
+        }
+
+        /// [`Node::hear`] with the advertised name `name`.
+        fn hear_named(&mut self, id: &LocalIdentity, ts: u32, rtc: u32, name: &[u8]) {
             self.rig.rtc = ManualRtc(rtc);
-            let f = advert_frame(id, ts);
+            let f = advert_frame_named(id, ts, name);
             assert!(self.role.mesh.radio().push_rx(&f, 32, -60));
             for _ in 0..100 {
                 self.t += 20;
@@ -1286,5 +1309,915 @@ mod tests {
         n.role.ui_set_overflow(false);
         assert!(!n.role.ui_overflow_enabled());
         assert!(n.step().save.contains(crate::effects::SaveMask::PREFS));
+    }
+
+    // ---- generic settings (ui_pref_*) -------------------------------------------------------
+
+    fn txt(s: &[u8]) -> UiPrefVal {
+        UiPrefVal::Text(heapless::Vec::from_slice(s).expect("fits"))
+    }
+
+    impl Node {
+        /// A node with a GPS receiver (found, off).
+        fn with_gps(seed: u64) -> Self {
+            let mut n = Self::new(seed);
+            n.rig.board.gps = Some(crate::testkit::FakeGps::default());
+            n.rig.board.gps.as_ref().expect("gps").available.set(true);
+            n
+        }
+
+        fn pset(&mut self, p: UiPref, v: UiPrefVal) -> UiPrefReply {
+            self.rig.clock.set(self.t);
+            let mut sys = self.rig.sys();
+            self.role.ui_pref_set(p, &v, &mut sys)
+        }
+
+        fn pget(&mut self, p: UiPref) -> UiPrefRead {
+            let mut sys = self.rig.sys();
+            self.role
+                .ui_pref_get(p, &mut sys)
+                .expect("the companion has it")
+        }
+
+        fn plist(&mut self, key: &[u8; 8], add: bool) -> UiPrefReply {
+            let mut sys = self.rig.sys();
+            self.role
+                .ui_pref_list(UiPref::FindAllow, key, add, &mut sys)
+        }
+
+        fn prefs_now(&self) -> crate::prefs::NodePrefs {
+            self.role.handler().prefs.clone()
+        }
+    }
+
+    fn refused(r: &UiPrefReply) -> &str {
+        match r {
+            UiPrefReply::Refused(m) => m.as_str(),
+            other => panic!("not refused: {other:?}"),
+        }
+    }
+
+    /// Each CLI-backed setting set from the screen leaves the prefs exactly as its CLI line does
+    /// on a twin node, reads back as set, and is saved at the next step.
+    #[test]
+    fn every_cli_backed_setting_matches_its_cli_line_and_reads_back() {
+        use UiPref as P;
+        use UiPrefReply::{RestartNeeded, Saved};
+        let cases: Vec<(P, UiPrefVal, &[u8], UiPrefReply)> = vec![
+            (P::Name, txt(b"Trail Deck"), b"set name Trail Deck", Saved),
+            (
+                P::BatteryAlert,
+                UiPrefVal::Int(3300),
+                b"set v.batteryalert 3300",
+                Saved,
+            ),
+            (
+                P::BatteryAlert,
+                UiPrefVal::Int(0),
+                b"set v.batteryalert 0",
+                Saved,
+            ),
+            (
+                P::BatteryAlert,
+                UiPrefVal::Int(-1),
+                b"set v.batteryalert default",
+                Saved,
+            ),
+            (
+                P::Radio,
+                UiPrefVal::Radio {
+                    freq_khz: 906_000,
+                    bw_hz: 250_000,
+                    sf: 11,
+                    cr: 5,
+                },
+                b"set radio 906.000,250.000,11,5",
+                RestartNeeded,
+            ),
+            (P::TxPower, UiPrefVal::Int(-9), b"set tx -9", RestartNeeded),
+            (P::AirtimeFactor, UiPrefVal::Int(0), b"set af 0", Saved),
+            (P::AirtimeFactor, UiPrefVal::Int(9), b"set af 9", Saved),
+            (
+                P::PathHashMode,
+                UiPrefVal::Int(2),
+                b"set path.hash.mode 2",
+                Saved,
+            ),
+            (
+                P::MultiAcks,
+                UiPrefVal::Bool(true),
+                b"set multi.acks 1",
+                Saved,
+            ),
+            (
+                P::RxDutyCycle,
+                UiPrefVal::Bool(true),
+                b"set rxduty on",
+                RestartNeeded,
+            ),
+            (
+                P::CadAuto,
+                UiPrefVal::Bool(false),
+                b"set cad.auto off",
+                Saved,
+            ),
+            (
+                P::CadOffset,
+                UiPrefVal::Int(-8),
+                b"set cad.offset -8",
+                Saved,
+            ),
+            (
+                P::CadOffset,
+                UiPrefVal::Int(12),
+                b"set cad.offset 12",
+                Saved,
+            ),
+            (
+                P::CadProbeInterval,
+                UiPrefVal::Int(0),
+                b"set probe.interval 0",
+                Saved,
+            ),
+            (
+                P::CadProbeInterval,
+                UiPrefVal::Int(255),
+                b"set probe.interval 255",
+                Saved,
+            ),
+            (
+                P::CadBusyCap,
+                UiPrefVal::Int(90),
+                b"set cad.busycap 90",
+                Saved,
+            ),
+            (
+                P::CadBusyCap,
+                UiPrefVal::Int(0),
+                b"set cad.busycap 0",
+                Saved,
+            ),
+            (
+                P::BleName,
+                txt(b"Deck BLE"),
+                b"set ble.name Deck BLE",
+                RestartNeeded,
+            ),
+            (
+                P::ContactNotices,
+                UiPrefVal::Bool(true),
+                b"set v.contact on",
+                Saved,
+            ),
+            (
+                P::FloodRetries,
+                UiPrefVal::Int(3),
+                b"set flood.retry 3",
+                Saved,
+            ),
+            (
+                P::FloodRetries,
+                UiPrefVal::Int(0),
+                b"set flood.retry off",
+                Saved,
+            ),
+            (
+                P::FloodRetryWait,
+                UiPrefVal::Int(30_000),
+                b"set flood.retry.wait 30000",
+                Saved,
+            ),
+            (
+                P::FloodRetryWait,
+                UiPrefVal::Int(0),
+                b"set flood.retry.wait auto",
+                Saved,
+            ),
+            (
+                P::MeshTimeSync,
+                UiPrefVal::Bool(true),
+                b"set meshtimesync on",
+                Saved,
+            ),
+            (
+                P::TimeZone,
+                UiPrefVal::Int(330),
+                b"set tz.offset 5.5",
+                Saved,
+            ),
+            (
+                P::TimeZone,
+                UiPrefVal::Int(-570),
+                b"set tz.offset -9.5",
+                Saved,
+            ),
+            (
+                P::TimeZone,
+                UiPrefVal::Int(345),
+                b"set tz.offset 5.75",
+                Saved,
+            ),
+            (
+                P::TimeZone,
+                UiPrefVal::Int(-720),
+                b"set tz.offset -12",
+                Saved,
+            ),
+            (P::TimeZone, UiPrefVal::Int(840), b"set tz.offset 14", Saved),
+            (
+                P::AdvertLocation,
+                UiPrefVal::Int(2),
+                b"set advert.loc prefs",
+                Saved,
+            ),
+            (
+                P::AdvertLocation,
+                UiPrefVal::Int(1),
+                b"set advert.loc share",
+                Saved,
+            ),
+            (P::FixedLat, txt(b"-33.854700"), b"set lat -33.8547", Saved),
+            (P::FixedLon, txt(b"151.209300"), b"set lon 151.2093", Saved),
+            (P::Gps, UiPrefVal::Bool(true), b"gps on", Saved),
+            (
+                P::GpsInterval,
+                UiPrefVal::Int(300),
+                b"set gps duty 300",
+                Saved,
+            ),
+            (P::GpsInterval, UiPrefVal::Int(0), b"set gps duty 0", Saved),
+            (
+                P::GpsFirstFix,
+                UiPrefVal::Int(86_400),
+                b"gps firstfix 86400",
+                Saved,
+            ),
+            (P::GpsFirstFix, UiPrefVal::Int(0), b"gps firstfix 0", Saved),
+            (
+                P::GpsStandby,
+                UiPrefVal::Int(0),
+                b"set gps standby 0",
+                Saved,
+            ),
+            (
+                P::GpsStandby,
+                UiPrefVal::Int(604_800),
+                b"set gps standby 604800",
+                Saved,
+            ),
+            (P::DataMessages, UiPrefVal::Int(2), b"set dmg.all on", Saved),
+            (P::DataMessages, UiPrefVal::Int(1), b"dmg on", Saved),
+            (P::DataMessages, UiPrefVal::Int(0), b"dmg off", Saved),
+            (
+                P::ClientRepeat,
+                UiPrefVal::Bool(true),
+                b"set repeat on",
+                Saved,
+            ),
+            (
+                P::ContactOverflow,
+                UiPrefVal::Bool(true),
+                b"set contacts.overflow on",
+                Saved,
+            ),
+        ];
+        for (seed, (p, v, line, want)) in (100u64..).zip(cases) {
+            let mut n = Node::with_gps(seed);
+            let mut m = Node::with_gps(seed);
+            assert_eq!(n.pset(p, v.clone()), want, "{p:?} {v:?}");
+            let r = m.console(line);
+            if p == P::DataMessages && v == UiPrefVal::Int(2) {
+                // Two CLI lines for "on, all keys".
+                assert!(m.console(b"dmg on").starts_with("OK"));
+            }
+            assert!(
+                r.starts_with("OK") || r.starts_with("> BLE name is now"),
+                "{line:?}: {r}"
+            );
+            assert_eq!(n.prefs_now(), m.prefs_now(), "{p:?}: as `{r}`");
+            let back = n.pget(p);
+            assert!(back.supported, "{p:?}");
+            assert_eq!(back.value, v, "{p:?} reads back");
+            // A change is saved at the next step (some CLI lines also save an unchanged value).
+            let changed = n.prefs_now() != Node::with_gps(seed).prefs_now();
+            let saved = n.step().save.contains(SaveMask::PREFS);
+            assert!(saved || !changed, "{p:?} is saved at the next step");
+        }
+    }
+
+    /// Values the CLI refuses are refused with the CLI's own words, and change nothing.
+    #[test]
+    fn values_the_cli_refuses_are_refused_in_its_words() {
+        use UiPref as P;
+        let cases: Vec<(P, UiPrefVal, &str)> = vec![
+            (P::Name, txt(b"a:b"), "[ ] \\ : , ? *"),
+            (P::Name, txt(b""), "empty"),
+            (P::Name, txt(b"a\nb"), "control"),
+            (P::Name, txt(b"a\rb"), "control"),
+            (P::Name, txt(&[b'x'; 32]), "31"),
+            (P::Name, txt(&[0xC3, 0x28]), "text"),
+            (P::BleName, txt(b"x*y"), "[ ] \\ : , ? *"),
+            (
+                P::BatteryAlert,
+                UiPrefVal::Int(5001),
+                "ERROR: use 0 (off), 1-5000 mV",
+            ),
+            (P::BatteryAlert, UiPrefVal::Int(-2), "valid value"),
+            (
+                P::Radio,
+                UiPrefVal::Radio {
+                    freq_khz: 906_000,
+                    bw_hz: 300_000,
+                    sf: 11,
+                    cr: 5,
+                },
+                "Error: freq 150-2500",
+            ),
+            (
+                P::Radio,
+                UiPrefVal::Radio {
+                    freq_khz: 149_000,
+                    bw_hz: 250_000,
+                    sf: 11,
+                    cr: 5,
+                },
+                "Error: freq 150-2500",
+            ),
+            (P::TxPower, UiPrefVal::Int(31), "Error: range -9 to 30 dBm"),
+            (P::TxPower, UiPrefVal::Int(-10), "Error: range -9"),
+            (
+                P::AirtimeFactor,
+                UiPrefVal::Int(10),
+                "Error: af must be 0-9",
+            ),
+            (
+                P::AirtimeFactor,
+                UiPrefVal::Int(-1),
+                "Error: af must be 0-9",
+            ),
+            (P::PathHashMode, UiPrefVal::Int(3), "Error, must be 0, 1, 2"),
+            (
+                P::CadOffset,
+                UiPrefVal::Int(13),
+                "Error: offset range is -8..12",
+            ),
+            (
+                P::CadOffset,
+                UiPrefVal::Int(-9),
+                "Error: offset range is -8..12",
+            ),
+            (
+                P::CadProbeInterval,
+                UiPrefVal::Int(9),
+                "Error: interval is 0",
+            ),
+            (
+                P::CadProbeInterval,
+                UiPrefVal::Int(256),
+                "Error: interval is 0",
+            ),
+            (P::CadBusyCap, UiPrefVal::Int(5), "Error: busycap is 0"),
+            (P::CadBusyCap, UiPrefVal::Int(91), "Error: busycap is 0"),
+            (P::FemRxGain, UiPrefVal::Bool(true), "Error: unsupported"),
+            (P::FloodRetries, UiPrefVal::Int(4), "Error: range 0-3"),
+            (
+                P::FloodRetryWait,
+                UiPrefVal::Int(499),
+                "Error: range 500-30000",
+            ),
+            (
+                P::FloodRetryWait,
+                UiPrefVal::Int(30_001),
+                "Error: range 500-30000",
+            ),
+            (P::DataMessages, UiPrefVal::Int(3), "off, on or all"),
+            (
+                P::TimeZone,
+                UiPrefVal::Int(841),
+                "Error, must be from -12 to +14",
+            ),
+            (
+                P::TimeZone,
+                UiPrefVal::Int(-721),
+                "Error, must be from -12 to +14",
+            ),
+            (
+                P::TimeZone,
+                UiPrefVal::Int(20),
+                "Time zone must be in 15-minute steps",
+            ),
+            (
+                P::TimeZone,
+                UiPrefVal::Int(-571),
+                "Time zone must be in 15-minute steps",
+            ),
+            (
+                P::AdvertLocation,
+                UiPrefVal::Int(3),
+                "Error, invalid policy",
+            ),
+            (P::FixedLat, txt(b"90.1"), "Latitude"),
+            (P::FixedLat, txt(b"abc"), "Latitude"),
+            (P::FixedLat, txt(b"1e2"), "Latitude"),
+            (P::FixedLon, txt(b"-180.5"), "Longitude"),
+            (P::FixedLon, txt(b"1 2"), "Longitude"),
+            (P::GpsInterval, UiPrefVal::Int(-1), "valid value"),
+            (
+                P::GpsFirstFix,
+                UiPrefVal::Int(86_401),
+                "Error, invalid first fix timeout",
+            ),
+            (
+                P::GpsStandby,
+                UiPrefVal::Int(604_801),
+                "usage: set gps standby",
+            ),
+            // A value of the wrong kind.
+            (P::MultiAcks, UiPrefVal::Int(1), "valid value"),
+            (P::Name, UiPrefVal::Int(1), "valid value"),
+        ];
+        for (p, v, want) in cases {
+            let mut n = Node::with_gps(7);
+            let before = n.prefs_now();
+            let r = n.pset(p, v.clone());
+            assert!(refused(&r).contains(want), "{p:?} {v:?}: {r:?}");
+            assert_eq!(n.prefs_now(), before, "{p:?} {v:?} changed nothing");
+            assert!(!n.step().save.contains(SaveMask::PREFS), "{p:?}: no save");
+        }
+        // Without a GPS the GPS rows are unsupported and the CLI refuses them.
+        let mut n = Node::new(8);
+        for p in [P::Gps, P::GpsInterval, P::GpsFirstFix, P::GpsStandby] {
+            assert!(!n.pget(p).supported, "{p:?}");
+        }
+        assert!(refused(&n.pset(P::Gps, UiPrefVal::Bool(true))).contains("not found"));
+        let before = n.prefs_now();
+        assert!(refused(&n.pset(P::GpsInterval, UiPrefVal::Int(60))).contains("not found"));
+        let r = n.pset(P::RxGainBoost, UiPrefVal::Bool(false));
+        assert!(refused(&r).contains("unsupported"));
+        assert_eq!(n.prefs_now(), before, "nothing stored for a missing part");
+        assert!(refused(&n.pset(P::GpsFirstFix, UiPrefVal::Int(5))).contains("not found"));
+        assert!(
+            !n.pget(P::FemRxGain).supported,
+            "no FEM switch on a companion"
+        );
+        assert!(
+            n.pget(P::RxGainBoost).supported
+                == crate::radio_ctl::RadioCtl::rx_boosted_gain_supported(&n.rig.radio)
+        );
+    }
+
+    /// The settings with no CLI command: checked as the app command and the loader check them,
+    /// written to the fields the app command writes, saved at the next step.
+    #[test]
+    fn app_only_settings_validate_and_match_the_app_commands() {
+        use UiPref as P;
+        let mut n = Node::new(70);
+        let mut m = Node::new(70);
+        // Manual add + telemetry: CMD_SET_OTHER_PARAMS.
+        assert_eq!(
+            n.pset(P::ManualAdd, UiPrefVal::Bool(true)),
+            UiPrefReply::Saved
+        );
+        assert_eq!(
+            n.pset(P::TelemetryBase, UiPrefVal::Int(2)),
+            UiPrefReply::Saved
+        );
+        assert_eq!(
+            n.pset(P::TelemetryLocation, UiPrefVal::Int(1)),
+            UiPrefReply::Saved
+        );
+        assert_eq!(
+            n.pset(P::TelemetryEnvironment, UiPrefVal::Int(0)),
+            UiPrefReply::Saved
+        );
+        let p = m.prefs_now();
+        m.cmd(&[
+            CMD_SET_OTHER_PARAMS,
+            1,
+            2 | (1 << 2),
+            p.advert_loc_policy,
+            p.multi_acks,
+        ]);
+        // Auto-add: CMD_SET_AUTOADD_CONFIG.
+        use meshcore::companion::{AUTO_ADD_CHAT, AUTO_ADD_OVERWRITE_OLDEST, AUTO_ADD_SENSOR};
+        let bits = AUTO_ADD_CHAT | AUTO_ADD_SENSOR;
+        assert_eq!(
+            n.pset(P::AutoAddTypes, UiPrefVal::Bits(bits)),
+            UiPrefReply::Saved
+        );
+        assert_eq!(
+            n.pset(P::OverwriteOldest, UiPrefVal::Bool(true)),
+            UiPrefReply::Saved
+        );
+        assert_eq!(
+            n.pset(P::AutoAddMaxHops, UiPrefVal::Int(64)),
+            UiPrefReply::Saved
+        );
+        m.cmd(&[CMD_SET_AUTOADD_CONFIG, bits | AUTO_ADD_OVERWRITE_OLDEST, 64]);
+        // The BLE PIN: CMD_SET_DEVICE_PIN.
+        assert_eq!(
+            n.pset(P::BlePin, UiPrefVal::Pin(654_321)),
+            UiPrefReply::RestartNeeded
+        );
+        let mut f = vec![CMD_SET_DEVICE_PIN];
+        f.extend_from_slice(&654_321u32.to_le_bytes());
+        m.cmd(&f);
+        assert!(
+            n.step().save.contains(SaveMask::PREFS),
+            "saved at the next step"
+        );
+        assert_eq!(n.prefs_now(), m.prefs_now());
+        // What the phone app reads back is what the screen set.
+        assert!(n.rig.link.push_rx(&[CMD_GET_AUTOADD_CONFIG]));
+        n.rig.clock.set(n.t);
+        let mut sys = n.rig.sys();
+        n.role.on_event(MeshEvent::LINK_RX, &mut sys);
+        let mut got = None;
+        while let Some(fr) = n.rig.link.pop_tx() {
+            if fr.first() == Some(&RESP_CODE_AUTOADD_CONFIG) {
+                got = Some(fr.to_vec());
+            }
+        }
+        assert_eq!(
+            got.as_deref(),
+            Some(
+                &[
+                    RESP_CODE_AUTOADD_CONFIG,
+                    bits | AUTO_ADD_OVERWRITE_OLDEST,
+                    64
+                ][..]
+            )
+        );
+        // Each reads back.
+        assert_eq!(n.pget(P::ManualAdd).value, UiPrefVal::Bool(true));
+        assert_eq!(n.pget(P::AutoAddTypes).value, UiPrefVal::Bits(bits));
+        assert_eq!(n.pget(P::OverwriteOldest).value, UiPrefVal::Bool(true));
+        assert_eq!(n.pget(P::AutoAddMaxHops).value, UiPrefVal::Int(64));
+        assert_eq!(n.pget(P::TelemetryBase).value, UiPrefVal::Int(2));
+        assert_eq!(n.pget(P::TelemetryLocation).value, UiPrefVal::Int(1));
+        assert_eq!(n.pget(P::BlePin).value, UiPrefVal::Pin(654_321));
+        // The types never touch the overwrite bit, nor it the types.
+        n.pset(P::OverwriteOldest, UiPrefVal::Bool(false));
+        assert_eq!(n.pget(P::AutoAddTypes).value, UiPrefVal::Bits(bits));
+        n.pset(P::AutoAddTypes, UiPrefVal::Bits(0));
+        n.pset(P::OverwriteOldest, UiPrefVal::Bool(true));
+        assert_eq!(n.pget(P::AutoAddTypes).value, UiPrefVal::Bits(0));
+        // Bluetooth off and back: the `ble_off` pref, after a restart.
+        assert_eq!(
+            n.pset(P::Bluetooth, UiPrefVal::Bool(false)),
+            UiPrefReply::RestartNeeded
+        );
+        assert_eq!(n.prefs_now().ble_disabled, 1);
+        assert_eq!(n.pget(P::Bluetooth).value, UiPrefVal::Bool(false));
+        assert_eq!(
+            n.pset(P::Bluetooth, UiPrefVal::Bool(true)),
+            UiPrefReply::RestartNeeded
+        );
+        assert_eq!(n.prefs_now().ble_disabled, 0);
+        // A PIN of 0 restores the default; the others are refused.
+        assert_eq!(
+            n.pset(P::BlePin, UiPrefVal::Pin(0)),
+            UiPrefReply::RestartNeeded
+        );
+        assert_eq!(n.prefs_now().ble_pin, 0);
+        n.step();
+        // Refusals: the loader's and the app command's ranges; nothing changes or is saved.
+        let before = n.prefs_now();
+        for (p, v) in [
+            (P::BlePin, UiPrefVal::Pin(99_999)),
+            (P::BlePin, UiPrefVal::Pin(1_000_000)),
+            (P::BlePin, UiPrefVal::Pin(1)),
+            (P::AutoAddMaxHops, UiPrefVal::Int(65)),
+            (P::AutoAddMaxHops, UiPrefVal::Int(-1)),
+            (P::AutoAddTypes, UiPrefVal::Bits(AUTO_ADD_OVERWRITE_OLDEST)),
+            (P::AutoAddTypes, UiPrefVal::Bits(0x20)),
+            (P::TelemetryBase, UiPrefVal::Int(3)),
+            (P::TelemetryLocation, UiPrefVal::Int(-1)),
+            (P::TelemetryEnvironment, UiPrefVal::Int(256)),
+            (P::ScreenTimeout, UiPrefVal::Int(4)),
+            (P::ScreenTimeout, UiPrefVal::Int(301)),
+            (P::ScreenTimeout, UiPrefVal::Int(0)),
+            (P::Brightness, UiPrefVal::Int(9)),
+            (P::Brightness, UiPrefVal::Int(101)),
+            (P::Bluetooth, UiPrefVal::Int(1)),
+            (P::DefaultFloodScope, txt(b"x")),
+        ] {
+            let r = n.pset(p, v.clone());
+            assert!(matches!(r, UiPrefReply::Refused(_)), "{p:?} {v:?}: {r:?}");
+        }
+        assert_eq!(n.prefs_now(), before);
+        assert!(!n.step().save.contains(SaveMask::PREFS));
+        // The refusal of a PIN never carries the PIN.
+        let r = n.pset(P::BlePin, UiPrefVal::Pin(12_345));
+        assert!(!std::format!("{r:?}").contains("12345"));
+    }
+
+    #[test]
+    fn display_prefs_validate_persist_and_default() {
+        use UiPref as P;
+        let mut n = Node::new(71);
+        // Unset (0) prefs read as the defaults.
+        assert_eq!(n.pget(P::ScreenTimeout).value, UiPrefVal::Int(60));
+        assert_eq!(n.pget(P::Brightness).value, UiPrefVal::Int(100));
+        assert_eq!(n.pget(P::WakeOnMessage).value, UiPrefVal::Bool(true));
+        for (p, v) in [
+            (P::ScreenTimeout, 5),
+            (P::ScreenTimeout, 300),
+            (P::Brightness, 10),
+            (P::Brightness, 100),
+        ] {
+            assert_eq!(n.pset(p, UiPrefVal::Int(v)), UiPrefReply::Saved);
+            assert_eq!(n.pget(p).value, UiPrefVal::Int(v));
+            assert!(n.step().save.contains(SaveMask::PREFS));
+        }
+        assert_eq!(
+            n.pset(P::WakeOnMessage, UiPrefVal::Bool(false)),
+            UiPrefReply::Saved
+        );
+        let p = n.prefs_now();
+        assert_eq!(
+            (p.screen_off_secs, p.display_brightness, p.wake_on_msg),
+            (300, 100, 0)
+        );
+        // They survive the prefs file (the keys `scr_off`, `bright`, `wake`).
+        let b = BuildDefaults::default();
+        let mut q = NodePrefs::companion(&b);
+        let text = crate::prefs::golden::companion_text(&p);
+        crate::prefs::json::companion_from_json(&mut q, text.as_bytes(), &b).expect("load");
+        assert_eq!(
+            (q.screen_off_secs, q.display_brightness, q.wake_on_msg),
+            (300, 100, 0)
+        );
+    }
+
+    #[test]
+    fn actions_go_through_the_cli_and_happen_at_the_next_step() {
+        use UiPref as P;
+        let mut n = Node::new(72);
+        assert_eq!(
+            n.pset(P::Restart, UiPrefVal::Action),
+            UiPrefReply::Restarting
+        );
+        assert_eq!(n.step().reboot, Some(crate::effects::RebootKind::Normal));
+        assert_eq!(n.step().reboot, None, "once");
+        assert_eq!(
+            n.pset(P::PowerOff, UiPrefVal::Action),
+            UiPrefReply::PoweringOff
+        );
+        let fx = n.step();
+        assert!(fx.power_off && fx.reboot.is_none());
+        assert!(!n.step().power_off, "once");
+        // A wrong value for an action does nothing.
+        assert!(matches!(
+            n.pset(P::Restart, UiPrefVal::Bool(true)),
+            UiPrefReply::Refused(_)
+        ));
+        assert_eq!(n.step().reboot, None);
+    }
+
+    /// The factory reset is the CLI's `erase`: the same effects (erase and restart), at the next
+    /// step, and nothing before it.
+    #[test]
+    fn factory_reset_takes_the_erase_path() {
+        let mut n = Node::new(73);
+        let mut m = Node::new(73);
+        assert_eq!(
+            n.pset(UiPref::FactoryReset, UiPrefVal::Action),
+            UiPrefReply::Restarting
+        );
+        // The CLI line, as typed on the console.
+        let mut sys = m.rig.sys();
+        let mut fx = Effects::NONE;
+        let r = m
+            .role
+            .run_cli(b"erase", 0, super::CliSource::Console, &mut sys, &mut fx);
+        assert_eq!(r.as_bytes(), b"File system erase: OK - rebooting");
+        let got = n.step();
+        assert!(got.factory_reset, "erase at the next step");
+        assert_eq!(got.reboot, fx.reboot);
+        assert_eq!(got.factory_reset, fx.factory_reset);
+        let again = n.step();
+        assert!(!again.factory_reset && again.reboot.is_none(), "once");
+        // A screen that never asked erases nothing.
+        let mut q = Node::new(74);
+        assert!(!q.step().factory_reset);
+    }
+
+    #[test]
+    fn set_location_from_gps_needs_a_fix_and_matches_gps_setloc() {
+        use UiPref as P;
+        let mut n = Node::with_gps(75);
+        let r = n.pset(P::SetLocationFromGps, UiPrefVal::Action);
+        assert_eq!(refused(&r), "No GPS fix yet. Try outdoors.");
+        assert_eq!(n.prefs_now().node_lat, 0.0);
+        let info = crate::cli::GpsInfo {
+            state: crate::cli::GpsState::Standby,
+            satellites: 7,
+            last_fix_age_s: 1,
+            next_search_s: 0,
+            acquiring_s: 0,
+            fix_live: true,
+            position_ndeg: Some((-33_854_700_000, 151_209_300_000)),
+        };
+        let mut m = Node::with_gps(75);
+        for x in [&mut n, &mut m] {
+            x.rig.board.gps.as_ref().expect("gps").info.set(Some(info));
+        }
+        assert_eq!(
+            n.pset(P::SetLocationFromGps, UiPrefVal::Action),
+            UiPrefReply::Saved
+        );
+        assert!(m.console(b"gps setloc").starts_with("OK"));
+        assert_eq!(n.prefs_now(), m.prefs_now());
+        assert_eq!(n.pget(P::FixedLat).value, txt(b"-33.854700"));
+        assert_eq!(n.pget(P::FixedLon).value, txt(b"151.209300"));
+        // No GPS at all: unsupported.
+        let mut q = Node::new(76);
+        assert!(!q.pget(P::SetLocationFromGps).supported);
+        assert!(refused(&q.pset(P::SetLocationFromGps, UiPrefVal::Action)).contains("not found"));
+    }
+
+    #[test]
+    fn the_find_allow_list_adds_and_removes_by_key_prefix() {
+        let mut n = Node::new(77);
+        for i in 1..=9u16 {
+            n.hear(&peer(i), T0_RTC, T0_RTC + u32::from(i));
+        }
+        let key = |i: u16| -> [u8; 8] {
+            let k = peer(i).identity().pub_key;
+            k[..8].try_into().expect("8 bytes")
+        };
+        assert_eq!(
+            n.pget(UiPref::FindAllow).value,
+            UiPrefVal::Keys(heapless::Vec::new())
+        );
+        for i in 1..=8u16 {
+            assert_eq!(n.plist(&key(i), true), UiPrefReply::Saved, "peer {i}");
+        }
+        assert_eq!(refused(&n.plist(&key(9), true)), "Error: list full");
+        let UiPrefVal::Keys(k) = n.pget(UiPref::FindAllow).value else {
+            panic!("keys");
+        };
+        assert_eq!(k.len(), 8);
+        assert!(
+            n.step().save.contains(SaveMask::FIND),
+            "the find file is saved"
+        );
+        // Remove one; removing it again says so.
+        assert_eq!(n.plist(&key(3), false), UiPrefReply::Saved);
+        assert_eq!(refused(&n.plist(&key(3), false)), "Error: not in list");
+        let UiPrefVal::Keys(k) = n.pget(UiPref::FindAllow).value else {
+            panic!("keys");
+        };
+        assert_eq!(k.len(), 7);
+        assert!(!k.contains(&key(3)));
+        // An unknown contact cannot be allowed.
+        assert!(matches!(n.plist(&[0xEE; 8], true), UiPrefReply::Refused(_)));
+        // The CLI sees the same list.
+        assert!(n.console(b"get find.allow").starts_with("> "));
+        assert!(
+            n.step().save.contains(SaveMask::FIND),
+            "a removal is saved too"
+        );
+        // Other settings are no lists.
+        let mut sys = n.rig.sys();
+        assert_eq!(
+            n.role.ui_pref_list(UiPref::Name, &key(1), true, &mut sys),
+            UiPrefReply::Unsupported
+        );
+    }
+
+    #[test]
+    fn restart_settings_report_what_runs_until_the_restart() {
+        let mut n = Node::new(78);
+        n.rig.radio.modem_cfg = Some(crate::effects::ModemConfig {
+            freq_mhz: n.prefs_now().freq,
+            bw_khz: n.prefs_now().bw,
+            sf: n.prefs_now().sf,
+            cr: n.prefs_now().cr,
+        });
+        let before = n.pget(UiPref::Radio);
+        assert_eq!(before.applied, None, "runs what is saved");
+        let new = UiPrefVal::Radio {
+            freq_khz: 906_000,
+            bw_hz: 250_000,
+            sf: 11,
+            cr: 5,
+        };
+        assert_eq!(
+            n.pset(UiPref::Radio, new.clone()),
+            UiPrefReply::RestartNeeded
+        );
+        let after = n.pget(UiPref::Radio);
+        assert_eq!(after.value, new);
+        assert_eq!(
+            after.applied,
+            Some(before.value),
+            "the old preset still runs"
+        );
+    }
+
+    #[test]
+    fn pref_values_never_print_a_pin() {
+        let v = UiPrefVal::Pin(246_810);
+        let s = std::format!(
+            "{v:?} {:?}",
+            UiPrefRead {
+                value: v.clone(),
+                applied: Some(UiPrefVal::Pin(135_791)),
+                supported: true,
+            }
+        );
+        assert!(!s.contains("246810") && !s.contains("135791"), "{s}");
+        assert!(s.contains("redacted"));
+        let long = "é".repeat(50);
+        let UiPrefReply::Refused(m) = UiPrefReply::refused(&long) else {
+            panic!("refused");
+        };
+        assert_eq!(m.len(), crate::ui_tap::UI_PREF_MSG_MAX);
+        assert_eq!(
+            UiPrefReply::refused("Error:\r\nbad\tvalue\u{7f}"),
+            UiPrefReply::refused("Error:  bad value ")
+        );
+        let UiPrefReply::Refused(m) = UiPrefReply::refused("a\nb") else {
+            panic!("refused");
+        };
+        assert_eq!(m.as_str(), "a b");
+    }
+
+    #[test]
+    fn a_role_without_prefs_offers_none() {
+        struct Nothing;
+        impl UiRole for Nothing {
+            fn ui_drain(&mut self, _: &mut dyn TapSink) {}
+            fn ui_command(&mut self, _: &UiCommand<'_>, _: &mut Sys<'_>) -> UiReply {
+                UiReply::Refused(UiRefusal::NotFound)
+            }
+            fn ui_tables_gen(&self) -> u32 {
+                0
+            }
+            fn ui_for_each_contact(&mut self, _: &mut dyn FnMut(&ContactInfo)) {}
+            fn ui_for_each_channel(&mut self, _: &mut dyn FnMut(u8, &ChannelDetails)) {}
+            fn ui_facts(&mut self, _: &mut NodeFacts, _: u32) {}
+            fn sd_root_key(&self) -> Zeroizing<[u8; 32]> {
+                Zeroizing::new([0; 32])
+            }
+        }
+        let mut rig = Rig::new();
+        let mut sys = rig.sys();
+        assert_eq!(Nothing.ui_pref_get(UiPref::Name, &mut sys), None);
+        assert_eq!(
+            Nothing.ui_pref_set(UiPref::Restart, &UiPrefVal::Action, &mut sys),
+            UiPrefReply::Unsupported
+        );
+        assert_eq!(
+            Nothing.ui_pref_list(UiPref::FindAllow, &[0; 8], true, &mut sys),
+            UiPrefReply::Unsupported
+        );
+    }
+
+    /// A contact named like another contact's key prefix must not be picked in its place: the
+    /// screen adds and removes by key, never by name (the CLI's `set find.allow <x>` tries names
+    /// first).
+    #[test]
+    fn the_find_list_goes_by_key_not_by_a_name_that_looks_like_one() {
+        let target = peer(21);
+        let attacker = peer(22);
+        let tkey: [u8; 8] = target.identity().pub_key[..8].try_into().expect("8 bytes");
+        let akey: [u8; 8] = attacker.identity().pub_key[..8]
+            .try_into()
+            .expect("8 bytes");
+        let hex: std::string::String = tkey.iter().map(|b| std::format!("{b:02x}")).collect();
+        let listed = |n: &mut Node| match n.pget(UiPref::FindAllow).value {
+            UiPrefVal::Keys(k) => k.to_vec(),
+            other => panic!("keys: {other:?}"),
+        };
+        let mut n = Node::new(79);
+        n.hear(&target, T0_RTC, T0_RTC + 1);
+        n.hear_named(&attacker, T0_RTC, T0_RTC + 2, hex.as_bytes());
+        // The CLI line would pick the attacker by its name (shown here, not changed).
+        let mut m = Node::new(79);
+        m.hear(&target, T0_RTC, T0_RTC + 1);
+        m.hear_named(&attacker, T0_RTC, T0_RTC + 2, hex.as_bytes());
+        assert_eq!(
+            m.console(std::format!("set find.allow {hex}").as_bytes()),
+            "OK"
+        );
+        assert_eq!(listed(&mut m), [akey], "the CLI's name-first pick");
+        // Add: the target, by key.
+        assert_eq!(n.plist(&tkey, true), UiPrefReply::Saved);
+        assert_eq!(listed(&mut n), [tkey]);
+        assert!(n.step().save.contains(SaveMask::FIND));
+        // Remove: the target's entry goes although a contact is named like its prefix.
+        assert_eq!(n.plist(&akey, true), UiPrefReply::Saved);
+        assert_eq!(n.plist(&tkey, false), UiPrefReply::Saved);
+        assert_eq!(listed(&mut n), [akey], "only the target's entry went");
+        assert_eq!(n.plist(&akey, false), UiPrefReply::Saved);
+        assert!(listed(&mut n).is_empty());
+        // A prefix that names no contact is refused.
+        let mut q = Node::new(80);
+        q.hear(&target, T0_RTC, T0_RTC + 1);
+        let short = [tkey[0], tkey[1], tkey[2], tkey[3], 0, 0, 0, 0];
+        assert!(matches!(q.plist(&short, true), UiPrefReply::Refused(_)));
     }
 }

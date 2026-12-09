@@ -37,6 +37,8 @@ mod tests;
 mod timesync;
 #[cfg(any(test, feature = "ui-tap"))]
 mod ui_host;
+#[cfg(any(test, feature = "ui-tap"))]
+mod ui_settings;
 pub mod vcontact;
 
 use core::fmt;
@@ -1674,6 +1676,12 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
             // A settings change from the screen: its saves and its restart, as the CLI's.
             fx.save |= core::mem::replace(&mut self.h().ui_save, SaveMask::NONE);
             if core::mem::take(&mut self.h().ui_reboot) {
+                fx.reboot = fx.reboot.or(Some(crate::effects::RebootKind::Normal));
+            }
+            // `poweroff` and `erase` from the screen, as the CLI asks for them.
+            fx.power_off |= core::mem::take(&mut self.h().ui_power_off);
+            if core::mem::take(&mut self.h().ui_factory_reset) {
+                fx.factory_reset = true;
                 fx.reboot = fx.reboot.or(Some(crate::effects::RebootKind::Normal));
             }
         }
