@@ -336,6 +336,12 @@ battery alert, the low-battery power-off notice and the restart notice) works as
   about 3 s later (ZephCore: 1 s): the 1 s grace, then the 2 s delay every power-off has. The
   low-battery screen appears at the power-off, about 3 s after the notice; ZephCore draws it when
   the grace starts.
+- **Two more contact slots.** The companion holds 352 contacts (450 on ZephCore's nRF54L15
+  build: 452), not 350, and `DEVICE_INFO` reports that limit. The MeshCore app counts the
+  v-contact against the limit, so on ZephCore a full 350-contact backup does not restore while
+  the v-contact is on. The second slot takes the v-contact of another node, which a backup taken
+  there carries as an ordinary contact. Going back to ZephCore with more than 350 (450) contacts
+  loses the ones past its limit.
 - **Long replies** are cut into 150-byte messages as in ZephCore, but a cut never splits a UTF-8
   character: it moves back to the character's first byte. A notice held while the clock is not
   set is cut to 127 bytes the same way (ZephCore cuts at a byte); today's notices are all ASCII.

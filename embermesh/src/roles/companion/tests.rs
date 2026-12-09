@@ -273,8 +273,9 @@ fn device_query_reports_device_info() {
 #[test]
 fn default_role_reports_zephcore_contact_count() {
     let real = DEFAULT_MAX_CONTACTS - meshcore::chat::MAX_ANON_CONTACTS;
-    assert_eq!(real, 350);
-    assert_eq!(real / 2, 175);
+    // ZephCore's 350 plus room for the v-contact in a restored full backup.
+    assert_eq!(real, 352);
+    assert_eq!(real / 2, 176);
 }
 
 #[test]

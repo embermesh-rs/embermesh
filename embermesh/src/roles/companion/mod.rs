@@ -83,9 +83,18 @@ use handler::{TELEM_PERM_ENVIRONMENT, cli_line, is_due};
 use vcontact::{VC_CONFIRM_DELAY_MS, VC_SHUTDOWN_GRACE_MS, VContact};
 
 /// Contact slots of the default build: ZephCore's `CONFIG_ZEPHCORE_MAX_CONTACTS` (350) plus
-/// the [`MAX_ANON_CONTACTS`] transient slots ZephCore keeps beside them. `C` counts every slot
-/// (as [`ChatMesh`] does), so a companion holds `C - MAX_ANON_CONTACTS` real contacts.
-pub const DEFAULT_MAX_CONTACTS: usize = 350 + MAX_ANON_CONTACTS;
+/// [`VCONTACT_HEADROOM`], plus the [`MAX_ANON_CONTACTS`] transient slots ZephCore keeps beside
+/// them. `C` counts every slot (as [`ChatMesh`] does), so a companion holds
+/// `C - MAX_ANON_CONTACTS` real contacts (352).
+pub const DEFAULT_MAX_CONTACTS: usize = 350 + VCONTACT_HEADROOM + MAX_ANON_CONTACTS;
+
+/// Real contact slots added beyond ZephCore's count, so that the v-contact does not make a full
+/// backup fail to restore. The app counts the v-contact against `DEVICE_INFO`'s contact limit,
+/// so a 350-contact backup plus the v-contact is one over ZephCore's 350. One slot covers that;
+/// the second covers a backup taken on another EmberMesh or ZephCore companion, which carries
+/// that node's v-contact as an ordinary contact, and keeps the count even (`DEVICE_INFO` sends
+/// it halved).
+pub const VCONTACT_HEADROOM: usize = 2;
 
 /// ZephCore's `CONFIG_ZEPHCORE_MAX_CHANNELS` default (`MAX_GROUP_CHANNELS`, `Kconfig`).
 pub const DEFAULT_MAX_CHANNELS: usize = 40;
