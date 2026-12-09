@@ -307,6 +307,38 @@ test = false
 bench = false
 required-features = ["nrf52840"]
 
+# The Seeed T1000-E (nRF52840, LR1110, AG3335 GNSS; dev and test only). cargo xtask builds the
+# companion and the repeater with `lr1110` and `gps`.
+[[bin]]
+name = "seeed_t1000e_companion"
+path = "src/bin/seeed_t1000e_companion.rs"
+test = false
+bench = false
+required-features = ["nrf52840", "lr1110", "gps"]
+
+[[bin]]
+name = "seeed_t1000e_repeater"
+path = "src/bin/seeed_t1000e_repeater.rs"
+test = false
+bench = false
+required-features = ["nrf52840", "lr1110", "gps"]
+
+# Tool image, not a node: the backup and restore server for the Seeed T1000-E (no external flash).
+[[bin]]
+name = "seeed_t1000e_maint"
+path = "src/bin/seeed_t1000e_maint.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+# Tool image, not a node: the wipe image for the Seeed T1000-E (no external flash).
+[[bin]]
+name = "seeed_t1000e_wipe"
+path = "src/bin/seeed_t1000e_wipe.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
 # Tool image, not a node: the backup and restore server for the Heltec Mesh Node T096 (no external flash).
 [[bin]]
 name = "heltec_t096_maint"

@@ -12,6 +12,8 @@ pub mod rak3401_1w;
 #[cfg(feature = "nrf52840")]
 pub mod rak4631;
 #[cfg(feature = "nrf52840")]
+pub mod seeed_t1000e;
+#[cfg(feature = "nrf52840")]
 pub mod xiao_nrf52840;
 
 // The nRF54L15 boards.
