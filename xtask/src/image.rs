@@ -144,7 +144,16 @@ pub struct Options {
     /// Experimental: add the `crypto-v2` feature and write `<stem>-cryptov2` files. Set only for
     /// one nRF52840 companion (see `cli`); [`features`] never adds it.
     pub crypto_v2: bool,
+    /// Bench only: add the `settings-probe` feature and write `<stem>-settings-probe` files.
+    /// Set only for the T-Deck companion (see `cli`); [`features`] never adds it.
+    pub settings_probe: bool,
 }
+
+/// The file-name suffix of the T-Deck settings-probe bench image.
+pub const SETTINGS_PROBE_SUFFIX: &str = "-settings-probe";
+/// Printed whenever the settings-probe image is built or flashed.
+pub const SETTINGS_PROBE_WARNING: &str = "BENCH IMAGE (settings-probe): it changes the node's \
+     settings on a fixed script; never flash it to a node in use";
 
 /// The file-name suffix of an experimental `crypto-v2` image.
 pub const CRYPTO_V2_SUFFIX: &str = "-cryptov2";
@@ -728,8 +737,19 @@ pub fn esp_elf_path(fw: &Path, img: &Image) -> PathBuf {
 /// apply: the heap is sized in the firmware and logged at boot.
 pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built> {
     let chip = img.chip;
-    let stem = img.stem(false);
-    let feats = features(img, false, opts.verbose).join(",");
+    let mut stem = img.stem(false);
+    let mut feats = features(img, false, opts.verbose).join(",");
+    if opts.settings_probe {
+        if img.board != Board::LilygoTdeck || img.role != Role::Companion {
+            return Err(Error::from(format!(
+                "--settings-probe only exists for the LilyGo T-Deck companion image, not {}",
+                img.bin
+            )));
+        }
+        feats.push_str(",settings-probe");
+        stem.push_str(SETTINGS_PROBE_SUFFIX);
+        println!("    {SETTINGS_PROBE_WARNING}");
+    }
     println!("==> {stem} (ESP32-S3, base {:#x})", img.base);
     let mut cargo = tools.command("cargo");
     cargo.args([
@@ -1095,7 +1115,7 @@ mod tests {
             for dev in [false, true] {
                 for verbose in [false, true] {
                     let f = features(i, dev, verbose);
-                    for bad in ["fault-test", "dev-stats", "dmg-test"] {
+                    for bad in ["fault-test", "dev-stats", "dmg-test", "settings-probe"] {
                         assert!(
                             !f.contains(&bad),
                             "{} (dev {dev}, verbose {verbose}): {f:?}",

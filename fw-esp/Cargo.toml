@@ -412,6 +412,14 @@ ui-stress = ["tdeck-ui", "dev-stats", "verbose-logs", "sd-bench"]
 # its timings. With `verbose-logs` or this feature the USB console also takes `sd ...` commands
 # (`tdeck::sd_console`).
 sd-bench = ["tdeck-ui"]
+# Bench only, never in an image for use (built only by `cargo xtask build lilygo-tdeck companion
+# --settings-probe`, as `lilygo_tdeck_companion-settings-probe`; never in `build all`; marks the
+# image a bench image, which `cargo xtask sign` refuses): the T-Deck UI loop walks a fixed script
+# through the generic settings API (it CHANGES the node's settings) and logs every step, so the
+# bench can watch the backlight and read the values back. Also needs the build-time variable
+# `EM_UI_SETTINGS_PROBE` (the walk) or `EM_UI_SETTINGS_PROBE_RESET` (brightness and screen
+# timeout back to their defaults only).
+settings-probe = ["tdeck-ui", "verbose-logs"]
 # `radio_test_esp` only (needs `EM_TEST_RADIO`): the dev radio bring-up image. Never in a node image.
 radio-test = []
 # `ota_test_esp` only (needs EM_OTA_TEST_PKG_A and EM_OTA_TEST_PKG_B). Never in a node image.

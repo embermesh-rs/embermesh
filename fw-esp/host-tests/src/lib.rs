@@ -39,6 +39,7 @@ mod chip {
 #[cfg(test)]
 #[path = "../../src/tdeck"]
 mod tdeck {
+    pub mod backlight;
     pub mod battery;
 }
 

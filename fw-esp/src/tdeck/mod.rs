@@ -13,6 +13,7 @@
 //! service. On a board that handed nothing over (any other board in a `tdeck-ui` build) both do
 //! nothing.
 
+pub mod backlight;
 pub mod battery;
 pub mod bench;
 pub mod gps;

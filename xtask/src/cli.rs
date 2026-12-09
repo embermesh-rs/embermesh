@@ -60,6 +60,9 @@ given version, Board-ID and SoftDevice (which must be the board's), and does not
 --dev builds the nRF54L15 `-dev` variant (uart-companion, debug-awake, rtt,
 hang-test; a companion also keeps its logs at DEBUG, as with VERBOSE=1).
 --target-kib and --fail-kib replace the warn and fail size gates of every image built.
+--settings-probe (build and flash, lilygo-tdeck companion only) is a bench image that changes
+the node's settings on a script (fw-esp/out/lilygo_tdeck_companion-settings-probe.*); never in
+`build all` or a signed image, never on a node in use.
 `build all` also builds the ESP32-S3 images; --no-esp leaves them out (it says so).
 Environment: ONLY=\"bin ...\" (build all), VERBOSE=1, UF2CONV=<path>, SOURCE_DATE_EPOCH,
 EMBERMESH_ALLOW_NO_GIT=1.
@@ -75,7 +78,7 @@ partition table, or a `-merged.bin` from 0x0, which also needs --replace-bootloa
 `.bin` below the bond store. xtask cannot check which board a file was built for, so
 --image-for <board> is your statement of it; it must be the board flashed. --serial and --backup <dir>, a current
 `cargo xtask backup` of this node, are required. Go back with `cargo xtask restore`. It takes no role, --image, --dev,
---dmg-test, --crypto-v2 or --erase-data.
+--dmg-test, --crypto-v2, --settings-probe or --erase-data.
 backup, restore, recover: the nRF54L15 (xiao54), the nRF52840 and the ESP32-S3 boards work.
 For xiao54, --serial is the probe selector VID:PID:SERIAL (default: NRF54_PROBE); xiao54lr
 (its LR2021 images differ from the default probe's SX1262 board) requires --serial, with no
@@ -223,6 +226,9 @@ pub struct BuildArgs {
     /// Experimental: one nRF52840 companion image with the `crypto-v2` feature, written under a
     /// `-cryptov2` name. Never part of `build all`.
     pub crypto_v2: bool,
+    /// Bench only: the T-Deck companion with the `settings-probe` feature (it changes the node's
+    /// settings), written under a `-settings-probe` name. Never part of `build all`.
+    pub settings_probe: bool,
 }
 
 /// Arguments of `flash`.
@@ -242,6 +248,9 @@ pub struct FlashArgs {
     pub dmg_test: bool,
     /// Experimental: flash the `-cryptov2` image `build --crypto-v2` wrote (nRF52840 companion).
     pub crypto_v2: bool,
+    /// Bench only: flash the `-settings-probe` image `build --settings-probe` wrote (T-Deck
+    /// companion).
+    pub settings_probe: bool,
 }
 
 /// Arguments of `flash <board> --foreign <file>`.
@@ -497,7 +506,7 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         positional.push(first);
     }
     let (mut dev, mut target_kib, mut fail_kib, mut no_esp) = (false, None, None, false);
-    let (mut dmg_test, mut crypto_v2) = (false, false);
+    let (mut dmg_test, mut crypto_v2, mut settings_probe) = (false, false, false);
     let mut extras = Vec::new();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -505,6 +514,7 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
             "--no-esp" => no_esp = true,
             "--dmg-test" => dmg_test = true,
             "--crypto-v2" => crypto_v2 = true,
+            "--settings-probe" => settings_probe = true,
             "--target-kib" => target_kib = Some(kib("--target-kib", it.next())?),
             "--fail-kib" => fail_kib = Some(kib("--fail-kib", it.next())?),
             "--bringup" => push_once(&mut extras, extra(Board::Xiao, Role::Bringup)),
@@ -538,6 +548,13 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
                     .into(),
             );
         }
+        if settings_probe {
+            return Err(
+                "--settings-probe is a bench option: it builds the T-Deck companion only, never \
+                        `build all`"
+                    .into(),
+            );
+        }
         Selection::All
     } else {
         if no_esp {
@@ -562,6 +579,7 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         }
         check_nrf52_companion("--dmg-test", dmg_test, image)?;
         check_nrf52_companion("--crypto-v2", crypto_v2, image)?;
+        check_tdeck_companion("--settings-probe", settings_probe, image)?;
         Selection::One(image, dev)
     };
     Ok(Command::Build(BuildArgs {
@@ -572,6 +590,7 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         no_esp,
         dmg_test,
         crypto_v2,
+        settings_probe,
     }))
 }
 
@@ -608,7 +627,7 @@ fn parse_sign(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
 fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
     let (mut dev, mut serial, mut positional, mut file) = (false, None, Vec::new(), None);
     let (mut erase_data, mut backup) = (false, None);
-    let (mut dmg_test, mut crypto_v2) = (false, false);
+    let (mut dmg_test, mut crypto_v2, mut settings_probe) = (false, false, false);
     let (mut foreign, mut replace_bootloader, mut built_for) = (None, false, None);
     // Flags the --foreign path refuses to see twice (the other paths keep the last value).
     const ONCE: [&str; 5] = [
@@ -634,6 +653,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
             "--dev" => dev = true,
             "--dmg-test" => dmg_test = true,
             "--crypto-v2" => crypto_v2 = true,
+            "--settings-probe" => settings_probe = true,
             "--erase-data" => erase_data = true,
             "--backup" => backup = Some(it.next().ok_or("--backup needs a directory")?),
             "--image" => file = Some(it.next().ok_or("--image needs a file")?),
@@ -651,6 +671,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
             (dev, "--dev"),
             (dmg_test, "--dmg-test"),
             (crypto_v2, "--crypto-v2"),
+            (settings_probe, "--settings-probe"),
             (erase_data, "--erase-data"),
         ];
         if let Some((_, flag)) = refused.iter().find(|(set, _)| *set) {
@@ -691,6 +712,9 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         if crypto_v2 {
             return Err("--crypto-v2 goes with <board> <role>, not with --image".into());
         }
+        if settings_probe {
+            return Err("--settings-probe goes with <board> <role>, not with --image".into());
+        }
         if file.starts_with('-') {
             return Err("file name must not start with '-'".into());
         }
@@ -716,6 +740,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
     }
     check_nrf52_companion("--dmg-test", dmg_test, image)?;
     check_nrf52_companion("--crypto-v2", crypto_v2, image)?;
+    check_tdeck_companion("--settings-probe", settings_probe, image)?;
     check_esp_options(image.board, erase_data, backup.as_deref())?;
     Ok(Command::Flash(FlashArgs {
         image,
@@ -725,6 +750,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         backup: backup.map(Into::into),
         dmg_test,
         crypto_v2,
+        settings_probe,
     }))
 }
 
@@ -793,6 +819,17 @@ fn check_nrf52_companion(flag: &str, set: bool, image: &Image) -> Result<(), Str
     {
         return Err(format!(
             "{flag} only exists for nRF52840 companion images, not {}",
+            image.bin
+        ));
+    }
+    Ok(())
+}
+
+/// `flag` (a T-Deck bench option) only goes with the T-Deck companion.
+fn check_tdeck_companion(flag: &str, set: bool, image: &Image) -> Result<(), String> {
+    if set && (image.board != Board::LilygoTdeck || image.role != crate::table::Role::Companion) {
+        return Err(format!(
+            "{flag} only exists for the LilyGo T-Deck companion image, not {}",
             image.bin
         ));
     }
@@ -1081,6 +1118,54 @@ mod tests {
         ] {
             assert!(p(bad).unwrap_err().contains("--dmg-test"), "{bad}");
         }
+    }
+
+    #[test]
+    fn settings_probe_is_a_bench_option_for_the_tdeck_companion() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        match parse(s(&[
+            "build",
+            "lilygo-tdeck",
+            "companion",
+            "--settings-probe",
+        ])) {
+            Ok(Command::Build(a)) => assert!(a.settings_probe),
+            other => panic!("{other:?}"),
+        }
+        match parse(s(&["build", "lilygo-tdeck", "companion"])) {
+            Ok(Command::Build(a)) => assert!(!a.settings_probe),
+            other => panic!("{other:?}"),
+        }
+        let all = parse(s(&["build", "all", "--settings-probe"])).unwrap_err();
+        assert!(all.contains("never"), "{all}");
+        for bad in [
+            ["build", "xiao-esp32s3", "companion", "--settings-probe"],
+            ["build", "xiao", "companion", "--settings-probe"],
+        ] {
+            let e = parse(s(&bad)).unwrap_err();
+            assert!(e.contains("T-Deck"), "{e}");
+        }
+        match parse(s(&[
+            "flash",
+            "lilygo-tdeck",
+            "companion",
+            "--settings-probe",
+            "--serial",
+            "AA:BB:CC:DD:EE:FF",
+        ])) {
+            Ok(Command::Flash(a)) => assert!(a.settings_probe),
+            other => panic!("{other:?}"),
+        }
+        let e = parse(s(&[
+            "flash",
+            "xiao-esp32s3",
+            "companion",
+            "--settings-probe",
+            "--serial",
+            "AA:BB:CC:DD:EE:FF",
+        ]))
+        .unwrap_err();
+        assert!(e.contains("T-Deck"), "{e}");
     }
 
     #[test]

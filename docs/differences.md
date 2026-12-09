@@ -370,15 +370,31 @@ from it:
   RSSI and time. It is kept in RAM
   only, holds no packet contents, and is separate from the repeater's `log` command and the app's
   `LOG_RX_DATA` pushes, which are unchanged.
-- Settings on the device: the Device page edits the node name, the Radio page the radio preset
-  and the TX power. Each change is confirmed on screen and then runs as the CLI command it stands
-  for (`set name`, `set radio`, `set tx`, `reboot`), with the CLI's checks, saving and restart
-  rule: a name with `[ ] \ : , ? *` is refused, and a radio or power change applies after a
-  restart (a radio change stops transmitting until then, as after `set radio`), which the screen
-  offers. The radio can only be set to one of the MeshCore community's suggested regional
-  presets (the list the MeshCore app shows, without the deprecated ones; no free frequency
-  entry); a preset's path hash size is not set from the screen. The TX power stays within -9 dBm
-  and the board's cap.
+- Settings on the device: the Settings pages edit the node's live settings. Each one with a CLI
+  command is changed by running exactly that command (`set name`, `set radio`, `set tx`,
+  `set af`, `set path.hash.mode`, `set multi.acks`, `set radio.rxgain`, `set rxduty`,
+  `set cad.auto`, `set cad.offset`, `set probe.interval`, `set cad.busycap`, `set repeat`,
+  `set ble.name`, `set v.contact`, `set v.batteryalert`, `set flood.retry`,
+  `set flood.retry.wait`, `dmg on|off` and `set dmg.all`, `set meshtimesync`, `set tz.offset`,
+  `set advert.loc`, `set lat`, `set lon`, `gps on|off`, `set gps duty`, `gps firstfix`,
+  `set gps standby`, `gps setloc`, `set contacts.overflow`, `set find.allow`, `set find.deny`,
+  `reboot`, `poweroff` and `erase`), with the CLI's checks, saving and restart rule; a refusal
+  shows the CLI's reply. The settings that only the phone app sets (manual add, the auto-add
+  types, overwrite oldest and hop limit, the three telemetry modes, the Bluetooth PIN) are checked
+  against the app command's and the prefs loader's ranges and written to the same prefs fields,
+  so the app reads back what the screen set; Bluetooth on/off (the `ble_off` pref, no CLI) and
+  the PIN apply after a restart. The default flood scope is shown, not edited. A part the board
+  lacks (a GPS, a switchable FEM) is refused before its CLI line, because some of those lines
+  store the value even when they answer "unsupported". The factory reset is the CLI's `erase`.
+  The radio presets are the MeshCore community's suggested regional ones (without the deprecated
+  ones); a preset's path hash size is not set from the screen. The TX power stays within -9 dBm
+  and the board's cap. `set tz.offset` takes hours; the screen steps in minutes and sends hours
+  with two decimals.
+- The display prefs `scr_off` (screen timeout, 5-300 s, 60 s when unset), `bright` (10-100 %,
+  full when unset) and `wake` (wake the screen on a message while no app is connected) are
+  ZephCore's keys; the T-Deck edits and uses them. The backlight has 16 steps, so the brightness
+  goes in steps of about 6 %, and the lowest setting is still lit. `msg_lt` (the message light)
+  is not offered: the T-Deck has no LED.
 - The chat view puts a day divider ("Today", "Yesterday", a weekday within the last week, else
   the date) above the first message of each day, while the node's clock is set. Days, like every
   time on the screen, are UTC.

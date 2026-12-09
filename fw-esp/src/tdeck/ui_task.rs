@@ -21,6 +21,10 @@
 //! screen drawn into the panel's memory, DISPON, and only then the backlight, so the old picture
 //! never shows.
 //!
+//! The backlight runs at the brightness setting ([`UiBridge::backlight_pct`]: the saved value,
+//! or the preview while its editor is open) through the pulse dimmer ([`Backlight`]); it is set
+//! again on every turn, which sends pulses only when the level changed.
+//!
 //! When the backup passphrase page closes, the strip buffer is wiped: its last strip may still
 //! hold the words' pixels. Input times go to [`super::note_input`] (the storage task writes its
 //! journal when the UI is idle).
@@ -41,6 +45,7 @@ use esp_hal::dma::DmaTxBuf;
 use esp_hal::gpio::{AnyPin, Output};
 use log::{error, info};
 
+use super::backlight::Backlight;
 use super::input::INPUT;
 use super::st7789::St7789;
 use crate::chip::shared_spi::{DisplaySpi, STRIP_BYTES, STRIP_PIXELS as BUS_STRIP_PIXELS, Window};
@@ -141,11 +146,8 @@ fn sync_or_tick(ui: &mut Ui, node: &mut UiHandle, bridge: &UiBridge, now: u32) {
 /// then ends with the backlight off, and the radio and BLE carry on.
 #[embassy_executor::task]
 pub async fn ui_task(parts: DisplayParts) {
-    let DisplayParts {
-        cs,
-        dc,
-        mut backlight,
-    } = parts;
+    let DisplayParts { cs, dc, backlight } = parts;
+    let mut backlight = Backlight::new(backlight);
     // The panel and the card share the rail and the bus: wait for the rail, and put the card
     // into SPI mode before the panel's first command.
     super::power_settled().await;
@@ -162,7 +164,7 @@ pub async fn ui_task(parts: DisplayParts) {
         return;
     };
     if cfg!(any(feature = "verbose-logs", feature = "ui-stress")) {
-        backlight.set_high();
+        backlight.set_pct(100);
         buf = super::bench::run(&mut lcd, buf).await;
     }
     let mut node: UiHandle = UI_BRIDGE.handle();
@@ -170,8 +172,8 @@ pub async fn ui_task(parts: DisplayParts) {
     let mut ui = Ui::new();
     let _ = ui.take_dirty();
     let (strips, failed) = paint(&mut lcd, &ui, buf, &DirtyList::full(), Pace::Yield).await;
-    // Light only a drawn picture.
-    backlight.set_high();
+    // Light only a drawn picture (at full brightness until the settings were read).
+    backlight.set_pct(UI_BRIDGE.backlight_pct());
     // The splash's timer starts now that it can be seen. `tick` reads nothing from the node.
     ui.tick(&mut node, now_ms());
     let _ = ui.take_dirty();
@@ -220,14 +222,25 @@ mod normal {
         ui: &mut Ui,
         node: &mut UiHandle,
         mut strips: DmaTxBuf,
-        backlight: &mut Output<'static>,
+        backlight: &mut Backlight,
     ) -> ! {
         let mut pass_open = false;
         // The splash was up at the last frame (the first Home frame goes out in one burst).
         let mut splash_was_open = ui.splash_open();
         // When the panel last went to sleep (for the bench's sleep probe).
         let mut slept_at: Option<u32> = None;
+        #[cfg(feature = "settings-probe")]
+        let mut settings_probe = super::probe::Probe::new();
         loop {
+            #[cfg(feature = "settings-probe")]
+            if super::probe::ON && UI_BRIDGE.is_ready() && settings_probe.poll(node, now_ms()) {
+                // Keep the screen lit for the bench's photos of the brightness steps.
+                ui.input(
+                    em_ui::InputEvent::Key(em_ui::Key::Other(0x01)),
+                    node,
+                    now_ms(),
+                );
+            }
             let mut probed = false;
             if let (Some(probe), Some(at)) = (SLEEP_PROBE_MS, slept_at)
                 && now_ms().wrapping_sub(at) >= probe
@@ -259,6 +272,13 @@ mod normal {
                 .min(probe_left.unwrap_or(IDLE_MS));
             // The probe key is drawn at once, as a real key is.
             let wait_ms = if probed { 0 } else { wait_ms };
+            // The settings probe steps on a one-second tick.
+            #[cfg(feature = "settings-probe")]
+            let wait_ms = if super::probe::ON {
+                wait_ms.min(1000)
+            } else {
+                wait_ms
+            };
             match select3(
                 INPUT.receive(),
                 UI_BRIDGE.changed(),
@@ -318,9 +338,9 @@ mod normal {
                         Err(e) => log::warn!("ui: panel did not turn on: {e:?}"),
                     }
                 }
-                backlight.set_high();
+                backlight.set_pct(UI_BRIDGE.backlight_pct());
             } else {
-                backlight.set_low();
+                backlight.off();
                 // Fully off: the panel's own drivers too, not only the backlight.
                 if !lcd.is_asleep() {
                     match lcd.sleep().await {
@@ -342,6 +362,213 @@ mod normal {
             if ui.screen_on() {
                 splash_was_open = ui.splash_open();
             }
+        }
+    }
+}
+
+/// Bench builds only (feature `settings-probe`, `cargo xtask build lilygo-tdeck companion
+/// --settings-probe`, and the build-time variable `EM_UI_SETTINGS_PROBE` set): a fixed walk through the generic settings API, for the bench
+/// to watch the backlight and read the values back over the CLI and the companion protocol.
+/// It CHANGES the node's settings: the brightness and the screen timeout are put back at the
+/// end (as the explicit values they read as, 100 % and 60 s when unset); the airtime factor,
+/// flood retries, time zone, telemetry base mode and auto-add hop limit stay changed for the
+/// bench to read back and set back over the CLI and the companion protocol. Each step and result
+/// is logged. Never in an image for use.
+#[cfg(all(feature = "settings-probe", not(feature = "ui-stress")))]
+mod probe {
+    use em_ui::model::{SettingId, SettingValue, UiNode};
+    use log::info;
+
+    use super::now_ms;
+
+    /// Built with the probe.
+    pub(super) const ON: bool = option_env!("EM_UI_SETTINGS_PROBE").is_some() || RESET_ONLY;
+    /// Built with `EM_UI_SETTINGS_PROBE_RESET` set instead: only set the brightness and the
+    /// screen timeout to their defaults (100 %, 60 s), for a bench node left otherwise.
+    const RESET_ONLY: bool = option_env!("EM_UI_SETTINGS_PROBE_RESET").is_some();
+
+    /// The `reset-display` walk.
+    const RESET_STEPS: [(u32, Do); 4] = [
+        (
+            20_000,
+            Do::Set(SettingId::Brightness, SettingValue::Int(100)),
+        ),
+        (
+            2_000,
+            Do::Set(SettingId::ScreenTimeout, SettingValue::Int(60)),
+        ),
+        (2_000, Do::Mark("done")),
+        (u32::MAX, Do::Mark("never")),
+    ];
+
+    /// What a step does.
+    enum Do {
+        /// Remember the values of [`TOUCHED`].
+        Save,
+        /// Set a value (logged with its result).
+        Set(SettingId, SettingValue),
+        /// Expect the check to refuse this value (logged).
+        Refuse(SettingId, SettingValue),
+        /// Log a marker for the bench.
+        Mark(&'static str),
+        /// Put back the remembered values.
+        Restore,
+    }
+
+    /// The settings the probe puts back.
+    const TOUCHED: [SettingId; 2] = [SettingId::Brightness, SettingId::ScreenTimeout];
+    /// The settings the probe leaves changed (their first values are logged).
+    const LEFT_CHANGED: [SettingId; 5] = [
+        SettingId::AirtimeFactor,
+        SettingId::FloodRetries,
+        SettingId::TimeZone,
+        SettingId::TelemetryBase,
+        SettingId::AutoAddMaxHops,
+    ];
+
+    /// The walk: how long to wait before each step (ms), then the step.
+    const STEPS: [(u32, Do); 22] = [
+        (20_000, Do::Save),
+        (1_000, Do::Set(SettingId::Brightness, SettingValue::Int(10))),
+        (
+            30_000,
+            Do::Set(SettingId::Brightness, SettingValue::Int(50)),
+        ),
+        (
+            30_000,
+            Do::Set(SettingId::Brightness, SettingValue::Int(100)),
+        ),
+        (
+            30_000,
+            Do::Set(SettingId::Brightness, SettingValue::Int(30)),
+        ),
+        (3_000, Do::Set(SettingId::Brightness, SettingValue::Int(80))),
+        (
+            3_000,
+            Do::Set(SettingId::Brightness, SettingValue::Int(100)),
+        ),
+        (
+            3_000,
+            Do::Set(SettingId::AirtimeFactor, SettingValue::Int(5)),
+        ),
+        (
+            2_000,
+            Do::Set(SettingId::FloodRetries, SettingValue::Int(2)),
+        ),
+        (2_000, Do::Set(SettingId::TimeZone, SettingValue::Int(330))),
+        (
+            2_000,
+            Do::Set(SettingId::TelemetryBase, SettingValue::Int(1)),
+        ),
+        (
+            2_000,
+            Do::Set(SettingId::AutoAddMaxHops, SettingValue::Int(7)),
+        ),
+        (
+            2_000,
+            Do::Refuse(SettingId::Brightness, SettingValue::Int(5)),
+        ),
+        (
+            1_000,
+            Do::Refuse(SettingId::ScreenTimeout, SettingValue::Int(301)),
+        ),
+        (
+            1_000,
+            Do::Refuse(SettingId::TelemetryBase, SettingValue::Int(3)),
+        ),
+        (1_000, Do::Set(SettingId::CadOffset, SettingValue::Int(99))),
+        (
+            2_000,
+            Do::Set(SettingId::ScreenTimeout, SettingValue::Int(15)),
+        ),
+        (2_000, Do::Mark("readback window open (90 s)")),
+        (90_000, Do::Mark("readback window closed")),
+        (1_000, Do::Restore),
+        (5_000, Do::Mark("done")),
+        (u32::MAX, Do::Mark("never")),
+    ];
+
+    /// Where the walk is.
+    pub(super) struct Probe {
+        step: usize,
+        at: Option<u32>,
+        saved: heapless::Vec<(SettingId, SettingValue), 8>,
+        /// The setting the last step changed: read back and logged before the next step (the
+        /// UI takes the change's result itself).
+        last: Option<SettingId>,
+    }
+
+    impl Probe {
+        pub(super) fn new() -> Self {
+            Probe {
+                step: 0,
+                at: None,
+                saved: heapless::Vec::new(),
+                last: None,
+            }
+        }
+
+        /// Logs a result that came, then runs the next step when due.
+        /// Returns true when a brightness step ran (the caller wakes the screen for it).
+        pub(super) fn poll(&mut self, node: &mut dyn UiNode, now: u32) -> bool {
+            let at = *self.at.get_or_insert(now);
+            let steps: &[(u32, Do)] = if RESET_ONLY { &RESET_STEPS } else { &STEPS };
+            let Some((wait, what)) = steps.get(self.step) else {
+                return false;
+            };
+            if now.wrapping_sub(at) < *wait {
+                return false;
+            }
+            if let Some(id) = self.last.take()
+                && let Some(s) = node.setting(id)
+            {
+                info!(
+                    "settings probe: now {id:?} = {:?} (pending {:?})",
+                    s.value, s.pending
+                );
+            }
+            let wake = matches!(what, Do::Set(SettingId::Brightness, _));
+            match what {
+                Do::Save => {
+                    self.saved.clear();
+                    for id in TOUCHED {
+                        if let Some(s) = node.setting(id) {
+                            let _ = self.saved.push((id, s.value));
+                        }
+                    }
+                    info!("settings probe: saved {} values", self.saved.len());
+                    // The ones left changed, for the bench to set back.
+                    for id in LEFT_CHANGED {
+                        if let Some(s) = node.setting(id) {
+                            info!("settings probe: before {id:?} = {:?}", s.value);
+                        }
+                    }
+                }
+                Do::Set(id, v) => {
+                    let r = node.setting_set(*id, v);
+                    info!("settings probe: set {id:?} = {v:?}: queued {r:?}");
+                    self.last = Some(*id);
+                }
+                Do::Refuse(id, v) => {
+                    let r = node.setting_check(*id, v);
+                    info!("settings probe: check {id:?} = {v:?}: {r:?}");
+                }
+                Do::Mark(m) => info!("settings probe: {m}"),
+                Do::Restore => {
+                    if let Some((id, v)) = self.saved.pop() {
+                        let r = node.setting_set(id, &v);
+                        info!("settings probe: restore {id:?} = {v:?}: queued {r:?}");
+                        self.last = Some(id);
+                        // Stay on this step until the list is empty.
+                        self.at = Some(now_ms());
+                        return false;
+                    }
+                    info!("settings probe: restored");
+                }
+            }
+            self.step += 1;
+            self.at = Some(now);
+            wake
         }
     }
 }
@@ -481,7 +708,7 @@ mod stress {
         ui: &mut Ui,
         node: &mut UiHandle,
         mut strips: DmaTxBuf,
-        backlight: &mut Output<'static>,
+        backlight: &mut Backlight,
     ) -> ! {
         info!("ui-stress: full redraws without pause; screen walk starts at home");
 
@@ -534,7 +761,7 @@ mod stress {
             }
             ui.tick(node, now);
             let _ = ui.take_dirty();
-            backlight.set_high();
+            backlight.set_pct(UI_BRIDGE.backlight_pct());
             let (s, f) = paint(lcd, ui, strips, &DirtyList::full(), Pace::Yield).await;
             strips = s;
             let open = ui.passphrase_open();

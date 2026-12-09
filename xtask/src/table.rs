@@ -609,7 +609,14 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 868;
 /// 1319.3 KiB (1,350,960 bytes), so 1320 left under 1 KiB. The T-Deck image is development only
 /// and still growing (GPS, then the apps), and a target within a KiB of the image warns on every
 /// small change; 1336 KiB is the measured size plus 16 KiB, rounded up to the next 8 KiB.
-const ESP_TDECK_TARGET: u32 = 1336;
+/// Raised from 1336 to 1408 KiB for the full on-screen settings: the generic settings API
+/// (em-ui's setting descriptors and checks, the bridge's copy of every setting), the node's
+/// setters (each CLI-backed setting run as its CLI line, the app-only ones checked and written
+/// directly), the editors and pages of the COARSE UI's Settings (numbers, enums, bits, text, PIN,
+/// lists, custom radio, the danger zone) and the backlight's pulse dimmer: measured 1390.5 KiB
+/// (1,423,824 bytes), about 71 KiB more; 1408 KiB is that plus 16 KiB, rounded up to the next
+/// 8 KiB.
+const ESP_TDECK_TARGET: u32 = 1408;
 
 use Board::{
     HeltecT1, LilygoTdeck, Rak3112, Rak3401, Rak4631, Techo, Xiao, Xiao54, Xiao54Lr2021,

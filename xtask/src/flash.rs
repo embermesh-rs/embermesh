@@ -247,13 +247,23 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
     }
     match img.chip {
         Chip::Esp32s3 => {
-            let elf = root.join("fw-esp/out").join(format!("{stem}.elf"));
+            let mut name = stem.clone();
+            if args.settings_probe {
+                println!("    {}", crate::image::SETTINGS_PROBE_WARNING);
+                name.push_str(crate::image::SETTINGS_PROBE_SUFFIX);
+            }
+            let elf = root.join("fw-esp/out").join(format!("{name}.elf"));
             if !elf.is_file() {
                 return Err(Error::from(format!(
-                    "{} not found; run `cargo xtask build {} {}` first",
+                    "{} not found; run `cargo xtask build {} {}{}` first",
                     elf.display(),
                     img.board,
-                    img.role
+                    img.role,
+                    if args.settings_probe {
+                        " --settings-probe"
+                    } else {
+                        ""
+                    }
                 )));
             }
             crate::backup::flash_elf(root, img.board, &elf, args.serial.as_deref(), &esp)
@@ -633,6 +643,7 @@ mod tests {
                 backup: None,
                 dmg_test: false,
                 crypto_v2: false,
+                settings_probe: false,
             };
             // Refused before the (missing) image or the serial is looked at.
             let e = flash(Path::new("/nonexistent-root"), &args)
@@ -652,6 +663,7 @@ mod tests {
             backup: None,
             dmg_test: false,
             crypto_v2: false,
+            settings_probe: false,
         };
         // Refused before the (missing) image is even looked for.
         let e = flash(
