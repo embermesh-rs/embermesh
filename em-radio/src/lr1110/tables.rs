@@ -236,11 +236,12 @@ pub fn suppress_header_error(raw: u32) -> u32 {
     }
 }
 
-/// Command status of a stat1 byte, decoded as SWDR001 does
-/// (`lr11xx_system_convert_stat1_byte_to_enum`: shifted, not masked), so a
-/// byte with any bit above bit 3 set (MISO floating high) is never CMD_DATA.
+/// Command status of a stat1 byte: bits 3:1. Bits 7:4 are reserved and
+/// ignored (ZephCore `lr11xx_hal_zephyr.c` masks too), so a chip that sets one
+/// still reads as CMD_DATA. The mask is three bits wide, not two: a
+/// floating-high MISO (0xFF) gives 7, never CMD_DATA (3).
 pub fn cmd_status(stat1: u8) -> u8 {
-    stat1 >> 1
+    (stat1 >> 1) & 0x07
 }
 
 /// Chip mode of a stat2 byte (bits 3:1).
@@ -527,7 +528,12 @@ mod tests {
         assert_eq!(cmd_status(0x00), 0);
         // A floating-high MISO is not CMD_DATA (a 2-bit mask would say it is).
         assert_ne!(cmd_status(0xFF), CMD_STATUS_DATA);
-        assert_ne!(cmd_status(0x16), CMD_STATUS_DATA);
+        assert_eq!(cmd_status(0xFF), 7);
+        // Reserved bits 7:4 do not hide CMD_DATA.
+        assert_eq!(cmd_status(0x16), CMD_STATUS_DATA);
+        assert_eq!(cmd_status(0xF6), CMD_STATUS_DATA);
+        assert_eq!(cmd_status(0x87), CMD_STATUS_DATA);
+        assert_eq!(cmd_status(0x14), 2);
         // Stat2: bit 0 from flash, bits 3:1 chip mode, 7:4 reset status.
         assert_eq!(chip_mode(0x09), CHIP_MODE_RX);
         assert_eq!(chip_mode(0x23), 1);

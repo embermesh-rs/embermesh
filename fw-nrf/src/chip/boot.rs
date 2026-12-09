@@ -134,7 +134,8 @@ pub fn wait_released(w: WakePin, max_ms: u32) {
     embassy_time::block_for(embassy_time::Duration::from_millis(50));
 }
 
-/// Enters System OFF; only a reset or the `wake` pin going low gets out (the chip then resets).
+/// Enters System OFF; only a reset or the `wake` pin going to its active level gets out (the chip then
+/// resets): low for an active-low pin, high for an active-high one (`WakePin::active_high`).
 pub fn system_off(wake: Option<WakePin>) -> ! {
     retained::store_estimate();
     clear_marker();

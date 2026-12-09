@@ -100,6 +100,9 @@ pub static SPEC: BoardSpec = BoardSpec {
     // No board battery curve: ZephCore's default, `battery_curve_default.ocv_mv[0]`.
     battery_full_mv: OCV_GENERIC[0],
     // `user_button`: P0.06, GPIO_ACTIVE_HIGH, external pull-down (`sw0`, the wake-up source).
+    // Here `wait_released` is a no-op: without a button task the P0.06 input buffer is not
+    // connected, so the pin always reads low and the wait ends at once. No button triggers
+    // power-off on this board; the pin only wakes the chip from System OFF.
     wake_button: Some(WakePin {
         port: 0,
         pin: 6,

@@ -72,6 +72,8 @@ struct Fake {
     busy_clears_on_reset: bool,
     sleeping: bool,
     reset_log: Vec<bool>,
+    /// GetStatus reads return all ones (MISO floating high).
+    status_ones: bool,
 }
 
 type Shared = Rc<RefCell<Fake>>;
@@ -111,6 +113,7 @@ impl Fake {
             busy_clears_on_reset: false,
             sleeping: false,
             reset_log: Vec::new(),
+            status_ones: false,
         }))
     }
 
@@ -221,6 +224,9 @@ impl Fake {
             }
             None => {
                 self.log.push(Frame::Status);
+                if self.status_ones {
+                    return std::vec![0xFF; 6];
+                }
                 self.status_stream(self.last_status)
             }
         }
@@ -537,16 +543,51 @@ fn probe_retries_a_read_that_lost_the_busy_race() {
     assert_eq!(block_on(d.probe()).unwrap().version, 0x0307);
     assert_eq!(f.borrow().count(GET_VERSION), 6);
 
-    // Every answer to the kept read stale: not found, with the stat1 seen.
+    // Every answer of the first cycle stale: the second cycle finds it.
     let f = Fake::lr1110();
     f.borrow_mut().stale = 6;
+    let mut d = dut(&f);
+    assert_eq!(block_on(d.probe()).unwrap().version, 0x0307);
+    assert_eq!(f.borrow().count(GET_VERSION), 8);
+    assert_eq!(f.borrow().reset_log, [false, true, false, true]);
+
+    // Three cycles of stale answers: not found, with the stat1 seen.
+    let f = Fake::lr1110();
+    f.borrow_mut().stale = 18;
     let mut d = dut(&f);
     assert!(matches!(
         block_on(d.probe()),
         Err(Error::NotFound { stat1: 0x04, .. })
     ));
-    assert_eq!(f.borrow().count(GET_VERSION), 6);
+    assert_eq!(f.borrow().count(GET_VERSION), 18);
+    assert_eq!(
+        f.borrow().reset_log,
+        [false, true, false, true, false, true]
+    );
     assert_eq!(d.version(), None);
+}
+
+#[test]
+fn probe_stops_at_once_on_bootloader_or_wrong_chip() {
+    let f = Fake::lr1110();
+    {
+        let mut fk = f.borrow_mut();
+        fk.version = [0x22, 0xDF, 0x01, 0x02];
+        fk.from_flash = false;
+    }
+    assert!(matches!(
+        block_on(dut(&f).probe()),
+        Err(Error::Bootloader { .. })
+    ));
+    assert_eq!(f.borrow().reset_log, [false, true]);
+
+    let f = Fake::lr1110();
+    f.borrow_mut().version = [0x22, 0x02, 0x01, 0x01];
+    assert!(matches!(
+        block_on(dut(&f).probe()),
+        Err(Error::NotFound { stat1: 0x06, .. })
+    ));
+    assert_eq!(f.borrow().reset_log, [false, true]);
 }
 
 #[test]
@@ -1492,4 +1533,55 @@ fn release_returns_the_parts() {
     let d = dut(&f);
     let (_spi, _pins, _delay) = d.release();
     assert!(f.borrow().log.is_empty());
+}
+
+// --- status hardening ----------------------------------------------------
+
+#[test]
+fn stale_header_infos_or_packet_status_is_not_trusted() {
+    for (op, want) in [
+        (GET_LORA_RX_HEADER_INFOS, Error::InvalidFrameLength(0)),
+        (GET_PACKET_STATUS, Error::InvalidFrameLength(5)),
+    ] {
+        let f = Fake::lr1110();
+        let mut d = receiving(&f);
+        {
+            let mut fk = f.borrow_mut();
+            fk.rx_len = 5;
+            fk.stale_op = Some(op);
+        }
+        raise(&f, IRQ_RX_DONE);
+        block_on(d.take_irq()).unwrap();
+        f.borrow_mut().log.clear();
+        let mut buf = [0u8; 255];
+        assert_eq!(block_on(d.read_rx(&mut buf)), Err(want));
+        let fk = f.borrow();
+        assert_eq!(fk.count(READ_BUFFER8), 0);
+        assert_eq!(fk.count(CLEAR_RX_BUFFER), 1);
+        assert_eq!(fk.mode, 4, "back in RX");
+    }
+}
+
+#[test]
+fn all_ones_status_is_a_bus_fault_not_an_irq() {
+    let f = Fake::lr1110();
+    let mut d = receiving(&f);
+    f.borrow_mut().status_ones = true;
+    assert_eq!(block_on(d.take_irq()), Err(Error::BusFault));
+    assert_eq!(block_on(d.irq_status()), Err(Error::BusFault));
+    // No frame was announced, and the chip is not asked to read one.
+    let mut buf = [0u8; 255];
+    assert_eq!(block_on(d.read_rx(&mut buf)), Err(Error::NoFrame));
+    // The bus coming back clears the fault.
+    f.borrow_mut().status_ones = false;
+    assert_eq!(block_on(d.take_irq()).unwrap(), Irq::empty());
+}
+
+#[test]
+fn probe_with_floating_status_read_is_not_found_or_a_bus_fault() {
+    // Version answers are fine, only the status read floats: an error, no panic.
+    let f = Fake::lr1110();
+    f.borrow_mut().status_ones = true;
+    assert_eq!(block_on(dut(&f).probe()), Err(Error::BusFault));
+    assert_eq!(f.borrow().reset_log.len(), 6, "three cycles");
 }

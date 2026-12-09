@@ -105,6 +105,13 @@ const RECAL_SETTLE_MS: u32 = 10;
 /// Attempts at a two-window read before the answer is taken as it is.
 const READ_ATTEMPTS: usize = 3;
 
+/// Reset-and-identify cycles in [`probe`](LoRaChip::probe), as ZephCore
+/// `lr11xx_hw_init`.
+const PROBE_ATTEMPTS: usize = 3;
+
+/// Wait between probe cycles, in milliseconds.
+const PROBE_RETRY_MS: u32 = 10;
+
 /// Image calibration margin around the carrier at configure time, MHz.
 const IMAGE_CAL_MARGIN_MHZ: u32 = 2;
 
@@ -181,6 +188,9 @@ pub enum Error<S> {
     HeaderWithoutCrc,
     /// RX_DONE with a length outside 1..=255.
     InvalidFrameLength(u8),
+    /// A GetStatus read came back all ones (stat1 0xFF, IRQ word
+    /// 0xFFFFFFFF): MISO floating high, not a chip. Never acted on.
+    BusFault,
 }
 
 /// Which chip DIOs drive the board's RF switch, and when.
@@ -451,10 +461,13 @@ where
             .transaction(&mut [Operation::TransferInPlace(&mut b)])
             .await
             .map_err(Error::Spi)?;
-        Ok(Status {
-            stat2: b[1],
-            irq: u32::from_be_bytes([b[2], b[3], b[4], b[5]]),
-        })
+        let irq = u32::from_be_bytes([b[2], b[3], b[4], b[5]]);
+        // A floating MISO would read as every IRQ at once (a spurious
+        // TX_DONE, RX_DONE, ...): a bus fault, not a status.
+        if b[0] == 0xFF && irq == u32::MAX {
+            return Err(Error::BusFault);
+        }
+        Ok(Status { stat2: b[1], irq })
     }
 
     async fn get_errors(&mut self) -> Res<u16, SPI::Error> {
@@ -534,10 +547,10 @@ where
         let mut version = [0u8; 4];
         self.read(GET_VERSION, &[], &mut version).await?;
         let stat1 = self.read(GET_VERSION, &[], &mut version).await?;
-        let status = self.get_status().await?;
         if tables::cmd_status(stat1) != CMD_STATUS_DATA {
             return Err(Error::NotFound { stat1, version });
         }
+        let status = self.get_status().await?;
         if version[1] == TYPE_BOOTLOADER || !tables::runs_from_flash(status.stat2) {
             return Err(Error::Bootloader { version });
         }
@@ -664,7 +677,11 @@ where
             return Err(Error::Header);
         }
         let mut info = [0u8; 1];
-        self.read(GET_LORA_RX_HEADER_INFOS, &[], &mut info).await?;
+        let stat1 = self.read(GET_LORA_RX_HEADER_INFOS, &[], &mut info).await?;
+        // A stale window carries the status stream, not the header bits.
+        if tables::cmd_status(stat1) != CMD_STATUS_DATA {
+            return Err(Error::InvalidFrameLength(0));
+        }
         if info[0] & RX_HEADER_CRC_ON == 0 {
             return Err(Error::HeaderWithoutCrc);
         }
@@ -680,7 +697,10 @@ where
             return Err(Error::InvalidFrameLength(len));
         }
         let mut ps = [0u8; 3];
-        self.read(GET_PACKET_STATUS, &[], &mut ps).await?;
+        let stat1 = self.read(GET_PACKET_STATUS, &[], &mut ps).await?;
+        if tables::cmd_status(stat1) != CMD_STATUS_DATA {
+            return Err(Error::InvalidFrameLength(len));
+        }
         let (rssi_dbm, snr_q4) = tables::packet_status(ps);
         let frame = &mut buf[..usize::from(len)];
         let stat1 = self.read(READ_BUFFER8, &[start, len], frame).await?;
@@ -741,7 +761,8 @@ where
     type Error = Error<SPI::Error>;
 
     /// Reset pulse (a GPIO, not a bus write), then GetVersion twice and
-    /// GetStatus, reads only. [`Error::NotFound`] unless the answer reports
+    /// GetStatus, reads only. Up to three such cycles, 10 ms apart, while
+    /// nothing answers; a bootloader or another chip type ends it at once. [`Error::NotFound`] unless the answer reports
     /// CMD_DATA and the LR1110 type; [`Error::Bootloader`] for a chip in its
     /// bootloader (type 0xDF, or stat2 not running from flash). Any
     /// application firmware is accepted; below [`MIN_FW_SYNC_WORD`] the
@@ -750,7 +771,24 @@ where
         self.version = None;
         self.hw = None;
         self.cfg = None;
-        let v = self.identify().await?;
+        let mut attempt = 1;
+        let v = loop {
+            match self.identify().await {
+                Ok(v) => break v,
+                // The chip answered, and is not one we can use: no retry.
+                Err(e @ Error::Bootloader { .. }) => return Err(e),
+                Err(e @ Error::NotFound { stat1, .. })
+                    if tables::cmd_status(stat1) == CMD_STATUS_DATA =>
+                {
+                    return Err(e);
+                }
+                Err(e) if attempt >= PROBE_ATTEMPTS => return Err(e),
+                Err(_) => {
+                    attempt += 1;
+                    self.delay.delay_ms(PROBE_RETRY_MS).await;
+                }
+            }
+        };
         self.version = Some(v);
         Ok(ChipInfo {
             kind: LoraChipKind::Lr1110,
