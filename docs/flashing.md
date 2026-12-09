@@ -12,6 +12,7 @@ EmberMesh without a cable, see [ota.md](ota.md).
 | LilyGo T-Echo | nRF52840 | UF2 drive | [nRF52840 boards](#nrf52840-boards-uf2) |
 | RAK4631 WisBlock core | nRF52840 | UF2 drive. Untested on hardware; development and test only, not released | [RAK4631](#rak4631-untested) |
 | Heltec Mesh Node T096 | nRF52840 | UF2 drive | [Heltec T096](#heltec-t096) |
+| Seeed T1000-E | nRF52840 | UF2 drive (label `T1000-E`). Untested on hardware; development and test only, not released | [Seeed T1000-E](#seeed-t1000-e-untested) |
 | Seeed XIAO nRF54L15 | nRF54L15 | SWD with the tools in `fw-nrf/tools/` | [nRF54L15](#xiao-nrf54l15-swd) |
 | Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | `cargo xtask flash` over USB (`espflash`) | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
 | RAK3112 (the ESP32-S3 module on the RAK3312 core) | ESP32-S3 | `cargo xtask flash` over USB. Development and test only; not released | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
@@ -364,6 +365,31 @@ cargo xtask flash rak4631 sensor --serial <SERIAL>
   node has no button, and after `poweroff` only a reset or power cycle wakes it.
 - **Sensors.** RAK1901 and RAK1906 modules in the WisBlock sensor slots are found at boot; see
   [differences.md](differences.md#boards).
+
+## Seeed T1000-E (untested)
+
+No one has run the T1000-E images on hardware. They are for development and test: `cargo xtask build`
+makes them, and releases never include them. The board has an nRF52840, an LR1110 radio and an
+AG3335 GPS, and no screen. Its bootloader is the Adafruit UF2 bootloader with SoftDevice S140
+7.3.0, so the app base is `0x27000`, as on the XIAO. Flash with the full board name or the alias
+`t1000e`:
+
+```sh
+cargo xtask build t1000e repeater
+cargo xtask flash t1000e repeater --serial <SERIAL>
+```
+
+On new hardware, flash `bringup_t1000e` first (it never transmits) and check its radio, GPS and
+battery output before you flash a node image. It is added separately: check `cargo xtask list`.
+
+- **Enter the bootloader by serial, not by the button.** Use the 1200-baud touch or `start dfu`
+  (see [Enter the bootloader](#1-enter-the-bootloader)). Holding the button while you plug the
+  cable in may not work: the bootloader expects the opposite button polarity to the one the
+  board has. The UF2 drive is labelled `T1000-E`.
+- **Radio firmware.** The LR1110 has its own firmware. Below version `0x0303` it cannot use the
+  MeshCore sync word, so it will not hear the mesh. EmberMesh does not update it (ZephCore ships
+  an updater). The bring-up image prints the version.
+- **Never write UICR.** The firmware does not, and you must not.
 
 ## Heltec T096
 
