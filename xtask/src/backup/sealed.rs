@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use aes_gcm::aead::consts::U12;
 use aes_gcm::{AeadInOut, Aes256Gcm, Key, KeyInit, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
-use em_backup::archive::{pack_archive, unpack_archive};
+use em_backup::archive::{pack_archive_with_manifest, unpack_archive};
 use em_backup::envelope::{
     EnvelopeParams, HEADER_LEN, MAX_FILE, MIN_M_KIB, MIN_T, TAG_LEN, envelope_header,
     envelope_parse,
@@ -177,28 +177,28 @@ fn tar_of_dir(dir: &Path) -> Result<Zeroizing<Vec<u8>>> {
         ))
     })?;
     let layout = board_of(&board.1)?;
-    let crc = files.iter().find(|(n, _)| n == MANIFEST).map(|(_, d)| d);
+    let crc = files
+        .iter()
+        .find(|(n, _)| n == MANIFEST)
+        .map(|(_, d)| d.as_slice());
     let refs: Vec<(&str, &[u8])> = files
         .iter()
         .filter(|(n, _)| n != MANIFEST)
         .map(|(n, d)| (n.as_str(), d.as_slice()))
         .collect();
-    let packed =
-        Zeroizing::new(pack_archive(layout, &refs).map_err(|e| Error::from(e.to_string()))?);
-    // The directory's own `.crc` must be the one of these files: a changed or half-written
-    // backup is not sealed.
-    let entries = tar::unpack(&packed).map_err(|e| Error::from(e.to_string()))?;
-    let made = entries.iter().find(|e| e.name == MANIFEST).map(|e| e.data);
-    match (crc, made) {
-        (Some(have), Some(want)) if have.as_slice() == want => {}
-        (None, _) => return Err(Error::from(format!("{} has no {MANIFEST}", dir.display()))),
-        _ => {
-            return Err(Error::from(format!(
-                "{MANIFEST} does not match the files of {} (a changed or unfinished backup)",
+    // The directory's own `.crc` must describe these files (in any line order): a changed or
+    // half-written backup is not sealed. Its bytes are kept, so `backup-open` gives the same
+    // directory back.
+    let crc = crc.ok_or_else(|| Error::from(format!("{} has no {MANIFEST}", dir.display())))?;
+    let packed = pack_archive_with_manifest(layout, &refs, crc)
+        .map(Zeroizing::new)
+        .map_err(|e| match e.kind() {
+            em_backup::ErrorKind::Manifest => Error::from(format!(
+                "{MANIFEST} does not match the files of {} (a changed or unfinished backup): {e}",
                 dir.display()
-            )));
-        }
-    }
+            )),
+            _ => Error::from(e.to_string()),
+        })?;
     Ok(packed)
 }
 
@@ -394,6 +394,7 @@ mod tests {
     use crate::backup::layout::layout;
     use crate::backup::manifest::{make_manifest, verify_manifest};
     use crate::table::Board;
+    use em_backup::archive::pack_archive;
     use em_backup::manifest::board_text;
     use std::os::unix::fs::PermissionsExt;
 
@@ -564,6 +565,58 @@ mod tests {
         fs::create_dir(&empty).unwrap();
         open(&sealed, &empty, VECTOR_PASS).unwrap();
         assert_eq!(fs::read(&sealed).unwrap(), raw);
+        fs::remove_dir_all(&top).unwrap();
+    }
+
+    /// Regression: `backup` lists the regions first and `board.txt` last, not the packer's
+    /// order. Such a directory used to be refused with ".crc does not match".
+    #[test]
+    fn a_backup_in_the_writers_order_is_sealed_and_opens_byte_identical() {
+        let d = scratch("order").join("b");
+        fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
+        for (n, data) in sample_files() {
+            write_private(&d.join(n), &data).unwrap();
+        }
+        let l = layout(Board::Xiao54);
+        // The names as `backup` builds them: the regions, then board.txt.
+        let mut names: Vec<&str> = em_backup::layout::layout("xiao-nrf54l15")
+            .unwrap()
+            .regions()
+            .map(|f| f.name)
+            .filter(|n| d.join(n).exists())
+            .collect();
+        names.push("board.txt");
+        make_manifest(&d, l, &names).unwrap();
+        let crc = fs::read(d.join(".crc")).unwrap();
+        assert!(
+            String::from_utf8_lossy(&crc)
+                .lines()
+                .last()
+                .unwrap()
+                .ends_with("board.txt")
+        );
+        let top = d.parent().unwrap().to_path_buf();
+        let sealed = top.join("b.embackup");
+        seal(&d, &sealed, VECTOR_PASS).unwrap();
+        let out = top.join("out");
+        open(&sealed, &out, VECTOR_PASS).unwrap();
+        let list = |p: &Path| {
+            let mut v: Vec<(String, Vec<u8>)> = fs::read_dir(p)
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    (
+                        e.file_name().into_string().unwrap(),
+                        fs::read(e.path()).unwrap(),
+                    )
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(list(&d), list(&out));
+        assert_eq!(fs::read(out.join(".crc")).unwrap(), crc);
+        verify_manifest(&out, l).unwrap();
         fs::remove_dir_all(&top).unwrap();
     }
 
