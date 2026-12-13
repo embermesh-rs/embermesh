@@ -1,4 +1,4 @@
-//! Host mount test for a real ZephCore `/lfs` dump.
+//! Host mount test for a real ZephCore (or EmberMesh) `/lfs` dump.
 //!
 //! The dump holds the node's private key (`_main.id`) and BLE keys, so it is never committed and
 //! this test never prints file contents. Without `EM_LFS_DUMP` it does nothing and passes.
@@ -114,6 +114,17 @@ fn zephcore_lfs_dump_mounts_read_only_with_identity_and_files() {
         let len = block_on(store.len(name)).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         assert!(len > 0, "{name} is empty");
     }
+    // EmberMesh's split contacts layout: every overflow file holds whole records, at most one
+    // file's worth. A ZephCore dump has none.
+    assert!(contacts_files(&mut store) > 0, "no contacts");
+    for j in 1..=embermesh::datastore::MAX_CONTACT_CHUNKS {
+        let path = embermesh::datastore::contacts_chunk_path(u8::try_from(j).unwrap());
+        if let Ok(n) = block_on(store.len(&path)) {
+            let rec = embermesh::datastore::CONTACT_RECORD_SIZE as u32;
+            let most = embermesh::datastore::CONTACTS_CHUNK_SLOTS as u32 * rec;
+            assert!(n % rec == 0 && n <= most, "{path}: {n} bytes");
+        }
+    }
 
     let (dev, _) = store.into_devices();
     // `assert!`, not `assert_eq!`: a failure must not print the image (private key, LTKs).
@@ -122,4 +133,31 @@ fn zephcore_lfs_dump_mounts_read_only_with_identity_and_files() {
         "the mount changed the image"
     );
     assert_eq!(dev.0.writes + dev.0.erases, 0);
+}
+
+/// Prints each contacts overflow file (`/contacts3.1` to `/contacts3.48`) and the migration
+/// marker that exists, with its length (never its contents), and returns the whole records in
+/// `/contacts3` and the overflow files together.
+fn contacts_files<S: Storage>(store: &mut S) -> usize {
+    use embermesh::datastore::{
+        CONTACT_RECORD_SIZE, MAX_CONTACT_CHUNKS, contacts_chunk_path, paths,
+    };
+    let mut records = 0;
+    for j in 0..=MAX_CONTACT_CHUNKS {
+        let path = contacts_chunk_path(u8::try_from(j).expect("chunk index fits a byte"));
+        if let Ok(n) = block_on(store.len(&path)) {
+            if j > 0 {
+                eprintln!("{path} present, {n} bytes");
+            }
+            records += n as usize / CONTACT_RECORD_SIZE;
+        }
+    }
+    if let Ok(n) = block_on(store.len(paths::CONTACTS_MIG)) {
+        eprintln!(
+            "{} present, {n} bytes (a contacts migration did not finish)",
+            paths::CONTACTS_MIG
+        );
+    }
+    eprintln!("contacts in all contacts files: {records}");
+    records
 }

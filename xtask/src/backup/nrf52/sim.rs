@@ -133,6 +133,8 @@ impl Sim {
         let (model, id) = match board {
             Board::Xiao => ("Seeed XIAO nRF52840 Sense", "Seeed_XIAO_nRF52840_Sense"),
             Board::HeltecT1 => ("Heltec Mesh Node T1", "Heltec_T1_nRF52840"),
+            // Not seen on hardware: a Heltec id of the T1's form.
+            Board::HeltecT096 => ("Heltec Mesh Node T096", "Heltec_T096_nRF52840"),
             Board::Rak3401 => ("RAK3401 WisBlock", "RAK3401_nRF52840"),
             // The stock RAK bootloader names the RAK4631 for both RAK boards.
             Board::Rak4631 => ("RAK4631 WisBlock", "RAK4631_nRF52840"),

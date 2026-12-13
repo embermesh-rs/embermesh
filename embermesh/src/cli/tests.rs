@@ -208,6 +208,10 @@ impl CliHost for Mock {
     fn set_rx_boosted_gain(&mut self, _on: bool) -> bool {
         self.side_ok
     }
+    fn set_fem_rx_gain(&mut self, on: bool) -> bool {
+        self.calls.push(std::format!("fem {on}"));
+        self.side_ok
+    }
     fn config_side_detectors(&mut self, sfs: &[u8]) -> bool {
         self.calls.push(std::format!("side {sfs:?}"));
         self.side_ok
@@ -1662,6 +1666,35 @@ fn fem_unsupported_reply() {
         "Error: must be 0, 1, on, or off",
     );
     assert_eq!(m.prefs.fem_rxgain, 0);
+}
+
+#[test]
+fn fem_rx_gain_where_the_board_can() {
+    let mut m = Mock::repeater();
+    m.side_ok = true;
+    eq(&mut m, "get radio.fem.rxgain", "> on");
+    let (r, fx) = run(&mut m, "set radio.fem.rxgain off", 0);
+    assert_eq!(r.as_str(), "OK - radio.fem.rxgain=0");
+    assert!(saved(&fx) && m.prefs.fem_rxgain == 0);
+    eq(&mut m, "get radio.fem.rxgain", "> off");
+    eq(&mut m, "set radio.fem.rxgain 1", "OK - radio.fem.rxgain=1");
+    eq(&mut m, "get radio.fem.rxgain", "> on");
+    eq(&mut m, "set radio.fem.rxgain 0", "OK - radio.fem.rxgain=0");
+    eq(&mut m, "set radio.fem.rxgain on", "OK - radio.fem.rxgain=1");
+    // Applied live, in order; a refused argument applies nothing.
+    eq(
+        &mut m,
+        "set radio.fem.rxgain 2",
+        "Error: must be 0, 1, on, or off",
+    );
+    let fem: Vec<&str> = m
+        .calls
+        .iter()
+        .map(|c| c.as_str())
+        .filter(|c| c.starts_with("fem "))
+        .collect();
+    assert_eq!(fem, ["fem false", "fem true", "fem false", "fem true"]);
+    assert_eq!(m.prefs.fem_rxgain, 1);
 }
 
 #[test]

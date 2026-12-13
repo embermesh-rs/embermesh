@@ -95,6 +95,7 @@ bitflags! {
         const SLEEP = 1 << 8;
         const RECALIBRATE = 1 << 9;
         const AGC_RESET = 1 << 10;
+        const FEM_RX = 1 << 11;
     }
 }
 
@@ -288,6 +289,12 @@ pub struct RadioShared {
     pub(crate) modem: Mutex<Cs, Cell<Option<ModemConfig>>>,
     pub(crate) pending_modem: Mutex<Cs, Cell<Option<ModemConfig>>>,
     pub(crate) pending_boost: Mutex<Cs, Cell<Option<bool>>>,
+    /// The FEM RX gain to apply (`radio.fem.rxgain`), taken by the service.
+    pub(crate) pending_fem_rx: Mutex<Cs, Cell<Option<bool>>>,
+    /// The chip's board wires the FEM's receive-path select (set by `radio_split`).
+    pub(crate) fem_rx_supported: AtomicBool,
+    /// The FEM RX gain last asked for: the LNA in the receive path. On at power-on.
+    pub(crate) fem_rx_on: AtomicBool,
     pub(crate) cad_override: Mutex<Cs, Cell<Option<CadParams>>>,
     pub(crate) cad_status: Mutex<Cs, Cell<CadStatus>>,
     /// Adaptive CAD state; the lock is never held across an `.await`.
@@ -371,6 +378,9 @@ impl RadioShared {
             modem: Mutex::new(Cell::new(None)),
             pending_modem: Mutex::new(Cell::new(None)),
             pending_boost: Mutex::new(Cell::new(None)),
+            pending_fem_rx: Mutex::new(Cell::new(None)),
+            fem_rx_supported: AtomicBool::new(false),
+            fem_rx_on: AtomicBool::new(true),
             cad_override: Mutex::new(Cell::new(None)),
             cad_status: Mutex::new(Cell::new(CadStatus {
                 last_params: None,
@@ -778,6 +788,29 @@ impl RadioControl {
     pub fn set_rx_boosted_gain(&self, on: bool) {
         self.shared.pending_boost.lock(|b| b.set(Some(on)));
         self.shared.request(Request::RX_GAIN);
+    }
+
+    /// Route receive through the external FEM's LNA (`true`) or around it (`false`), ZephCore's
+    /// `setFemRxEnable`. Returns whether the board can; where it cannot, nothing is sent to the
+    /// service. Applied by the service when it next runs (a GPIO, at once while receiving);
+    /// transmit is unaffected.
+    pub fn set_fem_rx_gain(&self, on: bool) -> bool {
+        if !self.shared.fem_rx_supported.load(Ordering::Acquire) {
+            return false;
+        }
+        self.shared.fem_rx_on.store(on, Ordering::Release);
+        self.shared.pending_fem_rx.lock(|b| b.set(Some(on)));
+        self.shared.request(Request::FEM_RX);
+        true
+    }
+
+    /// The FEM RX gain in force (the LNA in the receive path), or `None` on a board without a
+    /// switchable FEM receive path.
+    pub fn fem_rx_gain(&self) -> Option<bool> {
+        self.shared
+            .fem_rx_supported
+            .load(Ordering::Acquire)
+            .then(|| self.shared.fem_rx_on.load(Ordering::Acquire))
     }
 
     /// Put the chip to sleep for power-off. The radio is not ready afterwards

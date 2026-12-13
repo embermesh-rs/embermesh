@@ -14,7 +14,8 @@ workspace = true
 crypto-v2 = ["embermesh/crypto-v2", "meshcore/crypto-v2"]
 
 [dependencies]
-embermesh = { path = "../embermesh", features = ["ram", "testkit"] }
+# `contacts-split`: the simulated companions keep contacts as the nRF firmware does.
+embermesh = { path = "../embermesh", features = ["ram", "testkit", "contacts-split"] }
 meshcore = { package = "ember-meshcore", path = "../../ember-meshcore/meshcore" }
 em-radio = { path = "../em-radio" }
 

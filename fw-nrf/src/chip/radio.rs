@@ -2,18 +2,16 @@
 //! executor and the `RadioPort` the mesh task uses.
 //!
 //! Embassy tasks cannot be generic, so the chip is one concrete [`BoardChip`] per image: an
-//! `Sx126x` (`rx_en: Option<Output>`), or an `Lr2021` with feature `lr2021`. The radio service
-//! never touches storage or the RNG.
+//! `Sx126x` (`rx_en` and `lna_bypass`: `Option<Output>`), or an `Lr2021` with feature `lr2021`. The
+//! radio service never touches storage or the RNG.
 
 use em_app::MESH;
 #[cfg(feature = "lr2021")]
 use em_radio::lr2021::{Lr2021, Lr2021Pins};
 #[cfg(not(feature = "lr2021"))]
-use em_radio::sx126x::{NoPin, Sx126x, Sx126xPins};
+use em_radio::sx126x::{Sx126x, Sx126xPins};
 use em_radio::timing::preamble_len_for_sf;
-use em_radio::{
-    LoraHwCaps, ModemConfig, RadioBufs, RadioPort, RadioService, RadioShared, radio_split,
-};
+use em_radio::{ModemConfig, RadioBufs, RadioPort, RadioService, RadioShared, radio_split};
 use embassy_nrf::Peri;
 use embassy_nrf::gpio::{AnyPin, Input, Level, Output, OutputDrive, Pull};
 use embassy_nrf::spim;
@@ -24,7 +22,8 @@ use crate::board::{BoardSpec, LoraPins};
 use crate::pure::radio_limits::default_tx_power_dbm;
 
 /// The SX126x as wired on every SX126x board: NSS through the SPI device, RXEN optional, no TXEN
-/// (the TX side of the RF switch follows DIO2).
+/// (the TX side of the RF switch follows DIO2), and an optional FEM receive-path select, which
+/// shares the TXEN pin type (the Heltec T096's CTX line).
 #[cfg(not(feature = "lr2021"))]
 pub type BoardChip = Sx126x<
     ExclusiveSpi,
@@ -32,7 +31,7 @@ pub type BoardChip = Sx126x<
     Input<'static>,
     Output<'static>,
     Output<'static>,
-    NoPin,
+    Output<'static>,
     Delay,
 >;
 
@@ -49,16 +48,18 @@ pub static RADIO_SHARED: RadioShared = RadioShared::new(&MESH, &RADIO_BUFS);
 static RADIO_BUFS: RadioBufs = RadioBufs::new();
 
 /// The configuration the radio comes up with before the role applies its prefs: upstream
-/// MeshCore's defaults (869.618 MHz, BW 62.5 kHz, SF8, CR 4/5, private sync word 0x12) at 22 dBm,
-/// or the board's power cap if that is lower. The role boots before the radio service starts,
-/// so this is only ever applied if the role's own settings are refused.
-pub fn default_modem(hw: &LoraHwCaps) -> ModemConfig {
+/// MeshCore's defaults (869.618 MHz, BW 62.5 kHz, SF8, CR 4/5, private sync word 0x12) at the
+/// board's default power ([`default_tx_power_dbm`]: 22 dBm unless the board sets less, never above
+/// its cap). The role boots before the radio service starts, so this is only ever applied if the
+/// role's own settings are refused.
+pub fn default_modem(spec: &BoardSpec) -> ModemConfig {
+    let hw = &spec.lora;
     ModemConfig {
         freq_hz: 869_618_000,
         bw_hz: 62_500,
         sf: 8,
         cr: 5,
-        tx_power_dbm: default_tx_power_dbm(hw.max_power_dbm),
+        tx_power_dbm: default_tx_power_dbm(spec.default_tx_dbm, hw.max_power_dbm),
         sync_word: 0x12,
         preamble_len: preamble_len_for_sf(8),
     }
@@ -70,7 +71,7 @@ pub fn build(pins: LoraPins, spec: &'static BoardSpec) -> (RadioService<BoardChi
     radio_split(
         build_chip(pins, spec),
         spec.lora,
-        default_modem(&spec.lora),
+        default_modem(spec),
         &RADIO_SHARED,
     )
 }
@@ -103,7 +104,8 @@ pub fn build_chip(pins: LoraPins, spec: &'static BoardSpec) -> BoardChip {
         rx_en: pins
             .rx_en
             .map(|p| Output::new(p, Level::Low, OutputDrive::Standard)),
-        tx_en: None::<NoPin>,
+        tx_en: None,
+        lna_bypass: pins.lna_bypass,
     };
     Sx126x::new(
         spi_bus(pins.spi, pins.sck, pins.miso, pins.mosi, pins.nss),

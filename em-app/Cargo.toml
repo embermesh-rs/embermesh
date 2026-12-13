@@ -87,8 +87,9 @@ littlefs2-sys = { version = "=0.4.1", features = ["tinyrlibc"] }
 [dev-dependencies]
 # Host tests: a std critical section for embassy-sync and a mock time driver.
 critical-section = { version = "1.2", features = ["std"] }
-# Test doubles and the in-memory storage for the mesh loop tests.
-embermesh = { path = "../embermesh", features = ["testkit", "ram", "ui-tap"] }
+# Test doubles and the in-memory storage for the mesh loop tests; the split contacts layout for
+# the littlefs contacts tests.
+embermesh = { path = "../embermesh", features = ["testkit", "ram", "ui-tap", "contacts-split"] }
 # The UI bridge is always unit tested.
 em-ui = { path = "../em-ui" }
 # The card side of the bridge (`ui_bridge::sd`) is always unit tested.

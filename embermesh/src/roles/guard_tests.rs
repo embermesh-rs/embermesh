@@ -522,6 +522,44 @@ mod cad_duty {
     }
     per_role!(boot_cad, boot_applies_cad_prefs);
 
+    // ---- boot and CLI: the FEM's RX gain (`radio.fem.rxgain`) ----
+
+    fn fem_rx_gain_follows_the_pref<Ro>(kind: Kind, make: impl Fn() -> Ro)
+    where
+        Ro: Role + Persist<Store> + RoleInfo + BootInPlace<Store>,
+    {
+        use meshcore::kiss::HW_FEM_RX_GAIN as RX;
+        let fem = |r: &mut crate::testkit::RecordingRadioCtl| r.fem_caps = RX;
+        // Boot applies the pref (default on), as ZephCore's `apply_radio_prefs`.
+        let mut n = Booted::boot_with(make(), kind.upgraded_store(), fem);
+        assert_eq!(n.rig.radio.fem_sets.as_slice(), [(RX, true)], "{kind:?}");
+        assert_eq!(n.say("get radio.fem.rxgain"), "> on", "{kind:?}");
+        // Live and saved.
+        assert_eq!(
+            n.say("set radio.fem.rxgain off"),
+            "OK - radio.fem.rxgain=0",
+            "{kind:?}"
+        );
+        assert_eq!(n.rig.radio.fem_values & RX, 0, "{kind:?}");
+        n.step(5);
+        assert!(n.take_saved().contains(SaveMask::PREFS), "{kind:?}");
+        // The next boot applies the saved pref.
+        let mut n = Booted::boot_with(make(), n.store, fem);
+        assert_eq!(n.rig.radio.fem_sets.as_slice(), [(RX, false)], "{kind:?}");
+        assert_eq!(n.say("get radio.fem.rxgain"), "> off", "{kind:?}");
+        // A board without a switchable FEM: unsupported, the pref saved all the same.
+        let mut n = Booted::boot(make(), n.store);
+        assert!(n.rig.radio.fem_sets.is_empty(), "{kind:?}");
+        assert_eq!(
+            n.say("set radio.fem.rxgain on"),
+            "Error: unsupported",
+            "{kind:?}"
+        );
+        assert_eq!(n.say("get radio.fem.rxgain"), "> on", "{kind:?}");
+        assert_eq!(prefs_of(&n).fem_rxgain, 1, "{kind:?}");
+    }
+    per_role!(fem_rx_gain, fem_rx_gain_follows_the_pref);
+
     // ---- CLI host methods ----
 
     fn cli_reaches_the_radio<Ro>(kind: Kind, make: impl Fn() -> Ro)

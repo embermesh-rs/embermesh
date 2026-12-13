@@ -34,7 +34,8 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
 
 - Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `rak3401-1w` (`rak`), `lilygo-techo`
   (`techo`), `xiao-nrf54l15` (`xiao54`), `ablabs-xiao-nrf54l15-lr2021` (`xiao54lr`),
-  `xiao-esp32s3` (`xiaos3`), `rak3112`, `rak4631` (no alias: `rak` is the RAK3401), `lilygo-tdeck`
+  `xiao-esp32s3` (`xiaos3`), `rak3112`, `rak4631` (no alias: `rak` is the RAK3401), `heltec-t096`
+  (`t096`; nRF52840 with a KCT8103L PA, all five roles, the T1's features; released), `lilygo-tdeck`
   (`tdeck`; companion only, with the on-device UI, feature `tdeck-ui`; development and test only,
   `release.yml` refuses `lilygo_tdeck_*` files). The RAK3112 (the
   module on the RAK3312 core), the RAK4631 (WisBlock core, nRF52840; all five roles with feature
@@ -67,7 +68,9 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
 - On nRF52840, `--serial` is required. Never guess the board: several boards share one flash base,
   so an image for the wrong board passes every check. Ask which board and serial. The stock RAK
   bootloader reports the same identity on a RAK3401 and a RAK4631, so the explicit board name
-  (`rak` or `rak4631`) and `--serial` are the only guard between them.
+  (`rak` or `rak4631`) and `--serial` are the only guard between them. The tools refuse a T1
+  bootloader id for `t096` and a T096 id for `t1`, but accept a plain "Heltec" id for both, so
+  give `t1` or `t096` explicitly too.
 - On nRF54L15, `--serial` is an optional probe selector (`VID:PID:SERIAL`), except on `xiao54lr`:
   there it is required, and the xiao54 default probe is refused (see "Flash safety" below).
 - Host crates build on stable. Firmware builds on the pinned nightly. Do not change the pin
@@ -231,6 +234,16 @@ A mistake here can brick a board or flash someone else's.
   partition table). Never work around a refusal code (`E_*`): get the right file, or stop and
   report. Do not copy a foreign UF2 to a drive, or write one with `espflash`, `probe-rs` or
   `nrfutil`, by hand. The rules are in the `em-flashrules` crate; see `docs/flashing.md`.
+- Serial DFU is allowed when an nRF52840 board will not enter its UF2 drive for flashing,
+  especially after non-EmberMesh firmware: stock MeshCore and other Adafruit-core apps answer the
+  1200-baud touch with the bootloader's serial-only DFU mode (USB `239a:002a`, or a CDC port with no
+  drive), and a double-tap reset does not always take. Then flash EmberMesh's own DFU package for
+  that board (`fw-nrf/out/<board>_<role>-ota.zip`, built by `cargo xtask build`) with
+  `adafruit-nrfutil dfu serial --package <zip> -p /dev/serial/by-id/<the bootloader's port> -b 115200`
+  (PlatformIO ships it as `tool-adafruit-nrfutil`). Take a `cargo xtask backup` first whenever the
+  board can still be backed up, check the by-id serial is that board's, and once EmberMesh runs,
+  use `cargo xtask restore --data-only` if its data needs putting back. Only EmberMesh packages
+  go this way; foreign images still go through `flash --foreign`.
 - Bench features `dev-stats`, `fault-test`, `dmg-test`, `sd-bench` and `settings-probe` of `fw-esp`
   never go into an image you flash to a node the user uses (`sd-bench` logs every T-Deck backup
   passphrase; it compiles only together with `ui-stress`; `settings-probe` changes the node's
@@ -281,7 +294,9 @@ reflash every node in the field.
 - Before any test transmission, ask the user for a test channel that is legal in their region and
   separate from their live mesh: frequency, bandwidth, SF and CR.
 - After every radio change, reboot the node and check `get radio.active` shows `tx_enabled=1 (open)`.
-- Respect each board's TX power cap. The RAK3401 1 W board is capped at 22 dBm.
+- Respect each board's TX power cap. The RAK3401 1 W board is capped at 22 dBm. The Heltec T096
+  (KCT8103L PA) is capped at 22 dBm too, about 28 dBm out, and starts at 9 dBm; test it at low
+  power first.
 - Never drive a node you were not told to use.
 
 ## Observer hardware tests

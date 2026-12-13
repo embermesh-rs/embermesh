@@ -205,6 +205,22 @@ pub trait Storage {
     /// would not fit, [`StoreError::Io`] on device errors.
     async fn write_at(&mut self, path: &str, offset: u32, data: &[u8]) -> Result<(), StoreError>;
 
+    /// Shrinks an existing file to `len` bytes and syncs it. A power cut leaves the old length
+    /// or the new one, never anything else. On a copy-on-write file system this releases the
+    /// blocks past the new end without copying the ones it keeps, so it needs no free space.
+    ///
+    /// Growing a file is not supported: a `len` above the current length is refused and the
+    /// file is left as it is. To append, use [`Storage::write_at`] at the current length.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] if the file does not exist; [`StoreError::Io`] on device errors,
+    /// for a `len` above the current length, and by default (not supported).
+    async fn truncate(&mut self, path: &str, len: u32) -> Result<(), StoreError> {
+        let _ = (path, len);
+        Err(StoreError::Io)
+    }
+
     /// Overwrites several pieces of an existing file in one pass. The file keeps its length: a
     /// piece must lie inside it (a backend may refuse one that does not, or extend the file).
     /// `patches` are in ascending offset order and do not overlap.
@@ -302,6 +318,10 @@ impl<T: Storage> Storage for &mut T {
 
     async fn patch_file(&mut self, path: &str, patches: &[Patch<'_>]) -> Result<(), StoreError> {
         (**self).patch_file(path, patches).await
+    }
+
+    async fn truncate(&mut self, path: &str, len: u32) -> Result<(), StoreError> {
+        (**self).truncate(path, len).await
     }
 
     fn atomic_replace_preferred(&self, path: &str) -> bool {

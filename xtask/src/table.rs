@@ -101,11 +101,13 @@ pub enum Board {
     /// LilyGo T-Deck (ESP32-S3, SX1262, ST7789 display, keyboard and trackball; 16 MB flash).
     /// Its companion image, with the display, is for development and test only.
     LilygoTdeck,
+    /// Heltec Mesh Node T096 (nRF52840, SX1262 behind a KCT8103L PA/LNA). Released, as the T1.
+    HeltecT096,
 }
 
 impl Board {
     /// Every board, in table order.
-    pub const ALL: [Board; 10] = [
+    pub const ALL: [Board; 11] = [
         Board::Xiao,
         Board::HeltecT1,
         Board::Rak3401,
@@ -116,6 +118,7 @@ impl Board {
         Board::Rak3112,
         Board::Rak4631,
         Board::LilygoTdeck,
+        Board::HeltecT096,
     ];
 
     /// Canonical command-line name.
@@ -131,6 +134,7 @@ impl Board {
             Board::Rak3112 => "rak3112",
             Board::Rak4631 => "rak4631",
             Board::LilygoTdeck => "lilygo-tdeck",
+            Board::HeltecT096 => "heltec-t096",
         }
     }
 
@@ -139,7 +143,11 @@ impl Board {
     pub const fn sd_fwid(self) -> Option<u16> {
         match self {
             // s140 6.1.1
-            Board::Rak3401 | Board::Rak4631 | Board::HeltecT1 | Board::Techo => Some(0x00B6),
+            Board::Rak3401
+            | Board::Rak4631
+            | Board::HeltecT1
+            | Board::HeltecT096
+            | Board::Techo => Some(0x00B6),
             // s140 7.3.0
             Board::Xiao => Some(0x0123),
             Board::Xiao54
@@ -163,6 +171,7 @@ impl Board {
             Board::Rak3112 => "rak3112",
             Board::Rak4631 => "rak4631",
             Board::LilygoTdeck => "tdeck",
+            Board::HeltecT096 => "t096",
         }
     }
 
@@ -531,7 +540,10 @@ const ESP_UPLINK_TARGET: u32 = 1108;
 /// ring and the `acl_sh` sidecar): measured 426.1 KiB (436,336 bytes, from 433,488). Raised from 427 to 428 KiB for
 /// the SX1262 0x08B5 receive fix (+0.6 KiB) measured with an OTA key built in, as CI and the
 /// release measure: the RAK3112 sensor 427.2 KiB (437,440 bytes).
-const ESP_TARGET: u32 = 428;
+/// Raised from 428 to 429 KiB for the FEM receive-gain plumbing (`radio.fem.rxgain`: the radio
+/// request, the role CLI and KISS paths, compiled into every SX126x image): measured with the
+/// CI stand-in key, the RAK3112 sensor 428.1 KiB (438,416 bytes).
+const ESP_TARGET: u32 = 429;
 /// Warn target (KiB) of the ESP32-S3 observers: 1004 KiB (XIAO and RAK3112; they were 1266 KiB
 /// before the from-C MbedTLS profile, `tls-min`, and the removal of the OTA hotspot, which the
 /// observer does not use: its upload page runs on its station). Up from 1241 KiB at that time with
@@ -619,8 +631,8 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 868;
 const ESP_TDECK_TARGET: u32 = 1408;
 
 use Board::{
-    HeltecT1, LilygoTdeck, Rak3112, Rak3401, Rak4631, Techo, Xiao, Xiao54, Xiao54Lr2021,
-    XiaoEsp32s3,
+    HeltecT1, HeltecT096, LilygoTdeck, Rak3112, Rak3401, Rak4631, Techo, Xiao, Xiao54,
+    Xiao54Lr2021, XiaoEsp32s3,
 };
 use Role::{
     Bringup, Companion, Kiss, Maint, Observer, P256Selftest, Repeater, RepeaterBridgeEspnow,
@@ -636,7 +648,7 @@ const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::
 /// (as `repeater-uplink` is the `repeater` with feature `wifi`): add a [`Role`] (whose
 /// [`Role::base`] is the node role it runs, so OTA packages stay interchangeable), a `fw-esp`
 /// binary with its `[[bin]]` entry, and the row's size target.
-pub const IMAGES: [Image; 67] = [
+pub const IMAGES: [Image; 74] = [
     img(
         Xiao,
         Repeater,
@@ -829,6 +841,41 @@ pub const IMAGES: [Image; 67] = [
         S140V6_BASE,
         240,
     ),
+    // The Heltec Mesh Node T096: released, as the T1, with the T1's feature sets (the companion
+    // with the TFT UI, GPS on every role but KISS) and size targets.
+    img(
+        HeltecT096,
+        Companion,
+        "heltec_t096_companion",
+        &[Feature::Display, Feature::Gps],
+        S140V6_BASE,
+        600,
+    ),
+    img(
+        HeltecT096,
+        Repeater,
+        "heltec_t096_repeater",
+        &[Feature::Gps],
+        S140V6_BASE,
+        450,
+    ),
+    img(
+        HeltecT096,
+        RoomServer,
+        "heltec_t096_room_server",
+        &[Feature::Gps],
+        S140V6_BASE,
+        360,
+    ),
+    img(
+        HeltecT096,
+        Sensor,
+        "heltec_t096_sensor",
+        &[Feature::Gps],
+        S140V6_BASE,
+        360,
+    ),
+    img(HeltecT096, Kiss, "heltec_t096_kiss", &[], S140V6_BASE, 240),
     // Tool images: the backup and restore server, one per nRF52840 board. Warn-only size gate.
     img(
         Xiao,
@@ -841,6 +888,7 @@ pub const IMAGES: [Image; 67] = [
     img(HeltecT1, Maint, "heltec_t1_maint", &[], S140V6_BASE, 48),
     img(Rak3401, Maint, "rak3401_1w_maint", &[], S140V6_BASE, 48),
     img(Rak4631, Maint, "rak4631_maint", &[], S140V6_BASE, 48),
+    img(HeltecT096, Maint, "heltec_t096_maint", &[], S140V6_BASE, 48),
     img(
         Techo,
         Maint,
@@ -862,6 +910,7 @@ pub const IMAGES: [Image; 67] = [
     img(HeltecT1, Wipe, "heltec_t1_wipe", &[], S140V6_BASE, 48),
     img(Rak3401, Wipe, "rak3401_1w_wipe", &[], S140V6_BASE, 48),
     img(Rak4631, Wipe, "rak4631_wipe", &[], S140V6_BASE, 48),
+    img(HeltecT096, Wipe, "heltec_t096_wipe", &[], S140V6_BASE, 48),
     img(
         Techo,
         Wipe,
@@ -1155,7 +1204,7 @@ mod tests {
                 count(Chip::Nrf54l15),
                 count(Chip::Esp32s3)
             ),
-            (24, 7, 20)
+            (29, 7, 20)
         );
     }
 
@@ -1203,6 +1252,7 @@ mod tests {
                 Board::Rak3112 => "rak3112",
                 Board::Rak4631 => "rak4631",
                 Board::LilygoTdeck => "lilygo_tdeck",
+                Board::HeltecT096 => "heltec_t096",
             };
             let want = format!("{prefix}_{}", i.role.name().replace('-', "_"));
             assert_eq!(i.bin, want);
@@ -1242,6 +1292,55 @@ mod tests {
         // The env-sensors feature is on no other board's images.
         for i in IMAGES.iter().filter(|i| i.board != Board::Rak4631) {
             assert!(!i.features.contains(&Feature::EnvSensors), "{}", i.bin);
+        }
+    }
+
+    #[test]
+    fn heltec_t096_rows_are_released_as_the_t1s() {
+        let gps: &[Feature] = &[Feature::Gps];
+        let want: [(Role, &str, u32, &[Feature]); 7] = [
+            (
+                Role::Companion,
+                "heltec_t096_companion",
+                600,
+                &[Feature::Display, Feature::Gps],
+            ),
+            (Role::Repeater, "heltec_t096_repeater", 450, gps),
+            (Role::RoomServer, "heltec_t096_room_server", 360, gps),
+            (Role::Sensor, "heltec_t096_sensor", 360, gps),
+            (Role::Kiss, "heltec_t096_kiss", 240, &[]),
+            (Role::Maint, "heltec_t096_maint", 48, &[]),
+            (Role::Wipe, "heltec_t096_wipe", 48, &[]),
+        ];
+        let rows = IMAGES
+            .iter()
+            .filter(|i| i.board == Board::HeltecT096)
+            .count();
+        assert_eq!(rows, want.len());
+        for (role, bin, kib, feats) in want {
+            let i = find(Board::HeltecT096, role).unwrap();
+            assert_eq!((i.bin, i.target_kib, i.base), (bin, kib, 0x26000));
+            assert_eq!(i.chip, Chip::Nrf52840);
+            // Node images released, tool images (maint, wipe) in the tools bundle only.
+            assert_eq!(i.release, !role.is_tool(), "{bin}");
+            assert_eq!(i.shipped, !role.is_tool(), "{bin}");
+            assert_eq!(i.features, feats, "{bin}");
+            // The same features, size target and release status as the T1's image of the role.
+            let t1 = find(Board::HeltecT1, role).unwrap();
+            assert_eq!(
+                (i.features, i.target_kib, i.release, i.shipped),
+                (t1.features, t1.target_kib, t1.release, t1.shipped)
+            );
+        }
+        // The T1's SoftDevice, so the T1's legacy DFU packages and app base.
+        assert_eq!(Board::HeltecT096.sd_fwid(), Board::HeltecT1.sd_fwid());
+        assert_eq!(Board::HeltecT096.sd_fwid(), Some(0x00B6));
+        assert!(!Board::HeltecT096.requires_probe_serial());
+        assert_eq!(Board::parse("heltec-t096"), Some(Board::HeltecT096));
+        assert_eq!(Board::parse("t096"), Some(Board::HeltecT096));
+        assert_eq!(Board::parse("t1"), Some(Board::HeltecT1));
+        for near in ["t96", "t0", "heltec-t96", "heltec_t096", "T096"] {
+            assert_eq!(Board::parse(near), None, "{near}");
         }
     }
 
@@ -1411,7 +1510,14 @@ mod tests {
 
     #[test]
     fn every_nrf52_board_has_a_wipe_tool_image() {
-        for b in [Board::Xiao, Board::HeltecT1, Board::Rak3401, Board::Techo] {
+        for b in [
+            Board::Xiao,
+            Board::HeltecT1,
+            Board::Rak3401,
+            Board::Techo,
+            Board::Rak4631,
+            Board::HeltecT096,
+        ] {
             let i = find(b, Role::Wipe).unwrap_or_else(|| panic!("{b} has no wipe image"));
             let m = find(b, Role::Maint).unwrap();
             assert!(!i.shipped && i.chip == Chip::Nrf52840, "{}", i.bin);
@@ -1426,7 +1532,14 @@ mod tests {
 
     #[test]
     fn every_nrf52_board_has_a_maint_tool_image() {
-        for b in [Board::Xiao, Board::HeltecT1, Board::Rak3401, Board::Techo] {
+        for b in [
+            Board::Xiao,
+            Board::HeltecT1,
+            Board::Rak3401,
+            Board::Techo,
+            Board::Rak4631,
+            Board::HeltecT096,
+        ] {
             let i = find(b, Role::Maint).unwrap_or_else(|| panic!("{b} has no maint image"));
             assert!(!i.shipped && i.chip == Chip::Nrf52840, "{}", i.bin);
             assert!(i.bin.ends_with("_maint"), "{}", i.bin);
@@ -1438,7 +1551,7 @@ mod tests {
     #[test]
     fn size_targets_follow_the_role() {
         for i in IMAGES.iter().filter(|i| i.chip != Chip::Esp32s3) {
-            let display = matches!(i.board, Board::HeltecT1 | Board::Techo);
+            let display = matches!(i.board, Board::HeltecT1 | Board::HeltecT096 | Board::Techo);
             let want = match i.role {
                 Role::Companion if display => 600,
                 Role::Companion => 560,
@@ -1514,7 +1627,7 @@ mod tests {
                 }
             };
             let target = match i.bin {
-                "heltec_t1_companion" | "lilygo_techo_companion" => 600,
+                "heltec_t1_companion" | "heltec_t096_companion" | "lilygo_techo_companion" => 600,
                 _ => target,
             };
             assert_eq!(i.target_kib, target, "{} target", i.bin);
@@ -1542,6 +1655,9 @@ mod tests {
             ("rak3112", Board::Rak3112),
             ("lilygo-tdeck", Board::LilygoTdeck),
             ("tdeck", Board::LilygoTdeck),
+            ("heltec-t096", Board::HeltecT096),
+            ("t096", Board::HeltecT096),
+            ("rak4631", Board::Rak4631),
         ] {
             assert_eq!(Board::parse(s), Some(b), "{s}");
         }
@@ -1648,12 +1764,14 @@ mod tests {
             Board::Xiao54,
             Board::Xiao54Lr2021,
             Board::Rak4631,
+            Board::HeltecT096,
         ] {
             assert!(find(b, Role::Observer).is_none(), "{b}");
         }
-        // Every nRF image is released exactly when it is shipped, except the LR2021 carrier's
-        // (built, never released until the hardware tests, the soak and the PRAM licence review)
-        // and the bridge images (until `BRIDGE_RELEASED`).
+        // Every nRF image is released exactly when it is shipped (the Heltec T096's too), except
+        // the LR2021 carrier's (built, never released until the hardware tests, the soak and the
+        // PRAM licence review), the RAK4631's (untested) and the bridge images (until
+        // `BRIDGE_RELEASED`).
         for i in IMAGES.iter().filter(|i| i.chip != Chip::Esp32s3) {
             if matches!(i.board, Board::Xiao54Lr2021 | Board::Rak4631) {
                 assert!(!i.release, "{}", i.bin);
@@ -1713,6 +1831,7 @@ mod tests {
         }
         assert_eq!(Board::Rak3401.sd_fwid(), Some(0x00B6));
         assert_eq!(Board::HeltecT1.sd_fwid(), Some(0x00B6));
+        assert_eq!(Board::HeltecT096.sd_fwid(), Some(0x00B6));
         assert_eq!(Board::Techo.sd_fwid(), Some(0x00B6));
         assert_eq!(Board::Xiao.sd_fwid(), Some(0x0123));
     }

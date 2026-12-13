@@ -174,6 +174,11 @@ pub struct Sx126xPins<BUSY, DIO1, RST, RXEN = NoPin, TXEN = NoPin> {
     pub rx_en: Option<RXEN>,
     /// RF switch TX enable, high while transmitting.
     pub tx_en: Option<TXEN>,
+    /// An external FEM's receive-path select (ZephCore's `lna-bypass-gpios`; the KCT8103L's CTX):
+    /// high while transmitting, and in every other state high only while the LNA is switched out
+    /// of the receive path ([`Sx126x::set_fem_rx_gain`]). Low routes receive through the LNA.
+    /// Never the FEM's chip enable.
+    pub lna_bypass: Option<TXEN>,
 }
 
 /// SX126x driver. See the module docs.
@@ -185,6 +190,12 @@ pub struct Sx126x<SPI, BUSY, DIO1, RST, RXEN, TXEN, D> {
     reset: RST,
     rx_en: Option<RXEN>,
     tx_en: Option<TXEN>,
+    lna_bypass: Option<TXEN>,
+    /// The FEM's LNA is switched out of the receive path (`radio.fem.rxgain off`). Stored
+    /// inverted, as ZephCore's `fem_rx_off`, so the default is the LNA in circuit.
+    fem_rx_off: bool,
+    /// The RF path last selected.
+    rf_path: RfPath,
     delay: D,
     expected: LoraChipKind,
     info: Option<ChipInfo>,
@@ -262,6 +273,9 @@ where
             reset: pins.reset,
             rx_en: pins.rx_en,
             tx_en: pins.tx_en,
+            lna_bypass: pins.lna_bypass,
+            fem_rx_off: false,
+            rf_path: RfPath::Off,
             delay,
             expected,
             info: None,
@@ -342,6 +356,7 @@ where
                 reset: self.reset,
                 rx_en: self.rx_en,
                 tx_en: self.tx_en,
+                lna_bypass: self.lna_bypass,
             },
             self.delay,
         )
@@ -692,7 +707,47 @@ where
         if let Some(p) = self.tx_en.as_mut() {
             p.set_state(tx).map_err(|_| Error::Pin)?;
         }
+        self.rf_path = path;
+        self.drive_lna_bypass()
+    }
+
+    /// Drives the FEM's receive-path select as ZephCore does, `tx || fem_rx_off`, whatever the
+    /// chip enable does.
+    fn drive_lna_bypass(&mut self) -> Res<(), SPI::Error> {
+        let high = self.rf_path == RfPath::Tx || self.fem_rx_off;
+        if let Some(p) = self.lna_bypass.as_mut() {
+            p.set_state(PinState::from(high)).map_err(|_| Error::Pin)?;
+        }
         Ok(())
+    }
+
+    /// Whether the board wires the FEM's receive-path select, so the FEM's LNA can be switched
+    /// out of the receive path.
+    pub fn fem_rx_gain_supported(&self) -> bool {
+        self.lna_bypass.is_some()
+    }
+
+    /// Routes receive through the FEM's LNA (`true`, the default) or around it through its
+    /// bypass path (`false`), ZephCore's `sx126x_set_fem_rx_enable`. Returns false and changes no
+    /// pin on a board without the line (the choice is still kept). Applied at once while
+    /// receiving; in TX the line stays high, and every later path change applies it. A bare
+    /// GPIO: no SPI.
+    pub fn set_fem_rx_gain(&mut self, on: bool) -> bool {
+        self.fem_rx_off = !on;
+        if self.lna_bypass.is_none() {
+            return false;
+        }
+        if self.rf_path == RfPath::Rx {
+            // An `OutputPin` on the MCU does not fail; a failure leaves the line for the next
+            // path change.
+            let _ = self.drive_lna_bypass();
+        }
+        true
+    }
+
+    /// Whether the FEM's LNA is in the receive path (the last [`set_fem_rx_gain`](Self::set_fem_rx_gain)).
+    pub fn fem_rx_gain(&self) -> bool {
+        !self.fem_rx_off
     }
 
     // --- chip operations -------------------------------------------------
@@ -1301,6 +1356,14 @@ where
 
     async fn set_rx_boosted(&mut self, on: bool) -> Result<(), Self::Error> {
         self.set_rx_boosted_gain(on).await
+    }
+
+    fn fem_rx_gain_supported(&self) -> bool {
+        Sx126x::fem_rx_gain_supported(self)
+    }
+
+    fn set_fem_rx_gain(&mut self, on: bool) -> bool {
+        Sx126x::set_fem_rx_gain(self, on)
     }
 
     /// Cold-start sleep (SetSleep 0x00, DS §13.1.1): no retention, wake only by

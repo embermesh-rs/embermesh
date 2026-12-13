@@ -4,8 +4,9 @@
 //! It follows ZephCore's button UI (`helpers/ui-button/ui_task.c`): one tap on the user button is
 //! the next page, two the LED toggle, three the buzzer toggle, four the GPS toggle, five a flood
 //! advert, a one second hold the page's action (BLE, GPS, buzzer, LEDs, off-grid with a confirming
-//! second press, advert, DFU, power off); the second button is the previous page. A press while
-//! the screen is off only wakes it. The toggles that ZephCore persists (LEDs, buzzer, BLE, GPS,
+//! second press, advert, DFU, power off); the second button is the previous page. On a board with
+//! one button (the T096) two taps are the previous page and three the LED toggle, as ZephCore's
+//! T096 (`pure::taps::tap_action`). A press while the screen is off only wakes it. The toggles that ZephCore persists (LEDs, buzzer, BLE, GPS,
 //! off-grid) are sent to the role as wake bits, which saves them in `prefs.json`.
 //!
 //! The roles are not touched from here. The mesh loop publishes a [`UiSnap`] (unread count, link,
@@ -49,7 +50,7 @@ use crate::pure::melody::{self, Note};
 use crate::pure::mono::{FrameBuf, HEIGHT, WIDTH};
 use crate::pure::redraw::Watch;
 use crate::pure::splash;
-use crate::pure::taps::{Btn, Gesture, Pad, Swallow};
+use crate::pure::taps::{Btn, Gesture, Pad, Swallow, TapAction, tap_action};
 use crate::pure::theme;
 use crate::pure::ui::{self, Confirm, GpsControl, Info, Link, Live, NoGps, Page, RecentRow};
 
@@ -343,13 +344,21 @@ async fn changed(pin: &mut Input<'static>, low: bool) {
     }
 }
 
+/// [`changed`] for a pin the board may not have: without one it never returns.
+async fn changed_opt(pin: Option<&mut Input<'static>>, low: bool) {
+    match pin {
+        Some(pin) => changed(pin, low).await,
+        None => core::future::pending().await,
+    }
+}
+
 /// Samples the two buttons on the interrupt-driven radio executor, so a long job on the thread
 /// executor (a flash erase, a P-256 operation) cannot delay a press or release; the timestamps
 /// are the real ones, and only the finished events cross to the UI task.
 #[embassy_executor::task]
 pub async fn button_task(
     mut next: Input<'static>,
-    mut prev: Input<'static>,
+    mut prev: Option<Input<'static>>,
     prev_wakes_only: bool,
 ) {
     let mut pad = Pad::new();
@@ -360,7 +369,8 @@ pub async fn button_task(
     let mut woke = "boot";
     loop {
         let now = Instant::now().as_millis() as u32;
-        let (next_low, prev_low) = (next.is_low(), prev.is_low());
+        // A board with one button (the T096) has no previous-page pin: it reads as released.
+        let (next_low, prev_low) = (next.is_low(), prev.as_ref().is_some_and(Input::is_low));
         if next_low != raw.0 || prev_low != raw.1 {
             crate::btrace!(
                 "RAW buttons top={} bot={} by={} late={}",
@@ -406,7 +416,7 @@ pub async fn button_task(
         woke = match select3(
             Timer::after_millis(u64::from(wait)),
             changed(&mut next, next_low),
-            changed(&mut prev, prev_low),
+            changed_opt(prev.as_mut(), prev_low),
         )
         .await
         {
@@ -1218,12 +1228,15 @@ struct Screen<'a> {
 async fn act(g: Gesture, u: &mut Ui, pages: &[Page], scr: &mut Screen<'_>) {
     let now = Instant::now();
     match g {
-        Gesture::Taps(1) => u.idx = ui::next(u.idx, pages.len()),
-        Gesture::Taps(2) => toggle_leds(u).await,
-        Gesture::Taps(3) if scr.spec.buzzer => toggle_buzzer(u).await,
-        Gesture::Taps(4) => toggle_gps(u).await,
-        Gesture::Taps(5) => send_advert(u, true, now).await,
-        Gesture::Taps(_) => {}
+        Gesture::Taps(n) => match tap_action(n, scr.spec.single_button, scr.spec.buzzer) {
+            Some(TapAction::NextPage) => u.idx = ui::next(u.idx, pages.len()),
+            Some(TapAction::PrevPage) => u.idx = ui::prev(u.idx, pages.len()),
+            Some(TapAction::Leds) => toggle_leds(u).await,
+            Some(TapAction::Buzzer) => toggle_buzzer(u).await,
+            Some(TapAction::Gps) => toggle_gps(u).await,
+            Some(TapAction::FloodAdvert) => send_advert(u, true, now).await,
+            None => {}
+        },
         Gesture::Long => match pages.get(u.idx).copied() {
             Some(Page::Advert) => {
                 // First press: zero-hop now. A second inside the window: flood as well.

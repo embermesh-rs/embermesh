@@ -116,6 +116,9 @@ pub fn radio_split<C: LoRaChip>(
     shared: &'static RadioShared,
 ) -> (RadioService<C>, RadioPort) {
     shared.modem.lock(|m| m.set(Some(cfg)));
+    shared
+        .fem_rx_supported
+        .store(chip.fem_rx_gain_supported(), Ordering::Release);
     let service = RadioService {
         chip,
         hw,
@@ -326,6 +329,9 @@ impl<C: LoRaChip> RadioService<C> {
         if req.contains(Request::RX_GAIN) {
             self.apply_rx_gain().await;
         }
+        if req.contains(Request::FEM_RX) {
+            self.apply_fem_rx_gain();
+        }
         // A changed duty-cycle wish forces a re-entry (`set_rx_duty_cycle`).
         let dc_changed = self.shared.dc_wanted.load(Ordering::Acquire) != self.dc_seen_wanted;
         if req.contains(Request::REARM) && (!self.rx_armed || dc_changed) {
@@ -404,6 +410,14 @@ impl<C: LoRaChip> RadioService<C> {
         };
         if self.stage != Stage::Down {
             let _ = self.chip.set_rx_boosted(on).await;
+        }
+    }
+
+    /// Apply the pending FEM RX gain. A GPIO only, so it is applied in any stage: the driver
+    /// keeps it for the next path change when the chip is not receiving.
+    fn apply_fem_rx_gain(&mut self) {
+        if let Some(on) = self.shared.pending_fem_rx.lock(Cell::take) {
+            self.chip.set_fem_rx_gain(on);
         }
     }
 

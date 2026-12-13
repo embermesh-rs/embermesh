@@ -1915,3 +1915,24 @@ fn v2_fem_requests_wait_behind_a_transmission_in_order() {
     );
     assert_eq!(f.ctl.fem_sets.as_slice(), [(HW_FEM_RX_GAIN, true)]);
 }
+
+#[test]
+fn v2_fem_changes_over_kiss_are_not_saved_to_the_prefs() {
+    // ZephCore kiss_modem_protocol.md: changes made over KISS are not saved.
+    let mut f = fix();
+    f.ctl.fem_caps = HW_FEM_RX_GAIN;
+    f.ctl.fem_values = HW_FEM_RX_GAIN;
+    let before = f.prefs.fem_rxgain;
+    assert_eq!(
+        f.reply(HW_CMD_SET_FEM_STATE, &[HW_FEM_RX_GAIN, 0]).1,
+        [HW_FEM_RX_GAIN, 0]
+    );
+    assert_eq!(f.ctl.fem_sets.as_slice(), [(HW_FEM_RX_GAIN, false)]);
+    assert_eq!(f.prefs.fem_rxgain, before);
+    // The capability bit follows the board's FEM; RX gain only.
+    assert_eq!(
+        f.reply(HW_CMD_GET_CAPABILITIES, &[]).1[0] & 0x06,
+        0x02,
+        "FEM RX gain only"
+    );
+}

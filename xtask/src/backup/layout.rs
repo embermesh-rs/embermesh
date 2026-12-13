@@ -84,6 +84,14 @@ const RAK4631: Layout = Layout {
     implemented: true,
 };
 
+/// The Heltec Mesh Node T096: the T1's layout (S140 v6 base 0x26000, no external flash).
+const T096: Layout = Layout {
+    board: Board::HeltecT096,
+    chip: NRF52840,
+    files: em_backup::layout::T096_FILES,
+    implemented: true,
+};
+
 /// The XIAO ESP32-S3 (8 MB flash). The bond store and `/lfs` sit where ZephCore keeps its
 /// settings partition and `/lfs`, so an in-place upgrade keeps `/lfs`.
 pub const XIAO_S3: Layout = Layout {
@@ -123,6 +131,7 @@ pub const fn layout(board: Board) -> &'static Layout {
         Board::Rak3112 => &RAK3112,
         Board::Rak4631 => &RAK4631,
         Board::LilygoTdeck => &LILYGO_TDECK,
+        Board::HeltecT096 => &T096,
     }
 }
 
@@ -230,6 +239,7 @@ mod tests {
             Board::HeltecT1,
             Board::Rak3401,
             Board::Rak4631,
+            Board::HeltecT096,
             Board::Techo,
         ] {
             let l = layout(board);

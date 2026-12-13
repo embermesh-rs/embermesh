@@ -38,6 +38,7 @@ TAG_RE = re.compile(r"^v([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)(-rc\.[0-9]+)?$")
 NRF52_BOARDS = {
     "xiao_nrf52840": "xiao-nrf52840",
     "heltec_t1": "heltec-t1",
+    "heltec_t096": "heltec-t096",
     "lilygo_techo": "lilygo-techo",
     "rak3401_1w": "rak3401-1w",
 }

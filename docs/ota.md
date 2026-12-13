@@ -8,7 +8,7 @@ make this safe. The first half is for node owners. The second half,
 
 | Node | Path | Where it is covered |
 |---|---|---|
-| nRF52840 board (XIAO, Heltec T1, T-Echo, RAK3401) | Bluetooth LE DFU through the bootloader | [nRF52840 boards](#nrf52840-boards-ble-dfu) |
+| nRF52840 board (XIAO, Heltec T1, Heltec T096, T-Echo, RAK3401) | Bluetooth LE DFU through the bootloader | [nRF52840 boards](#nrf52840-boards-ble-dfu) |
 | XIAO ESP32-S3: companion, repeater, room server, and the bridge repeaters (`repeater_bridge_rs232`, `repeater_bridge_espnow`) | A WiFi hotspot on the node and an upload page (the bridge does not run in the OTA mode) | [ESP32-S3 boards](#esp32-s3-boards-wifi-hotspot) |
 | XIAO ESP32-S3: repeater and room server uplink images (`repeater_uplink`, `room_server_uplink`) | The upload page on the node's address on your WiFi network (its uplink station). No hotspot | [Uplink images](#uplink-images) |
 | XIAO ESP32-S3: observer | The upload page on the observer's own network address | [Observer](#observer) |

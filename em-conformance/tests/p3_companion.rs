@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use embermesh::cli::CliCaps;
-use embermesh::datastore::{CompanionStore, ContactRecord};
+use embermesh::datastore::{CompanionStore, ContactRecord, ContactsLayout};
 use embermesh::link::{CompanionLink, Frame, LinkBusy, LinkEvent, NullConsole};
 use embermesh::prefs::{BuildDefaults, NodePrefs};
 use embermesh::role::{BootCfg, MeshEvent, Role, Step, Sys, perform};
@@ -261,7 +261,10 @@ fn replay(c: &Value) -> (Buckets, Fx) {
             .map(|r| ContactRecord::from_bytes(&unhex(r.as_str().unwrap()).try_into().unwrap()))
             .collect();
         if !recs.is_empty() {
-            block_on(st.save_contacts(|k| recs.get(k as usize).cloned())).expect("contacts");
+            block_on(st.save_contacts(&mut ContactsLayout::default(), |k| {
+                recs.get(k as usize).cloned()
+            }))
+            .expect("contacts");
         }
         // The companion default has the v-contact on; the oracle forces `input.vcontact`.
         // Flood resend is off: the oracle has no such feature, and a resend is an extra TX.

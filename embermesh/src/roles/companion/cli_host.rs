@@ -183,6 +183,9 @@ impl<R: Radio, const C: usize, const CH: usize> CliHost for Host<'_, '_, '_, R, 
     fn set_rx_boosted_gain(&mut self, on: bool) -> bool {
         self.sys.radio.set_rx_boosted_gain(on)
     }
+    fn set_fem_rx_gain(&mut self, on: bool) -> bool {
+        self.sys.radio.set_fem_rx_gain(on)
+    }
     fn format_cad_status(&mut self, out: &mut dyn fmt::Write, cap: usize) -> bool {
         self.sys.radio.format_cad_status(out, cap)
     }

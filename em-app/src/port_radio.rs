@@ -112,6 +112,10 @@ pub(crate) mod testchip {
         pub configs: Vec<ModemConfig>,
         pub boosts: Vec<bool>,
         pub slept: bool,
+        /// The fake board wires an FEM receive-path select.
+        pub fem_capable: bool,
+        /// Every FEM RX gain the service applied.
+        pub fems: Vec<bool>,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,6 +196,16 @@ pub(crate) mod testchip {
             self.st().slept = true;
             Ok(())
         }
+        fn fem_rx_gain_supported(&self) -> bool {
+            self.st().fem_capable
+        }
+        fn set_fem_rx_gain(&mut self, on: bool) -> bool {
+            let mut st = self.st();
+            if st.fem_capable {
+                st.fems.push(on);
+            }
+            st.fem_capable
+        }
         fn caps(&self) -> ChipCaps {
             ChipCaps {
                 needs_agc_reset: false,
@@ -235,7 +249,17 @@ pub(crate) mod testchip {
     }
 
     pub fn rig() -> Rig {
+        rig_with(Fake::default())
+    }
+
+    /// [`rig`] over a fake board with an FEM receive-path select.
+    pub fn rig_fem() -> Rig {
         let fake = Fake::default();
+        fake.st().fem_capable = true;
+        rig_with(fake)
+    }
+
+    fn rig_with(fake: Fake) -> Rig {
         let signals: &'static MeshSignals = Box::leak(Box::new(MeshSignals::new()));
         let shared: &'static RadioShared = Box::leak(Box::new(RadioShared::new(
             signals,

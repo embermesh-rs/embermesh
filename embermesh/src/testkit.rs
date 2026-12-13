@@ -561,6 +561,12 @@ impl RadioCtl for RecordingRadioCtl {
     fn reset_agc(&mut self) {
         self.agc_resets += 1;
     }
+    /// The RX gain bit of [`fem_state`](RadioCtl::fem_state), as the app's adapter.
+    fn set_fem_rx_gain(&mut self, on: bool) -> bool {
+        let bit = meshcore::kiss::HW_FEM_RX_GAIN;
+        self.set_fem_gain(bit, on);
+        self.fem_caps & bit != 0
+    }
     fn fem_state(&mut self) -> (u8, u8) {
         (self.fem_caps, self.fem_values & self.fem_caps)
     }

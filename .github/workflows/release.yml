@@ -428,9 +428,9 @@ jobs:
             exit 1
           fi
           expected="$({
-            printf 'tools/%s_maint-ota.zip\n' heltec_t1 lilygo_techo rak3401_1w xiao_nrf52840
-            printf 'tools/%s_wipe-ota.zip\n' heltec_t1 lilygo_techo rak3401_1w xiao_nrf52840
-            printf 'tools/%s_WIPE-identity-and-contacts.uf2\n' heltec_t1 lilygo_techo rak3401_1w xiao_nrf52840
+            printf 'tools/%s_maint-ota.zip\n' heltec_t1 heltec_t096 lilygo_techo rak3401_1w xiao_nrf52840
+            printf 'tools/%s_wipe-ota.zip\n' heltec_t1 heltec_t096 lilygo_techo rak3401_1w xiao_nrf52840
+            printf 'tools/%s_WIPE-identity-and-contacts.uf2\n' heltec_t1 heltec_t096 lilygo_techo rak3401_1w xiao_nrf52840
             python3 -I .github/scripts/otafix_lock.py --names .github/otafix.lock | sed 's|^|tools/|'
             echo tools/em-web.tar.gz
           } | LC_ALL=C sort)"

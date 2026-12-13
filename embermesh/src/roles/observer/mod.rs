@@ -485,6 +485,7 @@ impl<R: Radio, U: UplinkPort, S: Storage> BootInPlace<S> for ObserverRole<R, U> 
         sys.radio.set_modem(modem_of(prefs));
         sys.radio.set_tx_power(prefs.tx_power_dbm);
         sys.radio.set_rx_boosted_gain(prefs.rx_boost != 0);
+        sys.radio.set_fem_rx_gain(prefs.fem_rxgain != 0);
         sys.radio.set_tx_gate(TxGate::Unconfigured);
         apply_duty_cycle(prefs, RoleKind::Observer, &mut *sys.radio);
 

@@ -11,10 +11,14 @@ pub const BW_MAX_KHZ_SX126X: f32 = 500.0;
 /// The widest bandwidth, kHz, on an LR2021 build (ZephCore's `ZC_RADIO_BW_MAX_KHZ`).
 pub const BW_MAX_KHZ_LR2021: f32 = 1000.0;
 
-/// The TX power a node starts with: [`DEFAULT_TX_POWER_DBM`], or the board's cap if that is
-/// lower (the AB Labs LR2021 carrier: 17 dBm).
-pub fn default_tx_power_dbm(max_power_dbm: i8) -> i8 {
-    DEFAULT_TX_POWER_DBM.min(max_power_dbm)
+/// The TX power a node starts with: the board's own default if it sets one (ZephCore's
+/// `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` in a `board.conf`: the Heltec T096, whose FEM adds
+/// gain, starts at 9 dBm), else [`DEFAULT_TX_POWER_DBM`]; never above the board's cap (the AB
+/// Labs LR2021 carrier: 17 dBm).
+pub fn default_tx_power_dbm(board_default_dbm: Option<i8>, max_power_dbm: i8) -> i8 {
+    board_default_dbm
+        .unwrap_or(DEFAULT_TX_POWER_DBM)
+        .min(max_power_dbm)
 }
 
 /// The widest bandwidth the build accepts, kHz. On an LR2021 board it is
@@ -36,11 +40,23 @@ mod tests {
 
     #[test]
     fn default_power_is_22_unless_the_board_caps_lower() {
-        assert_eq!(default_tx_power_dbm(22), 22);
-        assert_eq!(default_tx_power_dbm(30), 22);
-        assert_eq!(default_tx_power_dbm(17), 17);
-        assert_eq!(default_tx_power_dbm(i8::MIN), i8::MIN);
-        assert_eq!(default_tx_power_dbm(i8::MAX), 22);
+        assert_eq!(default_tx_power_dbm(None, 22), 22);
+        assert_eq!(default_tx_power_dbm(None, 30), 22);
+        assert_eq!(default_tx_power_dbm(None, 17), 17);
+        assert_eq!(default_tx_power_dbm(None, i8::MIN), i8::MIN);
+        assert_eq!(default_tx_power_dbm(None, i8::MAX), 22);
+    }
+
+    #[test]
+    fn a_board_default_wins_but_never_exceeds_the_cap() {
+        // The Heltec T096: 9 dBm into its FEM, capped at 22.
+        assert_eq!(default_tx_power_dbm(Some(9), 22), 9);
+        // A board default above the cap is cut to the cap.
+        assert_eq!(default_tx_power_dbm(Some(22), 17), 17);
+        assert_eq!(default_tx_power_dbm(Some(i8::MAX), 22), 22);
+        // Below the driver's floor it is passed on as it is (the driver refuses it).
+        assert_eq!(default_tx_power_dbm(Some(-9), 22), -9);
+        assert_eq!(default_tx_power_dbm(Some(i8::MIN), 22), i8::MIN);
     }
 
     #[test]

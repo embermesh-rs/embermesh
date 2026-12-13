@@ -68,6 +68,13 @@ pub trait RadioCtl {
     fn rx_boosted_gain_supported(&self) -> bool {
         false
     }
+    /// Routes receive through the external FEM's LNA (`true`) or around it through its bypass
+    /// path (`false`), applied live; returns whether the board can (ZephCore's
+    /// `setFemRxEnable`, only where the FEM's receive-path select is wired). Transmit is
+    /// unaffected. Default: a board without one, `false`.
+    fn set_fem_rx_gain(&mut self, _on: bool) -> bool {
+        false
+    }
     /// Asks the radio for one AGC reset (the KISS modem's periodic reset, MeshCore 1.19
     /// `resetAGC`); the radio runs it when it can, after any frame. Default: nothing.
     fn reset_agc(&mut self) {}
