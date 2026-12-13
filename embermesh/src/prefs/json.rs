@@ -119,6 +119,7 @@ impl ConfigSchema for Zc<'_> {
                 }
                 // Contact overflow onto the card (this port's key): written only while on,
                 // always read; a file without it reads as off.
+                #[cfg(any(test, feature = "ui-tap"))]
                 if !saving || p.contact_overflow != 0 {
                     v.def_u8("ovf", &mut p.contact_overflow);
                 }
