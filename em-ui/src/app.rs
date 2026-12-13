@@ -1272,10 +1272,12 @@ impl Ui {
         }
         if self.chat.as_ref().is_some_and(|c| c.conv == conv) {
             self.reload_chat(node);
+            // A message of our own (sent from the phone app) is not "new" to the reader.
+            let own = node.message(id).is_some_and(|m| m.outgoing);
             if let Some(chat) = self.chat.as_mut() {
                 if chat.pinned() && self.screen_on {
                     node.mark_read(conv);
-                } else {
+                } else if !own {
                     chat.new_count = chat.new_count.saturating_add(1);
                 }
             }

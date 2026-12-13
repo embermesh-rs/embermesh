@@ -11,7 +11,7 @@
 //! - `channel`: `idx`, `name`, `secret` (hex, 32 bytes)
 //! - `message`: `uid` (a decimal string), `time`, `conv` (`dm:<12 hex>` or `channel:<idx>`), `direction`
 //!   (`in`/`out`), `sender`, `text`, `delivery`, `route` (`"direct"`, `"unknown"` or a hop
-//!   count), `snr` (dB), `flood`
+//!   count), `snr` (dB), `flood`, `app` (outgoing: typed in the phone app)
 //! - `delivery`: `uid`, `time`, `delivery` (a later state of message `uid`)
 //! - `read`: `uid`, `time`, `conv` (the conversation was read up to `uid`)
 //! - `damaged`: committed data that could not be read (it is missing or fails to authenticate);
@@ -44,7 +44,7 @@ pub const CHANNEL_ENTRY_LEN: usize = 69;
 /// Most bytes one escaped input byte takes in a JSON string (`\u00XX`).
 const ESC: usize = 6;
 /// Upper bound of one `message` line (the longest line kind): the escaped sender and text plus
-/// the fixed fields (type, uid, time, conv, direction, delivery, route, snr, flood: under 256).
+/// the fixed fields (type, uid, time, conv, direction, delivery, route, snr, flood, app: under 256).
 const MESSAGE_LINE_MAX: usize = ESC * (TEXT_MAX + SENDER_MAX) + 256;
 /// Upper bound of one `damaged` line.
 const DAMAGED_LINE_MAX: usize = 128;
@@ -407,6 +407,7 @@ pub(crate) fn record_line(r: &LogRecord, out: &mut Vec<u8>) {
                 .raw("route", &route)
                 .raw("snr", &snr)
                 .bool("flood", r.sent_as_flood)
+                .bool("app", r.via_app)
                 .end();
         }
         RecordKind::Delivery => {
@@ -528,5 +529,27 @@ mod tests {
         assert!(s.contains("\"conv\":\"dm:ab0102030405\""));
         assert!(s.contains("\"route\":\"direct\""));
         assert!(s.contains("\"uid\":\"18446744073709551615\""), "{s}");
+    }
+
+    #[test]
+    fn a_message_sent_from_the_phone_app_shows_in_the_export() {
+        let mut r = LogRecord::new(RecordKind::Msg, Conv::Dm([1; 6]), 5, 7);
+        r.outgoing = true;
+        r.set_text(b"hi").unwrap();
+        let mut out = Vec::new();
+        record_line(&r, &mut out);
+        let s = core::str::from_utf8(&out).unwrap();
+        assert!(
+            s.contains("\"direction\":\"out\"") && s.contains("\"app\":false"),
+            "{s}"
+        );
+        r.via_app = true;
+        let mut out = Vec::new();
+        record_line(&r, &mut out);
+        let s = core::str::from_utf8(&out).unwrap();
+        assert!(
+            s.contains("\"direction\":\"out\"") && s.contains("\"app\":true"),
+            "{s}"
+        );
     }
 }

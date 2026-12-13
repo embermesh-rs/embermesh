@@ -375,6 +375,13 @@ from it:
 - A direct message sent from the T-Deck's screen waits for its ACK like one from the app. When the
   ACK comes back, a connected phone app may get `SEND_CONFIRMED` for a tag it never saw (apps
   ignore an unknown tag). Messages sent from the screen are not shown in the app.
+- A text message (plain text) or channel message the phone app sends through the node is shown on
+  the screen as your own message, marked "You via phone", with the delivery state of its ACK (a
+  direct message) or "Sent" (a channel message), and it is stored on the card like one typed on the
+  device (the backup's `message` line has `"direction":"out"` and `"app":true`). The app's own
+  retry of a direct message (same timestamp) is not shown twice. This is one way only: the
+  app's companion protocol is unchanged and a message typed on the screen is not pushed into the app.
+  CLI exchanges (`TXT_TYPE_CLI_DATA`) the app sends are not shown.
 - Without a microSD card, the device's message history is kept in RAM only and is lost on reboot.
   With a card in use, the history is kept in an encrypted journal on the card instead, and its
   newest 1000 messages come back on the screen after a reboot (see below). Either way its unread

@@ -495,6 +495,7 @@ impl FakeNode {
             route,
             snr_x4,
             sent_as_flood: false,
+            via_app: false,
         })
     }
 
@@ -518,7 +519,26 @@ impl FakeNode {
             route: Route::Unknown,
             snr_x4: None,
             sent_as_flood: flood,
+            via_app: false,
         })
+    }
+
+    /// Adds an own message that was typed in the phone app.
+    pub fn push_out_via_app(
+        &mut self,
+        conv: ConvId,
+        body: &str,
+        time: u32,
+        delivery: Delivery,
+        flood: bool,
+    ) -> MsgId {
+        let id = self.push_out(conv, body, time, delivery, flood);
+        if let Some(m) = self.msgs.iter_mut().find(|m| m.id == id) {
+            m.via_app = true;
+        }
+        self.rebuild_convs_keep_unread(conv, false);
+        self.events.push_back(NodeEvent::NewMessage { conv, id });
+        id
     }
 
     /// A message arrives from the network: stored, unread bumped, event queued.
@@ -1581,6 +1601,51 @@ pub fn scenarios() -> Vec<(&'static str, Ui)> {
     key(&mut ui, &mut n, 13, t);
     type_str(&mut ui, &mut n, &"x".repeat(170), t);
     out.push(("chat-too-long", ui));
+    // Messages typed in the phone app: delivered, sent, and failed (with the long name column
+    // and the flood note), in a DM and in a channel.
+    let mut na = FakeNode::sample();
+    na.push_out_via_app(
+        ConvId::Dm(prefix(2)),
+        "Sent from the phone, on my way",
+        SAMPLE_NOW - 120,
+        Delivery::Acked,
+        false,
+    );
+    na.push_out_via_app(
+        ConvId::Dm(prefix(2)),
+        "Second one, still waiting for the ACK",
+        SAMPLE_NOW - 60,
+        Delivery::Sent,
+        true,
+    );
+    na.push_out_via_app(
+        ConvId::Dm(prefix(2)),
+        "And one that never got through",
+        SAMPLE_NOW - 30,
+        Delivery::Failed,
+        false,
+    );
+    na.push_out_via_app(
+        ConvId::Channel(0),
+        "Channel message from the phone",
+        SAMPLE_NOW - 20,
+        Delivery::Sent,
+        false,
+    );
+    let mut ui = booted(&mut na);
+    key(&mut ui, &mut na, b'c', t);
+    key(&mut ui, &mut na, 13, t);
+    out.push(("chat-dm-via-phone", ui));
+    let mut ui = booted(&mut na);
+    key(&mut ui, &mut na, b'c', t);
+    key(&mut ui, &mut na, 13, t);
+    key(&mut ui, &mut na, 13, t); // Details sheet on the newest message
+    out.push(("chat-via-phone-details-sheet", ui));
+    let mut ui = booted(&mut na);
+    key(&mut ui, &mut na, b'c', t);
+    ball(&mut ui, &mut na, 0, 1, t);
+    key(&mut ui, &mut na, 13, t);
+    out.push(("chat-channel-via-phone", ui));
     // Scrolled up, new message arrives: the pill.
     let mut n2 = FakeNode::sample();
     let mut ui = booted(&mut n2);

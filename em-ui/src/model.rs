@@ -124,6 +124,8 @@ pub struct Message {
     pub snr_x4: Option<i8>,
     /// Outgoing DM with no path: it went out as a flood.
     pub sent_as_flood: bool,
+    /// Outgoing: it was typed in the phone app, not on this device.
+    pub via_app: bool,
 }
 
 /// A row of the conversation list.

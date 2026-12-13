@@ -26,6 +26,8 @@ pub(crate) struct Entry {
     pub(crate) route: Route,
     pub(crate) snr_x4: Option<i8>,
     pub(crate) sent_as_flood: bool,
+    /// Outgoing: the phone app sent it through this node (it was not typed on the device).
+    pub(crate) via_app: bool,
     /// Outgoing DM: the attempt last sent and whether `time` is the send timestamp (a retry
     /// reuses it).
     pub(crate) attempt: u8,
@@ -87,6 +89,7 @@ impl Entry {
             route: self.route,
             snr_x4: self.snr_x4,
             sent_as_flood: self.sent_as_flood,
+            via_app: self.via_app,
             attempt: self.attempt,
             ts_known: self.ts_known,
             ack: self.ack,
@@ -110,6 +113,7 @@ impl Entry {
             route: self.route,
             snr_x4: self.snr_x4,
             sent_as_flood: self.sent_as_flood,
+            via_app: self.via_app,
         }
     }
 }
@@ -226,6 +230,7 @@ impl History {
             route: n.route,
             snr_x4: n.snr_x4,
             sent_as_flood: false,
+            via_app: false,
             attempt: 0,
             ts_known: false,
             ack: 0,
@@ -292,6 +297,23 @@ impl History {
             let e = &self.entries[self.phys(i)];
             !e.outgoing && e.conv == conv && e.time == time && e.text() == text
         })
+    }
+
+    /// The newest of the last `scan` messages that the phone app sent in `conv` with this
+    /// timestamp and text (the app's retry of a message already shown).
+    pub(crate) fn find_app_send(
+        &self,
+        conv: ConvId,
+        time: u32,
+        text: &str,
+        scan: usize,
+    ) -> Option<MsgId> {
+        let n = self.entries.len();
+        (n.saturating_sub(scan)..n)
+            .rev()
+            .map(|i| &self.entries[self.phys(i)])
+            .find(|e| e.via_app && e.conv == conv && e.time == time && e.text() == text)
+            .map(|e| e.id)
     }
 
     /// Whether `id` is held or is the next id (the end of the ring).

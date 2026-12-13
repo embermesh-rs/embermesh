@@ -75,6 +75,9 @@ fn export_has_every_line_type_in_order() {
     m.set_text(b"line\nbreak \"quoted\" \xFF").unwrap();
     m.route = 0xFE;
     m.snr_x4 = -7;
+    // Sent from the phone app through the node.
+    m.outgoing = true;
+    m.via_app = true;
     msgs.push(m);
     let mut d = LogRecord::new(
         RecordKind::Delivery,
@@ -125,10 +128,15 @@ fn export_has_every_line_type_in_order() {
         assert_eq!(first["uid"], "0");
         assert_eq!(first["text"], "message number 0");
         assert_eq!(first["direction"], "out");
+        assert_eq!(first["app"], false);
         let special = &lines[9 + ident + 30];
         assert_eq!(special["text"], "line\nbreak \"quoted\" \u{FFFD}");
         assert_eq!(special["conv"], "dm:010203040506");
         assert_eq!(special["route"], "direct");
+        assert_eq!(
+            (special["direction"].as_str(), special["app"].as_bool()),
+            (Some("out"), Some(true))
+        );
         assert_eq!(special["snr"], -1.75);
         assert_eq!(special["uid"], (1u64 << 40).to_string());
         assert_eq!(lines[9 + ident + 31]["type"], "delivery");

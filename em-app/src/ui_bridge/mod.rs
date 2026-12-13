@@ -71,8 +71,8 @@ use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embermesh::role::{MeshEvent, Sys};
 use embermesh::ui_tap::{
-    NodeFacts, TapFrom, TapMsg, TapPacket, TapPktFrom, TapSink, UiCommand, UiRefusal, UiReply,
-    UiRole, UiSetting, UiSettingReply,
+    NodeFacts, TapFrom, TapMsg, TapPacket, TapPktFrom, TapSent, TapSink, UiCommand, UiRefusal,
+    UiReply, UiRole, UiSetting, UiSettingReply,
 };
 use meshcore::chat::MAX_TEXT_LEN;
 use meshcore::txt::{TXT_TYPE_PLAIN, TXT_TYPE_SIGNED_PLAIN};
@@ -496,6 +496,89 @@ impl State {
         }
     }
 
+    /// A direct message went out (again): it carries `ts` and `ack`, and fails if no ACK has come
+    /// by `deadline` (ms). The ACK of the attempt before stays valid for a late answer.
+    fn track_dm(&mut self, id: MsgId, ts: u32, attempt: u8, ack: u32, flood: bool, deadline: u32) {
+        if let Some(e) = self.hist.get_mut(id) {
+            e.time = ts;
+            e.ts_known = true;
+            e.attempt = attempt;
+            e.sent_as_flood = flood;
+            if e.ack != 0 {
+                e.prev_ack = e.ack;
+            }
+            e.ack = ack;
+        }
+        self.inflight.retain(|(i, _)| *i != id);
+        if self.inflight.is_full() {
+            let (old, _) = self.inflight.remove(0);
+            self.set_delivery(old, Delivery::Failed);
+        }
+        let _ = self.inflight.push((id, deadline));
+        self.set_delivery(id, Delivery::Sent);
+    }
+
+    /// A message the phone app sent through the node, from the tap: the same history entry a
+    /// message typed here gets (a DM waits for its ACK in the in-flight table, so the ACK or the
+    /// timeout settles it), marked as sent from the phone. The app's retry of a DM (same
+    /// timestamp and text) adds no entry: it registers its new ACK with the first one.
+    fn on_sent(&mut self, m: &TapSent<'_>, now: u32) {
+        let (conv, dm) = match m.to {
+            TapFrom::Contact(p) => (ConvId::Dm(p), true),
+            TapFrom::Channel(i) => (ConvId::Channel(i), false),
+        };
+        let mut text: heapless::String<TEXT_MAX> = convert::lossy(convert::c_str(m.text));
+        if text.is_empty() {
+            return;
+        }
+        if let Some(id) = self.hist.find_app_send(conv, m.ts, &text, DEDUP_SCAN) {
+            text.zeroize();
+            // A channel send has no ACK to follow; a delivered message stays delivered.
+            if dm
+                && m.ack != 0
+                && self
+                    .hist
+                    .get(id)
+                    .is_some_and(|e| e.delivery != Some(Delivery::Acked))
+            {
+                let deadline = now.wrapping_add(m.timeout_ms);
+                self.track_dm(id, m.ts, m.attempt, m.ack, m.flood, deadline);
+            }
+            return;
+        }
+        let id = self.store(NewEntry {
+            conv,
+            outgoing: true,
+            sender: Name::new(),
+            time: m.ts,
+            text: &text,
+            delivery: Some(Delivery::Sent),
+            route: em_ui::model::Route::Unknown,
+            snr_x4: None,
+        });
+        text.zeroize();
+        if let Some(e) = self.hist.get_mut(id) {
+            e.via_app = true;
+            e.ts_known = true;
+            e.attempt = m.attempt;
+            e.sent_as_flood = dm && m.flood;
+        }
+        if dm && m.ack != 0 {
+            self.track_dm(
+                id,
+                m.ts,
+                m.attempt,
+                m.ack,
+                m.flood,
+                now.wrapping_add(m.timeout_ms),
+            );
+        }
+        #[cfg(any(test, feature = "sd"))]
+        self.journal_msg(id);
+        self.touch(conv, id, m.ts, false);
+        self.event(NodeEvent::NewMessage { conv, id });
+    }
+
     /// Records what the role did with a command.
     fn apply(&mut self, p: Pending, r: UiReply, now: u32) {
         match (p, r) {
@@ -515,23 +598,7 @@ impl State {
                 {
                     return;
                 }
-                if let Some(e) = self.hist.get_mut(id) {
-                    e.time = ts;
-                    e.ts_known = true;
-                    e.attempt = attempt;
-                    e.sent_as_flood = flood;
-                    if e.ack != 0 {
-                        e.prev_ack = e.ack;
-                    }
-                    e.ack = ack;
-                }
-                self.inflight.retain(|(i, _)| *i != id);
-                if self.inflight.is_full() {
-                    let (old, _) = self.inflight.remove(0);
-                    self.set_delivery(old, Delivery::Failed);
-                }
-                let _ = self.inflight.push((id, now.wrapping_add(timeout_ms)));
-                self.set_delivery(id, Delivery::Sent);
+                self.track_dm(id, ts, attempt, ack, flood, now.wrapping_add(timeout_ms));
             }
             (Pending::Channel { id, .. }, UiReply::ChannelSent { ts }) => {
                 if let Some(e) = self.hist.get_mut(id) {
@@ -1025,6 +1092,12 @@ impl TapSink for Sink<'_> {
     fn message(&mut self, m: &TapMsg<'_>) {
         self.0.with(|s| s.on_message(m));
     }
+    fn sent(&mut self, m: &TapSent<'_>) {
+        self.0.with(|s| {
+            let now = s.last_ms.unwrap_or(0);
+            s.on_sent(m, now);
+        });
+    }
     fn acked(&mut self, ack: u32, _rtt_ms: u32) {
         self.0.with(|s| s.on_ack(ack));
     }
@@ -1476,7 +1549,7 @@ mod tests {
 
     use embermesh::testkit::Rig;
     use embermesh::tx_guard::TxGate;
-    use embermesh::ui_tap::{TapRing, UiPref, UiPrefRead, UiPrefReply, UiPrefVal};
+    use embermesh::ui_tap::{TapOrigin, TapRing, UiPref, UiPrefRead, UiPrefReply, UiPrefVal};
     use meshcore::chat::{ChannelDetails, ContactInfo};
     use meshcore::identity::Identity;
 
@@ -1714,6 +1787,49 @@ mod tests {
                 8,
                 text,
             );
+        }
+
+        /// A DM the phone app sent through the node (the role tapped it).
+        fn app_dm(&mut self, ts: u32, attempt: u8, ack: u32, timeout_ms: u32, text: &[u8]) {
+            self.role.tap.push_sent(&TapSent {
+                to: TapFrom::Contact(BOB),
+                origin: TapOrigin::App,
+                ts,
+                attempt,
+                ack,
+                timeout_ms,
+                flood: false,
+                text,
+            });
+        }
+
+        /// A channel message the phone app sent through the node.
+        fn app_ch(&mut self, ts: u32, text: &[u8]) {
+            self.role.tap.push_sent(&TapSent {
+                to: TapFrom::Channel(0),
+                origin: TapOrigin::App,
+                ts,
+                attempt: 0,
+                ack: 0,
+                timeout_ms: 0,
+                flood: false,
+                text,
+            });
+        }
+
+        /// (conversation, unread) of each conversation, newest activity first.
+        fn conv_list(&self) -> Vec<(ConvId, u16)> {
+            let mut v = Vec::new();
+            self.ui
+                .for_each_conversation(&mut |c| v.push((c.id, c.unread)));
+            v
+        }
+
+        /// The messages of `conv`, oldest first.
+        fn msgs(&self, conv: ConvId) -> Vec<Message> {
+            let mut v = Vec::new();
+            self.ui.messages(conv, None, 50, &mut |m| v.push(m.clone()));
+            v
         }
 
         fn rx_ch(&mut self, text: &[u8]) {
@@ -2084,6 +2200,228 @@ mod tests {
         let incoming = MsgId(id.0 + 1);
         assert_eq!(t.ui.retry(incoming), Err(SendError::NotFound));
         t.assert_monotonic();
+    }
+
+    #[test]
+    fn an_app_dm_is_one_outgoing_entry_that_its_ack_delivers() {
+        let mut t = T::new();
+        t.events();
+        t.app_dm(RTC + 3, 0, 42, 5000, b"typed on the phone");
+        t.x();
+        let ms = t.msgs(ConvId::Dm(BOB));
+        assert_eq!(ms.len(), 1);
+        let (m, id) = (&ms[0], ms[0].id);
+        assert!(m.outgoing && m.via_app && m.sender.is_empty());
+        assert_eq!(m.text.as_str(), "typed on the phone");
+        assert_eq!((m.time, m.delivery), (RTC + 3, Some(Delivery::Sent)));
+        assert_eq!(
+            t.events(),
+            [NodeEvent::NewMessage {
+                conv: ConvId::Dm(BOB),
+                id
+            }]
+        );
+        // The device ran no command: the phone already sent it.
+        assert!(t.role.ran.is_empty());
+        // Our own message is not unread, and the conversation moved to the top.
+        assert_eq!(t.conv_list(), [(ConvId::Dm(BOB), 0)]);
+        let mut preview = None;
+        t.ui.for_each_conversation(&mut |c| preview = Some((c.preview.clone(), c.preview_from_me)));
+        assert_eq!(
+            preview,
+            Some(("typed on the phone".try_into().expect("fits"), true))
+        );
+        t.role.tap.push_ack(42, 800);
+        t.t += 1000;
+        t.x();
+        assert_eq!(t.delivery(id), Some(Delivery::Acked));
+        assert_eq!(
+            t.events(),
+            [NodeEvent::Delivery {
+                id,
+                state: Delivery::Acked
+            }]
+        );
+        // No timeout after the ACK.
+        t.t += 10_000;
+        t.x();
+        assert_eq!(t.delivery(id), Some(Delivery::Acked));
+        assert_eq!(t.msgs(ConvId::Dm(BOB)).len(), 1);
+        t.assert_monotonic();
+    }
+
+    #[test]
+    fn an_app_dm_without_an_ack_fails_at_the_timeout() {
+        let mut t = T::new();
+        t.t = 100;
+        t.x();
+        t.app_dm(RTC + 3, 0, 42, 3000, b"ping");
+        t.x();
+        let id = t.msgs(ConvId::Dm(BOB))[0].id;
+        t.t += 2999;
+        t.x();
+        assert_eq!(t.delivery(id), Some(Delivery::Sent));
+        t.t += 1;
+        t.x();
+        assert_eq!(t.delivery(id), Some(Delivery::Failed));
+        // An ACK of something else changes nothing.
+        t.role.tap.push_ack(7, 1);
+        t.x();
+        assert_eq!(t.delivery(id), Some(Delivery::Failed));
+    }
+
+    #[test]
+    fn an_app_retry_adds_no_entry_and_registers_its_new_ack() {
+        let mut t = T::new();
+        t.app_dm(RTC + 3, 0, 42, 3000, b"again");
+        t.x();
+        let id = t.msgs(ConvId::Dm(BOB))[0].id;
+        t.t += 3000;
+        t.x();
+        assert_eq!(t.delivery(id), Some(Delivery::Failed));
+        t.events();
+        // The app retries: same timestamp, next attempt, a new ACK hash.
+        t.app_dm(RTC + 3, 1, 43, 3000, b"again");
+        t.x();
+        let ms = t.msgs(ConvId::Dm(BOB));
+        assert_eq!(ms.len(), 1, "one entry for both attempts");
+        assert_eq!(t.delivery(id), Some(Delivery::Sent), "in flight again");
+        assert_eq!(
+            t.events(),
+            [NodeEvent::Delivery {
+                id,
+                state: Delivery::Sent
+            }]
+        );
+        // The retry's own timeout runs from the retry.
+        t.t += 2999;
+        t.x();
+        assert_eq!(t.delivery(id), Some(Delivery::Sent));
+        // The new ACK delivers it, and so would a late one of the first attempt.
+        t.role.tap.push_ack(43, 100);
+        t.x();
+        assert_eq!(t.delivery(id), Some(Delivery::Acked));
+        t.role.tap.push_ack(42, 100);
+        t.x();
+        assert_eq!(t.delivery(id), Some(Delivery::Acked));
+        // A retry after the delivery changes nothing, and no entry appears.
+        t.events();
+        t.app_dm(RTC + 3, 2, 44, 3000, b"again");
+        t.x();
+        t.t += 10_000;
+        t.x();
+        assert_eq!(t.msgs(ConvId::Dm(BOB)).len(), 1);
+        assert_eq!(t.delivery(id), Some(Delivery::Acked));
+        assert!(t.events().is_empty());
+        t.assert_monotonic();
+    }
+
+    #[test]
+    fn an_app_retry_with_the_first_ack_late_still_matches() {
+        let mut t = T::new();
+        t.app_dm(RTC + 3, 0, 42, 3000, b"x");
+        t.app_dm(RTC + 3, 1, 43, 3000, b"x");
+        t.x();
+        let id = t.msgs(ConvId::Dm(BOB))[0].id;
+        assert_eq!(t.msgs(ConvId::Dm(BOB)).len(), 1);
+        t.role.tap.push_ack(42, 100);
+        t.x();
+        assert_eq!(t.delivery(id), Some(Delivery::Acked));
+    }
+
+    #[test]
+    fn app_sends_with_another_timestamp_or_text_are_separate_entries() {
+        let mut t = T::new();
+        t.app_dm(RTC + 3, 0, 42, 3000, b"one");
+        t.app_dm(RTC + 4, 0, 43, 3000, b"one");
+        t.app_dm(RTC + 4, 0, 44, 3000, b"two");
+        t.x();
+        let ms = t.msgs(ConvId::Dm(BOB));
+        let texts: Vec<_> = ms.iter().map(|m| (m.time, m.text.as_str())).collect();
+        assert_eq!(
+            texts,
+            [(RTC + 3, "one"), (RTC + 4, "one"), (RTC + 4, "two")]
+        );
+        // Each ACK finds its own.
+        t.role.tap.push_ack(44, 1);
+        t.x();
+        let d: Vec<_> = t.msgs(ConvId::Dm(BOB)).iter().map(|m| m.delivery).collect();
+        assert_eq!(
+            d,
+            [
+                Some(Delivery::Sent),
+                Some(Delivery::Sent),
+                Some(Delivery::Acked)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_app_channel_send_is_one_entry_that_stays_sent() {
+        let mut t = T::new();
+        t.app_ch(RTC + 5, b"hello channel");
+        t.x();
+        let ms = t.msgs(ConvId::Channel(0));
+        assert_eq!(ms.len(), 1);
+        let m = &ms[0];
+        assert!(m.outgoing && m.via_app && m.sender.is_empty() && !m.sent_as_flood);
+        assert_eq!((m.text.as_str(), m.time), ("hello channel", RTC + 5));
+        assert_eq!(m.delivery, Some(Delivery::Sent));
+        // Nobody acknowledges a channel message: no timeout, no failure.
+        t.t += 100_000;
+        t.x();
+        assert_eq!(t.delivery(m.id), Some(Delivery::Sent));
+        // The same message again (same timestamp and text) is not a second entry.
+        t.app_ch(RTC + 5, b"hello channel");
+        t.x();
+        assert_eq!(t.msgs(ConvId::Channel(0)).len(), 1);
+        assert_eq!(t.conv_list(), [(ConvId::Channel(0), 0)]);
+    }
+
+    #[test]
+    fn an_empty_app_send_adds_nothing() {
+        let mut t = T::new();
+        t.app_ch(RTC, b"");
+        t.app_dm(RTC, 0, 1, 1000, b"\0junk");
+        t.x();
+        assert!(t.msgs(ConvId::Channel(0)).is_empty());
+        assert!(t.msgs(ConvId::Dm(BOB)).is_empty());
+        assert!(t.conv_list().is_empty());
+    }
+
+    #[test]
+    fn a_message_typed_on_the_device_is_not_marked_as_from_the_phone() {
+        let mut t = T::new();
+        let id =
+            t.ui.send_text(ConvId::Dm(BOB), "typed here")
+                .expect("queued");
+        t.role.replies.push_back(sent(42, RTC + 1, 5000));
+        t.x();
+        assert!(!t.ui.message(id).expect("stored").via_app);
+        // And an app retry with the same timestamp and text does not merge into it.
+        t.app_dm(RTC + 1, 1, 50, 5000, b"typed here");
+        t.x();
+        assert_eq!(t.msgs(ConvId::Dm(BOB)).len(), 2);
+    }
+
+    #[test]
+    fn app_sends_are_not_kept_while_the_bridge_has_no_state() {
+        let mesh: &'static MeshSignals = Box::leak(Box::new(MeshSignals::new()));
+        let bridge: &'static UiBridge = Box::leak(Box::new(UiBridge::with_capacity(mesh, 0)));
+        let mut role = Fake::new();
+        role.tap.push_sent(&TapSent {
+            to: TapFrom::Channel(0),
+            origin: TapOrigin::App,
+            ts: RTC,
+            attempt: 0,
+            ack: 0,
+            timeout_ms: 0,
+            flood: false,
+            text: b"x",
+        });
+        let mut rig = Rig::new();
+        bridge.exchange(&mut role, &mut rig.sys(), &FACTS);
+        assert!(role.tap.is_empty(), "the ring was emptied anyway");
     }
 
     #[test]
@@ -3018,6 +3356,62 @@ mod tests {
             assert_eq!((r[4].conv, r[4].uid), (JConv::Dm(BOB), uid(NONCE, id.0)));
             assert_eq!(s.take_dropped(), 0);
             assert_eq!(s.records_waiting(), 0);
+        }
+
+        #[test]
+        fn app_sends_are_journaled_like_device_sends_and_come_back_marked() {
+            let mut t = T::new();
+            let s = ready(&t);
+            t.app_dm(RTC + 3, 0, 42, 5000, b"from the phone");
+            t.app_ch(RTC + 4, b"to the channel");
+            t.x();
+            t.role.tap.push_ack(42, 800);
+            t.t += 1000;
+            t.x();
+            let r = take_all(&s);
+            let kinds: Vec<_> = r
+                .iter()
+                .map(|x| (x.kind, x.outgoing, x.via_app, x.delivery))
+                .collect();
+            assert_eq!(
+                kinds,
+                [
+                    (RecordKind::Msg, true, true, JDelivery::Sent),
+                    (RecordKind::Msg, true, true, JDelivery::Sent),
+                    (RecordKind::Delivery, true, false, JDelivery::Acked),
+                ]
+            );
+            assert_eq!((r[0].conv, r[0].time), (JConv::Dm(BOB), RTC + 3));
+            assert_eq!(r[0].text(), b"from the phone");
+            assert!(r[0].sender().is_empty());
+            assert_eq!(r[1].conv, JConv::Channel(0));
+            // The delivery record names the entry the message record made.
+            assert_eq!(r[2].uid, r[0].uid);
+
+            // Through the card's byte format and back into a new boot's history.
+            let recs: Vec<LogRecord> = r
+                .iter()
+                .map(|x| LogRecord::from_bytes(&x.to_bytes()).expect("decodes"))
+                .collect();
+            assert!(recs[0].via_app && recs[1].via_app && !recs[2].via_app);
+            let t2 = T::new();
+            let s2 = ready(&t2);
+            let mut newest_first = recs;
+            newest_first.reverse();
+            assert_eq!(s2.preload_older(&newest_first), 2);
+            let dm = t2.msgs(ConvId::Dm(BOB));
+            assert_eq!(dm.len(), 1);
+            assert!(dm[0].outgoing && dm[0].via_app);
+            assert_eq!(dm[0].text.as_str(), "from the phone");
+            assert_eq!(dm[0].delivery, Some(Delivery::Acked));
+            let ch = t2.msgs(ConvId::Channel(0));
+            assert!(ch[0].outgoing && ch[0].via_app);
+            // Our own messages are read.
+            assert!(
+                t2.conv_list().iter().all(|c| c.1 == 0),
+                "{:?}",
+                t2.conv_list()
+            );
         }
 
         #[test]

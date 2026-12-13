@@ -511,7 +511,7 @@ fn draw_messages(c: &mut Canvas<'_>, chat: &Chat, focused_zone: bool) {
             RowKind::Meta => {
                 let base = text::baseline_in(&small, y, META_H as i32);
                 let left = if m.outgoing {
-                    Some(("You", chat.accent))
+                    Some((if m.via_app { "You via phone" } else { "You" }, chat.accent))
                 } else if !m.sender.is_empty() {
                     Some((m.sender.as_str(), TEXT))
                 } else {
@@ -694,6 +694,7 @@ pub fn paint(p: &mut Paint<'_, '_>, chat: &Chat) {
                             .str(&m.sender)
                             .bool(m.outgoing)
                             .bool(m.sent_as_flood)
+                            .bool(m.via_app)
                             .u8(m.delivery.map_or(9, |d| d as u8));
                     }
                 }
@@ -742,6 +743,7 @@ mod tests {
             route: Route::Unknown,
             snr_x4: None,
             sent_as_flood: false,
+            via_app: false,
         }
     }
 

@@ -722,6 +722,22 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                     if s.token != 0 {
                         h.add_pending_ack(s.token, key, now);
                     }
+                    // Plain text only: a CLI exchange is not a chat message.
+                    #[cfg(any(test, feature = "ui-tap"))]
+                    if txt_type == TXT_TYPE_PLAIN {
+                        let mut to = [0u8; 6];
+                        to.copy_from_slice(&key[..6]);
+                        h.ui_tap.push_sent(&crate::ui_tap::TapSent {
+                            to: crate::ui_tap::TapFrom::Contact(to),
+                            origin: crate::ui_tap::TapOrigin::App,
+                            ts: msg_ts,
+                            attempt,
+                            ack: s.token,
+                            timeout_ms: s.est_timeout_ms,
+                            flood: s.route == SendRoute::Flood,
+                            text,
+                        });
+                    }
                     sent(h, &s, s.token);
                 }
                 Err(_) => h.err(ERR_CODE_TABLE_FULL),
@@ -747,7 +763,23 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 return;
             };
             let name = h.prefs.node_name;
+            #[cfg(any(test, feature = "ui-tap"))]
+            let used = c.tables().channel(idx).is_some_and(|x| !x.is_empty_slot());
             if c.send_group_message(h, ts, &ch, &name, text).is_ok() {
+                // A send to an unused slot (the radio takes it, as upstream) is no chat message.
+                #[cfg(any(test, feature = "ui-tap"))]
+                if used {
+                    h.ui_tap.push_sent(&crate::ui_tap::TapSent {
+                        to: crate::ui_tap::TapFrom::Channel(d[2]),
+                        origin: crate::ui_tap::TapOrigin::App,
+                        ts,
+                        attempt: 0,
+                        ack: 0,
+                        timeout_ms: 0,
+                        flood: false,
+                        text,
+                    });
+                }
                 h.ok();
             } else {
                 // As upstream: a bad channel and a failed send answer alike.

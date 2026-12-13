@@ -1860,6 +1860,37 @@ fn messages_arriving_with_the_screen_off_stay_unread_until_wake() {
 }
 
 #[test]
+fn a_message_sent_from_the_phone_is_shown_but_is_not_a_new_message_to_read() {
+    let mut n = FakeNode::sample();
+    let mut ui = settled(&mut n);
+    key(&mut ui, &mut n, b'c', 5000);
+    key(&mut ui, &mut n, 13, 5000);
+    for _ in 0..3 {
+        ball(&mut ui, &mut n, 0, -1, 5000);
+    }
+    let conv = amelie();
+    let before = n.msgs.len();
+    n.push_out_via_app(
+        conv,
+        "from the phone",
+        SAMPLE_NOW + 1,
+        Delivery::Sent,
+        false,
+    );
+    ui.sync(&mut n, 5010);
+    assert_eq!(n.msgs.len(), before + 1);
+    assert_eq!(
+        ui.chat_mut().expect("chat open").new_count,
+        0,
+        "own message: no pill"
+    );
+    assert_eq!(n.convs[0].unread, 0);
+    n.arrive(conv, "Am\u{e9}lie", "reply", SAMPLE_NOW + 2);
+    ui.sync(&mut n, 5020);
+    assert_eq!(ui.chat_mut().expect("chat open").new_count, 1);
+}
+
+#[test]
 fn other_conversations_traffic_keeps_the_scrolled_back_history() {
     let mut n = FakeNode::sample();
     let conv = amelie();

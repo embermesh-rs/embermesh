@@ -60,6 +60,36 @@ pub struct TapMsg<'a> {
     pub text: &'a [u8],
 }
 
+/// Where a message that left this node was typed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TapOrigin {
+    /// The phone app, over the companion link. (A message typed on the screen is not tapped: the
+    /// UI already has it.)
+    App,
+}
+
+/// A message the phone app sent through this node, as handed to a [`TapSink`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TapSent<'a> {
+    /// The conversation: the contact it went to, or the channel.
+    pub to: TapFrom,
+    /// Who typed it.
+    pub origin: TapOrigin,
+    /// The timestamp it was sent under (the app's; a retry keeps it).
+    pub ts: u32,
+    /// Retry number (0 for the first send).
+    pub attempt: u8,
+    /// A direct message: the ACK the recipient will send (0: none; always 0 for a channel).
+    pub ack: u32,
+    /// A direct message: how long to wait for the ACK, ms (0 for a channel).
+    pub timeout_ms: u32,
+    /// A direct message: it was flooded (no path known).
+    pub flood: bool,
+    /// The text: bytes as the app gave them, cut to `MAX_TEXT_LEN`. A channel message has no
+    /// `"name: "` prefix.
+    pub text: &'a [u8],
+}
+
 /// Who sent a received packet, as far as its unencrypted bytes tell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TapPktFrom {
@@ -122,6 +152,11 @@ impl TapPacket {
 pub trait TapSink {
     /// A received message. The text is wiped from the ring after this returns.
     fn message(&mut self, m: &TapMsg<'_>);
+    /// A message the phone app sent. The text is wiped from the ring after this returns. The
+    /// default ignores it.
+    fn sent(&mut self, m: &TapSent<'_>) {
+        let _ = m;
+    }
     /// An ACK that matched one of the role's pending sends, with the round trip in ms.
     fn acked(&mut self, ack: u32, rtt_ms: u32);
     /// `n` entries (messages or ACKs) were lost because the ring was full.
@@ -145,6 +180,13 @@ struct TapSlot {
     snr_x4: i8,
     len: u8,
     text: [u8; MAX_TEXT_LEN],
+    /// 0: received; 1: sent by the app (`sender_ts` is its timestamp, `path_len` the retry
+    /// number).
+    dir: u8,
+    /// Sent: the expected ACK, the wait for it, and whether it was flooded.
+    ack: u32,
+    timeout_ms: u32,
+    flood: bool,
 }
 
 impl TapSlot {
@@ -157,6 +199,10 @@ impl TapSlot {
         snr_x4: 0,
         len: 0,
         text: [0; MAX_TEXT_LEN],
+        dir: 0,
+        ack: 0,
+        timeout_ms: 0,
+        flood: false,
     };
 
     fn from(&self) -> TapFrom {
@@ -171,6 +217,10 @@ impl TapSlot {
         self.text.zeroize();
         self.len = 0;
         self.sender_ts = 0;
+        self.dir = 0;
+        self.ack = 0;
+        self.timeout_ms = 0;
+        self.flood = false;
     }
 }
 
@@ -238,25 +288,52 @@ impl TapRing {
         snr_x4: i8,
         text: &[u8],
     ) {
+        let s = self.next_slot(from, text);
+        s.dir = 0;
+        s.txt_type = txt_type;
+        s.sender_ts = sender_ts;
+        s.path_len = path_len;
+        s.snr_x4 = snr_x4;
+    }
+
+    /// Records a message the phone app sent (call it only for a send that went out). For a
+    /// direct message `ack`, `timeout_ms` and `flood` are the expected ACK, its wait and whether
+    /// it was flooded; a channel message has `ack` 0. The text is cut to `MAX_TEXT_LEN` bytes.
+    pub fn push_sent(&mut self, m: &TapSent<'_>) {
+        let TapOrigin::App = m.origin;
+        let s = self.next_slot(m.to, m.text);
+        s.dir = 1;
+        s.txt_type = 0;
+        s.sender_ts = m.ts;
+        s.path_len = m.attempt;
+        s.snr_x4 = 0;
+        s.ack = m.ack;
+        s.timeout_ms = m.timeout_ms;
+        s.flood = m.flood;
+    }
+
+    /// The next free slot (the oldest message goes, counted, when the ring is full), set to
+    /// `from` and `text` with every other field cleared.
+    fn next_slot(&mut self, from: TapFrom, text: &[u8]) -> &mut TapSlot {
         if usize::from(self.len) == TAP_MSGS {
             self.pop_oldest();
             self.dropped = self.dropped.saturating_add(1);
         }
         let i = (usize::from(self.head) + usize::from(self.len)) % TAP_MSGS;
+        self.len += 1;
         let s = &mut self.slots[i];
         let n = text.len().min(MAX_TEXT_LEN);
         (s.kind, s.id) = match from {
             TapFrom::Contact(p) => (0, p),
             TapFrom::Channel(c) => (1, [c, 0, 0, 0, 0, 0]),
         };
-        s.txt_type = txt_type;
-        s.sender_ts = sender_ts;
-        s.path_len = path_len;
-        s.snr_x4 = snr_x4;
+        s.ack = 0;
+        s.timeout_ms = 0;
+        s.flood = false;
         s.text[..n].copy_from_slice(&text[..n]);
         s.text[n..].fill(0);
         s.len = n as u8; // at most MAX_TEXT_LEN (160)
-        self.len += 1;
+        s
     }
 
     /// Records a matched ACK and its round trip.
@@ -283,14 +360,28 @@ impl TapRing {
     pub fn drain(&mut self, sink: &mut dyn TapSink) {
         while self.len > 0 {
             let s = &self.slots[usize::from(self.head)];
-            sink.message(&TapMsg {
-                from: s.from(),
-                txt_type: s.txt_type,
-                sender_ts: s.sender_ts,
-                path_len: s.path_len,
-                snr_x4: s.snr_x4,
-                text: &s.text[..usize::from(s.len)],
-            });
+            let text = &s.text[..usize::from(s.len)];
+            if s.dir == 1 {
+                sink.sent(&TapSent {
+                    to: s.from(),
+                    origin: TapOrigin::App,
+                    ts: s.sender_ts,
+                    attempt: s.path_len,
+                    ack: s.ack,
+                    timeout_ms: s.timeout_ms,
+                    flood: s.flood,
+                    text,
+                });
+            } else {
+                sink.message(&TapMsg {
+                    from: s.from(),
+                    txt_type: s.txt_type,
+                    sender_ts: s.sender_ts,
+                    path_len: s.path_len,
+                    snr_x4: s.snr_x4,
+                    text,
+                });
+            }
             self.pop_oldest();
         }
         while let Some((ack, rtt)) = self.acks.pop_front() {
@@ -1037,6 +1128,127 @@ mod tests {
         // A channel entry round-trips through the plain slot encoding.
         r.push_msg(TapFrom::Channel(1), 0, 0, 0, 0, b"x: y");
         assert_eq!(r.slots[usize::from(r.head)].from(), TapFrom::Channel(1));
+    }
+
+    /// What a sink got for each kind of entry, in order.
+    #[derive(Default)]
+    struct Both {
+        log: Vec<std::string::String>,
+        acks: u32,
+    }
+
+    impl TapSink for Both {
+        fn message(&mut self, m: &TapMsg<'_>) {
+            self.log
+                .push(std::format!("rx {:?} {}", m.from, m.sender_ts));
+        }
+        fn sent(&mut self, m: &TapSent<'_>) {
+            self.log.push(std::format!(
+                "tx {:?} {} a{} ack{} t{} f{} {:?} {}",
+                m.to,
+                m.ts,
+                m.attempt,
+                m.ack,
+                m.timeout_ms,
+                m.flood,
+                m.origin,
+                m.text.len()
+            ));
+        }
+        fn acked(&mut self, _ack: u32, _rtt_ms: u32) {
+            self.acks += 1;
+        }
+        fn dropped(&mut self, _n: u16) {}
+    }
+
+    fn sent_msg(to: TapFrom, ts: u32, ack: u32, text: &[u8]) -> TapSent<'_> {
+        TapSent {
+            to,
+            origin: TapOrigin::App,
+            ts,
+            attempt: 1,
+            ack,
+            timeout_ms: 7000,
+            flood: true,
+            text,
+        }
+    }
+
+    #[test]
+    fn sent_and_received_messages_drain_in_order_with_their_facts() {
+        let mut r = TapRing::new();
+        r.push_msg(TapFrom::Contact([1; 6]), 0, 10, 0xFF, 4, b"hi");
+        r.push_sent(&sent_msg(TapFrom::Contact([2; 6]), 11, 99, b"yo"));
+        r.push_sent(&sent_msg(TapFrom::Channel(3), 12, 0, b"all"));
+        r.push_msg(TapFrom::Channel(0), 0, 13, 1, 0, b"b: x");
+        assert!(!r.is_empty());
+        let mut s = Both::default();
+        r.drain(&mut s);
+        assert_eq!(
+            s.log,
+            [
+                "rx Contact([1, 1, 1, 1, 1, 1]) 10",
+                "tx Contact([2, 2, 2, 2, 2, 2]) 11 a1 ack99 t7000 ftrue App 2",
+                "tx Channel(3) 12 a1 ack0 t7000 ftrue App 3",
+                "rx Channel(0) 13",
+            ]
+        );
+        assert!(r.is_empty());
+        // A reused slot carries nothing of the sent entry it held.
+        r.push_msg(TapFrom::Contact([5; 6]), 0, 1, 0, 0, b"z");
+        let s = &r.slots[usize::from(r.head)];
+        assert_eq!((s.dir, s.ack, s.timeout_ms, s.flood), (0, 0, 0, false));
+    }
+
+    #[test]
+    fn a_sink_without_a_sent_hook_ignores_it_and_the_text_is_wiped() {
+        struct Old;
+        impl TapSink for Old {
+            fn message(&mut self, _m: &TapMsg<'_>) {}
+            fn acked(&mut self, _ack: u32, _rtt_ms: u32) {}
+            fn dropped(&mut self, _n: u16) {}
+        }
+        let mut r = TapRing::new();
+        for i in 0..(TAP_MSGS as u32 + 3) {
+            r.push_sent(&sent_msg(TapFrom::Contact([3; 6]), i, 5, b"private words"));
+        }
+        r.drain(&mut Old);
+        for s in &r.slots {
+            assert!(s.text.iter().all(|&b| b == 0), "plaintext left in a slot");
+            assert_eq!(
+                (s.len, s.sender_ts, s.dir, s.ack, s.timeout_ms),
+                (0, 0, 0, 0, 0)
+            );
+        }
+        // The ring counted the three that were overwritten.
+        let mut r = TapRing::new();
+        for i in 0..(TAP_MSGS as u32 + 3) {
+            r.push_sent(&sent_msg(TapFrom::Channel(0), i, 0, b"x"));
+        }
+        let mut s = Rec::default();
+        r.drain(&mut s);
+        assert_eq!(s.dropped, 3);
+    }
+
+    #[test]
+    fn a_long_sent_text_is_cut_to_the_limit() {
+        let mut r = TapRing::new();
+        let long = [b'a'; MAX_TEXT_LEN + 40];
+        r.push_sent(&sent_msg(TapFrom::Channel(0), 1, 0, &long));
+        let mut s = Both::default();
+        r.drain(&mut s);
+        assert!(
+            s.log[0].ends_with(&std::format!(" {MAX_TEXT_LEN}")),
+            "{:?}",
+            s.log
+        );
+    }
+
+    #[test]
+    fn debug_of_the_ring_shows_no_sent_text() {
+        let mut r = TapRing::new();
+        r.push_sent(&sent_msg(TapFrom::Channel(0), 1, 0, b"secret words"));
+        assert!(!std::format!("{r:?}").contains("secret"));
     }
 
     #[test]

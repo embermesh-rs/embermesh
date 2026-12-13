@@ -517,9 +517,34 @@ mod tests {
         msgs: Vec<(TapFrom, u8, u32, Vec<u8>)>,
         acks: Vec<u32>,
         pkts: Vec<TapPacket>,
+        sent: Vec<Sent>,
+    }
+
+    /// A message the app sent, as tapped.
+    #[derive(Debug, PartialEq)]
+    struct Sent {
+        to: TapFrom,
+        ts: u32,
+        attempt: u8,
+        ack: u32,
+        timeout_ms: u32,
+        flood: bool,
+        text: Vec<u8>,
     }
 
     impl TapSink for Rec {
+        fn sent(&mut self, m: &crate::ui_tap::TapSent<'_>) {
+            assert_eq!(m.origin, crate::ui_tap::TapOrigin::App);
+            self.sent.push(Sent {
+                to: m.to,
+                ts: m.ts,
+                attempt: m.attempt,
+                ack: m.ack,
+                timeout_ms: m.timeout_ms,
+                flood: m.flood,
+                text: m.text.to_vec(),
+            });
+        }
         fn message(&mut self, m: &TapMsg<'_>) {
             self.msgs
                 .push((m.from, m.txt_type, m.sender_ts, m.text.to_vec()));
@@ -613,6 +638,133 @@ mod tests {
         assert!(a.drain().msgs.is_empty());
         // The app's offline queue still holds both.
         assert_eq!(a.role.handler().offline_queue_len(), 2);
+    }
+
+    /// A `CMD_SEND_TXT_MSG` frame to `to`.
+    fn txt_frame(txt_type: u8, attempt: u8, ts: u32, to: &[u8], text: &[u8]) -> Vec<u8> {
+        let mut f = vec![CMD_SEND_TXT_MSG, txt_type, attempt];
+        f.extend_from_slice(&ts.to_le_bytes());
+        f.extend_from_slice(to);
+        f.extend_from_slice(text);
+        f
+    }
+
+    /// A `CMD_SEND_CHANNEL_TXT_MSG` frame.
+    fn chan_frame(txt_type: u8, idx: u8, ts: u32, text: &[u8]) -> Vec<u8> {
+        let mut f = vec![CMD_SEND_CHANNEL_TXT_MSG, txt_type, idx];
+        f.extend_from_slice(&ts.to_le_bytes());
+        f.extend_from_slice(text);
+        f
+    }
+
+    #[test]
+    fn an_app_dm_is_tapped_as_sent_with_its_ack_and_a_retry_again() {
+        let (mut a, b) = pair();
+        a.drain();
+        let ts = T0_RTC + 9;
+        a.cmd(&txt_frame(
+            TXT_TYPE_PLAIN,
+            0,
+            ts,
+            &b.prefix(),
+            b"from the app",
+        ));
+        let r = a.drain();
+        assert!(r.msgs.is_empty(), "not a received message");
+        assert_eq!(r.sent.len(), 1);
+        let s = &r.sent[0];
+        assert_eq!(
+            (s.to, s.ts, s.attempt),
+            (TapFrom::Contact(b.prefix()), ts, 0)
+        );
+        assert!(s.ack != 0 && s.timeout_ms > 0, "{s:?}");
+        assert_eq!(s.text, b"from the app");
+        let first_ack = s.ack;
+        // The app's retry: same timestamp, next attempt, a new ACK hash.
+        a.cmd(&txt_frame(
+            TXT_TYPE_PLAIN,
+            1,
+            ts,
+            &b.prefix(),
+            b"from the app",
+        ));
+        let r = a.drain();
+        assert_eq!(r.sent.len(), 1);
+        assert_eq!((r.sent[0].ts, r.sent[0].attempt), (ts, 1));
+        assert_ne!(r.sent[0].ack, first_ack, "a retry has its own ACK");
+        assert!(a.drain().sent.is_empty(), "drained once");
+    }
+
+    #[test]
+    fn an_app_channel_message_is_tapped_without_the_name_prefix() {
+        let (mut a, _b) = pair();
+        a.drain();
+        a.cmd(&chan_frame(TXT_TYPE_PLAIN, 0, T0_RTC + 5, b"to everyone"));
+        let r = a.drain();
+        assert_eq!(
+            r.sent,
+            [Sent {
+                to: TapFrom::Channel(0),
+                ts: T0_RTC + 5,
+                attempt: 0,
+                ack: 0,
+                timeout_ms: 0,
+                flood: false,
+                text: b"to everyone".to_vec(),
+            }]
+        );
+    }
+
+    #[test]
+    fn sends_that_fail_or_are_not_chat_are_not_tapped() {
+        let (mut a, b) = pair();
+        a.drain();
+        let ts = T0_RTC + 2;
+        // No such contact; a frame too short; a text type the node does not send.
+        a.cmd(&txt_frame(TXT_TYPE_PLAIN, 0, ts, &[0xEE; 6], b"x"));
+        a.cmd(&[CMD_SEND_TXT_MSG, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        a.cmd(&txt_frame(9, 0, ts, &b.prefix(), b"x"));
+        // No such channel (an unused slot, and past the table); a channel message of another text type; a frame under 7 bytes.
+        a.cmd(&chan_frame(TXT_TYPE_PLAIN, 3, ts, b"x"));
+        a.cmd(&chan_frame(TXT_TYPE_PLAIN, 200, ts, b"x"));
+        a.cmd(&chan_frame(1, 0, ts, b"x"));
+        a.cmd(&[CMD_SEND_CHANNEL_TXT_MSG, 0, 0, 1, 2]);
+        assert!(a.drain().sent.is_empty());
+    }
+
+    #[test]
+    fn an_app_cli_data_exchange_is_not_tapped() {
+        let (mut a, b) = pair();
+        a.drain();
+        for t in [
+            meshcore::txt::TXT_TYPE_CLI_DATA,
+            meshcore::txt::TXT_TYPE_CLI_COMMAND,
+        ] {
+            a.cmd(&txt_frame(t, 0, T0_RTC + 1, &b.prefix(), b"ver"));
+        }
+        let r = a.drain();
+        assert!(r.sent.is_empty() && r.msgs.is_empty());
+    }
+
+    #[test]
+    fn a_message_sent_from_the_screen_is_not_tapped_as_sent() {
+        let (mut a, b) = pair();
+        a.drain();
+        let r = a.ui(&UiCommand::SendDm {
+            to: b.prefix(),
+            attempt: 0,
+            ts: None,
+            text: b"typed here",
+        });
+        assert!(matches!(r, UiReply::DmSent { .. }));
+        assert!(matches!(
+            a.ui(&UiCommand::SendChannel {
+                idx: 0,
+                text: b"too"
+            }),
+            UiReply::ChannelSent { .. }
+        ));
+        assert!(a.drain().sent.is_empty());
     }
 
     #[test]

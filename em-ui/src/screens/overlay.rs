@@ -365,6 +365,9 @@ impl Sheet {
                 if let Some(d) = msg.delivery {
                     lines.push(("Status", fmt!(40, "{}", delivery_word(d))));
                 }
+                if msg.via_app {
+                    lines.push(("Via", fmt!(40, "Phone app")));
+                }
                 let mut buttons = Vec::new();
                 if Sheet::can_retry(msg) {
                     buttons.push(Button { label: "Retry" });

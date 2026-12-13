@@ -1,7 +1,7 @@
 //! Journal records: a fixed 472-byte plaintext, one per sealed slot.
 //!
 //! ```text
-//! 0  kind u8 (1 Msg, 2 Delivery, 3 MarkRead)   1  flags u8 (bit0 outgoing, bit1 sent as flood)
+//! 0  kind u8 (1 Msg, 2 Delivery, 3 MarkRead)   1  flags u8 (bit0 outgoing, bit1 sent as flood, bit2 typed in the phone app)
 //! 2  conv_kind u8 (0 Dm, 1 Channel)            3  conv_id[6] (Dm: key prefix; Channel: idx in [0])
 //! 9  uid u64 LE                                17 time u32 LE
 //! 21 route u8 (0xFE direct, 0xFF unknown, else hops)
@@ -125,6 +125,8 @@ pub struct LogRecord {
     pub outgoing: bool,
     /// Sent as a flood.
     pub sent_as_flood: bool,
+    /// Outgoing: typed in the phone app, not on the device.
+    pub via_app: bool,
     /// The conversation.
     pub conv: Conv,
     /// `boot_nonce << 32 | message id`; for `Delivery` and `MarkRead`, the target message.
@@ -150,6 +152,7 @@ impl LogRecord {
             kind,
             outgoing: false,
             sent_as_flood: false,
+            via_app: false,
             conv,
             uid,
             time,
@@ -203,7 +206,9 @@ impl LogRecord {
             RecordKind::Delivery => 2,
             RecordKind::MarkRead => 3,
         };
-        b[1] = u8::from(self.outgoing) | (u8::from(self.sent_as_flood) << 1);
+        b[1] = u8::from(self.outgoing)
+            | (u8::from(self.sent_as_flood) << 1)
+            | (u8::from(self.via_app) << 2);
         match self.conv {
             Conv::Dm(p) => {
                 b[2] = 0;
@@ -235,7 +240,7 @@ impl LogRecord {
             3 => RecordKind::MarkRead,
             _ => return None,
         };
-        if b[1] & !0b11 != 0 {
+        if b[1] & !0b111 != 0 {
             return None;
         }
         let conv = match b[2] {
@@ -267,6 +272,7 @@ impl LogRecord {
             kind,
             outgoing: b[1] & 1 != 0,
             sent_as_flood: b[1] & 2 != 0,
+            via_app: b[1] & 4 != 0,
             conv,
             uid: u64::from_le_bytes(uid),
             time: u32::from_le_bytes(time),
@@ -371,12 +377,29 @@ mod tests {
     }
 
     #[test]
+    fn the_phone_app_flag_is_its_own_bit_and_survives_the_round_trip() {
+        let mut r = sample();
+        assert!(!r.via_app);
+        r.via_app = true;
+        let b = r.to_bytes();
+        assert_eq!(b[1], 0b111, "outgoing, flood and app");
+        let back = LogRecord::from_bytes(&b).unwrap();
+        assert!(back.via_app && back.outgoing && back.sent_as_flood);
+        assert_eq!(back, r);
+        // The flag alone, on an incoming record.
+        let mut r = LogRecord::new(RecordKind::Msg, Conv::Channel(1), 1, 1);
+        r.via_app = true;
+        assert_eq!(r.to_bytes()[1], 0b100);
+    }
+
+    #[test]
     fn invalid_fields_are_rejected() {
         let good = sample().to_bytes();
         for (i, v) in [
             (0, 0),
             (0, 4),
-            (1, 4),
+            (1, 8),
+            (1, 0x80),
             (2, 2),
             (23, 5),
             (24, 33),

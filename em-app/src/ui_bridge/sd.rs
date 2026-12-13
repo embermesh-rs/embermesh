@@ -256,6 +256,7 @@ impl State {
         let mut r = LogRecord::new(RecordKind::Msg, jconv(e.conv), self.uid_of(e), e.time);
         r.outgoing = e.outgoing;
         r.sent_as_flood = e.sent_as_flood;
+        r.via_app = e.via_app;
         r.route = route_byte(e.route);
         r.snr_x4 = e.snr_x4.unwrap_or(0);
         r.delivery = jdelivery(e.delivery);
@@ -596,6 +597,7 @@ impl UiBridge {
                 if let Some(e) = ring.get_mut(id) {
                     e.old_uid = Some(r.uid);
                     e.sent_as_flood = r.sent_as_flood;
+                    e.via_app = r.via_app;
                 }
                 let unread = u16::from(!p.read);
                 match convs.iter().position(|c| c.id == conv) {
