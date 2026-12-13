@@ -414,7 +414,24 @@ from it:
   is not offered: the T-Deck has no LED.
 - The chat view puts a day divider ("Today", "Yesterday", a weekday within the last week, else
   the date) above the first message of each day, while the node's clock is set. Days, like every
-  time on the screen, are UTC.
+  time on the screen, follow the time zone (next item): the divider changes at the zone's
+  midnight, not at midnight UTC.
+- **Time zone.** Every time the screen draws (the clock, the chat times and day dividers, the
+  times in the lists and on Home, the message details, the card's last backup, the packet log)
+  is shown in a time zone. Settings, Mesh, "Time zone" picks one of 49 named zones (the common
+  ones, west to east from UTC-11 to UTC+14, each with its daylight saving rule: the US and
+  Canada, the EU and the UK, Chile, Egypt, south-east Australia and New Zealand, and the zones
+  with none, such as Arizona, Hawaii, India, Nepal and Japan), or "Manual offset", the default.
+  The node does the sums itself: no network, no database file; the rules are the current ones,
+  and a date before a rule last changed may show an hour off. The Manual offset row
+  below it is `tz.offset`, and is the one in effect only while the zone is "Manual offset" (the
+  row is greyed otherwise). The zone is saved as `zc.tzn` in `prefs.json`: a zone id of the
+  screen's list (append-only: ids never change), written only while a named zone is chosen, so a
+  file with "Manual offset" is byte-identical to ZephCore's. Builds without the on-device UI
+  ignore the key and never write it. `set tz.offset` (the phone app's, the USB console's, the
+  screen's offset row) sets the zone back to "Manual offset", so the offset that was set takes
+  effect; its replies and `get tz.offset` are unchanged and show the manual offset, even while a
+  named zone is in use. Times on the air, in the message store and on the card stay UTC.
 - When the screen times out, the panel is turned fully off (its sleep mode), not only its
   backlight.
 

@@ -265,6 +265,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 (true, true) => 2,
             }),
             UiPref::MeshTimeSync => b(p.meshtimesync != 0),
+            UiPref::TimeZoneName => i(i32::from(p.tz_zone)),
             UiPref::TimeZone => {
                 let m = p.tz_offset * 60.0;
                 i((if m < 0.0 { m - 0.5 } else { m + 0.5 }) as i32)
@@ -628,6 +629,17 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             (UiPref::WakeOnMessage, &UiPrefVal::Bool(on)) => {
                 p.wake_on_msg = u8::from(on);
                 Saved
+            }
+            (UiPref::TimeZoneName, &UiPrefVal::Int(z)) => {
+                // The screen's own list of zones: it offers only the ids it has, and an id it
+                // does not know reads back as the manual offset.
+                match u8::try_from(z) {
+                    Ok(z) => {
+                        p.tz_zone = z;
+                        Saved
+                    }
+                    Err(_) => return UiPrefReply::refused("Not a time zone"),
+                }
             }
             (UiPref::ContactOverflow, &UiPrefVal::Bool(on)) => {
                 // The Storage page's own path: takes effect at once and saves at the next step.

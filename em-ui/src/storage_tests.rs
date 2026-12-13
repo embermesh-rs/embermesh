@@ -30,7 +30,13 @@ fn covered(d: &DirtyList, r: Rect) -> bool {
 
 fn rows(ui: &Ui) -> Vec<storage::Row> {
     let inc = ui.storage_view.is_some_and(|v| v.include_identity);
-    storage::layout(&ui.storage, inc, ui.storage_view.map_or(0, |v| v.sel)).rows
+    storage::layout(
+        &ui.storage,
+        inc,
+        ui.storage_view.map_or(0, |v| v.sel),
+        crate::tz::Tz::UTC,
+    )
+    .rows
 }
 
 fn row_index(ui: &Ui, a: RowAction) -> usize {
@@ -222,7 +228,7 @@ fn every_state_has_only_the_actions_it_allows() {
             state,
             ..StorageStatus::default()
         };
-        let l = storage::layout(&st, false, 0);
+        let l = storage::layout(&st, false, 0, crate::tz::Tz::UTC);
         let got: Vec<_> = l.rows.iter().map(|r| r.action).collect();
         assert_eq!(got, want, "{state:?}");
     }
@@ -231,7 +237,7 @@ fn every_state_has_only_the_actions_it_allows() {
         other_ids: 3,
         ..StorageStatus::default()
     };
-    let l = storage::layout(&st, true, 0);
+    let l = storage::layout(&st, true, 0, crate::tz::Tz::UTC);
     let got: Vec<_> = l.rows.iter().map(|r| r.action).collect();
     assert_eq!(got, [Backup, ToggleKey, ToggleOverflow, DeleteOld]);
     assert_eq!(l.rows[3].label.as_str(), "Delete 3 old folders");
@@ -268,9 +274,11 @@ fn layouts_fit_the_content_area_and_touch_targets_are_28_px() {
                 damaged: warn,
                 rebuilt: include,
             };
-            let count = storage::layout(&st, include, 0).rows.len();
+            let count = storage::layout(&st, include, 0, crate::tz::Tz::UTC)
+                .rows
+                .len();
             for sel in 0..count.max(1) {
-                let l = storage::layout(&st, include, sel);
+                let l = storage::layout(&st, include, sel, crate::tz::Tz::UTC);
                 assert_eq!(l.rows.len(), count);
                 // The focused row is always on screen; a hidden one has an empty rectangle.
                 if let Some(r) = l.rows.get(sel) {
@@ -553,7 +561,7 @@ fn the_screen_texts_match_the_guidance() {
             state,
             ..StorageStatus::default()
         };
-        storage::layout(&st, false, 0)
+        storage::layout(&st, false, 0, crate::tz::Tz::UTC)
             .blocks
             .iter()
             .map(|b| b.text.as_str())
@@ -874,7 +882,9 @@ fn progress_repaints_only_the_bar_and_its_number() {
         |_| {},
     );
     let _ = ui.take_dirty();
-    let (bar, _) = storage::layout(&ui.storage, false, 0).bar.unwrap();
+    let (bar, _) = storage::layout(&ui.storage, false, 0, crate::tz::Tz::UTC)
+        .bar
+        .unwrap();
     n.set_storage(|s| {
         s.state = StorageState::Working {
             what: StorageJob::Backup,
@@ -1126,7 +1136,7 @@ fn the_overflow_row_is_off_by_default_and_explains_itself() {
     assert!(!ui.storage.overflow);
     // With the row focused the whole explanation is on screen.
     let at = overflow_row(&ui);
-    let l = storage::layout(&ui.storage, false, at);
+    let l = storage::layout(&ui.storage, false, at, crate::tz::Tz::UTC);
     let r = &l.rows[at];
     assert_eq!(r.label.as_str(), "Keep extra contacts on the card");
     assert_eq!(r.checked, Some(false));
@@ -1135,7 +1145,7 @@ fn the_overflow_row_is_off_by_default_and_explains_itself() {
     assert!(all.contains("overwrite oldest"), "{all}");
     assert!(all.contains("next advert"), "{all}");
     // No card, no row: the setting is on this screen only while a card is in use.
-    let none = storage::layout(&StorageStatus::default(), false, 0);
+    let none = storage::layout(&StorageStatus::default(), false, 0, crate::tz::Tz::UTC);
     assert!(
         none.rows
             .iter()
@@ -1211,7 +1221,7 @@ fn damaged_data_shows_on_the_tile_and_the_screen() {
     n.set_storage(|s| s.damaged = true);
     ui.sync(&mut n, T);
     assert_eq!(tile_line(&ui), "Data damaged");
-    let l = storage::layout(&ui.storage, false, 0);
+    let l = storage::layout(&ui.storage, false, 0, crate::tz::Tz::UTC);
     assert!(
         l.blocks
             .iter()
@@ -1219,7 +1229,7 @@ fn damaged_data_shows_on_the_tile_and_the_screen() {
     );
     n.set_storage(|s| s.damaged = false);
     ui.sync(&mut n, T + 10);
-    let l = storage::layout(&ui.storage, false, 0);
+    let l = storage::layout(&ui.storage, false, 0, crate::tz::Tz::UTC);
     assert!(l.blocks.iter().all(|b| !b.text.contains("damaged")));
 }
 
@@ -1246,13 +1256,13 @@ fn a_rebuilt_index_changes_the_rollback_wording_only() {
         rebuilt: true,
         ..StorageStatus::default()
     };
-    let l = storage::layout(&st, false, 0);
+    let l = storage::layout(&st, false, 0, crate::tz::Tz::UTC);
     assert!(l.blocks.iter().any(|b| b.text.as_str() == text));
     let st = StorageStatus {
         rebuilt: false,
         ..st
     };
-    let l = storage::layout(&st, false, 0);
+    let l = storage::layout(&st, false, 0, crate::tz::Tz::UTC);
     assert!(l.blocks.iter().all(|b| b.text.as_str() != text));
     // `rebuilt` alone, on a card in another state, changes nothing.
     let st = StorageStatus {
@@ -1261,14 +1271,17 @@ fn a_rebuilt_index_changes_the_rollback_wording_only() {
         ..StorageStatus::default()
     };
     assert_eq!(
-        storage::layout(&st, false, 0).blocks.len(),
+        storage::layout(&st, false, 0, crate::tz::Tz::UTC)
+            .blocks
+            .len(),
         storage::layout(
             &StorageStatus {
                 rebuilt: false,
                 ..st
             },
             false,
-            0
+            0,
+            crate::tz::Tz::UTC
         )
         .blocks
         .len()

@@ -40,6 +40,9 @@ pub mod text;
 pub mod theme;
 #[cfg(test)]
 mod touch_tests;
+pub mod tz;
+#[cfg(test)]
+mod tz_ui_tests;
 pub mod widgets;
 
 pub use app::Ui;

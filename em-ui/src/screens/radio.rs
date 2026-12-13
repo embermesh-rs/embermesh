@@ -13,6 +13,7 @@ use crate::paint::Paint;
 use crate::screens::section;
 use crate::text::{self, Face};
 use crate::theme::{self, BG, CONTENT, DIM, ERROR, TEXT, TEXT2};
+use crate::tz::Tz;
 use crate::widgets;
 
 /// Height of a facts row.
@@ -206,10 +207,10 @@ const COL_SNR_R: i32 = 262;
 const COL_RSSI_R: i32 = 306;
 
 /// One packet as the table's cells: time, type, from, hops, SNR, RSSI.
-pub fn packet_cells(pk: &PacketInfo) -> [HString<24>; 6] {
+pub fn packet_cells(pk: &PacketInfo, tz: Tz) -> [HString<24>; 6] {
     let time = match pk.time {
         Some(t) => {
-            let c = format::civil(t);
+            let c = format::civil(tz.to_local(t));
             fmt!(24, "{:02}:{:02}:{:02}", c.hour, c.minute, c.second)
         }
         None => fmt!(24, "--:--:--"),
@@ -305,7 +306,7 @@ pub fn paint_packets(ui: &Ui, p: &mut Paint<'_, '_>) {
             );
             continue;
         };
-        let cells = packet_cells(pk);
+        let cells = packet_cells(pk, ui.tz);
         let advert = pk.kind == PacketKind::Advert;
         p.cell(
             r,
@@ -371,7 +372,7 @@ mod tests {
             snr_x4: Some(-33),
             rssi_dbm: Some(-97),
         };
-        let c = packet_cells(&pk);
+        let c = packet_cells(&pk, Tz::UTC);
         assert_eq!(
             [c[0].as_str(), &c[1], &c[2], &c[3], &c[4], &c[5]],
             ["12:41:07", "ADVERT", "Hopper-rpt", "2", "-8.2", "-97"]
@@ -384,7 +385,7 @@ mod tests {
             snr_x4: None,
             rssi_dbm: None,
         };
-        let c = packet_cells(&none);
+        let c = packet_cells(&none, Tz::UTC);
         assert_eq!(
             [c[0].as_str(), &c[1], &c[2], &c[4], &c[5]],
             ["--:--:--", "T0D", "?", "-", "-"]

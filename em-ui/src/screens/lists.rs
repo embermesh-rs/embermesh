@@ -18,6 +18,7 @@ use crate::model::{
 use crate::paint::Paint;
 use crate::text::{self, Face};
 use crate::theme::{self, BG, CONTENT, ROW_H, ROWS, TEXT, TEXT2};
+use crate::tz::Tz;
 use crate::widgets::{self, rect};
 
 /// Selection, scroll offset and filter of one list.
@@ -156,7 +157,7 @@ pub fn path_word(p: PathInfo) -> HString<16> {
     }
 }
 
-fn chat_row(c: &ConvSummary, now: Option<u32>) -> RowView {
+fn chat_row(c: &ConvSummary, now: Option<u32>, tz: Tz) -> RowView {
     let tag = match c.kind {
         ConvKind::Dm(ContactKind::Companion) | ConvKind::Dm(ContactKind::Unknown) => "DM",
         ConvKind::Dm(k) => contact_kind_word(k),
@@ -179,7 +180,7 @@ fn chat_row(c: &ConvSummary, now: Option<u32>) -> RowView {
     RowView {
         title: fmt!(40, "{}", c.name),
         tag: fmt!(12, "{tag}"),
-        right: format::list_time(now, c.last_time),
+        right: format::list_time(now, c.last_time, tz),
         line2,
         unread: c.unread,
     }
@@ -242,7 +243,7 @@ fn row_view(ui: &Ui, section: Section, data_idx: usize) -> Option<RowView> {
     let now = ui.now_unix();
     match section {
         Section::Chats => match ui.convs.get(data_idx) {
-            Some(c) => Some(chat_row(c, now)),
+            Some(c) => Some(chat_row(c, now, ui.tz)),
             None => ui.channels.get(data_idx - ui.convs.len()).map(channel_row),
         },
         Section::Contacts => ui.contacts.get(data_idx).map(|c| {

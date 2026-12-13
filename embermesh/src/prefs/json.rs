@@ -123,6 +123,12 @@ impl ConfigSchema for Zc<'_> {
                 if !saving || p.contact_overflow != 0 {
                     v.def_u8("ovf", &mut p.contact_overflow);
                 }
+                // The screen's named time zone (this port's key): written only while one is
+                // chosen, always read; a file without it is the manual offset (0).
+                #[cfg(any(test, feature = "ui-tap"))]
+                if !saving || p.tz_zone != 0 {
+                    v.def_u8("tzn", &mut p.tz_zone);
+                }
             }
             ZcKind::Server => {
                 v.def_f32("tz_offset", &mut p.tz_offset);
@@ -768,6 +774,52 @@ mod tests {
         assert!(!off.contains("ovf"));
         // Servers never carry it.
         assert!(!server_text(&p).contains("ovf"));
+    }
+
+    #[test]
+    fn the_time_zone_name_is_written_only_while_chosen_and_always_read() {
+        let mut p = sample();
+        assert_eq!(p.tz_zone, 0, "manual offset by default");
+        assert_eq!(NodePrefs::BLANK.tz_zone, 0);
+        assert!(
+            !companion_text(&p).contains("tzn"),
+            "none: ZephCore's bytes"
+        );
+        p.tz_zone = 6;
+        let text = companion_text(&p);
+        assert!(text.ends_with(",tzn:6}}"), "{text}");
+        let mut q = companion_defaults();
+        load_companion(&mut q, &text).unwrap();
+        assert_eq!(q.tz_zone, 6);
+        assert_eq!(companion_text(&q), text);
+        // The offset is kept beside it, as before.
+        assert_eq!(q.tz_offset, p.tz_offset);
+        // With the overflow key too, in either order of reading.
+        q.contact_overflow = 1;
+        q.tz_zone = 49;
+        let both = companion_text(&q);
+        assert!(both.contains("ovf:1") && both.contains("tzn:49"), "{both}");
+        let mut r = companion_defaults();
+        load_companion(&mut r, &both).unwrap();
+        assert_eq!((r.contact_overflow, r.tz_zone), (1, 49));
+        // Back to the manual offset: the key goes.
+        q.tz_zone = 0;
+        assert!(!companion_text(&q).contains("tzn"));
+        // Servers never carry it.
+        assert!(!server_text(&p).contains("tzn"));
+    }
+
+    #[test]
+    fn prefs_files_without_the_time_zone_name_load_as_manual() {
+        for text in [golden::COMPANION_DEFAULT, golden::COMPANION_SAMPLE] {
+            let mut q = companion_defaults();
+            load_companion(&mut q, text).unwrap();
+            assert_eq!(q.tz_zone, 0, "an old file has no zone");
+        }
+        // An id the screen does not know is kept as it is: the screen reads it as manual.
+        let mut q = companion_defaults();
+        load_companion(&mut q, "{zc:{tzn:200}}").unwrap();
+        assert_eq!(q.tz_zone, 200);
     }
 
     #[test]

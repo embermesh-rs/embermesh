@@ -97,6 +97,7 @@ pub(super) fn pref_of(id: SettingId) -> UiPref {
         S::DefaultFloodScope => UiPref::DefaultFloodScope,
         S::DataMessages => UiPref::DataMessages,
         S::MeshTimeSync => UiPref::MeshTimeSync,
+        S::TimeZoneName => UiPref::TimeZoneName,
         S::TimeZone => UiPref::TimeZone,
         S::AdvertLocation => UiPref::AdvertLocation,
         S::FixedLat => UiPref::FixedLat,

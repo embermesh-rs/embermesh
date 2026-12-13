@@ -33,7 +33,7 @@ fn a_chat_over_several_days_has_a_divider_per_day_and_none_without_a_clock() {
 }
 
 fn format_day(t: u32) -> u32 {
-    crate::format::day_of(t)
+    crate::format::day_of(t, crate::tz::Tz::UTC)
 }
 
 #[test]

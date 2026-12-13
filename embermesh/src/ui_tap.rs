@@ -490,7 +490,10 @@ pub enum UiPref {
     DataMessages,
     /// `set meshtimesync`.
     MeshTimeSync,
-    /// `set tz.offset`, in minutes on this side.
+    /// The named time zone the screen shows times in: an id of the screen's zone list, 0 for
+    /// the manual offset ([`UiPref::TimeZone`]). Not a CLI setting: the prefs key `zc.tzn`.
+    TimeZoneName,
+    /// `set tz.offset`, in minutes on this side. Also switches the zone to the manual offset.
     TimeZone,
     /// `set advert.loc`: 0 none, 1 share, 2 prefs.
     AdvertLocation,

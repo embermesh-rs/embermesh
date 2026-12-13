@@ -1605,6 +1605,54 @@ mod tests {
         }
     }
 
+    /// The named time zone is a prefs key with no CLI line: it reads back, is saved at the next
+    /// step, and gives way to the manual offset when `set tz.offset` comes from the console or
+    /// the screen's own offset row.
+    #[test]
+    fn the_time_zone_name_is_saved_and_gives_way_to_the_manual_offset() {
+        use UiPref as P;
+        let mut n = Node::new(77);
+        assert_eq!(n.pget(P::TimeZoneName).value, UiPrefVal::Int(0));
+        assert!(n.pget(P::TimeZoneName).supported);
+        n.pset(P::TimeZone, UiPrefVal::Int(-420));
+        let _ = n.step();
+        assert_eq!(
+            n.pset(P::TimeZoneName, UiPrefVal::Int(6)),
+            UiPrefReply::Saved
+        );
+        assert_eq!(n.pget(P::TimeZoneName).value, UiPrefVal::Int(6));
+        assert!(n.step().save.contains(SaveMask::PREFS));
+        // The offset beside it is untouched, and reads as before.
+        assert_eq!(n.pget(P::TimeZone).value, UiPrefVal::Int(-420));
+        assert_eq!(n.prefs_now().tz_zone, 6);
+        // The USB console's `set tz.offset` switches back to manual.
+        assert!(n.console(b"set tz.offset 2").starts_with("OK"));
+        assert_eq!(n.pget(P::TimeZoneName).value, UiPrefVal::Int(0));
+        assert_eq!(n.pget(P::TimeZone).value, UiPrefVal::Int(120));
+        // So does the screen's offset row, and a refused offset keeps the zone.
+        n.pset(P::TimeZoneName, UiPrefVal::Int(35));
+        assert!(matches!(
+            n.pset(P::TimeZone, UiPrefVal::Int(841)),
+            UiPrefReply::Refused(_)
+        ));
+        assert_eq!(n.pget(P::TimeZoneName).value, UiPrefVal::Int(35));
+        assert_eq!(n.pset(P::TimeZone, UiPrefVal::Int(60)), UiPrefReply::Saved);
+        assert_eq!(n.pget(P::TimeZoneName).value, UiPrefVal::Int(0));
+        // A value that is no id is refused.
+        assert!(matches!(
+            n.pset(P::TimeZoneName, UiPrefVal::Int(-1)),
+            UiPrefReply::Refused(_)
+        ));
+        assert!(matches!(
+            n.pset(P::TimeZoneName, UiPrefVal::Int(256)),
+            UiPrefReply::Refused(_)
+        ));
+        assert!(matches!(
+            n.pset(P::TimeZoneName, UiPrefVal::Bool(true)),
+            UiPrefReply::Refused(_)
+        ));
+    }
+
     /// Values the CLI refuses are refused with the CLI's own words, and change nothing.
     #[test]
     fn values_the_cli_refuses_are_refused_in_its_words() {

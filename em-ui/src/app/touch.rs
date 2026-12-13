@@ -460,7 +460,11 @@ impl Ui {
                 {
                     let msg = alloc::boxed::Box::new(m.clone());
                     chat.focus = Focus::Messages;
-                    self.sheet = Some(Sheet::Message { msg, sel: 0 });
+                    self.sheet = Some(Sheet::Message {
+                        msg,
+                        sel: 0,
+                        tz: self.tz,
+                    });
                 }
             }
             Target::Pill => {
@@ -542,7 +546,8 @@ impl Ui {
         match s {
             Section::Storage => {
                 if let Some(view) = &self.storage_view {
-                    let l = storage::layout(&self.storage, view.include_identity, view.sel);
+                    let l =
+                        storage::layout(&self.storage, view.include_identity, view.sel, self.tz);
                     return storage::row_at(&l, x, y).map_or(Target::Inert, Target::StorageRow);
                 }
             }

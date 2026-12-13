@@ -19,6 +19,7 @@ use crate::screens::overlay::DialogKind;
 use crate::screens::settings;
 use crate::text::{self, Face};
 use crate::theme::{self, BG, CHANNELS, CONTACTS, CONTENT, DIM, ERROR, FOCUS, TEXT, TEXT2};
+use crate::tz::Tz;
 use crate::widgets::{self, rect};
 
 /// Height of an action row: also its touch target (the full screen width).
@@ -140,8 +141,8 @@ fn job_text(j: StorageJob) -> &'static str {
 /// Builds the screen for a card state, scrolled so that row `sel` (with the text under it) is on
 /// screen when the content is taller than the screen. A row or text block that does not fit is left out (a row keeps its
 /// place in the list, with an empty rectangle that no touch hits and nothing draws).
-pub fn layout(st: &StorageStatus, include_identity: bool, sel: usize) -> Layout {
-    let (mut l, end) = build(st, include_identity);
+pub fn layout(st: &StorageStatus, include_identity: bool, sel: usize, tz: Tz) -> Layout {
+    let (mut l, end) = build(st, include_identity, tz);
     let limit = CONTENT.bottom() as u16;
     if end > limit {
         let max = end - limit;
@@ -175,7 +176,7 @@ pub fn layout(st: &StorageStatus, include_identity: bool, sel: usize) -> Layout 
 }
 
 /// The whole screen from the top, and where it ends.
-fn build(st: &StorageStatus, include_identity: bool) -> (Layout, u16) {
+fn build(st: &StorageStatus, include_identity: bool, tz: Tz) -> (Layout, u16) {
     let mut l = Layout::default();
     let mut y = CONTENT.y + 2;
     let y = &mut y;
@@ -230,7 +231,7 @@ fn build(st: &StorageStatus, include_identity: bool) -> (Layout, u16) {
                 Some(t) => fmt!(
                     192,
                     "Last backup {}, {} on card",
-                    format::date_time(t),
+                    format::date_time(t, tz),
                     st.backups
                 ),
                 None if st.backups > 0 => fmt!(192, "{} backups on card", st.backups),
@@ -385,7 +386,7 @@ pub fn paint(ui: &Ui, p: &mut Paint<'_, '_>) {
             pills: None,
         },
     );
-    let l = layout(st, view.include_identity, view.sel);
+    let l = layout(st, view.include_identity, view.sel, ui.tz);
     for b in &l.blocks {
         p.cell(
             b.rect,

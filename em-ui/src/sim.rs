@@ -766,7 +766,8 @@ fn sample_values() -> Vec<(SettingId, SettingValue)> {
         (DefaultFloodScope, txt("#hikers")),
         (DataMessages, Int(1)),
         (MeshTimeSync, Bool(true)),
-        (TimeZone, Int(60)),
+        (TimeZoneName, Int(0)),
+        (TimeZone, Int(0)),
         (AdvertLocation, Int(0)),
         (FixedLat, txt("-33.8547")),
         (FixedLon, txt("151.2093")),
@@ -1964,6 +1965,38 @@ fn settings_scenarios(out: &mut Vec<(&'static str, Ui)>) {
         "settings-enum-picker",
         open_setting(&mut n, Page::Mesh, SettingId::DataMessages, t),
     ));
+    // The time zone: the picker at the current zone, at its first and last choice, the Mesh
+    // page with a named zone (the manual offset greyed), and the screens in other zones.
+    for (name, zone) in [
+        ("settings-time-zone-picker", 6),
+        ("settings-time-zone-picker-top", 0),
+        ("settings-time-zone-picker-end", 49),
+    ] {
+        let mut n = FakeNode::sample();
+        n.put(SettingId::TimeZoneName, SettingValue::Int(zone));
+        out.push((
+            name,
+            open_setting(&mut n, Page::Mesh, SettingId::TimeZoneName, t),
+        ));
+    }
+    let mut n = FakeNode::sample();
+    n.put(SettingId::TimeZoneName, SettingValue::Int(6));
+    let mut ui = open_page(&mut n, Page::Mesh, t);
+    assert!(focus_row(
+        &mut ui,
+        &mut n,
+        Kind::Setting(SettingId::TimeZoneName),
+        t
+    ));
+    out.push(("settings-mesh-time-zone-named", ui));
+    let mut n = FakeNode::sample();
+    n.put(SettingId::TimeZoneName, SettingValue::Int(35));
+    out.push(("home-time-zone-kolkata", booted(&mut n)));
+    let mut n = multi_day_node();
+    n.put(SettingId::TimeZoneName, SettingValue::Int(49));
+    let mut ui = booted(&mut n);
+    open_bjorn(&mut ui, &mut n, t);
+    out.push(("chat-day-dividers-time-zone-kiritimati", ui));
     let mut n = FakeNode::sample();
     let mut ui = open_setting(&mut n, Page::Mesh, SettingId::AutoAddTypes, t);
     ball(&mut ui, &mut n, 0, 1, t);

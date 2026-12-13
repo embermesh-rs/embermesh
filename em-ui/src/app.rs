@@ -57,6 +57,7 @@ use crate::screens::splash;
 use crate::screens::storage::{self, RowAction, StorageView};
 use crate::text::Face;
 use crate::theme::{self, BG, DIM, ERROR, HINT, STATUS, SURFACE, TEXT, TEXT2};
+use crate::tz::Tz;
 use crate::widgets;
 
 /// Idle time before the backlight goes off, until the node's display preferences say otherwise.
@@ -206,6 +207,8 @@ pub struct Ui {
     splash_from: Option<u32>,
     pub(crate) status: Option<NodeStatus>,
     pub(crate) status_at_ms: u32,
+    /// The time zone every time on the screen is shown in (from the settings the node offers).
+    pub(crate) tz: Tz,
     pub(crate) convs: Vec<crate::model::ConvSummary>,
     pub(crate) contacts: Vec<ContactSummary>,
     pub(crate) contacts_at_ms: u32,
@@ -463,6 +466,7 @@ impl Ui {
             info_top: 0,
             info_sel: 0,
             edit: None,
+            tz: Tz::UTC,
             settings_states: Vec::new(),
             settings_rev: None,
             settings_dirty: false,
@@ -970,7 +974,7 @@ impl Ui {
 
     fn clamp_storage_sel(&mut self) {
         if let Some(v) = self.storage_view {
-            let n = storage::layout(&self.storage, v.include_identity, v.sel)
+            let n = storage::layout(&self.storage, v.include_identity, v.sel, self.tz)
                 .rows
                 .len();
             if let Some(v) = self.storage_view.as_mut() {
@@ -1576,7 +1580,7 @@ impl Ui {
         let Some(view) = self.storage_view else {
             return;
         };
-        let n = storage::layout(&self.storage, view.include_identity, view.sel)
+        let n = storage::layout(&self.storage, view.include_identity, view.sel, self.tz)
             .rows
             .len();
         match ev {
@@ -1602,7 +1606,7 @@ impl Ui {
         let Some(view) = self.storage_view else {
             return;
         };
-        let l = storage::layout(&self.storage, view.include_identity, view.sel);
+        let l = storage::layout(&self.storage, view.include_identity, view.sel, self.tz);
         let Some(row) = l.rows.get(i) else {
             return;
         };
@@ -2174,6 +2178,7 @@ impl Ui {
             .count()
             .min(99) as u8;
         self.settings_states = v;
+        self.apply_tz();
         self.display = node.display_prefs();
         self.settings_rev = Some(node.settings_rev());
         // An editor whose setting went away (the node stopped offering it) closes.
@@ -2184,6 +2189,45 @@ impl Ui {
             self.close_editor();
         }
         self.rebuild_info();
+    }
+
+    /// Reads the time zone off the settings: the named zone (the manual offset when the node
+    /// offers no zone setting) and the manual offset. A change redraws the screen, and the open
+    /// chat is laid out again in the new zone and an open message sheet follows it.
+    fn apply_tz(&mut self) {
+        let int = |id: SettingId| match settings::state(&self.settings_states, id) {
+            Some(SettingState {
+                value: SettingValue::Int(x),
+                ..
+            }) => Some(*x),
+            _ => None,
+        };
+        let zone = int(SettingId::TimeZoneName)
+            .and_then(|z| u8::try_from(z).ok())
+            .unwrap_or(crate::tz::MANUAL);
+        let tz = Tz::new(zone, int(SettingId::TimeZone).unwrap_or(0));
+        if tz == self.tz {
+            return;
+        }
+        self.tz = tz;
+        self.force_full = true;
+        // The open chat follows at the next refresh.
+        if let Some(Sheet::Message { tz: t, .. }) = self.sheet.as_mut() {
+            *t = tz;
+        }
+    }
+
+    /// The status bar clock: `HH:MM` in the time zone, `--:--` while the node has no clock.
+    pub(crate) fn clock_text(&self) -> heapless::String<8> {
+        match self.now_unix() {
+            Some(t) => format::hhmm(t, self.tz),
+            None => fmt!(8, "--:--"),
+        }
+    }
+
+    /// The time zone the screen shows times in.
+    pub fn tz(&self) -> Tz {
+        self.tz
     }
 
     /// A radio change waits for the restart (the restart sheet says the node does not transmit).
@@ -2756,6 +2800,7 @@ impl Ui {
                         self.sheet = Some(Sheet::Message {
                             msg: Box::new(m.clone()),
                             sel: 0,
+                            tz: self.tz,
                         });
                     }
                 }
@@ -2825,14 +2870,17 @@ impl Ui {
 
     /// Today's day number while the node's clock is valid (the day dividers of a chat).
     fn today(&self) -> Option<u32> {
-        self.now_unix().map(format::day_of)
+        let tz = self.tz;
+        self.now_unix().map(|t| format::day_of(t, tz))
     }
 
     fn refresh(&mut self) {
         // The day dividers follow the clock: set, lost, or a new day (the minute tick passes
         // midnight).
         let today = self.today();
+        let tz = self.tz;
         if let Some(chat) = self.chat.as_mut() {
+            chat.set_tz(tz);
             chat.set_today(today);
         }
         self.clamp_home_focus();
@@ -2960,10 +3008,7 @@ impl Ui {
                 widgets::label(c, Face::BodyBold, 8, 0, 20, 112, name, TEXT);
             },
         );
-        let clock = match self.now_unix() {
-            Some(t) => format::hhmm(t),
-            None => fmt!(8, "--:--"),
-        };
+        let clock = self.clock_text();
         let r = Rect::new(132, 0, 56, 20);
         p.cell(
             r,

@@ -4,6 +4,8 @@ use core::fmt::Write;
 
 use heapless::String;
 
+use crate::tz::Tz;
+
 /// Formats into a [`heapless::String`]; output that does not fit is cut.
 macro_rules! fmt {
     ($n:literal, $($arg:tt)*) => {{
@@ -14,7 +16,8 @@ macro_rules! fmt {
 }
 pub(crate) use fmt;
 
-/// A calendar breakdown of a unix time (UTC; the node has no time zone).
+/// A calendar breakdown of a unix time. It reads the seconds as they are, so it gives UTC for a
+/// unix time and local time for [`Tz::to_local`]'s result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Civil {
     /// Year.
@@ -88,17 +91,18 @@ pub fn weekday_full(wd: u8) -> &'static str {
     D.get(wd as usize).copied().unwrap_or("???")
 }
 
-/// The day number of a unix time (days since 1970-01-01, UTC like every time on this screen).
-pub fn day_of(unix: u32) -> u32 {
-    unix / 86_400
+/// The day number of a unix time in the zone `tz` (days since 1970-01-01 by the zone's wall
+/// clock).
+pub fn day_of(unix: u32, tz: Tz) -> u32 {
+    tz.to_local(unix) / 86_400
 }
 
-/// Label of a chat day divider for a message sent on `t`, seen on `now` (both unix seconds,
-/// UTC): `Today`, `Yesterday`, the weekday within the last week (`Monday`), else the date
+/// Label of a chat day divider for a message sent on `t`, seen on `now` (both local seconds, from
+/// [`Tz::to_local`], or day numbers from [`day_of`] times 86 400): `Today`, `Yesterday`, the weekday within the last week (`Monday`), else the date
 /// (`5 Dec`), with the year when it is not this year (`5 Dec 2025`). A time in the future
 /// shows its date.
 pub fn day_label(now: u32, t: u32) -> String<16> {
-    let (dn, dt) = (day_of(now), day_of(t));
+    let (dn, dt) = (now / 86_400, t / 86_400);
     if dt == dn {
         return fmt!(16, "Today");
     }
@@ -128,21 +132,22 @@ pub fn version(fw: &str) -> String<40> {
     }
 }
 
-/// `HH:MM`.
-pub fn hhmm(unix: u32) -> String<8> {
-    let c = civil(unix);
+/// `HH:MM` in the zone `tz`.
+pub fn hhmm(unix: u32, tz: Tz) -> String<8> {
+    let c = civil(tz.to_local(unix));
     fmt!(8, "{:02}:{:02}", c.hour, c.minute)
 }
 
-/// Time for a list row: `12:38` today, a weekday within the last six days, else `5 Dec`.
-/// Without a clock (`now` is `None`) it is always the date; a zero time gives an empty string.
-pub fn list_time(now: Option<u32>, t: u32) -> String<12> {
+/// Time for a list row in the zone `tz`: `12:38` today, a weekday within the last six days, else
+/// `5 Dec`. Without a clock (`now` is `None`) it is always the date; a zero time gives an empty
+/// string.
+pub fn list_time(now: Option<u32>, t: u32, tz: Tz) -> String<12> {
     if t == 0 {
         return String::new();
     }
-    let c = civil(t);
+    let c = civil(tz.to_local(t));
     if let Some(now) = now {
-        let (dn, dt) = (now / 86_400, t / 86_400);
+        let (dn, dt) = (day_of(now, tz), day_of(t, tz));
         if dt == dn {
             return fmt!(12, "{:02}:{:02}", c.hour, c.minute);
         }
@@ -153,9 +158,9 @@ pub fn list_time(now: Option<u32>, t: u32) -> String<12> {
     fmt!(12, "{} {}", c.day, month_name(c.month))
 }
 
-/// Full date and time for the details sheet: `5 Dec 12:38`.
-pub fn date_time(t: u32) -> String<20> {
-    let c = civil(t);
+/// Full date and time for the details sheet, in the zone `tz`: `5 Dec 12:38`.
+pub fn date_time(t: u32, tz: Tz) -> String<20> {
+    let c = civil(tz.to_local(t));
     fmt!(
         20,
         "{} {} {:02}:{:02}",
@@ -258,16 +263,78 @@ mod tests {
         assert_eq!((c.year, c.month, c.day, c.hour), (2106, 2, 7, 6));
     }
 
+    const UTC: Tz = Tz::UTC;
+
     #[test]
     fn list_times() {
-        assert_eq!(list_time(Some(T), T - 3 * 60).as_str(), "12:38");
-        assert_eq!(list_time(Some(T), T - 86_400).as_str(), "Mon");
-        assert_eq!(list_time(Some(T), T - 3 * 86_400).as_str(), "Sat");
-        assert_eq!(list_time(Some(T), T - 20 * 86_400).as_str(), "18 Nov");
-        assert_eq!(list_time(None, T).as_str(), "8 Dec");
-        assert_eq!(list_time(Some(T), 0).as_str(), "");
+        assert_eq!(list_time(Some(T), T - 3 * 60, UTC).as_str(), "12:38");
+        assert_eq!(list_time(Some(T), T - 86_400, UTC).as_str(), "Mon");
+        assert_eq!(list_time(Some(T), T - 3 * 86_400, UTC).as_str(), "Sat");
+        assert_eq!(list_time(Some(T), T - 20 * 86_400, UTC).as_str(), "18 Nov");
+        assert_eq!(list_time(None, T, UTC).as_str(), "8 Dec");
+        assert_eq!(list_time(Some(T), 0, UTC).as_str(), "");
         // A time in the future shows its date, not a weekday.
-        assert_eq!(list_time(Some(T), T + 3 * 86_400).as_str(), "11 Dec");
+        assert_eq!(list_time(Some(T), T + 3 * 86_400, UTC).as_str(), "11 Dec");
+    }
+
+    #[test]
+    fn times_in_a_zone_with_an_offset() {
+        // T is Tuesday 2026-12-08 12:41:07 UTC.
+        for (min, hm, day) in [
+            (840, "02:41", "9 Dec"),  // +14:00, the next day
+            (-720, "00:41", "8 Dec"), // -12:00, the same day, just after midnight
+            (345, "18:26", "8 Dec"),  // +5:45
+            (-300, "07:41", "8 Dec"), // -5:00
+            (0, "12:41", "8 Dec"),
+        ] {
+            let tz = Tz::manual(min);
+            assert_eq!(hhmm(T, tz).as_str(), hm, "{min}");
+            assert_eq!(
+                date_time(T, tz).as_str(),
+                alloc::format!("{day} {hm}"),
+                "{min}"
+            );
+        }
+        // 2026-12-08T11:59:59Z is 23:59:59 the day before at -12:00, and a second later is
+        // today: the day changes at the zone's midnight.
+        let midnight = T - (12 * 3600 + 41 * 60 + 7) + 12 * 3600;
+        let west = Tz::manual(-720);
+        assert_eq!(day_of(midnight - 1, west) + 1, day_of(midnight, west));
+        assert_eq!(day_of(midnight, UTC), day_of(midnight - 1, UTC));
+        // An hour ago is today for most viewers and yesterday for one at -12:00, where it is
+        // 23:41 and the clock has just passed midnight.
+        let (now, then) = (T, T - 3600); // 11:41 on Tuesday UTC
+        assert_eq!(list_time(Some(now), then, UTC).as_str(), "11:41");
+        assert_eq!(
+            list_time(Some(now), then, Tz::manual(840)).as_str(),
+            "01:41"
+        );
+        assert_eq!(list_time(Some(now), then, Tz::manual(-720)).as_str(), "Mon");
+        // Without a clock the date is the zone's date.
+        assert_eq!(list_time(None, T, Tz::manual(840)).as_str(), "9 Dec");
+        assert_eq!(list_time(Some(T), 0, Tz::manual(840)).as_str(), "");
+    }
+
+    #[test]
+    fn daylight_saving_moves_the_clock_at_the_transition() {
+        let la = Tz::new(6, 0); // US Pacific
+        // 2026-03-08T09:59:59Z is 01:59:59 PST; a second later it is 03:00:00 PDT.
+        assert_eq!(hhmm(1_772_963_999, la).as_str(), "01:59");
+        assert_eq!(hhmm(1_772_964_000, la).as_str(), "03:00");
+        // 2026-11-01T08:59:59Z is 01:59:59 PDT; a second later it is 01:00:00 PST again.
+        assert_eq!(hhmm(1_793_523_599, la).as_str(), "01:59");
+        assert_eq!(hhmm(1_793_523_600, la).as_str(), "01:00");
+        // London: 2026-03-29T01:00:00Z is 02:00 BST, 2026-10-25T01:00:00Z is 01:00 GMT.
+        let london = Tz::new(22, 0);
+        assert_eq!(hhmm(1_774_746_000 - 1, london).as_str(), "00:59");
+        assert_eq!(hhmm(1_774_746_000, london).as_str(), "02:00");
+        assert_eq!(hhmm(1_792_890_000 - 1, london).as_str(), "01:59");
+        assert_eq!(hhmm(1_792_890_000, london).as_str(), "01:00");
+        // A message from before the change keeps the offset it was sent under: an hour of
+        // difference between two times that are a day apart.
+        let (a, b) = (1_772_964_000 - 12 * 3600, 1_772_964_000 + 12 * 3600);
+        assert_eq!(hhmm(a, la).as_str(), "14:00");
+        assert_eq!(hhmm(b, la).as_str(), "15:00");
     }
 
     #[test]

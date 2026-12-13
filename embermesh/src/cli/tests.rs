@@ -2086,6 +2086,41 @@ fn unit_prefs_012_tz_text() {
     }
 }
 
+/// The companion's `set tz.offset` (the phone app's, the USB console's, the screen's) switches
+/// the screen's named zone back to the manual offset, so the offset that was set takes effect.
+/// A refused value changes nothing.
+#[test]
+fn set_tz_offset_on_a_companion_switches_the_zone_to_manual() {
+    let mut m = Mock::companion();
+    m.prefs.tz_zone = 6;
+    m.prefs.tz_offset = -7.0;
+    eq(&mut m, "get tz.offset", "> -7.0");
+    eq(&mut m, "set tz.offset x9", "OK");
+    assert_eq!(m.prefs.tz_zone, 0, "text that is no number is 0, as before");
+    m.prefs.tz_zone = 6;
+    eq(&mut m, "set tz.offset 15", "Error, must be from -12 to +14");
+    assert_eq!(m.prefs.tz_zone, 6, "a refusal keeps the zone");
+    m.prefs.tz_zone = 6;
+    m.prefs.tz_offset = -7.0;
+    eq(
+        &mut m,
+        "set tz.offset -13",
+        "Error, must be from -12 to +14",
+    );
+    assert_eq!((m.prefs.tz_zone, m.prefs.tz_offset), (6, -7.0));
+    let (r, fx) = run(&mut m, "set tz.offset 2", 0);
+    assert_eq!(r, "OK");
+    assert!(saved(&fx));
+    assert_eq!((m.prefs.tz_zone, m.prefs.tz_offset), (0, 2.0));
+    eq(&mut m, "get tz.offset", "> 2.0");
+    // The same value again, from a named zone, still switches.
+    m.prefs.tz_zone = 49;
+    eq(&mut m, "set tz.offset 2", "OK");
+    assert_eq!(m.prefs.tz_zone, 0);
+    eq(&mut m, "set tz.offset 5.75", "OK");
+    eq(&mut m, "get tz.offset", "> 5.75");
+}
+
 #[test]
 fn tz_offset_commands() {
     let mut m = Mock::repeater();

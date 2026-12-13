@@ -20,6 +20,7 @@ use crate::paint::Paint;
 use crate::screens::lists;
 use crate::text::{self, Face};
 use crate::theme::{self, BG, DIM, ERROR, FOCUS, SURFACE, TEXT, TEXT2};
+use crate::tz::Tz;
 use crate::widgets::{self, rect};
 
 /// Width of a tile.
@@ -299,7 +300,14 @@ fn draw_tile(c: &mut Canvas<'_>, r: Rect, s: Section, focused: bool) {
     }
 }
 
-fn draw_strip_row(c: &mut Canvas<'_>, r: Rect, it: &StripItem, focused: bool, now: Option<u32>) {
+fn draw_strip_row(
+    c: &mut Canvas<'_>,
+    r: Rect,
+    it: &StripItem,
+    focused: bool,
+    now: Option<u32>,
+    tz: Tz,
+) {
     let accent = it.accent();
     widgets::row_frame(
         c,
@@ -312,7 +320,7 @@ fn draw_strip_row(c: &mut Canvas<'_>, r: Rect, it: &StripItem, focused: bool, no
         },
     );
     let (y, h) = (r.y as i32, r.h as i32);
-    let time = format::list_time(now, it.time);
+    let time = format::list_time(now, it.time, tz);
     let small = Face::Small.font();
     let tw = text::width(&small, &time) as i32;
     let dim = it.kind == StripKind::Heard;
@@ -470,9 +478,9 @@ pub fn paint(ui: &Ui, p: &mut Paint<'_, '_>) {
                     .u8(item.kind as u8)
                     .bool(focused);
                 // The time column follows the wall clock's day.
-                h.str(&format::list_time(now, item.time));
+                h.str(&format::list_time(now, item.time, ui.tz));
             },
-            |c| draw_strip_row(c, r, &item, focused, now),
+            |c| draw_strip_row(c, r, &item, focused, now, ui.tz),
         );
         let gap = Rect::new(
             0,
@@ -532,9 +540,9 @@ pub fn paint(ui: &Ui, p: &mut Paint<'_, '_>) {
                         .u8(it.kind as u8)
                         .bool(focused);
                     // The time column follows the wall clock's day.
-                    h.str(&format::list_time(now, it.time));
+                    h.str(&format::list_time(now, it.time, ui.tz));
                 },
-                |c| draw_strip_row(c, r, it, focused, now),
+                |c| draw_strip_row(c, r, it, focused, now, ui.tz),
             ),
             None => p.cell(
                 r,

@@ -838,7 +838,11 @@ pub enum SettingId {
     DataMessages,
     /// Set the clock from mesh traffic (`set meshtimesync`).
     MeshTimeSync,
-    /// Time zone offset, minutes (`set tz.offset`, which takes hours).
+    /// The named time zone (a [`crate::tz`] zone id; 0 is the manual offset). Saved by this port
+    /// only (T-Deck builds); `set tz.offset` sets it back to 0.
+    TimeZoneName,
+    /// The manual offset, minutes (`set tz.offset`, which takes hours): the one in effect while
+    /// the zone is 0, "Manual offset".
     TimeZone,
     // Location
     /// Advert location: 0 none, 1 share GPS, 2 fixed (`set advert.loc`).
@@ -1376,6 +1380,7 @@ impl SettingId {
         SettingId::DefaultFloodScope,
         SettingId::DataMessages,
         SettingId::MeshTimeSync,
+        SettingId::TimeZoneName,
         SettingId::TimeZone,
         SettingId::AdvertLocation,
         SettingId::FixedLat,
@@ -1410,7 +1415,7 @@ impl SettingId {
             Bluetooth | BleName | BlePin => SettingsPage::Bluetooth,
             ManualAdd | AutoAddTypes | OverwriteOldest | AutoAddMaxHops | FindAllow
             | ContactNotices | FloodRetries | FloodRetryWait | DefaultFloodScope | DataMessages
-            | MeshTimeSync | TimeZone => SettingsPage::Mesh,
+            | MeshTimeSync | TimeZoneName | TimeZone => SettingsPage::Mesh,
             AdvertLocation | FixedLat | FixedLon | SetLocationFromGps | TelemetryBase
             | TelemetryLocation | TelemetryEnvironment | Gps | GpsInterval | GpsFirstFix
             | GpsStandby => SettingsPage::Location,
@@ -1501,6 +1506,11 @@ impl SettingId {
                 ConfirmClass::None,
             ),
             DataMessages => (SettingKind::Enum(DMG), false, ConfirmClass::None),
+            TimeZoneName => (
+                SettingKind::Enum(&crate::tz::OPTIONS),
+                false,
+                ConfirmClass::None,
+            ),
             TimeZone => (int(-720, 840, 15, 60, "min"), false, ConfirmClass::None),
             AdvertLocation => (SettingKind::Enum(ADVERT_LOC), false, ConfirmClass::None),
             FixedLat | FixedLon => (
@@ -1563,6 +1573,10 @@ impl SettingId {
         let enabled_when = match self {
             FloodRetryWait => Some((FloodRetries, Condition::NonZero)),
             FixedLat | FixedLon => Some((AdvertLocation, Condition::Equals(2))),
+            TimeZone => Some((
+                TimeZoneName,
+                Condition::Equals(i32::from(crate::tz::MANUAL)),
+            )),
             GpsInterval | GpsFirstFix | GpsStandby => Some((Gps, Condition::NonZero)),
             _ => None,
         };

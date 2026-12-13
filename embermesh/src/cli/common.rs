@@ -1765,6 +1765,12 @@ fn companion_set(cx: &mut Cx<'_>, config: &[u8]) -> bool {
             say!(cx, "Error, must be from -12 to +14");
         } else {
             cx.host.prefs_mut().tz_offset = tz;
+            // The screen's named zone gives way to the offset that was just set (the phone
+            // app's setting must take effect).
+            #[cfg(any(test, feature = "ui-tap"))]
+            {
+                cx.host.prefs_mut().tz_zone = 0;
+            }
             cx.save_prefs();
             say!(cx, "OK");
         }

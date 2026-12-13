@@ -16,6 +16,7 @@ use crate::screens::edit::Change;
 use crate::screens::lists::path_word;
 use crate::text::{self, Face};
 use crate::theme::{self, CONTENT, ERROR, FOCUS, HEADER, HEADER_HIT_GROW, SURFACE, TEXT, TEXT2};
+use crate::tz::Tz;
 use crate::widgets::{self, rect};
 
 /// How long a toast stays, in ms.
@@ -75,6 +76,8 @@ pub enum Sheet {
         msg: Box<Message>,
         /// Highlighted button.
         sel: usize,
+        /// The time zone its time is shown in.
+        tz: Tz,
     },
     /// Read-only details of a contact.
     Contact {
@@ -313,7 +316,7 @@ impl Sheet {
                 1 => Action::Flood,
                 _ => Action::Close,
             },
-            Sheet::Message { msg, sel } => {
+            Sheet::Message { msg, sel, .. } => {
                 if Sheet::can_retry(msg) && *sel == 0 {
                     Action::Retry
                 } else {
@@ -344,9 +347,9 @@ impl Sheet {
                 sel: *sel,
                 accent: theme::HOME,
             },
-            Sheet::Message { msg, sel } => {
+            Sheet::Message { msg, sel, tz } => {
                 let mut lines = Vec::new();
-                lines.push(("Time", fmt!(40, "{}", format::date_time(msg.time))));
+                lines.push(("Time", fmt!(40, "{}", format::date_time(msg.time, *tz))));
                 let route = match msg.route {
                     Route::Direct => fmt!(40, "Direct"),
                     Route::Flood { hops: 1 } => fmt!(40, "Flood, 1 hop"),

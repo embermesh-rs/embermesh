@@ -20,6 +20,7 @@ use crate::model::{ConvId, Delivery, Message, Name};
 use crate::paint::Paint;
 use crate::text::{self, Face};
 use crate::theme::{BG, CHANNELS, ERROR, FOCUS, HEADER, SURFACE, TEXT, TEXT2};
+use crate::tz::Tz;
 use crate::widgets::{self, rect};
 
 /// The message area between the header and the compose field.
@@ -114,8 +115,11 @@ pub struct Chat {
     pub new_count: u16,
     /// No older messages exist.
     pub exhausted: bool,
-    /// Today's day number (UTC) while the node's clock is valid; `None` draws no dividers.
+    /// Today's day number in the chat's zone while the node's clock is valid; `None` draws no
+    /// dividers.
     today: Option<u32>,
+    /// The zone the day dividers and times are shown in.
+    tz: Tz,
 }
 
 impl Chat {
@@ -136,6 +140,7 @@ impl Chat {
             new_count: 0,
             exhausted: false,
             today: None,
+            tz: Tz::UTC,
         }
     }
 
@@ -177,6 +182,18 @@ impl Chat {
         self.restore_anchor(anchor);
     }
 
+    /// Sets the time zone of the dividers and times; the rows are laid out again (keeping the
+    /// reader's place) when it changed.
+    pub fn set_tz(&mut self, tz: Tz) {
+        if self.tz == tz {
+            return;
+        }
+        let anchor = self.anchor();
+        self.tz = tz;
+        self.relayout();
+        self.restore_anchor(anchor);
+    }
+
     /// Rebuilds the row list from the messages.
     fn relayout(&mut self) {
         self.rows.clear();
@@ -193,7 +210,7 @@ impl Chat {
             if let Some(today) = self.today
                 && m.time != 0
             {
-                let day = format::day_of(m.time);
+                let day = format::day_of(m.time, self.tz);
                 if day <= today && prev_day.is_none_or(|p| day > p) {
                     // It trails the message above (the first loaded message has none: its own).
                     self.rows.push(Row {
@@ -501,7 +518,7 @@ fn draw_messages(c: &mut Canvas<'_>, chat: &Chat, focused_zone: bool) {
                     None
                 };
                 let mut right_w = 0;
-                let t = format::hhmm(m.time);
+                let t = format::hhmm(m.time, chat.tz);
                 let word = m.delivery.map(delivery_word);
                 let mut right = fmt!(24, "{t}");
                 if let Some((w, _)) = word {
@@ -672,7 +689,7 @@ pub fn paint(p: &mut Paint<'_, '_>, chat: &Chat) {
                     seen = r.msg;
                     if let Some(m) = chat.msgs.get(r.msg as usize) {
                         h.u32(m.id.0)
-                            .u32(m.time)
+                            .u32(chat.tz.to_local(m.time))
                             .str(&m.text)
                             .str(&m.sender)
                             .bool(m.outgoing)

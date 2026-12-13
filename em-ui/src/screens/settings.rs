@@ -406,6 +406,7 @@ fn dependency_reason(id: SettingId) -> &'static str {
             "Turn the GPS on first."
         }
         SettingId::FixedLat | SettingId::FixedLon => "Set Advert location to Fixed first.",
+        SettingId::TimeZone => "Set Time zone to Manual offset first.",
         _ => "Not available now.",
     }
 }
@@ -642,6 +643,7 @@ pub fn build(page: Page, cx: &PageCtx<'_>) -> Vec<InfoRow> {
                 SettingId::DefaultFloodScope,
                 SettingId::DataMessages,
                 SettingId::MeshTimeSync,
+                SettingId::TimeZoneName,
                 SettingId::TimeZone,
             ];
             if second.iter().any(|&id| has(id)) {

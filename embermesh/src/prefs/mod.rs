@@ -323,6 +323,12 @@ pub struct NodePrefs {
     /// while it is 1.
     #[cfg(any(test, feature = "ui-tap"))]
     pub contact_overflow: u8,
+    /// The named time zone the on-device screen shows times in (on-device UI builds): an id of
+    /// the screen's zone list, 0 for none, which is the manual offset `tz_offset`. A node
+    /// without a screen never reads it. This port's own key `zc.tzn`, written only while it is
+    /// not 0; `set tz.offset` sets it back to 0, so the offset the phone app sets applies.
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub tz_zone: u8,
 }
 
 /// Bit 0 of [`NodePrefs::dmg`]: damaged-packet recovery is on.
@@ -537,6 +543,8 @@ impl NodePrefs {
         dmg: 0,
         #[cfg(any(test, feature = "ui-tap"))]
         contact_overflow: 0,
+        #[cfg(any(test, feature = "ui-tap"))]
+        tz_zone: 0,
     };
 
     /// `initNodePrefs()`: every field at ZephCore's default for `build`.
@@ -641,6 +649,8 @@ impl NodePrefs {
             dmg: 0,
             #[cfg(any(test, feature = "ui-tap"))]
             contact_overflow: 0,
+            #[cfg(any(test, feature = "ui-tap"))]
+            tz_zone: 0,
         };
         set_cstr(&mut p.password, build.admin_password);
         set_cstr(&mut p.guest_password, build.guest_password);
