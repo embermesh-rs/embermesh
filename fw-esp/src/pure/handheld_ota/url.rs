@@ -276,7 +276,7 @@ pub fn local_name(host: &str) -> bool {
     let ends_in = |zone: &str| {
         h.len() > zone.len() + 1
             && h.as_bytes()[h.len() - zone.len() - 1] == b'.'
-            && h[h.len() - zone.len()..].eq_ignore_ascii_case(zone)
+            && h.as_bytes()[h.len() - zone.len()..].eq_ignore_ascii_case(zone.as_bytes())
     };
     ends_in("local")
         || ends_in("lan")
