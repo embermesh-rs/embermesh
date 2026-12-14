@@ -882,7 +882,7 @@ pub const IMAGES: [Image; 72] = [
         0,
     ),
     // The AB Labs XIAO LR2021 carrier (XIAO nRF54L15): built, never released until the hardware
-    // tests, a 24 h soak and the PRAM licence review pass. Size targets are the role targets, as
+    // tests and a 24 h soak pass. Size targets are the role targets, as
     // the xiao54's; the first builds measured 381 KiB (companion) and 231 KiB (repeater), about
     // 7 KiB below the xiao54's.
     img(
@@ -1584,8 +1584,8 @@ mod tests {
             assert!(find(b, Role::Observer).is_none(), "{b}");
         }
         // Every nRF image is released exactly when it is shipped (the Heltec T096's too), except
-        // the LR2021 carrier's (built, never released until the hardware tests, the soak and the
-        // PRAM licence review), the RAK4631's (untested) and the bridge images (until
+        // the LR2021 carrier's (built, never released until the hardware tests and the soak), the
+        // RAK4631's (untested) and the bridge images (until
         // `BRIDGE_RELEASED`).
         for i in IMAGES.iter().filter(|i| i.chip != Chip::Esp32s3) {
             if matches!(i.board, Board::Xiao54Lr2021 | Board::Rak4631) {
