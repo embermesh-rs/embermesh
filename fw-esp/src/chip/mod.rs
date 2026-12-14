@@ -11,7 +11,8 @@
 //! `unsafe` stays confined to the places that need it, each with a `SAFETY` comment: the BLE
 //! statics (`ble`), the RTC RAM block (`retained`), the halts that take the low-power controller
 //! back (`boot`), the ROM calls of the temperature sensor (`temp`) and of the entropy checks
-//! (`rng`, and `entropy_probe` in `dev-stats` builds), the PSRAM heap region (`psram`), and
+//! (`rng`, and `entropy_probe` in `dev-stats` builds), the PSRAM heap region (`psram`), the
+//! stack painting and scan of the T-Deck's System info (`sysmem`), and
 //! [`hold_pin`], which takes a pin back for the power-off.
 
 #[cfg(feature = "tdeck-ui")]
@@ -29,6 +30,8 @@ pub mod rng;
 #[cfg(feature = "tdeck-ui")]
 pub mod shared_spi;
 pub mod spi;
+#[cfg(feature = "tdeck-ui")]
+pub mod sysmem;
 pub mod temp;
 pub mod wdt;
 pub mod wired;

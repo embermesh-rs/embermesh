@@ -28,7 +28,9 @@ impl Default for Fnv {
 }
 
 impl Fnv {
-    /// Adds raw bytes.
+    /// Adds raw bytes. Kept out of line: the many small hash closures call it, and inlined it
+    /// would unroll the loop in each of them.
+    #[inline(never)]
     pub fn bytes(&mut self, b: &[u8]) -> &mut Self {
         for &x in b {
             self.0 = (self.0 ^ x as u32).wrapping_mul(0x0100_0193);
@@ -102,6 +104,30 @@ impl Paint<'_, '_> {
         rect: Rect,
         hash: impl FnOnce(&mut Fnv),
         draw: impl FnOnce(&mut Canvas<'_>),
+    ) {
+        // Each call site gets only this thin wrapper; the work is in the one shared body.
+        let (mut hash, mut draw) = (Some(hash), Some(draw));
+        self.cell_dyn(
+            rect,
+            &mut |h| {
+                if let Some(f) = hash.take() {
+                    f(h);
+                }
+            },
+            &mut |c| {
+                if let Some(f) = draw.take() {
+                    f(c);
+                }
+            },
+        );
+    }
+
+    #[inline(never)]
+    fn cell_dyn(
+        &mut self,
+        rect: Rect,
+        hash: &mut dyn FnMut(&mut Fnv),
+        draw: &mut dyn FnMut(&mut Canvas<'_>),
     ) {
         if rect.is_empty() {
             return;

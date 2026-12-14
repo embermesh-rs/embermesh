@@ -32,4 +32,8 @@ pub mod reset;
 #[cfg(any(feature = "tdeck-ui", not(target_os = "none")))]
 pub mod sd_policy;
 pub mod sntp_retry;
+// The T-Deck's System info (image length, stack high-water mark), only in the T-Deck build and
+// the host tests, like `sd_policy`.
+#[cfg(any(feature = "tdeck-ui", not(target_os = "none")))]
+pub mod sysinfo;
 pub mod touch;

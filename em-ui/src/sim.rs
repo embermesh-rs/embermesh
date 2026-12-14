@@ -109,6 +109,10 @@ pub struct FakeNode {
     pub settings_rev: u32,
     /// [`UiNode::preview_brightness`] calls, oldest first.
     pub previews: Vec<Option<u8>>,
+    /// What [`UiNode::system_info`] returns (`None`: the node has no System info app).
+    pub system: Option<SystemInfo>,
+    /// How many times [`UiNode::system_info`] was called (for tests).
+    pub system_reads: core::cell::Cell<u32>,
     next_id: u32,
 }
 
@@ -117,6 +121,30 @@ pub const SAMPLE_LIMITS: SettingsLimits = SettingsLimits {
     tx_min_dbm: -9,
     tx_max_dbm: 22,
 };
+
+/// What the sample T-Deck says about itself: a 1.37 MiB image in a 3 MiB slot, a 144 KiB
+/// internal heap, 8 MiB of PSRAM and a main stack with room to spare.
+pub fn sample_system() -> SystemInfo {
+    SystemInfo {
+        slot: text("ota_0"),
+        image_bytes: Some(1_433_600),
+        slot_bytes: Some(3 << 20),
+        static_ram: Some(150_016),
+        heap_internal: Some(HeapUse {
+            size: 147_456,
+            used: 61_440,
+        }),
+        heap_psram: Some(HeapUse {
+            size: 8 << 20,
+            used: 2_359_296,
+        }),
+        stack: Some(StackUse {
+            size: 148_000,
+            min_free: 90_112,
+        }),
+        reset_reason: text("Power on"),
+    }
+}
 
 /// The words of the fake backup passphrase (eight letters in several, to test the widths).
 pub const SAMPLE_PASSPHRASE: &str =
@@ -197,6 +225,8 @@ impl FakeNode {
             setting_results: VecDeque::new(),
             settings_rev: 1,
             previews: Vec::new(),
+            system: None,
+            system_reads: core::cell::Cell::new(0),
             next_id: 1,
         };
         n.status.last_heard = None;
@@ -212,6 +242,7 @@ impl FakeNode {
     /// acknowledged messages.
     pub fn sample() -> Self {
         let mut n = Self::empty();
+        n.system = Some(sample_system());
         n.status.clock = Some(SAMPLE_NOW);
         n.status.battery = Some(Battery {
             mv: 4012,
@@ -963,6 +994,11 @@ impl UiNode for FakeNode {
         self.events.push_back(NodeEvent::AdvertDone(Ok(())));
     }
 
+    fn system_info(&self) -> Option<SystemInfo> {
+        self.system_reads.set(self.system_reads.get() + 1);
+        self.system.clone()
+    }
+
     fn storage(&self) -> StorageStatus {
         self.storage
     }
@@ -1541,6 +1577,67 @@ pub fn scenarios() -> Vec<(&'static str, Ui)> {
     let mut ui = booted(&mut n);
     key(&mut ui, &mut n, b'a', t);
     out.push(("apps", ui));
+    let mut ui = booted(&mut ne);
+    key(&mut ui, &mut ne, b'a', t);
+    out.push(("apps-none", ui));
+    let mut ui = booted(&mut n);
+    key(&mut ui, &mut n, b'a', t);
+    key(&mut ui, &mut n, 13, t);
+    out.push(("apps-sysinfo", ui));
+    let mut ui = booted(&mut n);
+    key(&mut ui, &mut n, b'a', t);
+    key(&mut ui, &mut n, 13, t);
+    key(&mut ui, &mut n, b' ', t);
+    out.push(("apps-sysinfo-page2", ui));
+    let mut ui = booted(&mut n);
+    key(&mut ui, &mut n, b'a', t);
+    key(&mut ui, &mut n, 13, t);
+    for _ in 0..30 {
+        ball(&mut ui, &mut n, 0, 1, t);
+    }
+    out.push(("apps-sysinfo-end", ui));
+    // A tight device: both heaps nearly full, the stack nearly used up, a nearly full card.
+    let mut tight = FakeNode::sample();
+    tight.system = Some(SystemInfo {
+        heap_internal: Some(HeapUse {
+            size: 147_456,
+            used: 135_168,
+        }),
+        heap_psram: Some(HeapUse {
+            size: 8 << 20,
+            used: 8_200_000,
+        }),
+        stack: Some(StackUse {
+            size: 148_000,
+            min_free: 2_048,
+        }),
+        reset_reason: text("Panic: stack overflow in task main"),
+        ..sample_system()
+    });
+    tight.set_storage(|s| {
+        s.state = StorageState::Ready;
+        s.total_mb = 30_436;
+        s.free_mb = 1_200;
+        s.warn = true;
+    });
+    let mut ui = booted(&mut tight);
+    key(&mut ui, &mut tight, b'a', t);
+    key(&mut ui, &mut tight, 13, t);
+    key(&mut ui, &mut tight, b' ', t);
+    out.push(("apps-sysinfo-tight", ui));
+    // A board with no PSRAM and nothing it can say about its image or its stack.
+    let mut bare = FakeNode::sample();
+    bare.system = Some(SystemInfo {
+        heap_internal: Some(HeapUse {
+            size: 80_000,
+            used: 20_000,
+        }),
+        ..SystemInfo::default()
+    });
+    let mut ui = booted(&mut bare);
+    key(&mut ui, &mut bare, b'a', t);
+    key(&mut ui, &mut bare, 13, t);
+    out.push(("apps-sysinfo-bare", ui));
 
     // Radio.
     let mut ui = booted(&mut n);

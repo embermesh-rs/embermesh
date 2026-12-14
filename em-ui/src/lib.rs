@@ -10,6 +10,8 @@ extern crate alloc;
 extern crate std;
 
 pub mod app;
+#[cfg(test)]
+mod apps_tests;
 pub mod canvas;
 pub mod dirty;
 pub mod font;

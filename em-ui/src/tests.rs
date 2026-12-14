@@ -598,7 +598,11 @@ fn coarse_ui_home_tile_summaries() {
     let line = |ui: &Ui, s| String::from(home::tile_summary(ui, s).0.as_str());
     assert_eq!(line(&ui, Section::Chats), "3 unread");
     assert_eq!(line(&ui, Section::Contacts), "36 \u{b7} 2 <1h");
-    assert_eq!(line(&ui, Section::Apps), "No apps yet");
+    assert_eq!(line(&ui, Section::Apps), "1 app");
+    let mut bare = FakeNode::empty();
+    let ui = settled(&mut bare);
+    assert_eq!(line(&ui, Section::Apps), "No apps");
+    let ui = settled(&mut n);
     assert_eq!(line(&ui, Section::Radio), "910.525 SF7");
     assert_eq!(line(&ui, Section::Storage), "No card");
     assert_eq!(line(&ui, Section::Settings), "ZDeck01");
@@ -1269,20 +1273,6 @@ fn contacts_filter_by_kind() {
     assert_eq!(kinds(&ui), [ContactKind::Repeater]);
     type_str(&mut ui, &mut n, "zzz", T);
     assert!(kinds(&ui).is_empty());
-}
-
-#[test]
-fn the_apps_page_is_a_placeholder() {
-    let mut n = FakeNode::sample();
-    let mut ui = settled(&mut n);
-    key(&mut ui, &mut n, b'a', T);
-    assert_eq!(ui.section(), Some(Section::Apps));
-    for k in [13u8, b'x', b' '] {
-        key(&mut ui, &mut n, k, T);
-        assert_eq!(ui.section(), Some(Section::Apps));
-    }
-    ui.input(InputEvent::Click, &mut n, T);
-    assert_eq!(ui.section(), Some(Section::Apps));
 }
 
 // ---- navigation ----------------------------------------------------------------------------------

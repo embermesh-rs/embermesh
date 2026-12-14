@@ -453,6 +453,9 @@ impl core::fmt::Debug for Early {
 /// `internal_heap` runs after it (esp-alloc has three region slots: the PSRAM, the reclaimed
 /// bootloader RAM and the role's extra heap).
 pub fn early_init<B: BoardDef>(kind: RoleKind, internal_heap: impl FnOnce()) -> Early {
+    // The T-Deck's System info measures the main stack's depth: paint it before anything runs.
+    #[cfg(feature = "tdeck-ui")]
+    chip::sysmem::paint_stack();
     let p =
         esp_hal::init(esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()));
     let reset = boot::take_reset_info();
@@ -789,6 +792,7 @@ impl MeshHooks for Hooks {
             gps: tdeck::gps::ui_status(),
             ble,
             radio_state: None,
+            system: Some(em_app::ui_bridge::SystemRead(tdeck::sysinfo::read)),
         };
         em_app::ui_bridge::UI_BRIDGE.exchange(role, sys, &facts);
         // Keys the storage task asked for, handed over from the role here (never logged).
@@ -1129,6 +1133,11 @@ where
     let mut radio_ctl = RadioCtlAdapter::new(ctl, spec.lora);
 
     let mut esp_board = EspBoard::new(spec, reset_text(&reset), kind, ota_mode);
+    // The T-Deck's System info shows the same reset text as `get pwrmgt.bootreason`.
+    #[cfg(feature = "tdeck-ui")]
+    tdeck::sysinfo::set_reset_reason(<EspBoard as embermesh::board::Board>::reset_reason(
+        &esp_board,
+    ));
     let shutdown = match embermesh::datastore::take_shutdown_reason(&mut store).await {
         Ok(code) => embermesh::datastore::shutdown_reason_str(code),
         Err(e) => {

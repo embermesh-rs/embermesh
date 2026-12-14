@@ -182,6 +182,58 @@ pub fn age(secs: Option<u32>) -> String<8> {
     }
 }
 
+/// A size in bytes as `812 B`, `96.3 KiB`, `144 KiB`, `1.37 MiB` or `29.7 GiB`: the unit is the
+/// largest one that keeps the number under 1024, and the figure has three significant digits at
+/// most (two decimals below 10, one below 100, none from 100).
+pub fn bytes(n: u64) -> String<16> {
+    if n < 1024 {
+        return fmt!(16, "{n} B");
+    }
+    let units = [(10, "KiB"), (20, "MiB"), (30, "GiB")];
+    for (i, &(shift, name)) in units.iter().enumerate() {
+        // Hundredths of the unit, rounded to nearest. Whole units and the remainder are scaled
+        // apart so nothing overflows near u64::MAX; the unit is a power of two, so shifts do the
+        // division (the chip has no 64-bit divide). The result fits u32 (at most about 1.8e9).
+        let h =
+            (n >> shift) * 100 + (((n & ((1 << shift) - 1)) * 100 + (1 << (shift - 1))) >> shift);
+        let h = u32::try_from(h).unwrap_or(u32::MAX - 100);
+        // 102_350 is the last value that still prints below 1024 with no decimals.
+        if h < 102_350 || i == units.len() - 1 {
+            // The figure's whole part, then `.` and its decimals, if it has any.
+            let (whole, dec, places) = match h {
+                0..1000 => (h / 100, h % 100, 2),
+                1000..10_000 => ((h + 5) / 100, (h + 5) / 10 % 10, 1),
+                _ => ((h + 50) / 100, 0, 0),
+            };
+            let (tens, ones) = (b'0' + (dec / 10) as u8, b'0' + (dec % 10) as u8);
+            let digits = if places == 2 {
+                [b'.', tens, ones]
+            } else {
+                [b'.', ones, 0]
+            };
+            let frac = core::str::from_utf8(&digits[..if places == 0 { 0 } else { 1 + places }])
+                .unwrap_or("");
+            return fmt!(16, "{whole}{frac} {name}");
+        }
+    }
+    String::new()
+}
+
+/// Megabytes (a card's size) as bytes text: `512 MiB`, `29.7 GiB`.
+pub fn megabytes(mb: u32) -> String<16> {
+    bytes(u64::from(mb) << 20)
+}
+
+/// A span of time as `42s`, `5m 07s`, `3h 12m` or `2d 4h`.
+pub fn uptime(secs: u32) -> String<16> {
+    match secs {
+        0..60 => fmt!(16, "{secs}s"),
+        60..3600 => fmt!(16, "{}m {:02}s", secs / 60, secs % 60),
+        3600..86_400 => fmt!(16, "{}h {:02}m", secs / 3600, secs % 3600 / 60),
+        _ => fmt!(16, "{}d {}h", secs / 86_400, secs % 86_400 / 3600),
+    }
+}
+
 /// `910.525` from kHz.
 pub fn mhz(freq_khz: u32) -> String<16> {
     fmt!(16, "{}.{:03}", freq_khz / 1000, freq_khz % 1000)
@@ -402,5 +454,39 @@ mod tests {
         assert_eq!(month_name(0), "???");
         assert_eq!(month_name(13), "???");
         assert_eq!(weekday_name(9), "???");
+    }
+
+    #[test]
+    fn byte_sizes_use_kib_and_mib() {
+        assert_eq!(bytes(0).as_str(), "0 B");
+        assert_eq!(bytes(1023).as_str(), "1023 B");
+        assert_eq!(bytes(1024).as_str(), "1.00 KiB");
+        assert_eq!(bytes(98_611).as_str(), "96.3 KiB");
+        assert_eq!(bytes(147_456).as_str(), "144 KiB");
+        assert_eq!(bytes(10 * 1024).as_str(), "10.0 KiB");
+        assert_eq!(bytes(1_433_600).as_str(), "1.37 MiB");
+        assert_eq!(bytes(8 << 20).as_str(), "8.00 MiB");
+        // Just under a MiB reads as a MiB, never as "1024 KiB".
+        assert_eq!(bytes((1 << 20) - 1).as_str(), "1.00 MiB");
+        assert_eq!(bytes((1 << 20) - 1024).as_str(), "1023 KiB");
+        assert_eq!(bytes(31_914_983_424).as_str(), "29.7 GiB");
+        // The largest value neither overflows nor leaves its buffer (past about 40 million GiB the
+        // figure stops growing).
+        assert!(bytes(u64::MAX).as_str().ends_with(" GiB"));
+        assert_eq!(bytes(1 << 50).as_str(), "1048576 GiB");
+        assert_eq!(megabytes(512).as_str(), "512 MiB");
+        assert_eq!(megabytes(30_436).as_str(), "29.7 GiB");
+    }
+
+    #[test]
+    fn uptime_spans() {
+        assert_eq!(uptime(0).as_str(), "0s");
+        assert_eq!(uptime(59).as_str(), "59s");
+        assert_eq!(uptime(60).as_str(), "1m 00s");
+        assert_eq!(uptime(3599).as_str(), "59m 59s");
+        assert_eq!(uptime(3600).as_str(), "1h 00m");
+        assert_eq!(uptime(86_399).as_str(), "23h 59m");
+        assert_eq!(uptime(86_400 * 2 + 3600 * 4).as_str(), "2d 4h");
+        assert_eq!(uptime(u32::MAX).as_str(), "49710d 6h");
     }
 }

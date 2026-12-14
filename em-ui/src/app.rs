@@ -43,6 +43,7 @@ use crate::model::{
     StorageState, StorageStatus, UiNode,
 };
 use crate::paint::{self, Cell, Paint};
+use crate::screens::apps::{self, Open};
 use crate::screens::chat::{self, Chat, Focus};
 use crate::screens::edit::{self, Change};
 use crate::screens::editor::{self, Ctx, Ed, Editor, Hit, In, Out};
@@ -55,6 +56,7 @@ use crate::screens::section::{self, Header};
 use crate::screens::settings::{self, Entry, InfoRow, Kind, Page, PageCtx};
 use crate::screens::splash;
 use crate::screens::storage::{self, RowAction, StorageView};
+use crate::screens::sysinfo;
 use crate::text::Face;
 use crate::theme::{self, BG, DIM, ERROR, HINT, STATUS, SURFACE, TEXT, TEXT2};
 use crate::tz::Tz;
@@ -94,7 +96,7 @@ pub enum Section {
     Chats,
     /// Known nodes (hotkey O).
     Contacts,
-    /// Apps, a placeholder until the Lua runtime (hotkey A).
+    /// The apps the node offers (hotkey A).
     Apps,
     /// Radio settings, adverts and the packet log (hotkey R).
     Radio,
@@ -230,6 +232,8 @@ pub struct Ui {
     pub(crate) quick: Option<QuickReply>,
     pub(crate) lists: [ListState; 2],
     pub(crate) radio: RadioView,
+    /// The Apps section: what the node offers and the open app.
+    pub(crate) apps: apps::AppsView,
     /// The focused menu entry (an index into `menu`).
     pub(crate) settings_sel: usize,
     /// The first visible menu entry.
@@ -458,6 +462,7 @@ impl Ui {
             quick: None,
             lists: Default::default(),
             radio: RadioView::default(),
+            apps: apps::AppsView::new(),
             settings_sel: 0,
             menu_top: 0,
             menu: Vec::new(),
@@ -551,6 +556,7 @@ impl Ui {
         }
         self.expire();
         self.sync_preview(node);
+        self.service_apps(node);
         self.refresh();
     }
 
@@ -564,6 +570,7 @@ impl Ui {
                 self.reload_settings(node);
             }
             self.sync_preview(node);
+            self.service_apps(node);
             self.refresh();
             return;
         }
@@ -572,6 +579,7 @@ impl Ui {
         self.gesture = None;
         if !self.screen_on {
             self.wake(node);
+            self.service_apps(node);
             self.refresh();
             return;
         }
@@ -587,6 +595,7 @@ impl Ui {
             self.reload_settings(node);
         }
         self.sync_preview(node);
+        self.service_apps(node);
         self.refresh();
     }
 
@@ -612,6 +621,7 @@ impl Ui {
         self.expire();
         self.run_hold();
         self.sync_preview(node);
+        self.service_apps(node);
         self.refresh();
     }
 
@@ -646,6 +656,12 @@ impl Ui {
         }
         if let Some(h) = &self.hold {
             offer(h.next_ms);
+        }
+        if self.apps_visible()
+            && let Some(Open::SystemInfo(st)) = &self.apps.open
+            && let Some(d) = st.deadline()
+        {
+            offer(d);
         }
         if self.screen_on {
             offer(self.last_input_ms.wrapping_add(self.screen_timeout_ms()));
@@ -1535,6 +1551,7 @@ impl Ui {
                     self.close_settings_page()
                 }
                 Screen::Section(Section::Radio) if self.radio.packets => self.radio.packets = false,
+                Screen::Section(Section::Apps) if self.apps.open.is_some() => self.apps.open = None,
                 Screen::Section(_) => self.go_home(),
             }
         }
@@ -1687,7 +1704,11 @@ impl Ui {
             Section::Chats | Section::Contacts => {
                 self.lists[s.list_index()].on_pills = false;
             }
-            Section::Apps => {}
+            Section::Apps => {
+                self.apps.sel = 0;
+                self.apps.open = None;
+                self.apps.probe = true;
+            }
         }
         self.screen = Screen::Section(s);
     }
@@ -1712,6 +1733,9 @@ impl Ui {
             }
             if s == Section::Storage {
                 self.storage_view = None;
+            }
+            if s == Section::Apps {
+                self.apps.open = None;
             }
             self.radio.packets = false;
             self.focus_tile(s.index());
@@ -1915,11 +1939,80 @@ impl Ui {
 
     // ---- sections -------------------------------------------------------------------------------
 
+    /// One key or trackball event in the Apps section: the open app's own input, or the list's.
     fn apps_input(&mut self, ev: InputEvent) {
+        if let Some(Open::SystemInfo(st)) = self.apps.open.as_mut() {
+            match st.input(ev) {
+                sysinfo::Out::Stay => {}
+                sysinfo::Out::Back => self.apps.open = None,
+                // Read again at the end of this event.
+                sysinfo::Out::Refresh => st.at_ms = None,
+            }
+            return;
+        }
         match ev {
             InputEvent::Ball { dx, .. } if dx < 0 => self.go_home(),
             InputEvent::Key(Key::Backspace) => self.go_home(),
+            InputEvent::Ball { dy, .. } if dy != 0 => self.apps.step(dy.signum() as isize),
+            InputEvent::Ball { dx, .. } if dx > 0 => self.open_app_row(self.apps.sel),
+            InputEvent::Click | InputEvent::Key(Key::Enter) => self.open_app_row(self.apps.sel),
             _ => {}
+        }
+    }
+
+    /// Opens the app in list row `i`, if there is one. It reads the node at the end of the event.
+    pub(crate) fn open_app_row(&mut self, i: usize) {
+        if let Some(&id) = self.apps.offered.get(i) {
+            self.apps.sel = i;
+            self.apps.open = Some(Open::new(id));
+        }
+    }
+
+    /// True while an app's page is what the user sees: the Apps section is the screen, with no
+    /// chat or passphrase page over it, and the display is on.
+    fn apps_visible(&self) -> bool {
+        self.screen_on
+            && !self.splash
+            && self.screen == Screen::Section(Section::Apps)
+            && self.chat.is_none()
+            && !self.pass.active
+    }
+
+    /// The Apps section's reads of the node, at the end of an event: what it offers (once the
+    /// section opened), and the open app's page when it is due. Never from a draw.
+    fn service_apps(&mut self, node: &mut dyn UiNode) {
+        if self.loaded && core::mem::take(&mut self.apps.probe) {
+            self.apps.set_offered(apps::offered(node));
+        }
+        if !self.apps_visible() {
+            return;
+        }
+        let now = self.now_ms;
+        let Some(Open::SystemInfo(st)) = &self.apps.open else {
+            return;
+        };
+        if !st.due(now) {
+            return;
+        }
+        let Some(info) = node.system_info() else {
+            // The node stopped offering it: back to the list, and ask again what it offers.
+            self.apps.open = None;
+            self.apps.probe = true;
+            return;
+        };
+        let card = node.storage();
+        let (fw, build, up) = match &self.status {
+            Some(s) => (
+                s.firmware,
+                s.build,
+                s.uptime_s
+                    .saturating_add(now.wrapping_sub(self.status_at_ms) / 1000),
+            ),
+            None => ("", "", 0),
+        };
+        let rows = sysinfo::build_rows(&info, &card, up, fw, build);
+        if let Some(Open::SystemInfo(st)) = self.apps.open.as_mut() {
+            st.apply(rows, now);
         }
     }
 
@@ -2951,6 +3044,10 @@ impl Ui {
                 }
                 ("Home", s.title())
             }
+            Section::Apps => match &self.apps.open {
+                Some(o) => ("Apps", o.id().title()),
+                None => ("Home", s.title()),
+            },
             _ => ("Home", s.title()),
         };
         let pills = s.is_list().then(|| {
@@ -2971,7 +3068,7 @@ impl Ui {
         }
         match s {
             Section::Chats | Section::Contacts => lists::paint(self, p, s),
-            Section::Apps => section::paint_apps(p),
+            Section::Apps => apps::paint(self, p),
             Section::Radio if self.radio.packets => radio::paint_packets(self, p),
             Section::Radio => radio::paint(self, p),
             Section::Storage => storage::paint(self, p),
@@ -3205,6 +3302,13 @@ impl Ui {
                     None => fmt!(64, "Bksp: back"),
                 },
                 (None, None) => fmt!(64, "Enter open   S storage   Bksp home"),
+            },
+            Screen::Section(Section::Apps) => match &self.apps.open {
+                Some(Open::SystemInfo(_)) => {
+                    fmt!(64, "Up/Down scroll  Space page  Enter reload  Bksp back")
+                }
+                None if self.apps.offered.is_empty() => fmt!(64, "Bksp home"),
+                None => fmt!(64, "Enter open   Up/Down move   Bksp home"),
             },
             Screen::Section(_) => fmt!(64, "Bksp home"),
         }

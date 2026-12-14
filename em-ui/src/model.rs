@@ -612,6 +612,51 @@ pub struct StorageStatus {
     pub rebuilt: bool,
 }
 
+/// How full one heap region is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeapUse {
+    /// Usable size of the region, bytes.
+    pub size: u32,
+    /// Bytes allocated.
+    pub used: u32,
+}
+
+/// The main stack: its size and the least that was ever free since boot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StackUse {
+    /// Size of the stack, bytes.
+    pub size: u32,
+    /// The fewest free bytes seen (the high-water mark of use).
+    pub min_free: u32,
+}
+
+/// Longest reset reason [`SystemInfo`] keeps (longer text is cut).
+pub const RESET_REASON_MAX: usize = 112;
+
+/// What the "System info" app shows about the device, read when the app opens and about every
+/// 5 s while it stays open. The node fills what it has: a field it cannot know stays `None` (or
+/// empty), and the app leaves that row out. The firmware version and build come from
+/// [`NodeStatus`]; the uptime and the card from [`NodeStatus`] and [`UiNode::storage`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SystemInfo {
+    /// Label of the running application slot ("ota_0"); empty when not known.
+    pub slot: heapless::String<8>,
+    /// Length of the running image, bytes (from its header).
+    pub image_bytes: Option<u32>,
+    /// Size of the slot the image runs from, bytes.
+    pub slot_bytes: Option<u32>,
+    /// Static RAM, bytes: `.data` plus `.bss`.
+    pub static_ram: Option<u32>,
+    /// The internal heap (the regions that stay readable with the flash cache off).
+    pub heap_internal: Option<HeapUse>,
+    /// The PSRAM heap; `None` on a board without PSRAM.
+    pub heap_psram: Option<HeapUse>,
+    /// The main stack, which the main executor's tasks share.
+    pub stack: Option<StackUse>,
+    /// Why the chip last reset.
+    pub reset_reason: heapless::String<RESET_REASON_MAX>,
+}
+
 /// A request from the UI to the storage task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StorageCommand {
@@ -1831,6 +1876,12 @@ pub trait UiNode {
     /// The display preferences to apply (the default: 60 s, 100 %, wake on message).
     fn display_prefs(&self) -> DisplayPrefs {
         DisplayPrefs::default()
+    }
+    /// What the "System info" app shows. The node reads it now (the UI asks when the app opens
+    /// and about every 5 s while it is open, never from a draw). The default (`None`) means the
+    /// node has no such app, and the Apps list has no row for it.
+    fn system_info(&self) -> Option<SystemInfo> {
+        None
     }
     /// Lights the screen at `pct` % while the brightness editor is open; `None` goes back to the
     /// saved brightness. The default does nothing.

@@ -115,6 +115,9 @@ enum Region {
     Data(Window),
     /// The inactive OTA slot.
     Slot,
+    /// The running OTA slot, for reads only (the T-Deck's System info reads its image header).
+    #[cfg(feature = "tdeck-ui")]
+    Booted,
 }
 
 impl Installed {
@@ -124,6 +127,8 @@ impl Installed {
             Region::Data(Window::Bonds) => Ok(self.bonds),
             Region::Data(Window::Lfs) => Ok(self.lfs),
             Region::Slot => self.ota.map(|o| o.inactive).ok_or(FlashFault::ReadOnly),
+            #[cfg(feature = "tdeck-ui")]
+            Region::Booted => self.ota.map(|o| o.booted).ok_or(FlashFault::ReadOnly),
         }
     }
 }
@@ -434,6 +439,17 @@ pub(crate) fn slot_program(off: u32, data: &[u8]) -> Result<(), FlashFault> {
 /// As [`slot_erase`].
 pub(crate) fn slot_read(off: u32, buf: &mut [u8]) -> Result<(), FlashFault> {
     read(Region::Slot, off, buf)
+}
+
+/// Reads `buf.len()` bytes at `off` of the running application slot (read-only; there is no way
+/// to write or erase it). Only the T-Deck's System info uses it, to read its image header.
+///
+/// # Errors
+///
+/// [`FlashFault::ReadOnly`] without OTA slots; [`FlashFault::OutOfRange`] past the slot.
+#[cfg(feature = "tdeck-ui")]
+pub(crate) fn booted_read(off: u32, buf: &mut [u8]) -> Result<(), FlashFault> {
+    read(Region::Booted, off, buf)
 }
 
 /// Runs `f` on an `OtaUpdater` over the installed flash: the only way this firmware writes

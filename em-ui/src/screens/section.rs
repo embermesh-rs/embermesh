@@ -1,5 +1,5 @@
 //! Pieces every COARSE UI section shares: the header with its "‹ Home" back target, the filter
-//! pills, and the Apps placeholder page.
+//! pills and the centred message page.
 //!
 //! A section header is the 24 px band under the status bar: a back chevron and the name of the
 //! screen it returns to (the 80 x 28 touch target [`BACK_HIT`]), the section title, optional
@@ -164,7 +164,7 @@ fn draw_header(c: &mut Canvas<'_>, h: &Header<'_>) {
     c.fill_rect(rect(0, y + hh, 320, 2), h.accent);
 }
 
-/// Paints a paragraph centred in the content area (empty states, the Apps page).
+/// Paints a paragraph centred in the content area (empty states).
 pub fn paint_message(p: &mut Paint<'_, '_>, msg: &str, color: Rgb565) {
     p.cell(
         CONTENT,
@@ -176,14 +176,6 @@ pub fn paint_message(p: &mut Paint<'_, '_>, msg: &str, color: Rgb565) {
             widgets::paragraph_center(c, Face::Body, CONTENT, msg, color);
         },
     );
-}
-
-/// What the Apps page says until the Lua runtime exists.
-pub const APPS_TEXT: &str = "Apps arrive with the Lua runtime";
-
-/// Paints the Apps page body.
-pub fn paint_apps(p: &mut Paint<'_, '_>) {
-    paint_message(p, APPS_TEXT, TEXT2);
 }
 
 #[cfg(test)]

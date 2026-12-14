@@ -8,8 +8,8 @@
 //!
 //! Gestures:
 //! - tap: `Up` within [`TAP_SLOP_PX`] of `Down`, within [`TAP_MAX_MS`], on the same target;
-//! - vertical drag on a scrollable surface (lists, Settings pages, the packet log, chat
-//!   history): the content follows the finger in whole rows, no inertia; a drag is never a tap;
+//! - vertical drag on a scrollable surface (lists, Settings pages, the packet log, the System
+//!   info page, chat history): the content follows the finger in whole rows, no inertia; a drag is never a tap;
 //! - anything else (horizontal movement, a big jump, an overlay appearing or going away under
 //!   the finger, a key event) cancels the gesture.
 //!
@@ -23,6 +23,7 @@
 
 use crate::input::{InputEvent, Key, TouchPhase};
 use crate::model::{ConvId, MsgId, UiNode};
+use crate::screens::apps::{self, Open};
 use crate::screens::chat::{COMPOSE_HIT, DRAG_ROW_H, Focus, VIEW};
 use crate::screens::editor::{Ctx, Hit};
 use crate::screens::home;
@@ -33,6 +34,7 @@ use crate::screens::radio;
 use crate::screens::section;
 use crate::screens::settings;
 use crate::screens::storage;
+use crate::screens::sysinfo;
 use crate::theme::{BACK_HIT, CONTENT, ROW_H, ROWS};
 
 use super::{Screen, Section, Ui};
@@ -77,6 +79,8 @@ pub(crate) enum Target {
     RadioAction(usize),
     /// Row `i` of the Storage screen.
     StorageRow(usize),
+    /// Row `i` of the Apps list.
+    AppRow(usize),
     /// The button of the passphrase page.
     PassButton,
     /// The back target of a section, a page or a chat.
@@ -104,6 +108,8 @@ enum Surface {
     Chat,
     Menu,
     Editor,
+    /// The open System info page.
+    App,
 }
 
 /// The overlays at the start of a gesture; any change cancels it.
@@ -236,6 +242,7 @@ impl Ui {
                     v.sel = i;
                 }
             }
+            Target::AppRow(i) => self.apps.sel = i,
             _ => {}
         }
         self.gesture = Some(Gesture {
@@ -340,6 +347,7 @@ impl Ui {
             Some(Surface::Menu) => settings::MENU_ROW_H as i32,
             Some(Surface::Packets) => radio::PACKET_ROW_H as i32,
             Some(Surface::Chat) => DRAG_ROW_H,
+            Some(Surface::App) => sysinfo::DRAG_ROW_H as i32,
             Some(Surface::Editor) => match self.edit.as_ref().and_then(|e| e.scroll_row_h()) {
                 Some(h) => h as i32,
                 None => return,
@@ -381,6 +389,11 @@ impl Ui {
                     .menu_top
                     .saturating_add_signed(-delta as isize)
                     .min(max);
+            }
+            Some(Surface::App) => {
+                if let Some(Open::SystemInfo(st)) = self.apps.open.as_mut() {
+                    st.scroll(-delta as isize);
+                }
             }
             Some(Surface::Chat) => self.drag_chat(delta, node),
             Some(Surface::Editor) => {
@@ -452,6 +465,7 @@ impl Ui {
             Target::EditHit(h) => self.editor_tap(h, node),
             Target::RadioAction(i) => self.radio_activate(i),
             Target::StorageRow(i) => self.storage_activate(i, node),
+            Target::AppRow(i) => self.open_app_row(i),
             Target::PassButton => self.pass_button(),
             Target::Back => self.go_back(),
             Target::Message(id) => {
@@ -608,6 +622,13 @@ impl Ui {
                 }
                 _ => {}
             },
+            Section::Apps if self.apps.open.is_none() => {
+                if let Some(i) = (0..self.apps.offered.len().min(crate::theme::ROWS))
+                    .find(|&i| apps::row_rect(i).contains(xi, yi))
+                {
+                    return Target::AppRow(i);
+                }
+            }
             Section::Apps => {}
         }
         Target::Inert
@@ -653,6 +674,7 @@ impl Ui {
                 None => Some(Surface::Menu),
             },
             Screen::Section(Section::Radio) => self.radio.packets.then_some(Surface::Packets),
+            Screen::Section(Section::Apps) => self.apps.open.is_some().then_some(Surface::App),
             _ => None,
         }
     }

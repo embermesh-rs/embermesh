@@ -60,7 +60,7 @@ use em_ui::model::{
     AdvertKind, Battery, BleInfo, ChannelKind, ChannelSummary, ContactKind, ContactSummary, ConvId,
     ConvKind, ConvSummary, Delivery, GpsStatus, Heard, Message, MsgId, Name, NodeEvent, NodeStatus,
     PacketInfo, PacketKind, PathInfo, RadioInfo, RadioParams, RadioState, Revisions, SendError,
-    SettingsCommand, SettingsError, SettingsLimits, SettingsOutcome, TEXT_MAX, UiNode,
+    SettingsCommand, SettingsError, SettingsLimits, SettingsOutcome, SystemInfo, TEXT_MAX, UiNode,
 };
 use em_ui::model::{
     DisplayPrefs, KeyPrefix, SetError, SettingId, SettingResult, SettingState, SettingValue,
@@ -92,6 +92,10 @@ pub const EVENTS_CAP: usize = 32;
 pub const INFLIGHT_CAP: usize = 16;
 /// The status is refreshed at most this often, ms.
 pub const STATUS_PERIOD_MS: u32 = 1000;
+/// The System info reading ([`PlatformFacts::system`]) is refreshed at most this often, ms. It
+/// costs more than the status (the platform walks its memory counters), and the app showing it
+/// is not live.
+pub const SYSTEM_PERIOD_MS: u32 = 5000;
 /// Conversations kept; past it the oldest read one (else the oldest) is forgotten.
 pub const CONVS_CAP: usize = 256;
 /// Items a UI read copies per lock before calling its closure outside the lock.
@@ -104,6 +108,25 @@ pub const DEDUP_SCAN: usize = 32;
 pub const PACKET_LOG: usize = 64;
 /// Bytes of a sender key shown in hex when no contact has it.
 const KEY_HEX: usize = 4;
+
+/// The platform's System info read (see [`PlatformFacts::system`]). A function pointer, so it
+/// can sit in the `Copy` facts; two reads are equal when they are the same function.
+#[derive(Clone, Copy)]
+pub struct SystemRead(pub fn() -> SystemInfo);
+
+impl PartialEq for SystemRead {
+    fn eq(&self, other: &Self) -> bool {
+        core::ptr::fn_addr_eq(self.0, other.0)
+    }
+}
+
+impl Eq for SystemRead {}
+
+impl core::fmt::Debug for SystemRead {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SystemRead(..)")
+    }
+}
 
 /// What the platform knows that the role does not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +143,10 @@ pub struct PlatformFacts {
     pub ble: BleInfo,
     /// The radio state; `None`: derived from the transmit gate (open: `Ok`, closed: `TxOff`).
     pub radio_state: Option<RadioState>,
+    /// Reads the platform's System info (memory, slot, reset reason). The bridge calls it on the
+    /// mesh task, outside its lock, at most every [`SYSTEM_PERIOD_MS`], and serves the last
+    /// reading as [`UiNode::system_info`]. `None`: the platform has no such app.
+    pub system: Option<SystemRead>,
 }
 
 /// A conversation: the history holds its messages, this its unread count and recency.
@@ -187,6 +214,9 @@ struct State {
     /// The last status (`unread_total` is filled when read).
     status: Option<NodeStatus>,
     last_status_ms: Option<u32>,
+    /// The last System info reading and when it was taken (ms).
+    system: Option<SystemInfo>,
+    last_system_ms: Option<u32>,
     /// The wall clock at the last exchange (contact ages are counted from it).
     rtc_now: u32,
     /// Bytes of the node name as sent in front of a channel message.
@@ -243,6 +273,8 @@ impl State {
             revs: Revisions::default(),
             status: None,
             last_status_ms: None,
+            system: None,
+            last_system_ms: None,
             rtc_now: 0,
             own_name_len: 0,
             last_ms: None,
@@ -992,6 +1024,7 @@ impl UiBridge {
             });
             self.refresh_settings(role, sys);
         }
+        self.refresh_system(now, facts);
 
         #[cfg(any(test, feature = "sd"))]
         self.sd_exchange(role, now);
@@ -1001,6 +1034,27 @@ impl UiBridge {
             .unwrap_or(false);
         if moved {
             self.changed.signal(());
+        }
+    }
+
+    /// Takes a new System info reading when the last is [`SYSTEM_PERIOD_MS`] old. The platform's
+    /// read runs outside the lock; installing it under the lock only moves the value in.
+    fn refresh_system(&self, now: u32, facts: &PlatformFacts) {
+        let Some(read) = facts.system else {
+            return;
+        };
+        let due = self
+            .with(|s| {
+                s.last_system_ms
+                    .is_none_or(|t| now.wrapping_sub(t) >= SYSTEM_PERIOD_MS)
+            })
+            .unwrap_or(false);
+        if due {
+            let info = (read.0)();
+            self.with(|s| {
+                s.system = Some(info);
+                s.last_system_ms = Some(now);
+            });
         }
     }
 
@@ -1440,6 +1494,10 @@ impl UiNode for UiHandle {
         }
     }
 
+    fn system_info(&self) -> Option<SystemInfo> {
+        self.0.with(|s| s.system.clone()).flatten()
+    }
+
     #[cfg(any(test, feature = "sd"))]
     fn storage(&self) -> em_ui::model::StorageStatus {
         self.0.sd_status()
@@ -1724,6 +1782,7 @@ mod tests {
             pin: None,
         },
         radio_state: None,
+        system: None,
     };
 
     struct T {
@@ -4171,5 +4230,69 @@ mod tests {
         ] {
             assert_eq!(settings::to_ui(&settings::to_role(&v)), v);
         }
+    }
+
+    static SYSTEM_READS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+    /// A platform read that numbers its readings (in `static_ram`).
+    fn read_system() -> SystemInfo {
+        let n = SYSTEM_READS.fetch_add(1, core::sync::atomic::Ordering::SeqCst) + 1;
+        SystemInfo {
+            static_ram: Some(n),
+            ..SystemInfo::default()
+        }
+    }
+
+    #[test]
+    fn system_info_is_read_every_five_seconds_not_every_second() {
+        let mut t = T::new();
+        // A platform with no System info: the node offers none.
+        assert_eq!(t.ui.system_info(), None);
+        let facts = PlatformFacts {
+            system: Some(SystemRead(read_system)),
+            ..FACTS
+        };
+        let first = SYSTEM_READS.load(core::sync::atomic::Ordering::SeqCst);
+        let step = |t: &mut T| {
+            t.t += STATUS_PERIOD_MS;
+            t.rig.clock.set(t.t);
+            let mut sys = t.rig.sys();
+            t.bridge.exchange(&mut t.role, &mut sys, &facts);
+        };
+        step(&mut t);
+        let one = t.ui.system_info().expect("read at the first exchange");
+        assert_eq!(one.static_ram, Some(first + 1));
+        // The status moves each second; the reading does not.
+        for _ in 0..(SYSTEM_PERIOD_MS / STATUS_PERIOD_MS - 1) {
+            step(&mut t);
+            assert_eq!(t.ui.system_info().as_ref(), Some(&one));
+        }
+        assert_eq!(
+            SYSTEM_READS.load(core::sync::atomic::Ordering::SeqCst),
+            first + 1
+        );
+        // A period after the first reading there is a new one, and then it waits again.
+        step(&mut t);
+        assert_eq!(
+            t.ui.system_info().and_then(|i| i.static_ram),
+            Some(first + 2)
+        );
+        step(&mut t);
+        assert_eq!(
+            SYSTEM_READS.load(core::sync::atomic::Ordering::SeqCst),
+            first + 2
+        );
+    }
+
+    #[test]
+    fn a_platform_without_system_info_offers_none() {
+        let mut t = T::new();
+        for _ in 0..6 {
+            t.t += STATUS_PERIOD_MS;
+            t.rig.clock.set(t.t);
+            let mut sys = t.rig.sys();
+            t.bridge.exchange(&mut t.role, &mut sys, &FACTS);
+        }
+        assert_eq!(t.ui.system_info(), None);
     }
 }

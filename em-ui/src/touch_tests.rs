@@ -711,7 +711,7 @@ fn touches_on_inert_areas_dirty_nothing_and_schedule_nothing() {
         tap(&mut ui, &mut n, x, y, T0 + i as u32 * 1000);
         assert!(ui.take_dirty().is_empty(), "{x},{y}");
     }
-    // A section title, Apps' placeholder and the chat header.
+    // A section title, the Apps page below its rows and the chat header.
     key(&mut ui, &mut n, b'c', T0 + 9_000);
     let _ = ui.take_dirty();
     tap(&mut ui, &mut n, 120, 30, T0 + 10_000);

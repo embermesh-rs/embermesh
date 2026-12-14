@@ -147,6 +147,14 @@ ESP32-S3 images (20, built last):
 The T-Deck's display shares the SPI bus with the radio; the radio has priority. Its companion
 image runs the role on the PSRAM.
 
+The T-Deck's Apps tile lists the apps the node offers; the first is System info: the firmware
+version and build, the running slot with the image size against the slot size, the static RAM,
+the internal and PSRAM heaps (used of size, with a bar), the least free space the main stack has
+had since boot, the last reset reason, the uptime and the card. The page is not live: it reads
+the node when it opens and about every 5 s while it is open. The stack figure covers the main
+stack, which the main executor's tasks share; the BLE controller's threads and the radio's
+interrupt executor are not measured.
+
 A GPS module fitted to the T-Deck (an NMEA module on UART1: GPIO43 to the module's RX, GPIO44
 from its TX, as upstream MeshCore wires it) works like the GPS of the T1 and the T-Echo: the same
 `gps` commands, prefs and duty cycle, the GPS clock, the position in telemetry for a requester

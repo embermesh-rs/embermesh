@@ -224,7 +224,11 @@ pub fn tile_summary(ui: &Ui, s: Section) -> (HString<24>, Rgb565) {
             ),
             TEXT2,
         ),
-        Section::Apps => (fmt!(24, "No apps yet"), DIM),
+        Section::Apps => match ui.apps.offered.len() {
+            0 => (fmt!(24, "No apps"), DIM),
+            1 => (fmt!(24, "1 app"), TEXT2),
+            n => (fmt!(24, "{n} apps"), TEXT2),
+        },
         Section::Radio => radio_summary(st),
         Section::Storage => storage_summary(&ui.storage),
         Section::Settings => (fmt!(24, "{}", st.name), TEXT2),

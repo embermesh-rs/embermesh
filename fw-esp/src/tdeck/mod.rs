@@ -22,6 +22,7 @@ pub mod input;
 pub mod sd_console;
 pub mod sd_task;
 pub mod st7789;
+pub mod sysinfo;
 pub mod touch;
 pub mod ui_task;
 
