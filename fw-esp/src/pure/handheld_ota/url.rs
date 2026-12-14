@@ -250,11 +250,38 @@ pub const fn public_v4(a: [u8; 4]) -> bool {
         && !matches!(a, [100, b, ..] if b & 0xC0 == 64)
 }
 
-/// Whether the saved URL `url` counts as public: its host is a name, or a public IPv4
-/// address. A fetch from a public URL may not reach a local address at any hop
-/// ([`may_connect`]); one from a local address may stay on the local network.
+/// Whether the saved URL `url` counts as public: its host is a public IPv4 address, or a name
+/// that does not look local ([`local_name`]). A fetch from a public URL may not reach a local
+/// address at any hop ([`may_connect`]); one from a local address or a local-looking name may
+/// stay on the local network.
 pub fn public_origin(url: &OtaUrl<'_>) -> bool {
-    ipv4_literal(url.host).is_none_or(public_v4)
+    match ipv4_literal(url.host) {
+        Some(a) => public_v4(a),
+        None => !local_name(url.host),
+    }
+}
+
+/// Whether the host name `host` looks like a name on the local network: a single label (no
+/// dot, such as `nas`), or a name in `.local` (mDNS), `.lan` or `.home.arpa` (or `home.arpa`
+/// itself). Case-insensitive; a trailing dot is ignored. Only the saved URL's host is judged
+/// this way: a redirect's host is checked by the address it resolves to ([`may_connect`]).
+pub fn local_name(host: &str) -> bool {
+    let h = host.strip_suffix('.').unwrap_or(host);
+    if h.is_empty() {
+        return false;
+    }
+    if !h.contains('.') {
+        return true;
+    }
+    let ends_in = |zone: &str| {
+        h.len() > zone.len() + 1
+            && h.as_bytes()[h.len() - zone.len() - 1] == b'.'
+            && h[h.len() - zone.len()..].eq_ignore_ascii_case(zone)
+    };
+    ends_in("local")
+        || ends_in("lan")
+        || ends_in("home.arpa")
+        || h.eq_ignore_ascii_case("home.arpa")
 }
 
 /// Whether a fetch whose saved URL is public ([`public_origin`]) may connect to `addr`, the
@@ -354,10 +381,15 @@ mod tests {
 
     #[test]
     fn a_public_url_never_reaches_a_local_address() {
-        // A name or a public address: public.
+        // A name that does not look local, or a public address: public.
         assert!(public_origin(&ok("https://github.com/x")));
         assert!(public_origin(&ok("http://8.8.8.8/x")));
-        assert!(public_origin(&ok("http://nas.local/x")));
+        assert!(public_origin(&ok("http://evil.local.example.com/x")));
+        // A local-looking name: local, like a local address.
+        assert!(!public_origin(&ok("http://nas.local/x")));
+        assert!(!public_origin(&ok("http://NAS.Lan:8480/x")));
+        assert!(!public_origin(&ok("https://fw.home.arpa/x")));
+        assert!(!public_origin(&ok("http://nas/x")));
         // A local address: local, and may go on to any address (the bench's LAN server).
         assert!(!public_origin(&ok("http://10.0.20.191:8480/x")));
         assert!(!public_origin(&ok("http://127.0.0.1/x")));
@@ -378,6 +410,65 @@ mod tests {
         ] {
             assert!(!may_connect(true, a), "{a:?}");
         }
+    }
+
+    #[test]
+    fn local_looking_names() {
+        for h in [
+            "nas.local",
+            "a.b.local",
+            "NAS.LOCAL",
+            "Nas.LoCaL",
+            "nas.local.",
+            "router.lan",
+            "router.LAN.",
+            "fw.home.arpa",
+            "fw.Home.Arpa.",
+            "home.arpa",
+            "HOME.ARPA.",
+            // A single label, with no dot.
+            "nas",
+            "local",
+            "lan",
+            "LOCALHOST",
+            "nas.",
+        ] {
+            assert!(local_name(h), "{h}");
+        }
+        for h in [
+            "evil.local.example.com",
+            "local.example.com",
+            "nas.locals",
+            "nas.notlocal",
+            "nas.xlan",
+            "nas.lan.com",
+            "fw.myhome.arpa",
+            "fw.home.arpa.example.com",
+            "example.com",
+            "example.com.",
+            ".local",
+            ".",
+            "",
+        ] {
+            assert!(!local_name(h), "{h}");
+        }
+    }
+
+    #[test]
+    fn a_local_looking_url_stays_local_after_redirects_only_by_address() {
+        // The saved URL's name makes the fetch local: it may reach a LAN address.
+        let local = public_origin(&ok("http://nas.local/fw.ota"));
+        assert!(may_connect(local, [192, 168, 1, 20]));
+        // A public origin that redirects to a local-looking name is still judged by the
+        // address the name resolves to.
+        let public = public_origin(&ok("https://example.com/fw.ota"));
+        let hop = resolve("https://example.com/fw.ota", "https://nas.local/fw.ota");
+        assert!(hop.is_ok());
+        assert!(!may_connect(public, [192, 168, 1, 20]));
+        assert!(may_connect(public, [140, 82, 112, 3]));
+        // A public name that resolves to a private address stays refused.
+        let public = public_origin(&ok("http://evil.local.example.com/fw.ota"));
+        assert!(!may_connect(public, [10, 0, 0, 5]));
     }
 
     #[test]

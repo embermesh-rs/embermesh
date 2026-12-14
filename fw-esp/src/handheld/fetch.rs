@@ -358,12 +358,20 @@ impl rand_core::TryRng for SharedTlsRng {
         Ok(u64::from_le_bytes(b))
     }
 
+    /// Takes the source out of [`TLS_RNG`], fills `dst` with the lock released, and puts it
+    /// back. The lock is a critical section (interrupts off, the other core held off), and a
+    /// fill can take over a millisecond (it waits out the battery reading's loan of the ADC and
+    /// runs SHA-512), so the fill must not run under it. Only the fetch task on the network
+    /// thread draws from it, one fill at a time.
     fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
-        TLS_RNG.lock(|r| match r.borrow_mut().as_mut() {
-            Some(rng) => rand_core::TryRng::try_fill_bytes(rng, dst),
-            // Never reached: the handle goes to MbedTLS only once the source is in place.
-            None => panic!("TLS random source used before it was made"),
-        })
+        // Never `None`: the handle goes to MbedTLS only once the source is in place, and the
+        // only user (the fetch task) puts it back before it draws again.
+        let mut rng = TLS_RNG
+            .lock(|r| r.borrow_mut().take())
+            .expect("TLS random source made before MbedTLS draws, and put back after each fill");
+        let r = rand_core::TryRng::try_fill_bytes(&mut rng, dst);
+        TLS_RNG.lock(|c| *c.borrow_mut() = Some(rng));
+        r
     }
 }
 

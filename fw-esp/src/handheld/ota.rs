@@ -244,12 +244,12 @@ pub struct UrlFacts {
 ///
 /// The reason.
 pub fn begin(src: Source, raw: &[u8; HEADER_LEN], content_len: u32) -> Result<Upload, Reason> {
-    let (h, trust) = ota::classify_header(raw, content_len).map_err(reason_of)?;
+    let (h, trust) = classify(raw, content_len)?;
     let info = info_of(&h, trust);
     // Read before the lock: it reads `otadata`.
-    let possible = ota::update_possible().map_err(reason_of);
+    let possible = possible();
     let id = with(|m| m.begin(src, info, possible))?;
-    let session = match OtaSession::begin(h.image_len) {
+    let session = match open_session(h.image_len) {
         Ok(s) => s,
         Err(e) => {
             let r = reason_of(e);
@@ -272,6 +272,31 @@ pub fn begin(src: Source, raw: &[u8; HEADER_LEN], content_len: u32) -> Result<Up
         fail: Reason::Network,
         hash_fail: Reason::Hash,
     })
+}
+
+// Stack depth: `begin` runs on the network thread (the URL fetch and the web upload), whose
+// stack is small. Reading `otadata` (`update_possible`, `OtaSession::begin`) puts the 3 KiB
+// partition-table buffer on the stack, and the signature check (`classify_header`) needs about
+// 8 KiB of its own below its caller. Inlined into `begin`, the buffer stayed in `begin`'s frame
+// while the signature check ran under it. These three are kept out of line so each runs, and
+// returns, on its own: the deepest of them sets the depth, not their sum.
+
+/// [`ota::classify_header`] in a frame of its own (see above).
+#[inline(never)]
+fn classify(raw: &[u8; HEADER_LEN], content_len: u32) -> Result<(OtaHeader, Trust), Reason> {
+    ota::classify_header(raw, content_len).map_err(reason_of)
+}
+
+/// [`ota::update_possible`] in a frame of its own (see above).
+#[inline(never)]
+fn possible() -> Result<(), Reason> {
+    ota::update_possible().map_err(reason_of)
+}
+
+/// [`OtaSession::begin`] in a frame of its own (see above).
+#[inline(never)]
+fn open_session(image_len: u32) -> Result<OtaSession, OtaError> {
+    OtaSession::begin(image_len)
 }
 
 /// One session's image going into the inactive slot (see [`begin`]). Dropping it before

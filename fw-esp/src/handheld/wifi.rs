@@ -183,9 +183,24 @@ struct Handover {
 static HANDOVER: Mutex<CriticalSectionRawMutex, RefCell<Option<Handover>>> =
     Mutex::new(RefCell::new(None));
 
-/// The network thread's stack (esp-rtos allocates it from internal memory): the station loop
-/// and the stack's runner need little; a later TLS handshake peaks at about 10 KiB.
-const NET_STACK: usize = 16 * 1024;
+/// The network thread's stack (esp-rtos allocates it from internal memory). Two things share
+/// it:
+///
+/// - The thread's own path. Its deepest is the URL fetch starting an install: the manager
+///   task's poll (about 4.8 KiB), the fetch leg (about 2.1 KiB), then `ota::begin` and the
+///   package's signature check (Ed25519, about 8 KiB). Measured on the device at up to
+///   14.1 KiB (over `https`; 13.3 KiB over `http`), the web upload's begin at about 11 KiB.
+///   `ota::begin` keeps the 3 KiB partition-table buffer of reading `otadata` out of the
+///   signature check's path; with it in that path the thread needed about 16.4 KiB.
+/// - Whatever interrupts it. The radio's interrupt executor (software interrupt, priority 2)
+///   polls its tasks on the stack it interrupts: the radio task (0.6 KiB poll frame plus its
+///   SPI driver) and the GPS UART task (1 KiB plus the UART driver), on top of the interrupt's
+///   own frame, and a higher-priority interrupt can nest on that.
+///
+/// 20 KiB leaves about 6 KiB over the measured depth for the second. Each KiB more comes out
+/// of the internal heap, whose low point during an `https` download must stay at or above
+/// 40 KiB (about 43 KiB with 20 KiB here; 24 KiB left 39.8 KiB).
+const NET_STACK: usize = 20 * 1024;
 /// The stack guard offset esp-rtos builds with (as in `net`).
 const GUARD_OFFSET: usize = match option_env!("ESP_HAL_CONFIG_STACK_GUARD_OFFSET") {
     Some(v) => match net_limits::parse_usize(v) {
