@@ -454,11 +454,20 @@ from it:
 - **Firmware updates.** The T-Deck takes updates only through its own "Firmware update" app:
   the user turns on Web upload, which joins the saved WiFi and shows the upload page's address
   with a one-window code (`http://<address>/u#K7QM-2XPA`: eight letters and digits, easy to
-  type, and a QR code of the address on request) on the screen; after five wrong codes the
-  window closes as if turned off on the device, and the next window has a new code. A browser
-  on the same network uploads the `.ota` file, and the image is installed only after the user
-  decides on the device (a signed, newer image: Restart now or Later; anything else: typing the
-  first four characters of its SHA-256 within two minutes). Bluetooth updates are refused while the Bluetooth PIN is the default
+  type, and a QR code of the address on request) on the screen. Five wrong codes from one
+  address shut that address out for the rest of the window; twenty from all addresses together
+  close the window as if turned off on the device (an upload already running with the right
+  code finishes first), and the device and the page then say that someone on the network may
+  be trying codes. The next window has a new code. A browser on the same network uploads the
+  `.ota` file, and the image is installed only after the user decides on the device (a signed,
+  newer image: Restart now or Later; anything else: typing the first four characters of its
+  SHA-256 within two minutes). The decision lights the screen if it was dark, and a decision
+  with the two-minute limit keeps it lit until it is answered. The code is valid only while
+  that window is open, but it is part of the address the user opens: the page removes it from
+  the address bar and the history at once, though a browser may still keep it (in its history,
+  a synced tab, or the address typed), so treat it like the screen itself and close the window
+  on the device when done. A page left open stops checking after a few unanswered requests or
+  any refusal, and asks for the code again rather than sending an old one into a later window. Bluetooth updates are refused while the Bluetooth PIN is the default
   one. `start ota` answers `Err: no OTA in this build - flash over USB`, as before the T-Deck
   had WiFi: there is no reboot into the OTA hotspot. The WiFi name and password typed in the
   app's settings are saved as ZephCore's `wifi.ssid` and `wifi.pwd` in `prefs.json` (a

@@ -314,7 +314,8 @@ impl WebWindow {
 /// Why the web-upload window closed by itself, when the user should know.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WebClosed {
-    /// Too many requests came with a wrong code: someone may be guessing it.
+    /// Too many requests came with a wrong code, from the network as a whole (one address
+    /// alone is only refused, and never closes the window): someone may be guessing it.
     WrongCodes,
 }
 
@@ -322,7 +323,9 @@ impl WebClosed {
     /// The words for the page and a toast.
     pub const fn text(self) -> &'static str {
         match self {
-            WebClosed::WrongCodes => "Web upload closed: too many wrong codes.",
+            WebClosed::WrongCodes => {
+                "Web upload closed: too many wrong codes. Someone on this network may be trying codes."
+            }
         }
     }
 
@@ -799,8 +802,10 @@ mod tests {
         assert_eq!(w("").code(), "");
         assert_eq!(
             WebClosed::WrongCodes.text(),
-            "Web upload closed: too many wrong codes."
+            "Web upload closed: too many wrong codes. Someone on this network may be trying codes."
         );
+        // The toast has one line: the hint is in the page's text under it.
+        assert_eq!(WebClosed::WrongCodes.short(), "Too many wrong codes.");
     }
 
     #[test]

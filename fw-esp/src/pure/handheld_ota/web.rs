@@ -16,8 +16,10 @@
 //! Every route but the page passes [`super::gate::check_request`] first, and is refused with
 //! 403 while the upload window is closed. The 403's text tells the page which it was: another
 //! host or origin ([`FORBIDDEN`]), a wrong or missing code ([`WRONG_CODE`]), or a closed window
-//! ([`CLOSED`], [`LOCKED_OUT`]). Wrong codes are counted ([`Lockout`]): the window closes after
-//! [`MAX_WRONG_CODES`]. A known path with another method is 405, so a browser's CORS preflight
+//! ([`CLOSED`], [`NETWORK_LOCKED_OUT`]), or an address refused after too many wrong codes
+//! ([`LOCKED_OUT`]). Wrong codes are counted per client address and in all ([`Lockout`]): an
+//! address is refused after [`MAX_WRONG_CODES`], and the window closes after
+//! [`MAX_TOTAL_WRONG_CODES`] from all addresses together. A known path with another method is 405, so a browser's CORS preflight
 //! (`OPTIONS`) is refused, and no response carries an `Access-Control-Allow-*` header. Unknown
 //! paths are 404. Neither counts as a wrong code, nor does loading the page. No reply echoes
 //! anything a client sent: every body is a fixed text or JSON written from typed values.
@@ -146,53 +148,163 @@ pub const WRONG_CODE: Route = reject(403, "Wrong code");
 /// The answer to a request while the window is closed. The page shows the window as closed
 /// when it reads this text.
 pub const CLOSED: Route = reject(403, "Upload window closed");
-/// The answer to the wrong code that closed the window ([`Lockout`]).
-pub const LOCKED_OUT: Route = reject(403, "Upload window closed: too many wrong codes");
+/// The answer to every gated request from an address that sent [`MAX_WRONG_CODES`] wrong
+/// codes in this window ([`Lockout`]). The window stays open for every other address; the
+/// page asks for a new window's code.
+pub const LOCKED_OUT: Route = reject(403, "Locked out: too many wrong codes from this address");
+/// The answer once the window has seen [`MAX_TOTAL_WRONG_CODES`] wrong codes from all
+/// addresses together ([`Lockout`]): it closes (after an upload already running ends). The
+/// page says someone on the network may be trying codes.
+pub const NETWORK_LOCKED_OUT: Route = reject(
+    403,
+    "Upload window closed: too many wrong codes on this network",
+);
 
-/// Wrong or missing codes per window before it closes. With 40-bit codes, five guesses in a
-/// window give an attacker about one chance in 2^37.7 per window, and every window needs the
-/// user to open it on the device.
+/// Wrong or missing codes from one address per window before that address is refused. With
+/// 40-bit codes, even [`MAX_TOTAL_WRONG_CODES`] guesses in a window give an attacker about one
+/// chance in 2^35.7 per window, and every window needs the user to open it on the device.
 pub const MAX_WRONG_CODES: u8 = 5;
+/// Wrong or missing codes per window, from all addresses together, before the window closes.
+pub const MAX_TOTAL_WRONG_CODES: u8 = 20;
+/// Addresses whose wrong codes are counted one by one. A wrong code from a further address
+/// counts against [`MAX_TOTAL_WRONG_CODES`] only.
+pub const LOCKOUT_SLOTS: usize = 8;
 
-/// The wrong codes of one window: [`Lockout::count`] sees every routed request, and closes the
-/// window at the [`MAX_WRONG_CODES`]th [`WRONG_CODE`]. Only requests that went through the gate
-/// with the right host and origin and the wrong code (or none) count: the page itself, 404s and
-/// 405s never do.
+/// One address's wrong codes in a window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Slot {
+    ip: [u8; 4],
+    wrong: u8,
+}
+
+/// Where an address stands in a window ([`Lockout::standing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// Its requests are checked against the code.
+    Open,
+    /// It sent [`MAX_WRONG_CODES`] wrong codes: refused with [`LOCKED_OUT`].
+    AddressOut,
+    /// The window reached [`MAX_TOTAL_WRONG_CODES`]: everyone is refused with
+    /// [`NETWORK_LOCKED_OUT`].
+    WindowOut,
+}
+
+/// The wrong codes of one window, per client address and in all (a fixed table, no heap).
+///
+/// Only requests that went through the gate with the right host and origin and the wrong code
+/// (or none) count: the page itself, 404s and 405s never do, and neither does a request from
+/// an address that is already refused (it is not checked against the code, so it is no guess).
+/// Each of the first [`LOCKOUT_SLOTS`] addresses with a wrong code gets a slot; its
+/// [`MAX_WRONG_CODES`]th wrong code refuses that address for the rest of the window. Further
+/// addresses count against the window's total only. The [`MAX_TOTAL_WRONG_CODES`]th wrong code
+/// closes the window for everyone, so one address alone can never close it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Lockout {
-    wrong: u8,
+    slots: [Slot; LOCKOUT_SLOTS],
+    used: u8,
+    total: u8,
 }
 
 impl Lockout {
     /// A window with no wrong codes yet.
     pub const fn new() -> Self {
-        Self { wrong: 0 }
+        Self {
+            slots: [Slot {
+                ip: [0; 4],
+                wrong: 0,
+            }; LOCKOUT_SLOTS],
+            used: 0,
+            total: 0,
+        }
     }
 
-    /// Wrong codes so far.
+    /// Wrong codes so far, from all addresses.
     pub const fn wrong(&self) -> u8 {
-        self.wrong
+        self.total
     }
 
-    /// The window has seen [`MAX_WRONG_CODES`] wrong codes: route nothing more against its
-    /// code (route with an empty one, which answers [`CLOSED`]).
+    /// Wrong codes so far from `ip` (0 when it has no slot).
+    pub fn wrong_from(&self, ip: [u8; 4]) -> u8 {
+        self.slot(ip).map_or(0, |s| s.wrong)
+    }
+
+    /// The window has seen [`MAX_TOTAL_WRONG_CODES`] wrong codes: route nothing more against
+    /// its code.
     pub const fn tripped(&self) -> bool {
-        self.wrong >= MAX_WRONG_CODES
+        self.total >= MAX_TOTAL_WRONG_CODES
     }
 
-    /// Counts the routed request `r`: the answer to send, and whether the window must close
-    /// now ([`LOCKED_OUT`] on the wrong code that reaches the limit).
-    pub fn count(&mut self, r: Route) -> (Route, bool) {
+    /// Where `ip` stands.
+    pub fn standing(&self, ip: [u8; 4]) -> Standing {
+        if self.tripped() {
+            Standing::WindowOut
+        } else if self.wrong_from(ip) >= MAX_WRONG_CODES {
+            Standing::AddressOut
+        } else {
+            Standing::Open
+        }
+    }
+
+    fn slot(&self, ip: [u8; 4]) -> Option<&Slot> {
+        self.slots[..usize::from(self.used)]
+            .iter()
+            .find(|s| s.ip == ip)
+    }
+
+    /// Routes a request from `ip` with `f` (given the window's `code`, or an empty one when
+    /// the request must not be checked against it) and counts a wrong code: the answer to
+    /// send, and whether the window must close now (on the wrong code that reaches
+    /// [`MAX_TOTAL_WRONG_CODES`]; once per window).
+    pub fn route(
+        &mut self,
+        ip: [u8; 4],
+        code: &[u8],
+        f: impl FnOnce(&[u8]) -> Route,
+    ) -> (Route, bool) {
+        match self.standing(ip) {
+            Standing::WindowOut => return (out_as(f(b""), NETWORK_LOCKED_OUT), false),
+            Standing::AddressOut => return (out_as(f(b""), LOCKED_OUT), false),
+            Standing::Open => {}
+        }
+        let r = f(code);
         if r != WRONG_CODE {
             return (r, false);
         }
-        self.wrong = self.wrong.saturating_add(1);
+        self.total = self.total.saturating_add(1);
+        let from_ip = self.count_from(ip);
         if self.tripped() {
-            (LOCKED_OUT, true)
+            (NETWORK_LOCKED_OUT, true)
+        } else if from_ip >= MAX_WRONG_CODES {
+            (LOCKED_OUT, false)
         } else {
-            (r, false)
+            (WRONG_CODE, false)
         }
     }
+
+    /// Counts a wrong code from `ip` in its slot (taking a free one); its count, or 0 when the
+    /// table is full and `ip` has no slot.
+    fn count_from(&mut self, ip: [u8; 4]) -> u8 {
+        let used = usize::from(self.used);
+        let i = match self.slots[..used].iter().position(|s| s.ip == ip) {
+            Some(i) => i,
+            None if used < LOCKOUT_SLOTS => {
+                self.slots[used] = Slot { ip, wrong: 0 };
+                self.used += 1;
+                used
+            }
+            None => return 0,
+        };
+        let s = &mut self.slots[i];
+        s.wrong = s.wrong.saturating_add(1);
+        s.wrong
+    }
+}
+
+/// A refused address's answer: `closed` where the route would have been [`CLOSED`] (a gated
+/// route checked with no code), the route itself otherwise (the page, 404, 405, 501, and a
+/// refused host or origin).
+fn out_as(r: Route, closed: Route) -> Route {
+    if r == CLOSED { closed } else { r }
 }
 
 /// The request target without its query string.
@@ -313,7 +425,7 @@ pub const STAGED: &str = "staged; decide on the device";
 /// requests back to the device; no framing. The page uses no images (its logo is inline SVG).
 /// A test recomputes the hash from the page, so the two cannot drift apart.
 pub const PAGE_CSP: &str = "default-src 'none'; \
-    script-src 'sha256-Xowb8exUIk8sfAb2ADjuhvwEtdbSu5Tbol4L9zvxNDU='; \
+    script-src 'sha256-6bKD3MW2Zd4TEY53weUmDsk3Japo+ucGFj5WaJSL0Mc='; \
     style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'";
 
 #[cfg(test)]
@@ -536,33 +648,64 @@ mod tests {
             // A closed window (no code) refuses even the right headers, and says so.
             assert_eq!(route_of(&req(m, p, &good(more)), b""), CLOSED, "{m} {p}");
         }
-        for r in [FORBIDDEN, WRONG_CODE, CLOSED, LOCKED_OUT] {
+        for r in [
+            FORBIDDEN,
+            WRONG_CODE,
+            CLOSED,
+            LOCKED_OUT,
+            NETWORK_LOCKED_OUT,
+        ] {
             assert_eq!(status(r), 403);
         }
     }
 
-    /// The route of each request in turn, through one window's lockout; whether it closed.
-    fn through(lock: &mut Lockout, reqs: &[String]) -> (std::vec::Vec<Route>, bool) {
+    const HOST_A: [u8; 4] = [192, 168, 1, 20];
+
+    /// The route of each request from `ip` in turn, through one window's lockout; whether it
+    /// closed.
+    fn through_from(
+        lock: &mut Lockout,
+        ip: [u8; 4],
+        reqs: &[String],
+    ) -> (std::vec::Vec<Route>, bool) {
         let mut closed = false;
         let mut out = std::vec::Vec::new();
         for raw in reqs {
-            let token: &[u8] = if lock.tripped() { b"" } else { TOKEN };
-            let (r, close) = lock.count(route_of(raw, token));
+            let (r, close) = lock.route(ip, TOKEN, |code| route_of(raw, code));
             closed |= close;
             out.push(r);
         }
         (out, closed)
     }
 
-    #[test]
-    fn the_fifth_wrong_code_closes_the_window() {
-        let wrong = req(
+    fn through(lock: &mut Lockout, reqs: &[String]) -> (std::vec::Vec<Route>, bool) {
+        through_from(lock, HOST_A, reqs)
+    }
+
+    fn wrong_req() -> String {
+        req(
             "GET",
             "/api/info",
             &with(&[], "X-EM-Token", Some("0000-0000")),
-        );
+        )
+    }
+
+    fn right_req() -> String {
+        req("GET", "/api/info", &good(&[]))
+    }
+
+    /// `n` wrong codes from `ip`; the last answer and whether the window closed.
+    fn wrongs(lock: &mut Lockout, ip: [u8; 4], n: usize) -> (Route, bool) {
+        let w = wrong_req();
+        let (r, closed) = through_from(lock, ip, &std::vec![w; n]);
+        (*r.last().expect("one"), closed)
+    }
+
+    #[test]
+    fn the_fifth_wrong_code_refuses_the_address_only() {
+        let wrong = wrong_req();
         let none = req("GET", "/api/status", &with(&[], "X-EM-Token", None));
-        let right = req("GET", "/api/info", &good(&[]));
+        let right = right_req();
         let mut lock = Lockout::new();
         // Four wrong (a missing code counts too), and the right one still works.
         let (r, closed) = through(
@@ -570,18 +713,114 @@ mod tests {
             &[wrong.clone(), none.clone(), wrong.clone(), none.clone()],
         );
         assert_eq!(r, [WRONG_CODE; 4]);
-        assert!(!closed && lock.wrong() == 4);
+        assert!(!closed && lock.wrong() == 4 && lock.wrong_from(HOST_A) == 4);
         assert_eq!(through(&mut lock, &[right.clone()]).0, [Route::Info]);
-        // The fifth closes it, and the right code no longer does anything.
+        // The fifth refuses this address, and the right code from it no longer does anything;
+        // its further requests are no guesses and are not counted.
         let (r, closed) = through(&mut lock, &[wrong.clone()]);
-        assert_eq!((r.as_slice(), closed), (&[LOCKED_OUT][..], true));
-        let (r, closed) = through(&mut lock, &[right, wrong]);
-        assert_eq!(r, [CLOSED, CLOSED]);
-        assert!(!closed, "closes once");
-        assert!(lock.tripped());
+        assert_eq!((r.as_slice(), closed), (&[LOCKED_OUT][..], false));
+        assert_eq!(lock.standing(HOST_A), Standing::AddressOut);
+        let (r, closed) = through(&mut lock, &[right.clone(), wrong.clone(), none]);
+        assert_eq!(r, [LOCKED_OUT; 3]);
+        assert!(!closed && lock.wrong() == 5 && !lock.tripped());
+        // The page still loads for it (it then asks for a new window's code).
+        assert_eq!(
+            through(&mut lock, &[req("GET", "/u", &[])]).0,
+            [Route::Page]
+        );
+        // Another address is not touched.
+        let b = [192, 168, 1, 21];
+        assert_eq!(lock.standing(b), Standing::Open);
+        assert_eq!(through_from(&mut lock, b, &[right]).0, [Route::Info]);
         // A new window starts from nothing.
         assert_eq!(Lockout::new().wrong(), 0);
+        assert_eq!(Lockout::new().standing(HOST_A), Standing::Open);
         assert_eq!(MAX_WRONG_CODES, 5);
+        assert_eq!(MAX_TOTAL_WRONG_CODES, 20);
+    }
+
+    #[test]
+    fn one_address_can_never_close_the_window() {
+        let mut lock = Lockout::new();
+        let (r, closed) = wrongs(&mut lock, HOST_A, 1000);
+        assert_eq!((r, closed), (LOCKED_OUT, false));
+        assert_eq!(lock.wrong(), MAX_WRONG_CODES);
+        assert!(!lock.tripped());
+    }
+
+    #[test]
+    fn twenty_wrong_codes_from_four_addresses_close_the_window() {
+        let mut lock = Lockout::new();
+        for i in 0..3u8 {
+            let (r, closed) = wrongs(&mut lock, [10, 0, 0, i], 5);
+            assert_eq!((r, closed), (LOCKED_OUT, false), "address {i}");
+        }
+        let d = [10, 0, 0, 3];
+        assert_eq!(wrongs(&mut lock, d, 4), (WRONG_CODE, false));
+        assert_eq!(lock.wrong(), 19);
+        // The twentieth closes the window, once.
+        assert_eq!(wrongs(&mut lock, d, 1), (NETWORK_LOCKED_OUT, true));
+        assert!(lock.tripped());
+        // Everyone is refused from now on, the right code included, and nothing closes again.
+        for ip in [d, [10, 0, 0, 0], [10, 0, 0, 99]] {
+            assert_eq!(lock.standing(ip), Standing::WindowOut);
+            let (r, closed) = through_from(&mut lock, ip, &[right_req(), wrong_req()]);
+            assert_eq!(r, [NETWORK_LOCKED_OUT; 2]);
+            assert!(!closed);
+        }
+        assert_eq!(lock.wrong(), MAX_TOTAL_WRONG_CODES);
+        // The page and strays answer as ever.
+        let (r, _) = through_from(
+            &mut lock,
+            d,
+            &[req("GET", "/u", &[]), req("GET", "/x", &[])],
+        );
+        assert_eq!(status(r[0]), 200);
+        assert_eq!(status(r[1]), 404);
+        // Once the window is closed (no code), the answer still says why.
+        let (r, closed) = lock.route(d, b"", |c| route_of(&right_req(), c));
+        assert_eq!((r, closed), (NETWORK_LOCKED_OUT, false));
+    }
+
+    #[test]
+    fn a_full_table_counts_new_addresses_against_the_total_only() {
+        let mut lock = Lockout::new();
+        // Every slot taken by one wrong code each.
+        for i in 0..LOCKOUT_SLOTS as u8 {
+            assert_eq!(wrongs(&mut lock, [10, 1, 0, i], 1), (WRONG_CODE, false));
+        }
+        let extra = [10, 1, 1, 1];
+        // An address with no slot is never refused on its own...
+        assert_eq!(wrongs(&mut lock, extra, 6), (WRONG_CODE, false));
+        assert_eq!(lock.wrong_from(extra), 0);
+        assert_eq!(lock.standing(extra), Standing::Open);
+        assert_eq!(lock.wrong(), LOCKOUT_SLOTS as u8 + 6);
+        // ...and the slotted ones keep their own counts.
+        assert_eq!(wrongs(&mut lock, [10, 1, 0, 0], 4), (LOCKED_OUT, false));
+        assert_eq!(lock.wrong(), 18);
+        // The total still closes the window, whoever sends the last two.
+        assert_eq!(wrongs(&mut lock, [10, 1, 1, 2], 1), (WRONG_CODE, false));
+        assert_eq!(wrongs(&mut lock, extra, 1), (NETWORK_LOCKED_OUT, true));
+        assert!(lock.tripped());
+    }
+
+    #[test]
+    fn refused_addresses_are_checked_with_no_code() {
+        let mut lock = Lockout::new();
+        let _ = wrongs(&mut lock, HOST_A, 5);
+        let mut seen = None;
+        let (r, _) = lock.route(HOST_A, TOKEN, |c| {
+            seen = Some(c.len());
+            route_of(&right_req(), c)
+        });
+        assert_eq!((r, seen), (LOCKED_OUT, Some(0)));
+        // Another host or origin is still told so.
+        let evil = req(
+            "GET",
+            "/api/info",
+            &[("Host", "evil.example"), ("X-EM-Token", "K7QM-2XPA")],
+        );
+        assert_eq!(through(&mut lock, &[evil]).0, [FORBIDDEN]);
     }
 
     #[test]
@@ -606,14 +845,10 @@ mod tests {
         assert!(!closed && lock.wrong() == 0, "{r:?}");
         assert!(!r.contains(&WRONG_CODE));
         // A right code in between never resets the count either.
-        let ok = req("GET", "/api/info", &good(&[]));
-        let bad = req(
-            "GET",
-            "/api/info",
-            &with(&[], "X-EM-Token", Some("0000-0000")),
-        );
+        let ok = right_req();
+        let bad = wrong_req();
         let (_, closed) = through(&mut lock, &[bad.clone(), ok.clone(), bad.clone(), ok]);
-        assert!(!closed && lock.wrong() == 2);
+        assert!(!closed && lock.wrong() == 2 && lock.wrong_from(HOST_A) == 2);
     }
 
     #[test]

@@ -7,7 +7,9 @@
 //! * The UI reads the view at every sync and uses it only when its `rev` moved; countdowns
 //!   count down here between readings.
 //! * A verified image waits for the user. The decision sheet opens by itself over whatever is on
-//!   screen. If the user is typing (a chat draft, a quick reply, an editor, a filter, the update
+//!   screen, and lights a dark screen for it (an upload takes long enough for the screen to time
+//!   out, and an image that needs a typed code is discarded unseen after two minutes). While a
+//!   sheet with such a countdown is up, the screen stays lit. If the user is typing (a chat draft, a quick reply, an editor, a filter, the update
 //!   form, a passphrase), it waits until the input has been quiet for [`TYPING_IDLE_MS`]; the
 //!   drafts are not touched, so none is lost.
 //! * While the sheet is up it takes every key and touch, no other toast is drawn over it, and a
@@ -232,19 +234,29 @@ impl Ui {
     }
 
     /// Opens the decision sheet when an image waits and the moment is right. It replaces the
-    /// QR code (the upload the code was for has arrived), never another sheet.
+    /// QR code (the upload the code was for has arrived), never another sheet. A dark screen
+    /// is lit for it (as a message wakes it, nothing is marked read); nobody types with the
+    /// screen dark, so the sheet opens at once.
     pub(super) fn fw_pump(&mut self) {
         let other = self
             .fw
             .sheet
             .as_ref()
             .is_some_and(|s| !matches!(s, FwSheet::Qr(_)));
-        if other || self.fw.decided || !self.screen_on || self.splash {
+        if other || self.fw.decided || self.splash {
             return;
         }
         let Some(UpdateState::AwaitDecision(img)) = self.fw.view.as_ref().map(|v| &v.state) else {
             return;
         };
+        if !self.screen_on {
+            let img = img.clone();
+            self.light_up();
+            self.fw.sheet = Some(FwSheet::Decide(Box::new(Decide::new(img, self.now_ms))));
+            self.shade = None;
+            self.hold = None;
+            return;
+        }
         if self.fw_typing() && self.now_ms.wrapping_sub(self.last_input_ms) < TYPING_IDLE_MS {
             return;
         }
@@ -252,6 +264,12 @@ impl Ui {
         self.fw.sheet = Some(FwSheet::Decide(Box::new(d)));
         self.shade = None;
         self.hold = None;
+    }
+
+    /// A decision sheet with a countdown is up: the screen must not time out under it, or the
+    /// image would be discarded unseen.
+    pub(super) fn fw_holds_screen(&self) -> bool {
+        matches!(&self.fw.sheet, Some(FwSheet::Decide(d)) if d.img.left_s.is_some())
     }
 
     /// Opens the decision sheet now, at the user's request.

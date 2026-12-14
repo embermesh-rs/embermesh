@@ -28,11 +28,12 @@
 //!
 //! | line | does |
 //! |---|---|
-//! | `wifi creds` | the next two lines are the WiFi name and password (never echoed), saved as the update page's form saves them |
+//! | `wifi creds` | the next two lines are the WiFi name and password (never echoed), saved as the update page's form saves them; an empty name line, or [`CREDS_TIMEOUT_S`] without a line, cancels the entry |
 //! | `ui key <name>` | one event into the UI's input queue: `enter`, `esc`, `bksp`, `space`, `wake`, `up`, `down`, `left`, `right`, `click` |
 //! | `ui type <text>` | one key per character of `<text>` |
 //! | `ui state` | the update state, the WiFi, the booted slot and the UI's sheet; BENCH ONLY: the web window's address WITH its code |
 //! | `bench panic` | panics (a new image that fails its boots rolls back) |
+//! | `bench wrong <n>` | counts `n` wrong web codes from `n` made-up addresses (the window's total limit on a one-host bench) |
 //!
 //! The passphrase of a backup is shown on the screen only (and logged in the `sd-bench` build).
 
@@ -60,7 +61,15 @@ pub struct SdConsole {
     /// `wifi creds`: the lines still to come (the name, then the password).
     #[cfg(feature = "ota-bench")]
     creds: Creds,
+    /// When the `wifi creds` entry last moved on (it is dropped after [`CREDS_TIMEOUT_S`]).
+    #[cfg(feature = "ota-bench")]
+    creds_at: embassy_time::Instant,
 }
+
+/// Seconds a `wifi creds` entry waits for its next line before it is dropped, so an
+/// interrupted entry never takes a later command line as a name or password.
+#[cfg(feature = "ota-bench")]
+pub const CREDS_TIMEOUT_S: u64 = 15;
 
 /// Where a `wifi creds` entry is.
 #[cfg(feature = "ota-bench")]
@@ -69,8 +78,9 @@ enum Creds {
     Idle,
     /// The next line is the WiFi name.
     Ssid,
-    /// The next line is the password; the name came (`None`: longer than a WiFi name).
-    Pwd(Option<heapless::Vec<u8, { em_ui::update::SSID_MAX }>>),
+    /// The next line is the password; the name came (`None`: longer than a WiFi name). The
+    /// name is wiped when the entry ends.
+    Pwd(Option<zeroize::Zeroizing<heapless::Vec<u8, { em_ui::update::SSID_MAX }>>>),
 }
 
 impl core::fmt::Debug for SdConsole {
@@ -91,6 +101,8 @@ impl SdConsole {
             holds: heapless::Vec::new(),
             #[cfg(feature = "ota-bench")]
             creds: Creds::Idle,
+            #[cfg(feature = "ota-bench")]
+            creds_at: embassy_time::Instant::MIN,
         }
     }
 
@@ -122,11 +134,11 @@ impl SdConsole {
     fn end_line(&mut self) {
         #[cfg(feature = "ota-bench")]
         if !matches!(self.creds, Creds::Idle) {
+            use zeroize::Zeroize as _;
             let mut line = self.line.clone();
-            // A take would leave the bytes in the buffer's spare room: zero all of it.
-            self.line.clear();
-            let _ = self.line.resize(LINE_MAX, 0);
-            self.line.clear();
+            // A take would leave the bytes in the buffer: wipe all of it (the copy is wiped by
+            // `creds_line`).
+            self.line.zeroize();
             self.creds_line(&mut line);
             return;
         }
@@ -139,6 +151,11 @@ impl SdConsole {
         #[cfg(feature = "ota-bench")]
         if line.as_slice() == b"bench panic" {
             panic!("ota bench: panic on request");
+        }
+        #[cfg(feature = "ota-bench")]
+        if let Some(n) = line.strip_prefix(b"bench wrong ") {
+            self.bench_wrong(n);
+            return;
         }
         if let Some(cmd) = line.strip_prefix(b"sd ") {
             self.command(cmd);
@@ -251,6 +268,7 @@ impl SdConsole {
             #[cfg(feature = "ota-bench")]
             b"creds" => {
                 self.creds = Creds::Ssid;
+                self.creds_at = embassy_time::Instant::now();
                 self.reply(b"OK send the name, then the password, one line each");
                 return;
             }
@@ -287,20 +305,35 @@ impl SdConsole {
 #[cfg(feature = "ota-bench")]
 impl SdConsole {
     /// A line of a `wifi creds` entry: the name, then the password. Neither is echoed or
-    /// logged; the line buffer is wiped.
+    /// logged; the line and the name are wiped where they lie (never moved, so no copy stays
+    /// behind). An empty name cancels the entry (an empty password is an open network's).
     fn creds_line(&mut self, line: &mut heapless::Vec<u8, LINE_MAX>) {
         use zeroize::Zeroize as _;
-        match core::mem::replace(&mut self.creds, Creds::Idle) {
+        match &mut self.creds {
             Creds::Idle => {}
+            Creds::Ssid if line.is_empty() => {
+                self.end_creds();
+                self.reply(b"ERR wifi creds: cancelled (no name)");
+            }
             Creds::Ssid => {
-                self.creds = Creds::Pwd(heapless::Vec::from_slice(line).ok());
+                // Built in place, so the name is never copied through a temporary.
+                self.creds = Creds::Pwd(Some(zeroize::Zeroizing::new(heapless::Vec::new())));
+                if let Creds::Pwd(slot) = &mut self.creds
+                    && let Some(v) = slot.as_mut()
+                    && v.extend_from_slice(line).is_err()
+                {
+                    // Longer than a WiFi name: refused when the password comes.
+                    *slot = None;
+                }
+                self.creds_at = embassy_time::Instant::now();
                 self.reply(b"OK name taken; now the password");
             }
             Creds::Pwd(ssid) => {
-                let r = match ssid {
-                    Some(ssid) => super::ota_bench::queue_creds(&ssid, line),
+                let r = match ssid.as_deref() {
+                    Some(ssid) => super::ota_bench::queue_creds(ssid, line),
                     None => Err(super::ota_bench::CredsError::Ssid),
                 };
+                self.end_creds();
                 let mut t = heapless::String::<80>::new();
                 let _ = match r {
                     Ok(()) => write!(t, "OK queued for the update page's save (see the log)"),
@@ -309,7 +342,49 @@ impl SdConsole {
                 self.reply(t.as_bytes());
             }
         }
-        line.as_mut_slice().zeroize();
+        line.zeroize();
+    }
+
+    /// Ends a `wifi creds` entry: the name is wiped in place, then dropped.
+    fn end_creds(&mut self) {
+        use zeroize::Zeroize as _;
+        if let Creds::Pwd(Some(ssid)) = &mut self.creds {
+            ssid.zeroize();
+        }
+        self.creds = Creds::Idle;
+    }
+
+    /// Drops a `wifi creds` entry that waited [`CREDS_TIMEOUT_S`] for its next line, with what
+    /// was typed of that line.
+    fn expire_creds(&mut self) {
+        use zeroize::Zeroize as _;
+        if matches!(self.creds, Creds::Idle)
+            || self.creds_at.elapsed() < embassy_time::Duration::from_secs(CREDS_TIMEOUT_S)
+        {
+            return;
+        }
+        self.end_creds();
+        self.line.zeroize();
+        self.reply(b"ERR wifi creds: timed out; send `wifi creds` again");
+    }
+
+    /// `bench wrong <n>` (see the module docs).
+    fn bench_wrong(&mut self, n: &[u8]) {
+        let n = core::str::from_utf8(n)
+            .ok()
+            .and_then(|t| t.trim().parse::<u8>().ok());
+        let Some(n) = n.filter(|&n| n > 0) else {
+            self.reply(b"ERR bench wrong <1..255>");
+            return;
+        };
+        let mut t = heapless::String::<120>::new();
+        let _ = match crate::handheld::ota::bench_wrong_codes(n) {
+            Some(crate::pure::handheld_ota::web::Route::Reject { status, body }) => {
+                write!(t, "OK {n} wrong codes counted; the last: {status} {body}")
+            }
+            other => write!(t, "OK {n} wrong codes counted; the last: {other:?}"),
+        };
+        self.reply(t.as_bytes());
     }
 
     /// A `ui ...` line (see the module docs).
@@ -356,6 +431,8 @@ impl SdConsole {
 impl Console for SdConsole {
     fn read(&mut self, buf: &mut [u8]) -> usize {
         // One byte at a time, and only while a whole line still fits the forward queue.
+        #[cfg(feature = "ota-bench")]
+        self.expire_creds();
         let mut b = [0u8; 1];
         while FWD_MAX - self.fwd.len() > LINE_MAX && self.inner.read(&mut b) == 1 {
             self.feed(b[0]);

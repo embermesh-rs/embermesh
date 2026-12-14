@@ -6,8 +6,9 @@
 //! way Crockford base32 reads it ([`parse`]): any case, hyphens ignored, `O` read as `0` and `I`
 //! and `L` as `1`. `U` is not a symbol, so it is refused.
 //!
-//! Forty bits are guessable given enough tries, so the window closes after
-//! [`super::web::MAX_WRONG_CODES`] wrong ones (see [`super::web::Lockout`]).
+//! Forty bits are guessable given enough tries, so an address is refused after
+//! [`super::web::MAX_WRONG_CODES`] wrong ones, and the window closes after
+//! [`super::web::MAX_TOTAL_WRONG_CODES`] from all addresses (see [`super::web::Lockout`]).
 
 use heapless::String;
 

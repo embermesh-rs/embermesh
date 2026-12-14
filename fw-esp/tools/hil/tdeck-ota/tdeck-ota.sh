@@ -9,7 +9,9 @@
 #                                                     foreign (key B), unsigned-bench
 #   tdeck-ota.sh flash-bench <MAC>                    flash the ota-bench image `prep` built
 #   tdeck-ota.sh run <MAC> <run-dir> <pkg-dir> <scenario>...   see tdeck_ota.py (creds a b c d
-#                                                     e f g h reflash); ends with `leaks`
+#                                                     e m s f g h qr reflash); ends with `leaks`
+#   tdeck-ota.sh page                                 the upload page's old-tab behaviour, in
+#                                                     node with a stand-in device (no board)
 #   tdeck-ota.sh leaks <file>...                      grep files for the WiFi SSID and PSK
 #   tdeck-ota.sh final <MAC>                          build and flash the normal image
 #
@@ -23,8 +25,11 @@
 # local changes). The bump is never committed.
 #
 # The WiFi name and password come from ~/.config/embermesh/hil-wifi.env (EM_HIL_WIFI_SSID,
-# EM_HIL_WIFI_PSK; EM_HIL_WIFI_ENV names another path). They reach the helper through its
-# environment only and are never printed; `leaks` prints only whether a secret was found.
+# EM_HIL_WIFI_PSK; EM_HIL_WIFI_ENV names another path). They are read into shell variables
+# that are not exported, and reach only the helper, through its environment (the helper takes
+# them out of it at once, and starts every program of its own without them); never a command
+# line. They are never printed; `leaks` hands them to grep on its standard input and prints only
+# whether a secret was found.
 #
 # The ota-bench image prints the web window's code on its console: bench only. Address the
 # board by MAC only; stop any other reader of the port first. Never on a node in use.
@@ -46,14 +51,30 @@ check_mac() {
     [[ "$1" =~ ^([0-9A-F]{2}:){5}[0-9A-F]{2}$ ]] || die "MAC must be AA:BB:CC:DD:EE:FF"
 }
 
+# Reads the env file into wifi_ssid and wifi_psk, shell variables that no program started from
+# here inherits. Unsetting the two names first drops any export they came in with; a file that
+# exports them is refused.
 load_wifi() {
     local f="${EM_HIL_WIFI_ENV:-$HOME/.config/embermesh/hil-wifi.env}"
     [ -f "$f" ] || die "no WiFi env file at $f"
-    set -a
+    unset EM_HIL_WIFI_SSID EM_HIL_WIFI_PSK
+    set +a
     # shellcheck disable=SC1090
     . "$f"
-    set +a
-    [ -n "${EM_HIL_WIFI_SSID:-}" ] || die "EM_HIL_WIFI_SSID not set in $f"
+    case "$(declare -p EM_HIL_WIFI_SSID EM_HIL_WIFI_PSK 2>/dev/null)" in
+        *"declare -x"*) unset EM_HIL_WIFI_SSID EM_HIL_WIFI_PSK; die "$f must not export the WiFi values" ;;
+    esac
+    wifi_ssid="${EM_HIL_WIFI_SSID:-}"
+    wifi_psk="${EM_HIL_WIFI_PSK:-}"
+    unset EM_HIL_WIFI_SSID EM_HIL_WIFI_PSK
+    [ -n "$wifi_ssid" ] || die "EM_HIL_WIFI_SSID not set in $f"
+}
+
+# Whether the fixed string $1 is in file $2: the string goes to grep on its standard input
+# (printf is a shell builtin), never on a command line.
+has_secret() {
+    [ -n "$1" ] || return 1
+    printf '%s\n' "$1" | grep -qaF -f - -- "$2"
 }
 
 outside_git() {
@@ -136,16 +157,16 @@ cmd_leaks() {
     local found=0 f
     for f in "$@"; do
         [ -f "$f" ] || die "no file $f"
-        if [ -n "${EM_HIL_WIFI_PSK:-}" ] && grep -qaF -- "$EM_HIL_WIFI_PSK" "$f"; then
+        if has_secret "$wifi_psk" "$f"; then
             printf 'LEAK: the WiFi PSK is in %s\n' "$f"
             found=1
         fi
-        if grep -qaF -- "$EM_HIL_WIFI_SSID" "$f"; then
+        if has_secret "$wifi_ssid" "$f"; then
             printf 'LEAK: the WiFi SSID is in %s\n' "$f"
             found=1
         fi
     done
-    unset EM_HIL_WIFI_PSK EM_HIL_WIFI_SSID
+    unset wifi_psk wifi_ssid
     if [ "$found" -eq 0 ]; then
         printf 'no secret found in %d file(s)\n' "$#"
     fi
@@ -177,12 +198,19 @@ case "$sub" in
         outside_git "$2"
         load_wifi
         rc=0
-        python3 -I -u "$here/tdeck_ota.py" "$@" || rc=$?
-        unset EM_HIL_WIFI_PSK EM_HIL_WIFI_SSID
+        # The two values go into the helper's environment only (an assignment before a command
+        # exports to that command alone); the helper removes them before it starts anything.
+        EM_HIL_WIFI_SSID="$wifi_ssid" EM_HIL_WIFI_PSK="$wifi_psk" \
+            python3 -I -u "$here/tdeck_ota.py" "$@" || rc=$?
+        unset wifi_psk wifi_ssid
         cmd_leaks "$2"/*.log "$2"/results.txt || rc=1
         exit "$rc"
         ;;
     leaks) cmd_leaks "$@" ;;
+    page)
+        [ "$#" -eq 0 ] || die "page"
+        node "$here/page_old_tab.js" "$repo/fw-esp/web/handheld-update.html"
+        ;;
     final)
         [ "$#" -eq 1 ] || die "final <MAC>"
         check_mac "$1"

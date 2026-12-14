@@ -12,7 +12,12 @@ Scenarios (in the order given):
     c          signed newer image: Discard; nothing changes
     d          unsigned, foreign-key and older images: the custom sheet, a wrong code refused,
                the right code installs (unsigned), the 120 s timeout discards (foreign)
-    e          five wrong codes close the web window
+    e          five wrong codes from this host shut this host out; the window stays open
+    m          a slow upload with the right code while this host sends five wrong codes and the
+               bench adds fifteen from made-up addresses (`bench wrong`): the upload completes,
+               then the window closes for too many wrong codes on the network
+    s          the screen goes dark, then an upload: the decision sheet opens and lights it
+               (signed, then a custom image whose sheet keeps the screen lit until its timeout)
     f          a package with a flipped byte and a cut one fail
     g          rollback: a new image that fails two boots in a row goes back to the old slot
     h          WiFi memory: the internal heap with BLE and WiFi up, 20 WiFi on/off cycles
@@ -25,7 +30,9 @@ foreign.ota and unsigned-bench.ota (and newer.version, bench.version).
 Every byte the board prints goes to <run-dir>/console.log with a host time stamp; the HTTP
 answers go to <run-dir>/http.log; PASS and FAIL lines with their evidence to
 <run-dir>/results.txt. What is sent to the board is not logged. The WiFi name and password come
-from the environment only (EM_HIL_WIFI_SSID, EM_HIL_WIFI_PSK) and are never printed or logged.
+from the environment only (EM_HIL_WIFI_SSID, EM_HIL_WIFI_PSK): `main` reads them once and takes
+them out of the environment, and every program started here gets an environment without them.
+They are never printed or logged.
 The web window's code is read with `ui state` (the bench image prints it: a per-window value);
 it reaches curl through a mode-600 header file, never its command line.
 
@@ -51,6 +58,15 @@ MAC_RE = re.compile(r"^([0-9A-F]{2}:){5}[0-9A-F]{2}$")
 REPO = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../.."))
 # Bytes of the package header; the app image follows it.
 HEADER_LEN = 160
+# The WiFi name and password, read once by `main` (and removed from the environment there).
+WIFI_SSID = b""
+WIFI_PSK = b""
+SECRET_ENV = ("EM_HIL_WIFI_SSID", "EM_HIL_WIFI_PSK")
+
+
+def child_env():
+    """The environment for a program started here: this one's, never with the WiFi values."""
+    return {k: v for k, v in os.environ.items() if k not in SECRET_ENV}
 
 
 def die(msg):
@@ -70,6 +86,8 @@ class Console:
         self.ser = None
         self.stop = False
         self.thread = None
+        # One request and its reply at a time (a background upload reads `ui state` too).
+        self.req = threading.RLock()
         self.open()
 
     def note(self, text):
@@ -166,22 +184,24 @@ class Console:
 
     def command(self, line, timeout=5.0):
         """Sends one line; the reply text (`  -> ...`), or None."""
-        m = self.mark()
-        try:
-            self.write(line.encode() + b"\r")
-        except (serial.SerialException, OSError):
-            return None
-        r = self.wait(r"^  -> ", timeout, since=m)
-        return r[5:] if r is not None else None
+        with self.req:
+            m = self.mark()
+            try:
+                self.write(line.encode() + b"\r")
+            except (serial.SerialException, OSError):
+                return None
+            r = self.wait(r"^  -> ", timeout, since=m)
+            return r[5:] if r is not None else None
 
     def secret_lines(self, *lines):
         """Sends lines that must never be logged or echoed; returns the replies."""
         out = []
-        for l in lines:
-            m = self.mark()
-            self.write(l + b"\r")
-            r = self.wait(r"^  -> ", 5, since=m)
-            out.append(r[5:] if r else None)
+        with self.req:
+            for l in lines:
+                m = self.mark()
+                self.write(l + b"\r")
+                r = self.wait(r"^  -> ", 5, since=m)
+                out.append(r[5:] if r else None)
         return out
 
 
@@ -214,6 +234,21 @@ def redact(text):
     return re.sub(r"(url=http://[0-9.]+/u#)\S+", r"\1<code>", text)
 
 
+def small_custom(pkg_dir, kib=160):
+    """An unsigned package of the first `kib` KiB of the bench image: a valid header and app
+    prefix, so the device stages it as a custom image, but no bootable image. For uploads that
+    must fit a slow WiFi link; the harness never installs it (it is discarded or times out)."""
+    with open(os.path.join(pkg_dir, "unsigned-bench.ota"), "rb") as f:
+        pkg = f.read()
+    img = pkg[HEADER_LEN:HEADER_LEN + kib * 1024]
+    head = bytearray(pkg[:HEADER_LEN])
+    flags, = struct.unpack_from("<H", head, 10)
+    assert flags & 1, "the bench package is unsigned"
+    struct.pack_into("<I", head, 60, len(img))
+    head[64:96] = hashlib.sha256(img).digest()
+    return bytes(head) + img
+
+
 def image_sha(pkg):
     """The SHA-256 of the image inside an .ota package (the bytes after the header)."""
     return hashlib.sha256(pkg[HEADER_LEN:]).hexdigest()
@@ -229,15 +264,20 @@ class Run:
         self.results = open(os.path.join(run_dir, "results.txt"), "a")
         self.hdr = os.path.join(run_dir, ".token-header")
         self.fails = 0
+        # Request files are numbered, so requests may run side by side.
+        self.seq = 0
+        self.seq_lock = threading.Lock()
+        self.log_lock = threading.Lock()
 
     # ---- reporting ----------------------------------------------------------------------------
 
     def say(self, text):
         line = "%s %s" % (time.strftime("%H:%M:%S"), text)
-        print(line, flush=True)
-        self.results.write(line + "\n")
-        self.results.flush()
-        self.con.note(text)
+        with self.log_lock:
+            print(line, flush=True)
+            self.results.write(line + "\n")
+            self.results.flush()
+            self.con.note(text)
 
     def check(self, ok, what, evidence=""):
         self.say("%s %s%s" % ("PASS" if ok else "FAIL", what, (": " + evidence) if evidence else ""))
@@ -250,7 +290,8 @@ class Run:
         if not exe:
             return
         self.key("wake")
-        p = subprocess.run([exe, label], capture_output=True, text=True, timeout=120)
+        p = subprocess.run([exe, label], capture_output=True, text=True, timeout=120,
+                           env=child_env())
         self.say("photo %s: %s" % (label, (p.stdout.strip().splitlines() or ["?"])[-1]))
 
     # ---- the console --------------------------------------------------------------------------
@@ -337,6 +378,10 @@ class Run:
         if s and s.get("web") == "open" and s.get("ip"):
             return s
         s = self.page_fresh()
+        if s and s["state"] == "Failed":
+            # A failure shows first: OK (the first action) acknowledges it.
+            self.key("enter")
+            s = self.page_fresh()
         if not s:
             return None
         if s.get("web") != "open":
@@ -401,62 +446,89 @@ class Run:
 
     # ---- HTTP ---------------------------------------------------------------------------------
 
-    def write_token(self, code):
-        fd = os.open(self.hdr, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    def write_token(self, code, path=None):
+        fd = os.open(path or self.hdr, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
             f.write("X-EM-Token: %s\n" % code)
 
-    def curl(self, ip, method, path, code=None, body=None, extra=(), timeout=420):
-        """One request; (status, body text). The code travels in the header file."""
-        out = os.path.join(self.dir, ".body")
+    def curl(self, ip, method, path, code=None, body=None, extra=(), timeout=420, rate=None,
+             progress=True, on_progress=None):
+        """One request; (status, body text). The code travels in a mode-600 header file of
+        this request alone (requests may run side by side). `rate` limits the upload (curl's
+        `--limit-rate`); `on_progress(state)` sees each progress reading."""
+        with self.seq_lock:
+            self.seq += 1
+            n = self.seq
+        out = os.path.join(self.dir, ".body-%d" % n)
+        hdr = os.path.join(self.dir, ".token-header-%d" % n)
         args = ["curl", "-sS", "-m", str(timeout), "-o", out, "-w", "%{http_code}", "-X", method]
         if code is not None:
-            self.write_token(code)
-            args += ["-H", "@" + self.hdr]
+            self.write_token(code, hdr)
+            args += ["-H", "@" + hdr]
         for h in extra:
             args += ["-H", h]
+        if rate:
+            args += ["--limit-rate", rate]
+        if body is None:
+            # While an upload holds one of the device's two listeners, the other one is briefly
+            # not listening between requests: a refused connection is tried again (a request
+            # that reached the device never is).
+            args += ["--retry", "5", "--retry-connrefused", "--retry-delay", "1"]
         if body is not None:
             args += ["-H", "Content-Type: application/octet-stream", "--data-binary", "@" + body]
         args.append("http://%s%s" % (ip, path))
         t0 = time.monotonic()
-        p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        # A long request (an upload): the device's progress every 20 s, for the log.
-        last = None
-        while True:
-            try:
-                p.wait(timeout=20)
-                break
-            except subprocess.TimeoutExpired:
-                d = self.state(1)
-                got = d["state_args"] if d and d["state"] == "Receiving" else (d or {}).get("state")
-                self.con.note("request running %.0f s: %s" % (time.monotonic() - t0, got))
-                if got == last and d and d["state"] == "Receiving":
-                    self.con.note("no upload progress in 20 s")
-                last = got
-        out_s, err_s = p.communicate()
-        p = subprocess.CompletedProcess(args, p.returncode, out_s, err_s)
         try:
-            with open(out, "r", errors="replace") as f:
-                text = f.read()
-        except OSError:
-            text = ""
-        st = p.stdout.strip() or "000"
-        self.http_log.write(
-            "%s %s %s -> %s in %.1f s: %s %s\n"
-            % (time.strftime("%H:%M:%S"), method, path, st, time.monotonic() - t0, text[:300],
-               p.stderr.strip()[:200])
-        )
-        self.http_log.flush()
+            p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 env=child_env())
+            # A long request (an upload): the device's progress every 20 s, for the log.
+            last = None
+            while True:
+                try:
+                    p.wait(timeout=20 if progress else None)
+                    break
+                except subprocess.TimeoutExpired:
+                    d = self.state(1)
+                    got = d["state_args"] if d and d["state"] == "Receiving" else (d or {}).get("state")
+                    self.con.note("request running %.0f s: %s" % (time.monotonic() - t0, got))
+                    if got == last and d and d["state"] == "Receiving":
+                        self.con.note("no upload progress in 20 s")
+                    last = got
+                    if on_progress and d:
+                        on_progress(d)
+            out_s, err_s = p.communicate()
+            try:
+                with open(out, "r", errors="replace") as f:
+                    text = f.read()
+            except OSError:
+                text = ""
+        finally:
+            for f in (out, hdr):
+                try:
+                    os.unlink(f)
+                except OSError:
+                    pass
+        st = out_s.strip() or "000"
+        with self.log_lock:
+            self.http_log.write(
+                "%s %s %s -> %s in %.1f s: %s %s\n"
+                % (time.strftime("%H:%M:%S"), method, path, st, time.monotonic() - t0,
+                   text[:300], err_s.strip()[:200])
+            )
+            self.http_log.flush()
         return int(st) if st.isdigit() else 0, text
 
-    def upload(self, name, data=None):
+    def upload(self, name, data=None, before=None, on_progress=None):
         """Uploads <pkg-dir>/<name> (or `data`) in a fresh web window (a discard refuses
-        uploads until the window is opened again); (status, text)."""
+        uploads until the window is opened again); (status, text). `before()` runs once the
+        window is open, before the first request; `on_progress` as for `curl`."""
         self.web_close()
         s = self.web_open()
         if not s:
             return 0, "no web window"
         ip, code = self.code_of(s)
+        if before:
+            before()
         path = os.path.join(self.pkg, name)
         if data is not None:
             path = os.path.join(self.dir, ".upload-" + name)
@@ -472,18 +544,23 @@ class Run:
         self.say("check %s: %d %s" % (name, st, text[:200]))
         # Past the device's own budget for an upload (4 KiB/s plus 60 s: 528 s for 1.9 MB), so
         # the device ends a slow upload first and answers.
-        st, text = self.curl(ip, "POST", "/upload", code, path, timeout=600)
-        if st == 0:
-            # No answer at all (the transfer stalled): reported, then tried once more in a
-            # fresh window.
-            self.say("upload %s got no answer (%s); once more in a new window" % (name, text[:80]))
+        st, text = self.curl(ip, "POST", "/upload", code, path, timeout=600,
+                             on_progress=on_progress)
+        if st == 0 or (st == 400 and "did not complete" in text and data is None):
+            # No answer at all (the transfer stalled), or the device's time for the upload ran
+            # out on a slow WiFi link: reported, then tried once more in a fresh window.
+            self.say("upload %s got no answer or ran out of time (%s); once more in a new window"
+                     % (name, text[:80]))
             self.wait_state(lambda x: x["state"] != "Receiving", 120, 2, "the upload to end")
             self.web_close()
             s = self.web_open()
             if not s:
                 return 0, "no web window"
             ip, code = self.code_of(s)
-            st, text = self.curl(ip, "POST", "/upload", code, path, timeout=600)
+            if before:
+                before()
+            st, text = self.curl(ip, "POST", "/upload", code, path, timeout=600,
+                                 on_progress=on_progress)
         return st, text
 
     # ---- the board ----------------------------------------------------------------------------
@@ -494,7 +571,7 @@ class Run:
         p = subprocess.run(
             ["cargo", "xtask", "flash", "lilygo-tdeck", "companion", "--ota-bench", "--serial",
              self.mac],
-            cwd=REPO, capture_output=True, text=True,
+            cwd=REPO, capture_output=True, text=True, env=child_env(),
         )
         with open(os.path.join(self.dir, "flash.log"), "a") as f:
             f.write(p.stdout + p.stderr)
@@ -513,7 +590,7 @@ class Run:
             ["espflash", "read-flash", "--non-interactive", "--skip-update-check", "--chip",
              "esp32s3", "--before", "default-reset", "--after", "hard-reset", "--port",
              self.con.path, "0xd000", "0x2000", out],
-            capture_output=True, text=True, cwd=self.dir, timeout=120,
+            capture_output=True, text=True, cwd=self.dir, timeout=120, env=child_env(),
         )
         self.con.open()
         if p.returncode != 0:
@@ -554,8 +631,7 @@ def read_version(pkg_dir, name):
 
 
 def sc_creds(r):
-    ssid = os.environ.get("EM_HIL_WIFI_SSID", "").encode()
-    psk = os.environ.get("EM_HIL_WIFI_PSK", "").encode()
+    ssid, psk = WIFI_SSID, WIFI_PSK
     if not ssid:
         die("EM_HIL_WIFI_SSID is not set (run through tdeck-ota.sh)")
     if r.bench_ready() is None:
@@ -776,6 +852,28 @@ def sc_d(r):
     return wait_confirm_bench(r, "d/unsigned: the new image confirms itself")
 
 
+def wrong_of(code):
+    """A code that is surely not `code`."""
+    return "ZZZZZZZZ" if code.replace("-", "")[0] != "Z" else "YYYYYYYY"
+
+
+def five_wrong(r, ip, code, label):
+    """Five wrong codes from this host: four answered "Wrong code", the fifth shuts the host
+    out; then the right code from it is refused too."""
+    answers = []
+    for _ in range(5):
+        st, text = r.curl(ip, "GET", "/api/info", wrong_of(code))
+        answers.append("%d %s" % (st, text.strip()))
+    r.check(all(a.startswith("403 Wrong code") for a in answers[:4])
+            and answers[4].startswith("403 Locked out"),
+            "%s: five wrong codes refused, the fifth shuts this host out" % label,
+            " | ".join(answers))
+    st, text = r.curl(ip, "GET", "/api/status", code)
+    r.check(st == 403 and text.startswith("Locked out"),
+            "%s: the right code from this host is refused after that" % label,
+            "%d %s" % (st, text.strip()))
+
+
 def sc_e(r):
     if r.bench_ready() is None:
         return r.check(False, "e: bench running")
@@ -786,22 +884,152 @@ def sc_e(r):
     ip, code = r.code_of(s)
     st, text = r.curl(ip, "GET", "/api/info", code)
     r.check(st == 200, "e: the right code reads /api/info", "%d %s" % (st, text[:120]))
-    wrong = ("ZZZZZZZZ" if code.replace("-", "")[0] != "Z" else "YYYYYYYY")
-    answers = []
-    for _ in range(5):
-        st, text = r.curl(ip, "GET", "/api/info", wrong)
-        answers.append("%d %s" % (st, text.strip()))
-    r.check(all(a.startswith("403") for a in answers) and "too many" in answers[-1],
-            "e: five wrong codes refused, the fifth closes", " | ".join(answers))
-    st, text = r.curl(ip, "GET", "/api/info", code)
-    r.check(st == 403 and "closed" in text, "e: the right code is refused after the lockout",
-            "%d %s" % (st, text.strip()))
-    s = r.wait_state(lambda x: x.get("web") == "closed", 10, 1, "the window closed")
-    ok = r.check(s is not None and s.get("locked_out") == "true",
-                 "e: the device shows the window closed (locked out)",
+    five_wrong(r, ip, code, "e")
+    time.sleep(2)
+    s = r.state()
+    ok = r.check(s is not None and s.get("web") == "open" and s.get("locked_out") == "false",
+                 "e: one address alone does not close the window",
                  redact(s["raw"]) if s else "")
-    r.goto_update()
-    r.photo("lockout")
+    # A new window forgets the address.
+    r.web_close()
+    s = r.web_open()
+    if s:
+        ip, code = r.code_of(s)
+        st, text = r.curl(ip, "GET", "/api/info", code)
+        ok = r.check(st == 200, "e: a new window takes this host again",
+                     "%d %s" % (st, text[:80])) and ok
+    r.web_close()
+    return ok
+
+
+def sc_m(r):
+    """A burst of wrong codes never aborts an upload that passed the gate."""
+    if r.bench_ready() is None:
+        return r.check(False, "m: bench running")
+    r.web_close()
+    s = r.web_open()
+    if not s:
+        return r.check(False, "m: web window")
+    ip, code = r.code_of(s)
+    # A short custom package (the WiFi link may be too slow for a whole image within the
+    # device's budget of 4 KiB/s plus 60 s), sent at 4 KiB/s at most: time for the wrong codes.
+    path = os.path.join(r.dir, ".upload-small-custom.ota")
+    with open(path, "wb") as f:
+        f.write(small_custom(r.pkg))
+    result = {}
+
+    def send():
+        result["up"] = r.curl(ip, "POST", "/upload", code, path, timeout=900, rate="4k",
+                              progress=False)
+
+    t = threading.Thread(target=send, daemon=True)
+    t.start()
+    s = r.wait_state(lambda x: x["state"] == "Receiving", 60, 1, "the upload to start")
+    if not r.check(s is not None, "m: the upload runs", redact(s["raw"]) if s else ""):
+        t.join()
+        return False
+    five_wrong(r, ip, code, "m")
+    s = r.state()
+    r.check(s is not None and s["state"] == "Receiving" and s.get("web") == "open",
+            "m: the upload goes on with this host shut out", redact(s["raw"]) if s else "")
+    reply = r.con.command("bench wrong 15", 10)
+    r.check(reply is not None and "too many wrong codes on this network" in reply,
+            "m: fifteen more from made-up addresses reach the window's total", str(reply))
+    s = r.state()
+    got0 = s["state_args"] if s else ""
+    r.check(s is not None and s["state"] == "Receiving" and s.get("web") == "open"
+            and s.get("locked_out") == "true",
+            "m: the window waits for the upload running (open, locked out)",
+            redact(s["raw"]) if s else "")
+    time.sleep(20)
+    s = r.state()
+    r.check(s is not None and s["state"] in ("Receiving", "Verifying", "AwaitDecision")
+            and s["state_args"] != got0,
+            "m: the upload still makes progress", "%s -> %s" % (
+                got0, s["state_args"] if s else None))
+    t.join()
+    st, text = result.get("up", (0, ""))
+    r.check(st == 202, "m: the upload completes and is staged", "%d %s" % (st, text.strip()))
+    s = r.wait_state(lambda x: x.get("web") == "closed", 15, 1, "the window to close")
+    r.check(s is not None and s.get("locked_out") == "true",
+            "m: then the window closes (too many wrong codes on the network)",
+            redact(s["raw"]) if s else "")
+    # The staged custom image is discarded on its sheet (Esc).
+    s = r.wait_sheet(60)
+    if s:
+        r.photo("network-lockout-sheet")
+        r.key("esc")
+        s = r.wait_state(lambda x: x["state"] in ("Idle", "Failed") and x["ui_decide"] is None,
+                         20, 1, "the discard")
+    ok = r.check(s is not None, "m: discarded", redact(s["raw"]) if s else "")
+    # Acknowledge the discard: the idle page then says why the window closed.
+    s = r.page_fresh()
+    if s and s["state"] == "Failed":
+        r.key("enter")
+    s = r.wait_state(lambda x: x["state"] == "Idle", 10, 1, "idle")
+    ok = r.check(s is not None and s.get("web") == "closed" and s.get("locked_out") == "true",
+                 "m: the page shows the window closed for wrong codes",
+                 redact(s["raw"]) if s else "") and ok
+    r.photo("network-lockout")
+    return ok
+
+
+def wait_dark(r, label, timeout=400):
+    s = r.wait_state(lambda x: x["ui_lit"] == "false", timeout, 3, "the screen to go dark")
+    return r.check(s is not None, "%s: the screen went dark" % label)
+
+
+def sc_s(r):
+    """The decision sheet lights a dark screen."""
+    if r.bench_ready() is None:
+        return r.check(False, "s: bench running")
+    ok = True
+    # The signed image whole; the custom one short (see `small_custom`), so its upload fits a
+    # slow link. A whole upload that ran out of the device's time is tried once more.
+    for name, label, data in (("signed-newer.ota", "s/signed", None),
+                              ("small-custom.ota", "s/custom", small_custom(r.pkg))):
+        for attempt in (1, 2):
+            lit = []
+            st, text = r.upload(name, data, before=lambda: wait_dark(r, label),
+                                on_progress=lambda d: lit.append(d["ui_lit"]))
+            if st != 400 or "did not complete" not in text or attempt == 2:
+                break
+            r.say("%s: the upload ran out of time on the WiFi link; once more" % label)
+        r.check(st == 202, "%s: uploaded with the screen dark" % label,
+                "%d %s; lit while receiving: %s" % (st, text.strip(), ",".join(lit) or "-"))
+        # No key from here on: the sheet must light the screen by itself.
+        s = r.wait_state(lambda x: x["ui_decide"] is not None, 30, 1, "the sheet")
+        ok = r.check(s is not None and s["ui_lit"] == "true" and s["state"] == "AwaitDecision",
+                     "%s: the sheet opens and the screen is lit" % label,
+                     redact(s["raw"]) if s else "") and ok
+        if not s:
+            continue
+        if label == "s/signed":
+            time.sleep(2.0)
+            r.photo("screen-off-sheet-signed")
+            r.key("enter")
+            s = r.wait_state(lambda x: x["state"] in ("Idle", "Failed") and x["ui_decide"] is None,
+                             20, 1, "the discard")
+            ok = r.check(s is not None, "%s: discarded" % label) and ok
+            continue
+        # The custom sheet keeps the screen lit until its two minutes run out.
+        seen = []
+        end = time.monotonic() + 150
+        while time.monotonic() < end:
+            x = r.state(1)
+            if x and x["state"] != "AwaitDecision":
+                s = x
+                break
+            if x:
+                seen.append(x["ui_lit"])
+            time.sleep(5)
+        ok = r.check(bool(seen) and all(v == "true" for v in seen),
+                     "%s: lit for the whole countdown" % label,
+                     "%d readings: %s" % (len(seen), ",".join(sorted(set(seen))))) and ok
+        ok = r.check(s is not None and "timeout" in s["state_args"],
+                     "%s: the timeout discards it (seen)" % label,
+                     redact(s["raw"]) if s else "") and ok
+    r.web_close()
     return ok
 
 
@@ -938,10 +1166,14 @@ def sc_h(r):
 
 
 SCENARIOS = {"creds": sc_creds, "a": sc_a, "b": sc_b, "c": sc_c, "d": sc_d, "e": sc_e,
-             "f": sc_f, "g": sc_g, "h": sc_h, "qr": sc_qr}
+             "m": sc_m, "s": sc_s, "f": sc_f, "g": sc_g, "h": sc_h, "qr": sc_qr}
 
 
 def main(argv):
+    global WIFI_SSID, WIFI_PSK
+    # Read once, then out of the environment, so no program started here inherits them.
+    WIFI_SSID = os.environ.pop("EM_HIL_WIFI_SSID", "").encode()
+    WIFI_PSK = os.environ.pop("EM_HIL_WIFI_PSK", "").encode()
     if len(argv) < 5:
         die(__doc__)
     mac, run_dir, pkg_dir = argv[1], argv[2], argv[3]
@@ -963,10 +1195,12 @@ def main(argv):
             except Exception as e:  # keep going with the next scenario
                 r.check(False, "%s raised %r" % (sc, e))
     finally:
-        try:
-            os.unlink(r.hdr)
-        except OSError:
-            pass
+        for f in os.listdir(run_dir):
+            if f.startswith((".token-header", ".body", ".upload-", ".head")):
+                try:
+                    os.unlink(os.path.join(run_dir, f))
+                except OSError:
+                    pass
         r.con.close()
     r.say("done: %d failed checks" % r.fails)
     return 1 if r.fails else 0

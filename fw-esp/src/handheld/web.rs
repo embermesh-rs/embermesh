@@ -36,8 +36,8 @@ use crate::pure::handheld_ota::json::{
     self, Check, Info, Policy, Reason, Status, WifiMode, WifiState,
 };
 use crate::pure::handheld_ota::web::{
-    Extra, FORBIDDEN, HEAD_TIMEOUT_S, PACKAGE_HEADER, PAGE_CSP, Route, STAGED, WRONG_CODE, route,
-    upload_failure,
+    Extra, FORBIDDEN, HEAD_TIMEOUT_S, LOCKED_OUT, PACKAGE_HEADER, PAGE_CSP, Route, STAGED,
+    WRONG_CODE, route, upload_failure,
 };
 use crate::pure::http::{HeadError, MAX_HEAD, parse_head, write_response};
 
@@ -132,12 +132,15 @@ fn uploading() -> bool {
     )
 }
 
-/// Closes the window at its limits, and discards an undecided image whose time ran out.
+/// Closes the window at its limits (and, after too many wrong codes, once the upload running
+/// ends), and discards an undecided image whose time ran out.
 #[embassy_executor::task]
 async fn window_task() -> ! {
     loop {
         Timer::after_secs(1).await;
         ota::tick();
+        // A window at its total of wrong codes closes once the upload it let run has ended.
+        ota::close_if_pending();
         let Some((opened, last)) = ota::window_times() else {
             continue;
         };
@@ -371,8 +374,9 @@ async fn answer<'a>(
         };
         // Read before the window's lock: it reads the partition table.
         let max = max_content();
+        let client = client_ip(sock);
         match Extra::read(&buf[..head_len]) {
-            Ok(extra) => ota::route_web(|code| route(&head, &extra, ip, code, max)),
+            Ok(extra) => ota::route_web(client, |code| route(&head, &extra, ip, code, max)),
             Err(_) => Route::Reject {
                 status: 400,
                 body: "Bad request",
@@ -423,6 +427,8 @@ async fn answer<'a>(
                 info!("ota web: request refused (gate)");
             } else if decision == WRONG_CODE {
                 info!("ota web: request refused (wrong code)");
+            } else if decision == LOCKED_OUT {
+                info!("ota web: request refused (address locked out)");
             }
             Reply::text(status, body)
         }

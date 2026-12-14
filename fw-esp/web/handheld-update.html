@@ -109,7 +109,11 @@ progress{display:block;width:100%;height:10px;margin:14px 0 6px;accent-color:var
 (function () {
   var $ = function (id) { return document.getElementById(id); };
   var HDR = 160, MAGIC = "EMBEROTA";
-  var token = "", info = null, file = null, check = null, seq = 0, busy = false, timer = 0, dead = false, wired = false;
+  var token = "", info = null, file = null, check = null, seq = 0, busy = false, timer = 0, dead = false, wired = false, misses = 0;
+  // Status reads in a row that got no answer before the page stops and asks for the code: an
+  // old tab never goes on sending an old code into a later window. More than one, because the
+  // device may briefly refuse a connection while an upload holds one of its two listeners.
+  var MAX_MISSES = 5;
 
   // The device's code: eight Crockford base32 symbols, shown as K7QM-2XPA. Read as the device
   // reads it: any case, hyphens and spaces ignored, O as 0, I and L as 1. "" when it is not one.
@@ -169,15 +173,20 @@ progress{display:block;width:100%;height:10px;margin:14px 0 6px;accent-color:var
     $("code").value = "";
     $("code").focus();
   }
-  // A 403 from the device: a wrong code (ask again), the window closed (say so, and take the
-  // new code once it is open again), or another refusal.
+  // A 403 from the device: a wrong code (ask again), this computer locked out or the window
+  // closed (say so, and take the new code once it is open again), or another refusal. Every
+  // 403 stops the status reads.
   function refused(text) {
     text = String(text || "");
     resetCheck(); $("pg").hidden = true; say(""); fail("");
     if (/^Wrong code/.test(text)) {
       askCode("That code is not the one on the device. Check it and type it again.");
+    } else if (/^Locked out/.test(text)) {
+      askCode("Too many wrong codes from this computer. Turn web upload off and on again on the device, and type the new code.");
     } else if (/closed/i.test(text)) {
-      askCode(/wrong codes/.test(text)
+      askCode(/on this network/.test(text)
+        ? "Web upload closed on the device: too many wrong codes. Someone on this network may be trying codes. Turn it on again there and type the new code."
+        : /wrong codes/.test(text)
         ? "Web upload closed on the device: too many wrong codes. Turn it on again there and type the new code."
         : "Web upload is closed on the device. Turn it on again there and type the new code.");
     } else {
@@ -320,6 +329,7 @@ progress{display:block;width:100%;height:10px;margin:14px 0 6px;accent-color:var
       if (r.status === 403) { refused(await why(r)); return; }
       if (!r.ok) throw new Error("status " + r.status);
       var s = await r.json();
+      misses = 0;
       fail("");
       var st = s.state, pg = $("pg");
       if (st === "receiving") {
@@ -343,6 +353,14 @@ progress{display:block;width:100%;height:10px;margin:14px 0 6px;accent-color:var
         if (busy) { finish("The device is idle. The update was not kept.", true); setBusy(false); }
       }
     } catch (e) {
+      if (++misses >= MAX_MISSES) {
+        // The device restarted, left the network, or closed the window: stop, and take a
+        // code typed anew rather than trying this one again later.
+        misses = 0;
+        resetCheck(); $("pg").hidden = true; say(""); fail("");
+        askCode("Lost contact with the device. If web upload is still on there, type its code again.");
+        return;
+      }
       say("Lost contact with the device. Retrying...");
     }
     if (next) timer = setTimeout(poll, 1000);
@@ -370,7 +388,7 @@ progress{display:block;width:100%;height:10px;margin:14px 0 6px;accent-color:var
       fail("Lost contact with the device. Reload the page to try again."); return;
     }
     $("cc").hidden = true; $("cerr").textContent = "";
-    dead = false; fail("");
+    dead = false; misses = 0; fail("");
     setBusy(false);
     poll();
   }

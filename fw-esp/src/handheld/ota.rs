@@ -12,7 +12,8 @@
 //!   Bluetooth handler can hold one.
 //! - The web page's upload window is opened and closed by the UI ([`web_window`]); its address
 //!   with the one-window code is [`web_url`]. Requests are routed against the code with
-//!   [`route_web`], which closes the window after too many wrong codes.
+//!   [`route_web`], which refuses an address after too many wrong codes from it, and closes the
+//!   window after too many from all addresses (once a web upload already running has ended).
 //! - The update URL and its expected SHA-256 ([`set_update_url`]) are kept in `/handheld_ota`,
 //!   written by the mesh loop ([`take_settings_file`]); the WiFi name and password
 //!   ([`set_wifi`]) go to the station at once and wait for the prefs ([`take_wifi_for_prefs`]).
@@ -45,7 +46,7 @@ use crate::pure::handheld_ota::pacing::FlashPacer;
 use crate::pure::handheld_ota::trust::Trust;
 use crate::pure::handheld_ota::url::{URL_MAX, parse_url};
 use crate::pure::handheld_ota::version;
-use crate::pure::handheld_ota::web::{Lockout, Route};
+use crate::pure::handheld_ota::web::{Lockout, Route, Standing};
 use crate::pure::handheld_ota::wifi_policy::creds_usable;
 pub use crate::tdeck::ota_cap::UiCap;
 
@@ -415,10 +416,13 @@ struct Window {
     /// Seconds since boot when it opened, and of the last upload progress.
     opened_s: u32,
     last_s: u32,
-    /// Wrong codes seen in this window.
+    /// Wrong codes seen in this window, per address and in all.
     lockout: Lockout,
-    /// The window closed itself after too many wrong codes (until it is opened again).
+    /// The window reached its total of wrong codes (until it is opened again): it is closed,
+    /// or closes when the upload running ends.
     locked_out: bool,
+    /// The window must close for too many wrong codes once no web upload runs.
+    close_pending: bool,
 }
 
 static WEB: Mutex<CriticalSectionRawMutex, RefCell<Window>> = Mutex::new(RefCell::new(Window {
@@ -428,6 +432,7 @@ static WEB: Mutex<CriticalSectionRawMutex, RefCell<Window>> = Mutex::new(RefCell
     last_s: 0,
     lockout: Lockout::new(),
     locked_out: false,
+    close_pending: false,
 }));
 
 pub(crate) fn now_s() -> u32 {
@@ -439,8 +444,9 @@ pub(crate) fn now_s() -> u32 {
 /// firmware's random generator; uploads are refused until a code was made. Closing drops the
 /// hold and wipes the code; an upload running stops at its next write. The window also closes
 /// itself after the OTA upload page's limits (10 minutes without upload progress, 20 minutes
-/// in all) and after [`MAX_WRONG_CODES`](crate::pure::handheld_ota::web::MAX_WRONG_CODES)
-/// wrong codes ([`route_web`]). Call from the main thread (the UI).
+/// in all) and after
+/// [`MAX_TOTAL_WRONG_CODES`](crate::pure::handheld_ota::web::MAX_TOTAL_WRONG_CODES) wrong
+/// codes from all addresses ([`route_web`]). Call from the main thread (the UI).
 pub fn web_window(_cap: &UiCap, open: bool) {
     if open {
         use meshcore::rng::Rng as _;
@@ -464,6 +470,7 @@ pub fn web_window(_cap: &UiCap, open: bool) {
             w.last_s = now;
             w.lockout = Lockout::new();
             w.locked_out = false;
+            w.close_pending = false;
         });
         with(Machine::open_web);
         info!("ota: web upload window open");
@@ -477,6 +484,7 @@ pub(crate) fn close_window(why: &str) {
     let hold = WEB.lock(|w| {
         let mut w = w.borrow_mut();
         w.token.zeroize();
+        w.close_pending = false;
         w.hold.take()
     });
     let was_open = with(|m| {
@@ -490,33 +498,74 @@ pub(crate) fn close_window(why: &str) {
     }
 }
 
-/// Routes a request with `f` (given the window's code, empty while it is closed) and counts a
-/// wrong code against the window: the code is read and the count kept under one lock, so no
-/// request is checked against the code after the window reached its limit. At the limit the
-/// window closes (the WiFi hold goes, as on any close) and the answer says so.
-pub(crate) fn route_web(f: impl FnOnce(&[u8]) -> Route) -> Route {
-    let (route, close) = WEB.lock(|w| {
+/// Routes a request from `client` with `f` (given the window's code, empty while it is closed
+/// or must not be checked) and counts a wrong code against the client and the window: the code
+/// is read and the counts kept under one lock, so no request is checked against the code after
+/// its address or the window reached its limit
+/// ([`Lockout`](crate::pure::handheld_ota::web::Lockout)). An address at its limit is refused
+/// from then on; the window stays open for the others. At the window's limit everyone is
+/// refused, and the window closes (the WiFi hold goes, as on any close) at once, or, while a
+/// web upload that passed the gate before runs, when that upload ends (finished, failed or
+/// timed out): a burst of wrong codes from the network never aborts the user's upload.
+pub(crate) fn route_web(client: [u8; 4], f: impl FnOnce(&[u8]) -> Route) -> Route {
+    let (route, close, newly_out) = WEB.lock(|w| {
         let mut w = w.borrow_mut();
-        let code: &[u8] = if w.lockout.tripped() {
-            b""
-        } else {
-            w.token.as_bytes()
-        };
-        let r = f(code);
-        let (r, close) = w.lockout.count(r);
+        let w = &mut *w;
+        let before = w.lockout.standing(client);
+        let (r, close) = w.lockout.route(client, w.token.as_bytes(), f);
         if close {
             w.locked_out = true;
+            w.close_pending = true;
         }
-        (r, close)
+        let newly_out =
+            before == Standing::Open && w.lockout.standing(client) == Standing::AddressOut;
+        (r, close, newly_out)
     });
     if close {
-        warn!("ota: too many wrong codes on the web page");
-        close_window("closed: too many wrong codes");
+        warn!("ota: too many wrong codes on the web page from the network");
+        if web_upload_running() {
+            info!("ota: web upload window closes when the upload running ends");
+        } else {
+            close_window("closed: too many wrong codes");
+        }
+    } else if newly_out {
+        warn!("ota web: an address is refused from now on: too many wrong codes from it");
     }
     route
 }
 
-/// Whether the window last closed itself after too many wrong codes (until it is opened again).
+/// Bench only (`ota-bench`): counts `n` wrong codes from `n` made-up addresses (198.18.0.1
+/// and up, a range kept for benchmarks), as if each had sent one through the gate, so the
+/// window's total limit can be reached on a bench with one host. The answer to the last one.
+#[cfg(feature = "ota-bench")]
+pub fn bench_wrong_codes(n: u8) -> Option<Route> {
+    use crate::pure::handheld_ota::web::{CLOSED, WRONG_CODE};
+    let mut last = None;
+    for i in 0..n {
+        // As the router answers: no code to check is a closed window, any code is wrong.
+        let r = route_web([198, 18, 0, i.wrapping_add(1)], |code| {
+            if code.is_empty() { CLOSED } else { WRONG_CODE }
+        });
+        last = Some(r);
+    }
+    last
+}
+
+/// Whether an upload session runs (receiving or checking what the flash holds).
+pub(crate) fn web_upload_running() -> bool {
+    matches!(snapshot().1, State::Receiving { .. } | State::Verifying)
+}
+
+/// Closes the window that reached its total of wrong codes once no upload runs (called every
+/// second by the window task).
+pub(crate) fn close_if_pending() {
+    if WEB.lock(|w| w.borrow().close_pending) && !web_upload_running() {
+        close_window("closed: too many wrong codes");
+    }
+}
+
+/// Whether the window reached its total of wrong codes from all addresses (until it is opened
+/// again): it is closed, or closes when the upload running ends.
 pub fn web_locked_out() -> bool {
     WEB.lock(|w| w.borrow().locked_out)
 }

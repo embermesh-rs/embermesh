@@ -359,6 +359,93 @@ fn it_opens_at_once_over_screens_without_typing() {
     assert!(ui.fw_sheet_open() && !ui.shade_open());
 }
 
+/// A UI whose screen went dark after its timeout; the time it went dark.
+fn dark_ui(n: &mut FakeNode) -> (Ui, u32) {
+    let mut ui = home_ui(n);
+    let off = T + ui.screen_timeout_ms() + 1_000;
+    ui.tick(n, off);
+    assert!(!ui.screen_on(), "dark after the timeout");
+    (ui, off)
+}
+
+#[test]
+fn a_waiting_decision_lights_a_dark_screen_and_opens_its_sheet() {
+    for img in [signed_image(), unsigned_image()] {
+        let mut n = FakeNode::with_update();
+        let (mut ui, off) = dark_ui(&mut n);
+        // Something else changing while dark does not light it.
+        n.set_update(|v| {
+            v.state = UpdateState::Receiving {
+                got: 1,
+                total: 2,
+                source: signed_image().source,
+                resumes: 0,
+                resuming: false,
+            }
+        });
+        ui.sync(&mut n, off + 5);
+        assert!(!ui.screen_on());
+        n.set_update(|v| v.state = UpdateState::AwaitDecision(img.clone()));
+        ui.sync(&mut n, off + 10);
+        assert!(ui.screen_on(), "{:?}: lit", img.trust);
+        let d = ui.fw_decision().expect("the sheet is up");
+        assert_eq!(d.img, img);
+        assert_eq!(d.focused(), Slot::Discard);
+        assert!(!ui.take_dirty().is_empty(), "drawn");
+        // The next key goes to the sheet, not to waking the screen: after the guard, Esc
+        // discards (custom) or puts the sheet away (signed).
+        let t = off + 10 + GUARD_MS + 10;
+        key(&mut ui, &mut n, ESC, t);
+        assert!(
+            !ui.fw_sheet_open(),
+            "{:?}: the key reached the sheet",
+            img.trust
+        );
+    }
+}
+
+#[test]
+fn a_decided_or_splash_screen_is_not_lit() {
+    // An image the user already answered does not light the screen again.
+    let mut n = FakeNode::with_update();
+    let mut ui = sheet_at(&mut n, signed_image());
+    let t = after_guard(&mut ui, &mut n);
+    key(&mut ui, &mut n, ESC, t);
+    assert!(!ui.fw_sheet_open());
+    let off = t + ui.screen_timeout_ms() + 1_000;
+    ui.tick(&mut n, off);
+    assert!(!ui.screen_on());
+    n.set_update(|v| v.rev += 1);
+    ui.sync(&mut n, off + 10);
+    assert!(!ui.screen_on() && !ui.fw_sheet_open());
+}
+
+#[test]
+fn a_countdown_sheet_keeps_the_screen_lit_a_plain_one_does_not() {
+    for (img, lit) in [(unsigned_image(), true), (signed_image(), false)] {
+        let mut n = FakeNode::with_update();
+        let mut ui = sheet_at(&mut n, img.clone());
+        assert!(ui.fw_sheet_open());
+        let mut t = T + 1;
+        // Past the screen timeout, a second at a time, as the device ticks.
+        let end = t + ui.screen_timeout_ms() + 5_000;
+        while t < end {
+            t += 1_000;
+            ui.tick(&mut n, t);
+        }
+        assert_eq!(ui.screen_on(), lit, "{:?}", img.trust);
+        assert!(ui.fw_sheet_open());
+        // Once the sheet goes, the screen times out as ever.
+        if lit {
+            n.set_update(|v| v.state = UpdateState::Idle);
+            ui.sync(&mut n, t);
+            assert!(!ui.fw_sheet_open());
+            ui.tick(&mut n, t + ui.screen_timeout_ms() + 1_000);
+            assert!(!ui.screen_on());
+        }
+    }
+}
+
 #[test]
 fn a_decided_image_does_not_open_the_sheet_again_and_the_shade_brings_it_back() {
     let mut n = FakeNode::with_update();
@@ -787,7 +874,8 @@ fn the_qr_goes_when_the_window_closes_or_its_code_changes() {
     assert!(ui.toast_open());
     assert!(rows_of(&ui).iter().any(|r| matches!(
         r,
-        Row::Text { text, .. } if text.as_str() == "Web upload closed: too many wrong codes."
+        Row::Text { text, .. } if text.as_str()
+            == "Web upload closed: too many wrong codes. Someone on this network may be trying codes."
     )));
     // Opening the window again clears the reason.
     for _ in 0..6 {

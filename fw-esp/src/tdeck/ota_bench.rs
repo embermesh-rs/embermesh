@@ -27,6 +27,7 @@ use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use heapless::String as HString;
 use log::info;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use super::input::INPUT;
 use crate::chip::ota::{self as chip_ota, OtaError};
@@ -42,10 +43,10 @@ const UI_LINE_MAX: usize = 192;
 /// Room for the whole `ui state` reply.
 pub const STATE_MAX: usize = 640;
 
-/// WiFi settings from the console, waiting for the UI task. The password is wiped when dropped
-/// ([`Password`]).
+/// WiFi settings from the console, waiting for the UI task. Both are wiped where they lie when
+/// the UI task takes them ([`take_creds`]), and on drop.
 struct Creds {
-    ssid: HString<SSID_MAX>,
+    ssid: Zeroizing<HString<SSID_MAX>>,
     pwd: Password,
 }
 
@@ -74,16 +75,50 @@ pub enum CredsError {
 /// [`CredsError`] when a value does not fit the form.
 pub fn queue_creds(ssid: &[u8], pwd: &[u8]) -> Result<(), CredsError> {
     let ssid = core::str::from_utf8(ssid).map_err(|_| CredsError::Ssid)?;
-    let ssid = HString::<SSID_MAX>::try_from(ssid).map_err(|_| CredsError::Ssid)?;
-    let pwd_text = core::str::from_utf8(pwd).map_err(|_| CredsError::Pwd)?;
-    let mut p = Password::new();
-    for ch in pwd_text.chars() {
-        if !p.push(ch) {
-            return Err(CredsError::Pwd);
-        }
+    if ssid.len() > SSID_MAX {
+        return Err(CredsError::Ssid);
     }
-    CREDS.lock(|c| *c.borrow_mut() = Some(Creds { ssid, pwd: p }));
-    Ok(())
+    let pwd_text = core::str::from_utf8(pwd).map_err(|_| CredsError::Pwd)?;
+    if pwd_text.len() > em_ui::update::PWD_MAX {
+        return Err(CredsError::Pwd);
+    }
+    // Filled in place in the slot, so no copy of either is left on the way.
+    CREDS.lock(|c| {
+        let mut slot = c.borrow_mut();
+        wipe(&mut slot);
+        let c = slot.insert(Creds {
+            ssid: Zeroizing::new(HString::new()),
+            pwd: Password::new(),
+        });
+        // Both fit: their lengths were checked above.
+        let ok = c.ssid.push_str(ssid).is_ok() && pwd_text.chars().all(|ch| c.pwd.push(ch));
+        if ok {
+            Ok(())
+        } else {
+            wipe(&mut slot);
+            Err(CredsError::Pwd)
+        }
+    })
+}
+
+/// Wipes queued WiFi settings where they lie, then empties the slot.
+fn wipe(slot: &mut Option<Creds>) {
+    if let Some(c) = slot.as_mut() {
+        c.ssid.zeroize();
+        c.pwd.zeroize();
+    }
+    *slot = None;
+}
+
+/// Takes the queued WiFi settings: copies for the caller (wiped when they drop), and the
+/// queue's own wiped in place (a plain `take` would leave a copy in the static).
+fn take_creds() -> Option<(Zeroizing<HString<SSID_MAX>>, Zeroizing<Password>)> {
+    CREDS.lock(|c| {
+        let mut slot = c.borrow_mut();
+        let out = slot.as_ref().map(|c| (c.ssid.clone(), c.pwd.duplicate()));
+        wipe(&mut slot);
+        out
+    })
 }
 
 /// The input event a `ui key` name stands for.
@@ -112,21 +147,22 @@ pub fn send(ev: InputEvent) -> bool {
 /// The UI task's turn: saves queued WiFi settings through the UI's node, and publishes what
 /// the UI shows for `ui state`.
 pub fn ui_turn(ui: &Ui, node: &mut dyn UiNode) {
-    if let Some(c) = CREDS.lock(|c| c.borrow_mut().take()) {
+    if let Some((ssid, pwd)) = take_creds() {
         // The saved URL goes back unchanged, so the save changes the WiFi only.
         let url = node
             .update_view()
             .map(|v| v.settings.url.clone())
             .unwrap_or_default();
+        // The command's name is a plain string (the update page's own form): the save owns it.
         let r = node.update_cmd(UpdateCmd::SaveSettings {
-            ssid: c.ssid.clone(),
-            pwd: PwdChange::Set(c.pwd.duplicate()),
+            ssid: (*ssid).clone(),
+            pwd: PwdChange::Set(pwd),
             url,
             expected_sha: ShaChange::Keep,
         });
         info!(
             "ota bench: WiFi settings saved through the update page: {r:?} ({}-byte name)",
-            c.ssid.len()
+            ssid.len()
         );
     }
     let mut s = HString::<UI_LINE_MAX>::new();

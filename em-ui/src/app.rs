@@ -918,8 +918,9 @@ impl Ui {
         {
             self.flash = None;
         }
-        // A held button keeps the screen awake.
-        if self.hold.is_some() {
+        // A held button keeps the screen awake, and so does a decision that would otherwise
+        // run out unseen (two minutes at most).
+        if self.hold.is_some() || self.fw_holds_screen() {
             self.last_input_ms = now;
         }
         if self.screen_on
