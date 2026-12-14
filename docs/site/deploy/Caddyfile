@@ -4,6 +4,11 @@
 {
 	admin off
 	auto_https off
+	# Nothing to store: no certificates, no saved config. These keep Caddy from writing to its
+	# data and config dirs, so it runs cleanly on a read-only root even without the /tmp tmpfs.
+	persist_config off
+	storage_check off
+	storage_clean_interval off
 	servers {
 		# Trust X-Forwarded-* only from private ranges (the ingress proxy).
 		trusted_proxies static private_ranges
