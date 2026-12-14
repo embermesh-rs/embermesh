@@ -437,6 +437,16 @@ sd-bench = ["tdeck-ui"]
 # `EM_UI_SETTINGS_PROBE` (the walk) or `EM_UI_SETTINGS_PROBE_RESET` (brightness and screen
 # timeout back to their defaults only).
 settings-probe = ["tdeck-ui", "verbose-logs"]
+# Bench only, never in an image for use (built only by `cargo xtask build lilygo-tdeck companion
+# --ota-bench`, as `lilygo_tdeck_companion-ota-bench`; never in `build all`, a release or a
+# signed image; marks the image a bench image, which `cargo xtask sign` refuses): the USB
+# console of the T-Deck's update bench (`tdeck::ota_bench`). `wifi creds` saves the WiFi name
+# and password through the update page's settings save; `ui key`, `ui type` inject keyboard and
+# trackball events into the UI, so every update decision is still made on the real sheets with
+# the UI's capability; `ui state` prints the update state, INCLUDING the web window's code (a
+# per-window secret: this is what makes the image bench only); `bench panic` panics, so the
+# bench can make a new image fail its boots and roll back.
+ota-bench = ["handheld-ota", "verbose-logs"]
 # `radio_test_esp` only (needs `EM_TEST_RADIO`): the dev radio bring-up image. Never in a node image.
 radio-test = []
 # `ota_test_esp` only (needs EM_OTA_TEST_PKG_A and EM_OTA_TEST_PKG_B). Never in a node image.

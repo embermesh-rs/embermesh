@@ -147,7 +147,16 @@ pub struct Options {
     /// Bench only: add the `settings-probe` feature and write `<stem>-settings-probe` files.
     /// Set only for the T-Deck companion (see `cli`); [`features`] never adds it.
     pub settings_probe: bool,
+    /// Bench only: add the `ota-bench` feature and write `<stem>-ota-bench` files. Set only for
+    /// the T-Deck companion (see `cli`); [`features`] never adds it.
+    pub ota_bench: bool,
 }
+
+/// The file-name suffix of the T-Deck update bench image.
+pub const OTA_BENCH_SUFFIX: &str = "-ota-bench";
+/// Printed whenever the update bench image is built or flashed.
+pub const OTA_BENCH_WARNING: &str = "BENCH IMAGE (ota-bench): its USB console drives the update \
+     flow and prints the web upload window's code; never flash it to a node in use";
 
 /// The file-name suffix of the T-Deck settings-probe bench image.
 pub const SETTINGS_PROBE_SUFFIX: &str = "-settings-probe";
@@ -738,7 +747,9 @@ pub fn esp_elf_path(fw: &Path, img: &Image) -> PathBuf {
 pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built> {
     let chip = img.chip;
     let mut stem = img.stem(false);
-    let mut feats = features(img, false, opts.verbose).join(",");
+    // The update bench reads its log on the console: it keeps every record, as with VERBOSE=1
+    // (a plain companion compiles them out with `quiet-logs`).
+    let mut feats = features(img, false, opts.verbose || opts.ota_bench).join(",");
     if opts.settings_probe {
         if img.board != Board::LilygoTdeck || img.role != Role::Companion {
             return Err(Error::from(format!(
@@ -749,6 +760,17 @@ pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built>
         feats.push_str(",settings-probe");
         stem.push_str(SETTINGS_PROBE_SUFFIX);
         println!("    {SETTINGS_PROBE_WARNING}");
+    }
+    if opts.ota_bench {
+        if img.board != Board::LilygoTdeck || img.role != Role::Companion || opts.settings_probe {
+            return Err(Error::from(format!(
+                "--ota-bench only exists for the LilyGo T-Deck companion image, alone, not {}",
+                img.bin
+            )));
+        }
+        feats.push_str(",ota-bench");
+        stem.push_str(OTA_BENCH_SUFFIX);
+        println!("    {OTA_BENCH_WARNING}");
     }
     println!("==> {stem} (ESP32-S3, base {:#x})", img.base);
     let mut cargo = tools.command("cargo");
@@ -1118,7 +1140,13 @@ mod tests {
             for dev in [false, true] {
                 for verbose in [false, true] {
                     let f = features(i, dev, verbose);
-                    for bad in ["fault-test", "dev-stats", "dmg-test", "settings-probe"] {
+                    for bad in [
+                        "fault-test",
+                        "dev-stats",
+                        "dmg-test",
+                        "settings-probe",
+                        "ota-bench",
+                    ] {
                         assert!(
                             !f.contains(&bad),
                             "{} (dev {dev}, verbose {verbose}): {f:?}",

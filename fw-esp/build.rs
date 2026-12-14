@@ -119,6 +119,7 @@ const BENCH_FEATURES: &[&str] = &[
     "RADIO_TEST",
     "BRINGUP_RAK3112",
     "SETTINGS_PROBE",
+    "OTA_BENCH",
 ];
 
 /// The 32 bytes of 64 hex digits, or `None`.

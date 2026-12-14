@@ -252,6 +252,10 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
                 println!("    {}", crate::image::SETTINGS_PROBE_WARNING);
                 name.push_str(crate::image::SETTINGS_PROBE_SUFFIX);
             }
+            if args.ota_bench {
+                println!("    {}", crate::image::OTA_BENCH_WARNING);
+                name.push_str(crate::image::OTA_BENCH_SUFFIX);
+            }
             let elf = root.join("fw-esp/out").join(format!("{name}.elf"));
             if !elf.is_file() {
                 return Err(Error::from(format!(
@@ -261,6 +265,8 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
                     img.role,
                     if args.settings_probe {
                         " --settings-probe"
+                    } else if args.ota_bench {
+                        " --ota-bench"
                     } else {
                         ""
                     }
@@ -644,6 +650,7 @@ mod tests {
                 dmg_test: false,
                 crypto_v2: false,
                 settings_probe: false,
+                ota_bench: false,
             };
             // Refused before the (missing) image or the serial is looked at.
             let e = flash(Path::new("/nonexistent-root"), &args)
@@ -664,6 +671,7 @@ mod tests {
             dmg_test: false,
             crypto_v2: false,
             settings_probe: false,
+            ota_bench: false,
         };
         // Refused before the (missing) image is even looked for.
         let e = flash(

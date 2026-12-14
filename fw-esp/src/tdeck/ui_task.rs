@@ -268,6 +268,9 @@ mod normal {
         #[cfg(feature = "settings-probe")]
         let mut settings_probe = super::probe::Probe::new();
         loop {
+            // The update bench: the console's WiFi save, and what the UI shows for `ui state`.
+            #[cfg(feature = "ota-bench")]
+            super::super::ota_bench::ui_turn(ui, node);
             #[cfg(feature = "settings-probe")]
             if super::probe::ON && UI_BRIDGE.is_ready() && settings_probe.poll(node, now_ms()) {
                 // Keep the screen lit for the bench's photos of the brightness steps.
@@ -316,6 +319,9 @@ mod normal {
             } else {
                 wait_ms
             };
+            // The update bench takes the console's requests within half a second.
+            #[cfg(feature = "ota-bench")]
+            let wait_ms = wait_ms.min(super::super::ota_bench::TURN_MS);
             // The settings probe steps on a one-second tick.
             #[cfg(feature = "settings-probe")]
             let wait_ms = if super::probe::ON {

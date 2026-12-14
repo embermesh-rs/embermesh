@@ -762,6 +762,12 @@ impl Ui {
         self.toast.is_some()
     }
 
+    /// The app whose page is open in the Apps section (it stays open while another section is
+    /// shown), if any.
+    pub fn app_open(&self) -> Option<crate::screens::apps::AppId> {
+        self.apps.open.as_ref().map(Open::id)
+    }
+
     /// Simulator and test hook: ends the boot splash at once.
     #[cfg(any(test, feature = "sim"))]
     pub fn skip_splash(&mut self) {

@@ -9,7 +9,8 @@ use crate::screens::fwsheet::{GUARD_MS, Hit, Slot, slot_labels};
 use crate::screens::update::{self, Act, Row};
 use crate::sim::*;
 use crate::sim_fw::{
-    T, after_guard, home_ui, node_with, signed_image, tightest_image, unsigned_image, update_page,
+    T, after_guard, home_ui, node_with, open_update, signed_image, tightest_image, unsigned_image,
+    update_page,
 };
 use crate::update::*;
 use std::format;
@@ -55,6 +56,16 @@ fn slot_center(ui: &Ui, slot: Slot) -> (u16, u16) {
 }
 
 // ---- the decision guard ------------------------------------------------------------------------
+
+#[test]
+fn the_open_app_is_reported() {
+    use crate::screens::apps::AppId;
+    let mut n = node_with(UpdateState::Idle);
+    let mut ui = home_ui(&mut n);
+    assert_eq!(ui.app_open(), None);
+    open_update(&mut ui, &mut n, T);
+    assert_eq!(ui.app_open(), Some(AppId::Firmware));
+}
 
 #[test]
 fn the_sheet_opens_by_itself_with_discard_focused() {

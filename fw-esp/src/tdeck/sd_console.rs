@@ -23,6 +23,17 @@
 //! | `wifi status` | the WiFi state (the address, never a key), the holds and the internal heap |
 //! | `wifi mem` / `wifi mem reset` | internal heap free and lowest (`verbose-logs`), main stack |
 //!
+//! With `ota-bench` (the update bench; bench only, never in an image for use), the update
+//! flow can be driven with no hand on the device (`super::ota_bench`):
+//!
+//! | line | does |
+//! |---|---|
+//! | `wifi creds` | the next two lines are the WiFi name and password (never echoed), saved as the update page's form saves them |
+//! | `ui key <name>` | one event into the UI's input queue: `enter`, `esc`, `bksp`, `space`, `wake`, `up`, `down`, `left`, `right`, `click` |
+//! | `ui type <text>` | one key per character of `<text>` |
+//! | `ui state` | the update state, the WiFi, the booted slot and the UI's sheet; BENCH ONLY: the web window's address WITH its code |
+//! | `bench panic` | panics (a new image that fails its boots rolls back) |
+//!
 //! The passphrase of a backup is shown on the screen only (and logged in the `sd-bench` build).
 
 use core::fmt::Write as _;
@@ -46,6 +57,20 @@ pub struct SdConsole {
     /// The holds taken with `wifi hold`.
     #[cfg(feature = "handheld-ota")]
     holds: heapless::Vec<crate::handheld::wifi::HoldGuard, 4>,
+    /// `wifi creds`: the lines still to come (the name, then the password).
+    #[cfg(feature = "ota-bench")]
+    creds: Creds,
+}
+
+/// Where a `wifi creds` entry is.
+#[cfg(feature = "ota-bench")]
+enum Creds {
+    /// No entry.
+    Idle,
+    /// The next line is the WiFi name.
+    Ssid,
+    /// The next line is the password; the name came (`None`: longer than a WiFi name).
+    Pwd(Option<heapless::Vec<u8, { em_ui::update::SSID_MAX }>>),
 }
 
 impl core::fmt::Debug for SdConsole {
@@ -64,6 +89,8 @@ impl SdConsole {
             last_cr: false,
             #[cfg(feature = "handheld-ota")]
             holds: heapless::Vec::new(),
+            #[cfg(feature = "ota-bench")]
+            creds: Creds::Idle,
         }
     }
 
@@ -93,7 +120,26 @@ impl SdConsole {
     }
 
     fn end_line(&mut self) {
+        #[cfg(feature = "ota-bench")]
+        if !matches!(self.creds, Creds::Idle) {
+            let mut line = self.line.clone();
+            // A take would leave the bytes in the buffer's spare room: zero all of it.
+            self.line.clear();
+            let _ = self.line.resize(LINE_MAX, 0);
+            self.line.clear();
+            self.creds_line(&mut line);
+            return;
+        }
         let line = core::mem::take(&mut self.line);
+        #[cfg(feature = "ota-bench")]
+        if let Some(cmd) = line.strip_prefix(b"ui ") {
+            self.ui_command(cmd);
+            return;
+        }
+        #[cfg(feature = "ota-bench")]
+        if line.as_slice() == b"bench panic" {
+            panic!("ota bench: panic on request");
+        }
         if let Some(cmd) = line.strip_prefix(b"sd ") {
             self.command(cmd);
             return;
@@ -202,6 +248,12 @@ impl SdConsole {
                 self.holds.pop();
             }
             b"status" => {}
+            #[cfg(feature = "ota-bench")]
+            b"creds" => {
+                self.creds = Creds::Ssid;
+                self.reply(b"OK send the name, then the password, one line each");
+                return;
+            }
             b"mem" | b"mem reset" => {
                 #[cfg(feature = "verbose-logs")]
                 {
@@ -229,6 +281,75 @@ impl SdConsole {
             wifi::internal_free()
         );
         self.reply(r.as_bytes());
+    }
+}
+
+#[cfg(feature = "ota-bench")]
+impl SdConsole {
+    /// A line of a `wifi creds` entry: the name, then the password. Neither is echoed or
+    /// logged; the line buffer is wiped.
+    fn creds_line(&mut self, line: &mut heapless::Vec<u8, LINE_MAX>) {
+        use zeroize::Zeroize as _;
+        match core::mem::replace(&mut self.creds, Creds::Idle) {
+            Creds::Idle => {}
+            Creds::Ssid => {
+                self.creds = Creds::Pwd(heapless::Vec::from_slice(line).ok());
+                self.reply(b"OK name taken; now the password");
+            }
+            Creds::Pwd(ssid) => {
+                let r = match ssid {
+                    Some(ssid) => super::ota_bench::queue_creds(&ssid, line),
+                    None => Err(super::ota_bench::CredsError::Ssid),
+                };
+                let mut t = heapless::String::<80>::new();
+                let _ = match r {
+                    Ok(()) => write!(t, "OK queued for the update page's save (see the log)"),
+                    Err(e) => write!(t, "ERR {e:?}"),
+                };
+                self.reply(t.as_bytes());
+            }
+        }
+        line.as_mut_slice().zeroize();
+    }
+
+    /// A `ui ...` line (see the module docs).
+    fn ui_command(&mut self, cmd: &[u8]) {
+        use super::ota_bench;
+        if cmd == b"state" {
+            let s = ota_bench::state_line();
+            self.reply(s.as_bytes());
+            return;
+        }
+        if let Some(name) = cmd.strip_prefix(b"key ") {
+            match ota_bench::key(name) {
+                Some(ev) if ota_bench::send(ev) => self.reply(b"OK"),
+                Some(_) => self.reply(b"ERR input queue full"),
+                None => self.reply(
+                    b"ERR ui key: enter, esc, bksp, space, wake, up, down, left, right, click",
+                ),
+            }
+            return;
+        }
+        if let Some(text) = cmd.strip_prefix(b"type ") {
+            let mut sent = 0usize;
+            for &b in text {
+                if let Some(k) = em_ui::Key::from_keyboard_byte(b) {
+                    if !ota_bench::send(em_ui::InputEvent::Key(k)) {
+                        break;
+                    }
+                    sent += 1;
+                }
+            }
+            let mut r = heapless::String::<40>::new();
+            let _ = if sent == text.len() {
+                write!(r, "OK {sent} keys")
+            } else {
+                write!(r, "ERR input queue full after {sent} keys")
+            };
+            self.reply(r.as_bytes());
+            return;
+        }
+        self.reply(b"ERR ui: key <name>, type <text>, state");
     }
 }
 

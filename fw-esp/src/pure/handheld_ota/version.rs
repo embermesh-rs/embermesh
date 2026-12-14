@@ -82,6 +82,25 @@ mod tests {
     use super::*;
     use Ordering::{Equal, Greater, Less};
 
+    /// The controller compares a package's version (the header's, `VERSION_SHORT`) with the
+    /// build's bare `VERSION`. The display text `FIRMWARE_VERSION` (`EmberMesh v...`) is not a
+    /// version: compared against it, every package's order would be unknown, and a signed newer
+    /// image would need the typed code.
+    #[test]
+    fn a_package_version_compares_with_the_running_build() {
+        use embermesh::version::{
+            EMBERMESH_REVISION, FIRMWARE_VERSION, MESHCORE_BASE, VERSION, VERSION_SHORT,
+        };
+        let next = std::format!("v{MESHCORE_BASE}.{}", EMBERMESH_REVISION + 1);
+        assert_eq!(compare(&next, VERSION), Some(Greater));
+        assert_eq!(compare(VERSION_SHORT, VERSION), Some(Equal));
+        if EMBERMESH_REVISION > 0 {
+            let prev = std::format!("v{MESHCORE_BASE}.{}", EMBERMESH_REVISION - 1);
+            assert_eq!(compare(&prev, VERSION), Some(Less));
+        }
+        assert_eq!(compare(&next, FIRMWARE_VERSION), None);
+    }
+
     #[test]
     fn numbers_compare_part_by_part() {
         assert_eq!(compare("1.19.0.2", "1.19.0.1"), Some(Greater));

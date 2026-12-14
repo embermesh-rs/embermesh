@@ -144,7 +144,8 @@ fn info_of(h: &OtaHeader, trust: Trust) -> PackageInfo {
     // The header's text field is at most 16 bytes, the capacity.
     let _ = version.push_str(text);
     PackageInfo {
-        newer: version::compare(&version, crate::FIRMWARE_VERSION),
+        // The bare version (`1.19.0.1`): the display text `FIRMWARE_VERSION` is not a version.
+        newer: version::compare(&version, embermesh::version::VERSION),
         version,
         trust,
         image_len: h.image_len,

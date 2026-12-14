@@ -63,6 +63,10 @@ hang-test; a companion also keeps its logs at DEBUG, as with VERBOSE=1).
 --settings-probe (build and flash, lilygo-tdeck companion only) is a bench image that changes
 the node's settings on a script (fw-esp/out/lilygo_tdeck_companion-settings-probe.*); never in
 `build all` or a signed image, never on a node in use.
+--ota-bench (build and flash, lilygo-tdeck companion only) is the update bench image: its USB
+console drives the update flow and PRINTS the web upload window's code
+(fw-esp/out/lilygo_tdeck_companion-ota-bench.*); never in `build all` or a signed image, never on
+a node in use.
 `build all` also builds the ESP32-S3 images; --no-esp leaves them out (it says so).
 Environment: ONLY=\"bin ...\" (build all), VERBOSE=1, UF2CONV=<path>, SOURCE_DATE_EPOCH,
 EMBERMESH_ALLOW_NO_GIT=1.
@@ -78,7 +82,7 @@ partition table, or a `-merged.bin` from 0x0, which also needs --replace-bootloa
 `.bin` below the bond store. xtask cannot check which board a file was built for, so
 --image-for <board> is your statement of it; it must be the board flashed. --serial and --backup <dir>, a current
 `cargo xtask backup` of this node, are required. Go back with `cargo xtask restore`. It takes no role, --image, --dev,
---dmg-test, --crypto-v2, --settings-probe or --erase-data.
+--dmg-test, --crypto-v2, --settings-probe, --ota-bench or --erase-data.
 backup, restore, recover: the nRF54L15 (xiao54), the nRF52840 and the ESP32-S3 boards work.
 For xiao54, --serial is the probe selector VID:PID:SERIAL (default: NRF54_PROBE); xiao54lr
 (its LR2021 images differ from the default probe's SX1262 board) requires --serial, with no
@@ -229,6 +233,10 @@ pub struct BuildArgs {
     /// Bench only: the T-Deck companion with the `settings-probe` feature (it changes the node's
     /// settings), written under a `-settings-probe` name. Never part of `build all`.
     pub settings_probe: bool,
+    /// Bench only: the T-Deck companion with the `ota-bench` feature (its console drives the
+    /// update flow and prints the web window's code), written under a `-ota-bench` name. Never
+    /// part of `build all`.
+    pub ota_bench: bool,
 }
 
 /// Arguments of `flash`.
@@ -251,6 +259,8 @@ pub struct FlashArgs {
     /// Bench only: flash the `-settings-probe` image `build --settings-probe` wrote (T-Deck
     /// companion).
     pub settings_probe: bool,
+    /// Bench only: flash the `-ota-bench` image `build --ota-bench` wrote (T-Deck companion).
+    pub ota_bench: bool,
 }
 
 /// Arguments of `flash <board> --foreign <file>`.
@@ -507,6 +517,7 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
     }
     let (mut dev, mut target_kib, mut fail_kib, mut no_esp) = (false, None, None, false);
     let (mut dmg_test, mut crypto_v2, mut settings_probe) = (false, false, false);
+    let mut ota_bench = false;
     let mut extras = Vec::new();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -515,6 +526,7 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
             "--dmg-test" => dmg_test = true,
             "--crypto-v2" => crypto_v2 = true,
             "--settings-probe" => settings_probe = true,
+            "--ota-bench" => ota_bench = true,
             "--target-kib" => target_kib = Some(kib("--target-kib", it.next())?),
             "--fail-kib" => fail_kib = Some(kib("--fail-kib", it.next())?),
             "--bringup" => push_once(&mut extras, extra(Board::Xiao, Role::Bringup)),
@@ -555,6 +567,13 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
                     .into(),
             );
         }
+        if ota_bench {
+            return Err(
+                "--ota-bench is a bench option: it builds the T-Deck companion only, never \
+                        `build all`"
+                    .into(),
+            );
+        }
         Selection::All
     } else {
         if no_esp {
@@ -580,6 +599,8 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         check_nrf52_companion("--dmg-test", dmg_test, image)?;
         check_nrf52_companion("--crypto-v2", crypto_v2, image)?;
         check_tdeck_companion("--settings-probe", settings_probe, image)?;
+        check_tdeck_companion("--ota-bench", ota_bench, image)?;
+        check_one_bench(settings_probe, ota_bench)?;
         Selection::One(image, dev)
     };
     Ok(Command::Build(BuildArgs {
@@ -591,6 +612,7 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         dmg_test,
         crypto_v2,
         settings_probe,
+        ota_bench,
     }))
 }
 
@@ -628,6 +650,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
     let (mut dev, mut serial, mut positional, mut file) = (false, None, Vec::new(), None);
     let (mut erase_data, mut backup) = (false, None);
     let (mut dmg_test, mut crypto_v2, mut settings_probe) = (false, false, false);
+    let mut ota_bench = false;
     let (mut foreign, mut replace_bootloader, mut built_for) = (None, false, None);
     // Flags the --foreign path refuses to see twice (the other paths keep the last value).
     const ONCE: [&str; 5] = [
@@ -654,6 +677,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
             "--dmg-test" => dmg_test = true,
             "--crypto-v2" => crypto_v2 = true,
             "--settings-probe" => settings_probe = true,
+            "--ota-bench" => ota_bench = true,
             "--erase-data" => erase_data = true,
             "--backup" => backup = Some(it.next().ok_or("--backup needs a directory")?),
             "--image" => file = Some(it.next().ok_or("--image needs a file")?),
@@ -672,6 +696,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
             (dmg_test, "--dmg-test"),
             (crypto_v2, "--crypto-v2"),
             (settings_probe, "--settings-probe"),
+            (ota_bench, "--ota-bench"),
             (erase_data, "--erase-data"),
         ];
         if let Some((_, flag)) = refused.iter().find(|(set, _)| *set) {
@@ -715,6 +740,9 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         if settings_probe {
             return Err("--settings-probe goes with <board> <role>, not with --image".into());
         }
+        if ota_bench {
+            return Err("--ota-bench goes with <board> <role>, not with --image".into());
+        }
         if file.starts_with('-') {
             return Err("file name must not start with '-'".into());
         }
@@ -741,6 +769,8 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
     check_nrf52_companion("--dmg-test", dmg_test, image)?;
     check_nrf52_companion("--crypto-v2", crypto_v2, image)?;
     check_tdeck_companion("--settings-probe", settings_probe, image)?;
+    check_tdeck_companion("--ota-bench", ota_bench, image)?;
+    check_one_bench(settings_probe, ota_bench)?;
     check_esp_options(image.board, erase_data, backup.as_deref())?;
     Ok(Command::Flash(FlashArgs {
         image,
@@ -751,6 +781,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         dmg_test,
         crypto_v2,
         settings_probe,
+        ota_bench,
     }))
 }
 
@@ -837,6 +868,14 @@ fn check_tdeck_companion(flag: &str, set: bool, image: &Image) -> Result<(), Str
             "{flag} only exists for the LilyGo T-Deck companion image, not {}",
             image.bin
         ));
+    }
+    Ok(())
+}
+
+/// The T-Deck bench images are one each: `--settings-probe` and `--ota-bench` do not combine.
+fn check_one_bench(settings_probe: bool, ota_bench: bool) -> Result<(), String> {
+    if settings_probe && ota_bench {
+        return Err("--settings-probe and --ota-bench are separate bench images; pick one".into());
     }
     Ok(())
 }
@@ -1171,6 +1210,89 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(e.contains("T-Deck"), "{e}");
+    }
+
+    #[test]
+    fn ota_bench_is_a_bench_option_for_the_tdeck_companion() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        match parse(s(&["build", "lilygo-tdeck", "companion", "--ota-bench"])) {
+            Ok(Command::Build(a)) => assert!(a.ota_bench && !a.settings_probe),
+            other => panic!("{other:?}"),
+        }
+        match parse(s(&["build", "lilygo-tdeck", "companion"])) {
+            Ok(Command::Build(a)) => assert!(!a.ota_bench),
+            other => panic!("{other:?}"),
+        }
+        let all = parse(s(&["build", "all", "--ota-bench"])).unwrap_err();
+        assert!(all.contains("never"), "{all}");
+        for bad in [
+            ["build", "xiao-esp32s3", "companion", "--ota-bench"],
+            ["build", "xiao", "companion", "--ota-bench"],
+            ["build", "lilygo-tdeck", "bringup", "--ota-bench"],
+        ] {
+            let e = parse(s(&bad)).unwrap_err();
+            assert!(e.contains("T-Deck"), "{e}");
+        }
+        let both = [
+            "build",
+            "lilygo-tdeck",
+            "companion",
+            "--ota-bench",
+            "--settings-probe",
+        ];
+        assert!(parse(s(&both)).unwrap_err().contains("pick one"));
+        let flash = |extra: &[&str]| {
+            let mut v = vec![
+                "flash",
+                "lilygo-tdeck",
+                "companion",
+                "--serial",
+                "AA:BB:CC:DD:EE:FF",
+            ];
+            v.extend_from_slice(extra);
+            parse(s(&v))
+        };
+        match flash(&["--ota-bench"]) {
+            Ok(Command::Flash(a)) => assert!(a.ota_bench && !a.settings_probe),
+            other => panic!("{other:?}"),
+        }
+        match flash(&[]) {
+            Ok(Command::Flash(a)) => assert!(!a.ota_bench),
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            flash(&["--ota-bench", "--settings-probe"])
+                .unwrap_err()
+                .contains("pick one")
+        );
+        let e = parse(s(&[
+            "flash",
+            "xiao-esp32s3",
+            "companion",
+            "--ota-bench",
+            "--serial",
+            "AA:BB:CC:DD:EE:FF",
+        ]))
+        .unwrap_err();
+        assert!(e.contains("T-Deck"), "{e}");
+        let e = parse(s(&[
+            "flash",
+            "lilygo-tdeck",
+            "--image",
+            "x.elf",
+            "--ota-bench",
+        ]))
+        .unwrap_err();
+        assert!(e.contains("--image"), "{e}");
+        let e = parse(s(&[
+            "flash",
+            "lilygo-tdeck",
+            "--foreign",
+            "x.bin",
+            "--ota-bench",
+        ]))
+        .unwrap_err();
+        assert!(e.contains("--ota-bench"), "{e}");
     }
 
     #[test]

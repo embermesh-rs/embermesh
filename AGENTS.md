@@ -133,6 +133,7 @@ cargo clippy --locked --release --bins --features ota-ap,rs232-bridge -- -D warn
 cargo clippy --locked --release --bins --features espnow-bridge -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features tdeck-ui -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-ota -- -D warnings
+cargo clippy --locked --release --bin lilygo_tdeck_companion --features ota-bench -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_ui_stress --features ui-stress -- -D warnings
 cargo build --locked --release
 ```
@@ -246,11 +247,16 @@ A mistake here can brick a board or flash someone else's.
   board can still be backed up, check the by-id serial is that board's, and once EmberMesh runs,
   use `cargo xtask restore --data-only` if its data needs putting back. Only EmberMesh packages
   go this way; foreign images still go through `flash --foreign`.
-- Bench features `dev-stats`, `fault-test`, `dmg-test`, `sd-bench` and `settings-probe` of `fw-esp`
-  never go into an image you flash to a node the user uses (`sd-bench` logs every T-Deck backup
+- Bench features `dev-stats`, `fault-test`, `dmg-test`, `sd-bench`, `settings-probe` and `ota-bench`
+  of `fw-esp` never go into an image you flash to a node the user uses (`sd-bench` logs every T-Deck backup
   passphrase; it compiles only together with `ui-stress`; `settings-probe` changes the node's
   settings on a script, and only `cargo xtask build lilygo-tdeck companion --settings-probe` builds
-  it, as a `-settings-probe` image, never in `build all` or a signed image). The same goes for `dmg-test` on nRF52840: only
+  it, as a `-settings-probe` image, never in `build all` or a signed image; `ota-bench` is the T-Deck
+  update bench: its USB console injects keys into the UI, saves WiFi settings and prints the web
+  upload window's code, and only `cargo xtask build lilygo-tdeck companion --ota-bench` builds it,
+  as an `-ota-bench` image, never in `build all`, a release or a signed image; its hardware test is
+  `fw-esp/tools/hil/tdeck-ota/tdeck-ota.sh`, which follows the WiFi env-file rules of "Observer
+  hardware tests" and uses throwaway OTA keys only). The same goes for `dmg-test` on nRF52840: only
   `cargo xtask build <board> companion --dmg-test` builds it (a `-dmg-test` image, never in
   `build all`), for the bench. The experimental `crypto-v2` companion is kept out the same way:
   only `cargo xtask build <board> companion --crypto-v2` builds it (a `-cryptov2` image, nRF52840
@@ -284,7 +290,7 @@ reflash every node in the field.
   repo), built into the test image with `EM_OTA_PUBKEY=<its public key>`. Never test with the
   release key, and never put the release key on a bench.
 - `cargo xtask sign` refuses dev images (no key built in), bench images (`fault-test`,
-  `dev-stats`, `dmg-test`, `settings-probe`) and images built for another key. Do not work around this. A dev image accepts
+  `dev-stats`, `dmg-test`, `settings-probe`, `ota-bench`) and images built for another key. Do not work around this. A dev image accepts
   unsigned updates from anyone in range: never flash one to a node the user uses.
 - Release signing happens only in the Release workflow, in the protected `release` environment (the
   variable `EM_OTA_PUBKEY`, the secret `EM_OTA_SIGNING_KEY`). Do not move the secret elsewhere, add
