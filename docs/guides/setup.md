@@ -179,6 +179,33 @@ as an admin.
 All commands are in [cli.md](../cli.md). To update the node later without a cable, see
 [ota.md](../ota.md).
 
+## Common questions
+
+### Why does the node show the wrong time?
+
+The node's clock runs in UTC, as in MeshCore. `clock` and `time` on the CLI always show UTC. The
+screen shows local time only after you set your offset from UTC in hours:
+
+```text
+set tz.offset -7
+```
+
+Quarter hours are allowed, for example `5.75`. The offset is manual: there is no automatic
+daylight saving, so change it yourself when the clocks change.
+
+The app's time sync sends UTC, and the node never moves its clock backwards. A clock that looks
+a few hours ahead is usually correct UTC shown without an offset. See [cli.md](../cli.md#clock).
+
+### Why does the app show an old GPS position?
+
+The app reads its node's own position only when it connects. The companion protocol has no
+"position changed" message, in MeshCore, ZephCore or EmberMesh, so disconnect and reconnect
+after you move to see the new position.
+
+To share the position with other nodes, set what adverts carry with `set advert.loc share` (or
+`gps advert share`), and allow location in the app's telemetry settings. See
+[cli.md](../cli.md#gps).
+
 ## Where to go next
 
 - [cli.md](../cli.md): every command and setting.
