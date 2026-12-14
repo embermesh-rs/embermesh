@@ -115,7 +115,24 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             match c.send_message(h, &key, ts, attempt, text) {
                 Ok(s) => {
                     if s.token != 0 {
-                        h.add_pending_ack(s.token, key, now);
+                        // As for a text from the app: a direct text records the stored route
+                        // it went over, so its ACK or its miss counts for that route.
+                        let route = match s.route {
+                            SendRoute::Direct => c
+                                .tables()
+                                .lookup_contact_by_pub_key(&key, key.len())
+                                .map_or(super::handler::AckRoute::Flood, |ct| {
+                                    super::handler::AckRoute::Direct {
+                                        route_fp: super::route_hold::route_fingerprint(
+                                            &ct.out_path,
+                                            ct.out_path_len,
+                                        ),
+                                        wait_ms: s.est_timeout_ms,
+                                    }
+                                }),
+                            SendRoute::Flood => super::handler::AckRoute::Flood,
+                        };
+                        h.add_pending_ack(s.token, key, route, now);
                     }
                     UiReply::DmSent {
                         ts,

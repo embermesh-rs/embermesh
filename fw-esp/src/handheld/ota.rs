@@ -536,8 +536,8 @@ pub fn web_url() -> Option<Zeroizing<WebUrl>> {
 
 /// Longest WiFi name, bytes.
 pub const SSID_MAX: usize = 32;
-/// Longest WiFi password (a passphrase of up to 63 bytes, or a 64-digit hex key).
-pub const PWD_MAX: usize = 64;
+/// Longest WiFi password: what the prefs keep (63 bytes; the 64th is the terminator).
+pub const PWD_MAX: usize = crate::pure::handheld_ota::ui_view::PREFS_PWD_MAX;
 
 /// The update settings as the UI shows them (the password never: only whether one is saved).
 /// `Debug` hides the URL (it may carry a token) and the name.

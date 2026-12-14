@@ -46,7 +46,7 @@ pub type Label = String<LABEL_MAX>;
 
 /// A string that must not reach a log: the update URL, the web page address (it carries the
 /// session token) and the hotspot key. `Debug` prints `<redacted>`; the text is read through
-/// [`Secret::as_str`], on screen only.
+/// [`Secret::as_str`], on screen only. The bytes are wiped when it is dropped.
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct Secret<const N: usize>(String<N>);
 
@@ -75,6 +75,12 @@ impl<const N: usize> Secret<N> {
     /// Whether it is empty.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+}
+
+impl<const N: usize> Drop for Secret<N> {
+    fn drop(&mut self) {
+        self.0.zeroize();
     }
 }
 
@@ -689,6 +695,24 @@ impl UpdateErr {
 mod tests {
     use super::*;
     use alloc::format;
+
+    #[test]
+    fn secret_wipes_on_drop() {
+        use core::mem::{ManuallyDrop, size_of};
+        let mut slot = ManuallyDrop::new(Secret::<8>::from_str_lossy("hunter22"));
+        let copy = (*slot).clone();
+        // SAFETY: `slot` is dropped exactly once and never used as a `Secret` again; only its
+        // bytes are read afterwards, as plain `u8` (a `Secret<8>` is a length and 8 bytes, with
+        // no padding, so every byte is initialised).
+        let bytes = unsafe {
+            ManuallyDrop::drop(&mut slot);
+            core::slice::from_raw_parts((&raw const *slot).cast::<u8>(), size_of::<Secret<8>>())
+        };
+        assert!(!bytes.windows(8).any(|w| w == b"hunter22"));
+        assert!(bytes.iter().all(|&b| b == 0));
+        // The clone is a separate copy and keeps its text.
+        assert_eq!(copy.as_str(), "hunter22");
+    }
 
     #[test]
     fn secrets_never_print() {

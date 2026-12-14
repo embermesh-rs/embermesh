@@ -73,11 +73,11 @@ pub mod spike;
 #[cfg(feature = "tdeck-ui")]
 pub mod tdeck;
 // The T-Deck companion: no WiFi station of the uplink's or the XIAO companion's, no bridge, and
-// the OTA hotspot only with the handheld's own WiFi (`handheld-ota`).
+// no OTA hotspot (`ota-ap`): `handheld-ota` does not enable it.
 #[cfg(all(
     feature = "tdeck-ui",
     any(
-        all(feature = "ota-ap", not(feature = "handheld-ota")),
+        feature = "ota-ap",
         feature = "wifi-station",
         feature = "companion-wifi",
         feature = "coex-spike",
@@ -86,7 +86,7 @@ pub mod tdeck;
     )
 ))]
 compile_error!(
-    "feature `tdeck-ui` does not go with `ota-ap` (except through `handheld-ota`), `wifi`, `companion-wifi`, `coex-spike` or a bridge"
+    "feature `tdeck-ui` does not go with `ota-ap`, `wifi`, `companion-wifi`, `coex-spike` or a bridge"
 );
 // coex-spike: the MbedTLS profile is chosen by exactly one feature (see Cargo.toml).
 #[cfg(all(

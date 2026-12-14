@@ -238,6 +238,11 @@ pub const fn upload_failure(r: Reason) -> (u16, &'static str) {
 /// Seconds a client has to send its request head. Shorter than the OTA hotspot page's ten: a
 /// browser sends its head at once, and with only two listeners a client that sends slowly would
 /// hold the page from everyone else for the whole wait.
+///
+/// Known availability limit: a LAN client that reconnects every 5 s can keep both web-window
+/// listeners busy. That blocks the page and the status polls only, never a flash write or a
+/// decision. There is deliberately no per-IP limit, because the page polls `/api/status` from
+/// the same IP during an upload.
 pub const HEAD_TIMEOUT_S: u64 = 5;
 
 /// The text of a staged upload's `202`.

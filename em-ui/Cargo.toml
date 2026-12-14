@@ -17,7 +17,7 @@ logogen = ["dep:png"]
 
 [dependencies]
 embedded-graphics-core = { version = "0.4", default-features = false }
-heapless = "0.9"
+heapless = { version = "0.9", features = ["zeroize"] }
 fontdue = { version = "=0.9.5", optional = true }
 png = { version = "0.17", optional = true }
 zeroize = { version = "1.9", default-features = false }
