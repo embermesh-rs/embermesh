@@ -20,6 +20,15 @@ embermesh = { path = "../../embermesh" }
 em-maint = { path = "../../em-maint" }
 heapless = "0.9"
 
+[dev-dependencies]
+# PNG output of the `render_screens` example (same crate and version as em-ui's simulator).
+png = "0.17"
+
+[[example]]
+name = "render_screens"
+# Run the example's own tests (it renders every screen) under `cargo test`.
+test = true
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 missing_docs = "warn"
