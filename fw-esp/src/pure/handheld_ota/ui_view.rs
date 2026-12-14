@@ -23,7 +23,7 @@ use core::cmp::Ordering;
 use core::fmt::Write as _;
 
 use em_ui::update::{
-    Decision as UiDecision, FailReason, Label, PendingImage, PwdChange, ShaChange,
+    Decision as UiDecision, FailReason, LABEL_MAX, Label, PendingImage, PwdChange, ShaChange,
     Trust as UiTrust, URL_MAX_WITH_SHA as UI_URL_MAX_WITH_SHA, UpdateCmd, UpdateErr,
     UpdateSettings, UpdateSource, UpdateState, UpdateView, VersionCmp, Via,
 };
@@ -93,9 +93,13 @@ pub const fn fail_reason(r: Reason, expected_sha: bool) -> FailReason {
     }
 }
 
-/// Where an image came from: the way, and the other end (the URL's host, the web client's
+/// What a URL label adds when a redirect led elsewhere.
+const VIA_REDIRECT: &str = " via redirect";
+
+/// Where an image came from: the way, and the other end (the URL's host, with
+/// [`VIA_REDIRECT`] when the image came from elsewhere through `redirected`; the web client's
 /// address; nothing is known of a Bluetooth peer yet).
-pub fn source(src: Source, url: &str) -> UpdateSource {
+pub fn source(src: Source, url: &str, redirected: bool) -> UpdateSource {
     let mut label = Label::new();
     let via = match src {
         Source::Web {
@@ -104,9 +108,16 @@ pub fn source(src: Source, url: &str) -> UpdateSource {
             let _ = write!(label, "{a}.{b}.{c}.{d}");
             Via::Web
         }
-        Source::Url => {
+        Source::Url { .. } => {
             if let Ok(u) = parse_url(url) {
-                label = text(u.host);
+                if redirected {
+                    // The host is cut so the note always fits.
+                    let host: heapless::String<{ LABEL_MAX - VIA_REDIRECT.len() }> = text(u.host);
+                    let _ = label.push_str(&host);
+                    let _ = label.push_str(VIA_REDIRECT);
+                } else {
+                    label = text(u.host);
+                }
             }
             Via::Url
         }
@@ -128,8 +139,10 @@ pub struct Ctx<'a> {
     pub left_s: Option<u32>,
     /// The server's status of the failure shown (`Machine::http_status`).
     pub http_status: Option<u16>,
-    /// The URL fetch went over TLS, which does not verify the server (`Machine::url_tls`).
-    pub https: bool,
+    /// A hop of the URL fetch was plain `http`: not encrypted (`Machine::url_plain`).
+    pub plain: bool,
+    /// The URL fetch followed a redirect (`Machine::url_redirected`).
+    pub redirected: bool,
 }
 
 /// The waiting image as the decision sheet shows it.
@@ -144,10 +157,12 @@ pub fn pending(info: &PackageInfo, keys: &KeyFacts, src: Source, ctx: &Ctx<'_>) 
         // Equal to the flash read-back's hash: the image was staged only after they matched.
         sha256: info.sha256,
         no_key: !keys.has_key,
-        // The URL fetcher's TLS checks no certificate: say so for what it downloaded.
-        https_unverified: src == Source::Url && ctx.https,
+        // The URL fetcher verifies no server (its TLS checks no certificate, plain http has
+        // none): say so for everything it downloaded, and that plain http is not encrypted.
+        https_unverified: matches!(src, Source::Url { .. }) && !ctx.plain,
+        plain_http: matches!(src, Source::Url { .. }) && ctx.plain,
         downgrade_from: not_newer.then(|| text(ctx.running)),
-        source: source(src, ctx.url),
+        source: source(src, ctx.url, ctx.redirected),
         custom,
         // The controller sets a deadline only for the typed confirmation; never shown otherwise.
         left_s: if custom { ctx.left_s } else { None },
@@ -183,7 +198,7 @@ pub fn state(s: &State, ctx: &Ctx<'_>) -> UpdateState {
             resumes,
             resuming,
         } => UpdateState::Receiving {
-            source: source(*src, ctx.url),
+            source: source(*src, ctx.url, ctx.redirected),
             got: *got,
             total: *total,
             resumes: *resumes,
@@ -590,7 +605,8 @@ mod tests {
             expected_sha: false,
             left_s,
             http_status: None,
-            https: false,
+            plain: false,
+            redirected: false,
         }
     }
 
@@ -700,14 +716,20 @@ mod tests {
     #[test]
     fn the_source_names_the_other_end() {
         let i = info(Trust::Unsigned, None);
-        let p = img(state(&waiting(i.clone(), OURS, Source::Url), &ctx(None)));
+        let p = img(state(
+            &waiting(i.clone(), OURS, Source::Url { fetch: 1 }),
+            &ctx(None),
+        ));
         assert_eq!(p.source.via, Via::Url);
         assert_eq!(p.source.label.as_str(), "dl.example.org");
         let c = Ctx {
             url: "not a url",
             ..ctx(None)
         };
-        let p = img(state(&waiting(i.clone(), OURS, Source::Url), &c));
+        let p = img(state(
+            &waiting(i.clone(), OURS, Source::Url { fetch: 1 }),
+            &c,
+        ));
         assert!(p.source.label.is_empty());
         let p = img(state(&waiting(i, OURS, Source::Ble), &ctx(None)));
         assert_eq!(p.source.via, Via::Ble);
@@ -1016,14 +1038,40 @@ mod tests {
     }
 
     #[test]
-    fn only_a_url_image_over_tls_is_marked_unverified() {
+    fn every_url_image_is_marked_unverified_and_plain_http_unencrypted() {
+        const URL: Source = Source::Url { fetch: 1 };
         let i = info(Trust::Unsigned, None);
         let mut c = ctx(None);
-        c.https = true;
-        assert!(img(state(&waiting(i.clone(), OURS, Source::Url), &c)).https_unverified);
-        assert!(!img(state(&waiting(i.clone(), OURS, WEB), &c)).https_unverified);
-        c.https = false;
-        assert!(!img(state(&waiting(i, OURS, Source::Url), &c)).https_unverified);
+        let p = img(state(&waiting(i.clone(), OURS, URL), &c));
+        assert!(p.https_unverified && !p.plain_http);
+        c.plain = true;
+        let p = img(state(&waiting(i.clone(), OURS, URL), &c));
+        assert!(!p.https_unverified && p.plain_http);
+        // The web page and Bluetooth are not the URL's.
+        for src in [WEB, Source::Ble] {
+            let p = img(state(&waiting(i.clone(), OURS, src), &c));
+            assert!(!p.https_unverified && !p.plain_http);
+        }
+    }
+
+    #[test]
+    fn a_redirected_url_image_says_so_in_its_label() {
+        const URL: Source = Source::Url { fetch: 1 };
+        let i = info(Trust::Unsigned, None);
+        let mut c = ctx(None);
+        c.redirected = true;
+        let p = img(state(&waiting(i.clone(), OURS, URL), &c));
+        assert_eq!(p.source.label.as_str(), "dl.example.org via redirect");
+        // A long host is cut, the note kept.
+        let long = "https://a-very-long-host-name-for-updates.example.org/x.ota";
+        c.url = long;
+        let p = img(state(&waiting(i.clone(), OURS, URL), &c));
+        assert!(p.source.label.ends_with(VIA_REDIRECT));
+        assert!(p.source.label.starts_with("a-very-long-host"));
+        assert_eq!(p.source.label.len(), LABEL_MAX);
+        // Not for the web page.
+        let p = img(state(&waiting(i, OURS, WEB), &c));
+        assert!(!p.source.label.contains("redirect"));
     }
 
     #[test]
@@ -1294,7 +1342,7 @@ mod tests {
         assert_eq!(d.confirm_left_s, Some(39));
         let mut e = view();
         e.state = UpdateState::Receiving {
-            source: source(WEB, ""),
+            source: source(WEB, "", false),
             got: 1,
             total: 2,
             resumes: 0,

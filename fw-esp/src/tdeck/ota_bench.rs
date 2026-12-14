@@ -318,7 +318,7 @@ pub fn state_line() -> HString<STATE_MAX> {
             )
         }
         State::Activated { info } => write!(s, "Activated(v={})", info.version),
-        State::Failed(r) => match ota::url_facts().0 {
+        State::Failed(r) => match ota::url_facts().http_status {
             Some(code) => write!(s, "Failed({} http={code})", r.as_str()),
             None => write!(s, "Failed({})", r.as_str()),
         },

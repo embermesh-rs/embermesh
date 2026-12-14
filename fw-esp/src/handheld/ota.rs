@@ -169,47 +169,70 @@ pub fn check_header(raw: &[u8; HEADER_LEN], content_len: u32) -> Result<PackageI
 
 // --- The update URL's fetch (`crate::handheld::fetch`) ------------------------------------------
 
-/// Starts a fetch from the update URL (see `Machine::url_start`): the header an earlier check
-/// found, if any.
+/// Starts a fetch from the update URL (see `Machine::url_start`): its id, and the header an
+/// earlier check found, if any.
 ///
 /// # Errors
 ///
 /// [`Reason::Busy`].
-pub(crate) fn url_start() -> Result<Option<PackageInfo>, Reason> {
+pub(crate) fn url_start() -> Result<(u32, Option<PackageInfo>), Reason> {
     with(Machine::url_start)
 }
 
-/// Whether the URL fetch is still wanted (not cancelled).
-pub(crate) fn url_running() -> bool {
-    with(|m| m.url_running())
+/// Whether URL fetch `id` is still wanted (not cancelled, not replaced, its session running).
+pub(crate) fn url_running(id: u32) -> bool {
+    with(|m| m.url_running(id))
 }
 
-/// Checks the header the URL check read (see [`check_header`]) and shows it as checked, or
+/// Checks the header URL check `id` read (see [`check_header`]) and shows it as checked, or
 /// why it is refused.
 ///
 /// # Errors
 ///
-/// The reason: the header's, [`Reason::Signature`] (the URL would not install it), or
-/// [`Reason::Cancelled`].
-pub(crate) fn url_checked(raw: &[u8; HEADER_LEN], content_len: u32) -> Result<PackageInfo, Reason> {
+/// [`Reason::Cancelled`] (that fetch no longer runs; nothing changes), the header's reason, or
+/// [`Reason::Signature`] (the URL would not install it).
+pub(crate) fn url_checked(
+    id: u32,
+    raw: &[u8; HEADER_LEN],
+    content_len: u32,
+) -> Result<PackageInfo, Reason> {
+    if !url_running(id) {
+        return Err(Reason::Cancelled);
+    }
     let info = check_header(raw, content_len)?;
-    with(|m| m.url_checked(info.clone()))?;
+    with(|m| m.url_checked(id, info.clone()))?;
     Ok(info)
 }
 
-/// Ends a URL fetch that failed before its session started.
-pub(crate) fn url_failed(reason: Reason, http_status: Option<u16>) {
-    with(|m| m.url_failed(reason, http_status));
+/// Ends URL fetch `id`, failed before its session started (nothing when it no longer runs).
+pub(crate) fn url_failed(id: u32, reason: Reason, http_status: Option<u16>) {
+    with(|m| m.url_failed(id, reason, http_status));
 }
 
-/// Records that the URL fetch goes over TLS (no server verification).
-pub(crate) fn set_url_tls() {
-    with(Machine::set_url_tls);
+/// Records a connection of URL fetch `id`: over TLS or plain `http`, after a redirect or not.
+pub(crate) fn url_hop(id: u32, tls: bool, redirected: bool) {
+    with(|m| m.url_hop(id, tls, redirected));
 }
 
-/// The server's status of the failure shown, and whether the last URL fetch used TLS.
-pub fn url_facts() -> (Option<u16>, bool) {
-    with(|m| (m.http_status(), m.url_tls()))
+/// What the view needs of the URL fetch: the server's status of the failure shown, whether a
+/// hop of the last fetch was plain `http`, and whether it followed a redirect.
+pub fn url_facts() -> UrlFacts {
+    with(|m| UrlFacts {
+        http_status: m.http_status(),
+        plain: m.url_plain(),
+        redirected: m.url_redirected(),
+    })
+}
+
+/// What [`url_facts`] tells.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UrlFacts {
+    /// The server's status of the failure shown, when that was its cause.
+    pub http_status: Option<u16>,
+    /// A hop of the last URL fetch was plain `http`.
+    pub plain: bool,
+    /// The last URL fetch followed a redirect.
+    pub redirected: bool,
 }
 
 /// Starts a session from `src` for the package whose header is `raw`, `content_len` bytes in
@@ -695,6 +718,15 @@ pub struct SettingsView {
     pub url: HString<URL_MAX>,
     /// The expected image SHA-256 for updates from the URL.
     pub sha: Option<[u8; 32]>,
+}
+
+// The URL may carry a token and the WiFi name is private: no copy outlives its use.
+impl Drop for SettingsView {
+    fn drop(&mut self) {
+        // heapless's `zeroize` clears the whole buffer, not only the bytes in use.
+        self.url.zeroize();
+        self.ssid.zeroize();
+    }
 }
 
 impl core::fmt::Debug for SettingsView {

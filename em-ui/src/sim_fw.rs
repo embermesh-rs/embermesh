@@ -40,6 +40,7 @@ pub fn signed_image() -> PendingImage {
         sha256: SHA,
         no_key: false,
         https_unverified: false,
+        plain_http: false,
         downgrade_from: None,
         source: UpdateSource {
             via: Via::Web,
@@ -344,6 +345,13 @@ pub fn scenarios(out: &mut Vec<(&'static str, Ui)>) {
             PendingImage {
                 no_key: true,
                 https_unverified: true,
+                ..unsigned_image()
+            },
+        ),
+        (
+            "fw-sheet-http",
+            PendingImage {
+                plain_http: true,
                 ..unsigned_image()
             },
         ),

@@ -55,8 +55,11 @@ pub enum Source {
         /// The client's IPv4 address (shown on the decision prompt).
         client: [u8; 4],
     },
-    /// The stored update URL.
-    Url,
+    /// The stored update URL, in the fetch [`Machine::url_start`] numbered.
+    Url {
+        /// The fetch's id.
+        fetch: u32,
+    },
     /// Bluetooth.
     Ble,
 }
@@ -66,7 +69,7 @@ impl Source {
     pub const fn kind(self) -> SourceKind {
         match self {
             Self::Web { .. } => SourceKind::Web,
-            Self::Url => SourceKind::Url,
+            Self::Url { .. } => SourceKind::Url,
             Self::Ble => SourceKind::Ble,
         }
     }
@@ -311,8 +314,15 @@ pub struct Machine<V> {
     ble_pin_default: bool,
     /// The server's status of the last failure, when that was its cause.
     http_status: Option<u16>,
-    /// The URL fetch running or last run went over TLS (the server was not verified).
-    url_tls: bool,
+    /// The URL fetch running (a check, or a download in its session); `None` once it ended or
+    /// was cancelled, so a fetch that runs on cannot act as a later one.
+    fetch: Option<u32>,
+    next_fetch: u32,
+    /// A hop of the URL fetch running or last run was plain `http` (neither encrypted nor
+    /// verified; `https` hops are encrypted but not verified either).
+    url_plain: bool,
+    /// The URL fetch running or last run followed a redirect.
+    url_redirected: bool,
 }
 
 impl<V> Default for Machine<V> {
@@ -339,11 +349,26 @@ impl<V> Machine<V> {
             expected: None,
             ble_pin_default: true,
             http_status: None,
-            url_tls: false,
+            fetch: None,
+            next_fetch: 1,
+            url_plain: false,
+            url_redirected: false,
         }
     }
 
     fn set(&mut self, s: State) {
+        // The fetch runs on only while checking, or in the session it started.
+        let keep = match &s {
+            State::Checking => true,
+            State::Receiving {
+                src: Source::Url { fetch },
+                ..
+            } => self.fetch == Some(*fetch),
+            _ => false,
+        };
+        if !keep {
+            self.fetch = None;
+        }
         self.state = s;
         self.http_status = None;
         self.bump();
@@ -399,13 +424,14 @@ impl<V> Machine<V> {
     }
 
     /// Starts a fetch from the update URL (a check or a download): [`State::Checking`]. Returns
-    /// the header an earlier check found, if the state held one (a download must find the same
-    /// image).
+    /// the fetch's id, which every later call about it names (an id is never valid again once
+    /// its fetch ended or was cancelled), and the header an earlier check found, if the state
+    /// held one (a download must find the same image).
     ///
     /// # Errors
     ///
     /// [`Reason::Busy`] while a fetch or a session runs, or an image is staged or installed.
-    pub fn url_start(&mut self) -> Result<Option<PackageInfo>, Reason> {
+    pub fn url_start(&mut self) -> Result<(u32, Option<PackageInfo>), Reason> {
         if self.busy() || self.state == State::Checking {
             return Err(Reason::Busy);
         }
@@ -413,25 +439,43 @@ impl<V> Machine<V> {
             State::Checked(info) => Some(info.clone()),
             _ => None,
         };
-        self.url_tls = false;
+        let id = self.next_fetch;
+        self.next_fetch = self.next_fetch.wrapping_add(1).max(1);
+        self.url_plain = false;
+        self.url_redirected = false;
+        self.fetch = Some(id);
         self.set(State::Checking);
-        Ok(before)
+        Ok((id, before))
     }
 
-    /// Whether the URL fetch is still wanted (not cancelled, no other state since).
-    pub fn url_running(&self) -> bool {
-        self.state == State::Checking
+    /// Whether fetch `id` is still wanted: not cancelled or ended, and still checking or in the
+    /// session it started.
+    pub fn url_running(&self, id: u32) -> bool {
+        self.fetch == Some(id)
+            && match &self.state {
+                State::Checking => true,
+                State::Receiving {
+                    src: Source::Url { fetch },
+                    ..
+                } => *fetch == id,
+                _ => false,
+            }
     }
 
-    /// Records the header a URL check read: [`State::Checked`], or [`State::Failed`] with
+    /// Whether fetch `id` is still checking (no session yet).
+    fn url_checking(&self, id: u32) -> bool {
+        self.fetch == Some(id) && self.state == State::Checking
+    }
+
+    /// Records the header URL check `id` read: [`State::Checked`], or [`State::Failed`] with
     /// [`Reason::Signature`] for an image the URL would not install (unsigned or another key
     /// with no saved SHA-256, or another one than the saved one).
     ///
     /// # Errors
     ///
-    /// [`Reason::Cancelled`] when no fetch runs any more; [`Reason::Signature`].
-    pub fn url_checked(&mut self, info: PackageInfo) -> Result<(), Reason> {
-        if !self.url_running() {
+    /// [`Reason::Cancelled`] when that fetch no longer runs; [`Reason::Signature`].
+    pub fn url_checked(&mut self, id: u32, info: PackageInfo) -> Result<(), Reason> {
+        if !self.url_checking(id) {
             return Err(Reason::Cancelled);
         }
         if !self.url_takes(&info) {
@@ -442,10 +486,10 @@ impl<V> Machine<V> {
         Ok(())
     }
 
-    /// Ends a URL fetch that failed before its session started, with the server's status when
-    /// that was the cause. Nothing happens when the fetch no longer runs.
-    pub fn url_failed(&mut self, reason: Reason, http_status: Option<u16>) {
-        if self.url_running() {
+    /// Ends URL fetch `id`, failed before its session started, with the server's status when
+    /// that was the cause. Nothing happens when that fetch no longer runs.
+    pub fn url_failed(&mut self, id: u32, reason: Reason, http_status: Option<u16>) {
+        if self.url_checking(id) {
             self.set(State::Failed(reason));
             self.http_status = http_status;
         }
@@ -459,17 +503,28 @@ impl<V> Machine<V> {
         }
     }
 
-    /// Records that the URL fetch went over TLS (without verifying the server).
-    pub fn set_url_tls(&mut self) {
-        if !self.url_tls {
-            self.url_tls = true;
+    /// Records a connection of URL fetch `id`: over TLS or plain `http`, and whether a
+    /// redirect led there. Nothing happens when that fetch no longer runs.
+    pub fn url_hop(&mut self, id: u32, tls: bool, redirected: bool) {
+        if !self.url_running(id) {
+            return;
+        }
+        let (plain, redir) = (self.url_plain || !tls, self.url_redirected || redirected);
+        if (plain, redir) != (self.url_plain, self.url_redirected) {
+            self.url_plain = plain;
+            self.url_redirected = redir;
             self.bump();
         }
     }
 
-    /// Whether the last URL fetch went over TLS.
-    pub fn url_tls(&self) -> bool {
-        self.url_tls
+    /// Whether a hop of the last URL fetch was plain `http`.
+    pub fn url_plain(&self) -> bool {
+        self.url_plain
+    }
+
+    /// Whether the last URL fetch followed a redirect.
+    pub fn url_redirected(&self) -> bool {
+        self.url_redirected
     }
 
     /// Whether the URL may install `info`: signed with this build's key, or the saved SHA-256.
@@ -524,11 +579,15 @@ impl<V> Machine<V> {
         info: PackageInfo,
         possible: Result<(), Reason>,
     ) -> Result<u32, Reason> {
-        if self.busy() || (self.state == State::Checking && src != Source::Url) {
+        let url = matches!(src, Source::Url { .. });
+        if self.busy() || (self.state == State::Checking && !url) {
             return Err(Reason::Busy);
         }
-        // A URL session belongs to the fetch that runs: none after a cancel.
-        if src == Source::Url && !self.url_running() {
+        // A URL session belongs to the fetch that checks: none after a cancel, and none for a
+        // fetch that a later one replaced.
+        if let Source::Url { fetch } = src
+            && !self.url_checking(fetch)
+        {
             return Err(Reason::Cancelled);
         }
         if let Source::Web { .. } = src {
@@ -543,7 +602,7 @@ impl<V> Machine<V> {
             return Err(Reason::Locked);
         }
         possible?;
-        if src == Source::Url && !self.url_takes(&info) {
+        if url && !self.url_takes(&info) {
             return Err(Reason::Signature);
         }
         let id = self.next_id;
@@ -676,6 +735,8 @@ impl<V> Machine<V> {
     /// Asks a running session to stop, or clears a checked or failed state. A staged or
     /// installed image needs [`Machine::decide`].
     pub fn cancel(&mut self) -> bool {
+        // The URL fetch running stops at its next step, and never acts again.
+        self.fetch = None;
         match self.state {
             State::Receiving { .. } | State::Verifying => match self.current.as_mut() {
                 Some(c) if !c.cancel => {
@@ -1177,7 +1238,7 @@ mod tests {
         let id = m.begin(WEB, signed_newer(), Ok(())).unwrap();
         assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Busy));
         assert_eq!(
-            m.begin(Source::Url, signed_newer(), Ok(())),
+            m.begin(Source::Url { fetch: 1 }, signed_newer(), Ok(())),
             Err(Reason::Busy)
         );
         m.verifying(id);
@@ -1189,7 +1250,7 @@ mod tests {
         assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Busy));
         decide(&mut m, Decision::Later, 2000, &mut s).unwrap();
         assert_eq!(
-            m.begin(Source::Url, signed_newer(), Ok(())),
+            m.begin(Source::Url { fetch: 1 }, signed_newer(), Ok(())),
             Err(Reason::Busy)
         );
         // No URL fetch starts over an installed image.
@@ -1206,12 +1267,16 @@ mod tests {
             Err(Reason::Unconfirmed)
         );
         m.close_web();
-        m.url_start().unwrap();
+        let f = m.url_start().unwrap().0;
         assert_eq!(
-            m.begin(Source::Url, signed_newer(), Err(Reason::Unconfirmed)),
+            m.begin(
+                Source::Url { fetch: f },
+                signed_newer(),
+                Err(Reason::Unconfirmed)
+            ),
             Err(Reason::Unconfirmed)
         );
-        m.url_failed(Reason::Unconfirmed, None);
+        m.url_failed(f, Reason::Unconfirmed, None);
         assert!(m.cancel());
         m.open_web();
         assert_eq!(m.state(), &State::Idle);
@@ -1250,8 +1315,10 @@ mod tests {
         assert_eq!(m.state(), &State::Failed(Reason::Network));
         assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Locked));
         // Another source is not the window's.
-        m.url_start().unwrap();
-        let id = m.begin(Source::Url, signed_newer(), Ok(())).unwrap();
+        let f = m.url_start().unwrap().0;
+        let id = m
+            .begin(Source::Url { fetch: f }, signed_newer(), Ok(()))
+            .unwrap();
         m.fail(id, Reason::Hash);
         assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Locked));
         m.close_web();
@@ -1294,15 +1361,18 @@ mod tests {
     #[test]
     fn url_updates_need_a_signature_or_the_saved_hash() {
         let mut m: Machine<Img> = Machine::new();
-        m.url_start().unwrap();
-        assert!(m.begin(Source::Url, signed_newer(), Ok(())).is_ok());
+        let f = m.url_start().unwrap().0;
+        assert!(
+            m.begin(Source::Url { fetch: f }, signed_newer(), Ok(()))
+                .is_ok()
+        );
         let mut m: Machine<Img> = Machine::new();
-        m.url_start().unwrap();
+        let f = m.url_start().unwrap().0;
         let unsigned = info(Trust::Unsigned, Some(Ordering::Greater));
         let foreign = info(Trust::ForeignKey, Some(Ordering::Greater));
         for i in [&unsigned, &foreign] {
             assert_eq!(
-                m.begin(Source::Url, i.clone(), Ok(())),
+                m.begin(Source::Url { fetch: f }, i.clone(), Ok(())),
                 Err(Reason::Signature)
             );
         }
@@ -1310,11 +1380,11 @@ mod tests {
         other[31] ^= 1;
         m.set_expected(Some(other));
         assert_eq!(
-            m.begin(Source::Url, unsigned.clone(), Ok(())),
+            m.begin(Source::Url { fetch: f }, unsigned.clone(), Ok(())),
             Err(Reason::Signature)
         );
         m.set_expected(Some(unsigned.sha256));
-        let id = m.begin(Source::Url, unsigned, Ok(())).unwrap();
+        let id = m.begin(Source::Url { fetch: f }, unsigned, Ok(())).unwrap();
         m.fail(id, Reason::Network);
         // The web page is not bound by the URL's rule (the device confirms instead).
         m.set_expected(None);
@@ -1436,8 +1506,11 @@ mod tests {
         );
         assert_eq!(m.state(), &State::Idle, "nothing started");
         // The other sources do not care.
-        m.url_start().unwrap();
-        assert!(m.begin(Source::Url, signed_newer(), Ok(())).is_ok());
+        let f = m.url_start().unwrap().0;
+        assert!(
+            m.begin(Source::Url { fetch: f }, signed_newer(), Ok(()))
+                .is_ok()
+        );
         let mut m: Machine<Img> = Machine::new();
         m.set_ble_pin_default(false);
         assert!(m.begin(Source::Ble, signed_newer(), Ok(())).is_ok());
@@ -1491,10 +1564,11 @@ mod tests {
     #[test]
     fn a_url_check_shows_checking_then_checked() {
         let mut m: Machine<Img> = Machine::new();
-        assert_eq!(m.url_start(), Ok(None));
+        let (f, before) = m.url_start().unwrap();
+        assert_eq!(before, None);
         assert_eq!(m.state(), &State::Checking);
         assert_eq!(m.state().json(), JsonState::Checking);
-        assert!(m.url_running());
+        assert!(m.url_running(f));
         // A second fetch, a web upload and Bluetooth wait for it.
         assert_eq!(m.url_start(), Err(Reason::Busy));
         m.open_web();
@@ -1504,52 +1578,55 @@ mod tests {
             m.begin(Source::Ble, signed_newer(), Ok(())),
             Err(Reason::Busy)
         );
-        assert_eq!(m.url_checked(signed_newer()), Ok(()));
+        assert_eq!(m.url_checked(f, signed_newer()), Ok(()));
         assert_eq!(m.state(), &State::Checked(signed_newer()));
-        assert!(!m.url_running());
+        assert!(!m.url_running(f));
         // The next fetch (the download) is handed the checked header.
-        assert_eq!(m.url_start(), Ok(Some(signed_newer())));
-        let id = m.begin(Source::Url, signed_newer(), Ok(())).unwrap();
+        let (f, before) = m.url_start().unwrap();
+        assert_eq!(before, Some(signed_newer()));
+        let id = m
+            .begin(Source::Url { fetch: f }, signed_newer(), Ok(()))
+            .unwrap();
         assert!(m.may_continue(id));
-        assert_eq!(m.source(), Some(Source::Url));
+        assert_eq!(m.source(), Some(Source::Url { fetch: f }));
     }
 
     #[test]
     fn a_url_check_refuses_what_the_url_would_not_install() {
         let unsigned = info(Trust::Unsigned, Some(Ordering::Greater));
         let mut m: Machine<Img> = Machine::new();
-        m.url_start().unwrap();
-        assert_eq!(m.url_checked(unsigned.clone()), Err(Reason::Signature));
+        let f = m.url_start().unwrap().0;
+        assert_eq!(m.url_checked(f, unsigned.clone()), Err(Reason::Signature));
         assert_eq!(m.state(), &State::Failed(Reason::Signature));
         // With the matching hash saved it is shown.
         m.set_expected(Some(unsigned.sha256));
-        m.url_start().unwrap();
-        assert_eq!(m.url_checked(unsigned.clone()), Ok(()));
+        let f = m.url_start().unwrap().0;
+        assert_eq!(m.url_checked(f, unsigned.clone()), Ok(()));
         // A wrong hash refuses it again.
         let mut other = unsigned.sha256;
         other[0] ^= 0x80;
         m.set_expected(Some(other));
-        m.url_start().unwrap();
-        assert_eq!(m.url_checked(unsigned), Err(Reason::Signature));
+        let f = m.url_start().unwrap().0;
+        assert_eq!(m.url_checked(f, unsigned), Err(Reason::Signature));
     }
 
     #[test]
     fn a_cancelled_url_fetch_starts_nothing() {
         let mut m: Machine<Img> = Machine::new();
-        m.url_start().unwrap();
+        let f = m.url_start().unwrap().0;
         assert!(m.cancel());
         assert_eq!(m.state(), &State::Idle);
-        assert_eq!(m.url_checked(signed_newer()), Err(Reason::Cancelled));
+        assert_eq!(m.url_checked(f, signed_newer()), Err(Reason::Cancelled));
         assert_eq!(m.state(), &State::Idle);
         assert_eq!(
-            m.begin(Source::Url, signed_newer(), Ok(())),
+            m.begin(Source::Url { fetch: f }, signed_newer(), Ok(())),
             Err(Reason::Cancelled)
         );
-        m.url_failed(Reason::Dns, None);
+        m.url_failed(f, Reason::Dns, None);
         assert_eq!(m.state(), &State::Idle, "a late failure changes nothing");
         // Without a fetch at all, no URL session either.
         assert_eq!(
-            m.begin(Source::Url, signed_newer(), Ok(())),
+            m.begin(Source::Url { fetch: f }, signed_newer(), Ok(())),
             Err(Reason::Cancelled)
         );
     }
@@ -1557,34 +1634,41 @@ mod tests {
     #[test]
     fn a_url_failure_keeps_the_http_status_until_the_state_moves() {
         let mut m: Machine<Img> = Machine::new();
-        m.url_start().unwrap();
-        m.url_failed(Reason::Http, Some(404));
+        let f = m.url_start().unwrap().0;
+        m.url_failed(f, Reason::Http, Some(404));
         assert_eq!(m.state(), &State::Failed(Reason::Http));
         assert_eq!(m.http_status(), Some(404));
         assert!(m.cancel());
         assert_eq!(m.http_status(), None);
-        m.url_start().unwrap();
-        m.url_failed(Reason::Dns, None);
+        let f = m.url_start().unwrap().0;
+        m.url_failed(f, Reason::Dns, None);
         assert_eq!(m.http_status(), None);
         // A session's failure carries none.
-        m.url_start().unwrap();
-        let id = m.begin(Source::Url, signed_newer(), Ok(())).unwrap();
+        let f = m.url_start().unwrap().0;
+        let id = m
+            .begin(Source::Url { fetch: f }, signed_newer(), Ok(()))
+            .unwrap();
         m.fail(id, Reason::Stalled);
         assert_eq!(m.state(), &State::Failed(Reason::Stalled));
         assert_eq!(m.http_status(), None);
     }
 
     #[test]
-    fn a_url_session_resumes_and_tells_the_tls_flag() {
+    fn a_url_session_resumes_and_tells_how_it_connected() {
         let mut m: Machine<Img> = Machine::new();
-        m.url_start().unwrap();
-        assert!(!m.url_tls());
-        m.set_url_tls();
+        let f = m.url_start().unwrap().0;
+        assert!(!m.url_plain() && !m.url_redirected());
+        m.url_hop(f, true, false);
+        assert!(!m.url_plain(), "https is not plain");
+        m.url_hop(f, false, true);
+        assert!(m.url_plain() && m.url_redirected());
         let rev = m.rev();
-        m.set_url_tls();
+        m.url_hop(f, true, true);
         assert_eq!(m.rev(), rev, "no change, no new revision");
-        assert!(m.url_tls());
-        let id = m.begin(Source::Url, signed_newer(), Ok(())).unwrap();
+        assert!(m.url_plain(), "one plain hop is enough");
+        let id = m
+            .begin(Source::Url { fetch: f }, signed_newer(), Ok(()))
+            .unwrap();
         m.set_resuming(id, true);
         assert!(matches!(
             m.state(),
@@ -1612,9 +1696,70 @@ mod tests {
                 ..
             }
         ));
-        // A new fetch starts without the flag.
+        // A new fetch starts without the facts.
         m.fail(id, Reason::Stalled);
-        m.url_start().unwrap();
-        assert!(!m.url_tls());
+        let g = m.url_start().unwrap().0;
+        assert_ne!(g, f);
+        assert!(!m.url_plain() && !m.url_redirected());
+    }
+
+    #[test]
+    fn a_cancelled_fetch_cannot_act_as_the_next_one() {
+        let mut m: Machine<Img> = Machine::new();
+        let old = m.url_start().unwrap().0;
+        assert!(m.cancel());
+        let new = m.url_start().unwrap().0;
+        assert_ne!(old, new);
+        assert!(!m.url_running(old));
+        assert!(m.url_running(new));
+        // The old fetch's late steps are all refused or ignored.
+        assert_eq!(m.url_checked(old, signed_newer()), Err(Reason::Cancelled));
+        assert_eq!(
+            m.begin(Source::Url { fetch: old }, signed_newer(), Ok(())),
+            Err(Reason::Cancelled)
+        );
+        m.url_failed(old, Reason::Dns, None);
+        let rev = m.rev();
+        m.url_hop(old, false, true);
+        assert_eq!(m.rev(), rev);
+        assert!(!m.url_plain() && !m.url_redirected());
+        assert_eq!(m.state(), &State::Checking, "the new fetch still runs");
+        // The new one goes on.
+        assert_eq!(m.url_checked(new, signed_newer()), Ok(()));
+        assert_eq!(m.state(), &State::Checked(signed_newer()));
+    }
+
+    #[test]
+    fn a_download_runs_with_its_session_and_stops_with_it() {
+        let mut m: Machine<Img> = Machine::new();
+        let f = m.url_start().unwrap().0;
+        let id = m
+            .begin(Source::Url { fetch: f }, signed_newer(), Ok(()))
+            .unwrap();
+        assert!(m.url_running(f), "the download is the fetch");
+        // A check result or failure from it is ignored once the session runs.
+        assert_eq!(m.url_checked(f, signed_newer()), Err(Reason::Cancelled));
+        m.url_failed(f, Reason::Dns, None);
+        assert!(matches!(m.state(), State::Receiving { .. }));
+        // Cancelled: the fetch stops (no reconnect, no resume), the session at its next write.
+        assert!(m.cancel());
+        assert!(!m.url_running(f));
+        assert!(!m.may_continue(id));
+        // A session that ends ends its fetch too.
+        let mut m: Machine<Img> = Machine::new();
+        let f = m.url_start().unwrap().0;
+        let id = m
+            .begin(Source::Url { fetch: f }, signed_newer(), Ok(()))
+            .unwrap();
+        m.fail(id, Reason::Network);
+        assert!(!m.url_running(f));
+        // A finished check ends it as well.
+        let g = m.url_start().unwrap().0;
+        assert_eq!(m.url_checked(g, signed_newer()), Ok(()));
+        assert!(!m.url_running(g));
+        assert_eq!(
+            m.begin(Source::Url { fetch: g }, signed_newer(), Ok(())),
+            Err(Reason::Cancelled)
+        );
     }
 }

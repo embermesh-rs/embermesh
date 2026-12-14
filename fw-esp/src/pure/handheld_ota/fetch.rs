@@ -346,6 +346,9 @@ pub enum Failure {
     Connect,
     /// The TLS handshake failed.
     Tls,
+    /// A fetch from a public URL was led to a local address (a redirect, or a name that
+    /// resolves to one): refused, so a server cannot make the device reach its own network.
+    Local,
     /// The server answered with this status where it should not.
     Status(u16),
     /// A response head was refused.
@@ -373,7 +376,7 @@ impl Failure {
             Self::NoUrl => Reason::NoUrl,
             Self::NoWifi => Reason::NoWifi,
             Self::Dns => Reason::Dns,
-            Self::Connect => Reason::Network,
+            Self::Connect | Self::Local => Reason::Network,
             Self::Tls => Reason::Tls,
             Self::Status(_)
             | Self::Head(_)
@@ -879,6 +882,8 @@ mod tests {
         assert_eq!(Failure::Dns.reason(), Reason::Dns);
         assert_eq!(Failure::Tls.reason(), Reason::Tls);
         assert_eq!(Failure::Connect.reason(), Reason::Network);
+        assert_eq!(Failure::Local.reason(), Reason::Network);
+        assert_eq!(Failure::Local.http_status(), None);
         assert_eq!(Failure::Stalled.reason(), Reason::Stalled);
         assert_eq!(Failure::ResumeRefused.reason(), Reason::ResumeRefused);
         assert_eq!(Failure::Changed.reason(), Reason::Changed);

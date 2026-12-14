@@ -334,7 +334,9 @@ impl Decide {
         if img.no_key {
             let _ = v.push(Row::NoKey);
         }
-        if img.https_unverified {
+        if img.plain_http {
+            let _ = v.push(Row::Http);
+        } else if img.https_unverified {
             let _ = v.push(Row::Https);
         }
         v
@@ -457,6 +459,7 @@ impl Decide {
                     .u8(img.source.via as u8)
                     .bool(img.no_key)
                     .bool(img.https_unverified)
+                    .bool(img.plain_http)
                     .bool(custom)
                     .bytes(&img.sha256)
                     .bytes(&img.key_prefix.unwrap_or_default())
@@ -673,6 +676,16 @@ impl Decide {
                 "! Server identity not verified (https)",
                 CONTACTS,
             )),
+            Row::Http => drop(widgets::label(
+                c,
+                Face::Small,
+                x,
+                y,
+                ROW_H,
+                inner,
+                "! Not encrypted, server not verified (http)",
+                CONTACTS,
+            )),
         }
     }
 }
@@ -740,6 +753,7 @@ enum Row {
     Downgrade,
     NoKey,
     Https,
+    Http,
 }
 
 /// Where a decision sheet's parts are.

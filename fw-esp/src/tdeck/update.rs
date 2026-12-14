@@ -122,14 +122,15 @@ impl UpdatePort for TdeckUpdate {
     fn view(&self) -> Option<UpdateView> {
         let (_, st) = ota::snapshot();
         let set = ota::settings();
-        let (http_status, https) = ota::url_facts();
+        let facts = ota::url_facts();
         let ctx = Ctx {
             running: crate::FIRMWARE_VERSION,
             url: &set.url,
             expected_sha: set.sha.is_some(),
             left_s: ota::left_s(),
-            http_status,
-            https,
+            http_status: facts.http_status,
+            plain: facts.plain,
+            redirected: facts.redirected,
         };
         let mut v = UpdateView::idle(crate::FIRMWARE_VERSION);
         v.running_trust = match chip_ota::key_policy() {

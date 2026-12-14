@@ -42,7 +42,6 @@ use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use embedded_io_async::Write as _;
 use embermesh::ota_image::{HEADER_LEN, OtaHeader};
-use embermesh::uplink::TlsMode;
 use heapless::String as HString;
 use log::{info, warn};
 use mbedtls_rs::{Session, Tls};
@@ -61,7 +60,7 @@ use crate::pure::handheld_ota::json::Reason;
 use crate::pure::handheld_ota::resume::{ETAG_MAX, FirstResponse, if_range, strong_etag};
 use crate::pure::handheld_ota::ui_view::Fetch;
 use crate::pure::handheld_ota::url::{
-    LOCATION_MAX, OtaUrl, ipv4_literal, parse_hop, resolve_location,
+    LOCATION_MAX, OtaUrl, ipv4_literal, may_connect, parse_hop, public_origin, resolve_location,
 };
 
 /// Longest wait for the WiFi station to have an address.
@@ -84,6 +83,9 @@ const HEADER: u64 = HEADER_LEN as u64;
 /// A fetch the UI asked for, waiting for the network thread.
 struct Job {
     kind: Fetch,
+    /// The controller's id of this fetch: every step names it, so a cancelled fetch can never
+    /// act as a later one.
+    fetch: u32,
     /// The header the check before showed (a download must get the same image).
     checked: Option<PackageInfo>,
     /// Keeps the WiFi on until the fetch ends.
@@ -102,20 +104,21 @@ static WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// [`Reason::NoUrl`] (no URL saved; nothing changes), [`Reason::Busy`] (a fetch or an update
 /// runs, or an image is staged).
 pub fn request(_cap: &UiCap, kind: Fetch) -> Result<(), Reason> {
+    // The copy is wiped when dropped (`SettingsView`'s `Drop`).
     let set = ota::settings();
     let (no_url, no_ssid) = (set.url.is_empty(), set.ssid.is_empty());
     drop(set);
     if no_url {
         return Err(Reason::NoUrl);
     }
-    let checked = ota::url_start()?;
+    let (fetch, checked) = ota::url_start()?;
     if no_ssid {
-        ota::url_failed(Reason::NoWifi, None);
+        ota::url_failed(fetch, Reason::NoWifi, None);
         return Ok(());
     }
     if kind == Fetch::Install && checked.is_none() {
         // The UI installs only what a check showed.
-        ota::url_failed(Reason::Cancelled, None);
+        ota::url_failed(fetch, Reason::Cancelled, None);
         return Ok(());
     }
     let hold = wifi::hold(Hold::Fetch);
@@ -123,6 +126,7 @@ pub fn request(_cap: &UiCap, kind: Fetch) -> Result<(), Reason> {
     JOB.lock(|j| {
         *j.borrow_mut() = Some(Job {
             kind,
+            fetch,
             checked,
             _hold: hold,
         });
@@ -184,6 +188,8 @@ async fn fetch_task(stack: Stack<'static>, b: Bufs) -> ! {
     } = b;
     // The MbedTLS instance, made at the first `https` hop and kept for the run.
     let mut tls: Option<&'static Tls<'static>> = None;
+    // The TLS random source, made once (see `tls_instance`).
+    let mut rng_ready = false;
     loop {
         WAKE.wait().await;
         let Some(job) = JOB.lock(|j| j.borrow_mut().take()) else {
@@ -192,10 +198,12 @@ async fn fetch_task(stack: Stack<'static>, b: Bufs) -> ! {
         let mut f = Fetcher {
             stack,
             tls: &mut tls,
+            rng_ready: &mut rng_ready,
             head: &mut *head,
             req: &mut *req,
             urls: &mut *urls,
             cur: 0,
+            public: true,
             first: None,
             got: 0,
             upload: None,
@@ -210,15 +218,18 @@ async fn fetch_task(stack: Stack<'static>, b: Bufs) -> ! {
             }
             (Err(stop), None) => {
                 info!("fetch: {:?} stopped: {}", job.kind, stop.reason().as_str());
-                ota::url_failed(stop.reason(), stop.http_status());
+                ota::url_failed(job.fetch, stop.reason(), stop.http_status());
             }
         }
-        // The URL and its redirect targets may carry a token: nothing of them stays.
+        // The URL and its redirect targets may carry a token: nothing of them stays, in the
+        // hop buffers, the request, the response heads or the socket's own buffers.
         for u in urls.iter_mut() {
             u.zeroize();
         }
         head.zeroize();
         req.zeroize();
+        rx.zeroize();
+        tx.zeroize();
         drop(job);
     }
 }
@@ -322,21 +333,74 @@ async fn resolve(stack: Stack<'static>, url: &OtaUrl<'_>) -> Result<Ipv4Address,
 /// The TLS random source: a key-grade handle of the firmware's TRNG.
 type TlsRngT = TlsRng<em_app::CryptoHwRng<crate::chip::rng::EspEntropy>>;
 
-/// The MbedTLS instance in `slot`, made on the first call (once for the run).
-fn tls_instance(slot: &mut Option<&'static Tls<'static>>) -> Option<&'static Tls<'static>> {
-    static RNG: StaticCell<TlsRngT> = StaticCell::new();
+/// The TLS random source, made once ([`tls_instance`]) and kept for the run.
+static TLS_RNG: Mutex<CriticalSectionRawMutex, RefCell<Option<TlsRngT>>> =
+    Mutex::new(RefCell::new(None));
+
+/// What MbedTLS draws from: [`TLS_RNG`]. MbedTLS takes its random source as a `'static`
+/// borrow and keeps it only while its instance lives; a failed instance takes it with it. So
+/// it gets this handle, which has no data (a new one costs no allocation), and the random
+/// source itself stays in [`TLS_RNG`] for another try.
+struct SharedTlsRng;
+
+impl rand_core::TryRng for SharedTlsRng {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut b = [0u8; 4];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut b = [0u8; 8];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        TLS_RNG.lock(|r| match r.borrow_mut().as_mut() {
+            Some(rng) => rand_core::TryRng::try_fill_bytes(rng, dst),
+            // Never reached: the handle goes to MbedTLS only once the source is in place.
+            None => panic!("TLS random source used before it was made"),
+        })
+    }
+}
+
+// Key-grade: every byte comes from `TlsRng`, a `meshcore::rng::CryptoRng` (the startup-tested
+// TRNG handle).
+impl rand_core::TryCryptoRng for SharedTlsRng {}
+
+/// The MbedTLS instance in `slot`, made on the first call that can (then kept for the run).
+/// The random source is made once, on its own (`rng_ready`); a failed attempt leaves it in
+/// place, so a later fetch tries only the instance again.
+fn tls_instance(
+    slot: &mut Option<&'static Tls<'static>>,
+    rng_ready: &mut bool,
+) -> Option<&'static Tls<'static>> {
     static TLS: StaticCell<Tls<'static>> = StaticCell::new();
-    if slot.is_none() {
-        let made = (|| {
-            let rng = crate::RNG.confirm().ok()?;
-            let rng = RNG.try_init(TlsRng::new(rng))?;
-            let t = Tls::new(rng).ok()?;
-            TLS.try_init(t).map(|t| &*t)
-        })();
-        if made.is_none() {
-            warn!("fetch: TLS could not be set up");
+    if slot.is_some() {
+        return *slot;
+    }
+    if !*rng_ready {
+        let Ok(rng) = crate::RNG.confirm() else {
+            warn!("fetch: no tested random source for TLS");
+            return None;
+        };
+        TLS_RNG.lock(|r| *r.borrow_mut() = Some(TlsRng::new(rng)));
+        *rng_ready = true;
+    }
+    // A data-less handle: leaking it allocates nothing.
+    let handle: &'static mut SharedTlsRng =
+        alloc::boxed::Box::leak(alloc::boxed::Box::new(SharedTlsRng));
+    match Tls::new(handle) {
+        Ok(t) => {
+            *slot = TLS.try_init(t).map(|t| &*t);
+            if slot.is_none() {
+                warn!("fetch: TLS instance already made");
+            }
         }
-        *slot = made;
+        Err(e) => warn!("fetch: TLS could not be set up: {e:?}"),
     }
     *slot
 }
@@ -374,13 +438,13 @@ impl<'s> Conn<'s> {
         }
     }
 
-    /// Runs the TLS handshake with `host` (as SNI) over the plain connection, checking no
-    /// certificate.
-    async fn start_tls(self, tls: &'s Tls<'static>, host: &str) -> Result<Self, Failure> {
+    /// Runs the TLS handshake over the plain connection, naming the server `sni` (`None` for
+    /// an address), checking no certificate.
+    async fn start_tls(self, tls: &'s Tls<'static>, sni: Option<&str>) -> Result<Self, Failure> {
         let Self::Plain(sock) = self else {
             return Ok(self);
         };
-        tls::open(tls, sock, host, TlsMode::NoVerify, &[])
+        tls::open_maybe_named(tls, sock, sni)
             .await
             .map(Self::Tls)
             .map_err(|_| Failure::Tls)
@@ -463,11 +527,16 @@ struct Fetcher<'b> {
     stack: Stack<'static>,
     /// The MbedTLS instance (made at the first `https` hop).
     tls: &'b mut Option<&'static Tls<'static>>,
+    /// The TLS random source is made.
+    rng_ready: &'b mut bool,
     head: &'b mut [u8],
     req: &'b mut [u8],
     urls: &'b mut [HString<LOCATION_MAX>; 2],
     /// The hop URL in use: `urls[cur]`.
     cur: usize,
+    /// The saved URL is public (a name, or a public address): no hop may reach a local
+    /// address.
+    public: bool,
     first: Option<First>,
     /// Bytes of the file taken so far (the package header included).
     got: u64,
@@ -475,22 +544,29 @@ struct Fetcher<'b> {
 }
 
 impl Fetcher<'_> {
-    /// Whether the fetch should stop: cancelled before its session, or its session ended.
-    fn cancelled(&self) -> bool {
-        self.upload.is_none() && !ota::url_running()
+    /// Stops a fetch that is no longer wanted: cancelled, replaced by a later one, or its
+    /// session ended. Checked before every connection, before the header is taken and before
+    /// the session starts, so it never reconnects, resumes or acts after that.
+    fn still_wanted(job: &Job) -> Result<(), Stop> {
+        if ota::url_running(job.fetch) {
+            Ok(())
+        } else {
+            info!("fetch: cancelled");
+            Err(Stop::Pkg(Reason::Cancelled))
+        }
     }
 
     /// Runs one fetch to its end, over the socket buffers `rx` and `tx`.
     async fn run(&mut self, job: &Job, rx: &mut [u8], tx: &mut [u8]) -> Result<(), Stop> {
         // The saved URL, copied into the first hop buffer (wiped after the fetch).
-        let mut set = ota::settings();
+        let set = ota::settings();
         self.urls[0].clear();
         let fits = self.urls[0].push_str(&set.url).is_ok();
-        set.url.zeroize();
         drop(set);
         if !fits || self.urls[0].is_empty() {
             return Err(Failure::NoUrl.into());
         }
+        self.public = parse_hop(self.urls[0].as_str()).is_ok_and(|u| public_origin(&u));
         station().await?;
         let mut leg = self.leg(job, None, &mut *rx, &mut *tx).await?;
         let mut resumes = 0u8;
@@ -511,6 +587,7 @@ impl Fetcher<'_> {
                 );
                 return Err(Failure::Stalled.into());
             }
+            Self::still_wanted(job)?;
             resumes += 1;
             up.set_resuming(true);
             info!("fetch: stalled at {offset} bytes; resuming ({resumes}/{MAX_RESUMES})");
@@ -547,10 +624,8 @@ impl Fetcher<'_> {
         self.cur = 0;
         let mut hops = Hops::new();
         loop {
-            if self.cancelled() {
-                return Ok(Leg::Done);
-            }
-            let mut conn = self.connect(&mut *rx, &mut *tx, hops.count()).await?;
+            Self::still_wanted(job)?;
+            let mut conn = self.connect(job, &mut *rx, &mut *tx, hops.count()).await?;
             self.request(&mut conn, resume).await?;
             let read = read_head(&mut conn, self.head).await?;
             match self.answer(read, resume)? {
@@ -577,27 +652,33 @@ impl Fetcher<'_> {
         }
     }
 
-    /// Resolves the hop URL's host and connects to it (with TLS for `https`).
+    /// Resolves the hop URL's host and connects to it (with TLS for `https`). A public saved
+    /// URL never reaches a local address, checked on the address the name resolved to.
     async fn connect<'s>(
         &mut self,
+        job: &Job,
         rx: &'s mut [u8],
         tx: &'s mut [u8],
         hop: u8,
     ) -> Result<Conn<'s>, Stop> {
         let url = parse_hop(self.urls[self.cur].as_str()).map_err(Failure::Location)?;
         let remote = resolve(self.stack, &url).await?;
+        if !may_connect(self.public, remote.octets()) {
+            info!("fetch: hop {hop} leads to a local address; refused");
+            return Err(Failure::Local.into());
+        }
         info!(
             "fetch: hop {hop} ({})",
             if url.tls { "https" } else { "http" }
         );
+        Self::still_wanted(job)?;
+        ota::url_hop(job.fetch, url.tls, hop > 0);
         let conn = Conn::open(self.stack, rx, tx, remote, url.port).await?;
         if !url.tls {
             return Ok(conn);
         }
-        let tls = tls_instance(self.tls).ok_or(Failure::Tls)?;
-        let conn = conn.start_tls(tls, url.host).await?;
-        ota::set_url_tls();
-        Ok(conn)
+        let tls = tls_instance(self.tls, self.rng_ready).ok_or(Failure::Tls)?;
+        Ok(conn.start_tls(tls, url.sni()).await?)
     }
 
     /// Sends the request for the hop URL (with the range from byte `resume`).
@@ -687,6 +768,7 @@ impl Fetcher<'_> {
         raw[..have].copy_from_slice(&self.head[at..at + have]);
         let mut n = have;
         while n < HEADER_LEN {
+            Self::still_wanted(job)?;
             let Some(k) = conn.read(&mut raw[n..], STALL_MS).await else {
                 return Ok(Leg::Stalled);
             };
@@ -695,7 +777,7 @@ impl Fetcher<'_> {
         self.got = HEADER;
         match job.kind {
             Fetch::Check => {
-                let info = ota::url_checked(&raw, total32).map_err(Stop::Pkg)?;
+                let info = ota::url_checked(job.fetch, &raw, total32).map_err(Stop::Pkg)?;
                 info!(
                     "fetch: checked: {} image bytes ({}, {:?})",
                     info.image_len,
@@ -714,7 +796,9 @@ impl Fetcher<'_> {
                     info!("fetch: the file is not the one the check showed");
                     return Err(Failure::Changed.into());
                 }
-                let up = ota::begin(Source::Url, &raw, total32).map_err(Stop::Pkg)?;
+                Self::still_wanted(job)?;
+                let up = ota::begin(Source::Url { fetch: job.fetch }, &raw, total32)
+                    .map_err(Stop::Pkg)?;
                 self.upload = Some(up);
                 // The image bytes that came with the header.
                 self.stream(conn, at + have, read).await

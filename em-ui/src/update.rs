@@ -375,8 +375,10 @@ pub struct PendingImage {
     pub sha256: [u8; 32],
     /// The device has no update key, so it accepts unsigned images from anyone.
     pub no_key: bool,
-    /// The download used https without verifying the server.
+    /// The download came from the update URL over https, without verifying the server.
     pub https_unverified: bool,
+    /// The download came from the update URL over plain http: neither encrypted nor verified.
+    pub plain_http: bool,
     /// The running version, when this image is not newer (a downgrade or a re-install).
     pub downgrade_from: Option<Version>,
     /// Where it came from.
@@ -840,6 +842,7 @@ mod tests {
             sha256: [0; 32],
             no_key: false,
             https_unverified: false,
+            plain_http: false,
             downgrade_from: None,
             source: UpdateSource {
                 via: Via::Web,

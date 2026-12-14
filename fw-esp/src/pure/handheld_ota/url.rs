@@ -239,6 +239,31 @@ fn valid_host(host: &str) -> bool {
     })
 }
 
+/// Whether an IPv4 address is on the public internet: not unspecified (`0/8`), loopback
+/// (`127/8`), link-local (`169.254/16`), private (`10/8`, `172.16/12`, `192.168/16`), shared
+/// (CGNAT, `100.64/10`), multicast (`224/4`), reserved (`240/4`) or the broadcast address.
+pub const fn public_v4(a: [u8; 4]) -> bool {
+    !matches!(
+        a,
+        [0 | 10 | 127, ..] | [169, 254, ..] | [192, 168, ..] | [224..=255, ..]
+    ) && !matches!(a, [172, b, ..] if b & 0xF0 == 16)
+        && !matches!(a, [100, b, ..] if b & 0xC0 == 64)
+}
+
+/// Whether the saved URL `url` counts as public: its host is a name, or a public IPv4
+/// address. A fetch from a public URL may not reach a local address at any hop
+/// ([`may_connect`]); one from a local address may stay on the local network.
+pub fn public_origin(url: &OtaUrl<'_>) -> bool {
+    ipv4_literal(url.host).is_none_or(public_v4)
+}
+
+/// Whether a fetch whose saved URL is public ([`public_origin`]) may connect to `addr`, the
+/// address a hop's host resolved to (checked after the lookup, so a name that resolves to a
+/// local address is caught too).
+pub const fn may_connect(public_origin: bool, addr: [u8; 4]) -> bool {
+    !public_origin || public_v4(addr)
+}
+
 /// The address of a dotted-quad IPv4 literal: four decimals of 0 to 255 without leading zeros.
 pub fn ipv4_literal(s: &str) -> Option<[u8; 4]> {
     let mut out = [0u8; 4];
@@ -281,6 +306,78 @@ mod tests {
         assert_eq!(ok("http://h:65535/").port, 65535);
         assert_eq!(ok("http://h:1").port, 1);
         assert_eq!(ok("http://a-b.c9/").host, "a-b.c9");
+    }
+
+    #[test]
+    fn local_addresses_are_not_public() {
+        for a in [
+            [0, 0, 0, 0],
+            [0, 1, 2, 3],
+            [127, 0, 0, 1],
+            [127, 255, 255, 254],
+            [10, 0, 0, 1],
+            [10, 255, 255, 255],
+            [172, 16, 0, 1],
+            [172, 31, 255, 255],
+            [192, 168, 1, 1],
+            [169, 254, 0, 1],
+            [100, 64, 0, 1],
+            [100, 127, 255, 255],
+            [224, 0, 0, 1],
+            [239, 255, 255, 250],
+            [240, 0, 0, 1],
+            [255, 255, 255, 255],
+        ] {
+            assert!(!public_v4(a), "{a:?}");
+        }
+        // Their neighbours are public.
+        for a in [
+            [1, 1, 1, 1],
+            [9, 255, 255, 255],
+            [11, 0, 0, 1],
+            [126, 255, 255, 255],
+            [128, 0, 0, 1],
+            [172, 15, 255, 255],
+            [172, 32, 0, 1],
+            [192, 167, 255, 255],
+            [192, 169, 0, 1],
+            [169, 253, 0, 1],
+            [169, 255, 0, 1],
+            [100, 63, 255, 255],
+            [100, 128, 0, 1],
+            [223, 255, 255, 255],
+            [140, 82, 112, 3],
+        ] {
+            assert!(public_v4(a), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn a_public_url_never_reaches_a_local_address() {
+        // A name or a public address: public.
+        assert!(public_origin(&ok("https://github.com/x")));
+        assert!(public_origin(&ok("http://8.8.8.8/x")));
+        assert!(public_origin(&ok("http://nas.local/x")));
+        // A local address: local, and may go on to any address (the bench's LAN server).
+        assert!(!public_origin(&ok("http://10.0.20.191:8480/x")));
+        assert!(!public_origin(&ok("http://127.0.0.1/x")));
+        assert!(may_connect(false, [10, 0, 20, 191]));
+        assert!(may_connect(false, [140, 82, 112, 3]));
+        // From a public URL only public addresses, whether a redirect names them or a name
+        // resolves to them.
+        assert!(may_connect(true, [140, 82, 112, 3]));
+        for a in [
+            [127, 0, 0, 1],
+            [10, 0, 0, 1],
+            [192, 168, 1, 1],
+            [172, 20, 0, 1],
+            [169, 254, 169, 254],
+            [100, 100, 0, 1],
+            [0, 0, 0, 0],
+            [224, 0, 0, 251],
+        ] {
+            assert!(!may_connect(true, a), "{a:?}");
+        }
     }
 
     #[test]
