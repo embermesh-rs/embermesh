@@ -67,6 +67,9 @@ jobs:
           file: docs/site/deploy/Dockerfile
           platforms: linux/amd64
           push: false
+          # Unset variable = empty = private-repository mode (no GitHub links). Set the repository
+          # variable DOCS_REPO_URL (ends with "/") when the repository is public.
+          build-args: DOCS_REPO_URL=${{ vars.DOCS_REPO_URL }}
           provenance: false
           sbom: false
 
@@ -113,6 +116,7 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: DOCS_REPO_URL=${{ vars.DOCS_REPO_URL }}
           provenance: false
           sbom: false
       - name: Summarize digest

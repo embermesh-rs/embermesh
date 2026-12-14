@@ -1,18 +1,38 @@
 // Writes the Content-Security-Policy for the built site as a Caddy snippet, so the hashes of the
 // inline scripts always match the dist/ that is served.
-//   node scripts/csp-snippet.mjs <dist-dir> <output-file>
-// Fails (exit 1) when dist/ contains something the policy cannot allow safely: an inline event
-// handler, a javascript: URL, an external or cross-origin script, or an inline script whose hash
-// did not make it into the written policy.
+//   node scripts/csp-snippet.mjs <dist-dir> <output-file> [allow-list]
+// The allow list (default: deploy/csp-inline.allow) pins the inline scripts and styles the site
+// may contain. Fails (exit 1) when dist/ contains something the policy cannot allow safely: an
+// inline script or style whose hash is not in the allow list, an inline event handler, a
+// javascript: URL, an external or cross-origin script, or an inline script whose hash did not
+// make it into the written policy. A listed hash that no page uses is only a warning.
 import { createHash } from "node:crypto";
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const [distDir, outFile] = process.argv.slice(2);
+const [distDir, outFile, allowArg] = process.argv.slice(2);
 if (!distDir || !outFile) {
-  console.error("usage: node csp-snippet.mjs <dist-dir> <output-file>");
+  console.error("usage: node csp-snippet.mjs <dist-dir> <output-file> [allow-list]");
   process.exit(2);
 }
+const allowFile = allowArg ?? fileURLToPath(new URL("../deploy/csp-inline.allow", import.meta.url));
+
+/** Hashes in the allow list, as 'sha256-...' (the form used in the policy). */
+async function readAllowList(path) {
+  const allowed = new Set();
+  for (const raw of (await readFile(path, "utf8")).split("\n")) {
+    const line = raw.replace(/#.*/, "").trim();
+    if (line === "") continue;
+    if (!/^sha256-[A-Za-z0-9+/]{43}=$/.test(line)) {
+      console.error(`CSP generation failed: ${path}: not a sha256 hash: ${line}`);
+      process.exit(1);
+    }
+    allowed.add(`'${line}'`);
+  }
+  return allowed;
+}
+const allowed = await readAllowList(allowFile);
 
 async function* htmlFiles(dir) {
   for (const entry of await readdir(dir, { withFileTypes: true })) {
@@ -49,6 +69,16 @@ for await (const file of htmlFiles(distDir)) {
 }
 if (pages === 0) problems.push(`no .html files in ${distDir}`);
 if (scripts.size === 0) problems.push("no inline scripts found: unexpected for Starlight");
+for (const hash of [...scripts, ...styles]) {
+  if (!allowed.has(hash)) {
+    problems.push(`inline script or style ${hash} is not in ${allowFile}`);
+  }
+}
+for (const hash of allowed) {
+  if (!scripts.has(hash) && !styles.has(hash)) {
+    console.warn(`CSP warning: ${hash} is in ${allowFile} but no page uses it any more`);
+  }
+}
 
 const policy = [
   "default-src 'self'",
@@ -67,7 +97,12 @@ const policy = [
 ].join("; ");
 
 if (problems.length) {
-  console.error("CSP generation failed:\n  " + problems.join("\n  "));
+  console.error(
+    "CSP generation failed:\n  " +
+      problems.join("\n  ") +
+      "\nIf the change is expected (a Starlight upgrade), review the new script and update the " +
+      "allow list: see docs/site/README.md.",
+  );
   process.exit(1);
 }
 

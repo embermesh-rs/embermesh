@@ -1,7 +1,11 @@
 import { readFileSync } from "node:fs";
 import { basename, dirname, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Link, Root } from "mdast";
+import { slug as githubSlug } from "github-slugger";
+import type { Definition, Image, Link, LinkReference, Root } from "mdast";
+import { toString } from "mdast-util-to-string";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
 import { visit, SKIP } from "unist-util-visit";
 import type { Loader } from "astro/loaders";
 import { glob } from "astro/loaders";
@@ -15,25 +19,24 @@ const repoRoot = resolve(docsRoot, "..");
 /** The folder of the site itself is not content. README.md files are GitHub landing pages. */
 const IGNORE = ["site/**", "**/README.md", "**/_*"];
 
-/** Plain text of a heading: inline code and emphasis lose their markup. */
-function plainHeading(raw: string): string {
-  return raw
-    .replace(/`([^`]*)`/g, "$1")
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/[*_]{1,2}([^*_]+)[*_]{1,2}/g, "$1")
-    .trim();
+/** Removes a leading YAML front-matter block, which is not Markdown content. */
+function stripFrontMatter(markdown: string): string {
+  return markdown.replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, "");
 }
 
-/** First `# Heading` outside code fences, or undefined. */
+const parser = unified().use(remarkParse);
+
+/**
+ * Plain text of the first top-level `# Heading` (ATX or setext), or undefined. It is the same
+ * heading that remarkDropFirstH1 removes from the page body, and it is read from the parsed
+ * tree, so inline code, emphasis and links lose their markup and underscores stay.
+ */
 export function firstHeading(markdown: string): string | undefined {
-  let fenced = false;
-  for (const line of markdown.split("\n")) {
-    if (/^\s{0,3}(```|~~~)/.test(line)) fenced = !fenced;
-    if (fenced) continue;
-    const m = /^# +(.+?)\s*#*\s*$/.exec(line);
-    if (m?.[1]) return plainHeading(m[1]);
-  }
-  return undefined;
+  const tree = parser.parse(stripFrontMatter(markdown));
+  const heading = tree.children.find((n) => n.type === "heading" && n.depth === 1);
+  if (heading === undefined) return undefined;
+  const text = toString(heading).trim();
+  return text === "" ? undefined : text;
 }
 
 /**
@@ -83,10 +86,17 @@ export function remarkDropFirstH1() {
   };
 }
 
-/** Route of a Markdown file inside docs/, e.g. docs/guides/a.md -> /guides/a/ (no base path). */
-function routeFor(file: string): string {
-  const rel = relative(docsRoot, file).split(sep).join("/").replace(/\.md$/, "");
-  return `/${rel}/`;
+/**
+ * Route of a Markdown file inside docs/, e.g. docs/guides/a.md -> /guides/a/ (no base path).
+ * Same rule as the content collection: every path segment is slugified with github-slugger
+ * (lower case, spaces become "-", most punctuation is dropped; "_" stays), and `index.md` is
+ * the page of its folder. Astro derives the page id the same way (getContentEntryIdAndSlug).
+ */
+export function routeFor(file: string, root: string = docsRoot): string {
+  const rel = relative(root, file).split(sep).join("/").replace(/\.md$/, "");
+  const segments = rel.split("/").map((segment) => githubSlug(segment));
+  if (segments[segments.length - 1] === "index") segments.pop();
+  return segments.length === 0 ? "/" : `/${segments.join("/")}/`;
 }
 
 /**
@@ -114,46 +124,97 @@ interface Options {
   base?: string;
 }
 
+/** What to do with one URL: leave it, replace it, or (private repository) drop the link. */
+type Rewrite = { kind: "keep" } | { kind: "url"; url: string } | { kind: "drop" };
+
+function rewriteUrl(url: string, filePath: string, base: string): Rewrite {
+  if (url === "" || url.startsWith("#") || isExternal(url)) return { kind: "keep" };
+  const match = /^([^#?]*)([?#].*)?$/.exec(url);
+  const pathPart = decodeURI(match?.[1] ?? url);
+  const suffix = match?.[2] ?? "";
+  const target = resolve(dirname(filePath), pathPart);
+  if (relative(repoRoot, target).startsWith("..")) {
+    throw new Error(`${filePath}: link "${url}" leaves the repository`);
+  }
+  const insideDocs = !relative(docsRoot, target).startsWith("..");
+  const insideSite = !relative(join(docsRoot, "site"), target).startsWith("..");
+  if (insideDocs && !insideSite && target.endsWith(".md") && basename(target) !== "README.md") {
+    return { kind: "url", url: base + routeFor(target) + suffix };
+  }
+  if (REPO_URL === "") return { kind: "drop" };
+  const rel = posix.normalize(relative(repoRoot, target).split(sep).join("/"));
+  return {
+    kind: "url",
+    url: REPO_URL + rel + (url.endsWith("/") && !rel.endsWith("/") ? "/" : "") + suffix,
+  };
+}
+
 /**
  * Rewrites relative links in the Markdown sources so one set of files works on GitHub and on the
  * site:
  * - `other.md#anchor` -> the route of that page (`/other/#anchor`);
  * - any other relative path (../README.md, ../fw-nrf/): REPO_URL + the path from the repo root,
  *   or plain text when REPO_URL is empty.
+ * This covers inline links and reference-style definitions (`[x]: other.md`).
  * Absolute URLs, `#anchors` and mailto: links are left alone. A link that leaves the repository
- * fails the build.
+ * fails the build, and so does a relative image: images are not supported (see the README).
  */
 export function remarkRewriteLinks(options: Options = {}) {
   const base = (options.base ?? "/").replace(/\/$/, "");
   return (tree: Root, file: { path?: string }): void => {
-    if (!file.path) return;
-    const from = dirname(file.path);
+    const filePath = file.path;
+    if (!filePath) return;
+    const noRelativeImages = (url: string): void => {
+      if (url !== "" && !url.startsWith("#") && !url.startsWith("/") && !isExternal(url)) {
+        throw new Error(
+          `${filePath}: relative image "${url}" is not supported; ` +
+            "use an absolute URL or put the file in docs/site/public/ and link /name.png (docs/site/README.md)",
+        );
+      }
+    };
+
+    // Reference-style: rewrite each definition once, and remember the ones to drop.
+    const dropped = new Set<string>();
+    const imageRefs = new Set<string>();
+    visit(tree, "imageReference", (node) => {
+      imageRefs.add(node.identifier);
+    });
+    visit(tree, "definition", (node: Definition, index, parent) => {
+      if (imageRefs.has(node.identifier)) {
+        noRelativeImages(node.url);
+        return;
+      }
+      const result = rewriteUrl(node.url, filePath, base);
+      if (result.kind === "url") node.url = result.url;
+      else if (result.kind === "drop" && parent && index !== undefined) {
+        dropped.add(node.identifier);
+        parent.children.splice(index, 1);
+        return [SKIP, index];
+      }
+      return;
+    });
+
+    visit(tree, "image", (node: Image) => {
+      noRelativeImages(node.url);
+    });
+
+    visit(tree, "linkReference", (node: LinkReference, index, parent) => {
+      if (dropped.has(node.identifier) && parent && index !== undefined) {
+        parent.children.splice(index, 1, ...node.children);
+        return [SKIP, index];
+      }
+      return;
+    });
+
     visit(tree, "link", (node: Link, index, parent) => {
-      const url = node.url;
-      if (url === "" || url.startsWith("#") || isExternal(url)) return;
-      const match = /^([^#?]*)([?#].*)?$/.exec(url);
-      const pathPart = decodeURI(match?.[1] ?? url);
-      const suffix = match?.[2] ?? "";
-      const target = resolve(from, pathPart);
-      if (relative(repoRoot, target).startsWith("..")) {
-        throw new Error(`${file.path}: link "${url}" leaves the repository`);
-      }
-      const insideDocs = !relative(docsRoot, target).startsWith("..");
-      const insideSite = !relative(join(docsRoot, "site"), target).startsWith("..");
-      if (insideDocs && !insideSite && target.endsWith(".md") && basename(target) !== "README.md") {
-        node.url = base + routeFor(target) + suffix;
-        return;
-      }
-      if (REPO_URL === "") {
+      const result = rewriteUrl(node.url, filePath, base);
+      if (result.kind === "url") node.url = result.url;
+      else if (result.kind === "drop" && parent && index !== undefined) {
         // Private repository: keep the words, drop the link.
-        if (parent && index !== undefined) {
-          parent.children.splice(index, 1, ...node.children);
-          return [SKIP, index];
-        }
-        return;
+        parent.children.splice(index, 1, ...node.children);
+        return [SKIP, index];
       }
-      const rel = posix.normalize(relative(repoRoot, target).split(sep).join("/"));
-      node.url = REPO_URL + rel + (url.endsWith("/") && !rel.endsWith("/") ? "/" : "") + suffix;
+      return;
     });
   };
 }
