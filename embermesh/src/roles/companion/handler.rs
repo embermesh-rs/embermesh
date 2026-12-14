@@ -810,8 +810,9 @@ impl CompanionHandler {
                 continue;
             }
             e.missed = true;
-            // ZephCore looks the contact up by its table index first; the key is what that
-            // lookup gives, and a miss for a contact no longer held changes nothing.
+            // Keyed by public key, not ZephCore's table index, on purpose: if the table is
+            // compacted while the ACK is pending, the miss is never charged to another contact.
+            // A miss for a contact no longer held changes nothing.
             self.route_hold.missed(&e.pub_key, e.route_fp);
         }
     }
@@ -1351,7 +1352,9 @@ impl ChatHandler for CompanionHandler {
             // Confirmed to the app even if the contact was deleted meanwhile (upstream).
             let now = ctx.mesh().millis();
             // A direct text acknowledged while the route it went over is still stored: that
-            // route delivered, and a path return will not replace it (ZephCore 1.19.0).
+            // route delivered, and a path return will not replace it (ZephCore 1.19.0). The
+            // contact is found by public key, not ZephCore's table index, on purpose: a table
+            // compacted while the ACK was pending cannot credit the delivery to another contact.
             if e.direct
                 && let Some(c) = ctx
                     .tables()
