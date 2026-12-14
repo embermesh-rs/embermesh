@@ -117,7 +117,7 @@ pub struct Writer<'b> {
     touched: bool,
     /// Sectors below this offset were erased ahead of the data ([`Writer::erase_ahead_one`]):
     /// the flush programs them without erasing again.
-    #[cfg(any(test, feature = "ota-erase-ahead"))]
+    #[cfg(any(test, feature = "ota-erase-ahead", feature = "handheld-ota"))]
     erased_to: u32,
     prefix_ok: fn(&[u8; PREFIX_LEN]) -> bool,
     prefix_checked: bool,
@@ -159,7 +159,7 @@ impl<'b> Writer<'b> {
             sector: 0,
             fill: 0,
             touched: false,
-            #[cfg(any(test, feature = "ota-erase-ahead"))]
+            #[cfg(any(test, feature = "ota-erase-ahead", feature = "handheld-ota"))]
             erased_to: 0,
             prefix_ok,
             prefix_checked: false,
@@ -214,9 +214,9 @@ impl<'b> Writer<'b> {
         }
         self.touched = true;
         // A sector erased ahead is only programmed.
-        #[cfg(any(test, feature = "ota-erase-ahead"))]
+        #[cfg(any(test, feature = "ota-erase-ahead", feature = "handheld-ota"))]
         let erased = self.sector < self.erased_to;
-        #[cfg(not(any(test, feature = "ota-erase-ahead")))]
+        #[cfg(not(any(test, feature = "ota-erase-ahead", feature = "handheld-ota")))]
         let erased = false;
         if !erased {
             io.erase(self.sector).map_err(WriteError::Io)?;
@@ -233,7 +233,7 @@ impl<'b> Writer<'b> {
 
     /// Whether the first [`PREFIX_LEN`] image bytes were seen and passed the app-image check:
     /// only then may the slot be erased.
-    #[cfg(any(test, feature = "ota-erase-ahead"))]
+    #[cfg(any(test, feature = "ota-erase-ahead", feature = "handheld-ota"))]
     pub fn prefix_checked(&self) -> bool {
         self.prefix_checked
     }
@@ -249,7 +249,7 @@ impl<'b> Writer<'b> {
     ///
     /// [`WriteError::NotAppImage`] before the prefix check passed ([`Writer::prefix_checked`];
     /// nothing is erased), [`WriteError::Io`].
-    #[cfg(any(test, feature = "ota-erase-ahead"))]
+    #[cfg(any(test, feature = "ota-erase-ahead", feature = "handheld-ota"))]
     pub fn erase_ahead_one<I: SlotIo>(&mut self, io: &mut I) -> Result<bool, WriteError<I::Error>> {
         if !self.prefix_checked {
             return Err(WriteError::NotAppImage);
@@ -702,6 +702,10 @@ mod hw {
     use crate::board::BoardSpec;
     use crate::chip::boot::FAULT_CONSOLE_AFTER_PANICS;
     use crate::chip::flash::{self, OtaSlots, slot_erase, slot_program, slot_read, with_updater};
+    #[cfg(feature = "handheld-ota")]
+    pub use crate::pure::handheld_ota::controller::KeyFacts;
+    #[cfg(feature = "handheld-ota")]
+    use crate::pure::handheld_ota::trust::{SigOutcome, Trust, trust};
     use crate::pure::partition::Part;
 
     include!(concat!(env!("OUT_DIR"), "/ota_key.rs"));
@@ -1242,8 +1246,8 @@ mod hw {
         }
 
         /// Whether the image's first bytes passed the app-image check, so
-        /// [`OtaSession::erase_ahead`] may run.
-        #[cfg(feature = "ota-erase-ahead")]
+        /// `OtaSession::erase_ahead` (or, on the handheld, [`OtaSession::erase_next`]) may run.
+        #[cfg(any(feature = "ota-erase-ahead", feature = "handheld-ota"))]
         pub fn prefix_checked(&self) -> bool {
             self.writer.as_ref().is_some_and(Writer::prefix_checked)
         }
@@ -1371,6 +1375,65 @@ mod hw {
 
         /// Ends the session without activating: see the type's documentation.
         pub fn abort(self) {}
+
+        /// The handheld's paced writer: erases the next sector of the image that is neither
+        /// written nor erased yet, one critical section, so the caller can space it from the
+        /// program that follows. `Ok(false)` when every sector of the image is erased or written.
+        ///
+        /// # Errors
+        ///
+        /// [`OtaError::NotAppImage`] before the image's first bytes passed the app-image check
+        /// (nothing erased), [`OtaError::Flash`]. Abort the session after an error.
+        #[cfg(feature = "handheld-ota")]
+        pub fn erase_next(&mut self) -> Result<bool, OtaError> {
+            Ok(self.writer()?.erase_ahead_one(&mut Slot)?)
+        }
+
+        /// The handheld's [`OtaSession::finish`]: programs the rest, reads the image back, and
+        /// compares its SHA-256 with `sha256` (the header's), a hard check; but leaves the key
+        /// block to the caller's decision rules instead of refusing it, and reports what the
+        /// read-back found in [`KeyFacts`]. Yields after each sector.
+        ///
+        /// # Errors
+        ///
+        /// [`OtaError::Incomplete`], [`OtaError::Flash`], [`OtaError::HashMismatch`]; the slot's
+        /// first sector is then erased.
+        #[cfg(feature = "handheld-ota")]
+        pub async fn finish_any(
+            mut self,
+            sha256: &[u8; 32],
+        ) -> Result<(Verified, KeyFacts), OtaError> {
+            let (mut hasher, mut scan) = self.start_verify()?;
+            let len = self.writer()?.image_len();
+            for off in (0..len).step_by(SECTOR_LEN) {
+                self.verify_sector(off, &mut hasher, &mut scan)?;
+                embassy_futures::yield_now().await;
+            }
+            let got: [u8; 32] = hasher.finalize().into();
+            if got != *sha256 {
+                warn!("ota: image hash mismatch in {}", self.slot.label);
+                return Err(OtaError::HashMismatch);
+            }
+            let keys = match scan.result() {
+                Ok((key, flavour)) => KeyFacts {
+                    has_key: true,
+                    same_key: OTA_KEY.as_ref() == Some(&key),
+                    release_flavour: flavour == FLAVOUR_RELEASE,
+                },
+                Err(_) => KeyFacts::default(),
+            };
+            info!(
+                "ota: {len} bytes verified in {} (key block: {}, ours: {}, release: {})",
+                self.slot.label, keys.has_key, keys.same_key, keys.release_flavour
+            );
+            Ok((
+                Verified {
+                    slot: self.slot,
+                    _guard: self.guard.take(),
+                },
+                keys,
+            ))
+        }
     }
 
     impl Drop for OtaSession {
@@ -1449,6 +1512,96 @@ mod hw {
             info!("ota: {} confirmed (valid)", slots.booted.label);
         }
         Ok(())
+    }
+
+    /// The handheld's header check: as [`check_package_header`] (the format, this board and
+    /// role, the lengths against the body and the inactive slot, all hard checks), but a package
+    /// that is unsigned or signed by another key is not refused: its [`Trust`] says so, and the
+    /// caller's decision rules take it from there. A header whose signature check fails for any
+    /// other reason is refused.
+    ///
+    /// # Errors
+    ///
+    /// [`OtaError::Refused`], [`OtaError::NoOtaLayout`], [`OtaError::Header`].
+    #[cfg(feature = "handheld-ota")]
+    pub fn classify_header(
+        raw: &[u8; HEADER_LEN],
+        content_len: u32,
+    ) -> Result<(OtaHeader, Trust), OtaError> {
+        if refused() {
+            return Err(OtaError::Refused);
+        }
+        let slots = flash::ota_slots().ok_or(OtaError::NoOtaLayout)?;
+        let (board, role) = TARGET.lock(Cell::get).ok_or(OtaError::NoOtaLayout)?;
+        // HEADER_LEN is 160.
+        let body_len = content_len
+            .checked_sub(HEADER_LEN as u32)
+            .ok_or(HeaderError::LengthMismatch)?;
+        let h = OtaHeader::parse(raw)?;
+        ota_image::check_header(&h, board, role, body_len, slots.inactive.len)?;
+        let policy = key_policy();
+        let sig = ota_image::check_signature(raw, &h, &policy);
+        let outcome = match sig {
+            Ok(()) => SigOutcome::Accepted,
+            Err(HeaderError::Unsigned) => SigOutcome::Unsigned,
+            Err(HeaderError::BadSignature) => SigOutcome::BadSignature,
+            Err(_) => SigOutcome::Other,
+        };
+        let has_key = matches!(policy, KeyPolicy::Release(_));
+        let unsigned = h.flags & ota_image::FLAG_UNSIGNED != 0;
+        match trust(has_key, unsigned, outcome) {
+            Some(t) => Ok((h, t)),
+            None => Err(OtaError::Header(
+                sig.err().unwrap_or(HeaderError::BadSignature),
+            )),
+        }
+    }
+
+    /// Throws a staged, unactivated image away: erases its first sector (so it can never boot)
+    /// and makes sure `otadata` selects the running slot. Frees the slot.
+    #[cfg(feature = "handheld-ota")]
+    pub fn discard_staged(v: Verified) {
+        if let Err(e) = slot_erase(0) {
+            warn!(
+                "ota: staged image in {}: first sector not erased: {e:?}",
+                v.slot.label
+            );
+        } else {
+            info!("ota: staged image in {} discarded", v.slot.label);
+        }
+        if let Err(e) = select_running() {
+            warn!("ota: running slot not reselected: {e:?}");
+        }
+        drop(v);
+    }
+
+    /// Undoes an activation in this run: selects the running slot again (`Valid`) and erases
+    /// the other slot's first sector. No update starts again before the reset.
+    ///
+    /// # Errors
+    ///
+    /// [`OtaError::NoOtaLayout`], [`OtaError::Updater`], [`OtaError::Flash`]; the installed
+    /// image may then still be selected.
+    #[cfg(feature = "handheld-ota")]
+    pub fn unstage_activated() -> Result<(), OtaError> {
+        select_running()?;
+        if let Err(e) = slot_erase(0) {
+            warn!("ota: uninstalled image: first sector not erased: {e:?}");
+        }
+        info!("ota: installed update undone, the running slot stays selected");
+        Ok(())
+    }
+
+    /// Selects the running slot (`Valid`) unless `otadata` already does.
+    #[cfg(feature = "handheld-ota")]
+    fn select_running() -> Result<(), OtaError> {
+        let slots = flash::ota_slots().ok_or(OtaError::NoOtaLayout)?;
+        let booted = slot_id(&slots, slots.booted);
+        with_otadata(|s| match s.selected() {
+            Ok(Some(sel)) if sel == booted => Ok(()),
+            _ => super::select_slot(s, booted, ImageState::Valid).map_err(|_| ()),
+        })?
+        .map_err(|()| OtaError::Updater)
     }
 
     /// The boot check: logs the selected slot and its state, and reverts an unconfirmed image

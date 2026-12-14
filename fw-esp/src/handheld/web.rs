@@ -1,0 +1,550 @@
+//! The handheld's web upload page on its WiFi station address, port 80, while the upload
+//! window is open (`handheld::ota::web_window`). The routes, the gate and the refusals are in
+//! [`crate::pure::handheld_ota::web`]; this is the socket side.
+//!
+//! Two listener tasks and a window task run on the network thread (the only thread the TCP/IP
+//! stack may be used on), spawned once with the stack. The listeners accept only while the
+//! window is open; the window task closes it after the OTA upload page's limits (no upload
+//! progress for [`IDLE_WINDOW_S`](crate::net::ota_http::IDLE_WINDOW_S), or
+//! [`OTA_LIMIT_S`](crate::net::ota_http::OTA_LIMIT_S) after it opened) and discards an undecided
+//! image whose time ran out. Every connection serves one request and closes.
+//!
+//! Uploads are streamed into the update controller ([`crate::handheld::ota::begin`]) and end
+//! staged, never installed: the reply to a good upload is `202`. Nothing a client sent is ever
+//! echoed or logged.
+
+extern crate alloc;
+
+use embassy_executor::Spawner;
+use embassy_futures::select::{Either, select};
+use embassy_net::tcp::TcpSocket;
+use embassy_net::{IpAddress, Stack};
+use embassy_time::{Duration, Instant, Timer, with_timeout};
+use embedded_io_async::Write as _;
+use embermesh::ota_image::{HEADER_LEN, KeyPolicy};
+use log::{info, warn};
+
+use super::ota::{self, Upload};
+use super::wifi::{self, WifiNow};
+use crate::chip::flash;
+use crate::net::ota_http::{
+    DRAIN_S, HEAD_TIMEOUT_S, HTTP_PORT, PROGRESS_BYTES, SOCKET_TIMEOUT_S, WindowEnd,
+    header_deadline_s, split_upload, window_end,
+};
+use crate::pure::handheld_ota::controller::{Source, State};
+use crate::pure::handheld_ota::json::{
+    self, Check, Info, Policy, Reason, Status, WifiMode, WifiState,
+};
+use crate::pure::handheld_ota::web::{
+    Extra, FORBIDDEN, PACKAGE_HEADER, Route, STAGED, route, upload_failure,
+};
+use crate::pure::http::{HeadError, MAX_HEAD, parse_head, write_response};
+
+/// The page.
+const PAGE: &str = include_str!("../../web/handheld-update.html");
+
+const _: () = assert!(PACKAGE_HEADER as usize == HEADER_LEN);
+
+/// TCP receive buffer of a listener.
+const TCP_RX: usize = 4096;
+/// TCP transmit buffer of a listener (the page goes out in several windows).
+const TCP_TX: usize = 1024;
+/// Listener tasks.
+const LISTENERS: usize = 2;
+/// The slowest upload allowed, bytes per second. The paced writer spends at least two pacing
+/// gaps per 4 KiB sector (about 20 KiB/s at best), so the OTA page's 20 KiB/s floor would cut
+/// every upload short.
+const MIN_RATE: u32 = 4 * 1024;
+/// Slack on top of an upload's time at [`MIN_RATE`] (connection, read-back and hash).
+const SLACK_S: u32 = 60;
+/// Headers every answer carries: no caching, no sniffing, no referrer (the token is in the
+/// address's fragment, which browsers never send, but the page's own address is no one's
+/// business either). No `Access-Control-Allow-*`.
+const HEADERS: [(&str, &str); 3] = [
+    ("Cache-Control", "no-store"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "no-referrer"),
+];
+
+/// The time one upload of an `image_len`-byte image may take, seconds.
+const fn budget_s(image_len: u32) -> u32 {
+    image_len / MIN_RATE + SLACK_S
+}
+
+/// The buffers of one listener.
+struct Bufs {
+    rx: &'static mut [u8],
+    tx: &'static mut [u8],
+    /// The request head, then the body's pieces.
+    work: &'static mut [u8; MAX_HEAD],
+}
+
+/// `n` zeroed bytes from the heap for the rest of the run, or `None`.
+fn leak_zeroed(n: usize) -> Option<&'static mut [u8]> {
+    let mut v = alloc::vec::Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    v.resize(n, 0u8);
+    Some(v.leak())
+}
+
+/// Spawns the listeners and the window task on the network thread's `spawner`, with its
+/// `stack`. Called once, by the WiFi manager. A failure is logged: the page is then missing for
+/// the run.
+pub(crate) fn spawn(spawner: Spawner, stack: Stack<'static>) {
+    for _ in 0..LISTENERS {
+        let bufs = (|| {
+            Some(Bufs {
+                rx: leak_zeroed(TCP_RX)?,
+                tx: leak_zeroed(TCP_TX)?,
+                work: crate::net::try_leak([0u8; MAX_HEAD])?,
+            })
+        })();
+        let Some(bufs) = bufs else {
+            warn!("ota web: no heap for a listener");
+            continue;
+        };
+        match listener_task(stack, bufs) {
+            Ok(t) => spawner.spawn(t),
+            Err(_) => warn!("ota web: cannot spawn a listener"),
+        }
+    }
+    match window_task() {
+        Ok(t) => spawner.spawn(t),
+        Err(_) => warn!("ota web: cannot spawn the window task"),
+    }
+}
+
+/// Whether an upload session runs (the idle limit waits for it).
+fn uploading() -> bool {
+    matches!(
+        ota::snapshot().1,
+        State::Receiving { .. } | State::Verifying
+    )
+}
+
+/// Closes the window at its limits, and discards an undecided image whose time ran out.
+#[embassy_executor::task]
+async fn window_task() -> ! {
+    loop {
+        Timer::after_secs(1).await;
+        ota::tick();
+        let Some((opened, last)) = ota::window_times() else {
+            continue;
+        };
+        let now = ota::now_s();
+        match window_end(
+            now.saturating_sub(opened),
+            now.saturating_sub(last),
+            uploading(),
+        ) {
+            WindowEnd::Open => {}
+            WindowEnd::Idle => ota::close_window("closed: no upload progress"),
+            WindowEnd::Limit => ota::close_window("closed: time limit"),
+        }
+    }
+}
+
+/// The station's address while the window is open.
+fn window_ip() -> Option<[u8; 4]> {
+    ota::window_times()?;
+    match wifi::now() {
+        WifiNow::Station { ip } => Some(ip),
+        _ => None,
+    }
+}
+
+/// Completes once the window is open with an address.
+async fn opened() -> [u8; 4] {
+    loop {
+        if let Some(ip) = window_ip() {
+            return ip;
+        }
+        Timer::after_millis(500).await;
+    }
+}
+
+/// Completes once the window is closed or the address changed from `ip`.
+async fn closed(ip: [u8; 4]) {
+    while window_ip() == Some(ip) {
+        Timer::after_millis(500).await;
+    }
+}
+
+/// One listener: accepts while the window is open, serves one request, closes, repeats.
+#[embassy_executor::task(pool_size = 2)]
+async fn listener_task(stack: Stack<'static>, bufs: Bufs) -> ! {
+    let Bufs { rx, tx, work } = bufs;
+    loop {
+        let ip = opened().await;
+        let mut sock = TcpSocket::new(stack, &mut *rx, &mut *tx);
+        sock.set_timeout(Some(Duration::from_secs(SOCKET_TIMEOUT_S)));
+        match select(sock.accept(HTTP_PORT), closed(ip)).await {
+            Either::First(Ok(())) => {
+                serve(&mut sock, work, ip).await;
+                close(&mut sock).await;
+            }
+            Either::First(Err(e)) => {
+                warn!("ota web: accept failed: {e:?}");
+                Timer::after_millis(100).await;
+            }
+            Either::Second(()) => {}
+        }
+        sock.abort();
+        let _ = with_timeout(Duration::from_millis(500), sock.flush()).await;
+    }
+}
+
+/// Closes gracefully: FIN, then a short drain so the peer reads the reply rather than a reset.
+async fn close(sock: &mut TcpSocket<'_>) {
+    sock.close();
+    let mut sink = [0u8; 256];
+    let _ = with_timeout(Duration::from_secs(1), async {
+        while let Ok(n) = sock.read(&mut sink).await {
+            if n == 0 {
+                break;
+            }
+        }
+    })
+    .await;
+    let _ = with_timeout(Duration::from_secs(1), sock.flush()).await;
+}
+
+/// Reads and drops up to `bytes` bytes, for [`DRAIN_S`] at most.
+async fn drain(sock: &mut TcpSocket<'_>, mut bytes: usize) {
+    let mut sink = [0u8; 256];
+    let _ = with_timeout(Duration::from_secs(DRAIN_S), async {
+        while bytes > 0 {
+            let want = bytes.min(sink.len());
+            match sock.read(&mut sink[..want]).await {
+                Ok(0) | Err(_) => break,
+                Ok(k) => bytes -= k,
+            }
+        }
+    })
+    .await;
+}
+
+/// Sends a response with `body` and flushes it.
+async fn respond(sock: &mut TcpSocket<'_>, status: u16, ctype: &str, body: &[u8]) {
+    let mut head = [0u8; 320];
+    let n = write_response(&mut head, status, ctype, body.len(), &HEADERS);
+    if n == 0 {
+        return;
+    }
+    let r = with_timeout(Duration::from_secs(SOCKET_TIMEOUT_S), async {
+        sock.write_all(&head[..n]).await?;
+        sock.write_all(body).await?;
+        sock.flush().await
+    })
+    .await;
+    if !matches!(r, Ok(Ok(()))) {
+        warn!("ota web: response {status} not delivered");
+    }
+}
+
+async fn reply_text(sock: &mut TcpSocket<'_>, status: u16, body: &str) {
+    respond(sock, status, "text/plain; charset=utf-8", body.as_bytes()).await;
+}
+
+async fn reply_json(sock: &mut TcpSocket<'_>, body: &str) {
+    respond(sock, 200, "application/json", body.as_bytes()).await;
+}
+
+/// Reads the request head within [`HEAD_TIMEOUT_S`]: its length and the bytes buffered, or the
+/// refusal to send.
+async fn read_head(
+    sock: &mut TcpSocket<'_>,
+    buf: &mut [u8; MAX_HEAD],
+) -> Result<(usize, usize), Option<(u16, &'static str)>> {
+    let mut n = 0;
+    let r = with_timeout(Duration::from_secs(HEAD_TIMEOUT_S), async {
+        loop {
+            match sock.read(&mut buf[n..]).await {
+                Ok(0) | Err(_) => return Err(None),
+                Ok(k) => n += k,
+            }
+            match parse_head(&buf[..n]) {
+                Ok(h) => return Ok(h.head_len),
+                Err(HeadError::Incomplete) if n < MAX_HEAD => {}
+                Err(HeadError::Incomplete | HeadError::TooLong) => {
+                    return Err(Some((431, "Request head too large")));
+                }
+                Err(HeadError::Malformed | HeadError::DuplicateLength) => {
+                    return Err(Some((400, "Bad request")));
+                }
+            }
+        }
+    })
+    .await;
+    match r {
+        Ok(Ok(len)) => Ok((len, n)),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(Some((408, "Request timeout"))),
+    }
+}
+
+/// The largest upload: the package header plus the inactive slot.
+fn max_content() -> Option<u32> {
+    flash::ota_slots().and_then(|s| s.inactive.len.checked_add(PACKAGE_HEADER))
+}
+
+/// The client's IPv4 address.
+fn client_ip(sock: &TcpSocket<'_>) -> [u8; 4] {
+    match sock.remote_endpoint().map(|e| e.addr) {
+        Some(IpAddress::Ipv4(a)) => a.octets(),
+        #[allow(unreachable_patterns)] // Only IPv4 is built in now.
+        _ => [0; 4],
+    }
+}
+
+/// Serves one request on the window's address `ip`.
+async fn serve(sock: &mut TcpSocket<'_>, buf: &mut [u8; MAX_HEAD], ip: [u8; 4]) {
+    let (head_len, n) = match read_head(sock, buf).await {
+        Ok(v) => v,
+        Err(Some((status, body))) => return reply_text(sock, status, body).await,
+        Err(None) => return,
+    };
+    let token = ota::token();
+    let decision = {
+        let Ok(head) = parse_head(&buf[..n]) else {
+            return;
+        };
+        match Extra::read(&buf[..head_len]) {
+            Ok(extra) => route(&head, &extra, ip, token.as_bytes(), max_content()),
+            Err(_) => Route::Reject {
+                status: 400,
+                body: "Bad request",
+            },
+        }
+    };
+    drop(token);
+    match decision {
+        Route::Page => {
+            respond(sock, 200, "text/html; charset=utf-8", PAGE.as_bytes()).await;
+        }
+        Route::Info => {
+            let mut out = heapless::String::<320>::new();
+            let _ = json::write_info(&mut out, &info());
+            reply_json(sock, &out).await;
+        }
+        Route::Status => {
+            let mut out = heapless::String::<160>::new();
+            let _ = json::write_status(&mut out, &status());
+            reply_json(sock, &out).await;
+        }
+        Route::Check { total } => check(sock, buf, head_len, n, total).await,
+        Route::Upload { content_len } => {
+            let client = client_ip(sock);
+            upload(sock, buf, head_len, n, content_len, client).await;
+        }
+        Route::Reject { status, body } => {
+            if decision == FORBIDDEN {
+                info!("ota web: request refused (gate)");
+            }
+            reply_text(sock, status, body).await;
+        }
+    }
+}
+
+/// `/api/info`: no password, no URL, no token.
+fn info() -> Info<'static> {
+    let (policy, key) = match crate::chip::ota::key_policy() {
+        KeyPolicy::Release(k) => {
+            let mut p = [0u8; 8];
+            p.copy_from_slice(&k[..8]);
+            (Policy::Release, Some(p))
+        }
+        KeyPolicy::DevUnsigned => (Policy::Dev, None),
+    };
+    let wifi = match wifi::now() {
+        WifiNow::Station { .. } => WifiState::Up,
+        WifiNow::Joining => WifiState::Joining,
+        WifiNow::Off | WifiNow::Hotspot { .. } => WifiState::Off,
+        WifiNow::Error(_) => WifiState::Error,
+    };
+    Info {
+        board: embermesh::ota_image::BOARD_LILYGO_TDECK,
+        role: crate::chip::ota::role_name(embermesh::role::RoleKind::Companion),
+        version: crate::FIRMWARE_VERSION,
+        policy,
+        key,
+        slot_max: flash::ota_slots().map_or(0, |s| s.inactive.len),
+        mode: WifiMode::Station,
+        wifi,
+    }
+}
+
+/// `/api/status`.
+fn status() -> Status {
+    let (_, st) = ota::snapshot();
+    let (got, total) = match &st {
+        State::Receiving { got, total, .. } => (*got, *total),
+        State::AwaitDecision { info, .. } | State::Activated { info } => {
+            (info.image_len, info.image_len)
+        }
+        _ => (0, 0),
+    };
+    let source = match &st {
+        State::Receiving { src, .. } => Some(src.kind()),
+        State::AwaitDecision { source, .. } => Some(source.kind()),
+        _ => None,
+    };
+    Status {
+        state: st.json(),
+        got,
+        total,
+        reason: match st {
+            State::Failed(r) => Some(r),
+            _ => None,
+        },
+        left_s: ota::left_s(),
+        source,
+    }
+}
+
+/// Reads exactly `out.len()` bytes before `deadline`.
+async fn read_exact(
+    sock: &mut TcpSocket<'_>,
+    out: &mut [u8],
+    deadline: Instant,
+) -> Result<(), Reason> {
+    let mut got = 0;
+    while got < out.len() {
+        got += read_some(sock, &mut out[got..], deadline).await?;
+    }
+    Ok(())
+}
+
+/// Reads into `buf` within the socket timeout and before `deadline`; the bytes read.
+async fn read_some(
+    sock: &mut TcpSocket<'_>,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<usize, Reason> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left == Duration::from_ticks(0) {
+        return Err(Reason::Network);
+    }
+    let wait = left.min(Duration::from_secs(SOCKET_TIMEOUT_S));
+    match with_timeout(wait, sock.read(buf)).await {
+        Ok(Ok(k)) if k > 0 => Ok(k),
+        _ => Err(Reason::Network),
+    }
+}
+
+/// `/api/check`: the 160-byte header in the body.
+async fn check(
+    sock: &mut TcpSocket<'_>,
+    buf: &[u8; MAX_HEAD],
+    head_len: usize,
+    n: usize,
+    total: u32,
+) {
+    let split = split_upload(head_len, n, PACKAGE_HEADER);
+    let mut raw = [0u8; HEADER_LEN];
+    let first = split.header.len();
+    raw[..first].copy_from_slice(&buf[split.header]);
+    let deadline = Instant::now() + Duration::from_secs(u64::from(header_deadline_s(total)));
+    if read_exact(sock, &mut raw[first..], deadline).await.is_err() {
+        return reply_text(sock, 400, "The header did not arrive").await;
+    }
+    let mut out = heapless::String::<192>::new();
+    let _ = match ota::check_header(&raw, total) {
+        Ok(info) => json::write_check(
+            &mut out,
+            &Check {
+                ok: true,
+                version: Some(&info.version),
+                trust: Some(info.trust),
+                newer: info.newer,
+                error: None,
+            },
+        ),
+        Err(r) => json::write_check(
+            &mut out,
+            &Check {
+                ok: false,
+                version: None,
+                trust: None,
+                newer: None,
+                error: Some(r),
+            },
+        ),
+    };
+    reply_json(sock, &out).await;
+}
+
+/// `/upload`: the package into the controller; `202` once it is staged.
+async fn upload(
+    sock: &mut TcpSocket<'_>,
+    buf: &mut [u8; MAX_HEAD],
+    head_len: usize,
+    n: usize,
+    content_len: u32,
+    client: [u8; 4],
+) {
+    let mut unread = 0;
+    match receive(sock, buf, head_len, n, content_len, client, &mut unread).await {
+        Ok(()) => reply_text(sock, 202, STAGED).await,
+        Err(r) => {
+            let (status, body) = upload_failure(r);
+            info!("ota web: upload refused or failed: {}", r.as_str());
+            reply_text(sock, status, body).await;
+            // The client may still be sending: read it away (bounded) so the reply is read.
+            if r != Reason::Network {
+                drain(sock, unread).await;
+            }
+        }
+    }
+}
+
+/// Receives one upload into the controller.
+async fn receive(
+    sock: &mut TcpSocket<'_>,
+    buf: &mut [u8; MAX_HEAD],
+    head_len: usize,
+    n: usize,
+    content_len: u32,
+    client: [u8; 4],
+    unread: &mut usize,
+) -> Result<(), Reason> {
+    let started = Instant::now();
+    let header_deadline = started + Duration::from_secs(u64::from(header_deadline_s(content_len)));
+    let split = split_upload(head_len, n, content_len);
+    *unread = split.header_missing + split.remaining;
+    let mut raw = [0u8; HEADER_LEN];
+    let first = split.header.len();
+    raw[..first].copy_from_slice(&buf[split.header.clone()]);
+    let mut got = first;
+    while got < HEADER_LEN {
+        let k = read_some(sock, &mut raw[got..], header_deadline).await?;
+        got += k;
+        *unread -= k;
+    }
+    let mut up: Upload = ota::begin(Source::Web { client }, &raw, content_len)?;
+    let image_len = content_len - PACKAGE_HEADER;
+    let deadline = started + Duration::from_secs(u64::from(budget_s(image_len)));
+    // The body bytes already buffered with the head.
+    if !split.body.is_empty() {
+        up.write(&buf[split.body]).await?;
+    }
+    let mut unreported: u32 = 0;
+    while *unread > 0 {
+        let want = (*unread).min(buf.len());
+        let k = match read_some(sock, &mut buf[..want], deadline).await {
+            Ok(k) => k,
+            Err(r) => {
+                up.abort(r);
+                return Err(r);
+            }
+        };
+        *unread -= k;
+        up.write(&buf[..k]).await?;
+        unreported = unreported.saturating_add(k as u32);
+        if unreported >= PROGRESS_BYTES {
+            unreported = 0;
+            ota::window_touch();
+        }
+    }
+    up.finish().await
+}

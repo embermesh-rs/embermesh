@@ -22,7 +22,7 @@
 //! The SSID and the password are never logged (the station loop logs the SSID's length).
 
 use core::cell::{Cell, RefCell};
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use embassy_executor::Spawner;
 use embassy_futures::select::select;
@@ -214,33 +214,68 @@ const SOCKETS: usize = 6;
 const LEAVE_TIMEOUT_MS: u64 = 1000;
 
 /// Hands the WiFi peripheral and the stored `wifi.ssid` and `wifi.pwd` (NUL-padded prefs
-/// fields) to the manager. Starts nothing. Call once at boot, outside the OTA mode.
+/// fields) to the manager. Starts nothing. Call once at boot, outside the OTA mode, from the
+/// main thread (the one [`want`] raises above the network thread).
 pub fn install(wifi: WIFI<'static>, ssid: &[u8], psk: &[u8]) {
+    MAIN_THREAD.store(
+        esp_radio_rtos_driver::current_task().as_ptr() as usize,
+        Ordering::Release,
+    );
+    set_creds(ssid, psk);
+    HANDOVER.lock(|h| *h.borrow_mut() = Some(Handover { wifi, seed: 0 }));
+    let (ssid_len, psk_len) = (field(ssid).len(), field(psk).len());
+    info!("wifi: on demand ({ssid_len}-byte SSID, {psk_len}-byte password stored)");
+}
+
+/// Replaces the station's SSID and keeps its password, for the next start of the station.
+/// `false` when the pair can never join.
+pub(crate) fn set_ssid(ssid: &[u8]) -> bool {
+    let ssid_len = field(ssid).len();
+    let state = match crate::net::wifi::set_handheld_ssid(ssid) {
+        _ if ssid_len == 0 => CREDS_NONE,
+        Some(psk_len) if creds_usable(ssid_len, psk_len) => CREDS_OK,
+        _ => CREDS_BAD,
+    };
+    CREDS.store(state, Ordering::Release);
+    state != CREDS_BAD
+}
+
+/// Replaces the station's SSID and password (NUL-padded or plain), for the next start of the
+/// station. `false` when they can never join (the station then reports
+/// [`WifiErr::BadCredentials`]); an empty SSID clears them ([`WifiErr::NoCredentials`]).
+pub(crate) fn set_creds(ssid: &[u8], psk: &[u8]) -> bool {
     let (ssid_len, psk_len) = (field(ssid).len(), field(psk).len());
     let state = if ssid_len == 0 {
+        let _ = set_handheld_creds(b"", b"");
         CREDS_NONE
     } else if creds_usable(ssid_len, psk_len) && set_handheld_creds(ssid, psk) {
         CREDS_OK
     } else {
+        let _ = set_handheld_creds(b"", b"");
         CREDS_BAD
     };
     CREDS.store(state, Ordering::Release);
-    HANDOVER.lock(|h| *h.borrow_mut() = Some(Handover { wifi, seed: 0 }));
-    info!("wifi: on demand ({ssid_len}-byte SSID, {psk_len}-byte password stored)");
+    state != CREDS_BAD
 }
 
 /// Sets what the WiFi should do. Idempotent; a request also restarts the idle timer. Switching
 /// between station and hotspot stops the one before starting the other. The first request
-/// that is not [`WifiWant::Off`] creates the network thread. Call from the main thread (the mesh
-/// loop or the UI): it raises that thread above the network thread.
+/// that is not [`WifiWant::Off`] creates the network thread, and raises the main thread (the
+/// mesh loop and the UI, which [`install`] recorded) above it. Call from the main thread: from
+/// any other, a request that would create the network thread is refused with
+/// [`WifiErr::Thread`] (later requests from the main thread try again).
 pub fn want(w: WifiWant) {
     let code = match w {
         WifiWant::Off => WANT_OFF,
         WifiWant::Station => WANT_STATION,
         WifiWant::Hotspot => WANT_HOTSPOT,
     };
-    WANT.store(code, Ordering::Release);
-    touch();
+    // The wanted mode and the idle timer change together (see `station_control`).
+    let now = Instant::now().as_millis();
+    IDLE_SINCE.lock(|t| {
+        WANT.store(code, Ordering::Release);
+        t.set(now);
+    });
     if w != WifiWant::Off {
         ensure_thread();
     }
@@ -248,6 +283,8 @@ pub fn want(w: WifiWant) {
 }
 
 /// What the WiFi is doing.
+// TODO(hotspot): this clones the hotspot's key into every caller's copy (each wiped on drop).
+// When the hotspot is built, hand out the key only where it is shown, not with every `now`.
 pub fn now() -> WifiNow {
     NOW.lock(|n| n.borrow().clone())
 }
@@ -341,6 +378,13 @@ fn ensure_thread() {
     if STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
+    let me = esp_radio_rtos_driver::current_task().as_ptr() as usize;
+    if MAIN_THREAD.load(Ordering::Acquire) != me {
+        error!("wifi: the network thread is created only from the main thread");
+        set_now(WifiNow::Error(WifiErr::Thread));
+        STARTED.store(false, Ordering::Release);
+        return;
+    }
     use meshcore::rng::Rng as _;
     let mut seed = [0u8; 8];
     crate::RNG.rng().fill_bytes(&mut seed);
@@ -367,57 +411,73 @@ fn ensure_thread() {
         STARTED.store(false, Ordering::Release);
         return;
     }
-    // The mesh above the network: work on the network thread cannot delay it.
+    // The mesh above the network: work on the network thread cannot delay it. This runs on
+    // the main thread (checked above), so it is the mesh loop's and the UI's thread that rises.
     esp_rtos::CurrentThreadHandle::get().set_priority(MESH_PRIO);
     create_net_thread();
 }
+
+/// The main thread's task pointer, recorded by [`install`] (0 before).
+static MAIN_THREAD: AtomicUsize = AtomicUsize::new(0);
 
 /// Free internal heap (the WiFi driver and the thread stacks come from it).
 pub fn internal_free() -> usize {
     esp_alloc::HEAP.free_caps(MemoryCapability::Internal.into())
 }
 
-/// Whether the internal heap can hold the network thread now: one block for its stack and one
-/// for its task record, tried for real and given back (esp-rtos panics when its own allocation
-/// fails). Only the main thread allocates between this check and the thread's creation.
+/// Internal heap the probe keeps free on top of the thread's own blocks, for what other
+/// threads allocate between the probe and the thread's creation.
+const NET_PROBE_HEADROOM: usize = 4 * 1024;
+
+/// Whether the internal heap can hold the network thread now: one block for its stack, one for
+/// its task record and [`NET_PROBE_HEADROOM`] more, tried for real at once and given back
+/// (esp-rtos panics when its own allocation fails, and takes no stack from its caller, so the
+/// blocks cannot be handed over). The probe narrows the window but cannot close it: the BLE
+/// host, the radio's timer thread and the mesh allocate on their own threads, and can take
+/// memory between the probe and `task_create`; the headroom is what absorbs that.
 #[allow(unsafe_code)] // A heap probe, see the SAFETY comments.
 fn thread_memory_fits() -> bool {
     use core::alloc::{GlobalAlloc, Layout};
     let internal = MemoryCapability::Internal.into();
-    let (Ok(stack), Ok(record)) = (
+    let (Ok(stack), Ok(record), Ok(spare)) = (
         Layout::from_size_align(NET_STACK_BLOCK, NET_STACK_ALIGN),
         Layout::from_size_align(NET_TASK_RECORD, NET_STACK_ALIGN),
+        Layout::from_size_align(NET_PROBE_HEADROOM, NET_STACK_ALIGN),
     ) else {
         return false;
     };
-    // SAFETY: `alloc_caps` is the heap's own allocation call with a non-zero layout; a null
-    // result is checked before use.
-    let s = unsafe { esp_alloc::HEAP.alloc_caps(internal, stack) };
-    if s.is_null() {
-        return false;
-    }
-    // SAFETY: as above.
-    let r = unsafe { esp_alloc::HEAP.alloc_caps(internal, record) };
-    let fits = !r.is_null();
-    // SAFETY: each non-null pointer came from `esp_alloc::HEAP` with this layout just above and
-    // was never used or handed out; it is given back once.
-    unsafe {
-        if fits {
-            esp_alloc::HEAP.dealloc(r, record);
+    let mut got: [(*mut u8, Layout); 3] = [(core::ptr::null_mut(), stack); 3];
+    let mut fits = true;
+    for (slot, layout) in got.iter_mut().zip([stack, record, spare]) {
+        // SAFETY: `alloc_caps` is the heap's own allocation call with a non-zero layout; a
+        // null result is checked before use.
+        let p = unsafe { esp_alloc::HEAP.alloc_caps(internal, layout) };
+        *slot = (p, layout);
+        if p.is_null() {
+            fits = false;
+            break;
         }
-        esp_alloc::HEAP.dealloc(s, stack);
+    }
+    for (p, layout) in got {
+        if !p.is_null() {
+            // SAFETY: each non-null pointer came from `esp_alloc::HEAP` with this layout just
+            // above and was never used or handed out; it is given back once.
+            unsafe { esp_alloc::HEAP.dealloc(p, layout) };
+        }
     }
     fits
 }
 
-/// Creates the network thread on core 0.
+/// Creates the network thread on core 0. esp-rtos's `task_create` cannot fail with a result: it
+/// returns a non-null task pointer or panics (its stack allocation failing), which
+/// [`thread_memory_fits`] guards against before this runs.
 #[allow(unsafe_code)] // esp-rtos thread creation, see the SAFETY comment.
 fn create_net_thread() {
     // SAFETY: the parameter is null and `net_thread` never reads it, so there is no data whose
     // lifetime or `Send`-ness the thread could violate; it takes what it needs from `HANDOVER`,
     // a critical-section mutex. `ensure_thread` checked the internal heap has a block for the
     // stack, and creates the thread once (`STARTED`).
-    unsafe {
+    let task = unsafe {
         esp_radio_rtos_driver::task_create(
             "wifi",
             net_thread,
@@ -425,29 +485,32 @@ fn create_net_thread() {
             NET_PRIO,
             Some(0),
             NET_STACK,
-        );
-    }
+        )
+    };
+    // The thread stores the same pointer itself when it starts; whichever comes first wins.
+    NET_THREAD.store(task.as_ptr() as usize, Ordering::Release);
 }
 
-/// The top of the network thread's stack (an address near the start of [`net_thread`]'s frame);
-/// 0 until the thread runs.
-static NET_SP_TOP: AtomicU32 = AtomicU32::new(0);
+/// The network thread's task pointer (esp-rtos's identity of the thread); 0 until it exists.
+static NET_THREAD: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether the caller runs on the network thread: its stack address lies within [`NET_STACK`]
-/// below the thread's top. Thread stacks are separate heap blocks, so no other thread's stack is
-/// in that range (an interrupt runs on the stack of the thread it interrupted).
+/// Whether the caller runs on the network thread: esp-rtos's current task is the one created
+/// for it. A task pointer names one live task; the network thread never ends, so its pointer is
+/// never reused for another thread. (An interrupt reports the thread it interrupted; nothing
+/// calls [`stack`] from an interrupt.)
 fn on_net_thread() -> bool {
-    let top = NET_SP_TOP.load(Ordering::Acquire);
-    let here = core::ptr::addr_of!(top) as usize as u32;
-    top != 0 && here <= top && here > top.saturating_sub(NET_STACK as u32)
+    let net = NET_THREAD.load(Ordering::Acquire);
+    net != 0 && esp_radio_rtos_driver::current_task().as_ptr() as usize == net
 }
 
 /// The stack, kept for the network thread's tasks ([`stack`]).
 struct NetLocal(Cell<Option<Stack<'static>>>);
 
 // SAFETY: the cell is written once by the network thread's manager task and read by `stack`,
-// which returns its value only on the network thread (`on_net_thread`). The stack therefore
-// never reaches another thread, and the cell is never touched from two threads.
+// which returns its value only when esp-rtos's current task is the network thread's own task
+// (`on_net_thread` compares the task pointers, set from `task_create`'s result and by the
+// thread itself). The stack therefore never reaches another thread, and the cell is never
+// touched from two threads.
 #[allow(unsafe_code)]
 unsafe impl Sync for NetLocal {}
 
@@ -455,10 +518,10 @@ static NET_LOCAL: NetLocal = NetLocal(Cell::new(None));
 
 /// The network thread: a thread-mode executor of its own running [`manager_task`].
 extern "C" fn net_thread(_: *mut core::ffi::c_void) {
-    let marker = 0u32;
-    // A little above the marker, so the frame's other locals count as inside.
-    let top = (core::ptr::addr_of!(marker) as usize as u32).saturating_add(256);
-    NET_SP_TOP.store(top, Ordering::Release);
+    NET_THREAD.store(
+        esp_radio_rtos_driver::current_task().as_ptr() as usize,
+        Ordering::Release,
+    );
     static EXEC: StaticCell<esp_rtos::embassy::Executor> = StaticCell::new();
     let Some(exec) = EXEC.try_init(esp_rtos::embassy::Executor::new()) else {
         error!("wifi: thread started twice");
@@ -537,6 +600,9 @@ async fn manager_task(spawner: Spawner) {
         spawner.spawn(t);
     }
     NET_LOCAL.0.set(Some(stack));
+    // The web page's listeners live on this thread with the stack (they idle until the upload
+    // window opens).
+    crate::handheld::web::spawn(spawner, stack);
     info!(
         "wifi: network thread up, internal heap {} bytes free",
         internal_free()
@@ -561,9 +627,25 @@ async fn station_control() {
         let since = IDLE_SINCE.lock(Cell::get);
         match off_in_ms(holds(), since, Instant::now().as_millis()) {
             Some(0) => {
-                info!("wifi: idle, turning off");
-                WANT.store(WANT_OFF, Ordering::Release);
-                return;
+                // Turn off only if nothing asked for the WiFi since `since` was read: the check
+                // and the store run in one critical section, and `want` writes the idle timer
+                // inside the same lock, so a request cannot slip between them.
+                let off = IDLE_SINCE.lock(|t| {
+                    t.get() == since
+                        && off_in_ms(holds(), since, Instant::now().as_millis()) == Some(0)
+                        && WANT
+                            .compare_exchange(
+                                WANT_STATION,
+                                WANT_OFF,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                });
+                if off {
+                    info!("wifi: idle, turning off");
+                    return;
+                }
             }
             Some(ms) => {
                 let _ = select(CTL_WAKE.wait(), Timer::after(Duration::from_millis(ms))).await;

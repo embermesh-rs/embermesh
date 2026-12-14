@@ -2,11 +2,13 @@
 //!
 //! A request is served only when all three hold:
 //!
-//! - `Host` is the device's own IPv4 address, optionally with a port (`192.168.4.1` or
-//!   `192.168.4.1:80`). A name, even one resolving to the device, is refused: this stops DNS
-//!   rebinding, where a page from another site reaches the device under its own name.
-//! - `Origin` is absent (a plain navigation) or exactly `http://<device address>`. Another site's
-//!   script always sends its own origin.
+//! - `Host` is the device's own IPv4 address, bare or with the page's port 80 spelled out
+//!   (`192.168.4.1` or `192.168.4.1:80`). A name, even one resolving to the device, is refused:
+//!   this stops DNS rebinding, where a page from another site reaches the device under its own
+//!   name. Any other port is refused too: the page is only ever served on port 80.
+//! - `Origin` is absent (a plain navigation) or exactly `http://<device address>`. A browser
+//!   leaves the default port 80 out of an origin, so this is the page's own origin and nothing
+//!   else; another site's script always sends its own.
 //! - `X-EM-Token` matches the session token, compared in constant time.
 //!
 //! The token is a secret: it is never logged or echoed, and an empty expected token refuses
@@ -15,8 +17,6 @@
 use core::fmt::Write as _;
 
 use heapless::String;
-
-use super::parse_decimal;
 
 /// Why a request was refused. The page answers every refusal alike; the variant is for tests
 /// and counters.
@@ -75,15 +75,9 @@ pub fn check_request(
     Ok(())
 }
 
-/// `host` is `addr` or `addr:<port>` (a strict decimal port, 1 to 65535).
+/// `host` is `addr` or `addr:80`, the only port the page is served on.
 fn host_ok(host: &str, addr: &str) -> bool {
-    match host.strip_prefix(addr) {
-        Some("") => true,
-        Some(rest) => rest.strip_prefix(':').is_some_and(|p| {
-            p.len() <= 5 && parse_decimal(p.as_bytes()).is_some_and(|n| (1..=65535).contains(&n))
-        }),
-        None => false,
-    }
+    matches!(host.strip_prefix(addr), Some("" | ":80"))
 }
 
 /// Whether `a` equals `b`, in a time that depends only on the lengths: every byte of `b` is
@@ -119,12 +113,7 @@ mod tests {
 
     #[test]
     fn accepts_the_device_address_with_and_without_origin() {
-        for host in [
-            "192.168.4.1",
-            "192.168.4.1:80",
-            "192.168.4.1:8080",
-            "192.168.4.1:65535",
-        ] {
+        for host in ["192.168.4.1", "192.168.4.1:80"] {
             assert_eq!(
                 check_request(&req(Some(host), None, Some(TOKEN)), IP, TOKEN),
                 Ok(()),
@@ -144,6 +133,10 @@ mod tests {
             "192.168.4.1.",
             "192.168.4.1:",
             "192.168.4.1:0",
+            "192.168.4.1:8080",
+            "192.168.4.1:65535",
+            "192.168.4.1:080",
+            "192.168.4.1:80 ",
             "192.168.4.1:65536",
             "192.168.4.1:123456",
             "192.168.4.1:80x",
@@ -174,7 +167,10 @@ mod tests {
             "null",
             "http://evil.example",
             "https://192.168.4.1",
+            // The default port is never part of a browser's origin, and no other port serves
+            // the page.
             "http://192.168.4.1:80",
+            "http://192.168.4.1:8080",
             "http://192.168.4.1/",
             "http://192.168.4.10",
             "HTTP://192.168.4.1",
@@ -249,7 +245,7 @@ mod tests {
         let ip = [10, 0, 0, 255];
         let r = req(Some("10.0.0.255"), Some("http://10.0.0.255"), Some(TOKEN));
         assert_eq!(check_request(&r, ip, TOKEN), Ok(()));
-        let r = req(Some("255.255.255.255:1"), None, Some(TOKEN));
+        let r = req(Some("255.255.255.255:80"), None, Some(TOKEN));
         assert_eq!(check_request(&r, [255; 4], TOKEN), Ok(()));
     }
 }

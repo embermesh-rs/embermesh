@@ -71,14 +71,15 @@ impl WifiState {
     }
 }
 
-/// Why a check or an update failed, as a fixed code.
+/// Why a check or an update failed, as a fixed code (lower-case `snake_case`; the web page
+/// knows some of them by name and shows any other one quoted).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
     /// No update URL set.
     NoUrl,
     /// The WiFi is not up.
     NoWifi,
-    /// Name lookup, connection or TLS failed.
+    /// Name lookup, connection or TLS failed, or the client went away mid-upload.
     Network,
     /// The server answered with an unexpected status or headers.
     Http,
@@ -90,35 +91,52 @@ pub enum Reason {
     Role,
     /// The image does not fit the slot.
     TooLarge,
-    /// The signature is missing, foreign or bad where this build needs one.
+    /// The signature is missing, foreign or bad where this source needs one.
     Signature,
+    /// The image itself is not an app image for this chip (its first bytes), or its key block
+    /// is refused.
+    Header,
     /// The image's hash does not match.
     Hash,
     /// Writing the flash failed.
     Flash,
-    /// Another update is running.
+    /// Another update is running, or an image waits for a decision.
     Busy,
-    /// Cancelled by the user.
+    /// Cancelled by the user, or the upload window closed.
     Cancelled,
+    /// Not confirmed on the device in time: discarded.
+    Timeout,
+    /// Discarded on the device.
+    Declined,
+    /// The running firmware is still on trial (not confirmed yet).
+    Unconfirmed,
+    /// Uploads are refused until the web window is opened again (too many failed uploads, or
+    /// an update was discarded).
+    Locked,
 }
 
 impl Reason {
     /// The code in the JSON.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::NoUrl => "no-url",
-            Self::NoWifi => "no-wifi",
+            Self::NoUrl => "no_url",
+            Self::NoWifi => "no_wifi",
             Self::Network => "network",
             Self::Http => "http",
-            Self::NotPackage => "not-package",
+            Self::NotPackage => "not_package",
             Self::Board => "board",
             Self::Role => "role",
-            Self::TooLarge => "too-large",
+            Self::TooLarge => "too_large",
             Self::Signature => "signature",
+            Self::Header => "header",
             Self::Hash => "hash",
             Self::Flash => "flash",
             Self::Busy => "busy",
             Self::Cancelled => "cancelled",
+            Self::Timeout => "timeout",
+            Self::Declined => "declined",
+            Self::Unconfirmed => "unconfirmed",
+            Self::Locked => "locked",
         }
     }
 }
@@ -130,12 +148,14 @@ pub enum State {
     Idle,
     /// Reading the package header.
     Checking,
-    /// Downloading and writing the image.
-    Downloading,
+    /// Receiving and writing the image.
+    Receiving,
     /// Checking the written image.
     Verifying,
-    /// Written and activated; reboots into it.
-    Done,
+    /// Written and verified, not installed: the device asks the user.
+    AwaitDecision,
+    /// Installed: it boots at the next restart.
+    Activated,
     /// Stopped (see the reason).
     Failed,
 }
@@ -145,10 +165,32 @@ impl State {
         match self {
             Self::Idle => "idle",
             Self::Checking => "checking",
-            Self::Downloading => "downloading",
+            Self::Receiving => "receiving",
             Self::Verifying => "verifying",
-            Self::Done => "done",
+            Self::AwaitDecision => "await_decision",
+            Self::Activated => "activated",
             Self::Failed => "failed",
+        }
+    }
+}
+
+/// Where an update comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceKind {
+    /// The web page.
+    Web,
+    /// The stored update URL.
+    Url,
+    /// Bluetooth.
+    Ble,
+}
+
+impl SourceKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Web => "web",
+            Self::Url => "url",
+            Self::Ble => "ble",
         }
     }
 }
@@ -183,8 +225,9 @@ pub struct Check<'a> {
     pub version: Option<&'a str>,
     /// Its signature's trust, if one was read.
     pub trust: Option<Trust>,
-    /// Whether it is newer than the running firmware (`null`: unknown).
-    pub newer: Option<bool>,
+    /// How it compares with the running firmware: `1` newer, `0` the same, `-1` older,
+    /// `null` unknown (a version that does not parse).
+    pub newer: Option<core::cmp::Ordering>,
     /// Why the check failed.
     pub error: Option<Reason>,
 }
@@ -200,6 +243,11 @@ pub struct Status {
     pub total: u32,
     /// Why it failed.
     pub reason: Option<Reason>,
+    /// Seconds left to decide on the device before the image is discarded (only while a
+    /// decision with a deadline is pending).
+    pub left_s: Option<u32>,
+    /// Where the update comes from, while one runs or waits.
+    pub source: Option<SourceKind>,
 }
 
 /// Writes `s` as a JSON string: quotes, `\"`, `\\`, and `\u00XX` for control bytes.
@@ -224,10 +272,10 @@ fn opt_string(w: &mut impl Write, s: Option<&str>) -> fmt::Result {
     }
 }
 
-/// Writes `Some(b)` as `true`/`false`, `None` as `null`.
-fn opt_bool(w: &mut impl Write, b: Option<bool>) -> fmt::Result {
-    match b {
-        Some(b) => write!(w, "{b}"),
+/// Writes `Some(o)` as `1` (greater), `0` or `-1`, `None` as `null`.
+fn opt_order(w: &mut impl Write, o: Option<core::cmp::Ordering>) -> fmt::Result {
+    match o {
+        Some(o) => write!(w, "{}", o as i8),
         None => w.write_str("null"),
     }
 }
@@ -269,7 +317,7 @@ pub fn write_check(w: &mut impl Write, c: &Check<'_>) -> fmt::Result {
     w.write_str(",\"trust\":")?;
     opt_string(w, c.trust.map(Trust::as_str))?;
     w.write_str(",\"newer\":")?;
-    opt_bool(w, c.newer)?;
+    opt_order(w, c.newer)?;
     if let Some(e) = c.error {
         w.write_str(",\"error\":")?;
         string(w, e.as_str())?;
@@ -277,7 +325,7 @@ pub fn write_check(w: &mut impl Write, c: &Check<'_>) -> fmt::Result {
     w.write_char('}')
 }
 
-/// Writes `/api/status`; `reason` only when there is one.
+/// Writes `/api/status`; `reason`, `left_s` and `source` only when there is one.
 pub fn write_status(w: &mut impl Write, s: &Status) -> fmt::Result {
     w.write_str("{\"state\":")?;
     string(w, s.state.as_str())?;
@@ -285,6 +333,13 @@ pub fn write_status(w: &mut impl Write, s: &Status) -> fmt::Result {
     if let Some(r) = s.reason {
         w.write_str(",\"reason\":")?;
         string(w, r.as_str())?;
+    }
+    if let Some(l) = s.left_s {
+        write!(w, ",\"left_s\":{l}")?;
+    }
+    if let Some(src) = s.source {
+        w.write_str(",\"source\":")?;
+        string(w, src.as_str())?;
     }
     w.write_char('}')
 }
@@ -368,13 +423,23 @@ mod tests {
             ok: true,
             version: Some("1.19.0.2"),
             trust: Some(Trust::Signed),
-            newer: Some(true),
+            newer: Some(core::cmp::Ordering::Greater),
             error: None,
         };
         assert_eq!(
             out(|w| write_check(w, &c)),
-            "{\"ok\":true,\"version\":\"1.19.0.2\",\"trust\":\"signed\",\"newer\":true}"
+            "{\"ok\":true,\"version\":\"1.19.0.2\",\"trust\":\"signed\",\"newer\":1}"
         );
+        for (o, t) in [
+            (core::cmp::Ordering::Equal, "\"newer\":0}"),
+            (core::cmp::Ordering::Less, "\"newer\":-1}"),
+        ] {
+            let c = Check {
+                newer: Some(o),
+                ..c
+            };
+            assert!(out(|w| write_check(w, &c)).ends_with(t));
+        }
         let c = Check {
             ok: false,
             version: None,
@@ -394,45 +459,83 @@ mod tests {
             ok: false,
             version: Some("1\",\"ok\":true\\\n\u{7f}"),
             trust: Some(Trust::ForeignKey),
-            newer: Some(false),
+            newer: Some(core::cmp::Ordering::Less),
             error: Some(Reason::Signature),
         };
         assert_eq!(
             out(|w| write_check(w, &c)),
             "{\"ok\":false,\"version\":\"1\\\",\\\"ok\\\":true\\\\\\u000a\\u007f\",\
-             \"trust\":\"foreign-key\",\"newer\":false,\"error\":\"signature\"}"
+             \"trust\":\"foreign-key\",\"newer\":-1,\"error\":\"signature\"}"
         );
     }
 
     #[test]
     fn status_with_and_without_reason() {
         let s = Status {
-            state: State::Downloading,
+            state: State::Receiving,
             got: 65536,
             total: 1_900_000,
             reason: None,
+            left_s: None,
+            source: Some(SourceKind::Web),
         };
         assert_eq!(
             out(|w| write_status(w, &s)),
-            "{\"state\":\"downloading\",\"got\":65536,\"total\":1900000}"
+            "{\"state\":\"receiving\",\"got\":65536,\"total\":1900000,\"source\":\"web\"}"
         );
         let s = Status {
             state: State::Failed,
             got: 0,
             total: 0,
             reason: Some(Reason::Hash),
+            left_s: None,
+            source: None,
         };
         assert_eq!(
             out(|w| write_status(w, &s)),
             "{\"state\":\"failed\",\"got\":0,\"total\":0,\"reason\":\"hash\"}"
         );
         let s = Status {
-            state: State::Done,
+            state: State::AwaitDecision,
+            got: 10,
+            total: 10,
+            reason: None,
+            left_s: Some(112),
+            source: Some(SourceKind::Url),
+        };
+        assert_eq!(
+            out(|w| write_status(w, &s)),
+            "{\"state\":\"await_decision\",\"got\":10,\"total\":10,\"left_s\":112,\
+             \"source\":\"url\"}"
+        );
+        let s = Status {
+            state: State::Activated,
             got: u32::MAX,
             total: u32::MAX,
             reason: None,
+            left_s: None,
+            source: Some(SourceKind::Ble),
         };
-        assert!(out(|w| write_status(w, &s)).contains("4294967295"));
+        let t = out(|w| write_status(w, &s));
+        assert!(t.contains("4294967295") && t.contains("\"activated\"") && t.contains("\"ble\""));
+    }
+
+    #[test]
+    fn the_page_knows_these_codes() {
+        // The web page names these reasons and states; they must not drift.
+        assert_eq!(Reason::Header.as_str(), "header");
+        assert_eq!(Reason::Flash.as_str(), "flash");
+        assert_eq!(Reason::Hash.as_str(), "hash");
+        assert_eq!(Reason::Timeout.as_str(), "timeout");
+        assert_eq!(Reason::Cancelled.as_str(), "cancelled");
+        assert_eq!(Reason::Busy.as_str(), "busy");
+        assert_eq!(Reason::Declined.as_str(), "declined");
+        assert_eq!(State::Idle.as_str(), "idle");
+        assert_eq!(State::Receiving.as_str(), "receiving");
+        assert_eq!(State::Verifying.as_str(), "verifying");
+        assert_eq!(State::AwaitDecision.as_str(), "await_decision");
+        assert_eq!(State::Activated.as_str(), "activated");
+        assert_eq!(State::Failed.as_str(), "failed");
     }
 
     #[test]
@@ -448,28 +551,41 @@ mod tests {
             Reason::Role,
             Reason::TooLarge,
             Reason::Signature,
+            Reason::Header,
             Reason::Hash,
             Reason::Flash,
             Reason::Busy,
             Reason::Cancelled,
+            Reason::Timeout,
+            Reason::Declined,
+            Reason::Unconfirmed,
+            Reason::Locked,
         ];
         let set: BTreeSet<_> = reasons.iter().map(|r| r.as_str()).collect();
         assert_eq!(set.len(), reasons.len());
         let states = [
             State::Idle,
             State::Checking,
-            State::Downloading,
+            State::Receiving,
             State::Verifying,
-            State::Done,
+            State::AwaitDecision,
+            State::Activated,
             State::Failed,
         ];
+        let sset: BTreeSet<_> = states.iter().map(|s| s.as_str()).collect();
+        assert_eq!(sset.len(), states.len());
         let all = reasons
             .iter()
             .map(|r| r.as_str())
-            .chain(states.iter().map(|s| s.as_str()));
+            .chain(states.iter().map(|s| s.as_str()))
+            .chain(
+                [SourceKind::Web, SourceKind::Url, SourceKind::Ble]
+                    .iter()
+                    .map(|s| s.as_str()),
+            );
         for c in all {
             assert!(
-                c.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
+                c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
                 "{c}"
             );
         }

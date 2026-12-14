@@ -155,7 +155,7 @@ pub(crate) use hw::wifi_task;
 #[cfg(all(target_os = "none", feature = "companion-wifi"))]
 pub(crate) use hw::{companion_wifi_task, set_companion_creds};
 #[cfg(all(target_os = "none", feature = "handheld-ota"))]
-pub(crate) use hw::{handheld_creds_set, handheld_station, set_handheld_creds};
+pub(crate) use hw::{handheld_creds_set, handheld_station, set_handheld_creds, set_handheld_ssid};
 
 /// Bench feature `wifi-link-stats`: raised to log the link quality at once (the OTA timing
 /// probe does it on a socket read stall).
@@ -649,6 +649,22 @@ mod hw {
     #[cfg(feature = "handheld-ota")]
     pub(crate) fn set_handheld_creds(ssid: &[u8], psk: &[u8]) -> bool {
         HANDHELD_CREDS.lock(|c| c.borrow_mut().set(ssid, psk))
+    }
+
+    /// Replaces the handheld station's SSID (cut at its first NUL), keeping its PSK: the PSK's
+    /// length, or `None` (nothing set) when the SSID is too long.
+    #[cfg(feature = "handheld-ota")]
+    pub(crate) fn set_handheld_ssid(ssid: &[u8]) -> Option<usize> {
+        HANDHELD_CREDS.lock(|c| {
+            let mut c = c.borrow_mut();
+            let ssid = super::field(ssid);
+            if ssid.len() > super::SECRET_FIELD {
+                return None;
+            }
+            c.ssid.zeroize();
+            c.ssid[..ssid.len()].copy_from_slice(ssid);
+            Some(c.psk().len())
+        })
     }
 
     /// Whether the handheld has an SSID to join.

@@ -76,7 +76,8 @@ pub enum ResumeError {
 pub struct FirstResponse<'a> {
     /// The first response's `Content-Length`: the file's length.
     pub total: u64,
-    /// Its strong `ETag` ([`strong_etag`]), if it had one.
+    /// Its `ETag`, if it had one. Only a strong one ([`strong_etag`]) allows a resume;
+    /// [`if_range`] and [`check_resume`] check it, so a raw header value is safe here.
     pub etag: Option<&'a str>,
 }
 
@@ -93,11 +94,16 @@ pub struct Resumed<'a> {
     pub etag: Option<&'a str>,
 }
 
-/// The `If-Range` value to send when resuming at `offset`: the first response's strong `ETag`.
-/// `Err` when the download may not resume (no strong `ETag`, or an offset not inside the file:
-/// 0 is a fresh start, not a resume).
+/// The `If-Range` value to send when resuming at `offset`: the first response's strong `ETag`,
+/// checked again here with [`strong_etag`] whatever the caller put into [`FirstResponse`], so a
+/// raw header value (with a CR or LF, say) can never reach a request line. `Err` when the
+/// download may not resume (no strong `ETag`, or an offset not inside the file: 0 is a fresh
+/// start, not a resume).
 pub fn if_range<'a>(first: &FirstResponse<'a>, offset: u64) -> Result<&'a str, ResumeError> {
-    let etag = first.etag.ok_or(ResumeError::NoValidator)?;
+    let etag = first
+        .etag
+        .and_then(strong_etag)
+        .ok_or(ResumeError::NoValidator)?;
     if offset == 0 || offset >= first.total {
         return Err(ResumeError::Offset);
     }
@@ -307,6 +313,33 @@ mod tests {
         for off in [0, TOTAL, TOTAL + 1, u64::MAX] {
             assert_eq!(if_range(&first(), off), Err(ResumeError::Offset), "{off}");
             assert_eq!(check_resume(&first(), off, &r), Err(ResumeError::Offset));
+        }
+    }
+
+    #[test]
+    fn a_raw_etag_with_crlf_never_reaches_if_range() {
+        let r = resumed("bytes 65536-1899999/1900000", "1834464");
+        for raw in [
+            "\"abc\"\r\nX-Evil: 1",
+            "\"abc\r\nX-Evil: 1\"",
+            "\"a\nb\"",
+            "W/\"abc\"",
+            "abc",
+        ] {
+            let f = FirstResponse {
+                total: TOTAL,
+                etag: Some(raw),
+            };
+            assert_eq!(
+                if_range(&f, 65536),
+                Err(ResumeError::NoValidator),
+                "{raw:?}"
+            );
+            assert_eq!(
+                check_resume(&f, 65536, &r),
+                Err(ResumeError::NoValidator),
+                "{raw:?}"
+            );
         }
     }
 }

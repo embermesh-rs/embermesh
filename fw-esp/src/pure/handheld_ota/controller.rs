@@ -1,0 +1,1227 @@
+//! The handheld's update state machine: one update at a time, from any source (the web page,
+//! the stored URL, Bluetooth), and the rules for installing what was received.
+//!
+//! The firmware's controller (`handheld::ota`) owns one [`Machine`] behind a lock and does the
+//! flash work; this module decides. A verified image is only *staged*: nothing selects it for
+//! boot until the user decides on the device ([`Machine::decide`]):
+//!
+//! - an image signed with this build's key, carrying that key and the release flavour, with a
+//!   newer version than the running one: [`Decision::RestartNow`], [`Decision::Later`] or
+//!   [`Decision::Discard`] ([`Confirm::Normal`]);
+//! - anything else (unsigned, another key, a dev build, a key block that would drop or change
+//!   the key, the same or an older version, a version that does not parse): only
+//!   [`Decision::InstallRestart`] or [`Decision::InstallLater`] with the first four hex digits
+//!   of the image's SHA-256, or [`Decision::Discard`] ([`Confirm::Typed`]). Undecided after
+//!   [`DECIDE_MS`], the image is discarded ([`Machine::tick`]).
+//!
+//! No choice but [`Decision::Discard`] is taken in the first [`KEY_GUARD_MS`] after the image
+//! waits for a decision, so a key pressed for something else cannot install it.
+//!
+//! The web page's uploads are refused while its window is closed, after [`MAX_FAILURES`] failed
+//! or aborted sessions in one window, and after any discard until the window is opened again.
+//! An update from the URL installs unsigned or foreign images only when the saved expected
+//! SHA-256 matches the package's.
+
+use core::cmp::Ordering;
+
+use heapless::String;
+
+use super::json::{Reason, SourceKind, State as JsonState};
+use super::trust::Trust;
+
+/// Longest version text kept (the package header's text field).
+pub const VERSION_MAX: usize = 16;
+/// Time to decide on an image that needs the typed confirmation, ms.
+pub const DECIDE_MS: u64 = 120_000;
+/// Time after the decision prompt appears during which only a discard is taken, ms.
+pub const KEY_GUARD_MS: u64 = 1_500;
+/// Failed or aborted web uploads per web window before uploads are refused.
+pub const MAX_FAILURES: u8 = 3;
+
+/// Where an update comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The web page, from this client address.
+    Web {
+        /// The client's IPv4 address (shown on the decision prompt).
+        client: [u8; 4],
+    },
+    /// The stored update URL.
+    Url,
+    /// Bluetooth.
+    Ble,
+}
+
+impl Source {
+    /// The JSON name.
+    pub const fn kind(self) -> SourceKind {
+        match self {
+            Self::Web { .. } => SourceKind::Web,
+            Self::Url => SourceKind::Url,
+            Self::Ble => SourceKind::Ble,
+        }
+    }
+}
+
+/// What a package header says, checked against this device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackageInfo {
+    /// The package's version text (untrusted: show it quoted).
+    pub version: String<VERSION_MAX>,
+    /// How far its signature can be trusted.
+    pub trust: Trust,
+    /// The image length, bytes.
+    pub image_len: u32,
+    /// The image's SHA-256 from the header (the flash read-back must match it).
+    pub sha256: [u8; 32],
+    /// How the version compares with the running one (`None`: not a version).
+    pub newer: Option<Ordering>,
+}
+
+impl PackageInfo {
+    /// The first four lower-case hex digits of [`PackageInfo::sha256`]: what the user types to
+    /// confirm a custom image.
+    pub fn hex4(&self) -> [u8; 4] {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let [a, b, ..] = self.sha256;
+        [
+            HEX[usize::from(a >> 4)],
+            HEX[usize::from(a & 0xf)],
+            HEX[usize::from(b >> 4)],
+            HEX[usize::from(b & 0xf)],
+        ]
+    }
+
+    /// Whether `typed` is [`PackageInfo::hex4`], upper or lower case.
+    pub fn hex4_matches(&self, typed: &[u8; 4]) -> bool {
+        typed.eq_ignore_ascii_case(&self.hex4())
+    }
+}
+
+/// The key block found in the image read back from the flash (never from the header).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyFacts {
+    /// The image carries exactly one key block: it will itself check updates.
+    pub has_key: bool,
+    /// That key is this build's OTA key.
+    pub same_key: bool,
+    /// The block's flavour is the release flavour (not a bench image).
+    pub release_flavour: bool,
+}
+
+/// The choices a staged image offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Confirm {
+    /// A signed newer update: restart now, later, or discard.
+    Normal,
+    /// Anything else: type the hash's first four hex digits to install, or discard.
+    Typed,
+}
+
+/// Which confirmation an image needs: [`Confirm::Normal`] only for an image signed with this
+/// build's key, carrying that key and the release flavour, and newer than the running one.
+pub fn confirm_for(info: &PackageInfo, keys: &KeyFacts) -> Confirm {
+    let ours = info.trust == Trust::Signed && keys.has_key && keys.same_key && keys.release_flavour;
+    if ours && info.newer == Some(Ordering::Greater) {
+        Confirm::Normal
+    } else {
+        Confirm::Typed
+    }
+}
+
+/// An update's state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum State {
+    /// Nothing running.
+    Idle,
+    /// A package header was checked (nothing written).
+    Checked(PackageInfo),
+    /// Receiving and writing an image.
+    Receiving {
+        /// Where it comes from.
+        src: Source,
+        /// Image bytes written.
+        got: u32,
+        /// The image length.
+        total: u32,
+        /// Times a download was resumed.
+        resumes: u8,
+    },
+    /// Reading the written image back and checking it.
+    Verifying,
+    /// Verified and staged, not installed: waiting for the user.
+    AwaitDecision {
+        /// The package.
+        info: PackageInfo,
+        /// The image's key block.
+        keys: KeyFacts,
+        /// Where it came from.
+        source: Source,
+        /// When it is discarded undecided (ms since boot); `None` for [`Confirm::Normal`].
+        deadline: Option<u64>,
+    },
+    /// Installed (`otadata` selects it): it boots at the next restart.
+    Activated {
+        /// The package.
+        info: PackageInfo,
+    },
+    /// Stopped.
+    Failed(Reason),
+}
+
+impl State {
+    /// The web page's state name.
+    pub const fn json(&self) -> JsonState {
+        match self {
+            Self::Idle | Self::Checked(_) => JsonState::Idle,
+            Self::Receiving { .. } => JsonState::Receiving,
+            Self::Verifying => JsonState::Verifying,
+            Self::AwaitDecision { .. } => JsonState::AwaitDecision,
+            Self::Activated { .. } => JsonState::Activated,
+            Self::Failed(_) => JsonState::Failed,
+        }
+    }
+
+    /// Whole seconds left before an undecided image is discarded at `now` (ms), if it has a
+    /// deadline.
+    pub fn left_s(&self, now: u64) -> Option<u32> {
+        match self {
+            Self::AwaitDecision {
+                deadline: Some(d), ..
+            } => Some(u32::try_from(d.saturating_sub(now).div_ceil(1000)).unwrap_or(u32::MAX)),
+            _ => None,
+        }
+    }
+}
+
+/// The user's answer to a staged image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// Install and restart now ([`Confirm::Normal`]; also restarts into an installed image).
+    RestartNow,
+    /// Install; it boots at the next restart ([`Confirm::Normal`]).
+    Later,
+    /// Throw the staged image away, or (after [`Decision::Later`]) uninstall it.
+    Discard,
+    /// Install and restart now ([`Confirm::Typed`]), with the hash's first four hex digits.
+    InstallRestart {
+        /// What the user typed.
+        hex4: [u8; 4],
+    },
+    /// Install; it boots at the next restart ([`Confirm::Typed`]).
+    InstallLater {
+        /// What the user typed.
+        hex4: [u8; 4],
+    },
+}
+
+/// Why a decision was not taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecideError {
+    /// No image waits for a decision.
+    NotWaiting,
+    /// Within [`KEY_GUARD_MS`] of the prompt appearing.
+    TooSoon,
+    /// Not one of the choices this image offers.
+    WrongChoice,
+    /// The typed hex digits are not the hash's.
+    WrongHex,
+    /// The time to decide ran out: the image was discarded.
+    Expired,
+    /// The flash work failed (the state says what is left).
+    Failed(Reason),
+}
+
+/// What a decision did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decided {
+    /// Installed: restart now.
+    Restart,
+    /// Installed: boots at the next restart.
+    Installed,
+    /// Discarded or uninstalled.
+    Discarded,
+}
+
+/// The flash work behind a decision.
+pub trait Slot {
+    /// The staged, verified image (in the firmware it holds the slot busy).
+    type Staged;
+    /// Selects the staged image for the next boot.
+    ///
+    /// # Errors
+    ///
+    /// The reason; the running image stays selected.
+    fn activate(&mut self, staged: Self::Staged) -> Result<(), Reason>;
+    /// Makes the staged image unbootable (erases its first sector) and keeps the running image
+    /// selected.
+    fn discard(&mut self, staged: Self::Staged);
+    /// Selects the running image again after an activation (marked valid).
+    ///
+    /// # Errors
+    ///
+    /// The reason; the installed image stays selected.
+    fn unstage(&mut self) -> Result<(), Reason>;
+}
+
+/// The web page's upload window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Window {
+    open: bool,
+    failures: u8,
+    locked: bool,
+}
+
+/// The update in progress: what it is and where it comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Current {
+    id: u32,
+    info: PackageInfo,
+    src: Source,
+    cancel: bool,
+}
+
+/// The update state machine; `V` is the staged image.
+#[derive(Debug)]
+pub struct Machine<V> {
+    state: State,
+    rev: u32,
+    current: Option<Current>,
+    staged: Option<V>,
+    next_id: u32,
+    await_since: u64,
+    web: Window,
+    expected: Option<[u8; 32]>,
+}
+
+impl<V> Default for Machine<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V> Machine<V> {
+    /// Idle, the web window closed.
+    pub const fn new() -> Self {
+        Self {
+            state: State::Idle,
+            rev: 0,
+            current: None,
+            staged: None,
+            next_id: 1,
+            await_since: 0,
+            web: Window {
+                open: false,
+                failures: 0,
+                locked: false,
+            },
+            expected: None,
+        }
+    }
+
+    fn set(&mut self, s: State) {
+        self.state = s;
+        self.bump();
+    }
+
+    fn bump(&mut self) {
+        self.rev = self.rev.wrapping_add(1);
+    }
+
+    /// The state with a revision that changes with every change of it.
+    pub fn snapshot(&self) -> (u32, State) {
+        (self.rev, self.state.clone())
+    }
+
+    /// The state.
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    /// The revision.
+    pub fn rev(&self) -> u32 {
+        self.rev
+    }
+
+    /// Where the running or waiting update comes from.
+    pub fn source(&self) -> Option<Source> {
+        match &self.state {
+            State::AwaitDecision { source, .. } => Some(*source),
+            State::Receiving { src, .. } => Some(*src),
+            _ => self.current.as_ref().map(|c| c.src),
+        }
+    }
+
+    /// The image length of the running or waiting update (0: none).
+    pub fn total(&self) -> u32 {
+        match &self.state {
+            State::Receiving { total, .. } => *total,
+            State::AwaitDecision { info, .. } | State::Activated { info } => info.image_len,
+            _ => self.current.as_ref().map_or(0, |c| c.info.image_len),
+        }
+    }
+
+    /// Whether a session runs or an image is staged or installed.
+    pub fn busy(&self) -> bool {
+        self.staged.is_some()
+            || matches!(
+                self.state,
+                State::Receiving { .. }
+                    | State::Verifying
+                    | State::AwaitDecision { .. }
+                    | State::Activated { .. }
+            )
+    }
+
+    /// Records a checked header (shown as [`State::Checked`] unless an update runs).
+    pub fn checked(&mut self, info: PackageInfo) {
+        if !self.busy() {
+            self.set(State::Checked(info));
+        }
+    }
+
+    /// Saves the expected SHA-256 for updates from the URL.
+    pub fn set_expected(&mut self, sha: Option<[u8; 32]>) {
+        self.expected = sha;
+    }
+
+    /// Whether the web window is open.
+    pub fn web_open(&self) -> bool {
+        self.web.open
+    }
+
+    /// Opens (or reopens) the web window: the failure count and the discard lock start over.
+    pub fn open_web(&mut self) {
+        self.web = Window {
+            open: true,
+            failures: 0,
+            locked: false,
+        };
+        self.bump();
+    }
+
+    /// Closes the web window; a web upload running stops at its next write.
+    pub fn close_web(&mut self) {
+        self.web.open = false;
+        self.bump();
+    }
+
+    /// Starts a session for `info` from `src`, if allowed; the session id on success.
+    /// `possible` is the flash side's answer (the running image confirmed, no activation in
+    /// this run, OTA not refused on this node).
+    ///
+    /// # Errors
+    ///
+    /// [`Reason::Busy`], [`Reason::Cancelled`] (the web window is closed), [`Reason::Locked`],
+    /// `possible`'s error, [`Reason::Signature`] (an unsigned or foreign image from the URL
+    /// without a matching expected SHA-256).
+    pub fn begin(
+        &mut self,
+        src: Source,
+        info: PackageInfo,
+        possible: Result<(), Reason>,
+    ) -> Result<u32, Reason> {
+        if self.busy() {
+            return Err(Reason::Busy);
+        }
+        if let Source::Web { .. } = src {
+            if !self.web.open {
+                return Err(Reason::Cancelled);
+            }
+            if self.web.locked || self.web.failures >= MAX_FAILURES {
+                return Err(Reason::Locked);
+            }
+        }
+        possible?;
+        if src == Source::Url && info.trust != Trust::Signed && self.expected != Some(info.sha256) {
+            return Err(Reason::Signature);
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.set(State::Receiving {
+            src,
+            got: 0,
+            total: info.image_len,
+            resumes: 0,
+        });
+        self.current = Some(Current {
+            id,
+            info,
+            src,
+            cancel: false,
+        });
+        Ok(id)
+    }
+
+    fn current(&self, id: u32) -> Option<&Current> {
+        self.current.as_ref().filter(|c| c.id == id)
+    }
+
+    /// Whether session `id` may go on: it is the current one, not cancelled, and (from the web)
+    /// the window is still open.
+    pub fn may_continue(&self, id: u32) -> bool {
+        self.current(id)
+            .is_some_and(|c| !c.cancel && (!matches!(c.src, Source::Web { .. }) || self.web.open))
+            && matches!(self.state, State::Receiving { .. } | State::Verifying)
+    }
+
+    /// Records `got` image bytes written by session `id`.
+    pub fn progress(&mut self, id: u32, got: u32) {
+        if self.current(id).is_none() {
+            return;
+        }
+        if let State::Receiving { got: g, .. } = &mut self.state
+            && *g != got
+        {
+            *g = got;
+            self.bump();
+        }
+    }
+
+    /// Records a resumed download of session `id`.
+    pub fn resumed(&mut self, id: u32) {
+        if self.current(id).is_none() {
+            return;
+        }
+        if let State::Receiving { resumes, .. } = &mut self.state {
+            *resumes = resumes.saturating_add(1);
+            self.bump();
+        }
+    }
+
+    /// Session `id` reads its image back.
+    pub fn verifying(&mut self, id: u32) {
+        if self.current(id).is_some() && matches!(self.state, State::Receiving { .. }) {
+            self.set(State::Verifying);
+        }
+    }
+
+    /// Session `id` failed or was aborted: counts against the web window.
+    pub fn fail(&mut self, id: u32, reason: Reason) {
+        let Some(c) = self.current(id) else {
+            return;
+        };
+        let reason = if c.cancel { Reason::Cancelled } else { reason };
+        if matches!(c.src, Source::Web { .. }) {
+            self.web.failures = self.web.failures.saturating_add(1);
+        }
+        self.current = None;
+        if matches!(self.state, State::Receiving { .. } | State::Verifying) {
+            self.set(State::Failed(reason));
+        }
+    }
+
+    /// Session `id` verified its image at `now` (ms): it waits for a decision. A session that
+    /// was cancelled meanwhile has its image discarded instead.
+    pub fn verified<S: Slot<Staged = V>>(
+        &mut self,
+        id: u32,
+        staged: V,
+        keys: KeyFacts,
+        now: u64,
+        slot: &mut S,
+    ) {
+        let ok = self.may_continue(id) && self.staged.is_none();
+        if !ok {
+            slot.discard(staged);
+            self.fail(id, Reason::Cancelled);
+            return;
+        }
+        let Some(c) = self.current.take() else {
+            slot.discard(staged);
+            return;
+        };
+        let deadline = match confirm_for(&c.info, &keys) {
+            Confirm::Normal => None,
+            Confirm::Typed => Some(now.saturating_add(DECIDE_MS)),
+        };
+        self.staged = Some(staged);
+        self.await_since = now;
+        self.set(State::AwaitDecision {
+            info: c.info,
+            keys,
+            source: c.src,
+            deadline,
+        });
+    }
+
+    /// Asks a running session to stop, or clears a checked or failed state. A staged or
+    /// installed image needs [`Machine::decide`].
+    pub fn cancel(&mut self) -> bool {
+        match self.state {
+            State::Receiving { .. } | State::Verifying => match self.current.as_mut() {
+                Some(c) if !c.cancel => {
+                    c.cancel = true;
+                    self.bump();
+                    true
+                }
+                _ => false,
+            },
+            State::Checked(_) | State::Failed(_) => {
+                self.set(State::Idle);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Discards a staged image: it cannot boot, and web uploads wait for the window to reopen.
+    fn discard_staged<S: Slot<Staged = V>>(&mut self, slot: &mut S, why: Reason) {
+        if let Some(v) = self.staged.take() {
+            slot.discard(v);
+        }
+        self.web.locked = true;
+        self.set(State::Failed(why));
+    }
+
+    /// Discards an undecided image whose time ran out at `now` (ms); `true` if it did.
+    pub fn tick<S: Slot<Staged = V>>(&mut self, now: u64, slot: &mut S) -> bool {
+        match self.state {
+            State::AwaitDecision {
+                deadline: Some(d), ..
+            } if now >= d => {
+                self.discard_staged(slot, Reason::Timeout);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Takes the user's decision at `now` (ms) (see the module docs).
+    ///
+    /// # Errors
+    ///
+    /// [`DecideError`]; the state is unchanged except after [`DecideError::Expired`] (discarded)
+    /// and [`DecideError::Failed`].
+    pub fn decide<S: Slot<Staged = V>>(
+        &mut self,
+        d: Decision,
+        now: u64,
+        slot: &mut S,
+    ) -> Result<Decided, DecideError> {
+        match &self.state {
+            State::AwaitDecision { .. } => self.decide_staged(d, now, slot),
+            State::Activated { .. } => match d {
+                Decision::RestartNow => Ok(Decided::Restart),
+                Decision::Discard => match slot.unstage() {
+                    Ok(()) => {
+                        self.web.locked = true;
+                        self.set(State::Failed(Reason::Declined));
+                        Ok(Decided::Discarded)
+                    }
+                    Err(r) => Err(DecideError::Failed(r)),
+                },
+                _ => Err(DecideError::WrongChoice),
+            },
+            _ => Err(DecideError::NotWaiting),
+        }
+    }
+
+    fn decide_staged<S: Slot<Staged = V>>(
+        &mut self,
+        d: Decision,
+        now: u64,
+        slot: &mut S,
+    ) -> Result<Decided, DecideError> {
+        let State::AwaitDecision {
+            info,
+            keys,
+            deadline,
+            ..
+        } = &self.state
+        else {
+            return Err(DecideError::NotWaiting);
+        };
+        if deadline.is_some_and(|t| now >= t) {
+            self.discard_staged(slot, Reason::Timeout);
+            return Err(DecideError::Expired);
+        }
+        if d == Decision::Discard {
+            self.discard_staged(slot, Reason::Declined);
+            return Ok(Decided::Discarded);
+        }
+        // A clock that went back counts as too soon.
+        if now < self.await_since || now - self.await_since < KEY_GUARD_MS {
+            return Err(DecideError::TooSoon);
+        }
+        let restart = match (confirm_for(info, keys), d) {
+            (Confirm::Normal, Decision::RestartNow) => true,
+            (Confirm::Normal, Decision::Later) => false,
+            (
+                Confirm::Typed,
+                Decision::InstallRestart { hex4 } | Decision::InstallLater { hex4 },
+            ) => {
+                if !info.hex4_matches(&hex4) {
+                    return Err(DecideError::WrongHex);
+                }
+                matches!(d, Decision::InstallRestart { .. })
+            }
+            _ => return Err(DecideError::WrongChoice),
+        };
+        let info = info.clone();
+        let Some(v) = self.staged.take() else {
+            self.set(State::Failed(Reason::Flash));
+            return Err(DecideError::Failed(Reason::Flash));
+        };
+        match slot.activate(v) {
+            Ok(()) => {
+                self.set(State::Activated { info });
+                Ok(if restart {
+                    Decided::Restart
+                } else {
+                    Decided::Installed
+                })
+            }
+            Err(r) => {
+                self.set(State::Failed(r));
+                Err(DecideError::Failed(r))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::vec::Vec;
+
+    /// A staged image the fake slot can tell apart.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Img(u32);
+
+    #[derive(Default)]
+    struct FakeSlot {
+        activated: Vec<u32>,
+        discarded: Vec<u32>,
+        unstaged: u32,
+        fail_activate: bool,
+        fail_unstage: bool,
+    }
+
+    impl Slot for FakeSlot {
+        type Staged = Img;
+        fn activate(&mut self, s: Img) -> Result<(), Reason> {
+            if self.fail_activate {
+                return Err(Reason::Flash);
+            }
+            self.activated.push(s.0);
+            Ok(())
+        }
+        fn discard(&mut self, s: Img) {
+            self.discarded.push(s.0);
+        }
+        fn unstage(&mut self) -> Result<(), Reason> {
+            if self.fail_unstage {
+                return Err(Reason::Flash);
+            }
+            self.unstaged += 1;
+            Ok(())
+        }
+    }
+
+    const WEB: Source = Source::Web {
+        client: [192, 168, 1, 7],
+    };
+    const OURS: KeyFacts = KeyFacts {
+        has_key: true,
+        same_key: true,
+        release_flavour: true,
+    };
+
+    fn info(trust: Trust, newer: Option<Ordering>) -> PackageInfo {
+        let mut sha = [0x11; 32];
+        sha[0] = 0xab;
+        sha[1] = 0xc4;
+        PackageInfo {
+            version: String::try_from("1.19.0.2").unwrap(),
+            trust,
+            image_len: 10_000,
+            sha256: sha,
+            newer,
+        }
+    }
+
+    fn signed_newer() -> PackageInfo {
+        info(Trust::Signed, Some(Ordering::Greater))
+    }
+
+    /// A machine with the web window open and an image of `info` with `keys` staged at `t`.
+    fn staged(i: PackageInfo, keys: KeyFacts, t: u64) -> (Machine<Img>, FakeSlot) {
+        let mut m = Machine::new();
+        let mut s = FakeSlot::default();
+        m.open_web();
+        let id = m.begin(WEB, i, Ok(())).unwrap();
+        m.progress(id, 10_000);
+        m.verifying(id);
+        m.verified(id, Img(id), keys, t, &mut s);
+        assert!(matches!(m.state(), State::AwaitDecision { .. }));
+        (m, s)
+    }
+
+    #[test]
+    fn hex4_is_the_hash_prefix_in_either_case() {
+        let i = signed_newer();
+        assert_eq!(&i.hex4(), b"abc4");
+        assert!(i.hex4_matches(b"abc4"));
+        assert!(i.hex4_matches(b"ABC4"));
+        assert!(i.hex4_matches(b"AbC4"));
+        assert!(!i.hex4_matches(b"abc5"));
+        assert!(!i.hex4_matches(b"c4ab"));
+        assert!(!i.hex4_matches(b"abc\0"));
+    }
+
+    #[test]
+    fn which_confirmation() {
+        use Ordering::*;
+        assert_eq!(confirm_for(&signed_newer(), &OURS), Confirm::Normal);
+        // Downgrades and the same version.
+        for o in [Some(Less), Some(Equal), None] {
+            assert_eq!(confirm_for(&info(Trust::Signed, o), &OURS), Confirm::Typed);
+        }
+        // Unsigned and foreign, even when newer.
+        for t in [Trust::Unsigned, Trust::ForeignKey] {
+            assert_eq!(confirm_for(&info(t, Some(Greater)), &OURS), Confirm::Typed);
+        }
+        // A signed image whose key block drops the key, changes it or is a bench one.
+        for k in [
+            KeyFacts::default(),
+            KeyFacts {
+                same_key: false,
+                ..OURS
+            },
+            KeyFacts {
+                release_flavour: false,
+                ..OURS
+            },
+            KeyFacts {
+                has_key: false,
+                ..OURS
+            },
+        ] {
+            assert_eq!(confirm_for(&signed_newer(), &k), Confirm::Typed, "{k:?}");
+        }
+    }
+
+    #[test]
+    fn signed_newer_restart_now_later_discard() {
+        let (mut m, mut s) = staged(signed_newer(), OURS, 1000);
+        let State::AwaitDecision { deadline, .. } = m.state() else {
+            unreachable!()
+        };
+        assert_eq!(*deadline, None, "no deadline on the signed path");
+        // Typed choices are not offered here.
+        assert_eq!(
+            m.decide(Decision::InstallRestart { hex4: *b"abc4" }, 5000, &mut s),
+            Err(DecideError::WrongChoice)
+        );
+        assert_eq!(
+            m.decide(Decision::RestartNow, 5000, &mut s),
+            Ok(Decided::Restart)
+        );
+        assert_eq!(s.activated, [1]);
+        assert!(matches!(m.state(), State::Activated { .. }));
+
+        let (mut m, mut s) = staged(signed_newer(), OURS, 1000);
+        assert_eq!(
+            m.decide(Decision::Later, 2500, &mut s),
+            Ok(Decided::Installed)
+        );
+        assert!(matches!(m.state(), State::Activated { .. }));
+        assert!(m.busy());
+        // Later: restart from the installed state, or uninstall it.
+        assert_eq!(
+            m.decide(Decision::RestartNow, 9000, &mut s),
+            Ok(Decided::Restart)
+        );
+        assert_eq!(
+            m.decide(Decision::Later, 9000, &mut s),
+            Err(DecideError::WrongChoice)
+        );
+        assert_eq!(
+            m.decide(Decision::Discard, 9000, &mut s),
+            Ok(Decided::Discarded)
+        );
+        assert_eq!(s.unstaged, 1);
+        assert_eq!(m.state(), &State::Failed(Reason::Declined));
+
+        let (mut m, mut s) = staged(signed_newer(), OURS, 1000);
+        assert_eq!(
+            m.decide(Decision::Discard, 1001, &mut s),
+            Ok(Decided::Discarded)
+        );
+        assert_eq!(s.discarded, [1]);
+        assert!(s.activated.is_empty());
+        assert!(!m.busy());
+    }
+
+    #[test]
+    fn custom_images_need_the_typed_hash() {
+        use Ordering::*;
+        let cases = [
+            info(Trust::Signed, Some(Less)),
+            info(Trust::Signed, Some(Equal)),
+            info(Trust::Signed, None),
+            info(Trust::Unsigned, Some(Greater)),
+            info(Trust::ForeignKey, Some(Greater)),
+        ];
+        for i in cases {
+            let (mut m, mut s) = staged(i.clone(), OURS, 1000);
+            let State::AwaitDecision { deadline, .. } = m.state() else {
+                unreachable!()
+            };
+            assert_eq!(*deadline, Some(1000 + DECIDE_MS));
+            for d in [Decision::RestartNow, Decision::Later] {
+                assert_eq!(m.decide(d, 5000, &mut s), Err(DecideError::WrongChoice));
+            }
+            for bad in [*b"abc5", *b"0000", *b"    "] {
+                assert_eq!(
+                    m.decide(Decision::InstallRestart { hex4: bad }, 5000, &mut s),
+                    Err(DecideError::WrongHex)
+                );
+            }
+            assert!(s.activated.is_empty(), "{i:?}");
+            assert!(matches!(m.state(), State::AwaitDecision { .. }));
+            assert_eq!(
+                m.decide(Decision::InstallLater { hex4: *b"ABC4" }, 5000, &mut s),
+                Ok(Decided::Installed)
+            );
+            assert_eq!(s.activated, [1]);
+
+            let (mut m, mut s) = staged(i, OURS, 1000);
+            assert_eq!(
+                m.decide(Decision::InstallRestart { hex4: *b"abc4" }, 5000, &mut s),
+                Ok(Decided::Restart)
+            );
+        }
+    }
+
+    #[test]
+    fn a_dev_build_or_a_keyless_image_needs_the_typed_hash() {
+        let (mut m, mut s) = staged(signed_newer(), KeyFacts::default(), 0);
+        assert_eq!(
+            m.decide(Decision::RestartNow, 5000, &mut s),
+            Err(DecideError::WrongChoice)
+        );
+        assert_eq!(
+            m.decide(Decision::InstallRestart { hex4: *b"abc4" }, 5000, &mut s),
+            Ok(Decided::Restart)
+        );
+    }
+
+    #[test]
+    fn decisions_in_the_first_1_5_s_are_refused_except_discard() {
+        let (mut m, mut s) = staged(signed_newer(), OURS, 10_000);
+        for t in [10_000, 10_001, 11_499] {
+            assert_eq!(
+                m.decide(Decision::RestartNow, t, &mut s),
+                Err(DecideError::TooSoon)
+            );
+        }
+        // A clock earlier than the prompt.
+        assert_eq!(
+            m.decide(Decision::Later, 9_000, &mut s),
+            Err(DecideError::TooSoon)
+        );
+        assert!(s.activated.is_empty());
+        assert_eq!(
+            m.decide(Decision::Later, 11_500, &mut s),
+            Ok(Decided::Installed)
+        );
+
+        let (mut m, mut s) = staged(info(Trust::Unsigned, None), OURS, 10_000);
+        assert_eq!(
+            m.decide(Decision::InstallLater { hex4: *b"abc4" }, 11_000, &mut s),
+            Err(DecideError::TooSoon)
+        );
+        assert_eq!(
+            m.decide(Decision::Discard, 10_000, &mut s),
+            Ok(Decided::Discarded)
+        );
+        assert_eq!(s.discarded, [1]);
+    }
+
+    #[test]
+    fn the_typed_path_times_out_after_120_s() {
+        let (mut m, mut s) = staged(info(Trust::ForeignKey, None), OURS, 1_000);
+        assert_eq!(m.state().left_s(1_000), Some(120));
+        assert_eq!(m.state().left_s(1_001), Some(120));
+        assert_eq!(m.state().left_s(120_000), Some(1));
+        assert_eq!(m.state().left_s(119_500), Some(2));
+        assert!(!m.tick(120_999, &mut s));
+        assert!(m.tick(121_000, &mut s));
+        assert_eq!(s.discarded, [1]);
+        assert_eq!(m.state(), &State::Failed(Reason::Timeout));
+        assert!(!m.busy());
+        // A late decision finds nothing.
+        assert_eq!(
+            m.decide(Decision::InstallRestart { hex4: *b"abc4" }, 121_001, &mut s),
+            Err(DecideError::NotWaiting)
+        );
+
+        // A decision past the deadline, before a tick, is a discard too.
+        let (mut m, mut s) = staged(info(Trust::Unsigned, None), OURS, 0);
+        assert_eq!(
+            m.decide(
+                Decision::InstallRestart { hex4: *b"abc4" },
+                DECIDE_MS,
+                &mut s
+            ),
+            Err(DecideError::Expired)
+        );
+        assert_eq!(s.discarded, [1]);
+        assert!(s.activated.is_empty());
+        assert_eq!(m.state(), &State::Failed(Reason::Timeout));
+    }
+
+    #[test]
+    fn the_signed_path_never_times_out() {
+        let (mut m, mut s) = staged(signed_newer(), OURS, 0);
+        assert!(!m.tick(u64::MAX, &mut s));
+        assert_eq!(m.state().left_s(u64::MAX), None);
+        assert!(s.discarded.is_empty());
+    }
+
+    #[test]
+    fn busy_while_a_session_runs_or_an_image_is_staged_or_installed() {
+        let mut m: Machine<Img> = Machine::new();
+        let mut s = FakeSlot::default();
+        m.open_web();
+        let id = m.begin(WEB, signed_newer(), Ok(())).unwrap();
+        assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Busy));
+        assert_eq!(
+            m.begin(Source::Url, signed_newer(), Ok(())),
+            Err(Reason::Busy)
+        );
+        m.verifying(id);
+        assert_eq!(
+            m.begin(Source::Ble, signed_newer(), Ok(())),
+            Err(Reason::Busy)
+        );
+        m.verified(id, Img(id), OURS, 0, &mut s);
+        assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Busy));
+        m.decide(Decision::Later, 2000, &mut s).unwrap();
+        assert_eq!(
+            m.begin(Source::Url, signed_newer(), Ok(())),
+            Err(Reason::Busy)
+        );
+        // A checked header does not replace a staged image.
+        m.checked(info(Trust::Unsigned, None));
+        assert!(matches!(m.state(), State::Activated { .. }));
+    }
+
+    #[test]
+    fn the_running_image_must_be_confirmed() {
+        let mut m: Machine<Img> = Machine::new();
+        m.open_web();
+        assert_eq!(
+            m.begin(WEB, signed_newer(), Err(Reason::Unconfirmed)),
+            Err(Reason::Unconfirmed)
+        );
+        assert_eq!(
+            m.begin(Source::Url, signed_newer(), Err(Reason::Unconfirmed)),
+            Err(Reason::Unconfirmed)
+        );
+        assert_eq!(m.state(), &State::Idle);
+        assert!(m.begin(WEB, signed_newer(), Ok(())).is_ok());
+    }
+
+    #[test]
+    fn web_uploads_need_the_window() {
+        let mut m: Machine<Img> = Machine::new();
+        assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Cancelled));
+        // Other sources do not.
+        assert!(m.begin(Source::Ble, signed_newer(), Ok(())).is_ok());
+        let mut m: Machine<Img> = Machine::new();
+        m.open_web();
+        let id = m.begin(WEB, signed_newer(), Ok(())).unwrap();
+        assert!(m.may_continue(id));
+        m.close_web();
+        assert!(!m.may_continue(id));
+        m.fail(id, Reason::Network);
+        assert_eq!(m.state(), &State::Failed(Reason::Network));
+    }
+
+    #[test]
+    fn three_failed_web_sessions_lock_the_window_until_reopened() {
+        let mut m: Machine<Img> = Machine::new();
+        m.open_web();
+        for n in 0..MAX_FAILURES {
+            let id = m.begin(WEB, signed_newer(), Ok(())).unwrap();
+            if n == 1 {
+                assert!(m.cancel());
+                assert!(!m.may_continue(id));
+            }
+            m.fail(id, Reason::Network);
+        }
+        assert_eq!(m.state(), &State::Failed(Reason::Network));
+        assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Locked));
+        // Another source is not the window's.
+        let id = m.begin(Source::Url, signed_newer(), Ok(())).unwrap();
+        m.fail(id, Reason::Hash);
+        assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Locked));
+        m.close_web();
+        m.open_web();
+        assert!(m.begin(WEB, signed_newer(), Ok(())).is_ok());
+    }
+
+    #[test]
+    fn refusals_before_a_session_do_not_count() {
+        let mut m: Machine<Img> = Machine::new();
+        m.open_web();
+        for _ in 0..10 {
+            assert!(
+                m.begin(WEB, signed_newer(), Err(Reason::Unconfirmed))
+                    .is_err()
+            );
+        }
+        assert!(m.begin(WEB, signed_newer(), Ok(())).is_ok());
+    }
+
+    #[test]
+    fn any_discard_locks_web_uploads_until_reopened() {
+        // By the user.
+        let (mut m, mut s) = staged(signed_newer(), OURS, 0);
+        m.decide(Decision::Discard, 0, &mut s).unwrap();
+        assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Locked));
+        m.open_web();
+        assert!(m.begin(WEB, signed_newer(), Ok(())).is_ok());
+        // By the timeout.
+        let (mut m, mut s) = staged(info(Trust::Unsigned, None), OURS, 0);
+        assert!(m.tick(DECIDE_MS, &mut s));
+        assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Locked));
+        // An uninstall after Later.
+        let (mut m, mut s) = staged(signed_newer(), OURS, 0);
+        m.decide(Decision::Later, 2000, &mut s).unwrap();
+        m.decide(Decision::Discard, 2000, &mut s).unwrap();
+        assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Locked));
+    }
+
+    #[test]
+    fn url_updates_need_a_signature_or_the_saved_hash() {
+        let mut m: Machine<Img> = Machine::new();
+        assert!(m.begin(Source::Url, signed_newer(), Ok(())).is_ok());
+        let mut m: Machine<Img> = Machine::new();
+        let unsigned = info(Trust::Unsigned, Some(Ordering::Greater));
+        let foreign = info(Trust::ForeignKey, Some(Ordering::Greater));
+        for i in [&unsigned, &foreign] {
+            assert_eq!(
+                m.begin(Source::Url, i.clone(), Ok(())),
+                Err(Reason::Signature)
+            );
+        }
+        let mut other = unsigned.sha256;
+        other[31] ^= 1;
+        m.set_expected(Some(other));
+        assert_eq!(
+            m.begin(Source::Url, unsigned.clone(), Ok(())),
+            Err(Reason::Signature)
+        );
+        m.set_expected(Some(unsigned.sha256));
+        let id = m.begin(Source::Url, unsigned, Ok(())).unwrap();
+        m.fail(id, Reason::Network);
+        // The web page is not bound by the URL's rule (the device confirms instead).
+        m.set_expected(None);
+        m.open_web();
+        assert!(m.begin(WEB, foreign, Ok(())).is_ok());
+    }
+
+    #[test]
+    fn cancel_during_a_session_and_after() {
+        let mut m: Machine<Img> = Machine::new();
+        let mut s = FakeSlot::default();
+        m.open_web();
+        let id = m.begin(WEB, signed_newer(), Ok(())).unwrap();
+        assert!(m.cancel());
+        assert!(!m.cancel(), "already asked");
+        // The session sees it and stops; the reason is the cancel.
+        assert!(!m.may_continue(id));
+        m.fail(id, Reason::Network);
+        assert_eq!(m.state(), &State::Failed(Reason::Cancelled));
+        assert!(m.cancel());
+        assert_eq!(m.state(), &State::Idle);
+        // Cancelled while verifying: the verified image is discarded, not staged.
+        let id = m.begin(WEB, signed_newer(), Ok(())).unwrap();
+        m.verifying(id);
+        assert!(m.cancel());
+        m.verified(id, Img(id), OURS, 0, &mut s);
+        assert_eq!(s.discarded, [id]);
+        assert_eq!(m.state(), &State::Failed(Reason::Cancelled));
+        // A staged image is not cancelled, only decided.
+        let (mut m, _) = staged(signed_newer(), OURS, 0);
+        assert!(!m.cancel());
+        assert!(matches!(m.state(), State::AwaitDecision { .. }));
+    }
+
+    #[test]
+    fn a_stale_session_cannot_touch_a_newer_one() {
+        let mut m: Machine<Img> = Machine::new();
+        let mut s = FakeSlot::default();
+        m.open_web();
+        let old = m.begin(WEB, signed_newer(), Ok(())).unwrap();
+        m.fail(old, Reason::Network);
+        let new = m.begin(WEB, signed_newer(), Ok(())).unwrap();
+        assert_ne!(old, new);
+        m.progress(old, 5);
+        m.fail(old, Reason::Hash);
+        m.verified(old, Img(old), OURS, 0, &mut s);
+        assert_eq!(s.discarded, [old]);
+        assert!(matches!(m.state(), State::Receiving { got: 0, .. }));
+        m.progress(new, 5);
+        assert!(matches!(m.state(), State::Receiving { got: 5, .. }));
+    }
+
+    #[test]
+    fn a_failed_activation_or_uninstall() {
+        let (mut m, mut s) = staged(signed_newer(), OURS, 0);
+        s.fail_activate = true;
+        assert_eq!(
+            m.decide(Decision::RestartNow, 2000, &mut s),
+            Err(DecideError::Failed(Reason::Flash))
+        );
+        assert_eq!(m.state(), &State::Failed(Reason::Flash));
+        assert!(!m.busy());
+
+        let (mut m, mut s) = staged(signed_newer(), OURS, 0);
+        m.decide(Decision::Later, 2000, &mut s).unwrap();
+        s.fail_unstage = true;
+        assert_eq!(
+            m.decide(Decision::Discard, 2000, &mut s),
+            Err(DecideError::Failed(Reason::Flash))
+        );
+        assert!(matches!(m.state(), State::Activated { .. }));
+    }
+
+    #[test]
+    fn nothing_to_decide() {
+        let mut m: Machine<Img> = Machine::new();
+        let mut s = FakeSlot::default();
+        for d in [
+            Decision::RestartNow,
+            Decision::Later,
+            Decision::Discard,
+            Decision::InstallLater { hex4: *b"abc4" },
+        ] {
+            assert_eq!(m.decide(d, 0, &mut s), Err(DecideError::NotWaiting));
+        }
+    }
+
+    #[test]
+    fn the_revision_moves_with_every_change() {
+        let mut m: Machine<Img> = Machine::new();
+        let (r0, _) = m.snapshot();
+        m.open_web();
+        let id = m.begin(WEB, signed_newer(), Ok(())).unwrap();
+        let (r1, s1) = m.snapshot();
+        assert_ne!(r0, r1);
+        assert_eq!(s1.json(), JsonState::Receiving);
+        m.progress(id, 4096);
+        assert_ne!(m.rev(), r1);
+        let r2 = m.rev();
+        m.progress(id, 4096);
+        assert_eq!(m.rev(), r2, "no change, no new revision");
+        m.resumed(id);
+        assert!(matches!(m.state(), State::Receiving { resumes: 1, .. }));
+        assert_eq!(m.source(), Some(WEB));
+        assert_eq!(m.total(), 10_000);
+    }
+}

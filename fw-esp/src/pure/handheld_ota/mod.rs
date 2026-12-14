@@ -2,7 +2,8 @@
 //! update URL and its redirects ([`url`]), version order ([`version`]), what a package's
 //! signature check means to the user ([`trust`]), the checks of a resumed download ([`resume`]),
 //! the pause between flash writes ([`pacing`]), the stored settings file ([`config_file`]), the
-//! web page's JSON replies ([`json`]), the web page's request check ([`gate`]) and the WiFi
+//! web page's JSON replies ([`json`]), the web page's request check ([`gate`]) and routes
+//! ([`web`]), the update state machine and its install rules ([`controller`]) and the WiFi
 //! manager's timers ([`wifi_policy`]).
 //!
 //! Everything here reads untrusted input (a URL typed by the user, a server's headers, a
@@ -10,6 +11,7 @@
 //! guessed at or echoed back.
 
 pub mod config_file;
+pub mod controller;
 pub mod gate;
 pub mod json;
 pub mod pacing;
@@ -17,6 +19,7 @@ pub mod resume;
 pub mod trust;
 pub mod url;
 pub mod version;
+pub mod web;
 pub mod wifi_policy;
 
 /// Parses `s` as a strict unsigned decimal: one or more ASCII digits and nothing else (no sign,

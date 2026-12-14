@@ -18,6 +18,9 @@ pub mod battery;
 pub mod bench;
 pub mod gps;
 pub mod input;
+// The update controller's capability for the UI's decisions (`handheld-ota`).
+#[cfg(feature = "handheld-ota")]
+pub mod ota_cap;
 #[cfg(any(feature = "verbose-logs", feature = "sd-bench"))]
 pub mod sd_console;
 pub mod sd_task;

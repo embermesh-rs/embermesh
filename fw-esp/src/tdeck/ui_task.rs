@@ -147,6 +147,10 @@ fn sync_or_tick(ui: &mut Ui, node: &mut UiHandle, bridge: &UiBridge, now: u32) {
 #[embassy_executor::task]
 pub async fn ui_task(parts: DisplayParts) {
     let DisplayParts { cs, dc, backlight } = parts;
+    // The update controller's capability (`crate::handheld::ota`): taken here, so the UI task
+    // is the only holder for the run. The Update screen's bridge passes it to the decisions.
+    #[cfg(feature = "handheld-ota")]
+    let _ota_cap = super::ota_cap::UiCap::take();
     let mut backlight = Backlight::new(backlight);
     // The panel and the card share the rail and the bus: wait for the rail, and put the card
     // into SPI mode before the panel's first command.

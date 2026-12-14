@@ -764,6 +764,10 @@ struct Hooks {
     ble: Option<&'static BleShared>,
     /// The rails parked for the whole run; held at the pad before deep sleep.
     parked: Parked,
+    /// The platform file in the mesh loop's hands: `Some(true)` the update settings,
+    /// `Some(false)` the card counters.
+    #[cfg(feature = "handheld-ota")]
+    platform_file: Option<bool>,
 }
 
 impl MeshHooks for Hooks {
@@ -814,7 +818,7 @@ impl MeshHooks for Hooks {
     }
 
     /// The T-Deck's card rollback counters (`/sd_ctr`), when the storage task has new ones.
-    #[cfg(feature = "tdeck-ui")]
+    #[cfg(all(feature = "tdeck-ui", not(feature = "handheld-ota")))]
     fn take_platform_file(
         &mut self,
         buf: &mut [u8; em_app::mesh_task::PLATFORM_FILE_MAX],
@@ -822,9 +826,34 @@ impl MeshHooks for Hooks {
         tdeck::sd_task::take_counters(buf)
     }
 
-    #[cfg(feature = "tdeck-ui")]
+    #[cfg(all(feature = "tdeck-ui", not(feature = "handheld-ota")))]
     fn platform_file_written(&mut self, ok: bool) {
         tdeck::sd_task::counters_written(ok);
+    }
+
+    /// The card rollback counters (`/sd_ctr`) first, else the handheld's update settings
+    /// (`/handheld_ota`), when either waits; the result goes back to the one written.
+    #[cfg(feature = "handheld-ota")]
+    fn take_platform_file(
+        &mut self,
+        buf: &mut [u8; em_app::mesh_task::PLATFORM_FILE_MAX],
+    ) -> Option<(&'static str, usize)> {
+        if let Some(f) = tdeck::sd_task::take_counters(buf) {
+            self.platform_file = Some(false);
+            return Some(f);
+        }
+        let n = handheld::ota::take_settings_file(buf)?;
+        self.platform_file = Some(true);
+        Some((pure::handheld_ota::config_file::PATH, n))
+    }
+
+    #[cfg(feature = "handheld-ota")]
+    fn platform_file_written(&mut self, ok: bool) {
+        match self.platform_file.take() {
+            Some(true) => handheld::ota::settings_file_written(ok),
+            Some(false) => tdeck::sd_task::counters_written(ok),
+            None => {}
+        }
     }
 
     /// The T-Deck: one last exchange that produces a snapshot of the contacts and channels, so
@@ -1097,6 +1126,9 @@ where
     // The T-Deck's card rollback counters, for the storage task.
     #[cfg(feature = "tdeck-ui")]
     tdeck::sd_task::load_counters(&mut store).await;
+    // The handheld's update URL and expected hash (`/handheld_ota`).
+    #[cfg(feature = "handheld-ota")]
+    handheld::ota::load_settings(&mut store).await;
     feed(&mut dog);
 
     // A factory reset whose bond erase did not finish: retry now, before BLE starts.
@@ -1381,6 +1413,7 @@ where
         Some(w) if Ro::KIND == RoleKind::Companion => {
             let p = driver.role().prefs();
             handheld::wifi::install(w, &p.wifi_ssid, &p.wifi_pwd);
+            handheld::ota::note_wifi_prefs(&p.wifi_ssid, &p.wifi_pwd);
             None
         }
         other => other,
@@ -1426,6 +1459,8 @@ where
         radio: hooks_ctl,
         ble,
         parked,
+        #[cfg(feature = "handheld-ota")]
+        platform_file: None,
     };
     run_mesh(driver, &mut store, &mut io, &mut hooks).await
 }

@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>EmberMesh update</title>
+<style>
+:root{color-scheme:light dark;
+--bg:light-dark(#fff,#0f0d16);--panel:light-dark(#f6f4fb,#191623);--line:light-dark(#e2ddef,#2c2740);
+--ink:light-dark(#17131f,#efecf6);--mute:light-dark(#5d566d,#a49cb8);--vio:light-dark(#6d28d9,#a78bfa);
+--vio2:light-dark(#4c1d95,#c4b5fd);--vioTint:light-dark(#ede7fb,#251d3b);--amber:light-dark(#c2410c,#fb923c);
+--amberTint:light-dark(#fff1e6,#33200f);--red:light-dark(#c8102e,#f87171);--redTint:light-dark(#fde8eb,#3a1519);
+--ok:light-dark(#15803d,#4ade80);--okTint:light-dark(#e7f6ec,#11291a)}
+*{box-sizing:border-box;min-width:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;margin:0;overflow-x:clip}
+.band{padding-inline:max(5vw,16px,env(safe-area-inset-left,0px))}
+.wrap{max-width:36em;margin:0 auto}
+header.band{border-bottom:1px solid var(--line);padding-block:14px}
+.brand{display:flex;align-items:center;gap:10px}
+.brand svg{width:34px;height:34px;flex:none}
+h1,h2{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;letter-spacing:-.02em;line-height:1.1;margin:0}
+h1{font-size:19px;font-weight:800}
+h2{font-size:18px;font-weight:700;margin-bottom:8px}
+.sub{color:var(--mute);font-size:14px}
+main.band{padding-block:24px 48px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px;margin-bottom:16px}
+.facts{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 14px;font-size:14px;margin:0}
+.facts dt{color:var(--mute)}
+.facts dd{margin:0;overflow-wrap:anywhere}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}
+.hint{font-size:13px;color:var(--mute);margin:6px 0 0}
+label{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
+input[type=file]{display:block;width:100%;font:14px system-ui,sans-serif;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:6px}
+input[type=file]::file-selector-button,.btn{font:600 16px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;border-radius:10px;padding:11px 18px;min-height:44px;border:1px solid var(--line);background:var(--bg);color:var(--ink);cursor:pointer}
+input[type=file]::file-selector-button{margin-right:12px}
+.btn:hover:not(:disabled),input[type=file]:hover::file-selector-button{border-color:var(--vio)}
+.btn.primary{background:var(--vio);border-color:var(--vio);color:light-dark(#fff,#17131f)}
+.btn.red{background:var(--red);border-color:var(--red);color:light-dark(#fff,#17131f)}
+.btn:disabled,input:disabled{opacity:.45;cursor:not-allowed}
+.btn{width:100%}
+:focus-visible{outline:2px solid var(--vio);outline-offset:2px}
+.badge{display:inline-block;font-size:13px;font-weight:600;padding:2px 9px;border-radius:999px}
+.b-ok{background:var(--okTint);color:var(--ok)}
+.b-warn{background:var(--amberTint);color:var(--amber)}
+.b-bad{background:var(--redTint);color:var(--red)}
+.warn{border-left:4px solid var(--amber);background:var(--amberTint);padding:10px 14px;border-radius:0 8px 8px 0;font-size:14px;margin:14px 0 0}
+.danger{border-left-color:var(--red);background:var(--redTint)}
+.warn p{margin:0}.warn p+p{margin-top:6px}
+.sum{margin-top:14px;padding:12px 14px;border-radius:10px;background:var(--bg);border:1px solid var(--line)}
+progress{display:block;width:100%;height:10px;margin:14px 0 6px;accent-color:var(--vio)}
+#st{font-size:15px;min-height:1.55em;margin:0;overflow-wrap:anywhere}
+#err{color:var(--red);font-weight:600;font-size:15px;margin:8px 0 0;overflow-wrap:anywhere}
+[hidden]{display:none!important}
+.go{margin-top:14px}
+@media (max-width:600px){.card{padding:16px}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+</style>
+</head>
+<body>
+<header class="band"><div class="wrap brand">
+<svg viewBox="0 0 64 64" aria-hidden="true"><defs><linearGradient id="fl" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="#4C1D95"/><stop offset=".55" stop-color="#7C3AED"/><stop offset="1" stop-color="#C4B5FD"/></linearGradient></defs><path d="M32 3C39 14 52 23 52 40C52 52.2 43.1 61 32 61C20.9 61 12 52.2 12 40C12 30.5 17.2 23.6 21.6 18.4C22.4 25.6 25.6 29.6 29.2 31C27.6 21.8 28.6 11.6 32 3Z" fill="url(#fl)"/><g stroke="#F5F3FF" stroke-width="2.4" stroke-linecap="round" fill="none"><path d="M32 50L22 40L32 33L42 40Z"/><path d="M32 33L32 50"/></g><g fill="#F5F3FF"><circle cx="32" cy="50" r="3.6"/><circle cx="22" cy="40" r="3.2"/><circle cx="42" cy="40" r="3.2"/><circle cx="32" cy="33" r="3.2"/></g></svg>
+<div><h1>EmberMesh update</h1><span class="sub">Firmware update over WiFi</span></div>
+</div></header>
+<main class="band"><div class="wrap">
+<noscript><p>This page needs JavaScript.</p></noscript>
+<section class="card" aria-labelledby="h0">
+<h2 id="h0">This device</h2>
+<dl class="facts" id="info"></dl>
+</section>
+<section class="card" aria-labelledby="h1b">
+<h2 id="h1b">1. Choose file</h2>
+<label for="f">Firmware file (.ota)</label>
+<input type="file" id="f" accept=".ota" aria-describedby="fh" disabled>
+<p class="hint" id="fh">Only the first 160 bytes are read now. The whole file is sent when you press Upload.</p>
+<div class="sum" id="sum" hidden>
+<dl class="facts" id="sumd"></dl>
+</div>
+<div class="warn danger" id="dg" hidden><p><strong>DOWNGRADE.</strong> <span id="dgt"></span></p></div>
+<div class="warn" id="cf" hidden><p id="cft"></p><p class="mono" id="hs"></p></div>
+</section>
+<section class="card" aria-labelledby="h2b">
+<h2 id="h2b">2. Upload</h2>
+<button type="button" class="btn primary" id="up" aria-describedby="st" disabled>Upload</button>
+<progress id="pg" max="100" value="0" aria-label="Upload progress" hidden></progress>
+</section>
+<section class="card" aria-labelledby="h3b">
+<h2 id="h3b">3. Status</h2>
+<p id="st" role="status" aria-live="polite"></p>
+<p id="err" role="alert"></p>
+</section>
+</div></main>
+<script>
+"use strict";
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var HDR = 160, MAGIC = "EMBEROTA";
+  var token = "", info = null, file = null, check = null, seq = 0, busy = false, timer = 0, dead = false;
+
+  var m = /[#&]t=([^&]*)/.exec(location.hash);
+  if (m) { try { token = decodeURIComponent(m[1]); } catch (e) { token = ""; } }
+  if (!/^[\w.~-]{1,128}$/.test(token)) token = "";
+  if (location.hash) history.replaceState(null, "", location.pathname + location.search);
+
+  function say(t) { $("st").textContent = t; }
+  function fail(t) { $("err").textContent = t || ""; }
+  function q(s) { return "“" + String(s).replace(/[^\x20-\x7e]/g, "?").slice(0, 40) + "”"; }
+  function row(dl, k, v, cls) {
+    var dt = document.createElement("dt"), dd = document.createElement("dd");
+    dt.textContent = k;
+    if (cls) { var b = document.createElement("span"); b.className = "badge " + cls; b.textContent = v; dd.appendChild(b); }
+    else dd.textContent = v;
+    dl.append(dt, dd);
+  }
+  function size(n) { return n >= 1048576 ? (n / 1048576).toFixed(1) + " MiB" : Math.max(1, Math.round(n / 1024)) + " KiB"; }
+  function mmss(s) { s = Math.max(0, Math.floor(s)); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); }
+  function api(path, opt) {
+    opt = opt || {};
+    opt.headers = Object.assign({ "X-EM-Token": token }, opt.headers || {});
+    opt.cache = "no-store";
+    return fetch(path, opt);
+  }
+  function httpMsg(s) {
+    if (s === 403) return "Uploads are off. Turn on Web upload on the device, then open the new address it shows.";
+    if (s === 409) return "Another update is in progress, or the device is locked.";
+    if (s === 413) return "The file is too large for this device.";
+    if (s === 503) return "The device is still checking the running firmware. Wait a minute and try again.";
+    if (s === 400) return "This is not an EmberMesh .ota file.";
+    return "The device answered with error " + s + ".";
+  }
+  var REASON = {
+    header: "Not a valid EmberMesh image.",
+    flash: "Could not write to the device. Try again.",
+    hash: "The file is damaged (checksum mismatch). Try again.",
+    timeout: "Not confirmed in 2 minutes. Discarded.",
+    cancelled: "Cancelled.",
+    busy: "Another update is in progress.",
+    declined: "Discarded on the device."
+  };
+
+  function setBusy(b) {
+    busy = b;
+    $("f").disabled = b || dead || !token;
+    $("up").disabled = b || dead || !check || !check.ok;
+  }
+  function resetCheck() {
+    check = null; seq++;
+    $("sum").hidden = $("dg").hidden = $("cf").hidden = $("pg").hidden = true;
+    $("up").textContent = "Upload";
+    $("up").classList.remove("red");
+    $("up").classList.add("primary");
+    $("up").disabled = true;
+  }
+
+  function hex(b, n) { return Array.from(b.slice(0, n), function (x) { return x.toString(16).padStart(2, "0"); }).join(""); }
+  // The device shows image_sha256: the SHA-256 of the app image, the bytes after the header.
+  async function sha(f, head, mine) {
+    var out = $("hs");
+    if (!(window.crypto && crypto.subtle)) { out.textContent = "The file hash is shown on the device."; return; }
+    out.textContent = "Computing file hash...";
+    try {
+      var d = new Uint8Array(await crypto.subtle.digest("SHA-256", await f.slice(HDR).arrayBuffer()));
+      if (mine !== seq) return;
+      if (hex(d, 32) !== hex(new Uint8Array(head, 64, 32), 32)) {
+        out.textContent = "";
+        check = null; $("up").disabled = true;
+        fail("The file is damaged (checksum mismatch). Choose it again or get a new copy.");
+        return;
+      }
+      out.textContent = "SHA-256: " + hex(d, 16).replace(/(.{4})(?=.)/g, "$1 ");
+    } catch (e) { if (mine === seq) out.textContent = "The file hash is shown on the device."; }
+  }
+
+  function header(buf) {
+    var b = new Uint8Array(buf);
+    if (b.length < HDR) return false;
+    for (var i = 0; i < 8; i++) if (b[i] !== MAGIC.charCodeAt(i)) return false;
+    return new DataView(buf).getUint16(8, true) === 1;
+  }
+
+  async function onFile() {
+    resetCheck(); fail(""); say("");
+    file = $("f").files[0] || null;
+    if (!file) return;
+    var mine = seq;
+    setBusy(true);
+    try {
+      var head = await file.slice(0, HDR).arrayBuffer();
+      if (!header(head)) { fail("This is not an EmberMesh .ota file."); return; }
+      if (info && file.size > info.slot_max) { fail(httpMsg(413)); return; }
+      say("Checking the file...");
+      var r = await api("/api/check", { method: "POST", body: head, headers: { "Content-Type": "application/octet-stream", "X-Content-Length": String(file.size) } });
+      if (mine !== seq) return;
+      if (!r.ok) { say(""); fail(httpMsg(r.status)); return; }
+      var c = await r.json();
+      if (mine !== seq) return;
+      say("");
+      showCheck(c, mine, head);
+    } catch (e) {
+      if (mine === seq) { say(""); fail("Lost contact with the device. Check the connection and choose the file again."); }
+    } finally { if (mine === seq) setBusy(false); }
+  }
+
+  function showCheck(c, mine, head) {
+    check = c;
+    if (!c || c.ok !== true) {
+      fail(typeof c.error === "string" ? "The device did not accept this file: " + q(c.error) : "The device did not accept this file.");
+      return;
+    }
+    var d = $("sumd"); d.textContent = "";
+    var t = c.trust;
+    row(d, "Version", q(c.version));
+    row(d, "Trust", t === "signed" ? "Signed, key matches this device" : t === "unsigned" ? "Not signed" : "Signed by a different key", t === "signed" ? "b-ok" : t === "unsigned" ? "b-warn" : "b-bad");
+    var n = c.newer;
+    row(d, "Compared to running", n === 1 ? "Newer" : n === 0 ? "Same version" : n === -1 ? "Older" : "Unknown (cannot compare)", n === 1 ? "b-ok" : n === null ? "b-warn" : "b-bad");
+    row(d, "Size", size(file.size));
+    $("sum").hidden = false;
+    var down = n === -1 || n === 0;
+    var need = down || t !== "signed";
+    if (down) {
+      $("dgt").textContent = "This is " + q(c.version) + ", the device runs " + q(info ? info.version : "?") + ".";
+      $("dg").hidden = false;
+    }
+    if (need) {
+      $("cft").textContent = "You will need to confirm on the device by typing the first 4 characters of its hash.";
+      $("cf").hidden = false;
+      sha(file, head, mine);
+    }
+    $("up").textContent = down ? "Upload anyway" : "Upload";
+    $("up").classList.toggle("red", down);
+    $("up").classList.toggle("primary", !down);
+  }
+
+  function upload() {
+    if (!check || !check.ok || !file || busy) return;
+    fail(""); setBusy(true);
+    var pg = $("pg"); pg.hidden = false; pg.value = 0;
+    say("Uploading 0%");
+    var x = new XMLHttpRequest();
+    x.open("POST", "/upload");
+    x.setRequestHeader("X-EM-Token", token);
+    x.setRequestHeader("Content-Type", "application/octet-stream");
+    x.upload.onprogress = function (e) {
+      if (!e.lengthComputable) return;
+      var p = Math.floor(e.loaded * 100 / e.total);
+      pg.value = p; say("Uploading " + p + "%");
+    };
+    x.onerror = x.ontimeout = function () {
+      pg.hidden = true; say(""); fail("The upload was interrupted. Check the connection and try again."); setBusy(false);
+    };
+    x.onload = function () {
+      if (x.status === 202) { pg.value = 100; $("f").disabled = true; poll(); return; }
+      pg.hidden = true; say(""); fail(httpMsg(x.status));
+      if (x.status === 403) dead = true;
+      setBusy(false);
+    };
+    x.send(file);
+  }
+
+  function finish(msg, isErr) {
+    clearTimeout(timer); timer = 0;
+    $("pg").hidden = true;
+    if (isErr) { say(""); fail(msg); } else say(msg);
+  }
+
+  async function poll() {
+    clearTimeout(timer);
+    var next = true;
+    try {
+      var r = await api("/api/status");
+      if (r.status === 403) { dead = true; finish(httpMsg(403), true); setBusy(false); return; }
+      if (!r.ok) throw new Error("status " + r.status);
+      var s = await r.json();
+      fail("");
+      var st = s.state, pg = $("pg");
+      if (st === "receiving") {
+        busy = true; $("f").disabled = $("up").disabled = true;
+        var p = s.total > 0 ? Math.min(100, Math.floor(s.got * 100 / s.total)) : 0;
+        pg.hidden = false; pg.value = p; say("Uploading " + p + "%");
+      } else if (st === "verifying") {
+        busy = true; $("f").disabled = $("up").disabled = true;
+        pg.hidden = false; pg.value = 100; say("Checking the file...");
+      } else if (st === "await_decision") {
+        busy = true; $("f").disabled = $("up").disabled = true;
+        pg.hidden = true;
+        say("Decide on the device." + (typeof s.left_s === "number" ? " Discarded in " + mmss(s.left_s) + "." : ""));
+      } else if (st === "activated") {
+        finish("Installed. It starts at the next restart."); next = false; dead = true; $("up").disabled = $("f").disabled = true;
+      } else if (st === "failed") {
+        finish(REASON[s.reason] || ("The update failed" + (typeof s.reason === "string" && s.reason ? ": " + q(s.reason) : ".")), true);
+        next = false; setBusy(false);
+      } else {
+        next = false;
+        if (busy) { finish("The device is idle. The update was not kept.", true); setBusy(false); }
+      }
+    } catch (e) {
+      say("Lost contact with the device. Retrying...");
+    }
+    if (next) timer = setTimeout(poll, 1000);
+  }
+
+  async function start() {
+    if (!token) {
+      fail("Open the address shown on the device (it includes a code).");
+      return;
+    }
+    $("f").addEventListener("change", onFile);
+    $("up").addEventListener("click", upload);
+    var d = $("info");
+    try {
+      var r = await api("/api/info");
+      if (!r.ok) { fail(httpMsg(r.status)); if (r.status === 403) dead = true; return; }
+      info = await r.json();
+      row(d, "Board", String(info.board)); row(d, "Role", String(info.role));
+      row(d, "Version", String(info.version));
+      row(d, "Key", String(info.key));
+      row(d, "Policy", info.policy === "release" ? "Release only" : "Development");
+      row(d, "WiFi", info.wifi === "ap" ? "Hotspot" : "Station");
+    } catch (e) {
+      fail("Lost contact with the device. Reload the page to try again."); return;
+    }
+    setBusy(false);
+    poll();
+  }
+  start();
+})();
+</script>
+</body>
+</html>

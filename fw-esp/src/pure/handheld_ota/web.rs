@@ -1,0 +1,517 @@
+//! The handheld's web page on its WiFi address: which request goes where, and what each
+//! refusal answers.
+//!
+//! The request head is parsed by [`crate::pure::http::parse_head`] (strict, bounded); this
+//! module reads the few extra headers the page's routes need ([`Extra::read`]: `Host`, `Origin`,
+//! `X-EM-Token`, `X-Content-Length`, each at most once) and routes ([`route`]):
+//!
+//! | request | answer |
+//! |---|---|
+//! | `GET /update` | the page (no token: the page reads it from the address's fragment) |
+//! | `GET /api/info` | the device's facts |
+//! | `POST /api/check` | a 160-byte package header, with `X-Content-Length` the whole package's length |
+//! | `POST /upload` | the whole package as the body |
+//! | `GET /api/status` | the update's state |
+//!
+//! Every route but `GET /update` passes [`super::gate::check_request`] first (403 otherwise),
+//! and is refused with 403 while the upload window is closed. A known path with another method
+//! is 405, so a browser's CORS preflight (`OPTIONS`) is refused, and no response carries an
+//! `Access-Control-Allow-*` header. Unknown paths are 404. No reply echoes anything a client
+//! sent: every body is a fixed text or JSON written from typed values.
+
+use crate::pure::http::{Head, Method};
+
+use super::gate::{GateError, RequestHeaders, check_request};
+use super::json::Reason;
+use super::parse_decimal;
+
+/// Bytes of a package header (`/api/check`'s whole body).
+pub const PACKAGE_HEADER: u32 = 160;
+
+/// The extra headers the routes read, borrowed from the head.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Extra<'a> {
+    /// `Host`.
+    pub host: Option<&'a str>,
+    /// `Origin`.
+    pub origin: Option<&'a str>,
+    /// `X-EM-Token`.
+    pub token: Option<&'a [u8]>,
+    /// `X-Content-Length`, as sent.
+    pub x_content_length: Option<&'a str>,
+}
+
+impl core::fmt::Debug for Extra<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Extra")
+            .field("host", &self.host)
+            .field("origin", &self.origin)
+            .field("token_len", &self.token.map(<[u8]>::len))
+            .field("x_content_length", &self.x_content_length)
+            .finish()
+    }
+}
+
+/// A header the routes read appeared twice: the request is refused (two parsers could read it
+/// differently).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Duplicate;
+
+impl<'a> Extra<'a> {
+    /// Reads the headers from `head`, the bytes of a head [`crate::pure::http::parse_head`]
+    /// accepted (so ASCII, CRLF lines, `name: value`).
+    ///
+    /// # Errors
+    ///
+    /// [`Duplicate`].
+    pub fn read(head: &'a [u8]) -> Result<Self, Duplicate> {
+        let mut out = Extra::default();
+        let text = core::str::from_utf8(head).map_err(|_| Duplicate)?;
+        // The request line first, then one header per line, then the blank line.
+        for line in text.split("\r\n").skip(1) {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            let value = value.trim_matches([' ', '\t']);
+            let slot = if name.eq_ignore_ascii_case("host") {
+                &mut out.host
+            } else if name.eq_ignore_ascii_case("origin") {
+                &mut out.origin
+            } else if name.eq_ignore_ascii_case("x-content-length") {
+                &mut out.x_content_length
+            } else if name.eq_ignore_ascii_case("x-em-token") {
+                if out.token.replace(value.as_bytes()).is_some() {
+                    return Err(Duplicate);
+                }
+                continue;
+            } else {
+                continue;
+            };
+            if slot.replace(value).is_some() {
+                return Err(Duplicate);
+            }
+        }
+        Ok(out)
+    }
+
+    fn gate(&self) -> RequestHeaders<'a> {
+        RequestHeaders {
+            host: self.host,
+            origin: self.origin,
+            token: self.token,
+        }
+    }
+}
+
+/// What to do with a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// `200` with the page.
+    Page,
+    /// `200` with `/api/info`.
+    Info,
+    /// Check the 160-byte header in the body, for a package of `total` bytes.
+    Check {
+        /// The whole package's length (`X-Content-Length`).
+        total: u32,
+    },
+    /// Take an upload of `content_len` bytes (header and image).
+    Upload {
+        /// The request's `Content-Length`.
+        content_len: u32,
+    },
+    /// `200` with `/api/status`.
+    Status,
+    /// Answer `status` with the plain-text `body` and close.
+    Reject {
+        /// The HTTP status.
+        status: u16,
+        /// The response body.
+        body: &'static str,
+    },
+}
+
+const fn reject(status: u16, body: &'static str) -> Route {
+    Route::Reject { status, body }
+}
+
+/// The answer to a request that failed the gate or came while the window is closed.
+pub const FORBIDDEN: Route = reject(403, "Forbidden");
+
+/// The request target without its query string.
+fn path_only(path: &str) -> &str {
+    path.split_once('?').map_or(path, |(p, _)| p)
+}
+
+/// Routes a parsed request. `extra` is [`Extra::read`] of the same head, `ip` the device's
+/// address, `token` the window's token (empty while it is closed), `max_content` the largest
+/// upload (the package header plus the inactive slot; `None` without an OTA layout). Order:
+/// transfer codings (501), the path and method (404, 405), the gate and the window (403), then
+/// the lengths.
+pub fn route(
+    head: &Head<'_>,
+    extra: &Extra<'_>,
+    ip: [u8; 4],
+    token: &[u8],
+    max_content: Option<u32>,
+) -> Route {
+    if head.transfer_encoding || head.chunked {
+        return reject(501, "Transfer-Encoding is not supported");
+    }
+    let path = path_only(head.path);
+    let want = match (head.method, path) {
+        (Method::Get, "/update") => return Route::Page,
+        (Method::Get, "/api/info") => Route::Info,
+        (Method::Post, "/api/check") => Route::Check { total: 0 },
+        (Method::Post, "/upload") => Route::Upload { content_len: 0 },
+        (Method::Get, "/api/status") => Route::Status,
+        (_, "/update" | "/api/info" | "/api/check" | "/upload" | "/api/status") => {
+            return reject(405, "Method not allowed");
+        }
+        _ => return reject(404, "Not found"),
+    };
+    if gate(extra, ip, token).is_err() {
+        return FORBIDDEN;
+    }
+    match want {
+        Route::Check { .. } => {
+            if head.content_length != Some(PACKAGE_HEADER) {
+                return reject(400, "Send the 160-byte package header");
+            }
+            let total = extra
+                .x_content_length
+                .filter(|v| v.len() <= 10)
+                .and_then(|v| parse_decimal(v.as_bytes()))
+                .and_then(|n| u32::try_from(n).ok());
+            match total {
+                None => reject(400, "X-Content-Length required"),
+                Some(t) if t < PACKAGE_HEADER => reject(400, "Shorter than the package header"),
+                Some(total) => Route::Check { total },
+            }
+        }
+        Route::Upload { .. } => {
+            let Some(len) = head.content_length else {
+                return reject(411, "Content-Length required");
+            };
+            let Some(max) = max_content else {
+                return reject(503, "No OTA partition layout");
+            };
+            if len < PACKAGE_HEADER {
+                reject(400, "Shorter than the package header")
+            } else if len > max {
+                reject(413, "Package too large")
+            } else {
+                Route::Upload { content_len: len }
+            }
+        }
+        other => other,
+    }
+}
+
+/// The gate for one request ([`check_request`]); a closed window has an empty token, which
+/// refuses everything.
+pub fn gate(extra: &Extra<'_>, ip: [u8; 4], token: &[u8]) -> Result<(), GateError> {
+    check_request(&extra.gate(), ip, token)
+}
+
+/// The status and fixed text of a refused or failed upload.
+pub const fn upload_failure(r: Reason) -> (u16, &'static str) {
+    match r {
+        Reason::Busy | Reason::Locked => {
+            (409, "Another update is in progress, or uploads are locked")
+        }
+        Reason::TooLarge => (413, "Package too large"),
+        Reason::Unconfirmed => (503, "The running firmware is not confirmed yet"),
+        Reason::Cancelled => (403, "Uploads are off"),
+        Reason::Flash => (500, "Could not write to the device"),
+        Reason::Hash => (400, "The image is damaged (checksum mismatch)"),
+        Reason::Network | Reason::Http | Reason::NoUrl | Reason::NoWifi => {
+            (400, "The upload did not complete")
+        }
+        Reason::Timeout | Reason::Declined => (409, "The update was discarded"),
+        Reason::NotPackage | Reason::Board | Reason::Role | Reason::Signature | Reason::Header => {
+            (400, "Not a valid package for this device")
+        }
+    }
+}
+
+/// The text of a staged upload's `202`.
+pub const STAGED: &str = "staged; decide on the device";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pure::http::parse_head;
+    use std::format;
+    use std::string::String;
+
+    const IP: [u8; 4] = [192, 168, 1, 50];
+    const TOKEN: &[u8] = b"00112233445566778899aabbccddeeff";
+    const MAX: Option<u32> = Some(160 + 0x30_0000);
+
+    fn req(method: &str, path: &str, headers: &[(&str, &str)]) -> String {
+        let mut s = format!("{method} {path} HTTP/1.1\r\n");
+        for (k, v) in headers {
+            s.push_str(&format!("{k}: {v}\r\n"));
+        }
+        s.push_str("\r\n");
+        s
+    }
+
+    fn good<'a>(more: &[(&'a str, &'a str)]) -> std::vec::Vec<(&'a str, &'a str)> {
+        let mut v = std::vec![
+            ("Host", "192.168.1.50"),
+            ("X-EM-Token", "00112233445566778899aabbccddeeff"),
+        ];
+        v.extend_from_slice(more);
+        v
+    }
+
+    fn route_of(raw: &str, token: &[u8]) -> Route {
+        let head = parse_head(raw.as_bytes()).expect("valid head");
+        let extra = Extra::read(&raw.as_bytes()[..head.head_len]).expect("no duplicates");
+        route(&head, &extra, IP, token, MAX)
+    }
+
+    fn status(r: Route) -> u16 {
+        match r {
+            Route::Reject { status, .. } => status,
+            Route::Page | Route::Info | Route::Check { .. } | Route::Status => 200,
+            Route::Upload { .. } => 202,
+        }
+    }
+
+    #[test]
+    fn the_page_needs_no_token() {
+        assert_eq!(route_of(&req("GET", "/update", &[]), TOKEN), Route::Page);
+        assert_eq!(route_of(&req("GET", "/update?x=1", &[]), b""), Route::Page);
+    }
+
+    #[test]
+    fn every_api_route_goes_through_the_gate() {
+        let cases = [
+            ("GET", "/api/info", std::vec![]),
+            ("GET", "/api/status", std::vec![]),
+            (
+                "POST",
+                "/api/check",
+                std::vec![("Content-Length", "160"), ("X-Content-Length", "2000")],
+            ),
+            ("POST", "/upload", std::vec![("Content-Length", "2000")]),
+        ];
+        for (m, p, more) in &cases {
+            // With the gate's headers it passes.
+            let ok = route_of(&req(m, p, &good(more)), TOKEN);
+            assert!(!matches!(ok, Route::Reject { .. }), "{m} {p}: {ok:?}");
+            // Each one wrong, or missing, is a 403.
+            let mut variants: std::vec::Vec<std::vec::Vec<(&str, &str)>> = std::vec![];
+            let mut no_token = more.clone();
+            no_token.push(("Host", "192.168.1.50"));
+            variants.push(no_token);
+            let mut no_host = more.clone();
+            no_host.push(("X-EM-Token", "00112233445566778899aabbccddeeff"));
+            variants.push(no_host);
+            variants.push(
+                good(&[])
+                    .into_iter()
+                    .chain(more.iter().copied())
+                    .map(|(k, v)| {
+                        if k == "X-EM-Token" {
+                            (k, "00112233445566778899aabbccddeefe")
+                        } else {
+                            (k, v)
+                        }
+                    })
+                    .collect(),
+            );
+            variants.push(
+                good(&[])
+                    .into_iter()
+                    .chain(more.iter().copied())
+                    .map(|(k, v)| {
+                        if k == "Host" {
+                            (k, "evil.example")
+                        } else {
+                            (k, v)
+                        }
+                    })
+                    .collect(),
+            );
+            variants.push(
+                good(&[("Origin", "http://evil.example")])
+                    .into_iter()
+                    .chain(more.iter().copied())
+                    .collect(),
+            );
+            for h in variants {
+                assert_eq!(route_of(&req(m, p, &h), TOKEN), FORBIDDEN, "{m} {p} {h:?}");
+            }
+            // A closed window (no token) refuses even the right headers.
+            assert_eq!(route_of(&req(m, p, &good(more)), b""), FORBIDDEN, "{m} {p}");
+        }
+    }
+
+    #[test]
+    fn options_and_other_methods_are_405_before_the_gate() {
+        for p in [
+            "/update",
+            "/api/info",
+            "/api/check",
+            "/upload",
+            "/api/status",
+        ] {
+            for m in ["OPTIONS", "PUT", "DELETE", "HEAD"] {
+                assert_eq!(status(route_of(&req(m, p, &[]), TOKEN)), 405, "{m} {p}");
+            }
+        }
+        assert_eq!(
+            status(route_of(&req("POST", "/update", &good(&[])), TOKEN)),
+            405
+        );
+        assert_eq!(
+            status(route_of(&req("GET", "/upload", &good(&[])), TOKEN)),
+            405
+        );
+        assert_eq!(status(route_of(&req("GET", "/", &good(&[])), TOKEN)), 404);
+        assert_eq!(status(route_of(&req("GET", "/api/x", &[]), TOKEN)), 404);
+    }
+
+    #[test]
+    fn check_needs_exactly_a_header_and_the_package_length() {
+        let r = |cl: &str, x: Option<&str>| {
+            let mut h = good(&[("Content-Length", cl)]);
+            if let Some(x) = x {
+                h.push(("X-Content-Length", x));
+            }
+            route_of(&req("POST", "/api/check", &h), TOKEN)
+        };
+        assert_eq!(r("160", Some("1000000")), Route::Check { total: 1_000_000 });
+        assert_eq!(r("160", Some("160")), Route::Check { total: 160 });
+        for (cl, x) in [
+            ("159", Some("1000")),
+            ("161", Some("1000")),
+            ("0", Some("1000")),
+            ("160", None),
+            ("160", Some("")),
+            ("160", Some("159")),
+            ("160", Some("-1")),
+            ("160", Some("+5")),
+            ("160", Some("0x100")),
+            ("160", Some("4294967296")),
+            ("160", Some("99999999999999999999")),
+            ("160", Some("00000000001000")),
+        ] {
+            assert_eq!(status(r(cl, x)), 400, "{cl} {x:?}");
+        }
+        let h = good(&[]);
+        assert_eq!(status(route_of(&req("POST", "/api/check", &h), TOKEN)), 400);
+    }
+
+    #[test]
+    fn upload_lengths() {
+        let r = |cl: Option<&str>| {
+            let mut h = good(&[]);
+            if let Some(cl) = cl {
+                h.push(("Content-Length", cl));
+            }
+            route_of(&req("POST", "/upload", &h), TOKEN)
+        };
+        assert_eq!(r(Some("160")), Route::Upload { content_len: 160 });
+        assert_eq!(status(r(None)), 411);
+        assert_eq!(status(r(Some("159"))), 400);
+        assert_eq!(status(r(Some("3145889"))), 413);
+        assert_eq!(
+            r(Some("3145888")),
+            Route::Upload {
+                content_len: 3_145_888
+            }
+        );
+        let chunked = req(
+            "POST",
+            "/upload",
+            &good(&[("Transfer-Encoding", "chunked")]),
+        );
+        assert_eq!(status(route_of(&chunked, TOKEN)), 501);
+        let raw = req("POST", "/upload", &good(&[("Content-Length", "500")]));
+        let head = parse_head(raw.as_bytes()).unwrap();
+        let extra = Extra::read(&raw.as_bytes()[..head.head_len]).unwrap();
+        assert_eq!(status(route(&head, &extra, IP, TOKEN, None)), 503);
+    }
+
+    #[test]
+    fn duplicate_gate_headers_are_refused() {
+        for name in [
+            "Host",
+            "Origin",
+            "X-EM-Token",
+            "X-Content-Length",
+            "host",
+            "x-em-token",
+        ] {
+            let raw = req("GET", "/api/info", &[(name, "a"), (name, "a")]);
+            let head = parse_head(raw.as_bytes()).unwrap();
+            assert_eq!(
+                Extra::read(&raw.as_bytes()[..head.head_len]),
+                Err(Duplicate),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn headers_are_read_case_insensitively_and_trimmed() {
+        let raw = req(
+            "GET",
+            "/api/info",
+            &[
+                ("hOsT", " 192.168.1.50 "),
+                ("x-em-TOKEN", "\t00112233445566778899aabbccddeeff"),
+                ("X-Other", "1"),
+            ],
+        );
+        assert_eq!(route_of(&raw, TOKEN), Route::Info);
+    }
+
+    #[test]
+    fn debug_hides_the_token() {
+        let e = Extra {
+            token: Some(TOKEN),
+            ..Extra::default()
+        };
+        let d = format!("{e:?}");
+        assert!(
+            !d.contains("0011") && d.contains("token_len: Some(32)"),
+            "{d}"
+        );
+    }
+
+    #[test]
+    fn failures_map_to_the_page_statuses() {
+        assert_eq!(upload_failure(Reason::Busy).0, 409);
+        assert_eq!(upload_failure(Reason::Locked).0, 409);
+        assert_eq!(upload_failure(Reason::TooLarge).0, 413);
+        assert_eq!(upload_failure(Reason::Unconfirmed).0, 503);
+        assert_eq!(upload_failure(Reason::Cancelled).0, 403);
+        for r in [
+            Reason::Board,
+            Reason::Role,
+            Reason::Header,
+            Reason::NotPackage,
+            Reason::Signature,
+            Reason::Hash,
+        ] {
+            assert_eq!(upload_failure(r).0, 400, "{r:?}");
+        }
+        assert_eq!(upload_failure(Reason::Flash).0, 500);
+    }
+
+    #[test]
+    fn no_body_echoes_the_request() {
+        // Every body is a fixed text, whatever the request held.
+        let raw = req("GET", "/%3Cscript%3E", &[("Host", "<script>")]);
+        let Route::Reject { body, .. } = route_of(&raw, TOKEN) else {
+            panic!()
+        };
+        assert!(!body.contains("script"));
+    }
+}

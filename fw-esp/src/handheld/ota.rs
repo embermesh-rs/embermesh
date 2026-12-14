@@ -1,0 +1,789 @@
+//! The handheld's update controller: the one place every update source feeds (the web page on
+//! the WiFi address now; the update URL and Bluetooth later), with the install rules of
+//! [`crate::pure::handheld_ota::controller`] and the flash work of [`crate::chip::ota`].
+//!
+//! - A source checks a header ([`check_header`]) and starts a session ([`begin`]); the returned
+//!   [`Upload`] takes the image ([`Upload::write`], paced so that flash operations, which stop
+//!   the radio, BLE and the display while they run, are at least
+//!   [`MIN_GAP_MS`](crate::pure::handheld_ota::pacing::MIN_GAP_MS) apart) and checks what the
+//!   flash holds ([`Upload::finish`]: the read-back's SHA-256 against the header's).
+//! - A verified image is staged, never installed by a source. The UI shows [`snapshot`] and
+//!   passes the user's answer to [`decide`], which needs the UI's [`UiCap`]: no web, URL or
+//!   Bluetooth handler can hold one.
+//! - The web page's upload window is opened and closed by the UI ([`web_window`]); its address
+//!   with the one-window token is [`web_url`].
+//! - The update URL and its expected SHA-256 ([`set_update_url`]) are kept in `/handheld_ota`,
+//!   written by the mesh loop ([`take_settings_file`]); the WiFi name and password
+//!   ([`set_wifi`]) go to the station at once and wait for the prefs ([`take_wifi_for_prefs`]).
+//!   Only the UI changes them (with its [`UiCap`]): never the CLI, the companion protocol or the
+//!   web page.
+//!
+//! Neither the URL, the password nor the token is ever logged.
+
+use core::cell::RefCell;
+
+use embassy_sync::blocking_mutex::Mutex;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_time::{Instant, Timer};
+use embermesh::ota_image::{HEADER_LEN, HeaderError, OtaHeader};
+use embermesh::storage::{Storage, StoreError};
+use heapless::String as HString;
+use log::{info, warn};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::chip::ota::{self, OtaError, OtaSession, SECTOR_LEN, Verified};
+use crate::handheld::wifi::{self, Hold, HoldGuard, WifiNow, WifiWant};
+use crate::pure::handheld_ota::config_file::{self, FILE_MAX};
+use crate::pure::handheld_ota::controller::{
+    DecideError, Decided, Decision, KeyFacts, Machine, PackageInfo, Slot, Source, State,
+    VERSION_MAX,
+};
+use crate::pure::handheld_ota::json::Reason;
+use crate::pure::handheld_ota::pacing::FlashPacer;
+use crate::pure::handheld_ota::trust::Trust;
+use crate::pure::handheld_ota::url::{URL_MAX, parse_url};
+use crate::pure::handheld_ota::version;
+use crate::pure::handheld_ota::wifi_policy::creds_usable;
+pub use crate::tdeck::ota_cap::UiCap;
+
+/// The state machine; `Verified` is the staged image, which holds the slot busy.
+static CTL: Mutex<CriticalSectionRawMutex, RefCell<Machine<Verified>>> =
+    Mutex::new(RefCell::new(Machine::new()));
+
+/// Milliseconds since boot.
+fn now_ms() -> u64 {
+    Instant::now().as_millis()
+}
+
+/// The flash work behind a decision.
+struct HwSlot;
+
+impl Slot for HwSlot {
+    type Staged = Verified;
+
+    fn activate(&mut self, v: Verified) -> Result<(), Reason> {
+        ota::activate(v).map_err(|e| {
+            warn!("ota: activation failed: {e}");
+            Reason::Flash
+        })
+    }
+
+    fn discard(&mut self, v: Verified) {
+        ota::discard_staged(v);
+    }
+
+    fn unstage(&mut self) -> Result<(), Reason> {
+        ota::unstage_activated().map_err(|e| {
+            warn!("ota: uninstall failed: {e}");
+            Reason::Flash
+        })
+    }
+}
+
+/// Runs `f` on the machine. The flash work a decision or a timeout needs runs inside, so no
+/// other caller sees a half-done change.
+fn with<R>(f: impl FnOnce(&mut Machine<Verified>) -> R) -> R {
+    CTL.lock(|m| f(&mut m.borrow_mut()))
+}
+
+/// Discards an undecided image whose time to decide ran out.
+pub fn tick() {
+    let now = now_ms();
+    if with(|m| m.tick(now, &mut HwSlot)) {
+        warn!("ota: not confirmed in time; staged image discarded");
+    }
+}
+
+/// The update's state with a revision that changes with every change (redraw when it moves).
+pub fn snapshot() -> (u32, State) {
+    tick();
+    with(|m| m.snapshot())
+}
+
+/// Seconds left to decide on a staged image, when it has a deadline.
+pub fn left_s() -> Option<u32> {
+    let now = now_ms();
+    with(|m| m.state().left_s(now))
+}
+
+/// What the WiFi is doing.
+pub fn wifi_now() -> WifiNow {
+    wifi::now()
+}
+
+/// The `Reason` of a chip-level error.
+pub(crate) const fn reason_of(e: OtaError) -> Reason {
+    match e {
+        OtaError::Busy | OtaError::NoBuffer => Reason::Busy,
+        OtaError::Refused => Reason::Locked,
+        OtaError::TooLarge | OtaError::Header(HeaderError::TooLarge) => Reason::TooLarge,
+        OtaError::Header(HeaderError::Board) => Reason::Board,
+        OtaError::Header(HeaderError::Role) => Reason::Role,
+        OtaError::Header(_) | OtaError::NotAppImage => Reason::Header,
+        OtaError::HashMismatch => Reason::Hash,
+        OtaError::ImageKey => Reason::Signature,
+        OtaError::Unconfirmed => Reason::Unconfirmed,
+        OtaError::Overrun | OtaError::Incomplete => Reason::Network,
+        OtaError::NoOtaLayout | OtaError::Flash(_) | OtaError::Updater => Reason::Flash,
+    }
+}
+
+/// The package facts of a checked header.
+fn info_of(h: &OtaHeader, trust: Trust) -> PackageInfo {
+    let text = h.version_str().unwrap_or("");
+    let mut version = HString::<VERSION_MAX>::new();
+    // The header's text field is at most 16 bytes, the capacity.
+    let _ = version.push_str(text);
+    PackageInfo {
+        newer: version::compare(&version, crate::FIRMWARE_VERSION),
+        version,
+        trust,
+        image_len: h.image_len,
+        sha256: h.image_sha256,
+    }
+}
+
+/// Checks a package header for a package of `content_len` bytes in all: this board and role,
+/// the lengths, and what its signature means. Nothing is written; the update shows as checked
+/// unless one runs.
+///
+/// # Errors
+///
+/// The reason the header is refused.
+pub fn check_header(raw: &[u8; HEADER_LEN], content_len: u32) -> Result<PackageInfo, Reason> {
+    let (h, trust) = ota::classify_header(raw, content_len).map_err(reason_of)?;
+    let info = info_of(&h, trust);
+    with(|m| m.checked(info.clone()));
+    Ok(info)
+}
+
+/// Starts a session from `src` for the package whose header is `raw`, `content_len` bytes in
+/// all. Refused while a session runs or an image is staged or installed ([`Reason::Busy`]),
+/// while the running image is unconfirmed, and per the source's own rules (see the state
+/// machine).
+///
+/// # Errors
+///
+/// The reason.
+pub fn begin(src: Source, raw: &[u8; HEADER_LEN], content_len: u32) -> Result<Upload, Reason> {
+    let (h, trust) = ota::classify_header(raw, content_len).map_err(reason_of)?;
+    let info = info_of(&h, trust);
+    // Read before the lock: it reads `otadata`.
+    let possible = ota::update_possible().map_err(reason_of);
+    let id = with(|m| m.begin(src, info, possible))?;
+    let session = match OtaSession::begin(h.image_len) {
+        Ok(s) => s,
+        Err(e) => {
+            let r = reason_of(e);
+            with(|m| m.fail(id, r));
+            return Err(r);
+        }
+    };
+    info!(
+        "ota: session {id} from {:?}: {} image bytes ({})",
+        src.kind(),
+        h.image_len,
+        trust.as_str()
+    );
+    Ok(Upload {
+        id,
+        session: Some(session),
+        sha: h.image_sha256,
+        pacer: FlashPacer::new(),
+        _hold: matches!(src, Source::Web { .. }).then(|| wifi::hold(Hold::Upload)),
+        fail: Reason::Network,
+    })
+}
+
+/// One session's image going into the inactive slot (see [`begin`]). Dropping it before
+/// [`Upload::finish`] ends the session as failed (with [`Reason::Network`] unless
+/// [`Upload::abort`] named another) and makes the slot's first sector unbootable.
+pub struct Upload {
+    id: u32,
+    /// Always `Some` until `finish` or the drop.
+    session: Option<OtaSession>,
+    sha: [u8; 32],
+    pacer: FlashPacer,
+    _hold: Option<HoldGuard>,
+    fail: Reason,
+}
+
+impl core::fmt::Debug for Upload {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Upload")
+            .field("id", &self.id)
+            .field("received", &self.received())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Upload {
+    /// Image bytes taken so far.
+    pub fn received(&self) -> u32 {
+        self.session.as_ref().map_or(0, OtaSession::received)
+    }
+
+    /// Waits until the next flash operation may start.
+    async fn pace(&mut self) {
+        let wait = self.pacer.wait_ms(now_ms());
+        if wait > 0 {
+            Timer::after_millis(wait).await;
+        }
+    }
+
+    /// Records that a flash operation ended now.
+    fn paced(&mut self) {
+        self.pacer.section_done(now_ms());
+    }
+
+    fn fail(&mut self, r: Reason) -> Reason {
+        self.fail = r;
+        r
+    }
+
+    /// Takes the next image bytes. Each sector is erased and then programmed in two steps,
+    /// each at least the pacing gap after the last flash operation; the bytes in between only
+    /// fill the sector buffer.
+    ///
+    /// # Errors
+    ///
+    /// [`Reason::Cancelled`] (cancelled, or the web window closed), [`Reason::Header`] (not an
+    /// app image), [`Reason::Network`] (more bytes than the image), [`Reason::Flash`]. Drop the
+    /// upload after an error.
+    pub async fn write(&mut self, mut data: &[u8]) -> Result<(), Reason> {
+        while !data.is_empty() {
+            if !with(|m| m.may_continue(self.id)) {
+                return Err(self.fail(Reason::Cancelled));
+            }
+            let Some(s) = self.session.as_mut() else {
+                return Err(Reason::Flash);
+            };
+            // SECTOR_LEN is 4096: the remainder fits usize.
+            let fill = (s.received() % SECTOR_LEN as u32) as usize;
+            let room = SECTOR_LEN - fill;
+            if data.len() < room {
+                s.write(data).map_err(reason_of).map_err(|r| self.fail(r))?;
+                data = &[];
+            } else {
+                // All but the sector's last byte first: no flash operation, and the image's
+                // first bytes are checked (before anything is erased) when this is sector 0.
+                let (head, rest) = data.split_at(room);
+                let (most, last) = head.split_at(room - 1);
+                s.write(most).map_err(reason_of).map_err(|r| self.fail(r))?;
+                self.erase_paced().await?;
+                self.pace().await;
+                let Some(s) = self.session.as_mut() else {
+                    return Err(Reason::Flash);
+                };
+                // The last byte fills the sector: it is programmed now (already erased).
+                let r = s.write(last).map_err(reason_of);
+                self.paced();
+                r.map_err(|r| self.fail(r))?;
+                data = rest;
+            }
+            let got = self.received();
+            let id = self.id;
+            with(|m| m.progress(id, got));
+        }
+        Ok(())
+    }
+
+    /// Erases the sector being filled, after the pacing gap.
+    async fn erase_paced(&mut self) -> Result<(), Reason> {
+        self.pace().await;
+        let Some(s) = self.session.as_mut() else {
+            return Err(Reason::Flash);
+        };
+        let r = s.erase_next().map_err(reason_of);
+        self.paced();
+        r.map(|_| ()).map_err(|r| self.fail(r))
+    }
+
+    /// Records a resumed download (the URL fetcher).
+    pub fn resumed(&self) {
+        let id = self.id;
+        with(|m| m.resumed(id));
+    }
+
+    /// Ends the session as failed with `reason` (the slot's first sector is erased).
+    pub fn abort(mut self, reason: Reason) {
+        self.fail = reason;
+    }
+
+    /// Programs the rest, reads the image back and checks its SHA-256 against the header's;
+    /// the image then waits for the user's decision on the device.
+    ///
+    /// # Errors
+    ///
+    /// [`Reason::Network`] (fewer bytes than the image), [`Reason::Flash`], [`Reason::Hash`],
+    /// [`Reason::Cancelled`] (cancelled meanwhile: the image is discarded).
+    pub async fn finish(mut self) -> Result<(), Reason> {
+        let id = self.id;
+        if !self.received().is_multiple_of(SECTOR_LEN as u32) {
+            // The last, partial sector: erased here, programmed by the finish below.
+            self.erase_paced().await?;
+        }
+        self.pace().await;
+        with(|m| m.verifying(id));
+        let Some(s) = self.session.take() else {
+            return Err(Reason::Flash);
+        };
+        let sha = self.sha;
+        let r = s.finish_any(&sha).await;
+        self.paced();
+        let (v, keys): (Verified, KeyFacts) = match r {
+            Ok(ok) => ok,
+            Err(e) => return Err(self.fail(reason_of(e))),
+        };
+        let now = now_ms();
+        let staged = with(|m| {
+            m.verified(id, v, keys, now, &mut HwSlot);
+            matches!(m.state(), State::AwaitDecision { .. })
+        });
+        // The session ended either way: nothing for the drop to do.
+        self.id = 0;
+        if staged {
+            info!("ota: session {id} staged; waiting for a decision on the device");
+            Ok(())
+        } else {
+            Err(Reason::Cancelled)
+        }
+    }
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        // Drops (and so ends) the session first: its first sector is erased.
+        drop(self.session.take());
+        if self.id != 0 {
+            let (id, r) = (self.id, self.fail);
+            with(|m| m.fail(id, r));
+            info!("ota: session {id} ended: {}", r.as_str());
+        }
+    }
+}
+
+/// Asks a running session to stop, or clears a checked or failed state; `true` if it did. A
+/// staged or installed image needs [`decide`].
+pub fn cancel() -> bool {
+    with(Machine::cancel)
+}
+
+/// Takes the user's decision on a staged or installed image (see the state machine). On
+/// [`Decided::Restart`] the node restarts at once.
+///
+/// # Errors
+///
+/// [`DecideError`].
+pub fn decide(_cap: &UiCap, d: Decision) -> Result<Decided, DecideError> {
+    let now = now_ms();
+    let r = with(|m| m.decide(d, now, &mut HwSlot));
+    match r {
+        Ok(Decided::Restart) => {
+            warn!("ota: update installed; restarting");
+            crate::net::ota_http::OTA.request_reboot();
+        }
+        Ok(Decided::Installed) => warn!("ota: update installed; it boots at the next restart"),
+        Ok(Decided::Discarded) => info!("ota: update discarded"),
+        Err(e) => info!("ota: decision {d:?} refused: {e:?}"),
+    }
+    r
+}
+
+// --- The web upload window ---------------------------------------------------------------------
+
+/// The token's random bytes (128 bits).
+const TOKEN_BYTES: usize = 16;
+/// The token as hex.
+pub(crate) type Token = HString<{ 2 * TOKEN_BYTES }>;
+/// `http://255.255.255.255/update#t=` and the token.
+pub type WebUrl = HString<64>;
+
+/// The web window's state.
+struct Window {
+    /// The token; empty (and wiped) while the window is closed.
+    token: Token,
+    hold: Option<HoldGuard>,
+    /// Seconds since boot when it opened, and of the last upload progress.
+    opened_s: u32,
+    last_s: u32,
+}
+
+static WEB: Mutex<CriticalSectionRawMutex, RefCell<Window>> = Mutex::new(RefCell::new(Window {
+    token: HString::new(),
+    hold: None,
+    opened_s: 0,
+    last_s: 0,
+}));
+
+pub(crate) fn now_s() -> u32 {
+    u32::try_from(Instant::now().as_secs()).unwrap_or(u32::MAX)
+}
+
+/// Opens or closes the web page's upload window. Opening (or reopening, which makes a new
+/// token) holds the WiFi, asks for the station, and makes a fresh token from the firmware's
+/// random generator; uploads are refused until a token was made. Closing drops the hold and
+/// wipes the token; an upload running stops at its next write. The window also closes itself
+/// after the OTA upload page's limits (10 minutes without upload progress, 20 minutes in all).
+/// Call from the main thread (the UI).
+pub fn web_window(_cap: &UiCap, open: bool) {
+    if open {
+        use meshcore::rng::Rng as _;
+        let mut raw = Zeroizing::new([0u8; TOKEN_BYTES]);
+        crate::RNG.rng().fill_bytes(&mut *raw);
+        let mut token = Zeroizing::new(Token::new());
+        for b in raw.iter() {
+            // 32 hex digits fit the capacity exactly.
+            let _ = token.push(hex(b >> 4));
+            let _ = token.push(hex(b & 0xf));
+        }
+        let hold = wifi::hold(Hold::WebWindow);
+        wifi::want(WifiWant::Station);
+        let now = now_s();
+        WEB.lock(|w| {
+            let mut w = w.borrow_mut();
+            w.token.zeroize();
+            w.token.clone_from(&token);
+            w.hold = Some(hold);
+            w.opened_s = now;
+            w.last_s = now;
+        });
+        with(Machine::open_web);
+        info!("ota: web upload window open");
+    } else {
+        close_window("closed on the device");
+    }
+}
+
+/// Closes the window (see [`web_window`]); `why` is logged.
+pub(crate) fn close_window(why: &str) {
+    let hold = WEB.lock(|w| {
+        let mut w = w.borrow_mut();
+        w.token.zeroize();
+        w.hold.take()
+    });
+    let was_open = with(|m| {
+        let o = m.web_open();
+        m.close_web();
+        o
+    });
+    drop(hold);
+    if was_open {
+        info!("ota: web upload window {why}");
+    }
+}
+
+const fn hex(n: u8) -> char {
+    match n {
+        0..=9 => (b'0' + n) as char,
+        _ => (b'a' + n - 10) as char,
+    }
+}
+
+/// The window's token (empty while closed), for the web page's gate.
+pub(crate) fn token() -> Zeroizing<Token> {
+    WEB.lock(|w| Zeroizing::new(w.borrow().token.clone()))
+}
+
+/// When the window opened and last saw upload progress (seconds since boot); `None` while it
+/// is closed.
+pub(crate) fn window_times() -> Option<(u32, u32)> {
+    WEB.lock(|w| {
+        let w = w.borrow();
+        (!w.token.is_empty()).then_some((w.opened_s, w.last_s))
+    })
+}
+
+/// Records upload progress (the idle limit starts over).
+pub(crate) fn window_touch() {
+    let now = now_s();
+    WEB.lock(|w| w.borrow_mut().last_s = now);
+}
+
+/// Seconds left before the window closes at its overall limit (the idle limit may close it
+/// sooner); `None` while it is closed.
+pub fn web_window_left_s() -> Option<u32> {
+    let (opened, _) = window_times()?;
+    Some(crate::net::ota_http::OTA_LIMIT_S.saturating_sub(now_s().saturating_sub(opened)))
+}
+
+/// The page's address with the window's token, `http://<ip>/update#t=<token>`, while the
+/// window is open and the station has an address. A secret: show it on the device only.
+pub fn web_url() -> Option<Zeroizing<WebUrl>> {
+    let WifiNow::Station { ip: [a, b, c, d] } = wifi::now() else {
+        return None;
+    };
+    let token = token();
+    if token.is_empty() {
+        return None;
+    }
+    let mut url = Zeroizing::new(WebUrl::new());
+    core::fmt::Write::write_fmt(
+        &mut *url,
+        format_args!("http://{a}.{b}.{c}.{d}/update#t={}", token.as_str()),
+    )
+    .ok()?;
+    Some(url)
+}
+
+// --- The settings ------------------------------------------------------------------------------
+
+/// Longest WiFi name, bytes.
+pub const SSID_MAX: usize = 32;
+/// Longest WiFi password (a passphrase of up to 63 bytes, or a 64-digit hex key).
+pub const PWD_MAX: usize = 64;
+
+/// The update settings as the UI shows them (the password never: only whether one is saved).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsView {
+    /// The WiFi name.
+    pub ssid: HString<SSID_MAX>,
+    /// A WiFi password is saved.
+    pub password_saved: bool,
+    /// The update URL (empty: none).
+    pub url: HString<URL_MAX>,
+    /// The expected image SHA-256 for updates from the URL.
+    pub sha: Option<[u8; 32]>,
+}
+
+/// New WiFi settings waiting for the prefs (`wifi.ssid`, `wifi.pwd`). `Debug` hides the
+/// password; it is wiped when dropped.
+pub struct WifiForPrefs {
+    /// The WiFi name.
+    pub ssid: HString<SSID_MAX>,
+    /// The new password (empty: an open network), `None` to keep the stored one.
+    pub pwd: Option<Zeroizing<HString<PWD_MAX>>>,
+}
+
+impl core::fmt::Debug for WifiForPrefs {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WifiForPrefs")
+            .field("ssid_len", &self.ssid.len())
+            .field("pwd_len", &self.pwd.as_ref().map(|p| p.len()))
+            .finish()
+    }
+}
+
+/// Why a setting was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsError {
+    /// The WiFi name is empty or longer than [`SSID_MAX`], or the password is not empty and
+    /// not 8 to [`PWD_MAX`] bytes.
+    Wifi,
+    /// The URL does not parse.
+    Url,
+    /// The URL is too long to be saved with an expected SHA-256.
+    TooLong,
+}
+
+struct Settings {
+    view: SettingsView,
+    /// `/handheld_ota` should be written.
+    dirty: bool,
+    /// It was handed to the mesh loop and not reported yet.
+    in_flight: bool,
+    wifi: Option<WifiForPrefs>,
+}
+
+static SETTINGS: Mutex<CriticalSectionRawMutex, RefCell<Settings>> =
+    Mutex::new(RefCell::new(Settings {
+        view: SettingsView {
+            ssid: HString::new(),
+            password_saved: false,
+            url: HString::new(),
+            sha: None,
+        },
+        dirty: false,
+        in_flight: false,
+        wifi: None,
+    }));
+
+/// Records the WiFi name and whether a password is stored (the prefs' NUL-padded fields), at
+/// boot. The password itself is not kept here.
+pub fn note_wifi_prefs(ssid: &[u8], pwd: &[u8]) {
+    let ssid = crate::net::wifi::field(ssid);
+    let saved = !crate::net::wifi::field(pwd).is_empty();
+    let mut s = HString::<SSID_MAX>::new();
+    if let Ok(t) = core::str::from_utf8(ssid) {
+        let _ = s.push_str(t);
+    }
+    SETTINGS.lock(|st| {
+        let mut st = st.borrow_mut();
+        st.view.ssid = s;
+        st.view.password_saved = saved;
+    });
+}
+
+/// Reads `/handheld_ota` at boot (a missing or damaged file is no URL and no hash).
+pub async fn load_settings<S: Storage>(s: &mut S) {
+    let mut buf = [0u8; FILE_MAX + 1];
+    let mut got = 0;
+    let r = loop {
+        match s.read(config_file::PATH, got as u32, &mut buf[got..]).await {
+            Ok(0) => break Ok(()),
+            Ok(n) => {
+                got += n;
+                if got == buf.len() {
+                    break Ok(());
+                }
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    match r {
+        Ok(()) => match config_file::decode(&buf[..got]) {
+            Ok(set) => {
+                let mut url = HString::<URL_MAX>::new();
+                let _ = url.push_str(set.url.unwrap_or(""));
+                let sha = set.sha;
+                SETTINGS.lock(|st| {
+                    let mut st = st.borrow_mut();
+                    st.view.url = url;
+                    st.view.sha = sha;
+                });
+                with(|m| m.set_expected(sha));
+                info!(
+                    "ota: update URL {}, expected hash {}",
+                    if set.url.is_some() { "set" } else { "unset" },
+                    if sha.is_some() { "saved" } else { "unset" }
+                );
+            }
+            Err(e) => warn!("ota: {} refused ({e:?}); no update URL", config_file::PATH),
+        },
+        Err(StoreError::NotFound) => {}
+        Err(e) => warn!("ota: {} unreadable: {e}", config_file::PATH),
+    }
+    buf.zeroize();
+}
+
+/// The settings now.
+pub fn settings() -> SettingsView {
+    SETTINGS.lock(|st| st.borrow().view.clone())
+}
+
+/// Sets the WiFi name and, when `pwd` is `Some`, the password (`Some("")`: an open network;
+/// `None` keeps the stored one). The station uses them the next time it starts; they also
+/// wait for the prefs ([`take_wifi_for_prefs`]). The name must be 1 to [`SSID_MAX`] bytes, a
+/// new password empty or 8 to [`PWD_MAX`] bytes.
+///
+/// # Errors
+///
+/// [`SettingsError::Wifi`].
+pub fn set_wifi(_cap: &UiCap, ssid: &str, pwd: Option<&str>) -> Result<(), SettingsError> {
+    // A kept password was checked when it was stored.
+    let pwd_len = pwd.map_or(8, str::len);
+    if !creds_usable(ssid.len(), pwd_len) || pwd_len > PWD_MAX || ssid.contains('\0') {
+        return Err(SettingsError::Wifi);
+    }
+    if pwd.is_some_and(|p| p.contains('\0')) {
+        return Err(SettingsError::Wifi);
+    }
+    let mut s = HString::<SSID_MAX>::new();
+    s.push_str(ssid).map_err(|_| SettingsError::Wifi)?;
+    let new_pwd = match pwd {
+        Some(pwd) => {
+            let mut p = Zeroizing::new(HString::<PWD_MAX>::new());
+            p.push_str(pwd).map_err(|_| SettingsError::Wifi)?;
+            wifi::set_creds(ssid.as_bytes(), pwd.as_bytes());
+            Some(p)
+        }
+        None => {
+            wifi::set_ssid(ssid.as_bytes());
+            None
+        }
+    };
+    SETTINGS.lock(|st| {
+        let mut st = st.borrow_mut();
+        st.view.ssid.clone_from(&s);
+        if let Some(p) = &new_pwd {
+            st.view.password_saved = !p.is_empty();
+        }
+        // A newer change replaces one not yet in the prefs, keeping its password if this one
+        // keeps the stored password.
+        let older = st.wifi.take().and_then(|w| w.pwd);
+        st.wifi = Some(WifiForPrefs {
+            ssid: s,
+            pwd: new_pwd.or(older),
+        });
+    });
+    info!("ota: WiFi settings changed ({}-byte name)", ssid.len());
+    Ok(())
+}
+
+/// The WiFi settings changed with [`set_wifi`] and not yet written to the prefs, taken once.
+pub fn take_wifi_for_prefs() -> Option<WifiForPrefs> {
+    SETTINGS.lock(|st| st.borrow_mut().wifi.take())
+}
+
+/// Sets the update URL (`""`: none) and the expected image SHA-256 for updates from it
+/// (`None`: only signed images are taken from the URL). Saved in `/handheld_ota` by the mesh
+/// loop.
+///
+/// # Errors
+///
+/// [`SettingsError::Url`], [`SettingsError::TooLong`].
+pub fn set_update_url(_cap: &UiCap, url: &str, sha: Option<[u8; 32]>) -> Result<(), SettingsError> {
+    if !url.is_empty() {
+        parse_url(url).map_err(|_| SettingsError::Url)?;
+    }
+    let mut check = heapless::Vec::<u8, FILE_MAX>::new();
+    config_file::encode(url, sha.as_ref(), &mut check).map_err(|e| match e {
+        config_file::FileError::TooLarge => SettingsError::TooLong,
+        _ => SettingsError::Url,
+    })?;
+    check.zeroize();
+    let mut u = HString::<URL_MAX>::new();
+    u.push_str(url).map_err(|_| SettingsError::TooLong)?;
+    SETTINGS.lock(|st| {
+        let mut st = st.borrow_mut();
+        st.view.url.zeroize();
+        st.view.url = u;
+        st.view.sha = sha;
+        st.dirty = true;
+    });
+    with(|m| m.set_expected(sha));
+    info!("ota: update URL changed");
+    Ok(())
+}
+
+/// The mesh loop takes `/handheld_ota` when it should be written (see
+/// `MeshHooks::take_platform_file`).
+pub fn take_settings_file(buf: &mut [u8; em_app::mesh_task::PLATFORM_FILE_MAX]) -> Option<usize> {
+    SETTINGS.lock(|st| {
+        let mut st = st.borrow_mut();
+        if !st.dirty || st.in_flight {
+            return None;
+        }
+        let mut file = heapless::Vec::<u8, FILE_MAX>::new();
+        let sha = st.view.sha;
+        let r = config_file::encode(&st.view.url, sha.as_ref(), &mut file);
+        st.dirty = false;
+        match r {
+            Ok(()) => {
+                let n = file.len();
+                buf.get_mut(..n)?.copy_from_slice(&file);
+                file.zeroize();
+                st.in_flight = true;
+                Some(n)
+            }
+            Err(e) => {
+                warn!("ota: settings not saved: {e:?}");
+                None
+            }
+        }
+    })
+}
+
+/// The mesh loop's write result: a failed write is tried again.
+pub fn settings_file_written(ok: bool) {
+    SETTINGS.lock(|st| {
+        let mut st = st.borrow_mut();
+        st.in_flight = false;
+        if !ok {
+            st.dirty = true;
+        }
+    });
+    if !ok {
+        warn!("ota: {} not written; will retry", config_file::PATH);
+    }
+}
