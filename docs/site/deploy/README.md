@@ -26,8 +26,9 @@ Build argument `DOCS_REPO_URL` (the `DOCS_REPO_URL` variable of the Astro build)
 The policy is generated during the image build: `scripts/csp-snippet.mjs` reads the built `dist/`,
 hashes every inline `<script>` and writes `/etc/caddy/csp.caddy`, which the `Caddyfile` imports. The
 build fails if `dist/` has an inline event handler, a `javascript:` URL, a script from another
-origin, or an inline script whose hash is missing from the result. Upgrading Starlight therefore
-needs no manual hash edit.
+origin, an inline script or style whose hash is not in `deploy/csp-inline.allow`, or an inline
+script whose hash is missing from the result. After a Starlight upgrade update that list (steps in
+`docs/site/README.md`, "Content Security Policy").
 
 The policy is `script-src 'self' 'wasm-unsafe-eval'` (Pagefind search is WebAssembly) plus the
 hashes, `style-src 'self'`, `style-src-attr 'unsafe-inline'` (code blocks set `style="--x"`
