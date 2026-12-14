@@ -28,6 +28,7 @@ mod dmg_host;
 mod find;
 mod handler;
 mod protocol;
+mod route_hold;
 #[cfg(test)]
 mod routing_tests;
 #[cfg(test)]
@@ -879,6 +880,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             self.h().v2_pending = None;
         }
         let now = sys.env.ms.millis();
+        // After the mesh, as ZephCore's loop: what this poll received is handled before a wait
+        // that ran out in the meantime counts as a miss.
+        self.h().count_missed_acks(now);
         self.wake = match w {
             Wake::Now => Some(now),
             Wake::At(t) => Some(t),
@@ -1873,6 +1877,9 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
         }
         let h = self.zc.inner().handler();
         if let Some(t) = h.dirty_contacts {
+            note(t);
+        }
+        if let Some(t) = h.ack_wait_deadline(now_ms) {
             note(t);
         }
         if let Some(t) = h.dirty_channels {
