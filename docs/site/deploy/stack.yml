@@ -1,0 +1,53 @@
+# Docker Swarm stack for the EmberMesh documentation site (static files, Caddy, :8080 plain HTTP).
+# Deploy:  docker stack deploy -c docs/site/deploy/stack.yml docs
+version: "3.8"
+
+services:
+  docs:
+    # OWNER: replace REPLACE with the digest of the image pushed by CI.
+    image: ghcr.io/embermesh-rs/docs@sha256:REPLACE
+    read_only: true
+    # Caddy runtime dirs (XDG_*), required with read_only. The short `tmpfs:` list is silently
+    # dropped by `docker stack deploy` (no warning), so use the long volume form.
+    volumes:
+      - type: tmpfs
+        target: /tmp
+        tmpfs:
+          size: 16777216 # bytes (16 MiB); stack deploy rejects "16m"
+    user: "65532:65532"
+    cap_drop: [ALL]
+    # Swarm ignores security_opt ("Ignoring unsupported options: security_opt"): no-new-privileges is
+    # NOT applied by `docker stack deploy`. Kept for `docker compose` / `docker run`.
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      mode: replicated
+      replicas: 1
+      update_config:
+        order: start-first
+        failure_action: rollback
+      restart_policy:
+        condition: on-failure
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 128M
+        reservations:
+          cpus: "0.05"
+          memory: 32M
+      # OWNER: add labels for your ingress here. Commented example (Traefik):
+      # labels:
+      #   - traefik.enable=true
+      #   - traefik.http.routers.docs.rule=Host(`docs.embermesh.dev`)
+      #   - traefik.http.routers.docs.entrypoints=websecure
+      #   - traefik.http.routers.docs.tls=true
+      #   - traefik.http.services.docs.loadbalancer.server.port=8080
+    networks:
+      - ingress_net
+    # No ports are published: the reverse proxy reaches the service over the overlay network.
+
+networks:
+  ingress_net:
+    # OWNER: set to the existing overlay network your reverse proxy is attached to.
+    external: true
+    name: REPLACE_WITH_PROXY_NETWORK

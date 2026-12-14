@@ -71,3 +71,17 @@ Starlight needs no `'unsafe-inline'` for scripts or stylesheets, but it does nee
 
 `node scripts/csp-report.mjs` (after a build) prints the current script hashes. They change only
 when Starlight is upgraded.
+
+## Deploy
+
+The site ships as a Caddy image (non-root, read-only) with a Docker Swarm stack, built from the
+repository root:
+
+```sh
+docker build -f docs/site/deploy/Dockerfile -t embermesh-docs:dev .
+# private repository: add --build-arg DOCS_REPO_URL=
+```
+
+The image generates its Content-Security-Policy from the built site, so the inline script hashes
+described above need no manual upkeep. Details, the stack and the owner steps are in
+[`deploy/README.md`](deploy/README.md).
