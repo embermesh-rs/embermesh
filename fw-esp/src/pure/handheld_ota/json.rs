@@ -113,6 +113,16 @@ pub enum Reason {
     /// Uploads are refused until the web window is opened again (too many failed uploads, or
     /// an update was discarded).
     Locked,
+    /// The update URL's host name did not resolve.
+    Dns,
+    /// The TLS handshake with the update URL's server failed.
+    Tls,
+    /// The download from the update URL stalled and could not resume.
+    Stalled,
+    /// The server refused to resume the download.
+    ResumeRefused,
+    /// The file on the server changed during the download.
+    Changed,
 }
 
 impl Reason {
@@ -137,6 +147,11 @@ impl Reason {
             Self::Declined => "declined",
             Self::Unconfirmed => "unconfirmed",
             Self::Locked => "locked",
+            Self::Dns => "dns",
+            Self::Tls => "tls",
+            Self::Stalled => "stalled",
+            Self::ResumeRefused => "resume_refused",
+            Self::Changed => "changed",
         }
     }
 }
@@ -560,6 +575,11 @@ mod tests {
             Reason::Declined,
             Reason::Unconfirmed,
             Reason::Locked,
+            Reason::Dns,
+            Reason::Tls,
+            Reason::Stalled,
+            Reason::ResumeRefused,
+            Reason::Changed,
         ];
         let set: BTreeSet<_> = reasons.iter().map(|r| r.as_str()).collect();
         assert_eq!(set.len(), reasons.len());

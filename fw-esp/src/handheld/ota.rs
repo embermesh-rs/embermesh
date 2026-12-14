@@ -1,5 +1,6 @@
 //! The handheld's update controller: the one place every update source feeds (the web page on
-//! the WiFi address now; the update URL and Bluetooth later), with the install rules of
+//! the WiFi address and the update URL ([`crate::handheld::fetch`]) now; Bluetooth later), with
+//! the install rules of
 //! [`crate::pure::handheld_ota::controller`] and the flash work of [`crate::chip::ota`].
 //!
 //! - A source checks a header ([`check_header`]) and starts a session ([`begin`]); the returned
@@ -155,17 +156,60 @@ fn info_of(h: &OtaHeader, trust: Trust) -> PackageInfo {
 }
 
 /// Checks a package header for a package of `content_len` bytes in all: this board and role,
-/// the lengths, and what its signature means. Nothing is written; the update shows as checked
-/// unless one runs.
+/// the lengths, and what its signature means. Nothing is written and no state changes (the web
+/// page's check; the URL's goes through [`url_checked`]).
 ///
 /// # Errors
 ///
 /// The reason the header is refused.
 pub fn check_header(raw: &[u8; HEADER_LEN], content_len: u32) -> Result<PackageInfo, Reason> {
     let (h, trust) = ota::classify_header(raw, content_len).map_err(reason_of)?;
-    let info = info_of(&h, trust);
-    with(|m| m.checked(info.clone()));
+    Ok(info_of(&h, trust))
+}
+
+// --- The update URL's fetch (`crate::handheld::fetch`) ------------------------------------------
+
+/// Starts a fetch from the update URL (see `Machine::url_start`): the header an earlier check
+/// found, if any.
+///
+/// # Errors
+///
+/// [`Reason::Busy`].
+pub(crate) fn url_start() -> Result<Option<PackageInfo>, Reason> {
+    with(Machine::url_start)
+}
+
+/// Whether the URL fetch is still wanted (not cancelled).
+pub(crate) fn url_running() -> bool {
+    with(|m| m.url_running())
+}
+
+/// Checks the header the URL check read (see [`check_header`]) and shows it as checked, or
+/// why it is refused.
+///
+/// # Errors
+///
+/// The reason: the header's, [`Reason::Signature`] (the URL would not install it), or
+/// [`Reason::Cancelled`].
+pub(crate) fn url_checked(raw: &[u8; HEADER_LEN], content_len: u32) -> Result<PackageInfo, Reason> {
+    let info = check_header(raw, content_len)?;
+    with(|m| m.url_checked(info.clone()))?;
     Ok(info)
+}
+
+/// Ends a URL fetch that failed before its session started.
+pub(crate) fn url_failed(reason: Reason, http_status: Option<u16>) {
+    with(|m| m.url_failed(reason, http_status));
+}
+
+/// Records that the URL fetch goes over TLS (no server verification).
+pub(crate) fn set_url_tls() {
+    with(Machine::set_url_tls);
+}
+
+/// The server's status of the failure shown, and whether the last URL fetch used TLS.
+pub fn url_facts() -> (Option<u16>, bool) {
+    with(|m| (m.http_status(), m.url_tls()))
 }
 
 /// Starts a session from `src` for the package whose header is `raw`, `content_len` bytes in
@@ -203,6 +247,7 @@ pub fn begin(src: Source, raw: &[u8; HEADER_LEN], content_len: u32) -> Result<Up
         pacer: FlashPacer::new(),
         _hold: matches!(src, Source::Web { .. }).then(|| wifi::hold(Hold::Upload)),
         fail: Reason::Network,
+        hash_fail: Reason::Hash,
     })
 }
 
@@ -217,6 +262,8 @@ pub struct Upload {
     pacer: FlashPacer,
     _hold: Option<HoldGuard>,
     fail: Reason,
+    /// The reason a read-back whose hash differs ends with.
+    hash_fail: Reason,
 }
 
 impl core::fmt::Debug for Upload {
@@ -310,10 +357,18 @@ impl Upload {
         r.map(|_| ()).map_err(|r| self.fail(r))
     }
 
-    /// Records a resumed download (the URL fetcher).
-    pub fn resumed(&self) {
+    /// Records a resumed download (the URL fetcher): from now on a read-back whose hash
+    /// differs means the file changed on the server between the parts.
+    pub fn resumed(&mut self) {
         let id = self.id;
         with(|m| m.resumed(id));
+        self.hash_fail = Reason::Changed;
+    }
+
+    /// Shows that the download stalled and reconnects (`true`), or no longer does.
+    pub fn set_resuming(&self, on: bool) {
+        let id = self.id;
+        with(|m| m.set_resuming(id, on));
     }
 
     /// Ends the session as failed with `reason` (the slot's first sector is erased).
@@ -344,7 +399,13 @@ impl Upload {
         self.paced();
         let (v, keys): (Verified, KeyFacts) = match r {
             Ok(ok) => ok,
-            Err(e) => return Err(self.fail(reason_of(e))),
+            Err(e) => {
+                let r = match reason_of(e) {
+                    Reason::Hash => self.hash_fail,
+                    r => r,
+                };
+                return Err(self.fail(r));
+            }
         };
         let now = now_ms();
         let staged = with(|m| {

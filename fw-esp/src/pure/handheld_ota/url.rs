@@ -89,6 +89,12 @@ pub fn parse_url(s: &str) -> Result<OtaUrl<'_>, UrlError> {
     parse_with_max(s, URL_MAX)
 }
 
+/// Parses a redirect hop's URL again (at most [`LOCATION_MAX`] bytes): the downloader keeps
+/// each hop's URL as text and parses it from there for the request.
+pub fn parse_hop(s: &str) -> Result<OtaUrl<'_>, UrlError> {
+    parse_with_max(s, LOCATION_MAX)
+}
+
 /// Whether an HTTP status is a redirect the downloader follows.
 pub const fn is_redirect(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
@@ -449,6 +455,15 @@ mod tests {
         assert_eq!(resolve("https://a.org/", &path), Err(UrlError::TooLong));
         // The user's URL keeps its smaller limit.
         assert_eq!(parse_url(&at), Err(UrlError::TooLong));
+    }
+
+    #[test]
+    fn hops_take_the_longer_limit() {
+        let head = "https://cdn.example/f?sig=";
+        let at = format!("{head}{}", "s".repeat(LOCATION_MAX - head.len()));
+        assert_eq!(parse_hop(&at).map(|u| u.host), Ok("cdn.example"));
+        assert_eq!(parse_hop(&format!("{at}s")), Err(UrlError::TooLong));
+        assert_eq!(parse_hop("https://u@h/"), Err(UrlError::UserInfo));
     }
 
     #[test]

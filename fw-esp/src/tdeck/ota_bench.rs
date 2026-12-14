@@ -6,6 +6,9 @@
 //!   echoed) and hands them to the UI task ([`queue_creds`]), which saves them with the update
 //!   page's own settings save ([`UpdateCmd::SaveSettings`] through the UI's node, so the
 //!   update flow's capability and checks apply as for a save on the screen).
+//! - `ota url` takes the update URL and its expected SHA-256 (or none) as the next two console
+//!   lines (never echoed) and hands them to the UI task ([`queue_url`]), which saves them with
+//!   the same settings save, the WiFi left as it is.
 //! - `ui key <name>` and `ui type <text>` put events into the UI's input queue ([`key`],
 //!   [`send`]), the queue the keyboard and trackball fill: every update decision is still made
 //!   on the real sheets and passes the UI's capability.
@@ -51,6 +54,16 @@ struct Creds {
 }
 
 static CREDS: Mutex<CriticalSectionRawMutex, RefCell<Option<Creds>>> =
+    Mutex::new(RefCell::new(None));
+
+/// An update URL and expected SHA-256 from the console, waiting for the UI task (the URL is
+/// wiped on drop).
+struct UrlSave {
+    url: em_ui::update::Secret<{ em_ui::update::URL_MAX }>,
+    sha: ShaChange,
+}
+
+static URL: Mutex<CriticalSectionRawMutex, RefCell<Option<UrlSave>>> =
     Mutex::new(RefCell::new(None));
 
 /// What the UI showed at its last turn.
@@ -99,6 +112,47 @@ pub fn queue_creds(ssid: &[u8], pwd: &[u8]) -> Result<(), CredsError> {
             Err(CredsError::Pwd)
         }
     })
+}
+
+/// Why the console's update URL was not queued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UrlError {
+    /// The URL is not UTF-8 or longer than the form takes.
+    Url,
+    /// The hash is not empty and not 64 hex digits.
+    Sha,
+}
+
+/// Queues the update URL and its expected SHA-256 (`sha`: 64 hex digits, or empty for none)
+/// for the UI task, which saves them as the update page's form does (its checks apply).
+///
+/// # Errors
+///
+/// [`UrlError`] when a value does not fit the form.
+pub fn queue_url(url: &[u8], sha: &[u8]) -> Result<(), UrlError> {
+    let url = core::str::from_utf8(url).map_err(|_| UrlError::Url)?;
+    if url.len() > em_ui::update::URL_MAX {
+        return Err(UrlError::Url);
+    }
+    let sha = if sha.is_empty() {
+        ShaChange::Clear
+    } else {
+        let mut h = [0u8; 32];
+        if sha.len() != 64 {
+            return Err(UrlError::Sha);
+        }
+        for (o, pair) in h.iter_mut().zip(sha.chunks(2)) {
+            let t = core::str::from_utf8(pair).map_err(|_| UrlError::Sha)?;
+            *o = u8::from_str_radix(t, 16).map_err(|_| UrlError::Sha)?;
+        }
+        ShaChange::Set(h)
+    };
+    let save = UrlSave {
+        url: em_ui::update::Secret::from_str_lossy(url),
+        sha,
+    };
+    URL.lock(|u| *u.borrow_mut() = Some(save));
+    Ok(())
 }
 
 /// Wipes queued WiFi settings where they lie, then empties the slot.
@@ -165,6 +219,28 @@ pub fn ui_turn(ui: &Ui, node: &mut dyn UiNode) {
             ssid.len()
         );
     }
+    if let Some(save) = URL.lock(|u| u.borrow_mut().take()) {
+        // The saved WiFi name goes back unchanged and the password is kept.
+        let ssid = node
+            .update_view()
+            .map(|v| v.settings.ssid.clone())
+            .unwrap_or_default();
+        let url_len = save.url.as_str().len();
+        let r = node.update_cmd(UpdateCmd::SaveSettings {
+            ssid,
+            pwd: PwdChange::Keep,
+            url: save.url,
+            expected_sha: save.sha,
+        });
+        info!(
+            "ota bench: update URL saved through the update page: {r:?} ({url_len}-byte URL, hash {})",
+            if matches!(save.sha, ShaChange::Set(_)) {
+                "set"
+            } else {
+                "cleared"
+            }
+        );
+    }
     let mut s = HString::<UI_LINE_MAX>::new();
     let _ = write!(
         s,
@@ -203,8 +279,25 @@ pub fn state_line() -> HString<STATE_MAX> {
     let (_, st) = ota::snapshot();
     let _ = match &st {
         State::Idle => write!(s, "Idle"),
-        State::Checked(i) => write!(s, "Checked(v={} {})", i.version, i.trust.as_str()),
-        State::Receiving { got, total, .. } => write!(s, "Receiving({got}/{total})"),
+        State::Checking => write!(s, "Checking"),
+        State::Checked(i) => write!(
+            s,
+            "Checked(v={} {} newer={:?} len={})",
+            i.version,
+            i.trust.as_str(),
+            i.newer,
+            i.image_len
+        ),
+        State::Receiving {
+            got,
+            total,
+            resumes,
+            resuming,
+            ..
+        } => write!(
+            s,
+            "Receiving({got}/{total} resumes={resumes} resuming={resuming})"
+        ),
         State::Verifying => write!(s, "Verifying"),
         State::AwaitDecision {
             info, keys, source, ..
@@ -225,7 +318,10 @@ pub fn state_line() -> HString<STATE_MAX> {
             )
         }
         State::Activated { info } => write!(s, "Activated(v={})", info.version),
-        State::Failed(r) => write!(s, "Failed({})", r.as_str()),
+        State::Failed(r) => match ota::url_facts().0 {
+            Some(code) => write!(s, "Failed({} http={code})", r.as_str()),
+            None => write!(s, "Failed({})", r.as_str()),
+        },
     };
     let _ = match wifi::now() {
         wifi::WifiNow::Station { ip: [a, b, c, d] } => write!(s, " wifi=Station({a}.{b}.{c}.{d})"),
@@ -246,10 +342,12 @@ pub fn state_line() -> HString<STATE_MAX> {
     let set = ota::settings();
     let _ = write!(
         s,
-        " locked_out={} ssid_len={} pwd_saved={} | ",
+        " locked_out={} ssid_len={} pwd_saved={} url_len={} sha_saved={} | ",
         ota::web_locked_out(),
         set.ssid.len(),
-        set.password_saved
+        set.password_saved,
+        set.url.len(),
+        set.sha.is_some()
     );
     UI_LINE.lock(|l| {
         let _ = s.push_str(&l.borrow());

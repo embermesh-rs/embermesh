@@ -1,5 +1,6 @@
 //! The handheld's OTA logic that needs no hardware (feature `handheld-ota`, the T-Deck): the
-//! update URL and its redirects ([`url`]), version order ([`version`]), what a package's
+//! update URL and its redirects ([`url`]), the download's HTTP requests and response heads
+//! ([`fetch`]), version order ([`version`]), what a package's
 //! signature check means to the user ([`trust`]), the checks of a resumed download ([`resume`]),
 //! the pause between flash writes ([`pacing`]), the stored settings file ([`config_file`]), the
 //! web page's JSON replies ([`json`]), the web window's code ([`code`]), the web page's request
@@ -14,6 +15,7 @@
 pub mod code;
 pub mod config_file;
 pub mod controller;
+pub mod fetch;
 pub mod gate;
 pub mod json;
 pub mod pacing;

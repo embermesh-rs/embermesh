@@ -25,7 +25,8 @@ use crate::chip::ota::{self as chip_ota, OtaError};
 use crate::handheld::ota::{self, SettingsError};
 use crate::handheld::wifi::{WifiErr, WifiNow};
 use crate::pure::handheld_ota::controller::{DecideError, Decided, Decision, State};
-use crate::pure::handheld_ota::ui_view::{self, Controller, Ctx, Revs, SaveError, Saved};
+use crate::pure::handheld_ota::json::Reason;
+use crate::pure::handheld_ota::ui_view::{self, Controller, Ctx, Fetch, Revs, SaveError, Saved};
 
 /// How often the running image's confirmation is read again while it is on trial, ms.
 const CONFIRM_POLL_MS: u64 = 2_000;
@@ -121,11 +122,14 @@ impl UpdatePort for TdeckUpdate {
     fn view(&self) -> Option<UpdateView> {
         let (_, st) = ota::snapshot();
         let set = ota::settings();
+        let (http_status, https) = ota::url_facts();
         let ctx = Ctx {
             running: crate::FIRMWARE_VERSION,
             url: &set.url,
             expected_sha: set.sha.is_some(),
             left_s: ota::left_s(),
+            http_status,
+            https,
         };
         let mut v = UpdateView::idle(crate::FIRMWARE_VERSION);
         v.running_trust = match chip_ota::key_policy() {
@@ -206,6 +210,14 @@ impl Controller for Ctl<'_> {
 
     fn set_update_url(&mut self, url: &str, sha: Option<[u8; 32]>) -> Result<(), SaveError> {
         ota::set_update_url(self.0, url, sha).map_err(save_err)
+    }
+
+    fn fetch(&mut self, f: Fetch) -> Result<(), UpdateErr> {
+        crate::handheld::fetch::request(self.0, f).map_err(|r| match r {
+            Reason::NoUrl => UpdateErr::Invalid,
+            Reason::Busy => UpdateErr::Busy,
+            _ => UpdateErr::NotNow,
+        })
     }
 }
 

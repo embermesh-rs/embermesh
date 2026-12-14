@@ -208,7 +208,8 @@ const NET_STACK_ALIGN: usize = 16;
 const NET_PRIO: u32 = 1;
 /// The mesh (main) thread's priority once the network thread runs.
 const MESH_PRIO: usize = 3;
-/// The stack's sockets: the DHCP client, plus room for the update fetcher and the web page.
+/// The stack's sockets: the DHCP client, the DNS client, the update fetcher and the web page's
+/// two listeners, plus one spare.
 const SOCKETS: usize = 6;
 /// Longest wait for a clean leave from the access point before the driver stops.
 const LEAVE_TIMEOUT_MS: u64 = 1000;
@@ -603,6 +604,8 @@ async fn manager_task(spawner: Spawner) {
     // The web page's listeners live on this thread with the stack (they idle until the upload
     // window opens).
     crate::handheld::web::spawn(spawner, stack);
+    // The update URL's fetcher too (it idles until the UI asks for a fetch).
+    crate::handheld::fetch::spawn(spawner, stack);
     info!(
         "wifi: network thread up, internal heap {} bytes free",
         internal_free()

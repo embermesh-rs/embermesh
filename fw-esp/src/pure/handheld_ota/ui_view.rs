@@ -25,7 +25,7 @@ use core::fmt::Write as _;
 use em_ui::update::{
     Decision as UiDecision, FailReason, Label, PendingImage, PwdChange, ShaChange,
     Trust as UiTrust, URL_MAX_WITH_SHA as UI_URL_MAX_WITH_SHA, UpdateCmd, UpdateErr,
-    UpdateSettings, UpdateSource, UpdateState, UpdateView, Via,
+    UpdateSettings, UpdateSource, UpdateState, UpdateView, VersionCmp, Via,
 };
 
 use super::config_file::URL_MAX_WITH_SHA;
@@ -85,6 +85,11 @@ pub const fn fail_reason(r: Reason, expected_sha: bool) -> FailReason {
         Reason::Busy | Reason::Unconfirmed | Reason::Locked => FailReason::Busy,
         Reason::Cancelled | Reason::Declined => FailReason::Cancelled,
         Reason::Timeout => FailReason::Timeout,
+        Reason::Dns => FailReason::Dns,
+        Reason::Tls => FailReason::Tls,
+        Reason::Stalled => FailReason::Stalled,
+        Reason::ResumeRefused => FailReason::ResumeRefused,
+        Reason::Changed => FailReason::Changed,
     }
 }
 
@@ -121,6 +126,10 @@ pub struct Ctx<'a> {
     pub expected_sha: bool,
     /// Seconds left to decide on the waiting image (`State::left_s`).
     pub left_s: Option<u32>,
+    /// The server's status of the failure shown (`Machine::http_status`).
+    pub http_status: Option<u16>,
+    /// The URL fetch went over TLS, which does not verify the server (`Machine::url_tls`).
+    pub https: bool,
 }
 
 /// The waiting image as the decision sheet shows it.
@@ -135,8 +144,8 @@ pub fn pending(info: &PackageInfo, keys: &KeyFacts, src: Source, ctx: &Ctx<'_>) 
         // Equal to the flash read-back's hash: the image was staged only after they matched.
         sha256: info.sha256,
         no_key: !keys.has_key,
-        // Only the URL fetcher could download without verifying a server, and it is not here.
-        https_unverified: false,
+        // The URL fetcher's TLS checks no certificate: say so for what it downloaded.
+        https_unverified: src == Source::Url && ctx.https,
         downgrade_from: not_newer.then(|| text(ctx.running)),
         source: source(src, ctx.url),
         custom,
@@ -145,24 +154,40 @@ pub fn pending(info: &PackageInfo, keys: &KeyFacts, src: Source, ctx: &Ctx<'_>) 
     }
 }
 
-/// The controller's state as the UI's.
-///
-/// A checked header shows as idle: only the web page checks headers now, and the device's own
-/// "Install" (which needs the URL fetcher) could not act on it.
+/// How a version compares with the running one, in the UI's words.
+pub const fn version_cmp(newer: Option<Ordering>) -> VersionCmp {
+    match newer {
+        Some(Ordering::Greater) => VersionCmp::Newer,
+        Some(Ordering::Equal) => VersionCmp::Same,
+        Some(Ordering::Less) => VersionCmp::Older,
+        None => VersionCmp::Unknown,
+    }
+}
+
+/// The controller's state as the UI's. A checked header is the update URL's (the web page's
+/// check changes no state).
 pub fn state(s: &State, ctx: &Ctx<'_>) -> UpdateState {
     match s {
-        State::Idle | State::Checked(_) => UpdateState::Idle,
+        State::Idle => UpdateState::Idle,
+        State::Checking => UpdateState::Checking,
+        State::Checked(info) => UpdateState::Checked {
+            version: text(&info.version),
+            trust: trust(info.trust),
+            cmp: version_cmp(info.newer),
+            size: Some(info.image_len),
+        },
         State::Receiving {
             src,
             got,
             total,
             resumes,
+            resuming,
         } => UpdateState::Receiving {
             source: source(*src, ctx.url),
             got: *got,
             total: *total,
             resumes: *resumes,
-            resuming: false,
+            resuming: *resuming,
         },
         State::Verifying => UpdateState::Verifying,
         State::AwaitDecision {
@@ -173,7 +198,7 @@ pub fn state(s: &State, ctx: &Ctx<'_>) -> UpdateState {
         },
         State::Failed(r) => UpdateState::Failed {
             reason: fail_reason(*r, ctx.expected_sha),
-            http_status: None,
+            http_status: ctx.http_status,
         },
     }
 }
@@ -356,6 +381,21 @@ pub trait Controller {
     ///
     /// The controller's refusal.
     fn set_update_url(&mut self, url: &str, sha: Option<[u8; 32]>) -> Result<(), SaveError>;
+    /// Starts a fetch from the update URL: a check of its header, or the download.
+    ///
+    /// # Errors
+    ///
+    /// The UI's refusal ([`UpdateErr::Busy`], or [`UpdateErr::Invalid`] with no URL saved).
+    fn fetch(&mut self, f: Fetch) -> Result<(), UpdateErr>;
+}
+
+/// What a fetch from the update URL does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fetch {
+    /// Reads the package header: shows its version and whether it is newer.
+    Check,
+    /// Downloads the image the check found into the inactive slot.
+    Install,
 }
 
 const fn save_err(e: SaveError) -> UpdateErr {
@@ -377,16 +417,24 @@ fn activated_sha(c: &dyn Controller) -> Option<[u8; 32]> {
 ///
 /// # Errors
 ///
-/// The UI's refusal: [`UpdateErr::Unavailable`] for what the handheld cannot do yet (checking
-/// and downloading from the URL, the hotspot, Bluetooth uploads), [`UpdateErr::NotNow`] for a
-/// command the state does not take, and the decisions' and settings' refusals.
+/// The UI's refusal: [`UpdateErr::Unavailable`] for what the handheld cannot do yet (the
+/// hotspot, Bluetooth uploads), [`UpdateErr::NotNow`] for a command the state does not take
+/// ("Install" needs a checked newer image, "Install anyway" any checked image), and the
+/// fetches', decisions' and settings' refusals.
 pub fn run(c: &mut dyn Controller, cmd: UpdateCmd) -> Result<(), UpdateErr> {
     match cmd {
-        UpdateCmd::Check
-        | UpdateCmd::Install
-        | UpdateCmd::InstallAnyway
-        | UpdateCmd::Hotspot(_)
-        | UpdateCmd::BleWindow(_) => Err(UpdateErr::Unavailable),
+        UpdateCmd::Hotspot(_) | UpdateCmd::BleWindow(_) => Err(UpdateErr::Unavailable),
+        UpdateCmd::Check => c.fetch(Fetch::Check),
+        UpdateCmd::Install => match c.state() {
+            State::Checked(info) if info.newer == Some(Ordering::Greater) => {
+                c.fetch(Fetch::Install)
+            }
+            _ => Err(UpdateErr::NotNow),
+        },
+        UpdateCmd::InstallAnyway => match c.state() {
+            State::Checked(_) => c.fetch(Fetch::Install),
+            _ => Err(UpdateErr::NotNow),
+        },
         UpdateCmd::Cancel => {
             if c.cancel() || c.state() == State::Idle {
                 Ok(())
@@ -541,6 +589,8 @@ mod tests {
             url: "https://dl.example.org/fw/tdeck.ota",
             expected_sha: false,
             left_s,
+            http_status: None,
+            https: false,
         }
     }
 
@@ -669,7 +719,28 @@ mod tests {
         let c = ctx(None);
         let i = info(Trust::Signed, Some(Ordering::Greater));
         assert_eq!(state(&State::Idle, &c), UpdateState::Idle);
-        assert_eq!(state(&State::Checked(i.clone()), &c), UpdateState::Idle);
+        assert_eq!(state(&State::Checking, &c), UpdateState::Checking);
+        assert_eq!(
+            state(&State::Checked(i.clone()), &c),
+            UpdateState::Checked {
+                version: Version::try_from("1.19.0.4").unwrap(),
+                trust: UiTrust::Signed,
+                cmp: VersionCmp::Newer,
+                size: Some(1000),
+            }
+        );
+        for (newer, cmp) in [
+            (Some(Ordering::Equal), VersionCmp::Same),
+            (Some(Ordering::Less), VersionCmp::Older),
+            (None, VersionCmp::Unknown),
+        ] {
+            let UpdateState::Checked { cmp: got, .. } =
+                state(&State::Checked(info(Trust::Unsigned, newer)), &c)
+            else {
+                panic!()
+            };
+            assert_eq!(got, cmp);
+        }
         assert_eq!(state(&State::Verifying, &c), UpdateState::Verifying);
         let UpdateState::Receiving {
             source,
@@ -683,6 +754,7 @@ mod tests {
                 got: 4096,
                 total: 9000,
                 resumes: 2,
+                resuming: true,
             },
             &c,
         )
@@ -691,7 +763,7 @@ mod tests {
         };
         assert_eq!(
             (source.via, got, total, resumes, resuming),
-            (Via::Web, 4096, 9000, 2, false)
+            (Via::Web, 4096, 9000, 2, true)
         );
         assert_eq!(
             state(&State::Activated { info: i }, &c),
@@ -737,6 +809,7 @@ mod tests {
         log: Vec<alloc::string::String>,
         decided: Vec<(Decision, [u8; 32])>,
         set_url_err: Option<SaveError>,
+        fetch_err: Option<UpdateErr>,
     }
 
     impl Fake {
@@ -752,6 +825,7 @@ mod tests {
                 log: Vec::new(),
                 decided: Vec::new(),
                 set_url_err: None,
+                fetch_err: None,
             }
         }
     }
@@ -795,6 +869,10 @@ mod tests {
             self.log
                 .push(alloc::format!("url {} {:?}", url.len(), sha.map(|h| h[0])));
             Ok(())
+        }
+        fn fetch(&mut self, f: Fetch) -> Result<(), UpdateErr> {
+            self.log.push(alloc::format!("fetch {f:?}"));
+            self.fetch_err.map_or(Ok(()), Err)
         }
     }
 
@@ -875,14 +953,82 @@ mod tests {
     }
 
     #[test]
-    fn what_the_handheld_cannot_do_yet_is_unavailable() {
-        for cmd in [
-            UpdateCmd::Check,
-            UpdateCmd::Install,
-            UpdateCmd::InstallAnyway,
-            UpdateCmd::Hotspot(true),
-            UpdateCmd::BleWindow(true),
+    fn check_and_install_start_url_fetches() {
+        let mut c = Fake::new(State::Idle);
+        assert_eq!(run(&mut c, UpdateCmd::Check), Ok(()));
+        assert_eq!(c.log, ["fetch Check"]);
+        c.fetch_err = Some(UpdateErr::Busy);
+        assert_eq!(run(&mut c, UpdateCmd::Check), Err(UpdateErr::Busy));
+        // Install takes a checked newer image only; Install anyway any checked image.
+        let newer = info(Trust::Signed, Some(Ordering::Greater));
+        let older = info(Trust::Signed, Some(Ordering::Less));
+        let mut c = Fake::new(State::Checked(newer.clone()));
+        assert_eq!(run(&mut c, UpdateCmd::Install), Ok(()));
+        assert_eq!(run(&mut c, UpdateCmd::InstallAnyway), Ok(()));
+        assert_eq!(c.log, ["fetch Install", "fetch Install"]);
+        let mut c = Fake::new(State::Checked(older));
+        assert_eq!(run(&mut c, UpdateCmd::Install), Err(UpdateErr::NotNow));
+        assert_eq!(run(&mut c, UpdateCmd::InstallAnyway), Ok(()));
+        let mut c = Fake::new(State::Checked(info(Trust::Unsigned, None)));
+        assert_eq!(run(&mut c, UpdateCmd::Install), Err(UpdateErr::NotNow));
+        for st in [
+            State::Idle,
+            State::Checking,
+            State::Failed(Reason::Dns),
+            State::Verifying,
         ] {
+            let mut c = Fake::new(st);
+            assert_eq!(run(&mut c, UpdateCmd::Install), Err(UpdateErr::NotNow));
+            assert_eq!(
+                run(&mut c, UpdateCmd::InstallAnyway),
+                Err(UpdateErr::NotNow)
+            );
+            assert!(c.log.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_url_failure_shows_its_words_and_status() {
+        let mut c = ctx(None);
+        c.http_status = Some(404);
+        for (r, want, status) in [
+            (Reason::Http, FailReason::Http, Some(404)),
+            (Reason::Dns, FailReason::Dns, Some(404)),
+            (Reason::Tls, FailReason::Tls, Some(404)),
+            (Reason::Stalled, FailReason::Stalled, Some(404)),
+            (Reason::ResumeRefused, FailReason::ResumeRefused, Some(404)),
+            (Reason::Changed, FailReason::Changed, Some(404)),
+            (Reason::NoWifi, FailReason::NoWifi, Some(404)),
+        ] {
+            assert_eq!(
+                state(&State::Failed(r), &c),
+                UpdateState::Failed {
+                    reason: want,
+                    http_status: status
+                },
+                "{r:?}"
+            );
+        }
+        assert_eq!(
+            FailReason::Http.text_with(c.http_status).as_str(),
+            "Server answered 404. Check the URL."
+        );
+    }
+
+    #[test]
+    fn only_a_url_image_over_tls_is_marked_unverified() {
+        let i = info(Trust::Unsigned, None);
+        let mut c = ctx(None);
+        c.https = true;
+        assert!(img(state(&waiting(i.clone(), OURS, Source::Url), &c)).https_unverified);
+        assert!(!img(state(&waiting(i.clone(), OURS, WEB), &c)).https_unverified);
+        c.https = false;
+        assert!(!img(state(&waiting(i, OURS, Source::Url), &c)).https_unverified);
+    }
+
+    #[test]
+    fn what_the_handheld_cannot_do_yet_is_unavailable() {
+        for cmd in [UpdateCmd::Hotspot(true), UpdateCmd::BleWindow(true)] {
             let mut c = Fake::new(State::Idle);
             assert_eq!(run(&mut c, cmd), Err(UpdateErr::Unavailable));
             assert!(c.log.is_empty() && c.decided.is_empty());

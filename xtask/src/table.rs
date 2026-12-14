@@ -660,7 +660,11 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 868;
 /// made the WiFi station, the web upload listener and its gzipped page reachable for the first
 /// time, while dropping the old hotspot (`ota-ap`): measured 1855.5 KiB (1,900,064 bytes);
 /// 1920 KiB keeps 64 KiB for the URL fetcher and TLS still to come.
-const ESP_TDECK_TARGET: u32 = 1920;
+/// Raised from 1920 to 2096 KiB for the self-update from a URL over `http` and `https`: the
+/// fetcher with DNS (1893.25 KiB, 1,938,688 bytes, with `http` alone), and MbedTLS for `https`
+/// (133.6 KiB more: the TLS client, ECC, RSA, X.509 parsing, the C SHA and AES code): measured
+/// 2026.8 KiB (2,075,456 bytes); 2096 KiB is that plus 64 KiB, rounded up to the next 8 KiB.
+const ESP_TDECK_TARGET: u32 = 2096;
 
 use Board::{
     HeltecT1, HeltecT096, LilygoTdeck, Rak3112, Rak3401, Rak4631, Techo, Xiao, Xiao54,

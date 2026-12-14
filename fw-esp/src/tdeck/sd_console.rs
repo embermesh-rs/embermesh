@@ -29,6 +29,7 @@
 //! | line | does |
 //! |---|---|
 //! | `wifi creds` | the next two lines are the WiFi name and password (never echoed), saved as the update page's form saves them; an empty name line, or [`CREDS_TIMEOUT_S`] without a line, cancels the entry |
+//! | `ota url` | the next two lines are the update URL and its expected SHA-256 (64 hex digits, or an empty line for none; never echoed), saved as the form saves them; an empty URL line clears the URL |
 //! | `ui key <name>` | one event into the UI's input queue: `enter`, `esc`, `bksp`, `space`, `wake`, `up`, `down`, `left`, `right`, `click` |
 //! | `ui type <text>` | one key per character of `<text>` |
 //! | `ui state` | the update state, the WiFi, the booted slot and the UI's sheet; BENCH ONLY: the web window's address WITH its code |
@@ -81,6 +82,11 @@ enum Creds {
     /// The next line is the password; the name came (`None`: longer than a WiFi name). The
     /// name is wiped when the entry ends.
     Pwd(Option<zeroize::Zeroizing<heapless::Vec<u8, { em_ui::update::SSID_MAX }>>>),
+    /// `ota url`: the next line is the update URL.
+    Url,
+    /// `ota url`: the next line is the expected SHA-256 (empty: none); the URL came (wiped
+    /// when the entry ends).
+    UrlSha(zeroize::Zeroizing<heapless::Vec<u8, LINE_MAX>>),
 }
 
 impl core::fmt::Debug for SdConsole {
@@ -155,6 +161,13 @@ impl SdConsole {
         #[cfg(feature = "ota-bench")]
         if let Some(n) = line.strip_prefix(b"bench wrong ") {
             self.bench_wrong(n);
+            return;
+        }
+        #[cfg(feature = "ota-bench")]
+        if line.as_slice() == b"ota url" {
+            self.creds = Creds::Url;
+            self.creds_at = embassy_time::Instant::now();
+            self.reply(b"OK send the URL, then the SHA-256 (or an empty line), one line each");
             return;
         }
         if let Some(cmd) = line.strip_prefix(b"sd ") {
@@ -328,6 +341,25 @@ impl SdConsole {
                 self.creds_at = embassy_time::Instant::now();
                 self.reply(b"OK name taken; now the password");
             }
+            Creds::Url => {
+                self.creds = Creds::UrlSha(zeroize::Zeroizing::new(heapless::Vec::new()));
+                if let Creds::UrlSha(url) = &mut self.creds {
+                    // A line is at most LINE_MAX bytes: it fits.
+                    let _ = url.extend_from_slice(line);
+                }
+                self.creds_at = embassy_time::Instant::now();
+                self.reply(b"OK URL taken; now the SHA-256 or an empty line");
+            }
+            Creds::UrlSha(url) => {
+                let r = super::ota_bench::queue_url(url, line);
+                self.end_creds();
+                let mut t = heapless::String::<80>::new();
+                let _ = match r {
+                    Ok(()) => write!(t, "OK queued for the update page's save (see the log)"),
+                    Err(e) => write!(t, "ERR {e:?}"),
+                };
+                self.reply(t.as_bytes());
+            }
             Creds::Pwd(ssid) => {
                 let r = match ssid.as_deref() {
                     Some(ssid) => super::ota_bench::queue_creds(ssid, line),
@@ -348,8 +380,10 @@ impl SdConsole {
     /// Ends a `wifi creds` entry: the name is wiped in place, then dropped.
     fn end_creds(&mut self) {
         use zeroize::Zeroize as _;
-        if let Creds::Pwd(Some(ssid)) = &mut self.creds {
-            ssid.zeroize();
+        match &mut self.creds {
+            Creds::Pwd(Some(ssid)) => ssid.zeroize(),
+            Creds::UrlSha(url) => url.zeroize(),
+            _ => {}
         }
         self.creds = Creds::Idle;
     }
@@ -365,7 +399,7 @@ impl SdConsole {
         }
         self.end_creds();
         self.line.zeroize();
-        self.reply(b"ERR wifi creds: timed out; send `wifi creds` again");
+        self.reply(b"ERR entry timed out; send `wifi creds` or `ota url` again");
     }
 
     /// `bench wrong <n>` (see the module docs).

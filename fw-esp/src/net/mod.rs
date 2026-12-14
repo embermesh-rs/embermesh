@@ -46,7 +46,8 @@ pub mod sntp;
 pub mod softap;
 #[cfg(feature = "companion-wifi")]
 pub mod tcp_companion;
-#[cfg(feature = "wifi-station")]
+// The handheld's update URL fetcher uses the same TLS session code (`handheld::fetch`).
+#[cfg(any(feature = "wifi-station", feature = "handheld-ota"))]
 pub mod tls;
 #[cfg(any(
     feature = "wifi-station",

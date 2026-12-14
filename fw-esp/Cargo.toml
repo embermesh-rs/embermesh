@@ -406,14 +406,19 @@ tdeck-ui = [
 # with the companion's `wifi.ssid` and `wifi.pwd`; and the upload page's HTTP code (`ota`). No
 # OTA hotspot (`ota-ap`) and no `start ota`: an update is installed only by a decision on the
 # device (`handheld::ota`), so the companion's `start ota` answers that this build has no OTA.
-# The station needs the DHCP client; DNS and TLS (MbedTLS) come with the URL fetcher that uses
-# them, not before. `heapless/zeroize` wipes the hotspot key the manager reports.
+# The station needs the DHCP client, and the update URL's fetcher (`handheld::fetch`) DNS and
+# TLS: the observer's MbedTLS profile (`tls-min`, through `net::tls`), with no certificate check
+# and no hardware accelerator hooks. `heapless/zeroize` wipes the hotspot key the manager
+# reports.
 handheld-ota = [
     "tdeck-ui",
     "ota",
     "esp-radio/coex",
     "dep:esp-radio-rtos-driver",
     "embassy-net/dhcpv4",
+    "embassy-net/dns",
+    "dep:mbedtls-rs",
+    "tls-min",
     "heapless/zeroize",
 ]
 # Bench only, never in an image for use (the debug-only `lilygo_tdeck_ui_stress` bin, built by

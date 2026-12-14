@@ -397,9 +397,15 @@ pub const fn upload_failure(r: Reason) -> (u16, &'static str) {
         Reason::Cancelled => (403, "Uploads are off"),
         Reason::Flash => (500, "Could not write to the device"),
         Reason::Hash => (400, "The image is damaged (checksum mismatch)"),
-        Reason::Network | Reason::Http | Reason::NoUrl | Reason::NoWifi => {
-            (400, "The upload did not complete")
-        }
+        Reason::Network
+        | Reason::Http
+        | Reason::NoUrl
+        | Reason::NoWifi
+        | Reason::Dns
+        | Reason::Tls
+        | Reason::Stalled
+        | Reason::ResumeRefused
+        | Reason::Changed => (400, "The upload did not complete"),
         Reason::Timeout | Reason::Declined => (409, "The update was discarded"),
         Reason::NotPackage | Reason::Board | Reason::Role | Reason::Signature | Reason::Header => {
             (400, "Not a valid package for this device")

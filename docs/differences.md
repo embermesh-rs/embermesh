@@ -472,7 +472,15 @@ from it:
   had WiFi: there is no reboot into the OTA hotspot. The WiFi name and password typed in the
   app's settings are saved as ZephCore's `wifi.ssid` and `wifi.pwd` in `prefs.json` (a
   password of at most 63 bytes, the size the file keeps); the update URL and its expected
-  SHA-256 go to `/handheld_ota`, a file of this image only.
+  SHA-256 go to `/handheld_ota`, a file of this image only. Check for update fetches the
+  package the saved URL points at (`http` or `https`, up to five redirects), reads its header
+  and shows its version; Install downloads it into the same install path as an upload, with
+  the same decision on the device. A download that stalls resumes up to three times, only when
+  the server gave a strong `ETag` and answers the resume with exactly the missing bytes.
+  Responses with chunked or compressed bodies are refused. Over `https` the server's
+  certificate is not checked: a signed image is protected by its signature, an unsigned one is
+  installed only when the saved expected SHA-256 matches, and the decision sheet says the
+  server was not verified. The URL is never logged.
 
 ### The microSD card
 

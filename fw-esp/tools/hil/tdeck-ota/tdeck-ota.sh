@@ -9,7 +9,10 @@
 #                                                     foreign (key B), unsigned-bench
 #   tdeck-ota.sh flash-bench <MAC>                    flash the ota-bench image `prep` built
 #   tdeck-ota.sh run <MAC> <run-dir> <pkg-dir> <scenario>...   see tdeck_ota.py (creds a b c d
-#                                                     e m s f g h qr reflash); ends with `leaks`
+#                                                     e m s f g h qr url-http url-https
+#                                                     url-signed-http url-signed-https url-dns
+#                                                     url-github reflash); ends with `leaks`
+#                                                     (the helper checks the update URL itself)
 #   tdeck-ota.sh page                                 the upload page's old-tab behaviour, in
 #                                                     node with a stand-in device (no board)
 #   tdeck-ota.sh leaks <file>...                      grep files for the WiFi SSID and PSK
