@@ -432,6 +432,19 @@ is `cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-d
 --features nrf54l15,uart-companion,debug-awake -- -D warnings` (and once more with `,rtt` added, and with `lr2021` added for the LR2021 carrier; more feature sets:
 [`fw-nrf/README.md`](../fw-nrf/README.md)).
 
+### Screen simulator
+
+The T1 / T096 (160x80 colour TFT) and T-Echo (200x200 e-paper) screens can be rendered to PNG on a
+Linux host with the firmware's own drawing code, for the website and for review. Each screen is
+written at 1x and at 4x (`@4x`):
+
+```sh
+cargo run --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu \
+  --example render_screens -- <out-dir>                    # t1-*.png
+cargo run --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu \
+  --features epd --example render_screens -- <out-dir>     # techo-*.png
+```
+
 ## Patched crates
 
 Several dependencies are vendored with small patches (littlefs2, embassy-nrf, nrf-mpsl, nrf-sdc,
