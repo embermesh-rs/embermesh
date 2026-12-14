@@ -483,7 +483,14 @@ mod hw {
                 }
             };
             if let Err(e) = joined {
-                warn!("wifi: join failed: {e:?}");
+                // The reason and the signal only: the driver's failure info carries the SSID,
+                // which never goes in a log (as on a drop, below).
+                match e {
+                    esp_radio::wifi::ConnectionError::Failed(info) => {
+                        warn!("wifi: join failed ({:?}, rssi {})", info.reason, info.rssi)
+                    }
+                    e => warn!("wifi: join failed: {e:?}"),
+                }
                 pause(creds, Pause::Failed, wgen).await;
                 continue;
             }
