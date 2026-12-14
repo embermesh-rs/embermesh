@@ -676,14 +676,16 @@ so an image for another board must never run on it (the name check above refuses
 
 **T-Deck or RAK3112?** The two boards have the same flash size and partition table, so the table
 check cannot tell their nodes apart. The T-Deck images name the board in their app descriptor
-(project name `lilygo-tdeck`). On a node of either board that runs an EmberMesh image, xtask reads
-the descriptor of the app the bootloader starts (the slot `otadata` selects, or `ota_0` when
-`otadata` is blank); an image in the other slot does not count.
+(project name `embermesh-tdeck-companion`; T-Deck images built before the descriptor carried the
+firmware version say `lilygo-tdeck`, and xtask takes either as a T-Deck). On a node of either
+board that runs an EmberMesh image, xtask reads the descriptor of the app the bootloader starts
+(the slot `otadata` selects, or `ota_0` when `otadata` is blank); an image in the other slot does
+not count.
 
-- `flash`: an image for another board onto a node whose app says `lilygo-tdeck` is refused, with
+- `flash`: an image for another board onto a node whose app names the T-Deck is refused, with
   or without `--backup`. A T-Deck image onto a node of ours whose app is not marked needs
   `--backup`, a current backup of that node, as for a foreign image.
-- `backup` (and the safety backup `restore` takes): a node whose app says `lilygo-tdeck` is read
+- `backup` (and the safety backup `restore` takes): a node whose app names the T-Deck is read
   only as `lilygo-tdeck`. An unmarked node of ours is read as `lilygo-tdeck` only if its app
   carries the T-Deck's name (`LilyGo T-Deck`, in every T-Deck image), else it is a RAK3112. A node
   with a foreign image is read as the board you name.

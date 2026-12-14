@@ -719,10 +719,13 @@ fn otadata_window(l: &Layout, text: &str) -> Result<Option<(u32, u32)>> {
     Ok(found)
 }
 
-/// The project name the T-Deck images carry in their app descriptor (`fw-esp`'s `__firmware!`).
-/// The RAK3112 has the same partition table, so the table check cannot tell the two boards apart;
-/// this name can.
-pub const TDECK_PROJECT: &str = "lilygo-tdeck";
+/// The project name the T-Deck images carry in their app descriptor (`fw-esp`'s
+/// `TDECK_PROJECT_NAME`). The RAK3112 has the same partition table, so the table check cannot
+/// tell the two boards apart; this name can.
+pub const TDECK_PROJECT: &str = "embermesh-tdeck-companion";
+/// The project name of the T-Deck images built before the descriptor carried the firmware
+/// version: a node flashed with one of those still counts as a T-Deck.
+pub const TDECK_PROJECT_LEGACY: &str = "lilygo-tdeck";
 /// The ESP-IDF app descriptor's magic word.
 const APP_DESC_MAGIC: u32 = 0xABCD_5432;
 /// Where the app descriptor sits in an app image: after the 24-byte image header and the first
@@ -739,7 +742,8 @@ const APP_HEAD_LEN: u32 = (PROJECT_AT + 32) as u32;
 pub enum SlotApp {
     /// No app descriptor (an empty or erased slot, or no ESP-IDF image).
     None,
-    /// An app whose project name is not [`TDECK_PROJECT`] (every other EmberMesh image).
+    /// An app whose project name is neither [`TDECK_PROJECT`] nor [`TDECK_PROJECT_LEGACY`]
+    /// (every other EmberMesh image).
     Other,
     /// A T-Deck image.
     Tdeck,
@@ -757,7 +761,10 @@ pub fn slot_app(head: &[u8]) -> SlotApp {
         return SlotApp::None;
     };
     let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
-    if &name[..end] == TDECK_PROJECT.as_bytes() {
+    if [TDECK_PROJECT, TDECK_PROJECT_LEGACY]
+        .iter()
+        .any(|t| &name[..end] == t.as_bytes())
+    {
         SlotApp::Tdeck
     } else {
         SlotApp::Other
@@ -922,8 +929,8 @@ pub fn check_label(l: &Layout, full: &[u8], mac: &[u8; 6]) -> Result<()> {
         .any(|w| w == TDECK_NAME_IN_IMAGE);
     match (l.board == Board::LilygoTdeck, app) {
         (false, SlotApp::Tdeck) => Err(Error::from(format!(
-            "the node {} runs a LilyGo T-Deck image (app descriptor `{TDECK_PROJECT}`): read it \
-             as `lilygo-tdeck`, not {}. Nothing was kept",
+            "the node {} runs a LilyGo T-Deck image (app descriptor `{TDECK_PROJECT}` or \
+             `{TDECK_PROJECT_LEGACY}`): read it as `lilygo-tdeck`, not {}. Nothing was kept",
             mac_colon(mac),
             l.board
         ))),
@@ -958,9 +965,10 @@ pub fn board_gate(board: Board, node: SlotApp, mac: &[u8; 6]) -> Result<BoardGat
     let node_tdeck = node == SlotApp::Tdeck;
     match (board == Board::LilygoTdeck, node_tdeck) {
         (false, true) => Err(Error::from(format!(
-            "the node {} runs a LilyGo T-Deck image (app descriptor `{TDECK_PROJECT}`): an image \
-             for {board} has another pin map and would drive the T-Deck's bus wrongly. Nothing \
-             was touched. Flash it with `cargo xtask flash lilygo-tdeck ...`",
+            "the node {} runs a LilyGo T-Deck image (app descriptor `{TDECK_PROJECT}` or \
+             `{TDECK_PROJECT_LEGACY}`): an image for {board} has another pin map and would drive \
+             the T-Deck's bus wrongly. Nothing was touched. Flash it with `cargo xtask flash \
+             lilygo-tdeck ...`",
             mac_colon(mac)
         ))),
         (true, false) => Ok(BoardGate::NeedsBackup),
@@ -2653,9 +2661,24 @@ mod tests {
     #[test]
     fn slot_descriptors_are_read_by_magic_and_project_name() {
         assert_eq!(slot_app(&app_head(TDECK_PROJECT)), SlotApp::Tdeck);
+        assert_eq!(slot_app(&app_head(TDECK_PROJECT_LEGACY)), SlotApp::Tdeck);
         assert_eq!(slot_app(&app_head("fw-esp")), SlotApp::Other);
+        // The other EmberMesh images (a RAK3112 runs one of these) are not a T-Deck's.
+        for other in [
+            "embermesh-companion",
+            "embermesh-repeater",
+            "embermesh-bridge-espnow",
+            "embermesh-bringup",
+        ] {
+            assert_eq!(slot_app(&app_head(other)), SlotApp::Other, "{other}");
+        }
         // A longer name that starts with the T-Deck's is another app.
         assert_eq!(slot_app(&app_head("lilygo-tdeck2")), SlotApp::Other);
+        assert_eq!(
+            slot_app(&app_head("embermesh-tdeck-companion2")),
+            SlotApp::Other
+        );
+        assert_eq!(slot_app(&app_head("embermesh-tdeck")), SlotApp::Other);
         assert_eq!(slot_app(&[0xFF; APP_HEAD_LEN as usize]), SlotApp::None);
         let mut h = app_head(TDECK_PROJECT);
         h[APP_DESC_AT] ^= 1;
@@ -2884,6 +2907,68 @@ mod tests {
             f.run(&FlashOpts::default()).unwrap();
             assert_eq!(f.rig.sim.calls().last(), Some(&Call::Reset));
         }
+    }
+
+    #[test]
+    fn the_legacy_and_the_current_tdeck_names_both_mark_a_tdeck() {
+        for (i, name) in [TDECK_PROJECT, TDECK_PROJECT_LEGACY]
+            .into_iter()
+            .enumerate()
+        {
+            // A T-Deck image onto a T-Deck running either name: no backup needed.
+            let f = rig16(
+                &format!("both-tdk-{i}"),
+                &LILYGO_TDECK,
+                "lilygo_tdeck_companion.elf",
+                Some(name),
+                None,
+            );
+            f.run(&FlashOpts::default()).unwrap();
+            assert_eq!(f.rig.sim.calls().last(), Some(&Call::Reset), "{name}");
+            // It backs up as a T-Deck.
+            let f = rig16(
+                &format!("both-tdk-b{i}"),
+                &LILYGO_TDECK,
+                "lilygo_tdeck_companion.elf",
+                Some(name),
+                None,
+            );
+            f.rig.backup("b").unwrap();
+            // A RAK3112 image onto it is refused, and it cannot be backed up as a RAK3112.
+            let f = rig16(
+                &format!("both-rak-{i}"),
+                &RAK3112,
+                "rak3112_repeater.elf",
+                Some(name),
+                None,
+            );
+            let e = err(f.run(&FlashOpts::default()));
+            assert!(e.contains("LilyGo T-Deck image"), "{name}: {e}");
+            f.rig.no_writes();
+            assert!(err(f.rig.backup("b")).contains("read it"), "{name}");
+        }
+        // A RAK3112 running a current EmberMesh image (`embermesh-<role>`) is not a T-Deck: a
+        // T-Deck image onto it needs its backup, and it cannot be backed up as a T-Deck ...
+        let f = rig16(
+            "both-new-rak",
+            &LILYGO_TDECK,
+            "lilygo_tdeck_companion.elf",
+            Some("embermesh-repeater"),
+            None,
+        );
+        assert!(err(f.run(&FlashOpts::default())).contains("not marked"));
+        f.rig.no_writes();
+        assert!(err(f.rig.backup("b")).contains("not a T-Deck"));
+        // ... but a RAK3112 image flashes onto it as before.
+        let r = rig16(
+            "both-new-rak2",
+            &RAK3112,
+            "rak3112_repeater.elf",
+            Some("embermesh-companion"),
+            None,
+        );
+        r.run(&FlashOpts::default()).unwrap();
+        assert_eq!(r.rig.sim.calls().last(), Some(&Call::Reset));
     }
 
     #[test]

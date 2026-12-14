@@ -174,8 +174,9 @@ pub use embermesh::roles::repeater::RepeaterRole;
 pub use embermesh::roles::room::RoomServerRole;
 pub use embermesh::roles::sensor::SensorRole;
 
-/// The board the `tdeck-ui` images are for: their app descriptor names it, so only a T-Deck
-/// binary may be built with the feature (checked in [`firmware!`]).
+/// The board the `tdeck-ui` images are for: their app descriptor names it
+/// ([`TDECK_PROJECT_NAME`]), so only a T-Deck binary may be built with the feature (checked in
+/// [`firmware!`]).
 #[cfg(feature = "tdeck-ui")]
 #[doc(hidden)]
 pub const TDECK_BOARD_NAME: &str = embermesh::ota_image::BOARD_LILYGO_TDECK;
@@ -402,6 +403,67 @@ pub fn companion_link() -> CompanionLinkT {
 }
 /// The hardware entropy source in its cell.
 pub(crate) static RNG: RngCell<EspEntropy> = RngCell::new();
+
+/// The app descriptor's project name of the T-Deck images (feature `tdeck-ui`, the companion
+/// only). It names the board, because the RAK3112 has the same partition table: `cargo xtask`
+/// reads it from a node to tell the two apart (`TDECK_PROJECT` in xtask, which also accepts the
+/// older `lilygo-tdeck`).
+pub const TDECK_PROJECT_NAME: &str = "embermesh-tdeck-companion";
+
+/// The app descriptor's project name for the role this image is built as: `embermesh-<role>`,
+/// with the role as `cargo xtask` names it (the descriptor field holds 31 bytes, so the two
+/// bridge images are `embermesh-bridge-rs232` and `embermesh-bridge-espnow`). The uplink and
+/// bridge images share a binary with the plain role: their features tell them apart. The T-Deck
+/// images (feature `tdeck-ui`, companion only) are [`TDECK_PROJECT_NAME`].
+pub const fn project_name(kind: RoleKind) -> &'static str {
+    match kind {
+        RoleKind::Companion if cfg!(feature = "tdeck-ui") => TDECK_PROJECT_NAME,
+        RoleKind::Companion => "embermesh-companion",
+        RoleKind::Repeater if cfg!(feature = "espnow-bridge") => "embermesh-bridge-espnow",
+        RoleKind::Repeater if cfg!(feature = "rs232-bridge") => "embermesh-bridge-rs232",
+        RoleKind::Repeater if cfg!(feature = "wifi-station") => "embermesh-repeater-uplink",
+        RoleKind::Repeater => "embermesh-repeater",
+        RoleKind::RoomServer if cfg!(feature = "wifi-station") => "embermesh-room-server-uplink",
+        RoleKind::RoomServer => "embermesh-room-server",
+        RoleKind::Sensor => "embermesh-sensor",
+        RoleKind::KissModem => "embermesh-kiss",
+        RoleKind::Observer => "embermesh-observer",
+    }
+}
+
+/// Emits the ESP-IDF app descriptor (`esp_app_desc_t`) of an EmberMesh image: the firmware
+/// version from `embermesh::version` (what `ver` reports, without the `v`), `$name` as the
+/// project name, and the build date and time from `SOURCE_DATE_EPOCH` (else the build time), so a
+/// flasher, `esptool image_info` or an OTA tool can tell what an image is. Fails the build when
+/// a string does not fit its field (version and project name 31 bytes, date and time 15).
+#[macro_export]
+macro_rules! app_desc {
+    ($name:expr) => {
+        const _: () = {
+            assert!(
+                $crate::APP_DESC_VERSION.len() < 32,
+                "app descriptor version is too long"
+            );
+            assert!($name.len() < 32, "app descriptor project name is too long");
+            assert!(!$name.is_empty(), "app descriptor project name is empty");
+        };
+        $crate::reexport::esp_bootloader_esp_idf::esp_app_desc!(
+            $crate::APP_DESC_VERSION,
+            $name,
+            env!("EM_BUILD_ISO_TIME"),
+            env!("EM_BUILD_ISO_DATE"),
+            $crate::reexport::esp_bootloader_esp_idf::ESP_IDF_COMPATIBLE_VERSION,
+            $crate::reexport::esp_bootloader_esp_idf::MMU_PAGE_SIZE,
+            0,
+            u16::MAX,
+            $crate::reexport::esp_bootloader_esp_idf::SECURE_VERSION
+        );
+    };
+}
+
+/// The app descriptor's `version`: the firmware version, `1.19.0.1`.
+#[doc(hidden)]
+pub const APP_DESC_VERSION: &str = embermesh::version::VERSION;
 
 /// Re-exports the generated `main` of [`firmware!`] needs.
 #[doc(hidden)]
@@ -1782,33 +1844,22 @@ macro_rules! firmware {
 #[macro_export]
 macro_rules! __firmware {
     ($board:ty, $role:ty, $blank:expr, $kind:expr, $link:expr, $extra_heap:block) => {
-        #[cfg(not(feature = "tdeck-ui"))]
-        $crate::reexport::esp_bootloader_esp_idf::esp_app_desc!();
-        // The T-Deck images name the board in the app descriptor's project name: the RAK3112 has
-        // the same partition table, so `cargo xtask flash` tells the two apart by it
-        // (`TDECK_PROJECT` in xtask). Every other field is the default's.
-        // The marker follows the feature, so the feature builds the T-Deck alone: another board's
-        // binary built with it fails here instead of carrying the T-Deck's name.
+        // The T-Deck images name the board in the app descriptor's project name
+        // ([`TDECK_PROJECT_NAME`], from [`project_name`]): the RAK3112 has the same partition
+        // table, so `cargo xtask flash` tells the two apart by it (`TDECK_PROJECT` in xtask).
+        // The name follows the feature, so the feature builds the T-Deck companion alone: another
+        // board's binary, or another role, built with it fails here instead of carrying the
+        // T-Deck's name.
         #[cfg(feature = "tdeck-ui")]
         const _: () = assert!(
             $crate::same_str(
                 <$board as $crate::board::BoardDef>::SPEC.board_name,
                 $crate::TDECK_BOARD_NAME
-            ),
-            "feature `tdeck-ui` builds only the LilyGo T-Deck: its app descriptor names that board"
+            ) && matches!($kind, $crate::RoleKind::Companion),
+            "feature `tdeck-ui` builds only the LilyGo T-Deck companion: its app descriptor names \
+             that board"
         );
-        #[cfg(feature = "tdeck-ui")]
-        $crate::reexport::esp_bootloader_esp_idf::esp_app_desc!(
-            env!("CARGO_PKG_VERSION"),
-            "lilygo-tdeck",
-            $crate::reexport::esp_bootloader_esp_idf::BUILD_TIME,
-            $crate::reexport::esp_bootloader_esp_idf::BUILD_DATE,
-            $crate::reexport::esp_bootloader_esp_idf::ESP_IDF_COMPATIBLE_VERSION,
-            $crate::reexport::esp_bootloader_esp_idf::MMU_PAGE_SIZE,
-            0,
-            u16::MAX,
-            $crate::reexport::esp_bootloader_esp_idf::SECURE_VERSION
-        );
+        $crate::app_desc!($crate::project_name($kind));
 
         // coex-spike, companion-wifi and tdeck-ui: the role is built on the heap (the PSRAM)
         // instead, see below.

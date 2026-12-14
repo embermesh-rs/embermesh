@@ -351,6 +351,28 @@ another key. The key file must be outside any git work tree and not readable by 
 Release signing runs in CI, with the key on standard input: see
 [ota.md](ota.md#signing-releases).
 
+### The ESP32-S3 app descriptor
+
+Every ESP32-S3 image carries an ESP-IDF app descriptor (`esp_app_desc_t`) at the start of its
+app image, so a flasher, `esptool image-info` and OTA tools can tell what a file or a board runs:
+
+| Field | Value |
+|-------|-------|
+| `version` | The firmware version, as `ver` reports it without the `v`: `1.19.0.1`. A pre-release (`-rc.<n>` tag) carries the same version. |
+| `project_name` | `embermesh-<role>`, the role as in `cargo xtask list`: `embermesh-companion`, `-repeater`, `-room-server`, `-sensor`, `-kiss`, `-observer`, `-repeater-uplink`, `-room-server-uplink`. The two bridge images are `embermesh-bridge-rs232` and `embermesh-bridge-espnow` (the field holds 31 bytes). The dev bins are `embermesh-bringup`, `-radio-test`, `-ota-test`, `-chiptest` and `-net-spike`. The LilyGo T-Deck images (`lilygo_tdeck_companion` and the bench image `lilygo_tdeck_ui_stress`) name the board instead: `embermesh-tdeck-companion`, which `cargo xtask flash` and `backup` read from a node to tell a T-Deck from a RAK3112 (they also take `lilygo-tdeck`, the name of older T-Deck images). |
+| `time`, `date` | The build time and date in UTC (`HH:MM:SS`, `YYYY-MM-DD`), from `SOURCE_DATE_EPOCH` when set, so the same sources give the same image. |
+
+```sh
+esptool --chip esp32s3 image-info fw-esp/out/xiao_esp32s3_repeater.bin
+# Project name: embermesh-repeater
+# App version: 1.19.0.1
+```
+
+The version comes from `embermesh/src/version.rs`, the one place that defines it. `cargo xtask build`
+reads the descriptor back from each ESP32-S3 app image and fails when it does not carry that
+version and the image's name. The descriptor is not part of the OTA package check: the package
+header and the key block do not depend on it.
+
 ### Size gates
 
 `cargo xtask build` prints each image's flash use and the RAM left between the statics and the 24 KB stack.

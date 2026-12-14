@@ -794,6 +794,7 @@ pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built>
     };
     let bin = out(format!("{stem}.bin"));
     save(bin.clone(), false)?;
+    crate::appdesc::check(&std::fs::read(&bin)?, img.board, img.role)?;
     let used = u32::try_from(std::fs::metadata(&bin)?.len())
         .map_err(|_| Error::from(format!("{} is too large", bin.display())))?;
     let target = kib_bytes("--target-kib", opts.target_kib.unwrap_or(img.target_kib))?;

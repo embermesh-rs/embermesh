@@ -10,6 +10,9 @@ pub const MESHCORE_BASE: &str = "1.19.0";
 /// EmberMesh revision on top of [`MESHCORE_BASE`]; bump it for each EmberMesh release.
 pub const EMBERMESH_REVISION: u32 = 1;
 
+/// Bare version, `1.19.0.1` (the ESP32-S3 app descriptor's `version`, 9 bytes; the field holds 31).
+pub const VERSION: &str = concat!("1.19.0", ".", "1");
+
 /// Short version, `v1.19.0.1` (boot UI line).
 pub const VERSION_SHORT: &str = concat!("v", "1.19.0", ".", "1");
 
@@ -24,6 +27,8 @@ mod tests {
 
     #[test]
     fn constants_agree() {
+        assert_eq!(VERSION, format!("{MESHCORE_BASE}.{EMBERMESH_REVISION}"));
+        assert_eq!(VERSION_SHORT, format!("v{VERSION}"));
         assert_eq!(
             VERSION_SHORT,
             format!("v{MESHCORE_BASE}.{EMBERMESH_REVISION}")
