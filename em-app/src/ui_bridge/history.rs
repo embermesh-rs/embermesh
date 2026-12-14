@@ -37,10 +37,27 @@ pub(crate) struct Entry {
     /// an attempt two or more retries back is not recognised.
     pub(crate) ack: u32,
     pub(crate) prev_ack: u32,
+    /// Received: how the flood path looked (RAM only: the card's record has no field for it).
+    pub(crate) rx: Option<RxPath>,
+    /// Outgoing: the packet hash of the flooded packet last sent for it (all zero: none).
+    pub(crate) sent_hash: [u8; 8],
     /// The journal uid of a message preloaded from the card (an earlier boot's); `None` for a
     /// message of this boot, whose uid is the boot nonce and its id.
     #[cfg(any(test, feature = "sd"))]
     pub(crate) old_uid: Option<u64>,
+}
+
+/// The path a received message came by, as the receive path saw it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RxPath {
+    /// The encoded path length of the packet (hop count and hash size); `OUT_PATH_UNKNOWN`
+    /// for a packet that came direct.
+    pub(crate) path_len: u8,
+    /// Hash bytes kept (at most [`embermesh::ui_tap::TAP_PATH`]).
+    pub(crate) n: u8,
+    pub(crate) bytes: [u8; embermesh::ui_tap::TAP_PATH],
+    /// Receive RSSI in dBm.
+    pub(crate) rssi_dbm: i16,
 }
 
 /// What a new entry is made of; the id is assigned by [`History::push`].
@@ -94,6 +111,8 @@ impl Entry {
             ts_known: self.ts_known,
             ack: self.ack,
             prev_ack: self.prev_ack,
+            rx: self.rx,
+            sent_hash: self.sent_hash,
             old_uid: self.old_uid,
         };
         self.wipe();
@@ -235,6 +254,8 @@ impl History {
             ts_known: false,
             ack: 0,
             prev_ack: 0,
+            rx: None,
+            sent_hash: [0; 8],
             #[cfg(any(test, feature = "sd"))]
             old_uid: None,
         };

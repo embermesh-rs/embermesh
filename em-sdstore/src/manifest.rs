@@ -258,7 +258,7 @@ fn decode(counter: u64, p: &[u8]) -> Option<Manifest> {
         .map(|s| s.file_id)
         .chain(snaps.iter().map(|s| s.file_id))
         .collect();
-    ids.sort_unstable();
+    crate::small_sort::sort_by_key(&mut ids, |&i| i);
     if ids.windows(2).any(|w| w[0] == w[1]) {
         return None;
     }

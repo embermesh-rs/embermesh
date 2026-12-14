@@ -498,6 +498,14 @@ pub struct CompanionHandler {
     /// What the on-device UI has not drained yet: received messages and matched ACKs.
     #[cfg(any(test, feature = "ui-tap"))]
     pub(crate) ui_tap: crate::ui_tap::TapRing,
+    /// The last flooded chat packets this node sent, for the on-device UI's repeat count and
+    /// resend.
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub(crate) ui_sent: crate::ui_tap::SentLog,
+    /// The tag of the trace the on-device UI sent and waits for (0: none). The answer is
+    /// tapped only when it carries this tag.
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub(crate) ui_trace_tag: u32,
     /// Moves on every contact or channel table change, so the UI knows to copy them again.
     #[cfg(any(test, feature = "ui-tap"))]
     pub(crate) ui_gen: u32,
@@ -625,6 +633,10 @@ impl CompanionHandler {
             crypto_damaged: false,
             #[cfg(any(test, feature = "ui-tap"))]
             ui_tap: crate::ui_tap::TapRing::new(),
+            #[cfg(any(test, feature = "ui-tap"))]
+            ui_sent: crate::ui_tap::SentLog::new(),
+            #[cfg(any(test, feature = "ui-tap"))]
+            ui_trace_tag: 0,
             #[cfg(any(test, feature = "ui-tap"))]
             ui_gen: 0,
             #[cfg(any(test, feature = "ui-tap"))]
@@ -980,6 +992,7 @@ impl CompanionHandler {
     }
 
     /// `sendFloodScopedDefault`.
+    #[cfg(not(any(test, feature = "ui-tap")))]
     fn send_flood_scoped_default(&self, ctx: &mut MeshCtx<'_>, pkt: PacketHandle, delay_ms: u32) {
         let scope = if self.send_scope_force_unscoped {
             TransportKey::default()
@@ -988,6 +1001,31 @@ impl CompanionHandler {
         } else {
             self.send_scope
         };
+        self.send_flood_with_scope(ctx, &scope, pkt, delay_ms);
+    }
+
+    /// `sendFloodScopedDefault`, which also remembers a chat packet before it is queued, for the
+    /// on-device UI's repeat count and resend.
+    #[cfg(any(test, feature = "ui-tap"))]
+    fn send_flood_scoped_default(
+        &mut self,
+        ctx: &mut MeshCtx<'_>,
+        pkt: PacketHandle,
+        delay_ms: u32,
+    ) {
+        let scope = if self.send_scope_force_unscoped {
+            TransportKey::default()
+        } else if self.send_scope.is_null() {
+            self.default_scope()
+        } else {
+            self.send_scope
+        };
+        if crate::ui_tap::SentLog::is_chat(ctx.packet(&pkt).payload_type()) {
+            let size = self.prefs.path_hash_mode.wrapping_add(1);
+            let codes = (!scope.is_null()).then(|| [scope.calc_packet_code(ctx.packet(&pkt)), 0]);
+            let built = ctx.packet(&pkt).clone();
+            self.ui_sent.record(&built, codes, size);
+        }
         self.send_flood_with_scope(ctx, &scope, pkt, delay_ms);
     }
 
@@ -1036,6 +1074,43 @@ impl CompanionHandler {
             msg.snr_x4,
             text,
         );
+        #[cfg(any(test, feature = "ui-tap"))]
+        self.ui_tap
+            .note_rx(Self::tap_path(pkt), self.last_rssi as i16);
+    }
+
+    /// Taps the answer to the trace the on-device UI sent: per hop, the first (up to 3) bytes of
+    /// its hash and the SNR it heard the packet at. `path_sz` is the trace's `flags & 3` (a hash
+    /// is `1 << path_sz` bytes); `hashes` is the whole planned path.
+    #[cfg(any(test, feature = "ui-tap"))]
+    fn tap_trace(&mut self, tag: u32, path_sz: u8, snrs: &[u8], hashes: &[u8], end_snr_x4: i8) {
+        use crate::ui_tap::{TAP_TRACE_HOPS, TapTrace};
+        let full = 1usize << path_sz;
+        let keep = full.min(3);
+        let mut t = TapTrace {
+            tag,
+            size: keep as u8, // at most 3
+            hops: 0,
+            hashes: [0; TAP_TRACE_HOPS * 3],
+            snrs: [0; TAP_TRACE_HOPS],
+            end_snr_x4,
+        };
+        for (i, h) in hashes.chunks_exact(full).take(TAP_TRACE_HOPS).enumerate() {
+            t.hashes[i * keep..(i + 1) * keep].copy_from_slice(&h[..keep]);
+            t.snrs[i] = snrs.get(i).map_or(0, |&b| b as i8);
+            t.hops += 1;
+        }
+        self.ui_tap.push_trace(t);
+    }
+
+    /// The flood path of `pkt` as the UI tap keeps it (empty for a direct packet).
+    #[cfg(any(test, feature = "ui-tap"))]
+    fn tap_path(pkt: &Packet) -> &[u8] {
+        if pkt.is_route_flood() {
+            &pkt.path[..pkt.path_byte_len().min(pkt.path.len())]
+        } else {
+            &[]
+        }
     }
 
     /// Notes a message that passed its MAC and was queued for the app, so damaged copies of it
@@ -1212,6 +1287,9 @@ impl MeshHandler for CompanionHandler {
     #[cfg(any(test, feature = "ui-tap"))]
     fn log_rx(&mut self, p: &Packet, _len: usize, _score: f32) {
         self.ov_seen = None;
+        if let Some(h) = self.ui_sent.heard(p) {
+            self.ui_tap.push_heard(h);
+        }
         let t = p.payload_type();
         let n = usize::from(p.payload_len).min(p.payload.len());
         self.ui_tap.push_packet(crate::ui_tap::TapPacket {
@@ -1278,6 +1356,17 @@ impl MeshHandler for CompanionHandler {
         buf[i] = snr_x4(p.snr());
         i += 1;
         self.push(&buf[..i]);
+        #[cfg(any(test, feature = "ui-tap"))]
+        if self.ui_trace_tag != 0 && self.ui_trace_tag == tag {
+            self.ui_trace_tag = 0;
+            self.tap_trace(
+                tag,
+                path_sz,
+                snrs,
+                &hashes[..path_len],
+                snr_x4(p.snr()) as i8,
+            );
+        }
     }
 
     fn on_control_data_recv(&mut self, _ctx: &mut MeshCtx<'_>, p: &Packet) {
@@ -1705,6 +1794,8 @@ impl ChatHandler for CompanionHandler {
                 msg.snr_x4,
                 text,
             );
+            self.ui_tap
+                .note_rx(Self::tap_path(pkt), self.last_rssi as i16);
         }
     }
 

@@ -70,6 +70,12 @@ pub struct FakeNode {
     pub send_error: Option<SendError>,
     /// Texts passed to `send_text` (for tests).
     pub sent: Vec<String>,
+    /// What [`UiNode::message_detail`] returns, by message.
+    pub details: Vec<(MsgId, MsgDetail)>,
+    /// Messages sent again as they were.
+    pub resent: Vec<MsgId>,
+    /// Messages a trace was asked for.
+    pub traced: Vec<MsgId>,
     /// Adverts requested.
     pub adverts: Vec<AdvertKind>,
     /// Card state; edit through [`FakeNode::set_storage`] so the revision moves.
@@ -206,6 +212,9 @@ impl FakeNode {
             events: VecDeque::new(),
             send_error: None,
             sent: Vec::new(),
+            details: Vec::new(),
+            resent: Vec::new(),
+            traced: Vec::new(),
             adverts: Vec::new(),
             storage: StorageStatus::default(),
             storage_cmds: Vec::new(),
@@ -971,6 +980,37 @@ impl UiNode for FakeNode {
         m.delivery = Some(Delivery::Sending);
         self.revs.messages += 1;
         Ok(())
+    }
+
+    fn resend(&mut self, id: MsgId) -> Result<(), SendError> {
+        if let Some(e) = self.send_error {
+            return Err(e);
+        }
+        self.msgs
+            .iter()
+            .find(|m| m.id == id && m.outgoing)
+            .ok_or(SendError::NotFound)?;
+        self.resent.push(id);
+        Ok(())
+    }
+
+    fn trace(&mut self, id: MsgId) -> Result<(), SendError> {
+        if let Some(e) = self.send_error {
+            return Err(e);
+        }
+        self.traced.push(id);
+        if let Some((_, d)) = self.details.iter_mut().find(|(i, _)| *i == id) {
+            d.trace = TraceView::Waiting;
+        }
+        self.events.push_back(NodeEvent::Detail { id });
+        Ok(())
+    }
+
+    fn message_detail(&self, id: MsgId) -> Option<MsgDetail> {
+        self.details
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, d)| d.clone())
     }
 
     fn mark_read(&mut self, conv: ConvId) {
@@ -1825,7 +1865,208 @@ pub fn scenarios() -> Vec<(&'static str, Ui)> {
     out.push(("home-toast", ui));
     storage_scenarios(&mut out);
     shade_scenarios(&mut out);
+    msg_detail_scenarios(&mut out);
     out
+}
+
+/// A hop of a path for a [`MsgDetail`]: a one-byte hash, the contact it resolves to, whether
+/// several contacts match it, and its trace SNR.
+pub fn sim_hop(hash: u8, who: Option<&str>, ambiguous: bool, snr_x4: Option<i8>) -> Hop {
+    Hop {
+        hash: [hash, 0, 0],
+        size: 1,
+        name: who.map(name),
+        ambiguous,
+        snr_x4,
+    }
+}
+
+/// An empty [`MsgDetail`] of a received message.
+pub fn sim_detail() -> MsgDetail {
+    MsgDetail {
+        hops: heapless::Vec::new(),
+        hop_count: 0,
+        rssi_dbm: None,
+        repeats: heapless::Vec::new(),
+        repeats_more: false,
+        repeats_tracked: false,
+        can_resend: false,
+        trace: TraceView::Idle,
+    }
+}
+
+/// Opens the newest chat and the sheet of its newest message, then runs `keys` (13 is Enter,
+/// 1 and 2 the trackball down and up).
+pub fn msg_sheet(n: &mut FakeNode, conv: ConvId, keys: &[u8]) -> Ui {
+    let t = 2000;
+    let mut ui = booted(n);
+    key(&mut ui, n, b'c', t);
+    for _ in 0..n.convs.iter().position(|c| c.id == conv).unwrap_or(0) {
+        ball(&mut ui, n, 0, 1, t);
+    }
+    key(&mut ui, n, 13, t);
+    key(&mut ui, n, 13, t);
+    for &k in keys {
+        match k {
+            1 => ball(&mut ui, n, 0, 1, t),
+            _ => key(&mut ui, n, k, t),
+        }
+    }
+    ui
+}
+
+fn msg_detail_scenarios(out: &mut Vec<(&'static str, Ui)>) {
+    let dm = ConvId::Dm(prefix(2));
+    let chan = ConvId::Channel(0);
+    let new = SAMPLE_NOW - 5;
+
+    // A DM received over three repeaters: one known, one ambiguous, one unknown.
+    let mut n = FakeNode::sample();
+    let id = n.push_in(
+        dm,
+        "Am\u{e9}lie",
+        "Almost there, ten minutes",
+        new,
+        Route::Flood { hops: 3 },
+        Some(22),
+    );
+    let mut d = sim_detail();
+    d.hop_count = 3;
+    d.rssi_dbm = Some(-97);
+    for h in [
+        sim_hop(0xB3, Some("Hopper-rpt"), false, None),
+        sim_hop(0x4F, None, true, None),
+        sim_hop(0x9A, None, false, None),
+    ] {
+        let _ = d.hops.push(h);
+    }
+    n.details.push((id, d.clone()));
+    n.refresh_for_test();
+    out.push(("msgdetail-received", msg_sheet(&mut n, dm, &[])));
+    out.push(("msgdetail-path", msg_sheet(&mut n, dm, &[13])));
+    out.push(("msgdetail-trace-ask", msg_sheet(&mut n, dm, &[13, 13])));
+    // Cancel is highlighted: a stray Enter goes back to the path page.
+    let mut ui = msg_sheet(&mut n, dm, &[13, 13]);
+    out.push(("msgdetail-trace-ask-cancelled", {
+        key(&mut ui, &mut n, 13, 2000);
+        ui
+    }));
+    let mut ui = msg_sheet(&mut n, dm, &[13, 13]);
+    ball(&mut ui, &mut n, 0, -1, 2000);
+    key(&mut ui, &mut n, 13, 2000);
+    out.push(("msgdetail-trace-waiting", ui));
+    let mut ui = msg_sheet(&mut n, dm, &[13, 13]);
+    ball(&mut ui, &mut n, 0, -1, 2000);
+    key(&mut ui, &mut n, 13, 2000);
+    if let Some((_, dd)) = n.details.iter_mut().find(|(i, _)| *i == id) {
+        let mut hops = heapless::Vec::new();
+        for h in [
+            sim_hop(0xB3, Some("Hopper-rpt"), false, Some(26)),
+            sim_hop(0x4F, None, true, Some(18)),
+            sim_hop(0x9A, None, false, Some(-6)),
+            sim_hop(0x4F, None, true, Some(20)),
+            sim_hop(0xB3, Some("Hopper-rpt"), false, Some(24)),
+            sim_hop(0x01, Some("me"), false, Some(28)),
+        ] {
+            let _ = hops.push(h);
+        }
+        dd.trace = TraceView::Done {
+            hops: alloc::boxed::Box::new(hops),
+            end_snr_x4: 28,
+        };
+    }
+    n.events.push_back(NodeEvent::Detail { id });
+    ui.sync(&mut n, 2100);
+    out.push(("msgdetail-trace-done", ui));
+
+    // A channel message that came direct, and one over many hops with long names.
+    let mut n = FakeNode::sample();
+    let id = n.push_in(
+        chan,
+        "Ola",
+        "Anyone at the summit?",
+        new,
+        Route::Direct,
+        Some(30),
+    );
+    let mut d = sim_detail();
+    d.rssi_dbm = Some(-71);
+    n.details.push((id, d));
+    n.refresh_for_test();
+    out.push((
+        "msgdetail-channel-direct-path",
+        msg_sheet(&mut n, chan, &[13]),
+    ));
+    let mut n = FakeNode::sample();
+    let id = n.push_in(
+        chan,
+        "Ola",
+        "Relayed a long way",
+        new,
+        Route::Flood { hops: 14 },
+        Some(-12),
+    );
+    let mut d = sim_detail();
+    d.hop_count = 14;
+    for i in 0..14u8 {
+        let who = (i % 3 == 0).then_some("Northridge Mountain-Top Relay 07");
+        let _ = d.hops.push(sim_hop(0x20 + i, who, i % 5 == 1, None));
+    }
+    n.details.push((id, d));
+    n.refresh_for_test();
+    out.push(("msgdetail-path-long", msg_sheet(&mut n, chan, &[13])));
+
+    // A channel message we sent: three repeaters heard.
+    let mut n = FakeNode::sample();
+    let id = n.push_out(
+        chan,
+        "Meet at the trailhead at nine",
+        new,
+        Delivery::Repeated,
+        false,
+    );
+    let mut d = sim_detail();
+    d.repeats_tracked = true;
+    d.can_resend = true;
+    for h in [
+        sim_hop(0xB3, Some("Hopper-rpt"), false, None),
+        sim_hop(0x4F, None, true, None),
+        sim_hop(0x9A, None, false, None),
+    ] {
+        let _ = d.repeats.push(h);
+    }
+    n.details.push((id, d));
+    n.refresh_for_test();
+    out.push(("msgdetail-sent", msg_sheet(&mut n, chan, &[])));
+    out.push((
+        "msgdetail-sent-repeats",
+        msg_sheet(&mut n, chan, &[1, 1, 13]),
+    ));
+    out.push(("msgdetail-sent-resend-ask", msg_sheet(&mut n, chan, &[13])));
+    out.push(("msgdetail-sent-new-ask", msg_sheet(&mut n, chan, &[1, 13])));
+
+    // Sent a moment ago, nobody heard it yet; a failed DM; an app DM acked along a path.
+    let mut n = FakeNode::sample();
+    let id = n.push_out_via_app(chan, "Test from the phone", new, Delivery::Sent, false);
+    let mut d = sim_detail();
+    d.repeats_tracked = true;
+    d.can_resend = true;
+    n.details.push((id, d));
+    n.refresh_for_test();
+    out.push((
+        "msgdetail-sent-none-heard-phone",
+        msg_sheet(&mut n, chan, &[]),
+    ));
+    out.push((
+        "msgdetail-sent-none-heard-page",
+        msg_sheet(&mut n, chan, &[1, 1, 13]),
+    ));
+    let mut n = FakeNode::sample();
+    n.push_out(dm, "Are you there?", new, Delivery::Failed, true);
+    out.push(("msgdetail-sent-failed-dm", msg_sheet(&mut n, dm, &[])));
+    let mut n = FakeNode::sample();
+    n.push_out(dm, "On my way", new, Delivery::Acked, false);
+    out.push(("msgdetail-sent-dm-acked", msg_sheet(&mut n, dm, &[])));
 }
 
 /// A GPS with a fix (at the NMEA 0183 example position, not anyone's real place).

@@ -705,6 +705,8 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 h.err(ERR_CODE_NOT_FOUND);
                 return;
             };
+            #[cfg(any(test, feature = "ui-tap"))]
+            h.ui_sent.take_last();
             let r = match txt_type {
                 TXT_TYPE_PLAIN => c.send_message(h, &key, msg_ts, attempt, text),
                 TXT_TYPE_CLI_DATA | TXT_TYPE_CLI_COMMAND => {
@@ -722,6 +724,8 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                     if s.token != 0 {
                         h.add_pending_ack(s.token, key, now);
                     }
+                    #[cfg(any(test, feature = "ui-tap"))]
+                    let hash = h.ui_sent.take_last();
                     // Plain text only: a CLI exchange is not a chat message.
                     #[cfg(any(test, feature = "ui-tap"))]
                     if txt_type == TXT_TYPE_PLAIN {
@@ -735,6 +739,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                             ack: s.token,
                             timeout_ms: s.est_timeout_ms,
                             flood: s.route == SendRoute::Flood,
+                            hash,
                             text,
                         });
                     }
@@ -765,6 +770,8 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             let name = h.prefs.node_name;
             #[cfg(any(test, feature = "ui-tap"))]
             let used = c.tables().channel(idx).is_some_and(|x| !x.is_empty_slot());
+            #[cfg(any(test, feature = "ui-tap"))]
+            h.ui_sent.take_last();
             if c.send_group_message(h, ts, &ch, &name, text).is_ok() {
                 // A send to an unused slot (the radio takes it, as upstream) is no chat message.
                 #[cfg(any(test, feature = "ui-tap"))]
@@ -777,6 +784,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                         ack: 0,
                         timeout_ms: 0,
                         flood: false,
+                        hash: h.ui_sent.take_last(),
                         text,
                     });
                 }

@@ -37,10 +37,10 @@ use crate::geom::Rect;
 use crate::input::{InputEvent, Key};
 use crate::model::{
     AdvertKind, ChannelKind, ConfirmClass, ContactSummary, ConvId, DisplayPrefs, IntSpec, Message,
-    Name, NodeEvent, NodeStatus, NotReadable, PacketInfo, RadioState, Reason, Revisions, SendError,
-    SetError, SetOutcome, SettingId, SettingKind, SettingState, SettingValue, SettingsCommand,
-    SettingsError, SettingsLimits, SettingsOutcome, StorageCommand, StorageError, StorageJob,
-    StorageState, StorageStatus, UiNode,
+    MsgId, Name, NodeEvent, NodeStatus, NotReadable, PacketInfo, RadioState, Reason, Revisions,
+    SendError, SetError, SetOutcome, SettingId, SettingKind, SettingState, SettingValue,
+    SettingsCommand, SettingsError, SettingsLimits, SettingsOutcome, StorageCommand, StorageError,
+    StorageJob, StorageState, StorageStatus, UiNode,
 };
 use crate::paint::{self, Cell, Paint};
 use crate::screens::apps::{self, Open};
@@ -49,7 +49,7 @@ use crate::screens::edit::{self, Change};
 use crate::screens::editor::{self, Ctx, Ed, Editor, Hit, In, Out};
 use crate::screens::home::{self, QuickReply, StripKind};
 use crate::screens::lists::{self, ListState};
-use crate::screens::overlay::{self, Action, DialogKind, Sheet, TOAST_MS, Toast};
+use crate::screens::overlay::{self, Action, AskKind, DialogKind, MsgPage, Sheet, TOAST_MS, Toast};
 use crate::screens::passphrase::{self, PassFlow, Stage, Submit};
 use crate::screens::radio::{self, RadioView};
 use crate::screens::section::{self, Header};
@@ -308,6 +308,8 @@ fn send_error_text(e: SendError) -> &'static str {
         SendError::TableFull => "Node table is full.",
         SendError::TxOff => "Radio TX is off.",
         SendError::Busy => "Busy. Try again.",
+        SendError::NoPath => "No path known.",
+        SendError::Expired => "Too old. Use Send as new.",
     }
 }
 
@@ -1244,7 +1246,9 @@ impl Ui {
     fn on_event(&mut self, node: &mut dyn UiNode, ev: NodeEvent) {
         match ev {
             NodeEvent::NewMessage { conv, id } => self.on_new_message(node, conv, id),
+            NodeEvent::Detail { id } => self.refresh_message_sheet(node, id),
             NodeEvent::Delivery { id, .. } => {
+                self.refresh_message_sheet(node, id);
                 if self
                     .chat
                     .as_ref()
@@ -1431,6 +1435,56 @@ impl Ui {
         }
     }
 
+    /// Opens the sheet of message `msg` on `page`, with what the node says about its path or
+    /// repeats.
+    pub(crate) fn open_message_sheet(&mut self, msg: Message, page: MsgPage, node: &dyn UiNode) {
+        let detail = node.message_detail(msg.id).map(Box::new);
+        self.sheet = Some(Sheet::Message {
+            msg: Box::new(msg),
+            sel: 0,
+            tz: self.tz,
+            page,
+            detail,
+        });
+    }
+
+    /// An open message sheet of `id` takes the message and its detail as they are now.
+    fn refresh_message_sheet(&mut self, node: &dyn UiNode, id: MsgId) {
+        if let Some(Sheet::Message {
+            msg, detail, sel, ..
+        }) = self.sheet.as_mut()
+            && msg.id == id
+        {
+            if let Some(m) = node.message(id) {
+                **msg = m;
+            }
+            *detail = node.message_detail(id).map(Box::new);
+            let s = *sel;
+            if let Some(sh) = self.sheet.as_mut() {
+                sh.set_sel(s);
+            }
+        }
+    }
+
+    /// Resends an own message as it was.
+    fn do_resend(&mut self, node: &mut dyn UiNode, msg: &Message) {
+        match node.resend(msg.id) {
+            Ok(()) => {
+                self.reload_chat(node);
+                self.show_toast(None, "Sent again", "", false);
+            }
+            Err(e) => self.show_toast(None, "Resend failed", send_error_text(e), true),
+        }
+    }
+
+    /// Sends the text of an own message as a new message.
+    fn do_send_new(&mut self, node: &mut dyn UiNode, msg: &Message) {
+        match node.send_text(msg.conv, &msg.text) {
+            Ok(_) => self.reload_chat(node),
+            Err(e) => self.show_toast(None, "Send failed", send_error_text(e), true),
+        }
+    }
+
     fn sheet_input(&mut self, ev: InputEvent, node: &mut dyn UiNode) {
         match ev {
             InputEvent::Ball { dy, .. } if dy != 0 => {
@@ -1442,7 +1496,8 @@ impl Ui {
                 let Some(sheet) = self.sheet.take() else {
                     return;
                 };
-                match sheet.chosen() {
+                let sheet_action = sheet.chosen();
+                match sheet_action {
                     Action::ZeroHop => node.send_advert(AdvertKind::ZeroHop),
                     Action::Flood => node.send_advert(AdvertKind::Flood),
                     Action::Retry => {
@@ -1451,6 +1506,56 @@ impl Ui {
                                 Ok(()) => self.reload_chat(node),
                                 Err(e) => {
                                     self.show_toast(None, "Retry failed", send_error_text(e), true)
+                                }
+                            }
+                        }
+                    }
+                    Action::MsgPage => {
+                        if let Sheet::Message { msg, page, .. } = sheet {
+                            let next = match page {
+                                MsgPage::Info => MsgPage::Detail,
+                                MsgPage::Detail => MsgPage::Info,
+                            };
+                            self.open_message_sheet(*msg, next, node);
+                        }
+                    }
+                    Action::Keep => self.sheet = Some(sheet),
+                    Action::Resend | Action::SendNew | Action::Trace => {
+                        if let Sheet::Message { msg, detail, .. } = sheet {
+                            let kind = match sheet_action {
+                                Action::Resend => AskKind::Resend,
+                                Action::SendNew => AskKind::SendNew,
+                                _ => AskKind::Trace,
+                            };
+                            if kind == AskKind::Trace || overlay::needs_ask(&msg, detail.as_deref())
+                            {
+                                // Cancel is the highlighted button: a stray Enter sends nothing.
+                                self.sheet = Some(Sheet::Ask { kind, msg, sel: 1 });
+                            } else if kind == AskKind::Resend {
+                                self.do_resend(node, &msg);
+                            } else {
+                                self.do_send_new(node, &msg);
+                            }
+                        }
+                    }
+                    Action::AskYes => {
+                        if let Sheet::Ask { kind, msg, .. } = sheet {
+                            match kind {
+                                AskKind::Resend => self.do_resend(node, &msg),
+                                AskKind::SendNew => self.do_send_new(node, &msg),
+                                AskKind::Trace => {
+                                    let id = msg.id;
+                                    match node.trace(id) {
+                                        Ok(()) => {
+                                            self.open_message_sheet(*msg, MsgPage::Detail, node)
+                                        }
+                                        Err(e) => self.show_toast(
+                                            None,
+                                            "Trace failed",
+                                            send_error_text(e),
+                                            true,
+                                        ),
+                                    }
                                 }
                             }
                         }
@@ -1480,10 +1585,36 @@ impl Ui {
                             self.apply_change(change, node);
                         }
                     }
-                    Action::Close => {}
+                    Action::Close => {
+                        // Cancelling a question goes back to the message it was about.
+                        if let Sheet::Ask { kind, msg, .. } = sheet {
+                            let page = if kind == AskKind::Trace {
+                                MsgPage::Detail
+                            } else {
+                                MsgPage::Info
+                            };
+                            self.open_message_sheet(*msg, page, node);
+                        }
+                    }
                 }
             }
-            InputEvent::Key(Key::Backspace) => self.sheet = None,
+            InputEvent::Key(Key::Backspace) => match self.sheet.take() {
+                // One step back: the second page returns to the first, a question to its message.
+                Some(Sheet::Message {
+                    msg,
+                    page: MsgPage::Detail,
+                    ..
+                }) => self.open_message_sheet(*msg, MsgPage::Info, node),
+                Some(Sheet::Ask { kind, msg, .. }) => {
+                    let page = if kind == AskKind::Trace {
+                        MsgPage::Detail
+                    } else {
+                        MsgPage::Info
+                    };
+                    self.open_message_sheet(*msg, page, node);
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -2911,11 +3042,8 @@ impl Ui {
                 }
                 InputEvent::Click | InputEvent::Key(Key::Enter) => {
                     if let Some(m) = chat.selected() {
-                        self.sheet = Some(Sheet::Message {
-                            msg: Box::new(m.clone()),
-                            sel: 0,
-                            tz: self.tz,
-                        });
+                        let m = m.clone();
+                        self.open_message_sheet(m, MsgPage::Info, node);
                     }
                 }
                 InputEvent::Key(Key::Backspace) => self.close_chat(),

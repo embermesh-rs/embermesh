@@ -366,6 +366,10 @@ pub enum SendError {
     TxOff,
     /// The node is busy, try again.
     Busy,
+    /// There is no known path to trace.
+    NoPath,
+    /// The packet is no longer remembered, so it cannot be sent again as it was.
+    Expired,
 }
 
 /// Kind of advert.
@@ -402,6 +406,12 @@ pub enum NodeEvent {
     Storage,
     /// The node finished a [`SettingsCommand`]: what came of it.
     Settings(Result<SettingsOutcome, SettingsError>),
+    /// What [`UiNode::message_detail`] returns for this message changed (a repeat was heard, a
+    /// trace answered or timed out).
+    Detail {
+        /// The message.
+        id: MsgId,
+    },
 }
 
 /// Radio settings: one of the presets the UI offers ([`crate::presets`]).
@@ -1765,6 +1775,70 @@ impl SettingDesc {
     }
 }
 
+/// Most hops of a path the detail keeps.
+pub const HOPS_MAX: usize = 16;
+/// Most distinct repeaters counted per sent message.
+pub const REPEATS_MAX: usize = 12;
+
+/// One hop of a path: a repeater, as its hash and, when a known contact's key starts with the
+/// hash, that contact's name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hop {
+    /// The hash bytes (the first `size` are meaningful).
+    pub hash: [u8; 3],
+    /// Bytes of the hash (1 to 3).
+    pub size: u8,
+    /// The name of the contact the hash points to, when exactly one known contact matches
+    /// (repeaters first).
+    pub name: Option<Name>,
+    /// Several known contacts match the hash, so it names none of them for sure.
+    pub ambiguous: bool,
+    /// Trace only: the SNR this hop heard the packet at, in quarter dB.
+    pub snr_x4: Option<i8>,
+}
+
+/// The state of the trace the user asked for on a message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TraceView {
+    /// None was sent for this message.
+    Idle,
+    /// Sent; the answer has not come back.
+    Waiting,
+    /// No answer came in time.
+    TimedOut,
+    /// The node could not send it.
+    Failed,
+    /// The answer: the hops and the SNR it came back at.
+    Done {
+        /// The hops, with the SNR each heard the packet at.
+        hops: alloc::boxed::Box<heapless::Vec<Hop, HOPS_MAX>>,
+        /// The SNR we heard it at, in quarter dB.
+        end_snr_x4: i8,
+    },
+}
+
+/// What the message sheet shows beyond the message: how it travelled, or who repeated it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MsgDetail {
+    /// Received: the hops of the path it took, first repeater first (the first
+    /// [`HOPS_MAX`]; `hop_count` is the full count).
+    pub hops: heapless::Vec<Hop, HOPS_MAX>,
+    /// Received: the hop count of a flood path.
+    pub hop_count: u8,
+    /// Received: the RSSI, in dBm.
+    pub rssi_dbm: Option<i16>,
+    /// Sent: the repeaters heard re-transmitting the packet.
+    pub repeats: heapless::Vec<Hop, REPEATS_MAX>,
+    /// Sent: more than [`REPEATS_MAX`] repeaters were heard.
+    pub repeats_more: bool,
+    /// Sent: repeats are counted for this message (it was flooded and is still remembered).
+    pub repeats_tracked: bool,
+    /// Sent: the packet can be flooded again as it was.
+    pub can_resend: bool,
+    /// The trace asked for on this message.
+    pub trace: TraceView,
+}
+
 /// What the UI needs from the node.
 ///
 /// Read methods copy out under a short lock: closures must be quick and must not block.
@@ -1798,6 +1872,21 @@ pub trait UiNode {
     fn send_text(&mut self, conv: ConvId, text: &str) -> Result<MsgId, SendError>;
     /// Retries an own Failed DM: same timestamp, attempt + 1.
     fn retry(&mut self, id: MsgId) -> Result<(), SendError>;
+    /// Sends an own message again as it was: a channel message floods the identical packet; a
+    /// direct message is retried (same timestamp, next attempt). The default refuses.
+    fn resend(&mut self, _id: MsgId) -> Result<(), SendError> {
+        Err(SendError::NotFound)
+    }
+    /// Sends a trace to the sender of a received direct message along the path known to it; the
+    /// answer arrives as [`NodeEvent::Detail`]. The default refuses.
+    fn trace(&mut self, _id: MsgId) -> Result<(), SendError> {
+        Err(SendError::NotFound)
+    }
+    /// The path of a received message, or the repeats of a sent one, and the state of its
+    /// trace. The default has none.
+    fn message_detail(&self, _id: MsgId) -> Option<MsgDetail> {
+        None
+    }
     /// Marks a conversation read.
     fn mark_read(&mut self, conv: ConvId);
     /// Sends an advert; the result arrives as [`NodeEvent::AdvertDone`].

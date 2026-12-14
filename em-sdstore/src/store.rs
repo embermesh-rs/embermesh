@@ -1202,7 +1202,7 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
                 _ => {}
             }
         }
-        segs.sort_unstable_by_key(|s| (s.seg_no, s.file_id));
+        crate::small_sort::sort_by_key(&mut segs, |s| (s.seg_no, s.file_id));
         segs.dedup_by_key(|s| s.seg_no);
         if segs.len() > MAX_SEGMENTS {
             segs.drain(..segs.len() - MAX_SEGMENTS);

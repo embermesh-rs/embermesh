@@ -11,7 +11,11 @@
 //! effects the CLI asks for (saves, a reboot) are done at the role's next step.
 
 use meshcore::advert::ADV_TYPE_NONE;
-use meshcore::chat::{ChannelDetails, ContactInfo, MAX_TEXT_LEN, SendError, SendRoute};
+use meshcore::chat::ChatHandler as _;
+use meshcore::chat::{
+    ChannelDetails, ContactInfo, MAX_TEXT_LEN, OUT_PATH_UNKNOWN, SendError, SendRoute,
+};
+use meshcore::consts::{MAX_PATH_SIZE, PATH_COUNT_MASK, PATH_SIZE_SHIFT};
 use meshcore::radio::Radio;
 
 use hkdf::Hkdf;
@@ -107,6 +111,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             };
             let key = c.contacts()[i].id.pub_key;
             let ts = ts.unwrap_or_else(|| c.unique_time());
+            h.ui_sent.take_last();
             match c.send_message(h, &key, ts, attempt, text) {
                 Ok(s) => {
                     if s.token != 0 {
@@ -117,6 +122,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                         ack: s.token,
                         flood: s.route == SendRoute::Flood,
                         timeout_ms: s.est_timeout_ms,
+                        hash: h.ui_sent.take_last(),
                     }
                 }
                 Err(e) => UiReply::Refused(refusal(e)),
@@ -136,12 +142,108 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             };
             let ts = c.unique_time();
             let name = h.prefs.node_name;
+            h.ui_sent.take_last();
             match c.send_group_message(h, ts, &ch, &name, text) {
-                Ok(()) => UiReply::ChannelSent { ts },
+                Ok(()) => UiReply::ChannelSent {
+                    ts,
+                    hash: h.ui_sent.take_last(),
+                },
                 Err(e) => UiReply::Refused(refusal(e)),
             }
         })
     }
+}
+
+impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
+    /// Floods the chat packet remembered under `hash` again, byte for byte: same payload, same
+    /// transport codes, same hop hash size. A repeater that saw it drops the copy as a
+    /// duplicate; one that missed it carries it on.
+    fn ui_resend(&mut self, hash: &[u8; 8], sys: &mut Sys<'_>) -> UiReply {
+        let Some((pkt, codes, size)) = self
+            .h()
+            .ui_sent
+            .get(hash)
+            .map(|(p, c, s)| (p.clone(), c, s))
+        else {
+            return UiReply::Refused(UiRefusal::NotFound);
+        };
+        self.chat(sys, |_, c| {
+            let m = c.mesh();
+            let Some(h) = m.obtain_new_packet() else {
+                return UiReply::Refused(UiRefusal::NoPacket);
+            };
+            *m.packet_mut(&h) = pkt;
+            m.send_flood(h, codes, 0, size);
+            UiReply::Resent
+        })
+    }
+
+    /// Sends a trace out along the contact's known path and back to this node, as the app's
+    /// trace command does (`CMD_SEND_TRACE_PATH`): the path is the planned list of nodes to
+    /// visit, here the contact's repeaters out and back, so the answer comes back with the SNR
+    /// each hop heard the packet at.
+    fn ui_trace(&mut self, to: &[u8; 6], sys: &mut Sys<'_>) -> UiReply {
+        self.chat(sys, |h, c| {
+            let Some(i) = c.tables().contact_index(to, to.len()) else {
+                return UiReply::Refused(UiRefusal::NotFound);
+            };
+            let (out_len, out_path) = {
+                let ct = &c.contacts()[i];
+                (ct.out_path_len, ct.out_path)
+            };
+            if out_len == OUT_PATH_UNKNOWN {
+                return UiReply::Refused(UiRefusal::NoPath);
+            }
+            let (hops, size) = (
+                usize::from(out_len & PATH_COUNT_MASK),
+                usize::from(out_len >> PATH_SIZE_SHIFT) + 1,
+            );
+            // The trace flags carry the hash size as a power of two: 1 and 2 bytes only.
+            if hops == 0 || size > 2 {
+                return UiReply::Refused(UiRefusal::NoPath);
+            }
+            let out = &out_path[..hops * size];
+            let mut path = [0u8; MAX_PATH_SIZE];
+            let Some(n) = trace_path(out, size, &mut path) else {
+                return UiReply::Refused(UiRefusal::TooLong);
+            };
+            let m = c.mesh();
+            // Never 0: 0 means "no trace awaited".
+            let tag = m.rng().next_int(1, u32::MAX);
+            let Some(t) = m.create_trace(tag, 0, (size - 1) as u8) else {
+                return UiReply::Refused(UiRefusal::NoPacket);
+            };
+            m.send_direct(t, &path[..n], n as u8, 0);
+            h.ui_trace_tag = tag;
+            let airtime = m.airtime_ms(9 + n + 2);
+            UiReply::TraceSent {
+                tag,
+                timeout_ms: h.calc_direct_timeout_millis_for(airtime, (n / size) as u8),
+            }
+        })
+    }
+}
+
+/// The path of a trace to a contact `out` (the repeater hashes toward it, `size` bytes each):
+/// out, then back (the same repeaters in reverse, without the last one, which is the turning
+/// point). The trace ends where a node hears the packet after its last hop: this node hears the
+/// last repeater's transmission and reports it, so this node is not on the path. `None` when it
+/// does not fit in `path`.
+fn trace_path(out: &[u8], size: usize, path: &mut [u8]) -> Option<usize> {
+    let hops = out.len() / size;
+    let total = (2 * hops).saturating_sub(1) * size;
+    if total == 0 || total > path.len() {
+        return None;
+    }
+    let mut n = 0;
+    for h in out
+        .chunks_exact(size)
+        .chain(out.chunks_exact(size).rev().skip(1))
+    {
+        path[n..n + size].copy_from_slice(h);
+        n += size;
+    }
+    Some(n)
 }
 
 /// The HKDF salt of the SD storage root key.
@@ -185,6 +287,8 @@ impl<R: Radio, const C: usize, const CH: usize> UiRole for CompanionRole<R, C, C
                 text,
             } => self.ui_send_dm(&to, attempt, ts, text, sys),
             UiCommand::SendChannel { idx, text } => self.ui_send_channel(idx, text, sys),
+            UiCommand::Resend { hash } => self.ui_resend(&hash, sys),
+            UiCommand::Trace { to } => self.ui_trace(&to, sys),
             UiCommand::Advert { flood } => {
                 if self.send_self_advert(flood, sys) {
                     UiReply::AdvertSent
@@ -367,8 +471,23 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 .filter(|c| !c.is_empty_slot() && c.adv_type != ADV_TYPE_NONE)
                 .map(|c| c.id.pub_key),
         );
-        keys.sort_unstable();
+        sort_keys(&mut keys);
         keys
+    }
+}
+
+/// Sorts `keys` ascending (a shell sort). Small on purpose: the library sort would add its own
+/// copy for this element type, about 1.5 KiB of flash, for a list sorted once per UI refresh.
+#[inline(never)]
+fn sort_keys(keys: &mut [[u8; 32]]) {
+    for gap in [701usize, 301, 132, 57, 23, 10, 4, 1] {
+        for i in gap..keys.len() {
+            let mut j = i;
+            while j >= gap && keys[j - gap] > keys[j] {
+                keys.swap(j, j - gap);
+                j -= gap;
+            }
+        }
     }
 }
 
@@ -518,6 +637,11 @@ mod tests {
         acks: Vec<u32>,
         pkts: Vec<TapPacket>,
         sent: Vec<Sent>,
+        sent_hashes: Vec<[u8; 8]>,
+        heard: Vec<crate::ui_tap::TapHeard>,
+        traces: Vec<crate::ui_tap::TapTrace>,
+        /// Per received message: its path bytes, encoded path length and RSSI.
+        rx: Vec<(Vec<u8>, u8, i16)>,
     }
 
     /// A message the app sent, as tapped.
@@ -535,6 +659,7 @@ mod tests {
     impl TapSink for Rec {
         fn sent(&mut self, m: &crate::ui_tap::TapSent<'_>) {
             assert_eq!(m.origin, crate::ui_tap::TapOrigin::App);
+            self.sent_hashes.push(m.hash);
             self.sent.push(Sent {
                 to: m.to,
                 ts: m.ts,
@@ -546,6 +671,7 @@ mod tests {
             });
         }
         fn message(&mut self, m: &TapMsg<'_>) {
+            self.rx.push((m.path.to_vec(), m.path_len, m.rssi_dbm));
             self.msgs
                 .push((m.from, m.txt_type, m.sender_ts, m.text.to_vec()));
         }
@@ -555,6 +681,12 @@ mod tests {
         fn dropped(&mut self, _n: u16) {}
         fn packet(&mut self, p: &TapPacket) {
             self.pkts.push(*p);
+        }
+        fn heard(&mut self, h: &crate::ui_tap::TapHeard) {
+            self.heard.push(*h);
+        }
+        fn trace(&mut self, t: &crate::ui_tap::TapTrace) {
+            self.traces.push(*t);
         }
     }
 
@@ -2419,5 +2551,409 @@ mod tests {
         q.hear(&target, T0_RTC, T0_RTC + 1);
         let short = [tkey[0], tkey[1], tkey[2], tkey[3], 0, 0, 0, 0];
         assert!(matches!(q.plist(&short, true), UiPrefReply::Refused(_)));
+    }
+
+    // ---- message detail: repeats heard, resend, trace ---------------------------------------
+
+    use crate::ui_tap::TapTrace;
+    use meshcore::consts::{MAX_TRANS_UNIT, PAYLOAD_TYPE_TRACE};
+    use meshcore::packet::Packet;
+
+    /// Runs `n` alone for `ms` and returns the frames its radio sent.
+    fn sent_frames(n: &mut Node, ms: u32) -> Vec<Vec<u8>> {
+        for _ in 0..ms / 10 {
+            n.t += 10;
+            n.step();
+        }
+        let mut v = Vec::new();
+        while let Some(f) = n.role.mesh.radio().tx_log.pop_front() {
+            v.push(f.to_vec());
+        }
+        v
+    }
+
+    /// The one packet `frames` are copies of: the role sends a flood again while it has not
+    /// heard it repeated (flood retry), so the same bytes may go out more than once.
+    fn one_packet(frames: Vec<Vec<u8>>) -> Vec<u8> {
+        assert!(!frames.is_empty(), "nothing went out");
+        assert!(
+            frames.iter().all(|f| *f == frames[0]),
+            "different packets went out"
+        );
+        frames[0].clone()
+    }
+
+    fn parse(raw: &[u8]) -> Packet {
+        let mut p = Packet::new();
+        p.read_from(raw).expect("a frame this node sent parses");
+        p
+    }
+
+    fn encode(p: &Packet) -> Vec<u8> {
+        let mut raw = [0u8; MAX_TRANS_UNIT];
+        let n = p.write_to(&mut raw);
+        raw[..n].to_vec()
+    }
+
+    /// `frame` as a repeater with hop hashes `hops` (each `size` bytes) passed it on.
+    fn echoed(frame: &[u8], hops: &[u8], size: u8) -> Vec<u8> {
+        let mut p = parse(frame);
+        p.path[..hops.len()].copy_from_slice(hops);
+        p.path_len = ((size - 1) << 6) | (hops.len() / usize::from(size)) as u8;
+        encode(&p)
+    }
+
+    fn hear(n: &mut Node, frame: &[u8]) {
+        assert!(n.role.mesh.radio().push_rx(frame, 28, -80));
+        n.t += 10;
+        n.step();
+    }
+
+    /// A node that sent one channel message from the screen: its hash and the frame it sent.
+    fn channel_sent() -> (Node, [u8; 8], Vec<u8>) {
+        let (mut a, _b) = pair();
+        a.drain();
+        sent_frames(&mut a, 3000);
+        let r = a.ui(&UiCommand::SendChannel {
+            idx: 0,
+            text: b"hello mesh",
+        });
+        let UiReply::ChannelSent { hash, .. } = r else {
+            panic!("not sent: {r:?}");
+        };
+        assert_ne!(hash, [0; 8], "a flooded chat packet has a hash");
+        let f = one_packet(sent_frames(&mut a, 3000));
+        (a, hash, f)
+    }
+
+    #[test]
+    fn a_repeater_passing_our_packet_on_is_tapped_as_heard() {
+        let (mut a, hash, f) = channel_sent();
+        a.drain();
+        hear(&mut a, &echoed(&f, &[0xAB], 1));
+        // Two repeaters in a row: the last hop is the one we heard it from.
+        hear(&mut a, &echoed(&f, &[0x01, 0xCD], 1));
+        // Two-byte hashes.
+        hear(&mut a, &echoed(&f, &[0x01, 0x02, 0x03, 0x04], 2));
+        let r = a.drain();
+        let got: Vec<_> = r.heard.iter().map(|h| (h.hash, h.hop, h.size)).collect();
+        assert_eq!(
+            got,
+            [
+                (hash, [0xAB, 0, 0], 1),
+                (hash, [0xCD, 0, 0], 1),
+                (hash, [0x03, 0x04, 0], 2)
+            ]
+        );
+        assert_eq!(r.heard[0].snr_x4, 28);
+        assert!(a.drain().heard.is_empty(), "drained once");
+    }
+
+    #[test]
+    fn a_copy_with_no_hop_or_another_payload_is_not_a_repeat() {
+        let (mut a, _hash, f) = channel_sent();
+        a.drain();
+        // Our own packet fed back with an empty path: nobody repeated it.
+        hear(&mut a, &f);
+        // Another packet through a repeater.
+        let mut other = parse(&f);
+        other.payload[3] ^= 0xFF;
+        other.path[0] = 0xAB;
+        other.path_len = 1;
+        hear(&mut a, &encode(&other));
+        assert!(a.drain().heard.is_empty());
+    }
+
+    #[test]
+    fn a_resend_floods_the_identical_bytes() {
+        let (mut a, hash, f) = channel_sent();
+        a.drain();
+        assert_eq!(a.ui(&UiCommand::Resend { hash }), UiReply::Resent);
+        let again = one_packet(sent_frames(&mut a, 3000));
+        assert_eq!(again, f, "same bytes, so repeaters drop it as a duplicate");
+        // And again: the packet is kept, not used up.
+        assert_eq!(a.ui(&UiCommand::Resend { hash }), UiReply::Resent);
+        assert_eq!(one_packet(sent_frames(&mut a, 3000)), f);
+        // A copy that comes back through a repeater after the resend still counts.
+        a.drain();
+        let echo = echoed(&again, &[0x77], 1);
+        hear(&mut a, &echo);
+        assert_eq!(a.drain().heard.len(), 1);
+    }
+
+    #[test]
+    fn a_received_message_carries_its_path_and_rssi() {
+        let (mut a, mut b) = pair();
+        sent_frames(&mut b, 3000);
+        a.drain();
+        b.cmd(&chan_frame(TXT_TYPE_PLAIN, 0, T0_RTC + 9, b"over two hops"));
+        let f = one_packet(sent_frames(&mut b, 3000));
+        // Heard directly: no hop (the encoded length still says how wide a hash is).
+        hear(&mut a, &f);
+        let r = a.drain();
+        assert_eq!(r.msgs.len(), 1);
+        assert_eq!(r.rx[0], (Vec::new(), parse(&f).path_len, -80));
+
+        // A real message that came through repeaters: b's packet with hops added by a relay.
+        b.cmd(&chan_frame(TXT_TYPE_PLAIN, 0, T0_RTC + 10, b"relayed"));
+        let f = one_packet(sent_frames(&mut b, 3000));
+        hear(&mut a, &echoed(&f, &[0xA1, 0xB2, 0xC3], 1));
+        let r = a.drain();
+        assert_eq!(r.rx.len(), 1);
+        assert_eq!(r.rx[0], (vec![0xA1, 0xB2, 0xC3], 3, -80));
+
+        // Two-byte hashes: the encoded length says so.
+        b.cmd(&chan_frame(TXT_TYPE_PLAIN, 0, T0_RTC + 11, b"two byte"));
+        let f = one_packet(sent_frames(&mut b, 3000));
+        hear(&mut a, &echoed(&f, &[1, 2, 3, 4], 2));
+        let r = a.drain();
+        assert_eq!(r.rx[0], (vec![1, 2, 3, 4], 0x42, -80));
+    }
+
+    #[test]
+    fn the_key_sort_orders_any_length() {
+        for n in [0usize, 1, 2, 9, 10, 11, 58, 300, 800] {
+            let mut v: Vec<[u8; 32]> = (0..n as u32)
+                .map(|i| {
+                    let mut k = [0u8; 32];
+                    k[..4].copy_from_slice(&i.wrapping_mul(2_654_435_761).to_be_bytes());
+                    k[31] = i as u8;
+                    k
+                })
+                .collect();
+            let mut want = v.clone();
+            want.sort_unstable();
+            sort_keys(&mut v);
+            assert_eq!(v, want, "{n}");
+        }
+    }
+
+    #[test]
+    fn a_resend_of_an_unknown_hash_is_refused() {
+        let (mut a, hash, _f) = channel_sent();
+        let mut bad = hash;
+        bad[0] ^= 1;
+        assert_eq!(
+            a.ui(&UiCommand::Resend { hash: bad }),
+            UiReply::Refused(UiRefusal::NotFound)
+        );
+        assert!(sent_frames(&mut a, 2000).is_empty(), "nothing was sent");
+    }
+
+    #[test]
+    fn only_the_last_eight_sends_can_be_resent() {
+        let (mut a, hash, _f) = channel_sent();
+        for i in 0..8u8 {
+            a.rig.rtc = ManualRtc(T0_RTC + 100 + u32::from(i));
+            let r = a.ui(&UiCommand::SendChannel {
+                idx: 0,
+                text: &[b'a' + i],
+            });
+            assert!(matches!(r, UiReply::ChannelSent { .. }), "{r:?}");
+            sent_frames(&mut a, 2000);
+        }
+        assert_eq!(
+            a.ui(&UiCommand::Resend { hash }),
+            UiReply::Refused(UiRefusal::NotFound),
+            "the first is the ninth oldest"
+        );
+    }
+
+    #[test]
+    fn a_resend_is_refused_while_transmit_is_off() {
+        let (mut a, hash, _f) = channel_sent();
+        a.rig.radio.gate = TxGate::Unconfigured;
+        assert_eq!(
+            a.ui(&UiCommand::Resend { hash }),
+            UiReply::Refused(UiRefusal::TxOff)
+        );
+    }
+
+    #[test]
+    fn app_sends_carry_the_hash_of_the_flooded_packet() {
+        let (mut a, _b) = pair();
+        a.drain();
+        a.cmd(&chan_frame(TXT_TYPE_PLAIN, 0, T0_RTC + 5, b"from the app"));
+        let r = a.drain();
+        assert_eq!(r.sent.len(), 1);
+        let hash = r.sent_hashes[0];
+        assert_ne!(hash, [0; 8]);
+        // The same hash can be resent from the screen.
+        assert_eq!(a.ui(&UiCommand::Resend { hash }), UiReply::Resent);
+    }
+
+    #[test]
+    fn a_direct_message_sent_along_a_path_has_no_hash() {
+        let (mut a, b) = pair();
+        a.drain();
+        // The pair hear each other directly: a path of 0 hops, so the DM is not flooded.
+        let r = a.ui(&UiCommand::SendDm {
+            to: b.prefix(),
+            attempt: 0,
+            ts: None,
+            text: b"direct",
+        });
+        let UiReply::DmSent { flood, hash, .. } = r else {
+            panic!("{r:?}");
+        };
+        assert_eq!(flood, hash != [0; 8], "a hash exactly when it was flooded");
+    }
+
+    #[test]
+    fn a_flooded_direct_message_can_be_counted_and_resent() {
+        let (mut a, b) = pair();
+        a.drain();
+        {
+            let key = b.key();
+            let mut t = a.role.zc.inner_mut().tables();
+            let c = t.lookup_contact_by_pub_key(&key, 32).expect("b");
+            c.out_path_len = meshcore::chat::OUT_PATH_UNKNOWN;
+        }
+        sent_frames(&mut a, 1000);
+        let r = a.ui(&UiCommand::SendDm {
+            to: b.prefix(),
+            attempt: 0,
+            ts: None,
+            text: b"flooded",
+        });
+        let UiReply::DmSent { flood, hash, .. } = r else {
+            panic!("{r:?}");
+        };
+        assert!(flood && hash != [0; 8]);
+        let f = one_packet(sent_frames(&mut a, 3000));
+        hear(&mut a, &echoed(&f, &[0x42], 1));
+        assert_eq!(a.drain().heard.len(), 1);
+        assert_eq!(a.ui(&UiCommand::Resend { hash }), UiReply::Resent);
+        assert_eq!(one_packet(sent_frames(&mut a, 3000)), f);
+    }
+
+    /// Gives `b` (as known to `a`) the out path `path` (`size`-byte hashes).
+    fn set_path(a: &mut Node, b: &Node, path: &[u8], size: usize) {
+        let key = b.key();
+        let mut t = a.role.zc.inner_mut().tables();
+        let c = t.lookup_contact_by_pub_key(&key, 32).expect("b");
+        c.out_path_len = (((size - 1) << 6) | (path.len() / size)) as u8;
+        c.out_path[..path.len()].copy_from_slice(path);
+    }
+
+    #[test]
+    fn a_trace_goes_out_and_back_along_the_contacts_path() {
+        let (mut a, b) = pair();
+        a.drain();
+        set_path(&mut a, &b, &[0x11, 0x22], 1);
+        sent_frames(&mut a, 1000);
+        let r = a.ui(&UiCommand::Trace { to: b.prefix() });
+        let UiReply::TraceSent { tag, timeout_ms } = r else {
+            panic!("{r:?}");
+        };
+        assert!(tag != 0 && timeout_ms > 0);
+        let p = parse(&one_packet(sent_frames(&mut a, 2000)));
+        assert_eq!(p.payload_type(), PAYLOAD_TYPE_TRACE);
+        let n = usize::from(p.payload_len);
+        assert_eq!(&p.payload[..4], &tag.to_le_bytes());
+        assert_eq!(p.payload[8], 0, "one-byte hashes");
+        // Out through both repeaters and back through the first; this node is not on it.
+        assert_eq!(&p.payload[9..n], &[0x11, 0x22, 0x11]);
+    }
+
+    #[test]
+    fn the_answer_to_our_trace_is_tapped_and_only_ours() {
+        let (mut a, b) = pair();
+        a.drain();
+        set_path(&mut a, &b, &[0x11, 0x22], 1);
+        sent_frames(&mut a, 1000);
+        let UiReply::TraceSent { tag, .. } = a.ui(&UiCommand::Trace { to: b.prefix() }) else {
+            panic!("not sent");
+        };
+        let sent = parse(&one_packet(sent_frames(&mut a, 2000)));
+        // The last repeater's transmission, with the SNR each hop heard it at.
+        let answer = |tag: u32| {
+            let mut p = sent.clone();
+            p.payload[..4].copy_from_slice(&tag.to_le_bytes());
+            p.path[..3].copy_from_slice(&[0x08, 0xF0, 0x14]); // 2.0, -4.0, 5.0 dB
+            p.path_len = 3;
+            encode(&p)
+        };
+        // Someone else's trace with another tag is not ours.
+        hear(&mut a, &answer(tag ^ 1));
+        assert!(a.drain().traces.is_empty());
+        hear(&mut a, &answer(tag));
+        let r = a.drain();
+        assert_eq!(r.traces.len(), 1);
+        let t: TapTrace = r.traces[0];
+        assert_eq!((t.tag, t.size, t.hops), (tag, 1, 3));
+        assert_eq!(&t.hashes[..3], &[0x11, 0x22, 0x11]);
+        assert_eq!(&t.snrs[..3], &[8, -16, 20]);
+        assert_eq!(t.end_snr_x4, 28);
+        // Answered once: the same packet again is not tapped.
+        hear(&mut a, &answer(tag));
+        assert!(a.drain().traces.is_empty());
+    }
+
+    #[test]
+    fn a_trace_needs_a_known_path_with_a_repeater() {
+        let (mut a, b) = pair();
+        a.drain();
+        // No path known.
+        set_path(&mut a, &b, &[], 1);
+        {
+            let key = b.key();
+            let mut t = a.role.zc.inner_mut().tables();
+            t.lookup_contact_by_pub_key(&key, 32)
+                .expect("b")
+                .out_path_len = meshcore::chat::OUT_PATH_UNKNOWN;
+        }
+        assert_eq!(
+            a.ui(&UiCommand::Trace { to: b.prefix() }),
+            UiReply::Refused(UiRefusal::NoPath)
+        );
+        // Direct: nothing between us to trace.
+        set_path(&mut a, &b, &[], 1);
+        assert_eq!(
+            a.ui(&UiCommand::Trace { to: b.prefix() }),
+            UiReply::Refused(UiRefusal::NoPath)
+        );
+        // Unknown contact.
+        assert_eq!(
+            a.ui(&UiCommand::Trace { to: [9; 6] }),
+            UiReply::Refused(UiRefusal::NotFound)
+        );
+        // Three-byte hashes cannot be named in a trace's flags.
+        set_path(&mut a, &b, &[1, 2, 3], 3);
+        assert_eq!(
+            a.ui(&UiCommand::Trace { to: b.prefix() }),
+            UiReply::Refused(UiRefusal::NoPath)
+        );
+        sent_frames(&mut a, 2000);
+        assert!(sent_frames(&mut a, 1000).is_empty(), "nothing went out");
+    }
+
+    #[test]
+    fn a_trace_is_refused_while_transmit_is_off() {
+        let (mut a, b) = pair();
+        set_path(&mut a, &b, &[0x11], 1);
+        a.rig.radio.gate = TxGate::Unconfigured;
+        assert_eq!(
+            a.ui(&UiCommand::Trace { to: b.prefix() }),
+            UiReply::Refused(UiRefusal::TxOff)
+        );
+    }
+
+    #[test]
+    fn the_trace_path_goes_out_and_back_without_its_turning_point_twice() {
+        let mut p = [0u8; 64];
+        assert_eq!(trace_path(&[1], 1, &mut p), Some(1));
+        assert_eq!(&p[..1], &[1]);
+        assert_eq!(trace_path(&[1, 2, 3], 1, &mut p), Some(5));
+        assert_eq!(&p[..5], &[1, 2, 3, 2, 1]);
+        assert_eq!(trace_path(&[1, 2, 3, 4], 2, &mut p), Some(6));
+        assert_eq!(&p[..6], &[1, 2, 3, 4, 1, 2]);
+        assert_eq!(trace_path(&[], 1, &mut p), None, "no hop, no trace");
+        let mut small = [0u8; 4];
+        assert_eq!(
+            trace_path(&[1, 2, 3], 1, &mut small),
+            None,
+            "five bytes do not fit in four"
+        );
     }
 }

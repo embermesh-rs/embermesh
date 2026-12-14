@@ -9,7 +9,8 @@ use heapless::String as HString;
 use crate::format::{self, fmt};
 use crate::geom::Rect;
 use crate::model::{
-    ContactKind, ContactSummary, ConvId, Delivery, Message, Name, NotReadable, Route,
+    ContactKind, ContactSummary, ConvId, Delivery, Hop, Message, MsgDetail, Name, NotReadable,
+    Route, TraceView,
 };
 use crate::paint::Paint;
 use crate::screens::edit::Change;
@@ -42,6 +43,13 @@ const SHEET_INSET: i32 = 12;
 const DIALOG_W: i32 = 296;
 /// Line pitch of a dialog paragraph.
 const BODY_LH: i32 = 15;
+
+/// Most rows of a wrapped body paragraph on a sheet (the message pages use the whole height).
+const BODY_ROWS_MAX: i32 = 5;
+/// Longest wrapped body, in bytes.
+const BODY_MAX: usize = 208;
+/// Most characters of a contact name shown for a hop.
+const HOP_NAME_MAX: usize = 9;
 
 /// The toast band.
 pub const TOAST: Rect = Rect::new(0, HEADER.y, 320, 28);
@@ -78,6 +86,19 @@ pub enum Sheet {
         sel: usize,
         /// The time zone its time is shown in.
         tz: Tz,
+        /// The page shown.
+        page: MsgPage,
+        /// How the message travelled, or who repeated it (`None`: the node does not say).
+        detail: Option<Box<MsgDetail>>,
+    },
+    /// "Really?" before an action on a message that transmits.
+    Ask {
+        /// The action.
+        kind: AskKind,
+        /// The message it acts on.
+        msg: Box<Message>,
+        /// Highlighted button.
+        sel: usize,
     },
     /// Read-only details of a contact.
     Contact {
@@ -98,6 +119,26 @@ pub enum Sheet {
         /// Highlighted button.
         sel: usize,
     },
+}
+
+/// The pages of the message sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MsgPage {
+    /// The message facts and the actions.
+    Info,
+    /// The path it came by (received) or the repeats heard (sent).
+    Detail,
+}
+
+/// What an [`Sheet::Ask`] sheet asks about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AskKind {
+    /// Flood the same packet again.
+    Resend,
+    /// Send the text again as a new message.
+    SendNew,
+    /// Send a trace to the sender.
+    Trace,
 }
 
 /// The storage dialogs.
@@ -229,15 +270,40 @@ pub enum Action {
     KeepBackup,
     /// Do the settings change of a [`Sheet::Confirm`].
     Confirm,
+    /// Switch the message sheet between its pages.
+    MsgPage,
+    /// Send the message again as it was (asks first when it was delivered).
+    Resend,
+    /// Send the text as a new message (asks first when it was delivered).
+    SendNew,
+    /// Send a trace to the sender (always asks first).
+    Trace,
+    /// Do what a [`Sheet::Ask`] asked.
+    AskYes,
+    /// Nothing: the sheet stays as it is.
+    Keep,
 }
 
 struct Button {
-    label: &'static str,
+    label: HString<28>,
+}
+
+impl Button {
+    #[inline(never)]
+    fn new(label: &str) -> Self {
+        let mut l = HString::new();
+        for ch in label.chars() {
+            if l.push(ch).is_err() {
+                break;
+            }
+        }
+        Self { label: l }
+    }
 }
 
 struct View {
     w: i32,
-    body: Option<&'static str>,
+    body: Option<HString<BODY_MAX>>,
     body_h: i32,
     title: HString<32>,
     lines: Vec<(&'static str, HString<40>)>,
@@ -267,6 +333,259 @@ fn delivery_word(d: Delivery) -> &'static str {
     }
 }
 
+/// `s` cut to at most `max` bytes at a character boundary.
+fn short(s: &str, max: usize) -> &str {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// How a hop is named on the sheet: the contact's name when exactly one known contact matches
+/// its hash, else the hash in hex, with a `?` when several contacts match it.
+pub(crate) fn hop_label(h: &Hop) -> HString<28> {
+    match &h.name {
+        Some(n) if !h.ambiguous => {
+            let mut s: HString<28> = HString::new();
+            let _ = s.push_str(short(n, HOP_NAME_MAX));
+            s
+        }
+        _ => {
+            let mut s: HString<28> = HString::new();
+            for b in &h.hash[..usize::from(h.size).min(3)] {
+                let _ = core::fmt::write(&mut s, format_args!("{b:02x}"));
+            }
+            if h.ambiguous {
+                let _ = s.push('?');
+            }
+            s
+        }
+    }
+}
+
+/// A static paragraph as a sheet body.
+fn bstr(s: &str) -> Option<HString<BODY_MAX>> {
+    HString::try_from(s).ok()
+}
+
+/// Rows `text` takes as the paragraph of a dialog sheet.
+#[inline(never)]
+fn body_rows_dialog(text: &str) -> i32 {
+    let f = Face::Small.font();
+    let mut n = 0;
+    text::wrap(&f, text, (DIALOG_W - 2 * SHEET_INSET) as u32, &mut |_| {
+        n += 1
+    });
+    n
+}
+
+/// Rows `text` takes as a body paragraph of a message sheet.
+#[inline(never)]
+pub(crate) fn body_rows(text: &str) -> i32 {
+    let f = Face::Small.font();
+    let mut n = 0;
+    text::wrap(&f, text, (SHEET_W - 2 * SHEET_INSET) as u32, &mut |_| {
+        n += 1
+    });
+    n
+}
+
+/// Appends `items` to `out`, joined by `sep`, as many as keep the paragraph within
+/// [`BODY_ROWS_MAX`] rows; when some do not fit (or `more` says the list was cut before), ends
+/// with `...`.
+#[inline(never)]
+fn push_list(
+    out: &mut HString<BODY_MAX>,
+    items: &mut dyn Iterator<Item = HString<28>>,
+    sep: &str,
+    mut more: bool,
+) {
+    let mut first = true;
+    for it in items {
+        let mark = out.len();
+        let ok = (first || out.push_str(sep).is_ok())
+            && out.push_str(&it).is_ok()
+            && body_rows(out) <= BODY_ROWS_MAX;
+        if !ok {
+            out.truncate(mark);
+            more = true;
+            break;
+        }
+        first = false;
+    }
+    if more {
+        let mark = out.len();
+        if (first || out.push_str(sep).is_ok())
+            && out.push_str("...").is_ok()
+            && body_rows(out) <= BODY_ROWS_MAX
+        {
+            return;
+        }
+        out.truncate(mark);
+    }
+}
+
+/// The paragraph of a message's second page: the path it came by with the trace, or the repeats
+/// heard.
+#[inline(never)]
+pub(crate) fn detail_body(msg: &Message, detail: Option<&MsgDetail>) -> HString<BODY_MAX> {
+    let mut out: HString<BODY_MAX> = HString::new();
+    let Some(d) = detail else {
+        let _ = out.push_str(if msg.outgoing {
+            "The node does not count repeats."
+        } else {
+            "No path was recorded for this message."
+        });
+        return out;
+    };
+    if msg.outgoing {
+        if !d.repeats_tracked {
+            let _ = out.push_str("Not counted: this went along a known path, not flooded.");
+        } else if d.repeats.is_empty() {
+            let _ = out.push_str("None heard yet. A repeater must send it on again.");
+        } else {
+            push_list(
+                &mut out,
+                &mut d.repeats.iter().map(hop_label),
+                ", ",
+                d.repeats_more,
+            );
+        }
+        return out;
+    }
+    match &d.trace {
+        TraceView::Idle => {
+            if msg.route == Route::Direct {
+                let _ = out.push_str("Direct: heard without a repeater.");
+            } else if d.hop_count == 0 {
+                let _ = out.push_str("Heard directly, no repeater.");
+            } else {
+                let _ = out.push_str("Path: ");
+                push_list(
+                    &mut out,
+                    &mut d.hops.iter().map(hop_label),
+                    " > ",
+                    usize::from(d.hop_count) > d.hops.len(),
+                );
+            }
+        }
+        TraceView::Waiting => {
+            let _ = out.push_str("Trace sent. Waiting for the answer...");
+        }
+        TraceView::TimedOut => {
+            let _ = out.push_str("Trace: no answer came back.");
+        }
+        TraceView::Failed => {
+            let _ = out.push_str("Trace: the node could not send it.");
+        }
+        TraceView::Done { hops, .. } => {
+            let _ = out.push_str("Trace, SNR in dB: ");
+            push_list(
+                &mut out,
+                &mut hops.iter().map(|h| match h.snr_x4 {
+                    Some(v) => fmt!(28, "{} {}", hop_label(h), format::db_x4(v)),
+                    None => hop_label(h),
+                }),
+                " > ",
+                false,
+            );
+        }
+    }
+    out
+}
+
+/// Whether an action on `msg` that sends it again must ask first: it was delivered, or a
+/// repeater was heard carrying it.
+pub(crate) fn needs_ask(msg: &Message, detail: Option<&MsgDetail>) -> bool {
+    matches!(msg.delivery, Some(Delivery::Acked | Delivery::Repeated))
+        || detail.is_some_and(|d| !d.repeats.is_empty())
+}
+
+/// The buttons of a message sheet page with what each does.
+fn msg_items(
+    msg: &Message,
+    detail: Option<&MsgDetail>,
+    page: MsgPage,
+) -> heapless::Vec<(Button, Action), 4> {
+    let mut v = heapless::Vec::new();
+    // At most 3 pushes on any path: the capacity cannot be exceeded.
+    let mut add = |label: &str, a: Action| {
+        let _ = v.push((Button::new(label), a));
+    };
+    match (page, msg.outgoing) {
+        (MsgPage::Info, false) => {
+            add("Path", Action::MsgPage);
+            add("Close", Action::Close);
+        }
+        (MsgPage::Info, true) => {
+            let tracked = detail.is_some_and(|d| d.repeats_tracked);
+            if msg.delivery == Some(Delivery::Sending) {
+                add("Close", Action::Close);
+            } else {
+                add(
+                    if Sheet::can_retry(msg) {
+                        "Retry"
+                    } else {
+                        "Resend"
+                    },
+                    if Sheet::can_retry(msg) {
+                        Action::Retry
+                    } else {
+                        Action::Resend
+                    },
+                );
+                add("Send as new", Action::SendNew);
+                if tracked {
+                    let n = detail.map_or(0, |d| d.repeats.len());
+                    let more = if detail.is_some_and(|d| d.repeats_more) {
+                        "+"
+                    } else {
+                        ""
+                    };
+                    let l = fmt!(28, "Repeats heard: {n}{more}");
+                    add(&l, Action::MsgPage);
+                } else {
+                    add("Close", Action::Close);
+                }
+            }
+        }
+        (MsgPage::Detail, false) => {
+            if matches!(msg.conv, ConvId::Dm(_)) {
+                let waiting = detail.is_some_and(|d| d.trace == TraceView::Waiting);
+                if waiting {
+                    add("Tracing...", Action::Keep);
+                } else {
+                    add("Trace route", Action::Trace);
+                }
+            }
+            add("Back", Action::MsgPage);
+        }
+        (MsgPage::Detail, true) => add("Back", Action::MsgPage),
+    }
+    v
+}
+
+fn ask_texts(kind: AskKind) -> (&'static str, &'static str, &'static str) {
+    match kind {
+        AskKind::Resend => (
+            "Send it again?",
+            "It was delivered already. Repeaters that saw it ignore the copy.",
+            "Send again",
+        ),
+        AskKind::SendNew => (
+            "Send as new?",
+            "It was delivered already. This sends the text as a new message.",
+            "Send as new",
+        ),
+        AskKind::Trace => (
+            "Send a trace?",
+            "This transmits on air. The result shows on the Path page.",
+            "Send trace",
+        ),
+    }
+}
+
 impl Sheet {
     /// Whether a message sheet offers Retry.
     pub fn can_retry(m: &Message) -> bool {
@@ -278,6 +597,7 @@ impl Sheet {
         match self {
             Sheet::Advert { sel }
             | Sheet::Message { sel, .. }
+            | Sheet::Ask { sel, .. }
             | Sheet::Dialog { sel, .. }
             | Sheet::Confirm { sel, .. } => *sel,
             Sheet::Contact { .. } => 0,
@@ -290,6 +610,7 @@ impl Sheet {
         match self {
             Sheet::Advert { sel }
             | Sheet::Message { sel, .. }
+            | Sheet::Ask { sel, .. }
             | Sheet::Dialog { sel, .. }
             | Sheet::Confirm { sel, .. } => {
                 *sel = sel.saturating_add_signed(d).min(n.saturating_sub(1));
@@ -301,7 +622,10 @@ impl Sheet {
     fn view_buttons(&self) -> usize {
         match self {
             Sheet::Advert { .. } => 3,
-            Sheet::Message { msg, .. } => 1 + usize::from(Sheet::can_retry(msg)),
+            Sheet::Message {
+                msg, page, detail, ..
+            } => msg_items(msg, detail.as_deref(), *page).len(),
+            Sheet::Ask { .. } => 2,
             Sheet::Contact { .. } => 1,
             Sheet::Dialog { kind, .. } => kind.buttons().len(),
             Sheet::Confirm { change, .. } => change.buttons().len(),
@@ -316,13 +640,17 @@ impl Sheet {
                 1 => Action::Flood,
                 _ => Action::Close,
             },
-            Sheet::Message { msg, sel, .. } => {
-                if Sheet::can_retry(msg) && *sel == 0 {
-                    Action::Retry
-                } else {
-                    Action::Close
-                }
-            }
+            Sheet::Message {
+                msg,
+                sel,
+                page,
+                detail,
+                ..
+            } => msg_items(msg, detail.as_deref(), *page)
+                .get(*sel)
+                .map_or(Action::Close, |(_, a)| *a),
+            Sheet::Ask { sel: 0, .. } => Action::AskYes,
+            Sheet::Ask { .. } => Action::Close,
             Sheet::Contact { .. } => Action::Close,
             Sheet::Dialog { kind, sel } => kind.action(*sel),
             Sheet::Confirm { sel: 0, .. } => Action::Confirm,
@@ -340,47 +668,113 @@ impl Sheet {
                 lines: Vec::new(),
                 note: Some("Flood costs more airtime."),
                 buttons: alloc::vec![
-                    Button { label: "Zero-hop" },
-                    Button { label: "Flood" },
-                    Button { label: "Cancel" },
+                    Button::new("Zero-hop"),
+                    Button::new("Flood"),
+                    Button::new("Cancel"),
                 ],
                 sel: *sel,
                 accent: theme::HOME,
             },
-            Sheet::Message { msg, sel, tz } => {
+            Sheet::Message {
+                msg,
+                sel,
+                tz,
+                page,
+                detail,
+            } => {
+                let d = detail.as_deref();
                 let mut lines = Vec::new();
-                lines.push(("Time", fmt!(40, "{}", format::date_time(msg.time, *tz))));
-                let route = match msg.route {
-                    Route::Direct => fmt!(40, "Direct"),
-                    Route::Flood { hops: 1 } => fmt!(40, "Flood, 1 hop"),
-                    Route::Flood { hops } => fmt!(40, "Flood, {hops} hops"),
-                    Route::Unknown => fmt!(40, "Unknown"),
-                };
-                if !(msg.outgoing && msg.route == Route::Unknown) {
-                    lines.push(("Route", route));
+                let mut body = None;
+                let title = HString::try_from(match (page, msg.outgoing) {
+                    (MsgPage::Info, _) => "Message",
+                    (MsgPage::Detail, false) => "Path",
+                    (MsgPage::Detail, true) => "Repeats",
+                })
+                .unwrap_or_default();
+                if *page == MsgPage::Info {
+                    lines.push(("Time", fmt!(40, "{}", format::date_time(msg.time, *tz))));
+                    if msg.outgoing {
+                        let mut st = fmt!(40, "");
+                        if let Some(dv) = msg.delivery {
+                            let _ = st.push_str(delivery_word(dv));
+                        }
+                        if msg.sent_as_flood {
+                            let _ = st.push_str(", as flood");
+                        }
+                        if msg.via_app {
+                            let _ = st.push_str(", phone");
+                        }
+                        lines.push(("Status", st));
+                    } else {
+                        let route = match msg.route {
+                            Route::Direct => fmt!(40, "Direct"),
+                            Route::Flood { hops } => {
+                                fmt!(40, "Flood, {hops} hop{}", if hops == 1 { "" } else { "s" })
+                            }
+                            Route::Unknown => fmt!(40, "Unknown"),
+                        };
+                        lines.push(("Route", route));
+                        let rssi = d.and_then(|d| d.rssi_dbm);
+                        match (msg.snr_x4, rssi) {
+                            (Some(s), Some(r)) => lines.push((
+                                "Signal",
+                                fmt!(40, "SNR {} dB, RSSI {r}", format::db_x4(s)),
+                            )),
+                            (Some(s), None) => {
+                                lines.push(("Signal", fmt!(40, "SNR {} dB", format::db_x4(s))))
+                            }
+                            (None, Some(r)) => lines.push(("Signal", fmt!(40, "RSSI {r} dBm"))),
+                            (None, None) => {}
+                        }
+                    }
+                } else {
+                    if msg.outgoing {
+                        let n = d.map_or(0, |d| d.repeats.len());
+                        let more = if d.is_some_and(|d| d.repeats_more) {
+                            "+"
+                        } else {
+                            ""
+                        };
+                        lines.push(("Heard", fmt!(40, "{n}{more} repeaters")));
+                    }
+                    body = Some(detail_body(msg, d));
                 }
-                if let Some(s) = msg.snr_x4 {
-                    lines.push(("SNR", fmt!(40, "{} dB", format::db_x4(s))));
-                }
-                if let Some(d) = msg.delivery {
-                    lines.push(("Status", fmt!(40, "{}", delivery_word(d))));
-                }
-                if msg.via_app {
-                    lines.push(("Via", fmt!(40, "Phone app")));
-                }
-                let mut buttons = Vec::new();
-                if Sheet::can_retry(msg) {
-                    buttons.push(Button { label: "Retry" });
-                }
-                buttons.push(Button { label: "Close" });
+                let body_h = body
+                    .as_deref()
+                    .map_or(0, |b| body_rows(b).min(BODY_ROWS_MAX) * BODY_LH);
+                let buttons = msg_items(msg, d, *page)
+                    .into_iter()
+                    .map(|(b, _)| b)
+                    .collect();
                 View {
                     w: SHEET_W,
-                    body: None,
-                    body_h: 0,
-                    title: fmt!(32, "Message"),
+                    body,
+                    body_h,
+                    title,
                     lines,
-                    note: msg.sent_as_flood.then_some("No path. Sent as flood."),
+                    note: None,
                     buttons,
+                    sel: *sel,
+                    accent: theme::CHATS,
+                }
+            }
+            Sheet::Ask { kind, msg, sel } => {
+                let (title, body, yes) = ask_texts(*kind);
+                let mut lines = Vec::new();
+                if *kind == AskKind::Trace {
+                    lines.push(("To", fmt!(40, "{}", msg.sender)));
+                }
+                let mut b: HString<BODY_MAX> = HString::new();
+                let _ = b.push_str(body);
+                let n = body_rows_dialog(&b);
+                View {
+                    w: DIALOG_W,
+                    body: Some(b),
+                    body_h: n * BODY_LH,
+                    title: HString::try_from(title).unwrap_or_default(),
+                    lines,
+                    note: None,
+                    buttons: alloc::vec![Button::new(yes), Button::new("Cancel")],
                     sel: *sel,
                     accent: theme::CHATS,
                 }
@@ -405,25 +799,21 @@ impl Sheet {
                     title: fmt!(32, "Contact"),
                     lines,
                     note: None,
-                    buttons: alloc::vec![Button { label: "Close" }],
+                    buttons: alloc::vec![Button::new("Close")],
                     sel: 0,
                     accent: theme::CONTACTS,
                 }
             }
             Sheet::Dialog { kind, sel } => {
                 let body = kind.body();
-                let f = Face::Small.font();
-                let mut n = 0;
-                text::wrap(&f, body, (DIALOG_W - 2 * SHEET_INSET) as u32, &mut |_| {
-                    n += 1
-                });
+                let n = body_rows_dialog(body);
                 let mut lines = Vec::new();
                 if let DialogKind::DeleteOld { count } = kind {
                     lines.push(("Folders", fmt!(40, "{count}")));
                 }
                 View {
                     w: DIALOG_W,
-                    body: Some(body),
+                    body: bstr(body),
                     body_h: n * BODY_LH,
                     title: fmt!(32, "{}", kind.title()),
                     lines,
@@ -431,7 +821,7 @@ impl Sheet {
                     buttons: kind
                         .buttons()
                         .iter()
-                        .map(|&label| Button { label })
+                        .map(|&label| Button::new(label))
                         .collect(),
                     sel: *sel,
                     accent: match kind {
@@ -443,14 +833,10 @@ impl Sheet {
             }
             Sheet::Confirm { change, sel } => {
                 let body = change.body();
-                let f = Face::Small.font();
-                let mut n = 0;
-                if let Some(b) = body {
-                    text::wrap(&f, b, (DIALOG_W - 2 * SHEET_INSET) as u32, &mut |_| n += 1);
-                }
+                let n = body.map_or(0, body_rows_dialog);
                 View {
                     w: DIALOG_W,
-                    body,
+                    body: body.and_then(bstr),
                     body_h: n * BODY_LH,
                     title: fmt!(32, "{}", change.title()),
                     lines: change.lines().into_iter().collect(),
@@ -458,7 +844,7 @@ impl Sheet {
                     buttons: change
                         .buttons()
                         .iter()
-                        .map(|&label| Button { label })
+                        .map(|&label| Button::new(label))
                         .collect(),
                     sel: *sel,
                     accent: theme::INFO,
@@ -490,6 +876,7 @@ impl Sheet {
         match self {
             Sheet::Advert { sel }
             | Sheet::Message { sel, .. }
+            | Sheet::Ask { sel, .. }
             | Sheet::Dialog { sel, .. }
             | Sheet::Confirm { sel, .. } => {
                 *sel = i.min(n.saturating_sub(1));
@@ -524,12 +911,14 @@ pub fn paint_sheet(p: &mut Paint<'_, '_>, sheet: &Sheet) {
     p.cell(
         r,
         |h| {
-            h.str(&v.title).usize(v.sel).str(v.body.unwrap_or(""));
+            h.str(&v.title)
+                .usize(v.sel)
+                .str(v.body.as_deref().unwrap_or(""));
             for (k, val) in &v.lines {
                 h.str(k).str(val);
             }
             for b in &v.buttons {
-                h.str(b.label);
+                h.str(&b.label);
             }
         },
         |c| {
@@ -554,12 +943,15 @@ pub fn paint_sheet(p: &mut Paint<'_, '_>, sheet: &Sheet) {
                 );
                 y += LINE_H;
             }
-            if let Some(b) = v.body {
+            if let Some(b) = v.body.as_deref() {
                 let f = Face::Small.font();
                 let mut row = 0;
                 text::wrap(&f, b, inner as u32, &mut |range| {
-                    let base = text::baseline_in(&f, y + row * BODY_LH, BODY_LH);
-                    text::draw(c, &f, x, base, &b[range], TEXT2);
+                    // A message page's paragraph is cut at its height.
+                    if row * BODY_LH < v.body_h {
+                        let base = text::baseline_in(&f, y + row * BODY_LH, BODY_LH);
+                        text::draw(c, &f, x, base, &b[range], TEXT2);
+                    }
                     row += 1;
                 });
                 y += v.body_h;
@@ -571,7 +963,7 @@ pub fn paint_sheet(p: &mut Paint<'_, '_>, sheet: &Sheet) {
             y += BTN_GAP;
             for (i, b) in v.buttons.iter().enumerate() {
                 let br = rect(x, y, inner, BTN_H);
-                widgets::button(c, br, b.label, i == v.sel, true, v.accent);
+                widgets::button(c, br, &b.label, i == v.sel, true, v.accent);
                 y += BTN_PITCH;
             }
         },

@@ -338,7 +338,7 @@ fn tapping_a_message_opens_its_details_and_close_keeps_the_scroll() {
         other => panic!("{other:?}"),
     }
     assert_eq!(ui.chat_ref().expect("chat").focus, Focus::Messages);
-    let by = sheet_button_y(&ui, 0);
+    let by = sheet_button_y(&ui, 1);
     tap(&mut ui, &mut n, 160, by, T0 + 2000);
     assert!(!ui.sheet_open());
     assert_eq!(ui.chat_ref().expect("chat").scroll, scroll);

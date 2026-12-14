@@ -28,7 +28,7 @@ use crate::screens::chat::{COMPOSE_HIT, DRAG_ROW_H, Focus, VIEW};
 use crate::screens::editor::{Ctx, Hit};
 use crate::screens::home;
 use crate::screens::lists;
-use crate::screens::overlay::{Sheet, SheetHit, TOAST_GUARD_MS, TOAST_HIT, TOAST_MS};
+use crate::screens::overlay::{MsgPage, SheetHit, TOAST_GUARD_MS, TOAST_HIT, TOAST_MS};
 use crate::screens::passphrase;
 use crate::screens::radio;
 use crate::screens::section;
@@ -527,13 +527,9 @@ impl Ui {
                 if let Some(chat) = self.chat.as_mut()
                     && let Some(m) = chat.msgs.iter().find(|m| m.id == id)
                 {
-                    let msg = alloc::boxed::Box::new(m.clone());
+                    let msg = m.clone();
                     chat.focus = Focus::Messages;
-                    self.sheet = Some(Sheet::Message {
-                        msg,
-                        sel: 0,
-                        tz: self.tz,
-                    });
+                    self.open_message_sheet(msg, MsgPage::Info, node);
                 }
             }
             Target::Pill => {

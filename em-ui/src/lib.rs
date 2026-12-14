@@ -24,6 +24,8 @@ pub mod logo;
 #[cfg(feature = "logogen")]
 pub mod logogen;
 pub mod model;
+#[cfg(test)]
+mod msgdetail_tests;
 pub mod paint;
 #[cfg(test)]
 mod polish_tests;

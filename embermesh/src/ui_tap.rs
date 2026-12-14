@@ -16,6 +16,7 @@ use zeroize::Zeroize;
 
 use meshcore::chat::{ChannelDetails, ContactInfo, MAX_TEXT_LEN};
 use meshcore::identity::GroupChannel;
+use meshcore::packet::Packet;
 
 use crate::role::Sys;
 use crate::ui::UiSnap;
@@ -27,6 +28,17 @@ pub const TAP_ACKS: usize = 8;
 /// Received packets the ring holds between two drains; when full the oldest goes (uncounted:
 /// the packet log is a view, not a record).
 pub const TAP_PKTS: usize = 16;
+/// Repeats heard (copies of a sent packet that came back through a repeater) the ring holds
+/// between two drains; when full the oldest goes.
+pub const TAP_HEARD: usize = 8;
+/// Trace results the ring holds between two drains.
+pub const TAP_TRACES: usize = 2;
+/// Bytes of a received message's path the ring keeps (more are cut; the hop count stays exact).
+pub const TAP_PATH: usize = 16;
+/// Hops of a trace result the ring keeps (more are cut).
+pub const TAP_TRACE_HOPS: usize = 16;
+/// Recent sent chat packets the role remembers for repeat counting and resending.
+pub const SENT_LOG: usize = 8;
 
 /// The PSK of the first-boot "Public" channel (`izOH6cXN6mrJ5e26oRXNcg==`).
 const PUBLIC_PSK: [u8; 16] = [
@@ -55,6 +67,11 @@ pub struct TapMsg<'a> {
     pub path_len: u8,
     /// Receive SNR in quarter dB.
     pub snr_x4: i8,
+    /// The repeater hashes of the flood path as received (the first [`TAP_PATH`] bytes; empty
+    /// for a direct message). The hop count and the hash size are in `path_len`.
+    pub path: &'a [u8],
+    /// Receive RSSI in dBm.
+    pub rssi_dbm: i16,
     /// The text as received: untrusted bytes, not necessarily UTF-8, cut to `MAX_TEXT_LEN`.
     /// A channel message carries the sender's `"name: "` prefix.
     pub text: &'a [u8],
@@ -85,9 +102,42 @@ pub struct TapSent<'a> {
     pub timeout_ms: u32,
     /// A direct message: it was flooded (no path known).
     pub flood: bool,
+    /// The packet hash of a flooded packet (all zero: not flooded, so nothing to count repeats
+    /// of or to resend).
+    pub hash: [u8; 8],
     /// The text: bytes as the app gave them, cut to `MAX_TEXT_LEN`. A channel message has no
     /// `"name: "` prefix.
     pub text: &'a [u8],
+}
+
+/// A copy of one of our flooded chat packets heard coming back through a repeater.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TapHeard {
+    /// The packet hash of the packet we sent.
+    pub hash: [u8; 8],
+    /// The last hop of the copy's path: the repeater we heard it from (first `size` bytes).
+    pub hop: [u8; 3],
+    /// Bytes per hop hash (1 to 3).
+    pub size: u8,
+    /// Receive SNR in quarter dB.
+    pub snr_x4: i8,
+}
+
+/// The answer to a trace the screen sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TapTrace {
+    /// The tag the trace was sent with.
+    pub tag: u32,
+    /// Bytes per hop hash (1 to 3).
+    pub size: u8,
+    /// Hops kept (at most [`TAP_TRACE_HOPS`]).
+    pub hops: u8,
+    /// The hop hashes, `hops * size` bytes.
+    pub hashes: [u8; TAP_TRACE_HOPS * 3],
+    /// SNR in quarter dB each hop heard the packet at.
+    pub snrs: [i8; TAP_TRACE_HOPS],
+    /// The SNR at which we heard the packet coming back.
+    pub end_snr_x4: i8,
 }
 
 /// Who sent a received packet, as far as its unencrypted bytes tell.
@@ -165,6 +215,15 @@ pub trait TapSink {
     fn packet(&mut self, p: &TapPacket) {
         let _ = p;
     }
+    /// A copy of a flooded chat packet we sent, heard through a repeater. The default ignores
+    /// it.
+    fn heard(&mut self, h: &TapHeard) {
+        let _ = h;
+    }
+    /// The answer to a trace the screen sent. The default ignores it.
+    fn trace(&mut self, t: &TapTrace) {
+        let _ = t;
+    }
 }
 
 /// One recorded message, stored as plain bytes so an empty slot is all zero. The text is wiped
@@ -180,6 +239,11 @@ struct TapSlot {
     snr_x4: i8,
     len: u8,
     text: [u8; MAX_TEXT_LEN],
+    /// Received: the first bytes of the flood path and the RSSI. Sent: `path[..8]` is the packet
+    /// hash of a flooded packet (zero: none).
+    path: [u8; TAP_PATH],
+    path_n: u8,
+    rssi_dbm: i16,
     /// 0: received; 1: sent by the app (`sender_ts` is its timestamp, `path_len` the retry
     /// number).
     dir: u8,
@@ -199,6 +263,9 @@ impl TapSlot {
         snr_x4: 0,
         len: 0,
         text: [0; MAX_TEXT_LEN],
+        path: [0; TAP_PATH],
+        path_n: 0,
+        rssi_dbm: 0,
         dir: 0,
         ack: 0,
         timeout_ms: 0,
@@ -216,6 +283,9 @@ impl TapSlot {
     fn wipe(&mut self) {
         self.text.zeroize();
         self.len = 0;
+        self.path = [0; TAP_PATH];
+        self.path_n = 0;
+        self.rssi_dbm = 0;
         self.sender_ts = 0;
         self.dir = 0;
         self.ack = 0;
@@ -234,6 +304,8 @@ pub struct TapRing {
     len: u8,
     acks: Deque<(u32, u32), TAP_ACKS>,
     pkts: Deque<TapPacket, TAP_PKTS>,
+    heard: Deque<TapHeard, TAP_HEARD>,
+    traces: Deque<TapTrace, TAP_TRACES>,
     dropped: u16,
 }
 
@@ -264,6 +336,8 @@ impl TapRing {
             len: 0,
             acks: Deque::new(),
             pkts: Deque::new(),
+            heard: Deque::new(),
+            traces: Deque::new(),
             dropped: 0,
         }
     }
@@ -296,6 +370,20 @@ impl TapRing {
         s.snr_x4 = snr_x4;
     }
 
+    /// Adds how the message just recorded by [`TapRing::push_msg`] was received: the flood path
+    /// hashes (the first [`TAP_PATH`] bytes are kept) and the RSSI.
+    pub fn note_rx(&mut self, path: &[u8], rssi_dbm: i16) {
+        if self.len == 0 {
+            return;
+        }
+        let i = (usize::from(self.head) + usize::from(self.len) - 1) % TAP_MSGS;
+        let s = &mut self.slots[i];
+        let n = path.len().min(TAP_PATH);
+        s.path[..n].copy_from_slice(&path[..n]);
+        s.path_n = n as u8; // at most TAP_PATH (16)
+        s.rssi_dbm = rssi_dbm;
+    }
+
     /// Records a message the phone app sent (call it only for a send that went out). For a
     /// direct message `ack`, `timeout_ms` and `flood` are the expected ACK, its wait and whether
     /// it was flooded; a channel message has `ack` 0. The text is cut to `MAX_TEXT_LEN` bytes.
@@ -310,6 +398,7 @@ impl TapRing {
         s.ack = m.ack;
         s.timeout_ms = m.timeout_ms;
         s.flood = m.flood;
+        s.path[..8].copy_from_slice(&m.hash);
     }
 
     /// The next free slot (the oldest message goes, counted, when the ring is full), set to
@@ -330,6 +419,9 @@ impl TapRing {
         s.ack = 0;
         s.timeout_ms = 0;
         s.flood = false;
+        s.path = [0; TAP_PATH];
+        s.path_n = 0;
+        s.rssi_dbm = 0;
         s.text[..n].copy_from_slice(&text[..n]);
         s.text[n..].fill(0);
         s.len = n as u8; // at most MAX_TEXT_LEN (160)
@@ -355,6 +447,24 @@ impl TapRing {
         let _ = self.pkts.push_back(p);
     }
 
+    /// Records a repeat heard; when full the oldest goes.
+    pub fn push_heard(&mut self, h: TapHeard) {
+        if self.heard.is_full() {
+            self.heard.pop_front();
+        }
+        // Cannot fail: a slot was freed above.
+        let _ = self.heard.push_back(h);
+    }
+
+    /// Records a trace answer; when full the oldest goes.
+    pub fn push_trace(&mut self, t: TapTrace) {
+        if self.traces.is_full() {
+            self.traces.pop_front();
+        }
+        // Cannot fail: a slot was freed above.
+        let _ = self.traces.push_back(t);
+    }
+
     /// Hands everything recorded to `sink` (messages, then ACKs, then packets, oldest first,
     /// then the drop count) and empties the ring, wiping each text in its slot.
     pub fn drain(&mut self, sink: &mut dyn TapSink) {
@@ -370,6 +480,7 @@ impl TapRing {
                     ack: s.ack,
                     timeout_ms: s.timeout_ms,
                     flood: s.flood,
+                    hash: s.path[..8].try_into().unwrap_or([0; 8]),
                     text,
                 });
             } else {
@@ -379,6 +490,8 @@ impl TapRing {
                     sender_ts: s.sender_ts,
                     path_len: s.path_len,
                     snr_x4: s.snr_x4,
+                    path: &s.path[..usize::from(s.path_n)],
+                    rssi_dbm: s.rssi_dbm,
                     text,
                 });
             }
@@ -390,6 +503,12 @@ impl TapRing {
         while let Some(p) = self.pkts.pop_front() {
             sink.packet(&p);
         }
+        while let Some(h) = self.heard.pop_front() {
+            sink.heard(&h);
+        }
+        while let Some(t) = self.traces.pop_front() {
+            sink.trace(&t);
+        }
         if self.dropped != 0 {
             sink.dropped(core::mem::take(&mut self.dropped));
         }
@@ -397,7 +516,12 @@ impl TapRing {
 
     /// Whether nothing is waiting.
     pub fn is_empty(&self) -> bool {
-        self.len == 0 && self.acks.is_empty() && self.pkts.is_empty() && self.dropped == 0
+        self.len == 0
+            && self.acks.is_empty()
+            && self.pkts.is_empty()
+            && self.heard.is_empty()
+            && self.traces.is_empty()
+            && self.dropped == 0
     }
 }
 
@@ -406,6 +530,125 @@ impl Drop for TapRing {
         for s in &mut self.slots {
             s.wipe();
         }
+    }
+}
+
+/// One remembered flooded chat packet.
+#[derive(Clone)]
+struct SentSlot {
+    hash: [u8; 8],
+    pkt: Packet,
+    codes: Option<[u16; 2]>,
+    size: u8,
+}
+
+/// The last [`SENT_LOG`] flooded chat packets this node sent (channel messages and direct
+/// messages that went out as a flood), kept so that copies coming back through a repeater can
+/// be told from other traffic, and so a packet can be flooded again byte for byte. The oldest
+/// goes when it is full. The payload is encrypted: no message text is kept here.
+#[derive(Default)]
+pub struct SentLog {
+    slots: heapless::Vec<SentSlot, SENT_LOG>,
+    /// The hash of the packet recorded last and not yet taken (all zero: none).
+    last: [u8; 8],
+}
+
+impl core::fmt::Debug for SentLog {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SentLog")
+            .field("len", &self.slots.len())
+            .finish()
+    }
+}
+
+impl SentLog {
+    /// An empty log.
+    pub const fn new() -> Self {
+        Self {
+            slots: heapless::Vec::new(),
+            last: [0; 8],
+        }
+    }
+
+    /// Whether `payload_type` is a chat packet (a direct or a channel text).
+    pub fn is_chat(payload_type: u8) -> bool {
+        use meshcore::consts::{PAYLOAD_TYPE_GRP_TXT, PAYLOAD_TYPE_TXT_MSG};
+        payload_type == PAYLOAD_TYPE_TXT_MSG || payload_type == PAYLOAD_TYPE_GRP_TXT
+    }
+
+    /// Remembers a chat packet about to be flooded with `codes` and `size`-byte hop hashes, and
+    /// returns its hash. Anything else is not kept (all zero comes back). The packet is taken
+    /// as built, before its route and path are set.
+    #[inline(never)]
+    pub fn record(&mut self, pkt: &Packet, codes: Option<[u16; 2]>, size: u8) -> [u8; 8] {
+        if !Self::is_chat(pkt.payload_type()) {
+            return [0; 8];
+        }
+        let hash = pkt.packet_hash();
+        if let Some(i) = self.slots.iter().position(|s| s.hash == hash) {
+            self.slots.remove(i);
+        }
+        if self.slots.is_full() {
+            self.slots.remove(0);
+        }
+        // Cannot fail: a slot was freed above.
+        let _ = self.slots.push(SentSlot {
+            hash,
+            pkt: pkt.clone(),
+            codes,
+            size,
+        });
+        self.last = hash;
+        hash
+    }
+
+    /// The hash recorded since the last call, or all zero.
+    pub fn take_last(&mut self) -> [u8; 8] {
+        core::mem::take(&mut self.last)
+    }
+
+    /// Whether any packet is remembered.
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// Whether `hash` is one of ours.
+    pub fn knows(&self, hash: &[u8; 8]) -> bool {
+        self.slots.iter().any(|s| s.hash == *hash)
+    }
+
+    /// The packet, transport codes and hop hash size recorded under `hash`.
+    pub fn get(&self, hash: &[u8; 8]) -> Option<(&Packet, Option<[u16; 2]>, u8)> {
+        self.slots
+            .iter()
+            .find(|s| s.hash == *hash)
+            .map(|s| (&s.pkt, s.codes, s.size))
+    }
+
+    /// The repeat a received packet is, if it is a flooded copy of one of ours that came back
+    /// through at least one repeater: the packet hash, and the last hop.
+    #[inline(never)]
+    pub fn heard(&self, p: &Packet) -> Option<TapHeard> {
+        if self.slots.is_empty() || !p.is_route_flood() || !Self::is_chat(p.payload_type()) {
+            return None;
+        }
+        let n = usize::from(p.path_hash_count());
+        let size = usize::from(p.path_hash_size());
+        if n == 0 || size > 3 || n * size > p.path.len() {
+            return None;
+        }
+        let hash = p.packet_hash();
+        if !self.knows(&hash) {
+            return None;
+        }
+        let mut hop = [0u8; 3];
+        hop[..size].copy_from_slice(&p.path[(n - 1) * size..n * size]);
+        Some(TapHeard {
+            hash,
+            hop,
+            size: size as u8, // at most 3
+            snr_x4: p.snr_q4,
+        })
     }
 }
 
@@ -436,6 +679,19 @@ pub enum UiCommand<'a> {
         /// Flooded (else zero hop).
         flood: bool,
     },
+    /// Floods a sent chat packet again, byte for byte (a channel message, or a direct message
+    /// that went out as a flood). Repeaters that saw it drop it as a duplicate; ones that
+    /// missed it carry it on.
+    Resend {
+        /// The packet hash [`UiReply::ChannelSent`] or [`UiReply::DmSent`] reported.
+        hash: [u8; 8],
+    },
+    /// Sends a trace along the known path to a contact and back; the answer arrives through
+    /// [`TapSink::trace`].
+    Trace {
+        /// The contact, by the first six bytes of its key.
+        to: [u8; 6],
+    },
 }
 
 /// Why the role did not run a [`UiCommand`].
@@ -451,6 +707,8 @@ pub enum UiRefusal {
     TooLong,
     /// No packet could be built (the pool is empty).
     NoPacket,
+    /// There is no known path to trace.
+    NoPath,
 }
 
 /// What a [`UiCommand`] did.
@@ -466,14 +724,27 @@ pub enum UiReply {
         flood: bool,
         /// How long to wait for the ACK, ms.
         timeout_ms: u32,
+        /// The packet hash when it was flooded (all zero: it went along a path).
+        hash: [u8; 8],
     },
     /// The channel message was queued for the radio.
     ChannelSent {
         /// Its timestamp.
         ts: u32,
+        /// Its packet hash.
+        hash: [u8; 8],
     },
     /// The advert was queued for the radio.
     AdvertSent,
+    /// The packet was flooded again.
+    Resent,
+    /// The trace was queued for the radio.
+    TraceSent {
+        /// Its tag; the answer carries it.
+        tag: u32,
+        /// How long to wait for the answer, ms.
+        timeout_ms: u32,
+    },
     /// Not done.
     Refused(UiRefusal),
 }
@@ -926,6 +1197,7 @@ pub use meshcore::chat::CONTACT_RECORD_SIZE;
 
 #[cfg(test)]
 mod tests {
+    use std::vec;
     use std::vec::Vec;
 
     use super::*;
@@ -1170,6 +1442,7 @@ mod tests {
             ack,
             timeout_ms: 7000,
             flood: true,
+            hash: [0; 8],
             text,
         }
     }
@@ -1270,5 +1543,144 @@ mod tests {
         ch.secret[20] = 1;
         assert!(!channel_kind_is_public(&ch));
         assert!(!channel_kind_is_public(&GroupChannel::default()));
+    }
+
+    // ---- SentLog and the detail records ------------------------------------------------------
+
+    use meshcore::consts::{
+        PAYLOAD_TYPE_ADVERT, PAYLOAD_TYPE_GRP_TXT, PAYLOAD_TYPE_TXT_MSG, PH_TYPE_SHIFT,
+        ROUTE_TYPE_DIRECT, ROUTE_TYPE_FLOOD,
+    };
+
+    fn chat_packet(ty: u8, seed: u8) -> Packet {
+        let mut p = Packet::new();
+        p.header = (ty << PH_TYPE_SHIFT) | ROUTE_TYPE_FLOOD;
+        p.payload[..4].copy_from_slice(&[seed, 2, 3, 4]);
+        p.payload_len = 4;
+        p
+    }
+
+    #[test]
+    fn only_chat_packets_are_remembered() {
+        let mut l = SentLog::new();
+        assert_eq!(
+            l.record(&chat_packet(PAYLOAD_TYPE_ADVERT, 1), None, 1),
+            [0; 8]
+        );
+        assert!(l.is_empty() && l.take_last() == [0; 8]);
+        let h = l.record(&chat_packet(PAYLOAD_TYPE_GRP_TXT, 1), Some([7, 0]), 2);
+        assert_ne!(h, [0; 8]);
+        assert_eq!(l.take_last(), h);
+        assert_eq!(l.take_last(), [0; 8], "taken once");
+        let (p, codes, size) = l.get(&h).expect("kept");
+        assert_eq!((p.payload[0], codes, size), (1, Some([7, 0]), 2));
+        assert!(l.knows(&h) && !l.knows(&[9; 8]));
+    }
+
+    #[test]
+    fn the_log_keeps_the_last_eight_and_a_repeated_packet_once() {
+        let mut l = SentLog::new();
+        let hs: Vec<[u8; 8]> = (0..9)
+            .map(|i| l.record(&chat_packet(PAYLOAD_TYPE_TXT_MSG, i), None, 1))
+            .collect();
+        assert!(!l.knows(&hs[0]), "the oldest went");
+        assert!(hs[1..].iter().all(|h| l.knows(h)));
+        // Recording the same packet again does not use a second slot.
+        l.record(&chat_packet(PAYLOAD_TYPE_TXT_MSG, 5), None, 1);
+        assert!(l.knows(&hs[1]), "nothing else was evicted");
+    }
+
+    #[test]
+    fn a_copy_is_heard_only_when_flooded_back_through_a_repeater() {
+        let mut l = SentLog::new();
+        let sent = chat_packet(PAYLOAD_TYPE_GRP_TXT, 1);
+        let hash = l.record(&sent, None, 1);
+        let mut echo = sent.clone();
+        // No hop yet: our own transmission, not a repeat.
+        assert_eq!(l.heard(&echo), None);
+        echo.path[..2].copy_from_slice(&[0xAA, 0xBB]);
+        echo.path_len = 2;
+        let h = l.heard(&echo).expect("a repeat");
+        assert_eq!((h.hash, h.hop[0], h.size), (hash, 0xBB, 1));
+        // Two-byte hashes: the last hop is the last two bytes.
+        echo.path[..4].copy_from_slice(&[1, 2, 3, 4]);
+        echo.path_len = 0x40 | 2;
+        let h = l.heard(&echo).expect("a repeat");
+        assert_eq!((&h.hop[..2], h.size), (&[3u8, 4][..], 2));
+        // Another packet, a direct route, or another payload type: not ours.
+        let mut other = echo.clone();
+        other.payload[0] = 99;
+        assert_eq!(l.heard(&other), None);
+        let mut direct = echo.clone();
+        direct.header = (PAYLOAD_TYPE_GRP_TXT << PH_TYPE_SHIFT) | ROUTE_TYPE_DIRECT;
+        assert_eq!(l.heard(&direct), None);
+        let mut advert = echo.clone();
+        advert.header = (PAYLOAD_TYPE_ADVERT << PH_TYPE_SHIFT) | ROUTE_TYPE_FLOOD;
+        assert_eq!(l.heard(&advert), None);
+        // Four-byte hashes do not exist for chat; refused rather than cut.
+        echo.path_len = 0xC0 | 1;
+        assert_eq!(l.heard(&echo), None);
+    }
+
+    #[test]
+    fn the_ring_hands_over_the_path_the_hash_and_the_heard_copies() {
+        #[derive(Default)]
+        struct S {
+            paths: Vec<(Vec<u8>, i16)>,
+            hashes: Vec<[u8; 8]>,
+            heard: Vec<TapHeard>,
+            traces: Vec<TapTrace>,
+        }
+        impl TapSink for S {
+            fn message(&mut self, m: &TapMsg<'_>) {
+                self.paths.push((m.path.to_vec(), m.rssi_dbm));
+            }
+            fn sent(&mut self, m: &TapSent<'_>) {
+                self.hashes.push(m.hash);
+            }
+            fn acked(&mut self, _: u32, _: u32) {}
+            fn dropped(&mut self, _: u16) {}
+            fn heard(&mut self, h: &TapHeard) {
+                self.heard.push(*h);
+            }
+            fn trace(&mut self, t: &TapTrace) {
+                self.traces.push(*t);
+            }
+        }
+        let mut r = TapRing::new();
+        r.push_msg(TapFrom::Channel(0), 0, 1, 2, 3, b"a");
+        r.note_rx(&[1, 2, 3], -90);
+        // A path longer than the ring keeps is cut; the next message starts clean.
+        r.push_msg(TapFrom::Channel(0), 0, 2, 2, 3, b"b");
+        r.note_rx(&[7; 40], -91);
+        r.push_msg(TapFrom::Channel(0), 0, 3, 0xFF, 3, b"c");
+        r.push_sent(&sent_msg(TapFrom::Channel(1), 5, 0, b"d"));
+        for i in 0..(TAP_HEARD as u8 + 2) {
+            r.push_heard(TapHeard {
+                hash: [i; 8],
+                ..TapHeard::default()
+            });
+        }
+        let t = TapTrace {
+            tag: 9,
+            size: 1,
+            hops: 0,
+            hashes: [0; TAP_TRACE_HOPS * 3],
+            snrs: [0; TAP_TRACE_HOPS],
+            end_snr_x4: 4,
+        };
+        r.push_trace(t);
+        assert!(!r.is_empty());
+        let mut s = S::default();
+        r.drain(&mut s);
+        assert_eq!(
+            s.paths,
+            [(vec![1, 2, 3], -90), (vec![7; TAP_PATH], -91), (vec![], 0)]
+        );
+        assert_eq!(s.hashes, [[0; 8]]);
+        assert_eq!(s.heard.len(), TAP_HEARD, "the oldest went when full");
+        assert_eq!(s.heard[0].hash, [2; 8]);
+        assert_eq!(s.traces, [t]);
+        assert!(r.is_empty());
     }
 }

@@ -617,7 +617,7 @@ impl UiBridge {
                 }
             }
             // Newest activity first, as the bridge keeps them.
-            convs.sort_unstable_by_key(|c| core::cmp::Reverse(c.last.0));
+            super::small_sort::sort_by_key(&mut convs, |c| core::cmp::Reverse(c.last.0));
             let done = self
                 .with(|s| {
                     if !ring.adopt(&mut s.hist) {

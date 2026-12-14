@@ -45,9 +45,11 @@
 
 mod convert;
 mod history;
+mod repeats;
 #[cfg(any(test, feature = "sd"))]
 pub mod sd;
 mod settings;
+mod small_sort;
 
 #[cfg(any(test, feature = "sd"))]
 pub use sd::{SD, SdShared, Snapshot};
@@ -65,14 +67,15 @@ use em_ui::model::{
 use em_ui::model::{
     DisplayPrefs, KeyPrefix, SetError, SettingId, SettingResult, SettingState, SettingValue,
 };
+use em_ui::model::{HOPS_MAX, Hop, MsgDetail, TraceView};
 #[cfg(test)]
 use em_ui::model::{KeyList, Reason, SetOutcome, SettingKind};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embermesh::role::{MeshEvent, Sys};
 use embermesh::ui_tap::{
-    NodeFacts, TapFrom, TapMsg, TapPacket, TapPktFrom, TapSent, TapSink, UiCommand, UiRefusal,
-    UiReply, UiRole, UiSetting, UiSettingReply,
+    NodeFacts, TAP_PATH, TapFrom, TapHeard, TapMsg, TapPacket, TapPktFrom, TapSent, TapSink,
+    TapTrace, UiCommand, UiRefusal, UiReply, UiRole, UiSetting, UiSettingReply,
 };
 use meshcore::chat::MAX_TEXT_LEN;
 use meshcore::txt::{TXT_TYPE_PLAIN, TXT_TYPE_SIGNED_PLAIN};
@@ -191,7 +194,42 @@ enum Pending {
     Advert {
         flood: bool,
     },
+    /// Flood the packet of channel message `id` again, byte for byte.
+    Resend {
+        id: MsgId,
+        hash: [u8; 8],
+    },
+    /// Trace the path to the sender of message `id`.
+    Trace {
+        id: MsgId,
+        to: [u8; 6],
+    },
 }
+
+/// The trace the user asked for on a message (one at a time).
+struct TraceSlot {
+    id: MsgId,
+    /// The tag it was sent with (0 until the role has sent it).
+    tag: u32,
+    state: TraceState,
+    /// When to give up waiting (ms clock).
+    deadline: u32,
+}
+
+#[derive(Clone, Copy)]
+enum TraceState {
+    /// Asked for; the role has not sent it yet.
+    Queued,
+    /// Sent; no answer yet.
+    Waiting,
+    TimedOut,
+    /// The role could not send it.
+    Failed,
+    Done(TapTrace),
+}
+
+/// How long past the estimated round trip a trace is waited for, in ms.
+const TRACE_SLACK_MS: u32 = 2000;
 
 /// Everything the bridge keeps (heap).
 struct State {
@@ -205,6 +243,10 @@ struct State {
     /// The role's table counter at the last copy (`None`: never copied).
     tables_gen: Option<u32>,
     pending: heapless::Deque<Pending, PENDING_CAP>,
+    /// Repeaters heard re-transmitting our recent flooded sends.
+    repeats: repeats::Repeats,
+    /// The trace asked for last.
+    trace: Option<TraceSlot>,
     /// Sends waiting for their ACK, with the deadline (ms).
     inflight: heapless::Vec<(MsgId, u32), INFLIGHT_CAP>,
     events: heapless::Deque<NodeEvent, EVENTS_CAP>,
@@ -267,6 +309,8 @@ impl State {
             channels: Vec::new(),
             tables_gen: None,
             pending: heapless::Deque::new(),
+            repeats: repeats::Repeats::new(),
+            trace: None,
             inflight: heapless::Vec::new(),
             events: heapless::Deque::new(),
             events_pushed: 0,
@@ -365,9 +409,16 @@ impl State {
         if let Some((old, conv)) = evicted {
             self.inflight.retain(|(i, _)| *i != old);
             self.pending.retain(|p| match p {
-                Pending::Dm { id, .. } | Pending::Channel { id, .. } => *id != old,
+                Pending::Dm { id, .. }
+                | Pending::Channel { id, .. }
+                | Pending::Resend { id, .. }
+                | Pending::Trace { id, .. } => *id != old,
                 Pending::Advert { .. } => true,
             });
+            self.repeats.forget(old);
+            if self.trace.as_ref().is_some_and(|t| t.id == old) {
+                self.trace = None;
+            }
             // A read conversation whose newest message was evicted has none left: forget it.
             if let Some(i) = self.convs.iter().position(|c| c.id == conv)
                 && self.convs[i].unread == 0
@@ -386,9 +437,15 @@ impl State {
     /// Moves a message to delivery state `d`. Acked is final: an ACK proves delivery, so a
     /// late timeout or a retry's reply never takes it back.
     fn set_delivery(&mut self, id: MsgId, d: Delivery) {
+        self.put_delivery(id, d, false);
+    }
+
+    /// [`Self::set_delivery`]; with `force`, a message already acked may move too (the user
+    /// asked to send it again, and its new attempt gets its own ACK).
+    fn put_delivery(&mut self, id: MsgId, d: Delivery, force: bool) {
         if let Some(e) = self.hist.get_mut(id)
             && e.delivery != Some(d)
-            && e.delivery != Some(Delivery::Acked)
+            && (force || e.delivery != Some(Delivery::Acked))
         {
             e.delivery = Some(d);
             bump(&mut self.revs.messages);
@@ -434,6 +491,17 @@ impl State {
             snr_x4: Some(m.snr_x4),
         });
         text.zeroize();
+        if let Some(e) = self.hist.get_mut(id) {
+            let n = m.path.len().min(TAP_PATH);
+            let mut bytes = [0u8; TAP_PATH];
+            bytes[..n].copy_from_slice(&m.path[..n]);
+            e.rx = Some(history::RxPath {
+                path_len: m.path_len,
+                n: n as u8, // at most TAP_PATH (16)
+                bytes,
+                rssi_dbm: m.rssi_dbm,
+            });
+        }
         #[cfg(any(test, feature = "sd"))]
         self.journal_msg(id);
         self.touch(conv, id, m.sender_ts, true);
@@ -512,7 +580,9 @@ impl State {
             let p = self.pending.pop_front()?;
             let id = match p {
                 Pending::Dm { id, .. } | Pending::Channel { id, .. } => id,
-                Pending::Advert { .. } => return Some((p, 0)),
+                Pending::Advert { .. } | Pending::Resend { .. } | Pending::Trace { .. } => {
+                    return Some((p, 0));
+                }
             };
             // Gone from the history (evicted): nothing to send.
             let Some(e) = self.hist.get(id) else { continue };
@@ -565,6 +635,7 @@ impl State {
         }
         if let Some(id) = self.hist.find_app_send(conv, m.ts, &text, DEDUP_SCAN) {
             text.zeroize();
+            self.note_sent_hash(id, m.hash);
             // A channel send has no ACK to follow; a delivered message stays delivered.
             if dm
                 && m.ack != 0
@@ -595,6 +666,7 @@ impl State {
             e.attempt = m.attempt;
             e.sent_as_flood = dm && m.flood;
         }
+        self.note_sent_hash(id, m.hash);
         if dm && m.ack != 0 {
             self.track_dm(
                 id,
@@ -611,6 +683,141 @@ impl State {
         self.event(NodeEvent::NewMessage { conv, id });
     }
 
+    /// Message `id` went out as the flooded packet `hash` (all zero: not flooded): counts its
+    /// repeats from now on, and remembers the hash for a resend.
+    fn note_sent_hash(&mut self, id: MsgId, hash: [u8; 8]) {
+        if let Some(e) = self.hist.get_mut(id) {
+            e.sent_hash = hash;
+        }
+        if hash == [0; 8] {
+            self.repeats.forget(id);
+        } else {
+            self.repeats.track(id, hash);
+        }
+    }
+
+    /// A copy of one of our flooded sends came back through a repeater.
+    fn on_heard(&mut self, h: &TapHeard) {
+        if let Some(id) = self.repeats.heard(h) {
+            self.event(NodeEvent::Detail { id });
+        }
+    }
+
+    /// The answer to the trace we sent came back.
+    fn on_trace(&mut self, t: &TapTrace) {
+        if let Some(slot) = self.trace.as_mut()
+            && slot.tag == t.tag
+            && matches!(slot.state, TraceState::Waiting)
+        {
+            slot.state = TraceState::Done(*t);
+            let id = slot.id;
+            self.event(NodeEvent::Detail { id });
+        }
+    }
+
+    /// A hop's hash as the sheet shows it: the name of the one known contact whose key starts
+    /// with it (repeaters first: a hop is a repeater), or flagged ambiguous when several do.
+    #[inline(never)]
+    fn hop(&self, hash: &[u8], snr_x4: Option<i8>) -> Hop {
+        let size = hash.len().min(3);
+        let mut h = [0u8; 3];
+        h[..size].copy_from_slice(&hash[..size]);
+        // One pass: how many contacts match, and the first; the same for repeaters alone.
+        let (mut any, mut rep) = ((0usize, None), (0usize, None));
+        for c in self.contacts.iter().filter(|c| c.key8[..size] == h[..size]) {
+            any.0 += 1;
+            any.1.get_or_insert(c);
+            if c.kind == ContactKind::Repeater {
+                rep.0 += 1;
+                rep.1.get_or_insert(c);
+            }
+        }
+        let (n, first) = if rep.0 > 0 { rep } else { any };
+        let name = first.filter(|_| n == 1).map(|c| c.name.clone());
+        Hop {
+            hash: h,
+            size: size as u8, // at most 3
+            name,
+            ambiguous: n > 1,
+            snr_x4,
+        }
+    }
+
+    /// What the message sheet shows beyond the message.
+    fn detail(&self, id: MsgId) -> Option<MsgDetail> {
+        let e = self.hist.get(id)?;
+        let mut d = MsgDetail {
+            hops: heapless::Vec::new(),
+            hop_count: 0,
+            rssi_dbm: None,
+            repeats: heapless::Vec::new(),
+            repeats_more: false,
+            repeats_tracked: false,
+            can_resend: false,
+            trace: TraceView::Idle,
+        };
+        if e.outgoing {
+            if let Some(slot) = self.repeats.get(id) {
+                d.repeats_tracked = true;
+                d.repeats_more = slot.more;
+                for r in &slot.heard {
+                    let _ = d
+                        .repeats
+                        .push(self.hop(&r.hop[..usize::from(r.size)], None));
+                }
+            }
+            d.can_resend = match e.conv {
+                ConvId::Channel(_) => d.repeats_tracked,
+                ConvId::Dm(_) => e.ts_known,
+            };
+        } else if let Some(rx) = &e.rx {
+            if rx.path_len != meshcore::chat::OUT_PATH_UNKNOWN {
+                let size = usize::from(rx.path_len >> meshcore::consts::PATH_SIZE_SHIFT) + 1;
+                d.hop_count = rx.path_len & meshcore::consts::PATH_COUNT_MASK;
+                for h in rx.bytes[..usize::from(rx.n)].chunks_exact(size.min(3)) {
+                    if d.hops.is_full() {
+                        break;
+                    }
+                    let _ = d.hops.push(self.hop(h, None));
+                }
+            }
+            d.rssi_dbm = Some(rx.rssi_dbm);
+            if let Some(t) = self.trace.as_ref().filter(|t| t.id == id) {
+                d.trace = match &t.state {
+                    TraceState::Queued | TraceState::Waiting => TraceView::Waiting,
+                    TraceState::TimedOut => TraceView::TimedOut,
+                    TraceState::Failed => TraceView::Failed,
+                    TraceState::Done(t) => self.trace_view(t),
+                };
+            }
+        }
+        Some(d)
+    }
+
+    /// A trace answer as hops with the SNR each heard the packet at, then this node: the SNR
+    /// we heard the last transmission at.
+    #[inline(never)]
+    fn trace_view(&self, t: &TapTrace) -> TraceView {
+        let size = usize::from(t.size).clamp(1, 3);
+        let n = usize::from(t.hops).min(HOPS_MAX);
+        let mut hops = heapless::Vec::new();
+        for i in 0..n {
+            let h = self.hop(&t.hashes[i * size..(i + 1) * size], Some(t.snrs[i]));
+            let _ = hops.push(h);
+        }
+        let _ = hops.push(Hop {
+            hash: [0; 3],
+            size: 0,
+            name: Some(convert::name(b"me")),
+            ambiguous: false,
+            snr_x4: Some(t.end_snr_x4),
+        });
+        TraceView::Done {
+            hops: Box::new(hops),
+            end_snr_x4: t.end_snr_x4,
+        }
+    }
+
     /// Records what the role did with a command.
     fn apply(&mut self, p: Pending, r: UiReply, now: u32) {
         match (p, r) {
@@ -621,6 +828,7 @@ impl State {
                     ack,
                     flood,
                     timeout_ms,
+                    hash,
                 },
             ) => {
                 if self
@@ -631,17 +839,37 @@ impl State {
                     return;
                 }
                 self.track_dm(id, ts, attempt, ack, flood, now.wrapping_add(timeout_ms));
+                self.note_sent_hash(id, hash);
             }
-            (Pending::Channel { id, .. }, UiReply::ChannelSent { ts }) => {
+            (Pending::Channel { id, .. }, UiReply::ChannelSent { ts, hash }) => {
                 if let Some(e) = self.hist.get_mut(id) {
                     e.time = ts;
                     e.ts_known = true;
                 }
+                self.note_sent_hash(id, hash);
                 // A channel message ends at Sent: nobody acknowledges it.
                 self.set_delivery(id, Delivery::Sent);
             }
             (Pending::Dm { id, .. } | Pending::Channel { id, .. }, _) => {
                 self.set_delivery(id, Delivery::Failed);
+            }
+            // The same packet went out again: nothing about the message changes.
+            (Pending::Resend { .. }, _) => {}
+            (Pending::Trace { id, .. }, UiReply::TraceSent { tag, timeout_ms }) => {
+                let now = self.last_ms.unwrap_or(0);
+                self.trace = Some(TraceSlot {
+                    id,
+                    tag,
+                    state: TraceState::Waiting,
+                    deadline: now.wrapping_add(timeout_ms).wrapping_add(TRACE_SLACK_MS),
+                });
+                self.event(NodeEvent::Detail { id });
+            }
+            (Pending::Trace { id, .. }, _) => {
+                if let Some(t) = self.trace.as_mut().filter(|t| t.id == id) {
+                    t.state = TraceState::Failed;
+                }
+                self.event(NodeEvent::Detail { id });
             }
             (Pending::Advert { .. }, UiReply::AdvertSent) => {
                 self.event(NodeEvent::AdvertDone(Ok(())));
@@ -656,8 +884,16 @@ impl State {
         }
     }
 
-    /// Sends whose ACK did not come in time fail.
+    /// Sends whose ACK did not come in time fail, and a trace nobody answered times out.
     fn expire(&mut self, now: u32) {
+        if let Some(t) = self.trace.as_mut()
+            && matches!(t.state, TraceState::Waiting)
+            && (now.wrapping_sub(t.deadline) as i32) >= 0
+        {
+            t.state = TraceState::TimedOut;
+            let id = t.id;
+            self.event(NodeEvent::Detail { id });
+        }
         let mut i = 0;
         while let Some(&(id, deadline)) = self.inflight.get(i) {
             if (now.wrapping_sub(deadline) as i32) >= 0 {
@@ -715,6 +951,7 @@ fn refusal(r: UiRefusal) -> SendError {
         UiRefusal::TxOff => SendError::TxOff,
         UiRefusal::TooLong => SendError::TooLong,
         UiRefusal::NoPacket => SendError::Busy,
+        UiRefusal::NoPath => SendError::NoPath,
     }
 }
 
@@ -969,6 +1206,8 @@ impl UiBridge {
                 },
                 Pending::Channel { idx, .. } => UiCommand::SendChannel { idx, text },
                 Pending::Advert { flood } => UiCommand::Advert { flood },
+                Pending::Resend { hash, .. } => UiCommand::Resend { hash },
+                Pending::Trace { to, .. } => UiCommand::Trace { to },
             };
             let r = role.ui_command(&cmd, sys);
             buf.zeroize();
@@ -1086,7 +1325,7 @@ impl UiBridge {
         if !ok {
             ::log::warn!("ui: no memory for the contact list");
         }
-        contacts.sort_unstable_by_key(|c| core::cmp::Reverse(c.lastmod));
+        small_sort::sort_by_key(&mut contacts, |c| core::cmp::Reverse(c.lastmod));
         let mut channels: Vec<CChannel> = Vec::new();
         role.ui_for_each_channel(&mut |i, d| {
             if channels.try_reserve(1).is_ok() {
@@ -1161,6 +1400,12 @@ impl TapSink for Sink<'_> {
     fn packet(&mut self, p: &TapPacket) {
         self.0.with(|s| s.on_packet(p));
     }
+    fn heard(&mut self, h: &TapHeard) {
+        self.0.with(|s| s.on_heard(h));
+    }
+    fn trace(&mut self, t: &TapTrace) {
+        self.0.with(|s| s.on_trace(t));
+    }
 }
 
 /// Drops what the tap recorded (no history to put it in).
@@ -1218,6 +1463,51 @@ impl UiHandle {
                 return;
             }
         }
+    }
+
+    /// Sends direct message `id` again: the same timestamp, the next attempt. `any_state`: also
+    /// one that was sent or delivered (the "Resend" action); otherwise only a failed one (the
+    /// "Retry" action).
+    fn retry_dm(&self, id: MsgId, any_state: bool) -> Result<(), SendError> {
+        let r = self
+            .0
+            .with(|s| {
+                let e = s.hist.get(id).ok_or(SendError::NotFound)?;
+                let ConvId::Dm(to) = e.conv else {
+                    return Err(SendError::NotFound);
+                };
+                let may = if any_state {
+                    e.delivery.is_some_and(|d| d != Delivery::Sending)
+                } else {
+                    e.delivery == Some(Delivery::Failed)
+                };
+                if !e.outgoing || !may {
+                    return Err(SendError::NotFound);
+                }
+                let attempt = if e.ts_known {
+                    e.attempt.saturating_add(1)
+                } else {
+                    // Never sent (refused before it went out): a first attempt again.
+                    0
+                };
+                if attempt > 3 && e.text_len() > MAX_TEXT_LEN - 2 {
+                    return Err(SendError::TooLong);
+                }
+                let ts = e.ts_known.then_some(e.time);
+                s.queue(Pending::Dm {
+                    id,
+                    to,
+                    attempt,
+                    ts,
+                })?;
+                s.put_delivery(id, Delivery::Sending, any_state);
+                Ok(())
+            })
+            .unwrap_or(Err(SendError::Busy));
+        if r.is_ok() {
+            self.0.mesh.raise(MeshEvent::TIMER);
+        }
+        r
     }
 
     fn queue_send(&self, conv: ConvId, text: &str) -> Result<MsgId, SendError> {
@@ -1282,7 +1572,7 @@ impl UiHandle {
                         ts,
                     },
                     Pending::Channel { idx, .. } => Pending::Channel { id, idx },
-                    a @ Pending::Advert { .. } => a,
+                    other => other,
                 };
                 s.queue(pending)?;
                 s.touch(conv, id, time, false);
@@ -1434,40 +1724,87 @@ impl UiNode for UiHandle {
     }
 
     fn retry(&mut self, id: MsgId) -> Result<(), SendError> {
-        let r = self
-            .0
-            .with(|s| {
-                let e = s.hist.get(id).ok_or(SendError::NotFound)?;
-                let ConvId::Dm(to) = e.conv else {
-                    return Err(SendError::NotFound);
-                };
-                if !e.outgoing || e.delivery != Some(Delivery::Failed) {
-                    return Err(SendError::NotFound);
+        self.retry_dm(id, false)
+    }
+
+    fn resend(&mut self, id: MsgId) -> Result<(), SendError> {
+        let dm = self.0.with(|s| {
+            let e = s.hist.get(id).ok_or(SendError::NotFound)?;
+            if !e.outgoing {
+                return Err(SendError::NotFound);
+            }
+            Ok(matches!(e.conv, ConvId::Dm(_)))
+        });
+        match dm.unwrap_or(Err(SendError::Busy))? {
+            // A direct message goes the standard retry way: same timestamp, next attempt.
+            true => self.retry_dm(id, true),
+            false => {
+                let r = self
+                    .0
+                    .with(|s| {
+                        let e = s.hist.get(id).ok_or(SendError::NotFound)?;
+                        let hash = e.sent_hash;
+                        // Not flooded by this node, or no longer remembered by the role.
+                        if hash == [0; 8] || s.repeats.get(id).is_none() {
+                            return Err(SendError::Expired);
+                        }
+                        if s.status.as_ref().map(|st| st.radio.state) == Some(RadioState::TxOff) {
+                            return Err(SendError::TxOff);
+                        }
+                        s.queue(Pending::Resend { id, hash })
+                    })
+                    .unwrap_or(Err(SendError::Busy));
+                if r.is_ok() {
+                    self.0.mesh.raise(MeshEvent::TIMER);
                 }
-                let attempt = if e.ts_known {
-                    e.attempt.saturating_add(1)
-                } else {
-                    // Never sent (refused before it went out): a first attempt again.
-                    0
-                };
-                if attempt > 3 && e.text_len() > MAX_TEXT_LEN - 2 {
-                    return Err(SendError::TooLong);
-                }
-                let ts = e.ts_known.then_some(e.time);
-                s.queue(Pending::Dm {
-                    id,
-                    to,
-                    attempt,
-                    ts,
-                })?;
-                s.set_delivery(id, Delivery::Sending);
-                Ok(())
-            })
-            .unwrap_or(Err(SendError::Busy));
+                r
+            }
+        }
+    }
+
+    fn trace(&mut self, id: MsgId) -> Result<(), SendError> {
+        let r =
+            self.0
+                .with(|s| {
+                    let e = s.hist.get(id).ok_or(SendError::NotFound)?;
+                    let ConvId::Dm(to) = e.conv else {
+                        return Err(SendError::NotFound);
+                    };
+                    if e.outgoing {
+                        return Err(SendError::NotFound);
+                    }
+                    let c = s.contact(&to).ok_or(SendError::NotFound)?;
+                    // A trace follows the path we have to the contact: with none, or with none
+                    // between (direct), there is nothing to trace.
+                    if !matches!(c.path, PathInfo::Hops(n) if n > 0) {
+                        return Err(SendError::NoPath);
+                    }
+                    if s.status.as_ref().map(|st| st.radio.state) == Some(RadioState::TxOff) {
+                        return Err(SendError::TxOff);
+                    }
+                    if s.trace.as_ref().is_some_and(|t| {
+                        matches!(t.state, TraceState::Queued | TraceState::Waiting)
+                    }) {
+                        return Err(SendError::Busy);
+                    }
+                    s.queue(Pending::Trace { id, to })?;
+                    s.trace = Some(TraceSlot {
+                        id,
+                        tag: 0,
+                        state: TraceState::Queued,
+                        deadline: 0,
+                    });
+                    Ok(())
+                })
+                .unwrap_or(Err(SendError::Busy));
         if r.is_ok() {
             self.0.mesh.raise(MeshEvent::TIMER);
         }
         r
+    }
+
+    fn message_detail(&self, id: MsgId) -> Option<MsgDetail> {
+        self.0.with(|s| s.detail(id)).flatten()
     }
 
     fn mark_read(&mut self, conv: ConvId) {
@@ -1607,7 +1944,9 @@ mod tests {
 
     use embermesh::testkit::Rig;
     use embermesh::tx_guard::TxGate;
-    use embermesh::ui_tap::{TapOrigin, TapRing, UiPref, UiPrefRead, UiPrefReply, UiPrefVal};
+    use embermesh::ui_tap::{
+        TapHeard, TapOrigin, TapRing, TapTrace, UiPref, UiPrefRead, UiPrefReply, UiPrefVal,
+    };
     use meshcore::chat::{ChannelDetails, ContactInfo};
     use meshcore::identity::Identity;
 
@@ -1697,6 +2036,8 @@ mod tests {
                     self.ran
                         .push((if flood { "flood" } else { "zero" }, 0, None, Vec::new()))
                 }
+                UiCommand::Resend { hash } => self.ran.push(("resend", 0, None, hash.to_vec())),
+                UiCommand::Trace { to } => self.ran.push(("trace", 0, None, to.to_vec())),
             }
             self.replies
                 .pop_front()
@@ -1858,6 +2199,7 @@ mod tests {
                 ack,
                 timeout_ms,
                 flood: false,
+                hash: [0; 8],
                 text,
             });
         }
@@ -1872,6 +2214,7 @@ mod tests {
                 ack: 0,
                 timeout_ms: 0,
                 flood: false,
+                hash: [0; 8],
                 text,
             });
         }
@@ -1919,6 +2262,7 @@ mod tests {
             ack,
             flood: true,
             timeout_ms,
+            hash: [0; 8],
         }
     }
 
@@ -2476,6 +2820,7 @@ mod tests {
             ack: 0,
             timeout_ms: 0,
             flood: false,
+            hash: [0; 8],
             text: b"x",
         });
         let mut rig = Rig::new();
@@ -2516,9 +2861,10 @@ mod tests {
     fn channel_send_ends_at_sent() {
         let mut t = T::new();
         let id = t.ui.send_text(ConvId::Channel(0), "all").expect("queued");
-        t.role
-            .replies
-            .push_back(UiReply::ChannelSent { ts: RTC + 9 });
+        t.role.replies.push_back(UiReply::ChannelSent {
+            ts: RTC + 9,
+            hash: [0; 8],
+        });
         t.x();
         assert_eq!(t.role.ran, [("ch", 0, None, b"all".to_vec())]);
         assert_eq!(t.delivery(id), Some(Delivery::Sent));
@@ -4315,5 +4661,589 @@ mod tests {
             t.bridge.exchange(&mut t.role, &mut sys, &FACTS);
         }
         assert_eq!(t.ui.system_info(), None);
+    }
+
+    // ---- message detail: path, repeats, resend, trace -----------------------------------------
+
+    /// A known contact whose key starts with `prefix`.
+    fn add_contact(t: &mut T, prefix: &[u8], name: &[u8], adv: u8) {
+        let mut key = [0u8; 32];
+        key[..prefix.len()].copy_from_slice(prefix);
+        key[31] = t.role.contacts.len() as u8; // keys differ past the prefix
+        let mut c = ContactInfo::new(Identity::new(key));
+        c.name[..name.len()].copy_from_slice(name);
+        c.adv_type = adv;
+        c.lastmod = RTC - 10;
+        c.out_path_len = meshcore::chat::OUT_PATH_UNKNOWN;
+        t.role.contacts.push(c);
+        t.role.table_gen += 1;
+    }
+
+    const REPEATER: u8 = meshcore::advert::ADV_TYPE_REPEATER;
+    const CHAT: u8 = meshcore::advert::ADV_TYPE_CHAT;
+
+    /// Bob sends a flood message that came through `path` (`size`-byte hashes), heard at `rssi`.
+    fn rx_flood(t: &mut T, path: &[u8], size: u8, rssi: i16, text: &[u8]) -> MsgId {
+        let count = (path.len() / usize::from(size)) as u8;
+        t.role.tap.push_msg(
+            TapFrom::Contact(BOB),
+            TXT_TYPE_PLAIN,
+            RTC - 5,
+            ((size - 1) << 6) | count,
+            8,
+            text,
+        );
+        t.role.tap.note_rx(path, rssi);
+        t.x();
+        let ev = t.events();
+        match ev.last() {
+            Some(NodeEvent::NewMessage { id, .. }) => *id,
+            other => panic!("no message: {other:?}"),
+        }
+    }
+
+    fn name_of(h: &Hop) -> Option<&str> {
+        h.name.as_deref()
+    }
+
+    #[test]
+    fn a_received_path_is_decoded_and_its_hops_are_named() {
+        let mut t = T::new();
+        add_contact(&mut t, &[0xA1], b"Ridge", REPEATER);
+        // Two repeaters share B2: neither is named.
+        add_contact(&mut t, &[0xB2, 0x01], b"Hill", REPEATER);
+        add_contact(&mut t, &[0xB2, 0x02], b"Dale", REPEATER);
+        // D4 is a companion: a hop may still resolve to it, being the only match.
+        add_contact(&mut t, &[0xD4], b"Dana", CHAT);
+        // E5 matches a repeater and a companion: the repeater is the hop.
+        add_contact(&mut t, &[0xE5, 0x01], b"Peak", REPEATER);
+        add_contact(&mut t, &[0xE5, 0x02], b"Eve", CHAT);
+        let id = rx_flood(&mut t, &[0xA1, 0xB2, 0xC3, 0xD4, 0xE5], 1, -91, b"hi");
+        t.x();
+        let d = t.ui.message_detail(id).expect("a detail");
+        assert_eq!((d.hop_count, d.rssi_dbm), (5, Some(-91)));
+        let hops: Vec<_> = d
+            .hops
+            .iter()
+            .map(|h| (h.hash[0], name_of(h), h.ambiguous))
+            .collect();
+        assert_eq!(
+            hops,
+            [
+                (0xA1, Some("Ridge"), false),
+                (0xB2, None, true),
+                (0xC3, None, false),
+                (0xD4, Some("Dana"), false),
+                (0xE5, Some("Peak"), false),
+            ]
+        );
+        assert!(d.hops.iter().all(|h| h.size == 1 && h.snr_x4.is_none()));
+        assert_eq!(d.trace, TraceView::Idle);
+        assert!(d.repeats.is_empty() && !d.repeats_tracked);
+    }
+
+    #[test]
+    fn a_longer_hash_tells_apart_what_a_short_one_cannot() {
+        let mut t = T::new();
+        add_contact(&mut t, &[0xB2, 0x01], b"Hill", REPEATER);
+        add_contact(&mut t, &[0xB2, 0x02], b"Dale", REPEATER);
+        // Two-byte hashes: B2 01 is Hill alone, B2 03 is nobody, B2 alone would be ambiguous.
+        let id = rx_flood(&mut t, &[0xB2, 0x01, 0xB2, 0x03], 2, -80, b"hi");
+        let d = t.ui.message_detail(id).expect("a detail");
+        let hops: Vec<_> = d
+            .hops
+            .iter()
+            .map(|h| (h.hash[..2].to_vec(), name_of(h), h.ambiguous, h.size))
+            .collect();
+        assert_eq!(
+            hops,
+            [
+                (vec![0xB2, 0x01], Some("Hill"), false, 2),
+                (vec![0xB2, 0x03], None, false, 2)
+            ]
+        );
+        // A three-byte hash is read the same way.
+        let id = rx_flood(&mut t, &[0xB2, 0x02, 0x00], 3, -80, b"again");
+        let d = t.ui.message_detail(id).expect("a detail");
+        assert_eq!((d.hops.len(), d.hops[0].size), (1, 3));
+        assert_eq!(name_of(&d.hops[0]), Some("Dale"), "B2 02 00 is Dale alone");
+        let id = rx_flood(&mut t, &[0xB2, 0x02, 0x07], 3, -80, b"once more");
+        let d = t.ui.message_detail(id).expect("a detail");
+        assert_eq!(name_of(&d.hops[0]), None, "the third byte differs");
+    }
+
+    #[test]
+    fn a_path_longer_than_the_kept_bytes_keeps_the_count() {
+        let mut t = T::new();
+        let path: Vec<u8> = (1..=20).collect();
+        let id = rx_flood(&mut t, &path, 1, -100, b"far");
+        let d = t.ui.message_detail(id).expect("a detail");
+        assert_eq!(d.hop_count, 20);
+        assert_eq!(d.hops.len(), 16, "the first sixteen are kept");
+        assert_eq!(d.hops[15].hash[0], 16);
+    }
+
+    #[test]
+    fn a_direct_message_has_no_hops_and_unknown_ids_have_no_detail() {
+        let mut t = T::new();
+        t.rx_dm(b"close by");
+        t.role.tap.note_rx(&[], -60);
+        t.x();
+        let ev = t.events();
+        let Some(NodeEvent::NewMessage { id, .. }) = ev.last() else {
+            panic!("{ev:?}");
+        };
+        let d = t.ui.message_detail(*id).expect("a detail");
+        assert_eq!((d.hop_count, d.hops.len(), d.rssi_dbm), (0, 0, Some(-60)));
+        assert_eq!(t.ui.message_detail(MsgId(9999)), None);
+    }
+
+    /// A channel message sent from the screen whose packet hash is `hash`.
+    fn channel_sent(t: &mut T, hash: [u8; 8]) -> MsgId {
+        let id =
+            t.ui.send_text(ConvId::Channel(0), "to all")
+                .expect("queued");
+        t.role
+            .replies
+            .push_back(UiReply::ChannelSent { ts: RTC + 1, hash });
+        t.x();
+        id
+    }
+
+    fn heard(hash: [u8; 8], hop: u8) -> TapHeard {
+        TapHeard {
+            hash,
+            hop: [hop, 0, 0],
+            size: 1,
+            snr_x4: 0,
+        }
+    }
+
+    #[test]
+    fn repeats_heard_are_counted_per_repeater_and_named() {
+        let mut t = T::new();
+        add_contact(&mut t, &[0xA1], b"Ridge", REPEATER);
+        let id = channel_sent(&mut t, [7; 8]);
+        t.events();
+        let d = t.ui.message_detail(id).expect("a detail");
+        assert!(d.repeats_tracked && d.repeats.is_empty());
+        for h in [0xA1, 0xA1, 0xC3, 0xA1] {
+            t.role.tap.push_heard(heard([7; 8], h));
+        }
+        // Another packet's repeat counts for nobody.
+        t.role.tap.push_heard(heard([8; 8], 0x55));
+        t.x();
+        let d = t.ui.message_detail(id).expect("a detail");
+        let who: Vec<_> = d.repeats.iter().map(|h| (h.hash[0], name_of(h))).collect();
+        assert_eq!(who, [(0xA1, Some("Ridge")), (0xC3, None)]);
+        assert!(!d.repeats_more);
+        // One event per new repeater, none for a repeat of one already counted.
+        assert_eq!(
+            t.events(),
+            [NodeEvent::Detail { id }, NodeEvent::Detail { id }]
+        );
+    }
+
+    #[test]
+    fn at_most_twelve_repeaters_are_counted() {
+        let mut t = T::new();
+        let id = channel_sent(&mut t, [7; 8]);
+        for h in 0..20u8 {
+            t.role.tap.push_heard(heard([7; 8], h));
+            t.x();
+        }
+        let d = t.ui.message_detail(id).expect("a detail");
+        assert_eq!((d.repeats.len(), d.repeats_more), (12, true));
+    }
+
+    #[test]
+    fn only_the_last_eight_flooded_sends_keep_counting() {
+        let mut t = T::new();
+        let ids: Vec<MsgId> = (1..=9u8).map(|i| channel_sent(&mut t, [i; 8])).collect();
+        let tracked = |t: &T, id| t.ui.message_detail(id).is_some_and(|d| d.repeats_tracked);
+        assert!(!tracked(&t, ids[0]), "the oldest was evicted");
+        assert!(ids[1..].iter().all(|&i| tracked(&t, i)));
+        t.role.tap.push_heard(heard([1; 8], 5));
+        t.x();
+        assert_eq!(
+            t.ui.message_detail(ids[0]).map(|d| d.repeats.len()),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn a_message_that_was_not_flooded_counts_no_repeats() {
+        let mut t = T::new();
+        let id = t.ui.send_text(ConvId::Dm(BOB), "direct").expect("queued");
+        // Sent along a path: no hash.
+        t.role.replies.push_back(UiReply::DmSent {
+            ts: RTC + 1,
+            ack: 5,
+            flood: false,
+            timeout_ms: 5000,
+            hash: [0; 8],
+        });
+        t.x();
+        let d = t.ui.message_detail(id).expect("a detail");
+        assert!(
+            !d.repeats_tracked && d.can_resend,
+            "a DM can be retried, not counted"
+        );
+        t.role.tap.push_heard(heard([5; 8], 1));
+        t.x();
+        assert_eq!(t.ui.message_detail(id).map(|d| d.repeats.len()), Some(0));
+    }
+
+    #[test]
+    fn a_flooded_retry_is_a_new_packet_and_counts_from_zero() {
+        let mut t = T::new();
+        let id = t.ui.send_text(ConvId::Dm(BOB), "flooded").expect("queued");
+        let flooded = |ack, hash| UiReply::DmSent {
+            ts: RTC + 1,
+            ack,
+            flood: true,
+            timeout_ms: 5000,
+            hash,
+        };
+        t.role.replies.push_back(flooded(5, [5; 8]));
+        t.x();
+        t.role.tap.push_heard(heard([5; 8], 1));
+        t.x();
+        assert_eq!(t.ui.message_detail(id).map(|d| d.repeats.len()), Some(1));
+        t.t += 6000;
+        t.x();
+        assert_eq!(t.delivery(id), Some(Delivery::Failed));
+        t.ui.retry(id).expect("queued");
+        t.role.replies.push_back(flooded(6, [6; 8]));
+        t.x();
+        assert_eq!(t.ui.message_detail(id).map(|d| d.repeats.len()), Some(0));
+        t.role.tap.push_heard(heard([5; 8], 2));
+        t.role.tap.push_heard(heard([6; 8], 3));
+        t.x();
+        let d = t.ui.message_detail(id).expect("a detail");
+        assert_eq!(d.repeats.len(), 1);
+        assert_eq!(d.repeats[0].hash[0], 3, "only the new packet's repeater");
+    }
+
+    #[test]
+    fn an_app_send_is_counted_too() {
+        let mut t = T::new();
+        t.role.tap.push_sent(&TapSent {
+            to: TapFrom::Channel(0),
+            origin: TapOrigin::App,
+            ts: RTC + 2,
+            attempt: 0,
+            ack: 0,
+            timeout_ms: 0,
+            flood: false,
+            hash: [3; 8],
+            text: b"from the phone",
+        });
+        t.x();
+        let id = match t.events().last() {
+            Some(NodeEvent::NewMessage { id, .. }) => *id,
+            other => panic!("{other:?}"),
+        };
+        t.role.tap.push_heard(heard([3; 8], 0x66));
+        t.x();
+        let d = t.ui.message_detail(id).expect("a detail");
+        assert_eq!(d.repeats.len(), 1);
+        assert!(t.ui.message(id).expect("stored").via_app);
+        assert_eq!(t.ui.resend(id), Ok(()), "a phone send can be resent too");
+        t.x();
+        assert_eq!(t.role.ran.last().map(|r| r.0), Some("resend"));
+        assert_eq!(t.role.ran.last().map(|r| r.3.clone()), Some(vec![3; 8]));
+    }
+
+    #[test]
+    fn a_channel_resend_sends_the_same_packet_by_hash() {
+        let mut t = T::new();
+        let id = channel_sent(&mut t, [7; 8]);
+        t.role.replies.push_back(UiReply::Resent);
+        assert_eq!(t.ui.resend(id), Ok(()));
+        t.x();
+        assert_eq!(t.role.ran.last(), Some(&("resend", 0, None, vec![7; 8])));
+        // The message is unchanged by it: same delivery, same time, same text.
+        let m = t.ui.message(id).expect("stored");
+        assert_eq!((m.delivery, m.time), (Some(Delivery::Sent), RTC + 1));
+        // Still resendable and still counting.
+        t.role.tap.push_heard(heard([7; 8], 1));
+        t.x();
+        assert_eq!(t.ui.message_detail(id).map(|d| d.repeats.len()), Some(1));
+    }
+
+    #[test]
+    fn resend_checks_what_it_is_asked_to_resend() {
+        let mut t = T::new();
+        assert_eq!(t.ui.resend(MsgId(9999)), Err(SendError::NotFound));
+        t.rx_dm(b"theirs");
+        t.x();
+        let ev = t.events();
+        let Some(NodeEvent::NewMessage { id: theirs, .. }) = ev.last() else {
+            panic!("{ev:?}");
+        };
+        assert_eq!(t.ui.resend(*theirs), Err(SendError::NotFound), "not ours");
+        // A channel message with no remembered packet.
+        let id =
+            t.ui.send_text(ConvId::Channel(0), "no hash")
+                .expect("queued");
+        t.role.replies.push_back(UiReply::ChannelSent {
+            ts: RTC + 1,
+            hash: [0; 8],
+        });
+        t.x();
+        assert_eq!(t.ui.resend(id), Err(SendError::Expired));
+        // Transmit off.
+        let id = channel_sent(&mut t, [9; 8]);
+        t.ui.0.with(|s| {
+            if let Some(st) = s.status.as_mut() {
+                st.radio.state = RadioState::TxOff;
+            }
+        });
+        assert_eq!(t.ui.resend(id), Err(SendError::TxOff));
+        assert!(t.role.ran.iter().all(|r| r.0 != "resend"));
+    }
+
+    #[test]
+    fn a_direct_message_resend_is_the_standard_retry_with_the_same_timestamp() {
+        let mut t = T::new();
+        let id = t.ui.send_text(ConvId::Dm(BOB), "retry me").expect("queued");
+        t.role.replies.push_back(sent(42, RTC + 1, 5000));
+        t.x();
+        t.role.tap.push_ack(42, 800);
+        t.x();
+        assert_eq!(t.delivery(id), Some(Delivery::Acked));
+        // Retry refuses a delivered message; Resend (after the user confirmed) does not.
+        assert_eq!(t.ui.retry(id), Err(SendError::NotFound));
+        assert_eq!(t.ui.resend(id), Ok(()));
+        assert_eq!(t.delivery(id), Some(Delivery::Sending), "back in flight");
+        // While it waits to go out it cannot be resent again.
+        assert_eq!(t.ui.resend(id), Err(SendError::NotFound));
+        t.role.replies.push_back(sent(43, RTC + 1, 5000));
+        t.x();
+        // Same timestamp, the next attempt, the same text.
+        assert_eq!(
+            t.role.ran.last(),
+            Some(&("dm", 1, Some(RTC + 1), b"retry me".to_vec()))
+        );
+        assert_eq!(t.ui.message(id).expect("stored").time, RTC + 1);
+        // Still one message: a retry is no new entry.
+        let mut n = 0;
+        t.ui.messages(ConvId::Dm(BOB), None, 100, &mut |_| n += 1);
+        assert_eq!(n, 1);
+        // Its new ACK settles it.
+        t.role.tap.push_ack(43, 500);
+        t.x();
+        assert_eq!(t.delivery(id), Some(Delivery::Acked));
+    }
+
+    #[test]
+    fn the_retry_of_a_failed_message_still_works_as_before() {
+        let mut t = T::new();
+        let id = t.ui.send_text(ConvId::Dm(BOB), "fails").expect("queued");
+        t.role.replies.push_back(sent(42, RTC + 1, 5000));
+        t.x();
+        t.t += 6000;
+        t.x();
+        assert_eq!(t.delivery(id), Some(Delivery::Failed));
+        assert_eq!(t.ui.retry(id), Ok(()));
+        t.role.replies.push_back(sent(43, RTC + 1, 5000));
+        t.x();
+        assert_eq!(
+            t.role.ran.last(),
+            Some(&("dm", 1, Some(RTC + 1), b"fails".to_vec()))
+        );
+    }
+
+    /// Bob with a path of two repeaters.
+    fn bob_with_path(t: &mut T) {
+        t.role.contacts[0].out_path_len = 2;
+        t.role.table_gen += 1;
+        t.x();
+    }
+
+    fn trace_answer(tag: u32) -> TapTrace {
+        let mut hashes = [0u8; embermesh::ui_tap::TAP_TRACE_HOPS * 3];
+        hashes[..3].copy_from_slice(&[0xA1, 0xB2, 0xA1]);
+        let mut snrs = [0i8; embermesh::ui_tap::TAP_TRACE_HOPS];
+        snrs[..3].copy_from_slice(&[8, -16, 20]);
+        TapTrace {
+            tag,
+            size: 1,
+            hops: 3,
+            hashes,
+            snrs,
+            end_snr_x4: 28,
+        }
+    }
+
+    #[test]
+    fn a_trace_is_sent_waits_and_shows_each_hop_with_its_snr() {
+        let mut t = T::new();
+        add_contact(&mut t, &[0xA1], b"Ridge", REPEATER);
+        bob_with_path(&mut t);
+        let id = rx_flood(&mut t, &[0xA1], 1, -90, b"trace me");
+        t.events();
+        assert_eq!(t.ui.trace(id), Ok(()));
+        assert_eq!(
+            t.ui.message_detail(id).map(|d| d.trace),
+            Some(TraceView::Waiting),
+            "asked for: waiting from the start"
+        );
+        assert_eq!(t.ui.trace(id), Err(SendError::Busy), "one at a time");
+        t.role.replies.push_back(UiReply::TraceSent {
+            tag: 77,
+            timeout_ms: 3000,
+        });
+        t.x();
+        assert_eq!(t.role.ran.last(), Some(&("trace", 0, None, BOB.to_vec())));
+        assert_eq!(t.events(), [NodeEvent::Detail { id }]);
+        // An answer to another trace is ignored.
+        t.role.tap.push_trace(trace_answer(78));
+        t.x();
+        assert_eq!(
+            t.ui.message_detail(id).map(|d| d.trace),
+            Some(TraceView::Waiting)
+        );
+        t.role.tap.push_trace(trace_answer(77));
+        t.x();
+        assert_eq!(t.events(), [NodeEvent::Detail { id }]);
+        let Some(TraceView::Done { hops, end_snr_x4 }) = t.ui.message_detail(id).map(|d| d.trace)
+        else {
+            panic!("not done");
+        };
+        assert_eq!(end_snr_x4, 28);
+        let v: Vec<_> = hops
+            .iter()
+            .map(|h| (h.hash[0], name_of(h), h.snr_x4))
+            .collect();
+        assert_eq!(
+            v,
+            [
+                (0xA1, Some("Ridge"), Some(8)),
+                (0xB2, None, Some(-16)),
+                (0xA1, Some("Ridge"), Some(20)),
+                (0, Some("me"), Some(28)),
+            ]
+        );
+        // Done: another trace may be asked for.
+        assert_eq!(t.ui.trace(id), Ok(()));
+    }
+
+    #[test]
+    fn a_trace_nobody_answers_times_out() {
+        let mut t = T::new();
+        bob_with_path(&mut t);
+        let id = rx_flood(&mut t, &[0xA1], 1, -90, b"x");
+        t.events();
+        t.ui.trace(id).expect("queued");
+        t.role.replies.push_back(UiReply::TraceSent {
+            tag: 5,
+            timeout_ms: 3000,
+        });
+        t.x();
+        t.events();
+        t.t += 3000;
+        t.x();
+        assert_eq!(
+            t.ui.message_detail(id).map(|d| d.trace),
+            Some(TraceView::Waiting)
+        );
+        t.t += TRACE_SLACK_MS;
+        t.x();
+        assert_eq!(
+            t.ui.message_detail(id).map(|d| d.trace),
+            Some(TraceView::TimedOut)
+        );
+        assert_eq!(t.events(), [NodeEvent::Detail { id }]);
+        // A late answer changes nothing.
+        t.role.tap.push_trace(trace_answer(5));
+        t.x();
+        assert_eq!(
+            t.ui.message_detail(id).map(|d| d.trace),
+            Some(TraceView::TimedOut)
+        );
+    }
+
+    #[test]
+    fn a_trace_the_role_refuses_is_shown_as_failed() {
+        let mut t = T::new();
+        bob_with_path(&mut t);
+        let id = rx_flood(&mut t, &[0xA1], 1, -90, b"x");
+        t.events();
+        t.ui.trace(id).expect("queued");
+        t.role
+            .replies
+            .push_back(UiReply::Refused(UiRefusal::NoPacket));
+        t.x();
+        assert_eq!(
+            t.ui.message_detail(id).map(|d| d.trace),
+            Some(TraceView::Failed)
+        );
+        assert_eq!(t.events(), [NodeEvent::Detail { id }]);
+    }
+
+    #[test]
+    fn a_trace_needs_a_received_dm_a_known_path_and_transmit_on() {
+        let mut t = T::new();
+        // No path to Bob.
+        let id = rx_flood(&mut t, &[0xA1], 1, -90, b"x");
+        assert_eq!(t.ui.trace(id), Err(SendError::NoPath));
+        // Direct (zero hops): nothing to trace.
+        t.role.contacts[0].out_path_len = 0;
+        t.role.table_gen += 1;
+        t.x();
+        assert_eq!(t.ui.trace(id), Err(SendError::NoPath));
+        bob_with_path(&mut t);
+        // Not for our own messages, channel messages or unknown ids.
+        let mine = channel_sent(&mut t, [7; 8]);
+        assert_eq!(t.ui.trace(mine), Err(SendError::NotFound));
+        assert_eq!(t.ui.trace(MsgId(9999)), Err(SendError::NotFound));
+        t.role.tap.push_msg(
+            TapFrom::Channel(0),
+            TXT_TYPE_PLAIN,
+            RTC - 3,
+            1,
+            4,
+            b"Ann: hello",
+        );
+        t.x();
+        let ev = t.events();
+        let Some(NodeEvent::NewMessage { id: chan, .. }) = ev.last() else {
+            panic!("{ev:?}");
+        };
+        assert_eq!(t.ui.trace(*chan), Err(SendError::NotFound));
+        // Transmit off.
+        t.ui.0.with(|s| {
+            if let Some(st) = s.status.as_mut() {
+                st.radio.state = RadioState::TxOff;
+            }
+        });
+        assert_eq!(t.ui.trace(id), Err(SendError::TxOff));
+        assert!(t.role.ran.iter().all(|r| r.0 != "trace"), "nothing was run");
+    }
+
+    #[test]
+    fn evicting_a_message_forgets_its_repeats_and_trace() {
+        let mut t = T::with_cap(4);
+        bob_with_path(&mut t);
+        let rx = rx_flood(&mut t, &[0xA1], 1, -90, b"x");
+        t.ui.trace(rx).expect("queued");
+        t.role.replies.push_back(UiReply::TraceSent {
+            tag: 5,
+            timeout_ms: 3000,
+        });
+        t.x();
+        let sent = channel_sent(&mut t, [7; 8]);
+        for i in 0..4 {
+            t.rx_dm(&[b'a' + i]);
+            t.x();
+        }
+        assert!(t.ui.message_detail(rx).is_none() && t.ui.message_detail(sent).is_none());
+        t.role.tap.push_heard(heard([7; 8], 1));
+        t.role.tap.push_trace(trace_answer(5));
+        t.x();
+        // Nothing to show, nothing to crash on; a new trace can be asked for.
+        assert_eq!(t.ui.trace(MsgId(1)), Err(SendError::NotFound));
     }
 }
