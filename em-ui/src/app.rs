@@ -57,6 +57,7 @@ use crate::screens::settings::{self, Entry, InfoRow, Kind, Page, PageCtx};
 use crate::screens::splash;
 use crate::screens::storage::{self, RowAction, StorageView};
 use crate::screens::sysinfo;
+use crate::screens::update;
 use crate::text::Face;
 use crate::theme::{self, BG, DIM, ERROR, HINT, STATUS, SURFACE, TEXT, TEXT2};
 use crate::tz::Tz;
@@ -197,6 +198,7 @@ pub enum HomeFocus {
     Strip(usize),
 }
 
+pub mod fw;
 pub mod shade;
 pub mod touch;
 
@@ -281,6 +283,8 @@ pub struct Ui {
     /// The quick settings shade, while it is open.
     shade: Option<shade::Shade>,
     pub(crate) toast: Option<Toast>,
+    /// The firmware-update state: the node's view and the sheet over the screen.
+    pub(crate) fw: fw::Fw,
     pub(crate) storage: StorageStatus,
     pub(crate) storage_view: Option<StorageView>,
     storage_back: Screen,
@@ -495,6 +499,7 @@ impl Ui {
             sheet: None,
             shade: None,
             toast: None,
+            fw: fw::Fw::default(),
             storage: StorageStatus::default(),
             storage_view: None,
             storage_back: Screen::Home,
@@ -560,6 +565,7 @@ impl Ui {
         if self.settings_dirty {
             self.reload_settings(node);
         }
+        self.fw_sync(node);
         self.expire();
         self.sync_preview(node);
         self.service_apps(node);
@@ -653,6 +659,9 @@ impl Ui {
         }
         if let Some(t) = &self.toast {
             offer(t.until_ms);
+        }
+        if let Some(d) = self.fw_deadline() {
+            offer(d);
         }
         if let Some(r) = self.reveal_until {
             offer(r);
@@ -1358,6 +1367,7 @@ impl Ui {
             text: body,
             error,
             until_ms: self.now_ms.wrapping_add(TOAST_MS),
+            shown_ms: self.now_ms,
         });
     }
 
@@ -1392,6 +1402,11 @@ impl Ui {
     // ---- input ----------------------------------------------------------------------------------
 
     fn dispatch(&mut self, ev: InputEvent, node: &mut dyn UiNode) {
+        // A firmware sheet takes every key: nothing under it may act.
+        if self.fw.sheet.is_some() {
+            self.fw_sheet_input(ev, node);
+            return;
+        }
         // While a quick reply is being typed the keys belong to it: a toast that pops up must
         // not turn Enter into "open the toast's chat" or Backspace into "dismiss".
         if self.quick.is_none()
@@ -1430,7 +1445,7 @@ impl Ui {
                 Screen::Section(s) if s.is_list() => self.list_input(s, ev, node),
                 Screen::Section(Section::Radio) => self.radio_input(ev),
                 Screen::Section(Section::Settings) => self.settings_input(ev, node),
-                Screen::Section(_) => self.apps_input(ev),
+                Screen::Section(_) => self.apps_input(ev, node),
             }
         }
     }
@@ -1692,6 +1707,11 @@ impl Ui {
                     self.close_settings_page()
                 }
                 Screen::Section(Section::Radio) if self.radio.packets => self.radio.packets = false,
+                Screen::Section(Section::Apps)
+                    if matches!(self.apps.open, Some(Open::Firmware(_))) =>
+                {
+                    self.fw_back()
+                }
                 Screen::Section(Section::Apps) if self.apps.open.is_some() => self.apps.open = None,
                 Screen::Section(_) => self.go_home(),
             }
@@ -2081,7 +2101,18 @@ impl Ui {
     // ---- sections -------------------------------------------------------------------------------
 
     /// One key or trackball event in the Apps section: the open app's own input, or the list's.
-    fn apps_input(&mut self, ev: InputEvent) {
+    fn apps_input(&mut self, ev: InputEvent, node: &mut dyn UiNode) {
+        if matches!(self.apps.open, Some(Open::Firmware(_))) {
+            self.fw_page_input(ev, node);
+            return;
+        }
+        if let Some(Open::SystemInfo(_)) = &self.apps.open
+            && matches!(ev, InputEvent::Key(Key::Char(b'f' | b'F')))
+            && self.fw.view.is_some()
+        {
+            self.open_firmware();
+            return;
+        }
         if let Some(Open::SystemInfo(st)) = self.apps.open.as_mut() {
             match st.input(ev) {
                 sysinfo::Out::Stay => {}
@@ -2106,6 +2137,7 @@ impl Ui {
         if let Some(&id) = self.apps.offered.get(i) {
             self.apps.sel = i;
             self.apps.open = Some(Open::new(id));
+            self.fw_follow();
         }
     }
 
@@ -2151,7 +2183,10 @@ impl Ui {
             ),
             None => ("", "", 0),
         };
-        let rows = sysinfo::build_rows(&info, &card, up, fw, build);
+        let mut rows = sysinfo::build_rows(&info, &card, up, fw, build);
+        if let Some(v) = &self.fw.view {
+            sysinfo::add_update_link(&mut rows, &update::list_status(v));
+        }
         if let Some(Open::SystemInfo(st)) = self.apps.open.as_mut() {
             st.apply(rows, now);
         }
@@ -3125,6 +3160,8 @@ impl Ui {
             chat.set_tz(tz);
             chat.set_today(today);
         }
+        self.fw_pump();
+        self.fw_follow();
         self.clamp_home_focus();
         self.open_pending_dialog();
         let mut new = Vec::with_capacity(self.cells.len() + 4);
@@ -3166,7 +3203,9 @@ impl Ui {
         if let Some(s) = &self.sheet {
             overlay::paint_sheet(p, s);
         }
-        if let Some(t) = &self.toast {
+        if let Some(s) = &self.fw.sheet {
+            s.paint(p, self.now_ms);
+        } else if let Some(t) = &self.toast {
             overlay::paint_toast(p, t);
         }
     }
@@ -3193,6 +3232,7 @@ impl Ui {
                 ("Home", s.title())
             }
             Section::Apps => match &self.apps.open {
+                Some(Open::Firmware(st)) if st.form.is_some() => ("Firmware", "Update settings"),
                 Some(o) => ("Apps", o.id().title()),
                 None => ("Home", s.title()),
             },
@@ -3245,14 +3285,25 @@ impl Ui {
         let s = self.status.as_ref();
         let name = s.map(|s| s.name.as_str()).unwrap_or("");
         let r = Rect::new(0, 0, 128, 20);
+        // While an update runs the name gives up its right end to the "FW" mark.
+        let mark = self.fw_mark();
         p.cell(
             r,
             |h| {
-                h.str(name);
+                h.str(name).str(&mark);
             },
             |c| {
                 c.fill_rect(r, SURFACE);
-                widgets::label(c, Face::BodyBold, 8, 0, 20, 112, name, TEXT);
+                let name_w = if mark.is_empty() { 112 } else { 68 };
+                widgets::label(c, Face::BodyBold, 8, 0, 20, name_w, name, TEXT);
+                if !mark.is_empty() {
+                    let col = if mark.ends_with('!') {
+                        theme::CONTACTS
+                    } else {
+                        theme::INFO
+                    };
+                    widgets::label_right(c, Face::Small, 126, 0, 20, 48, &mark, col);
+                }
             },
         );
         let clock = self.clock_text();
@@ -3368,6 +3419,9 @@ impl Ui {
     }
 
     fn hint_base(&self) -> heapless::String<64> {
+        if let Some(s) = &self.fw.sheet {
+            return fmt!(64, "{}", s.hint());
+        }
         if self.sheet.is_some() {
             return fmt!(64, "Up/Down move   Enter choose   Bksp cancel");
         }
@@ -3455,9 +3509,13 @@ impl Ui {
                 (None, None) => fmt!(64, "Enter open   S storage   Bksp home"),
             },
             Screen::Section(Section::Apps) => match &self.apps.open {
+                Some(Open::SystemInfo(_)) if self.fw.view.is_some() => {
+                    fmt!(64, "Up/Down scroll  Enter reload  F firmware  Bksp back")
+                }
                 Some(Open::SystemInfo(_)) => {
                     fmt!(64, "Up/Down scroll  Space page  Enter reload  Bksp back")
                 }
+                Some(Open::Firmware(_)) => fmt!(64, "{}", self.fw_hint()),
                 None if self.apps.offered.is_empty() => fmt!(64, "Bksp home"),
                 None => fmt!(64, "Enter open   Up/Down move   Bksp home"),
             },

@@ -1976,6 +1976,20 @@ pub trait UiNode {
     /// Lights the screen at `pct` % while the brightness editor is open; `None` goes back to the
     /// saved brightness. The default does nothing.
     fn preview_brightness(&mut self, _pct: Option<u8>) {}
+
+    // ---- firmware update ---------------------------------------------------------------------
+
+    /// Everything the firmware-update screens show. The UI reads it at each sync and uses it
+    /// only when [`UpdateView::rev`] moved. The default (`None`) means the node has no update
+    /// flow: the Apps list has no row for it.
+    fn update_view(&self) -> Option<crate::update::UpdateView> {
+        None
+    }
+    /// Asks the update flow to do something; the outcome shows in [`UiNode::update_view`]. The
+    /// default refuses every command.
+    fn update_cmd(&mut self, _c: crate::update::UpdateCmd) -> Result<(), crate::update::UpdateErr> {
+        Err(crate::update::UpdateErr::Unavailable)
+    }
 }
 
 #[cfg(test)]

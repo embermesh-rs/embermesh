@@ -38,6 +38,8 @@ mod settings_tests;
 mod shade_tests;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim;
+#[cfg(any(test, feature = "sim"))]
+pub mod sim_fw;
 #[cfg(test)]
 mod storage_tests;
 #[cfg(test)]
@@ -49,6 +51,9 @@ mod touch_tests;
 pub mod tz;
 #[cfg(test)]
 mod tz_ui_tests;
+pub mod update;
+#[cfg(test)]
+mod update_tests;
 pub mod widgets;
 
 pub use app::Ui;

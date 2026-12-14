@@ -34,6 +34,10 @@ use super::{Screen, Section, Ui};
 
 /// The panel; a touch below it closes the shade.
 pub const PANEL: Rect = Rect::new(0, 0, 320, 152);
+/// Height of the panel while it carries the firmware row.
+pub const PANEL_FW_H: u16 = 180;
+/// The firmware row, shown while an update runs or waits.
+pub const FW_ROW: Rect = Rect::new(8, 132, 304, 28);
 /// The brightness row.
 pub const SLIDER: Rect = Rect::new(8, 88, 304, 40);
 /// The track inside the brightness row.
@@ -61,6 +65,8 @@ pub enum Focus {
     Tile(usize),
     /// The brightness row.
     Slider,
+    /// The firmware row.
+    Fw,
 }
 
 /// The open shade.
@@ -79,12 +85,24 @@ pub fn tile_rect(i: usize) -> Rect {
     rect(8 + i as i32 * 104, 28, 96, 52)
 }
 
+/// The panel, taller by the firmware row while one shows.
+pub fn panel(fw: bool) -> Rect {
+    if fw {
+        Rect::new(0, 0, 320, PANEL_FW_H)
+    } else {
+        PANEL
+    }
+}
+
 /// What a touch at (`x`, `y`) lands on while the shade is open.
-pub(crate) fn hit(items: usize, slider: bool, x: u16, y: u16) -> super::touch::Target {
+pub(crate) fn hit(items: usize, slider: bool, fw: bool, x: u16, y: u16) -> super::touch::Target {
     use super::touch::Target;
     let (xi, yi) = (i32::from(x), i32::from(y));
-    if !PANEL.contains(xi, yi) {
+    if !panel(fw).contains(xi, yi) {
         return Target::ShadeOutside;
+    }
+    if fw && FW_ROW.contains(xi, yi) {
+        return Target::ShadeFw;
     }
     if slider && SLIDER.contains(xi, yi) {
         return Target::ShadeSlider;
@@ -138,6 +156,7 @@ impl Ui {
             || self.splash
             || !self.screen_on
             || self.sheet.is_some()
+            || self.fw.sheet.is_some()
             || self.pass.active
             || self.edit.is_some()
         {
@@ -168,6 +187,7 @@ impl Ui {
         self.shade.is_none()
             && !self.splash
             && self.sheet.is_none()
+            && self.fw.sheet.is_none()
             && !self.pass.active
             && self.chat.is_none()
             && self.quick.is_none()
@@ -186,6 +206,7 @@ impl Ui {
         };
         let n = self.shade_items().len();
         let range = self.shade_range();
+        let fw = self.fw_shade_row().is_some();
         match ev {
             InputEvent::Key(Key::Char(b'q' | b'Q') | Key::Backspace | Key::Other(0x1B)) => {
                 self.close_shade();
@@ -195,6 +216,7 @@ impl Ui {
                 match sh.focus {
                     Focus::Tile(i) => self.shade_activate(i, node),
                     Focus::Slider => self.shade_commit(node),
+                    Focus::Fw => self.shade_fw(),
                 }
                 return;
             }
@@ -207,6 +229,13 @@ impl Ui {
                     sh.tile = i;
                     sh.focus = Focus::Slider;
                 }
+                Focus::Tile(i) if dy > 0 && fw => {
+                    sh.tile = i;
+                    sh.focus = Focus::Fw;
+                }
+                Focus::Slider if dy > 0 && fw => sh.focus = Focus::Fw,
+                Focus::Fw if dy < 0 && range.is_some() => sh.focus = Focus::Slider,
+                Focus::Fw if dy < 0 && n > 0 => sh.focus = Focus::Tile(sh.tile.min(n - 1)),
                 Focus::Slider if dx != 0 => {
                     if let Some((lo, hi, step)) = range {
                         let v = i32::from(sh.level) + i32::from(dx.signum()) * step;
@@ -268,6 +297,19 @@ impl Ui {
         }
     }
 
+    /// The firmware row: progress opens the update page, a waiting image opens its sheet.
+    #[inline(never)]
+    pub(super) fn shade_fw(&mut self) {
+        let Some(row) = self.fw_shade_row() else {
+            return;
+        };
+        self.close_shade();
+        match row {
+            super::fw::ShadeRow::Progress(_) => self.open_firmware(),
+            super::fw::ShadeRow::Confirm => self.fw_review(),
+        }
+    }
+
     /// Saves the brightness the slider shows, when it differs from the saved one.
     #[inline(never)]
     pub(super) fn shade_commit(&mut self, node: &mut dyn UiNode) {
@@ -324,29 +366,56 @@ impl Ui {
         let clock = self.clock_text();
         // 0 off, 1 on, 2 connected.
         let ble = s.map_or(0, |s| u8::from(s.ble.enabled) + u8::from(s.ble.connected));
+        let fw_row = self.fw_shade_row();
+        let panel = panel(fw_row.is_some());
         let hint = match (range.is_some() && slider, items.is_empty()) {
+            _ if sh.focus == Focus::Fw => "Enter open   Q or Bksp close",
             (true, _) => "Left/Right set   Enter save   Q close",
             (_, false) => "Move   Enter switch   Q or Bksp close",
             _ => "Q or Bksp close",
         };
         p.cell(
-            PANEL,
+            panel,
             |h| {
-                h.str(&batt).str(&clock).u8(ble).str(hint);
+                h.str(&batt).str(&clock).u8(ble).str(hint).u16(panel.h);
             },
             |c| {
-                c.fill_rect(PANEL, SURFACE);
-                c.fill_rect(Rect::new(0, STATUS.h, PANEL.w, 1), FOCUS);
-                c.fill_rect(Rect::new(0, PANEL.h - 2, PANEL.w, 2), HOME);
+                c.fill_rect(panel, SURFACE);
+                c.fill_rect(Rect::new(0, STATUS.h, panel.w, 1), FOCUS);
+                c.fill_rect(Rect::new(0, panel.h - 2, panel.w, 2), HOME);
                 widgets::label(c, Face::Small, 8, 0, 20, 108, &batt, TEXT2);
                 widgets::label_center(c, Face::Body, Rect::new(124, 0, 72, 20), &clock, TEXT);
                 let word = ["BLE off", "BLE not connected", "BLE connected"][usize::from(ble)];
                 let col = [DIM, TEXT2, HOME][usize::from(ble)];
                 widgets::label_right(c, Face::Small, 312, 0, 20, 108, word, col);
-                let r = Rect::new(0, 132, 320, 16);
+                let r = Rect::new(0, panel.h - 20, 320, 16);
                 widgets::label_center(c, Face::Small, r, hint, TEXT2);
             },
         );
+        if let Some(row) = fw_row {
+            let focused = sh.focus == Focus::Fw;
+            let (word, pct) = self.fw_shade_text(row);
+            p.cell(
+                FW_ROW,
+                |h| {
+                    h.str(&word).bool(focused).u8(pct.unwrap_or(255));
+                },
+                |c| {
+                    let r = FW_ROW;
+                    c.fill_rect(r, if focused { FOCUS } else { BG });
+                    widgets::outline(c, r, if focused { HOME } else { FOCUS });
+                    widgets::label(c, Face::Body, 16, i32::from(r.y), 24, 280, &word, TEXT);
+                    if let Some(p) = pct {
+                        let track = rect(16, i32::from(r.y) + 22, 280, 3);
+                        c.fill_rect(track, FOCUS);
+                        c.fill_rect(
+                            rect(16, i32::from(r.y) + 22, 280 * i32::from(p) / 100, 3),
+                            HOME,
+                        );
+                    }
+                },
+            );
+        }
         for (i, &item) in items.iter().enumerate() {
             let (name, state, on, accent) = self.tile_info(item);
             let focused = sh.focus == Focus::Tile(i);

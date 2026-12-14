@@ -12,6 +12,7 @@ use crate::geom::{HEIGHT, Rect, WIDTH};
 use crate::input::{InputEvent, Key, TouchPhase};
 use crate::model::*;
 use crate::screens::settings::{Entry, Kind, Page};
+use crate::update::*;
 
 /// Wall clock of the sample data: 2026-12-08 12:41:07 UTC.
 pub const SAMPLE_NOW: u32 = 1_796_733_667;
@@ -119,6 +120,13 @@ pub struct FakeNode {
     pub system: Option<SystemInfo>,
     /// How many times [`UiNode::system_info`] was called (for tests).
     pub system_reads: core::cell::Cell<u32>,
+    /// What [`UiNode::update_view`] returns (`None`: the node has no update flow). Edit through
+    /// [`FakeNode::set_update`] so the revision moves.
+    pub update: Option<UpdateView>,
+    /// Update commands received, oldest first.
+    pub update_cmds: Vec<UpdateCmd>,
+    /// Refuses every update command with this error, when set.
+    pub update_error: Option<UpdateErr>,
     next_id: u32,
 }
 
@@ -236,6 +244,9 @@ impl FakeNode {
             previews: Vec::new(),
             system: None,
             system_reads: core::cell::Cell::new(0),
+            update: None,
+            update_cmds: Vec::new(),
+            update_error: None,
             next_id: 1,
         };
         n.status.last_heard = None;
@@ -245,6 +256,21 @@ impl FakeNode {
         n.status.clock = None;
         n.refresh_counts();
         n
+    }
+
+    /// The sample node with an update flow in the idle state.
+    pub fn with_update() -> Self {
+        let mut n = Self::sample();
+        n.update = Some(UpdateView::idle("0.9.2"));
+        n
+    }
+
+    /// Edits the update view and moves its revision.
+    pub fn set_update(&mut self, f: impl FnOnce(&mut UpdateView)) {
+        if let Some(v) = self.update.as_mut() {
+            f(v);
+            v.rev = v.rev.wrapping_add(1);
+        }
     }
 
     /// A node with a few DMs, channels, long and Latin-1 names, unread counts, failed and
@@ -1037,6 +1063,76 @@ impl UiNode for FakeNode {
     fn system_info(&self) -> Option<SystemInfo> {
         self.system_reads.set(self.system_reads.get() + 1);
         self.system.clone()
+    }
+
+    fn update_view(&self) -> Option<UpdateView> {
+        self.update.clone()
+    }
+
+    fn update_cmd(&mut self, c: UpdateCmd) -> Result<(), UpdateErr> {
+        if let Some(e) = self.update_error {
+            return Err(e);
+        }
+        let Some(v) = self.update.as_mut() else {
+            return Err(UpdateErr::Unavailable);
+        };
+        let mut next = None;
+        match &c {
+            UpdateCmd::Check => next = Some(UpdateState::Checking),
+            UpdateCmd::Cancel | UpdateCmd::DiscardStaged => next = Some(UpdateState::Idle),
+            UpdateCmd::Install | UpdateCmd::InstallAnyway | UpdateCmd::Restart => {}
+            UpdateCmd::Decide(d) => {
+                let UpdateState::AwaitDecision(img) = &v.state else {
+                    return Err(UpdateErr::NotNow);
+                };
+                let want = {
+                    let h = b"0123456789abcdef";
+                    [
+                        h[usize::from(img.sha256[0] >> 4)],
+                        h[usize::from(img.sha256[0] & 15)],
+                        h[usize::from(img.sha256[1] >> 4)],
+                        h[usize::from(img.sha256[1] & 15)],
+                    ]
+                };
+                match d {
+                    Decision::Discard | Decision::RestartNow => next = Some(UpdateState::Idle),
+                    Decision::Later => {
+                        next = Some(UpdateState::Activated {
+                            version: img.version.clone(),
+                        })
+                    }
+                    Decision::InstallRestart { hex4 } | Decision::InstallLater { hex4 } => {
+                        if *hex4 != want {
+                            return Err(UpdateErr::WrongCode);
+                        }
+                        next = Some(UpdateState::Idle);
+                    }
+                }
+            }
+            UpdateCmd::WebWindow(on) => {
+                v.web = on.then(|| WebWindow {
+                    left_s: 600,
+                    url: Secret::from_str_lossy("http://192.168.1.50/update#t=3f9a1c2d4e5f6071"),
+                });
+            }
+            UpdateCmd::Hotspot(_) => return Err(UpdateErr::Unavailable),
+            UpdateCmd::BleWindow(on) => v.ble_left_s = on.then_some(300),
+            UpdateCmd::SaveSettings { ssid, pwd, url, .. } => {
+                v.settings.ssid = ssid.clone();
+                v.settings.url = url.clone();
+                match pwd {
+                    PwdChange::Keep => {}
+                    PwdChange::Clear => v.settings.pwd_saved = false,
+                    PwdChange::Set(_) => v.settings.pwd_saved = true,
+                }
+            }
+        }
+        if let Some(s) = next {
+            v.state = s;
+        }
+        v.rev = v.rev.wrapping_add(1);
+        self.update_cmds.push(c);
+        Ok(())
     }
 
     fn storage(&self) -> StorageStatus {
@@ -1866,6 +1962,7 @@ pub fn scenarios() -> Vec<(&'static str, Ui)> {
     storage_scenarios(&mut out);
     shade_scenarios(&mut out);
     msg_detail_scenarios(&mut out);
+    crate::sim_fw::scenarios(&mut out);
     out
 }
 

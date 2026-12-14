@@ -42,7 +42,7 @@ fn on_page(n: &mut FakeNode) -> Ui {
 fn page(ui: &Ui) -> &sysinfo::State {
     match ui.apps.open.as_ref() {
         Some(Open::SystemInfo(st)) => st,
-        None => panic!("the System info page is not open"),
+        _ => panic!("the System info page is not open"),
     }
 }
 

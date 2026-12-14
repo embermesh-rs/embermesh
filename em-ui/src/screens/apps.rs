@@ -10,6 +10,7 @@
 //! The list rows are 36 px high like every list in the UI. Five rows fit ([`ROWS`]); a longer
 //! list will need scrolling, which [`AppId::ALL`] is checked against below.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::app::Ui;
@@ -18,6 +19,7 @@ use crate::model::UiNode;
 use crate::paint::Paint;
 use crate::screens::section;
 use crate::screens::sysinfo;
+use crate::screens::update;
 use crate::text::Face;
 use crate::theme::{self, BG, CONTENT, ROW_H, ROWS, TEXT, TEXT2};
 use crate::widgets;
@@ -27,16 +29,19 @@ use crate::widgets;
 pub enum AppId {
     /// Facts about the device: firmware, memory, reset reason, uptime, card.
     SystemInfo,
+    /// Check for a firmware update, upload one over Wi-Fi or Bluetooth, and its settings.
+    Firmware,
 }
 
 impl AppId {
     /// Every app the firmware can have, in list order.
-    pub const ALL: [AppId; 1] = [AppId::SystemInfo];
+    pub const ALL: [AppId; 2] = [AppId::SystemInfo, AppId::Firmware];
 
     /// The name in the list and in the header.
     pub fn title(self) -> &'static str {
         match self {
             AppId::SystemInfo => "System info",
+            AppId::Firmware => "Firmware update",
         }
     }
 
@@ -44,6 +49,7 @@ impl AppId {
     pub fn blurb(self) -> &'static str {
         match self {
             AppId::SystemInfo => "Firmware, memory, uptime, card",
+            AppId::Firmware => "Check, web upload, settings",
         }
     }
 }
@@ -56,6 +62,8 @@ const _: () = assert!(AppId::ALL.len() <= ROWS);
 pub enum Open {
     /// The System info page.
     SystemInfo(sysinfo::State),
+    /// The firmware-update page.
+    Firmware(Box<update::State>),
 }
 
 impl Open {
@@ -63,6 +71,7 @@ impl Open {
     pub fn id(&self) -> AppId {
         match self {
             Open::SystemInfo(_) => AppId::SystemInfo,
+            Open::Firmware(_) => AppId::Firmware,
         }
     }
 
@@ -70,6 +79,7 @@ impl Open {
     pub fn new(id: AppId) -> Open {
         match id {
             AppId::SystemInfo => Open::SystemInfo(sysinfo::State::new()),
+            AppId::Firmware => Open::Firmware(Box::new(update::State::new())),
         }
     }
 }
@@ -130,6 +140,9 @@ pub fn offered(node: &dyn UiNode) -> Vec<AppId> {
     if node.system_info().is_some() {
         v.push(AppId::SystemInfo);
     }
+    if node.update_view().is_some() {
+        v.push(AppId::Firmware);
+    }
     v
 }
 
@@ -145,6 +158,7 @@ pub const NONE_TEXT: &str = "This node has no apps.";
 pub fn paint(ui: &Ui, p: &mut Paint<'_, '_>) {
     match &ui.apps.open {
         Some(Open::SystemInfo(st)) => sysinfo::paint(p, st, theme::APPS),
+        Some(Open::Firmware(_)) => ui.fw_paint_page(p),
         None => paint_list(ui, p),
     }
 }
@@ -158,16 +172,25 @@ fn paint_list(ui: &Ui, p: &mut Paint<'_, '_>) {
     for (i, &app) in v.offered.iter().enumerate().take(ROWS) {
         let focused = v.sel == i;
         let r = row_rect(i);
+        // The update row says where the update stands, at the right.
+        let status = match app {
+            AppId::Firmware => ui.fw_view().map(update::list_status).unwrap_or_default(),
+            AppId::SystemInfo => heapless::String::new(),
+        };
         p.cell(
             r,
             |h| {
-                h.u8(app as u8).bool(focused);
+                h.u8(app as u8).bool(focused).str(&status);
             },
             |c| {
                 widgets::row_frame(c, r, focused, theme::APPS);
                 let y = r.y as i32;
-                widgets::label_at(c, Face::Body, 12, y + 15, 280, app.title(), TEXT);
-                widgets::label_at(c, Face::Small, 12, y + 31, 280, app.blurb(), TEXT2);
+                let w = if status.is_empty() { 280 } else { 200 };
+                widgets::label_at(c, Face::Body, 12, y + 15, w, app.title(), TEXT);
+                widgets::label_at(c, Face::Small, 12, y + 31, w, app.blurb(), TEXT2);
+                if !status.is_empty() {
+                    widgets::label_right(c, Face::Body, 292, y, ROW_H as i32, 90, &status, TEXT2);
+                }
                 widgets::label_right(
                     c,
                     Face::Body,

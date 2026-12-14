@@ -62,6 +62,13 @@ pub enum Row {
         /// Draw the value as a warning.
         warn: bool,
     },
+    /// A label and a value that opens the firmware-update page.
+    Link {
+        /// Label.
+        label: &'static str,
+        /// Value.
+        value: HString<112>,
+    },
     /// A label, a value and a bar of `used` over `size`.
     Bar {
         /// Label.
@@ -76,7 +83,7 @@ impl Row {
     pub fn height(&self) -> u16 {
         match self {
             Row::Head(_) => HEAD_H,
-            Row::Line { .. } => LINE_H,
+            Row::Line { .. } | Row::Link { .. } => LINE_H,
             Row::Bar { .. } => BAR_ROW_H,
         }
     }
@@ -160,6 +167,28 @@ impl State {
             _ => Out::Stay,
         }
     }
+}
+
+/// Puts the row that opens the firmware-update page under the "Firmware" heading.
+pub fn add_update_link(rows: &mut Vec<Row>, status: &str) {
+    let at = rows
+        .iter()
+        .position(|r| matches!(r, Row::Head("Firmware")))
+        .map_or(0, |i| i + 1);
+    rows.insert(
+        at,
+        Row::Link {
+            label: "Update",
+            value: fmt!(112, "{status} \u{2192} open (F)"),
+        },
+    );
+}
+
+/// The row under (`x`, `y`) when it is the update link.
+pub fn link_at(rows: &[Row], top: usize, x: u16, y: u16) -> bool {
+    layout(rows, top, AREA)
+        .into_iter()
+        .any(|(i, r)| matches!(rows[i], Row::Link { .. }) && r.contains(i32::from(x), i32::from(y)))
 }
 
 /// The rows that fit from `top`: (row index, rectangle).
@@ -339,6 +368,9 @@ pub fn paint(
                 Row::Line { label, value, warn } => {
                     h.u8(2).str(label).str(value).bool(*warn);
                 }
+                Row::Link { label, value } => {
+                    h.u8(4).str(label).str(value);
+                }
                 Row::Bar { label, heap } => {
                     h.u8(3).str(label).u32(heap.size).u32(heap.used);
                 }
@@ -382,6 +414,10 @@ fn paint_row(
             widgets::label(c, Face::Body, 8, y, h, VALUE_X - 8 - 4, label, TEXT2);
             let col = if *warn { CONTACTS } else { TEXT };
             widgets::label(c, Face::Body, VALUE_X, y, h, 312 - VALUE_X, value, col);
+        }
+        Row::Link { label, value } => {
+            widgets::label(c, Face::Body, 8, y, h, VALUE_X - 8 - 4, label, TEXT2);
+            widgets::label(c, Face::Body, VALUE_X, y, h, 312 - VALUE_X, value, accent);
         }
         Row::Bar { label, heap } => {
             let top_h = LINE_H as i32;

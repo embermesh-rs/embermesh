@@ -983,6 +983,8 @@ pub struct Toast {
     pub error: bool,
     /// Absolute time (ms) to disappear.
     pub until_ms: u32,
+    /// When it appeared (ms), for the touch guard.
+    pub shown_ms: u32,
 }
 
 /// Paints the toast.

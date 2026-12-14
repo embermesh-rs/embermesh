@@ -28,7 +28,7 @@ use crate::screens::chat::{COMPOSE_HIT, DRAG_ROW_H, Focus, VIEW};
 use crate::screens::editor::{Ctx, Hit};
 use crate::screens::home;
 use crate::screens::lists;
-use crate::screens::overlay::{MsgPage, SheetHit, TOAST_GUARD_MS, TOAST_HIT, TOAST_MS};
+use crate::screens::overlay::{MsgPage, SheetHit, TOAST_GUARD_MS, TOAST_HIT};
 use crate::screens::passphrase;
 use crate::screens::radio;
 use crate::screens::section;
@@ -96,6 +96,12 @@ pub(crate) enum Target {
     SheetButton(usize),
     /// Outside the open sheet.
     SheetOutside,
+    /// Slot `i` of the firmware sheet.
+    FwSlot(usize),
+    /// Row `i` of the firmware-update page.
+    FwRow(usize),
+    /// The update link of the System info page.
+    FwLink,
     /// The toast.
     Toast,
     /// The status bar: a swipe down from it opens the shade.
@@ -104,6 +110,8 @@ pub(crate) enum Target {
     ShadeTile(usize),
     /// The brightness row of the open shade.
     ShadeSlider,
+    /// The firmware row of the open shade.
+    ShadeFw,
     /// Below the open shade: a tap closes it.
     ShadeOutside,
 }
@@ -157,7 +165,7 @@ fn dist2(dx: i32, dy: i32) -> i64 {
 impl Ui {
     fn overlays(&self) -> Overlays {
         Overlays {
-            sheet: self.sheet.is_some(),
+            sheet: self.sheet.is_some() || self.fw.sheet.is_some(),
             toast: self.toast.as_ref().map(|t| t.until_ms),
         }
     }
@@ -205,7 +213,7 @@ impl Ui {
             if let Some(t) = &self.toast {
                 if TOAST_HIT.contains(xi, yi) {
                     // A touch right after the toast popped up was meant for what was under it.
-                    let shown = t.until_ms.wrapping_sub(TOAST_MS);
+                    let shown = t.shown_ms;
                     dead = now.wrapping_sub(shown) < TOAST_GUARD_MS;
                 } else {
                     // A touch elsewhere dismisses the toast and goes on to act.
@@ -252,12 +260,19 @@ impl Ui {
                 }
             }
             Target::AppRow(i) => self.apps.sel = i,
+            Target::FwSlot(i) => self.fw_sheet_press(i),
+            Target::FwRow(i) => self.fw_row_press(i),
             Target::ShadeTile(i) => {
                 if let Some(s) = self.shade.as_mut() {
                     s.focus = shade::Focus::Tile(i);
                 }
             }
             Target::ShadeSlider => self.shade_set_x(xi),
+            Target::ShadeFw => {
+                if let Some(s) = self.shade.as_mut() {
+                    s.focus = shade::Focus::Fw;
+                }
+            }
             _ => {}
         }
         self.gesture = Some(Gesture {
@@ -445,11 +460,11 @@ impl Ui {
                     .saturating_add_signed(-delta as isize)
                     .min(max);
             }
-            Some(Surface::App) => {
-                if let Some(Open::SystemInfo(st)) = self.apps.open.as_mut() {
-                    st.scroll(-delta as isize);
-                }
-            }
+            Some(Surface::App) => match self.apps.open.as_mut() {
+                Some(Open::SystemInfo(st)) => st.scroll(-delta as isize),
+                Some(Open::Firmware(_)) => self.fw_scroll(-delta as isize),
+                None => {}
+            },
             Some(Surface::Chat) => self.drag_chat(delta, node),
             Some(Surface::Editor) => {
                 if let Some(ed) = self.edit.as_mut() {
@@ -521,6 +536,9 @@ impl Ui {
             Target::RadioAction(i) => self.radio_activate(i),
             Target::StorageRow(i) => self.storage_activate(i, node),
             Target::AppRow(i) => self.open_app_row(i),
+            Target::FwSlot(i) => self.fw_sheet_tap(i, node),
+            Target::FwRow(i) => self.fw_row_tap(i, node),
+            Target::FwLink => self.open_firmware(),
             Target::PassButton => self.pass_button(),
             Target::Back => self.go_back(),
             Target::Message(id) => {
@@ -553,6 +571,7 @@ impl Ui {
             Target::SheetOutside => self.sheet = None,
             Target::ShadeTile(i) => self.shade_activate(i, node),
             Target::ShadeOutside => self.close_shade(),
+            Target::ShadeFw => self.shade_fw(),
             Target::Pull | Target::ShadeSlider => {}
             Target::Toast => {
                 if let Some(t) = self.toast.take()
@@ -567,6 +586,14 @@ impl Ui {
     /// What a touch at (`x`, `y`) would act on right now.
     fn hit(&self, x: u16, y: u16) -> Target {
         let (xi, yi) = (x as i32, y as i32);
+        // A firmware sheet is modal: only its buttons act, a tap anywhere else does nothing, and
+        // no toast sits over it.
+        if let Some(s) = &self.fw.sheet {
+            return match s.hit(x, y) {
+                crate::screens::fwsheet::Hit::Slot(i) => Target::FwSlot(i),
+                _ => Target::Inert,
+            };
+        }
         // While a quick reply is typed the toast must not take the user away from it.
         if self.toast.is_some() && self.quick.is_none() && TOAST_HIT.contains(xi, yi) {
             return Target::Toast;
@@ -580,7 +607,13 @@ impl Ui {
         }
         if self.shade.is_some() {
             let slider = self.shade_range().is_some();
-            return shade::hit(self.shade_items().len(), slider, x, y);
+            return shade::hit(
+                self.shade_items().len(),
+                slider,
+                self.fw_shade_row().is_some(),
+                x,
+                y,
+            );
         }
         if y < HEADER_HIT.y && !self.pass.active && self.edit.is_none() {
             return Target::Pull;
@@ -690,7 +723,15 @@ impl Ui {
                     return Target::AppRow(i);
                 }
             }
-            Section::Apps => {}
+            Section::Apps => {
+                if let Some(Open::SystemInfo(st)) = &self.apps.open {
+                    if sysinfo::link_at(&st.rows, st.top, x, y) {
+                        return Target::FwLink;
+                    }
+                } else if let Some(i) = self.fw_row_at(x, y) {
+                    return Target::FwRow(i);
+                }
+            }
         }
         Target::Inert
     }
@@ -716,7 +757,7 @@ impl Ui {
     /// The surface a drag starting at (`x`, `y`) would scroll, if any.
     fn surface_at(&self, x: u16, y: u16) -> Option<Surface> {
         let (xi, yi) = (x as i32, y as i32);
-        if self.sheet.is_some() || self.pass.active {
+        if self.sheet.is_some() || self.fw.sheet.is_some() || self.pass.active {
             return None;
         }
         if self.chat.is_some() {
