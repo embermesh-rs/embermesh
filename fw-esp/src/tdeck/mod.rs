@@ -239,7 +239,7 @@ pub fn start(spawner: Spawner) {
         Ok(t) => spawner.spawn(t),
         Err(e) => error!("cannot spawn the bus stats task: {e:?}"),
     }
-    match sd_task::sd_task() {
+    match sd_task::sd_host(sd_task::sd_task_boxed()) {
         Ok(t) => spawner.spawn(t),
         Err(e) => error!("cannot spawn the storage task: {e:?}"),
     }

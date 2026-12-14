@@ -1601,9 +1601,12 @@ macro_rules! firmware {
             // (49 KB free with BLE up, 33 KB with the hotspot up, measured; the hotspot never
             // runs next to BLE). With `companion-wifi` the role moves to the PSRAM, which frees
             // the internal RAM for BLE and the WiFi station together: 80 KiB more, as the
-            // coexistence trial ran.
+            // coexistence trial ran. The T-Deck (`tdeck-ui`) adds none: its role is on the PSRAM,
+            // so BLE (32 KiB in use, 34 KiB at the boot peak, measured) is the only user of the
+            // 64 KiB of reclaimed RAM, and the 72 KiB it would take stay in the main stack's
+            // free space for the WiFi station to take later.
             {
-                #[cfg(not(feature = "ota"))]
+                #[cfg(not(any(feature = "ota", feature = "tdeck-ui")))]
                 $crate::reexport::esp_alloc::heap_allocator!(size: 72 * 1024);
                 #[cfg(all(
                     feature = "ota",

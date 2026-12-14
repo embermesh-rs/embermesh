@@ -7,7 +7,7 @@
 //! extra internal heap is a `static` array that `esp_alloc::heap_allocator!` makes, so the
 //! linker counts it in `.bss`, and the System info's heap rows report it as well. The boot
 //! records its size ([`begin_bss_heap`], [`end_bss_heap`], called around that macro) and the
-//! figure leaves it out. The 64 KiB of reclaimed bootloader RAM is a heap region too, but it
+//! figure leaves it out (the T-Deck adds no such array: the measure is then 0). The 64 KiB of reclaimed bootloader RAM is a heap region too, but it
 //! lies in `.dram2_uninit`, outside `.data` and `.bss`, so there is nothing to take off for it.
 //! The PSRAM heap is not in the chip's RAM at all.
 //!

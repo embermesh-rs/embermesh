@@ -54,9 +54,12 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::convert::Infallible;
+use core::future::Future;
+use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(all(feature = "sd-bench", not(feature = "ui-stress")))]
@@ -485,9 +488,23 @@ struct Task {
     count_start: Option<Instant>,
 }
 
-/// The storage task.
+/// The task that runs the storage task's future from the heap (the PSRAM): the future is about
+/// 8.7 KiB, which as an embassy task pool would sit in internal RAM for the whole run. The card
+/// is slow, so the PSRAM's access time does not show, and the card's SPI transfers go through
+/// the shared bus's own internal buffers, so no DMA reaches the future. Only this wrapper (the
+/// pointer and the task header, which a waker may touch from an interrupt) stays in internal RAM.
 #[embassy_executor::task]
-pub async fn sd_task() {
+pub async fn sd_host(task: Pin<Box<dyn Future<Output = ()>>>) {
+    task.await;
+}
+
+/// The storage task's future, in the heap (the PSRAM), for [`sd_host`].
+pub fn sd_task_boxed() -> Pin<Box<dyn Future<Output = ()>>> {
+    Box::pin(sd_task())
+}
+
+/// The storage task.
+async fn sd_task() {
     #[cfg(feature = "sd-bench")]
     warn!(
         "sd-bench: BENCH IMAGE: every backup passphrase is written to this log; never use it on a node in use"
