@@ -197,6 +197,7 @@ pub enum HomeFocus {
     Strip(usize),
 }
 
+pub mod shade;
 pub mod touch;
 
 /// The user interface state.
@@ -277,6 +278,8 @@ pub struct Ui {
     reveal_until: Option<u32>,
     chat: Option<Chat>,
     sheet: Option<Sheet>,
+    /// The quick settings shade, while it is open.
+    shade: Option<shade::Shade>,
     pub(crate) toast: Option<Toast>,
     pub(crate) storage: StorageStatus,
     pub(crate) storage_view: Option<StorageView>,
@@ -488,6 +491,7 @@ impl Ui {
             reveal_until: None,
             chat: None,
             sheet: None,
+            shade: None,
             toast: None,
             storage: StorageStatus::default(),
             storage_view: None,
@@ -909,6 +913,7 @@ impl Ui {
         {
             self.screen_on = false;
             self.hold = None;
+            self.shade = None;
             // A brightness preview ends with the screen: the editor closes unsaved, as Cancel
             // does, and the next preview sync goes back to the saved brightness.
             if self
@@ -1386,6 +1391,7 @@ impl Ui {
         // While a quick reply is being typed the keys belong to it: a toast that pops up must
         // not turn Enter into "open the toast's chat" or Backspace into "dismiss".
         if self.quick.is_none()
+            && self.shade.is_none()
             && let Some(t) = &self.toast
             && let Some(conv) = t.conv
         {
@@ -1403,8 +1409,12 @@ impl Ui {
                 InputEvent::Ball { .. } | InputEvent::Touch { .. } => {}
             }
         }
-        if self.sheet.is_some() {
+        if matches!(ev, InputEvent::Key(Key::Char(b'q' | b'Q'))) && self.shade_key_ok() {
+            self.open_shade();
+        } else if self.sheet.is_some() {
             self.sheet_input(ev, node);
+        } else if self.shade.is_some() {
+            self.shade_input(ev, node);
         } else if self.pass.active {
             self.pass_input(ev, node);
         } else if self.chat.is_some() {
@@ -2207,7 +2217,11 @@ impl Ui {
     /// Tells the node the brightness to preview while the brightness editor is open, and ends
     /// the preview when it closes.
     fn sync_preview(&mut self, node: &mut dyn UiNode) {
-        let want = self.edit.as_ref().and_then(Editor::preview);
+        let want = self
+            .edit
+            .as_ref()
+            .and_then(Editor::preview)
+            .or_else(|| self.shade_preview());
         if want != self.preview_sent {
             node.preview_brightness(want);
             self.preview_sent = want;
@@ -2556,6 +2570,11 @@ impl Ui {
             }
             Change::Action { id, .. } => self.submit(node, id, SettingValue::Action),
             Change::Restart { .. } => self.submit(node, SettingId::Restart, SettingValue::Action),
+            Change::BleOff => self.submit(node, SettingId::Bluetooth, SettingValue::Bool(false)),
+            Change::Advert => {
+                node.send_advert(AdvertKind::Flood);
+                self.close_shade();
+            }
         }
     }
 
@@ -3015,6 +3034,7 @@ impl Ui {
         if self.chat.is_none() {
             self.paint_hint(p);
         }
+        self.paint_shade(p);
         if let Some(s) = &self.sheet {
             overlay::paint_sheet(p, s);
         }
@@ -3222,6 +3242,9 @@ impl Ui {
     fn hint_base(&self) -> heapless::String<64> {
         if self.sheet.is_some() {
             return fmt!(64, "Up/Down move   Enter choose   Bksp cancel");
+        }
+        if self.shade.is_some() {
+            return fmt!(64, "Q or Bksp: close the shade");
         }
         if self.pass.active {
             return match self.pass.stage {

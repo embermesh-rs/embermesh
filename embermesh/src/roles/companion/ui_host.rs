@@ -2062,16 +2062,16 @@ mod tests {
         n.pset(P::AutoAddTypes, UiPrefVal::Bits(0));
         n.pset(P::OverwriteOldest, UiPrefVal::Bool(true));
         assert_eq!(n.pget(P::AutoAddTypes).value, UiPrefVal::Bits(0));
-        // Bluetooth off and back: the `ble_off` pref, after a restart.
+        // Bluetooth off and back: the `ble_off` pref, in effect at once.
         assert_eq!(
             n.pset(P::Bluetooth, UiPrefVal::Bool(false)),
-            UiPrefReply::RestartNeeded
+            UiPrefReply::Saved
         );
         assert_eq!(n.prefs_now().ble_disabled, 1);
         assert_eq!(n.pget(P::Bluetooth).value, UiPrefVal::Bool(false));
         assert_eq!(
             n.pset(P::Bluetooth, UiPrefVal::Bool(true)),
-            UiPrefReply::RestartNeeded
+            UiPrefReply::Saved
         );
         assert_eq!(n.prefs_now().ble_disabled, 0);
         // A PIN of 0 restores the default; the others are refused.

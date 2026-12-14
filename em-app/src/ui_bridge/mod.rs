@@ -3925,6 +3925,7 @@ mod tests {
             },
         );
         p.insert(UiPref::Bluetooth, read(UiPrefVal::Bool(true)));
+        p.insert(UiPref::RxDutyCycle, read(UiPrefVal::Bool(false)));
         p.insert(UiPref::BlePin, read(UiPrefVal::Pin(0)));
         p.insert(
             UiPref::FemRxGain,
@@ -4123,11 +4124,11 @@ mod tests {
     #[test]
     fn restart_settings_show_the_boot_value_and_the_pending_one() {
         let mut t = with_prefs();
-        let bt = t.ui.setting(SettingId::Bluetooth).expect("bt");
-        assert_eq!((bt.value, bt.pending), (SettingValue::Bool(true), None));
+        let rx = t.ui.setting(SettingId::RxDutyCycle).expect("rx duty");
+        assert_eq!((rx.value, rx.pending), (SettingValue::Bool(false), None));
         t.role.pref_reply = UiPrefReply::RestartNeeded;
         assert_eq!(
-            t.ui.setting_set(SettingId::Bluetooth, &SettingValue::Bool(false)),
+            t.ui.setting_set(SettingId::RxDutyCycle, &SettingValue::Bool(true)),
             Ok(())
         );
         t.x();
@@ -4135,28 +4136,48 @@ mod tests {
             t.ui.take_setting_result().map(|r| r.result),
             Some(Ok(SetOutcome::RestartPending))
         );
-        let bt = t.ui.setting(SettingId::Bluetooth).expect("bt");
+        let rx = t.ui.setting(SettingId::RxDutyCycle).expect("rx duty");
         assert_eq!(
-            bt.value,
-            SettingValue::Bool(true),
-            "still on until the restart"
+            rx.value,
+            SettingValue::Bool(false),
+            "still off until the restart"
         );
-        assert_eq!(bt.pending, Some(SettingValue::Bool(false)));
+        assert_eq!(rx.pending, Some(SettingValue::Bool(true)));
         assert!(t.ui.restart_pending());
         // Set back: nothing pending for it any more (the TX power still is).
         assert_eq!(
-            t.ui.setting_set(SettingId::Bluetooth, &SettingValue::Bool(true)),
+            t.ui.setting_set(SettingId::RxDutyCycle, &SettingValue::Bool(false)),
             Ok(())
         );
         t.x();
         assert_eq!(
-            t.ui.setting(SettingId::Bluetooth).expect("bt").pending,
+            t.ui.setting(SettingId::RxDutyCycle)
+                .expect("rx duty")
+                .pending,
             None
         );
         t.role.prefs.get_mut(&UiPref::TxPower).expect("tx").applied = None;
         t.t += STATUS_PERIOD_MS;
         t.x();
         assert!(!t.ui.restart_pending());
+    }
+
+    #[test]
+    fn bluetooth_takes_effect_at_once_and_never_waits_for_a_restart() {
+        let mut t = with_prefs();
+        t.role.pref_reply = UiPrefReply::Saved;
+        assert_eq!(
+            t.ui.setting_set(SettingId::Bluetooth, &SettingValue::Bool(false)),
+            Ok(())
+        );
+        t.x();
+        assert_eq!(
+            t.ui.take_setting_result().map(|r| r.result),
+            Some(Ok(SetOutcome::Applied))
+        );
+        let bt = t.ui.setting(SettingId::Bluetooth).expect("bt");
+        assert!(!bt.desc.restart);
+        assert_eq!((bt.value, bt.pending), (SettingValue::Bool(false), None));
     }
 
     #[test]

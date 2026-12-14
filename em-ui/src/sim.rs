@@ -1124,6 +1124,14 @@ impl UiNode for FakeNode {
                     self.revs.status += 1;
                     Ok(SetOutcome::Applied)
                 }
+                (SettingId::Bluetooth, SettingValue::Bool(on)) => {
+                    // Live, as on the T-Deck: a phone is dropped when it goes off.
+                    self.put(id, value.clone());
+                    self.status.ble.enabled = *on;
+                    self.status.ble.connected &= *on;
+                    self.revs.status += 1;
+                    Ok(SetOutcome::Applied)
+                }
                 (SettingId::Restart, _) => {
                     self.settings_cmds.push(SettingsCommand::Restart);
                     Ok(SetOutcome::Restarting)
@@ -1816,6 +1824,7 @@ pub fn scenarios() -> Vec<(&'static str, Ui)> {
     ui.sync(&mut n4, t);
     out.push(("home-toast", ui));
     storage_scenarios(&mut out);
+    shade_scenarios(&mut out);
     out
 }
 
@@ -2532,6 +2541,90 @@ fn storage_scenarios(out: &mut Vec<(&'static str, Ui)>) {
     let (mut n, mut ui) = passphrase_page();
     key(&mut ui, &mut n, 8, 4000); // Back: the abort question
     out.push(("passphrase-abort-dialog", ui));
+}
+
+/// The quick settings shade over several screens, with each tile state and confirm.
+fn shade_scenarios(out: &mut Vec<(&'static str, Ui)>) {
+    let t = 4000;
+    let mut n = FakeNode::sample();
+    let mut ui = booted(&mut n);
+    key(&mut ui, &mut n, b'q', t);
+    out.push(("shade-home", ui));
+
+    // The slider focused and moved: the preview is lit, nothing saved yet.
+    let mut n = FakeNode::sample();
+    let mut ui = booted(&mut n);
+    key(&mut ui, &mut n, b'q', t);
+    ball(&mut ui, &mut n, 0, 1, t);
+    ball(&mut ui, &mut n, -1, 0, t);
+    ball(&mut ui, &mut n, -1, 0, t);
+    out.push(("shade-slider-preview", ui));
+
+    // Bluetooth off, GPS off, no phone.
+    let mut n = FakeNode::sample();
+    n.status.ble.enabled = false;
+    n.status.ble.connected = false;
+    n.touch_status();
+    n.put(SettingId::Gps, SettingValue::Bool(false));
+    let mut ui = booted(&mut n);
+    key(&mut ui, &mut n, b'q', t);
+    ball(&mut ui, &mut n, 1, 0, t);
+    out.push(("shade-ble-off-gps-off", ui));
+
+    // Bluetooth on with no phone connected.
+    let mut n = FakeNode::sample();
+    n.status.ble.connected = false;
+    n.touch_status();
+    let mut ui = booted(&mut n);
+    key(&mut ui, &mut n, b'q', t);
+    ball(&mut ui, &mut n, 1, 0, t);
+    ball(&mut ui, &mut n, 1, 0, t);
+    out.push(("shade-advert-focus", ui));
+
+    // The two confirms, over the shade.
+    let mut n = FakeNode::sample();
+    let mut ui = booted(&mut n);
+    key(&mut ui, &mut n, b'q', t);
+    key(&mut ui, &mut n, 13, t);
+    out.push(("shade-confirm-ble-off", ui));
+    let mut n = FakeNode::sample();
+    let mut ui = booted(&mut n);
+    key(&mut ui, &mut n, b'q', t);
+    ball(&mut ui, &mut n, 1, 0, t);
+    ball(&mut ui, &mut n, 1, 0, t);
+    key(&mut ui, &mut n, 13, t);
+    out.push(("shade-confirm-advert", ui));
+
+    // Over a chat (opened by a swipe, since Q types there) and over the Settings menu.
+    let mut n = FakeNode::sample();
+    let mut ui = booted(&mut n);
+    open_bjorn(&mut ui, &mut n, t);
+    drag(&mut ui, &mut n, (160, 4), (160, 60), t + 1000, 120);
+    out.push(("shade-over-chat", ui));
+    let mut n = FakeNode::sample();
+    let mut ui = booted(&mut n);
+    key(&mut ui, &mut n, b'e', t);
+    key(&mut ui, &mut n, b'q', t);
+    out.push(("shade-over-settings", ui));
+
+    // A node with nothing to offer: only the status line and the hint.
+    let mut n = FakeNode::sample();
+    n.generic = false;
+    n.status.radio.state = RadioState::Fault;
+    n.touch_status();
+    let mut ui = booted(&mut n);
+    key(&mut ui, &mut n, b'q', t);
+    out.push(("shade-bare", ui));
+
+    // No battery reading or clock yet, the radio in TX-off (no advert tile).
+    let mut n = FakeNode::sample();
+    n.status.battery = None;
+    n.status.clock = None;
+    n.status.radio.state = RadioState::Fault;
+    n.touch_status();
+    let mut ui = booted(&mut n);
+    key(&mut ui, &mut n, b'q', t);
+    out.push(("shade-no-battery-no-advert", ui));
 }
 
 /// Renders every scenario into `dir` as `<name>.png` (1x) and `<name>@3x.png` when `big`.

@@ -572,8 +572,10 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         let p = &mut self.h().prefs;
         let reply = match (pref, v) {
             (UiPref::Bluetooth, &UiPrefVal::Bool(on)) => {
+                // The platform follows the pref at once (it starts or stops advertising and
+                // drops a live link), so nothing waits for a restart.
                 p.ble_disabled = u8::from(!on);
-                RestartNeeded
+                Saved
             }
             (UiPref::BlePin, &UiPrefVal::Pin(pin)) => {
                 // `CMD_SET_DEVICE_PIN`'s rule: 0 (the default PIN) or six digits.

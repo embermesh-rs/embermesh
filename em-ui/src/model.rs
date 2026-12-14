@@ -855,7 +855,7 @@ pub enum SettingId {
     /// Client repeat, off-grid (`set repeat`).
     ClientRepeat,
     // Bluetooth
-    /// Bluetooth on or off (after a restart).
+    /// Bluetooth on or off (takes effect at once).
     Bluetooth,
     /// Bluetooth name (`set ble.name`), after a restart.
     BleName,
@@ -1511,7 +1511,7 @@ impl SettingId {
                 ConfirmClass::None,
             ),
             ClientRepeat => (SettingKind::Toggle, false, ConfirmClass::Repeat),
-            Bluetooth => (SettingKind::Toggle, true, ConfirmClass::Ble),
+            Bluetooth => (SettingKind::Toggle, false, ConfirmClass::Ble),
             BleName => (
                 SettingKind::Text {
                     max: NODE_NAME_MAX as u8,

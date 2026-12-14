@@ -189,8 +189,15 @@ pub fn strip_items(ui: &Ui) -> heapless::Vec<StripItem, STRIP_ROWS> {
             });
         }
     }
-    // Stable: equal times keep the node's order.
-    cands.sort_by_key(|i| core::cmp::Reverse(i.time));
+    // Newest first; stable, so equal times keep the node's order. An insertion sort: there are at
+    // most six, and the library sorts are several KiB of code in the image.
+    for i in 1..cands.len() {
+        let mut j = i;
+        while j > 0 && cands[j - 1].time < cands[j].time {
+            cands.swap(j - 1, j);
+            j -= 1;
+        }
+    }
     // One row per node: its newest message or its advert, whichever came last.
     let mut out: heapless::Vec<StripItem, STRIP_ROWS> = heapless::Vec::new();
     for it in cands {

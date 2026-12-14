@@ -35,8 +35,9 @@ use crate::screens::section;
 use crate::screens::settings;
 use crate::screens::storage;
 use crate::screens::sysinfo;
-use crate::theme::{BACK_HIT, CONTENT, ROW_H, ROWS};
+use crate::theme::{BACK_HIT, CONTENT, HEADER_HIT, ROW_H, ROWS};
 
+use super::shade::{self, SWIPE_PX};
 use super::{Screen, Section, Ui};
 
 /// A tap ends within this many pixels (Euclidean) of where it began; more is a drag or a cancel.
@@ -97,6 +98,14 @@ pub(crate) enum Target {
     SheetOutside,
     /// The toast.
     Toast,
+    /// The status bar: a swipe down from it opens the shade.
+    Pull,
+    /// Tile `i` of the open shade.
+    ShadeTile(usize),
+    /// The brightness row of the open shade.
+    ShadeSlider,
+    /// Below the open shade: a tap closes it.
+    ShadeOutside,
 }
 
 /// A surface that scrolls under a vertical drag.
@@ -243,6 +252,12 @@ impl Ui {
                 }
             }
             Target::AppRow(i) => self.apps.sel = i,
+            Target::ShadeTile(i) => {
+                if let Some(s) = self.shade.as_mut() {
+                    s.focus = shade::Focus::Tile(i);
+                }
+            }
+            Target::ShadeSlider => self.shade_set_x(xi),
             _ => {}
         }
         self.gesture = Some(Gesture {
@@ -284,6 +299,11 @@ impl Ui {
         if g.dead || g.dragging {
             self.hold = None;
         }
+        // Lifting the finger off the brightness row saves the level it shows.
+        if up && !g.dead && g.target == Target::ShadeSlider {
+            self.shade_commit(node);
+            return;
+        }
         if !up {
             self.gesture = Some(g);
             return;
@@ -324,6 +344,9 @@ impl Ui {
         g.x = x;
         g.y = y;
         let (dx, dy) = (x - g.down_x, y - g.down_y);
+        if self.shade_swipe(g, dx, dy) {
+            return;
+        }
         if !g.dragging {
             if dist2(dx, dy) <= (TAP_SLOP_PX as i64).pow(2) {
                 return;
@@ -337,6 +360,38 @@ impl Ui {
             g.dragging = true;
         }
         self.drag(g, dy, node);
+    }
+
+    /// Swipes of the shade: down from the status bar opens it, up closes it, and a finger on the
+    /// brightness row sets the level. Returns whether the sample is dealt with.
+    #[inline(never)]
+    fn shade_swipe(&mut self, g: &mut Gesture, dx: i32, dy: i32) -> bool {
+        match g.target {
+            Target::Pull => {
+                if dy >= SWIPE_PX && dy > dx.abs() {
+                    self.open_shade();
+                    g.dead = true;
+                } else if dx.abs() > SWIPE_PX {
+                    g.dead = true;
+                }
+                true
+            }
+            Target::ShadeSlider => {
+                self.shade_set_x(g.x);
+                true
+            }
+            _ if self.shade.is_some() && -dy > dx.abs() && -dy > TAP_SLOP_PX => {
+                // Going up: a swipe once it is long enough, never a tap before that.
+                if -dy >= SWIPE_PX {
+                    self.close_shade();
+                    g.dead = true;
+                } else {
+                    g.dragging = true;
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Scrolls to follow a drag of `dy` pixels (positive = down = earlier content), snapped to rows.
@@ -500,6 +555,9 @@ impl Ui {
                 self.sheet_input(InputEvent::Key(Key::Enter), node);
             }
             Target::SheetOutside => self.sheet = None,
+            Target::ShadeTile(i) => self.shade_activate(i, node),
+            Target::ShadeOutside => self.close_shade(),
+            Target::Pull | Target::ShadeSlider => {}
             Target::Toast => {
                 if let Some(t) = self.toast.take()
                     && let Some(conv) = t.conv
@@ -523,6 +581,13 @@ impl Ui {
                 SheetHit::Body => Target::Inert,
                 SheetHit::Button(i) => Target::SheetButton(i),
             };
+        }
+        if self.shade.is_some() {
+            let slider = self.shade_range().is_some();
+            return shade::hit(self.shade_items().len(), slider, x, y);
+        }
+        if y < HEADER_HIT.y && !self.pass.active && self.edit.is_none() {
+            return Target::Pull;
         }
         if self.pass.active {
             if BACK_HIT.contains(xi, yi) {

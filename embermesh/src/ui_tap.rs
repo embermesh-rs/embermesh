@@ -553,7 +553,7 @@ pub enum UiPref {
     CadBusyCap,
     /// `set repeat` (off-grid client repeat).
     ClientRepeat,
-    /// Bluetooth on or off (`ble_off` in the prefs; no CLI), after a restart.
+    /// Bluetooth on or off (`ble_off` in the prefs; no CLI). The platform applies it at once.
     Bluetooth,
     /// `set ble.name`, after a restart.
     BleName,

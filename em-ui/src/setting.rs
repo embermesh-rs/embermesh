@@ -117,7 +117,7 @@ pub fn help(id: SettingId) -> Option<&'static str> {
         }
         CadAuto | CadOffset | CadProbeInterval | CadBusyCap => CAD_HELP,
         ClientRepeat => "This node will also relay other people's packets. For off-grid use.",
-        Bluetooth => "Off: the phone app cannot connect. Restart needed.",
+        Bluetooth => "Off: the phone app cannot connect.",
         BleName => "The name phones see when they pair. Restart needed.",
         BlePin => "Phones type this PIN to pair. 0 sets the default, 123456. Restart needed.",
         ManualAdd => "On: new contacts wait for you. Off: types below are added automatically.",
@@ -170,7 +170,15 @@ fn specials_below(spec: &IntSpec) -> heapless::Vec<i32, 4> {
         .filter(|&s| s < spec.min)
         .take(4)
         .collect();
-    v.sort_unstable_by(|a, b| b.cmp(a));
+    // Largest first, by insertion: there are at most four, and the library sort is almost 2 KiB
+    // of code in the image.
+    for i in 1..v.len() {
+        let mut j = i;
+        while j > 0 && v[j - 1] < v[j] {
+            v.swap(j - 1, j);
+            j -= 1;
+        }
+    }
     v
 }
 

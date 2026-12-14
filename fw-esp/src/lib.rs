@@ -765,6 +765,10 @@ impl MeshHooks for Hooks {
         }
         if let Some(ble) = self.ble {
             ble.set_name(ble_params(prefs).name);
+            // The T-Deck's screen switches Bluetooth live: the pref decides whether the host
+            // advertises and keeps a link (no change, no signal).
+            #[cfg(feature = "tdeck-ui")]
+            ble.set_enabled(prefs.ble_disabled == 0);
         }
         board::note_ota_prefs(prefs);
     }

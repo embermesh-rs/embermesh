@@ -406,14 +406,24 @@ from it:
   shows the CLI's reply. The settings that only the phone app sets (manual add, the auto-add
   types, overwrite oldest and hop limit, the three telemetry modes, the Bluetooth PIN) are checked
   against the app command's and the prefs loader's ranges and written to the same prefs fields,
-  so the app reads back what the screen set; Bluetooth on/off (the `ble_off` pref, no CLI) and
-  the PIN apply after a restart. The default flood scope is shown, not edited. A part the board
+  so the app reads back what the screen set; the PIN applies after a restart. Bluetooth on/off
+  (the `ble_off` pref, no CLI) applies at once: the node stops advertising and drops a connected
+  phone, or starts advertising again, with no restart (the Bluetooth controller itself stays
+  initialised, so this saves no power; bonds are kept). The default flood scope is shown, not edited. A part the board
   lacks (a GPS, a switchable FEM) is refused before its CLI line, because some of those lines
   store the value even when they answer "unsupported". The factory reset is the CLI's `erase`.
   The radio presets are the MeshCore community's suggested regional ones (without the deprecated
   ones); a preset's path hash size is not set from the screen. The TX power stays within -9 dBm
   and the board's cap. `set tz.offset` takes hours; the screen steps in minutes and sends hours
   with two decimals.
+- The quick settings shade: Q (where no text is being typed) or a swipe down from the status bar
+  opens a panel over the current screen with tiles for Bluetooth, GPS and a flood advert (each
+  only when the node offers it), a brightness slider and a line with the battery, the time and
+  the Bluetooth link. The tiles run the same settings as the Settings pages (`ble_off`, `gps
+  on|off`); turning Bluetooth off while a phone is connected, and the advert (it transmits), ask
+  first. The slider lights the backlight while it moves and saves with Enter or when the finger
+  lifts (the `bright` pref, same steps as Settings); closing the shade without saving puts the
+  saved brightness back. There is no mute tile (the node has no such setting) and no WiFi tile.
 - The display prefs `scr_off` (screen timeout, 5-300 s, 60 s when unset), `bright` (10-100 %,
   full when unset) and `wake` (wake the screen on a message while no app is connected) are
   ZephCore's keys; the T-Deck edits and uses them. The backlight has 16 steps, so the brightness

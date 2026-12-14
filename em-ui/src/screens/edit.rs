@@ -18,7 +18,7 @@ pub const RADIO_WARN_CUSTOM: &str = "Applies after a restart; the node does not 
                                      then. These settings may not be legal in your region.";
 /// The warning before Bluetooth goes off.
 pub const BLE_OFF_WARN: &str = "The phone app stops working until you turn Bluetooth back on \
-                                here. You will need a restart.";
+                                here.";
 /// The warning before the PIN changes.
 pub const PIN_WARN: &str =
     "Phones already paired keep access. New phones need the new PIN. Restart needed.";
@@ -57,6 +57,10 @@ pub enum Change {
         /// A radio change is waiting.
         radio: bool,
     },
+    /// The shade's Bluetooth tile, with a phone connected: turning Bluetooth off drops it.
+    BleOff,
+    /// The shade's advert tile: a flood advert transmits.
+    Advert,
 }
 
 impl Change {
@@ -82,6 +86,8 @@ impl Change {
                 _ => "Continue?",
             },
             Change::Restart { .. } => "Restart now?",
+            Change::BleOff => "Turn Bluetooth off?",
+            Change::Advert => "Send flood advert?",
         }
     }
 
@@ -104,6 +110,8 @@ impl Change {
                 _ => ["Save", "Cancel"],
             },
             Change::Restart { .. } => ["Restart now", "Later"],
+            Change::BleOff => ["Turn off", "Cancel"],
+            Change::Advert => ["Send", "Cancel"],
         }
     }
 
@@ -112,6 +120,8 @@ impl Change {
         let class = match self {
             Change::Set { confirm, .. } | Change::Action { confirm, .. } => *confirm,
             Change::Restart { .. } => ConfirmClass::Restart,
+            Change::BleOff => ConfirmClass::Ble,
+            Change::Advert => ConfirmClass::Radio,
         };
         match class {
             ConfirmClass::None | ConfirmClass::Save | ConfirmClass::Restart => 0,
@@ -134,7 +144,7 @@ impl Change {
                 (SettingId::Radio, _) => Some(RADIO_WARN),
                 (SettingId::TxPower, _) => Some("Applies after a restart."),
                 (SettingId::Bluetooth, SettingValue::Bool(false)) => Some(BLE_OFF_WARN),
-                (SettingId::Bluetooth, _) => Some("Applies after a restart."),
+                (SettingId::Bluetooth, _) => Some("Phones can connect again."),
                 (SettingId::BlePin, _) => Some(PIN_WARN),
                 (SettingId::ClientRepeat, SettingValue::Bool(false)) => {
                     Some("This node stops relaying other people's packets.")
@@ -156,6 +166,8 @@ impl Change {
                  does not transmit.",
             ),
             Change::Restart { radio: false } => Some("Saved. The change applies after a restart."),
+            Change::BleOff => Some("Disconnect the phone and turn Bluetooth off?"),
+            Change::Advert => Some("Sends a flood advert now. It costs airtime on the whole mesh."),
         }
     }
 

@@ -548,14 +548,14 @@ fn confirm_toggles_ask_first_with_cancel_as_default() {
     up(&mut ui, &mut n);
     enter(&mut ui, &mut n);
     ui.sync(&mut n, T + 10);
+    // Bluetooth is live: in effect at once, nothing waits for a restart.
+    assert_eq!(n.pending_of(SettingId::Bluetooth), None);
     assert_eq!(
-        n.pending_of(SettingId::Bluetooth),
-        Some(&SettingValue::Bool(false))
+        n.value_of(SettingId::Bluetooth),
+        Some(SettingValue::Bool(false))
     );
-    assert!(matches!(
-        confirm(&ui),
-        Some((Change::Restart { radio: false }, 0))
-    ));
+    assert!(!n.status.ble.enabled);
+    assert!(confirm(&ui).is_none());
     // Client repeat.
     let mut ui = open_page(&mut n, Page::RadioAdvanced, T);
     focus_row(&mut ui, &mut n, Kind::Setting(SettingId::ClientRepeat), T);
