@@ -309,9 +309,7 @@ impl Ui {
         {
             offer(next_second(d.left_at_ms));
         }
-        let counting = v.web.is_some()
-            || v.ble_left_s.is_some()
-            || (!v.confirmed && v.confirm_left_s.is_some());
+        let counting = v.web.is_some() || (!v.confirmed && v.confirm_left_s.is_some());
         if counting && self.fw_page_visible() {
             offer(next_second(self.fw.at_ms));
         }
@@ -540,6 +538,10 @@ impl Ui {
                 }
             }
             Out::Reject(text) => self.flash_msg(text, true, REFUSED_FLASH_MS),
+            Out::BlePin => {
+                self.open_ble_pin();
+                return;
+            }
         }
         self.fw_follow();
     }

@@ -826,10 +826,21 @@ struct Hooks {
     ble: Option<&'static BleShared>,
     /// The rails parked for the whole run; held at the pad before deep sleep.
     parked: Parked,
-    /// The platform file in the mesh loop's hands: `Some(true)` the update settings,
-    /// `Some(false)` the card counters.
+    /// The platform file in the mesh loop's hands.
     #[cfg(feature = "handheld-ota")]
-    platform_file: Option<bool>,
+    platform_file: Option<PlatformFile>,
+}
+
+/// The handheld's platform files.
+#[cfg(feature = "handheld-ota")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlatformFile {
+    /// The card rollback counters (`/sd_ctr`).
+    Counters,
+    /// The update settings (`/handheld_ota`).
+    Settings,
+    /// The bonds trusted for Bluetooth updates (`/ble_ota_trust`).
+    Trust,
 }
 
 impl MeshHooks for Hooks {
@@ -908,27 +919,33 @@ impl MeshHooks for Hooks {
         tdeck::sd_task::counters_written(ok);
     }
 
-    /// The card rollback counters (`/sd_ctr`) first, else the handheld's update settings
-    /// (`/handheld_ota`), when either waits; the result goes back to the one written.
+    /// The card rollback counters (`/sd_ctr`) first, then the handheld's update settings
+    /// (`/handheld_ota`), then the bonds trusted for Bluetooth updates (`/ble_ota_trust`), when
+    /// one waits; the result goes back to the one written.
     #[cfg(feature = "handheld-ota")]
     fn take_platform_file(
         &mut self,
         buf: &mut [u8; em_app::mesh_task::PLATFORM_FILE_MAX],
     ) -> Option<(&'static str, usize)> {
         if let Some(f) = tdeck::sd_task::take_counters(buf) {
-            self.platform_file = Some(false);
+            self.platform_file = Some(PlatformFile::Counters);
             return Some(f);
         }
-        let n = handheld::ota::take_settings_file(buf)?;
-        self.platform_file = Some(true);
-        Some((pure::handheld_ota::config_file::PATH, n))
+        if let Some(n) = handheld::ota::take_settings_file(buf) {
+            self.platform_file = Some(PlatformFile::Settings);
+            return Some((pure::handheld_ota::config_file::PATH, n));
+        }
+        let n = handheld::ble_ota::take_trust_file(buf)?;
+        self.platform_file = Some(PlatformFile::Trust);
+        Some((pure::handheld_ota::ble::TRUST_PATH, n))
     }
 
     #[cfg(feature = "handheld-ota")]
     fn platform_file_written(&mut self, ok: bool) {
         match self.platform_file.take() {
-            Some(true) => handheld::ota::settings_file_written(ok),
-            Some(false) => tdeck::sd_task::counters_written(ok),
+            Some(PlatformFile::Settings) => handheld::ota::settings_file_written(ok),
+            Some(PlatformFile::Counters) => tdeck::sd_task::counters_written(ok),
+            Some(PlatformFile::Trust) => handheld::ble_ota::trust_file_written(ok),
             None => {}
         }
     }
@@ -1203,9 +1220,15 @@ where
     // The T-Deck's card rollback counters, for the storage task.
     #[cfg(feature = "tdeck-ui")]
     tdeck::sd_task::load_counters(&mut store).await;
-    // The handheld's update URL and expected hash (`/handheld_ota`).
+    // The handheld's update URL and expected hash (`/handheld_ota`); the Bluetooth update gate
+    // from its retained word, and the Bluetooth upload's port with the bonds trusted for updates
+    // (`/ble_ota_trust`), before BLE starts.
     #[cfg(feature = "handheld-ota")]
-    handheld::ota::load_settings(&mut store).await;
+    {
+        handheld::ota::load_settings(&mut store).await;
+        handheld::ota::restore_ble_gate();
+        handheld::ble_ota::install(&mut store, spawner).await;
+    }
     feed(&mut dog);
 
     // A factory reset whose bond erase did not finish: retry now, before BLE starts.

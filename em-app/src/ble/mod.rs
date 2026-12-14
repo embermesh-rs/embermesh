@@ -9,6 +9,10 @@ pub mod bond_list;
 pub mod bonds;
 #[cfg(feature = "ble")]
 mod host;
+#[cfg(feature = "ble-ota")]
+pub mod ota_port;
+#[cfg(any(feature = "ble-ota", test))]
+pub mod ota_proto;
 
 use core::cell::RefCell;
 use core::fmt;
@@ -27,6 +31,8 @@ pub use bonds::{
 };
 #[cfg(feature = "ble-dfu")]
 pub use host::DfuService;
+#[cfg(feature = "ble-ota")]
+pub use host::OtaService;
 #[cfg(feature = "ble")]
 pub use host::{NusServer, NusService, ble_host_run, ble_run, clear_stack_bonds, new_server};
 

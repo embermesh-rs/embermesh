@@ -154,6 +154,8 @@ impl UpdatePort for TdeckUpdate {
             sha: set.sha,
         });
         v.state = ui_view::state(&st, &ctx);
+        v.ble_upload =
+            ui_view::ble_upload(crate::handheld::ble_ota::row_facts(crate::BLE.is_enabled()));
         self.revs.borrow_mut().stamp(&mut v);
         Some(v)
     }
@@ -190,6 +192,14 @@ impl Controller for Ctl<'_> {
 
     fn web_window(&mut self, open: bool) {
         ota::web_window(self.0, open);
+    }
+
+    fn ble_locked(&self) -> bool {
+        ota::with(|m| m.ble_gate().is_locked())
+    }
+
+    fn ble_unlock(&mut self) {
+        ota::ble_unlock(self.0);
     }
 
     fn with_saved(

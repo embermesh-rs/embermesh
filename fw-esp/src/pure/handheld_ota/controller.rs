@@ -18,8 +18,14 @@
 //! waits for a decision, so a key pressed for something else cannot install it. Every decision
 //! names the SHA-256 of the image it was made for, and is refused when another image waits.
 //!
-//! Bluetooth updates are refused ([`Reason::Locked`]) while the Bluetooth PIN is the default
-//! one, which anyone may know ([`Machine::set_ble_pin_default`]; refused until told otherwise).
+//! Bluetooth updates pass the gate [`Machine::ble_refusal`] first, with facts the caller reads
+//! fresh at every start ([`BleFacts`]; none at all is a refusal): the PIN the stack runs with and
+//! the saved one are not the default, the peer's bond is stored and was made under a PIN of the
+//! user's own (OTA-trusted), and Bluetooth uploads are not locked. They lock after
+//! [`MAX_FAILURES`] failed or aborted Bluetooth sessions (the count never goes down on a
+//! success) and after any discard, until the user unlocks them on the device
+//! ([`Machine::ble_unlock`]). The lock survives a software reset ([`BleGate::to_word`], kept in
+//! a retained word by the firmware).
 //!
 //! The web page's uploads are refused while its window is closed, after [`MAX_FAILURES`] failed
 //! or aborted sessions in one window, and after any discard until the window is opened again.
@@ -44,7 +50,8 @@ pub const VERSION_MAX: usize = 16;
 pub const DECIDE_MS: u64 = 120_000;
 /// Time after the decision prompt appears during which only a discard is taken, ms.
 pub const KEY_GUARD_MS: u64 = 1_500;
-/// Failed or aborted web uploads per web window before uploads are refused.
+/// Failed or aborted web uploads per web window (and Bluetooth sessions until the user unlocks
+/// them) before uploads are refused.
 pub const MAX_FAILURES: u8 = 3;
 
 /// Where an update comes from.
@@ -60,8 +67,12 @@ pub enum Source {
         /// The fetch's id.
         fetch: u32,
     },
-    /// Bluetooth.
-    Ble,
+    /// Bluetooth, from the bonded peer whose identity address ends in these two bytes (the last
+    /// two octets as shown, `[4F, 2A]` for `..:4F:2A`). For display only: never an identity.
+    Ble {
+        /// The address's last two octets, most significant first.
+        peer: [u8; 2],
+    },
 }
 
 impl Source {
@@ -70,7 +81,73 @@ impl Source {
         match self {
             Self::Web { .. } => SourceKind::Web,
             Self::Url { .. } => SourceKind::Url,
-            Self::Ble => SourceKind::Ble,
+            Self::Ble { .. } => SourceKind::Ble,
+        }
+    }
+}
+
+/// What the Bluetooth gate needs to know about a start, read fresh by the caller at the start
+/// (never cached).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BleFacts {
+    /// The passkey the Bluetooth stack runs with in this boot is the default (or the stack never
+    /// started).
+    pub live_pin_default: bool,
+    /// The passkey saved in the prefs is the default (as the stack would read it).
+    pub saved_pin_default: bool,
+    /// The bond store holds the peer's identity.
+    pub stored: bool,
+    /// The peer's bond is OTA-trusted (made under a PIN that was not the default).
+    pub trusted: bool,
+}
+
+/// The Bluetooth upload lock: failed or aborted Bluetooth sessions, and whether any discard
+/// locked uploads. Only the user clears it ([`Machine::ble_unlock`]); a power-on also does, as
+/// the retained word it is kept in reads as clean then.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BleGate {
+    /// Failed or aborted Bluetooth sessions (counted up to [`MAX_FAILURES`] in the word).
+    pub failures: u8,
+    /// A discard locked Bluetooth uploads.
+    pub locked: bool,
+}
+
+/// High half of the retained gate word.
+pub const BLE_GATE_MAGIC: u32 = 0x8E10_0000;
+
+impl BleGate {
+    /// Whether Bluetooth uploads are refused.
+    pub const fn is_locked(self) -> bool {
+        self.locked || self.failures >= MAX_FAILURES
+    }
+
+    /// The retained word: [`BLE_GATE_MAGIC`], the check byte (the complement of the gate
+    /// byte), then the gate byte `failures.min(3) | locked << 7`.
+    pub const fn to_word(self) -> u32 {
+        let f = if self.failures < MAX_FAILURES {
+            self.failures
+        } else {
+            MAX_FAILURES
+        };
+        let b = f | ((self.locked as u8) << 7);
+        BLE_GATE_MAGIC | ((!b as u32) << 8) | b as u32
+    }
+
+    /// The gate a retained word holds. A word that does not decode (power-on zero, noise, a
+    /// count out of range) is a clean gate.
+    pub const fn from_word(word: u32) -> Self {
+        let b = (word & 0xFF) as u8;
+        let check = ((word >> 8) & 0xFF) as u8;
+        let failures = b & 0x7F;
+        if word & 0xFFFF_0000 != BLE_GATE_MAGIC || check != !b || failures > MAX_FAILURES {
+            return Self {
+                failures: 0,
+                locked: false,
+            };
+        }
+        Self {
+            failures,
+            locked: b & 0x80 != 0,
         }
     }
 }
@@ -311,7 +388,11 @@ pub struct Machine<V> {
     await_since: u64,
     web: Window,
     expected: Option<[u8; 32]>,
-    ble_pin_default: bool,
+    /// The Bluetooth upload lock.
+    ble: BleGate,
+    /// The id and source of the last session begun (kept after it ends: whose image is staged
+    /// or whose failure is shown).
+    last: Option<(u32, Source)>,
     /// The server's status of the last failure, when that was its cause.
     http_status: Option<u16>,
     /// The URL fetch running (a check, or a download in its session); `None` once it ended or
@@ -347,7 +428,11 @@ impl<V> Machine<V> {
                 locked: false,
             },
             expected: None,
-            ble_pin_default: true,
+            ble: BleGate {
+                failures: 0,
+                locked: false,
+            },
+            last: None,
             http_status: None,
             fetch: None,
             next_fetch: 1,
@@ -409,6 +494,12 @@ impl<V> Machine<V> {
             State::AwaitDecision { info, .. } | State::Activated { info } => info.image_len,
             _ => self.current.as_ref().map_or(0, |c| c.info.image_len),
         }
+    }
+
+    /// The id and source of the last session begun, also after it ended (the session the state
+    /// shown belongs to, unless a URL check came since).
+    pub fn last_session(&self) -> Option<(u32, Source)> {
+        self.last
     }
 
     /// Whether a session runs or an image is staged or installed.
@@ -532,10 +623,56 @@ impl<V> Machine<V> {
         info.trust == Trust::Signed || self.expected == Some(info.sha256)
     }
 
-    /// Records whether the Bluetooth PIN is the default one: Bluetooth updates are refused while
-    /// it is (and until this is first called).
-    pub fn set_ble_pin_default(&mut self, default: bool) {
-        self.ble_pin_default = default;
+    /// The Bluetooth upload lock.
+    pub fn ble_gate(&self) -> BleGate {
+        self.ble
+    }
+
+    /// Puts back the lock kept across a software reset (at boot).
+    pub fn restore_ble_gate(&mut self, g: BleGate) {
+        if self.ble != g {
+            self.ble = g;
+            self.bump();
+        }
+    }
+
+    /// Allows Bluetooth uploads again: the failure count and the discard lock start over. Only
+    /// the user does this, on the device.
+    pub fn ble_unlock(&mut self) {
+        self.ble = BleGate::default();
+        self.bump();
+    }
+
+    /// Why a Bluetooth start would be refused by its own gate now (before busy, the flash side
+    /// and the header), in this order: no facts ([`Reason::Locked`], fail closed), the PIN the
+    /// stack runs with is the default ([`Reason::PinRestart`] when a new one is saved, else
+    /// [`Reason::PinDefault`]), the saved PIN is the default, no stored bond
+    /// ([`Reason::NotBonded`]), a bond that is not OTA-trusted ([`Reason::NotTrusted`]), the
+    /// lock ([`Reason::Locked`]). `None`: the gate passes.
+    pub fn ble_refusal(&self, ble: Option<BleFacts>) -> Option<Reason> {
+        let Some(f) = ble else {
+            return Some(Reason::Locked);
+        };
+        if f.live_pin_default {
+            return Some(if f.saved_pin_default {
+                Reason::PinDefault
+            } else {
+                Reason::PinRestart
+            });
+        }
+        if f.saved_pin_default {
+            return Some(Reason::PinDefault);
+        }
+        if !f.stored {
+            return Some(Reason::NotBonded);
+        }
+        if !f.trusted {
+            return Some(Reason::NotTrusted);
+        }
+        if self.ble.is_locked() {
+            return Some(Reason::Locked);
+        }
+        None
     }
 
     /// Saves the expected SHA-256 for updates from the URL.
@@ -566,19 +703,27 @@ impl<V> Machine<V> {
 
     /// Starts a session for `info` from `src`, if allowed; the session id on success.
     /// `possible` is the flash side's answer (the running image confirmed, no activation in
-    /// this run, OTA not refused on this node).
+    /// this run, OTA not refused on this node). `ble` is what the Bluetooth gate needs, read at
+    /// this start; it is only looked at for [`Source::Ble`], where `None` is a refusal.
     ///
     /// # Errors
     ///
-    /// [`Reason::Busy`], [`Reason::Cancelled`] (the web window is closed), [`Reason::Locked`]
-    /// (the web window's limits, or Bluetooth with the default PIN), `possible`'s error, [`Reason::Signature`] (an unsigned or foreign image from the URL
-    /// without a matching expected SHA-256).
+    /// For Bluetooth first the gate's refusal ([`Machine::ble_refusal`]); then [`Reason::Busy`],
+    /// [`Reason::Cancelled`] (the web window is closed), [`Reason::Locked`] (the web window's
+    /// limits), `possible`'s error, [`Reason::Signature`] (an unsigned or foreign image from the
+    /// URL without a matching expected SHA-256).
     pub fn begin(
         &mut self,
         src: Source,
         info: PackageInfo,
         possible: Result<(), Reason>,
+        ble: Option<BleFacts>,
     ) -> Result<u32, Reason> {
+        if let Source::Ble { .. } = src
+            && let Some(r) = self.ble_refusal(ble)
+        {
+            return Err(r);
+        }
         let url = matches!(src, Source::Url { .. });
         if self.busy() || (self.state == State::Checking && !url) {
             return Err(Reason::Busy);
@@ -597,9 +742,6 @@ impl<V> Machine<V> {
             if self.web.locked || self.web.failures >= MAX_FAILURES {
                 return Err(Reason::Locked);
             }
-        }
-        if src == Source::Ble && self.ble_pin_default {
-            return Err(Reason::Locked);
         }
         possible?;
         if url && !self.url_takes(&info) {
@@ -620,6 +762,7 @@ impl<V> Machine<V> {
             src,
             cancel: false,
         });
+        self.last = Some((id, src));
         Ok(id)
     }
 
@@ -683,14 +826,17 @@ impl<V> Machine<V> {
         }
     }
 
-    /// Session `id` failed or was aborted: counts against the web window.
+    /// Session `id` failed or was aborted: counts against the web window, or the Bluetooth
+    /// lock (never taken back by a later success).
     pub fn fail(&mut self, id: u32, reason: Reason) {
         let Some(c) = self.current(id) else {
             return;
         };
         let reason = if c.cancel { Reason::Cancelled } else { reason };
-        if matches!(c.src, Source::Web { .. }) {
-            self.web.failures = self.web.failures.saturating_add(1);
+        match c.src {
+            Source::Web { .. } => self.web.failures = self.web.failures.saturating_add(1),
+            Source::Ble { .. } => self.ble.failures = self.ble.failures.saturating_add(1),
+            Source::Url { .. } => {}
         }
         self.current = None;
         if matches!(self.state, State::Receiving { .. } | State::Verifying) {
@@ -754,12 +900,31 @@ impl<V> Machine<V> {
         }
     }
 
-    /// Discards a staged image: it cannot boot, and web uploads wait for the window to reopen.
+    /// Asks Bluetooth session `id` to stop: only the current session, from Bluetooth, while it
+    /// receives or verifies (the caller checked that the asking link owns it). `true` if it
+    /// was asked now.
+    pub fn cancel_ble(&mut self, id: u32) -> bool {
+        if !matches!(self.state, State::Receiving { .. } | State::Verifying) {
+            return false;
+        }
+        match self.current.as_mut() {
+            Some(c) if c.id == id && matches!(c.src, Source::Ble { .. }) && !c.cancel => {
+                c.cancel = true;
+                self.bump();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Discards a staged image: it cannot boot, web uploads wait for the window to reopen and
+    /// Bluetooth uploads for the user to unlock them.
     fn discard_staged<S: Slot<Staged = V>>(&mut self, slot: &mut S, why: Reason) {
         if let Some(v) = self.staged.take() {
             slot.discard(v);
         }
         self.web.locked = true;
+        self.ble.locked = true;
         self.set(State::Failed(why));
     }
 
@@ -802,6 +967,7 @@ impl<V> Machine<V> {
                 Decision::Discard => match slot.unstage() {
                     Ok(()) => {
                         self.web.locked = true;
+                        self.ble.locked = true;
                         self.set(State::Failed(Reason::Declined));
                         Ok(Decided::Discarded)
                     }
@@ -918,6 +1084,14 @@ mod tests {
     const WEB: Source = Source::Web {
         client: [192, 168, 1, 7],
     };
+    const BLE: Source = Source::Ble { peer: [0x4f, 0x2a] };
+    /// Every Bluetooth fact the gate wants.
+    const GOOD: BleFacts = BleFacts {
+        live_pin_default: false,
+        saved_pin_default: false,
+        stored: true,
+        trusted: true,
+    };
     const OURS: KeyFacts = KeyFacts {
         has_key: true,
         same_key: true,
@@ -965,7 +1139,7 @@ mod tests {
         let mut m = Machine::new();
         let mut s = FakeSlot::default();
         m.open_web();
-        let id = m.begin(WEB, i, Ok(())).unwrap();
+        let id = m.begin(WEB, i, Ok(()), None).unwrap();
         m.progress(id, 10_000);
         m.verifying(id);
         m.verified(id, Img(id), keys, t, &mut s);
@@ -1235,22 +1409,28 @@ mod tests {
         let mut m: Machine<Img> = Machine::new();
         let mut s = FakeSlot::default();
         m.open_web();
-        let id = m.begin(WEB, signed_newer(), Ok(())).unwrap();
-        assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Busy));
+        let id = m.begin(WEB, signed_newer(), Ok(()), None).unwrap();
         assert_eq!(
-            m.begin(Source::Url { fetch: 1 }, signed_newer(), Ok(())),
+            m.begin(WEB, signed_newer(), Ok(()), None),
+            Err(Reason::Busy)
+        );
+        assert_eq!(
+            m.begin(Source::Url { fetch: 1 }, signed_newer(), Ok(()), None),
             Err(Reason::Busy)
         );
         m.verifying(id);
         assert_eq!(
-            m.begin(Source::Ble, signed_newer(), Ok(())),
+            m.begin(BLE, signed_newer(), Ok(()), Some(GOOD)),
             Err(Reason::Busy)
         );
         m.verified(id, Img(id), OURS, 0, &mut s);
-        assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Busy));
+        assert_eq!(
+            m.begin(WEB, signed_newer(), Ok(()), None),
+            Err(Reason::Busy)
+        );
         decide(&mut m, Decision::Later, 2000, &mut s).unwrap();
         assert_eq!(
-            m.begin(Source::Url { fetch: 1 }, signed_newer(), Ok(())),
+            m.begin(Source::Url { fetch: 1 }, signed_newer(), Ok(()), None),
             Err(Reason::Busy)
         );
         // No URL fetch starts over an installed image.
@@ -1263,7 +1443,7 @@ mod tests {
         let mut m: Machine<Img> = Machine::new();
         m.open_web();
         assert_eq!(
-            m.begin(WEB, signed_newer(), Err(Reason::Unconfirmed)),
+            m.begin(WEB, signed_newer(), Err(Reason::Unconfirmed), None),
             Err(Reason::Unconfirmed)
         );
         m.close_web();
@@ -1272,7 +1452,8 @@ mod tests {
             m.begin(
                 Source::Url { fetch: f },
                 signed_newer(),
-                Err(Reason::Unconfirmed)
+                Err(Reason::Unconfirmed),
+                None
             ),
             Err(Reason::Unconfirmed)
         );
@@ -1280,19 +1461,21 @@ mod tests {
         assert!(m.cancel());
         m.open_web();
         assert_eq!(m.state(), &State::Idle);
-        assert!(m.begin(WEB, signed_newer(), Ok(())).is_ok());
+        assert!(m.begin(WEB, signed_newer(), Ok(()), None).is_ok());
     }
 
     #[test]
     fn web_uploads_need_the_window() {
         let mut m: Machine<Img> = Machine::new();
-        assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Cancelled));
+        assert_eq!(
+            m.begin(WEB, signed_newer(), Ok(()), None),
+            Err(Reason::Cancelled)
+        );
         // Other sources do not.
-        m.set_ble_pin_default(false);
-        assert!(m.begin(Source::Ble, signed_newer(), Ok(())).is_ok());
+        assert!(m.begin(BLE, signed_newer(), Ok(()), Some(GOOD)).is_ok());
         let mut m: Machine<Img> = Machine::new();
         m.open_web();
-        let id = m.begin(WEB, signed_newer(), Ok(())).unwrap();
+        let id = m.begin(WEB, signed_newer(), Ok(()), None).unwrap();
         assert!(m.may_continue(id));
         m.close_web();
         assert!(!m.may_continue(id));
@@ -1305,7 +1488,7 @@ mod tests {
         let mut m: Machine<Img> = Machine::new();
         m.open_web();
         for n in 0..MAX_FAILURES {
-            let id = m.begin(WEB, signed_newer(), Ok(())).unwrap();
+            let id = m.begin(WEB, signed_newer(), Ok(()), None).unwrap();
             if n == 1 {
                 assert!(m.cancel());
                 assert!(!m.may_continue(id));
@@ -1313,17 +1496,23 @@ mod tests {
             m.fail(id, Reason::Network);
         }
         assert_eq!(m.state(), &State::Failed(Reason::Network));
-        assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Locked));
+        assert_eq!(
+            m.begin(WEB, signed_newer(), Ok(()), None),
+            Err(Reason::Locked)
+        );
         // Another source is not the window's.
         let f = m.url_start().unwrap().0;
         let id = m
-            .begin(Source::Url { fetch: f }, signed_newer(), Ok(()))
+            .begin(Source::Url { fetch: f }, signed_newer(), Ok(()), None)
             .unwrap();
         m.fail(id, Reason::Hash);
-        assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Locked));
+        assert_eq!(
+            m.begin(WEB, signed_newer(), Ok(()), None),
+            Err(Reason::Locked)
+        );
         m.close_web();
         m.open_web();
-        assert!(m.begin(WEB, signed_newer(), Ok(())).is_ok());
+        assert!(m.begin(WEB, signed_newer(), Ok(()), None).is_ok());
     }
 
     #[test]
@@ -1332,11 +1521,11 @@ mod tests {
         m.open_web();
         for _ in 0..10 {
             assert!(
-                m.begin(WEB, signed_newer(), Err(Reason::Unconfirmed))
+                m.begin(WEB, signed_newer(), Err(Reason::Unconfirmed), None)
                     .is_err()
             );
         }
-        assert!(m.begin(WEB, signed_newer(), Ok(())).is_ok());
+        assert!(m.begin(WEB, signed_newer(), Ok(()), None).is_ok());
     }
 
     #[test]
@@ -1344,18 +1533,27 @@ mod tests {
         // By the user.
         let (mut m, mut s) = staged(signed_newer(), OURS, 0);
         decide(&mut m, Decision::Discard, 0, &mut s).unwrap();
-        assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Locked));
+        assert_eq!(
+            m.begin(WEB, signed_newer(), Ok(()), None),
+            Err(Reason::Locked)
+        );
         m.open_web();
-        assert!(m.begin(WEB, signed_newer(), Ok(())).is_ok());
+        assert!(m.begin(WEB, signed_newer(), Ok(()), None).is_ok());
         // By the timeout.
         let (mut m, mut s) = staged(info(Trust::Unsigned, None), OURS, 0);
         assert!(m.tick(DECIDE_MS, &mut s));
-        assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Locked));
+        assert_eq!(
+            m.begin(WEB, signed_newer(), Ok(()), None),
+            Err(Reason::Locked)
+        );
         // An uninstall after Later.
         let (mut m, mut s) = staged(signed_newer(), OURS, 0);
         decide(&mut m, Decision::Later, 2000, &mut s).unwrap();
         decide(&mut m, Decision::Discard, 2000, &mut s).unwrap();
-        assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Locked));
+        assert_eq!(
+            m.begin(WEB, signed_newer(), Ok(()), None),
+            Err(Reason::Locked)
+        );
     }
 
     #[test]
@@ -1363,7 +1561,7 @@ mod tests {
         let mut m: Machine<Img> = Machine::new();
         let f = m.url_start().unwrap().0;
         assert!(
-            m.begin(Source::Url { fetch: f }, signed_newer(), Ok(()))
+            m.begin(Source::Url { fetch: f }, signed_newer(), Ok(()), None)
                 .is_ok()
         );
         let mut m: Machine<Img> = Machine::new();
@@ -1372,7 +1570,7 @@ mod tests {
         let foreign = info(Trust::ForeignKey, Some(Ordering::Greater));
         for i in [&unsigned, &foreign] {
             assert_eq!(
-                m.begin(Source::Url { fetch: f }, i.clone(), Ok(())),
+                m.begin(Source::Url { fetch: f }, i.clone(), Ok(()), None),
                 Err(Reason::Signature)
             );
         }
@@ -1380,16 +1578,18 @@ mod tests {
         other[31] ^= 1;
         m.set_expected(Some(other));
         assert_eq!(
-            m.begin(Source::Url { fetch: f }, unsigned.clone(), Ok(())),
+            m.begin(Source::Url { fetch: f }, unsigned.clone(), Ok(()), None),
             Err(Reason::Signature)
         );
         m.set_expected(Some(unsigned.sha256));
-        let id = m.begin(Source::Url { fetch: f }, unsigned, Ok(())).unwrap();
+        let id = m
+            .begin(Source::Url { fetch: f }, unsigned, Ok(()), None)
+            .unwrap();
         m.fail(id, Reason::Network);
         // The web page is not bound by the URL's rule (the device confirms instead).
         m.set_expected(None);
         m.open_web();
-        assert!(m.begin(WEB, foreign, Ok(())).is_ok());
+        assert!(m.begin(WEB, foreign, Ok(()), None).is_ok());
     }
 
     #[test]
@@ -1397,7 +1597,7 @@ mod tests {
         let mut m: Machine<Img> = Machine::new();
         let mut s = FakeSlot::default();
         m.open_web();
-        let id = m.begin(WEB, signed_newer(), Ok(())).unwrap();
+        let id = m.begin(WEB, signed_newer(), Ok(()), None).unwrap();
         assert!(m.cancel());
         assert!(!m.cancel(), "already asked");
         // The session sees it and stops; the reason is the cancel.
@@ -1407,7 +1607,7 @@ mod tests {
         assert!(m.cancel());
         assert_eq!(m.state(), &State::Idle);
         // Cancelled while verifying: the verified image is discarded, not staged.
-        let id = m.begin(WEB, signed_newer(), Ok(())).unwrap();
+        let id = m.begin(WEB, signed_newer(), Ok(()), None).unwrap();
         m.verifying(id);
         assert!(m.cancel());
         m.verified(id, Img(id), OURS, 0, &mut s);
@@ -1424,9 +1624,9 @@ mod tests {
         let mut m: Machine<Img> = Machine::new();
         let mut s = FakeSlot::default();
         m.open_web();
-        let old = m.begin(WEB, signed_newer(), Ok(())).unwrap();
+        let old = m.begin(WEB, signed_newer(), Ok(()), None).unwrap();
         m.fail(old, Reason::Network);
-        let new = m.begin(WEB, signed_newer(), Ok(())).unwrap();
+        let new = m.begin(WEB, signed_newer(), Ok(()), None).unwrap();
         assert_ne!(old, new);
         m.progress(old, 5);
         m.fail(old, Reason::Hash);
@@ -1477,7 +1677,7 @@ mod tests {
         let mut m: Machine<Img> = Machine::new();
         let (r0, _) = m.snapshot();
         m.open_web();
-        let id = m.begin(WEB, signed_newer(), Ok(())).unwrap();
+        let id = m.begin(WEB, signed_newer(), Ok(()), None).unwrap();
         let (r1, s1) = m.snapshot();
         assert_ne!(r0, r1);
         assert_eq!(s1.json(), JsonState::Receiving);
@@ -1492,36 +1692,251 @@ mod tests {
         assert_eq!(m.total(), 10_000);
     }
     #[test]
-    fn bluetooth_updates_need_a_pin_that_is_not_the_default() {
+    fn the_bluetooth_gate_is_checked_in_order_and_fails_closed() {
         let mut m: Machine<Img> = Machine::new();
-        // Refused until the PIN is known not to be the default.
+        // No facts at all: refused.
         assert_eq!(
-            m.begin(Source::Ble, signed_newer(), Ok(())),
+            m.begin(BLE, signed_newer(), Ok(()), None),
             Err(Reason::Locked)
         );
-        m.set_ble_pin_default(true);
+        let with = |f: fn(&mut BleFacts)| {
+            let mut x = GOOD;
+            f(&mut x);
+            x
+        };
+        // Each step, with everything after it also failing: the first one wins.
+        let all_bad = BleFacts {
+            live_pin_default: true,
+            saved_pin_default: true,
+            stored: false,
+            trusted: false,
+        };
+        assert_eq!(m.ble_refusal(Some(all_bad)), Some(Reason::PinDefault));
+        let restart = BleFacts {
+            saved_pin_default: false,
+            ..all_bad
+        };
+        assert_eq!(m.ble_refusal(Some(restart)), Some(Reason::PinRestart));
+        let saved = BleFacts {
+            live_pin_default: false,
+            ..all_bad
+        };
+        assert_eq!(m.ble_refusal(Some(saved)), Some(Reason::PinDefault));
+        let unbonded = with(|f| {
+            f.stored = false;
+            f.trusted = false;
+        });
+        assert_eq!(m.ble_refusal(Some(unbonded)), Some(Reason::NotBonded));
         assert_eq!(
-            m.begin(Source::Ble, signed_newer(), Ok(())),
-            Err(Reason::Locked)
+            m.ble_refusal(Some(with(|f| f.trusted = false))),
+            Some(Reason::NotTrusted)
         );
+        assert_eq!(m.ble_refusal(Some(GOOD)), None);
+        // `begin` refuses the same, before busy, the flash side and the header.
+        for (facts, why) in [
+            (all_bad, Reason::PinDefault),
+            (restart, Reason::PinRestart),
+            (unbonded, Reason::NotBonded),
+        ] {
+            assert_eq!(
+                m.begin(BLE, signed_newer(), Err(Reason::Unconfirmed), Some(facts)),
+                Err(why)
+            );
+        }
         assert_eq!(m.state(), &State::Idle, "nothing started");
-        // The other sources do not care.
+        // The lock comes after the facts.
+        m.restore_ble_gate(BleGate {
+            failures: 0,
+            locked: true,
+        });
+        assert_eq!(
+            m.ble_refusal(Some(with(|f| f.trusted = false))),
+            Some(Reason::NotTrusted)
+        );
+        assert_eq!(m.ble_refusal(Some(GOOD)), Some(Reason::Locked));
+        // A busy machine answers busy only once the gate passed.
+        m.ble_unlock();
         let f = m.url_start().unwrap().0;
+        assert_eq!(
+            m.begin(BLE, signed_newer(), Ok(()), Some(unbonded)),
+            Err(Reason::NotBonded)
+        );
+        assert_eq!(
+            m.begin(BLE, signed_newer(), Ok(()), Some(GOOD)),
+            Err(Reason::Busy)
+        );
+        // The other sources ignore the Bluetooth facts.
         assert!(
-            m.begin(Source::Url { fetch: f }, signed_newer(), Ok(()))
+            m.begin(Source::Url { fetch: f }, signed_newer(), Ok(()), None)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn bluetooth_failures_lock_and_a_success_never_resets_them() {
         let mut m: Machine<Img> = Machine::new();
-        m.set_ble_pin_default(false);
-        assert!(m.begin(Source::Ble, signed_newer(), Ok(())).is_ok());
-        // Back to the default: refused again.
-        let mut m: Machine<Img> = Machine::new();
-        m.set_ble_pin_default(false);
-        m.set_ble_pin_default(true);
+        let mut s = FakeSlot::default();
+        for n in 1..=2u8 {
+            let id = m.begin(BLE, signed_newer(), Ok(()), Some(GOOD)).unwrap();
+            m.fail(id, Reason::LinkLost);
+            assert_eq!(m.ble_gate().failures, n);
+            assert!(!m.ble_gate().is_locked());
+        }
+        // A success in between does not take a failure back.
+        let id = m.begin(BLE, signed_newer(), Ok(()), Some(GOOD)).unwrap();
+        m.verifying(id);
+        m.verified(id, Img(id), OURS, 0, &mut s);
+        decide(&mut m, Decision::Later, 2000, &mut s).unwrap();
+        assert_eq!(m.ble_gate().failures, 2);
+        // (An installed image keeps the machine busy; take it back to try again: a discard.)
+        decide(&mut m, Decision::Discard, 3000, &mut s).unwrap();
+        assert!(m.ble_gate().locked, "an uninstall locks");
+        m.ble_unlock();
+        assert_eq!(m.ble_gate(), BleGate::default());
+        m.cancel();
+        for _ in 0..3 {
+            let id = m.begin(BLE, signed_newer(), Ok(()), Some(GOOD)).unwrap();
+            m.fail(id, Reason::Protocol);
+        }
+        assert_eq!(m.ble_gate().failures, 3);
         assert_eq!(
-            m.begin(Source::Ble, signed_newer(), Ok(())),
+            m.begin(BLE, signed_newer(), Ok(()), Some(GOOD)),
             Err(Reason::Locked)
         );
+        // Web failures do not count against Bluetooth, nor URL ones.
+        let mut m: Machine<Img> = Machine::new();
+        m.open_web();
+        let id = m.begin(WEB, signed_newer(), Ok(()), None).unwrap();
+        m.fail(id, Reason::Network);
+        let f = m.url_start().unwrap().0;
+        let id = m
+            .begin(Source::Url { fetch: f }, signed_newer(), Ok(()), None)
+            .unwrap();
+        m.fail(id, Reason::Network);
+        assert_eq!(m.ble_gate(), BleGate::default());
+    }
+
+    #[test]
+    fn any_discard_locks_bluetooth_uploads() {
+        // Declined on the device.
+        let (mut m, mut s) = staged(info(Trust::Unsigned, None), KeyFacts::default(), 0);
+        decide(&mut m, Decision::Discard, 100, &mut s).unwrap();
+        assert!(m.ble_gate().locked);
+        assert!(m.ble_gate().is_locked());
+        // Timed out.
+        let (mut m, mut s) = staged(info(Trust::Unsigned, None), KeyFacts::default(), 0);
+        assert!(m.tick(DECIDE_MS, &mut s));
+        assert!(m.ble_gate().locked);
+        // Unlocked only by the user.
+        m.cancel();
+        assert!(m.ble_gate().locked);
+        m.ble_unlock();
+        assert!(!m.ble_gate().is_locked());
+    }
+
+    #[test]
+    fn the_gate_word_round_trips_and_noise_is_a_clean_gate() {
+        for failures in 0..=3u8 {
+            for locked in [false, true] {
+                let g = BleGate { failures, locked };
+                assert_eq!(BleGate::from_word(g.to_word()), g, "{g:?}");
+            }
+        }
+        // More failures than the cap are kept as the cap.
+        let many = BleGate {
+            failures: 200,
+            locked: false,
+        };
+        assert_eq!(BleGate::from_word(many.to_word()).failures, MAX_FAILURES);
+        assert_eq!(
+            BleGate {
+                failures: 2,
+                locked: true
+            }
+            .to_word(),
+            0x8E10_7D82
+        );
+        // Power-on zero, erased RAM and noise: clean.
+        for w in [0, u32::MAX, 0x8E10_0000, 0x8E10_00FF, 0x1234_5678] {
+            assert_eq!(BleGate::from_word(w), BleGate::default(), "{w:#x}");
+        }
+        // A count above the cap with a good check byte is noise too.
+        let b = 4u8;
+        assert_eq!(
+            BleGate::from_word(BLE_GATE_MAGIC | (u32::from(!b) << 8) | u32::from(b)),
+            BleGate::default()
+        );
+        // Any single bit flip of a locked word never gives a word that decodes to a different
+        // gate than clean or itself.
+        let w = BleGate {
+            failures: 3,
+            locked: true,
+        }
+        .to_word();
+        for bit in 0..32 {
+            assert_eq!(
+                BleGate::from_word(w ^ (1 << bit)),
+                BleGate::default(),
+                "bit {bit}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_last_session_outlives_its_end() {
+        let mut m: Machine<Img> = Machine::new();
+        let mut s = FakeSlot::default();
+        assert_eq!(m.last_session(), None);
+        let id = m.begin(BLE, signed_newer(), Ok(()), Some(GOOD)).unwrap();
+        assert_eq!(m.last_session(), Some((id, BLE)));
+        m.fail(id, Reason::LinkLost);
+        assert_eq!(m.last_session(), Some((id, BLE)), "after a failure");
+        m.cancel();
+        let id = m.begin(BLE, signed_newer(), Ok(()), Some(GOOD)).unwrap();
+        m.verifying(id);
+        m.verified(id, Img(id), OURS, 0, &mut s);
+        assert_eq!(m.last_session(), Some((id, BLE)), "staged");
+        // A refused begin changes nothing.
+        assert!(m.begin(BLE, signed_newer(), Ok(()), Some(GOOD)).is_err());
+        assert_eq!(m.last_session(), Some((id, BLE)));
+    }
+
+    #[test]
+    fn cancel_ble_acts_only_on_its_own_bluetooth_session() {
+        let mut m: Machine<Img> = Machine::new();
+        let mut s = FakeSlot::default();
+        // Not another source's session.
+        m.open_web();
+        let web = m.begin(WEB, signed_newer(), Ok(()), None).unwrap();
+        assert!(!m.cancel_ble(web));
+        assert!(m.may_continue(web));
+        m.fail(web, Reason::Network);
+        m.cancel();
+        // Not another id; then its own, once.
+        let id = m.begin(BLE, signed_newer(), Ok(()), Some(GOOD)).unwrap();
+        assert!(!m.cancel_ble(id.wrapping_add(1)));
+        assert!(m.may_continue(id));
+        assert!(m.cancel_ble(id));
+        assert!(!m.cancel_ble(id), "asked once");
+        assert!(!m.may_continue(id));
+        m.fail(id, Reason::LinkLost);
+        assert_eq!(m.state(), &State::Failed(Reason::Cancelled));
+        assert_eq!(m.ble_gate().failures, 1, "a cancel counts");
+        // While verifying it still may be cancelled.
+        m.cancel();
+        let id = m.begin(BLE, signed_newer(), Ok(()), Some(GOOD)).unwrap();
+        m.verifying(id);
+        assert!(m.cancel_ble(id));
+        m.fail(id, Reason::Hash);
+        // Not once staged: the decision is the device's.
+        m.cancel();
+        let id2 = m.begin(BLE, signed_newer(), Ok(()), Some(GOOD)).unwrap();
+        m.verifying(id2);
+        m.verified(id2, Img(id2), OURS, 0, &mut s);
+        assert!(!m.cancel_ble(id2));
+        assert!(matches!(m.state(), State::AwaitDecision { .. }));
+        // The source label is the peer's.
+        assert_eq!(m.source(), Some(BLE));
     }
 
     #[test]
@@ -1572,10 +1987,12 @@ mod tests {
         // A second fetch, a web upload and Bluetooth wait for it.
         assert_eq!(m.url_start(), Err(Reason::Busy));
         m.open_web();
-        assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Busy));
-        m.set_ble_pin_default(false);
         assert_eq!(
-            m.begin(Source::Ble, signed_newer(), Ok(())),
+            m.begin(WEB, signed_newer(), Ok(()), None),
+            Err(Reason::Busy)
+        );
+        assert_eq!(
+            m.begin(BLE, signed_newer(), Ok(()), Some(GOOD)),
             Err(Reason::Busy)
         );
         assert_eq!(m.url_checked(f, signed_newer()), Ok(()));
@@ -1585,7 +2002,7 @@ mod tests {
         let (f, before) = m.url_start().unwrap();
         assert_eq!(before, Some(signed_newer()));
         let id = m
-            .begin(Source::Url { fetch: f }, signed_newer(), Ok(()))
+            .begin(Source::Url { fetch: f }, signed_newer(), Ok(()), None)
             .unwrap();
         assert!(m.may_continue(id));
         assert_eq!(m.source(), Some(Source::Url { fetch: f }));
@@ -1619,14 +2036,14 @@ mod tests {
         assert_eq!(m.url_checked(f, signed_newer()), Err(Reason::Cancelled));
         assert_eq!(m.state(), &State::Idle);
         assert_eq!(
-            m.begin(Source::Url { fetch: f }, signed_newer(), Ok(())),
+            m.begin(Source::Url { fetch: f }, signed_newer(), Ok(()), None),
             Err(Reason::Cancelled)
         );
         m.url_failed(f, Reason::Dns, None);
         assert_eq!(m.state(), &State::Idle, "a late failure changes nothing");
         // Without a fetch at all, no URL session either.
         assert_eq!(
-            m.begin(Source::Url { fetch: f }, signed_newer(), Ok(())),
+            m.begin(Source::Url { fetch: f }, signed_newer(), Ok(()), None),
             Err(Reason::Cancelled)
         );
     }
@@ -1646,7 +2063,7 @@ mod tests {
         // A session's failure carries none.
         let f = m.url_start().unwrap().0;
         let id = m
-            .begin(Source::Url { fetch: f }, signed_newer(), Ok(()))
+            .begin(Source::Url { fetch: f }, signed_newer(), Ok(()), None)
             .unwrap();
         m.fail(id, Reason::Stalled);
         assert_eq!(m.state(), &State::Failed(Reason::Stalled));
@@ -1667,7 +2084,7 @@ mod tests {
         assert_eq!(m.rev(), rev, "no change, no new revision");
         assert!(m.url_plain(), "one plain hop is enough");
         let id = m
-            .begin(Source::Url { fetch: f }, signed_newer(), Ok(()))
+            .begin(Source::Url { fetch: f }, signed_newer(), Ok(()), None)
             .unwrap();
         m.set_resuming(id, true);
         assert!(matches!(
@@ -1715,7 +2132,7 @@ mod tests {
         // The old fetch's late steps are all refused or ignored.
         assert_eq!(m.url_checked(old, signed_newer()), Err(Reason::Cancelled));
         assert_eq!(
-            m.begin(Source::Url { fetch: old }, signed_newer(), Ok(())),
+            m.begin(Source::Url { fetch: old }, signed_newer(), Ok(()), None),
             Err(Reason::Cancelled)
         );
         m.url_failed(old, Reason::Dns, None);
@@ -1734,7 +2151,7 @@ mod tests {
         let mut m: Machine<Img> = Machine::new();
         let f = m.url_start().unwrap().0;
         let id = m
-            .begin(Source::Url { fetch: f }, signed_newer(), Ok(()))
+            .begin(Source::Url { fetch: f }, signed_newer(), Ok(()), None)
             .unwrap();
         assert!(m.url_running(f), "the download is the fetch");
         // A check result or failure from it is ignored once the session runs.
@@ -1749,7 +2166,7 @@ mod tests {
         let mut m: Machine<Img> = Machine::new();
         let f = m.url_start().unwrap().0;
         let id = m
-            .begin(Source::Url { fetch: f }, signed_newer(), Ok(()))
+            .begin(Source::Url { fetch: f }, signed_newer(), Ok(()), None)
             .unwrap();
         m.fail(id, Reason::Network);
         assert!(!m.url_running(f));
@@ -1758,7 +2175,7 @@ mod tests {
         assert_eq!(m.url_checked(g, signed_newer()), Ok(()));
         assert!(!m.url_running(g));
         assert_eq!(
-            m.begin(Source::Url { fetch: g }, signed_newer(), Ok(())),
+            m.begin(Source::Url { fetch: g }, signed_newer(), Ok(()), None),
             Err(Reason::Cancelled)
         );
     }

@@ -481,6 +481,34 @@ from it:
   certificate is not checked: a signed image is protected by its signature, an unsigned one is
   installed only when the saved expected SHA-256 matches, and the decision sheet says the
   server was not verified. The URL is never logged.
+- **Bluetooth updates.** The T-Deck also takes an `.ota` package over Bluetooth, from a paired
+  device, into the same install path and the same decision on the device. This changes, on the
+  T-Deck only:
+  - *Companion protocol, the PIN.* `CMD_SET_DEVICE_PIN` answers `RESP_CODE_DISABLED` on every
+    link (Bluetooth, USB and TCP), and `CMD_DEVICE_QUERY` reports `ble_pin` as 0 on every link.
+    The PIN is set and shown on the device only (Settings, Bluetooth, PIN): an update is taken
+    only from a bond made while the PIN was one of the user's own, which an app must not be able
+    to set.
+  - *GATT.* A new service (`e1f40001-6d2b-4c51-8f0e-3a9b7c5d2e10`) at handles 27 to 36, after
+    NUS; handles 1 to 26 are unchanged, so the phone app keeps its cached handles. Every
+    attribute of it needs an authenticated (paired) link. A phone bonded before gets one Service
+    Changed indication, as for any change of the table; on Android the MeshCore app then gets no
+    replies on that first connection (it shows "Syncing" and times out) until it is disconnected
+    and connected again, once. The service is not advertised.
+  - *Advertising.* While a device is connected, the T-Deck goes on advertising, non-connectable
+    and scannable, once a second, with the same data, so a browser on the same phone can find it
+    for an update. No second device can connect. The T-Deck stays visible to scanners while
+    connected (ZephCore stops advertising then).
+  - *A new file.* `/ble_ota_trust` lists the bonds made while the PIN was not the default
+    (address type and address, no keys); only those may update. Bond records are unchanged. It
+    follows the bonds: a new pairing replaces its entry, an evicted bond loses it, a factory
+    reset empties it, and a damaged file trusts no bond. A device paired while the PIN was
+    123456 must be forgotten and paired again after the PIN was changed and the T-Deck
+    restarted.
+  - *An update lock in RTC memory.* Three failed Bluetooth uploads, or any discarded update,
+    lock Bluetooth uploads until the user allows them again on the update screen. The lock and
+    the count are kept in a retained RTC word, so a software reset or a crash does not clear
+    them; a power-off does.
 
 ### The microSD card
 

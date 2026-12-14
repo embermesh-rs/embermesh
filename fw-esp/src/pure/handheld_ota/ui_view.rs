@@ -23,8 +23,8 @@ use core::cmp::Ordering;
 use core::fmt::Write as _;
 
 use em_ui::update::{
-    Decision as UiDecision, FailReason, LABEL_MAX, Label, PendingImage, PwdChange, ShaChange,
-    Trust as UiTrust, URL_MAX_WITH_SHA as UI_URL_MAX_WITH_SHA, UpdateCmd, UpdateErr,
+    BleUpload, Decision as UiDecision, FailReason, LABEL_MAX, Label, PendingImage, PwdChange,
+    ShaChange, Trust as UiTrust, URL_MAX_WITH_SHA as UI_URL_MAX_WITH_SHA, UpdateCmd, UpdateErr,
     UpdateSettings, UpdateSource, UpdateState, UpdateView, VersionCmp, Via,
 };
 
@@ -90,6 +90,49 @@ pub const fn fail_reason(r: Reason, expected_sha: bool) -> FailReason {
         Reason::Stalled => FailReason::Stalled,
         Reason::ResumeRefused => FailReason::ResumeRefused,
         Reason::Changed => FailReason::Changed,
+        Reason::PinDefault => FailReason::BlePinDefault,
+        Reason::PinRestart => FailReason::BlePinRestart,
+        Reason::NotBonded | Reason::NotTrusted => FailReason::BleNotTrusted,
+        Reason::Protocol | Reason::LinkLost => FailReason::BleLinkLost,
+    }
+}
+
+/// What the Bluetooth upload row needs to know.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BleRowFacts {
+    /// Bluetooth is on.
+    pub enabled: bool,
+    /// The stack runs with the default passkey (or never started).
+    pub live_pin_default: bool,
+    /// The saved passkey is the default.
+    pub saved_pin_default: bool,
+    /// Bluetooth uploads are locked.
+    pub locked: bool,
+    /// An update runs, or an image is staged or installed.
+    pub busy: bool,
+    /// The bond store holds at least one bond.
+    pub any_stored: bool,
+    /// At least one stored bond is OTA-trusted.
+    pub any_trusted: bool,
+}
+
+/// The Bluetooth upload row: off, the PIN (a restart pending first: the user already set one),
+/// the lock, busy, then a hint when bonds exist but none is trusted.
+pub const fn ble_upload(f: BleRowFacts) -> BleUpload {
+    if !f.enabled {
+        BleUpload::Off
+    } else if f.live_pin_default && !f.saved_pin_default {
+        BleUpload::PinRestart
+    } else if f.live_pin_default || f.saved_pin_default {
+        BleUpload::PinDefault
+    } else if f.locked {
+        BleUpload::Locked
+    } else if f.busy {
+        BleUpload::Busy
+    } else if f.any_stored && !f.any_trusted {
+        BleUpload::NotTrustedHint
+    } else {
+        BleUpload::Ready
     }
 }
 
@@ -98,7 +141,7 @@ const VIA_REDIRECT: &str = " via redirect";
 
 /// Where an image came from: the way, and the other end (the URL's host, with
 /// [`VIA_REDIRECT`] when the image came from elsewhere through `redirected`; the web client's
-/// address; nothing is known of a Bluetooth peer yet).
+/// address; the last two octets of a Bluetooth peer's address, `4F:2A`).
 pub fn source(src: Source, url: &str, redirected: bool) -> UpdateSource {
     let mut label = Label::new();
     let via = match src {
@@ -121,7 +164,10 @@ pub fn source(src: Source, url: &str, redirected: bool) -> UpdateSource {
             }
             Via::Url
         }
-        Source::Ble => Via::Ble,
+        Source::Ble { peer: [a, b] } => {
+            let _ = write!(label, "{a:02X}:{b:02X}");
+            Via::Ble
+        }
     };
     UpdateSource { via, label }
 }
@@ -379,6 +425,10 @@ pub trait Controller {
     fn cancel(&mut self) -> bool;
     /// Opens or closes the web upload window.
     fn web_window(&mut self, open: bool);
+    /// Whether Bluetooth uploads are locked (after failed or discarded updates).
+    fn ble_locked(&self) -> bool;
+    /// Allows Bluetooth uploads again.
+    fn ble_unlock(&mut self);
     /// The saved settings, for [`plan_save`]; `f` sees them.
     fn with_saved(
         &self,
@@ -433,12 +483,19 @@ fn activated_sha(c: &dyn Controller) -> Option<[u8; 32]> {
 /// # Errors
 ///
 /// The UI's refusal: [`UpdateErr::Unavailable`] for what the handheld cannot do yet (the
-/// hotspot, Bluetooth uploads), [`UpdateErr::NotNow`] for a command the state does not take
+/// hotspot), [`UpdateErr::NotNow`] for an unlock of Bluetooth uploads that are not locked, [`UpdateErr::NotNow`] for a command the state does not take
 /// ("Install" needs a checked newer image, "Install anyway" any checked image), and the
 /// fetches', decisions' and settings' refusals.
 pub fn run(c: &mut dyn Controller, cmd: UpdateCmd) -> Result<(), UpdateErr> {
     match cmd {
-        UpdateCmd::Hotspot(_) | UpdateCmd::BleWindow(_) => Err(UpdateErr::Unavailable),
+        UpdateCmd::Hotspot(_) => Err(UpdateErr::Unavailable),
+        UpdateCmd::BleUnlock => {
+            if !c.ble_locked() {
+                return Err(UpdateErr::NotNow);
+            }
+            c.ble_unlock();
+            Ok(())
+        }
         UpdateCmd::Check => c.fetch(Fetch::Check),
         UpdateCmd::Install => match c.state() {
             State::Checked(info) if info.newer == Some(Ordering::Greater) => {
@@ -549,7 +606,6 @@ fn fingerprint(v: &mut UpdateView) -> u64 {
     }
     let rev = core::mem::take(&mut v.rev);
     let confirm = zero(&mut v.confirm_left_s);
-    let ble = zero(&mut v.ble_left_s);
     let web = v.web.as_mut().map(|w| core::mem::take(&mut w.left_s));
     let img = match &mut v.state {
         UpdateState::AwaitDecision(img) => zero(&mut img.left_s),
@@ -559,7 +615,6 @@ fn fingerprint(v: &mut UpdateView) -> u64 {
     v.hash(&mut h);
     v.rev = rev;
     v.confirm_left_s = confirm;
-    v.ble_left_s = ble;
     if let (Some(w), Some(left)) = (v.web.as_mut(), web) {
         w.left_s = left;
     }
@@ -627,6 +682,7 @@ mod tests {
         same_key: true,
         release_flavour: true,
     };
+    const BLE: Source = Source::Ble { peer: [0x4f, 0x2a] };
     const WEB: Source = Source::Web {
         client: [192, 168, 1, 23],
     };
@@ -731,9 +787,18 @@ mod tests {
             &c,
         ));
         assert!(p.source.label.is_empty());
-        let p = img(state(&waiting(i, OURS, Source::Ble), &ctx(None)));
+        let p = img(state(&waiting(i, OURS, BLE), &ctx(None)));
         assert_eq!(p.source.via, Via::Ble);
-        assert!(p.source.label.is_empty());
+        assert_eq!(p.source.label.as_str(), "4F:2A");
+        let p = img(state(
+            &waiting(
+                info(Trust::Signed, None),
+                OURS,
+                Source::Ble { peer: [0, 0x0a] },
+            ),
+            &ctx(None),
+        ));
+        assert_eq!(p.source.label.as_str(), "00:0A");
     }
 
     #[test]
@@ -832,6 +897,7 @@ mod tests {
         decided: Vec<(Decision, [u8; 32])>,
         set_url_err: Option<SaveError>,
         fetch_err: Option<UpdateErr>,
+        ble_locked: bool,
     }
 
     impl Fake {
@@ -848,6 +914,7 @@ mod tests {
                 decided: Vec::new(),
                 set_url_err: None,
                 fetch_err: None,
+                ble_locked: false,
             }
         }
     }
@@ -866,6 +933,13 @@ mod tests {
         }
         fn web_window(&mut self, open: bool) {
             self.log.push(alloc::format!("web {open}"));
+        }
+        fn ble_locked(&self) -> bool {
+            self.ble_locked
+        }
+        fn ble_unlock(&mut self) {
+            self.log.push("ble unlock".into());
+            self.ble_locked = false;
         }
         fn with_saved(
             &self,
@@ -1048,7 +1122,7 @@ mod tests {
         let p = img(state(&waiting(i.clone(), OURS, URL), &c));
         assert!(!p.https_unverified && p.plain_http);
         // The web page and Bluetooth are not the URL's.
-        for src in [WEB, Source::Ble] {
+        for src in [WEB, BLE] {
             let p = img(state(&waiting(i.clone(), OURS, src), &c));
             assert!(!p.https_unverified && !p.plain_http);
         }
@@ -1076,10 +1150,97 @@ mod tests {
 
     #[test]
     fn what_the_handheld_cannot_do_yet_is_unavailable() {
-        for cmd in [UpdateCmd::Hotspot(true), UpdateCmd::BleWindow(true)] {
-            let mut c = Fake::new(State::Idle);
-            assert_eq!(run(&mut c, cmd), Err(UpdateErr::Unavailable));
-            assert!(c.log.is_empty() && c.decided.is_empty());
+        let mut c = Fake::new(State::Idle);
+        assert_eq!(
+            run(&mut c, UpdateCmd::Hotspot(true)),
+            Err(UpdateErr::Unavailable)
+        );
+        assert!(c.log.is_empty() && c.decided.is_empty());
+    }
+
+    #[test]
+    fn bluetooth_unlocks_only_when_locked() {
+        let mut c = Fake::new(State::Idle);
+        assert_eq!(run(&mut c, UpdateCmd::BleUnlock), Err(UpdateErr::NotNow));
+        assert!(c.log.is_empty());
+        c.ble_locked = true;
+        assert_eq!(run(&mut c, UpdateCmd::BleUnlock), Ok(()));
+        assert_eq!(c.log, ["ble unlock"]);
+        assert!(!c.ble_locked);
+    }
+
+    #[test]
+    fn the_bluetooth_row_takes_its_reasons_in_order() {
+        let ready = BleRowFacts {
+            enabled: true,
+            live_pin_default: false,
+            saved_pin_default: false,
+            locked: false,
+            busy: false,
+            any_stored: true,
+            any_trusted: true,
+        };
+        assert_eq!(ble_upload(ready), BleUpload::Ready);
+        let all_bad = BleRowFacts {
+            enabled: false,
+            live_pin_default: true,
+            saved_pin_default: true,
+            locked: true,
+            busy: true,
+            any_stored: true,
+            any_trusted: false,
+        };
+        assert_eq!(ble_upload(all_bad), BleUpload::Off);
+        let on = BleRowFacts {
+            enabled: true,
+            ..all_bad
+        };
+        assert_eq!(ble_upload(on), BleUpload::PinDefault);
+        let restart = BleRowFacts {
+            saved_pin_default: false,
+            ..on
+        };
+        assert_eq!(ble_upload(restart), BleUpload::PinRestart);
+        let saved = BleRowFacts {
+            live_pin_default: false,
+            ..on
+        };
+        assert_eq!(ble_upload(saved), BleUpload::PinDefault);
+        let pins = BleRowFacts {
+            live_pin_default: false,
+            saved_pin_default: false,
+            ..on
+        };
+        assert_eq!(ble_upload(pins), BleUpload::Locked);
+        let unlocked = BleRowFacts {
+            locked: false,
+            ..pins
+        };
+        assert_eq!(ble_upload(unlocked), BleUpload::Busy);
+        let idle = BleRowFacts {
+            busy: false,
+            ..unlocked
+        };
+        assert_eq!(ble_upload(idle), BleUpload::NotTrustedHint);
+        // No bond at all: ready to pair one.
+        let none = BleRowFacts {
+            any_stored: false,
+            ..idle
+        };
+        assert_eq!(ble_upload(none), BleUpload::Ready);
+    }
+
+    #[test]
+    fn the_bluetooth_failures_read_as_such() {
+        for (r, f) in [
+            (Reason::PinDefault, FailReason::BlePinDefault),
+            (Reason::PinRestart, FailReason::BlePinRestart),
+            (Reason::NotBonded, FailReason::BleNotTrusted),
+            (Reason::NotTrusted, FailReason::BleNotTrusted),
+            (Reason::Protocol, FailReason::BleLinkLost),
+            (Reason::LinkLost, FailReason::BleLinkLost),
+        ] {
+            assert_eq!(fail_reason(r, false), f, "{r:?}");
         }
     }
 

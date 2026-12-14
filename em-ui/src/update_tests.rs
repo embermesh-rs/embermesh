@@ -885,7 +885,13 @@ fn the_qr_goes_when_the_window_closes_or_its_code_changes() {
     assert_eq!(focus_label(&ui), "Web upload");
     key(&mut ui, &mut n, 13, T + 40);
     assert_eq!(n.update_cmds.last(), Some(&UpdateCmd::WebWindow(true)));
-    assert!(!rows_of(&ui).iter().any(|r| matches!(r, Row::Text { .. })));
+    // Only the Bluetooth row's hint is left.
+    let hint = BleUpload::Off.hint();
+    assert!(
+        !rows_of(&ui)
+            .iter()
+            .any(|r| matches!(r, Row::Text { text, .. } if Some(text.as_str()) != hint))
+    );
 }
 
 #[test]
@@ -1489,4 +1495,123 @@ fn the_web_address_shows_once_the_wifi_has_one() {
     v.wifi = WifiView::Station { ip: [10, 0, 0, 2] };
     v.web.as_mut().expect("open").url = Secret::from_str_lossy("http://10.0.0.2/u#0000-0000");
     assert!(mono(&v));
+}
+
+// ---- the Bluetooth upload row ------------------------------------------------------------------
+
+/// The update page with Bluetooth uploads in `b`, the focus moved onto the Bluetooth row.
+fn ble_row_page(b: BleUpload) -> (FakeNode, Ui) {
+    let mut n = FakeNode::with_update();
+    n.set_update(|v| v.ble_upload = b);
+    let mut ui = update_page(&mut n);
+    for _ in 0..12 {
+        if focus_label(&ui) == "Bluetooth upload" {
+            break;
+        }
+        ball(&mut ui, &mut n, 0, 1, T);
+    }
+    assert_eq!(focus_label(&ui), "Bluetooth upload", "{b:?}");
+    (n, ui)
+}
+
+const ALL_BLE: [BleUpload; 7] = [
+    BleUpload::Off,
+    BleUpload::PinDefault,
+    BleUpload::PinRestart,
+    BleUpload::NotTrustedHint,
+    BleUpload::Locked,
+    BleUpload::Busy,
+    BleUpload::Ready,
+];
+
+#[test]
+fn the_bluetooth_row_says_why_uploads_are_not_taken() {
+    for b in ALL_BLE {
+        let (_, ui) = ble_row_page(b);
+        let rows = rows_of(&ui);
+        let i = rows
+            .iter()
+            .position(|r| matches!(r, Row::Action { act: Act::Ble, .. }))
+            .expect("the Bluetooth row");
+        let Row::Action { status, .. } = &rows[i] else {
+            unreachable!()
+        };
+        assert_eq!(status.as_str(), b.status(), "{b:?}");
+        match b.hint() {
+            Some(h) => assert!(
+                matches!(&rows[i + 1], Row::Text { text, .. } if text.as_str() == h),
+                "{b:?}: the hint follows the row, whole"
+            ),
+            None => assert!(!matches!(&rows[i + 1], Row::Text { .. }), "{b:?}"),
+        }
+    }
+    // The words the design gives.
+    assert_eq!(
+        FailReason::BleLocked.text(),
+        "Bluetooth updates are locked after failed or discarded updates. Select Bluetooth \
+         upload on this screen to allow them again."
+    );
+    assert_eq!(
+        FailReason::BleNotTrusted.text(),
+        "This device was paired while the PIN was 123456. Pair it again."
+    );
+    assert_eq!(
+        FailReason::BlePinRestart.text(),
+        "Restart the T-Deck to use the new PIN."
+    );
+    // Every failure sentence fits the page's row and the text the page builds.
+    for r in [
+        FailReason::BleLocked,
+        FailReason::BleNotTrusted,
+        FailReason::BlePinRestart,
+        FailReason::BleLinkLost,
+        FailReason::BlePinDefault,
+    ] {
+        assert_eq!(r.text_with(None).as_str(), r.text());
+    }
+}
+
+#[test]
+fn only_a_locked_row_unlocks() {
+    let (mut n, mut ui) = ble_row_page(BleUpload::Locked);
+    key(&mut ui, &mut n, 13, T);
+    assert_eq!(n.update_cmds, [UpdateCmd::BleUnlock]);
+    for b in [
+        BleUpload::Off,
+        BleUpload::NotTrustedHint,
+        BleUpload::Busy,
+        BleUpload::Ready,
+    ] {
+        let (mut n, mut ui) = ble_row_page(b);
+        key(&mut ui, &mut n, 13, T);
+        assert!(n.update_cmds.is_empty(), "{b:?}");
+    }
+}
+
+#[test]
+fn a_default_or_unapplied_pin_leads_to_the_pin_setting() {
+    use crate::model::SettingId;
+    use crate::screens::settings::{Kind, Page};
+    for b in [BleUpload::PinDefault, BleUpload::PinRestart] {
+        let (mut n, mut ui) = ble_row_page(b);
+        key(&mut ui, &mut n, 13, T);
+        assert!(n.update_cmds.is_empty(), "{b:?}");
+        assert_eq!(ui.settings_page(), Some(Page::Bluetooth), "{b:?}");
+        assert_eq!(
+            ui.info_rows.get(ui.info_sel).map(|r| r.kind),
+            Some(Kind::Setting(SettingId::BlePin)),
+            "{b:?}"
+        );
+    }
+}
+
+#[test]
+fn a_bluetooth_source_reads_bluetooth_on_the_sheet() {
+    let mut img = signed_image();
+    img.source = UpdateSource {
+        via: Via::Ble,
+        label: Label::try_from("4F:2A").unwrap(),
+    };
+    let rows = crate::screens::fwsheet::source_text(&img.source);
+    assert_eq!(rows.as_str(), "Bluetooth 4F:2A");
 }

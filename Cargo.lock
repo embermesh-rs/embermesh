@@ -645,6 +645,7 @@ dependencies = [
  "log",
  "rand_core 0.10.1",
  "rand_core 0.9.5",
+ "serde_json",
  "sha1",
  "static_cell",
  "trouble-host",

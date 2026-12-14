@@ -378,11 +378,19 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 }
             }
             CMD_SEND_TRACE_PATH => self.cmd_send_trace(d, sys),
+            // On the handheld the PIN is set on its own screen only: a peer that could change it
+            // could also make its own pairing look like one made under a PIN of the user's.
+            #[cfg(feature = "handheld-pin")]
+            CMD_SET_DEVICE_PIN => {
+                self.h().reply(&[RESP_CODE_DISABLED]);
+            }
             // The Bluetooth PIN is not changed over an untrusted link (TCP): it would let someone
             // on the LAN pair a trusted link.
+            #[cfg(not(feature = "handheld-pin"))]
             CMD_SET_DEVICE_PIN if self.rx_untrusted => {
                 self.h().reply(&[RESP_CODE_DISABLED]);
             }
+            #[cfg(not(feature = "handheld-pin"))]
             CMD_SET_DEVICE_PIN => {
                 if d.len() >= 5 {
                     let pin = le32(d, 1);
@@ -586,6 +594,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             repeat_enabled: u8::from(offgrid_active(&h.prefs)),
             path_hash_mode: h.prefs.path_hash_mode,
         };
+        // The handheld reports the PIN on no link: it shows it on its own screen.
+        #[cfg(feature = "handheld-pin")]
+        let f = DeviceInfo { ble_pin: 0, ..f };
         let mut b = [0u8; DeviceInfo::LEN];
         let n = f.encode(&mut b).unwrap_or(0);
         if untrusted {

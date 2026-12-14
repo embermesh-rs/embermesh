@@ -239,6 +239,38 @@ function otaPackage(kp, { board = "xiao-esp32s3", role = "repeater", body } = {}
   return cat(h, body);
 }
 
+test("inspectOta: everything but the signature", () => {
+  const kp = keyPair(7);
+  const pkg = otaPackage(kp, { board: "lilygo-tdeck", role: "companion" });
+  const body = pkg.subarray(160);
+  assert.deepEqual(em.inspectOta(pkg, "lilygo-tdeck", "companion"), {
+    board: "lilygo-tdeck",
+    role: "companion",
+    version: "1.19.0.2",
+    bodyOffset: 160,
+    bodyLen: 64,
+    sha256: sha256(body).toString("hex"),
+    unsigned: false,
+  });
+  // A bad signature is the device's to refuse; the unsigned flag is reported.
+  const forged = Buffer.from(pkg);
+  forged[100] ^= 1;
+  assert.equal(em.inspectOta(forged, "lilygo-tdeck", "companion").unsigned, false);
+  const unsigned = Buffer.from(pkg);
+  unsigned[10] |= 1;
+  assert.equal(em.inspectOta(unsigned, "lilygo-tdeck", "companion").unsigned, true);
+  assert.match(em.inspectOta(pkg, "lilygo-tdeck", "companion").sha256, /^[0-9a-f]{64}$/);
+  throwsCode(() => em.inspectOta(pkg, "lilygo-tdeck", "repeater"), "E_OTA_ROLE");
+  throwsCode(() => em.inspectOta(pkg, "xiao-esp32s3", "companion"), "E_OTA_BOARD");
+  throwsCode(() => em.inspectOta(new Uint8Array(0), "lilygo-tdeck", "companion"), "E_OTA_MAGIC");
+  throwsCode(() => em.inspectOta(pkg.subarray(0, 200), "lilygo-tdeck", "companion"), "E_OTA_LENGTH");
+  const flipped = Buffer.from(pkg);
+  flipped[flipped.length - 1] ^= 1;
+  throwsCode(() => em.inspectOta(flipped, "lilygo-tdeck", "companion"), "E_OTA_HASH");
+  const notApp = otaPackage(kp, { board: "lilygo-tdeck", role: "companion", body: Buffer.alloc(64) });
+  throwsCode(() => em.inspectOta(notApp, "lilygo-tdeck", "companion"), "E_OTA_NOT_APP");
+});
+
 test("verifyOta: a signed package, and every refusal", () => {
   const kp = keyPair(7);
   const pkg = otaPackage(kp);

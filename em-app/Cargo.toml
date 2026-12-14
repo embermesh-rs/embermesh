@@ -45,6 +45,10 @@ ui = ["dep:em-ui", "embermesh/ui-tap"]
 # and channels snapshots, the contact overflow restore, status, commands and the backup passphrase
 # hand-off for the firmware storage task. Only the T-Deck image enables it.
 sd = ["ui", "dep:em-sdstore", "zeroize/alloc"]
+# The Bluetooth update service (`ble::ota_proto`, `ble::ota_port`) after NUS: the firmware's
+# update controller behind a port. Only the T-Deck image enables it (through fw-esp's
+# `handheld-ota`).
+ble-ota = ["ble"]
 
 [dependencies]
 embermesh = { path = "../embermesh" }
@@ -98,6 +102,9 @@ em-sdstore = { path = "../em-sdstore" }
 # through em-sdstore).
 rand_core_010 = { package = "rand_core", version = "0.10.1", default-features = false }
 embassy-time = { version = "0.5.1", features = ["mock-driver", "generic-queue-8"] }
+# The Bluetooth update service's golden vectors (`tests/data/ble_ota_vectors.json`); already in
+# the tree through embermesh's tests.
+serde_json = "1"
 # The vendored trouble-host needs a P-256 backend with `security`; the firmware picks its own
 # (fw-nrf the Cortex-M4 assembly, fw-esp RustCrypto), host builds take RustCrypto.
 trouble-host = { version = "0.8", default-features = false, features = ["peripheral", "security-rustcrypto"] }

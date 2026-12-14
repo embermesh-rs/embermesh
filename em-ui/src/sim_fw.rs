@@ -176,11 +176,24 @@ pub fn scenarios(out: &mut Vec<(&'static str, Ui)>) {
             left_s: 581,
             url: Secret::from_str_lossy("http://192.168.1.50/u#K7QM-2XPA"),
         });
-        v.ble_left_s = Some(244);
+        v.ble_upload = BleUpload::Ready;
     });
     let mut ui = update_page(&mut n);
     ball(&mut ui, &mut n, 0, 1, t);
     out.push(("fw-idle-web-on", ui));
+    // The Bluetooth row locked, and with the PIN still the default.
+    for (name, b) in [
+        ("fw-idle-ble-locked", BleUpload::Locked),
+        ("fw-idle-ble-pin-default", BleUpload::PinDefault),
+    ] {
+        let mut n = FakeNode::with_update();
+        n.set_update(|v| v.ble_upload = b);
+        let mut ui = update_page(&mut n);
+        for _ in 0..4 {
+            ball(&mut ui, &mut n, 0, 1, t);
+        }
+        out.push((name, ui));
+    }
     // The address's Show QR row focused, and the code it opens.
     let mut ui = update_page(&mut n);
     ball(&mut ui, &mut n, 0, 1, t);

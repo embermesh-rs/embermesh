@@ -169,6 +169,9 @@ pub fn start(
     let server = new_server(name.as_str(), info).map_err(|_| BleError::Gatt)?;
     let server: &'static NusServer<'static> = &SERVER.init(ThreadOnly(server)).0;
 
+    // The passkey the stack runs with for this boot (the Bluetooth update gate reads it).
+    #[cfg(feature = "handheld-ota")]
+    let passkey_default = params.passkey == em_app::ble::DEFAULT_PASSKEY;
     spawner.spawn(ble_host_task(stack.runner()).map_err(|_| BleError::Spawn)?);
     spawner.spawn(
         ble_task(
@@ -180,5 +183,7 @@ pub fn start(
         )
         .map_err(|_| BleError::Spawn)?,
     );
+    #[cfg(feature = "handheld-ota")]
+    crate::handheld::ble_ota::note_boot_passkey_default(passkey_default);
     Ok(())
 }

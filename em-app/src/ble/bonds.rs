@@ -311,6 +311,24 @@ impl<D: BlockDevice> BondStore<D> {
         result
     }
 
+    /// The identities the store holds, in its order. Empty when the store cannot be read: the
+    /// caller then trusts no bond (fails closed).
+    #[cfg(any(feature = "ble-ota", test))]
+    pub fn stored_ids(&mut self, out: &mut heapless::Vec<PeerId, MAX_BONDS>) {
+        out.clear();
+        let mut list = heapless::Vec::new();
+        if self.read_cached(&mut list).is_err() {
+            return;
+        }
+        for r in &list {
+            // Never more than MAX_BONDS: `list` has the same capacity.
+            let _ = out.push(PeerId {
+                addr_kind: r.addr_kind,
+                addr: r.addr,
+            });
+        }
+    }
+
     /// The GATT state stored with `peer`'s bond; `None` when the store holds no bond for it or
     /// cannot be read.
     pub fn peer_gatt(&mut self, peer: PeerId) -> Option<PeerGatt> {
@@ -1115,6 +1133,47 @@ mod tests {
         let p = plan(&raw, None, false);
         assert_eq!(p.kept.len(), STACK_BOND_CAPACITY);
         assert!(p.rebuild);
+    }
+
+    // ---- stored identities (the update service's bond events) ----
+
+    fn ids(s: &mut BondStore<Dev>) -> Vec<PeerId> {
+        let mut v = heapless::Vec::new();
+        s.stored_ids(&mut v);
+        v.iter().copied().collect()
+    }
+
+    /// What a pairing's event reports: the store's identities after the commit, so an evicted
+    /// bond is gone from the list the trusted marks are kept to; none after a factory reset, and
+    /// none from a store that cannot be read.
+    #[test]
+    fn stored_ids_follow_commits_evictions_and_the_reset() {
+        let mut s = store();
+        assert!(ids(&mut s).is_empty(), "nothing loaded or saved yet");
+        let mut t = FakeTable {
+            list: (0..8).map(peer).collect(),
+            ..Default::default()
+        };
+        s.load(&mut heapless::Vec::new());
+        commit_pairing(&mut t, &mut s, &peer(7));
+        assert_eq!(ids(&mut s), (0..8).map(id).collect::<Vec<_>>());
+        t.list.push(peer(8));
+        commit_pairing(&mut t, &mut s, &peer(8));
+        let after = ids(&mut s);
+        assert_eq!(after.len(), 8);
+        assert!(!after.contains(&id(0)), "the evicted bond");
+        assert!(after.contains(&id(8)));
+        factory_reset(&mut t, &mut s).unwrap();
+        assert!(ids(&mut s).is_empty());
+        // An unreadable current slot reports nothing (fails closed).
+        let mut s = store();
+        s.save(&[peer(1)]).unwrap();
+        let slot = s.current.expect("a current slot");
+        let mut s2 = BondStore::new(s.device().clone());
+        s2.load(&mut heapless::Vec::new());
+        assert_eq!(ids(&mut s2), [id(1)]);
+        s2.current = Some(1 - slot);
+        assert!(ids(&mut s2).is_empty());
     }
 
     // ---- commit ----

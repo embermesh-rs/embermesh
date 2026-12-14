@@ -258,7 +258,10 @@ fn device_query_reports_device_info() {
     assert_eq!(d.firmware_ver_code, 14);
     assert_eq!(d.max_contacts_div2, (24 - 8) / 2);
     assert_eq!(d.max_group_channels, 4);
+    #[cfg(not(feature = "handheld-pin"))]
     assert_eq!(d.ble_pin, 123_456);
+    #[cfg(feature = "handheld-pin")]
+    assert_eq!(d.ble_pin, 0);
     assert_eq!(&d.build_date[..11], b"24 Nov 2026");
     assert_eq!(d.build_date[11], 0);
     assert_eq!(&d.manufacturer[..19], b"Seeed Xiao nRF52840");
@@ -1302,11 +1305,21 @@ fn radio_and_tuning_settings() {
 
     let mut pin = vec![CMD_SET_DEVICE_PIN];
     pin.extend_from_slice(&654_321u32.to_le_bytes());
-    assert_eq!(n.one(&pin), [RESP_CODE_OK]);
-    pin[1..5].copy_from_slice(&99_999u32.to_le_bytes());
-    assert_eq!(n.one(&pin), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
-    let d = DeviceInfo::decode(&n.one(&[CMD_DEVICE_QUERY, 3])).expect("info");
-    assert_eq!((d.ble_pin, d.path_hash_mode), (654_321, 2));
+    #[cfg(not(feature = "handheld-pin"))]
+    {
+        assert_eq!(n.one(&pin), [RESP_CODE_OK]);
+        pin[1..5].copy_from_slice(&99_999u32.to_le_bytes());
+        assert_eq!(n.one(&pin), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
+        let d = DeviceInfo::decode(&n.one(&[CMD_DEVICE_QUERY, 3])).expect("info");
+        assert_eq!((d.ble_pin, d.path_hash_mode), (654_321, 2));
+    }
+    #[cfg(feature = "handheld-pin")]
+    {
+        assert_eq!(n.one(&pin), [RESP_CODE_DISABLED]);
+        let d = DeviceInfo::decode(&n.one(&[CMD_DEVICE_QUERY, 3])).expect("info");
+        assert_eq!((d.ble_pin, d.path_hash_mode), (0, 2));
+        assert_eq!(n.role.prefs().ble_pin, 0);
+    }
 
     let mut ll = vec![CMD_SET_ADVERT_LATLON];
     ll.extend_from_slice(&45_000_000i32.to_le_bytes());
@@ -1685,6 +1698,7 @@ fn tcp_cannot_grant_remote_cli() {
 #[test]
 fn tcp_refuses_signing_pin_and_find_allow() {
     let mut n = wifi_node(35);
+    #[cfg(not(feature = "handheld-pin"))]
     n.one(&[CMD_SET_DEVICE_PIN, 0x40, 0xE2, 0x01, 0x00]); // 123456 over a trusted link
     n.rig.link.trust = crate::link::LinkTrust::Untrusted;
     for cmd in [
@@ -1696,6 +1710,7 @@ fn tcp_refuses_signing_pin_and_find_allow() {
     ] {
         assert_eq!(n.one(&cmd), [RESP_CODE_DISABLED], "{cmd:02x?}");
     }
+    #[cfg(not(feature = "handheld-pin"))]
     assert_eq!(n.role.prefs().ble_pin, 123_456);
     let q = n.one(&[CMD_DEVICE_QUERY, 3]);
     let info = DeviceInfo::decode(&q).expect("device info");
@@ -1717,10 +1732,59 @@ fn tcp_refuses_signing_pin_and_find_allow() {
     assert_eq!(n.one(&[CMD_SIGN_DATA, 1]), [RESP_CODE_OK]);
     assert_eq!(n.one(&[CMD_SIGN_FINISH])[0], RESP_CODE_SIGNATURE);
     let q = n.one(&[CMD_DEVICE_QUERY, 3]);
+    #[cfg(not(feature = "handheld-pin"))]
     assert_eq!(
         DeviceInfo::decode(&q).expect("device info").ble_pin,
         123_456
     );
+    #[cfg(feature = "handheld-pin")]
+    assert_eq!(DeviceInfo::decode(&q).expect("device info").ble_pin, 0);
+}
+
+/// The handheld: the app command never sets the PIN, on any link (Bluetooth, USB, TCP), for any
+/// value, and the PIN is reported on none; the screen still sets it.
+#[cfg(feature = "handheld-pin")]
+#[test]
+fn the_handheld_takes_the_pin_from_no_link() {
+    let mut n = wifi_node(39);
+    let pin = |v: u32| {
+        let mut f = vec![CMD_SET_DEVICE_PIN];
+        f.extend_from_slice(&v.to_le_bytes());
+        f
+    };
+    // The test rig has one link kind per trust: trusted stands for Bluetooth and USB alike.
+    for trust in [
+        crate::link::LinkTrust::Trusted,
+        crate::link::LinkTrust::Untrusted,
+    ] {
+        n.rig.link.trust = trust;
+        for f in [
+            pin(654_321),
+            pin(0),
+            pin(123_456),
+            pin(99_999),
+            vec![CMD_SET_DEVICE_PIN],
+            vec![CMD_SET_DEVICE_PIN, 1, 2],
+        ] {
+            assert_eq!(n.one(&f), [RESP_CODE_DISABLED], "{trust:?} {f:02x?}");
+        }
+        assert_eq!(n.role.prefs().ble_pin, 0);
+        let q = n.one(&[CMD_DEVICE_QUERY, 3]);
+        assert_eq!(DeviceInfo::decode(&q).expect("device info").ble_pin, 0);
+    }
+    // A PIN of the user's (set on the screen) is not reported either.
+    let prefs = NodePrefs {
+        ble_pin: 654_321,
+        ..NodePrefs::default()
+    };
+    let mut n = Node::boot_with(40, store_with(&prefs), 0, &cfg()).0;
+    n.rig.link.connect();
+    n.step();
+    assert_eq!(n.role.prefs().ble_pin, 654_321);
+    assert_eq!(n.one(&pin(0)), [RESP_CODE_DISABLED]);
+    assert_eq!(n.role.prefs().ble_pin, 654_321);
+    let q = n.one(&[CMD_DEVICE_QUERY, 3]);
+    assert_eq!(DeviceInfo::decode(&q).expect("device info").ble_pin, 0);
 }
 
 /// Over TCP the factory reset (app command and CLI `erase`) is refused and changes nothing;

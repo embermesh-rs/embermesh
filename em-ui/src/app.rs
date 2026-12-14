@@ -2782,6 +2782,21 @@ impl Ui {
         self.rebuild_info();
     }
 
+    /// Settings, Bluetooth, with the PIN row focused (from the update page's Bluetooth upload
+    /// row, when the PIN must change first).
+    pub(crate) fn open_ble_pin(&mut self) {
+        self.open_section(Section::Settings);
+        self.open_page(Page::Bluetooth);
+        if let Some(i) = self
+            .info_rows
+            .iter()
+            .position(|r| r.kind == Kind::Setting(SettingId::BlePin))
+        {
+            self.info_sel = i;
+            self.rebuild_info();
+        }
+    }
+
     /// Back from a Settings page: to the page it was opened from, or the menu. A shown PIN is
     /// hidden and wiped.
     fn close_settings_page(&mut self) {

@@ -9,6 +9,8 @@
 //! - with `ble-dfu`, the buttonless DFU attributes need the same, and only a write of 0x01 to
 //!   the control point on an authenticated link asks for the reboot into the bootloader's BLE
 //!   DFU mode (the bootloader itself then accepts an image from anyone in range);
+//! - with `ble-ota`, every attribute of the update service needs the same; its CTRL and DATA
+//!   writes go to the firmware's port, which checks the bond and the rest itself;
 //! - no SMP Security Request is ever sent (reactive pairing);
 //! - IO capability DisplayOnly with a fixed passkey, bonding on, LE Secure Connections only
 //!   (TrouBLE is built without `legacy-pairing`, so legacy pairing does not exist);
@@ -50,6 +52,12 @@ use super::{
 };
 #[cfg(feature = "ble-dfu")]
 use super::{DFU_JUMP_DELAY_MS, DfuControl, dfu_control_verdict};
+#[cfg(feature = "ble-ota")]
+use super::{
+    bonds::MAX_BONDS,
+    ota_port::{BondEvent, OTA_NOTIFY, OtaLink, ota_port, trusted_now},
+    ota_proto::{INFO_LEN, STATUS_LEN},
+};
 use crate::storage::device::BlockDevice;
 
 /// The GATT server types. The `gatt_server` / `gatt_service` macros generate undocumented
@@ -72,10 +80,19 @@ mod gatt {
 
     /// The attribute table's size: GATT and GAP (the most the GAP builder adds), DIS, NUS and,
     /// with `ble-dfu`, DFU.
+    #[cfg(not(feature = "ble-ota"))]
     pub const ATTRIBUTE_TABLE_SIZE: usize = trouble_host::gap::GAP_SERVICE_ATTRIBUTE_COUNT
         + DIS_ATTRIBUTE_COUNT
         + NusService::ATTRIBUTE_COUNT
         + DFU_ATTRIBUTE_COUNT;
+    /// The attribute table's size: GATT and GAP (the most the GAP builder adds), DIS, NUS, with
+    /// `ble-dfu` DFU, and the update service.
+    #[cfg(feature = "ble-ota")]
+    pub const ATTRIBUTE_TABLE_SIZE: usize = trouble_host::gap::GAP_SERVICE_ATTRIBUTE_COUNT
+        + DIS_ATTRIBUTE_COUNT
+        + NusService::ATTRIBUTE_COUNT
+        + DFU_ATTRIBUTE_COUNT
+        + OtaService::ATTRIBUTE_COUNT;
 
     #[cfg(feature = "ble-dfu")]
     const DFU_ATTRIBUTE_COUNT: usize = DfuService::ATTRIBUTE_COUNT;
@@ -93,6 +110,48 @@ mod gatt {
         /// Legacy buttonless DFU service.
         #[cfg(feature = "ble-dfu")]
         pub dfu: DfuService,
+        /// The Bluetooth update service, last: handles 27 to 36 (35 to 44 with DFU).
+        #[cfg(feature = "ble-ota")]
+        pub ota: OtaService,
+    }
+
+    /// The Bluetooth update service (see [`crate::ble::ota_proto`]). Every attribute, the
+    /// STATUS CCCD included, needs an authenticated link. CTRL and DATA writes go to the port
+    /// and are never stored; INFO and STATUS are set from the port just before each read.
+    #[cfg(feature = "ble-ota")]
+    #[gatt_service(uuid = "e1f40001-6d2b-4c51-8f0e-3a9b7c5d2e10")]
+    pub struct OtaService {
+        /// INFO: read.
+        #[characteristic(
+            uuid = "e1f40002-6d2b-4c51-8f0e-3a9b7c5d2e10",
+            read,
+            value = [0; crate::ble::ota_proto::INFO_LEN],
+            permissions(authenticated)
+        )]
+        pub info: [u8; crate::ble::ota_proto::INFO_LEN],
+        /// CTRL: write with response.
+        #[characteristic(
+            uuid = "e1f40003-6d2b-4c51-8f0e-3a9b7c5d2e10",
+            write,
+            permissions(authenticated)
+        )]
+        pub ctrl: u8,
+        /// DATA: write without response.
+        #[characteristic(
+            uuid = "e1f40004-6d2b-4c51-8f0e-3a9b7c5d2e10",
+            write_without_response,
+            permissions(authenticated)
+        )]
+        pub data: u8,
+        /// STATUS: read and notify.
+        #[characteristic(
+            uuid = "e1f40005-6d2b-4c51-8f0e-3a9b7c5d2e10",
+            read,
+            notify,
+            value = [0; crate::ble::ota_proto::STATUS_LEN],
+            permissions(authenticated)
+        )]
+        pub status: [u8; crate::ble::ota_proto::STATUS_LEN],
     }
 
     /// Nordic UART Service, characteristic order as ZephCore (TX, then RX).
@@ -154,6 +213,8 @@ mod gatt {
 }
 #[cfg(feature = "ble-dfu")]
 pub use gatt::DfuService;
+#[cfg(feature = "ble-ota")]
+pub use gatt::OtaService;
 pub use gatt::{NusServer, NusService};
 
 /// Service Changed value handle: the GATT service comes first (ZephCore, Zephyr `_1_gatt_svc`).
@@ -171,6 +232,7 @@ const DEVICE_NAME_VALUE_HANDLE: u16 = 7;
 /// | 12-20 | DIS 0x180A | Model Number, Manufacturer Name, Firmware Revision, Software Revision |
 /// | 21-26 | NUS | TX (notify; CCCD needs authentication), RX (write, write without response; authenticated) |
 /// | 27-34 | DFU 0x1530 (`ble-dfu`) | Control Point (write, notify), Packet (write without response), Revision (read); all authenticated |
+/// | 27-36 | Update (`ble-ota`; 35-44 with DFU) | INFO (read), CTRL (write), DATA (write without response), STATUS (read, notify); all authenticated |
 ///
 /// # Errors
 ///
@@ -472,6 +534,51 @@ async fn advertise_until_connected<'v, C: Controller>(
     }
 }
 
+/// Advertising interval while a central is connected (the update service's coexistence: a web
+/// page on the same phone can find the device in its chooser).
+#[cfg(feature = "ble-ota")]
+const CONNECTED_ADV_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The advertisement while a central is connected: the same payloads, never connectable, so no
+/// second central can connect.
+#[cfg(feature = "ble-ota")]
+const fn connected_advertisement<'a>(adv: &'a [u8], scan: &'a [u8]) -> Advertisement<'a> {
+    Advertisement::NonconnectableScannableUndirected {
+        adv_data: adv,
+        scan_data: scan,
+    }
+}
+
+/// Starts the non-connectable advertising that runs while a central is connected; it stops when
+/// the returned advertiser is dropped (the link ends). `None` when the controller refuses it:
+/// the device is then not visible while connected, nothing else changes.
+#[cfg(feature = "ble-ota")]
+async fn advertise_while_connected<'d, C: Controller>(
+    peripheral: &mut Peripheral<'d, C, DefaultPacketPool>,
+    shared: &BleShared,
+) -> Option<Advertiser<'d, C, DefaultPacketPool>> {
+    let name = shared.name();
+    let (adv, adv_len, scan, scan_len) = adv_payloads(name.as_bytes()).ok()?;
+    let params = AdvertisementParameters {
+        interval_min: CONNECTED_ADV_INTERVAL,
+        interval_max: CONNECTED_ADV_INTERVAL,
+        ..Default::default()
+    };
+    match peripheral
+        .advertise(
+            &params,
+            connected_advertisement(&adv[..adv_len], &scan[..scan_len]),
+        )
+        .await
+    {
+        Ok(a) => Some(a),
+        Err(e) => {
+            log::warn!("non-connectable advertising while connected failed: {e:?}");
+            None
+        }
+    }
+}
+
 /// Why [`serve`] returned.
 enum End {
     /// The link ended.
@@ -501,6 +608,11 @@ pub async fn ble_run<C: ConnUpdateController>(
     shared.set_name(params.name);
     let restored = restore_table(&mut StackTable(stack), bonds);
     log::info!("{restored} bond(s) restored");
+    #[cfg(feature = "ble-ota")]
+    ota_stored(bonds);
+    // Each connection's number for the update port.
+    #[cfg(feature = "ble-ota")]
+    let mut conn_seq: u32 = 0;
     let sc = ServiceChanged::find(server);
     match &sc {
         Some(sc) => log::info!("GATT table tag {:08x}", sc.tag),
@@ -572,6 +684,15 @@ pub async fn ble_run<C: ConnUpdateController>(
         shared.disconnect.reset();
         shared.tx.clear();
         shared.rx.clear();
+        #[cfg(feature = "ble-ota")]
+        let conn_id = {
+            conn_seq = conn_seq.wrapping_add(1);
+            conn_seq
+        };
+        // Stops when dropped, at the end of this iteration: the link ended, Bluetooth went off
+        // or a factory reset came; a pairing backoff starts only after that.
+        #[cfg(feature = "ble-ota")]
+        let _visible = advertise_while_connected(&mut peripheral, shared).await;
         let end = match conn.with_attribute_server(server) {
             Ok(gatt) => {
                 let ctx = Ctx {
@@ -580,6 +701,8 @@ pub async fn ble_run<C: ConnUpdateController>(
                     shared,
                     params,
                     sc: sc.as_ref(),
+                    #[cfg(feature = "ble-ota")]
+                    conn_id,
                 };
                 serve(&ctx, bonds, &mut backoff, &mut sc_attempts, &gatt).await
             }
@@ -590,6 +713,10 @@ pub async fn ble_run<C: ConnUpdateController>(
             }
         };
         shared.publish_link(false);
+        #[cfg(feature = "ble-ota")]
+        if let Some(port) = ota_port() {
+            port.link_down(conn_id);
+        }
         if matches!(end, End::FactoryReset) {
             reset_bonds(stack, bonds);
         }
@@ -604,6 +731,48 @@ fn reset_bonds<C: Controller>(
         Ok(()) => log::info!("factory reset: bonds cleared and erased"),
         Err(e) => log::error!("factory reset: bond erase failed: {e}"),
     }
+    // Whether or not the erase worked, no bond is trusted for updates any more.
+    #[cfg(feature = "ble-ota")]
+    if let Some(port) = ota_port() {
+        port.bond_event(BondEvent::FactoryReset);
+    }
+}
+
+/// Reports the store's identities to the update port.
+#[cfg(feature = "ble-ota")]
+fn ota_stored(bonds: &mut BondStore<impl BlockDevice>) {
+    let Some(port) = ota_port() else {
+        return;
+    };
+    let mut ids = heapless::Vec::<PeerId, MAX_BONDS>::new();
+    bonds.stored_ids(&mut ids);
+    port.bond_event(BondEvent::Stored(&ids));
+}
+
+/// Reports a completed pairing of `id` to the update port: `saved` when its bond was saved and is
+/// not a stub, `authenticated` when the link reached that level.
+#[cfg(feature = "ble-ota")]
+fn ota_paired(
+    bonds: &mut BondStore<impl BlockDevice>,
+    id: Option<PeerId>,
+    authenticated: bool,
+    saved: bool,
+) {
+    let Some(port) = ota_port() else {
+        return;
+    };
+    let mut ids = heapless::Vec::<PeerId, MAX_BONDS>::new();
+    bonds.stored_ids(&mut ids);
+    match id {
+        // `saved` already excludes a stub.
+        Some(id) => port.bond_event(BondEvent::Paired {
+            id,
+            trusted_now: trusted_now(authenticated, saved, false, port.boot_passkey_default()),
+            stored: &ids,
+        }),
+        // No bond came with it (nothing stored): the list still follows the store.
+        None => port.bond_event(BondEvent::Stored(&ids)),
+    }
 }
 
 /// What a connection's handler needs besides the connection, the bond store and the backoff.
@@ -614,6 +783,9 @@ struct Ctx<'a, 'd, 'v, C: Controller> {
     params: &'a BleParams,
     /// `None` if the table has no Service Changed characteristic (a bug; logged at start).
     sc: Option<&'a ServiceChanged>,
+    /// This connection's number for the update port.
+    #[cfg(feature = "ble-ota")]
+    conn_id: u32,
 }
 
 /// What woke the connection loop's timer.
@@ -640,6 +812,7 @@ async fn serve<C: ConnUpdateController>(
         shared,
         params,
         sc,
+        ..
     } = *ctx;
     // A connection that is not authenticated holds the only slot: drop it after 15 s.
     let mut deadline = Some(Instant::now() + Duration::from_millis(SECURITY_TIMEOUT_MS));
@@ -689,6 +862,9 @@ async fn serve<C: ConnUpdateController>(
                 pending().await
             }
         };
+        // The update service's STATUS notifications go out with the frames.
+        #[cfg(feature = "ble-ota")]
+        let outgoing = select(outgoing, OTA_NOTIFY.wait());
         let pace_timer = async {
             match pace.due_ms(pace_now_ms()) {
                 Some(ms) => Timer::after_millis(u64::from(ms)).await,
@@ -765,7 +941,16 @@ async fn serve<C: ConnUpdateController>(
                         peer = Some(PeerLink::new(identity_of(b), gatt));
                         sc_at = None;
                     }
+                    #[cfg(not(feature = "ble-ota"))]
                     on_pairing_complete(stack, bonds, conn, security_level, bond, gatt);
+                    #[cfg(feature = "ble-ota")]
+                    {
+                        let id = bond.as_ref().map(identity_of);
+                        let authenticated = security_level == SecurityLevel::EncryptedAuthenticated;
+                        let saved =
+                            on_pairing_complete(stack, bonds, conn, security_level, bond, gatt);
+                        ota_paired(bonds, id, authenticated, saved);
+                    }
                 }
                 GattConnectionEvent::PairingFailed(err) => {
                     shared.pairing_ended();
@@ -805,6 +990,21 @@ async fn serve<C: ConnUpdateController>(
                     log::warn!("peer re-paired although we hold a bond for it");
                 }
                 GattConnectionEvent::Gatt { event } => {
+                    // The update service's requests go to its port; everything else on.
+                    #[cfg(feature = "ble-ota")]
+                    let event =
+                        match ota_gatt(server, &ota_link(ctx, peer.as_ref(), conn), event).await {
+                            OtaRoute::NotOurs(e) => e,
+                            OtaRoute::Done { data } => {
+                                // An image write counts as an app write for the pacing.
+                                if data && let Some(req) = pace.on_write(pace_now_ms()) {
+                                    request_pace(stack, conn, &mut pace, req).await;
+                                }
+                                // Its attributes need an authenticated link, so the link's level
+                                // checks below have nothing to do for it.
+                                continue;
+                            }
+                        };
                     let sc_cccd = sc.map(|sc| sc.cccd);
                     let (enter_dfu, sc_written, rx_written) =
                         handle_gatt(server, shared, conn, event, sc_cccd).await;
@@ -875,7 +1075,14 @@ async fn serve<C: ConnUpdateController>(
                     request_pace(stack, conn, &mut pace, req).await;
                 }
             }
+            #[cfg(not(feature = "ble-ota"))]
             Either3::Third(frame) => send_frame(server, conn, &frame).await,
+            #[cfg(feature = "ble-ota")]
+            Either3::Third(Either::First(frame)) => send_frame(server, conn, &frame).await,
+            #[cfg(feature = "ble-ota")]
+            Either3::Third(Either::Second(())) => {
+                ota_notify(server, conn, &ota_link(ctx, peer.as_ref(), conn)).await;
+            }
         }
         let level = conn.raw().security_level();
         if matches!(
@@ -1173,6 +1380,25 @@ fn sc_outcome<E>(sent: &Result<Result<(), Error>, E>) -> ScOutcome {
     }
 }
 
+/// What [`on_pairing_complete`] reports: with `ble-ota`, whether the new bond was saved and is
+/// not a stub (the update service's trust needs it); nothing otherwise.
+#[cfg(feature = "ble-ota")]
+type PairSaved = bool;
+#[cfg(not(feature = "ble-ota"))]
+type PairSaved = ();
+#[cfg(feature = "ble-ota")]
+const NOT_SAVED: PairSaved = false;
+#[cfg(not(feature = "ble-ota"))]
+const NOT_SAVED: PairSaved = ();
+
+/// [`PairSaved`] for a saved bond.
+#[cfg(feature = "ble-ota")]
+const fn bond_saved(stub: bool) -> PairSaved {
+    !stub
+}
+#[cfg(not(feature = "ble-ota"))]
+const fn bond_saved(_stub: bool) -> PairSaved {}
+
 #[inline(never)]
 fn on_pairing_complete<C: Controller>(
     stack: &Stack<'_, C, DefaultPacketPool>,
@@ -1181,7 +1407,7 @@ fn on_pairing_complete<C: Controller>(
     level: SecurityLevel,
     bond: Option<BondInformation>,
     gatt: PeerGatt,
-) {
+) -> PairSaved {
     let mut table = StackTable(stack);
     if level != SecurityLevel::EncryptedAuthenticated {
         log::error!(
@@ -1193,18 +1419,19 @@ fn on_pairing_complete<C: Controller>(
             log::error!("bond table: restoring the stored bonds after the refused pairing failed");
         }
         conn.raw().disconnect();
-        return;
+        return NOT_SAVED;
     }
     log::info!("pairing ok: LE Secure Connections, authenticated");
     let Some(bond) = bond else {
         log::warn!("pairing finished without bonding (phone did not request it): nothing stored");
-        return;
+        return NOT_SAVED;
     };
     let new_peer = BondRecord {
         gatt,
         ..to_record(&bond)
     };
-    if super::bond_list::is_stub(&new_peer) {
+    let stub = super::bond_list::is_stub(&new_peer);
+    if stub {
         log::warn!(
             "bonding: phone used a private address and sent no identity: the key cannot be found again, not stored"
         );
@@ -1216,15 +1443,22 @@ fn on_pairing_complete<C: Controller>(
             stored,
             evicted,
             dropped,
-        } => log::info!(
-            "bonds saved: {stored} stored, {evicted} evicted, {} stub(s) and {} duplicate(s) dropped",
-            dropped.stubs,
-            dropped.duplicates
-        ),
+        } => {
+            log::info!(
+                "bonds saved: {stored} stored, {evicted} evicted, {} stub(s) and {} duplicate(s) dropped",
+                dropped.stubs,
+                dropped.duplicates
+            );
+            bond_saved(stub)
+        }
         Commit::RebuildFailed => {
             log::error!("bond table rebuild failed: bonds not persisted");
+            NOT_SAVED
         }
-        Commit::SaveFailed(e) => log::error!("bond save failed: {e}"),
+        Commit::SaveFailed(e) => {
+            log::error!("bond save failed: {e}");
+            NOT_SAVED
+        }
     }
 }
 
@@ -1324,6 +1558,141 @@ async fn handle_gatt(
         }
     }
     (enter_dfu, sc_written, rx_written)
+}
+
+/// The update port's view of this link.
+#[cfg(feature = "ble-ota")]
+fn ota_link<C: Controller>(
+    ctx: &Ctx<'_, '_, '_, C>,
+    peer: Option<&PeerLink>,
+    conn: &GattConnection<'_, '_, DefaultPacketPool>,
+) -> OtaLink {
+    OtaLink {
+        conn_id: ctx.conn_id,
+        peer: peer.map(|p| p.id),
+        authenticated: conn.raw().security_level() == Ok(SecurityLevel::EncryptedAuthenticated),
+        att_mtu: conn.raw().att_mtu(),
+    }
+}
+
+/// How [`ota_gatt`] took a request.
+#[cfg(feature = "ble-ota")]
+enum OtaRoute<'s, 'v> {
+    /// Not the update service's value: the caller answers it.
+    NotOurs(GattEvent<'s, 'v, DefaultPacketPool>),
+    /// Answered; `data` when it was an image write.
+    Done {
+        /// An image (DATA) write.
+        data: bool,
+    },
+}
+
+/// Whether a read is a plain Read (offset 0), not a Read Blob continuing one.
+#[cfg(feature = "ble-ota")]
+fn first_read(e: &ReadEvent<'_, '_, DefaultPacketPool>) -> bool {
+    matches!(
+        e.payload().incoming(),
+        trouble_host::att::AttClient::Request(trouble_host::att::AttReq::Read { .. })
+    )
+}
+
+/// Answers a request to the update service's values through the port. INFO and STATUS are set
+/// from the port on a plain read; a Read Blob continues from that value, so a long read is one
+/// snapshot. CTRL and DATA are never stored. The stack has checked the attribute permissions
+/// (authenticated); the port checks the rest.
+#[cfg(feature = "ble-ota")]
+async fn ota_gatt<'s, 'v>(
+    server: &NusServer<'_>,
+    link: &OtaLink,
+    event: GattEvent<'s, 'v, DefaultPacketPool>,
+) -> OtaRoute<'s, 'v> {
+    let ota = &server.ota;
+    let port = ota_port();
+    let mut data = false;
+    let reply = match event {
+        GattEvent::Read(e) if e.handle() == ota.info.handle => {
+            if first_read(&e) {
+                let mut b = [0u8; INFO_LEN];
+                if let Some(p) = port {
+                    p.info(link, &mut b);
+                }
+                if let Err(err) = server.set(&ota.info, &b) {
+                    log::warn!("update INFO not set: {err:?}");
+                }
+            }
+            e.accept()
+        }
+        GattEvent::Read(e) if e.handle() == ota.status.handle => {
+            if first_read(&e) {
+                let mut b = [0u8; STATUS_LEN];
+                if let Some(p) = port {
+                    p.state(link, &mut b);
+                }
+                if let Err(err) = server.set(&ota.status, &b) {
+                    log::warn!("update STATUS not set: {err:?}");
+                }
+            }
+            e.accept()
+        }
+        GattEvent::Write(e) if e.handle() == ota.ctrl.handle => {
+            let verdict = e.with_data(|offset, d| match port {
+                _ if offset != 0 => Err(super::ota_proto::CtrlError::BadLength),
+                Some(p) => p.ctrl(link, d),
+                None => Err(super::ota_proto::CtrlError::NotNow),
+            });
+            match verdict {
+                Ok(()) => e.accept_unprocessed(),
+                Err(c) => e.reject(AttErrorCode::new(c.att_code())),
+            }
+        }
+        GattEvent::Write(e) if e.handle() == ota.data.handle => {
+            e.with_data(|offset, d| {
+                if offset == 0
+                    && let Some(p) = port
+                {
+                    p.data(link, d);
+                }
+            });
+            data = true;
+            e.accept_unprocessed()
+        }
+        other => return OtaRoute::NotOurs(other),
+    };
+    match reply {
+        Ok(r) => r.send().await,
+        Err(e) => log::warn!("update service response failed: {e:?}"),
+    }
+    OtaRoute::Done { data }
+}
+
+/// STATUS notifications sent per wake-up; more wait for the next.
+#[cfg(feature = "ble-ota")]
+const OTA_NOTIFY_BURST: usize = 4;
+
+/// Sends the due STATUS notifications on an authenticated link (the stack sends only to a
+/// subscribed one). A link that may not have them drops them.
+#[cfg(feature = "ble-ota")]
+async fn ota_notify(
+    server: &NusServer<'_>,
+    conn: &GattConnection<'_, '_, DefaultPacketPool>,
+    link: &OtaLink,
+) {
+    let Some(port) = ota_port() else {
+        return;
+    };
+    let mut b = [0u8; STATUS_LEN];
+    for _ in 0..OTA_NOTIFY_BURST {
+        if !port.next_notify(link, &mut b) {
+            return;
+        }
+        if !link.authenticated {
+            continue;
+        }
+        if let Err(e) = server.ota.status.notify_raw(conn, &b, false).await {
+            log::warn!("update STATUS notify failed: {e:?}");
+        }
+    }
+    OTA_NOTIFY.signal(());
 }
 
 /// Sends one frame as one notification, only on an authenticated, subscribed link and when it
@@ -1465,6 +1834,32 @@ mod tests {
         (34, "00001534-1212-efde-1523-785feabcd123"),
     ];
 
+    /// The update service after NUS (and DFU): its first handle is `at`.
+    #[cfg(feature = "ble-ota")]
+    fn ota_rows(at: u16) -> Vec<(u16, String)> {
+        const ID: &str = "6d2b-4c51-8f0e-3a9b7c5d2e10";
+        [
+            format!("2800 e1f40001-{ID}"),
+            format!("2803 02 {} e1f40002-{ID}", at + 2),
+            format!("e1f40002-{ID}"),
+            format!("2803 08 {} e1f40003-{ID}", at + 4),
+            format!("e1f40003-{ID}"),
+            format!("2803 04 {} e1f40004-{ID}", at + 6),
+            format!("e1f40004-{ID}"),
+            format!("2803 12 {} e1f40005-{ID}", at + 8),
+            format!("e1f40005-{ID}"),
+            "2902".into(),
+        ]
+        .into_iter()
+        .zip(at..)
+        .map(|(t, h)| (h, t))
+        .collect()
+    }
+
+    /// Where the update service starts: right after NUS, or after DFU when that is built in.
+    #[cfg(feature = "ble-ota")]
+    const OTA_AT: u16 = if cfg!(feature = "ble-dfu") { 35 } else { 27 };
+
     fn owned(rows: &[(u16, &str)]) -> Vec<(u16, String)> {
         rows.iter().map(|&(h, t)| (h, t.into())).collect()
     }
@@ -1485,6 +1880,59 @@ mod tests {
         service_changed_is_found(&s);
         #[cfg(feature = "ble-dfu")]
         dfu_revision_reads_0x0001(&s);
+        #[cfg(feature = "ble-ota")]
+        update_service_is_last_and_authenticated(&s);
+    }
+
+    /// Handles 1 to 26 never move: the update service comes after everything a phone has
+    /// cached, at 27 to 36 on the T-Deck (35 to 44 with DFU), and every one of its values, the
+    /// STATUS CCCD included, needs an authenticated link.
+    #[cfg(feature = "ble-ota")]
+    fn update_service_is_last_and_authenticated(s: &NusServer<'_>) {
+        let all = dump(s);
+        assert_eq!(all[..26], owned(&BASE)[..]);
+        let at = usize::from(OTA_AT) - 1;
+        assert_eq!(all[at..], ota_rows(OTA_AT)[..]);
+        assert_eq!(all.len(), at + 10);
+        let o = &s.ota;
+        assert_eq!(
+            (o.info.handle, o.ctrl.handle, o.data.handle, o.status.handle),
+            (OTA_AT + 2, OTA_AT + 4, OTA_AT + 6, OTA_AT + 8)
+        );
+        assert_eq!(o.status.cccd_handle, Some(OTA_AT + 9));
+        let auth = AuthenticationRequired;
+        assert_eq!(perm(s, OTA_AT + 2), (auth, NotAllowed), "INFO");
+        assert_eq!(perm(s, OTA_AT + 4), (NotAllowed, auth), "CTRL");
+        assert_eq!(perm(s, OTA_AT + 6), (NotAllowed, auth), "DATA");
+        assert_eq!(perm(s, OTA_AT + 8), (auth, NotAllowed), "STATUS");
+        assert_eq!(perm(s, OTA_AT + 9), (auth, auth), "STATUS CCCD");
+        for h in [OTA_AT, OTA_AT + 1, OTA_AT + 3, OTA_AT + 5, OTA_AT + 7] {
+            assert_eq!(perm(s, h), (Allowed, NotAllowed), "declaration {h}");
+        }
+        // Nothing to read before the port sets it.
+        assert_eq!(read_long(s, o.info.handle), [0; INFO_LEN]);
+        assert_eq!(read(s, o.status.handle), [0; STATUS_LEN]);
+    }
+
+    #[cfg(feature = "ble-ota")]
+    fn read_long(s: &NusServer<'_>, h: u16) -> Vec<u8> {
+        let mut buf = [0u8; 128];
+        let n = s.table().read(h, 0, &mut buf).expect("readable attribute");
+        buf[..n].to_vec()
+    }
+
+    /// While connected the device advertises, but never connectably: no second central.
+    #[cfg(feature = "ble-ota")]
+    #[test]
+    fn the_connected_advertisement_is_not_connectable() {
+        let (adv, adv_len, scan, scan_len) = adv_payloads(NAME.as_bytes()).expect("fits");
+        let a = connected_advertisement(&adv[..adv_len], &scan[..scan_len]);
+        assert!(matches!(
+            a,
+            Advertisement::NonconnectableScannableUndirected { adv_data, scan_data }
+                if adv_data == &adv[..adv_len] && scan_data == &scan[..scan_len]
+        ));
+        assert_eq!(CONNECTED_ADV_INTERVAL, Duration::from_secs(1));
     }
 
     fn matches_zephcore(s: &NusServer<'_>) {
@@ -1492,6 +1940,8 @@ mod tests {
         let expected = [owned(&BASE), owned(&DFU)].concat();
         #[cfg(not(feature = "ble-dfu"))]
         let expected = owned(&BASE);
+        #[cfg(feature = "ble-ota")]
+        let expected = [expected, ota_rows(OTA_AT)].concat();
         assert_eq!(dump(s), expected);
         assert_eq!(s.table().len(), gatt::ATTRIBUTE_TABLE_SIZE);
         assert_eq!(s.nus.tx.handle, 23);

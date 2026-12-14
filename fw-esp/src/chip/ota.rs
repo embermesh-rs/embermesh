@@ -847,6 +847,13 @@ mod hw {
         }
     }
 
+    /// The board and role packages must name (from [`init`]), for the handheld's Bluetooth
+    /// update service.
+    #[cfg(feature = "handheld-ota")]
+    pub fn target() -> Option<(&'static str, &'static str)> {
+        TARGET.lock(Cell::get)
+    }
+
     /// Records the board and role packages must name, and logs the key policy. Call once at
     /// boot.
     pub fn init(spec: &BoardSpec, kind: RoleKind) {

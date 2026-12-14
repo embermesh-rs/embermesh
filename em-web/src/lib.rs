@@ -106,6 +106,16 @@ export interface OtaInfo {
   bodyLen: number;
 }
 
+export interface OtaInspect {
+  board: string;
+  role: string;
+  version: string;
+  bodyOffset: 160;
+  bodyLen: number;
+  sha256: string;
+  unsigned: boolean;
+}
+
 export interface BootInfo {
   version: string;
   model: string;
@@ -369,6 +379,26 @@ pub fn verify_ota(
     set(&o, "version", c.version);
     set(&o, "bodyOffset", ota_image_header_len());
     set(&o, "bodyLen", c.body_len);
+    Ok(o.into())
+}
+
+/// Checks an ESP32-S3 OTA package for `board` and `role` (the xtask role name) without its
+/// signature, which the device checks itself: for a page that sends a local file to a device.
+#[wasm_bindgen(js_name = inspectOta, unchecked_return_type = "OtaInspect")]
+pub fn inspect_ota(
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] pkg: &[u8],
+    board: &str,
+    role: &str,
+) -> Out<JsValue> {
+    let i = rules::inspect_ota(pkg, board, role)?;
+    let o = obj();
+    set(&o, "board", i.checked.board);
+    set(&o, "role", i.checked.role);
+    set(&o, "version", i.checked.version);
+    set(&o, "bodyOffset", ota_image_header_len());
+    set(&o, "bodyLen", i.checked.body_len);
+    set(&o, "sha256", i.sha256);
+    set(&o, "unsigned", i.unsigned);
     Ok(o.into())
 }
 

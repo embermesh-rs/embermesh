@@ -92,6 +92,12 @@ jobs:
       # tests only run with the feature.
       - name: cargo test (crypto-v2)
         run: cargo test --locked -p embermesh -p em-host --features embermesh/crypto-v2,em-host/crypto-v2
+      # The T-Deck's Bluetooth update: the companion's PIN rule and em-app's update service (the
+      # GATT table, the codec and its golden vectors) only build with their features.
+      - name: cargo test (handheld-pin)
+        run: cargo test --locked -p embermesh --features handheld-pin
+      - name: cargo test (ble-ota)
+        run: cargo test --locked -p em-app --features ble,ble-ota
       # The xtask unit tests ran above (it is a workspace member); this checks the image table loads.
       - name: cargo xtask list
         run: cargo --locked xtask list

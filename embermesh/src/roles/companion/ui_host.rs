@@ -2251,6 +2251,9 @@ mod tests {
         let mut f = vec![CMD_SET_DEVICE_PIN];
         f.extend_from_slice(&654_321u32.to_le_bytes());
         m.cmd(&f);
+        // The handheld refuses the app command: only its screen sets the PIN.
+        #[cfg(feature = "handheld-pin")]
+        m.pset(P::BlePin, UiPrefVal::Pin(654_321));
         assert!(
             n.step().save.contains(SaveMask::PREFS),
             "saved at the next step"

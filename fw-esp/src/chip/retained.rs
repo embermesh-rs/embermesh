@@ -1,6 +1,6 @@
 //! The retained wall clock and boot marker in RTC fast memory.
 //!
-//! Nine words: three of clock (`em_app::clock::encode`: magic, time, check word), one of boot
+//! Nine words (ten on the handheld, whose tenth keeps its Bluetooth update lock): three of clock (`em_app::clock::encode`: magic, time, check word), one of boot
 //! marker (magic, check byte, marker byte), one OTA-mode request (magic, check byte, 1), which
 //! the next boot takes and clears, and four of the OTA hotspot's key seed (three random words and
 //! a check word), which the next boot takes and clears as well. The block is a `#[ram(unstable(rtc_fast, persistent))]`
@@ -18,7 +18,16 @@
 
 /// Words of the block: three of clock (`em_app::clock::encode`), one of boot marker, one of OTA
 /// request, four of OTA key seed.
+#[cfg(not(feature = "handheld-ota"))]
 pub(crate) const WORDS: usize = 9;
+/// Words of the block: three of clock (`em_app::clock::encode`), one of boot marker, one of OTA
+/// request, four of OTA key seed, and the handheld's Bluetooth update gate.
+#[cfg(feature = "handheld-ota")]
+pub(crate) const WORDS: usize = 10;
+/// Index of the handheld's Bluetooth update gate word (`BleGate::to_word`: its own magic and
+/// check byte; anything else, such as power-on zero, is a clean gate).
+#[cfg(feature = "handheld-ota")]
+pub(crate) const BLE_GATE_WORD: usize = 9;
 /// Index of the boot-marker word.
 pub(crate) const MARK_WORD: usize = 3;
 /// Index of the OTA-mode request word.
@@ -126,7 +135,7 @@ mod hw {
     fn word(i: usize, new: Option<u32>) -> u32 {
         assert!(i < WORDS, "retained word index out of range");
         let base = (&raw mut RETAINED).cast::<u32>();
-        // SAFETY: `base` points at the 36-byte, 4-byte aligned static `RETAINED` in RTC fast
+        // SAFETY: `base` points at the `4 * WORDS`-byte, 4-byte aligned static `RETAINED` in RTC fast
         // memory (data bus address, word access), which is only ever accessed through this
         // function's volatile reads and writes (no references to it exist), and `i < WORDS`
         // (asserted above). Only core 0 runs this firmware; an interrupt or a scheduler switch
@@ -223,6 +232,18 @@ mod hw {
         if is_storable(est, crate::BUILD_EPOCH) {
             access(Some(encode(est)));
         }
+    }
+
+    /// The handheld's Bluetooth update gate word, as stored (decoded by `BleGate::from_word`).
+    #[cfg(feature = "handheld-ota")]
+    pub fn load_ble_gate_word() -> u32 {
+        word(super::BLE_GATE_WORD, None)
+    }
+
+    /// Stores the handheld's Bluetooth update gate word.
+    #[cfg(feature = "handheld-ota")]
+    pub fn store_ble_gate_word(w: u32) {
+        word(super::BLE_GATE_WORD, Some(w));
     }
 
     /// The raw words of the retained block, for `em_app::clock::restore` at boot.

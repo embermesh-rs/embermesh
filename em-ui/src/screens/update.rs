@@ -24,9 +24,9 @@ use crate::screens::fwsheet::{self, AskKind, mmss};
 use crate::text::{self, Face};
 use crate::theme::{self, BG, CONTACTS, CONTENT, DIM, ERROR, FOCUS, INFO, SURFACE, TEXT, TEXT2};
 use crate::update::{
-    FailReason, Password, PwdChange, SHA_HEX_LEN, SSID_MAX, Secret, ShaChange, Trust, URL_MAX,
-    URL_MAX_WITH_SHA, UpdateCmd, UpdateErr, UpdateSettings, UpdateState, UpdateView, VersionCmp,
-    Via, WifiErr, WifiView,
+    BleUpload, FailReason, Password, PwdChange, SHA_HEX_LEN, SSID_MAX, Secret, ShaChange, Trust,
+    URL_MAX, URL_MAX_WITH_SHA, UpdateCmd, UpdateErr, UpdateSettings, UpdateState, UpdateView,
+    VersionCmp, Via, WifiErr, WifiView,
 };
 use crate::widgets::{self, rect};
 
@@ -46,7 +46,7 @@ const BAR_H: u16 = 32;
 /// Text width of wrapped rows.
 const WRAP_W: u32 = 300;
 /// Longest row text.
-const ROW_TEXT: usize = 120;
+const ROW_TEXT: usize = 128;
 
 /// What an action row does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +75,7 @@ pub enum Act {
     ShowQr,
     /// Start or stop the hotspot.
     Hotspot,
-    /// Open or close the Bluetooth upload window.
+    /// The Bluetooth upload row: unlock, or go and set the PIN.
     Ble,
     /// Open the settings form.
     Settings,
@@ -241,6 +241,8 @@ pub enum Out {
     Qr,
     /// Show this refusal.
     Reject(&'static str),
+    /// Open Settings, Bluetooth, with the PIN row focused.
+    BlePin,
 }
 
 /// What the form holds.
@@ -628,15 +630,15 @@ fn trust_word(t: Trust) -> &'static str {
 
 fn wifi_text(w: &WifiView) -> HString<ROW_TEXT> {
     match w {
-        WifiView::Off => fmt!(120, "off"),
-        WifiView::Joining => fmt!(120, "joining..."),
-        WifiView::Station { ip } => fmt!(120, "{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]),
-        WifiView::Hotspot { .. } => fmt!(120, "hotspot"),
-        WifiView::Error(WifiErr::NoSsid) => fmt!(120, "no name set"),
-        WifiView::Error(WifiErr::NotFound) => fmt!(120, "network not found"),
-        WifiView::Error(WifiErr::Auth) => fmt!(120, "password refused"),
-        WifiView::Error(WifiErr::Failed) => fmt!(120, "could not join"),
-        WifiView::Error(WifiErr::Unavailable) => fmt!(120, "not available yet"),
+        WifiView::Off => fmt!(128, "off"),
+        WifiView::Joining => fmt!(128, "joining..."),
+        WifiView::Station { ip } => fmt!(128, "{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]),
+        WifiView::Hotspot { .. } => fmt!(128, "hotspot"),
+        WifiView::Error(WifiErr::NoSsid) => fmt!(128, "no name set"),
+        WifiView::Error(WifiErr::NotFound) => fmt!(128, "network not found"),
+        WifiView::Error(WifiErr::Auth) => fmt!(128, "password refused"),
+        WifiView::Error(WifiErr::Failed) => fmt!(128, "could not join"),
+        WifiView::Error(WifiErr::Unavailable) => fmt!(128, "not available yet"),
     }
 }
 
@@ -670,19 +672,19 @@ pub fn status_rows(v: &UpdateView, st: &State, now: u32, at_ms: u32) -> Vec<Row>
     let run = clean_v(&v.running);
     r.push(Row::Info {
         label: "Running",
-        text: fmt!(120, "{run}  {}", trust_word(v.running_trust)),
+        text: fmt!(128, "{run}  {}", trust_word(v.running_trust)),
         warn: v.running_trust != Trust::Signed,
     });
     if v.confirmed {
         r.push(Row::Info {
             label: "Slot",
-            text: fmt!(120, "current, confirmed"),
+            text: fmt!(128, "current, confirmed"),
             warn: false,
         });
     } else {
         let w = match left(v.confirm_left_s) {
-            Some(s) => fmt!(120, "Wait {}: new firmware is still being tested.", mmss(s)),
-            None => fmt!(120, "Wait: new firmware is still being tested."),
+            Some(s) => fmt!(128, "Wait {}: new firmware is still being tested.", mmss(s)),
+            None => fmt!(128, "Wait: new firmware is still being tested."),
         };
         r.push(Row::Text {
             text: w,
@@ -729,20 +731,27 @@ pub fn status_rows(v: &UpdateView, st: &State, now: u32, at_ms: u32) -> Vec<Row>
             if let WifiView::Hotspot { ssid, key } = &v.wifi {
                 r.push(Row::Info {
                     label: "SSID",
-                    text: fmt!(120, "{ssid}"),
+                    text: fmt!(128, "{ssid}"),
                     warn: false,
                 });
                 r.push(Row::Info {
                     label: "Key",
-                    text: fmt!(120, "{}", key.as_str()),
+                    text: fmt!(128, "{}", key.as_str()),
                     warn: false,
                 });
             }
             let mut ble = act(Act::Ble, "Bluetooth upload", true);
             if let Row::Action { status, .. } = &mut ble {
-                *status = left_text(left(v.ble_left_s));
+                *status = fmt!(32, "{}", v.ble_upload.status());
             }
             r.push(ble);
+            if let Some(hint) = v.ble_upload.hint() {
+                let tone = match v.ble_upload {
+                    BleUpload::Off => Tone::Quiet,
+                    _ => Tone::Warn,
+                };
+                r.push(say(hint, tone));
+            }
             r.push(act(Act::Settings, "Settings...", true));
         }
         UpdateState::Checking => {
@@ -763,21 +772,21 @@ pub fn status_rows(v: &UpdateView, st: &State, now: u32, at_ms: u32) -> Vec<Row>
             match cmp {
                 VersionCmp::Newer => {
                     r.push(Row::Text {
-                        text: fmt!(120, "Update available: {ver} {}{sz}", short_trust(*trust)),
+                        text: fmt!(128, "Update available: {ver} {}{sz}", short_trust(*trust)),
                         tone: Tone::Plain,
                     });
                     r.push(act(Act::Install, "Install", ready));
                 }
                 VersionCmp::Same => {
                     r.push(Row::Text {
-                        text: fmt!(120, "{ver} is the latest"),
+                        text: fmt!(128, "{ver} is the latest"),
                         tone: Tone::Plain,
                     });
                     r.push(act(Act::InstallAnyway, "Install anyway...", ready));
                 }
                 VersionCmp::Older => {
                     r.push(Row::Text {
-                        text: fmt!(120, "{ver} is OLDER than running"),
+                        text: fmt!(128, "{ver} is OLDER than running"),
                         tone: Tone::Warn,
                     });
                     r.push(act(Act::InstallAnyway, "Install anyway...", ready));
@@ -798,9 +807,9 @@ pub fn status_rows(v: &UpdateView, st: &State, now: u32, at_ms: u32) -> Vec<Row>
         } => {
             let label: HString<48> = fwsheet::clean(&source.label);
             let head = match source.via {
-                Via::Url => fmt!(120, "Downloading from {label}"),
-                Via::Web => fmt!(120, "Receiving upload from {label}"),
-                Via::Ble => fmt!(120, "Receiving over Bluetooth from {label}"),
+                Via::Url => fmt!(128, "Downloading from {label}"),
+                Via::Web => fmt!(128, "Receiving upload from {label}"),
+                Via::Ble => fmt!(128, "Receiving over Bluetooth from {label}"),
             };
             r.push(Row::Text {
                 text: head,
@@ -820,12 +829,12 @@ pub fn status_rows(v: &UpdateView, st: &State, now: u32, at_ms: u32) -> Vec<Row>
             r.push(Row::Bar { pct, caption });
             if *resuming {
                 r.push(Row::Text {
-                    text: fmt!(120, "Connection lost. Resuming ({})...", resumes + 1),
+                    text: fmt!(128, "Connection lost. Resuming ({})...", resumes + 1),
                     tone: Tone::Warn,
                 });
             } else if *resumes > 0 {
                 r.push(Row::Text {
-                    text: fmt!(120, "Resumed {}x", resumes),
+                    text: fmt!(128, "Resumed {}x", resumes),
                     tone: Tone::Quiet,
                 });
             }
@@ -839,7 +848,7 @@ pub fn status_rows(v: &UpdateView, st: &State, now: u32, at_ms: u32) -> Vec<Row>
         UpdateState::Activated { version } => {
             let ver = clean_v(version);
             r.push(Row::Text {
-                text: fmt!(120, "Ready: {ver} boots at next restart"),
+                text: fmt!(128, "Ready: {ver} boots at next restart"),
                 tone: Tone::Plain,
             });
             r.push(act(Act::Restart, "Restart", true));
@@ -1007,7 +1016,14 @@ impl State {
                 v.wifi,
                 WifiView::Hotspot { .. }
             ))),
-            Act::Ble => Out::Cmd(UpdateCmd::BleWindow(v.ble_left_s.is_none())),
+            Act::Ble => match v.ble_upload {
+                BleUpload::Locked => Out::Cmd(UpdateCmd::BleUnlock),
+                BleUpload::PinDefault | BleUpload::PinRestart => Out::BlePin,
+                BleUpload::Off => Out::Reject("Turn Bluetooth on in the shade."),
+                BleUpload::NotTrustedHint => Out::Reject("Pair the device again with the new PIN."),
+                BleUpload::Busy => Out::Reject(FailReason::Busy.text()),
+                BleUpload::Ready => Out::Stay,
+            },
             Act::Settings => {
                 self.form = Some(Form::new(&v.settings));
                 Out::Stay

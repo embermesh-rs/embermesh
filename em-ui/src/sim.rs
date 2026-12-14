@@ -1125,7 +1125,12 @@ impl UiNode for FakeNode {
                 });
             }
             UpdateCmd::Hotspot(_) => return Err(UpdateErr::Unavailable),
-            UpdateCmd::BleWindow(on) => v.ble_left_s = on.then_some(300),
+            UpdateCmd::BleUnlock => {
+                if v.ble_upload != BleUpload::Locked {
+                    return Err(UpdateErr::NotNow);
+                }
+                v.ble_upload = BleUpload::Ready;
+            }
             UpdateCmd::SaveSettings { ssid, pwd, url, .. } => {
                 v.settings.ssid = ssid.clone();
                 v.settings.url = url.clone();

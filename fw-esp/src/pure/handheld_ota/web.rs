@@ -405,7 +405,13 @@ pub const fn upload_failure(r: Reason) -> (u16, &'static str) {
         | Reason::Tls
         | Reason::Stalled
         | Reason::ResumeRefused
-        | Reason::Changed => (400, "The upload did not complete"),
+        | Reason::Changed
+        | Reason::Protocol
+        | Reason::LinkLost => (400, "The upload did not complete"),
+        // The Bluetooth gate's reasons never answer a web upload.
+        Reason::PinDefault | Reason::PinRestart | Reason::NotBonded | Reason::NotTrusted => {
+            (409, "Another update is in progress, or uploads are locked")
+        }
         Reason::Timeout | Reason::Declined => (409, "The update was discarded"),
         Reason::NotPackage | Reason::Board | Reason::Role | Reason::Signature | Reason::Header => {
             (400, "Not a valid package for this device")

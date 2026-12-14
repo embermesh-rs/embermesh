@@ -123,6 +123,19 @@ pub enum Reason {
     ResumeRefused,
     /// The file on the server changed during the download.
     Changed,
+    /// Bluetooth: the PIN is the default one (live or saved).
+    PinDefault,
+    /// Bluetooth: a new PIN is saved, but the stack still runs with the default one until a
+    /// restart.
+    PinRestart,
+    /// Bluetooth: the bond store holds no bond for the peer.
+    NotBonded,
+    /// Bluetooth: the peer's bond was made while the PIN was the default (pair again).
+    NotTrusted,
+    /// Bluetooth: the peer broke the upload protocol (offsets, lengths, credit).
+    Protocol,
+    /// Bluetooth: the link to the peer was lost mid-upload.
+    LinkLost,
 }
 
 impl Reason {
@@ -152,6 +165,12 @@ impl Reason {
             Self::Stalled => "stalled",
             Self::ResumeRefused => "resume_refused",
             Self::Changed => "changed",
+            Self::PinDefault => "pin_default",
+            Self::PinRestart => "pin_restart",
+            Self::NotBonded => "not_bonded",
+            Self::NotTrusted => "not_trusted",
+            Self::Protocol => "protocol",
+            Self::LinkLost => "link_lost",
         }
     }
 }
@@ -580,6 +599,12 @@ mod tests {
             Reason::Stalled,
             Reason::ResumeRefused,
             Reason::Changed,
+            Reason::PinDefault,
+            Reason::PinRestart,
+            Reason::NotBonded,
+            Reason::NotTrusted,
+            Reason::Protocol,
+            Reason::LinkLost,
         ];
         let set: BTreeSet<_> = reasons.iter().map(|r| r.as_str()).collect();
         assert_eq!(set.len(), reasons.len());

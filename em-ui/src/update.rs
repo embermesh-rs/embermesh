@@ -38,6 +38,8 @@ pub const WEB_URL_MAX: usize = 96;
 pub const HOTSPOT_KEY_MAX: usize = 32;
 /// Hex characters of a SHA-256.
 pub const SHA_HEX_LEN: usize = 64;
+/// Longest failure sentence ([`FailReason::text_with`]).
+pub const FAIL_TEXT_MAX: usize = 128;
 
 /// A version as the image header states it. Untrusted text; empty when unknown.
 pub type Version = String<VERSION_MAX>;
@@ -170,6 +172,14 @@ pub enum FailReason {
     ShaMismatch,
     /// Bluetooth updates are refused while the PIN is the default one.
     BlePinDefault,
+    /// Bluetooth updates are locked after failed or discarded updates.
+    BleLocked,
+    /// The sender's bond was made while the PIN was the default one.
+    BleNotTrusted,
+    /// A new PIN is saved but needs a restart.
+    BlePinRestart,
+    /// The Bluetooth link went away, or the sender broke off, mid-upload.
+    BleLinkLost,
 }
 
 impl FailReason {
@@ -195,11 +205,20 @@ impl FailReason {
             }
             FailReason::ShaMismatch => "The file is not the one the saved SHA-256 names.",
             FailReason::BlePinDefault => "Change the Bluetooth PIN first. It is still the default.",
+            FailReason::BleLocked => {
+                "Bluetooth updates are locked after failed or discarded updates. Select \
+                 Bluetooth upload on this screen to allow them again."
+            }
+            FailReason::BleNotTrusted => {
+                "This device was paired while the PIN was 123456. Pair it again."
+            }
+            FailReason::BlePinRestart => "Restart the T-Deck to use the new PIN.",
+            FailReason::BleLinkLost => "The Bluetooth upload broke off. Nothing was installed.",
         }
     }
 
     /// [`FailReason::text`] with the HTTP status filled in: "Server answered 404. Check the URL."
-    pub fn text_with(self, http_status: Option<u16>) -> String<80> {
+    pub fn text_with(self, http_status: Option<u16>) -> String<FAIL_TEXT_MAX> {
         let mut s = String::new();
         match (self, http_status) {
             (FailReason::Http, Some(code)) => {
@@ -234,6 +253,10 @@ impl FailReason {
             FailReason::NoExpectedSha => "No SHA-256 saved",
             FailReason::ShaMismatch => "SHA-256 differs",
             FailReason::BlePinDefault => "Bluetooth PIN is default",
+            FailReason::BleLocked => "Bluetooth uploads locked",
+            FailReason::BleNotTrusted => "Pair again for updates",
+            FailReason::BlePinRestart => "Restart for the new PIN",
+            FailReason::BleLinkLost => "Bluetooth upload broke off",
         }
     }
 
@@ -448,6 +471,59 @@ pub enum UpdateState {
     },
 }
 
+/// Whether Bluetooth uploads are taken now. There is no window to open: they are taken
+/// whenever Bluetooth is on, the PIN is the user's own and the sender's bond is trusted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BleUpload {
+    /// Bluetooth is off.
+    #[default]
+    Off,
+    /// The PIN is the default 123456: set one (Settings, Bluetooth, PIN).
+    PinDefault,
+    /// A new PIN is saved; Bluetooth still runs with the old one until a restart.
+    PinRestart,
+    /// Paired devices exist, but none was paired under a PIN of the user's own: pair again.
+    NotTrustedHint,
+    /// Locked after failed or discarded updates; selecting the row allows them again.
+    Locked,
+    /// Another update runs or waits.
+    Busy,
+    /// Taken from a trusted paired device.
+    Ready,
+}
+
+impl BleUpload {
+    /// The row's status word.
+    pub const fn status(self) -> &'static str {
+        match self {
+            BleUpload::Off => "off",
+            BleUpload::PinDefault => "set a PIN",
+            BleUpload::PinRestart => "restart needed",
+            BleUpload::NotTrustedHint => "pair again",
+            BleUpload::Locked => "locked",
+            BleUpload::Busy => "busy",
+            BleUpload::Ready => "ready",
+        }
+    }
+
+    /// The hint shown under the row, if any.
+    pub const fn hint(self) -> Option<&'static str> {
+        match self {
+            BleUpload::Off => Some("Turn Bluetooth on in the shade."),
+            BleUpload::PinDefault => Some(
+                "Bluetooth updates need a PIN of your own. Select to open Settings, Bluetooth, PIN.",
+            ),
+            BleUpload::PinRestart => Some(FailReason::BlePinRestart.text()),
+            BleUpload::NotTrustedHint => Some(
+                "Devices paired while the PIN was 123456 must pair again: forget the T-Deck on \
+                 them, then pair with the new PIN.",
+            ),
+            BleUpload::Locked => Some(FailReason::BleLocked.text()),
+            BleUpload::Busy | BleUpload::Ready => None,
+        }
+    }
+}
+
 /// Everything the update screens show, as of one moment.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct UpdateView {
@@ -468,8 +544,8 @@ pub struct UpdateView {
     pub web: Option<WebWindow>,
     /// Why the web-upload window last closed by itself, until it is opened again.
     pub web_closed: Option<WebClosed>,
-    /// Seconds left of the Bluetooth upload window, while open.
-    pub ble_left_s: Option<u32>,
+    /// Whether Bluetooth uploads are taken now, and if not, why.
+    pub ble_upload: BleUpload,
     /// The saved settings.
     pub settings: UpdateSettings,
     /// Where the flow is.
@@ -494,7 +570,7 @@ impl UpdateView {
             wifi: WifiView::Off,
             web: None,
             web_closed: None,
-            ble_left_s: None,
+            ble_upload: BleUpload::Off,
             settings: UpdateSettings::default(),
             state: UpdateState::Idle,
         }
@@ -683,8 +759,9 @@ pub enum UpdateCmd {
     /// Start or stop the hotspot. Not available yet: the node answers
     /// [`UpdateErr::Unavailable`].
     Hotspot(bool),
-    /// Open or close the Bluetooth upload window.
-    BleWindow(bool),
+    /// Allow Bluetooth uploads again after they locked (taken only while
+    /// [`BleUpload::Locked`]).
+    BleUnlock,
     /// Save the update settings (the only way to change them: never the companion link).
     SaveSettings {
         /// Wi-Fi name.

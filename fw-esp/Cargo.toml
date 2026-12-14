@@ -409,10 +409,14 @@ tdeck-ui = [
 # The station needs the DHCP client, and the update URL's fetcher (`handheld::fetch`) DNS and
 # TLS: the observer's MbedTLS profile (`tls-min`, through `net::tls`), with no certificate check
 # and no hardware accelerator hooks. `heapless/zeroize` wipes the hotspot key the manager
-# reports.
+# reports. The Bluetooth upload (`handheld::ble_ota`): em-app's update service after NUS
+# (`em-app/ble-ota`) and the handheld's PIN rule (`embermesh/handheld-pin`: the app never sets
+# or reads the PIN, which the update trusts).
 handheld-ota = [
     "tdeck-ui",
     "ota",
+    "em-app/ble-ota",
+    "embermesh/handheld-pin",
     "esp-radio/coex",
     "dep:esp-radio-rtos-driver",
     "embassy-net/dhcpv4",

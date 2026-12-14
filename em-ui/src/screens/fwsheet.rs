@@ -31,7 +31,9 @@ use crate::paint::Paint;
 use crate::qr::{self, QrBits};
 use crate::text::{self, Face};
 use crate::theme::{self, BG, CONTACTS, DIM, ERROR, FOCUS, INFO, SURFACE, TEXT, TEXT2};
-use crate::update::{Decision, PendingImage, Secret, Trust, Version, Via, WEB_URL_MAX, WebWindow};
+use crate::update::{
+    Decision, PendingImage, Secret, Trust, UpdateSource, Version, Via, WEB_URL_MAX, WebWindow,
+};
 use crate::widgets::{self, rect};
 
 /// Input is ignored for this long after a decision sheet appears.
@@ -50,6 +52,22 @@ const ASK_W: i32 = 296;
 /// Width of the decision sheets.
 const SHEET_W: i32 = 312;
 const ASK_LH: i32 = 15;
+
+/// The "From" row's text: the way the image came ("URL", "Web", "Bluetooth") and the other
+/// end, cleaned and cut ([`clean`]).
+pub fn source_text(src: &UpdateSource) -> HString<64> {
+    let label: HString<48> = clean(&src.label);
+    fmt!(64, "{} {label}", via_word(src.via))
+}
+
+/// The word for the way an image came.
+pub const fn via_word(v: Via) -> &'static str {
+    match v {
+        Via::Url => "URL",
+        Via::Web => "Web",
+        Via::Ble => "Bluetooth",
+    }
+}
 
 /// `s` as untrusted display text: printable ASCII only, quotes softened, cut at `N` bytes.
 pub fn clean<const N: usize>(s: &str) -> HString<N> {
@@ -643,12 +661,7 @@ impl Decide {
                 widgets::label(c, face, vx, y, ROW_H, inner - LABEL_W, &t, col);
             }
             Row::From => {
-                let via = match img.source.via {
-                    Via::Url => "URL",
-                    Via::Web => "Web",
-                    Via::Ble => "BLE",
-                };
-                let t = fmt!(64, "{via} {label}");
+                let t = fmt!(64, "{} {label}", via_word(img.source.via));
                 widgets::label(c, Face::Small, x, y, ROW_H, LABEL_W, name, TEXT2);
                 widgets::label(c, face, vx, y, ROW_H, inner - LABEL_W, &t, col);
             }

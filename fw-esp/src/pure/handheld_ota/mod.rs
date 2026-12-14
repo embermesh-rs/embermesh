@@ -12,6 +12,7 @@
 //! browser's request) and refuses what it does not fully understand: nothing is truncated,
 //! guessed at or echoed back.
 
+pub mod ble;
 pub mod code;
 pub mod config_file;
 pub mod controller;

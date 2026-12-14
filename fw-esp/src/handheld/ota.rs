@@ -1,5 +1,6 @@
 //! The handheld's update controller: the one place every update source feeds (the web page on
-//! the WiFi address and the update URL ([`crate::handheld::fetch`]) now; Bluetooth later), with
+//! the WiFi address, the update URL ([`crate::handheld::fetch`]) and Bluetooth
+//! ([`crate::handheld::ble_ota`])), with
 //! the install rules of
 //! [`crate::pure::handheld_ota::controller`] and the flash work of [`crate::chip::ota`].
 //!
@@ -21,6 +22,11 @@
 //!   Only the UI changes them (with its [`UiCap`]): never the CLI, the companion protocol or the
 //!   web page.
 //!
+//! - Bluetooth uploads pass the Bluetooth gate first ([`begin_ble`]); failed and discarded
+//!   updates lock them until the user allows them again on the device ([`ble_unlock`]). The
+//!   lock is kept in a retained RTC word, so a software reset does not clear it
+//!   ([`restore_ble_gate`]).
+//!
 //! Neither the URL, the password nor the code is ever logged.
 
 use core::cell::RefCell;
@@ -39,8 +45,8 @@ use crate::handheld::wifi::{self, Hold, HoldGuard, WifiNow, WifiWant};
 use crate::pure::handheld_ota::code::{self, CODE_BYTES, CODE_LEN};
 use crate::pure::handheld_ota::config_file::{self, FILE_MAX};
 use crate::pure::handheld_ota::controller::{
-    DecideError, Decided, Decision, KeyFacts, Machine, PackageInfo, Slot, Source, State,
-    VERSION_MAX,
+    BleFacts, BleGate, DecideError, Decided, Decision, KeyFacts, Machine, PackageInfo, Slot,
+    Source, State, VERSION_MAX,
 };
 use crate::pure::handheld_ota::json::Reason;
 use crate::pure::handheld_ota::pacing::FlashPacer;
@@ -86,9 +92,38 @@ impl Slot for HwSlot {
 }
 
 /// Runs `f` on the machine. The flash work a decision or a timeout needs runs inside, so no
-/// other caller sees a half-done change.
-fn with<R>(f: impl FnOnce(&mut Machine<Verified>) -> R) -> R {
-    CTL.lock(|m| f(&mut m.borrow_mut()))
+/// other caller sees a half-done change. A change of the Bluetooth gate goes to its retained
+/// word before the lock is released.
+pub(crate) fn with<R>(f: impl FnOnce(&mut Machine<Verified>) -> R) -> R {
+    CTL.lock(|m| {
+        let mut m = m.borrow_mut();
+        let r = f(&mut m);
+        let word = m.ble_gate().to_word();
+        if crate::chip::retained::load_ble_gate_word() != word {
+            crate::chip::retained::store_ble_gate_word(word);
+        }
+        r
+    })
+}
+
+/// Takes the Bluetooth gate from its retained word at boot: failures and the lock survive a
+/// software reset; a power-on (or a word that does not decode) is a clean gate.
+pub fn restore_ble_gate() {
+    let g = BleGate::from_word(crate::chip::retained::load_ble_gate_word());
+    if g.is_locked() || g.failures > 0 {
+        info!(
+            "ota: Bluetooth uploads {} ({} failure(s) kept)",
+            if g.is_locked() { "locked" } else { "open" },
+            g.failures
+        );
+    }
+    with(|m| m.restore_ble_gate(g));
+}
+
+/// Allows Bluetooth uploads again after failed or discarded updates (the UI only).
+pub fn ble_unlock(_cap: &UiCap) {
+    with(Machine::ble_unlock);
+    info!("ota: Bluetooth uploads allowed again on the device");
 }
 
 /// Discards an undecided image whose time to decide ran out.
@@ -111,10 +146,10 @@ pub fn left_s() -> Option<u32> {
     with(|m| m.state().left_s(now))
 }
 
-/// Records whether the Bluetooth PIN is the default one (the mesh loop, after every step):
-/// Bluetooth updates are refused while it is.
+/// Records whether the saved Bluetooth PIN is the default one (the mesh loop, after every
+/// step): Bluetooth updates are refused while it is, and while the stack still runs with it.
 pub fn note_ble_pin_default(default: bool) {
-    with(|m| m.set_ble_pin_default(default));
+    crate::handheld::ble_ota::note_saved_pin_default(default);
 }
 
 /// What the WiFi is doing.
@@ -244,11 +279,44 @@ pub struct UrlFacts {
 ///
 /// The reason.
 pub fn begin(src: Source, raw: &[u8; HEADER_LEN], content_len: u32) -> Result<Upload, Reason> {
+    begin_with(src, raw, content_len, None)
+}
+
+/// [`begin`] for Bluetooth, from the peer labelled `peer` (display only), with the gate's facts
+/// as they are now. The gate is checked first, before the header: a refused peer learns nothing
+/// of what the device would make of its package.
+///
+/// # Errors
+///
+/// The gate's reason, then [`begin`]'s.
+pub(crate) fn begin_ble(
+    peer: [u8; 2],
+    facts: BleFacts,
+    raw: &[u8; HEADER_LEN],
+    content_len: u32,
+) -> Result<Upload, Reason> {
+    if let Some(r) = with(|m| m.ble_refusal(Some(facts))) {
+        return Err(r);
+    }
+    begin_with(Source::Ble { peer }, raw, content_len, Some(facts))
+}
+
+/// Whether an update could be taken now (reads `otadata`; see [`possible`]).
+pub(crate) fn possible_now() -> Result<(), Reason> {
+    possible()
+}
+
+fn begin_with(
+    src: Source,
+    raw: &[u8; HEADER_LEN],
+    content_len: u32,
+    ble: Option<BleFacts>,
+) -> Result<Upload, Reason> {
     let (h, trust) = classify(raw, content_len)?;
     let info = info_of(&h, trust);
     // Read before the lock: it reads `otadata`.
     let possible = possible();
-    let id = with(|m| m.begin(src, info, possible))?;
+    let id = with(|m| m.begin(src, info, possible, ble))?;
     let session = match open_session(h.image_len) {
         Ok(s) => s,
         Err(e) => {
@@ -265,6 +333,7 @@ pub fn begin(src: Source, raw: &[u8; HEADER_LEN], content_len: u32) -> Result<Up
     );
     Ok(Upload {
         id,
+        image_len: h.image_len,
         session: Some(session),
         sha: h.image_sha256,
         pacer: FlashPacer::new(),
@@ -304,6 +373,8 @@ fn open_session(image_len: u32) -> Result<OtaSession, OtaError> {
 /// [`Upload::abort`] named another) and makes the slot's first sector unbootable.
 pub struct Upload {
     id: u32,
+    /// The image length from the header.
+    image_len: u32,
     /// Always `Some` until `finish` or the drop.
     session: Option<OtaSession>,
     sha: [u8; 32],
@@ -324,6 +395,16 @@ impl core::fmt::Debug for Upload {
 }
 
 impl Upload {
+    /// The session's id.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// The image length from the header.
+    pub fn image_len(&self) -> u32 {
+        self.image_len
+    }
+
     /// Image bytes taken so far.
     pub fn received(&self) -> u32 {
         self.session.as_ref().map_or(0, OtaSession::received)
@@ -501,6 +582,7 @@ pub fn decide(_cap: &UiCap, d: Decision, sha256: &[u8; 32]) -> Result<Decided, D
     match r {
         Ok(Decided::Restart) => {
             warn!("ota: update installed; restarting");
+            crate::handheld::ble_ota::note_restarting();
             crate::net::ota_http::OTA.request_reboot();
         }
         Ok(Decided::Installed) => warn!("ota: update installed; it boots at the next restart"),
