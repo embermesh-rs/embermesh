@@ -5583,3 +5583,204 @@ mod crypto_v2 {
         assert!(n.step().save.contains(SaveMask::CRYPTO));
     }
 }
+
+// ---- route hold and flooded ACKs for repeats (ZephCore 1.19.0) --------------------------------
+//
+// The oracle transcripts (`route_hold`, `route_hold_lru`, `repeat_ack` in companion.json) check
+// these rules against ZephCore frame by frame; these tests cover the firmware side of them.
+
+/// The fingerprint of the route to `who` stored on `n`.
+fn route_fp_on(n: &mut Node, who: &[u8; 32]) -> u32 {
+    let mut t = n.role.zc.inner_mut().tables();
+    let c = t.lookup_contact_by_pub_key(who, 32).expect("contact");
+    super::route_hold::route_fingerprint(&c.out_path, c.out_path_len)
+}
+
+/// A pair that has learned direct routes both ways (a flooded DM each way, acked by a path).
+fn routed_pair() -> (Box<Node>, Box<Node>) {
+    let (mut a, mut b) = pair();
+    a.one(&send_txt(&b.pub_key(), TXT_TYPE_PLAIN, T0_RTC, b"x"));
+    run(&mut a, &mut b, 3000);
+    b.one(&send_txt(&a.pub_key(), TXT_TYPE_PLAIN, T0_RTC, b"y"));
+    run(&mut a, &mut b, 3000);
+    a.drain();
+    b.drain();
+    (a, b)
+}
+
+/// `a` sends `b` a direct text that `b` acknowledges; returns its `SENT` frame.
+fn delivered_direct(a: &mut Node, b: &mut Node, ts: u32) -> SentFrame {
+    let s = SentFrame::decode(&a.one(&send_txt(&b.pub_key(), TXT_TYPE_PLAIN, ts, b"direct")))
+        .expect("sent");
+    assert_eq!(s.is_flood, 0);
+    run(a, b, 3000);
+    assert!(
+        a.drain().iter().any(|f| f[0] == PUSH_CODE_SEND_CONFIRMED),
+        "not confirmed"
+    );
+    s
+}
+
+#[test]
+fn an_acked_direct_text_holds_its_route() {
+    let (mut a, mut b) = routed_pair();
+    let bk = b.pub_key();
+    let fp = route_fp_on(&mut a, &bk);
+    // A flooded text proved no route.
+    assert!(!a.role.handler().route_hold.holds(&bk, fp));
+    delivered_direct(&mut a, &mut b, T0_RTC + 1);
+    assert!(a.role.handler().route_hold.holds(&bk, fp));
+    // Not for another route, and not for another contact.
+    assert!(!a.role.handler().route_hold.holds(&bk, fp ^ 1));
+    assert!(!a.role.handler().route_hold.holds(&a.pub_key(), fp));
+}
+
+#[test]
+fn reset_path_lets_a_held_route_go() {
+    let (mut a, mut b) = routed_pair();
+    let bk = b.pub_key();
+    delivered_direct(&mut a, &mut b, T0_RTC + 1);
+    let fp = route_fp_on(&mut a, &bk);
+    assert_eq!(a.one(&key_cmd(CMD_RESET_PATH, &bk)), [RESP_CODE_OK]);
+    assert!(!a.role.handler().route_hold.holds(&bk, fp));
+    // An unknown contact: NOT_FOUND, as before.
+    assert_eq!(
+        a.one(&key_cmd(CMD_RESET_PATH, &[0x99; 32])),
+        [RESP_CODE_ERR, ERR_CODE_NOT_FOUND]
+    );
+}
+
+#[test]
+fn two_unanswered_direct_texts_let_a_held_route_go() {
+    let (mut a, mut b) = routed_pair();
+    let bk = b.pub_key();
+    delivered_direct(&mut a, &mut b, T0_RTC + 1);
+    let fp = route_fp_on(&mut a, &bk);
+    for (k, still_held) in [(2, true), (3, false)] {
+        // The other node never hears it (the frame is dropped), so no ACK comes back.
+        let s = SentFrame::decode(&a.one(&send_txt(&bk, TXT_TYPE_PLAIN, T0_RTC + k, b"lost")))
+            .expect("sent");
+        assert_eq!(s.is_flood, 0);
+        let sent_at = a.t;
+        // The role asks to be woken when the wait runs out, so the miss counts on time.
+        assert_eq!(
+            a.role
+                .next_deadline(a.t)
+                .map(|t| t.wrapping_sub(sent_at) <= s.est_timeout_ms),
+            Some(true)
+        );
+        assert_eq!(
+            a.role.handler().ack_wait_deadline(a.t),
+            Some(sent_at + s.est_timeout_ms)
+        );
+        a.t += s.est_timeout_ms - 1;
+        a.step();
+        assert!(a.role.handler().route_hold.holds(&bk, fp)); // not yet run out
+        a.t += 1;
+        a.step();
+        assert_eq!(a.role.handler().route_hold.holds(&bk, fp), still_held);
+        assert_eq!(a.role.handler().ack_wait_deadline(a.t), None); // counted once
+        a.radio().tx_log.clear();
+    }
+}
+
+#[test]
+fn a_flooded_text_has_no_ack_wait_deadline() {
+    let (mut a, b) = pair();
+    let s = SentFrame::decode(&a.one(&send_txt(&b.pub_key(), TXT_TYPE_PLAIN, T0_RTC, b"f")))
+        .expect("sent");
+    assert_eq!(s.is_flood, 1);
+    assert_eq!(a.role.handler().ack_wait_deadline(a.t), None);
+}
+
+#[test]
+fn a_restart_forgets_held_routes() {
+    big_stack(|| {
+        let (mut a, mut b) = routed_pair();
+        let bk = b.pub_key();
+        delivered_direct(&mut a, &mut b, T0_RTC + 1);
+        let fp = route_fp_on(&mut a, &bk);
+        assert!(a.role.handler().route_hold.holds(&bk, fp));
+        // The route itself is saved with the contacts; the hold is RAM only.
+        block_on(a.role.save(SaveMask::CONTACTS, &mut a.store)).expect("save");
+        let Node { store, .. } = *a;
+        let (mut m, _) = Node::boot_on(1, store, 0);
+        assert_eq!(route_fp_on(&mut m, &bk), fp);
+        assert!(!m.role.handler().route_hold.holds(&bk, fp));
+    });
+}
+
+/// The app on `b` sends `a` a text with this attempt number; returns the route type of the ACK
+/// `a` sends back (the only packet it sends).
+fn ack_route_for_attempt(a: &mut Node, b: &mut Node, ts: u32, attempt: u8) -> u8 {
+    let mut f = send_txt(&a.pub_key(), TXT_TYPE_PLAIN, ts, b"are you there");
+    f[2] = attempt;
+    let s = SentFrame::decode(&b.one(&f)).expect("sent");
+    assert_eq!(s.is_flood, 0);
+    let mut sent = Vec::new();
+    for _ in 0..300 {
+        a.t += 10;
+        b.t += 10;
+        a.step();
+        b.step();
+        while let Some(f) = b.radio().tx_log.pop_front() {
+            a.radio().push_rx(&f, 32, -60);
+        }
+        while let Some(f) = a.radio().tx_log.pop_front() {
+            // A flood whose echo is not heard is sent again, byte for byte: one packet.
+            if !sent.iter().any(|s: &Vec<u8>| s[..] == f[..]) {
+                sent.push(f.to_vec());
+            }
+            b.radio().push_rx(&f, 32, -60);
+        }
+    }
+    assert_eq!(sent.len(), 1, "{sent:02x?}");
+    let hdr = sent[0][0];
+    assert_eq!((hdr >> 2) & 0x0F, meshcore::consts::PAYLOAD_TYPE_ACK);
+    hdr & 0x03
+}
+
+#[test]
+fn only_the_first_repeat_of_a_dm_gets_a_flooded_ack() {
+    use meshcore::consts::{ROUTE_TYPE_DIRECT, ROUTE_TYPE_FLOOD};
+    let (mut a, mut b) = routed_pair();
+    let ts = T0_RTC + 50;
+    assert_eq!(
+        ack_route_for_attempt(&mut a, &mut b, ts, 0),
+        ROUTE_TYPE_DIRECT
+    );
+    assert_eq!(
+        ack_route_for_attempt(&mut a, &mut b, ts, 1),
+        ROUTE_TYPE_FLOOD
+    );
+    assert_eq!(
+        ack_route_for_attempt(&mut a, &mut b, ts, 2),
+        ROUTE_TYPE_DIRECT
+    );
+    assert_eq!(
+        ack_route_for_attempt(&mut a, &mut b, ts, 3),
+        ROUTE_TYPE_DIRECT
+    );
+    // Another text: direct again, and its own first repeat floods.
+    assert_eq!(
+        ack_route_for_attempt(&mut a, &mut b, ts + 1, 0),
+        ROUTE_TYPE_DIRECT
+    );
+    assert_eq!(
+        ack_route_for_attempt(&mut a, &mut b, ts + 1, 1),
+        ROUTE_TYPE_FLOOD
+    );
+}
+
+#[test]
+fn a_repeated_dm_lets_our_held_route_go() {
+    let (mut a, mut b) = routed_pair();
+    let bk = b.pub_key();
+    delivered_direct(&mut a, &mut b, T0_RTC + 1);
+    let fp = route_fp_on(&mut a, &bk);
+    assert!(a.role.handler().route_hold.holds(&bk, fp));
+    ack_route_for_attempt(&mut a, &mut b, T0_RTC + 60, 0);
+    assert!(a.role.handler().route_hold.holds(&bk, fp)); // a first copy is no sign
+    ack_route_for_attempt(&mut a, &mut b, T0_RTC + 60, 1);
+    assert!(!a.role.handler().route_hold.holds(&bk, fp)); // the ACK never got there
+}

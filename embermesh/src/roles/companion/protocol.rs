@@ -24,9 +24,10 @@ use meshcore::txt::{
 
 use super::blobs::BlobOp;
 use super::handler::{
-    CompanionHandler, REQ_TYPE_GET_TELEMETRY_DATA, TELEM_PERM_BASE, TELEM_PERM_ENVIRONMENT,
-    TELEM_PERM_LOCATION, contact_frame,
+    AckRoute, CompanionHandler, REQ_TYPE_GET_TELEMETRY_DATA, TELEM_PERM_BASE,
+    TELEM_PERM_ENVIRONMENT, TELEM_PERM_LOCATION, contact_frame,
 };
+use super::route_hold::route_fingerprint;
 use super::vcontact::{VC_SENT_TIMEOUT_MS, VContact};
 use super::{
     CliSource, CompanionRole, DEFAULT_BLE_PIN, FIRMWARE_VER_CODE, MAX_LORA_TX_POWER,
@@ -722,7 +723,19 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             match r {
                 Ok(s) => {
                     if s.token != 0 {
-                        h.add_pending_ack(s.token, key, now);
+                        // A direct text records the route it went over (the contact's stored
+                        // one, as it is now), so its ACK or its miss counts for that route.
+                        let route = match s.route {
+                            SendRoute::Direct => c
+                                .tables()
+                                .lookup_contact_by_pub_key(&key, PUB_KEY_SIZE)
+                                .map_or(AckRoute::Flood, |ct| AckRoute::Direct {
+                                    route_fp: route_fingerprint(&ct.out_path, ct.out_path_len),
+                                    wait_ms: s.est_timeout_ms,
+                                }),
+                            SendRoute::Flood => AckRoute::Flood,
+                        };
+                        h.add_pending_ack(s.token, key, route, now);
                     }
                     #[cfg(any(test, feature = "ui-tap"))]
                     let hash = h.ui_sent.take_last();
@@ -889,6 +902,8 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         let now = sys.env.ms.millis();
         let t = &mut self.zc.inner_mut().tables();
         if t.reset_path(&k) {
+            // The app gave up on the route: it is no longer held (ZephCore 1.19.0).
+            self.h().route_hold.release(&k);
             self.h().mark_contacts_dirty(now, true);
             self.h().ok();
         } else {

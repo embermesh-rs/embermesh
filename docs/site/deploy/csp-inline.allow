@@ -1,0 +1,11 @@
+# Inline <script> and <style> bodies the built site may contain, one sha256 per line, as printed
+# by `node scripts/csp-report.mjs`. scripts/csp-snippet.mjs fails the build when dist/ has an inline
+# script or style that is not listed here, and warns about a listed hash that is gone.
+# Update after a Starlight upgrade: see "Content Security Policy" in docs/site/README.md.
+# Format: sha256-<base64>  # which Starlight component it comes from (@astrojs/starlight 0.43.3)
+
+sha256-CucRf0bf0xYD/oKdMuRRn1yhi9AJeUlkP4LSbkp47Ls=  # ThemeProvider: applies the stored theme before first paint
+sha256-f/zAUE74ucc3JYp4r4QQvkJofoQdkOIhHYK+jeZ6eko=  # Search: opens the search dialog from the header button
+sha256-yiTapURQAzVYqJIJXL03Gepg/022hHZUVvS4f8isCN8=  # ThemeSelect: sets the theme select to the stored theme
+sha256-wX2yOADeV+NMngflD5uYi3vl50SHC4sfM1EmylVjlX4=  # SidebarPersister: restores the sidebar state
+sha256-7eCV4jtsr4t4knb3c4FCRPeu7GGZeOUGE3XvWix0XOQ=  # SidebarPersister: restores the sidebar scroll position

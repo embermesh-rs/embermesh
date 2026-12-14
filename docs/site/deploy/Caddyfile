@@ -1,0 +1,80 @@
+# Static file server for the EmberMesh documentation site.
+# Plain HTTP on :8080; TLS is terminated by the reverse proxy in front.
+# /etc/caddy/csp.caddy is generated at image build time from the built site (scripts/csp-snippet.mjs).
+{
+	admin off
+	auto_https off
+	# Nothing to store: no certificates, no saved config. These keep Caddy from writing to its
+	# data and config dirs, so it runs cleanly on a read-only root even without the /tmp tmpfs.
+	persist_config off
+	storage_check off
+	storage_clean_interval off
+	servers {
+		# Trust X-Forwarded-* only from private ranges (the ingress proxy).
+		trusted_proxies static private_ranges
+	}
+}
+
+# Defines the docs_csp snippet.
+import /etc/caddy/csp.caddy
+
+# Sent on every response, including error responses (handle_errors does not inherit header blocks).
+(security_headers) {
+	header {
+		import docs_csp
+		Permissions-Policy "serial=(), usb=(), bluetooth=(), camera=(), microphone=(), geolocation=()"
+		Strict-Transport-Security "max-age=31536000"
+		Cross-Origin-Opener-Policy "same-origin"
+		Cross-Origin-Resource-Policy "same-origin"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+}
+
+:8080 {
+	root * /srv
+	encode zstd gzip
+
+	# Read-only static site: GET and HEAD only.
+	@notread not method GET HEAD
+	handle @notread {
+		header Allow "GET, HEAD"
+		respond "Method Not Allowed" 405
+	}
+
+	import security_headers
+
+	# Unknown paths: serve 404.html, keeping the 404 status. No directory listing.
+	handle_errors {
+		import security_headers
+		@notfound `{err.status_code} == 404`
+		handle @notfound {
+			header Cache-Control "no-cache"
+			rewrite * /404.html
+			file_server
+		}
+	}
+
+	# Hashed build output (file name contains a content hash).
+	handle /_astro/* {
+		header Cache-Control "public, max-age=31536000, immutable"
+		file_server
+	}
+
+	# Not content-hashed (Pagefind index and scripts, fonts): cache for a day, then revalidate.
+	handle /pagefind/* {
+		header Cache-Control "public, max-age=86400, must-revalidate"
+		file_server
+	}
+	handle /fonts/* {
+		header Cache-Control "public, max-age=86400, must-revalidate"
+		file_server
+	}
+
+	# Everything else (HTML, favicon, sitemap, ...): always revalidate.
+	handle {
+		header Cache-Control "no-cache"
+		file_server
+	}
+}

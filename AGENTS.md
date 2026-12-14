@@ -43,7 +43,7 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   `env-sensors`, untested on hardware) and the AB Labs XIAO LR2021 carrier (`xiao54lr`: a XIAO nRF54L15
   with an LR2021 radio, feature `lr2021`; roles `companion` and `repeater`, plus the
   `bringup_nrf54_lr2021` dev image) are for development and test: their images are built, never
-  released (`release.yml` refuses `rak4631_*` files), until soaked (and, for the LR2021, until the PRAM licence review is done). Roles: `companion`, `repeater`, `room-server`, `sensor`,
+  released (`release.yml` refuses `rak4631_*` files), until soaked. The LR2021 carrier's Semtech PRAM patch (`em-radio/src/lr2021/pram.rs`) is under the Clear BSD licence, which grants no patent licence; that is accepted as a known limitation. Roles: `companion`, `repeater`, `room-server`, `sensor`,
   `kiss`, the uplink images `repeater-uplink` and `room-server-uplink` (ESP32-S3 boards only,
   feature `wifi`, about 1.1 MB; the same node role as `repeater` and `room-server`, so an OTA moves
   a node between them; released on the XIAO ESP32-S3 (`UPLINK_RELEASED` in

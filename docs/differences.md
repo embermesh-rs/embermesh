@@ -533,6 +533,27 @@ ZephCore ignores the key, and a file without it reads as off).
 
 The internal table, `contacts3` on flash and the phone app's view are unchanged either way.
 
+## Companion routes and ACKs
+
+The companion keeps routes and answers repeated direct messages as ZephCore 1.19.0 does. Stock
+MeshCore (1.19.0 too) does neither: every path return replaces the stored route, and every ACK of a
+direct message goes back over the stored route. Nothing changes on the air or in the app, and it
+works with any MeshCore node on the other side.
+
+- **A route that delivered is kept.** Once a direct message to a contact is acknowledged over the
+  route stored for it, a later path return that brings another route does not replace it (what
+  the path return carries, such as an ACK, is still taken). The route is let go after two direct
+  messages in a row over it get no acknowledgement in the time the app was told to wait, when the
+  app resets the path, or when the contact sends a message again because it missed our
+  acknowledgement. This covers the eight contacts whose route was proven most recently, is kept in
+  RAM only and starts over after a restart.
+- **A lost acknowledgement is sent again by flood.** When a contact sends the same direct message
+  again (same timestamp) because its app never saw our acknowledgement, the companion floods the
+  acknowledgement of that first repeat instead of sending it over the route that lost it. Later
+  repeats of the same message are acknowledged over the route again. The last eight messages
+  received are remembered. A MeshCore node that receives the flooded acknowledgement answers with
+  its route, so the companion learns a fresh route back.
+
 ## Companion links
 
 A companion serves the app over USB and Bluetooth (and WiFi TCP on the XIAO ESP32-S3) at the same
@@ -1088,7 +1109,7 @@ you move a node.
 | Over-the-air updates | See [Over-the-air updates](#over-the-air-updates). Not on the ESP32-S3 sensor and KISS modem or the nRF54L15: `start ota` replies `Err: no OTA in this build - flash over USB` |
 | Companion WiFi | XIAO ESP32-S3 only (in the normal companion image); not on the RAK3112, which has no companion. See [Companion WiFi](#companion-wifi) |
 | Companion UI tags, device-UI queued messages | Not ported. ZephCore uses them only on boards with a joystick or keyboard, and EmberMesh has none |
-| LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests, a 24 h soak and the PRAM licence review pass. Other LR2021 boards and other chip families (LR1110, SX127x, STM32WL): not supported |
+| LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests and a 24 h soak pass. Its Semtech firmware patch (PRAM) is vendored under the Clear BSD licence, which grants no patent licence (as in ZephCore). Other LR2021 boards and other chip families (LR1110, SX127x, STM32WL): not supported |
 | AB Labs XIAO LR2021 carrier | The board reports `AB Labs LLC Xiao-nrf54 LR2021` (the BLE model string is the same, ZephCore's differs). Transmit power is capped at 17 dBm (ZephCore's PA limit; `set tx` above it is clamped). No I2C. The radio interrupt reaches the chip through a hand wire from D8 to D0. The LED stays active low, as on the XIAO nRF54L15 (ZephCore's devicetree says active high). Flashed only with `cargo xtask ... xiao54lr --serial <probe>` |
 | Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631 (development and test only), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3 and RAK3112 | Not supported |
 | Native Linux target | Out of scope |
@@ -1098,14 +1119,13 @@ you move a node.
 EmberMesh 1.19.0.1 takes these ZephCore 1.19.0 changes: flooded ACK and PATH packets sent at priority 0
 on a re-flood, the TRACE visit cap above 4, the companion flood timeout of 500 ms plus 24 times the
 airtime, a room server that refuses a request at the same timestamp as the last one, the SX1262
-register 0x08B5 fix, and companion replies routed to the app that asked. These ZephCore 1.19.0 changes
-are planned and not ported. The conformance transcripts do not exercise them, so no allow-list entry
-covers them yet; one is added with the port if a transcript starts to differ.
+register 0x08B5 fix, companion replies routed to the app that asked, and the companion's route hold
+and flooded ACK for a repeated direct message (see [Companion routes and ACKs](#companion-routes-and-acks)).
+This ZephCore 1.19.0 change is planned and not ported. The conformance transcripts do not exercise it,
+so no allow-list entry covers it yet; one is added with the port if a transcript starts to differ.
 
 | ZephCore 1.19.0 | EmberMesh |
 |---|---|
-| Route hold (`RouteHold.h`): a companion keeps an ACKed route for the 8 most recently messaged contacts when a later reply brings another route; let go after two unacknowledged direct messages, a path reset, or a contact that missed our ACK | Every new route replaces the last one |
-| Flood the ACK for a repeated direct message (`TextRepeats`): when the sender repeats a DM because our ACK was lost, the companion floods the ACK once per message instead of using the route that lost it | The ACK goes back the way the message came, as in 1.18.3 |
 | GDFU `start ota` (nRF52 with the GDFU bootloader replies `OK: 0x<target id>` and reboots into its radio update mode) | `start ota` is the Adafruit BLE OTA DFU reply only |
 
 ## Not yet ported from ZephCore 1.18.3

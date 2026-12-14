@@ -506,8 +506,11 @@ const ESP_BASE: u32 = 0x10000;
 /// writes (the changed-record set, its one-pass write and the flush before a halt): about 3.1 KB.
 /// Raised from 1232 to 1236 KiB for replies routed to the app that asked (ZephCore 1.19: the reply
 /// target through the nested USB/BLE/TCP fan-out, copies where they fit, the pinned contact
-/// dump): 1,680 bytes, measured 1,262,688 bytes against 1,261,008 before.
-const ESP_COMPANION_TARGET: u32 = 1236;
+/// dump): 1,680 bytes, measured 1,262,688 bytes against 1,261,008 before. Raised from 1236 to
+/// 1237 KiB for ZephCore 1.19's route hold and flooded ACK of a repeated message (the two
+/// eight-entry tables, the route and wait in the ACK table, the path-return check): 656 bytes,
+/// measured 1,266,176 bytes against 1,265,520 before (built with the CI stand-in OTA key).
+const ESP_COMPANION_TARGET: u32 = 1237;
 /// Warn target (KiB) of the ESP32-S3 repeater and room server (no uplink): 825 to 827 KiB with
 /// WiFi OTA (the target dates from 866 to 868 KiB). The WiFi driver blobs and the TCP/IP stack add
 /// about 380 KiB, the OTA slot writer, the package and image-key checks and the hotspot's session
@@ -972,7 +975,7 @@ pub const IMAGES: [Image; 74] = [
         0,
     ),
     // The AB Labs XIAO LR2021 carrier (XIAO nRF54L15): built, never released until the hardware
-    // tests, a 24 h soak and the PRAM licence review pass. Size targets are the role targets, as
+    // tests and a 24 h soak pass. Size targets are the role targets, as
     // the xiao54's; the first builds measured 381 KiB (companion) and 231 KiB (repeater), about
     // 7 KiB below the xiao54's.
     img(
@@ -1816,8 +1819,8 @@ mod tests {
             assert!(find(b, Role::Observer).is_none(), "{b}");
         }
         // Every nRF image is released exactly when it is shipped (the Heltec T096's too), except
-        // the LR2021 carrier's (built, never released until the hardware tests, the soak and the
-        // PRAM licence review), the RAK4631's (untested) and the bridge images (until
+        // the LR2021 carrier's (built, never released until the hardware tests and the soak), the
+        // RAK4631's (untested) and the bridge images (until
         // `BRIDGE_RELEASED`).
         for i in IMAGES.iter().filter(|i| i.chip != Chip::Esp32s3) {
             if matches!(i.board, Board::Xiao54Lr2021 | Board::Rak4631) {

@@ -1112,4 +1112,5 @@ value and the console warns about it at every boot.
 
 The default BLE PIN is 123456. Change it from the app if the node is in a place others can reach.
 
-Next: [cli.md](cli.md) for every command.
+Next: [cli.md](cli.md) for every command, or [Set up a node](guides/setup.md) for the whole path
+from a new board to the phone app.

@@ -1,0 +1,40 @@
+{
+  "name": "embermesh-docs",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Astro Starlight site for the EmberMesh documentation (docs.embermesh.dev). Markdown sources live in ../.",
+  "engines": {
+    "node": ">=22.23.4"
+  },
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview",
+    "check": "astro check && npm run build && npm run csp",
+    "lint": "prettier --check .",
+    "format": "prettier --write .",
+    "test": "vitest run",
+    "csp": "node scripts/csp-snippet.mjs dist \"$(mktemp -d)/csp.caddy\""
+  },
+  "dependencies": {
+    "@astrojs/markdown-remark": "7.4.0",
+    "@astrojs/starlight": "0.43.3",
+    "astro": "7.5.1",
+    "github-slugger": "2.0.0",
+    "mdast-util-to-string": "4.0.0",
+    "remark-parse": "11.0.0",
+    "starlight-links-validator": "0.27.2",
+    "unified": "11.0.5",
+    "unist-util-visit": "5.2.0"
+  },
+  "devDependencies": {
+    "@astrojs/check": "0.9.12",
+    "@types/mdast": "4.0.4",
+    "@types/node": "22.20.8",
+    "prettier": "3.10.3",
+    "prettier-plugin-astro": "1.1.2",
+    "typescript": "6.0.3",
+    "vitest": "5.1.2"
+  }
+}

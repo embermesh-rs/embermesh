@@ -1,0 +1,30 @@
+---
+import StarlightPage from "@astrojs/starlight/components/StarlightPage.astro";
+---
+
+<StarlightPage
+  frontmatter={{
+    title: "EmberMesh documentation",
+    description: "Install, use and build the EmberMesh firmware for MeshCore mesh radios.",
+    tableOfContents: false,
+    editUrl: false,
+  }}
+>
+  <p>EmberMesh is Rust firmware for MeshCore nodes. Pick a section, or use the search box above.</p>
+  <ul>
+    <li>
+      <a href="/flashing/">Get started</a>: put an image on your board, update it later, or move
+      over from ZephCore.
+    </li>
+    <li>
+      <a href="/cli/">Use</a>: the text commands, the WiFi companion, the observer and repeater
+      bridges.
+    </li>
+    <li>
+      <a href="/building/">Develop</a>: build the firmware from source and read its log.
+    </li>
+    <li>
+      <a href="/differences/">Reference</a>: how EmberMesh differs from MeshCore and ZephCore.
+    </li>
+  </ul>
+</StarlightPage>

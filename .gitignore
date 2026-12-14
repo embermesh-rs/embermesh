@@ -2,3 +2,8 @@ target/
 out/
 __pycache__/
 *.pyc
+
+# docs site (docs/site)
+docs/site/node_modules/
+docs/site/dist/
+docs/site/.astro/
