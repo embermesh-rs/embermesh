@@ -36,7 +36,7 @@ use fw_esp::net::{NetParts, start_link};
 use log::{error, info, warn};
 use static_cell::StaticCell;
 
-esp_bootloader_esp_idf::esp_app_desc!();
+fw_esp::app_desc!("embermesh-net-spike");
 
 /// The USB-Serial-JTAG drops output until a host opens the port: time for a monitor to attach.
 const ATTACH_SECS: u64 = 5;

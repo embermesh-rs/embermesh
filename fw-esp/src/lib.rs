@@ -347,6 +347,59 @@ pub fn companion_link() -> CompanionLinkT {
 /// The hardware entropy source in its cell.
 pub(crate) static RNG: RngCell<EspEntropy> = RngCell::new();
 
+/// The app descriptor's project name for the role this image is built as: `embermesh-<role>`,
+/// with the role as `cargo xtask` names it (the descriptor field holds 31 bytes, so the two
+/// bridge images are `embermesh-bridge-rs232` and `embermesh-bridge-espnow`). The uplink and
+/// bridge images share a binary with the plain role: their features tell them apart.
+pub const fn project_name(kind: RoleKind) -> &'static str {
+    match kind {
+        RoleKind::Companion => "embermesh-companion",
+        RoleKind::Repeater if cfg!(feature = "espnow-bridge") => "embermesh-bridge-espnow",
+        RoleKind::Repeater if cfg!(feature = "rs232-bridge") => "embermesh-bridge-rs232",
+        RoleKind::Repeater if cfg!(feature = "wifi-station") => "embermesh-repeater-uplink",
+        RoleKind::Repeater => "embermesh-repeater",
+        RoleKind::RoomServer if cfg!(feature = "wifi-station") => "embermesh-room-server-uplink",
+        RoleKind::RoomServer => "embermesh-room-server",
+        RoleKind::Sensor => "embermesh-sensor",
+        RoleKind::KissModem => "embermesh-kiss",
+        RoleKind::Observer => "embermesh-observer",
+    }
+}
+
+/// Emits the ESP-IDF app descriptor (`esp_app_desc_t`) of an EmberMesh image: the firmware
+/// version from `embermesh::version` (what `ver` reports, without the `v`), `$name` as the
+/// project name, and the build date and time from `SOURCE_DATE_EPOCH` (else the build time), so a
+/// flasher, `esptool image_info` or an OTA tool can tell what an image is. Fails the build when
+/// a string does not fit its field (version and project name 31 bytes, date and time 15).
+#[macro_export]
+macro_rules! app_desc {
+    ($name:expr) => {
+        const _: () = {
+            assert!(
+                $crate::APP_DESC_VERSION.len() < 32,
+                "app descriptor version is too long"
+            );
+            assert!($name.len() < 32, "app descriptor project name is too long");
+            assert!(!$name.is_empty(), "app descriptor project name is empty");
+        };
+        $crate::reexport::esp_bootloader_esp_idf::esp_app_desc!(
+            $crate::APP_DESC_VERSION,
+            $name,
+            env!("EM_BUILD_ISO_TIME"),
+            env!("EM_BUILD_ISO_DATE"),
+            $crate::reexport::esp_bootloader_esp_idf::ESP_IDF_COMPATIBLE_VERSION,
+            $crate::reexport::esp_bootloader_esp_idf::MMU_PAGE_SIZE,
+            0,
+            u16::MAX,
+            $crate::reexport::esp_bootloader_esp_idf::SECURE_VERSION
+        );
+    };
+}
+
+/// The app descriptor's `version`: the firmware version, `1.19.0.1`.
+#[doc(hidden)]
+pub const APP_DESC_VERSION: &str = embermesh::version::VERSION;
+
 /// Re-exports the generated `main` of [`firmware!`] needs.
 #[doc(hidden)]
 pub mod reexport {
@@ -1483,7 +1536,7 @@ macro_rules! firmware {
 #[macro_export]
 macro_rules! __firmware {
     ($board:ty, $role:ty, $blank:expr, $kind:expr, $link:expr, $extra_heap:block) => {
-        $crate::reexport::esp_bootloader_esp_idf::esp_app_desc!();
+        $crate::app_desc!($crate::project_name($kind));
 
         // coex-spike and companion-wifi: the role is built on the heap (the PSRAM) instead, see
         // below.

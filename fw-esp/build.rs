@@ -62,6 +62,19 @@ fn main() {
     let (y, m, d) = civil_from_days(i64::from(epoch / 86_400));
     println!("cargo:rustc-env=EM_BUILD_EPOCH={epoch}");
     println!("cargo:rustc-env=EM_BUILD_DATE={d} {} {y}", MONTHS[m]);
+    // The app descriptor's date and time (ISO 8601, `YYYY-MM-DD` and `HH:MM:SS`, UTC), from the
+    // same epoch, so identical sources and `SOURCE_DATE_EPOCH` give an identical image.
+    println!(
+        "cargo:rustc-env=EM_BUILD_ISO_DATE={y:04}-{:02}-{d:02}",
+        m + 1
+    );
+    let secs = epoch % 86_400;
+    println!(
+        "cargo:rustc-env=EM_BUILD_ISO_TIME={:02}:{:02}:{:02}",
+        secs / 3_600,
+        secs % 3_600 / 60,
+        secs % 60
+    );
 
     // esp-rtos gives each thread stack at least 6 KiB extra when it is built at opt-level 0 or 1
     // (its own build.rs). It has no profile override here, so it builds at this crate's level:
