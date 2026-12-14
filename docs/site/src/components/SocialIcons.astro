@@ -1,0 +1,24 @@
+---
+// Default social icons, plus a text link back to the project website (as in the design).
+import Default from "@astrojs/starlight/components/SocialIcons.astro";
+---
+
+<a class="site-link" href="https://embermesh.dev/">
+  embermesh.dev
+</a>
+<Default>
+  <slot />
+</Default>
+
+<style>
+  .site-link {
+    font-weight: 600;
+    font-size: 0.875rem;
+    text-decoration: none;
+    color: var(--sl-color-text-accent);
+    white-space: nowrap;
+  }
+  .site-link:hover {
+    color: var(--sl-color-white);
+  }
+</style>
