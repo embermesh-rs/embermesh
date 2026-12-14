@@ -7,17 +7,20 @@
 //!
 //! | request | answer |
 //! |---|---|
-//! | `GET /update` | the page (no token: the page reads it from the address's fragment) |
+//! | `GET /u`, `GET /update` | the page (no code: the page reads it from the address's fragment, or asks for it) |
 //! | `GET /api/info` | the device's facts |
 //! | `POST /api/check` | a 160-byte package header, with `X-Content-Length` the whole package's length |
 //! | `POST /upload` | the whole package as the body |
 //! | `GET /api/status` | the update's state |
 //!
-//! Every route but `GET /update` passes [`super::gate::check_request`] first (403 otherwise),
-//! and is refused with 403 while the upload window is closed. A known path with another method
-//! is 405, so a browser's CORS preflight (`OPTIONS`) is refused, and no response carries an
-//! `Access-Control-Allow-*` header. Unknown paths are 404. No reply echoes anything a client
-//! sent: every body is a fixed text or JSON written from typed values.
+//! Every route but the page passes [`super::gate::check_request`] first, and is refused with
+//! 403 while the upload window is closed. The 403's text tells the page which it was: another
+//! host or origin ([`FORBIDDEN`]), a wrong or missing code ([`WRONG_CODE`]), or a closed window
+//! ([`CLOSED`], [`LOCKED_OUT`]). Wrong codes are counted ([`Lockout`]): the window closes after
+//! [`MAX_WRONG_CODES`]. A known path with another method is 405, so a browser's CORS preflight
+//! (`OPTIONS`) is refused, and no response carries an `Access-Control-Allow-*` header. Unknown
+//! paths are 404. Neither counts as a wrong code, nor does loading the page. No reply echoes
+//! anything a client sent: every body is a fixed text or JSON written from typed values.
 
 use crate::pure::http::{Head, Method};
 
@@ -135,8 +138,62 @@ const fn reject(status: u16, body: &'static str) -> Route {
     Route::Reject { status, body }
 }
 
-/// The answer to a request that failed the gate or came while the window is closed.
+/// The answer to a request from another host or origin.
 pub const FORBIDDEN: Route = reject(403, "Forbidden");
+/// The answer to a request with a wrong or missing code while the window is open. The page
+/// asks for the code again when it reads this text.
+pub const WRONG_CODE: Route = reject(403, "Wrong code");
+/// The answer to a request while the window is closed. The page shows the window as closed
+/// when it reads this text.
+pub const CLOSED: Route = reject(403, "Upload window closed");
+/// The answer to the wrong code that closed the window ([`Lockout`]).
+pub const LOCKED_OUT: Route = reject(403, "Upload window closed: too many wrong codes");
+
+/// Wrong or missing codes per window before it closes. With 40-bit codes, five guesses in a
+/// window give an attacker about one chance in 2^37.7 per window, and every window needs the
+/// user to open it on the device.
+pub const MAX_WRONG_CODES: u8 = 5;
+
+/// The wrong codes of one window: [`Lockout::count`] sees every routed request, and closes the
+/// window at the [`MAX_WRONG_CODES`]th [`WRONG_CODE`]. Only requests that went through the gate
+/// with the right host and origin and the wrong code (or none) count: the page itself, 404s and
+/// 405s never do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lockout {
+    wrong: u8,
+}
+
+impl Lockout {
+    /// A window with no wrong codes yet.
+    pub const fn new() -> Self {
+        Self { wrong: 0 }
+    }
+
+    /// Wrong codes so far.
+    pub const fn wrong(&self) -> u8 {
+        self.wrong
+    }
+
+    /// The window has seen [`MAX_WRONG_CODES`] wrong codes: route nothing more against its
+    /// code (route with an empty one, which answers [`CLOSED`]).
+    pub const fn tripped(&self) -> bool {
+        self.wrong >= MAX_WRONG_CODES
+    }
+
+    /// Counts the routed request `r`: the answer to send, and whether the window must close
+    /// now ([`LOCKED_OUT`] on the wrong code that reaches the limit).
+    pub fn count(&mut self, r: Route) -> (Route, bool) {
+        if r != WRONG_CODE {
+            return (r, false);
+        }
+        self.wrong = self.wrong.saturating_add(1);
+        if self.tripped() {
+            (LOCKED_OUT, true)
+        } else {
+            (r, false)
+        }
+    }
+}
 
 /// The request target without its query string.
 fn path_only(path: &str) -> &str {
@@ -144,7 +201,7 @@ fn path_only(path: &str) -> &str {
 }
 
 /// Routes a parsed request. `extra` is [`Extra::read`] of the same head, `ip` the device's
-/// address, `token` the window's token (empty while it is closed), `max_content` the largest
+/// address, `token` the window's code (canonical, empty while it is closed), `max_content` the largest
 /// upload (the package header plus the inactive slot; `None` without an OTA layout). Order:
 /// transfer codings (501), the path and method (404, 405), the gate and the window (403), then
 /// the lengths.
@@ -160,18 +217,21 @@ pub fn route(
     }
     let path = path_only(head.path);
     let want = match (head.method, path) {
-        (Method::Get, "/update") => return Route::Page,
+        (Method::Get, "/u" | "/update") => return Route::Page,
         (Method::Get, "/api/info") => Route::Info,
         (Method::Post, "/api/check") => Route::Check { total: 0 },
         (Method::Post, "/upload") => Route::Upload { content_len: 0 },
         (Method::Get, "/api/status") => Route::Status,
-        (_, "/update" | "/api/info" | "/api/check" | "/upload" | "/api/status") => {
+        (_, "/u" | "/update" | "/api/info" | "/api/check" | "/upload" | "/api/status") => {
             return reject(405, "Method not allowed");
         }
         _ => return reject(404, "Not found"),
     };
-    if gate(extra, ip, token).is_err() {
-        return FORBIDDEN;
+    match gate(extra, ip, token) {
+        Ok(()) => {}
+        Err(GateError::Token) if token.is_empty() => return CLOSED,
+        Err(GateError::Token) => return WRONG_CODE,
+        Err(GateError::Host | GateError::Origin) => return FORBIDDEN,
     }
     match want {
         Route::Check { .. } => {
@@ -208,7 +268,7 @@ pub fn route(
     }
 }
 
-/// The gate for one request ([`check_request`]); a closed window has an empty token, which
+/// The gate for one request ([`check_request`]); a closed window has an empty code, which
 /// refuses everything.
 pub fn gate(extra: &Extra<'_>, ip: [u8; 4], token: &[u8]) -> Result<(), GateError> {
     check_request(&extra.gate(), ip, token)
@@ -253,7 +313,7 @@ pub const STAGED: &str = "staged; decide on the device";
 /// requests back to the device; no framing. The page uses no images (its logo is inline SVG).
 /// A test recomputes the hash from the page, so the two cannot drift apart.
 pub const PAGE_CSP: &str = "default-src 'none'; \
-    script-src 'sha256-YcMMWDC1AKRott4t2ESIbct0w3x4d7Zu5288ihGGT4M='; \
+    script-src 'sha256-Xowb8exUIk8sfAb2ADjuhvwEtdbSu5Tbol4L9zvxNDU='; \
     style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'";
 
 #[cfg(test)]
@@ -371,7 +431,7 @@ mod tests {
     }
 
     const IP: [u8; 4] = [192, 168, 1, 50];
-    const TOKEN: &[u8] = b"00112233445566778899aabbccddeeff";
+    const TOKEN: &[u8] = b"K7QM2XPA";
     const MAX: Option<u32> = Some(160 + 0x30_0000);
 
     fn req(method: &str, path: &str, headers: &[(&str, &str)]) -> String {
@@ -384,10 +444,7 @@ mod tests {
     }
 
     fn good<'a>(more: &[(&'a str, &'a str)]) -> std::vec::Vec<(&'a str, &'a str)> {
-        let mut v = std::vec![
-            ("Host", "192.168.1.50"),
-            ("X-EM-Token", "00112233445566778899aabbccddeeff"),
-        ];
+        let mut v = std::vec![("Host", "192.168.1.50"), ("X-EM-Token", "K7QM-2XPA"),];
         v.extend_from_slice(more);
         v
     }
@@ -408,13 +465,21 @@ mod tests {
 
     #[test]
     fn the_page_needs_no_token() {
-        assert_eq!(route_of(&req("GET", "/update", &[]), TOKEN), Route::Page);
-        assert_eq!(route_of(&req("GET", "/update?x=1", &[]), b""), Route::Page);
+        for p in ["/u", "/update", "/u?x=1", "/update?x=1"] {
+            assert_eq!(route_of(&req("GET", p, &[]), TOKEN), Route::Page, "{p}");
+            assert_eq!(route_of(&req("GET", p, &[]), b""), Route::Page, "{p}");
+        }
+        // A fragment never reaches the device, but a path with one is still not the page.
+        assert_eq!(status(route_of(&req("GET", "/u/x", &[]), TOKEN)), 404);
     }
 
-    #[test]
-    fn every_api_route_goes_through_the_gate() {
-        let cases = [
+    /// The four gated routes, each with the headers it needs besides the gate's.
+    fn gated() -> [(
+        &'static str,
+        &'static str,
+        std::vec::Vec<(&'static str, &'static str)>,
+    ); 4] {
+        [
             ("GET", "/api/info", std::vec![]),
             ("GET", "/api/status", std::vec![]),
             (
@@ -423,62 +488,138 @@ mod tests {
                 std::vec![("Content-Length", "160"), ("X-Content-Length", "2000")],
             ),
             ("POST", "/upload", std::vec![("Content-Length", "2000")]),
-        ];
-        for (m, p, more) in &cases {
-            // With the gate's headers it passes.
-            let ok = route_of(&req(m, p, &good(more)), TOKEN);
-            assert!(!matches!(ok, Route::Reject { .. }), "{m} {p}: {ok:?}");
-            // Each one wrong, or missing, is a 403.
-            let mut variants: std::vec::Vec<std::vec::Vec<(&str, &str)>> = std::vec![];
-            let mut no_token = more.clone();
-            no_token.push(("Host", "192.168.1.50"));
-            variants.push(no_token);
-            let mut no_host = more.clone();
-            no_host.push(("X-EM-Token", "00112233445566778899aabbccddeeff"));
-            variants.push(no_host);
-            variants.push(
-                good(&[])
-                    .into_iter()
-                    .chain(more.iter().copied())
-                    .map(|(k, v)| {
-                        if k == "X-EM-Token" {
-                            (k, "00112233445566778899aabbccddeefe")
-                        } else {
-                            (k, v)
-                        }
-                    })
-                    .collect(),
-            );
-            variants.push(
-                good(&[])
-                    .into_iter()
-                    .chain(more.iter().copied())
-                    .map(|(k, v)| {
-                        if k == "Host" {
-                            (k, "evil.example")
-                        } else {
-                            (k, v)
-                        }
-                    })
-                    .collect(),
-            );
-            variants.push(
-                good(&[("Origin", "http://evil.example")])
-                    .into_iter()
-                    .chain(more.iter().copied())
-                    .collect(),
-            );
-            for h in variants {
+        ]
+    }
+
+    fn with(
+        more: &[(&'static str, &'static str)],
+        name: &'static str,
+        value: Option<&'static str>,
+    ) -> std::vec::Vec<(&'static str, &'static str)> {
+        let mut v: std::vec::Vec<_> = good(&[])
+            .into_iter()
+            .filter(|(k, _)| *k != name)
+            .chain(more.iter().copied())
+            .collect();
+        if let Some(value) = value {
+            v.push((name, value));
+        }
+        v
+    }
+
+    #[test]
+    fn every_api_route_goes_through_the_gate() {
+        for (m, p, more) in &gated() {
+            // With the gate's headers it passes, the code in any form the device shows or a
+            // user types.
+            for code in ["K7QM-2XPA", "K7QM2XPA", "k7qm-2xpa"] {
+                let ok = route_of(&req(m, p, &with(more, "X-EM-Token", Some(code))), TOKEN);
+                assert!(!matches!(ok, Route::Reject { .. }), "{m} {p}: {ok:?}");
+            }
+            // A wrong or missing code.
+            for h in [
+                with(more, "X-EM-Token", None),
+                with(more, "X-EM-Token", Some("K7QM-2XPB")),
+                with(more, "X-EM-Token", Some("")),
+                with(more, "X-EM-Token", Some("K7QM-2XP")),
+            ] {
+                assert_eq!(route_of(&req(m, p, &h), TOKEN), WRONG_CODE, "{m} {p} {h:?}");
+            }
+            // Another host or origin, whatever the code.
+            for h in [
+                with(more, "Host", None),
+                with(more, "Host", Some("evil.example")),
+                with(more, "Origin", Some("http://evil.example")),
+            ] {
                 assert_eq!(route_of(&req(m, p, &h), TOKEN), FORBIDDEN, "{m} {p} {h:?}");
             }
-            // A closed window (no token) refuses even the right headers.
-            assert_eq!(route_of(&req(m, p, &good(more)), b""), FORBIDDEN, "{m} {p}");
+            // A closed window (no code) refuses even the right headers, and says so.
+            assert_eq!(route_of(&req(m, p, &good(more)), b""), CLOSED, "{m} {p}");
         }
+        for r in [FORBIDDEN, WRONG_CODE, CLOSED, LOCKED_OUT] {
+            assert_eq!(status(r), 403);
+        }
+    }
+
+    /// The route of each request in turn, through one window's lockout; whether it closed.
+    fn through(lock: &mut Lockout, reqs: &[String]) -> (std::vec::Vec<Route>, bool) {
+        let mut closed = false;
+        let mut out = std::vec::Vec::new();
+        for raw in reqs {
+            let token: &[u8] = if lock.tripped() { b"" } else { TOKEN };
+            let (r, close) = lock.count(route_of(raw, token));
+            closed |= close;
+            out.push(r);
+        }
+        (out, closed)
+    }
+
+    #[test]
+    fn the_fifth_wrong_code_closes_the_window() {
+        let wrong = req(
+            "GET",
+            "/api/info",
+            &with(&[], "X-EM-Token", Some("0000-0000")),
+        );
+        let none = req("GET", "/api/status", &with(&[], "X-EM-Token", None));
+        let right = req("GET", "/api/info", &good(&[]));
+        let mut lock = Lockout::new();
+        // Four wrong (a missing code counts too), and the right one still works.
+        let (r, closed) = through(
+            &mut lock,
+            &[wrong.clone(), none.clone(), wrong.clone(), none.clone()],
+        );
+        assert_eq!(r, [WRONG_CODE; 4]);
+        assert!(!closed && lock.wrong() == 4);
+        assert_eq!(through(&mut lock, &[right.clone()]).0, [Route::Info]);
+        // The fifth closes it, and the right code no longer does anything.
+        let (r, closed) = through(&mut lock, &[wrong.clone()]);
+        assert_eq!((r.as_slice(), closed), (&[LOCKED_OUT][..], true));
+        let (r, closed) = through(&mut lock, &[right, wrong]);
+        assert_eq!(r, [CLOSED, CLOSED]);
+        assert!(!closed, "closes once");
+        assert!(lock.tripped());
+        // A new window starts from nothing.
+        assert_eq!(Lockout::new().wrong(), 0);
+        assert_eq!(MAX_WRONG_CODES, 5);
+    }
+
+    #[test]
+    fn page_loads_and_strays_never_count() {
+        let mut lock = Lockout::new();
+        let mut reqs = std::vec::Vec::new();
+        for _ in 0..10 {
+            // The page (either address), a favicon, a preflight, a method the page has not,
+            // another host's request with a wrong code.
+            reqs.push(req("GET", "/u", &[]));
+            reqs.push(req("GET", "/update", &[("X-EM-Token", "nope")]));
+            reqs.push(req("GET", "/favicon.ico", &[]));
+            reqs.push(req("OPTIONS", "/api/info", &[]));
+            reqs.push(req("GET", "/upload", &with(&[], "X-EM-Token", None)));
+            reqs.push(req(
+                "GET",
+                "/api/info",
+                &[("Host", "evil.example"), ("X-EM-Token", "0000-0000")],
+            ));
+        }
+        let (r, closed) = through(&mut lock, &reqs);
+        assert!(!closed && lock.wrong() == 0, "{r:?}");
+        assert!(!r.contains(&WRONG_CODE));
+        // A right code in between never resets the count either.
+        let ok = req("GET", "/api/info", &good(&[]));
+        let bad = req(
+            "GET",
+            "/api/info",
+            &with(&[], "X-EM-Token", Some("0000-0000")),
+        );
+        let (_, closed) = through(&mut lock, &[bad.clone(), ok.clone(), bad.clone(), ok]);
+        assert!(!closed && lock.wrong() == 2);
     }
 
     #[test]
     fn options_and_other_methods_are_405_before_the_gate() {
         for p in [
+            "/u",
             "/update",
             "/api/info",
             "/api/check",
@@ -590,7 +731,7 @@ mod tests {
             "/api/info",
             &[
                 ("hOsT", " 192.168.1.50 "),
-                ("x-em-TOKEN", "\t00112233445566778899aabbccddeeff"),
+                ("x-em-TOKEN", "\tk7qm-2xpa"),
                 ("X-Other", "1"),
             ],
         );
@@ -605,7 +746,7 @@ mod tests {
         };
         let d = format!("{e:?}");
         assert!(
-            !d.contains("0011") && d.contains("token_len: Some(32)"),
+            !d.contains("K7QM") && d.contains("token_len: Some(8)"),
             "{d}"
         );
     }

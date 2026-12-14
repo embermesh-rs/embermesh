@@ -9,10 +9,11 @@
 //! - `Origin` is absent (a plain navigation) or exactly `http://<device address>`. A browser
 //!   leaves the default port 80 out of an origin, so this is the page's own origin and nothing
 //!   else; another site's script always sends its own.
-//! - `X-EM-Token` matches the session token, compared in constant time.
+//! - `X-EM-Token` reads as the window's code ([`super::code::matches`]: any case, hyphens
+//!   ignored, Crockford's aliases), compared in constant time.
 //!
-//! The token is a secret: it is never logged or echoed, and an empty expected token refuses
-//! everything (no session).
+//! The code is a secret: it is never logged or echoed, and an empty expected code refuses
+//! everything (no window).
 
 use core::fmt::Write as _;
 
@@ -26,7 +27,7 @@ pub enum GateError {
     Host,
     /// `Origin` present and not the device's own.
     Origin,
-    /// Token missing, wrong, or no session.
+    /// Code missing, wrong, or no window.
     Token,
 }
 
@@ -51,7 +52,8 @@ impl core::fmt::Debug for RequestHeaders<'_> {
     }
 }
 
-/// Checks a request against the device's address `ip` and the session token `expected`.
+/// Checks a request against the device's address `ip` and the window's code `expected` (its
+/// canonical form, [`super::code::Code`]; empty while the window is closed).
 pub fn check_request(
     req: &RequestHeaders<'_>,
     ip: [u8; 4],
@@ -69,7 +71,7 @@ pub fn check_request(
         return Err(GateError::Origin);
     }
     let token = req.token.ok_or(GateError::Token)?;
-    if expected.is_empty() || !ct_eq(token, expected) {
+    if !super::code::matches(token, expected) {
         return Err(GateError::Token);
     }
     Ok(())
@@ -97,7 +99,7 @@ mod tests {
     use std::format;
 
     const IP: [u8; 4] = [192, 168, 4, 1];
-    const TOKEN: &[u8] = b"0123456789abcdef0123456789abcdef";
+    const TOKEN: &[u8] = b"K7QM2XPA";
 
     fn req<'a>(
         host: Option<&'a str>,
@@ -188,10 +190,10 @@ mod tests {
     fn refuses_wrong_missing_or_unset_tokens() {
         let host = Some("192.168.4.1");
         let mut wrong = TOKEN.to_vec();
-        wrong[31] ^= 1;
-        let short = &TOKEN[..31];
-        let long = format!("{}x", core::str::from_utf8(TOKEN).unwrap());
-        for t in [&wrong[..], short, long.as_bytes(), b""] {
+        wrong[7] = b'B';
+        let short = &TOKEN[..7];
+        let long = format!("{}X", core::str::from_utf8(TOKEN).unwrap());
+        for t in [&wrong[..], short, long.as_bytes(), b"", b"K7QM-2XPU"] {
             assert_eq!(
                 check_request(&req(host, None, Some(t)), IP, TOKEN),
                 Err(GateError::Token)
@@ -201,11 +203,23 @@ mod tests {
             check_request(&req(host, None, None), IP, TOKEN),
             Err(GateError::Token)
         );
-        // No session: nothing passes, an empty token included.
+        // No window: nothing passes, an empty code included.
         assert_eq!(
             check_request(&req(host, None, Some(b"")), IP, b""),
             Err(GateError::Token)
         );
+        assert_eq!(
+            check_request(&req(host, None, Some(TOKEN)), IP, b""),
+            Err(GateError::Token)
+        );
+    }
+
+    #[test]
+    fn the_code_is_read_as_typed() {
+        let host = Some("192.168.4.1");
+        for t in [&b"k7qm-2xpa"[..], b"K7QM-2XPA", b"k7Qm2XpA"] {
+            assert_eq!(check_request(&req(host, None, Some(t)), IP, TOKEN), Ok(()));
+        }
     }
 
     #[test]
@@ -235,7 +249,7 @@ mod tests {
         let r = req(Some("192.168.4.1"), None, Some(TOKEN));
         let d = format!("{r:?}");
         assert!(
-            !d.contains("0123456789") && d.contains("token_len: Some(32)"),
+            !d.contains("K7QM") && d.contains("token_len: Some(8)"),
             "{d}"
         );
     }

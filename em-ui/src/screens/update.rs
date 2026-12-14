@@ -71,6 +71,8 @@ pub enum Act {
     DiscardStaged,
     /// Open or close the web-upload window.
     Web,
+    /// Show the web-upload address as a QR code.
+    ShowQr,
     /// Start or stop the hotspot.
     Hotspot,
     /// Open or close the Bluetooth upload window.
@@ -235,6 +237,8 @@ pub enum Out {
     Ask(AskKind),
     /// Open the decision sheet again.
     Review,
+    /// Show the web-upload address as a QR code.
+    Qr,
     /// Show this refusal.
     Reject(&'static str),
 }
@@ -699,11 +703,17 @@ pub fn status_rows(v: &UpdateView, st: &State, now: u32, at_ms: u32) -> Vec<Row>
                 *status = left_text(v.web.as_ref().and_then(|w| left(Some(w.left_s))));
             }
             r.push(web);
-            // The address once the WiFi has one (the WiFi row says it is joining until then).
+            // The address once the WiFi has one (the WiFi row says it is joining until then),
+            // and the same as a QR code.
             if let Some(w) = v.web.as_ref().filter(|w| !w.url.is_empty()) {
                 r.push(Row::Mono {
                     text: HString::try_from(w.url.as_str()).unwrap_or_default(),
                 });
+                r.push(act(Act::ShowQr, "Show QR code", true));
+            } else if v.web.is_none()
+                && let Some(why) = v.web_closed
+            {
+                r.push(say(why.text(), Tone::Bad));
             }
             let mut hot = act(Act::Hotspot, "Hotspot", true);
             if let Row::Action { status, .. } = &mut hot {
@@ -992,6 +1002,7 @@ impl State {
             },
             Act::DiscardStaged => Out::Ask(AskKind::DiscardStaged),
             Act::Web => Out::Cmd(UpdateCmd::WebWindow(v.web.is_none())),
+            Act::ShowQr => Out::Qr,
             Act::Hotspot => Out::Cmd(UpdateCmd::Hotspot(!matches!(
                 v.wifi,
                 WifiView::Hotspot { .. }

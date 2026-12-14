@@ -14,7 +14,7 @@
 use core::cell::{Cell, RefCell};
 
 use em_ui::update::{
-    Secret, UpdateCmd, UpdateErr, UpdateView, WebWindow, WifiErr as UiWifiErr, WifiView,
+    Secret, UpdateCmd, UpdateErr, UpdateView, WebClosed, WebWindow, WifiErr as UiWifiErr, WifiView,
 };
 use em_ui::update_node::UpdatePort;
 use embassy_time::Instant;
@@ -134,13 +134,14 @@ impl UpdatePort for TdeckUpdate {
         };
         (v.confirmed, v.confirm_left_s) = self.confirmation();
         v.wifi = wifi_view(ota::wifi_now());
-        // The address with the window's token: on this screen only.
+        // The address with the window's code: on this screen only.
         v.web = ota::web_window_left_s().map(|left_s| WebWindow {
             left_s,
             url: ota::web_url()
                 .map(|u| Secret::from_str_lossy(&u))
                 .unwrap_or_default(),
         });
+        v.web_closed = (v.web.is_none() && ota::web_locked_out()).then_some(WebClosed::WrongCodes);
         v.settings = ui_view::settings(&Saved {
             ssid: &set.ssid,
             pwd_saved: set.password_saved,

@@ -173,13 +173,54 @@ pub fn scenarios(out: &mut Vec<(&'static str, Ui)>) {
         };
         v.web = Some(WebWindow {
             left_s: 581,
-            url: Secret::from_str_lossy("http://192.168.1.50/update#t=3f9a1c2d4e5f6071"),
+            url: Secret::from_str_lossy("http://192.168.1.50/u#K7QM-2XPA"),
         });
         v.ble_left_s = Some(244);
     });
     let mut ui = update_page(&mut n);
     ball(&mut ui, &mut n, 0, 1, t);
     out.push(("fw-idle-web-on", ui));
+    // The address's Show QR row focused, and the code it opens.
+    let mut ui = update_page(&mut n);
+    ball(&mut ui, &mut n, 0, 1, t);
+    ball(&mut ui, &mut n, 0, 1, t);
+    out.push(("fw-idle-web-qr-row", ui));
+    let mut ui = update_page(&mut n);
+    ball(&mut ui, &mut n, 0, 1, t);
+    ball(&mut ui, &mut n, 0, 1, t);
+    key(&mut ui, &mut n, 13, t);
+    out.push(("fw-web-qr", ui));
+    // The longest address there is.
+    let mut n = FakeNode::with_update();
+    n.set_update(|v| {
+        v.wifi = WifiView::Station {
+            ip: [255, 255, 255, 255],
+        };
+        v.web = Some(WebWindow {
+            left_s: 581,
+            url: Secret::from_str_lossy("http://255.255.255.255/u#WWWW-WWWW"),
+        });
+    });
+    let mut ui = update_page(&mut n);
+    ball(&mut ui, &mut n, 0, 1, t);
+    ball(&mut ui, &mut n, 0, 1, t);
+    key(&mut ui, &mut n, 13, t);
+    out.push(("fw-web-qr-longest", ui));
+    // The window closed itself after too many wrong codes: the page says why.
+    let mut n = FakeNode::with_update();
+    n.set_update(|v| v.web_closed = Some(WebClosed::WrongCodes));
+    out.push(("fw-web-closed-wrong-codes", update_page(&mut n)));
+    // It closes while the page is up: a toast says why.
+    let mut n = FakeNode::with_update();
+    let mut ui = update_page(&mut n);
+    ball(&mut ui, &mut n, 0, 1, t);
+    key(&mut ui, &mut n, 13, t);
+    n.set_update(|v| {
+        v.web = None;
+        v.web_closed = Some(WebClosed::WrongCodes);
+    });
+    ui.sync(&mut n, t + 10);
+    out.push(("fw-web-closed-toast", ui));
     let mut n = FakeNode::with_update();
     let mut ui = update_page(&mut n);
     ball(&mut ui, &mut n, 0, 1, t);

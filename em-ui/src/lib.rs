@@ -30,6 +30,7 @@ pub mod paint;
 #[cfg(test)]
 mod polish_tests;
 pub mod presets;
+pub mod qr;
 pub mod screens;
 pub mod setting;
 #[cfg(test)]

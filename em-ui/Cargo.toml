@@ -20,10 +20,14 @@ embedded-graphics-core = { version = "0.4", default-features = false }
 heapless = { version = "0.9", features = ["zeroize"] }
 fontdue = { version = "=0.9.5", optional = true }
 png = { version = "0.17", optional = true }
+# The web-upload address as a QR code: Nayuki's encoder, no_std, no allocation, no unsafe (MIT).
+qrcodegen-no-heap = "1.8.1"
 zeroize = { version = "1.9", default-features = false }
 
 [dev-dependencies]
 png = "0.17"
+# Reads the QR codes the screen draws back, in host tests only (no image crate).
+rqrr = { version = "0.11", default-features = false }
 
 [[bin]]
 name = "fontgen"

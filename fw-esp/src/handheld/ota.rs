@@ -11,14 +11,15 @@
 //!   passes the user's answer to [`decide`], which needs the UI's [`UiCap`]: no web, URL or
 //!   Bluetooth handler can hold one.
 //! - The web page's upload window is opened and closed by the UI ([`web_window`]); its address
-//!   with the one-window token is [`web_url`].
+//!   with the one-window code is [`web_url`]. Requests are routed against the code with
+//!   [`route_web`], which closes the window after too many wrong codes.
 //! - The update URL and its expected SHA-256 ([`set_update_url`]) are kept in `/handheld_ota`,
 //!   written by the mesh loop ([`take_settings_file`]); the WiFi name and password
 //!   ([`set_wifi`]) go to the station at once and wait for the prefs ([`take_wifi_for_prefs`]).
 //!   Only the UI changes them (with its [`UiCap`]): never the CLI, the companion protocol or the
 //!   web page.
 //!
-//! Neither the URL, the password nor the token is ever logged.
+//! Neither the URL, the password nor the code is ever logged.
 
 use core::cell::RefCell;
 
@@ -33,6 +34,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::chip::ota::{self, OtaError, OtaSession, SECTOR_LEN, Verified};
 use crate::handheld::wifi::{self, Hold, HoldGuard, WifiNow, WifiWant};
+use crate::pure::handheld_ota::code::{self, CODE_BYTES, CODE_LEN};
 use crate::pure::handheld_ota::config_file::{self, FILE_MAX};
 use crate::pure::handheld_ota::controller::{
     DecideError, Decided, Decision, KeyFacts, Machine, PackageInfo, Slot, Source, State,
@@ -43,6 +45,7 @@ use crate::pure::handheld_ota::pacing::FlashPacer;
 use crate::pure::handheld_ota::trust::Trust;
 use crate::pure::handheld_ota::url::{URL_MAX, parse_url};
 use crate::pure::handheld_ota::version;
+use crate::pure::handheld_ota::web::{Lockout, Route};
 use crate::pure::handheld_ota::wifi_policy::creds_usable;
 pub use crate::tdeck::ota_cap::UiCap;
 
@@ -398,21 +401,23 @@ pub fn decide(_cap: &UiCap, d: Decision, sha256: &[u8; 32]) -> Result<Decided, D
 
 // --- The web upload window ---------------------------------------------------------------------
 
-/// The token's random bytes (128 bits).
-const TOKEN_BYTES: usize = 16;
-/// The token as hex.
-pub(crate) type Token = HString<{ 2 * TOKEN_BYTES }>;
-/// `http://255.255.255.255/update#t=` and the token.
-pub type WebUrl = HString<64>;
+/// The window's code in its canonical form (eight Crockford base32 symbols, no hyphen).
+pub(crate) type Token = HString<CODE_LEN>;
+/// `http://255.255.255.255/u#XXXX-XXXX` (34 bytes) fits.
+pub type WebUrl = HString<48>;
 
 /// The web window's state.
 struct Window {
-    /// The token; empty (and wiped) while the window is closed.
+    /// The code; empty (and wiped) while the window is closed.
     token: Token,
     hold: Option<HoldGuard>,
     /// Seconds since boot when it opened, and of the last upload progress.
     opened_s: u32,
     last_s: u32,
+    /// Wrong codes seen in this window.
+    lockout: Lockout,
+    /// The window closed itself after too many wrong codes (until it is opened again).
+    locked_out: bool,
 }
 
 static WEB: Mutex<CriticalSectionRawMutex, RefCell<Window>> = Mutex::new(RefCell::new(Window {
@@ -420,6 +425,8 @@ static WEB: Mutex<CriticalSectionRawMutex, RefCell<Window>> = Mutex::new(RefCell
     hold: None,
     opened_s: 0,
     last_s: 0,
+    lockout: Lockout::new(),
+    locked_out: false,
 }));
 
 pub(crate) fn now_s() -> u32 {
@@ -427,21 +434,22 @@ pub(crate) fn now_s() -> u32 {
 }
 
 /// Opens or closes the web page's upload window. Opening (or reopening, which makes a new
-/// token) holds the WiFi, asks for the station, and makes a fresh token from the firmware's
-/// random generator; uploads are refused until a token was made. Closing drops the hold and
-/// wipes the token; an upload running stops at its next write. The window also closes itself
-/// after the OTA upload page's limits (10 minutes without upload progress, 20 minutes in all).
-/// Call from the main thread (the UI).
+/// code) holds the WiFi, asks for the station, and makes a fresh code of 40 bits from the
+/// firmware's random generator; uploads are refused until a code was made. Closing drops the
+/// hold and wipes the code; an upload running stops at its next write. The window also closes
+/// itself after the OTA upload page's limits (10 minutes without upload progress, 20 minutes
+/// in all) and after [`MAX_WRONG_CODES`](crate::pure::handheld_ota::web::MAX_WRONG_CODES)
+/// wrong codes ([`route_web`]). Call from the main thread (the UI).
 pub fn web_window(_cap: &UiCap, open: bool) {
     if open {
         use meshcore::rng::Rng as _;
-        let mut raw = Zeroizing::new([0u8; TOKEN_BYTES]);
+        let mut raw = Zeroizing::new([0u8; CODE_BYTES]);
         crate::RNG.rng().fill_bytes(&mut *raw);
+        let symbols = Zeroizing::new(code::from_bytes(&raw));
         let mut token = Zeroizing::new(Token::new());
-        for b in raw.iter() {
-            // 32 hex digits fit the capacity exactly.
-            let _ = token.push(hex(b >> 4));
-            let _ = token.push(hex(b & 0xf));
+        for &c in symbols.iter() {
+            // Eight symbols fit the capacity exactly.
+            let _ = token.push(char::from(c));
         }
         let hold = wifi::hold(Hold::WebWindow);
         wifi::want(WifiWant::Station);
@@ -453,6 +461,8 @@ pub fn web_window(_cap: &UiCap, open: bool) {
             w.hold = Some(hold);
             w.opened_s = now;
             w.last_s = now;
+            w.lockout = Lockout::new();
+            w.locked_out = false;
         });
         with(Machine::open_web);
         info!("ota: web upload window open");
@@ -479,15 +489,39 @@ pub(crate) fn close_window(why: &str) {
     }
 }
 
-const fn hex(n: u8) -> char {
-    match n {
-        0..=9 => (b'0' + n) as char,
-        _ => (b'a' + n - 10) as char,
+/// Routes a request with `f` (given the window's code, empty while it is closed) and counts a
+/// wrong code against the window: the code is read and the count kept under one lock, so no
+/// request is checked against the code after the window reached its limit. At the limit the
+/// window closes (the WiFi hold goes, as on any close) and the answer says so.
+pub(crate) fn route_web(f: impl FnOnce(&[u8]) -> Route) -> Route {
+    let (route, close) = WEB.lock(|w| {
+        let mut w = w.borrow_mut();
+        let code: &[u8] = if w.lockout.tripped() {
+            b""
+        } else {
+            w.token.as_bytes()
+        };
+        let r = f(code);
+        let (r, close) = w.lockout.count(r);
+        if close {
+            w.locked_out = true;
+        }
+        (r, close)
+    });
+    if close {
+        warn!("ota: too many wrong codes on the web page");
+        close_window("closed: too many wrong codes");
     }
+    route
 }
 
-/// The window's token (empty while closed), for the web page's gate.
-pub(crate) fn token() -> Zeroizing<Token> {
+/// Whether the window last closed itself after too many wrong codes (until it is opened again).
+pub fn web_locked_out() -> bool {
+    WEB.lock(|w| w.borrow().locked_out)
+}
+
+/// The window's code (empty while closed).
+fn token() -> Zeroizing<Token> {
     WEB.lock(|w| Zeroizing::new(w.borrow().token.clone()))
 }
 
@@ -513,20 +547,19 @@ pub fn web_window_left_s() -> Option<u32> {
     Some(crate::net::ota_http::OTA_LIMIT_S.saturating_sub(now_s().saturating_sub(opened)))
 }
 
-/// The page's address with the window's token, `http://<ip>/update#t=<token>`, while the
-/// window is open and the station has an address. A secret: show it on the device only.
+/// The page's address with the window's code, `http://<ip>/u#K7QM-2XPA`, while the window is
+/// open and the station has an address. A secret: show it on the device only.
 pub fn web_url() -> Option<Zeroizing<WebUrl>> {
     let WifiNow::Station { ip: [a, b, c, d] } = wifi::now() else {
         return None;
     };
     let token = token();
-    if token.is_empty() {
-        return None;
-    }
+    let symbols: Zeroizing<code::Code> = Zeroizing::new(token.as_bytes().try_into().ok()?);
+    let shown = Zeroizing::new(code::shown(&symbols));
     let mut url = Zeroizing::new(WebUrl::new());
     core::fmt::Write::write_fmt(
         &mut *url,
-        format_args!("http://{a}.{b}.{c}.{d}/update#t={}", token.as_str()),
+        format_args!("http://{a}.{b}.{c}.{d}/u#{}", shown.as_str()),
     )
     .ok()?;
     Some(url)

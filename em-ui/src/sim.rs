@@ -1116,9 +1116,12 @@ impl UiNode for FakeNode {
                 }
             }
             UpdateCmd::WebWindow(on) => {
+                if *on {
+                    v.web_closed = None;
+                }
                 v.web = on.then(|| WebWindow {
                     left_s: 600,
-                    url: Secret::from_str_lossy("http://192.168.1.50/update#t=3f9a1c2d4e5f6071"),
+                    url: Secret::from_str_lossy("http://192.168.1.50/u#K7QM-2XPA"),
                 });
             }
             UpdateCmd::Hotspot(_) => return Err(UpdateErr::Unavailable),

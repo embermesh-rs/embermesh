@@ -36,7 +36,7 @@ use crate::pure::handheld_ota::json::{
     self, Check, Info, Policy, Reason, Status, WifiMode, WifiState,
 };
 use crate::pure::handheld_ota::web::{
-    Extra, FORBIDDEN, HEAD_TIMEOUT_S, PACKAGE_HEADER, PAGE_CSP, Route, STAGED, route,
+    Extra, FORBIDDEN, HEAD_TIMEOUT_S, PACKAGE_HEADER, PAGE_CSP, Route, STAGED, WRONG_CODE, route,
     upload_failure,
 };
 use crate::pure::http::{HeadError, MAX_HEAD, parse_head, write_response};
@@ -59,7 +59,7 @@ const LISTENERS: usize = 2;
 const MIN_RATE: u32 = 4 * 1024;
 /// Slack on top of an upload's time at [`MIN_RATE`] (connection, read-back and hash).
 const SLACK_S: u32 = 60;
-/// Headers every answer carries: no caching, no sniffing, no referrer (the token is in the
+/// Headers every answer carries: no caching, no sniffing, no referrer (the code is in the
 /// address's fragment, which browsers never send, but the page's own address is no one's
 /// business either). No `Access-Control-Allow-*`.
 const HEADERS: [(&str, &str); 3] = [
@@ -365,20 +365,20 @@ async fn answer<'a>(
     out: &'a mut heapless::String<320>,
     unread: &mut usize,
 ) -> Option<Reply<'a>> {
-    let token = ota::token();
     let decision = {
         let Ok(head) = parse_head(&buf[..n]) else {
             return None;
         };
+        // Read before the window's lock: it reads the partition table.
+        let max = max_content();
         match Extra::read(&buf[..head_len]) {
-            Ok(extra) => route(&head, &extra, ip, token.as_bytes(), max_content()),
+            Ok(extra) => ota::route_web(|code| route(&head, &extra, ip, code, max)),
             Err(_) => Route::Reject {
                 status: 400,
                 body: "Bad request",
             },
         }
     };
-    drop(token);
     Some(match decision {
         Route::Page => Reply {
             status: 200,
@@ -421,13 +421,15 @@ async fn answer<'a>(
         Route::Reject { status, body } => {
             if decision == FORBIDDEN {
                 info!("ota web: request refused (gate)");
+            } else if decision == WRONG_CODE {
+                info!("ota web: request refused (wrong code)");
             }
             Reply::text(status, body)
         }
     })
 }
 
-/// `/api/info`: no password, no URL, no token.
+/// `/api/info`: no password, no URL, no code.
 fn info() -> Info<'static> {
     let (policy, key) = match crate::chip::ota::key_policy() {
         KeyPolicy::Release(k) => {

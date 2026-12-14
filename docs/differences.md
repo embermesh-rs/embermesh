@@ -453,10 +453,12 @@ from it:
   backlight.
 - **Firmware updates.** The T-Deck takes updates only through its own "Firmware update" app:
   the user turns on Web upload, which joins the saved WiFi and shows the upload page's address
-  (with a one-window token) on the screen; a browser on the same network uploads the `.ota`
-  file, and the image is installed only after the user decides on the device (a signed, newer
-  image: Restart now or Later; anything else: typing the first four characters of its SHA-256
-  within two minutes). Bluetooth updates are refused while the Bluetooth PIN is the default
+  with a one-window code (`http://<address>/u#K7QM-2XPA`: eight letters and digits, easy to
+  type, and a QR code of the address on request) on the screen; after five wrong codes the
+  window closes as if turned off on the device, and the next window has a new code. A browser
+  on the same network uploads the `.ota` file, and the image is installed only after the user
+  decides on the device (a signed, newer image: Restart now or Later; anything else: typing the
+  first four characters of its SHA-256 within two minutes). Bluetooth updates are refused while the Bluetooth PIN is the default
   one. `start ota` answers `Err: no OTA in this build - flash over USB`, as before the T-Deck
   had WiFi: there is no reboot into the OTA hotspot. The WiFi name and password typed in the
   app's settings are saved as ZephCore's `wifi.ssid` and `wifi.pwd` in `prefs.json` (a

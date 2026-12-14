@@ -1,6 +1,7 @@
 //! The firmware-update sheets: the decision about a verified image ("Update ready" for a signed,
-//! newer one; "Custom firmware" for anything unsigned, foreign-keyed or not newer) and the
-//! questions the update screens ask (restart, older version, discard).
+//! newer one; "Custom firmware" for anything unsigned, foreign-keyed or not newer), the
+//! questions the update screens ask (restart, older version, discard) and the web-upload
+//! address as a QR code ([`QrSheet`]).
 //!
 //! The decision sheet is the only place where a custom image can be installed, so it is built
 //! to resist a careless or hurried press and a spoofed screen:
@@ -27,9 +28,10 @@ use crate::format::fmt;
 use crate::geom::Rect;
 use crate::input::{InputEvent, Key};
 use crate::paint::Paint;
+use crate::qr::{self, QrBits};
 use crate::text::{self, Face};
 use crate::theme::{self, BG, CONTACTS, DIM, ERROR, FOCUS, INFO, SURFACE, TEXT, TEXT2};
-use crate::update::{Decision, PendingImage, Trust, Version, Via};
+use crate::update::{Decision, PendingImage, Secret, Trust, Version, Via, WEB_URL_MAX, WebWindow};
 use crate::widgets::{self, rect};
 
 /// Input is ignored for this long after a decision sheet appears.
@@ -929,6 +931,123 @@ impl Ask {
     }
 }
 
+/// The web-upload address as a QR code, over the whole screen, with the address and the code
+/// as text under it when they fit. Enter, Esc, Backspace or a tap closes it. It holds the
+/// address (with the window's code) only while it is up; both are wiped when it closes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QrSheet {
+    /// The address it shows.
+    pub url: Secret<WEB_URL_MAX>,
+    code: Secret<16>,
+    /// `None` when the address does not fit a QR code.
+    bits: Option<QrBits>,
+}
+
+/// Pixels a module at most.
+const QR_MAX_SCALE: u16 = 6;
+/// Height of the address line, the code line and the hint line under the code.
+const QR_ADDR_H: i32 = 13;
+const QR_CODE_H: i32 = 20;
+const QR_HINT_H: i32 = 14;
+/// Margin above the code and between the parts.
+const QR_TOP: i32 = 3;
+
+impl QrSheet {
+    /// The sheet for `w`'s address.
+    pub fn new(w: &WebWindow) -> Self {
+        QrSheet {
+            url: w.url.clone(),
+            code: Secret::from_str_lossy(w.code()),
+            bits: QrBits::encode(w.url.as_str()),
+        }
+    }
+
+    /// The encoded address, when it fits a QR code.
+    pub fn bits(&self) -> Option<&QrBits> {
+        self.bits.as_ref()
+    }
+
+    /// Pixels a module and the code's square (quiet zone included), centred at the top.
+    pub fn qr_rect(&self) -> Option<(u16, Rect)> {
+        let bits = self.bits.as_ref()?;
+        let room = 240 - QR_TOP - QR_ADDR_H - QR_CODE_H - QR_HINT_H - 2;
+        let scale = bits.scale_for(room as u16, QR_MAX_SCALE);
+        if scale == 0 {
+            return None;
+        }
+        let side = i32::from(bits.side(scale));
+        Some((scale, rect((320 - side) / 2, QR_TOP, side, side)))
+    }
+
+    /// One key or trackball event: Enter, Esc, Backspace or a click closes it.
+    pub fn input(&mut self, ev: InputEvent) -> SheetOut {
+        match ev {
+            InputEvent::Click | InputEvent::Key(Key::Enter | Key::Backspace | Key::Other(0x1B)) => {
+                SheetOut::No
+            }
+            _ => SheetOut::Stay,
+        }
+    }
+
+    /// Paints it over the whole screen.
+    pub fn paint(&self, p: &mut Paint<'_, '_>) {
+        let qr = self.qr_rect();
+        p.cell(
+            Rect::SCREEN,
+            |h| {
+                h.str(self.url.as_str()).bool(self.bits.is_some());
+            },
+            |c| {
+                c.fill_rect(Rect::SCREEN, BG);
+                let mut y = QR_TOP;
+                match (&self.bits, qr) {
+                    (Some(bits), Some((scale, r))) => {
+                        qr::paint(c, bits, r.x, r.y, scale);
+                        y += r.h as i32 + 2;
+                    }
+                    _ => {
+                        let r = rect(8, 60, 304, 40);
+                        widgets::paragraph_center(
+                            c,
+                            Face::Body,
+                            r,
+                            "The address is too long for a QR code.",
+                            TEXT2,
+                        );
+                        y = 110;
+                    }
+                }
+                let line = rect(0, y, 320, QR_ADDR_H);
+                // The address only when it fits on one line: a cut address would mislead.
+                if text::width(&Face::Mono.font(), self.url.as_str()) <= 312 {
+                    widgets::label_center(c, Face::Mono, line, self.url.as_str(), TEXT2);
+                }
+                y += QR_ADDR_H;
+                if !self.code.is_empty() {
+                    let t = fmt!(32, "Code {}", self.code.as_str());
+                    if text::width(&Face::LargeBold.font(), &t) <= 312 {
+                        widgets::label_center(
+                            c,
+                            Face::LargeBold,
+                            rect(0, y, 320, QR_CODE_H),
+                            &t,
+                            TEXT,
+                        );
+                    }
+                }
+                y += QR_CODE_H;
+                widgets::label_center(
+                    c,
+                    Face::Small,
+                    rect(0, y, 320, QR_HINT_H),
+                    "Enter, Esc or Bksp to close",
+                    DIM,
+                );
+            },
+        );
+    }
+}
+
 /// The sheet over the screen, if any.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FwSheet {
@@ -936,6 +1055,8 @@ pub enum FwSheet {
     Decide(alloc::boxed::Box<Decide>),
     /// A question.
     Ask(Ask),
+    /// The web-upload address as a QR code.
+    Qr(alloc::boxed::Box<QrSheet>),
 }
 
 impl FwSheet {
@@ -944,6 +1065,8 @@ impl FwSheet {
         match self {
             FwSheet::Decide(d) => d.hit(x, y),
             FwSheet::Ask(a) => a.hit(x, y),
+            // A tap anywhere closes the code.
+            FwSheet::Qr(_) => Hit::Slot(0),
         }
     }
 
@@ -956,6 +1079,7 @@ impl FwSheet {
                 }
             }
             FwSheet::Ask(a) => a.sel = i.min(1),
+            FwSheet::Qr(_) => {}
         }
     }
 
@@ -964,6 +1088,7 @@ impl FwSheet {
         match self {
             FwSheet::Decide(d) => d.paint(p, now),
             FwSheet::Ask(a) => a.paint(p),
+            FwSheet::Qr(q) => q.paint(p),
         }
     }
 
@@ -972,6 +1097,7 @@ impl FwSheet {
         match self {
             FwSheet::Decide(d) => d.layout().sheet,
             FwSheet::Ask(a) => a.geometry().0,
+            FwSheet::Qr(_) => Rect::SCREEN,
         }
     }
 
@@ -983,6 +1109,7 @@ impl FwSheet {
             }
             FwSheet::Decide(_) => "Up/Down move   Enter choose   Esc close",
             FwSheet::Ask(_) => "Up/Down move   Enter choose   Bksp cancel",
+            FwSheet::Qr(_) => "Enter, Esc or Bksp close",
         }
     }
 }

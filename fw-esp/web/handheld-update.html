@@ -32,6 +32,8 @@ main.band{padding-block:24px 48px}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}
 .hint{font-size:13px;color:var(--mute);margin:6px 0 0}
 label{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
+.code{display:block;width:100%;font:600 22px/1.2 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.12em;text-transform:uppercase;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px 12px;min-height:44px}
+.code::placeholder{color:var(--mute);opacity:.6}
 input[type=file]{display:block;width:100%;font:14px system-ui,sans-serif;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:6px}
 input[type=file]::file-selector-button,.btn{font:600 16px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;border-radius:10px;padding:11px 18px;min-height:44px;border:1px solid var(--line);background:var(--bg);color:var(--ink);cursor:pointer}
 input[type=file]::file-selector-button{margin-right:12px}
@@ -51,7 +53,8 @@ input[type=file]::file-selector-button{margin-right:12px}
 .sum{margin-top:14px;padding:12px 14px;border-radius:10px;background:var(--bg);border:1px solid var(--line)}
 progress{display:block;width:100%;height:10px;margin:14px 0 6px;accent-color:var(--vio)}
 #st{font-size:15px;min-height:1.55em;margin:0;overflow-wrap:anywhere}
-#err{color:var(--red);font-weight:600;font-size:15px;margin:8px 0 0;overflow-wrap:anywhere}
+#err,#cerr{color:var(--red);font-weight:600;font-size:15px;margin:8px 0 0;overflow-wrap:anywhere}
+#cerr:empty{display:none}
 [hidden]{display:none!important}
 .go{margin-top:14px}
 @media (max-width:600px){.card{padding:16px}}
@@ -65,6 +68,16 @@ progress{display:block;width:100%;height:10px;margin:14px 0 6px;accent-color:var
 </div></header>
 <main class="band"><div class="wrap">
 <noscript><p>This page needs JavaScript.</p></noscript>
+<section class="card" id="cc" aria-labelledby="hc" hidden>
+<h2 id="hc">Code shown on the device</h2>
+<form id="cform" autocomplete="off" novalidate>
+<label for="code">Code shown on the device</label>
+<input type="text" class="code" id="code" maxlength="16" placeholder="XXXX-XXXX" autocapitalize="characters" autocorrect="off" spellcheck="false" aria-describedby="ch cerr">
+<p class="hint" id="ch">Eight letters and digits, as on the device's Firmware update page, for example K7QM-2XPA. Turn on Web upload there to see it.</p>
+<p id="cerr" role="alert"></p>
+<button type="submit" class="btn primary go">Continue</button>
+</form>
+</section>
 <section class="card" aria-labelledby="h0">
 <h2 id="h0">This device</h2>
 <dl class="facts" id="info"></dl>
@@ -96,11 +109,18 @@ progress{display:block;width:100%;height:10px;margin:14px 0 6px;accent-color:var
 (function () {
   var $ = function (id) { return document.getElementById(id); };
   var HDR = 160, MAGIC = "EMBEROTA";
-  var token = "", info = null, file = null, check = null, seq = 0, busy = false, timer = 0, dead = false;
+  var token = "", info = null, file = null, check = null, seq = 0, busy = false, timer = 0, dead = false, wired = false;
 
-  var m = /[#&]t=([^&]*)/.exec(location.hash);
-  if (m) { try { token = decodeURIComponent(m[1]); } catch (e) { token = ""; } }
-  if (!/^[\w.~-]{1,128}$/.test(token)) token = "";
+  // The device's code: eight Crockford base32 symbols, shown as K7QM-2XPA. Read as the device
+  // reads it: any case, hyphens and spaces ignored, O as 0, I and L as 1. "" when it is not one.
+  function code(s) {
+    var c = String(s || "").toUpperCase().replace(/[-\s]/g, "").replace(/O/g, "0").replace(/[IL]/g, "1");
+    return /^[0-9A-HJKMNP-TV-Z]{8}$/.test(c) ? c : "";
+  }
+  var h = location.hash.slice(1);
+  try { h = decodeURIComponent(h); } catch (e) { h = ""; }
+  token = code(h);
+  // The code leaves the address bar and the history at once.
   if (location.hash) history.replaceState(null, "", location.pathname + location.search);
 
   function say(t) { $("st").textContent = t; }
@@ -122,7 +142,7 @@ progress{display:block;width:100%;height:10px;margin:14px 0 6px;accent-color:var
     return fetch(path, opt);
   }
   function httpMsg(s) {
-    if (s === 403) return "Uploads are off. Turn on Web upload on the device, then open the new address it shows.";
+    if (s === 403) return "The device refused the request. Open the address shown on the device.";
     if (s === 409) return "Another update is in progress, or the device is locked.";
     if (s === 413) return "The file is too large for this device.";
     if (s === 503) return "The device is still checking the running firmware. Wait a minute and try again.";
@@ -138,6 +158,33 @@ progress{display:block;width:100%;height:10px;margin:14px 0 6px;accent-color:var
     busy: "Another update is in progress.",
     declined: "Discarded on the device."
   };
+
+  // Asks for the code; `why` says what went wrong, if anything. Nothing is sent to the device
+  // until a code that reads as one is typed, so a page load never counts as a wrong code.
+  function askCode(why) {
+    clearTimeout(timer); timer = 0;
+    token = ""; setBusy(false);
+    $("cerr").textContent = why || "";
+    $("cc").hidden = false;
+    $("code").value = "";
+    $("code").focus();
+  }
+  // A 403 from the device: a wrong code (ask again), the window closed (say so, and take the
+  // new code once it is open again), or another refusal.
+  function refused(text) {
+    text = String(text || "");
+    resetCheck(); $("pg").hidden = true; say(""); fail("");
+    if (/^Wrong code/.test(text)) {
+      askCode("That code is not the one on the device. Check it and type it again.");
+    } else if (/closed/i.test(text)) {
+      askCode(/wrong codes/.test(text)
+        ? "Web upload closed on the device: too many wrong codes. Turn it on again there and type the new code."
+        : "Web upload is closed on the device. Turn it on again there and type the new code.");
+    } else {
+      dead = true; setBusy(false); fail(httpMsg(403));
+    }
+  }
+  async function why(r) { try { return await r.text(); } catch (e) { return ""; } }
 
   function setBusy(b) {
     busy = b;
@@ -192,6 +239,7 @@ progress{display:block;width:100%;height:10px;margin:14px 0 6px;accent-color:var
       say("Checking the file...");
       var r = await api("/api/check", { method: "POST", body: head, headers: { "Content-Type": "application/octet-stream", "X-Content-Length": String(file.size) } });
       if (mine !== seq) return;
+      if (r.status === 403) { refused(await why(r)); return; }
       if (!r.ok) { say(""); fail(httpMsg(r.status)); return; }
       var c = await r.json();
       if (mine !== seq) return;
@@ -251,8 +299,8 @@ progress{display:block;width:100%;height:10px;margin:14px 0 6px;accent-color:var
     };
     x.onload = function () {
       if (x.status === 202) { pg.value = 100; $("f").disabled = true; poll(); return; }
+      if (x.status === 403) { refused(x.responseText); return; }
       pg.hidden = true; say(""); fail(httpMsg(x.status));
-      if (x.status === 403) dead = true;
       setBusy(false);
     };
     x.send(file);
@@ -269,7 +317,7 @@ progress{display:block;width:100%;height:10px;margin:14px 0 6px;accent-color:var
     var next = true;
     try {
       var r = await api("/api/status");
-      if (r.status === 403) { dead = true; finish(httpMsg(403), true); setBusy(false); return; }
+      if (r.status === 403) { refused(await why(r)); return; }
       if (!r.ok) throw new Error("status " + r.status);
       var s = await r.json();
       fail("");
@@ -301,17 +349,18 @@ progress{display:block;width:100%;height:10px;margin:14px 0 6px;accent-color:var
   }
 
   async function start() {
-    if (!token) {
-      fail("Open the address shown on the device (it includes a code).");
-      return;
+    if (!wired) {
+      wired = true;
+      $("f").addEventListener("change", onFile);
+      $("up").addEventListener("click", upload);
     }
-    $("f").addEventListener("change", onFile);
-    $("up").addEventListener("click", upload);
     var d = $("info");
     try {
       var r = await api("/api/info");
-      if (!r.ok) { fail(httpMsg(r.status)); if (r.status === 403) dead = true; return; }
+      if (r.status === 403) { refused(await why(r)); return; }
+      if (!r.ok) { fail(httpMsg(r.status)); return; }
       info = await r.json();
+      d.textContent = "";
       row(d, "Board", String(info.board)); row(d, "Role", String(info.role));
       row(d, "Version", String(info.version));
       row(d, "Key", String(info.key));
@@ -320,10 +369,19 @@ progress{display:block;width:100%;height:10px;margin:14px 0 6px;accent-color:var
     } catch (e) {
       fail("Lost contact with the device. Reload the page to try again."); return;
     }
+    $("cc").hidden = true; $("cerr").textContent = "";
+    dead = false; fail("");
     setBusy(false);
     poll();
   }
-  start();
+  $("cform").addEventListener("submit", function (e) {
+    e.preventDefault();
+    var c = code($("code").value);
+    if (!c) { $("cerr").textContent = "A code is eight letters and digits, for example K7QM-2XPA."; return; }
+    token = c; $("cerr").textContent = "";
+    start();
+  });
+  if (token) start(); else askCode("");
 })();
 </script>
 </body>

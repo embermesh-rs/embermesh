@@ -1105,7 +1105,7 @@ mod tests {
         let mut w = view();
         w.web = Some(WebWindow {
             left_s: 1200,
-            url: Secret::from_str_lossy("http://10.0.0.5/update#t=00"),
+            url: Secret::from_str_lossy("http://10.0.0.5/u#0000-0000"),
         });
         r.stamp(&mut w);
         assert_eq!(w.rev, 2);
@@ -1114,7 +1114,7 @@ mod tests {
         r.stamp(&mut w2);
         assert_eq!(w2.rev, 2);
         // Its address arrives: a change.
-        w2.web.as_mut().unwrap().url = Secret::from_str_lossy("http://10.0.0.5/update#t=01");
+        w2.web.as_mut().unwrap().url = Secret::from_str_lossy("http://10.0.0.5/u#0000-0001");
         r.stamp(&mut w2);
         assert_eq!(w2.rev, 3);
         // An image's countdown ticking is not a change; the image is.

@@ -21,7 +21,7 @@ use crate::input::{InputEvent, Key};
 use crate::model::UiNode;
 use crate::paint::Paint;
 use crate::screens::apps::Open;
-use crate::screens::fwsheet::{self, Ask, AskKind, Decide, FwSheet, SheetOut};
+use crate::screens::fwsheet::{self, Ask, AskKind, Decide, FwSheet, QrSheet, SheetOut};
 use crate::screens::update::{self, Out, Row};
 use crate::update::{Decision, UpdateCmd, UpdateErr, UpdateState, UpdateView};
 
@@ -154,16 +154,30 @@ impl Ui {
                 }
                 _ => {}
             }
+            // The window closed itself for a reason the user should know (a toast when it
+            // happens, not for a view read the first time).
+            if let Some(why) = v.web_closed
+                && let Some(old) = &self.fw.view
+                && old.web_closed != Some(why)
+            {
+                self.fw_toast("Web upload closed", why.short(), true, FAIL_TOAST_MS);
+            }
         }
         // The decision sheet follows the image it was opened for, and goes when it is gone.
+        // The QR code goes as soon as the address it shows is no longer the window's.
         let mut close = false;
-        if let Some(FwSheet::Decide(d)) = self.fw.sheet.as_mut() {
-            match new.as_ref().map(|v| &v.state) {
+        match self.fw.sheet.as_mut() {
+            Some(FwSheet::Decide(d)) => match new.as_ref().map(|v| &v.state) {
                 Some(UpdateState::AwaitDecision(img)) if img.sha256 == d.img.sha256 => {
                     d.set_left(img.left_s, now);
                 }
                 _ => close = true,
+            },
+            Some(FwSheet::Qr(q)) => {
+                let web = new.as_ref().and_then(|v| v.web.as_ref());
+                close = web.is_none_or(|w| w.url != q.url);
             }
+            _ => {}
         }
         if close {
             self.fw.sheet = None;
@@ -217,9 +231,15 @@ impl Ui {
         }
     }
 
-    /// Opens the decision sheet when an image waits and the moment is right.
+    /// Opens the decision sheet when an image waits and the moment is right. It replaces the
+    /// QR code (the upload the code was for has arrived), never another sheet.
     pub(super) fn fw_pump(&mut self) {
-        if self.fw.sheet.is_some() || self.fw.decided || !self.screen_on || self.splash {
+        let other = self
+            .fw
+            .sheet
+            .as_ref()
+            .is_some_and(|s| !matches!(s, FwSheet::Qr(_)));
+        if other || self.fw.decided || !self.screen_on || self.splash {
             return;
         }
         let Some(UpdateState::AwaitDecision(img)) = self.fw.view.as_ref().map(|v| &v.state) else {
@@ -296,6 +316,7 @@ impl Ui {
         let out = match self.fw.sheet.as_mut() {
             Some(FwSheet::Decide(d)) => d.input(ev, now),
             Some(FwSheet::Ask(a)) => a.input(ev),
+            Some(FwSheet::Qr(q)) => q.input(ev),
             None => return,
         };
         self.fw_sheet_out(out, node);
@@ -310,6 +331,7 @@ impl Ui {
                 a.sel = i.min(1);
                 a.input(InputEvent::Key(Key::Enter))
             }
+            Some(FwSheet::Qr(q)) => q.input(InputEvent::Click),
             None => return,
         };
         self.fw_sheet_out(out, node);
@@ -494,9 +516,13 @@ impl Ui {
             }
             Out::Ask(kind) => self.fw.sheet = Some(FwSheet::Ask(Ask::new(kind))),
             Out::Review => self.fw_review(),
+            Out::Qr => {
+                if let Some(w) = v.web.as_ref().filter(|w| !w.url.is_empty()) {
+                    self.fw.sheet = Some(FwSheet::Qr(Box::new(QrSheet::new(w))));
+                }
+            }
             Out::Reject(text) => self.flash_msg(text, true, REFUSED_FLASH_MS),
         }
-        let _ = v;
         self.fw_follow();
     }
 
@@ -590,6 +616,15 @@ impl Ui {
                 "Type to edit  Up/Down field  Enter next  Left back"
             }
             _ => "Up/Down move   Enter choose   Bksp back",
+        }
+    }
+
+    /// Test hook: the QR code sheet, while it is up.
+    #[cfg(test)]
+    pub(crate) fn fw_qr(&self) -> Option<&QrSheet> {
+        match &self.fw.sheet {
+            Some(FwSheet::Qr(q)) => Some(q),
+            _ => None,
         }
     }
 

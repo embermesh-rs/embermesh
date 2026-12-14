@@ -664,7 +664,7 @@ fn the_web_row_shows_the_full_address_and_the_time_left() {
     )));
     assert!(rows.iter().any(|r| matches!(
         r,
-        Row::Mono { text } if text.as_str() == "http://192.168.1.50/update#t=3f9a1c2d4e5f6071"
+        Row::Mono { text } if text.as_str() == "http://192.168.1.50/u#K7QM-2XPA"
     )));
     ui.tick(&mut n, T + 31_000);
     assert!(rows_of(&ui).iter().any(|r| matches!(
@@ -675,6 +675,147 @@ fn the_web_row_shows_the_full_address_and_the_time_left() {
     assert!(ui.next_deadline().is_some_and(|d| d - (T + 31_000) <= 1000));
     key(&mut ui, &mut n, 13, T + 32_000);
     assert_eq!(n.update_cmds.last(), Some(&UpdateCmd::WebWindow(false)));
+}
+
+/// A UI on the update page with the web window open and the Show QR row focused.
+fn qr_row_ui() -> (FakeNode, Ui) {
+    let mut n = FakeNode::with_update();
+    let mut ui = update_page(&mut n);
+    ball(&mut ui, &mut n, 0, 1, T);
+    key(&mut ui, &mut n, 13, T);
+    ball(&mut ui, &mut n, 0, 1, T);
+    let rows = rows_of(&ui);
+    let focus = ui.fw_page_focus().expect("page");
+    assert!(matches!(
+        rows[focus],
+        Row::Action {
+            act: Act::ShowQr,
+            ..
+        }
+    ));
+    (n, ui)
+}
+
+/// The text the QR code on screen reads as, decoded from the rendered screen.
+fn scan(ui: &Ui) -> String {
+    let px = render_full(ui);
+    let mut img = rqrr::PreparedImage::prepare_from_greyscale(320, 240, |x, y| {
+        let i = (y * 320 + x) * 2;
+        // Black modules on white: the high byte of white is 0xFF, of black 0x00.
+        px[i]
+    });
+    let grids = img.detect_grids();
+    assert_eq!(grids.len(), 1, "one code on screen");
+    grids[0].decode().expect("decodes").1
+}
+
+#[test]
+fn show_qr_opens_the_address_as_a_code_that_scans() {
+    let (mut n, mut ui) = qr_row_ui();
+    assert!(!ui.fw_sheet_open());
+    key(&mut ui, &mut n, 13, T);
+    let q = ui.fw_qr().expect("QR up");
+    assert_eq!(q.url.as_str(), "http://192.168.1.50/u#K7QM-2XPA");
+    let bits = q.bits().expect("fits");
+    assert_eq!(bits.version(), 3);
+    // Whole pixels, 5 a module, with the four-module quiet zone, all on screen.
+    let (scale, r) = q.qr_rect().expect("fits the screen");
+    assert_eq!((scale, r.w, r.h), (5, 185, 185));
+    assert!(Rect::SCREEN.contains(r.x as i32 + 184, r.y as i32 + 184));
+    assert_eq!(scan(&ui), "http://192.168.1.50/u#K7QM-2XPA");
+    // The same through the firmware's strips.
+    assert_eq!(render_via_strips(&ui, 320 * 12), render_full(&ui));
+    // Nothing went to the node.
+    assert_eq!(n.update_cmds, [UpdateCmd::WebWindow(true)]);
+}
+
+#[test]
+fn the_qr_closes_on_enter_esc_backspace_and_a_tap() {
+    for close in [13u8, ESC, 8, 0] {
+        let (mut n, mut ui) = qr_row_ui();
+        key(&mut ui, &mut n, 13, T);
+        assert!(ui.fw_qr().is_some());
+        // Other keys and the trackball do nothing.
+        key(&mut ui, &mut n, b'q', T);
+        ball(&mut ui, &mut n, 0, 1, T);
+        assert!(ui.fw_qr().is_some(), "{close}");
+        if close == 0 {
+            // Past the touch lockout after a key press.
+            tap(&mut ui, &mut n, 10, 10, T + 2_000);
+        } else {
+            key(&mut ui, &mut n, close, T + 100);
+        }
+        assert!(!ui.fw_sheet_open(), "{close}");
+        // Back on the page, the window still open.
+        assert!(ui.fw_page_rows().is_some());
+        assert_eq!(n.update_cmds, [UpdateCmd::WebWindow(true)], "{close}");
+    }
+}
+
+#[test]
+fn the_qr_goes_when_the_window_closes_or_its_code_changes() {
+    let (mut n, mut ui) = qr_row_ui();
+    key(&mut ui, &mut n, 13, T);
+    n.set_update(|v| v.web.as_mut().expect("open").left_s = 300);
+    ui.sync(&mut n, T + 10);
+    assert!(ui.fw_qr().is_some(), "a countdown is no change");
+    n.set_update(|v| {
+        v.web.as_mut().expect("open").url =
+            Secret::from_str_lossy("http://192.168.1.50/u#0000-0000")
+    });
+    ui.sync(&mut n, T + 20);
+    assert!(!ui.fw_sheet_open(), "a new code");
+    let (mut n, mut ui) = qr_row_ui();
+    key(&mut ui, &mut n, 13, T);
+    n.set_update(|v| {
+        v.web = None;
+        v.web_closed = Some(WebClosed::WrongCodes);
+    });
+    ui.sync(&mut n, T + 20);
+    assert!(!ui.fw_sheet_open(), "the window closed");
+    assert!(ui.toast_open());
+    assert!(rows_of(&ui).iter().any(|r| matches!(
+        r,
+        Row::Text { text, .. } if text.as_str() == "Web upload closed: too many wrong codes."
+    )));
+    // Opening the window again clears the reason.
+    for _ in 0..6 {
+        ball(&mut ui, &mut n, 0, -1, T + 30);
+    }
+    ball(&mut ui, &mut n, 0, 1, T + 30);
+    assert_eq!(focus_label(&ui), "Web upload");
+    key(&mut ui, &mut n, 13, T + 40);
+    assert_eq!(n.update_cmds.last(), Some(&UpdateCmd::WebWindow(true)));
+    assert!(!rows_of(&ui).iter().any(|r| matches!(r, Row::Text { .. })));
+}
+
+#[test]
+fn the_decision_replaces_the_qr() {
+    let (mut n, mut ui) = qr_row_ui();
+    key(&mut ui, &mut n, 13, T);
+    n.set_update(|v| v.state = UpdateState::AwaitDecision(signed_image()));
+    ui.sync(&mut n, T + 10);
+    assert!(ui.fw_qr().is_none());
+    assert!(ui.fw_decision().is_some());
+}
+
+#[test]
+fn no_qr_row_without_an_address() {
+    let mut n = FakeNode::with_update();
+    n.set_update(|v| {
+        v.web = Some(WebWindow {
+            left_s: 60,
+            url: Secret::new(),
+        })
+    });
+    let ui = update_page(&mut n);
+    assert!(!rows_of(&ui).iter().any(|r| matches!(
+        r,
+        Row::Action {
+            act: Act::ShowQr,
+            ..
+        }
+    )));
 }
 
 #[test]
@@ -1247,6 +1388,6 @@ fn the_web_address_shows_once_the_wifi_has_one() {
     };
     assert!(!mono(&v), "no empty address row while joining");
     v.wifi = WifiView::Station { ip: [10, 0, 0, 2] };
-    v.web.as_mut().expect("open").url = Secret::from_str_lossy("http://10.0.0.2/update#t=00");
+    v.web.as_mut().expect("open").url = Secret::from_str_lossy("http://10.0.0.2/u#0000-0000");
     assert!(mono(&v));
 }

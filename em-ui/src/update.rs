@@ -296,8 +296,42 @@ pub enum WifiView {
 pub struct WebWindow {
     /// Seconds until it closes.
     pub left_s: u32,
-    /// The page address with the token fragment, `http://192.168.1.50/update#t=3f9a...`.
+    /// The page address with the window's code as its fragment, `http://192.168.1.50/u#K7QM-2XPA`;
+    /// empty until the Wi-Fi has an address.
     pub url: Secret<WEB_URL_MAX>,
+}
+
+impl WebWindow {
+    /// The window's code: the address's fragment (`K7QM-2XPA`), empty when there is none.
+    pub fn code(&self) -> &str {
+        self.url
+            .as_str()
+            .split_once('#')
+            .map_or("", |(_, code)| code)
+    }
+}
+
+/// Why the web-upload window closed by itself, when the user should know.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WebClosed {
+    /// Too many requests came with a wrong code: someone may be guessing it.
+    WrongCodes,
+}
+
+impl WebClosed {
+    /// The words for the page and a toast.
+    pub const fn text(self) -> &'static str {
+        match self {
+            WebClosed::WrongCodes => "Web upload closed: too many wrong codes.",
+        }
+    }
+
+    /// The reason alone, for a toast titled "Web upload closed".
+    pub const fn short(self) -> &'static str {
+        match self {
+            WebClosed::WrongCodes => "Too many wrong codes.",
+        }
+    }
 }
 
 /// What the settings hold, for the form. Nothing secret comes back except what the user typed
@@ -427,6 +461,8 @@ pub struct UpdateView {
     pub wifi: WifiView,
     /// The web-upload window, while open.
     pub web: Option<WebWindow>,
+    /// Why the web-upload window last closed by itself, until it is opened again.
+    pub web_closed: Option<WebClosed>,
     /// Seconds left of the Bluetooth upload window, while open.
     pub ble_left_s: Option<u32>,
     /// The saved settings.
@@ -452,6 +488,7 @@ impl UpdateView {
             confirm_left_s: None,
             wifi: WifiView::Off,
             web: None,
+            web_closed: None,
             ble_left_s: None,
             settings: UpdateSettings::default(),
             state: UpdateState::Idle,
@@ -738,14 +775,32 @@ mod tests {
         let mut v = UpdateView::idle("0.9.2");
         v.web = Some(WebWindow {
             left_s: 5,
-            url: Secret::from_str_lossy("http://10.0.0.2/update#t=abcd"),
+            url: Secret::from_str_lossy("http://10.0.0.2/u#K7QM-2XPA"),
         });
         v.wifi = WifiView::Hotspot {
             ssid: String::try_from("EmberMesh").unwrap(),
             key: Secret::from_str_lossy("sekret"),
         };
         let text = format!("{v:?}");
-        assert!(!text.contains("abcd") && !text.contains("sekret"), "{text}");
+        assert!(
+            !text.contains("K7QM") && !text.contains("2XPA") && !text.contains("sekret"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_code_is_the_address_fragment() {
+        let w = |url: &str| WebWindow {
+            left_s: 1,
+            url: Secret::from_str_lossy(url),
+        };
+        assert_eq!(w("http://10.0.0.2/u#K7QM-2XPA").code(), "K7QM-2XPA");
+        assert_eq!(w("http://10.0.0.2/u").code(), "");
+        assert_eq!(w("").code(), "");
+        assert_eq!(
+            WebClosed::WrongCodes.text(),
+            "Web upload closed: too many wrong codes."
+        );
     }
 
     #[test]
