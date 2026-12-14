@@ -48,7 +48,11 @@ pub mod softap;
 pub mod tcp_companion;
 #[cfg(feature = "wifi-station")]
 pub mod tls;
-#[cfg(any(feature = "wifi-station", feature = "companion-wifi"))]
+#[cfg(any(
+    feature = "wifi-station",
+    feature = "companion-wifi",
+    feature = "handheld-ota"
+))]
 pub mod wifi;
 
 /// Why bringing the network up failed. The mesh runs on without it in every case.
@@ -124,11 +128,14 @@ pub(crate) fn apply_max_tx_power(ctl: &mut esp_radio::wifi::WifiController<'_>, 
     }
 }
 
-/// The WiFi driver's buffers next to BLE (feature `companion-wifi`): 8 static and 16 dynamic RX
-/// buffers, 16 dynamic TX buffers, A-MPDU on receive and off on transmit. A little more than the
-/// coexistence trial's 6/12/12 (which also had TLS sessions in internal RAM); provisional until
-/// the hardware test measures the internal heap with both radios up.
-#[cfg(all(target_os = "none", feature = "companion-wifi"))]
+/// The WiFi driver's buffers next to BLE (features `companion-wifi` and `handheld-ota`): 8 static
+/// and 16 dynamic RX buffers, 16 dynamic TX buffers, A-MPDU on receive and off on transmit. A
+/// little more than the coexistence trial's 6/12/12 (which also had TLS sessions in internal
+/// RAM); provisional until the hardware test measures the internal heap with both radios up.
+#[cfg(all(
+    target_os = "none",
+    any(feature = "companion-wifi", feature = "handheld-ota")
+))]
 pub fn coex_wifi_config(c: esp_radio::wifi::ControllerConfig) -> esp_radio::wifi::ControllerConfig {
     c.with_static_rx_buf_num(8)
         .with_dynamic_rx_buf_num(16)

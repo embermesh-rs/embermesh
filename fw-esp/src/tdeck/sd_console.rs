@@ -13,6 +13,16 @@
 //! | `sd dump <n>` | (`sd-bench` only) hex-dumps `BACKUPS/BACKUPnn.AGE` to the log |
 //! | `sd rm <n>` | (`sd-bench` only) deletes `BACKUPS/BACKUPnn.AGE` |
 //!
+//! With `handheld-ota`, `wifi ...` lines drive the on-demand WiFi for bench tests, until the UI
+//! does (`crate::handheld::wifi`):
+//!
+//! | line | does |
+//! |---|---|
+//! | `wifi sta` / `wifi hotspot` / `wifi off` | `want(Station)`, `want(Hotspot)`, `want(Off)` |
+//! | `wifi hold` / `wifi release` | takes a `Hold::Fetch` / drops the newest hold |
+//! | `wifi status` | the WiFi state (the address, never a key), the holds and the internal heap |
+//! | `wifi mem` / `wifi mem reset` | internal heap free and lowest (`verbose-logs`), main stack |
+//!
 //! The passphrase of a backup is shown on the screen only (and logged in the `sd-bench` build).
 
 use core::fmt::Write as _;
@@ -33,6 +43,9 @@ pub struct SdConsole {
     line: heapless::Vec<u8, LINE_MAX>,
     fwd: heapless::Deque<u8, FWD_MAX>,
     last_cr: bool,
+    /// The holds taken with `wifi hold`.
+    #[cfg(feature = "handheld-ota")]
+    holds: heapless::Vec<crate::handheld::wifi::HoldGuard, 4>,
 }
 
 impl core::fmt::Debug for SdConsole {
@@ -49,6 +62,8 @@ impl SdConsole {
             line: heapless::Vec::new(),
             fwd: heapless::Deque::new(),
             last_cr: false,
+            #[cfg(feature = "handheld-ota")]
+            holds: heapless::Vec::new(),
         }
     }
 
@@ -81,6 +96,11 @@ impl SdConsole {
         let line = core::mem::take(&mut self.line);
         if let Some(cmd) = line.strip_prefix(b"sd ") {
             self.command(cmd);
+            return;
+        }
+        #[cfg(feature = "handheld-ota")]
+        if let Some(cmd) = line.strip_prefix(b"wifi ") {
+            self.wifi_command(cmd);
             return;
         }
         for &c in line.iter().chain(core::iter::once(&b'\r')) {
@@ -158,6 +178,56 @@ impl SdConsole {
             Ok(()) => write!(r, "OK {c:?}"),
             Err(e) => write!(r, "ERR {e:?}"),
         };
+        self.reply(r.as_bytes());
+    }
+}
+
+#[cfg(feature = "handheld-ota")]
+impl SdConsole {
+    /// A `wifi ...` line (see the module docs). Never prints the SSID, the password or a key.
+    fn wifi_command(&mut self, cmd: &[u8]) {
+        use crate::handheld::wifi::{self, Hold, WifiWant};
+        let mut r = heapless::String::<160>::new();
+        match cmd {
+            b"sta" => wifi::want(WifiWant::Station),
+            b"hotspot" => wifi::want(WifiWant::Hotspot),
+            b"off" => wifi::want(WifiWant::Off),
+            b"hold" => {
+                if self.holds.push(wifi::hold(Hold::Fetch)).is_err() {
+                    self.reply(b"ERR wifi: too many holds");
+                    return;
+                }
+            }
+            b"release" => {
+                self.holds.pop();
+            }
+            b"status" => {}
+            b"mem" | b"mem reset" => {
+                #[cfg(feature = "verbose-logs")]
+                {
+                    let (free, low) = wifi::internal_low(cmd == b"mem reset");
+                    let _ = write!(r, "internal free={free} low={low}");
+                }
+                #[cfg(not(feature = "verbose-logs"))]
+                let _ = write!(r, "internal free={}", wifi::internal_free());
+                if let Some((size, free)) = crate::chip::sysmem::main_stack() {
+                    let _ = write!(r, " stack size={size} untouched={free}");
+                }
+                self.reply(r.as_bytes());
+                return;
+            }
+            _ => {
+                self.reply(b"ERR wifi: sta, hotspot, off, hold, release, status, mem, mem reset");
+                return;
+            }
+        }
+        let _ = write!(
+            r,
+            "OK {:?} holds={} internal_free={}",
+            wifi::now(),
+            wifi::holds(),
+            wifi::internal_free()
+        );
         self.reply(r.as_bytes());
     }
 }

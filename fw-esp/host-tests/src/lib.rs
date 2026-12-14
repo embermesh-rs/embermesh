@@ -58,3 +58,15 @@ mod net {
     pub mod tls;
     pub mod wifi;
 }
+
+/// The handheld's URL host limit is the TLS layer's, which the firmware hands the host to.
+#[cfg(test)]
+mod handheld_limits {
+    #[test]
+    fn the_url_host_limit_is_the_tls_limit() {
+        assert_eq!(
+            crate::pure::handheld_ota::url::HOST_MAX,
+            crate::net::tls::HOST_MAX
+        );
+    }
+}

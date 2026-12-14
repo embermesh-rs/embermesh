@@ -65,7 +65,8 @@ impl Chip {
 
     /// Image size in bytes above which the build fails. On the ESP32-S3 it is the size of the
     /// `.bin` (flash from the application base) against the smallest OTA slot (the XIAO's
-    /// `ota_1`), so every image can be installed into either slot.
+    /// `ota_1`), so every image can be installed into either slot. A board with larger slots can
+    /// set its own limit ([`Board::fail_bytes`]); [`Image::fail_bytes`] picks the one that applies.
     pub const fn fail_bytes(self) -> u32 {
         match self {
             Chip::Nrf52840 => 640 * 1024,
@@ -106,6 +107,18 @@ pub enum Board {
 }
 
 impl Board {
+    /// The board's own fail limit in bytes, in place of its chip's ([`Chip::fail_bytes`]); `None`
+    /// for the chip's. The LilyGo T-Deck (16 MB flash, its own partition table) fails at its
+    /// smaller OTA slot, `ota_1` (0x7BC000 in `fw-esp/partitions/lilygo_tdeck.csv`): its image
+    /// carries the display UI, BLE and the WiFi driver, larger than the XIAO's `ota_1`, and it is
+    /// never installed on another board (its app descriptor names the board).
+    pub const fn fail_bytes(self) -> Option<u32> {
+        match self {
+            Board::LilygoTdeck => Some(0x7B_C000),
+            _ => None,
+        }
+    }
+
     /// Every board, in table order.
     pub const ALL: [Board; 11] = [
         Board::Xiao,
@@ -373,6 +386,10 @@ pub enum Feature {
     /// which includes `tdeck-ui`, `dev-stats` and `verbose-logs`). Only the debug-only
     /// `lilygo_tdeck_ui_stress` row has it: never shipped, released or signed.
     UiStress,
+    /// The handheld's on-demand WiFi next to BLE and its OTA groundwork (`fw-esp`
+    /// `handheld-ota`, which includes `tdeck-ui` and the OTA hotspot `ota-ap`; the T-Deck
+    /// companion only).
+    HandheldOta,
 }
 
 impl Feature {
@@ -394,6 +411,7 @@ impl Feature {
             Feature::CompanionWifi => "companion-wifi",
             Feature::TdeckUi => "tdeck-ui",
             Feature::UiStress => "ui-stress",
+            Feature::HandheldOta => "handheld-ota",
         }
     }
 }
@@ -628,7 +646,14 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 868;
 /// lists, custom radio, the danger zone) and the backlight's pulse dimmer: measured 1390.5 KiB
 /// (1,423,824 bytes), about 71 KiB more; 1408 KiB is that plus 16 KiB, rounded up to the next
 /// 8 KiB.
-const ESP_TDECK_TARGET: u32 = 1408;
+/// Raised from 1408 to 1848 KiB for the handheld's on-demand WiFi and OTA groundwork
+/// (`handheld-ota`): the WiFi driver blobs with coexistence, the TCP/IP stack with DHCP, the OTA
+/// hotspot with its DHCP server and upload page, the slot writer, the WiFi manager and its
+/// network thread: measured 1783.5 KiB (1,826,272 bytes), about 393 KiB more. That is over the
+/// chip-wide 1776 KiB limit (the XIAO's `ota_1`), so the T-Deck fails at its own smaller OTA
+/// slot instead ([`Board::fail_bytes`], 7920 KiB). 1848 KiB is the measured size plus 64 KiB,
+/// for the URL fetcher, TLS and the web page that build on it.
+const ESP_TDECK_TARGET: u32 = 1848;
 
 use Board::{
     HeltecT1, HeltecT096, LilygoTdeck, Rak3112, Rak3401, Rak4631, Techo, Xiao, Xiao54,
@@ -1114,7 +1139,7 @@ pub const IMAGES: [Image; 74] = [
         LilygoTdeck,
         Companion,
         "lilygo_tdeck_companion",
-        &[Feature::TdeckUi],
+        &[Feature::TdeckUi, Feature::HandheldOta],
         ESP_BASE,
         ESP_TDECK_TARGET,
     ),
@@ -1130,6 +1155,17 @@ pub const IMAGES: [Image; 74] = [
         0,
     ),
 ];
+
+impl Image {
+    /// Image size in bytes above which the build fails: the board's own limit where it has one
+    /// ([`Board::fail_bytes`]), else the chip's ([`Chip::fail_bytes`]).
+    pub const fn fail_bytes(&self) -> u32 {
+        match self.board.fail_bytes() {
+            Some(b) => b,
+            None => self.chip.fail_bytes(),
+        }
+    }
+}
 
 /// Finds the image for a board and role.
 pub fn find(board: Board, role: Role) -> Option<&'static Image> {
@@ -1379,6 +1415,7 @@ mod tests {
                                 | Feature::CompanionWifi
                                 | Feature::TdeckUi
                                 | Feature::UiStress
+                                | Feature::HandheldOta
                         ),
                         "{} has {f}",
                         i.bin
@@ -1449,6 +1486,13 @@ mod tests {
             // on the T-Deck's debug-only row.
             assert_eq!(
                 i.features.contains(&Feature::TdeckUi),
+                i.board == Board::LilygoTdeck && i.role == Role::Companion,
+                "{}",
+                i.bin
+            );
+            // The handheld WiFi and OTA groundwork exactly on the T-Deck companion.
+            assert_eq!(
+                i.features.contains(&Feature::HandheldOta),
                 i.board == Board::LilygoTdeck && i.role == Role::Companion,
                 "{}",
                 i.bin
@@ -1591,8 +1635,9 @@ mod tests {
             )
         );
         assert!(t.shipped && !t.release);
-        assert_eq!(t.features, &[Feature::TdeckUi]);
-        assert!(t.target_kib > 0 && t.target_kib * 1024 < Chip::Esp32s3.fail_bytes());
+        assert_eq!(t.features, &[Feature::TdeckUi, Feature::HandheldOta]);
+        assert!(t.target_kib > 0 && t.target_kib * 1024 < t.fail_bytes());
+        assert_eq!(t.fail_bytes(), 0x7B_C000);
         for i in IMAGES.iter().filter(|i| i.board != Board::LilygoTdeck) {
             assert!(!i.features.contains(&Feature::TdeckUi), "{}", i.bin);
         }
@@ -1692,7 +1737,9 @@ mod tests {
             assert!(i.shipped && i.base == 0x10000, "{}", i.bin);
             let want: &[Feature] = match i.role {
                 // The T-Deck companion: the display UI, no OTA hotspot.
-                Role::Companion if i.board == Board::LilygoTdeck => &[Feature::TdeckUi],
+                Role::Companion if i.board == Board::LilygoTdeck => {
+                    &[Feature::TdeckUi, Feature::HandheldOta]
+                }
                 // The station images: the upload page runs on the station, no hotspot.
                 Role::Observer | Role::RepeaterUplink | Role::RoomServerUplink => &[Feature::Wifi],
                 Role::Companion => &[Feature::Ota, Feature::CompanionWifi],
@@ -1749,11 +1796,7 @@ mod tests {
         }
         assert_eq!(Role::Repeater.base(), Role::Repeater);
         for i in &esp {
-            assert!(
-                i.target_kib * 1024 < Chip::Esp32s3.fail_bytes(),
-                "{}",
-                i.bin
-            );
+            assert!(i.target_kib * 1024 < i.fail_bytes(), "{}", i.bin);
         }
         assert_eq!(Role::Observer.min_free_kib(), 64);
         for b in [
@@ -1819,8 +1862,54 @@ mod tests {
             IMAGES
                 .iter()
                 .filter(|i| i.chip == Chip::Esp32s3)
-                .all(|i| i.base == ESP_BASE && i.target_kib * 1024 < smallest)
+                .all(|i| i.base == ESP_BASE && i.target_kib * 1024 < i.fail_bytes())
         );
+        // Without a board limit, every ESP32-S3 image fits the smallest slot of all tables.
+        for i in IMAGES.iter().filter(|i| i.chip == Chip::Esp32s3) {
+            if i.board.fail_bytes().is_none() {
+                assert!(i.target_kib * 1024 < smallest, "{}", i.bin);
+            }
+        }
+    }
+
+    /// The smallest app slot of one partition table in `fw-esp/partitions`.
+    fn smallest_slot(file: &str) -> u32 {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fw-esp/partitions");
+        let num = |s: &str| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).unwrap();
+        let text = std::fs::read_to_string(dir.join(file)).unwrap();
+        text.lines()
+            .map(|l| l.split('#').next().unwrap().split(',').collect::<Vec<_>>())
+            .filter(|c| c.len() == 5 && c[1].trim() == "app")
+            .map(|c| num(c[4]))
+            .min()
+            .unwrap()
+    }
+
+    /// A board's own fail limit is the smallest OTA slot of its own partition table, and only
+    /// the T-Deck has one: every other image keeps its chip's limit.
+    #[test]
+    fn board_fail_limits_follow_their_own_slots() {
+        assert_eq!(Board::LilygoTdeck.fail_bytes(), Some(0x7B_C000));
+        assert_eq!(smallest_slot("lilygo_tdeck.csv"), 0x7B_C000);
+        // Larger than the chip-wide limit, so the override only ever loosens the T-Deck's gate.
+        assert!(0x7B_C000 > Chip::Esp32s3.fail_bytes());
+        for b in Board::ALL {
+            if b != Board::LilygoTdeck {
+                assert_eq!(b.fail_bytes(), None, "{b}");
+            }
+        }
+        for i in IMAGES {
+            let want = if i.board == Board::LilygoTdeck {
+                0x7B_C000
+            } else {
+                i.chip.fail_bytes()
+            };
+            assert_eq!(i.fail_bytes(), want, "{}", i.bin);
+        }
+        // The chip-wide limits are unchanged.
+        assert_eq!(Chip::Esp32s3.fail_bytes(), 0x1B_C000);
+        assert_eq!(Chip::Nrf52840.fail_bytes(), 640 * 1024);
+        assert_eq!(Chip::Nrf54l15.fail_bytes(), 0x14_A000);
     }
 
     #[test]
@@ -1866,6 +1955,7 @@ mod tests {
         );
         assert_eq!(Feature::Wifi.name(), "wifi");
         assert_eq!(Feature::CompanionWifi.name(), "companion-wifi");
+        assert_eq!(Feature::HandheldOta.name(), "handheld-ota");
         assert_eq!(Role::parse("nope"), None);
     }
 

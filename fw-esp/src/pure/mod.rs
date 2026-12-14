@@ -16,6 +16,10 @@ pub mod esp_reset;
 // The T-Deck GPS probe, only in the T-Deck build and the host tests (as `sd_policy` below).
 #[cfg(any(feature = "tdeck-ui", not(target_os = "none")))]
 pub mod gps_probe;
+// The handheld's OTA logic, only in the T-Deck's `handheld-ota` build and the host tests (as
+// `sd_policy` below).
+#[cfg(any(feature = "handheld-ota", not(target_os = "none")))]
+pub mod handheld_ota;
 #[path = "../../../fw-nrf/src/pure/health.rs"]
 pub mod health;
 pub mod http;

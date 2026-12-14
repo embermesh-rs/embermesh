@@ -356,7 +356,7 @@ pub fn build(tools: &Tools, img: &Image, dev: bool, opts: &Options) -> Result<Bu
     let target = kib_bytes("--target-kib", opts.target_kib.unwrap_or(img.target_kib))?;
     let fail = match opts.fail_kib {
         Some(k) => kib_bytes("--fail-kib", k)?,
-        None => chip.fail_bytes(),
+        None => img.fail_bytes(),
     };
     let mut warned = false;
     print!(
@@ -799,9 +799,10 @@ pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built>
     let target = kib_bytes("--target-kib", opts.target_kib.unwrap_or(img.target_kib))?;
     let fail = match opts.fail_kib {
         Some(k) => kib_bytes("--fail-kib", k)?,
-        None => chip.fail_bytes(),
+        None => img.fail_bytes(),
     };
-    let region = chip.limit() - img.base;
+    // The image's slot: the chip's window, or the board's own larger limit (the T-Deck).
+    let region = img.fail_bytes().max(chip.limit() - img.base);
     let mut warned = false;
     print!(
         "    flash: {used} bytes ({} KiB) of {region} ({} KiB free)",

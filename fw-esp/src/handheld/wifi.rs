@@ -1,0 +1,640 @@
+//! The handheld's on-demand WiFi, next to BLE through esp-radio's coexistence.
+//!
+//! Nothing runs until something asks for the WiFi ([`want`]). The first request creates the
+//! network thread (an esp-rtos thread of its own, below the mesh thread, so later TLS work never
+//! delays the mesh) with its executor, the embassy-net stack (DHCP) and the stack's runner; they
+//! stay for the rest of the run. The WiFi driver itself is started for each use and stopped
+//! after it: esp-radio 1.0.0-beta.1 has no public start or stop on its controller, so the
+//! manager creates a [`WifiController`] when the WiFi is wanted and drops it (which stops and
+//! de-initialises the driver and gives its memory back) when it is not. The stack keeps its
+//! interface across these; it sees the link go down and up.
+//!
+//! - [`want`] sets what the WiFi should do: off, a station on the `wifi.ssid` / `wifi.pwd` read
+//!   at boot ([`install`]), or a hotspot (not built yet: [`WifiNow::Error`] with
+//!   [`WifiErr::Unsupported`]). Switching stops the current mode before the next starts.
+//! - [`now`] tells what it is doing.
+//! - [`hold`] keeps the WiFi wanted for a reason ([`Hold`]) until its guard drops. While a hold is
+//!   active the station runs without modem sleep; without one it runs the minimum modem sleep,
+//!   and the WiFi turns itself off 10 minutes after the last request or hold
+//!   ([`crate::pure::handheld_ota::wifi_policy`]).
+//! - [`stack`] is the TCP/IP stack, for tasks on the network thread.
+//!
+//! The SSID and the password are never logged (the station loop logs the SSID's length).
+
+use core::cell::{Cell, RefCell};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+
+use embassy_executor::Spawner;
+use embassy_futures::select::select;
+use embassy_net::{Config, DhcpConfig, Runner, Stack, StackResources};
+use embassy_sync::blocking_mutex::Mutex;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
+use embassy_time::{Duration, Instant, Timer, with_timeout};
+use esp_alloc::MemoryCapability;
+use esp_hal::peripherals::WIFI;
+use esp_radio::wifi::{ControllerConfig, Interface, PowerSaveMode, WifiController};
+use heapless::String as HString;
+use log::{error, info, warn};
+use static_cell::StaticCell;
+use zeroize::Zeroizing;
+
+use crate::net::wifi::{field, handheld_creds_set, handheld_station, set_handheld_creds};
+use crate::pure::handheld_ota::wifi_policy::{PowerSave, creds_usable, off_in_ms, power_save};
+use crate::pure::net_limits;
+
+/// What the WiFi should do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WifiWant {
+    /// Off.
+    Off,
+    /// A station on the stored network.
+    Station,
+    /// The handheld's own hotspot.
+    Hotspot,
+}
+
+/// Why the WiFi is not doing what it was asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WifiErr {
+    /// No SSID is stored (`wifi.ssid`).
+    NoCredentials,
+    /// The stored SSID or password can never join (too long, or a password under 8 bytes).
+    BadCredentials,
+    /// The hotspot is not built yet.
+    Unsupported,
+    /// The WiFi driver did not start.
+    RadioInit,
+    /// The internal heap cannot hold the network thread or the stack.
+    NoMemory,
+    /// The network thread or a task on it could not start (no WiFi peripheral was handed over).
+    Thread,
+}
+
+/// What the WiFi is doing.
+#[derive(Clone, PartialEq, Eq)]
+pub enum WifiNow {
+    /// Off.
+    Off,
+    /// Joining the stored network, or waiting for an address.
+    Joining,
+    /// Joined, with this IPv4 address.
+    Station {
+        /// The address the network leased.
+        ip: [u8; 4],
+    },
+    /// The hotspot is up.
+    Hotspot {
+        /// Its SSID.
+        ssid: &'static str,
+        /// Its one-session WPA2 key (wiped when dropped; never in `Debug`).
+        key: Zeroizing<HString<16>>,
+    },
+    /// Stopped by an error until the next request.
+    Error(WifiErr),
+}
+
+impl core::fmt::Debug for WifiNow {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Off => f.write_str("Off"),
+            Self::Joining => f.write_str("Joining"),
+            Self::Station { ip: [a, b, c, d] } => write!(f, "Station({a}.{b}.{c}.{d})"),
+            Self::Hotspot { ssid, .. } => write!(f, "Hotspot({ssid})"),
+            Self::Error(e) => write!(f, "Error({e:?})"),
+        }
+    }
+}
+
+/// Why the WiFi is held on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    /// An update download.
+    Fetch,
+    /// The web page's window is open.
+    WebWindow,
+    /// An upload is being received.
+    Upload,
+}
+
+/// Keeps the WiFi held while it lives (see [`hold`]).
+#[must_use = "the hold ends when the guard drops"]
+#[derive(Debug)]
+pub struct HoldGuard {
+    reason: Hold,
+}
+
+impl HoldGuard {
+    /// Why the WiFi is held.
+    pub fn reason(&self) -> Hold {
+        self.reason
+    }
+}
+
+impl Drop for HoldGuard {
+    fn drop(&mut self) {
+        if HOLDS.fetch_sub(1, Ordering::AcqRel) == 1 {
+            touch();
+        }
+        PS_WAKE.signal(());
+        CTL_WAKE.signal(());
+    }
+}
+
+/// [`WifiWant`] as stored.
+const WANT_OFF: u8 = 0;
+const WANT_STATION: u8 = 1;
+const WANT_HOTSPOT: u8 = 2;
+
+/// What the WiFi should do (a `WANT_*`).
+static WANT: AtomicU8 = AtomicU8::new(WANT_OFF);
+/// Active holds.
+static HOLDS: AtomicU32 = AtomicU32::new(0);
+/// When the WiFi was last asked for or the last hold ended (milliseconds since boot).
+static IDLE_SINCE: Mutex<CriticalSectionRawMutex, Cell<u64>> = Mutex::new(Cell::new(0));
+/// What the WiFi is doing.
+static NOW: Mutex<CriticalSectionRawMutex, RefCell<WifiNow>> =
+    Mutex::new(RefCell::new(WifiNow::Off));
+/// Wakes the manager: the wanted mode or the holds changed.
+static CTL_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// Wakes the station's link holder: the holds changed.
+static PS_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// The stored credentials: [`CREDS_NONE`], [`CREDS_BAD`] or [`CREDS_OK`].
+static CREDS: AtomicU8 = AtomicU8::new(CREDS_NONE);
+const CREDS_NONE: u8 = 0;
+const CREDS_BAD: u8 = 1;
+const CREDS_OK: u8 = 2;
+/// The network thread was created (or is being created).
+static STARTED: AtomicBool = AtomicBool::new(false);
+/// The power saving the driver has accepted: [`PS_UNKNOWN`] after each driver start.
+static PS_APPLIED: AtomicU8 = AtomicU8::new(PS_UNKNOWN);
+const PS_UNKNOWN: u8 = 0;
+const PS_MIN: u8 = 1;
+const PS_NONE: u8 = 2;
+
+/// What [`want`] hands to the network thread.
+struct Handover {
+    wifi: WIFI<'static>,
+    seed: u64,
+}
+
+/// The WiFi peripheral from [`install`] until the network thread takes it, with the stack's
+/// seed from the first [`want`].
+static HANDOVER: Mutex<CriticalSectionRawMutex, RefCell<Option<Handover>>> =
+    Mutex::new(RefCell::new(None));
+
+/// The network thread's stack (esp-rtos allocates it from internal memory): the station loop
+/// and the stack's runner need little; a later TLS handshake peaks at about 10 KiB.
+const NET_STACK: usize = 16 * 1024;
+/// The stack guard offset esp-rtos builds with (as in `net`).
+const GUARD_OFFSET: usize = match option_env!("ESP_HAL_CONFIG_STACK_GUARD_OFFSET") {
+    Some(v) => match net_limits::parse_usize(v) {
+        Some(n) => n,
+        None => net_limits::DEFAULT_STACK_GUARD_OFFSET,
+    },
+    None => net_limits::DEFAULT_STACK_GUARD_OFFSET,
+};
+/// The block esp-rtos allocates for the thread's stack, by its own formula.
+const NET_STACK_BLOCK: usize = net_limits::rtos_stack_bytes(
+    NET_STACK,
+    GUARD_OFFSET,
+    matches!(env!("EM_RTOS_DEBUG_BUILD").as_bytes(), b"1"),
+);
+/// esp-rtos's task record next to the stack; kept generous.
+const NET_TASK_RECORD: usize = 1024;
+/// The alignment esp-rtos allocates the stack with.
+const NET_STACK_ALIGN: usize = 16;
+/// The network thread's priority: below the mesh thread and the radio driver's timer thread.
+const NET_PRIO: u32 = 1;
+/// The mesh (main) thread's priority once the network thread runs.
+const MESH_PRIO: usize = 3;
+/// The stack's sockets: the DHCP client, plus room for the update fetcher and the web page.
+const SOCKETS: usize = 6;
+/// Longest wait for a clean leave from the access point before the driver stops.
+const LEAVE_TIMEOUT_MS: u64 = 1000;
+
+/// Hands the WiFi peripheral and the stored `wifi.ssid` and `wifi.pwd` (NUL-padded prefs
+/// fields) to the manager. Starts nothing. Call once at boot, outside the OTA mode.
+pub fn install(wifi: WIFI<'static>, ssid: &[u8], psk: &[u8]) {
+    let (ssid_len, psk_len) = (field(ssid).len(), field(psk).len());
+    let state = if ssid_len == 0 {
+        CREDS_NONE
+    } else if creds_usable(ssid_len, psk_len) && set_handheld_creds(ssid, psk) {
+        CREDS_OK
+    } else {
+        CREDS_BAD
+    };
+    CREDS.store(state, Ordering::Release);
+    HANDOVER.lock(|h| *h.borrow_mut() = Some(Handover { wifi, seed: 0 }));
+    info!("wifi: on demand ({ssid_len}-byte SSID, {psk_len}-byte password stored)");
+}
+
+/// Sets what the WiFi should do. Idempotent; a request also restarts the idle timer. Switching
+/// between station and hotspot stops the one before starting the other. The first request
+/// that is not [`WifiWant::Off`] creates the network thread. Call from the main thread (the mesh
+/// loop or the UI): it raises that thread above the network thread.
+pub fn want(w: WifiWant) {
+    let code = match w {
+        WifiWant::Off => WANT_OFF,
+        WifiWant::Station => WANT_STATION,
+        WifiWant::Hotspot => WANT_HOTSPOT,
+    };
+    WANT.store(code, Ordering::Release);
+    touch();
+    if w != WifiWant::Off {
+        ensure_thread();
+    }
+    CTL_WAKE.signal(());
+}
+
+/// What the WiFi is doing.
+pub fn now() -> WifiNow {
+    NOW.lock(|n| n.borrow().clone())
+}
+
+/// The TCP/IP stack, once the network thread made it. Only on the network thread (the stack is
+/// not thread-safe): anywhere else it is `None`.
+pub fn stack() -> Option<Stack<'static>> {
+    on_net_thread().then(|| NET_LOCAL.0.get()).flatten()
+}
+
+/// Holds the WiFi on for `reason` until the guard drops (see the module docs). A hold does not
+/// turn the WiFi on: [`want`] does.
+pub fn hold(reason: Hold) -> HoldGuard {
+    HOLDS.fetch_add(1, Ordering::AcqRel);
+    PS_WAKE.signal(());
+    CTL_WAKE.signal(());
+    HoldGuard { reason }
+}
+
+/// Active holds.
+pub fn holds() -> u32 {
+    HOLDS.load(Ordering::Acquire)
+}
+
+/// Restarts the idle timer.
+fn touch() {
+    let now = Instant::now().as_millis();
+    IDLE_SINCE.lock(|t| t.set(now));
+}
+
+fn wanted() -> WifiWant {
+    match WANT.load(Ordering::Acquire) {
+        WANT_STATION => WifiWant::Station,
+        WANT_HOTSPOT => WifiWant::Hotspot,
+        _ => WifiWant::Off,
+    }
+}
+
+fn set_now(n: WifiNow) {
+    NOW.lock(|s| *s.borrow_mut() = n);
+}
+
+/// The station's link went up (a lease) or down: [`now`] follows. Called by the station loop.
+pub(crate) fn note_link(up: bool) {
+    let ip = if up {
+        stack()
+            .and_then(|s| s.config_v4())
+            .map(|c| c.address.address().octets())
+    } else {
+        None
+    };
+    match ip {
+        Some(ip) => {
+            info!("wifi: station up");
+            set_now(WifiNow::Station { ip });
+        }
+        None => set_now(WifiNow::Joining),
+    }
+}
+
+/// Completes when the holds changed since the last wait (for the station's power saving).
+pub(crate) async fn holds_changed() {
+    PS_WAKE.wait().await;
+}
+
+/// Sets the power saving the holds call for, if the driver does not run it already: none while
+/// a hold is active, the minimum otherwise. A refusal is logged and tried again at the next
+/// change.
+pub(crate) fn apply_power_save(ctl: &mut WifiController<'_>) {
+    let (want, code) = match power_save(holds()) {
+        PowerSave::None => (PowerSaveMode::None, PS_NONE),
+        PowerSave::Minimum => (PowerSaveMode::Minimum, PS_MIN),
+    };
+    if PS_APPLIED.load(Ordering::Acquire) == code {
+        return;
+    }
+    match ctl.set_power_saving(want) {
+        Ok(()) => {
+            PS_APPLIED.store(code, Ordering::Release);
+            info!("wifi: power saving {want:?}");
+        }
+        Err(e) => warn!("wifi: power saving {want:?} refused: {e:?}"),
+    }
+}
+
+// --- The network thread ------------------------------------------------------------------------
+
+/// Creates the network thread on the first call (see [`want`]). On a failure the thread is not
+/// marked started, so a later request tries again.
+fn ensure_thread() {
+    if STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    use meshcore::rng::Rng as _;
+    let mut seed = [0u8; 8];
+    crate::RNG.rng().fill_bytes(&mut seed);
+    let seed = u64::from_le_bytes(seed);
+    let handed = HANDOVER.lock(|h| match h.borrow_mut().as_mut() {
+        Some(ho) => {
+            ho.seed = seed;
+            true
+        }
+        None => false,
+    });
+    if !handed {
+        error!("wifi: no WiFi peripheral handed over");
+        set_now(WifiNow::Error(WifiErr::Thread));
+        STARTED.store(false, Ordering::Release);
+        return;
+    }
+    if !thread_memory_fits() {
+        error!(
+            "wifi: no internal heap block of {NET_STACK_BLOCK} bytes for the network thread ({} bytes free)",
+            internal_free()
+        );
+        set_now(WifiNow::Error(WifiErr::NoMemory));
+        STARTED.store(false, Ordering::Release);
+        return;
+    }
+    // The mesh above the network: work on the network thread cannot delay it.
+    esp_rtos::CurrentThreadHandle::get().set_priority(MESH_PRIO);
+    create_net_thread();
+}
+
+/// Free internal heap (the WiFi driver and the thread stacks come from it).
+pub fn internal_free() -> usize {
+    esp_alloc::HEAP.free_caps(MemoryCapability::Internal.into())
+}
+
+/// Whether the internal heap can hold the network thread now: one block for its stack and one
+/// for its task record, tried for real and given back (esp-rtos panics when its own allocation
+/// fails). Only the main thread allocates between this check and the thread's creation.
+#[allow(unsafe_code)] // A heap probe, see the SAFETY comments.
+fn thread_memory_fits() -> bool {
+    use core::alloc::{GlobalAlloc, Layout};
+    let internal = MemoryCapability::Internal.into();
+    let (Ok(stack), Ok(record)) = (
+        Layout::from_size_align(NET_STACK_BLOCK, NET_STACK_ALIGN),
+        Layout::from_size_align(NET_TASK_RECORD, NET_STACK_ALIGN),
+    ) else {
+        return false;
+    };
+    // SAFETY: `alloc_caps` is the heap's own allocation call with a non-zero layout; a null
+    // result is checked before use.
+    let s = unsafe { esp_alloc::HEAP.alloc_caps(internal, stack) };
+    if s.is_null() {
+        return false;
+    }
+    // SAFETY: as above.
+    let r = unsafe { esp_alloc::HEAP.alloc_caps(internal, record) };
+    let fits = !r.is_null();
+    // SAFETY: each non-null pointer came from `esp_alloc::HEAP` with this layout just above and
+    // was never used or handed out; it is given back once.
+    unsafe {
+        if fits {
+            esp_alloc::HEAP.dealloc(r, record);
+        }
+        esp_alloc::HEAP.dealloc(s, stack);
+    }
+    fits
+}
+
+/// Creates the network thread on core 0.
+#[allow(unsafe_code)] // esp-rtos thread creation, see the SAFETY comment.
+fn create_net_thread() {
+    // SAFETY: the parameter is null and `net_thread` never reads it, so there is no data whose
+    // lifetime or `Send`-ness the thread could violate; it takes what it needs from `HANDOVER`,
+    // a critical-section mutex. `ensure_thread` checked the internal heap has a block for the
+    // stack, and creates the thread once (`STARTED`).
+    unsafe {
+        esp_radio_rtos_driver::task_create(
+            "wifi",
+            net_thread,
+            core::ptr::null_mut(),
+            NET_PRIO,
+            Some(0),
+            NET_STACK,
+        );
+    }
+}
+
+/// The top of the network thread's stack (an address near the start of [`net_thread`]'s frame);
+/// 0 until the thread runs.
+static NET_SP_TOP: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the caller runs on the network thread: its stack address lies within [`NET_STACK`]
+/// below the thread's top. Thread stacks are separate heap blocks, so no other thread's stack is
+/// in that range (an interrupt runs on the stack of the thread it interrupted).
+fn on_net_thread() -> bool {
+    let top = NET_SP_TOP.load(Ordering::Acquire);
+    let here = core::ptr::addr_of!(top) as usize as u32;
+    top != 0 && here <= top && here > top.saturating_sub(NET_STACK as u32)
+}
+
+/// The stack, kept for the network thread's tasks ([`stack`]).
+struct NetLocal(Cell<Option<Stack<'static>>>);
+
+// SAFETY: the cell is written once by the network thread's manager task and read by `stack`,
+// which returns its value only on the network thread (`on_net_thread`). The stack therefore
+// never reaches another thread, and the cell is never touched from two threads.
+#[allow(unsafe_code)]
+unsafe impl Sync for NetLocal {}
+
+static NET_LOCAL: NetLocal = NetLocal(Cell::new(None));
+
+/// The network thread: a thread-mode executor of its own running [`manager_task`].
+extern "C" fn net_thread(_: *mut core::ffi::c_void) {
+    let marker = 0u32;
+    // A little above the marker, so the frame's other locals count as inside.
+    let top = (core::ptr::addr_of!(marker) as usize as u32).saturating_add(256);
+    NET_SP_TOP.store(top, Ordering::Release);
+    static EXEC: StaticCell<esp_rtos::embassy::Executor> = StaticCell::new();
+    let Some(exec) = EXEC.try_init(esp_rtos::embassy::Executor::new()) else {
+        error!("wifi: thread started twice");
+        return;
+    };
+    exec.run(|s| match manager_task(s) {
+        Ok(t) => s.spawn(t),
+        Err(_) => error!("wifi: cannot spawn the manager"),
+    })
+}
+
+/// Runs the TCP/IP stack.
+#[embassy_executor::task]
+async fn runner_task(mut runner: Runner<'static, Interface>) -> ! {
+    runner.run().await
+}
+
+/// Bench builds (`verbose-logs`): the lowest internal heap free seen, sampled every 10 ms on the
+/// network thread, for the coexistence measurements.
+#[cfg(feature = "verbose-logs")]
+static INTERNAL_LOW: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// Bench builds: the internal heap free now and the lowest seen since the last reset.
+#[cfg(feature = "verbose-logs")]
+pub fn internal_low(reset: bool) -> (usize, usize) {
+    let free = internal_free();
+    let low = if reset {
+        INTERNAL_LOW.swap(free, Ordering::AcqRel)
+    } else {
+        INTERNAL_LOW.fetch_min(free, Ordering::AcqRel).min(free)
+    };
+    (free, low)
+}
+
+#[cfg(feature = "verbose-logs")]
+#[embassy_executor::task]
+async fn sampler_task() -> ! {
+    loop {
+        INTERNAL_LOW.fetch_min(internal_free(), Ordering::AcqRel);
+        Timer::after_millis(10).await;
+    }
+}
+
+/// The manager: builds the stack once, then follows [`want`] for the rest of the run.
+#[embassy_executor::task]
+async fn manager_task(spawner: Spawner) {
+    let Some(Handover { wifi, seed }) = HANDOVER.lock(|h| h.borrow_mut().take()) else {
+        error!("wifi: no peripheral handed over");
+        set_now(WifiNow::Error(WifiErr::Thread));
+        return;
+    };
+    let Some(resources) = crate::net::try_leak(StackResources::<SOCKETS>::new()) else {
+        error!("wifi: no heap for the stack");
+        set_now(WifiNow::Error(WifiErr::NoMemory));
+        return;
+    };
+    let Some(station) = Interface::try_station() else {
+        error!("wifi: the station interface is taken");
+        set_now(WifiNow::Error(WifiErr::RadioInit));
+        return;
+    };
+    let (stack, runner) = embassy_net::new(
+        station,
+        Config::dhcpv4(DhcpConfig::default()),
+        resources,
+        seed,
+    );
+    if let Err(e) = runner_task(runner).map(|t| spawner.spawn(t)) {
+        error!("wifi: cannot spawn the stack runner: {e:?}");
+        set_now(WifiNow::Error(WifiErr::Thread));
+        return;
+    }
+    #[cfg(feature = "verbose-logs")]
+    if let Ok(t) = sampler_task() {
+        spawner.spawn(t);
+    }
+    NET_LOCAL.0.set(Some(stack));
+    info!(
+        "wifi: network thread up, internal heap {} bytes free",
+        internal_free()
+    );
+    manage(wifi, stack).await
+}
+
+/// Waits until the wanted mode differs from `w`.
+async fn want_changed(w: WifiWant) {
+    while wanted() == w {
+        CTL_WAKE.wait().await;
+    }
+}
+
+/// While the station is wanted: returns when it no longer is, or after the idle timeout (which
+/// sets the wanted mode to off).
+async fn station_control() {
+    loop {
+        if wanted() != WifiWant::Station {
+            return;
+        }
+        let since = IDLE_SINCE.lock(Cell::get);
+        match off_in_ms(holds(), since, Instant::now().as_millis()) {
+            Some(0) => {
+                info!("wifi: idle, turning off");
+                WANT.store(WANT_OFF, Ordering::Release);
+                return;
+            }
+            Some(ms) => {
+                let _ = select(CTL_WAKE.wait(), Timer::after(Duration::from_millis(ms))).await;
+            }
+            None => CTL_WAKE.wait().await,
+        }
+    }
+}
+
+/// Follows the wanted mode: starts the driver for the station and stops it after.
+async fn manage(mut wifi: WIFI<'static>, stack: Stack<'static>) -> ! {
+    let mut first_start = true;
+    loop {
+        match wanted() {
+            WifiWant::Off => {
+                set_now(WifiNow::Off);
+                want_changed(WifiWant::Off).await;
+            }
+            WifiWant::Hotspot => {
+                set_now(WifiNow::Error(WifiErr::Unsupported));
+                want_changed(WifiWant::Hotspot).await;
+            }
+            WifiWant::Station => {
+                let creds = CREDS.load(Ordering::Acquire);
+                if creds != CREDS_OK || !handheld_creds_set() {
+                    let e = if creds == CREDS_BAD {
+                        WifiErr::BadCredentials
+                    } else {
+                        WifiErr::NoCredentials
+                    };
+                    warn!("wifi: station not started: {e:?}");
+                    set_now(WifiNow::Error(e));
+                    want_changed(WifiWant::Station).await;
+                    continue;
+                }
+                set_now(WifiNow::Joining);
+                let config = crate::net::coex_wifi_config(ControllerConfig::default());
+                let mut ctl = match WifiController::new(wifi.reborrow(), config) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        error!("wifi: driver start failed: {e:?}");
+                        set_now(WifiNow::Error(WifiErr::RadioInit));
+                        want_changed(WifiWant::Station).await;
+                        continue;
+                    }
+                };
+                // A new driver runs its own default power saving.
+                PS_APPLIED.store(PS_UNKNOWN, Ordering::Release);
+                apply_power_save(&mut ctl);
+                crate::net::apply_max_tx_power(&mut ctl, first_start);
+                first_start = false;
+                info!(
+                    "wifi: driver started, internal heap {} bytes free",
+                    internal_free()
+                );
+                let _ = select(handheld_station(&mut ctl, stack), station_control()).await;
+                if ctl.is_connected() {
+                    let _ = with_timeout(
+                        Duration::from_millis(LEAVE_TIMEOUT_MS),
+                        ctl.disconnect_async(),
+                    )
+                    .await;
+                }
+                // Dropping the controller stops and de-initialises the driver.
+                drop(ctl);
+                set_now(WifiNow::Off);
+                info!(
+                    "wifi: driver stopped, internal heap {} bytes free",
+                    internal_free()
+                );
+            }
+        }
+    }
+}

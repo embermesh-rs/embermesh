@@ -36,7 +36,8 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   (`techo`), `xiao-nrf54l15` (`xiao54`), `ablabs-xiao-nrf54l15-lr2021` (`xiao54lr`),
   `xiao-esp32s3` (`xiaos3`), `rak3112`, `rak4631` (no alias: `rak` is the RAK3401), `heltec-t096`
   (`t096`; nRF52840 with a KCT8103L PA, all five roles, the T1's features; released), `lilygo-tdeck`
-  (`tdeck`; companion only, with the on-device UI, feature `tdeck-ui`; development and test only,
+  (`tdeck`; companion only, with the on-device UI, features `tdeck-ui` and `handheld-ota` (the
+  on-demand WiFi and the OTA hotspot); development and test only,
   `release.yml` refuses `lilygo_tdeck_*` files). The RAK3112 (the
   module on the RAK3312 core), the RAK4631 (WisBlock core, nRF52840; all five roles with feature
   `env-sensors`, untested on hardware) and the AB Labs XIAO LR2021 carrier (`xiao54lr`: a XIAO nRF54L15
@@ -131,6 +132,7 @@ cargo clippy --locked --release --bins --features wifi,ota-ap -- -D warnings
 cargo clippy --locked --release --bins --features ota-ap,rs232-bridge -- -D warnings
 cargo clippy --locked --release --bins --features espnow-bridge -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features tdeck-ui -- -D warnings
+cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-ota -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_ui_stress --features ui-stress -- -D warnings
 cargo build --locked --release
 ```

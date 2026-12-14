@@ -18,7 +18,8 @@
 //! feature `ota-ap`), the companion's WiFi station and TCP port after BLE (feature
 //! `companion-wifi`, see [`net::wifi::companion_station_wanted`]) or the broker uplink on its
 //! own thread (observer; repeater and room server with `uplink.enable on`; feature `wifi`; see
-//! [`net_wanted`]), (11) the board task (takes the
+//! [`net_wanted`]), the T-Deck's on-demand WiFi handed to its manager, which starts nothing until
+//! asked (feature `handheld-ota`, see [`handheld::wifi`]), (11) the board task (takes the
 //! watchdog over, gated on the mesh loop; healthy-run mark) and the LED task, (12) the mesh loop.
 //!
 //! With feature `tdeck-ui` (the LilyGo T-Deck companion) the radio shares SPI2 with the display
@@ -60,6 +61,9 @@ pub mod boards;
 #[cfg(any(feature = "rs232-bridge", feature = "espnow-bridge"))]
 pub mod bridge;
 pub mod chip;
+// The handheld's on-demand WiFi (the T-Deck).
+#[cfg(feature = "handheld-ota")]
+pub mod handheld;
 #[cfg(feature = "net")]
 pub mod net;
 pub mod pure;
@@ -68,11 +72,12 @@ pub mod pure;
 pub mod spike;
 #[cfg(feature = "tdeck-ui")]
 pub mod tdeck;
-// The T-Deck companion: no OTA hotspot (the design keeps WiFi off it), no WiFi station, no bridge.
+// The T-Deck companion: no WiFi station of the uplink's or the XIAO companion's, no bridge, and
+// the OTA hotspot only with the handheld's own WiFi (`handheld-ota`).
 #[cfg(all(
     feature = "tdeck-ui",
     any(
-        feature = "ota-ap",
+        all(feature = "ota-ap", not(feature = "handheld-ota")),
         feature = "wifi-station",
         feature = "companion-wifi",
         feature = "coex-spike",
@@ -81,7 +86,7 @@ pub mod tdeck;
     )
 ))]
 compile_error!(
-    "feature `tdeck-ui` does not go with `ota-ap`, `wifi`, `companion-wifi`, `coex-spike` or a bridge"
+    "feature `tdeck-ui` does not go with `ota-ap` (except through `handheld-ota`), `wifi`, `companion-wifi`, `coex-spike` or a bridge"
 );
 // coex-spike: the MbedTLS profile is chosen by exactly one feature (see Cargo.toml).
 #[cfg(all(
@@ -1367,6 +1372,19 @@ where
         }
         other => other,
     };
+    // (10) The handheld's WiFi (feature `handheld-ota`): handed to its manager, which starts
+    // nothing until something asks for the WiFi (never in the OTA mode, which took it above).
+    // The station uses the `wifi.ssid` and `wifi.pwd` read now (as upstream, they apply at the
+    // next boot).
+    #[cfg(feature = "handheld-ota")]
+    let wifi = match wifi {
+        Some(w) if Ro::KIND == RoleKind::Companion => {
+            let p = driver.role().prefs();
+            handheld::wifi::install(w, &p.wifi_ssid, &p.wifi_pwd);
+            None
+        }
+        other => other,
+    };
     // coex-spike: `coex-spike-sta-ota` has no hotspot, so no OTA mode (`ota_mode` is false).
     // (10) The broker uplink, on its own thread: on the observer always, on the repeater and
     // room server when `uplink.enable` is on (read at boot, applied at the next reboot), and on
@@ -1610,10 +1628,20 @@ macro_rules! firmware {
                 $crate::reexport::esp_alloc::heap_allocator!(size: 72 * 1024);
                 #[cfg(all(
                     feature = "ota",
-                    not(any(feature = "coex-spike", feature = "companion-wifi"))
+                    not(any(
+                        feature = "coex-spike",
+                        feature = "companion-wifi",
+                        feature = "handheld-ota"
+                    ))
                 ))]
                 $crate::reexport::esp_alloc::heap_allocator!(size: 16 * 1024);
                 #[cfg(feature = "companion-wifi")]
+                $crate::reexport::esp_alloc::heap_allocator!(size: 80 * 1024);
+                // The T-Deck with its on-demand WiFi (`handheld-ota`): the companion WiFi's
+                // 80 KiB, for the WiFi driver and the network thread next to BLE. It comes out
+                // of the main stack's free space (measured before: 28 KB high water, about
+                // 203 KB never touched).
+                #[cfg(feature = "handheld-ota")]
                 $crate::reexport::esp_alloc::heap_allocator!(size: 80 * 1024);
                 // coex-spike: the role on the PSRAM leaves room for BLE and WiFi together.
                 #[cfg(feature = "coex-spike")]

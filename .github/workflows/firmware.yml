@@ -139,6 +139,9 @@ jobs:
       # to compile with it).
       - name: clippy (the T-Deck companion, tdeck-ui)
         run: cargo clippy --locked --release --bin lilygo_tdeck_companion --features tdeck-ui -- -D warnings
+      # The image `cargo xtask build` makes: `tdeck-ui` with the on-demand WiFi (`handheld-ota`).
+      - name: clippy (the T-Deck companion, handheld-ota)
+        run: cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-ota -- -D warnings
       # The T-Deck UI stress bench bin needs `ui-stress` (bench only, never shipped).
       - name: clippy (the T-Deck UI stress bench image, ui-stress)
         run: cargo clippy --locked --release --bin lilygo_tdeck_ui_stress --features ui-stress -- -D warnings
