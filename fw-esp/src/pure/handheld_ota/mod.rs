@@ -3,8 +3,9 @@
 //! signature check means to the user ([`trust`]), the checks of a resumed download ([`resume`]),
 //! the pause between flash writes ([`pacing`]), the stored settings file ([`config_file`]), the
 //! web page's JSON replies ([`json`]), the web page's request check ([`gate`]) and routes
-//! ([`web`]), the update state machine and its install rules ([`controller`]) and the WiFi
-//! manager's timers ([`wifi_policy`]).
+//! ([`web`]), the update state machine and its install rules ([`controller`]), the WiFi
+//! manager's timers ([`wifi_policy`]) and the controller as the on-device UI sees it
+//! ([`ui_view`], over em-ui's update contract).
 //!
 //! Everything here reads untrusted input (a URL typed by the user, a server's headers, a
 //! browser's request) and refuses what it does not fully understand: nothing is truncated,
@@ -17,6 +18,7 @@ pub mod json;
 pub mod pacing;
 pub mod resume;
 pub mod trust;
+pub mod ui_view;
 pub mod url;
 pub mod version;
 pub mod web;

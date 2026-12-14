@@ -13,8 +13,8 @@
 //! | `sd dump <n>` | (`sd-bench` only) hex-dumps `BACKUPS/BACKUPnn.AGE` to the log |
 //! | `sd rm <n>` | (`sd-bench` only) deletes `BACKUPS/BACKUPnn.AGE` |
 //!
-//! With `handheld-ota`, `wifi ...` lines drive the on-demand WiFi for bench tests, until the UI
-//! does (`crate::handheld::wifi`):
+//! With `handheld-ota`, `wifi ...` lines drive the on-demand WiFi directly for bench tests
+//! (`crate::handheld::wifi`; the UI drives it through the update page's web window):
 //!
 //! | line | does |
 //! |---|---|

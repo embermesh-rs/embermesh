@@ -12,6 +12,9 @@ description = "Host-side unit tests for the pure logic of fw-esp (src/pure)"
 
 [dependencies]
 heapless = "0.9"
+# The on-device UI's update contract, which `pure::handheld_ota::ui_view` maps the update
+# controller to (as in the T-Deck firmware).
+em-ui = { path = "../../em-ui" }
 
 [dev-dependencies]
 # The TRNG conditioning in `src/chip/rng.rs` (same versions as the firmware).
@@ -20,6 +23,8 @@ zeroize = { version = "1.9", default-features = false }
 # The battery curve of the T-Deck battery reading in `src/tdeck/battery.rs`, and the OTA package
 # signature check the handheld's trust mapping is tested against.
 embermesh = { path = "../../embermesh" }
+# Unpacks the handheld's gzipped upload page to check it against the page.
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 # Signs test OTA packages for the trust mapping (the version the firmware links).
 ed25519-dalek = { version = "3.0.0", default-features = false }
 

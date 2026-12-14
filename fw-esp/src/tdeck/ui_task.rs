@@ -38,7 +38,9 @@
 //! saved for the next boot, so the node does not transmit until its radio is set back and it
 //! restarts) and the TX power (+1 dB). Set the radio and power back over the console afterwards.
 
-use em_app::ui_bridge::{UI_BRIDGE, UiBridge, UiHandle};
+#[cfg(not(feature = "handheld-ota"))]
+use em_app::ui_bridge::UiHandle;
+use em_app::ui_bridge::{UI_BRIDGE, UiBridge};
 use em_ui::{Canvas, DirtyList, Rect, STRIP_PIXELS, StripPlan, Ui};
 use embassy_time::Instant;
 use esp_hal::dma::DmaTxBuf;
@@ -49,6 +51,30 @@ use super::backlight::Backlight;
 use super::input::INPUT;
 use super::st7789::St7789;
 use crate::chip::shared_spi::{DisplaySpi, STRIP_BYTES, STRIP_PIXELS as BUS_STRIP_PIXELS, Window};
+
+/// The node the UI drives: the role's UI bridge, with the update controller's flow on the
+/// handheld build.
+#[cfg(feature = "handheld-ota")]
+type Node = em_ui::update_node::WithUpdate<em_app::ui_bridge::UiHandle, super::update::TdeckUpdate>;
+/// The node the UI drives: the role's UI bridge.
+#[cfg(not(feature = "handheld-ota"))]
+type Node = UiHandle;
+
+/// The update flow wants a read every second (see `TdeckUpdate::wants_poll`).
+#[cfg(all(feature = "handheld-ota", not(feature = "ui-stress")))]
+fn update_poll(ui: &Ui, node: &Node) -> bool {
+    ui.fw_sheet_open() || node.port.wants_poll()
+}
+
+/// No update flow without `handheld-ota`.
+#[cfg(not(any(feature = "handheld-ota", feature = "ui-stress")))]
+fn update_poll(_ui: &Ui, _node: &Node) -> bool {
+    false
+}
+
+/// The longest wait while the update flow wants reading, ms.
+#[cfg(not(feature = "ui-stress"))]
+const UPDATE_POLL_MS: u32 = 1_000;
 
 // The bus's strips are no larger than the ones em-ui plans for.
 const _: () = assert!(BUS_STRIP_PIXELS <= STRIP_PIXELS);
@@ -134,7 +160,7 @@ async fn paint(
 
 /// Reads the node into the UI once the bridge is ready; before that only runs the UI's timers
 /// (the splash must not show the empty node the bridge reports until its first exchange).
-fn sync_or_tick(ui: &mut Ui, node: &mut UiHandle, bridge: &UiBridge, now: u32) {
+fn sync_or_tick(ui: &mut Ui, node: &mut Node, bridge: &UiBridge, now: u32) {
     if bridge.is_ready() {
         ui.sync(node, now);
     } else {
@@ -148,9 +174,9 @@ fn sync_or_tick(ui: &mut Ui, node: &mut UiHandle, bridge: &UiBridge, now: u32) {
 pub async fn ui_task(parts: DisplayParts) {
     let DisplayParts { cs, dc, backlight } = parts;
     // The update controller's capability (`crate::handheld::ota`): taken here, so the UI task
-    // is the only holder for the run. The Update screen's bridge passes it to the decisions.
+    // is the only holder for the run; the update flow it hands to the UI keeps it.
     #[cfg(feature = "handheld-ota")]
-    let _ota_cap = super::ota_cap::UiCap::take();
+    let ota_cap = super::ota_cap::UiCap::take();
     let mut backlight = Backlight::new(backlight);
     // The panel and the card share the rail and the bus: wait for the rail, and put the card
     // into SPI mode before the panel's first command.
@@ -171,7 +197,13 @@ pub async fn ui_task(parts: DisplayParts) {
         backlight.set_pct(100);
         buf = super::bench::run(&mut lcd, buf).await;
     }
-    let mut node: UiHandle = UI_BRIDGE.handle();
+    #[cfg(feature = "handheld-ota")]
+    let mut node: Node = em_ui::update_node::WithUpdate {
+        node: UI_BRIDGE.handle(),
+        port: super::update::TdeckUpdate::new(ota_cap),
+    };
+    #[cfg(not(feature = "handheld-ota"))]
+    let mut node: Node = UI_BRIDGE.handle();
     // A new UI shows the splash; it needs no node data to draw.
     let mut ui = Ui::new();
     let _ = ui.take_dirty();
@@ -224,7 +256,7 @@ mod normal {
     pub(super) async fn run(
         lcd: &mut St7789,
         ui: &mut Ui,
-        node: &mut UiHandle,
+        node: &mut Node,
         mut strips: DmaTxBuf,
         backlight: &mut Backlight,
     ) -> ! {
@@ -276,6 +308,14 @@ mod normal {
                 .min(probe_left.unwrap_or(IDLE_MS));
             // The probe key is drawn at once, as a real key is.
             let wait_ms = if probed { 0 } else { wait_ms };
+            // The update flow changes without the bridge noticing (an upload on the network
+            // thread, the WiFi joining): read it every second while it may.
+            let polling = update_poll(ui, node);
+            let wait_ms = if polling {
+                wait_ms.min(UPDATE_POLL_MS)
+            } else {
+                wait_ms
+            };
             // The settings probe steps on a one-second tick.
             #[cfg(feature = "settings-probe")]
             let wait_ms = if super::probe::ON {
@@ -295,7 +335,13 @@ mod normal {
                     ui.input(ev, node, now_ms());
                 }
                 Either3::Second(()) => sync_or_tick(ui, node, &UI_BRIDGE, now_ms()),
-                Either3::Third(()) => ui.tick(node, now_ms()),
+                Either3::Third(()) => {
+                    ui.tick(node, now_ms());
+                    // Reads the update view (and so runs the controller's timeout).
+                    if polling {
+                        sync_or_tick(ui, node, &UI_BRIDGE, now_ms());
+                    }
+                }
             }
             while let Ok(ev) = INPUT.try_receive() {
                 super::super::note_input();
@@ -710,7 +756,7 @@ mod stress {
     pub(super) async fn run(
         lcd: &mut St7789,
         ui: &mut Ui,
-        node: &mut UiHandle,
+        node: &mut Node,
         mut strips: DmaTxBuf,
         backlight: &mut Backlight,
     ) -> ! {

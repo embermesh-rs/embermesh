@@ -235,8 +235,21 @@ pub const fn upload_failure(r: Reason) -> (u16, &'static str) {
     }
 }
 
+/// Seconds a client has to send its request head. Shorter than the OTA hotspot page's ten: a
+/// browser sends its head at once, and with only two listeners a client that sends slowly would
+/// hold the page from everyone else for the whole wait.
+pub const HEAD_TIMEOUT_S: u64 = 5;
+
 /// The text of a staged upload's `202`.
 pub const STAGED: &str = "staged; decide on the device";
+
+/// The upload page's `Content-Security-Policy`: nothing loads but the page itself, its one
+/// inline script (by its SHA-256, so an injected script would not run), its inline styles, and
+/// requests back to the device; no framing. The page uses no images (its logo is inline SVG).
+/// A test recomputes the hash from the page, so the two cannot drift apart.
+pub const PAGE_CSP: &str = "default-src 'none'; \
+    script-src 'sha256-YcMMWDC1AKRott4t2ESIbct0w3x4d7Zu5288ihGGT4M='; \
+    style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'";
 
 #[cfg(test)]
 mod tests {
@@ -244,6 +257,113 @@ mod tests {
     use crate::pure::http::parse_head;
     use std::format;
     use std::string::String;
+
+    /// The page, and the gzipped copy the firmware serves.
+    const PAGE: &str = include_str!("../../../web/handheld-update.html");
+    const PAGE_GZ: &[u8] = include_bytes!("../../../web/handheld-update.html.gz");
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut c = !0u32;
+        for &b in data {
+            c ^= u32::from(b);
+            for _ in 0..8 {
+                c = if c & 1 == 1 {
+                    (c >> 1) ^ 0xEDB8_8320
+                } else {
+                    c >> 1
+                };
+            }
+        }
+        !c
+    }
+
+    /// The served copy is the page: regenerate it with
+    /// `gzip -9 -n -c fw-esp/web/handheld-update.html > fw-esp/web/handheld-update.html.gz`
+    /// whenever the page changes.
+    #[test]
+    fn the_served_page_unpacks_to_the_page() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        let gz = PAGE_GZ;
+        // A gzip member: deflate, no name, comment or extra field, so the data starts at 10.
+        assert_eq!(&gz[..4], &[0x1f, 0x8b, 8, 0], "gzip -n header");
+        let n = gz.len();
+        let page = miniz_oxide::inflate::decompress_to_vec(&gz[10..n - 8]).expect("deflate");
+        let crc = u32::from_le_bytes(gz[n - 8..n - 4].try_into().expect("4"));
+        let size = u32::from_le_bytes(gz[n - 4..].try_into().expect("4"));
+        assert_eq!(
+            page.as_slice(),
+            PAGE.as_bytes(),
+            "stale handheld-update.html.gz"
+        );
+        assert_eq!((crc, size as usize), (crc32(PAGE.as_bytes()), PAGE.len()));
+        assert!(gz.len() < PAGE.len() / 2);
+    }
+
+    fn base64(data: &[u8]) -> String {
+        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for c in data.chunks(3) {
+            let n = (u32::from(c[0]) << 16)
+                | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+                | u32::from(*c.get(2).unwrap_or(&0));
+            for i in 0..4 {
+                if i <= c.len() {
+                    out.push(A[((n >> (18 - 6 * i)) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_slow_request_head_holds_a_listener_briefly() {
+        assert!((1..=5).contains(&HEAD_TIMEOUT_S));
+    }
+
+    #[test]
+    fn the_policy_names_the_page_script_and_allows_nothing_else() {
+        use sha2::{Digest, Sha256};
+        assert_eq!(base64(b"abc"), "YWJj");
+        assert_eq!(base64(b"ab"), "YWI=");
+        // Exactly one script, inline, and no inline event handler (the hash would not cover one).
+        assert_eq!(PAGE.matches("<script").count(), 1);
+        let start = PAGE.find("<script>").expect("script") + "<script>".len();
+        let end = PAGE.find("</script>").expect("end");
+        let lower = PAGE.to_ascii_lowercase();
+        for attr in [
+            " onload=",
+            " onclick=",
+            " onerror=",
+            " onchange=",
+            " onsubmit=",
+            " oninput=",
+        ] {
+            assert!(!lower.contains(attr), "{attr}");
+        }
+        assert!(
+            !lower.contains("src=") && !lower.contains("<link"),
+            "nothing external"
+        );
+        let hash = base64(&Sha256::digest(&PAGE.as_bytes()[start..end]));
+        assert!(
+            PAGE_CSP.contains(&format!("script-src 'sha256-{hash}';")),
+            "the policy's script hash is not the page's: sha256-{hash}"
+        );
+        assert!(PAGE_CSP.starts_with("default-src 'none'; "));
+        for part in [
+            "style-src 'unsafe-inline'",
+            "connect-src 'self'",
+            "frame-ancestors 'none'",
+        ] {
+            assert!(PAGE_CSP.contains(part), "{part}");
+        }
+        // No data: images: the page has none.
+        assert!(!PAGE_CSP.contains("img-src") && !PAGE.contains("data:"));
+        // One header line.
+        assert!(!PAGE_CSP.contains(['\r', '\n']));
+    }
 
     const IP: [u8; 4] = [192, 168, 1, 50];
     const TOKEN: &[u8] = b"00112233445566778899aabbccddeeff";

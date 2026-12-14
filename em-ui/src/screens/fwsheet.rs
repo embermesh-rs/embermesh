@@ -6,12 +6,16 @@
 //! to resist a careless or hurried press and a spoofed screen:
 //!
 //! * for [`GUARD_MS`] after it appears every key and touch is ignored;
-//! * Discard has the focus when it opens, and Esc (or Backspace on an empty code) is Discard;
+//! * Discard has the focus when it opens. On a custom image Esc (or Backspace on an empty code)
+//!   is Discard; on a signed one Esc and Backspace only close the sheet, deciding nothing (a
+//!   signed image has no deadline, and the sheet opens again from the update page, the status
+//!   bar and the shade);
 //! * a custom image installs only after the first four hex characters of its SHA-256 were typed
 //!   in; until they match, both install buttons do nothing, and Enter on anything else never
 //!   installs;
 //! * the trust level is a fixed phrase in its own row, the version is shown in quotes as the
-//!   untrusted text it is, and 128 bits of the hash, the source and every warning are drawn;
+//!   untrusted text it is, and 128 bits of the hash, the source and every warning are drawn (the
+//!   hash and the source on a signed image's sheet too);
 //! * a tap outside the sheet does nothing.
 //!
 //! Layout is shared by painting and hit-testing ([`Decide::layout`]).
@@ -41,6 +45,8 @@ const BTN_GAP: i32 = 2;
 const CODE_H: i32 = 24;
 const LABEL_W: i32 = 56;
 const ASK_W: i32 = 296;
+/// Width of the decision sheets.
+const SHEET_W: i32 = 312;
 const ASK_LH: i32 = 15;
 
 /// `s` as untrusted display text: printable ASCII only, quotes softened, cut at `N` bytes.
@@ -82,6 +88,8 @@ pub enum SheetOut {
     Yes,
     /// A question was answered no.
     No,
+    /// The sheet was put away without a decision (a signed image's Esc).
+    Dismiss,
 }
 
 /// Where a touch landed.
@@ -143,7 +151,7 @@ pub struct Decide {
 }
 
 impl Decide {
-    /// A sheet for `img`, appearing at `now`. Custom images focus Discard; signed ones Later.
+    /// A sheet for `img`, appearing at `now`, with Discard focused.
     pub fn new(img: PendingImage, now: u32) -> Self {
         let mut d = Decide {
             img,
@@ -153,12 +161,11 @@ impl Decide {
             left_at_ms: now,
             miss: false,
         };
-        let want = if d.img.needs_code() {
-            Slot::Discard
-        } else {
-            Slot::Later
-        };
-        d.focus = d.slots().iter().position(|&s| s == want).unwrap_or(0);
+        d.focus = d
+            .slots()
+            .iter()
+            .position(|&s| s == Slot::Discard)
+            .unwrap_or(0);
         d
     }
 
@@ -256,14 +263,15 @@ impl Decide {
             return SheetOut::Stay;
         }
         let custom = self.img.needs_code();
-        // Esc is the safe choice: Discard for a custom image, Later for a signed one.
+        // Esc is the safe choice: Discard for a custom image (it has a deadline anyway); for a
+        // signed one, nothing at all (Later would install it).
         let esc = if custom {
-            Decision::Discard
+            SheetOut::Decide(Decision::Discard)
         } else {
-            Decision::Later
+            SheetOut::Dismiss
         };
         match ev {
-            InputEvent::Key(Key::Other(0x1B)) => SheetOut::Decide(esc),
+            InputEvent::Key(Key::Other(0x1B)) => esc,
             InputEvent::Click | InputEvent::Key(Key::Enter) => self.activate(),
             InputEvent::Ball { dy, dx } => {
                 let n = self.slots().len();
@@ -289,10 +297,8 @@ impl Decide {
                 if custom && self.code.pop().is_some() {
                     self.miss = false;
                     SheetOut::Stay
-                } else if custom {
-                    SheetOut::Decide(Decision::Discard)
                 } else {
-                    SheetOut::Decide(esc)
+                    esc
                 }
             }
             _ => SheetOut::Stay,
@@ -312,6 +318,8 @@ impl Decide {
         let img = &self.img;
         let mut v = heapless::Vec::new();
         if !img.needs_code() {
+            let _ = v.push(Row::Sha);
+            let _ = v.push(Row::From);
             return v;
         }
         let _ = v.push(Row::Trust);
@@ -342,20 +350,21 @@ impl Decide {
     pub fn layout(&self) -> Layout {
         let rows = self.rows();
         let custom = self.img.needs_code();
+        // Both sheets are as wide as the hash row needs.
+        let w = SHEET_W;
         let body_rows = if custom {
             0
         } else {
-            wrap_rows(&self.body(), (ASK_W - 2 * 12) as u32, Face::Small)
+            wrap_rows(&self.body(), (w - 16 - 8) as u32, Face::Small)
         };
         let n_btn = 3;
         let mut h = PAD + TITLE_H + 3;
         if custom {
             h += rows.len() as i32 * ROW_H + 3 + CODE_H + 3 + 2 * BTN_H + BTN_GAP;
         } else {
-            h += body_rows * ASK_LH + 6 + n_btn * (BTN_H + BTN_GAP);
+            h += body_rows * ASK_LH + 3 + rows.len() as i32 * ROW_H + 6 + n_btn * (BTN_H + BTN_GAP);
         }
         h += PAD;
-        let w = if custom { 312 } else { ASK_W };
         let y = 20 + (220 - h) / 2;
         let sheet = rect((320 - w) / 2, y, w, h);
         let x = sheet.x as i32 + 8;
@@ -374,7 +383,7 @@ impl Decide {
             let _ = slots.push((Slot::Discard, rect(x, cy, inner, BTN_H)));
         } else {
             let body_top = cy;
-            cy += body_rows * ASK_LH + 6;
+            cy += body_rows * ASK_LH + 3 + rows.len() as i32 * ROW_H + 6;
             for s in [Slot::RestartNow, Slot::Later, Slot::Discard] {
                 let _ = slots.push((s, rect(x, cy, inner, BTN_H)));
                 cy += BTN_H + BTN_GAP;
@@ -467,7 +476,7 @@ impl Decide {
                         text::draw(c, &f, x + 4, base, &body[r], TEXT2);
                         n += 1;
                     });
-                    return;
+                    y += n * ASK_LH + 3;
                 }
                 for row in &l.rows {
                     self.paint_row(c, *row, x, y, inner, &ver, &down, &label);
@@ -475,8 +484,9 @@ impl Decide {
                 }
             },
         );
-        // The countdown: its own cell, so a tick repaints only it.
-        let left = self.left(now);
+        // The countdown: its own cell, so a tick repaints only it. Only a custom image has one;
+        // a signed image waits as long as it takes.
+        let left = if custom { self.left(now) } else { None };
         let cd = rect(
             sheet.x as i32 + sheet.w as i32 - 8 - 76,
             sheet.y as i32 + PAD,
@@ -971,7 +981,7 @@ impl FwSheet {
             FwSheet::Decide(d) if d.img.needs_code() => {
                 "Type hash chars  Up/Down move  Esc discard"
             }
-            FwSheet::Decide(_) => "Up/Down move   Enter choose   Esc later",
+            FwSheet::Decide(_) => "Up/Down move   Enter choose   Esc close",
             FwSheet::Ask(_) => "Up/Down move   Enter choose   Bksp cancel",
         }
     }

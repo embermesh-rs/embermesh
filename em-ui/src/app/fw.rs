@@ -235,7 +235,7 @@ impl Ui {
     }
 
     /// Opens the decision sheet now, at the user's request.
-    pub(super) fn fw_review(&mut self) {
+    pub(crate) fn fw_review(&mut self) {
         self.fw.decided = false;
         self.fw.sheet = None;
         if let Some(UpdateState::AwaitDecision(img)) = self.fw.view.as_ref().map(|v| &v.state) {
@@ -329,6 +329,11 @@ impl Ui {
         match out {
             SheetOut::Stay | SheetOut::Reject(_) => {}
             SheetOut::Decide(d) => self.fw_decide(d, node),
+            // Put away undecided; it opens again on request (`fw_review`), not by itself.
+            SheetOut::Dismiss => {
+                self.fw.sheet = None;
+                self.fw.decided = true;
+            }
             SheetOut::No => self.fw.sheet = None,
             SheetOut::Yes => {
                 let Some(FwSheet::Ask(Ask { kind, .. })) = self.fw.sheet.take() else {
@@ -355,7 +360,14 @@ impl Ui {
     }
 
     fn fw_decide(&mut self, d: Decision, node: &mut dyn UiNode) {
-        match node.update_cmd(UpdateCmd::Decide(d)) {
+        let Some(FwSheet::Decide(sheet)) = self.fw.sheet.as_ref() else {
+            return;
+        };
+        let cmd = UpdateCmd::Decide {
+            decision: d,
+            sha256: sheet.img.sha256,
+        };
+        match node.update_cmd(cmd) {
             Ok(()) => {
                 self.fw.sheet = None;
                 self.fw.decided = true;

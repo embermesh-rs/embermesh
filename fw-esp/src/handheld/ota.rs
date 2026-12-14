@@ -106,6 +106,12 @@ pub fn left_s() -> Option<u32> {
     with(|m| m.state().left_s(now))
 }
 
+/// Records whether the Bluetooth PIN is the default one (the mesh loop, after every step):
+/// Bluetooth updates are refused while it is.
+pub fn note_ble_pin_default(default: bool) {
+    with(|m| m.set_ble_pin_default(default));
+}
+
 /// What the WiFi is doing.
 pub fn wifi_now() -> WifiNow {
     wifi::now()
@@ -369,15 +375,15 @@ pub fn cancel() -> bool {
     with(Machine::cancel)
 }
 
-/// Takes the user's decision on a staged or installed image (see the state machine). On
-/// [`Decided::Restart`] the node restarts at once.
+/// Takes the user's decision on the staged or installed image whose SHA-256 is `sha256` (see
+/// the state machine). On [`Decided::Restart`] the node restarts at once.
 ///
 /// # Errors
 ///
 /// [`DecideError`].
-pub fn decide(_cap: &UiCap, d: Decision) -> Result<Decided, DecideError> {
+pub fn decide(_cap: &UiCap, d: Decision, sha256: &[u8; 32]) -> Result<Decided, DecideError> {
     let now = now_ms();
-    let r = with(|m| m.decide(d, now, &mut HwSlot));
+    let r = with(|m| m.decide(d, sha256, now, &mut HwSlot));
     match r {
         Ok(Decided::Restart) => {
             warn!("ota: update installed; restarting");
@@ -534,7 +540,8 @@ pub const SSID_MAX: usize = 32;
 pub const PWD_MAX: usize = 64;
 
 /// The update settings as the UI shows them (the password never: only whether one is saved).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` hides the URL (it may carry a token) and the name.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SettingsView {
     /// The WiFi name.
     pub ssid: HString<SSID_MAX>,
@@ -544,6 +551,17 @@ pub struct SettingsView {
     pub url: HString<URL_MAX>,
     /// The expected image SHA-256 for updates from the URL.
     pub sha: Option<[u8; 32]>,
+}
+
+impl core::fmt::Debug for SettingsView {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SettingsView")
+            .field("ssid_len", &self.ssid.len())
+            .field("password_saved", &self.password_saved)
+            .field("url_len", &self.url.len())
+            .field("sha", &self.sha.is_some())
+            .finish()
+    }
 }
 
 /// New WiFi settings waiting for the prefs (`wifi.ssid`, `wifi.pwd`). `Debug` hides the

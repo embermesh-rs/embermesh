@@ -46,7 +46,8 @@ pub fn signed_image() -> PendingImage {
             label: label("192.168.1.23"),
         },
         custom: false,
-        left_s: Some(112),
+        // A signed, newer image waits without a deadline.
+        left_s: None,
     }
 }
 
@@ -60,6 +61,7 @@ pub fn unsigned_image() -> PendingImage {
             via: Via::Url,
             label: label("updates.example.org"),
         },
+        left_s: Some(112),
         ..signed_image()
     }
 }
@@ -292,6 +294,7 @@ pub fn scenarios(out: &mut Vec<(&'static str, Ui)>) {
                 trust: Trust::Signed,
                 downgrade_from: Some(ver("0.9.2")),
                 custom: true,
+                left_s: Some(112),
                 ..signed_image()
             },
         ),

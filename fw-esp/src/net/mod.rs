@@ -215,8 +215,10 @@ pub(crate) type NetStack = embassy_net::Stack<'static>;
 /// (never a panic, unlike `Box::new`). `v` is built on the stack first.
 #[cfg(all(
     target_os = "none",
-    feature = "ota-ap",
-    not(feature = "coex-spike-sta-ota")
+    any(
+        all(feature = "ota-ap", not(feature = "coex-spike-sta-ota")),
+        feature = "handheld-ota"
+    )
 ))]
 pub(crate) fn try_leak<T>(v: T) -> Option<&'static mut T> {
     extern crate alloc;

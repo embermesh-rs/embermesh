@@ -386,9 +386,9 @@ pub enum Feature {
     /// which includes `tdeck-ui`, `dev-stats` and `verbose-logs`). Only the debug-only
     /// `lilygo_tdeck_ui_stress` row has it: never shipped, released or signed.
     UiStress,
-    /// The handheld's on-demand WiFi next to BLE and its OTA groundwork (`fw-esp`
-    /// `handheld-ota`, which includes `tdeck-ui` and the OTA hotspot `ota-ap`; the T-Deck
-    /// companion only).
+    /// The handheld's on-demand WiFi next to BLE and its update controller (`fw-esp`
+    /// `handheld-ota`, which includes `tdeck-ui` and the upload page's `ota`, but not the OTA
+    /// hotspot `ota-ap`; the T-Deck companion only).
     HandheldOta,
 }
 
@@ -653,7 +653,11 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 868;
 /// chip-wide 1776 KiB limit (the XIAO's `ota_1`), so the T-Deck fails at its own smaller OTA
 /// slot instead ([`Board::fail_bytes`], 7920 KiB). 1848 KiB is the measured size plus 64 KiB,
 /// for the URL fetcher, TLS and the web page that build on it.
-const ESP_TDECK_TARGET: u32 = 1848;
+/// Raised from 1848 to 1920 KiB when the Update screen was wired to the update controller: that
+/// made the WiFi station, the web upload listener and its gzipped page reachable for the first
+/// time, while dropping the old hotspot (`ota-ap`): measured 1855.5 KiB (1,900,064 bytes);
+/// 1920 KiB keeps 64 KiB for the URL fetcher and TLS still to come.
+const ESP_TDECK_TARGET: u32 = 1920;
 
 use Board::{
     HeltecT1, HeltecT096, LilygoTdeck, Rak3112, Rak3401, Rak4631, Techo, Xiao, Xiao54,

@@ -28,6 +28,9 @@ pub mod st7789;
 pub mod sysinfo;
 pub mod touch;
 pub mod ui_task;
+// The update flow of the UI (`handheld-ota`).
+#[cfg(feature = "handheld-ota")]
+pub mod update;
 
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, Ordering};

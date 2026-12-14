@@ -1081,10 +1081,16 @@ impl UiNode for FakeNode {
             UpdateCmd::Check => next = Some(UpdateState::Checking),
             UpdateCmd::Cancel | UpdateCmd::DiscardStaged => next = Some(UpdateState::Idle),
             UpdateCmd::Install | UpdateCmd::InstallAnyway | UpdateCmd::Restart => {}
-            UpdateCmd::Decide(d) => {
+            UpdateCmd::Decide {
+                decision: d,
+                sha256,
+            } => {
                 let UpdateState::AwaitDecision(img) = &v.state else {
                     return Err(UpdateErr::NotNow);
                 };
+                if *sha256 != img.sha256 {
+                    return Err(UpdateErr::NotNow);
+                }
                 let want = {
                     let h = b"0123456789abcdef";
                     [

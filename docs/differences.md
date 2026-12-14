@@ -451,6 +451,17 @@ from it:
   named zone is in use. Times on the air, in the message store and on the card stay UTC.
 - When the screen times out, the panel is turned fully off (its sleep mode), not only its
   backlight.
+- **Firmware updates.** The T-Deck takes updates only through its own "Firmware update" app:
+  the user turns on Web upload, which joins the saved WiFi and shows the upload page's address
+  (with a one-window token) on the screen; a browser on the same network uploads the `.ota`
+  file, and the image is installed only after the user decides on the device (a signed, newer
+  image: Restart now or Later; anything else: typing the first four characters of its SHA-256
+  within two minutes). Bluetooth updates are refused while the Bluetooth PIN is the default
+  one. `start ota` answers `Err: no OTA in this build - flash over USB`, as before the T-Deck
+  had WiFi: there is no reboot into the OTA hotspot. The WiFi name and password typed in the
+  app's settings are saved as ZephCore's `wifi.ssid` and `wifi.pwd` in `prefs.json` (a
+  password of at most 63 bytes, the size the file keeps); the update URL and its expected
+  SHA-256 go to `/handheld_ota`, a file of this image only.
 
 ### The microSD card
 

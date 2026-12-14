@@ -25,7 +25,8 @@ use crate::text::{self, Face};
 use crate::theme::{self, BG, CONTACTS, CONTENT, DIM, ERROR, FOCUS, INFO, SURFACE, TEXT, TEXT2};
 use crate::update::{
     FailReason, Password, PwdChange, SHA_HEX_LEN, SSID_MAX, Secret, ShaChange, Trust, URL_MAX,
-    UpdateCmd, UpdateSettings, UpdateState, UpdateView, VersionCmp, Via, WifiErr, WifiView,
+    URL_MAX_WITH_SHA, UpdateCmd, UpdateErr, UpdateSettings, UpdateState, UpdateView, VersionCmp,
+    Via, WifiErr, WifiView,
 };
 use crate::widgets::{self, rect};
 
@@ -341,6 +342,27 @@ impl Form {
         self.sha.is_empty() || sha_valid(&self.sha)
     }
 
+    /// Whether a save keeps an expected SHA-256 next to the URL: a valid one typed, or the
+    /// saved one (`saved`) neither cleared nor replaced.
+    pub fn keeps_sha(&self, saved: bool) -> bool {
+        sha_valid(&self.sha) || (self.sha.is_empty() && !self.sha_clear && saved)
+    }
+
+    /// The longest URL a save can store: shorter when an expected SHA-256 is saved with it.
+    pub fn url_max(&self, saved_sha: bool) -> usize {
+        if self.keeps_sha(saved_sha) {
+            URL_MAX_WITH_SHA
+        } else {
+            URL_MAX
+        }
+    }
+
+    /// The URL fits next to what the save keeps (bytes: the node stores bytes; the form only
+    /// takes printable ASCII, so characters and bytes are the same here).
+    pub fn url_fits(&self, saved_sha: bool) -> bool {
+        self.url.len() <= self.url_max(saved_sha)
+    }
+
     /// The rows of the form for `s`.
     pub fn rows(&self, s: &UpdateSettings) -> Vec<Row> {
         let mut v = Vec::with_capacity(14);
@@ -384,14 +406,26 @@ impl Form {
                 enabled: true,
             });
         }
+        let url_fits = self.url_fits(s.has_expected_sha);
         v.push(Row::Field {
             id: Fld::Url,
             label: "Update URL",
             text: self.url.clone(),
-            side: fmt!(16, "{}/{}", self.url.chars().count(), URL_MAX),
-            bad: false,
+            side: fmt!(
+                16,
+                "{}/{}",
+                self.url.chars().count(),
+                self.url_max(s.has_expected_sha)
+            ),
+            bad: !url_fits,
             tall: false,
         });
+        if !url_fits {
+            v.push(Row::Note {
+                text: "Too long to save with a SHA-256",
+                tone: Tone::Bad,
+            });
+        }
         let url = self.url.as_str();
         if url.starts_with("https://") {
             v.push(Row::Note {
@@ -450,7 +484,7 @@ impl Form {
             act: Act::Save,
             label: "Save",
             status: HString::new(),
-            enabled: self.sha_ok(),
+            enabled: self.sha_ok() && url_fits,
         });
         v.push(Row::Action {
             act: Act::CancelForm,
@@ -665,7 +699,8 @@ pub fn status_rows(v: &UpdateView, st: &State, now: u32, at_ms: u32) -> Vec<Row>
                 *status = left_text(v.web.as_ref().and_then(|w| left(Some(w.left_s))));
             }
             r.push(web);
-            if let Some(w) = &v.web {
+            // The address once the WiFi has one (the WiFi row says it is joining until then).
+            if let Some(w) = v.web.as_ref().filter(|w| !w.url.is_empty()) {
                 r.push(Row::Mono {
                     text: HString::try_from(w.url.as_str()).unwrap_or_default(),
                 });
@@ -1060,7 +1095,10 @@ impl State {
                 form.sha_clear = true;
                 Out::Stay
             }
-            Act::Save if !enabled => Out::Reject("The SHA-256 needs 64 hex characters."),
+            Act::Save if !enabled && !form.sha_ok() => {
+                Out::Reject("The SHA-256 needs 64 hex characters.")
+            }
+            Act::Save if !enabled => Out::Reject(UpdateErr::TooLong.text()),
             Act::Save => match form.take_save() {
                 Some(c) => Out::Cmd(c),
                 None => Out::Reject("The SHA-256 needs 64 hex characters."),

@@ -384,12 +384,12 @@ coex-spike-sta-ota = ["coex-spike"]
 # test picture and redraw timings, the keyboard and trackball, and the microSD card store (an
 # encrypted message journal, contact and channel snapshots and age backups: `tdeck::sd_task`,
 # em-sdstore and em-age). Every board of a
-# build with it gets the shared bus (only the T-Deck has a display on it). Not with `ota-ap`
-# (except through `handheld-ota`), `wifi`, `companion-wifi` or a bridge. Built with `verbose-logs` (`VERBOSE=1 cargo xtask build`),
+# build with it gets the shared bus (only the T-Deck has a display on it). Not with `ota-ap`,
+# `wifi`, `companion-wifi` or a bridge. Built with `verbose-logs` (`VERBOSE=1 cargo xtask build`),
 # the companion runs its USB as a console so the log can be read; it is then reachable over BLE
 # only. The companion role is built on the PSRAM (internal RAM cannot hold it next to BLE and
 # the display's DMA strips), so the board needs it (the T-Deck has 8 MB). With `handheld-ota`
-# it takes the OTA hotspot and the on-demand WiFi too.
+# it takes the on-demand WiFi and the update controller too.
 tdeck-ui = [
     "psram",
     "em-app/ui",
@@ -403,13 +403,14 @@ tdeck-ui = [
 # The handheld's on-demand WiFi and OTA groundwork, on the T-Deck companion (`tdeck-ui`): a WiFi
 # manager (`handheld::wifi`) that brings the station up next to BLE through esp-radio's
 # coexistence when something asks for it and turns it off again, on a network thread of its own,
-# with the companion's `wifi.ssid` and `wifi.pwd`; and the OTA hotspot (`ota-ap`), so `start ota`
-# works as on the XIAO companion. The station needs the DHCP client; DNS and TLS (MbedTLS) come
-# with the URL fetcher that uses them, not before. `heapless/zeroize` wipes the hotspot key the
-# manager reports.
+# with the companion's `wifi.ssid` and `wifi.pwd`; and the upload page's HTTP code (`ota`). No
+# OTA hotspot (`ota-ap`) and no `start ota`: an update is installed only by a decision on the
+# device (`handheld::ota`), so the companion's `start ota` answers that this build has no OTA.
+# The station needs the DHCP client; DNS and TLS (MbedTLS) come with the URL fetcher that uses
+# them, not before. `heapless/zeroize` wipes the hotspot key the manager reports.
 handheld-ota = [
     "tdeck-ui",
-    "ota-ap",
+    "ota",
     "esp-radio/coex",
     "dep:esp-radio-rtos-driver",
     "embassy-net/dhcpv4",

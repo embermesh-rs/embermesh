@@ -52,6 +52,7 @@ pub mod tz;
 #[cfg(test)]
 mod tz_ui_tests;
 pub mod update;
+pub mod update_node;
 #[cfg(test)]
 mod update_tests;
 pub mod widgets;

@@ -27,6 +27,9 @@ pub const SSID_MAX: usize = 32;
 pub const PWD_MAX: usize = 63;
 /// Longest update URL.
 pub const URL_MAX: usize = 200;
+/// Longest update URL that can be saved together with an expected SHA-256: the node keeps both
+/// in one small settings file.
+pub const URL_MAX_WITH_SHA: usize = 178;
 /// Longest source label (a URL host, a client address or a BLE peer).
 pub const LABEL_MAX: usize = 48;
 /// Longest web-upload page address, token fragment included.
@@ -44,7 +47,7 @@ pub type Label = String<LABEL_MAX>;
 /// A string that must not reach a log: the update URL, the web page address (it carries the
 /// session token) and the hotspot key. `Debug` prints `<redacted>`; the text is read through
 /// [`Secret::as_str`], on screen only.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct Secret<const N: usize>(String<N>);
 
 impl<const N: usize> Secret<N> {
@@ -82,7 +85,7 @@ impl<const N: usize> fmt::Debug for Secret<N> {
 }
 
 /// Who vouches for an image.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Trust {
     /// Signed by the EmberMesh key.
     Signed,
@@ -93,7 +96,7 @@ pub enum Trust {
 }
 
 /// How an image's version compares to the running one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VersionCmp {
     /// Newer than the running version.
     Newer,
@@ -106,7 +109,7 @@ pub enum VersionCmp {
 }
 
 /// The way an image arrives.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Via {
     /// Downloaded from the update URL.
     Url,
@@ -118,7 +121,7 @@ pub enum Via {
 
 /// An image's origin: the way it came and the text naming the other end (a URL host, a client
 /// address or a BLE peer). The label is untrusted.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct UpdateSource {
     /// How it came.
     pub via: Via,
@@ -127,7 +130,7 @@ pub struct UpdateSource {
 }
 
 /// Why an update stopped. The words are the UX spec's ([`FailReason::text`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FailReason {
     /// The header is not an EmberMesh image.
     BadHeader,
@@ -245,7 +248,7 @@ impl FailReason {
 }
 
 /// Why Wi-Fi is not working.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WifiErr {
     /// No Wi-Fi name is set.
     NoSsid,
@@ -260,7 +263,7 @@ pub enum WifiErr {
 }
 
 /// What Wi-Fi is doing.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum WifiView {
     /// Off.
     Off,
@@ -283,7 +286,7 @@ pub enum WifiView {
 }
 
 /// The open web-upload window.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct WebWindow {
     /// Seconds until it closes.
     pub left_s: u32,
@@ -293,7 +296,7 @@ pub struct WebWindow {
 
 /// What the settings hold, for the form. Nothing secret comes back except what the user typed
 /// themself: the password never does.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct UpdateSettings {
     /// Wi-Fi name.
     pub ssid: String<SSID_MAX>,
@@ -317,7 +320,7 @@ impl fmt::Debug for UpdateSettings {
 }
 
 /// A verified image that waits for the user. Nothing has been activated.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PendingImage {
     /// Its version (untrusted text; empty when unknown).
     pub version: Version,
@@ -352,7 +355,7 @@ impl PendingImage {
 }
 
 /// Where the update flow is.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum UpdateState {
     /// Nothing going on.
     Idle,
@@ -401,7 +404,7 @@ pub enum UpdateState {
 }
 
 /// Everything the update screens show, as of one moment.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct UpdateView {
     /// Moves whenever anything but a countdown changes; the UI reads the rest only when it
     /// moved. Countdowns (`*_left_s`) count down in the UI between reads.
@@ -614,8 +617,15 @@ pub enum UpdateCmd {
     InstallAnyway,
     /// Stop what is going on and go to idle; also acknowledges a failure.
     Cancel,
-    /// The user's decision about a [`UpdateState::AwaitDecision`] image.
-    Decide(Decision),
+    /// The user's decision about the [`UpdateState::AwaitDecision`] image whose SHA-256 is
+    /// `sha256`. The node refuses it when another image waits, so a decision never lands on an
+    /// image the user did not see.
+    Decide {
+        /// What the user chose.
+        decision: Decision,
+        /// The hash of the image the sheet showed ([`PendingImage::sha256`]).
+        sha256: [u8; 32],
+    },
     /// Restart into the activated image.
     Restart,
     /// Throw away the activated image that waits for the restart.
@@ -655,6 +665,9 @@ pub enum UpdateErr {
     WrongCode,
     /// A setting is not valid.
     Invalid,
+    /// The update URL is too long to be saved with an expected SHA-256
+    /// ([`URL_MAX_WITH_SHA`]).
+    TooLong,
 }
 
 impl UpdateErr {
@@ -667,6 +680,7 @@ impl UpdateErr {
             UpdateErr::Unconfirmed => "Wait: new firmware is still being tested.",
             UpdateErr::WrongCode => "Those characters do not match the hash.",
             UpdateErr::Invalid => "Check the settings and try again.",
+            UpdateErr::TooLong => "URL too long to save with a SHA-256 (178 max).",
         }
     }
 }

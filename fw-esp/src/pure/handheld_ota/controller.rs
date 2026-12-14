@@ -15,7 +15,11 @@
 //!   [`DECIDE_MS`], the image is discarded ([`Machine::tick`]).
 //!
 //! No choice but [`Decision::Discard`] is taken in the first [`KEY_GUARD_MS`] after the image
-//! waits for a decision, so a key pressed for something else cannot install it.
+//! waits for a decision, so a key pressed for something else cannot install it. Every decision
+//! names the SHA-256 of the image it was made for, and is refused when another image waits.
+//!
+//! Bluetooth updates are refused ([`Reason::Locked`]) while the Bluetooth PIN is the default
+//! one, which anyone may know ([`Machine::set_ble_pin_default`]; refused until told otherwise).
 //!
 //! The web page's uploads are refused while its window is closed, after [`MAX_FAILURES`] failed
 //! or aborted sessions in one window, and after any discard until the window is opened again.
@@ -230,6 +234,8 @@ pub enum DecideError {
     Expired,
     /// The flash work failed (the state says what is left).
     Failed(Reason),
+    /// The decision names another image than the one waiting.
+    WrongImage,
 }
 
 /// What a decision did.
@@ -292,6 +298,7 @@ pub struct Machine<V> {
     await_since: u64,
     web: Window,
     expected: Option<[u8; 32]>,
+    ble_pin_default: bool,
 }
 
 impl<V> Default for Machine<V> {
@@ -316,6 +323,7 @@ impl<V> Machine<V> {
                 locked: false,
             },
             expected: None,
+            ble_pin_default: true,
         }
     }
 
@@ -380,6 +388,12 @@ impl<V> Machine<V> {
         }
     }
 
+    /// Records whether the Bluetooth PIN is the default one: Bluetooth updates are refused while
+    /// it is (and until this is first called).
+    pub fn set_ble_pin_default(&mut self, default: bool) {
+        self.ble_pin_default = default;
+    }
+
     /// Saves the expected SHA-256 for updates from the URL.
     pub fn set_expected(&mut self, sha: Option<[u8; 32]>) {
         self.expected = sha;
@@ -412,8 +426,8 @@ impl<V> Machine<V> {
     ///
     /// # Errors
     ///
-    /// [`Reason::Busy`], [`Reason::Cancelled`] (the web window is closed), [`Reason::Locked`],
-    /// `possible`'s error, [`Reason::Signature`] (an unsigned or foreign image from the URL
+    /// [`Reason::Busy`], [`Reason::Cancelled`] (the web window is closed), [`Reason::Locked`]
+    /// (the web window's limits, or Bluetooth with the default PIN), `possible`'s error, [`Reason::Signature`] (an unsigned or foreign image from the URL
     /// without a matching expected SHA-256).
     pub fn begin(
         &mut self,
@@ -431,6 +445,9 @@ impl<V> Machine<V> {
             if self.web.locked || self.web.failures >= MAX_FAILURES {
                 return Err(Reason::Locked);
             }
+        }
+        if src == Source::Ble && self.ble_pin_default {
+            return Err(Reason::Locked);
         }
         possible?;
         if src == Source::Url && info.trust != Trust::Signed && self.expected != Some(info.sha256) {
@@ -587,7 +604,8 @@ impl<V> Machine<V> {
         }
     }
 
-    /// Takes the user's decision at `now` (ms) (see the module docs).
+    /// Takes the user's decision at `now` (ms) about the image whose SHA-256 is `sha256` (see
+    /// the module docs).
     ///
     /// # Errors
     ///
@@ -596,10 +614,16 @@ impl<V> Machine<V> {
     pub fn decide<S: Slot<Staged = V>>(
         &mut self,
         d: Decision,
+        sha256: &[u8; 32],
         now: u64,
         slot: &mut S,
     ) -> Result<Decided, DecideError> {
         match &self.state {
+            State::AwaitDecision { info, .. } | State::Activated { info }
+                if info.sha256 != *sha256 =>
+            {
+                Err(DecideError::WrongImage)
+            }
             State::AwaitDecision { .. } => self.decide_staged(d, now, slot),
             State::Activated { .. } => match d {
                 Decision::RestartNow => Ok(Decided::Restart),
@@ -745,6 +769,25 @@ mod tests {
         info(Trust::Signed, Some(Ordering::Greater))
     }
 
+    /// The hash of the image waiting or installed (zero when none).
+    fn waiting_sha(m: &Machine<Img>) -> [u8; 32] {
+        match m.state() {
+            State::AwaitDecision { info, .. } | State::Activated { info } => info.sha256,
+            _ => [0; 32],
+        }
+    }
+
+    /// `m.decide` about the image that waits, as the UI sends it.
+    fn decide(
+        m: &mut Machine<Img>,
+        d: Decision,
+        now: u64,
+        s: &mut FakeSlot,
+    ) -> Result<Decided, DecideError> {
+        let sha = waiting_sha(m);
+        m.decide(d, &sha, now, s)
+    }
+
     /// A machine with the web window open and an image of `info` with `keys` staged at `t`.
     fn staged(i: PackageInfo, keys: KeyFacts, t: u64) -> (Machine<Img>, FakeSlot) {
         let mut m = Machine::new();
@@ -811,11 +854,16 @@ mod tests {
         assert_eq!(*deadline, None, "no deadline on the signed path");
         // Typed choices are not offered here.
         assert_eq!(
-            m.decide(Decision::InstallRestart { hex4: *b"abc4" }, 5000, &mut s),
+            decide(
+                &mut m,
+                Decision::InstallRestart { hex4: *b"abc4" },
+                5000,
+                &mut s
+            ),
             Err(DecideError::WrongChoice)
         );
         assert_eq!(
-            m.decide(Decision::RestartNow, 5000, &mut s),
+            decide(&mut m, Decision::RestartNow, 5000, &mut s),
             Ok(Decided::Restart)
         );
         assert_eq!(s.activated, [1]);
@@ -823,22 +871,22 @@ mod tests {
 
         let (mut m, mut s) = staged(signed_newer(), OURS, 1000);
         assert_eq!(
-            m.decide(Decision::Later, 2500, &mut s),
+            decide(&mut m, Decision::Later, 2500, &mut s),
             Ok(Decided::Installed)
         );
         assert!(matches!(m.state(), State::Activated { .. }));
         assert!(m.busy());
         // Later: restart from the installed state, or uninstall it.
         assert_eq!(
-            m.decide(Decision::RestartNow, 9000, &mut s),
+            decide(&mut m, Decision::RestartNow, 9000, &mut s),
             Ok(Decided::Restart)
         );
         assert_eq!(
-            m.decide(Decision::Later, 9000, &mut s),
+            decide(&mut m, Decision::Later, 9000, &mut s),
             Err(DecideError::WrongChoice)
         );
         assert_eq!(
-            m.decide(Decision::Discard, 9000, &mut s),
+            decide(&mut m, Decision::Discard, 9000, &mut s),
             Ok(Decided::Discarded)
         );
         assert_eq!(s.unstaged, 1);
@@ -846,7 +894,7 @@ mod tests {
 
         let (mut m, mut s) = staged(signed_newer(), OURS, 1000);
         assert_eq!(
-            m.decide(Decision::Discard, 1001, &mut s),
+            decide(&mut m, Decision::Discard, 1001, &mut s),
             Ok(Decided::Discarded)
         );
         assert_eq!(s.discarded, [1]);
@@ -871,25 +919,38 @@ mod tests {
             };
             assert_eq!(*deadline, Some(1000 + DECIDE_MS));
             for d in [Decision::RestartNow, Decision::Later] {
-                assert_eq!(m.decide(d, 5000, &mut s), Err(DecideError::WrongChoice));
+                assert_eq!(
+                    decide(&mut m, d, 5000, &mut s),
+                    Err(DecideError::WrongChoice)
+                );
             }
             for bad in [*b"abc5", *b"0000", *b"    "] {
                 assert_eq!(
-                    m.decide(Decision::InstallRestart { hex4: bad }, 5000, &mut s),
+                    decide(&mut m, Decision::InstallRestart { hex4: bad }, 5000, &mut s),
                     Err(DecideError::WrongHex)
                 );
             }
             assert!(s.activated.is_empty(), "{i:?}");
             assert!(matches!(m.state(), State::AwaitDecision { .. }));
             assert_eq!(
-                m.decide(Decision::InstallLater { hex4: *b"ABC4" }, 5000, &mut s),
+                decide(
+                    &mut m,
+                    Decision::InstallLater { hex4: *b"ABC4" },
+                    5000,
+                    &mut s
+                ),
                 Ok(Decided::Installed)
             );
             assert_eq!(s.activated, [1]);
 
             let (mut m, mut s) = staged(i, OURS, 1000);
             assert_eq!(
-                m.decide(Decision::InstallRestart { hex4: *b"abc4" }, 5000, &mut s),
+                decide(
+                    &mut m,
+                    Decision::InstallRestart { hex4: *b"abc4" },
+                    5000,
+                    &mut s
+                ),
                 Ok(Decided::Restart)
             );
         }
@@ -899,11 +960,16 @@ mod tests {
     fn a_dev_build_or_a_keyless_image_needs_the_typed_hash() {
         let (mut m, mut s) = staged(signed_newer(), KeyFacts::default(), 0);
         assert_eq!(
-            m.decide(Decision::RestartNow, 5000, &mut s),
+            decide(&mut m, Decision::RestartNow, 5000, &mut s),
             Err(DecideError::WrongChoice)
         );
         assert_eq!(
-            m.decide(Decision::InstallRestart { hex4: *b"abc4" }, 5000, &mut s),
+            decide(
+                &mut m,
+                Decision::InstallRestart { hex4: *b"abc4" },
+                5000,
+                &mut s
+            ),
             Ok(Decided::Restart)
         );
     }
@@ -913,28 +979,33 @@ mod tests {
         let (mut m, mut s) = staged(signed_newer(), OURS, 10_000);
         for t in [10_000, 10_001, 11_499] {
             assert_eq!(
-                m.decide(Decision::RestartNow, t, &mut s),
+                decide(&mut m, Decision::RestartNow, t, &mut s),
                 Err(DecideError::TooSoon)
             );
         }
         // A clock earlier than the prompt.
         assert_eq!(
-            m.decide(Decision::Later, 9_000, &mut s),
+            decide(&mut m, Decision::Later, 9_000, &mut s),
             Err(DecideError::TooSoon)
         );
         assert!(s.activated.is_empty());
         assert_eq!(
-            m.decide(Decision::Later, 11_500, &mut s),
+            decide(&mut m, Decision::Later, 11_500, &mut s),
             Ok(Decided::Installed)
         );
 
         let (mut m, mut s) = staged(info(Trust::Unsigned, None), OURS, 10_000);
         assert_eq!(
-            m.decide(Decision::InstallLater { hex4: *b"abc4" }, 11_000, &mut s),
+            decide(
+                &mut m,
+                Decision::InstallLater { hex4: *b"abc4" },
+                11_000,
+                &mut s
+            ),
             Err(DecideError::TooSoon)
         );
         assert_eq!(
-            m.decide(Decision::Discard, 10_000, &mut s),
+            decide(&mut m, Decision::Discard, 10_000, &mut s),
             Ok(Decided::Discarded)
         );
         assert_eq!(s.discarded, [1]);
@@ -954,14 +1025,20 @@ mod tests {
         assert!(!m.busy());
         // A late decision finds nothing.
         assert_eq!(
-            m.decide(Decision::InstallRestart { hex4: *b"abc4" }, 121_001, &mut s),
+            decide(
+                &mut m,
+                Decision::InstallRestart { hex4: *b"abc4" },
+                121_001,
+                &mut s
+            ),
             Err(DecideError::NotWaiting)
         );
 
         // A decision past the deadline, before a tick, is a discard too.
         let (mut m, mut s) = staged(info(Trust::Unsigned, None), OURS, 0);
         assert_eq!(
-            m.decide(
+            decide(
+                &mut m,
                 Decision::InstallRestart { hex4: *b"abc4" },
                 DECIDE_MS,
                 &mut s
@@ -999,7 +1076,7 @@ mod tests {
         );
         m.verified(id, Img(id), OURS, 0, &mut s);
         assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Busy));
-        m.decide(Decision::Later, 2000, &mut s).unwrap();
+        decide(&mut m, Decision::Later, 2000, &mut s).unwrap();
         assert_eq!(
             m.begin(Source::Url, signed_newer(), Ok(())),
             Err(Reason::Busy)
@@ -1030,6 +1107,7 @@ mod tests {
         let mut m: Machine<Img> = Machine::new();
         assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Cancelled));
         // Other sources do not.
+        m.set_ble_pin_default(false);
         assert!(m.begin(Source::Ble, signed_newer(), Ok(())).is_ok());
         let mut m: Machine<Img> = Machine::new();
         m.open_web();
@@ -1081,7 +1159,7 @@ mod tests {
     fn any_discard_locks_web_uploads_until_reopened() {
         // By the user.
         let (mut m, mut s) = staged(signed_newer(), OURS, 0);
-        m.decide(Decision::Discard, 0, &mut s).unwrap();
+        decide(&mut m, Decision::Discard, 0, &mut s).unwrap();
         assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Locked));
         m.open_web();
         assert!(m.begin(WEB, signed_newer(), Ok(())).is_ok());
@@ -1091,8 +1169,8 @@ mod tests {
         assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Locked));
         // An uninstall after Later.
         let (mut m, mut s) = staged(signed_newer(), OURS, 0);
-        m.decide(Decision::Later, 2000, &mut s).unwrap();
-        m.decide(Decision::Discard, 2000, &mut s).unwrap();
+        decide(&mut m, Decision::Later, 2000, &mut s).unwrap();
+        decide(&mut m, Decision::Discard, 2000, &mut s).unwrap();
         assert_eq!(m.begin(WEB, signed_newer(), Ok(())), Err(Reason::Locked));
     }
 
@@ -1175,17 +1253,17 @@ mod tests {
         let (mut m, mut s) = staged(signed_newer(), OURS, 0);
         s.fail_activate = true;
         assert_eq!(
-            m.decide(Decision::RestartNow, 2000, &mut s),
+            decide(&mut m, Decision::RestartNow, 2000, &mut s),
             Err(DecideError::Failed(Reason::Flash))
         );
         assert_eq!(m.state(), &State::Failed(Reason::Flash));
         assert!(!m.busy());
 
         let (mut m, mut s) = staged(signed_newer(), OURS, 0);
-        m.decide(Decision::Later, 2000, &mut s).unwrap();
+        decide(&mut m, Decision::Later, 2000, &mut s).unwrap();
         s.fail_unstage = true;
         assert_eq!(
-            m.decide(Decision::Discard, 2000, &mut s),
+            decide(&mut m, Decision::Discard, 2000, &mut s),
             Err(DecideError::Failed(Reason::Flash))
         );
         assert!(matches!(m.state(), State::Activated { .. }));
@@ -1201,7 +1279,7 @@ mod tests {
             Decision::Discard,
             Decision::InstallLater { hex4: *b"abc4" },
         ] {
-            assert_eq!(m.decide(d, 0, &mut s), Err(DecideError::NotWaiting));
+            assert_eq!(decide(&mut m, d, 0, &mut s), Err(DecideError::NotWaiting));
         }
     }
 
@@ -1223,5 +1301,70 @@ mod tests {
         assert!(matches!(m.state(), State::Receiving { resumes: 1, .. }));
         assert_eq!(m.source(), Some(WEB));
         assert_eq!(m.total(), 10_000);
+    }
+    #[test]
+    fn bluetooth_updates_need_a_pin_that_is_not_the_default() {
+        let mut m: Machine<Img> = Machine::new();
+        // Refused until the PIN is known not to be the default.
+        assert_eq!(
+            m.begin(Source::Ble, signed_newer(), Ok(())),
+            Err(Reason::Locked)
+        );
+        m.set_ble_pin_default(true);
+        assert_eq!(
+            m.begin(Source::Ble, signed_newer(), Ok(())),
+            Err(Reason::Locked)
+        );
+        assert_eq!(m.state(), &State::Idle, "nothing started");
+        // The other sources do not care.
+        assert!(m.begin(Source::Url, signed_newer(), Ok(())).is_ok());
+        let mut m: Machine<Img> = Machine::new();
+        m.set_ble_pin_default(false);
+        assert!(m.begin(Source::Ble, signed_newer(), Ok(())).is_ok());
+        // Back to the default: refused again.
+        let mut m: Machine<Img> = Machine::new();
+        m.set_ble_pin_default(false);
+        m.set_ble_pin_default(true);
+        assert_eq!(
+            m.begin(Source::Ble, signed_newer(), Ok(())),
+            Err(Reason::Locked)
+        );
+    }
+
+    #[test]
+    fn a_decision_for_another_image_is_refused() {
+        let (mut m, mut s) = staged(info(Trust::Unsigned, None), KeyFacts::default(), 0);
+        let mut other = waiting_sha(&m);
+        other[31] ^= 1;
+        for d in [
+            Decision::Discard,
+            Decision::InstallRestart { hex4: *b"abc4" },
+            Decision::InstallLater { hex4: *b"abc4" },
+        ] {
+            assert_eq!(
+                m.decide(d, &other, 5000, &mut s),
+                Err(DecideError::WrongImage)
+            );
+        }
+        assert!(matches!(m.state(), State::AwaitDecision { .. }));
+        assert!(s.activated.is_empty() && s.discarded.is_empty());
+        // The installed image is bound the same way.
+        let (mut m, mut s) = staged(signed_newer(), OURS, 0);
+        decide(&mut m, Decision::Later, 2000, &mut s).unwrap();
+        let mut other = waiting_sha(&m);
+        other[0] ^= 1;
+        for d in [Decision::Discard, Decision::RestartNow] {
+            assert_eq!(
+                m.decide(d, &other, 3000, &mut s),
+                Err(DecideError::WrongImage)
+            );
+        }
+        assert_eq!(s.unstaged, 0);
+        // Nothing waits: the hash cannot matter.
+        let mut m: Machine<Img> = Machine::new();
+        assert_eq!(
+            m.decide(Decision::Discard, &[0; 32], 0, &mut s),
+            Err(DecideError::NotWaiting)
+        );
     }
 }

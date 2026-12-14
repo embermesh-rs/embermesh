@@ -326,6 +326,25 @@ impl<R: Radio, const C: usize, const CH: usize> UiRole for CompanionRole<R, C, C
         self.pref_get(pref, sys)
     }
 
+    fn ui_set_wifi(&mut self, ssid: &[u8], pwd: Option<&[u8]>) -> bool {
+        let p = &self.h().prefs;
+        // Room for the text and its terminator, as the prefs file reads it back.
+        let fits =
+            |v: &[u8], field: usize, min: usize| (min..field).contains(&v.len()) && !v.contains(&0);
+        if !fits(ssid, p.wifi_ssid.len(), 1) || pwd.is_some_and(|w| !fits(w, p.wifi_pwd.len(), 0)) {
+            return false;
+        }
+        let h = self.h();
+        h.prefs.wifi_ssid.fill(0);
+        h.prefs.wifi_ssid[..ssid.len()].copy_from_slice(ssid);
+        if let Some(w) = pwd {
+            zeroize::Zeroize::zeroize(&mut h.prefs.wifi_pwd);
+            h.prefs.wifi_pwd[..w.len()].copy_from_slice(w);
+        }
+        h.ui_save |= crate::effects::SaveMask::PREFS;
+        true
+    }
+
     fn ui_pref_set(&mut self, pref: UiPref, value: &UiPrefVal, sys: &mut Sys<'_>) -> UiPrefReply {
         self.pref_set(pref, value, sys)
     }
@@ -688,6 +707,67 @@ mod tests {
         fn trace(&mut self, t: &crate::ui_tap::TapTrace) {
             self.traces.push(*t);
         }
+    }
+
+    #[test]
+    fn the_screen_stores_the_wifi_credentials_in_the_prefs() {
+        let mut n = Node::new(7);
+        let pwd63 = [b'p'; 63];
+        assert!(n.role.ui_set_wifi(b"Home Net", Some(&pwd63)));
+        assert!(
+            n.step().save.contains(SaveMask::PREFS),
+            "saved at the next step"
+        );
+        let p = n.role.prefs().clone();
+        assert_eq!(crate::prefs::cstr_bytes(&p.wifi_ssid), b"Home Net");
+        assert_eq!(crate::prefs::cstr_bytes(&p.wifi_pwd), pwd63);
+        // The prefs file keeps all 63 bytes and the key names: a restart reads the same back.
+        let b = BuildDefaults::default();
+        let mut store = RamStorage::<12, 6144>::new();
+        let mut cs = CompanionStore::new(&mut store, b);
+        block_on(cs.save_prefs(&p)).expect("save");
+        let mut q = NodePrefs::companion(&b);
+        block_on(cs.load_prefs(&mut q)).expect("load");
+        assert_eq!(q.wifi_ssid, p.wifi_ssid);
+        assert_eq!(q.wifi_pwd, p.wifi_pwd);
+        // A shorter password replaces the longer one whole: no tail of the old one is left.
+        assert!(n.role.ui_set_wifi(b"Home Net", Some(b"12345678")));
+        let p = n.role.prefs();
+        assert_eq!(&p.wifi_pwd[..8], b"12345678");
+        assert!(p.wifi_pwd[8..].iter().all(|&b| b == 0));
+        // Keep the password, change the name.
+        assert!(n.role.ui_set_wifi(b"Lab", None));
+        assert_eq!(crate::prefs::cstr_bytes(&n.role.prefs().wifi_ssid), b"Lab");
+        assert_eq!(
+            crate::prefs::cstr_bytes(&n.role.prefs().wifi_pwd),
+            b"12345678"
+        );
+        // An open network: the password goes.
+        assert!(n.role.ui_set_wifi(b"Cafe", Some(b"")));
+        assert!(n.role.prefs().wifi_pwd.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn wifi_credentials_the_prefs_cannot_keep_are_refused_untouched() {
+        let mut n = Node::new(8);
+        assert!(n.role.ui_set_wifi(b"Home", Some(b"secret-1")));
+        n.step();
+        let before = n.role.prefs().clone();
+        for (ssid, pwd) in [
+            (&b""[..], None),
+            (&[b's'; 33][..], None),
+            (b"Home", Some(&[b'p'; 64][..])),
+            (b"Ho\0me", None),
+            (b"Home", Some(&b"pa\0ss-word"[..])),
+        ] {
+            assert!(!n.role.ui_set_wifi(ssid, pwd));
+        }
+        assert!(!n.step().save.contains(SaveMask::PREFS), "nothing to save");
+        let after = n.role.prefs();
+        assert_eq!(after.wifi_ssid, before.wifi_ssid);
+        assert_eq!(after.wifi_pwd, before.wifi_pwd);
+        // The 32-byte name fits.
+        assert!(n.role.ui_set_wifi(&[b's'; 32], None));
     }
 
     #[test]

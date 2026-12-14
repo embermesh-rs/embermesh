@@ -16,7 +16,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Instant, Timer};
 use embermesh::board::Board;
-#[cfg(feature = "ota")]
+#[cfg(any(feature = "ota-ap", feature = "wifi-station"))]
 use embermesh::cli::{OtaStart, OtaStop};
 use embermesh::prefs::NodePrefs;
 use embermesh::role::RoleKind;
@@ -202,6 +202,16 @@ pub const fn ota_sta_role(kind: RoleKind) -> bool {
     station_role(ota_role(kind), OtaBuild::current())
 }
 
+// The handheld (`handheld-ota`) has neither OTA path: its companion's `start ota` answers that
+// the build has no OTA, as before the handheld had WiFi. An update there is installed only by a
+// decision on the device (`crate::handheld::ota`), never by a reboot into the OTA hotspot that
+// any companion or Bluetooth client could ask for.
+#[cfg(feature = "handheld-ota")]
+const _: () = assert!(
+    !ota_ap_role(RoleKind::Companion) && !ota_sta_role(RoleKind::Companion),
+    "the handheld must not offer `start ota`"
+);
+
 /// The network (the WiFi station) was started this boot: always on the observer, on the repeater
 /// and room server only with `uplink.enable on` (read at boot). Set by [`note_station_on`].
 #[cfg(feature = "wifi-station")]
@@ -225,7 +235,7 @@ pub fn note_ota_prefs(prefs: &NodePrefs) {
 }
 
 /// Whether this build takes unsigned updates (a dev build: no OTA key built in).
-#[cfg(feature = "ota")]
+#[cfg(any(feature = "ota-ap", feature = "wifi-station"))]
 fn dev_build() -> bool {
     matches!(
         crate::chip::ota::key_policy(),
@@ -239,7 +249,7 @@ const _: () = assert!(crate::net::softap::KEY_LEN == embermesh::cli::OTA_AP_KEY_
 /// Whether the slot writer could take an update now (`chip::ota::update_possible`), as the
 /// `start ota` error otherwise: [`OTA_ERR_REFUSED`] for a node that refuses OTA,
 /// [`OTA_ERR_NOT_RUNNING`] for the rest (logged).
-#[cfg(feature = "ota")]
+#[cfg(any(feature = "ota-ap", feature = "wifi-station"))]
 fn ota_possible() -> Result<(), OtaStart> {
     use crate::chip::ota::OtaError;
     crate::chip::ota::update_possible().map_err(|e| {
@@ -414,13 +424,15 @@ impl Board for EspBoard {
     /// observer, and the repeater and room server of the uplink images, open the upload page on
     /// their station address; with the uplink off this boot, or no address yet, the uplink images
     /// say which settings it needs. The sensor and the KISS modem have none. A dev build (no OTA key) on an unauthenticated network warns in the reply and the
-    /// log. The key is never logged.
-    #[cfg(feature = "ota")]
+    /// log. The key is never logged. Not in the handheld build (`handheld-ota`, which has
+    /// neither path): there the board's default answers that the build has no OTA.
+    #[cfg(any(feature = "ota-ap", feature = "wifi-station"))]
     fn ota_start(&mut self) -> OtaStart {
         #[cfg(feature = "wifi-station")]
         use crate::net::ota_http::OTA;
         #[cfg(all(feature = "ota-ap", not(feature = "coex-spike-sta-ota")))]
         use crate::net::softap::{AP_ADDR, AP_MODE_PASSWORD};
+        #[cfg(any(feature = "ota-ap", feature = "wifi-station"))]
         let dev = dev_build();
         // The observer image has no hotspot code (no `ota-ap`); `ota_ap_role` is false for it.
         // coex-spike: `coex-spike-sta-ota` has no hotspot.
@@ -510,7 +522,7 @@ impl Board for EspBoard {
 
     /// The access point roles leave the OTA mode by a reboot; the station roles (the observer,
     /// the uplink images) close their page.
-    #[cfg(feature = "ota")]
+    #[cfg(any(feature = "ota-ap", feature = "wifi-station"))]
     fn ota_stop(&mut self) -> OtaStop {
         use crate::net::ota_http::OTA;
         if ota_ap_role(self.kind) {

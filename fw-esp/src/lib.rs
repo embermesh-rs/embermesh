@@ -785,6 +785,11 @@ impl MeshHooks for Hooks {
             ble.set_enabled(prefs.ble_disabled == 0);
         }
         board::note_ota_prefs(prefs);
+        // Bluetooth updates are refused while the PIN is the default one anyone may know.
+        #[cfg(feature = "handheld-ota")]
+        handheld::ota::note_ble_pin_default(
+            ble_params(prefs).passkey == em_app::ble::DEFAULT_PASSKEY,
+        );
     }
 
     /// The T-Deck's on-device UI: hands the companion's UI side to the bridge with what the
@@ -815,6 +820,16 @@ impl MeshHooks for Hooks {
         em_app::ui_bridge::UI_BRIDGE.exchange(role, sys, &facts);
         // Keys the storage task asked for, handed over from the role here (never logged).
         tdeck::sd_task::serve_keys(role);
+        // WiFi settings saved on the screen, into the prefs (`wifi.ssid`, `wifi.pwd`); the
+        // station already uses them. Only the UI's update settings make these: never the CLI,
+        // the app or the web page. Wiped when dropped; never logged.
+        #[cfg(feature = "handheld-ota")]
+        if let Some(w) = handheld::ota::take_wifi_for_prefs() {
+            let pwd = w.pwd.as_ref().map(|p| p.as_bytes());
+            if !role.ui_set_wifi(w.ssid.as_bytes(), pwd) {
+                warn!("ota: the WiFi settings were not stored in the prefs");
+            }
+        }
     }
 
     /// The T-Deck's card rollback counters (`/sd_ctr`), when the storage task has new ones.
@@ -1521,7 +1536,7 @@ fn start_companion_wifi(
 }
 
 /// The names the upload page shows for this image (the board and role a package must carry).
-#[cfg(feature = "ota")]
+#[cfg(any(feature = "ota-ap", feature = "wifi-station"))]
 fn page_names(spec: &BoardSpec, kind: RoleKind) -> net::ota_http::PageNames {
     net::ota_http::PageNames {
         board: spec.board_name,

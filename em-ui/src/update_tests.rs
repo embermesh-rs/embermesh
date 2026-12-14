@@ -33,7 +33,7 @@ fn custom_ui() -> (FakeNode, Ui) {
 
 fn last_decision(n: &FakeNode) -> Option<Decision> {
     n.update_cmds.iter().rev().find_map(|c| match c {
-        UpdateCmd::Decide(d) => Some(*d),
+        UpdateCmd::Decide { decision, .. } => Some(*decision),
         _ => None,
     })
 }
@@ -41,7 +41,7 @@ fn last_decision(n: &FakeNode) -> Option<Decision> {
 fn decisions(n: &FakeNode) -> usize {
     n.update_cmds
         .iter()
-        .filter(|c| matches!(c, UpdateCmd::Decide(_)))
+        .filter(|c| matches!(c, UpdateCmd::Decide { .. }))
         .count()
 }
 
@@ -204,31 +204,69 @@ fn touches_outside_or_before_the_code_do_nothing() {
 }
 
 #[test]
-fn a_signed_newer_image_offers_restart_later_discard_with_later_focused() {
+fn a_signed_newer_image_offers_restart_later_discard_with_discard_focused() {
     let mut n = FakeNode::with_update();
     let mut ui = sheet_at(&mut n, signed_image());
     let d = ui.fw_decision().expect("up");
     assert_eq!(slot_labels(d), ["Restart now", "Later", "Discard"]);
-    assert_eq!(d.focused(), Slot::Later);
+    assert_eq!(d.focused(), Slot::Discard);
+    // Later is one move up, then Enter.
     let t = after_guard(&mut ui, &mut n);
-    key(&mut ui, &mut n, 13, t);
+    ball(&mut ui, &mut n, 0, -1, t);
+    key(&mut ui, &mut n, 13, t + 10);
     assert_eq!(last_decision(&n), Some(Decision::Later));
     assert!(matches!(
         n.update.as_ref().expect("view").state,
         UpdateState::Activated { .. }
     ));
-    // Esc is the safe choice there too: never a restart.
+    // Enter on the default discards: it never installs.
     let mut n = FakeNode::with_update();
     let mut ui = sheet_at(&mut n, signed_image());
     let t = after_guard(&mut ui, &mut n);
-    key(&mut ui, &mut n, ESC, t);
-    assert_eq!(last_decision(&n), Some(Decision::Later));
+    key(&mut ui, &mut n, 13, t);
+    assert_eq!(last_decision(&n), Some(Decision::Discard));
     // Hex characters do not type into a signed sheet.
     let mut n = FakeNode::with_update();
     let mut ui = sheet_at(&mut n, signed_image());
     let t = after_guard(&mut ui, &mut n);
     type_str(&mut ui, &mut n, "a1b2", t);
     assert!(ui.fw_decision().expect("up").code.is_empty());
+}
+
+#[test]
+fn esc_and_backspace_put_a_signed_sheet_away_deciding_nothing() {
+    for k in [ESC, 8] {
+        let mut n = FakeNode::with_update();
+        let mut ui = sheet_at(&mut n, signed_image());
+        let t = after_guard(&mut ui, &mut n);
+        key(&mut ui, &mut n, k, t);
+        assert!(!ui.fw_sheet_open(), "key {k}");
+        assert_eq!(decisions(&n), 0, "key {k}: nothing sent");
+        assert!(matches!(
+            n.update.as_ref().expect("view").state,
+            UpdateState::AwaitDecision(_)
+        ));
+        // It does not pop up again by itself...
+        ui.sync(&mut n, t + 10_000);
+        assert!(!ui.fw_sheet_open(), "key {k}: stays away");
+        // ...but opens again on request, Discard focused, with no countdown.
+        ui.fw_review();
+        let d = ui.fw_decision().expect("reopened");
+        assert_eq!(d.focused(), Slot::Discard);
+        assert_eq!(d.left(t + 10_000), None);
+    }
+}
+
+#[test]
+fn a_decision_names_the_image_it_was_made_for() {
+    let mut n = FakeNode::with_update();
+    let mut ui = sheet_at(&mut n, signed_image());
+    let t = after_guard(&mut ui, &mut n);
+    key(&mut ui, &mut n, 13, t);
+    let Some(UpdateCmd::Decide { sha256, .. }) = n.update_cmds.last() else {
+        panic!("{:?}", n.update_cmds);
+    };
+    assert_eq!(*sha256, signed_image().sha256);
 }
 
 #[test]
@@ -1048,6 +1086,99 @@ fn field_limits_and_notes() {
     assert!(g.take_save().is_some());
 }
 
+/// The URL row's counter and `bad` flag, the notes, and whether Save is enabled.
+fn url_state(f: &update::Form, s: &UpdateSettings) -> (String, bool, bool, bool) {
+    let rows = f.rows(s);
+    let (mut side, mut bad, mut note, mut save) = (String::new(), false, false, false);
+    for r in &rows {
+        match r {
+            Row::Field {
+                id: update::Fld::Url,
+                side: sd,
+                bad: b,
+                ..
+            } => {
+                side = String::from(sd.as_str());
+                bad = *b;
+            }
+            Row::Note { text, .. } if *text == "Too long to save with a SHA-256" => note = true,
+            Row::Action {
+                act: Act::Save,
+                enabled,
+                ..
+            } => save = *enabled,
+            _ => {}
+        }
+    }
+    (side, bad, note, save)
+}
+
+#[test]
+fn the_url_counter_counts_to_what_can_be_saved() {
+    let url_of = |n: usize| {
+        let mut u = String::from("http://h.example/");
+        while u.len() < n - 4 {
+            u.push('a');
+        }
+        u.push_str(".ota");
+        u
+    };
+    let typed = |s: &UpdateSettings, url: &str| {
+        let mut f = update::Form::new(s);
+        for ch in url.chars() {
+            assert!(f.type_char(update::Fld::Url, ch));
+        }
+        f
+    };
+    let plain = UpdateSettings::default();
+    let saved = UpdateSettings {
+        has_expected_sha: true,
+        ..UpdateSettings::default()
+    };
+    // No SHA-256: the full 200.
+    let f = typed(&plain, &url_of(URL_MAX));
+    assert_eq!(
+        url_state(&f, &plain),
+        (String::from("200/200"), false, false, true)
+    );
+    // A saved SHA-256 that stays: 178, and one more byte is refused.
+    let f = typed(&saved, &url_of(URL_MAX_WITH_SHA));
+    assert_eq!(
+        url_state(&f, &saved),
+        (String::from("178/178"), false, false, true)
+    );
+    let f = typed(&saved, &url_of(URL_MAX_WITH_SHA + 1));
+    assert_eq!(
+        url_state(&f, &saved),
+        (String::from("179/178"), true, true, false)
+    );
+    let mut st = update::State {
+        form: Some(f),
+        ..update::State::default()
+    };
+    assert_eq!(
+        st.form_act(Act::Save, false),
+        update::Out::Reject(UpdateErr::TooLong.text())
+    );
+    // Clearing the saved hash makes room again.
+    st.form_act(Act::ClearSha, true);
+    let f = st.form.take().expect("form");
+    assert_eq!(
+        url_state(&f, &saved),
+        (String::from("179/200"), false, false, true)
+    );
+    // A typed SHA-256 counts too, also without a saved one.
+    let mut f = typed(&plain, &url_of(URL_MAX_WITH_SHA + 1));
+    for ch in "ab".repeat(32).chars() {
+        assert!(f.type_char(update::Fld::Sha, ch));
+    }
+    assert_eq!(
+        url_state(&f, &plain),
+        (String::from("179/178"), true, true, false)
+    );
+    assert!(UpdateErr::TooLong.text().contains("178"));
+}
+
 #[test]
 fn every_page_row_fits_the_content_band() {
     let (_n, _ui) = custom_ui();
@@ -1098,4 +1229,24 @@ fn touch_drives_the_page() {
     let _ = TouchPhase::Down;
     let _ = Key::Enter;
     let _: &dyn UiNode = &n;
+}
+
+#[test]
+fn the_web_address_shows_once_the_wifi_has_one() {
+    let mut v = UpdateView::idle("0.9.2");
+    v.wifi = WifiView::Joining;
+    v.web = Some(WebWindow {
+        left_s: 600,
+        url: Secret::new(),
+    });
+    let st = update::State::default();
+    let mono = |v: &UpdateView| {
+        update::status_rows(v, &st, 0, 0)
+            .iter()
+            .any(|r| matches!(r, Row::Mono { .. }))
+    };
+    assert!(!mono(&v), "no empty address row while joining");
+    v.wifi = WifiView::Station { ip: [10, 0, 0, 2] };
+    v.web.as_mut().expect("open").url = Secret::from_str_lossy("http://10.0.0.2/update#t=00");
+    assert!(mono(&v));
 }

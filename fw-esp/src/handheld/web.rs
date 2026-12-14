@@ -28,20 +28,22 @@ use super::ota::{self, Upload};
 use super::wifi::{self, WifiNow};
 use crate::chip::flash;
 use crate::net::ota_http::{
-    DRAIN_S, HEAD_TIMEOUT_S, HTTP_PORT, PROGRESS_BYTES, SOCKET_TIMEOUT_S, WindowEnd,
-    header_deadline_s, split_upload, window_end,
+    DRAIN_S, HTTP_PORT, PROGRESS_BYTES, SOCKET_TIMEOUT_S, WindowEnd, header_deadline_s,
+    split_upload, window_end,
 };
-use crate::pure::handheld_ota::controller::{Source, State};
+use crate::pure::handheld_ota::controller::{PackageInfo, Source, State};
 use crate::pure::handheld_ota::json::{
     self, Check, Info, Policy, Reason, Status, WifiMode, WifiState,
 };
 use crate::pure::handheld_ota::web::{
-    Extra, FORBIDDEN, PACKAGE_HEADER, Route, STAGED, route, upload_failure,
+    Extra, FORBIDDEN, HEAD_TIMEOUT_S, PACKAGE_HEADER, PAGE_CSP, Route, STAGED, route,
+    upload_failure,
 };
 use crate::pure::http::{HeadError, MAX_HEAD, parse_head, write_response};
 
-/// The page.
-const PAGE: &str = include_str!("../../web/handheld-update.html");
+/// The page, gzipped (`web/handheld-update.html`, served with `Content-Encoding: gzip`: about
+/// 10 KiB less flash; every browser takes it). A host test checks it unpacks to the page.
+const PAGE_GZ: &[u8] = include_bytes!("../../web/handheld-update.html.gz");
 
 const _: () = assert!(PACKAGE_HEADER as usize == HEADER_LEN);
 
@@ -64,6 +66,14 @@ const HEADERS: [(&str, &str); 3] = [
     ("Cache-Control", "no-store"),
     ("X-Content-Type-Options", "nosniff"),
     ("Referrer-Policy", "no-referrer"),
+];
+/// The page's headers: [`HEADERS`], its encoding and its [`PAGE_CSP`].
+const PAGE_HEADERS: [(&str, &str); 5] = [
+    HEADERS[0],
+    HEADERS[1],
+    HEADERS[2],
+    ("Content-Encoding", "gzip"),
+    ("Content-Security-Policy", PAGE_CSP),
 ];
 
 /// The time one upload of an `image_len`-byte image may take, seconds.
@@ -224,10 +234,48 @@ async fn drain(sock: &mut TcpSocket<'_>, mut bytes: usize) {
     .await;
 }
 
-/// Sends a response with `body` and flushes it.
-async fn respond(sock: &mut TcpSocket<'_>, status: u16, ctype: &str, body: &[u8]) {
-    let mut head = [0u8; 320];
-    let n = write_response(&mut head, status, ctype, body.len(), &HEADERS);
+/// A response: its status, content type, body and headers.
+struct Reply<'a> {
+    status: u16,
+    ctype: &'static str,
+    body: &'a [u8],
+    headers: &'static [(&'static str, &'static str)],
+}
+
+const TEXT: &str = "text/plain; charset=utf-8";
+const JSON: &str = "application/json";
+
+impl<'a> Reply<'a> {
+    const fn text(status: u16, body: &'a str) -> Self {
+        Self {
+            status,
+            ctype: TEXT,
+            body: body.as_bytes(),
+            headers: &HEADERS,
+        }
+    }
+
+    const fn json(body: &'a str) -> Self {
+        Self {
+            status: 200,
+            ctype: JSON,
+            body: body.as_bytes(),
+            headers: &HEADERS,
+        }
+    }
+}
+
+/// Sends a response and flushes it. Every request ends in this one call (an `await` per reply
+/// would put a copy of the send into the listener's state machine for each).
+async fn respond(sock: &mut TcpSocket<'_>, r: Reply<'_>) {
+    let Reply {
+        status,
+        ctype,
+        body,
+        headers,
+    } = r;
+    let mut head = [0u8; 512];
+    let n = write_response(&mut head, status, ctype, body.len(), headers);
     if n == 0 {
         return;
     }
@@ -240,14 +288,6 @@ async fn respond(sock: &mut TcpSocket<'_>, status: u16, ctype: &str, body: &[u8]
     if !matches!(r, Ok(Ok(()))) {
         warn!("ota web: response {status} not delivered");
     }
-}
-
-async fn reply_text(sock: &mut TcpSocket<'_>, status: u16, body: &str) {
-    respond(sock, status, "text/plain; charset=utf-8", body.as_bytes()).await;
-}
-
-async fn reply_json(sock: &mut TcpSocket<'_>, body: &str) {
-    respond(sock, 200, "application/json", body.as_bytes()).await;
 }
 
 /// Reads the request head within [`HEAD_TIMEOUT_S`]: its length and the bytes buffered, or the
@@ -299,15 +339,36 @@ fn client_ip(sock: &TcpSocket<'_>) -> [u8; 4] {
 
 /// Serves one request on the window's address `ip`.
 async fn serve(sock: &mut TcpSocket<'_>, buf: &mut [u8; MAX_HEAD], ip: [u8; 4]) {
-    let (head_len, n) = match read_head(sock, buf).await {
-        Ok(v) => v,
-        Err(Some((status, body))) => return reply_text(sock, status, body).await,
-        Err(None) => return,
+    let mut out = heapless::String::<320>::new();
+    // Bytes of a refused upload still on the way, read away after the reply.
+    let mut unread = 0;
+    let reply = match read_head(sock, buf).await {
+        Ok((head_len, n)) => answer(sock, buf, ip, head_len, n, &mut out, &mut unread).await,
+        Err(Some((status, body))) => Some(Reply::text(status, body)),
+        Err(None) => None,
     };
+    let Some(reply) = reply else { return };
+    respond(sock, reply).await;
+    // The client may still be sending: read it away (bounded) so the reply is read.
+    drain(sock, unread).await;
+}
+
+/// The reply to the request whose head is `buf[..head_len]` (`n` bytes buffered); `None` to
+/// close without one. A JSON body is written to `out`; `unread` is set to the bytes of a refused
+/// upload still to come.
+async fn answer<'a>(
+    sock: &mut TcpSocket<'_>,
+    buf: &mut [u8; MAX_HEAD],
+    ip: [u8; 4],
+    head_len: usize,
+    n: usize,
+    out: &'a mut heapless::String<320>,
+    unread: &mut usize,
+) -> Option<Reply<'a>> {
     let token = ota::token();
     let decision = {
         let Ok(head) = parse_head(&buf[..n]) else {
-            return;
+            return None;
         };
         match Extra::read(&buf[..head_len]) {
             Ok(extra) => route(&head, &extra, ip, token.as_bytes(), max_content()),
@@ -318,32 +379,52 @@ async fn serve(sock: &mut TcpSocket<'_>, buf: &mut [u8; MAX_HEAD], ip: [u8; 4]) 
         }
     };
     drop(token);
-    match decision {
-        Route::Page => {
-            respond(sock, 200, "text/html; charset=utf-8", PAGE.as_bytes()).await;
-        }
+    Some(match decision {
+        Route::Page => Reply {
+            status: 200,
+            ctype: "text/html; charset=utf-8",
+            body: PAGE_GZ,
+            headers: &PAGE_HEADERS,
+        },
         Route::Info => {
-            let mut out = heapless::String::<320>::new();
-            let _ = json::write_info(&mut out, &info());
-            reply_json(sock, &out).await;
+            let _ = json::write_info(out, &info());
+            Reply::json(out)
         }
         Route::Status => {
-            let mut out = heapless::String::<160>::new();
-            let _ = json::write_status(&mut out, &status());
-            reply_json(sock, &out).await;
+            let _ = json::write_status(out, &status());
+            Reply::json(out)
         }
-        Route::Check { total } => check(sock, buf, head_len, n, total).await,
+        Route::Check { total } => match check(sock, buf, head_len, n, total).await {
+            Ok(c) => {
+                let _ = c.write(out);
+                Reply::json(out)
+            }
+            Err(body) => Reply::text(400, body),
+        },
         Route::Upload { content_len } => {
             let client = client_ip(sock);
-            upload(sock, buf, head_len, n, content_len, client).await;
+            match receive(sock, buf, head_len, n, content_len, client, unread).await {
+                Ok(()) => {
+                    *unread = 0;
+                    Reply::text(202, STAGED)
+                }
+                Err(r) => {
+                    info!("ota web: upload refused or failed: {}", r.as_str());
+                    if r == Reason::Network {
+                        *unread = 0;
+                    }
+                    let (status, body) = upload_failure(r);
+                    Reply::text(status, body)
+                }
+            }
         }
         Route::Reject { status, body } => {
             if decision == FORBIDDEN {
                 info!("ota web: request refused (gate)");
             }
-            reply_text(sock, status, body).await;
+            Reply::text(status, body)
         }
-    }
+    })
 }
 
 /// `/api/info`: no password, no URL, no token.
@@ -432,73 +513,63 @@ async fn read_some(
     }
 }
 
-/// `/api/check`: the 160-byte header in the body.
+/// The answer of `/api/check`.
+enum Checked {
+    Ok(PackageInfo),
+    Refused(Reason),
+}
+
+impl Checked {
+    fn write(&self, out: &mut heapless::String<320>) -> core::fmt::Result {
+        match self {
+            Self::Ok(info) => json::write_check(
+                out,
+                &Check {
+                    ok: true,
+                    version: Some(&info.version),
+                    trust: Some(info.trust),
+                    newer: info.newer,
+                    error: None,
+                },
+            ),
+            Self::Refused(r) => json::write_check(
+                out,
+                &Check {
+                    ok: false,
+                    version: None,
+                    trust: None,
+                    newer: None,
+                    error: Some(*r),
+                },
+            ),
+        }
+    }
+}
+
+/// `/api/check`: the 160-byte header in the body; `Err` with the text of a `400`.
 async fn check(
     sock: &mut TcpSocket<'_>,
     buf: &[u8; MAX_HEAD],
     head_len: usize,
     n: usize,
     total: u32,
-) {
+) -> Result<Checked, &'static str> {
     let split = split_upload(head_len, n, PACKAGE_HEADER);
     let mut raw = [0u8; HEADER_LEN];
     let first = split.header.len();
     raw[..first].copy_from_slice(&buf[split.header]);
     let deadline = Instant::now() + Duration::from_secs(u64::from(header_deadline_s(total)));
     if read_exact(sock, &mut raw[first..], deadline).await.is_err() {
-        return reply_text(sock, 400, "The header did not arrive").await;
+        return Err("The header did not arrive");
     }
-    let mut out = heapless::String::<192>::new();
-    let _ = match ota::check_header(&raw, total) {
-        Ok(info) => json::write_check(
-            &mut out,
-            &Check {
-                ok: true,
-                version: Some(&info.version),
-                trust: Some(info.trust),
-                newer: info.newer,
-                error: None,
-            },
-        ),
-        Err(r) => json::write_check(
-            &mut out,
-            &Check {
-                ok: false,
-                version: None,
-                trust: None,
-                newer: None,
-                error: Some(r),
-            },
-        ),
-    };
-    reply_json(sock, &out).await;
+    Ok(match ota::check_header(&raw, total) {
+        Ok(info) => Checked::Ok(info),
+        Err(r) => Checked::Refused(r),
+    })
 }
 
-/// `/upload`: the package into the controller; `202` once it is staged.
-async fn upload(
-    sock: &mut TcpSocket<'_>,
-    buf: &mut [u8; MAX_HEAD],
-    head_len: usize,
-    n: usize,
-    content_len: u32,
-    client: [u8; 4],
-) {
-    let mut unread = 0;
-    match receive(sock, buf, head_len, n, content_len, client, &mut unread).await {
-        Ok(()) => reply_text(sock, 202, STAGED).await,
-        Err(r) => {
-            let (status, body) = upload_failure(r);
-            info!("ota web: upload refused or failed: {}", r.as_str());
-            reply_text(sock, status, body).await;
-            // The client may still be sending: read it away (bounded) so the reply is read.
-            if r != Reason::Network {
-                drain(sock, unread).await;
-            }
-        }
-    }
-}
-
-/// Receives one upload into the controller.
+/// `/upload`: receives one package into the controller (a `202` once it is staged); `unread`
+/// is left at the bytes the client has still to send.
 async fn receive(
     sock: &mut TcpSocket<'_>,
     buf: &mut [u8; MAX_HEAD],
