@@ -645,7 +645,8 @@ pub struct SystemInfo {
     pub image_bytes: Option<u32>,
     /// Size of the slot the image runs from, bytes.
     pub slot_bytes: Option<u32>,
-    /// Static RAM, bytes: `.data` plus `.bss`.
+    /// Static RAM, bytes: `.data` plus `.bss`, less the heap arrays in `.bss` (the heap rows
+    /// report those).
     pub static_ram: Option<u32>,
     /// The internal heap (the regions that stay readable with the flash cache off).
     pub heap_internal: Option<HeapUse>,

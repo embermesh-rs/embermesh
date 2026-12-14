@@ -148,7 +148,7 @@ The T-Deck's display shares the SPI bus with the radio; the radio has priority. 
 image runs the role on the PSRAM.
 
 The T-Deck's Apps tile lists the apps the node offers; the first is System info: the firmware
-version and build, the running slot with the image size against the slot size, the static RAM,
+version and build, the running slot with the image size against the slot size, the static RAM (`.data` and `.bss` without the heap array that lies in `.bss`, which the heap rows count; the label says "Static, no heap"),
 the internal and PSRAM heaps (used of size, with a bar), the least free space the main stack has
 had since boot, the last reset reason, the uptime and the card. The page is not live: it reads
 the node when it opens and about every 5 s while it is open. The stack figure covers the main

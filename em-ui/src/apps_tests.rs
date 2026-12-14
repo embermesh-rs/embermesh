@@ -324,7 +324,7 @@ fn the_page_shows_the_nodes_numbers() {
         row_text(&ui, "Image").as_deref(),
         Some("1.37 MiB of 3.00 MiB (45%)")
     );
-    assert_eq!(row_text(&ui, "Static RAM").as_deref(), Some("147 KiB"));
+    assert_eq!(row_text(&ui, "Static, no heap").as_deref(), Some("147 KiB"));
     assert_eq!(
         row_text(&ui, "Stack free").as_deref(),
         Some("88.0 KiB of 145 KiB at worst")

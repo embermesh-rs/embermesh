@@ -120,6 +120,13 @@ enum Region {
     Booted,
 }
 
+/// Whether [`write`] and [`erase`] may touch the region: not the running slot, which only reads
+/// (only the T-Deck's build has it).
+#[cfg(feature = "tdeck-ui")]
+const fn writable(r: Region) -> bool {
+    !matches!(r, Region::Booted)
+}
+
 impl Installed {
     /// The bounds of `r`; the inactive slot is read-only (absent) when OTA is off.
     fn part(&self, r: Region) -> Result<Part, FlashFault> {
@@ -292,6 +299,13 @@ fn read(w: Region, off: u32, buf: &mut [u8]) -> Result<(), FlashFault> {
 /// programmed, so a source in PSRAM (or in mapped flash) could not be read then; stacks are
 /// always in internal RAM (esp-rtos allocates them from internal memory).
 fn write(w: Region, off: u32, data: &[u8]) -> Result<(), FlashFault> {
+    #[cfg(feature = "tdeck-ui")]
+    {
+        debug_assert!(writable(w), "write to a read-only region");
+        if !writable(w) {
+            return Err(FlashFault::ReadOnly);
+        }
+    }
     let len = with(|i| Ok(i.part(w)?.len))?;
     check_write(len, IO as u32, off, data.len()).map_err(map_range)?;
     for (n, piece) in data.chunks(CHUNK).enumerate() {
@@ -314,6 +328,13 @@ fn write(w: Region, off: u32, data: &[u8]) -> Result<(), FlashFault> {
 
 /// Erases `len` bytes at `off` of region `w`, block aligned, one sector per critical section.
 fn erase(w: Region, off: u32, len: u32) -> Result<(), FlashFault> {
+    #[cfg(feature = "tdeck-ui")]
+    {
+        debug_assert!(writable(w), "erase of a read-only region");
+        if !writable(w) {
+            return Err(FlashFault::ReadOnly);
+        }
+    }
     let wlen = with(|i| Ok(i.part(w)?.len))?;
     check_erase(wlen, SECTOR, off, len).map_err(map_range)?;
     for at in (off..off + len).step_by(BLOCK) {

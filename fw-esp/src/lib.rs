@@ -455,7 +455,12 @@ impl core::fmt::Debug for Early {
 pub fn early_init<B: BoardDef>(kind: RoleKind, internal_heap: impl FnOnce()) -> Early {
     // The T-Deck's System info measures the main stack's depth: paint it before anything runs.
     #[cfg(feature = "tdeck-ui")]
-    chip::sysmem::paint_stack();
+    #[allow(unsafe_code)] // The one call; the reason is in the SAFETY comment.
+    // SAFETY: this is the first thing `early_init` does, which `main` calls first on the main
+    // stack, before the scheduler or any other context runs.
+    unsafe {
+        chip::sysmem::paint_stack();
+    }
     let p =
         esp_hal::init(esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()));
     let reset = boot::take_reset_info();
@@ -1750,7 +1755,13 @@ macro_rules! __firmware {
                 $crate::reexport::esp_alloc::heap_allocator!(
                     #[$crate::reexport::esp_hal::ram(reclaimed)] size: 64 * 1024
                 );
+                // The T-Deck's System info leaves the role's heap array (a static in `.bss`) out
+                // of its static RAM figure, as the heap rows report it.
+                #[cfg(feature = "tdeck-ui")]
+                let bss_heap = $crate::chip::sysmem::begin_bss_heap();
                 $extra_heap;
+                #[cfg(feature = "tdeck-ui")]
+                $crate::chip::sysmem::end_bss_heap(bss_heap);
             });
             #[cfg(not(any(feature = "coex-spike", feature = "companion-wifi", feature = "tdeck-ui")))]
             let role = ROLE.take();

@@ -263,7 +263,7 @@ pub fn build_rows(
     }
     v.push(Row::Head("Memory"));
     if let Some(n) = info.static_ram {
-        v.push(line("Static RAM", size(n)));
+        v.push(line("Static, no heap", size(n)));
     }
     if let Some(h) = info.heap_internal {
         v.push(Row::Bar {
@@ -503,7 +503,10 @@ mod tests {
             text_of(&rows, "Image").unwrap().as_str(),
             "1.37 MiB of 3.00 MiB (45%)"
         );
-        assert_eq!(text_of(&rows, "Static RAM").unwrap().as_str(), "146 KiB");
+        assert_eq!(
+            text_of(&rows, "Static, no heap").unwrap().as_str(),
+            "146 KiB"
+        );
         assert_eq!(
             text_of(&rows, "Stack free").unwrap().as_str(),
             "87.9 KiB of 145 KiB at worst"
@@ -526,7 +529,7 @@ mod tests {
             "Build",
             "Running slot",
             "Image",
-            "Static RAM",
+            "Static, no heap",
             "Stack free",
             "Last reset",
         ] {
