@@ -23,8 +23,8 @@ use meshcore::companion::{
     PUSH_CODE_TELEMETRY_RESPONSE, PUSH_CODE_TRACE_DATA, path_byte_len, strzcpy,
 };
 use meshcore::consts::{
-    MAX_FRAME_SIZE, MAX_PACKET_PAYLOAD, MAX_PATH_SIZE, PATH_COUNT_MASK, PAYLOAD_TYPE_RESPONSE,
-    PUB_KEY_SIZE,
+    MAX_FRAME_SIZE, MAX_PACKET_PAYLOAD, MAX_PATH_SIZE, PATH_COUNT_MASK, PAYLOAD_TYPE_ACK,
+    PAYLOAD_TYPE_RESPONSE, PUB_KEY_SIZE,
 };
 use meshcore::identity::{GroupChannel, Identity};
 use meshcore::lpp::CayenneLpp;
@@ -42,6 +42,7 @@ use super::crypto_pol::{CryptoPolTable, LastTs};
 use super::dmg::DmgTarget;
 use super::dmg_host::IntactNote;
 use super::find::{Find, HOPS_UNKNOWN, RxInfo, parse_find_me, split_tag};
+use super::route_hold::{RouteHold, TextRepeats, route_fingerprint};
 use crate::cli::offgrid::offgrid_active;
 use crate::datastore::ContactsLayout;
 use crate::ext::timesync::MeshTimeSync;
@@ -310,6 +311,14 @@ struct AckEntry {
     sent_time: u32,
     pub_key: [u8; PUB_KEY_SIZE],
     active: bool,
+    /// Sent over the contact's stored route (ZephCore 1.19.0 route hold).
+    direct: bool,
+    /// Its wait ran out, and the miss was counted against that route.
+    missed: bool,
+    /// [`route_fingerprint`] of that route.
+    route_fp: u32,
+    /// The estimated timeout the app was given.
+    wait_ms: u32,
 }
 
 impl AckEntry {
@@ -318,7 +327,20 @@ impl AckEntry {
         sent_time: 0,
         pub_key: [0; PUB_KEY_SIZE],
         active: false,
+        direct: false,
+        missed: false,
+        route_fp: 0,
+        wait_ms: 0,
     };
+}
+
+/// How a text with a pending ACK went out, for [`CompanionHandler::add_pending_ack`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AckRoute {
+    /// Flooded: it proves no stored route.
+    Flood,
+    /// Sent over the contact's stored route, of this fingerprint, with this wait in ms.
+    Direct { route_fp: u32, wait_ms: u32 },
 }
 
 /// A recently heard advert's path (`AdvertPath`).
@@ -390,6 +412,10 @@ pub struct CompanionHandler {
     /// The last peeked offline message is not yet acknowledged by the app.
     pub(crate) sync_pending: bool,
     acks: [AckEntry; ACK_TABLE_SIZE],
+    /// Routes that delivered a direct text (ZephCore 1.19.0); RAM only.
+    pub(crate) route_hold: RouteHold,
+    /// Texts received lately, to tell a repeat whose ACK was lost (ZephCore 1.19.0); RAM only.
+    text_repeats: TextRepeats,
     pub(crate) advert_paths: [AdvertPathEntry; ADVERT_PATH_TABLE_SIZE],
     /// `adv_blobs`: puts waiting for [`SaveMask::BLOBS`](crate::effects::SaveMask::BLOBS) and
     /// the records changed since the file was last written.
@@ -524,6 +550,8 @@ impl CompanionHandler {
             offline: OfflineQueue::new(),
             sync_pending: false,
             acks: [AckEntry::EMPTY; ACK_TABLE_SIZE],
+            route_hold: RouteHold::new(),
+            text_repeats: TextRepeats::new(),
             advert_paths: [AdvertPathEntry::EMPTY; ADVERT_PATH_TABLE_SIZE],
             blobs: AdvBlobs::new(),
             blob_io: BlobIo::new(),
@@ -732,8 +760,15 @@ impl CompanionHandler {
 
     // ---- ACKs ---------------------------------------------------------------------------
 
-    /// `addPendingAck`: a free slot, else the one waiting longest.
-    pub(crate) fn add_pending_ack(&mut self, expected: u32, pub_key: [u8; PUB_KEY_SIZE], now: u32) {
+    /// `addPendingAck`: a free slot, else the one waiting longest. `route` says whether the
+    /// text went over the contact's stored route, which a matching ACK then proves.
+    pub(crate) fn add_pending_ack(
+        &mut self,
+        expected: u32,
+        pub_key: [u8; PUB_KEY_SIZE],
+        route: AckRoute,
+        now: u32,
+    ) {
         let idx = match self.acks.iter().position(|a| !a.active) {
             Some(i) => i,
             None => {
@@ -750,12 +785,45 @@ impl CompanionHandler {
                 idx
             }
         };
+        let (direct, route_fp, wait_ms) = match route {
+            AckRoute::Flood => (false, 0, 0),
+            AckRoute::Direct { route_fp, wait_ms } => (true, route_fp, wait_ms),
+        };
         self.acks[idx] = AckEntry {
             expected,
             sent_time: now,
             pub_key,
             active: true,
+            direct,
+            missed: false,
+            route_fp,
+            wait_ms,
         };
+    }
+
+    /// `countMissedAcks`: a direct text whose wait ran out without an ACK counts once against
+    /// the route it was sent over. The entry stays, so a late ACK is still confirmed. Run after
+    /// each mesh poll, as ZephCore runs it after the mesh loop.
+    pub(crate) fn count_missed_acks(&mut self, now: u32) {
+        for e in self.acks.iter_mut() {
+            if !e.active || !e.direct || e.missed || now.wrapping_sub(e.sent_time) < e.wait_ms {
+                continue;
+            }
+            e.missed = true;
+            // Keyed by public key, not ZephCore's table index, on purpose: if the table is
+            // compacted while the ACK is pending, the miss is never charged to another contact.
+            // A miss for a contact no longer held changes nothing.
+            self.route_hold.missed(&e.pub_key, e.route_fp);
+        }
+    }
+
+    /// When the next direct text's wait runs out, so its miss is counted on time.
+    pub(crate) fn ack_wait_deadline(&self, now: u32) -> Option<u32> {
+        self.acks
+            .iter()
+            .filter(|e| e.active && e.direct && !e.missed)
+            .map(|e| e.sent_time.wrapping_add(e.wait_ms))
+            .min_by_key(|t| t.wrapping_sub(now) as i32)
     }
 
     fn find_and_remove_ack(&mut self, ack: u32) -> Option<AckEntry> {
@@ -1283,6 +1351,18 @@ impl ChatHandler for CompanionHandler {
         if let Some(e) = self.find_and_remove_ack(ack) {
             // Confirmed to the app even if the contact was deleted meanwhile (upstream).
             let now = ctx.mesh().millis();
+            // A direct text acknowledged while the route it went over is still stored: that
+            // route delivered, and a path return will not replace it (ZephCore 1.19.0). The
+            // contact is found by public key, not ZephCore's table index, on purpose: a table
+            // compacted while the ACK was pending cannot credit the delivery to another contact.
+            if e.direct
+                && let Some(c) = ctx
+                    .tables()
+                    .lookup_contact_by_pub_key(&e.pub_key, PUB_KEY_SIZE)
+                && route_fingerprint(&c.out_path, c.out_path_len) == e.route_fp
+            {
+                self.route_hold.delivered(&e.pub_key, e.route_fp, now);
+            }
             let mut buf = [0u8; 9];
             buf[0] = PUSH_CODE_SEND_CONFIRMED;
             buf[1..5].copy_from_slice(data);
@@ -1338,6 +1418,23 @@ impl ChatHandler for CompanionHandler {
             }
             return false; // no reciprocal path
         }
+        // ZephCore 1.19.0: a route that delivered stays when a path return brings another one.
+        // What the path return carries is still taken, and the reciprocal path still sent.
+        if from.out_path_len != OUT_PATH_UNKNOWN {
+            let held = route_fingerprint(&from.out_path, from.out_path_len);
+            if self.route_hold.holds(&from.id.pub_key, held)
+                && route_fingerprint(out_path, out_path_len) != held
+            {
+                if extra_type == PAYLOAD_TYPE_ACK {
+                    if let Some(ack) = extra.first_chunk::<4>() {
+                        self.process_ack(ctx, ack);
+                    }
+                } else if extra_type == PAYLOAD_TYPE_RESPONSE && !extra.is_empty() {
+                    self.on_contact_response(ctx, from, extra);
+                }
+                return true;
+            }
+        }
         default_on_contact_path_recv(
             self,
             ctx,
@@ -1349,6 +1446,16 @@ impl ChatHandler for CompanionHandler {
             extra_type,
             extra,
         )
+    }
+
+    /// ZephCore 1.19.0: the first repeat of a text already received means the contact never
+    /// saw our ACK, so the route back lost it: it is no longer held, and this ACK floods.
+    fn is_repeated_text(&mut self, from: &ContactInfo, sender_timestamp: u32) -> bool {
+        if !self.text_repeats.repeat(&from.id.pub_key, sender_timestamp) {
+            return false;
+        }
+        self.route_hold.release(&from.id.pub_key);
+        true
     }
 
     fn on_message_recv(
