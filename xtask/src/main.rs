@@ -3,6 +3,7 @@
 //! This program runs on the stable host toolchain. It starts cargo inside `fw-nrf`, where
 //! `rust-toolchain.toml` selects the pinned nightly, or inside `fw-esp` (the Espressif toolchain). The board and role table is in [`table`].
 
+mod appdesc;
 mod backup;
 mod cli;
 mod dfu_pkg;

@@ -30,7 +30,7 @@ use log::{error, info};
 use meshcore::radio::{Radio, TxOutcome};
 use static_cell::StaticCell;
 
-esp_bootloader_esp_idf::esp_app_desc!();
+fw_esp::app_desc!("embermesh-radio-test");
 
 /// The lab channel, from `EM_TEST_RADIO`. The only frequency this image may use.
 const LAB: ModemConfig = parse_lab(env!(

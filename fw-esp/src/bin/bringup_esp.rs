@@ -16,7 +16,7 @@ use fw_esp::pure::reset::reset_reason_text_por;
 use log::info;
 use static_cell::StaticCell;
 
-esp_bootloader_esp_idf::esp_app_desc!();
+fw_esp::app_desc!("embermesh-bringup");
 
 /// The USB-Serial-JTAG drops output until a host opens the port: time for a monitor to attach.
 const ATTACH_SECS: u64 = 4;
