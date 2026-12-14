@@ -432,6 +432,9 @@ is `cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-d
 --features nrf54l15,uart-companion,debug-awake -- -D warnings` (and once more with `,rtt` added, and with `lr2021` added for the LR2021 carrier; more feature sets:
 [`fw-nrf/README.md`](../fw-nrf/README.md)).
 
+See also [Contributing](develop/contributing.md#gates-before-a-commit) for the full list of checks
+before a commit.
+
 ### Screen simulator
 
 The T1 / T096 (160x80 colour TFT) and T-Echo (200x200 e-paper) screens can be rendered to PNG on a
