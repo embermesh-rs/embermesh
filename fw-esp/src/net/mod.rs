@@ -281,9 +281,26 @@ mod hw {
     const SOCKETS: usize = net_limits::sockets(MAX_BROKERS);
     const _: () = assert!(net_limits::SLOTS_WITH_PSRAM <= MAX_BROKERS);
 
-    /// The network thread's stack (esp-rtos allocates it from internal memory). A TLS handshake
-    /// with the WiFi driver's calls peaks at about 10 KiB.
-    const NET_STACK: usize = 16 * 1024;
+    /// The network thread's stack (esp-rtos allocates it from internal memory), 20 KiB.
+    ///
+    /// What it has to hold, from a static stack-depth analysis of the images (bytes, rounded):
+    ///
+    /// - A TLS handshake with the WiFi driver's calls peaks at about 10 KiB.
+    /// - The signed upload is deeper: the upload page's `http_task` poll takes 5,900, then
+    ///   `Identity::verify` (the package's Ed25519 check) 5,300 and the NAF table it builds 2,000,
+    ///   for a peak of about 14,100 on the thread alone. With the stack at 16 KiB the usable part
+    ///   (before esp-rtos's guard) is 16,400, which leaves 2,300 spare.
+    /// - The thread does not own all of that room. The radio's interrupt executor (level 2: the
+    ///   `radio_task` poll, about 3,300 with its context) and the level-1 handlers (GPIO, the WiFi
+    ///   MAC, up to about 1,500) run on the stack of whatever they interrupt, and the signature
+    ///   check can be interrupted at its deepest. Both nested: about 4,800 more, so the worst
+    ///   case is 1,000 to 2,600 past the guard at 16 KiB. That reset a T-Deck during signature
+    ///   checks. Splitting the frames with `#[inline(never)]` did not shrink them on these images
+    ///   (measured), so the stack grows instead: at 20 KiB the worst case has about 1,500 left.
+    ///
+    /// Cost: 4 KiB of internal RAM, taken from the heap the WiFi driver and the TLS sessions
+    /// share; `net: up` logs what is free after it. It changes the WiFi images only.
+    const NET_STACK: usize = 20 * 1024;
     /// The stack guard offset esp-rtos builds with: `ESP_HAL_CONFIG_STACK_GUARD_OFFSET` when
     /// set for the build (as esp-rtos reads it), else its default.
     const GUARD_OFFSET: usize = match option_env!("ESP_HAL_CONFIG_STACK_GUARD_OFFSET") {
