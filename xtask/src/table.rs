@@ -665,6 +665,8 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 868;
 /// fetcher with DNS (1893.25 KiB, 1,938,688 bytes, with `http` alone), and MbedTLS for `https`
 /// (133.6 KiB more: the TLS client, ECC, RSA, X.509 parsing, the C SHA and AES code): measured
 /// 2026.8 KiB (2,075,456 bytes); 2096 KiB is that plus 64 KiB, rounded up to the next 8 KiB.
+/// Kept at 2096 KiB through Bluetooth upload and the live hotspot (`handheld-hotspot`): measured
+/// 2072.7 KiB (2,122,464 bytes), leaving about 23 KiB.
 const ESP_TDECK_TARGET: u32 = 2096;
 
 use Board::{

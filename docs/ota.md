@@ -15,6 +15,7 @@ make this safe. The first half is for node owners. The second half,
 | XIAO ESP32-S3: sensor, KISS modem | None. Flash over USB | [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112) |
 | XIAO nRF54L15 | None. Flash over SWD | [flashing.md](flashing.md#xiao-nrf54l15-swd) |
 | RAK3112 | Development and test only; not released | [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112) |
+| LilyGo T-Deck | Development and test only; not released. Four ways, all from the device's Firmware update app: web upload, a URL, Bluetooth, or a live hotspot | [LilyGo T-Deck](#lilygo-t-deck) |
 
 On a node with no OTA path, `start ota` replies `Err: no OTA in this build - flash over USB`.
 
@@ -365,18 +366,205 @@ build, sign it yourself (see [Signing releases](#signing-releases)).
 
 ## LilyGo T-Deck
 
-The T-Deck (a development and test image) takes updates through its own Firmware update app:
-the web upload page on your WiFi, a download from an update URL, or Bluetooth. The image is
-installed only after you decide on the device. See the T-Deck part of
-[differences.md](differences.md#t-deck-on-device-ui).
+The T-Deck image is for development and test and is never released, so there is no published
+`.ota` for it: you build the package yourself (see [building.md](building.md#ota-packages)). It
+has no reboot into an OTA mode and no OTA hotspot of the ESP32-S3 boards above. Updates go through
+the **Firmware update** app on the device, in one of four ways. All four stage the image only:
+nothing boots from it until you decide on the device (see [Decide on the device](#decide-on-the-device)).
 
-The T-Deck image has the live hotspot (feature `handheld-hotspot`): it can also open the upload page on a WPA2 hotspot of its own, from the app's Hotspot row or with
-`start ota` from the phone app's command line or the USB console (never from a mesh contact,
-even one allowed to run remote commands). The `start ota` reply carries the hotspot's
-one-session key: the phone app may keep it in its command history, so treat that history like
-the key. The key is useless once the window closes (`stop ota`, on the device, or after its time
-limits): the next hotspot has a new one. The window's code is shown on the device's screen
-only.
+| Way | Use it when | You need |
+|---|---|---|
+| [Web upload](#web-upload-over-your-wifi) | The T-Deck and your computer are on the same WiFi network | A saved WiFi network, a browser |
+| [Update URL](#update-from-a-url) | You host the `.ota` file on a server the T-Deck can reach | A saved WiFi network and URL |
+| [Bluetooth upload](#bluetooth-upload) | There is no WiFi, or you do not want the T-Deck on it | A PIN of your own, a paired phone or computer |
+| [Live hotspot](#live-hotspot) | There is no WiFi network to share | A device with WiFi |
+
+Only one update runs at a time. The app refuses a new one while another is running or staged, and
+until the running image has confirmed itself (about 60 s after a restart; the page says "Wait:
+new firmware is still being tested.").
+
+### Web upload over your WiFi
+
+1. In the app, select **Settings...** and enter your WiFi network's name and password, then save.
+   (The password is not shown again. It is saved as `wifi.ssid` and `wifi.pwd` in the prefs.)
+2. Select **Web upload**. The T-Deck joins the network. The WiFi row shows its address, and the
+   screen shows the upload address with a one-window code:
+
+   ```text
+   http://<address>/u#K7QM-2XPA
+   ```
+
+   **Show QR code** displays the same address as a QR code to scan.
+3. On a computer or phone on the same network, open that address. Choose the `.ota` file and upload.
+4. Decide on the device.
+
+The code is eight letters and digits and is good only for this window. The page removes it from
+the address bar at once, but a browser may keep it in its history, so close the window on the
+device when you are done (select **Web upload** again).
+
+Limits:
+
+| Limit | Value |
+|---|---|
+| Wrong codes from one address | 5. That address is shut out for the rest of the window |
+| Wrong codes from all addresses | 20. The window closes, and the device and page say someone may be trying codes |
+| Failed or aborted uploads | 3. Uploads are refused until you close and reopen the window |
+| Any discard | Uploads are refused until you reopen the window |
+| No upload progress | 10 minutes closes the window |
+| Whole window | 20 minutes |
+
+A reopened window has a new code. WiFi turns itself off 10 minutes after its last use.
+
+### Update from a URL
+
+The T-Deck can fetch a package itself.
+
+1. Select **Settings...** and set the WiFi network (as above), the **Update URL**, and optionally
+   the **Expected SHA-256** (64 hex characters).
+
+   ```text
+   http://<update-host>/<path>/tdeck.ota
+   ```
+
+2. Select **Check for update**. The page shows "Update available: `<version>`" with the size, or
+   says the version is the latest or older. **Install** (or **Install anyway...**) downloads it.
+3. Decide on the device.
+
+The URL:
+
+- Is `http` or `https`, up to 200 bytes (up to 178 with an expected SHA-256). The host is a name or
+  an IPv4 address, not an IPv6 address, and has no `user@`. It should be a direct link to the
+  file. The server may redirect up to 5 times, but never from `https` to `http`.
+- May name a machine on your own network. A host with no dot, or ending in `.local`, `.lan` or
+  `.home.arpa`, or a private IPv4 address, counts as local. A public URL may not redirect to a
+  local address.
+- Is saved on the device and never logged.
+- Must be served without chunked or compressed encoding: those responses are refused. A download
+  that stalls resumes up to 3 times, only if the server gave a strong `ETag` and answers with
+  exactly the missing bytes.
+
+The T-Deck does not check the server. Over `https` the certificate is not verified, and plain
+`http` is not encrypted either; the decision sheet marks both ("Server identity not verified
+(https)", "Not encrypted, server not verified (http)"). Trust in the file comes from its
+signature, or for an unsigned or foreign file from the SHA-256 you saved: with no saved SHA-256,
+or one that does not match, the update fails ("Unsigned file. Save its SHA-256 in Settings to
+install it from the URL."). Check for update is refused while the hotspot is on.
+
+### Bluetooth upload
+
+The T-Deck takes a package over Bluetooth from the flasher's update page, which runs in a browser
+with Web Bluetooth, so you need a browser that supports it. Bluetooth uploads are taken only when
+all of these hold:
+
+- Bluetooth is on.
+- The Bluetooth PIN is not the default (123456). Set your own in Settings, Bluetooth, PIN, then
+  **restart the T-Deck**. The phone app cannot change this PIN: `SET_DEVICE_PIN` is disabled on the
+  T-Deck.
+- The phone or computer was **paired after** the PIN was set and the T-Deck restarted. A device
+  paired under the default PIN is not trusted: forget the T-Deck on that device and pair again.
+- Uploads are not locked.
+
+The **Bluetooth upload** row shows which of these is missing:
+
+| Row | Meaning | What to do |
+|---|---|---|
+| `off` | Bluetooth is off | Turn it on in the quick settings shade |
+| `set a PIN` | The PIN is the default | Select the row to open the PIN setting |
+| `restart needed` | A new PIN is saved but not in use yet | Restart the T-Deck |
+| `pair again` | Paired devices exist, but none under your PIN | Forget the T-Deck on the device, pair again |
+| `locked` | See below | Select the row to unlock |
+| `busy` | Another update runs or is staged | Wait or finish it |
+| `ready` | Uploads are taken | |
+
+Then open the flasher's update page, connect to the T-Deck, choose the file and send it. The
+screen shows "Receiving over Bluetooth from `<xx:xx>`" (the last two bytes of the sender's
+address) and a progress bar. Decide on the device. The T-Deck keeps advertising while connected so
+the browser on the same phone can find it, but only one device can be connected.
+
+**The lock.** Three failed or aborted Bluetooth uploads, or any discard of an update from any
+source (also a timeout of the decision), lock Bluetooth uploads. A success never takes a failure
+back. The page then says "Bluetooth updates are locked after failed or discarded updates."
+Select the **Bluetooth upload** row (`locked`) on the device to allow them again. The lock
+survives a software reset or crash. A power-off clears it.
+
+An upload that stalls for 30 seconds, or has not finished after 15 minutes, fails. A lost
+connection fails it with "The Bluetooth upload broke off. Nothing was installed."
+
+### Live hotspot
+
+The T-Deck can run the upload page on a WPA2 network of its own, without a reboot and while
+Bluetooth stays on. Open it either way:
+
+- On the device, select **Hotspot** in the Firmware update app. The SSID and **Key** rows show
+  what to join, and the address and code are shown as for the web upload.
+- From the phone app's command line, the USB console, or Bluetooth, send `start ota`:
+
+  ```text
+  start ota
+  Started: http://192.168.100.1/update (WPA2 key <16-character key>)
+  ```
+
+Join the network **EmberMesh-OTA** with that key, open the address and upload the file. The
+address the device shows has the window's code (`http://192.168.100.1/u#<code>`); the code is on
+the device's screen only, not in the `start ota` reply. Then decide on the device.
+
+The key is new for each window, comes from the hardware random source, and is never logged. The
+hotspot is always WPA2: without a key it does not start. A mesh contact can never start it, even
+one allowed to run remote commands (such a contact gets `Unknown command`). The reply with the
+key goes only to a trusted link. The phone app may keep it in its command history, so treat that
+history like the key. The key is useless once the window closes.
+
+`start ota` and `stop ota` on the T-Deck:
+
+| Command | Reply | Meaning |
+|---|---|---|
+| `start ota` | `Started: http://192.168.100.1/update (WPA2 key ...)` | The hotspot window is open |
+| `start ota` | `OTA already active` | The hotspot you opened this way is open |
+| `start ota` | `Error starting OTA: -5` | Something else is open or running: a window you opened on the device, an upload, a staged image or a download. The command never takes over a window you opened |
+| `stop ota` | `OTA stopped` | Closed the hotspot that `start ota` opened |
+| `stop ota` | `OTA not active` | No such hotspot, or an upload is running (it never cuts an upload short) |
+
+Selecting **Hotspot** on the device while the `start ota` hotspot is open takes it over (same key
+and code). `stop ota` then replies `OTA not active`. Limits are those of the web upload (10 minutes
+without upload progress, 20 minutes in all, wrong codes), and every close stops the hotspot and
+wipes its key.
+
+### Decide on the device
+
+When an upload or download is complete, the T-Deck checks the image, writes it to the spare slot,
+reads it back and compares the hash. The page then says "Confirm on this device" and offers
+**Review**. The screen lights if it was dark. For the first 1.5 seconds the sheet accepts only
+**Discard**, so a key pressed for something else cannot install anything.
+
+**Signed, newer image.** The sheet "Update ready" says the image is verified and signed by the
+EmberMesh key. Choose **Restart now**, **Later** (it boots at the next restart; **Restart** and
+**Discard staged update** stay on the page) or **Discard**. There is no time limit.
+
+**Anything else** is custom firmware: unsigned, signed with another key, a build with no update
+key, the same version or older, or an unreadable version. The sheet "Custom firmware" shows a
+warning and the facts (trust, version, SHA-256, where it came from; `UNSIGNED`, `DOWNGRADE`, "No
+update key: accepts unsigned from anyone", and the `http` or `https` server notes for a URL).
+To install it, type the first 4 characters of the SHA-256 shown ("First 4 of the hash:"; upper or
+lower case), then choose **Install & restart** or **Install, restart later**. A wrong code
+installs nothing. You have 2 minutes; after that the image is discarded.
+
+Any discard, and a timeout, also locks uploads: the web window until you reopen it, Bluetooth until
+you unlock it.
+
+### Recovery
+
+- **Rollback.** A new image is on trial until it has run for about 60 seconds with the mesh
+  healthy. If it fails to boot cleanly twice in a row, the T-Deck goes back to the previous image
+  (as in [Revert after a bad update](#revert-after-a-bad-update)). Until it is confirmed, the
+  T-Deck refuses another update.
+- **Undo "Later".** Before the restart, select **Discard staged update**. The previous image is
+  selected again. This counts as a discard and locks uploads.
+- **Unlock.** Web upload and hotspot: close and reopen the window. Bluetooth: select the `locked`
+  row.
+- **Stuck, or no way to update.** Flash over USB ([flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112)).
+
+A T-Deck image built without an OTA key is a dev build: the decision sheet says "No update key:
+accepts unsigned from anyone". Never run one on a node you use (see [Dev builds](#dev-builds)).
 
 ## Dev builds
 

@@ -468,8 +468,9 @@ from it:
   a synced tab, or the address typed), so treat it like the screen itself and close the window
   on the device when done. A page left open stops checking after a few unanswered requests or
   any refusal, and asks for the code again rather than sending an old one into a later window. Bluetooth updates are refused while the Bluetooth PIN is the default
-  one. `start ota` answers `Err: no OTA in this build - flash over USB`, as before the T-Deck
-  had WiFi: there is no reboot into the OTA hotspot. The WiFi name and password typed in the
+  one. In a build without the live hotspot (below), `start ota` answers `Err: no OTA in this
+  build - flash over USB`, as before the T-Deck had WiFi; no build reboots into the OTA hotspot
+  mode of the other ESP32-S3 boards. The WiFi name and password typed in the
   app's settings are saved as ZephCore's `wifi.ssid` and `wifi.pwd` in `prefs.json` (a
   password of at most 63 bytes, the size the file keeps); the update URL and its expected
   SHA-256 go to `/handheld_ota`, a file of this image only. Check for update fetches the
