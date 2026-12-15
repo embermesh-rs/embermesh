@@ -1,5 +1,5 @@
 {
-  "comment": "Golden vectors of the T-Deck Bluetooth update service (GATT). Generated independently of the Rust codec; the flasher page copies this file to test/bleupdate/vectors.json. Integers are decimal, bytes lowercase hex, text fields ASCII (16 bytes on the wire, NUL-padded).",
+  "comment": "Golden vectors of the T-Deck Bluetooth update service (GATT). Generated independently of the Rust codec; the flasher page copies this file to test/bleupdate/vectors.json. Integers are decimal, bytes lowercase hex, text fields ASCII (16 bytes on the wire, NUL-padded). A refused STATE goes to the asking link only and has both mine and refused set, with the real reason; any other session or image it shows stays redacted (session, acked, total and source 0).",
   "uuids": {
     "service": "e1f40001-6d2b-4c51-8f0e-3a9b7c5d2e10",
     "info": "e1f40002-6d2b-4c51-8f0e-3a9b7c5d2e10",
@@ -288,42 +288,56 @@
       "fields": {
         "state": 0,
         "reason": 19,
-        "flags": 2,
+        "flags": 3,
         "session": 0,
         "acked": 0,
         "total": 0,
         "left_s": 65535,
         "source": 0
       },
-      "hex": "01001302000000000000000000000000ffff0000"
+      "hex": "01001303000000000000000000000000ffff0000"
     },
     {
       "name": "refused, pin restart",
       "fields": {
         "state": 0,
         "reason": 20,
-        "flags": 2,
+        "flags": 3,
         "session": 0,
         "acked": 0,
         "total": 0,
         "left_s": 65535,
         "source": 0
       },
-      "hex": "01001402000000000000000000000000ffff0000"
+      "hex": "01001403000000000000000000000000ffff0000"
     },
     {
       "name": "refused, locked",
       "fields": {
         "state": 0,
         "reason": 14,
-        "flags": 2,
+        "flags": 3,
         "session": 0,
         "acked": 0,
         "total": 0,
         "left_s": 65535,
         "source": 0
       },
-      "hex": "01000e02000000000000000000000000ffff0000"
+      "hex": "01000e03000000000000000000000000ffff0000"
+    },
+    {
+      "name": "refused busy while another link receives",
+      "fields": {
+        "state": 2,
+        "reason": 8,
+        "flags": 19,
+        "session": 0,
+        "acked": 0,
+        "total": 0,
+        "left_s": 65535,
+        "source": 0
+      },
+      "hex": "01020813000000000000000000000000ffff0000"
     },
     {
       "name": "another link: redacted await decision",

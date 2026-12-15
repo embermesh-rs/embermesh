@@ -29,6 +29,8 @@ pub use bonds::{
     BondRecord, BondStore, BondStoreError, BondTable, GattSave, MAX_BONDS, PeerGatt, PeerId,
     PeerLink, STACK_BOND_CAPACITY, commit_pairing, factory_reset,
 };
+#[cfg(feature = "ble-ota")]
+pub use bonds::{KEY_TAG_LEN, StoredBond};
 #[cfg(feature = "ble-dfu")]
 pub use host::DfuService;
 #[cfg(feature = "ble-ota")]

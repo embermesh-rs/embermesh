@@ -14,7 +14,7 @@ use core::cell::Cell;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::signal::Signal;
 
-use super::bonds::PeerId;
+use super::bonds::{PeerId, StoredBond};
 use super::ota_proto::{CtrlError, INFO_LEN, STATUS_LEN};
 use crate::Cs;
 
@@ -37,17 +37,19 @@ pub struct OtaLink {
 pub enum BondEvent<'a> {
     /// A pairing completed (any outcome). `trusted_now`: it was authenticated, its bond was
     /// saved, it is not a stub, and the stack ran with a passkey other than the default.
-    /// `stored`: the store's identities after it.
+    /// `stored`: the store's bonds after it, `None` when the store could not be read (the
+    /// peer's bond is then not trusted, the others stay as they were).
     Paired {
         /// The peer's identity.
         id: PeerId,
         /// The new bond may be trusted for updates.
         trusted_now: bool,
-        /// The store's identities after the pairing.
-        stored: &'a [PeerId],
+        /// The store's bonds after the pairing.
+        stored: Option<&'a [StoredBond]>,
     },
-    /// The store's identities (at start, and after any other change).
-    Stored(&'a [PeerId]),
+    /// The store's bonds (at start, and after any other change). Not sent when the store could
+    /// not be read: the list then stays as it was (at start: nothing is trusted).
+    Stored(&'a [StoredBond]),
     /// A factory reset erased every bond.
     FactoryReset,
 }

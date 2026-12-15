@@ -500,9 +500,12 @@ from it:
     for an update. No second device can connect. The T-Deck stays visible to scanners while
     connected (ZephCore stops advertising then).
   - *A new file.* `/ble_ota_trust` lists the bonds made while the PIN was not the default
-    (address type and address, no keys); only those may update. Bond records are unchanged. It
-    follows the bonds: a new pairing replaces its entry, an evicted bond loses it, a factory
-    reset empties it, and a damaged file trusts no bond. A device paired while the PIN was
+    (address type and address, and an 8-byte one-way tag of the bond's keys, never the keys);
+    only those may update, and only while the stored bond still has those keys, so a bond
+    replaced under the same address is never trusted. Bond records are unchanged. It follows
+    the bonds: a new pairing replaces its entry, an evicted bond loses it, a factory reset
+    empties it, and a damaged file, or one of the earlier format without the tags, trusts no
+    bond. A device paired while the PIN was
     123456 must be forgotten and paired again after the PIN was changed and the T-Deck
     restarted.
   - *An update lock in RTC memory.* Three failed Bluetooth uploads, or any discarded update,

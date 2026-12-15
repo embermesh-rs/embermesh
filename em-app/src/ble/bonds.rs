@@ -63,6 +63,41 @@ pub struct PeerId {
     pub addr: [u8; 6],
 }
 
+/// Bytes of a [`StoredBond::key_tag`].
+#[cfg(any(feature = "ble-ota", test))]
+pub const KEY_TAG_LEN: usize = 8;
+
+/// A stored bond as the update service's trust list sees it: the identity, and a tag of its keys
+/// (a bond replaced under the same identity has another tag). Never the keys themselves.
+#[cfg(any(feature = "ble-ota", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoredBond {
+    /// The identity.
+    pub id: PeerId,
+    /// The first [`KEY_TAG_LEN`] bytes of a SHA-256 over the bond's identity and keys.
+    pub key_tag: [u8; KEY_TAG_LEN],
+}
+
+/// The tag of `r`'s keys: SHA-256 over a domain string, the identity, whether there is an IRK,
+/// the IRK (zeros when none) and the LTK, truncated. One-way: the keys cannot be had from it.
+#[cfg(any(feature = "ble-ota", test))]
+fn key_tag(r: &BondRecord) -> [u8; KEY_TAG_LEN] {
+    let mut tag = [0u8; KEY_TAG_LEN];
+    let irk = r.irk.unwrap_or([0; 16]);
+    meshcore::crypto::sha256_into(
+        &mut tag,
+        &[
+            b"embermesh ble ota trust key tag",
+            &[r.addr_kind],
+            &r.addr,
+            &[u8::from(r.irk.is_some())],
+            &irk,
+            &r.ltk,
+        ],
+    );
+    tag
+}
+
 impl PeerId {
     /// Whether `rec` is this peer's bond.
     fn is(self, rec: &BondRecord) -> bool {
@@ -311,22 +346,30 @@ impl<D: BlockDevice> BondStore<D> {
         result
     }
 
-    /// The identities the store holds, in its order. Empty when the store cannot be read: the
-    /// caller then trusts no bond (fails closed).
+    /// The bonds the store holds, in its order, each with the tag of its keys.
+    ///
+    /// # Errors
+    ///
+    /// [`BondStoreError::Device`] when the store cannot be read (`out` is then empty).
     #[cfg(any(feature = "ble-ota", test))]
-    pub fn stored_ids(&mut self, out: &mut heapless::Vec<PeerId, MAX_BONDS>) {
+    pub fn stored_bonds(
+        &mut self,
+        out: &mut heapless::Vec<StoredBond, MAX_BONDS>,
+    ) -> Result<(), BondStoreError> {
         out.clear();
         let mut list = heapless::Vec::new();
-        if self.read_cached(&mut list).is_err() {
-            return;
-        }
+        self.read_cached(&mut list)?;
         for r in &list {
             // Never more than MAX_BONDS: `list` has the same capacity.
-            let _ = out.push(PeerId {
-                addr_kind: r.addr_kind,
-                addr: r.addr,
+            let _ = out.push(StoredBond {
+                id: PeerId {
+                    addr_kind: r.addr_kind,
+                    addr: r.addr,
+                },
+                key_tag: key_tag(r),
             });
         }
+        Ok(())
     }
 
     /// The GATT state stored with `peer`'s bond; `None` when the store holds no bond for it or
@@ -1139,8 +1182,10 @@ mod tests {
 
     fn ids(s: &mut BondStore<Dev>) -> Vec<PeerId> {
         let mut v = heapless::Vec::new();
-        s.stored_ids(&mut v);
-        v.iter().copied().collect()
+        if s.stored_bonds(&mut v).is_err() {
+            assert!(v.is_empty());
+        }
+        v.iter().map(|b| b.id).collect()
     }
 
     /// What a pairing's event reports: the store's identities after the commit, so an evicted
@@ -1174,6 +1219,50 @@ mod tests {
         assert_eq!(ids(&mut s2), [id(1)]);
         s2.current = Some(1 - slot);
         assert!(ids(&mut s2).is_empty());
+        let mut v = heapless::Vec::new();
+        assert_eq!(s2.stored_bonds(&mut v), Err(BondStoreError::Device));
+    }
+
+    #[test]
+    fn a_key_tag_follows_the_keys_not_only_the_identity() {
+        let mut s = store();
+        s.save(&[peer(1), peer(2)]).unwrap();
+        let mut v = heapless::Vec::new();
+        s.stored_bonds(&mut v).unwrap();
+        assert_eq!(v.len(), 2);
+        assert_ne!(v[0].key_tag, v[1].key_tag);
+        assert_eq!(v[0].key_tag, key_tag(&peer(1)));
+        // The same identity with another LTK, or another IRK, or none: another tag.
+        let base = peer(1);
+        for other in [
+            BondRecord {
+                ltk: [0xEE; 16],
+                ..peer(1)
+            },
+            BondRecord {
+                irk: Some([0xEE; 16]),
+                ..peer(1)
+            },
+            BondRecord {
+                irk: None,
+                ..peer(1)
+            },
+        ] {
+            assert_ne!(key_tag(&other), key_tag(&base));
+        }
+        // An IRK of zeros is not the same as none.
+        let zeros = BondRecord {
+            irk: Some([0; 16]),
+            ..peer(1)
+        };
+        let none = BondRecord {
+            irk: None,
+            ..peer(1)
+        };
+        assert_ne!(key_tag(&zeros), key_tag(&none));
+        // Stable across reads.
+        s.stored_bonds(&mut v).unwrap();
+        assert_eq!(v[0].key_tag, key_tag(&peer(1)));
     }
 
     // ---- commit ----

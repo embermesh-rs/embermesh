@@ -8,9 +8,10 @@
 //! - The header is filled strictly in order (`off == filled`), so no gap can leave stale bytes,
 //!   and it is complete exactly when all [`HEADER_LEN`] bytes arrived. A put at offset 0 starts
 //!   over; the buffer is wiped when a session starts and when the link goes.
-//! - At most one CHECK or BEGIN is outstanding per link ([`Refusal::NotNow`] otherwise); a CHECK
-//!   of an unchanged header and length is answered from the last verdict, so a peer cannot make
-//!   the writer task run the signature check again and again.
+//! - At most one CHECK or BEGIN is outstanding per link ([`Refusal::NotNow`] otherwise). A CHECK
+//!   of the header bytes and length last checked is answered from that verdict, and a link gets
+//!   a new check at most every [`CHECK_EVERY_MS`] ([`Refusal::NotNow`] in between), so a peer
+//!   cannot make the writer task run the signature check again and again.
 //! - An image chunk must start exactly where the last one ended, fit the image and fit what is
 //!   free in the ring ([`RING_LEN`] less the bytes not yet taken out). Anything else fails the
 //!   session ([`Reason::Protocol`]). Chunks for no session of this link are dropped.
@@ -28,6 +29,8 @@ use super::trust::Trust;
 
 /// Bytes of a package header.
 pub const HEADER_LEN: usize = 160;
+/// The least time between two header checks a link's CHECKs start, ms.
+pub const CHECK_EVERY_MS: u64 = 1000;
 /// Bytes of the ring the image goes through (the credit window): a power of two.
 pub const RING_LEN: usize = 8192;
 /// The credit window INFO announces.
@@ -92,7 +95,7 @@ pub struct Job {
     pub kind: JobKind,
     /// The whole package's length.
     pub file_len: u32,
-    /// The header buffer's generation when it was asked (for the CHECK cache).
+    /// The header buffer's generation when it was asked (whether the link changed it since).
     pub generation: u32,
     /// The header.
     pub header: [u8; HEADER_LEN],
@@ -162,8 +165,10 @@ pub struct Port {
     pending: Option<(u32, Option<PeerKey>, JobKind, u32)>,
     /// Taken by the writer and not yet done.
     in_flight: Option<(u32, JobKind)>,
-    /// The last CHECK verdict: generation, length, verdict.
-    cached: Option<(u32, u32, Result<PackageInfo, Reason>)>,
+    /// The last CHECK verdict: the header, the length, the verdict.
+    cached: Option<([u8; HEADER_LEN], u32, Result<PackageInfo, Reason>)>,
+    /// The last check queued: the link and when, ms.
+    last_check: Option<(u32, u64)>,
     session: Option<Session>,
     /// The identity of the last Bluetooth session's owner, and that session's id: the link of
     /// that identity sees its staged image and countdown after the session ended.
@@ -188,6 +193,7 @@ impl Port {
             pending: None,
             in_flight: None,
             cached: None,
+            last_check: None,
             session: None,
             owner: None,
             notices: Vec::new(),
@@ -251,18 +257,22 @@ impl Port {
     }
 
     /// CHECK or BEGIN for link `conn` (bonded identity `peer`), for a package of `file_len`
-    /// bytes: queued for the writer task. A CHECK of the header and length last checked is answered at once from that
-    /// verdict (a notice) and queues nothing; `true` when a job was queued.
+    /// bytes, at `now` (ms): queued for the writer task. A CHECK of the header bytes and length
+    /// last checked is answered at once from that verdict (a notice) and queues nothing; `true`
+    /// when a job was queued.
     ///
     /// # Errors
     ///
-    /// [`Refusal::HeaderIncomplete`]; [`Refusal::NotNow`] while this link has a job or a session.
+    /// [`Refusal::HeaderIncomplete`]; [`Refusal::NotNow`] while this link has a job or a
+    /// session, or for a CHECK that needs a new check within [`CHECK_EVERY_MS`] of this link's
+    /// last.
     pub fn request(
         &mut self,
         conn: u32,
         peer: Option<PeerKey>,
         kind: JobKind,
         file_len: u32,
+        now: u64,
     ) -> Result<bool, Refusal> {
         if self.header_conn != Some(conn) || self.filled != HEADER_LEN {
             return Err(Refusal::HeaderIncomplete);
@@ -270,14 +280,22 @@ impl Port {
         if self.job_of(conn) || self.session_of(conn).is_some() {
             return Err(Refusal::NotNow);
         }
-        if kind == JobKind::Check
-            && let Some((g, l, v)) = &self.cached
-            && *g == self.generation
-            && *l == file_len
-        {
-            let v = v.clone();
-            self.notify(conn, Notice::Check(v));
-            return Ok(false);
+        if kind == JobKind::Check {
+            if let Some((h, l, v)) = &self.cached
+                && *h == self.header
+                && *l == file_len
+            {
+                let v = v.clone();
+                self.notify(conn, Notice::Check(v));
+                return Ok(false);
+            }
+            if self
+                .last_check
+                .is_some_and(|(c, at)| c == conn && now.saturating_sub(at) < CHECK_EVERY_MS)
+            {
+                return Err(Refusal::NotNow);
+            }
+            self.last_check = Some((conn, now));
         }
         self.pending = Some((conn, peer, kind, file_len));
         Ok(true)
@@ -297,12 +315,12 @@ impl Port {
         })
     }
 
-    /// The writer checked `job`'s header: the verdict is kept for the same header and length,
-    /// and goes to the link if it is still the one that asked.
+    /// The writer checked `job`'s header: the verdict is kept for those header bytes and that
+    /// length, and goes to the link if it is still the one that asked, with the header unchanged.
     pub fn check_done(&mut self, job: &Job, verdict: Result<PackageInfo, Reason>) {
         self.in_flight = None;
+        self.cached = Some((job.header, job.file_len, verdict.clone()));
         if job.generation == self.generation && Some(job.conn) == self.header_conn {
-            self.cached = Some((job.generation, job.file_len, verdict.clone()));
             self.notify(job.conn, Notice::Check(verdict));
         }
     }
@@ -603,8 +621,8 @@ impl StateView {
         }
     }
 
-    /// What another link may see: the state and whether the device is busy. A refusal is the
-    /// asking link's own answer and keeps its reason.
+    /// What another link may see: the state and whether the device is busy, nothing else (a
+    /// refusal is never redacted: it goes to the asking link only, see [`Self::refusal`]).
     pub fn redacted(self) -> Self {
         if self.mine {
             return self;
@@ -612,8 +630,6 @@ impl StateView {
         Self {
             state: self.state,
             busy: self.busy,
-            refused: self.refused,
-            reason: if self.refused { self.reason } else { 0 },
             ..Self::default()
         }
     }
@@ -684,12 +700,29 @@ pub const fn info_flags(f: InfoFacts) -> (u8, u8) {
 
 // --- The OTA-trusted bond list -------------------------------------------------------------------
 
+/// Bytes of a [`KeyTag`].
+pub const KEY_TAG_LEN: usize = 8;
+
+/// A truncated hash of a bond's keys (made by the bond store): a bond replaced under the same
+/// identity has another, so it never inherits the old bond's mark.
+pub type KeyTag = [u8; KEY_TAG_LEN];
+
+/// A bond as the trust list sees it: its identity and its keys' tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrustEntry {
+    /// The identity.
+    pub id: PeerKey,
+    /// Its keys' tag.
+    pub tag: KeyTag,
+}
+
 /// The trust list: which stored bonds were made under a PIN of the user's own. Bond records stay
-/// as they are; this is a separate list, kept in [`TRUST_PATH`].
+/// as they are; this is a separate list, kept in [`TRUST_PATH`]. A mark counts only while the
+/// store holds a bond of that identity with those very keys.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrustList {
-    marks: Vec<PeerKey, MAX_TRUST>,
-    stored: Vec<PeerKey, MAX_TRUST>,
+    marks: Vec<TrustEntry, MAX_TRUST>,
+    stored: Vec<TrustEntry, MAX_TRUST>,
     stored_known: bool,
     dirty: bool,
 }
@@ -705,26 +738,26 @@ impl TrustList {
         }
     }
 
-    fn set_marks(&mut self, new: Vec<PeerKey, MAX_TRUST>) {
+    fn set_marks(&mut self, new: Vec<TrustEntry, MAX_TRUST>) {
         if new != self.marks {
             self.marks = new;
             self.dirty = true;
         }
     }
 
-    fn set_stored(&mut self, stored: &[PeerKey]) {
+    fn set_stored(&mut self, stored: &[TrustEntry]) {
         self.stored.clear();
-        for id in stored.iter().take(MAX_TRUST) {
-            if !self.stored.contains(id) {
+        for e in stored.iter().take(MAX_TRUST) {
+            if !self.stored.iter().any(|s| s.id == e.id) {
                 // Within capacity: `take` and the dedup bound it.
-                let _ = self.stored.push(*id);
+                let _ = self.stored.push(*e);
             }
         }
         self.stored_known = true;
     }
 
-    /// The marks that are also in the store.
-    fn intersect(&self, keep: impl Fn(&PeerKey) -> bool) -> Vec<PeerKey, MAX_TRUST> {
+    /// The marks the store holds (identity and keys), and `keep`s.
+    fn intersect(&self, keep: impl Fn(&TrustEntry) -> bool) -> Vec<TrustEntry, MAX_TRUST> {
         self.marks
             .iter()
             .filter(|m| (!self.stored_known || self.stored.contains(m)) && keep(m))
@@ -732,20 +765,28 @@ impl TrustList {
             .collect()
     }
 
-    /// Any completed pairing of `id`: its mark goes, then comes back only when `trusted_now`;
-    /// then the list keeps only identities the store holds (`stored`, after the pairing).
-    pub fn paired(&mut self, id: PeerKey, trusted_now: bool, stored: &[PeerKey]) {
+    /// Any completed pairing of `id`: its mark goes, then comes back (with the new bond's keys)
+    /// only when `trusted_now`; then the list keeps only bonds the store holds (`stored`, after
+    /// the pairing). `stored` is `None` when the store could not be read: the mark goes and the
+    /// identity counts as not stored, the rest stays as it was.
+    pub fn paired(&mut self, id: PeerKey, trusted_now: bool, stored: Option<&[TrustEntry]>) {
+        let Some(stored) = stored else {
+            self.stored.retain(|e| e.id != id);
+            let new = self.marks.iter().filter(|m| m.id != id).copied().collect();
+            self.set_marks(new);
+            return;
+        };
         self.set_stored(stored);
-        let mut new = self.intersect(|m| *m != id);
-        if trusted_now && self.stored.contains(&id) && !new.contains(&id) {
+        let mut new = self.intersect(|m| m.id != id);
+        if trusted_now && let Some(e) = self.stored.iter().find(|e| e.id == id) {
             // At most one entry per stored bond: it fits.
-            let _ = new.push(id);
+            let _ = new.push(*e);
         }
         self.set_marks(new);
     }
 
-    /// The store's identities after any other change (and at boot): the list keeps only those.
-    pub fn stored(&mut self, stored: &[PeerKey]) {
+    /// The store's bonds after any other change (and at boot): the list keeps only those.
+    pub fn stored(&mut self, stored: &[TrustEntry]) {
         self.set_stored(stored);
         let new = self.intersect(|_| true);
         self.set_marks(new);
@@ -760,25 +801,35 @@ impl TrustList {
 
     /// The list read from the file at boot (kept to what the store holds, once known). Not a
     /// change to write back unless that dropped something.
-    pub fn loaded(&mut self, ids: &[PeerKey]) {
+    pub fn loaded(&mut self, marks: &[TrustEntry]) {
         self.marks.clear();
-        for id in ids.iter().take(MAX_TRUST) {
-            if !self.marks.contains(id) {
-                let _ = self.marks.push(*id);
+        for e in marks.iter().take(MAX_TRUST) {
+            if !self.marks.iter().any(|m| m.id == e.id) {
+                let _ = self.marks.push(*e);
             }
         }
         let new = self.intersect(|_| true);
         self.set_marks(new);
     }
 
-    /// Whether `id` is OTA-trusted.
+    /// The bond the store holds for `id`, once the store is known.
+    fn stored_entry(&self, id: &PeerKey) -> Option<&TrustEntry> {
+        self.stored
+            .iter()
+            .find(|e| e.id == *id)
+            .filter(|_| self.stored_known)
+    }
+
+    /// Whether the stored bond of `id` is OTA-trusted: marked with its current keys (false until
+    /// the store is known: fail closed).
     pub fn is_trusted(&self, id: &PeerKey) -> bool {
-        self.marks.contains(id) && (!self.stored_known || self.stored.contains(id))
+        self.stored_entry(id)
+            .is_some_and(|e| self.marks.contains(e))
     }
 
     /// Whether the store holds `id` (false until the store's list is known: fail closed).
     pub fn is_stored(&self, id: &PeerKey) -> bool {
-        self.stored_known && self.stored.contains(id)
+        self.stored_entry(id).is_some()
     }
 
     /// Whether the store holds any bond.
@@ -788,11 +839,11 @@ impl TrustList {
 
     /// Whether any stored bond is trusted.
     pub fn any_trusted(&self) -> bool {
-        self.marks.iter().any(|m| self.is_trusted(m))
+        self.marks.iter().any(|m| self.is_trusted(&m.id))
     }
 
     /// The marks.
-    pub fn marks(&self) -> &[PeerKey] {
+    pub fn marks(&self) -> &[TrustEntry] {
         &self.marks
     }
 
@@ -815,10 +866,13 @@ impl TrustList {
 pub const TRUST_PATH: &str = "/ble_ota_trust";
 /// The file's magic.
 pub const TRUST_MAGIC: [u8; 4] = *b"EMOT";
-/// The file's format version.
-pub const TRUST_VERSION: u8 = 1;
+/// The file's format version (2: each entry carries its bond's [`KeyTag`]). A file of another
+/// version trusts no bond.
+pub const TRUST_VERSION: u8 = 2;
+/// Bytes of one entry: the identity (kind and address), then the key tag.
+pub const TRUST_ENTRY_LEN: usize = 7 + KEY_TAG_LEN;
 /// The largest file: magic, version, count, the entries, the CRC.
-pub const TRUST_FILE_MAX: usize = 4 + 1 + 1 + MAX_TRUST * 7 + 4;
+pub const TRUST_FILE_MAX: usize = 4 + 1 + 1 + MAX_TRUST * TRUST_ENTRY_LEN + 4;
 
 /// Why a trust file was refused (the list is then empty: fail closed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -852,16 +906,17 @@ pub fn crc32(data: &[u8]) -> u32 {
 }
 
 /// Writes the list as the file; its length.
-pub fn encode_trust(ids: &[PeerKey], out: &mut [u8; TRUST_FILE_MAX]) -> usize {
-    let ids = &ids[..ids.len().min(MAX_TRUST)];
+pub fn encode_trust(marks: &[TrustEntry], out: &mut [u8; TRUST_FILE_MAX]) -> usize {
+    let marks = &marks[..marks.len().min(MAX_TRUST)];
     out[..4].copy_from_slice(&TRUST_MAGIC);
     out[4] = TRUST_VERSION;
     // At most MAX_TRUST (8) entries.
-    out[5] = ids.len() as u8;
+    out[5] = marks.len() as u8;
     let mut n = 6;
-    for id in ids {
-        out[n..n + 7].copy_from_slice(id);
-        n += 7;
+    for e in marks {
+        out[n..n + 7].copy_from_slice(&e.id);
+        out[n + 7..n + TRUST_ENTRY_LEN].copy_from_slice(&e.tag);
+        n += TRUST_ENTRY_LEN;
     }
     let crc = crc32(&out[..n]);
     out[n..n + 4].copy_from_slice(&crc.to_le_bytes());
@@ -873,7 +928,7 @@ pub fn encode_trust(ids: &[PeerKey], out: &mut [u8; TRUST_FILE_MAX]) -> usize {
 /// # Errors
 ///
 /// [`TrustFileError`]: the caller trusts no bond then.
-pub fn decode_trust(f: &[u8]) -> Result<Vec<PeerKey, MAX_TRUST>, TrustFileError> {
+pub fn decode_trust(f: &[u8]) -> Result<Vec<TrustEntry, MAX_TRUST>, TrustFileError> {
     if f.len() < 10 {
         return Err(TrustFileError::Length);
     }
@@ -887,7 +942,7 @@ pub fn decode_trust(f: &[u8]) -> Result<Vec<PeerKey, MAX_TRUST>, TrustFileError>
     if count > MAX_TRUST {
         return Err(TrustFileError::Count);
     }
-    let body = 6 + count * 7;
+    let body = 6 + count * TRUST_ENTRY_LEN;
     if f.len() != body + 4 {
         return Err(TrustFileError::Length);
     }
@@ -895,13 +950,18 @@ pub fn decode_trust(f: &[u8]) -> Result<Vec<PeerKey, MAX_TRUST>, TrustFileError>
     if crc != crc32(&f[..body]) {
         return Err(TrustFileError::Crc);
     }
-    let mut out = Vec::new();
-    for e in f[6..body].chunks_exact(7) {
-        let mut id = [0u8; 7];
-        id.copy_from_slice(e);
-        if !out.contains(&id) {
+    let mut out: Vec<TrustEntry, MAX_TRUST> = Vec::new();
+    for e in f[6..body].chunks_exact(TRUST_ENTRY_LEN) {
+        let (id, tag) = e.split_at(7);
+        let mut entry = TrustEntry {
+            id: [0; 7],
+            tag: [0; KEY_TAG_LEN],
+        };
+        entry.id.copy_from_slice(id);
+        entry.tag.copy_from_slice(tag);
+        if !out.iter().any(|o| o.id == entry.id) {
             // `count` entries at most, checked above.
-            let _ = out.push(id);
+            let _ = out.push(entry);
         }
     }
     Ok(out)
@@ -939,7 +999,10 @@ mod tests {
     fn running() -> (Port, std::vec::Vec<u8>) {
         let mut p = Port::new();
         header(&mut p, A);
-        assert_eq!(p.request(A, Some(PEER), JobKind::Begin, 20_160), Ok(true));
+        assert_eq!(
+            p.request(A, Some(PEER), JobKind::Begin, 20_160, 0),
+            Ok(true)
+        );
         let job = p.take_job().unwrap();
         assert!(p.begin_done(&job, 5, 20_000, 1000));
         (p, std::vec![0u8; RING_LEN])
@@ -980,7 +1043,7 @@ mod tests {
             "past the end"
         );
         assert_eq!(
-            p.request(A, Some(PEER), JobKind::Check, 1000),
+            p.request(A, Some(PEER), JobKind::Check, 1000, 0),
             Err(Refusal::HeaderIncomplete)
         );
         p.header_put(A, 100, &[0xBB; 60]).unwrap();
@@ -990,14 +1053,14 @@ mod tests {
         p.header_put(A, 0, &[1]).unwrap();
         assert_eq!(p.filled(), 1);
         assert_eq!(
-            p.request(A, Some(PEER), JobKind::Begin, 1000),
+            p.request(A, Some(PEER), JobKind::Begin, 1000, 0),
             Err(Refusal::HeaderIncomplete)
         );
         // Another link never continues this one's header.
         assert_eq!(p.header_put(B, 1, &[0; 159]), Err(Refusal::BadLength));
         assert_eq!(p.filled(), 0);
         assert_eq!(
-            p.request(A, Some(PEER), JobKind::Check, 1000),
+            p.request(A, Some(PEER), JobKind::Check, 1000, 0),
             Err(Refusal::HeaderIncomplete)
         );
     }
@@ -1006,13 +1069,13 @@ mod tests {
     fn one_job_at_a_time_and_a_cached_check() {
         let mut p = Port::new();
         header(&mut p, A);
-        assert_eq!(p.request(A, Some(PEER), JobKind::Check, 1000), Ok(true));
+        assert_eq!(p.request(A, Some(PEER), JobKind::Check, 1000, 0), Ok(true));
         assert_eq!(
-            p.request(A, Some(PEER), JobKind::Check, 1000),
+            p.request(A, Some(PEER), JobKind::Check, 1000, 5000),
             Err(Refusal::NotNow)
         );
         assert_eq!(
-            p.request(A, Some(PEER), JobKind::Begin, 1000),
+            p.request(A, Some(PEER), JobKind::Begin, 1000, 5000),
             Err(Refusal::NotNow)
         );
         // No put while a job waits.
@@ -1023,28 +1086,74 @@ mod tests {
         assert!(p.take_job().is_none());
         // Still outstanding while the writer works on it.
         assert_eq!(
-            p.request(A, Some(PEER), JobKind::Check, 1000),
+            p.request(A, Some(PEER), JobKind::Check, 1000, 5000),
             Err(Refusal::NotNow)
         );
         p.check_done(&job, Ok(info()));
         assert_eq!(p.take_notice(A), Some(Notice::Check(Ok(info()))));
         assert_eq!(p.take_notice(A), None);
-        // The same header and length: answered from the cache, nothing queued.
-        assert_eq!(p.request(A, Some(PEER), JobKind::Check, 1000), Ok(false));
+        // The same header and length: answered from the cache, nothing queued, at any time.
+        assert_eq!(
+            p.request(A, Some(PEER), JobKind::Check, 1000, 10),
+            Ok(false)
+        );
         assert!(p.take_job().is_none());
         assert_eq!(p.take_notice(A), Some(Notice::Check(Ok(info()))));
-        // Another length, or a changed header, checks again.
-        assert_eq!(p.request(A, Some(PEER), JobKind::Check, 1001), Ok(true));
+        // Another length checks again, once a second at most.
+        assert_eq!(
+            p.request(A, Some(PEER), JobKind::Check, 1001, 999),
+            Err(Refusal::NotNow)
+        );
+        assert_eq!(
+            p.request(A, Some(PEER), JobKind::Check, 1001, 1000),
+            Ok(true)
+        );
         let job = p.take_job().unwrap();
         p.check_done(&job, Err(Reason::Hash));
         assert_eq!(p.take_notice(A), Some(Notice::Check(Err(Reason::Hash))));
+        // A BEGIN is not held to the check interval.
+        assert_eq!(
+            p.request(A, Some(PEER), JobKind::Begin, 1000, 1001),
+            Ok(true)
+        );
+        let job = p.take_job().unwrap();
+        p.begin_refused(&job, Reason::NotTrusted);
+        p.take_notice(A);
+        // The header put again, byte for byte (a new generation): still the cached verdict.
         header(&mut p, A);
-        assert_eq!(p.request(A, Some(PEER), JobKind::Check, 1001), Ok(true));
-        // A verdict for a header that changed meanwhile is not cached nor sent.
+        assert_eq!(
+            p.request(A, Some(PEER), JobKind::Check, 1001, 1002),
+            Ok(false)
+        );
+        assert_eq!(p.take_notice(A), Some(Notice::Check(Err(Reason::Hash))));
+        // Changed bytes check again (after the interval).
+        p.header_put(A, 0, &[0xEE; 160]).unwrap();
+        assert_eq!(
+            p.request(A, Some(PEER), JobKind::Check, 1001, 1500),
+            Err(Refusal::NotNow)
+        );
+        assert_eq!(
+            p.request(A, Some(PEER), JobKind::Check, 1001, 2000),
+            Ok(true)
+        );
+        // A verdict for a header the link changed meanwhile is not sent (it is kept for those
+        // bytes).
         let job = p.take_job().unwrap();
         p.link_down(A);
         p.check_done(&job, Ok(info()));
         assert_eq!(p.take_notice(A), None);
+        p.header_put(B, 0, &[0xEE; 160]).unwrap();
+        assert_eq!(
+            p.request(B, Some(OTHER), JobKind::Check, 1001, 2001),
+            Ok(false)
+        );
+        assert_eq!(p.take_notice(B), Some(Notice::Check(Ok(info()))));
+        // The interval is per link.
+        p.header_put(B, 0, &[0xDD; 160]).unwrap();
+        assert_eq!(
+            p.request(B, Some(OTHER), JobKind::Check, 1001, 2002),
+            Ok(true)
+        );
     }
 
     #[test]
@@ -1062,7 +1171,7 @@ mod tests {
         // A refused BEGIN tells the link and starts nothing.
         let mut p = Port::new();
         header(&mut p, A);
-        p.request(A, Some(PEER), JobKind::Begin, 1000).unwrap();
+        p.request(A, Some(PEER), JobKind::Begin, 1000, 0).unwrap();
         let job = p.take_job().unwrap();
         p.begin_refused(&job, Reason::NotTrusted);
         assert_eq!(p.take_notice(A), Some(Notice::Refused(Reason::NotTrusted)));
@@ -1070,7 +1179,7 @@ mod tests {
         // The header stays for another try after a refusal.
         assert_eq!(p.filled(), HEADER_LEN);
         // A link that went during the BEGIN gets no session: the caller ends it at once.
-        p.request(A, Some(PEER), JobKind::Begin, 1000).unwrap();
+        p.request(A, Some(PEER), JobKind::Begin, 1000, 0).unwrap();
         let job = p.take_job().unwrap();
         p.link_down(A);
         assert!(!p.begin_done(&job, 6, 1000, 0));
@@ -1081,7 +1190,7 @@ mod tests {
     fn a_link_without_an_identity_owns_no_image() {
         let mut p = Port::new();
         header(&mut p, A);
-        p.request(A, None, JobKind::Begin, 1000).unwrap();
+        p.request(A, None, JobKind::Begin, 1000, 0).unwrap();
         let job = p.take_job().unwrap();
         assert_eq!(job.peer, None);
         assert!(p.begin_done(&job, 3, 840, 0));
@@ -1326,16 +1435,19 @@ mod tests {
             reason: 19,
             ..v
         };
+        // Strictly the state and busy, even for a view that says refused (a refusal is the
+        // asking link's own and carries `mine`).
         assert_eq!(
             refused.redacted(),
             StateView {
                 state: 4,
                 busy: true,
-                refused: true,
-                reason: 19,
                 ..StateView::default()
             }
         );
+        let r = refused.refusal(19);
+        assert!(r.mine && r.refused);
+        assert_eq!((r.reason, r.session, r.source), (19, 0, 0));
     }
 
     #[test]
@@ -1484,32 +1596,41 @@ mod tests {
         assert_eq!(trust_code(Trust::Unsigned), 2);
     }
 
+    /// `id`'s bond with keys `k`.
+    const fn e(id: PeerKey, k: u8) -> TrustEntry {
+        TrustEntry {
+            id,
+            tag: [k; KEY_TAG_LEN],
+        }
+    }
+
     #[test]
     fn a_pairing_clears_the_mark_before_it_sets_it() {
+        let (p, o) = (e(PEER, 1), e(OTHER, 2));
         let mut t = TrustList::new();
         // Nothing is stored or trusted before the store is known.
         assert!(!t.is_stored(&PEER) && !t.is_trusted(&PEER));
-        t.stored(&[PEER, OTHER]);
-        t.paired(PEER, true, &[PEER, OTHER]);
+        t.stored(&[p, o]);
+        t.paired(PEER, true, Some(&[p, o]));
         assert!(t.is_trusted(&PEER));
         assert!(!t.is_trusted(&OTHER));
         // Anyone re-pairing with that identity under conditions that do not trust it loses it.
-        t.paired(PEER, false, &[PEER, OTHER]);
+        t.paired(PEER, false, Some(&[p, o]));
         assert!(!t.is_trusted(&PEER));
         assert!(t.is_stored(&PEER));
         // Trusted only when the store holds it after the pairing (a stub or a failed save).
-        t.paired(OTHER, true, &[PEER]);
+        t.paired(OTHER, true, Some(&[p]));
         assert!(!t.is_trusted(&OTHER));
         assert!(!t.is_stored(&OTHER));
         // Eviction drops the mark.
-        t.paired(PEER, true, &[PEER, OTHER]);
-        t.paired(OTHER, true, &[PEER, OTHER]);
+        t.paired(PEER, true, Some(&[p, o]));
+        t.paired(OTHER, true, Some(&[p, o]));
         assert!(t.any_trusted());
-        t.stored(&[OTHER]);
+        t.stored(&[o]);
         assert!(!t.is_trusted(&PEER) && t.is_trusted(&OTHER));
         // A pairing that evicted another bond drops that one's mark.
-        t.paired(PEER, true, &[PEER]);
-        assert_eq!(t.marks(), &[PEER]);
+        t.paired(PEER, true, Some(&[p]));
+        assert_eq!(t.marks(), &[p]);
         // Factory reset.
         t.factory_reset();
         assert!(!t.any_trusted() && !t.any_stored());
@@ -1517,26 +1638,74 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_bond_never_inherits_the_mark() {
+        let (old, new) = (e(PEER, 1), e(PEER, 9));
+        // Marked, then the bond is replaced under the same identity and the device restarts
+        // before the cleared list reached the file: the stale file still marks the old keys.
+        let mut t = TrustList::new();
+        t.stored(&[old]);
+        t.paired(PEER, true, Some(&[old]));
+        let mut f = [0u8; TRUST_FILE_MAX];
+        let n = t.take_file(&mut f).unwrap();
+        let mut t = TrustList::new();
+        t.loaded(&decode_trust(&f[..n]).unwrap());
+        t.stored(&[new]);
+        assert!(t.is_stored(&PEER));
+        assert!(!t.is_trusted(&PEER), "other keys: not trusted");
+        assert!(!t.any_trusted());
+        // The other order at boot: the store first.
+        let mut t = TrustList::new();
+        t.stored(&[new]);
+        t.loaded(&[old]);
+        assert!(!t.is_trusted(&PEER));
+        // While running: the store's bond changes keys, the mark no longer counts.
+        let mut t = TrustList::new();
+        t.paired(PEER, true, Some(&[old]));
+        assert!(t.is_trusted(&PEER));
+        t.stored(&[new]);
+        assert!(!t.is_trusted(&PEER));
+    }
+
+    #[test]
+    fn an_unreadable_store_drops_only_the_paired_mark() {
+        let (p, o) = (e(PEER, 1), e(OTHER, 2));
+        let mut t = TrustList::new();
+        t.paired(PEER, true, Some(&[p, o]));
+        t.paired(OTHER, true, Some(&[p, o]));
+        let mut f = [0u8; TRUST_FILE_MAX];
+        t.take_file(&mut f);
+        // A pairing whose store read failed: that identity is neither stored nor trusted, the
+        // other bond keeps its mark.
+        t.paired(PEER, true, None);
+        assert!(!t.is_stored(&PEER) && !t.is_trusted(&PEER));
+        assert!(t.is_trusted(&OTHER));
+        assert_eq!(t.marks(), &[o]);
+        assert!(t.take_file(&mut f).is_some(), "the dropped mark is written");
+    }
+
+    #[test]
     fn the_file_list_is_kept_to_the_store() {
+        let (p, o) = (e(PEER, 1), e(OTHER, 2));
         let mut t = TrustList::new();
         // Loaded before the store is known: intersected when it is.
-        t.loaded(&[PEER, OTHER, PEER]);
-        assert_eq!(t.marks(), &[PEER, OTHER]);
+        t.loaded(&[p, o, e(PEER, 3)]);
+        assert_eq!(t.marks(), &[p, o]);
+        assert!(!t.is_trusted(&PEER), "the store is not known yet");
         let mut f = [0u8; TRUST_FILE_MAX];
         assert_eq!(t.take_file(&mut f), None, "not a change");
-        t.stored(&[OTHER]);
-        assert_eq!(t.marks(), &[OTHER]);
+        t.stored(&[o]);
+        assert_eq!(t.marks(), &[o]);
         let n = t.take_file(&mut f).expect("dropped a mark: write");
-        assert_eq!(decode_trust(&f[..n]).unwrap().as_slice(), &[OTHER]);
+        assert_eq!(decode_trust(&f[..n]).unwrap().as_slice(), &[o]);
         assert_eq!(t.take_file(&mut f), None);
         // A failed write is tried again.
         t.file_failed();
         assert!(t.take_file(&mut f).is_some());
         // Loaded after the store is known.
         let mut t = TrustList::new();
-        t.stored(&[PEER]);
-        t.loaded(&[PEER, OTHER]);
-        assert_eq!(t.marks(), &[PEER]);
+        t.stored(&[p]);
+        t.loaded(&[p, o]);
+        assert_eq!(t.marks(), &[p]);
     }
 
     #[test]
@@ -1545,10 +1714,19 @@ mod tests {
         let n = encode_trust(&[], &mut f);
         assert_eq!(n, 10);
         assert!(decode_trust(&f[..n]).unwrap().is_empty());
-        let ids: std::vec::Vec<PeerKey> = (0..8u8).map(|i| [1, i, 2, 3, 4, 5, 0xc0]).collect();
-        let n = encode_trust(&ids, &mut f);
+        let marks: std::vec::Vec<TrustEntry> = (0..8u8)
+            .map(|i| TrustEntry {
+                id: [1, i, 2, 3, 4, 5, 0xc0],
+                tag: [i, 1, 2, 3, 4, 5, 6, 7],
+            })
+            .collect();
+        let n = encode_trust(&marks, &mut f);
         assert_eq!(n, TRUST_FILE_MAX);
-        assert_eq!(decode_trust(&f[..n]).unwrap().as_slice(), ids.as_slice());
+        assert_eq!(TRUST_FILE_MAX, 130);
+        assert_eq!(decode_trust(&f[..n]).unwrap().as_slice(), marks.as_slice());
+        // The layout: the identity, then the tag.
+        assert_eq!(&f[6..13], &[1, 0, 2, 3, 4, 5, 0xc0]);
+        assert_eq!(&f[13..21], &[0, 1, 2, 3, 4, 5, 6, 7]);
         // The CRC is zlib's.
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
         // Any flipped bit, a cut or an added byte.
@@ -1566,19 +1744,25 @@ mod tests {
         long.push(0);
         assert_eq!(decode_trust(&long), Err(TrustFileError::Length));
         // A count above the store's, even with a good CRC.
-        let mut g = [0u8; 80];
+        let mut g = [0u8; 160];
         g[..4].copy_from_slice(&TRUST_MAGIC);
         g[4] = TRUST_VERSION;
         g[5] = 9;
-        let body = 6 + 9 * 7;
+        let body = 6 + 9 * TRUST_ENTRY_LEN;
         let c = crc32(&g[..body]);
         g[body..body + 4].copy_from_slice(&c.to_le_bytes());
         assert_eq!(decode_trust(&g[..body + 4]), Err(TrustFileError::Count));
-        // Another version with a good CRC.
-        let n = encode_trust(&[PEER], &mut f);
-        f[4] = 2;
+        // Another version with a good CRC: the first format (no key tags) trusts nothing.
+        let n = encode_trust(&[e(PEER, 1)], &mut f);
+        f[4] = 1;
         let c = crc32(&f[..n - 4]);
         f[n - 4..n].copy_from_slice(&c.to_le_bytes());
         assert_eq!(decode_trust(&f[..n]), Err(TrustFileError::Version));
+        // A version-1 file as written before (seven-byte entries).
+        let mut v1 = std::vec![b'E', b'M', b'O', b'T', 1, 1];
+        v1.extend_from_slice(&PEER);
+        let c = crc32(&v1);
+        v1.extend_from_slice(&c.to_le_bytes());
+        assert_eq!(decode_trust(&v1), Err(TrustFileError::Version));
     }
 }

@@ -45,7 +45,7 @@ use crate::handheld::wifi::{self, Hold, HoldGuard, WifiNow, WifiWant};
 use crate::pure::handheld_ota::code::{self, CODE_BYTES, CODE_LEN};
 use crate::pure::handheld_ota::config_file::{self, FILE_MAX};
 use crate::pure::handheld_ota::controller::{
-    BleFacts, BleGate, DecideError, Decided, Decision, KeyFacts, Machine, PackageInfo, Slot,
+    BleFacts, DecideError, Decided, Decision, GateKeeper, KeyFacts, Machine, PackageInfo, Slot,
     Source, State, VERSION_MAX,
 };
 use crate::pure::handheld_ota::json::Reason;
@@ -58,8 +58,9 @@ use crate::pure::handheld_ota::wifi_policy::creds_usable;
 pub use crate::tdeck::ota_cap::UiCap;
 
 /// The state machine; `Verified` is the staged image, which holds the slot busy.
-static CTL: Mutex<CriticalSectionRawMutex, RefCell<Machine<Verified>>> =
-    Mutex::new(RefCell::new(Machine::new()));
+/// With it, the keeper of the Bluetooth gate's retained word.
+static CTL: Mutex<CriticalSectionRawMutex, RefCell<(Machine<Verified>, GateKeeper)>> =
+    Mutex::new(RefCell::new((Machine::new(), GateKeeper::new())));
 
 /// Milliseconds since boot.
 fn now_ms() -> u64 {
@@ -93,23 +94,30 @@ impl Slot for HwSlot {
 
 /// Runs `f` on the machine. The flash work a decision or a timeout needs runs inside, so no
 /// other caller sees a half-done change. A change of the Bluetooth gate goes to its retained
-/// word before the lock is released.
+/// word before the lock is released, once the gate was restored from it
+/// ([`restore_ble_gate`]; see [`GateKeeper`]).
 pub(crate) fn with<R>(f: impl FnOnce(&mut Machine<Verified>) -> R) -> R {
-    CTL.lock(|m| {
-        let mut m = m.borrow_mut();
-        let r = f(&mut m);
-        let word = m.ble_gate().to_word();
-        if crate::chip::retained::load_ble_gate_word() != word {
+    CTL.lock(|c| {
+        let mut c = c.borrow_mut();
+        let (m, keeper) = &mut *c;
+        let (r, word) = keeper.run(m, f);
+        if let Some(word) = word {
             crate::chip::retained::store_ble_gate_word(word);
         }
         r
     })
 }
 
-/// Takes the Bluetooth gate from its retained word at boot: failures and the lock survive a
-/// software reset; a power-on (or a word that does not decode) is a clean gate.
+/// Takes the Bluetooth gate from its retained word at boot, before anything else runs on the
+/// machine: failures and the lock survive a software reset; a power-on (or a word that does not
+/// decode) is a clean gate. Until this ran, nothing writes the word.
 pub fn restore_ble_gate() {
-    let g = BleGate::from_word(crate::chip::retained::load_ble_gate_word());
+    let word = crate::chip::retained::load_ble_gate_word();
+    let g = CTL.lock(|c| {
+        let mut c = c.borrow_mut();
+        let (m, keeper) = &mut *c;
+        keeper.restore(m, word)
+    });
     if g.is_locked() || g.failures > 0 {
         info!(
             "ota: Bluetooth uploads {} ({} failure(s) kept)",
@@ -117,7 +125,6 @@ pub fn restore_ble_gate() {
             g.failures
         );
     }
-    with(|m| m.restore_ble_gate(g));
 }
 
 /// Allows Bluetooth uploads again after failed or discarded updates (the UI only).
@@ -295,9 +302,15 @@ pub(crate) fn begin_ble(
     raw: &[u8; HEADER_LEN],
     content_len: u32,
 ) -> Result<Upload, Reason> {
-    if let Some(r) = with(|m| m.ble_refusal(Some(facts))) {
+    // The cheap refusals first: the gate, a session or image in the way, the flash side. Only
+    // then the header and its signature.
+    if let Some(r) = with(|m| {
+        m.ble_refusal(Some(facts))
+            .or_else(|| m.busy().then_some(Reason::Busy))
+    }) {
         return Err(r);
     }
+    possible()?;
     begin_with(Source::Ble { peer }, raw, content_len, Some(facts))
 }
 

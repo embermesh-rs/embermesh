@@ -54,7 +54,7 @@ use super::{
 use super::{DFU_JUMP_DELAY_MS, DfuControl, dfu_control_verdict};
 #[cfg(feature = "ble-ota")]
 use super::{
-    bonds::MAX_BONDS,
+    bonds::{MAX_BONDS, StoredBond},
     ota_port::{BondEvent, OTA_NOTIFY, OtaLink, ota_port, trusted_now},
     ota_proto::{INFO_LEN, STATUS_LEN},
 };
@@ -668,6 +668,7 @@ pub async fn ble_run<C: ConnUpdateController>(
             Either3::Third(()) => continue,
         };
         let peer = conn.peer_address();
+        #[cfg(not(feature = "ble-ota"))]
         log::info!(
             "connected: peer {:?}, {}",
             peer.addr,
@@ -677,6 +678,22 @@ pub async fn ble_run<C: ConnUpdateController>(
                 "no stored bond for this address"
             }
         );
+        // The address kind and its last two octets only, as the device shows a peer.
+        #[cfg(feature = "ble-ota")]
+        {
+            let a = peer.addr.raw();
+            log::info!(
+                "connected: peer {:?} ..:{:02X}:{:02X}, {}",
+                peer.kind,
+                a.get(1).copied().unwrap_or(0),
+                a.first().copied().unwrap_or(0),
+                if conn.is_bonded_peer() {
+                    "known bond (phone should start encryption)"
+                } else {
+                    "no stored bond for this address"
+                }
+            );
+        }
         // Never evict on connect: eviction waits for a completed authenticated pairing.
         if let Err(e) = conn.set_bondable(true) {
             log::warn!("set_bondable failed: {e:?}");
@@ -689,10 +706,6 @@ pub async fn ble_run<C: ConnUpdateController>(
             conn_seq = conn_seq.wrapping_add(1);
             conn_seq
         };
-        // Stops when dropped, at the end of this iteration: the link ended, Bluetooth went off
-        // or a factory reset came; a pairing backoff starts only after that.
-        #[cfg(feature = "ble-ota")]
-        let _visible = advertise_while_connected(&mut peripheral, shared).await;
         let end = match conn.with_attribute_server(server) {
             Ok(gatt) => {
                 let ctx = Ctx {
@@ -704,7 +717,23 @@ pub async fn ble_run<C: ConnUpdateController>(
                     #[cfg(feature = "ble-ota")]
                     conn_id,
                 };
-                serve(&ctx, bonds, &mut backoff, &mut sc_attempts, &gatt).await
+                let served = serve(&ctx, bonds, &mut backoff, &mut sc_attempts, &gatt);
+                // Advertising while connected starts beside the served link, never before it:
+                // a controller slow to take the command does not hold the link up. It stops
+                // when the link ends (the advertiser is dropped with this future), before a
+                // pairing backoff starts.
+                #[cfg(feature = "ble-ota")]
+                let served = async {
+                    let visible = async {
+                        let _visible = advertise_while_connected(&mut peripheral, shared).await;
+                        core::future::pending::<core::convert::Infallible>().await
+                    };
+                    match select(served, visible).await {
+                        Either::First(end) => end,
+                        Either::Second(never) => match never {},
+                    }
+                };
+                served.await
             }
             // Dropping the connection handle releases (disconnects) the link.
             Err(e) => {
@@ -714,8 +743,11 @@ pub async fn ble_run<C: ConnUpdateController>(
         };
         shared.publish_link(false);
         #[cfg(feature = "ble-ota")]
-        if let Some(port) = ota_port() {
-            port.link_down(conn_id);
+        {
+            ota_snapshots_clear(server);
+            if let Some(port) = ota_port() {
+                port.link_down(conn_id);
+            }
         }
         if matches!(end, End::FactoryReset) {
             reset_bonds(stack, bonds);
@@ -738,15 +770,16 @@ fn reset_bonds<C: Controller>(
     }
 }
 
-/// Reports the store's identities to the update port.
+/// Reports the store's bonds to the update port (nothing when the store cannot be read).
 #[cfg(feature = "ble-ota")]
 fn ota_stored(bonds: &mut BondStore<impl BlockDevice>) {
     let Some(port) = ota_port() else {
         return;
     };
-    let mut ids = heapless::Vec::<PeerId, MAX_BONDS>::new();
-    bonds.stored_ids(&mut ids);
-    port.bond_event(BondEvent::Stored(&ids));
+    let mut list = heapless::Vec::<StoredBond, MAX_BONDS>::new();
+    if bonds.stored_bonds(&mut list).is_ok() {
+        port.bond_event(BondEvent::Stored(&list));
+    }
 }
 
 /// Reports a completed pairing of `id` to the update port: `saved` when its bond was saved and is
@@ -761,17 +794,18 @@ fn ota_paired(
     let Some(port) = ota_port() else {
         return;
     };
-    let mut ids = heapless::Vec::<PeerId, MAX_BONDS>::new();
-    bonds.stored_ids(&mut ids);
-    match id {
+    let mut list = heapless::Vec::<StoredBond, MAX_BONDS>::new();
+    let stored = bonds.stored_bonds(&mut list).ok().map(|()| list.as_slice());
+    match (id, stored) {
         // `saved` already excludes a stub.
-        Some(id) => port.bond_event(BondEvent::Paired {
+        (Some(id), stored) => port.bond_event(BondEvent::Paired {
             id,
             trusted_now: trusted_now(authenticated, saved, false, port.boot_passkey_default()),
-            stored: &ids,
+            stored,
         }),
         // No bond came with it (nothing stored): the list still follows the store.
-        None => port.bond_event(BondEvent::Stored(&ids)),
+        (None, Some(stored)) => port.bond_event(BondEvent::Stored(stored)),
+        (None, None) => {}
     }
 }
 
@@ -1587,6 +1621,46 @@ enum OtaRoute<'s, 'v> {
     },
 }
 
+/// The connection that took the INFO and STATUS values now stored (0: none). A Read Blob
+/// continues only its own connection's value; any other read takes a new one.
+#[cfg(feature = "ble-ota")]
+static OTA_SNAP: [core::sync::atomic::AtomicU32; 2] = [
+    core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0),
+];
+#[cfg(feature = "ble-ota")]
+const SNAP_INFO: usize = 0;
+#[cfg(feature = "ble-ota")]
+const SNAP_STATUS: usize = 1;
+
+/// Whether a read of value `which` takes a new snapshot for `conn_id`: a plain Read, or a Read
+/// Blob of a value another connection took.
+#[cfg(feature = "ble-ota")]
+fn new_snapshot(which: usize, conn_id: u32, plain: bool) -> bool {
+    use core::sync::atomic::Ordering;
+    let owner = OTA_SNAP[which].load(Ordering::Relaxed);
+    if plain || owner != conn_id || owner == 0 {
+        OTA_SNAP[which].store(conn_id, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
+/// The link went: the stored INFO and STATUS values are wiped, and no later read continues
+/// them.
+#[cfg(feature = "ble-ota")]
+fn ota_snapshots_clear(server: &NusServer<'_>) {
+    for s in &OTA_SNAP {
+        s.store(0, core::sync::atomic::Ordering::Relaxed);
+    }
+    if let Err(e) = server.set(&server.ota.info, &[0; INFO_LEN]) {
+        log::warn!("update INFO not cleared: {e:?}");
+    }
+    if let Err(e) = server.set(&server.ota.status, &[0; STATUS_LEN]) {
+        log::warn!("update STATUS not cleared: {e:?}");
+    }
+}
+
 /// Whether a read is a plain Read (offset 0), not a Read Blob continuing one.
 #[cfg(feature = "ble-ota")]
 fn first_read(e: &ReadEvent<'_, '_, DefaultPacketPool>) -> bool {
@@ -1598,7 +1672,7 @@ fn first_read(e: &ReadEvent<'_, '_, DefaultPacketPool>) -> bool {
 
 /// Answers a request to the update service's values through the port. INFO and STATUS are set
 /// from the port on a plain read; a Read Blob continues from that value, so a long read is one
-/// snapshot. CTRL and DATA are never stored. The stack has checked the attribute permissions
+/// snapshot, but only on the connection that took it (another gets a new one). CTRL and DATA are never stored. The stack has checked the attribute permissions
 /// (authenticated); the port checks the rest.
 #[cfg(feature = "ble-ota")]
 async fn ota_gatt<'s, 'v>(
@@ -1611,7 +1685,7 @@ async fn ota_gatt<'s, 'v>(
     let mut data = false;
     let reply = match event {
         GattEvent::Read(e) if e.handle() == ota.info.handle => {
-            if first_read(&e) {
+            if new_snapshot(SNAP_INFO, link.conn_id, first_read(&e)) {
                 let mut b = [0u8; INFO_LEN];
                 if let Some(p) = port {
                     p.info(link, &mut b);
@@ -1623,7 +1697,7 @@ async fn ota_gatt<'s, 'v>(
             e.accept()
         }
         GattEvent::Read(e) if e.handle() == ota.status.handle => {
-            if first_read(&e) {
+            if new_snapshot(SNAP_STATUS, link.conn_id, first_read(&e)) {
                 let mut b = [0u8; STATUS_LEN];
                 if let Some(p) = port {
                     p.state(link, &mut b);
@@ -1919,6 +1993,35 @@ mod tests {
         let mut buf = [0u8; 128];
         let n = s.table().read(h, 0, &mut buf).expect("readable attribute");
         buf[..n].to_vec()
+    }
+
+    /// A Read Blob continues only the value its own connection took; another connection's
+    /// blob gets a new snapshot, and nothing continues across a cleared link.
+    #[cfg(feature = "ble-ota")]
+    #[test]
+    fn a_read_blob_never_continues_another_links_snapshot() {
+        use core::sync::atomic::Ordering;
+        // The only test of this static: no other test runs it at the same time.
+        assert!(new_snapshot(SNAP_STATUS, 7, true), "a plain read takes one");
+        assert!(
+            !new_snapshot(SNAP_STATUS, 7, false),
+            "its blob continues it"
+        );
+        assert!(
+            new_snapshot(SNAP_STATUS, 8, false),
+            "another link's blob takes its own"
+        );
+        assert!(!new_snapshot(SNAP_STATUS, 8, false));
+        assert!(new_snapshot(SNAP_STATUS, 7, false), "and back");
+        // INFO is kept apart.
+        assert!(new_snapshot(SNAP_INFO, 7, false), "nothing taken yet");
+        assert!(!new_snapshot(SNAP_INFO, 7, false));
+        // After the link went (what `ota_snapshots_clear` does to the owners).
+        for s in &OTA_SNAP {
+            s.store(0, Ordering::Relaxed);
+        }
+        assert!(new_snapshot(SNAP_INFO, 7, false));
+        assert!(new_snapshot(SNAP_STATUS, 7, false));
     }
 
     /// While connected the device advertises, but never connectably: no second central.

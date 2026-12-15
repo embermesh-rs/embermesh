@@ -13,6 +13,7 @@
 //! guessed at or echoed back.
 
 pub mod ble;
+pub mod ble_writer;
 pub mod code;
 pub mod config_file;
 pub mod controller;

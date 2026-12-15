@@ -101,6 +101,33 @@ pub struct BleFacts {
     pub trusted: bool,
 }
 
+impl BleFacts {
+    /// Why the peer itself may not use the update service now, in this order: the PIN the
+    /// stack runs with is the default ([`Reason::PinRestart`] when a new one is saved, else
+    /// [`Reason::PinDefault`]), the saved PIN is the default, no stored bond
+    /// ([`Reason::NotBonded`]), a bond that is not OTA-trusted ([`Reason::NotTrusted`]). The
+    /// gate of a start adds the lock ([`Machine::ble_refusal`]); a CHECK needs only this.
+    pub const fn peer_refusal(self) -> Option<Reason> {
+        if self.live_pin_default {
+            return Some(if self.saved_pin_default {
+                Reason::PinDefault
+            } else {
+                Reason::PinRestart
+            });
+        }
+        if self.saved_pin_default {
+            return Some(Reason::PinDefault);
+        }
+        if !self.stored {
+            return Some(Reason::NotBonded);
+        }
+        if !self.trusted {
+            return Some(Reason::NotTrusted);
+        }
+        None
+    }
+}
+
 /// The Bluetooth upload lock: failed or aborted Bluetooth sessions, and whether any discard
 /// locked uploads. Only the user clears it ([`Machine::ble_unlock`]); a power-on also does, as
 /// the retained word it is kept in reads as clean then.
@@ -149,6 +176,47 @@ impl BleGate {
             failures,
             locked: b & 0x80 != 0,
         }
+    }
+}
+
+/// Keeps the retained copy of a machine's Bluetooth gate in step with it. Nothing is written
+/// before the gate was restored from that copy at boot (so a call that runs first, such as
+/// loading the settings, never overwrites a kept lock with a clean gate), and after that only
+/// when a call changed the gate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GateKeeper {
+    restored: bool,
+}
+
+impl GateKeeper {
+    /// Not restored yet: nothing is written.
+    pub const fn new() -> Self {
+        Self { restored: false }
+    }
+
+    /// Runs `f` on `m`; the word to write to the retained copy, when `f` changed the gate after
+    /// the restore.
+    pub fn run<S, R>(
+        &self,
+        m: &mut Machine<S>,
+        f: impl FnOnce(&mut Machine<S>) -> R,
+    ) -> (R, Option<u32>) {
+        let before = m.ble_gate();
+        let r = f(m);
+        let after = m.ble_gate();
+        (
+            r,
+            (self.restored && after != before).then(|| after.to_word()),
+        )
+    }
+
+    /// Puts the gate kept in the retained `word` back into `m` (at boot); from now on changes
+    /// are written. The gate restored.
+    pub fn restore<S>(&mut self, m: &mut Machine<S>, word: u32) -> BleGate {
+        let g = BleGate::from_word(word);
+        m.restore_ble_gate(g);
+        self.restored = true;
+        g
     }
 }
 
@@ -653,21 +721,8 @@ impl<V> Machine<V> {
         let Some(f) = ble else {
             return Some(Reason::Locked);
         };
-        if f.live_pin_default {
-            return Some(if f.saved_pin_default {
-                Reason::PinDefault
-            } else {
-                Reason::PinRestart
-            });
-        }
-        if f.saved_pin_default {
-            return Some(Reason::PinDefault);
-        }
-        if !f.stored {
-            return Some(Reason::NotBonded);
-        }
-        if !f.trusted {
-            return Some(Reason::NotTrusted);
+        if let Some(r) = f.peer_refusal() {
+            return Some(r);
         }
         if self.ble.is_locked() {
             return Some(Reason::Locked);
@@ -1880,6 +1935,122 @@ mod tests {
                 "bit {bit}"
             );
         }
+    }
+
+    /// The retained word as the hardware keeps it, for the gate keeper's tests.
+    struct Retained(u32);
+
+    impl Retained {
+        fn run<R>(
+            &mut self,
+            k: &GateKeeper,
+            m: &mut Machine<Img>,
+            f: impl FnOnce(&mut Machine<Img>) -> R,
+        ) -> R {
+            let (r, w) = k.run(m, f);
+            if let Some(w) = w {
+                self.0 = w;
+            }
+            r
+        }
+    }
+
+    #[test]
+    fn a_kept_lock_survives_the_calls_before_its_restore() {
+        let locked = BleGate {
+            failures: 1,
+            locked: true,
+        };
+        // The settings load first (the order that once cleared the lock), then the restore.
+        let mut ram = Retained(locked.to_word());
+        let mut k = GateKeeper::new();
+        let mut m: Machine<Img> = Machine::new();
+        ram.run(&k, &mut m, |m| m.set_expected(Some([7; 32])));
+        ram.run(&k, &mut m, |m| m.ble_gate());
+        assert_eq!(
+            ram.0,
+            locked.to_word(),
+            "nothing written before the restore"
+        );
+        assert_eq!(k.restore(&mut m, ram.0), locked);
+        assert!(m.ble_gate().is_locked());
+        // Calls that leave the gate alone write nothing.
+        ram.run(&k, &mut m, |m| m.set_expected(None));
+        assert_eq!(ram.0, locked.to_word());
+        // The restore first (the boot order now): the same.
+        let mut ram = Retained(locked.to_word());
+        let mut k = GateKeeper::new();
+        let mut m: Machine<Img> = Machine::new();
+        k.restore(&mut m, ram.0);
+        ram.run(&k, &mut m, |m| m.set_expected(Some([7; 32])));
+        assert_eq!(ram.0, locked.to_word());
+        assert!(m.ble_gate().is_locked());
+        // A change after the restore is written; the unlock too.
+        ram.run(&k, &mut m, Machine::ble_unlock);
+        assert_eq!(BleGate::from_word(ram.0), BleGate::default());
+        let id = ram
+            .run(&k, &mut m, |m| {
+                m.begin(BLE, signed_newer(), Ok(()), Some(GOOD))
+            })
+            .unwrap();
+        ram.run(&k, &mut m, |m| m.fail(id, Reason::Protocol));
+        assert_eq!(BleGate::from_word(ram.0).failures, 1);
+        // A power-on word restores a clean gate.
+        let mut m: Machine<Img> = Machine::new();
+        assert_eq!(GateKeeper::new().restore(&mut m, 0), BleGate::default());
+    }
+
+    #[test]
+    fn a_check_needs_the_peer_gate_but_not_the_lock() {
+        assert_eq!(GOOD.peer_refusal(), None);
+        for (f, r) in [
+            (
+                BleFacts {
+                    live_pin_default: true,
+                    ..GOOD
+                },
+                Reason::PinRestart,
+            ),
+            (
+                BleFacts {
+                    live_pin_default: true,
+                    saved_pin_default: true,
+                    ..GOOD
+                },
+                Reason::PinDefault,
+            ),
+            (
+                BleFacts {
+                    saved_pin_default: true,
+                    ..GOOD
+                },
+                Reason::PinDefault,
+            ),
+            (
+                BleFacts {
+                    stored: false,
+                    ..GOOD
+                },
+                Reason::NotBonded,
+            ),
+            (
+                BleFacts {
+                    trusted: false,
+                    ..GOOD
+                },
+                Reason::NotTrusted,
+            ),
+        ] {
+            assert_eq!(f.peer_refusal(), Some(r), "{f:?}");
+        }
+        // The lock refuses a start, not the peer.
+        let mut m: Machine<Img> = Machine::new();
+        m.restore_ble_gate(BleGate {
+            failures: 0,
+            locked: true,
+        });
+        assert_eq!(GOOD.peer_refusal(), None);
+        assert_eq!(m.ble_refusal(Some(GOOD)), Some(Reason::Locked));
     }
 
     #[test]

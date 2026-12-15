@@ -30,8 +30,8 @@ use crate::pure::handheld_ota::ui_view::{self, Controller, Ctx, Fetch, Revs, Sav
 
 /// How often the running image's confirmation is read again while it is on trial, ms.
 const CONFIRM_POLL_MS: u64 = 2_000;
-/// The run is confirmed this long after the boot when it stays healthy (`HEALTHY_AFTER`).
-const CONFIRM_AFTER_S: u64 = 60;
+/// The run is confirmed this long after the boot when it stays healthy.
+const CONFIRM_AFTER_S: u64 = crate::HEALTHY_AFTER.as_secs();
 
 /// The update flow of the T-Deck's UI (see the module docs).
 pub struct TdeckUpdate {

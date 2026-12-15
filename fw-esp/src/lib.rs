@@ -759,7 +759,7 @@ const SILENT_WARN: Duration =
     Duration::from_millis(em_app::mesh_task::MAX_SLEEP_MS as u64 + FEED_PERIOD.as_millis() + 5_000);
 /// The mesh heartbeat must move without a gap longer than [`SILENT_WARN`] for this long before the
 /// run counts as healthy and the unclean-boot marker is cleared.
-const HEALTHY_AFTER: Duration = Duration::from_secs(60);
+pub(crate) const HEALTHY_AFTER: Duration = Duration::from_secs(60);
 
 /// How often a `dev-stats` build logs the heap.
 #[cfg(feature = "dev-stats")]
@@ -1220,13 +1220,14 @@ where
     // The T-Deck's card rollback counters, for the storage task.
     #[cfg(feature = "tdeck-ui")]
     tdeck::sd_task::load_counters(&mut store).await;
-    // The handheld's update URL and expected hash (`/handheld_ota`); the Bluetooth update gate
-    // from its retained word, and the Bluetooth upload's port with the bonds trusted for updates
-    // (`/ble_ota_trust`), before BLE starts.
+    // The Bluetooth update gate from its retained word (first: nothing may run on the update
+    // controller before it), the handheld's update URL and expected hash (`/handheld_ota`), and
+    // the Bluetooth upload's port with the bonds trusted for updates (`/ble_ota_trust`), before
+    // BLE starts.
     #[cfg(feature = "handheld-ota")]
     {
-        handheld::ota::load_settings(&mut store).await;
         handheld::ota::restore_ble_gate();
+        handheld::ota::load_settings(&mut store).await;
         handheld::ble_ota::install(&mut store, spawner).await;
     }
     feed(&mut dog);
