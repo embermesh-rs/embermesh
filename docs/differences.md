@@ -481,6 +481,22 @@ from it:
   certificate is not checked: a signed image is protected by its signature, an unsigned one is
   installed only when the saved expected SHA-256 matches, and the decision sheet says the
   server was not verified. The URL is never logged.
+- **Live hotspot (feature `handheld-hotspot`, off in the image `cargo xtask build` makes).** A
+  T-Deck built with it can run the web upload window on a WiFi network of its own instead of the
+  saved one: SSID `EmberMesh-OTA`, address `192.168.100.1`, always WPA2 with a fresh 16-character
+  key from the hardware random source (it never runs open, and without a key it does not
+  start), without a reboot and next to Bluetooth. The update app's Hotspot row turns it on and
+  off and shows the key and the window's address with its code. In such a build the CLI
+  changes, on the T-Deck only: `start ota` opens the hotspot window and answers
+  `Started: http://192.168.100.1/update (WPA2 key <key>)` (the code is on the device's screen
+  only), `OTA already active` while that hotspot is open, and `Error starting OTA: -5` whenever
+  anything else is open or running (a window the user opened, an upload, a staged image, a
+  download): the CLI never takes over or switches a window the user opened. `stop ota` answers
+  `OTA stopped` for the hotspot `start ota` opened, and `OTA not active` otherwise, also while
+  an upload runs (it never cuts one short). Without the feature the replies above stay. Every
+  close of a hotspot window (on the device, by `stop ota`, after 10 minutes without upload
+  progress, 20 minutes in all, or too many wrong codes) stops the hotspot and wipes its key.
+  Check for update is refused while the hotspot is on: the download needs the saved network.
 - **Bluetooth updates.** The T-Deck also takes an `.ota` package over Bluetooth, from a paired
   device, into the same install path and the same decision on the device. This changes, on the
   T-Deck only:

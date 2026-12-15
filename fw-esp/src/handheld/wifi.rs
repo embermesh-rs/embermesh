@@ -10,16 +10,24 @@
 //! interface across these; it sees the link go down and up.
 //!
 //! - [`want`] sets what the WiFi should do: off, a station on the `wifi.ssid` / `wifi.pwd` read
-//!   at boot ([`install`]), or a hotspot (not built yet: [`WifiNow::Error`] with
-//!   [`WifiErr::Unsupported`]). Switching stops the current mode before the next starts.
-//! - [`now`] tells what it is doing.
+//!   at boot ([`install`]), or the handheld's own hotspot. Switching stops the current mode
+//!   before the next starts.
+//! - The hotspot (feature `handheld-hotspot`; without it [`WifiNow::Error`] with
+//!   [`WifiErr::Unsupported`]) is always WPA2 with the key the web window set
+//!   (`set_hotspot_key`): without a key it does not start. Its stack (static address, DHCP
+//!   server) is built on its first use and kept, like the station's; the driver runs only while
+//!   the hotspot is wanted with that key, and `stop_hotspot` ends it and wipes the key.
+//! - [`now`] tells what it is doing, with the hotspot's key for the screen; [`now_keyless`]
+//!   without it, for everything else.
 //! - [`hold`] keeps the WiFi wanted for a reason ([`Hold`]) until its guard drops. While a hold is
 //!   active the station runs without modem sleep; without one it runs the minimum modem sleep,
 //!   and the WiFi turns itself off 10 minutes after the last request or hold
 //!   ([`crate::pure::handheld_ota::wifi_policy`]).
-//! - [`stack`] is the TCP/IP stack, for tasks on the network thread.
+//! - [`stack`] is the TCP/IP stack, for tasks on the network thread; [`web_stack`] the one the
+//!   web window's network runs on.
 //!
-//! The SSID and the password are never logged (the station loop logs the SSID's length).
+//! The SSID and the password are never logged (the station loop logs the SSID's length), nor
+//! the hotspot's key.
 
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
@@ -39,6 +47,8 @@ use log::{error, info, warn};
 use static_cell::StaticCell;
 use zeroize::Zeroizing;
 
+#[cfg(feature = "handheld-hotspot")]
+use crate::net::softap::KEY_LEN;
 use crate::net::wifi::{field, handheld_creds_set, handheld_station, set_handheld_creds};
 use crate::pure::handheld_ota::wifi_policy::{PowerSave, creds_usable, off_in_ms, power_save};
 use crate::pure::net_limits;
@@ -61,8 +71,10 @@ pub enum WifiErr {
     NoCredentials,
     /// The stored SSID or password can never join (too long, or a password under 8 bytes).
     BadCredentials,
-    /// The hotspot is not built yet.
+    /// The hotspot is not in this build (feature `handheld-hotspot`).
     Unsupported,
+    /// The hotspot was wanted without a key (it never runs open).
+    NoKey,
     /// The WiFi driver did not start.
     RadioInit,
     /// The internal heap cannot hold the network thread or the stack.
@@ -100,7 +112,8 @@ impl core::fmt::Debug for WifiNow {
             Self::Off => f.write_str("Off"),
             Self::Joining => f.write_str("Joining"),
             Self::Station { ip: [a, b, c, d] } => write!(f, "Station({a}.{b}.{c}.{d})"),
-            Self::Hotspot { ssid, .. } => write!(f, "Hotspot({ssid})"),
+            // Neither the SSID nor the key.
+            Self::Hotspot { .. } => f.write_str("Hotspot"),
             Self::Error(e) => write!(f, "Error({e:?})"),
         }
     }
@@ -176,6 +189,9 @@ const PS_NONE: u8 = 2;
 struct Handover {
     wifi: WIFI<'static>,
     seed: u64,
+    /// The hotspot stack's seed.
+    #[cfg(feature = "handheld-hotspot")]
+    ap_seed: u64,
 }
 
 /// The WiFi peripheral from [`install`] until the network thread takes it, with the stack's
@@ -238,7 +254,14 @@ pub fn install(wifi: WIFI<'static>, ssid: &[u8], psk: &[u8]) {
         Ordering::Release,
     );
     set_creds(ssid, psk);
-    HANDOVER.lock(|h| *h.borrow_mut() = Some(Handover { wifi, seed: 0 }));
+    HANDOVER.lock(|h| {
+        *h.borrow_mut() = Some(Handover {
+            wifi,
+            seed: 0,
+            #[cfg(feature = "handheld-hotspot")]
+            ap_seed: 0,
+        });
+    });
     let (ssid_len, psk_len) = (field(ssid).len(), field(psk).len());
     info!("wifi: on demand ({ssid_len}-byte SSID, {psk_len}-byte password stored)");
 }
@@ -298,17 +321,112 @@ pub fn want(w: WifiWant) {
     CTL_WAKE.signal(());
 }
 
-/// What the WiFi is doing.
-// TODO(hotspot): this clones the hotspot's key into every caller's copy (each wiped on drop).
-// When the hotspot is built, hand out the key only where it is shown, not with every `now`.
+/// What the WiFi is doing, with the hotspot's key: for the update page on the screen only
+/// (each copy is wiped when dropped). Everything else reads [`now_keyless`].
 pub fn now() -> WifiNow {
     NOW.lock(|n| n.borrow().clone())
+}
+
+/// What the WiFi is doing, with the hotspot's key left empty.
+pub fn now_keyless() -> WifiNow {
+    NOW.lock(|n| match &*n.borrow() {
+        WifiNow::Hotspot { ssid, .. } => WifiNow::Hotspot {
+            ssid,
+            key: Zeroizing::new(HString::new()),
+        },
+        other => other.clone(),
+    })
+}
+
+/// The station's address while it is up.
+pub fn station_ip() -> Option<[u8; 4]> {
+    NOW.lock(|n| match &*n.borrow() {
+        WifiNow::Station { ip } => Some(*ip),
+        _ => None,
+    })
+}
+
+/// Whether the hotspot is up.
+pub fn hotspot_up() -> bool {
+    NOW.lock(|n| matches!(&*n.borrow(), WifiNow::Hotspot { .. }))
+}
+
+/// The hotspot's key and how many times it was set or cleared (the manager runs a hotspot for
+/// one setting only).
+#[cfg(feature = "handheld-hotspot")]
+struct HotspotKey {
+    key: Option<Zeroizing<[u8; KEY_LEN]>>,
+    generation: u32,
+}
+
+/// The hotspot's WPA2 key while a hotspot window is open (see [`set_hotspot_key`]).
+#[cfg(feature = "handheld-hotspot")]
+static HOTSPOT_KEY: Mutex<CriticalSectionRawMutex, RefCell<HotspotKey>> =
+    Mutex::new(RefCell::new(HotspotKey {
+        key: None,
+        generation: 0,
+    }));
+
+/// Sets the hotspot's key for the next hotspot (a running one stops), or wipes it (`None`; a
+/// running hotspot stops, and the key's copy for the screen in [`now`] is wiped at once).
+#[cfg(feature = "handheld-hotspot")]
+pub fn set_hotspot_key(key: Option<&[u8; KEY_LEN]>) {
+    HOTSPOT_KEY.lock(|k| {
+        let mut k = k.borrow_mut();
+        // The old key is wiped as it drops.
+        k.key = key.map(|key| Zeroizing::new(*key));
+        k.generation = k.generation.wrapping_add(1);
+    });
+    if key.is_none() {
+        NOW.lock(|n| {
+            let mut n = n.borrow_mut();
+            if matches!(&*n, WifiNow::Hotspot { .. }) {
+                *n = WifiNow::Off;
+            }
+        });
+    }
+    CTL_WAKE.signal(());
+}
+
+/// Stops the hotspot (if it is what the WiFi does) and wipes its key: the WiFi turns off. Any
+/// thread.
+#[cfg(feature = "handheld-hotspot")]
+pub fn stop_hotspot() {
+    let _ = WANT.compare_exchange(WANT_HOTSPOT, WANT_OFF, Ordering::AcqRel, Ordering::Acquire);
+    set_hotspot_key(None);
+}
+
+/// The hotspot key's setting count (see [`HotspotKey`]).
+#[cfg(feature = "handheld-hotspot")]
+fn key_generation() -> u32 {
+    HOTSPOT_KEY.lock(|k| k.borrow().generation)
+}
+
+/// A copy of the hotspot's key and its setting count, if one is set.
+#[cfg(feature = "handheld-hotspot")]
+fn hotspot_key() -> Option<(Zeroizing<[u8; KEY_LEN]>, u32)> {
+    HOTSPOT_KEY.lock(|k| {
+        let k = k.borrow();
+        k.key.as_ref().map(|key| (key.clone(), k.generation))
+    })
 }
 
 /// The TCP/IP stack, once the network thread made it. Only on the network thread (the stack is
 /// not thread-safe): anywhere else it is `None`.
 pub fn stack() -> Option<Stack<'static>> {
     on_net_thread().then(|| NET_LOCAL.0.get()).flatten()
+}
+
+/// The stack the web window's network runs on: the hotspot's (`hotspot`, once it was built) or
+/// the station's. Only on the network thread, as [`stack`].
+pub fn web_stack(hotspot: bool) -> Option<Stack<'static>> {
+    if !hotspot {
+        return stack();
+    }
+    #[cfg(feature = "handheld-hotspot")]
+    return on_net_thread().then(|| AP_LOCAL.0.get()).flatten();
+    #[cfg(not(feature = "handheld-hotspot"))]
+    None
 }
 
 /// Holds the WiFi on for `reason` until the guard drops (see the module docs). A hold does not
@@ -405,9 +523,19 @@ fn ensure_thread() {
     let mut seed = [0u8; 8];
     crate::RNG.rng().fill_bytes(&mut seed);
     let seed = u64::from_le_bytes(seed);
+    #[cfg(feature = "handheld-hotspot")]
+    let ap_seed = {
+        let mut b = [0u8; 8];
+        crate::RNG.rng().fill_bytes(&mut b);
+        u64::from_le_bytes(b)
+    };
     let handed = HANDOVER.lock(|h| match h.borrow_mut().as_mut() {
         Some(ho) => {
             ho.seed = seed;
+            #[cfg(feature = "handheld-hotspot")]
+            {
+                ho.ap_seed = ap_seed;
+            }
             true
         }
         None => false,
@@ -522,8 +650,8 @@ fn on_net_thread() -> bool {
 /// The stack, kept for the network thread's tasks ([`stack`]).
 struct NetLocal(Cell<Option<Stack<'static>>>);
 
-// SAFETY: the cell is written once by the network thread's manager task and read by `stack`,
-// which returns its value only when esp-rtos's current task is the network thread's own task
+// SAFETY: the cell is written once by the network thread's manager task and read by `stack`
+// (or `web_stack`), which returns its value only when esp-rtos's current task is the network thread's own task
 // (`on_net_thread` compares the task pointers, set from `task_create`'s result and by the
 // thread itself). The stack therefore never reaches another thread, and the cell is never
 // touched from two threads.
@@ -531,6 +659,10 @@ struct NetLocal(Cell<Option<Stack<'static>>>);
 unsafe impl Sync for NetLocal {}
 
 static NET_LOCAL: NetLocal = NetLocal(Cell::new(None));
+
+/// The hotspot's stack, kept for the network thread's tasks ([`web_stack`]), as [`NET_LOCAL`].
+#[cfg(feature = "handheld-hotspot")]
+static AP_LOCAL: NetLocal = NetLocal(Cell::new(None));
 
 /// The network thread: a thread-mode executor of its own running [`manager_task`].
 extern "C" fn net_thread(_: *mut core::ffi::c_void) {
@@ -585,11 +717,12 @@ async fn sampler_task() -> ! {
 /// The manager: builds the stack once, then follows [`want`] for the rest of the run.
 #[embassy_executor::task]
 async fn manager_task(spawner: Spawner) {
-    let Some(Handover { wifi, seed }) = HANDOVER.lock(|h| h.borrow_mut().take()) else {
+    let Some(handover) = HANDOVER.lock(|h| h.borrow_mut().take()) else {
         error!("wifi: no peripheral handed over");
         set_now(WifiNow::Error(WifiErr::Thread));
         return;
     };
+    let (wifi, seed) = (handover.wifi, handover.seed);
     let Some(resources) = crate::net::try_leak(StackResources::<SOCKETS>::new()) else {
         error!("wifi: no heap for the stack");
         set_now(WifiNow::Error(WifiErr::NoMemory));
@@ -618,14 +751,22 @@ async fn manager_task(spawner: Spawner) {
     NET_LOCAL.0.set(Some(stack));
     // The web page's listeners live on this thread with the stack (they idle until the upload
     // window opens).
-    crate::handheld::web::spawn(spawner, stack);
+    crate::handheld::web::spawn(spawner);
     // The update URL's fetcher too (it idles until the UI asks for a fetch).
     crate::handheld::fetch::spawn(spawner, stack);
     info!(
         "wifi: network thread up, internal heap {} bytes free",
         internal_free()
     );
-    manage(wifi, stack).await
+    #[cfg(feature = "handheld-hotspot")]
+    let ap = Ap {
+        spawner,
+        seed: handover.ap_seed,
+        stack: None,
+    };
+    #[cfg(not(feature = "handheld-hotspot"))]
+    let ap = ();
+    manage(wifi, stack, ap).await
 }
 
 /// Waits until the wanted mode differs from `w`.
@@ -673,8 +814,13 @@ async fn station_control() {
     }
 }
 
-/// Follows the wanted mode: starts the driver for the station and stops it after.
-async fn manage(mut wifi: WIFI<'static>, stack: Stack<'static>) -> ! {
+/// Follows the wanted mode: starts the driver for the station or the hotspot and stops it
+/// after.
+async fn manage(mut wifi: WIFI<'static>, stack: Stack<'static>, ap: ApParts) -> ! {
+    #[cfg(feature = "handheld-hotspot")]
+    let mut ap = ap;
+    #[cfg(not(feature = "handheld-hotspot"))]
+    let () = ap;
     let mut first_start = true;
     loop {
         match wanted() {
@@ -682,6 +828,12 @@ async fn manage(mut wifi: WIFI<'static>, stack: Stack<'static>) -> ! {
                 set_now(WifiNow::Off);
                 want_changed(WifiWant::Off).await;
             }
+            #[cfg(feature = "handheld-hotspot")]
+            WifiWant::Hotspot => {
+                run_hotspot(&mut wifi, &mut ap, first_start).await;
+                first_start = false;
+            }
+            #[cfg(not(feature = "handheld-hotspot"))]
             WifiWant::Hotspot => {
                 set_now(WifiNow::Error(WifiErr::Unsupported));
                 want_changed(WifiWant::Hotspot).await;
@@ -737,4 +889,128 @@ async fn manage(mut wifi: WIFI<'static>, stack: Stack<'static>) -> ! {
             }
         }
     }
+}
+
+/// What the manager needs for the hotspot: nothing without the feature.
+#[cfg(not(feature = "handheld-hotspot"))]
+type ApParts = ();
+/// What the manager needs for the hotspot.
+#[cfg(feature = "handheld-hotspot")]
+type ApParts = Ap;
+
+/// The hotspot's stack (built on its first use) and what building it needs.
+#[cfg(feature = "handheld-hotspot")]
+struct Ap {
+    spawner: Spawner,
+    seed: u64,
+    stack: Option<Stack<'static>>,
+}
+
+/// Waits until the hotspot is no longer wanted, or its key changed from `generation`.
+#[cfg(feature = "handheld-hotspot")]
+async fn hotspot_changed(generation: u32) {
+    while wanted() == WifiWant::Hotspot && key_generation() == generation {
+        CTL_WAKE.wait().await;
+    }
+}
+
+/// One hotspot: WPA2 with the key set now, until it is no longer wanted or its key changes.
+/// Without a key, or when the stack or the driver fails, it reports the error and waits for
+/// the next change instead.
+#[cfg(feature = "handheld-hotspot")]
+async fn run_hotspot(wifi: &mut WIFI<'static>, ap: &mut Ap, first_start: bool) {
+    use crate::net::StartError;
+    use crate::net::softap::{self, AP_SSID};
+
+    let Some((key, generation)) = hotspot_key() else {
+        warn!("hotspot: not started: no key");
+        set_now(WifiNow::Error(WifiErr::NoKey));
+        hotspot_changed(key_generation()).await;
+        return;
+    };
+    if ap.stack.is_none() {
+        match softap::handheld_ap_stack(ap.spawner, ap.seed) {
+            Ok(s) => {
+                AP_LOCAL.0.set(Some(s));
+                ap.stack = Some(s);
+            }
+            Err(e) => {
+                error!("hotspot: stack not built: {e:?}");
+                set_now(WifiNow::Error(match e {
+                    StartError::NoMemory => WifiErr::NoMemory,
+                    StartError::Spawn => WifiErr::Thread,
+                    StartError::RadioInit | StartError::Wifi | StartError::Tls => {
+                        WifiErr::RadioInit
+                    }
+                }));
+                drop(key);
+                hotspot_changed(generation).await;
+                return;
+            }
+        }
+    }
+    set_now(WifiNow::Joining);
+    let config = crate::net::coex_wifi_config(ControllerConfig::default());
+    let mut ctl = match WifiController::new(wifi.reborrow(), config) {
+        Ok(c) => c,
+        Err(e) => {
+            error!("hotspot: driver start failed: {e:?}");
+            set_now(WifiNow::Error(WifiErr::RadioInit));
+            drop(key);
+            hotspot_changed(generation).await;
+            return;
+        }
+    };
+    crate::net::apply_max_tx_power(&mut ctl, first_start);
+    // The configuration holds a copy of the key in esp-radio's `Password`, which has no
+    // zeroize: it is dropped right after use. The driver keeps its own copy while it runs.
+    let set = match softap::handheld_ap_config(&key) {
+        Some(cfg) => ctl.set_config(&cfg).is_ok(),
+        None => false,
+    };
+    if !set {
+        error!("hotspot: the driver refused the access point");
+        drop(ctl);
+        set_now(WifiNow::Error(WifiErr::RadioInit));
+        drop(key);
+        hotspot_changed(generation).await;
+        return;
+    }
+    // The mode change restarted the driver: its TX power again.
+    crate::net::apply_max_tx_power(&mut ctl, false);
+    softap::reset_stations();
+    let mut shown = Zeroizing::new(HString::<KEY_LEN>::new());
+    for &c in key.iter() {
+        // KEY_LEN ASCII characters fit exactly.
+        let _ = shown.push(char::from(c));
+    }
+    drop(key);
+    // Shown only while this key is still the one set: a close between the two would otherwise
+    // leave a copy behind (`set_hotspot_key` wipes the shown copy after changing the setting).
+    HOTSPOT_KEY.lock(|k| {
+        if k.borrow().generation == generation && wanted() == WifiWant::Hotspot {
+            set_now(WifiNow::Hotspot {
+                ssid: AP_SSID,
+                key: shown,
+            });
+        }
+    });
+    info!(
+        "hotspot: up (WPA2), internal heap {} bytes free",
+        internal_free()
+    );
+    let _ = select(softap::watch_stations(&ctl), hotspot_changed(generation)).await;
+    // Dropping the controller stops the access point (every station is deauthenticated) and
+    // de-initialises the driver.
+    drop(ctl);
+    NOW.lock(|n| {
+        let mut n = n.borrow_mut();
+        if matches!(&*n, WifiNow::Hotspot { .. }) {
+            *n = WifiNow::Off;
+        }
+    });
+    info!(
+        "hotspot: stopped, internal heap {} bytes free",
+        internal_free()
+    );
 }

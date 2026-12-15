@@ -452,6 +452,16 @@ pub trait Controller {
     ///
     /// The UI's refusal ([`UpdateErr::Busy`], or [`UpdateErr::Invalid`] with no URL saved).
     fn fetch(&mut self, f: Fetch) -> Result<(), UpdateErr>;
+    /// Turns the hotspot window on or off.
+    ///
+    /// # Errors
+    ///
+    /// The UI's refusal; [`UpdateErr::Unavailable`] (the default) on a handheld built without
+    /// the hotspot.
+    fn hotspot(&mut self, on: bool) -> Result<(), UpdateErr> {
+        let _ = on;
+        Err(UpdateErr::Unavailable)
+    }
 }
 
 /// What a fetch from the update URL does.
@@ -482,13 +492,13 @@ fn activated_sha(c: &dyn Controller) -> Option<[u8; 32]> {
 ///
 /// # Errors
 ///
-/// The UI's refusal: [`UpdateErr::Unavailable`] for what the handheld cannot do yet (the
-/// hotspot), [`UpdateErr::NotNow`] for an unlock of Bluetooth uploads that are not locked, [`UpdateErr::NotNow`] for a command the state does not take
+/// The UI's refusal: the hotspot's ([`UpdateErr::Unavailable`] in a build without it),
+/// [`UpdateErr::NotNow`] for an unlock of Bluetooth uploads that are not locked, [`UpdateErr::NotNow`] for a command the state does not take
 /// ("Install" needs a checked newer image, "Install anyway" any checked image), and the
 /// fetches', decisions' and settings' refusals.
 pub fn run(c: &mut dyn Controller, cmd: UpdateCmd) -> Result<(), UpdateErr> {
     match cmd {
-        UpdateCmd::Hotspot(_) => Err(UpdateErr::Unavailable),
+        UpdateCmd::Hotspot(on) => c.hotspot(on),
         UpdateCmd::BleUnlock => {
             if !c.ble_locked() {
                 return Err(UpdateErr::NotNow);
@@ -1149,7 +1159,7 @@ mod tests {
     }
 
     #[test]
-    fn what_the_handheld_cannot_do_yet_is_unavailable() {
+    fn a_controller_without_the_hotspot_says_unavailable() {
         let mut c = Fake::new(State::Idle);
         assert_eq!(
             run(&mut c, UpdateCmd::Hotspot(true)),

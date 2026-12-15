@@ -34,15 +34,21 @@
 
 #[cfg(feature = "wifi-station")]
 pub mod conn;
-// coex-spike: `coex-spike-sta-ota` has no hotspot.
-#[cfg(all(feature = "ota-ap", not(feature = "coex-spike-sta-ota")))]
+// coex-spike: `coex-spike-sta-ota` has no hotspot. The handheld's live hotspot uses it too.
+#[cfg(any(
+    all(feature = "ota-ap", not(feature = "coex-spike-sta-ota")),
+    feature = "handheld-hotspot"
+))]
 pub mod dhcpd;
 #[cfg(feature = "ota")]
 pub mod ota_http;
 #[cfg(feature = "wifi-station")]
 pub mod sntp;
-// coex-spike: `coex-spike-sta-ota` has no hotspot.
-#[cfg(all(feature = "ota-ap", not(feature = "coex-spike-sta-ota")))]
+// coex-spike: `coex-spike-sta-ota` has no hotspot. The handheld's live hotspot uses it too.
+#[cfg(any(
+    all(feature = "ota-ap", not(feature = "coex-spike-sta-ota")),
+    feature = "handheld-hotspot"
+))]
 pub mod softap;
 #[cfg(feature = "companion-wifi")]
 pub mod tcp_companion;

@@ -429,6 +429,13 @@ handheld-ota = [
     "tls-min",
     "heapless/zeroize",
 ]
+# The handheld's live hotspot (T-Deck only, over `handheld-ota`): the update page's web window
+# can run on an access point of the handheld's own (`net::softap`'s SSID and address, its DHCP
+# server), always WPA2 with a fresh key from the key-grade TRNG, next to BLE. The UI turns it on
+# and off; the CLI's `start ota` opens it only when nothing else runs and `stop ota` closes only
+# the one it opened (`pure::handheld_ota::hotspot`). Off by default: it ships only once its
+# coexistence measurement passes on the device.
+handheld-hotspot = ["handheld-ota"]
 # Bench only, never in an image for use (the debug-only `lilygo_tdeck_ui_stress` bin, built by
 # `cargo xtask build lilygo-tdeck bringup`; never in `build all`, a release or a signed image):
 # the T-Deck UI redraws the whole screen without pause and walks through its screens on a fixed

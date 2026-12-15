@@ -111,9 +111,11 @@ fn wifi_view(w: WifiNow) -> WifiView {
         WifiNow::Error(e) => WifiView::Error(match e {
             WifiErr::NoCredentials => UiWifiErr::NoSsid,
             WifiErr::Unsupported => UiWifiErr::Unavailable,
-            WifiErr::BadCredentials | WifiErr::RadioInit | WifiErr::NoMemory | WifiErr::Thread => {
-                UiWifiErr::Failed
-            }
+            WifiErr::BadCredentials
+            | WifiErr::NoKey
+            | WifiErr::RadioInit
+            | WifiErr::NoMemory
+            | WifiErr::Thread => UiWifiErr::Failed,
         }),
     }
 }
@@ -230,6 +232,22 @@ impl Controller for Ctl<'_> {
             _ => UpdateErr::NotNow,
         })
     }
+
+    /// The hotspot window, with the UI's capability (the UI may switch networks).
+    #[cfg(feature = "handheld-hotspot")]
+    fn hotspot(&mut self, on: bool) -> Result<(), UpdateErr> {
+        use crate::handheld::ota::{HotspotStart, Opener};
+        match ota::hotspot(Opener::Ui(self.0), on) {
+            // The key and the code are on this screen from the next view.
+            HotspotStart::Started { .. }
+            | HotspotStart::Already
+            | HotspotStart::Stopped
+            | HotspotStart::NotActive => Ok(()),
+            HotspotStart::Busy => Err(UpdateErr::Busy),
+            HotspotStart::Refused(Reason::Unconfirmed) => Err(UpdateErr::Unconfirmed),
+            HotspotStart::Refused(_) | HotspotStart::NoEntropy => Err(UpdateErr::NotNow),
+        }
+    }
 }
 
 impl TdeckUpdate {
@@ -240,6 +258,6 @@ impl TdeckUpdate {
         !self.confirmed.get()
             || ota::web_window_left_s().is_some()
             || !matches!(ota::snapshot().1, State::Idle)
-            || !matches!(ota::wifi_now(), WifiNow::Off)
+            || !matches!(crate::handheld::wifi::now_keyless(), WifiNow::Off)
     }
 }

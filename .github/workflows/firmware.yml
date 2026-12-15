@@ -142,6 +142,10 @@ jobs:
       # The image `cargo xtask build` makes: `tdeck-ui` with the on-demand WiFi (`handheld-ota`).
       - name: clippy (the T-Deck companion, handheld-ota)
         run: cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-ota -- -D warnings
+      # The T-Deck's live hotspot (`handheld-hotspot`: off in the shipped image until its
+      # coexistence measurement passes on the device).
+      - name: clippy (the T-Deck companion, handheld-hotspot)
+        run: cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-hotspot -- -D warnings
       # The T-Deck update bench (`ota-bench`: bench only, never shipped or signed; built by
       # `cargo xtask build lilygo-tdeck companion --ota-bench`).
       - name: clippy (the T-Deck update bench image, ota-bench)

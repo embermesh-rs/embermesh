@@ -16,7 +16,11 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Instant, Timer};
 use embermesh::board::Board;
-#[cfg(any(feature = "ota-ap", feature = "wifi-station"))]
+#[cfg(any(
+    feature = "ota-ap",
+    feature = "wifi-station",
+    feature = "handheld-hotspot"
+))]
 use embermesh::cli::{OtaStart, OtaStop};
 use embermesh::prefs::NodePrefs;
 use embermesh::role::RoleKind;
@@ -245,6 +249,8 @@ fn dev_build() -> bool {
 
 #[cfg(all(feature = "ota-ap", not(feature = "coex-spike-sta-ota")))]
 const _: () = assert!(crate::net::softap::KEY_LEN == embermesh::cli::OTA_AP_KEY_LEN);
+#[cfg(feature = "handheld-hotspot")]
+const _: () = assert!(crate::net::softap::KEY_LEN == embermesh::cli::OTA_AP_KEY_LEN);
 
 /// Whether the slot writer could take an update now (`chip::ota::update_possible`), as the
 /// `start ota` error otherwise: [`OTA_ERR_REFUSED`] for a node that refuses OTA,
@@ -425,7 +431,8 @@ impl Board for EspBoard {
     /// their station address; with the uplink off this boot, or no address yet, the uplink images
     /// say which settings it needs. The sensor and the KISS modem have none. A dev build (no OTA key) on an unauthenticated network warns in the reply and the
     /// log. The key is never logged. Not in the handheld build (`handheld-ota`, which has
-    /// neither path): there the board's default answers that the build has no OTA.
+    /// neither path): there the board's default answers that the build has no OTA, or, with
+    /// `handheld-hotspot`, the hotspot's `ota_start` below does.
     #[cfg(any(feature = "ota-ap", feature = "wifi-station"))]
     fn ota_start(&mut self) -> OtaStart {
         #[cfg(feature = "wifi-station")]
@@ -518,6 +525,47 @@ impl Board for EspBoard {
         }
         #[cfg(not(feature = "wifi-station"))]
         OtaStart::Unavailable
+    }
+
+    /// The handheld's live hotspot (feature `handheld-hotspot`): `start ota` opens a WPA2
+    /// hotspot window with a fresh key and code, only when nothing else runs (a window the user
+    /// opened, a session, a staged image or a download: error -5), and says it is already active
+    /// for the hotspot it opened. The reply carries the key; the code is on the device's screen
+    /// only. The key is never logged.
+    #[cfg(feature = "handheld-hotspot")]
+    fn ota_start(&mut self) -> OtaStart {
+        use crate::handheld::ota::{HotspotStart, Opener, hotspot};
+        match hotspot(Opener::Cli, true) {
+            HotspotStart::Started { key } => {
+                log::info!("ota: hotspot window opened from the CLI");
+                OtaStart::WifiStarted {
+                    addr: crate::net::softap::AP_ADDR,
+                    reboot: false,
+                    wpa2_key: Some(embermesh::cli::OtaApKey(*key)),
+                    unsigned: false,
+                }
+            }
+            HotspotStart::Already => OtaStart::WifiAlready,
+            r @ (HotspotStart::Busy
+            | HotspotStart::Refused(_)
+            | HotspotStart::NoEntropy
+            | HotspotStart::Stopped
+            | HotspotStart::NotActive) => {
+                log::info!("ota: start ota refused: {r:?}");
+                OtaStart::WifiError(OTA_ERR_NOT_RUNNING)
+            }
+        }
+    }
+
+    /// The handheld's live hotspot: `stop ota` closes only the hotspot window `start ota`
+    /// opened, and not while an upload runs.
+    #[cfg(feature = "handheld-hotspot")]
+    fn ota_stop(&mut self) -> OtaStop {
+        use crate::handheld::ota::{HotspotStart, Opener, hotspot};
+        match hotspot(Opener::Cli, false) {
+            HotspotStart::Stopped => OtaStop::WifiStopped { reboot: false },
+            _ => OtaStop::NotActive,
+        }
     }
 
     /// The access point roles leave the OTA mode by a reboot; the station roles (the observer,

@@ -1,9 +1,11 @@
-//! The handheld's web upload page on its WiFi station address, port 80, while the upload
-//! window is open (`handheld::ota::web_window`). The routes, the gate and the refusals are in
+//! The handheld's web upload page, port 80, on the network the upload window is open on (its
+//! WiFi station address, or its own hotspot's with feature `handheld-hotspot`), while the window
+//! is open (`handheld::ota::web_window`). The routes, the gate and the refusals are in
 //! [`crate::pure::handheld_ota::web`]; this is the socket side.
 //!
 //! Two listener tasks and a window task run on the network thread (the only thread the TCP/IP
-//! stack may be used on), spawned once with the stack. The listeners accept only while the
+//! stack may be used on), spawned once; a listener takes the stack of the window's network
+//! each time the window opens. The listeners accept only while the
 //! window is open; the window task closes it after the OTA upload page's limits (no upload
 //! progress for [`IDLE_WINDOW_S`](crate::net::ota_http::IDLE_WINDOW_S), or
 //! [`OTA_LIMIT_S`](crate::net::ota_http::OTA_LIMIT_S) after it opened) and discards an undecided
@@ -32,6 +34,7 @@ use crate::net::ota_http::{
     split_upload, window_end,
 };
 use crate::pure::handheld_ota::controller::{PackageInfo, Source, State};
+use crate::pure::handheld_ota::hotspot::{CloseWhy, WindowNet};
 use crate::pure::handheld_ota::json::{
     self, Check, Info, Policy, Reason, Status, WifiMode, WifiState,
 };
@@ -97,10 +100,9 @@ fn leak_zeroed(n: usize) -> Option<&'static mut [u8]> {
     Some(v.leak())
 }
 
-/// Spawns the listeners and the window task on the network thread's `spawner`, with its
-/// `stack`. Called once, by the WiFi manager. A failure is logged: the page is then missing for
-/// the run.
-pub(crate) fn spawn(spawner: Spawner, stack: Stack<'static>) {
+/// Spawns the listeners and the window task on the network thread's `spawner`. Called once, by
+/// the WiFi manager. A failure is logged: the page is then missing for the run.
+pub(crate) fn spawn(spawner: Spawner) {
     for _ in 0..LISTENERS {
         let bufs = (|| {
             Some(Bufs {
@@ -113,7 +115,7 @@ pub(crate) fn spawn(spawner: Spawner, stack: Stack<'static>) {
             warn!("ota web: no heap for a listener");
             continue;
         };
-        match listener_task(stack, bufs) {
+        match listener_task(bufs) {
             Ok(t) => spawner.spawn(t),
             Err(_) => warn!("ota web: cannot spawn a listener"),
         }
@@ -151,47 +153,49 @@ async fn window_task() -> ! {
             uploading(),
         ) {
             WindowEnd::Open => {}
-            WindowEnd::Idle => ota::close_window("closed: no upload progress"),
-            WindowEnd::Limit => ota::close_window("closed: time limit"),
+            WindowEnd::Idle => ota::close_window(CloseWhy::Idle),
+            WindowEnd::Limit => ota::close_window(CloseWhy::Limit),
         }
     }
 }
 
-/// The station's address while the window is open.
-fn window_ip() -> Option<[u8; 4]> {
+/// Where the window serves while it is open with its network up: the address, and whether it
+/// is the hotspot's.
+fn window_at() -> Option<([u8; 4], bool)> {
     ota::window_times()?;
-    match wifi::now() {
-        WifiNow::Station { ip } => Some(ip),
-        _ => None,
-    }
+    let hotspot = matches!(ota::window_net()?, WindowNet::Hotspot(_));
+    Some((ota::window_ip()?, hotspot))
 }
 
-/// Completes once the window is open with an address.
-async fn opened() -> [u8; 4] {
+/// Completes once the window is open with an address, and the stack of its network.
+async fn opened() -> (([u8; 4], bool), Stack<'static>) {
     loop {
-        if let Some(ip) = window_ip() {
-            return ip;
+        if let Some(at) = window_at()
+            && let Some(stack) = wifi::web_stack(at.1)
+        {
+            return (at, stack);
         }
         Timer::after_millis(500).await;
     }
 }
 
-/// Completes once the window is closed or the address changed from `ip`.
-async fn closed(ip: [u8; 4]) {
-    while window_ip() == Some(ip) {
+/// Completes once the window is closed, or its address or network changed from `at`.
+async fn closed(at: ([u8; 4], bool)) {
+    while window_at() == Some(at) {
         Timer::after_millis(500).await;
     }
 }
 
 /// One listener: accepts while the window is open, serves one request, closes, repeats.
 #[embassy_executor::task(pool_size = 2)]
-async fn listener_task(stack: Stack<'static>, bufs: Bufs) -> ! {
+async fn listener_task(bufs: Bufs) -> ! {
     let Bufs { rx, tx, work } = bufs;
     loop {
-        let ip = opened().await;
+        let (at, stack) = opened().await;
+        let ip = at.0;
         let mut sock = TcpSocket::new(stack, &mut *rx, &mut *tx);
         sock.set_timeout(Some(Duration::from_secs(SOCKET_TIMEOUT_S)));
-        match select(sock.accept(HTTP_PORT), closed(ip)).await {
+        match select(sock.accept(HTTP_PORT), closed(at)).await {
             Either::First(Ok(())) => {
                 serve(&mut sock, work, ip).await;
                 close(&mut sock).await;
@@ -445,11 +449,12 @@ fn info() -> Info<'static> {
         }
         KeyPolicy::DevUnsigned => (Policy::Dev, None),
     };
-    let wifi = match wifi::now() {
-        WifiNow::Station { .. } => WifiState::Up,
-        WifiNow::Joining => WifiState::Joining,
-        WifiNow::Off | WifiNow::Hotspot { .. } => WifiState::Off,
-        WifiNow::Error(_) => WifiState::Error,
+    let (mode, wifi) = match wifi::now_keyless() {
+        WifiNow::Station { .. } => (WifiMode::Station, WifiState::Up),
+        WifiNow::Joining => (WifiMode::Station, WifiState::Joining),
+        WifiNow::Hotspot { .. } => (WifiMode::Hotspot, WifiState::Up),
+        WifiNow::Off => (WifiMode::Station, WifiState::Off),
+        WifiNow::Error(_) => (WifiMode::Station, WifiState::Error),
     };
     Info {
         board: embermesh::ota_image::BOARD_LILYGO_TDECK,
@@ -458,7 +463,7 @@ fn info() -> Info<'static> {
         policy,
         key,
         slot_max: flash::ota_slots().map_or(0, |s| s.inactive.len),
-        mode: WifiMode::Station,
+        mode,
         wifi,
     }
 }

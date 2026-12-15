@@ -756,8 +756,8 @@ pub enum UpdateCmd {
     DiscardStaged,
     /// Open or close the web-upload window.
     WebWindow(bool),
-    /// Start or stop the hotspot. Not available yet: the node answers
-    /// [`UpdateErr::Unavailable`].
+    /// Start or stop the hotspot (the web window on the device's own network). A node built
+    /// without one answers [`UpdateErr::Unavailable`].
     Hotspot(bool),
     /// Allow Bluetooth uploads again after they locked (taken only while
     /// [`BleUpload::Locked`]).

@@ -323,9 +323,9 @@ pub fn state_line() -> HString<STATE_MAX> {
             None => write!(s, "Failed({})", r.as_str()),
         },
     };
-    let _ = match wifi::now() {
+    let _ = match wifi::now_keyless() {
         wifi::WifiNow::Station { ip: [a, b, c, d] } => write!(s, " wifi=Station({a}.{b}.{c}.{d})"),
-        wifi::WifiNow::Hotspot { ssid, .. } => write!(s, " wifi=Hotspot({ssid})"),
+        wifi::WifiNow::Hotspot { .. } => write!(s, " wifi=Hotspot"),
         wifi::WifiNow::Off => write!(s, " wifi=Off"),
         wifi::WifiNow::Joining => write!(s, " wifi=Joining"),
         wifi::WifiNow::Error(e) => write!(s, " wifi=Error({e:?})"),

@@ -102,7 +102,7 @@ static WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// # Errors
 ///
 /// [`Reason::NoUrl`] (no URL saved; nothing changes), [`Reason::Busy`] (a fetch or an update
-/// runs, or an image is staged).
+/// runs, an image is staged, or the web window is open on the hotspot).
 pub fn request(_cap: &UiCap, kind: Fetch) -> Result<(), Reason> {
     // The copy is wiped when dropped (`SettingsView`'s `Drop`).
     let set = ota::settings();
@@ -110,6 +110,11 @@ pub fn request(_cap: &UiCap, kind: Fetch) -> Result<(), Reason> {
     drop(set);
     if no_url {
         return Err(Reason::NoUrl);
+    }
+    // The download needs the station, which would take the WiFi off the hotspot a web window
+    // is open on: not until that window is closed.
+    if !crate::pure::handheld_ota::hotspot::fetch_allowed(ota::window_net()) {
+        return Err(Reason::Busy);
     }
     let (fetch, checked) = ota::url_start()?;
     if no_ssid {
@@ -291,7 +296,7 @@ impl First {
 async fn station() -> Result<(), Failure> {
     let end = Instant::now() + Duration::from_millis(STATION_WAIT_MS);
     loop {
-        match wifi::now() {
+        match wifi::now_keyless() {
             WifiNow::Station { .. } => return Ok(()),
             WifiNow::Error(e) => {
                 info!("fetch: WiFi not usable: {e:?}");

@@ -372,9 +372,9 @@ mod tests {
             let at = p.session().unwrap().received;
             let ring = ring.unwrap();
             let b: Vec<u8> = (0..n).map(|i| (at as usize + i) as u8).collect();
-            for c in b.chunks(200) {
+            for c in b.chunks(100) {
                 let off = p.session().unwrap().received;
-                p.data(A, off, c, 240, ring, 0);
+                p.data(A, off, c, 100, ring, 0);
             }
         });
     }

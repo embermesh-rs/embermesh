@@ -13,11 +13,13 @@
 //!   a new check at most every [`CHECK_EVERY_MS`] ([`Refusal::NotNow`] in between), so a peer
 //!   cannot make the writer task run the signature check again and again. A BEGIN checks the
 //!   signature too: it counts as a new check unless its header and length last checked good.
-//! - An image chunk must start exactly where the last one ended, fit the image and fit what is
-//!   free in the link's credit window ([`window`] less the bytes not yet taken out). Anything else fails the
-//!   session ([`Reason::Protocol`]). Chunks for no session of this link are dropped.
-//! - A session fails with [`Reason::Timeout`] after [`STALL_MS`] without a chunk while the ring
-//!   has room, or [`OVERALL_MS`] after it began without the whole image.
+//! - An image chunk must be exactly the link's [`max_chunk`] long, except the image's last one,
+//!   which ends exactly at its end and may be shorter. It must start exactly where the last one
+//!   ended, fit the image and fit what is free in the link's credit window ([`window`] less the
+//!   bytes not yet taken out). Anything else fails the session ([`Reason::Protocol`]). Chunks
+//!   for no session of this link are dropped.
+//! - A session fails with [`Reason::Timeout`] after [`STALL_MS`] without a chunk while the
+//!   credit has room for the next one, or [`OVERALL_MS`] after it began without the whole image.
 //! - Another link sees only the state and whether the device is busy ([`StateView::redacted`]).
 
 use core::cmp::Ordering;
@@ -143,6 +145,8 @@ pub struct Session {
     pub last_data_ms: u64,
     /// The credit window of the owning link ([`window`]), as its last chunk found it.
     pub window: u32,
+    /// The owning link's chunk size ([`max_chunk`]), as its last chunk found it.
+    pub chunk: u16,
     /// The session must end with this reason (set by a violation, the link going, a limit).
     pub abort: Option<Reason>,
 }
@@ -151,6 +155,13 @@ impl Session {
     /// Bytes in the ring, not yet taken.
     pub const fn in_ring(&self) -> u32 {
         self.received - self.taken
+    }
+
+    /// Whether the credit has room for the next chunk (a full one, or the image's last), so
+    /// the peer may send: only then is a silent peer stalled.
+    pub fn room_for_next(&self) -> bool {
+        let next = u32::from(self.chunk).min(self.image_len - self.received);
+        self.in_ring() + next <= self.window
     }
 }
 
@@ -377,6 +388,7 @@ impl Port {
             began_ms: now,
             last_data_ms: now,
             window: WINDOW,
+            chunk: 0,
             abort: None,
         });
         self.owner = job.peer.map(|p| (p, id));
@@ -402,12 +414,16 @@ impl Port {
         }
         let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
         s.window = window(max_chunk);
+        s.chunk = max_chunk;
+        let end = offset.checked_add(len);
+        // Every chunk is the link's full size but the image's last: so a window holds at most
+        // DATA_SLOTS chunks, whatever the client.
+        let size_ok = payload.len() == usize::from(max_chunk)
+            || (payload.len() < usize::from(max_chunk) && end == Some(s.image_len));
         let fits = !payload.is_empty()
-            && payload.len() <= usize::from(max_chunk)
+            && size_ok
             && offset == s.received
-            && offset
-                .checked_add(len)
-                .is_some_and(|end| end <= s.image_len)
+            && end.is_some_and(|end| end <= s.image_len)
             && s.in_ring().checked_add(len).is_some_and(|n| n <= s.window)
             && ring.len() == RING_LEN;
         if !fits {
@@ -446,7 +462,7 @@ impl Port {
         let s = self.session.as_mut()?;
         if s.abort.is_none() && s.received < s.image_len {
             let overall = now.saturating_sub(s.began_ms) >= OVERALL_MS;
-            let stalled = s.in_ring() < s.window && now.saturating_sub(s.last_data_ms) >= STALL_MS;
+            let stalled = s.room_for_next() && now.saturating_sub(s.last_data_ms) >= STALL_MS;
             if overall || stalled {
                 s.abort = Some(Reason::Timeout);
             }
@@ -1296,7 +1312,7 @@ mod tests {
         // Its session is still its own to feed and cancel.
         let mut ring = std::vec![0u8; RING_LEN];
         assert_eq!(
-            p.data(A, 0, &[1; 8], 240, &mut ring, 1),
+            p.data(A, 0, &[1; 240], 240, &mut ring, 1),
             DataOutcome::Accepted
         );
         assert_eq!(p.cancel(A, 3), Ok(3));
@@ -1369,7 +1385,7 @@ mod tests {
             DataOutcome::Accepted
         );
         assert_eq!(p.session().unwrap().received, 240);
-        // Fill the ring to the window exactly.
+        // Fill the window with full chunks: 34 fit in 8192.
         let mut off = 240u32;
         while (p.session().unwrap().in_ring() as usize) + 240 <= RING_LEN {
             assert_eq!(
@@ -1378,29 +1394,25 @@ mod tests {
             );
             off += 240;
         }
-        let room = RING_LEN - p.session().unwrap().in_ring() as usize;
-        assert_eq!(
-            p.data(A, off, &chunk[..room], 240, &mut ring, 1100),
-            DataOutcome::Accepted
-        );
-        off += room as u32;
-        assert_eq!(p.session().unwrap().in_ring() as usize, RING_LEN);
+        assert_eq!(p.session().unwrap().in_ring(), 34 * 240);
+        // No room for the next chunk: a silent peer waits for credit, it is not stalled.
+        assert_eq!(p.tick(1100 + STALL_MS), None);
         // The writer takes some: there is credit again, and the bytes come out in order.
         let mut out = [0u8; 1000];
         assert_eq!(p.take(&ring, &mut out), 1000);
         assert_eq!(p.session().unwrap().taken, 1000);
-        for _ in 0..5 {
+        for _ in 0..4 {
             assert_eq!(
-                p.data(A, off, &chunk[..200], 240, &mut ring, 1200),
+                p.data(A, off, &chunk, 240, &mut ring, 1200),
                 DataOutcome::Accepted
             );
-            off += 200;
+            off += 240;
         }
-        assert_eq!(p.session().unwrap().in_ring() as usize, RING_LEN);
+        assert_eq!(p.session().unwrap().in_ring(), 38 * 240 - 1000);
         // Over the credit: the session fails.
         let mut q = p.session().copied().unwrap();
         assert_eq!(
-            p.data(A, off, &chunk[..1], 240, &mut ring, 1200),
+            p.data(A, off, &chunk, 240, &mut ring, 1200),
             DataOutcome::Violation
         );
         q.abort = Some(Reason::Protocol);
@@ -1416,6 +1428,8 @@ mod tests {
             (0, 0, 240),             // empty
             (0, 241, 240),           // over the link's chunk
             (0, 100, 20),            // over a small link's chunk
+            (0, 239, 240),           // short, and not the image's last
+            (0, 1, 240),             // the same
         ] {
             let (mut p, mut ring) = running();
             let data = std::vec![1u8; len];
@@ -1436,9 +1450,22 @@ mod tests {
         let mut s = *p.session().unwrap();
         s.image_len = off + 10;
         p.session = Some(s);
+        let mut q = p.session;
         assert_eq!(
             p.data(A, off, &chunk[..11], 240, &mut ring, 1),
             DataOutcome::Violation
+        );
+        // The image's last chunk may be short when it ends exactly at the end.
+        p.session = q.take();
+        assert_eq!(
+            p.data(A, off, &chunk[..9], 240, &mut ring, 1),
+            DataOutcome::Violation,
+            "short of the end"
+        );
+        p.session = Some(s);
+        assert_eq!(
+            p.data(A, off, &chunk[..10], 240, &mut ring, 1),
+            DataOutcome::Accepted
         );
         let (mut p, mut ring) = running();
         let mut s = *p.session().unwrap();
@@ -1470,7 +1497,7 @@ mod tests {
                         k
                     })
                     .collect();
-                assert_eq!(p.data(A, off, &c, 240, &mut ring, 1), DataOutcome::Accepted);
+                assert_eq!(p.data(A, off, &c, 233, &mut ring, 1), DataOutcome::Accepted);
                 sent.extend_from_slice(&c);
                 off += n as u32;
             }
@@ -1489,23 +1516,39 @@ mod tests {
     }
 
     #[test]
+    fn the_next_chunk_near_the_end_is_the_rest() {
+        let (mut p, _) = running();
+        let mut s = *p.session().unwrap();
+        s.chunk = 240;
+        // 100 bytes left, and room for 100 but not for 240: the peer may send, so it stalls.
+        s.received = 19_900;
+        s.taken = 19_900 - (WINDOW - 100);
+        p.session = Some(s);
+        assert!(p.session().unwrap().room_for_next());
+        assert_eq!(p.tick(1000 + STALL_MS), Some(Reason::Timeout));
+        // One byte less room: waiting for credit.
+        s.taken -= 1;
+        assert!(!s.room_for_next());
+    }
+
+    #[test]
     fn a_stall_and_the_overall_limit_end_the_session() {
         let (mut p, mut ring) = running();
         assert_eq!(p.tick(1000 + STALL_MS - 1), None);
         assert_eq!(p.tick(1000 + STALL_MS), Some(Reason::Timeout));
         // A chunk keeps it going.
         let (mut p, _) = running();
-        p.data(A, 0, &[1; 100], 240, &mut ring, 20_000);
+        p.data(A, 0, &[1; 100], 100, &mut ring, 20_000);
         assert_eq!(p.tick(20_000 + STALL_MS - 1), None);
         assert_eq!(p.tick(20_000 + STALL_MS), Some(Reason::Timeout));
-        // A full ring is the writer's to drain, not the peer's stall.
+        // A full window is the writer's to drain, not the peer's stall.
         let (mut p, mut ring) = running();
         let mut off = 0;
-        while off < RING_LEN as u32 {
-            p.data(A, off, &[2; 128], 240, &mut ring, 2000);
+        while off < window(128) {
+            p.data(A, off, &[2; 128], 128, &mut ring, 2000);
             off += 128;
         }
-        assert_eq!(p.session().unwrap().in_ring() as usize, RING_LEN);
+        assert_eq!(p.session().unwrap().in_ring(), window(128));
         assert_eq!(p.tick(2000 + STALL_MS * 3), None);
         // The overall limit holds even while the peer keeps trickling.
         let (mut p, mut ring) = running();
@@ -1514,7 +1557,7 @@ mod tests {
         let mut off = 0;
         while t < 1000 + OVERALL_MS - 10_000 {
             t += 10_000;
-            p.data(A, off, &[3], 240, &mut ring, t);
+            p.data(A, off, &[3], 1, &mut ring, t);
             p.take(&ring, &mut out);
             off += 1;
             assert_eq!(p.tick(t), None);

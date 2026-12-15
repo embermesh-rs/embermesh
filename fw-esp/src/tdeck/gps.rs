@@ -50,6 +50,9 @@ use crate::pure::gps_probe::{
 
 /// The receive FIFO level (of 128 bytes) that wakes the task, as the bridge's UART.
 const RX_WAKE_LEVEL: u16 = 32;
+/// FIFO overflows read past at once in a row before a read counts as an error (the caller's
+/// pause).
+const OVERFLOW_REREADS: usize = 8;
 /// How long each speed is listened to. A module sends at least once a second.
 const DETECT_MS: u64 = 1_500;
 /// How long the replies to the version queries are collected.
@@ -248,7 +251,7 @@ struct Rx<'a> {
 
 impl GpsRx for Rx<'_> {
     async fn read(&mut self, buf: &mut [u8]) -> usize {
-        loop {
+        for _ in 0..OVERFLOW_REREADS {
             match self.uart.read_async(buf).await {
                 Ok(n) => {
                     #[cfg(feature = "verbose-logs")]
@@ -256,10 +259,10 @@ impl GpsRx for Rx<'_> {
                     return n;
                 }
                 // The FIFO overflowed while the chip could not drain it (a flash erase stops
-                // every interrupt for longer than its 128 bytes last at 38400 baud). The driver
-                // reset it and the line is lost; read on at once: the caller's pause after an
-                // error is longer than the FIFO lasts, so it would overflow again, and again,
-                // until the module's burst of sentences ends.
+                // every interrupt for longer than its 128 bytes last). The driver reset it and
+                // the line is lost; read on at once: the caller's pause after an error is longer
+                // than the FIFO lasts, so it would overflow again, and again, until the module's
+                // burst of sentences ends.
                 Err(RxError::FifoOverflowed) => {
                     log::debug!("gps: UART read: FifoOverflowed");
                 }
@@ -270,6 +273,9 @@ impl GpsRx for Rx<'_> {
                 }
             }
         }
+        // Overflow after overflow: something keeps it set. The caller's pause, so this cannot
+        // spin.
+        0
     }
 }
 

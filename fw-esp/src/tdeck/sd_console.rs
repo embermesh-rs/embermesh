@@ -307,7 +307,7 @@ impl SdConsole {
         let _ = write!(
             r,
             "OK {:?} holds={} internal_free={}",
-            wifi::now(),
+            wifi::now_keyless(),
             wifi::holds(),
             wifi::internal_free()
         );

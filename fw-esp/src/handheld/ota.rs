@@ -13,7 +13,10 @@
 //!   passes the user's answer to [`decide`], which needs the UI's [`UiCap`]: no web, URL or
 //!   Bluetooth handler can hold one.
 //! - The web page's upload window is opened and closed by the UI ([`web_window`]); its address
-//!   with the one-window code is [`web_url`]. Requests are routed against the code with
+//!   with the one-window code is [`web_url`]. With feature `handheld-hotspot` it can also run on
+//!   the handheld's own WPA2 hotspot (`hotspot`), opened by the UI or by the CLI's `start ota`
+//!   under the rules of [`crate::pure::handheld_ota::hotspot`]; every close of a hotspot window
+//!   stops the hotspot and wipes its key. Requests are routed against the code with
 //!   [`route_web`], which refuses an address after too many wrong codes from it, and closes the
 //!   window after too many from all addresses (once a web upload already running has ended).
 //! - The update URL and its expected SHA-256 ([`set_update_url`]) are kept in `/handheld_ota`,
@@ -48,6 +51,7 @@ use crate::pure::handheld_ota::controller::{
     BleFacts, DecideError, Decided, Decision, GateKeeper, KeyFacts, Machine, PackageInfo, Slot,
     Source, State, VERSION_MAX,
 };
+use crate::pure::handheld_ota::hotspot::{CloseWhy, WindowNet, teardown};
 use crate::pure::handheld_ota::json::Reason;
 use crate::pure::handheld_ota::pacing::FlashPacer;
 use crate::pure::handheld_ota::trust::Trust;
@@ -627,6 +631,8 @@ struct Window {
     locked_out: bool,
     /// The window must close for too many wrong codes once no web upload runs.
     close_pending: bool,
+    /// The network the window is open on; `None` while it is closed.
+    net: Option<WindowNet>,
 }
 
 static WEB: Mutex<CriticalSectionRawMutex, RefCell<Window>> = Mutex::new(RefCell::new(Window {
@@ -637,6 +643,7 @@ static WEB: Mutex<CriticalSectionRawMutex, RefCell<Window>> = Mutex::new(RefCell
     lockout: Lockout::new(),
     locked_out: false,
     close_pending: false,
+    net: None,
 }));
 
 pub(crate) fn now_s() -> u32 {
@@ -653,44 +660,74 @@ pub(crate) fn now_s() -> u32 {
 /// codes from all addresses ([`route_web`]). Call from the main thread (the UI).
 pub fn web_window(_cap: &UiCap, open: bool) {
     if open {
-        use meshcore::rng::Rng as _;
-        let mut raw = Zeroizing::new([0u8; CODE_BYTES]);
-        crate::RNG.rng().fill_bytes(&mut *raw);
-        let symbols = Zeroizing::new(code::from_bytes(&raw));
-        let mut token = Zeroizing::new(Token::new());
-        for &c in symbols.iter() {
-            // Eight symbols fit the capacity exactly.
-            let _ = token.push(char::from(c));
-        }
-        let hold = wifi::hold(Hold::WebWindow);
-        wifi::want(WifiWant::Station);
-        let now = now_s();
-        WEB.lock(|w| {
-            let mut w = w.borrow_mut();
-            w.token.zeroize();
-            w.token.clone_from(&token);
-            w.hold = Some(hold);
-            w.opened_s = now;
-            w.last_s = now;
-            w.lockout = Lockout::new();
-            w.locked_out = false;
-            w.close_pending = false;
-        });
-        with(Machine::open_web);
-        info!("ota: web upload window open");
+        open_window(WindowNet::Station);
     } else {
-        close_window("closed on the device");
+        close_window(CloseWhy::User);
     }
 }
 
-/// Closes the window (see [`web_window`]); `why` is logged.
-pub(crate) fn close_window(why: &str) {
-    let hold = WEB.lock(|w| {
+/// Opens (or reopens, with a new code) the window on `net` (see [`web_window`]). A hotspot
+/// window needs its key set first (`wifi::set_hotspot_key`); a station window that replaces a
+/// hotspot one stops the hotspot and wipes its key.
+fn open_window(net: WindowNet) {
+    use meshcore::rng::Rng as _;
+    let mut raw = Zeroizing::new([0u8; CODE_BYTES]);
+    crate::RNG.rng().fill_bytes(&mut *raw);
+    let symbols = Zeroizing::new(code::from_bytes(&raw));
+    let mut token = Zeroizing::new(Token::new());
+    for &c in symbols.iter() {
+        // Eight symbols fit the capacity exactly.
+        let _ = token.push(char::from(c));
+    }
+    let hold = wifi::hold(Hold::WebWindow);
+    let now = now_s();
+    let before = WEB.lock(|w| {
+        let mut w = w.borrow_mut();
+        w.token.zeroize();
+        w.token.clone_from(&token);
+        w.hold = Some(hold);
+        w.opened_s = now;
+        w.last_s = now;
+        w.lockout = Lockout::new();
+        w.locked_out = false;
+        w.close_pending = false;
+        w.net.replace(net)
+    });
+    match net {
+        WindowNet::Station => {
+            if teardown(before, CloseWhy::User).stop_hotspot {
+                stop_hotspot();
+            }
+            wifi::want(WifiWant::Station);
+        }
+        WindowNet::Hotspot(_) => wifi::want(WifiWant::Hotspot),
+    }
+    with(Machine::open_web);
+    match net {
+        WindowNet::Station => info!("ota: web upload window open"),
+        WindowNet::Hotspot(by) => info!("ota: web upload window open on the hotspot ({by:?})"),
+    }
+}
+
+/// Stops the hotspot and wipes its key (nothing to stop without the feature: no window can be
+/// on a hotspot then).
+fn stop_hotspot() {
+    #[cfg(feature = "handheld-hotspot")]
+    wifi::stop_hotspot();
+}
+
+/// Closes the window (see [`web_window`]) for `why` (logged); a hotspot window stops the
+/// hotspot and wipes its key ([`teardown`]).
+pub(crate) fn close_window(why: CloseWhy) {
+    let (hold, net) = WEB.lock(|w| {
         let mut w = w.borrow_mut();
         w.token.zeroize();
         w.close_pending = false;
-        w.hold.take()
+        (w.hold.take(), w.net.take())
     });
+    if teardown(net, why).stop_hotspot {
+        stop_hotspot();
+    }
     let was_open = with(|m| {
         let o = m.web_open();
         m.close_web();
@@ -698,8 +735,13 @@ pub(crate) fn close_window(why: &str) {
     });
     drop(hold);
     if was_open {
-        info!("ota: web upload window {why}");
+        info!("ota: web upload window {}", why.text());
     }
+}
+
+/// The network the window is open on; `None` while it is closed.
+pub(crate) fn window_net() -> Option<WindowNet> {
+    WEB.lock(|w| w.borrow().net)
 }
 
 /// Routes a request from `client` with `f` (given the window's code, empty while it is closed
@@ -730,7 +772,7 @@ pub(crate) fn route_web(client: [u8; 4], f: impl FnOnce(&[u8]) -> Route) -> Rout
         if web_upload_running() {
             info!("ota: web upload window closes when the upload running ends");
         } else {
-            close_window("closed: too many wrong codes");
+            close_window(CloseWhy::WrongCodes);
         }
     } else if newly_out {
         warn!("ota web: an address is refused from now on: too many wrong codes from it");
@@ -764,7 +806,7 @@ pub(crate) fn web_upload_running() -> bool {
 /// second by the window task).
 pub(crate) fn close_if_pending() {
     if WEB.lock(|w| w.borrow().close_pending) && !web_upload_running() {
-        close_window("closed: too many wrong codes");
+        close_window(CloseWhy::WrongCodes);
     }
 }
 
@@ -802,11 +844,10 @@ pub fn web_window_left_s() -> Option<u32> {
 }
 
 /// The page's address with the window's code, `http://<ip>/u#K7QM-2XPA`, while the window is
-/// open and the station has an address. A secret: show it on the device only.
+/// open and its network is up (the station has an address, or the hotspot runs). A secret:
+/// show it on the device only.
 pub fn web_url() -> Option<Zeroizing<WebUrl>> {
-    let WifiNow::Station { ip: [a, b, c, d] } = wifi::now() else {
-        return None;
-    };
+    let [a, b, c, d] = window_ip()?;
     let token = token();
     let symbols: Zeroizing<code::Code> = Zeroizing::new(token.as_bytes().try_into().ok()?);
     let shown = Zeroizing::new(code::shown(&symbols));
@@ -817,6 +858,149 @@ pub fn web_url() -> Option<Zeroizing<WebUrl>> {
     )
     .ok()?;
     Some(url)
+}
+
+/// The address the window serves on: the station's while it is up, the hotspot's while it
+/// runs; `None` while the window is closed or its network is not up.
+pub(crate) fn window_ip() -> Option<[u8; 4]> {
+    match window_net()? {
+        WindowNet::Station => wifi::station_ip(),
+        WindowNet::Hotspot(_) => hotspot_ip(),
+    }
+}
+
+/// The hotspot's address while it runs.
+fn hotspot_ip() -> Option<[u8; 4]> {
+    #[cfg(feature = "handheld-hotspot")]
+    return wifi::hotspot_up().then_some(crate::net::softap::AP_ADDR);
+    #[cfg(not(feature = "handheld-hotspot"))]
+    None
+}
+
+// --- The hotspot --------------------------------------------------------------------------------
+
+/// Who asks for the hotspot: the UI (with its capability) or the CLI.
+#[cfg(feature = "handheld-hotspot")]
+#[derive(Clone, Copy, Debug)]
+pub enum Opener<'a> {
+    /// The on-device UI.
+    Ui(&'a UiCap),
+    /// The CLI's `start ota` / `stop ota`.
+    Cli,
+}
+
+/// What [`hotspot`] did.
+#[cfg(feature = "handheld-hotspot")]
+pub enum HotspotStart {
+    /// A hotspot window opened with this WPA2 key (wiped when dropped).
+    Started {
+        /// The key, for the CLI's reply or the screen; never logged.
+        key: Zeroizing<[u8; crate::net::softap::KEY_LEN]>,
+    },
+    /// The hotspot is on already (the CLI's own, or any for the UI): nothing changed.
+    Already,
+    /// Something else runs: nothing changed.
+    Busy,
+    /// No update can be taken now (see [`possible_now`]): nothing changed.
+    Refused(Reason),
+    /// The key-grade random source refused: no key, so no hotspot.
+    NoEntropy,
+    /// The hotspot window closed.
+    Stopped,
+    /// Nothing that this opener may close is open.
+    NotActive,
+}
+
+#[cfg(feature = "handheld-hotspot")]
+impl core::fmt::Debug for HotspotStart {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            // Never the key.
+            Self::Started { .. } => f.write_str("Started"),
+            Self::Already => f.write_str("Already"),
+            Self::Busy => f.write_str("Busy"),
+            Self::Refused(r) => write!(f, "Refused({r:?})"),
+            Self::NoEntropy => f.write_str("NoEntropy"),
+            Self::Stopped => f.write_str("Stopped"),
+            Self::NotActive => f.write_str("NotActive"),
+        }
+    }
+}
+
+/// The update flow as the hotspot's rules see it.
+#[cfg(feature = "handheld-hotspot")]
+fn flow_now() -> crate::pure::handheld_ota::hotspot::Flow {
+    let state = snapshot().1;
+    crate::pure::handheld_ota::hotspot::Flow {
+        window: window_net(),
+        idle: matches!(state, State::Idle),
+        session: matches!(state, State::Receiving { .. } | State::Verifying),
+    }
+}
+
+/// Turns the hotspot window on or off for `opener`, under the rules of
+/// [`crate::pure::handheld_ota::hotspot`]: the UI may switch networks and take over; the CLI
+/// opens only when nothing else runs and closes only its own hotspot while no upload runs.
+/// Opening makes a fresh WPA2 key from the key-grade random source (none, no hotspot) and a
+/// fresh code, and needs an update to be possible now. Call from the main thread.
+#[cfg(feature = "handheld-hotspot")]
+pub fn hotspot(opener: Opener<'_>, on: bool) -> HotspotStart {
+    use crate::pure::handheld_ota::hotspot::{
+        CliStart, CliStop, OpenedBy, UiHotspot, cli_start, cli_stop, ui_hotspot,
+    };
+    let flow = flow_now();
+    match (opener, on) {
+        (Opener::Cli, true) => match cli_start(&flow) {
+            CliStart::Open => open_hotspot(OpenedBy::Cli),
+            CliStart::Already => HotspotStart::Already,
+            CliStart::Busy => HotspotStart::Busy,
+        },
+        (Opener::Cli, false) => match cli_stop(&flow) {
+            CliStop::Close => {
+                close_window(CloseWhy::Cli);
+                HotspotStart::Stopped
+            }
+            CliStop::NotActive => HotspotStart::NotActive,
+        },
+        (Opener::Ui(_), on) => match ui_hotspot(on, &flow) {
+            UiHotspot::Open => open_hotspot(OpenedBy::Ui),
+            UiHotspot::Close => {
+                close_window(CloseWhy::User);
+                HotspotStart::Stopped
+            }
+            UiHotspot::Unchanged if on => HotspotStart::Already,
+            UiHotspot::Unchanged => HotspotStart::NotActive,
+            UiHotspot::Busy => HotspotStart::Busy,
+        },
+    }
+}
+
+/// Opens a hotspot window for `by`: checks an update is possible, makes the key, sets it, then
+/// opens the window (which asks for the hotspot).
+#[cfg(feature = "handheld-hotspot")]
+fn open_hotspot(by: crate::pure::handheld_ota::hotspot::OpenedBy) -> HotspotStart {
+    if let Err(r) = possible() {
+        info!("ota: hotspot refused: {r:?}");
+        return HotspotStart::Refused(r);
+    }
+    let Some(key) = new_hotspot_key() else {
+        log::error!("ota: no hotspot key (entropy source refused)");
+        return HotspotStart::NoEntropy;
+    };
+    wifi::set_hotspot_key(Some(&key));
+    open_window(WindowNet::Hotspot(by));
+    HotspotStart::Started { key }
+}
+
+/// A fresh WPA2 key from 12 bytes of the key-grade random source, which are wiped; `None` if
+/// the source refuses.
+#[cfg(feature = "handheld-hotspot")]
+fn new_hotspot_key() -> Option<Zeroizing<[u8; crate::net::softap::KEY_LEN]>> {
+    use meshcore::rng::Rng as _;
+    let mut rng = crate::RNG.confirm().ok()?;
+    let mut bytes = Zeroizing::new([0u8; 12]);
+    rng.fill_bytes(&mut *bytes);
+    Some(crate::net::softap::hotspot_key(&bytes))
 }
 
 // --- The settings ------------------------------------------------------------------------------

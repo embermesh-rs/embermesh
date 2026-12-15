@@ -135,6 +135,7 @@ cargo clippy --locked --release --bins --features ota-ap,rs232-bridge -- -D warn
 cargo clippy --locked --release --bins --features espnow-bridge -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features tdeck-ui -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-ota -- -D warnings
+cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-hotspot -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features ota-bench -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_ui_stress --features ui-stress -- -D warnings
 cargo build --locked --release
