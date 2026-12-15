@@ -226,13 +226,15 @@ jobs:
         with:
           path: embermesh
           persist-credentials: false
+      # The tests link embermesh (battery curve, OTA package checks), which needs ember-meshcore.
+      - uses: ./embermesh/.github/actions/ember-meshcore
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: cargo-${{ runner.os }}-fw-esp-host-${{ hashFiles('embermesh/fw-esp/host-tests/Cargo.lock') }}
+          key: cargo-${{ runner.os }}-fw-esp-host-${{ hashFiles('embermesh/fw-esp/host-tests/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-fw-esp-host-
       # From the repository root, not fw-esp: fw-esp/.cargo/config.toml sets the Xtensa target and
       # build-std, so a host cargo test inside fw-esp fails. These tests run on the stable
