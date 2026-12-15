@@ -370,9 +370,9 @@ the web upload page on your WiFi, a download from an update URL, or Bluetooth. T
 installed only after you decide on the device. See the T-Deck part of
 [differences.md](differences.md#t-deck-on-device-ui).
 
-A T-Deck built with the live hotspot (feature `handheld-hotspot`, not in the default image) can
-also open the upload page on a WPA2 hotspot of its own, from the app's Hotspot row or with
-`start ota` from the phone app's command line. The `start ota` reply carries the hotspot's
+The T-Deck image has the live hotspot (feature `handheld-hotspot`): it can also open the upload page on a WPA2 hotspot of its own, from the app's Hotspot row or with
+`start ota` from the phone app's command line or the USB console (never from a mesh contact,
+even one allowed to run remote commands). The `start ota` reply carries the hotspot's
 one-session key: the phone app may keep it in its command history, so treat that history like
 the key. The key is useless once the window closes (`stop ota`, on the device, or after its time
 limits): the next hotspot has a new one. The window's code is shown on the device's screen

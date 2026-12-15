@@ -50,6 +50,10 @@ struct Mock {
     adc: f32,
     adc_ok: bool,
     ota: Option<OtaStart>,
+    /// `ota_start` and `ota_stop` calls.
+    ota_calls: u32,
+    /// The reply was marked secret (`note_secret_reply`).
+    secret: bool,
     calls: Vec<Str>,
     side_ok: bool,
     offgrid: bool,
@@ -113,6 +117,8 @@ impl Mock {
             adc: 0.0,
             adc_ok: false,
             ota: None,
+            ota_calls: 0,
+            secret: false,
             calls: Vec::new(),
             side_ok: false,
             offgrid: false,
@@ -358,7 +364,11 @@ impl CliHost for Mock {
         self.gpio_writes.push(v);
     }
     fn ota_start(&mut self) -> OtaStart {
+        self.ota_calls += 1;
         self.ota.unwrap_or(OtaStart::Unavailable)
+    }
+    fn note_secret_reply(&mut self) {
+        self.secret = true;
     }
     fn buzzer_has_vibrate(&self) -> bool {
         self.vibrate
@@ -404,6 +414,7 @@ impl CliHost for Mock {
         self.freq_text.is_some_and(|t| out.write_str(t).is_ok())
     }
     fn ota_stop(&mut self) -> OtaStop {
+        self.ota_calls += 1;
         self.ota_stop
     }
     fn pm_console_window_remaining_s(&self) -> u32 {
@@ -3318,6 +3329,9 @@ fn ota_replies_are_under_160_bytes_untruncated() {
     }
 }
 
+// The handheld rule (`handheld-cli`, a companion-only image) refuses remote `start ota` in every
+// role; `the_handheld_refuses_remote_update_commands_in_every_role` covers that build.
+#[cfg(not(feature = "handheld-cli"))]
 #[test]
 fn ota_replies_survive_the_remote_path_with_a_request_tag() {
     use core::fmt::Write as _;
@@ -3383,6 +3397,10 @@ fn uplink_station_outcomes_never_reboot() {
             (OtaStart::WifiAlready, "OTA already active"),
         ] {
             for ts in [0, 1_715_770_400] {
+                // The handheld rule refuses the remote form (its own test covers that).
+                if cfg!(feature = "handheld-cli") && ts != 0 {
+                    continue;
+                }
                 let mut m = mk();
                 m.caps.dfu = DfuSupport::Esp32S3;
                 m.ota = Some(ota);
@@ -3862,4 +3880,97 @@ fn remote_companion_reaches_only_the_upstream_buzzer_and_adc_forms() {
         eq_remote(&mut m, c, "Unknown command");
         assert_eq!(m.prefs.adc_multiplier, 2.5, "{c}");
     }
+}
+
+/// The handheld's hotspot `start ota` reply, with its one-session key.
+fn hotspot_started() -> OtaStart {
+    OtaStart::WifiStarted {
+        addr: [192, 168, 100, 1],
+        reboot: false,
+        wpa2_key: Some(OtaApKey(*b"ABCDEFGHJKMNPQRS")),
+        unsigned: false,
+    }
+}
+
+/// A mesh contact (even one with remote-CLI permission) never reaches the board's `start ota` or
+/// `stop ota` on a companion: it is outside upstream's remote companion set, so no hotspot opens
+/// and no key goes out on the air.
+#[test]
+fn a_remote_contact_never_starts_or_stops_ota_on_a_companion() {
+    for cmd in ["start ota", "ab|start ota", "stop ota", "ab|stop ota"] {
+        let mut m = Mock::companion();
+        m.caps.dfu = DfuSupport::Esp32S3;
+        m.ota = Some(hotspot_started());
+        m.ota_stop = OtaStop::WifiStopped { reboot: false };
+        let r = remote(&mut m, cmd);
+        assert!(r.ends_with("Unknown command"), "`{cmd}`: {r}");
+        assert!(
+            !r.contains("Started") && !r.contains("ABCDEF"),
+            "`{cmd}`: {r}"
+        );
+        assert_eq!(m.ota_calls, 0, "`{cmd}`");
+    }
+}
+
+/// The handheld build refuses remote `start ota` and `stop ota` itself too (not only through the
+/// companion's remote set), in every role, and the board is never asked.
+#[cfg(feature = "handheld-cli")]
+#[test]
+fn the_handheld_refuses_remote_update_commands_in_every_role() {
+    for mk in [Mock::companion as fn() -> Mock, Mock::repeater, Mock::room] {
+        for cmd in ["start ota", "stop ota"] {
+            let mut m = mk();
+            m.caps.dfu = DfuSupport::Esp32S3;
+            m.ota = Some(hotspot_started());
+            m.ota_stop = OtaStop::WifiStopped { reboot: false };
+            let r = remote(&mut m, cmd);
+            assert!(
+                !r.contains("Started") && !r.contains("ABCDEF"),
+                "`{cmd}`: {r}"
+            );
+            assert!(!r.contains("OTA stopped"), "`{cmd}`: {r}");
+            assert_eq!(m.ota_calls, 0, "`{cmd}`");
+        }
+    }
+}
+
+/// The handheld: a local `start ota` still works, and its reply with the key is marked secret;
+/// replies without a key are not.
+#[cfg(feature = "handheld-cli")]
+#[test]
+fn the_handheld_marks_the_key_reply_secret() {
+    let mut m = Mock::companion();
+    m.caps.dfu = DfuSupport::Esp32S3;
+    m.ota = Some(hotspot_started());
+    let (r, fx) = run(&mut m, "start ota", 0);
+    assert_eq!(
+        r,
+        "Started: http://192.168.100.1/update (WPA2 key ABCDEFGHJKMNPQRS)"
+    );
+    assert_eq!(fx.reboot, None);
+    assert!(m.secret);
+    assert_eq!(m.ota_calls, 1);
+    for ota in [OtaStart::WifiAlready, OtaStart::WifiError(-5)] {
+        let mut m = Mock::companion();
+        m.caps.dfu = DfuSupport::Esp32S3;
+        m.ota = Some(ota);
+        let _ = run(&mut m, "start ota", 0);
+        assert!(!m.secret, "{ota:?}");
+    }
+    let mut m = Mock::companion();
+    m.ota_stop = OtaStop::WifiStopped { reboot: false };
+    eq(&mut m, "stop ota", "OTA stopped");
+    assert!(!m.secret);
+}
+
+/// Without the handheld's rule the reply routing is unchanged (no image that never returns a key
+/// is affected, and the hotspot nodes keep theirs).
+#[cfg(not(feature = "handheld-cli"))]
+#[test]
+fn without_the_handheld_rule_the_key_reply_is_not_marked() {
+    let mut m = Mock::companion();
+    m.caps.dfu = DfuSupport::Esp32S3;
+    m.ota = Some(hotspot_started());
+    let _ = run(&mut m, "start ota", 0);
+    assert!(!m.secret);
 }

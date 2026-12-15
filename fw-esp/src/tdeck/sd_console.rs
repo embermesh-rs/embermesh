@@ -18,7 +18,7 @@
 //!
 //! | line | does |
 //! |---|---|
-//! | `wifi sta` / `wifi hotspot` / `wifi off` | `want(Station)`, `want(Hotspot)`, `want(Off)` |
+//! | `wifi sta` / `wifi hotspot` / `wifi off` | `want(Station)`, `want(Hotspot)`, `want(Off)` (off also wipes a hotspot key) |
 //! | `wifi hold` / `wifi release` | takes a `Hold::Fetch` / drops the newest hold |
 //! | `wifi status` | the WiFi state (the address, never a key), the holds and the internal heap |
 //! | `wifi mem` / `wifi mem reset` | internal heap free and lowest (`verbose-logs`), main stack |
@@ -267,6 +267,13 @@ impl SdConsole {
         match cmd {
             b"sta" => wifi::want(WifiWant::Station),
             b"hotspot" => wifi::want(WifiWant::Hotspot),
+            // Off also wipes a live hotspot's key, as every hotspot close does.
+            #[cfg(feature = "handheld-hotspot")]
+            b"off" => {
+                wifi::want(WifiWant::Off);
+                wifi::stop_hotspot();
+            }
+            #[cfg(not(feature = "handheld-hotspot"))]
             b"off" => wifi::want(WifiWant::Off),
             b"hold" => {
                 if self.holds.push(wifi::hold(Hold::Fetch)).is_err() {

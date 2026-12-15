@@ -411,7 +411,8 @@ tdeck-ui = [
 # and no hardware accelerator hooks. `heapless/zeroize` wipes the hotspot key the manager
 # reports. The Bluetooth upload (`handheld::ble_ota`): em-app's update service after NUS
 # (`em-app/ble-ota`) and the handheld's PIN rule (`embermesh/handheld-pin`: the app never sets
-# or reads the PIN, which the update trusts).
+# or reads the PIN, which the update trusts). `embermesh/handheld-cli`: `start ota` and `stop ota`
+# are local only, and a reply with the hotspot's key goes to trusted links only.
 handheld-ota = [
     "tdeck-ui",
     "ota",
@@ -421,6 +422,7 @@ handheld-ota = [
     "trouble-host/l2cap-rx-queue-size-64",
     "trouble-host/default-packet-pool-size-64",
     "embermesh/handheld-pin",
+    "embermesh/handheld-cli",
     "esp-radio/coex",
     "dep:esp-radio-rtos-driver",
     "embassy-net/dhcpv4",

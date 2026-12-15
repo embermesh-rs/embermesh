@@ -45,6 +45,11 @@ ui-tap = ["dep:hkdf"]
 # shows it. Its Bluetooth update trusts bonds made under a PIN of the user's, which a peer must not
 # be able to set. Only the T-Deck image enables it (through fw-esp's `handheld-ota`).
 handheld-pin = []
+# The handheld's update commands: `start ota` and `stop ota` are local only (a mesh contact, even
+# one with remote-CLI permission, never opens its hotspot or learns its key), and a `start ota`
+# reply that carries the hotspot's WPA2 key is routed as a secret (trusted links only). Only the
+# T-Deck image enables it (through fw-esp's `handheld-ota`).
+handheld-cli = []
 
 [dev-dependencies]
 # The unit tests always build `ui_tap`, which needs hkdf without the feature.

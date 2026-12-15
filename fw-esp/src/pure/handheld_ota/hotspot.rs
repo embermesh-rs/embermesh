@@ -90,8 +90,11 @@ pub enum UiHotspot {
     /// Close the hotspot window (an upload running stops at its next write, as when the user
     /// closes the web window).
     Close,
-    /// Nothing to do: the hotspot is already on (asked on), or no hotspot window is open (asked
-    /// off).
+    /// The CLI's hotspot is on (asked on): the UI takes it over, with the same key and code, so
+    /// `stop ota` no longer closes it.
+    TakeOver,
+    /// Nothing to do: the UI's hotspot is already on (asked on), or no hotspot window is open
+    /// (asked off).
     Unchanged,
     /// Not while the update flow is busy (it holds the network or the slot).
     Busy,
@@ -102,6 +105,9 @@ pub enum UiHotspot {
 pub const fn ui_hotspot(on: bool, f: &Flow) -> UiHotspot {
     let hotspot = matches!(f.window, Some(WindowNet::Hotspot(_)));
     match (on, hotspot) {
+        (true, true) if matches!(f.window, Some(WindowNet::Hotspot(OpenedBy::Cli))) => {
+            UiHotspot::TakeOver
+        }
         (true, true) | (false, false) => UiHotspot::Unchanged,
         (false, true) => UiHotspot::Close,
         (true, false) if f.idle && !f.session => UiHotspot::Open,
@@ -233,11 +239,20 @@ mod tests {
         assert_eq!(ui_hotspot(true, &flow(STA, true, false)), UiHotspot::Open);
         assert_eq!(ui_hotspot(true, &flow(STA, false, true)), UiHotspot::Busy);
         assert_eq!(ui_hotspot(true, &flow(None, false, false)), UiHotspot::Busy);
+        assert_eq!(
+            ui_hotspot(true, &flow(UI, true, false)),
+            UiHotspot::Unchanged
+        );
+        assert_eq!(
+            ui_hotspot(true, &flow(CLI, true, false)),
+            UiHotspot::TakeOver
+        );
+        // Also during an upload: only the owner changes.
+        assert_eq!(
+            ui_hotspot(true, &flow(CLI, false, true)),
+            UiHotspot::TakeOver
+        );
         for w in [UI, CLI] {
-            assert_eq!(
-                ui_hotspot(true, &flow(w, true, false)),
-                UiHotspot::Unchanged
-            );
             // The user may stop it even during an upload, as with the web window.
             assert_eq!(ui_hotspot(false, &flow(w, false, true)), UiHotspot::Close);
             assert_eq!(ui_hotspot(false, &flow(w, true, false)), UiHotspot::Close);
@@ -250,6 +265,23 @@ mod tests {
             ui_hotspot(false, &flow(None, true, false)),
             UiHotspot::Unchanged
         );
+    }
+
+    #[test]
+    fn after_the_ui_takes_over_the_cli_cannot_stop_or_reopen_it() {
+        for (idle, session) in [(true, false), (false, true), (false, false)] {
+            let mut f = flow(CLI, idle, session);
+            if idle && !session {
+                assert_eq!(cli_stop(&f), CliStop::Close);
+            }
+            assert_eq!(ui_hotspot(true, &f), UiHotspot::TakeOver);
+            // What the takeover does: the owner becomes the UI.
+            f.window = UI;
+            assert_eq!(cli_stop(&f), CliStop::NotActive);
+            assert_eq!(cli_start(&f), CliStart::Busy);
+            assert_eq!(ui_hotspot(true, &f), UiHotspot::Unchanged);
+            assert_eq!(ui_hotspot(false, &f), UiHotspot::Close);
+        }
     }
 
     #[test]

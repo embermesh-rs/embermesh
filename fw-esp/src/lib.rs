@@ -88,8 +88,10 @@ pub mod tdeck;
 compile_error!(
     "feature `tdeck-ui` does not go with `ota-ap`, `wifi`, `companion-wifi`, `coex-spike` or a bridge"
 );
-// The live hotspot's CLI rules trust every link `start ota` can come from: never with the
-// companion's TCP link, the one untrusted link (`tdeck-ui` excludes it as well).
+// `start ota` opens the live hotspot and replies with its key, so it must come only from a local
+// link: the USB console or the app over Bluetooth. A mesh contact is refused by the CLI itself
+// (`embermesh/handheld-cli`); the companion's TCP link has no authentication, so it is left out
+// altogether (`tdeck-ui` excludes it as well).
 #[cfg(all(feature = "handheld-hotspot", feature = "companion-wifi"))]
 compile_error!("feature `handheld-hotspot` does not go with `companion-wifi`");
 // coex-spike: the MbedTLS profile is chosen by exactly one feature (see Cargo.toml).

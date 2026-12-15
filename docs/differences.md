@@ -481,8 +481,8 @@ from it:
   certificate is not checked: a signed image is protected by its signature, an unsigned one is
   installed only when the saved expected SHA-256 matches, and the decision sheet says the
   server was not verified. The URL is never logged.
-- **Live hotspot (feature `handheld-hotspot`, off in the image `cargo xtask build` makes).** A
-  T-Deck built with it can run the web upload window on a WiFi network of its own instead of the
+- **Live hotspot (feature `handheld-hotspot`, on in the T-Deck image `cargo xtask build` makes).**
+  A T-Deck built with it can run the web upload window on a WiFi network of its own instead of the
   saved one: SSID `EmberMesh-OTA`, address `192.168.100.1`, always WPA2 with a fresh 16-character
   key from the hardware random source (it never runs open, and without a key it does not
   start), without a reboot and next to Bluetooth. The update app's Hotspot row turns it on and
@@ -493,7 +493,13 @@ from it:
   anything else is open or running (a window the user opened, an upload, a staged image, a
   download): the CLI never takes over or switches a window the user opened. `stop ota` answers
   `OTA stopped` for the hotspot `start ota` opened, and `OTA not active` otherwise, also while
-  an upload runs (it never cuts one short). Without the feature the replies above stay. Every
+  an upload runs (it never cuts one short). Turning the Hotspot row on while the hotspot
+  `start ota` opened is up hands it to the device (same key, same code): `stop ota` then answers
+  `OTA not active`. Without the feature the replies above stay.
+  `start ota` and `stop ota` are local only on the T-Deck (the USB console and the app's CLI
+  command): a contact with remote-CLI permission gets `Unknown command`, as for the other
+  commands outside upstream's remote companion set, and the reply that carries the key is sent
+  to the asking link only when that link is trusted, as `get prv.key` is. Every
   close of a hotspot window (on the device, by `stop ota`, after 10 minutes without upload
   progress, 20 minutes in all, or too many wrong codes) stops the hotspot and wipes its key.
   Check for update is refused while the hotspot is on: the download needs the saved network.

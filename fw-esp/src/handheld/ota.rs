@@ -968,6 +968,11 @@ pub fn hotspot(opener: Opener<'_>, on: bool) -> HotspotStart {
                 close_window(CloseWhy::User);
                 HotspotStart::Stopped
             }
+            UiHotspot::TakeOver => {
+                // Same key and code: only the owner changes, so `stop ota` leaves it alone.
+                WEB.lock(|w| w.borrow_mut().net = Some(WindowNet::Hotspot(OpenedBy::Ui)));
+                HotspotStart::Already
+            }
             UiHotspot::Unchanged if on => HotspotStart::Already,
             UiHotspot::Unchanged => HotspotStart::NotActive,
             UiHotspot::Busy => HotspotStart::Busy,

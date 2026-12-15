@@ -126,6 +126,17 @@ const OTA_AP_NAMES: [&str; 2] = ["open", "password"];
 
 /// Sets the reply of `start ota` / `stop ota` and schedules its reboot.
 fn ota_reply(cx: &mut Cx<'_>, r: OtaReply) {
+    // The handheld: a reply with the hotspot's key goes to trusted links only.
+    #[cfg(feature = "handheld-cli")]
+    if matches!(
+        r,
+        OtaReply::Start(super::host::OtaStart::WifiStarted {
+            wpa2_key: Some(_),
+            ..
+        })
+    ) {
+        cx.host.note_secret_reply();
+    }
     reply!(cx, "{r}");
     if let Some(k) = r.reboot() {
         cx.fx.reboot = Some(k);
@@ -211,6 +222,12 @@ pub(crate) fn handle_command(cx: &mut Cx<'_>, command: &[u8]) {
         return;
     }
     let ts = cx.sender_ts;
+    // The handheld: the update commands are local only. A mesh contact gets no reply here (the
+    // companion then answers `Unknown command`, as for any command it does not take remotely).
+    #[cfg(feature = "handheld-cli")]
+    if ts != 0 && (command.starts_with(b"start ota") || command.starts_with(b"stop ota")) {
+        return;
+    }
     if command == b"start dfu" {
         match cx.host.caps().dfu {
             DfuSupport::Esp32S3 => {

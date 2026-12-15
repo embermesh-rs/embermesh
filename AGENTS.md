@@ -36,8 +36,9 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   (`techo`), `xiao-nrf54l15` (`xiao54`), `ablabs-xiao-nrf54l15-lr2021` (`xiao54lr`),
   `xiao-esp32s3` (`xiaos3`), `rak3112`, `rak4631` (no alias: `rak` is the RAK3401), `heltec-t096`
   (`t096`; nRF52840 with a KCT8103L PA, all five roles, the T1's features; released), `lilygo-tdeck`
-  (`tdeck`; companion only, with the on-device UI, features `tdeck-ui` and `handheld-ota` (the
-  on-demand WiFi and the update controller with its web upload; no `start ota`); development and test only,
+  (`tdeck`; companion only, with the on-device UI, features `tdeck-ui` and `handheld-hotspot` (the
+  on-demand WiFi and the update controller with its web upload, and the live WPA2 hotspot that a
+  local `start ota` or the device opens; a mesh contact never reaches `start ota`); development and test only,
   `release.yml` refuses `lilygo_tdeck_*` files). The RAK3112 (the
   module on the RAK3312 core), the RAK4631 (WisBlock core, nRF52840; all five roles with feature
   `env-sensors`, untested on hardware) and the AB Labs XIAO LR2021 carrier (`xiao54lr`: a XIAO nRF54L15
@@ -88,7 +89,7 @@ cargo test --locked --workspace
 cargo test --locked --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu
 cargo test --locked --manifest-path fw-nrf/tools/p256-vectors/Cargo.toml --target x86_64-unknown-linux-gnu
 cargo test --locked --manifest-path fw-esp/host-tests/Cargo.toml
-cargo test --locked -p embermesh --features handheld-pin
+cargo test --locked -p embermesh --features handheld-pin,handheld-cli
 cargo test --locked -p em-app --features ble,ble-ota
 python3 -I fw-nrf/tools/tests/test_tools.py
 cargo build --locked -p em-flashrules --target wasm32-unknown-unknown

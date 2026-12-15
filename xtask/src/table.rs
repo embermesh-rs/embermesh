@@ -386,9 +386,10 @@ pub enum Feature {
     /// which includes `tdeck-ui`, `dev-stats` and `verbose-logs`). Only the debug-only
     /// `lilygo_tdeck_ui_stress` row has it: never shipped, released or signed.
     UiStress,
-    /// The handheld's on-demand WiFi next to BLE and its update controller (`fw-esp`
-    /// `handheld-ota`, which includes `tdeck-ui` and the upload page's `ota`, but not the OTA
-    /// hotspot `ota-ap`; the T-Deck companion only).
+    /// The handheld's on-demand WiFi next to BLE, its update controller and its live WPA2 update
+    /// hotspot (`fw-esp` `handheld-hotspot`, which includes `handheld-ota`, `tdeck-ui` and the
+    /// upload page's `ota`, but not the rebooting OTA hotspot `ota-ap`; the T-Deck companion
+    /// only).
     HandheldOta,
 }
 
@@ -411,7 +412,7 @@ impl Feature {
             Feature::CompanionWifi => "companion-wifi",
             Feature::TdeckUi => "tdeck-ui",
             Feature::UiStress => "ui-stress",
-            Feature::HandheldOta => "handheld-ota",
+            Feature::HandheldOta => "handheld-hotspot",
         }
     }
 }
@@ -1966,7 +1967,7 @@ mod tests {
         );
         assert_eq!(Feature::Wifi.name(), "wifi");
         assert_eq!(Feature::CompanionWifi.name(), "companion-wifi");
-        assert_eq!(Feature::HandheldOta.name(), "handheld-ota");
+        assert_eq!(Feature::HandheldOta.name(), "handheld-hotspot");
         assert_eq!(Role::parse("nope"), None);
     }
 
