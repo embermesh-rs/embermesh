@@ -1919,3 +1919,30 @@ fn other_conversations_traffic_keeps_the_scrolled_back_history() {
     assert!(l2 <= crate::screens::chat::MAX_LOADED);
     assert!(s2 > 200, "the reader stays scrolled back: {s2}");
 }
+
+// ---- Esc -----------------------------------------------------------------------------------------
+
+/// Esc goes back like Backspace on every section, Radio included: one step out of a page or the
+/// packet log, then Home. Home itself stays put.
+#[test]
+fn esc_goes_back_on_every_section() {
+    const ESC: u8 = 0x1B;
+    for s in Section::ALL {
+        let mut n = FakeNode::sample();
+        let mut ui = booted(&mut n);
+        ui.open_section(s);
+        key(&mut ui, &mut n, ESC, 5000);
+        assert_eq!(ui.screen(), Screen::Home, "{s:?}");
+    }
+    let mut n = FakeNode::sample();
+    let mut ui = booted(&mut n);
+    key(&mut ui, &mut n, ESC, 5000);
+    assert_eq!(ui.screen(), Screen::Home);
+    // The packet log first, then the section.
+    ui.open_section(Section::Radio);
+    ui.radio_activate(1);
+    key(&mut ui, &mut n, ESC, 5100);
+    assert_eq!(ui.screen(), Screen::Section(Section::Radio));
+    key(&mut ui, &mut n, ESC, 5200);
+    assert_eq!(ui.screen(), Screen::Home);
+}

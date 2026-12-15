@@ -782,6 +782,8 @@ pub async fn board_task(mut dog: Option<Dog>) -> ! {
         Timer::after(FEED_PERIOD).await;
         if health.observe(Instant::now().as_millis(), wdt::heartbeat()) {
             boot::mark_healthy();
+            #[cfg(feature = "handheld-ota")]
+            handheld::ble_ota::running_confirmed();
             info!("boot: healthy, unclean-boot count cleared");
         }
         if let Some(d) = dog.as_mut() {

@@ -42,10 +42,10 @@ use log::{info, warn};
 use crate::chip::ota as chip_ota;
 use crate::handheld::ota::{self, Upload};
 use crate::pure::handheld_ota::ble::{
-    DataOutcome, InfoFacts, Job, JobKind, KEY_TAG_LEN, MAX_TRUST, Notice, PeerKey, Port, RING_LEN,
-    Refusal, StateView, TRUST_FILE_MAX, TRUST_PATH, TrustEntry, TrustList, WINDOW, decode_trust,
-    info_flags, max_chunk, newer_code, reason_code, source_code, state_code, trust_code,
-    worth_notifying,
+    DATA_SLOTS, DataOutcome, InfoFacts, Job, JobKind, KEY_TAG_LEN, MAX_TRUST, Notice, PeerKey,
+    Port, RING_LEN, Refusal, StateView, TRUST_FILE_MAX, TRUST_PATH, TrustEntry, TrustList, WINDOW,
+    decode_trust, info_flags, max_chunk, newer_code, reason_code, source_code, state_code,
+    trust_code, window, worth_notifying,
 };
 use crate::pure::handheld_ota::ble_writer::{Hw, Writer};
 use crate::pure::handheld_ota::controller::{BleFacts, PackageInfo, Source, State};
@@ -58,6 +58,12 @@ const _: () = assert!(MAX_TRUST == em_app::ble::MAX_BONDS);
 const _: () = assert!(KEY_TAG_LEN == em_app::ble::KEY_TAG_LEN);
 const _: () = assert!(RING_LEN as u32 == proto::WINDOW && WINDOW == proto::WINDOW);
 const _: () = assert!(TRUST_FILE_MAX <= em_app::mesh_task::PLATFORM_FILE_MAX);
+// A full credit window of chunks waits in the stack's queue for the link (and holds as many
+// packets of the pool) while the executor is held up: both have room for it and for the other
+// traffic beside it (the 16 packets the stack ran with before, for the other link and the
+// notifications), so no image write is ever dropped for want of room.
+const _: () = assert!(trouble_host::config::L2CAP_RX_QUEUE_SIZE >= DATA_SLOTS as usize + 16);
+const _: () = assert!(trouble_host::config::DEFAULT_PACKET_POOL_SIZE >= DATA_SLOTS as usize + 16);
 
 /// Bytes the writer takes out of the ring per flash write call.
 const CHUNK: usize = 1024;
@@ -356,7 +362,7 @@ impl BleOtaPort for BlePort {
             flags2,
             att_mtu: link.att_mtu,
             max_chunk: max_chunk(link.att_mtu),
-            window: WINDOW,
+            window: window(max_chunk(link.att_mtu)),
             slot_max: crate::chip::flash::ota_slots().map_or(0, |s| s.inactive.len),
             unconfirmed_s,
             board: text16(board),
@@ -441,7 +447,8 @@ impl BleOtaPort for BlePort {
                         reason: 0,
                         trust: trust_code(info.trust),
                         newer: newer_code(info.newer),
-                        version: text16(&info.version),
+                        // Bare, as INFO's (the header's text is `v1.19.0.2`).
+                        version: text16(proto::bare_version(&info.version)),
                     },
                     Err(r) => Check {
                         reason: reason_code(r),
@@ -604,6 +611,12 @@ pub fn trust_file_written(ok: bool) {
 }
 
 // --- The writer task ----------------------------------------------------------------------------
+
+/// The running image was just confirmed: INFO's `unconfirmed` flag and its countdown go now,
+/// not at the next idle refresh (which never comes while a session runs).
+pub fn running_confirmed() {
+    refresh_possible();
+}
 
 /// Reads again whether an update could be taken (`otadata`).
 fn refresh_possible() {

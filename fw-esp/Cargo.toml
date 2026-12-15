@@ -416,6 +416,10 @@ handheld-ota = [
     "tdeck-ui",
     "ota",
     "em-app/ble-ota",
+    # Room in the Bluetooth stack for a whole credit window of image writes (see
+    # `handheld::ble_ota`): without it, writes are dropped whenever the executor is held up.
+    "trouble-host/l2cap-rx-queue-size-64",
+    "trouble-host/default-packet-pool-size-64",
     "embermesh/handheld-pin",
     "esp-radio/coex",
     "dep:esp-radio-rtos-driver",

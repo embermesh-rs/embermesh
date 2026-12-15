@@ -31,7 +31,8 @@ pub const HEADER_LEN: usize = 160;
 pub const TEXT_LEN: usize = 16;
 /// Bytes of the OTA public key.
 pub const KEY_LEN: usize = 32;
-/// The credit window: image bytes the device holds before it has written them.
+/// The largest credit window: image bytes the device holds before it has written them. A link
+/// gets less when its chunks are small (INFO's `window`).
 pub const WINDOW: u32 = 8192;
 /// Bytes of a DATA write before its payload (the offset).
 pub const DATA_HEADER_LEN: usize = 4;
@@ -337,6 +338,15 @@ pub fn parse_data(d: &[u8]) -> Option<(u32, &[u8])> {
     Some((le32(off)?, payload))
 }
 
+/// A version as the protocol carries it: bare (`1.19.0.2`), as INFO's own. A package header
+/// carries the display form (`v1.19.0.2`); its one leading `v` before a digit is dropped.
+pub fn bare_version(s: &str) -> &str {
+    match s.strip_prefix('v') {
+        Some(rest) if rest.starts_with(|c: char| c.is_ascii_digit()) => rest,
+        _ => s,
+    }
+}
+
 /// A text field: ASCII, cut to 16 bytes, NUL-padded; any other byte becomes `?`.
 pub fn text16(s: &str) -> [u8; TEXT_LEN] {
     let mut out = [0u8; TEXT_LEN];
@@ -387,7 +397,7 @@ pub struct Info {
     pub att_mtu: u16,
     /// The largest image chunk ([`max_chunk`]).
     pub max_chunk: u16,
-    /// The credit window ([`WINDOW`]).
+    /// The link's credit window: at most [`WINDOW`], less for a small ATT MTU.
     pub window: u32,
     /// The largest image the slot takes.
     pub slot_max: u32,
@@ -649,6 +659,18 @@ mod tests {
         assert_eq!(parse_data(&[1, 2, 3]), None);
         assert_eq!(parse_data(&[1, 0, 0, 0]), Some((1, &[][..])));
         assert_eq!(parse_data(&[0, 1, 0, 0, 9, 8]), Some((256, &[9u8, 8][..])));
+    }
+
+    #[test]
+    fn versions_go_bare() {
+        assert_eq!(bare_version("v1.19.0.2"), "1.19.0.2");
+        assert_eq!(bare_version("1.19.0.2"), "1.19.0.2");
+        // Only a `v` before a digit, and only one.
+        assert_eq!(bare_version("vv1.2"), "vv1.2");
+        assert_eq!(bare_version("very"), "very");
+        assert_eq!(bare_version("v"), "v");
+        assert_eq!(bare_version(""), "");
+        assert_eq!(bare_version("V1.2"), "V1.2");
     }
 
     #[test]

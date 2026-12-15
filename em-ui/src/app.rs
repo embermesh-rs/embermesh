@@ -69,6 +69,10 @@ pub const SCREEN_TIMEOUT_MS: u32 = 60_000;
 pub const SCREEN_TIMEOUT_RANGE_MS: (u32, u32) = (5_000, 300_000);
 /// How long "Saved" stays in the hint bar.
 pub const SAVED_FLASH_MS: u32 = 1_500;
+
+/// The Esc byte: an attached keyboard's back key (the T-Deck's own keyboard does not send it).
+const ESC: u8 = 0x1B;
+
 /// How long a refusal stays in the hint bar.
 pub const REFUSED_FLASH_MS: u32 = 4_000;
 /// A held stepper button starts repeating after this long.
@@ -1445,6 +1449,8 @@ impl Ui {
             self.pass_input(ev, node);
         } else if self.chat.is_some() {
             self.chat_input(ev, node);
+        } else if ev == InputEvent::Key(Key::Other(ESC)) && self.esc_goes_back() {
+            self.go_back();
         } else {
             match self.screen {
                 Screen::Home => self.home_input(ev, node),
@@ -1689,6 +1695,16 @@ impl Ui {
         match self.storage_back {
             Screen::Section(s) => s.title(),
             Screen::Home => "Home",
+        }
+    }
+
+    /// Whether Esc is the back key on this screen: on every section and page, but not on Home
+    /// (nowhere to go) nor in an open app, which reads Esc itself (the Firmware app).
+    fn esc_goes_back(&self) -> bool {
+        match self.screen {
+            Screen::Home => false,
+            Screen::Section(Section::Apps) => self.apps.open.is_none(),
+            Screen::Section(_) => true,
         }
     }
 

@@ -40,7 +40,7 @@ use embermesh::gps::nmea::Nmea;
 use esp_hal::Async;
 use esp_hal::gpio::{AnyPin, Input, InputConfig, Pull};
 use esp_hal::peripherals::UART1;
-use esp_hal::uart::{Config, RxConfig, Uart};
+use esp_hal::uart::{Config, RxConfig, RxError, Uart};
 use log::{info, warn};
 
 use crate::pure::gps_probe::{
@@ -248,16 +248,26 @@ struct Rx<'a> {
 
 impl GpsRx for Rx<'_> {
     async fn read(&mut self, buf: &mut [u8]) -> usize {
-        match self.uart.read_async(buf).await {
-            Ok(n) => {
-                #[cfg(feature = "verbose-logs")]
-                self.log.feed(&buf[..n]);
-                n
-            }
-            // A FIFO overflow or a framing error: the FIFO was reset, the line is lost.
-            Err(e) => {
-                log::debug!("gps: UART read: {e:?}");
-                0
+        loop {
+            match self.uart.read_async(buf).await {
+                Ok(n) => {
+                    #[cfg(feature = "verbose-logs")]
+                    self.log.feed(&buf[..n]);
+                    return n;
+                }
+                // The FIFO overflowed while the chip could not drain it (a flash erase stops
+                // every interrupt for longer than its 128 bytes last at 38400 baud). The driver
+                // reset it and the line is lost; read on at once: the caller's pause after an
+                // error is longer than the FIFO lasts, so it would overflow again, and again,
+                // until the module's burst of sentences ends.
+                Err(RxError::FifoOverflowed) => {
+                    log::debug!("gps: UART read: FifoOverflowed");
+                }
+                // A framing, parity or glitch error: the caller pauses before it reads again.
+                Err(e) => {
+                    log::debug!("gps: UART read: {e:?}");
+                    return 0;
+                }
             }
         }
     }

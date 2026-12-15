@@ -1,5 +1,5 @@
 {
-  "comment": "Golden vectors of the T-Deck Bluetooth update service (GATT). Generated independently of the Rust codec; the flasher page copies this file to test/bleupdate/vectors.json. Integers are decimal, bytes lowercase hex, text fields ASCII (16 bytes on the wire, NUL-padded). A refused STATE goes to the asking link only and has both mine and refused set, with the real reason; any other session or image it shows stays redacted (session, acked, total and source 0).",
+  "comment": "Golden vectors of the T-Deck Bluetooth update service (GATT). Generated independently of the Rust codec; the flasher page copies this file to test/bleupdate/vectors.json. Integers are decimal, bytes lowercase hex, text fields ASCII (16 bytes on the wire, NUL-padded). A refused STATE goes to the asking link only and has both mine and refused set, with the real reason; any other session or image it shows stays redacted (session, acked, total and source 0). INFO's window is the link's credit: min(8192, 48 x max_chunk), so 8192 from an ATT MTU of 178 up; constants.window is the largest. Versions are bare (1.19.0.2), in INFO and CHECK alike.",
   "uuids": {
     "service": "e1f40001-6d2b-4c51-8f0e-3a9b7c5d2e10",
     "info": "e1f40002-6d2b-4c51-8f0e-3a9b7c5d2e10",
@@ -147,7 +147,7 @@
         "flags2": 0,
         "att_mtu": 23,
         "max_chunk": 16,
-        "window": 8192,
+        "window": 768,
         "slot_max": 3080192,
         "unconfirmed_s": 0,
         "board": "lilygo-tdeck",
@@ -155,7 +155,7 @@
         "version": "1.19.0.9",
         "ota_pubkey": "0000000000000000000000000000000000000000000000000000000000000000"
       },
-      "hex": "01010d00170010000020000000002f00000000006c696c79676f2d746465636b00000000636f6d70616e696f6e00000000000000312e31392e302e3900000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      "hex": "01010d00170010000003000000002f00000000006c696c79676f2d746465636b00000000636f6d70616e696f6e00000000000000312e31392e302e3900000000000000000000000000000000000000000000000000000000000000000000000000000000"
     },
     {
       "name": "pin restart pending",

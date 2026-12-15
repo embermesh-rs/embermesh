@@ -80,10 +80,11 @@ pub struct StoredBond {
 
 /// The tag of `r`'s keys: SHA-256 over a domain string, the identity, whether there is an IRK,
 /// the IRK (zeros when none) and the LTK, truncated. One-way: the keys cannot be had from it.
+/// The IRK's copy is wiped when it drops, and so is the hash state (`sha2` zeroizes its own).
 #[cfg(any(feature = "ble-ota", test))]
 fn key_tag(r: &BondRecord) -> [u8; KEY_TAG_LEN] {
     let mut tag = [0u8; KEY_TAG_LEN];
-    let irk = r.irk.unwrap_or([0; 16]);
+    let irk = zeroize::Zeroizing::new(r.irk.unwrap_or([0; 16]));
     meshcore::crypto::sha256_into(
         &mut tag,
         &[
@@ -91,7 +92,7 @@ fn key_tag(r: &BondRecord) -> [u8; KEY_TAG_LEN] {
             &[r.addr_kind],
             &r.addr,
             &[u8::from(r.irk.is_some())],
-            &irk,
+            &irk[..],
             &r.ltk,
         ],
     );

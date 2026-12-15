@@ -512,6 +512,8 @@ from it:
     lock Bluetooth uploads until the user allows them again on the update screen. The lock and
     the count are kept in a retained RTC word, so a software reset or a crash does not clear
     them; a power-off does.
+  - *Logs.* The Bluetooth stack logs only its warnings and errors: its other lines name the
+    connected device by its full address.
 
 ### The microSD card
 

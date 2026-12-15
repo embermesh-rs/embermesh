@@ -11,9 +11,10 @@
 //! - At most one CHECK or BEGIN is outstanding per link ([`Refusal::NotNow`] otherwise). A CHECK
 //!   of the header bytes and length last checked is answered from that verdict, and a link gets
 //!   a new check at most every [`CHECK_EVERY_MS`] ([`Refusal::NotNow`] in between), so a peer
-//!   cannot make the writer task run the signature check again and again.
+//!   cannot make the writer task run the signature check again and again. A BEGIN checks the
+//!   signature too: it counts as a new check unless its header and length last checked good.
 //! - An image chunk must start exactly where the last one ended, fit the image and fit what is
-//!   free in the ring ([`RING_LEN`] less the bytes not yet taken out). Anything else fails the
+//!   free in the link's credit window ([`window`] less the bytes not yet taken out). Anything else fails the
 //!   session ([`Reason::Protocol`]). Chunks for no session of this link are dropped.
 //! - A session fails with [`Reason::Timeout`] after [`STALL_MS`] without a chunk while the ring
 //!   has room, or [`OVERALL_MS`] after it began without the whole image.
@@ -33,8 +34,14 @@ pub const HEADER_LEN: usize = 160;
 pub const CHECK_EVERY_MS: u64 = 1000;
 /// Bytes of the ring the image goes through (the credit window): a power of two.
 pub const RING_LEN: usize = 8192;
-/// The credit window INFO announces.
+/// The largest credit window INFO announces (see [`window`]).
 pub const WINDOW: u32 = RING_LEN as u32;
+/// Image chunks the Bluetooth stack holds for a link before the upload takes them. The client
+/// writes without response, as fast as the link carries them; when the executor is held up (a
+/// flash operation, a frame), the chunks wait in the stack's queue, and one that finds it full is
+/// lost. The firmware sizes that queue and the packet pool above this, so a client that keeps to
+/// [`window`] with chunks of [`max_chunk`] never has more in flight than fits.
+pub const DATA_SLOTS: u32 = 48;
 /// A session fails after this long without a chunk while the ring has room, ms.
 pub const STALL_MS: u64 = 30_000;
 /// A session fails when the whole image has not arrived this long after it began, ms.
@@ -58,6 +65,13 @@ pub const fn max_chunk(att_mtu: u16) -> u16 {
         CHUNK_MTU_MAX
     };
     m.saturating_sub(CHUNK_OVERHEAD)
+}
+
+/// The credit window of a link whose chunks are at most `max_chunk` bytes: [`RING_LEN`], or less
+/// when [`DATA_SLOTS`] chunks of that size are less (an ATT MTU below 178).
+pub const fn window(max_chunk: u16) -> u32 {
+    let w = DATA_SLOTS * max_chunk as u32;
+    if w < WINDOW { w } else { WINDOW }
 }
 
 /// Why a control write is refused (the ATT application error the link gets).
@@ -127,6 +141,8 @@ pub struct Session {
     pub began_ms: u64,
     /// When the last chunk arrived, ms.
     pub last_data_ms: u64,
+    /// The credit window of the owning link ([`window`]), as its last chunk found it.
+    pub window: u32,
     /// The session must end with this reason (set by a violation, the link going, a limit).
     pub abort: Option<Reason>,
 }
@@ -264,8 +280,8 @@ impl Port {
     /// # Errors
     ///
     /// [`Refusal::HeaderIncomplete`]; [`Refusal::NotNow`] while this link has a job or a
-    /// session, or for a CHECK that needs a new check within [`CHECK_EVERY_MS`] of this link's
-    /// last.
+    /// session, or for a CHECK, or a BEGIN whose header did not last check good, that needs a
+    /// new check within [`CHECK_EVERY_MS`] of this link's last.
     pub fn request(
         &mut self,
         conn: u32,
@@ -280,15 +296,24 @@ impl Port {
         if self.job_of(conn) || self.session_of(conn).is_some() {
             return Err(Refusal::NotNow);
         }
-        if kind == JobKind::Check {
-            if let Some((h, l, v)) = &self.cached
-                && *h == self.header
-                && *l == file_len
-            {
-                let v = v.clone();
+        let cached = self
+            .cached
+            .as_ref()
+            .filter(|(h, l, _)| *h == self.header && *l == file_len)
+            .map(|c| c.2.clone());
+        // A BEGIN checks the header's signature again before anything starts. One whose header
+        // last checked good (the usual CHECK then BEGIN) goes at once: from there it starts a
+        // session, whose failure counts toward the lock. Any other BEGIN is a new check, under
+        // the same limit as a CHECK.
+        let new_check = match (kind, cached) {
+            (JobKind::Check, Some(v)) => {
                 self.notify(conn, Notice::Check(v));
                 return Ok(false);
             }
+            (JobKind::Check, None) | (JobKind::Begin, None | Some(Err(_))) => true,
+            (JobKind::Begin, Some(Ok(_))) => false,
+        };
+        if new_check {
             if self
                 .last_check
                 .is_some_and(|(c, at)| c == conn && now.saturating_sub(at) < CHECK_EVERY_MS)
@@ -351,6 +376,7 @@ impl Port {
             taken: 0,
             began_ms: now,
             last_data_ms: now,
+            window: WINDOW,
             abort: None,
         });
         self.owner = job.peer.map(|p| (p, id));
@@ -375,15 +401,14 @@ impl Port {
             return DataOutcome::Dropped;
         }
         let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+        s.window = window(max_chunk);
         let fits = !payload.is_empty()
             && payload.len() <= usize::from(max_chunk)
             && offset == s.received
             && offset
                 .checked_add(len)
                 .is_some_and(|end| end <= s.image_len)
-            && s.in_ring()
-                .checked_add(len)
-                .is_some_and(|n| n as usize <= RING_LEN)
+            && s.in_ring().checked_add(len).is_some_and(|n| n <= s.window)
             && ring.len() == RING_LEN;
         if !fits {
             s.abort = Some(Reason::Protocol);
@@ -421,8 +446,7 @@ impl Port {
         let s = self.session.as_mut()?;
         if s.abort.is_none() && s.received < s.image_len {
             let overall = now.saturating_sub(s.began_ms) >= OVERALL_MS;
-            let stalled =
-                (s.in_ring() as usize) < RING_LEN && now.saturating_sub(s.last_data_ms) >= STALL_MS;
+            let stalled = s.in_ring() < s.window && now.saturating_sub(s.last_data_ms) >= STALL_MS;
             if overall || stalled {
                 s.abort = Some(Reason::Timeout);
             }
@@ -1111,9 +1135,13 @@ mod tests {
         let job = p.take_job().unwrap();
         p.check_done(&job, Err(Reason::Hash));
         assert_eq!(p.take_notice(A), Some(Notice::Check(Err(Reason::Hash))));
-        // A BEGIN is not held to the check interval.
+        // A BEGIN of a header and length not checked good is a new check: held to the interval.
         assert_eq!(
             p.request(A, Some(PEER), JobKind::Begin, 1000, 1001),
+            Err(Refusal::NotNow)
+        );
+        assert_eq!(
+            p.request(A, Some(PEER), JobKind::Begin, 1000, 2000),
             Ok(true)
         );
         let job = p.take_job().unwrap();
@@ -1122,18 +1150,18 @@ mod tests {
         // The header put again, byte for byte (a new generation): still the cached verdict.
         header(&mut p, A);
         assert_eq!(
-            p.request(A, Some(PEER), JobKind::Check, 1001, 1002),
+            p.request(A, Some(PEER), JobKind::Check, 1001, 2001),
             Ok(false)
         );
         assert_eq!(p.take_notice(A), Some(Notice::Check(Err(Reason::Hash))));
         // Changed bytes check again (after the interval).
         p.header_put(A, 0, &[0xEE; 160]).unwrap();
         assert_eq!(
-            p.request(A, Some(PEER), JobKind::Check, 1001, 1500),
+            p.request(A, Some(PEER), JobKind::Check, 1001, 2500),
             Err(Refusal::NotNow)
         );
         assert_eq!(
-            p.request(A, Some(PEER), JobKind::Check, 1001, 2000),
+            p.request(A, Some(PEER), JobKind::Check, 1001, 3000),
             Ok(true)
         );
         // A verdict for a header the link changed meanwhile is not sent (it is kept for those
@@ -1144,15 +1172,82 @@ mod tests {
         assert_eq!(p.take_notice(A), None);
         p.header_put(B, 0, &[0xEE; 160]).unwrap();
         assert_eq!(
-            p.request(B, Some(OTHER), JobKind::Check, 1001, 2001),
+            p.request(B, Some(OTHER), JobKind::Check, 1001, 3001),
             Ok(false)
         );
         assert_eq!(p.take_notice(B), Some(Notice::Check(Ok(info()))));
         // The interval is per link.
         p.header_put(B, 0, &[0xDD; 160]).unwrap();
         assert_eq!(
-            p.request(B, Some(OTHER), JobKind::Check, 1001, 2002),
+            p.request(B, Some(OTHER), JobKind::Check, 1001, 3002),
             Ok(true)
+        );
+    }
+
+    #[test]
+    fn a_begin_runs_the_signature_check_at_most_once_a_second_unless_checked_good() {
+        // CHECK then BEGIN at once: the header checked good, so the BEGIN is not held back.
+        let mut p = Port::new();
+        header(&mut p, A);
+        assert_eq!(p.request(A, Some(PEER), JobKind::Check, 1000, 0), Ok(true));
+        let job = p.take_job().unwrap();
+        p.check_done(&job, Ok(info()));
+        p.take_notice(A);
+        assert_eq!(p.request(A, Some(PEER), JobKind::Begin, 1000, 1), Ok(true));
+        let job = p.take_job().unwrap();
+        p.begin_refused(&job, Reason::Busy);
+        p.take_notice(A);
+        // Again and again: each one that gets past the gate starts a session (counted).
+        assert_eq!(p.request(A, Some(PEER), JobKind::Begin, 1000, 2), Ok(true));
+        let job = p.take_job().unwrap();
+        p.begin_refused(&job, Reason::Busy);
+        p.take_notice(A);
+        // A header checked bad: each BEGIN is a new signature check, once a second at most.
+        let mut p = Port::new();
+        header(&mut p, A);
+        assert_eq!(p.request(A, Some(PEER), JobKind::Check, 1000, 0), Ok(true));
+        let job = p.take_job().unwrap();
+        p.check_done(&job, Err(Reason::Signature));
+        p.take_notice(A);
+        assert_eq!(
+            p.request(A, Some(PEER), JobKind::Begin, 1000, 999),
+            Err(Refusal::NotNow)
+        );
+        assert_eq!(
+            p.request(A, Some(PEER), JobKind::Begin, 1000, 1000),
+            Ok(true)
+        );
+        let job = p.take_job().unwrap();
+        p.begin_refused(&job, Reason::Signature);
+        p.take_notice(A);
+        // A header never checked: the same, BEGIN after BEGIN.
+        let mut p = Port::new();
+        header(&mut p, A);
+        assert_eq!(
+            p.request(A, Some(PEER), JobKind::Begin, 1000, 5000),
+            Ok(true)
+        );
+        let job = p.take_job().unwrap();
+        p.begin_refused(&job, Reason::Header);
+        p.take_notice(A);
+        for t in [5001, 5500, 5999] {
+            assert_eq!(
+                p.request(A, Some(PEER), JobKind::Begin, 1000, t),
+                Err(Refusal::NotNow),
+                "{t}"
+            );
+        }
+        assert_eq!(
+            p.request(A, Some(PEER), JobKind::Begin, 1000, 6000),
+            Ok(true)
+        );
+        // A CHECK right after a BEGIN of new bytes waits too.
+        let job = p.take_job().unwrap();
+        p.begin_refused(&job, Reason::Header);
+        p.take_notice(A);
+        assert_eq!(
+            p.request(A, Some(PEER), JobKind::Check, 1000, 6001),
+            Err(Refusal::NotNow)
         );
     }
 
@@ -1179,7 +1274,8 @@ mod tests {
         // The header stays for another try after a refusal.
         assert_eq!(p.filled(), HEADER_LEN);
         // A link that went during the BEGIN gets no session: the caller ends it at once.
-        p.request(A, Some(PEER), JobKind::Begin, 1000, 0).unwrap();
+        p.request(A, Some(PEER), JobKind::Begin, 1000, CHECK_EVERY_MS)
+            .unwrap();
         let job = p.take_job().unwrap();
         p.link_down(A);
         assert!(!p.begin_done(&job, 6, 1000, 0));
@@ -1204,6 +1300,59 @@ mod tests {
             DataOutcome::Accepted
         );
         assert_eq!(p.cancel(A, 3), Ok(3));
+    }
+
+    #[test]
+    fn the_window_fits_the_stack_slots() {
+        // The usual links (ATT MTU 185 and up) get the whole ring.
+        assert_eq!(window(max_chunk(247)), WINDOW);
+        assert_eq!(window(max_chunk(517)), WINDOW);
+        assert_eq!(window(max_chunk(185)), WINDOW);
+        // Smaller chunks: as many as the stack holds for the link.
+        assert_eq!(window(max_chunk(23)), 48 * 16);
+        assert_eq!(window(max_chunk(100)), 48 * 93);
+        assert_eq!(window(170), 48 * 170);
+        assert_eq!(window(171), WINDOW);
+        assert_eq!(window(0), 0);
+        assert_eq!(window(u16::MAX), WINDOW);
+        // A window never holds more chunks of the link's size than the slots.
+        for mtu in 7..=600u16 {
+            let c = max_chunk(mtu);
+            let w = window(c);
+            assert!(w <= WINDOW);
+            if c > 0 {
+                assert!(w.div_ceil(u32::from(c)) <= DATA_SLOTS, "mtu {mtu}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_mtu_link_gets_a_small_window() {
+        let (mut p, mut ring) = running();
+        let chunk = [0x5A; 16];
+        let mut off = 0u32;
+        for _ in 0..DATA_SLOTS {
+            assert_eq!(
+                p.data(A, off, &chunk, 16, &mut ring, 1100),
+                DataOutcome::Accepted
+            );
+            off += 16;
+        }
+        assert_eq!(p.session().unwrap().window, 768);
+        // Not stalled while the window is full: the client waits for credit.
+        assert_eq!(p.tick(1100 + STALL_MS), None);
+        // One past the window: a violation.
+        assert_eq!(
+            p.data(A, off, &chunk[..1], 16, &mut ring, 1100),
+            DataOutcome::Violation
+        );
+        // With room, a silent link stalls.
+        let (mut p, mut ring) = running();
+        assert_eq!(
+            p.data(A, 0, &chunk, 16, &mut ring, 1100),
+            DataOutcome::Accepted
+        );
+        assert_eq!(p.tick(1100 + STALL_MS), Some(Reason::Timeout));
     }
 
     #[test]
