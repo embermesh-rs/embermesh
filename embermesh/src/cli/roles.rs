@@ -9,8 +9,9 @@ use super::common::handle_command;
 use super::host::Role;
 use super::region;
 use super::util::{atoi, from_hex, skip_space, strtol, utf8_prefix, write_hex};
-use super::{Buf, Cx, is_blank_line, reply, say};
+use super::{Buf, Cx, REMOTE_REPLY_MAX, is_blank_line, reply, say};
 use crate::effects::SaveMask;
+use crate::ext::dead_pair::Cmd;
 use crate::ext::power_policy::{AutoShutdownError, PowerConfig, parse_auto_shutdown_mv};
 use crate::prefs::BATTERY_ALERT_BOARD_DEFAULT;
 use meshcore::txt::strncpy;
@@ -51,7 +52,9 @@ pub(crate) fn server(cx: &mut Cx<'_>, command: &[u8], role: Role) {
     let (tag, command) = take_tag(command);
     cx.set_tag(tag);
 
-    if command.starts_with(b"setperm ") {
+    if role == Role::Repeater && filter_cli(cx, command) {
+        // answered
+    } else if command.starts_with(b"setperm ") {
         setperm(cx, &command[8..]);
     } else if cx.sender_ts == 0 && command == b"get acl" {
         cx.host.console_write(b"ACL:\r\n");
@@ -99,6 +102,32 @@ pub(crate) fn server(cx: &mut Cx<'_>, command: &[u8], role: Role) {
     } else {
         handle_command(cx, command);
     }
+}
+
+/// `filter ...` (ZephCore 1.19.1 `RepeaterMesh::handleCommand`, before every other command): the
+/// dead-pair filter. The switch is a pref; the table is kept and grows whether it is on or off.
+/// The reply has the room of a remote reply less the request tag, for a local command too. False
+/// if the line is not a filter command.
+fn filter_cli(cx: &mut Cx<'_>, command: &[u8]) -> bool {
+    let enabled = cx.host.prefs().fwd_filter != 0;
+    let cap = REMOTE_REPLY_MAX + 1 - cx.base.min(REMOTE_REPLY_MAX);
+    let mut out = heapless::String::<{ REMOTE_REPLY_MAX + 1 }>::new();
+    let res = cx.host.filter_command(command, &mut out, cap, enabled);
+    match res {
+        Cmd::NotOurs => return false,
+        Cmd::On | Cmd::Off => {
+            let on = u8::from(res == Cmd::On);
+            let p = cx.host.prefs_mut();
+            if p.fwd_filter != on {
+                p.fwd_filter = on;
+                cx.fx.save |= SaveMask::PREFS;
+            }
+        }
+        Cmd::Cleared => cx.fx.save |= SaveMask::FILTER,
+        Cmd::Done => {}
+    }
+    say!(cx, out.as_str());
+    true
 }
 
 /// The sensor's `io` (MeshCore 1.19: the whole word, `io` or `io <args>`): `io` replies the

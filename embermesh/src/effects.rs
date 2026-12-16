@@ -38,6 +38,8 @@ impl SaveMask {
     /// The crypto policy table: write `/crypto_pol` (companion, experimental `crypto-v2`
     /// feature only).
     pub const CRYPTO: Self = Self(1 << 11);
+    /// The repeater's dead-pair table: write `/repeater/filter`.
+    pub const FILTER: Self = Self(1 << 12);
 
     /// Whether every bit of `other` is set.
     pub const fn contains(self, other: Self) -> bool {

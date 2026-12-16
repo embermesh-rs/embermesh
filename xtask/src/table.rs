@@ -527,8 +527,15 @@ const ESP_COMPANION_TARGET: u32 = 1237;
 /// ring and the `acl_sh` sidecar): measured 839.7 KiB (859,872 bytes on the RAK3112, from about
 /// 857,600). Raised from 841 to 843 KiB for
 /// the SX1262 0x08B5 receive fix (+0.6 KiB) measured with an OTA key built in, as CI and the
-/// release measure: the RAK3112 repeater 841.6 KiB (861,824 bytes).
-const ESP_OTA_TARGET: u32 = 843;
+/// release measure: the RAK3112 repeater 841.6 KiB (861,824 bytes). Raised from 843 to 853 KiB for
+/// ZephCore 1.19.1's dead-pair filter (the table and its rules, the `filter` commands and the
+/// streamed `/repeater/filter` write; about 9.6 KiB on the xtensa code, 2 KiB of it the write):
+/// the XIAO ESP32-S3 repeater measured 872,016 bytes against 862,576 before. Measured keyed (`EM_OTA_PUBKEY` set), as CI and the release build.
+/// ZephCore's filter is the same 2 KiB table and rules in 428 lines of C++ (`FwdFilter.cpp`); its
+/// image delta was not measured. The Rust port costs about 9 KiB of code: the list commands
+/// with their `core::fmt` use, the streamed atomic write (the largest piece, about 2 KiB on
+/// xtensa) and the load checks.
+const ESP_OTA_TARGET: u32 = 853;
 /// Warn target (KiB) of the ESP32-S3 `*-uplink` repeater and room server: 1355 to 1356 KiB with
 /// the broker uplink (feature `wifi`, which includes WiFi OTA), up from 866 to 868 KiB with WiFi
 /// OTA alone. The WiFi station with DHCP and DNS, MbedTLS, the MQTT and WebSocket clients, the
@@ -549,8 +556,11 @@ const ESP_OTA_TARGET: u32 = 843;
 /// measured 1103.4 KiB (1,129,872 bytes, from 1,119,264). Raised from 1105 to 1108 KiB because
 /// the release build, with `EM_OTA_PUBKEY` built in, is about 0.6 KiB larger than the dev build
 /// that local and CI builds measure: the repeater uplink was 1,131,296 bytes as a dev build and
-/// 1,131,936 bytes (1105.4 KiB) in the release job, which failed the gate.
-const ESP_UPLINK_TARGET: u32 = 1108;
+/// 1,131,936 bytes (1105.4 KiB) in the release job, which failed the gate. Raised from 1108 to
+/// 1118 KiB for ZephCore 1.19.1's dead-pair filter, as the plain repeater: the XIAO repeater
+/// uplink 1,142,816 bytes against 1,134,016 before. Measured keyed (`EM_OTA_PUBKEY` set); the cost is the plain
+/// repeater's, compared with ZephCore there.
+const ESP_UPLINK_TARGET: u32 = 1118;
 /// Warn target (KiB) of the ESP32-S3 sensor and KISS modem (no WiFi): 291 to 414 KiB, the OTA
 /// boot check and confirmation (linked into every image) included. Lowered from 436 to 418 KiB
 /// with opt-level "z" for most crates (the sensor was 421 KiB). The KISS modem builds with the
@@ -598,8 +608,11 @@ const BRIDGE_RELEASED: bool = true;
 /// (876,992 bytes). Raised from 858 to 861 KiB for the read-only replay marks that survive guest
 /// churn and reboots, as the plain repeater: measured 859.2 KiB (879,792 bytes). Raised from 861 to 863 KiB for
 /// the SX1262 0x08B5 receive fix (+0.6 KiB) measured with an OTA key built in, as CI and the
-/// release measure: the RAK3112 RS232 bridge 860.9 KiB (881,568 bytes).
-const ESP_BRIDGE_RS232_TARGET: u32 = 863;
+/// release measure: the RAK3112 RS232 bridge 860.9 KiB (881,568 bytes). Raised from 863 to
+/// 873 KiB for ZephCore 1.19.1's dead-pair filter, as the plain repeater: the RAK3112 bridge
+/// 891,600 bytes (870.7 KiB). Measured keyed (`EM_OTA_PUBKEY` set); the cost is the plain
+/// repeater's, compared with ZephCore there.
+const ESP_BRIDGE_RS232_TARGET: u32 = 873;
 /// Warn target (KiB) of the ESP32-S3 `repeater-bridge-espnow` images: 880 KiB. The first builds
 /// measured 860 KiB (880,832 to 881,008 bytes), 27 KiB above the plain repeater: the WiFi
 /// station start without an access point, the ESP-NOW driver and task, the bridge logic, its CLI
@@ -611,8 +624,11 @@ const ESP_BRIDGE_RS232_TARGET: u32 = 863;
 /// the read-only replay marks that survive guest churn and reboots, as the plain repeater:
 /// measured 864.3 KiB (885,088 bytes). Raised from 866 to 868 KiB for
 /// the SX1262 0x08B5 receive fix (+0.6 KiB) measured with an OTA key built in, as CI and the
-/// release measure: the RAK3112 ESP-NOW bridge 866.2 KiB (886,976 bytes).
-const ESP_BRIDGE_ESPNOW_TARGET: u32 = 868;
+/// release measure: the RAK3112 ESP-NOW bridge 866.2 KiB (886,976 bytes). Raised from 868 to
+/// 878 KiB for ZephCore 1.19.1's dead-pair filter, as the plain repeater: the RAK3112 bridge
+/// 897,072 bytes (876.0 KiB). Measured keyed (`EM_OTA_PUBKEY` set); the cost is the plain
+/// repeater's, compared with ZephCore there.
+const ESP_BRIDGE_ESPNOW_TARGET: u32 = 878;
 /// Warn target (KiB) of the T-Deck companion (feature `tdeck-ui`, no OTA hotspot, no WiFi): the
 /// first build measured 863.6 KiB (884,352 bytes): the companion without the WiFi driver blobs
 /// (about 380 KiB less than the XIAO companion), plus the PSRAM heap, the shared SPI bus, the

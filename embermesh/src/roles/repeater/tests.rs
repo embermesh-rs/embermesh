@@ -2515,6 +2515,10 @@ fn remote_log_never_dumps() {
 #[path = "tests_bridge.rs"]
 mod bridged;
 
+/// The dead-pair filter.
+#[path = "tests_filter.rs"]
+mod dead_pair;
+
 // ---------------------------------------------------------------------------------------------
 // Short (unpadded) plaintexts
 // ---------------------------------------------------------------------------------------------

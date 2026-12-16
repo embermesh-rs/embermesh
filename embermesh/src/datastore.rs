@@ -81,6 +81,8 @@ pub mod paths {
     pub const ACL_SHARED: &str = "/repeater/acl_sh";
     /// Region map.
     pub const REGIONS: &str = "/repeater/regions2";
+    /// The repeater's dead-pair table (ZephCore 1.19.1 `/lfs/repeater/filter`, version 2).
+    pub const FILTER: &str = "/repeater/filter";
     /// Marker: this volume booted without any prefs and no radio preset was set since. Next to
     /// the prefs, empty, absent on a ZephCore volume ([`crate::tx_guard`]).
     pub const COMPANION_RADIO_UNSET: &str = "/radio_unset";

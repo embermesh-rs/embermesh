@@ -16,6 +16,7 @@ use meshcore::time::{ClockError, TimeSource};
 use super::offgrid::OffgridResult;
 use super::region::RegionState;
 use crate::effects::ModemConfig;
+use crate::ext::dead_pair::Cmd;
 use crate::ext::flood_retry::FloodRetryStats;
 use crate::prefs::{BuildDefaults, NodePrefs};
 use crate::roles::repeater::flood_filter::FloodDropStats;
@@ -583,6 +584,18 @@ pub trait CliHost {
 
     /// Clears every statistics counter (`clear stats`).
     fn clear_stats(&mut self);
+
+    /// Runs a `filter ...` command on the repeater's dead-pair filter. Every other role answers
+    /// [`Cmd::NotOurs`], which keeps the filter's code out of those images.
+    fn filter_command(
+        &mut self,
+        _line: &[u8],
+        _out: &mut heapless::String<{ super::REMOTE_REPLY_MAX + 1 }>,
+        _cap: usize,
+        _enabled: bool,
+    ) -> Cmd {
+        Cmd::NotOurs
+    }
     /// `stats-core` data; `None` replies `not available`.
     fn core_stats(&mut self) -> Option<CoreStats> {
         None

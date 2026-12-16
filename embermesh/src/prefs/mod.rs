@@ -208,6 +208,9 @@ pub struct NodePrefs {
     /// `zc.twin` (ZephCore 1.18.3 `twin.guard`), default 1. Kept and saved for the round trip;
     /// the twin guard is not ported.
     pub twin_guard: u8,
+    /// `zc.fwd_filter` (ZephCore 1.19.1 `filter on|off`), default 1: the repeater refuses flood
+    /// requests of dead pairs (see [`crate::ext::dead_pair`]). Off keeps learning.
+    pub fwd_filter: u8,
     /// `comp.ble_name` (ZephCore 1.18.3 `set ble.name`), "" for the default. Kept and saved for
     /// the round trip; the Bluetooth name follows the node name here.
     pub ble_name: [u8; 32],
@@ -463,6 +466,7 @@ impl NodePrefs {
         gps_first_fix: 0,
         cad_ceiling: 0,
         twin_guard: 0,
+        fwd_filter: 0,
         ble_name: [0; 32],
         sf: 0,
         cr: 0,
@@ -569,6 +573,7 @@ impl NodePrefs {
             gps_first_fix: -1,
             cad_ceiling: CAD_CEILING_DEFAULT_S,
             twin_guard: 1,
+            fwd_filter: 1,
             ble_name: [0; 32],
             sf: DEFAULT_SPREADING_FACTOR,
             cr: DEFAULT_CODING_RATE,
@@ -836,6 +841,7 @@ impl NodePrefs {
             self.gps_first_fix = -1;
         }
         self.twin_guard = sane_bool(self.twin_guard, 1);
+        self.fwd_filter = sane_bool(self.fwd_filter, 1);
         if !(CAD_CEILING_MIN_S..=CAD_CEILING_MAX_S).contains(&self.cad_ceiling) {
             self.cad_ceiling = CAD_CEILING_DEFAULT_S;
         }

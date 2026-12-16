@@ -83,7 +83,7 @@ the BLE PIN from the app. The `wifi.*` commands exist on the XIAO ESP32-S3 compa
 | `powersaving`, `powersaving on`, `powersaving off` | `on` / `off`. On nRF boards the setting is stored and replies `on - Immediate effect`; nothing changes (they always idle in System ON). The ESP32-S3 boards behave the same: stored, no light sleep yet |
 | `get pm` | `Error: no light sleep on this build` |
 | `erase` | **Local only.** Factory reset: formats `/lfs` and erases the BLE bonds, then reboots. Replies `File system erase: OK - rebooting` **(EM: always replies OK, even if the erase fails)** |
-| `clear stats` | `(OK - stats reset)`. Also zeroes the `flood.retry.stats` and `flood.drop.stats` counters **(EM)** |
+| `clear stats` | `(OK - stats reset)`. Also zeroes the `flood.retry.stats` and `flood.drop.stats` counters **(EM)** and the `filter` counters |
 
 ## Clock
 
@@ -165,6 +165,36 @@ then, `get radio` shows the saved preset and `get radio.active` shows the one th
 | `gps advert`, `gps advert <none\|share\|prefs>` | Whether adverts carry a location |
 
 A successful `set` of any of the new commands replies `OK` and is saved.
+
+### Request filter
+
+Repeater only. Automated tools that poll or log in to a node that never answers keep flooding the
+mesh with requests. The repeater tracks flood requests (`REQ`) and logins (`ANON_REQ`) per pair of
+requester and target. When a pair has had **8 requests with no reply over at least 2 hours**, it is
+*dead*: the repeater forwards **one of its requests per hour** and refuses the rest. Any reply from
+the target to the requester (a response, a path return or a message, flooded or direct) makes the pair
+live again at once. A refused request waits at most an hour for the next forwarded one, so a target
+that comes back is found.
+
+Direct messages, channel messages, ACKs, path returns, adverts, direct-routed packets and requests
+addressed to this repeater are never refused. Requests are matched on what the packet shows: a
+request's 1-byte source and destination hashes, a login's first 4 bytes of the sender key and the
+destination hash. Same commands and replies as ZephCore 1.19.1; stock MeshCore has none.
+
+| Command | Reply or effect |
+|---|---|
+| `filter`, `filter status` | `> on, pairs 43/128, dead 7, refused req:1000 anon:234, probes 56, timed out 3`: the switch, pairs tracked, dead pairs, requests and logins refused, requests of dead pairs forwarded (probes), pairs forgotten after 7 days unheard. Counters since boot, `clear stats` or `filter clear` |
+| `filter on`, `filter off` | `OK - filter on`, `OK - filter off`. Default **on**. Off only stops the refusals: the pairs are still tracked, and switched on again the filter acts on what it has learned. Saved in `prefs.json` |
+| `filter dead` | Dead pairs, most refused first: `> b1>80 r47 5m 3e2fc4ff>af r812 2h`: the pair (requester `>` target; a login shows 4 bytes of the sender key), its refused requests and the time since it was last heard (`m`, `h`, `d`). `> (none)` with no dead pair |
+| `filter top` | Pairs by request rate, answered ones included: `> 22>67 40/h dead ec>bc 12/h 5f>80 2/h u5`. `dead`, or `u<n>`: n requests without a reply so far. The rate is an estimate that decays by half every hour; `128+/h` means at least that. `> (none)` with no pair |
+| `filter clear` | `OK`. Forgets every pair and zeroes the counters; the switch stays as it is |
+
+Any other argument replies `Err - filter [on|off|status|dead|top|clear]`. A list that does not fit
+the reply (160 characters less a request tag, for a local command too) ends in `+`. 128 pairs are
+tracked; when the table is full, a one-off pair makes room before a busy or dead one. A pair not
+heard for 7 days is forgotten. The table is kept in `/lfs/repeater/filter`, so a repeater that
+restarts keeps what it learned; time switched off does not count. On any other role `filter` is an
+unknown command. See [differences.md](differences.md#repeater-request-filter-zephcore-1191).
 
 ### Flood resend and spam rules
 
@@ -808,5 +838,6 @@ companion's [find me](#find-me) commands.
 | Repeater `loop.detect` | `moderate` |
 | `flood.retry` | 1 on a companion; 0 (off) on repeater, room server, sensor |
 | `flood.retry.wait`, `flood.advert.gap`, `flood.rate` | auto, 0 (off), 0 (off) |
+| Repeater `filter` | on |
 | `cad.auto`, `cad.offset`, `cad.busycap`, `probe.interval` | on, 0, 15, 15 |
 | `rxduty`, `meshtimesync` | 0, off |
