@@ -241,14 +241,12 @@ impl CliHost for Mock {
     fn filter_command(
         &mut self,
         line: &[u8],
-        out: &mut heapless::String<{ REMOTE_REPLY_MAX + 1 }>,
-        cap: usize,
-        enabled: bool,
-    ) -> crate::ext::dead_pair::Cmd {
-        match self.dead.as_deref_mut() {
-            Some(f) => f.command(line, out, cap, 0, enabled),
-            None => crate::ext::dead_pair::Cmd::NotOurs,
-        }
+        base: usize,
+    ) -> Option<(crate::effects::SaveMask, &str)> {
+        let cap = REMOTE_REPLY_MAX + 1 - base.min(REMOTE_REPLY_MAX);
+        self.dead
+            .as_deref_mut()?
+            .run_cli(line, cap, 0, &mut self.prefs)
     }
     fn core_stats(&mut self) -> Option<CoreStats> {
         Some(CoreStats {

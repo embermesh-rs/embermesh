@@ -885,11 +885,12 @@ mod tests {
         load_server(&mut q, &text).unwrap();
         assert_eq!(q.fwd_filter, 0);
         assert_eq!(server_text(&q), text);
-        // A ZephCore 1.19.1 file always carries it; on reads as on, junk as the default.
+        // A ZephCore 1.19.1 file always carries it; on reads as on, junk as on.
         load_server(&mut q, "{zc:{twin:1,fwd_filter:1}}").unwrap();
         assert_eq!(q.fwd_filter, 1);
         load_server(&mut q, "{zc:{fwd_filter:7}}").unwrap();
-        assert_eq!(q.fwd_filter, 1, "out of range: the default");
+        // Any non-zero value counts as on, as ZephCore's `saneBool` makes it.
+        assert_ne!(q.fwd_filter, 0, "out of range: on");
         // A file without the key leaves the default on.
         let mut r = NodePrefs::repeater(&build());
         load_server(&mut r, "{zc:{twin:0}}").unwrap();

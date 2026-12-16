@@ -14,7 +14,6 @@ use crate::cli::{
     CliCaps, CliHost, CoreStats, Neighbor, OtaStart, OtaStop, PacketStats, RadioActive, RadioStats,
     RegionState,
 };
-use crate::ext::dead_pair::Cmd;
 use crate::ext::flood_retry::FloodRetryStats;
 use crate::policy::ZcPolicy;
 use crate::prefs::NodePrefs;
@@ -201,13 +200,12 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> CliHost for Host<'_, '_, R, A, B> {
     fn filter_command(
         &mut self,
         line: &[u8],
-        out: &mut heapless::String<{ crate::cli::REMOTE_REPLY_MAX + 1 }>,
-        cap: usize,
-        enabled: bool,
-    ) -> Cmd {
+        base: usize,
+    ) -> Option<(crate::effects::SaveMask, &str)> {
+        let cap = crate::cli::REMOTE_REPLY_MAX + 1 - base.min(crate::cli::REMOTE_REPLY_MAX);
         let h = self.zc.inner_mut();
         h.dead_pair
-            .command(line, out, cap, h.dead_pair_min, enabled)
+            .run_cli(line, cap, h.dead_pair_min, &mut h.prefs)
     }
     fn flood_retry_stats(&self) -> Option<FloodRetryStats> {
         Some(self.zc.flood_retry().stats())

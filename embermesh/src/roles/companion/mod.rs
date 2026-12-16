@@ -630,7 +630,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 to_console: !gated,
                 vc: &mut self.vc,
             };
-            let cfx = cli::handle_bytes(line, sender_ts, &mut reply.0, &mut host);
+            let cfx = cli::handle_bytes_no_filter(line, sender_ts, &mut reply.0, &mut host);
             self.cli_secret = host.secret;
             (cfx, host.save)
         };
