@@ -53,6 +53,13 @@ bench = false
 required-features = ["esp32s3"]
 
 [[bin]]
+name = "rak3112_companion"
+path = "src/bin/rak3112_companion.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
 name = "rak3112_repeater"
 path = "src/bin/rak3112_repeater.rs"
 test = false
@@ -289,6 +296,16 @@ ota = ["net"]
 # companion, repeater and room-server images. The observer and the uplink images have none (their
 # upload page runs on their station), which saves about 19 KiB in each.
 ota-ap = ["ota"]
+# Automatic light sleep between events (the RAK3112 repeater, room server and sensor images; the
+# images that run the WiFi or Bluetooth radio never sleep, as esp-radio holds a wake lock for as
+# long as it runs). esp-rtos sleeps from its idle hook when no wake lock is held; `power` holds
+# one while `powersaving` is off, in the awake window after boot and each user action, while a
+# USB host is on the bus, and while the radio is busy. Gated by the stored `powersaving` setting.
+# Only the repeater, room-server and sensor roles take the sleep path (`light_sleep_role`); a
+# build with the feature in another role never sleeps. An esp-hal I2C, UART, SPI-slave or DMA
+# driver holds a `WakeLock` for its lifetime (the ADC and DMA futures only while they run), so a
+# sensor driver added later would keep the node awake.
+light-sleep = ["dep:xtensa-lx"]
 # The octal PSRAM (8 MB on both boards) as the first heap region, so the broker sessions' TLS
 # state and buffers go there; internal RAM stays for the WiFi driver. A board without PSRAM boots
 # without it (fewer broker slots, see `net::broker_limit`). Part of `wifi`: the images without the
@@ -516,6 +533,9 @@ esp-storage = { version = "=0.10.0" }
 # Feature `wifi`: creates the network's esp-rtos thread (esp-rtos 0.4 has no public thread API;
 # this is the scheduler interface esp-radio itself uses, already in the tree through it).
 esp-radio-rtos-driver = { version = "=0.4.2", optional = true }
+# Feature `light-sleep`: the CPU cycle counter (it stops while the chip sleeps), to measure the time
+# asleep for `get pm`. The version esp-hal uses, already in the tree.
+xtensa-lx = { version = "=0.13.0", optional = true }
 # Feature `net`: the TCP/IP stack (the OTA hotspot: TCP for the upload page, UDP for its own DHCP
 # server). Feature `wifi` adds the DHCP client and DNS for the observer's station (TCP, UDP for
 # SNTP); left out of the companion, repeater and room-server images they save about 14 KiB.

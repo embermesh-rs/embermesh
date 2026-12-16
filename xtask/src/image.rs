@@ -1173,7 +1173,7 @@ mod tests {
         );
         assert_eq!(
             feats(Board::Rak3112, Role::RoomServer, false, false),
-            "esp32s3,ota-ap,stack-logs,warn-logs"
+            "esp32s3,ota-ap,light-sleep,stack-logs,warn-logs"
         );
         // The uplink images are the plain ones with `wifi` (station and TLS) in place of the
         // hotspot: they update over the station.
@@ -1188,6 +1188,10 @@ mod tests {
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::Sensor, false, false),
             "esp32s3,stack-logs,info-logs"
+        );
+        assert_eq!(
+            feats(Board::Rak3112, Role::Sensor, false, false),
+            "esp32s3,light-sleep,stack-logs,info-logs"
         );
         // The bridge images are the repeater with a bridge feature (`espnow-bridge` implies
         // `ota-ap`), with the repeater's log set.

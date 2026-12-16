@@ -70,8 +70,10 @@ pub struct ChipParts {
     pub sw_int0: Option<FROM_CPU_INTR0<'static>>,
     /// Software interrupt 1: the radio's interrupt executor.
     pub sw_int1: FROM_CPU_INTR1<'static>,
-    /// The low-power controller (deep sleep, the download-mode request).
-    pub lpwr: LPWR<'static>,
+    /// The low-power controller: the light-sleep idle hook takes it in [`crate::start_scheduler`]
+    /// (feature `light-sleep`; `None` afterwards); deep sleep and the download-mode request use
+    /// the registers directly.
+    pub lpwr: Option<LPWR<'static>>,
     /// The PSRAM. [`crate::early_init`] takes it for the heap in the `psram` builds (`None`
     /// afterwards).
     pub psram: Option<PSRAM<'static>>,
@@ -103,7 +105,7 @@ macro_rules! chip_parts {
             timg1: $p.TIMG1,
             sw_int0: Some($p.FROM_CPU_INTR0),
             sw_int1: $p.FROM_CPU_INTR1,
-            lpwr: $p.LPWR,
+            lpwr: Some($p.LPWR),
             psram: Some($p.PSRAM),
             #[cfg(feature = "tdeck-ui")]
             dma_ch0: $p.DMA_CH0,

@@ -1044,9 +1044,9 @@ mod tests {
                 .contains("nRF54L15")
         );
         assert!(
-            p("flash rak3112 companion")
+            p("flash tdeck repeater")
                 .unwrap_err()
-                .contains("no companion")
+                .contains("no repeater image")
         );
     }
 

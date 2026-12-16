@@ -591,7 +591,8 @@ Three boards, one tool (the T-Deck is listed below with them). You flash over th
   `repeater-bridge-espnow` (`xiao_esp32s3_repeater_bridge_rs232` and
   `xiao_esp32s3_repeater_bridge_espnow`). All are released ([bridges.md](bridges.md)).
 - **RAK3112** (16 MB flash; it is the module on the RAK3312 core) has `repeater`, `room_server`,
-  `sensor`, `kiss`, the two uplink images, the two bridge images and `observer`, and no companion. Its images are for development and test. They are built but
+  `sensor`, `kiss`, the two uplink images, the two bridge images, `observer` and `companion` (BLE,
+  with the companion's WiFi as on the XIAO; untested on hardware). Its images are for development and test. They are built but
   never released until they have been soaked. Do not put them on a node you rely on.
 - **LilyGo T-Deck** (`lilygo-tdeck`, alias `tdeck`; 16 MB flash, the RAK3112's partition table)
   has one image, `companion` (`lilygo_tdeck_companion`), with the on-device UI. It is for
@@ -819,6 +820,11 @@ and broker settings; a repeater keeps its identity.
   reset as the nRF UF2 bootloader has.
 - `poweroff` is deep sleep. The XIAO wakes on its user button. The RAK3112 has no button, so it
   needs EN/RESET or a power cycle to wake.
+- A repeater, room server or sensor with `powersaving on` sleeps between events once its awake
+  window (10 minutes after boot, a button press or typed console input) has run out, and while no
+  USB host is on the bus. Flashing and the console are not affected while a host is attached; if
+  you plug a cable into a sleeping node and the host fails to see it, replug the cable, press the
+  XIAO's button or reset the board ([Light sleep](differences.md#esp32-s3-light-sleep)).
 
 ## Encrypted backup files (`backup-seal`, `backup-open`)
 

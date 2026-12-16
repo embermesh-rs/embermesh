@@ -385,6 +385,22 @@ impl Board for EspBoard {
         &self.reset_reason
     }
 
+    /// `get pm` (feature `light-sleep`).
+    #[cfg(feature = "light-sleep")]
+    fn pm_stats(&mut self, out: &mut dyn core::fmt::Write) -> bool {
+        crate::light_sleep_role(self.kind) && crate::power::write_pm(out)
+    }
+
+    #[cfg(feature = "light-sleep")]
+    fn pm_set_powersaving(&mut self, on: bool) {
+        crate::power::set_enabled(on);
+    }
+
+    #[cfg(feature = "light-sleep")]
+    fn pm_window_remaining_s(&self) -> u32 {
+        crate::power::window_remaining_s()
+    }
+
     fn shutdown_reason(&self) -> &str {
         self.shutdown_reason
     }

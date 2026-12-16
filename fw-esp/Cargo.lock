@@ -2076,6 +2076,7 @@ dependencies = [
  "sha2",
  "static_cell",
  "trouble-host",
+ "xtensa-lx",
  "zeroize",
 ]
 

@@ -141,7 +141,7 @@ ESP32-S3 images (20, built last):
 | Board | Images | Status |
 |---|---|---|
 | Seeed XIAO ESP32-S3 + Wio-SX1262 (8 MB) | `xiao_esp32s3_{companion,repeater,room_server,sensor,kiss}`, `xiao_esp32s3_{repeater,room_server}_uplink`, `xiao_esp32s3_observer`, `xiao_esp32s3_repeater_bridge_{rs232,espnow}` | The release board. The observer, the `_uplink` images and the bridge images are released. |
-| RAK3112 (the ESP32-S3 module on the RAK3312 core, 16 MB) | `rak3112_{repeater,room_server,sensor,kiss}`, `rak3112_{repeater,room_server}_uplink`, `rak3112_observer`, `rak3112_repeater_bridge_{rs232,espnow}` | Development and test only. Built, never released, until it has been soaked. No companion image. |
+| RAK3112 (the ESP32-S3 module on the RAK3312 core, 16 MB) | `rak3112_{companion,repeater,room_server,sensor,kiss}`, `rak3112_{repeater,room_server}_uplink`, `rak3112_observer`, `rak3112_repeater_bridge_{rs232,espnow}` | Development and test only. Built, never released, until it has been soaked. The companion (BLE, the companion's WiFi and the OTA hotspot, as the XIAO's) is untested on hardware. |
 | LilyGo T-Deck (16 MB, 8 MB PSRAM) | `lilygo_tdeck_companion` | Development and test only. Built, never released. The companion with the on-device UI on the display, keyboard and trackball (feature `tdeck-ui`), and a WiFi station started on demand next to BLE with the on-device update controller (feature `handheld-hotspot`): a web upload page, a self-update from a URL, a Bluetooth upload and a live WPA2 hotspot for the upload page, opened on the device or by a local `start ota`. An update installs only by a decision on the device; see [ota.md](ota.md#lilygo-t-deck). Its size limit is its own smaller OTA slot (7920 KiB), not the XIAO's. |
 
 The T-Deck's display shares the SPI bus with the radio; the radio has priority. Its companion
@@ -441,6 +441,7 @@ The nRF52-only features (`display`, `epd`, `gps`, `env-sensors`, `button-debug`,
 | `esp32s3` | The chip. Default. | all |
 | `stack-logs`, `quiet-logs`, `info-logs`, `verbose-logs` | The same log sets as on nRF (companions `quiet-logs`; the sensor `stack-logs,info-logs`; `VERBOSE=1` gives `verbose-logs`). | by role |
 | `warn-logs` | Compile out INFO, DEBUG and TRACE records in release builds. The console shows warnings and errors, and on every boot the version line and the reset reason (logged at WARN for this), and an OTA activation. About 7.5 KiB smaller than `info-logs` on the repeater, 9 KiB on the uplink images and the observer. Build with `VERBOSE=1` for the full log. | repeater, room server, their `_uplink` and `_bridge_*` images, observer, KISS |
+| `light-sleep` | Automatic light sleep between events, gated by the stored `powersaving` setting (esp-rtos idle hook with a wake lock the firmware holds while a reason to stay awake stands; `get pm`). See [Light sleep](differences.md#esp32-s3-light-sleep). | none yet (RAK3112 repeater, room server and sensor, development and test) |
 | `dev-stats` | Logs heap use and dropped USB chunks every 60 s. A companion with it uses its USB port as a console and works over BLE only. | never |
 | `fault-test` | Every boot panics until the fault console runs. | never |
 | `dmg-test` | As on nRF (the radio's `dmg-test`). A bench image: `sign` refuses it. | never |

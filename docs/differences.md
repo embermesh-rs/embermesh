@@ -676,7 +676,7 @@ What differs from ZephCore:
 
 ## Companion WiFi
 
-The XIAO ESP32-S3 companion serves the app over WiFi TCP on port 5000, with upstream's framing, at
+The XIAO ESP32-S3 companion (and the RAK3112's, which is the same image on the other board) serves the app over WiFi TCP on port 5000, with upstream's framing, at
 the same time as Bluetooth and USB. Setup and security: [companion-wifi.md](companion-wifi.md).
 What differs from ZephCore:
 
@@ -1005,11 +1005,11 @@ differences:
     ZephCore companion does. The host sees Espressif's name, "USB JTAG/serial debug unit", with the
     board's MAC as the serial, not an "EmberMesh ..." string. `espflash` can reset the board into
     its bootloader by itself. With no program reading the port, output is dropped.
-  - *Power saving.* No light sleep yet: the CPU idles between events. `powersaving on` is stored
-    and replies `on - Immediate effect`, but nothing changes, and `get pm` replies `Error: no light
-    sleep on this build`. ZephCore's reply may differ, since it sleeps. `poweroff` is deep sleep.
-    The XIAO wakes on its user button. The RAK3112 has no button: wake it with EN/RESET or a power
-    cycle.
+  - *Power saving.* The RAK3112 repeater, room server and sensor images have automatic light sleep
+    (see [Light sleep](#esp32-s3-light-sleep)); on every other ESP32-S3 image, the XIAO's included, the CPU idles between
+    events, `powersaving on` is stored and replies `on - Immediate effect`, and `get pm` replies
+    `Error: no light sleep on this build`. `poweroff` is deep sleep. The XIAO wakes on its user
+    button. The RAK3112 has no button: wake it with EN/RESET or a power cycle.
   - *Download mode.* `start dfu` reboots into the ROM download mode and stays there until EN/RESET,
     a power cycle, or an xtask flash or reset.
   - *Battery.* The XIAO has no battery divider, so the battery reads 0, as in ZephCore and upstream.
@@ -1087,6 +1087,45 @@ Steps: [flashing.md](flashing.md#nrf52840-backup-restore-and-recover) and
   (about 524 ms, so an airtime of up to about 379 ms). A longer frame uses the host CAD path: the
   host runs one CAD, then starts the transmission. Either way the node does not transmit on a busy
   channel.
+
+## ESP32-S3 light sleep
+
+The RAK3112 repeater, room server and sensor images sleep between events, as ZephCore's
+light-sleep repeater builds do. **The XIAO ESP32-S3 images do not yet**: they are released, and
+the sleep has to pass the RAK3112 hardware tests and soak first (then it is one line in
+`xtask/src/table.rs`). Until then a node moved from ZephCore, or whose owner stored
+`powersaving on` earlier, does not sleep on a XIAO. It is gated by the stored `powersaving`
+setting (`prefs.json` is unchanged: the same `pwr_sav_en` and `pwr_sav_set`, which ZephCore also
+writes). The chip stays awake while `powersaving` is off, and otherwise sleeps until the next timer
+of the mesh or the next radio interrupt.
+
+- **Default: on for a new repeater or room server, off for a sensor**, as in ZephCore (where only
+  the light-sleep repeater and room-server builds default to on). A node that already stored the
+  setting keeps it: one moved in place from ZephCore keeps ZephCore's value, and one that ran an
+  earlier EmberMesh keeps its stored `off`. The default is `DEFAULT_ON` in
+  `fw-esp/src/pure/power.rs`. Because the feature is built only into the RAK3112 images for now,
+  the XIAO images, which are released, keep today's behaviour until the RAK3112 hardware soak
+  passes and they get the feature in a follow-up.
+- **Awake window.** The node never sleeps in the 10 minutes after boot, and 10 minutes after each
+  user action: a press of the XIAO's user button (the RAK3112 has none) or a byte typed on the USB
+  console. `powersaving on` reports the time left (`on - After 540 s (console window)`).
+- **USB.** The USB-Serial-JTAG stops while the chip sleeps, so the host loses the device. The node
+  stays awake while a USB host is on the bus (the port's start-of-frame counter, sampled every
+  5 s, and again 3 ms later when it has not moved, since it also stands still while the chip sleeps), so a console that is open keeps working past the window. ZephCore keeps the same rule from
+  the USB stack's own bus state. A cable plugged into a node that is asleep is noticed at the next
+  wake (within 5 s); if the host gave up enumerating by then, unplug and replug it, press the
+  button, or reset the board.
+- **Radio.** The radio's interrupt (DIO1) wakes the chip, so a frame is not missed; the node does
+  not sleep while it sends, while a frame is arriving, or before the radio is up. The chip's
+  receive state is not touched.
+- **Never asleep:** the companion, KISS modem, observer, the `*-uplink` and bridge images (the WiFi
+  and Bluetooth radio hold the chip awake for as long as they run, and the RS-232 bridge and KISS
+  are cable links), the OTA mode, and a halt or power-off.
+- **Clock.** Sleep time is counted by the chip's slow RC clock, so the wall clock runs fast while
+  the node sleeps: ZephCore measured +170 to +490 ppm on a XIAO. EmberMesh does not correct it yet.
+  Mesh time sync and a GPS or app clock set correct it, as they do for any other drift.
+- **`get pm`** differs from ZephCore's reply (see [CLI](cli.md)): the sleep and wake-cause counts
+  are not available, the time awake is.
 
 ## Experimental crypto v2 (bench image only)
 
@@ -1179,10 +1218,10 @@ you move a node.
 | Feature | Status |
 |---|---|
 | Other ESP32-S3 boards | Not supported. Only the XIAO ESP32-S3 (release) and RAK3112 (development and test) have images |
-| ESP32-S3: companion on RAK3112, light sleep, battery reading | Not yet |
+| ESP32-S3: battery reading | Not yet |
 | Observer role (WiFi, MQTT) | ESP32-S3 only; released for the XIAO ESP32-S3 (RAK3112 test only). See [Observer](#observer). `uplink.*` commands: not available |
 | Over-the-air updates | See [Over-the-air updates](#over-the-air-updates). Not on the ESP32-S3 sensor and KISS modem or the nRF54L15: `start ota` replies `Err: no OTA in this build - flash over USB` |
-| Companion WiFi | XIAO ESP32-S3 only (in the normal companion image); not on the RAK3112, which has no companion. See [Companion WiFi](#companion-wifi) |
+| Companion WiFi | ESP32-S3 only (in the normal companion image): the XIAO ESP32-S3, and the RAK3112 companion (development and test only, untested on hardware). See [Companion WiFi](#companion-wifi) |
 | Companion UI tags, device-UI queued messages | Not ported. ZephCore uses them only on boards with a joystick or keyboard, and EmberMesh has none |
 | LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests and a 24 h soak pass. Its Semtech firmware patch (PRAM) is vendored under the Clear BSD licence, which grants no patent licence (as in ZephCore). Other LR2021 boards and other chip families (LR1110, SX127x, STM32WL): not supported |
 | AB Labs XIAO LR2021 carrier | The board reports `AB Labs LLC Xiao-nrf54 LR2021` (the BLE model string is the same, ZephCore's differs). Transmit power is capped at 17 dBm (ZephCore's PA limit; `set tx` above it is clamped). No I2C. The radio interrupt reaches the chip through a hand wire from D8 to D0. The LED stays active low, as on the XIAO nRF54L15 (ZephCore's devicetree says active high). Flashed only with `cargo xtask ... xiao54lr --serial <probe>` |

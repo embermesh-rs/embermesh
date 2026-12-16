@@ -334,7 +334,7 @@ mod tests {
     #[test]
     fn plan_all_is_the_shipped_set_in_order() {
         let steps = plan(&[], &[]).unwrap();
-        assert_eq!(steps.len(), 29 + 12 + 7 + 7 + 20);
+        assert_eq!(steps.len(), 29 + 12 + 7 + 7 + 21);
         assert_eq!(steps[0].0.bin, "xiao_nrf52840_repeater");
         assert!(
             steps[..29]
@@ -380,9 +380,9 @@ mod tests {
         assert_eq!(steps[62].0.bin, "xiao_esp32s3_room_server_uplink");
         assert_eq!(steps[63].0.bin, "xiao_esp32s3_repeater_bridge_rs232");
         assert_eq!(steps[64].0.bin, "xiao_esp32s3_repeater_bridge_espnow");
-        assert_eq!(steps[68].0.bin, "rak3112_kiss");
-        assert_eq!(steps[69].0.bin, "rak3112_observer");
-        assert_eq!(steps[73].0.bin, "rak3112_repeater_bridge_espnow");
+        assert_eq!(steps[69].0.bin, "rak3112_kiss");
+        assert_eq!(steps[70].0.bin, "rak3112_observer");
+        assert_eq!(steps[74].0.bin, "rak3112_repeater_bridge_espnow");
     }
 
     #[test]
@@ -393,7 +393,7 @@ mod tests {
             table::find(Board::Xiao54, Role::Bringup).unwrap(),
         ];
         let steps = plan(&extras, &[]).unwrap();
-        assert_eq!(steps.len(), 29 + 12 + 1 + 7 + 7 + 2 + 20);
+        assert_eq!(steps.len(), 29 + 12 + 1 + 7 + 7 + 2 + 21);
         assert_eq!(steps[41].0.bin, "p256_selftest");
         assert_eq!(steps[41].0.chip, Chip::Nrf52840);
         let tail: Vec<_> = steps[56..58].iter().map(|(i, d)| (i.bin, *d)).collect();

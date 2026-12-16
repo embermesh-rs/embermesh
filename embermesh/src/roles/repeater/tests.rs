@@ -80,7 +80,18 @@ impl Node {
 
     /// Boots with a nonzero `trusted` as a platform whose retained clock survived a warm reset would:
     /// the replay floor is anchored to `T0_RTC` (zero: no anchor, no floor).
-    fn boot_epoch(seed: u64, mut store: Store, now: u32, trusted: u32) -> (Box<Self>, BootReport) {
+    fn boot_epoch(seed: u64, store: Store, now: u32, trusted: u32) -> (Box<Self>, BootReport) {
+        Self::boot_cfg(seed, store, now, trusted, &cfg())
+    }
+
+    /// [`Self::boot_epoch`] with another build configuration.
+    fn boot_cfg(
+        seed: u64,
+        mut store: Store,
+        now: u32,
+        trusted: u32,
+        cfg: &BootCfg,
+    ) -> (Box<Self>, BootReport) {
         let mut rig = Rig::new();
         rig.clock.set(now);
         rig.rtc = ManualRtc(T0_RTC);
@@ -90,7 +101,7 @@ impl Node {
             block_on(RepeaterRole::boot(
                 QueueRadio::new(),
                 &mut store,
-                &cfg(),
+                cfg,
                 &mut sys,
                 &mut TestCrypto(XorShiftRng(seed)),
             ))
@@ -3390,4 +3401,35 @@ fn an_idle_repeater_pushes_within_a_reading_interval_of_a_subscribe() {
         "first push {} ms after the subscribe",
         at - start
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Light sleep (`get pm`, `powersaving`)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn light_sleep_commands_reach_the_board_and_a_build_without_it_says_so() {
+    use crate::cli::PowerSaving;
+    // No light sleep (the nRF boards): the stored setting only, and `get pm` refuses.
+    let mut n = Node::new(31);
+    assert!(cli(&mut n, 100, "get pm").contains("Error: no light sleep on this build"));
+    assert!(cli(&mut n, 200, "powersaving on").contains("on - Immediate effect"));
+    assert_eq!(n.rig.board.pm_set, None);
+
+    // A light-sleep build: the board's statistics, its awake window, and the setting applied.
+    let mut c = cfg();
+    c.cli_caps.power_saving = PowerSaving::LightSleep;
+    let mut n = Node::boot_cfg(32, configured_store(), 0, 0, &c).0;
+    n.rig.board.pm_text = Some("> on asleep 87.3% awake 12s of 98s");
+    assert!(cli(&mut n, 100, "get pm").contains("> on asleep 87.3% awake 12s of 98s"));
+    n.rig.board.pm_window_s = 540;
+    assert!(cli(&mut n, 200, "powersaving on").contains("on - After 540 s (console window)"));
+    assert_eq!(n.rig.board.pm_set, Some(true));
+    assert_eq!(n.role.zc.inner().prefs.powersaving_enabled, 1);
+    n.rig.board.pm_window_s = 0;
+    assert!(cli(&mut n, 300, "powersaving on").contains("on - Immediate effect"));
+    assert!(cli(&mut n, 400, "powersaving off").contains("off"));
+    assert_eq!(n.rig.board.pm_set, Some(false));
+    assert_eq!(n.role.zc.inner().prefs.powersaving_enabled, 0);
+    assert!(cli(&mut n, 500, "powersaving").contains("off"));
 }

@@ -61,7 +61,7 @@ impl HostGate {
 }
 
 #[cfg(target_os = "none")]
-pub use hw::{JtagRx, JtagTx, TX_TIMEOUT_MS, host_absent, start, tx_dropped};
+pub use hw::{JtagRx, JtagTx, TX_TIMEOUT_MS, host_absent, sof_frame, start, tx_dropped};
 
 #[cfg(target_os = "none")]
 mod hw {
@@ -109,6 +109,16 @@ mod hw {
             .bit_is_set()
     }
 
+    /// The USB start-of-frame counter (11 bits): it moves every millisecond while a host has the
+    /// bus up, and stands still with no cable or a suspended bus.
+    pub fn sof_frame() -> u16 {
+        USB_DEVICE::regs()
+            .fram_num()
+            .read()
+            .sof_frame_index()
+            .bits()
+    }
+
     /// The receive half of the USB-Serial-JTAG.
     pub struct JtagRx(UsbSerialJtagRx<'static, Async>);
 
@@ -143,7 +153,13 @@ mod hw {
 
     impl Read for JtagRx {
         async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-            Read::read(&mut self.0, buf).await
+            let n = Read::read(&mut self.0, buf).await;
+            // Someone is typing at the node: the light-sleep window opens again.
+            #[cfg(feature = "light-sleep")]
+            if matches!(n, Ok(n) if n > 0) {
+                crate::power::note_activity();
+            }
+            n
         }
     }
 
@@ -207,6 +223,9 @@ mod hw {
     /// Takes the USB-Serial-JTAG and spawns the link in `mode`. Call once.
     pub fn start(spawner: Spawner, usb: USB_DEVICE<'static>, mode: UsbMode) {
         let (rx, tx) = UsbSerialJtag::new(usb).into_async().split();
+        // The driver holds two wake locks for its whole life, which would forbid light sleep.
+        #[cfg(feature = "light-sleep")]
+        crate::power::adopt_usb_locks();
         let tx = JtagTx {
             tx,
             gate: HostGate::new(),

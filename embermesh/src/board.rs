@@ -64,6 +64,19 @@ pub trait Board {
     fn ota_stop(&mut self) -> OtaStop {
         OtaStop::NotSupported
     }
+    /// `get pm`: writes the light-sleep statistics (the `> ...` reply without a newline); false on
+    /// a build with no light sleep.
+    fn pm_stats(&mut self, _out: &mut dyn fmt::Write) -> bool {
+        false
+    }
+    /// `powersaving on|off` on a light-sleep build: applies the setting at once (it is also read
+    /// from the stored settings after every step).
+    fn pm_set_powersaving(&mut self, _on: bool) {}
+    /// Seconds left of the awake window that keeps light sleep off after boot and after each user
+    /// action (0 when none is open).
+    fn pm_window_remaining_s(&self) -> u32 {
+        0
+    }
     /// Companion WiFi: the station has a DHCP lease (`get wifi.status`).
     fn wifi_connected(&self) -> bool {
         false

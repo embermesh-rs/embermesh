@@ -948,7 +948,6 @@ mod tests {
             (BOARD, "sensor"),
             (BOARD, "kiss"),
             (BOARD, "room_server"),
-            ("rak3112", "companion"),
             ("nowhere", "repeater"),
         ] {
             let mut p = package_unsigned(&a, board, role, "v1").unwrap();
@@ -960,6 +959,7 @@ mod tests {
             (BOARD, "room-server"),
             (BOARD, "observer"),
             ("rak3112", "repeater"),
+            ("rak3112", "companion"),
         ] {
             let mut p = package_unsigned(&a, board, role, "v1").unwrap();
             sign_package(&mut p, &seed()).unwrap();

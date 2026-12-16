@@ -391,6 +391,9 @@ pub enum Feature {
     /// upload page's `ota`, but not the rebooting OTA hotspot `ota-ap`; the T-Deck companion
     /// only).
     HandheldOta,
+    /// Automatic light sleep between events (`fw-esp` `light-sleep`; the ESP32-S3 repeater, room
+    /// server and sensor images), gated at run time by the stored `powersaving` setting.
+    LightSleep,
 }
 
 impl Feature {
@@ -413,6 +416,7 @@ impl Feature {
             Feature::TdeckUi => "tdeck-ui",
             Feature::UiStress => "ui-stress",
             Feature::HandheldOta => "handheld-hotspot",
+            Feature::LightSleep => "light-sleep",
         }
     }
 }
@@ -511,6 +515,9 @@ const ESP_BASE: u32 = 0x10000;
 /// 1237 KiB for ZephCore 1.19's route hold and flooded ACK of a repeated message (the two
 /// eight-entry tables, the route and wait in the ACK table, the path-return check): 656 bytes,
 /// measured 1,266,176 bytes against 1,265,520 before (built with the CI stand-in OTA key).
+/// The RAK3112 companion has the same features (BLE, the OTA hotspot and the companion's WiFi: both
+/// boards have the 8 MB PSRAM), so it shares this target: its first build measured 1,265,808 bytes
+/// (1236 KiB) with the CI stand-in key.
 const ESP_COMPANION_TARGET: u32 = 1237;
 /// Warn target (KiB) of the ESP32-S3 repeater and room server (no uplink): 825 to 827 KiB with
 /// WiFi OTA (the target dates from 866 to 868 KiB). The WiFi driver blobs and the TCP/IP stack add
@@ -529,6 +536,12 @@ const ESP_COMPANION_TARGET: u32 = 1237;
 /// the SX1262 0x08B5 receive fix (+0.6 KiB) measured with an OTA key built in, as CI and the
 /// release measure: the RAK3112 repeater 841.6 KiB (861,824 bytes).
 const ESP_OTA_TARGET: u32 = 843;
+/// Warn target (KiB) of the RAK3112 repeater and room server, which have automatic light sleep
+/// (feature `light-sleep`: the esp-rtos idle hook with esp-hal's sleep code, the wake policy, the
+/// USB probe, the sleep meter and `get pm`, the button task): [`ESP_OTA_TARGET`] plus 5 KiB. The
+/// first builds measured +5.4 KB: the repeater 846.9 KiB (867,248 bytes) with the CI stand-in
+/// key. The XIAO ESP32-S3 images have none of it yet and keep [`ESP_OTA_TARGET`].
+const ESP_OTA_SLEEP_TARGET: u32 = 848;
 /// Warn target (KiB) of the ESP32-S3 `*-uplink` repeater and room server: 1355 to 1356 KiB with
 /// the broker uplink (feature `wifi`, which includes WiFi OTA), up from 866 to 868 KiB with WiFi
 /// OTA alone. The WiFi station with DHCP and DNS, MbedTLS, the MQTT and WebSocket clients, the
@@ -566,6 +579,11 @@ const ESP_UPLINK_TARGET: u32 = 1108;
 /// request, the role CLI and KISS paths, compiled into every SX126x image): measured with the
 /// CI stand-in key, the RAK3112 sensor 428.1 KiB (438,416 bytes).
 const ESP_TARGET: u32 = 429;
+/// Warn target (KiB) of the RAK3112 sensor, which has automatic light sleep (see
+/// [`ESP_OTA_SLEEP_TARGET`]): [`ESP_TARGET`] plus 5 KiB. The first build measured +4.9 KB, 432.9 KiB
+/// (443,312 bytes) with the CI stand-in key. Separate from [`ESP_TARGET`], so the KISS modem's
+/// gate is not loosened.
+const ESP_SENSOR_SLEEP_TARGET: u32 = 434;
 /// Warn target (KiB) of the ESP32-S3 observers: 1004 KiB (XIAO and RAK3112; they were 1266 KiB
 /// before the from-C MbedTLS profile, `tls-min`, and the removal of the OTA hotspot, which the
 /// observer does not use: its upload page runs on its station). Up from 1241 KiB at that time with
@@ -687,7 +705,7 @@ const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::
 /// (as `repeater-uplink` is the `repeater` with feature `wifi`): add a [`Role`] (whose
 /// [`Role::base`] is the node role it runs, so OTA packages stay interchangeable), a `fw-esp`
 /// binary with its `[[bin]]` entry, and the row's size target.
-pub const IMAGES: [Image; 74] = [
+pub const IMAGES: [Image; 75] = [
     img(
         Xiao,
         Repeater,
@@ -1090,23 +1108,40 @@ pub const IMAGES: [Image; 74] = [
         ESP_BASE,
         ESP_BRIDGE_ESPNOW_TARGET,
     ),
+    // The RAK3112 companion (BLE, with the XIAO's companion WiFi): the same features and target as
+    // the XIAO ESP32-S3 companion; dev and test only, like every RAK3112 image.
+    img(
+        Rak3112,
+        Companion,
+        "rak3112_companion",
+        &[Feature::Ota, Feature::CompanionWifi],
+        ESP_BASE,
+        ESP_COMPANION_TARGET,
+    ),
     img(
         Rak3112,
         Repeater,
         "rak3112_repeater",
-        &[Feature::Ota],
+        &[Feature::Ota, Feature::LightSleep],
         ESP_BASE,
-        ESP_OTA_TARGET,
+        ESP_OTA_SLEEP_TARGET,
     ),
     img(
         Rak3112,
         RoomServer,
         "rak3112_room_server",
-        &[Feature::Ota],
+        &[Feature::Ota, Feature::LightSleep],
         ESP_BASE,
-        ESP_OTA_TARGET,
+        ESP_OTA_SLEEP_TARGET,
     ),
-    img(Rak3112, Sensor, "rak3112_sensor", &[], ESP_BASE, ESP_TARGET),
+    img(
+        Rak3112,
+        Sensor,
+        "rak3112_sensor",
+        &[Feature::LightSleep],
+        ESP_BASE,
+        ESP_SENSOR_SLEEP_TARGET,
+    ),
     img(Rak3112, Kiss, "rak3112_kiss", &[], ESP_BASE, ESP_TARGET),
     img(
         Rak3112,
@@ -1254,7 +1289,7 @@ mod tests {
                 count(Chip::Nrf54l15),
                 count(Chip::Esp32s3)
             ),
-            (29, 7, 20)
+            (29, 7, 21)
         );
     }
 
@@ -1430,6 +1465,7 @@ mod tests {
                                 | Feature::TdeckUi
                                 | Feature::UiStress
                                 | Feature::HandheldOta
+                                | Feature::LightSleep
                         ),
                         "{} has {f}",
                         i.bin
@@ -1488,11 +1524,23 @@ mod tests {
                 "{}",
                 i.bin
             );
-            // The companion's WiFi exactly on the XIAO ESP32-S3 companion (the RAK3112 has no
-            // companion, the T-Deck's has no WiFi).
+            // The companion's WiFi exactly on the XIAO ESP32-S3 and RAK3112 companions (both have
+            // the PSRAM it needs; the T-Deck's has no WiFi).
             assert_eq!(
                 i.features.contains(&Feature::CompanionWifi),
-                i.board == Board::XiaoEsp32s3 && i.role == Role::Companion,
+                matches!(i.board, Board::XiaoEsp32s3 | Board::Rak3112) && i.role == Role::Companion,
+                "{}",
+                i.bin
+            );
+            // Light sleep exactly on the RAK3112 repeater, room-server and sensor images (dev and
+            // test until it has soaked; the XIAO's get it with a one-line change here). The
+            // uplink, observer, bridge, companion and KISS images never sleep: esp-radio holds a
+            // wake lock while it runs, and KISS is a USB link.
+            assert_eq!(
+                i.features.contains(&Feature::LightSleep),
+                i.chip == Chip::Esp32s3
+                    && i.board == Board::Rak3112
+                    && matches!(i.role, Role::Repeater | Role::RoomServer | Role::Sensor),
                 "{}",
                 i.bin
             );
@@ -1730,7 +1778,7 @@ mod tests {
             .iter()
             .filter(|i| i.chip == Chip::Esp32s3 && i.shipped)
             .collect();
-        assert_eq!(esp.len(), 20);
+        assert_eq!(esp.len(), 21);
         // The one debug-only ESP32-S3 row: the T-Deck UI stress bench image.
         let bench: Vec<_> = IMAGES
             .iter()
@@ -1757,7 +1805,12 @@ mod tests {
                 // The station images: the upload page runs on the station, no hotspot.
                 Role::Observer | Role::RepeaterUplink | Role::RoomServerUplink => &[Feature::Wifi],
                 Role::Companion => &[Feature::Ota, Feature::CompanionWifi],
+                // Light sleep on the RAK3112 servers that run no radio stack beyond the OTA hotspot.
+                Role::Repeater | Role::RoomServer if i.board == Board::Rak3112 => {
+                    &[Feature::Ota, Feature::LightSleep]
+                }
                 Role::Repeater | Role::RoomServer => &[Feature::Ota],
+                Role::Sensor if i.board == Board::Rak3112 => &[Feature::LightSleep],
                 Role::RepeaterBridgeRs232 => &[Feature::Ota, Feature::Rs232Bridge],
                 Role::RepeaterBridgeEspnow => &[Feature::EspnowBridge],
                 _ => &[],
@@ -1767,7 +1820,7 @@ mod tests {
             assert!(!i.dev_only());
         }
         // Only the XIAO ESP32-S3 images are released, and the observer and uplink images only
-        // while `OBSERVER_RELEASED` and `UPLINK_RELEASED` are set; the RAK3112 has no companion.
+        // while `OBSERVER_RELEASED` and `UPLINK_RELEASED` are set; the RAK3112's companion is test only.
         let released: Vec<_> = esp.iter().filter(|i| i.release).map(|i| i.board).collect();
         assert_eq!(
             released.len(),
@@ -1777,7 +1830,17 @@ mod tests {
             "{released:?}"
         );
         assert!(released.iter().all(|&b| b == Board::XiaoEsp32s3));
-        assert!(find(Board::Rak3112, Role::Companion).is_none());
+        // The RAK3112 companion is the XIAO's companion on the other board: same features, same
+        // target, never released.
+        let (xc, rc) = (
+            find(Board::XiaoEsp32s3, Role::Companion).unwrap(),
+            find(Board::Rak3112, Role::Companion).unwrap(),
+        );
+        assert_eq!((rc.bin, rc.release), ("rak3112_companion", false));
+        assert_eq!(
+            (rc.features, rc.target_kib),
+            (xc.features, ESP_COMPANION_TARGET)
+        );
         assert_eq!(
             find(Board::Rak3112, Role::Kiss).map(|i| i.release),
             Some(false)
@@ -1802,7 +1865,12 @@ mod tests {
             assert_eq!(plain.base(), plain);
             for b in [Board::XiaoEsp32s3, Board::Rak3112] {
                 let (p, u) = (find(b, plain).unwrap(), find(b, up).unwrap());
-                assert_eq!(p.target_kib, ESP_OTA_TARGET, "{b} {plain}");
+                let want = if b == Board::Rak3112 {
+                    ESP_OTA_SLEEP_TARGET
+                } else {
+                    ESP_OTA_TARGET
+                };
+                assert_eq!(p.target_kib, want, "{b} {plain}");
                 assert_eq!(u.target_kib, ESP_UPLINK_TARGET, "{b} {up}");
                 assert_eq!(u.bin, format!("{}_uplink", p.bin));
                 assert_eq!(u.release, p.release && UPLINK_RELEASED, "{b} {up}");

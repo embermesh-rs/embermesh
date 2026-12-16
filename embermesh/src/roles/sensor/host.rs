@@ -141,6 +141,15 @@ impl<R: Radio> CliHost for Host<'_, '_, R> {
     fn external_powered(&mut self) -> bool {
         self.usb_power.unwrap_or(false)
     }
+    fn format_pm_stats(&mut self, out: &mut dyn fmt::Write, _cap: usize) -> bool {
+        self.sys.board.pm_stats(out)
+    }
+    fn pm_set_powersaving(&mut self, on: bool) {
+        self.sys.board.pm_set_powersaving(on);
+    }
+    fn pm_console_window_remaining_s(&self) -> u32 {
+        self.sys.board.pm_window_remaining_s()
+    }
     fn reset_reason(&self) -> &str {
         self.sys.board.reset_reason()
     }

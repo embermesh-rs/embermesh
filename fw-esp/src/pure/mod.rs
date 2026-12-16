@@ -29,6 +29,7 @@ pub mod ota_path;
 #[path = "../../../fw-nrf/src/pure/panic_mark.rs"]
 pub mod panic_mark;
 pub mod partition;
+pub mod power;
 #[path = "../../../fw-nrf/src/pure/reset.rs"]
 pub mod reset;
 // The T-Deck card store's policy, only in the T-Deck build and the host tests: compiled into the

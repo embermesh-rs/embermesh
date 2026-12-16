@@ -66,6 +66,9 @@ pub mod chip;
 pub mod handheld;
 #[cfg(feature = "net")]
 pub mod net;
+// Automatic light sleep (feature `light-sleep`).
+#[cfg(feature = "light-sleep")]
+pub mod power;
 pub mod pure;
 // coex-spike: the throwaway BLE + WiFi coexistence spike.
 #[cfg(feature = "coex-spike")]
@@ -593,11 +596,36 @@ pub fn early_init<B: BoardDef>(kind: RoleKind, internal_heap: impl FnOnce()) -> 
 }
 
 /// Starts the esp-rtos scheduler (and with it the embassy time driver) on TIMG0's timer 0 and
-/// software interrupt 0, which it takes out of `chip`. Call once, after [`early_init`].
+/// software interrupt 0, which it takes out of `chip`, with no light sleep. Call once, after
+/// [`early_init`].
 pub fn start_scheduler(chip: &mut ChipParts) {
+    start_scheduler_inner(chip, false);
+}
+
+/// [`start_scheduler`] for the role `kind`: with the light-sleep idle hook in a build with feature
+/// `light-sleep` and a role that sleeps ([`light_sleep_role`]); any other role (a companion under
+/// Bluetooth, the KISS modem) gets the plain scheduler, so a build that has the feature by
+/// mistake never sleeps.
+pub fn start_scheduler_for(chip: &mut ChipParts, kind: RoleKind) {
+    start_scheduler_inner(chip, light_sleep_role(kind));
+}
+
+fn start_scheduler_inner(chip: &mut ChipParts, sleeps: bool) {
+    #[cfg(not(feature = "light-sleep"))]
+    let _ = sleeps;
     match (chip.timg0.take(), chip.sw_int0.take()) {
         (Some(timg0), Some(sw0)) => {
             let timg0 = esp_hal::timer::timg::TimerGroup::new(timg0);
+            // The servers with light sleep: esp-rtos sleeps from its idle hook while no wake
+            // lock is held. `power` takes the lock first and keeps it until the policy allows
+            // the sleep (see `power`), so the chip never sleeps before the first step.
+            #[cfg(feature = "light-sleep")]
+            if sleeps && let Some(lpwr) = chip.lpwr.take() {
+                let sleep = esp_rtos::sleep::configure(lpwr);
+                esp_rtos::start_with_idle_hook(timg0.timer0, sw0, sleep.light_sleep_hook);
+                power::init();
+                return;
+            }
             esp_rtos::start(timg0.timer0, sw0);
         }
         // Only a second call gets here; the scheduler already runs.
@@ -786,6 +814,9 @@ pub async fn board_task(mut dog: Option<Dog>) -> ! {
     );
     loop {
         Timer::after(FEED_PERIOD).await;
+        // The USB bus and the time asleep, and the end of the awake window (light sleep).
+        #[cfg(feature = "light-sleep")]
+        power::tick();
         if health.observe(Instant::now().as_millis(), wdt::heartbeat()) {
             boot::mark_healthy();
             #[cfg(feature = "handheld-ota")]
@@ -854,6 +885,9 @@ enum PlatformFile {
 impl MeshHooks for Hooks {
     fn after_step(&mut self, prefs: &NodePrefs, now_secs: u32) {
         wdt::beat();
+        // Light sleep follows the stored `powersaving` and the radio's state, every step.
+        #[cfg(feature = "light-sleep")]
+        power::on_step(prefs.powersaving_enabled != 0, self.radio.is_busy());
         // Only a plausible time: an unset clock must not overwrite a valid retained one.
         if now_secs > MIN_VALID_TIME {
             retained::store(now_secs);
@@ -1020,6 +1054,8 @@ impl MeshHooks for Hooks {
     }
 
     fn halt(&mut self, h: Halt) -> ! {
+        #[cfg(feature = "light-sleep")]
+        power::set_maintenance(true);
         // The thread executor stops here; the radio executor (interrupt driven) can still put
         // the chip to sleep: wait for its acknowledgement.
         self.radio.sleep();
@@ -1070,10 +1106,26 @@ impl Hooks {
 
 // --- the run ----------------------------------------------------------------------------------
 
-/// The build-time values of `spec`'s board.
-fn build_defaults(spec: &BoardSpec) -> BuildDefaults {
+/// Whether this build sleeps between events: a light-sleep image of a role that has the setting.
+pub const fn light_sleep_role(kind: RoleKind) -> bool {
+    cfg!(feature = "light-sleep")
+        && matches!(
+            kind,
+            RoleKind::Repeater | RoleKind::RoomServer | RoleKind::Sensor
+        )
+}
+
+/// The build-time values of `spec`'s board for the role `kind`. `powersaving` is on for a new node
+/// of a light-sleep repeater or room server only when [`pure::power::DEFAULT_ON`] says so (ZephCore
+/// defaults it on there); a node that already stored the setting keeps it.
+fn build_defaults(spec: &BoardSpec, kind: RoleKind) -> BuildDefaults {
     BuildDefaults {
         max_tx_power_dbm: Some(spec.lora.max_power_dbm),
+        powersaving_default: u8::from(
+            pure::power::DEFAULT_ON
+                && light_sleep_role(kind)
+                && matches!(kind, RoleKind::Repeater | RoleKind::RoomServer),
+        ),
         ..BuildDefaults::default()
     }
 }
@@ -1094,13 +1146,18 @@ fn cli_caps(kind: RoleKind, spec: &BoardSpec) -> CliCaps {
         dfu: DfuSupport::Esp32S3,
         // `ota.ap` only where the hotspot exists (not on the uplink images).
         ota_hotspot: board::ota_ap_role(kind),
-        power_saving: PowerSaving::Stored,
+        // The light-sleep images apply the setting (and answer `get pm`); the others store it.
+        power_saving: if light_sleep_role(kind) {
+            PowerSaving::LightSleep
+        } else {
+            PowerSaving::Stored
+        },
         pwrmgt: false,
         auto_shutdown: false,
         radio_led: spec.radio_led,
         hb_led: spec.hb_led,
         battery_full_mv: spec.battery_full_mv,
-        build: build_defaults(spec),
+        build: build_defaults(spec, kind),
         // `wifi.*` on the companion of an image with its WiFi.
         companion_wifi: cfg!(feature = "companion-wifi") && kind == RoleKind::Companion,
         ..CliCaps::repeater()
@@ -1132,7 +1189,7 @@ where
         spec,
         lora,
         leds,
-        wake: _wake,
+        wake,
         parked,
         #[cfg(feature = "rs232-bridge")]
         bridge_uart,
@@ -1352,7 +1409,7 @@ where
         firmware_version: FIRMWARE_VERSION,
         build_date: BUILD_DATE,
         manufacturer: spec.manufacturer,
-        build: build_defaults(spec),
+        build: build_defaults(spec, kind),
         cli_caps: cli_caps(kind, spec),
         build_epoch: BUILD_EPOCH,
         adv_blob_slots: store.adv_blob_slots(),
@@ -1557,6 +1614,17 @@ where
     );
     feed(&mut dog);
     spawn!(spawner, "board", board_task(dog));
+    // Light sleep: the OTA mode keeps the chip awake, and the user button (the board's wake
+    // button, if it has one) opens the awake window again.
+    #[cfg(feature = "light-sleep")]
+    if light_sleep_role(Ro::KIND) {
+        power::set_maintenance(ota_mode);
+        if let Some(pin) = wake {
+            spawn!(spawner, "button", power::button_task(pin));
+        }
+    }
+    #[cfg(not(feature = "light-sleep"))]
+    let _ = wake;
     // The KISS modem keeps every LED dark (they were parked off by `BoardDef::take`).
     if Ro::KIND != RoleKind::KissModem {
         spawn!(spawner, "led", board::led_task(leds));
@@ -1940,7 +2008,7 @@ macro_rules! __firmware {
                 const BLANK: $crate::Driver<$role> = $crate::Driver::new($blank);
                 Box::leak(Box::write(Box::new_uninit(), BLANK))
             };
-            $crate::start_scheduler(&mut early.chip);
+            $crate::start_scheduler_for(&mut early.chip, $kind);
             EXECUTOR
                 .init($crate::reexport::esp_rtos::embassy::Executor::new())
                 .run(|spawner| match main_task(spawner, early, role) {

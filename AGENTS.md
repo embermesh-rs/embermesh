@@ -54,7 +54,10 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   and `repeater-bridge-espnow` (ESP32-S3 boards; feature `espnow-bridge`), the same node role as
   `repeater`, released on the XIAO nRF52840, RAK3401 and XIAO ESP32-S3 (`BRIDGE_RELEASED` in
   `xtask/src/table.rs`); the RAK3112 ones are dev and test only; `bringup` and
-  `p256-selftest` are debug-only and never shipped. `maint` and `wipe` are nRF52840 tool images (never
+  `p256-selftest` are debug-only and never shipped. The RAK3112 has a `companion` too (BLE and the
+  companion's WiFi, the XIAO's image on the other board; dev and test only). The RAK3112 `repeater`,
+  `room-server` and `sensor` images have automatic light sleep (feature `light-sleep`, gated by
+  `powersaving`, on by default for a new repeater or room server; the XIAO's get it after the RAK3112 soak; `docs/differences.md`). `maint` and `wipe` are nRF52840 tool images (never
   nodes, published only in the tools bundle); `wipe` erases identity, contacts and bonds on boot, so
   never flash it to a node that was not backed up (`xtask flash` refuses it).
 - Output goes to `fw-nrf/out/` (ESP32-S3: `fw-esp/out/`). Details: `docs/building.md`,
@@ -134,6 +137,7 @@ cargo clippy --locked --release --bins --features ota-ap -- -D warnings
 cargo clippy --locked --release --bins --features wifi,ota-ap -- -D warnings
 cargo clippy --locked --release --bins --features ota-ap,rs232-bridge -- -D warnings
 cargo clippy --locked --release --bins --features espnow-bridge -- -D warnings
+cargo clippy --locked --release --bins --features ota-ap,light-sleep -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features tdeck-ui -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-ota -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-hotspot -- -D warnings
