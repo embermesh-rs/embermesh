@@ -194,6 +194,9 @@ protocol. It applies to the nRF52840, nRF54L15 and ESP32-S3 companions.
   minutes of newly heard adverts (the next advert of each contact stores it again). The reason
   is flash wear: with more contacts than slots, every advert was a block erase on the internal
   flash of a board without external flash.
+- **The repeater's dead-pair table** is `/lfs/repeater/filter`, ZephCore 1.19.1's file and format
+  (see [Repeater request filter](#repeater-request-filter-zephcore-1191)). A file in any other format
+  is replaced by an empty table at boot, once, as ZephCore does.
 - **KISS has its own identity** (`/kiss/_main.id`) instead of sharing the server one.
 - **Old prefs files** (`new_prefs`, `repeater/prefs`) are read only if `prefs.json` is unusable.
 - **`ro_pass` (the read-only password, MeshCore 1.19) is written to `prefs.json` only when it is
@@ -379,6 +382,52 @@ Steps and limits: [ota.md](ota.md). What differs from ZephCore:
 | Sensor | Never forwards. Compares passwords in constant time and, as the EmberMesh repeater and room server, compares none while the failed-login limit is spent, keeps separate request and blank re-login marks, refuses its own CLI replies sent back as commands or requests and drops texts that are not valid UTF-8 text then zero padding (see [Security and access](#security-and-access)). Refuses an empty admin password. No voltage field if the board has no battery reading. Boot advert about 10.5 s after boot. A telemetry subscription is capped at 1 h, as on the MeshCore 1.19 repeater (upstream's sensor grants any `u16` timeout, about 18 h), and at most 4 shared logins hold one at once. A new subscribe keeps the snapshot of the last push, as upstream. |
 | Observer | Listen only; never transmits. See [Observer](#observer) |
 | Room server | The login reply sends `FIRMWARE_VER_LEVEL` 2, as ZephCore (stock MeshCore 1.19 sends 1). Request dropped before the replay window advances when the job queue is busy, so a client retry works. A request at the same timestamp as the last one is not answered again, as ZephCore 1.19.0. Can have the MQTT uplink (ZephCore's room server has none). See [Repeater and room server uplink](#repeater-and-room-server-uplink) |
+
+## Repeater request filter (ZephCore 1.19.1)
+
+Automated pollers and login loops whose target never answers flood the mesh with requests. The
+repeater (the bridge and uplink repeater images too) learns when a requester's requests to a target
+go unanswered, and then relays one of them per hour. This is ZephCore 1.19.1's dead-pair filter,
+ported rule for rule: the commands and their reply texts are in the [CLI reference](cli.md#request-filter).
+Stock MeshCore has nothing like it. Room servers and sensors do not forward, so they have no filter
+(`filter` there is an unknown command, as in ZephCore).
+
+- **The rules.** A flood `REQ` is tracked by (source byte, destination byte) and a flood `ANON_REQ`
+  by (first 4 bytes of the sender key, destination byte). After 8 requests with no reply, spread
+  over at least 2 hours, the pair is dead: one request per hour is relayed (the probe) and the rest
+  are refused. Any `RESPONSE`, `PATH` or `TXT_MSG` from the target to the requester, flood or
+  direct, makes the pair live again. Only flood requests can be refused; requests addressed to this
+  repeater are not tracked at all. 128 pairs; a full table drops one-off pairs before busy or dead
+  ones; a pair not heard for 7 days is forgotten. `filter off` only stops refusing; the table keeps
+  growing. The check runs last, after the hop limit, the region map, `loop.detect`, `flood.advert.gap`
+  and `flood.rate`, so a packet an earlier rule refused is not counted. (A request the filter then
+  refuses has already been counted by `flood.rate`, which is EmberMesh's own rule and off by default.)
+- **The clock is minutes of uptime**, as ZephCore's (a 16-bit count, 45 days to a wrap, which the
+  rules allow for); a change of the wall clock does not touch it. The table is saved as ages, so
+  time the node was off does not count.
+- **Saved to `/lfs/repeater/filter`** (version 2, at most 1,924 bytes, written whole and atomically)
+  within a minute after a pair dies or revives, at the first hourly tick 6 hours after the last
+  save for other changes, and at once for `filter clear`: about 4 routine writes a day, as ZephCore.
+- **`filter on|off` is the `zc.fwd_filter` pref** in `prefs.json`, default on. ZephCore 1.19.1
+  writes `fwd_filter:<0|1>` after `twin` always; EmberMesh writes it only while the filter is off,
+  so a node with it on keeps the bytes the 1.19.0 conformance goldens hold, and always reads it. A
+  file without the key reads as on, which is also what ZephCore does. Once the conformance oracle
+  moves to 1.19.1 the key is written always.
+- **Replies are heard from the receive log, not the dispatcher.** ZephCore resets a pair in
+  `onRecvPacket`, after the receive delay a flood waits; EmberMesh does it when the frame is
+  received, which is up to that delay earlier (a fraction of a second to a few seconds). A reply
+  that comes in over a bridge resets its pair as one off the air.
+- **Saves can repeat.** A save after a pair dies or revives is retried every 60 seconds for as
+  long as the flash write fails, and a forged reply (anyone can send a `RESPONSE` that names the
+  two hash bytes) can revive a dead pair, so an attacker in range can cause up to one save a
+  minute. ZephCore does the same; the write is at most 1,924 bytes.
+- **Bridge replies are noted when queued.** A reply that comes in over a bridge resets its pair
+  when the frame is queued for the mesh, before the bridge delay, not when it is later sent.
+- **No `DEAD` and `FLT` console lines.** ZephCore's packet-logging builds print a line for every
+  refusal, every tracked request and every change of a pair, and the table hourly. EmberMesh has no
+  such build; `filter dead` and `filter top` show the same state.
+- The 1.19.1 filter replaces ZephCore 1.19.0's unannounced one (an `idkfa`-locked blacklist with a
+  per-pair hourly limit); EmberMesh never had that one.
 
 ## Companion v-contact
 
@@ -1270,7 +1319,7 @@ not act on them.
 | Clock slew: `time`, `clock sync`, the app and GPS may set an earlier time, which is slewed back (`OK - clock slewing back <n> s`) | An earlier time is refused (`(ERR: clock cannot go backwards)`, `ERR: clock cannot go backwards`; the app's set-time gets `ERR_CODE_ILLEGAL_ARG`) |
 | Replay marks start at the boot clock less 10 s on every boot | Marks persist across reboots, and admin traffic must be within an hour of trusted time (see [Security and access](#security-and-access)) |
 | The GPS guard (`gps guard`, `gps fence`, `gps ref`) | Not available (`Unknown command`) |
-| Forwarder role (two radios), repeater flood blacklists (`filter`) | Not available |
+| Forwarder role (two radios) | Not available |
 | T-Echo e-paper controller sleeps while the screen is off | The controller stays awake |
 | RAK3401 image on a RAK4631 core puts the unused SX1262 to sleep | Not applied |
 | LR2021 SDK v2.1.0 (PRAM 0x16, new PA tables) | The older PRAM and tables |

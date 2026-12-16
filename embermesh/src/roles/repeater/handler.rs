@@ -47,6 +47,7 @@ use crate::bridge::{BridgeHook, BridgeSrc, NoBridge};
 use crate::cli::{CliCaps, Neighbor, RegionState};
 use crate::effects::{ModemConfig, SaveMask};
 use crate::ext::contention::flood_jitter_max_ms;
+use crate::ext::dead_pair::DeadPairFilter;
 use crate::ext::rate_limiter::RateLimiter;
 use crate::ext::timesync::MeshTimeSync;
 use crate::policy::{ZcConfigSource, ZcPolicyConfig};
@@ -195,6 +196,10 @@ pub struct RepeaterMesh<A = NoUplink, B = NoBridge> {
     pub(crate) timesync: MeshTimeSync,
     /// The flood spam filter (advert gap, per-source rate) and the flood drop counters.
     pub(crate) flood_filter: FloodFilter,
+    /// The dead-pair filter (`filter ...`): flood requests whose target never answers.
+    pub(crate) dead_pair: DeadPairFilter,
+    /// The filter's clock: minutes of uptime (wrapping), set by the role before each pass.
+    pub(crate) dead_pair_min: u16,
     /// The uplink: every received frame is offered to it.
     pub(crate) uplink: A,
     /// The bridge: the packets sent or received are offered to it.
@@ -261,6 +266,8 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
             pending_radio: None,
             timesync: MeshTimeSync::new(false),
             flood_filter: FloodFilter::new(),
+            dead_pair: DeadPairFilter::new(),
+            dead_pair_min: 0,
             uplink,
             bridge,
             telemetry: TelemetryLpp::with_max(0),
@@ -1407,13 +1414,22 @@ impl<A: UplinkHook, B: BridgeHook> MeshHandler for RepeaterMesh<A, B> {
         } else {
             None
         };
-        self.flood_filter.check(
+        if self.flood_filter.check(
             p,
             now,
             trusted,
             self.prefs.flood_advert_gap,
             self.prefs.flood_rate,
-        ) == Verdict::Forward
+        ) != Verdict::Forward
+        {
+            return false;
+        }
+        // Last of all (ZephCore 1.19.1): a packet an earlier rule refused is not counted as a
+        // request of its pair. Off still tracks, and only stops refusing.
+        let self_hash = ctx.self_id().identity().pub_key[0];
+        !self
+            .dead_pair
+            .on_request(p, self.dead_pair_min, self.prefs.fwd_filter != 0, self_hash)
     }
 
     fn extra_ack_transmit_count(&self) -> u8 {
@@ -1585,6 +1601,9 @@ impl<A: UplinkHook, B: BridgeHook> MeshHandler for RepeaterMesh<A, B> {
     /// `logRx`: the uplink publishes the frame (`publishUplinkPacket`), stamped with the wall
     /// clock the role handed it before the poll.
     fn log_rx(&mut self, p: &Packet, len: usize, score: f32) {
+        // Every received packet, flood or direct, for anyone: a reply from a request's target to
+        // its requester revives the pair (ZephCore does it in `onRecvPacket`).
+        self.dead_pair.note_reply(p, self.dead_pair_min);
         self.pktlog.push_rx(p, len, score);
         self.bridge.on_mesh_packet(p, BridgeSrc::Rx, &self.prefs);
         let epoch = self.uplink.rx_clock();

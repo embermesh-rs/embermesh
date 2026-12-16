@@ -24,6 +24,7 @@
 //! Not in this role: mesh time sync, adaptive CAD, auto-shutdown and battery
 //! alert, GPS and the packet log file.
 
+mod filter_store;
 pub mod flood_filter;
 mod handler;
 mod host;
@@ -81,6 +82,12 @@ const INITIAL_ADVERT_SEND_DELAY_MS: u32 = 500;
 const TEMP_RADIO_DELAY_MS: u32 = 2000;
 /// Longest `tempradio` timeout, in minutes (the CLI refuses a longer one).
 const MAX_TEMP_RADIO_MINS: u32 = crate::effects::TEMPRADIO_MAX_MINS;
+/// The dead-pair filter's hourly tick: forgets old pairs and halves the rates.
+const FILTER_TICK_MS: u64 = 60 * 60 * 1000;
+/// A pair that died or revived is saved this long after the change.
+const FILTER_SAVE_SOON_MS: u64 = 60 * 1000;
+/// Other changes are saved at the first hourly tick this long after the last save.
+const FILTER_SAVE_MS: u64 = 6 * 60 * 60 * 1000;
 
 /// A repeater; `A` is its uplink ([`NoUplink`] for none), `B` its bridge ([`NoBridge`] for none,
 /// a [`Bridge`](crate::bridge::Bridge) over the platform's port otherwise).
@@ -101,6 +108,12 @@ pub struct RepeaterRole<R: Radio, A = NoUplink, B = NoBridge> {
     out_factory_reset: bool,
     /// Stream the packet log after the saves (a local `log`).
     out_dump_log: bool,
+    /// Uptime (ms) of the dead-pair filter's next hourly tick; 0 until booted.
+    filter_tick_at: u64,
+    /// Uptime (ms) of the save due soon after a pair died or revived; 0 for none.
+    filter_save_at: u64,
+    /// Uptime (ms) from which other changes are saved at an hourly tick.
+    filter_routine_at: u64,
     /// The transmit guard (\"no preset = no transmit\").
     tx: TxGuard,
     /// The CAD offset and base last seen (the shadow `Dispatcher::maintenance` keeps).
@@ -189,6 +202,9 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
             out_power_off: false,
             out_factory_reset: false,
             out_dump_log: false,
+            filter_tick_at: 0,
+            filter_save_at: 0,
+            filter_routine_at: 0,
             tx: TxGuard::new(),
             cad: CadSync::new(),
         }
@@ -253,6 +269,51 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
     fn tick_uptime(&mut self, now: u32) {
         self.uptime_ms += u64::from(now.wrapping_sub(self.last_ms));
         self.last_ms = now;
+        // The dead-pair filter counts minutes of uptime on a 16-bit clock.
+        self.zc.inner_mut().dead_pair_min = (self.uptime_ms / 60_000) as u16;
+    }
+
+    /// The dead-pair filter's hourly tick, and the saves of what it learned: soon after a pair
+    /// died or revived, and otherwise at the first tick 6 hours after the last save.
+    fn dead_pair_tick(&mut self) {
+        let up = self.uptime_ms;
+        let h = self.zc.inner_mut();
+        let mut save = false;
+        if self.filter_tick_at != 0 && up >= self.filter_tick_at {
+            h.dead_pair.hourly(h.dead_pair_min);
+            self.filter_tick_at = up + FILTER_TICK_MS;
+            save = h.dead_pair.dirty() && up >= self.filter_routine_at;
+        }
+        if h.dead_pair.urgent() && self.filter_save_at == 0 {
+            self.filter_save_at = up + FILTER_SAVE_SOON_MS;
+        }
+        if self.filter_save_at != 0 && up >= self.filter_save_at {
+            save = true;
+        }
+        if save {
+            self.out_save |= SaveMask::FILTER;
+            self.filter_saved_requested();
+        }
+    }
+
+    /// A write of the table is on its way: the soon-save is spent and the routine one is 6
+    /// hours off.
+    fn filter_saved_requested(&mut self) {
+        self.filter_save_at = 0;
+        self.filter_routine_at = self.uptime_ms + FILTER_SAVE_MS;
+    }
+
+    /// The `now_ms` at which the uptime `at` (ms, 0 for none) comes.
+    fn filter_deadline(&self, now_ms: u32, at: u64) -> Option<u32> {
+        if at == 0 {
+            return None;
+        }
+        let up = self.uptime_ms + u64::from(now_ms.wrapping_sub(self.last_ms));
+        let wait = at
+            .saturating_sub(up)
+            .min(u64::from(crate::ext::MAINTENANCE_IDLE));
+        // At most `MAINTENANCE_IDLE`, which fits a `u32`.
+        Some(now_ms.wrapping_add(wait as u32))
     }
 
     fn uptime_secs(&self) -> u32 {
@@ -265,7 +326,12 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
             // `bridge.loop()` before `Mesh::loop()`).
             let now = sys.env.ms.millis();
             let h = self.zc.inner_mut();
-            h.bridge.poll_inbound(&mut self.mesh, &h.prefs, now);
+            // A reply that comes in over the bridge revives its request pair as one off the air.
+            let min = h.dead_pair_min;
+            h.bridge
+                .poll_inbound_with(&mut self.mesh, &h.prefs, now, &mut |p| {
+                    h.dead_pair.note_reply(p, min);
+                });
         }
         if A::PRESENT {
             // The time of the frames this poll receives.
@@ -282,6 +348,9 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
     /// Takes the role-side fields of `fx` and keeps the rest for the driver.
     fn apply_fx(&mut self, fx: Effects, sys: &mut Sys<'_>) {
         self.out_save |= fx.save;
+        if fx.save.contains(SaveMask::FILTER) {
+            self.filter_saved_requested();
+        }
         if let Some(r) = fx.reboot.or(self.out_reboot.as_ref().copied()) {
             self.out_reboot = Slot::Full(r);
         }
@@ -676,6 +745,16 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, S: Storage> BootInPlace<S> for Repe
             Err(e) => return Err(e),
         }
         handler.refresh_default_scope();
+        // The dead-pair table. A file that is not a valid table is rewritten empty, once.
+        handler.dead_pair_min = 0;
+        if filter_store::load(&mut handler.dead_pair, store.storage(), 0).await
+            == filter_store::Loaded::Unusable
+            && filter_store::save(&handler.dead_pair, store.storage(), 0)
+                .await
+                .is_ok()
+        {
+            handler.dead_pair.mark_saved();
+        }
 
         let now = sys.env.ms.millis();
         handler.update_advert_timer(now);
@@ -703,6 +782,9 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, S: Storage> BootInPlace<S> for Repe
         self.wake = Wake::Now;
         self.last_ms = now;
         self.uptime_ms = 0;
+        self.filter_tick_at = FILTER_TICK_MS;
+        self.filter_routine_at = FILTER_SAVE_MS;
+        self.filter_save_at = 0;
         if A::PRESENT {
             // ZephCore loads the uplink settings and starts the uplink at the end of `begin()`.
             // A settings file that cannot be read keeps its defaults in RAM and is never
@@ -752,6 +834,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> Role for RepeaterRole<R, A, B> {
         self.telemetry_read(sys);
         self.service_uplink(sys);
         self.time_sync_tick(sys);
+        self.dead_pair_tick();
         // Start what the timers and replies queued.
         self.poll(sys);
         self.cad_step(sys);
@@ -833,6 +916,11 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> Role for RepeaterRole<R, A, B> {
         if !h.jobs.is_empty() {
             consider(now_ms);
         }
+        for at in [self.filter_tick_at, self.filter_save_at] {
+            if let Some(t) = self.filter_deadline(now_ms, at) {
+                consider(t);
+            }
+        }
         // The mesh time sync evaluates at most every 15 minutes, and only when enabled.
         if h.prefs.meshtimesync != 0 {
             consider(now_ms.wrapping_add(h.timesync.ms_until_next_eval(now_ms)));
@@ -847,6 +935,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, S: Storage> Persist<S> for Repeater
             .with_json::<bridge::BridgeJson<B>>();
         let mut failed = SaveMask::NONE;
         let mut first: Option<StoreError> = None;
+        let mut filter_saved = false;
         let h = self.zc.inner();
         let mut note = |bit: SaveMask, r: Result<(), StoreError>| {
             if let Err(e) = r {
@@ -873,6 +962,12 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, S: Storage> Persist<S> for Repeater
         if mask.contains(SaveMask::REGIONS) {
             note(SaveMask::REGIONS, store.save_regions(&h.regions.map).await);
         }
+        if mask.contains(SaveMask::FILTER) {
+            let now = h.dead_pair_min;
+            let r = filter_store::save(&h.dead_pair, store.storage(), now).await;
+            filter_saved = r.is_ok();
+            note(SaveMask::FILTER, r);
+        }
         if A::PRESENT && mask.contains(SaveMask::UPLINK) {
             // Through `store`, which already holds the volume: no other local is kept across
             // this wait, so the future is no larger for it.
@@ -898,6 +993,9 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, S: Storage> Persist<S> for Repeater
         }
         if mask.contains(SaveMask::ACL) && !failed.contains(SaveMask::ACL) {
             self.zc.inner_mut().ts_flush.clear();
+        }
+        if filter_saved {
+            self.zc.inner_mut().dead_pair.mark_saved();
         }
         if identity_saved {
             // The private key does not stay in RAM once it is stored.

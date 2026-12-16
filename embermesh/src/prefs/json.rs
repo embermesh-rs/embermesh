@@ -136,6 +136,11 @@ impl ConfigSchema for Zc<'_> {
                 v.def_u32("disc_ts", &mut p.discovery_mod_timestamp);
                 v.def_u8("gps_set", &mut p.gps_enabled_set);
                 v.def_u8("twin", &mut p.twin_guard);
+                // ZephCore 1.19.1 writes this key always; the conformance goldens are 1.19.0's, so
+                // it is written only while off (the default needs no key), always read.
+                if !saving || p.fwd_filter == 0 {
+                    v.def_u8("fwd_filter", &mut p.fwd_filter);
+                }
                 // This port's own key (the OTA hotspot's security), written only while it is on
                 // so that a file with it off is byte-identical to ZephCore's; always read.
                 if !saving || p.ota_ap != 0 {
@@ -864,6 +869,31 @@ mod tests {
         load_server(&mut s, "{zc:{dmg:3}}").unwrap();
         assert_eq!(s.dmg, 0, "servers do not read zc.dmg");
         assert_eq!(NodePrefs::BLANK.dmg, 0);
+    }
+
+    #[test]
+    fn fwd_filter_is_written_only_while_off_and_always_read() {
+        // On (the default): the server file is the 1.19.0 bytes, no key.
+        let mut p = NodePrefs::repeater(&build());
+        assert_eq!(p.fwd_filter, 1);
+        assert!(!server_text(&p).contains("fwd_filter"));
+        // Off: the key follows `twin`, and reads back.
+        p.fwd_filter = 0;
+        let text = server_text(&p);
+        assert!(text.contains("twin:1,fwd_filter:0"), "{text}");
+        let mut q = NodePrefs::repeater(&build());
+        load_server(&mut q, &text).unwrap();
+        assert_eq!(q.fwd_filter, 0);
+        assert_eq!(server_text(&q), text);
+        // A ZephCore 1.19.1 file always carries it; on reads as on, junk as the default.
+        load_server(&mut q, "{zc:{twin:1,fwd_filter:1}}").unwrap();
+        assert_eq!(q.fwd_filter, 1);
+        load_server(&mut q, "{zc:{fwd_filter:7}}").unwrap();
+        assert_eq!(q.fwd_filter, 1, "out of range: the default");
+        // A file without the key leaves the default on.
+        let mut r = NodePrefs::repeater(&build());
+        load_server(&mut r, "{zc:{twin:0}}").unwrap();
+        assert_eq!(r.fwd_filter, 1);
     }
 
     #[test]

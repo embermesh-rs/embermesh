@@ -70,6 +70,8 @@ struct Mock {
     key_import: bool,
     retry_stats: Option<crate::ext::flood_retry::FloodRetryStats>,
     drop_stats: Option<crate::roles::repeater::flood_filter::FloodDropStats>,
+    /// The repeater's dead-pair filter and its clock.
+    dead: Option<std::boxed::Box<crate::ext::dead_pair::DeadPairFilter>>,
 }
 
 fn seed_id() -> LocalIdentity {
@@ -135,10 +137,12 @@ impl Mock {
             key_import: true,
             retry_stats: None,
             drop_stats: None,
+            dead: None,
         }
     }
     fn repeater() -> Self {
         let mut m = Self::new(Role::Repeater);
+        m.dead = Some(std::boxed::Box::default());
         m.regions = Some(RegionState::new());
         m.neighbors = Some(Vec::new());
         m
@@ -233,6 +237,18 @@ impl CliHost for Mock {
     }
     fn clear_stats(&mut self) {
         self.calls.push("clear_stats".to_string());
+    }
+    fn filter_command(
+        &mut self,
+        line: &[u8],
+        out: &mut heapless::String<{ REMOTE_REPLY_MAX + 1 }>,
+        cap: usize,
+        enabled: bool,
+    ) -> crate::ext::dead_pair::Cmd {
+        match self.dead.as_deref_mut() {
+            Some(f) => f.command(line, out, cap, 0, enabled),
+            None => crate::ext::dead_pair::Cmd::NotOurs,
+        }
     }
     fn core_stats(&mut self) -> Option<CoreStats> {
         Some(CoreStats {
@@ -894,6 +910,84 @@ fn discover_neighbors() {
     // Not implemented on room servers.
     let mut room = Mock::room();
     eq(&mut room, "discover.neighbors", "Unknown command");
+}
+
+// ---- Dead-pair filter ---------------------------------------------------------------------
+
+#[test]
+fn filter_command_of_the_repeater() {
+    let mut m = Mock::repeater();
+    assert!(m.prefs.fwd_filter == 0 || m.prefs.fwd_filter == 1);
+    m.prefs.fwd_filter = 1;
+    let status = "> on, pairs 0/128, dead 0, refused req:0 anon:0, probes 0, timed out 0";
+    eq(&mut m, "filter", status);
+    eq(&mut m, "filter status", status);
+    eq_remote(&mut m, "filter", status);
+    eq(&mut m, "  filter   dead  ", "> (none)");
+    eq(&mut m, "filter top", "> (none)");
+    eq(
+        &mut m,
+        "filter bogus",
+        "Err - filter [on|off|status|dead|top|clear]",
+    );
+    // The request tag leads the reply, and the reply has the room of a remote one less the tag.
+    eq_remote(&mut m, "ab|filter dead", "ab|> (none)");
+    // `filter` followed by something else is some other command.
+    eq(&mut m, "filters", "Unknown command");
+    eq(&mut m, "get filter", "??: filter");
+
+    let (r, fx) = run(&mut m, "filter off", 0);
+    assert_eq!(r, "OK - filter off");
+    assert!(saved(&fx) && m.prefs.fwd_filter == 0);
+    assert!(say(&mut m, "filter").starts_with("> off, "));
+    // Already off: the reply is the same, and nothing is saved.
+    let (r, fx) = run(&mut m, "filter off", 0);
+    assert_eq!(r, "OK - filter off");
+    assert!(!saved(&fx));
+    let (r, fx) = run(&mut m, "filter on", 0);
+    assert_eq!(r, "OK - filter on");
+    assert!(saved(&fx) && m.prefs.fwd_filter == 1);
+
+    let (r, fx) = run(&mut m, "filter clear", 0);
+    assert_eq!(r, "OK");
+    assert!(fx.save.contains(SaveMask::FILTER) && !saved(&fx));
+}
+
+#[test]
+fn filter_is_a_repeater_command_only() {
+    for mut m in [Mock::room(), Mock::companion(), Mock::new(Role::Sensor)] {
+        eq(&mut m, "filter", "Unknown command");
+        eq(&mut m, "filter dead", "Unknown command");
+    }
+    // A repeater host without a filter (none is built here) answers as any unknown command.
+    let mut m = Mock::repeater();
+    m.dead = None;
+    eq(&mut m, "filter", "Unknown command");
+}
+
+#[test]
+fn filter_lists_fit_a_local_reply_buffer_of_160_characters() {
+    use crate::ext::dead_pair::DeadPairFilter;
+    use meshcore::consts::*;
+    let mut m = Mock::repeater();
+    let f: &mut DeadPairFilter = m.dead.as_deref_mut().unwrap();
+    for dst in 0..40u8 {
+        for k in 0..10u16 {
+            let mut p = meshcore::packet::Packet::new();
+            p.header = ROUTE_TYPE_FLOOD | (PAYLOAD_TYPE_REQ << PH_TYPE_SHIFT);
+            p.payload[0] = dst;
+            p.payload[1] = 0x55;
+            p.payload_len = 20;
+            f.on_request(&p, k * 15, true, 0xEE);
+        }
+    }
+    let r = say(&mut m, "filter dead");
+    assert!(r.len() <= 160 && r.ends_with('+'), "{r}");
+    let r = remote(&mut m, "ab|filter top");
+    assert!(
+        r.len() <= 160 && r.starts_with("ab|> ") && r.ends_with('+'),
+        "{r}"
+    );
 }
 
 // ---- Security --------------------------------------------------------------------------

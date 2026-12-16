@@ -428,3 +428,40 @@ fn traffic_from_both_sides_crosses_once_each_way() {
         (1, 1)
     );
 }
+
+/// A reply that comes in over the bridge counts as one off the air: it ends a request pair's
+/// hold on the repeater that bridges it (ZephCore hears both in `onRecvPacket`).
+#[test]
+fn a_reply_that_comes_over_the_bridge_revives_a_dead_pair() {
+    let (_a, mut b) = pair();
+    let me = b.role.identity().pub_key[0];
+    let (dst, src) = (
+        if me == 0x80 { 0x81 } else { 0x80 },
+        if me == 0xB1 { 0xB2 } else { 0xB1 },
+    );
+    let req = |n: u8| {
+        let mut body = vec![dst, src];
+        body.extend((0..24u8).map(|i| i.wrapping_add(n)));
+        build(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_REQ, None, &[], &body)
+    };
+    let mut t = 0u32;
+    for i in 0..11u8 {
+        t = (1 + u32::from(i) * 15) * 60_000;
+        b.step(t);
+        assert!(b.radio().push_rx(&req(i), 32, -70));
+        b.step(t + 1);
+        b.step(t + 1_500);
+    }
+    assert_eq!(b.role.handler().dead_pair.num_dead(), 1);
+    let mut body = vec![src, dst];
+    body.extend_from_slice(&[0x33; 24]);
+    b.port().inp.push(build(
+        ROUTE_TYPE_DIRECT,
+        PAYLOAD_TYPE_RESPONSE,
+        None,
+        &[],
+        &body,
+    ));
+    b.step(t + 60_000);
+    assert_eq!(b.role.handler().dead_pair.num_dead(), 0);
+}
