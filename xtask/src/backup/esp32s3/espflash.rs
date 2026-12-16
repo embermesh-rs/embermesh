@@ -107,6 +107,16 @@ pub trait EspTool {
     ///
     /// The window is refused, or the erase fails.
     fn erase_otadata(&self, addr: u32, len: u32) -> Result<()>;
+    /// Erases `len` bytes at `addr` of the flash, 4 KiB aligned, for a full restore: the backup's
+    /// `full.bin` holds `0xFF` there. Only [`restore`](super::restore) and
+    /// [`recover`](super::recover) call it, with the runs of the plan of
+    /// [`chunks::plan`](super::chunks::plan); `erase_region` stays limited to the bond store and
+    /// `/lfs`.
+    ///
+    /// # Errors
+    ///
+    /// The window is not whole sectors or is outside the flash, or the erase fails.
+    fn erase_blank(&self, addr: u32, len: u32) -> Result<()>;
     /// Flashes an ELF with the partition table `table` (what `espflash flash` does), leaving the
     /// chip in its ROM loader: no stale slot boots before the caller has blanked `otadata` and
     /// called [`hard_reset`](EspTool::hard_reset).
@@ -292,6 +302,36 @@ pub fn check_erase_window(l: &Layout, addr: u32, len: u32) -> Result<()> {
         }
     }
     refuse("only the bond store and /lfs may be erased")
+}
+
+/// Refuses a restore erase that is not whole 4 KiB sectors, is longer than
+/// [`chunks::MAX_ERASE`](super::chunks::MAX_ERASE), is not inside the flash, or reaches the
+/// partition table. For
+/// [`EspTool::erase_blank`] only: a full restore or a foreign write, which erase runs their image
+/// holds as `0xFF`.
+///
+/// # Errors
+///
+/// As said.
+pub fn check_blank_window(l: &Layout, addr: u32, len: u32) -> Result<()> {
+    const SECTOR: u32 = 0x1000;
+    let refuse = |why: &str| {
+        Err(Error::from(format!(
+            "erase of {addr:#x} (+{len:#x}) refused: {why}"
+        )))
+    };
+    if !addr.is_multiple_of(SECTOR) || !len.is_multiple_of(SECTOR) {
+        return refuse("not whole 4 KiB sectors");
+    }
+    if len as usize > super::chunks::MAX_ERASE {
+        return refuse("longer than one erase step");
+    }
+    // The bootloader is padded with 0xFF up to the table in a merged image, so only the table's
+    // own sector is held back.
+    if addr < OTADATA_AREA.0 && u64::from(addr) + u64::from(len) > u64::from(super::TABLE_ADDR) {
+        return refuse("it reaches the partition table");
+    }
+    check_in_flash(l, addr, len)
 }
 
 /// The part of the flash in which an `otadata` partition may be erased: from the end of the
@@ -828,6 +868,11 @@ impl EspTool for Espflash {
 
     fn erase_otadata(&self, addr: u32, len: u32) -> Result<()> {
         check_otadata_window(self.layout, addr, len)?;
+        self.run("erase-region", &[hex(addr), hex(len)], limit::ERASE)
+    }
+
+    fn erase_blank(&self, addr: u32, len: u32) -> Result<()> {
+        check_blank_window(self.layout, addr, len)?;
         self.run("erase-region", &[hex(addr), hex(len)], limit::ERASE)
     }
 

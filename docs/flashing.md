@@ -892,7 +892,10 @@ In order, it:
    `bond.bin` and `lfs.bin`). Nothing touches the board before this passes;
 2. takes a safety backup of the board as it is now into `<dir>.before-<UTC>` next to the backup, or
    into `--safety-backup <dir>`. If this fails, nothing is changed;
-3. writes `full.bin` at address 0 and reads it back, comparing SHA-256;
+3. writes `full.bin` and reads it back, comparing SHA-256. The image is not sent in one piece:
+   long runs of erased flash (`0xFF`) are erased, and the rest is written in chunks of at most
+   512 KiB, each printed as `step N of M: written 0x...`. The result is the same image,
+   byte for byte, including `otadata` and both app slots;
 4. resets the board.
 
 The board then runs the firmware that was in the backup, with its data. This is how you go back to
@@ -903,8 +906,14 @@ the partition table on the chip first and refuses if the node runs a foreign lay
 backup's windows would then not be this node's bond store and `/lfs`. Use a full restore or
 `recover` in that case. The safety backup is taken first either way.
 
-If a write does not read back, `restore` stops and says so. Run the same command again to finish.
-The board as it was is in the safety backup.
+If a write does not read back, `restore` stops and says so. If a step fails (for example
+`Timeout while running FlashDeflData`), the error names the step and the address range that may
+not be written (`Flash from 0x... to 0x... may not be written`); everything below it is. The flash
+now holds a mix of old and new data and the chip stays in its ROM loader: do not reset or unplug
+the board. Run the same command again to finish: it writes the whole image again, and takes a new safety backup. The board
+as it was is in the first safety backup. (A single write of the whole 16 MB image stopped with that timeout on the RAK3112. The cause is
+not confirmed and this fix has not been verified on hardware yet; it likely comes from how
+`espflash` times the deflate blocks of the long erased tail, which the chunked restore avoids.)
 
 Restore also stops, with nothing written, when:
 
@@ -922,7 +931,7 @@ Restore also stops, with nothing written, when:
 cargo xtask recover xiaos3 --serial AA:BB:CC:DD:EE:FF ~/em-backup/xiaos3
 ```
 
-It erases the whole flash, writes `full.bin`, reads all of it back and compares, then resets. It
+It erases the whole flash, writes `full.bin` (in the same steps as `restore`, minus the erases, which the whole-flash erase made redundant), reads all of it back and compares, then resets. It
 is the only command that erases the whole flash. For a backup of the same node it takes no safety
 backup, so run `backup` first if the board still answers. With `--clone-identity`, a backup of
 another node is accepted and the board is backed up first, as in `restore`. If the board does not answer, hold

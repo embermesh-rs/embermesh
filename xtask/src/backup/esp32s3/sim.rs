@@ -7,7 +7,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::espflash::{
-    ChipInfo, EspTool, check_erase_window, check_in_flash, check_otadata_window, flash_size_arg,
+    ChipInfo, EspTool, check_blank_window, check_erase_window, check_in_flash,
+    check_otadata_window, flash_size_arg,
 };
 use crate::backup::layout::{ESP32S3, Layout};
 use crate::backup::manifest::MANIFEST;
@@ -22,6 +23,7 @@ pub enum Call {
     EraseFlash,
     EraseRegion(u32, u32),
     EraseOtadata(u32, u32),
+    EraseBlank(u32, u32),
     FlashElf,
     Reset,
 }
@@ -38,6 +40,8 @@ pub struct State {
     pub watch: Option<PathBuf>,
     /// Flip a byte in the data of this read (1-based).
     pub flip_read: Option<usize>,
+    /// A write or erase that covers this address fails, and changes nothing.
+    pub fail_write_at: Option<u32>,
     /// Writes land with one byte wrong.
     pub corrupt_writes: bool,
     /// `board-info` fails.
@@ -94,6 +98,7 @@ impl SimEsp {
             calls: Vec::new(),
             watch: None,
             flip_read: None,
+            fail_write_at: None,
             corrupt_writes: false,
             info_fails: false,
             flash_fails: false,
@@ -168,6 +173,13 @@ impl EspTool for SimEsp {
         self.log(Call::Write(addr, len));
         let mut s = self.0.borrow_mut();
         check_in_flash(s.layout, addr, len)?;
+        if s.fail_write_at
+            .is_some_and(|at| at >= addr && at < addr + len)
+        {
+            return Err(Error::from(
+                "espflash write-bin: Timeout while running FlashDeflData",
+            ));
+        }
         let corrupt = s.corrupt_writes;
         let dst = &mut s.flash[addr as usize..(addr + len) as usize];
         dst.copy_from_slice(&data);
@@ -201,6 +213,19 @@ impl EspTool for SimEsp {
         if !s.otadata_erase_noop {
             s.flash[addr as usize..(addr + len) as usize].fill(0xFF);
         }
+        Ok(())
+    }
+
+    fn erase_blank(&self, addr: u32, len: u32) -> Result<()> {
+        self.log(Call::EraseBlank(addr, len));
+        let mut s = self.0.borrow_mut();
+        check_blank_window(s.layout, addr, len)?;
+        if s.fail_write_at
+            .is_some_and(|at| at >= addr && at < addr + len)
+        {
+            return Err(Error::from("espflash erase-region: failed"));
+        }
+        s.flash[addr as usize..(addr + len) as usize].fill(0xFF);
         Ok(())
     }
 
