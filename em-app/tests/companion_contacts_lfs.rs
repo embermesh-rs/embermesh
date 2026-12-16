@@ -12,8 +12,7 @@ use std::vec::Vec;
 use em_app::storage::{LfsStore, NoExt, RamBlockDevice};
 use embermesh::cli::CliCaps;
 use embermesh::datastore::{
-    CONTACT_RECORD_SIZE, CONTACTS_CHUNK_SLOTS, CONTACTS_HEAD_SLOTS, CompanionStore, ContactRecord,
-    contacts_chunk_path, paths,
+    CONTACT_RECORD_SIZE, CompanionStore, ContactRecord, contacts_chunk_path, paths,
 };
 use embermesh::link::{CompanionLink, Frame, LinkBusy, LinkEvent};
 use embermesh::prefs::{BuildDefaults, NodePrefs};
@@ -94,7 +93,7 @@ impl Storage for Spy {
         self.inner.free_blocks(path).await
     }
     async fn remove(&mut self, path: &str) -> Result<(), StoreError> {
-        self.log.push(path.to_string());
+        self.log.push(format!("rm:{path}"));
         self.inner.remove(path).await
     }
     async fn format(&mut self) -> Result<(), StoreError> {
@@ -350,9 +349,22 @@ fn t1_volume(worst: bool, zephcore: Option<&[u8]>) -> Dev {
     s.into_devices().0
 }
 
+/// Chunks of 26 records, as a 4 KiB block holds.
+const PER_CHUNK: usize = 26;
+
 fn chunk_paths() -> Vec<String> {
-    (0..=embermesh::datastore::MAX_CONTACT_CHUNKS as u8)
+    (0..40)
         .map(|j| contacts_chunk_path(j).as_str().to_string())
+        .collect()
+}
+
+/// The paths a node wrote since the log was cleared (removals not counted).
+fn written(n: &Node) -> Vec<String> {
+    n.store
+        .log
+        .iter()
+        .filter(|p| !p.starts_with("rm:"))
+        .cloned()
         .collect()
 }
 
@@ -383,14 +395,15 @@ fn burst_reboot_update(worst: bool) {
     }
     n.settle();
     assert_eq!(n.role.num_contacts(), CONTACTS);
-    // The head is a ZephCore contacts3 of the first slots; the rest is in overflow files.
-    assert_eq!(
-        n.file(paths::CONTACTS).map(|f| f.len()),
-        Some(CONTACTS_HEAD_SLOTS * CONTACT_RECORD_SIZE)
-    );
-    let files = (CONTACTS - CONTACTS_HEAD_SLOTS).div_ceil(CONTACTS_CHUNK_SLOTS);
+    // ZephCore 1.19.1's layout: no single file, one block of records per chunk.
+    assert!(n.file(paths::CONTACTS).is_none());
+    let files = CONTACTS.div_ceil(PER_CHUNK);
     let names = chunk_paths();
-    assert!(n.file(&names[files]).is_some() && n.file(&names[files + 1]).is_none());
+    assert_eq!(
+        n.file(&names[files - 1]).map(|f| f.len()),
+        Some((CONTACTS - (files - 1) * PER_CHUNK) * CONTACT_RECORD_SIZE)
+    );
+    assert!(n.file(&names[files]).is_none());
     let free = n.free();
     let before = n.dump();
     assert_eq!(before.len(), CONTACTS);
@@ -400,20 +413,20 @@ fn burst_reboot_update(worst: bool) {
     assert_eq!(n.dump(), before, "every contact back, identical");
     assert_eq!(n.free(), free);
 
-    // One contact's path changes: only its file is written.
+    // One contact's path changes: only its chunk is written.
     let slot = 200;
-    let holder = 1 + (slot - CONTACTS_HEAD_SLOTS) / CONTACTS_CHUNK_SLOTS;
+    let holder = slot / PER_CHUNK;
     for (round, hops) in [(0, 2u8), (1, 3)] {
         n.store.log.clear();
         n.send(&add_contact(slot, hops));
         n.settle();
-        assert_eq!(n.store.log, [names[holder].clone()], "round {round}");
+        assert_eq!(written(&n), [names[holder].clone()], "round {round}");
     }
-    // And one in the head.
+    // And one in the first chunk.
     n.store.log.clear();
     n.send(&add_contact(5, 1));
     n.settle();
-    assert_eq!(n.store.log, [names[0].clone()]);
+    assert_eq!(written(&n), [names[0].clone()]);
     let after = n.dump();
     let dev = n.shut_down();
     let mut n = Node::boot(dev);
@@ -430,36 +443,35 @@ fn worst_t1_volume_takes_350_contacts_and_reloads_them() {
     on_big_stack(|| burst_reboot_update(true));
 }
 
-/// A ZephCore node with 300 contacts in one `contacts3` boots, the file is split, and every
-/// contact stays, also across the next reboot.
+/// A ZephCore node with 300 contacts in one `contacts3` boots, the file is converted to
+/// chunks, and every contact stays, also across the next reboot.
 #[test]
 fn zephcore_single_file_contacts_upgrade_in_place() {
     on_big_stack(|| {
         let zc = zephcore_contacts(300);
         let mut n = Node::boot(t1_volume(false, Some(&zc)));
         assert_eq!(n.role.num_contacts(), 300);
-        assert_eq!(
-            n.file(paths::CONTACTS).as_deref(),
-            Some(&zc[..CONTACTS_HEAD_SLOTS * CONTACT_RECORD_SIZE])
-        );
+        assert!(n.file(paths::CONTACTS).is_none());
         assert!(n.file(paths::CONTACTS_MIG).is_none());
         let names = chunk_paths();
-        let files = (300 - CONTACTS_HEAD_SLOTS).div_ceil(CONTACTS_CHUNK_SLOTS);
-        let mut rest = Vec::new();
-        for name in &names[1..=files] {
-            rest.extend(n.file(name).expect("overflow file"));
+        let files = 300usize.div_ceil(PER_CHUNK);
+        let mut all = Vec::new();
+        for name in &names[..files] {
+            all.extend(n.file(name).expect("chunk"));
         }
-        assert_eq!(rest, &zc[CONTACTS_HEAD_SLOTS * CONTACT_RECORD_SIZE..]);
+        assert_eq!(all, zc, "the chunks hold the file byte for byte");
+        assert!(n.file(&names[files]).is_none());
         let before = n.dump();
         assert_eq!(before.len(), 300);
-        // Nothing changed, so the first save after the migration writes no contacts file.
+        // Nothing changed, so the first save after the migration writes no chunk but the new
+        // contact's.
         n.store.log.clear();
         n.send(&add_contact(1000, 0xFF));
         n.settle();
         assert_eq!(
-            n.store.log,
-            [names[files].clone()],
-            "only the new contact's file"
+            written(&n),
+            [names[files - 1].clone()],
+            "only the last chunk"
         );
         let dev = n.shut_down();
         let mut n = Node::boot(dev);
@@ -470,40 +482,32 @@ fn zephcore_single_file_contacts_upgrade_in_place() {
 }
 
 /// A ZephCore node with more contacts than the table holds (360 > 350): the boot loads 350
-/// and keeps the rest on flash. Saves leave the files holding them alone, and the app is not
-/// told the storage is full (the boot console says why). An edit elsewhere is still saved.
+/// and, as ZephCore does, drops the rest at the next save. The app is not told the storage
+/// is full.
 #[test]
-fn contacts_beyond_the_table_stay_on_flash_without_a_full_report() {
+fn contacts_beyond_the_table_are_dropped_at_the_next_save_as_zephcore_does() {
     on_big_stack(|| {
         let zc = zephcore_contacts(360);
         let mut n = Node::boot(t1_volume(false, Some(&zc)));
         assert_eq!(n.role.num_contacts(), CONTACTS);
-        // The boot split the file; after it, no compaction save is attempted for kept files.
-        n.store.log.clear();
-        n.settle();
-        assert!(
-            !n.store.log.iter().any(|p| p.starts_with("/contacts3")),
-            "{:?}",
-            n.store.log
-        );
-        // An edit of a head contact: the head is written, the kept files are not.
+        let names = chunk_paths();
+        let on_flash = |n: &mut Node| -> usize {
+            names
+                .iter()
+                .filter_map(|p| n.file(p))
+                .map(|f| f.len() / CONTACT_RECORD_SIZE)
+                .sum()
+        };
+        assert_eq!(on_flash(&mut n), 360, "converted whole");
         n.store.log.clear();
         n.send(&add_contact(5, 1));
         n.settle();
         n.settle();
-        assert_eq!(n.store.log, [paths::CONTACTS.to_string()]);
         assert!(
             !n.app.got.iter().any(|f| f[0] == PUSH_CODE_CONTACTS_FULL),
             "no storage-full report"
         );
-        // Every stored contact is still on flash.
-        let names = chunk_paths();
-        let total: usize = names
-            .iter()
-            .filter_map(|p| n.file(p))
-            .map(|f| f.len() / CONTACT_RECORD_SIZE)
-            .sum();
-        assert_eq!(total, 360);
+        assert_eq!(on_flash(&mut n), CONTACTS);
         let edited = n.dump();
         let mut n = Node::boot(n.shut_down());
         assert_eq!(n.dump(), edited, "the edit survived a reboot");
@@ -515,19 +519,17 @@ fn has_key(dump: &[Vec<u8>], key: &[u8; 32]) -> bool {
     dump.iter().any(|f| f.get(1..33) == Some(&key[..]))
 }
 
-/// While contacts are kept beyond the table, a real full volume while writing the head is
-/// still a failure: the app gets "contacts full", the save is retried, and the edit lands once
-/// there is room.
+/// A volume with no free block: an edit cannot be written, the app gets "contacts full", the
+/// save is retried, and the edit lands once there is room.
 #[test]
-fn a_full_volume_while_contacts_are_kept_is_reported_and_retried() {
+fn a_full_volume_is_reported_and_the_save_retried() {
     on_big_stack(|| {
-        let mut n = Node::boot(t1_volume(false, Some(&zephcore_contacts(360))));
+        let mut n = Node::boot(t1_volume(false, Some(&zephcore_contacts(300))));
         n.settle();
-        // Leave one free block: replacing the 4-block head cannot fit.
         let free = n.free();
-        let fill = vec![0x44u8; (free as usize - 1) * 4000];
+        let fill = vec![0x44u8; free as usize * 4000];
         block_on(n.store.write_atomic("/fill", &mut SliceSource::new(&fill))).unwrap();
-        assert_eq!(n.free(), 1);
+        assert_eq!(n.free(), 0);
         n.failures_expected = true;
         n.app.got.clear();
         n.send(&add_contact(5, 1));
@@ -546,25 +548,26 @@ fn a_full_volume_while_contacts_are_kept_is_reported_and_retried() {
         n.step();
         n.settle();
         assert!(n.failed.is_empty(), "{:?}", n.failed);
-        assert_eq!(n.store.log, [paths::CONTACTS.to_string()]);
+        assert_eq!(written(&n), [chunk_paths()[0].clone()]);
         let edited = n.dump();
         let mut n = Node::boot(n.shut_down());
         assert_eq!(n.dump(), edited, "the edit was saved");
     });
 }
 
-/// The table filled at boot with more contacts kept on flash: after a delete, a new contact
-/// would land in a slot inside the kept files and never be saved, so it is refused with
+/// With one free block a chunk cannot be replaced safely: a new contact is refused with
 /// "table full" instead of vanishing at the next reboot.
 #[test]
-fn a_full_table_with_kept_files_refuses_contacts_it_cannot_save() {
+fn a_new_contact_is_refused_when_a_save_would_not_fit() {
     on_big_stack(|| {
-        let mut n = Node::boot(t1_volume(false, Some(&zephcore_contacts(360))));
+        let mut n = Node::boot(t1_volume(false, Some(&zephcore_contacts(300))));
         n.settle();
-        let mut del = vec![CMD_REMOVE_CONTACT];
-        del.extend_from_slice(&key(200));
-        n.send(&del);
-        assert_eq!(n.app.got.pop().map(|f| f[0]), Some(RESP_CODE_OK));
+        let free = n.free();
+        let fill = vec![0x44u8; (free as usize - 1) * 4000];
+        block_on(n.store.write_atomic("/fill", &mut SliceSource::new(&fill))).unwrap();
+        assert_eq!(n.free(), 1);
+        // The room is measured after each save: an edit makes the node see the full volume.
+        n.send(&add_contact(5, 1));
         n.settle();
         n.app.got.clear();
         n.send(&add_contact(5000, 0xFF));
@@ -577,7 +580,6 @@ fn a_full_table_with_kept_files_refuses_contacts_it_cannot_save() {
         let mut n = Node::boot(n.shut_down());
         let after = n.dump();
         assert!(!has_key(&after, &key(5000)), "nothing silently lost later");
-        assert!(!has_key(&after, &key(200)), "the delete was saved");
-        assert_eq!(after.len(), CONTACTS);
+        assert_eq!(after.len(), 300);
     });
 }

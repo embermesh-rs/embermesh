@@ -128,13 +128,63 @@ protocol. It applies to the nRF52840, nRF54L15 and ESP32-S3 companions.
 - **Failed saves are retried** (60 s, or 10 min on a full volume). ZephCore loses them at reboot.
 - **A full volume refuses new contacts** with `ERR_CODE_TABLE_FULL` and sends `PUSH_CODE_CONTACTS_FULL`
   to the app, instead of losing them silently.
-- **Contacts are split over more files on the Heltec T1, T096 and RAK3401.** Their contacts share
-  the 128 KB internal flash, which cannot hold two copies of one file. EmberMesh keeps the first 107
-  contacts in `/contacts3`, in ZephCore's format, and the rest in `/contacts3.1` to `/contacts3.48`.
-  It holds 350 contacts there. ZephCore's single file cannot be saved past about 323 contacts on
-  these boards, and its saves then fail silently. An oversize `/contacts3` is split on the first
-  boot. The XIAO nRF52840 keeps one file on `/ext`, and the ESP32-S3 boards one file on their
-  384 KB volume, as before.
+- **Contacts are chunk files, as in ZephCore 1.19.1.** Both write `/contacts3.000`,
+  `/contacts3.001`, ...: one filesystem block of whole 152-byte records each (26 on every volume
+  here, 4 KiB blocks), in table order, transient contacts left out. A save replaces only the
+  chunks whose bytes changed, each atomically (`.tmp`, then rename), so it needs one free block
+  where a single file needs a second copy of the list; a single `/contacts3` cannot be saved past
+  about 323 contacts on the 128 KB internal volume of the Heltec T1, T096 and RAK3401. This
+  applies to every companion (nRF52840, nRF54L15, ESP32-S3), on `/lfs` and `/ext`, and the files
+  are byte for byte the ones ZephCore writes (checked against ZephCore's own chunk code, see
+  `em-app/tests/zephcore_chunks.rs`). A node moves between ZephCore 1.19.1 and EmberMesh with
+  its whole contact list in both directions.
+  - **Upgrade.** A single `/contacts3` (ZephCore 1.18 and 1.19.0, upstream MeshCore, an older
+    EmberMesh) is converted at the first boot exactly as ZephCore does it: from its tail, one
+    chunk at a time, truncating the file after each, with the empty marker `/contacts3.mig`
+    while it lasts. A power cut at any step resumes at the next boot. Chunks found beside a
+    `/contacts3` without the marker are older (written before a downgrade) and are discarded.
+  - **EmberMesh's earlier split layout** (development builds only: `/contacts3` with 107
+    contacts and `/contacts3.1` to `/contacts3.48` with 26 each, a different marker) is read as
+    one list and converted the same way. Its marker is 11 bytes and ZephCore's is empty, so
+    they cannot be confused; the conversion marks itself with the 4 bytes `EMC1` (a third length,
+    so no marker is mistaken for another). Overflow files left without `/contacts3` are older
+    than the chunks and are removed at boot. Only the nRF images (which ever wrote that
+    layout) carry this conversion; the ESP32-S3 and T-Deck images leave it out.
+  - **The conversion writes its chunks in place.** ZephCore replaces each chunk atomically
+    (`.tmp`, rename). While `/contacts3` still holds the records, this firmware writes the
+    chunk straight into its final name in steps of four records, because nothing reads that
+    chunk until the file has been cut back past it (a cut leaves a short chunk that the next
+    boot writes again). Each step is a littlefs commit, so a chunk costs up to about seven
+    block rewrites instead of one, once per node, at the first boot (about 100 block erases
+    for 350 contacts). Later saves are atomic replaces, as in ZephCore. Loading and migrating
+    every state a power cut can leave gives the same list and the same files as ZephCore's own
+    code (`em-app/tests/zephcore_chunks.rs`, `cut_states.txt`).
+  - **A split-layout conversion continued by ZephCore.** If a power cut stops the conversion of
+    the earlier split layout (nRF development builds with more than 107 contacts) and the node
+    then runs ZephCore 1.19.1, ZephCore ignores the overflow files: the records between the end
+    of the head and the first chunk copied so far are not in what it loads, and it removes the
+    marker when it finishes. A single `/contacts3` conversion has no such window.
+  - **Stale overflow files** `/contacts3.1` to `/contacts3.48` beside a single `/contacts3`
+    written afterwards (an older development build, or a restored backup) are read as the
+    split layout, so their contacts are appended to the list. Only builds that convert the
+    split layout (the nRF images) do this.
+  - **Internal and external volume.** Where `/ext` is usable, a finished chunk list on `/lfs`
+    moves to `/ext` (highest chunk first, so chunk 0 appears last). A conversion that is under
+    way on `/lfs`, or a move that failed, keeps the contacts on `/lfs` for that run, and
+    the move is tried again at the next boot; `/lfs` files are never deleted while they may be
+    the only copy.
+  - **A key found in two chunks** (a save cut by a power loss) is loaded once, from the earlier
+    chunk, and a save soon after boot writes it once, as ZephCore's load does without the save.
+  - **More contacts than the table holds.** The load stops at the first contact the table
+    cannot take, and the next save drops the rest, as ZephCore does. (The earlier split layout
+    kept them on flash; the boot prints a notice.)
+  - **A full volume** refuses a new contact (`ERR_CODE_TABLE_FULL`) while a save would not fit:
+    one free block to replace a chunk and one spare, besides any chunk it adds. ZephCore has no
+    such check.
+  - **Going back.** ZephCore 1.19.1 reads the chunks. ZephCore 1.19.0 and older, and EmberMesh
+    releases before this layout, read only `/contacts3`: they start with an empty contact
+    list, the chunks stay on flash, and when you upgrade again the contacts they saved
+    meanwhile replace the chunks (chunks beside a `/contacts3` are older).
 - **Saved adverts are written to flash in batches** (companion, `adv_blobs`). ZephCore writes
   each advert at once. EmberMesh keeps newly heard adverts in RAM and writes them together within
   15 minutes of the first new advert (sooner when 16 changed records are held), and at once before
@@ -595,7 +645,8 @@ MeshCore do not use the card. What this changes:
 
 - **The message history, contacts and channels go to the card**, encrypted with a key derived
   from the node's private key (only this node can read them). The internal flash keeps what it
-  always kept (`contacts3`, `channels2`, `prefs.json`), unchanged.
+  always kept (the contacts chunk files `/contacts3.NNN`, `channels2`, `prefs.json`), in the
+  same format as on any other companion.
 - **Up to 2 seconds of journal can be lost** on a power cut (records are written in batches of up
   to 8, after 2 s at most, sooner when the screen is idle). The manifest is committed every 5
   minutes while messages come in and before every reboot or power-off; records written after the
@@ -655,7 +706,8 @@ ZephCore ignores the key, and a file without it reads as off).
   that only the card holds returns to the table when its next advert is heard (it is not
   recalled in any other way), with its stored path and flags.
 
-The internal table, `contacts3` on flash and the phone app's view are unchanged either way.
+The internal table, the contacts chunk files on flash and the phone app's view are unchanged
+either way.
 
 ## Companion routes and ACKs
 
