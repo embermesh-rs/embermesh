@@ -161,6 +161,26 @@ pub fn handle_bytes<const N: usize>(
     reply: &mut String<N>,
     host: &mut dyn CliHost,
 ) -> Effects {
+    run::<N, true>(cmd, sender_ts, reply, host)
+}
+
+/// As [`handle_bytes`] for a firmware without the repeater's `filter` commands (companion, room
+/// server, sensor): the filter's dispatch is not compiled into the image at all.
+pub fn handle_bytes_no_filter<const N: usize>(
+    cmd: &[u8],
+    sender_ts: u32,
+    reply: &mut String<N>,
+    host: &mut dyn CliHost,
+) -> Effects {
+    run::<N, false>(cmd, sender_ts, reply, host)
+}
+
+fn run<const N: usize, const FILTER: bool>(
+    cmd: &[u8],
+    sender_ts: u32,
+    reply: &mut String<N>,
+    host: &mut dyn CliHost,
+) -> Effects {
     reply.clear();
     let cmd = util::utf8_prefix(util::c_str(cmd)).as_bytes();
     let role = host.caps().role;
@@ -168,7 +188,9 @@ pub fn handle_bytes<const N: usize>(
     match role {
         Role::Companion => roles::companion(&mut cx, cmd),
         // The sensor front end branches inside `server`.
-        Role::Repeater | Role::RoomServer | Role::Sensor => roles::server(&mut cx, cmd, role),
+        Role::Repeater | Role::RoomServer | Role::Sensor => {
+            roles::server::<FILTER>(&mut cx, cmd, role)
+        }
     }
     let text = cx.r.as_str();
     let mut n = text.len().min(N);

@@ -286,7 +286,9 @@ macro_rules! gps_cli_host {
 }
 pub(crate) use gps_cli_host;
 
-/// `1` or `0`, as a sensor setting value.
+/// `1` or `0`, as a sensor setting value. Always inlined: the call sites are three, and an
+/// out-of-line copy with its own `push` costs more than they do.
+#[inline(always)]
 pub fn on_off_text(on: bool) -> crate::cli::SettingValue {
     let mut s = crate::cli::SettingValue::new();
     let _ = s.push(if on { '1' } else { '0' });

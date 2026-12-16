@@ -273,7 +273,7 @@ impl<R: Radio> SensorRole<R> {
             let uptime = self.uptime_secs();
             let fx = {
                 let mut host = Host::new(&mut self.mesh, &mut self.zc, sys, uptime);
-                cli::handle_bytes(&line, 0, &mut reply, &mut host)
+                cli::handle_bytes_no_filter(&line, 0, &mut reply, &mut host)
             };
             line.as_mut_slice().zeroize();
             self.apply_fx(fx, sys);
@@ -416,7 +416,7 @@ impl<R: Radio> SensorRole<R> {
                     let ts = job.ts.max(1);
                     let fx = {
                         let mut host = Host::new(&mut self.mesh, &mut self.zc, sys, uptime);
-                        cli::handle_bytes(&job.data, ts, &mut reply, &mut host)
+                        cli::handle_bytes_no_filter(&job.data, ts, &mut reply, &mut host)
                     };
                     self.apply_fx(fx, sys);
                     self.mesh.with_ctx(&mut self.zc, &mut sys.env, |zc, ctx| {
