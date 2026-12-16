@@ -366,7 +366,7 @@ impl<R: Radio, A: UplinkHook> RoomServerRole<R, A> {
                         Some(fx) => fx,
                         None => {
                             let mut host = Host::new(&mut self.mesh, &mut self.zc, sys, uptime, 0);
-                            cli::handle_bytes(&line, 0, &mut reply, &mut host)
+                            cli::handle_bytes_no_filter(&line, 0, &mut reply, &mut host)
                         }
                     };
                     line.as_mut_slice().zeroize();
@@ -552,7 +552,7 @@ impl<R: Radio, A: UplinkHook> RoomServerRole<R, A> {
                         Some(fx) => fx,
                         None => {
                             let mut host = Host::new(&mut self.mesh, &mut self.zc, sys, uptime, ts);
-                            cli::handle_bytes(&job.data, ts, &mut reply, &mut host)
+                            cli::handle_bytes_no_filter(&job.data, ts, &mut reply, &mut host)
                         }
                     };
                     self.apply_fx(fx, sys);

@@ -25,17 +25,16 @@ hkdf = { version = "0.13", default-features = false, optional = true }
 ram = []
 # Test doubles (`testkit` module), always available under `cfg(test)`.
 testkit = []
-# The split contacts layout: on a volume that cannot hold two copies of `/contacts3`, the
-# companion keeps contacts past the first 107 in one-block overflow files `/contacts3.1..`, and
-# splits an oversized `/contacts3` on boot. For the nRF firmware, whose contacts can share the
-# 128 KB internal volume. Without it (the ESP32-S3 images, whose 384 KB volume holds two copies)
-# the split and migration code is compiled out and contacts stay in `/contacts3` alone; overflow
-# files are not read (only this layout writes them, and a backup is restored onto its own board).
-contacts-split = []
 # Experimental, never in a shipped image: the companion's per-contact and per-channel crypto
 # policy (`/crypto_pol`, `get/set crypto*`) over meshcore's FluxCore-compatible AES-SIV envelope.
 # `cargo xtask build <board> companion --crypto-v2` builds a `-cryptov2` bench image with it.
 crypto-v2 = ["meshcore/crypto-v2"]
+# Converts the split contacts layout of the earlier nRF development builds (`/contacts3` with 107
+# records and `/contacts3.1` to `/contacts3.48` with 26 each) to chunk files at boot. Only the nRF
+# firmware (and the host simulator and tests) ever wrote that layout; the ESP32-S3 and T-Deck images
+# never did, so they leave the conversion out (about 4 KB of flash) and do not read or remove
+# overflow files.
+contacts-split = []
 # The on-device chat UI tap of the companion role (`ui_tap`): received messages and matched ACKs
 # in a small ring, UI commands through the role's send paths, read-only table views. Only the
 # T-Deck image enables it (through em-app's `ui`); the unit tests always build it.

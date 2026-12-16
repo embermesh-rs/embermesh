@@ -209,7 +209,8 @@ pub struct NodePrefs {
     /// the twin guard is not ported.
     pub twin_guard: u8,
     /// `zc.fwd_filter` (ZephCore 1.19.1 `filter on|off`), default 1: the repeater refuses flood
-    /// requests of dead pairs (see [`crate::ext::dead_pair`]). Off keeps learning.
+    /// requests of dead pairs (see [`crate::ext::dead_pair`]). Off keeps learning. Any non-zero
+    /// value is on (ZephCore's `saneBool` maps junk to 1), so it is not sanitised on load.
     pub fwd_filter: u8,
     /// `zc.req_lim` (this port's `filter rate on|off`), default 1: the repeater refuses flood
     /// requests of a class that sends too many (see [`crate::ext::req_limit`]).
@@ -846,8 +847,6 @@ impl NodePrefs {
             self.gps_first_fix = -1;
         }
         self.twin_guard = sane_bool(self.twin_guard, 1);
-        self.fwd_filter = sane_bool(self.fwd_filter, 1);
-        self.req_limit = sane_bool(self.req_limit, 1);
         if !(CAD_CEILING_MIN_S..=CAD_CEILING_MAX_S).contains(&self.cad_ceiling) {
             self.cad_ceiling = CAD_CEILING_DEFAULT_S;
         }

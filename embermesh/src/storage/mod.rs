@@ -149,6 +149,9 @@ pub struct FreeBlocks {
     pub block_size: u32,
 }
 
+/// Block size of a volume that does not say ([`Storage::block_size`]).
+pub const DEFAULT_BLOCK_SIZE: u32 = 4096;
+
 /// A file store with ZephCore's `/lfs` semantics.
 ///
 /// The futures are not required to be `Send`: embedded executors run them on one core.
@@ -242,8 +245,16 @@ pub trait Storage {
         Ok(())
     }
 
+    /// Bytes per block of the volume holding `path` (what ZephCore reads as the file system's
+    /// `f_frsize`). The contacts chunk files hold one block of records each, so a volume with
+    /// another block size chunks differently; the default is the 4 KiB of every volume this
+    /// firmware ships.
+    fn block_size(&self, _path: &str) -> u32 {
+        DEFAULT_BLOCK_SIZE
+    }
+
     /// Whether the volume holding `path` can hold two copies of it, so an atomic replace is
-    /// preferred over [`Storage::write_in_place`] (ZephCore: atomic contacts3 only on `/ext`).
+    /// preferred over [`Storage::write_in_place`] (ZephCore keeps contacts in chunk files on both volumes and no longer asks).
     fn atomic_replace_preferred(&self, _path: &str) -> bool {
         false
     }
@@ -326,6 +337,10 @@ impl<T: Storage> Storage for &mut T {
 
     fn atomic_replace_preferred(&self, path: &str) -> bool {
         (**self).atomic_replace_preferred(path)
+    }
+
+    fn block_size(&self, path: &str) -> u32 {
+        (**self).block_size(path)
     }
 
     async fn usage(&mut self) -> Result<StorageUsage, StoreError> {

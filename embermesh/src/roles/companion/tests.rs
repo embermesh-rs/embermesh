@@ -2392,7 +2392,7 @@ fn contacts_dirtied_after_a_reboot_request_are_saved() {
     }
     assert!(saves.contains(SaveMask::CONTACTS));
     block_on(b.role.save(saves, &mut b.store)).expect("save");
-    let file = b.store.get("/contacts3").expect("contacts file");
+    let file = b.store.get("/contacts3.000").expect("contacts file");
     assert_eq!(&file[..32], &a.pub_key());
 }
 

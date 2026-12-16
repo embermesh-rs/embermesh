@@ -130,7 +130,7 @@ pub(crate) const fn parse_u32(s: &str) -> u32 {
 #[cfg(feature = "nrf52840")]
 pub type CompanionRoleT = CompanionRole<PortRadio>;
 /// The companion role of the nRF54L15 binaries: ZephCore's `CONFIG_ZEPHCORE_MAX_CONTACTS=450` for
-/// this board, so a ZephCore `contacts3` imports untruncated.
+/// this board, so a ZephCore contact list imports untruncated.
 #[cfg(feature = "nrf54l15")]
 pub type CompanionRoleT = CompanionRole<
     PortRadio,

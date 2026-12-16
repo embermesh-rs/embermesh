@@ -16,7 +16,6 @@ use meshcore::time::{ClockError, TimeSource};
 use super::offgrid::OffgridResult;
 use super::region::RegionState;
 use crate::effects::ModemConfig;
-use crate::ext::dead_pair::Cmd;
 use crate::ext::flood_retry::FloodRetryStats;
 use crate::prefs::{BuildDefaults, NodePrefs};
 use crate::roles::repeater::flood_filter::FloodDropStats;
@@ -585,27 +584,16 @@ pub trait CliHost {
     /// Clears every statistics counter (`clear stats`).
     fn clear_stats(&mut self);
 
-    /// Runs a `filter ...` command on the repeater's dead-pair filter. Every other role answers
-    /// [`Cmd::NotOurs`], which keeps the filter's code out of those images.
+    /// Runs a `filter ...` command on the repeater's dead-pair filter, `base` being the bytes the
+    /// request tag takes of a remote reply (the reply has the rest): the mask says what to save and the text is the reply. `None` if the line is not
+    /// a filter command, which every other role answers (so the filter's code stays out of
+    /// those images).
     fn filter_command(
         &mut self,
         _line: &[u8],
-        _out: &mut heapless::String<{ super::REMOTE_REPLY_MAX + 1 }>,
-        _cap: usize,
-        _enabled: bool,
-    ) -> Cmd {
-        Cmd::NotOurs
-    }
-    /// Runs a `filter rate ...` command on the repeater's request rate limiter; [`Cmd::NotOurs`]
-    /// for any other line, and for every role but the repeater.
-    fn req_limit_command(
-        &mut self,
-        _line: &[u8],
-        _out: &mut heapless::String<{ super::REMOTE_REPLY_MAX + 1 }>,
-        _cap: usize,
-        _enabled: bool,
-    ) -> Cmd {
-        Cmd::NotOurs
+        _base: usize,
+    ) -> Option<(crate::effects::SaveMask, &str)> {
+        None
     }
     /// `stats-core` data; `None` replies `not available`.
     fn core_stats(&mut self) -> Option<CoreStats> {

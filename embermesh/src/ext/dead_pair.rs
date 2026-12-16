@@ -139,6 +139,8 @@ pub struct DeadPairFilter {
     slots: [Slot; SLOTS],
     /// Slot of the last request plus one, 0 for none (kept zero-able for `.bss`).
     last: u8,
+    /// The reply of the last `filter` command, kept here so the CLI can borrow it.
+    reply: String<REPLY_CAP>,
     #[cfg(any(test, feature = "testkit"))]
     hook: Option<fn(Event, &Slot, u16)>,
     dirty: bool,
@@ -195,6 +197,7 @@ impl DeadPairFilter {
                 t_use: 0,
             }; SLOTS],
             last: 0,
+            reply: String::new(),
             #[cfg(any(test, feature = "testkit"))]
             hook: None,
             dirty: false,
@@ -598,6 +601,44 @@ impl DeadPairFilter {
     }
 
     // ---- text commands ----
+
+    /// Runs `filter ...` for a CLI host: a changed switch is stored in `prefs` and the mask
+    /// says what to save; the reply text is borrowed from the filter's own buffer. `None` if
+    /// the line is not a filter command. `cap` is the room for the reply, `now` the filter's
+    /// minute clock. `filter rate ...` is the request rate limiter's (`limit`, on its own
+    /// seconds clock `limit_s`) and shares the reply buffer.
+    pub fn run_cli(
+        &mut self,
+        line: &[u8],
+        cap: usize,
+        now: u16,
+        prefs: &mut crate::prefs::NodePrefs,
+        limit: &mut super::req_limit::ReqLimit,
+        limit_s: u16,
+    ) -> Option<(crate::effects::SaveMask, &str)> {
+        let mut out = core::mem::take(&mut self.reply);
+        let mut res = limit.command(line, &mut out, cap, limit_s, prefs.req_limit != 0);
+        let mut switch = &mut prefs.req_limit;
+        if res == Cmd::NotOurs {
+            res = self.command(line, &mut out, cap, now, prefs.fwd_filter != 0);
+            switch = &mut prefs.fwd_filter;
+        }
+        self.reply = out;
+        let mut save = crate::effects::SaveMask::NONE;
+        match res {
+            Cmd::NotOurs => return None,
+            Cmd::On | Cmd::Off => {
+                let on = u8::from(res == Cmd::On);
+                if *switch != on {
+                    *switch = on;
+                    save |= crate::effects::SaveMask::PREFS;
+                }
+            }
+            Cmd::Cleared => save |= crate::effects::SaveMask::FILTER,
+            Cmd::Done => {}
+        }
+        Some((save, self.reply.as_str()))
+    }
 
     /// Runs `filter ...`. [`Cmd::NotOurs`] if the line is not a filter command; the reply goes
     /// to `out` (at most `cap - 1` characters). [`Cmd::On`] and [`Cmd::Off`] ask the caller to
