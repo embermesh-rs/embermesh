@@ -109,9 +109,25 @@ pub(crate) fn server(cx: &mut Cx<'_>, command: &[u8], role: Role) {
 /// The reply has the room of a remote reply less the request tag, for a local command too. False
 /// if the line is not a filter command.
 fn filter_cli(cx: &mut Cx<'_>, command: &[u8]) -> bool {
-    let enabled = cx.host.prefs().fwd_filter != 0;
+    // `filter rate ...` is this port's request rate limiter; every other line is ZephCore's.
+    let limit_on = cx.host.prefs().req_limit != 0;
     let cap = REMOTE_REPLY_MAX + 1 - cx.base.min(REMOTE_REPLY_MAX);
     let mut out = heapless::String::<{ REMOTE_REPLY_MAX + 1 }>::new();
+    let res = cx.host.req_limit_command(command, &mut out, cap, limit_on);
+    if res != Cmd::NotOurs {
+        if matches!(res, Cmd::On | Cmd::Off) {
+            let on = u8::from(res == Cmd::On);
+            let p = cx.host.prefs_mut();
+            if p.req_limit != on {
+                p.req_limit = on;
+                cx.fx.save |= SaveMask::PREFS;
+            }
+        }
+        say!(cx, out.as_str());
+        return true;
+    }
+    let enabled = cx.host.prefs().fwd_filter != 0;
+    out.clear();
     let res = cx.host.filter_command(command, &mut out, cap, enabled);
     match res {
         Cmd::NotOurs => return false,

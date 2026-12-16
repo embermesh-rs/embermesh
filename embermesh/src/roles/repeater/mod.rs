@@ -271,6 +271,8 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
         self.last_ms = now;
         // The dead-pair filter counts minutes of uptime on a 16-bit clock.
         self.zc.inner_mut().dead_pair_min = (self.uptime_ms / 60_000) as u16;
+        // The request limiter counts seconds of uptime on a 16-bit clock.
+        self.zc.inner_mut().req_limit_s = (self.uptime_ms / 1000) as u16;
     }
 
     /// The dead-pair filter's hourly tick, and the saves of what it learned: soon after a pair
@@ -281,6 +283,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
         let mut save = false;
         if self.filter_tick_at != 0 && up >= self.filter_tick_at {
             h.dead_pair.hourly(h.dead_pair_min);
+            h.req_limit.hourly(h.req_limit_s);
             self.filter_tick_at = up + FILTER_TICK_MS;
             save = h.dead_pair.dirty() && up >= self.filter_routine_at;
         }

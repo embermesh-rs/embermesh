@@ -72,6 +72,8 @@ struct Mock {
     drop_stats: Option<crate::roles::repeater::flood_filter::FloodDropStats>,
     /// The repeater's dead-pair filter and its clock.
     dead: Option<std::boxed::Box<crate::ext::dead_pair::DeadPairFilter>>,
+    /// The repeater's request rate limiter.
+    limit: Option<std::boxed::Box<crate::ext::req_limit::ReqLimit>>,
 }
 
 fn seed_id() -> LocalIdentity {
@@ -138,11 +140,13 @@ impl Mock {
             retry_stats: None,
             drop_stats: None,
             dead: None,
+            limit: None,
         }
     }
     fn repeater() -> Self {
         let mut m = Self::new(Role::Repeater);
         m.dead = Some(std::boxed::Box::default());
+        m.limit = Some(std::boxed::Box::default());
         m.regions = Some(RegionState::new());
         m.neighbors = Some(Vec::new());
         m
@@ -246,6 +250,18 @@ impl CliHost for Mock {
         enabled: bool,
     ) -> crate::ext::dead_pair::Cmd {
         match self.dead.as_deref_mut() {
+            Some(f) => f.command(line, out, cap, 0, enabled),
+            None => crate::ext::dead_pair::Cmd::NotOurs,
+        }
+    }
+    fn req_limit_command(
+        &mut self,
+        line: &[u8],
+        out: &mut heapless::String<{ REMOTE_REPLY_MAX + 1 }>,
+        cap: usize,
+        enabled: bool,
+    ) -> crate::ext::dead_pair::Cmd {
+        match self.limit.as_deref_mut() {
             Some(f) => f.command(line, out, cap, 0, enabled),
             None => crate::ext::dead_pair::Cmd::NotOurs,
         }
@@ -954,15 +970,80 @@ fn filter_command_of_the_repeater() {
 }
 
 #[test]
+fn filter_rate_of_the_repeater() {
+    let mut m = Mock::repeater();
+    assert_eq!(m.prefs.req_limit, 1);
+    let status = "> on, keys 0/32, limited 0, refused req:0 anon:0";
+    eq(&mut m, "filter rate", status);
+    eq(&mut m, "filter rate status", status);
+    eq(&mut m, "  filter   rate   ", status);
+    eq_remote(&mut m, "filter rate", status);
+    eq_remote(
+        &mut m,
+        "ab|filter rate",
+        "ab|> on, keys 0/32, limited 0, refused req:0 anon:0",
+    );
+    eq(
+        &mut m,
+        "filter rate top",
+        "Err - filter rate [on|off|status]",
+    );
+    eq(
+        &mut m,
+        "filter rate bogus",
+        "Err - filter rate [on|off|status]",
+    );
+    // Already on: the same reply and nothing saved.
+    let (r, fx) = run(&mut m, "filter rate on", 0);
+    assert_eq!(r, "OK - rate limit on");
+    assert!(!saved(&fx) && m.prefs.req_limit == 1);
+    let (r, fx) = run(&mut m, "filter rate off", 0);
+    assert_eq!(r, "OK - rate limit off");
+    assert!(saved(&fx) && m.prefs.req_limit == 0);
+    eq(&mut m, "filter rate", "> off");
+    let (r, fx) = run(&mut m, "filter rate off", 0);
+    assert_eq!(r, "OK - rate limit off");
+    assert!(!saved(&fx));
+    let (r, fx) = run(&mut m, "filter rate on", 0);
+    assert_eq!(r, "OK - rate limit on");
+    assert!(saved(&fx) && m.prefs.req_limit == 1);
+    // The switch is its own: the dead-pair filter and its replies are untouched.
+    assert_eq!(m.prefs.fwd_filter, 1);
+    eq(
+        &mut m,
+        "filter",
+        "> on, pairs 0/128, dead 0, refused req:0 anon:0, probes 0, timed out 0",
+    );
+    eq(&mut m, "filter dead", "> (none)");
+    eq(
+        &mut m,
+        "filter ratex",
+        "Err - filter [on|off|status|dead|top|clear]",
+    );
+    eq(
+        &mut m,
+        "filter rat",
+        "Err - filter [on|off|status|dead|top|clear]",
+    );
+    eq(&mut m, "filters", "Unknown command");
+    eq(&mut m, "filters rate", "Unknown command");
+    eq(&mut m, "get filter rate", "??: filter rate");
+}
+
+#[test]
 fn filter_is_a_repeater_command_only() {
     for mut m in [Mock::room(), Mock::companion(), Mock::new(Role::Sensor)] {
         eq(&mut m, "filter", "Unknown command");
         eq(&mut m, "filter dead", "Unknown command");
+        eq(&mut m, "filter rate", "Unknown command");
+        eq(&mut m, "filter rate off", "Unknown command");
     }
     // A repeater host without a filter (none is built here) answers as any unknown command.
     let mut m = Mock::repeater();
     m.dead = None;
+    m.limit = None;
     eq(&mut m, "filter", "Unknown command");
+    eq(&mut m, "filter rate", "Unknown command");
 }
 
 #[test]

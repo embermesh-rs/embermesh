@@ -762,7 +762,7 @@ impl core::fmt::Display for PairFmt<'_> {
     }
 }
 
-fn skip_spaces(mut s: &[u8]) -> &[u8] {
+pub(crate) fn skip_spaces(mut s: &[u8]) -> &[u8] {
     while let Some((b' ', tail)) = s.split_first() {
         s = tail;
     }
@@ -770,7 +770,7 @@ fn skip_spaces(mut s: &[u8]) -> &[u8] {
 }
 
 /// Cuts `out` to at most `cap - 1` characters (`snprintf`).
-fn truncate<const N: usize>(out: &mut String<N>, cap: usize) {
+pub(crate) fn truncate<const N: usize>(out: &mut String<N>, cap: usize) {
     out.truncate(cap.saturating_sub(1));
 }
 

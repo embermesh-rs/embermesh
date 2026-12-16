@@ -159,6 +159,10 @@ impl ConfigSchema for Zc<'_> {
                 if !saving || p.flood_rate != 0 {
                     v.def_u8("f_rate", &mut p.flood_rate);
                 }
+                // The request rate limiter's switch (this port's key): written only while off.
+                if !saving || p.req_limit == 0 {
+                    v.def_u8("req_lim", &mut p.req_limit);
+                }
             }
         }
     }
@@ -894,6 +898,31 @@ mod tests {
         let mut r = NodePrefs::repeater(&build());
         load_server(&mut r, "{zc:{twin:0}}").unwrap();
         assert_eq!(r.fwd_filter, 1);
+    }
+
+    #[test]
+    fn req_lim_is_written_only_while_off_and_always_read() {
+        // On (the default): the server file is the same bytes as without the limiter.
+        let mut p = NodePrefs::repeater(&build());
+        assert_eq!(p.req_limit, 1);
+        assert!(!server_text(&p).contains("req_lim"));
+        // Off: the key follows `f_rate`, and reads back.
+        p.req_limit = 0;
+        let text = server_text(&p);
+        assert!(text.contains("req_lim:0"), "{text}");
+        let mut q = NodePrefs::repeater(&build());
+        load_server(&mut q, &text).unwrap();
+        assert_eq!(q.req_limit, 0);
+        assert_eq!(server_text(&q), text);
+        // On reads as on, junk as the default, and a file without the key keeps it on.
+        load_server(&mut q, "{zc:{req_lim:1}}").unwrap();
+        assert_eq!(q.req_limit, 1);
+        load_server(&mut q, "{zc:{req_lim:0}}").unwrap();
+        load_server(&mut q, "{zc:{req_lim:7}}").unwrap();
+        assert_eq!(q.req_limit, 1, "out of range: the default");
+        let mut r = NodePrefs::repeater(&build());
+        load_server(&mut r, "{zc:{twin:0}}").unwrap();
+        assert_eq!(r.req_limit, 1);
     }
 
     #[test]

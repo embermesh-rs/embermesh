@@ -197,6 +197,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> CliHost for Host<'_, '_, R, A, B> {
         self.zc.flood_retry_mut().reset_stats();
         self.zc.inner_mut().flood_filter.reset_stats();
         self.zc.inner_mut().dead_pair.clear_counters();
+        self.zc.inner_mut().req_limit.clear_counters();
     }
     fn filter_command(
         &mut self,
@@ -208,6 +209,16 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> CliHost for Host<'_, '_, R, A, B> {
         let h = self.zc.inner_mut();
         h.dead_pair
             .command(line, out, cap, h.dead_pair_min, enabled)
+    }
+    fn req_limit_command(
+        &mut self,
+        line: &[u8],
+        out: &mut heapless::String<{ crate::cli::REMOTE_REPLY_MAX + 1 }>,
+        cap: usize,
+        enabled: bool,
+    ) -> Cmd {
+        let h = self.zc.inner_mut();
+        h.req_limit.command(line, out, cap, h.req_limit_s, enabled)
     }
     fn flood_retry_stats(&self) -> Option<FloodRetryStats> {
         Some(self.zc.flood_retry().stats())

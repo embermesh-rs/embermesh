@@ -227,6 +227,196 @@ fn a_remote_admin_gets_the_same_replies_with_the_request_tag() {
     assert_eq!(w.nodes[0].role.prefs().fwd_filter, 0);
 }
 
+// ---- The request rate limiter ----
+
+/// Injects `frame` now, without moving the clock; true if it was forwarded.
+fn send_now(w: &mut World, frame: &[u8]) -> bool {
+    let t = w.t;
+    w.inject(0, frame);
+    w.run(800);
+    let ty = World::type_of(frame);
+    w.frames_from(0, t)
+        .iter()
+        .any(|a| World::type_of(&a.2) == ty)
+}
+
+fn at_minute(w: &mut World, minute: u32) {
+    w.t = minute * MIN;
+    w.run(1);
+}
+
+/// A flood `ANON_REQ` to `dst` from the sender key prefix `key`, one hop (`hop`) on its path,
+/// 51 bytes; `n` makes the packet distinct.
+fn flood_anon(dst: u8, key: [u8; 4], hop: u8, n: u8) -> Vec<u8> {
+    let mut body = vec![dst, key[0], key[1], key[2], key[3]];
+    body.extend((0..46u8).map(|i| i.wrapping_mul(5).wrapping_add(n)));
+    build(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_ANON_REQ, None, &[hop], &body)
+}
+
+fn limit_tokens(w: &World) -> u8 {
+    w.nodes[0].role.handler().req_limit.slot(0).tokens()
+}
+
+#[test]
+fn a_burst_of_twenty_is_forwarded_and_the_rest_is_not() {
+    let mut w = world();
+    let (dst, src) = others(&w);
+    let got: Vec<bool> = (0..25u8)
+        .map(|i| send_now(&mut w, &flood_req(dst, src, i)))
+        .collect();
+    assert_eq!(got.iter().filter(|&&g| g).count(), 20, "{got:?}");
+    assert!(got[..20].iter().all(|&g| g));
+    assert_eq!(
+        say(&mut w, "filter rate"),
+        "> on, keys 1/32, limited 1, refused req:5 anon:0"
+    );
+    // The dead-pair filter only saw what was forwarded.
+    assert_eq!(w.nodes[0].role.handler().dead_pair.slot(0).streak, 20);
+    // 30 seconds buy one more.
+    w.t += 30_000;
+    assert!(send_now(&mut w, &flood_req(dst, src, 100)));
+    assert!(!send_now(&mut w, &flood_req(dst, src, 101)));
+}
+
+#[test]
+fn off_tracks_nothing_and_forwards_everything() {
+    let mut w = world();
+    let (dst, src) = others(&w);
+    assert_eq!(say(&mut w, "filter rate off"), "OK - rate limit off");
+    assert_eq!(w.nodes[0].role.prefs().req_limit, 0);
+    assert!(w.fx.iter().any(|(_, f)| f.save.contains(SaveMask::PREFS)));
+    for i in 0..25u8 {
+        assert!(send_now(&mut w, &flood_req(dst, src, i)));
+    }
+    assert_eq!(say(&mut w, "filter rate"), "> off");
+    assert_eq!(w.nodes[0].role.handler().req_limit.num_used(), 0);
+    // On again: a fresh table, nothing remembered.
+    w.fx.clear();
+    assert_eq!(say(&mut w, "filter rate on"), "OK - rate limit on");
+    assert!(w.fx.iter().any(|(_, f)| f.save.contains(SaveMask::PREFS)));
+    w.fx.clear();
+    assert_eq!(say(&mut w, "filter rate on"), "OK - rate limit on");
+    assert!(
+        !w.fx.iter().any(|(_, f)| f.save.contains(SaveMask::PREFS)),
+        "nothing changed, nothing saved"
+    );
+    assert!(send_now(&mut w, &flood_req(dst, src, 200)));
+    assert_eq!(w.nodes[0].role.handler().req_limit.num_used(), 1);
+}
+
+#[test]
+fn a_remote_admin_runs_filter_rate_with_the_request_tag() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    w.run(2);
+    admin_login(&mut w, 0, &c, 100);
+    let t = w.t;
+    w.inject(0, &c.txt(&rep, 300, TXT_TYPE_CLI_DATA, "ab|filter rate"));
+    w.run(1_000);
+    let r = replies_to(&w, 0, &c, t);
+    assert_eq!(
+        c_str(&r[0].1[5..]),
+        b"ab|> on, keys 0/32, limited 0, refused req:0 anon:0"
+    );
+    let t = w.t;
+    w.inject(0, &c.txt(&rep, 301, TXT_TYPE_CLI_DATA, "filter rate off"));
+    w.run(1_000);
+    assert_eq!(
+        c_str(&replies_to(&w, 0, &c, t)[0].1[5..]),
+        b"OK - rate limit off"
+    );
+    assert_eq!(w.nodes[0].role.prefs().req_limit, 0);
+}
+
+#[test]
+fn a_request_another_rule_refuses_costs_no_token() {
+    let mut w = world();
+    let (dst, src) = others(&w);
+    // Two floods a minute per source: the flood filter refuses the rest.
+    console(&mut w, 0, "set flood.rate 2");
+    let got: Vec<bool> = (0..10u8)
+        .map(|i| send_now(&mut w, &flood_req(dst, src, i)))
+        .collect();
+    assert_eq!(got.iter().filter(|&&g| g).count(), 2, "{got:?}");
+    assert_eq!(
+        limit_tokens(&w),
+        18,
+        "only the two it let through were booked"
+    );
+    assert!(say(&mut w, "filter rate").contains("refused req:0"));
+}
+
+#[test]
+fn a_dead_pair_refusal_gives_its_token_back() {
+    let mut w = world();
+    let (dst, src) = others(&w);
+    let mut got = Vec::new();
+    for i in 0..13u32 {
+        got.push(send_at(&mut w, 1 + i * 15, &flood_req(dst, src, i as u8)));
+    }
+    let (t, f) = (true, false);
+    assert_eq!(got, [t, t, t, t, t, t, t, t, f, f, f, t, f]);
+    // The last request was held by the dead-pair filter, and the bucket is as full as it was.
+    assert_eq!(limit_tokens(&w), 20);
+    assert!(say(&mut w, "filter rate").ends_with("refused req:0 anon:0"));
+}
+
+#[test]
+fn a_dropped_request_does_not_burn_the_dead_pairs_probe() {
+    let mut w = world();
+    let (dst, _) = others(&w);
+    let hop = 0x77;
+    let victim = [0x31, 0x32, 0x33, 0x34];
+    // Eight unanswered logins 15 minutes apart: dead once the span is long enough.
+    for i in 0..8u32 {
+        assert!(send_at(
+            &mut w,
+            1 + i * 15,
+            &flood_anon(dst, victim, hop, i as u8)
+        ));
+    }
+    // 60 minutes after the last forward the pair is due its probe. Other clients behind the
+    // same first hop use up the bucket of the class just before.
+    at_minute(&mut w, 170);
+    for i in 0..20u8 {
+        assert!(send_now(
+            &mut w,
+            &flood_anon(dst, [0x50, i, 0, 0], hop, 100 + i)
+        ));
+    }
+    assert!(!send_now(&mut w, &flood_anon(dst, victim, hop, 50)));
+    assert_eq!(w.nodes[0].role.handler().dead_pair.probes(), 0);
+    // A minute on the bucket has a token again: the probe is still there to be used.
+    at_minute(&mut w, 171);
+    assert!(send_now(&mut w, &flood_anon(dst, victim, hop, 51)));
+    assert_eq!(w.nodes[0].role.handler().dead_pair.probes(), 1);
+    assert!(!send_now(&mut w, &flood_anon(dst, victim, hop, 52)));
+}
+
+#[test]
+fn an_answered_three_second_poller_is_still_throttled() {
+    let mut w = world();
+    let (dst, src) = others(&w);
+    let mut passed = 0;
+    // Ten minutes of one login every 3 s, each answered (so never a dead pair).
+    for i in 0..200u32 {
+        w.t = 1_000 + i * 3_000;
+        w.run(1);
+        passed += usize::from(send_now(
+            &mut w,
+            &flood_anon(dst, [src, 1, 2, 3], 0x77, i as u8),
+        ));
+        hear_at_now(&mut w, &overheard_reply(src, dst));
+    }
+    // The burst, and then one a refill period.
+    assert!((38..=42).contains(&passed), "passed {passed}");
+}
+
+fn hear_at_now(w: &mut World, frame: &[u8]) {
+    w.inject(0, frame);
+    w.run(20);
+}
+
 /// Applies what the role asked to save, as the platform does, and boots a new node on the volume.
 fn restart(mut w: World) -> World {
     let mut node = w.nodes.pop().unwrap();

@@ -596,6 +596,17 @@ pub trait CliHost {
     ) -> Cmd {
         Cmd::NotOurs
     }
+    /// Runs a `filter rate ...` command on the repeater's request rate limiter; [`Cmd::NotOurs`]
+    /// for any other line, and for every role but the repeater.
+    fn req_limit_command(
+        &mut self,
+        _line: &[u8],
+        _out: &mut heapless::String<{ super::REMOTE_REPLY_MAX + 1 }>,
+        _cap: usize,
+        _enabled: bool,
+    ) -> Cmd {
+        Cmd::NotOurs
+    }
     /// `stats-core` data; `None` replies `not available`.
     fn core_stats(&mut self) -> Option<CoreStats> {
         None

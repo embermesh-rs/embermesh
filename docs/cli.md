@@ -196,6 +196,24 @@ heard for 7 days is forgotten. The table is kept in `/lfs/repeater/filter`, so a
 restarts keeps what it learned; time switched off does not count. On any other role `filter` is an
 unknown command. See [differences.md](differences.md#repeater-request-filter-zephcore-1191).
 
+### Request rate limit
+
+Repeater only, **(EM)**: not in ZephCore or MeshCore. A client that polls or logs in every few
+seconds is limited at each repeater it passes through, whether or not the target answers. Each kind
+of flood request (a `REQ` by source, target and length; a login by first hop, target and length)
+may send **20 at once and then one every 30 seconds**; the rest are not forwarded. It is on by
+default. Requests addressed to this repeater, and everything that is not a flood request, are never
+limited. It is a guard for clients that misbehave, not against an attacker: the bytes it goes by
+are not authenticated. See [differences.md](differences.md#repeater-request-rate-limit-embermesh).
+
+| Command | Reply or effect |
+|---|---|
+| `filter rate`, `filter rate status` | `> on, keys 5/32, limited 2, refused req:12 anon:340`: the switch, kinds tracked, kinds with no request left now, requests and logins refused since boot or `clear stats`. `> off` when switched off |
+| `filter rate on`, `filter rate off` | `OK - rate limit on`, `OK - rate limit off`. Default **on**. Off forgets every kind and forwards everything. Saved in `prefs.json` only when it changes |
+
+Any other argument replies `Err - filter rate [on|off|status]`. The table is not saved: a restart
+empties it.
+
 ### Flood resend and spam rules
 
 A **flood** is a packet that every repeater forwards. A node that sends a flood cannot know
@@ -244,6 +262,8 @@ get flood.retry.stats
 ```
 
 #### Spam rules (repeater): `flood.advert.gap` and `flood.rate`
+
+(Requests that arrive too fast, as from a poller, are also limited by [`filter rate`](#request-rate-limit).)
 
 Both rules are off by default, apply only to floods the repeater would otherwise forward, and
 only stop it forwarding. The repeater still reads the packet itself. They run after the hop
@@ -838,6 +858,6 @@ companion's [find me](#find-me) commands.
 | Repeater `loop.detect` | `moderate` |
 | `flood.retry` | 1 on a companion; 0 (off) on repeater, room server, sensor |
 | `flood.retry.wait`, `flood.advert.gap`, `flood.rate` | auto, 0 (off), 0 (off) |
-| Repeater `filter` | on |
+| Repeater `filter`, `filter rate` | on, on |
 | `cad.auto`, `cad.offset`, `cad.busycap`, `probe.interval` | on, 0, 15, 15 |
 | `rxduty`, `meshtimesync` | 0, off |
