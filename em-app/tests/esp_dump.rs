@@ -134,21 +134,25 @@ fn zephcore_esp32s3_dump_mounts_with_identity_and_prefs() {
         .unwrap_or_else(|_| panic!("the dump check failed"));
 }
 
-/// Prints each contacts overflow file (`/contacts3.1` to `/contacts3.48`) and the migration
-/// marker that exists, with its length (never its contents), and returns the whole records in
-/// `/contacts3` and the overflow files together.
+/// Prints each contacts file that exists (the single `/contacts3` of older firmware, the
+/// chunks `/contacts3.000` and up, the migration marker) with its length (never its contents),
+/// and returns the whole records in all of them together.
 fn contacts_files<S: Storage>(store: &mut S) -> usize {
     use embermesh::datastore::{
-        CONTACT_RECORD_SIZE, MAX_CONTACT_CHUNKS, contacts_chunk_path, paths,
+        CONTACT_CHUNKS_MAX, CONTACT_RECORD_SIZE, contacts_chunk_path, paths,
     };
     let mut records = 0;
-    for j in 0..=MAX_CONTACT_CHUNKS {
-        let path = contacts_chunk_path(u8::try_from(j).expect("chunk index fits a byte"));
-        if let Ok(n) = block_on(store.len(&path)) {
-            if j > 0 {
+    let mut names: Vec<String> = vec![paths::CONTACTS.to_string()];
+    names.extend((0..CONTACT_CHUNKS_MAX).map(|i| contacts_chunk_path(i).as_str().to_string()));
+    for (i, path) in names.iter().enumerate() {
+        match block_on(store.len(path)) {
+            Ok(n) => {
                 eprintln!("{path} present, {n} bytes");
+                records += n as usize / CONTACT_RECORD_SIZE;
             }
-            records += n as usize / CONTACT_RECORD_SIZE;
+            // The chunks are contiguous from 000; the single file may be absent.
+            Err(_) if i == 0 => {}
+            Err(_) => break,
         }
     }
     if let Ok(n) = block_on(store.len(paths::CONTACTS_MIG)) {

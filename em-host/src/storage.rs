@@ -74,7 +74,7 @@ pub struct DirStorage {
     /// The canonical state directory this volume must be a direct child of, if known.
     guard: Option<PathBuf>,
     /// Answer of [`Storage::atomic_replace_preferred`]: `true` models `/ext`, which can hold two
-    /// copies of `contacts3`; the default `false` models ZephCore's internal volume.
+    /// copies of a file; the default `false` models ZephCore's internal volume.
     pub atomic_preferred: bool,
 }
 
@@ -93,15 +93,11 @@ const DATASTORE_FILES: [&str; 5] = [
 const DATASTORE_DIRS: [&str; 3] = ["repeater", "kiss", "probe"];
 
 /// Whether `name` (a file in the volume root) belongs to the datastore: the fixed files, the
-/// identities, and the contacts overflow files and migration marker.
+/// identities, and the contacts chunks, their temporary files and the migration marker.
 fn is_datastore_file(name: &str) -> bool {
-    use embermesh::datastore::{MAX_CONTACT_CHUNKS, contacts_chunk_path, paths};
-    let root = |p: &str| p.trim_start_matches('/').to_owned();
     name.starts_with("_main.id")
         || DATASTORE_FILES.contains(&name)
-        || name == root(paths::CONTACTS_MIG)
-        || (1..=MAX_CONTACT_CHUNKS)
-            .any(|j| u8::try_from(j).is_ok_and(|j| name == root(&contacts_chunk_path(j))))
+        || embermesh::datastore::is_contacts_path(&std::format!("/{name}"))
 }
 
 /// Shrinks `f` to `len` bytes; growth is refused (see [`Storage::truncate`]).
@@ -587,14 +583,14 @@ mod tests {
     }
 
     #[test]
-    fn format_removes_the_contacts_overflow_files_and_marker() {
+    fn format_removes_the_contacts_chunks_and_marker() {
         use embermesh::storage::SliceSource;
         let dir = std::env::temp_dir().join(format!("em-host-fmt-{}", std::process::id()));
         let mut s = DirStorage::new(&dir).unwrap();
         for p in [
             "/contacts3",
-            "/contacts3.1",
-            "/contacts3.48",
+            "/contacts3.000",
+            "/contacts3.012.tmp",
             "/contacts3.mig",
             "/keep",
         ] {
@@ -603,14 +599,14 @@ mod tests {
         block_on(s.format()).unwrap();
         for p in [
             "/contacts3",
-            "/contacts3.1",
-            "/contacts3.48",
+            "/contacts3.000",
+            "/contacts3.012.tmp",
             "/contacts3.mig",
         ] {
             assert_eq!(block_on(s.len(p)), Err(StoreError::NotFound), "{p}");
         }
         assert_eq!(block_on(s.len("/keep")), Ok(1), "not a datastore file");
-        assert!(!is_datastore_file("contacts3.49") && !is_datastore_file("contacts3.0"));
+        assert!(!is_datastore_file("contacts30") && !is_datastore_file("keep"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
