@@ -511,7 +511,12 @@ const ESP_BASE: u32 = 0x10000;
 /// 1237 KiB for ZephCore 1.19's route hold and flooded ACK of a repeated message (the two
 /// eight-entry tables, the route and wait in the ACK table, the path-return check): 656 bytes,
 /// measured 1,266,176 bytes against 1,265,520 before (built with the CI stand-in OTA key).
-const ESP_COMPANION_TARGET: u32 = 1237;
+/// Raised from 1237 to 1245 KiB for ZephCore 1.19.1's contacts chunk files, which keep a node's
+/// whole contact list when it moves between ZephCore 1.19.1 and EmberMesh: the chunk load, the
+/// changed-chunk save and the power-cut-safe conversion of ZephCore's single `contacts3`, about
+/// 9.2 KB on this image, measured 1,274,864 bytes against 1,265,680 before (CI stand-in key).
+/// The split-layout conversion of the nRF development builds is compiled out here.
+const ESP_COMPANION_TARGET: u32 = 1245;
 /// Warn target (KiB) of the ESP32-S3 repeater and room server (no uplink): 825 to 827 KiB with
 /// WiFi OTA (the target dates from 866 to 868 KiB). The WiFi driver blobs and the TCP/IP stack add
 /// about 380 KiB, the OTA slot writer, the package and image-key checks and the hotspot's session

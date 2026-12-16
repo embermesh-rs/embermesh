@@ -61,7 +61,7 @@ fn scenario(net: &mut Net, a: usize, b: usize) {
     net.run(8_000);
     assert!(
         net.sim
-            .read_file(a, "/contacts3")
+            .read_file(a, "/contacts3.000")
             .is_some_and(|f| !f.is_empty())
     );
     net.disconnect(a);

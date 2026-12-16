@@ -1,0 +1,313 @@
+state 0
+file contacts3 0-119
+end
+state 1
+file contacts3 0-119
+file contacts3.mig -
+end
+state 2
+file contacts3.004 -
+file contacts3 0-119
+file contacts3.mig -
+end
+state 3
+file contacts3.004 104-107
+file contacts3 0-119
+file contacts3.mig -
+end
+state 4
+file contacts3.004 104-111
+file contacts3 0-119
+file contacts3.mig -
+end
+state 5
+file contacts3.004 104-115
+file contacts3 0-119
+file contacts3.mig -
+end
+state 6
+file contacts3.004 104-119
+file contacts3 0-119
+file contacts3.mig -
+end
+state 7
+file contacts3.004 104-119
+file contacts3 0-103
+file contacts3.mig -
+end
+state 8
+file contacts3.003 -
+file contacts3.004 104-119
+file contacts3 0-103
+file contacts3.mig -
+end
+state 9
+file contacts3.003 78-81
+file contacts3.004 104-119
+file contacts3 0-103
+file contacts3.mig -
+end
+state 10
+file contacts3.003 78-85
+file contacts3.004 104-119
+file contacts3 0-103
+file contacts3.mig -
+end
+state 11
+file contacts3.003 78-89
+file contacts3.004 104-119
+file contacts3 0-103
+file contacts3.mig -
+end
+state 12
+file contacts3.003 78-93
+file contacts3.004 104-119
+file contacts3 0-103
+file contacts3.mig -
+end
+state 13
+file contacts3.003 78-97
+file contacts3.004 104-119
+file contacts3 0-103
+file contacts3.mig -
+end
+state 14
+file contacts3.003 78-101
+file contacts3.004 104-119
+file contacts3 0-103
+file contacts3.mig -
+end
+state 15
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-103
+file contacts3.mig -
+end
+state 16
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-77
+file contacts3.mig -
+end
+state 17
+file contacts3.002 -
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-77
+file contacts3.mig -
+end
+state 18
+file contacts3.002 52-55
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-77
+file contacts3.mig -
+end
+state 19
+file contacts3.002 52-59
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-77
+file contacts3.mig -
+end
+state 20
+file contacts3.002 52-63
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-77
+file contacts3.mig -
+end
+state 21
+file contacts3.002 52-67
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-77
+file contacts3.mig -
+end
+state 22
+file contacts3.002 52-71
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-77
+file contacts3.mig -
+end
+state 23
+file contacts3.002 52-75
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-77
+file contacts3.mig -
+end
+state 24
+file contacts3.002 52-77
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-77
+file contacts3.mig -
+end
+state 25
+file contacts3.002 52-77
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-51
+file contacts3.mig -
+end
+state 26
+file contacts3.001 -
+file contacts3.002 52-77
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-51
+file contacts3.mig -
+end
+state 27
+file contacts3.001 26-29
+file contacts3.002 52-77
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-51
+file contacts3.mig -
+end
+state 28
+file contacts3.001 26-33
+file contacts3.002 52-77
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-51
+file contacts3.mig -
+end
+state 29
+file contacts3.001 26-37
+file contacts3.002 52-77
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-51
+file contacts3.mig -
+end
+state 30
+file contacts3.001 26-41
+file contacts3.002 52-77
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-51
+file contacts3.mig -
+end
+state 31
+file contacts3.001 26-45
+file contacts3.002 52-77
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-51
+file contacts3.mig -
+end
+state 32
+file contacts3.001 26-49
+file contacts3.002 52-77
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-51
+file contacts3.mig -
+end
+state 33
+file contacts3.001 26-51
+file contacts3.002 52-77
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-51
+file contacts3.mig -
+end
+state 34
+file contacts3.001 26-51
+file contacts3.002 52-77
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-25
+file contacts3.mig -
+end
+state 35
+file contacts3.000 -
+file contacts3.001 26-51
+file contacts3.002 52-77
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-25
+file contacts3.mig -
+end
+state 36
+file contacts3.000 0-3
+file contacts3.001 26-51
+file contacts3.002 52-77
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-25
+file contacts3.mig -
+end
+state 37
+file contacts3.000 0-7
+file contacts3.001 26-51
+file contacts3.002 52-77
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-25
+file contacts3.mig -
+end
+state 38
+file contacts3.000 0-11
+file contacts3.001 26-51
+file contacts3.002 52-77
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-25
+file contacts3.mig -
+end
+state 39
+file contacts3.000 0-15
+file contacts3.001 26-51
+file contacts3.002 52-77
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-25
+file contacts3.mig -
+end
+state 40
+file contacts3.000 0-19
+file contacts3.001 26-51
+file contacts3.002 52-77
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-25
+file contacts3.mig -
+end
+state 41
+file contacts3.000 0-23
+file contacts3.001 26-51
+file contacts3.002 52-77
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-25
+file contacts3.mig -
+end
+state 42
+file contacts3.000 0-25
+file contacts3.001 26-51
+file contacts3.002 52-77
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3 0-25
+file contacts3.mig -
+end
+state 43
+file contacts3.000 0-25
+file contacts3.001 26-51
+file contacts3.002 52-77
+file contacts3.003 78-103
+file contacts3.004 104-119
+file contacts3.mig -
+end
+state 44
+file contacts3.000 0-25
+file contacts3.001 26-51
+file contacts3.002 52-77
+file contacts3.003 78-103
+file contacts3.004 104-119
+end
