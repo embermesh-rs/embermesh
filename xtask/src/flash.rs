@@ -18,7 +18,7 @@ use crate::table::{Chip, Role};
 use crate::{Error, Result, run};
 
 pub(crate) const SERIAL_DIR: &str = "/dev/serial/by-id";
-const DISK_DIR: &str = "/dev/disk/by-id";
+pub(crate) const DISK_DIR: &str = "/dev/disk/by-id";
 /// Prefix of the USB CDC port names of EmberMesh firmware.
 const CDC_PREFIX: &str = "usb-EmberMesh_";
 /// Prefix of the Adafruit UF2 bootloader drive names.

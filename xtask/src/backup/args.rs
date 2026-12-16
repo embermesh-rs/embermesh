@@ -81,6 +81,53 @@ pub enum BackupCommand {
     },
 }
 
+impl BackupCommand {
+    /// The board the command is about.
+    pub fn board(&self) -> Board {
+        match self {
+            BackupCommand::Backup { board, .. }
+            | BackupCommand::Restore { board, .. }
+            | BackupCommand::Recover { board, .. } => *board,
+        }
+    }
+
+    /// The command word, as typed.
+    pub fn verb(&self) -> &'static str {
+        match self {
+            BackupCommand::Backup { .. } => "backup",
+            BackupCommand::Restore { .. } => "restore",
+            BackupCommand::Recover { .. } => "recover",
+        }
+    }
+
+    /// The backup directory.
+    pub fn dir(&self) -> &std::path::Path {
+        match self {
+            BackupCommand::Backup { dir, .. }
+            | BackupCommand::Restore { dir, .. }
+            | BackupCommand::Recover { dir, .. } => dir,
+        }
+    }
+
+    /// The `--serial` value, if one was given.
+    pub fn serial(&self) -> Option<&str> {
+        match self {
+            BackupCommand::Backup { serial, .. }
+            | BackupCommand::Restore { serial, .. }
+            | BackupCommand::Recover { serial, .. } => serial.as_deref(),
+        }
+    }
+
+    /// Sets the `--serial` value.
+    pub fn set_serial(&mut self, value: String) {
+        match self {
+            BackupCommand::Backup { serial, .. }
+            | BackupCommand::Restore { serial, .. }
+            | BackupCommand::Recover { serial, .. } => *serial = Some(value),
+        }
+    }
+}
+
 /// The words of a command line, split into options and positionals.
 struct Words {
     serial: Option<String>,

@@ -10,8 +10,10 @@ mod dfu_pkg;
 mod elf;
 mod flash;
 mod image;
+mod menu;
 mod ota;
 mod otafix;
+mod pick;
 mod sign_manifest;
 mod table;
 
@@ -266,13 +268,54 @@ fn list_text() -> String {
     s
 }
 
+/// Asks which board when `--serial` is missing and this is a terminal; otherwise changes nothing.
+fn pick_serial(board: table::Board, what: &str, serial: &mut Option<String>) -> Result<()> {
+    if serial.is_none() {
+        pick::resolve(board, what)?.apply(serial);
+    }
+    Ok(())
+}
+
+/// [`pick_serial`] for `backup`, `restore` and `recover`; the summary names the directory.
+fn pick_backup(cmd: &mut backup::args::BackupCommand) -> Result<()> {
+    if cmd.serial().is_none() {
+        let what = pick::backup_what(cmd.verb(), cmd.board(), cmd.dir());
+        let mut serial = None;
+        pick::resolve(cmd.board(), &what)?.apply(&mut serial);
+        if let Some(s) = serial {
+            cmd.set_serial(s);
+        }
+    }
+    Ok(())
+}
+
 fn dispatch() -> Result<()> {
-    match cli::parse(std::env::args().skip(1))? {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // No command in a terminal: the menu. Anywhere else it prints the usage, as before.
+    if args.is_empty() && pick::interactive() {
+        return menu::run(&root());
+    }
+    match cli::parse(args)? {
+        cli::Command::Menu => menu::run(&root())?,
         cli::Command::Help => write_text(std::io::stdout().lock(), &format!("{}\n", cli::USAGE))?,
         cli::Command::List => write_text(std::io::stdout().lock(), &list_text())?,
         cli::Command::Build(args) => build(&args)?,
-        cli::Command::Flash(args) => flash::flash(&root(), &args)?,
-        cli::Command::FlashImage(a) => {
+        cli::Command::Flash(mut args) => {
+            // `xtask flash` refuses the wipe image itself; do not ask about a board first.
+            if args.image.role != table::Role::Wipe {
+                let what = format!(
+                    "flash {} ({}{})",
+                    args.image.role,
+                    args.image.stem(args.dev),
+                    if args.dev { ", DEV build" } else { "" }
+                );
+                pick_serial(args.image.board, &what, &mut args.serial)?;
+            }
+            flash::flash(&root(), &args)?
+        }
+        cli::Command::FlashImage(mut a) => {
+            let what = format!("flash {}", a.elf.display());
+            pick_serial(a.board, &what, &mut a.serial)?;
             let esp = backup::esp32s3::FlashOpts {
                 erase_data: a.erase_data,
                 backup: a.backup.as_deref(),
@@ -280,7 +323,10 @@ fn dispatch() -> Result<()> {
             backup::flash_elf(&root(), a.board, &a.elf, a.serial.as_deref(), &esp)?;
         }
         cli::Command::FlashForeign(a) => flash::flash_foreign(&root(), &a)?,
-        cli::Command::Backup(cmd) => backup::run(&root(), &cmd)?,
+        cli::Command::Backup(mut cmd) => {
+            pick_backup(&mut cmd)?;
+            backup::run(&root(), &cmd)?
+        }
         cli::Command::BackupSeal(a) => backup::sealed::run_seal(&a.dir, &a.file, a.pass)?,
         cli::Command::BackupOpen(a) => backup::sealed::run_open(&a.file, &a.dir, a.pass)?,
         cli::Command::Sign(a) => ota::sign_files(&a.files, &a.key)?,
@@ -463,6 +509,28 @@ mod tests {
         write_text(&mut buf, "abc").unwrap();
         assert_eq!(buf, b"abc");
         assert_eq!(list_text().lines().count(), IMAGES.len() + 1);
+    }
+
+    #[test]
+    fn without_a_terminal_the_serial_stays_as_given() {
+        // `cargo test` has no terminal on stdin, so the picker is skipped.
+        assert!(!pick::interactive());
+        let mut s = None;
+        pick_serial(Board::Xiao, "flash", &mut s).unwrap();
+        assert_eq!(s, None);
+        let mut s = Some("X".to_owned());
+        pick_serial(Board::Xiao, "flash", &mut s).unwrap();
+        assert_eq!(s.as_deref(), Some("X"));
+        for sub in ["backup", "restore", "recover"] {
+            let mut c = backup::args::parse(sub, ["xiao", "/d"].map(String::from)).unwrap();
+            pick_backup(&mut c).unwrap();
+            assert_eq!(c.serial(), None, "{sub}");
+            let mut c =
+                backup::args::parse(sub, ["xiao", "/d", "--serial", "ABCD"].map(String::from))
+                    .unwrap();
+            pick_backup(&mut c).unwrap();
+            assert_eq!(c.serial(), Some("ABCD"), "{sub}");
+        }
     }
 
     #[test]
