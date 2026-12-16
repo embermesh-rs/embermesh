@@ -251,7 +251,7 @@ impl CliHost for Mock {
         let limit = self.limit.as_deref_mut()?;
         self.dead
             .as_deref_mut()?
-            .run_cli(line, cap, 0, &mut self.prefs, limit, 0)
+            .run_cli(line, cap, 0, &mut self.prefs, limit)
     }
     fn core_stats(&mut self) -> Option<CoreStats> {
         Some(CoreStats {
@@ -960,7 +960,7 @@ fn filter_command_of_the_repeater() {
 fn filter_rate_of_the_repeater() {
     let mut m = Mock::repeater();
     assert_eq!(m.prefs.req_limit, 1);
-    let status = "> on, keys 0/32, limited 0, refused req:0 anon:0";
+    let status = "> on, keys 0/32, refused req:0 anon:0";
     eq(&mut m, "filter rate", status);
     eq(&mut m, "filter rate status", status);
     eq(&mut m, "  filter   rate   ", status);
@@ -968,7 +968,7 @@ fn filter_rate_of_the_repeater() {
     eq_remote(
         &mut m,
         "ab|filter rate",
-        "ab|> on, keys 0/32, limited 0, refused req:0 anon:0",
+        "ab|> on, keys 0/32, refused req:0 anon:0",
     );
     eq(
         &mut m,
@@ -987,7 +987,11 @@ fn filter_rate_of_the_repeater() {
     let (r, fx) = run(&mut m, "filter rate off", 0);
     assert_eq!(r, "OK - rate limit off");
     assert!(saved(&fx) && m.prefs.req_limit == 0);
-    eq(&mut m, "filter rate", "> off");
+    eq(
+        &mut m,
+        "filter rate",
+        "> off, keys 0/32, refused req:0 anon:0",
+    );
     let (r, fx) = run(&mut m, "filter rate off", 0);
     assert_eq!(r, "OK - rate limit off");
     assert!(!saved(&fx));

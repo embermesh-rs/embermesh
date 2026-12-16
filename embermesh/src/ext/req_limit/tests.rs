@@ -259,9 +259,9 @@ fn a_throttled_class_outlives_newcomers() {
         g.take(&req(0x81, i), u16::from(i), SELF);
     }
     g.take(&req(0x82, 0), 40, SELF);
-    let gone = (0..SLOTS).filter(|&i| g.slot(i).dst == 0x82).count();
+    let gone = (0..SLOTS).filter(|&i| g.slot(i).id[1] == 0x82).count();
     assert_eq!(gone, 1);
-    let first = (0..SLOTS).filter(|&i| g.slot(i).dst == 0x81 && g.slot(i).key[0] == 0);
+    let first = (0..SLOTS).filter(|&i| g.slot(i).id[1] == 0x81 && g.slot(i).id[2] == 0);
     assert_eq!(first.count(), 0, "the longest idle of the fullest went");
     assert_eq!(g.num_used(), SLOTS);
 }
@@ -310,7 +310,7 @@ fn counters_clear_with_the_stats() {
     assert_eq!((f.refused_req(), f.refused_anon()), (0, 0));
     assert_eq!(
         run(&mut f, "filter rate", t, true).1,
-        "> on, keys 2/32, limited 2, refused req:0 anon:0"
+        "> on, keys 2/32, refused req:0 anon:0"
     );
     assert_eq!(f.num_used(), 2, "the table stays");
 }
@@ -321,22 +321,22 @@ fn status_on_off_and_the_errors() {
     let mut t = 0;
     assert_eq!(
         run(&mut f, "filter rate", 0, true),
-        (
-            Cmd::Done,
-            "> on, keys 0/32, limited 0, refused req:0 anon:0".into()
-        )
+        (Cmd::Done, "> on, keys 0/32, refused req:0 anon:0".into())
     );
     send(&mut f, &req(0x80, 1), &mut t, 32, 0);
     send(&mut f, &anon(0x80, 1), &mut t, 21, 0);
-    let want = "> on, keys 2/32, limited 2, refused req:12 anon:1";
+    let want = "> on, keys 2/32, refused req:12 anon:1";
     assert_eq!(run(&mut f, "filter rate status", t, true).1, want);
     assert_eq!(run(&mut f, "  filter   rate  status  ", t, true).1, want);
     // Refilled by the clock, not limited any more.
     assert_eq!(
         run(&mut f, "filter rate", t + 30, true).1,
-        "> on, keys 2/32, limited 0, refused req:12 anon:1"
+        "> on, keys 2/32, refused req:12 anon:1"
     );
-    assert_eq!(run(&mut f, "filter rate", t, false).1, "> off");
+    assert_eq!(
+        run(&mut f, "filter rate", t, false).1,
+        "> off, keys 2/32, refused req:12 anon:1"
+    );
     assert_eq!(
         run(&mut f, "filter rate on", t, false),
         (Cmd::On, "OK - rate limit on".into())
@@ -360,14 +360,6 @@ fn status_on_off_and_the_errors() {
             "{bad}"
         );
     }
-}
-
-#[test]
-fn status_is_cut_to_the_reply_room() {
-    let mut f = ReqLimit::new();
-    let mut out = String::<161>::new();
-    f.command(b"filter rate status", &mut out, 10, 0, true);
-    assert_eq!(out.as_str(), "> on, key");
 }
 
 #[test]
@@ -439,7 +431,7 @@ fn fuzz_random_packets() {
             assert!(a.tokens() <= BURST);
             assert!((i + 1..SLOTS).all(|j| {
                 let b = f.slot(j);
-                !b.used() || (b.flags, b.dst, b.key, b.len) != (a.flags, a.dst, a.key, a.len)
+                !b.used() || b.id != a.id
             }));
         }
     }

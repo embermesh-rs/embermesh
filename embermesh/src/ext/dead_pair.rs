@@ -605,8 +605,7 @@ impl DeadPairFilter {
     /// Runs `filter ...` for a CLI host: a changed switch is stored in `prefs` and the mask
     /// says what to save; the reply text is borrowed from the filter's own buffer. `None` if
     /// the line is not a filter command. `cap` is the room for the reply, `now` the filter's
-    /// minute clock. `filter rate ...` is the request rate limiter's (`limit`, on its own
-    /// seconds clock `limit_s`) and shares the reply buffer.
+    /// minute clock. `filter rate ...` is the request rate limiter's (`limit`) and shares the reply buffer.
     pub fn run_cli(
         &mut self,
         line: &[u8],
@@ -614,13 +613,13 @@ impl DeadPairFilter {
         now: u16,
         prefs: &mut crate::prefs::NodePrefs,
         limit: &mut super::req_limit::ReqLimit,
-        limit_s: u16,
     ) -> Option<(crate::effects::SaveMask, &str)> {
         let mut out = core::mem::take(&mut self.reply);
-        let mut res = limit.command(line, &mut out, cap, limit_s, prefs.req_limit != 0);
+        let arg = filter_arg(line)?;
+        let mut res = limit.command_arg(arg, &mut out, prefs.req_limit != 0);
         let mut switch = &mut prefs.req_limit;
         if res == Cmd::NotOurs {
-            res = self.command(line, &mut out, cap, now, prefs.fwd_filter != 0);
+            res = self.command_arg(arg, &mut out, cap, now, prefs.fwd_filter != 0);
             switch = &mut prefs.fwd_filter;
         }
         self.reply = out;
@@ -651,17 +650,21 @@ impl DeadPairFilter {
         now: u16,
         enabled: bool,
     ) -> Cmd {
-        let line = skip_spaces(line);
-        let Some(rest) = line.strip_prefix(b"filter") else {
-            return Cmd::NotOurs;
-        };
-        if !rest.is_empty() && rest[0] != b' ' {
-            return Cmd::NotOurs;
+        match filter_arg(line) {
+            Some(arg) => self.command_arg(arg, out, cap, now, enabled),
+            None => Cmd::NotOurs,
         }
-        let mut arg = skip_spaces(rest);
-        while let Some((b' ', head)) = arg.split_last() {
-            arg = head;
-        }
+    }
+
+    /// As [`command`](Self::command) for the argument of a line that [`filter_arg`] accepted.
+    fn command_arg<const N: usize>(
+        &mut self,
+        arg: &[u8],
+        out: &mut String<N>,
+        cap: usize,
+        now: u16,
+        enabled: bool,
+    ) -> Cmd {
         out.clear();
         match arg {
             b"" | b"status" => {
@@ -710,69 +713,71 @@ impl DeadPairFilter {
 
     /// Dead pairs, most refused first: `b1>80 r47 5m` (refused, last heard).
     fn list_dead<const N: usize>(&self, out: &mut String<N>, cap: usize, now: u16) {
-        let mut shown = [false; SLOTS];
-        let _ = out.push('>');
-        let mut listed = 0;
-        loop {
-            let mut best: Option<usize> = None;
-            for (i, s) in self.slots.iter().enumerate() {
-                if shown[i] || s.flags & (F_USED | F_DEAD) != (F_USED | F_DEAD) {
-                    continue;
-                }
-                if best.is_none_or(|b| s.refused > self.slots[b].refused) {
-                    best = Some(i);
-                }
-            }
-            let Some(b) = best else { break };
-            shown[b] = true;
-            let s = &self.slots[b];
-            let mut item = String::<32>::new();
-            let _ = write!(item, "{} r{} ", PairFmt(s), s.refused);
-            fmt_age(&mut item, age(now, s.t_use));
-            if !append_item(out, cap, &item) {
-                return;
-            }
-            listed += 1;
-        }
-        if listed == 0 {
-            out.clear();
-            let _ = out.push_str("> (none)");
-        }
+        self.list(
+            out,
+            cap,
+            now,
+            |s| (s.flags & (F_USED | F_DEAD) == (F_USED | F_DEAD)).then_some(s.refused),
+            |item, s, now| {
+                let _ = write!(item, "{} r{} ", PairFmt(s), s.refused);
+                fmt_age(item, age(now, s.t_use));
+            },
+        );
     }
 
     /// Busiest pairs first: `22>67 40/h dead`, `ec>bc 12/h`, `5f>80 2/h u5`. The rate is the
     /// hourly-halved count over two.
     fn list_top<const N: usize>(&self, out: &mut String<N>, cap: usize) {
+        self.list(
+            out,
+            cap,
+            0,
+            |s| (s.flags & F_USED != 0).then_some(u16::from(s.rate)),
+            |item, s, _| {
+                let _ = write!(
+                    item,
+                    "{} {}{}/h",
+                    PairFmt(s),
+                    u32::from(s.rate).div_ceil(2),
+                    if s.rate == 255 { "+" } else { "" }
+                );
+                if s.flags & F_DEAD != 0 {
+                    let _ = item.push_str(" dead");
+                } else if s.streak > 0 {
+                    let _ = write!(item, " u{}", s.streak);
+                }
+            },
+        );
+    }
+
+    /// The pairs `key` picks, the largest key first (the first of equals), each as the text
+    /// `item` writes, in the reply `out` of room `cap`; `> (none)` if there are none.
+    fn list<const N: usize>(
+        &self,
+        out: &mut String<N>,
+        cap: usize,
+        now: u16,
+        key: fn(&Slot) -> Option<u16>,
+        item: fn(&mut String<32>, &Slot, u16),
+    ) {
         let mut shown = [false; SLOTS];
         let _ = out.push('>');
         let mut listed = 0;
         loop {
-            let mut best: Option<usize> = None;
+            let mut best: Option<(usize, u16)> = None;
             for (i, s) in self.slots.iter().enumerate() {
-                if shown[i] || s.flags & F_USED == 0 {
-                    continue;
-                }
-                if best.is_none_or(|b| s.rate > self.slots[b].rate) {
-                    best = Some(i);
+                if let Some(k) = key(s)
+                    && !shown[i]
+                    && best.is_none_or(|(_, b)| k > b)
+                {
+                    best = Some((i, k));
                 }
             }
-            let Some(b) = best else { break };
+            let Some((b, _)) = best else { break };
             shown[b] = true;
-            let s = &self.slots[b];
-            let mut item = String::<32>::new();
-            let _ = write!(
-                item,
-                "{} {}{}/h",
-                PairFmt(s),
-                u32::from(s.rate).div_ceil(2),
-                if s.rate == 255 { "+" } else { "" }
-            );
-            if s.flags & F_DEAD != 0 {
-                let _ = item.push_str(" dead");
-            } else if s.streak > 0 {
-                let _ = write!(item, " u{}", s.streak);
-            }
-            if !append_item(out, cap, &item) {
+            let mut text = String::<32>::new();
+            item(&mut text, &self.slots[b], now);
+            if !append_item(out, cap, &text) {
                 return;
             }
             listed += 1;
@@ -801,6 +806,20 @@ impl core::fmt::Display for PairFmt<'_> {
             write!(f, "{:02x}>{:02x}", s.key[0], s.dst)
         }
     }
+}
+
+/// The argument of a `filter ...` line (white space around it removed), `None` if the line is
+/// not a filter command.
+pub(crate) fn filter_arg(line: &[u8]) -> Option<&[u8]> {
+    let rest = skip_spaces(line).strip_prefix(b"filter")?;
+    if !rest.is_empty() && rest[0] != b' ' {
+        return None;
+    }
+    let mut arg = skip_spaces(rest);
+    while let Some((b' ', head)) = arg.split_last() {
+        arg = head;
+    }
+    Some(arg)
 }
 
 pub(crate) fn skip_spaces(mut s: &[u8]) -> &[u8] {

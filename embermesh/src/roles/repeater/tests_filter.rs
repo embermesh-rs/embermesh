@@ -268,7 +268,7 @@ fn a_burst_of_twenty_is_forwarded_and_the_rest_is_not() {
     assert!(got[..20].iter().all(|&g| g));
     assert_eq!(
         say(&mut w, "filter rate"),
-        "> on, keys 1/32, limited 1, refused req:5 anon:0"
+        "> on, keys 1/32, refused req:5 anon:0"
     );
     // The dead-pair filter only saw what was forwarded.
     assert_eq!(w.nodes[0].role.handler().dead_pair.slot(0).streak, 20);
@@ -288,7 +288,10 @@ fn off_tracks_nothing_and_forwards_everything() {
     for i in 0..25u8 {
         assert!(send_now(&mut w, &flood_req(dst, src, i)));
     }
-    assert_eq!(say(&mut w, "filter rate"), "> off");
+    assert_eq!(
+        say(&mut w, "filter rate"),
+        "> off, keys 0/32, refused req:0 anon:0"
+    );
     assert_eq!(w.nodes[0].role.handler().req_limit.num_used(), 0);
     // On again: a fresh table, nothing remembered.
     w.fx.clear();
@@ -316,7 +319,7 @@ fn a_remote_admin_runs_filter_rate_with_the_request_tag() {
     let r = replies_to(&w, 0, &c, t);
     assert_eq!(
         c_str(&r[0].1[5..]),
-        b"ab|> on, keys 0/32, limited 0, refused req:0 anon:0"
+        b"ab|> on, keys 0/32, refused req:0 anon:0"
     );
     let t = w.t;
     w.inject(0, &c.txt(&rep, 301, TXT_TYPE_CLI_DATA, "filter rate off"));

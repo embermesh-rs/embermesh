@@ -208,7 +208,7 @@ are not authenticated. See [differences.md](differences.md#repeater-request-rate
 
 | Command | Reply or effect |
 |---|---|
-| `filter rate`, `filter rate status` | `> on, keys 5/32, limited 2, refused req:12 anon:340`: the switch, kinds tracked, kinds with no request left now, requests and logins refused since boot or `clear stats`. `> off` when switched off |
+| `filter rate`, `filter rate status` | `> on, keys 5/32, refused req:12 anon:340`: the switch, kinds tracked, requests and logins refused since boot or `clear stats`. `off` instead of `on` when switched off |
 | `filter rate on`, `filter rate off` | `OK - rate limit on`, `OK - rate limit off`. Default **on**. Off forgets every kind and forwards everything. Saved in `prefs.json` only when it changes |
 
 Any other argument replies `Err - filter rate [on|off|status]`. The table is not saved: a restart

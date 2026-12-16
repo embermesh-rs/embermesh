@@ -29,7 +29,7 @@ use heapless::String;
 use meshcore::consts::{PAYLOAD_TYPE_ANON_REQ, PAYLOAD_TYPE_REQ, PUB_KEY_SIZE};
 use meshcore::packet::Packet;
 
-use super::dead_pair::{Cmd, skip_spaces, truncate};
+use super::dead_pair::{Cmd, skip_spaces};
 
 /// Classes tracked.
 pub const SLOTS: usize = 32;
@@ -52,14 +52,10 @@ const HS_SHIFT: u8 = 3;
 /// One tracked class. 10 bytes (nine of data, one of padding for the 16-bit clock).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Slot {
-    /// `F_*` bits, and the first hop's hash size less one at [`HS_SHIFT`].
-    flags: u8,
-    /// The target's hash byte.
-    dst: u8,
-    /// `REQ`: the source byte, then zeros. `ANON_REQ`: the first hop's bytes (up to three).
-    key: [u8; 3],
-    /// The payload length.
-    len: u8,
+    /// What the class is, one comparison: `F_*` bits and the first hop's hash size less one at
+    /// [`HS_SHIFT`]; the target's hash byte; `REQ`: the source byte then zeros, `ANON_REQ`: the
+    /// first hop's bytes (up to three); the payload length.
+    id: [u8; 6],
     /// Seconds clock of the last token accounting.
     t: u16,
     /// Requests left.
@@ -97,24 +93,24 @@ fn tokens_at(s: &Slot, now: u16) -> u8 {
 }
 
 /// The class of a packet: flags (without `F_USED`), destination, key bytes, length.
-fn class_of(pkt: &Packet) -> Option<(u8, u8, [u8; 3], u8)> {
+fn class_of(pkt: &Packet) -> Option<[u8; 6]> {
     let pl = pkt.payload.get(..usize::from(pkt.payload_len))?;
     let len = pkt.payload_len;
     match (pkt.payload_type(), pl) {
-        (PAYLOAD_TYPE_REQ, &[dst, src, ..]) => Some((0, dst, [src, 0, 0], len)),
+        (PAYLOAD_TYPE_REQ, &[dst, src, ..]) => Some([F_USED, dst, src, 0, 0, len]),
         (PAYLOAD_TYPE_ANON_REQ, &[dst, ..]) if pl.len() > PUB_KEY_SIZE => {
             if pkt.path_byte_len() == 0 {
-                return Some((F_ANON | F_ZERO_HOP, dst, [0; 3], len));
+                return Some([F_USED | F_ANON | F_ZERO_HOP, dst, 0, 0, 0, len]);
             }
             let hs = pkt.path_hash_size();
             let hop = pkt.path.get(..usize::from(hs.min(3)))?;
-            let mut key = [0; 3];
-            for (k, h) in key.iter_mut().zip(hop) {
+            let mut id = [F_USED, dst, 0, 0, 0, len];
+            for (k, h) in id[2..5].iter_mut().zip(hop) {
                 *k = *h;
             }
             // The hash size is 1 to 4 (`hs - 1` is two bits).
-            let flags = F_ANON | (((hs - 1) & 3) << HS_SHIFT);
-            Some((flags, dst, key, len))
+            id[0] |= F_ANON | (((hs - 1) & 3) << HS_SHIFT);
+            Some(id)
         }
         _ => None,
     }
@@ -125,10 +121,7 @@ impl ReqLimit {
     pub const fn new() -> Self {
         Self {
             slots: [Slot {
-                flags: 0,
-                dst: 0,
-                key: [0; 3],
-                len: 0,
+                id: [0; 6],
                 t: 0,
                 tokens: 0,
             }; SLOTS],
@@ -145,28 +138,21 @@ impl ReqLimit {
         if !pkt.is_route_flood() {
             return false;
         }
-        let Some((kflags, dst, key, len)) = class_of(pkt) else {
+        let Some(id) = class_of(pkt) else {
             return false;
         };
         // For these two types that is what `dead_pair::is_addressed_to` tests.
-        if dst == self_hash {
+        if id[1] == self_hash {
             return false;
         }
-        let want = F_USED | kflags;
         // Forget classes idle for a full refill, then look for this one.
         self.expire(now);
-        let found = self
-            .slots
-            .iter()
-            .position(|s| s.flags == want && s.dst == dst && s.key == key && s.len == len);
+        let found = self.slots.iter().position(|s| s.id == id);
         let i = found.unwrap_or_else(|| {
             let i = self.victim(now);
             if let Some(s) = self.slots.get_mut(i) {
                 *s = Slot {
-                    flags: want,
-                    dst,
-                    key,
-                    len,
+                    id,
                     t: now,
                     tokens: BURST,
                 };
@@ -177,15 +163,15 @@ impl ReqLimit {
             return false;
         };
         let n = age(now, s.t) / REFILL_S;
+        s.tokens = tokens_at(s, now);
         if n > 0 {
-            s.tokens = tokens_at(s, now);
             s.t = s.t.wrapping_add(n * REFILL_S);
             if s.tokens == BURST {
                 s.t = now;
             }
         }
         if s.tokens == 0 {
-            let c = &mut self.refused[usize::from(s.flags >> 1 & 1)];
+            let c = &mut self.refused[usize::from(s.id[0] >> 1 & 1)];
             *c = c.wrapping_add(1);
             return true;
         }
@@ -196,16 +182,16 @@ impl ReqLimit {
     }
 
     /// The slot for a new class: a free one, else the one with the most tokens after its refill
-    /// (so a throttled class goes last), the longest idle among equals.
+    /// (so a throttled class goes last), the first among equals.
     fn victim(&self, now: u16) -> usize {
-        let mut best = (0, (0, 0));
+        let mut best = (0, 0);
         for (i, s) in self.slots.iter().enumerate() {
-            if s.flags & F_USED == 0 {
+            if s.id[0] & F_USED == 0 {
                 return i;
             }
-            let rank = (tokens_at(s, now), age(now, s.t));
-            if i == 0 || rank > best.1 {
-                best = (i, rank);
+            let tokens = tokens_at(s, now);
+            if tokens > best.1 {
+                best = (i, tokens);
             }
         }
         best.0
@@ -227,13 +213,12 @@ impl ReqLimit {
     /// otherwise look young again when the 16-bit clock wraps.
     pub fn hourly(&mut self, now: u16) {
         self.expire(now);
-        self.last = 0;
     }
 
     /// Frees the classes idle for [`FULL_S`] or more.
     fn expire(&mut self, now: u16) {
         for s in &mut self.slots {
-            if s.flags & F_USED != 0 && age(now, s.t) >= FULL_S {
+            if s.id[0] & F_USED != 0 && age(now, s.t) >= FULL_S {
                 *s = Slot::default();
             }
         }
@@ -241,7 +226,7 @@ impl ReqLimit {
 
     /// Forgets every class (the limiter was switched off). The counters stay.
     pub fn clear(&mut self) {
-        self.slots = [Slot::default(); SLOTS];
+        self.slots.fill(Slot::default());
         self.last = 0;
     }
 
@@ -250,25 +235,16 @@ impl ReqLimit {
         self.refused = [0; 2];
     }
 
-    /// Classes tracked, and of those the ones with no request left at `now`.
-    pub fn counts(&self, now: u16) -> (usize, usize) {
-        let used = self.slots.iter().filter(|s| s.flags & F_USED != 0);
-        (
-            used.clone().count(),
-            used.filter(|s| tokens_at(s, now) == 0).count(),
-        )
-    }
-
     /// Classes tracked.
-    #[cfg(any(test, feature = "testkit"))]
     pub fn num_used(&self) -> usize {
-        self.counts(0).0
+        self.slots.iter().filter(|s| s.id[0] & F_USED != 0).count()
     }
 
     /// Classes with no request left at `now`.
     #[cfg(any(test, feature = "testkit"))]
     pub fn num_limited(&self, now: u16) -> usize {
-        self.counts(now).1
+        let used = self.slots.iter().filter(|s| s.id[0] & F_USED != 0);
+        used.filter(|s| tokens_at(s, now) == 0).count()
     }
 
     /// `REQ` refused since the counters were cleared.
@@ -285,44 +261,47 @@ impl ReqLimit {
     /// line belongs to the dead-pair filter); the reply goes to `out` (at most `cap - 1`
     /// characters). [`Cmd::On`] and [`Cmd::Off`] ask the caller to store the switch; off also
     /// empties the table here.
+    #[cfg(test)]
     pub fn command<const N: usize>(
         &mut self,
         line: &[u8],
         out: &mut String<N>,
-        cap: usize,
-        now: u16,
+        _cap: usize,
+        _now: u16,
         enabled: bool,
     ) -> Cmd {
-        let Some(rest) = skip_spaces(line).strip_prefix(b"filter") else {
+        match super::dead_pair::filter_arg(line) {
+            Some(arg) => self.command_arg(arg, out, enabled),
+            None => Cmd::NotOurs,
+        }
+    }
+
+    /// As [`command`](Self::command) for the argument of a line that
+    /// [`filter_arg`](super::dead_pair::filter_arg) accepted.
+    pub(super) fn command_arg<const N: usize>(
+        &mut self,
+        arg: &[u8],
+        out: &mut String<N>,
+        enabled: bool,
+    ) -> Cmd {
+        let Some(rest) = arg.strip_prefix(b"rate") else {
             return Cmd::NotOurs;
         };
-        if rest.first() != Some(&b' ') {
+        if rest.first().is_some_and(|&b| b != b' ') {
             return Cmd::NotOurs;
         }
-        let Some(rest) = skip_spaces(rest).strip_prefix(b"rate") else {
-            return Cmd::NotOurs;
-        };
-        if !rest.is_empty() && rest[0] != b' ' {
-            return Cmd::NotOurs;
-        }
-        let mut arg = skip_spaces(rest);
-        while let Some((b' ', head)) = arg.split_last() {
-            arg = head;
-        }
+        let arg = skip_spaces(rest);
         out.clear();
         match arg {
             b"" | b"status" => {
-                if enabled {
-                    let (used, limited) = self.counts(now);
-                    let _ = write!(
-                        out,
-                        "> on, keys {used}/{SLOTS}, limited {limited}, refused req:{} anon:{}",
-                        self.refused[0], self.refused[1]
-                    );
-                } else {
-                    let _ = out.push_str("> off");
-                }
-                truncate(out, cap);
+                let used = self.num_used();
+                let _ = write!(
+                    out,
+                    "> {}, keys {used}/{SLOTS}, refused req:{} anon:{}",
+                    if enabled { "on" } else { "off" },
+                    self.refused[0],
+                    self.refused[1]
+                );
                 Cmd::Done
             }
             b"on" => {
@@ -365,7 +344,7 @@ impl Slot {
 
     /// The slot is in use.
     pub fn used(&self) -> bool {
-        self.flags & F_USED != 0
+        self.id[0] & F_USED != 0
     }
 }
 

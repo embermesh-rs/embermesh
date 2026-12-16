@@ -460,7 +460,7 @@ changes what a repeater forwards compared with ZephCore.
   pair's requests and does not use up the pair's hourly probe. A request the dead-pair filter then
   refuses gets its token back.
 - **32 kinds are tracked**, 10 bytes each. A new kind takes a free slot, else the one with the most
-  tokens (the longest idle among equals); a kind that is being limited is evicted last. A kind idle
+  tokens (the first among equals); a kind that is being limited is evicted last. A kind idle
   for 10 minutes is forgotten. The clock is seconds of uptime on a 16-bit counter.
 - **Nothing is saved.** The table is empty after a restart: the 10-minute horizon is shorter than
   most restarts, and a saved table could only hold a client back after its reboot.
