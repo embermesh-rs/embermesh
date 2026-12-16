@@ -198,6 +198,15 @@ impl Board {
         matches!(self, Board::Xiao54Lr2021)
     }
 
+    /// The chip the board carries.
+    pub const fn chip(self) -> Chip {
+        match self {
+            Board::Xiao54 | Board::Xiao54Lr2021 => Chip::Nrf54l15,
+            Board::XiaoEsp32s3 | Board::Rak3112 | Board::LilygoTdeck => Chip::Esp32s3,
+            _ => Chip::Nrf52840,
+        }
+    }
+
     /// Looks a board up by its canonical name or short alias.
     pub fn parse(s: &str) -> Option<Board> {
         Board::ALL
@@ -455,16 +464,11 @@ const fn img(
     base: u32,
     target_kib: u32,
 ) -> Image {
-    let chip = match board {
-        Board::Xiao54 | Board::Xiao54Lr2021 => Chip::Nrf54l15,
-        Board::XiaoEsp32s3 | Board::Rak3112 | Board::LilygoTdeck => Chip::Esp32s3,
-        _ => Chip::Nrf52840,
-    };
     Image {
         board,
         role,
         bin,
-        chip,
+        chip: board.chip(),
         features,
         base,
         target_kib,
