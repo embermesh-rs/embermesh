@@ -207,14 +207,17 @@ fn what_is_out_of_scope_is_never_refused_or_tracked() {
 #[test]
 fn a_path_cut_short_is_exempt() {
     let mut f = ReqLimit::new();
-    // Hash size 4 (invalid on the air) with the path array too small is never reached, but a
-    // count of hops beyond the stored bytes must not panic.
+    // A payload length beyond the buffer is exempt: refused nothing, tracked nothing.
     let mut p = anon_path(0x80, 4, &[1, 2, 3, 4], 63, 60);
     p.payload_len = 255;
-    let _ = f.take(&p, 0, SELF);
+    assert!(!f.take(&p, 0, SELF));
+    assert_eq!(f.num_used(), 0);
+    // An out-of-range hop count is still read through the 64-byte path array (the first hop
+    // is there), so it is a tracked class and nothing panics; there is no shorter path to cut.
     let mut q = anon_path(0x80, 1, &[1], 63, 60);
     q.path_len = 0xFF;
-    let _ = f.take(&q, 0, SELF);
+    assert!(!f.take(&q, 0, SELF));
+    assert_eq!(f.num_used(), 1);
 }
 
 #[test]
@@ -253,16 +256,20 @@ fn a_throttled_class_outlives_newcomers() {
     }
     assert_eq!(f.num_used(), SLOTS);
     assert!(f.take(&hot, t, SELF), "still throttled, not evicted");
-    // Among equals the longest idle goes first.
+    // Among equally full classes the first slot goes, whatever its age. The first newcomer
+    // takes slot 0 and is then the youngest class; the second newcomer takes slot 0 again.
     let mut g = ReqLimit::new();
     for i in 0..SLOTS as u8 {
-        g.take(&req(0x81, i), u16::from(i), SELF);
+        g.take(&req(0x81, i), 0, SELF);
     }
-    g.take(&req(0x82, 0), 40, SELF);
-    let gone = (0..SLOTS).filter(|&i| g.slot(i).id[1] == 0x82).count();
-    assert_eq!(gone, 1);
-    let first = (0..SLOTS).filter(|&i| g.slot(i).id[1] == 0x81 && g.slot(i).id[2] == 0);
-    assert_eq!(first.count(), 0, "the longest idle of the fullest went");
+    g.take(&req(0x82, 0), 25, SELF);
+    assert_eq!(g.slot(0).id[1], 0x82);
+    g.take(&req(0x83, 0), 26, SELF);
+    assert_eq!(g.slot(0).id[1], 0x83, "the youngest was evicted, by index");
+    assert!(
+        (1..SLOTS).all(|i| g.slot(i).id[1] == 0x81),
+        "no other was touched"
+    );
     assert_eq!(g.num_used(), SLOTS);
 }
 
