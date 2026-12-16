@@ -882,6 +882,12 @@ the two in place. It is released for the XIAO ESP32-S3 (the RAK3112 one is dev a
    build that keeps these images about 245 KiB smaller. A broker that needs another suite or only
    TLS 1.3 cannot connect, and a certificate chain using P-521 no longer works. Chains signed with
    SHA-1 or RSA-PSS still connect and verify.
+   The library also keeps smaller TLS record buffers than its default (8 KiB for what the broker
+   sends, 2 KiB for what the node sends, against 16 KiB each), which cuts about 22 KiB of heap from
+   each broker session (calculated from the library's buffer formula; the effect on the free heap
+   is not yet measured on a node). A broker whose certificate message is over 8 KiB in one TLS
+   record cannot connect (`tls: handshake failed` in the log): ordinary public chains are well under
+   that, and MQTT traffic is small records. The certificate check and the cipher suites are unchanged.
 4. **Typed secrets echo as `*`** (`set wifi.psk`, `set wifi.pwd`, `set mqtt.password`, `set mqttN.password`,
    `password`, `set guest.password`, `set ro.password`, `set prv.key`, also behind a leading `xx|` tag).
    ZephCore echoes them.

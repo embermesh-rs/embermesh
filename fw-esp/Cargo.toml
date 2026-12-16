@@ -296,7 +296,7 @@ ota-ap = ["ota"]
 psram = []
 # The WiFi station, SNTP and TLS on top of `net`, plus `ota`: the images with the broker uplink.
 # MbedTLS is the `tls-min` profile below.
-wifi = ["wifi-station", "tls-min"]
+wifi = ["wifi-station", "tls-min", "tls-small-records"]
 # The MbedTLS profile of the uplink and observer images, built from C with the Xtensa GCC (needs
 # CMake and libclang too). A TLS 1.2 client with SNI, ECDHE-ECDSA and ECDHE-RSA with AES-GCM,
 # SHA-256 and SHA-384, P-256 and P-384, X.509/PEM parsing and RSA/ECDSA certificate checks.
@@ -331,6 +331,17 @@ tls-min = [
     "mbedtls-rs/alg-rsa",
     "mbedtls-rs/curve-secp256r1",
     "mbedtls-rs/curve-secp384r1",
+]
+# MbedTLS's record buffers of a broker session: 8 KiB in, 2 KiB out instead of 16 KiB each, which
+# saves about 22 KiB of heap per session (`pure::net_limits`; a host test keeps the sizes there
+# and these features equal). The cost is that a record over 8 KiB from the broker (a certificate
+# message larger than that, in one record) fails the handshake; an MQTT or WebSocket session
+# receives only small records. Outgoing data is cut into records of up to 2 KiB (the writers
+# loop on partial writes). NOT for the handheld's update fetcher (`handheld-ota`): a download
+# server sends records of 16 KiB. Not for an image by itself: use `wifi`.
+tls-small-records = [
+    "mbedtls-rs/ssl-in-content-len-8192",
+    "mbedtls-rs/ssl-out-content-len-2048",
 ]
 # `wifi` without a choice of MbedTLS profile (the code is gated on this one). Not for an image
 # by itself: `wifi` or a coex-spike TLS profile picks the MbedTLS features. The network runs on
