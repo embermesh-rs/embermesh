@@ -12,8 +12,14 @@
 //! the suite list for certificate sessions. Certificates signed with SHA-1 or RSA-PSS parse and
 //! verify (MbedTLS parses the chain in both modes); chains on P-521 do not.
 //!
-//! The record buffers are MbedTLS's defaults (16 KiB in and out per session, on the heap):
-//! smaller ones need MbedTLS built from source, with a C toolchain at build time.
+//! The uplink images (feature `tls-small-records`, part of `wifi`) build MbedTLS with 8 KiB
+//! incoming and 2 KiB outgoing record buffers (`pure::net_limits`), which saves about 22 KiB of
+//! heap per session against the 16 KiB default. A broker that sends a record over 8 KiB (in
+//! practice only a certificate message in one record) fails the handshake with a bad-record
+//! error, and the writers split a long write into several records. The handheld's update
+//! fetcher keeps the 16 KiB default: a download server sends full-size records. The sizes are
+//! compile-time only: MbedTLS's max-fragment-length extension is not offered (mbedtls-rs has no
+//! option for it), so a broker is never told to keep its records short.
 //!
 //! Randomness: [`TlsRng`] adapts the firmware's key-grade RNG (`meshcore::rng::CryptoRng`) to
 //! the `rand_core` traits MbedTLS takes. MbedTLS draws directly from it (no DRBG in between).

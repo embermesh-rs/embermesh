@@ -1,9 +1,44 @@
 //! How many broker slots the network side runs and how many sockets its stack needs.
 //!
-//! The slot cap follows the measured heap per TLS session (about 47 KiB steady and 55 KiB
-//! during the handshake: MbedTLS's records and context plus the TCP buffers). With the PSRAM in
-//! the heap every slot fits. Without it the internal heap holds two TLS sessions next to the
-//! WiFi driver and the network thread's stack, and no more.
+//! The slot cap follows the heap per TLS session. Measured with MbedTLS's default 16 KiB record
+//! buffers: about 47 KiB steady and 55 KiB during the handshake (the records and context plus
+//! the TCP buffers). The uplink images build MbedTLS with [`TLS_IN_CONTENT_LEN`] and
+//! [`TLS_OUT_CONTENT_LEN`] records instead (feature `tls-small-records`), which takes
+//! [`record_buffers_saved`] bytes off each session: about 25 KiB steady and 33 KiB during the
+//! handshake (estimated from the figures above, not yet measured). With the PSRAM in the heap
+//! every slot fits. Without it the internal heap holds two TLS sessions next to the WiFi driver
+//! and the network thread's stack, and no more: the cap stays at the number that was measured
+//! until a board without PSRAM has been soaked with the smaller sessions.
+
+/// MbedTLS's `MBEDTLS_SSL_IN_CONTENT_LEN` in the uplink images (the largest record the broker
+/// may send). The default is [`MBEDTLS_DEFAULT_CONTENT_LEN`]. Keep in step with the
+/// `ssl-in-content-len-*` feature of `tls-small-records` in `fw-esp/Cargo.toml` (a host test
+/// checks it).
+pub const TLS_IN_CONTENT_LEN: usize = 8192;
+/// MbedTLS's `MBEDTLS_SSL_OUT_CONTENT_LEN` in the uplink images (the largest record the node
+/// sends; a longer write goes out as several records). Keep in step with the
+/// `ssl-out-content-len-*` feature of `tls-small-records`.
+pub const TLS_OUT_CONTENT_LEN: usize = 2048;
+/// MbedTLS's default for both record buffers, and the largest record TLS allows.
+pub const MBEDTLS_DEFAULT_CONTENT_LEN: usize = 16 * 1024;
+/// The per-record bytes MbedTLS 3.6 adds to a content length in each record buffer in this
+/// build (AEAD suites only: no CBC, so no padding room and a 16-byte tag; no DTLS): the 13-byte
+/// internal header, the 16-byte IV room and the 16-byte tag room (`MBEDTLS_SSL_HEADER_LEN`,
+/// `MBEDTLS_MAX_IV_LENGTH`, `MBEDTLS_SSL_MAC_ADD`).
+pub const MBEDTLS_RECORD_OVERHEAD: usize = 13 + 16 + 16;
+
+/// The heap bytes of one session's two record buffers (`in_buf` and `out_buf`) for the content
+/// lengths `in_len` and `out_len`.
+pub const fn record_buffer_bytes(in_len: usize, out_len: usize) -> usize {
+    (MBEDTLS_RECORD_OVERHEAD + in_len) + (MBEDTLS_RECORD_OVERHEAD + out_len)
+}
+
+/// The heap bytes each session saves with [`TLS_IN_CONTENT_LEN`] and [`TLS_OUT_CONTENT_LEN`]
+/// against the 16 KiB default.
+pub const fn record_buffers_saved() -> usize {
+    record_buffer_bytes(MBEDTLS_DEFAULT_CONTENT_LEN, MBEDTLS_DEFAULT_CONTENT_LEN)
+        - record_buffer_bytes(TLS_IN_CONTENT_LEN, TLS_OUT_CONTENT_LEN)
+}
 
 /// Broker slots with the PSRAM in the heap.
 pub const SLOTS_WITH_PSRAM: usize = 6;
@@ -92,6 +127,31 @@ pub const fn sockets(slots: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_buffer_sizes() {
+        // MbedTLS's defaults: two 16 KiB records plus their overhead.
+        assert_eq!(record_buffer_bytes(16_384, 16_384), 32_858);
+        assert_eq!(
+            record_buffer_bytes(TLS_IN_CONTENT_LEN, TLS_OUT_CONTENT_LEN),
+            10_330
+        );
+        assert_eq!(record_buffers_saved(), 22_528);
+    }
+
+    #[test]
+    fn the_records_are_smaller_but_hold_the_writers_frame() {
+        assert!(TLS_IN_CONTENT_LEN < MBEDTLS_DEFAULT_CONTENT_LEN);
+        assert!(TLS_OUT_CONTENT_LEN < MBEDTLS_DEFAULT_CONTENT_LEN);
+        // A WebSocket frame (at most 1400 bytes of payload plus its header) fits one record.
+        assert!(TLS_OUT_CONTENT_LEN >= 1400 + 14);
+        // A broker's certificate message is one record: 8 KiB holds the long public chains.
+        assert!(TLS_IN_CONTENT_LEN >= 8 * 1024);
+        // Only the sizes MbedTLS's features offer.
+        for n in [TLS_IN_CONTENT_LEN, TLS_OUT_CONTENT_LEN] {
+            assert!([256, 512, 1024, 2048, 4096, 8192, 16384].contains(&n));
+        }
+    }
 
     #[test]
     fn six_slots_with_psram() {

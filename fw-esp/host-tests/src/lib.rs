@@ -70,3 +70,41 @@ mod handheld_limits {
         );
     }
 }
+
+/// The uplink images' MbedTLS record sizes: the constants of `net_limits` and the features that
+/// build them (`tls-small-records` in `fw-esp/Cargo.toml`) say the same, `wifi` turns the
+/// feature on, and the handheld's update fetcher (16 KiB download records) does not get it.
+#[cfg(test)]
+mod tls_records {
+    use crate::pure::net_limits::{TLS_IN_CONTENT_LEN, TLS_OUT_CONTENT_LEN};
+
+    const CARGO: &str = include_str!("../../Cargo.toml");
+
+    /// The text of the array of the feature `name` (`name = [ ... ]`).
+    fn feature(name: &str) -> &'static str {
+        let head = std::format!("\n{name} = [");
+        let start = CARGO.find(&head).expect("feature present") + head.len();
+        let end = CARGO[start..].find(']').expect("array closes");
+        &CARGO[start..start + end]
+    }
+
+    #[test]
+    fn the_features_match_the_limits() {
+        let f = feature("tls-small-records");
+        assert!(f.contains(&std::format!(
+            "\"mbedtls-rs/ssl-in-content-len-{TLS_IN_CONTENT_LEN}\""
+        )));
+        assert!(f.contains(&std::format!(
+            "\"mbedtls-rs/ssl-out-content-len-{TLS_OUT_CONTENT_LEN}\""
+        )));
+        // Exactly the two: one size per direction (the largest of several would win).
+        assert_eq!(f.matches("content-len").count(), 2);
+    }
+
+    #[test]
+    fn wifi_has_small_records_and_the_handheld_does_not() {
+        assert!(feature("wifi").contains("\"tls-small-records\""));
+        assert!(!feature("handheld-ota").contains("tls-small-records"));
+        assert!(!feature("handheld-hotspot").contains("tls-small-records"));
+    }
+}
