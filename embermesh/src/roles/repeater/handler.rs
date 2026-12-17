@@ -1418,7 +1418,7 @@ impl<A: UplinkHook, B: BridgeHook> MeshHandler for RepeaterMesh<A, B> {
         }
         let now = ctx.millis();
         let trusted = if self.prefs.flood_advert_gap != 0 {
-            self.anchor.trusted_now(ctx.rtc().now(), now)
+            self.anchor.trusted_peek(ctx.rtc().now(), now)
         } else {
             None
         };

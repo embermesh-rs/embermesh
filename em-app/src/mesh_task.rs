@@ -91,8 +91,9 @@ pub const PLATFORM_FILE_MAX: usize = 256;
 /// Platform actions around the loop.
 pub trait MeshHooks {
     /// After every step: publish a changed BLE name, beat the heartbeat, store the retained
-    /// clock, cache the storage usage.
-    fn after_step(&mut self, prefs: &NodePrefs, now_secs: u32);
+    /// clock (the time shown, and `slew_lead_secs`, the whole seconds of a backward slew still to
+    /// run, so a reset in the middle of it resumes it), cache the storage usage.
+    fn after_step(&mut self, prefs: &NodePrefs, now_secs: u32, slew_lead_secs: u32);
 
     /// Whether the UI wants a snapshot now (the hook throttles; the default never does).
     fn ui_due(&mut self) -> bool {
@@ -323,7 +324,12 @@ async fn mesh_iteration<Ro: Role + Persist<S> + RoleInfo, S: Storage>(
     if Ro::HAS_FIND {
         publish_find(d.role().find_until_ms());
     }
-    hooks.after_step(d.role().prefs(), io.wall.now());
+    let now_secs = io.wall.now();
+    hooks.after_step(
+        d.role().prefs(),
+        now_secs,
+        io.wall.slew_remaining_ms() / 1000,
+    );
     if hooks.ui_due() {
         let mut snap = UiSnap::default();
         let now = io.wall.now();
@@ -700,7 +706,7 @@ mod tests {
     }
 
     impl MeshHooks for Hooks {
-        fn after_step(&mut self, _prefs: &NodePrefs, now_secs: u32) {
+        fn after_step(&mut self, _prefs: &NodePrefs, now_secs: u32, _lead: u32) {
             self.steps.push(now_secs);
         }
         fn on_factory_reset(&mut self) {
@@ -1065,7 +1071,7 @@ mod tests {
     fn the_halt_hold_ends_early_once_done_and_never_runs_past_its_bound() {
         struct H(Option<u32>);
         impl MeshHooks for H {
-            fn after_step(&mut self, _prefs: &NodePrefs, _now_secs: u32) {}
+            fn after_step(&mut self, _prefs: &NodePrefs, _now_secs: u32, _lead: u32) {}
             fn halt_hold_done(&mut self) -> bool {
                 self.0.is_some_and(|at| now_ms() >= at)
             }

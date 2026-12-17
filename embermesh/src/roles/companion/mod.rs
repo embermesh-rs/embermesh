@@ -474,7 +474,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
     /// as ZephCore: GPS jitter would otherwise rewrite the prefs on nearly every fix. The switch goes
     /// to the prefs. Also keeps what telemetry reports of the receiver.
     fn gps_step(&mut self, sys: &mut Sys<'_>, fx: &mut Effects) {
-        let p = crate::gps::poll(sys);
+        let p = crate::gps::poll(sys, self.h().timesync.build_epoch());
         let now_ms = sys.env.ms.millis();
         let h = self.h();
         let mut clock_set = false;

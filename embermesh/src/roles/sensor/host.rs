@@ -109,6 +109,10 @@ impl<R: Radio> CliHost for Host<'_, '_, R> {
         Ok(())
     }
 
+    fn build_epoch(&self) -> u32 {
+        self.inner().timesync.build_epoch()
+    }
+
     fn mesh_time_sync_available(&self) -> bool {
         true
     }

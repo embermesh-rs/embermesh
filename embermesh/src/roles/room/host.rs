@@ -96,6 +96,7 @@ impl<R: Radio, A: UplinkHook> CliHost for Host<'_, '_, R, A> {
     }
     /// A manual set arms the sync's 7-day suppression (`MeshTimeSync::noteManualSync`).
     fn clock_set(&mut self, secs: u32, src: TimeSource) -> Result<(), ClockError> {
+        let before = self.sys.env.rtc.now();
         self.sys.env.rtc.set(secs, src)?;
         // A manual or admin set, a companion sync, GPS or a retained clock are trusted; the mesh
         // time sync never goes through here. What the uplink signs with follows only the local
@@ -108,7 +109,8 @@ impl<R: Radio, A: UplinkHook> CliHost for Host<'_, '_, R, A> {
             let h = self.zc.inner_mut();
             h.anchor.set(secs, now_ms);
             if !self.remote {
-                h.sign_anchor.set(secs, now_ms);
+                // An earlier time is slewed to: what is signed never goes back with it.
+                h.sign_anchor.set_slewed(secs, now_ms, secs < before);
             }
         }
         if src == TimeSource::Manual {
@@ -116,6 +118,10 @@ impl<R: Radio, A: UplinkHook> CliHost for Host<'_, '_, R, A> {
             self.zc.inner_mut().timesync.note_manual_sync(now);
         }
         Ok(())
+    }
+
+    fn build_epoch(&self) -> u32 {
+        self.inner().timesync.build_epoch()
     }
 
     fn mesh_time_sync_available(&self) -> bool {

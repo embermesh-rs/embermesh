@@ -27,27 +27,6 @@ use serde_json::Value;
 /// reason)`. A difference is accepted only when EmberMesh's text is exactly the one given.
 const ALLOW: &[(&str, usize, &str, &str, &str)] = &[
     (
-        "cli/repeater/system",
-        6,
-        "reply",
-        "(ERR: clock cannot go backwards)",
-        SLEW,
-    ),
-    (
-        "cli/repeater/system",
-        7,
-        "reply",
-        "08:01 - 15/1/2027 UTC",
-        SLEW,
-    ),
-    (
-        "cli/repeater/system",
-        24,
-        "reply",
-        "ERR: clock cannot go backwards",
-        SLEW,
-    ),
-    (
         "cli/repeater/get-all",
         10,
         "reply",
@@ -79,9 +58,6 @@ const ALLOW: &[(&str, usize, &str, &str, &str)] = &[
         LBT,
     ),
 ];
-/// See [`ALLOW`].
-const SLEW: &str = "Not yet ported (docs/differences.md): ZephCore 1.18.3 slews the clock back on \
-                    `time` / `clock sync` to an earlier time; EmberMesh refuses a backward set";
 /// See [`ALLOW`].
 const LBT: &str = "Not yet ported (docs/differences.md): ZephCore 1.18.3's LBT rework retires \
                    `backoff.multiplier` and reports `get txdelay` as LBT slots; EmberMesh keeps \
@@ -210,6 +186,9 @@ impl CliHost for Host {
     fn clock_set(&mut self, secs: u32, _src: TimeSource) -> Result<(), ClockError> {
         self.rtc = secs; // the oracle's RTC accepts every value
         Ok(())
+    }
+    fn build_epoch(&self) -> u32 {
+        0 // the oracle shell does not define FIRMWARE_BUILD_EPOCH
     }
     fn battery_mv(&mut self) -> u16 {
         3987

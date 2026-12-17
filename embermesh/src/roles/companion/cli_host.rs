@@ -141,6 +141,9 @@ impl<R: Radio, const C: usize, const CH: usize> CliHost for Host<'_, '_, '_, R, 
         }
         Ok(())
     }
+    fn build_epoch(&self) -> u32 {
+        self.cfg.build_epoch
+    }
     fn mesh_time_sync_available(&self) -> bool {
         true
     }

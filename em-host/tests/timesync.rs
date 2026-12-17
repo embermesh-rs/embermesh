@@ -105,11 +105,18 @@ fn repeaters_and_companions_with_wrong_clocks_converge_on_the_senders() {
         w.sim.cli(manual, &format!("time {t}")).expect("time");
         w.run(4_700_000);
 
-        // Backward (repeater), forward (repeater, companion): within a few seconds of true.
-        for n in [ahead_rep, behind_rep, behind_comp] {
+        // Forward (repeater, companion): within a few seconds of true.
+        for n in [behind_rep, behind_comp] {
             let e = err(&w.sim, n);
             assert!(e.abs() <= 5, "node {n} is {e} s off");
         }
+        // Backward (repeater): slewed, not stepped. The clock runs at 11/12 until it matches, so
+        // it has lost one twelfth of the time since the set (about 4 700 s) of its 1 000 s lead.
+        let e = err(&w.sim, ahead_rep);
+        assert!(
+            (1..1000).contains(&e),
+            "the repeater is still slewing back: {e} s ahead"
+        );
         // Forward-only companion, pref-off repeater and the manually set one did not step.
         assert_eq!(err(&w.sim, ahead_comp), 1000);
         assert_eq!(err(&w.sim, off_rep), 1000);
