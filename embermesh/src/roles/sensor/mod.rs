@@ -235,7 +235,8 @@ impl<R: Radio> SensorRole<R> {
             return;
         };
         let delta = h.timesync.last_step_delta();
-        if sys.env.rtc.set(t, TimeSource::MeshConsensus).is_ok() {
+        // A backward verdict is slewed: the clock does not jump, so nothing moves with it.
+        if sys.env.rtc.set(t, TimeSource::MeshConsensus).is_ok() && delta > 0 {
             h.shift_clock_bookkeeping(delta);
         }
     }
@@ -244,7 +245,7 @@ impl<R: Radio> SensorRole<R> {
     /// trusted source: it re-anchors the admin replay floor and arms the mesh time sync's
     /// suppression, like a manual set) and becomes the live position; the switch goes to the prefs.
     fn gps_step(&mut self, sys: &mut Sys<'_>) {
-        let p = crate::gps::poll(sys);
+        let p = crate::gps::poll(sys, self.zc.inner().timesync.build_epoch());
         let now_ms = sys.env.ms.millis();
         let h = self.zc.inner_mut();
         if let Some(f) = p.fix {
@@ -253,9 +254,10 @@ impl<R: Radio> SensorRole<R> {
             if let Some(t) = f.clock {
                 h.anchor.set(t, now_ms);
                 h.timesync.note_manual_sync(now_ms);
-                // As the mesh time sync does: a real step moves the clock-anchored bookkeeping
-                // with it. A second of drift does not (it would reset the login limiters).
-                if f.step_secs.unsigned_abs() > 2 {
+                // As the mesh time sync does: a real forward step moves the clock-anchored
+                // bookkeeping with it. A second of drift does not (it would reset the login
+                // limiters), and an earlier time is slewed to, so the clock does not jump.
+                if f.step_secs > 2 {
                     h.shift_clock_bookkeeping(f.step_secs);
                 }
             }
@@ -553,6 +555,10 @@ impl<R: Radio> Role for SensorRole<R> {
 
     fn trust_clock(&mut self, rtc_now: u32, now_ms: u32) {
         self.zc.inner_mut().anchor.set(rtc_now, now_ms);
+    }
+
+    fn trust_clock_slewing(&mut self, _shown: u32, target: u32, now_ms: u32) {
+        self.zc.inner_mut().anchor.set(target, now_ms);
     }
 
     fn next_deadline(&self, now_ms: u32) -> Option<u32> {

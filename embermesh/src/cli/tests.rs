@@ -29,6 +29,7 @@ struct Mock {
     id: LocalIdentity,
     staged: Option<LocalIdentity>,
     now: Cell<u32>,
+    build_epoch: u32,
     clock_sets: Vec<(u32, TimeSource)>,
     console: Vec<Str>,
     neighbors: Option<Vec<Neighbor>>,
@@ -100,6 +101,7 @@ impl Mock {
             id,
             staged: None,
             now: Cell::new(1_715_770_351),
+            build_epoch: 0,
             clock_sets: Vec::new(),
             console: Vec::new(),
             neighbors: None,
@@ -197,11 +199,12 @@ impl CliHost for Mock {
     }
     fn clock_set(&mut self, secs: u32, src: TimeSource) -> Result<(), ClockError> {
         self.clock_sets.push((secs, src));
-        if secs < self.now.get() && !matches!(src, TimeSource::ClockReboot) {
-            return Err(ClockError::BackwardStep);
-        }
+        // The real clock slews to an earlier time; the mock shows it at once.
         self.now.set(secs);
         Ok(())
+    }
+    fn build_epoch(&self) -> u32 {
+        self.build_epoch
     }
     fn battery_mv(&mut self) -> u16 {
         self.battery
@@ -802,7 +805,9 @@ fn powersaving() {
 fn clock_commands() {
     let mut m = Mock::repeater();
     eq(&mut m, "clock", "10:52 - 15/5/2024 UTC"); // CC:443
-    eq(&mut m, "clock sync", "ERR: clock cannot go backwards"); // local: sender_timestamp 0
+    // Local: sender_timestamp 0 gives the target 1, which the oracle (build epoch 0) slews to.
+    eq(&mut m, "clock sync", "OK - clock slewing back 1715770350 s");
+    m.now.set(1_715_770_351);
     // Remote: a newer sender time sets sender + 1 (CC:427).
     let (r, _) = run(&mut m, "clock sync", 1_800_000_000);
     assert_eq!(r, "OK - clock set: 08:00 - 15/1/2027 UTC");
@@ -810,13 +815,26 @@ fn clock_commands() {
         m.clock_sets.last(),
         Some(&(1_800_000_001, TimeSource::Manual))
     );
+    // An earlier sender time is set too; the clock slews to it.
     let (r, _) = run(&mut m, "clock sync", 1_700_000_000);
-    assert_eq!(r, "ERR: clock cannot go backwards");
+    assert_eq!(r, "OK - clock slewing back 100000000 s");
+    assert_eq!(
+        m.clock_sets.last(),
+        Some(&(1_700_000_001, TimeSource::Manual))
+    );
+    m.now.set(1_800_000_001);
     eq(
         &mut m,
         "time 1700000000",
-        "(ERR: clock cannot go backwards)",
+        "OK - clock slewing back 100000001 s",
     ); // CC:458
+    eq(
+        &mut m,
+        "time 2000000000",
+        "OK - clock set: 03:33 - 18/5/2033 UTC",
+    );
+    // The current second is a step, not a slew.
+    m.now.set(2_000_000_000);
     eq(
         &mut m,
         "time 2000000000",
@@ -826,10 +844,62 @@ fn clock_commands() {
     eq(
         &mut m,
         "time 4294967297",
-        "(ERR: clock cannot go backwards)",
+        "OK - clock slewing back 1999999999 s",
     );
-    eq(&mut m, "time abc", "(ERR: clock cannot go backwards)");
+    m.now.set(2_000_000_000);
+    eq(&mut m, "time abc", "OK - clock slewing back 2000000000 s");
+    m.now.set(2_000_000_000);
     eq(&mut m, "clockwork", "03:33 - 18/5/2033 UTC"); // prefix match, as ZephCore
+}
+
+#[test]
+fn an_earlier_time_than_the_build_day_is_refused() {
+    let mut m = Mock::repeater();
+    m.build_epoch = 1_790_000_000;
+    m.now.set(1_800_000_000);
+    let sets = m.clock_sets.len();
+    // Before the build day, and not after the clock: refused as before, the clock untouched.
+    eq(
+        &mut m,
+        "time 1700000000",
+        "(ERR: clock cannot go before the build day)",
+    );
+    eq(
+        &mut m,
+        "time abc",
+        "(ERR: clock cannot go before the build day)",
+    );
+    eq(
+        &mut m,
+        "clock sync",
+        "ERR: clock cannot go before the build day",
+    ); // local: target 1
+    let (r, _) = run(&mut m, "clock sync", 1_700_000_000);
+    assert_eq!(r, "ERR: clock cannot go before the build day");
+    // A sender time of u32::MAX would wrap to 0: refused, not slewed to the epoch.
+    m.build_epoch = 0;
+    let (r, _) = run(&mut m, "clock sync", u32::MAX);
+    assert_eq!(r, "ERR: clock cannot go before the build day");
+    assert_eq!((m.clock_sets.len(), m.now.get()), (sets, 1_800_000_000));
+    m.build_epoch = 1_790_000_000;
+    assert_eq!((m.clock_sets.len(), m.now.get()), (sets, 1_800_000_000));
+    // From the build day on, an earlier time is slewed to (the day itself and the second after).
+    eq(
+        &mut m,
+        "time 1790000000",
+        "OK - clock slewing back 10000000 s",
+    );
+    m.now.set(1_800_000_000);
+    let (r, _) = run(&mut m, "clock sync", 1_795_000_000);
+    assert_eq!(r, "OK - clock slewing back 4999999 s");
+    m.now.set(1_800_000_000);
+    // A time after the clock is never refused, even before the build day.
+    m.build_epoch = 1_900_000_000;
+    eq(
+        &mut m,
+        "time 1800000100",
+        "OK - clock set: 08:01 - 15/1/2027 UTC",
+    );
 }
 
 // ---- Advertisement, neighbours ------------------------------------------------------------

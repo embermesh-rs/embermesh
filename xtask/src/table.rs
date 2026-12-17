@@ -520,7 +520,10 @@ const ESP_BASE: u32 = 0x10000;
 /// changed-chunk save and the power-cut-safe conversion of ZephCore's single `contacts3`, about
 /// 9.2 KB on this image, measured 1,274,864 bytes against 1,265,680 before (CI stand-in key).
 /// The split-layout conversion of the nRF development builds is compiled out here.
-const ESP_COMPANION_TARGET: u32 = 1245;
+/// Raised from 1245 to 1246 KiB for ZephCore 1.18.3's clock slew (the slewing wall clock, the
+/// 64-bit arithmetic of its 1/12 rate and the `time`/`clock sync` replies, about 0.7 KiB): measured
+/// 1,275,312 bytes against 1,274,656 before (built with the CI stand-in OTA key).
+const ESP_COMPANION_TARGET: u32 = 1246;
 /// Warn target (KiB) of the ESP32-S3 repeater and room server (no uplink): 825 to 827 KiB with
 /// WiFi OTA (the target dates from 866 to 868 KiB). The WiFi driver blobs and the TCP/IP stack add
 /// about 380 KiB, the OTA slot writer, the package and image-key checks and the hotspot's session
@@ -543,12 +546,17 @@ const ESP_COMPANION_TARGET: u32 = 1245;
 /// ZephCore's filter is the same 2 KiB table and rules in 428 lines of C++ (`FwdFilter.cpp`); its
 /// image delta was not measured. The Rust port costs about 9 KiB of code: the list commands
 /// with their `core::fmt` use, the streamed atomic write (the largest piece, about 2 KiB on
-/// xtensa) and the load checks. Raised from 853 to 855 KiB for ZephCore 1.19.1's twin guard (the
-/// 16-entry table of 32 bytes, its CRC-32, the receive and forward hooks and `get/set
-/// twin.guard`; about 2 KiB on xtensa): the XIAO ESP32-S3 repeater measured 875,200 bytes against
-/// 873,168 before, keyed. ZephCore's twin guard is the same table and rules in 101 lines of C++
+/// xtensa) and the load checks.
+/// Raised from 853 to 854 KiB for ZephCore 1.18.3's clock slew (the slewing wall clock with its
+/// 64-bit arithmetic, the anchor guard that keeps what the uplink signs from going back, and the
+/// `time`/`clock sync` replies; 0.8 KiB on the xtensa code): the XIAO ESP32-S3 repeater measured
+/// 873,968 bytes against 873,168 before, keyed (`EM_OTA_PUBKEY` set).
+/// Raised again from 854 to 855 KiB for the retained slew lead that survives a panic or halt
+/// (`LAST_LEAD` and its re-binding in `store_estimate`): measured keyed, 874,560 bytes (64 over 854 KiB).
+/// Raised again from 855 to 856 KiB for ZephCore 1.19.1's twin guard (the 16-entry table of 32 bytes, its CRC-32, the receive and forward hooks and `get/set
+/// twin.guard`; about 2 KiB on xtensa): measured keyed, the RAK3112 repeater 876,384 bytes (855.8 KiB), 1,824 over the slew-only 874,560. ZephCore's twin guard is the same table and rules in 101 lines of C++
 /// (`TwinGuard.cpp`); its image delta was not measured.
-const ESP_OTA_TARGET: u32 = 855;
+const ESP_OTA_TARGET: u32 = 856;
 /// Warn target (KiB) of the ESP32-S3 `*-uplink` repeater and room server: 1355 to 1356 KiB with
 /// the broker uplink (feature `wifi`, which includes WiFi OTA), up from 866 to 868 KiB with WiFi
 /// OTA alone. The WiFi station with DHCP and DNS, MbedTLS, the MQTT and WebSocket clients, the
@@ -572,10 +580,10 @@ const ESP_OTA_TARGET: u32 = 855;
 /// 1,131,936 bytes (1105.4 KiB) in the release job, which failed the gate. Raised from 1108 to
 /// 1118 KiB for ZephCore 1.19.1's dead-pair filter, as the plain repeater: the XIAO repeater
 /// uplink 1,142,816 bytes against 1,134,016 before. Measured keyed (`EM_OTA_PUBKEY` set); the cost is the plain
-/// repeater's, compared with ZephCore there. Raised from 1118 to 1120 KiB for ZephCore 1.19.1's
-/// twin guard, as the plain repeater: the RAK3112 repeater uplink 1,146,016 bytes against
-/// 1,143,952 before.
-const ESP_UPLINK_TARGET: u32 = 1120;
+/// repeater's, compared with ZephCore there.
+/// Raised by 1 KiB for ZephCore 1.18.3's clock slew (the slewing wall clock, the retained slew lead and the time-source rules, about 0.6 KiB): measured keyed (`EM_OTA_PUBKEY` set), the XIAO repeater uplink 1,145,344 bytes against 1,143,888 before.
+const ESP_UPLINK_TARGET: u32 = 1121;
+/// Raised again from 1119 to 1121 KiB for ZephCore 1.19.1's twin guard, as the plain repeater (about 1.9 KiB): the RAK3112 repeater uplink 1,147,232 bytes (1120.3 KiB) keyed.
 /// Warn target (KiB) of the ESP32-S3 sensor and KISS modem (no WiFi): 291 to 414 KiB, the OTA
 /// boot check and confirmation (linked into every image) included. Lowered from 436 to 418 KiB
 /// with opt-level "z" for most crates (the sensor was 421 KiB). The KISS modem builds with the
@@ -590,7 +598,8 @@ const ESP_UPLINK_TARGET: u32 = 1120;
 /// Raised from 428 to 429 KiB for the FEM receive-gain plumbing (`radio.fem.rxgain`: the radio
 /// request, the role CLI and KISS paths, compiled into every SX126x image): measured with the
 /// CI stand-in key, the RAK3112 sensor 428.1 KiB (438,416 bytes).
-const ESP_TARGET: u32 = 429;
+/// Raised by 1 KiB for ZephCore 1.18.3's clock slew (the slewing wall clock, the retained slew lead and the time-source rules, about 0.6 KiB): measured keyed (`EM_OTA_PUBKEY` set), the XIAO sensor 439,808 bytes against 439,168 before.
+const ESP_TARGET: u32 = 430;
 /// Warn target (KiB) of the ESP32-S3 observers: 1004 KiB (XIAO and RAK3112; they were 1266 KiB
 /// before the from-C MbedTLS profile, `tls-min`, and the removal of the OTA hotspot, which the
 /// observer does not use: its upload page runs on its station). Up from 1241 KiB at that time with
@@ -626,9 +635,10 @@ const BRIDGE_RELEASED: bool = true;
 /// release measure: the RAK3112 RS232 bridge 860.9 KiB (881,568 bytes). Raised from 863 to
 /// 873 KiB for ZephCore 1.19.1's dead-pair filter, as the plain repeater: the RAK3112 bridge
 /// 891,600 bytes (870.7 KiB). Measured keyed (`EM_OTA_PUBKEY` set); the cost is the plain
-/// repeater's, compared with ZephCore there. Raised from 873 to 875 KiB for ZephCore 1.19.1's
-/// twin guard, as the plain repeater: the RAK3112 bridge 894,800 bytes against 892,816 before.
+/// repeater's, compared with ZephCore there.
+/// Raised by 1 KiB for ZephCore 1.18.3's clock slew (the slewing wall clock, the retained slew lead and the time-source rules, about 0.6 KiB): measured keyed (`EM_OTA_PUBKEY` set), the RAK3112 RS232 bridge 893,968 bytes.
 const ESP_BRIDGE_RS232_TARGET: u32 = 875;
+/// Raised again from 874 to 875 KiB for ZephCore 1.19.1's twin guard, as the plain repeater (about 1.9 KiB): the RAK3112 RS232 bridge 895,920 bytes (874.9 KiB) keyed.
 /// Warn target (KiB) of the ESP32-S3 `repeater-bridge-espnow` images: 880 KiB. The first builds
 /// measured 860 KiB (880,832 to 881,008 bytes), 27 KiB above the plain repeater: the WiFi
 /// station start without an access point, the ESP-NOW driver and task, the bridge logic, its CLI
@@ -643,9 +653,10 @@ const ESP_BRIDGE_RS232_TARGET: u32 = 875;
 /// release measure: the RAK3112 ESP-NOW bridge 866.2 KiB (886,976 bytes). Raised from 868 to
 /// 878 KiB for ZephCore 1.19.1's dead-pair filter, as the plain repeater: the RAK3112 bridge
 /// 897,072 bytes (876.0 KiB). Measured keyed (`EM_OTA_PUBKEY` set); the cost is the plain
-/// repeater's, compared with ZephCore there. Raised from 878 to 880 KiB for ZephCore 1.19.1's
-/// twin guard, as the plain repeater: the RAK3112 bridge 900,320 bytes against 898,304 before.
-const ESP_BRIDGE_ESPNOW_TARGET: u32 = 880;
+/// repeater's, compared with ZephCore there.
+/// Raised by 1 KiB for ZephCore 1.18.3's clock slew (the slewing wall clock, the retained slew lead and the time-source rules, about 0.6 KiB): measured keyed (`EM_OTA_PUBKEY` set), the RAK3112 ESP-NOW bridge 899,408 bytes.
+const ESP_BRIDGE_ESPNOW_TARGET: u32 = 881;
+/// Raised again from 879 to 881 KiB for ZephCore 1.19.1's twin guard, as the plain repeater (about 1.9 KiB): the RAK3112 ESP-NOW bridge 901,200 bytes (880.1 KiB) keyed.
 /// Warn target (KiB) of the T-Deck companion (feature `tdeck-ui`, no OTA hotspot, no WiFi): the
 /// first build measured 863.6 KiB (884,352 bytes): the companion without the WiFi driver blobs
 /// (about 380 KiB less than the XIAO companion), plus the PSRAM heap, the shared SPI bus, the

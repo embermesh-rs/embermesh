@@ -1846,6 +1846,65 @@ fn only_a_local_time_set_dates_what_the_uplink_signs() {
 }
 
 #[test]
+fn an_earlier_local_time_is_slewed_to_and_what_the_uplink_signs_never_goes_back() {
+    let (mut w, _c) = world_epoch(0);
+    let out = console(&mut w, 0, &std::format!("time {}", T0_RTC + 5_000));
+    assert!(out.contains("-> OK - clock set"), "{out:?}");
+    let now = w.t;
+    let signed = w.nodes[0]
+        .role
+        .zc
+        .inner_mut()
+        .sign_anchor
+        .projected(now)
+        .expect("anchored");
+    // The true time is 1000 s earlier than the time shown: the clock slews to it.
+    let out = console(&mut w, 0, &std::format!("time {}", T0_RTC + 4_000));
+    assert!(out.contains("-> OK - clock slewing back "), "{out:?}");
+    let now = w.t;
+    let h = w.nodes[0].role.zc.inner_mut();
+    let after = h.sign_anchor.projected(now).expect("anchored");
+    assert!(
+        after >= signed,
+        "the signing time went back: {signed} -> {after}"
+    );
+    // The admin floor follows the true time, not the time still shown.
+    let floor = h.anchor.floor(T0_RTC + 5_000, now);
+    // (true time + 600 s slack - 1 h, not the time shown + the same.)
+    assert!((T0_RTC + 1_000..T0_RTC + 1_100).contains(&floor), "{floor}");
+    // A time later than the one shown is a step and re-anchors what is signed.
+    let out = console(&mut w, 0, &std::format!("time {}", T0_RTC + 9_000));
+    assert!(out.contains("-> OK - clock set"), "{out:?}");
+    let now = w.t;
+    let h = w.nodes[0].role.zc.inner_mut();
+    let signed = h.sign_anchor.projected(now).expect("anchored");
+    assert!(
+        (T0_RTC + 9_000..T0_RTC + 9_100).contains(&signed),
+        "{signed}"
+    );
+}
+
+#[test]
+fn a_clock_restored_mid_slew_keeps_the_admin_floor_on_the_true_time() {
+    // The retained clock shows 2 h ahead of the true time, T0_RTC (a slew was running).
+    let ahead = T0_RTC + 7_200;
+    let (mut w, c) = world_epoch(0);
+    w.nodes[0].rig.rtc.0 = ahead;
+    let now = w.t;
+    w.nodes[0].role.trust_clock_slewing(ahead, T0_RTC, now);
+    // An admin whose clock is right is accepted, though the node's clock is 2 h ahead.
+    admin_login(&mut w, 0, &c, T0_RTC - 100);
+    assert!(answered(&mut w, &c, T0_RTC - 50));
+    // Anchoring the floor to the time shown instead would have refused that admin.
+    let (mut w, c) = world_epoch(0);
+    w.nodes[0].rig.rtc.0 = ahead;
+    let now = w.t;
+    w.nodes[0].role.trust_clock(ahead, now);
+    admin_login(&mut w, 0, &c, T0_RTC - 100);
+    assert!(!answered(&mut w, &c, T0_RTC - 50));
+}
+
+#[test]
 fn members_and_guests_with_skewed_clocks_still_log_in() {
     let (mut w, c) = world_epoch(EPOCH_OK);
     let rep = w.nodes[0].pub_key();
@@ -1892,6 +1951,38 @@ fn cli(n: &mut Node, t: u32, line: &str) -> std::string::String {
     n.rig.console.push_input(b"\r");
     n.step(t);
     std::string::ToString::to_string(&n.rig.console.output_str()[before..])
+}
+
+#[test]
+fn a_gps_fix_before_the_build_day_does_not_set_the_clock() {
+    use crate::gps::GpsFix;
+    let mut n = Node::new(22);
+    fake_gps(&mut n).available.set(true);
+    n.role.zc.inner_mut().timesync =
+        crate::ext::timesync::MeshTimeSync::new(false).with_build_epoch(1_790_000_000);
+    let before = n.rig.rtc.0;
+    // Plausible for the receiver, but before the firmware could have been built.
+    fake_gps(&mut n).fix.set(Some(GpsFix {
+        lat_ndeg: 1_000_000_000,
+        lon_ndeg: 1_000_000_000,
+        utc: Some(1_780_000_000),
+        at_ms: 0,
+        ..GpsFix::default()
+    }));
+    n.step(2_000);
+    assert_eq!(n.rig.rtc.0, before);
+    // The position is still taken.
+    assert_eq!(n.role.zc.inner().live_lat, 1.0);
+    // From the build day on the fix sets the clock.
+    fake_gps(&mut n).fix.set(Some(GpsFix {
+        lat_ndeg: 1_000_000_000,
+        lon_ndeg: 1_000_000_000,
+        utc: Some(1_790_000_000),
+        at_ms: 3_000,
+        ..GpsFix::default()
+    }));
+    n.step(3_000);
+    assert_eq!(n.rig.rtc.0, 1_790_000_000);
 }
 
 #[test]

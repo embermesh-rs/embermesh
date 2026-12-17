@@ -55,6 +55,86 @@ pub fn restore<M: MillisClock, S: RtcSink>(
     Some(t)
 }
 
+/// The largest lead the retained word holds, in seconds (about 194 days; a longer one is cut,
+/// which ends the resumed slew early).
+const LEAD_MAX: u32 = 0x00FF_FFFF;
+
+/// The check byte of a lead stored with the time `shown`.
+const fn lead_check(shown: u32, lead: u32) -> u8 {
+    let h = shown ^ lead.wrapping_mul(0x9E37_79B1);
+    (h ^ (h >> 8) ^ (h >> 16) ^ (h >> 24)) as u8 ^ 0x5A
+}
+
+/// The retained word that carries the part of a slew still to run: the lead in whole seconds
+/// (24 bits, see [`LEAD_MAX`]) over a check byte that binds it to the time `shown` stored with
+/// it. The platform clears the word whenever it stores a time on its own (a step), so a stale
+/// lead is not applied to another time; the check byte guards the rest. Images that do not know
+/// the word ignore it.
+pub const fn encode_lead(shown: u32, lead_secs: u32) -> u32 {
+    let lead = if lead_secs > LEAD_MAX {
+        LEAD_MAX
+    } else {
+        lead_secs
+    };
+    lead << 8 | lead_check(shown, lead) as u32
+}
+
+/// The lead (whole seconds, never 0) held by `word` for the clock block's time `shown`, if the
+/// check byte matches.
+pub const fn decode_lead(word: u32, shown: u32) -> Option<u32> {
+    let lead = word >> 8;
+    if lead != 0 && word & 0xFF == lead_check(shown, lead) as u32 {
+        Some(lead)
+    } else {
+        None
+    }
+}
+
+/// The slew lead to keep with `est`, an estimate of the time shown made `est - last_secs` seconds
+/// after `last_secs` was stored with a lead of `last_lead` (for the panic and halt paths, which
+/// store the estimate without the wall clock). The estimate runs at full speed while a slew
+/// removes 1 s in 12 from the shown time, so the true time (shown less lead) moves with it and
+/// the lead is unchanged, unless the slew would have ended by then: 0. An estimate before
+/// `last_secs` keeps no lead either.
+pub const fn lead_after(last_secs: u32, last_lead: u32, est: u32) -> u32 {
+    if est < last_secs || (est - last_secs) / 12 >= last_lead {
+        0
+    } else {
+        last_lead
+    }
+}
+
+/// What [`restore_slew`] restored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Restored {
+    /// The time the clock showed before the reset (it shows it again now).
+    pub shown: u32,
+    /// The time the clock is slewing back to, if the reset interrupted a slew: `shown` less the
+    /// lead that was left. The true time as the last trusted set gave it.
+    pub target: Option<u32>,
+}
+
+/// [`restore`], and resumes a slew the reset interrupted. The clock is stepped to the time shown
+/// (never to the earlier target, which would repeat seconds already sent) and then set to the
+/// target, which slews. The lead is believed only if its check word matches the shown time and
+/// the target is not before `build_epoch` (a slew never aims earlier than the build day).
+pub fn restore_slew<M: MillisClock, S: RtcSink>(
+    wall: &mut WallClock<M, S>,
+    words: [u32; 3],
+    lead_word: u32,
+    build_epoch: u32,
+) -> Option<Restored> {
+    let shown = restore(wall, words)?;
+    let target = decode_lead(lead_word, shown)
+        .and_then(|lead| shown.checked_sub(lead))
+        .filter(|&t| t >= build_epoch && t >= MIN_VALID_TIME);
+    if let Some(t) = target {
+        // A set below the time shown slews; it cannot be refused.
+        wall.set(t, TimeSource::Manual).ok()?;
+    }
+    Some(Restored { shown, target })
+}
+
 /// Raises a valid retained block's time to at least `floor` (the build epoch); a time past
 /// [`max_valid`]`(floor)` is rejected (all-zero words, which [`decode`] refuses); an invalid
 /// block is returned unchanged, so [`restore`] still rejects it.
@@ -186,6 +266,150 @@ mod tests {
         assert_eq!(restore(&mut wall, bad), None);
         assert_eq!(wall.now(), 1_790_000_000);
         assert_eq!(written.get(), 1_790_000_000);
+    }
+
+    /// A reset in the middle of a slew: the retained block holds the time shown at the last role
+    /// step (never the slew target, which is earlier), so the restored clock is not behind any
+    /// time already sent, and the lead that was left is dropped.
+    #[test]
+    fn a_reset_during_a_slew_restores_the_time_shown() {
+        use core::cell::Cell;
+        #[derive(Clone, Copy)]
+        struct Ms<'a>(&'a Cell<u32>);
+        impl MillisClock for Ms<'_> {
+            fn millis(&self) -> u32 {
+                self.0.get()
+            }
+        }
+        struct Store<'a>(&'a Cell<u32>);
+        impl RtcSink for Store<'_> {
+            fn write(&mut self, t: u32) {
+                self.0.set(t);
+            }
+        }
+        let retained = Cell::new(0);
+        let ms = Cell::new(0);
+        let mut wall = WallClock::with_sink(Ms(&ms), Store(&retained), 0);
+        let start = 1_800_000_000;
+        wall.set(start, TimeSource::Manual).unwrap();
+        assert_eq!(retained.get(), start);
+        // Set 100 s back: slewed, and the retained block keeps the time shown.
+        wall.set(start - 100, TimeSource::Manual).unwrap();
+        assert_eq!(retained.get(), start);
+        let mut shown = start;
+        // The role steps once a second and stores the time shown, as `after_step` does.
+        for t in (1_000..=300_000).step_by(1_000) {
+            ms.set(t);
+            shown = wall.now();
+            retained.set(shown);
+        }
+        // 300 s at 11/12: 275 s on the clock, 25 s of the 100 s lead gone.
+        assert_eq!(shown, start + 275);
+        assert_eq!(wall.slew_remaining_ms(), 75_000);
+        // The node resets: a new clock restored from the block.
+        let ms2 = Cell::new(0);
+        let kept = Cell::new(0);
+        let mut next = WallClock::with_sink(Ms(&ms2), Store(&kept), 0);
+        assert_eq!(restore(&mut next, encode(retained.get())), Some(shown));
+        assert!(
+            next.now() >= shown,
+            "the restored clock is behind what was sent"
+        );
+        // The rest of the lead is dropped: the clock runs at full speed from here.
+        assert_eq!(next.slew_remaining_ms(), 0);
+        ms2.set(10_000);
+        assert_eq!(next.now(), shown + 10);
+    }
+
+    #[derive(Clone, Copy)]
+    struct Ms2<'a>(&'a core::cell::Cell<u32>);
+    impl MillisClock for Ms2<'_> {
+        fn millis(&self) -> u32 {
+            self.0.get()
+        }
+    }
+    struct Keep<'a>(&'a core::cell::Cell<u32>);
+    impl RtcSink for Keep<'_> {
+        fn write(&mut self, t: u32) {
+            self.0.set(t);
+        }
+    }
+
+    #[test]
+    fn the_estimate_keeps_the_lead_until_the_slew_would_have_ended() {
+        assert_eq!(lead_after(1_000, 100, 1_000), 100);
+        assert_eq!(lead_after(1_000, 100, 1_000 + 1_199), 100);
+        // 100 s of lead take 1,200 s to slew away.
+        assert_eq!(lead_after(1_000, 100, 1_000 + 1_200), 0);
+        assert_eq!(lead_after(1_000, 100, 999), 0);
+        assert_eq!(lead_after(1_000, 0, 1_000), 0);
+        assert_eq!(lead_after(u32::MAX - 5, 3, u32::MAX), 3);
+    }
+
+    #[test]
+    fn the_lead_word_is_bound_to_the_time_stored_with_it() {
+        let w = encode_lead(1_800_000_000, 7_200);
+        assert_eq!(decode_lead(w, 1_800_000_000), Some(7_200));
+        // Another time, a changed lead, a zero lead and power-on zero are no lead.
+        assert_eq!(decode_lead(w, 1_800_000_001), None);
+        assert_eq!(decode_lead(w + (1 << 8), 1_800_000_000), None);
+        assert_eq!(
+            decode_lead(encode_lead(1_800_000_000, 0), 1_800_000_000),
+            None
+        );
+        assert_eq!(decode_lead(0, 1_800_000_000), None);
+        // A lead past 24 bits is cut.
+        assert_eq!(decode_lead(encode_lead(5, u32::MAX), 5), Some(0x00FF_FFFF));
+    }
+
+    /// A reset in the middle of a 2 h slew: the clock comes back showing the time shown (no
+    /// second repeats) and resumes the slew towards the true time, which the role anchors.
+    #[test]
+    fn a_reset_during_a_long_slew_resumes_it() {
+        let build = 1_790_000_000;
+        let true_time = 1_800_000_000;
+        let (retained, lead_words) = (core::cell::Cell::new(0), core::cell::Cell::new(0u32));
+        let ms = core::cell::Cell::new(0);
+        let kept = core::cell::Cell::new(0);
+        let mut wall = WallClock::with_sink(Ms2(&ms), Keep(&kept), 0);
+        wall.set(true_time + 7_200, TimeSource::Manual).unwrap();
+        wall.set(true_time, TimeSource::Manual).unwrap(); // 2 h ahead: slew
+        let mut last = wall.now();
+        for t in (1_000..=600_000).step_by(1_000) {
+            ms.set(t);
+            let shown = wall.now();
+            assert!(shown >= last);
+            last = shown;
+            // `after_step`: the time shown and the lead left.
+            retained.set(shown);
+            lead_words.set(encode_lead(shown, wall.slew_remaining_ms() / 1000));
+        }
+        // 600 s at 11/12: 550 s on the clock, 50 s of the lead gone.
+        assert_eq!(last, true_time + 7_200 + 550);
+        // The reset.
+        let ms2 = core::cell::Cell::new(0);
+        let mut next = WallClock::with_sink(Ms2(&ms2), Keep(&kept), 0);
+        let r = restore_slew(&mut next, encode(retained.get()), lead_words.get(), build)
+            .expect("restored");
+        assert_eq!(r.shown, last);
+        let target = r.target.expect("slewing again");
+        // The target is the true time (the shown time less the lead left), and the clock does not
+        // go back: it shows the time shown and runs at 11/12 towards the target.
+        assert_eq!(target, last - (7_200 - 50));
+        assert_eq!(next.now(), last);
+        assert_eq!(next.slew_remaining_ms() / 1000, 7_200 - 50);
+        ms2.set(12_000);
+        assert_eq!(next.now(), last + 11);
+        // Stale or foreign lead words resume nothing.
+        let mut plain = WallClock::with_sink(Ms2(&ms2), Keep(&kept), 0);
+        let stale = encode_lead(last - 1, 7_150);
+        let r = restore_slew(&mut plain, encode(retained.get()), stale, build).unwrap();
+        assert_eq!((r.target, plain.now()), (None, last));
+        // A target before the build day is not believed.
+        let mut early = WallClock::with_sink(Ms2(&ms2), Keep(&kept), 0);
+        let long = encode_lead(last, last - build + 1);
+        let r = restore_slew(&mut early, encode(retained.get()), long, build).unwrap();
+        assert_eq!(r.target, None);
     }
 
     #[test]

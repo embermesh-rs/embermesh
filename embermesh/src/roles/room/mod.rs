@@ -315,7 +315,8 @@ impl<R: Radio, A: UplinkHook> RoomServerRole<R, A> {
             return;
         };
         let delta = h.timesync.last_step_delta();
-        if sys.env.rtc.set(t, TimeSource::MeshConsensus).is_ok() {
+        // A backward verdict is slewed: the clock does not jump, so nothing moves with it.
+        if sys.env.rtc.set(t, TimeSource::MeshConsensus).is_ok() && delta > 0 {
             h.shift_clock_bookkeeping(delta);
         }
     }
@@ -324,7 +325,7 @@ impl<R: Radio, A: UplinkHook> RoomServerRole<R, A> {
     /// trusted source: it re-anchors the admin replay floor and arms the mesh time sync's
     /// suppression, like a manual set) and becomes the live position; the switch goes to the prefs.
     fn gps_step(&mut self, sys: &mut Sys<'_>) {
-        let p = crate::gps::poll(sys);
+        let p = crate::gps::poll(sys, self.zc.inner().timesync.build_epoch());
         let now_ms = sys.env.ms.millis();
         let h = self.zc.inner_mut();
         if let Some(f) = p.fix {
@@ -332,11 +333,13 @@ impl<R: Radio, A: UplinkHook> RoomServerRole<R, A> {
             h.live_lon = f.lon;
             if let Some(t) = f.clock {
                 h.anchor.set(t, now_ms);
-                h.sign_anchor.set(t, now_ms);
+                // An earlier time is slewed to: what is signed never goes back with it.
+                h.sign_anchor.set_slewed(t, now_ms, f.step_secs < 0);
                 h.timesync.note_manual_sync(now_ms);
-                // As the mesh time sync does: a real step moves the clock-anchored bookkeeping
-                // with it. A second of drift does not (it would reset the login limiters).
-                if f.step_secs.unsigned_abs() > 2 {
+                // As the mesh time sync does: a real forward step moves the clock-anchored
+                // bookkeeping with it. A second of drift does not (it would reset the login
+                // limiters), and an earlier time is slewed to, so the clock does not jump.
+                if f.step_secs > 2 {
                     h.shift_clock_bookkeeping(f.step_secs);
                 }
             }
@@ -450,9 +453,9 @@ impl<R: Radio, A: UplinkHook> RoomServerRole<R, A> {
                 &mut h.sign_anchor,
                 &mut h.timesync,
             )
-            && step.unsigned_abs() > 2
+            && step > 2
         {
-            // As a GPS fix does: a real step moves the clock-anchored bookkeeping with it.
+            // As a GPS fix does: a real forward step moves the clock-anchored bookkeeping with it.
             h.shift_clock_bookkeeping(step);
         }
     }
@@ -698,11 +701,16 @@ impl<R: Radio, A: UplinkHook> Role for RoomServerRole<R, A> {
     }
 
     fn trust_clock(&mut self, rtc_now: u32, now_ms: u32) {
+        self.trust_clock_slewing(rtc_now, rtc_now, now_ms);
+    }
+
+    /// The admin floor follows `target`, the true time; what the uplink signs follows `shown`.
+    fn trust_clock_slewing(&mut self, shown: u32, target: u32, now_ms: u32) {
         let h = self.zc.inner_mut();
-        h.anchor.set(rtc_now, now_ms);
+        h.anchor.set(target, now_ms);
         // The uplink signs with it only up to two years after the build.
-        if below_sign_ceiling(rtc_now, h.timesync.build_epoch()) {
-            h.sign_anchor.set(rtc_now, now_ms);
+        if below_sign_ceiling(shown, h.timesync.build_epoch()) {
+            h.sign_anchor.set(shown, now_ms);
         }
     }
 

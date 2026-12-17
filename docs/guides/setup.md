@@ -193,8 +193,9 @@ set tz.offset -7
 Quarter hours are allowed, for example `5.75`. The offset is manual: there is no automatic
 daylight saving, so change it yourself when the clocks change.
 
-The app's time sync sends UTC, and the node never moves its clock backwards. A clock that looks
-a few hours ahead is usually correct UTC shown without an offset. See [cli.md](../cli.md#clock).
+The app's time sync sends UTC. A node whose clock is ahead does not step it back: it slews the
+clock at 11/12 speed until it matches. A clock that looks a few hours ahead is usually correct UTC
+shown without an offset. See [cli.md](../cli.md#clock).
 
 ### Why does the app show an old GPS position?
 
