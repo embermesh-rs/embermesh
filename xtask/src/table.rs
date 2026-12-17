@@ -523,7 +523,10 @@ const ESP_BASE: u32 = 0x10000;
 /// Raised from 1245 to 1246 KiB for ZephCore 1.18.3's clock slew (the slewing wall clock, the
 /// 64-bit arithmetic of its 1/12 rate and the `time`/`clock sync` replies, about 0.7 KiB): measured
 /// 1,275,312 bytes against 1,274,656 before (built with the CI stand-in OTA key).
-const ESP_COMPANION_TARGET: u32 = 1246;
+/// Raised from 1246 to 1247 KiB for ZephCore 1.19.1's `prefs.json`: `fwd_filter` is now always
+/// written, and the Radiacode `rad`/`rad_int` settings are kept and saved so a node moved from
+/// ZephCore and back loses none: measured 1,276,112 bytes (CI stand-in key).
+const ESP_COMPANION_TARGET: u32 = 1247;
 /// Warn target (KiB) of the ESP32-S3 repeater and room server (no uplink): 825 to 827 KiB with
 /// WiFi OTA (the target dates from 866 to 868 KiB). The WiFi driver blobs and the TCP/IP stack add
 /// about 380 KiB, the OTA slot writer, the package and image-key checks and the hotspot's session
@@ -637,8 +640,10 @@ const BRIDGE_RELEASED: bool = true;
 /// 891,600 bytes (870.7 KiB). Measured keyed (`EM_OTA_PUBKEY` set); the cost is the plain
 /// repeater's, compared with ZephCore there.
 /// Raised by 1 KiB for ZephCore 1.18.3's clock slew (the slewing wall clock, the retained slew lead and the time-source rules, about 0.6 KiB): measured keyed (`EM_OTA_PUBKEY` set), the RAK3112 RS232 bridge 893,968 bytes.
-const ESP_BRIDGE_RS232_TARGET: u32 = 875;
 /// Raised again from 874 to 875 KiB for ZephCore 1.19.1's twin guard, as the plain repeater (about 1.9 KiB): the RAK3112 RS232 bridge 895,920 bytes (874.9 KiB) keyed.
+/// Raised from 875 to 876 KiB for ZephCore 1.19.1's `prefs.json` (`fwd_filter` always written, the
+/// Radiacode `rad`/`rad_int` settings kept and saved): the RAK3112 RS232 bridge 896,240 bytes keyed.
+const ESP_BRIDGE_RS232_TARGET: u32 = 876;
 /// Warn target (KiB) of the ESP32-S3 `repeater-bridge-espnow` images: 880 KiB. The first builds
 /// measured 860 KiB (880,832 to 881,008 bytes), 27 KiB above the plain repeater: the WiFi
 /// station start without an access point, the ESP-NOW driver and task, the bridge logic, its CLI
