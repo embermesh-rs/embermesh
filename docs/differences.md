@@ -5,7 +5,7 @@ protocol, files and CLI replies. This page is the short list of what you can obs
 different. The full table, with a row for every difference and every hardening change, is
 kept by the maintainers.
 
-This page is for EmberMesh 1.19.0.1: based on MeshCore 1.19.0, and compared with ZephCore 1.19.0 (its conformance oracle) and, where a row says so, 1.18.3.
+This page is for EmberMesh 1.19.0.1: based on MeshCore 1.19.0, and compared with ZephCore 1.19.1 (its conformance oracle) and, where a row says so, 1.18.3.
 Where the two disagree, the rows below say which one EmberMesh follows.
 
 Many differences only reject malformed or hostile input that honest nodes never send. They are not
@@ -421,11 +421,9 @@ Stock MeshCore has nothing like it. Room servers and sensors do not forward, so 
 - **Saved to `/lfs/repeater/filter`** (version 2, at most 1,924 bytes, written whole and atomically)
   within a minute after a pair dies or revives, at the first hourly tick 6 hours after the last
   save for other changes, and at once for `filter clear`: about 4 routine writes a day, as ZephCore.
-- **`filter on|off` is the `zc.fwd_filter` pref** in `prefs.json`, default on. ZephCore 1.19.1
-  writes `fwd_filter:<0|1>` after `twin` always; EmberMesh writes it only while the filter is off,
-  so a node with it on keeps the bytes the 1.19.0 conformance goldens hold, and always reads it. A
-  file without the key reads as on, which is also what ZephCore does. Once the conformance oracle
-  moves to 1.19.1 the key is written always.
+- **`filter on|off` is the `zc.fwd_filter` pref** in `prefs.json`, default on. Written after `twin`
+  on or off, as ZephCore 1.19.1 does, and always read. A file without the key reads as on, which is
+  also what ZephCore does.
 - **Replies are heard from the receive log, not the dispatcher.** ZephCore resets a pair in
   `onRecvPacket`, after the receive delay a flood waits; EmberMesh does it when the frame is
   received, which is up to that delay earlier (a fraction of a second to a few seconds). A reply
@@ -1380,6 +1378,7 @@ you move a node.
 | LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests and a 24 h soak pass. Its Semtech firmware patch (PRAM) is vendored under the Clear BSD licence, which grants no patent licence (as in ZephCore). Other LR2021 boards and other chip families (LR1110, SX127x, STM32WL): not supported |
 | AB Labs XIAO LR2021 carrier | The board reports `AB Labs LLC Xiao-nrf54 LR2021` (the BLE model string is the same, ZephCore's differs). Transmit power is capped at 17 dBm (ZephCore's PA limit; `set tx` above it is clamped). No I2C. The radio interrupt reaches the chip through a hand wire from D8 to D0. The LED stays active low, as on the XIAO nRF54L15 (ZephCore's devicetree says active high). Flashed only with `cargo xtask ... xiao54lr --serial <probe>` |
 | Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631 (development and test only), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3 and RAK3112 | Not supported |
+| Radiacode radiation meter over Bluetooth (ZephCore 1.19.1 `get/set rad`, `set rad duty`, repeater and room server) | Not available. The settings a ZephCore 1.19.1 `prefs.json` holds for it (`rad`, `rad_int`) are kept, clamped as ZephCore does, and saved, so a node moved from ZephCore and back loses none; EmberMesh does not act on them |
 | Native Linux target | Out of scope |
 
 ## Not yet ported from ZephCore 1.18.3

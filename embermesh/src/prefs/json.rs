@@ -136,11 +136,10 @@ impl ConfigSchema for Zc<'_> {
                 v.def_u32("disc_ts", &mut p.discovery_mod_timestamp);
                 v.def_u8("gps_set", &mut p.gps_enabled_set);
                 v.def_u8("twin", &mut p.twin_guard);
-                // ZephCore 1.19.1 writes this key always; the conformance goldens are 1.19.0's, so
-                // it is written only while off (the default needs no key), always read.
-                if !saving || p.fwd_filter == 0 {
-                    v.def_u8("fwd_filter", &mut p.fwd_filter);
-                }
+                v.def_u8("fwd_filter", &mut p.fwd_filter);
+                // The Radiacode settings, kept for the round trip (ZephCore 1.19.1 writes both).
+                v.def_u8("rad", &mut p.rad_on);
+                v.def_u32("rad_int", &mut p.rad_duty);
                 // This port's own key (the OTA hotspot's security), written only while it is on
                 // so that a file with it off is byte-identical to ZephCore's; always read.
                 if !saving || p.ota_ap != 0 {
@@ -876,29 +875,48 @@ mod tests {
     }
 
     #[test]
-    fn fwd_filter_is_written_only_while_off_and_always_read() {
-        // On (the default): the server file is the 1.19.0 bytes, no key.
+    fn fwd_filter_and_rad_are_written_always_and_read() {
+        // ZephCore 1.19.1 writes `fwd_filter`, `rad` and `rad_int` after `twin`, on or off.
         let mut p = NodePrefs::repeater(&build());
         assert_eq!(p.fwd_filter, 1);
-        assert!(!server_text(&p).contains("fwd_filter"));
-        // Off: the key follows `twin`, and reads back.
+        let on = server_text(&p);
+        assert!(
+            on.contains("twin:1,fwd_filter:1,rad:0,rad_int:3600"),
+            "{on}"
+        );
+        // Off: the key reads back.
         p.fwd_filter = 0;
         let text = server_text(&p);
-        assert!(text.contains("twin:1,fwd_filter:0"), "{text}");
+        assert!(text.contains("twin:1,fwd_filter:0,rad:0"), "{text}");
         let mut q = NodePrefs::repeater(&build());
         load_server(&mut q, &text).unwrap();
         assert_eq!(q.fwd_filter, 0);
         assert_eq!(server_text(&q), text);
-        // A ZephCore 1.19.1 file always carries it; on reads as on, junk as on.
-        load_server(&mut q, "{zc:{twin:1,fwd_filter:1}}").unwrap();
-        assert_eq!(q.fwd_filter, 1);
-        load_server(&mut q, "{zc:{fwd_filter:7}}").unwrap();
         // Any non-zero value counts as on, as ZephCore's `saneBool` makes it.
+        load_server(&mut q, "{zc:{fwd_filter:7}}").unwrap();
         assert_ne!(q.fwd_filter, 0, "out of range: on");
         // A file without the key leaves the default on.
         let mut r = NodePrefs::repeater(&build());
         load_server(&mut r, "{zc:{twin:0}}").unwrap();
         assert_eq!(r.fwd_filter, 1);
+        // The Radiacode settings are kept for the round trip, with ZephCore's clamps: 0 stays 0,
+        // 1..29 s become 30, more than a week becomes a week, junk `rad` falls back to off.
+        load_server(&mut r, "{zc:{rad:1,rad_int:900}}").unwrap();
+        assert_eq!((r.rad_on, r.rad_duty), (1, 900));
+        assert!(server_text(&r).contains("rad:1,rad_int:900"));
+        for (given, kept) in [
+            (0, 0),
+            (1, 30),
+            (29, 30),
+            (30, 30),
+            (604_800, 604_800),
+            (604_801, 604_800),
+        ] {
+            load_server(&mut r, &format!("{{zc:{{rad_int:{given}}}}}")).unwrap();
+            assert_eq!(r.rad_duty, kept, "rad_int {given}");
+        }
+        load_server(&mut r, "{zc:{rad:9}}").unwrap();
+        assert_eq!(r.rad_on, 0);
     }
 
     #[test]
