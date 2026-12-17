@@ -1180,7 +1180,7 @@ differences:
   a button press, a page change, a GPS fix, a BLE pairing PIN, or a battery change of 10
   percentage points or more since the last redraw. The clock and uptime show the time of the last
   redraw and catch up at the next one. The full refresh that clears ghosts runs with a redraw once
-  16 partial refreshes have piled up and the buttons have been quiet for 5 s. The front light is
+  16 partial refreshes have piled up and the buttons have been quiet for 5 s. While the front light is off, the e-paper controller is in deep sleep (as in ZephCore; the picture stays). The first redraw after it is a full refresh (a flash of about 1.5 s) instead of a partial one, because the controller is reset and its base image is not trusted; redraws while the light is on stay partial. The front light is
   manual: touching the pad lights it for 10 s; boot and incoming messages do not. A long press
   (1 s) on the pad toggles "light on incoming message" (off by default, shown as "Msg light:
   on/off", kept across reboots; while on, `prefs.json` has `zc.msg_lt:1`, which stock ZephCore ignores (it keeps your other settings, and the toggle is off after a downgrade). Messages still redraw the screen either way. Wake from power-off by touching the pad,
@@ -1395,7 +1395,6 @@ not act on them.
 | Replay marks start at the boot clock less 10 s on every boot | Marks persist across reboots, and admin traffic must be within an hour of trusted time (see [Security and access](#security-and-access)) |
 | The GPS guard (`gps guard`, `gps fence`, `gps ref`) | Not available (`Unknown command`) |
 | Forwarder role (two radios) | Not available |
-| T-Echo e-paper controller sleeps while the screen is off | The controller stays awake |
 | RAK3401 image on a RAK4631 core puts the unused SX1262 to sleep | Not applied |
 | LR2021 SDK v2.1.0 (PRAM 0x16, new PA tables) | The older PRAM and tables |
 | Observer: RX watchdog and temperature recalibration, raw console line; WiFi reconnect pauses grow | Not checked against EmberMesh's own loops |
