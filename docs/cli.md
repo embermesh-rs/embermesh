@@ -162,6 +162,7 @@ then, `get radio` shows the saved preset and `get radio.active` shows the one th
 | `get flood.advert.gap`, `set flood.advert.gap <0-1440\|off\|default>` | **(EM)** Repeater only. Minutes between forwarded flood adverts from one node. `> off` or `> <min>`. Default 0 (off). On another role both `get` and `set` reply `Error: not supported on <role>` (`companion`, `room_server`, `sensor`). Error: `Error: range 0-1440, off, or default` |
 | `get flood.rate`, `set flood.rate <0-255\|off\|default>` | **(EM)** Repeater only. Floods forwarded per minute from one source. `> off` or `> <n>`. Default 0 (off). On another role both `get` and `set` reply `Error: not supported on <role>`. Error: `Error: range 0-255, off, or default` |
 | `get flood.drop.stats` | **(EM)** Repeater only: `> hops=<n> loop=<n> advert=<n> rate=<n>`. Other roles reply `??: flood.drop.stats` |
+| `get twin.guard`, `set twin.guard <on\|off\|default>` | Repeater only (ZephCore 1.19.1): do not forward a damaged copy of a flood already forwarded. `> on, <n> refused` or `> off, <n> refused`: the switch and the copies refused since boot or `clear stats`. Default on. Error: `Error: must be on, off or default`. Other roles reply as to an unknown key (`??: twin.guard`). See [Twin guard](#twin-guard-repeater) |
 | `gps advert`, `gps advert <none\|share\|prefs>` | Whether adverts carry a location |
 
 A successful `set` of any of the new commands replies `OK` and is saved.
@@ -259,6 +260,23 @@ Example, after one message that nobody repeated and one that was:
 ```
 get flood.retry.stats
 > tracked=2 echoed=1 resent=1 rescued=0 skipped=0
+```
+
+#### Twin guard (repeater)
+
+A repeater does not forward a damaged copy of a flood it already forwarded. The LoRa payload
+CRC protects the last two payload bytes weakly, so a copy damaged there passes as good, has a new
+packet hash, and would be flooded again, only to fail its MAC check at every recipient. The copy
+is refused when a flood of the same type and length was forwarded in the last 60 s, differs from it
+in 1 to 24 bits within the last 20 bytes (the rest identical), and the forwarded one was heard at
+least twice on paths without this repeater. Encrypted payload types only (requests, responses,
+text and channel messages, channel data, anonymous requests, path returns). It runs after the hop
+limits and `loop.detect` and before the other spam rules, `filter rate` and the dead-pair filter.
+The switch applies at once; `get twin.guard` shows the count.
+
+```
+get twin.guard
+> on, 3 refused
 ```
 
 #### Spam rules (repeater): `flood.advert.gap` and `flood.rate`
@@ -858,6 +876,6 @@ companion's [find me](#find-me) commands.
 | Repeater `loop.detect` | `moderate` |
 | `flood.retry` | 1 on a companion; 0 (off) on repeater, room server, sensor |
 | `flood.retry.wait`, `flood.advert.gap`, `flood.rate` | auto, 0 (off), 0 (off) |
-| Repeater `filter`, `filter rate` | on, on |
+| Repeater `filter`, `filter rate`, `twin.guard` | on, on, on |
 | `cad.auto`, `cad.offset`, `cad.busycap`, `probe.interval` | on, 0, 15, 15 |
 | `rxduty`, `meshtimesync` | 0, off |

@@ -431,6 +431,35 @@ Stock MeshCore has nothing like it. Room servers and sensors do not forward, so 
 - The 1.19.1 filter replaces ZephCore 1.19.0's unannounced one (an `idkfa`-locked blacklist with a
   per-pair hourly limit); EmberMesh never had that one.
 
+## Repeater twin guard (ZephCore 1.19.1)
+
+The LoRa payload CRC protects the last two payload bytes weakly, so a frame damaged there can pass
+as good. A damaged copy has a new packet hash, so a repeater would flood it mesh-wide as a new
+packet, and recipients would drop it on the MAC check. This is ZephCore 1.19.1's twin guard, ported
+rule for rule (stock MeshCore has nothing like it): a repeater (the bridge and uplink repeater
+images too) does not forward a flood of an encrypted payload type (`REQ`, `RESPONSE`, `TXT_MSG`,
+`GRP_TXT`, `GRP_DATA`, `ANON_REQ`, `PATH`) when a payload it forwarded in the last 60 s has the same
+type and length, differs in 1 to 24 bits, all of them within the last 20 bytes (the bytes before
+them match, by CRC-32), and was received at least twice on paths without this node's hash. A node
+whose own first copy was damaged has heard the original once, so it never refuses the genuine
+packet. The commands are in the [CLI reference](cli.md#twin-guard-repeater).
+
+- **On by default**, as in ZephCore. `twin.guard` is the `zc.twin` pref, so a ZephCore file keeps
+  its setting both ways. Only the repeater has the commands; the other roles reply as to an unknown key.
+- **Order.** After the hop limits, the region map and `loop.detect`, and before `flood.advert.gap`,
+  `flood.rate`, the request rate limit and the dead-pair filter (ZephCore's order: the guard, the
+  role's own rules, then the dead-pair filter). A refused twin leaves no record in any of them. A
+  packet is remembered only once every rule has let it through.
+- **Table.** 16 forwards of 32 bytes each (a CRC-32 of the payload before its last 20 bytes, those
+  20 bytes, the type, length, time and a count), 512 bytes of RAM, the oldest overwritten. Nothing
+  is saved. Every flood copy is counted, duplicates included, before the seen table.
+- **The CRC-32** is the IEEE one (as ZephCore's `crc32_ieee`), computed bit by bit to keep the table
+  out of flash.
+- **No `TWIN` console line.** ZephCore prints one per refusal in packet-logging builds; EmberMesh
+  has the count only (`get twin.guard`, zeroed by `clear stats`).
+- Damaged-packet recovery (the companion's `dmg` feature) is a companion-only receive path and does not
+  meet this: the guard acts only in the repeater's forward decision.
+
 ## Repeater request rate limit (EmberMesh)
 
 A client that polls a repeater through the mesh every few seconds, or retries a login in a loop,
@@ -454,7 +483,7 @@ changes what a repeater forwards compared with ZephCore.
   repeater, text messages, channel messages, path returns, responses, ACKs, adverts, control and trace
   packets, direct-routed packets, a `REQ` shorter than 2 bytes and an `ANON_REQ` no longer than a
   public key are never limited or tracked.
-- **Order.** After the hop limits, the region map, `loop.detect`, `flood.advert.gap` and
+- **Order.** After the hop limits, the region map, `loop.detect`, the twin guard, `flood.advert.gap` and
   `flood.rate` and before the dead-pair filter. A request an earlier rule refuses costs no token. A
   request the limiter drops never reaches the dead-pair filter, so it does not count as one of the
   pair's requests and does not use up the pair's hourly probe. A request the dead-pair filter then
@@ -1359,7 +1388,7 @@ so no allow-list entry covers it yet; one is added with the port if a transcript
 ## Not yet ported from ZephCore 1.18.3
 
 EmberMesh follows ZephCore 1.18.3 (its conformance oracle) except for these, which are planned.
-Settings a ZephCore 1.18.3 file holds for them (`zc.cad_ceil`, `zc.twin`) are kept and saved, so a node moved from ZephCore and back loses none; EmberMesh does
+Settings a ZephCore 1.18.3 file holds for them (`zc.cad_ceil`) are kept and saved, so a node moved from ZephCore and back loses none; EmberMesh does
 not act on them.
 
 | ZephCore 1.18.3 | EmberMesh |
@@ -1367,7 +1396,6 @@ not act on them.
 | Listen-before-talk rework: forwards and post-busy retries draw from a contention-sized slot window counted from the reception end; a refused packet keeps its place in the queue; `backoff.multiplier` retired; `get txdelay` replies `> slots (est=.. win=..)`; `get lbt.stats` | The 1.18.2 model: adaptive flood and direct delays, the reactive backoff and `get/set backoff.multiplier`, `get txdelay` replies `> adaptive (est=.. flood=..)` |
 | `get/set cad.ceiling` (send without CAD after a long LBT hold) | Not available; EmberMesh has its own LBT starvation relief |
 | `get/set lbt.cad` (4, 8 or 16 CAD symbols); `get cad.stats` prints the count (`b<base>/<n>s`), two more burst counters (`/c<re-reads>/l<below floor>`) and per level the probes that saw a preamble but decoded nothing (`<n>u`) | CAD is always 4 symbols; `get cad.stats` has the 1.18.2 fields only |
-| Twin guard (`get/set twin.guard`): a repeater does not re-flood a damaged copy of a flood it forwarded | Not available |
 | Clock slew: `time`, `clock sync`, the app and GPS may set an earlier time, which is slewed back (`OK - clock slewing back <n> s`) | An earlier time is refused (`(ERR: clock cannot go backwards)`, `ERR: clock cannot go backwards`; the app's set-time gets `ERR_CODE_ILLEGAL_ARG`) |
 | Replay marks start at the boot clock less 10 s on every boot | Marks persist across reboots, and admin traffic must be within an hour of trusted time (see [Security and access](#security-and-access)) |
 | The GPS guard (`gps guard`, `gps fence`, `gps ref`) | Not available (`Unknown command`) |

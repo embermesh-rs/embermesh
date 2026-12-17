@@ -3393,6 +3393,17 @@ fn flood_spam_filter_get_set_and_errors() {
 }
 
 #[test]
+fn twin_guard_is_a_repeater_key() {
+    // Only the repeater forwards, so only it has the key (the repeater's own tests cover it).
+    let mut m = Mock::companion();
+    eq(&mut m, "get twin.guard", "??: twin.guard");
+    let (r, fx) = run(&mut m, "set twin.guard off", 0);
+    assert!(!r.starts_with("OK"), "{r}");
+    assert!(!saved(&fx));
+    assert_eq!(m.prefs.twin_guard, 1);
+}
+
+#[test]
 fn flood_keys_on_a_companion() {
     let mut m = Mock::companion();
     eq(&mut m, "get flood.retry", "> 1");

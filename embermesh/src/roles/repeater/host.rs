@@ -197,6 +197,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> CliHost for Host<'_, '_, R, A, B> {
         self.zc.inner_mut().flood_filter.reset_stats();
         self.zc.inner_mut().dead_pair.clear_counters();
         self.zc.inner_mut().req_limit.clear_counters();
+        self.zc.inner_mut().twins_refused = 0;
     }
     fn filter_command(
         &mut self,
@@ -205,6 +206,9 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> CliHost for Host<'_, '_, R, A, B> {
     ) -> Option<(crate::effects::SaveMask, &str)> {
         let cap = crate::cli::REMOTE_REPLY_MAX + 1 - base.min(crate::cli::REMOTE_REPLY_MAX);
         let h = self.zc.inner_mut();
+        if super::handler::is_twin_cmd(line) {
+            return Some(h.twin_cli(line));
+        }
         h.dead_pair
             .run_cli(line, cap, h.dead_pair_min, &mut h.prefs, &mut h.req_limit)
     }

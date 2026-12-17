@@ -602,6 +602,13 @@ impl DeadPairFilter {
 
     // ---- text commands ----
 
+    /// The reply buffer, emptied, for another command that answers through
+    /// [`run_cli`](Self::run_cli)'s path.
+    pub(crate) fn reply_buf(&mut self) -> &mut String<REPLY_CAP> {
+        self.reply.clear();
+        &mut self.reply
+    }
+
     /// Runs `filter ...` for a CLI host: a changed switch is stored in `prefs` and the mask
     /// says what to save; the reply text is borrowed from the filter's own buffer. `None` if
     /// the line is not a filter command. `cap` is the room for the reply, `now` the filter's

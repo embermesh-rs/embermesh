@@ -205,8 +205,8 @@ pub struct NodePrefs {
     /// `zc.cad_ceil` (ZephCore 1.18.3 `cad.ceiling`), 5-59 s, default 15. Kept and saved for the
     /// round trip; not used (EmberMesh has its own LBT starvation relief).
     pub cad_ceiling: u8,
-    /// `zc.twin` (ZephCore 1.18.3 `twin.guard`), default 1. Kept and saved for the round trip;
-    /// the twin guard is not ported.
+    /// `zc.twin` (ZephCore `twin.guard`), default 1: the repeater does not forward a damaged copy
+    /// of a flood it forwarded (see [`crate::ext::twin_guard`]).
     pub twin_guard: u8,
     /// `zc.fwd_filter` (ZephCore 1.19.1 `filter on|off`), default 1: the repeater refuses flood
     /// requests of dead pairs (see [`crate::ext::dead_pair`]). Off keeps learning. Any non-zero

@@ -11,6 +11,7 @@ pub mod power_policy;
 pub mod rate_limiter;
 pub mod req_limit;
 pub mod timesync;
+pub mod twin_guard;
 
 /// "No deadline pending" for the `ms_until_*` queries (`Maintenance.h`). Deliberately not
 /// `u32::MAX`, so callers can add slack to a deadline without wrapping.

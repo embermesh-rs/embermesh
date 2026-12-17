@@ -44,6 +44,7 @@ use zeroize::Zeroize;
 use super::flood_filter::{FloodFilter, Verdict};
 use crate::board::TelemetryLpp;
 use crate::bridge::{BridgeHook, BridgeSrc, NoBridge};
+use crate::cli::util::cli_on_off;
 use crate::cli::{CliCaps, Neighbor, RegionState};
 use crate::effects::{ModemConfig, SaveMask};
 use crate::ext::contention::flood_jitter_max_ms;
@@ -51,6 +52,7 @@ use crate::ext::dead_pair::DeadPairFilter;
 use crate::ext::rate_limiter::RateLimiter;
 use crate::ext::req_limit::ReqLimit;
 use crate::ext::timesync::MeshTimeSync;
+use crate::ext::twin_guard::TwinGuard;
 use crate::policy::{ZcConfigSource, ZcPolicyConfig};
 use crate::prefs::{LOOP_DETECT_MINIMAL, LOOP_DETECT_MODERATE, NodePrefs, cstr_bytes};
 use crate::role::Slot;
@@ -206,6 +208,10 @@ pub struct RepeaterMesh<A = NoUplink, B = NoBridge> {
     pub(crate) req_limit: ReqLimit,
     /// The limiter's clock: seconds of uptime (wrapping), set by the role before each pass.
     pub(crate) req_limit_s: u16,
+    /// The twin guard (`twin.guard`): damaged copies of floods this node forwarded.
+    pub(crate) twins: TwinGuard,
+    /// Twins not forwarded since boot or `clear stats`.
+    pub(crate) twins_refused: u32,
     /// The uplink: every received frame is offered to it.
     pub(crate) uplink: A,
     /// The bridge: the packets sent or received are offered to it.
@@ -276,6 +282,8 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
             dead_pair_min: 0,
             req_limit: ReqLimit::new(),
             req_limit_s: 0,
+            twins: TwinGuard::new(),
+            twins_refused: 0,
             uplink,
             bridge,
             telemetry: TelemetryLpp::with_max(0),
@@ -1373,6 +1381,52 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
     }
 }
 
+/// Whether `line` is `get twin.guard` or `set twin.guard ...`.
+pub(crate) fn is_twin_cmd(line: &[u8]) -> bool {
+    line.starts_with(b"get twin.guard") || line.starts_with(b"set twin.guard ")
+}
+
+impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
+    /// `get twin.guard` and `set twin.guard on|off|default` (ZephCore 1.19.1), for a line that
+    /// [`is_twin_cmd`] accepted. Answered with the `filter` commands, so the other roles' images
+    /// do not carry them. A change is saved with the prefs and applies at once (the switch is
+    /// read per packet). The default is on.
+    pub(crate) fn twin_cli(&mut self, line: &[u8]) -> (SaveMask, &str) {
+        use core::fmt::Write as _;
+        let mut save = SaveMask::NONE;
+        let out = self.dead_pair.reply_buf();
+        match line.strip_prefix(b"set twin.guard ") {
+            None => {
+                let on = if self.prefs.twin_guard != 0 {
+                    "on"
+                } else {
+                    "off"
+                };
+                let _ = write!(out, "> {on}, {} refused", self.twins_refused);
+            }
+            Some(arg) => {
+                let on = cli_on_off(arg, 1);
+                if on >= 0 {
+                    self.prefs.twin_guard = on as u8;
+                    save |= SaveMask::PREFS;
+                    let _ = out.push_str("OK");
+                } else {
+                    let _ = out.push_str("Error: must be on, off or default");
+                }
+            }
+        }
+        (save, out.as_str())
+    }
+}
+
+/// Whether this node's hash is anywhere in the packet's path.
+fn path_has_self(me: &Identity, p: &Packet) -> bool {
+    let hs = usize::from(p.path_hash_size());
+    p.path[..p.path_byte_len().min(MAX_PATH_SIZE)]
+        .chunks_exact(hs)
+        .any(|h| me.is_hash_match(h))
+}
+
 impl<A: UplinkHook, B: BridgeHook> MeshHandler for RepeaterMesh<A, B> {
     fn allow_packet_forward(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) -> bool {
         if self.prefs.disable_fwd != 0 {
@@ -1417,6 +1471,13 @@ impl<A: UplinkHook, B: BridgeHook> MeshHandler for RepeaterMesh<A, B> {
             return true;
         }
         let now = ctx.millis();
+        // ZephCore 1.19.1: the twin guard comes before the other rules and the dead-pair
+        // filter, so a refused twin leaves no record anywhere.
+        let twin_guard = self.prefs.twin_guard != 0;
+        if twin_guard && self.twins.twin_bits(p, now) > 0 {
+            self.twins_refused = self.twins_refused.wrapping_add(1);
+            return false;
+        }
         let trusted = if self.prefs.flood_advert_gap != 0 {
             self.anchor.trusted_now(ctx.rtc().now(), now)
         } else {
@@ -1449,7 +1510,20 @@ impl<A: UplinkHook, B: BridgeHook> MeshHandler for RepeaterMesh<A, B> {
             // A dead pair's refusal costs no token.
             self.req_limit.refund();
         }
+        if !refused && twin_guard {
+            let via_self = path_has_self(ctx.self_id().identity(), p);
+            self.twins.note_forward(p, via_self, now);
+        }
         !refused
+    }
+
+    /// Counts every flood copy for the twin guard, before the seen table; refuses nothing.
+    fn filter_recv_flood(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) -> bool {
+        if self.prefs.twin_guard != 0 {
+            let via_self = path_has_self(ctx.self_id().identity(), p);
+            self.twins.note_reception(p, via_self, ctx.millis());
+        }
+        false
     }
 
     fn extra_ack_transmit_count(&self) -> u8 {
