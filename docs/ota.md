@@ -118,12 +118,16 @@ start ota
 OK: 0x<8 hex digits>
 ```
 
-- **Start the sender within about 20 s of `start ota`.** GDFU does not feed the watchdog, and
-  EmberMesh's 30 s watchdog keeps running across the reset. With no sender, the node reboots back
-  into EmberMesh after about 25 s. A transfer started from `start ota` is cut by the watchdog
-  partway; the app is already erased by then, so the node comes back in GDFU with the watchdog
-  stopped. Send the image again and it completes (about 4.5 minutes for a 300 KB repeater image
-  at 10 dBm).
+- **GDFU 2026.12.3 does not feed the watchdog**, and EmberMesh's 30 s watchdog keeps running
+  across the reset. With that release, start the sender within about 20 s of `start ota`: with
+  no sender, the node reboots back into EmberMesh after about 25 s, and a transfer is cut by the
+  watchdog partway. The app is already erased by then, so the node comes back in GDFU with the
+  watchdog stopped; send the image again and it completes (about 4.5 minutes for a 300 KB
+  repeater image at 10 dBm). The `feat/feed-wdt` branch of
+  [embermesh-rs/gdfu-bootloader](https://github.com/embermesh-rs/gdfu-bootloader/tree/feat/feed-wdt)
+  feeds a running watchdog in the radio update: with it, one transfer completes (about 2 minutes
+  for the same image), and with no sender GDFU waits its own 10 minutes before booting
+  EmberMesh again.
 - **Your data is untouched** by an app update: identity, settings, `/lfs` and bonds stay.
 - **The image is sent with GDFU's own tool.** EmberMesh's `-ota.zip` is for the Adafruit
   bootloader and may not be what GDFU takes: check GDFU's documentation.
