@@ -36,6 +36,7 @@ use embedded_hal_async::digital::Wait;
 use embedded_hal_async::spi::SpiBus;
 
 use super::st7735::Error;
+use crate::pure::epd_power::EpdPower;
 use crate::pure::mono::{FrameBuf, HEIGHT, ROW_BYTES, WIDTH};
 
 /// Software reset.
@@ -46,6 +47,8 @@ const DRIVER_OUTPUT: u8 = 0x01;
 const DATA_ENTRY: u8 = 0x11;
 /// Master activation.
 const MASTER_ACTIVATION: u8 = 0x20;
+/// Deep sleep mode (parameter 0x01: mode 1, RAM kept; only a hardware reset wakes it).
+const DEEP_SLEEP: u8 = 0x10;
 /// Display update control 1 (RAM bypass options).
 const UPDATE_CTRL1: u8 = 0x21;
 /// Display update control 2 (the update sequence).
@@ -96,9 +99,8 @@ pub struct Ssd1681<S, O, B> {
     turned: bool,
     /// Refreshes since the last full one (`u32::MAX`: none yet, the next is full).
     since_full: u32,
-    /// The controller must be reset and set up before the next refresh (it has not been used yet,
-    /// or the last transfer failed).
-    needs_reset: bool,
+    /// Awake, asleep or not set up (see `pure::epd_power`).
+    power: EpdPower,
 }
 
 impl<S: SpiBus, O: OutputPin, B: Wait> Ssd1681<S, O, B> {
@@ -113,7 +115,7 @@ impl<S: SpiBus, O: OutputPin, B: Wait> Ssd1681<S, O, B> {
             busy,
             turned,
             since_full: u32::MAX,
-            needs_reset: true,
+            power: EpdPower::new(),
         }
     }
 
@@ -151,7 +153,6 @@ impl<S: SpiBus, O: OutputPin, B: Wait> Ssd1681<S, O, B> {
         // The internal temperature sensor selects the OTP waveform.
         self.command(TEMP_SENSOR, &[0x80]).await?;
         self.window().await?;
-        self.needs_reset = false;
         Ok(())
     }
 
@@ -236,14 +237,19 @@ impl<S: SpiBus, O: OutputPin, B: Wait> Ssd1681<S, O, B> {
         let result = self.refresh_awake(fb, full).await;
         if result.is_err() {
             // Force a reset and a full refresh next time; the controller state is unknown.
-            self.needs_reset = true;
+            self.power.failed();
             self.since_full = u32::MAX;
         }
         result
     }
 
     async fn refresh_awake(&mut self, fb: &FrameBuf, full: bool) -> Result<(), Error> {
-        if self.needs_reset {
+        // After a deep sleep (or at the first picture, or after an error) the controller is
+        // reset and set up again, and the refresh is a full one: it rewrites both RAM planes, so
+        // the base image of the next partial is right whatever the RAM held.
+        let plan = self.power.plan(full);
+        let full = plan.full;
+        if plan.reset {
             self.wake().await?;
         }
         // Sources S0..S199 (bit 7 of the second byte clear: 200 columns). A full refresh ignores
@@ -262,7 +268,31 @@ impl<S: SpiBus, O: OutputPin, B: Wait> Ssd1681<S, O, B> {
         } else {
             self.since_full.saturating_add(1)
         };
+        self.power.refreshed();
         Ok(())
+    }
+
+    /// Puts the controller in deep sleep (the panel keeps its picture) if it is awake; the next
+    /// refresh wakes it with a hardware reset and is a full one. Does nothing if it is asleep or
+    /// not set up. On an error the controller is treated as unknown (reset at the next refresh).
+    pub async fn deep_sleep(&mut self) -> Result<(), Error> {
+        if !self.power.sleep_due() {
+            return Ok(());
+        }
+        // Normally idle already; if a refresh hung, the timeout ends the wait and the reset at
+        // the next refresh recovers the controller.
+        let result = match self.wait_idle().await {
+            Ok(()) => self.command(DEEP_SLEEP, &[0x01]).await,
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(()) => self.power.slept(),
+            Err(_) => {
+                self.power.failed();
+                self.since_full = u32::MAX;
+            }
+        }
+        result
     }
 
     /// Full refresh of `fb` (the splash, notices, the first page); takes its dirty mark.
