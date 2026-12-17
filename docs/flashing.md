@@ -391,7 +391,7 @@ run's safety backup (`<dir>.before-*`) may hold the app too.
 - **Going back with a downloaded UF2.** `--image <stock ZephCore UF2>` has not been tested on
   hardware. The reliable way to return to stock ZephCore is a backup of it taken before you flash
   EmberMesh.
-- **The GDFU bootloader (untested on hardware).** The tools do not install, back up specially or
+- **The GDFU bootloader (these tools untested with it).** The tools do not install, back up specially or
   recognise it. On a board that already has it, the bootloader's version (`gdfu-...`) cannot be
   compared with OTAFIX's, so the web flasher's OTAFIX bootloader install refuses it; that is the safe
   outcome, nothing is written. Backup, flash and restore go through the UF2 drive as before, and

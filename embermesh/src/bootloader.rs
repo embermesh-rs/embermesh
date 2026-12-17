@@ -27,7 +27,9 @@ const MARKER: &[u8] = b"UF2 Bootloader ";
 /// `UF2_INFO_SCAN_LEN - 15`.
 ///
 /// The token ends at NUL, space, CR, LF, any byte outside `0x21..=0x7E`, [`VERSION_MAX`] bytes, or
-/// the end of `region`. `None` if there is no marker or the token is empty. Bytes beyond
+/// the end of `region`. ZephCore stops only at NUL, space, CR and LF; stopping at other bytes too
+/// keeps the token a valid `&str` (a real version is plain ASCII, so the result is the same; see
+/// `docs/differences.md`). `None` if there is no marker or the token is empty. Bytes beyond
 /// `UF2_INFO_READ_LEN` are never looked at.
 pub fn uf2_version(region: &[u8]) -> Option<&str> {
     let region = &region[..region.len().min(UF2_INFO_READ_LEN)];
@@ -86,6 +88,22 @@ mod tests {
             Some("0.9.2-OTAFIX2.3-BP1.4")
         );
         assert_eq!(uf2_version(&flash_with(0x100, stock)), Some("0.6.1"));
+    }
+
+    #[test]
+    fn ghostfat_info_text_at_real_offsets() {
+        // The bootloader's INFO_UF2.TXT text, as it sits in flash on a real board.
+        let gdfu = b"UF2 Bootloader gdfu-2026.12.3 lib/nrfx (v2.0.0) lib/tinyusb (0.10.1-293-gaf8e5a90)\nModel: x\nBoard-ID: x\n";
+        let otafix = b"UF2 Bootloader 0.9.2-OTAFIX2.3-BP1.4 lib/nrfx (v2.0.0) lib/tinyusb (0.10.1-293-gaf8e5a90)\nModel: x\n";
+        // 0xFC209 and 0xFC16F, as offsets from UF2_INFO_START (0xFB000).
+        assert_eq!(
+            uf2_version(&flash_with(0x1209, gdfu)),
+            Some("gdfu-2026.12.3")
+        );
+        assert_eq!(
+            uf2_version(&flash_with(0x116F, otafix)),
+            Some("0.9.2-OTAFIX2.3-BP1.4")
+        );
     }
 
     #[test]

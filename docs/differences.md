@@ -350,6 +350,10 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
 
 Steps and limits: [ota.md](ota.md). What differs from ZephCore:
 
+- **The bootloader version token stops at any non-printable byte.** `get bootloader.ver` and the
+  `gdfu-` check on nRF52 read the version from the bootloader's flash text. ZephCore ends the token
+  only at NUL, space, CR or LF; EmberMesh also ends it at a byte outside `0x21`-`0x7E`. A real
+  version string is plain ASCII, so the replies are the same.
 - **ESP32-S3 companion: WiFi, not BLE.** ZephCore updates its ESP32-S3 companion over BLE (SMP,
   MCUmgr). EmberMesh reboots into an OTA mode, with BLE off, and opens a hotspot
   (`EmberMesh-OTA`, `192.168.100.1`, upload page at `/update`). The repeater and room server use the

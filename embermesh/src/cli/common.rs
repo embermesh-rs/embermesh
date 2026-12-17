@@ -1557,6 +1557,9 @@ pub(crate) fn handle_get_cmd(cx: &mut Cx<'_>, config: &[u8]) {
     } else if config.starts_with(b"bootloader.ver") {
         match cx.host.bootloader_version() {
             Some(v) => {
+                // ZephCore copies the version into a `char[32]`, so a longer string (the oracle
+                // harness's default `UF2 Bootloader 0.9.2` is 20 bytes; a board may give more)
+                // is cut at 31 bytes. Keep the copy so the reply matches byte for byte.
                 let mut t = Buf::<32>::new(31);
                 let _ = t.write_str(v);
                 reply!(cx, "> {}", t.as_str());
