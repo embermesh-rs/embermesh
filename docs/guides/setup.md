@@ -199,9 +199,12 @@ shown without an offset. See [cli.md](../cli.md#clock).
 
 ### Why does the app show an old GPS position?
 
-The app reads its node's own position only when it connects. The companion protocol has no
-"position changed" message, in MeshCore, ZephCore or EmberMesh, so disconnect and reconnect
-after you move to see the new position.
+The app reads its node's own position only when it connects (in the reply to its start request).
+The companion protocol has no "position changed" message, in MeshCore, ZephCore or EmberMesh, so
+disconnect and reconnect after you move to see the new position. A GPS fix updates the position
+in the node's memory, so an app that connected before the first fix (which can take minutes
+after boot) keeps the old saved position until it reconnects or is restarted. The node's screen
+and the telemetry are live. See [differences.md](../differences.md).
 
 To share the position with other nodes, set what adverts carry with `set advert.loc share` (or
 `gps advert share`), and allow location in the app's telemetry settings. See

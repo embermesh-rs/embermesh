@@ -893,6 +893,11 @@ where
 
     // The battery: first reading before the role boots (`get pwrmgt.bootmv`).
     let mut nrf_board = NrfBoard::new(spec, chip::soc::reset_text(reset.reason, reset.panic));
+    // The bootloader's version, scanned from flash once (nRF52 only; `None` on the nRF54L15). The
+    // KISS modem has no CLI to show it, so it skips the scan.
+    if Ro::KIND != RoleKind::KissModem {
+        nrf_board.set_bootloader_version(chip::soc::bootloader_version());
+    }
     #[cfg(feature = "gps")]
     if gps.is_some() && Ro::KIND != RoleKind::KissModem {
         nrf_board.set_gps();

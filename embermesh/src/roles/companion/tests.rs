@@ -1531,6 +1531,26 @@ fn bootreason_reports_the_board_shutdown_reason() {
     );
 }
 
+#[test]
+fn bootloader_ver_comes_from_the_board() {
+    let mut n = Node::new(24);
+    n.rig.console.push_input(b"get bootloader.ver\r");
+    n.step();
+    assert_eq!(
+        n.rig.console.output_str(),
+        "get bootloader.ver\r\n  -> > unknown\r\n"
+    );
+    n.rig.board.bootloader = Some("0.9.2-OTAFIX2.3-BP1.4");
+    n.rig.console.push_input(b"get bootloader.ver\r");
+    n.step();
+    assert!(
+        n.rig
+            .console
+            .output_str()
+            .ends_with("get bootloader.ver\r\n  -> > 0.9.2-OTAFIX2.3-BP1.4\r\n")
+    );
+}
+
 /// A companion with `CliCaps::companion_wifi` reads the station state from the board.
 fn wifi_node(seed: u64) -> Box<Node> {
     let mut build = cfg();

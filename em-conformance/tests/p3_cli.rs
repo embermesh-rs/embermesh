@@ -111,6 +111,9 @@ struct Host {
     dc_restarts: u32,
     shutdown: &'static str,
     cad_text: Option<String>,
+    /// `input.ext.bootloader`: the bootloader version the board reports (absent: the harness
+    /// default; null: none).
+    bootloader: Option<String>,
 }
 
 impl Host {
@@ -151,6 +154,10 @@ impl Host {
                 _ => "Unknown",
             },
             cad_text: i["ext"]["cad_text"].as_str().map(str::to_string),
+            bootloader: match i["ext"].get("bootloader") {
+                None => Some("UF2 Bootloader 0.9.2".to_string()),
+                Some(v) => v.as_str().map(str::to_string),
+            },
         }
     }
 }
@@ -220,7 +227,7 @@ impl CliHost for Host {
         4012
     }
     fn bootloader_version(&self) -> Option<&str> {
-        Some("UF2 Bootloader 0.9.2")
+        self.bootloader.as_deref()
     }
     fn adc_multiplier(&self) -> f32 {
         self.adc_mult
@@ -313,7 +320,8 @@ impl CliHost for Host {
         self.input_flipped = on;
     }
     fn ota_start(&mut self) -> OtaStart {
-        OtaStart::RebootToDfu
+        // The shim's FICR DEVICEADDR[0] (oracle/cshim/nrfx.h).
+        embermesh::bootloader::nrf52_ota_start(self.bootloader.as_deref(), 0xC0FF_EE01)
     }
 }
 

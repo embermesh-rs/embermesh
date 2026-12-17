@@ -60,6 +60,10 @@ pub trait Board {
     fn ota_start(&mut self) -> OtaStart {
         OtaStart::Unavailable
     }
+    /// The UF2 bootloader version token (`0.9.2-OTAFIX2.3-BP1.4`, `gdfu-...`), if known.
+    fn bootloader_version(&self) -> Option<&str> {
+        None
+    }
     /// `stop ota`.
     fn ota_stop(&mut self) -> OtaStop {
         OtaStop::NotSupported

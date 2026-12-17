@@ -311,6 +311,12 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
   - On a board without a GPS, `gps period` answers its stored value (`> 300`), where `gps`,
     `gps fix` and `gps period <s>` say `Error, gps provider not found`. Stock 1.19 reports the
     missing provider for all of them.
+- The companion sends its own position to the app only in the `SELF_INFO` reply to `APP_START`,
+  when the app connects, as MeshCore and ZephCore do; there is no frame that pushes a changed
+  position. A GPS fix updates the position in RAM, so an app that connected before the first fix
+  (which can take minutes after boot) keeps showing the old saved position until it reconnects or
+  is restarted. The node's screen and the telemetry are live and show the fix at once. Not a
+  difference from upstream; noted here because it looks like a fault.
 - An unknown `get <key>` or `set <key> ...` on the companion's local console answers `??: <key>`
   or `unknown config: <key> ...`, as ZephCore does. Stock MeshCore 1.19 answers `Unknown command`.
   A remote contact still gets `Unknown command` for anything outside upstream's companion set.
@@ -1371,20 +1377,6 @@ you move a node.
 | AB Labs XIAO LR2021 carrier | The board reports `AB Labs LLC Xiao-nrf54 LR2021` (the BLE model string is the same, ZephCore's differs). Transmit power is capped at 17 dBm (ZephCore's PA limit; `set tx` above it is clamped). No I2C. The radio interrupt reaches the chip through a hand wire from D8 to D0. The LED stays active low, as on the XIAO nRF54L15 (ZephCore's devicetree says active high). Flashed only with `cargo xtask ... xiao54lr --serial <probe>` |
 | Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631 (development and test only), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3 and RAK3112 | Not supported |
 | Native Linux target | Out of scope |
-
-## Not yet ported from ZephCore 1.19.0
-
-EmberMesh 1.19.0.1 takes these ZephCore 1.19.0 changes: flooded ACK and PATH packets sent at priority 0
-on a re-flood, the TRACE visit cap above 4, the companion flood timeout of 500 ms plus 24 times the
-airtime, a room server that refuses a request at the same timestamp as the last one, the SX1262
-register 0x08B5 fix, companion replies routed to the app that asked, and the companion's route hold
-and flooded ACK for a repeated direct message (see [Companion routes and ACKs](#companion-routes-and-acks)).
-This ZephCore 1.19.0 change is planned and not ported. The conformance transcripts do not exercise it,
-so no allow-list entry covers it yet; one is added with the port if a transcript starts to differ.
-
-| ZephCore 1.19.0 | EmberMesh |
-|---|---|
-| GDFU `start ota` (nRF52 with the GDFU bootloader replies `OK: 0x<target id>` and reboots into its radio update mode) | `start ota` is the Adafruit BLE OTA DFU reply only |
 
 ## Not yet ported from ZephCore 1.18.3
 
