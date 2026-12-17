@@ -1336,6 +1336,33 @@ fn radio_and_tuning_settings() {
 }
 
 #[test]
+fn the_app_may_set_an_earlier_time_but_not_one_before_the_build_day() {
+    let mut cfg = cfg();
+    cfg.build_epoch = T0_RTC - 1_000;
+    let (mut n, _) = Node::boot_with(17, configured_store(), 0, &cfg);
+    n.rig.link.connect();
+    n.step();
+    let set = |n: &mut Node, t: u32| {
+        let mut f = vec![CMD_SET_DEVICE_TIME];
+        f.extend_from_slice(&t.to_le_bytes());
+        n.one(&f)
+    };
+    // Later: a step. Earlier, from the build day on: accepted (the clock slews to it).
+    assert_eq!(set(&mut n, T0_RTC + 500), [RESP_CODE_OK]);
+    assert_eq!(n.rig.rtc.0, T0_RTC + 500);
+    assert_eq!(set(&mut n, T0_RTC - 1_000), [RESP_CODE_OK]);
+    assert_eq!(n.rig.rtc.0, T0_RTC - 1_000);
+    // Before the build day and not after the clock: refused, the clock untouched.
+    assert_eq!(
+        set(&mut n, T0_RTC - 1_001),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+    assert_eq!(n.rig.rtc.0, T0_RTC - 1_000);
+    // A time after the clock is never refused.
+    assert_eq!(set(&mut n, T0_RTC - 999), [RESP_CODE_OK]);
+}
+
+#[test]
 fn time_and_scope_and_custom_vars() {
     let mut n = Node::new(16);
     assert_eq!(
@@ -1346,8 +1373,11 @@ fn time_and_scope_and_custom_vars() {
     st.extend_from_slice(&(T0_RTC + 100).to_le_bytes());
     assert_eq!(n.one(&st), [RESP_CODE_OK]);
     assert_eq!(n.rig.rtc.0, T0_RTC + 100);
+    // An earlier time is accepted (the clock slews to it; the test clock shows it at once),
+    // as the build epoch here is 0.
     st[1..5].copy_from_slice(&(T0_RTC).to_le_bytes());
-    assert_eq!(n.one(&st), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
+    assert_eq!(n.one(&st), [RESP_CODE_OK]);
+    assert_eq!(n.rig.rtc.0, T0_RTC);
 
     assert_eq!(
         n.one(&[CMD_GET_DEFAULT_FLOOD_SCOPE]),

@@ -90,8 +90,15 @@ the BLE PIN from the app. The `wifi.*` commands exist on the XIAO ESP32-S3 compa
 | Command | Reply or effect |
 |---|---|
 | `clock` | Current UTC time |
-| `clock sync` | Set the clock from the sender's timestamp. Only moves forward: `OK - clock set: <time>` or `ERR: clock cannot go backwards` |
-| `time <unix>` | Set the clock. Only forward: `OK - clock set: <time>` or `(ERR: clock cannot go backwards)` |
+| `clock sync` | Set the clock from the sender's timestamp. A later time is set at once: `OK - clock set: <time>`. An earlier one is slewed: the clock runs at 11/12 speed until it matches, so it never goes back (`OK - clock slewing back <n> s`; a minute ahead takes 12 minutes, an hour 12 hours). A time before the firmware's build day is refused: `ERR: clock cannot go before the build day` |
+| `time <unix>` | Set the clock, as `clock sync`: `OK - clock set: <time>`, `OK - clock slewing back <n> s`, or `(ERR: clock cannot go before the build day)` |
+
+A new set while the clock is slewing starts from the time shown: an earlier time restarts the slew,
+a later one steps the clock and ends it. The companion app's time sync, GPS, network time and the
+mesh time sync are slewed the same way. `clkreboot` is the one command that moves the clock back at
+once. A reboot in the middle of a slew resumes it: the node restarts from the time it showed and
+keeps slewing to the target. `clock sync` refuses a sender time of 4294967295 (it would wrap to 0),
+and the mesh time sync cannot set an earlier time while a slew is running.
 
 ## Advertising, neighbours and access
 

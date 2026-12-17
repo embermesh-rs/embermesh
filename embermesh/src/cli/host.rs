@@ -493,9 +493,13 @@ pub trait CliHost {
     /// Wall-clock seconds.
     fn clock_now(&self) -> u32;
     /// Sets the wall clock. A [`TimeSource::Manual`] set must also run ZephCore's
-    /// `time_sync_report(TIME_SYNC_CLI)` and `MeshTimeSync::noteManualSync`; the CLI only calls it
-    /// after checking the time moves forward (`clkreboot` uses [`TimeSource::ClockReboot`]).
+    /// `time_sync_report(TIME_SYNC_CLI)` and `MeshTimeSync::noteManualSync`. The CLI calls it
+    /// with an earlier time too: the clock slews to it instead of stepping back, and only
+    /// `clkreboot` ([`TimeSource::ClockReboot`]) steps back.
     fn clock_set(&mut self, secs: u32, src: TimeSource) -> Result<(), ClockError>;
+    /// The firmware's build day, Unix seconds (`FIRMWARE_BUILD_EPOCH`): `time` and `clock sync`
+    /// refuse to set the clock to an earlier time than that. 0 refuses nothing.
+    fn build_epoch(&self) -> u32;
 
     /// Battery voltage in mV, 0 when there is no reading.
     fn battery_mv(&mut self) -> u16;

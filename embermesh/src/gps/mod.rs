@@ -123,17 +123,20 @@ pub struct AppliedFix {
     pub lat: f64,
     /// Longitude in degrees.
     pub lon: f64,
-    /// The wall clock (UNIX seconds) after the fix set it; `None` if the fix carried no usable
-    /// time. A role that has a replay floor anchors it here, and arms the mesh time sync's
+    /// The time (UNIX seconds) the fix set the wall clock to; `None` if the fix carried no usable
+    /// time. The clock shows it at once unless it was earlier than the time shown, which the
+    /// clock slews back to. A role that has a replay floor anchors it here, and arms the mesh time sync's
     /// suppression: GPS is a trusted source, like a manual set.
     pub clock: Option<u32>,
-    /// How far that set moved the clock, seconds (negative: backwards). 0 without `clock`.
+    /// How far that set is from the time the clock showed before, seconds. Positive: the clock
+    /// stepped forward by that much. Negative: the clock slews back, and has not moved yet.
+    /// 0 without `clock`.
     pub step_secs: i64,
 }
 
 /// Takes the pending fix and the device's switch from the board's GPS, if there is one. A fix with
-/// a plausible UTC (not before [`MIN_GPS_UTC`]) sets the wall clock with [`TimeSource::Gps`].
-pub fn poll(sys: &mut Sys<'_>) -> GpsPoll {
+/// a plausible UTC (not before [`MIN_GPS_UTC`] or `build_epoch`, the firmware's build day) sets the wall clock with [`TimeSource::Gps`].
+pub fn poll(sys: &mut Sys<'_>, build_epoch: u32) -> GpsPoll {
     let Some(g) = sys.board.gps() else {
         return GpsPoll::default();
     };
@@ -147,13 +150,17 @@ pub fn poll(sys: &mut Sys<'_>) -> GpsPoll {
     let clock = f
         .utc
         .map(|u| u.saturating_add(now_ms.wrapping_sub(f.at_ms) / 1000))
-        .filter(|&t| t >= MIN_GPS_UTC)
+        // Not before the firmware's build day either: `time` and the app refuse that, and a
+        // slew to such a time would run for years.
+        .filter(|&t| t >= MIN_GPS_UTC && t >= build_epoch)
         .and_then(|t| {
             sys.env
                 .rtc
                 .set(t, TimeSource::Gps)
                 .ok()
-                .map(|()| sys.env.rtc.now())
+                // The fix's time, not the clock's: an earlier one is slewed to, and the clock
+                // shows it only once the slew is done.
+                .map(|()| t)
         });
     GpsPoll {
         fix: Some(AppliedFix {
@@ -364,6 +371,6 @@ mod tests {
     fn poll_without_a_receiver_is_empty() {
         let mut rig = crate::testkit::Rig::new();
         let mut sys = rig.sys();
-        assert_eq!(poll(&mut sys), GpsPoll::default());
+        assert_eq!(poll(&mut sys, 0), GpsPoll::default());
     }
 }

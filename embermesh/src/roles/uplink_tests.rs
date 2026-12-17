@@ -553,6 +553,8 @@ fn room_network_time_sets_the_clock() {
 fn a_far_network_time_step_is_not_signed_with() {
     let mut n = Node::boot(repeater(), store_with(false, Some(&creds(true))));
     n.d.role_mut().trust_clock(T0_RTC, 1);
+    // The test clock does not run by itself: keep it with the uptime, as the real one is.
+    n.rig.rtc.0 = T0_RTC + 2;
     // A reading three days ahead of the trusted clock, with no mesh consensus behind it.
     let t = T0_RTC + 3 * 86_400;
     n.port_mut().news.sntp = Some(SntpSample {

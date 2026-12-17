@@ -205,14 +205,15 @@ pub(crate) fn apply_network_time(
         .saturating_add(now_ms.wrapping_sub(s.at_ms) / 1000);
     let before = sys.env.rtc.now();
     let trusted = sign.projected(now_ms);
-    // `Gps` is the wall clock's trusted external reference, which may step back.
+    // `Gps` is the wall clock's trusted external reference: an earlier time is slewed to.
     sys.env.rtc.set(t, TimeSource::Gps).ok()?;
     anchor.set(t, now_ms);
     let ts = &*timesync;
     if net_time_signable(t, ts.build_epoch(), trusted, || {
         ts.corroborates(now_ms, t, NET_STEP_TRUST_SECS)
     }) {
-        sign.set(t, now_ms);
+        // The time signed with never goes back, even when the clock slews back to `t`.
+        sign.set_slewed(t, now_ms, t < before);
     }
     timesync.note_manual_sync(now_ms);
     Some(i64::from(t) - i64::from(before))
