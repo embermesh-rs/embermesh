@@ -68,9 +68,11 @@ pub fn marker_read() -> u8 {
 #[allow(unsafe_code)] // One bounded read of the bootloader's flash, see the SAFETY comment.
 pub fn bootloader_version() -> Option<&'static str> {
     use embermesh::bootloader::{UF2_INFO_READ_LEN, UF2_INFO_START, uf2_version};
-    // SAFETY: the range is mapped, readable flash on every nRF52840 (it ends below 0x100000), is
-    // never written while the app runs (the bootloader owns it, away from the app, bonds and
-    // /lfs), and `u8` has no alignment or validity requirement.
+    // SAFETY: this assumes an nRF52840 (1 MB flash): the range ends at 0xFE01F, which would fault
+    // on a 512 KB part. It is mapped, readable flash. The flash ACL and BPROT block only writes
+    // and erases, not reads, so protecting the bootloader does not stop this. It is never written
+    // while the app runs (the bootloader owns it, away from the app, bonds and /lfs), and `u8` has
+    // no alignment or validity requirement.
     let region =
         unsafe { core::slice::from_raw_parts(UF2_INFO_START as *const u8, UF2_INFO_READ_LEN) };
     uf2_version(region)
