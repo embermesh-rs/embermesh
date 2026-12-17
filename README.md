@@ -72,7 +72,9 @@ Espressif toolchain; `cargo xtask build all --no-esp` skips them
    `cargo xtask flash <board> <role> --serial <SERIAL>`. `--serial` is required: it is the board's
    USB serial from `/dev/serial/by-id/`, and the command never guesses a board. Or put the board in
    the UF2 bootloader (a 1200-baud touch on its USB serial port, or double-tap reset) and copy
-   `fw-nrf/out/<board>_<role>.uf2` to the drive that appears. Do not erase the whole chip. The XIAO
+   `fw-nrf/out/<board>_<role>.uf2` to the drive that appears. In a terminal you can leave out `--serial`
+   (xtask lists the connected boards and asks which), or run `cargo xtask` for a menu that builds and
+   flashes. Do not erase the whole chip. The XIAO
    nRF54L15 is flashed over SWD (`cargo xtask flash xiao54 <role>`, after a backup). An ESP32-S3 board
    is flashed with `cargo xtask flash <board> <role> --serial <MAC>` (the board's MAC address); a node
    that runs another firmware also needs `--backup <dir>`. Per-board steps:

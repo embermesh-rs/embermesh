@@ -776,10 +776,9 @@ fn t1_volume(contacts: usize) -> Volume<T1Dev> {
 
 /// The T1 image (323 contacts = 12 blocks, 12 blocks free) cannot rewrite `contacts3` with one
 /// more contact as a single file: littlefs copy-on-write needs the new file's blocks plus a
-/// spare. The guard, given that single-file layout, refuses the add; the split layout (after
-/// the migration) has room for it.
+/// spare. This is why contacts are chunk files (ZephCore GH #131).
 #[test]
-fn t1_contacts3_grow_by_one_fails_but_the_room_check_refuses_the_add_first() {
+fn t1_contacts3_grow_by_one_fails_as_a_single_file() {
     // The 128 KiB images are copied by value in a debug build; give the test a big stack.
     let (r, room) = std::thread::Builder::new()
         .stack_size(64 << 20)
@@ -797,30 +796,6 @@ fn t1_contacts3_grow_by_one_fails_but_the_room_check_refuses_the_add_first() {
     assert_eq!(r, Err(StoreError::NoSpace));
     let free = room.unwrap().expect("a block-limited volume");
     assert_eq!((free.free, free.block_size), (12, 4096));
-    let mut single = ContactsLayout::default();
-    single.records[0] = 323;
-    let max = max_saveable_contacts(free.free, free.block_size, &single);
-    // Neither the 323 already held nor the 324th may be added before the migration.
-    assert!(323 >= max);
-}
-
-/// On an empty volume the guard allows exactly the contacts whose split layout fits.
-#[test]
-fn free_blocks_matches_the_threshold_formula() {
-    on_big_stack(|| {
-        let (mut s, _) = LfsStore::<T1Dev, NoExt>::open(T1Dev::new(), None);
-        let free = block_on(s.free_blocks("/contacts3")).unwrap().unwrap();
-        let mut layout = ContactsLayout::default();
-        let max = max_saveable_contacts(free.free, free.block_size, &layout);
-        assert!(contacts_peak_blocks(max, free.block_size) <= free.free);
-        let list = people(0..max);
-        let mut store = CompanionStore::new(&mut s, BuildDefaults::default());
-        assert_eq!(
-            save_people(&mut store, &mut layout, &list),
-            Ok(u32::try_from(max).unwrap())
-        );
-        assert_eq!(load_people(&mut store), list);
-    });
 }
 
 /// Shrinking `contacts3` from 323 to 283 contacts (11 blocks, below the `max_saveable_contacts`
@@ -845,8 +820,8 @@ fn t1_contacts3_shrink_to_283_in_place_succeeds() {
 // ---- truncate and the split contacts layout on littlefs ----
 
 use embermesh::datastore::{
-    CONTACTS_HEAD_SLOTS, CompanionStore, ContactRecord, ContactsLayout, contacts_peak_blocks,
-    max_saveable_contacts,
+    CompanionStore, ContactRecord, MIG_MARK_OURS, contacts_chunk_path, is_contacts_path,
+    max_saveable_contacts, paths,
 };
 use embermesh::prefs::BuildDefaults;
 
@@ -942,6 +917,8 @@ fn truncate_power_cut_sweep_leaves_the_old_or_the_new_file() {
     }
 }
 
+// ---- contacts as chunk files on littlefs ----
+
 /// Contact `i`: a distinct key, a persisted kind.
 fn person(i: usize) -> ContactRecord {
     let mut b = [0u8; REC];
@@ -959,16 +936,15 @@ fn people(r: core::ops::Range<usize>) -> Vec<ContactRecord> {
 
 fn save_people<S: Storage>(
     s: &mut CompanionStore<S>,
-    l: &mut ContactsLayout,
     list: &[ContactRecord],
 ) -> Result<u32, StoreError> {
-    block_on(s.save_contacts(l, |i| list.get(i as usize).cloned()))
+    block_on(s.save_contacts(|i| list.get(i as usize).cloned()))
 }
 
+/// Loads as the role does: a key already held is skipped, so the first copy wins.
 fn load_people<S: Storage>(s: &mut CompanionStore<S>) -> Vec<ContactRecord> {
     let mut got: Vec<ContactRecord> = Vec::new();
-    let mut l = ContactsLayout::default();
-    block_on(s.load_contacts(&mut l, |c| {
+    block_on(s.load_contacts(|c| {
         if !got.iter().any(|g| g.pub_key == c.pub_key) {
             got.push(c);
         }
@@ -978,6 +954,10 @@ fn load_people<S: Storage>(s: &mut CompanionStore<S>) -> Vec<ContactRecord> {
     got
 }
 
+fn records(list: &[ContactRecord]) -> Vec<u8> {
+    list.iter().flat_map(ContactRecord::to_bytes).collect()
+}
+
 /// The fullest real T1 volume: the T1 files, a `/repeater/` directory left from a repeater
 /// image (own metadata pair, identity and prefs), and `lost` blocks taken by a filler file
 /// (littlefs expands the superblock after many commits and keeps 2 more blocks for good;
@@ -985,8 +965,7 @@ fn load_people<S: Storage>(s: &mut CompanionStore<S>) -> Vec<ContactRecord> {
 /// `contacts3` holds `zephcore` contacts in ZephCore's single file.
 fn worst_t1_volume(zephcore: usize, lost: usize) -> T1Dev {
     let mut v = t1_volume(0);
-    let list = people(0..zephcore);
-    let head: Vec<u8> = list.iter().flat_map(ContactRecord::to_bytes).collect();
+    let head = records(&people(0..zephcore));
     v.with_fs(|fs| {
         fs.create_dir(littlefs2::path!("/repeater"))?;
         fs.write(littlefs2::path!("/repeater/_main.id"), &pattern(96, 1))?;
@@ -1001,37 +980,33 @@ fn worst_t1_volume(zephcore: usize, lost: usize) -> T1Dev {
     v.into_device()
 }
 
-/// Brings a ZephCore T1 volume with 340 contacts on the fullest layout to 350 and then 352
-/// contacts one at a time (boot: migrate, load; then a save after each add), checking the
-/// guard at every step and measuring how many more blocks could be lost with 352 contacts
-/// before a head rewrite (the largest replace) fails.
-#[test]
-fn worst_t1_volume_imports_and_grows_to_352_contacts() {
-    let report = on_big_stack(|| {
-        // Blocks in use without contacts (superblock pair included): at least the 7 of the
-        // measured T1 dump, plus 4 for `/repeater/` and the 2 lost ones.
-        let (mut s, _) = LfsStore::<T1Dev, NoExt>::open(worst_t1_volume(0, 2), None);
-        let fixed = 32 - free_int(&mut s);
-        assert!(
-            fixed >= 7 + 4 + 2,
-            "at least the measured worst overhead ({fixed})"
-        );
+fn chunk_count(s: &mut LfsStore<T1Dev, NoExt>) -> u32 {
+    block_on(CompanionStore::new(s, BuildDefaults::default()).contacts_chunk_count()).unwrap()
+}
 
+/// Brings a ZephCore T1 volume with 340 contacts on the fullest layout to 352 contacts one at
+/// a time (boot: migrate, load; then a save after each add), checking the room guard at every
+/// step, then edits, removals and a reboot; the free blocks never run out.
+#[test]
+fn worst_t1_volume_migrates_and_grows_to_352_contacts() {
+    on_big_stack(|| {
         let (mut s, _) = LfsStore::<T1Dev, NoExt>::open(worst_t1_volume(340, 2), None);
         let mut store = CompanionStore::new(&mut s, BuildDefaults::default());
-        let mut layout = ContactsLayout::default();
-        block_on(store.migrate_contacts(&mut layout)).unwrap();
-        let mut list = Vec::new();
-        block_on(store.load_contacts(&mut layout, |c| {
-            list.push(c);
-            true
-        }))
-        .unwrap();
+        block_on(store.migrate_contacts()).unwrap();
+        assert_eq!(
+            block_on(store.storage().len("/contacts3")),
+            Err(StoreError::NotFound)
+        );
+        assert_eq!(
+            block_on(store.storage().len("/contacts3.mig")),
+            Err(StoreError::NotFound)
+        );
+        let mut list = load_people(&mut store);
         assert_eq!(list, people(0..340));
-        let mut free_at = Vec::new();
         for n in 340..352 {
             let free = free_int(store.storage());
-            let guard = max_saveable_contacts(free, 4096, &layout);
+            let held = block_on(store.contacts_chunk_count()).unwrap();
+            let guard = max_saveable_contacts(free, 4096, held);
             assert!(
                 guard > n,
                 "guard {guard} refuses contact {} ({free} free)",
@@ -1039,52 +1014,504 @@ fn worst_t1_volume_imports_and_grows_to_352_contacts() {
             );
             list.push(person(n));
             assert_eq!(
-                save_people(&mut store, &mut layout, &list),
+                save_people(&mut store, &list),
                 Ok(u32::try_from(n + 1).unwrap())
             );
-            free_at.push((n + 1, free_int(store.storage())));
         }
-        // The guard still allows 352 when 352 are held.
-        let free = free_int(store.storage());
-        let guard = max_saveable_contacts(free, 4096, &layout);
-        assert!(guard >= 352, "guard {guard} at 352 ({free} free)");
         assert_eq!(load_people(&mut store), list);
-        // Remove slot 0: every file is rewritten, the head first.
+        // Remove the first one: every chunk is rewritten, front to back.
         list.remove(0);
-        save_people(&mut store, &mut layout, &list).unwrap();
+        save_people(&mut store, &list).unwrap();
         assert_eq!(load_people(&mut store), list);
-        list.insert(0, person(0));
-        save_people(&mut store, &mut layout, &list).unwrap();
-        let steady = free_int(store.storage());
-
-        // Margin: extra lost blocks with which 352 contacts still save a head change.
-        let mut margin = 0;
-        for extra in 1..8 {
-            let (mut s, _) = LfsStore::<T1Dev, NoExt>::open(worst_t1_volume(340, 2 + extra), None);
-            let mut store = CompanionStore::new(&mut s, BuildDefaults::default());
-            let mut layout = ContactsLayout::default();
-            if block_on(store.migrate_contacts(&mut layout)).is_err() {
-                break;
-            }
-            let mut l = people(0..352);
-            if save_people(&mut store, &mut layout, &l).is_err() {
-                break;
-            }
-            l[0] = person(9999);
-            if save_people(&mut store, &mut layout, &l).is_err() {
-                break;
-            }
-            assert_eq!(load_people(&mut store), l);
-            margin = extra;
-        }
-        (fixed, free_at, steady, margin)
+        // Change one in the middle: one chunk.
+        list[200] = person(9999);
+        save_people(&mut store, &list).unwrap();
+        assert_eq!(load_people(&mut store), list);
+        // The same save again writes nothing.
+        let dev = store.storage().internal.vol.device().clone();
+        let (w, e) = (dev.writes, dev.erases);
+        save_people(&mut store, &list).unwrap();
+        let dev = store.storage().internal.vol.device();
+        assert_eq!((dev.writes, dev.erases), (w, e));
     });
-    let (fixed, free_at, steady, margin) = report;
-    std::println!(
-        "worst T1: fixed {fixed} blocks; free after save {free_at:?}; free at 352 {steady}; \
-         head of {CONTACTS_HEAD_SLOTS} slots, peak {}; extra lost blocks a 352 head rewrite \
-         survives: {margin}",
-        contacts_peak_blocks(352, 4096)
+}
+
+/// The guard allows exactly the contacts a save can write: on an empty volume the most it
+/// allows saves and loads back.
+#[test]
+fn room_guard_matches_what_a_save_can_write() {
+    on_big_stack(|| {
+        let (mut s, _) = LfsStore::<T1Dev, NoExt>::open(t1_volume(0).into_device(), None);
+        let free = block_on(s.free_blocks("/contacts3")).unwrap().unwrap();
+        let max = max_saveable_contacts(free.free, free.block_size, 0);
+        let mut store = CompanionStore::new(&mut s, BuildDefaults::default());
+        let list = people(0..max);
+        assert_eq!(
+            save_people(&mut store, &list),
+            Ok(u32::try_from(max).unwrap())
+        );
+        assert_eq!(load_people(&mut store), list);
+        assert_eq!(free_int(store.storage()), 2);
+        assert_eq!(
+            block_on(store.contacts_chunk_count()),
+            Ok(u32::try_from(max.div_ceil(26)).unwrap())
+        );
+        // One more chunk would leave no copy block.
+        let free = free_int(store.storage());
+        assert_eq!(
+            max_saveable_contacts(free, 4096, u32::try_from(max.div_ceil(26)).unwrap()),
+            max
+        );
+    });
+}
+
+/// A power cut at every device operation of the migration of a single ZephCore file: after
+/// the cut and a reboot the load returns every contact once, and finishing the migration
+/// leaves exactly the chunks.
+#[test]
+fn migration_power_cut_sweep_on_littlefs() {
+    on_big_stack(|| {
+        let list = people(0..120);
+        let mut v = t1_volume(0);
+        v.with_fs(|fs| fs.write(littlefs2::path!("/contacts3"), &records(&list)))
+            .unwrap();
+        let base = v.into_device();
+        let (mut s, _) = LfsStore::<T1Dev, NoExt>::open(base.clone(), None);
+        let (w0, e0) = {
+            let d = s.internal.vol.device();
+            (d.writes, d.erases)
+        };
+        block_on(CompanionStore::new(&mut s, BuildDefaults::default()).migrate_contacts()).unwrap();
+        let total = {
+            let d = s.internal.vol.device();
+            (d.writes - w0) + (d.erases - e0)
+        };
+        assert!(total > 10);
+        let step = (total / 150).max(1);
+        let mut cut = 0;
+        while cut <= total {
+            let mut dev = base.clone();
+            dev.fail_after = Some(cut);
+            let (mut s, _) = LfsStore::<T1Dev, NoExt>::open(dev, None);
+            let _ =
+                block_on(CompanionStore::new(&mut s, BuildDefaults::default()).migrate_contacts());
+            let (mut dev, _) = s.into_devices();
+            dev.fail_after = None;
+            let (mut s, _) = LfsStore::<T1Dev, NoExt>::open(dev, None);
+            let mut store = CompanionStore::new(&mut s, BuildDefaults::default());
+            let mut got = Vec::new();
+            block_on(store.load_contacts(|c| {
+                got.push(c);
+                true
+            }))
+            .unwrap();
+            assert_eq!(got, list, "cut {cut}: load before finishing");
+            block_on(store.migrate_contacts()).unwrap();
+            assert_eq!(load_people(&mut store), list, "cut {cut}: after");
+            assert_eq!(
+                block_on(store.storage().len("/contacts3")),
+                Err(StoreError::NotFound)
+            );
+            assert_eq!(
+                block_on(store.storage().len("/contacts3.mig")),
+                Err(StoreError::NotFound)
+            );
+            assert_eq!(block_on(store.contacts_chunk_count()), Ok(5), "cut {cut}");
+            cut += step;
+        }
+    });
+}
+
+/// A power cut at every device operation of a save that removes a contact near the front (every
+/// chunk shifts): the load returns every remaining contact, and the removed one at most once
+/// more (it is dropped from the list when the next save runs).
+#[test]
+fn save_power_cut_sweep_on_littlefs() {
+    on_big_stack(|| {
+        let old = people(0..200);
+        let mut new = old.clone();
+        new.remove(3);
+        let (mut s, _) = LfsStore::<T1Dev, NoExt>::open(t1_volume(0).into_device(), None);
+        save_people(
+            &mut CompanionStore::new(&mut s, BuildDefaults::default()),
+            &old,
+        )
+        .unwrap();
+        let (base, _) = s.into_devices();
+        let (mut s, _) = LfsStore::<T1Dev, NoExt>::open(base.clone(), None);
+        let (w0, e0) = {
+            let d = s.internal.vol.device();
+            (d.writes, d.erases)
+        };
+        save_people(
+            &mut CompanionStore::new(&mut s, BuildDefaults::default()),
+            &new,
+        )
+        .unwrap();
+        let total = {
+            let d = s.internal.vol.device();
+            (d.writes - w0) + (d.erases - e0)
+        };
+        let step = (total / 150).max(1);
+        let mut cut = 0;
+        while cut <= total {
+            let mut dev = base.clone();
+            dev.fail_after = Some(cut);
+            let (mut s, _) = LfsStore::<T1Dev, NoExt>::open(dev, None);
+            let _ = save_people(
+                &mut CompanionStore::new(&mut s, BuildDefaults::default()),
+                &new,
+            );
+            let (mut dev, _) = s.into_devices();
+            dev.fail_after = None;
+            let (mut s, _) = LfsStore::<T1Dev, NoExt>::open(dev, None);
+            let mut store = CompanionStore::new(&mut s, BuildDefaults::default());
+            let mut got = load_people(&mut store);
+            if let Some(i) = got.iter().position(|c| *c == person(3)) {
+                got.remove(i);
+            }
+            assert_eq!(got, new, "cut {cut}");
+            save_people(&mut store, &new).unwrap();
+            assert_eq!(load_people(&mut store), new, "cut {cut}: resave");
+            cut += step;
+        }
+    });
+}
+
+/// The split layout of earlier development builds (a 107-record head, 26-record overflow files,
+/// its own 11-byte marker) is converted on the first boot, on a full-size volume, losing and
+/// duplicating nothing, and the old files are gone.
+#[test]
+fn the_earlier_split_layout_is_converted() {
+    on_big_stack(|| {
+        let list = people(0..350);
+        let mut v = t1_volume(0);
+        v.with_fs(|fs| {
+            fs.write(littlefs2::path!("/contacts3"), &records(&list[..107]))?;
+            for j in 0..10 {
+                let lo = 107 + 26 * j;
+                let hi = (lo + 26).min(350);
+                let path =
+                    PathBuf::try_from(std::format!("/contacts3.{}", j + 1).as_str()).unwrap();
+                fs.write(&path, &records(&list[lo..hi]))?;
+            }
+            // 11 bytes: a stale marker of the old layout.
+            fs.write(
+                littlefs2::path!("/contacts3.mig"),
+                &[0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            )
+        })
+        .unwrap();
+        // The volume is as full as a real T1 with 350 contacts in the old layout allows.
+        let (mut s, _) = LfsStore::<T1Dev, NoExt>::open(v.into_device(), None);
+        let mut store = CompanionStore::new(&mut s, BuildDefaults::default());
+        assert_eq!(
+            load_people(&mut store),
+            list,
+            "readable before the conversion"
+        );
+        block_on(store.migrate_contacts()).unwrap();
+        assert_eq!(load_people(&mut store), list);
+        assert_eq!(block_on(store.contacts_chunk_count()), Ok(14));
+        for p in [
+            "/contacts3",
+            "/contacts3.mig",
+            "/contacts3.1",
+            "/contacts3.10",
+        ] {
+            assert_eq!(
+                block_on(store.storage().len(p)),
+                Err(StoreError::NotFound),
+                "{p}"
+            );
+        }
+        assert_eq!(
+            get_int_len(store.storage(), &contacts_chunk_path(13)),
+            (350 - 13 * 26) * REC
+        );
+    });
+}
+
+fn get_int_len(s: &mut LfsStore<T1Dev, NoExt>, path: &str) -> usize {
+    block_on(s.len(path)).unwrap() as usize
+}
+
+/// Power cuts at every device operation of the conversion of the earlier split layout.
+#[test]
+fn split_layout_conversion_power_cut_sweep() {
+    on_big_stack(|| {
+        let list = people(0..140);
+        let mut v = t1_volume(0);
+        v.with_fs(|fs| {
+            fs.write(littlefs2::path!("/contacts3"), &records(&list[..107]))?;
+            fs.write(littlefs2::path!("/contacts3.1"), &records(&list[107..133]))?;
+            fs.write(littlefs2::path!("/contacts3.2"), &records(&list[133..]))
+        })
+        .unwrap();
+        let base = v.into_device();
+        let (mut s, _) = LfsStore::<T1Dev, NoExt>::open(base.clone(), None);
+        let (w0, e0) = {
+            let d = s.internal.vol.device();
+            (d.writes, d.erases)
+        };
+        block_on(CompanionStore::new(&mut s, BuildDefaults::default()).migrate_contacts()).unwrap();
+        let total = {
+            let d = s.internal.vol.device();
+            (d.writes - w0) + (d.erases - e0)
+        };
+        let step = (total / 150).max(1);
+        let mut cut = 0;
+        while cut <= total {
+            let mut dev = base.clone();
+            dev.fail_after = Some(cut);
+            let (mut s, _) = LfsStore::<T1Dev, NoExt>::open(dev, None);
+            let _ =
+                block_on(CompanionStore::new(&mut s, BuildDefaults::default()).migrate_contacts());
+            let (mut dev, _) = s.into_devices();
+            dev.fail_after = None;
+            let (mut s, _) = LfsStore::<T1Dev, NoExt>::open(dev, None);
+            let mut store = CompanionStore::new(&mut s, BuildDefaults::default());
+            assert_eq!(load_people(&mut store), list, "cut {cut}: before finishing");
+            block_on(store.migrate_contacts()).unwrap();
+            assert_eq!(load_people(&mut store), list, "cut {cut}: after");
+            assert_eq!(chunk_count(&mut s), 6, "cut {cut}");
+            for p in [
+                "/contacts3",
+                "/contacts3.mig",
+                "/contacts3.1",
+                "/contacts3.2",
+            ] {
+                assert_eq!(
+                    block_on(s.len(p)),
+                    Err(StoreError::NotFound),
+                    "cut {cut} {p}"
+                );
+            }
+            cut += step;
+        }
+    });
+}
+
+/// An unrecognised marker is told apart from ours and ZephCore's by its length.
+#[test]
+fn marker_lengths_tell_the_three_markers_apart() {
+    let (mut s, _) = open_int();
+    assert_eq!(contacts_converting(&mut s.internal), Ok(false));
+    for (bytes, converting) in [
+        (&b""[..], true),
+        (&MIG_MARK_OURS[..], true),
+        (&[0u8; 11][..], false),
+        (&b"EMC2"[..], false),
+        (&b"x"[..], false),
+    ] {
+        put_file_int(&mut s, paths::CONTACTS_MIG, bytes);
+        assert_eq!(
+            contacts_converting(&mut s.internal),
+            Ok(converting),
+            "{bytes:?}"
+        );
+    }
+}
+
+/// With a usable `/ext` the contacts follow ZephCore's `migrateToExternalFS`: chunks are copied
+/// highest first and the internal files removed; a single file is copied whole; where `/ext`
+/// already has contacts the internal ones are dropped; every chunk name and `.tmp` goes to
+/// `/ext` too.
+#[test]
+fn contacts_move_to_ext_as_chunks_or_a_single_file() {
+    let list = people(0..60);
+    // Chunks on /lfs.
+    let (mut s, _) = open_int();
+    save_people(
+        &mut CompanionStore::new(&mut s, BuildDefaults::default()),
+        &list,
+    )
+    .unwrap();
+    let (int, _) = s.into_devices();
+    let (mut s, r) = Store::open(int, Some(Ext::new()));
+    assert_eq!(r.migrated, 1);
+    assert!(is_contacts_path("/contacts3.001.tmp") && !is_contacts_path("/contacts30"));
+    let mut store = CompanionStore::new(&mut s, BuildDefaults::default());
+    assert_eq!(load_people(&mut store), list);
+    let lp = lfs_path("/contacts3.000").unwrap();
+    assert!(!s.internal.vol.with_fs(|fs| Ok(fs.exists(&lp))).unwrap());
+    assert!(
+        s.ext
+            .as_mut()
+            .unwrap()
+            .vol
+            .with_fs(|fs| Ok(fs.exists(&lp)))
+            .unwrap()
     );
-    assert!(margin >= 1, "352 contacts must save with a block to spare");
+    // A single file with an older firmware's stale chunk beside it, on /lfs.
+    let int = volume_with::<{ 16 * 4096 }>(
+        FORMAT_DISK_VERSION,
+        &[
+            ("/contacts3", &records(&list)),
+            ("/contacts3.000", b"stale"),
+        ],
+    );
+    let (mut s, r) = Store::open(int, Some(Ext::new()));
+    assert_eq!(r.migrated, 1);
+    let mut store = CompanionStore::new(&mut s, BuildDefaults::default());
+    block_on(store.migrate_contacts()).unwrap();
+    assert_eq!(load_people(&mut store), list);
+    assert!(!s.internal.vol.with_fs(|fs| Ok(fs.exists(&lp))).unwrap());
+}
+
+// ---- contacts that are mid-conversion on /lfs when /ext is usable ----
+
+/// `/lfs` as ZephCore (or this firmware) leaves it with a conversion to chunks under way:
+/// `/contacts3` holds the first 52 contacts, the empty marker, and chunk 2 the 26 after them.
+fn converting_int(list: &[ContactRecord]) -> Int {
+    assert_eq!(list.len(), 78);
+    volume_with::<{ 16 * 4096 }>(
+        FORMAT_DISK_VERSION,
+        &[
+            ("/contacts3", &records(&list[..52])),
+            ("/contacts3.mig", b""),
+            ("/contacts3.002", &records(&list[52..])),
+        ],
+    )
+}
+
+/// A formatted, empty `/ext` device.
+fn blank_ext() -> Ext {
+    open_both().0.into_devices().1.unwrap()
+}
+
+fn int_exists(s: &mut Store, path: &str) -> bool {
+    let p = lfs_path(path).unwrap();
+    s.internal.vol.with_fs(|fs| Ok(fs.exists(&p))).unwrap()
+}
+
+fn ext_exists(s: &mut Store, path: &str) -> bool {
+    let p = lfs_path(path).unwrap();
+    s.ext
+        .as_mut()
+        .unwrap()
+        .vol
+        .with_fs(|fs| Ok(fs.exists(&p)))
+        .unwrap()
+}
+
+/// The contacts are on `/lfs` and `/ext` is empty, but a conversion to chunks is under way:
+/// the list is read and saved on `/lfs` (it is not hidden behind an empty `/ext`), the
+/// conversion finishes there, and the next boot moves the chunks.
+#[test]
+fn a_conversion_under_way_on_lfs_is_not_stranded_by_an_empty_ext() {
+    on_big_stack(|| {
+        let list = people(0..78);
+        let (mut s, r) = Store::open(converting_int(&list), Some(blank_ext()));
+        assert_eq!(r.migrated, 0, "nothing was copied");
+        assert!(s.contacts_internal);
+        let mut store = CompanionStore::new(&mut s, BuildDefaults::default());
+        assert_eq!(load_people(&mut store), list);
+        // The first save finishes the conversion on /lfs and keeps the list there.
+        let mut edited = list.clone();
+        edited[3] = person(900);
+        assert_eq!(save_people(&mut store, &edited), Ok(78));
+        assert_eq!(load_people(&mut store), edited);
+        assert!(int_exists(&mut s, "/contacts3.000"));
+        assert!(!int_exists(&mut s, "/contacts3"));
+        assert!(!int_exists(&mut s, "/contacts3.mig"));
+        assert!(!ext_exists(&mut s, "/contacts3.000"));
+        // Next boot: the finished chunks move to /ext.
+        let (int, ext) = s.into_devices();
+        let (mut s, r) = Store::open(int, ext);
+        assert_eq!(r.migrated, 1);
+        assert!(!s.contacts_internal);
+        let mut store = CompanionStore::new(&mut s, BuildDefaults::default());
+        assert_eq!(load_people(&mut store), edited);
+        assert!(!int_exists(&mut s, "/contacts3.000"));
+        assert!(ext_exists(&mut s, "/contacts3.002"));
+    });
+}
+
+/// A conversion under way on `/lfs` and a list already on `/ext`: the `/lfs` files are not
+/// deleted (they may be the only copy of what the conversion holds), and `/ext` is used.
+#[test]
+fn contacts_on_ext_do_not_delete_a_conversion_under_way_on_lfs() {
+    on_big_stack(|| {
+        let list = people(0..78);
+        let (mut e, _) = LfsStore::<Int, Ext>::open(Int::new(), Some(Ext::new()));
+        save_people(
+            &mut CompanionStore::new(&mut e, BuildDefaults::default()),
+            &people(100..110),
+        )
+        .unwrap();
+        let ext = e.into_devices().1.unwrap();
+        let (mut s, _) = Store::open(converting_int(&list), Some(ext));
+        assert!(!s.contacts_internal);
+        let mut store = CompanionStore::new(&mut s, BuildDefaults::default());
+        assert_eq!(load_people(&mut store), people(100..110));
+        assert!(int_exists(&mut s, "/contacts3"));
+        assert!(int_exists(&mut s, "/contacts3.mig"));
+        assert!(int_exists(&mut s, "/contacts3.002"));
+    });
+}
+
+/// A power cut at every device operation of the move of finished chunks to `/ext`, on `/ext`
+/// and then on `/lfs` (its removals): after the cut and a reboot the list is whole, wherever
+/// it is, and one more boot finishes the move.
+#[test]
+fn moving_chunks_to_ext_power_cut_sweep() {
+    on_big_stack(|| {
+        let list = people(0..78);
+        // /lfs with the finished chunks.
+        let (mut s, _) = open_int();
+        save_people(
+            &mut CompanionStore::new(&mut s, BuildDefaults::default()),
+            &list,
+        )
+        .unwrap();
+        let int = s.into_devices().0;
+        let ext = blank_ext();
+        let check = |int: Int, ext: Ext, what: &str| {
+            let (mut s, _) = Store::open(int, Some(ext));
+            let mut store = CompanionStore::new(&mut s, BuildDefaults::default());
+            assert_eq!(load_people(&mut store), list, "{what}: whole after the cut");
+            let (int, ext) = s.into_devices();
+            let (mut s, _) = Store::open(int, ext);
+            let mut store = CompanionStore::new(&mut s, BuildDefaults::default());
+            assert_eq!(load_people(&mut store), list, "{what}: after one more boot");
+            for i in 0..3 {
+                assert!(!int_exists(&mut s, &format!("/contacts3.{i:03}")), "{what}");
+                assert!(ext_exists(&mut s, &format!("/contacts3.{i:03}")), "{what}");
+            }
+        };
+        // Size of the move on each device: the operations a run of it adds.
+        let (i0, e0) = (int.writes + int.erases, ext.writes + ext.erases);
+        let (s, _) = Store::open(int.clone(), Some(ext.clone()));
+        let (i1, e1) = {
+            let (i, e) = (
+                s.internal.vol.device(),
+                s.ext.as_ref().unwrap().vol.device(),
+            );
+            (i.writes + i.erases, e.writes + e.erases)
+        };
+        let (int_ops, ext_ops) = (i1 - i0, e1 - e0);
+        assert!(ext_ops > 10 && int_ops > 0);
+        let mut cut = 0;
+        while cut <= ext_ops {
+            let mut e = ext.clone();
+            e.fail_after = Some(cut);
+            let (s, _) = Store::open(int.clone(), Some(e));
+            let (i, e) = s.into_devices();
+            let mut e = e.unwrap();
+            e.fail_after = None;
+            check(i, e, &format!("ext cut {cut}"));
+            cut += (ext_ops / 60).max(1);
+        }
+        let mut cut = 0;
+        while cut <= int_ops {
+            let mut i = int.clone();
+            i.fail_after = Some(cut);
+            let (s, _) = Store::open(i, Some(ext.clone()));
+            let (mut i, e) = s.into_devices();
+            i.fail_after = None;
+            check(i, e.unwrap(), &format!("int cut {cut}"));
+            cut += 1;
+        }
+    });
 }

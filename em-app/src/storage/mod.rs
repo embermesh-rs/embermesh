@@ -1,7 +1,8 @@
 //! The littlefs2 storage router: `/lfs` on the internal flash and, on the XIAO companion,
 //! `/ext` on QSPI.
 //!
-//! File placement: `contacts3`, `channels2` and `adv_blobs` live on `/ext` when it is usable and
+//! File placement: the contacts files (`contacts3`, its `.NNN` chunks, `.mig` and `.tmp` files),
+//! `channels2` and `adv_blobs` live on `/ext` when it is usable and
 //! otherwise on `/lfs` (ZephCore's fallback); everything else lives on `/lfs`. Each operation
 //! mounts its volume, runs and unmounts; nothing stays mounted between calls.
 //!
@@ -14,6 +15,9 @@ pub mod device;
 mod superblock;
 pub mod volume;
 
+use embermesh::datastore::{
+    LEGACY_SPLIT, MIG_MARK_OURS, contacts_chunk_path, is_contacts_path, paths,
+};
 use embermesh::storage::{FreeBlocks, Patch, Storage, StorageUsage, StoreError, WriteSource};
 use littlefs2::fs::{File, Filesystem};
 use littlefs2::io::{Error as LfsError, SeekFrom};
@@ -80,8 +84,9 @@ pub struct StoreReport {
     pub migrated: u8,
 }
 
-/// Files that live on `/ext` when it is usable.
-const EXT_FILES: [&str; 3] = ["/contacts3", "/channels2", "/adv_blobs"];
+/// Single files that live on `/ext` when it is usable (the contacts files are matched by
+/// [`is_contacts_path`]).
+const EXT_FILES: [&str; 2] = ["/channels2", "/adv_blobs"];
 /// The marker the simulator leaves on the internal volume.
 const SIM_ONLY: &Path = littlefs2::path!("/SIM_ONLY");
 /// Bytes of one `adv_blobs` record (ZephCore `BlobRec`).
@@ -94,7 +99,7 @@ const INT_BLOB_SLOTS: u16 = 20;
 const PATH_MAX: usize = 120;
 
 fn is_ext_path(path: &str) -> bool {
-    EXT_FILES.contains(&path)
+    EXT_FILES.contains(&path) || is_contacts_path(path)
 }
 
 fn lfs_path(path: &str) -> Result<PathBuf, StoreError> {
@@ -585,11 +590,116 @@ where
     }
 }
 
+/// Whether a conversion of the contacts to chunks is under way on a volume: `/contacts3.mig`
+/// is ZephCore's empty marker or EmberMesh's own.
+fn contacts_converting<D: BlockDevice>(s: &mut Slot<D>) -> Result<bool, StoreError> {
+    let n = match s.len(paths::CONTACTS_MIG) {
+        Ok(n) => n,
+        Err(StoreError::NotFound) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if n == 0 {
+        return Ok(true);
+    }
+    if !LEGACY_SPLIT || n as usize != MIG_MARK_OURS.len() {
+        return Ok(false);
+    }
+    let mut b = [0u8; MIG_MARK_OURS.len()];
+    Ok(s.read(paths::CONTACTS_MIG, 0, &mut b)? == b.len() && b == MIG_MARK_OURS)
+}
+
+/// Overflow files of EmberMesh's earlier split contacts layout, `/contacts3.1` up to this one;
+/// none in a build that does not convert it (feature `contacts-split` of `embermesh`).
+const LEGACY_OVERFLOW_MAX: u32 = if LEGACY_SPLIT { 48 } else { 0 };
+
+/// Path of overflow file `j` of EmberMesh's earlier split contacts layout.
+fn legacy_overflow(j: u32) -> heapless::String<24> {
+    let mut p = heapless::String::new();
+    let _ = core::fmt::Write::write_fmt(&mut p, format_args!("{}.{j}", paths::CONTACTS));
+    p
+}
+
+/// Removes `path` and its `.tmp`; a file that is not there is not an error.
+fn remove_with_tmp<D: BlockDevice>(s: &mut Slot<D>, path: &str) -> Result<(), StoreError> {
+    let tmp = tmp_path(path)?;
+    for p in [tmp.as_str(), path] {
+        match s.remove(p) {
+            Ok(()) | Err(StoreError::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Whether a volume holds a contact list: `/contacts3` or chunk 0.
+fn has_contacts<D: BlockDevice>(s: &mut Slot<D>) -> Result<bool, StoreError> {
+    let (base, chunk) = probe_contacts(s)?;
+    Ok(base || chunk)
+}
+
+/// Whether `/contacts3` and chunk 0 exist.
+fn probe_contacts<D: BlockDevice>(s: &mut Slot<D>) -> Result<(bool, bool), StoreError> {
+    Ok((
+        s.exists(paths::CONTACTS)?,
+        s.exists(&contacts_chunk_path(0))?,
+    ))
+}
+
+/// Copies one contacts file from `/lfs` to `/ext` (a temp file, then a rename). False, with a
+/// warning, if it failed.
+fn copy_contacts_file<I: BlockDevice, E: BlockDevice>(
+    int: &mut Slot<I>,
+    ext: &mut Slot<E>,
+    name: &str,
+) -> bool {
+    let (Ok(p), Ok(tmp)) = (lfs_path(name), tmp_path(name)) else {
+        return false;
+    };
+    let r = int
+        .vol
+        .with_fs(|ifs| ext.vol.with_fs(|efs| copy_file(ifs, efs, &p, &tmp, None)));
+    match r {
+        Ok(()) => true,
+        Err(e) => {
+            log::warn!(
+                "storage: migration of {name} failed (littlefs {})",
+                e.code()
+            );
+            false
+        }
+    }
+}
+
+/// Removes every contacts file of a volume (ZephCore's `zephcore_chunks_remove_all`, and the
+/// overflow files of the earlier split layout).
+fn remove_contacts<D: BlockDevice>(s: &mut Slot<D>) -> Result<(), StoreError> {
+    // Highest chunk first: a cut leaves a shorter list, never a gap that a later chunk
+    // outlives.
+    let mut n = 0;
+    while n < embermesh::datastore::CONTACT_CHUNKS_MAX && s.exists(&contacts_chunk_path(n))? {
+        n += 1;
+    }
+    for i in (0..=n).rev() {
+        remove_with_tmp(s, &contacts_chunk_path(i))?;
+    }
+    // Then the files the marker covers: the single file goes before the marker.
+    remove_with_tmp(s, paths::CONTACTS)?;
+    remove_with_tmp(s, paths::CONTACTS_MIG)?;
+    for j in 1..=LEGACY_OVERFLOW_MAX {
+        remove_with_tmp(s, &legacy_overflow(j))?;
+    }
+    Ok(())
+}
+
 /// Routes each path to `/lfs` or `/ext` (`/ext` only on the companion).
 pub struct LfsStore<I: BlockDevice, E: BlockDevice> {
     internal: Slot<I>,
     ext: Option<Slot<E>>,
     migrated: u8,
+    /// The contacts files stay on `/lfs` for this run: it holds a contact list (a conversion
+    /// to chunks under way, or one that could not be moved) and `/ext` does not. Worked out at
+    /// every open from what the volumes hold, so a power cut cannot leave it wrong.
+    contacts_internal: bool,
 }
 
 impl<I: BlockDevice, E: BlockDevice> core::fmt::Debug for LfsStore<I, E> {
@@ -604,7 +714,13 @@ impl<I: BlockDevice, E: BlockDevice> core::fmt::Debug for LfsStore<I, E> {
 macro_rules! on_slot {
     ($self:ident, $path:expr, $s:ident => $body:expr) => {
         match $self.ext.as_mut() {
-            Some($s) if $s.usable() && is_ext_path($path) => $body,
+            Some($s)
+                if $s.usable()
+                    && is_ext_path($path)
+                    && !($self.contacts_internal && is_contacts_path($path)) =>
+            {
+                $body
+            }
             _ => {
                 let $s = &mut $self.internal;
                 $body
@@ -624,10 +740,16 @@ impl<I: BlockDevice, E: BlockDevice> LfsStore<I, E> {
             internal: Slot::open(int, true),
             ext: ext.map(|d| Slot::open(d, false)),
             migrated: 0,
+            contacts_internal: false,
         };
-        store.migrated = store.migrate();
+        store.migrated = store.migrate().saturating_add(store.migrate_contacts());
         let report = store.report();
         (store, report)
+    }
+
+    /// Whether `path` is held on `/ext` when it is usable.
+    fn routes_ext(&self, path: &str) -> bool {
+        is_ext_path(path) && !(self.contacts_internal && is_contacts_path(path))
     }
 
     /// The devices back (internal, external).
@@ -662,7 +784,91 @@ impl<I: BlockDevice, E: BlockDevice> LfsStore<I, E> {
         }
     }
 
-    /// ZephCore `migrateToExternalFS`: for each of `contacts3`, `channels2`, `adv_blobs`, copy it
+    /// ZephCore's `migrateToExternalFS` for the contacts, which are now chunk files, then
+    /// decides where the contacts live for this run.
+    ///
+    /// Where `/ext` already holds contacts (`/contacts3` or chunk 0) the internal files are
+    /// removed, unless a conversion to chunks is under way on `/lfs`: then they stay (never
+    /// deleted while they may be the only copy). Otherwise a finished chunk list is copied
+    /// highest chunk first, so chunk 0 appears on `/ext` only once every chunk is there; a
+    /// single `/contacts3` (with the overflow files of the earlier split layout, copied before
+    /// it) is copied whole and converted to chunks on `/ext` at the next load or save.
+    ///
+    /// A conversion under way on `/lfs` (the empty marker or the one of the split layout), or
+    /// a move that failed, leaves the contacts on `/lfs` for this run (`contacts_internal`):
+    /// the conversion finishes there, and the chunks move at a later boot. `/ext` is never
+    /// made to look like it holds the list before it does. Returns 1 if contacts were copied.
+    fn migrate_contacts(&mut self) -> u8 {
+        let Some(ext) = self.ext.as_mut() else {
+            return 0;
+        };
+        if !ext.usable() || !self.internal.usable() {
+            return 0;
+        }
+        let moved = Self::move_contacts(&mut self.internal, ext);
+        let int_has = has_contacts(&mut self.internal).unwrap_or(false);
+        let ext_has = has_contacts(ext).unwrap_or(false);
+        self.contacts_internal = int_has && !ext_has;
+        if self.contacts_internal {
+            log::warn!("storage: contacts stay on /lfs for this run");
+        }
+        moved
+    }
+
+    fn move_contacts(int: &mut Slot<I>, ext: &mut Slot<E>) -> u8 {
+        let (Ok((ext_base, ext_chunk)), Ok((int_base, int_chunk))) =
+            (probe_contacts(ext), probe_contacts(int))
+        else {
+            log::warn!("storage: contacts migration skipped: volume check failed");
+            return 0;
+        };
+        let converting = (int_base || int_chunk) && contacts_converting(int).unwrap_or(true);
+        if ext_base || ext_chunk {
+            if converting {
+                log::warn!("storage: contacts on /lfs are being converted: kept");
+            } else if let Err(e) = remove_contacts(int) {
+                log::warn!("storage: removing internal contacts failed: {e}");
+            }
+            return 0;
+        }
+        if !int_base && !int_chunk {
+            return 0;
+        }
+        if int_base {
+            if converting {
+                log::warn!("storage: contacts migration to /ext waits for the conversion");
+                return 0;
+            }
+            for j in (1..=LEGACY_OVERFLOW_MAX).rev() {
+                let p = legacy_overflow(j);
+                if int.exists(&p).unwrap_or(false) && !copy_contacts_file(int, ext, &p) {
+                    return 0;
+                }
+            }
+            if !copy_contacts_file(int, ext, paths::CONTACTS) {
+                return 0;
+            }
+        } else {
+            let mut n = 0;
+            while n < embermesh::datastore::CONTACT_CHUNKS_MAX
+                && int.exists(&contacts_chunk_path(n)).unwrap_or(false)
+            {
+                n += 1;
+            }
+            for i in (0..n).rev() {
+                if !copy_contacts_file(int, ext, &contacts_chunk_path(i)) {
+                    return 0;
+                }
+            }
+        }
+        log::info!("storage: migrated contacts to /ext");
+        if let Err(e) = remove_contacts(int) {
+            log::warn!("storage: removing internal contacts failed: {e}");
+        }
+        1
+    }
+
+    /// ZephCore `migrateToExternalFS`: for each of `channels2`, `adv_blobs`, copy it
     /// to `/ext` if only the internal volume has it (extending `adv_blobs` to 100 records),
     /// then remove the internal copy; where both have it, remove the internal one. Returns the
     /// number of files copied. A file that cannot be checked or copied stays where it is.
@@ -753,7 +959,13 @@ impl<I: BlockDevice, E: BlockDevice> Storage for LfsStore<I, E> {
     /// True only for the paths held on `/ext` (ZephCore writes `contacts3` atomically only
     /// there: the internal volume cannot hold two copies).
     fn atomic_replace_preferred(&self, path: &str) -> bool {
-        is_ext_path(path) && self.ext.as_ref().is_some_and(Slot::usable)
+        self.routes_ext(path) && self.ext.as_ref().is_some_and(Slot::usable)
+    }
+
+    fn block_size(&self, path: &str) -> u32 {
+        let on_ext = self.routes_ext(path) && self.ext.as_ref().is_some_and(Slot::usable);
+        let bytes = if on_ext { E::BLOCK_SIZE } else { I::BLOCK_SIZE };
+        u32::try_from(bytes).unwrap_or(u32::MAX)
     }
 
     /// Usage of the volume holding contacts and channels (`/ext` if usable, else `/lfs`), as

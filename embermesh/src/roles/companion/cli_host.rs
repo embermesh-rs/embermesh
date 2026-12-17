@@ -110,6 +110,9 @@ impl<R: Radio, const C: usize, const CH: usize> CliHost for Host<'_, '_, '_, R, 
     fn ota_start(&mut self) -> OtaStart {
         self.sys.board.ota_start()
     }
+    fn bootloader_version(&self) -> Option<&str> {
+        self.sys.board.bootloader_version()
+    }
     fn ota_stop(&mut self) -> OtaStop {
         self.sys.board.ota_stop()
     }
@@ -140,6 +143,9 @@ impl<R: Radio, const C: usize, const CH: usize> CliHost for Host<'_, '_, '_, R, 
                 .note_manual_sync(now);
         }
         Ok(())
+    }
+    fn build_epoch(&self) -> u32 {
+        self.cfg.build_epoch
     }
     fn mesh_time_sync_available(&self) -> bool {
         true

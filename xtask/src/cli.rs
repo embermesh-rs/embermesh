@@ -10,6 +10,7 @@ usage: cargo xtask <command>
   build all [--bringup] [--p256-selftest] [--bringup-nrf54] [--p256-selftest-nrf54]
             [--no-esp] [--target-kib N] [--fail-kib N]
   list
+  menu
   flash <board> <role> [--dev] [--serial <SERIAL>] [--erase-data --backup <dir> | --backup <dir>]
   flash <board> --image <elf> [--serial <SERIAL>] [--erase-data] [--backup <dir>]
   flash <board> --foreign <file> --image-for <board> --serial <SERIAL> --backup <dir>
@@ -29,6 +30,13 @@ usage: cargo xtask <command>
   verify-manifest --pubkey <64 hex> <file>
   otafix-pack --board <board> --uf2 <update.uf2> --out <package.zip> --version <v>
               --board-id <id> --softdevice <text>
+
+menu (also: no command at all, in a terminal) lists the connected boards and asks for the board,
+the role and release or dev, then builds and flashes it. Without --serial, flash, backup, restore
+and recover do the same for the board: in a terminal they list the connected boards (by serial or
+MAC, with what USB says each is) and ask which one, then show it and ask before they write. With no
+terminal (CI, a pipe), or with CI or EMBERMESH_NO_PROMPT set, nothing is asked and --serial is
+required as before.
 
 boards: xiao-nrf52840 (xiao), heltec-t1 (t1), rak3401-1w (rak), lilygo-techo (techo),
         xiao-nrf54l15 (xiao54), ablabs-xiao-nrf54l15-lr2021 (xiao54lr), xiao-esp32s3 (xiaos3),
@@ -110,6 +118,8 @@ pub enum Command {
     Build(BuildArgs),
     /// Print the table.
     List,
+    /// The interactive build-and-flash menu.
+    Menu,
     /// Flash one image.
     Flash(FlashArgs),
     /// Flash an ELF given by path.
@@ -332,6 +342,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
         "list" => match it.next() {
             None => Ok(Command::List),
             Some(a) => Err(format!("list takes no arguments, got `{a}`")),
+        },
+        "menu" => match it.next() {
+            None => Ok(Command::Menu),
+            Some(a) => Err(format!("menu takes no arguments, got `{a}`")),
         },
         "build" => parse_build(it),
         "flash" => parse_flash(it),
@@ -934,6 +948,12 @@ mod tests {
         ] {
             assert!(p(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn menu_takes_nothing() {
+        assert_eq!(p("menu"), Ok(Command::Menu));
+        assert!(p("menu x").is_err());
     }
 
     #[test]

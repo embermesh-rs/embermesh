@@ -96,6 +96,16 @@ impl ClockAnchor {
         };
     }
 
+    /// Anchors to `rtc_now` like [`set`](Self::set), unless `slewed`: the clock was set to an
+    /// earlier time than it showed, so it slews back and never repeats a second. The anchor then
+    /// does not move below the time it already projects, or the time the uplink signs with
+    /// (the wall clock capped at this anchor plus the time since) would fall behind a timestamp
+    /// already sent, and the nodes that heard it would refuse the next one as a replay.
+    pub(crate) fn set_slewed(&mut self, rtc_now: u32, now_ms: u32, slewed: bool) {
+        let keep = if slewed { self.projected(now_ms) } else { None };
+        self.set(keep.map_or(rtc_now, |p| p.max(rtc_now)), now_ms);
+    }
+
     /// Counts the time since the last call (call at least once per 49 days).
     pub(crate) fn tick(&mut self, now_ms: u32) {
         if self.set {
@@ -105,14 +115,34 @@ impl ClockAnchor {
     }
 
     /// The time now as a trusted source vouches for it: the wall clock, but no later than the
-    /// anchor plus the time since. `None` with no anchor. What the uplink may sign with.
+    /// anchor plus the time since. `None` with no anchor. What the uplink may sign with. A clock
+    /// behind the projection re-anchors it (so call this on the signing anchor only; the admin
+    /// replay floor's anchor is read with [`trusted_peek`](Self::trusted_peek)).
     pub(crate) fn trusted_now(&mut self, rtc_now: u32, now_ms: u32) -> Option<u32> {
         if !self.set {
             return None;
         }
         self.tick(now_ms);
         let up = u32::try_from(self.since_ms / 1000).unwrap_or(u32::MAX);
-        Some(rtc_now.min(self.secs.saturating_add(up)))
+        let projected = self.secs.saturating_add(up);
+        if rtc_now < projected {
+            // The clock is behind the anchor (it slewed back to the true time, or was set
+            // there): anchor to it, so the slack the anchor kept ahead of it shrinks to nothing
+            // instead of standing as headroom for a clock pushed ahead later. The clock never
+            // goes back, so the time returned never does either.
+            let now = self.last_ms;
+            self.set(rtc_now, now);
+            return Some(rtc_now);
+        }
+        Some(projected)
+    }
+
+    /// Like [`trusted_now`](Self::trusted_now), but leaves the anchor where it is: the wall clock
+    /// capped at the anchor plus the time since, for a caller whose anchor is the admin replay
+    /// floor, which only a trusted source may move (a read must not lower or raise it).
+    pub(crate) fn trusted_peek(&mut self, rtc_now: u32, now_ms: u32) -> Option<u32> {
+        let projected = self.projected(now_ms)?;
+        Some(rtc_now.min(projected))
     }
 
     /// The anchor plus the time since: where the anchored clock is now, whatever the wall
@@ -476,6 +506,24 @@ mod tests {
     }
 
     #[test]
+    fn a_slewed_set_never_moves_the_anchor_back() {
+        let mut a = ClockAnchor::new();
+        // With no anchor yet it anchors as `set` does.
+        a.set_slewed(1_000_000, 0, true);
+        assert_eq!(a.projected(0), Some(1_000_000));
+        // Not slewed: the anchor takes the earlier time (a plain set).
+        a.set_slewed(999_000, 10_000, false);
+        assert_eq!(a.projected(10_000), Some(999_000));
+        // Slewed: a time earlier than the one projected keeps the projection (10 s on)...
+        a.set_slewed(500_000, 20_000, true);
+        assert_eq!(a.projected(20_000), Some(999_010));
+        assert_eq!(a.trusted_now(1_000_000, 30_000), Some(999_020));
+        // ...and a later one is taken.
+        a.set_slewed(1_500_000, 30_000, true);
+        assert_eq!(a.projected(30_000), Some(1_500_000));
+    }
+
+    #[test]
     fn trusted_now_is_capped_at_the_anchor_plus_uptime() {
         let mut a = ClockAnchor::new();
         assert_eq!(a.trusted_now(1_000_000, 0), None, "no anchor");
@@ -484,8 +532,22 @@ mod tests {
         assert_eq!(a.trusted_now(1_000_010, 15_000), Some(1_000_010));
         // A clock pushed ahead (the mesh time sync) is not trusted past the anchor.
         assert_eq!(a.trusted_now(2_000_000, 25_000), Some(1_000_020));
-        // A clock behind the anchor is taken as it is.
+        // A clock behind the anchor is taken as it is, and the anchor follows it down: a clock
+        // pushed ahead afterwards is capped at that time plus the uptime since.
         assert_eq!(a.trusted_now(900_000, 25_000), Some(900_000));
+        assert_eq!(a.trusted_now(2_000_000, 35_000), Some(900_010));
+        assert_eq!(a.trusted_now(900_020, 45_000), Some(900_020));
+    }
+
+    #[test]
+    fn trusted_peek_reads_without_moving_the_anchor() {
+        let mut a = ClockAnchor::new();
+        assert_eq!(a.trusted_peek(1_000_000, 0), None);
+        a.set(1_000_000, 0);
+        assert_eq!(a.trusted_peek(2_000_000, 10_000), Some(1_000_010));
+        // A clock behind the anchor is read as it is, and the anchor stays put.
+        assert_eq!(a.trusted_peek(900_000, 20_000), Some(900_000));
+        assert_eq!(a.projected(30_000), Some(1_000_030));
     }
 
     #[test]

@@ -342,10 +342,19 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
     /// The time the self-advert and the login tokens may carry: the wall clock, but no later
     /// than the last trusted reading plus the time since. `None` until a trusted source has
     /// set the clock.
-    fn trusted_time(&self, wall: u32) -> Option<u32> {
+    ///
+    /// A wall clock behind that reading (it slewed back to the true time) becomes the reading,
+    /// so the slack kept ahead of the clock shrinks to nothing; the clock never goes back, so
+    /// neither does the time returned.
+    fn trusted_time(&mut self, wall: u32) -> Option<u32> {
         let &(secs, at) = self.trusted.as_ref()?;
         let since = (self.up_ms.saturating_sub(at) / 1000).min(u64::from(u32::MAX)) as u32;
-        Some(wall.min(secs.saturating_add(since)))
+        let projected = secs.saturating_add(since);
+        if wall < projected {
+            self.trusted = Slot::Full((wall, self.up_ms));
+            return Some(wall);
+        }
+        Some(projected)
     }
 
     /// `publishSelfAdvert`: a signed zero-hop advert of this node to the packets topic, when a
@@ -394,8 +403,8 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
         self.uplink_at = next;
         if let Some(s) = sntp {
             let t = s.unix_secs.saturating_add(now.wrapping_sub(s.at_ms) / 1000);
-            // `Gps` is the wall clock's external reference that may step back; network time
-            // is applied the same way.
+            // `Gps` is the wall clock's external reference, whose earlier times are slewed
+            // to; network time is applied the same way.
             let cur = self.trusted.as_ref().map(|&(secs, at)| {
                 let since = (self.up_ms.saturating_sub(at) / 1000).min(u64::from(u32::MAX));
                 secs.saturating_add(since as u32)
@@ -405,7 +414,10 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
                 ts.corroborates(now, t, NET_STEP_TRUST_SECS)
             });
             if sys.env.rtc.set(t, TimeSource::Gps).is_ok() && signable {
-                self.trusted = Slot::Full((t, self.up_ms));
+                // An earlier time is slewed to: what is signed never goes back with it, or the
+                // next advert would carry a time below one already published.
+                let secs = if t < wall { t.max(cur.unwrap_or(0)) } else { t };
+                self.trusted = Slot::Full((secs, self.up_ms));
             }
         }
     }

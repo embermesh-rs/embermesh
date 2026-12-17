@@ -81,7 +81,8 @@ check. The stock RAK bootloader reports the same identity on a RAK3401 and a RAK
 two the board name and `--serial` are the only guard: `rak` is the RAK3401, and the RAK4631 is
 `rak4631`. For the Heltec T1 (`t1`) and T096 (`t096`) a bootloader that names its board is
 checked (a T1 id is refused for the T096 and the other way round), but one that only says
-"Heltec" is accepted for both. Without `--serial` it lists the attached serials and stops. The serial is the one in the
+"Heltec" is accepted for both. Without `--serial`, in a script or CI (no terminal), it lists the attached serials and
+stops; in a terminal it offers the [board picker](#the-board-picker). The serial is the one in the
 board's `/dev/serial/by-id/usb-EmberMesh_*_<SERIAL>-if00` name (or in its UF2 drive name,
 `/dev/disk/by-id/usb-Adafruit_nRF_UF2_<SERIAL>-0:0`, if it is already in the bootloader).
 
@@ -93,6 +94,85 @@ in `fw-nrf/out/` first. For the nRF54L15 the same command runs `elf-guard.py` an
 `tools/nrf54-flash.sh` (see [XIAO nRF54L15](#xiao-nrf54l15-swd)); back up first.
 
 To do it by hand, follow the steps below.
+
+### The board picker
+
+In a terminal, `flash`, `backup`, `restore` and `recover` without `--serial` list the boards that are
+plugged in and ask which one. The list names each board by its USB serial (nRF52840), probe selector
+`VID:PID:SERIAL` (nRF54L15) or MAC (ESP32-S3), with its `/dev/serial/by-id` name, never a
+`/dev/ttyACMn`. Only boards of the chip of the `<board>` you typed are numbered; the rest are listed
+under "Not offered" with the reason, and so are serial ports xtask does not know (stock firmware,
+ZephCore). With exactly one match it is still shown and you confirm it. Before anything is written
+the summary names the board you typed, the serial or MAC and what USB says it is (for `restore` and `recover`, also the backup directory, and for `recover` how far it erases), and asks
+`Proceed? [y/N]`; anything but `y` stops with nothing written. `q` quits at any prompt.
+
+```
+$ cargo xtask flash xiao companion
+Boards found for xiao-nrf52840:
+  1) 0123456789ABCDEF  EmberMesh Companion, EmberMesh firmware running
+       type: nRF52840, board type unknown (USB cannot tell it)
+       port: /dev/serial/by-id/usb-EmberMesh_EmberMesh_Companion_0123456789ABCDEF-if00
+Not offered:
+  - AA:BB:CC:DD:EE:01  USB JTAG/serial debug unit (ESP32-S3): not a xiao-nrf52840 board
+Only one matching board is connected.
+About to flash companion (xiao_nrf52840_companion):
+  board     xiao-nrf52840 (nRF52840)
+  serial    0123456789ABCDEF
+  detected  EmberMesh Companion, EmberMesh firmware running; nRF52840, board type unknown (USB cannot tell it)
+  port      /dev/serial/by-id/usb-EmberMesh_EmberMesh_Companion_0123456789ABCDEF-if00
+  note      USB cannot tell the board type; `xiao-nrf52840` is what you named, so check it is right
+Proceed? [y/N]
+```
+
+What xtask can tell, from the USB ids and strings alone (it opens no port): EmberMesh firmware on an
+nRF52840 board (`2fe3`, manufacturer `EmberMesh`) or the Adafruit UF2 bootloader (`239a`, product "nRF UF2", and its drive present) is an
+nRF52840 board; the XIAO's CMSIS-DAP probe (`2886:0066`, "nrf54") is an nRF54L15 (`xiao54` or
+`xiao54lr`); the chip's own USB-Serial-JTAG port (`303a:1001`) is an ESP32-S3 (XIAO ESP32-S3,
+RAK3112 or T-Deck). None of these says which board it is, so the type shows as unknown and the board
+is the one you named: check the serial is that board's. The picker never offers the xiao54 default
+probe for `xiao54lr`. For `xiao54` the default probe is a numbered choice, and it is what is used
+when no probe is found, as before. With no terminal, or with `CI` or `EMBERMESH_NO_PROMPT` set to
+any non-empty value, nothing is asked and nothing changes: `--serial` is required as above. Set
+`EMBERMESH_NO_PROMPT=1` to keep the commands (and bare `cargo xtask`) scriptable from a terminal.
+
+### Build and flash from a menu
+
+`cargo xtask` with no arguments in a terminal (it used to print the usage; `cargo xtask help` still
+does) or `cargo xtask menu` asks for the board, its type,
+the role and the build, then builds and flashes through the same code as `cargo xtask build` and
+`cargo xtask flash`, after one summary and `[y/N]`. Without a terminal, `cargo xtask` prints the
+usage as before and `menu` is an error. It offers node images only (no foreign files, `maint` or
+`wipe`, bench variants, `--backup`, `--erase-data`, or bootloader options). The nRF54L15 can be built
+as the release or the DEV variant (flagged). An ESP32-S3 build is signed or not by `EM_OTA_PUBKEY`;
+without it the summary says `DEV, UNSIGNED` and warns that it accepts unsigned updates; with it, it
+says the image is signed with that key, and a stand-in or throwaway key is not for a node in use. The
+summary also reminds you that an ESP32-S3 node running another image needs `cargo xtask backup`
+and then `flash --backup <dir>`, which the menu does not do. Images that
+are built but not released (RAK3112, RAK4631, T-Deck, LR2021 carrier) say so.
+
+```
+$ cargo xtask
+Connected boards:
+  1) 0123456789ABCDEF  EmberMesh Companion, EmberMesh firmware running
+  ...
+Which board? [1-2, q to quit] 1
+USB shows a nRF52840; which board is it?
+  1) xiao-nrf52840
+  ...
+Board type? [1-6, q to quit] 1
+Roles for xiao-nrf52840:
+  1) repeater
+  2) companion
+  ...
+Role? [1-6, q to quit] 2
+Build:
+  1) release
+About to build and flash companion (xiao_nrf52840_companion):
+  ...
+Build, then write it to this board? [y/N] y
+```
+
+A node that runs another firmware still needs the existing steps (`--backup`, `--foreign`).
 
 ### 1. Enter the bootloader
 
@@ -155,7 +235,7 @@ cargo xtask recover <board> --serial <SERIAL> <dir>
 ```
 
 `<board>` is `xiao`, `t1`, `rak` or `techo` (the long names from `cargo xtask list` work too).
-`--serial` is required and the board is never guessed. Find the serial as described in
+`--serial` is required (in a terminal, without it you get the [board picker](#the-board-picker)) and the board is never guessed. Find the serial as described in
 [The quick way](#the-quick-way-cargo-xtask-flash). `<dir>` is the backup directory, for example
 `~/em-backup/xiao`.
 
@@ -311,6 +391,11 @@ run's safety backup (`<dir>.before-*`) may hold the app too.
 - **Going back with a downloaded UF2.** `--image <stock ZephCore UF2>` has not been tested on
   hardware. The reliable way to return to stock ZephCore is a backup of it taken before you flash
   EmberMesh.
+- **The GDFU bootloader (these tools untested with it).** The tools do not install, back up specially or
+  recognise it. On a board that already has it, the bootloader's version (`gdfu-...`) cannot be
+  compared with OTAFIX's, so the web flasher's OTAFIX bootloader install refuses it; that is the safe
+  outcome, nothing is written. Backup, flash and restore go through the UF2 drive as before, and
+  are as safe as the GDFU bootloader's own UF2 mode (see [ota.md](ota.md#nrf52840-with-the-gdfu-bootloader)).
 - **ESP32-S3.** These nRF52840 steps do not apply to ESP32-S3 boards. They have their own commands:
   see [ESP32-S3 backup, restore and recover](#esp32-s3-backup-restore-and-recover).
 - **No whole-chip erase.** The firmware keeps identity, settings and bonds outside the app area,
@@ -898,7 +983,10 @@ In order, it:
    `bond.bin` and `lfs.bin`). Nothing touches the board before this passes;
 2. takes a safety backup of the board as it is now into `<dir>.before-<UTC>` next to the backup, or
    into `--safety-backup <dir>`. If this fails, nothing is changed;
-3. writes `full.bin` at address 0 and reads it back, comparing SHA-256;
+3. writes `full.bin` and reads it back, comparing SHA-256. The image is not sent in one piece:
+   long runs of erased flash (`0xFF`) are erased, and the rest is written in chunks of at most
+   512 KiB, each printed as `step N of M: written 0x...`. The result is the same image,
+   byte for byte, including `otadata` and both app slots;
 4. resets the board.
 
 The board then runs the firmware that was in the backup, with its data. This is how you go back to
@@ -909,8 +997,14 @@ the partition table on the chip first and refuses if the node runs a foreign lay
 backup's windows would then not be this node's bond store and `/lfs`. Use a full restore or
 `recover` in that case. The safety backup is taken first either way.
 
-If a write does not read back, `restore` stops and says so. Run the same command again to finish.
-The board as it was is in the safety backup.
+If a write does not read back, `restore` stops and says so. If a step fails (for example
+`Timeout while running FlashDeflData`), the error names the step and the address range that may
+not be written (`Flash from 0x... to 0x... may not be written`); everything below it is. The flash
+now holds a mix of old and new data and the chip stays in its ROM loader: do not reset or unplug
+the board. Run the same command again to finish: it writes the whole image again, and takes a new safety backup. The board
+as it was is in the first safety backup. (A single write of the whole 16 MB image stopped with that timeout on the RAK3112. The cause is
+not confirmed and this fix has not been verified on hardware yet; it likely comes from how
+`espflash` times the deflate blocks of the long erased tail, which the chunked restore avoids.)
 
 Restore also stops, with nothing written, when:
 
@@ -928,7 +1022,7 @@ Restore also stops, with nothing written, when:
 cargo xtask recover xiaos3 --serial AA:BB:CC:DD:EE:FF ~/em-backup/xiaos3
 ```
 
-It erases the whole flash, writes `full.bin`, reads all of it back and compares, then resets. It
+It erases the whole flash, writes `full.bin` (in the same steps as `restore`, minus the erases, which the whole-flash erase made redundant), reads all of it back and compares, then resets. It
 is the only command that erases the whole flash. For a backup of the same node it takes no safety
 backup, so run `backup` first if the board still answers. With `--clone-identity`, a backup of
 another node is accepted and the board is backed up first, as in `restore`. If the board does not answer, hold

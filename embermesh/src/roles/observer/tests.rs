@@ -1636,6 +1636,13 @@ fn self_advert_time_is_capped_at_the_trusted_reading() {
     n.rtc.0 = T0 - 5;
     n.role.publish_self_advert(&mut sys!(n));
     assert_eq!(advert_ts(&n), Some(T0 - 5));
+    // ...and the trusted reading follows it down: a clock pushed ahead again is capped at that
+    // time plus the uptime since, not at the old reading.
+    n.up().published.clear();
+    n.rtc.0 = T0 + 10_000_000;
+    n.clock.set(75_000); // 10 s later
+    n.role.publish_self_advert(&mut sys!(n));
+    assert_eq!(advert_ts(&n), Some(T0 - 5 + 10));
 }
 
 #[test]

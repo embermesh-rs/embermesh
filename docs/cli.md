@@ -78,20 +78,27 @@ the BLE PIN from the app. The `wifi.*` commands exist on the XIAO ESP32-S3 compa
 | `poweroff`, `shutdown` | `OK - powering off`. Wake with the board's wake button; see [flashing.md](flashing.md#heltec-t1-and-t-echo-notes). ESP32-S3: deep sleep. The XIAO wakes on its user button; the RAK3112 has none and needs EN/RESET or a power cycle |
 | `clkreboot` | Set the clock to 15 May 2024 and reboot: `OK - clock reset, rebooting` |
 | `start dfu` | nRF52840: `OK - rebooting to UF2 DFU`. nRF54L15: `Err: no DFU bootloader on this chip - flash over SWD`, no reboot. ESP32-S3: `OK - rebooting to ESP32 download mode`; the chip then stays in its ROM loader until EN/RESET, a power cycle, or an xtask flash or reset (see [flashing.md](flashing.md#download-mode-and-power-off)) |
-| `start ota` | **(EM)** Starts an over-the-air update; steps in [ota.md](ota.md). nRF52840: `OK - rebooting to BLE OTA DFU`, then the bootloader waits for a DFU package over BLE. ESP32-S3 companion and plain repeater and room server: `Started: http://192.168.100.1/update`, then the node reboots into OTA mode (hotspot `EmberMesh-OTA`). With `ota.ap password` the reply ends ` (WPA2 key <16 characters>)`; on a dev build with an open hotspot it ends ` (WARNING: dev build, unsigned updates accepted)`. In OTA mode: `OTA already active`. ESP32-S3 observer: `Started: http://<its network address>/update`, no reboot (its console shows `-> ` before the reply). ESP32-S3 `repeater_uplink` and `room_server_uplink` (no hotspot): the same on their WiFi station, no reboot; with the uplink off this boot `Error starting OTA: WiFi is off - set uplink.wifi.ssid, uplink.wifi.psk, uplink.enable on, then reboot`, without a network address yet `Error starting OTA: WiFi not connected - check uplink.wifi.ssid, uplink.wifi.psk and get uplink.status` (see [ota.md](ota.md#uplink-images)). `Error starting OTA: <n>` if the hotspot or page is not running or the observer has no address yet. ESP32-S3 sensor and KISS, and the nRF54L15: `Err: no OTA in this build - flash over USB` |
+| `start ota` | **(EM)** Starts an over-the-air update; steps in [ota.md](ota.md). nRF52840: `OK - rebooting to BLE OTA DFU`, then the bootloader waits for a DFU package over BLE. With the GDFU bootloader (version starting `gdfu-`; tested on one board) the reply is `OK: 0x<8 hex digits>`, the node's target ID, and the bootloader waits for a radio update (see [ota.md](ota.md#nrf52840-with-the-gdfu-bootloader)). ESP32-S3 companion and plain repeater and room server: `Started: http://192.168.100.1/update`, then the node reboots into OTA mode (hotspot `EmberMesh-OTA`). With `ota.ap password` the reply ends ` (WPA2 key <16 characters>)`; on a dev build with an open hotspot it ends ` (WARNING: dev build, unsigned updates accepted)`. In OTA mode: `OTA already active`. ESP32-S3 observer: `Started: http://<its network address>/update`, no reboot (its console shows `-> ` before the reply). ESP32-S3 `repeater_uplink` and `room_server_uplink` (no hotspot): the same on their WiFi station, no reboot; with the uplink off this boot `Error starting OTA: WiFi is off - set uplink.wifi.ssid, uplink.wifi.psk, uplink.enable on, then reboot`, without a network address yet `Error starting OTA: WiFi not connected - check uplink.wifi.ssid, uplink.wifi.psk and get uplink.status` (see [ota.md](ota.md#uplink-images)). `Error starting OTA: <n>` if the hotspot or page is not running or the observer has no address yet. ESP32-S3 sensor and KISS, and the nRF54L15: `Err: no OTA in this build - flash over USB` |
 | `stop ota` | ESP32-S3 in OTA mode: `OTA stopped`, then a reboot to normal operation. ESP32-S3 observer and uplink images, with the upload page open: `OTA stopped`, no reboot. Otherwise on those roles: `OTA not active`. Everywhere else: `Not supported` |
 | `powersaving`, `powersaving on`, `powersaving off` | `on` / `off`. On nRF boards, and on the ESP32-S3 images with no light sleep (every XIAO ESP32-S3 image, and on the RAK3112 the companion, KISS, observer, uplink and bridge images), the setting is stored and replies `on - Immediate effect`; nothing changes. On the RAK3112 repeater, room server and sensor images (light sleep) it takes effect at once, and `powersaving on` replies `on - After <n> s (console window)` while the awake window after boot or a user action is still open, else `on - Immediate effect` (ZephCore's replies). It is on by default on a new RAK3112 repeater or room server and off on a sensor, as in ZephCore (see [Light sleep](differences.md#esp32-s3-light-sleep)) |
 | `get pm` | RAK3112 repeater, room server and sensor (development and test; the XIAO images have no light sleep yet): `> on asleep 87.3% awake 12s of 98s`, with ` win <n>s` appended while the awake window is open (`off` in place of `on` with `powersaving off`). The first two fields are ZephCore's; it then prints sleep and wake-cause counts, which esp-rtos does not expose, so this reply has the time awake and the time covered instead **(EM)**. Every other image: `Error: no light sleep on this build` |
 | `erase` | **Local only.** Factory reset: formats `/lfs` and erases the BLE bonds, then reboots. Replies `File system erase: OK - rebooting` **(EM: always replies OK, even if the erase fails)** |
-| `clear stats` | `(OK - stats reset)`. Also zeroes the `flood.retry.stats` and `flood.drop.stats` counters **(EM)** |
+| `clear stats` | `(OK - stats reset)`. Also zeroes the `flood.retry.stats` and `flood.drop.stats` counters **(EM)** and the `filter` counters |
 
 ## Clock
 
 | Command | Reply or effect |
 |---|---|
 | `clock` | Current UTC time |
-| `clock sync` | Set the clock from the sender's timestamp. Only moves forward: `OK - clock set: <time>` or `ERR: clock cannot go backwards` |
-| `time <unix>` | Set the clock. Only forward: `OK - clock set: <time>` or `(ERR: clock cannot go backwards)` |
+| `clock sync` | Set the clock from the sender's timestamp. A later time is set at once: `OK - clock set: <time>`. An earlier one is slewed: the clock runs at 11/12 speed until it matches, so it never goes back (`OK - clock slewing back <n> s`; a minute ahead takes 12 minutes, an hour 12 hours). A time before the firmware's build day is refused: `ERR: clock cannot go before the build day` |
+| `time <unix>` | Set the clock, as `clock sync`: `OK - clock set: <time>`, `OK - clock slewing back <n> s`, or `(ERR: clock cannot go before the build day)` |
+
+A new set while the clock is slewing starts from the time shown: an earlier time restarts the slew,
+a later one steps the clock and ends it. The companion app's time sync, GPS, network time and the
+mesh time sync are slewed the same way. `clkreboot` is the one command that moves the clock back at
+once. A reboot in the middle of a slew resumes it: the node restarts from the time it showed and
+keeps slewing to the target. `clock sync` refuses a sender time of 4294967295 (it would wrap to 0),
+and the mesh time sync cannot set an earlier time while a slew is running.
 
 ## Advertising, neighbours and access
 
@@ -162,9 +169,58 @@ then, `get radio` shows the saved preset and `get radio.active` shows the one th
 | `get flood.advert.gap`, `set flood.advert.gap <0-1440\|off\|default>` | **(EM)** Repeater only. Minutes between forwarded flood adverts from one node. `> off` or `> <min>`. Default 0 (off). On another role both `get` and `set` reply `Error: not supported on <role>` (`companion`, `room_server`, `sensor`). Error: `Error: range 0-1440, off, or default` |
 | `get flood.rate`, `set flood.rate <0-255\|off\|default>` | **(EM)** Repeater only. Floods forwarded per minute from one source. `> off` or `> <n>`. Default 0 (off). On another role both `get` and `set` reply `Error: not supported on <role>`. Error: `Error: range 0-255, off, or default` |
 | `get flood.drop.stats` | **(EM)** Repeater only: `> hops=<n> loop=<n> advert=<n> rate=<n>`. Other roles reply `??: flood.drop.stats` |
+| `get twin.guard`, `set twin.guard <on\|off\|default>` | Repeater only (ZephCore 1.19.1): do not forward a damaged copy of a flood already forwarded. `> on, <n> refused` or `> off, <n> refused`: the switch and the copies refused since boot or `clear stats`. Default on. Error: `Error: must be on, off or default`. Other roles reply as to an unknown key (`??: twin.guard`). See [Twin guard](#twin-guard-repeater) |
 | `gps advert`, `gps advert <none\|share\|prefs>` | Whether adverts carry a location |
 
 A successful `set` of any of the new commands replies `OK` and is saved.
+
+### Request filter
+
+Repeater only. Automated tools that poll or log in to a node that never answers keep flooding the
+mesh with requests. The repeater tracks flood requests (`REQ`) and logins (`ANON_REQ`) per pair of
+requester and target. When a pair has had **8 requests with no reply over at least 2 hours**, it is
+*dead*: the repeater forwards **one of its requests per hour** and refuses the rest. Any reply from
+the target to the requester (a response, a path return or a message, flooded or direct) makes the pair
+live again at once. A refused request waits at most an hour for the next forwarded one, so a target
+that comes back is found.
+
+Direct messages, channel messages, ACKs, path returns, adverts, direct-routed packets and requests
+addressed to this repeater are never refused. Requests are matched on what the packet shows: a
+request's 1-byte source and destination hashes, a login's first 4 bytes of the sender key and the
+destination hash. Same commands and replies as ZephCore 1.19.1; stock MeshCore has none.
+
+| Command | Reply or effect |
+|---|---|
+| `filter`, `filter status` | `> on, pairs 43/128, dead 7, refused req:1000 anon:234, probes 56, timed out 3`: the switch, pairs tracked, dead pairs, requests and logins refused, requests of dead pairs forwarded (probes), pairs forgotten after 7 days unheard. Counters since boot, `clear stats` or `filter clear` |
+| `filter on`, `filter off` | `OK - filter on`, `OK - filter off`. Default **on**. Off only stops the refusals: the pairs are still tracked, and switched on again the filter acts on what it has learned. Saved in `prefs.json` |
+| `filter dead` | Dead pairs, most refused first: `> b1>80 r47 5m 3e2fc4ff>af r812 2h`: the pair (requester `>` target; a login shows 4 bytes of the sender key), its refused requests and the time since it was last heard (`m`, `h`, `d`). `> (none)` with no dead pair |
+| `filter top` | Pairs by request rate, answered ones included: `> 22>67 40/h dead ec>bc 12/h 5f>80 2/h u5`. `dead`, or `u<n>`: n requests without a reply so far. The rate is an estimate that decays by half every hour; `128+/h` means at least that. `> (none)` with no pair |
+| `filter clear` | `OK`. Forgets every pair and zeroes the counters; the switch stays as it is |
+
+Any other argument replies `Err - filter [on|off|status|dead|top|clear]`. A list that does not fit
+the reply (160 characters less a request tag, for a local command too) ends in `+`. 128 pairs are
+tracked; when the table is full, a one-off pair makes room before a busy or dead one. A pair not
+heard for 7 days is forgotten. The table is kept in `/lfs/repeater/filter`, so a repeater that
+restarts keeps what it learned; time switched off does not count. On any other role `filter` is an
+unknown command. See [differences.md](differences.md#repeater-request-filter-zephcore-1191).
+
+### Request rate limit
+
+Repeater only, **(EM)**: not in ZephCore or MeshCore. A client that polls or logs in every few
+seconds is limited at each repeater it passes through, whether or not the target answers. Each kind
+of flood request (a `REQ` by source, target and length; a login by first hop, target and length)
+may send **20 at once and then one every 30 seconds**; the rest are not forwarded. It is on by
+default. Requests addressed to this repeater, and everything that is not a flood request, are never
+limited. It is a guard for clients that misbehave, not against an attacker: the bytes it goes by
+are not authenticated. See [differences.md](differences.md#repeater-request-rate-limit-embermesh).
+
+| Command | Reply or effect |
+|---|---|
+| `filter rate`, `filter rate status` | `> on, keys 5/32, refused req:12 anon:340`: the switch, kinds tracked, requests and logins refused since boot or `clear stats`. `off` instead of `on` when switched off |
+| `filter rate on`, `filter rate off` | `OK - rate limit on`, `OK - rate limit off`. Default **on**. Off forgets every kind and forwards everything. Saved in `prefs.json` only when it changes |
+
+Any other argument replies `Err - filter rate [on|off|status]`. The table is not saved: a restart
+empties it.
 
 ### Flood resend and spam rules
 
@@ -213,7 +269,26 @@ get flood.retry.stats
 > tracked=2 echoed=1 resent=1 rescued=0 skipped=0
 ```
 
+#### Twin guard (repeater)
+
+A repeater does not forward a damaged copy of a flood it already forwarded. The LoRa payload
+CRC protects the last two payload bytes weakly, so a copy damaged there passes as good, has a new
+packet hash, and would be flooded again, only to fail its MAC check at every recipient. The copy
+is refused when a flood of the same type and length was forwarded in the last 60 s, differs from it
+in 1 to 24 bits within the last 20 bytes (the rest identical), and the forwarded one was heard at
+least twice on paths without this repeater. Encrypted payload types only (requests, responses,
+text and channel messages, channel data, anonymous requests, path returns). It runs after the hop
+limits and `loop.detect` and before the other spam rules, `filter rate` and the dead-pair filter.
+The switch applies at once; `get twin.guard` shows the count.
+
+```
+get twin.guard
+> on, 3 refused
+```
+
 #### Spam rules (repeater): `flood.advert.gap` and `flood.rate`
+
+(Requests that arrive too fast, as from a poller, are also limited by [`filter rate`](#request-rate-limit).)
 
 Both rules are off by default, apply only to floods the repeater would otherwise forward, and
 only stop it forwarding. The repeater still reads the packet itself. They run after the hop
@@ -300,7 +375,7 @@ Repeater, room server and sensor roles with a region table.
 | `get owner.info`, `set owner.info <text>` | Use `\|` for a newline |
 | `get allow.read.only`, `set allow.read.only <on\|off>` | Room server only |
 | `get tz.offset`, `set tz.offset <-12..14>` | Display time zone in hours. Companion: any number in range, `OK`, else `Error, must be from -12 to +14`; shown as set (`> 5.3`, `> 5.75`). Other roles: whole quarter hours (`5.75`), `OK - tz.offset=5.75`. Display only; the clock stays UTC. On the T-Deck companion it also sets the screen's time zone to "Manual offset" (see [differences.md](differences.md)) |
-| `get bootloader.ver` | The bootloader's version, or `> unknown` |
+| `get bootloader.ver` | The UF2 bootloader's version token, for example `> 0.9.2-OTAFIX2.3-BP1.4` or `> gdfu-<version>`, or `> unknown` if the board has none (nRF54L15, ESP32-S3) or the bootloader's version text is not found |
 | `get ota.ap`, `set ota.ap <open\|password>` | **(EM)** ESP32-S3 repeater and room server with the hotspot only; elsewhere, also on the `repeater_uplink` and `room_server_uplink` images (no hotspot), `??: ota.ap` and `unknown config: ota.ap ...`. Whether the OTA hotspot is open (default) or WPA2 with a new key for each `start ota`, shown in its reply. `> open` or `> password`; `OK - ota.ap=<value>`; any other value: `Error: must be open or password`. See [ota.md](ota.md#protect-the-hotspot) |
 
 ## Power and battery
@@ -808,5 +883,6 @@ companion's [find me](#find-me) commands.
 | Repeater `loop.detect` | `moderate` |
 | `flood.retry` | 1 on a companion; 0 (off) on repeater, room server, sensor |
 | `flood.retry.wait`, `flood.advert.gap`, `flood.rate` | auto, 0 (off), 0 (off) |
+| Repeater `filter`, `filter rate`, `twin.guard` | on, on, on |
 | `cad.auto`, `cad.offset`, `cad.busycap`, `probe.interval` | on, 0, 15, 15 |
 | `rxduty`, `meshtimesync` | 0, off |

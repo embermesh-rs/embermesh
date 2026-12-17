@@ -342,7 +342,9 @@ impl OtaReply {
     pub fn reboot(&self) -> Option<crate::effects::RebootKind> {
         use crate::effects::RebootKind;
         match *self {
-            Self::Start(OtaStart::RebootToDfu) => Some(RebootKind::BleOta),
+            Self::Start(OtaStart::RebootToDfu | OtaStart::RebootToGdfu { .. }) => {
+                Some(RebootKind::BleOta)
+            }
             Self::Start(OtaStart::WifiStarted { reboot: true, .. }) => Some(RebootKind::WifiOta),
             Self::Stop(OtaStop::WifiStopped { reboot: true }) => Some(RebootKind::Normal),
             _ => None,
@@ -355,6 +357,8 @@ impl core::fmt::Display for OtaReply {
         match *self {
             Self::Start(s) => match s {
                 OtaStart::RebootToDfu => f.write_str("OK - rebooting to BLE OTA DFU"),
+                // `OK: 0x%08lx`: lower-case hex, 8 digits.
+                OtaStart::RebootToGdfu { target_id } => write!(f, "OK: 0x{target_id:08x}"),
                 OtaStart::WifiStarted {
                     addr,
                     wpa2_key,
@@ -396,6 +400,12 @@ impl core::fmt::Display for OtaReply {
 pub enum OtaStart {
     /// nRF52: reboot into BLE OTA DFU (the CLI schedules the reboot).
     RebootToDfu,
+    /// nRF52 with the GDFU bootloader: reboot into its GFSK radio DFU (the CLI schedules the
+    /// reboot). The reply names the ID the bootloader beacons (FICR `DEVICEADDR[0]`).
+    RebootToGdfu {
+        /// FICR `DEVICEADDR[0]`.
+        target_id: u32,
+    },
     /// ESP32: the WiFi OTA server is up (or will be after the reboot) at this IPv4 address.
     WifiStarted {
         /// The server address.
@@ -493,9 +503,13 @@ pub trait CliHost {
     /// Wall-clock seconds.
     fn clock_now(&self) -> u32;
     /// Sets the wall clock. A [`TimeSource::Manual`] set must also run ZephCore's
-    /// `time_sync_report(TIME_SYNC_CLI)` and `MeshTimeSync::noteManualSync`; the CLI only calls it
-    /// after checking the time moves forward (`clkreboot` uses [`TimeSource::ClockReboot`]).
+    /// `time_sync_report(TIME_SYNC_CLI)` and `MeshTimeSync::noteManualSync`. The CLI calls it
+    /// with an earlier time too: the clock slews to it instead of stepping back, and only
+    /// `clkreboot` ([`TimeSource::ClockReboot`]) steps back.
     fn clock_set(&mut self, secs: u32, src: TimeSource) -> Result<(), ClockError>;
+    /// The firmware's build day, Unix seconds (`FIRMWARE_BUILD_EPOCH`): `time` and `clock sync`
+    /// refuse to set the clock to an earlier time than that. 0 refuses nothing.
+    fn build_epoch(&self) -> u32;
 
     /// Battery voltage in mV, 0 when there is no reading.
     fn battery_mv(&mut self) -> u16;
@@ -527,7 +541,7 @@ pub trait CliHost {
     fn boot_voltage_mv(&self) -> u16 {
         0
     }
-    /// The bootloader version string, if the board knows it.
+    /// The UF2 bootloader version token (`0.9.2-OTAFIX2.3-BP1.4`, `gdfu-...`), if the board knows it.
     fn bootloader_version(&self) -> Option<&str> {
         None
     }
@@ -583,6 +597,18 @@ pub trait CliHost {
 
     /// Clears every statistics counter (`clear stats`).
     fn clear_stats(&mut self);
+
+    /// Runs a `filter ...` command on the repeater's dead-pair filter, `base` being the bytes the
+    /// request tag takes of a remote reply (the reply has the rest): the mask says what to save and the text is the reply. `None` if the line is not
+    /// a filter command, which every other role answers (so the filter's code stays out of
+    /// those images).
+    fn filter_command(
+        &mut self,
+        _line: &[u8],
+        _base: usize,
+    ) -> Option<(crate::effects::SaveMask, &str)> {
+        None
+    }
     /// `stats-core` data; `None` replies `not available`.
     fn core_stats(&mut self) -> Option<CoreStats> {
         None

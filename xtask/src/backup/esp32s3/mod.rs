@@ -9,7 +9,7 @@
 //!   (with `device=<MAC>`) and, last, the manifest. Then reset the board.
 //! - **restore:** verify a private copy of the backup, which must be for this board and, unless
 //!   `--clone-identity`, this node. Take a safety backup of the board as it is (stop if that
-//!   fails), write `full.bin` at 0 (with `--data-only`: `bond.bin`, then `lfs.bin`), read each
+//!   fails), write `full.bin` from 0 in chunks, erasing its long erased runs (see [`chunks`]) (with `--data-only`: `bond.bin`, then `lfs.bin`), read each
 //!   written window back and compare SHA-256, reset.
 //! - **recover:** as restore of `full.bin`, but erase the whole flash first and read all of it
 //!   back. There is no safety backup: run `backup` first.
@@ -17,6 +17,7 @@
 //! Nothing here writes outside the flash, and the only partial erase is of the bond store and
 //! `/lfs` ([`erase_data`], for `flash --erase-data`).
 
+mod chunks;
 pub mod espflash;
 #[cfg(test)]
 mod sim;
@@ -290,24 +291,114 @@ pub struct RestoreRun<'a> {
 }
 
 /// Writes `name` of the verified backup and reads its window back. Returns an error that says
-/// which window differs. The read-back goes to `scratch`.
+/// which window differs. The read-back goes to `scratch`. `full.bin` goes in steps, see
+/// [`write_full`]; the data windows are written whole.
+/// `erased` says the flash was erased whole just before (`recover`), so erase steps are skipped.
 fn write_and_check(
     tool: &dyn EspTool,
     l: &Layout,
     v: &Verified,
     scratch: &Path,
     name: &str,
+    erased: bool,
 ) -> Result<()> {
     let (addr, len) = window(l, name)?;
-    let want = sha256_hex(&v.read(l, name)?);
-    tool.write_bin(addr, &v.path(name))?;
+    let image = v.read(l, name)?;
+    if name == "full.bin" {
+        write_full(tool, addr, &image, scratch, erased)?;
+    } else {
+        tool.write_bin(addr, &v.path(name))?;
+    }
     let back = read_window(tool, scratch, name, addr, len)?;
-    if sha256_hex(&back) != want {
+    if sha256_hex(&back) != sha256_hex(&image) {
+        let at = chunks::first_difference(&image, &back).map_or(String::new(), |d| {
+            format!(
+                " (first difference in the sector at {:#x})",
+                u64::from(addr) + d as u64
+            )
+        });
         return Err(Error::from(format!(
-            "{name} reads back differently from the backup"
+            "{name} reads back differently from the backup{at}"
         )));
     }
     eprintln!("{name}: written, read back, SHA-256 matches");
+    Ok(())
+}
+
+/// Writes the whole-flash `image` that starts at flash address `base`, by the plan of
+/// [`chunks::plan`]: runs of erased flash are erased, the rest is written in chunks, each from a
+/// private file in `scratch`. Nothing but the image's own window is touched, and the steps cover
+/// it all, so the flash then holds the image whatever it held before. With `erased` (the whole
+/// flash was just erased) the erase steps are skipped, as they would change nothing.
+///
+/// # Errors
+///
+/// A step fails. The error names the address range from the start of that step to the end of the
+/// image: that is what may not be written; everything before it is. The chip is left in its ROM
+/// loader with a mixed image, so the caller must not reset it. Running the same command again
+/// writes it all again.
+fn write_full(
+    tool: &dyn EspTool,
+    base: u32,
+    image: &[u8],
+    scratch: &Path,
+    erased: bool,
+) -> Result<()> {
+    let steps = chunks::plan(image);
+    let total = steps.len();
+    let to_u32 = |n: usize| {
+        u32::try_from(n).map_err(|_| Error::from("full.bin: a step is outside the address space"))
+    };
+    let file = scratch.join("chunk.write");
+    for (i, step) in steps.iter().enumerate() {
+        let (addr, len) = (base + to_u32(step.addr())?, to_u32(step.len())?);
+        let done = match *step {
+            chunks::Step::Erase { .. } if erased => continue,
+            chunks::Step::Erase { .. } => {
+                // The plan only erases what the image holds as 0xFF; check it once more, as an
+                // erase is the one step that destroys what is there.
+                if image[step.addr()..step.end()].iter().any(|b| *b != 0xFF) {
+                    return Err(Error::from(format!(
+                        "restore plan error: erase of {addr:#x} (+{len:#x}) over data; \
+                         nothing was erased"
+                    )));
+                }
+                tool.erase_blank(addr, len)
+            }
+            chunks::Step::Write { .. } => {
+                let data = &image[step.addr()..step.end()];
+                let _ = fs::remove_file(&file);
+                let written = write_private(&file, data).and_then(|()| tool.write_bin(addr, &file));
+                let _ = fs::remove_file(&file);
+                written
+            }
+        };
+        if let Err(e) = done {
+            return Err(Error::from(format!(
+                "{e} (step {} of {total}: {} {addr:#x}..{:#x}). Flash from {addr:#x} to {:#x} may \
+                 not be written, and the flash now holds a mix of old and new data. Do not reset \
+                 or unplug the board; run the same command again to finish",
+                i + 1,
+                if matches!(step, chunks::Step::Erase { .. }) {
+                    "erase"
+                } else {
+                    "write"
+                },
+                u64::from(addr) + u64::from(len),
+                u64::from(base) + image.len() as u64,
+            )));
+        }
+        eprintln!(
+            "step {} of {total}: {} {addr:#x}..{:#x}",
+            i + 1,
+            if matches!(step, chunks::Step::Erase { .. }) {
+                "erased"
+            } else {
+                "written"
+            },
+            u64::from(addr) + u64::from(len)
+        );
+    }
     Ok(())
 }
 
@@ -386,7 +477,7 @@ pub fn restore(tool: &dyn EspTool, l: &Layout, mac: &[u8; 6], run: &RestoreRun<'
         })?;
     }
     for name in names {
-        write_and_check(tool, l, &v, scratch.path(), name).map_err(|e| {
+        write_and_check(tool, l, &v, scratch.path(), name, false).map_err(|e| {
             Error::from(format!(
                 "restore stopped: {e}. Run the same command again to finish; the board as it \
                  was is in {}",
@@ -443,7 +534,7 @@ pub fn recover(tool: &dyn EspTool, l: &Layout, mac: &[u8; 6], run: &RecoverRun<'
     let scratch = private_in(run.dir)?;
     eprintln!("erasing the whole flash, then writing full.bin");
     tool.erase_flash()
-        .and_then(|()| write_and_check(tool, l, &v, scratch.path(), "full.bin"))
+        .and_then(|()| write_and_check(tool, l, &v, scratch.path(), "full.bin", true))
         .map_err(|e| {
             Error::from(format!(
                 "recover stopped: {e}. Run the same command again to finish"
@@ -1264,11 +1355,9 @@ fn run_foreign_plan(
                     .get(from as usize..from as usize + len as usize)
                     .ok_or_else(|| Error::from("a write of the plan is outside the image"))?;
                 let tag = format!("foreign-{i}");
-                let file = scratch.join(format!("{tag}.bin"));
-                write_private(&file, data)?;
-                let written = tool.write_bin(addr, &file);
-                let _ = fs::remove_file(&file);
-                written?;
+                // In chunks, with the erased runs of the image erased: a merged image can be as
+                // long as the app slot (several MB), the case that timed out on a restore.
+                write_full(tool, addr, data, scratch, false)?;
                 let back = read_window(tool, scratch, &tag, addr, len)?;
                 if sha256_hex(&back) != sha256_hex(data) {
                     return Err(Error::from(format!(
@@ -1663,6 +1752,7 @@ mod tests {
                         | Call::EraseFlash
                         | Call::EraseRegion(..)
                         | Call::EraseOtadata(..)
+                        | Call::EraseBlank(..)
                         | Call::FlashElf
                 )),
                 "{calls:?}"
@@ -1812,16 +1902,91 @@ mod tests {
         verify_manifest(&safety, &XIAO_S3).unwrap();
         assert!(fs::read(safety.join("full.bin")).unwrap() == changed);
         let calls = rig.sim.calls();
+        let n = calls.len();
         assert_eq!(
-            calls,
+            calls[..3],
             [
                 Call::BoardInfo,
                 Call::Read(0, 0x80_0000),
-                Call::Read(0, 0x80_0000),
-                Call::Write(0, 0x80_0000),
-                Call::Read(0, 0x80_0000),
-                Call::Reset,
+                Call::Read(0, 0x80_0000)
             ]
+        );
+        assert_eq!(calls[n - 2..], [Call::Read(0, 0x80_0000), Call::Reset]);
+        // Between them: chunked writes and erases of the erased runs, no whole-image write.
+        let steps = &calls[3..n - 2];
+        assert!(steps.len() > 1);
+        assert!(steps.iter().all(|c| match c {
+            Call::Write(_, len) => *len <= chunks::CHUNK as u32,
+            Call::EraseBlank(..) => true,
+            _ => false,
+        }));
+    }
+
+    #[test]
+    fn a_failed_chunk_names_what_is_not_written_and_a_rerun_finishes() {
+        let rig = Rig::new("restore-resume", &RAK3112, MAC);
+        let dir = rig.backup("b").unwrap();
+        let saved = rig.flash();
+        // The node changes in the head and in /lfs after the backup.
+        rig.sim.state().flash[0x10_0000..0x10_2000].fill(0x11);
+        rig.sim.state().flash[0xFA_1000..0xFA_2000].fill(0x22);
+        // A write that covers an address in the data window fails, as the timeout did.
+        rig.sim.state().fail_write_at = Some(0xFA_0000);
+        let e = err(rig.restore(&dir, false, false, "S1"));
+        assert!(e.contains("Timeout while running FlashDeflData"), "{e}");
+        assert!(
+            e.contains("write 0xf9c000..0x1000000") && e.contains("Flash from 0xf9c000"),
+            "{e}"
+        );
+        assert!(
+            e.contains("may not be written") && e.contains("Do not reset or unplug"),
+            "{e}"
+        );
+        assert!(e.contains("run the same command again to finish"), "{e}");
+        assert!(rig.sim.calls().last() != Some(&Call::Reset));
+        // Everything below the failed step is written; the rest is not.
+        assert!(rig.flash()[..0xF9_C000] == saved[..0xF9_C000]);
+        assert!(rig.flash() != saved);
+        // The same command again, with the fault gone, finishes: byte-exact.
+        rig.sim.state().fail_write_at = None;
+        rig.restore(&dir, false, false, "S2").unwrap();
+        assert!(rig.flash() == saved);
+    }
+
+    #[test]
+    fn a_failed_erase_step_is_named_and_a_rerun_finishes() {
+        let rig = Rig::new("restore-erase-fail", &RAK3112, MAC);
+        let dir = rig.backup("b").unwrap();
+        let saved = rig.flash();
+        // Stale data in an erased run of the backup.
+        rig.sim.state().flash[0x7E_8000..0x7E_9000].fill(0x33);
+        rig.sim.state().fail_write_at = Some(0x7E_8000);
+        let e = err(rig.restore(&dir, false, false, "S1"));
+        assert!(e.contains("erase 0x700000..0x800000"), "{e}");
+        assert!(
+            e.contains("Flash from 0x700000 to 0x1000000 may not be written"),
+            "{e}"
+        );
+        assert!(e.contains("Do not reset or unplug"), "{e}");
+        assert!(rig.sim.calls().last() != Some(&Call::Reset));
+        assert!(rig.flash()[..0x70_0000] == saved[..0x70_0000]);
+        assert!(rig.flash() != saved);
+        rig.sim.state().fail_write_at = None;
+        rig.restore(&dir, false, false, "S2").unwrap();
+        assert!(rig.flash() == saved);
+    }
+
+    #[test]
+    fn recover_skips_the_erase_steps_after_the_whole_flash_erase() {
+        let rig = Rig::new("recover-noerase", &RAK3112, MAC);
+        let dir = rig.backup("b").unwrap();
+        rig.sim.state().calls.clear();
+        rig.recover(&dir, false, "S0").unwrap();
+        assert!(
+            !rig.sim
+                .calls()
+                .iter()
+                .any(|c| matches!(c, Call::EraseBlank(..)))
         );
     }
 
@@ -1982,15 +2147,14 @@ mod tests {
         rig.sim.state().calls.clear();
         rig.recover(&dir, false, "S0").unwrap();
         assert!(rig.flash() == saved);
-        assert_eq!(
-            rig.sim.calls(),
-            [
-                Call::BoardInfo,
-                Call::EraseFlash,
-                Call::Write(0, 0x80_0000),
-                Call::Read(0, 0x80_0000),
-                Call::Reset
-            ]
+        let calls = rig.sim.calls();
+        let n = calls.len();
+        assert_eq!(calls[..2], [Call::BoardInfo, Call::EraseFlash]);
+        assert_eq!(calls[n - 2..], [Call::Read(0, 0x80_0000), Call::Reset]);
+        assert!(
+            calls[2..n - 2]
+                .iter()
+                .all(|c| matches!(c, Call::Write(..) | Call::EraseBlank(..)))
         );
         rig.sim.state().corrupt_writes = true;
         let e = err(rig.recover(&dir, false, "S0"));
@@ -3557,9 +3721,13 @@ mod tests {
         r.unwrap();
         assert_eq!(seen.runs, 1);
         let w = writes(&rig.sim.calls());
-        assert_eq!(w[0], Call::Write(0, image.len() as u32));
+        // In steps: writes and erases of the image's blank runs, from 0, then the otadata erase.
+        assert!(matches!(w[0], Call::Write(0, _)), "{w:?}");
         assert!(
-            w[1..].iter().all(|c| matches!(c, Call::EraseOtadata(..))),
+            w.iter().all(|c| matches!(
+                c,
+                Call::Write(..) | Call::EraseBlank(..) | Call::EraseOtadata(..)
+            )),
             "{w:?}"
         );
         assert!(rig.flash()[..image.len()] == image[..]);

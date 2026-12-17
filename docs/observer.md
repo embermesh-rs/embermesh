@@ -300,6 +300,13 @@ the clock, the observer sends no self-advert and no token.
   uplink runs. `min` is the lowest sampled value, so a dip shorter than 250 ms can be missed. With
   the PSRAM, the TLS sessions and broker buffers live there, so `internal` can stay the same for
   hours (and from one boot to the next) while `psram` moves.
+- **Memory per TLS session.** A TLS or secure WebSocket broker session takes about 25 KiB of heap
+  while it runs and about 33 KiB during its handshake (a plain session needs no TLS state). These are
+  estimates: the 47 and 55 KiB measured with MbedTLS's default 16 KiB record buffers, less the
+  22 KiB (calculated) that the 8 KiB in / 2 KiB out record buffers save. The sessions' heap
+  is in the PSRAM where the board has it. A broker that sends a TLS record over 8 KiB cannot
+  connect (in practice only a very large certificate chain). The node does not ask the
+  broker for shorter records. `get uplink.heap` shows the real free heap.
 - **Limits.** Connect (name lookup, TCP and TLS) 30 seconds, TLS handshake 12 seconds, CONNACK
   5 seconds, each write 10 seconds, PINGRESP 30 seconds. A PINGREQ goes out 45 seconds after the
   last packet sent, or 45 seconds after the last packet received, even while the node publishes;

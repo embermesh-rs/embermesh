@@ -20,7 +20,7 @@ env:
   # The ZephCore tree the host oracle tests compile C++ from (the same pin as ember-meshcore's
   # conformance workflow; the repository is public).
   ZEPHCORE_URL: https://github.com/liquidraver/zephcore
-  ZEPHCORE_SHA: 0076c9213a4357e5e413382ec64faf12863ef4e5 # 1.19.0-zephcore
+  ZEPHCORE_SHA: e6da09fa619fb4dcc12b84a7ca6d89b840e9c42d # 1.19.1-zephcore
 
 # Layout: both repositories side by side, because the crates depend on ../../ember-meshcore:
 #   $GITHUB_WORKSPACE/embermesh        (this repository)

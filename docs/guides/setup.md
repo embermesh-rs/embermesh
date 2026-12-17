@@ -193,14 +193,18 @@ set tz.offset -7
 Quarter hours are allowed, for example `5.75`. The offset is manual: there is no automatic
 daylight saving, so change it yourself when the clocks change.
 
-The app's time sync sends UTC, and the node never moves its clock backwards. A clock that looks
-a few hours ahead is usually correct UTC shown without an offset. See [cli.md](../cli.md#clock).
+The app's time sync sends UTC. A node whose clock is ahead does not step it back: it slews the
+clock at 11/12 speed until it matches. A clock that looks a few hours ahead is usually correct UTC
+shown without an offset. See [cli.md](../cli.md#clock).
 
 ### Why does the app show an old GPS position?
 
-The app reads its node's own position only when it connects. The companion protocol has no
-"position changed" message, in MeshCore, ZephCore or EmberMesh, so disconnect and reconnect
-after you move to see the new position.
+The app reads its node's own position only when it connects (in the reply to its start request).
+The companion protocol has no "position changed" message, in MeshCore, ZephCore or EmberMesh, so
+disconnect and reconnect after you move to see the new position. A GPS fix updates the position
+in the node's memory, so an app that connected before the first fix (which can take minutes
+after boot) keeps the old saved position until it reconnects or is restarted. The node's screen
+and the telemetry are live. See [differences.md](../differences.md).
 
 To share the position with other nodes, set what adverts carry with `set advert.loc share` (or
 `gps advert share`), and allow location in the app's telemetry settings. See

@@ -345,6 +345,18 @@ impl<P: BridgePort> Bridge<P> {
         prefs: &NodePrefs,
         now_ms: u32,
     ) {
+        self.poll_inbound_with(mesh, prefs, now_ms, &mut |_| {});
+    }
+
+    /// [`poll_inbound`](Self::poll_inbound), telling `queued` about each packet that was queued
+    /// (the repeater's dead-pair filter hears replies that come in over the bridge).
+    pub fn poll_inbound_with<R: Radio, const POOL: usize>(
+        &mut self,
+        mesh: &mut Mesh<R, POOL>,
+        prefs: &NodePrefs,
+        now_ms: u32,
+        queued: &mut dyn FnMut(&Packet),
+    ) {
         let mut raw = [0u8; MAX_BRIDGE_RAW];
         while let Some(n) = self.port.recv(&mut raw) {
             // Checked before the seen table, so a packet dropped here can come in again later.
@@ -370,6 +382,7 @@ impl<P: BridgePort> Bridge<P> {
             self.seen.mark_seen(&pkt);
             let at = now_ms.wrapping_add(u32::from(prefs.bridge_delay));
             if mesh.queue_inbound(&pkt, at).is_ok() {
+                queued(&pkt);
                 self.stats.injected = self.stats.injected.wrapping_add(1);
             } else {
                 self.stats.rx_dropped = self.stats.rx_dropped.wrapping_add(1);
@@ -453,6 +466,16 @@ pub trait BridgeHook {
         mesh: &mut Mesh<R, POOL>,
         prefs: &NodePrefs,
         now_ms: u32,
+    ) {
+        self.poll_inbound_with(mesh, prefs, now_ms, &mut |_| {});
+    }
+    /// See [`Bridge::poll_inbound_with`].
+    fn poll_inbound_with<R: Radio, const POOL: usize>(
+        &mut self,
+        mesh: &mut Mesh<R, POOL>,
+        prefs: &NodePrefs,
+        now_ms: u32,
+        queued: &mut dyn FnMut(&Packet),
     );
     /// See [`Bridge::apply`].
     fn apply(&mut self, prefs: &NodePrefs);
@@ -473,13 +496,14 @@ impl<P: BridgePort> BridgeHook for Bridge<P> {
     fn on_mesh_packet(&mut self, pkt: &Packet, src: BridgeSrc, prefs: &NodePrefs) {
         Bridge::on_mesh_packet(self, pkt, src, prefs);
     }
-    fn poll_inbound<R: Radio, const POOL: usize>(
+    fn poll_inbound_with<R: Radio, const POOL: usize>(
         &mut self,
         mesh: &mut Mesh<R, POOL>,
         prefs: &NodePrefs,
         now_ms: u32,
+        queued: &mut dyn FnMut(&Packet),
     ) {
-        Bridge::poll_inbound(self, mesh, prefs, now_ms);
+        Bridge::poll_inbound_with(self, mesh, prefs, now_ms, queued);
     }
     fn apply(&mut self, prefs: &NodePrefs) {
         Bridge::apply(self, prefs);
@@ -500,11 +524,12 @@ impl<P: BridgePort> BridgeHook for Bridge<P> {
 impl BridgeHook for NoBridge {
     const KIND: Option<BridgeKind> = None;
     fn on_mesh_packet(&mut self, _pkt: &Packet, _src: BridgeSrc, _prefs: &NodePrefs) {}
-    fn poll_inbound<R: Radio, const POOL: usize>(
+    fn poll_inbound_with<R: Radio, const POOL: usize>(
         &mut self,
         _mesh: &mut Mesh<R, POOL>,
         _prefs: &NodePrefs,
         _now_ms: u32,
+        _queued: &mut dyn FnMut(&Packet),
     ) {
     }
     fn apply(&mut self, _prefs: &NodePrefs) {}

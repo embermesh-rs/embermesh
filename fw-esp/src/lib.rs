@@ -883,14 +883,14 @@ enum PlatformFile {
 }
 
 impl MeshHooks for Hooks {
-    fn after_step(&mut self, prefs: &NodePrefs, now_secs: u32) {
+    fn after_step(&mut self, prefs: &NodePrefs, now_secs: u32, slew_lead_secs: u32) {
         wdt::beat();
         // Light sleep follows the stored `powersaving` and the radio's state, every step.
         #[cfg(feature = "light-sleep")]
         power::on_step(prefs.powersaving_enabled != 0, self.radio.is_busy());
         // Only a plausible time: an unset clock must not overwrite a valid retained one.
-        if now_secs > MIN_VALID_TIME {
-            retained::store(now_secs);
+        if now_secs > MIN_VALID_TIME && retained::store(now_secs) {
+            retained::store_lead(now_secs, slew_lead_secs);
         }
         if let Some(ble) = self.ble {
             ble.set_name(ble_params(prefs).name);
@@ -1370,14 +1370,21 @@ where
     let mut wall = WallClock::with_sink(
         EmbassyMillis,
         RetainedSink {
-            store: retained::store,
+            store: |t| {
+                retained::store(t);
+            },
         },
         0,
     );
-    let mut clock_restored = false;
-    if let Some(t) = em_app::clock::restore(&mut wall, retained::load_words()) {
-        info!("clock restored from retained RAM: {t}");
-        clock_restored = true;
+    // A reset in the middle of a backward slew resumes it (the lead was kept with the clock).
+    let clock_restored = em_app::clock::restore_slew(
+        &mut wall,
+        retained::load_words(),
+        retained::load_lead_word(),
+        BUILD_EPOCH,
+    );
+    if let Some(r) = clock_restored {
+        info!("clock restored from retained RAM: {}", r.shown);
     }
 
     // The T-Deck's splash comes up before the role boots (bounded wait, see `tdeck::first_frame`).
@@ -1460,9 +1467,17 @@ where
     } else {
         None
     };
-    if clock_restored {
+    if let Some(r) = clock_restored {
         use meshcore::time::{MillisClock, RtcClock};
-        driver.role_mut().trust_clock(io.wall.now(), ms.millis());
+        match r.target {
+            // Slewing: the time shown is ahead of the true time by the lead left.
+            Some(target) => {
+                driver
+                    .role_mut()
+                    .trust_clock_slewing(io.wall.now(), target, ms.millis());
+            }
+            None => driver.role_mut().trust_clock(io.wall.now(), ms.millis()),
+        }
     }
     // coex-spike: the uplink settings for the companion's network side.
     #[cfg(feature = "coex-spike")]

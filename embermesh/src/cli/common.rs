@@ -206,6 +206,19 @@ fn say_time(cx: &mut Cx<'_>, prefix: &str, t: u32) {
     write_utc(&mut cx.r, t);
 }
 
+/// The reply to a clock set to `target` when the clock showed `curr`: `OK - clock slewing back
+/// <n> s` for an earlier time, else the time `shown` (what `time` and `clock sync` report).
+fn say_clock_set(cx: &mut Cx<'_>, curr: u32, target: u32, shown: u32) {
+    if target < curr {
+        cx.r.set(
+            cx.base,
+            format_args!("OK - clock slewing back {} s", curr - target),
+        );
+    } else {
+        say_time(cx, "OK - clock set: ", shown);
+    }
+}
+
 /// Formats text into the reply as `snprintf(dst, room, ...)` would: at most `room - 1` bytes.
 fn append_room(cx: &mut Cx<'_>, room: usize, args: core::fmt::Arguments<'_>) {
     if room == 0 {
@@ -277,13 +290,17 @@ pub(crate) fn handle_command(cx: &mut Cx<'_>, command: &[u8]) {
         });
         say!(cx, "OK - Advert sent");
     } else if command.starts_with(b"clock sync") {
+        // An earlier time is slewed by the clock, not refused (ZephCore 1.18.3); only a time
+        // before the firmware's build day is.
         let curr = cx.host.clock_now();
-        if ts > curr {
-            let _ = cx.host.clock_set(ts.wrapping_add(1), TimeSource::Manual);
-            let now = cx.host.clock_now();
-            say_time(cx, "OK - clock set: ", now);
+        // A sender time of `u32::MAX` would wrap to 0 (a slew of the whole clock): refused.
+        let target = ts.checked_add(1).unwrap_or(0);
+        if target != 0 && (ts > curr || target >= cx.host.build_epoch()) {
+            let _ = cx.host.clock_set(target, TimeSource::Manual);
+            let shown = cx.host.clock_now();
+            say_clock_set(cx, curr, target, shown);
         } else {
-            say!(cx, "ERR: clock cannot go backwards");
+            say!(cx, "ERR: clock cannot go before the build day");
         }
     } else if command.starts_with(b"clock") {
         let now = cx.host.clock_now();
@@ -291,11 +308,11 @@ pub(crate) fn handle_command(cx: &mut Cx<'_>, command: &[u8]) {
     } else if command.starts_with(b"time ") {
         let secs = atoi_u32(&command[5..]);
         let curr = cx.host.clock_now();
-        if secs > curr {
+        if secs > curr || secs >= cx.host.build_epoch() {
             let _ = cx.host.clock_set(secs, TimeSource::Manual);
-            say_time(cx, "OK - clock set: ", secs);
+            say_clock_set(cx, curr, secs, secs);
         } else {
-            say!(cx, "(ERR: clock cannot go backwards)");
+            say!(cx, "(ERR: clock cannot go before the build day)");
         }
     } else if command.starts_with(b"region") && cx.host.regions().is_some() {
         region::handle_region_cmd(cx, command);
@@ -1540,6 +1557,9 @@ pub(crate) fn handle_get_cmd(cx: &mut Cx<'_>, config: &[u8]) {
     } else if config.starts_with(b"bootloader.ver") {
         match cx.host.bootloader_version() {
             Some(v) => {
+                // ZephCore copies the version into a `char[32]`, so a longer string (the oracle
+                // harness's default `UF2 Bootloader 0.9.2` is 20 bytes; a board may give more)
+                // is cut at 31 bytes. Keep the copy so the reply matches byte for byte.
                 let mut t = Buf::<32>::new(31);
                 let _ = t.write_str(v);
                 reply!(cx, "> {}", t.as_str());

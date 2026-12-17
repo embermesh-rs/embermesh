@@ -166,8 +166,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                         self.h().ok();
                         // GPS time counts as a valid clock too.
                         self.vc_clock_synced(sys);
-                    // Forward only (prevents time attacks).
-                    } else if secs >= sys.env.rtc.now() {
+                    // A later time steps the clock; an earlier one is slewed to (the clock never
+                    // goes back), unless it is before the firmware's build day.
+                    } else if secs >= sys.env.rtc.now() || secs >= self.h().timesync.build_epoch() {
                         if sys.env.rtc.set(secs, TimeSource::Manual).is_ok() {
                             let at = sys.env.rtc.now();
                             self.h().note_time_source(crate::ui::TimeTag::App, at);

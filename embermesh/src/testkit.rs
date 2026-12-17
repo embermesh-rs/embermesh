@@ -391,6 +391,8 @@ pub struct FakeBoard {
     pub pm_window_s: u32,
     /// The last `powersaving` setting the CLI applied.
     pub pm_set: Option<bool>,
+    /// The UF2 bootloader version token the board reports.
+    pub bootloader: Option<&'static str>,
 }
 
 impl Default for FakeBoard {
@@ -412,6 +414,7 @@ impl Default for FakeBoard {
             pm_text: None,
             pm_window_s: 0,
             pm_set: None,
+            bootloader: None,
         }
     }
 }
@@ -447,6 +450,9 @@ impl Board for FakeBoard {
     }
     fn pm_window_remaining_s(&self) -> u32 {
         self.pm_window_s
+    }
+    fn bootloader_version(&self) -> Option<&str> {
+        self.bootloader
     }
     fn gps(&self) -> Option<&dyn crate::gps::GpsLink> {
         self.gps.as_ref().map(|g| g as &dyn crate::gps::GpsLink)
