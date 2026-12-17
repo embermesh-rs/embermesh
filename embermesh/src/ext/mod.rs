@@ -9,6 +9,7 @@ pub mod flood_retry;
 pub mod image_cal;
 pub mod power_policy;
 pub mod rate_limiter;
+pub mod req_limit;
 pub mod timesync;
 
 /// "No deadline pending" for the `ms_until_*` queries (`Maintenance.h`). Deliberately not

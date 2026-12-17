@@ -212,6 +212,9 @@ pub struct NodePrefs {
     /// requests of dead pairs (see [`crate::ext::dead_pair`]). Off keeps learning. Any non-zero
     /// value is on (ZephCore's `saneBool` maps junk to 1), so it is not sanitised on load.
     pub fwd_filter: u8,
+    /// `zc.req_lim` (this port's `filter rate on|off`), default 1: the repeater refuses flood
+    /// requests of a class that sends too many (see [`crate::ext::req_limit`]).
+    pub req_limit: u8,
     /// `comp.ble_name` (ZephCore 1.18.3 `set ble.name`), "" for the default. Kept and saved for
     /// the round trip; the Bluetooth name follows the node name here.
     pub ble_name: [u8; 32],
@@ -468,6 +471,7 @@ impl NodePrefs {
         cad_ceiling: 0,
         twin_guard: 0,
         fwd_filter: 0,
+        req_limit: 0,
         ble_name: [0; 32],
         sf: 0,
         cr: 0,
@@ -575,6 +579,7 @@ impl NodePrefs {
             cad_ceiling: CAD_CEILING_DEFAULT_S,
             twin_guard: 1,
             fwd_filter: 1,
+            req_limit: 1,
             ble_name: [0; 32],
             sf: DEFAULT_SPREADING_FACTOR,
             cr: DEFAULT_CODING_RATE,

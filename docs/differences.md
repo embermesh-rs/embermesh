@@ -400,8 +400,10 @@ Stock MeshCore has nothing like it. Room servers and sensors do not forward, so 
   repeater are not tracked at all. 128 pairs; a full table drops one-off pairs before busy or dead
   ones; a pair not heard for 7 days is forgotten. `filter off` only stops refusing; the table keeps
   growing. The check runs last, after the hop limit, the region map, `loop.detect`, `flood.advert.gap`
-  and `flood.rate`, so a packet an earlier rule refused is not counted. (A request the filter then
-  refuses has already been counted by `flood.rate`, which is EmberMesh's own rule and off by default.)
+  and `flood.rate`, and after the [request rate limit](#repeater-request-rate-limit-embermesh), so
+  a packet an earlier rule refused is not counted. (A request the filter then refuses has already
+  been counted by `flood.rate`, which is EmberMesh's own rule and off by default, and has had its
+  rate-limit token given back.)
 - **The clock is minutes of uptime**, as ZephCore's (a 16-bit count, 45 days to a wrap, which the
   rules allow for); a change of the wall clock does not touch it. The table is saved as ages, so
   time the node was off does not count.
@@ -428,6 +430,50 @@ Stock MeshCore has nothing like it. Room servers and sensors do not forward, so 
   such build; `filter dead` and `filter top` show the same state.
 - The 1.19.1 filter replaces ZephCore 1.19.0's unannounced one (an `idkfa`-locked blacklist with a
   per-pair hourly limit); EmberMesh never had that one.
+
+## Repeater request rate limit (EmberMesh)
+
+A client that polls a repeater through the mesh every few seconds, or retries a login in a loop,
+puts every repeater on the way on the air again and again, whether or not the target answers (the
+dead-pair filter above only acts on requests that go unanswered). The repeater limits how fast it
+forwards the same kind of request. This is EmberMesh's own rule: it is not in ZephCore or MeshCore.
+The commands are in the [CLI reference](cli.md#request-rate-limit). It is **on by default**, so it
+changes what a repeater forwards compared with ZephCore.
+
+- **The rule.** Each kind of request has a bucket of 20 requests that fills by one every 30
+  seconds (a full refill takes 10 minutes). A request with an empty bucket is not forwarded. A
+  client that sends every 3 seconds gets 20 requests through at once and then 1 per 30 seconds: 140
+  in the first hour, against 1,200 offered. At about 0.65 s of airtime per frame, that is 2.2% of
+  the airtime of each forwarding repeater, instead of 21.7%.
+- **The kinds** are read from raw bytes of a flood packet: a `REQ` by source byte, destination byte
+  and payload length; an `ANON_REQ` that has been forwarded by the first hop of its path (up to 3
+  bytes of it, and the hash size), the destination byte and the payload length; an `ANON_REQ` heard
+  directly from its sender by the destination byte, a zero-hop mark and the payload length. A login's
+  sender key is not part of it, so a client that rotates its key does not escape.
+- **Scope.** Only flood `REQ` and `ANON_REQ` this repeater would forward. Requests addressed to this
+  repeater, text messages, channel messages, path returns, responses, ACKs, adverts, control and trace
+  packets, direct-routed packets, a `REQ` shorter than 2 bytes and an `ANON_REQ` no longer than a
+  public key are never limited or tracked.
+- **Order.** After the hop limits, the region map, `loop.detect`, `flood.advert.gap` and
+  `flood.rate` and before the dead-pair filter. A request an earlier rule refuses costs no token. A
+  request the limiter drops never reaches the dead-pair filter, so it does not count as one of the
+  pair's requests and does not use up the pair's hourly probe. A request the dead-pair filter then
+  refuses gets its token back.
+- **32 kinds are tracked**, 10 bytes each. A new kind takes a free slot, else the one with the most
+  tokens (the first among equals); a kind that is being limited is evicted last. A kind idle
+  for 10 minutes is forgotten. The clock is seconds of uptime on a 16-bit counter.
+- **Nothing is saved.** The table is empty after a restart: the 10-minute horizon is shorter than
+  most restarts, and a saved table could only hold a client back after its reboot.
+- **`filter rate on|off` is the `zc.req_lim` pref** in `prefs.json`, default on. EmberMesh writes
+  `req_lim:0` only while it is off, so a node with it on keeps a ZephCore-identical file, and always
+  reads it. Off empties the table. `clear stats` zeroes the counters. Every other `filter` reply is
+  ZephCore's, including its error text.
+- **Not a defence against an attacker.** None of the bytes a kind is read from is authenticated.
+  A sender in range can copy a victim's source, destination and length and so use up the victim's
+  bucket at this repeater (and only here), which slows the victim's requests. A hostile client can
+  evade the limit by varying its first hop or its payload length. Zero-hop logins from different
+  neighbours with the same target and length share one bucket. It is meant for clients that
+  misbehave by mistake.
 
 ## Companion v-contact
 

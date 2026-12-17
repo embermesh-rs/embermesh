@@ -49,6 +49,7 @@ use crate::effects::{ModemConfig, SaveMask};
 use crate::ext::contention::flood_jitter_max_ms;
 use crate::ext::dead_pair::DeadPairFilter;
 use crate::ext::rate_limiter::RateLimiter;
+use crate::ext::req_limit::ReqLimit;
 use crate::ext::timesync::MeshTimeSync;
 use crate::policy::{ZcConfigSource, ZcPolicyConfig};
 use crate::prefs::{LOOP_DETECT_MINIMAL, LOOP_DETECT_MODERATE, NodePrefs, cstr_bytes};
@@ -200,6 +201,11 @@ pub struct RepeaterMesh<A = NoUplink, B = NoBridge> {
     pub(crate) dead_pair: DeadPairFilter,
     /// The filter's clock: minutes of uptime (wrapping), set by the role before each pass.
     pub(crate) dead_pair_min: u16,
+    /// The request rate limiter (`filter rate ...`): flood requests of a class that sends too
+    /// many.
+    pub(crate) req_limit: ReqLimit,
+    /// The limiter's clock: seconds of uptime (wrapping), set by the role before each pass.
+    pub(crate) req_limit_s: u16,
     /// The uplink: every received frame is offered to it.
     pub(crate) uplink: A,
     /// The bridge: the packets sent or received are offered to it.
@@ -268,6 +274,8 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
             flood_filter: FloodFilter::new(),
             dead_pair: DeadPairFilter::new(),
             dead_pair_min: 0,
+            req_limit: ReqLimit::new(),
+            req_limit_s: 0,
             uplink,
             bridge,
             telemetry: TelemetryLpp::with_max(0),
@@ -1424,12 +1432,24 @@ impl<A: UplinkHook, B: BridgeHook> MeshHandler for RepeaterMesh<A, B> {
         {
             return false;
         }
+        let self_hash = ctx.self_id().identity().pub_key[0];
+        // The rate limiter is before the dead-pair filter, so a request it drops never burns the
+        // dead pair's hourly probe, and after every other rule, so a request those refuse costs
+        // no token.
+        let limit = self.prefs.req_limit != 0;
+        if limit && self.req_limit.take(p, self.req_limit_s, self_hash) {
+            return false;
+        }
         // Last of all (ZephCore 1.19.1): a packet an earlier rule refused is not counted as a
         // request of its pair. Off still tracks, and only stops refusing.
-        let self_hash = ctx.self_id().identity().pub_key[0];
-        !self
-            .dead_pair
-            .on_request(p, self.dead_pair_min, self.prefs.fwd_filter != 0, self_hash)
+        let refused =
+            self.dead_pair
+                .on_request(p, self.dead_pair_min, self.prefs.fwd_filter != 0, self_hash);
+        if refused && limit {
+            // A dead pair's refusal costs no token.
+            self.req_limit.refund();
+        }
+        !refused
     }
 
     fn extra_ack_transmit_count(&self) -> u8 {
