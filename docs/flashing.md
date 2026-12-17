@@ -391,6 +391,11 @@ run's safety backup (`<dir>.before-*`) may hold the app too.
 - **Going back with a downloaded UF2.** `--image <stock ZephCore UF2>` has not been tested on
   hardware. The reliable way to return to stock ZephCore is a backup of it taken before you flash
   EmberMesh.
+- **The GDFU bootloader (untested on hardware).** The tools do not install, back up specially or
+  recognise it. On a board that already has it, the bootloader's version (`gdfu-...`) cannot be
+  compared with OTAFIX's, so the web flasher's OTAFIX bootloader install refuses it; that is the safe
+  outcome, nothing is written. Backup, flash and restore go through the UF2 drive as before, and
+  are as safe as the GDFU bootloader's own UF2 mode (see [ota.md](ota.md#nrf52840-with-the-gdfu-bootloader)).
 - **ESP32-S3.** These nRF52840 steps do not apply to ESP32-S3 boards. They have their own commands:
   see [ESP32-S3 backup, restore and recover](#esp32-s3-backup-restore-and-recover).
 - **No whole-chip erase.** The firmware keeps identity, settings and bonds outside the app area,

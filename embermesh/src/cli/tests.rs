@@ -566,6 +566,23 @@ fn dfu_and_ota() {
             Some(RebootKind::BleOta),
         ),
         (
+            Some(OtaStart::RebootToGdfu { target_id: 0xAB }),
+            "OK: 0x000000ab",
+            Some(RebootKind::BleOta),
+        ),
+        (
+            Some(OtaStart::RebootToGdfu {
+                target_id: 0xFFFF_FFFF,
+            }),
+            "OK: 0xffffffff",
+            Some(RebootKind::BleOta),
+        ),
+        (
+            Some(OtaStart::RebootToGdfu { target_id: 0 }),
+            "OK: 0x00000000",
+            Some(RebootKind::BleOta),
+        ),
+        (
             Some(OtaStart::WifiStarted {
                 addr: [192, 168, 100, 1],
                 reboot: false,

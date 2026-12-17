@@ -12,6 +12,7 @@ extern crate std;
 extern crate alloc;
 
 pub mod board;
+pub mod bootloader;
 pub mod bridge;
 pub mod cli;
 pub mod cli_console;

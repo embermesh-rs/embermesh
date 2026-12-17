@@ -9,7 +9,8 @@
 //! `layout`, and on the nRF52 the board peripherals (QSPI, GPS, displays).
 //!
 //! `unsafe` is confined to the modules that need it, each with `SAFETY` comments: interrupt
-//! binding and the radio executor handler (`irq`), the stack guard (`mpu_guard`), the nRF54L
+//! binding and the radio executor handler (`irq`), the stack guard (`mpu_guard`), the one bounded
+//! read of the bootloader's flash (`nrf52::soc::bootloader_version`), the nRF54L
 //! re-reset record and its unnamed registers (`nrf54l::soc`), the retained RAM
 //! block (`retained`), the panic and fault handlers (`boot`), the MPSL and SoftDevice Controller
 //! FFI (`mpsl`, `flash`, `temp`).

@@ -2,7 +2,8 @@
 //! (the facade's `soc`).
 //!
 //! `GPREGRET2` holds the unclean-boot marker; `GPREGRET` belongs to the Adafruit bootloader and is
-//! written only to request the UF2 drive (0x57) or BLE OTA (0xA8).
+//! written only to request the UF2 drive (0x57) or the bootloader's OTA mode (0xA8: BLE OTA DFU,
+//! or the GFSK radio DFU of the GDFU bootloader).
 
 use embassy_nrf::gpio::Level;
 use embassy_nrf::pac;
@@ -20,8 +21,9 @@ const DFU_MAGIC_OTA: u32 = 0xA8;
 
 /// What `start dfu` does: reboot into the UF2 bootloader.
 pub const DFU: DfuSupport = DfuSupport::Nrf52;
-/// Whether `start ota` reboots into the bootloader's BLE OTA DFU mode (`NrfBoard::ota_start`):
-/// yes, the Adafruit bootloader of every nRF52 board has it.
+/// Whether `start ota` reboots into the bootloader's OTA DFU mode (`NrfBoard::ota_start`):
+/// yes, the Adafruit bootloader of every nRF52 board has it (the GDFU bootloader takes the
+/// same request).
 pub const OTA_REBOOT: bool = true;
 /// Whether `get pwrmgt.*` is supported (ZephCore: nRF52 only).
 pub const PWRMGT: bool = true;
@@ -56,6 +58,28 @@ pub fn take_resetreas() -> u32 {
 pub fn marker_read() -> u8 {
     // The register is 8 bits wide; the upper bits read as zero.
     (pac::POWER.gpregret2().read().0 & 0xFF) as u8
+}
+
+/// The UF2 bootloader's version token (`get bootloader.ver`, and the GDFU check of `start ota`),
+/// read from its flash image. Scans [`embermesh::bootloader::UF2_INFO_READ_LEN`] bytes at
+/// [`embermesh::bootloader::UF2_INFO_START`] (0xFB000..0xFE01F, inside the bootloader's flash and
+/// the nRF52840's 1 MB). Call it once at boot and keep the result; the string lives in flash, so
+/// it is `'static`.
+#[allow(unsafe_code)] // One bounded read of the bootloader's flash, see the SAFETY comment.
+pub fn bootloader_version() -> Option<&'static str> {
+    use embermesh::bootloader::{UF2_INFO_READ_LEN, UF2_INFO_START, uf2_version};
+    // SAFETY: the range is mapped, readable flash on every nRF52840 (it ends below 0x100000), is
+    // never written while the app runs (the bootloader owns it, away from the app, bonds and
+    // /lfs), and `u8` has no alignment or validity requirement.
+    let region =
+        unsafe { core::slice::from_raw_parts(UF2_INFO_START as *const u8, UF2_INFO_READ_LEN) };
+    uf2_version(region)
+}
+
+/// `FICR.DEVICEADDR[0]`: the target ID the GDFU bootloader beacons (the low 32 bits of the BLE
+/// identity address).
+pub fn gdfu_target_id() -> u32 {
+    pac::FICR.deviceaddr(0).read()
 }
 
 /// Writes the marker byte to `GPREGRET2`.

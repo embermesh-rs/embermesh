@@ -385,6 +385,8 @@ pub struct FakeBoard {
     pub env_now_ms: u64,
     /// The companion WiFi station's IPv4 address, when it has a lease.
     pub wifi_ip: Option<[u8; 4]>,
+    /// The UF2 bootloader version token the board reports.
+    pub bootloader: Option<&'static str>,
 }
 
 impl Default for FakeBoard {
@@ -403,6 +405,7 @@ impl Default for FakeBoard {
             env: None,
             env_now_ms: 0,
             wifi_ip: None,
+            bootloader: None,
         }
     }
 }
@@ -429,6 +432,9 @@ impl Board for FakeBoard {
     }
     fn shutdown_reason(&self) -> &str {
         self.shutdown_reason
+    }
+    fn bootloader_version(&self) -> Option<&str> {
+        self.bootloader
     }
     fn gps(&self) -> Option<&dyn crate::gps::GpsLink> {
         self.gps.as_ref().map(|g| g as &dyn crate::gps::GpsLink)

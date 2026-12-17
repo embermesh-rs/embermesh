@@ -87,6 +87,9 @@ impl<R: Radio, A: UplinkHook> CliHost for Host<'_, '_, R, A> {
     fn ota_start(&mut self) -> OtaStart {
         self.sys.board.ota_start()
     }
+    fn bootloader_version(&self) -> Option<&str> {
+        self.sys.board.bootloader_version()
+    }
     fn ota_stop(&mut self) -> OtaStop {
         self.sys.board.ota_stop()
     }

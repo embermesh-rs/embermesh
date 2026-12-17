@@ -9,6 +9,7 @@ make this safe. The first half is for node owners. The second half,
 | Node | Path | Where it is covered |
 |---|---|---|
 | nRF52840 board (XIAO, Heltec T1, Heltec T096, T-Echo, RAK3401) | Bluetooth LE DFU through the bootloader | [nRF52840 boards](#nrf52840-boards-ble-dfu) |
+| nRF52840 board with the GDFU bootloader (untested on hardware) | GFSK radio DFU through the bootloader | [GDFU](#nrf52840-with-the-gdfu-bootloader) |
 | XIAO ESP32-S3: companion, repeater, room server, and the bridge repeaters (`repeater_bridge_rs232`, `repeater_bridge_espnow`) | A WiFi hotspot on the node and an upload page (the bridge does not run in the OTA mode) | [ESP32-S3 boards](#esp32-s3-boards-wifi-hotspot) |
 | XIAO ESP32-S3: repeater and room server uplink images (`repeater_uplink`, `room_server_uplink`) | The upload page on the node's address on your WiFi network (its uplink station). No hotspot | [Uplink images](#uplink-images) |
 | XIAO ESP32-S3: observer | The upload page on the observer's own network address | [Observer](#observer) |
@@ -97,6 +98,38 @@ Notes:
   "Initializing DFU", and after a BLE DFU the host gave up on the board's USB port until it was
   unplugged. With OTAFIX 0.9.2-OTAFIX2.3 both paths completed and USB came back by itself. In
   OTAFIX the bootloader advertises with a board name (`XIAO_DFU`, `3401_DFU`) instead of AdaDFU.
+
+## nRF52840 with the GDFU bootloader
+
+**Untested on hardware.** This only follows what ZephCore 1.19.0 does; nobody has run it on a node
+with the GDFU bootloader yet.
+
+[GDFU](https://github.com/jbrazio/gdfu-bootloader) is a bootloader that updates over the LoRa
+chip's GFSK radio instead of Bluetooth. EmberMesh does not install it and does not build packages
+for it; putting GDFU on a board is a bootloader change you make yourself.
+
+On a node whose bootloader version starts with `gdfu-` (`get bootloader.ver` shows `> gdfu-...`),
+`start ota` replies with the target ID the bootloader announces on the radio, then reboots into it:
+
+```text
+start ota
+OK: 0x<8 hex digits>
+```
+
+- **The image is sent with GDFU's own tool.** EmberMesh's `-ota.zip` is for the Adafruit
+  bootloader and may not be what GDFU takes: check GDFU's documentation.
+- **EmberMesh signing does not cover it.** The signed `.ota` format is for the ESP32-S3. On an
+  nRF52840 the bootloader receives the image and the node's firmware never sees it. Whether GDFU
+  checks images is not known here: treat a node in GDFU mode like one in BLE DFU mode, open to
+  anyone in range, and for much longer range. Start it only when you are ready to send.
+- **The buttonless DFU request and the display's "enter DFU" action also enter GDFU** on such a
+  board, as they write the same request for the bootloader. A phone app waiting for Bluetooth DFU
+  will not find the node.
+- **A remote admin can start it**, as in ZephCore.
+- **The OTAFIX installer refuses to replace it.** `cargo xtask otafix` cannot compare a `gdfu-`
+  version with OTAFIX's, so it stops: see [flashing.md](flashing.md#limits).
+- Keep the radio rules of your region in mind: the GFSK transmissions of the bootloader are not
+  under EmberMesh's control.
 
 ## ESP32-S3 boards (WiFi hotspot)
 

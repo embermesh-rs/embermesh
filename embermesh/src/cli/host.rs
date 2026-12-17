@@ -342,7 +342,9 @@ impl OtaReply {
     pub fn reboot(&self) -> Option<crate::effects::RebootKind> {
         use crate::effects::RebootKind;
         match *self {
-            Self::Start(OtaStart::RebootToDfu) => Some(RebootKind::BleOta),
+            Self::Start(OtaStart::RebootToDfu | OtaStart::RebootToGdfu { .. }) => {
+                Some(RebootKind::BleOta)
+            }
             Self::Start(OtaStart::WifiStarted { reboot: true, .. }) => Some(RebootKind::WifiOta),
             Self::Stop(OtaStop::WifiStopped { reboot: true }) => Some(RebootKind::Normal),
             _ => None,
@@ -355,6 +357,8 @@ impl core::fmt::Display for OtaReply {
         match *self {
             Self::Start(s) => match s {
                 OtaStart::RebootToDfu => f.write_str("OK - rebooting to BLE OTA DFU"),
+                // `OK: 0x%08lx`: lower-case hex, 8 digits.
+                OtaStart::RebootToGdfu { target_id } => write!(f, "OK: 0x{target_id:08x}"),
                 OtaStart::WifiStarted {
                     addr,
                     wpa2_key,
@@ -396,6 +400,12 @@ impl core::fmt::Display for OtaReply {
 pub enum OtaStart {
     /// nRF52: reboot into BLE OTA DFU (the CLI schedules the reboot).
     RebootToDfu,
+    /// nRF52 with the GDFU bootloader: reboot into its GFSK radio DFU (the CLI schedules the
+    /// reboot). The reply names the ID the bootloader beacons (FICR `DEVICEADDR[0]`).
+    RebootToGdfu {
+        /// FICR `DEVICEADDR[0]`.
+        target_id: u32,
+    },
     /// ESP32: the WiFi OTA server is up (or will be after the reboot) at this IPv4 address.
     WifiStarted {
         /// The server address.
@@ -531,7 +541,7 @@ pub trait CliHost {
     fn boot_voltage_mv(&self) -> u16 {
         0
     }
-    /// The bootloader version string, if the board knows it.
+    /// The UF2 bootloader version token (`0.9.2-OTAFIX2.3-BP1.4`, `gdfu-...`), if the board knows it.
     fn bootloader_version(&self) -> Option<&str> {
         None
     }
