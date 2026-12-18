@@ -11,16 +11,18 @@ usage: cargo xtask <command>
             [--no-esp] [--target-kib N] [--fail-kib N]
   list [--json]
   menu
-  flash <board> <role> [--dev] [--serial <SERIAL>] [--erase-data --backup <dir> | --backup <dir>]
-  flash <board> --image <elf> [--serial <SERIAL>] [--erase-data] [--backup <dir>]
-  flash <board> --foreign <file> --image-for <board> --serial <SERIAL> --backup <dir>
-        [--replace-bootloader]
-  backup <board> [--serial <SERIAL>] <dir>
-  restore <board> [--serial <SERIAL>] <dir> [--app backup|none|<role> | --image <file>]
+  flash <board> <role> [--dev] [--serial <SERIAL>] [--port <PORT>]
+        [--erase-data --backup <dir> | --backup <dir>]
+  flash <board> --image <elf> [--serial <SERIAL>] [--port <PORT>] [--erase-data] [--backup <dir>]
+  flash <board> --foreign <file> --image-for <board> --serial <SERIAL> [--port <PORT>]
+        --backup <dir> [--replace-bootloader]
+  backup <board> [--serial <SERIAL>] [--port <PORT>] <dir>
+  restore <board> [--serial <SERIAL>] [--port <PORT>] <dir> [--app backup|none|<role> | --image <file>]
           [--data-only] [--safety-backup <dir>] [--clone-identity]
           (--app and --image are nRF52840 options; --data-only, --safety-backup and
           --clone-identity are nRF52840 and ESP32-S3 options)
-  recover <board> [--serial <SERIAL>] <dir> [--restore-full | --stock-hex] [--clone-identity]
+  recover <board> [--serial <SERIAL>] [--port <PORT>] <dir> [--restore-full | --stock-hex]
+          [--clone-identity]
           (--clone-identity is an nRF52840 and ESP32-S3 option; --stock-hex is for xiao54)
   backup-seal <dir> <file.embackup> [--passphrase-stdin]
   backup-open <file.embackup> <dir> [--passphrase-stdin]
@@ -98,7 +100,11 @@ For xiao54, --serial is the probe selector VID:PID:SERIAL (default: NRF54_PROBE)
 default probe; on xiao54 and xiao54lr
 `recover` erases the whole chip, so run `backup` first; `restore` puts the backup's full.bin
 back without an erase and takes none of the options in [].
-ESP32-S3: --serial is required, the board's MAC (AA:BB:CC:DD:EE:FF). backup reads the whole
+ESP32-S3: --serial is required, the board's MAC (AA:BB:CC:DD:EE:FF). The Heltec V3 (heltec-v3)
+has no native USB port, only a CP2102 USB-UART bridge whose name carries no MAC: it also needs
+--port /dev/serial/by-id/usb-Silicon_Labs_CP210x_..., its by-id path (no other port is opened;
+the MAC, the 8 MB flash and the chip's PSRAM are checked once it answers). --port is for the
+Heltec V3 only. backup reads the whole
 flash twice; restore takes a safety backup, writes full.bin (--data-only: bond.bin, lfs.bin)
 and reads it back; `recover` erases the whole flash and writes full.bin back. --app, --image
 and --stock-hex are not for ESP32-S3.
@@ -260,6 +266,8 @@ pub struct FlashArgs {
     pub dev: bool,
     /// Board serial (nRF52840), probe selector (nRF54L15) or MAC (ESP32-S3).
     pub serial: Option<String>,
+    /// `--port`: the by-id port of a board behind a USB-UART bridge (the Heltec V3).
+    pub port: Option<std::path::PathBuf>,
     /// Erase the bond store and `/lfs` first (ESP32-S3; needs `backup`).
     pub erase_data: bool,
     /// A verified backup of the node (ESP32-S3).
@@ -284,6 +292,8 @@ pub struct FlashForeignArgs {
     pub file: std::path::PathBuf,
     /// Board serial (nRF52840), probe selector (nRF54L15) or MAC (ESP32-S3).
     pub serial: String,
+    /// `--port` (the Heltec V3).
+    pub port: Option<std::path::PathBuf>,
     /// A current backup of the node.
     pub backup: std::path::PathBuf,
     /// Also replace the ESP32-S3 bootloader and partition table (a merged image).
@@ -302,6 +312,8 @@ pub struct FlashImageArgs {
     pub elf: std::path::PathBuf,
     /// Probe selector (nRF54L15) or MAC (ESP32-S3).
     pub serial: Option<String>,
+    /// `--port` (the Heltec V3).
+    pub port: Option<std::path::PathBuf>,
     /// Erase the bond store and `/lfs` first (ESP32-S3; needs `backup`).
     pub erase_data: bool,
     /// A verified backup of the node (ESP32-S3).
@@ -668,16 +680,18 @@ fn parse_sign(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
 
 fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
     let (mut dev, mut serial, mut positional, mut file) = (false, None, Vec::new(), None);
+    let mut port: Option<String> = None;
     let (mut erase_data, mut backup) = (false, None);
     let (mut dmg_test, mut crypto_v2, mut settings_probe) = (false, false, false);
     let mut ota_bench = false;
     let (mut foreign, mut replace_bootloader, mut built_for) = (None, false, None);
     // Flags the --foreign path refuses to see twice (the other paths keep the last value).
-    const ONCE: [&str; 5] = [
+    const ONCE: [&str; 6] = [
         "--foreign",
         "--image-for",
         "--backup",
         "--serial",
+        "--port",
         "--replace-bootloader",
     ];
     let mut twice = None;
@@ -702,6 +716,15 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
             "--backup" => backup = Some(it.next().ok_or("--backup needs a directory")?),
             "--image" => file = Some(it.next().ok_or("--image needs a file")?),
             "--serial" => serial = Some(it.next().ok_or("--serial needs a value")?),
+            "--port" => {
+                let p = it.next().ok_or("--port needs a value")?;
+                if p.is_empty() || p.starts_with('-') {
+                    return Err("--port needs a path that does not start with '-'".into());
+                }
+                if port.replace(p).is_some() {
+                    return Err("--port given twice".into());
+                }
+            }
             s if s.starts_with("--") => return Err(format!("unknown option `{s}`")),
             _ => positional.push(a),
         }
@@ -732,7 +755,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         return parse_foreign(
             board,
             foreign,
-            serial,
+            (serial, port),
             backup,
             replace_bootloader,
             built_for,
@@ -768,10 +791,12 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         }
         let board = Board::parse(board).ok_or_else(|| format!("unknown board `{board}`"))?;
         check_esp_options(board, erase_data, backup.as_deref())?;
+        let port = port_arg(board, serial.as_deref(), port)?;
         return Ok(Command::FlashImage(FlashImageArgs {
             board,
             elf: file.into(),
             serial,
+            port,
             erase_data,
             backup: backup.map(Into::into),
         }));
@@ -792,10 +817,12 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
     check_tdeck_companion("--ota-bench", ota_bench, image)?;
     check_one_bench(settings_probe, ota_bench)?;
     check_esp_options(image.board, erase_data, backup.as_deref())?;
+    let port = port_arg(image.board, serial.as_deref(), port)?;
     Ok(Command::Flash(FlashArgs {
         image,
         dev,
         serial,
+        port,
         erase_data,
         backup: backup.map(Into::into),
         dmg_test,
@@ -810,7 +837,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
 fn parse_foreign(
     board: &str,
     file: String,
-    serial: Option<String>,
+    (serial, port): (Option<String>, Option<String>),
     backup: Option<String>,
     replace_bootloader: bool,
     image_for: Option<String>,
@@ -834,13 +861,12 @@ fn parse_foreign(
     if backup.is_empty() || backup.starts_with('-') {
         return Err("--backup needs a directory name that does not start with '-'".into());
     }
+    let port = port_arg(board, Some(&serial), port)?;
     match board {
-        Board::HeltecV3 => {
-            crate::backup::esp32s3::check_supported_port(board).map_err(|e| e.to_string())?;
-        }
         Board::XiaoEsp32s3
         | Board::Rak3112
         | Board::LilygoTdeck
+        | Board::HeltecV3
         | Board::HeltecV4
         | Board::HeltecV4R8 => {
             mac_arg(&serial).map_err(|e| e.to_string())?;
@@ -868,10 +894,24 @@ fn parse_foreign(
         board,
         file: file.into(),
         serial,
+        port,
         backup: backup.into(),
         replace_bootloader,
         image_for,
     }))
+}
+
+/// The `--port` of a flash command, checked against the board: only the Heltec V3 takes it, and
+/// it needs both `--port` and `--serial` (see `esp32s3::check_port_arg`).
+fn port_arg(
+    board: Board,
+    serial: Option<&str>,
+    port: Option<String>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let port = port.map(std::path::PathBuf::from);
+    crate::backup::esp32s3::check_port_arg(board, serial, port.as_deref())
+        .map_err(|e| e.to_string())?;
+    Ok(port)
 }
 
 /// `flag` (a bench or experimental image option) only goes with an nRF52840 companion.
@@ -915,6 +955,7 @@ fn check_esp_options(board: Board, erase_data: bool, backup: Option<&str>) -> Re
     crate::backup::esp32s3::FlashOpts {
         erase_data,
         backup: backup.map(std::path::Path::new),
+        port: None,
     }
     .check_board(board)
     .map_err(|e| e.to_string())
@@ -996,6 +1037,7 @@ mod tests {
                     Command::Flash(FlashArgs {
                         image,
                         serial: None,
+                        port: None,
                         ..
                     }) => image,
                     other => panic!("{other:?}"),
@@ -1019,6 +1061,7 @@ mod tests {
                 board: Board::Xiao54,
                 elf: "a.elf".into(),
                 serial: Some("2886:0066:0123ABCD".into()),
+                port: None,
                 erase_data: false,
                 backup: None,
             }))
@@ -1496,21 +1539,110 @@ mod tests {
         assert!(f.replace_bootloader);
     }
 
-    /// The Heltec V3's CP2102 port is not supported yet: `flash --foreign` for it is refused at
-    /// the command line, whatever the serial says.
+    const V3_PORT: &str =
+        "/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0";
+
+    /// The Heltec V3 is flashed with `--serial` and `--port`; every flash form takes the port.
     #[test]
-    fn foreign_flash_of_the_heltec_v3_is_refused() {
-        for b in ["hv3", "heltec-v3"] {
-            for serial in ["AA:BB:CC:DD:EE:FF", "0123456789ABCDEF"] {
-                let e = p(&format!(
-                    "flash {b} --foreign f.bin --image-for {b} --serial {serial} --backup /d"
-                ))
-                .unwrap_err();
-                assert!(
-                    e.contains("the V3's CP2102 port is not supported yet"),
-                    "{b} {serial}: {e}"
+    fn the_heltec_v3_takes_serial_and_port() {
+        let port = Some(std::path::PathBuf::from(V3_PORT));
+        let m = "AA:BB:CC:DD:EE:FF";
+        match p(&format!("flash hv3 repeater --serial {m} --port {V3_PORT}")).unwrap() {
+            Command::Flash(a) => {
+                assert_eq!(
+                    (a.image.board, a.port.clone()),
+                    (Board::HeltecV3, port.clone())
                 );
+                assert_eq!(a.serial.as_deref(), Some(m));
             }
+            other => panic!("{other:?}"),
+        }
+        match p(&format!(
+            "flash heltec-v3 --image a.elf --port {V3_PORT} --serial {m}"
+        ))
+        .unwrap()
+        {
+            Command::FlashImage(a) => assert_eq!(a.port, port),
+            other => panic!("{other:?}"),
+        }
+        let f = format!(
+            "flash hv3 --foreign f.bin --image-for hv3 --serial {m} --port {V3_PORT} --backup /d"
+        );
+        match p(&f).unwrap() {
+            Command::FlashForeign(a) => assert_eq!(a.port, port),
+            other => panic!("{other:?}"),
+        }
+        // A foreign image still needs a MAC for --serial.
+        let e = p(&format!(
+            "flash hv3 --foreign f.bin --image-for hv3 --serial 0123456789ABCDEF --port {V3_PORT} \
+             --backup /d"
+        ))
+        .unwrap_err();
+        assert!(e.contains("not a MAC address"), "{e}");
+    }
+
+    /// Without `--port` or `--serial` the V3 is refused at the command line (no board is picked
+    /// from a list for it); `--port` is refused on every other board, and given twice or empty.
+    #[test]
+    fn port_refusals_at_the_command_line() {
+        let m = "AA:BB:CC:DD:EE:FF";
+        for line in [
+            format!("flash hv3 repeater --serial {m}"),
+            format!("flash hv3 repeater --port {V3_PORT}"),
+            "flash hv3 repeater".to_owned(),
+            format!("flash hv3 --image a.elf --serial {m}"),
+            format!("flash hv3 --foreign f.bin --image-for hv3 --serial {m} --backup /d"),
+            format!("backup hv3 --serial {m} d"),
+            format!("restore hv3 --port {V3_PORT} d"),
+            "recover hv3 d".to_owned(),
+        ] {
+            let e = p(&line).unwrap_err();
+            assert!(
+                e.contains("needs both --serial <MAC> and --port"),
+                "{line}: {e}"
+            );
+        }
+        for b in [
+            "xiaos3", "rak3112", "tdeck", "hv4", "hv4r8", "xiao", "t1", "rak4631", "xiao54",
+            "xiao54lr",
+        ] {
+            for line in [
+                format!("flash {b} companion --serial {m} --port {V3_PORT}"),
+                format!("flash {b} --image a.elf --serial {m} --port {V3_PORT}"),
+                format!(
+                    "flash {b} --foreign f.bin --image-for {b} --serial {m} --port {V3_PORT} \
+                     --backup /d"
+                ),
+                format!("backup {b} --serial {m} --port {V3_PORT} d"),
+                format!("restore {b} --port {V3_PORT} d"),
+                format!("recover {b} --port {V3_PORT} d"),
+            ] {
+                let e = p(&line).unwrap_err();
+                assert!(e.contains("--port is only for heltec-v3"), "{line}: {e}");
+            }
+        }
+        for line in [
+            format!("flash hv3 repeater --serial {m} --port {V3_PORT} --port {V3_PORT}"),
+            format!("backup hv3 --serial {m} --port {V3_PORT} --port {V3_PORT} d"),
+        ] {
+            assert!(
+                p(&line).unwrap_err().contains("--port given twice"),
+                "{line}"
+            );
+        }
+        let e = p(&format!(
+            "flash hv3 --foreign f.bin --image-for hv3 --serial {m} --port {V3_PORT} --port x \
+             --backup /d"
+        ))
+        .unwrap_err();
+        assert!(e.contains("--port given twice"), "{e}");
+        for line in [
+            format!("flash hv3 repeater --serial {m} --port"),
+            format!("flash hv3 repeater --serial {m} --port -x"),
+            format!("backup hv3 --serial {m} d --port"),
+            format!("backup hv3 --serial {m} --port -x d"),
+        ] {
+            assert!(p(&line).unwrap_err().contains("--port needs"), "{line}");
         }
     }
 

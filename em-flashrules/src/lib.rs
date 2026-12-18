@@ -32,12 +32,17 @@ mod bytes;
 mod elf;
 mod esp;
 mod ihex;
+mod psram;
 mod sha256;
 mod uf2;
 
 pub use esp::{
     AppBoard, BoardGate, ESP_APP_HEAD_LEN, EspReleaseLayout, TableKind, esp_app_board,
     esp_board_gate, esp_release_layout, esp_table_kind,
+};
+pub use psram::{
+    ESP32S3_EFUSE_BLOCK1_WORD4, ESP32S3_EFUSE_BLOCK1_WORD5, EmbeddedPsram, PsramCheck,
+    esp_psram_check, expected_psram, psram_board,
 };
 
 use alloc::format;

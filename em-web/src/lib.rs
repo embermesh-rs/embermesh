@@ -1062,6 +1062,15 @@ mod tests {
             if b.marker_prefix.is_some() && b.name.starts_with("heltec") {
                 assert!(u.embedded_psram.is_some(), "{}", b.name);
             }
+            // The PSRAM declared here is the one the flash rules check the chip's eFuse against.
+            use em_flashrules::EmbeddedPsram as P;
+            let rules = em_flashrules::expected_psram(b).map(|p| match p {
+                P::Absent => 0,
+                P::Quad2M => 2 << 20,
+                P::Octal8M => 8 << 20,
+                other => panic!("{}: {other:?}", b.name),
+            });
+            assert_eq!(u.embedded_psram, rules, "{}", b.name);
         }
         let v3 = board_usb("heltec-v3");
         assert_eq!(

@@ -1,8 +1,11 @@
 //! The ESP32-S3 backend of `cargo xtask backup | restore | recover`, over `espflash` on the
-//! board's USB-Serial-JTAG port.
+//! board's USB-Serial-JTAG port, or on the Heltec V3 its CP2102 USB-UART bridge.
 //!
-//! The board is found by its MAC address only (`--serial`, the by-id port), and every job starts
-//! by checking what `board-info` reports: an ESP32-S3, that MAC, and the layout's flash size.
+//! The board is found by its MAC address only (`--serial`, the by-id port); the Heltec V3, whose
+//! bridge's port name carries no MAC, also needs `--port`, its by-id path. Every job starts by
+//! checking what `board-info` reports: an ESP32-S3, that MAC, and the layout's flash size, and
+//! on the Heltec boards the embedded PSRAM of the chip's eFuse
+//! (`em_flashrules::esp_psram_check`).
 //!
 //! - **backup:** read the whole flash twice into a private scratch directory; the two reads must
 //!   agree. `full.bin` is that read, `bond.bin` and `lfs.bin` are cut from it. Then `board.txt`
@@ -26,7 +29,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-pub use espflash::{ChipInfo, EspTool, Espflash, mac_arg, mac_colon, mac_hex, port_for};
+pub use espflash::{ChipInfo, EspTool, Espflash, mac_arg, mac_colon, mac_hex, port_for, uart_port};
 
 use super::args::{BackupCommand, RecoverImage};
 use super::hash::sha256_hex;
@@ -54,38 +57,83 @@ fn backup_names() -> Vec<&'static str> {
 /// of a chip that is not the one asked for.
 const LEFT: &str = "the board was left in its ROM loader; press its reset button";
 
-/// Checks what the board says it is: an ESP32-S3, with this MAC and the layout's flash size.
+/// Checks what the board says it is: an ESP32-S3, with this MAC and the layout's flash size,
+/// and on the boards that are checked against it, the PSRAM of the board (a PSRAM that could
+/// not be read only warns).
 ///
 /// # Errors
 ///
-/// The board does not answer, or it is not the board asked for. Nothing has been written then,
-/// and the board is left as it is (no reset).
+/// The board does not answer, or it is not the board asked for. Nothing has been written then.
+/// A board behind a USB-UART bridge is reset into its firmware (the reset writes nothing to the
+/// chip); one on its USB-Serial-JTAG port is left in its ROM loader.
 pub fn check_target(tool: &dyn EspTool, l: &Layout, mac: &[u8; 6]) -> Result<ChipInfo> {
-    check_supported_port(l.board)?;
     let (_, size) = window(l, "full.bin")?;
     let info = tool.board_info()?;
+    match target_refusal(l, size, mac, &info) {
+        None => Ok(info),
+        Some(why) => Err(match tool.reset_refused() {
+            Ok(true) => Error::from(format!("{why}; the board was reset")),
+            Ok(false) => Error::from(format!("{why}; {LEFT}")),
+            Err(e) => Error::from(format!(
+                "{why}; also, the reset failed ({e}): press the reset button"
+            )),
+        }),
+    }
+}
+
+/// Why `info` is not the board `l` with this MAC and `size` bytes of flash, if it is not. Prints
+/// the warning of a PSRAM that was not read.
+fn target_refusal(l: &Layout, size: u32, mac: &[u8; 6], info: &ChipInfo) -> Option<String> {
+    use em_flashrules::PsramCheck;
     if info.chip != ESP32S3 {
-        return Err(Error::from(format!(
-            "the board is an {}, not an {ESP32S3}; {LEFT}",
-            info.chip
-        )));
+        return Some(format!("the board is an {}, not an {ESP32S3}", info.chip));
     }
     if info.mac != *mac {
-        return Err(Error::from(format!(
-            "the board reports MAC {}, not {}; {LEFT}",
+        return Some(format!(
+            "the board reports MAC {}, not {}",
             mac_colon(&info.mac),
             mac_colon(mac)
-        )));
+        ));
     }
     if info.flash_size != size {
-        return Err(Error::from(format!(
-            "the board has {} KiB of flash, a {} has {} KiB: is this the right board? {LEFT}",
+        return Some(format!(
+            "the board has {} KiB of flash, a {} has {} KiB: is this the right board?",
             info.flash_size / 1024,
             l.board,
             size / 1024
-        )));
+        ));
     }
-    Ok(info)
+    let spec = em_flashrules::board(l.board.name())?;
+    match em_flashrules::esp_psram_check(spec, info.psram) {
+        PsramCheck::NotChecked | PsramCheck::Match => None,
+        PsramCheck::Unread { expected } => {
+            eprintln!(
+                "warning: the chip's embedded PSRAM is unknown, so it was not checked against \
+                 {}'s ({}); the image's own boot check still stops it on the wrong chip",
+                l.board,
+                expected.label()
+            );
+            None
+        }
+        PsramCheck::Contradiction {
+            expected,
+            found,
+            looks_like,
+        } => {
+            let like = looks_like.map_or_else(
+                || "none of the Heltec boards".to_owned(),
+                |b| format!("a {b}"),
+            );
+            Some(format!(
+                "the chip reports {} in its eFuse, but a {} has {}: this looks like {like}, not \
+                 a {}. Nothing was written",
+                found.label(),
+                l.board,
+                expected.label(),
+                l.board
+            ))
+        }
+    }
 }
 
 /// Reads `len` bytes at `addr` through a new file in `dir`, which is removed again.
@@ -644,21 +692,26 @@ pub struct FlashOpts<'a> {
     pub erase_data: bool,
     /// A verified full backup of this node.
     pub backup: Option<&'a Path>,
+    /// `--port`: the by-id port of a board behind a USB-UART bridge ([`needs_port`]).
+    pub port: Option<&'a Path>,
 }
 
 impl FlashOpts<'_> {
-    /// Whether any option was given.
+    /// Whether `--erase-data` or `--backup` was given.
     pub fn any(&self) -> bool {
         self.erase_data || self.backup.is_some()
     }
 
     /// The one place that says where these options belong: they are for the ESP32-S3 boards,
-    /// and `--erase-data` needs `--backup`.
+    /// `--erase-data` needs `--backup`, and `--port` is only for a bridge board.
     ///
     /// # Errors
     ///
-    /// An option is given for another chip, or `--erase-data` has no backup.
+    /// An option is given for another chip or board, or `--erase-data` has no backup.
     pub fn check_board(&self, board: Board) -> Result<()> {
+        if self.port.is_some() && !needs_port(board) {
+            check_port_arg(board, None, self.port)?;
+        }
         if self.any() && super::layout::layout(board).chip != ESP32S3 {
             return Err(Error::from(format!(
                 "--erase-data and --backup are for the ESP32-S3 boards, not {board}"
@@ -849,20 +902,67 @@ fn shares_table(board: Board) -> bool {
     )
 }
 
-/// The refusal for a board whose USB port xtask cannot drive yet: the Heltec V3 has no native USB,
-/// only a CP2102 UART bridge, and xtask finds an ESP32-S3 by the MAC in the by-id name of the
-/// chip's own USB-Serial-JTAG port.
+/// Whether `board` is reached through a USB-UART bridge (the Heltec V3's CP2102), and so needs
+/// `--port` besides `--serial`: the bridge's by-id name carries no MAC. Every other ESP32-S3
+/// board is found by the MAC in the by-id name of its own USB-Serial-JTAG port.
+pub fn needs_port(board: Board) -> bool {
+    board == Board::HeltecV3
+}
+
+/// The `--serial` and `--port` words that name the node `mac` of `board` in a command the user
+/// is told to run.
+fn node_args(board: Board, mac: &[u8; 6]) -> String {
+    if needs_port(board) {
+        format!(
+            "--serial {} --port /dev/serial/by-id/{}x_...",
+            mac_colon(mac),
+            espflash::CP210X_PREFIX
+        )
+    } else {
+        format!("--serial {}", mac_colon(mac))
+    }
+}
+
+/// Checks `--serial` and `--port` against the board, before anything is looked for: `--port` is
+/// only for a board behind a USB-UART bridge ([`needs_port`]), and such a board needs both.
+/// The port itself is checked by [`uart_port`] when the command runs.
 ///
 /// # Errors
 ///
-/// `board` is the Heltec WiFi LoRa 32 V3. Nothing is touched.
-pub fn check_supported_port(board: Board) -> Result<()> {
-    if board == Board::HeltecV3 {
+/// `--port` for another board, or a bridge board without `--serial` or `--port`.
+pub fn check_port_arg(board: Board, serial: Option<&str>, port: Option<&Path>) -> Result<()> {
+    if needs_port(board) {
+        if serial.is_none() || port.is_none() {
+            return Err(Error::from(format!(
+                "{board} needs both --serial <MAC> and --port /dev/serial/by-id/{}x_...: its USB \
+                 port is a CP2102 USB-UART bridge, whose name does not carry the MAC (it is \
+                 checked once the chip answers). Nothing was touched",
+                espflash::CP210X_PREFIX
+            )));
+        }
+    } else if port.is_some() {
         return Err(Error::from(format!(
-            "the V3's CP2102 port is not supported yet: xtask does not flash, back up, restore              or recover {board}. Nothing was touched"
+            "--port is only for heltec-v3 (a CP2102 USB-UART bridge); {board} is found by \
+             --serial alone. Nothing was touched"
         )));
     }
     Ok(())
+}
+
+/// The tool for the node `mac` of the board with layout `l`: on the board's USB-Serial-JTAG port
+/// found by the MAC, or on the checked bridge port `port` ([`needs_port`]).
+///
+/// # Errors
+///
+/// See [`check_port_arg`], [`port_for`] and [`uart_port`]; or the tool cannot be set up.
+fn open_tool(l: &'static Layout, mac: &[u8; 6], port: Option<&Path>) -> Result<Espflash> {
+    match port {
+        Some(p) if needs_port(l.board) => Espflash::over_uart(uart_port(p)?, l),
+        None if !needs_port(l.board) => Espflash::new(port_for(mac)?, l),
+        _ => Err(check_port_arg(l.board, Some(&mac_colon(mac)), port)
+            .err()
+            .unwrap_or_else(|| Error::from("--port does not fit this board"))),
+    }
 }
 
 /// One row of a binary ESP-IDF partition table: type, subtype, offset, size.
@@ -1188,7 +1288,7 @@ pub fn flash_with(
                     "the node {} runs an EmberMesh image that is not marked as {what}: flashing \
                      an image for {} onto {other} would drive its pins wrongly. Nothing was \
                      touched. If this is a {}, back it up with \
-                     `cargo xtask backup {} --serial {} <dir>`, then flash again with --backup <dir>",
+                     `cargo xtask backup {} {} <dir>`, then flash again with --backup <dir>",
                     mac_colon(mac),
                     l.board,
                     if l.board == Board::LilygoTdeck {
@@ -1197,7 +1297,7 @@ pub fn flash_with(
                         l.board.to_string()
                     },
                     l.board,
-                    mac_colon(mac)
+                    node_args(l.board, mac)
                 )));
             }
             let TableVerdict::Foreign(why) = verdict else {
@@ -1205,11 +1305,11 @@ pub fn flash_with(
             };
             return Err(Error::from(format!(
                 "the node {} runs a foreign image ({why}): flashing would put another layout over \
-                 its data. Nothing was touched. Back it up with `cargo xtask backup {} --serial \
-                 {} <dir>`, then flash again with --backup <dir>",
+                 its data. Nothing was touched. Back it up with `cargo xtask backup {} {} \
+                 <dir>`, then flash again with --backup <dir>",
                 mac_colon(mac),
                 l.board,
-                mac_colon(mac)
+                node_args(l.board, mac)
             )));
         };
         if let TableVerdict::Foreign(why) = &verdict {
@@ -1240,10 +1340,10 @@ pub fn flash_with(
             let dir = opts.backup.map_or_else(String::new, |d| d.display().to_string());
             Error::from(format!(
                 "{e}. The bond store and /lfs were erased first: their data is in the backup {dir}. \
-                 Put it back with `cargo xtask restore {} --serial {} {dir} --data-only` once \
+                 Put it back with `cargo xtask restore {} {} {dir} --data-only` once \
                  the node runs an image of this layout, or `recover` for the whole flash",
                 l.board,
-                mac_colon(mac)
+                node_args(l.board, mac)
             ))
         } else {
             e
@@ -1252,6 +1352,8 @@ pub fn flash_with(
     })?;
     // Only an image that is on the node gets here; a failed flash left otadata as it was. The
     // flash left the chip in its ROM loader, so no slot has run since: blank otadata, then reset.
+    // On the USB-Serial-JTAG port the reset clears FORCE_DOWNLOAD_BOOT first (`esptool
+    // write-mem`); behind a USB-UART bridge it is the EN-line reset alone, which clears it.
     if let Some((addr, len)) = otadata {
         blank_otadata(tool, addr, len).map_err(|e| {
             reset_after(
@@ -1282,8 +1384,8 @@ pub fn flash_with(
 ///
 /// # Errors
 ///
-/// See [`flash_with`]; also a missing or bad `--serial`, a missing ELF or CSV, no port for the
-/// MAC, or no usable `espflash`.
+/// See [`flash_with`]; also a missing or bad `--serial` (or, on the Heltec V3, `--port`), a
+/// missing ELF or CSV, no port for the MAC, or no usable `espflash`.
 pub fn flash(
     root: &Path,
     board: Board,
@@ -1291,11 +1393,11 @@ pub fn flash(
     serial: Option<&str>,
     opts: &FlashOpts<'_>,
 ) -> Result<()> {
-    check_supported_port(board)?;
     let l = super::layout::layout(board);
     if l.chip != ESP32S3 {
         return Err(Error::from(format!("{board} is not an ESP32-S3 board")));
     }
+    check_port_arg(board, serial, opts.port)?;
     let mac = serial_mac(serial)?;
     if !elf.is_file() {
         return Err(Error::from(format!("{} is not a file", elf.display())));
@@ -1305,7 +1407,7 @@ pub fn flash(
     let elf = &fs::canonicalize(elf).map_err(|e| Error::from(format!("{}: {e}", elf.display())))?;
     let csv = crate::image::partition_csv(&root.join("fw-esp"), board)?;
     let csv = fs::canonicalize(&csv).map_err(|e| Error::from(format!("{}: {e}", csv.display())))?;
-    let tool = Espflash::new(port_for(&mac)?, l)?;
+    let tool = open_tool(l, &mac, opts.port)?;
     tool.check_version()?;
     install_signal_cleanup()?;
     flash_with(&tool, l, &mac, elf, &csv, opts)
@@ -1479,9 +1581,9 @@ pub fn flash_foreign_with(
             tool,
             Error::from(format!(
                 "flash --foreign stopped part-way: {e}. The node may not start. Put EmberMesh \
-                 back with `cargo xtask restore {} --serial {} {}`",
+                 back with `cargo xtask restore {} {} {}`",
                 l.board,
-                mac_colon(mac),
+                node_args(l.board, mac),
                 run.backup.display()
             )),
         )
@@ -1496,24 +1598,27 @@ pub fn flash_foreign_with(
     Ok(())
 }
 
-/// Flashes a foreign image to the ESP32-S3 `board` at the MAC `serial`, over `espflash`.
+/// Flashes a foreign image to the ESP32-S3 `board` at the MAC `serial` (and, on the Heltec V3,
+/// the bridge port `port`), over `espflash`.
 ///
 /// # Errors
 ///
-/// See [`flash_foreign_with`]; also a bad MAC, no port for it, or no usable `espflash`.
+/// See [`flash_foreign_with`]; also a bad MAC or `--port`, no port for it, or no usable
+/// `espflash`.
 pub fn flash_foreign(
     board: Board,
     serial: &str,
+    port: Option<&Path>,
     run: &ForeignRun<'_>,
     announce: &mut dyn FnMut(&em_flashrules::Verdict) -> Result<()>,
 ) -> Result<()> {
-    check_supported_port(board)?;
     let l = super::layout::layout(board);
     if l.chip != ESP32S3 {
         return Err(Error::from(format!("{board} is not an ESP32-S3 board")));
     }
+    check_port_arg(board, Some(serial), port)?;
     let mac = mac_arg(serial)?;
-    let tool = Espflash::new(port_for(&mac)?, l)?;
+    let tool = open_tool(l, &mac, port)?;
     tool.check_version()?;
     install_signal_cleanup()?;
     flash_foreign_with(&tool, l, &mac, run, announce)
@@ -1577,18 +1682,14 @@ fn serial_mac(serial: Option<&str>) -> Result<[u8; 6]> {
 ///
 /// # Errors
 ///
-/// See [`backup`], [`restore`] and [`recover`]; also a missing or bad `--serial`, an option for
-/// another chip, no port for the MAC, or no usable `espflash`.
+/// See [`backup`], [`restore`] and [`recover`]; also a missing or bad `--serial` (or, on the
+/// Heltec V3, `--port`), an option for another chip, no port for the MAC, or no usable
+/// `espflash`.
 pub fn run(_root: &Path, l: &'static Layout, cmd: &BackupCommand) -> Result<()> {
-    check_supported_port(l.board)?;
+    check_port_arg(l.board, cmd.serial(), cmd.port())?;
     check_opts(l, cmd)?;
-    let serial = match cmd {
-        BackupCommand::Backup { serial, .. }
-        | BackupCommand::Restore { serial, .. }
-        | BackupCommand::Recover { serial, .. } => serial.as_deref(),
-    };
-    let mac = serial_mac(serial)?;
-    let tool = Espflash::new(port_for(&mac)?, l)?;
+    let mac = serial_mac(cmd.serial())?;
+    let tool = open_tool(l, &mac, cmd.port())?;
     tool.check_version()?;
     install_signal_cleanup()?;
     let allow_no_git = allow_no_git_from_env();
@@ -2604,6 +2705,7 @@ mod tests {
         f.run(&FlashOpts {
             erase_data: true,
             backup: Some(&mine),
+            port: None,
         })
         .unwrap();
         let calls = f.rig.sim.calls();
@@ -2736,6 +2838,7 @@ mod tests {
         let e = err(f.run(&FlashOpts {
             erase_data: false,
             backup: Some(&theirs),
+            port: None,
         }));
         assert!(e.contains("not a backup of"), "{e}");
         f.rig.no_writes();
@@ -2743,6 +2846,7 @@ mod tests {
         let e = err(f.run(&FlashOpts {
             erase_data: false,
             backup: Some(&f.rig.root),
+            port: None,
         }));
         assert!(e.contains("--backup"), "{e}");
         f.rig.no_writes();
@@ -2751,6 +2855,7 @@ mod tests {
         f.run(&FlashOpts {
             erase_data: false,
             backup: Some(&mine),
+            port: None,
         })
         .unwrap();
         assert_eq!(f.rig.sim.calls().last(), Some(&Call::Reset));
@@ -2762,6 +2867,7 @@ mod tests {
         let e = err(f.run(&FlashOpts {
             erase_data: true,
             backup: None,
+            port: None,
         }));
         assert!(e.contains("needs --backup"), "{e}");
         assert!(
@@ -2773,6 +2879,7 @@ mod tests {
         f.run(&FlashOpts {
             erase_data: true,
             backup: Some(&mine),
+            port: None,
         })
         .unwrap();
         let mut after = f.rig.flash();
@@ -3031,6 +3138,7 @@ mod tests {
         let e = err(f.run(&FlashOpts {
             erase_data: false,
             backup: Some(&theirs),
+            port: None,
         }));
         assert!(e.contains("not a backup of"), "{e}");
         f.rig.no_writes();
@@ -3038,6 +3146,7 @@ mod tests {
         f.run(&FlashOpts {
             erase_data: false,
             backup: Some(&mine),
+            port: None,
         })
         .unwrap();
         assert_eq!(f.rig.sim.calls().last(), Some(&Call::Reset));
@@ -3287,36 +3396,80 @@ mod tests {
         assert!(err(check_elf(Board::Rak3112, &elf)).contains("not an image for rak3112"));
     }
 
-    /// The Heltec V3 has only a CP2102 UART bridge, which xtask cannot drive yet: every
-    /// flash, backup, restore and recover of it is refused up front, before a port is looked for
-    /// or the board is contacted.
+    /// A `--port` that cannot exist on any machine: the tests never reach a real port.
+    const NO_PORT: &str = "/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_\
+                           Controller_EMBERMESH_TEST_NONEXISTENT-if00-port0";
+
+    /// The Heltec V3 needs `--serial` and `--port`; `--port` is refused for every other board.
+    /// Both refusals come before any port is looked for.
     #[test]
-    fn the_heltec_v3_is_refused_before_anything_is_touched() {
-        const WHY: &str = "the V3's CP2102 port is not supported yet";
-        let e = err(check_supported_port(Board::HeltecV3));
-        assert!(e.contains(WHY) && e.contains("Nothing was touched"), "{e}");
-        for b in Board::ALL.into_iter().filter(|b| *b != Board::HeltecV3) {
-            check_supported_port(b).unwrap();
+    fn the_heltec_v3_needs_serial_and_port_and_no_other_board_takes_a_port() {
+        let port = Some(Path::new(NO_PORT));
+        let mac = Some("aa:bb:cc:dd:ee:ff");
+        check_port_arg(Board::HeltecV3, mac, port).unwrap();
+        for (serial, port) in [(mac, None), (None, port), (None, None)] {
+            let e = err(check_port_arg(Board::HeltecV3, serial, port));
+            assert!(
+                e.contains("needs both --serial <MAC> and --port")
+                    && e.contains("usb-Silicon_Labs_CP210")
+                    && e.contains("Nothing was touched"),
+                "{e}"
+            );
         }
-        // Flashing a built image.
+        for b in Board::ALL.into_iter().filter(|b| *b != Board::HeltecV3) {
+            assert!(!needs_port(b), "{b}");
+            check_port_arg(b, mac, None).unwrap();
+            check_port_arg(b, None, None).unwrap();
+            let e = err(check_port_arg(b, mac, port));
+            assert!(e.contains("--port is only for heltec-v3"), "{b}: {e}");
+            let opts = FlashOpts {
+                port,
+                ..FlashOpts::default()
+            };
+            assert!(
+                err(opts.check_board(b)).contains("--port is only for heltec-v3"),
+                "{b}"
+            );
+        }
+        assert!(needs_port(Board::HeltecV3));
+        // A command the user is told to run names the port for the V3 only.
+        assert!(node_args(Board::HeltecV3, &MAC).contains("--port /dev/serial/by-id/"));
+        assert!(!node_args(Board::HeltecV4, &MAC).contains("--port"));
+    }
+
+    /// Every entry point refuses a V3 without `--port` (and a native board with one) before a
+    /// port is looked for or the board is contacted.
+    #[test]
+    fn every_entry_point_checks_the_port_first() {
         let root = Path::new("/");
+        const WHY: &str = "needs both --serial <MAC> and --port";
+        let elf = Path::new("heltec_v3_repeater.elf");
         let e = err(flash(
             root,
             Board::HeltecV3,
-            Path::new("heltec_v3_repeater.elf"),
+            elf,
             Some("aa:bb:cc:dd:ee:ff"),
             &FlashOpts::default(),
         ));
         assert!(e.contains(WHY), "{e}");
-        // The same with no serial: the refusal comes first, not "--serial is required".
+        // With no serial either: the port refusal names both.
         let e = err(flash(
             root,
             Board::HeltecV3,
-            Path::new("a.elf"),
+            elf,
             None,
             &FlashOpts::default(),
         ));
         assert!(e.contains(WHY), "{e}");
+        // A native board with a port.
+        let with_port = FlashOpts {
+            port: Some(Path::new(NO_PORT)),
+            ..FlashOpts::default()
+        };
+        for b in [Board::HeltecV4, Board::HeltecV4R8, Board::XiaoEsp32s3] {
+            let e = err(flash(root, b, elf, Some("aa:bb:cc:dd:ee:ff"), &with_port));
+            assert!(e.contains("--port is only for heltec-v3"), "{b}: {e}");
+        }
         // A foreign image.
         let foreign = ForeignRun {
             spec: em_flashrules::board("heltec-v3").unwrap(),
@@ -3327,26 +3480,178 @@ mod tests {
         let e = err(flash_foreign(
             Board::HeltecV3,
             "aa:bb:cc:dd:ee:ff",
+            None,
             &foreign,
             &mut |_| Ok(()),
         ));
         assert!(e.contains(WHY), "{e}");
-        // Backup, restore and recover, with a MAC for which no port exists: the refusal comes
-        // before the port is looked for.
+        let e = err(flash_foreign(
+            Board::HeltecV4,
+            "aa:bb:cc:dd:ee:ff",
+            Some(Path::new(NO_PORT)),
+            &ForeignRun {
+                spec: em_flashrules::board("heltec-v4").unwrap(),
+                ..foreign
+            },
+            &mut |_| Ok(()),
+        ));
+        assert!(e.contains("--port is only for heltec-v3"), "{e}");
+        // Backup, restore and recover: the parse refuses a V3 without --port...
         for sub in ["backup", "restore", "recover"] {
             let words = "hv3 /nonexistent-backup-dir --serial 02:00:00:00:00:01";
-            let c = args::parse(sub, words.split_whitespace().map(String::from)).unwrap();
-            let e = err(run(root, &HELTEC_V3, &c));
+            let e = args::parse(sub, words.split_whitespace().map(String::from)).unwrap_err();
             assert!(e.contains(WHY), "{sub}: {e}");
+            let words =
+                format!("hv4 /nonexistent-backup-dir --serial 02:00:00:00:00:01 --port {NO_PORT}");
+            let e = args::parse(sub, words.split_whitespace().map(String::from)).unwrap_err();
+            assert!(e.contains("--port is only for heltec-v3"), "{sub}: {e}");
+            // ... and with one, the run stops at the port, which does not exist.
+            let words =
+                format!("hv3 /nonexistent-backup-dir --serial 02:00:00:00:00:01 --port {NO_PORT}");
+            let c = args::parse(sub, words.split_whitespace().map(String::from)).unwrap();
+            assert_eq!(c.port(), Some(Path::new(NO_PORT)));
+            let e = err(run(root, &HELTEC_V3, &c));
+            assert!(e.contains("is the board plugged in?"), "{sub}: {e}");
         }
-        // Whatever the tool is, `check_target` refuses first and makes no call.
-        let rig = Rig::new("hv3", &HELTEC_V3, MAC);
-        let e = err(check_target(&rig.sim, rig.l, &rig.mac));
-        assert!(e.contains(WHY), "{e}");
-        assert!(rig.sim.calls().is_empty());
+    }
+
+    /// A V3 rig: the XIAO's table behind a UART bridge, the chip an ESP32-S3FN8 (no PSRAM).
+    fn v3_rig(tag: &str) -> Rig {
+        let rig = Rig::new(tag, &HELTEC_V3, MAC);
+        {
+            let mut s = rig.sim.state();
+            s.uart = true;
+            s.info.psram = Some(em_flashrules::EmbeddedPsram::Absent);
+        }
+        rig
+    }
+
+    /// Over a UART bridge a refused board is reset (that reset writes nothing to the chip) and
+    /// nothing is read or written; on the chip's own USB-Serial-JTAG port it is left in its ROM
+    /// loader, as before.
+    #[test]
+    fn a_refused_v3_is_reset_and_nothing_is_read() {
+        use em_flashrules::EmbeddedPsram as P;
+        type Tamper = fn(&mut super::sim::State);
+        let cases: [(&str, Tamper, &str); 6] = [
+            ("chip", |s| s.info.chip = "ESP32".into(), "not an ESP32-S3"),
+            ("mac", |s| s.info.mac[0] ^= 1, "reports MAC"),
+            ("size", |s| s.info.flash_size = 0x100_0000, "16384 KiB"),
+            (
+                "octal",
+                |s| s.info.psram = Some(P::Octal8M),
+                "looks like a heltec-v4r8",
+            ),
+            (
+                "quad",
+                |s| s.info.psram = Some(P::Quad2M),
+                "looks like a heltec-v4",
+            ),
+            (
+                "odd",
+                |s| s.info.psram = Some(P::Octal16M),
+                "none of the Heltec boards",
+            ),
+        ];
+        for (tag, tamper, want) in cases {
+            let rig = v3_rig(&format!("v3r-{tag}"));
+            tamper(&mut rig.sim.state());
+            let e = err(rig.backup("b"));
+            assert!(
+                e.contains(want) && e.contains("the board was reset"),
+                "{tag}: {e}"
+            );
+            assert_eq!(rig.sim.calls(), [Call::BoardInfo, Call::Reset], "{tag}");
+            assert!(!rig.dir("b").exists());
+        }
+        // A failing reset is reported with the refusal.
+        let rig = v3_rig("v3r-rf");
+        {
+            let mut s = rig.sim.state();
+            s.info.psram = Some(P::Quad2M);
+            s.reset_fails = true;
+        }
         let e = err(rig.backup("b"));
-        assert!(e.contains(WHY), "{e}");
-        assert!(rig.sim.calls().is_empty());
+        assert!(
+            e.contains("looks like a heltec-v4") && e.contains("the reset failed"),
+            "{e}"
+        );
+        // The same refusal on the USB-Serial-JTAG port (the V4) leaves the board alone.
+        let rig = Rig::new("v4r-oct", &HELTEC_V4, MAC);
+        rig.sim.state().info.psram = Some(P::Octal8M);
+        let e = err(rig.backup("b"));
+        assert!(
+            e.contains("looks like a heltec-v4r8") && e.contains("left in its ROM loader"),
+            "{e}"
+        );
+        assert_eq!(rig.sim.calls(), [Call::BoardInfo]);
+    }
+
+    /// The V3 backs up, restores and flashes like the other boards once the chip is its own.
+    #[test]
+    fn the_v3_works_behind_its_bridge() {
+        let rig = v3_rig("v3ok");
+        let dir = rig.backup("b").unwrap();
+        verify_manifest(&dir, &HELTEC_V3).unwrap();
+        rig.restore(&dir, true, false, "20261218T000000Z").unwrap();
+        assert_eq!(rig.sim.calls().last(), Some(&Call::Reset));
+        // A PSRAM that was not read only warns.
+        let rig = v3_rig("v3unread");
+        rig.sim.state().info.psram = None;
+        rig.backup("b").unwrap();
+        // Flashing a V3 image over the V3's own marked image.
+        let f = FlashRig {
+            elf: Rig::elf_in(&rig, "heltec_v3_repeater.elf"),
+            csv: {
+                let c = rig.dir("t.csv");
+                fs::write(&c, OTA_CSV).unwrap();
+                c
+            },
+            rig,
+        };
+        {
+            let mut s = f.rig.sim.state();
+            let n = APP_HEAD_LEN as usize;
+            s.flash[OTA0..OTA0 + n].copy_from_slice(&app_head("embermesh-hv3-repeater"));
+            s.flash[0xD000..0xF000].fill(0xFF);
+        }
+        f.run(&FlashOpts::default()).unwrap();
+        let calls = f.rig.sim.calls();
+        assert!(calls.contains(&Call::FlashElf), "{calls:?}");
+        assert_eq!(calls.last(), Some(&Call::Reset));
+    }
+
+    /// The PSRAM check of the V4 and V4-R8 on their USB-Serial-JTAG port: each refuses the
+    /// other's chip, accepts its own, and only warns when the eFuse was not read.
+    #[test]
+    fn the_v4_and_v4r8_check_the_chips_psram() {
+        use em_flashrules::EmbeddedPsram as P;
+        for (l, own, other, looks) in [
+            (&HELTEC_V4, P::Quad2M, P::Octal8M, "heltec-v4r8"),
+            (&HELTEC_V4R8, P::Octal8M, P::Quad2M, "heltec-v4"),
+            (&HELTEC_V4, P::Quad2M, P::Absent, "heltec-v3"),
+            (&HELTEC_V4R8, P::Octal8M, P::Absent, "heltec-v3"),
+        ] {
+            let rig = Rig::new(&format!("ps-{}-{looks}", l.board), l, MAC);
+            rig.sim.state().info.psram = Some(other);
+            let e = err(check_target(&rig.sim, rig.l, &rig.mac));
+            assert!(
+                e.contains(&format!("looks like a {looks}, not a {}", l.board))
+                    && e.contains(other.label())
+                    && e.contains(own.label()),
+                "{e}"
+            );
+            rig.sim.state().info.psram = Some(own);
+            check_target(&rig.sim, rig.l, &rig.mac).unwrap();
+            rig.sim.state().info.psram = None;
+            check_target(&rig.sim, rig.l, &rig.mac).unwrap();
+        }
+        // The boards that are not checked accept any reading.
+        for l in [&XIAO_S3, &RAK3112, &LILYGO_TDECK] {
+            let rig = Rig::new(&format!("ps-{}", l.board), l, MAC);
+            rig.sim.state().info.psram = Some(P::Absent);
+            check_target(&rig.sim, rig.l, &rig.mac).unwrap();
+        }
     }
 
     #[test]
@@ -3411,6 +3716,7 @@ mod tests {
         let opts = FlashOpts {
             erase_data: false,
             backup: Some(&mine),
+            port: None,
         };
         f.run(&opts).unwrap();
         // The node changes (another image goes on) after the backup: it is stale now.
@@ -3434,6 +3740,7 @@ mod tests {
         let opts = FlashOpts {
             erase_data: true,
             backup: Some(&mine),
+            port: None,
         };
         let e = err(f.run(&opts));
         assert!(
@@ -3455,6 +3762,7 @@ mod tests {
         let e = err(f.run(&FlashOpts {
             erase_data: true,
             backup: Some(&mine),
+            port: None,
         }));
         assert!(e.contains("espflash flash: failed"), "{e}");
         assert!(e.contains("were erased first"), "{e}");

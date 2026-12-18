@@ -1056,6 +1056,8 @@ pub fn run(root: &Path, cmd: &BackupCommand) -> Result<()> {
         BackupCommand::Backup {
             board,
             serial,
+            // Refused for every nRF52840 board in `backup::run`.
+            port: _,
             dir,
             allow_unknown_bootloader,
         } => {
@@ -1075,6 +1077,8 @@ pub fn run(root: &Path, cmd: &BackupCommand) -> Result<()> {
         BackupCommand::Restore {
             board,
             serial,
+            // Refused for every nRF52840 board in `backup::run`.
+            port: _,
             dir,
             opts,
         } => {
@@ -1097,6 +1101,8 @@ pub fn run(root: &Path, cmd: &BackupCommand) -> Result<()> {
         BackupCommand::Recover {
             board,
             serial,
+            // Refused for every nRF52840 board in `backup::run`.
+            port: _,
             dir,
             image,
             clone_identity,

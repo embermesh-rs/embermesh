@@ -626,12 +626,46 @@ const ESP_BASE: u32 = 0x10000;
 /// boards have the 8 MB PSRAM), so it shares this target: its first build measured 1,265,808 bytes
 /// (1236 KiB) with the CI stand-in key.
 const ESP_COMPANION_TARGET: u32 = 1247;
-/// Warn target (KiB) of the Heltec V3 and V4 companions: BLE and the OTA hotspot, without the
-/// companion's WiFi (the V3 has no PSRAM and the V4's 2 MB quad PSRAM is too small for it), so
-/// they come out smaller than [`ESP_COMPANION_TARGET`]. Set to that target for now, which cannot
-/// fire early; it is to be lowered to the first measured build (with the CI stand-in key) plus a
-/// small margin.
-const ESP_COMPANION_NOWIFI_TARGET: u32 = ESP_COMPANION_TARGET;
+// The Heltec WiFi LoRa 32 targets (KiB). The first builds were measured as dev builds (no OTA key,
+// `espflash` app size) before the battery reading; CI builds them with its stand-in OTA key, which
+// adds 0.05 to 0.75 KiB. Each target is the measured size plus that 0.75 KiB, rounded up to the
+// KiB, plus 2 KiB for the battery reading still to come (the ADC, its divider switch and the
+// telemetry paths). The V3's images measured 2.6 to 6.3 KiB larger than the V4's, so the two
+// boards have targets of their own; the V4-R8 shares the V4's but for its companion. They are to be
+// measured again, keyed, once the battery reading is in.
+/// Warn target (KiB) of the Heltec V3 companion: BLE and the OTA hotspot, without the companion's
+/// WiFi (the V3's ESP32-S3FN8 has no PSRAM for it). Measured 1,242,336 bytes (1213.2 KiB).
+const HELTEC_V3_COMPANION_TARGET: u32 = 1216;
+/// Warn target (KiB) of the Heltec V4 companion: BLE and the OTA hotspot, without the companion's
+/// WiFi (the V4's 2 MB quad PSRAM is too small for it). Measured 1,236,304 bytes (1207.3 KiB).
+const HELTEC_V4_COMPANION_TARGET: u32 = 1211;
+/// Warn target (KiB) of the Heltec V4-R8 companion: the XIAO's companion (BLE, the OTA hotspot and
+/// the companion's WiFi on the 8 MB octal PSRAM) with the Heltec board code (the FEM probe and
+/// switching, the eFuse PSRAM guard). Measured 1,278,240 bytes (1248.3 KiB), over
+/// [`ESP_COMPANION_TARGET`], hence its own target.
+const HELTEC_V4R8_COMPANION_TARGET: u32 = 1252;
+/// Warn target (KiB) of the Heltec V3 repeater and room server (WiFi OTA, as
+/// [`ESP_OTA_TARGET`]). Measured: the repeater 885,184 bytes (864.4 KiB), which sets it, the room
+/// server 865,792 bytes (845.5 KiB).
+const HELTEC_V3_OTA_TARGET: u32 = 868;
+/// Warn target (KiB) of the Heltec V4 and V4-R8 repeater and room server (WiFi OTA, as
+/// [`ESP_OTA_TARGET`], plus the FEM code). Measured: the repeaters 878,784 bytes (V4, 858.2 KiB,
+/// which sets it) and 878,480 bytes (V4-R8), the room servers 859,552 and 859,184 bytes.
+const HELTEC_V4_OTA_TARGET: u32 = 861;
+/// Warn target (KiB) of the Heltec V3 sensor and KISS modem (no WiFi, as [`ESP_TARGET`]).
+/// Measured: the sensor 449,664 bytes (439.1 KiB), which sets it, the KISS modem 308,336 bytes
+/// (301.1 KiB).
+const HELTEC_V3_TARGET: u32 = 442;
+/// Warn target (KiB) of the Heltec V4 and V4-R8 sensor and KISS modem (no WiFi, as
+/// [`ESP_TARGET`]). Measured: the sensors 443,216 bytes (V4, 432.8 KiB, which sets it) and
+/// 442,912 bytes (V4-R8), the KISS modems 302,928 and 302,704 bytes.
+const HELTEC_V4_TARGET: u32 = 436;
+/// Warn target (KiB) of the Heltec V3 observer (as [`ESP_OBSERVER_TARGET`]). Measured 1,022,560
+/// bytes (998.6 KiB).
+const HELTEC_V3_OBSERVER_TARGET: u32 = 1002;
+/// Warn target (KiB) of the Heltec V4 and V4-R8 observers (as [`ESP_OBSERVER_TARGET`]). Measured
+/// 1,019,856 bytes (V4, 996.0 KiB, which sets it) and 1,019,440 bytes (V4-R8).
+const HELTEC_V4_OBSERVER_TARGET: u32 = 999;
 /// Warn target (KiB) of the ESP32-S3 repeater and room server (no uplink): 825 to 827 KiB with
 /// WiFi OTA (the target dates from 866 to 868 KiB). The WiFi driver blobs and the TCP/IP stack add
 /// about 380 KiB, the OTA slot writer, the package and image-key checks and the hotspot's session
@@ -1347,7 +1381,7 @@ pub const IMAGES: [Image; 93] = [
         "heltec_v3_companion",
         &[Feature::Ota],
         ESP_BASE,
-        ESP_COMPANION_NOWIFI_TARGET,
+        HELTEC_V3_COMPANION_TARGET,
     ),
     img(
         HeltecV3,
@@ -1355,7 +1389,7 @@ pub const IMAGES: [Image; 93] = [
         "heltec_v3_repeater",
         &[Feature::Ota],
         ESP_BASE,
-        ESP_OTA_TARGET,
+        HELTEC_V3_OTA_TARGET,
     ),
     img(
         HeltecV3,
@@ -1363,7 +1397,7 @@ pub const IMAGES: [Image; 93] = [
         "heltec_v3_room_server",
         &[Feature::Ota],
         ESP_BASE,
-        ESP_OTA_TARGET,
+        HELTEC_V3_OTA_TARGET,
     ),
     img(
         HeltecV3,
@@ -1371,16 +1405,23 @@ pub const IMAGES: [Image; 93] = [
         "heltec_v3_sensor",
         &[],
         ESP_BASE,
-        ESP_TARGET,
+        HELTEC_V3_TARGET,
     ),
-    img(HeltecV3, Kiss, "heltec_v3_kiss", &[], ESP_BASE, ESP_TARGET),
+    img(
+        HeltecV3,
+        Kiss,
+        "heltec_v3_kiss",
+        &[],
+        ESP_BASE,
+        HELTEC_V3_TARGET,
+    ),
     img(
         HeltecV3,
         Observer,
         "heltec_v3_observer",
         &[Feature::Wifi],
         ESP_BASE,
-        ESP_OBSERVER_TARGET,
+        HELTEC_V3_OBSERVER_TARGET,
     ),
     img(
         HeltecV4,
@@ -1388,7 +1429,7 @@ pub const IMAGES: [Image; 93] = [
         "heltec_v4_companion",
         &[Feature::Ota],
         ESP_BASE,
-        ESP_COMPANION_NOWIFI_TARGET,
+        HELTEC_V4_COMPANION_TARGET,
     ),
     img(
         HeltecV4,
@@ -1396,7 +1437,7 @@ pub const IMAGES: [Image; 93] = [
         "heltec_v4_repeater",
         &[Feature::Ota],
         ESP_BASE,
-        ESP_OTA_TARGET,
+        HELTEC_V4_OTA_TARGET,
     ),
     img(
         HeltecV4,
@@ -1404,7 +1445,7 @@ pub const IMAGES: [Image; 93] = [
         "heltec_v4_room_server",
         &[Feature::Ota],
         ESP_BASE,
-        ESP_OTA_TARGET,
+        HELTEC_V4_OTA_TARGET,
     ),
     img(
         HeltecV4,
@@ -1412,16 +1453,23 @@ pub const IMAGES: [Image; 93] = [
         "heltec_v4_sensor",
         &[],
         ESP_BASE,
-        ESP_TARGET,
+        HELTEC_V4_TARGET,
     ),
-    img(HeltecV4, Kiss, "heltec_v4_kiss", &[], ESP_BASE, ESP_TARGET),
+    img(
+        HeltecV4,
+        Kiss,
+        "heltec_v4_kiss",
+        &[],
+        ESP_BASE,
+        HELTEC_V4_TARGET,
+    ),
     img(
         HeltecV4,
         Observer,
         "heltec_v4_observer",
         &[Feature::Wifi],
         ESP_BASE,
-        ESP_OBSERVER_TARGET,
+        HELTEC_V4_OBSERVER_TARGET,
     ),
     img(
         HeltecV4R8,
@@ -1429,7 +1477,7 @@ pub const IMAGES: [Image; 93] = [
         "heltec_v4r8_companion",
         &[Feature::Ota, Feature::CompanionWifi],
         ESP_BASE,
-        ESP_COMPANION_TARGET,
+        HELTEC_V4R8_COMPANION_TARGET,
     ),
     img(
         HeltecV4R8,
@@ -1437,7 +1485,7 @@ pub const IMAGES: [Image; 93] = [
         "heltec_v4r8_repeater",
         &[Feature::Ota],
         ESP_BASE,
-        ESP_OTA_TARGET,
+        HELTEC_V4_OTA_TARGET,
     ),
     img(
         HeltecV4R8,
@@ -1445,7 +1493,7 @@ pub const IMAGES: [Image; 93] = [
         "heltec_v4r8_room_server",
         &[Feature::Ota],
         ESP_BASE,
-        ESP_OTA_TARGET,
+        HELTEC_V4_OTA_TARGET,
     ),
     img(
         HeltecV4R8,
@@ -1453,7 +1501,7 @@ pub const IMAGES: [Image; 93] = [
         "heltec_v4r8_sensor",
         &[],
         ESP_BASE,
-        ESP_TARGET,
+        HELTEC_V4_TARGET,
     ),
     img(
         HeltecV4R8,
@@ -1461,7 +1509,7 @@ pub const IMAGES: [Image; 93] = [
         "heltec_v4r8_kiss",
         &[],
         ESP_BASE,
-        ESP_TARGET,
+        HELTEC_V4_TARGET,
     ),
     img(
         HeltecV4R8,
@@ -1469,7 +1517,7 @@ pub const IMAGES: [Image; 93] = [
         "heltec_v4r8_observer",
         &[Feature::Wifi],
         ESP_BASE,
-        ESP_OBSERVER_TARGET,
+        HELTEC_V4_OBSERVER_TARGET,
     ),
     // The T-Deck: the companion only, with the display; released, marked untested.
     img(
@@ -2309,12 +2357,36 @@ mod tests {
             }
             let c = find(b, Role::Companion).unwrap();
             assert_eq!(c.features.contains(&Feature::CompanionWifi), wifi);
-            assert_eq!(find(b, Role::Repeater).unwrap().target_kib, ESP_OTA_TARGET);
-            assert_eq!(find(b, Role::Sensor).unwrap().target_kib, ESP_TARGET);
+            // The Heltec targets: the V4-R8 shares the V4's but for its companion.
+            let (comp, ota, plain, obs) = match b {
+                Board::HeltecV3 => (
+                    HELTEC_V3_COMPANION_TARGET,
+                    HELTEC_V3_OTA_TARGET,
+                    HELTEC_V3_TARGET,
+                    HELTEC_V3_OBSERVER_TARGET,
+                ),
+                Board::HeltecV4 => (
+                    HELTEC_V4_COMPANION_TARGET,
+                    HELTEC_V4_OTA_TARGET,
+                    HELTEC_V4_TARGET,
+                    HELTEC_V4_OBSERVER_TARGET,
+                ),
+                _ => (
+                    HELTEC_V4R8_COMPANION_TARGET,
+                    HELTEC_V4_OTA_TARGET,
+                    HELTEC_V4_TARGET,
+                    HELTEC_V4_OBSERVER_TARGET,
+                ),
+            };
+            let target = |r| find(b, r).unwrap().target_kib;
+            assert_eq!(target(Role::Companion), comp, "{b}");
             assert_eq!(
-                find(b, Role::Observer).unwrap().target_kib,
-                ESP_OBSERVER_TARGET
+                (target(Role::Repeater), target(Role::RoomServer)),
+                (ota, ota),
+                "{b}"
             );
+            assert_eq!((target(Role::Sensor), target(Role::Kiss)), (plain, plain));
+            assert_eq!(target(Role::Observer), obs, "{b}");
             for role in [
                 Role::RepeaterUplink,
                 Role::RepeaterBridgeRs232,

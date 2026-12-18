@@ -50,6 +50,8 @@ pub struct State {
     pub flash_fails: bool,
     /// The reset fails.
     pub reset_fails: bool,
+    /// The board is behind a USB-UART bridge: a refused board is reset (writing nothing).
+    pub uart: bool,
     /// The otadata erase fails (and erases nothing).
     pub otadata_erase_fails: bool,
     /// The otadata erase reports success and erases nothing.
@@ -93,6 +95,7 @@ impl SimEsp {
                 chip: ESP32S3.to_owned(),
                 mac,
                 flash_size: size as u32,
+                psram: None,
             },
             flash,
             calls: Vec::new(),
@@ -103,6 +106,7 @@ impl SimEsp {
             info_fails: false,
             flash_fails: false,
             reset_fails: false,
+            uart: false,
             otadata_erase_fails: false,
             otadata_erase_noop: false,
             on_read: None,
@@ -239,6 +243,13 @@ impl EspTool for SimEsp {
             return Err(Error::from("wrong flash size"));
         }
         Ok(())
+    }
+
+    fn reset_refused(&self) -> Result<bool> {
+        if !self.0.borrow().uart {
+            return Ok(false);
+        }
+        self.hard_reset().map(|()| true)
     }
 
     fn hard_reset(&self) -> Result<()> {
