@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.97"
 license = "MIT"
 publish = false
-description = "EmberMesh firmware for the ESP32-S3 boards (XIAO ESP32-S3 with the Wio-SX1262, RAK3112, LilyGo T-Deck)"
+description = "EmberMesh firmware for the ESP32-S3 boards (XIAO ESP32-S3 with the Wio-SX1262, RAK3112, LilyGo T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8)"
 autobins = false
 
 # Separate firmware workspace: not a member of the embermesh workspace.
@@ -181,6 +181,134 @@ test = false
 bench = false
 required-features = ["esp32s3", "wifi"]
 
+# The Heltec WiFi LoRa 32 V3, V4 (V4.2 and V4.3) and V4-R8: the six node images each, headless.
+# The observers need the WiFi station (feature `wifi`), as on the other boards.
+[[bin]]
+name = "heltec_v3_companion"
+path = "src/bin/heltec_v3_companion.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v3_repeater"
+path = "src/bin/heltec_v3_repeater.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v3_room_server"
+path = "src/bin/heltec_v3_room_server.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v3_sensor"
+path = "src/bin/heltec_v3_sensor.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v3_kiss"
+path = "src/bin/heltec_v3_kiss.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v3_observer"
+path = "src/bin/heltec_v3_observer.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "wifi"]
+
+[[bin]]
+name = "heltec_v4_companion"
+path = "src/bin/heltec_v4_companion.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v4_repeater"
+path = "src/bin/heltec_v4_repeater.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v4_room_server"
+path = "src/bin/heltec_v4_room_server.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v4_sensor"
+path = "src/bin/heltec_v4_sensor.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v4_kiss"
+path = "src/bin/heltec_v4_kiss.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v4_observer"
+path = "src/bin/heltec_v4_observer.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "wifi"]
+
+[[bin]]
+name = "heltec_v4r8_companion"
+path = "src/bin/heltec_v4r8_companion.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v4r8_repeater"
+path = "src/bin/heltec_v4r8_repeater.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v4r8_room_server"
+path = "src/bin/heltec_v4r8_room_server.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v4r8_sensor"
+path = "src/bin/heltec_v4r8_sensor.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v4r8_kiss"
+path = "src/bin/heltec_v4r8_kiss.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v4r8_observer"
+path = "src/bin/heltec_v4r8_observer.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "wifi"]
+
 # Dev only, not shipped: hardware bring-up (reset reason, heap, USB-Serial-JTAG log; with feature
 # `bringup-rak3112` it also blinks the RAK3112 TX LED).
 [[bin]]
@@ -306,10 +434,11 @@ ota-ap = ["ota"]
 # driver holds a `WakeLock` for its lifetime (the ADC and DMA futures only while they run), so a
 # sensor driver added later would keep the node awake.
 light-sleep = ["dep:xtensa-lx"]
-# The octal PSRAM (8 MB on both boards) as the first heap region, so the broker sessions' TLS
-# state and buffers go there; internal RAM stays for the WiFi driver. A board without PSRAM boots
-# without it (fewer broker slots, see `net::broker_limit`). Part of `wifi`: the images without the
-# uplink have no use for it.
+# The PSRAM as the first heap region, in the mode the board's spec names (`BoardSpec::psram`:
+# octal on the XIAO ESP32-S3, the RAK3112, the T-Deck and the Heltec V4-R8, quad on the Heltec V4),
+# so the broker sessions' TLS state and buffers go there; internal RAM stays for the WiFi driver.
+# A board without PSRAM (the Heltec V3, never probed) boots without it (fewer broker slots, see
+# `net::broker_limit`). Part of `wifi`: the images without the uplink have no use for it.
 psram = []
 # The WiFi station, SNTP and TLS on top of `net`, plus `ota`: the images with the broker uplink.
 # MbedTLS is the `tls-min` profile below.

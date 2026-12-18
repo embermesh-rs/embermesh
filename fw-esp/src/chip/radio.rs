@@ -9,7 +9,7 @@
 //! (`spi::ExclusiveSpi`).
 
 use em_app::MESH;
-use em_radio::sx126x::{NoPin, Sx126x, Sx126xPins};
+use em_radio::sx126x::{Sx126x, Sx126xPins};
 use em_radio::timing::preamble_len_for_sf;
 use em_radio::{
     LoraChipKind, LoraHwCaps, ModemConfig, RadioBufs, RadioPort, RadioService, RadioShared,
@@ -38,15 +38,16 @@ pub type RadioSpiT = ExclusiveSpi;
 #[cfg(feature = "tdeck-ui")]
 pub type RadioSpiT = super::shared_spi::RadioSpi;
 
-/// The SX126x as wired on every board: NSS through the SPI device, RXEN optional, no TXEN (the TX
-/// side of the RF switch follows DIO2).
+/// The SX126x as wired on every board: NSS through the SPI device, RXEN optional, and a FEM's TX
+/// select or receive-path select where the board has one (the TX side of the RF switch follows
+/// DIO2 on every board).
 pub type BoardChip = Sx126x<
     RadioSpiT,
     Input<'static>,
     Input<'static>,
     Output<'static>,
     Output<'static>,
-    NoPin,
+    Output<'static>,
     Delay,
 >;
 
@@ -58,37 +59,45 @@ pub static RADIO_SHARED: RadioShared = RadioShared::new(&MESH, &RADIO_BUFS);
 static RADIO_BUFS: RadioBufs = RadioBufs::new();
 
 /// The configuration the radio comes up with before the role applies its prefs: upstream
-/// MeshCore's defaults. The role boots before the radio service starts, so this is only ever
-/// applied if the role's own settings are refused.
-pub fn default_modem() -> ModemConfig {
+/// MeshCore's defaults at the board's default power (`hw`'s cap applies). The role boots before
+/// the radio service starts, so this is only ever applied if the role's own settings are
+/// refused.
+pub fn default_modem(tx_power_dbm: i8) -> ModemConfig {
     ModemConfig {
         freq_hz: 869_618_000,
         bw_hz: 62_500,
         sf: 8,
         cr: 5,
-        tx_power_dbm: 22,
+        tx_power_dbm,
         sync_word: 0x12,
         preamble_len: preamble_len_for_sf(8),
     }
 }
 
 /// Builds the chip from the board's pins and splits it into the service (for the radio executor)
-/// and the port (for the mesh task). Touches nothing on the chip: the service probes it.
+/// and the port (for the mesh task); `tx_dbm` is the board's default power. Touches nothing on
+/// the chip: the service probes it.
 #[cfg(not(feature = "tdeck-ui"))]
-pub fn build(pins: LoraPins, hw: LoraHwCaps) -> (RadioService<BoardChip>, RadioPort) {
-    radio_split(build_chip(pins), hw, default_modem(), &RADIO_SHARED)
+pub fn build(pins: LoraPins, hw: LoraHwCaps, tx_dbm: i8) -> (RadioService<BoardChip>, RadioPort) {
+    radio_split(build_chip(pins), hw, default_modem(tx_dbm), &RADIO_SHARED)
 }
 
 /// Builds the chip from the board's pins and splits it into the service (for the radio executor)
-/// and the port (for the mesh task). Touches nothing on the chip: the service probes it. `dma` is
-/// the DMA channel of the shared SPI2.
+/// and the port (for the mesh task); `tx_dbm` is the board's default power. Touches nothing on
+/// the chip: the service probes it. `dma` is the DMA channel of the shared SPI2.
 #[cfg(feature = "tdeck-ui")]
 pub fn build(
     pins: LoraPins,
     hw: LoraHwCaps,
+    tx_dbm: i8,
     dma: esp_hal::peripherals::DMA_CH0<'static>,
 ) -> (RadioService<BoardChip>, RadioPort) {
-    radio_split(build_chip(pins, dma), hw, default_modem(), &RADIO_SHARED)
+    radio_split(
+        build_chip(pins, dma),
+        hw,
+        default_modem(tx_dbm),
+        &RADIO_SHARED,
+    )
 }
 
 /// Builds the driver from the board's pins without touching the chip. [`build`] wraps it; a
@@ -112,8 +121,8 @@ pub fn build_chip(pins: LoraPins) -> BoardChip {
         rx_en: pins
             .rx_en
             .map(|p| Output::new(p, Level::Low, OutputConfig::default())),
-        tx_en: None::<NoPin>,
-        lna_bypass: None,
+        tx_en: pins.tx_en,
+        lna_bypass: pins.lna_bypass,
     };
     Sx126x::new(
         ExclusiveSpi::new(bus, nss),
@@ -139,8 +148,8 @@ pub fn build_chip(pins: LoraPins, dma: esp_hal::peripherals::DMA_CH0<'static>) -
         rx_en: pins
             .rx_en
             .map(|p| Output::new(p, Level::Low, OutputConfig::default())),
-        tx_en: None::<NoPin>,
-        lna_bypass: None,
+        tx_en: pins.tx_en,
+        lna_bypass: pins.lna_bypass,
     };
     Sx126x::new(RadioSpiT::new(nss), chip_pins, Delay, LoraChipKind::Sx1262)
 }

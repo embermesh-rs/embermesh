@@ -1,4 +1,6 @@
-//! The octal PSRAM as the first heap region (feature `psram`).
+//! The PSRAM as the first heap region (feature `psram`), in the mode the board's spec names
+//! (`BoardSpec::psram`): octal on the XIAO ESP32-S3, the RAK3112, the T-Deck and the Heltec V4-R8,
+//! quad on the Heltec V4, none on the Heltec V3.
 //!
 //! [`add_heap`] runs at boot right after the HAL init, before anything allocates and before the
 //! internal heap regions are added. esp-alloc serves a plain allocation (MbedTLS's `calloc`,
@@ -10,8 +12,11 @@
 //! is off during a flash erase or write. `chip::flash` copies every page through a stack buffer
 //! for that reason.
 //!
-//! A board without PSRAM (or one the octal mode does not detect) maps none: the heap is internal
-//! only and [`psram_bytes`] is 0, which lowers the broker slot cap.
+//! A board without PSRAM, or one whose PSRAM the driver does not detect, maps none: the heap is
+//! internal only and [`psram_bytes`] is 0, which lowers the broker slot cap. A board whose spec
+//! says it has none is never probed: the octal mode's set-up drives GPIO33 to GPIO37, which are
+//! other lines on the boards without octal PSRAM. The driver's `Auto` mode, which tries octal
+//! first, is never used for the same reason.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -28,14 +33,19 @@ pub fn psram_present() -> bool {
     psram_bytes() > 0
 }
 
-/// Maps the PSRAM (octal SPI, as on the XIAO ESP32-S3 and the RAK3112) and adds it to the heap
-/// as an external region. Returns its size, 0 when none was detected. Call once, before any
-/// allocation and before the internal regions are added.
+/// Maps the PSRAM in `mode` (quad or octal, never `Auto`: the caller picks it from the board's
+/// spec, and calls this only on a board with PSRAM) and adds it to the heap as an external
+/// region. Returns its size, 0 when none was detected. Call once, before any allocation and
+/// before the internal regions are added. Inlined so that an image links only its board's mode.
 #[cfg(feature = "psram")]
 #[allow(unsafe_code)] // Adds the mapped PSRAM to the allocator, see the SAFETY comment.
-pub(crate) fn add_heap(psram: esp_hal::peripherals::PSRAM<'static>) -> usize {
+#[inline(always)]
+pub(crate) fn add_heap(
+    psram: esp_hal::peripherals::PSRAM<'static>,
+    mode: esp_hal::psram::PsramMode,
+) -> usize {
     use esp_alloc::{HeapRegion, MemoryCapability};
-    use esp_hal::psram::{Psram, PsramConfig, PsramMode};
+    use esp_hal::psram::{Psram, PsramConfig};
 
     if psram_present() {
         return psram_bytes();
@@ -43,7 +53,7 @@ pub(crate) fn add_heap(psram: esp_hal::peripherals::PSRAM<'static>) -> usize {
     let driver = Psram::new(
         psram,
         PsramConfig {
-            mode: PsramMode::OctalSpi,
+            mode,
             ..PsramConfig::default()
         },
     );

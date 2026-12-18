@@ -8,6 +8,7 @@
 
 #[path = "../../../fw-nrf/src/pure/blink.rs"]
 pub mod blink;
+pub mod board_hw;
 #[path = "../../../fw-nrf/src/pure/bond_erase.rs"]
 pub mod bond_erase;
 pub mod build_num;
