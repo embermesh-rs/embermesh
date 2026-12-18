@@ -968,11 +968,7 @@ pub fn hotspot(opener: Opener<'_>, on: bool) -> HotspotStart {
                 close_window(CloseWhy::User);
                 HotspotStart::Stopped
             }
-            UiHotspot::TakeOver => {
-                // Same key and code: only the owner changes, so `stop ota` leaves it alone.
-                WEB.lock(|w| w.borrow_mut().net = Some(WindowNet::Hotspot(OpenedBy::Ui)));
-                HotspotStart::Already
-            }
+            UiHotspot::TakeOver => take_over_hotspot(),
             UiHotspot::Unchanged if on => HotspotStart::Already,
             UiHotspot::Unchanged => HotspotStart::NotActive,
             UiHotspot::Busy => HotspotStart::Busy,
@@ -994,6 +990,25 @@ fn open_hotspot(by: crate::pure::handheld_ota::hotspot::OpenedBy) -> HotspotStar
     };
     wifi::set_hotspot_key(Some(&key));
     open_window(WindowNet::Hotspot(by));
+    HotspotStart::Started { key }
+}
+
+/// The UI takes over the CLI's hotspot window: a new key and a new code
+/// ([`Takeover::PLAN`](crate::pure::handheld_ota::hotspot::Takeover::PLAN)), so the key the
+/// `start ota` reply carried is dead. Stations on the old key are dropped. No upload is
+/// refused here: one running from the old window stops at its next request (wrong code). If the
+/// random source refuses, the hotspot closes rather than keep the old key.
+#[cfg(feature = "handheld-hotspot")]
+fn take_over_hotspot() -> HotspotStart {
+    use crate::pure::handheld_ota::hotspot::Takeover;
+    let plan = Takeover::PLAN;
+    let Some(key) = new_hotspot_key() else {
+        log::error!("ota: no hotspot key for the takeover (entropy source refused); closing");
+        close_window(CloseWhy::User);
+        return HotspotStart::NoEntropy;
+    };
+    wifi::set_hotspot_key(Some(&key));
+    open_window(WindowNet::Hotspot(plan.owner));
     HotspotStart::Started { key }
 }
 

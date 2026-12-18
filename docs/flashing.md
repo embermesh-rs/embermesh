@@ -15,7 +15,7 @@ EmberMesh without a cable, see [ota.md](ota.md).
 | Seeed XIAO nRF54L15 | nRF54L15 | SWD with the tools in `fw-nrf/tools/` | [nRF54L15](#xiao-nrf54l15-swd) |
 | Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | `cargo xtask flash` over USB (`espflash`) | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
 | RAK3112 (the ESP32-S3 module on the RAK3312 core) | ESP32-S3 | `cargo xtask flash` over USB. Development and test only; not released | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
-| LilyGo T-Deck | ESP32-S3 | `cargo xtask flash` over USB. Development and test only; not released | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
+| LilyGo T-Deck | ESP32-S3 | `cargo xtask flash` over USB, or the signed `.ota` from the device's Firmware update app. Released, marked untested | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
 
 ## Web flasher
 
@@ -681,8 +681,9 @@ Three boards, one tool (the T-Deck is listed below with them). You flash over th
   never released until they have been soaked. Do not put them on a node you rely on.
 - **LilyGo T-Deck** (`lilygo-tdeck`, alias `tdeck`; 16 MB flash, the RAK3112's partition table)
   has one image, `companion` (`lilygo_tdeck_companion`), with the on-device UI. It is for
-  development and test, built but never released. It has no WiFi, so no WiFi OTA: update it over
-  USB.
+  released and marked untested. Flash it over USB with `cargo xtask`. A release also publishes a signed
+  `lilygo_tdeck_companion.ota`, which the device's own Firmware update app installs (web upload, a URL,
+  Bluetooth or its live hotspot; see [ota.md](ota.md#lilygo-t-deck)).
 
 A release publishes, for the XIAO ESP32-S3, a `xiao_esp32s3_<role>-merged.bin` for every role (the
 whole flash, for a USB flash) and a signed `xiao_esp32s3_<role>.ota` for the companion, repeater,

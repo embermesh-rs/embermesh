@@ -183,6 +183,13 @@ fn pins() -> (bool, bool) {
     )
 }
 
+/// Whether the Bluetooth PIN is the default one: the passkey the stack runs with, or the saved
+/// one. `start ota` over the app link is refused while it is.
+pub fn pin_is_default() -> bool {
+    let (live, saved) = pins();
+    live || saved
+}
+
 /// The gate's facts for `peer`, as they are now.
 fn facts(peer: Option<PeerKey>) -> BleFacts {
     let (live, saved) = pins();

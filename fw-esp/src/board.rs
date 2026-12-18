@@ -550,7 +550,21 @@ impl Board for EspBoard {
     /// only. The key is never logged.
     #[cfg(feature = "handheld-hotspot")]
     fn ota_start(&mut self) -> OtaStart {
+        self.ota_start_from(false)
+    }
+
+    /// As `ota_start`, from the app link when `app_link`: refused (error -5, as for a busy
+    /// flow) while the Bluetooth PIN is the default, because the reply carries the WPA2 key.
+    #[cfg(feature = "handheld-hotspot")]
+    fn ota_start_from(&mut self, app_link: bool) -> OtaStart {
         use crate::handheld::ota::{HotspotStart, Opener, hotspot};
+        use crate::pure::handheld_ota::hotspot::cli_start_allowed;
+        // Both PIN facts come from one place; `cli_start_allowed` takes them apart for tests.
+        let default = crate::handheld::ble_ota::pin_is_default();
+        if !cli_start_allowed(app_link, default, default) {
+            log::info!("ota: start ota refused over the app link: default Bluetooth PIN");
+            return OtaStart::WifiError(OTA_ERR_NOT_RUNNING);
+        }
         match hotspot(Opener::Cli, true) {
             HotspotStart::Started { key } => {
                 log::info!("ota: hotspot window opened from the CLI");
@@ -558,7 +572,10 @@ impl Board for EspBoard {
                     addr: crate::net::softap::AP_ADDR,
                     reboot: false,
                     wpa2_key: Some(embermesh::cli::OtaApKey(*key)),
-                    unsigned: false,
+                    unsigned: matches!(
+                        crate::chip::ota::key_policy(),
+                        embermesh::ota_image::KeyPolicy::DevUnsigned
+                    ),
                 }
             }
             HotspotStart::Already => OtaStart::WifiAlready,

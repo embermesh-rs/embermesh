@@ -90,8 +90,9 @@ pub enum UiHotspot {
     /// Close the hotspot window (an upload running stops at its next write, as when the user
     /// closes the web window).
     Close,
-    /// The CLI's hotspot is on (asked on): the UI takes it over, with the same key and code, so
-    /// `stop ota` no longer closes it.
+    /// The CLI's hotspot is on (asked on): the UI takes it over. The window reopens under a new
+    /// key and a new code ([`Takeover::PLAN`]), because the CLI's reply carried the old key to
+    /// a client that may keep it; `stop ota` no longer closes it.
     TakeOver,
     /// Nothing to do: the UI's hotspot is already on (asked on), or no hotspot window is open
     /// (asked off).
@@ -113,6 +114,39 @@ pub const fn ui_hotspot(on: bool, f: &Flow) -> UiHotspot {
         (true, false) if f.idle && !f.session => UiHotspot::Open,
         (true, false) => UiHotspot::Busy,
     }
+}
+
+/// What a takeover of the CLI's hotspot does to the window's secrets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Takeover {
+    /// Make a new WPA2 key (the old one went to the CLI client and is wiped).
+    pub new_key: bool,
+    /// Make a new upload code.
+    pub new_code: bool,
+    /// The owner of the reopened window.
+    pub owner: OpenedBy,
+}
+
+impl Takeover {
+    /// The one plan: the user at the device gets a window of their own, with secrets that no
+    /// CLI client has seen.
+    pub const PLAN: Self = Self {
+        new_key: true,
+        new_code: true,
+        owner: OpenedBy::Ui,
+    };
+}
+
+/// Whether the CLI's `start ota` may answer with the hotspot's key. `app_link` is a command from
+/// the phone app's link (Bluetooth or TCP); the USB console is physical access and always
+/// allowed. While the Bluetooth PIN is still the default (the one the stack runs with, or the
+/// saved one), anyone in range can pair, so the app link gets no key.
+pub const fn cli_start_allowed(
+    app_link: bool,
+    live_pin_default: bool,
+    saved_pin_default: bool,
+) -> bool {
+    !app_link || !(live_pin_default || saved_pin_default)
 }
 
 /// Whether a fetch from the update URL may start with the window open on `window`: not while
@@ -281,6 +315,29 @@ mod tests {
             assert_eq!(cli_start(&f), CliStart::Busy);
             assert_eq!(ui_hotspot(true, &f), UiHotspot::Unchanged);
             assert_eq!(ui_hotspot(false, &f), UiHotspot::Close);
+        }
+    }
+
+    #[test]
+    fn a_takeover_rotates_the_key_and_the_code() {
+        let t = Takeover::PLAN;
+        assert!(t.new_key);
+        assert!(t.new_code);
+        assert_eq!(t.owner, OpenedBy::Ui);
+        // After it the window is the UI's, so the CLI cannot stop or reopen it.
+        let f = flow(Some(WindowNet::Hotspot(t.owner)), false, false);
+        assert_eq!(cli_stop(&f), CliStop::NotActive);
+        assert_eq!(cli_start(&f), CliStart::Busy);
+    }
+
+    #[test]
+    fn the_app_link_gets_no_key_under_the_default_pin() {
+        for live in [false, true] {
+            for saved in [false, true] {
+                // The console is always allowed.
+                assert!(cli_start_allowed(false, live, saved), "{live} {saved}");
+                assert_eq!(cli_start_allowed(true, live, saved), !live && !saved);
+            }
         }
     }
 

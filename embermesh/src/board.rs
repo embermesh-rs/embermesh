@@ -60,6 +60,11 @@ pub trait Board {
     fn ota_start(&mut self) -> OtaStart {
         OtaStart::Unavailable
     }
+    /// `start ota` from `app_link` (the phone app's link) or not (the USB console). A platform
+    /// that answers the app link differently overrides this; the default is [`Self::ota_start`].
+    fn ota_start_from(&mut self, _app_link: bool) -> OtaStart {
+        self.ota_start()
+    }
     /// The UF2 bootloader version token (`0.9.2-OTAFIX2.3-BP1.4`, `gdfu-...`), if known.
     fn bootloader_version(&self) -> Option<&str> {
         None

@@ -44,6 +44,8 @@ pub(super) struct Host<'a, 's, 'e, R: Radio, const C: usize, const CH: usize> {
     /// The command came from the USB console, which receives console output. App-link and
     /// remote callers do not (ZephCore prints such output on its serial console).
     pub(super) to_console: bool,
+    /// The command came from the app link (Bluetooth or TCP), not the USB console or a contact.
+    pub(super) app_link: bool,
     /// The v-contact, for `set v.contact` (its advert or deletion goes to the app).
     pub(super) vc: &'a mut VContact,
 }
@@ -108,7 +110,7 @@ impl<R: Radio, const C: usize, const CH: usize> CliHost for Host<'_, '_, '_, R, 
         }
     }
     fn ota_start(&mut self) -> OtaStart {
-        self.sys.board.ota_start()
+        self.sys.board.ota_start_from(self.app_link)
     }
     fn bootloader_version(&self) -> Option<&str> {
         self.sys.board.bootloader_version()

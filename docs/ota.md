@@ -570,8 +570,18 @@ history like the key. The key is useless once the window closes.
 | `stop ota` | `OTA stopped` | Closed the hotspot that `start ota` opened |
 | `stop ota` | `OTA not active` | No such hotspot, or an upload is running (it never cuts an upload short) |
 
-Selecting **Hotspot** on the device while the `start ota` hotspot is open takes it over (same key
-and code). `stop ota` then replies `OTA not active`. Limits are those of the web upload (10 minutes
+Selecting **Hotspot** on the device while the `start ota` hotspot is open takes it over. The
+window reopens with a new key and a new code (shown on the screen), because the key in the
+`start ota` reply went to a client that may keep it; stations that joined with the old key are
+dropped, and an upload running from the old window stops and must be started again. `stop ota`
+then replies `OTA not active`.
+
+`start ota` from the phone app's link (Bluetooth or TCP) is refused with `Error starting OTA: -5`
+while the Bluetooth PIN is still the default (`123456`), whether the stack runs with it or the
+saved PIN is it, since anyone in range can pair then and the reply carries the key. Set your own PIN
+(and restart, so the stack runs with it) or use the USB console or the device's own **Hotspot**
+row. A dev build (no OTA key built in) adds the dev-build warning to the `start ota` reply, as
+the other ESP32-S3 images do. Limits are those of the web upload (10 minutes
 without upload progress, 20 minutes in all, wrong codes), and every close stops the hotspot and
 wipes its key.
 

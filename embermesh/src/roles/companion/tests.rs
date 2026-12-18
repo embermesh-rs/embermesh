@@ -2534,6 +2534,7 @@ fn cli_console_output_goes_to_the_console_only() {
             factory_reset_ok: true,
             secret: false,
             to_console,
+            app_link: false,
             vc: &mut n.role.vc,
         };
         host.console_write(b"ACL:\r\n");

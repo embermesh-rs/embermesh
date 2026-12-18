@@ -628,6 +628,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 factory_reset_ok: !untrusted,
                 secret: false,
                 to_console: !gated,
+                app_link: source == CliSource::App,
                 vc: &mut self.vc,
             };
             let cfx = cli::handle_bytes_no_filter(line, sender_ts, &mut reply.0, &mut host);
