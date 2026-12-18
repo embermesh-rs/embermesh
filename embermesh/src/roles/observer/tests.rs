@@ -161,7 +161,7 @@ impl Board for OtaBoard {
         self.inner.storage_kb()
     }
     fn ota_start(&mut self) -> OtaStart {
-        self.start
+        self.start.clone()
     }
     fn ota_stop(&mut self) -> OtaStop {
         self.stop

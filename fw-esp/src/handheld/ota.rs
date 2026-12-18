@@ -996,7 +996,8 @@ fn open_hotspot(by: crate::pure::handheld_ota::hotspot::OpenedBy) -> HotspotStar
 /// The UI takes over the CLI's hotspot window: a new key and a new code
 /// ([`Takeover::PLAN`](crate::pure::handheld_ota::hotspot::Takeover::PLAN)), so the key the
 /// `start ota` reply carried is dead. Stations on the old key are dropped. No upload is
-/// refused here: one running from the old window stops at its next request (wrong code). If the
+/// cancelled by name here: the controller's web-window epoch changes when the window reopens, so
+/// an upload running from the old window stops at its next write. If the
 /// random source refuses, the hotspot closes rather than keep the old key.
 #[cfg(feature = "handheld-hotspot")]
 fn take_over_hotspot() -> HotspotStart {
@@ -1007,8 +1008,10 @@ fn take_over_hotspot() -> HotspotStart {
         close_window(CloseWhy::User);
         return HotspotStart::NoEntropy;
     };
-    wifi::set_hotspot_key(Some(&key));
+    // The token and window state change first, so the old code is dead before the access point
+    // restarts with the new key.
     open_window(WindowNet::Hotspot(plan.owner));
+    wifi::set_hotspot_key(Some(&key));
     HotspotStart::Started { key }
 }
 

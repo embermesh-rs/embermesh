@@ -279,8 +279,14 @@ pub const OTA_AP_KEY_LEN: usize = 16;
 
 /// A one-session WPA2 key of the OTA hotspot, ASCII. Its `Debug` hides it: it may only reach the
 /// `start ota` reply.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OtaApKey(pub [u8; OTA_AP_KEY_LEN]);
+
+impl Drop for OtaApKey {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
 
 impl OtaApKey {
     /// The key as text (`?` if it is not ASCII, which a key made by the firmware never is).
@@ -298,7 +304,7 @@ impl core::fmt::Debug for OtaApKey {
 /// The `start ota` reply for [`OtaStart::WifiStarted`]: ZephCore's `Started: http://a.b.c.d/update`,
 /// then, in parentheses, this port's additions: the hotspot's one-session WPA2 key, and a warning
 /// when a build without an OTA key accepts unsigned updates from an unauthenticated network.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct OtaStartedReply {
     /// The server address.
     pub addr: [u8; 4],
@@ -312,7 +318,7 @@ impl core::fmt::Display for OtaStartedReply {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let [a, b, c, d] = self.addr;
         write!(f, "Started: http://{a}.{b}.{c}.{d}/update")?;
-        match (self.wpa2_key, self.unsigned) {
+        match (self.wpa2_key.as_ref(), self.unsigned) {
             (None, false) => Ok(()),
             (Some(k), false) => write!(f, " (WPA2 key {})", k.as_str()),
             (None, true) => f.write_str(" (WARNING: dev build, unsigned updates accepted)"),
@@ -329,7 +335,7 @@ impl core::fmt::Display for OtaStartedReply {
 
 /// The reply to `start ota` or `stop ota` for an outcome, and the reboot it schedules: one
 /// mapping for every CLI (the shared one and the observer's). `Display` writes the reply text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OtaReply {
     /// `start ota`.
     Start(OtaStart),
@@ -354,7 +360,7 @@ impl OtaReply {
 
 impl core::fmt::Display for OtaReply {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match *self {
+        match self {
             Self::Start(s) => match s {
                 OtaStart::RebootToDfu => f.write_str("OK - rebooting to BLE OTA DFU"),
                 // `OK: 0x%08lx`: lower-case hex, 8 digits.
@@ -365,9 +371,10 @@ impl core::fmt::Display for OtaReply {
                     unsigned,
                     ..
                 } => OtaStartedReply {
-                    addr,
-                    wpa2_key,
-                    unsigned,
+                    addr: *addr,
+                    // The copy wipes itself when the temporary drops.
+                    wpa2_key: wpa2_key.clone(),
+                    unsigned: *unsigned,
                 }
                 .fmt(f),
                 OtaStart::WifiAlready => f.write_str("OTA already active"),
@@ -396,7 +403,7 @@ impl core::fmt::Display for OtaReply {
 }
 
 /// Outcome of `start ota`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OtaStart {
     /// nRF52: reboot into BLE OTA DFU (the CLI schedules the reboot).
     RebootToDfu,

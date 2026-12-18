@@ -387,7 +387,7 @@ impl CliHost for Mock {
     }
     fn ota_start(&mut self) -> OtaStart {
         self.ota_calls += 1;
-        self.ota.unwrap_or(OtaStart::Unavailable)
+        self.ota.clone().unwrap_or(OtaStart::Unavailable)
     }
     fn note_secret_reply(&mut self) {
         self.secret = true;
@@ -3561,7 +3561,7 @@ fn worst_case_ota_replies() -> Vec<OtaReply> {
                 v.push(OtaReply::Start(OtaStart::WifiStarted {
                     addr,
                     reboot,
-                    wpa2_key: key,
+                    wpa2_key: key.clone(),
                     unsigned,
                 }));
             }
@@ -3667,7 +3667,7 @@ fn uplink_station_outcomes_never_reboot() {
                 }
                 let mut m = mk();
                 m.caps.dfu = DfuSupport::Esp32S3;
-                m.ota = Some(ota);
+                m.ota = Some(ota.clone());
                 let (r, fx) = run(&mut m, "start ota", ts);
                 assert_eq!(r, want);
                 assert_eq!(fx.reboot, None);
@@ -4217,7 +4217,7 @@ fn the_handheld_marks_the_key_reply_secret() {
     for ota in [OtaStart::WifiAlready, OtaStart::WifiError(-5)] {
         let mut m = Mock::companion();
         m.caps.dfu = DfuSupport::Esp32S3;
-        m.ota = Some(ota);
+        m.ota = Some(ota.clone());
         let _ = run(&mut m, "start ota", 0);
         assert!(!m.secret, "{ota:?}");
     }

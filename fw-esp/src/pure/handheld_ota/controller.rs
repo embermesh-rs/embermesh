@@ -443,6 +443,8 @@ struct Current {
     info: PackageInfo,
     src: Source,
     cancel: bool,
+    /// The web window's epoch when the session began (only read for web sessions).
+    epoch: u32,
 }
 
 /// The update state machine; `V` is the staged image.
@@ -455,6 +457,8 @@ pub struct Machine<V> {
     next_id: u32,
     await_since: u64,
     web: Window,
+    /// Counts web window openings and closings: a web session of an earlier window is dead.
+    web_epoch: u32,
     expected: Option<[u8; 32]>,
     /// The Bluetooth upload lock.
     ble: BleGate,
@@ -495,6 +499,7 @@ impl<V> Machine<V> {
                 failures: 0,
                 locked: false,
             },
+            web_epoch: 0,
             expected: None,
             ble: BleGate {
                 failures: 0,
@@ -740,19 +745,22 @@ impl<V> Machine<V> {
         self.web.open
     }
 
-    /// Opens (or reopens) the web window: the failure count and the discard lock start over.
+    /// Opens (or reopens) the web window: the failure count and the discard lock start over, and
+    /// a web upload begun in an earlier window can no longer continue.
     pub fn open_web(&mut self) {
         self.web = Window {
             open: true,
             failures: 0,
             locked: false,
         };
+        self.web_epoch = self.web_epoch.wrapping_add(1);
         self.bump();
     }
 
     /// Closes the web window; a web upload running stops at its next write.
     pub fn close_web(&mut self) {
         self.web.open = false;
+        self.web_epoch = self.web_epoch.wrapping_add(1);
         self.bump();
     }
 
@@ -816,6 +824,7 @@ impl<V> Machine<V> {
             info,
             src,
             cancel: false,
+            epoch: self.web_epoch,
         });
         self.last = Some((id, src));
         Ok(id)
@@ -826,11 +835,13 @@ impl<V> Machine<V> {
     }
 
     /// Whether session `id` may go on: it is the current one, not cancelled, and (from the web)
-    /// the window is still open.
+    /// the window is still the one it began in (open, and not closed or reopened since).
     pub fn may_continue(&self, id: u32) -> bool {
-        self.current(id)
-            .is_some_and(|c| !c.cancel && (!matches!(c.src, Source::Web { .. }) || self.web.open))
-            && matches!(self.state, State::Receiving { .. } | State::Verifying)
+        self.current(id).is_some_and(|c| {
+            !c.cancel
+                && (!matches!(c.src, Source::Web { .. })
+                    || (self.web.open && c.epoch == self.web_epoch))
+        }) && matches!(self.state, State::Receiving { .. } | State::Verifying)
     }
 
     /// Records `got` image bytes written by session `id`.
@@ -1536,6 +1547,28 @@ mod tests {
         assert!(!m.may_continue(id));
         m.fail(id, Reason::Network);
         assert_eq!(m.state(), &State::Failed(Reason::Network));
+    }
+
+    #[test]
+    fn web_upload_of_an_earlier_window_cannot_continue_after_reopen() {
+        let mut m = Machine::<u8>::new();
+        m.open_web();
+        let id = m.begin(WEB, signed_newer(), Ok(()), None).unwrap();
+        assert!(m.may_continue(id));
+        // A takeover reopens the window without closing it first.
+        m.open_web();
+        assert!(m.web_open());
+        assert!(!m.may_continue(id));
+    }
+
+    #[test]
+    fn web_upload_within_one_window_is_unaffected() {
+        let mut m = Machine::<u8>::new();
+        m.open_web();
+        let id = m.begin(WEB, signed_newer(), Ok(()), None).unwrap();
+        for _ in 0..3 {
+            assert!(m.may_continue(id));
+        }
     }
 
     #[test]

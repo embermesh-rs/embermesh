@@ -212,8 +212,8 @@ mod tests {
             (Some("gdf"), OtaStart::RebootToDfu),
             (Some("GDFU-1"), OtaStart::RebootToDfu),
             (Some("xgdfu-1"), OtaStart::RebootToDfu),
-            (Some("gdfu-"), gdfu),
-            (Some("gdfu-1"), gdfu),
+            (Some("gdfu-"), gdfu.clone()),
+            (Some("gdfu-1"), gdfu.clone()),
             (Some("gdfu-1.0.0"), gdfu),
         ] {
             assert_eq!(nrf52_ota_start(v, 7), want, "{v:?}");
