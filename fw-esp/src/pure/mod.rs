@@ -6,6 +6,7 @@
 //! The chip-neutral modules are shared with the nRF firmware, included from `fw-nrf/src/pure` by
 //! path, so both firmwares keep one copy of them.
 
+pub mod battery_adc;
 #[path = "../../../fw-nrf/src/pure/blink.rs"]
 pub mod blink;
 pub mod board_hw;

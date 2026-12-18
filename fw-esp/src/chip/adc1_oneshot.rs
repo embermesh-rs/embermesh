@@ -1,5 +1,6 @@
-//! One-shot readings of an ADC1 pad while the entropy source holds ADC1 (feature `tdeck-ui`: the
-//! T-Deck's battery divider on GPIO4, ADC1 channel 3).
+//! One-shot readings of an ADC1 pad while the entropy source holds ADC1 (the T-Deck's battery
+//! divider on GPIO4, ADC1 channel 3, with feature `tdeck-ui`; the Heltec boards' on GPIO1,
+//! channel 0, `chip::battery`).
 //!
 //! The entropy source (`rng`, esp-hal's `TrngSource`) owns ADC1 for the whole run: the digital
 //! controller samples it continuously (`SENS.SAR_MEAS1_MUX.SAR1_DIG_FORCE`, the SAR timer), and
@@ -224,6 +225,8 @@ pub(crate) const CONVERT_MAX_US: u64 = 50;
 const _: () = assert!(CONVERT_MAX_US >= 30 && CONVERT_MAX_US * 9 < 1000);
 
 #[cfg(target_os = "none")]
+pub(crate) use hw::efuse_calibration;
+#[cfg(target_os = "none")]
 pub use hw::{ReadError, lend_faulted, read_channel};
 
 #[cfg(target_os = "none")]
@@ -234,6 +237,19 @@ mod hw {
 
     use super::{CONVERT_MAX_US, I2C_REGS, Regs, oneshot, restored};
     use crate::chip::rng;
+
+    /// The eFuse calibration of ADC1 at 11 dB, `None` on a chip without one.
+    pub(crate) fn efuse_calibration() -> Option<super::Calibration> {
+        use esp_hal::analog::adc::Attenuation;
+        use esp_hal::efuse::{
+            AdcCalibUnit, rtc_calib_cal_code, rtc_calib_cal_mv, rtc_calib_init_code,
+        };
+        super::Calibration::from_efuse(
+            rtc_calib_init_code(AdcCalibUnit::ADC1, Attenuation::_11dB),
+            rtc_calib_cal_code(AdcCalibUnit::ADC1, Attenuation::_11dB),
+            rtc_calib_cal_mv(AdcCalibUnit::ADC1, Attenuation::_11dB),
+        )
+    }
 
     /// The RTC RAM word that says a lend could not be put back (its magic; any other value is no
     /// marker).

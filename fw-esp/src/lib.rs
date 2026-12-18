@@ -1265,6 +1265,7 @@ where
         parked,
         uart0_pins,
         off_pin,
+        battery,
         #[cfg(feature = "rs232-bridge")]
         bridge_uart,
     } = board;
@@ -1726,6 +1727,14 @@ where
     }
     #[cfg(not(feature = "light-sleep"))]
     let _ = wake;
+    // The battery divider's reading, on a board whose spec has one (`B::SPEC` is a constant, so
+    // the other boards' images do not carry the task); the KISS modem has no use for it.
+    if let Some(bs) = const { B::SPEC.battery }
+        && let Some(hw) = battery
+        && Ro::KIND != RoleKind::KissModem
+    {
+        spawn!(spawner, "battery", chip::battery::battery_task(bs, hw));
+    }
     // The KISS modem keeps every LED dark (they were parked off by `BoardDef::take`).
     if Ro::KIND != RoleKind::KissModem {
         spawn!(spawner, "led", board::led_task(leds));

@@ -29,7 +29,9 @@ use esp_hal::gpio::{AnyPin, Level, Output, OutputConfig};
 use heapless::String;
 
 use crate::chip::ChipParts;
+use crate::chip::battery::BatteryHw;
 use crate::chip::temp;
+use crate::pure::battery_adc::BatterySpec;
 use crate::pure::blink::{
     HEARTBEAT_ON_MS, HEARTBEAT_PERIOD_MS, find_lit, find_next_change_ms, flash_end, flash_left_ms,
     heartbeat_lit,
@@ -91,6 +93,10 @@ pub struct BoardSpec {
     /// ([`crate::pure::board_hw::psram_verdict`]). For boards whose images run on more than one
     /// pin map with the same flash layout (the Heltec V3, V4 and V4-R8).
     pub efuse_guard: bool,
+    /// The battery divider on GPIO1 (ADC1 channel 0) the battery task reads
+    /// ([`crate::chip::battery`]); `None` for a board without one, or with its own reading (the
+    /// T-Deck's `tdeck::battery`).
+    pub battery: Option<BatterySpec>,
 }
 
 /// The LoRa radio's SPI bus and pins, type-erased so the radio task is one concrete type for
@@ -170,6 +176,8 @@ pub struct BoardParts {
     /// A pin driven to a fixed level just before deep sleep that the board only knows at boot
     /// (the Heltec V4's FEM control line, after its probe), held before the spec's `off_pins`.
     pub off_pin: Option<(u8, Level)>,
+    /// The battery divider's pins, on a board whose spec has a [`BoardSpec::battery`].
+    pub battery: Option<BatteryHw>,
     /// The RS-232 bridge's UART (feature `rs232-bridge`), on a board that has one.
     #[cfg(feature = "rs232-bridge")]
     pub bridge_uart: Option<crate::bridge::uart::BridgeUartHw>,
@@ -413,14 +421,15 @@ impl Board for EspBoard {
         self.spec.manufacturer
     }
 
-    /// The XIAO has no divider, and the RAK3112's and the Heltec boards' are on ADC1, which the
-    /// entropy source holds for the whole run: not read. The T-Deck (feature `tdeck-ui`) borrows ADC1 for its reading: the last
-    /// one, at most `tdeck::battery::PERIOD_SECS` old.
+    /// The XIAO has no divider, and the RAK3112's is on ADC1, which the entropy source holds for
+    /// the whole run: not read. The T-Deck (feature `tdeck-ui`) and the Heltec boards
+    /// ([`BoardSpec::battery`]) borrow ADC1 for their reading: the last one, at most 30 s old.
     fn battery_mv(&mut self) -> Option<u16> {
         #[cfg(feature = "tdeck-ui")]
-        return crate::tdeck::battery::mv();
-        #[cfg(not(feature = "tdeck-ui"))]
-        None
+        if let Some(mv) = crate::tdeck::battery::mv() {
+            return Some(mv);
+        }
+        crate::chip::battery::mv()
     }
 
     fn mcu_temperature_c(&mut self) -> Option<f32> {

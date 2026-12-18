@@ -13,8 +13,8 @@
 //! | wired link (CP2102) | UART0: TX 43, RX 44, 115200 baud |
 //! | LED (white) | 35, active high: the TX LED (MeshCore `P_LORA_TX_LED=35`) |
 //! | user button (PRG) | 0, active low (an RTC GPIO: wakes from deep sleep) |
-//! | never driven | Vext 36, ADC_Ctrl 37, OLED 17/18/21, GPS 26/47/48 |
-//! | battery | GPIO1 / ADC1: not measured (ADC1 is held by the entropy source) |
+//! | never driven | Vext 36, OLED 17/18/21, GPS 26/47/48 |
+//! | battery | GPIO1 = ADC1 channel 0, 100k/390k divider; GPIO37 switches it, polarity probed at boot (`chip::battery`; ADC1 is borrowed from the entropy source per reading) |
 //!
 //! The SX1262 runs a 1.8 V TCXO on DIO3, its DC-DC regulator, boosted RX gain and a 140 mA
 //! current limit (MeshCore `SX126X_CURRENT_LIMIT=140`), all of which the radio driver applies to
@@ -32,6 +32,7 @@ use heapless::Vec;
 use crate::board::{
     BoardDef, BoardParts, BoardSpec, Leds, LoraPins, Uart0Pins, set_leds_active_high,
 };
+use crate::chip::battery::BatteryHw;
 use crate::chip::{ChipParts, chip_parts};
 use crate::pure::board_hw::HeltecVariant;
 use crate::pure::partition::{XIAO_ESP32S3_BONDS, XIAO_ESP32S3_LFS, XIAO_ESP32S3_OTA};
@@ -91,6 +92,7 @@ pub const SPEC: BoardSpec = BoardSpec {
     wired: VARIANT.wired(),
     marker: Some(VARIANT.names()),
     efuse_guard: true,
+    battery: Some(VARIANT.battery()),
 };
 
 // No FEM: the chip's own 22 dBm, ZephCore's default.
@@ -132,6 +134,7 @@ impl BoardDef for HeltecV3 {
                 rx: p.GPIO44.into(),
             }),
             off_pin: None,
+            battery: Some(BatteryHw::new(p.GPIO1, Some(p.GPIO37.into()))),
             // GPIO43 and GPIO44 are the wired link: no RS-232 bridge on this board.
             #[cfg(feature = "rs232-bridge")]
             bridge_uart: None,
