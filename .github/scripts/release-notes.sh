@@ -54,7 +54,7 @@ Debug-only images (bring-up, the P-256 self-test and the \`-dev\` builds) are no
 NOTES
 if [ -n "$untested" ]; then
   printf '### Untested boards\n\n'
-  printf 'These boards are new: they have not been tested on hardware, or not soaked yet. Expect bugs, and please report what you find.\n\n'
+  printf 'These boards are new: they have not been tested on hardware, or not soaked yet. Expect bugs, and please report what you find with a [hardware test report](https://github.com/%s/issues/new?template=hardware-test-report.yml), whether it works or not.\n\n' "$repo"
   printf '%s\n' "$untested" | while IFS= read -r title; do printf -- '- %s\n' "$title"; done
   printf '\n'
 fi
