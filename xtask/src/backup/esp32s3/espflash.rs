@@ -658,6 +658,32 @@ pub fn parse_board_info(raw: &[u8]) -> Result<ChipInfo> {
     })
 }
 
+/// Whether `info` (a new `board-info` read) is still the chip with MAC `want`: an ESP32-S3
+/// that reports `want`.
+///
+/// # Errors
+///
+/// Another chip, or another MAC.
+pub fn same_chip(want: &[u8; 6], info: &ChipInfo) -> Result<()> {
+    if info.chip != ESP32S3 {
+        return Err(Error::from(format!(
+            "the board behind the port is now an {}, not the ESP32-S3 {}: was another board \
+             plugged in? This step was not run",
+            info.chip,
+            mac_colon(want)
+        )));
+    }
+    if info.mac != *want {
+        return Err(Error::from(format!(
+            "the board behind the port now reports MAC {}, not {}: was another board plugged \
+             in? This step was not run",
+            mac_colon(&info.mac),
+            mac_colon(want)
+        )));
+    }
+    Ok(())
+}
+
 /// Parses the output of `esptool read-mem <addr>`: exactly one line `0x<addr> = 0x<value>`, as
 /// esptool 5 prints it (`cmds.read_mem`: `f"{address:#010x} = {value:#010x}"`); the other lines
 /// (`Connecting...`, the chip name) are ignored. The output is bounded like `board-info`'s.
@@ -827,6 +853,9 @@ pub struct Espflash {
     link: Link,
     /// On a USB-UART bridge: the device the by-id port led to when it was checked.
     device: Option<PathBuf>,
+    /// On a USB-UART bridge: the MAC of the chip the job is for, read again before every step
+    /// that writes ([`Espflash::check_chip_before_write`]).
+    mac: Option<[u8; 6]>,
     layout: &'static Layout,
     /// An empty private directory the tool runs in, so it finds no config file or project of the
     /// caller's working directory (it reads `espflash.toml` and `Cargo.toml` there).
@@ -865,19 +894,21 @@ impl Espflash {
             port,
             link: Link::UsbJtag,
             device: None,
+            mac: None,
             layout,
             cwd: tool_cwd()?,
         })
     }
 
     /// The board behind the USB-UART bridge `port` (from [`uart_port`]), whose flash is
-    /// `layout`.
+    /// `layout`, with the chip `mac`. Every step that writes first checks that the chip behind
+    /// the port still reports `mac`.
     ///
     /// # Errors
     ///
     /// The private working directory cannot be made.
-    pub fn over_uart(port: UartPort, layout: &'static Layout) -> Result<Espflash> {
-        Espflash::over_uart_with("espflash", find_esptool(), port, layout)
+    pub fn over_uart(port: UartPort, layout: &'static Layout, mac: [u8; 6]) -> Result<Espflash> {
+        Espflash::over_uart_with("espflash", find_esptool(), port, layout, mac)
     }
 
     /// [`Espflash::over_uart`] with other programs; for tests of the argument checks.
@@ -886,11 +917,35 @@ impl Espflash {
         esptool: impl Into<OsString>,
         port: UartPort,
         layout: &'static Layout,
+        mac: [u8; 6],
     ) -> Result<Espflash> {
         let mut t = Espflash::with_programs(program, esptool, port.by_id, layout)?;
         t.link = Link::UartBridge;
         t.device = Some(port.device);
+        t.mac = Some(mac);
         Ok(t)
+    }
+
+    /// Over a USB-UART bridge, before every step that writes or erases: reads `board-info` again
+    /// and refuses unless the chip is still the ESP32-S3 with the job's MAC. The by-id name of a
+    /// CP2102 often carries the same serial (`0001`) on every board, so [`Espflash::check_port`]
+    /// alone cannot tell that another board was plugged in mid-job. On the USB-Serial-JTAG port
+    /// nothing is done: its by-id name carries the MAC.
+    ///
+    /// # Errors
+    ///
+    /// The board does not answer, or it is another chip; the step was not run then.
+    fn check_chip_before_write(&self) -> Result<()> {
+        let Some(want) = self.mac.filter(|_| self.link == Link::UartBridge) else {
+            return Ok(());
+        };
+        let out = capture_max(&mut self.command("board-info", &[])?, limit::INFO, MAX_INFO)
+            .map_err(|e| {
+                Error::from(format!(
+                    "espflash board-info, the check of the chip before a write: {e}"
+                ))
+            })?;
+        same_chip(&want, &parse_board_info(&out)?)
     }
 
     /// Checks that `espflash` is installed and new enough.
@@ -1173,25 +1228,30 @@ impl EspTool for Espflash {
             .len();
         let len = u32::try_from(len).map_err(|_| Error::from("file too large"))?;
         check_in_flash(self.layout, addr, len)?;
+        self.check_chip_before_write()?;
         self.run("write-bin", &[hex(addr), absolute(file)], limit::WRITE)
     }
 
     fn erase_flash(&self) -> Result<()> {
+        self.check_chip_before_write()?;
         self.run("erase-flash", &[], limit::ERASE)
     }
 
     fn erase_region(&self, addr: u32, len: u32) -> Result<()> {
         check_erase_window(self.layout, addr, len)?;
+        self.check_chip_before_write()?;
         self.run("erase-region", &[hex(addr), hex(len)], limit::ERASE)
     }
 
     fn erase_otadata(&self, addr: u32, len: u32) -> Result<()> {
         check_otadata_window(self.layout, addr, len)?;
+        self.check_chip_before_write()?;
         self.run("erase-region", &[hex(addr), hex(len)], limit::ERASE)
     }
 
     fn erase_blank(&self, addr: u32, len: u32) -> Result<()> {
         check_blank_window(self.layout, addr, len)?;
+        self.check_chip_before_write()?;
         self.run("erase-region", &[hex(addr), hex(len)], limit::ERASE)
     }
 
@@ -1205,6 +1265,7 @@ impl EspTool for Espflash {
                 self.layout.board
             )));
         }
+        self.check_chip_before_write()?;
         self.clear_force_download()?;
         self.run(
             "flash",
@@ -1765,9 +1826,14 @@ mod tests {
         let p = link(&d, CP2102, "/dev/null");
         let u = uart_port_in(&d, Path::new("/dev"), &p).unwrap();
         // The programs do not exist: a call that got past the port check fails to spawn.
-        let t =
-            Espflash::over_uart_with("/nonexistent/espflash", "/nonexistent/esptool", u, &XIAO_S3)
-                .unwrap();
+        let t = Espflash::over_uart_with(
+            "/nonexistent/espflash",
+            "/nonexistent/esptool",
+            u,
+            &XIAO_S3,
+            MAC,
+        )
+        .unwrap();
         let e = t.board_info().unwrap_err().to_string();
         assert!(!e.contains("another device"), "{e}");
         link(&d, CP2102, "/dev/zero");
@@ -1791,7 +1857,8 @@ mod tests {
         let p = link(&d, CP2102, "/dev/null");
         let u = uart_port_in(&d, Path::new("/dev"), &p).unwrap();
         // `false` exits 1: any esptool run would fail.
-        let t = Espflash::over_uart_with("/nonexistent/espflash", "false", u, &XIAO_S3).unwrap();
+        let t =
+            Espflash::over_uart_with("/nonexistent/espflash", "false", u, &XIAO_S3, MAC).unwrap();
         let jtag = Espflash::with_programs(
             "/nonexistent/espflash",
             "false",
@@ -1854,6 +1921,121 @@ mod tests {
             ]
         );
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A stand-in `espflash` in `dir`: it appends its subcommand to `dir/log`, prints
+    /// `dir/info` for `board-info`, and succeeds.
+    fn fake_espflash(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join("espflash");
+        fs::write(
+            &p,
+            "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$1\" >> \"$d/log\"\n\
+             if [ \"$1\" = board-info ]; then cat \"$d/info\"; fi\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+        p
+    }
+
+    /// What the stand-in ran, one subcommand a line, and forgets it.
+    fn ran(dir: &Path) -> Vec<String> {
+        let log = fs::read_to_string(dir.join("log")).unwrap_or_default();
+        let _ = fs::remove_file(dir.join("log"));
+        log.lines().map(str::to_owned).collect()
+    }
+
+    /// Over a bridge, every step that writes or erases reads the chip's MAC first and is not run
+    /// when another board answers; on the USB-Serial-JTAG port (whose name carries the MAC) the
+    /// step runs without that read.
+    #[test]
+    fn over_a_bridge_every_write_checks_the_chip_first() {
+        let d = by_id_dir("recheck");
+        let p = link(&d, CP2102, "/dev/null");
+        let tools = tmpdir("recheck-tools");
+        let program = fake_espflash(&tools);
+        let file = tools.join("data.bin");
+        fs::write(&file, [0u8; 0x1000]).unwrap();
+        let (elf, table) = (tools.join("a.elf"), tools.join("t.csv"));
+        let u = uart_port_in(&d, Path::new("/dev"), &p).unwrap();
+        let t = Espflash::over_uart_with(&program, "false", u, &XIAO_S3, MAC).unwrap();
+        type Step<'a> = (&'a str, Box<dyn Fn(&Espflash) -> Result<()> + 'a>);
+        let steps: Vec<Step<'_>> = vec![
+            ("write-bin", Box::new(|t| t.write_bin(0x1_0000, &file))),
+            ("erase-flash", Box::new(|t| t.erase_flash())),
+            (
+                "erase-region",
+                Box::new(|t| t.erase_region(0x3A_0000, 0x1000)),
+            ),
+            (
+                "erase-region",
+                Box::new(|t| t.erase_otadata(0xD000, 0x2000)),
+            ),
+            (
+                "erase-region",
+                Box::new(|t| t.erase_blank(0x1_0000, 0x1000)),
+            ),
+            ("flash", Box::new(|t| t.flash_elf(&elf, &table, "8mb"))),
+        ];
+        // The same chip: the read, then the step.
+        fs::write(tools.join("info"), INFO).unwrap();
+        for (sub, step) in &steps {
+            step(&t).unwrap();
+            assert_eq!(ran(&tools), ["board-info", *sub], "{sub}");
+        }
+        // Another board on the same port name: refused after the read, the step never runs.
+        let other = INFO.replace("02:00:00:ab:cd:ef", "02:00:00:ab:cd:e0");
+        fs::write(tools.join("info"), &other).unwrap();
+        for (sub, step) in &steps {
+            let e = step(&t).unwrap_err().to_string();
+            assert!(
+                e.contains("now reports MAC 02:00:00:AB:CD:E0, not 02:00:00:AB:CD:EF")
+                    && e.contains("not run"),
+                "{sub}: {e}"
+            );
+            assert_eq!(ran(&tools), ["board-info"], "{sub}");
+        }
+        // Another chip, and an answer that is not understood.
+        fs::write(tools.join("info"), INFO.replace("esp32s3", "esp32c3")).unwrap();
+        let e = t.write_bin(0x1_0000, &file).unwrap_err().to_string();
+        assert!(e.contains("now an ESP32-C3"), "{e}");
+        fs::write(tools.join("info"), "garbage\n").unwrap();
+        assert!(t.erase_flash().is_err());
+        assert_eq!(ran(&tools), ["board-info", "board-info"]);
+        // The reads do not check (they change nothing).
+        fs::write(tools.join("info"), &other).unwrap();
+        t.read_flash(0, 0x1000, &tools.join("out.bin")).unwrap();
+        assert_eq!(ran(&tools), ["read-flash"]);
+        // On the USB-Serial-JTAG port, the step runs alone.
+        let jtag = Espflash::with_programs(&program, "false", file.clone(), &XIAO_S3).unwrap();
+        jtag.write_bin(0x1_0000, &file).unwrap();
+        assert_eq!(ran(&tools), ["write-bin"]);
+        let _ = fs::remove_dir_all(&d);
+        let _ = fs::remove_dir_all(&tools);
+    }
+
+    #[test]
+    fn same_chip_wants_an_esp32s3_with_the_mac() {
+        let info = parse_board_info(INFO.as_bytes()).unwrap();
+        same_chip(&MAC, &info).unwrap();
+        let mut other = MAC;
+        other[0] ^= 2;
+        assert!(
+            same_chip(&other, &info)
+                .unwrap_err()
+                .to_string()
+                .contains("now reports MAC")
+        );
+        let c3 = ChipInfo {
+            chip: "ESP32-C3".into(),
+            ..info
+        };
+        assert!(
+            same_chip(&MAC, &c3)
+                .unwrap_err()
+                .to_string()
+                .contains("ESP32-C3")
+        );
     }
 
     #[test]

@@ -109,9 +109,13 @@ fn target_refusal(l: &Layout, size: u32, mac: &[u8; 6], info: &ChipInfo) -> Opti
         PsramCheck::Unread { expected } => {
             eprintln!(
                 "warning: the chip's embedded PSRAM is unknown, so it was not checked against \
-                 {}'s ({}); the image's own boot check still stops it on the wrong chip",
+                 {}'s ({}). What still stands is the flash size check (it tells an 8 MB board \
+                 such as the V3 from a 16 MB one such as the V4) and the image's own boot guard \
+                 (it halts the image only on a chip whose octal PSRAM does not fit it): make \
+                 sure this is a {}",
                 l.board,
-                expected.label()
+                expected.label(),
+                l.board
             );
             None
         }
@@ -892,14 +896,31 @@ fn rules_spec(board: Board) -> Result<&'static em_flashrules::BoardSpec> {
         .ok_or_else(|| Error::from(format!("the flash rules do not know {board}")))
 }
 
-/// Whether `board` has a board marker in its app descriptor, which tells it from another board
-/// with the same partition table (the RAK3112 and the T-Deck, the Heltec V4 and V4-R8). The XIAO
-/// ESP32-S3 has none: its images carry no marker, and it is the plain board of its table.
+/// The windows that make a node's partition table "ours" for the ESP32-S3 layout `l` (the bond
+/// store and `/lfs`, which [`check_table`] compares), with the flash size; `None` for a layout
+/// that is not an ESP32-S3's.
+fn table_key(l: &Layout) -> Option<[(u32, u32); 3]> {
+    Some([
+        window(l, "full.bin").ok()?,
+        window(l, "bond.bin").ok()?,
+        window(l, "lfs.bin").ok()?,
+    ])
+}
+
+/// Whether another ESP32-S3 board has `board`'s flash size, bond store and `/lfs` windows, so a
+/// node of either passes the other's table check ([`check_table`]) and only the active app's
+/// descriptor tells them apart: the XIAO ESP32-S3 and the Heltec V3 (8 MB), the RAK3112, the
+/// T-Deck, the Heltec V4 and V4-R8 (16 MB). A board without a marker (the XIAO, the RAK3112)
+/// still refuses a node whose app is marked for another board; a node with an unmarked app
+/// passes it as before ([`em_flashrules::esp_board_gate`]).
 fn shares_table(board: Board) -> bool {
-    matches!(
-        board,
-        Board::Rak3112 | Board::LilygoTdeck | Board::HeltecV3 | Board::HeltecV4 | Board::HeltecV4R8
-    )
+    let Some(key) = table_key(super::layout::layout(board)) else {
+        return false;
+    };
+    Board::ALL
+        .into_iter()
+        .filter(|b| *b != board)
+        .any(|b| table_key(super::layout::layout(b)) == Some(key))
 }
 
 /// Whether `board` is reached through a USB-UART bridge (the Heltec V3's CP2102), and so needs
@@ -957,7 +978,7 @@ pub fn check_port_arg(board: Board, serial: Option<&str>, port: Option<&Path>) -
 /// See [`check_port_arg`], [`port_for`] and [`uart_port`]; or the tool cannot be set up.
 fn open_tool(l: &'static Layout, mac: &[u8; 6], port: Option<&Path>) -> Result<Espflash> {
     match port {
-        Some(p) if needs_port(l.board) => Espflash::over_uart(uart_port(p)?, l),
+        Some(p) if needs_port(l.board) => Espflash::over_uart(uart_port(p)?, l, *mac),
         None if !needs_port(l.board) => Espflash::new(port_for(mac)?, l),
         _ => Err(check_port_arg(l.board, Some(&mac_colon(mac)), port)
             .err()
@@ -2465,7 +2486,8 @@ mod tests {
     fn our_table(l: &Layout) -> Vec<u8> {
         let (ba, bl) = window(l, "bond.bin").unwrap();
         let (la, ll) = window(l, "lfs.bin").unwrap();
-        let (s0, s1) = if shares_table(l.board) {
+        // The 16 MB boards' slots are larger than the 8 MB boards'.
+        let (s0, s1) = if window(l, "full.bin").unwrap().1 > 0x80_0000 {
             ((0x10000, 0x7C_6000), (0x7E_0000, 0x7B_C000))
         } else {
             ((0x10000, 0x1C_6000), (0x1E_0000, 0x1B_C000))
@@ -2583,12 +2605,16 @@ mod tests {
         let before = f.rig.flash();
         f.run(&FlashOpts::default()).unwrap();
         let calls = f.rig.sim.calls();
-        // The image is flashed first; only then is otadata erased, read back, and the board reset.
+        // The XIAO shares its table with the Heltec V3, so the active app's descriptor is read
+        // (otadata, then the slot's head). The image is flashed first; only then is otadata
+        // erased, read back, and the board reset.
         assert_eq!(
             calls,
             [
                 Call::BoardInfo,
                 Call::Read(0x8000, 0x1000),
+                Call::Read(0xD000, 0x2000),
+                Call::Read(0x1_0000, APP_HEAD_LEN),
                 Call::FlashElf,
                 Call::EraseOtadata(0xD000, 0x2000),
                 Call::Read(0xD000, 0x2000),
@@ -2614,6 +2640,8 @@ mod tests {
             [
                 Call::BoardInfo,
                 Call::Read(0x8000, 0x1000),
+                Call::Read(0xD000, 0x2000),
+                Call::Read(0x1_0000, APP_HEAD_LEN),
                 Call::FlashElf,
                 Call::Reset
             ]
@@ -2629,9 +2657,11 @@ mod tests {
         f.rig.sim.state().flash[0x8000..0x9000].copy_from_slice(&old);
         f.run(&FlashOpts::default()).unwrap();
         let calls = f.rig.sim.calls();
+        // The old table has no otadata: the head of its one app is read.
         assert_eq!(
             calls[2..],
             [
+                Call::Read(0x1_0000, APP_HEAD_LEN),
                 Call::FlashElf,
                 Call::EraseOtadata(0xD000, 0x2000),
                 Call::Read(0xD000, 0x2000),
@@ -3036,8 +3066,12 @@ mod tests {
             esp_app_board(&app_head(TDECK_PROJECT)[..PROJECT_AT]),
             AppBoard::None
         );
-        assert!(shares_table(Board::Rak3112) && shares_table(Board::LilygoTdeck));
-        assert!(!shares_table(Board::XiaoEsp32s3));
+        // Every ESP32-S3 board shares its table with another: the XIAO and the V3 (8 MB), the
+        // RAK3112, the T-Deck, the V4 and the V4-R8 (16 MB). No nRF board does.
+        for b in Board::ALL {
+            let esp = super::super::layout::layout(b).chip == ESP32S3;
+            assert_eq!(shares_table(b), esp, "{b}");
+        }
     }
 
     #[test]
@@ -3621,6 +3655,95 @@ mod tests {
         assert_eq!(calls.last(), Some(&Call::Reset));
     }
 
+    /// A XIAO rig whose `ota_0` holds an app named `project` (blank `otadata`, so it runs), and
+    /// a XIAO image to flash with the XIAO's table.
+    fn xiao_rig_running(tag: &str, project: &str) -> FlashRig {
+        let rig = Rig::new(tag, &XIAO_S3, MAC);
+        {
+            let mut s = rig.sim.state();
+            let n = APP_HEAD_LEN as usize;
+            s.flash[OTA0..OTA0 + n].copy_from_slice(&app_head(project));
+            s.flash[0xD000..0xF000].fill(0xFF);
+        }
+        let elf = rig.elf_in("xiao_esp32s3_repeater.elf");
+        let csv = rig.dir("t.csv");
+        fs::write(&csv, OTA_CSV).unwrap();
+        FlashRig { rig, elf, csv }
+    }
+
+    /// The XIAO ESP32-S3 has the Heltec V3's table: a XIAO image onto a node that runs a V3
+    /// image is refused, backup or not, and such a node cannot be backed up as a XIAO.
+    #[test]
+    fn a_xiao_image_is_refused_on_a_node_marked_for_the_v3() {
+        let f = xiao_rig_running("xiao-on-hv3", "embermesh-hv3-repeater");
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(
+            e.contains("marked for `hv3`") && e.contains("cargo xtask flash heltec-v3"),
+            "{e}"
+        );
+        f.rig.no_writes();
+        // With a backup too (the refusal comes before the backup is looked at).
+        let dir = f.rig.dir("any-backup");
+        fs::create_dir_all(&dir).unwrap();
+        let opts = FlashOpts {
+            backup: Some(&dir),
+            ..FlashOpts::default()
+        };
+        assert!(err(f.run(&opts)).contains("marked for `hv3`"));
+        f.rig.no_writes();
+        // The backup is refused by the label check, and so is the label check itself.
+        let e = err(f.rig.backup("b"));
+        assert!(e.contains("read it as `heltec-v3`"), "{e}");
+        let full = f.rig.flash();
+        let e = err(check_label(&XIAO_S3, &full, &MAC));
+        assert!(e.contains("read it as `heltec-v3`"), "{e}");
+        // The gate alone says the same.
+        let head = app_head("embermesh-hv3-companion");
+        assert!(err(board_gate(Board::XiaoEsp32s3, &head, &MAC)).contains("heltec-v3"));
+    }
+
+    /// A XIAO node with an unmarked image of ours (or none) still flashes and backs up as
+    /// before: the XIAO has no marker, so no backup is asked for.
+    #[test]
+    fn a_xiao_image_onto_an_unmarked_xiao_passes_as_before() {
+        for project in ["embermesh-repeater", "embermesh-companion"] {
+            let f = xiao_rig_running(&format!("xiao-on-xiao-{project}"), project);
+            check_label(&XIAO_S3, &f.rig.flash(), &MAC).unwrap();
+            f.run(&FlashOpts::default()).unwrap();
+            let calls = f.rig.sim.calls();
+            assert!(calls.contains(&Call::FlashElf), "{calls:?}");
+            assert_eq!(calls.last(), Some(&Call::Reset));
+        }
+        let f = xiao_rig_running("xiao-bk", "embermesh-repeater");
+        f.rig.backup("b").unwrap();
+        for head in [
+            app_head("embermesh-repeater"),
+            vec![0xFF; APP_HEAD_LEN as usize],
+        ] {
+            assert_eq!(
+                board_gate(Board::XiaoEsp32s3, &head, &MAC).unwrap(),
+                BoardGate::Pass
+            );
+        }
+        // A V3 image onto that XIAO node still needs its backup, as before.
+        let head = app_head("embermesh-repeater");
+        assert_eq!(
+            board_gate(Board::HeltecV3, &head, &MAC).unwrap(),
+            BoardGate::NeedsBackup
+        );
+    }
+
+    /// A XIAO image onto a Heltec V3's chip (same flash size, same table, an app without a
+    /// marker): refused by the chip's PSRAM before anything is read.
+    #[test]
+    fn a_xiao_flash_onto_a_v3_chip_is_refused_by_its_psram() {
+        let f = xiao_rig_running("xiao-on-v3chip", "fw-esp");
+        f.rig.sim.state().info.psram = Some(em_flashrules::EmbeddedPsram::Absent);
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(e.contains("looks like a heltec-v3"), "{e}");
+        assert_eq!(f.rig.sim.calls(), [Call::BoardInfo]);
+    }
+
     /// The PSRAM check of the V4 and V4-R8 on their USB-Serial-JTAG port: each refuses the
     /// other's chip, accepts its own, and only warns when the eFuse was not read.
     #[test]
@@ -3646,11 +3769,35 @@ mod tests {
             rig.sim.state().info.psram = None;
             check_target(&rig.sim, rig.l, &rig.mac).unwrap();
         }
-        // The boards that are not checked accept any reading.
-        for l in [&XIAO_S3, &RAK3112, &LILYGO_TDECK] {
-            let rig = Rig::new(&format!("ps-{}", l.board), l, MAC);
-            rig.sim.state().info.psram = Some(P::Absent);
+        // The RAK3112 is not checked: it accepts any reading.
+        let rig = Rig::new("ps-rak3112", &RAK3112, MAC);
+        for p in [P::Absent, P::Quad2M, P::Octal8M] {
+            rig.sim.state().info.psram = Some(p);
             check_target(&rig.sim, rig.l, &rig.mac).unwrap();
+        }
+        // The XIAO ESP32-S3 and the T-Deck expect octal PSRAM: a V3's chip (none) or a V4's
+        // (quad) is refused before anything is read, an octal one passes, an unread one warns.
+        for (l, other, looks) in [
+            (&XIAO_S3, P::Absent, "heltec-v3"),
+            (&XIAO_S3, P::Quad2M, "heltec-v4"),
+            (&LILYGO_TDECK, P::Absent, "heltec-v3"),
+            (&LILYGO_TDECK, P::Quad2M, "heltec-v4"),
+        ] {
+            let rig = Rig::new(&format!("ps-{}-{looks}", l.board), l, MAC);
+            rig.sim.state().info.psram = Some(other);
+            let e = err(check_target(&rig.sim, rig.l, &rig.mac));
+            assert!(
+                e.contains(&format!("looks like a {looks}, not a {}", l.board))
+                    && e.contains(P::Octal8M.label())
+                    && e.contains("Nothing was written"),
+                "{e}"
+            );
+            assert!(err(rig.backup("b")).contains(looks));
+            rig.no_writes();
+            for ok in [Some(P::Octal8M), Some(P::Octal16M), None] {
+                rig.sim.state().info.psram = ok;
+                check_target(&rig.sim, rig.l, &rig.mac).unwrap();
+            }
         }
     }
 
