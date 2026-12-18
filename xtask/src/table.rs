@@ -622,50 +622,51 @@ const ESP_BASE: u32 = 0x10000;
 /// Raised from 1246 to 1247 KiB for ZephCore 1.19.1's `prefs.json`: `fwd_filter` is now always
 /// written, and the Radiacode `rad`/`rad_int` settings are kept and saved so a node moved from
 /// ZephCore and back loses none: measured 1,276,112 bytes (CI stand-in key).
+/// Raised from 1247 to 1248 KiB for the battery reading of the Heltec boards: the RNG's ADC lend
+/// path (the RNG gives ADC1 to the battery task for a reading) is compiled on every board, with
+/// the board spec's battery field: measured 1,277,056 bytes against 1,276,496 before (CI stand-in
+/// key, the XIAO ESP32-S3 companion).
 /// The RAK3112 companion has the same features (BLE, the OTA hotspot and the companion's WiFi: both
 /// boards have the 8 MB PSRAM), so it shares this target: its first build measured 1,265,808 bytes
-/// (1236 KiB) with the CI stand-in key.
-const ESP_COMPANION_TARGET: u32 = 1247;
-// The Heltec WiFi LoRa 32 targets (KiB). The first builds were measured as dev builds (no OTA key,
-// `espflash` app size) before the battery reading; CI builds them with its stand-in OTA key, which
-// adds 0.05 to 0.75 KiB. Each target is the measured size plus that 0.75 KiB, rounded up to the
-// KiB, plus 2 KiB for the battery reading still to come (the ADC, its divider switch and the
-// telemetry paths). The V3's images measured 2.6 to 6.3 KiB larger than the V4's, so the two
-// boards have targets of their own; the V4-R8 shares the V4's but for its companion. They are to be
-// measured again, keyed, once the battery reading is in.
+/// (1236 KiB) with the CI stand-in key, 1,277,088 bytes with the battery reading's shared code.
+const ESP_COMPANION_TARGET: u32 = 1248;
+// The Heltec WiFi LoRa 32 targets (KiB): each is the largest image it covers, measured with the
+// battery reading in and the CI stand-in OTA key, rounded up to the next KiB. The V3's images are
+// larger than the V4's, so the two boards have targets of their own; the V4-R8 shares the V4's but
+// for its companion.
 /// Warn target (KiB) of the Heltec V3 companion: BLE and the OTA hotspot, without the companion's
-/// WiFi (the V3's ESP32-S3FN8 has no PSRAM for it). Measured 1,242,336 bytes (1213.2 KiB).
-const HELTEC_V3_COMPANION_TARGET: u32 = 1216;
+/// WiFi (the V3's ESP32-S3FN8 has no PSRAM for it). Measured 1,246,640 bytes (1217.4 KiB).
+const HELTEC_V3_COMPANION_TARGET: u32 = 1218;
 /// Warn target (KiB) of the Heltec V4 companion: BLE and the OTA hotspot, without the companion's
-/// WiFi (the V4's 2 MB quad PSRAM is too small for it). Measured 1,236,304 bytes (1207.3 KiB).
-const HELTEC_V4_COMPANION_TARGET: u32 = 1211;
+/// WiFi (the V4's 2 MB quad PSRAM is too small for it). Measured 1,240,432 bytes (1211.4 KiB).
+const HELTEC_V4_COMPANION_TARGET: u32 = 1212;
 /// Warn target (KiB) of the Heltec V4-R8 companion: the XIAO's companion (BLE, the OTA hotspot and
 /// the companion's WiFi on the 8 MB octal PSRAM) with the Heltec board code (the FEM probe and
-/// switching, the eFuse PSRAM guard). Measured 1,278,240 bytes (1248.3 KiB), over
-/// [`ESP_COMPANION_TARGET`], hence its own target.
-const HELTEC_V4R8_COMPANION_TARGET: u32 = 1252;
+/// switching, the eFuse PSRAM guard, the battery reading). Measured 1,282,528 bytes (1252.5 KiB),
+/// over [`ESP_COMPANION_TARGET`], hence its own target.
+const HELTEC_V4R8_COMPANION_TARGET: u32 = 1253;
 /// Warn target (KiB) of the Heltec V3 repeater and room server (WiFi OTA, as
-/// [`ESP_OTA_TARGET`]). Measured: the repeater 885,184 bytes (864.4 KiB), which sets it, the room
-/// server 865,792 bytes (845.5 KiB).
-const HELTEC_V3_OTA_TARGET: u32 = 868;
+/// [`ESP_OTA_TARGET`]). Measured: the repeater 890,080 bytes (869.2 KiB), which sets it, the room
+/// server 870,592 bytes (850.2 KiB).
+const HELTEC_V3_OTA_TARGET: u32 = 870;
 /// Warn target (KiB) of the Heltec V4 and V4-R8 repeater and room server (WiFi OTA, as
-/// [`ESP_OTA_TARGET`], plus the FEM code). Measured: the repeaters 878,784 bytes (V4, 858.2 KiB,
-/// which sets it) and 878,480 bytes (V4-R8), the room servers 859,552 and 859,184 bytes.
-const HELTEC_V4_OTA_TARGET: u32 = 861;
+/// [`ESP_OTA_TARGET`], plus the FEM code). Measured: the repeaters 883,904 bytes (V4, 863.2 KiB,
+/// which sets it) and 883,520 bytes (V4-R8), the room servers 864,464 and 864,064 bytes.
+const HELTEC_V4_OTA_TARGET: u32 = 864;
 /// Warn target (KiB) of the Heltec V3 sensor and KISS modem (no WiFi, as [`ESP_TARGET`]).
-/// Measured: the sensor 449,664 bytes (439.1 KiB), which sets it, the KISS modem 308,336 bytes
-/// (301.1 KiB).
-const HELTEC_V3_TARGET: u32 = 442;
+/// Measured: the sensor 455,088 bytes (444.4 KiB), which sets it, the KISS modem 308,944 bytes
+/// (301.7 KiB).
+const HELTEC_V3_TARGET: u32 = 445;
 /// Warn target (KiB) of the Heltec V4 and V4-R8 sensor and KISS modem (no WiFi, as
-/// [`ESP_TARGET`]). Measured: the sensors 443,216 bytes (V4, 432.8 KiB, which sets it) and
-/// 442,912 bytes (V4-R8), the KISS modems 302,928 and 302,704 bytes.
-const HELTEC_V4_TARGET: u32 = 436;
-/// Warn target (KiB) of the Heltec V3 observer (as [`ESP_OBSERVER_TARGET`]). Measured 1,022,560
-/// bytes (998.6 KiB).
-const HELTEC_V3_OBSERVER_TARGET: u32 = 1002;
+/// [`ESP_TARGET`]). Measured: the sensors 449,296 bytes (V4, 438.8 KiB, which sets it) and
+/// 448,960 bytes (V4-R8), the KISS modems 303,760 and 303,504 bytes.
+const HELTEC_V4_TARGET: u32 = 439;
+/// Warn target (KiB) of the Heltec V3 observer (as [`ESP_OBSERVER_TARGET`]). Measured 1,027,424
+/// bytes (1003.3 KiB).
+const HELTEC_V3_OBSERVER_TARGET: u32 = 1004;
 /// Warn target (KiB) of the Heltec V4 and V4-R8 observers (as [`ESP_OBSERVER_TARGET`]). Measured
-/// 1,019,856 bytes (V4, 996.0 KiB, which sets it) and 1,019,440 bytes (V4-R8).
-const HELTEC_V4_OBSERVER_TARGET: u32 = 999;
+/// 1,025,248 bytes (V4, 1001.2 KiB, which sets it) and 1,024,752 bytes (V4-R8).
+const HELTEC_V4_OBSERVER_TARGET: u32 = 1002;
 /// Warn target (KiB) of the ESP32-S3 repeater and room server (no uplink): 825 to 827 KiB with
 /// WiFi OTA (the target dates from 866 to 868 KiB). The WiFi driver blobs and the TCP/IP stack add
 /// about 380 KiB, the OTA slot writer, the package and image-key checks and the hotspot's session

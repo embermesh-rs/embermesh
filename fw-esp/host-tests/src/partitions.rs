@@ -1,14 +1,16 @@
 //! The partition tables in `fw-esp/partitions/` against the windows the firmware is built with.
 
 use crate::pure::partition::{
-    APP_ALIGN, BONDS_LEN, Entry, LFS_LEN, LILYGO_TDECK_BONDS, LILYGO_TDECK_LFS, LILYGO_TDECK_OTA,
-    OtaParts, Part, RAK3112_BONDS, RAK3112_LFS, RAK3112_OTA, Row, SECTOR, XIAO_ESP32S3_BONDS,
-    XIAO_ESP32S3_LFS, XIAO_ESP32S3_OTA, check_layout, check_ota_layout, find, rows,
+    APP_ALIGN, BONDS_LEN, Entry, HELTEC_V3_BONDS, HELTEC_V3_LFS, HELTEC_V3_OTA, LFS_LEN,
+    LILYGO_TDECK_BONDS, LILYGO_TDECK_LFS, LILYGO_TDECK_OTA, OtaParts, Part, RAK3112_BONDS,
+    RAK3112_LFS, RAK3112_OTA, Row, SECTOR, XIAO_ESP32S3_BONDS, XIAO_ESP32S3_LFS, XIAO_ESP32S3_OTA,
+    check_layout, check_ota_layout, find, rows,
 };
 
 const XIAO: &str = include_str!("../../partitions/xiao_esp32s3.csv");
 const RAK: &str = include_str!("../../partitions/rak3112.csv");
 const TDECK: &str = include_str!("../../partitions/lilygo_tdeck.csv");
+const HELTEC_V3: &str = include_str!("../../partitions/heltec_v3.csv");
 
 /// The bootloader's partition table sits at 0x8000; the first partition starts after it.
 const TABLE_END: u32 = 0x9000;
@@ -110,6 +112,54 @@ fn rak3112_windows_match_the_table() {
 }
 
 #[test]
+fn heltec_v3_windows_match_the_table() {
+    check_window(HELTEC_V3, HELTEC_V3_BONDS);
+    check_window(HELTEC_V3, HELTEC_V3_LFS);
+    check_table(HELTEC_V3, 0x80_0000);
+    check_ota_rows(HELTEC_V3, &HELTEC_V3_OTA);
+    // ZephCore's V3 map (`partitions.overlay`): slot0 at 0x10000 for 0x3C6000, the settings NVS
+    // (our bond store) at 0x79C000 for 0x4000, /lfs at 0x7A0000 for 0x60000, up to the end of the
+    // 8 MB flash. ota_1 is ours: the first 64 KiB page after ota_0, up to the bond store.
+    let app = row(HELTEC_V3, "ota_0");
+    assert_eq!(
+        (app.kind, app.offset, app.len),
+        ("app", 0x1_0000, 0x3C_6000)
+    );
+    let app = row(HELTEC_V3, "ota_1");
+    assert_eq!((app.offset, app.len), (0x3E_0000, 0x3B_C000));
+    let bonds = row(HELTEC_V3, "bonds");
+    assert_eq!((bonds.offset, bonds.len), (0x79_C000, 0x4000));
+    let lfs = row(HELTEC_V3, "lfs");
+    assert_eq!((lfs.offset, lfs.len, lfs.subtype), (0x7A_0000, 0x6_0000, "littlefs"));
+    assert_eq!(lfs.offset + lfs.len, 0x80_0000);
+}
+
+#[test]
+fn the_v3_and_xiao_tables_refuse_each_other() {
+    let (v, x) = (entries(HELTEC_V3), entries(XIAO));
+    assert_eq!(
+        check_layout(HELTEC_V3_BONDS, HELTEC_V3_LFS, 0x80_0000, v.iter().copied()),
+        Ok(())
+    );
+    assert_eq!(
+        check_ota_layout(&HELTEC_V3_OTA, 0x80_0000, v.iter().copied()),
+        Ok(())
+    );
+    assert!(check_layout(HELTEC_V3_BONDS, HELTEC_V3_LFS, 0x80_0000, x.iter().copied()).is_err());
+    assert!(check_ota_layout(&HELTEC_V3_OTA, 0x80_0000, x.iter().copied()).is_err());
+    assert!(
+        check_layout(
+            XIAO_ESP32S3_BONDS,
+            XIAO_ESP32S3_LFS,
+            0x80_0000,
+            v.iter().copied()
+        )
+        .is_err()
+    );
+    assert!(check_ota_layout(&XIAO_ESP32S3_OTA, 0x80_0000, v.iter().copied()).is_err());
+}
+
+#[test]
 fn the_tdeck_table_is_the_rak3112_table() {
     // The T-Deck runs ZephCore's 16 MB map, byte for byte the RAK3112's file.
     assert_eq!(TDECK, RAK);
@@ -125,10 +175,14 @@ fn the_tdeck_table_is_the_rak3112_table() {
 
 #[test]
 fn both_tables_share_the_image_limit() {
-    // The build's ESP32-S3 size limit (xtask) is the smallest slot of either board: the XIAO's
+    // The build's ESP32-S3 size limit (xtask) is the smallest slot of any board: the XIAO's
     // ota_1.
-    let limit = XIAO_ESP32S3_OTA.max_image().min(RAK3112_OTA.max_image());
+    let limit = XIAO_ESP32S3_OTA
+        .max_image()
+        .min(RAK3112_OTA.max_image())
+        .min(HELTEC_V3_OTA.max_image());
     assert_eq!(limit, 0x1B_C000);
+    assert_eq!(HELTEC_V3_OTA.max_image(), 0x3B_C000);
     assert_eq!(RAK3112_OTA.max_image(), 0x7B_C000);
 }
 

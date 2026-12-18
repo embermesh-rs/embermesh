@@ -143,9 +143,13 @@ pub const RAK3112_FILES: &[FileSpec] = &[
 /// Files of the LilyGo T-Deck: the RAK3112's (the same 16 MB partition table).
 pub const LILYGO_TDECK_FILES: &[FileSpec] = RAK3112_FILES;
 
-/// Files of the Heltec WiFi LoRa 32 V3 (8 MB flash): the XIAO ESP32-S3's (the same partition
-/// table).
-pub const HELTEC_V3_FILES: &[FileSpec] = XIAO_S3_FILES;
+/// Files of the Heltec WiFi LoRa 32 V3 (8 MB flash). The bond store and `/lfs` sit where ZephCore's
+/// V3 keeps its settings partition and `/lfs`, at the top of the flash (not the XIAO's windows).
+pub const HELTEC_V3_FILES: &[FileSpec] = &[
+    spec("lfs.bin", Space::EspFlash, 0x7A_0000, 0x6_0000),
+    spec("bond.bin", Space::EspFlash, 0x79_C000, 0x4000),
+    spec("full.bin", Space::EspFlash, 0x0, 0x80_0000),
+];
 /// Files of the Heltec WiFi LoRa 32 V4 (16 MB flash): the RAK3112's.
 pub const HELTEC_V4_FILES: &[FileSpec] = RAK3112_FILES;
 /// Files of the Heltec WiFi LoRa 32 V4-R8 (16 MB flash): the RAK3112's.
@@ -261,9 +265,21 @@ mod tests {
             layout("heltec-t1").unwrap().files
         );
         assert!(layout("t096").is_none());
-        // The Heltec WiFi LoRa 32 boards use the XIAO's (V3) and the RAK3112's (V4, V4-R8)
-        // partition tables.
-        assert_eq!(layout("heltec-v3").unwrap().files, XIAO_S3_FILES);
+        // The Heltec V3 has its own windows (ZephCore's V3 map), the V4 and V4-R8 the RAK3112's
+        // partition table.
+        let v3 = layout("heltec-v3").unwrap();
+        assert_eq!(v3.files, HELTEC_V3_FILES);
+        assert_ne!(v3.files, XIAO_S3_FILES);
+        assert_eq!(v3.file("bond.bin").unwrap().addr, 0x79_C000);
+        assert_eq!(v3.file("lfs.bin").unwrap().addr, 0x7A_0000);
+        assert_eq!(
+            v3.file("full.bin").unwrap().size,
+            layout("xiao-esp32s3")
+                .unwrap()
+                .file("full.bin")
+                .unwrap()
+                .size
+        );
         for b in ["heltec-v4", "heltec-v4r8"] {
             assert_eq!(layout(b).unwrap().files, RAK3112_FILES, "{b}");
             assert_eq!(layout(b).unwrap().chip, ESP32S3, "{b}");

@@ -423,8 +423,8 @@ pub const TDECK_PROJECT_NAME: &str = pure::board_hw::TDECK_NAMES.companion;
 
 /// The app descriptor's project name for the role this image is built as on `spec`'s board.
 ///
-/// A board with a marker ([`BoardSpec::marker`]: the T-Deck and the Heltec boards, which share a
-/// partition table with another board) names itself, `embermesh-<alias>-<role>`, so a flasher
+/// A board with a marker ([`BoardSpec::marker`]: the T-Deck, the Heltec V4 and V4-R8, which share
+/// a partition table with another board, and the Heltec V3) names itself, `embermesh-<alias>-<role>`, so a flasher
 /// can tell its images apart. Those boards have no uplink or bridge images (`cargo xtask` builds
 /// none, and the longest such name would not fit); a build of one for checks carries the plain
 /// role's name, which still names the right board. Every other board's image is
@@ -2084,8 +2084,9 @@ macro_rules! firmware {
 macro_rules! __firmware {
     ($board:ty, $role:ty, $blank:expr, $kind:expr, $link:expr, $extra_heap:block) => {
         // The T-Deck and Heltec images name the board in the app descriptor's project name
-        // ([`project_name`], from the spec's marker): they share a partition table with another
-        // board, so `cargo xtask flash` tells them apart by it (`em-flashrules`). Feature
+        // ([`project_name`], from the spec's marker): most share a partition table with another
+        // board, so `cargo xtask flash` tells them apart by it (`em-flashrules`); the V3's marker
+        // also refuses an image for another board on a V3 node. Feature
         // `tdeck-ui` builds the T-Deck companion alone: another board's binary, or another role,
         // built with it fails here.
         #[cfg(feature = "tdeck-ui")]

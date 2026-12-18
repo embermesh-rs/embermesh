@@ -167,7 +167,8 @@ espflash flash --chip esp32s3 --flash-size 8mb \
   target/xtensa-esp32s3-none-elf/release/xiao_esp32s3_repeater
 ```
 
-Use `--flash-size 16mb` and `partitions/rak3112.csv` for the RAK3112. The USB-Serial-JTAG drops
+Use `--flash-size 16mb` and `partitions/rak3112.csv` for the RAK3112, and `partitions/heltec_v3.csv`
+(8 MB, ZephCore's V3 offsets) for the Heltec V3. The USB-Serial-JTAG drops
 output until a host opens the port. Opening it with DTR/RTS toggled resets the chip; a terminal
 that opens it with RTS low and DTR high does not (pyserial: set `dtr = True`, `rts = False` before
 `open()`). A reset by a flashing tool reads as `Unknown` in `get pwrmgt.bootreason` (ZephCore has

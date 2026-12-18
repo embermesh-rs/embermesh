@@ -1262,11 +1262,15 @@ differences:
   - **V3 wired link.** The V3's USB port is a CP2102 on UART0 at 115200 baud, as in ZephCore, not
     the chip's USB-Serial-JTAG port. `cargo xtask` needs `--port` for it (see
     [flashing.md](flashing.md#heltec-wifi-lora-32-v3-heltec-v3-cp2102-port)).
-  - **V3 flash layout.** The V3 uses the XIAO ESP32-S3's 8 MB partition table, with the bond store
-    at `0x39C000` and `/lfs` at `0x3A0000`. ZephCore's V3 has them at `0x79C000` and `0x7A0000`. A
-    node moved in place from ZephCore does not keep its data and gets a new identity, unless you
-    copy the key with `get prv.key` and `set prv.key`. The V4 and V4-R8 use ZephCore's 16 MB
-    offsets, as the RAK3112 does.
+  - **V3 flash layout.** The V3 has its own 8 MB partition table (`fw-esp/partitions/heltec_v3.csv`),
+    with the bond store at `0x79C000` and `/lfs` at `0x7A0000`, where ZephCore's V3 keeps its
+    settings partition and `/lfs` (its `partitions.overlay`), and `ota_0` at ZephCore's slot0
+    (`0x10000`). A node moved in place from ZephCore keeps `/lfs` (identity, prefs, contacts), as on
+    the XIAO ESP32-S3. The offsets are checked against ZephCore's V3 overlay by the host tests; the
+    round trip has not been run on a V3. The XIAO's table is not the V3's: `cargo xtask` refuses a
+    V3 image on a XIAO node (the XIAO's table and image) and a XIAO image on a V3 node (by the V3
+    image's board marker), besides the eFuse PSRAM check. The V4 and V4-R8 use ZephCore's 16 MB
+    offsets (bond store `0xF9C000`, `/lfs` `0xFA0000`), as the RAK3112 does.
   - **No companion WiFi on the V3 and V4.** ZephCore's V3 companion has WiFi (with 110 contacts).
   - **No light sleep.** The CPU idles between events; `get pm` replies
     `Error: no light sleep on this build`. ZephCore holds the radio's lines across light sleep on

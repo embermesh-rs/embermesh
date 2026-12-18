@@ -118,8 +118,9 @@ pub const LILYGO_TDECK: Layout = Layout {
     implemented: true,
 };
 
-/// The Heltec WiFi LoRa 32 V3 (8 MB flash): the XIAO ESP32-S3's partition table. Its USB port is
-/// a CP2102 UART bridge, reached with `--port` (see `esp32s3::needs_port`).
+/// The Heltec WiFi LoRa 32 V3 (8 MB flash): its own partition table, with the bond store and
+/// `/lfs` where ZephCore's V3 keeps them (0x79C000, 0x7A0000), so an in-place upgrade keeps
+/// `/lfs`. Its USB port is a CP2102 UART bridge, reached with `--port` (see `esp32s3::needs_port`).
 pub const HELTEC_V3: Layout = Layout {
     board: Board::HeltecV3,
     chip: ESP32S3,
@@ -329,7 +330,10 @@ mod tests {
         assert_eq!(at(&RAK3112, "full.bin"), (0, 0x100_0000));
         assert_eq!(at(&RAK3112, "lfs.bin"), (0xFA_0000, 0x6_0000));
         assert_eq!(at(&RAK3112, "bond.bin"), (0xF9_C000, 0x4000));
-        for l in [&XIAO_S3, &RAK3112] {
+        assert_eq!(at(&HELTEC_V3, "full.bin"), (0, 0x80_0000));
+        assert_eq!(at(&HELTEC_V3, "lfs.bin"), (0x7A_0000, 0x6_0000));
+        assert_eq!(at(&HELTEC_V3, "bond.bin"), (0x79_C000, 0x4000));
+        for l in [&XIAO_S3, &RAK3112, &HELTEC_V3] {
             assert_eq!(l.chip, ESP32S3);
             let (full, size) = at(l, "full.bin");
             for n in ["lfs.bin", "bond.bin"] {
@@ -419,10 +423,19 @@ mod tests {
             (&XIAO_S3, "xiao_esp32s3.csv"),
             (&RAK3112, "rak3112.csv"),
             (&LILYGO_TDECK, "lilygo_tdeck.csv"),
+            (&HELTEC_V3, "heltec_v3.csv"),
+            (&HELTEC_V4, "rak3112.csv"),
+            (&HELTEC_V4R8, "rak3112.csv"),
         ] {
             let text = std::fs::read_to_string(dir.join(file)).unwrap();
             check(l, &text);
         }
+        // The two 8 MB tables refuse each other's layout: the V3's windows are ZephCore's V3
+        // map, the XIAO's ZephCore's XIAO map.
+        let v3 = std::fs::read_to_string(dir.join("heltec_v3.csv")).unwrap();
+        let xiao = std::fs::read_to_string(dir.join("xiao_esp32s3.csv")).unwrap();
+        assert!(check_csv(&XIAO_S3, &v3).is_err());
+        assert!(check_csv(&HELTEC_V3, &xiao).is_err());
     }
 
     #[test]
@@ -435,6 +448,7 @@ mod tests {
             (&XIAO_S3, "xiao_esp32s3.csv"),
             (&RAK3112, "rak3112.csv"),
             (&LILYGO_TDECK, "lilygo_tdeck.csv"),
+            (&HELTEC_V3, "heltec_v3.csv"),
         ] {
             let text = std::fs::read_to_string(dir.join(file)).unwrap();
             let row = |name: &str| -> (u32, u32) {
