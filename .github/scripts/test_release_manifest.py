@@ -142,6 +142,11 @@ class Table(unittest.TestCase):
                for r in ("repeater", "companion", "room-server", "sensor", "kiss")}
         self.assertEqual(by_board["rak4631"], nrf)
         self.assertEqual(by_board["rak3112"], by_board["xiao-esp32s3"])
+        # The Heltec WiFi LoRa 32 boards have the six node roles and no uplink images.
+        heltec = ({("esp-merged", r) for r in ("companion", "repeater", "room-server", "sensor", "kiss", "observer")}
+                  | {("esp-ota", r) for r in ("companion", "repeater", "room-server", "observer")})
+        for b in ("heltec-v3", "heltec-v4", "heltec-v4r8"):
+            self.assertEqual(by_board[b], heltec, b)
         self.assertEqual(by_board["lilygo-tdeck"], {("esp-merged", "companion"), ("esp-ota", "companion")})
         tools = {(kind, board) for _, kind, board in rm.tool_table()}
         self.assertTrue({("maint-dfu", "rak4631"), ("wipe-dfu", "rak4631"), ("wipe-uf2", "rak4631")} <= tools)

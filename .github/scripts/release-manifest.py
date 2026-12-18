@@ -48,6 +48,14 @@ ESP_BOARDS = {
     "xiao_esp32s3": "xiao-esp32s3",
     "rak3112": "rak3112",  # untested
 }
+# The Heltec WiFi LoRa 32 boards (all untested): the six node roles, without the uplink images.
+HELTEC_BOARDS = {
+    "heltec_v3": "heltec-v3",
+    "heltec_v4": "heltec-v4",
+    "heltec_v4r8": "heltec-v4r8",
+}
+HELTEC_MERGED = ["companion", "repeater", "room_server", "sensor", "kiss", "observer"]
+HELTEC_OTA = ["companion", "repeater", "room_server", "observer"]
 # The LilyGo T-Deck (untested) has the companion only.
 TDECK_PREFIX, TDECK_BOARD = "lilygo_tdeck", "lilygo-tdeck"
 # file-name role -> manifest role (the names `cargo xtask` uses)
@@ -83,6 +91,11 @@ def table():
         for r in ESP_MERGED:
             yield f"{prefix}_{r}-merged.bin", "esp-merged", board, ROLE[r]
         for r in ESP_OTA:
+            yield f"{prefix}_{r}.ota", "esp-ota", board, ROLE[r]
+    for prefix, board in HELTEC_BOARDS.items():
+        for r in HELTEC_MERGED:
+            yield f"{prefix}_{r}-merged.bin", "esp-merged", board, ROLE[r]
+        for r in HELTEC_OTA:
             yield f"{prefix}_{r}.ota", "esp-ota", board, ROLE[r]
     yield f"{TDECK_PREFIX}_companion-merged.bin", "esp-merged", TDECK_BOARD, ROLE["companion"]
     yield f"{TDECK_PREFIX}_companion.ota", "esp-ota", TDECK_BOARD, ROLE["companion"]

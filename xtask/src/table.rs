@@ -132,6 +132,15 @@ pub enum Board {
     LilygoTdeck,
     /// Heltec Mesh Node T096 (nRF52840, SX1262 behind a KCT8103L PA/LNA). Released, as the T1.
     HeltecT096,
+    /// Heltec WiFi LoRa 32 V3 (ESP32-S3FN8: 8 MB flash, no PSRAM; the USB port is a CP2102 UART
+    /// bridge, not the chip's own USB). Released, marked untested.
+    HeltecV3,
+    /// Heltec WiFi LoRa 32 V4 (ESP32-S3R2: 16 MB flash, 2 MB quad PSRAM; native USB-Serial-JTAG).
+    /// Released, marked untested.
+    HeltecV4,
+    /// Heltec WiFi LoRa 32 V4-R8 (ESP32-S3R8: 16 MB flash, 8 MB octal PSRAM; another pinout than
+    /// the V4). Released, marked untested.
+    HeltecV4R8,
 }
 
 impl Board {
@@ -148,7 +157,7 @@ impl Board {
     }
 
     /// Every board, in table order.
-    pub const ALL: [Board; 11] = [
+    pub const ALL: [Board; 14] = [
         Board::Xiao,
         Board::HeltecT1,
         Board::Rak3401,
@@ -160,6 +169,9 @@ impl Board {
         Board::Rak4631,
         Board::LilygoTdeck,
         Board::HeltecT096,
+        Board::HeltecV3,
+        Board::HeltecV4,
+        Board::HeltecV4R8,
     ];
 
     /// Canonical command-line name.
@@ -176,6 +188,9 @@ impl Board {
             Board::Rak4631 => "rak4631",
             Board::LilygoTdeck => "lilygo-tdeck",
             Board::HeltecT096 => "heltec-t096",
+            Board::HeltecV3 => "heltec-v3",
+            Board::HeltecV4 => "heltec-v4",
+            Board::HeltecV4R8 => "heltec-v4r8",
         }
     }
 
@@ -189,7 +204,12 @@ impl Board {
             | Board::Xiao54
             | Board::XiaoEsp32s3
             | Board::HeltecT096 => BoardStatus::Released,
-            Board::Rak3112 | Board::Rak4631 | Board::LilygoTdeck => BoardStatus::Untested,
+            Board::Rak3112
+            | Board::Rak4631
+            | Board::LilygoTdeck
+            | Board::HeltecV3
+            | Board::HeltecV4
+            | Board::HeltecV4R8 => BoardStatus::Untested,
             Board::Xiao54Lr2021 => BoardStatus::Unreleased,
         }
     }
@@ -208,6 +228,9 @@ impl Board {
             Board::Rak4631 => "RAK4631 WisBlock",
             Board::LilygoTdeck => "LilyGo T-Deck",
             Board::HeltecT096 => "Heltec Mesh Node T096",
+            Board::HeltecV3 => "Heltec WiFi LoRa 32 V3",
+            Board::HeltecV4 => "Heltec WiFi LoRa 32 V4",
+            Board::HeltecV4R8 => "Heltec WiFi LoRa 32 V4-R8",
         }
     }
 
@@ -227,7 +250,10 @@ impl Board {
             | Board::Xiao54Lr2021
             | Board::XiaoEsp32s3
             | Board::Rak3112
-            | Board::LilygoTdeck => None,
+            | Board::LilygoTdeck
+            | Board::HeltecV3
+            | Board::HeltecV4
+            | Board::HeltecV4R8 => None,
         }
     }
 
@@ -246,6 +272,9 @@ impl Board {
             Board::Rak4631 => "rak4631",
             Board::LilygoTdeck => "tdeck",
             Board::HeltecT096 => "t096",
+            Board::HeltecV3 => "hv3",
+            Board::HeltecV4 => "hv4",
+            Board::HeltecV4R8 => "hv4r8",
         }
     }
 
@@ -263,7 +292,12 @@ impl Board {
     pub const fn chip(self) -> Chip {
         match self {
             Board::Xiao54 | Board::Xiao54Lr2021 => Chip::Nrf54l15,
-            Board::XiaoEsp32s3 | Board::Rak3112 | Board::LilygoTdeck => Chip::Esp32s3,
+            Board::XiaoEsp32s3
+            | Board::Rak3112
+            | Board::LilygoTdeck
+            | Board::HeltecV3
+            | Board::HeltecV4
+            | Board::HeltecV4R8 => Chip::Esp32s3,
             _ => Chip::Nrf52840,
         }
     }
@@ -592,6 +626,12 @@ const ESP_BASE: u32 = 0x10000;
 /// boards have the 8 MB PSRAM), so it shares this target: its first build measured 1,265,808 bytes
 /// (1236 KiB) with the CI stand-in key.
 const ESP_COMPANION_TARGET: u32 = 1247;
+/// Warn target (KiB) of the Heltec V3 and V4 companions: BLE and the OTA hotspot, without the
+/// companion's WiFi (the V3 has no PSRAM and the V4's 2 MB quad PSRAM is too small for it), so
+/// they come out smaller than [`ESP_COMPANION_TARGET`]. Set to that target for now, which cannot
+/// fire early; it is to be lowered to the first measured build (with the CI stand-in key) plus a
+/// small margin.
+const ESP_COMPANION_NOWIFI_TARGET: u32 = ESP_COMPANION_TARGET;
 /// Warn target (KiB) of the ESP32-S3 repeater and room server (no uplink): 825 to 827 KiB with
 /// WiFi OTA (the target dates from 866 to 868 KiB). The WiFi driver blobs and the TCP/IP stack add
 /// about 380 KiB, the OTA slot writer, the package and image-key checks and the hotspot's session
@@ -802,8 +842,8 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 881;
 const ESP_TDECK_TARGET: u32 = 2096;
 
 use Board::{
-    HeltecT1, HeltecT096, LilygoTdeck, Rak3112, Rak3401, Rak4631, Techo, Xiao, Xiao54,
-    Xiao54Lr2021, XiaoEsp32s3,
+    HeltecT1, HeltecT096, HeltecV3, HeltecV4, HeltecV4R8, LilygoTdeck, Rak3112, Rak3401, Rak4631,
+    Techo, Xiao, Xiao54, Xiao54Lr2021, XiaoEsp32s3,
 };
 use Role::{
     Bringup, Companion, Kiss, Maint, Observer, P256Selftest, Repeater, RepeaterBridgeEspnow,
@@ -819,7 +859,7 @@ const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::
 /// (as `repeater-uplink` is the `repeater` with feature `wifi`): add a [`Role`] (whose
 /// [`Role::base`] is the node role it runs, so OTA packages stay interchangeable), a `fw-esp`
 /// binary with its `[[bin]]` entry, and the row's size target.
-pub const IMAGES: [Image; 75] = [
+pub const IMAGES: [Image; 93] = [
     img(
         Xiao,
         Repeater,
@@ -1297,6 +1337,140 @@ pub const IMAGES: [Image; 75] = [
         ESP_BASE,
         ESP_BRIDGE_ESPNOW_TARGET,
     ),
+    // The Heltec WiFi LoRa 32 boards: the six node images each, released and marked untested.
+    // The V4-R8 has the 8 MB PSRAM the companion's WiFi needs; the V3 (no PSRAM) and the V4 (2 MB
+    // quad) do not, so their companions are BLE and the OTA hotspot only. No light sleep, uplink
+    // or bridge images.
+    img(
+        HeltecV3,
+        Companion,
+        "heltec_v3_companion",
+        &[Feature::Ota],
+        ESP_BASE,
+        ESP_COMPANION_NOWIFI_TARGET,
+    ),
+    img(
+        HeltecV3,
+        Repeater,
+        "heltec_v3_repeater",
+        &[Feature::Ota],
+        ESP_BASE,
+        ESP_OTA_TARGET,
+    ),
+    img(
+        HeltecV3,
+        RoomServer,
+        "heltec_v3_room_server",
+        &[Feature::Ota],
+        ESP_BASE,
+        ESP_OTA_TARGET,
+    ),
+    img(
+        HeltecV3,
+        Sensor,
+        "heltec_v3_sensor",
+        &[],
+        ESP_BASE,
+        ESP_TARGET,
+    ),
+    img(HeltecV3, Kiss, "heltec_v3_kiss", &[], ESP_BASE, ESP_TARGET),
+    img(
+        HeltecV3,
+        Observer,
+        "heltec_v3_observer",
+        &[Feature::Wifi],
+        ESP_BASE,
+        ESP_OBSERVER_TARGET,
+    ),
+    img(
+        HeltecV4,
+        Companion,
+        "heltec_v4_companion",
+        &[Feature::Ota],
+        ESP_BASE,
+        ESP_COMPANION_NOWIFI_TARGET,
+    ),
+    img(
+        HeltecV4,
+        Repeater,
+        "heltec_v4_repeater",
+        &[Feature::Ota],
+        ESP_BASE,
+        ESP_OTA_TARGET,
+    ),
+    img(
+        HeltecV4,
+        RoomServer,
+        "heltec_v4_room_server",
+        &[Feature::Ota],
+        ESP_BASE,
+        ESP_OTA_TARGET,
+    ),
+    img(
+        HeltecV4,
+        Sensor,
+        "heltec_v4_sensor",
+        &[],
+        ESP_BASE,
+        ESP_TARGET,
+    ),
+    img(HeltecV4, Kiss, "heltec_v4_kiss", &[], ESP_BASE, ESP_TARGET),
+    img(
+        HeltecV4,
+        Observer,
+        "heltec_v4_observer",
+        &[Feature::Wifi],
+        ESP_BASE,
+        ESP_OBSERVER_TARGET,
+    ),
+    img(
+        HeltecV4R8,
+        Companion,
+        "heltec_v4r8_companion",
+        &[Feature::Ota, Feature::CompanionWifi],
+        ESP_BASE,
+        ESP_COMPANION_TARGET,
+    ),
+    img(
+        HeltecV4R8,
+        Repeater,
+        "heltec_v4r8_repeater",
+        &[Feature::Ota],
+        ESP_BASE,
+        ESP_OTA_TARGET,
+    ),
+    img(
+        HeltecV4R8,
+        RoomServer,
+        "heltec_v4r8_room_server",
+        &[Feature::Ota],
+        ESP_BASE,
+        ESP_OTA_TARGET,
+    ),
+    img(
+        HeltecV4R8,
+        Sensor,
+        "heltec_v4r8_sensor",
+        &[],
+        ESP_BASE,
+        ESP_TARGET,
+    ),
+    img(
+        HeltecV4R8,
+        Kiss,
+        "heltec_v4r8_kiss",
+        &[],
+        ESP_BASE,
+        ESP_TARGET,
+    ),
+    img(
+        HeltecV4R8,
+        Observer,
+        "heltec_v4r8_observer",
+        &[Feature::Wifi],
+        ESP_BASE,
+        ESP_OBSERVER_TARGET,
+    ),
     // The T-Deck: the companion only, with the display; released, marked untested.
     img(
         LilygoTdeck,
@@ -1403,7 +1577,7 @@ mod tests {
                 count(Chip::Nrf54l15),
                 count(Chip::Esp32s3)
             ),
-            (29, 7, 21)
+            (29, 7, 39)
         );
     }
 
@@ -1429,7 +1603,12 @@ mod tests {
             let want = match i.board {
                 Board::Xiao => 0x27000,
                 Board::Xiao54 | Board::Xiao54Lr2021 => 0,
-                Board::XiaoEsp32s3 | Board::Rak3112 | Board::LilygoTdeck => 0x10000,
+                Board::XiaoEsp32s3
+                | Board::Rak3112
+                | Board::LilygoTdeck
+                | Board::HeltecV3
+                | Board::HeltecV4
+                | Board::HeltecV4R8 => 0x10000,
                 _ => 0x26000,
             };
             assert_eq!(i.base, want, "{}", i.bin);
@@ -1452,6 +1631,9 @@ mod tests {
                 Board::Rak4631 => "rak4631",
                 Board::LilygoTdeck => "lilygo_tdeck",
                 Board::HeltecT096 => "heltec_t096",
+                Board::HeltecV3 => "heltec_v3",
+                Board::HeltecV4 => "heltec_v4",
+                Board::HeltecV4R8 => "heltec_v4r8",
             };
             let want = format!("{prefix}_{}", i.role.name().replace('-', "_"));
             assert_eq!(i.bin, want);
@@ -1638,11 +1820,14 @@ mod tests {
                 "{}",
                 i.bin
             );
-            // The companion's WiFi exactly on the XIAO ESP32-S3 and RAK3112 companions (both have
-            // the PSRAM it needs; the T-Deck's has no WiFi).
+            // The companion's WiFi exactly on the XIAO ESP32-S3, RAK3112 and Heltec V4-R8 companions
+            // (they have the 8 MB PSRAM it needs; the Heltec V3 and V4 do not; the T-Deck's has no WiFi).
             assert_eq!(
                 i.features.contains(&Feature::CompanionWifi),
-                matches!(i.board, Board::XiaoEsp32s3 | Board::Rak3112) && i.role == Role::Companion,
+                matches!(
+                    i.board,
+                    Board::XiaoEsp32s3 | Board::Rak3112 | Board::HeltecV4R8
+                ) && i.role == Role::Companion,
                 "{}",
                 i.bin
             );
@@ -1878,6 +2063,12 @@ mod tests {
             ("tdeck", Board::LilygoTdeck),
             ("heltec-t096", Board::HeltecT096),
             ("t096", Board::HeltecT096),
+            ("heltec-v3", Board::HeltecV3),
+            ("hv3", Board::HeltecV3),
+            ("heltec-v4", Board::HeltecV4),
+            ("hv4", Board::HeltecV4),
+            ("heltec-v4r8", Board::HeltecV4R8),
+            ("hv4r8", Board::HeltecV4R8),
             ("rak4631", Board::Rak4631),
         ] {
             assert_eq!(Board::parse(s), Some(b), "{s}");
@@ -1892,7 +2083,7 @@ mod tests {
             .iter()
             .filter(|i| i.chip == Chip::Esp32s3 && i.shipped)
             .collect();
-        assert_eq!(esp.len(), 21);
+        assert_eq!(esp.len(), 39);
         // The one debug-only ESP32-S3 row: the T-Deck UI stress bench image.
         let bench: Vec<_> = IMAGES
             .iter()
@@ -1918,6 +2109,10 @@ mod tests {
                 }
                 // The station images: the upload page runs on the station, no hotspot.
                 Role::Observer | Role::RepeaterUplink | Role::RoomServerUplink => &[Feature::Wifi],
+                // The Heltec V3 and V4 have too little PSRAM for the companion's WiFi.
+                Role::Companion if matches!(i.board, Board::HeltecV3 | Board::HeltecV4) => {
+                    &[Feature::Ota]
+                }
                 Role::Companion => &[Feature::Ota, Feature::CompanionWifi],
                 // Light sleep on the RAK3112 servers that run no radio stack beyond the OTA hotspot.
                 Role::Repeater | Role::RoomServer if i.board == Board::Rak3112 => {
@@ -1945,7 +2140,14 @@ mod tests {
         assert_eq!(released(Board::XiaoEsp32s3), per_board);
         assert_eq!(released(Board::Rak3112), per_board);
         assert_eq!(released(Board::LilygoTdeck), 1);
-        assert_eq!(esp.iter().filter(|i| i.release).count(), 2 * per_board + 1);
+        // The three Heltec boards: the six node images each, all released.
+        for b in [Board::HeltecV3, Board::HeltecV4, Board::HeltecV4R8] {
+            assert_eq!(released(b), 6, "{b}");
+        }
+        assert_eq!(
+            esp.iter().filter(|i| i.release).count(),
+            2 * per_board + 1 + 18
+        );
         // The RAK3112 companion is the XIAO's companion on the other board: same features, same
         // target, released as untested too.
         let (xc, rc) = (
@@ -2029,6 +2231,98 @@ mod tests {
         assert_eq!(Board::Rak4631.name(), "rak4631");
         assert_eq!(Board::Rak4631.alias(), "rak4631");
         assert_eq!(Chip::Esp32s3.limit() - 0x10000, Chip::Esp32s3.fail_bytes());
+    }
+
+    /// The marker an ESP32-S3 image carries is `embermesh-<alias>-`, and the bins are told apart
+    /// by prefix (`heltec_v4_` against `heltec_v4r8_`): no board's `<prefix>_` starts another
+    /// board's bin.
+    #[test]
+    fn no_esp_bin_prefix_is_a_prefix_of_another_boards_bins() {
+        let boards: Vec<_> = Board::ALL
+            .into_iter()
+            .filter(|b| b.chip() == Chip::Esp32s3)
+            .collect();
+        for a in &boards {
+            let pre = format!("{}_", a.name().replace('-', "_"));
+            for i in IMAGES.iter().filter(|i| i.chip == Chip::Esp32s3) {
+                assert_eq!(i.bin.starts_with(&pre), i.board == *a, "{pre} vs {}", i.bin);
+            }
+            for b in boards.iter().filter(|b| *b != a) {
+                let other = format!("{}_", b.name().replace('-', "_"));
+                assert!(!other.starts_with(&pre), "{pre} vs {other}");
+                // The markers end in `-`, so an alias that extends another's stays distinct.
+                let (ma, mb) = (
+                    format!("embermesh-{}-", a.alias()),
+                    format!("embermesh-{}-", b.alias()),
+                );
+                assert!(!mb.starts_with(&ma), "{ma} vs {mb}");
+            }
+        }
+    }
+
+    /// The Heltec WiFi LoRa 32 rows: six released images per board, untested; the BLE-only
+    /// companions on the boards without the PSRAM for the companion's WiFi.
+    #[test]
+    fn heltec_wifi_lora_rows_are_released_as_untested() {
+        for (b, alias, title, pre, wifi) in [
+            (
+                Board::HeltecV3,
+                "hv3",
+                "Heltec WiFi LoRa 32 V3",
+                "heltec_v3",
+                false,
+            ),
+            (
+                Board::HeltecV4,
+                "hv4",
+                "Heltec WiFi LoRa 32 V4",
+                "heltec_v4",
+                false,
+            ),
+            (
+                Board::HeltecV4R8,
+                "hv4r8",
+                "Heltec WiFi LoRa 32 V4-R8",
+                "heltec_v4r8",
+                true,
+            ),
+        ] {
+            assert_eq!((b.alias(), b.title()), (alias, title));
+            assert_eq!(b.status(), BoardStatus::Untested);
+            assert_eq!(b.chip(), Chip::Esp32s3);
+            assert_eq!(b.sd_fwid(), None);
+            let rows: Vec<_> = IMAGES.iter().filter(|i| i.board == b).collect();
+            assert_eq!(rows.len(), 6, "{b}");
+            for role in [
+                "companion",
+                "repeater",
+                "room_server",
+                "sensor",
+                "kiss",
+                "observer",
+            ] {
+                let i = rows
+                    .iter()
+                    .find(|i| i.bin == format!("{pre}_{role}"))
+                    .unwrap();
+                assert!(i.shipped && i.release, "{}", i.bin);
+            }
+            let c = find(b, Role::Companion).unwrap();
+            assert_eq!(c.features.contains(&Feature::CompanionWifi), wifi);
+            assert_eq!(find(b, Role::Repeater).unwrap().target_kib, ESP_OTA_TARGET);
+            assert_eq!(find(b, Role::Sensor).unwrap().target_kib, ESP_TARGET);
+            assert_eq!(
+                find(b, Role::Observer).unwrap().target_kib,
+                ESP_OBSERVER_TARGET
+            );
+            for role in [
+                Role::RepeaterUplink,
+                Role::RepeaterBridgeRs232,
+                Role::RepeaterBridgeEspnow,
+            ] {
+                assert!(find(b, role).is_none(), "{b} {role}");
+            }
+        }
     }
 
     /// The ESP32-S3 size limit is the smallest OTA slot of the firmware's partition tables, and

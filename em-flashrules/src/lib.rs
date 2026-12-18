@@ -256,6 +256,49 @@ pub const BOARDS: &[BoardSpec] = &[
     },
     // The Heltec Mesh Node T096: the T1's layout (S140 6.1.1, app at 0x26000, no external flash).
     nrf52("heltec-t096", "t096", 0x2_6000),
+    // The Heltec WiFi LoRa 32 V3: the XIAO ESP32-S3's 8 MB partition table, so its images are
+    // told apart by the app descriptor's marker.
+    BoardSpec {
+        name: "heltec-v3",
+        alias: "hv3",
+        chip: Chip::Esp32s3,
+        flash_size: 0x80_0000,
+        app: Region::new(0, 0x80_0000),
+        data: &[
+            Region::new(0x39_C000, 0x4000),
+            Region::new(0x3A_0000, 0x6_0000),
+        ],
+        ext: None,
+        marker_prefix: Some("embermesh-hv3-"),
+    },
+    // The Heltec WiFi LoRa 32 V4 and V4-R8: the RAK3112's 16 MB partition table, marked like the
+    // T-Deck's. The two have another pin map, so each refuses the other's images.
+    BoardSpec {
+        name: "heltec-v4",
+        alias: "hv4",
+        chip: Chip::Esp32s3,
+        flash_size: 0x100_0000,
+        app: Region::new(0, 0x100_0000),
+        data: &[
+            Region::new(0xF9_C000, 0x4000),
+            Region::new(0xFA_0000, 0x6_0000),
+        ],
+        ext: None,
+        marker_prefix: Some("embermesh-hv4-"),
+    },
+    BoardSpec {
+        name: "heltec-v4r8",
+        alias: "hv4r8",
+        chip: Chip::Esp32s3,
+        flash_size: 0x100_0000,
+        app: Region::new(0, 0x100_0000),
+        data: &[
+            Region::new(0xF9_C000, 0x4000),
+            Region::new(0xFA_0000, 0x6_0000),
+        ],
+        ext: None,
+        marker_prefix: Some("embermesh-hv4r8-"),
+    },
 ];
 
 /// The board with canonical name or alias `name`.
@@ -856,13 +899,36 @@ mod tests {
                 assert!(d.end() <= u64::from(b.flash_size), "{}", b.name);
             }
         }
-        assert_eq!(BOARDS.len(), 11);
+        assert_eq!(BOARDS.len(), 14);
         for b in BOARDS {
             let want = matches!(b.name, "xiao-nrf52840" | "lilygo-techo");
             assert_eq!(b.ext, want.then(|| Region::new(0, 0x20_0000)), "{}", b.name);
         }
         assert_eq!(board("nope"), None);
         assert_eq!(board(""), None);
+    }
+
+    /// The Heltec WiFi LoRa 32 boards share a partition table with another board (the V3 the
+    /// XIAO's, the V4 and V4-R8 the RAK3112's) and tell themselves apart by the marker.
+    #[test]
+    fn the_heltec_boards_share_a_table_and_carry_a_marker() {
+        let xiao = board("xiaos3").unwrap();
+        let rak = board("rak3112").unwrap();
+        for (name, alias, same, prefix) in [
+            ("heltec-v3", "hv3", xiao, "embermesh-hv3-"),
+            ("heltec-v4", "hv4", rak, "embermesh-hv4-"),
+            ("heltec-v4r8", "hv4r8", rak, "embermesh-hv4r8-"),
+        ] {
+            let b = board(name).unwrap();
+            assert_eq!(board(alias), Some(b));
+            assert_eq!(b.chip, Chip::Esp32s3);
+            assert_eq!(
+                (b.flash_size, b.app, b.data),
+                (same.flash_size, same.app, same.data),
+                "{name}"
+            );
+            assert_eq!(b.marker_prefix, Some(prefix));
+        }
     }
 
     #[test]

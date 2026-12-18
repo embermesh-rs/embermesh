@@ -143,8 +143,16 @@ pub const RAK3112_FILES: &[FileSpec] = &[
 /// Files of the LilyGo T-Deck: the RAK3112's (the same 16 MB partition table).
 pub const LILYGO_TDECK_FILES: &[FileSpec] = RAK3112_FILES;
 
+/// Files of the Heltec WiFi LoRa 32 V3 (8 MB flash): the XIAO ESP32-S3's (the same partition
+/// table).
+pub const HELTEC_V3_FILES: &[FileSpec] = XIAO_S3_FILES;
+/// Files of the Heltec WiFi LoRa 32 V4 (16 MB flash): the RAK3112's.
+pub const HELTEC_V4_FILES: &[FileSpec] = RAK3112_FILES;
+/// Files of the Heltec WiFi LoRa 32 V4-R8 (16 MB flash): the RAK3112's.
+pub const HELTEC_V4R8_FILES: &[FileSpec] = RAK3112_FILES;
+
 /// Every board, in the order of `xtask`'s `Board::ALL`.
-pub static LAYOUTS: [Layout; 11] = [
+pub static LAYOUTS: [Layout; 14] = [
     Layout {
         board: "xiao-nrf52840",
         chip: NRF52840,
@@ -200,6 +208,21 @@ pub static LAYOUTS: [Layout; 11] = [
         chip: NRF52840,
         files: T096_FILES,
     },
+    Layout {
+        board: "heltec-v3",
+        chip: ESP32S3,
+        files: HELTEC_V3_FILES,
+    },
+    Layout {
+        board: "heltec-v4",
+        chip: ESP32S3,
+        files: HELTEC_V4_FILES,
+    },
+    Layout {
+        board: "heltec-v4r8",
+        chip: ESP32S3,
+        files: HELTEC_V4R8_FILES,
+    },
 ];
 
 /// The layout of the board called `name`, if there is one.
@@ -238,6 +261,14 @@ mod tests {
             layout("heltec-t1").unwrap().files
         );
         assert!(layout("t096").is_none());
+        // The Heltec WiFi LoRa 32 boards use the XIAO's (V3) and the RAK3112's (V4, V4-R8)
+        // partition tables.
+        assert_eq!(layout("heltec-v3").unwrap().files, XIAO_S3_FILES);
+        for b in ["heltec-v4", "heltec-v4r8"] {
+            assert_eq!(layout(b).unwrap().files, RAK3112_FILES, "{b}");
+            assert_eq!(layout(b).unwrap().chip, ESP32S3, "{b}");
+        }
+        assert!(layout("hv3").is_none() && layout("hv4r8").is_none());
     }
 
     #[test]

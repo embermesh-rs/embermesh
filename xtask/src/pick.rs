@@ -92,7 +92,14 @@ const NRF52_BOARDS: &[Board] = &[
 ];
 
 /// The ESP32-S3 boards: they all show the chip's USB-Serial-JTAG identity.
-const ESP_BOARDS: &[Board] = &[Board::XiaoEsp32s3, Board::Rak3112, Board::LilygoTdeck];
+/// The Heltec V3 is not among them: its USB port is a CP2102 UART bridge with another identity.
+const ESP_BOARDS: &[Board] = &[
+    Board::XiaoEsp32s3,
+    Board::Rak3112,
+    Board::LilygoTdeck,
+    Board::HeltecV4,
+    Board::HeltecV4R8,
+];
 
 /// The XIAO nRF54L15 boards behind the XIAO's on-board CMSIS-DAP probe.
 const NRF54_BOARDS: &[Board] = &[Board::Xiao54, Board::Xiao54Lr2021];
