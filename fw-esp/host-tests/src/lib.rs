@@ -16,6 +16,9 @@ extern crate std;
 pub mod pure;
 
 #[cfg(test)]
+mod heltec_pins;
+
+#[cfg(test)]
 mod partitions;
 
 #[cfg(test)]
