@@ -1147,6 +1147,7 @@ write goes on. Do not look for a way around a refusal; get the right file instea
 | `E_ESP_SECURE_BOOT` | The app of a merged image carries a secure-boot signature block. EmberMesh's releases are not signed, so the layout of the web flasher refuses it instead of cutting the signature off |
 | `E_ESP_NODE_TABLE` | An app `.bin`, but the node's partition table is missing, invalid or EmberMesh's own, so there is no slot for it. Use the `-merged.bin` |
 | `E_ESP_APP_SLOT_SIZE` | The app is larger than its slot |
+| `E_ESP_OTHER_BOARD` | The node runs an EmberMesh image marked for another board (its app descriptor names that board, for example `embermesh-tdeck-companion`) that shares this board's partition table. An image for this board would drive the other board's pins. Flash the other board's image, or use that board's name. Refused with or without a backup |
 | `E_UF2_MALFORMED` | A bad UF2 file (magic, block size, alignment, numbering or duplicate blocks) |
 | `E_UF2_FAMILY` | A UF2 block that is not for the nRF52840 |
 | `E_UF2_BASE` | The lowest address is not the board's app base. The file is for another bootloader layout or board |

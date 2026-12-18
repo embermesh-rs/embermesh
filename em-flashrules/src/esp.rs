@@ -833,3 +833,242 @@ mod tests {
         assert_eq!(rows(&[app]).len(), 1);
     }
 }
+
+/// Where the 32-byte project name sits in an app image: after the descriptor's magic, secure
+/// version, two reserved words and the 32-byte version string.
+const PROJECT_AT: usize = APP_DESC_AT + 0x30;
+/// The length of the project name field.
+const PROJECT_LEN: usize = 32;
+/// How many bytes of an app's start [`esp_app_board`] needs: through the project name.
+pub const ESP_APP_HEAD_LEN: usize = PROJECT_AT + PROJECT_LEN;
+/// Project names of images built before the descriptor carried `embermesh-<alias>-`, with the
+/// alias of the board they mark. A node flashed with one still counts as that board.
+const LEGACY_MARKERS: &[(&str, &str)] = &[("lilygo-tdeck", "tdeck")];
+
+/// What the app descriptor at the start of an ESP32-S3 app says about its board.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppBoard<'a> {
+    /// No app descriptor: an empty or erased slot, or no ESP-IDF app, or too few bytes.
+    None,
+    /// An app with a descriptor whose project name carries no board marker (the images of
+    /// boards without a [`BoardSpec::marker_prefix`], and anything that is not ours).
+    Unmarked,
+    /// An app marked for a board: the alias of the board (`tdeck`).
+    Marked(&'a str),
+}
+
+/// Reads the app descriptor at the start of an app image or slot (`app_head`, the first
+/// [`ESP_APP_HEAD_LEN`] bytes or more) and says which board marks it.
+///
+/// A name is marked when it starts with a board's [`BoardSpec::marker_prefix`] and has at least
+/// one more byte (the role), or is a legacy marker. A name that only shares the start of a
+/// prefix (`embermesh-tdeck`) is unmarked. A project name that is not UTF-8 is unmarked; one
+/// without a NUL is read as its full 32 bytes. Never panics.
+pub fn esp_app_board(app_head: &[u8]) -> AppBoard<'_> {
+    let magic = app_head
+        .get(APP_DESC_AT..APP_DESC_AT + 4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    if magic != Some(APP_DESC_MAGIC) {
+        return AppBoard::None;
+    }
+    let Some(field) = app_head.get(PROJECT_AT..PROJECT_AT + PROJECT_LEN) else {
+        return AppBoard::None;
+    };
+    let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
+    let Ok(name) = core::str::from_utf8(&field[..end]) else {
+        return AppBoard::Unmarked;
+    };
+    if let Some((_, alias)) = LEGACY_MARKERS.iter().find(|(n, _)| *n == name) {
+        return AppBoard::Marked(alias);
+    }
+    for b in crate::BOARDS {
+        if let Some(prefix) = b.marker_prefix
+            && name.len() > prefix.len()
+            && name.starts_with(prefix)
+        {
+            return AppBoard::Marked(b.alias);
+        }
+    }
+    AppBoard::Unmarked
+}
+
+/// What the board gate says about flashing an image for a board onto a node of ours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoardGate {
+    /// Nothing more to check.
+    Pass,
+    /// The node runs an image of ours that is not marked for this board, which has a marker:
+    /// go on only with a current backup of it, as for a foreign image.
+    NeedsBackup,
+}
+
+/// The board gate for an image for `board` onto a node of ours (its partition table is ours)
+/// whose active app reads as `node`.
+///
+/// - the node's app is marked for another board: refused;
+/// - marked for `board`: pass;
+/// - not marked (or no app) and `board` has a marker: needs a backup;
+/// - not marked (or no app) and `board` has none: pass.
+///
+/// # Errors
+///
+/// [`Code::EspOtherBoard`] when the node's app is marked for a board other than `board`,
+/// backup or not.
+pub fn esp_board_gate(board: &BoardSpec, node: AppBoard<'_>) -> Result<BoardGate, Code> {
+    match node {
+        AppBoard::Marked(a) if a == board.alias || a == board.name => Ok(BoardGate::Pass),
+        AppBoard::Marked(_) => Err(Code::EspOtherBoard),
+        AppBoard::None | AppBoard::Unmarked if board.marker_prefix.is_some() => {
+            Ok(BoardGate::NeedsBackup)
+        }
+        AppBoard::None | AppBoard::Unmarked => Ok(BoardGate::Pass),
+    }
+}
+
+#[cfg(test)]
+mod board_tests {
+    use super::*;
+    use crate::{BOARDS, board};
+
+    fn head(name: &[u8]) -> Vec<u8> {
+        let mut h = alloc::vec![0u8; ESP_APP_HEAD_LEN];
+        h[APP_DESC_AT..APP_DESC_AT + 4].copy_from_slice(&APP_DESC_MAGIC.to_le_bytes());
+        h[PROJECT_AT..PROJECT_AT + name.len()].copy_from_slice(name);
+        h
+    }
+
+    fn spec(n: &str) -> &'static BoardSpec {
+        board(n).expect("board in the table")
+    }
+
+    #[test]
+    fn a_marker_names_its_board() {
+        assert_eq!(
+            esp_app_board(&head(b"embermesh-tdeck-companion")),
+            AppBoard::Marked("tdeck")
+        );
+        assert_eq!(
+            esp_app_board(&head(b"lilygo-tdeck")),
+            AppBoard::Marked("tdeck")
+        );
+        // One byte of role is enough; the prefix alone is not.
+        assert_eq!(
+            esp_app_board(&head(b"embermesh-tdeck-x")),
+            AppBoard::Marked("tdeck")
+        );
+        assert_eq!(
+            esp_app_board(&head(b"embermesh-tdeck-")),
+            AppBoard::Unmarked
+        );
+    }
+
+    #[test]
+    fn other_names_are_unmarked() {
+        for n in [
+            "embermesh-companion",
+            "embermesh-repeater",
+            "embermesh-bridge-espnow",
+            "embermesh-tdeck",
+            "embermesh-tdeckx-companion",
+            "embermesh-xtdeck-companion",
+            "Embermesh-tdeck-companion",
+            "lilygo-tdeck2",
+            "fw-esp",
+            "",
+        ] {
+            assert_eq!(
+                esp_app_board(&head(n.as_bytes())),
+                AppBoard::Unmarked,
+                "{n:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bad_descriptor_is_none_or_unmarked_and_never_panics() {
+        let full = head(b"embermesh-tdeck-companion");
+        assert_eq!(esp_app_board(&[]), AppBoard::None);
+        assert_eq!(esp_app_board(&[0xFF; ESP_APP_HEAD_LEN]), AppBoard::None);
+        // Short: every length below the name's end is no app, none panics.
+        for n in 0..ESP_APP_HEAD_LEN {
+            assert_eq!(esp_app_board(&full[..n]), AppBoard::None, "{n}");
+        }
+        // Bad magic.
+        let mut bad = full.clone();
+        bad[APP_DESC_AT] ^= 1;
+        assert_eq!(esp_app_board(&bad), AppBoard::None);
+        // Not UTF-8, even behind a marker prefix.
+        let mut raw = b"embermesh-tdeck-".to_vec();
+        raw.push(0xFF);
+        assert_eq!(esp_app_board(&head(&raw)), AppBoard::Unmarked);
+        // No NUL: the full 32 bytes are the name.
+        let mut h = head(b"embermesh-tdeck-");
+        h[PROJECT_AT + 16..PROJECT_AT + 32].fill(b'a');
+        assert_eq!(esp_app_board(&h), AppBoard::Marked("tdeck"));
+        let mut h = head(b"x");
+        h[PROJECT_AT..PROJECT_AT + 32].fill(b'a');
+        assert_eq!(esp_app_board(&h), AppBoard::Unmarked);
+        // Bytes after the NUL do not count.
+        let mut h = head(b"embermesh-companion");
+        h[PROJECT_AT + 20..PROJECT_AT + 24].copy_from_slice(b"tdec");
+        assert_eq!(esp_app_board(&h), AppBoard::Unmarked);
+    }
+
+    #[test]
+    fn every_marker_prefix_is_well_formed_and_unique() {
+        let mut seen = alloc::vec::Vec::new();
+        for b in BOARDS.iter().filter(|b| b.marker_prefix.is_some()) {
+            let p = b.marker_prefix.unwrap_or_default();
+            assert_eq!(b.chip, Chip::Esp32s3, "{}", b.name);
+            assert!(p.len() + 1 < PROJECT_LEN, "{p}");
+            assert_eq!(p, alloc::format!("embermesh-{}-", b.alias));
+            assert!(!seen.contains(&p));
+            seen.push(p);
+        }
+        assert_eq!(spec("tdeck").marker_prefix, Some("embermesh-tdeck-"));
+        // The unmarked boards, and no prefix is the start of another.
+        assert_eq!(spec("xiaos3").marker_prefix, None);
+        assert_eq!(spec("rak3112").marker_prefix, None);
+        for a in &seen {
+            for b in &seen {
+                assert!(a == b || !a.starts_with(b), "{a} {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_gate_follows_the_rules() {
+        let (tdeck, rak, xiao) = (spec("tdeck"), spec("rak3112"), spec("xiaos3"));
+        let marked = AppBoard::Marked("tdeck");
+        // Marked for another board: refused, for every unmarked target and any other marker.
+        assert_eq!(esp_board_gate(rak, marked), Err(Code::EspOtherBoard));
+        assert_eq!(esp_board_gate(xiao, marked), Err(Code::EspOtherBoard));
+        assert_eq!(
+            esp_board_gate(tdeck, AppBoard::Marked("hv4r8")),
+            Err(Code::EspOtherBoard)
+        );
+        assert_eq!(
+            esp_board_gate(tdeck, AppBoard::Marked("")),
+            Err(Code::EspOtherBoard)
+        );
+        // Marked for this board (by alias or name): pass.
+        assert_eq!(esp_board_gate(tdeck, marked), Ok(BoardGate::Pass));
+        assert_eq!(
+            esp_board_gate(tdeck, AppBoard::Marked("lilygo-tdeck")),
+            Ok(BoardGate::Pass)
+        );
+        // Unmarked or no app: a marked target needs a backup, an unmarked one passes.
+        for n in [AppBoard::Unmarked, AppBoard::None] {
+            assert_eq!(esp_board_gate(tdeck, n), Ok(BoardGate::NeedsBackup));
+            assert_eq!(esp_board_gate(rak, n), Ok(BoardGate::Pass));
+            assert_eq!(esp_board_gate(xiao, n), Ok(BoardGate::Pass));
+        }
+    }
+
+    #[test]
+    fn the_new_code_is_a_refusal() {
+        assert_eq!(Code::EspOtherBoard.as_str(), "E_ESP_OTHER_BOARD");
+        assert!(Code::EspOtherBoard.is_refusal());
+        assert!(Code::ALL.contains(&Code::EspOtherBoard));
+    }
+}
