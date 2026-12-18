@@ -722,7 +722,8 @@ pub fn partition_csv(fw: &Path, board: Board) -> Result<PathBuf> {
     let name = match board {
         Board::XiaoEsp32s3 => "xiao_esp32s3.csv",
         Board::Rak3112 | Board::HeltecV4 | Board::HeltecV4R8 => "rak3112.csv",
-        Board::HeltecV3 => "xiao_esp32s3.csv",
+        // ZephCore's V3 map: the bond store and /lfs at the top of its 8 MB flash.
+        Board::HeltecV3 => "heltec_v3.csv",
         Board::LilygoTdeck => "lilygo_tdeck.csv",
         b => return Err(Error::from(format!("{b} is not an ESP32-S3 board"))),
     };
@@ -1239,11 +1240,12 @@ mod tests {
             }
         }
         assert!(partition_csv(&fw, Board::Xiao).is_err());
-        // The Heltec boards use the XIAO's 8 MB table (V3) and the RAK3112's 16 MB table (V4,
-        // V4-R8); the six node images of each take the same features as the other boards'.
+        // The Heltec V3 has its own 8 MB table (ZephCore's V3 map), the V4 and V4-R8 the
+        // RAK3112's 16 MB table; the six node images of each take the same features as the other
+        // boards'.
         if fw.join("partitions").is_dir() {
             for (b, csv) in [
-                (Board::HeltecV3, "xiao_esp32s3.csv"),
+                (Board::HeltecV3, "heltec_v3.csv"),
                 (Board::HeltecV4, "rak3112.csv"),
                 (Board::HeltecV4R8, "rak3112.csv"),
             ] {

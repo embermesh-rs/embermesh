@@ -58,6 +58,18 @@ pub const RAK3112_LFS: Part = Part {
     offset: 0xFA_0000,
     len: LFS_LEN,
 };
+/// The Heltec V3 bond window: ZephCore's V3 `storage_partition` (top of its 8 MB map).
+pub const HELTEC_V3_BONDS: Part = Part {
+    label: "bonds",
+    offset: 0x79_C000,
+    len: BONDS_LEN,
+};
+/// The Heltec V3 littlefs window: ZephCore's V3 `lfs_partition`.
+pub const HELTEC_V3_LFS: Part = Part {
+    label: "lfs",
+    offset: 0x7A_0000,
+    len: LFS_LEN,
+};
 /// The LilyGo T-Deck bond window: its table is the RAK3112's (ZephCore's 16 MB map).
 pub const LILYGO_TDECK_BONDS: Part = RAK3112_BONDS;
 /// The LilyGo T-Deck littlefs window: the RAK3112's.
@@ -322,6 +334,22 @@ pub const RAK3112_OTA: OtaParts = OtaParts {
     },
 };
 
+/// The Heltec V3 OTA windows: `ota_0` is ZephCore's V3 slot0, `ota_1` starts at the next 64 KiB
+/// page and ends at the bond window.
+pub const HELTEC_V3_OTA: OtaParts = OtaParts {
+    otadata: OTADATA,
+    ota0: Part {
+        label: "ota_0",
+        offset: 0x1_0000,
+        len: 0x3C_6000,
+    },
+    ota1: Part {
+        label: "ota_1",
+        offset: 0x3E_0000,
+        len: 0x3B_C000,
+    },
+};
+
 /// The LilyGo T-Deck OTA windows: the RAK3112's (the same partition table).
 pub const LILYGO_TDECK_OTA: OtaParts = RAK3112_OTA;
 
@@ -495,6 +523,7 @@ mod tests {
         for (b, l) in [
             (XIAO_ESP32S3_BONDS, XIAO_ESP32S3_LFS),
             (RAK3112_BONDS, RAK3112_LFS),
+            (HELTEC_V3_BONDS, HELTEC_V3_LFS),
         ] {
             for p in [b, l] {
                 assert_eq!(p.offset % SECTOR, 0, "{p:?}");
@@ -634,6 +663,34 @@ mod tests {
             check_layout(RAK3112_BONDS, RAK3112_LFS, 0x100_0000, t.iter().copied()),
             Err(LayoutFault::Mismatch("bonds"))
         );
+    }
+
+    const HELTEC_V3_TABLE: &[(&str, u32, u32)] = &[
+        ("nvs", 0x9000, 0x4000),
+        ("otadata", 0xD000, 0x2000),
+        ("phy_init", 0xF000, 0x1000),
+        ("ota_0", 0x1_0000, 0x3C_6000),
+        ("ota_1", 0x3E_0000, 0x3B_C000),
+        ("bonds", 0x79_C000, 0x4000),
+        ("lfs", 0x7A_0000, 0x6_0000),
+    ];
+
+    #[test]
+    fn the_v3_and_xiao_tables_refuse_each_other() {
+        // Both have 8 MB of flash, but neither board's windows pass the other's table.
+        let (x, v) = (table(XIAO_TABLE), table(HELTEC_V3_TABLE));
+        assert_eq!(
+            check_layout(HELTEC_V3_BONDS, HELTEC_V3_LFS, 0x80_0000, v.iter().copied()),
+            Ok(())
+        );
+        assert_eq!(
+            check_layout(HELTEC_V3_BONDS, HELTEC_V3_LFS, 0x80_0000, x.iter().copied()),
+            Err(LayoutFault::Mismatch("bonds"))
+        );
+        assert_eq!(xiao(&v), Err(LayoutFault::Mismatch("bonds")));
+        assert_eq!(ota(&HELTEC_V3_OTA, 0x80_0000, &v), Ok(()));
+        assert!(ota(&HELTEC_V3_OTA, 0x80_0000, &x).is_err());
+        assert!(ota(&XIAO_ESP32S3_OTA, 0x80_0000, &v).is_err());
     }
 
     fn ota(o: &OtaParts, flash: u32, t: &[Entry<'static>]) -> Result<(), LayoutFault> {
@@ -809,6 +866,7 @@ mod tests {
         for (o, b, l) in [
             (XIAO_ESP32S3_OTA, XIAO_ESP32S3_BONDS, XIAO_ESP32S3_LFS),
             (RAK3112_OTA, RAK3112_BONDS, RAK3112_LFS),
+            (HELTEC_V3_OTA, HELTEC_V3_BONDS, HELTEC_V3_LFS),
         ] {
             for s in o.slots() {
                 assert_eq!(s.offset % APP_ALIGN, 0, "{s:?}");
@@ -829,6 +887,10 @@ mod tests {
         assert_eq!(RAK3112_OTA.max_image(), 0x7B_C000);
         assert_eq!(XIAO_ESP32S3_OTA.ota0.len, 0x1C_6000);
         assert_eq!(RAK3112_OTA.ota0.len, 0x7C_6000);
+        assert_eq!(HELTEC_V3_OTA.max_image(), 0x3B_C000);
+        assert_eq!(HELTEC_V3_OTA.ota0.len, 0x3C_6000);
+        // The V3's data windows end at the end of its 8 MB flash, as in ZephCore's V3 map.
+        assert_eq!(HELTEC_V3_LFS.end(), Some(0x80_0000));
     }
 
     #[test]

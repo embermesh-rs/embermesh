@@ -90,8 +90,8 @@ pub struct BoardSpec {
     pub marker: Option<&'static ProjectNames>,
     /// Check the chip's embedded PSRAM (eFuse) against [`psram`](Self::psram) before any board
     /// pin is taken, and halt on a chip whose PSRAM bus this image would drive
-    /// ([`crate::pure::board_hw::psram_verdict`]). For boards whose images run on more than one
-    /// pin map with the same flash layout (the Heltec V3, V4 and V4-R8).
+    /// ([`crate::pure::board_hw::psram_verdict`]). For boards whose images could reach another
+    /// board's pin map on the same chip and flash size (the Heltec V3, V4 and V4-R8).
     pub efuse_guard: bool,
     /// The battery divider on GPIO1 (ADC1 channel 0) the battery task reads
     /// ([`crate::chip::battery`]); `None` for a board without one, or with its own reading (the

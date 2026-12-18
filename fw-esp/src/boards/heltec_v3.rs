@@ -35,7 +35,7 @@ use crate::board::{
 use crate::chip::battery::BatteryHw;
 use crate::chip::{ChipParts, chip_parts};
 use crate::pure::board_hw::HeltecVariant;
-use crate::pure::partition::{XIAO_ESP32S3_BONDS, XIAO_ESP32S3_LFS, XIAO_ESP32S3_OTA};
+use crate::pure::partition::{HELTEC_V3_BONDS, HELTEC_V3_LFS, HELTEC_V3_OTA};
 
 /// The Heltec WiFi LoRa 32 V3.
 #[derive(Debug)]
@@ -80,10 +80,11 @@ pub const SPEC: BoardSpec = BoardSpec {
     battery_full_mv: OCV_GENERIC[0],
     wake_button: Some(0),
     flash_size: 0x80_0000,
-    // The XIAO ESP32-S3's 8 MB partition table.
-    bonds: XIAO_ESP32S3_BONDS,
-    lfs: XIAO_ESP32S3_LFS,
-    ota: Some(XIAO_ESP32S3_OTA),
+    // The V3's own 8 MB partition table (`partitions/heltec_v3.csv`): the bond store and /lfs
+    // where ZephCore's V3 keeps them, at the top of the flash.
+    bonds: HELTEC_V3_BONDS,
+    lfs: HELTEC_V3_LFS,
+    ota: Some(HELTEC_V3_OTA),
     lora_nreset: LORA_NRESET_GPIO,
     // No rail of its own is switched: power-off only holds the LoRa NRESET low.
     off_pins: &[],

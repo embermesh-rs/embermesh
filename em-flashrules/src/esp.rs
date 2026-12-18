@@ -1065,6 +1065,64 @@ mod board_tests {
         }
     }
 
+    /// The XIAO ESP32-S3 and the Heltec V3 both have 8 MB of flash but different partition
+    /// tables (the V3's windows are ZephCore's V3 map), so neither board's table is "ours" for the
+    /// other. An image for one is still refused on a node of the other: by the board marker of
+    /// a V3 image, and by the chip's PSRAM (octal on the XIAO, none on the V3) both ways.
+    #[test]
+    fn the_xiao_and_the_v3_refuse_each_other() {
+        use crate::{EmbeddedPsram, PsramCheck, esp_psram_check};
+        let (xiao, v3) = (spec("xiaos3"), spec("hv3"));
+        let tab = |b: &BoardSpec| {
+            let (bonds, lfs) = (b.data[0], b.data[1]);
+            let mut t = alloc::vec::Vec::new();
+            for (ty, sub, addr, len, label) in [
+                (TYPE_DATA, SUB_OTADATA, 0xD000, 0x2000, "otadata"),
+                (TYPE_APP, SUB_OTA_0, 0x1_0000, 0x1C_6000, "ota_0"),
+                (TYPE_DATA, SUB_UNDEFINED, bonds.addr, bonds.len, "bonds"),
+                (TYPE_DATA, SUB_LITTLEFS, lfs.addr, lfs.len, "lfs"),
+            ] {
+                let mut e = [0u8; 32];
+                e[..2].copy_from_slice(&ENTRY_MAGIC);
+                e[2] = ty;
+                e[3] = sub;
+                e[4..8].copy_from_slice(&addr.to_le_bytes());
+                e[8..12].copy_from_slice(&len.to_le_bytes());
+                e[12..12 + label.len()].copy_from_slice(label.as_bytes());
+                t.extend_from_slice(&e);
+            }
+            t.resize(TABLE_LEN, 0xFF);
+            t
+        };
+        let (xt, vt) = (tab(xiao), tab(v3));
+        assert_eq!(esp_table_kind(xiao, &xt), TableKind::Ours);
+        assert_eq!(esp_table_kind(v3, &vt), TableKind::Ours);
+        assert!(matches!(esp_table_kind(xiao, &vt), TableKind::Foreign(_)));
+        assert!(matches!(esp_table_kind(v3, &xt), TableKind::Foreign(_)));
+        // A V3 image's marker refuses an image for the XIAO, backup or not.
+        let hv3 = head(b"embermesh-hv3-repeater");
+        assert_eq!(esp_app_board(&hv3), AppBoard::Marked("hv3"));
+        assert_eq!(
+            esp_board_gate(xiao, esp_app_board(&hv3)),
+            Err(Code::EspOtherBoard)
+        );
+        // A XIAO image (unmarked) never passes as a V3's without a backup.
+        let x = head(b"embermesh-repeater");
+        assert_eq!(
+            esp_board_gate(v3, esp_app_board(&x)),
+            Ok(BoardGate::NeedsBackup)
+        );
+        // The chip's PSRAM refuses each board's image on the other's chip.
+        assert!(matches!(
+            esp_psram_check(xiao, Some(EmbeddedPsram::Absent)),
+            PsramCheck::Contradiction { .. }
+        ));
+        assert!(matches!(
+            esp_psram_check(v3, Some(EmbeddedPsram::Octal8M)),
+            PsramCheck::Contradiction { .. }
+        ));
+    }
+
     #[test]
     fn the_new_code_is_a_refusal() {
         assert_eq!(Code::EspOtherBoard.as_str(), "E_ESP_OTHER_BOARD");

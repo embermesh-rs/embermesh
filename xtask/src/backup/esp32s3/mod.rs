@@ -896,31 +896,37 @@ fn rules_spec(board: Board) -> Result<&'static em_flashrules::BoardSpec> {
         .ok_or_else(|| Error::from(format!("the flash rules do not know {board}")))
 }
 
-/// The windows that make a node's partition table "ours" for the ESP32-S3 layout `l` (the bond
-/// store and `/lfs`, which [`check_table`] compares), with the flash size; `None` for a layout
-/// that is not an ESP32-S3's.
-fn table_key(l: &Layout) -> Option<[(u32, u32); 3]> {
-    Some([
-        window(l, "full.bin").ok()?,
-        window(l, "bond.bin").ok()?,
-        window(l, "lfs.bin").ok()?,
-    ])
-}
-
-/// Whether another ESP32-S3 board has `board`'s flash size, bond store and `/lfs` windows, so a
-/// node of either passes the other's table check ([`check_table`]) and only the active app's
-/// descriptor tells them apart: the XIAO ESP32-S3 and the Heltec V3 (8 MB), the RAK3112, the
-/// T-Deck, the Heltec V4 and V4-R8 (16 MB). A board without a marker (the XIAO, the RAK3112)
-/// still refuses a node whose app is marked for another board; a node with an unmarked app
-/// passes it as before ([`em_flashrules::esp_board_gate`]).
-fn shares_table(board: Board) -> bool {
-    let Some(key) = table_key(super::layout::layout(board)) else {
-        return false;
-    };
+/// The other ESP32-S3 boards, of `l`'s flash size, whose own partition table `table` is (by its
+/// bond store and `/lfs` rows, as [`check_table`] compares them): an EmberMesh node of another
+/// board, such as a Heltec V3 (its own 8 MB table) read as a XIAO ESP32-S3. Boards that share a
+/// table (the RAK3112, the T-Deck, the Heltec V4 and V4-R8) list each other.
+fn other_boards_of_table(l: &Layout, table: &[u8]) -> Vec<Board> {
+    let size = window(l, "full.bin").ok();
     Board::ALL
         .into_iter()
-        .filter(|b| *b != board)
-        .any(|b| table_key(super::layout::layout(b)) == Some(key))
+        .filter(|b| *b != l.board)
+        .filter(|b| {
+            let o = super::layout::layout(*b);
+            o.chip == ESP32S3
+                && window(o, "full.bin").ok() == size
+                && check_table(o, table) == TableVerdict::Ours
+        })
+        .collect()
+}
+
+/// The refusal for a node whose partition table is another board's (`others`, from
+/// [`other_boards_of_table`]) and whose active app is not marked for `l`'s board.
+fn other_table_error(l: &Layout, others: &[Board], mac: &[u8; 6], done: &str) -> Error {
+    let names: Vec<String> = others.iter().map(ToString::to_string).collect();
+    let first = others.first().map_or_else(String::new, ToString::to_string);
+    Error::from(format!(
+        "the node {} has the partition table of {} (its bond store and /lfs are where that \
+         board keeps them), not {}'s: it runs an EmberMesh image for another board. {done}. Name \
+         the board `{first}` in the command instead",
+        mac_colon(mac),
+        names.join(", "),
+        l.board,
+    ))
 }
 
 /// Whether `board` is reached through a USB-UART bridge (the Heltec V3's CP2102), and so needs
@@ -1100,24 +1106,31 @@ fn node_app(tool: &dyn EspTool, scratch: &Path, table: &[u8]) -> Result<Vec<u8>>
 /// marker too) and a RAK3112 image does not.
 const TDECK_NAME_IN_IMAGE: &[u8] = b"LilyGo T-Deck";
 
-/// The board label check of a backup or a restore's safety backup on a board that shares its
-/// table: `full` is the node's whole flash, `l` the board it is read as. A node of ours whose
+/// The board label check of a backup or a restore's safety backup: `full` is the node's whole
+/// flash, `l` the board it is read as. On a node of ours (this board's partition table, or
+/// another ESP32-S3 board's) the active app's marker must not name another board. A node whose
 /// active app says `lilygo-tdeck` is a T-Deck; an unmarked one is a T-Deck only if its app holds
-/// the T-Deck's manufacturer string (an image from before the marker). A foreign node (another
-/// table) is read as asked: nothing on it says which board it is.
+/// the T-Deck's manufacturer string (an image from before the marker). A node with another
+/// board's table counts as that board's unless its app is marked for `l`'s board. A foreign node
+/// (no board's table) is read as asked: nothing on it says which board it is.
 ///
 /// # Errors
 ///
-/// A T-Deck read as another board, or a node of ours that is not a T-Deck read as one.
+/// A T-Deck read as another board, a node of ours that is not a T-Deck read as one, a node whose
+/// app is marked for another board, or a node with another board's table and no marker for this
+/// one.
 pub fn check_label(l: &Layout, full: &[u8], mac: &[u8; 6]) -> Result<()> {
-    if !shares_table(l.board) {
-        return Ok(());
-    }
     let (ta, tl) = (TABLE_ADDR as usize, TABLE_LEN as usize);
     let Some(table) = full.get(ta..ta + tl) else {
         return Ok(());
     };
-    if check_table(l, table) != TableVerdict::Ours {
+    let ours = check_table(l, table) == TableVerdict::Ours;
+    let others = if ours {
+        Vec::new()
+    } else {
+        other_boards_of_table(l, table)
+    };
+    if !ours && others.is_empty() {
         return Ok(());
     }
     let otadata = otadata_row(&table_rows(table))
@@ -1148,6 +1161,10 @@ pub fn check_label(l: &Layout, full: &[u8], mac: &[u8; 6]) -> Result<()> {
                 l.board
             )))
         }
+        // Another board's table, and no marker for this board on the app: that board's node.
+        em_flashrules::AppBoard::Unmarked | em_flashrules::AppBoard::None if !ours => {
+            Err(other_table_error(l, &others, mac, "Nothing was kept"))
+        }
         // An image from before the marker counts as a T-Deck's when it holds the T-Deck's name.
         em_flashrules::AppBoard::Unmarked
             if spec.marker_prefix.is_some() && !(spec.alias == "tdeck" && names_tdeck) =>
@@ -1157,10 +1174,7 @@ pub fn check_label(l: &Layout, full: &[u8], mac: &[u8; 6]) -> Result<()> {
                  partition table)"
                     .to_owned()
             } else {
-                format!(
-                    "{}'s (no board marker; another board has the same partition table)",
-                    l.board
-                )
+                format!("{}'s (no board marker for it)", l.board)
             };
             Err(Error::from(format!(
                 "the node {} runs an EmberMesh image that is not {what}: read it as its own \
@@ -1193,8 +1207,8 @@ fn marked_image(alias: &str) -> String {
 pub use em_flashrules::BoardGate;
 
 /// The board gate for an image for `board` onto a node of ours (the table check said so) whose
-/// active app starts with `app_head` ([`node_app`]). Only for boards that share their table
-/// ([`shares_table`]); the rules are [`em_flashrules::esp_board_gate`].
+/// active app starts with `app_head` ([`node_app`]); the rules are
+/// [`em_flashrules::esp_board_gate`].
 ///
 /// # Errors
 ///
@@ -1274,14 +1288,29 @@ pub fn flash_with(
         };
         let table = read_window(tool, scratch.path(), "table", TABLE_ADDR, TABLE_LEN)?;
         let verdict = check_table(l, &table);
-        // Boards with one partition table between them: the app's descriptor says which board a
-        // node of ours is.
+        // A node of ours (this board's table, or another ESP32-S3 board's): the app's descriptor
+        // says which board it is. Boards with one partition table between them are told apart
+        // only by it; a node with another board's table (a Heltec V3's, read as a XIAO
+        // ESP32-S3) is refused unless its app is marked for this board.
         // Only the app the bootloader starts counts: a stale image in the other slot neither
         // refuses nor passes the flash.
+        let others = if verdict == TableVerdict::Ours {
+            Vec::new()
+        } else {
+            other_boards_of_table(l, &table)
+        };
         let mut gate = BoardGate::Pass;
-        if verdict == TableVerdict::Ours && shares_table(l.board) {
+        if verdict == TableVerdict::Ours || !others.is_empty() {
             let head = node_app(tool, scratch.path(), &table)?;
             gate = board_gate(l.board, &head, mac)?;
+            if !others.is_empty()
+                && !matches!(
+                    em_flashrules::esp_app_board(&head),
+                    em_flashrules::AppBoard::Marked(_)
+                )
+            {
+                return Err(other_table_error(l, &others, mac, "Nothing was touched"));
+            }
         }
         let needs_backup = gate == BoardGate::NeedsBackup;
         if !opts.erase_data && verdict == TableVerdict::Ours && !needs_backup {
@@ -1298,10 +1327,7 @@ pub fn flash_with(
                     )
                 } else {
                     (
-                        format!(
-                            "an image for {} (another board has the same partition table)",
-                            l.board
-                        ),
+                        format!("an image for {} (no board marker for it)", l.board),
                         "another board",
                     )
                 };
@@ -2486,9 +2512,12 @@ mod tests {
     fn our_table(l: &Layout) -> Vec<u8> {
         let (ba, bl) = window(l, "bond.bin").unwrap();
         let (la, ll) = window(l, "lfs.bin").unwrap();
-        // The 16 MB boards' slots are larger than the 8 MB boards'.
+        // The 16 MB boards' slots are larger than the 8 MB boards'; the Heltec V3's 8 MB table
+        // fills its flash, the XIAO's stops at 4 MB.
         let (s0, s1) = if window(l, "full.bin").unwrap().1 > 0x80_0000 {
             ((0x10000, 0x7C_6000), (0x7E_0000, 0x7B_C000))
+        } else if l.board == Board::HeltecV3 {
+            ((0x10000, 0x3C_6000), (0x3E_0000, 0x3B_C000))
         } else {
             ((0x10000, 0x1C_6000), (0x1E_0000, 0x1B_C000))
         };
@@ -2571,6 +2600,14 @@ mod tests {
                            ota_1,    app,  ota_1,     0x1E0000, 0x1BC000\n\
                            bonds,    data, undefined, 0x39C000, 0x4000\n\
                            lfs,      data, littlefs,  0x3A0000, 0x60000\n";
+    /// The partition CSV of the Heltec V3 (`fw-esp/partitions/heltec_v3.csv`).
+    const V3_CSV: &str = "nvs,      data, nvs,       0x9000,   0x4000\n\
+                          otadata,  data, ota,       0xD000,   0x2000\n\
+                          phy_init, data, phy,       0xF000,   0x1000\n\
+                          ota_0,    app,  ota_0,     0x10000,  0x3C6000\n\
+                          ota_1,    app,  ota_1,     0x3E0000, 0x3BC000\n\
+                          bonds,    data, undefined, 0x79C000, 0x4000\n\
+                          lfs,      data, littlefs,  0x7A0000, 0x60000\n";
     /// The partition CSV from before the OTA rows.
     const FACTORY_CSV: &str =
         "bonds, data, undefined, 0x39C000, 0x4000\nlfs, data, littlefs, 0x3A0000, 0x60000\n";
@@ -2605,8 +2642,8 @@ mod tests {
         let before = f.rig.flash();
         f.run(&FlashOpts::default()).unwrap();
         let calls = f.rig.sim.calls();
-        // The XIAO shares its table with the Heltec V3, so the active app's descriptor is read
-        // (otadata, then the slot's head). The image is flashed first; only then is otadata
+        // On a node of ours the active app's descriptor is read (otadata, then the slot's head)
+        // for the board gate. The image is flashed first; only then is otadata
         // erased, read back, and the board reset.
         assert_eq!(
             calls,
@@ -3066,12 +3103,27 @@ mod tests {
             esp_app_board(&app_head(TDECK_PROJECT)[..PROJECT_AT]),
             AppBoard::None
         );
-        // Every ESP32-S3 board shares its table with another: the XIAO and the V3 (8 MB), the
-        // RAK3112, the T-Deck, the V4 and the V4-R8 (16 MB). No nRF board does.
-        for b in Board::ALL {
-            let esp = super::super::layout::layout(b).chip == ESP32S3;
-            assert_eq!(shares_table(b), esp, "{b}");
-        }
+        // The 16 MB boards (the RAK3112, the T-Deck, the V4 and the V4-R8) share one table; the
+        // two 8 MB boards (the XIAO and the V3) each have their own, and neither is the other's.
+        let names = |l: &Layout| other_boards_of_table(l, &our_table(l));
+        assert_eq!(names(&XIAO_S3), []);
+        assert_eq!(names(&HELTEC_V3), []);
+        assert_eq!(
+            other_boards_of_table(&XIAO_S3, &our_table(&HELTEC_V3)),
+            [Board::HeltecV3]
+        );
+        assert_eq!(
+            other_boards_of_table(&HELTEC_V3, &our_table(&XIAO_S3)),
+            [Board::XiaoEsp32s3]
+        );
+        assert_eq!(
+            names(&RAK3112),
+            [Board::LilygoTdeck, Board::HeltecV4, Board::HeltecV4R8]
+        );
+        assert_eq!(names(&HELTEC_V4).len(), 3);
+        // A 16 MB table on an 8 MB board's layout names no board, nor does a foreign table.
+        assert_eq!(other_boards_of_table(&XIAO_S3, &our_table(&RAK3112)), []);
+        assert_eq!(other_boards_of_table(&XIAO_S3, &[0xFF; 0x1000]), []);
     }
 
     #[test]
@@ -3549,7 +3601,7 @@ mod tests {
         }
     }
 
-    /// A V3 rig: the XIAO's table behind a UART bridge, the chip an ESP32-S3FN8 (no PSRAM).
+    /// A V3 rig: the V3's own table behind a UART bridge, the chip an ESP32-S3FN8 (no PSRAM).
     fn v3_rig(tag: &str) -> Rig {
         let rig = Rig::new(tag, &HELTEC_V3, MAC);
         {
@@ -3638,7 +3690,7 @@ mod tests {
             elf: Rig::elf_in(&rig, "heltec_v3_repeater.elf"),
             csv: {
                 let c = rig.dir("t.csv");
-                fs::write(&c, OTA_CSV).unwrap();
+                fs::write(&c, V3_CSV).unwrap();
                 c
             },
             rig,
@@ -3671,8 +3723,9 @@ mod tests {
         FlashRig { rig, elf, csv }
     }
 
-    /// The XIAO ESP32-S3 has the Heltec V3's table: a XIAO image onto a node that runs a V3
-    /// image is refused, backup or not, and such a node cannot be backed up as a XIAO.
+    /// A node with the XIAO's table that runs a V3 image (a V3 flashed before it had a table of
+    /// its own): a XIAO image onto it is refused, backup or not, and it cannot be backed up as a
+    /// XIAO.
     #[test]
     fn a_xiao_image_is_refused_on_a_node_marked_for_the_v3() {
         let f = xiao_rig_running("xiao-on-hv3", "embermesh-hv3-repeater");
@@ -3700,6 +3753,133 @@ mod tests {
         // The gate alone says the same.
         let head = app_head("embermesh-hv3-companion");
         assert!(err(board_gate(Board::XiaoEsp32s3, &head, &MAC)).contains("heltec-v3"));
+    }
+
+    /// A rig read as `l` whose flash has `table_l`'s partition table and an `ota_0` app named
+    /// `project` (blank `otadata`, so it runs), with an image `elf` and the CSV `csv` to flash.
+    fn rig_on_table(
+        tag: &str,
+        l: &'static Layout,
+        table_l: &Layout,
+        project: &str,
+        elf: &str,
+        csv: &str,
+    ) -> FlashRig {
+        let rig = Rig::new(tag, l, MAC);
+        {
+            let mut s = rig.sim.state();
+            s.flash[0x8000..0x9000].copy_from_slice(&our_table(table_l));
+            let n = APP_HEAD_LEN as usize;
+            s.flash[OTA0..OTA0 + n].copy_from_slice(&app_head(project));
+            s.flash[0xD000..0xF000].fill(0xFF);
+            if l.board == Board::HeltecV3 {
+                s.uart = true;
+                s.info.psram = Some(em_flashrules::EmbeddedPsram::Absent);
+            }
+        }
+        let elf = rig.elf_in(elf);
+        let path = rig.dir("t.csv");
+        fs::write(&path, csv).unwrap();
+        FlashRig {
+            rig,
+            elf,
+            csv: path,
+        }
+    }
+
+    /// The XIAO ESP32-S3 and the Heltec V3 have different 8 MB tables now (the V3's is ZephCore's
+    /// V3 map). A XIAO image onto a V3 node (its table, a V3 image) is still refused, backup or
+    /// not, by the V3 image's marker; the node cannot be backed up as a XIAO either. The PSRAM
+    /// check is left out here (an unread eFuse) to show the table and marker rules alone.
+    #[test]
+    fn a_xiao_image_is_refused_on_a_v3_node_with_its_own_table() {
+        let f = rig_on_table(
+            "xiao-on-v3t",
+            &XIAO_S3,
+            &HELTEC_V3,
+            "embermesh-hv3-repeater",
+            "xiao_esp32s3_repeater.elf",
+            OTA_CSV,
+        );
+        f.rig.sim.state().info.psram = None;
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(
+            e.contains("marked for `hv3`") && e.contains("cargo xtask flash heltec-v3"),
+            "{e}"
+        );
+        f.rig.no_writes();
+        let dir = f.rig.dir("any-backup");
+        fs::create_dir_all(&dir).unwrap();
+        let opts = FlashOpts {
+            backup: Some(&dir),
+            ..FlashOpts::default()
+        };
+        assert!(err(f.run(&opts)).contains("marked for `hv3`"));
+        f.rig.no_writes();
+        let e = err(f.rig.backup("b"));
+        assert!(e.contains("read it as `heltec-v3`"), "{e}");
+        let e = err(check_label(&XIAO_S3, &f.rig.flash(), &MAC));
+        assert!(e.contains("read it as `heltec-v3`"), "{e}");
+        // The same node read as a V3 passes.
+        check_label(&HELTEC_V3, &f.rig.flash(), &MAC).unwrap();
+    }
+
+    /// A V3 image onto a XIAO node (the XIAO's table, an unmarked XIAO image): refused, backup or
+    /// not, because the table says it is a XIAO; nor can it be backed up as a V3.
+    #[test]
+    fn a_v3_image_is_refused_on_a_xiao_node() {
+        let f = rig_on_table(
+            "v3-on-xiao",
+            &HELTEC_V3,
+            &XIAO_S3,
+            "embermesh-repeater",
+            "heltec_v3_repeater.elf",
+            V3_CSV,
+        );
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(
+            e.contains("has the partition table of xiao-esp32s3")
+                && e.contains("Nothing was touched"),
+            "{e}"
+        );
+        f.rig.no_writes();
+        let dir = f.rig.dir("any-backup");
+        fs::create_dir_all(&dir).unwrap();
+        let opts = FlashOpts {
+            backup: Some(&dir),
+            ..FlashOpts::default()
+        };
+        assert!(err(f.run(&opts)).contains("has the partition table of xiao-esp32s3"));
+        f.rig.no_writes();
+        let e = err(check_label(&HELTEC_V3, &f.rig.flash(), &MAC));
+        assert!(
+            e.contains("has the partition table of xiao-esp32s3") && e.contains("Nothing was kept"),
+            "{e}"
+        );
+        // An empty app slot on the XIAO's table is no V3 node either.
+        let mut full = f.rig.flash();
+        full[OTA0..OTA0 + APP_HEAD_LEN as usize].fill(0xFF);
+        assert!(err(check_label(&HELTEC_V3, &full, &MAC)).contains("xiao-esp32s3"));
+        // Read as a XIAO it is fine.
+        check_label(&XIAO_S3, &f.rig.flash(), &MAC).unwrap();
+    }
+
+    /// A V3 flashed from a build that still used the XIAO's table (its app marked for the V3)
+    /// backs up as a V3, and a V3 image onto it is a foreign-layout flash: it needs a backup.
+    #[test]
+    fn a_v3_on_the_old_xiao_table_backs_up_and_needs_a_backup_to_flash() {
+        let f = rig_on_table(
+            "v3-old-table",
+            &HELTEC_V3,
+            &XIAO_S3,
+            "embermesh-hv3-repeater",
+            "heltec_v3_repeater.elf",
+            V3_CSV,
+        );
+        check_label(&HELTEC_V3, &f.rig.flash(), &MAC).unwrap();
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(e.contains("foreign image") && e.contains("--backup"), "{e}");
+        f.rig.no_writes();
     }
 
     /// A XIAO node with an unmarked image of ours (or none) still flashes and backs up as
@@ -3733,7 +3913,7 @@ mod tests {
         );
     }
 
-    /// A XIAO image onto a Heltec V3's chip (same flash size, same table, an app without a
+    /// A XIAO image onto a Heltec V3's chip (same flash size, the XIAO's table, an app without a
     /// marker): refused by the chip's PSRAM before anything is read.
     #[test]
     fn a_xiao_flash_onto_a_v3_chip_is_refused_by_its_psram() {

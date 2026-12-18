@@ -148,9 +148,10 @@ pub struct BoardSpec {
     /// The external QSPI flash (2 MiB, on the XIAO nRF52840 and the T-Echo), which holds `/ext`;
     /// `None` on boards without one. The addresses are in the part's own space, from 0.
     pub ext: Option<Region>,
-    /// ESP32-S3 boards that share a partition table with another board: the start of the
-    /// project name in the app descriptor of this board's images, `embermesh-<alias>-`, for
-    /// example `embermesh-tdeck-`. `None` for a board whose images carry no board marker.
+    /// ESP32-S3 boards that share a partition table with another board, and the Heltec V3: the
+    /// start of the project name in the app descriptor of this board's images,
+    /// `embermesh-<alias>-`, for example `embermesh-tdeck-`. `None` for a board whose images
+    /// carry no board marker.
     pub marker_prefix: Option<&'static str>,
 }
 
@@ -261,8 +262,9 @@ pub const BOARDS: &[BoardSpec] = &[
     },
     // The Heltec Mesh Node T096: the T1's layout (S140 6.1.1, app at 0x26000, no external flash).
     nrf52("heltec-t096", "t096", 0x2_6000),
-    // The Heltec WiFi LoRa 32 V3: the XIAO ESP32-S3's 8 MB partition table, so its images are
-    // told apart by the app descriptor's marker.
+    // The Heltec WiFi LoRa 32 V3: its own 8 MB partition table, with the bond store and `/lfs`
+    // where ZephCore's V3 keeps them (the top of the flash, not the XIAO's windows). Its images
+    // still carry a marker, so an image for another board is refused on a V3 node.
     BoardSpec {
         name: "heltec-v3",
         alias: "hv3",
@@ -270,8 +272,8 @@ pub const BOARDS: &[BoardSpec] = &[
         flash_size: 0x80_0000,
         app: Region::new(0, 0x80_0000),
         data: &[
-            Region::new(0x39_C000, 0x4000),
-            Region::new(0x3A_0000, 0x6_0000),
+            Region::new(0x79_C000, 0x4000),
+            Region::new(0x7A_0000, 0x6_0000),
         ],
         ext: None,
         marker_prefix: Some("embermesh-hv3-"),
@@ -913,14 +915,14 @@ mod tests {
         assert_eq!(board(""), None);
     }
 
-    /// The Heltec WiFi LoRa 32 boards share a partition table with another board (the V3 the
-    /// XIAO's, the V4 and V4-R8 the RAK3112's) and tell themselves apart by the marker.
+    /// The Heltec WiFi LoRa 32 V4 and V4-R8 share the RAK3112's partition table and tell
+    /// themselves apart by the marker. The V3 has its own windows (ZephCore's V3 map), and a
+    /// marker too.
     #[test]
-    fn the_heltec_boards_share_a_table_and_carry_a_marker() {
+    fn the_heltec_boards_carry_a_marker_and_the_v4s_share_a_table() {
         let xiao = board("xiaos3").unwrap();
         let rak = board("rak3112").unwrap();
         for (name, alias, same, prefix) in [
-            ("heltec-v3", "hv3", xiao, "embermesh-hv3-"),
             ("heltec-v4", "hv4", rak, "embermesh-hv4-"),
             ("heltec-v4r8", "hv4r8", rak, "embermesh-hv4r8-"),
         ] {
@@ -934,6 +936,24 @@ mod tests {
             );
             assert_eq!(b.marker_prefix, Some(prefix));
         }
+        let v3 = board("hv3").unwrap();
+        assert_eq!(v3.name, "heltec-v3");
+        assert_eq!(v3.marker_prefix, Some("embermesh-hv3-"));
+        assert_eq!((v3.flash_size, v3.app), (xiao.flash_size, xiao.app));
+        assert_eq!(
+            v3.data,
+            &[
+                Region::new(0x79_C000, 0x4000),
+                Region::new(0x7A_0000, 0x6_0000)
+            ]
+        );
+        assert!(
+            v3.data
+                .iter()
+                .all(|w| xiao.data.iter().all(|x| !w.overlaps(x)))
+        );
+        // /lfs ends at the end of the V3's flash, as in ZephCore's V3 map.
+        assert_eq!(v3.data[1].end(), u64::from(v3.flash_size));
     }
 
     #[test]

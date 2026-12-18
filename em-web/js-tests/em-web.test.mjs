@@ -123,10 +123,19 @@ test("boards: the Heltec WiFi LoRa 32 V3, V4 and V4-R8", () => {
       ["lfs.bin", "bond.bin", "full.bin"],
     );
   }
-  // The V3 has the XIAO's 8 MB table, the V4 and V4-R8 the RAK3112's 16 MB table.
+  // The V3 has its own 8 MB table (ZephCore's V3 map: the bond store and /lfs at the top of the
+  // flash, not where the XIAO keeps them); the V4 and V4-R8 the RAK3112's 16 MB table.
+  assert.equal(v3.flashSize, xiao.flashSize);
   assert.equal(v3.flashSize, 8 * 1024 * 1024);
-  assert.deepEqual(v3.data, xiao.data);
-  assert.deepEqual(v3.backupFiles, xiao.backupFiles);
+  assert.deepEqual(v3.data, [
+    { addr: 0x79c000, len: 0x4000 },
+    { addr: 0x7a0000, len: 0x60000 },
+  ]);
+  assert.notDeepEqual(v3.data, xiao.data);
+  const at = (b, n) => b.backupFiles.find((f) => f.name === n);
+  assert.equal(at(v3, "bond.bin").addr, 0x79c000);
+  assert.equal(at(v3, "lfs.bin").addr, 0x7a0000);
+  assert.deepEqual(at(v3, "full.bin"), at(xiao, "full.bin"));
   for (const b of [v4, r8]) {
     assert.equal(b.flashSize, 16 * 1024 * 1024);
     assert.deepEqual(b.data, rak.data);
@@ -304,13 +313,13 @@ function row(ty, sub, addr, len, label) {
   e.write(label, 12, "latin1");
   return e;
 }
-function espTable(good = true) {
+function espTable(good = true, bonds = 0x39c000) {
   const t = Buffer.alloc(0x1000, 0xff);
   const rows = [
     row(1, 0x00, 0xd000, 0x2000, "otadata"),
     row(0, 0x10, 0x10000, 0x100000, "ota_0"),
-    row(1, 0x06, good ? 0x39c000 : 0x39d000, 0x4000, "bonds"),
-    row(1, 0x83, 0x3a0000, 0x60000, "lfs"),
+    row(1, 0x06, good ? bonds : bonds + 0x1000, 0x4000, "bonds"),
+    row(1, 0x83, bonds + 0x4000, 0x60000, "lfs"),
   ];
   rows.forEach((r, i) => r.copy(t, i * 32));
   return t;
@@ -331,6 +340,12 @@ test("espTableKind: ours, blank, foreign, hostile", () => {
   assert.equal(em.espTableKind("xiao-esp32s3", randomBytes(0x1000)).kind, "foreign");
   assert.equal(em.espTableKind("xiao-esp32s3", new Uint8Array(0)).kind, "foreign");
   assert.equal(em.espTableKind("xiao-nrf52840", espTable()).kind, "foreign");
+  // The Heltec V3's table (ZephCore's V3 windows) is ours for the V3 only, the XIAO's for the
+  // XIAO only, though both have 8 MB.
+  const v3 = espTable(true, 0x79c000);
+  assert.deepEqual(em.espTableKind("heltec-v3", v3), { kind: "ours" });
+  assert.equal(em.espTableKind("xiao-esp32s3", v3).kind, "foreign");
+  assert.equal(em.espTableKind("heltec-v3", espTable()).kind, "foreign");
 });
 
 test("espReleaseLayout: a merged EmberMesh image, and refusals", () => {

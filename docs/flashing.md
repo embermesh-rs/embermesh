@@ -695,8 +695,8 @@ Nothing needs a debug probe or a bootloader drive.
   images are released, marked Untested. They run headless: the display stays off. There is no light
   sleep, no GPS and no uplink or bridge image. The companion has BLE only on the V3 and V4 and also
   the companion's WiFi on the V4-R8. The V3 has 8 MB flash and no PSRAM, the V4 16 MB and 2 MB PSRAM,
-  the V4-R8 16 MB and 8 MB PSRAM. The V3 uses the XIAO's partition table, the V4 and V4-R8 the
-  RAK3112's.
+  the V4-R8 16 MB and 8 MB PSRAM. The V3 has its own partition table (ZephCore's V3 offsets), the
+  V4 and V4-R8 the RAK3112's.
 
 A release publishes, for the XIAO ESP32-S3, a `xiao_esp32s3_<role>-merged.bin` for every role (the
 whole flash, for a USB flash) and a signed `xiao_esp32s3_<role>.ota` for the companion, repeater,
@@ -758,13 +758,13 @@ refusal the board is reset into its firmware.
 On the V3 the same USB port is the wired link of the running firmware, at 115200 baud: the KISS
 modem, the repeater and room-server console, and the companion's USB frames all use it.
 
-**Moving a V3 from ZephCore.** ZephCore's V3 keeps its bond store and `/lfs` at `0x79C000` and
-`0x7A0000`. EmberMesh's V3 uses the XIAO ESP32-S3's partition table and keeps them at `0x39C000` and
-`0x3A0000`. EmberMesh therefore does not find a ZephCore V3's identity, contacts or settings, and the
-node should be treated as new, with a new identity. To keep the identity, run `get prv.key` on the
-ZephCore node before you flash and `set prv.key <key>` after, then reboot. Treat the key as a secret.
-Contacts and settings are not carried over. Flashing a node that runs another firmware needs
-`--backup <dir>` (see [Flash](#flash)).
+**Moving a V3 from ZephCore.** EmberMesh's V3 keeps its bond store and `/lfs` at `0x79C000` and
+`0x7A0000`, where ZephCore's V3 keeps them, so a node flashed in place from ZephCore keeps `/lfs`
+(identity, prefs, contacts), as a XIAO ESP32-S3 does. These offsets are checked against ZephCore's V3
+partition map; the round trip itself has not been run on a V3 yet, so back the node up first.
+Flashing a node that runs another firmware needs `--backup <dir>` (see [Flash](#flash)). The V3's
+table is not the XIAO ESP32-S3's: xtask refuses a XIAO image on a V3 node and a V3 image on a XIAO
+node, backup or not.
 
 The Heltec V3, V4 and V4-R8 are also checked against the chip's eFuse: a V3 has no embedded PSRAM, a
 V4 has 2 MB quad PSRAM and a V4-R8 has 8 MB octal PSRAM. Another reading stops the job and names the
@@ -805,7 +805,9 @@ cargo xtask flash xiaos3 repeater --serial AA:BB:CC:DD:EE:FF
   `rak3112_`, `lilygo_tdeck_`, `heltec_v3_`, `heltec_v4_` or `heltec_v4r8_`), so an image for another board is refused;
 - the partition CSV puts the bond store and `/lfs` where the board's backup layout has them;
 - the board is the one `--serial` names (see above);
-- the node already runs an image of this layout, or you gave `--backup`.
+- the node already runs an image of this layout, or you gave `--backup`;
+- on a node of ours, the app it runs is not marked for another board, and its partition table is
+  not another board's (a XIAO ESP32-S3 node's table is refused for a Heltec V3 image).
 
 It ends with `flash ok`, and the node restarts into the new firmware.
 
