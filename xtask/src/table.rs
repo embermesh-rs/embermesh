@@ -736,7 +736,9 @@ const ESP_OTA_SLEEP_TARGET: u32 = 862;
 /// uplink 1,142,816 bytes against 1,134,016 before. Measured keyed (`EM_OTA_PUBKEY` set); the cost is the plain
 /// repeater's, compared with ZephCore there.
 /// Raised by 1 KiB for ZephCore 1.18.3's clock slew (the slewing wall clock, the retained slew lead and the time-source rules, about 0.6 KiB): measured keyed (`EM_OTA_PUBKEY` set), the XIAO repeater uplink 1,145,344 bytes against 1,143,888 before.
-const ESP_UPLINK_TARGET: u32 = 1121;
+/// Raised from 1121 to 1122 KiB for the board layer for the Heltec boards (PSRAM, wired-link and battery fields, the RNG's ADC1 lend path now compiled on every board): measured with the CI stand-in key,
+/// the XIAO ESP32-S3 repeater-uplink 1,148,304 bytes against 1,147,696 before, the RAK3112's 1,148,464 against 1,147,744.
+const ESP_UPLINK_TARGET: u32 = 1122;
 /// Raised again from 1119 to 1121 KiB for ZephCore 1.19.1's twin guard, as the plain repeater (about 1.9 KiB): the RAK3112 repeater uplink 1,147,232 bytes (1120.3 KiB) keyed.
 /// Warn target (KiB) of the ESP32-S3 sensor and KISS modem (no WiFi): 291 to 414 KiB, the OTA
 /// boot check and confirmation (linked into every image) included. Lowered from 436 to 418 KiB
@@ -753,7 +755,9 @@ const ESP_UPLINK_TARGET: u32 = 1121;
 /// request, the role CLI and KISS paths, compiled into every SX126x image): measured with the
 /// CI stand-in key, the RAK3112 sensor 428.1 KiB (438,416 bytes).
 /// Raised by 1 KiB for ZephCore 1.18.3's clock slew (the slewing wall clock, the retained slew lead and the time-source rules, about 0.6 KiB): measured keyed (`EM_OTA_PUBKEY` set), the XIAO sensor 439,808 bytes against 439,168 before.
-const ESP_TARGET: u32 = 430;
+/// Raised from 430 to 431 KiB for the board layer for the Heltec boards (PSRAM, wired-link and battery fields, the RNG's ADC1 lend path now compiled on every board): measured with the CI stand-in key,
+/// the XIAO ESP32-S3 sensor 440,576 bytes against 440,304 before.
+const ESP_TARGET: u32 = 431;
 /// Warn target (KiB) of the RAK3112 sensor, which has automatic light sleep (see
 /// [`ESP_OTA_SLEEP_TARGET`]): [`ESP_TARGET`] plus 5 KiB. The first build measured +4.9 KB, 432.9 KiB
 /// (443,312 bytes) with the CI stand-in key, when [`ESP_TARGET`] was 429 KiB. Separate from [`ESP_TARGET`], so the KISS modem's
@@ -801,7 +805,9 @@ const BRIDGE_RELEASED: bool = true;
 /// Raised again from 874 to 875 KiB for ZephCore 1.19.1's twin guard, as the plain repeater (about 1.9 KiB): the RAK3112 RS232 bridge 895,920 bytes (874.9 KiB) keyed.
 /// Raised from 875 to 876 KiB for ZephCore 1.19.1's `prefs.json` (`fwd_filter` always written, the
 /// Radiacode `rad`/`rad_int` settings kept and saved): the RAK3112 RS232 bridge 896,240 bytes keyed.
-const ESP_BRIDGE_RS232_TARGET: u32 = 876;
+/// Raised from 876 to 877 KiB for the board layer for the Heltec boards (PSRAM, wired-link and battery fields, the RNG's ADC1 lend path now compiled on every board): measured with the CI stand-in key,
+/// the RAK3112 repeater-bridge-rs232 897,136 bytes against 896,672 before.
+const ESP_BRIDGE_RS232_TARGET: u32 = 877;
 /// Warn target (KiB) of the ESP32-S3 `repeater-bridge-espnow` images: 880 KiB. The first builds
 /// measured 860 KiB (880,832 to 881,008 bytes), 27 KiB above the plain repeater: the WiFi
 /// station start without an access point, the ESP-NOW driver and task, the bridge logic, its CLI
