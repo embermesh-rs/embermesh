@@ -3,9 +3,24 @@
 # the commits since the previous tag. There is no CHANGELOG.md: the commit log is the changelog,
 # and a tag's notes are generated from it.
 #
-#   .github/scripts/release-notes.sh <tag>      (run in a clone with the tags)
+#   .github/scripts/release-notes.sh <tag> <boards.json>      (run in a clone with the tags)
+#
+# <boards.json> is the output of `cargo xtask list --json`: it says which boards are untested and
+# which of their images are released.
 set -euo pipefail
-tag="${1:?usage: release-notes.sh <tag>}"
+usage='usage: release-notes.sh <tag> <boards.json> (boards.json: the output of `cargo xtask list --json`)'
+if [ "$#" -ne 2 ]; then
+  echo "::error::$usage" >&2
+  exit 2
+fi
+tag="$1"
+boards_json="$2"
+if [ ! -f "$boards_json" ]; then
+  echo "::error::no boards file $boards_json ($usage)" >&2
+  exit 1
+fi
+# The titles of the untested boards that have at least one released image, in table order.
+untested="$(jq -r '. as $d | $d.boards[] | select(.status == "untested") | select(.name as $n | any($d.images[]; .board == $n and .release)) | .title' "$boards_json")"
 repo="${GITHUB_REPOSITORY:-embermesh-rs/embermesh}"
 if ! git rev-parse -q --verify "refs/tags/$tag" > /dev/null; then
   echo "::error::no tag $tag" >&2
@@ -26,15 +41,24 @@ printf 'EmberMesh v%s: MeshCore %s, EmberMesh revision %s.\n\n' "$version" "$bas
 cat <<NOTES
 ### Files
 
-- \`<board>_<role>.uf2\`: nRF52840 images for the Seeed XIAO nRF52840, Heltec T1, LilyGo T-Echo and RAK3401 1 W, in the roles repeater, companion, room_server, sensor and kiss (the RAK3401 has repeater and companion).
+- \`<board>_<role>.uf2\`: nRF52840 images for the Seeed XIAO nRF52840, Heltec T1, Heltec T096, LilyGo T-Echo, RAK3401 1 W and RAK4631 WisBlock, in the roles repeater, companion, room_server, sensor and kiss (the RAK3401 has repeater and companion).
 - \`<board>_<role>-ota.zip\`: the same nRF52840 images as DFU packages, for a phone with the nRF Device Firmware Update app.
 - \`xiao_esp32s3_<role>-merged.bin\`: Seeed XIAO ESP32-S3 images (companion, repeater, room_server, repeater_uplink, room_server_uplink, sensor, kiss, observer) for a first flash over USB; \`xiao_esp32s3_<role>.ota\`: the signed packages of the companion, repeater, room_server, repeater_uplink, room_server_uplink and observer, for the WiFi update page.
+- \`rak3112_*\` and \`lilygo_tdeck_*\`: the same kinds of files for the RAK3112 and the LilyGo T-Deck (companion only), and \`rak4631_*\` for the RAK4631 WisBlock: untested boards, see below.
 - \`xiao_nrf54l15_<role>.hex\` and \`.elf\`: Seeed XIAO nRF54L15 images. They are flashed over SWD with \`probe-rs\`; the flash tool takes the \`.elf\`.
 - \`embermesh-nrf54-tools-$tag.tar.gz\`: the nRF54L15 backup, flash and recovery tools (\`tools/\`).
 - \`SHA256SUMS\`: checksums of all of the above.
 
 Debug-only images (bring-up, the P-256 self-test and the \`-dev\` builds) are not published.
 
+NOTES
+if [ -n "$untested" ]; then
+  printf '### Untested boards\n\n'
+  printf 'These boards are new: they have not been tested on hardware, or not soaked yet. Expect bugs, and please report what you find.\n\n'
+  printf '%s\n' "$untested" | while IFS= read -r title; do printf -- '- %s\n' "$title"; done
+  printf '\n'
+fi
+cat <<NOTES
 ### Flashing
 
 Follow [docs/flashing.md](https://github.com/$repo/blob/$tag/docs/flashing.md).

@@ -76,6 +76,34 @@ impl Chip {
     }
 }
 
+/// How far a board has come towards a supported release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BoardStatus {
+    /// Tested on hardware and soaked: released without a caveat.
+    Released,
+    /// Built and released, but marked "Untested" in the release notes and the web flasher: not
+    /// tested on hardware, or not soaked yet. Expect bugs.
+    Untested,
+    /// Built for development and test only; never released.
+    Unreleased,
+}
+
+impl BoardStatus {
+    /// The status name used in `list --json` and by the web flasher.
+    pub const fn name(self) -> &'static str {
+        match self {
+            BoardStatus::Released => "released",
+            BoardStatus::Untested => "untested",
+            BoardStatus::Unreleased => "unreleased",
+        }
+    }
+
+    /// Whether the board's node images go into the release assets.
+    pub const fn releasable(self) -> bool {
+        matches!(self, BoardStatus::Released | BoardStatus::Untested)
+    }
+}
+
 /// A supported board.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Board {
@@ -93,14 +121,14 @@ pub enum Board {
     Xiao54Lr2021,
     /// Seeed XIAO ESP32-S3 with the Wio-SX1262 (8 MB flash).
     XiaoEsp32s3,
-    /// RAK3112 (ESP32-S3R8, 16 MB flash). Its images are for development and test until soaked.
+    /// RAK3112 (ESP32-S3R8, 16 MB flash). Released, marked untested.
     Rak3112,
-    /// RAK4631 WisBlock core (nRF52840, SX1262; the RAK4631 module on a WisBlock base). Its
-    /// images are for development and test until soaked. Its stock bootloader reports the same
+    /// RAK4631 WisBlock core (nRF52840, SX1262; the RAK4631 module on a WisBlock base). Released,
+    /// marked untested. Its stock bootloader reports the same
     /// board identity as the RAK3401's, so a bootloader cannot tell the two apart.
     Rak4631,
     /// LilyGo T-Deck (ESP32-S3, SX1262, ST7789 display, keyboard and trackball; 16 MB flash).
-    /// Its companion image, with the display, is for development and test only.
+    /// Released, marked untested (the companion only, with the display).
     LilygoTdeck,
     /// Heltec Mesh Node T096 (nRF52840, SX1262 behind a KCT8103L PA/LNA). Released, as the T1.
     HeltecT096,
@@ -151,6 +179,38 @@ impl Board {
         }
     }
 
+    /// The board's release status. The match is exhaustive: a new board must pick one.
+    pub const fn status(self) -> BoardStatus {
+        match self {
+            Board::Xiao
+            | Board::HeltecT1
+            | Board::Rak3401
+            | Board::Techo
+            | Board::Xiao54
+            | Board::XiaoEsp32s3
+            | Board::HeltecT096 => BoardStatus::Released,
+            Board::Rak3112 | Board::Rak4631 | Board::LilygoTdeck => BoardStatus::Untested,
+            Board::Xiao54Lr2021 => BoardStatus::Unreleased,
+        }
+    }
+
+    /// Human-readable board name, for release notes and the web flasher.
+    pub const fn title(self) -> &'static str {
+        match self {
+            Board::Xiao => "Seeed XIAO nRF52840",
+            Board::HeltecT1 => "Heltec Mesh Node T1",
+            Board::Rak3401 => "RAK3401 1 W",
+            Board::Techo => "LilyGo T-Echo",
+            Board::Xiao54 => "Seeed XIAO nRF54L15",
+            Board::Xiao54Lr2021 => "AB Labs XIAO LR2021 carrier",
+            Board::XiaoEsp32s3 => "Seeed XIAO ESP32-S3",
+            Board::Rak3112 => "RAK3112",
+            Board::Rak4631 => "RAK4631 WisBlock",
+            Board::LilygoTdeck => "LilyGo T-Deck",
+            Board::HeltecT096 => "Heltec Mesh Node T096",
+        }
+    }
+
     /// Firmware ID of the SoftDevice the board's bootloader carries (`sd_req` of the legacy DFU
     /// package); `None` for boards without a SoftDevice DFU path (nRF54 and ESP32-S3).
     pub const fn sd_fwid(self) -> Option<u16> {
@@ -171,7 +231,8 @@ impl Board {
         }
     }
 
-    const fn alias(self) -> &'static str {
+    /// Short command-line alias.
+    pub const fn alias(self) -> &'static str {
         match self {
             Board::Xiao => "xiao",
             Board::HeltecT1 => "t1",
@@ -455,8 +516,8 @@ pub struct Image {
     pub target_kib: u32,
     /// Whether the image is a shipped node image; debug-only and tool images are not.
     pub shipped: bool,
-    /// Whether the image goes into the release assets. A shipped image that is still for
-    /// development and test (the RAK3112) is built but not released.
+    /// Whether the image goes into the release assets. A shipped image of an unreleased board
+    /// (the LR2021 carrier) is built but not released.
     pub release: bool,
 }
 
@@ -477,15 +538,12 @@ const fn img(
         base,
         target_kib,
         shipped: !role.is_dev() && !role.is_tool(),
-        // RAK3112, RAK4631, T-Deck and LR2021-carrier images are dev and test only until they have been soaked; so
-        // are the observer images until `OBSERVER_RELEASED`, the `*-uplink` images until
+        // Images of an unreleased board (the LR2021 carrier) are dev and test only; untested
+        // boards are released, marked as such. So are the observer images until `OBSERVER_RELEASED`, the `*-uplink` images until
         // `UPLINK_RELEASED` and the `repeater-bridge-*` images until `BRIDGE_RELEASED`.
         release: !role.is_dev()
             && !role.is_tool()
-            && !matches!(
-                board,
-                Board::Rak3112 | Board::Rak4631 | Board::Xiao54Lr2021 | Board::LilygoTdeck
-            )
+            && board.status().releasable()
             && (OBSERVER_RELEASED || !matches!(role, Role::Observer))
             && (UPLINK_RELEASED || !matches!(role, Role::RepeaterUplink | Role::RoomServerUplink))
             && (BRIDGE_RELEASED || !role.is_bridge()),
@@ -633,15 +691,15 @@ const ESP_SENSOR_SLEEP_TARGET: u32 = 435;
 /// measured 993 KiB.
 const ESP_OBSERVER_TARGET: u32 = 997;
 /// Whether the observer images go into the release assets. They passed the hardware tests and a
-/// 24 h soak (the XIAO one; the RAK3112 observer stays dev and test only).
+/// 24 h soak (the XIAO one; the RAK3112 observer is released with it, marked untested).
 const OBSERVER_RELEASED: bool = true;
 /// Whether the `*-uplink` repeater and room-server images go into the release assets. They passed
-/// the hardware tests and a 24 h soak (the XIAO ones; the RAK3112 images stay dev and test only).
+/// the hardware tests and a 24 h soak (the XIAO ones; the RAK3112's are released with them, marked untested).
 const UPLINK_RELEASED: bool = true;
 /// Whether the `repeater-bridge-rs232` and `repeater-bridge-espnow` images go into the release
 /// assets. They passed the hardware tests (two bridged repeaters, interop with stock upstream
 /// MeshCore bridge nodes) and a soak (the XIAO nRF52840, RAK3401 and XIAO ESP32-S3 ones; the
-/// RAK3112 images stay dev and test only).
+/// RAK3112 ones are released with them, marked untested).
 const BRIDGE_RELEASED: bool = true;
 /// Warn target (KiB) of the ESP32-S3 `repeater-bridge-rs232` images: 850 KiB. The first builds
 /// measured 853 KiB (874,080 to 874,096 bytes), 20 KiB above the plain repeater's 834 KiB: the
@@ -904,7 +962,7 @@ pub const IMAGES: [Image; 75] = [
         S140V6_BASE,
         450,
     ),
-    // The RAK4631 WisBlock core: built, never released (dev and test only until soaked). Its
+    // The RAK4631 WisBlock core: released, marked untested. Its
     // images carry the WisBlock environment sensors (`env-sensors`); size targets are the
     // role targets, as the RAK3401's and the T1's.
     img(
@@ -1048,8 +1106,8 @@ pub const IMAGES: [Image; 75] = [
         0,
         0,
     ),
-    // The AB Labs XIAO LR2021 carrier (XIAO nRF54L15): built, never released until the hardware
-    // tests and a 24 h soak pass. Size targets are the role targets, as
+    // The AB Labs XIAO LR2021 carrier (XIAO nRF54L15): built, never released (unreleased status) until the
+    // hardware tests and a 24 h soak pass. Size targets are the role targets, as
     // the xiao54's; the first builds measured 381 KiB (companion) and 231 KiB (repeater), about
     // 7 KiB below the xiao54's.
     img(
@@ -1158,7 +1216,7 @@ pub const IMAGES: [Image; 75] = [
         ESP_BRIDGE_ESPNOW_TARGET,
     ),
     // The RAK3112 companion (BLE, with the XIAO's companion WiFi): the same features and target as
-    // the XIAO ESP32-S3 companion; dev and test only, like every RAK3112 image.
+    // the XIAO ESP32-S3 companion; released, marked untested, like every RAK3112 image.
     img(
         Rak3112,
         Companion,
@@ -1232,7 +1290,7 @@ pub const IMAGES: [Image; 75] = [
         ESP_BASE,
         ESP_BRIDGE_ESPNOW_TARGET,
     ),
-    // The T-Deck: the companion only, with the display; never released.
+    // The T-Deck: the companion only, with the display; released, marked untested.
     img(
         LilygoTdeck,
         Companion,
@@ -1394,7 +1452,7 @@ mod tests {
     }
 
     #[test]
-    fn rak4631_rows_are_built_never_released() {
+    fn rak4631_rows_are_released_as_untested() {
         let want = [
             (Role::Companion, "rak4631_companion", 560, true),
             (Role::Repeater, "rak4631_repeater", 450, true),
@@ -1413,7 +1471,7 @@ mod tests {
             let i = find(Board::Rak4631, role).unwrap();
             assert_eq!((i.bin, i.target_kib, i.base), (bin, kib, 0x26000));
             assert_eq!(i.chip, Chip::Nrf52840);
-            assert!(!i.release, "{bin}");
+            assert_eq!(i.release, sensors, "{bin}");
             assert_eq!(i.shipped, sensors, "{bin}");
             // `env-sensors` on the node images, nothing on the tool images.
             let feats: &[Feature] = if sensors { &[Feature::EnvSensors] } else { &[] };
@@ -1726,10 +1784,10 @@ mod tests {
         }
     }
 
-    /// The T-Deck has one image, the companion with the display UI: built by `build all`, never
-    /// released, and the only image with `tdeck-ui`.
+    /// The T-Deck has one image, the companion with the display UI: built by `build all`, released
+    /// (marked untested), and the only image with `tdeck-ui`.
     #[test]
-    fn the_tdeck_companion_is_built_never_released() {
+    fn the_tdeck_companion_is_released_as_untested() {
         let rows: Vec<_> = IMAGES
             .iter()
             .filter(|i| i.board == Board::LilygoTdeck && i.shipped)
@@ -1745,7 +1803,7 @@ mod tests {
                 ESP_BASE
             )
         );
-        assert!(t.shipped && !t.release);
+        assert!(t.shipped && t.release);
         assert_eq!(t.features, &[Feature::TdeckUi, Feature::HandheldOta]);
         assert!(t.target_kib > 0 && t.target_kib * 1024 < t.fail_bytes());
         assert_eq!(t.fail_bytes(), 0x7B_C000);
@@ -1868,44 +1926,48 @@ mod tests {
             assert_eq!(i.stem(false), i.bin);
             assert!(!i.dev_only());
         }
-        // Only the XIAO ESP32-S3 images are released, and the observer and uplink images only
-        // while `OBSERVER_RELEASED` and `UPLINK_RELEASED` are set; the RAK3112's companion is test only.
-        let released: Vec<_> = esp.iter().filter(|i| i.release).map(|i| i.board).collect();
-        assert_eq!(
-            released.len(),
-            5 + usize::from(OBSERVER_RELEASED)
-                + 2 * usize::from(UPLINK_RELEASED)
-                + 2 * usize::from(BRIDGE_RELEASED),
-            "{released:?}"
-        );
-        assert!(released.iter().all(|&b| b == Board::XiaoEsp32s3));
+        // The XIAO ESP32-S3 and RAK3112 images are released, the observer, uplink and bridge
+        // images only while `OBSERVER_RELEASED`, `UPLINK_RELEASED` and `BRIDGE_RELEASED` are set,
+        // and the T-Deck's one companion; the RAK3112 has no light-sleep-less extras to count
+        // apart: it has the same role set as the XIAO plus kiss.
+        let released = |b: Board| esp.iter().filter(|i| i.release && i.board == b).count();
+        let per_board = 5
+            + usize::from(OBSERVER_RELEASED)
+            + 2 * usize::from(UPLINK_RELEASED)
+            + 2 * usize::from(BRIDGE_RELEASED);
+        assert_eq!(released(Board::XiaoEsp32s3), per_board);
+        assert_eq!(released(Board::Rak3112), per_board);
+        assert_eq!(released(Board::LilygoTdeck), 1);
+        assert_eq!(esp.iter().filter(|i| i.release).count(), 2 * per_board + 1);
         // The RAK3112 companion is the XIAO's companion on the other board: same features, same
-        // target, never released.
+        // target, released as untested too.
         let (xc, rc) = (
             find(Board::XiaoEsp32s3, Role::Companion).unwrap(),
             find(Board::Rak3112, Role::Companion).unwrap(),
         );
-        assert_eq!((rc.bin, rc.release), ("rak3112_companion", false));
+        assert_eq!((rc.bin, rc.release), ("rak3112_companion", true));
         assert_eq!(
             (rc.features, rc.target_kib),
             (xc.features, ESP_COMPANION_TARGET)
         );
         assert_eq!(
             find(Board::Rak3112, Role::Kiss).map(|i| i.release),
-            Some(false)
+            Some(true)
         );
-        // The observer: one row per ESP32-S3 board, never on the RAK3112's release list.
+        // The observer: one row per ESP32-S3 board, released with the same flag.
         let xo = find(Board::XiaoEsp32s3, Role::Observer).unwrap();
         assert_eq!(
             (xo.bin, xo.release),
             ("xiao_esp32s3_observer", OBSERVER_RELEASED)
         );
         let ro = find(Board::Rak3112, Role::Observer).unwrap();
-        assert_eq!((ro.bin, ro.release), ("rak3112_observer", false));
+        assert_eq!(
+            (ro.bin, ro.release),
+            ("rak3112_observer", OBSERVER_RELEASED)
+        );
         assert!(xo.target_kib > ESP_TARGET && xo.target_kib == ro.target_kib);
         // The plain rows share the OTA target and the uplink rows the uplink target; the uplink
-        // images are released like the plain ones while `UPLINK_RELEASED` (so the RAK3112's stay
-        // test-only), and each is named for its plain image.
+        // images are released like the plain ones while `UPLINK_RELEASED` (the RAK3112's too), and each is named for its plain image.
         for (plain, up) in [
             (Role::Repeater, Role::RepeaterUplink),
             (Role::RoomServer, Role::RoomServerUplink),
@@ -1943,11 +2005,10 @@ mod tests {
             assert!(find(b, Role::Observer).is_none(), "{b}");
         }
         // Every nRF image is released exactly when it is shipped (the Heltec T096's too), except
-        // the LR2021 carrier's (built, never released until the hardware tests and the soak), the
-        // RAK4631's (untested) and the bridge images (until
-        // `BRIDGE_RELEASED`).
+        // the LR2021 carrier's (built, never released until the hardware tests and the soak) and
+        // the bridge images (until `BRIDGE_RELEASED`).
         for i in IMAGES.iter().filter(|i| i.chip != Chip::Esp32s3) {
-            if matches!(i.board, Board::Xiao54Lr2021 | Board::Rak4631) {
+            if i.board == Board::Xiao54Lr2021 {
                 assert!(!i.release, "{}", i.bin);
             } else if i.role.is_bridge() {
                 assert_eq!(i.release, i.shipped && BRIDGE_RELEASED, "{}", i.bin);
@@ -2135,7 +2196,7 @@ mod tests {
     /// The bridge images: RS-232 on the XIAO nRF52840, the RAK3401 and both ESP32-S3 boards,
     /// ESP-NOW on the ESP32-S3 boards only; none on the T1, the T-Echo or the nRF54L15 boards (no
     /// free UART pins). Each runs the repeater role, so OTA moves a node between it and the plain
-    /// repeater, and they are released only while `BRIDGE_RELEASED` (never on the RAK3112).
+    /// repeater, and they are released only while `BRIDGE_RELEASED` (on the RAK3112 too, marked untested).
     #[test]
     fn bridge_rows_are_as_designed() {
         let rows: Vec<_> = IMAGES
@@ -2181,12 +2242,7 @@ mod tests {
         for i in IMAGES.iter().filter(|i| i.role.is_bridge()) {
             assert_eq!(i.role.base(), Role::Repeater, "{}", i.bin);
             assert!(i.shipped, "{}", i.bin);
-            assert_eq!(
-                i.release,
-                BRIDGE_RELEASED && i.board != Board::Rak3112,
-                "{}",
-                i.bin
-            );
+            assert_eq!(i.release, BRIDGE_RELEASED, "{}", i.bin);
             let plain = find(i.board, Role::Repeater).unwrap();
             assert_eq!(i.base, plain.base, "{}", i.bin);
             assert_eq!(

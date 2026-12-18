@@ -6,7 +6,8 @@
 #   .github/scripts/collect-assets.sh <out dir> <tools dir> <tag> <dist dir> <esp dir> <maint dir> <em-web dir> \
 #       <otafix dir> <otafix.lock>
 #
-# <esp dir> holds the signed XIAO ESP32-S3 files the release workflow's esp job built and checked.
+# <esp dir> holds the signed ESP32-S3 files (XIAO ESP32-S3, RAK3112, T-Deck companion) the release
+# workflow's esp jobs built, signed and checked.
 # <maint dir> holds the nRF52840 tool images the build job packaged: per board the maint package
 # (*_maint-ota.zip), the wipe package (*_wipe-ota.zip) and the wipe UF2
 # (*_WIPE-identity-and-contacts.uf2). They are published only inside embermesh-tools-<tag>.tar.gz,
@@ -22,7 +23,9 @@ here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 mkdir -p "$dist"
 
 roles=(repeater companion room_server sensor kiss)
-for board in xiao_nrf52840 heltec_t1 heltec_t096 lilygo_techo; do
+# rak4631 is an untested board (Board::status in xtask/src/table.rs): published, marked Untested in
+# the notes and the web flasher.
+for board in xiao_nrf52840 heltec_t1 heltec_t096 lilygo_techo rak4631; do
   for role in "${roles[@]}"; do
     install -m 644 "$out/${board}_${role}.uf2" "$out/${board}_${role}-ota.zip" "$dist/"
   done
@@ -36,15 +39,20 @@ for role in "${roles[@]}"; do
   done
 done
 
-# XIAO ESP32-S3: the merged flash image of every role, and the signed OTA package of the roles that
-# have one. Not the RAK3112 (rak3112_*, dev and test only) and not the bridge repeaters
-# (*_repeater_bridge_*, unreleased: BRIDGE_RELEASED in xtask/src/table.rs).
-for role in companion repeater room_server repeater_uplink room_server_uplink sensor kiss observer; do
-  install -m 644 "$esp/xiao_esp32s3_${role}-merged.bin" "$dist/"
+# ESP32-S3: the merged flash image of every role, and the signed OTA package of the roles that
+# have one, for the XIAO ESP32-S3 and the RAK3112 (an untested board, marked Untested), and the
+# LilyGo T-Deck companion (untested too; its only role). Not the bridge repeaters
+# (*_repeater_bridge_*): BRIDGE_RELEASED in xtask/src/table.rs lets them be released, but this
+# list does not publish them yet.
+for board in xiao_esp32s3 rak3112; do
+  for role in companion repeater room_server repeater_uplink room_server_uplink sensor kiss observer; do
+    install -m 644 "$esp/${board}_${role}-merged.bin" "$dist/"
+  done
+  for role in companion repeater room_server repeater_uplink room_server_uplink observer; do
+    install -m 644 "$esp/${board}_${role}.ota" "$dist/"
+  done
 done
-for role in companion repeater room_server repeater_uplink room_server_uplink observer; do
-  install -m 644 "$esp/xiao_esp32s3_${role}.ota" "$dist/"
-done
+install -m 644 "$esp/lilygo_tdeck_companion-merged.bin" "$esp/lilygo_tdeck_companion.ota" "$dist/"
 
 # Only what flashing needs; the paths inside are tools/<file>, as docs/flashing.md runs them.
 tar --owner=0 --group=0 --numeric-owner --sort=name --mtime=@0 \
@@ -59,7 +67,8 @@ stage="$(mktemp -d)"
 trap 'rm -rf -- "$stage"' EXIT
 mkdir "$stage/tools"
 maint_files=()
-for board in xiao_nrf52840 heltec_t1 heltec_t096 lilygo_techo rak3401_1w; do
+# The RAK4631's too: the web flasher's nRF52 backup runs the maint image.
+for board in xiao_nrf52840 heltec_t1 heltec_t096 lilygo_techo rak3401_1w rak4631; do
   for f in "${board}_maint-ota.zip" "${board}_wipe-ota.zip" "${board}_WIPE-identity-and-contacts.uf2"; do
     install -m 644 "$maint/$f" "$stage/tools/"
     maint_files+=("tools/$f")

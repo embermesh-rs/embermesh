@@ -9,8 +9,7 @@ other images have no bridge. This page is for someone who wants to set up a pair
 repeaters. How the bridge differs from MeshCore's is in
 [differences.md](differences.md#repeater-bridges).
 
-**The bridge images are in the releases** for the XIAO nRF52840, the RAK3401 and the XIAO ESP32-S3.
-The RAK3112 bridge images are for development and test only and are not released. They passed
+The bridge images are enabled in the image table (`BRIDGE_RELEASED` in `xtask/src/table.rs`) but not yet collected into releases; build them yourself. The bridge images passed
 hardware tests with two bridged repeaters, interop tests with stock upstream MeshCore 1.18.0 bridge
 nodes (ESP-NOW and RS232, both directions) and a soak of about 20 hours.
 
@@ -34,7 +33,7 @@ The link carries raw mesh packets only. It does not carry the CLI or any other t
 | `repeater-bridge-rs232` | A 3.3 V serial (UART) cable between two nodes | XIAO nRF52840, RAK3401 + RAK13302, XIAO ESP32-S3, RAK3112 |
 | `repeater-bridge-espnow` | ESP-NOW broadcast on one WiFi channel | XIAO ESP32-S3, RAK3112 |
 
-The RAK3112 images are for development and test, as all its images are.
+The RAK3112 is an untested board: its images are released, marked Untested.
 
 `get bridge.type` tells you which image a node runs: `rs232` or `espnow`.
 
@@ -177,8 +176,8 @@ An RS232 cable is not reachable from the air, but anything wired to it can injec
 
 ## Get a bridge image
 
-Released bridge images are in the release assets. To build one yourself, or to build a RAK3112 image,
-use `cargo xtask`. The names are the board and the role:
+Bridge images are not yet collected into the release assets, so build one yourself with
+`cargo xtask`. The names are the board and the role:
 
 ```sh
 cargo xtask build xiao repeater-bridge-rs232

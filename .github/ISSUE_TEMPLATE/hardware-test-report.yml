@@ -1,0 +1,134 @@
+name: Hardware test report
+description: Tell us how EmberMesh ran on a board marked Untested, whether it worked or not.
+title: "[Hardware test] "
+labels: ["hardware-test-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for testing EmberMesh on an untested board. A report that says "it worked" is as
+        useful as a bug report: it is how a board stops being marked Untested.
+
+        Do not paste keys, PINs, passwords, WiFi credentials or message contents. Remove your node's
+        MAC, serial or device ID, its name and public key, and any GPS position.
+  - type: input
+    id: board
+    attributes:
+      label: Board
+      placeholder: e.g. RAK4631 WisBlock
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Firmware image and version
+      description: The file you installed and the release it came from.
+      placeholder: rak4631_companion.uf2 from v1.19.0.1-rc.1
+    validations:
+      required: true
+  - type: dropdown
+    id: role
+    attributes:
+      label: Role installed
+      options:
+        - companion
+        - repeater
+        - room server
+        - sensor
+        - KISS
+        - observer
+    validations:
+      required: true
+  - type: dropdown
+    id: install-method
+    attributes:
+      label: How you installed it
+      options:
+        - web flasher
+        - UF2 drive
+        - serial DFU
+        - other
+    validations:
+      required: true
+  - type: input
+    id: browser-os
+    attributes:
+      label: Browser and OS
+      description: For the web flasher, the browser and its version; otherwise the operating system.
+      placeholder: Chrome 131 on Windows 11
+  - type: dropdown
+    id: boot
+    attributes:
+      label: Did it install and boot?
+      options:
+        - "yes"
+        - installed but did not boot
+        - install failed
+    validations:
+      required: true
+  - type: checkboxes
+    id: tested
+    attributes:
+      label: What did you test?
+      options:
+        - label: radio send and receive
+        - label: phone app pairing
+        - label: display or buttons
+        - label: GPS
+        - label: sensors
+        - label: battery life
+        - label: WiFi (ESP32-S3)
+        - label: backup and restore
+        - label: OTA update
+  - type: dropdown
+    id: result
+    attributes:
+      label: Result
+      options:
+        - everything I tried worked
+        - works with problems
+        - does not work
+    validations:
+      required: true
+  - type: dropdown
+    id: runtime
+    attributes:
+      label: How long did it run?
+      options:
+        - under an hour
+        - a day
+        - a week or more
+  - type: textarea
+    id: problems
+    attributes:
+      label: What went wrong
+      description: What you did, what you expected and what happened instead. Leave empty if nothing did.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Serial console or flasher output, if you have it. Do not paste keys, PINs, passwords, WiFi credentials or message contents. Remove your node's MAC, serial or device ID, its name and public key, and any GPS position.
+      render: shell
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware details
+      description: Optional. Board revision, antenna, battery, attached modules or sensors.
+  - type: input
+    id: region
+    attributes:
+      label: Region and band
+      description: Optional. The region preset or band you used, for example EU 868 or US 915.
+  - type: checkboxes
+    id: contact
+    attributes:
+      label: May we contact you?
+      options:
+        - label: You may ask me follow-up questions in this issue or ask me to test a fix.
+  - type: checkboxes
+    id: confirmation
+    attributes:
+      label: Confirmation
+      options:
+        - label: I removed secrets from the text above.
+          required: true

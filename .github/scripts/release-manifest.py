@@ -41,7 +41,15 @@ NRF52_BOARDS = {
     "heltec_t096": "heltec-t096",
     "lilygo_techo": "lilygo-techo",
     "rak3401_1w": "rak3401-1w",
+    "rak4631": "rak4631",  # untested (Board::status in xtask/src/table.rs)
 }
+# file-name prefix -> manifest board name, the ESP32-S3 boards with every ESP_MERGED and ESP_OTA role
+ESP_BOARDS = {
+    "xiao_esp32s3": "xiao-esp32s3",
+    "rak3112": "rak3112",  # untested
+}
+# The LilyGo T-Deck (untested) has the companion only.
+TDECK_PREFIX, TDECK_BOARD = "lilygo_tdeck", "lilygo-tdeck"
 # file-name role -> manifest role (the names `cargo xtask` uses)
 ROLE = {
     "repeater": "repeater",
@@ -71,10 +79,13 @@ def table():
             yield f"{prefix}_{r}-ota.zip", "nrf-dfu", board, ROLE[r]
     for r in NRF54_ROLES:
         yield f"xiao_nrf54l15_{r}.hex", "nrf54-hex", "xiao-nrf54l15", ROLE[r]
-    for r in ESP_MERGED:
-        yield f"xiao_esp32s3_{r}-merged.bin", "esp-merged", "xiao-esp32s3", ROLE[r]
-    for r in ESP_OTA:
-        yield f"xiao_esp32s3_{r}.ota", "esp-ota", "xiao-esp32s3", ROLE[r]
+    for prefix, board in ESP_BOARDS.items():
+        for r in ESP_MERGED:
+            yield f"{prefix}_{r}-merged.bin", "esp-merged", board, ROLE[r]
+        for r in ESP_OTA:
+            yield f"{prefix}_{r}.ota", "esp-ota", board, ROLE[r]
+    yield f"{TDECK_PREFIX}_companion-merged.bin", "esp-merged", TDECK_BOARD, ROLE["companion"]
+    yield f"{TDECK_PREFIX}_companion.ota", "esp-ota", TDECK_BOARD, ROLE["companion"]
 
 
 def tool_table():

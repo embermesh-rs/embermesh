@@ -129,7 +129,8 @@ jobs:
             done
           done
       # Per board: the app image (.bin), the merged flash image (-merged.bin) and the ELF. The
-      # RAK3112 images are dev and test only.
+      # RAK3112 images are checked here too (released, marked untested; Release builds and signs
+      # its own ESP32-S3 images).
       - name: Check the ESP32-S3 images exist
         if: ${{ inputs.esp }}
         run: |
@@ -188,9 +189,9 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ inputs.retention-days }}
       # The ESP32-S3 images are an artifact only; Release does not download this one (it builds,
-      # signs and publishes its own), and the RAK3112 images in it must never be published. They
-      # carry the CI-only stand-in key (only .bin and .elf are uploaded: no .ota packages, never signed): not
-      # releasable, not for any node in use.
+      # signs and publishes its own, RAK3112 and T-Deck images included). These images carry the
+      # CI-only stand-in key (only .bin and .elf are uploaded: no .ota packages, never signed), so
+      # nothing in this artifact may be published, and none of it is for any node in use.
       - if: ${{ inputs.esp }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

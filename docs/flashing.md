@@ -10,12 +10,12 @@ EmberMesh without a cable, see [ota.md](ota.md).
 | Heltec Mesh Node T1 | nRF52840 | UF2 drive | [nRF52840 boards](#nrf52840-boards-uf2) |
 | RAK3401 + RAK13302 1 W | nRF52840 | UF2 drive (serial DFU if the factory app is still on) | [RAK3401](#rak3401-with-the-factory-app) |
 | LilyGo T-Echo | nRF52840 | UF2 drive | [nRF52840 boards](#nrf52840-boards-uf2) |
-| RAK4631 WisBlock core | nRF52840 | UF2 drive. Untested on hardware; development and test only, not released | [RAK4631](#rak4631-untested) |
+| RAK4631 WisBlock core | nRF52840 | UF2 drive. Untested on hardware: released, marked Untested | [RAK4631](#rak4631-untested) |
 | Heltec Mesh Node T096 | nRF52840 | UF2 drive | [Heltec T096](#heltec-t096) |
 | Seeed XIAO nRF54L15 | nRF54L15 | SWD with the tools in `fw-nrf/tools/` | [nRF54L15](#xiao-nrf54l15-swd) |
 | Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | `cargo xtask flash` over USB (`espflash`) | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
-| RAK3112 (the ESP32-S3 module on the RAK3312 core) | ESP32-S3 | `cargo xtask flash` over USB. Development and test only; not released | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
-| LilyGo T-Deck | ESP32-S3 | `cargo xtask flash` over USB. Development and test only; not released | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
+| RAK3112 (the ESP32-S3 module on the RAK3312 core) | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
+| LilyGo T-Deck | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
 
 ## Web flasher
 
@@ -39,7 +39,7 @@ it), `docs/security.md` and `docs/maintaining.md` (for maintainers).
   RAK3401 has only `companion` and `repeater`; the RAK4631 and the Heltec T096 have the five node roles. The bridge repeaters `repeater-bridge-rs232` (XIAO
   nRF52840, RAK3401, both ESP32-S3 boards) and `repeater-bridge-espnow` (ESP32-S3 boards) join two
   repeaters over a wire or ESP-NOW. They are released for the XIAO nRF52840, RAK3401 and XIAO
-  ESP32-S3; the RAK3112 ones are dev and test only ([bridges.md](bridges.md)).
+  ESP32-S3; the RAK3112 ones too, marked Untested ([bridges.md](bridges.md)).
 - Do not erase the whole chip. The firmware keeps its identity, settings, contacts and BLE bonds in
   flash outside the app area, and a UF2 flash of an EmberMesh image leaves them alone. Another
   firmware's UF2 may not: it can erase or reformat them, so use [`flash --foreign`](#flashing-other-firmware-foreign-images)
@@ -147,8 +147,8 @@ as the release or the DEV variant (flagged). An ESP32-S3 build is signed or not 
 without it the summary says `DEV, UNSIGNED` and warns that it accepts unsigned updates; with it, it
 says the image is signed with that key, and a stand-in or throwaway key is not for a node in use. The
 summary also reminds you that an ESP32-S3 node running another image needs `cargo xtask backup`
-and then `flash --backup <dir>`, which the menu does not do. Images that
-are built but not released (RAK3112, RAK4631, T-Deck, LR2021 carrier) say so.
+and then `flash --backup <dir>`, which the menu does not do. Images of an untested board (RAK3112, RAK4631, T-Deck) say so, and the LR2021 carrier's, which
+are built but not released, say that.
 
 ```
 $ cargo xtask
@@ -432,8 +432,8 @@ once on first boot if needed, without an erase, which costs one extra reset.
 
 ## RAK4631 (untested)
 
-No one has run the RAK4631 images on hardware. They are for development and test: `cargo xtask build`
-makes them, and releases never include them. Flash one as any nRF52840 board, with the full board
+No one has run the RAK4631 images on hardware. They are released, marked Untested, so expect bugs
+and please report what you find. `cargo xtask build` makes them too. Flash one as any nRF52840 board, with the full board
 name (the app base is `0x26000`):
 
 ```sh
@@ -674,20 +674,19 @@ Three boards, one tool (the T-Deck is listed below with them). You flash over th
   `room-server-uplink` (their files are `xiao_esp32s3_repeater_uplink` and
   `xiao_esp32s3_room_server_uplink`), `observer`, and the bridge images `repeater-bridge-rs232` and
   `repeater-bridge-espnow` (`xiao_esp32s3_repeater_bridge_rs232` and
-  `xiao_esp32s3_repeater_bridge_espnow`). All are released ([bridges.md](bridges.md)).
+  `xiao_esp32s3_repeater_bridge_espnow`). All but the bridge images are released; the bridge images are not yet collected into releases ([bridges.md](bridges.md)).
 - **RAK3112** (16 MB flash; it is the module on the RAK3312 core) has `repeater`, `room_server`,
   `sensor`, `kiss`, the two uplink images, the two bridge images, `observer` and `companion` (BLE,
-  with the companion's WiFi as on the XIAO; untested on hardware). Its images are for development and test. They are built but
-  never released until they have been soaked. Do not put them on a node you rely on.
+  with the companion's WiFi as on the XIAO; untested on hardware). Its images are released, marked Untested: not soaked yet, so do not put one on a node you rely on.
 - **LilyGo T-Deck** (`lilygo-tdeck`, alias `tdeck`; 16 MB flash, the RAK3112's partition table)
-  has one image, `companion` (`lilygo_tdeck_companion`), with the on-device UI. It is for
-  development and test, built but never released. It has no WiFi, so no WiFi OTA: update it over
+  has one image, `companion` (`lilygo_tdeck_companion`), with the on-device UI. It is released,
+  marked Untested. It has no WiFi, so no WiFi OTA: update it over
   USB.
 
 A release publishes, for the XIAO ESP32-S3, a `xiao_esp32s3_<role>-merged.bin` for every role (the
 whole flash, for a USB flash) and a signed `xiao_esp32s3_<role>.ota` for the companion, repeater,
 room server, their `_uplink` images, the bridge images and the observer (for [OTA updates](ota.md)). The
-RAK3112 images are not published. To flash
+RAK3112 images are released too, marked Untested. To flash
 with `cargo xtask`, build the images (see [building.md](building.md#esp32-s3-toolchain)); they land
 in `fw-esp/out/`.
 
