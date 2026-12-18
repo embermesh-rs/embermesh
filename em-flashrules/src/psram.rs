@@ -4,7 +4,9 @@
 //! The Heltec WiFi LoRa 32 boards tell themselves apart by the chip: the V3 has an ESP32-S3FN8
 //! (no PSRAM), the V4 an ESP32-S3R2 (2 MB quad PSRAM) and the V4-R8 an ESP32-S3R8 (8 MB octal
 //! PSRAM, on GPIO33 to GPIO37, where the V4 has other lines). The V4 and V4-R8 share a partition
-//! table, so only the chip (and the app descriptor's marker) says which one a node is.
+//! table, so only the chip (and the app descriptor's marker) says which one a node is. The XIAO
+//! ESP32-S3 (ESP32-S3R8) and the T-Deck (ESP32-S3FN16R8) have 8 MB of octal PSRAM, so their
+//! images are refused on a chip that reports none (a V3's) or quad PSRAM (a V4's).
 //!
 //! The field is `PSRAM_CAP` (eFuse block 1, bits 131 and 132: word 4, bits 3 and 4) with
 //! `PSRAM_CAP_3` (block 1, bit 179: word 5, bit 19) as its bit 2. The words and the decoding are
@@ -79,29 +81,54 @@ impl EmbeddedPsram {
     }
 }
 
-/// The boards whose images are checked against the chip's PSRAM, and the PSRAM each has.
-const EXPECTED: &[(&str, EmbeddedPsram)] = &[
-    ("heltec-v3", EmbeddedPsram::Absent),
-    ("heltec-v4", EmbeddedPsram::Quad2M),
-    ("heltec-v4r8", EmbeddedPsram::Octal8M),
+/// How strictly a board's chip is held to its PSRAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fit {
+    /// Only this very PSRAM: the Heltec boards, whose three chips mean three pin maps.
+    Exact,
+    /// Any octal PSRAM: the board's image drives GPIO33 to GPIO37 as the octal bus, which only
+    /// a chip without octal PSRAM has free for something else. Another octal size is still an
+    /// octal chip on the same pins.
+    Octal,
+}
+
+/// The boards whose images are checked against the chip's PSRAM, the PSRAM each has, and how
+/// strictly. The Heltec boards come first: [`psram_board`] names the first board with a PSRAM,
+/// and a refused chip is most likely one of them (they share the XIAO's and the RAK3112's
+/// tables).
+///
+/// The XIAO ESP32-S3 has an ESP32-S3R8 and the T-Deck an ESP32-S3FN16R8, both with 8 MB of
+/// embedded octal PSRAM. The RAK3112 is left out: the PSRAM of its module is not confirmed, so
+/// a reading could refuse a good board.
+const EXPECTED: &[(&str, EmbeddedPsram, Fit)] = &[
+    ("heltec-v3", EmbeddedPsram::Absent, Fit::Exact),
+    ("heltec-v4", EmbeddedPsram::Quad2M, Fit::Exact),
+    ("heltec-v4r8", EmbeddedPsram::Octal8M, Fit::Exact),
+    ("xiao-esp32s3", EmbeddedPsram::Octal8M, Fit::Octal),
+    ("lilygo-tdeck", EmbeddedPsram::Octal8M, Fit::Octal),
 ];
 
-/// The embedded PSRAM of `board`'s chip, for the boards that are checked (the Heltec WiFi LoRa
-/// 32 V3, V4 and V4-R8). `None` for every other board: the XIAO ESP32-S3, the RAK3112 and the
-/// T-Deck are not told apart by their PSRAM, and the nRF boards have none to check.
-pub fn expected_psram(board: &BoardSpec) -> Option<EmbeddedPsram> {
+/// The row of `board` in [`EXPECTED`].
+fn expected_row(board: &BoardSpec) -> Option<(EmbeddedPsram, Fit)> {
     EXPECTED
         .iter()
-        .find(|(name, _)| *name == board.name)
-        .map(|(_, p)| *p)
+        .find(|(name, ..)| *name == board.name)
+        .map(|&(_, p, fit)| (p, fit))
+}
+
+/// The embedded PSRAM of `board`'s chip, for the boards that are checked (the Heltec WiFi LoRa
+/// 32 V3, V4 and V4-R8, the XIAO ESP32-S3 and the T-Deck). `None` for every other board: the
+/// RAK3112's PSRAM is not confirmed, and the nRF boards have none to check.
+pub fn expected_psram(board: &BoardSpec) -> Option<EmbeddedPsram> {
+    expected_row(board).map(|(p, _)| p)
 }
 
 /// The checked board whose chip has `found`, if one has: the board a refused node looks like.
 pub fn psram_board(found: EmbeddedPsram) -> Option<&'static str> {
     EXPECTED
         .iter()
-        .find(|(_, p)| *p == found)
-        .map(|(name, _)| *name)
+        .find(|(_, p, _)| *p == found)
+        .map(|(name, ..)| *name)
 }
 
 /// What the chip's PSRAM says about flashing (or backing up) `board`.
@@ -111,8 +138,9 @@ pub enum PsramCheck {
     NotChecked,
     /// The chip has the board's PSRAM.
     Match,
-    /// The eFuse could not be read. Go on with a warning: the image's own boot guard still halts
-    /// it on an octal chip it does not belong on.
+    /// The eFuse could not be read. Go on with a warning: the image's own boot guard halts an
+    /// image that expects no octal PSRAM on an octal chip, and an octal image on a chip without
+    /// it.
     Unread {
         /// What the board has.
         expected: EmbeddedPsram,
@@ -128,16 +156,19 @@ pub enum PsramCheck {
     },
 }
 
-/// Judges the chip's PSRAM `found` (`None`: it could not be read) for `board`. Any difference
-/// from the board's PSRAM refuses, not only an octal one: the three Heltec boards differ in their
-/// pins, so a chip of another Heltec board is the wrong board.
+/// Judges the chip's PSRAM `found` (`None`: it could not be read) for `board`. On a Heltec
+/// board any difference from its PSRAM refuses, not only an octal one: the three differ in their
+/// pins, so a chip of another Heltec board is the wrong board. On the XIAO ESP32-S3 and the
+/// T-Deck any octal PSRAM matches, and every reading without one (none, quad, the 4 MB part, an
+/// unknown value) refuses.
 pub fn esp_psram_check(board: &BoardSpec, found: Option<EmbeddedPsram>) -> PsramCheck {
-    let Some(expected) = expected_psram(board) else {
+    let Some((expected, fit)) = expected_row(board) else {
         return PsramCheck::NotChecked;
     };
     match found {
         None => PsramCheck::Unread { expected },
         Some(f) if f == expected => PsramCheck::Match,
+        Some(f) if fit == Fit::Octal && f.is_octal() => PsramCheck::Match,
         Some(f) => PsramCheck::Contradiction {
             expected,
             found: f,
@@ -205,13 +236,24 @@ mod tests {
     }
 
     #[test]
-    fn the_heltec_boards_expect_their_chip_and_no_other_board_is_checked() {
+    fn the_checked_boards_expect_their_chip_and_no_other_board_is_checked() {
         let e = |n: &str| expected_psram(board(n).unwrap());
         assert_eq!(e("hv3"), Some(EmbeddedPsram::Absent));
         assert_eq!(e("hv4"), Some(EmbeddedPsram::Quad2M));
         assert_eq!(e("hv4r8"), Some(EmbeddedPsram::Octal8M));
+        assert_eq!(e("xiaos3"), Some(EmbeddedPsram::Octal8M));
+        assert_eq!(e("tdeck"), Some(EmbeddedPsram::Octal8M));
+        // The RAK3112's PSRAM is not confirmed: never checked.
+        assert_eq!(e("rak3112"), None);
+        let checked = [
+            "heltec-v3",
+            "heltec-v4",
+            "heltec-v4r8",
+            "xiao-esp32s3",
+            "lilygo-tdeck",
+        ];
         for b in crate::BOARDS {
-            if !b.name.starts_with("heltec-v") {
+            if !checked.contains(&b.name) {
                 assert_eq!(expected_psram(b), None, "{}", b.name);
                 assert_eq!(esp_psram_check(b, None), PsramCheck::NotChecked);
                 assert_eq!(
@@ -220,9 +262,9 @@ mod tests {
                 );
             }
         }
-        // Every name in the table is a board.
-        for (name, _) in EXPECTED {
-            assert!(board(name).is_some(), "{name}");
+        // Every name in the table is an ESP32-S3 board.
+        for (name, ..) in EXPECTED {
+            assert_eq!(board(name).unwrap().chip, crate::Chip::Esp32s3, "{name}");
         }
     }
 
@@ -236,7 +278,7 @@ mod tests {
             EmbeddedPsram::Mb4,
             EmbeddedPsram::Unknown(6),
         ];
-        for (name, own) in EXPECTED {
+        for (name, own, _) in EXPECTED.iter().filter(|r| r.2 == Fit::Exact) {
             let b = board(name).unwrap();
             for found in all {
                 let c = esp_psram_check(b, Some(found));
@@ -260,6 +302,52 @@ mod tests {
                 PsramCheck::Unread { expected: *own }
             );
         }
+    }
+
+    /// The XIAO ESP32-S3 and the T-Deck take any octal chip, refuse every definite reading
+    /// without octal PSRAM, and only warn when the eFuse was not read.
+    #[test]
+    fn the_octal_boards_refuse_a_chip_without_octal_psram() {
+        for name in ["xiao-esp32s3", "lilygo-tdeck"] {
+            let b = board(name).unwrap();
+            for ok in [EmbeddedPsram::Octal8M, EmbeddedPsram::Octal16M] {
+                assert_eq!(esp_psram_check(b, Some(ok)), PsramCheck::Match, "{name}");
+            }
+            for (found, looks_like) in [
+                (EmbeddedPsram::Absent, Some("heltec-v3")),
+                (EmbeddedPsram::Quad2M, Some("heltec-v4")),
+                (EmbeddedPsram::Mb4, None),
+                (EmbeddedPsram::Unknown(5), None),
+                (EmbeddedPsram::Unknown(7), None),
+            ] {
+                assert_eq!(
+                    esp_psram_check(b, Some(found)),
+                    PsramCheck::Contradiction {
+                        expected: EmbeddedPsram::Octal8M,
+                        found,
+                        looks_like,
+                    },
+                    "{name} {found:?}"
+                );
+            }
+            assert_eq!(
+                esp_psram_check(b, None),
+                PsramCheck::Unread {
+                    expected: EmbeddedPsram::Octal8M
+                }
+            );
+        }
+        // An octal chip still looks like the V4-R8 (the Heltec boards come first).
+        assert_eq!(psram_board(EmbeddedPsram::Octal8M), Some("heltec-v4r8"));
+        // The decoded eFuse of a real S3R8 passes the XIAO, a S3FN8's (all zero) does not.
+        let xiao = board("xiaos3").unwrap();
+        let r8 = EmbeddedPsram::from_efuse(0x0000_0108, 0);
+        assert_eq!(esp_psram_check(xiao, Some(r8)), PsramCheck::Match);
+        let fn8 = EmbeddedPsram::from_efuse(0, 0);
+        assert!(matches!(
+            esp_psram_check(xiao, Some(fn8)),
+            PsramCheck::Contradiction { .. }
+        ));
     }
 
     #[test]

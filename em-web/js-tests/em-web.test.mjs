@@ -152,6 +152,111 @@ test("boards: the Heltec WiFi LoRa 32 V3, V4 and V4-R8", () => {
   assert.equal(t1.appMarker, null);
   assert.equal(rak.appMarker, null);
   assert.equal(by("lilygo-tdeck").appMarker, "embermesh-tdeck-");
+  // The XIAO ESP32-S3 (S3R8) and the T-Deck (S3FN16R8) have 8 MB octal PSRAM; the RAK3112's
+  // is not declared.
+  assert.equal(xiao.embeddedPsram, 8 * 1024 * 1024);
+  assert.equal(by("lilygo-tdeck").embeddedPsram, 8 * 1024 * 1024);
+  assert.equal(rak.embeddedPsram, null);
+});
+
+// ---- ESP32-S3 board marker and PSRAM ----
+/** The first 0x70 bytes of an app slot whose descriptor names `project`. */
+function appHead(project, magic = true) {
+  const h = Buffer.alloc(0x70);
+  if (magic) h.writeUInt32LE(0xabcd5432, 0x20);
+  h.write(project, 0x50, "latin1");
+  return u8(h);
+}
+
+test("espAppBoard: none, unmarked, marked (with the canonical board), hostile", () => {
+  assert.deepEqual(em.espAppBoard(appHead("embermesh-hv3-repeater")), {
+    kind: "marked",
+    alias: "hv3",
+    board: "heltec-v3",
+  });
+  assert.deepEqual(em.espAppBoard(appHead("embermesh-tdeck-companion")), {
+    kind: "marked",
+    alias: "tdeck",
+    board: "lilygo-tdeck",
+  });
+  // The T-Deck's legacy project name.
+  assert.equal(em.espAppBoard(appHead("lilygo-tdeck")).board, "lilygo-tdeck");
+  assert.deepEqual(em.espAppBoard(appHead("embermesh-repeater")), { kind: "unmarked" });
+  // Only the start of a marker, no role after it.
+  assert.deepEqual(em.espAppBoard(appHead("embermesh-hv3-")), { kind: "unmarked" });
+  assert.deepEqual(em.espAppBoard(appHead("embermesh-hv3-x", false)), { kind: "none" });
+  assert.deepEqual(em.espAppBoard(new Uint8Array(0x70).fill(0xff)), { kind: "none" });
+  assert.deepEqual(em.espAppBoard(new Uint8Array(0)), { kind: "none" });
+  assert.deepEqual(em.espAppBoard(appHead("embermesh-hv3-repeater").subarray(0, 0x60)), { kind: "none" });
+});
+
+test("espBoardGate: the XIAO refuses a V3 node; markers pass their own board; unmarked needs a backup only for a marked board", () => {
+  const hv3 = appHead("embermesh-hv3-repeater");
+  const plain = appHead("embermesh-repeater");
+  const blank = new Uint8Array(0x70).fill(0xff);
+  // A XIAO image onto a node that runs a V3 image, and the reverse: refused, backup or not.
+  assert.equal(em.espBoardGate("xiao-esp32s3", hv3), "E_ESP_OTHER_BOARD");
+  assert.equal(em.espBoardGate("rak3112", appHead("embermesh-hv4r8-kiss")), "E_ESP_OTHER_BOARD");
+  assert.equal(em.espBoardGate("heltec-v4", appHead("embermesh-hv4r8-kiss")), "E_ESP_OTHER_BOARD");
+  assert.equal(em.espBoardGate("heltec-v3", appHead("embermesh-tdeck-companion")), "E_ESP_OTHER_BOARD");
+  // Its own marker passes.
+  assert.equal(em.espBoardGate("heltec-v3", hv3), "pass");
+  assert.equal(em.espBoardGate("lilygo-tdeck", appHead("lilygo-tdeck")), "pass");
+  // Unmarked or no app: a board with a marker needs a backup, one without passes.
+  for (const head of [plain, blank, new Uint8Array(0)]) {
+    assert.equal(em.espBoardGate("heltec-v3", head), "needs-backup");
+    assert.equal(em.espBoardGate("lilygo-tdeck", head), "needs-backup");
+    assert.equal(em.espBoardGate("xiao-esp32s3", head), "pass");
+    assert.equal(em.espBoardGate("rak3112", head), "pass");
+  }
+  throwsCode(() => em.espBoardGate("hv3", hv3), "E_BOARD_UNKNOWN");
+  throwsCode(() => em.espBoardGate("xiao-nrf52840", hv3), "E_INPUT");
+});
+
+test("espPsramCheck: a missing word 5 only warns; a definite wrong chip refuses", () => {
+  const OCTAL8 = 1 << 3; // PSRAM_CAP = 1 in word 4
+  const QUAD2 = 2 << 3;
+  const R8 = 0x108; // a real ESP32-S3R8's word 4
+  // The V3 has none, the V4 quad, the V4-R8, the XIAO and the T-Deck octal.
+  assert.deepEqual(em.espPsramCheck("heltec-v3", 0, 0), { kind: "match", found: "no embedded PSRAM" });
+  assert.equal(em.espPsramCheck("heltec-v4", QUAD2, 0).kind, "match");
+  assert.equal(em.espPsramCheck("heltec-v4r8", R8, 0).kind, "match");
+  for (const board of ["xiao-esp32s3", "lilygo-tdeck"]) {
+    assert.equal(em.espPsramCheck(board, OCTAL8, 0).kind, "match");
+    // Another octal size is still an octal chip on the same pins.
+    assert.equal(em.espPsramCheck(board, 3 << 3, 0).kind, "match");
+    assert.deepEqual(em.espPsramCheck(board, 0, 0), {
+      kind: "contradiction",
+      expected: "8 MB octal PSRAM",
+      found: "no embedded PSRAM",
+      looksLike: "heltec-v3",
+    });
+    assert.equal(em.espPsramCheck(board, QUAD2, 0).looksLike, "heltec-v4");
+    // The 4 MB part (word 5 bit 19): not octal, refused.
+    assert.equal(em.espPsramCheck(board, 0, 1 << 19).kind, "contradiction");
+  }
+  // An octal chip under a V4 image looks like a V4-R8; a V4 chip under a V3 image like a V4.
+  assert.equal(em.espPsramCheck("heltec-v4", R8, 0).looksLike, "heltec-v4r8");
+  assert.equal(em.espPsramCheck("heltec-v3", QUAD2, 0).looksLike, "heltec-v4");
+  // Word 5 not read: unread (warn), never "no PSRAM", whatever word 4 says.
+  for (const w5 of [undefined, null]) {
+    for (const board of ["heltec-v3", "heltec-v4", "xiao-esp32s3", "lilygo-tdeck"]) {
+      assert.equal(em.espPsramCheck(board, 0, w5).kind, "unread", board);
+    }
+    assert.deepEqual(em.espPsramCheck("xiao-esp32s3", 0, w5), { kind: "unread", expected: "8 MB octal PSRAM" });
+  }
+  assert.equal(em.espPsramCheck("xiao-esp32s3", 0).kind, "unread");
+  // The RAK3112 is not checked.
+  assert.deepEqual(em.espPsramCheck("rak3112", 0, 0), { kind: "notChecked" });
+  assert.deepEqual(em.espPsramCheck("rak3112", 0), { kind: "notChecked" });
+  // Bad input: every word must be a 32-bit unsigned integer, given as a number.
+  for (const bad of [-1, 0.5, NaN, Infinity, 2 ** 32, "0", true, {}]) {
+    throwsCode(() => em.espPsramCheck("heltec-v3", bad, 0), "E_INPUT", String(bad));
+    throwsCode(() => em.espPsramCheck("heltec-v3", 0, bad), "E_INPUT", String(bad));
+  }
+  throwsCode(() => em.espPsramCheck("heltec-v3", undefined, 0), "E_INPUT");
+  throwsCode(() => em.espPsramCheck("nope", 0, 0), "E_BOARD_UNKNOWN");
+  throwsCode(() => em.espPsramCheck("heltec-t1", 0, 0), "E_INPUT");
 });
 
 test("errors are Errors with a code; boards are canonical names only", () => {
@@ -828,6 +933,9 @@ test("no export panics on random or mutated input (a panic is a RuntimeError, no
     (b) => em.checkForeign("xiao-nrf52840", b),
     (b) => em.checkForeign("xiao-nrf54l15", b),
     (b) => em.espTableKind("xiao-esp32s3", b),
+    (b) => em.espAppBoard(b),
+    (b) => em.espBoardGate("xiao-esp32s3", b),
+    (b) => em.espBoardGate("heltec-v3", b),
     (b) => em.espReleaseLayout("xiao-esp32s3", b),
     (b) => em.verifyOta(b, "xiao-esp32s3", "repeater", kp.pub),
     (b) => em.verifyManifest(kp.pub, b, b.subarray(0, 64)),
