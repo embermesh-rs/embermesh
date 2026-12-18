@@ -1219,13 +1219,65 @@ differences:
     ZephCore uses, so re-pair the phone (this adds to the bond change above).
   - *RAK3112 images* are released, marked Untested (little hardware testing). Both boards have an
     observer image (about 1.0 MB) and the `_uplink` repeater and room-server images.
+- **Heltec WiFi LoRa 32 V3, V4 and V4-R8** (ESP32-S3, SX1262): released, marked Untested.
+  Six images each (companion, repeater, room server, sensor, KISS modem, observer). They are
+  headless, with no light sleep, uplink or bridge images. The V3 and V4 companions have BLE only; the
+  V4-R8 companion has the companion's WiFi. The V3 has no PSRAM, so its observer runs on the
+  internal heap. Differences from ZephCore's boards and MeshCore's variants:
+  - **Transmit power on the V4 and V4-R8.** A new node starts at 10 dBm (MeshCore's
+    `LORA_TX_POWER`); ZephCore starts at 12. `set tx` stops at 22 dBm, about 28 dBm out of the
+    front end, as MeshCore's `MAX_LORA_TX_POWER`. The V3 has no front end: a new node starts at
+    ZephCore's 22 dBm default, and 22 is the cap.
+  - **Battery voltage.** The reading uses MeshCore's formula: multiplier 5.42 on the V3 and V4,
+    5.0715 on the V4-R8, from the 10-bit value of eight samples. ZephCore scales the calibrated
+    ADC reading by 5720 (V3, V4) and 5390 (V4-R8), so the two report different millivolts for the
+    same battery. The reading is taken at boot and every 30 s, and a value under 1000 mV is no
+    battery. The V4-R8 has no divider switch (GPIO37 is a PSRAM pad there and is never touched).
+  - **Battery switch polarity (V3).** The V3 reads GPIO37 once at boot to learn which level
+    switches the divider on, as MeshCore's V3 does. ZephCore fixes it active high. The V4 is active
+    high as in ZephCore.
+  - **Settle delay.** The divider is switched on 50 ms before the first conversion. MeshCore's V3
+    reads at once. The 50 ms is not measured on a board.
+  - **Random numbers.** The battery reading borrows ADC1, which is the entropy source, for under a
+    millisecond per reading and checks it on return, as on the T-Deck (see above). A failed return
+    resets the node and leaves the battery reading off until the next power-on reset.
+  - **Vext and display.** Vext (GPIO36; GPIO40 on the V4-R8) is never switched on, and the OLED
+    and TFT are not driven. ZephCore's V3 keeps Vext on for the OLED. There is no GPS: ZephCore's V3
+    reads an external GPS on UART1, which EmberMesh does not.
+  - **One V4 image.** The V4 image reads the front-end module at boot (GPIO2 after the module's
+    supply has been on for 1 ms) and drives a GC1109 (V4.2) or a KCT8103L (V4.3). ZephCore has a
+    separate board for each and does not probe. MeshCore probes as EmberMesh does. The manufacturer
+    name is `Heltec V4` on both; ZephCore reports `Heltec V4.3` for a V4.3. The V4-R8 always drives the
+    KCT8103L and only logs the probe. `radio.fem.rxgain` works on the KCT8103L and answers unsupported
+    on the GC1109.
+  - **Radio reset.** NRESET (GPIO12) is a push-pull output; ZephCore configures it open-drain on
+    all three boards. MeshCore's V3 leaves reset unconnected, as its variant sets `RADIOLIB_NC`; EmberMesh
+    drives GPIO12 on the V3 as ZephCore does.
+  - **Wrong-board halt (EmberMesh only).** At boot the image reads the chip's PSRAM from eFuse
+    before it takes a pin, and halts if this image would drive the chip's PSRAM bus (a V3 or V4
+    image on a V4-R8) or set up an octal PSRAM that is not there (a V4-R8 image on another chip).
+    A V3 image on a V4, or the reverse, boots with a warning. The halt message goes only to the
+    USB-Serial-JTAG port, so a V3 shows none. `cargo xtask` runs the same eFuse check before it
+    flashes or backs up.
+  - **V3 wired link.** The V3's USB port is a CP2102 on UART0 at 115200 baud, as in ZephCore, not
+    the chip's USB-Serial-JTAG port. `cargo xtask` needs `--port` for it (see
+    [flashing.md](flashing.md#heltec-wifi-lora-32-v3-heltec-v3-cp2102-port)).
+  - **V3 flash layout.** The V3 uses the XIAO ESP32-S3's 8 MB partition table, with the bond store
+    at `0x39C000` and `/lfs` at `0x3A0000`. ZephCore's V3 has them at `0x79C000` and `0x7A0000`. A
+    node moved in place from ZephCore does not keep its data and gets a new identity, unless you
+    copy the key with `get prv.key` and `set prv.key`. The V4 and V4-R8 use ZephCore's 16 MB
+    offsets, as the RAK3112 does.
+  - **No companion WiFi on the V3 and V4.** ZephCore's V3 companion has WiFi (with 110 contacts).
+  - **No light sleep.** The CPU idles between events; `get pm` replies
+    `Error: no light sleep on this build`. ZephCore holds the radio's lines across light sleep on
+    these boards.
 
 ## Tools
 
 ZephCore has no backup or restore tool. To change its firmware you copy a UF2 or flash over SWD,
 and nothing saves the node's identity first. EmberMesh adds `cargo xtask backup`, `restore` and
-`recover` for the XIAO nRF52840, Heltec T1, Heltec T096, RAK3401, RAK4631, LilyGo T-Echo, XIAO nRF54L15, XIAO ESP32-S3
-and RAK3112. How they differ from a plain flash:
+`recover` for the XIAO nRF52840, Heltec T1, Heltec T096, RAK3401, RAK4631, LilyGo T-Echo, XIAO nRF54L15, XIAO ESP32-S3,
+RAK3112 and the Heltec WiFi LoRa 32 V3, V4 and V4-R8. How they differ from a plain flash:
 
 - **They save the data, not only the app.** A backup holds the identity, settings, BLE bonds and
   (XIAO nRF52840, T-Echo) the contacts, read twice and checked with SHA-256.
@@ -1406,15 +1458,15 @@ you move a node.
 
 | Feature | Status |
 |---|---|
-| Other ESP32-S3 boards | Not supported. Only the XIAO ESP32-S3 (release) and RAK3112 (untested) have images |
-| ESP32-S3: battery reading | Not yet |
+| Other ESP32-S3 boards | Not supported. Only the XIAO ESP32-S3 (release), the RAK3112, T-Deck and Heltec WiFi LoRa 32 V3, V4 and V4-R8 (untested) have images |
+| ESP32-S3: battery reading | Only on the Heltec V3, V4 and V4-R8 and the T-Deck. Not on the XIAO ESP32-S3 (no divider) or the RAK3112 |
 | Observer role (WiFi, MQTT) | ESP32-S3 only; released for the XIAO ESP32-S3 (RAK3112 test only). See [Observer](#observer). `uplink.*` commands: not available |
 | Over-the-air updates | See [Over-the-air updates](#over-the-air-updates). Not on the ESP32-S3 sensor and KISS modem or the nRF54L15: `start ota` replies `Err: no OTA in this build - flash over USB` |
 | Companion WiFi | ESP32-S3 only (in the normal companion image): the XIAO ESP32-S3, and the RAK3112 companion (marked Untested). See [Companion WiFi](#companion-wifi) |
 | Companion UI tags, device-UI queued messages | Not ported. ZephCore uses them only on boards with a joystick or keyboard, and EmberMesh has none |
 | LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests and a 24 h soak pass. Its Semtech firmware patch (PRAM) is vendored under the Clear BSD licence, which grants no patent licence (as in ZephCore). Other LR2021 boards and other chip families (LR1110, SX127x, STM32WL): not supported |
 | AB Labs XIAO LR2021 carrier | The board reports `AB Labs LLC Xiao-nrf54 LR2021` (the BLE model string is the same, ZephCore's differs). Transmit power is capped at 17 dBm (ZephCore's PA limit; `set tx` above it is clamped). No I2C. The radio interrupt reaches the chip through a hand wire from D8 to D0. The LED stays active low, as on the XIAO nRF54L15 (ZephCore's devicetree says active high). Flashed only with `cargo xtask ... xiao54lr --serial <probe>` |
-| Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631 (untested), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3 and RAK3112 | Not supported |
+| Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631 (untested), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3, RAK3112, LilyGo T-Deck and Heltec WiFi LoRa 32 V3, V4 and V4-R8 | Not supported |
 | Radiacode radiation meter over Bluetooth (ZephCore 1.19.1 `get/set rad`, `set rad duty`, repeater and room server) | Not available. The settings a ZephCore 1.19.1 `prefs.json` holds for it (`rad`, `rad_int`) are kept, clamped as ZephCore does, and saved, so a node moved from ZephCore and back loses none; EmberMesh does not act on them |
 | Native Linux target | Out of scope |
 

@@ -54,6 +54,13 @@ end adds gain to the radio's setting: a new node starts at 9 dBm, and `set tx` s
 (about 28 dBm out), as in ZephCore and MeshCore; see
 [docs/flashing.md](docs/flashing.md#heltec-t096).
 
+The Heltec WiFi LoRa 32 V3, V4 and V4-R8 run headless (the display stays off), with no GPS and no
+light sleep. One V4 image serves the V4.2 and the V4.3. The V3 and V4 companions have BLE only; the
+V4-R8 companion also has the companion's WiFi. A new V4 or V4-R8 starts at 10 dBm and `set tx` stops
+at 22 dBm (about 28 dBm out). Do not put a V4 image on a V4-R8 or the reverse. See
+[docs/flashing.md](docs/flashing.md#heltec-wifi-lora-32-v3-heltec-v3-cp2102-port) and
+[docs/differences.md](docs/differences.md#boards).
+
 The nRF54L15 and ESP32-S3 ports are the newest. Back up the node before you flash it, and read the
 status note in [docs/flashing.md](docs/flashing.md#xiao-nrf54l15-swd) and the
 [ESP32-S3 steps](docs/flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112). ESP32-S3 images need the
