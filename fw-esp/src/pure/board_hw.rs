@@ -186,7 +186,7 @@ impl FemKind {
     }
 }
 
-/// The FEM a Heltec V4 carries, from the one read of GPIO2 (the FEM's CSD, an undriven input
+/// The FEM a Heltec V4 carries, from a read of GPIO2 (the FEM's CSD, an undriven input
 /// without pull) taken 1 ms after the FEM's supply came up: the KCT8103L board pulls CSD up, the
 /// GC1109 board pulls it down (upstream MeshCore `LoRaFEMControl`, Heltec's V4.3 schematic as
 /// ZephCore's V4.3 devicetree cites it).
@@ -196,6 +196,21 @@ pub const fn fem_from_probe(csd_high: bool) -> FemKind {
     } else {
         FemKind::Gc1109
     }
+}
+
+/// How many times the boot reads CSD to decide the FEM.
+pub const FEM_PROBE_READS: u8 = 5;
+
+/// The FEM from `high` high readings out of `total` reads of CSD: the majority decides. A tie
+/// (even `total` only) reads as the KCT8103L, whose CTX line then gets driven to a defined level.
+/// One stray read on its own can no longer leave a V4.3's CTX floating.
+pub const fn fem_from_reads(high: u8, total: u8) -> FemKind {
+    fem_from_probe(high as u16 * 2 >= total as u16)
+}
+
+/// Whether the reads disagreed (some high, some low), which the boot logs as a warning.
+pub const fn reads_disagree(high: u8, total: u8) -> bool {
+    high != 0 && high != total
 }
 
 /// The SX126x setting a fresh node starts with, dBm: the board's default when it has one,
@@ -524,6 +539,25 @@ mod tests {
         }
         assert_eq!(HeltecVariant::V3.max_tx_dbm(), 22);
         assert_eq!(HeltecVariant::V3.default_tx_dbm(), None);
+    }
+
+    #[test]
+    fn the_majority_of_reads_decides_the_fem() {
+        let n = FEM_PROBE_READS;
+        assert_eq!(fem_from_reads(n, n), FemKind::Kct8103l);
+        assert_eq!(fem_from_reads(0, n), FemKind::Gc1109);
+        // One wrong read either way does not change the answer.
+        assert_eq!(fem_from_reads(n - 1, n), FemKind::Kct8103l);
+        assert_eq!(fem_from_reads(1, n), FemKind::Gc1109);
+        assert_eq!(fem_from_reads(3, 5), FemKind::Kct8103l);
+        assert_eq!(fem_from_reads(2, 5), FemKind::Gc1109);
+        // A tie reads as the KCT8103L.
+        assert_eq!(fem_from_reads(2, 4), FemKind::Kct8103l);
+        assert_eq!(fem_from_reads(1, 4), FemKind::Gc1109);
+        assert!(!reads_disagree(0, n));
+        assert!(!reads_disagree(n, n));
+        assert!(reads_disagree(1, n));
+        assert!(reads_disagree(n - 1, n));
     }
 
     #[test]

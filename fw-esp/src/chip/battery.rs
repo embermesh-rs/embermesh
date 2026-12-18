@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicU16, Ordering};
 
 use embassy_time::{Duration, Timer};
 use esp_hal::analog::adc::{AdcConfig, AdcPin, Attenuation};
-use esp_hal::gpio::{AnyPin, Flex, Level, OutputConfig};
+use esp_hal::gpio::{AnyPin, Flex, InputConfig, Level, OutputConfig, Pull};
 use esp_hal::peripherals::{ADC1, GPIO1};
 use log::{info, warn};
 
@@ -87,6 +87,9 @@ impl Switch {
         let mut flex = Flex::new(pin);
         let active_high = match ctrl {
             AdcCtrl::Probe => {
+                // No pull, as MeshCore's `pinMode(INPUT)`: esp-hal leaves the pad's pull
+                // resistors as reset or the bootloader left them.
+                flex.apply_input_config(&InputConfig::default().with_pull(Pull::None));
                 flex.set_input_enable(true);
                 let high = flex.is_high();
                 flex.set_input_enable(false);

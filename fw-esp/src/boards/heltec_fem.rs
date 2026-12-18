@@ -12,8 +12,9 @@
 //!
 //! 1. VFEM (GPIO7) high: the FEM's LDO on.
 //! 2. 1 ms for the supply.
-//! 3. GPIO2 (CSD) read once as an input without pull, never driven before: high means the
-//!    board's pull-up, a KCT8103L; low its pull-down, a GC1109 ([`fem_from_probe`]).
+//! 3. GPIO2 (CSD) read [`FEM_PROBE_READS`] times as an input without pull, never driven before,
+//!    a few microseconds apart; the majority decides ([`fem_from_reads`]): high means the
+//!    board's pull-up, a KCT8103L; low its pull-down, a GC1109. Reads that disagree log a warning.
 //! 4. The part's control line driven low: the KCT8103L's CTX (GPIO5, LNA in circuit) handed to the
 //!    radio as `lna_bypass`, or the GC1109's CPS (GPIO46, receive path) as `tx_en`. The other
 //!    part's line is never touched: on a V4.3 GPIO46 stays as reset left it, on a V4.2 GPIO5.
@@ -32,18 +33,27 @@ use esp_hal::delay::Delay;
 use esp_hal::gpio::{AnyPin, Input, InputConfig, Level, Output, OutputConfig, Pull};
 use log::{info, warn};
 
-use crate::pure::board_hw::{FEM_CPS_GPIO, FEM_CTX_GPIO, FemKind, fem_from_probe};
+use crate::pure::board_hw::{
+    FEM_CPS_GPIO, FEM_CTX_GPIO, FEM_PROBE_READS, FemKind, fem_from_probe, fem_from_reads,
+    reads_disagree,
+};
 
 /// How long the FEM's supply gets before the probe reads CSD, microseconds (MeshCore's
 /// `LoRaFEMControl` waits 1 ms; ZephCore's T096 regulator `startup-delay-us` is the same).
 const VFEM_SETTLE_US: u32 = 1_000;
+
+/// Gap between two reads of CSD, microseconds.
+const READ_GAP_US: u32 = 5;
+
+/// How many of the reads were high (valid when `PROBED` is set).
+static HIGH_READS: AtomicU8 = AtomicU8::new(0);
 
 /// What the probe saw, for the boot log (the logger is not up while the board is taken): the
 /// flags below, 0 when no probe ran.
 static PROBE: AtomicU8 = AtomicU8::new(0);
 /// A probe ran.
 const PROBED: u8 = 1 << 7;
-/// CSD read high.
+/// CSD read high (the majority of the reads).
 const READ_HIGH: u8 = 1 << 0;
 /// The part in use is the GC1109.
 const USING_GC1109: u8 = 1 << 1;
@@ -77,11 +87,22 @@ pub fn bring_up(
     // drivers go out of scope here. Deep sleep takes them back from the spec's `off_pins`.
     let _vfem = Output::new(vfem, Level::High, OutputConfig::default());
     Delay::new().delay_micros(VFEM_SETTLE_US);
-    let read_high = {
+    let high_reads = {
         let probe = Input::new(csd.reborrow(), InputConfig::default().with_pull(Pull::None));
-        probe.is_high()
+        let delay = Delay::new();
+        let mut high = 0u8;
+        for i in 0..FEM_PROBE_READS {
+            if i != 0 {
+                delay.delay_micros(READ_GAP_US);
+            }
+            high += u8::from(probe.is_high());
+        }
+        high
     };
-    let kind = fixed.unwrap_or(fem_from_probe(read_high));
+    let probed = fem_from_reads(high_reads, FEM_PROBE_READS);
+    let read_high = probed == FemKind::Kct8103l;
+    HIGH_READS.store(high_reads, Ordering::Relaxed);
+    let kind = fixed.unwrap_or(probed);
     let mut lines = FemLines::default();
     match kind {
         FemKind::Kct8103l => {
@@ -120,6 +141,15 @@ pub fn log_probe() {
     }
     let read_high = seen & READ_HIGH != 0;
     let probed = fem_from_probe(read_high);
+    let high_reads = HIGH_READS.load(Ordering::Relaxed);
+    if reads_disagree(high_reads, FEM_PROBE_READS) {
+        warn!(
+            "fem: CSD reads disagree: {} high, {} low of {}; the majority decides",
+            high_reads,
+            FEM_PROBE_READS - high_reads,
+            FEM_PROBE_READS
+        );
+    }
     let using = if seen & USING_GC1109 != 0 {
         FemKind::Gc1109
     } else {
