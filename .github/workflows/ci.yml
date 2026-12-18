@@ -136,19 +136,41 @@ jobs:
         run: node --test em-web/js-tests/*.test.mjs
 
   release-scripts:
-    name: Release scripts (manifest tests, collect-assets and manifest agree)
+    name: Release scripts (manifest and board tests, collect-assets and manifest agree)
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # Builds the xtask for its board table (`xtask list --json`).
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: embermesh
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          path: embermesh
           persist-credentials: false
+      - uses: ./embermesh/.github/actions/ember-meshcore
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-root-${{ hashFiles('embermesh/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-root-
       - name: Unit tests of release-manifest.py
         run: python3 -I .github/scripts/test_release_manifest.py
+      - name: Unit tests of check-release-boards.py
+        run: python3 -I .github/scripts/test_check_release_boards.py
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      # The board table the release reads: each board's status and which images are released.
+      - name: The board table (xtask list --json)
+        run: cargo run --locked -q -p xtask -- list --json > "$RUNNER_TEMP/boards.json"
       # collect-assets.sh on stub files, then release-manifest.py over what it collected: every
-      # collected file is listed (or is on the not-listed list) and every listed file exists.
-      - name: collect-assets.sh and release-manifest.py agree
-        run: python3 -I .github/scripts/check_release_consistency.py
+      # collected file is listed (or is on the not-listed list) and every listed file exists; and
+      # check-release-boards.py accepts what it collected (released and untested boards only).
+      - name: collect-assets.sh, release-manifest.py and the board table agree
+        run: python3 -I .github/scripts/check_release_consistency.py --boards "$RUNNER_TEMP/boards.json"
 
   thumb:
     name: no_std build (thumbv8m.main-none-eabihf)

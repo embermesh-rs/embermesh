@@ -129,8 +129,22 @@ class Table(unittest.TestCase):
 
     def test_no_dev_or_unreleased_images(self):
         for p, *_ in rm.table():
-            for bad in ("rak3112", "rak4631", "_bridge_", "_maint", "-dev", "selftest"):
+            for bad in ("ablabs", "lr2021", "_bridge_", "_maint", "-dev", "selftest", "ui_stress",
+                        "bench", "settings-probe"):
                 self.assertNotIn(bad, p)
+
+    def test_untested_boards_are_listed(self):
+        rows = list(rm.table())
+        by_board = {}
+        for path, kind, board, role in rows:
+            by_board.setdefault(board, set()).add((kind, role))
+        nrf = {(k, r) for k in ("nrf-uf2", "nrf-dfu")
+               for r in ("repeater", "companion", "room-server", "sensor", "kiss")}
+        self.assertEqual(by_board["rak4631"], nrf)
+        self.assertEqual(by_board["rak3112"], by_board["xiao-esp32s3"])
+        self.assertEqual(by_board["lilygo-tdeck"], {("esp-merged", "companion"), ("esp-ota", "companion")})
+        tools = {(kind, board) for _, kind, board in rm.tool_table()}
+        self.assertTrue({("maint-dfu", "rak4631"), ("wipe-dfu", "rak4631"), ("wipe-uf2", "rak4631")} <= tools)
 
 
 class Main(unittest.TestCase):

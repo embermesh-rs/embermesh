@@ -15,8 +15,8 @@ make this safe. The first half is for node owners. The second half,
 | XIAO ESP32-S3: observer | The upload page on the observer's own network address | [Observer](#observer) |
 | XIAO ESP32-S3: sensor, KISS modem | None. Flash over USB | [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112) |
 | XIAO nRF54L15 | None. Flash over SWD | [flashing.md](flashing.md#xiao-nrf54l15-swd) |
-| RAK3112 | Development and test only; not released | [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112) |
-| LilyGo T-Deck | Development and test only; not released. Four ways, all from the device's Firmware update app: web upload, a URL, Bluetooth, or a live hotspot | [LilyGo T-Deck](#lilygo-t-deck) |
+| RAK3112 | Released, marked Untested | [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112) |
+| LilyGo T-Deck | Released, marked Untested. Four ways, all from the device's Firmware update app: web upload, a URL, Bluetooth, or a live hotspot | [LilyGo T-Deck](#lilygo-t-deck) |
 
 On a node with no OTA path, `start ota` replies `Err: no OTA in this build - flash over USB`.
 
@@ -412,8 +412,7 @@ build, sign it yourself (see [Signing releases](#signing-releases)).
 
 ## LilyGo T-Deck
 
-The T-Deck image is for development and test and is never released, so there is no published
-`.ota` for it: you build the package yourself (see [building.md](building.md#ota-packages)). It
+The T-Deck image is released marked Untested. If a release has no `.ota` for it, build the package yourself (see [building.md](building.md#ota-packages)). It
 has no reboot into an OTA mode and no OTA hotspot of the ESP32-S3 boards above. Updates go through
 the **Firmware update** app on the device, in one of four ways. All four stage the image only:
 nothing boots from it until you decide on the device (see [Decide on the device](#decide-on-the-device)).

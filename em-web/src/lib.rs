@@ -62,6 +62,8 @@ export interface BackupFile {
   addr: number;
   size: number;
 }
+export type BoardReleaseStatus = "released" | "untested" | "unreleased";
+
 export interface BoardInfo {
   name: string;
   alias: string;
@@ -71,6 +73,7 @@ export interface BoardInfo {
   data: Region[];
   ext: Region | null;
   backupFiles: BackupFile[];
+  status: BoardReleaseStatus;
 }
 
 export type Format = "EspMerged" | "EspApp" | "Uf2" | "IntelHex" | "Elf" | "RawBin";
@@ -180,6 +183,30 @@ fn space_name(s: Space) -> &'static str {
     }
 }
 
+/// The release status of every board, by canonical name: `released`, `untested` (released, marked
+/// untested: not tested on hardware or not soaked yet) or `unreleased` (development and test
+/// only). It repeats `Board::status` in `xtask/src/table.rs`; an xtask test keeps the two equal.
+pub const BOARD_STATUS: &[(&str, &str)] = &[
+    ("xiao-nrf52840", "released"),
+    ("heltec-t1", "released"),
+    ("rak3401-1w", "released"),
+    ("lilygo-techo", "released"),
+    ("xiao-nrf54l15", "released"),
+    ("ablabs-xiao-nrf54l15-lr2021", "unreleased"),
+    ("xiao-esp32s3", "released"),
+    ("rak3112", "untested"),
+    ("rak4631", "untested"),
+    ("lilygo-tdeck", "untested"),
+    ("heltec-t096", "released"),
+];
+
+/// The release status of the board `name` (see [`BOARD_STATUS`]); `None` for an unknown name.
+pub fn board_status(name: &str) -> Option<&'static str> {
+    BOARD_STATUS
+        .iter()
+        .find_map(|&(n, status)| (n == name).then_some(status))
+}
+
 /// Every board: name, alias, chip, flash size, app window, data windows, external flash and the
 /// files a backup of it holds. The single source of the site's board layouts.
 #[wasm_bindgen(unchecked_return_type = "BoardInfo[]")]
@@ -215,6 +242,8 @@ pub fn boards() -> JsValue {
                 Some(o)
             });
         set(&o, "backupFiles", array(files));
+        // A board missing from the table is withheld, never shown as released.
+        set(&o, "status", board_status(b.name).unwrap_or("unreleased"));
         o
     });
     array(list).into()
@@ -931,6 +960,21 @@ mod tests {
         assert_eq!(age_error(e).code, "E_AGE_WORK_FACTOR");
         assert_eq!(age_error(AgeError::Memory).code, "E_NO_MEMORY");
         assert_eq!(age_error(AgeError::Sink).code, "E_AGE_INTERNAL");
+    }
+
+    #[test]
+    fn every_board_has_a_release_status() {
+        for b in em_flashrules::BOARDS {
+            let s = board_status(b.name)
+                .unwrap_or_else(|| panic!("{} has no entry in BOARD_STATUS", b.name));
+            assert!(
+                matches!(s, "released" | "untested" | "unreleased"),
+                "{}",
+                b.name
+            );
+        }
+        assert_eq!(BOARD_STATUS.len(), em_flashrules::BOARDS.len());
+        assert_eq!(board_status("nope"), None);
     }
 
     #[test]

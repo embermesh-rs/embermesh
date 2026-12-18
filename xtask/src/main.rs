@@ -268,6 +268,66 @@ fn list_text() -> String {
     s
 }
 
+/// `s` as a JSON string literal. The table holds only ASCII, but the escaping is complete anyway.
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ' '..='~' => out.push(c),
+            // Control characters and anything outside ASCII, as UTF-16 `\u` escapes.
+            _ => {
+                let mut units = [0u16; 2];
+                for u in c.encode_utf16(&mut units) {
+                    out.push_str(&format!("\\u{u:04x}"));
+                }
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The board and image tables as one JSON document, in table order (`list --json`).
+fn list_json() -> String {
+    let boards: Vec<String> = table::Board::ALL
+        .iter()
+        .map(|b| {
+            format!(
+                "{{\"name\":{},\"alias\":{},\"title\":{},\"chip\":{},\"status\":{}}}",
+                json_str(b.name()),
+                json_str(b.alias()),
+                json_str(b.title()),
+                json_str(b.chip().feature()),
+                json_str(b.status().name()),
+            )
+        })
+        .collect();
+    let images: Vec<String> = IMAGES
+        .iter()
+        .map(|i| {
+            format!(
+                "{{\"board\":{},\"role\":{},\"bin\":{},\"shipped\":{},\"release\":{}}}",
+                json_str(i.board.name()),
+                json_str(i.role.name()),
+                json_str(i.bin),
+                i.shipped,
+                i.release,
+            )
+        })
+        .collect();
+    format!(
+        "{{\"format\":1,\"boards\":[{}],\"images\":[{}]}}\n",
+        boards.join(","),
+        images.join(",")
+    )
+}
+
 /// Asks which board when `--serial` is missing and this is a terminal; otherwise changes nothing.
 fn pick_serial(board: table::Board, what: &str, serial: &mut Option<String>) -> Result<()> {
     if serial.is_none() {
@@ -298,7 +358,10 @@ fn dispatch() -> Result<()> {
     match cli::parse(args)? {
         cli::Command::Menu => menu::run(&root())?,
         cli::Command::Help => write_text(std::io::stdout().lock(), &format!("{}\n", cli::USAGE))?,
-        cli::Command::List => write_text(std::io::stdout().lock(), &list_text())?,
+        cli::Command::List { json } => {
+            let text = if json { list_json() } else { list_text() };
+            write_text(std::io::stdout().lock(), &text)?;
+        }
         cli::Command::Build(args) => build(&args)?,
         cli::Command::Flash(mut args) => {
             // `xtask flash` refuses the wipe image itself; do not ask about a board first.
@@ -378,6 +441,46 @@ mod tests {
     use table::{Board, Role};
 
     #[test]
+    fn json_strings_are_escaped() {
+        assert_eq!(json_str("a\"b\\c\n"), r#""a\"b\\c\n""#);
+        assert_eq!(json_str("\u{1}\u{e9}"), r#""\u0001\u00e9""#);
+    }
+
+    #[test]
+    fn list_json_has_the_documented_shape() {
+        let j = list_json();
+        assert!(j.is_ascii() && j.ends_with("}\n"));
+        assert!(j.starts_with(r#"{"format":1,"boards":[{"name":"xiao-nrf52840","alias":"xiao","#));
+        assert!(j.contains(
+            r#"{"name":"rak3112","alias":"rak3112","title":"RAK3112","chip":"esp32s3","status":"untested"}"#
+        ));
+        assert!(j.contains(
+            r#"{"name":"ablabs-xiao-nrf54l15-lr2021","alias":"xiao54lr","title":"AB Labs XIAO LR2021 carrier","chip":"nrf54l15","status":"unreleased"}"#
+        ));
+        assert!(j.contains(
+            r#"{"board":"rak3112","role":"repeater","bin":"rak3112_repeater","shipped":true,"release":true}"#
+        ));
+        assert!(j.contains(r#""role":"room-server""#));
+        assert_eq!(j.matches(r#"{"board":"#).count(), IMAGES.len());
+        assert_eq!(j.matches(r#"{"name":"#).count(), table::Board::ALL.len());
+        // Balanced brackets, so the hand-written document is well formed.
+        assert_eq!(j.matches('{').count(), j.matches('}').count());
+        assert_eq!(j.matches('[').count(), j.matches(']').count());
+    }
+
+    #[test]
+    fn board_status_matches_the_web_flasher() {
+        for b in table::Board::ALL {
+            assert_eq!(
+                em_web::board_status(b.name()),
+                Some(b.status().name()),
+                "{b:?}"
+            );
+        }
+        assert_eq!(em_web::BOARD_STATUS.len(), table::Board::ALL.len());
+    }
+
+    #[test]
     fn plan_all_is_the_shipped_set_in_order() {
         let steps = plan(&[], &[]).unwrap();
         assert_eq!(steps.len(), 29 + 12 + 7 + 7 + 21);
@@ -389,11 +492,11 @@ mod tests {
         );
         assert_eq!(steps[17].0.bin, "xiao_nrf52840_repeater_bridge_rs232");
         assert_eq!(steps[18].0.bin, "rak3401_1w_repeater_bridge_rs232");
-        // The RAK4631 images (built, never released) and the Heltec T096 images (released)
+        // The RAK4631 images (released, marked untested) and the Heltec T096 images (released)
         // follow, then the tool images.
         assert_eq!(steps[19].0.bin, "rak4631_companion");
         assert_eq!(steps[23].0.bin, "rak4631_kiss");
-        assert!(steps[19..24].iter().all(|(i, _)| i.shipped && !i.release));
+        assert!(steps[19..24].iter().all(|(i, _)| i.shipped && i.release));
         assert_eq!(steps[24].0.bin, "heltec_t096_companion");
         assert_eq!(steps[28].0.bin, "heltec_t096_kiss");
         assert!(steps[24..29].iter().all(|(i, _)| i.shipped && i.release));
