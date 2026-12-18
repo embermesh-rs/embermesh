@@ -16,6 +16,9 @@ EmberMesh without a cable, see [ota.md](ota.md).
 | Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | `cargo xtask flash` over USB (`espflash`) | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
 | RAK3112 (the ESP32-S3 module on the RAK3312 core) | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
 | LilyGo T-Deck | ESP32-S3 | `cargo xtask flash` over USB, or the signed `.ota` from the device's Firmware update app. Released, marked Untested | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
+| Heltec WiFi LoRa 32 V3 | ESP32-S3 | `cargo xtask flash` over USB with `--serial` and `--port` (its USB port is a CP2102 bridge). Released, marked Untested | [Heltec V3](#heltec-wifi-lora-32-v3-heltec-v3-cp2102-port) |
+| Heltec WiFi LoRa 32 V4 (V4.2 and V4.3) | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [Heltec V4 and V4-R8](#heltec-wifi-lora-32-v4-and-v4-r8) |
+| Heltec WiFi LoRa 32 V4-R8 | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [Heltec V4 and V4-R8](#heltec-wifi-lora-32-v4-and-v4-r8) |
 
 ## Web flasher
 
@@ -39,7 +42,9 @@ it), `docs/security.md` and `docs/maintaining.md` (for maintainers).
   RAK3401 has only `companion` and `repeater`; the RAK4631 and the Heltec T096 have the five node roles. The bridge repeaters `repeater-bridge-rs232` (XIAO
   nRF52840, RAK3401, both ESP32-S3 boards) and `repeater-bridge-espnow` (ESP32-S3 boards) join two
   repeaters over a wire or ESP-NOW. They are released for the XIAO nRF52840, RAK3401 and XIAO
-  ESP32-S3; the RAK3112 ones too, marked Untested ([bridges.md](bridges.md)).
+  ESP32-S3; the RAK3112 ones too, marked Untested ([bridges.md](bridges.md)). The three Heltec
+  WiFi LoRa 32 boards have the six node roles (`companion`, `repeater`, `room_server`, `sensor`,
+  `kiss`, `observer`) and no uplink or bridge images.
 - Do not erase the whole chip. The firmware keeps its identity, settings, contacts and BLE bonds in
   flash outside the app area, and a UF2 flash of an EmberMesh image leaves them alone. Another
   firmware's UF2 may not: it can erase or reformat them, so use [`flash --foreign`](#flashing-other-firmware-foreign-images)
@@ -666,8 +671,10 @@ A locked SWD port needs a power cycle before an erase-all works.
 
 ## ESP32-S3 (XIAO ESP32-S3 and RAK3112)
 
-Three boards, one tool (the T-Deck is listed below with them). You flash over the chip's USB-Serial-JTAG port with `espflash`, through
-`cargo xtask`. Nothing needs a debug probe or a bootloader drive.
+Several boards, one tool (the T-Deck and the Heltec WiFi LoRa 32 boards are listed below with them).
+You flash over the chip's USB-Serial-JTAG port with `espflash`, through `cargo xtask`. The Heltec V3
+is the exception: its USB port is a CP2102 bridge (see [its section](#heltec-wifi-lora-32-v3-heltec-v3-cp2102-port)).
+Nothing needs a debug probe or a bootloader drive.
 
 - **Seeed XIAO ESP32-S3 + Wio-SX1262** (8 MB flash) is the release board. Roles: `companion`,
   `repeater`, `room_server`, `sensor`, `kiss`, the uplink images `repeater-uplink` and
@@ -683,6 +690,13 @@ Three boards, one tool (the T-Deck is listed below with them). You flash over th
   marked Untested. Flash it over USB with `cargo xtask`. A release also publishes a signed
   `lilygo_tdeck_companion.ota`, which the device's own Firmware update app installs (web upload, a URL,
   Bluetooth or its live hotspot; see [ota.md](ota.md#lilygo-t-deck)).
+- **Heltec WiFi LoRa 32 V3, V4 and V4-R8** (`heltec-v3`, `heltec-v4`, `heltec-v4r8`; aliases `hv3`,
+  `hv4`, `hv4r8`) have `companion`, `repeater`, `room_server`, `sensor`, `kiss` and `observer`. Their
+  images are released, marked Untested. They run headless: the display stays off. There is no light
+  sleep, no GPS and no uplink or bridge image. The companion has BLE only on the V3 and V4 and also
+  the companion's WiFi on the V4-R8. The V3 has 8 MB flash and no PSRAM, the V4 16 MB and 2 MB PSRAM,
+  the V4-R8 16 MB and 8 MB PSRAM. The V3 uses the XIAO's partition table, the V4 and V4-R8 the
+  RAK3112's.
 
 A release publishes, for the XIAO ESP32-S3, a `xiao_esp32s3_<role>-merged.bin` for every role (the
 whole flash, for a USB flash) and a signed `xiao_esp32s3_<role>.ota` for the companion, repeater,
@@ -724,7 +738,8 @@ command again.
 
 The V3 has no USB-Serial-JTAG port: its USB connector goes through a CP2102 USB-UART bridge, whose
 `/dev/serial/by-id` name carries no MAC. Give both `--serial` (the MAC) and `--port` (the bridge's
-by-id path); `--port` is refused for every other board.
+by-id path); `--port` is refused for every other board. Never use `/dev/ttyUSBn`. Without both
+options the command stops before it touches anything.
 
 ```sh
 ls /dev/serial/by-id/
@@ -737,11 +752,43 @@ xtask opens only that port (opening a bridge's port resets the board behind it, 
 or tries others). It must be a CP210x name in `/dev/serial/by-id` that leads to a serial device. The
 MAC is checked once the chip answers: a different MAC, flash size (the V3 has 8 MB) or PSRAM stops
 the job before anything is read or written, and the board is reset. Many CP2102s report the same USB
-serial (`0001`), so with two V3s plugged in, unplug one. Transfers run at 921600 baud.
+serial (`0001`), so with two V3s plugged in, unplug one. Transfers run at 921600 baud. After a
+refusal the board is reset into its firmware.
+
+On the V3 the same USB port is the wired link of the running firmware, at 115200 baud: the KISS
+modem, the repeater and room-server console, and the companion's USB frames all use it.
+
+**Moving a V3 from ZephCore.** ZephCore's V3 keeps its bond store and `/lfs` at `0x79C000` and
+`0x7A0000`. EmberMesh's V3 uses the XIAO ESP32-S3's partition table and keeps them at `0x39C000` and
+`0x3A0000`. EmberMesh therefore does not find a ZephCore V3's identity, contacts or settings, and the
+node should be treated as new, with a new identity. To keep the identity, run `get prv.key` on the
+ZephCore node before you flash and `set prv.key <key>` after, then reboot. Treat the key as a secret.
+Contacts and settings are not carried over. Flashing a node that runs another firmware needs
+`--backup <dir>` (see [Flash](#flash)).
 
 The Heltec V3, V4 and V4-R8 are also checked against the chip's eFuse: a V3 has no embedded PSRAM, a
 V4 has 2 MB quad PSRAM and a V4-R8 has 8 MB octal PSRAM. Another reading stops the job and names the
 board the chip looks like; a reading that fails only warns.
+
+#### Heltec WiFi LoRa 32 V4 and V4-R8
+
+Both boards use the chip's USB-Serial-JTAG port, so they are found by `--serial <MAC>` alone, like the
+XIAO. Do not give `--port`.
+
+```sh
+cargo xtask build hv4 repeater
+cargo xtask flash hv4 repeater --serial AA:BB:CC:DD:EE:FF
+```
+
+- **One V4 image fits the V4.2 and the V4.3.** The node reads its front-end module at boot and drives
+  the one it has (GC1109 on the V4.2, KCT8103L on the V4.3). The V4-R8 always has the KCT8103L.
+- **Do not mix the V4 and the V4-R8.** Their pin maps differ: the R8's GPIO33 to GPIO37 are its octal
+  PSRAM. xtask refuses the other board's image (by its name and by the board marker in a node that
+  already runs EmberMesh) and checks the chip's PSRAM eFuse before it writes. If a wrong image does
+  get onto a chip, it halts at boot and prints the reason on the USB-Serial-JTAG port (a V3 shows
+  nothing, as its port is behind the bridge). Flash the right image.
+- **Transmit power.** A new V4 or V4-R8 starts at 10 dBm and `set tx` stops at 22 dBm, about 28 dBm
+  out of the front end. Test at low power. See [differences.md](differences.md#boards).
 
 ### Flash
 
@@ -754,8 +801,8 @@ cargo xtask flash xiaos3 repeater --serial AA:BB:CC:DD:EE:FF
 `espflash` writes its own second-stage bootloader. To flash an ELF by path:
 `cargo xtask flash xiaos3 --image <elf> --serial <MAC>`. Before it writes, xtask checks that:
 
-- the file is an Xtensa ELF and its name starts with the board's prefix (`xiao_esp32s3_` or
-  `rak3112_`, `lilygo_tdeck_`), so an image for another board is refused;
+- the file is an Xtensa ELF and its name starts with the board's prefix (`xiao_esp32s3_`,
+  `rak3112_`, `lilygo_tdeck_`, `heltec_v3_`, `heltec_v4_` or `heltec_v4r8_`), so an image for another board is refused;
 - the partition CSV puts the bond store and `/lfs` where the board's backup layout has them;
 - the board is the one `--serial` names (see above);
 - the node already runs an image of this layout, or you gave `--backup`.

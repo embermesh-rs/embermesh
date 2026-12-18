@@ -38,11 +38,17 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   (`t096`; nRF52840 with a KCT8103L PA, all five roles, the T1's features; released), `lilygo-tdeck`
   (`tdeck`; companion only, with the on-device UI, features `tdeck-ui` and `handheld-hotspot` (the
   on-demand WiFi and the update controller with its web upload, and the live WPA2 hotspot that a
-  local `start ota` or the device opens; a mesh contact never reaches `start ota`)).
+  local `start ota` or the device opens; a mesh contact never reaches `start ota`)),
+  `heltec-v3` (`hv3`), `heltec-v4` (`hv4`; one image for the V4.2 with a GC1109 FEM and the V4.3 with a
+  KCT8103L) and `heltec-v4r8` (`hv4r8`): the Heltec WiFi LoRa 32 boards, ESP32-S3 with an SX1262,
+  `untested`, six images each (`companion`, `repeater`, `room-server`, `sensor`, `kiss`,
+  `observer`), headless (the display stays off), with no light sleep, uplink or bridge images and no
+  GPS. The V3 (8 MB flash, no PSRAM) and the V4 (2 MB quad PSRAM) have no companion WiFi; the R8
+  (8 MB octal PSRAM) has it.
   Every board has a release status (`Board::status` in `xtask/src/table.rs`, shown by
   `cargo xtask list --json`): `released`, `untested` or `unreleased`. The RAK3112 (the
   module on the RAK3312 core), the RAK4631 (WisBlock core, nRF52840; all five roles with feature
-  `env-sensors`) and the T-Deck are `untested`: they are released and the web flasher offers them,
+  `env-sensors`), the T-Deck and the three Heltec WiFi LoRa 32 boards are `untested`: they are released and the web flasher offers them,
   but the release notes and the flasher mark them "Untested" (not tested on hardware, or not soaked
   yet; expect bugs), to attract testers. The AB Labs XIAO LR2021 carrier (`xiao54lr`: a XIAO nRF54L15
   with an LR2021 radio, feature `lr2021`; roles `companion` and `repeater`, plus the
@@ -235,7 +241,13 @@ A mistake here can brick a board or flash someone else's.
 - Do not erase the whole chip on nRF52840. The firmware keeps identity, prefs and bonds outside the app area.
 - On the ESP32-S3 boards, use only `cargo xtask {backup,flash,restore,recover} <board> --serial <MAC>`.
   Address a board by its MAC, which is in `/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_<MAC>-if00`.
-  Never use `/dev/ttyACMn`. Never run `espflash erase-flash` (or any erase) by hand: xtask erases
+  Never use `/dev/ttyACMn`. The exception is the Heltec V3: its USB port is a CP2102 bridge whose
+  by-id name carries no MAC, so give `--serial <MAC>` and `--port /dev/serial/by-id/usb-Silicon_Labs_CP210*`
+  (the full by-id path), never `/dev/ttyUSBn`. `--port` is refused for every other board. Several
+  CP2102s report the same USB serial: with two V3s plugged in, unplug one. Never flash a V4 image to a
+  V4-R8 or the reverse: the R8's GPIO33 to GPIO37 are its octal PSRAM, where the V4 has its LED, its Vext
+  switch and its battery switch. xtask refuses by the image name and by the chip's PSRAM eFuse; do not
+  work around either. Never run `espflash erase-flash` (or any erase) by hand: xtask erases
   only in `recover` (the whole flash, from a verified backup) and in `flash --erase-data` (the bond
   store and `/lfs`).
 - Flashing an ESP32-S3 node that runs another image (ZephCore, Arduino MeshCore, an RNode, a blank
@@ -274,7 +286,7 @@ A mistake here can brick a board or flash someone else's.
   only `cargo xtask build <board> companion --crypto-v2` builds it (a `-cryptov2` image, nRF52840
   companions, never in `build all`, a release or a signed image). The `radio_test_esp` bin needs `--features radio-test` and `EM_TEST_RADIO`, which
   the user gives (see Radio testing).
-- RAK3112, RAK4631 and LilyGo T-Deck images are released, marked Untested (`Board::status`). Only
+- RAK3112, RAK4631, LilyGo T-Deck and Heltec V3, V4 and V4-R8 images are released, marked Untested (`Board::status`). Only
   the AB Labs LR2021 carrier is unreleased: do not publish its images. The T-Deck bench image `lilygo_tdeck_ui_stress` (`cargo xtask build lilygo-tdeck bringup`,
   feature `ui-stress`) never goes on a node the user uses.
 - `start dfu` and the fault console's `dfu` leave an ESP32-S3 in its ROM loader. Press EN/RESET or
@@ -316,7 +328,9 @@ reflash every node in the field.
 - After every radio change, reboot the node and check `get radio.active` shows `tx_enabled=1 (open)`.
 - Respect each board's TX power cap. The RAK3401 1 W board is capped at 22 dBm. The Heltec T096
   (KCT8103L PA) is capped at 22 dBm too, about 28 dBm out, and starts at 9 dBm; test it at low
-  power first.
+  power first. The Heltec V4 and V4-R8 (GC1109 or KCT8103L FEM) are capped at 22 dBm as well, about
+  28 dBm out, and start at 10 dBm; test them at low power first. The V3 has no FEM: 22 dBm is the
+  chip's own output.
 - Never drive a node you were not told to use.
 
 ## Observer hardware tests
@@ -356,5 +370,7 @@ WiFi network and a broker, and they handle secrets.
 
 ## Review
 
-Crypto, pairing, the RNG, and flash tooling (`xtask/src/flash.rs`, `em-flashrules/`, `fw-nrf/tools/`) need a review
-before merge. Say so in the PR and do not self-merge.
+Crypto, pairing, the RNG, and flash tooling (`xtask/src/flash.rs`, `xtask/src/backup/esp32s3/`
+including the `espflash.rs` `--port` handling, `em-flashrules/`, `fw-nrf/tools/`) need a review
+before merge. The ADC1 lend of the battery reading (`fw-esp/src/chip/battery.rs`, `adc1_oneshot`) borrows
+the RNG's entropy source, so it needs a review too. Say so in the PR and do not self-merge.
