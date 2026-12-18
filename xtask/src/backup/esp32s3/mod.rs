@@ -817,49 +817,22 @@ pub const TDECK_PROJECT: &str = "embermesh-tdeck-companion";
 /// The project name of the T-Deck images built before the descriptor carried the firmware
 /// version: a node flashed with one of those still counts as a T-Deck.
 pub const TDECK_PROJECT_LEGACY: &str = "lilygo-tdeck";
-/// The ESP-IDF app descriptor's magic word.
+/// The ESP-IDF app descriptor's magic word (the tests build descriptors).
+#[cfg(test)]
 const APP_DESC_MAGIC: u32 = 0xABCD_5432;
-/// Where the app descriptor sits in an app image: after the 24-byte image header and the first
-/// segment's 8-byte header.
+/// Where the app descriptor sits in an app image (the tests build descriptors).
+#[cfg(test)]
 const APP_DESC_AT: usize = 0x20;
-/// Where the descriptor's 32-byte project name sits in the image (magic, secure version, two
-/// reserved words, the 32-byte version, then the name).
+/// Where the descriptor's 32-byte project name sits in the image (the tests build descriptors).
+#[cfg(test)]
 const PROJECT_AT: usize = APP_DESC_AT + 0x30;
 /// How much of an app slot is read to see its descriptor.
-const APP_HEAD_LEN: u32 = (PROJECT_AT + 32) as u32;
+const APP_HEAD_LEN: u32 = em_flashrules::ESP_APP_HEAD_LEN as u32;
 
-/// What an app slot holds, by its descriptor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SlotApp {
-    /// No app descriptor (an empty or erased slot, or no ESP-IDF image).
-    None,
-    /// An app whose project name is neither [`TDECK_PROJECT`] nor [`TDECK_PROJECT_LEGACY`]
-    /// (every other EmberMesh image).
-    Other,
-    /// A T-Deck image.
-    Tdeck,
-}
-
-/// Reads the first bytes of an app slot (`head`, at least [`APP_HEAD_LEN`] long).
-pub fn slot_app(head: &[u8]) -> SlotApp {
-    let magic = head
-        .get(APP_DESC_AT..APP_DESC_AT + 4)
-        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-    if magic != Some(APP_DESC_MAGIC) {
-        return SlotApp::None;
-    }
-    let Some(name) = head.get(PROJECT_AT..PROJECT_AT + 32) else {
-        return SlotApp::None;
-    };
-    let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
-    if [TDECK_PROJECT, TDECK_PROJECT_LEGACY]
-        .iter()
-        .any(|t| &name[..end] == t.as_bytes())
-    {
-        SlotApp::Tdeck
-    } else {
-        SlotApp::Other
-    }
+/// The rules of `board` in `em-flashrules`.
+fn rules_spec(board: Board) -> Result<&'static em_flashrules::BoardSpec> {
+    em_flashrules::board(board.name())
+        .ok_or_else(|| Error::from(format!("the flash rules do not know {board}")))
 }
 
 /// Whether `board` has the same partition table as another board, so that only the app's own
@@ -964,18 +937,18 @@ fn active_app(table: &[u8], otadata: Option<&[u8]>) -> Option<u32> {
         .map(|r| r.addr)
 }
 
-/// The descriptor of the app a node starts: reads `otadata` (if the table has one) and the first
-/// bytes of the active slot. `SlotApp::None` if the table has no app.
-fn node_app(tool: &dyn EspTool, scratch: &Path, table: &[u8]) -> Result<SlotApp> {
+/// The first bytes of the app a node starts: reads `otadata` (if the table has one) and the
+/// first bytes of the active slot. Empty if the table has no app (it reads as
+/// [`em_flashrules::AppBoard::None`]).
+fn node_app(tool: &dyn EspTool, scratch: &Path, table: &[u8]) -> Result<Vec<u8>> {
     let otadata = match otadata_row(&table_rows(table)) {
         Some(r) => Some(read_window(tool, scratch, "otadata", r.addr, r.len)?),
         None => None,
     };
     let Some(addr) = active_app(table, otadata.as_deref()) else {
-        return Ok(SlotApp::None);
+        return Ok(Vec::new());
     };
-    let head = read_window(tool, scratch, "app", addr, APP_HEAD_LEN)?;
-    Ok(slot_app(&head))
+    read_window(tool, scratch, "app", addr, APP_HEAD_LEN)
 }
 
 /// The T-Deck's manufacturer string, which every T-Deck image carries (from before the board
@@ -1009,7 +982,7 @@ pub fn check_label(l: &Layout, full: &[u8], mac: &[u8; 6]) -> Result<()> {
     };
     let a = addr as usize;
     let head = full.get(a..a + APP_HEAD_LEN as usize).unwrap_or(&[]);
-    let app = slot_app(head);
+    let app = em_flashrules::esp_app_board(head);
     let slot_len = table_rows(table)
         .iter()
         .find(|r| r.addr == addr)
@@ -1018,53 +991,76 @@ pub fn check_label(l: &Layout, full: &[u8], mac: &[u8; 6]) -> Result<()> {
     let names_tdeck = image
         .windows(TDECK_NAME_IN_IMAGE.len())
         .any(|w| w == TDECK_NAME_IN_IMAGE);
-    match (l.board == Board::LilygoTdeck, app) {
-        (false, SlotApp::Tdeck) => Err(Error::from(format!(
-            "the node {} runs a LilyGo T-Deck image (app descriptor `{TDECK_PROJECT}` or \
-             `{TDECK_PROJECT_LEGACY}`): read it as `lilygo-tdeck`, not {}. Nothing was kept",
-            mac_colon(mac),
-            l.board
-        ))),
-        (true, SlotApp::Other) if !names_tdeck => Err(Error::from(format!(
-            "the node {} runs an EmberMesh image that is not a T-Deck's (no board marker, no \
-             T-Deck name in it; a RAK3112 has the same partition table): read it as its own \
-             board. Nothing was kept",
-            mac_colon(mac)
-        ))),
+    let spec = rules_spec(l.board)?;
+    match app {
+        em_flashrules::AppBoard::Marked(m) if m != spec.alias && m != spec.name => {
+            Err(Error::from(format!(
+                "the node {} runs {} (app descriptor {}): read it as `{}`, not {}. Nothing was kept",
+                mac_colon(mac),
+                marked_image(m),
+                descriptor_names(m),
+                em_flashrules::board(m).map_or(m, |b| b.name),
+                l.board
+            )))
+        }
+        em_flashrules::AppBoard::Unmarked if spec.marker_prefix.is_some() && !names_tdeck => {
+            Err(Error::from(format!(
+                "the node {} runs an EmberMesh image that is not a T-Deck's (no board marker, no \
+                 T-Deck name in it; a RAK3112 has the same partition table): read it as its own \
+                 board. Nothing was kept",
+                mac_colon(mac)
+            )))
+        }
         _ => Ok(()),
     }
 }
 
-/// What the board gate says about flashing an image for `board` onto a node of ours whose active
-/// app is `node`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BoardGate {
-    /// Nothing more to check.
-    Pass,
-    /// The node runs an image of ours that is not marked for this board: go on only with a
-    /// current backup of it, as for a foreign image.
-    NeedsBackup,
+/// The project names a message gives as the marker of `alias`.
+fn descriptor_names(alias: &str) -> String {
+    if alias == "tdeck" {
+        format!("`{TDECK_PROJECT}` or `{TDECK_PROJECT_LEGACY}`")
+    } else {
+        "with a board marker".to_owned()
+    }
 }
 
+/// How a message names an image marked for `alias`.
+fn marked_image(alias: &str) -> String {
+    if alias == "tdeck" {
+        "a LilyGo T-Deck image".to_owned()
+    } else {
+        format!("an EmberMesh image marked for `{alias}`")
+    }
+}
+
+pub use em_flashrules::BoardGate;
+
 /// The board gate for an image for `board` onto a node of ours (the table check said so) whose
-/// active app is `node`. Only for boards that share their table ([`shares_table`]).
+/// active app starts with `app_head` ([`node_app`]). Only for boards that share their table
+/// ([`shares_table`]); the rules are [`em_flashrules::esp_board_gate`].
 ///
 /// # Errors
 ///
-/// A node with a T-Deck image gets an image for another board: refused, backup or not.
-pub fn board_gate(board: Board, node: SlotApp, mac: &[u8; 6]) -> Result<BoardGate> {
-    let node_tdeck = node == SlotApp::Tdeck;
-    match (board == Board::LilygoTdeck, node_tdeck) {
-        (false, true) => Err(Error::from(format!(
-            "the node {} runs a LilyGo T-Deck image (app descriptor `{TDECK_PROJECT}` or \
-             `{TDECK_PROJECT_LEGACY}`): an image for {board} has another pin map and would drive \
-             the T-Deck's bus wrongly. Nothing was touched. Flash it with `cargo xtask flash \
-             lilygo-tdeck ...`",
-            mac_colon(mac)
-        ))),
-        (true, false) => Ok(BoardGate::NeedsBackup),
-        _ => Ok(BoardGate::Pass),
-    }
+/// A node whose image is marked for another board gets an image for `board`: refused, backup or
+/// not (`E_ESP_OTHER_BOARD`).
+pub fn board_gate(board: Board, app_head: &[u8], mac: &[u8; 6]) -> Result<BoardGate> {
+    let node = em_flashrules::esp_app_board(app_head);
+    em_flashrules::esp_board_gate(rules_spec(board)?, node).map_err(|_| {
+        let marked = match node {
+            em_flashrules::AppBoard::Marked(m) => m,
+            _ => "",
+        };
+        // The board's canonical name, for the command to run instead.
+        let name = em_flashrules::board(marked).map_or(marked, |b| b.name);
+        Error::from(format!(
+            "the node {} runs {} (app descriptor {}): an image for {board} has another pin map \
+             and would drive the other board's bus wrongly. Nothing was touched. Flash it with \
+             `cargo xtask flash {name} ...`",
+            mac_colon(mac),
+            marked_image(marked),
+            descriptor_names(marked),
+        ))
+    })
 }
 
 /// Blanks `otadata` (every byte 0xFF) after the image was flashed, so the bootloader starts
@@ -1127,8 +1123,8 @@ pub fn flash_with(
         // refuses nor passes the flash.
         let mut gate = BoardGate::Pass;
         if verdict == TableVerdict::Ours && shares_table(l.board) {
-            let app = node_app(tool, scratch.path(), &table)?;
-            gate = board_gate(l.board, app, mac)?;
+            let head = node_app(tool, scratch.path(), &table)?;
+            gate = board_gate(l.board, &head, mac)?;
         }
         let needs_backup = gate == BoardGate::NeedsBackup;
         if !opts.erase_data && verdict == TableVerdict::Ours && !needs_backup {
@@ -2824,9 +2820,14 @@ mod tests {
 
     #[test]
     fn slot_descriptors_are_read_by_magic_and_project_name() {
-        assert_eq!(slot_app(&app_head(TDECK_PROJECT)), SlotApp::Tdeck);
-        assert_eq!(slot_app(&app_head(TDECK_PROJECT_LEGACY)), SlotApp::Tdeck);
-        assert_eq!(slot_app(&app_head("fw-esp")), SlotApp::Other);
+        use em_flashrules::{AppBoard, esp_app_board};
+        let tdeck = AppBoard::Marked("tdeck");
+        assert_eq!(esp_app_board(&app_head(TDECK_PROJECT)), tdeck);
+        assert_eq!(esp_app_board(&app_head(TDECK_PROJECT_LEGACY)), tdeck);
+        // The marker xtask stamps is the one the rules read.
+        let spec = em_flashrules::board("tdeck").unwrap();
+        assert!(TDECK_PROJECT.starts_with(spec.marker_prefix.unwrap()));
+        assert_eq!(esp_app_board(&app_head("fw-esp")), AppBoard::Unmarked);
         // The other EmberMesh images (a RAK3112 runs one of these) are not a T-Deck's.
         for other in [
             "embermesh-companion",
@@ -2834,23 +2835,37 @@ mod tests {
             "embermesh-bridge-espnow",
             "embermesh-bringup",
         ] {
-            assert_eq!(slot_app(&app_head(other)), SlotApp::Other, "{other}");
+            assert_eq!(
+                esp_app_board(&app_head(other)),
+                AppBoard::Unmarked,
+                "{other}"
+            );
         }
-        // A longer name that starts with the T-Deck's is another app.
-        assert_eq!(slot_app(&app_head("lilygo-tdeck2")), SlotApp::Other);
+        // A longer legacy name, and a name that is only the start of the marker, are other apps.
         assert_eq!(
-            slot_app(&app_head("embermesh-tdeck-companion2")),
-            SlotApp::Other
+            esp_app_board(&app_head("lilygo-tdeck2")),
+            AppBoard::Unmarked
         );
-        assert_eq!(slot_app(&app_head("embermesh-tdeck")), SlotApp::Other);
-        assert_eq!(slot_app(&[0xFF; APP_HEAD_LEN as usize]), SlotApp::None);
+        assert_eq!(
+            esp_app_board(&app_head("embermesh-tdeck")),
+            AppBoard::Unmarked
+        );
+        // The marker is a prefix now (`embermesh-<alias>-<role>`): another role reads as marked.
+        assert_eq!(
+            esp_app_board(&app_head("embermesh-tdeck-companion2")),
+            tdeck
+        );
+        assert_eq!(
+            esp_app_board(&[0xFF; APP_HEAD_LEN as usize]),
+            AppBoard::None
+        );
         let mut h = app_head(TDECK_PROJECT);
         h[APP_DESC_AT] ^= 1;
-        assert_eq!(slot_app(&h), SlotApp::None);
+        assert_eq!(esp_app_board(&h), AppBoard::None);
         // Too short to hold the name.
         assert_eq!(
-            slot_app(&app_head(TDECK_PROJECT)[..PROJECT_AT]),
-            SlotApp::None
+            esp_app_board(&app_head(TDECK_PROJECT)[..PROJECT_AT]),
+            AppBoard::None
         );
         assert!(shares_table(Board::Rak3112) && shares_table(Board::LilygoTdeck));
         assert!(!shares_table(Board::XiaoEsp32s3));

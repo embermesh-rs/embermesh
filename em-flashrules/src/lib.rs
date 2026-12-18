@@ -35,7 +35,10 @@ mod ihex;
 mod sha256;
 mod uf2;
 
-pub use esp::{EspReleaseLayout, TableKind, esp_release_layout, esp_table_kind};
+pub use esp::{
+    AppBoard, BoardGate, ESP_APP_HEAD_LEN, EspReleaseLayout, TableKind, esp_app_board,
+    esp_board_gate, esp_release_layout, esp_table_kind,
+};
 
 use alloc::format;
 use alloc::string::String;
@@ -140,6 +143,10 @@ pub struct BoardSpec {
     /// The external QSPI flash (2 MiB, on the XIAO nRF52840 and the T-Echo), which holds `/ext`;
     /// `None` on boards without one. The addresses are in the part's own space, from 0.
     pub ext: Option<Region>,
+    /// ESP32-S3 boards that share a partition table with another board: the start of the
+    /// project name in the app descriptor of this board's images, `embermesh-<alias>-`, for
+    /// example `embermesh-tdeck-`. `None` for a board whose images carry no board marker.
+    pub marker_prefix: Option<&'static str>,
 }
 
 /// nRF52840: the bond store, below `/lfs`.
@@ -171,6 +178,7 @@ const fn nrf52(name: &'static str, alias: &'static str, base: u32) -> BoardSpec 
         app: Region::new(base, NRF52_APP_END - base),
         data: NRF52_DATA,
         ext: None,
+        marker_prefix: None,
     }
 }
 
@@ -183,6 +191,7 @@ const fn nrf54(name: &'static str, alias: &'static str) -> BoardSpec {
         app: NRF54_APP,
         data: NRF54_DATA,
         ext: None,
+        marker_prefix: None,
     }
 }
 
@@ -214,6 +223,7 @@ pub const BOARDS: &[BoardSpec] = &[
             Region::new(0x3A_0000, 0x6_0000),
         ],
         ext: None,
+        marker_prefix: None,
     },
     BoardSpec {
         name: "rak3112",
@@ -226,6 +236,7 @@ pub const BOARDS: &[BoardSpec] = &[
             Region::new(0xFA_0000, 0x6_0000),
         ],
         ext: None,
+        marker_prefix: None,
     },
     // The RAK4631 WisBlock core: the RAK3401's layout. No short alias: `rak` is the RAK3401's.
     nrf52("rak4631", "rak4631", 0x2_6000),
@@ -241,6 +252,7 @@ pub const BOARDS: &[BoardSpec] = &[
             Region::new(0xFA_0000, 0x6_0000),
         ],
         ext: None,
+        marker_prefix: Some("embermesh-tdeck-"),
     },
     // The Heltec Mesh Node T096: the T1's layout (S140 6.1.1, app at 0x26000, no external flash).
     nrf52("heltec-t096", "t096", 0x2_6000),
@@ -383,6 +395,9 @@ pub enum Code {
     EspNodeTable,
     /// `E_ESP_APP_SLOT_SIZE`: the app is larger than its slot.
     EspAppSlotSize,
+    /// `E_ESP_OTHER_BOARD`: the node runs an EmberMesh image marked for another board (same
+    /// partition table, other pin map).
+    EspOtherBoard,
     /// `E_UF2_MALFORMED`: bad magic, a payload that is not 256 bytes, misalignment, bad
     /// numbering or conflicting duplicate blocks.
     Uf2Malformed,
@@ -432,6 +447,7 @@ impl Code {
         Code::EspSecureBoot,
         Code::EspNodeTable,
         Code::EspAppSlotSize,
+        Code::EspOtherBoard,
         Code::Uf2Malformed,
         Code::Uf2Family,
         Code::Uf2Base,
@@ -464,6 +480,7 @@ impl Code {
             Code::EspSecureBoot => "E_ESP_SECURE_BOOT",
             Code::EspNodeTable => "E_ESP_NODE_TABLE",
             Code::EspAppSlotSize => "E_ESP_APP_SLOT_SIZE",
+            Code::EspOtherBoard => "E_ESP_OTHER_BOARD",
             Code::Uf2Malformed => "E_UF2_MALFORMED",
             Code::Uf2Family => "E_UF2_FAMILY",
             Code::Uf2Base => "E_UF2_BASE",
@@ -498,6 +515,7 @@ impl Code {
                 | Code::EspSecureBoot
                 | Code::EspNodeTable
                 | Code::EspAppSlotSize
+                | Code::EspOtherBoard
                 | Code::Uf2Malformed
                 | Code::Uf2Family
                 | Code::Uf2Base

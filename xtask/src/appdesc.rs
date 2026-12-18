@@ -8,7 +8,8 @@
 //! the field (31 bytes): `embermesh-bridge-rs232` and `embermesh-bridge-espnow`. The LilyGo
 //! T-Deck images (the companion and the `bringup` UI stress bench image) name the board instead:
 //! `embermesh-tdeck-companion` ([`TDECK_PROJECT`]), which `flash` and `backup` read from a node
-//! to tell a T-Deck from a RAK3112.
+//! to tell a T-Deck from a RAK3112 (`em_flashrules::esp_app_board`; the marker prefix is in
+//! the board's `em_flashrules::BoardSpec`).
 
 use crate::backup::esp32s3::TDECK_PROJECT;
 use crate::table::{Board, Role};
@@ -93,6 +94,22 @@ pub fn check(image: &[u8], board: Board, role: Role) -> Result<()> {
             d.project_name,
             d.version,
             embermesh::version::VERSION
+        )));
+    }
+    // The board marker the flash gate reads (`em_flashrules::esp_app_board`) must agree with the
+    // board: a marked board's images carry its marker, every other image carries none.
+    let marker = em_flashrules::esp_app_board(image);
+    let want_marker = em_flashrules::board(board.name())
+        .and_then(|b| b.marker_prefix.is_some().then_some(b.alias))
+        .map_or(
+            em_flashrules::AppBoard::Unmarked,
+            em_flashrules::AppBoard::Marked,
+        );
+    if marker != want_marker {
+        return Err(Error::from(format!(
+            "FAIL: app descriptor {} reads as {marker:?} for the flash gate, expected \
+             {want_marker:?}",
+            d.project_name
         )));
     }
     if d.date.is_empty() || d.time.is_empty() {
