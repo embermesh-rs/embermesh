@@ -50,9 +50,9 @@ function keyPair(seedByte) {
 }
 
 // ---- boards ----
-test("boards: the eleven boards with their windows and backup files", () => {
+test("boards: the fourteen boards with their windows and backup files", () => {
   const list = em.boards();
-  assert.equal(list.length, 11);
+  assert.equal(list.length, 14);
   const xiao = list.find((b) => b.name === "xiao-nrf52840");
   assert.equal(xiao.alias, "xiao");
   assert.equal(xiao.chip, "nRF52840");
@@ -106,6 +106,52 @@ test("boards: the eleven boards with their windows and backup files", () => {
     tdeck.backupFiles.map((f) => f.name),
     ["lfs.bin", "bond.bin", "full.bin"],
   );
+});
+
+test("boards: the Heltec WiFi LoRa 32 V3, V4 and V4-R8", () => {
+  const list = em.boards();
+  const by = (n) => list.find((b) => b.name === n);
+  const rak = by("rak3112");
+  const xiao = by("xiao-esp32s3");
+  const [v3, v4, r8] = ["heltec-v3", "heltec-v4", "heltec-v4r8"].map(by);
+  assert.deepEqual([v3.alias, v4.alias, r8.alias], ["hv3", "hv4", "hv4r8"]);
+  for (const b of [v3, v4, r8]) {
+    assert.equal(b.chip, "ESP32-S3");
+    assert.equal(b.status, "untested");
+    assert.deepEqual(
+      b.backupFiles.map((f) => f.name),
+      ["lfs.bin", "bond.bin", "full.bin"],
+    );
+  }
+  // The V3 has the XIAO's 8 MB table, the V4 and V4-R8 the RAK3112's 16 MB table.
+  assert.equal(v3.flashSize, 8 * 1024 * 1024);
+  assert.deepEqual(v3.data, xiao.data);
+  assert.deepEqual(v3.backupFiles, xiao.backupFiles);
+  for (const b of [v4, r8]) {
+    assert.equal(b.flashSize, 16 * 1024 * 1024);
+    assert.deepEqual(b.data, rak.data);
+    assert.deepEqual(b.backupFiles, rak.backupFiles);
+  }
+  // How each board's USB port reaches the chip, the PSRAM in its package and its app marker.
+  assert.equal(v3.usb, "uart-bridge");
+  assert.deepEqual(v3.usbIds, [{ vid: 0x10c4, pid: 0xea60 }]);
+  assert.equal(v3.embeddedPsram, 0);
+  assert.equal(v3.appMarker, "embermesh-hv3-");
+  for (const b of [v4, r8]) {
+    assert.equal(b.usb, "usb-serial-jtag");
+    assert.deepEqual(b.usbIds, [{ vid: 0x303a, pid: 0x1001 }]);
+  }
+  assert.equal(v4.embeddedPsram, 2 * 1024 * 1024);
+  assert.equal(r8.embeddedPsram, 8 * 1024 * 1024);
+  assert.equal(v4.appMarker, "embermesh-hv4-");
+  assert.equal(r8.appMarker, "embermesh-hv4r8-");
+  // The nRF boards have no ESP USB link and no marker; the unmarked ESP boards have no marker.
+  const t1 = by("heltec-t1");
+  assert.equal(t1.usb, null);
+  assert.deepEqual(t1.usbIds, []);
+  assert.equal(t1.appMarker, null);
+  assert.equal(rak.appMarker, null);
+  assert.equal(by("lilygo-tdeck").appMarker, "embermesh-tdeck-");
 });
 
 test("errors are Errors with a code; boards are canonical names only", () => {

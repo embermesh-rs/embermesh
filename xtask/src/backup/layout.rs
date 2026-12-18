@@ -118,6 +118,31 @@ pub const LILYGO_TDECK: Layout = Layout {
     implemented: true,
 };
 
+/// The Heltec WiFi LoRa 32 V3 (8 MB flash): the XIAO ESP32-S3's partition table. Its USB port is
+/// a CP2102 UART bridge, which xtask does not drive yet (see `esp32s3::check_supported_port`).
+pub const HELTEC_V3: Layout = Layout {
+    board: Board::HeltecV3,
+    chip: ESP32S3,
+    files: em_backup::layout::HELTEC_V3_FILES,
+    implemented: true,
+};
+
+/// The Heltec WiFi LoRa 32 V4 (16 MB flash): the RAK3112's partition table.
+pub const HELTEC_V4: Layout = Layout {
+    board: Board::HeltecV4,
+    chip: ESP32S3,
+    files: em_backup::layout::HELTEC_V4_FILES,
+    implemented: true,
+};
+
+/// The Heltec WiFi LoRa 32 V4-R8 (16 MB flash): the RAK3112's partition table.
+pub const HELTEC_V4R8: Layout = Layout {
+    board: Board::HeltecV4R8,
+    chip: ESP32S3,
+    files: em_backup::layout::HELTEC_V4R8_FILES,
+    implemented: true,
+};
+
 /// The layout of `board`.
 pub const fn layout(board: Board) -> &'static Layout {
     match board {
@@ -132,6 +157,9 @@ pub const fn layout(board: Board) -> &'static Layout {
         Board::Rak4631 => &RAK4631,
         Board::LilygoTdeck => &LILYGO_TDECK,
         Board::HeltecT096 => &T096,
+        Board::HeltecV3 => &HELTEC_V3,
+        Board::HeltecV4 => &HELTEC_V4,
+        Board::HeltecV4R8 => &HELTEC_V4R8,
     }
 }
 

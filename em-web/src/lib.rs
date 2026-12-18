@@ -74,6 +74,14 @@ export interface BoardInfo {
   ext: Region | null;
   backupFiles: BackupFile[];
   status: BoardReleaseStatus;
+  /** How the board's USB port reaches the chip; null for the nRF boards (no ESP32-S3). */
+  usb: "usb-serial-jtag" | "uart-bridge" | null;
+  /** USB vendor and product ids of the port in `usb` (the bridge's, or the chip's own). */
+  usbIds: { vid: number; pid: number }[];
+  /** Bytes of PSRAM inside the chip's package, as the board's chip variant has it; null when the board does not declare it. */
+  embeddedPsram: number | null;
+  /** The start of the project name in the app descriptor of this board's images; null for a board whose images carry no marker. */
+  appMarker: string | null;
 }
 
 export type Format = "EspMerged" | "EspApp" | "Uf2" | "IntelHex" | "Elf" | "RawBin";
@@ -198,7 +206,46 @@ pub const BOARD_STATUS: &[(&str, &str)] = &[
     ("rak4631", "untested"),
     ("lilygo-tdeck", "untested"),
     ("heltec-t096", "released"),
+    ("heltec-v3", "untested"),
+    ("heltec-v4", "untested"),
+    ("heltec-v4r8", "untested"),
 ];
+
+/// How a board's USB port reaches its chip, and what else the flasher may check about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoardUsb {
+    /// `usb-serial-jtag` (the ESP32-S3's own port) or `uart-bridge` (a USB-UART chip in front of
+    /// UART0); `None` for a board that is not an ESP32-S3.
+    pub kind: Option<&'static str>,
+    /// The `(vendor id, product id)` pairs the port shows.
+    pub ids: &'static [(u16, u16)],
+    /// Bytes of PSRAM inside the chip's package; `None` when not declared for the board.
+    pub embedded_psram: Option<u32>,
+}
+
+/// The USB facts of the board `name` (canonical name). An unknown name and the nRF boards have
+/// none.
+pub fn board_usb(name: &str) -> BoardUsb {
+    const JTAG: &[(u16, u16)] = &[(0x303A, 0x1001)];
+    /// The CP2102 on the Heltec V3.
+    const CP210X: &[(u16, u16)] = &[(0x10C4, 0xEA60)];
+    const MIB: u32 = 1024 * 1024;
+    let (kind, ids, embedded_psram) = match name {
+        // ESP32-S3FN8: no PSRAM.
+        "heltec-v3" => (Some("uart-bridge"), CP210X, Some(0)),
+        // ESP32-S3R2: 2 MB quad PSRAM.
+        "heltec-v4" => (Some("usb-serial-jtag"), JTAG, Some(2 * MIB)),
+        // ESP32-S3R8: 8 MB octal PSRAM.
+        "heltec-v4r8" => (Some("usb-serial-jtag"), JTAG, Some(8 * MIB)),
+        "xiao-esp32s3" | "rak3112" | "lilygo-tdeck" => (Some("usb-serial-jtag"), JTAG, None),
+        _ => (None, &[][..], None),
+    };
+    BoardUsb {
+        kind,
+        ids,
+        embedded_psram,
+    }
+}
 
 /// The release status of the board `name` (see [`BOARD_STATUS`]); `None` for an unknown name.
 pub fn board_status(name: &str) -> Option<&'static str> {
@@ -242,6 +289,28 @@ pub fn boards() -> JsValue {
                 Some(o)
             });
         set(&o, "backupFiles", array(files));
+        let usb = board_usb(b.name);
+        set(&o, "usb", usb.kind.map_or(JsValue::NULL, JsValue::from_str));
+        set(
+            &o,
+            "usbIds",
+            array(usb.ids.iter().map(|&(vid, pid)| {
+                let o = obj();
+                set(&o, "vid", vid);
+                set(&o, "pid", pid);
+                o
+            })),
+        );
+        set(
+            &o,
+            "embeddedPsram",
+            usb.embedded_psram.map_or(JsValue::NULL, JsValue::from),
+        );
+        set(
+            &o,
+            "appMarker",
+            b.marker_prefix.map_or(JsValue::NULL, JsValue::from_str),
+        );
         // A board missing from the table is withheld, never shown as released.
         set(&o, "status", board_status(b.name).unwrap_or("unreleased"));
         o
@@ -975,6 +1044,43 @@ mod tests {
         }
         assert_eq!(BOARD_STATUS.len(), em_flashrules::BOARDS.len());
         assert_eq!(board_status("nope"), None);
+    }
+
+    #[test]
+    fn usb_facts_follow_the_chip_and_the_heltec_boards() {
+        for b in em_flashrules::BOARDS {
+            let u = board_usb(b.name);
+            // Only the ESP32-S3 boards have a USB link to describe, and each has its ids.
+            assert_eq!(
+                u.kind.is_some(),
+                b.chip == em_flashrules::Chip::Esp32s3,
+                "{}",
+                b.name
+            );
+            assert_eq!(u.ids.is_empty(), u.kind.is_none(), "{}", b.name);
+            // A marked board declares its PSRAM too, so the flasher can check the chip.
+            if b.marker_prefix.is_some() && b.name.starts_with("heltec") {
+                assert!(u.embedded_psram.is_some(), "{}", b.name);
+            }
+        }
+        let v3 = board_usb("heltec-v3");
+        assert_eq!(
+            (v3.kind, v3.ids, v3.embedded_psram),
+            (Some("uart-bridge"), &[(0x10C4, 0xEA60)][..], Some(0))
+        );
+        let v4 = board_usb("heltec-v4");
+        assert_eq!(
+            (v4.kind, v4.ids, v4.embedded_psram),
+            (
+                Some("usb-serial-jtag"),
+                &[(0x303A, 0x1001)][..],
+                Some(2 << 20)
+            )
+        );
+        assert_eq!(board_usb("heltec-v4r8").embedded_psram, Some(8 << 20));
+        assert_eq!(board_usb("rak3112").kind, Some("usb-serial-jtag"));
+        assert_eq!(board_usb("xiao-nrf52840").kind, None);
+        assert_eq!(board_usb("nope"), board_usb("heltec-t1"));
     }
 
     #[test]

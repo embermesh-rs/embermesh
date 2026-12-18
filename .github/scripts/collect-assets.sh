@@ -41,7 +41,8 @@ done
 
 # ESP32-S3: the merged flash image of every role, and the signed OTA package of the roles that
 # have one, for the XIAO ESP32-S3 and the RAK3112 (an untested board, marked Untested), and the
-# LilyGo T-Deck companion (untested too; its only role). Not the bridge repeaters
+# LilyGo T-Deck companion (untested too; its only role), and the three Heltec WiFi LoRa 32
+# boards (untested, no uplink images). Not the bridge repeaters
 # (*_repeater_bridge_*): BRIDGE_RELEASED in xtask/src/table.rs lets them be released, but this
 # list does not publish them yet.
 for board in xiao_esp32s3 rak3112; do
@@ -49,6 +50,15 @@ for board in xiao_esp32s3 rak3112; do
     install -m 644 "$esp/${board}_${role}-merged.bin" "$dist/"
   done
   for role in companion repeater room_server repeater_uplink room_server_uplink observer; do
+    install -m 644 "$esp/${board}_${role}.ota" "$dist/"
+  done
+done
+# The Heltec WiFi LoRa 32 V3, V4 and V4-R8 (untested): six roles, no uplink images.
+for board in heltec_v3 heltec_v4 heltec_v4r8; do
+  for role in companion repeater room_server sensor kiss observer; do
+    install -m 644 "$esp/${board}_${role}-merged.bin" "$dist/"
+  done
+  for role in companion repeater room_server observer; do
     install -m 644 "$esp/${board}_${role}.ota" "$dist/"
   done
 done

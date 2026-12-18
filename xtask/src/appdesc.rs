@@ -9,7 +9,8 @@
 //! T-Deck images (the companion and the `bringup` UI stress bench image) name the board instead:
 //! `embermesh-tdeck-companion` ([`TDECK_PROJECT`]), which `flash` and `backup` read from a node
 //! to tell a T-Deck from a RAK3112 (`em_flashrules::esp_app_board`; the marker prefix is in
-//! the board's `em_flashrules::BoardSpec`).
+//! the board's `em_flashrules::BoardSpec`). The Heltec WiFi LoRa 32 images name the board and
+//! the role: `embermesh-<alias>-<role>` (`embermesh-hv4r8-room-server`).
 
 use crate::backup::esp32s3::TDECK_PROJECT;
 use crate::table::{Board, Role};
@@ -48,6 +49,11 @@ pub fn project_name(board: Board, role: Role) -> String {
         return TDECK_PROJECT.to_owned();
     }
     let name = role.name();
+    if let Some(prefix) = em_flashrules::board(board.name()).and_then(|b| b.marker_prefix)
+        && board != Board::LilygoTdeck
+    {
+        return format!("{prefix}{name}");
+    }
     let name = if role.is_bridge() {
         name.strip_prefix("repeater-").unwrap_or(name)
     } else {
@@ -153,6 +159,30 @@ mod tests {
             assert_eq!(
                 n == TDECK_PROJECT,
                 i.board == Board::LilygoTdeck,
+                "{}",
+                i.bin
+            );
+            // A Heltec image carries its board's marker and its role.
+            let heltec = matches!(
+                i.board,
+                Board::HeltecV3 | Board::HeltecV4 | Board::HeltecV4R8
+            );
+            let alias = i.board.alias();
+            if heltec {
+                assert_eq!(
+                    n,
+                    format!("embermesh-{alias}-{}", i.role.name()),
+                    "{}",
+                    i.bin
+                );
+            }
+            assert_eq!(
+                em_flashrules::esp_app_board(&image(embermesh::version::VERSION, &n)),
+                if heltec || i.board == Board::LilygoTdeck {
+                    em_flashrules::AppBoard::Marked(alias)
+                } else {
+                    em_flashrules::AppBoard::Unmarked
+                },
                 "{}",
                 i.bin
             );

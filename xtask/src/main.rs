@@ -469,6 +469,35 @@ mod tests {
     }
 
     #[test]
+    fn list_json_shows_the_heltec_boards_untested_with_six_released_images() {
+        let j = list_json();
+        for (name, alias, title) in [
+            ("heltec-v3", "hv3", "Heltec WiFi LoRa 32 V3"),
+            ("heltec-v4", "hv4", "Heltec WiFi LoRa 32 V4"),
+            ("heltec-v4r8", "hv4r8", "Heltec WiFi LoRa 32 V4-R8"),
+        ] {
+            assert!(j.contains(&format!(
+                r#"{{"name":"{name}","alias":"{alias}","title":"{title}","chip":"esp32s3","status":"untested"}}"#
+            )));
+            assert_eq!(
+                j.matches(&format!(r#"{{"board":"{name}","#)).count(),
+                6,
+                "{name}"
+            );
+            // Every one of the six rows is shipped and released.
+            assert_eq!(
+                j.matches(&format!(r#"{{"board":"{name}","#)).count(),
+                j.lines()
+                    .flat_map(|l| l.split("},"))
+                    .filter(|r| r.contains(&format!(r#""board":"{name}""#))
+                        && r.contains(r#""shipped":true,"release":true"#))
+                    .count(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn board_status_matches_the_web_flasher() {
         for b in table::Board::ALL {
             assert_eq!(
@@ -483,7 +512,7 @@ mod tests {
     #[test]
     fn plan_all_is_the_shipped_set_in_order() {
         let steps = plan(&[], &[]).unwrap();
-        assert_eq!(steps.len(), 29 + 12 + 7 + 7 + 21);
+        assert_eq!(steps.len(), 29 + 12 + 7 + 7 + 21 + 18);
         assert_eq!(steps[0].0.bin, "xiao_nrf52840_repeater");
         assert!(
             steps[..29]
@@ -532,6 +561,13 @@ mod tests {
         assert_eq!(steps[69].0.bin, "rak3112_kiss");
         assert_eq!(steps[70].0.bin, "rak3112_observer");
         assert_eq!(steps[74].0.bin, "rak3112_repeater_bridge_espnow");
+        // The three Heltec WiFi LoRa 32 boards follow with six images each, then the T-Deck.
+        assert_eq!(steps[75].0.bin, "heltec_v3_companion");
+        assert_eq!(steps[80].0.bin, "heltec_v3_observer");
+        assert_eq!(steps[81].0.bin, "heltec_v4_companion");
+        assert_eq!(steps[87].0.bin, "heltec_v4r8_companion");
+        assert_eq!(steps[92].0.bin, "heltec_v4r8_observer");
+        assert_eq!(steps[93].0.bin, "lilygo_tdeck_companion");
     }
 
     #[test]
@@ -542,7 +578,7 @@ mod tests {
             table::find(Board::Xiao54, Role::Bringup).unwrap(),
         ];
         let steps = plan(&extras, &[]).unwrap();
-        assert_eq!(steps.len(), 29 + 12 + 1 + 7 + 7 + 2 + 21);
+        assert_eq!(steps.len(), 29 + 12 + 1 + 7 + 7 + 2 + 21 + 18);
         assert_eq!(steps[41].0.bin, "p256_selftest");
         assert_eq!(steps[41].0.chip, Chip::Nrf52840);
         let tail: Vec<_> = steps[56..58].iter().map(|(i, d)| (i.bin, *d)).collect();

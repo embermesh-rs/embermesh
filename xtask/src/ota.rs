@@ -71,6 +71,9 @@ pub fn package_names(img: &Image) -> Option<(&'static str, &'static str)> {
         table::Board::XiaoEsp32s3 => ota_image::BOARD_XIAO_ESP32S3,
         table::Board::Rak3112 => ota_image::BOARD_RAK3112,
         table::Board::LilygoTdeck => ota_image::BOARD_LILYGO_TDECK,
+        table::Board::HeltecV3 => ota_image::BOARD_HELTEC_V3,
+        table::Board::HeltecV4 => ota_image::BOARD_HELTEC_V4,
+        table::Board::HeltecV4R8 => ota_image::BOARD_HELTEC_V4R8,
         _ => return None,
     };
     let kind = match img.role.base() {

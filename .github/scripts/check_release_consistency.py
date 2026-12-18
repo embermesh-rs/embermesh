@@ -81,6 +81,12 @@ def stub_inputs(root):
             put(os.path.join(esp, f"{board}_{role}-merged.bin"))
             put(os.path.join(esp, f"{board}_{role}.ota"))
         put(os.path.join(esp, f"{board}_repeater_bridge_rs232-merged.bin"))
+    for board in ("heltec_v3", "heltec_v4", "heltec_v4r8"):
+        for role in ("companion", "repeater", "room_server", "sensor", "kiss", "observer"):
+            put(os.path.join(esp, f"{board}_{role}-merged.bin"))
+        for role in ("companion", "repeater", "room_server", "observer"):
+            put(os.path.join(esp, f"{board}_{role}.ota"))
+        put(os.path.join(esp, f"{board}_repeater_uplink-merged.bin"))
     put(os.path.join(esp, "lilygo_tdeck_companion-merged.bin"))
     put(os.path.join(esp, "lilygo_tdeck_companion.ota"))
     put(os.path.join(esp, "lilygo_tdeck_ui_stress-merged.bin"))

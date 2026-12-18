@@ -61,6 +61,7 @@ const LEFT: &str = "the board was left in its ROM loader; press its reset button
 /// The board does not answer, or it is not the board asked for. Nothing has been written then,
 /// and the board is left as it is (no reset).
 pub fn check_target(tool: &dyn EspTool, l: &Layout, mac: &[u8; 6]) -> Result<ChipInfo> {
+    check_supported_port(l.board)?;
     let (_, size) = window(l, "full.bin")?;
     let info = tool.board_info()?;
     if info.chip != ESP32S3 {
@@ -727,6 +728,9 @@ fn bin_prefix(board: Board) -> &'static str {
         Board::XiaoEsp32s3 => "xiao_esp32s3",
         Board::Rak3112 => "rak3112",
         Board::LilygoTdeck => "lilygo_tdeck",
+        Board::HeltecV3 => "heltec_v3",
+        Board::HeltecV4 => "heltec_v4",
+        Board::HeltecV4R8 => "heltec_v4r8",
         _ => "",
     }
 }
@@ -835,10 +839,30 @@ fn rules_spec(board: Board) -> Result<&'static em_flashrules::BoardSpec> {
         .ok_or_else(|| Error::from(format!("the flash rules do not know {board}")))
 }
 
-/// Whether `board` has the same partition table as another board, so that only the app's own
-/// descriptor tells which board a node of ours is (the RAK3112 and the LilyGo T-Deck).
+/// Whether `board` has a board marker in its app descriptor, which tells it from another board
+/// with the same partition table (the RAK3112 and the T-Deck, the Heltec V4 and V4-R8). The XIAO
+/// ESP32-S3 has none: its images carry no marker, and it is the plain board of its table.
 fn shares_table(board: Board) -> bool {
-    matches!(board, Board::Rak3112 | Board::LilygoTdeck)
+    matches!(
+        board,
+        Board::Rak3112 | Board::LilygoTdeck | Board::HeltecV3 | Board::HeltecV4 | Board::HeltecV4R8
+    )
+}
+
+/// The refusal for a board whose USB port xtask cannot drive yet: the Heltec V3 has no native USB,
+/// only a CP2102 UART bridge, and xtask finds an ESP32-S3 by the MAC in the by-id name of the
+/// chip's own USB-Serial-JTAG port.
+///
+/// # Errors
+///
+/// `board` is the Heltec WiFi LoRa 32 V3. Nothing is touched.
+pub fn check_supported_port(board: Board) -> Result<()> {
+    if board == Board::HeltecV3 {
+        return Err(Error::from(format!(
+            "the V3's CP2102 port is not supported yet: xtask does not flash, back up, restore              or recover {board}. Nothing was touched"
+        )));
+    }
+    Ok(())
 }
 
 /// One row of a binary ESP-IDF partition table: type, subtype, offset, size.
@@ -1003,10 +1027,22 @@ pub fn check_label(l: &Layout, full: &[u8], mac: &[u8; 6]) -> Result<()> {
                 l.board
             )))
         }
-        em_flashrules::AppBoard::Unmarked if spec.marker_prefix.is_some() && !names_tdeck => {
+        // An image from before the marker counts as a T-Deck's when it holds the T-Deck's name.
+        em_flashrules::AppBoard::Unmarked
+            if spec.marker_prefix.is_some() && !(spec.alias == "tdeck" && names_tdeck) =>
+        {
+            let what = if spec.alias == "tdeck" {
+                "a T-Deck's (no board marker, no T-Deck name in it; a RAK3112 has the same \
+                 partition table)"
+                    .to_owned()
+            } else {
+                format!(
+                    "{}'s (no board marker; another board has the same partition table)",
+                    l.board
+                )
+            };
             Err(Error::from(format!(
-                "the node {} runs an EmberMesh image that is not a T-Deck's (no board marker, no \
-                 T-Deck name in it; a RAK3112 has the same partition table): read it as its own \
+                "the node {} runs an EmberMesh image that is not {what}: read it as its own \
                  board. Nothing was kept",
                 mac_colon(mac)
             )))
@@ -1132,13 +1168,34 @@ pub fn flash_with(
         }
         let Some(dir) = opts.backup else {
             if needs_backup {
+                let (what, other) = if l.board == Board::LilygoTdeck {
+                    (
+                        "a LilyGo T-Deck image (a RAK3112's has the same partition table, as had \
+                         T-Deck images built before the marker)"
+                            .to_owned(),
+                        "a RAK3112",
+                    )
+                } else {
+                    (
+                        format!(
+                            "an image for {} (another board has the same partition table)",
+                            l.board
+                        ),
+                        "another board",
+                    )
+                };
                 return Err(Error::from(format!(
-                    "the node {} runs an EmberMesh image that is not marked as a LilyGo T-Deck \
-                     image (a RAK3112's has the same partition table, as had T-Deck images built \
-                     before the marker): flashing a T-Deck image onto a RAK3112 would drive its \
-                     pins wrongly. Nothing was touched. If this is a T-Deck, back it up with \
+                    "the node {} runs an EmberMesh image that is not marked as {what}: flashing \
+                     an image for {} onto {other} would drive its pins wrongly. Nothing was \
+                     touched. If this is a {}, back it up with \
                      `cargo xtask backup {} --serial {} <dir>`, then flash again with --backup <dir>",
                     mac_colon(mac),
+                    l.board,
+                    if l.board == Board::LilygoTdeck {
+                        "T-Deck".to_owned()
+                    } else {
+                        l.board.to_string()
+                    },
                     l.board,
                     mac_colon(mac)
                 )));
@@ -1234,6 +1291,7 @@ pub fn flash(
     serial: Option<&str>,
     opts: &FlashOpts<'_>,
 ) -> Result<()> {
+    check_supported_port(board)?;
     let l = super::layout::layout(board);
     if l.chip != ESP32S3 {
         return Err(Error::from(format!("{board} is not an ESP32-S3 board")));
@@ -1449,6 +1507,7 @@ pub fn flash_foreign(
     run: &ForeignRun<'_>,
     announce: &mut dyn FnMut(&em_flashrules::Verdict) -> Result<()>,
 ) -> Result<()> {
+    check_supported_port(board)?;
     let l = super::layout::layout(board);
     if l.chip != ESP32S3 {
         return Err(Error::from(format!("{board} is not an ESP32-S3 board")));
@@ -1521,6 +1580,7 @@ fn serial_mac(serial: Option<&str>) -> Result<[u8; 6]> {
 /// See [`backup`], [`restore`] and [`recover`]; also a missing or bad `--serial`, an option for
 /// another chip, no port for the MAC, or no usable `espflash`.
 pub fn run(_root: &Path, l: &'static Layout, cmd: &BackupCommand) -> Result<()> {
+    check_supported_port(l.board)?;
     check_opts(l, cmd)?;
     let serial = match cmd {
         BackupCommand::Backup { serial, .. }
@@ -1658,7 +1718,9 @@ mod tests {
     use super::sim::{Call, SimEsp, noise};
     use super::*;
     use crate::backup::args;
-    use crate::backup::layout::{LILYGO_TDECK, RAK3112, XIAO_S3};
+    use crate::backup::layout::{
+        HELTEC_V3, HELTEC_V4, HELTEC_V4R8, LILYGO_TDECK, RAK3112, XIAO_S3,
+    };
     use crate::backup::manifest::{board_text_from, make_manifest, verify_manifest};
     use crate::backup::safety::cleanup_under;
 
@@ -3148,6 +3210,143 @@ mod tests {
         );
         r.run(&FlashOpts::default()).unwrap();
         assert_eq!(r.rig.sim.calls().last(), Some(&Call::Reset));
+    }
+
+    /// The Heltec V4 and V4-R8 share the RAK3112's table and tell themselves apart by the app
+    /// descriptor's marker: each refuses the other's node, and an image name for one is not an
+    /// image for the other (`heltec_v4_` against `heltec_v4r8_`).
+    #[test]
+    fn the_heltec_v4_and_v4r8_refuse_each_others_images() {
+        // A V4 image onto a node that runs a V4-R8 image: refused, backup or not.
+        let f = rig16(
+            "hv4-on-r8",
+            &HELTEC_V4,
+            "heltec_v4_repeater.elf",
+            Some("embermesh-hv4r8-repeater"),
+            None,
+        );
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(
+            e.contains("marked for `hv4r8`") && e.contains("cargo xtask flash heltec-v4r8"),
+            "{e}"
+        );
+        f.rig.no_writes();
+        // ... and the V4-R8's node cannot be backed up as a V4.
+        assert!(err(f.rig.backup("b")).contains("read it"));
+        // The other way round.
+        let f = rig16(
+            "hr8-on-v4",
+            &HELTEC_V4R8,
+            "heltec_v4r8_repeater.elf",
+            Some("embermesh-hv4-companion"),
+            None,
+        );
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(e.contains("cargo xtask flash heltec-v4 "), "{e}");
+        f.rig.no_writes();
+        // A RAK3112 or T-Deck node is refused the same way.
+        let f = rig16(
+            "hv4-on-tdeck",
+            &HELTEC_V4,
+            "heltec_v4_repeater.elf",
+            Some(TDECK_PROJECT),
+            None,
+        );
+        assert!(err(f.run(&FlashOpts::default())).contains("cargo xtask flash lilygo-tdeck"));
+        f.rig.no_writes();
+        // Onto a node that runs its own marked image, it flashes.
+        let f = rig16(
+            "hv4-on-hv4",
+            &HELTEC_V4,
+            "heltec_v4_repeater.elf",
+            Some("embermesh-hv4-repeater"),
+            None,
+        );
+        f.run(&FlashOpts::default()).unwrap();
+        assert_eq!(f.rig.sim.calls().last(), Some(&Call::Reset));
+        // Onto a node with an unmarked image of ours (a RAK3112's), only with its backup.
+        let f = rig16(
+            "hv4-on-rak",
+            &HELTEC_V4R8,
+            "heltec_v4r8_repeater.elf",
+            Some("embermesh-repeater"),
+            None,
+        );
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(
+            e.contains("not marked") && e.contains("heltec-v4r8") && e.contains("--backup"),
+            "{e}"
+        );
+        f.rig.no_writes();
+        // Image names: `heltec_v4_` is not a prefix of `heltec_v4r8_...`.
+        let rig = Rig::new("hv4-elf", &HELTEC_V4, MAC);
+        let elf = rig.elf_in("heltec_v4r8_repeater.elf");
+        assert!(err(check_elf(Board::HeltecV4, &elf)).contains("not an image for heltec-v4"));
+        check_elf(Board::HeltecV4R8, &elf).unwrap();
+        check_elf(Board::HeltecV4, &rig.elf_in("heltec_v4_kiss.elf")).unwrap();
+        assert!(err(check_elf(Board::Rak3112, &elf)).contains("not an image for rak3112"));
+    }
+
+    /// The Heltec V3 has only a CP2102 UART bridge, which xtask cannot drive yet: every
+    /// flash, backup, restore and recover of it is refused up front, before a port is looked for
+    /// or the board is contacted.
+    #[test]
+    fn the_heltec_v3_is_refused_before_anything_is_touched() {
+        const WHY: &str = "the V3's CP2102 port is not supported yet";
+        let e = err(check_supported_port(Board::HeltecV3));
+        assert!(e.contains(WHY) && e.contains("Nothing was touched"), "{e}");
+        for b in Board::ALL.into_iter().filter(|b| *b != Board::HeltecV3) {
+            check_supported_port(b).unwrap();
+        }
+        // Flashing a built image.
+        let root = Path::new("/");
+        let e = err(flash(
+            root,
+            Board::HeltecV3,
+            Path::new("heltec_v3_repeater.elf"),
+            Some("aa:bb:cc:dd:ee:ff"),
+            &FlashOpts::default(),
+        ));
+        assert!(e.contains(WHY), "{e}");
+        // The same with no serial: the refusal comes first, not "--serial is required".
+        let e = err(flash(
+            root,
+            Board::HeltecV3,
+            Path::new("a.elf"),
+            None,
+            &FlashOpts::default(),
+        ));
+        assert!(e.contains(WHY), "{e}");
+        // A foreign image.
+        let foreign = ForeignRun {
+            spec: em_flashrules::board("heltec-v3").unwrap(),
+            image: &[],
+            given: &[],
+            backup: Path::new("/nonexistent-backup-dir"),
+        };
+        let e = err(flash_foreign(
+            Board::HeltecV3,
+            "aa:bb:cc:dd:ee:ff",
+            &foreign,
+            &mut |_| Ok(()),
+        ));
+        assert!(e.contains(WHY), "{e}");
+        // Backup, restore and recover, with a MAC for which no port exists: the refusal comes
+        // before the port is looked for.
+        for sub in ["backup", "restore", "recover"] {
+            let words = "hv3 /nonexistent-backup-dir --serial 02:00:00:00:00:01";
+            let c = args::parse(sub, words.split_whitespace().map(String::from)).unwrap();
+            let e = err(run(root, &HELTEC_V3, &c));
+            assert!(e.contains(WHY), "{sub}: {e}");
+        }
+        // Whatever the tool is, `check_target` refuses first and makes no call.
+        let rig = Rig::new("hv3", &HELTEC_V3, MAC);
+        let e = err(check_target(&rig.sim, rig.l, &rig.mac));
+        assert!(e.contains(WHY), "{e}");
+        assert!(rig.sim.calls().is_empty());
+        let e = err(rig.backup("b"));
+        assert!(e.contains(WHY), "{e}");
+        assert!(rig.sim.calls().is_empty());
     }
 
     #[test]

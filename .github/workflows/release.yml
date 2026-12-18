@@ -10,7 +10,7 @@ name: Release
 # workflow starts it by hand on the tag it makes (Run workflow, on a tag, does the same as pushing
 # that tag). Only -rc.<n> tags are accepted: a final release is a decision for a later change here.
 # Boards whose status is `untested` (Board::status in xtask/src/table.rs; `xtask list --json`: the
-# RAK3112, the RAK4631 and the LilyGo T-Deck) are published too, marked Untested in the notes and
+# RAK3112, the RAK4631, the LilyGo T-Deck and the Heltec WiFi LoRa 32 V3, V4 and V4-R8) are published too, marked Untested in the notes and
 # by the web flasher; `unreleased` boards (the AB Labs LR2021 carrier) never are.
 #
 # Signing keys. Two keys, both made offline with `cargo xtask ota-keygen <dir>` (the dir outside any
@@ -171,7 +171,8 @@ jobs:
     needs: check
     if: ${{ github.ref_type == 'tag' }}
     runs-on: ubuntu-24.04
-    # Seventeen images (XIAO ESP32-S3 and RAK3112, eight roles each, and the T-Deck companion).
+    # Thirty-five images (XIAO ESP32-S3 and RAK3112, eight roles each, the three Heltec WiFi LoRa 32
+    # boards, six roles each, and the T-Deck companion).
     timeout-minutes: 90
     permissions:
       contents: read
@@ -222,6 +223,12 @@ jobs:
             rak3112_companion rak3112_repeater rak3112_room_server
             rak3112_repeater_uplink rak3112_room_server_uplink rak3112_sensor
             rak3112_kiss rak3112_observer
+            heltec_v3_companion heltec_v3_repeater heltec_v3_room_server
+            heltec_v3_sensor heltec_v3_kiss heltec_v3_observer
+            heltec_v4_companion heltec_v4_repeater heltec_v4_room_server
+            heltec_v4_sensor heltec_v4_kiss heltec_v4_observer
+            heltec_v4r8_companion heltec_v4r8_repeater heltec_v4r8_room_server
+            heltec_v4r8_sensor heltec_v4r8_kiss heltec_v4r8_observer
             lilygo_tdeck_companion
         run: |
           set -euo pipefail
@@ -240,6 +247,14 @@ jobs:
               test -s "fw-esp/out/${board}_${role}.ota" || { echo "::error::missing ${board}_${role}.ota"; exit 1; }
             done
           done
+          for board in heltec_v3 heltec_v4 heltec_v4r8; do
+            for role in companion repeater room_server sensor kiss observer; do
+              test -s "fw-esp/out/${board}_${role}-merged.bin" || { echo "::error::missing ${board}_${role}-merged.bin"; exit 1; }
+            done
+            for role in companion repeater room_server observer; do
+              test -s "fw-esp/out/${board}_${role}.ota" || { echo "::error::missing ${board}_${role}.ota"; exit 1; }
+            done
+          done
           for ext in -merged.bin .ota; do
             test -s "fw-esp/out/lilygo_tdeck_companion${ext}" || { echo "::error::missing lilygo_tdeck_companion${ext}"; exit 1; }
           done
@@ -248,7 +263,9 @@ jobs:
       - name: Every ESP32-S3 image carries the release key
         run: >-
           python3 -I .github/scripts/verify-esp-key.py "$EM_OTA_PUBKEY"
-          fw-esp/out/xiao_esp32s3_*.bin fw-esp/out/rak3112_*.bin fw-esp/out/lilygo_tdeck_companion*.bin
+          fw-esp/out/xiao_esp32s3_*.bin fw-esp/out/rak3112_*.bin
+          fw-esp/out/heltec_v3_*.bin fw-esp/out/heltec_v4_*.bin fw-esp/out/heltec_v4r8_*.bin
+          fw-esp/out/lilygo_tdeck_companion*.bin
       # The published ones only: the OTA packages (unsigned here) and the merged images.
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -258,6 +275,12 @@ jobs:
             embermesh/fw-esp/out/xiao_esp32s3_*-merged.bin
             embermesh/fw-esp/out/rak3112_*.ota
             embermesh/fw-esp/out/rak3112_*-merged.bin
+            embermesh/fw-esp/out/heltec_v3_*.ota
+            embermesh/fw-esp/out/heltec_v3_*-merged.bin
+            embermesh/fw-esp/out/heltec_v4_*.ota
+            embermesh/fw-esp/out/heltec_v4_*-merged.bin
+            embermesh/fw-esp/out/heltec_v4r8_*.ota
+            embermesh/fw-esp/out/heltec_v4r8_*-merged.bin
             embermesh/fw-esp/out/lilygo_tdeck_companion.ota
             embermesh/fw-esp/out/lilygo_tdeck_companion-merged.bin
           if-no-files-found: error
@@ -304,12 +327,16 @@ jobs:
           set -euo pipefail
           ulimit -c 0
           printf '%s\n' "$EM_OTA_SIGNING_KEY" | env -u EM_OTA_SIGNING_KEY signer/xtask sign --key-stdin \
-            images/xiao_esp32s3_*.ota images/rak3112_*.ota images/lilygo_tdeck_companion.ota
+            images/xiao_esp32s3_*.ota images/rak3112_*.ota images/heltec_v3_*.ota \
+            images/heltec_v4_*.ota images/heltec_v4r8_*.ota images/lilygo_tdeck_companion.ota
       - name: Every ESP32-S3 file carries the release key
         run: >-
           python3 -I scripts/verify-esp-key.py "$EM_OTA_PUBKEY"
           images/xiao_esp32s3_*.ota images/xiao_esp32s3_*-merged.bin
           images/rak3112_*.ota images/rak3112_*-merged.bin
+          images/heltec_v3_*.ota images/heltec_v3_*-merged.bin
+          images/heltec_v4_*.ota images/heltec_v4_*-merged.bin
+          images/heltec_v4r8_*.ota images/heltec_v4r8_*-merged.bin
           images/lilygo_tdeck_companion.ota images/lilygo_tdeck_companion-merged.bin
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -319,6 +346,12 @@ jobs:
             images/xiao_esp32s3_*-merged.bin
             images/rak3112_*.ota
             images/rak3112_*-merged.bin
+            images/heltec_v3_*.ota
+            images/heltec_v3_*-merged.bin
+            images/heltec_v4_*.ota
+            images/heltec_v4_*-merged.bin
+            images/heltec_v4r8_*.ota
+            images/heltec_v4r8_*-merged.bin
             images/lilygo_tdeck_companion.ota
             images/lilygo_tdeck_companion-merged.bin
           if-no-files-found: error

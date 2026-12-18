@@ -40,7 +40,8 @@ required as before.
 
 boards: xiao-nrf52840 (xiao), heltec-t1 (t1), rak3401-1w (rak), lilygo-techo (techo),
         xiao-nrf54l15 (xiao54), ablabs-xiao-nrf54l15-lr2021 (xiao54lr), xiao-esp32s3 (xiaos3),
-        rak3112, rak4631, lilygo-tdeck (tdeck), heltec-t096 (t096)
+        rak3112, rak4631, lilygo-tdeck (tdeck), heltec-t096 (t096), heltec-v3 (hv3), heltec-v4 (hv4),
+        heltec-v4r8 (hv4r8)
 roles:  companion repeater room-server repeater-uplink room-server-uplink repeater-bridge-rs232
         repeater-bridge-espnow sensor kiss observer maint wipe bringup p256-selftest
 (room-uplink is a short name of room-server-uplink)
@@ -834,7 +835,14 @@ fn parse_foreign(
         return Err("--backup needs a directory name that does not start with '-'".into());
     }
     match board {
-        Board::XiaoEsp32s3 | Board::Rak3112 | Board::LilygoTdeck => {
+        Board::HeltecV3 => {
+            crate::backup::esp32s3::check_supported_port(board).map_err(|e| e.to_string())?;
+        }
+        Board::XiaoEsp32s3
+        | Board::Rak3112
+        | Board::LilygoTdeck
+        | Board::HeltecV4
+        | Board::HeltecV4R8 => {
             mac_arg(&serial).map_err(|e| e.to_string())?;
         }
         Board::Xiao54 | Board::Xiao54Lr2021 => {
@@ -1451,6 +1459,8 @@ mod tests {
         for (b, serial) in [
             ("xiaos3", "AA:BB:CC:DD:EE:FF"),
             ("rak3112", "aabbccddeeff"),
+            ("hv4", "aabbccddeeff"),
+            ("hv4r8", "AA:BB:CC:DD:EE:FF"),
             ("xiao", "0123456789ABCDEF"),
             ("rak", "0123456789ABCDEF"),
             ("xiao54", "2886:0066:0123ABCD"),
@@ -1484,6 +1494,24 @@ mod tests {
             panic!("parse failed")
         };
         assert!(f.replace_bootloader);
+    }
+
+    /// The Heltec V3's CP2102 port is not supported yet: `flash --foreign` for it is refused at
+    /// the command line, whatever the serial says.
+    #[test]
+    fn foreign_flash_of_the_heltec_v3_is_refused() {
+        for b in ["hv3", "heltec-v3"] {
+            for serial in ["AA:BB:CC:DD:EE:FF", "0123456789ABCDEF"] {
+                let e = p(&format!(
+                    "flash {b} --foreign f.bin --image-for {b} --serial {serial} --backup /d"
+                ))
+                .unwrap_err();
+                assert!(
+                    e.contains("the V3's CP2102 port is not supported yet"),
+                    "{b} {serial}: {e}"
+                );
+            }
+        }
     }
 
     #[test]

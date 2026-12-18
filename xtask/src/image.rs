@@ -721,7 +721,8 @@ pub fn elf_has_fault_test(elf: &[u8]) -> bool {
 pub fn partition_csv(fw: &Path, board: Board) -> Result<PathBuf> {
     let name = match board {
         Board::XiaoEsp32s3 => "xiao_esp32s3.csv",
-        Board::Rak3112 => "rak3112.csv",
+        Board::Rak3112 | Board::HeltecV4 | Board::HeltecV4R8 => "rak3112.csv",
+        Board::HeltecV3 => "xiao_esp32s3.csv",
         Board::LilygoTdeck => "lilygo_tdeck.csv",
         b => return Err(Error::from(format!("{b} is not an ESP32-S3 board"))),
     };
@@ -1238,6 +1239,34 @@ mod tests {
             }
         }
         assert!(partition_csv(&fw, Board::Xiao).is_err());
+        // The Heltec boards use the XIAO's 8 MB table (V3) and the RAK3112's 16 MB table (V4,
+        // V4-R8); the six node images of each take the same features as the other boards'.
+        if fw.join("partitions").is_dir() {
+            for (b, csv) in [
+                (Board::HeltecV3, "xiao_esp32s3.csv"),
+                (Board::HeltecV4, "rak3112.csv"),
+                (Board::HeltecV4R8, "rak3112.csv"),
+            ] {
+                let p = partition_csv(&fw, b).unwrap();
+                assert_eq!(p.file_name().unwrap(), csv, "{b}");
+            }
+        }
+        assert_eq!(
+            feats(Board::HeltecV3, Role::Companion, false, false),
+            "esp32s3,ota-ap,quiet-logs"
+        );
+        assert_eq!(
+            feats(Board::HeltecV4R8, Role::Companion, false, false),
+            "esp32s3,ota-ap,companion-wifi,quiet-logs"
+        );
+        assert_eq!(
+            feats(Board::HeltecV4, Role::Repeater, false, false),
+            "esp32s3,ota-ap,stack-logs,warn-logs"
+        );
+        assert_eq!(
+            feats(Board::HeltecV4, Role::Observer, false, false),
+            "esp32s3,wifi,stack-logs,warn-logs"
+        );
         let i = table::find(Board::Rak3112, Role::Repeater).unwrap();
         assert!(
             esp_elf_path(&fw, i)
