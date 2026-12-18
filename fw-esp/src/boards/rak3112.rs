@@ -18,7 +18,10 @@ use embermesh::ext::battery_curve::OCV_GENERIC;
 use esp_hal::gpio::{Level, Output, OutputConfig};
 use heapless::Vec;
 
-use crate::board::{BoardDef, BoardParts, BoardSpec, Leds, LoraPins, park, set_leds_active_high};
+use crate::board::{
+    BoardDef, BoardParts, BoardSpec, Leds, LoraPins, PsramKind, WiredKind, park,
+    set_leds_active_high,
+};
 use crate::chip::{ChipParts, chip_parts};
 use crate::pure::partition::{RAK3112_BONDS, RAK3112_LFS, RAK3112_OTA};
 
@@ -55,6 +58,12 @@ pub const SPEC: BoardSpec = BoardSpec {
     lora_nreset: 8,
     // VEXT_EN is parked low for the whole run already.
     off_pins: &[],
+    default_tx_dbm: None,
+    // 8 MB octal PSRAM on the module.
+    psram: PsramKind::Octal8M,
+    wired: WiredKind::UsbJtag,
+    marker: None,
+    efuse_guard: false,
 };
 
 impl BoardDef for Rak3112 {
@@ -76,6 +85,8 @@ impl BoardDef for Rak3112 {
             busy: p.GPIO48.into(),
             dio1: p.GPIO47.into(),
             rx_en: None,
+            tx_en: None,
+            lna_bypass: None,
         };
         let board = BoardParts {
             spec: &SPEC,
@@ -85,13 +96,16 @@ impl BoardDef for Rak3112 {
                 radio: Some(radio),
             },
             wake: None,
-            parked, // The RS-232 bridge: UART1 on the WisBlock UART: GPIO43 (TX), GPIO44 (RX).
+            parked,
+            uart0_pins: None,
+            off_pin: None,
+            // The RS-232 bridge: UART1 on the WisBlock UART: GPIO43 (TX), GPIO44 (RX).
             #[cfg(feature = "rs232-bridge")]
-            bridge_uart: crate::bridge::uart::BridgeUartHw {
+            bridge_uart: Some(crate::bridge::uart::BridgeUartHw {
                 uart: p.UART1,
                 tx: p.GPIO43.into(),
                 rx: p.GPIO44.into(),
-            },
+            }),
         };
         (board, chip_parts!(p))
     }

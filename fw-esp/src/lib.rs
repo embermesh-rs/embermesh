@@ -1,4 +1,5 @@
-//! EmberMesh firmware for the ESP32-S3 boards (XIAO ESP32-S3 with the Wio-SX1262, RAK3112).
+//! EmberMesh firmware for the ESP32-S3 boards (XIAO ESP32-S3 with the Wio-SX1262, RAK3112,
+//! LilyGo T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8).
 //!
 //! The chip layer lives in [`chip`], the board descriptions in [`board`] and [`boards`]; one
 //! binary per board and role calls [`firmware!`]. Shared code branches on [`board::BoardSpec`]
@@ -7,13 +8,14 @@
 //! # Boot order
 //!
 //! The entry point of [`firmware!`] calls [`early_init`]: (1) the HAL, the reset reason and the
-//! unclean-boot marker, the board (rails and LEDs parked), the heap (the PSRAM first in the
-//! `psram` builds, then the internal regions), the logger; then the
-//! esp-rtos scheduler and the thread executor, which runs [`run`]: (2) the flash windows and the
-//! OTA boot check (a new image that keeps crashing is reverted), then the fault console after
-//! repeated unclean boots, (3) the USB-Serial-JTAG link and the watchdog (fed by the boot steps
-//! from here on), (4) the entropy source and its confirmation, (5) the stores, (6) the radio, (7)
-//! the retained wall clock, (8) the role boot, (9) the radio service on its interrupt executor,
+//! unclean-boot marker, the embedded PSRAM guard (`chip::efuse`: before any board pin is taken),
+//! the board (rails and LEDs parked), the heap (the PSRAM first in the `psram` builds, then the
+//! internal regions), the logger; then the esp-rtos scheduler and the thread executor, which runs
+//! [`run`]: (2) the flash windows and the OTA boot check (a new image that keeps crashing is
+//! reverted), then the fault console after repeated unclean boots, (3) the wired link
+//! (USB-Serial-JTAG or UART0) and the watchdog (fed by the boot steps from here on), (4) the
+//! entropy source and its confirmation, (5) the stores, (6) the radio, (7) the retained wall
+//! clock, (8) the role boot, (9) the radio service on its interrupt executor,
 //! (10) BLE (companion), the OTA hotspot (companion, repeater, room server in their OTA mode,
 //! feature `ota-ap`), the companion's WiFi station and TCP port after BLE (feature
 //! `companion-wifi`, see [`net::wifi::companion_station_wanted`]) or the broker uplink on its
@@ -417,16 +419,31 @@ pub(crate) static RNG: RngCell<EspEntropy> = RngCell::new();
 /// only). It names the board, because the RAK3112 has the same partition table: `cargo xtask`
 /// reads it from a node to tell the two apart (`TDECK_PROJECT` in xtask, which also accepts the
 /// older `lilygo-tdeck`).
-pub const TDECK_PROJECT_NAME: &str = "embermesh-tdeck-companion";
+pub const TDECK_PROJECT_NAME: &str = pure::board_hw::TDECK_NAMES.companion;
 
-/// The app descriptor's project name for the role this image is built as: `embermesh-<role>`,
-/// with the role as `cargo xtask` names it (the descriptor field holds 31 bytes, so the two
-/// bridge images are `embermesh-bridge-rs232` and `embermesh-bridge-espnow`). The uplink and
-/// bridge images share a binary with the plain role: their features tell them apart. The T-Deck
-/// images (feature `tdeck-ui`, companion only) are [`TDECK_PROJECT_NAME`].
-pub const fn project_name(kind: RoleKind) -> &'static str {
+/// The app descriptor's project name for the role this image is built as on `spec`'s board.
+///
+/// A board with a marker ([`BoardSpec::marker`]: the T-Deck and the Heltec boards, which share a
+/// partition table with another board) names itself, `embermesh-<alias>-<role>`, so a flasher
+/// can tell its images apart. Those boards have no uplink or bridge images (`cargo xtask` builds
+/// none, and the longest such name would not fit); a build of one for checks carries the plain
+/// role's name, which still names the right board. Every other board's image is
+/// `embermesh-<role>`, with the role as `cargo xtask` names it (the descriptor field holds 31
+/// bytes, so the two bridge images are `embermesh-bridge-rs232` and `embermesh-bridge-espnow`).
+/// The uplink and bridge images share a binary with the plain role: their features tell them
+/// apart.
+pub const fn project_name(spec: &BoardSpec, kind: RoleKind) -> &'static str {
+    if let Some(n) = spec.marker {
+        return match kind {
+            RoleKind::Companion => n.companion,
+            RoleKind::Repeater => n.repeater,
+            RoleKind::RoomServer => n.room_server,
+            RoleKind::Sensor => n.sensor,
+            RoleKind::KissModem => n.kiss,
+            RoleKind::Observer => n.observer,
+        };
+    }
     match kind {
-        RoleKind::Companion if cfg!(feature = "tdeck-ui") => TDECK_PROJECT_NAME,
         RoleKind::Companion => "embermesh-companion",
         RoleKind::Repeater if cfg!(feature = "espnow-bridge") => "embermesh-bridge-espnow",
         RoleKind::Repeater if cfg!(feature = "rs232-bridge") => "embermesh-bridge-rs232",
@@ -542,11 +559,28 @@ pub fn early_init<B: BoardDef>(kind: RoleKind, internal_heap: impl FnOnce()) -> 
     let reset = boot::take_reset_info();
     let ota_mode = retained::take_ota_request();
     let ota_key_seed = retained::take_ota_key();
+    // Before any board pin: an image for a board without octal PSRAM must not drive the PSRAM
+    // bus of a chip that has one (and the other way round). Halts here on such a chip. Only the
+    // boards with the guard carry the code (the spec is a constant here).
+    let psram_check = if B::SPEC.efuse_guard {
+        Some(chip::efuse::check(B::SPEC.psram, B::SPEC.manufacturer))
+    } else {
+        None
+    };
     #[cfg_attr(not(feature = "psram"), allow(unused_mut))]
     let (board, mut chip) = B::take(p);
     #[cfg(feature = "psram")]
     if let Some(psram) = chip.psram.take() {
-        chip::psram::add_heap(psram);
+        match B::SPEC.psram {
+            // Never probed: the probe would drive pins that are other lines on this board.
+            board::PsramKind::None => {}
+            board::PsramKind::Quad2M => {
+                chip::psram::add_heap(psram, esp_hal::psram::PsramMode::QuadSpi);
+            }
+            board::PsramKind::Octal8M => {
+                chip::psram::add_heap(psram, esp_hal::psram::PsramMode::OctalSpi);
+            }
+        }
     }
     internal_heap();
     let level = if cfg!(feature = "verbose-logs") {
@@ -579,8 +613,25 @@ pub fn early_init<B: BoardDef>(kind: RoleKind, internal_heap: impl FnOnce()) -> 
     if ota_mode {
         info!("boot: OTA mode requested");
     }
+    if let Some((embedded, verdict)) = psram_check {
+        info!(
+            "efuse: embedded PSRAM {}, board {:?}",
+            embedded.label(),
+            B::SPEC.psram
+        );
+        if verdict == pure::board_hw::PsramVerdict::Mismatch {
+            warn!(
+                "efuse: the chip reports {} embedded PSRAM, not this board's; check the image",
+                embedded.label()
+            );
+        }
+    }
+    B::log_boot();
     if cfg!(feature = "psram") {
         match chip::psram::psram_bytes() {
+            0 if B::SPEC.psram == board::PsramKind::None => {
+                info!("psram: none on this board, internal heap only")
+            }
             0 => warn!("psram: none detected, internal heap only"),
             n => info!("psram: {} KiB in the heap", n / 1024),
         }
@@ -865,6 +916,8 @@ struct Hooks {
     ble: Option<&'static BleShared>,
     /// The rails parked for the whole run; held at the pad before deep sleep.
     parked: Parked,
+    /// The board's pin for deep sleep known only at boot ([`BoardParts::off_pin`]).
+    off_pin: Option<(u8, Level)>,
     /// The platform file in the mesh loop's hands.
     #[cfg(feature = "handheld-ota")]
     platform_file: Option<PlatformFile>,
@@ -1096,6 +1149,11 @@ impl Hooks {
             for out in self.parked.iter_mut() {
                 out.set_pad_hold(true);
             }
+            // The pin the board only knew at boot first (a FEM's control line), then the spec's
+            // (the FEM's enable and supply after it).
+            if let Some((gpio, level)) = self.off_pin {
+                chip::hold_pin(gpio, level);
+            }
             for &(gpio, level) in self.spec.off_pins {
                 chip::hold_pin(gpio, level);
             }
@@ -1120,6 +1178,7 @@ pub const fn light_sleep_role(kind: RoleKind) -> bool {
 /// defaults it on there); a node that already stored the setting keeps it.
 fn build_defaults(spec: &BoardSpec, kind: RoleKind) -> BuildDefaults {
     BuildDefaults {
+        tx_power_dbm: default_tx_dbm(spec),
         max_tx_power_dbm: Some(spec.lora.max_power_dbm),
         powersaving_default: u8::from(
             pure::power::DEFAULT_ON
@@ -1129,6 +1188,19 @@ fn build_defaults(spec: &BoardSpec, kind: RoleKind) -> BuildDefaults {
         ..BuildDefaults::default()
     }
 }
+
+/// The SX126x setting a fresh node of `spec`'s board starts with, dBm: the board's own default
+/// (a FEM board starts lower) or ZephCore's 22, never above the board's cap.
+const fn default_tx_dbm(spec: &BoardSpec) -> i8 {
+    pure::board_hw::default_tx_power_dbm(
+        spec.default_tx_dbm,
+        DEFAULT_TX_DBM,
+        spec.lora.max_power_dbm,
+    )
+}
+
+/// ZephCore's default TX power (`CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` unset), dBm.
+const DEFAULT_TX_DBM: i8 = 22;
 
 /// The CLI facts of this build.
 fn cli_caps(kind: RoleKind, spec: &BoardSpec) -> CliCaps {
@@ -1191,6 +1263,8 @@ where
         leds,
         wake,
         parked,
+        uart0_pins,
+        off_pin,
         #[cfg(feature = "rs232-bridge")]
         bridge_uart,
     } = board;
@@ -1204,10 +1278,12 @@ where
         sha,
         rsa,
         usb,
+        uart0,
         timg0: _,
         timg1,
         sw_int0: _,
         sw_int1,
+        sw_int2,
         lpwr: _lpwr,
         // Taken by `early_init` in the `psram` builds.
         psram: _,
@@ -1237,15 +1313,21 @@ where
     } else {
         ota_mode
     };
+    // The wired link's peripheral, as the board's spec says.
+    let wired_hw = wired_hw::<B>(usb, uart0, uart0_pins, sw_int2);
     // Repeated unclean boots: the fault console instead of the mesh.
     if em_app::fault::should_enter_fault_console(reset.consecutive_panics()) {
-        wired::start(spawner, usb, UsbMode::Console);
+        if let Some(hw) = wired_hw {
+            wired::start(spawner, hw, UsbMode::Console);
+        }
         fault_console(wdt::start(timg1), layout_ok, false).await;
     }
 
     // (3) The wired link in the role's mode. The watchdog runs from here on: the boot steps feed
     // it until the board task takes it over, gated on the mesh loop.
-    wired::start(spawner, usb, link_mode(kind));
+    if let Some(hw) = wired_hw {
+        wired::start(spawner, hw, link_mode(kind));
+    }
     let mut dog = wdt::start(timg1);
     // `fault-test` (bench only): panic until the fault console runs, to test it on hardware.
     #[cfg(feature = "fault-test")]
@@ -1330,9 +1412,10 @@ where
 
     // (6) The radio: pins to chip, service and port; the role talks to the port.
     #[cfg(not(feature = "tdeck-ui"))]
-    let (service, port) = radio::build(lora, spec.lora);
+    let (service, port) = radio::build(lora, spec.lora, const { default_tx_dbm(&B::SPEC) });
     #[cfg(feature = "tdeck-ui")]
-    let (service, port) = radio::build(lora, spec.lora, dma_ch0);
+    let (service, port) =
+        radio::build(lora, spec.lora, const { default_tx_dbm(&B::SPEC) }, dma_ch0);
     // The T-Deck's display task: the bus exists now, so the boot splash can come up while the
     // role boots.
     #[cfg(feature = "tdeck-ui")]
@@ -1416,8 +1499,8 @@ where
         firmware_version: FIRMWARE_VERSION,
         build_date: BUILD_DATE,
         manufacturer: spec.manufacturer,
-        build: build_defaults(spec, kind),
-        cli_caps: cli_caps(kind, spec),
+        build: build_defaults(&B::SPEC, kind),
+        cli_caps: cli_caps(kind, &B::SPEC),
         build_epoch: BUILD_EPOCH,
         adv_blob_slots: store.adv_blob_slots(),
     };
@@ -1533,11 +1616,14 @@ where
     // service does not feel it.
     #[cfg(feature = "rs232-bridge")]
     if Ro::KIND == RoleKind::Repeater && !ota_mode {
-        spawn!(
-            radio_spawner,
-            "bridge uart",
-            bridge::uart::bridge_uart_task(bridge_uart)
-        );
+        match bridge_uart {
+            Some(hw) => spawn!(
+                radio_spawner,
+                "bridge uart",
+                bridge::uart::bridge_uart_task(hw)
+            ),
+            None => warn!("bridge: this board has no RS-232 UART"),
+        }
     } else if Ro::KIND == RoleKind::Repeater {
         info!("bridge: rs232 not started (OTA mode)");
     }
@@ -1651,10 +1737,39 @@ where
         radio: hooks_ctl,
         ble,
         parked,
+        off_pin,
         #[cfg(feature = "handheld-ota")]
         platform_file: None,
     };
     run_mesh(driver, &mut store, &mut io, &mut hooks).await
+}
+
+/// The wired link's peripheral for `B`'s board: UART0 on the board's pins for a board behind a
+/// USB-to-UART bridge, otherwise the USB-Serial-JTAG. `B::SPEC` is a constant here, so an image
+/// carries only its own board's link code. A board that names UART0 without handing over its
+/// pins (a board-module bug) gets no wired link, logged; the USB-Serial-JTAG is not a fallback
+/// there, as nothing says the chip's USB pins reach a connector on such a board.
+fn wired_hw<B: BoardDef>(
+    usb: esp_hal::peripherals::USB_DEVICE<'static>,
+    uart0: esp_hal::peripherals::UART0<'static>,
+    pins: Option<board::Uart0Pins>,
+    sw: Option<esp_hal::peripherals::FROM_CPU_INTR2<'static>>,
+) -> Option<wired::WiredHw> {
+    match B::SPEC.wired {
+        board::WiredKind::UsbJtag => Some(wired::WiredHw::UsbJtag(usb)),
+        board::WiredKind::Uart0 { baud } => match (pins, sw) {
+            (Some(pins), Some(sw)) => Some(wired::WiredHw::Uart0 {
+                uart: uart0,
+                pins,
+                baud,
+                sw,
+            }),
+            _ => {
+                error!("wired: UART0 named but not handed over; no wired link");
+                None
+            }
+        },
+    }
 }
 
 /// Starts BLE; the shared BLE state on success.
@@ -1959,12 +2074,11 @@ macro_rules! firmware {
 #[macro_export]
 macro_rules! __firmware {
     ($board:ty, $role:ty, $blank:expr, $kind:expr, $link:expr, $extra_heap:block) => {
-        // The T-Deck images name the board in the app descriptor's project name
-        // ([`TDECK_PROJECT_NAME`], from [`project_name`]): the RAK3112 has the same partition
-        // table, so `cargo xtask flash` tells the two apart by it (`TDECK_PROJECT` in xtask).
-        // The name follows the feature, so the feature builds the T-Deck companion alone: another
-        // board's binary, or another role, built with it fails here instead of carrying the
-        // T-Deck's name.
+        // The T-Deck and Heltec images name the board in the app descriptor's project name
+        // ([`project_name`], from the spec's marker): they share a partition table with another
+        // board, so `cargo xtask flash` tells them apart by it (`em-flashrules`). Feature
+        // `tdeck-ui` builds the T-Deck companion alone: another board's binary, or another role,
+        // built with it fails here.
         #[cfg(feature = "tdeck-ui")]
         const _: () = assert!(
             $crate::same_str(
@@ -1974,7 +2088,10 @@ macro_rules! __firmware {
             "feature `tdeck-ui` builds only the LilyGo T-Deck companion: its app descriptor names \
              that board"
         );
-        $crate::app_desc!($crate::project_name($kind));
+        $crate::app_desc!($crate::project_name(
+            &<$board as $crate::board::BoardDef>::SPEC,
+            $kind
+        ));
 
         // coex-spike, companion-wifi and tdeck-ui: the role is built on the heap (the PSRAM)
         // instead, see below.

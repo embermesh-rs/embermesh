@@ -37,12 +37,13 @@ use crate::pure::blink::{
 use crate::pure::ota_path::{OtaBuild, OtaRole, hotspot_role, station_role};
 use crate::pure::reset::REASON_LEN;
 
+pub use crate::pure::board_hw::{ProjectNames, PsramKind, WiredKind};
 pub use crate::pure::partition::{OtaParts, Part};
 
 /// What a board is: names and capability values. Shared code branches on these only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BoardSpec {
-    /// Board identifier: `"xiao_esp32s3"` or `"rak3112"` (the binary name prefix).
+    /// Board identifier: the binary name prefix (`"xiao_esp32s3"`, `"rak3112"`, `"heltec_v3"`).
     pub name: &'static str,
     /// The board as `cargo xtask` names it (`"xiao-esp32s3"`, `"rak3112"`): the board field an
     /// OTA package for this board carries.
@@ -71,8 +72,25 @@ pub struct BoardSpec {
     pub ota: Option<OtaParts>,
     /// The LoRa chip's NRESET GPIO, driven low before deep sleep.
     pub lora_nreset: u8,
-    /// GPIOs driven to a fixed level just before deep sleep, as `(gpio, level)`.
+    /// GPIOs driven to a fixed level just before deep sleep, as `(gpio, level)`, after the one a
+    /// board only knows at boot ([`BoardParts::off_pin`]).
     pub off_pins: &'static [(u8, Level)],
+    /// The SX126x setting a fresh node starts with, dBm, when the board has its own (a FEM adds
+    /// its gain to it); `None` for ZephCore's 22. Never above `lora.max_power_dbm`.
+    pub default_tx_dbm: Option<i8>,
+    /// The PSRAM the board carries: whether and in which mode `early_init` sets it up (in the
+    /// builds with feature `psram`).
+    pub psram: PsramKind,
+    /// The peripheral behind the board's USB connector: the wired link runs on it.
+    pub wired: WiredKind,
+    /// The app descriptor's project names, for a board whose images carry a board marker
+    /// (`embermesh-<alias>-<role>`); `None` for the unmarked `embermesh-<role>`.
+    pub marker: Option<&'static ProjectNames>,
+    /// Check the chip's embedded PSRAM (eFuse) against [`psram`](Self::psram) before any board
+    /// pin is taken, and halt on a chip whose PSRAM bus this image would drive
+    /// ([`crate::pure::board_hw::psram_verdict`]). For boards whose images run on more than one
+    /// pin map with the same flash layout (the Heltec V3, V4 and V4-R8).
+    pub efuse_guard: bool,
 }
 
 /// The LoRa radio's SPI bus and pins, type-erased so the radio task is one concrete type for
@@ -96,12 +114,21 @@ pub struct LoraPins {
     pub dio1: AnyPin<'static>,
     /// RF switch RX enable, if the board has one.
     pub rx_en: Option<AnyPin<'static>>,
+    /// A FEM's TX select (the GC1109's CPS), driven low by the board from the start: the radio
+    /// driver raises it while transmitting.
+    pub tx_en: Option<Output<'static>>,
+    /// A FEM's receive-path select (the KCT8103L's CTX), driven low (through the LNA) by the
+    /// board from the start: the radio driver raises it while transmitting and while
+    /// `radio.fem.rxgain` is off.
+    pub lna_bypass: Option<Output<'static>>,
 }
 
 impl core::fmt::Debug for LoraPins {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("LoraPins")
             .field("rx_en", &self.rx_en.is_some())
+            .field("tx_en", &self.tx_en.is_some())
+            .field("lna_bypass", &self.lna_bypass.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -138,9 +165,28 @@ pub struct BoardParts {
     pub wake: Option<AnyPin<'static>>,
     /// Rails and other pins held at a fixed level. Only here to stay driven.
     pub parked: Parked,
-    /// The RS-232 bridge's UART (feature `rs232-bridge`).
+    /// UART0's TX and RX pins, on a board whose wired link is UART0 ([`WiredKind::Uart0`]).
+    pub uart0_pins: Option<Uart0Pins>,
+    /// A pin driven to a fixed level just before deep sleep that the board only knows at boot
+    /// (the Heltec V4's FEM control line, after its probe), held before the spec's `off_pins`.
+    pub off_pin: Option<(u8, Level)>,
+    /// The RS-232 bridge's UART (feature `rs232-bridge`), on a board that has one.
     #[cfg(feature = "rs232-bridge")]
-    pub bridge_uart: crate::bridge::uart::BridgeUartHw,
+    pub bridge_uart: Option<crate::bridge::uart::BridgeUartHw>,
+}
+
+/// The pins of a wired link on UART0.
+pub struct Uart0Pins {
+    /// TX (GPIO43 on every ESP32-S3 board: UART0's default).
+    pub tx: AnyPin<'static>,
+    /// RX (GPIO44).
+    pub rx: AnyPin<'static>,
+}
+
+impl core::fmt::Debug for Uart0Pins {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Uart0Pins").finish_non_exhaustive()
+    }
 }
 
 impl core::fmt::Debug for BoardParts {
@@ -158,6 +204,10 @@ pub trait BoardDef {
 
     /// Takes the pins, parking rails and LEDs first, and returns what is left for the chip layer.
     fn take(p: esp_hal::peripherals::Peripherals) -> (BoardParts, ChipParts);
+
+    /// Logs what [`take`](Self::take) found (a probe's result), once the logger is up. Nothing
+    /// by default.
+    fn log_boot() {}
 }
 
 /// Drives `pin` to `level` and keeps the driver in `parked` for the whole run.
@@ -363,8 +413,8 @@ impl Board for EspBoard {
         self.spec.manufacturer
     }
 
-    /// The XIAO has no divider, and the RAK3112's is on ADC1, which the entropy source holds for
-    /// the whole run. The T-Deck (feature `tdeck-ui`) borrows ADC1 for its reading: the last
+    /// The XIAO has no divider, and the RAK3112's and the Heltec boards' are on ADC1, which the
+    /// entropy source holds for the whole run: not read. The T-Deck (feature `tdeck-ui`) borrows ADC1 for its reading: the last
     /// one, at most `tdeck::battery::PERIOD_SECS` old.
     fn battery_mv(&mut self) -> Option<u16> {
         #[cfg(feature = "tdeck-ui")]

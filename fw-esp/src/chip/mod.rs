@@ -5,8 +5,8 @@
 //! (the OTA slot writer, activation, boot check and confirmation), `radio` and `spi` (the SX126x on
 //! SPI2 and its interrupt executor; with feature `tdeck-ui`, `shared_spi`: SPI2 shared with the
 //! T-Deck's display), `retained` (RTC RAM clock, marker and OTA request), `rng` (the TRNG
-//! entropy source), `temp` (MCU temperature), `wdt` (TIMG1 watchdog) and `wired` (the
-//! USB-Serial-JTAG link).
+//! entropy source), `temp` (MCU temperature), `wdt` (TIMG1 watchdog), `wired` (the wired link on
+//! the USB-Serial-JTAG or UART0) and `efuse` (the embedded PSRAM guard).
 //!
 //! `unsafe` stays confined to the places that need it, each with a `SAFETY` comment: the BLE
 //! statics (`ble`), the RTC RAM block (`retained`), the halts that take the low-power controller
@@ -19,6 +19,7 @@
 pub mod adc1_oneshot;
 pub mod ble;
 pub mod boot;
+pub mod efuse;
 #[cfg(feature = "dev-stats")]
 pub mod entropy_probe;
 pub mod flash;
@@ -38,8 +39,8 @@ pub mod wired;
 
 use esp_hal::gpio::{AnyPin, Level, Output, OutputConfig};
 use esp_hal::peripherals::{
-    ADC1, BT, FLASH, FROM_CPU_INTR0, FROM_CPU_INTR1, LPWR, PSRAM, RNG, RSA, SHA, TIMG0, TIMG1,
-    USB_DEVICE, WIFI,
+    ADC1, BT, FLASH, FROM_CPU_INTR0, FROM_CPU_INTR1, FROM_CPU_INTR2, LPWR, PSRAM, RNG, RSA, SHA,
+    TIMG0, TIMG1, UART0, USB_DEVICE, WIFI,
 };
 
 /// The chip peripherals left after the board module took its pins.
@@ -58,8 +59,10 @@ pub struct ChipParts {
     pub sha: SHA<'static>,
     /// The RSA accelerator (the observer's TLS).
     pub rsa: RSA<'static>,
-    /// The USB-Serial-JTAG (the wired link).
+    /// The USB-Serial-JTAG (the wired link on most boards).
     pub usb: USB_DEVICE<'static>,
+    /// UART0 (the wired link on a board with a USB-to-UART bridge, the Heltec V3).
+    pub uart0: UART0<'static>,
     /// Timer group 0: timer 0 drives the esp-rtos scheduler and the embassy time driver.
     /// [`crate::start_scheduler`] takes it (`None` afterwards).
     pub timg0: Option<TIMG0<'static>>,
@@ -70,6 +73,9 @@ pub struct ChipParts {
     pub sw_int0: Option<FROM_CPU_INTR0<'static>>,
     /// Software interrupt 1: the radio's interrupt executor.
     pub sw_int1: FROM_CPU_INTR1<'static>,
+    /// Software interrupt 2: the interrupt executor of the wired link on UART0
+    /// (`wired::start`; `None` once taken).
+    pub sw_int2: Option<FROM_CPU_INTR2<'static>>,
     /// The low-power controller: the light-sleep idle hook takes it in [`crate::start_scheduler`]
     /// (feature `light-sleep`; `None` afterwards); deep sleep and the download-mode request use
     /// the registers directly.
@@ -101,10 +107,12 @@ macro_rules! chip_parts {
             sha: $p.SHA,
             rsa: $p.RSA,
             usb: $p.USB_DEVICE,
+            uart0: $p.UART0,
             timg0: Some($p.TIMG0),
             timg1: $p.TIMG1,
             sw_int0: Some($p.FROM_CPU_INTR0),
             sw_int1: $p.FROM_CPU_INTR1,
+            sw_int2: Some($p.FROM_CPU_INTR2),
             lpwr: Some($p.LPWR),
             psram: Some($p.PSRAM),
             #[cfg(feature = "tdeck-ui")]

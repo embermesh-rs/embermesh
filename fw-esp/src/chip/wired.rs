@@ -1,6 +1,17 @@
-//! The wired link: the ESP32-S3's USB-Serial-JTAG into `em_app::link::serial_run`.
+//! The wired link: the ESP32-S3's USB-Serial-JTAG, or UART0 behind a board's USB-to-UART bridge
+//! (the Heltec V3's CP2102), into `em_app::link::serial_run`.
 //!
-//! The servers' console, the KISS modem and the companion's USB frames all run on it. The
+//! The servers' console, the KISS modem, the companion's USB frames and the fault console all run
+//! on it; the board's spec (`BoardSpec::wired`) says which peripheral carries it.
+//!
+//! On UART0 the link runs on an interrupt executor of its own (software interrupt 2, priority 1,
+//! below the radio's), so a busy main executor does not leave the 128-byte receive FIFO to
+//! overflow at 115200 baud; the task is woken when 32 bytes are waiting. A UART always drains, so
+//! the no-host handling below is the USB-Serial-JTAG's only. Received bytes can still be lost
+//! while interrupts are off (a flash erase), as on any UART without flow control: the link counts
+//! it as a read error and the demux resynchronises on the next frame.
+//!
+//! The
 //! USB-Serial-JTAG holds TX data until a host reads it, so with no host attached a write would
 //! block forever: [`JtagTx`] gives up on a chunk after [`TX_TIMEOUT_MS`] without progress, drops
 //! it and reports it written (counted in [`tx_dropped`]), so the link task keeps draining.
@@ -61,7 +72,7 @@ impl HostGate {
 }
 
 #[cfg(target_os = "none")]
-pub use hw::{JtagRx, JtagTx, TX_TIMEOUT_MS, host_absent, sof_frame, start, tx_dropped};
+pub use hw::{JtagRx, JtagTx, TX_TIMEOUT_MS, WiredHw, host_absent, sof_frame, start, tx_dropped};
 
 #[cfg(target_os = "none")]
 mod hw {
@@ -72,12 +83,49 @@ mod hw {
     use embassy_time::{Duration, with_timeout};
     use embedded_io_async::{ErrorType, Read, Write};
     use esp_hal::Async;
-    use esp_hal::peripherals::USB_DEVICE;
+    use esp_hal::gpio::{Input, InputConfig, Pull};
+    use esp_hal::interrupt::Priority;
+    use esp_hal::peripherals::{FROM_CPU_INTR2, UART0, USB_DEVICE};
+    use esp_hal::uart::{Config, RxConfig, Uart};
     use esp_hal::usb::usb_serial_jtag::{UsbSerialJtag, UsbSerialJtagRx, UsbSerialJtagTx};
+    use esp_rtos::embassy::InterruptExecutor;
     use log::error;
+    use static_cell::StaticCell;
 
     use super::HostGate;
+    use crate::board::Uart0Pins;
     use crate::{LOG, USB};
+
+    /// The receive FIFO level (of 128 bytes) that wakes the UART link: low, so the task drains
+    /// it long before it overflows (esp-hal's default, 120, leaves 8 bytes, under a millisecond
+    /// at 115200 baud).
+    const UART_RX_WAKE_LEVEL: u16 = 32;
+
+    /// The peripheral the wired link runs on, as the board's spec says.
+    pub enum WiredHw {
+        /// The USB-Serial-JTAG.
+        UsbJtag(USB_DEVICE<'static>),
+        /// UART0 on the board's pins, with the software interrupt of its executor.
+        Uart0 {
+            /// UART0.
+            uart: UART0<'static>,
+            /// GPIO43 (TX) and GPIO44 (RX).
+            pins: Uart0Pins,
+            /// Line rate, baud.
+            baud: u32,
+            /// The executor's software interrupt.
+            sw: FROM_CPU_INTR2<'static>,
+        },
+    }
+
+    impl core::fmt::Debug for WiredHw {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self {
+                Self::UsbJtag(_) => f.write_str("UsbJtag"),
+                Self::Uart0 { baud, .. } => f.debug_struct("Uart0").field("baud", baud).finish(),
+            }
+        }
+    }
 
     /// A write or flush that makes no progress for this long is dropped.
     pub const TX_TIMEOUT_MS: u64 = 50;
@@ -220,8 +268,57 @@ mod hw {
         serial_run(rx, tx, mode, &USB, &LOG).await
     }
 
-    /// Takes the USB-Serial-JTAG and spawns the link in `mode`. Call once.
-    pub fn start(spawner: Spawner, usb: USB_DEVICE<'static>, mode: UsbMode) {
+    /// The UART link task: opens UART0 at `baud` on `pins` and runs the link. Never returns; a
+    /// UART that cannot be set up leaves the node without a wired link (logged; BLE and the mesh
+    /// run on). The driver is made here, on the executor that runs it: esp-hal's async UART
+    /// halves cannot be sent to another executor.
+    #[embassy_executor::task]
+    async fn uart_task(uart: UART0<'static>, pins: Uart0Pins, baud: u32, mode: UsbMode) -> ! {
+        let cfg = Config::default()
+            .with_baudrate(baud)
+            .with_rx(RxConfig::default().with_fifo_full_threshold(UART_RX_WAKE_LEVEL));
+        let uart = match Uart::new(uart, cfg) {
+            Ok(u) => u,
+            Err(e) => {
+                error!("wired: UART0 at {baud} baud refused: {e:?}");
+                loop {
+                    embassy_time::Timer::after_secs(3_600).await;
+                }
+            }
+        };
+        // The bridge drives RX; the pull-up keeps an unpowered bridge from reading as noise.
+        let rx = Input::new(pins.rx, InputConfig::default().with_pull(Pull::Up));
+        let (rx, tx) = uart.with_tx(pins.tx).with_rx(rx).into_async().split();
+        serial_run(rx, tx, mode, &USB, &LOG).await
+    }
+
+    /// Takes the link's peripheral and spawns the link in `mode`: the USB-Serial-JTAG on
+    /// `spawner`, UART0 on an interrupt executor of its own. Call once. Inlined, so that an image
+    /// whose board's link is known at its call site carries only that link's code.
+    #[inline(always)]
+    pub fn start(spawner: Spawner, hw: WiredHw, mode: UsbMode) {
+        match hw {
+            WiredHw::UsbJtag(usb) => start_jtag(spawner, usb, mode),
+            WiredHw::Uart0 {
+                uart,
+                pins,
+                baud,
+                sw,
+            } => {
+                static EXECUTOR: StaticCell<InterruptExecutor<2>> = StaticCell::new();
+                let spawner = EXECUTOR
+                    .init(InterruptExecutor::new(sw))
+                    .start(Priority::Priority1);
+                match uart_task(uart, pins, baud, mode) {
+                    Ok(token) => spawner.spawn(token),
+                    Err(e) => error!("cannot spawn the UART link: {e:?}"),
+                }
+            }
+        }
+    }
+
+    /// Takes the USB-Serial-JTAG and spawns the link in `mode`.
+    fn start_jtag(spawner: Spawner, usb: USB_DEVICE<'static>, mode: UsbMode) {
         let (rx, tx) = UsbSerialJtag::new(usb).into_async().split();
         // The driver holds two wake locks for its whole life, which would forbid light sleep.
         #[cfg(feature = "light-sleep")]

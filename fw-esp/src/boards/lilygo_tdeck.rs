@@ -30,8 +30,11 @@ use embermesh::ext::battery_curve::OCV_GENERIC;
 use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig};
 use heapless::Vec;
 
-use crate::board::{BoardDef, BoardParts, BoardSpec, Leds, LoraPins, set_leds_active_high};
+use crate::board::{
+    BoardDef, BoardParts, BoardSpec, Leds, LoraPins, PsramKind, WiredKind, set_leds_active_high,
+};
 use crate::chip::{ChipParts, chip_parts, shared_spi};
+use crate::pure::board_hw::TDECK_NAMES;
 use crate::pure::partition::{LILYGO_TDECK_BONDS, LILYGO_TDECK_LFS, LILYGO_TDECK_OTA};
 use crate::tdeck::{self, TdeckHw};
 
@@ -73,6 +76,13 @@ pub const SPEC: BoardSpec = BoardSpec {
     lora_nreset: 17,
     // The keyboard, trackball and bus devices lose power, and the backlight goes dark.
     off_pins: &[(POWER_GPIO, Level::Low), (BACKLIGHT_GPIO, Level::Low)],
+    default_tx_dbm: None,
+    // 8 MB octal PSRAM.
+    psram: PsramKind::Octal8M,
+    wired: WiredKind::UsbJtag,
+    // `embermesh-tdeck-companion`: the RAK3112 has the same partition table.
+    marker: Some(&TDECK_NAMES),
+    efuse_guard: false,
 };
 
 impl BoardDef for LilygoTdeck {
@@ -126,6 +136,8 @@ impl BoardDef for LilygoTdeck {
             busy: p.GPIO13.into(),
             dio1: p.GPIO45.into(),
             rx_en: None,
+            tx_en: None,
+            lna_bypass: None,
         };
         let board = BoardParts {
             spec: &SPEC,
@@ -136,6 +148,8 @@ impl BoardDef for LilygoTdeck {
             },
             wake: None,
             parked,
+            uart0_pins: None,
+            off_pin: None,
         };
         (board, chip_parts!(p))
     }
