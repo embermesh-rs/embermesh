@@ -624,13 +624,18 @@ const ESP_COMPANION_TARGET: u32 = 1247;
 /// Raised again from 855 to 856 KiB for ZephCore 1.19.1's twin guard (the 16-entry table of 32 bytes, its CRC-32, the receive and forward hooks and `get/set
 /// twin.guard`; about 2 KiB on xtensa): measured keyed, the RAK3112 repeater 876,384 bytes (855.8 KiB), 1,824 over the slew-only 874,560. ZephCore's twin guard is the same table and rules in 101 lines of C++
 /// (`TwinGuard.cpp`); its image delta was not measured.
-const ESP_OTA_TARGET: u32 = 856;
+/// Raised again from 856 to 857 KiB for the OTA start hardening (the hotspot key wiped on drop, so
+/// the OTA replies carry drop code, and the start origin passed to the board): measured with the
+/// CI stand-in key, the XIAO ESP32-S3 repeater 876,704 bytes against 876,448 before.
+const ESP_OTA_TARGET: u32 = 857;
 /// Warn target (KiB) of the RAK3112 repeater and room server, which have automatic light sleep
 /// (feature `light-sleep`: the esp-rtos idle hook with esp-hal's sleep code, the wake policy, the
 /// USB probe, the sleep meter and `get pm`, the button task): [`ESP_OTA_TARGET`] plus 5 KiB. The
 /// first builds measured +5.4 KB: the repeater 846.9 KiB (867,248 bytes) with the CI stand-in
 /// key, when [`ESP_OTA_TARGET`] was 843 KiB. The XIAO ESP32-S3 images have none of it yet and keep [`ESP_OTA_TARGET`].
-const ESP_OTA_SLEEP_TARGET: u32 = 861;
+/// Raised from 861 to 862 KiB with [`ESP_OTA_TARGET`] for the OTA start hardening: measured with
+/// the CI stand-in key, the RAK3112 repeater 881,840 bytes against 881,600 before.
+const ESP_OTA_SLEEP_TARGET: u32 = 862;
 /// Warn target (KiB) of the ESP32-S3 `*-uplink` repeater and room server: 1355 to 1356 KiB with
 /// the broker uplink (feature `wifi`, which includes WiFi OTA), up from 866 to 868 KiB with WiFi
 /// OTA alone. The WiFi station with DHCP and DNS, MbedTLS, the MQTT and WebSocket clients, the
@@ -678,7 +683,9 @@ const ESP_TARGET: u32 = 430;
 /// [`ESP_OTA_SLEEP_TARGET`]): [`ESP_TARGET`] plus 5 KiB. The first build measured +4.9 KB, 432.9 KiB
 /// (443,312 bytes) with the CI stand-in key, when [`ESP_TARGET`] was 429 KiB. Separate from [`ESP_TARGET`], so the KISS modem's
 /// gate is not loosened.
-const ESP_SENSOR_SLEEP_TARGET: u32 = 435;
+/// Raised from 435 to 436 KiB for the OTA start hardening (as [`ESP_OTA_TARGET`]): measured with
+/// the CI stand-in key, the RAK3112 sensor 445,696 bytes against 445,440 before.
+const ESP_SENSOR_SLEEP_TARGET: u32 = 436;
 /// Warn target (KiB) of the ESP32-S3 observers: 1004 KiB (XIAO and RAK3112; they were 1266 KiB
 /// before the from-C MbedTLS profile, `tls-min`, and the removal of the OTA hotspot, which the
 /// observer does not use: its upload page runs on its station). Up from 1241 KiB at that time with
