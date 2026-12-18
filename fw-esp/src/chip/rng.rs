@@ -20,7 +20,9 @@
 //! (`em_app::entropy_fault`: the Rng panic-source marker, then the reset), as a failed CRACEN
 //! fill is on the nRF54L; the bytes already written to the destination are wiped first.
 //!
-//! The T-Deck (feature `tdeck-ui`) borrows ADC1 for its battery reading (`chip::adc1_oneshot`):
+//! A board with a battery divider on ADC1 (the T-Deck, the Heltec boards) borrows ADC1 for its
+//! battery reading (`chip::adc1_oneshot`); on any other board nothing is ever lent and every draw
+//! takes the `AfterLend::Draw` path:
 //! in one critical section it saves the registers it changes, converts the battery pad, writes
 //! them back and reads them back, then reports to `LendState` with the time it gave ADC1 back and
 //! how long it had it. The next block draw first waits until at least that long (and at least
@@ -147,12 +149,9 @@ impl RepetitionCount {
 }
 
 /// The shortest wait after a lend before the next block is drawn, in µs.
-#[cfg(any(test, feature = "tdeck-ui"))]
 pub(crate) const LEND_SETTLE_MIN_US: u64 = 1000;
 
-/// What a block draw does after ADC1 was lent to a one-shot reading (feature `tdeck-ui`,
-/// `chip::adc1_oneshot`).
-#[cfg(any(test, feature = "tdeck-ui"))]
+/// What a block draw does after ADC1 was lent to a one-shot reading (`chip::adc1_oneshot`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AfterLend {
     /// Nothing was lent since the last draw: draw as usual.
@@ -171,7 +170,6 @@ pub(crate) enum AfterLend {
 
 /// The state between the one-shot readings and the draws. Both sides use it inside their
 /// critical section.
-#[cfg(any(test, feature = "tdeck-ui"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LendState {
     /// Nothing lent since the last draw.
@@ -185,7 +183,6 @@ pub(crate) enum LendState {
     Broken,
 }
 
-#[cfg(any(test, feature = "tdeck-ui"))]
 impl LendState {
     /// ADC1 came back from a reading at `now_us` after `lent_us`; `ok`: its registers and the
     /// entropy setup read back as they were. The wait runs at least `max(lent_us,
@@ -219,7 +216,6 @@ impl LendState {
 /// Whether the entropy setup `after` a lend is `before` in every part [`setup_ok`] checks (and is
 /// still the entropy setup). Bits [`setup_ok`] does not look at may change on their own (other
 /// clock enables in `WIFI_CLK_EN`, the bits above the test switches), so they are not compared.
-#[cfg(any(test, feature = "tdeck-ui"))]
 pub(crate) const fn setup_kept(before: &Setup, after: &Setup) -> bool {
     setup_ok(after)
         && before.wifi_clk_en & (1 << 15) == after.wifi_clk_en & (1 << 15)
@@ -231,7 +227,7 @@ pub(crate) const fn setup_kept(before: &Setup, after: &Setup) -> bool {
 
 #[cfg(target_os = "none")]
 pub use hw::EspEntropy;
-#[cfg(all(target_os = "none", feature = "tdeck-ui"))]
+#[cfg(target_os = "none")]
 pub(crate) use hw::{lend, read_setup};
 
 #[cfg(target_os = "none")]
@@ -276,14 +272,12 @@ mod hw {
     }
 
     /// ADC1 lent to a one-shot reading and given back (`chip::adc1_oneshot`).
-    #[cfg(feature = "tdeck-ui")]
     static LEND: embassy_sync::blocking_mutex::Mutex<
         embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
         core::cell::Cell<super::LendState>,
     > = embassy_sync::blocking_mutex::Mutex::new(core::cell::Cell::new(super::LendState::Idle));
 
     /// Microseconds since boot (the clock the lend's wait runs on).
-    #[cfg(feature = "tdeck-ui")]
     fn now_us() -> u64 {
         esp_hal::time::Instant::now()
             .duration_since_epoch()
@@ -295,7 +289,6 @@ mod hw {
     /// after the restore: the next block draw then waits until the source has run undisturbed for
     /// at least as long, and throws one raw block away first; or (not `ok`) fails, and the node
     /// resets.
-    #[cfg(feature = "tdeck-ui")]
     pub(crate) fn lend(ok: bool, lent_us: u64) {
         let now = now_us();
         LEND.lock(|c| {
@@ -346,21 +339,10 @@ mod hw {
                 entropy_fault("entropy source lost");
             };
             let rct = &mut self.rct;
-            #[cfg(not(feature = "tdeck-ui"))]
-            let drawn = condition(dest, |raw| {
-                CriticalSectionMutex::new(()).lock(|_| {
-                    if !TrngSource::is_enabled() || !setup_ok(&read_setup()) {
-                        return false;
-                    }
-                    trng.read(raw);
-                    setup_ok(&read_setup()) && rct.feed_block(raw)
-                })
-            });
-            // The T-Deck lends ADC1 to its battery reading: after a lend the draw waits (with
+            // A board with a battery reading lends ADC1 to it: after a lend the draw waits (with
             // interrupts on) until the source has run undisturbed for as long as it was lent,
             // then throws one raw block away; the check is repeated inside the critical section,
             // so a lend that slips in during the wait is waited out too.
-            #[cfg(feature = "tdeck-ui")]
             let drawn = condition(dest, |raw| {
                 loop {
                     let step = CriticalSectionMutex::new(()).lock(|_| {

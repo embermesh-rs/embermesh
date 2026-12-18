@@ -16,8 +16,8 @@
 //! | KCT8103L CTX (V4.3) | 5: high while transmitting or with `radio.fem.rxgain off` (`lna_bypass`) |
 //! | LED (white) | 35, active high: the TX LED (MeshCore `P_LORA_TX_LED=35`) |
 //! | user button (PRG) | 0, active low (an RTC GPIO: wakes from deep sleep) |
-//! | never driven | Vext 36, ADC_Ctrl 37, OLED 17/18/21, TFT 3/4/15/16/33, GPS 34/38/39/40/41/42 |
-//! | battery | GPIO1 / ADC1: not measured (ADC1 is held by the entropy source) |
+//! | never driven | Vext 36, OLED 17/18/21, TFT 3/4/15/16/33, GPS 34/38/39/40/41/42 |
+//! | battery | GPIO1 = ADC1 channel 0, 100k/390k divider; GPIO37 high while reading (`chip::battery`; ADC1 is borrowed from the entropy source per reading) |
 //!
 //! # FEM and TX power (safety)
 //!
@@ -36,6 +36,7 @@ use heapless::Vec;
 
 use super::heltec_fem;
 use crate::board::{BoardDef, BoardParts, BoardSpec, Leds, LoraPins, set_leds_active_high};
+use crate::chip::battery::BatteryHw;
 use crate::chip::{ChipParts, chip_parts};
 use crate::pure::board_hw::{FEM_CSD_GPIO, FEM_VFEM_GPIO, HeltecVariant};
 use crate::pure::partition::{RAK3112_BONDS, RAK3112_LFS, RAK3112_OTA};
@@ -94,6 +95,7 @@ pub const SPEC: BoardSpec = BoardSpec {
     wired: VARIANT.wired(),
     marker: Some(VARIANT.names()),
     efuse_guard: true,
+    battery: Some(VARIANT.battery()),
 };
 
 // A cap above MeshCore's would overdrive the FEM, and a default above 10 dBm would start a fresh
@@ -143,6 +145,7 @@ impl BoardDef for HeltecV4 {
             parked: Vec::new(),
             uart0_pins: None,
             off_pin: fem.off_pin,
+            battery: Some(BatteryHw::new(p.GPIO1, Some(p.GPIO37.into()))),
             #[cfg(feature = "rs232-bridge")]
             bridge_uart: None,
         };

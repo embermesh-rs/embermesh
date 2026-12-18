@@ -66,6 +66,7 @@ pub const SPEC: BoardSpec = BoardSpec {
     wired: WiredKind::UsbJtag,
     marker: None,
     efuse_guard: false,
+    battery: None,
 };
 
 impl BoardDef for XiaoEsp32s3 {
@@ -97,6 +98,7 @@ impl BoardDef for XiaoEsp32s3 {
             parked: Vec::new(),
             uart0_pins: None,
             off_pin: None,
+            battery: None,
             // The RS-232 bridge: UART1 on D6 = GPIO43 (TX), D7 = GPIO44 (RX).
             #[cfg(feature = "rs232-bridge")]
             bridge_uart: Some(crate::bridge::uart::BridgeUartHw {

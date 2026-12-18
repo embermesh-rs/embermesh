@@ -16,7 +16,7 @@
 //! | LED (white) | 46, active high: the TX LED (MeshCore `P_LORA_TX_LED=46`) |
 //! | user button (PRG) | 0, active low (an RTC GPIO: wakes from deep sleep) |
 //! | never driven | the octal PSRAM 33 to 37, Vext 40, OLED 17/18/21, TFT 4/15/16/44/45/47/48, GPS 38/39/41/42 |
-//! | battery | GPIO1 / ADC1: not measured (ADC1 is held by the entropy source) |
+//! | battery | GPIO1 = ADC1 channel 0, 100k/390k divider, always connected; GPIO37 is never touched (`chip::battery`; ADC1 is borrowed from the entropy source per reading) |
 //!
 //! # FEM and TX power (safety)
 //!
@@ -33,6 +33,7 @@ use heapless::Vec;
 
 use super::heltec_fem;
 use crate::board::{BoardDef, BoardParts, BoardSpec, Leds, LoraPins, set_leds_active_high};
+use crate::chip::battery::BatteryHw;
 use crate::chip::{ChipParts, chip_parts};
 use crate::pure::board_hw::{FEM_CSD_GPIO, FEM_VFEM_GPIO, FemKind, HeltecVariant};
 use crate::pure::partition::{RAK3112_BONDS, RAK3112_LFS, RAK3112_OTA};
@@ -88,6 +89,7 @@ pub const SPEC: BoardSpec = BoardSpec {
     wired: VARIANT.wired(),
     marker: Some(VARIANT.names()),
     efuse_guard: true,
+    battery: Some(VARIANT.battery()),
 };
 
 // As the V4: fail the build, not the FEM.
@@ -136,6 +138,7 @@ impl BoardDef for HeltecV4R8 {
             parked: Vec::new(),
             uart0_pins: None,
             off_pin: fem.off_pin,
+            battery: Some(BatteryHw::new(p.GPIO1, None)),
             #[cfg(feature = "rs232-bridge")]
             bridge_uart: None,
         };

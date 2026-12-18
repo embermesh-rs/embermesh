@@ -83,6 +83,7 @@ pub const SPEC: BoardSpec = BoardSpec {
     // `embermesh-tdeck-companion`: the RAK3112 has the same partition table.
     marker: Some(&TDECK_NAMES),
     efuse_guard: false,
+    battery: None,
 };
 
 impl BoardDef for LilygoTdeck {
@@ -150,6 +151,7 @@ impl BoardDef for LilygoTdeck {
             parked,
             uart0_pins: None,
             off_pin: None,
+            battery: None,
         };
         (board, chip_parts!(p))
     }

@@ -3,6 +3,8 @@
 //! the Heltec FEM probe and the default TX power. The board modules (`boards/*`) build their
 //! `BoardSpec` from these; the hardware code acts on them.
 
+use crate::pure::battery_adc::{AdcCtrl, BatterySpec, MULTIPLIER_E4_V3_V4, MULTIPLIER_E4_V4R8};
+
 /// The PSRAM a board carries, as its spec declares it. It decides how (and whether) the PSRAM is
 /// set up at boot: the octal mode drives GPIO33 to GPIO37 as the PSRAM bus, so it must never run
 /// on a board where those are other lines.
@@ -299,15 +301,37 @@ impl HeltecVariant {
         }
     }
 
+    /// The battery divider on GPIO1: MeshCore's multiplier for the board and how GPIO37 switches
+    /// the divider (the V4-R8 has no switch: GPIO37 is a PSRAM pad there).
+    pub const fn battery(self) -> BatterySpec {
+        match self {
+            Self::V3 => BatterySpec {
+                multiplier_e4: MULTIPLIER_E4_V3_V4,
+                ctrl: AdcCtrl::Probe,
+            },
+            Self::V4 => BatterySpec {
+                multiplier_e4: MULTIPLIER_E4_V3_V4,
+                ctrl: AdcCtrl::ActiveHigh,
+            },
+            Self::V4R8 => BatterySpec {
+                multiplier_e4: MULTIPLIER_E4_V4R8,
+                ctrl: AdcCtrl::None,
+            },
+        }
+    }
+
     /// GPIOs the firmware never drives on this board: the Vext rail switch, the display (OLED
-    /// and TFT variants), the GPS header, the battery divider's switch, and on the V4-R8 the
-    /// octal PSRAM pads GPIO33 to GPIO37.
+    /// and TFT variants), the GPS header, and on the V4-R8 the octal PSRAM pads GPIO33 to GPIO37
+    /// (which include the V3 and V4's battery divider switch, GPIO37: the battery reading drives
+    /// that one on the V3 and V4 only, see `chip::battery`).
     pub const fn never_driven(self) -> &'static [u8] {
         match self {
-            // Vext 36, ADC_Ctrl 37, OLED 17/18/21, GPS 26/47/48 (ZephCore's V3 overlay).
-            Self::V3 => &[17, 18, 21, 26, 36, 37, 47, 48],
-            // Vext 36, ADC_Ctrl 37, OLED 17/18/21, TFT 3/4/15/16/33, GPS 34/38/39/40/41/42.
-            Self::V4 => &[3, 4, 15, 16, 17, 18, 21, 33, 34, 36, 37, 38, 39, 40, 41, 42],
+            // Vext 36, OLED 17/18/21, GPS 26/47/48 (ZephCore's V3 overlay); ADC_Ctrl 37 is the
+            // battery reading's.
+            Self::V3 => &[17, 18, 21, 26, 36, 47, 48],
+            // Vext 36, OLED 17/18/21, TFT 3/4/15/16/33, GPS 34/38/39/40/41/42; ADC_Ctrl 37 is the
+            // battery reading's.
+            Self::V4 => &[3, 4, 15, 16, 17, 18, 21, 33, 34, 36, 38, 39, 40, 41, 42],
             // PSRAM 33-37, Vext 40, OLED 17/18/21, TFT 4/15/16/44/45/47/48, GPS 38/39/41/42.
             Self::V4R8 => &[
                 4, 15, 16, 17, 18, 21, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 44, 45, 47, 48,
@@ -510,14 +534,16 @@ mod tests {
             }
             assert!(v.driven().contains(&v.led_gpio()), "{v:?}");
         }
-        // The octal PSRAM pads, the V4-R8's Vext and the V4's Vext and ADC switch.
+        // The octal PSRAM pads, the V4-R8's Vext, and the V3's and V4's Vext. Their ADC switch,
+        // GPIO37, is the battery reading's alone (never on the V4-R8: a PSRAM pad there).
         for p in 33..=37 {
             assert!(HeltecVariant::V4R8.never_driven().contains(&p));
         }
         assert!(HeltecVariant::V4R8.never_driven().contains(&40));
         for v in [HeltecVariant::V3, HeltecVariant::V4] {
             assert!(v.never_driven().contains(&36));
-            assert!(v.never_driven().contains(&37));
+            assert!(!v.never_driven().contains(&37));
+            assert!(!v.driven().contains(&37));
             assert_eq!(v.led_gpio(), 35);
         }
         // The V4-R8 always has the KCT8103L: its GPIO46 is the LED, never a CPS.
@@ -526,6 +552,29 @@ mod tests {
         for p in [FEM_VFEM_GPIO, FEM_CSD_GPIO, FEM_CTX_GPIO, FEM_CPS_GPIO] {
             assert!(!HeltecVariant::V3.driven().contains(&p));
         }
+    }
+
+    #[test]
+    fn only_a_board_with_the_adc_switch_may_drive_gpio37() {
+        for v in [HeltecVariant::V3, HeltecVariant::V4, HeltecVariant::V4R8] {
+            let switched = v.battery().ctrl != AdcCtrl::None;
+            assert_eq!(switched, !v.never_driven().contains(&37), "{v:?}");
+        }
+        assert_eq!(HeltecVariant::V3.battery().ctrl, AdcCtrl::Probe);
+        assert_eq!(HeltecVariant::V4.battery().ctrl, AdcCtrl::ActiveHigh);
+        assert_eq!(HeltecVariant::V4R8.battery().ctrl, AdcCtrl::None);
+        assert_eq!(
+            HeltecVariant::V3.battery().multiplier_e4,
+            MULTIPLIER_E4_V3_V4
+        );
+        assert_eq!(
+            HeltecVariant::V4.battery().multiplier_e4,
+            MULTIPLIER_E4_V3_V4
+        );
+        assert_eq!(
+            HeltecVariant::V4R8.battery().multiplier_e4,
+            MULTIPLIER_E4_V4R8
+        );
     }
 
     #[test]
